@@ -197,7 +197,7 @@ fn has_non_finite_pair(reference: &OracleImage, candidate: &OracleImage) -> bool
 fn ordered_f32_bits(v: f32) -> i64 {
     let bits = v.to_bits() as i32;
     if bits < 0 {
-        i64::from(0x8000_0000_u32 as i32).wrapping_sub(i64::from(bits & 0x7fff_ffff))
+        -i64::from(bits & 0x7fff_ffff)
     } else {
         i64::from(bits)
     }
@@ -1416,5 +1416,16 @@ mod tests {
         let res = evaluate_oracle(&c5, &hdr_a, &hdr_b, None).unwrap();
         assert!(!res.passed, "HDR 1.2 vs 8.0 must fail tight HDR-FLIP gate");
         assert!(res.hdr_flip_mean.unwrap() > 0.1);
+    }
+
+    #[test]
+    fn f32_ulp_handles_signed_zero_and_sign_crossing() {
+        let neg_zero = OracleImage::from_f32(1, 1, 1, &[-0.0f32]).unwrap();
+        let pos_zero = OracleImage::from_f32(1, 1, 1, &[0.0f32]).unwrap();
+        assert_eq!(max_f32_ulp_diff(&neg_zero, &pos_zero), Some(0));
+
+        let neg_tiny = OracleImage::from_f32(1, 1, 1, &[-f32::from_bits(1)]).unwrap();
+        let pos_tiny = OracleImage::from_f32(1, 1, 1, &[f32::from_bits(1)]).unwrap();
+        assert_eq!(max_f32_ulp_diff(&neg_tiny, &pos_tiny), Some(2));
     }
 }

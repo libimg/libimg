@@ -200,7 +200,11 @@ pub fn run_worker_stdio(work_dir: &Path, corpus_dir: Option<&Path>) -> Result<()
                         trial_id: trial_id.clone(),
                     },
                 )?;
-                if let Err(e) = validate_rel_path(&asset_rel_path, "asset_rel_path") {
+                if let Err(e) = trial
+                    .validate()
+                    .map_err(|e| anyhow::anyhow!("invalid trial: {e}"))
+                    .and_then(|()| validate_rel_path(&asset_rel_path, "asset_rel_path"))
+                {
                     write_worker_event(
                         &mut out,
                         &WorkerEvent::TrialError {
@@ -267,6 +271,9 @@ pub fn exec_isolated_memory_trial_stdio() -> Result<()> {
         .context("reading MemChildRequest from stdin")?;
     let req: MemChildRequest =
         serde_json::from_slice(&raw).context("parsing MemChildRequest JSON")?;
+    req.trial
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid trial in isolated memory child: {e}"))?;
 
     let adapter = resolve_adapter(&req.trial.binary, &req.work_dir)?
         .context("binary adapter unavailable in isolated memory child")?;

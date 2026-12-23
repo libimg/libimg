@@ -315,7 +315,7 @@ fn execute_bomb_workload(
         AdapterKind::ZuneJpeg => {
             let mem_before = read_proc_self_mem();
             let t0 = Instant::now();
-            let max_dim = isqrt_u64(budget.max_live_bytes / 4).min(16384) as usize;
+            let max_dim = (budget.max_live_bytes / 4).isqrt().min(16384) as usize;
             let opts = zune_core::options::DecoderOptions::default()
                 .set_max_width(max_dim)
                 .set_max_height(max_dim);
@@ -545,20 +545,6 @@ fn execute_sparse_mask_workload(
     })
 }
 
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = (n as f64).sqrt() as u64;
-    while x.saturating_mul(x) > n {
-        x -= 1;
-    }
-    while (x + 1).saturating_mul(x + 1) <= n {
-        x += 1;
-    }
-    x
-}
-
 fn apply_pipeline_ops(mut img: DynamicImage, ops: &[DagNodeSpec]) -> DynamicImage {
     for node in ops {
         match node.op.as_str() {
@@ -714,7 +700,7 @@ fn execute_zune_jpeg(
     if format_family != "jpeg" {
         bail!("zune-jpeg adapter only handles JPEG assets (got '{format_family}')");
     }
-    let max_dim = isqrt_u64(budget.max_live_bytes / 4).min(65535) as usize;
+    let max_dim = budget.max_live_bytes.min(65535) as usize;
     let opts = zune_core::options::DecoderOptions::default()
         .set_max_width(max_dim)
         .set_max_height(max_dim);
