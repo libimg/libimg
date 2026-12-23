@@ -1,0 +1,18 @@
+[package]
+name = "libimg-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "64-bit tile-epoch multi-representation store, clean-first 4-tier LRU eviction pool, and cancellable CAS passive idle sync for libimg"
+
+[dependencies]
+half.workspace = true
+libimg-core.workspace = true
+libimg-io.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

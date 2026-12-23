@@ -901,6 +901,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libimg-store"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "libimg-core",
+ "libimg-io",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
