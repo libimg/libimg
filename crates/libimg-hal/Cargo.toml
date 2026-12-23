@@ -1,0 +1,21 @@
+[package]
+name = "libimg-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Portable CPU capability dispatch, 4-path sparse tile kernel executor, and sequential/rayon TileExecutor for libimg"
+
+[features]
+default = []
+parallel = ["dep:rayon"]
+
+[dependencies]
+libimg-core.workspace = true
+libimg-ir.workspace = true
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+
+[lints]
+workspace = true

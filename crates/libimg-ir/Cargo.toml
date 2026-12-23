@@ -1,0 +1,17 @@
+[package]
+name = "libimg-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "4-state 64x64 typed-slab sparse Mask, P1-P9 mask algebra, zero-JIT fused OpChain, and backward stencil-halo DAG for libimg"
+
+[dependencies]
+libimg-core.workspace = true
+libimg-io.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
