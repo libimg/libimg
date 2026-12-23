@@ -1,0 +1,109 @@
+schema_version = "libimg.bench.v1"
+bundle_id = "rust-crates-v1"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "image-rs-0.25"
+library_name = "image"
+version_or_commit = "0.25.10"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "pure_safe"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+features = ["png", "jpeg", "webp", "tiff", "exr", "qoi"]
+
+[binaries.runtime_tuning]
+threads_env = "RAYON_NUM_THREADS"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "zune-image-0.5"
+library_name = "zune-image"
+version_or_commit = "0.5.1"
+license = "MIT OR Apache-2.0 OR Zlib"
+unsafe_tier = "isolated_simd_asm"
+fairness_tier = "matched_llvm"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+use_unsafe = true
+strict_mode = true
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "fast-image-resize-6.2"
+library_name = "fast_image_resize"
+version_or_commit = "6.2.0"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "isolated_simd_asm"
+fairness_tier = "matched_llvm"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+cpu_extensions = "avx2"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "moxcms-0.8"
+library_name = "moxcms"
+version_or_commit = "0.8.0"
+license = "BSD-3-Clause OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "pure_safe"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+interpolation = "tetrahedral"
+
+[[recipes]]
+binary_id = "image-rs-0.25"
+strategy = "cargo_build"
+crate_name = "image"
+features = ["png", "jpeg", "webp", "tiff", "exr", "qoi"]
+
+[[recipes]]
+binary_id = "zune-image-0.5"
+strategy = "cargo_build"
+crate_name = "zune-image"
+
+[[recipes]]
+binary_id = "fast-image-resize-6.2"
+strategy = "cargo_build"
+crate_name = "fast_image_resize"
+
+[[recipes]]
+binary_id = "moxcms-0.8"
+strategy = "cargo_build"
+crate_name = "moxcms"

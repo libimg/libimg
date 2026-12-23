@@ -1,0 +1,1617 @@
+use crate::doctor::{find_in_path, sha256_file};
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use crc32fast::Hasher as Crc32;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use libimg_bench_schema::{
+    AdversarialBombClass, AssetSpec, BaselineManifest, BinarySpec, BitstreamTier, ColorMetadata,
+    CorpusSlice, InputSpec, LinkedDepSpec, MaskKind, MaskSpec, MaskTopology, SCHEMA_VERSION_V1,
+    SizeClass, TransportProfile, TransportSpec,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const CORPUS_SCHEMA_VERSION_V1: &str = "libimg.bench.corpus.v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SliceFilter {
+    All,
+    CiFast,
+    Full,
+    Adversarial,
+    SyntheticAndBombs,
+}
+
+impl SliceFilter {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim() {
+            "all" => Ok(Self::All),
+            "ci_fast" => Ok(Self::CiFast),
+            "full" => Ok(Self::Full),
+            "adversarial" => Ok(Self::Adversarial),
+            "synthetic_and_bombs" => Ok(Self::SyntheticAndBombs),
+            other => bail!("unsupported corpus slice filter '{other}'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyntheticPattern {
+    Gradient,
+    Checkerboard,
+    Noise,
+    HdrRamp,
+    UiAlpha,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GeneratorKind {
+    SyntheticPpm {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticPng {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticRaw {
+        seed: u64,
+    },
+    SparseMask {
+        topology: MaskTopology,
+        alpha: f64,
+        kind: MaskKind,
+        tile_count_k: Option<u32>,
+        seed: u64,
+    },
+    AdversarialBomb {
+        bomb_class: AdversarialBombClass,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AssetSource {
+    Generate {
+        generator: GeneratorKind,
+    },
+    Local {
+        path: PathBuf,
+    },
+    Url {
+        url: String,
+        #[serde(default)]
+        mirrors: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaskMetaEntry {
+    pub topology: MaskTopology,
+    pub alpha: f64,
+    pub kind: MaskKind,
+    pub tile_count_k: Option<u32>,
+    #[serde(default)]
+    pub halo_radius_px: u32,
+    pub stencil_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpusAssetEntry {
+    pub asset_id: String,
+    pub slice: CorpusSlice,
+    pub rel_path: String,
+    pub sha256: String,
+    pub byte_len: u64,
+    pub license: String,
+    pub size_class: SizeClass,
+    pub format_family: String,
+    pub format_variant: String,
+    pub bitstream_tier: BitstreamTier,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_one_u32")]
+    pub frames: u32,
+    #[serde(default = "default_three_u32")]
+    pub channels: u32,
+    #[serde(default = "default_u8")]
+    pub sample_type: String,
+    #[serde(default = "default_interleaved")]
+    pub layout: String,
+    #[serde(default = "default_none_str")]
+    pub alpha_mode: String,
+    #[serde(default = "default_srgb")]
+    pub primaries: String,
+    #[serde(default = "default_srgb")]
+    pub transfer: String,
+    #[serde(default)]
+    pub bomb_class: Option<AdversarialBombClass>,
+    #[serde(default)]
+    pub mask: Option<MaskMetaEntry>,
+    pub source: AssetSource,
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+fn default_three_u32() -> u32 {
+    3
+}
+fn default_u8() -> String {
+    "u8".to_string()
+}
+fn default_interleaved() -> String {
+    "interleaved".to_string()
+}
+fn default_none_str() -> String {
+    "none".to_string()
+}
+fn default_srgb() -> String {
+    "srgb".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpusManifest {
+    pub schema_version: String,
+    pub assets: Vec<CorpusAssetEntry>,
+}
+
+impl CorpusManifest {
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
+        let parsed: Self = toml::from_str(raw).context("parsing corpus.lock.toml")?;
+        if parsed.schema_version != CORPUS_SCHEMA_VERSION_V1 {
+            bail!(
+                "unsupported corpus schema_version '{}', expected '{}'",
+                parsed.schema_version,
+                CORPUS_SCHEMA_VERSION_V1
+            );
+        }
+        Ok(parsed)
+    }
+
+    pub fn filtered(&self, slice: SliceFilter, only_ids: &[String]) -> Vec<&CorpusAssetEntry> {
+        self.assets
+            .iter()
+            .filter(|a| {
+                if !only_ids.is_empty() && !only_ids.iter().any(|id| id == &a.asset_id) {
+                    return false;
+                }
+                match slice {
+                    SliceFilter::All => true,
+                    SliceFilter::CiFast => a.slice == CorpusSlice::CiFast,
+                    SliceFilter::Full => a.slice == CorpusSlice::Full,
+                    SliceFilter::Adversarial => a.slice == CorpusSlice::Adversarial,
+                    SliceFilter::SyntheticAndBombs => {
+                        matches!(a.source, AssetSource::Generate { .. })
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcuredAssetStatus {
+    pub asset_id: String,
+    pub rel_path: String,
+    pub cas_path: String,
+    pub materialized_path: String,
+    pub sha256: String,
+    pub byte_len: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpusProcureReport {
+    pub cache_dir: String,
+    pub total_selected: usize,
+    pub verified_assets: Vec<ProcuredAssetStatus>,
+}
+
+pub fn procure_corpus(
+    manifest_path: &Path,
+    cache_dir: &Path,
+    slice: SliceFilter,
+    only_ids: &[String],
+    emit_inputs_jsonl: Option<&Path>,
+) -> Result<CorpusProcureReport> {
+    let raw = fs::read_to_string(manifest_path)
+        .with_context(|| format!("reading corpus manifest {}", manifest_path.display()))?;
+    let manifest = CorpusManifest::from_toml_str(&raw)?;
+    let selected = manifest.filtered(slice, only_ids);
+
+    let cas_dir = cache_dir.join("sha256");
+    fs::create_dir_all(&cas_dir)?;
+
+    let mut verified = Vec::with_capacity(selected.len());
+    let mut input_specs = Vec::with_capacity(selected.len());
+
+    for entry in selected {
+        let cas_path = cas_dir.join(&entry.sha256);
+        let mat_path = cache_dir.join(&entry.rel_path);
+        if let Some(parent) = mat_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let status = if cas_path.is_file()
+            && verify_file_sha256(&cas_path, &entry.sha256, entry.byte_len).is_ok()
+        {
+            ensure_materialized_copy(&cas_path, &mat_path, &entry.sha256, entry.byte_len)?;
+            "cached_verified".to_string()
+        } else {
+            let bytes = obtain_asset_bytes(entry)?;
+            let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            let actual_sha = sha256_bytes(&bytes);
+            if actual_sha != entry.sha256 || actual_len != entry.byte_len {
+                bail!(
+                    "SHA-256 or byte_len mismatch for asset '{}': expected sha={} len={}, got sha={} len={}",
+                    entry.asset_id,
+                    entry.sha256,
+                    entry.byte_len,
+                    actual_sha,
+                    actual_len
+                );
+            }
+            write_atomic(&cas_path, &bytes)?;
+            write_atomic(&mat_path, &bytes)?;
+            match entry.source {
+                AssetSource::Generate { .. } => "generated_verified".to_string(),
+                AssetSource::Local { .. } => "copied_verified".to_string(),
+                AssetSource::Url { .. } => "fetched_verified".to_string(),
+            }
+        };
+
+        verified.push(ProcuredAssetStatus {
+            asset_id: entry.asset_id.clone(),
+            rel_path: entry.rel_path.clone(),
+            cas_path: cas_path.to_string_lossy().to_string(),
+            materialized_path: mat_path.to_string_lossy().to_string(),
+            sha256: entry.sha256.clone(),
+            byte_len: entry.byte_len,
+            status,
+        });
+
+        input_specs.push(entry_to_input_spec(entry)?);
+    }
+
+    if let Some(out_jsonl) = emit_inputs_jsonl {
+        if let Some(parent) = out_jsonl.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut buf = String::new();
+        for inp in &input_specs {
+            buf.push_str(&serde_json::to_string(inp)?);
+            buf.push('\n');
+        }
+        fs::write(out_jsonl, buf)?;
+    }
+
+    Ok(CorpusProcureReport {
+        cache_dir: cache_dir.to_string_lossy().to_string(),
+        total_selected: verified.len(),
+        verified_assets: verified,
+    })
+}
+
+pub fn entry_to_input_spec(entry: &CorpusAssetEntry) -> Result<InputSpec> {
+    let spec = InputSpec {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        input_id: entry.asset_id.clone(),
+        corpus_slice: entry.slice,
+        bomb_class: entry.bomb_class,
+        size_class: entry.size_class,
+        assets: vec![AssetSpec {
+            asset_id: entry.asset_id.clone(),
+            sha256: entry.sha256.clone(),
+            byte_len: entry.byte_len,
+            format_family: entry.format_family.clone(),
+            format_variant: entry.format_variant.clone(),
+            bitstream_tier: entry.bitstream_tier,
+            tile_grid: None,
+            width: entry.width,
+            height: entry.height,
+            frames: entry.frames,
+            channels: entry.channels,
+            sample_type: entry.sample_type.clone(),
+            layout: entry.layout.clone(),
+            alpha_mode: entry.alpha_mode.clone(),
+            color: ColorMetadata {
+                primaries: entry.primaries.clone(),
+                transfer: entry.transfer.clone(),
+                cicp: None,
+                icc_sha256: None,
+                has_gain_map: false,
+            },
+            cfa_pattern: None,
+            theoretical_min_bytes_for_op: entry.byte_len,
+            derived_from: None,
+        }],
+        transport: TransportSpec {
+            profile: TransportProfile::TWarmFs,
+            api: "pread".to_string(),
+            chunk_bytes: None,
+            rtt_ms: 0.0,
+            bandwidth_mbps: None,
+            coalesce_max_gap_bytes: 0,
+            cold_evict: false,
+            verify_mincore_zero: false,
+            cgroup_memory_max_bytes: None,
+        },
+        mask: entry.mask.as_ref().map(|m| MaskSpec {
+            topology: m.topology,
+            alpha: m.alpha,
+            kind: m.kind,
+            tile_count_k: m.tile_count_k,
+            halo_radius_px: m.halo_radius_px,
+            stencil_mode: m.stencil_mode.clone(),
+        }),
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
+fn ensure_materialized_copy(
+    cas_path: &Path,
+    mat_path: &Path,
+    expected_sha: &str,
+    expected_len: u64,
+) -> Result<()> {
+    if mat_path.is_file() && verify_file_sha256(mat_path, expected_sha, expected_len).is_ok() {
+        return Ok(());
+    }
+    let bytes = fs::read(cas_path)?;
+    write_atomic(mat_path, &bytes)
+}
+
+fn verify_file_sha256(path: &Path, expected_sha: &str, expected_len: u64) -> Result<()> {
+    let meta = fs::metadata(path)?;
+    if meta.len() != expected_len {
+        bail!("length mismatch on {}", path.display());
+    }
+    let actual = sha256_file(path)?;
+    if actual != expected_sha {
+        bail!(
+            "sha256 mismatch on {}: {actual} != {expected_sha}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".tmp-{}-{}",
+        dest.file_name().and_then(|s| s.to_str()).unwrap_or("asset"),
+        std::process::id()
+    ));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn obtain_asset_bytes(entry: &CorpusAssetEntry) -> Result<Vec<u8>> {
+    match &entry.source {
+        AssetSource::Generate { generator } => generate_deterministic_bytes(entry, generator),
+        AssetSource::Local { path } => {
+            fs::read(path).with_context(|| format!("reading local corpus asset {}", path.display()))
+        }
+        AssetSource::Url { url, mirrors } => {
+            let mut urls = vec![url.as_str()];
+            urls.extend(mirrors.iter().map(String::as_str));
+            let mut last_err = None;
+            for candidate in urls {
+                match fetch_url_bytes(candidate) {
+                    Ok(bytes) => {
+                        let actual = sha256_bytes(&bytes);
+                        if actual == entry.sha256 {
+                            return Ok(bytes);
+                        }
+                        last_err = Some(anyhow::anyhow!(
+                            "SHA-256 mismatch fetching {candidate}: expected {}, got {actual}",
+                            entry.sha256
+                        ));
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no URLs configured")))
+        }
+    }
+}
+
+fn fetch_url_bytes(url: &str) -> Result<Vec<u8>> {
+    if let Some(file_path) = url.strip_prefix("file://") {
+        return fs::read(file_path).with_context(|| format!("reading {url}"));
+    }
+    let out = Command::new("curl")
+        .args(["-fsSL", "--connect-timeout", "10", url])
+        .output()
+        .with_context(|| format!("invoking curl for {url}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("curl failed for {url} ({}): {}", out.status, stderr.trim());
+    }
+    Ok(out.stdout)
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+// ============================================================================
+// Deterministic Synthetic, Sparse Mask (T1-T5), and Bomb (B1-B10) Generators
+// ============================================================================
+
+pub fn generate_deterministic_bytes(
+    entry: &CorpusAssetEntry,
+    generator: &GeneratorKind,
+) -> Result<Vec<u8>> {
+    match generator {
+        GeneratorKind::SyntheticPpm { pattern, seed } => {
+            Ok(gen_ppm(entry.width, entry.height, *pattern, *seed))
+        }
+        GeneratorKind::SyntheticPng { pattern, seed } => {
+            gen_png(entry.width, entry.height, entry.channels, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticRaw { seed } => {
+            Ok(gen_raw(entry.width, entry.height, entry.channels, *seed))
+        }
+        GeneratorKind::SparseMask {
+            topology,
+            alpha,
+            kind,
+            tile_count_k,
+            seed,
+        } => Ok(gen_sparse_mask(
+            entry.width,
+            entry.height,
+            *topology,
+            *alpha,
+            *kind,
+            *tile_count_k,
+            *seed,
+        )),
+        GeneratorKind::AdversarialBomb { bomb_class } => gen_adversarial_bomb(*bomb_class),
+    }
+}
+
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9e37_79b9_7f4a_7c15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn sample_pixel(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    pattern: SyntheticPattern,
+    rng: &mut u64,
+) -> [u8; 4] {
+    match pattern {
+        SyntheticPattern::Gradient => {
+            let r = ((x.saturating_mul(255)) / w.max(1)) as u8;
+            let g = ((y.saturating_mul(255)) / h.max(1)) as u8;
+            let b = (((x ^ y) & 0xff) as u8).wrapping_add(16);
+            [r, g, b, 255]
+        }
+        SyntheticPattern::Checkerboard => {
+            let cell = ((x / 16) ^ (y / 16)) & 1;
+            let v = if cell == 0 { 48u8 } else { 208u8 };
+            [v, v.wrapping_add(8), 255 - v, 255]
+        }
+        SyntheticPattern::Noise => {
+            let n = xorshift64(rng);
+            [
+                (n & 0xff) as u8,
+                ((n >> 8) & 0xff) as u8,
+                ((n >> 16) & 0xff) as u8,
+                255,
+            ]
+        }
+        SyntheticPattern::HdrRamp => {
+            let r = (((x + y) * 255) / (w + h).max(1)) as u8;
+            [r, r / 2, 255 - r / 3, 255]
+        }
+        SyntheticPattern::UiAlpha => {
+            let border = x < 8 || y < 8 || x + 8 >= w || y + 8 >= h;
+            if border {
+                [24, 114, 232, 255]
+            } else {
+                let a = ((x * 255) / w.max(1)) as u8;
+                [220, 235, 250, a]
+            }
+        }
+    }
+}
+
+fn gen_ppm(width: u32, height: u32, pattern: SyntheticPattern, seed: u64) -> Vec<u8> {
+    let header = format!("P6\n{width} {height}\n255\n");
+    let px_count = (width as usize).saturating_mul(height as usize);
+    let mut out = Vec::with_capacity(header.len() + px_count * 3);
+    out.extend_from_slice(header.as_bytes());
+    let mut rng = seed ^ 0x517c_c1b7_2722_0a95;
+    for y in 0..height {
+        for x in 0..width {
+            let rgba = sample_pixel(x, y, width, height, pattern, &mut rng);
+            out.extend_from_slice(&rgba[..3]);
+        }
+    }
+    out
+}
+
+fn gen_png(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    let color_type = match channels {
+        1 => 0u8,
+        3 => 2u8,
+        4 => 6u8,
+        _ => bail!("unsupported synthetic PNG channel count {channels}"),
+    };
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(color_type);
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+    let row_bytes = 1 + (width as usize) * (channels as usize);
+    let mut raw = Vec::with_capacity(row_bytes * (height as usize));
+    let mut rng = seed ^ 0xa24b_aed4_963e_e407;
+    for y in 0..height {
+        raw.push(0); // filter None
+        for x in 0..width {
+            let rgba = sample_pixel(x, y, width, height, pattern, &mut rng);
+            match channels {
+                1 => raw.push(rgba[0]),
+                3 => raw.extend_from_slice(&rgba[..3]),
+                4 => raw.extend_from_slice(&rgba),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw)?;
+    let idat = enc.finish()?;
+    push_png_chunk(&mut png, b"IDAT", &idat);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = Crc32::new();
+    crc.update(chunk_type);
+    crc.update(data);
+    out.extend_from_slice(&crc.finalize().to_be_bytes());
+}
+
+fn gen_raw(width: u32, height: u32, channels: u32, seed: u64) -> Vec<u8> {
+    let total = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(channels as usize);
+    let mut out = Vec::with_capacity(total);
+    let mut rng = seed ^ 0xd1b5_4a32_d192_ed03;
+    for i in 0..total {
+        if i % 8 == 0 {
+            let _ = xorshift64(&mut rng);
+        }
+        out.push(((rng >> ((i % 8) * 8)) & 0xff) as u8);
+    }
+    out
+}
+
+/// Deterministic 2-level sparse/dense mask container (`LIMBMASK` v1).
+/// Stores 64x64 tile headers (`0=Empty, 1=Full, 2=PartialBinary, 3=PartialAlpha`)
+/// plus compact typed payloads for PartialBinary (run/bit summary) or PartialAlpha tiles.
+pub fn gen_sparse_mask(
+    width: u32,
+    height: u32,
+    topology: MaskTopology,
+    alpha: f64,
+    kind: MaskKind,
+    tile_count_k: Option<u32>,
+    seed: u64,
+) -> Vec<u8> {
+    let tiles_x = width.div_ceil(64).max(1);
+    let tiles_y = height.div_ceil(64).max(1);
+    let total_tiles = (tiles_x as usize).saturating_mul(tiles_y as usize);
+
+    let mut out = Vec::with_capacity(64 + total_tiles);
+    out.extend_from_slice(b"LIMBMASK");
+    out.push(1); // version
+    out.push(match topology {
+        MaskTopology::T1 => 1,
+        MaskTopology::T2 => 2,
+        MaskTopology::T3 => 3,
+        MaskTopology::T4 => 4,
+        MaskTopology::T5 => 5,
+    });
+    out.push(match kind {
+        MaskKind::Binary => 1,
+        MaskKind::AlphaU8 => 2,
+        MaskKind::AlphaU16 => 3,
+        MaskKind::Mixed => 4,
+    });
+    out.push(0);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&tiles_x.to_le_bytes());
+    out.extend_from_slice(&tiles_y.to_le_bytes());
+    out.extend_from_slice(&alpha.to_bits().to_le_bytes());
+    out.extend_from_slice(&seed.to_le_bytes());
+
+    let clamped_alpha = alpha.clamp(0.0, 1.0);
+    let active_target = ((total_tiles as f64) * clamped_alpha).round() as usize;
+    let k_islands = tile_count_k.unwrap_or(8).max(1) as usize;
+
+    let mut tags = vec![0u8; total_tiles];
+    let mut partial_payloads: Vec<u8> = Vec::new();
+    let mut rng = seed ^ 0x94d0_49bb_1331_11eb;
+
+    match topology {
+        MaskTopology::T1 => {
+            // Contiguous top-left rectangle covering active_target tiles
+            for tag in tags.iter_mut().take(active_target.min(total_tiles)) {
+                *tag = 1; // Full
+            }
+            if active_target < total_tiles && clamped_alpha > 0.0 && clamped_alpha < 1.0 {
+                tags[active_target] = if kind == MaskKind::Binary { 2 } else { 3 };
+                partial_payloads.extend_from_slice(&128u16.to_le_bytes());
+            }
+        }
+        MaskTopology::T2 => {
+            // K disconnected coherent islands spaced deterministically across tile grid
+            let stride = (total_tiles / k_islands).max(1);
+            let per_island = (active_target / k_islands).max(1);
+            for isl in 0..k_islands {
+                let base = (isl * stride) % total_tiles;
+                for off in 0..per_island {
+                    let idx = (base + off) % total_tiles;
+                    tags[idx] = if off + 1 == per_island && kind != MaskKind::Binary {
+                        3
+                    } else {
+                        1
+                    };
+                }
+            }
+            partial_payloads.extend_from_slice(&(k_islands as u32).to_le_bytes());
+        }
+        MaskTopology::T3 => {
+            // Thin diagonal ribbon spanning the entire AABB
+            for ty in 0..tiles_y {
+                let tx = (ty.saturating_mul(tiles_x)) / tiles_y.max(1);
+                let idx = (ty as usize) * (tiles_x as usize) + (tx as usize);
+                if idx < total_tiles {
+                    tags[idx] = 2; // PartialBinary ribbon tile
+                    partial_payloads.extend_from_slice(&ty.to_le_bytes());
+                }
+            }
+        }
+        MaskTopology::T4 => {
+            // Adversarial checkerboard / Bernoulli(alpha) across all tiles
+            let threshold = (clamped_alpha * (u32::MAX as f64)) as u64;
+            for (idx, tag) in tags.iter_mut().enumerate() {
+                let r = xorshift64(&mut rng) & 0xffff_ffff;
+                if clamped_alpha >= 1.0 {
+                    *tag = 1;
+                } else if clamped_alpha <= 0.0 {
+                    *tag = 0;
+                } else if (idx & 1) == 0 || r <= threshold {
+                    *tag = if kind == MaskKind::Binary { 2 } else { 3 };
+                }
+            }
+            partial_payloads.extend_from_slice(&((threshold & 0xffff) as u16).to_le_bytes());
+        }
+        MaskTopology::T5 => {
+            // Feathered soft-alpha selection: Full interior + PartialAlpha boundary + Empty exterior
+            let full_tiles = active_target.saturating_mul(3) / 4;
+            let boundary_tiles = active_target.saturating_sub(full_tiles);
+            for tag in tags.iter_mut().take(full_tiles.min(total_tiles)) {
+                *tag = 1;
+            }
+            for i in 0..boundary_tiles {
+                let idx = full_tiles + i;
+                if idx < total_tiles {
+                    tags[idx] = 3; // PartialAlpha
+                    partial_payloads.push(((i * 37) & 0xff) as u8);
+                }
+            }
+        }
+    }
+
+    out.extend_from_slice(&tags);
+    out.extend_from_slice(&partial_payloads);
+    out
+}
+
+/// Safe, minimal (< 16 KiB) crafted adversarial bomb fixtures for B1-B10.
+pub fn gen_adversarial_bomb(bomb_class: AdversarialBombClass) -> Result<Vec<u8>> {
+    let bytes = match bomb_class {
+        AdversarialBombClass::B1PngDeflate => {
+            let mut png = Vec::new();
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&65535u32.to_be_bytes());
+            ihdr.extend_from_slice(&65535u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            push_png_chunk(&mut png, b"IHDR", &ihdr);
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(&[0u8; 4096])?;
+            let idat = enc.finish()?;
+            push_png_chunk(&mut png, b"IDAT", &idat);
+            push_png_chunk(&mut png, b"IEND", &[]);
+            png
+        }
+        AdversarialBombClass::B2ExtremeAspectOverflow => {
+            let mut png = Vec::new();
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&1u32.to_be_bytes());
+            ihdr.extend_from_slice(&100_000_000u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            push_png_chunk(&mut png, b"IHDR", &ihdr);
+            push_png_chunk(&mut png, b"IEND", &[]);
+            png
+        }
+        AdversarialBombClass::B3JpegScanBomb => {
+            let mut jpg = Vec::with_capacity(8192);
+            jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+            jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]); // APP0
+            jpg.extend_from_slice(b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+            // SOF2 progressive 64x64 3 components
+            jpg.extend_from_slice(&[
+                0xFF, 0xC2, 0x00, 0x11, 0x08, 0x00, 0x40, 0x00, 0x40, 0x03, 0x01, 0x11, 0x00, 0x02,
+                0x11, 0x00, 0x03, 0x11, 0x00,
+            ]);
+            // 500 SOS scan headers
+            for s in 0..500u16 {
+                jpg.extend_from_slice(&[
+                    0xFF,
+                    0xDA,
+                    0x00,
+                    0x08,
+                    0x01,
+                    ((s % 3) + 1) as u8,
+                    0x00,
+                    0x00,
+                    0x3F,
+                    0x00,
+                    0x00,
+                ]);
+            }
+            jpg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+            jpg
+        }
+        AdversarialBombClass::B4CyclicIfdChain => {
+            // Little-endian TIFF with self-referential SubIFD and IFD0 -> IFD1 -> IFD0 loop
+            let mut tiff = Vec::new();
+            tiff.extend_from_slice(b"II*\0");
+            tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+            // IFD0 at offset 8: 3 entries (2 + 36 + 4 = 42 bytes -> ends at offset 50)
+            tiff.extend_from_slice(&3u16.to_le_bytes());
+            // ImageWidth = 65535
+            tiff.extend_from_slice(&0x0100u16.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&65535u32.to_le_bytes());
+            // ImageLength = 65535
+            tiff.extend_from_slice(&0x0101u16.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&65535u32.to_le_bytes());
+            // SubIFDs pointing back to IFD0 (offset 8)
+            tiff.extend_from_slice(&0x014Au16.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&8u32.to_le_bytes());
+            // Next IFD -> 50
+            tiff.extend_from_slice(&50u32.to_le_bytes());
+            // IFD1 at offset 50: 1 entry, Next IFD -> 8 (cycle!)
+            tiff.extend_from_slice(&1u16.to_le_bytes());
+            tiff.extend_from_slice(&0x0100u16.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&64u32.to_le_bytes());
+            tiff.extend_from_slice(&8u32.to_le_bytes());
+            tiff
+        }
+        AdversarialBombClass::B5MetadataChunkBomb => {
+            let mut png = Vec::new();
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&16u32.to_be_bytes());
+            ihdr.extend_from_slice(&16u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+            push_png_chunk(&mut png, b"IHDR", &ihdr);
+            // iCCP with fake 100 MiB claimed profile compressed as tiny stream
+            let mut iccp = Vec::new();
+            iccp.extend_from_slice(b"bomb_icc\x00\x00");
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+            let mut fake_hdr = vec![0u8; 2048];
+            fake_hdr[0..4].copy_from_slice(&104_857_600u32.to_be_bytes());
+            enc.write_all(&fake_hdr)?;
+            iccp.extend_from_slice(&enc.finish()?);
+            push_png_chunk(&mut png, b"iCCP", &iccp);
+            push_png_chunk(&mut png, b"IEND", &[]);
+            png
+        }
+        AdversarialBombClass::B6AnimatedFrameBomb => {
+            let mut gif = Vec::new();
+            gif.extend_from_slice(b"GIF89a");
+            gif.extend_from_slice(&16u16.to_le_bytes());
+            gif.extend_from_slice(&16u16.to_le_bytes());
+            gif.extend_from_slice(&[0x80, 0x00, 0x00]); // 2-color GCT
+            gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+            for _ in 0..256 {
+                // Graphic Control Extension
+                gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04, 0x01, 0x00, 0x00, 0x00]);
+                // Minimal Image Descriptor + empty LZW stream
+                gif.extend_from_slice(&[
+                    0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4C,
+                    0x01, 0x00,
+                ]);
+            }
+            gif.push(0x3B);
+            gif
+        }
+        AdversarialBombClass::B7IsobmffGridBoxLoop => {
+            let mut iso = Vec::new();
+            // ftyp box (20 bytes)
+            iso.extend_from_slice(&20u32.to_be_bytes());
+            iso.extend_from_slice(b"ftypavif\0\0\0\0avif");
+            // meta box with zero-size / recursive box and huge iloc extent
+            iso.extend_from_slice(&0u32.to_be_bytes()); // size = 0 (to EOF)
+            iso.extend_from_slice(b"meta\0\0\0\0");
+            // iloc box claiming 64-bit overflow offset
+            iso.extend_from_slice(&36u32.to_be_bytes());
+            iso.extend_from_slice(b"iloc\x01\x00\x00\x00\x88\x00\x00\x01");
+            iso.extend_from_slice(&1u16.to_be_bytes());
+            iso.extend_from_slice(&0u16.to_be_bytes());
+            iso.extend_from_slice(&0xffff_ffff_ffff_fff0u64.to_be_bytes());
+            iso.extend_from_slice(&0x00ff_ffffu32.to_be_bytes());
+            // grid payload 255x255 tiles
+            iso.extend_from_slice(&[0x00, 0x00, 255, 255]);
+            iso
+        }
+        AdversarialBombClass::B8JxlModularAmp => {
+            let mut jxl = Vec::new();
+            // Bare JXL codestream signature + large dimension bits + modular squeeze marker
+            jxl.extend_from_slice(&[0xFF, 0x0A]);
+            jxl.extend_from_slice(&[0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x00, 0x00]);
+            jxl.extend_from_slice(b"JXL_MODULAR_AMP_BOMB_V1");
+            jxl
+        }
+        AdversarialBombClass::B9ExrCorruptChunk => {
+            let mut exr = Vec::new();
+            exr.extend_from_slice(&[0x76, 0x2F, 0x31, 0x01]); // magic
+            exr.extend_from_slice(&2u32.to_le_bytes()); // version 2 single-part scanline
+            // dataWindow attribute claiming 65536x65536 box2i
+            exr.extend_from_slice(b"dataWindow\0box2i\0");
+            exr.extend_from_slice(&16u32.to_le_bytes());
+            exr.extend_from_slice(&0i32.to_le_bytes());
+            exr.extend_from_slice(&0i32.to_le_bytes());
+            exr.extend_from_slice(&65535i32.to_le_bytes());
+            exr.extend_from_slice(&65535i32.to_le_bytes());
+            exr.push(0); // end of header
+            // Corrupt offset table pointing far past EOF
+            exr.extend_from_slice(&0x7fff_ffff_0000_0000u64.to_le_bytes());
+            exr
+        }
+        AdversarialBombClass::B10TruncatedOrOpcodeOverflow => {
+            let mut dng = Vec::new();
+            dng.extend_from_slice(b"II*\0");
+            dng.extend_from_slice(&8u32.to_le_bytes());
+            dng.extend_from_slice(&1u16.to_le_bytes());
+            // DNG OpcodeList1 (0xC740) with byte count 0x7fff_ffff and truncated payload
+            dng.extend_from_slice(&0xC740u16.to_le_bytes());
+            dng.extend_from_slice(&7u16.to_le_bytes()); // UNDEFINED
+            dng.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
+            dng.extend_from_slice(&26u32.to_le_bytes());
+            dng.extend_from_slice(&0u32.to_le_bytes());
+            dng.extend_from_slice(&0x7fff_ffffu32.to_be_bytes()); // opcode count overflow, truncated!
+            dng
+        }
+        AdversarialBombClass::OssFuzz | AdversarialBombClass::DamagedCorpus => {
+            b"\x89PNG\r\n\x1a\nTRUNCATED_OSS_FUZZ_SEED".to_vec()
+        }
+    };
+    if bytes.len() >= 16 * 1024 {
+        bail!("adversarial bomb fixture exceeded 16 KiB safety cap");
+    }
+    Ok(bytes)
+}
+
+// ============================================================================
+// Sync (Local & Remote SSH / rsync NVMe Mirror)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSyncOutcome {
+    pub host: String,
+    pub remote_dir: String,
+    pub command_preview: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub corpus_report: CorpusProcureReport,
+    pub dry_run: bool,
+    pub targets: Vec<HostSyncOutcome>,
+}
+
+pub fn sync_corpus(
+    manifest_path: &Path,
+    cache_dir: &Path,
+    slice: SliceFilter,
+    hosts: &[String],
+    remote_dir: &Path,
+    bundle_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<SyncReport> {
+    let corpus_report = procure_corpus(manifest_path, cache_dir, slice, &[], None)?;
+    let target_hosts = if hosts.is_empty() {
+        vec!["local".to_string()]
+    } else {
+        hosts.to_vec()
+    };
+
+    let mut targets = Vec::with_capacity(target_hosts.len());
+    for host in &target_hosts {
+        let remote_str = remote_dir.to_string_lossy();
+        if host.eq_ignore_ascii_case("local") || host == "localhost" {
+            let cmd = format!("copy/verify {} -> {remote_str}", cache_dir.display());
+            if !dry_run {
+                fs::create_dir_all(remote_dir)?;
+                for asset in &corpus_report.verified_assets {
+                    let dst = remote_dir.join(&asset.rel_path);
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let src = Path::new(&asset.cas_path);
+                    if !(dst.is_file()
+                        && verify_file_sha256(&dst, &asset.sha256, asset.byte_len).is_ok())
+                    {
+                        fs::copy(src, &dst)?;
+                    }
+                }
+            }
+            targets.push(HostSyncOutcome {
+                host: host.clone(),
+                remote_dir: remote_str.to_string(),
+                command_preview: cmd,
+                status: if dry_run {
+                    "dry_run".to_string()
+                } else {
+                    "synced_local".to_string()
+                },
+            });
+            continue;
+        }
+
+        let ssh_target = host.strip_prefix("ssh://").unwrap_or(host);
+        let src_slash = format!("{}/", cache_dir.to_string_lossy().trim_end_matches('/'));
+        let dst_spec = format!("{ssh_target}:{}/", remote_str.trim_end_matches('/'));
+        let mut preview = format!(
+            "ssh -o BatchMode=yes {ssh_target} mkdir -p {remote_str} && rsync -az --checksum {src_slash} {dst_spec}"
+        );
+        if let Some(b) = bundle_dir {
+            preview.push_str(&format!(
+                " && rsync -az --checksum {}/ {ssh_target}:{}/bundle/",
+                b.to_string_lossy().trim_end_matches('/'),
+                remote_str.trim_end_matches('/')
+            ));
+        }
+
+        if !dry_run {
+            let mk = Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    ssh_target,
+                    "mkdir",
+                    "-p",
+                    &remote_str,
+                ])
+                .output()
+                .with_context(|| format!("creating remote dir on {ssh_target}"))?;
+            if !mk.status.success() {
+                bail!(
+                    "remote mkdir failed on {ssh_target}: {}",
+                    String::from_utf8_lossy(&mk.stderr).trim()
+                );
+            }
+
+            let rs = Command::new("rsync")
+                .args(["-az", "--checksum", &src_slash, &dst_spec])
+                .output()
+                .with_context(|| format!("running rsync to {dst_spec}"))?;
+            if !rs.status.success() {
+                bail!(
+                    "rsync failed to {dst_spec}: {}",
+                    String::from_utf8_lossy(&rs.stderr).trim()
+                );
+            }
+        }
+
+        targets.push(HostSyncOutcome {
+            host: host.clone(),
+            remote_dir: remote_str.to_string(),
+            command_preview: preview,
+            status: if dry_run {
+                "dry_run".to_string()
+            } else {
+                "synced_ssh_rsync".to_string()
+            },
+        });
+    }
+
+    Ok(SyncReport {
+        corpus_report,
+        dry_run,
+        targets,
+    })
+}
+
+// ============================================================================
+// Baseline Code / Binary Procurement (`configs/bench/baselines/*.toml`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeStrategy {
+    ProbeSystem,
+    CargoBuild,
+    GitCmake,
+    TarballSha256,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BinaryRecipe {
+    pub binary_id: String,
+    pub strategy: RecipeStrategy,
+    #[serde(default)]
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub crate_name: Option<String>,
+    #[serde(default)]
+    pub manifest_path: Option<PathBuf>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
+    pub git_rev: Option<String>,
+    #[serde(default)]
+    pub cmake_args: Vec<String>,
+    #[serde(default)]
+    pub tarball_url: Option<String>,
+    #[serde(default)]
+    pub tarball_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaselineRecipeFile {
+    pub schema_version: String,
+    pub bundle_id: String,
+    pub binaries: Vec<BinarySpec>,
+    #[serde(default)]
+    pub recipes: Vec<BinaryRecipe>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcuredBinaryStatus {
+    pub binary_id: String,
+    pub bundle_id: String,
+    pub strategy: String,
+    pub status: String,
+    pub executable_path: Option<String>,
+    pub binary_spec_sha256: String,
+    pub binary: BinarySpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaselinesProcureReport {
+    pub binaries: Vec<ProcuredBinaryStatus>,
+}
+
+pub fn procure_baselines(
+    paths: &[PathBuf],
+    execute_build: bool,
+    work_dir: &Path,
+) -> Result<BaselinesProcureReport> {
+    let files = collect_toml_files(paths)?;
+    let mut results = Vec::new();
+
+    for file in files {
+        let raw = fs::read_to_string(&file)
+            .with_context(|| format!("reading baseline file {}", file.display()))?;
+        // Ensure strict compatibility with libimg-bench-schema::BaselineManifest
+        let _manifest_check = BaselineManifest::from_toml_str(&raw)
+            .with_context(|| format!("validating BaselineManifest {}", file.display()))?;
+        let parsed: BaselineRecipeFile = toml::from_str(&raw)
+            .with_context(|| format!("parsing recipes in {}", file.display()))?;
+
+        let recipe_map: BTreeMap<&str, &BinaryRecipe> = parsed
+            .recipes
+            .iter()
+            .map(|r| (r.binary_id.as_str(), r))
+            .collect();
+
+        for bin in parsed.binaries {
+            let recipe = recipe_map.get(bin.binary_id.as_str()).copied();
+            let status =
+                procure_one_binary(&parsed.bundle_id, bin, recipe, execute_build, work_dir)?;
+            results.push(status);
+        }
+    }
+
+    Ok(BaselinesProcureReport { binaries: results })
+}
+
+fn collect_toml_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(p)
+                .with_context(|| format!("reading dir {}", p.display()))?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|f| f.extension().is_some_and(|e| e == "toml"))
+                .collect();
+            entries.sort();
+            files.extend(entries);
+        } else {
+            files.push(p.clone());
+        }
+    }
+    Ok(files)
+}
+
+fn procure_one_binary(
+    bundle_id: &str,
+    mut bin: BinarySpec,
+    recipe: Option<&BinaryRecipe>,
+    execute_build: bool,
+    work_dir: &Path,
+) -> Result<ProcuredBinaryStatus> {
+    let now_utc = Utc::now().to_rfc3339();
+    let strategy_label = recipe
+        .map(|r| match r.strategy {
+            RecipeStrategy::ProbeSystem => "probe_system",
+            RecipeStrategy::CargoBuild => "cargo_build",
+            RecipeStrategy::GitCmake => "git_cmake",
+            RecipeStrategy::TarballSha256 => "tarball_sha256",
+        })
+        .unwrap_or("declarative_spec");
+
+    let mut exec_path: Option<PathBuf> = None;
+    let mut status_msg = "declarative_validated".to_string();
+
+    if let Some(rec) = recipe {
+        match rec.strategy {
+            RecipeStrategy::ProbeSystem => {
+                let exe_name = rec.executable.as_deref().unwrap_or(&bin.library_name);
+                if let Some(found) = find_in_path(exe_name) {
+                    exec_path = Some(found);
+                    status_msg = "probed_system".to_string();
+                } else {
+                    status_msg = "not_found_in_path".to_string();
+                }
+            }
+            RecipeStrategy::CargoBuild => {
+                if let Some(exe_name) = rec.executable.as_deref()
+                    && let Some(found) = find_in_path(exe_name)
+                {
+                    exec_path = Some(found);
+                    status_msg = "probed_existing".to_string();
+                } else if execute_build {
+                    let manifest = rec
+                        .manifest_path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("Cargo.toml"));
+                    let mut cmd = Command::new("cargo");
+                    cmd.args(["build", "--release", "--offline", "--manifest-path"]);
+                    cmd.arg(&manifest);
+                    if let Some(pkg) = &rec.crate_name {
+                        cmd.args(["-p", pkg]);
+                    }
+                    if !rec.features.is_empty() {
+                        cmd.args(["--features", &rec.features.join(",")]);
+                    }
+                    let out = cmd.output().context("running cargo build")?;
+                    if !out.status.success() {
+                        bail!(
+                            "cargo_build failed for {}: {}",
+                            bin.binary_id,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                    status_msg = "built_cargo".to_string();
+                } else {
+                    status_msg = "planned_cargo_build".to_string();
+                }
+            }
+            RecipeStrategy::GitCmake => {
+                if let Some(exe_name) = rec.executable.as_deref()
+                    && let Some(found) = find_in_path(exe_name)
+                {
+                    exec_path = Some(found);
+                    status_msg = "probed_system".to_string();
+                } else if execute_build {
+                    status_msg = run_git_cmake_recipe(rec, work_dir)?;
+                } else {
+                    status_msg = "planned_git_cmake".to_string();
+                }
+            }
+            RecipeStrategy::TarballSha256 => {
+                if let Some(url) = &rec.tarball_url
+                    && let Some(expected_sha) = &rec.tarball_sha256
+                {
+                    if execute_build {
+                        let bytes = fetch_url_bytes(url)?;
+                        let actual = sha256_bytes(&bytes);
+                        if &actual != expected_sha {
+                            bail!(
+                                "tarball SHA-256 mismatch for {}: expected {expected_sha}, got {actual}",
+                                bin.binary_id
+                            );
+                        }
+                        let dst = work_dir.join(format!("{}.tar", bin.binary_id));
+                        write_atomic(&dst, &bytes)?;
+                        status_msg = "fetched_verified_tarball".to_string();
+                    } else {
+                        status_msg = "planned_tarball_sha256".to_string();
+                    }
+                } else {
+                    status_msg = "missing_tarball_metadata".to_string();
+                }
+            }
+        }
+    }
+
+    if let Some(ref exe) = exec_path {
+        bin.build.binary_sha256 = Some(sha256_file(exe)?);
+        bin.build.build_timestamp_utc = Some(now_utc.clone());
+        let ver_args: Vec<&str> = recipe
+            .filter(|r| !r.version_args.is_empty())
+            .map(|r| r.version_args.iter().map(String::as_str).collect())
+            .unwrap_or_else(|| vec!["--version"]);
+        if let Ok(out) = Command::new(exe).args(&ver_args).output() {
+            let text = if out.stdout.is_empty() {
+                String::from_utf8_lossy(&out.stderr).to_string()
+            } else {
+                String::from_utf8_lossy(&out.stdout).to_string()
+            };
+            if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                bin.version_or_commit = first.chars().take(120).collect();
+            }
+        }
+        let deps = inspect_linked_libs(exe);
+        if !deps.is_empty() {
+            bin.build.linked_deps = deps;
+        }
+    }
+
+    if bin.build.git_commit.is_none()
+        && let Some((commit, dirty)) = probe_git_provenance(Path::new("."))
+    {
+        bin.build.git_commit = Some(commit);
+        bin.build.git_dirty = Some(dirty);
+    }
+    if bin.build.target_triple.is_none() {
+        bin.build.target_triple = Some(format!(
+            "{}-{}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        ));
+    }
+    if bin.build.build_timestamp_utc.is_none() {
+        bin.build.build_timestamp_utc = Some(now_utc);
+    }
+
+    let binary_spec_sha256 = bin.canonical_sha256()?;
+    Ok(ProcuredBinaryStatus {
+        binary_id: bin.binary_id.clone(),
+        bundle_id: bundle_id.to_string(),
+        strategy: strategy_label.to_string(),
+        status: status_msg,
+        executable_path: exec_path.map(|p| p.to_string_lossy().to_string()),
+        binary_spec_sha256,
+        binary: bin,
+    })
+}
+
+fn run_git_cmake_recipe(rec: &BinaryRecipe, work_dir: &Path) -> Result<String> {
+    let url = rec
+        .git_url
+        .as_deref()
+        .context("git_cmake recipe requires git_url")?;
+    let rev = rec
+        .git_rev
+        .as_deref()
+        .context("git_cmake recipe requires git_rev")?;
+    let src_dir = work_dir.join(&rec.binary_id).join("src");
+    let build_dir = work_dir.join(&rec.binary_id).join("build");
+    fs::create_dir_all(&src_dir)?;
+    fs::create_dir_all(&build_dir)?;
+
+    if !src_dir.join(".git").exists() {
+        let out = Command::new("git")
+            .args(["clone", "--no-checkout", url])
+            .arg(&src_dir)
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "git clone failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    let co = Command::new("git")
+        .current_dir(&src_dir)
+        .args(["checkout", rev])
+        .output()?;
+    if !co.status.success() {
+        bail!(
+            "git checkout {rev} failed: {}",
+            String::from_utf8_lossy(&co.stderr).trim()
+        );
+    }
+
+    let mut cmake_cmd = Command::new("cmake");
+    cmake_cmd.arg("-S").arg(&src_dir).arg("-B").arg(&build_dir);
+    cmake_cmd.args(&rec.cmake_args);
+    let cfg = cmake_cmd.output()?;
+    if !cfg.status.success() {
+        bail!(
+            "cmake configure failed: {}",
+            String::from_utf8_lossy(&cfg.stderr).trim()
+        );
+    }
+    let bld = Command::new("cmake")
+        .arg("--build")
+        .arg(&build_dir)
+        .arg("--parallel")
+        .output()?;
+    if !bld.status.success() {
+        bail!(
+            "cmake build failed: {}",
+            String::from_utf8_lossy(&bld.stderr).trim()
+        );
+    }
+    Ok("built_git_cmake".to_string())
+}
+
+pub fn inspect_linked_libs(exe: &Path) -> Vec<LinkedDepSpec> {
+    if std::env::consts::OS == "macos" {
+        if let Ok(out) = Command::new("otool").arg("-L").arg(exe).output()
+            && out.status.success()
+        {
+            return parse_otool_output(&String::from_utf8_lossy(&out.stdout));
+        }
+        return Vec::new();
+    }
+    if let Ok(out) = Command::new("ldd").arg(exe).output()
+        && out.status.success()
+    {
+        return parse_ldd_output(&String::from_utf8_lossy(&out.stdout));
+    }
+    Vec::new()
+}
+
+pub fn parse_ldd_output(raw: &str) -> Vec<LinkedDepSpec> {
+    let mut deps = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains("linux-vdso") {
+            continue;
+        }
+        let (name_part, path_part) = if let Some((lhs, rhs)) = trimmed.split_once("=>") {
+            let path = rhs.split_whitespace().next().unwrap_or("");
+            (lhs.trim(), path)
+        } else {
+            let path = trimmed.split_whitespace().next().unwrap_or("");
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path);
+            (name, path)
+        };
+        if path_part.starts_with('/') {
+            let lib_path = Path::new(path_part);
+            let sha = lib_path
+                .is_file()
+                .then(|| sha256_file(lib_path).ok())
+                .flatten();
+            deps.push(LinkedDepSpec {
+                name: name_part.to_string(),
+                version_or_commit: path_part.to_string(),
+                sha256: sha,
+                license: "system".to_string(),
+            });
+        }
+    }
+    deps
+}
+
+pub fn parse_otool_output(raw: &str) -> Vec<LinkedDepSpec> {
+    let mut deps = Vec::new();
+    for line in raw.lines().skip(1) {
+        let trimmed = line.trim();
+        if let Some(path_part) = trimmed.split_whitespace().next()
+            && !path_part.is_empty()
+        {
+            let name = Path::new(path_part)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path_part)
+                .to_string();
+            deps.push(LinkedDepSpec {
+                name,
+                version_or_commit: path_part.to_string(),
+                sha256: None,
+                license: "system".to_string(),
+            });
+        }
+    }
+    deps
+}
+
+fn probe_git_provenance(dir: &Path) -> Option<(String, bool)> {
+    let rev = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !rev.status.success() {
+        return None;
+    }
+    let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    let status = Command::new("git")
+        .current_dir(dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()?;
+    let dirty = !String::from_utf8_lossy(&status.stdout).trim().is_empty();
+    Some((commit, dirty))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sparse_mask_and_bomb_generators_are_deterministic_and_bounded() {
+        let m1 = gen_sparse_mask(
+            512,
+            512,
+            MaskTopology::T2,
+            0.1,
+            MaskKind::AlphaU8,
+            Some(8),
+            42,
+        );
+        let m2 = gen_sparse_mask(
+            512,
+            512,
+            MaskTopology::T2,
+            0.1,
+            MaskKind::AlphaU8,
+            Some(8),
+            42,
+        );
+        assert_eq!(m1, m2);
+        assert!(m1.starts_with(b"LIMBMASK"));
+
+        for class in [
+            AdversarialBombClass::B1PngDeflate,
+            AdversarialBombClass::B2ExtremeAspectOverflow,
+            AdversarialBombClass::B3JpegScanBomb,
+            AdversarialBombClass::B4CyclicIfdChain,
+            AdversarialBombClass::B5MetadataChunkBomb,
+            AdversarialBombClass::B6AnimatedFrameBomb,
+            AdversarialBombClass::B7IsobmffGridBoxLoop,
+            AdversarialBombClass::B8JxlModularAmp,
+            AdversarialBombClass::B9ExrCorruptChunk,
+            AdversarialBombClass::B10TruncatedOrOpcodeOverflow,
+        ] {
+            let b = gen_adversarial_bomb(class).unwrap();
+            assert!(!b.is_empty());
+            assert!(b.len() < 16 * 1024);
+        }
+    }
+
+    #[test]
+    fn procure_corpus_fails_hard_on_sha256_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let manifest_path = tmp.path().join("corpus.lock.toml");
+        let cache_dir = tmp.path().join("cache");
+        let bad_toml = r#"
+schema_version = "libimg.bench.corpus.v1"
+
+[[assets]]
+asset_id = "bad_bomb"
+slice = "adversarial"
+rel_path = "bombs/b2.png"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+byte_len = 57
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "png"
+format_variant = "bomb"
+bitstream_tier = "C-"
+width = 1
+height = 100000000
+bomb_class = "b2_extreme_aspect_overflow"
+
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b2_extreme_aspect_overflow" }
+"#;
+        fs::write(&manifest_path, bad_toml).unwrap();
+        let err =
+            procure_corpus(&manifest_path, &cache_dir, SliceFilter::All, &[], None).unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+    }
+
+    #[test]
+    fn parse_ldd_and_otool_extract_deps() {
+        let ldd = "\
+\tlinux-vdso.so.1 (0x00007fff)
+\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f12)
+\t/lib64/ld-linux-x86-64.so.2 (0x00007f99)
+";
+        let deps = parse_ldd_output(ldd);
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].name, "libc.so.6");
+
+        let otool =
+            "/usr/bin/vips:\n\t/opt/homebrew/lib/libvips.42.dylib (compatibility version 42.0.0)\n";
+        let odeps = parse_otool_output(otool);
+        assert_eq!(odeps.len(), 1);
+        assert_eq!(odeps[0].name, "libvips.42.dylib");
+    }
+}

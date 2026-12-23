@@ -1,0 +1,373 @@
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use libimg_bench::doctor::{CalibrationMode, DEFAULT_BUNDLE_PREFIX, DoctorOptions, run_doctor};
+use libimg_bench::ingest::ingest_paths;
+use libimg_bench::procure::{SliceFilter, procure_baselines, procure_corpus, sync_corpus};
+use libimg_bench::report::{
+    ReportFormat, ReportOptions, ReportView, generate_report, render_report,
+};
+use libimg_bench::runner::{run_stub, worker_stub};
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "libimg-bench",
+    version,
+    about = "Declarative benchmark harness CLI (doctor, procure, sync, ingest, report) for libimg"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: TopCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum TopCommand {
+    /// Alias group allowing `libimg-bench bench <subcmd>`
+    Bench {
+        #[command(subcommand)]
+        command: BenchCommand,
+    },
+    /// Probe local or remote SSH hosts, calibrate timer/bandwidth proxies, and discover tools
+    Doctor(DoctorArgs),
+    /// Materialize/verify corpus assets or probe/build declarative baseline binaries
+    Procure(ProcureArgs),
+    /// Push CAS-verified corpus assets (and optional bundles) to local or SSH worker NVMe dirs
+    Sync(SyncArgs),
+    /// Transactionally ingest JSONL/JSON/TOML BenchRecords into data/benchmarks.sqlite
+    Ingest(IngestArgs),
+    /// Query SQLite views, enforce tier/mode/host separation, and grade H1-H11 gates
+    Report(ReportArgs),
+    /// Expand and execute declarative TrialSpec matrices (Step 3 hook)
+    Run(RunArgs),
+    /// Headless stdio worker endpoint invoked over SSH (Step 3 hook)
+    Worker(WorkerArgs),
+}
+
+#[derive(Subcommand, Debug)]
+enum BenchCommand {
+    Doctor(DoctorArgs),
+    Procure(ProcureArgs),
+    Sync(SyncArgs),
+    Ingest(IngestArgs),
+    Report(ReportArgs),
+    Run(RunArgs),
+    Worker(WorkerArgs),
+}
+
+#[derive(Args, Debug)]
+struct DoctorArgs {
+    /// Comma-separated targets (`local` or `[ssh://]user@host`)
+    #[arg(long = "hosts", alias = "host", value_delimiter = ',')]
+    hosts: Vec<String>,
+    /// Optional competitor bundle prefix to scan
+    #[arg(long, default_value = DEFAULT_BUNDLE_PREFIX)]
+    bundle: PathBuf,
+    /// Run quick calibration proxy (default)
+    #[arg(long)]
+    quick: bool,
+    /// Run full >LLC calibration proxy
+    #[arg(long)]
+    calibrate: bool,
+    /// Skip micro-calibration completely
+    #[arg(long)]
+    no_calibrate: bool,
+    /// Baseline manifest TOML files or directories to verify against discovered binaries
+    #[arg(long = "baselines")]
+    baselines: Vec<PathBuf>,
+    /// Output format (`json` or `toml`)
+    #[arg(long, default_value = "json")]
+    format: String,
+    /// Write output to a file instead of stdout
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct ProcureArgs {
+    /// Corpus manifest TOML (`configs/bench/corpus.lock.toml`)
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    /// Corpus slice filter (`all`, `ci_fast`, `full`, `adversarial`, `synthetic_and_bombs`)
+    #[arg(long, default_value = "synthetic_and_bombs")]
+    slice: String,
+    /// Local CAS & materialized corpus cache directory
+    #[arg(long, default_value = "data/corpus_cache")]
+    cache_dir: PathBuf,
+    /// Restrict procurement to specific asset IDs
+    #[arg(long = "asset", value_delimiter = ',')]
+    assets: Vec<String>,
+    /// Emit validated InputSpec JSONL sidecar for procured corpus assets
+    #[arg(long)]
+    emit_inputs: Option<PathBuf>,
+    /// Declarative baseline recipe TOML files or directories (`configs/bench/baselines`)
+    #[arg(long = "baselines")]
+    baselines: Vec<PathBuf>,
+    /// Actually run `cargo_build`/`git_cmake`/`tarball_sha256` builds instead of probe/plan only
+    #[arg(long)]
+    build: bool,
+    /// Build scratch directory for procured source builds
+    #[arg(long, default_value = "baselines")]
+    work_dir: PathBuf,
+    /// Write JSON report to file instead of stdout
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct SyncArgs {
+    /// Corpus manifest TOML
+    #[arg(long, default_value = "configs/bench/corpus.lock.toml")]
+    manifest: PathBuf,
+    /// Corpus slice filter (`all`, `ci_fast`, `full`, `adversarial`, `synthetic_and_bombs`)
+    #[arg(long, default_value = "synthetic_and_bombs")]
+    slice: String,
+    /// Local CAS cache directory
+    #[arg(long, default_value = "data/corpus_cache")]
+    cache_dir: PathBuf,
+    /// Target hosts (`local` or `[ssh://]user@host`, comma-separated)
+    #[arg(long = "hosts", alias = "host", value_delimiter = ',')]
+    hosts: Vec<String>,
+    /// Destination NVMe corpus directory on target hosts
+    #[arg(long, default_value = "/opt/libimg-bench/corpus")]
+    remote_dir: PathBuf,
+    /// Optional local bundle directory to sync alongside corpus
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+    /// Verify local CAS and print sync plan without executing SSH/rsync
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+struct IngestArgs {
+    /// Input JSONL/JSON/TOML files or directories
+    #[arg(long = "in", required = true)]
+    inputs: Vec<PathBuf>,
+    /// Target SQLite telemetry database (`journal_mode=DELETE`)
+    #[arg(long, default_value = "data/benchmarks.sqlite")]
+    db: PathBuf,
+    /// Optional run_id filter
+    #[arg(long)]
+    run_id: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct ReportArgs {
+    /// SQLite telemetry database path
+    #[arg(long, default_value = "data/benchmarks.sqlite")]
+    db: PathBuf,
+    /// Optional JSONL/JSON/TOML inputs to ingest into an ephemeral in-memory DB instead of `--db`
+    #[arg(long = "in")]
+    inputs: Vec<PathBuf>,
+    /// View to render (`leaderboard`, `corpus_rates`, `pareto`, `regression`, `wasm`, `safety`, `all`)
+    #[arg(long, default_value = "leaderboard")]
+    view: String,
+    /// Output format (`md`, `json`, `csv`)
+    #[arg(long, default_value = "md")]
+    format: String,
+    /// Filter to a single tier (`micro_kernel`, `pipeline`, `e2e_serving`)
+    #[arg(long)]
+    tier: Option<String>,
+    /// Filter to a single comparison mode (`bit_exact`, `kernel_equivalent`, `task_equivalent`)
+    #[arg(long)]
+    comparison_mode: Option<String>,
+    /// Filter to a single host machine_id
+    #[arg(long)]
+    host_id: Option<String>,
+    /// Baseline binary_id for within-stratum ratio calculation
+    #[arg(long)]
+    baseline: Option<String>,
+    /// Evaluate H1-H11 falsification hypothesis gates
+    #[arg(long)]
+    check_hypotheses: bool,
+    /// Fail when any hypothesis gate is INSUFFICIENT_DATA as well as FAIL
+    #[arg(long)]
+    require_all_gates: bool,
+    /// Fail if results span more than one (tier, comparison_mode, host_id) stratum without filters
+    #[arg(long)]
+    strict_single_stratum: bool,
+    /// Optional output file
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct RunArgs {
+    #[arg(long)]
+    trials: PathBuf,
+    #[arg(long = "host", value_delimiter = ',')]
+    hosts: Vec<String>,
+    #[arg(long = "passes", value_delimiter = ',')]
+    passes: Vec<String>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct WorkerArgs {
+    #[arg(long)]
+    stdio: bool,
+    #[arg(long, default_value = "data/worker_tmp")]
+    work_dir: PathBuf,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    let cmd = match cli.command {
+        TopCommand::Bench { command } => command,
+        TopCommand::Doctor(a) => BenchCommand::Doctor(a),
+        TopCommand::Procure(a) => BenchCommand::Procure(a),
+        TopCommand::Sync(a) => BenchCommand::Sync(a),
+        TopCommand::Ingest(a) => BenchCommand::Ingest(a),
+        TopCommand::Report(a) => BenchCommand::Report(a),
+        TopCommand::Run(a) => BenchCommand::Run(a),
+        TopCommand::Worker(a) => BenchCommand::Worker(a),
+    };
+
+    match cmd {
+        BenchCommand::Doctor(args) => {
+            let calibration = if args.no_calibrate {
+                CalibrationMode::None
+            } else if args.calibrate {
+                CalibrationMode::Full
+            } else {
+                CalibrationMode::Quick
+            };
+            let opts = DoctorOptions {
+                hosts: args.hosts,
+                bundle_prefix: args.bundle,
+                calibration,
+                baseline_paths: args.baselines,
+            };
+            let report = run_doctor(&opts)?;
+            let rendered = match args.format.as_str() {
+                "json" => serde_json::to_string_pretty(&report)?,
+                "toml" => toml::to_string_pretty(&report)?,
+                other => bail!("unsupported doctor --format '{other}' (expected json or toml)"),
+            };
+            emit_output(&rendered, args.out.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        BenchCommand::Procure(args) => {
+            let slice = SliceFilter::parse(&args.slice)?;
+            let manifest_path = if args.manifest.is_some() || args.baselines.is_empty() {
+                Some(
+                    args.manifest
+                        .unwrap_or_else(|| PathBuf::from("configs/bench/corpus.lock.toml")),
+                )
+            } else {
+                None
+            };
+
+            let corpus = if let Some(ref mp) = manifest_path {
+                Some(procure_corpus(
+                    mp,
+                    &args.cache_dir,
+                    slice,
+                    &args.assets,
+                    args.emit_inputs.as_deref(),
+                )?)
+            } else {
+                None
+            };
+
+            let baselines = if !args.baselines.is_empty() {
+                Some(procure_baselines(
+                    &args.baselines,
+                    args.build,
+                    &args.work_dir,
+                )?)
+            } else {
+                None
+            };
+
+            let combined = serde_json::json!({
+                "corpus": corpus,
+                "baselines": baselines,
+            });
+            emit_output(
+                &serde_json::to_string_pretty(&combined)?,
+                args.out.as_deref(),
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        BenchCommand::Sync(args) => {
+            let slice = SliceFilter::parse(&args.slice)?;
+            let rep = sync_corpus(
+                &args.manifest,
+                &args.cache_dir,
+                slice,
+                &args.hosts,
+                &args.remote_dir,
+                args.bundle.as_deref(),
+                args.dry_run,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        BenchCommand::Ingest(args) => {
+            let summary = ingest_paths(&args.inputs, &args.db, args.run_id.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        BenchCommand::Report(args) => {
+            let opts = ReportOptions {
+                db_path: args.inputs.is_empty().then_some(args.db),
+                jsonl_inputs: args.inputs,
+                view: ReportView::parse(&args.view)?,
+                format: ReportFormat::parse(&args.format)?,
+                tier: args.tier,
+                comparison_mode: args.comparison_mode,
+                host_id: args.host_id,
+                baseline: args.baseline,
+                check_hypotheses: args.check_hypotheses,
+                require_all_gates: args.require_all_gates,
+                strict_single_stratum: args.strict_single_stratum,
+            };
+            let output = generate_report(&opts)?;
+            let rendered = render_report(&output, &opts)?;
+            emit_output(&rendered, args.out.as_deref())?;
+            if output.any_gate_failed {
+                Ok(ExitCode::from(2))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+        BenchCommand::Run(args) => {
+            let rep = run_stub(&args.trials, &args.hosts, &args.passes, args.out.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        BenchCommand::Worker(args) => {
+            let msg = worker_stub(args.stdio, &args.work_dir)?;
+            println!("{msg}");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn emit_output(content: &str, out_path: Option<&std::path::Path>) -> Result<()> {
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(p, format!("{content}\n")).with_context(|| format!("writing {}", p.display()))?;
+    } else {
+        println!("{content}");
+    }
+    Ok(())
+}

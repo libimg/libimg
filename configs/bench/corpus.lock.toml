@@ -1,0 +1,550 @@
+schema_version = "libimg.bench.corpus.v1"
+
+[[assets]]
+asset_id = "syn_s0_gradient_ppm"
+slice = "ci_fast"
+rel_path = "synthetic/s0_gradient_256x256.ppm"
+sha256 = "86778e0a04577083c737244893493649c95d506eb532331bf2f9c2399eb182db"
+byte_len = 196623
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "pnm"
+format_variant = "ppm_p6"
+bitstream_tier = "A"
+width = 256
+height = 256
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_ppm", pattern = "gradient", seed = 20261223 }
+
+[[assets]]
+asset_id = "syn_s0_checker_png"
+slice = "ci_fast"
+rel_path = "synthetic/s0_checker_256x256.png"
+sha256 = "060ac94ee0b6182c1eeb545323f01356544198f11610e25ea5c51695035e0c7d"
+byte_len = 6411
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "png"
+format_variant = "rgb_8bit"
+bitstream_tier = "B"
+width = 256
+height = 256
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_png", pattern = "checkerboard", seed = 20261223 }
+
+[[assets]]
+asset_id = "syn_s1_uialpha_png"
+slice = "ci_fast"
+rel_path = "synthetic/s1_uialpha_512x512.png"
+sha256 = "4da6894ed36478b13a016db7566c440636d6e77f57ecfd971162996e9afce5c7"
+byte_len = 145157
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "png"
+format_variant = "rgba_8bit"
+bitstream_tier = "B"
+width = 512
+height = 512
+channels = 4
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "straight"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_png", pattern = "ui_alpha", seed = 20261223 }
+
+[[assets]]
+asset_id = "syn_s2_noise_png"
+slice = "ci_fast"
+rel_path = "synthetic/s2_noise_1920x1080.png"
+sha256 = "cba68d3a40983a443914f4ce83595658b9adb5350f8dc6e83766f28b65a814ce"
+byte_len = 6227549
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "png"
+format_variant = "rgb_8bit"
+bitstream_tier = "B"
+width = 1920
+height = 1080
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_png", pattern = "noise", seed = 20261223 }
+
+[[assets]]
+asset_id = "syn_s3_gradient_png"
+slice = "full"
+rel_path = "synthetic/s3_gradient_9504x6336.png"
+sha256 = "3fb378570f14c3721ae390ebeac8cbef7a5c3edf971baf59c07c788bd9343d47"
+byte_len = 143000868
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "png"
+format_variant = "rgb_8bit"
+bitstream_tier = "B"
+width = 9504
+height = 6336
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_png", pattern = "gradient", seed = 20261223 }
+
+[[assets]]
+asset_id = "syn_s4_checker_png"
+slice = "full"
+rel_path = "synthetic/s4_checker_10000x10000.png"
+sha256 = "680fb990c67bc3749e70cf2fa321c13bad3297357c3b67c2d863011e7be721d8"
+byte_len = 14798378
+license = "CC0-1.0"
+size_class = "S4"
+format_family = "png"
+format_variant = "rgb_8bit"
+bitstream_tier = "B"
+width = 10000
+height = 10000
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_png", pattern = "checkerboard", seed = 20261223 }
+
+[[assets]]
+asset_id = "syn_strip_2x65536_ppm"
+slice = "ci_fast"
+rel_path = "synthetic/strip_2x65536.ppm"
+sha256 = "e0a1e4582f5ab57784bcc24e1a82f0e3f97cdbde4ccdc3b6995fd57730f2be12"
+byte_len = 393231
+license = "CC0-1.0"
+size_class = "strip"
+format_family = "pnm"
+format_variant = "ppm_p6"
+bitstream_tier = "A"
+width = 2
+height = 65536
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_ppm", pattern = "gradient", seed = 20261224 }
+
+[[assets]]
+asset_id = "syn_strip_65536x2_ppm"
+slice = "ci_fast"
+rel_path = "synthetic/strip_65536x2.ppm"
+sha256 = "0b2da7b17132fce8aa8746dbf3c24479607eb7128e395d90d41b9224639f081d"
+byte_len = 393231
+license = "CC0-1.0"
+size_class = "strip"
+format_family = "pnm"
+format_variant = "ppm_p6"
+bitstream_tier = "A"
+width = 65536
+height = 2
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_ppm", pattern = "gradient", seed = 20261225 }
+
+[[assets]]
+asset_id = "syn_s1_raw_bayer"
+slice = "ci_fast"
+rel_path = "synthetic/s1_raw_bayer_512x512.raw"
+sha256 = "cf90451132727759e36606c03ce82bd6b5c7c145bbec557db22ed1e4ba917964"
+byte_len = 262144
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "raw"
+format_variant = "cfa_u16"
+bitstream_tier = "A"
+width = 512
+height = 512
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+primaries = "camera_native"
+transfer = "linear"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_raw", seed = 20261223 }
+
+# ============================================================================
+# Sparse Mask Fixtures (T1-T5 across alpha in {0.1%, 1%, 10%, 50%, 100%})
+# ============================================================================
+
+[[assets]]
+asset_id = "mask_t1_a0001_bin"
+slice = "ci_fast"
+rel_path = "masks/t1_rect_9504x6336_a0001_bin.limbmask"
+sha256 = "d216cc2d68867f5e69b352b6a0868cc54dacffeceef734790d34c206c84dde29"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "none"
+[assets.mask]
+topology = "T1"
+alpha = 0.001
+kind = "binary"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T1", alpha = 0.001, kind = "binary", seed = 20261223 }
+
+[[assets]]
+asset_id = "mask_t1_a001_u8"
+slice = "ci_fast"
+rel_path = "masks/t1_rect_9504x6336_a001_u8.limbmask"
+sha256 = "78ea66628ca0e8f9803b27ab6c916623a76a47e3176b486177bbcf1d106fab03"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T1"
+alpha = 0.01
+kind = "alpha_u8"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T1", alpha = 0.01, kind = "alpha_u8", seed = 20261223 }
+
+[[assets]]
+asset_id = "mask_t2_k128_a010_u8"
+slice = "ci_fast"
+rel_path = "masks/t2_k128_9504x6336_a010_u8.limbmask"
+sha256 = "36aa23241086f3ebe5b850f9034e55e24ae0a8896d15d072d0f232e77f422521"
+byte_len = 14799
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T2"
+alpha = 0.10
+kind = "alpha_u8"
+tile_count_k = 128
+halo_radius_px = 5
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T2", alpha = 0.10, kind = "alpha_u8", tile_count_k = 128, seed = 20261223 }
+
+[[assets]]
+asset_id = "mask_t3_ribbon_a001_bin"
+slice = "ci_fast"
+rel_path = "masks/t3_ribbon_9504x6336_a001_bin.limbmask"
+sha256 = "69f1c8350b5de66fbe7be903f46660ddf9137a95289483846f4347d6ac7baf0a"
+byte_len = 15191
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "none"
+[assets.mask]
+topology = "T3"
+alpha = 0.01
+kind = "binary"
+halo_radius_px = 1
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T3", alpha = 0.01, kind = "binary", seed = 20261223 }
+
+[[assets]]
+asset_id = "mask_t4_checker_a050_bin"
+slice = "ci_fast"
+rel_path = "masks/t4_checker_9504x6336_a050_bin.limbmask"
+sha256 = "06a61b37fe195333c99aacf15f8e1218f6f58750173f87e4a8125c6a9945a42f"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "none"
+[assets.mask]
+topology = "T4"
+alpha = 0.50
+kind = "binary"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T4", alpha = 0.50, kind = "binary", seed = 20261223 }
+
+[[assets]]
+asset_id = "mask_t5_feather_a100_u8"
+slice = "ci_fast"
+rel_path = "masks/t5_feather_10000x10000_a100_u8.limbmask"
+sha256 = "0479b33d0fff42cea756017846472e40a1b8a930c0ab0be07fb5c4970f2720bd"
+byte_len = 30856
+license = "CC0-1.0"
+size_class = "S4"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 10000
+height = 10000
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T5"
+alpha = 1.0
+kind = "alpha_u8"
+halo_radius_px = 15
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T5", alpha = 1.0, kind = "alpha_u8", seed = 20261223 }
+
+# ============================================================================
+# Adversarial Parser / Decompression Bomb Fixtures (B1-B10, < 16 KiB each)
+# ============================================================================
+
+[[assets]]
+asset_id = "bomb_b1_png_deflate"
+slice = "adversarial"
+rel_path = "bombs/b1_png_deflate.png"
+sha256 = "1166162391002d094a1e04df009be7434544085f9462b07fa9cf1409bd8e761f"
+byte_len = 83
+license = "CC0-1.0"
+size_class = "S4"
+format_family = "png"
+format_variant = "deflate_bomb"
+bitstream_tier = "C-"
+width = 65535
+height = 65535
+channels = 4
+bomb_class = "b1_png_deflate"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b1_png_deflate" }
+
+[[assets]]
+asset_id = "bomb_b2_extreme_aspect_overflow"
+slice = "adversarial"
+rel_path = "bombs/b2_extreme_aspect_overflow.png"
+sha256 = "b5d8e2b66e9241c4ac8fa52e0ce277f7f15aa695d8c93be1320af528ce9d61df"
+byte_len = 45
+license = "CC0-1.0"
+size_class = "strip"
+format_family = "png"
+format_variant = "aspect_overflow"
+bitstream_tier = "C-"
+width = 1
+height = 100000000
+channels = 4
+bomb_class = "b2_extreme_aspect_overflow"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b2_extreme_aspect_overflow" }
+
+[[assets]]
+asset_id = "bomb_b3_jpeg_scan_bomb"
+slice = "adversarial"
+rel_path = "bombs/b3_jpeg_500_scans.jpg"
+sha256 = "d31cb420e61a537b774b913be0e9162663dedb40f09f410ce65fc688142d888d"
+byte_len = 5541
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "jpeg"
+format_variant = "progressive_500sos"
+bitstream_tier = "C-"
+width = 64
+height = 64
+channels = 3
+bomb_class = "b3_jpeg_scan_bomb"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b3_jpeg_scan_bomb" }
+
+[[assets]]
+asset_id = "bomb_b4_cyclic_ifd_chain"
+slice = "adversarial"
+rel_path = "bombs/b4_cyclic_ifd.tiff"
+sha256 = "6e936dc01bb65d3c3d9d0cb252a3f5ee71b152b4e2161d5ca06f7c55f847ba3b"
+byte_len = 68
+license = "CC0-1.0"
+size_class = "S4"
+format_family = "tiff"
+format_variant = "cyclic_ifd"
+bitstream_tier = "C-"
+width = 65535
+height = 65535
+channels = 3
+bomb_class = "b4_cyclic_ifd_chain"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b4_cyclic_ifd_chain" }
+
+[[assets]]
+asset_id = "bomb_b5_metadata_chunk_bomb"
+slice = "adversarial"
+rel_path = "bombs/b5_metadata_iccp.png"
+sha256 = "e152f20c234753a98ac1faa861b7ce0f2f62ebb92bc6be5755fc178ee5f3a4ff"
+byte_len = 94
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "png"
+format_variant = "iccp_bomb"
+bitstream_tier = "C-"
+width = 16
+height = 16
+channels = 3
+bomb_class = "b5_metadata_chunk_bomb"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b5_metadata_chunk_bomb" }
+
+[[assets]]
+asset_id = "bomb_b6_animated_frame_bomb"
+slice = "adversarial"
+rel_path = "bombs/b6_animated_frames.gif"
+sha256 = "251907cc6456d8ec6eee062cd751de9b6c9425c7fcf55445f1e1756a9b6cfcbb"
+byte_len = 5908
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "gif"
+format_variant = "frame_storm"
+bitstream_tier = "C-"
+width = 16
+height = 16
+frames = 256
+channels = 4
+bomb_class = "b6_animated_frame_bomb"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b6_animated_frame_bomb" }
+
+[[assets]]
+asset_id = "bomb_b7_isobmff_grid_box_loop"
+slice = "adversarial"
+rel_path = "bombs/b7_isobmff_grid_loop.avif"
+sha256 = "a7bbf1c1a7ff85a9eefce05e4645a9662abd1a8f4471291be0a858c093d7472b"
+byte_len = 68
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "avif"
+format_variant = "isobmff_loop"
+bitstream_tier = "C-"
+width = 255
+height = 255
+channels = 3
+bomb_class = "b7_isobmff_grid_box_loop"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b7_isobmff_grid_box_loop" }
+
+[[assets]]
+asset_id = "bomb_b8_jxl_modular_amp"
+slice = "adversarial"
+rel_path = "bombs/b8_jxl_modular_amp.jxl"
+sha256 = "8340e3bd89caba9c45a8bbc15e2f281dbc6a0987db73830d56096a0ef85f13d4"
+byte_len = 33
+license = "CC0-1.0"
+size_class = "S4"
+format_family = "jxl"
+format_variant = "modular_amp"
+bitstream_tier = "C-"
+width = 65535
+height = 65535
+channels = 3
+bomb_class = "b8_jxl_modular_amp"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b8_jxl_modular_amp" }
+
+[[assets]]
+asset_id = "bomb_b9_exr_corrupt_chunk"
+slice = "adversarial"
+rel_path = "bombs/b9_exr_corrupt_chunk.exr"
+sha256 = "5265467102500c3aafa6b063f4242d0263891fce743095706567a8b54599edd5"
+byte_len = 54
+license = "CC0-1.0"
+size_class = "S4"
+format_family = "exr"
+format_variant = "corrupt_chunk_table"
+bitstream_tier = "C-"
+width = 65536
+height = 65536
+channels = 4
+sample_type = "f16"
+bomb_class = "b9_exr_corrupt_chunk"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b9_exr_corrupt_chunk" }
+
+[[assets]]
+asset_id = "bomb_b10_truncated_or_opcode_overflow"
+slice = "adversarial"
+rel_path = "bombs/b10_dng_opcode_overflow.dng"
+sha256 = "6a07fc3240f3a08d7cb664f165ea752eea5a13244142629179af8e7ec6f6bb2c"
+byte_len = 30
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "dng"
+format_variant = "opcode_overflow"
+bitstream_tier = "C-"
+width = 64
+height = 64
+channels = 1
+sample_type = "u16"
+bomb_class = "b10_truncated_or_opcode_overflow"
+[assets.source]
+kind = "generate"
+generator = { type = "adversarial_bomb", bomb_class = "b10_truncated_or_opcode_overflow" }

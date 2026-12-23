@@ -1,0 +1,43 @@
+schema_version = "libimg.bench.suite.v1"
+suite_id = "ci_fast_smoke_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "ci_fast"
+assets = [
+  "syn_s0_gradient_ppm",
+  "syn_s0_checker_png",
+  "syn_s1_uialpha_png",
+  "syn_strip_2x65536_ppm",
+  "mask_t1_a001_u8",
+  "mask_t2_k128_a010_u8",
+  "mask_t4_checker_a050_bin",
+  "bomb_b1_png_deflate",
+  "bomb_b4_cyclic_ifd_chain",
+  "bomb_b7_isobmff_grid_box_loop",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+mask = { alpha = [0.001, 0.01, 0.10, 0.50, 1.0], topology = ["T1", "T2", "T3", "T4", "T5"], seed = 20261223 }
+
+[test]
+test_id = "t1.ci_fast_synthetic_and_bomb_smoke"
+tier = "micro_kernel"
+comparison_mode = "kernel_equivalent"
+math_contract = { working_precision = "f32", transfer_space = "linear", alpha_mode = "premultiplied", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "oracle"], warmup_iters = 2, timed_runs = 15, min_sample_ms = 50, interleave_with_baseline = true }
+oracle = { class = "Class2", reference_id = "ref_f64_smoke_v1" }
+safety_budget = { max_live_bytes = 134217728, max_total_bytes = 536870912, max_wall_ms = 500 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe", "libimg-native-simd", "image-rs-0.25", "zune-image-0.5"]
+inner_threads_n = [1, 4]
+backends = ["cpu"]
+require_matching_fairness_tier = true

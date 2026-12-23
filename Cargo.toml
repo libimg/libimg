@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/libimg-bench-schema",
+    "crates/libimg-bench",
 ]
 
 [workspace.package]
@@ -12,7 +13,13 @@ repository = "https://github.com/libimg/libimg"
 rust-version = "1.89"
 
 [workspace.dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6", features = ["derive"] }
+crc32fast = "1.5"
+flate2 = "1.1"
 hex = "0.4"
+libimg-bench-schema = { path = "crates/libimg-bench-schema" }
 rusqlite = { version = "0.41", features = ["bundled"] }
 ryu-js = "1.0"
 schemars = "1.2"

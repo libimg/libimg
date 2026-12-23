@@ -1,0 +1,107 @@
+schema_version = "libimg.bench.v1"
+bundle_id = "system-cli-baselines-v1"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "ffmpeg-system"
+library_name = "ffmpeg"
+version_or_commit = "system"
+license = "LGPL-2.1-or-later"
+unsafe_tier = "native_c_cpp"
+fairness_tier = "upstream_default"
+
+[binaries.build]
+compiler = "system-cc"
+opt_level = "3"
+lto = "none"
+target_cpu = "x86-64"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+flags = "accurate_rnd+bitexact+full_chr_h_int"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "magick-system"
+library_name = "magick"
+version_or_commit = "system"
+license = "ImageMagick"
+unsafe_tier = "native_c_cpp"
+fairness_tier = "upstream_default"
+
+[binaries.build]
+compiler = "system-cc"
+opt_level = "3"
+lto = "none"
+target_cpu = "x86-64"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+threads_env = "MAGICK_THREAD_LIMIT"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "vips-system"
+library_name = "vips"
+version_or_commit = "system"
+license = "LGPL-2.1-or-later"
+unsafe_tier = "native_c_cpp"
+fairness_tier = "upstream_default"
+
+[binaries.build]
+compiler = "system-cc"
+opt_level = "3"
+lto = "none"
+target_cpu = "x86-64"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+access = "sequential"
+threads_env = "VIPS_CONCURRENCY"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "rustc-system"
+library_name = "rustc"
+version_or_commit = "system"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "matched_llvm"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+role = "toolchain_probe"
+
+[[recipes]]
+binary_id = "ffmpeg-system"
+strategy = "probe_system"
+executable = "ffmpeg"
+version_args = ["-version"]
+
+[[recipes]]
+binary_id = "magick-system"
+strategy = "probe_system"
+executable = "magick"
+version_args = ["--version"]
+
+[[recipes]]
+binary_id = "vips-system"
+strategy = "probe_system"
+executable = "vips"
+version_args = ["--version"]
+
+[[recipes]]
+binary_id = "rustc-system"
+strategy = "probe_system"
+executable = "rustc"
+version_args = ["--version"]
