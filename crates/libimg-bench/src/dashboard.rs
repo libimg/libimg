@@ -12,11 +12,11 @@ use libimg_bench_schema::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 pub const DASHBOARD_SCHEMA_VERSION: &str = "libimg.bench.dashboard.v1";
@@ -575,14 +575,19 @@ pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<Dashboar
     })?;
 
     let json = serde_json::to_string_pretty(&payload)?;
-    fs::write(opts.out_dir.join("data.json"), format!("{json}\n"))
-        .with_context(|| format!("writing {}", opts.out_dir.join("data.json").display()))?;
-    fs::write(opts.out_dir.join("index.html"), BOOTSTRAP_INDEX_HTML)
-        .with_context(|| format!("writing {}", opts.out_dir.join("index.html").display()))?;
-    fs::write(opts.out_dir.join("styles.css"), BOOTSTRAP_STYLES_CSS)
-        .with_context(|| format!("writing {}", opts.out_dir.join("styles.css").display()))?;
-    fs::write(opts.out_dir.join("app.js"), BOOTSTRAP_APP_JS)
-        .with_context(|| format!("writing {}", opts.out_dir.join("app.js").display()))?;
+    write_atomic(
+        &opts.out_dir.join("data.json"),
+        format!("{json}\n").as_bytes(),
+    )?;
+    write_atomic(
+        &opts.out_dir.join("index.html"),
+        BOOTSTRAP_INDEX_HTML.as_bytes(),
+    )?;
+    write_atomic(
+        &opts.out_dir.join("styles.css"),
+        BOOTSTRAP_STYLES_CSS.as_bytes(),
+    )?;
+    write_atomic(&opts.out_dir.join("app.js"), BOOTSTRAP_APP_JS.as_bytes())?;
 
     Ok(DashboardExportSummary {
         out_dir: opts.out_dir.clone(),
@@ -620,11 +625,12 @@ impl DashboardServer {
         let stop_ref = Arc::clone(&shutdown);
         let handle = thread::spawn(move || {
             while !stop_ref.load(Ordering::Relaxed) {
-                let req = match srv_ref.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => continue,
-                    Err(_) => break,
+                let Ok(req) = srv_ref.recv() else {
+                    break;
                 };
+                if stop_ref.load(Ordering::Relaxed) {
+                    break;
+                }
                 handle_http_request(req, &out_root);
             }
         });
@@ -673,15 +679,30 @@ pub fn serve_dashboard_blocking(out_dir: &Path, port: u16) -> Result<()> {
     Ok(())
 }
 
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temp file in {}", parent.display()))?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("writing temp file for {}", dest.display()))?;
+    tmp.flush()
+        .with_context(|| format!("flushing temp file for {}", dest.display()))?;
+    tmp.persist(dest)
+        .map_err(|e| e.error)
+        .with_context(|| format!("persisting {}", dest.display()))?;
+    Ok(())
+}
+
 fn handle_http_request(req: tiny_http::Request, out_root: &Path) {
     let method = req.method().clone();
-    let is_head = method == Method::Head;
-    if method != Method::Get && !is_head {
+    if method != Method::Get && method != Method::Head {
         let _ = req.respond(build_text_response(
             StatusCode(405),
             "text/plain; charset=utf-8",
             b"Method Not Allowed\n",
-            true,
             Some(("Allow", "GET, HEAD")),
         ));
         return;
@@ -693,7 +714,6 @@ fn handle_http_request(req: tiny_http::Request, out_root: &Path) {
             StatusCode(200),
             "application/json",
             b"{\"status\":\"ok\"}\n",
-            is_head,
             None,
         ));
         return;
@@ -712,7 +732,6 @@ fn handle_http_request(req: tiny_http::Request, out_root: &Path) {
             StatusCode(404),
             "text/plain; charset=utf-8",
             b"Not Found\n",
-            is_head,
             None,
         ));
         return;
@@ -723,7 +742,6 @@ fn handle_http_request(req: tiny_http::Request, out_root: &Path) {
             StatusCode(404),
             "text/plain; charset=utf-8",
             b"Not Found\n",
-            is_head,
             None,
         ));
         return;
@@ -735,7 +753,6 @@ fn handle_http_request(req: tiny_http::Request, out_root: &Path) {
                 StatusCode(200),
                 content_type,
                 &bytes,
-                is_head,
                 None,
             ));
         }
@@ -744,7 +761,6 @@ fn handle_http_request(req: tiny_http::Request, out_root: &Path) {
                 StatusCode(404),
                 "text/plain; charset=utf-8",
                 b"Not Found\n",
-                is_head,
                 None,
             ));
         }
@@ -772,11 +788,9 @@ fn build_text_response(
     status: StatusCode,
     content_type: &str,
     body: &[u8],
-    is_head: bool,
     extra_header: Option<(&str, &str)>,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
-    let payload = if is_head { Vec::new() } else { body.to_vec() };
-    let mut resp = Response::from_data(payload)
+    let mut resp = Response::from_data(body.to_vec())
         .with_status_code(status)
         .with_chunked_threshold(usize::MAX);
     if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
@@ -786,11 +800,6 @@ fn build_text_response(
         resp = resp.with_header(h);
     }
     if let Ok(h) = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
-        resp = resp.with_header(h);
-    }
-    if is_head
-        && let Ok(h) = Header::from_bytes(&b"Content-Length"[..], body.len().to_string().as_bytes())
-    {
         resp = resp.with_header(h);
     }
     if let Some((k, v)) = extra_header

@@ -2093,6 +2093,30 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
             .contains("\"ok\"")
     );
 
+    // HEAD / returns 200 with Content-Length and empty body
+    let mut r_head = agent.head(&base).call().unwrap();
+    assert_eq!(r_head.status().as_u16(), 200);
+    let head_cl: usize = r_head
+        .headers()
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap();
+    assert_eq!(head_cl, html_body.len());
+    assert!(r_head.body_mut().read_to_vec().unwrap().is_empty());
+
+    // Non-GET/HEAD method returns 405 with Allow: GET, HEAD and readable body without hanging
+    let mut r_post = agent.post(&base).send_empty().unwrap();
+    assert_eq!(r_post.status().as_u16(), 405);
+    assert_eq!(
+        r_post.headers().get("Allow").and_then(|v| v.to_str().ok()),
+        Some("GET, HEAD")
+    );
+    assert_eq!(
+        r_post.body_mut().read_to_string().unwrap(),
+        "Method Not Allowed\n"
+    );
+
     // Path traversal / unknown routes must return 404
     let r_traversal = agent.get(&format!("{base}../etc/passwd")).call().unwrap();
     assert_eq!(r_traversal.status().as_u16(), 404);
