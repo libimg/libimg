@@ -153,6 +153,7 @@ a:hover {
   margin: 0.2rem 0 0;
   font-size: 0.8rem;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .header-controls {
@@ -165,6 +166,7 @@ a:hover {
 .main-nav {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.25rem;
   background: var(--bg-soft);
   padding: 0.22rem;
@@ -279,6 +281,7 @@ a:hover {
   align-items: flex-start;
   gap: 1rem;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .page-title {
@@ -286,15 +289,19 @@ a:hover {
   font-size: 1.35rem;
   font-weight: 700;
   letter-spacing: -0.015em;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .breadcrumb {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.4rem;
   font-size: 0.82rem;
   color: var(--muted);
   margin-bottom: 0.35rem;
+  overflow-wrap: anywhere;
 }
 
 .panel {
@@ -303,6 +310,7 @@ a:hover {
   border-radius: 10px;
   padding: 1rem 1.1rem;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .provenance-bar {
@@ -331,7 +339,7 @@ a:hover {
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
   gap: 0.75rem;
 }
 
@@ -341,6 +349,7 @@ a:hover {
   border-radius: 9px;
   padding: 0.8rem 0.95rem;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .kpi-label {
@@ -366,7 +375,7 @@ a:hover {
 
 .spotlight-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   gap: 0.85rem;
 }
 
@@ -379,6 +388,7 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
+  min-width: 0;
   transition: border-color 0.14s ease, transform 0.12s ease;
 }
 
@@ -696,7 +706,7 @@ tbody tr:last-child td {
 
 .detail-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
   gap: 1rem;
 }
 
@@ -704,6 +714,7 @@ tbody tr:last-child td {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.84rem;
+  table-layout: fixed;
 }
 
 .kv-table th,
@@ -720,10 +731,13 @@ tbody tr:last-child td {
   width: 42%;
   color: var(--muted);
   font-weight: 600;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .kv-table td {
   color: var(--fg);
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 

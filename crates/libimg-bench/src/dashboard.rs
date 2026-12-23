@@ -895,6 +895,31 @@ mod tests {
         verify_js_delimiters_balanced(DASHBOARD_APP_JS);
     }
 
+    #[test]
+    fn dashboard_app_js_enforces_routing_pareto_compare_and_safety_invariants() {
+        assert!(
+            DASHBOARD_APP_JS.contains("try {") && DASHBOARD_APP_JS.contains("decodeURIComponent"),
+            "parseRoute must wrap decodeURIComponent in try/catch for malformed hashes"
+        );
+        assert!(
+            DASHBOARD_APP_JS.contains("p.trial?.valid_for_ranking")
+                && DASHBOARD_APP_JS.contains("`${p.trial.run_id}\\0${p.trial.trial_id}`")
+                && DASHBOARD_APP_JS.contains("v != null && Number.isFinite(Number(v))"),
+            "Pareto frontier and Cut vmVals must enforce valid_for_ranking, composite run/trial key, and finite non-null filtering"
+        );
+        assert!(
+            DASHBOARD_APP_JS.contains("canonicalOpKey")
+                && DASHBOARD_APP_JS.contains("isAdversarialRow")
+                && DASHBOARD_APP_JS.contains("isAdv && !row.fidelity_passed"),
+            "Compare pairing and Safety gating must include operation key and isAdversarialRow checks"
+        );
+        assert!(
+            !DASHBOARD_APP_JS.contains("(10/10)")
+                && DASHBOARD_APP_JS.contains("Pareto Frontier (Throughput vs WASM Brotli)"),
+            "Overview pass count must be dynamic and #pareto-heading must update for WASM mode"
+        );
+    }
+
     fn verify_js_delimiters_balanced(src: &str) {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum Mode {

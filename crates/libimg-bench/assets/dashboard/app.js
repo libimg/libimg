@@ -98,6 +98,13 @@ function num(v, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function fmtAxisTick(v) {
+  const abs = Math.abs(v);
+  if (abs >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
+  if (abs >= 1e4) return `${(v / 1e3).toFixed(0)}k`;
+  return v.toFixed(abs >= 100 ? 0 : 1);
+}
+
 function fmtNum(v, digits = 2) {
   if (v === null || v === undefined) return "N/A";
   const n = Number(v);
@@ -368,12 +375,16 @@ function parseRoute(hashStr) {
     return { name: "safety", param: null, query, unknown: false };
   }
   if ((head === "trial" || head === "run" || head === "library") && segs.length >= 2) {
-    return {
-      name: head,
-      param: decodeURIComponent(segs.slice(1).join("/")),
-      query,
-      unknown: false,
-    };
+    try {
+      return {
+        name: head,
+        param: decodeURIComponent(segs.slice(1).join("/")),
+        query,
+        unknown: false,
+      };
+    } catch (_err) {
+      return { name: "overview", param: clean, query, unknown: true };
+    }
   }
   return { name: "overview", param: clean, query, unknown: true };
 }
@@ -406,8 +417,12 @@ function gateVariant(verdict) {
   return "warn";
 }
 
+function isAdversarialRow(row) {
+  return row.corpus_slice === "adversarial" || Boolean(row.bomb_class);
+}
+
 function isSafetyPass(row) {
-  const isAdv = row.corpus_slice === "adversarial" || Boolean(row.bomb_class);
+  const isAdv = isAdversarialRow(row);
   return (
     Boolean(row.budget_honored) &&
     !row.crash_or_ub &&
@@ -448,7 +463,7 @@ function computeTopPerformers(payload) {
   }
   const perfectLibs = [...byLib.entries()]
     .filter(([, c]) => c.total >= 10 && c.pass === c.total)
-    .map(([name]) => name);
+    .map(([name, c]) => ({ name, pass: c.pass, total: c.total }));
 
   return { bestJpeg, bestAlpha, bestRange, totalSafety, totalPass, perfectLibs };
 }
@@ -632,7 +647,10 @@ function renderOverview(payload, root, notice = null) {
       el("div", { className: "spotlight-kicker", text: "Adversarial Safety (H11)" }),
       el("div", {
         className: "spotlight-headline",
-        text: top.perfectLibs.length > 0 ? `${top.perfectLibs.join(", ")} (10/10)` : "B1–B10 Gate Matrix",
+        text:
+          top.perfectLibs.length > 0
+            ? top.perfectLibs.map((l) => `${l.name} (${l.pass}/${l.total})`).join(", ")
+            : "B1–B10 Gate Matrix",
       }),
       el("div", { className: "spotlight-metric", text: `${top.totalPass} / ${top.totalSafety} safe` }),
       el("div", {
@@ -829,8 +847,9 @@ function filterCutTrials(trials, f) {
 }
 
 function computeParetoFrontier(points) {
-  // Lower X (memory / bytes) and higher Y (src_mp_s) is Pareto-optimal.
-  const sorted = [...points].sort((a, b) => a.x - b.x || b.y - a.y);
+  // Lower X (memory / bytes) and higher Y (src_mp_s) is Pareto-optimal over valid_for_ranking trials.
+  const ranked = points.filter((p) => Boolean(p.trial?.valid_for_ranking));
+  const sorted = [...ranked].sort((a, b) => a.x - b.x || b.y - a.y);
   const frontier = [];
   let maxY = -Infinity;
   for (const pt of sorted) {
@@ -845,7 +864,8 @@ function computeParetoFrontier(points) {
 function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
   const points = [];
   for (const tr of filteredTrials) {
-    const y = num(tr.throughput?.src_mp_s, NaN);
+    const rawMps = tr.throughput?.src_mp_s;
+    const y = rawMps !== null && rawMps !== undefined ? num(rawMps, NaN) : NaN;
     if (!Number.isFinite(y)) continue;
     let x = NaN;
     if (paretoXMode === "wasm") {
@@ -856,7 +876,10 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
         x = num(wBytes, NaN) / 1024;
       }
     } else {
-      x = num(tr.memory?.vm_hwm_bytes, NaN) / (1024 * 1024);
+      const vmBytes = tr.memory?.vm_hwm_bytes;
+      if (vmBytes !== null && vmBytes !== undefined) {
+        x = num(vmBytes, NaN) / (1024 * 1024);
+      }
     }
     if (Number.isFinite(x)) {
       points.push({ x, y, trial: tr });
@@ -883,7 +906,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
 
   const W = 880;
   const H = 330;
-  const pad = { top: 22, right: 28, bottom: 48, left: 68 };
+  const pad = { top: 22, right: 28, bottom: 48, left: 74 };
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
@@ -945,7 +968,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
           fill: "var(--muted)",
           "font-size": 11,
         },
-        yVal.toFixed(yVal >= 100 ? 0 : 1)
+        fmtAxisTick(yVal)
       )
     );
 
@@ -1033,7 +1056,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
 
   // Pareto envelope polyline
   const frontier = computeParetoFrontier(points);
-  const frontierIds = new Set(frontier.map((p) => p.trial.trial_id));
+  const frontierIds = new Set(frontier.map((p) => `${p.trial.run_id}\0${p.trial.trial_id}`));
   if (frontier.length >= 2) {
     const polyPts = frontier.map((p) => `${scaleX(p.x).toFixed(1)},${scaleY(p.y).toFixed(1)}`).join(" ");
     svg.appendChild(
@@ -1053,7 +1076,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
     const cx = scaleX(pt.x);
     const cy = scaleY(pt.y);
     const tierInfo = UNSAFE_TIER_META[tr.unsafe_tier] || { colorVar: "var(--accent)" };
-    const isFrontier = frontierIds.has(tr.trial_id);
+    const isFrontier = frontierIds.has(`${tr.run_id}\0${tr.trial_id}`);
 
     const circle = svgEl("circle", {
       cx: cx.toFixed(1),
@@ -1126,6 +1149,11 @@ function renderCutView(payload, route, root) {
   const facets = payload.facets || {};
 
   const summaryHost = el("div", { className: "kpi-grid" });
+  const paretoHeading = el("h2", {
+    id: "pareto-heading",
+    className: "section-title",
+    text: "Pareto Frontier (Throughput vs Memory)",
+  });
   const paretoHost = el("div");
   const tableHost = el("div", { className: "table-wrap" });
 
@@ -1162,10 +1190,16 @@ function renderCutView(payload, route, root) {
     const sorted = sortRows(filtered);
 
     // Compute dynamic stratum summary
-    const mpsVals = filtered.map((t) => num(t.throughput?.src_mp_s, NaN));
+    const mpsVals = filtered
+      .map((t) => t.throughput?.src_mp_s)
+      .filter((v) => v != null && Number.isFinite(Number(v)))
+      .map(Number);
     const harm = harmonicMean(mpsVals);
     const geo = geomean(mpsVals);
-    const vmVals = filtered.map((t) => num(t.memory?.vm_hwm_bytes, NaN) / (1024 * 1024));
+    const vmVals = filtered
+      .map((t) => t.memory?.vm_hwm_bytes)
+      .filter((v) => v != null && Number.isFinite(Number(v)))
+      .map((v) => Number(v) / (1024 * 1024));
     const avgVm = vmVals.length ? vmVals.reduce((a, b) => a + b, 0) / vmVals.length : null;
     const readAmpVals = filtered
       .map((t) => t.transport?.read_amplification)
@@ -1214,6 +1248,10 @@ function renderCutView(payload, route, root) {
       )
     );
 
+    paretoHeading.textContent =
+      filters.paretoX === "wasm"
+        ? "Pareto Frontier (Throughput vs WASM Brotli)"
+        : "Pareto Frontier (Throughput vs Memory)";
     renderParetoSvg(payload, filtered, filters.paretoX, paretoHost);
 
     // CI95 whisker scale across visible rows
@@ -1443,7 +1481,7 @@ function renderCutView(payload, route, root) {
     el(
       "div",
       { className: "chart-toolbar" },
-      el("h2", { id: "pareto-heading", className: "section-title", text: "Pareto Frontier (Throughput vs Memory)" }),
+      paretoHeading,
       el("div", { className: "header-controls" }, legend, pxSelect)
     ),
     paretoHost
@@ -1468,6 +1506,17 @@ function renderCutView(payload, route, root) {
 // ---------------------------------------------------------------------------
 // Pairwise Comparison View (#/compare)
 // ---------------------------------------------------------------------------
+
+function canonicalOpKey(op) {
+  if (!op) return "";
+  if (typeof op === "string") return op;
+  return JSON.stringify({
+    kind: op.kind || "",
+    nodes: op.nodes || [],
+    edges: op.edges || [],
+    compiled_kernel: op.compiled_kernel || null,
+  });
+}
 
 function pickDefaultPair(payload) {
   const bins = payload.binaries.map((b) => b.binary_id);
@@ -1673,7 +1722,8 @@ function renderCompareView(payload, route, root) {
       if (cmp.mode && tr.comparison_mode !== cmp.mode) continue;
       if (cmp.format && tr.format_family !== cmp.format) continue;
 
-      const key = `${tr.machine_id}|${tr.tier}|${tr.comparison_mode}|${tr.input_id}|${tr.transport_profile}|${tr.threads}`;
+      const opKey = canonicalOpKey(payload.testsBySha.get(tr.test_spec_sha256)?.operation);
+      const key = `${tr.machine_id}|${tr.tier}|${tr.comparison_mode}|${opKey}|${tr.input_id}|${tr.transport_profile}|${tr.threads}`;
       if (tr.binary_id === cmp.a && !mapA.has(key)) {
         mapA.set(key, tr);
       }
@@ -1930,7 +1980,7 @@ function renderCompareView(payload, route, root) {
       "div",
       { className: "page-title-row" },
       el("h1", { className: "page-title", text: "Pairwise Baseline vs Candidate Comparison" }),
-      el("span", { className: "muted", text: "Paired on (host, tier, mode, input, transport, threads)" })
+      el("span", { className: "muted", text: "Paired on (host, tier, mode, operation, input, transport, threads)" })
     ),
     controlsPanel,
     summaryHost,
@@ -1951,17 +2001,18 @@ function renderCompareView(payload, route, root) {
 // ---------------------------------------------------------------------------
 
 function safetyOutcome(row) {
+  const isAdv = isAdversarialRow(row);
   if (row.crash_or_ub) return { label: "CRASH / UB", variant: "fail" };
   if (num(row.leaked_bytes, 0) > 0) return { label: "MEM LEAK", variant: "fail" };
   if (!row.budget_honored) return { label: "BUDGET FAIL", variant: "fail" };
-  if (!row.fidelity_passed) return { label: "ACCEPTED BOMB", variant: "fail" };
-  return { label: "SAFE REJECT", variant: "pass" };
+  if (isAdv && !row.fidelity_passed) return { label: "ACCEPTED BOMB", variant: "fail" };
+  return { label: isAdv ? "SAFE REJECT" : "PASS", variant: "pass" };
 }
 
 function renderSafetyView(payload, root) {
   const rows = payload.safetyRows;
   const passCount = rows.filter(isSafetyPass).length;
-  const bombAccepts = rows.filter((r) => !r.fidelity_passed).length;
+  const bombAccepts = rows.filter((r) => isAdversarialRow(r) && !r.fidelity_passed).length;
   const budgetFails = rows.filter((r) => !r.budget_honored).length;
   const crashes = rows.filter((r) => r.crash_or_ub).length;
   const totalLeaks = rows.reduce((acc, r) => acc + num(r.leaked_bytes, 0), 0);
@@ -2067,6 +2118,7 @@ function renderSafetyView(payload, root) {
 
   // Detailed table
   const detailRows = rows.map((r) => {
+    const isAdv = isAdversarialRow(r);
     const out = safetyOutcome(r);
     const peakKiB =
       r.abort_peak_bytes !== null && r.abort_peak_bytes !== undefined
@@ -2079,7 +2131,13 @@ function renderSafetyView(payload, root) {
       el("td", { className: "mono", text: r.binary_id }),
       el("td", { className: "mono", text: r.bomb_class || r.corpus_slice }),
       el("td", null, makePill(out.label, out.variant)),
-      el("td", null, makePill(r.fidelity_passed ? "REJECTED" : "ACCEPTED", r.fidelity_passed ? "pass" : "fail")),
+      el(
+        "td",
+        null,
+        isAdv
+          ? makePill(r.fidelity_passed ? "REJECTED" : "ACCEPTED", r.fidelity_passed ? "pass" : "fail")
+          : el("span", { className: "muted", text: "N/A" })
+      ),
       el("td", null, makePill(r.budget_honored ? "YES" : "NO", r.budget_honored ? "pass" : "fail")),
       el("td", null, makePill(r.crash_or_ub ? "YES" : "NO", r.crash_or_ub ? "fail" : "pass")),
       el("td", { className: "num mono", text: fmtInt(r.leaked_bytes) }),
