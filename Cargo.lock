@@ -892,12 +892,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "libimg-hal"
+version = "0.1.0"
+dependencies = [
+ "libimg-core",
+ "libimg-ir",
+ "rayon",
+ "serde",
+]
+
+[[package]]
 name = "libimg-io"
 version = "0.1.0"
 dependencies = [
  "libimg-core",
  "serde",
  "tempfile",
+]
+
+[[package]]
+name = "libimg-ir"
+version = "0.1.0"
+dependencies = [
+ "libimg-core",
+ "libimg-io",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
