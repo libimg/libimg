@@ -1,0 +1,162 @@
+{
+  "$defs": {
+    "GpuDeviceSpec": {
+      "properties": {
+        "adapter": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string"
+        },
+        "driver_version": {
+          "type": "string"
+        },
+        "unified_memory": {
+          "type": "boolean"
+        },
+        "vendor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "vendor",
+        "adapter",
+        "backend",
+        "driver_version",
+        "unified_memory"
+      ],
+      "type": "object"
+    },
+    "WasmHostSpec": {
+      "properties": {
+        "coop_coep": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "simd128": {
+          "type": "boolean"
+        },
+        "threads_sab": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        },
+        "webgpu_adapter": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "simd128",
+        "threads_sab",
+        "coop_coep"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "allocator": {
+      "type": "string"
+    },
+    "arch": {
+      "type": "string"
+    },
+    "cpu_features": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "cpu_model": {
+      "type": "string"
+    },
+    "governor": {
+      "type": "string"
+    },
+    "gpu": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GpuDeviceSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "l1d_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "l2_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "l3_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "logical_cores": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "machine_id": {
+      "type": "string"
+    },
+    "os": {
+      "type": "string"
+    },
+    "physical_cores": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ram_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "wasm_host": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WasmHostSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "machine_id",
+    "os",
+    "arch",
+    "cpu_model",
+    "cpu_features",
+    "physical_cores",
+    "logical_cores",
+    "l1d_bytes",
+    "l2_bytes",
+    "l3_bytes",
+    "ram_bytes",
+    "allocator",
+    "governor"
+  ],
+  "title": "HostEnvSpec",
+  "type": "object"
+}

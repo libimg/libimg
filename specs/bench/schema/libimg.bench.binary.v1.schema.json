@@ -1,0 +1,206 @@
+{
+  "$defs": {
+    "BuildProvenance": {
+      "properties": {
+        "allocator": {
+          "type": "string"
+        },
+        "codegen_units": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "compiler": {
+          "type": "string"
+        },
+        "linked_deps": {
+          "items": {
+            "$ref": "#/$defs/LinkedDepSpec"
+          },
+          "type": "array"
+        },
+        "lto": {
+          "type": "string"
+        },
+        "opt_level": {
+          "type": "string"
+        },
+        "pgo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_cpu": {
+          "type": "string"
+        },
+        "wasm_artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WasmArtifactSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "compiler",
+        "opt_level",
+        "lto",
+        "target_cpu",
+        "allocator",
+        "linked_deps"
+      ],
+      "type": "object"
+    },
+    "FairnessTier": {
+      "enum": [
+        "matched_llvm",
+        "upstream_default",
+        "pure_safe",
+        "wasm_simd128",
+        "wasm_scalar",
+        "browser_webgpu"
+      ],
+      "type": "string"
+    },
+    "LinkedDepSpec": {
+      "properties": {
+        "license": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version_or_commit": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version_or_commit",
+        "license"
+      ],
+      "type": "object"
+    },
+    "UnsafeTier": {
+      "enum": [
+        "forbid_unsafe",
+        "isolated_simd_asm",
+        "ipc_sandboxed",
+        "native_c_cpp"
+      ],
+      "type": "string"
+    },
+    "WasmArtifactSpec": {
+      "properties": {
+        "brotli_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "features_profile": {
+          "$ref": "#/$defs/WasmFeaturesProfile"
+        },
+        "gzip_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_memory_pages_64k": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "raw_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shared_memory": {
+          "type": "boolean"
+        },
+        "toolchain": {
+          "type": "string"
+        },
+        "wasm_opt_flags": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "toolchain",
+        "wasm_opt_flags",
+        "raw_bytes",
+        "gzip_bytes",
+        "brotli_bytes",
+        "features_profile",
+        "shared_memory",
+        "max_memory_pages_64k"
+      ],
+      "type": "object"
+    },
+    "WasmFeaturesProfile": {
+      "enum": [
+        "minimal",
+        "web_default",
+        "full_raw_hdr"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "binary_id": {
+      "type": "string"
+    },
+    "build": {
+      "$ref": "#/$defs/BuildProvenance"
+    },
+    "fairness_tier": {
+      "$ref": "#/$defs/FairnessTier"
+    },
+    "library_name": {
+      "type": "string"
+    },
+    "license": {
+      "type": "string"
+    },
+    "runtime_tuning": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "unsafe_tier": {
+      "$ref": "#/$defs/UnsafeTier"
+    },
+    "version_or_commit": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "binary_id",
+    "library_name",
+    "version_or_commit",
+    "license",
+    "unsafe_tier",
+    "fairness_tier",
+    "build",
+    "runtime_tuning"
+  ],
+  "title": "BinarySpec",
+  "type": "object"
+}

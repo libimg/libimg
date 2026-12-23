@@ -1,0 +1,374 @@
+{
+  "$defs": {
+    "AdversarialBombClass": {
+      "enum": [
+        "b1_png_deflate",
+        "b2_extreme_aspect_overflow",
+        "b3_jpeg_scan_bomb",
+        "b4_cyclic_ifd_chain",
+        "b5_metadata_chunk_bomb",
+        "b6_animated_frame_bomb",
+        "b7_isobmff_grid_box_loop",
+        "b8_jxl_modular_amp",
+        "b9_exr_corrupt_chunk",
+        "b10_truncated_or_opcode_overflow",
+        "oss_fuzz",
+        "damaged_corpus"
+      ],
+      "type": "string"
+    },
+    "AssetSpec": {
+      "properties": {
+        "alpha_mode": {
+          "type": "string"
+        },
+        "asset_id": {
+          "type": "string"
+        },
+        "bitstream_tier": {
+          "$ref": "#/$defs/BitstreamTier"
+        },
+        "byte_len": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cfa_pattern": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channels": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "color": {
+          "$ref": "#/$defs/ColorMetadata"
+        },
+        "derived_from": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format_family": {
+          "type": "string"
+        },
+        "format_variant": {
+          "type": "string"
+        },
+        "frames": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "layout": {
+          "type": "string"
+        },
+        "sample_type": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "theoretical_min_bytes_for_op": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tile_grid": {
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "asset_id",
+        "sha256",
+        "byte_len",
+        "format_family",
+        "format_variant",
+        "bitstream_tier",
+        "width",
+        "height",
+        "frames",
+        "channels",
+        "sample_type",
+        "layout",
+        "alpha_mode",
+        "color",
+        "theoretical_min_bytes_for_op"
+      ],
+      "type": "object"
+    },
+    "BitstreamTier": {
+      "enum": [
+        "A",
+        "A-",
+        "B",
+        "C+",
+        "C",
+        "C-"
+      ],
+      "type": "string"
+    },
+    "ColorMetadata": {
+      "properties": {
+        "cicp": {
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "has_gain_map": {
+          "type": "boolean"
+        },
+        "icc_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "primaries": {
+          "type": "string"
+        },
+        "transfer": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "primaries",
+        "transfer",
+        "has_gain_map"
+      ],
+      "type": "object"
+    },
+    "CorpusSlice": {
+      "enum": [
+        "ci_fast",
+        "full",
+        "adversarial"
+      ],
+      "type": "string"
+    },
+    "MaskKind": {
+      "enum": [
+        "binary",
+        "alpha_u8",
+        "alpha_u16",
+        "mixed"
+      ],
+      "type": "string"
+    },
+    "MaskSpec": {
+      "properties": {
+        "alpha": {
+          "format": "double",
+          "type": "number"
+        },
+        "halo_radius_px": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MaskKind"
+        },
+        "stencil_mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tile_count_k": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "topology": {
+          "$ref": "#/$defs/MaskTopology"
+        }
+      },
+      "required": [
+        "topology",
+        "alpha",
+        "kind",
+        "halo_radius_px"
+      ],
+      "type": "object"
+    },
+    "MaskTopology": {
+      "enum": [
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5"
+      ],
+      "type": "string"
+    },
+    "SizeClass": {
+      "enum": [
+        "S0",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "strip"
+      ],
+      "type": "string"
+    },
+    "TransportProfile": {
+      "enum": [
+        "T_mem",
+        "T_warm_fs",
+        "T_cold_ooc",
+        "T_stream",
+        "T_range_http"
+      ],
+      "type": "string"
+    },
+    "TransportSpec": {
+      "properties": {
+        "api": {
+          "type": "string"
+        },
+        "bandwidth_mbps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cgroup_memory_max_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "chunk_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "coalesce_max_gap_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cold_evict": {
+          "type": "boolean"
+        },
+        "profile": {
+          "$ref": "#/$defs/TransportProfile"
+        },
+        "rtt_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "verify_mincore_zero": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "profile",
+        "api",
+        "rtt_ms",
+        "coalesce_max_gap_bytes",
+        "cold_evict",
+        "verify_mincore_zero"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "assets": {
+      "items": {
+        "$ref": "#/$defs/AssetSpec"
+      },
+      "type": "array"
+    },
+    "bomb_class": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AdversarialBombClass"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "corpus_slice": {
+      "$ref": "#/$defs/CorpusSlice"
+    },
+    "input_id": {
+      "type": "string"
+    },
+    "mask": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MaskSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "size_class": {
+      "$ref": "#/$defs/SizeClass"
+    },
+    "transport": {
+      "$ref": "#/$defs/TransportSpec"
+    }
+  },
+  "required": [
+    "schema_version",
+    "input_id",
+    "corpus_slice",
+    "size_class",
+    "assets",
+    "transport"
+  ],
+  "title": "InputSpec",
+  "type": "object"
+}

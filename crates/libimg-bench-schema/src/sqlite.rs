@@ -1,0 +1,530 @@
+pub const SQLITE_V1_DDL: &str = include_str!("../../../specs/bench/schema/sqlite_v1.sql");
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use super::SQLITE_V1_DDL;
+    use crate::canonical::to_canonical_json;
+    use crate::error::{Result, SchemaError};
+    use crate::types::{ResultsSpec, RunMetadata, TrialSpec};
+    use rusqlite::{Connection, params};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CorpusGeomeanRate {
+        pub library_name: String,
+        pub unsafe_tier: String,
+        pub fairness_tier: String,
+        pub format_family: String,
+        pub size_class: String,
+        pub tier: String,
+        pub threads: u32,
+        pub n_trials: usize,
+        pub geomean_src_mp_s: f64,
+    }
+
+    pub struct TelemetryDb {
+        conn: Connection,
+    }
+
+    impl TelemetryDb {
+        /// Open or create a file-backed telemetry SQLite DB with `journal_mode = DELETE` and `foreign_keys = ON`.
+        pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+            let path = path.as_ref();
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let conn = Connection::open(path)?;
+            let db = Self { conn };
+            db.configure_pragmas(false)?;
+            db.migrate()?;
+            Ok(db)
+        }
+
+        /// Open an in-memory telemetry SQLite DB (useful for fast unit tests).
+        pub fn open_in_memory() -> Result<Self> {
+            let conn = Connection::open_in_memory()?;
+            let db = Self { conn };
+            db.configure_pragmas(true)?;
+            db.migrate()?;
+            Ok(db)
+        }
+
+        pub fn connection(&self) -> &Connection {
+            &self.conn
+        }
+
+        fn configure_pragmas(&self, in_memory: bool) -> Result<()> {
+            if !in_memory {
+                let mode: String =
+                    self.conn
+                        .query_row("PRAGMA journal_mode = DELETE;", [], |r| r.get(0))?;
+                if !mode.eq_ignore_ascii_case("delete") {
+                    return Err(SchemaError::Validation {
+                        field: "sqlite.journal_mode".to_string(),
+                        message: format!("expected 'delete', got '{mode}'"),
+                    });
+                }
+            }
+            self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            Ok(())
+        }
+
+        pub fn migrate(&self) -> Result<()> {
+            self.conn.execute_batch(SQLITE_V1_DDL)?;
+            Ok(())
+        }
+
+        pub fn journal_mode(&self) -> Result<String> {
+            Ok(self
+                .conn
+                .query_row("PRAGMA journal_mode;", [], |r| r.get(0))?)
+        }
+
+        pub fn foreign_keys_enabled(&self) -> Result<bool> {
+            let enabled: i64 = self
+                .conn
+                .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+            Ok(enabled == 1)
+        }
+
+        pub fn ingest_run(&self, run: &RunMetadata) -> Result<()> {
+            run.validate()?;
+            let raw_json = to_canonical_json(run)?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO runs (
+                run_id, started_at_utc, finished_at_utc, git_sha, suite_id,
+                corpus_slice, schema_version, notes, raw_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    run.run_id,
+                    run.started_at_utc,
+                    run.finished_at_utc,
+                    run.git_sha,
+                    run.suite_id,
+                    run.corpus_slice.as_str(),
+                    run.schema_version,
+                    run.notes,
+                    raw_json,
+                ],
+            )?;
+            Ok(())
+        }
+
+        pub fn ingest_trial(&mut self, trial: &TrialSpec) -> Result<()> {
+            trial.validate()?;
+            let tx = self.conn.transaction()?;
+            Self::ingest_trial_in_tx(&tx, trial)?;
+            tx.commit()?;
+            Ok(())
+        }
+
+        fn ingest_trial_in_tx(tx: &rusqlite::Transaction<'_>, trial: &TrialSpec) -> Result<()> {
+            let machine_json = to_canonical_json(&trial.host_env)?;
+            let gpu_vendor = trial.host_env.gpu.as_ref().map(|g| g.vendor.as_str());
+            let gpu_adapter = trial.host_env.gpu.as_ref().map(|g| g.adapter.as_str());
+            let gpu_backend = trial.host_env.gpu.as_ref().map(|g| g.backend.as_str());
+            let wasm_host_kind = trial.host_env.wasm_host.as_ref().map(|w| w.kind.as_str());
+            let wasm_host_version = trial
+                .host_env
+                .wasm_host
+                .as_ref()
+                .map(|w| w.version.as_str());
+
+            tx.execute(
+                "INSERT OR IGNORE INTO machines (
+                host_env_sha256, machine_id, os, arch, cpu_model,
+                physical_cores, logical_cores, ram_bytes,
+                gpu_vendor, gpu_adapter, gpu_backend,
+                wasm_host_kind, wasm_host_version, raw_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    trial.host_env_sha256,
+                    trial.host_env.machine_id,
+                    trial.host_env.os,
+                    trial.host_env.arch,
+                    trial.host_env.cpu_model,
+                    trial.host_env.physical_cores as i64,
+                    trial.host_env.logical_cores as i64,
+                    trial.host_env.ram_bytes as i64,
+                    gpu_vendor,
+                    gpu_adapter,
+                    gpu_backend,
+                    wasm_host_kind,
+                    wasm_host_version,
+                    machine_json,
+                ],
+            )?;
+
+            let binary_json = to_canonical_json(&trial.binary)?;
+            let wasm_art = trial.binary.build.wasm_artifact.as_ref();
+            tx.execute(
+                "INSERT OR IGNORE INTO binaries (
+                binary_spec_sha256, binary_id, library_name, version_or_commit, license,
+                unsafe_tier, fairness_tier, compiler, opt_level, target_cpu, allocator,
+                wasm_raw_bytes, wasm_gzip_bytes, wasm_brotli_bytes, wasm_features_profile, raw_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    trial.binary_spec_sha256,
+                    trial.binary.binary_id,
+                    trial.binary.library_name,
+                    trial.binary.version_or_commit,
+                    trial.binary.license,
+                    trial.binary.unsafe_tier.as_str(),
+                    trial.binary.fairness_tier.as_str(),
+                    trial.binary.build.compiler,
+                    trial.binary.build.opt_level,
+                    trial.binary.build.target_cpu,
+                    trial.binary.build.allocator,
+                    wasm_art.map(|w| w.raw_bytes as i64),
+                    wasm_art.map(|w| w.gzip_bytes as i64),
+                    wasm_art.map(|w| w.brotli_bytes as i64),
+                    wasm_art.map(|w| w.features_profile.as_str()),
+                    binary_json,
+                ],
+            )?;
+
+            let input_json = to_canonical_json(&trial.input)?;
+            let primary = &trial.input.assets[0];
+            let bomb_class = trial.input.bomb_class.map(|b| b.as_str());
+            let mask_topo = trial.input.mask.as_ref().map(|m| m.topology.as_str());
+            let mask_alpha = trial.input.mask.as_ref().map(|m| m.alpha);
+            tx.execute(
+            "INSERT OR IGNORE INTO inputs (
+                input_spec_sha256, input_id, corpus_slice, bomb_class, size_class,
+                format_family, format_variant, bitstream_tier,
+                width, height, frames, channels, sample_type, byte_len,
+                transport_profile, mask_topology, mask_alpha, raw_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                trial.input_spec_sha256,
+                trial.input.input_id,
+                trial.input.corpus_slice.as_str(),
+                bomb_class,
+                trial.input.size_class.as_str(),
+                primary.format_family,
+                primary.format_variant,
+                primary.bitstream_tier.as_str(),
+                primary.width as i64,
+                primary.height as i64,
+                primary.frames as i64,
+                primary.channels as i64,
+                primary.sample_type,
+                primary.byte_len as i64,
+                trial.input.transport.profile.as_str(),
+                mask_topo,
+                mask_alpha,
+                input_json,
+            ],
+        )?;
+
+            let test_json = to_canonical_json(&trial.test)?;
+            let mr_regime = trial.test.multi_rep.as_ref().map(|m| m.regime.as_str());
+            tx.execute(
+                "INSERT OR IGNORE INTO tests (
+                test_spec_sha256, test_id, tier, comparison_mode, op_kind,
+                working_precision, transfer_space, alpha_mode, oracle_class,
+                multi_rep_regime, raw_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    trial.test_spec_sha256,
+                    trial.test.test_id,
+                    trial.test.tier.as_str(),
+                    trial.test.comparison_mode.as_str(),
+                    trial.test.operation.kind.as_str(),
+                    trial.test.math_contract.working_precision,
+                    trial.test.math_contract.transfer_space,
+                    trial.test.math_contract.alpha_mode,
+                    trial.test.oracle.class.as_str(),
+                    mr_regime,
+                    test_json,
+                ],
+            )?;
+
+            let trial_json = to_canonical_json(trial)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO trials (
+                trial_spec_sha256, trial_id, binary_spec_sha256,
+                input_spec_sha256, test_spec_sha256, host_env_sha256,
+                threads, worker_pool_m, inner_threads_n, raw_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    trial.trial_spec_sha256,
+                    trial.trial_id,
+                    trial.binary_spec_sha256,
+                    trial.input_spec_sha256,
+                    trial.test_spec_sha256,
+                    trial.host_env_sha256,
+                    trial.execution.threads as i64,
+                    trial.execution.worker_pool_m as i64,
+                    trial.execution.inner_threads_n as i64,
+                    trial_json,
+                ],
+            )?;
+            Ok(())
+        }
+
+        pub fn ingest_result(&self, res: &ResultsSpec) -> Result<()> {
+            res.validate()?;
+            Self::ingest_result_conn(&self.conn, res)
+        }
+
+        fn ingest_result_conn(conn: &Connection, res: &ResultsSpec) -> Result<()> {
+            let run_exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM runs WHERE run_id = ?1",
+                params![res.run_id],
+                |r| r.get(0),
+            )?;
+            if run_exists == 0 {
+                return Err(SchemaError::MissingForeignKey {
+                    table: "runs".to_string(),
+                    key: res.run_id.clone(),
+                });
+            }
+            let trial_exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM trials WHERE trial_spec_sha256 = ?1",
+                params![res.trial_spec_sha256],
+                |r| r.get(0),
+            )?;
+            if trial_exists == 0 {
+                return Err(SchemaError::MissingForeignKey {
+                    table: "trials".to_string(),
+                    key: res.trial_spec_sha256.clone(),
+                });
+            }
+
+            let raw_json = to_canonical_json(res)?;
+            let gpu = res.timing.gpu.as_ref();
+            let wasm = res.timing.wasm.as_ref();
+            let energy = res.energy.as_ref();
+
+            conn.execute(
+                "INSERT OR IGNORE INTO results (
+                run_id, trial_spec_sha256, trial_id, trial_date_utc,
+                started_at_utc, finished_at_utc,
+                pre_temp_c, post_temp_c, pre_freq_mhz, post_freq_mhz,
+                valid_for_ranking, fidelity_passed,
+                budget_honored, leaked_bytes, crash_or_ub,
+                abort_latency_ns, abort_peak_bytes, sanitizer_mode,
+                median_ns, mad_ns, iqr_ns, ci95_low_ns, ci95_high_ns,
+                p95_ns, p99_ns, cpu_time_ns,
+                src_mp_s, dst_mp_s,
+                vm_hwm_bytes, peak_live_bytes, wsa, temp_disk_bytes,
+                bytes_read, read_amplification,
+                total_energy_uj, edp_j_s,
+                ssimulacra2, butteraugli, de00_p95,
+                gpu_t_cold_init_ns, gpu_t_kernel_pipelined_ns, gpu_t_e2e_host_pinned_ns,
+                wasm_fetch_compile_ms, wasm_instantiate_ms,
+                raw_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10,
+                ?11, ?12,
+                ?13, ?14, ?15,
+                ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26,
+                ?27, ?28,
+                ?29, ?30, ?31, ?32,
+                ?33, ?34,
+                ?35, ?36,
+                ?37, ?38, ?39,
+                ?40, ?41, ?42,
+                ?43, ?44,
+                ?45
+            )",
+                params![
+                    res.run_id,
+                    res.trial_spec_sha256,
+                    res.trial_id,
+                    res.trial_date_utc,
+                    res.started_at_utc,
+                    res.finished_at_utc,
+                    res.pre_temp_c,
+                    res.post_temp_c,
+                    res.pre_freq_mhz,
+                    res.post_freq_mhz,
+                    i64::from(res.valid_for_ranking),
+                    i64::from(res.fidelity.passed),
+                    i64::from(res.budget_honored),
+                    res.leaked_bytes as i64,
+                    i64::from(res.crash_or_ub),
+                    res.abort_latency_ns.map(|v| v as i64),
+                    res.abort_peak_bytes.map(|v| v as i64),
+                    res.sanitizer_mode.as_str(),
+                    res.timing.median_ns as i64,
+                    res.timing.mad_ns as i64,
+                    res.timing.iqr_ns as i64,
+                    res.timing.ci95_low_ns as i64,
+                    res.timing.ci95_high_ns as i64,
+                    res.timing.p95_ns as i64,
+                    res.timing.p99_ns as i64,
+                    res.timing.cpu_time_ns as i64,
+                    res.throughput.src_mp_s,
+                    res.throughput.dst_mp_s,
+                    res.memory.vm_hwm_bytes as i64,
+                    res.memory.peak_live_bytes as i64,
+                    res.memory.wsa,
+                    res.memory.temp_disk_bytes as i64,
+                    res.transport.bytes_read as i64,
+                    res.transport.read_amplification,
+                    energy.map(|e| e.total_energy_uj as i64),
+                    energy.map(|e| e.edp_j_s),
+                    res.fidelity.ssimulacra2,
+                    res.fidelity.butteraugli,
+                    res.fidelity.de00_p95,
+                    gpu.map(|g| g.t_cold_init_ns as i64),
+                    gpu.map(|g| g.t_kernel_pipelined_ns as i64),
+                    gpu.map(|g| g.t_e2e_host_pinned_ns as i64),
+                    wasm.map(|w| w.fetch_compile_ms),
+                    wasm.map(|w| w.instantiate_ms),
+                    raw_json,
+                ],
+            )?;
+            Ok(())
+        }
+
+        pub fn ingest_batch(
+            &mut self,
+            run: &RunMetadata,
+            trials: &[TrialSpec],
+            results: &[ResultsSpec],
+        ) -> Result<()> {
+            run.validate()?;
+            for t in trials {
+                t.validate()?;
+            }
+            for r in results {
+                r.validate()?;
+            }
+
+            let run_json = to_canonical_json(run)?;
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO runs (
+                run_id, started_at_utc, finished_at_utc, git_sha, suite_id,
+                corpus_slice, schema_version, notes, raw_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    run.run_id,
+                    run.started_at_utc,
+                    run.finished_at_utc,
+                    run.git_sha,
+                    run.suite_id,
+                    run.corpus_slice.as_str(),
+                    run.schema_version,
+                    run.notes,
+                    run_json,
+                ],
+            )?;
+            for t in trials {
+                Self::ingest_trial_in_tx(&tx, t)?;
+            }
+            for r in results {
+                Self::ingest_result_conn(&tx, r)?;
+            }
+            tx.commit()?;
+            Ok(())
+        }
+
+        pub fn table_row_count(&self, table: &str) -> Result<i64> {
+            const ALLOWED: &[&str] = &[
+                "runs", "machines", "binaries", "inputs", "tests", "trials", "results",
+            ];
+            if !ALLOWED.contains(&table) {
+                return Err(SchemaError::Validation {
+                    field: "table".to_string(),
+                    message: format!("unknown table '{table}'"),
+                });
+            }
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
+        }
+
+        pub fn view_row_count(&self, view: &str) -> Result<i64> {
+            const ALLOWED: &[&str] = &[
+                "v_leaderboard",
+                "v_corpus_rates",
+                "v_pareto_slices",
+                "v_regression_series",
+                "v_wasm_bundles",
+            ];
+            if !ALLOWED.contains(&view) {
+                return Err(SchemaError::Validation {
+                    field: "view".to_string(),
+                    message: format!("unknown view '{view}'"),
+                });
+            }
+            let sql = format!("SELECT COUNT(*) FROM {view}");
+            Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
+        }
+
+        /// Compute exact geometric-mean throughput grouped across `(library_name, unsafe_tier, fairness_tier, format_family, size_class, tier, threads)`
+        /// for all `valid_for_ranking = 1` rows with `src_mp_s > 0`.
+        pub fn corpus_geomean_rates(&self) -> Result<Vec<CorpusGeomeanRate>> {
+            let mut stmt = self.conn.prepare(
+            "SELECT library_name, unsafe_tier, fairness_tier, format_family, size_class, tier, threads, src_mp_s
+             FROM v_leaderboard
+             WHERE src_mp_s > 0.0",
+        )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, u32>(6)?,
+                    row.get::<_, f64>(7)?,
+                ))
+            })?;
+
+            type Key = (String, String, String, String, String, String, u32);
+            let mut groups: BTreeMap<Key, (f64, usize)> = BTreeMap::new();
+            for item in rows {
+                let (lib, ut, ft, ff, sc, tier, thr, mp) = item?;
+                let entry = groups
+                    .entry((lib, ut, ft, ff, sc, tier, thr))
+                    .or_insert((0.0, 0));
+                entry.0 += mp.ln();
+                entry.1 += 1;
+            }
+
+            Ok(groups
+                .into_iter()
+                .map(
+                    |(
+                        (
+                            library_name,
+                            unsafe_tier,
+                            fairness_tier,
+                            format_family,
+                            size_class,
+                            tier,
+                            threads,
+                        ),
+                        (ln_sum, n_trials),
+                    )| {
+                        CorpusGeomeanRate {
+                            library_name,
+                            unsafe_tier,
+                            fairness_tier,
+                            format_family,
+                            size_class,
+                            tier,
+                            threads,
+                            n_trials,
+                            geomean_src_mp_s: (ln_sum / n_trials as f64).exp(),
+                        }
+                    },
+                )
+                .collect())
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{CorpusGeomeanRate, TelemetryDb};

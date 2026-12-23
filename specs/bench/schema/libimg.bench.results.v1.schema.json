@@ -1,0 +1,1031 @@
+{
+  "$defs": {
+    "EnergyMetrics": {
+      "properties": {
+        "dram_uj": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "edp_j_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "gpu_uj": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pkg_uj": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_energy_uj": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pkg_uj",
+        "total_energy_uj",
+        "edp_j_s"
+      ],
+      "type": "object"
+    },
+    "FidelityMetrics": {
+      "properties": {
+        "bpp": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "butteraugli": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "de00_max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "de00_p95": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "exact_bit_mismatches": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "hdr_flip_mean": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_abs_err": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "oracle_class": {
+          "$ref": "#/$defs/OracleClass"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "rmse": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ssimulacra2": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "passed",
+        "oracle_class"
+      ],
+      "type": "object"
+    },
+    "GpuTimingMetrics": {
+      "properties": {
+        "t_chain_k_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "t_cold_init_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "t_e2e_host_pageable_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "t_e2e_host_pinned_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "t_e2e_unified_shared_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "t_kernel_pipelined_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "t_cold_init_ns",
+        "t_kernel_pipelined_ns",
+        "t_e2e_host_pageable_ns",
+        "t_e2e_host_pinned_ns"
+      ],
+      "type": "object"
+    },
+    "MaskTopology": {
+      "enum": [
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5"
+      ],
+      "type": "string"
+    },
+    "MemoryMetrics": {
+      "properties": {
+        "alloc_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "d2h_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "h2d_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "major_page_faults": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minor_page_faults": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peak_live_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rss_baseline_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "temp_disk_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_alloc_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vm_hwm_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vram_peak_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wsa": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "vm_hwm_bytes",
+        "rss_baseline_bytes",
+        "peak_live_bytes",
+        "total_alloc_bytes",
+        "alloc_count",
+        "wsa",
+        "temp_disk_bytes",
+        "major_page_faults",
+        "minor_page_faults"
+      ],
+      "type": "object"
+    },
+    "MultiRepMetrics": {
+      "properties": {
+        "breakeven_k_star": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "bytes_converted": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_hit_rate": {
+          "format": "double",
+          "type": "number"
+        },
+        "cancel_latency_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dirty_sync_ratio": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "eviction_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fg_delta_p50_ns": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fg_delta_p99_ns": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fg_gain_vs_r1": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "redundant_conversion_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "regime": {
+          "$ref": "#/$defs/MultiRepRegime"
+        },
+        "retained_cache_ratio": {
+          "format": "double",
+          "type": "number"
+        },
+        "t_conv_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tiles_converted": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_all_threads_cpu_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_all_threads_dram_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_all_threads_joules": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "wasted_sync_ratio": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "regime",
+        "t_conv_ns",
+        "tiles_converted",
+        "bytes_converted",
+        "retained_cache_ratio",
+        "cache_hit_rate",
+        "eviction_count",
+        "redundant_conversion_bytes",
+        "total_all_threads_cpu_ns",
+        "total_all_threads_dram_bytes"
+      ],
+      "type": "object"
+    },
+    "MultiRepRegime": {
+      "enum": [
+        "R0",
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5"
+      ],
+      "type": "string"
+    },
+    "OracleClass": {
+      "enum": [
+        "Class1",
+        "Class2",
+        "Class3",
+        "Class4",
+        "Class5"
+      ],
+      "type": "string"
+    },
+    "SanitizerMode": {
+      "enum": [
+        "none",
+        "asan",
+        "msan",
+        "ubsan",
+        "asan_ubsan",
+        "wasm_san"
+      ],
+      "type": "string"
+    },
+    "ServingTimingMetrics": {
+      "properties": {
+        "error_rate": {
+          "format": "double",
+          "type": "number"
+        },
+        "goodput_mp_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "lock_wait_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "req_per_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "req_per_s",
+        "goodput_mp_s",
+        "error_rate",
+        "lock_wait_ns"
+      ],
+      "type": "object"
+    },
+    "SparseMaskMetrics": {
+      "properties": {
+        "active_mp_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "alpha": {
+          "format": "double",
+          "type": "number"
+        },
+        "halo_dilated_frac": {
+          "format": "double",
+          "type": "number"
+        },
+        "halo_radius_px": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mask_build_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mask_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mask_bytes_per_frame_px": {
+          "format": "double",
+          "type": "number"
+        },
+        "overhead_at_full": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "speedup_vs_dense": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tiles_empty_frac": {
+          "format": "double",
+          "type": "number"
+        },
+        "tiles_full_frac": {
+          "format": "double",
+          "type": "number"
+        },
+        "tiles_partial_alpha_frac": {
+          "format": "double",
+          "type": "number"
+        },
+        "tiles_partial_bin_frac": {
+          "format": "double",
+          "type": "number"
+        },
+        "topology": {
+          "$ref": "#/$defs/MaskTopology"
+        }
+      },
+      "required": [
+        "alpha",
+        "topology",
+        "halo_radius_px",
+        "mask_build_ns",
+        "mask_bytes",
+        "mask_bytes_per_frame_px",
+        "active_mp_s",
+        "tiles_empty_frac",
+        "tiles_full_frac",
+        "tiles_partial_bin_frac",
+        "tiles_partial_alpha_frac",
+        "halo_dilated_frac"
+      ],
+      "type": "object"
+    },
+    "ThroughputMetrics": {
+      "properties": {
+        "arithmetic_intensity": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "dram_amplification": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "dst_mb_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "dst_mp_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "fusion_speedup": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "src_mb_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "src_mp_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "src_mp_s",
+        "dst_mp_s",
+        "src_mb_s",
+        "dst_mb_s"
+      ],
+      "type": "object"
+    },
+    "TimingMetrics": {
+      "properties": {
+        "ci95_high_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ci95_low_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cold_init_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cpu_over_wall": {
+          "format": "double",
+          "type": "number"
+        },
+        "cpu_time_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gpu": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GpuTimingMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "iqr_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "iters_per_run": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mad_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "median_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p95_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p99_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "parallel_eff_e": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "runs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "serving": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServingTimingMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "strong_scaling_s": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ttff_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wasm": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WasmTimingMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "runs",
+        "iters_per_run",
+        "median_ns",
+        "mad_ns",
+        "iqr_ns",
+        "ci95_low_ns",
+        "ci95_high_ns",
+        "p95_ns",
+        "p99_ns",
+        "min_ns",
+        "cpu_time_ns",
+        "cpu_over_wall"
+      ],
+      "type": "object"
+    },
+    "TransportMetrics": {
+      "properties": {
+        "backward_seeks": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_read": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_written": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "coalesced_ranges": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "file_fraction_read": {
+          "format": "double",
+          "type": "number"
+        },
+        "file_size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fileio_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fileopen_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "header_ingest_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profile": {
+          "$ref": "#/$defs/TransportProfile"
+        },
+        "range_requests": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "read_amplification": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "redundant_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "redundant_tiles": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seek_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "theoretical_min_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "profile",
+        "file_size_bytes",
+        "bytes_read",
+        "bytes_written",
+        "file_fraction_read",
+        "theoretical_min_bytes",
+        "range_requests",
+        "coalesced_ranges",
+        "header_ingest_bytes",
+        "seek_count",
+        "backward_seeks",
+        "redundant_tiles",
+        "redundant_bytes",
+        "fileopen_ns",
+        "fileio_ns"
+      ],
+      "type": "object"
+    },
+    "TransportProfile": {
+      "enum": [
+        "T_mem",
+        "T_warm_fs",
+        "T_cold_ooc",
+        "T_stream",
+        "T_range_http"
+      ],
+      "type": "string"
+    },
+    "WasmTimingMetrics": {
+      "properties": {
+        "fetch_compile_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "first_op_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "instantiate_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "js_bridge_copy_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "fetch_compile_ms",
+        "instantiate_ms",
+        "first_op_ms",
+        "js_bridge_copy_bytes"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "abort_latency_ns": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "abort_peak_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "binary_spec_sha256": {
+      "type": "string"
+    },
+    "budget_honored": {
+      "type": "boolean"
+    },
+    "crash_or_ub": {
+      "type": "boolean"
+    },
+    "energy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EnergyMetrics"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "fidelity": {
+      "$ref": "#/$defs/FidelityMetrics"
+    },
+    "finished_at_utc": {
+      "type": "string"
+    },
+    "host_env_sha256": {
+      "type": "string"
+    },
+    "input_spec_sha256": {
+      "type": "string"
+    },
+    "leaked_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "memory": {
+      "$ref": "#/$defs/MemoryMetrics"
+    },
+    "multi_rep": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MultiRepMetrics"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pitfall_guards_passed": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "post_freq_mhz": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "post_temp_c": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "pre_freq_mhz": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "pre_temp_c": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "sanitizer_mode": {
+      "$ref": "#/$defs/SanitizerMode"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "sparse_mask": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SparseMaskMetrics"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "started_at_utc": {
+      "type": "string"
+    },
+    "temp_drift_ok": {
+      "type": "boolean"
+    },
+    "test_spec_sha256": {
+      "type": "string"
+    },
+    "throughput": {
+      "$ref": "#/$defs/ThroughputMetrics"
+    },
+    "timing": {
+      "$ref": "#/$defs/TimingMetrics"
+    },
+    "transport": {
+      "$ref": "#/$defs/TransportMetrics"
+    },
+    "trial_date_utc": {
+      "type": "string"
+    },
+    "trial_id": {
+      "type": "string"
+    },
+    "trial_spec_sha256": {
+      "type": "string"
+    },
+    "valid_for_ranking": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_id",
+    "trial_id",
+    "trial_date_utc",
+    "started_at_utc",
+    "finished_at_utc",
+    "trial_spec_sha256",
+    "binary_spec_sha256",
+    "input_spec_sha256",
+    "test_spec_sha256",
+    "host_env_sha256",
+    "temp_drift_ok",
+    "pitfall_guards_passed",
+    "valid_for_ranking",
+    "budget_honored",
+    "leaked_bytes",
+    "crash_or_ub",
+    "sanitizer_mode",
+    "timing",
+    "throughput",
+    "memory",
+    "transport",
+    "fidelity"
+  ],
+  "title": "ResultsSpec",
+  "type": "object"
+}

@@ -1,0 +1,321 @@
+-- libimg Benchmark Telemetry Database Schema (v1)
+-- Canonical source of truth embedded by crates/libimg-bench-schema.
+-- Required connection pragmas:
+--   PRAGMA journal_mode = DELETE;
+--   PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id          TEXT PRIMARY KEY NOT NULL,
+    started_at_utc  TEXT NOT NULL,
+    finished_at_utc TEXT,
+    git_sha         TEXT NOT NULL,
+    suite_id        TEXT NOT NULL,
+    corpus_slice    TEXT NOT NULL CHECK (corpus_slice IN ('ci_fast', 'full', 'adversarial')),
+    schema_version  TEXT NOT NULL,
+    notes           TEXT,
+    raw_json        TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS machines (
+    host_env_sha256   TEXT PRIMARY KEY NOT NULL CHECK (length(host_env_sha256) = 64),
+    machine_id        TEXT NOT NULL,
+    os                TEXT NOT NULL,
+    arch              TEXT NOT NULL,
+    cpu_model         TEXT NOT NULL,
+    physical_cores    INTEGER NOT NULL CHECK (physical_cores >= 1),
+    logical_cores     INTEGER NOT NULL CHECK (logical_cores >= 1),
+    ram_bytes         INTEGER NOT NULL CHECK (ram_bytes >= 1),
+    gpu_vendor        TEXT,
+    gpu_adapter       TEXT,
+    gpu_backend       TEXT,
+    wasm_host_kind    TEXT,
+    wasm_host_version TEXT,
+    raw_json          TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS binaries (
+    binary_spec_sha256    TEXT PRIMARY KEY NOT NULL CHECK (length(binary_spec_sha256) = 64),
+    binary_id             TEXT NOT NULL,
+    library_name          TEXT NOT NULL,
+    version_or_commit     TEXT NOT NULL,
+    license               TEXT NOT NULL,
+    unsafe_tier           TEXT NOT NULL CHECK (unsafe_tier IN ('forbid_unsafe', 'isolated_simd_asm', 'ipc_sandboxed', 'native_c_cpp')),
+    fairness_tier         TEXT NOT NULL CHECK (fairness_tier IN ('matched_llvm', 'upstream_default', 'pure_safe', 'wasm_simd128', 'wasm_scalar', 'browser_webgpu')),
+    compiler              TEXT NOT NULL,
+    opt_level             TEXT NOT NULL,
+    target_cpu            TEXT NOT NULL,
+    allocator             TEXT NOT NULL,
+    wasm_raw_bytes        INTEGER,
+    wasm_gzip_bytes       INTEGER,
+    wasm_brotli_bytes     INTEGER,
+    wasm_features_profile TEXT,
+    raw_json              TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS inputs (
+    input_spec_sha256 TEXT PRIMARY KEY NOT NULL CHECK (length(input_spec_sha256) = 64),
+    input_id          TEXT NOT NULL,
+    corpus_slice      TEXT NOT NULL CHECK (corpus_slice IN ('ci_fast', 'full', 'adversarial')),
+    bomb_class        TEXT CHECK (bomb_class IS NULL OR bomb_class IN (
+        'b1_png_deflate', 'b2_extreme_aspect_overflow', 'b3_jpeg_scan_bomb',
+        'b4_cyclic_ifd_chain', 'b5_metadata_chunk_bomb', 'b6_animated_frame_bomb',
+        'b7_isobmff_grid_box_loop', 'b8_jxl_modular_amp', 'b9_exr_corrupt_chunk',
+        'b10_truncated_or_opcode_overflow', 'oss_fuzz', 'damaged_corpus'
+    )),
+    size_class        TEXT NOT NULL CHECK (size_class IN ('S0', 'S1', 'S2', 'S3', 'S4', 'strip')),
+    format_family     TEXT NOT NULL,
+    format_variant    TEXT NOT NULL,
+    bitstream_tier    TEXT NOT NULL CHECK (bitstream_tier IN ('A', 'A-', 'B', 'C+', 'C', 'C-')),
+    width             INTEGER NOT NULL CHECK (width >= 1),
+    height            INTEGER NOT NULL CHECK (height >= 1),
+    frames            INTEGER NOT NULL CHECK (frames >= 1),
+    channels          INTEGER NOT NULL CHECK (channels >= 1),
+    sample_type       TEXT NOT NULL,
+    byte_len          INTEGER NOT NULL CHECK (byte_len >= 0),
+    transport_profile TEXT NOT NULL CHECK (transport_profile IN ('T_mem', 'T_warm_fs', 'T_cold_ooc', 'T_stream', 'T_range_http')),
+    mask_topology     TEXT CHECK (mask_topology IS NULL OR mask_topology IN ('T1', 'T2', 'T3', 'T4', 'T5')),
+    mask_alpha        REAL CHECK (mask_alpha IS NULL OR (mask_alpha >= 0.0 AND mask_alpha <= 1.0)),
+    raw_json          TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS tests (
+    test_spec_sha256  TEXT PRIMARY KEY NOT NULL CHECK (length(test_spec_sha256) = 64),
+    test_id           TEXT NOT NULL,
+    tier              TEXT NOT NULL CHECK (tier IN ('micro_kernel', 'pipeline', 'e2e_serving')),
+    comparison_mode   TEXT NOT NULL CHECK (comparison_mode IN ('bit_exact', 'kernel_equivalent', 'task_equivalent')),
+    op_kind           TEXT NOT NULL CHECK (op_kind IN ('builtin_dag', 'compiled_kernel')),
+    working_precision TEXT NOT NULL,
+    transfer_space    TEXT NOT NULL,
+    alpha_mode        TEXT NOT NULL,
+    oracle_class      TEXT NOT NULL CHECK (oracle_class IN ('Class1', 'Class2', 'Class3', 'Class4', 'Class5')),
+    multi_rep_regime  TEXT CHECK (multi_rep_regime IS NULL OR multi_rep_regime IN ('R0', 'R1', 'R2', 'R3', 'R4', 'R5')),
+    raw_json          TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS trials (
+    trial_spec_sha256  TEXT PRIMARY KEY NOT NULL CHECK (length(trial_spec_sha256) = 64),
+    trial_id           TEXT NOT NULL,
+    binary_spec_sha256 TEXT NOT NULL REFERENCES binaries(binary_spec_sha256),
+    input_spec_sha256  TEXT NOT NULL REFERENCES inputs(input_spec_sha256),
+    test_spec_sha256   TEXT NOT NULL REFERENCES tests(test_spec_sha256),
+    host_env_sha256    TEXT NOT NULL REFERENCES machines(host_env_sha256),
+    threads            INTEGER NOT NULL CHECK (threads >= 1),
+    worker_pool_m      INTEGER NOT NULL CHECK (worker_pool_m >= 1),
+    inner_threads_n    INTEGER NOT NULL CHECK (inner_threads_n >= 1),
+    raw_json           TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS results (
+    result_id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id                     TEXT NOT NULL REFERENCES runs(run_id),
+    trial_spec_sha256          TEXT NOT NULL REFERENCES trials(trial_spec_sha256),
+    trial_id                   TEXT NOT NULL,
+    trial_date_utc             TEXT NOT NULL,
+    started_at_utc             TEXT NOT NULL,
+    finished_at_utc            TEXT NOT NULL,
+    pre_temp_c                 REAL,
+    post_temp_c                REAL,
+    pre_freq_mhz               REAL,
+    post_freq_mhz              REAL,
+    valid_for_ranking          INTEGER NOT NULL CHECK (valid_for_ranking IN (0, 1)),
+    fidelity_passed            INTEGER NOT NULL CHECK (fidelity_passed IN (0, 1)),
+    budget_honored             INTEGER NOT NULL CHECK (budget_honored IN (0, 1)),
+    leaked_bytes               INTEGER NOT NULL CHECK (leaked_bytes >= 0),
+    crash_or_ub                INTEGER NOT NULL CHECK (crash_or_ub IN (0, 1)),
+    abort_latency_ns           INTEGER CHECK (abort_latency_ns IS NULL OR abort_latency_ns >= 0),
+    abort_peak_bytes           INTEGER CHECK (abort_peak_bytes IS NULL OR abort_peak_bytes >= 0),
+    sanitizer_mode             TEXT NOT NULL CHECK (sanitizer_mode IN ('none', 'asan', 'msan', 'ubsan', 'asan_ubsan', 'wasm_san')),
+    median_ns                  INTEGER NOT NULL CHECK (median_ns >= 0),
+    mad_ns                     INTEGER NOT NULL CHECK (mad_ns >= 0),
+    iqr_ns                     INTEGER NOT NULL CHECK (iqr_ns >= 0),
+    ci95_low_ns                INTEGER NOT NULL CHECK (ci95_low_ns >= 0),
+    ci95_high_ns               INTEGER NOT NULL CHECK (ci95_high_ns >= 0),
+    p95_ns                     INTEGER NOT NULL CHECK (p95_ns >= 0),
+    p99_ns                     INTEGER NOT NULL CHECK (p99_ns >= 0),
+    cpu_time_ns                INTEGER NOT NULL CHECK (cpu_time_ns >= 0),
+    src_mp_s                   REAL NOT NULL CHECK (src_mp_s >= 0.0),
+    dst_mp_s                   REAL NOT NULL CHECK (dst_mp_s >= 0.0),
+    vm_hwm_bytes               INTEGER NOT NULL CHECK (vm_hwm_bytes >= 0),
+    peak_live_bytes            INTEGER NOT NULL CHECK (peak_live_bytes >= 0),
+    wsa                        REAL NOT NULL CHECK (wsa >= 0.0),
+    temp_disk_bytes            INTEGER NOT NULL CHECK (temp_disk_bytes >= 0),
+    bytes_read                 INTEGER NOT NULL CHECK (bytes_read >= 0),
+    read_amplification         REAL CHECK (read_amplification IS NULL OR read_amplification >= 0.0),
+    total_energy_uj            INTEGER CHECK (total_energy_uj IS NULL OR total_energy_uj >= 0),
+    edp_j_s                    REAL CHECK (edp_j_s IS NULL OR edp_j_s >= 0.0),
+    ssimulacra2                REAL,
+    butteraugli                REAL,
+    de00_p95                   REAL,
+    gpu_t_cold_init_ns         INTEGER,
+    gpu_t_kernel_pipelined_ns  INTEGER,
+    gpu_t_e2e_host_pinned_ns   INTEGER,
+    wasm_fetch_compile_ms      REAL,
+    wasm_instantiate_ms        REAL,
+    raw_json                   TEXT NOT NULL,
+    UNIQUE (run_id, trial_spec_sha256)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_results_trial_date ON results(trial_id, trial_date_utc);
+CREATE INDEX IF NOT EXISTS idx_results_valid_ranking ON results(valid_for_ranking, trial_spec_sha256);
+CREATE INDEX IF NOT EXISTS idx_trials_dims ON trials(binary_spec_sha256, input_spec_sha256, test_spec_sha256, host_env_sha256);
+
+-- 1. Latest valid leaderboard rows partitioned cleanly by tier & fairness_tier
+CREATE VIEW IF NOT EXISTS v_leaderboard AS
+SELECT
+    r.run_id,
+    r.trial_date_utc,
+    r.trial_id,
+    t.tier,
+    t.comparison_mode,
+    b.binary_id,
+    b.library_name,
+    b.unsafe_tier,
+    b.fairness_tier,
+    i.input_id,
+    i.format_family,
+    i.size_class,
+    i.transport_profile,
+    m.machine_id,
+    m.arch,
+    tr.threads,
+    r.median_ns,
+    r.mad_ns,
+    r.src_mp_s,
+    r.vm_hwm_bytes,
+    r.peak_live_bytes,
+    r.wsa,
+    r.bytes_read,
+    r.read_amplification,
+    r.ssimulacra2,
+    r.butteraugli,
+    r.de00_p95,
+    r.total_energy_uj,
+    r.budget_honored,
+    r.crash_or_ub,
+    r.leaked_bytes
+FROM results r
+JOIN trials tr   ON tr.trial_spec_sha256 = r.trial_spec_sha256
+JOIN binaries b  ON b.binary_spec_sha256 = tr.binary_spec_sha256
+JOIN inputs i    ON i.input_spec_sha256 = tr.input_spec_sha256
+JOIN tests t     ON t.test_spec_sha256 = tr.test_spec_sha256
+JOIN machines m  ON m.host_env_sha256 = tr.host_env_sha256
+WHERE r.valid_for_ranking = 1;
+
+-- 2. Corpus throughput & memory rollup by library / format / size / tier
+-- (Exact geometric mean `geomean_src_mp_s` is computed by `TelemetryDb::corpus_geomean_rates()`
+--  so this view remains 100% portable across SQLite builds without SQLITE_ENABLE_MATH_FUNCTIONS.)
+CREATE VIEW IF NOT EXISTS v_corpus_rates AS
+SELECT
+    b.library_name,
+    b.unsafe_tier,
+    b.fairness_tier,
+    i.corpus_slice,
+    i.format_family,
+    i.size_class,
+    i.transport_profile,
+    t.tier,
+    tr.threads,
+    COUNT(*) AS n_trials,
+    AVG(r.src_mp_s) AS avg_src_mp_s,
+    MIN(r.src_mp_s) AS min_src_mp_s,
+    MAX(r.src_mp_s) AS max_src_mp_s,
+    AVG(r.vm_hwm_bytes) AS avg_vm_hwm_bytes,
+    AVG(r.read_amplification) AS avg_read_amplification
+FROM results r
+JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
+JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
+JOIN inputs i   ON i.input_spec_sha256 = tr.input_spec_sha256
+JOIN tests t    ON t.test_spec_sha256 = tr.test_spec_sha256
+WHERE r.valid_for_ranking = 1
+GROUP BY
+    b.library_name,
+    b.unsafe_tier,
+    b.fairness_tier,
+    i.corpus_slice,
+    i.format_family,
+    i.size_class,
+    i.transport_profile,
+    t.tier,
+    tr.threads;
+
+-- 3. Speed x Quality x Memory x Energy Pareto projection
+CREATE VIEW IF NOT EXISTS v_pareto_slices AS
+SELECT
+    r.run_id,
+    r.trial_id,
+    b.binary_id,
+    b.library_name,
+    b.unsafe_tier,
+    t.tier,
+    t.comparison_mode,
+    i.format_family,
+    i.size_class,
+    m.machine_id,
+    r.src_mp_s,
+    r.vm_hwm_bytes,
+    r.peak_live_bytes,
+    r.total_energy_uj,
+    r.edp_j_s,
+    r.ssimulacra2,
+    r.butteraugli,
+    r.de00_p95,
+    r.gpu_t_kernel_pipelined_ns,
+    r.gpu_t_e2e_host_pinned_ns
+FROM results r
+JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
+JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
+JOIN inputs i   ON i.input_spec_sha256 = tr.input_spec_sha256
+JOIN tests t    ON t.test_spec_sha256 = tr.test_spec_sha256
+JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
+WHERE r.valid_for_ranking = 1;
+
+-- 4. Time-ordered CI regression series
+CREATE VIEW IF NOT EXISTS v_regression_series AS
+SELECT
+    r.trial_date_utc,
+    rn.git_sha,
+    r.run_id,
+    r.trial_id,
+    b.binary_id,
+    b.library_name,
+    b.unsafe_tier,
+    m.machine_id,
+    tr.host_env_sha256,
+    r.median_ns,
+    r.mad_ns,
+    r.src_mp_s,
+    r.vm_hwm_bytes,
+    r.valid_for_ranking,
+    r.budget_honored,
+    r.crash_or_ub,
+    r.leaked_bytes
+FROM results r
+JOIN runs rn    ON rn.run_id = r.run_id
+JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
+JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
+JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
+ORDER BY r.trial_date_utc ASC, r.result_id ASC;
+
+-- 5. Web/WASM bundle footprint & startup latency view
+CREATE VIEW IF NOT EXISTS v_wasm_bundles AS
+SELECT
+    r.run_id,
+    r.trial_date_utc,
+    b.binary_id,
+    b.library_name,
+    b.fairness_tier,
+    b.wasm_features_profile,
+    b.wasm_raw_bytes,
+    b.wasm_gzip_bytes,
+    b.wasm_brotli_bytes,
+    m.wasm_host_kind,
+    m.wasm_host_version,
+    r.wasm_fetch_compile_ms,
+    r.wasm_instantiate_ms,
+    r.src_mp_s,
+    r.vm_hwm_bytes
+FROM results r
+JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
+JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
+JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
+WHERE b.wasm_raw_bytes IS NOT NULL OR r.wasm_instantiate_ms IS NOT NULL;

@@ -1,0 +1,123 @@
+schema_version = "libimg.bench.v1"
+bundle_id = "libimg-paired-v1"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "libimg-safe"
+library_name = "libimg"
+version_or_commit = "0.1.0-m0"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "pure_safe"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+threads_env = "LIBIMG_THREADS"
+simd_policy = "safe_portable"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "libimg-native-simd"
+library_name = "libimg"
+version_or_commit = "0.1.0-m0"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "isolated_simd_asm"
+fairness_tier = "matched_llvm"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+threads_env = "LIBIMG_THREADS"
+simd_policy = "isolated_simd_asm"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "libimg-raw-cleanroom"
+library_name = "libimg-raw"
+version_or_commit = "0.1.0-m0"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "pure_safe"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+cameras_config = "configs/cameras"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "libimg-raw-fallback"
+library_name = "libimg-plugin-libraw"
+version_or_commit = "0.1.0-m0"
+license = "LGPL-2.1-only OR CDDL-1.0"
+unsafe_tier = "ipc_sandboxed"
+fairness_tier = "upstream_default"
+
+[binaries.build]
+compiler = "rustc 1.93.0 + clang 20"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+
+[[binaries.build.linked_deps]]
+name = "libraw"
+version_or_commit = "0.22.2"
+license = "LGPL-2.1-only OR CDDL-1.0"
+
+[binaries.runtime_tuning]
+plugin_isolation = "ipc_sandboxed"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "libimg-wasm-web-default"
+library_name = "libimg-wasm"
+version_or_commit = "0.1.0-m0"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "wasm_simd128"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "wasm32-simd128"
+allocator = "dlmalloc"
+linked_deps = []
+
+[binaries.build.wasm_artifact]
+toolchain = "rustc+wasm-bindgen+wasm-opt"
+wasm_opt_flags = "-O3 --enable-simd"
+raw_bytes = 980000
+gzip_bytes = 410000
+brotli_bytes = 350000
+features_profile = "web_default"
+shared_memory = true
+max_memory_pages_64k = 4096
+
+[binaries.runtime_tuning]
+shared_array_buffer = true

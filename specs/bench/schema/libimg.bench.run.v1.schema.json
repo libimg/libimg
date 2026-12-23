@@ -1,0 +1,55 @@
+{
+  "$defs": {
+    "CorpusSlice": {
+      "enum": [
+        "ci_fast",
+        "full",
+        "adversarial"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "corpus_slice": {
+      "$ref": "#/$defs/CorpusSlice"
+    },
+    "finished_at_utc": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "git_sha": {
+      "type": "string"
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "started_at_utc": {
+      "type": "string"
+    },
+    "suite_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_id",
+    "started_at_utc",
+    "git_sha",
+    "suite_id",
+    "corpus_slice"
+  ],
+  "title": "RunMetadata",
+  "type": "object"
+}

@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
+data/corpus/
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/*.sqlite-journal
+*.tmp

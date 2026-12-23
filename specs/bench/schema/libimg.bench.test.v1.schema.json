@@ -1,0 +1,341 @@
+{
+  "$defs": {
+    "BenchTier": {
+      "enum": [
+        "micro_kernel",
+        "pipeline",
+        "e2e_serving"
+      ],
+      "type": "string"
+    },
+    "ComparisonMode": {
+      "enum": [
+        "bit_exact",
+        "kernel_equivalent",
+        "task_equivalent"
+      ],
+      "type": "string"
+    },
+    "CompiledKernelRef": {
+      "properties": {
+        "abi": {
+          "type": "string"
+        },
+        "artifact_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol_or_entry": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "abi",
+        "symbol_or_entry"
+      ],
+      "type": "object"
+    },
+    "DagNodeSpec": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "op",
+        "params"
+      ],
+      "type": "object"
+    },
+    "FilterContract": {
+      "properties": {
+        "antialiased": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "pre_shrink_gap": {
+          "format": "double",
+          "type": "number"
+        },
+        "scale": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "name",
+        "scale",
+        "antialiased",
+        "pre_shrink_gap"
+      ],
+      "type": "object"
+    },
+    "MathContract": {
+      "properties": {
+        "allow_fast_dct_or_upsample": {
+          "type": "boolean"
+        },
+        "allow_shrink_on_load": {
+          "type": "boolean"
+        },
+        "alpha_mode": {
+          "type": "string"
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilterContract"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transfer_space": {
+          "type": "string"
+        },
+        "working_precision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "working_precision",
+        "transfer_space",
+        "alpha_mode",
+        "allow_shrink_on_load",
+        "allow_fast_dct_or_upsample"
+      ],
+      "type": "object"
+    },
+    "MultiRepRegime": {
+      "enum": [
+        "R0",
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5"
+      ],
+      "type": "string"
+    },
+    "MultiRepSpec": {
+      "properties": {
+        "dirty_frac": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "idle_gap_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "regime": {
+          "$ref": "#/$defs/MultiRepRegime"
+        }
+      },
+      "required": [
+        "regime"
+      ],
+      "type": "object"
+    },
+    "OperationKind": {
+      "enum": [
+        "builtin_dag",
+        "compiled_kernel"
+      ],
+      "type": "string"
+    },
+    "OperationSpec": {
+      "properties": {
+        "compiled_kernel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompiledKernelRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "edges": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/OperationKind"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/DagNodeSpec"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "nodes",
+        "edges"
+      ],
+      "type": "object"
+    },
+    "OracleClass": {
+      "enum": [
+        "Class1",
+        "Class2",
+        "Class3",
+        "Class4",
+        "Class5"
+      ],
+      "type": "string"
+    },
+    "OracleSpec": {
+      "properties": {
+        "class": {
+          "$ref": "#/$defs/OracleClass"
+        },
+        "metrics": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "thresholds": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "class",
+        "metrics",
+        "thresholds"
+      ],
+      "type": "object"
+    },
+    "ResourceBudget": {
+      "properties": {
+        "max_bytes_read": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_frames": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_live_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_scans": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_total_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_wall_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_live_bytes",
+        "max_total_bytes",
+        "max_wall_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "budget": {
+      "$ref": "#/$defs/ResourceBudget"
+    },
+    "comparison_mode": {
+      "$ref": "#/$defs/ComparisonMode"
+    },
+    "math_contract": {
+      "$ref": "#/$defs/MathContract"
+    },
+    "multi_rep": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MultiRepSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "operation": {
+      "$ref": "#/$defs/OperationSpec"
+    },
+    "oracle": {
+      "$ref": "#/$defs/OracleSpec"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "test_id": {
+      "type": "string"
+    },
+    "tier": {
+      "$ref": "#/$defs/BenchTier"
+    }
+  },
+  "required": [
+    "schema_version",
+    "test_id",
+    "tier",
+    "comparison_mode",
+    "math_contract",
+    "operation",
+    "oracle",
+    "budget"
+  ],
+  "title": "TestSpec",
+  "type": "object"
+}
