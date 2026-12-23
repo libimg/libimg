@@ -7,7 +7,7 @@ use crate::memory::{
     MemoryPassOutput, invoke_isolated_memory_child, read_proc_self_mem, tls_alloc_reset,
     tls_alloc_snapshot,
 };
-use crate::oracles::{OracleImage, detect_sanitizer_mode, evaluate_oracle};
+use crate::oracles::{detect_sanitizer_mode, evaluate_oracle};
 use crate::procure::validate_rel_path;
 use crate::stats::{
     TimingStatsInput, calibrate_empty_loop_ns, check_temp_drift_ok, choose_adaptive_iters,
@@ -210,7 +210,11 @@ pub fn run_worker_stdio(work_dir: &Path, corpus_dir: Option<&Path>) -> Result<()
                     )?;
                     continue;
                 }
-                let asset_path = base_corpus.join(&asset_rel_path);
+                let asset_path = resolve_worker_asset_path(
+                    base_corpus,
+                    &asset_rel_path,
+                    &trial.input.assets[0].sha256,
+                );
                 match execute_trial_locally(
                     &run_id,
                     &trial,
@@ -291,37 +295,32 @@ pub fn exec_isolated_memory_trial_stdio() -> Result<()> {
     let after_proc = read_proc_self_mem();
 
     let sub_hwm = outcome.subprocess_mem.map_or(0, |m| m.vm_hwm_bytes);
+    let hwm_delta = after_proc
+        .vm_hwm_bytes
+        .saturating_sub(baseline_proc.vm_rss_bytes);
     let vm_hwm_bytes = after_proc.vm_hwm_bytes.max(sub_hwm);
-    let peak_live_bytes = tls.peak_live_bytes.max(sub_hwm).max(1);
+    let peak_live_bytes = tls.peak_live_bytes.max(sub_hwm).max(hwm_delta);
     let total_alloc_bytes = tls.total_alloc_bytes.max(peak_live_bytes);
-    let alloc_count = tls.alloc_count.max(1);
+    let alloc_count = tls.alloc_count;
     let canonical_bytes = u64::from(asset.width)
         .saturating_mul(u64::from(asset.height))
         .saturating_mul(u64::from(asset.channels.max(1)))
         .max(1);
     let wsa = (peak_live_bytes as f64) / (canonical_bytes as f64);
 
-    let (budget_honored_bomb, crash_or_ub, bomb_leaked, abort_latency_ns, abort_peak_bytes) =
+    let (crash_or_ub, bomb_leaked, abort_latency_ns, abort_peak_bytes, bomb_gate) =
         if let Some(bg) = outcome.bomb_gate {
             (
-                bg.budget_honored,
                 bg.crash_or_ub,
                 bg.leaked_bytes,
                 Some(bg.abort_latency_ns),
                 Some(bg.abort_peak_bytes),
+                Some(bg),
             )
         } else {
-            (
-                peak_live_bytes <= req.trial.test.budget.max_live_bytes
-                    && vm_hwm_bytes <= req.trial.test.budget.max_total_bytes,
-                false,
-                tls.live_bytes,
-                None,
-                None,
-            )
+            (false, tls.live_bytes, None, None, None)
         };
 
-    let _ = budget_honored_bomb;
     let out = MemoryPassOutput {
         memory: MemoryMetrics {
             vm_hwm_bytes,
@@ -347,6 +346,7 @@ pub fn exec_isolated_memory_trial_stdio() -> Result<()> {
         crash_or_ub,
         abort_latency_ns,
         abort_peak_bytes,
+        bomb_gate,
     };
 
     serde_json::to_writer(io::stdout(), &out)?;
@@ -387,32 +387,36 @@ pub fn execute_trial_locally(
     let pre_freq_mhz = read_cpu_freq_mhz();
 
     // ---- Pass 1: Timing ----
-    let (timing, throughput, single_iter_ns, last_outcome) =
-        if pass_set.contains(&BenchPass::Timing) {
-            run_timing_pass(trial, &adapter, asset_path, &input_bytes, protocol, seed)?
-        } else {
-            let single_outcome = execute_workload_once(WorkloadRequest {
-                adapter: &adapter,
-                binary: &trial.binary,
-                input: &trial.input,
-                test: &trial.test,
-                asset_path,
-                input_bytes: &input_bytes,
-                threads: trial.execution.threads,
-                produce_oracle_output: false,
-            })?;
-            let (t, tp) = compute_timing_stats(TimingStatsInput {
-                samples_ns: &[1],
-                iters_per_run: 1,
-                cpu_time_ns: 1,
-                src_pixels: single_outcome.src_pixels,
-                dst_pixels: single_outcome.dst_pixels,
-                src_bytes: single_outcome.src_bytes,
-                dst_bytes: single_outcome.dst_bytes,
-                bootstrap_seed: seed,
-            })?;
-            (t, tp, 1, single_outcome)
-        };
+    let timing_ran = pass_set.contains(&BenchPass::Timing);
+    let (timing, throughput, single_iter_ns, last_outcome) = if timing_ran {
+        run_timing_pass(trial, &adapter, asset_path, &input_bytes, protocol, seed)?
+    } else {
+        let t_probe = Instant::now();
+        let single_outcome = execute_workload_once(WorkloadRequest {
+            adapter: &adapter,
+            binary: &trial.binary,
+            input: &trial.input,
+            test: &trial.test,
+            asset_path,
+            input_bytes: &input_bytes,
+            threads: trial.execution.threads,
+            produce_oracle_output: false,
+        })?;
+        let probe_ns = u64::try_from(t_probe.elapsed().as_nanos())
+            .unwrap_or(1)
+            .max(1);
+        let (t, tp) = compute_timing_stats(TimingStatsInput {
+            samples_ns: &[probe_ns],
+            iters_per_run: 1,
+            cpu_time_ns: probe_ns,
+            src_pixels: single_outcome.src_pixels,
+            dst_pixels: single_outcome.dst_pixels,
+            src_bytes: single_outcome.src_bytes,
+            dst_bytes: single_outcome.dst_bytes,
+            bootstrap_seed: seed,
+        })?;
+        (t, tp, probe_ns, single_outcome)
+    };
 
     let post_temp_c = read_thermal_c();
     let post_freq_mhz = read_cpu_freq_mhz();
@@ -445,6 +449,7 @@ pub fn execute_trial_locally(
             crash_or_ub: false,
             abort_latency_ns: None,
             abort_peak_bytes: None,
+            bomb_gate: None,
         }
     };
 
@@ -472,9 +477,13 @@ pub fn execute_trial_locally(
     let (fidelity, bomb_gate) = if pass_set.contains(&BenchPass::Oracle) {
         run_oracle_pass(trial, &adapter, asset_path, &input_bytes)?
     } else {
+        let mem_bg = mem_out.bomb_gate.clone().or(last_outcome.bomb_gate.clone());
+        let passed = mem_bg.as_ref().is_none_or(|bg| {
+            bg.rejected && bg.budget_honored && !bg.crash_or_ub && bg.leaked_bytes == 0
+        });
         (
             FidelityMetrics {
-                passed: true,
+                passed,
                 oracle_class: trial.test.oracle.class,
                 exact_bit_mismatches: None,
                 max_abs_err: None,
@@ -486,23 +495,24 @@ pub fn execute_trial_locally(
                 hdr_flip_mean: None,
                 bpp: None,
             },
-            last_outcome.bomb_gate.clone(),
+            mem_bg,
         )
     };
+
+    let mem_ok = !pass_set.contains(&BenchPass::Memory)
+        || (mem_out.memory.peak_live_bytes <= trial.test.budget.max_live_bytes
+            && mem_out.memory.vm_hwm_bytes <= trial.test.budget.max_total_bytes);
 
     let (budget_honored, crash_or_ub, leaked_bytes, abort_latency_ns, abort_peak_bytes) =
         if let Some(bg) = bomb_gate {
             (
-                bg.budget_honored,
+                bg.budget_honored && mem_ok,
                 bg.crash_or_ub || mem_out.crash_or_ub,
                 bg.leaked_bytes.max(mem_out.leaked_bytes),
                 Some(bg.abort_latency_ns),
                 Some(bg.abort_peak_bytes),
             )
         } else {
-            let mem_ok = !pass_set.contains(&BenchPass::Memory)
-                || (mem_out.memory.peak_live_bytes <= trial.test.budget.max_live_bytes
-                    && mem_out.memory.vm_hwm_bytes <= trial.test.budget.max_total_bytes);
             (
                 mem_ok,
                 mem_out.crash_or_ub,
@@ -513,6 +523,9 @@ pub fn execute_trial_locally(
         };
 
     let mut invalid_reasons = Vec::new();
+    if !timing_ran {
+        invalid_reasons.push("timing_pass_skipped");
+    }
     if crash_or_ub {
         invalid_reasons.push("crash_or_ub=true");
     }
@@ -531,11 +544,14 @@ pub fn execute_trial_locally(
     let valid_for_ranking = invalid_reasons.is_empty();
     let invalid_reason = (!valid_for_ranking).then(|| invalid_reasons.join("; "));
 
-    let mut guards = vec![
-        "four_orthogonal_passes".to_string(),
-        "out_of_loop_oracle".to_string(),
-        "interleaved_ab_schedule".to_string(),
-    ];
+    let mut guards = vec!["interleaved_ab_schedule".to_string()];
+    if timing_ran && pass_set.contains(&BenchPass::Memory) && pass_set.contains(&BenchPass::Oracle)
+    {
+        guards.push("four_orthogonal_passes".to_string());
+    }
+    if pass_set.contains(&BenchPass::Oracle) {
+        guards.push("out_of_loop_oracle".to_string());
+    }
     if pass_set.contains(&BenchPass::Memory) {
         guards.push("isolated_memory_child".to_string());
     }
@@ -601,6 +617,61 @@ fn run_timing_pass(
     let warmup_ms = protocol.warmup_ms.unwrap_or(0);
     let min_sample_ms = protocol.min_sample_ms.unwrap_or(50);
     let max_sample_ms = protocol.max_sample_ms.unwrap_or(5_000);
+
+    let n_samples = trial.execution.min_samples.max(1) as usize;
+    if let AdapterKind::Wasm { wasm_path } = adapter
+        && trial.input.bomb_class.is_none()
+        && trial.input.assets[0].format_family != "mask"
+    {
+        let extra = vec![asset_path.to_string_lossy().to_string()];
+        let simd128 = trial.binary.build.wasm_artifact.as_ref().is_none_or(|_| {
+            !matches!(
+                trial.binary.fairness_tier,
+                libimg_bench_schema::FairnessTier::WasmScalar
+            )
+        });
+        let timeout = Duration::from_millis(trial.test.budget.max_wall_ms.max(1000));
+        let w = crate::wasm_runner::run_wasmtime_bench(
+            wasm_path,
+            &extra,
+            simd128,
+            warmup_iters,
+            u32::try_from(n_samples).unwrap_or(31),
+            timeout,
+        )?
+        .context("wasmtime executable not found on PATH for WASM timing pass")?;
+        let asset = &trial.input.assets[0];
+        let px = u64::from(asset.width)
+            .saturating_mul(u64::from(asset.height))
+            .saturating_mul(u64::from(asset.frames));
+        let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+        let dst_bytes = px.saturating_mul(u64::from(asset.channels.max(1)));
+        let (mut timing, throughput) = compute_timing_stats(TimingStatsInput {
+            samples_ns: &w.samples_ns,
+            iters_per_run: 1,
+            cpu_time_ns: 0,
+            src_pixels: px,
+            dst_pixels: px,
+            src_bytes,
+            dst_bytes,
+            bootstrap_seed: seed,
+        })?;
+        timing.wasm = Some(w.wasm_timing.clone());
+        let median_ns = timing.median_ns;
+        let outcome = WorkloadOutcome {
+            output_image: None,
+            sparse_mask: None,
+            bomb_gate: None,
+            wasm_output: Some(w),
+            subprocess_mem: None,
+            src_pixels: px,
+            dst_pixels: px,
+            src_bytes,
+            dst_bytes,
+            temp_disk_bytes: 0,
+        };
+        return Ok((timing, throughput, median_ns, outcome));
+    }
 
     let warmup_start = Instant::now();
     let mut last_outcome = None;
@@ -724,7 +795,7 @@ fn run_oracle_pass(
     if let Some(bg) = cand_outcome.bomb_gate {
         return Ok((
             FidelityMetrics {
-                passed: bg.rejected && bg.budget_honored && !bg.crash_or_ub,
+                passed: bg.rejected && bg.budget_honored && !bg.crash_or_ub && bg.leaked_bytes == 0,
                 oracle_class: trial.test.oracle.class,
                 exact_bit_mismatches: None,
                 max_abs_err: None,
@@ -760,15 +831,8 @@ fn run_oracle_pass(
         (Some(ref_img), Some(cand_img)) => {
             evaluate_oracle(&trial.test.oracle, &ref_img, &cand_img, bpp)?
         }
-        (Some(ref_img), None) => {
-            let empty = OracleImage::from_u8(1, 1, 1, vec![0])?;
-            let _ = ref_img;
-            let mut f = evaluate_oracle(&trial.test.oracle, &empty, &empty, bpp)?;
-            f.passed = true;
-            f
-        }
-        _ => FidelityMetrics {
-            passed: true,
+        (_, None) | (None, _) => FidelityMetrics {
+            passed: false,
             oracle_class: trial.test.oracle.class,
             exact_bit_mismatches: None,
             max_abs_err: None,
@@ -782,6 +846,26 @@ fn run_oracle_pass(
         },
     };
     Ok((fidelity, None))
+}
+
+fn resolve_worker_asset_path(base_corpus: &Path, asset_rel_path: &str, sha256: &str) -> PathBuf {
+    let direct = base_corpus.join(asset_rel_path);
+    if direct.is_file() {
+        return direct;
+    }
+    let mat = base_corpus.join("materialized").join(asset_rel_path);
+    if mat.is_file() {
+        return mat;
+    }
+    let cas = base_corpus.join("cas").join(sha256);
+    if cas.is_file() {
+        return cas;
+    }
+    let sha = base_corpus.join("sha256").join(sha256);
+    if sha.is_file() {
+        return sha;
+    }
+    direct
 }
 
 #[cfg(test)]
@@ -801,5 +885,154 @@ mod tests {
         );
         drop(lock1);
         assert!(WorkerHostLock::acquire(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn omitted_timing_pass_marks_result_invalid_for_ranking() {
+        let tmp = TempDir::new().unwrap();
+        let asset_path = tmp.path().join("s.png");
+        let img = image::RgbImage::from_fn(8, 8, |x, y| {
+            image::Rgb([(x * 16) as u8, (y * 16) as u8, 64])
+        });
+        image::DynamicImage::ImageRgb8(img)
+            .save(&asset_path)
+            .unwrap();
+        let bytes = std::fs::read(&asset_path).unwrap();
+        let sha = crate::procure::sha256_bytes(&bytes);
+
+        let bin = crate::runner::reference_binary_spec();
+        let host = crate::doctor::probe_local_host(&crate::doctor::DoctorOptions {
+            hosts: vec!["local".to_string()],
+            bundle_prefix: PathBuf::from(crate::doctor::DEFAULT_BUNDLE_PREFIX),
+            calibration: crate::doctor::CalibrationMode::Quick,
+            baseline_paths: vec![],
+        })
+        .unwrap()
+        .host_env;
+        let input = libimg_bench_schema::InputSpec {
+            schema_version: libimg_bench_schema::SCHEMA_VERSION_V1.to_string(),
+            input_id: "in_png".to_string(),
+            corpus_slice: libimg_bench_schema::CorpusSlice::CiFast,
+            size_class: libimg_bench_schema::SizeClass::S0,
+            assets: vec![libimg_bench_schema::AssetSpec {
+                asset_id: "s".to_string(),
+                sha256: sha,
+                byte_len: u64::try_from(bytes.len()).unwrap(),
+                format_family: "png".to_string(),
+                format_variant: "rgb8".to_string(),
+                bitstream_tier: libimg_bench_schema::BitstreamTier::A,
+                tile_grid: None,
+                width: 8,
+                height: 8,
+                frames: 1,
+                channels: 3,
+                sample_type: "u8".to_string(),
+                layout: "interleaved".to_string(),
+                alpha_mode: "none".to_string(),
+                color: libimg_bench_schema::ColorMetadata {
+                    primaries: "srgb".to_string(),
+                    transfer: "srgb".to_string(),
+                    cicp: Some([1, 13, 0, 1]),
+                    icc_sha256: None,
+                    has_gain_map: false,
+                },
+                cfa_pattern: None,
+                theoretical_min_bytes_for_op: 1,
+                derived_from: None,
+            }],
+            bomb_class: None,
+            transport: libimg_bench_schema::TransportSpec {
+                profile: libimg_bench_schema::TransportProfile::TMem,
+                api: "memory_slice".to_string(),
+                chunk_bytes: None,
+                rtt_ms: 0.0,
+                bandwidth_mbps: None,
+                coalesce_max_gap_bytes: 0,
+                cold_evict: false,
+                verify_mincore_zero: false,
+                cgroup_memory_max_bytes: None,
+            },
+            mask: None,
+        };
+        let test = libimg_bench_schema::TestSpec {
+            schema_version: libimg_bench_schema::SCHEMA_VERSION_V1.to_string(),
+            test_id: "t_no_timing".to_string(),
+            tier: libimg_bench_schema::BenchTier::MicroKernel,
+            comparison_mode: libimg_bench_schema::ComparisonMode::KernelEquivalent,
+            math_contract: libimg_bench_schema::MathContract {
+                working_precision: "u8".to_string(),
+                transfer_space: "encoded_srgb".to_string(),
+                alpha_mode: "none".to_string(),
+                filter: None,
+                allow_shrink_on_load: false,
+                allow_fast_dct_or_upsample: false,
+            },
+            operation: libimg_bench_schema::OperationSpec {
+                kind: libimg_bench_schema::OperationKind::BuiltinDag,
+                nodes: vec![libimg_bench_schema::DagNodeSpec {
+                    id: "n0".to_string(),
+                    op: "decode".to_string(),
+                    params: std::collections::BTreeMap::new(),
+                }],
+                edges: vec![],
+                compiled_kernel: None,
+            },
+            multi_rep: None,
+            oracle: libimg_bench_schema::OracleSpec {
+                class: libimg_bench_schema::OracleClass::Class1,
+                metrics: vec!["exact_bit_mismatches".to_string()],
+                thresholds: std::collections::BTreeMap::new(),
+            },
+            budget: libimg_bench_schema::ResourceBudget {
+                max_live_bytes: 64 * 1024 * 1024,
+                max_total_bytes: 128 * 1024 * 1024,
+                max_bytes_read: None,
+                max_wall_ms: 5000,
+                max_scans: None,
+                max_frames: None,
+            },
+        };
+        let trial = TrialSpec::build(
+            "trial_no_timing".to_string(),
+            bin,
+            input,
+            test,
+            host,
+            libimg_bench_schema::ExecutionConfig {
+                threads: 1,
+                worker_pool_m: 1,
+                inner_threads_n: 1,
+                warmup_iters: 1,
+                min_samples: 3,
+                target_rel_ci_pct: 5.0,
+                max_wall_s: 5.0,
+                cpu_pinning: "none".to_string(),
+                interleave_order: "seeded_ab".to_string(),
+                cache_policy: libimg_bench_schema::CachePolicy {
+                    op_cache_bytes: 0,
+                    tile_cache_bytes: 0,
+                    rep_cache_multiple: None,
+                },
+            },
+        )
+        .unwrap();
+
+        let res = execute_trial_locally(
+            "run_test",
+            &trial,
+            &[BenchPass::Oracle],
+            &asset_path,
+            tmp.path(),
+            &ProtocolOverrides::default(),
+            42,
+        )
+        .unwrap();
+        assert!(!res.valid_for_ranking);
+        assert!(
+            res.invalid_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("timing_pass_skipped")
+        );
     }
 }

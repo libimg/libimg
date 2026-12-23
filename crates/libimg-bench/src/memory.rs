@@ -196,6 +196,8 @@ pub struct MemoryPassOutput {
     pub crash_or_ub: bool,
     pub abort_latency_ns: Option<u64>,
     pub abort_peak_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bomb_gate: Option<crate::oracles::BombGateResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -207,8 +209,23 @@ pub struct SubprocessOutcome {
     pub wall_ns: u64,
 }
 
+const MAX_SUBPROCESS_PIPE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn spawn_bounded_reader(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = pipe {
+            let mut limited = std::io::Read::take(p, MAX_SUBPROCESS_PIPE_BYTES);
+            let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
+        }
+        buf
+    })
+}
+
 /// Measure peak RSS (`VmHWM` / `ru_maxrss`) and page faults of an external subprocess.
-/// Uses `/usr/bin/time` with `--` disambiguation when available, or `/proc/<pid>/status` polling.
+/// Uses Linux GNU `/usr/bin/time` with `--` disambiguation when available, or `/proc/<pid>/status` polling.
 pub fn run_subprocess_with_memory_probe(
     exe: &Path,
     args: &[String],
@@ -216,7 +233,7 @@ pub fn run_subprocess_with_memory_probe(
     timeout: Duration,
 ) -> Result<SubprocessOutcome> {
     let time_bin = Path::new("/usr/bin/time");
-    if time_bin.is_file() {
+    if cfg!(target_os = "linux") && time_bin.is_file() {
         let tmp = tempfile::NamedTempFile::new().context("creating temp time output file")?;
         let tmp_path = tmp.path().to_path_buf();
         let mut cmd = Command::new(time_bin);
@@ -239,6 +256,9 @@ pub fn run_subprocess_with_memory_probe(
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning timed subprocess {}", exe.display()))?;
+        let out_handle = spawn_bounded_reader(child.stdout.take());
+        let err_handle = spawn_bounded_reader(child.stderr.take());
+
         let mut timed_out = false;
         let status = loop {
             if let Some(st) = child.try_wait()? {
@@ -252,14 +272,8 @@ pub fn run_subprocess_with_memory_probe(
             std::thread::sleep(Duration::from_millis(2));
         };
         let wall_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        if let Some(mut out_pipe) = child.stdout.take() {
-            let _ = std::io::Read::read_to_end(&mut out_pipe, &mut stdout);
-        }
-        if let Some(mut err_pipe) = child.stderr.take() {
-            let _ = std::io::Read::read_to_end(&mut err_pipe, &mut stderr);
-        }
+        let stdout = out_handle.join().unwrap_or_default();
+        let stderr = err_handle.join().unwrap_or_default();
         if timed_out {
             bail!(
                 "subprocess {} exceeded timeout {} ms",
@@ -278,7 +292,7 @@ pub fn run_subprocess_with_memory_probe(
         });
     }
 
-    // Fallback: direct spawn + /proc/<pid>/status polling
+    // Fallback: direct spawn + /proc/<pid>/status polling (non-Linux or missing GNU time)
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -292,6 +306,9 @@ pub fn run_subprocess_with_memory_probe(
         .spawn()
         .with_context(|| format!("spawning subprocess {}", exe.display()))?;
     let pid = child.id();
+    let out_handle = spawn_bounded_reader(child.stdout.take());
+    let err_handle = spawn_bounded_reader(child.stderr.take());
+
     let mut max_hwm = 0u64;
     let mut max_rss = 0u64;
     let mut last_faults = (0u64, 0u64);
@@ -316,14 +333,8 @@ pub fn run_subprocess_with_memory_probe(
         std::thread::sleep(Duration::from_millis(1));
     };
     let wall_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut out_pipe) = child.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut out_pipe, &mut stdout);
-    }
-    if let Some(mut err_pipe) = child.stderr.take() {
-        let _ = std::io::Read::read_to_end(&mut err_pipe, &mut stderr);
-    }
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
     if timed_out {
         bail!(
             "subprocess {} exceeded timeout {} ms",

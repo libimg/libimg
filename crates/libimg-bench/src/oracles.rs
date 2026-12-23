@@ -155,12 +155,84 @@ fn eval_class1(
     })
 }
 
+fn passes_le(value: f64, limit: f64) -> bool {
+    matches!(
+        value.partial_cmp(&limit),
+        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+    )
+}
+
+fn passes_lt(value: f64, limit: f64) -> bool {
+    matches!(value.partial_cmp(&limit), Some(std::cmp::Ordering::Less))
+}
+
+fn passes_ge(value: f64, limit: f64) -> bool {
+    matches!(
+        value.partial_cmp(&limit),
+        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+    )
+}
+
+fn non_finite_failure(class: OracleClass, bpp: Option<f64>) -> FidelityMetrics {
+    FidelityMetrics {
+        passed: false,
+        oracle_class: class,
+        exact_bit_mismatches: None,
+        max_abs_err: None,
+        rmse: None,
+        de00_p95: None,
+        de00_max: None,
+        ssimulacra2: None,
+        butteraugli: None,
+        hdr_flip_mean: None,
+        bpp,
+    }
+}
+
+fn has_non_finite_pair(reference: &OracleImage, candidate: &OracleImage) -> bool {
+    reference.samples_f64.iter().any(|v| !v.is_finite())
+        || candidate.samples_f64.iter().any(|v| !v.is_finite())
+}
+
+fn ordered_f32_bits(v: f32) -> i64 {
+    let bits = v.to_bits() as i32;
+    if bits < 0 {
+        i64::from(0x8000_0000_u32 as i32).wrapping_sub(i64::from(bits & 0x7fff_ffff))
+    } else {
+        i64::from(bits)
+    }
+}
+
+fn max_f32_ulp_diff(reference: &OracleImage, candidate: &OracleImage) -> Option<u64> {
+    if reference.bits_per_sample != 32 || candidate.bits_per_sample != 32 {
+        return None;
+    }
+    let mut max_ulp = 0u64;
+    for (rc, cc) in reference
+        .raw_bytes
+        .chunks_exact(4)
+        .zip(candidate.raw_bytes.chunks_exact(4))
+    {
+        let r = f32::from_le_bytes([rc[0], rc[1], rc[2], rc[3]]);
+        let c = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+        if !r.is_finite() || !c.is_finite() {
+            return Some(u64::MAX);
+        }
+        let diff = ordered_f32_bits(r).abs_diff(ordered_f32_bits(c));
+        max_ulp = max_ulp.max(diff);
+    }
+    Some(max_ulp)
+}
+
 fn eval_class2(
     spec: &OracleSpec,
     reference: &OracleImage,
     candidate: &OracleImage,
     bpp: Option<f64>,
 ) -> Result<FidelityMetrics> {
+    if has_non_finite_pair(reference, candidate) {
+        return Ok(non_finite_failure(OracleClass::Class2, bpp));
+    }
     let n = reference.samples_f64.len().max(1);
     let mut max_abs = 0.0f64;
     let mut max_rel = 0.0f64;
@@ -193,30 +265,39 @@ fn eval_class2(
 
     let rmse = (sum_sq / (n as f64)).sqrt();
     let exact_fraction = (exact_count as f64) / (n as f64);
+    if !max_abs.is_finite() || !max_rel.is_finite() || !rmse.is_finite() || !max_lsb.is_finite() {
+        return Ok(non_finite_failure(OracleClass::Class2, bpp));
+    }
 
     let mut passed = true;
     if let Some(&lim) = spec.thresholds.get("max_abs_err")
-        && max_abs > lim
+        && !passes_le(max_abs, lim)
     {
         passed = false;
     }
     if let Some(&lim) = spec.thresholds.get("max_rel_err")
-        && max_rel > lim
+        && !passes_le(max_rel, lim)
     {
         passed = false;
     }
     if let Some(&lim) = spec.thresholds.get("max_rmse")
-        && rmse > lim
+        && !passes_le(rmse, lim)
     {
         passed = false;
     }
     if let Some(&lim) = spec.thresholds.get("max_lsb")
-        && max_lsb > lim
+        && !passes_le(max_lsb, lim)
+    {
+        passed = false;
+    }
+    if let Some(&lim) = spec.thresholds.get("max_ulp")
+        && let Some(max_ulp) = max_f32_ulp_diff(reference, candidate)
+        && !passes_le(max_ulp as f64, lim)
     {
         passed = false;
     }
     if let Some(&lim) = spec.thresholds.get("min_exact_fraction")
-        && exact_fraction < lim
+        && !passes_ge(exact_fraction, lim)
     {
         passed = false;
     }
@@ -242,6 +323,9 @@ fn eval_class3(
     candidate: &OracleImage,
     bpp: Option<f64>,
 ) -> Result<FidelityMetrics> {
+    if has_non_finite_pair(reference, candidate) {
+        return Ok(non_finite_failure(OracleClass::Class3, bpp));
+    }
     let ch = usize::try_from(reference.channels).unwrap_or(3).max(1);
     let px_count = (reference.width as usize) * (reference.height as usize);
     let mut de00s = Vec::with_capacity(px_count);
@@ -268,15 +352,18 @@ fn eval_class3(
         .min(de00s.len().saturating_sub(1));
     let de00_p95 = de00s.get(p95_idx).copied().unwrap_or(0.0);
     let rmse = (sum_sq / ((px_count * 3).max(1) as f64)).sqrt();
+    if !de00_max.is_finite() || !de00_p95.is_finite() || !rmse.is_finite() || !max_abs.is_finite() {
+        return Ok(non_finite_failure(OracleClass::Class3, bpp));
+    }
 
     let mut passed = true;
     if let Some(&lim) = spec.thresholds.get("max_de00_p95")
-        && de00_p95 >= lim
+        && !passes_lt(de00_p95, lim)
     {
         passed = false;
     }
     if let Some(&lim) = spec.thresholds.get("max_de00_max")
-        && de00_max >= lim
+        && !passes_lt(de00_max, lim)
     {
         passed = false;
     }
@@ -302,6 +389,9 @@ fn eval_class4(
     candidate: &OracleImage,
     bpp: Option<f64>,
 ) -> Result<FidelityMetrics> {
+    if has_non_finite_pair(reference, candidate) {
+        return Ok(non_finite_failure(OracleClass::Class4, bpp));
+    }
     let n = reference.samples_f64.len().max(1);
     let mut sum_sq = 0.0f64;
     let mut max_abs = 0.0f64;
@@ -322,20 +412,23 @@ fn eval_class4(
         10.0 * (1.0 / mse).log10()
     };
     let ssim = compute_ssim_luma(reference, candidate);
+    if !rmse.is_finite() || !psnr.is_finite() || !ssim.is_finite() || !max_abs.is_finite() {
+        return Ok(non_finite_failure(OracleClass::Class4, bpp));
+    }
 
     let mut passed = true;
     if let Some(&min_ssim) = spec.thresholds.get("min_ssim")
-        && ssim < min_ssim
+        && !passes_ge(ssim, min_ssim)
     {
         passed = false;
     }
     if let Some(&min_psnr) = spec.thresholds.get("min_psnr")
-        && psnr < min_psnr
+        && !passes_ge(psnr, min_psnr)
     {
         passed = false;
     }
     if let Some(&max_rmse) = spec.thresholds.get("max_rmse")
-        && rmse > max_rmse
+        && !passes_le(rmse, max_rmse)
     {
         passed = false;
     }
@@ -361,6 +454,9 @@ fn eval_class5(
     candidate: &OracleImage,
     bpp: Option<f64>,
 ) -> Result<FidelityMetrics> {
+    if has_non_finite_pair(reference, candidate) {
+        return Ok(non_finite_failure(OracleClass::Class5, bpp));
+    }
     let n = reference.samples_f64.len().max(1);
     let mut max_rel = 0.0f64;
     let mut max_abs = 0.0f64;
@@ -383,20 +479,26 @@ fn eval_class5(
 
     let rmse = (sum_sq / (n as f64)).sqrt();
     let log_rmse = (sum_log_sq / (n as f64)).sqrt();
+    if !max_rel.is_finite() || !max_abs.is_finite() || !rmse.is_finite() || !log_rmse.is_finite() {
+        return Ok(non_finite_failure(OracleClass::Class5, bpp));
+    }
 
     let mut passed = true;
     if let Some(&lim) = spec.thresholds.get("max_rel_err")
-        && max_rel > lim
+        && !passes_le(max_rel, lim)
     {
         passed = false;
     }
-    if let Some(&lim) = spec.thresholds.get("max_log_rmse")
-        && log_rmse > lim
+    if let Some(&lim) = spec
+        .thresholds
+        .get("max_log_rmse")
+        .or_else(|| spec.thresholds.get("max_hdr_flip_mean"))
+        && !passes_le(log_rmse, lim)
     {
         passed = false;
     }
     if let Some(&lim) = spec.thresholds.get("max_abs_err")
-        && max_abs > lim
+        && !passes_le(max_abs, lim)
     {
         passed = false;
     }
@@ -726,7 +828,7 @@ fn integrate_pchip(pts: &[(f64, f64)], lo: f64, hi: f64) -> Option<f64> {
 // Adversarial Bomb & ResourceBudget Preflight Gate (H11)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BombGateResult {
     pub rejected: bool,
     pub budget_honored: bool,
@@ -1298,5 +1400,21 @@ mod tests {
         assert!(!res.crash_or_ub);
         assert!(res.abort_peak_bytes < 65_536);
         assert!(res.reason.contains("cyclic"));
+    }
+
+    #[test]
+    fn hdr_flip_prefers_f32_over_quantized_u8() {
+        // Two HDR images (> 1.0) whose clamped u8 representations would be identical (255),
+        // proving Class5 HDR-FLIP reads linear f32 pixels directly.
+        let hdr_a = OracleImage::from_f32(8, 8, 3, &[1.2f32; 8 * 8 * 3]).unwrap();
+        let hdr_b = OracleImage::from_f32(8, 8, 3, &[8.0f32; 8 * 8 * 3]).unwrap();
+        let c5 = OracleSpec {
+            class: OracleClass::Class5,
+            metrics: vec!["hdr_flip_mean".to_string()],
+            thresholds: BTreeMap::from([("max_hdr_flip_mean".to_string(), 0.05)]),
+        };
+        let res = evaluate_oracle(&c5, &hdr_a, &hdr_b, None).unwrap();
+        assert!(!res.passed, "HDR 1.2 vs 8.0 must fail tight HDR-FLIP gate");
+        assert!(res.hdr_flip_mean.unwrap() > 0.1);
     }
 }

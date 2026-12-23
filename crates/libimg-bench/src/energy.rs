@@ -32,7 +32,8 @@ pub fn read_rapl_snapshot() -> Option<RaplSnapshot> {
     read_rapl_snapshot_from(Path::new("/sys/class/powercap"))
 }
 
-/// Read all readable RAPL `energy_uj` counters under `powercap_root`.
+/// Read all readable RAPL `energy_uj` counters under `powercap_root` (including 1st-level subzones
+/// such as `intel-rapl:0/intel-rapl:0:0` for `dram`).
 /// Returns `None` cleanly (never fabricates) when rootless permissions or VM environments deny access.
 pub fn read_rapl_snapshot_from(powercap_root: &Path) -> Option<RaplSnapshot> {
     let entries = fs::read_dir(powercap_root).ok()?;
@@ -47,6 +48,18 @@ pub fn read_rapl_snapshot_from(powercap_root: &Path) -> Option<RaplSnapshot> {
         let path = entry.path();
         if let Some(reading) = read_single_rapl_zone(&zone_id, &path) {
             domains.insert(zone_id, reading);
+        }
+        // Scan nested subzones (e.g. intel-rapl:0/intel-rapl:0:0 for dram/core/uncore)
+        if let Ok(sub_entries) = fs::read_dir(&path) {
+            for sub in sub_entries.flatten() {
+                let sub_id = sub.file_name().to_string_lossy().to_string();
+                if !sub_id.starts_with("intel-rapl:") {
+                    continue;
+                }
+                if let Some(sub_reading) = read_single_rapl_zone(&sub_id, &sub.path()) {
+                    domains.insert(sub_id, sub_reading);
+                }
+            }
         }
     }
 
@@ -88,7 +101,7 @@ pub fn rapl_delta_uj(before: &RaplDomainReading, after: &RaplDomainReading) -> u
 /// Measure RAPL energy across a sustained >= 1.0 s workload window, returning `None` if RAPL is
 /// unavailable/unreadable (clean rootless fallback).
 pub fn measure_rapl_energy<F>(
-    single_iter_est_ns: u64,
+    _single_iter_est_ns: u64,
     median_ns: u64,
     mut run_once: F,
 ) -> anyhow::Result<Option<EnergyMetrics>>
@@ -99,10 +112,9 @@ where
         return Ok(None);
     };
 
-    let min_iters = (SUSTAINED_ENERGY_WINDOW.as_nanos() as u64 / single_iter_est_ns.max(1)).max(1);
     let mut iters_done = 0u64;
     let start = Instant::now();
-    while iters_done < min_iters || start.elapsed() < SUSTAINED_ENERGY_WINDOW {
+    while iters_done == 0 || start.elapsed() < SUSTAINED_ENERGY_WINDOW {
         run_once()?;
         iters_done = iters_done.saturating_add(1);
         if iters_done >= 1_000_000 {

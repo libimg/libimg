@@ -121,9 +121,10 @@ pub fn run_wasmtime_bench(
 
     let mut run_args = vec![
         "run".to_string(),
+        "--allow-precompiled".to_string(),
         "-W".to_string(),
         simd_flag.to_string(),
-        wasm_path.to_string_lossy().to_string(),
+        tmp_cwasm.path().to_string_lossy().to_string(),
         "--".to_string(),
     ];
     run_args.extend(extra_args.iter().cloned());
@@ -162,7 +163,7 @@ pub fn run_wasmtime_bench(
     Ok(Some(WasmRunOutput {
         wasm_timing: WasmTimingMetrics {
             fetch_compile_ms,
-            instantiate_ms: (first_op_ms - fetch_compile_ms).max(0.0),
+            instantiate_ms: first_op_ms,
             first_op_ms,
             js_bridge_copy_bytes: 0,
         },
@@ -170,6 +171,31 @@ pub fn run_wasmtime_bench(
         vm_hwm_bytes: max_hwm,
         simd128,
     }))
+}
+
+pub fn run_wasmtime_bomb(
+    wasm_path: &Path,
+    extra_args: &[String],
+    simd128: bool,
+    timeout: Duration,
+) -> Result<Option<crate::memory::SubprocessOutcome>> {
+    let Some(wt_exe) = find_in_path("wasmtime") else {
+        return Ok(None);
+    };
+    if !wasm_path.is_file() {
+        bail!("WASM binary {} does not exist", wasm_path.display());
+    }
+    let simd_flag = if simd128 { "simd=y" } else { "simd=n" };
+    let mut run_args = vec![
+        "run".to_string(),
+        "-W".to_string(),
+        simd_flag.to_string(),
+        wasm_path.to_string_lossy().to_string(),
+        "--".to_string(),
+    ];
+    run_args.extend(extra_args.iter().cloned());
+    let sub = run_subprocess_with_memory_probe(&wt_exe, &run_args, &[], timeout)?;
+    Ok(Some(sub))
 }
 
 #[cfg(test)]

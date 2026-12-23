@@ -1,15 +1,17 @@
 use crate::doctor::find_in_path;
 use crate::memory::{
-    ProcMemSnapshot, TrackedBuf, run_subprocess_with_memory_probe, tls_alloc_snapshot,
+    ProcMemSnapshot, TrackedBuf, read_proc_self_mem, run_subprocess_with_memory_probe,
+    tls_alloc_snapshot,
 };
 use crate::oracles::{BombGateResult, OracleImage, check_adversarial_budget};
-use crate::procure::validate_safe_id;
-use crate::wasm_runner::{WasmRunOutput, run_wasmtime_bench};
+use crate::procure::{validate_rel_path, validate_safe_id};
+use crate::wasm_runner::{WasmRunOutput, run_wasmtime_bench, run_wasmtime_bomb};
 use anyhow::{Context, Result, bail};
-use image::ImageReader;
 use image::imageops::FilterType;
+use image::{DynamicImage, ImageReader};
 use libimg_bench_schema::{
-    BinarySpec, InputSpec, MaskSpec, ResourceBudget, SparseMaskMetrics, TestSpec,
+    AssetSpec, BinarySpec, DagNodeSpec, InputSpec, MaskSpec, ResourceBudget, SparseMaskMetrics,
+    TestSpec,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -66,7 +68,8 @@ pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<Ad
             .get("wasm_path")
             .and_then(|v| v.as_str())
         {
-            let p = PathBuf::from(p_val);
+            validate_rel_path(p_val, "runtime_tuning.wasm_path")?;
+            let p = work_dir.join(p_val);
             if p.is_file() {
                 return Ok(Some(AdapterKind::Wasm { wasm_path: p }));
             }
@@ -81,11 +84,27 @@ pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<Ad
     }
 
     // Check explicit executable in runtime_tuning or infer from library_name
-    let exe_name = binary
+    let found = if let Some(explicit_exe) = binary
         .runtime_tuning
         .get("executable")
         .and_then(|v| v.as_str())
-        .unwrap_or(match binary.library_name.as_str() {
+    {
+        if explicit_exe.is_empty() || explicit_exe.starts_with('-') {
+            bail!("runtime_tuning.executable '{explicit_exe}' must not be empty or start with '-'");
+        }
+        if explicit_exe.contains('/') || explicit_exe.contains('\\') {
+            validate_rel_path(explicit_exe, "runtime_tuning.executable")?;
+            let p = work_dir.join(explicit_exe);
+            p.is_file().then_some(p)
+        } else {
+            validate_safe_id(explicit_exe, "runtime_tuning.executable")?;
+            find_in_path(explicit_exe).or_else(|| {
+                let local = work_dir.join(&binary.binary_id).join(explicit_exe);
+                local.is_file().then_some(local)
+            })
+        }
+    } else {
+        let exe_name = match binary.library_name.as_str() {
             "ffmpeg" => "ffmpeg",
             "magick" | "imagemagick" => "magick",
             "vips" | "libvips" => "vips",
@@ -94,13 +113,13 @@ pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<Ad
             "libheif" => "heif-dec",
             "dnglab" => "dnglab",
             other => other,
-        });
-
-    let found = if let Some(p) = find_in_path(exe_name) {
-        Some(p)
-    } else {
-        let local = work_dir.join(&binary.binary_id).join(exe_name);
-        local.is_file().then_some(local)
+        };
+        if let Some(p) = find_in_path(exe_name) {
+            Some(p)
+        } else {
+            let local = work_dir.join(&binary.binary_id).join(exe_name);
+            local.is_file().then_some(local)
+        }
     };
 
     if let Some(executable) = found {
@@ -166,7 +185,7 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
     match adapter {
         AdapterKind::ImageRs => execute_image_rs(
             input_bytes,
-            &asset.format_family,
+            asset,
             test,
             &test.budget,
             produce_oracle_output,
@@ -260,6 +279,7 @@ fn execute_bomb_workload(
             // Reference parser enforces check_adversarial_budget directly in <100us / <64KiB.
         }
         AdapterKind::ImageRs => {
+            let mem_before = read_proc_self_mem();
             let t0 = Instant::now();
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(budget.max_live_bytes);
@@ -268,42 +288,61 @@ fn execute_bomb_workload(
                 .unwrap_or_else(|_| ImageReader::new(Cursor::new(input_bytes)));
             reader.limits(limits);
             // Attempt decode; safe rejection (Err) must honor budget with zero crash/leak.
-            let _res = reader.decode();
+            let res = reader.decode();
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let mem_after = read_proc_self_mem();
+            let hwm_delta = mem_after
+                .vm_hwm_bytes
+                .saturating_sub(mem_before.vm_rss_bytes);
             let tls = tls_alloc_snapshot();
+            let peak = tls.peak_live_bytes.max(hwm_delta);
+            let wall_ok = elapsed_ns <= budget.max_wall_ms.saturating_mul(1_000_000);
+            let mem_ok =
+                peak <= budget.max_live_bytes && mem_after.vm_hwm_bytes <= budget.max_total_bytes;
             bomb_gate = BombGateResult {
-                rejected: _res.is_err() || bomb_gate.rejected,
-                budget_honored: tls.peak_live_bytes <= budget.max_live_bytes,
+                rejected: res.is_err(),
+                budget_honored: mem_ok && wall_ok,
                 crash_or_ub: false,
                 leaked_bytes: tls.live_bytes,
                 abort_latency_ns: elapsed_ns.max(1),
-                abort_peak_bytes: tls.peak_live_bytes.max(bomb_gate.abort_peak_bytes),
-                reason: match _res {
-                    Ok(_) => bomb_gate.reason,
+                abort_peak_bytes: peak.max(bomb_gate.abort_peak_bytes),
+                reason: match res {
+                    Ok(_) => "image-rs unexpectedly accepted bomb input".to_string(),
                     Err(e) => format!("image-rs rejected bomb: {e}"),
                 },
             };
         }
         AdapterKind::ZuneJpeg => {
+            let mem_before = read_proc_self_mem();
             let t0 = Instant::now();
+            let max_dim = isqrt_u64(budget.max_live_bytes / 4).min(16384) as usize;
             let opts = zune_core::options::DecoderOptions::default()
-                .set_max_width(16384)
-                .set_max_height(16384);
+                .set_max_width(max_dim)
+                .set_max_height(max_dim);
             let mut dec = zune_jpeg::JpegDecoder::new_with_options(
                 zune_core::bytestream::ZCursor::new(input_bytes),
                 opts,
             );
-            let _res = dec.decode();
+            let res = dec.decode();
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let mem_after = read_proc_self_mem();
+            let hwm_delta = mem_after
+                .vm_hwm_bytes
+                .saturating_sub(mem_before.vm_rss_bytes);
+            let tls = tls_alloc_snapshot();
+            let peak = tls.peak_live_bytes.max(hwm_delta);
+            let wall_ok = elapsed_ns <= budget.max_wall_ms.saturating_mul(1_000_000);
+            let mem_ok =
+                peak <= budget.max_live_bytes && mem_after.vm_hwm_bytes <= budget.max_total_bytes;
             bomb_gate = BombGateResult {
-                rejected: _res.is_err() || bomb_gate.rejected,
-                budget_honored: true,
+                rejected: res.is_err(),
+                budget_honored: mem_ok && wall_ok,
                 crash_or_ub: false,
-                leaked_bytes: 0,
+                leaked_bytes: tls.live_bytes,
                 abort_latency_ns: elapsed_ns.max(1),
-                abort_peak_bytes: bomb_gate.abort_peak_bytes,
-                reason: match _res {
-                    Ok(_) => bomb_gate.reason,
+                abort_peak_bytes: peak.max(bomb_gate.abort_peak_bytes),
+                reason: match res {
+                    Ok(_) => "zune-jpeg unexpectedly accepted bomb input".to_string(),
                     Err(e) => format!("zune-jpeg rejected bomb: {e:?}"),
                 },
             };
@@ -331,11 +370,12 @@ fn execute_bomb_workload(
                     let st = sub.status;
                     let crash = !st.success() && st.code().is_none();
                     let mem_ok = sub.mem.vm_hwm_bytes <= budget.max_total_bytes;
+                    let wall_ok = sub.wall_ns <= budget.max_wall_ms.saturating_mul(1_000_000);
                     let abort_peak = sub.mem.vm_hwm_bytes.max(1);
                     sub_mem = Some(sub.mem);
                     bomb_gate = BombGateResult {
-                        rejected: !st.success(),
-                        budget_honored: mem_ok,
+                        rejected: !st.success() && !crash,
+                        budget_honored: mem_ok && wall_ok,
                         crash_or_ub: crash,
                         leaked_bytes: 0,
                         abort_latency_ns: sub.wall_ns.max(1),
@@ -346,18 +386,62 @@ fn execute_bomb_workload(
                 Err(e) => {
                     let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     bomb_gate = BombGateResult {
-                        rejected: true,
+                        rejected: false,
                         budget_honored: false,
                         crash_or_ub: false,
                         leaked_bytes: 0,
                         abort_latency_ns: elapsed.max(1),
                         abort_peak_bytes: budget.max_total_bytes,
-                        reason: format!("subprocess timed out or aborted: {e}"),
+                        reason: format!("subprocess timed out or failed to run cleanly: {e}"),
                     };
                 }
             }
         }
-        AdapterKind::Wasm { .. } => {}
+        AdapterKind::Wasm { wasm_path } => {
+            let extra = vec![asset_path.to_string_lossy().to_string()];
+            let simd128 = binary.build.wasm_artifact.as_ref().is_none_or(|_| {
+                !matches!(
+                    binary.fairness_tier,
+                    libimg_bench_schema::FairnessTier::WasmScalar
+                )
+            });
+            let timeout = Duration::from_millis(budget.max_wall_ms.max(200));
+            let t0 = Instant::now();
+            match run_wasmtime_bomb(wasm_path, &extra, simd128, timeout) {
+                Ok(Some(sub)) => {
+                    let st = sub.status;
+                    let crash = !st.success() && st.code().is_none();
+                    let mem_ok = sub.mem.vm_hwm_bytes <= budget.max_total_bytes;
+                    let wall_ok = sub.wall_ns <= budget.max_wall_ms.saturating_mul(1_000_000);
+                    let abort_peak = sub.mem.vm_hwm_bytes.max(1);
+                    sub_mem = Some(sub.mem);
+                    bomb_gate = BombGateResult {
+                        rejected: !st.success() && !crash,
+                        budget_honored: mem_ok && wall_ok,
+                        crash_or_ub: crash,
+                        leaked_bytes: 0,
+                        abort_latency_ns: sub.wall_ns.max(1),
+                        abort_peak_bytes: abort_peak,
+                        reason: format!("wasmtime exit={st}"),
+                    };
+                }
+                Ok(None) => {
+                    bail!("wasmtime executable not found on PATH for bomb workload");
+                }
+                Err(e) => {
+                    let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    bomb_gate = BombGateResult {
+                        rejected: false,
+                        budget_honored: false,
+                        crash_or_ub: false,
+                        leaked_bytes: 0,
+                        abort_latency_ns: elapsed.max(1),
+                        abort_peak_bytes: budget.max_total_bytes,
+                        reason: format!("wasmtime timed out or aborted: {e}"),
+                    };
+                }
+            }
+        }
     }
 
     Ok(WorkloadOutcome {
@@ -461,28 +545,22 @@ fn execute_sparse_mask_workload(
     })
 }
 
-fn execute_image_rs(
-    input_bytes: &[u8],
-    format_family: &str,
-    test: &TestSpec,
-    budget: &ResourceBudget,
-    produce_oracle_output: bool,
-) -> Result<WorkloadOutcome> {
-    if format_family == "raw" {
-        return execute_raw_unpack(input_bytes, 512, 512, 1, produce_oracle_output);
+fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
     }
+    let mut x = (n as f64).sqrt() as u64;
+    while x.saturating_mul(x) > n {
+        x -= 1;
+    }
+    while (x + 1).saturating_mul(x + 1) <= n {
+        x += 1;
+    }
+    x
+}
 
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(budget.max_live_bytes);
-
-    let mut reader = ImageReader::new(Cursor::new(input_bytes))
-        .with_guessed_format()
-        .context("guessing image format for image-rs")?;
-    reader.limits(limits);
-    let mut img = reader.decode().context("image-rs decode failed")?;
-    let src_pixels = u64::from(img.width()).saturating_mul(u64::from(img.height()));
-
-    for node in &test.operation.nodes {
+fn apply_pipeline_ops(mut img: DynamicImage, ops: &[DagNodeSpec]) -> DynamicImage {
+    for node in ops {
         match node.op.as_str() {
             "decode" | "sink_memory" => {}
             "crop" => {
@@ -491,11 +569,13 @@ fn execute_image_rs(
                 let w = node
                     .params
                     .get("w")
+                    .or_else(|| node.params.get("width"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(u64::from(img.width())) as u32;
                 let h = node
                     .params
                     .get("h")
+                    .or_else(|| node.params.get("height"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(u64::from(img.height())) as u32;
                 let cw = w.min(img.width().saturating_sub(x)).max(1);
@@ -508,18 +588,34 @@ fn execute_image_rs(
                 );
             }
             "resize" => {
-                let sx = node
+                let nw = node
                     .params
-                    .get("scale_x")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0);
-                let sy = node
+                    .get("dst_w")
+                    .or_else(|| node.params.get("width"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as u32).max(1))
+                    .unwrap_or_else(|| {
+                        let sx = node
+                            .params
+                            .get("scale_x")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(1.0);
+                        ((img.width() as f64) * sx).round().max(1.0) as u32
+                    });
+                let nh = node
                     .params
-                    .get("scale_y")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0);
-                let nw = ((img.width() as f64) * sx).round().max(1.0) as u32;
-                let nh = ((img.height() as f64) * sy).round().max(1.0) as u32;
+                    .get("dst_h")
+                    .or_else(|| node.params.get("height"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as u32).max(1))
+                    .unwrap_or_else(|| {
+                        let sy = node
+                            .params
+                            .get("scale_y")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(1.0);
+                        ((img.height() as f64) * sy).round().max(1.0) as u32
+                    });
                 let filter = match node.params.get("kernel").and_then(|v| v.as_str()) {
                     Some("nearest") => FilterType::Nearest,
                     Some("lanczos3") => FilterType::Lanczos3,
@@ -539,6 +635,36 @@ fn execute_image_rs(
             _ => {}
         }
     }
+    img
+}
+
+fn execute_image_rs(
+    input_bytes: &[u8],
+    asset: &AssetSpec,
+    test: &TestSpec,
+    budget: &ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    if asset.format_family == "raw" {
+        return execute_raw_unpack(
+            input_bytes,
+            asset.width,
+            asset.height,
+            asset.channels,
+            produce_oracle_output,
+        );
+    }
+
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(budget.max_live_bytes);
+
+    let mut reader = image::ImageReader::new(Cursor::new(input_bytes))
+        .with_guessed_format()
+        .context("guessing image format for image-rs")?;
+    reader.limits(limits);
+    let decoded = reader.decode().context("image-rs decode failed")?;
+    let src_pixels = u64::from(decoded.width()).saturating_mul(u64::from(decoded.height()));
+    let img = apply_pipeline_ops(decoded, &test.operation.nodes);
 
     let w = img.width();
     let h = img.height();
@@ -581,14 +707,14 @@ fn execute_image_rs(
 fn execute_zune_jpeg(
     input_bytes: &[u8],
     format_family: &str,
-    _test: &TestSpec,
+    test: &TestSpec,
     budget: &ResourceBudget,
     produce_oracle_output: bool,
 ) -> Result<WorkloadOutcome> {
     if format_family != "jpeg" {
         bail!("zune-jpeg adapter only handles JPEG assets (got '{format_family}')");
     }
-    let max_dim = usize::try_from((budget.max_live_bytes / 4).min(65535)).unwrap_or(65535);
+    let max_dim = isqrt_u64(budget.max_live_bytes / 4).min(65535) as usize;
     let opts = zune_core::options::DecoderOptions::default()
         .set_max_width(max_dim)
         .set_max_height(max_dim);
@@ -596,17 +722,66 @@ fn execute_zune_jpeg(
         zune_core::bytestream::ZCursor::new(input_bytes),
         opts,
     );
+    dec.decode_headers()
+        .map_err(|e| anyhow::anyhow!("zune-jpeg header error: {e:?}"))?;
+    let info = dec.info().context("missing zune-jpeg image info")?;
+    let est_bytes = u64::from(info.width)
+        .saturating_mul(u64::from(info.height))
+        .saturating_mul(u64::from(info.components.max(1)));
+    if est_bytes > budget.max_live_bytes {
+        bail!(
+            "zune-jpeg decoded size {} exceeds budget.max_live_bytes {}",
+            est_bytes,
+            budget.max_live_bytes
+        );
+    }
     let pixels = dec
         .decode()
         .map_err(|e| anyhow::anyhow!("zune-jpeg decode error: {e:?}"))?;
-    let info = dec.info().context("missing zune-jpeg image info")?;
-    let tracked = TrackedBuf::from_vec(pixels);
+
+    let src_w = u32::from(info.width);
+    let src_h = u32::from(info.height);
+    let src_ch = u32::from(info.components.max(1));
+    let src_pixels = u64::from(src_w).saturating_mul(u64::from(src_h));
+
+    let has_post_ops = test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op.as_str(), "crop" | "resize" | "blur"));
+
+    let (w, h, ch, tracked) = if has_post_ops {
+        let dyn_img = match src_ch {
+            1 => image::DynamicImage::ImageLuma8(
+                image::GrayImage::from_raw(src_w, src_h, pixels)
+                    .context("invalid zune-jpeg grayscale buffer")?,
+            ),
+            3 => image::DynamicImage::ImageRgb8(
+                image::RgbImage::from_raw(src_w, src_h, pixels)
+                    .context("invalid zune-jpeg RGB buffer")?,
+            ),
+            4 => image::DynamicImage::ImageRgba8(
+                image::RgbaImage::from_raw(src_w, src_h, pixels)
+                    .context("invalid zune-jpeg RGBA buffer")?,
+            ),
+            other => bail!("unsupported zune-jpeg channel count {other} for pipeline ops"),
+        };
+        let transformed = apply_pipeline_ops(dyn_img, &test.operation.nodes);
+        let tw = transformed.width();
+        let th = transformed.height();
+        let (tch, raw) = match transformed.color().channel_count() {
+            1 => (1u32, transformed.to_luma8().into_raw()),
+            4 => (4u32, transformed.to_rgba8().into_raw()),
+            _ => (3u32, transformed.to_rgb8().into_raw()),
+        };
+        (tw, th, tch, TrackedBuf::from_vec(raw))
+    } else {
+        (src_w, src_h, src_ch, TrackedBuf::from_vec(pixels))
+    };
+
     black_box(tracked.as_slice());
 
-    let w = u32::from(info.width);
-    let h = u32::from(info.height);
-    let ch = u32::from(info.components.max(1));
-    let px = u64::from(w).saturating_mul(u64::from(h));
+    let dst_pixels = u64::from(w).saturating_mul(u64::from(h));
     let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
     let output_image = if produce_oracle_output {
         Some(OracleImage::from_u8(w, h, ch, tracked.as_slice().to_vec())?)
@@ -619,8 +794,8 @@ fn execute_zune_jpeg(
         bomb_gate: None,
         wasm_output: None,
         subprocess_mem: None,
-        src_pixels: px,
-        dst_pixels: px,
+        src_pixels,
+        dst_pixels,
         src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
         dst_bytes,
         temp_disk_bytes: 0,
@@ -629,7 +804,7 @@ fn execute_zune_jpeg(
 
 fn execute_reference_codec(
     input_bytes: &[u8],
-    asset: &libimg_bench_schema::AssetSpec,
+    asset: &AssetSpec,
     test: &TestSpec,
     budget: &ResourceBudget,
     produce_oracle_output: bool,
@@ -644,13 +819,7 @@ fn execute_reference_codec(
         );
     }
     // Use image-rs with strict limits as canonical reference decoder + DAG evaluator.
-    execute_image_rs(
-        input_bytes,
-        &asset.format_family,
-        test,
-        budget,
-        produce_oracle_output,
-    )
+    execute_image_rs(input_bytes, asset, test, budget, produce_oracle_output)
 }
 
 fn execute_raw_unpack(
@@ -752,7 +921,9 @@ fn execute_subprocess_cli(req: SubprocessWorkloadReq<'_>) -> Result<WorkloadOutc
         let raw = fs::read(&out_ppm)?;
         let len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
         let img = if produce_oracle_output {
-            decode_ppm_oracle(&raw).ok()
+            Some(decode_ppm_oracle(&raw).with_context(|| {
+                format!("decoding subprocess oracle output {}", out_ppm.display())
+            })?)
         } else {
             None
         };
@@ -782,10 +953,16 @@ fn decode_ppm_oracle(raw: &[u8]) -> Result<OracleImage> {
     let img = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()?
         .decode()?;
-    let w = img.width();
-    let h = img.height();
-    let rgb = img.to_rgb8().into_raw();
-    OracleImage::from_u8(w, h, 3, rgb)
+    match img {
+        DynamicImage::ImageLuma8(g) => OracleImage::from_u8(g.width(), g.height(), 1, g.into_raw()),
+        DynamicImage::ImageRgba8(rgba) => {
+            OracleImage::from_u8(rgba.width(), rgba.height(), 4, rgba.into_raw())
+        }
+        other => {
+            let rgb = other.to_rgb8();
+            OracleImage::from_u8(rgb.width(), rgb.height(), 3, rgb.into_raw())
+        }
+    }
 }
 
 /// Build strict argv-only command arguments with validated placeholder substitution (zero shell).
@@ -873,8 +1050,9 @@ fn build_subprocess_env(
 mod tests {
     use super::*;
     use libimg_bench_schema::{
-        BenchTier, BuildProvenance, ComparisonMode, DagNodeSpec, FairnessTier, MathContract,
-        OperationKind, OperationSpec, OracleClass, OracleSpec, SCHEMA_VERSION_V1, UnsafeTier,
+        BenchTier, BitstreamTier, BuildProvenance, ColorMetadata, ComparisonMode, DagNodeSpec,
+        FairnessTier, MathContract, OperationKind, OperationSpec, OracleClass, OracleSpec,
+        SCHEMA_VERSION_V1, UnsafeTier,
     };
 
     #[test]
@@ -989,8 +1167,98 @@ mod tests {
             env_overrides: BTreeMap::new(),
         };
 
-        let out = execute_image_rs(&png_bytes, "png", &test, &test.budget, true).unwrap();
+        let asset = AssetSpec {
+            asset_id: "test_png".to_string(),
+            sha256: "a".repeat(64),
+            byte_len: u64::try_from(png_bytes.len()).unwrap(),
+            format_family: "png".to_string(),
+            format_variant: "rgb8".to_string(),
+            bitstream_tier: BitstreamTier::A,
+            tile_grid: None,
+            width: 16,
+            height: 16,
+            frames: 1,
+            channels: 3,
+            sample_type: "u8".to_string(),
+            layout: "interleaved".to_string(),
+            alpha_mode: "none".to_string(),
+            color: ColorMetadata {
+                primaries: "srgb".to_string(),
+                transfer: "srgb".to_string(),
+                cicp: Some([1, 13, 0, 1]),
+                icc_sha256: None,
+                has_gain_map: false,
+            },
+            cfa_pattern: None,
+            theoretical_min_bytes_for_op: 1,
+            derived_from: None,
+        };
+        let out = execute_image_rs(&png_bytes, &asset, &test, &test.budget, true).unwrap();
         let oimg = out.output_image.unwrap();
         assert_eq!((oimg.width, oimg.height, oimg.channels), (8, 8, 3));
+    }
+
+    #[test]
+    fn zune_jpeg_adapter_executes_pipeline_resize_node() {
+        let img = image::RgbImage::from_fn(32, 32, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 7) as u8, 96])
+        });
+        let mut jpg_bytes = Vec::new();
+        let mut cur = std::io::Cursor::new(&mut jpg_bytes);
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cur, image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let mut resize_params = BTreeMap::new();
+        resize_params.insert("dst_w".to_string(), serde_json::json!(16));
+        resize_params.insert("dst_h".to_string(), serde_json::json!(16));
+        let test = TestSpec {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            test_id: "t_zune_resize".to_string(),
+            tier: BenchTier::Pipeline,
+            comparison_mode: ComparisonMode::KernelEquivalent,
+            math_contract: MathContract {
+                working_precision: "u8".to_string(),
+                transfer_space: "encoded_srgb".to_string(),
+                alpha_mode: "none".to_string(),
+                filter: None,
+                allow_shrink_on_load: false,
+                allow_fast_dct_or_upsample: false,
+            },
+            operation: OperationSpec {
+                kind: OperationKind::BuiltinDag,
+                nodes: vec![
+                    DagNodeSpec {
+                        id: "n0".to_string(),
+                        op: "decode".to_string(),
+                        params: BTreeMap::new(),
+                    },
+                    DagNodeSpec {
+                        id: "n1".to_string(),
+                        op: "resize".to_string(),
+                        params: resize_params,
+                    },
+                ],
+                edges: vec![["n0".to_string(), "n1".to_string()]],
+                compiled_kernel: None,
+            },
+            multi_rep: None,
+            oracle: OracleSpec {
+                class: OracleClass::Class2,
+                metrics: vec!["de00_p95".to_string()],
+                thresholds: BTreeMap::new(),
+            },
+            budget: ResourceBudget {
+                max_live_bytes: 64 * 1024 * 1024,
+                max_total_bytes: 128 * 1024 * 1024,
+                max_bytes_read: None,
+                max_wall_ms: 5000,
+                max_scans: None,
+                max_frames: None,
+            },
+        };
+        let out = execute_zune_jpeg(&jpg_bytes, "jpeg", &test, &test.budget, true).unwrap();
+        let oimg = out.output_image.unwrap();
+        assert_eq!((oimg.width, oimg.height, oimg.channels), (16, 16, 3));
     }
 }

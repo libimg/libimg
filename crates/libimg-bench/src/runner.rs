@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 
 pub const SUITE_SCHEMA_VERSION_V1: &str = "libimg.bench.suite.v1";
 
@@ -419,53 +419,110 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
         let trials = load_explicit_trials(&raw)?;
         let protocol_ov = ProtocolOverrides::default();
         let corpus_root = opts.cache_dir.clone();
-        let _lock = WorkerHostLock::acquire(&opts.work_dir)?;
 
-        let order = interleave_ab_indices(&trials, seed, |t| {
-            (
-                t.test.test_id.clone(),
-                t.input.input_id.clone(),
-                t.execution.threads,
-                t.binary.binary_id.clone(),
-            )
-        });
-        for idx in order {
-            let trial = &trials[idx];
-            if let Some(tf) = opts.tier_filter
-                && trial.test.tier != tf
-            {
-                trials_skipped += 1;
-                continue;
+        for host in &hosts {
+            if is_local_host(host) {
+                let _lock = WorkerHostLock::acquire(&opts.work_dir)?;
+                let order = interleave_ab_indices(&trials, seed, |t| {
+                    (
+                        t.test.test_id.clone(),
+                        t.input.input_id.clone(),
+                        t.execution.threads,
+                        t.binary.binary_id.clone(),
+                    )
+                });
+                for idx in order {
+                    let trial = &trials[idx];
+                    if let Some(tf) = opts.tier_filter
+                        && trial.test.tier != tf
+                    {
+                        trials_skipped += 1;
+                        continue;
+                    }
+                    if let Some(ref pat) = opts.filter_glob
+                        && !glob_match(pat, &trial.trial_id)
+                    {
+                        trials_skipped += 1;
+                        continue;
+                    }
+                    let asset_path = resolve_explicit_asset_path(
+                        &corpus_root,
+                        &trial.input.assets[0].asset_id,
+                        &trial.input.assets[0].sha256,
+                    )?;
+                    let res = execute_trial_locally(
+                        &run_id,
+                        trial,
+                        &passes,
+                        &asset_path,
+                        &opts.work_dir,
+                        &protocol_ov,
+                        seed,
+                    )?;
+                    record_dimensions(
+                        trial,
+                        &mut emitted_hosts,
+                        &mut emitted_binaries,
+                        &mut emitted_inputs,
+                        &mut emitted_tests,
+                    )?;
+                    emitted_trials.push(trial.clone());
+                    all_results.push(res);
+                }
+            } else {
+                let session = SshWorkerSession::open(host, &opts.remote_work_dir)?;
+                let mut planned = Vec::new();
+                for trial in &trials {
+                    if let Some(tf) = opts.tier_filter
+                        && trial.test.tier != tf
+                    {
+                        trials_skipped += 1;
+                        continue;
+                    }
+                    if let Some(ref pat) = opts.filter_glob
+                        && !glob_match(pat, &trial.trial_id)
+                    {
+                        trials_skipped += 1;
+                        continue;
+                    }
+                    let remote_trial = TrialSpec::build(
+                        trial.trial_id.clone(),
+                        trial.binary.clone(),
+                        trial.input.clone(),
+                        trial.test.clone(),
+                        session.host_env.clone(),
+                        trial.execution.clone(),
+                    )?;
+                    planned.push(PlannedTrial {
+                        asset_rel_path: format!("cas/{}", remote_trial.input.assets[0].sha256),
+                        trial: remote_trial,
+                    });
+                }
+                let batch = session.run_planned(
+                    &run_id,
+                    &planned,
+                    &passes,
+                    &protocol_ov,
+                    seed,
+                    opts.allow_missing_binaries,
+                )?;
+                let h_sha = batch.host_env.canonical_sha256()?;
+                emitted_hosts.insert(h_sha, batch.host_env);
+                for b in batch.skipped {
+                    skipped_binaries.insert(b);
+                }
+                for t in batch.trials {
+                    record_dimensions(
+                        &t,
+                        &mut emitted_hosts,
+                        &mut emitted_binaries,
+                        &mut emitted_inputs,
+                        &mut emitted_tests,
+                    )?;
+                    emitted_trials.push(t);
+                }
+                all_results.extend(batch.results);
             }
-            if let Some(ref pat) = opts.filter_glob
-                && !glob_match(pat, &trial.trial_id)
-            {
-                trials_skipped += 1;
-                continue;
-            }
-            let asset_path = resolve_explicit_asset_path(
-                &corpus_root,
-                &trial.input.assets[0].asset_id,
-                &trial.input.assets[0].sha256,
-            )?;
-            let res = execute_trial_locally(
-                &run_id,
-                trial,
-                &passes,
-                &asset_path,
-                &opts.work_dir,
-                &protocol_ov,
-                seed,
-            )?;
-            record_dimensions(
-                trial,
-                &mut emitted_hosts,
-                &mut emitted_binaries,
-                &mut emitted_inputs,
-                &mut emitted_tests,
-            )?;
-            emitted_trials.push(trial.clone());
-            all_results.push(res);
         }
         let sid = trials
             .first()
@@ -571,6 +628,210 @@ struct SshWorkerBatch {
     skipped: Vec<String>,
 }
 
+struct SshChildGuard(Option<Child>);
+
+impl Drop for SshChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn spawn_bounded_stderr_reader(
+    stderr: Option<ChildStderr>,
+) -> Option<std::thread::JoinHandle<String>> {
+    let mut err = stderr?;
+    Some(std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut acc = Vec::new();
+        loop {
+            match err.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let rem = 4096usize.saturating_sub(acc.len());
+                    if rem > 0 {
+                        acc.extend_from_slice(&buf[..n.min(rem)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&acc).trim().to_string()
+    }))
+}
+
+fn build_remote_worker_command(remote_work_dir: &Path) -> String {
+    let remote_dir_q = posix_shell_quote(&remote_work_dir.to_string_lossy());
+    format!(
+        "if [ -x {remote_dir_q}/bin/libimg-bench ]; then exec {remote_dir_q}/bin/libimg-bench worker --stdio --work-dir {remote_dir_q}; \
+         elif [ -x {remote_dir_q}/bundle/bin/libimg-bench ]; then exec {remote_dir_q}/bundle/bin/libimg-bench worker --stdio --work-dir {remote_dir_q}; \
+         elif [ -x \"$HOME/.cargo/bin/libimg-bench\" ]; then exec \"$HOME/.cargo/bin/libimg-bench\" worker --stdio --work-dir {remote_dir_q}; \
+         else exec libimg-bench worker --stdio --work-dir {remote_dir_q}; fi"
+    )
+}
+
+struct SshWorkerSession {
+    guard: SshChildGuard,
+    stdin: BufWriter<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr_handle: Option<std::thread::JoinHandle<String>>,
+    host_env: HostEnvSpec,
+}
+
+impl SshWorkerSession {
+    fn open(host: &str, remote_work_dir: &Path) -> Result<Self> {
+        let raw_target = host.strip_prefix("ssh://").unwrap_or(host);
+        let ssh_target = validate_ssh_target(raw_target)?;
+        let remote_cmd = build_remote_worker_command(remote_work_dir);
+
+        let mut child = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "--",
+                ssh_target,
+                &remote_cmd,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawning ssh worker on {ssh_target}"))?;
+
+        let mut stdin = BufWriter::new(child.stdin.take().context("missing ssh worker stdin")?);
+        let mut stdout = BufReader::new(child.stdout.take().context("missing ssh worker stdout")?);
+        let mut stderr_handle = spawn_bounded_stderr_reader(child.stderr.take());
+        let mut guard = SshChildGuard(Some(child));
+
+        send_worker_req(&mut stdin, &WorkerRequest::ProbeHost)?;
+        let host_env = match read_worker_event(&mut stdout) {
+            Ok(WorkerEvent::HostProbed { host_env, .. }) => *host_env,
+            Ok(other) => bail!("expected HostProbed from remote worker, got {other:?}"),
+            Err(e) => {
+                if let Some(mut c) = guard.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                let stderr_msg = stderr_handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                if stderr_msg.is_empty() {
+                    return Err(e);
+                }
+                bail!("{e:#}; remote stderr: {stderr_msg}");
+            }
+        };
+
+        Ok(Self {
+            guard,
+            stdin,
+            stdout,
+            stderr_handle,
+            host_env,
+        })
+    }
+
+    fn run_planned(
+        mut self,
+        run_id: &str,
+        planned: &[PlannedTrial],
+        passes: &[BenchPass],
+        protocol_ov: &ProtocolOverrides,
+        seed: u64,
+        allow_missing_binaries: bool,
+    ) -> Result<SshWorkerBatch> {
+        let order = interleave_ab_indices(planned, seed, |p| {
+            (
+                p.trial.test.test_id.clone(),
+                p.trial.input.input_id.clone(),
+                p.trial.execution.threads,
+                p.trial.binary.binary_id.clone(),
+            )
+        });
+
+        let mut results = Vec::new();
+        let mut trials = Vec::new();
+        let mut skipped = Vec::new();
+        for idx in order {
+            let p = &planned[idx];
+            send_worker_req(
+                &mut self.stdin,
+                &WorkerRequest::ExecuteTrial {
+                    run_id: run_id.to_string(),
+                    trial: Box::new(p.trial.clone()),
+                    passes: passes.to_vec(),
+                    asset_rel_path: p.asset_rel_path.clone(),
+                    protocol: protocol_ov.clone(),
+                    seed,
+                },
+            )?;
+            loop {
+                let ev = match read_worker_event(&mut self.stdout) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        if let Some(mut c) = self.guard.0.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        let stderr_msg = self
+                            .stderr_handle
+                            .take()
+                            .and_then(|h| h.join().ok())
+                            .unwrap_or_default();
+                        if stderr_msg.is_empty() {
+                            return Err(e);
+                        }
+                        bail!("{e:#}; remote stderr: {stderr_msg}");
+                    }
+                };
+                match ev {
+                    WorkerEvent::TrialStarted { .. } => continue,
+                    WorkerEvent::TrialResult { result } => {
+                        result.validate()?;
+                        trials.push(p.trial.clone());
+                        results.push(*result);
+                        break;
+                    }
+                    WorkerEvent::TrialError { trial_id, error } => {
+                        if allow_missing_binaries && error.contains("is not available on this host")
+                        {
+                            skipped.push(p.trial.binary.binary_id.clone());
+                            break;
+                        }
+                        bail!("remote trial '{trial_id}' failed: {error}");
+                    }
+                    other => bail!("unexpected worker event: {other:?}"),
+                }
+            }
+        }
+
+        send_worker_req(&mut self.stdin, &WorkerRequest::Shutdown)?;
+        if let Some(mut child) = self.guard.0.take() {
+            let status = child.wait()?;
+            let stderr_msg = self
+                .stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                bail!("remote ssh worker exited with {status}: {stderr_msg}");
+            }
+        }
+        Ok(SshWorkerBatch {
+            host_env: self.host_env,
+            results,
+            trials,
+            skipped,
+        })
+    }
+}
+
 fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch> {
     let SshWorkerRunReq {
         host,
@@ -590,38 +851,7 @@ fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch>
         filter_glob,
         allow_missing_binaries,
     } = req;
-    let raw_target = host.strip_prefix("ssh://").unwrap_or(host);
-    let ssh_target = validate_ssh_target(raw_target)?;
-    let remote_dir_q = posix_shell_quote(&remote_work_dir.to_string_lossy());
-    let remote_cmd = format!("libimg-bench worker --stdio --work-dir {remote_dir_q}");
-
-    let mut child = Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "--",
-            ssh_target,
-            &remote_cmd,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawning ssh worker on {ssh_target}"))?;
-
-    let mut stdin = BufWriter::new(child.stdin.take().context("missing ssh worker stdin")?);
-    let mut stdout = BufReader::new(child.stdout.take().context("missing ssh worker stdout")?);
-
-    // 1. Probe remote HostEnvSpec
-    send_worker_req(&mut stdin, &WorkerRequest::ProbeHost)?;
-    let host_env = match read_worker_event(&mut stdout)? {
-        WorkerEvent::HostProbed { host_env, .. } => *host_env,
-        other => bail!("expected HostProbed from remote worker, got {other:?}"),
-    };
+    let session = SshWorkerSession::open(host, remote_work_dir)?;
 
     let mut planned = Vec::new();
     let mut skipped = Vec::new();
@@ -664,7 +894,7 @@ fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch>
                     bin_spec.clone(),
                     input_spec.clone(),
                     test_spec.clone(),
-                    host_env.clone(),
+                    session.host_env.clone(),
                     exec,
                 )?;
                 planned.push(PlannedTrial {
@@ -675,59 +905,16 @@ fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch>
         }
     }
 
-    let order = interleave_ab_indices(&planned, seed, |p| {
-        (
-            p.trial.test.test_id.clone(),
-            p.trial.input.input_id.clone(),
-            p.trial.execution.threads,
-            p.trial.binary.binary_id.clone(),
-        )
-    });
-
-    let mut results = Vec::new();
-    let mut trials = Vec::new();
-    for idx in order {
-        let p = &planned[idx];
-        send_worker_req(
-            &mut stdin,
-            &WorkerRequest::ExecuteTrial {
-                run_id: run_id.to_string(),
-                trial: Box::new(p.trial.clone()),
-                passes: passes.to_vec(),
-                asset_rel_path: p.asset_rel_path.clone(),
-                protocol: protocol_ov.clone(),
-                seed,
-            },
-        )?;
-        loop {
-            match read_worker_event(&mut stdout)? {
-                WorkerEvent::TrialStarted { .. } => continue,
-                WorkerEvent::TrialResult { result } => {
-                    result.validate()?;
-                    trials.push(p.trial.clone());
-                    results.push(*result);
-                    break;
-                }
-                WorkerEvent::TrialError { trial_id, error } => {
-                    if allow_missing_binaries && error.contains("is not available on this host") {
-                        skipped.push(p.trial.binary.binary_id.clone());
-                        break;
-                    }
-                    bail!("remote trial '{trial_id}' failed: {error}");
-                }
-                other => bail!("unexpected worker event: {other:?}"),
-            }
-        }
-    }
-
-    send_worker_req(&mut stdin, &WorkerRequest::Shutdown)?;
-    let _ = child.wait();
-    Ok(SshWorkerBatch {
-        host_env,
-        results,
-        trials,
-        skipped,
-    })
+    let mut batch = session.run_planned(
+        run_id,
+        &planned,
+        passes,
+        protocol_ov,
+        seed,
+        allow_missing_binaries,
+    )?;
+    batch.skipped.extend(skipped);
+    Ok(batch)
 }
 
 fn send_worker_req<W: Write>(w: &mut W, req: &WorkerRequest) -> Result<()> {
@@ -1200,5 +1387,158 @@ mod tests {
         assert!(glob_match("*image-rs*", "ci_fast_smoke_v1__image-rs__syn"));
         assert!(!glob_match("*zune*", "ci_fast_smoke_v1__image-rs__syn"));
         assert!(glob_match("*__t1", "a__b__t1"));
+    }
+
+    #[test]
+    fn remote_worker_command_includes_synced_bundle_and_cargo_fallbacks() {
+        let cmd = build_remote_worker_command(Path::new("/tmp/libimg bench"));
+        assert!(cmd.contains("'/tmp/libimg bench'/bin/libimg-bench"));
+        assert!(cmd.contains("'/tmp/libimg bench'/bundle/bin/libimg-bench"));
+        assert!(cmd.contains("$HOME/.cargo/bin/libimg-bench"));
+        assert!(cmd.contains("exec libimg-bench worker --stdio"));
+    }
+
+    #[test]
+    fn explicit_trials_on_remote_host_routes_via_ssh_not_local() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let trials_file = tmp.path().join("explicit.json");
+        let host_env = crate::doctor::probe_local_host(&crate::doctor::DoctorOptions {
+            hosts: vec!["local".to_string()],
+            bundle_prefix: PathBuf::from(crate::doctor::DEFAULT_BUNDLE_PREFIX),
+            calibration: crate::doctor::CalibrationMode::Quick,
+            baseline_paths: vec![],
+        })
+        .unwrap()
+        .host_env;
+        let trial = TrialSpec::build(
+            "t_explicit_remote".to_string(),
+            reference_binary_spec(),
+            libimg_bench_schema::InputSpec {
+                schema_version: SCHEMA_VERSION_V1.to_string(),
+                input_id: "in".to_string(),
+                corpus_slice: CorpusSlice::CiFast,
+                size_class: libimg_bench_schema::SizeClass::S0,
+                assets: vec![libimg_bench_schema::AssetSpec {
+                    asset_id: "s".to_string(),
+                    sha256: "a".repeat(64),
+                    byte_len: 16,
+                    format_family: "png".to_string(),
+                    format_variant: "rgb8".to_string(),
+                    bitstream_tier: libimg_bench_schema::BitstreamTier::A,
+                    tile_grid: None,
+                    width: 4,
+                    height: 4,
+                    frames: 1,
+                    channels: 3,
+                    sample_type: "u8".to_string(),
+                    layout: "interleaved".to_string(),
+                    alpha_mode: "none".to_string(),
+                    color: libimg_bench_schema::ColorMetadata {
+                        primaries: "srgb".to_string(),
+                        transfer: "srgb".to_string(),
+                        cicp: Some([1, 13, 0, 1]),
+                        icc_sha256: None,
+                        has_gain_map: false,
+                    },
+                    cfa_pattern: None,
+                    theoretical_min_bytes_for_op: 1,
+                    derived_from: None,
+                }],
+                bomb_class: None,
+                transport: TransportSpec {
+                    profile: TransportProfile::TMem,
+                    api: "memory_slice".to_string(),
+                    chunk_bytes: None,
+                    rtt_ms: 0.0,
+                    bandwidth_mbps: None,
+                    coalesce_max_gap_bytes: 0,
+                    cold_evict: false,
+                    verify_mincore_zero: false,
+                    cgroup_memory_max_bytes: None,
+                },
+                mask: None,
+            },
+            TestSpec {
+                schema_version: SCHEMA_VERSION_V1.to_string(),
+                test_id: "t".to_string(),
+                tier: BenchTier::MicroKernel,
+                comparison_mode: ComparisonMode::KernelEquivalent,
+                math_contract: MathContract {
+                    working_precision: "u8".to_string(),
+                    transfer_space: "encoded_srgb".to_string(),
+                    alpha_mode: "none".to_string(),
+                    filter: None,
+                    allow_shrink_on_load: false,
+                    allow_fast_dct_or_upsample: false,
+                },
+                operation: OperationSpec {
+                    kind: OperationKind::BuiltinDag,
+                    nodes: vec![DagNodeSpec {
+                        id: "n0".to_string(),
+                        op: "decode".to_string(),
+                        params: BTreeMap::new(),
+                    }],
+                    edges: vec![],
+                    compiled_kernel: None,
+                },
+                multi_rep: None,
+                oracle: OracleSpec {
+                    class: OracleClass::Class1,
+                    metrics: vec!["exact_bit_mismatches".to_string()],
+                    thresholds: BTreeMap::new(),
+                },
+                budget: ResourceBudget {
+                    max_live_bytes: 64 * 1024 * 1024,
+                    max_total_bytes: 128 * 1024 * 1024,
+                    max_bytes_read: None,
+                    max_wall_ms: 5000,
+                    max_scans: None,
+                    max_frames: None,
+                },
+            },
+            host_env,
+            ExecutionConfig {
+                threads: 1,
+                worker_pool_m: 1,
+                inner_threads_n: 1,
+                warmup_iters: 1,
+                min_samples: 3,
+                target_rel_ci_pct: 5.0,
+                max_wall_s: 5.0,
+                cpu_pinning: "none".to_string(),
+                interleave_order: "seeded_ab".to_string(),
+                cache_policy: CachePolicy {
+                    op_cache_bytes: 0,
+                    tile_cache_bytes: 0,
+                    rep_cache_multiple: None,
+                },
+            },
+        )
+        .unwrap();
+        std::fs::write(&trials_file, serde_json::to_string(&trial).unwrap()).unwrap();
+
+        let err = execute_run(&RunOptions {
+            trials_path: trials_file,
+            hosts: vec!["ssh://nonexistent-r1-test.invalid".to_string()],
+            passes: vec!["timing".to_string()],
+            baselines_paths: vec![],
+            cache_dir: tmp.path().to_path_buf(),
+            work_dir: tmp.path().to_path_buf(),
+            remote_work_dir: PathBuf::from("/tmp/remote-r1"),
+            tier_filter: None,
+            filter_glob: None,
+            allow_missing_binaries: false,
+            out_path: None,
+            db_path: None,
+            seed: Some(1),
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unexpected EOF")
+                || msg.contains("spawning ssh worker")
+                || msg.contains("nonexistent-r1-test"),
+            "expected SSH failure rather than local fallback, got: {msg}"
+        );
     }
 }
