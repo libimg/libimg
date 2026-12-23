@@ -137,8 +137,20 @@
         "build": {
           "$ref": "#/$defs/BuildProvenance"
         },
+        "env_overrides": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
         "fairness_tier": {
           "$ref": "#/$defs/FairnessTier"
+        },
+        "invocation_args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "library_name": {
           "type": "string"
@@ -189,6 +201,24 @@
         "allocator": {
           "type": "string"
         },
+        "binary_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build_timestamp_utc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cflags": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "codegen_units": {
           "format": "uint32",
           "minimum": 0,
@@ -200,7 +230,32 @@
         "compiler": {
           "type": "string"
         },
+        "cxxflags": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "features": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "git_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_dirty": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "linked_deps": {
+          "default": [],
           "items": {
             "$ref": "#/$defs/LinkedDepSpec"
           },
@@ -218,8 +273,20 @@
             "null"
           ]
         },
+        "rustflags": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "target_cpu": {
           "type": "string"
+        },
+        "target_triple": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "wasm_artifact": {
           "anyOf": [
@@ -237,8 +304,7 @@
         "opt_level",
         "lto",
         "target_cpu",
-        "allocator",
-        "linked_deps"
+        "allocator"
       ],
       "type": "object"
     },
@@ -539,8 +605,22 @@
         "machine_id": {
           "type": "string"
         },
+        "numa_nodes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "os": {
           "type": "string"
+        },
+        "os_kernel": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "physical_cores": {
           "format": "uint32",
@@ -552,8 +632,33 @@
           "minimum": 0,
           "type": "integer"
         },
+        "rapl_available": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "schema_version": {
           "type": "string"
+        },
+        "smt_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "stream_triad_gb_s": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "turbo_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "wasm_host": {
           "anyOf": [

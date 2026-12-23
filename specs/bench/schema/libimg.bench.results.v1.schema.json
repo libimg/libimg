@@ -2,6 +2,22 @@
   "$defs": {
     "EnergyMetrics": {
       "properties": {
+        "branch_misses": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cycles": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "dram_uj": {
           "format": "uint64",
           "minimum": 0,
@@ -15,6 +31,22 @@
           "type": "number"
         },
         "gpu_uj": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "instructions": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "llc_misses": {
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -658,6 +690,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "samples_ns": {
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "serving": {
           "anyOf": [
             {
@@ -898,6 +938,12 @@
     },
     "input_spec_sha256": {
       "type": "string"
+    },
+    "invalid_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "leaked_bytes": {
       "format": "uint64",

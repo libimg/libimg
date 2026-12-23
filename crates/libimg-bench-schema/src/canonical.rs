@@ -60,14 +60,9 @@ fn write_canonical_value(val: &Value, out: &mut String, path: &str) -> Result<()
                 if f == 0.0 {
                     out.push('0');
                 } else {
-                    // serde_json uses Ryu shortest round-trip formatting.
-                    // Normalize integral floats like `10.0` -> `10` if exact integer?
-                    // Note: RFC 8785 ECMAScript Number::toString prints `10.0` as `10`.
-                    if f.fract() == 0.0 && f.abs() < 1e15 {
-                        out.push_str(&format!("{:.0}", f));
-                    } else {
-                        out.push_str(&serde_json::to_string(&f)?);
-                    }
+                    // RFC 8785 §3.2.2.3 / ECMA-262 Number::toString via ryu-js.
+                    let mut buf = ryu_js::Buffer::new();
+                    out.push_str(buf.format_finite(f));
                 }
             } else {
                 return Err(SchemaError::NonFiniteFloat {

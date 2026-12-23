@@ -9,6 +9,7 @@ description = "Canonical TrialSpec/ResultsSpec schemas, RFC 8785 digests, and SQ
 
 [dependencies]
 hex.workspace = true
+ryu-js.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -21,3 +22,6 @@ rusqlite.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

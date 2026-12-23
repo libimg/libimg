@@ -114,8 +114,22 @@
     "machine_id": {
       "type": "string"
     },
+    "numa_nodes": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "os": {
       "type": "string"
+    },
+    "os_kernel": {
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "physical_cores": {
       "format": "uint32",
@@ -127,8 +141,33 @@
       "minimum": 0,
       "type": "integer"
     },
+    "rapl_available": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "schema_version": {
       "type": "string"
+    },
+    "smt_enabled": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "stream_triad_gb_s": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "turbo_enabled": {
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "wasm_host": {
       "anyOf": [

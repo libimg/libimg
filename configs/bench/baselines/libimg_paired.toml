@@ -109,15 +109,6 @@ target_cpu = "wasm32-simd128"
 allocator = "dlmalloc"
 linked_deps = []
 
-[binaries.build.wasm_artifact]
-toolchain = "rustc+wasm-bindgen+wasm-opt"
-wasm_opt_flags = "-O3 --enable-simd"
-raw_bytes = 980000
-gzip_bytes = 410000
-brotli_bytes = 350000
-features_profile = "web_default"
-shared_memory = true
-max_memory_pages_64k = 4096
-
 [binaries.runtime_tuning]
 shared_array_buffer = true
+wasm_features_profile = "web_default"

@@ -5,8 +5,9 @@ use libimg_bench_schema::{
     MaskTopology, MathContract, MemoryMetrics, OperationKind, OperationSpec, OracleClass,
     OracleSpec, ResourceBudget, ResultsSpec, RunMetadata, SCHEMA_VERSION_V1, SanitizerMode,
     SchemaError, SizeClass, TelemetryDb, TestSpec, ThroughputMetrics, TimingMetrics,
-    TransportMetrics, TransportProfile, TransportSpec, TrialSpec, UnsafeTier, WasmHostSpec,
-    WasmTimingMetrics, canonical_sha256_hex, emit_all_schemas, schema_documents, to_canonical_json,
+    TransportMetrics, TransportProfile, TransportSpec, TrialSpec, UnsafeTier, WasmArtifactSpec,
+    WasmFeaturesProfile, WasmHostSpec, WasmTimingMetrics, canonical_sha256_hex, emit_all_schemas,
+    schema_documents, to_canonical_json,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -45,6 +46,12 @@ fn sample_host_env(wasm: bool) -> HostEnvSpec {
         } else {
             None
         },
+        os_kernel: Some("6.12.0".to_string()),
+        numa_nodes: Some(1),
+        turbo_enabled: Some(false),
+        smt_enabled: Some(false),
+        stream_triad_gb_s: Some(180.5),
+        rapl_available: Some(true),
     }
 }
 
@@ -197,6 +204,7 @@ fn sample_result(run_id: &str, trial: &TrialSpec, valid: bool, wasm: bool) -> Re
         temp_drift_ok: true,
         pitfall_guards_passed: vec!["P1".to_string(), "P2".to_string()],
         valid_for_ranking: valid,
+        invalid_reason: None,
         budget_honored: true,
         leaked_bytes: 0,
         crash_or_ub: false,
@@ -232,6 +240,7 @@ fn sample_result(run_id: &str, trial: &TrialSpec, valid: bool, wasm: bool) -> Re
                 None
             },
             serving: None,
+            samples_ns: vec![118_000_000, 120_000_000, 122_000_000],
         },
         throughput: ThroughputMetrics {
             src_mp_s: 833.33,
@@ -295,6 +304,10 @@ fn sample_result(run_id: &str, trial: &TrialSpec, valid: bool, wasm: bool) -> Re
             gpu_uj: None,
             total_energy_uj: 5_000_000,
             edp_j_s: 0.6,
+            cycles: Some(1_000_000_000),
+            instructions: Some(2_400_000_000),
+            llc_misses: Some(120_000),
+            branch_misses: Some(30_000),
         }),
     }
 }
@@ -327,6 +340,32 @@ fn canonical_json_is_order_independent_and_normalizes_neg_zero() {
     assert_eq!(
         canonical_sha256_hex(&a).unwrap(),
         canonical_sha256_hex(&b).unwrap()
+    );
+}
+
+#[test]
+fn canonical_json_matches_rfc8785_floats_and_utf16_key_order() {
+    // RFC 8785 §3.2.2.3 ECMA-262 Number::toString formatting + u64::MAX
+    assert_eq!(to_canonical_json(&json!(1e-6)).unwrap(), "0.000001");
+    assert_eq!(to_canonical_json(&json!(3.1e-6)).unwrap(), "0.0000031");
+    assert_eq!(
+        to_canonical_json(&json!(1e20)).unwrap(),
+        "100000000000000000000"
+    );
+    assert_eq!(to_canonical_json(&json!(1e21)).unwrap(), "1e+21");
+    assert_eq!(to_canonical_json(&json!(1e30)).unwrap(), "1e+30");
+    assert_eq!(
+        to_canonical_json(&json!(u64::MAX)).unwrap(),
+        "18446744073709551615"
+    );
+
+    // RFC 8785 §3.2.3 UTF-16 code-unit sort: U+10000 (surrogate 0xD800) < U+E000 (0xE000)
+    let mut non_bmp = serde_json::Map::new();
+    non_bmp.insert("\u{e000}".to_string(), json!(1));
+    non_bmp.insert("\u{10000}".to_string(), json!(2));
+    assert_eq!(
+        to_canonical_json(&serde_json::Value::Object(non_bmp)).unwrap(),
+        "{\"\u{10000}\":2,\"\u{e000}\":1}"
     );
 }
 
@@ -418,7 +457,17 @@ fn sqlite_pragmas_idempotency_fk_and_all_five_views() {
     .unwrap();
     let native_safe: BinarySpec = manifest.binaries[0].clone();
     let native_simd: BinarySpec = manifest.binaries[1].clone();
-    let wasm_bin: BinarySpec = manifest.binaries[4].clone();
+    let mut wasm_bin: BinarySpec = manifest.binaries[4].clone();
+    wasm_bin.build.wasm_artifact = Some(WasmArtifactSpec {
+        toolchain: "rustc+wasm-bindgen+wasm-opt".to_string(),
+        wasm_opt_flags: "-O3 --enable-simd".to_string(),
+        raw_bytes: 980_000,
+        gzip_bytes: 410_000,
+        brotli_bytes: 350_000,
+        features_profile: WasmFeaturesProfile::WebDefault,
+        shared_memory: true,
+        max_memory_pages_64k: 4096,
+    });
 
     let run = RunMetadata {
         schema_version: SCHEMA_VERSION_V1.to_string(),
@@ -471,7 +520,7 @@ fn sqlite_pragmas_idempotency_fk_and_all_five_views() {
         sample_result(&run.run_id, &t_simd, true, false),
         sample_result(&run.run_id, &t_wasm, true, true),
     ];
-    let trials = vec![t_safe.clone(), t_simd, t_wasm];
+    let trials = vec![t_safe.clone(), t_simd.clone(), t_wasm.clone()];
 
     db.ingest_batch(&run, &trials, &results).unwrap();
     assert_eq!(db.table_row_count("runs").unwrap(), 1);
@@ -482,21 +531,96 @@ fn sqlite_pragmas_idempotency_fk_and_all_five_views() {
     assert_eq!(db.table_row_count("trials").unwrap(), 3);
     assert_eq!(db.table_row_count("results").unwrap(), 3);
 
+    // Provenance mismatch against stored trials row -> DigestMismatch
+    let mut bad_prov = sample_result(&run.run_id, &t_safe, true, false);
+    bad_prov.binary_spec_sha256 = t_simd.binary_spec_sha256.clone();
+    assert!(matches!(
+        db.ingest_result(&bad_prov).unwrap_err(),
+        SchemaError::DigestMismatch { .. }
+    ));
+
+    // Silent u64 > i64::MAX wrap guard -> Validation error
+    let mut overflow_res = sample_result(&run.run_id, &t_safe, true, false);
+    overflow_res.timing.median_ns = u64::MAX;
+    assert!(matches!(
+        db.ingest_result(&overflow_res).unwrap_err(),
+        SchemaError::Validation { .. }
+    ));
+
     // Re-ingest identical batch -> strictly idempotent (zero duplicate rows!)
     db.ingest_batch(&run, &trials, &results).unwrap();
     assert_eq!(db.table_row_count("trials").unwrap(), 3);
     assert_eq!(db.table_row_count("results").unwrap(), 3);
 
-    // Verify all 5 SQLite views return populated rows
+    // Second run on a later date: v_regression_series keeps all historical rows,
+    // while v_leaderboard / v_corpus_rates / v_pareto_slices / v_wasm_bundles deduplicate
+    // to the latest valid ranking row per trial_spec_sha256. Also verify invalid WASM is excluded.
+    let run2 = RunMetadata {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        run_id: "run-2026-12-24-002".to_string(),
+        started_at_utc: "2026-12-24T10:00:00Z".to_string(),
+        finished_at_utc: Some("2026-12-24T10:05:00Z".to_string()),
+        git_sha: "cafebabe0987654321".to_string(),
+        suite_id: "ci_fast".to_string(),
+        corpus_slice: CorpusSlice::CiFast,
+        notes: Some("Second run for deduplication & regression check".to_string()),
+    };
+    let mut r2_safe = sample_result(&run2.run_id, &t_safe, true, false);
+    r2_safe.trial_date_utc = "2026-12-24".to_string();
+    r2_safe.finished_at_utc = "2026-12-24T10:01:00Z".to_string();
+    r2_safe.throughput.src_mp_s = 900.0;
+
+    let mut r2_wasm_failed = sample_result(&run2.run_id, &t_wasm, false, true);
+    r2_wasm_failed.trial_date_utc = "2026-12-24".to_string();
+    r2_wasm_failed.finished_at_utc = "2026-12-24T10:02:00Z".to_string();
+    r2_wasm_failed.budget_honored = false;
+    r2_wasm_failed.invalid_reason = Some("wasm budget exceeded".to_string());
+
+    db.ingest_batch(&run2, &[], &[r2_safe, r2_wasm_failed])
+        .unwrap();
+    assert_eq!(db.table_row_count("runs").unwrap(), 2);
+    assert_eq!(db.table_row_count("results").unwrap(), 5);
+    assert_eq!(db.view_row_count("v_regression_series").unwrap(), 5);
     assert_eq!(db.view_row_count("v_leaderboard").unwrap(), 3);
     assert_eq!(db.view_row_count("v_corpus_rates").unwrap(), 3);
     assert_eq!(db.view_row_count("v_pareto_slices").unwrap(), 3);
-    assert_eq!(db.view_row_count("v_regression_series").unwrap(), 3);
     assert_eq!(db.view_row_count("v_wasm_bundles").unwrap(), 1);
 
     let rates = db.corpus_geomean_rates().unwrap();
     assert_eq!(rates.len(), 3);
-    assert!((rates[0].geomean_src_mp_s - 833.33).abs() < 1e-6);
+    let safe_rate = rates
+        .iter()
+        .find(|r| r.library_name == "libimg" && r.unsafe_tier == "forbid_unsafe")
+        .unwrap();
+    assert_eq!(safe_rate.n_trials, 1);
+    assert!((safe_rate.geomean_src_mp_s - 900.0).abs() < 1e-6);
+    assert_eq!(safe_rate.corpus_slice, "ci_fast");
+    assert_eq!(safe_rate.transport_profile, "T_warm_fs");
+}
+
+#[test]
+fn on_disk_benchmarks_sqlite_matches_canonical_ddl() {
+    let db_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/benchmarks.sqlite");
+    let on_disk = TelemetryDb::open(&db_path).expect("data/benchmarks.sqlite opens cleanly");
+    let fresh = TelemetryDb::open_in_memory().unwrap();
+
+    let query_schema = |db: &TelemetryDb| -> Vec<(String, String, String)> {
+        let mut stmt = db
+            .connection()
+            .prepare(
+                "SELECT type, name, sql FROM sqlite_master
+                 WHERE type IN ('table', 'view', 'index') AND name NOT LIKE 'sqlite_%'
+                 ORDER BY type, name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    };
+
+    assert_eq!(query_schema(&on_disk), query_schema(&fresh));
 }
 
 #[test]

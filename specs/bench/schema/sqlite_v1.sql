@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS inputs (
     transport_profile TEXT NOT NULL CHECK (transport_profile IN ('T_mem', 'T_warm_fs', 'T_cold_ooc', 'T_stream', 'T_range_http')),
     mask_topology     TEXT CHECK (mask_topology IS NULL OR mask_topology IN ('T1', 'T2', 'T3', 'T4', 'T5')),
     mask_alpha        REAL CHECK (mask_alpha IS NULL OR (mask_alpha >= 0.0 AND mask_alpha <= 1.0)),
-    raw_json          TEXT NOT NULL
+    raw_json          TEXT NOT NULL,
+    CHECK (corpus_slice != 'adversarial' OR bomb_class IS NOT NULL)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS tests (
@@ -152,25 +153,39 @@ CREATE TABLE IF NOT EXISTS results (
     wasm_fetch_compile_ms      REAL,
     wasm_instantiate_ms        REAL,
     raw_json                   TEXT NOT NULL,
-    UNIQUE (run_id, trial_spec_sha256)
+    UNIQUE (run_id, trial_spec_sha256),
+    CHECK (valid_for_ranking = 0 OR (fidelity_passed = 1 AND budget_honored = 1 AND leaked_bytes = 0 AND crash_or_ub = 0))
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_results_trial_date ON results(trial_id, trial_date_utc);
 CREATE INDEX IF NOT EXISTS idx_results_valid_ranking ON results(valid_for_ranking, trial_spec_sha256);
 CREATE INDEX IF NOT EXISTS idx_trials_dims ON trials(binary_spec_sha256, input_spec_sha256, test_spec_sha256, host_env_sha256);
 
--- 1. Latest valid leaderboard rows partitioned cleanly by tier & fairness_tier
+-- 1. Latest valid leaderboard rows per trial_spec_sha256 partitioned by tier & fairness_tier
 CREATE VIEW IF NOT EXISTS v_leaderboard AS
+WITH latest_valid AS (
+    SELECT
+        r.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY r.trial_spec_sha256
+            ORDER BY r.trial_date_utc DESC, r.finished_at_utc DESC, r.result_id DESC
+        ) AS rn
+    FROM results r
+    WHERE r.valid_for_ranking = 1
+)
 SELECT
     r.run_id,
     r.trial_date_utc,
+    r.trial_spec_sha256,
     r.trial_id,
     t.tier,
     t.comparison_mode,
     b.binary_id,
     b.library_name,
+    b.version_or_commit,
     b.unsafe_tier,
     b.fairness_tier,
+    i.corpus_slice,
     i.input_id,
     i.format_family,
     i.size_class,
@@ -190,86 +205,79 @@ SELECT
     r.butteraugli,
     r.de00_p95,
     r.total_energy_uj,
+    r.edp_j_s,
+    r.gpu_t_kernel_pipelined_ns,
+    r.gpu_t_e2e_host_pinned_ns,
     r.budget_honored,
     r.crash_or_ub,
     r.leaked_bytes
-FROM results r
+FROM latest_valid r
 JOIN trials tr   ON tr.trial_spec_sha256 = r.trial_spec_sha256
 JOIN binaries b  ON b.binary_spec_sha256 = tr.binary_spec_sha256
 JOIN inputs i    ON i.input_spec_sha256 = tr.input_spec_sha256
 JOIN tests t     ON t.test_spec_sha256 = tr.test_spec_sha256
 JOIN machines m  ON m.host_env_sha256 = tr.host_env_sha256
-WHERE r.valid_for_ranking = 1;
+WHERE r.rn = 1;
 
--- 2. Corpus throughput & memory rollup by library / format / size / tier
+-- 2. Corpus throughput & memory rollup over latest valid rows by library / format / size / tier
 -- (Exact geometric mean `geomean_src_mp_s` is computed by `TelemetryDb::corpus_geomean_rates()`
 --  so this view remains 100% portable across SQLite builds without SQLITE_ENABLE_MATH_FUNCTIONS.)
 CREATE VIEW IF NOT EXISTS v_corpus_rates AS
 SELECT
-    b.library_name,
-    b.unsafe_tier,
-    b.fairness_tier,
-    i.corpus_slice,
-    i.format_family,
-    i.size_class,
-    i.transport_profile,
-    t.tier,
-    tr.threads,
+    library_name,
+    unsafe_tier,
+    fairness_tier,
+    corpus_slice,
+    format_family,
+    size_class,
+    transport_profile,
+    tier,
+    threads,
     COUNT(*) AS n_trials,
-    AVG(r.src_mp_s) AS avg_src_mp_s,
-    MIN(r.src_mp_s) AS min_src_mp_s,
-    MAX(r.src_mp_s) AS max_src_mp_s,
-    AVG(r.vm_hwm_bytes) AS avg_vm_hwm_bytes,
-    AVG(r.read_amplification) AS avg_read_amplification
-FROM results r
-JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
-JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
-JOIN inputs i   ON i.input_spec_sha256 = tr.input_spec_sha256
-JOIN tests t    ON t.test_spec_sha256 = tr.test_spec_sha256
-WHERE r.valid_for_ranking = 1
+    AVG(src_mp_s) AS avg_src_mp_s,
+    MIN(src_mp_s) AS min_src_mp_s,
+    MAX(src_mp_s) AS max_src_mp_s,
+    AVG(vm_hwm_bytes) AS avg_vm_hwm_bytes,
+    AVG(read_amplification) AS avg_read_amplification
+FROM v_leaderboard
 GROUP BY
-    b.library_name,
-    b.unsafe_tier,
-    b.fairness_tier,
-    i.corpus_slice,
-    i.format_family,
-    i.size_class,
-    i.transport_profile,
-    t.tier,
-    tr.threads;
+    library_name,
+    unsafe_tier,
+    fairness_tier,
+    corpus_slice,
+    format_family,
+    size_class,
+    transport_profile,
+    tier,
+    threads;
 
--- 3. Speed x Quality x Memory x Energy Pareto projection
+-- 3. Speed x Quality x Memory x Energy Pareto projection over latest valid rows
 CREATE VIEW IF NOT EXISTS v_pareto_slices AS
 SELECT
-    r.run_id,
-    r.trial_id,
-    b.binary_id,
-    b.library_name,
-    b.unsafe_tier,
-    t.tier,
-    t.comparison_mode,
-    i.format_family,
-    i.size_class,
-    m.machine_id,
-    r.src_mp_s,
-    r.vm_hwm_bytes,
-    r.peak_live_bytes,
-    r.total_energy_uj,
-    r.edp_j_s,
-    r.ssimulacra2,
-    r.butteraugli,
-    r.de00_p95,
-    r.gpu_t_kernel_pipelined_ns,
-    r.gpu_t_e2e_host_pinned_ns
-FROM results r
-JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
-JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
-JOIN inputs i   ON i.input_spec_sha256 = tr.input_spec_sha256
-JOIN tests t    ON t.test_spec_sha256 = tr.test_spec_sha256
-JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
-WHERE r.valid_for_ranking = 1;
+    run_id,
+    trial_id,
+    binary_id,
+    library_name,
+    version_or_commit,
+    unsafe_tier,
+    tier,
+    comparison_mode,
+    format_family,
+    size_class,
+    machine_id,
+    src_mp_s,
+    vm_hwm_bytes,
+    peak_live_bytes,
+    total_energy_uj,
+    edp_j_s,
+    ssimulacra2,
+    butteraugli,
+    de00_p95,
+    gpu_t_kernel_pipelined_ns,
+    gpu_t_e2e_host_pinned_ns
+FROM v_leaderboard;
 
--- 4. Time-ordered CI regression series
+-- 4. Time-ordered CI regression series across all runs
 CREATE VIEW IF NOT EXISTS v_regression_series AS
 SELECT
     r.trial_date_utc,
@@ -278,6 +286,7 @@ SELECT
     r.trial_id,
     b.binary_id,
     b.library_name,
+    b.version_or_commit,
     b.unsafe_tier,
     m.machine_id,
     tr.host_env_sha256,
@@ -296,13 +305,24 @@ JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
 JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
 ORDER BY r.trial_date_utc ASC, r.result_id ASC;
 
--- 5. Web/WASM bundle footprint & startup latency view
+-- 5. Web/WASM bundle footprint & startup latency view (latest valid ranking rows)
 CREATE VIEW IF NOT EXISTS v_wasm_bundles AS
+WITH latest_valid_wasm AS (
+    SELECT
+        r.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY r.trial_spec_sha256
+            ORDER BY r.trial_date_utc DESC, r.finished_at_utc DESC, r.result_id DESC
+        ) AS rn
+    FROM results r
+    WHERE r.valid_for_ranking = 1
+)
 SELECT
     r.run_id,
     r.trial_date_utc,
     b.binary_id,
     b.library_name,
+    b.version_or_commit,
     b.fairness_tier,
     b.wasm_features_profile,
     b.wasm_raw_bytes,
@@ -313,9 +333,10 @@ SELECT
     r.wasm_fetch_compile_ms,
     r.wasm_instantiate_ms,
     r.src_mp_s,
-    r.vm_hwm_bytes
-FROM results r
+    r.vm_hwm_bytes,
+    r.valid_for_ranking
+FROM latest_valid_wasm r
 JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
 JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
 JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
-WHERE b.wasm_raw_bytes IS NOT NULL OR r.wasm_instantiate_ms IS NOT NULL;
+WHERE r.rn = 1 AND (b.wasm_raw_bytes IS NOT NULL OR r.wasm_instantiate_ms IS NOT NULL);

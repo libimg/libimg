@@ -28,6 +28,24 @@ fn require_non_empty(val: &str, field: &str) -> Result<()> {
     }
 }
 
+fn require_sha256_hex(val: &str, field: &str) -> Result<()> {
+    if val.len() == 64 && val.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        Err(SchemaError::Validation {
+            field: field.to_string(),
+            message: "must be a 64-character lowercase hex SHA-256 digest".to_string(),
+        })
+    }
+}
+
+fn require_opt_sha256_hex(val: Option<&str>, field: &str) -> Result<()> {
+    if let Some(s) = val {
+        require_sha256_hex(s, field)?;
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Closed Domain Enums
 // ============================================================================
@@ -415,6 +433,18 @@ pub struct HostEnvSpec {
     pub governor: String,
     pub gpu: Option<GpuDeviceSpec>,
     pub wasm_host: Option<WasmHostSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numa_nodes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbo_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smt_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_triad_gb_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rapl_available: Option<bool>,
 }
 
 impl HostEnvSpec {
@@ -424,6 +454,7 @@ impl HostEnvSpec {
         require_non_empty(&self.os, "host_env.os")?;
         require_non_empty(&self.arch, "host_env.arch")?;
         require_non_empty(&self.cpu_model, "host_env.cpu_model")?;
+        check_opt_finite(self.stream_triad_gb_s, "host_env.stream_triad_gb_s")?;
         if self.physical_cores == 0 || self.logical_cores == 0 || self.ram_bytes == 0 {
             return Err(SchemaError::Validation {
                 field: "host_env".to_string(),
@@ -472,8 +503,27 @@ pub struct BuildProvenance {
     pub target_cpu: String,
     pub pgo: Option<String>,
     pub allocator: String,
+    #[serde(default)]
     pub linked_deps: Vec<LinkedDepSpec>,
     pub wasm_artifact: Option<WasmArtifactSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_triple: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustflags: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cflags: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxxflags: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_timestamp_utc: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -487,6 +537,10 @@ pub struct BinarySpec {
     pub fairness_tier: FairnessTier,
     pub build: BuildProvenance,
     pub runtime_tuning: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invocation_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 impl BinarySpec {
@@ -497,11 +551,15 @@ impl BinarySpec {
         require_non_empty(&self.version_or_commit, "binary.version_or_commit")?;
         require_non_empty(&self.license, "binary.license")?;
         require_non_empty(&self.build.compiler, "binary.build.compiler")?;
-        if self.unsafe_tier == UnsafeTier::ForbidUnsafe
-            && self.fairness_tier == FairnessTier::MatchedLlvm
-            && self.library_name.starts_with("libimg")
-        {
-            // Allowed: safe build evaluated under matched LLVM compiler parity.
+        require_opt_sha256_hex(
+            self.build.binary_sha256.as_deref(),
+            "binary.build.binary_sha256",
+        )?;
+        for (idx, dep) in self.build.linked_deps.iter().enumerate() {
+            require_opt_sha256_hex(
+                dep.sha256.as_deref(),
+                &format!("binary.build.linked_deps[{idx}].sha256"),
+            )?;
         }
         Ok(())
     }
@@ -631,6 +689,11 @@ impl InputSpec {
         }
         for (idx, a) in self.assets.iter().enumerate() {
             require_non_empty(&a.asset_id, &format!("input.assets[{idx}].asset_id"))?;
+            require_sha256_hex(&a.sha256, &format!("input.assets[{idx}].sha256"))?;
+            require_opt_sha256_hex(
+                a.color.icc_sha256.as_deref(),
+                &format!("input.assets[{idx}].color.icc_sha256"),
+            )?;
             if a.width == 0 || a.height == 0 || a.frames == 0 || a.channels == 0 {
                 return Err(SchemaError::Validation {
                     field: format!("input.assets[{idx}]"),
@@ -768,13 +831,19 @@ impl TestSpec {
                 message: "builtin_dag requires at least one node".to_string(),
             });
         }
-        if self.operation.kind == OperationKind::CompiledKernel
-            && self.operation.compiled_kernel.is_none()
-        {
-            return Err(SchemaError::Validation {
-                field: "test.operation.compiled_kernel".to_string(),
-                message: "compiled_kernel requires compiled_kernel metadata".to_string(),
-            });
+        if self.operation.kind == OperationKind::CompiledKernel {
+            let ck =
+                self.operation
+                    .compiled_kernel
+                    .as_ref()
+                    .ok_or_else(|| SchemaError::Validation {
+                        field: "test.operation.compiled_kernel".to_string(),
+                        message: "compiled_kernel requires compiled_kernel metadata".to_string(),
+                    })?;
+            require_opt_sha256_hex(
+                ck.artifact_sha256.as_deref(),
+                "test.operation.compiled_kernel.artifact_sha256",
+            )?;
         }
         if self.budget.max_live_bytes == 0
             || self.budget.max_total_bytes == 0
@@ -1035,6 +1104,8 @@ pub struct TimingMetrics {
     pub gpu: Option<GpuTimingMetrics>,
     pub wasm: Option<WasmTimingMetrics>,
     pub serving: Option<ServingTimingMetrics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples_ns: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1146,6 +1217,14 @@ pub struct EnergyMetrics {
     pub gpu_uj: Option<u64>,
     pub total_energy_uj: u64,
     pub edp_j_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llc_misses: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_misses: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1168,6 +1247,8 @@ pub struct ResultsSpec {
     pub temp_drift_ok: bool,
     pub pitfall_guards_passed: Vec<String>,
     pub valid_for_ranking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_reason: Option<String>,
     // First-class adversarial & parser-safety fields (§2.3 & §4.3.3)
     pub budget_honored: bool,
     pub leaked_bytes: u64,
@@ -1192,6 +1273,13 @@ impl ResultsSpec {
         require_non_empty(&self.run_id, "results.run_id")?;
         require_non_empty(&self.trial_id, "results.trial_id")?;
         require_non_empty(&self.trial_date_utc, "results.trial_date_utc")?;
+        require_non_empty(&self.started_at_utc, "results.started_at_utc")?;
+        require_non_empty(&self.finished_at_utc, "results.finished_at_utc")?;
+        require_sha256_hex(&self.trial_spec_sha256, "results.trial_spec_sha256")?;
+        require_sha256_hex(&self.binary_spec_sha256, "results.binary_spec_sha256")?;
+        require_sha256_hex(&self.input_spec_sha256, "results.input_spec_sha256")?;
+        require_sha256_hex(&self.test_spec_sha256, "results.test_spec_sha256")?;
+        require_sha256_hex(&self.host_env_sha256, "results.host_env_sha256")?;
 
         check_opt_finite(self.pre_temp_c, "results.pre_temp_c")?;
         check_opt_finite(self.post_temp_c, "results.post_temp_c")?;

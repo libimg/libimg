@@ -5,6 +5,24 @@
         "allocator": {
           "type": "string"
         },
+        "binary_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build_timestamp_utc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cflags": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "codegen_units": {
           "format": "uint32",
           "minimum": 0,
@@ -16,7 +34,32 @@
         "compiler": {
           "type": "string"
         },
+        "cxxflags": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "features": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "git_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_dirty": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "linked_deps": {
+          "default": [],
           "items": {
             "$ref": "#/$defs/LinkedDepSpec"
           },
@@ -34,8 +77,20 @@
             "null"
           ]
         },
+        "rustflags": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "target_cpu": {
           "type": "string"
+        },
+        "target_triple": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "wasm_artifact": {
           "anyOf": [
@@ -53,8 +108,7 @@
         "opt_level",
         "lto",
         "target_cpu",
-        "allocator",
-        "linked_deps"
+        "allocator"
       ],
       "type": "object"
     },
@@ -167,8 +221,20 @@
     "build": {
       "$ref": "#/$defs/BuildProvenance"
     },
+    "env_overrides": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
     "fairness_tier": {
       "$ref": "#/$defs/FairnessTier"
+    },
+    "invocation_args": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "library_name": {
       "type": "string"

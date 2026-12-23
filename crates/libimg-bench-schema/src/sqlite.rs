@@ -10,13 +10,26 @@ mod native {
     use std::collections::BTreeMap;
     use std::path::Path;
 
+    fn to_sql_i64(val: u64, field: &str) -> Result<i64> {
+        i64::try_from(val).map_err(|_| SchemaError::Validation {
+            field: field.to_string(),
+            message: format!("value {val} exceeds SQLite signed 64-bit integer max"),
+        })
+    }
+
+    fn to_sql_opt_i64(val: Option<u64>, field: &str) -> Result<Option<i64>> {
+        val.map(|v| to_sql_i64(v, field)).transpose()
+    }
+
     #[derive(Debug, Clone, PartialEq)]
     pub struct CorpusGeomeanRate {
         pub library_name: String,
         pub unsafe_tier: String,
         pub fairness_tier: String,
+        pub corpus_slice: String,
         pub format_family: String,
         pub size_class: String,
+        pub transport_profile: String,
         pub tier: String,
         pub threads: u32,
         pub n_trials: usize,
@@ -146,9 +159,9 @@ mod native {
                     trial.host_env.os,
                     trial.host_env.arch,
                     trial.host_env.cpu_model,
-                    trial.host_env.physical_cores as i64,
-                    trial.host_env.logical_cores as i64,
-                    trial.host_env.ram_bytes as i64,
+                    i64::from(trial.host_env.physical_cores),
+                    i64::from(trial.host_env.logical_cores),
+                    to_sql_i64(trial.host_env.ram_bytes, "host_env.ram_bytes")?,
                     gpu_vendor,
                     gpu_adapter,
                     gpu_backend,
@@ -178,9 +191,18 @@ mod native {
                     trial.binary.build.opt_level,
                     trial.binary.build.target_cpu,
                     trial.binary.build.allocator,
-                    wasm_art.map(|w| w.raw_bytes as i64),
-                    wasm_art.map(|w| w.gzip_bytes as i64),
-                    wasm_art.map(|w| w.brotli_bytes as i64),
+                    to_sql_opt_i64(
+                        wasm_art.map(|w| w.raw_bytes),
+                        "binary.build.wasm_artifact.raw_bytes",
+                    )?,
+                    to_sql_opt_i64(
+                        wasm_art.map(|w| w.gzip_bytes),
+                        "binary.build.wasm_artifact.gzip_bytes",
+                    )?,
+                    to_sql_opt_i64(
+                        wasm_art.map(|w| w.brotli_bytes),
+                        "binary.build.wasm_artifact.brotli_bytes",
+                    )?,
                     wasm_art.map(|w| w.features_profile.as_str()),
                     binary_json,
                 ],
@@ -207,12 +229,12 @@ mod native {
                 primary.format_family,
                 primary.format_variant,
                 primary.bitstream_tier.as_str(),
-                primary.width as i64,
-                primary.height as i64,
-                primary.frames as i64,
-                primary.channels as i64,
+                i64::from(primary.width),
+                i64::from(primary.height),
+                i64::from(primary.frames),
+                i64::from(primary.channels),
                 primary.sample_type,
-                primary.byte_len as i64,
+                to_sql_i64(primary.byte_len, "input.assets[0].byte_len")?,
                 trial.input.transport.profile.as_str(),
                 mask_topo,
                 mask_alpha,
@@ -257,9 +279,9 @@ mod native {
                     trial.input_spec_sha256,
                     trial.test_spec_sha256,
                     trial.host_env_sha256,
-                    trial.execution.threads as i64,
-                    trial.execution.worker_pool_m as i64,
-                    trial.execution.inner_threads_n as i64,
+                    i64::from(trial.execution.threads),
+                    i64::from(trial.execution.worker_pool_m),
+                    i64::from(trial.execution.inner_threads_n),
                     trial_json,
                 ],
             )?;
@@ -283,16 +305,55 @@ mod native {
                     key: res.run_id.clone(),
                 });
             }
-            let trial_exists: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM trials WHERE trial_spec_sha256 = ?1",
-                params![res.trial_spec_sha256],
-                |r| r.get(0),
-            )?;
-            if trial_exists == 0 {
-                return Err(SchemaError::MissingForeignKey {
+            let stored_trial: Option<(String, String, String, String, String)> = match conn
+                .query_row(
+                    "SELECT trial_id, binary_spec_sha256, input_spec_sha256, test_spec_sha256, host_env_sha256
+                     FROM trials WHERE trial_spec_sha256 = ?1",
+                    params![res.trial_spec_sha256],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                ) {
+                Ok(row) => Some(row),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let (stored_id, stored_bin, stored_inp, stored_tst, stored_hst) = stored_trial
+                .ok_or_else(|| SchemaError::MissingForeignKey {
                     table: "trials".to_string(),
                     key: res.trial_spec_sha256.clone(),
+                })?;
+
+            if stored_id != res.trial_id {
+                return Err(SchemaError::DigestMismatch {
+                    field: "results.trial_id".to_string(),
+                    expected: stored_id,
+                    found: res.trial_id.clone(),
                 });
+            }
+            for (field, expected, found) in [
+                (
+                    "results.binary_spec_sha256",
+                    stored_bin,
+                    &res.binary_spec_sha256,
+                ),
+                (
+                    "results.input_spec_sha256",
+                    stored_inp,
+                    &res.input_spec_sha256,
+                ),
+                (
+                    "results.test_spec_sha256",
+                    stored_tst,
+                    &res.test_spec_sha256,
+                ),
+                ("results.host_env_sha256", stored_hst, &res.host_env_sha256),
+            ] {
+                if &expected != found {
+                    return Err(SchemaError::DigestMismatch {
+                        field: field.to_string(),
+                        expected,
+                        found: found.clone(),
+                    });
+                }
             }
 
             let raw_json = to_canonical_json(res)?;
@@ -349,35 +410,47 @@ mod native {
                     i64::from(res.valid_for_ranking),
                     i64::from(res.fidelity.passed),
                     i64::from(res.budget_honored),
-                    res.leaked_bytes as i64,
+                    to_sql_i64(res.leaked_bytes, "results.leaked_bytes")?,
                     i64::from(res.crash_or_ub),
-                    res.abort_latency_ns.map(|v| v as i64),
-                    res.abort_peak_bytes.map(|v| v as i64),
+                    to_sql_opt_i64(res.abort_latency_ns, "results.abort_latency_ns")?,
+                    to_sql_opt_i64(res.abort_peak_bytes, "results.abort_peak_bytes")?,
                     res.sanitizer_mode.as_str(),
-                    res.timing.median_ns as i64,
-                    res.timing.mad_ns as i64,
-                    res.timing.iqr_ns as i64,
-                    res.timing.ci95_low_ns as i64,
-                    res.timing.ci95_high_ns as i64,
-                    res.timing.p95_ns as i64,
-                    res.timing.p99_ns as i64,
-                    res.timing.cpu_time_ns as i64,
+                    to_sql_i64(res.timing.median_ns, "results.timing.median_ns")?,
+                    to_sql_i64(res.timing.mad_ns, "results.timing.mad_ns")?,
+                    to_sql_i64(res.timing.iqr_ns, "results.timing.iqr_ns")?,
+                    to_sql_i64(res.timing.ci95_low_ns, "results.timing.ci95_low_ns")?,
+                    to_sql_i64(res.timing.ci95_high_ns, "results.timing.ci95_high_ns")?,
+                    to_sql_i64(res.timing.p95_ns, "results.timing.p95_ns")?,
+                    to_sql_i64(res.timing.p99_ns, "results.timing.p99_ns")?,
+                    to_sql_i64(res.timing.cpu_time_ns, "results.timing.cpu_time_ns")?,
                     res.throughput.src_mp_s,
                     res.throughput.dst_mp_s,
-                    res.memory.vm_hwm_bytes as i64,
-                    res.memory.peak_live_bytes as i64,
+                    to_sql_i64(res.memory.vm_hwm_bytes, "results.memory.vm_hwm_bytes")?,
+                    to_sql_i64(res.memory.peak_live_bytes, "results.memory.peak_live_bytes")?,
                     res.memory.wsa,
-                    res.memory.temp_disk_bytes as i64,
-                    res.transport.bytes_read as i64,
+                    to_sql_i64(res.memory.temp_disk_bytes, "results.memory.temp_disk_bytes")?,
+                    to_sql_i64(res.transport.bytes_read, "results.transport.bytes_read")?,
                     res.transport.read_amplification,
-                    energy.map(|e| e.total_energy_uj as i64),
+                    to_sql_opt_i64(
+                        energy.map(|e| e.total_energy_uj),
+                        "results.energy.total_energy_uj",
+                    )?,
                     energy.map(|e| e.edp_j_s),
                     res.fidelity.ssimulacra2,
                     res.fidelity.butteraugli,
                     res.fidelity.de00_p95,
-                    gpu.map(|g| g.t_cold_init_ns as i64),
-                    gpu.map(|g| g.t_kernel_pipelined_ns as i64),
-                    gpu.map(|g| g.t_e2e_host_pinned_ns as i64),
+                    to_sql_opt_i64(
+                        gpu.map(|g| g.t_cold_init_ns),
+                        "results.timing.gpu.t_cold_init_ns",
+                    )?,
+                    to_sql_opt_i64(
+                        gpu.map(|g| g.t_kernel_pipelined_ns),
+                        "results.timing.gpu.t_kernel_pipelined_ns",
+                    )?,
+                    to_sql_opt_i64(
+                        gpu.map(|g| g.t_e2e_host_pinned_ns),
+                        "results.timing.gpu.t_e2e_host_pinned_ns",
+                    )?,
                     wasm.map(|w| w.fetch_compile_ms),
                     wasm.map(|w| w.instantiate_ms),
                     raw_json,
@@ -461,11 +534,11 @@ mod native {
             Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
         }
 
-        /// Compute exact geometric-mean throughput grouped across `(library_name, unsafe_tier, fairness_tier, format_family, size_class, tier, threads)`
-        /// for all `valid_for_ranking = 1` rows with `src_mp_s > 0`.
+        /// Compute exact geometric-mean throughput grouped across `(library_name, unsafe_tier, fairness_tier, corpus_slice, format_family, size_class, transport_profile, tier, threads)`
+        /// over the latest valid ranking row per `trial_spec_sha256` with `src_mp_s > 0`.
         pub fn corpus_geomean_rates(&self) -> Result<Vec<CorpusGeomeanRate>> {
             let mut stmt = self.conn.prepare(
-            "SELECT library_name, unsafe_tier, fairness_tier, format_family, size_class, tier, threads, src_mp_s
+            "SELECT library_name, unsafe_tier, fairness_tier, corpus_slice, format_family, size_class, transport_profile, tier, threads, src_mp_s
              FROM v_leaderboard
              WHERE src_mp_s > 0.0",
         )?;
@@ -477,17 +550,29 @@ mod native {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, u32>(6)?,
-                    row.get::<_, f64>(7)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, u32>(8)?,
+                    row.get::<_, f64>(9)?,
                 ))
             })?;
 
-            type Key = (String, String, String, String, String, String, u32);
+            type Key = (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                u32,
+            );
             let mut groups: BTreeMap<Key, (f64, usize)> = BTreeMap::new();
             for item in rows {
-                let (lib, ut, ft, ff, sc, tier, thr, mp) = item?;
+                let (lib, ut, ft, cs, ff, sc, tp, tier, thr, mp) = item?;
                 let entry = groups
-                    .entry((lib, ut, ft, ff, sc, tier, thr))
+                    .entry((lib, ut, ft, cs, ff, sc, tp, tier, thr))
                     .or_insert((0.0, 0));
                 entry.0 += mp.ln();
                 entry.1 += 1;
@@ -501,8 +586,10 @@ mod native {
                             library_name,
                             unsafe_tier,
                             fairness_tier,
+                            corpus_slice,
                             format_family,
                             size_class,
+                            transport_profile,
                             tier,
                             threads,
                         ),
@@ -512,8 +599,10 @@ mod native {
                             library_name,
                             unsafe_tier,
                             fairness_tier,
+                            corpus_slice,
                             format_family,
                             size_class,
+                            transport_profile,
                             tier,
                             threads,
                             n_trials,
