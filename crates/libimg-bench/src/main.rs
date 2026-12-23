@@ -4,7 +4,7 @@ use libimg_bench::doctor::{CalibrationMode, DEFAULT_BUNDLE_PREFIX, DoctorOptions
 use libimg_bench::ingest::ingest_paths;
 use libimg_bench::procure::{SliceFilter, procure_baselines, procure_corpus, sync_corpus};
 use libimg_bench::report::{
-    ReportFormat, ReportOptions, ReportView, generate_report, render_report,
+    ReportFormat, ReportOptions, ReportView, generate_report, render_report_views,
 };
 use libimg_bench::runner::{RunOptions, execute_run};
 use libimg_bench::worker::{exec_isolated_memory_trial_stdio, run_worker_stdio};
@@ -364,11 +364,18 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         BenchCommand::Report(args) => {
+            let views = ReportView::parse_list(&args.view)?;
+            let format = ReportFormat::parse(&args.format)?;
+            let primary_view = if views.len() == 1 {
+                views[0]
+            } else {
+                ReportView::All
+            };
             let opts = ReportOptions {
                 db_path: args.inputs.is_empty().then_some(args.db),
                 jsonl_inputs: args.inputs,
-                view: ReportView::parse(&args.view)?,
-                format: ReportFormat::parse(&args.format)?,
+                view: primary_view,
+                format,
                 tier: args.tier,
                 comparison_mode: args.comparison_mode,
                 host_id: args.host_id,
@@ -378,7 +385,7 @@ fn run() -> Result<ExitCode> {
                 strict_single_stratum: args.strict_single_stratum,
             };
             let output = generate_report(&opts)?;
-            let rendered = render_report(&output, &opts)?;
+            let rendered = render_report_views(&output, &views, format)?;
             emit_output(&rendered, args.out.as_deref())?;
             if output.any_gate_failed {
                 Ok(ExitCode::from(2))

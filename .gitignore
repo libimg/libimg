@@ -4,6 +4,8 @@
 *.swo
 .DS_Store
 data/corpus/
+data/corpus_cache/
+data/worker_tmp/
 data/*.sqlite-wal
 data/*.sqlite-shm
 data/*.sqlite-journal

@@ -328,7 +328,8 @@ impl LoopbackRangeServer {
                     .expect("valid header");
                     let resp = Response::empty(StatusCode(200))
                         .with_header(accept_ranges)
-                        .with_header(len_hdr);
+                        .with_header(len_hdr)
+                        .with_chunked_threshold(usize::MAX);
                     let _ = req.respond(resp);
                     continue;
                 }
@@ -370,7 +371,8 @@ impl LoopbackRangeServer {
                         let resp = Response::from_data(slice.to_vec())
                             .with_status_code(StatusCode(206))
                             .with_header(accept_ranges)
-                            .with_header(cr);
+                            .with_header(cr)
+                            .with_chunked_threshold(usize::MAX);
                         let _ = req.respond(resp);
                     } else {
                         let cr = Header::from_bytes(
@@ -392,7 +394,8 @@ impl LoopbackRangeServer {
                     }
                     let resp = Response::from_data(data_ref.as_ref().clone())
                         .with_status_code(StatusCode(200))
-                        .with_header(accept_ranges);
+                        .with_header(accept_ranges)
+                        .with_chunked_threshold(usize::MAX);
                     let _ = req.respond(resp);
                 }
             }
@@ -616,6 +619,16 @@ mod tests {
         assert_eq!(metrics.backward_seeks, 1);
         assert_eq!(metrics.redundant_bytes, 64);
         assert!(metrics.read_amplification.unwrap() > 1.0);
+    }
+
+    #[test]
+    fn loopback_range_http_large_head_preserves_content_length() {
+        let payload = vec![0xA5u8; 100_000];
+        let srv = LoopbackRangeServer::start(payload.clone(), 0.0).unwrap();
+        let client = RangeHttpClient::new(srv.base_url());
+        assert_eq!(client.head_len().unwrap(), 100_000);
+        let full = client.get_range(0, 99_999).unwrap();
+        assert_eq!(full.len(), 100_000);
     }
 
     #[test]

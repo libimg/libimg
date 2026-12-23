@@ -1,0 +1,42 @@
+schema_version = "libimg.bench.suite.v1"
+suite_id = "ci_fast_baseline_bombs_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "adversarial"
+assets = [
+  "bomb_b1_png_deflate",
+  "bomb_b2_extreme_aspect_overflow",
+  "bomb_b3_jpeg_scan_bomb",
+  "bomb_b4_cyclic_ifd_chain",
+  "bomb_b5_metadata_chunk_bomb",
+  "bomb_b6_animated_frame_bomb",
+  "bomb_b7_isobmff_grid_box_loop",
+  "bomb_b8_jxl_modular_amp",
+  "bomb_b9_exr_corrupt_chunk",
+  "bomb_b10_truncated_or_opcode_overflow",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t3.adversarial_b1_b10_safety_gate"
+tier = "e2e_serving"
+comparison_mode = "task_equivalent"
+math_contract = { working_precision = "u8", transfer_space = "srgb", alpha_mode = "none", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "pmu_energy", "oracle"], warmup_iters = 1, timed_runs = 5, min_sample_ms = 10, max_sample_ms = 500, interleave_with_baseline = true }
+oracle = { class = "Class1", reference_id = "libimg-bench-ref", metrics = ["exact_bit_mismatches"] }
+safety_budget = { max_live_bytes = 134217728, max_total_bytes = 536870912, max_wall_ms = 1000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-bench-ref", "image-rs-0.25", "zune-jpeg-0.5", "ffmpeg-system", "magick-system"]
+inner_threads_n = [1]
+backends = ["cpu"]
+require_matching_fairness_tier = false

@@ -669,3 +669,25 @@ fn checked_in_json_schemas_match_code_exactly() {
         );
     }
 }
+
+#[test]
+fn host_env_float_roundtrip_preserves_canonical_sha256() {
+    let mut host = sample_host_env(false);
+    for bits in [
+        4.170422481041094_f64,
+        13.478995629445539_f64,
+        48.43307159353349_f64,
+        1.0_f64 / 3.0_f64,
+        f64::from_bits(0x402a_f5a7_b3c1_9e47),
+    ] {
+        host.stream_triad_gb_s = Some(bits);
+        let before = host.canonical_sha256().unwrap();
+        let bytes = serde_json::to_vec(&host).unwrap();
+        let decoded: HostEnvSpec = serde_json::from_slice(&bytes).unwrap();
+        let after = decoded.canonical_sha256().unwrap();
+        assert_eq!(
+            before, after,
+            "float {bits:?} drifted across JSON roundtrip"
+        );
+    }
+}

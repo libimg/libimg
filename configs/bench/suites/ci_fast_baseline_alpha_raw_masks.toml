@@ -1,0 +1,40 @@
+schema_version = "libimg.bench.suite.v1"
+suite_id = "ci_fast_baseline_alpha_raw_masks_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "ci_fast"
+assets = [
+  "syn_s1_uialpha_png",
+  "syn_s1_raw_bayer",
+  "mask_t1_a0001_bin",
+  "mask_t1_a001_u8",
+  "mask_t2_k128_a010_u8",
+  "mask_t3_ribbon_a001_bin",
+  "mask_t4_checker_a050_bin",
+  "mask_t5_feather_a100_u8",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t1.ci_fast_baseline_alpha_raw_masks"
+tier = "micro_kernel"
+comparison_mode = "kernel_equivalent"
+math_contract = { working_precision = "u8", transfer_space = "linear", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "pmu_energy", "oracle"], warmup_iters = 2, timed_runs = 15, min_sample_ms = 50, interleave_with_baseline = true }
+oracle = { class = "Class1", reference_id = "libimg-bench-ref", metrics = ["exact_bit_mismatches"] }
+safety_budget = { max_live_bytes = 268435456, max_total_bytes = 536870912, max_wall_ms = 5000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-bench-ref", "image-rs-0.25"]
+inner_threads_n = [1]
+backends = ["cpu"]
+require_matching_fairness_tier = false

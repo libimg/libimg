@@ -31,6 +31,20 @@ impl ReportView {
             other => bail!("unsupported report view '{other}'"),
         }
     }
+
+    pub fn parse_list(s: &str) -> Result<Vec<Self>> {
+        let mut views = Vec::new();
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                views.push(Self::parse(trimmed)?);
+            }
+        }
+        if views.is_empty() {
+            views.push(Self::Leaderboard);
+        }
+        Ok(views)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1627,16 +1641,41 @@ fn geometric_mean(values: &[f64]) -> f64 {
 }
 
 pub fn render_report(out: &ReportOutput, opts: &ReportOptions) -> Result<String> {
-    match opts.format {
+    render_report_views(out, &[opts.view], opts.format)
+}
+
+pub fn render_report_views(
+    out: &ReportOutput,
+    views: &[ReportView],
+    format: ReportFormat,
+) -> Result<String> {
+    let active: Vec<ReportView> = if views.is_empty() {
+        vec![ReportView::Leaderboard]
+    } else {
+        views.to_vec()
+    };
+    match format {
         ReportFormat::Json => Ok(serde_json::to_string_pretty(out)?),
-        ReportFormat::Md => Ok(render_markdown(out, opts)),
-        ReportFormat::Csv => Ok(render_csv(out, opts)),
+        ReportFormat::Md => Ok(render_markdown(out, &active)),
+        ReportFormat::Csv => {
+            if active.len() > 1 {
+                bail!(
+                    "CSV format supports a single --view at a time (use md or json for multiple views)"
+                );
+            }
+            let opts = ReportOptions {
+                view: active[0],
+                format,
+                ..Default::default()
+            };
+            Ok(render_csv(out, &opts))
+        }
     }
 }
 
-fn render_markdown(out: &ReportOutput, opts: &ReportOptions) -> String {
+fn render_markdown(out: &ReportOutput, views: &[ReportView]) -> String {
     let mut s = String::new();
-    let show = |v: ReportView| opts.view == ReportView::All || opts.view == v;
+    let show = |v: ReportView| views.contains(&ReportView::All) || views.contains(&v);
 
     if show(ReportView::Leaderboard) {
         let _ = writeln!(
@@ -2092,5 +2131,40 @@ fn csv_esc(val: &str) -> String {
         format!("\"{}\"", val.replace('"', "\"\""))
     } else {
         val.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_list_and_render_selected_markdown_views() {
+        let views = ReportView::parse_list("leaderboard,corpus_rates,safety").unwrap();
+        assert_eq!(
+            views,
+            vec![
+                ReportView::Leaderboard,
+                ReportView::CorpusRates,
+                ReportView::Safety
+            ]
+        );
+        let out = ReportOutput {
+            strata_count: 0,
+            leaderboard: Vec::new(),
+            stratum_rates: Vec::new(),
+            sql_corpus_rates: Vec::new(),
+            pareto: Vec::new(),
+            regression: Vec::new(),
+            wasm: Vec::new(),
+            safety: Vec::new(),
+            hypotheses: Vec::new(),
+            any_gate_failed: false,
+        };
+        let md = render_report_views(&out, &views, ReportFormat::Md).unwrap();
+        assert!(md.contains("## Leaderboard"));
+        assert!(md.contains("## Corpus Rates"));
+        assert!(md.contains("## Adversarial & Budget Safety"));
+        assert!(!md.contains("## Pareto Frontier"));
     }
 }
