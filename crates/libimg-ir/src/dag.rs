@@ -230,10 +230,16 @@ impl TileByteMap {
 }
 
 /// Validated, fusible pipeline graph (`libimg.dag@v1`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DagGraph {
     pub version: String,
     pub nodes: Vec<DagNode>,
+}
+
+impl Default for DagGraph {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DagGraph {
@@ -255,9 +261,9 @@ impl DagGraph {
     /// Validate graph structure, depth limits, and compile adjacent `OpChain` nodes.
     pub fn compile(&self, budget: &ResourceBudget) -> ImgResult<CompiledDag> {
         budget.validate()?;
-        if !self.version.is_empty() && self.version != Self::SCHEMA_VERSION {
+        if self.version != Self::SCHEMA_VERSION {
             return Err(ImgError::unsupported(
-                format!("unsupported DAG schema version: {}", self.version),
+                format!("unsupported DAG schema version: {:?}", self.version),
                 None,
             ));
         }
@@ -398,24 +404,28 @@ impl CompiledDag {
         masks_rev.reverse();
 
         let m0 = &masks_rev[0];
-        let (cols, rows) = m0.grid_dims();
-        let total_source_tiles = (cols as usize) * (rows as usize);
+        let (w, h) = m0.dims();
+        let (mask_cols, mask_rows) = m0.grid_dims();
+        let (codec_cols, codec_rows, codec_tw, codec_th) =
+            resolve_codec_grid(w, h, mask_cols, mask_rows, capabilities)?;
+        let total_source_tiles = (codec_cols as usize) * (codec_rows as usize);
 
         if let Some(tmap) = tile_bytes
-            && tmap.grid != (cols, rows)
+            && tmap.grid != (codec_cols, codec_rows)
         {
             return Err(ImgError::malformed(
                 format!(
-                    "TileByteMap grid {:?} does not match mask grid {:?}",
+                    "TileByteMap grid {:?} does not match codec grid {:?}",
                     tmap.grid,
-                    (cols, rows)
+                    (codec_cols, codec_rows)
                 ),
                 None,
             ));
         }
 
         // Intersect M_0 with DecodeCapabilities to derive exact required source tiles.
-        let required_source_tiles = collect_required_tiles(m0, capabilities);
+        let required_source_tiles =
+            collect_required_tiles(m0, capabilities, codec_cols, codec_rows, codec_tw, codec_th);
         let skipped_source_tiles = total_source_tiles.saturating_sub(required_source_tiles.len());
 
         let mut required_byte_ranges = Vec::new();
@@ -427,14 +437,6 @@ impl CompiledDag {
                     required_byte_ranges.push(range);
                 }
             }
-        }
-
-        if (required_byte_ranges.len() as u64) > budget.max_range_requests {
-            return Err(ImgError::budget_exceeded(
-                BudgetKind::RangeRequests,
-                budget.max_range_requests,
-                required_byte_ranges.len() as u64,
-            ));
         }
 
         let total_req_bytes: u64 = required_byte_ranges
@@ -455,6 +457,26 @@ impl CompiledDag {
             coalescer.plan(&required_byte_ranges, source_len)?
         };
 
+        if (coalesced_spans.len() as u64) > budget.max_range_requests {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::RangeRequests,
+                budget.max_range_requests,
+                coalesced_spans.len() as u64,
+            ));
+        }
+
+        let total_coalesced_bytes: u64 = coalesced_spans
+            .iter()
+            .try_fold(0u64, |acc, s| acc.checked_add(s.len))
+            .ok_or_else(|| ImgError::overflow("dag_coalesced_bytes", None, None))?;
+        if total_coalesced_bytes > budget.max_bytes_read {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::BytesRead,
+                budget.max_bytes_read,
+                total_coalesced_bytes,
+            ));
+        }
+
         Ok(DagPlan {
             stage_masks: masks_rev,
             required_source_tiles,
@@ -466,31 +488,124 @@ impl CompiledDag {
     }
 }
 
-fn collect_required_tiles(m0: &Mask, caps: &DecodeCapabilities) -> Vec<(u32, u32)> {
+fn resolve_codec_grid(
+    w: u32,
+    h: u32,
+    mask_cols: u32,
+    mask_rows: u32,
+    caps: &DecodeCapabilities,
+) -> ImgResult<(u32, u32, u32, u32)> {
+    if let Some((tw, th)) = caps.tile_shape
+        && (tw == 0 || th == 0)
+    {
+        return Err(ImgError::malformed(
+            "DecodeCapabilities tile_shape dimensions must be non-zero",
+            None,
+        ));
+    }
+    if let Some((cg_cols, cg_rows)) = caps.tile_grid
+        && (cg_cols == 0 || cg_rows == 0)
+    {
+        return Err(ImgError::malformed(
+            "DecodeCapabilities tile_grid dimensions must be non-zero",
+            None,
+        ));
+    }
+    match (caps.tile_grid, caps.tile_shape) {
+        (Some((cg_cols, cg_rows)), Some((tw, th))) => Ok((cg_cols, cg_rows, tw, th)),
+        (Some((cg_cols, cg_rows)), None) => {
+            let tw = w.div_ceil(cg_cols).max(1);
+            let th = h.div_ceil(cg_rows).max(1);
+            Ok((cg_cols, cg_rows, tw, th))
+        }
+        (None, Some((tw, th))) => Ok((w.div_ceil(tw).max(1), h.div_ceil(th).max(1), tw, th)),
+        (None, None) => Ok((mask_cols, mask_rows, MASK_TILE_EDGE, MASK_TILE_EDGE)),
+    }
+}
+
+fn project_active_codec_tiles(
+    m0: &Mask,
+    codec_cols: u32,
+    codec_rows: u32,
+    codec_tw: u32,
+    codec_th: u32,
+) -> Vec<bool> {
+    let mut visited = vec![false; (codec_cols as usize) * (codec_rows as usize)];
+    let (mask_cols, _) = m0.grid_dims();
+    let _ = mask_cols;
+    for (tx, ty, tag) in m0.active_tiles() {
+        let (vw, vh) = m0.tile_valid_dims(tx, ty);
+        let x0 = tx * MASK_TILE_EDGE;
+        let y0 = ty * MASK_TILE_EDGE;
+        let ctx_a = (x0 / codec_tw).min(codec_cols - 1);
+        let ctx_b = ((x0 + vw - 1) / codec_tw).min(codec_cols - 1);
+        let cty_a = (y0 / codec_th).min(codec_rows - 1);
+        let cty_b = ((y0 + vh - 1) / codec_th).min(codec_rows - 1);
+
+        if tag.is_full() || (ctx_a == ctx_b && cty_a == cty_b) {
+            for cty in cty_a..=cty_b {
+                for ctx in ctx_a..=ctx_b {
+                    visited[(cty as usize) * (codec_cols as usize) + (ctx as usize)] = true;
+                }
+            }
+            continue;
+        }
+
+        for ly in 0..vh {
+            let gy = y0 + ly;
+            let cty = (gy / codec_th).min(codec_rows - 1);
+            for lx in 0..vw {
+                let gx = x0 + lx;
+                if m0.pixel_alpha_u16(gx, gy) > 0 {
+                    let ctx = (gx / codec_tw).min(codec_cols - 1);
+                    visited[(cty as usize) * (codec_cols as usize) + (ctx as usize)] = true;
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn collect_required_tiles(
+    m0: &Mask,
+    caps: &DecodeCapabilities,
+    codec_cols: u32,
+    codec_rows: u32,
+    codec_tw: u32,
+    codec_th: u32,
+) -> Vec<(u32, u32)> {
     if m0.is_empty() {
         return Vec::new();
     }
-    let (cols, rows) = m0.grid_dims();
     match caps.seek_tier {
         SeekTier::TierATile2D | SeekTier::TierAMinusGroup2D => {
-            if caps.tile_grid.is_some() {
-                m0.active_tiles()
-                    .into_iter()
-                    .map(|(tx, ty, _)| (tx, ty))
-                    .collect()
+            if caps.tile_grid.is_some() || caps.tile_shape.is_some() {
+                let visited =
+                    project_active_codec_tiles(m0, codec_cols, codec_rows, codec_tw, codec_th);
+                let mut out = Vec::new();
+                for cty in 0..codec_rows {
+                    for ctx in 0..codec_cols {
+                        if visited[(cty as usize) * (codec_cols as usize) + (ctx as usize)] {
+                            out.push((ctx, cty));
+                        }
+                    }
+                }
+                out
             } else {
                 // Single-tile bitstream: all tiles in image must be decoded if any pixel is active.
-                all_tiles(cols, rows)
+                all_tiles(codec_cols, codec_rows)
             }
         }
         SeekTier::TierBStrip1D | SeekTier::TierBMinusRestartScan => {
-            // Strip/restart-scan: full tile rows containing any active tile.
+            let visited =
+                project_active_codec_tiles(m0, codec_cols, codec_rows, codec_tw, codec_th);
             let mut out = Vec::new();
-            for ty in 0..rows {
-                let row_active = (0..cols).any(|tx| m0.tile_tag(tx, ty).is_active());
+            for cty in 0..codec_rows {
+                let row_active = (0..codec_cols)
+                    .any(|ctx| visited[(cty as usize) * (codec_cols as usize) + (ctx as usize)]);
                 if row_active {
-                    for tx in 0..cols {
-                        out.push((tx, ty));
+                    for ctx in 0..codec_cols {
+                        out.push((ctx, cty));
                     }
                 }
             }
@@ -498,19 +613,19 @@ fn collect_required_tiles(m0: &Mask, caps: &DecodeCapabilities) -> Vec<(u32, u32
         }
         SeekTier::TierCSequential => {
             if caps.early_abort_scanline {
-                let max_ty = (m0.active_bbox().bottom_saturating() - 1) / MASK_TILE_EDGE;
+                let max_cty = (m0.active_bbox().bottom_saturating() - 1) / codec_th;
                 let mut out = Vec::new();
-                for ty in 0..=max_ty.min(rows.saturating_sub(1)) {
-                    for tx in 0..cols {
-                        out.push((tx, ty));
+                for cty in 0..=max_cty.min(codec_rows.saturating_sub(1)) {
+                    for ctx in 0..codec_cols {
+                        out.push((ctx, cty));
                     }
                 }
                 out
             } else {
-                all_tiles(cols, rows)
+                all_tiles(codec_cols, codec_rows)
             }
         }
-        SeekTier::TierCMinusMultiPass => all_tiles(cols, rows),
+        SeekTier::TierCMinusMultiPass => all_tiles(codec_cols, codec_rows),
     }
 }
 

@@ -70,25 +70,26 @@ impl SignedDistanceField {
     }
 }
 
-/// Exact 1D squared Euclidean Distance Transform (Felzenszwalb & Huttenlocher 2012).
-fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+/// Exact 1D squared Euclidean Distance Transform (Felzenszwalb & Huttenlocher 2012) in `f64`
+/// so `q^2` remains exact for image dimensions > 4096 px.
+fn edt_1d(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     let n = f.len();
     if n == 0 {
         return;
     }
     let mut k = 0usize;
     v[0] = 0;
-    z[0] = f32::NEG_INFINITY;
-    z[1] = f32::INFINITY;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
 
     for q in 1..n {
         let fq = f[q];
-        let q2 = (q as f32) * (q as f32);
+        let q2 = (q as f64) * (q as f64);
         let mut s;
         loop {
             let vk = v[k];
-            let vk2 = (vk as f32) * (vk as f32);
-            s = ((fq + q2) - (f[vk] + vk2)) / (2.0 * ((q - vk) as f32));
+            let vk2 = (vk as f64) * (vk as f64);
+            s = ((fq + q2) - (f[vk] + vk2)) / (2.0 * ((q - vk) as f64));
             if s <= z[k] {
                 if k == 0 {
                     break;
@@ -101,27 +102,27 @@ fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
         k += 1;
         v[k] = q;
         z[k] = s;
-        z[k + 1] = f32::INFINITY;
+        z[k + 1] = f64::INFINITY;
     }
 
     let mut k = 0usize;
     for (q, dst) in out.iter_mut().enumerate() {
-        let qf = q as f32;
+        let qf = q as f64;
         while z[k + 1] < qf {
             k += 1;
         }
-        let dx = (q as f32) - (v[k] as f32);
+        let dx = qf - (v[k] as f64);
         *dst = dx * dx + f[v[k]];
     }
 }
 
-fn edt_2d_sq(grid: &[f32], width: usize, height: usize) -> Vec<f32> {
+fn edt_2d_sq(grid: &[f64], width: usize, height: usize) -> Vec<f64> {
     let max_dim = width.max(height).max(1);
     let mut v = vec![0usize; max_dim];
-    let mut z = vec![0.0f32; max_dim + 1];
-    let mut col_in = vec![0.0f32; height];
-    let mut col_out = vec![0.0f32; height];
-    let mut tmp = vec![0.0f32; width * height];
+    let mut z = vec![0.0f64; max_dim + 1];
+    let mut col_in = vec![0.0f64; height];
+    let mut col_out = vec![0.0f64; height];
+    let mut tmp = vec![0.0f64; width * height];
 
     // Vertical pass
     for x in 0..width {
@@ -135,7 +136,7 @@ fn edt_2d_sq(grid: &[f32], width: usize, height: usize) -> Vec<f32> {
     }
 
     // Horizontal pass
-    let mut out = vec![0.0f32; width * height];
+    let mut out = vec![0.0f64; width * height];
     for y in 0..height {
         let row_off = y * width;
         edt_1d(
@@ -186,8 +187,8 @@ pub fn signed_distance(
         .checked_mul(rh as u64)
         .ok_or_else(|| ImgError::overflow("sdt_roi_pixels", Some(rw as u64), Some(rh as u64)))?;
     let bytes = pixels
-        .checked_mul(16)
-        .ok_or_else(|| ImgError::overflow("sdt_roi_bytes", Some(pixels), Some(16)))?;
+        .checked_mul(32)
+        .ok_or_else(|| ImgError::overflow("sdt_roi_bytes", Some(pixels), Some(32)))?;
     if bytes > budget.max_live_bytes {
         return Err(ImgError::budget_exceeded(
             BudgetKind::LiveBytes,
@@ -196,7 +197,7 @@ pub fn signed_distance(
         ));
     }
 
-    const INF: f32 = 1e20;
+    const INF: f64 = 1e20;
     let mut seed_out = vec![INF; rw * rh];
     let mut seed_in = vec![INF; rw * rh];
     for ry in 0..rh {
@@ -215,14 +216,15 @@ pub fn signed_distance(
 
     let d2_out = edt_2d_sq(&seed_out, rw, rh);
     let d2_in = edt_2d_sq(&seed_in, rw, rh);
+    let max_d64 = f64::from(max_dist);
     let mut distances = Vec::with_capacity(rw * rh);
     for i in 0..(rw * rh) {
         let sd = if seed_out[i] == 0.0 {
-            -(d2_in[i].sqrt().min(max_dist))
+            -(d2_in[i].sqrt().min(max_d64))
         } else {
-            d2_out[i].sqrt().min(max_dist)
+            d2_out[i].sqrt().min(max_d64)
         };
-        distances.push(sd);
+        distances.push(sd as f32);
     }
 
     Ok(SignedDistanceField {
@@ -478,7 +480,7 @@ pub fn feather_gaussian(mask: &Mask, radius: f32, budget: &ResourceBudget) -> Im
 
 /// Build normalized 1D Gaussian kernel with radius `ceil(3 * sigma)`.
 pub fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
-    if sigma <= 0.0 {
+    if !sigma.is_finite() || sigma <= 0.0 {
         return vec![1.0];
     }
     let rad = (sigma * 3.0).ceil().clamp(1.0, 64.0) as i32;
@@ -753,6 +755,18 @@ pub fn convolve(
     kernel_y: &[f32],
     mode: StencilMode,
 ) -> ImgResult<()> {
+    convolve_core(src, dst, mask, kernel_x, kernel_y, mode, true)
+}
+
+fn convolve_core(
+    src: &ImageViewF32<'_>,
+    dst: &mut ImageViewF32Mut<'_>,
+    mask: &Mask,
+    kernel_x: &[f32],
+    kernel_y: &[f32],
+    mode: StencilMode,
+    blend_output: bool,
+) -> ImgResult<()> {
     verify_view_mask_dims(src.width, src.height, mask)?;
     verify_view_mask_dims(dst.width, dst.height, mask)?;
     if kernel_x.is_empty()
@@ -783,73 +797,131 @@ pub fn convolve(
     let ry = (kernel_y.len() - 1) / 2;
     let w = src.width as isize;
     let h = src.height as isize;
+    let (cols, rows) = mask.grid_dims();
 
-    for (tx, ty, tag) in mask.active_tiles() {
-        let (vw, vh) = mask.tile_valid_dims(tx, ty);
-        let x0 = tx * MASK_TILE_EDGE;
+    let mut h_num: Vec<[f32; 4]> = Vec::new();
+    let mut h_den: Vec<f32> = Vec::new();
+
+    for ty in 0..rows {
+        let (_, vh) = mask.tile_valid_dims(0, ty);
         let y0 = ty * MASK_TILE_EDGE;
-        let _ = tag;
+        let sy0 = y0.saturating_sub(ry as u32);
+        let sy1 = (y0 + vh).saturating_add(ry as u32).min(src.height);
+        let bh = (sy1 - sy0) as usize;
 
-        for ly in 0..vh {
-            let gy = y0 + ly;
-            for lx in 0..vw {
-                let gx = x0 + lx;
-                let m = mask.pixel_alpha_f32(gx, gy);
-                if m <= 0.0 {
-                    continue;
-                }
-                let mut acc = [0.0f32; 4];
-                let mut weight_sum = 0.0f32;
+        let mut tx = 0u32;
+        while tx < cols {
+            if !mask.tile_tag(tx, ty).is_active() {
+                tx += 1;
+                continue;
+            }
+            let tx_start = tx;
+            while tx < cols && mask.tile_tag(tx, ty).is_active() {
+                tx += 1;
+            }
+            let tx_end = tx;
 
-                for (ky_i, &wy) in kernel_y.iter().enumerate() {
-                    let sy =
-                        ((gy as isize) + (ky_i as isize) - (ry as isize)).clamp(0, h - 1) as u32;
-                    let row_off = (sy as usize) * (src.width as usize);
-                    for (kx_i, &wx) in kernel_x.iter().enumerate() {
-                        let sx = ((gx as isize) + (kx_i as isize) - (rx as isize)).clamp(0, w - 1)
-                            as u32;
-                        let kw = wy * wx;
-                        let px = src.pixels[row_off + (sx as usize)];
-                        match mode {
-                            StencilMode::ReadThrough => {
+            let ax0 = tx_start * MASK_TILE_EDGE;
+            let (vw_last, _) = mask.tile_valid_dims(tx_end - 1, ty);
+            let ax1 = ((tx_end - 1) * MASK_TILE_EDGE + vw_last).min(src.width);
+            let bw = (ax1 - ax0) as usize;
+            let buf_len = bw * bh;
+
+            h_num.resize(buf_len, [0.0; 4]);
+            if matches!(mode, StencilMode::DomainRestricted) {
+                h_den.resize(buf_len, 0.0);
+            }
+
+            // Separable horizontal pass across the active tile run + vertical halo apron.
+            for sy in sy0..sy1 {
+                let src_row_off = (sy as usize) * (src.width as usize);
+                let dst_row_off = ((sy - sy0) as usize) * bw;
+                for lx in 0..bw {
+                    let gx = ax0 + (lx as u32);
+                    let mut acc = [0.0f32; 4];
+                    let mut wsum = 0.0f32;
+                    match mode {
+                        StencilMode::ReadThrough => {
+                            for (kx_i, &wx) in kernel_x.iter().enumerate() {
+                                let sx = ((gx as isize) + (kx_i as isize) - (rx as isize))
+                                    .clamp(0, w - 1)
+                                    as usize;
+                                let px = src.pixels[src_row_off + sx];
                                 for c in 0..4 {
-                                    acc[c] += kw * px[c];
-                                }
-                                weight_sum += kw;
-                            }
-                            StencilMode::DomainRestricted => {
-                                let sm = mask.pixel_alpha_f32(sx, sy);
-                                let eff_w = kw * sm;
-                                if eff_w != 0.0 {
-                                    for c in 0..4 {
-                                        acc[c] += eff_w * px[c];
-                                    }
-                                    weight_sum += eff_w;
+                                    acc[c] += wx * px[c];
                                 }
                             }
                         }
+                        StencilMode::DomainRestricted => {
+                            for (kx_i, &wx) in kernel_x.iter().enumerate() {
+                                let sx = ((gx as isize) + (kx_i as isize) - (rx as isize))
+                                    .clamp(0, w - 1)
+                                    as u32;
+                                let sm = mask.pixel_alpha_f32(sx, sy);
+                                let eff_w = wx * sm;
+                                if eff_w != 0.0 {
+                                    let px = src.pixels[src_row_off + (sx as usize)];
+                                    for c in 0..4 {
+                                        acc[c] += eff_w * px[c];
+                                    }
+                                    wsum += eff_w;
+                                }
+                            }
+                            h_den[dst_row_off + lx] = wsum;
+                        }
                     }
+                    h_num[dst_row_off + lx] = acc;
                 }
+            }
 
-                let idx = (gy as usize) * (src.width as usize) + (gx as usize);
-                let orig = src.pixels[idx];
-                let filtered = if matches!(mode, StencilMode::DomainRestricted) {
-                    if weight_sum.abs() > 1e-7 {
-                        let inv = 1.0 / weight_sum;
-                        [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]
-                    } else {
-                        orig
-                    }
-                } else {
-                    let _ = weight_sum;
-                    acc
-                };
+            // Separable vertical pass over active pixels inside [tx_start..tx_end].
+            for atx in tx_start..tx_end {
+                let (vw, _) = mask.tile_valid_dims(atx, ty);
+                let tile_x0 = atx * MASK_TILE_EDGE;
+                for ly in 0..vh {
+                    let gy = y0 + ly;
+                    for lx in 0..vw {
+                        let gx = tile_x0 + lx;
+                        let m = mask.pixel_alpha_f32(gx, gy);
+                        if m <= 0.0 {
+                            continue;
+                        }
+                        let hx = (gx - ax0) as usize;
+                        let mut acc = [0.0f32; 4];
+                        let mut wsum = 0.0f32;
+                        for (ky_i, &wy) in kernel_y.iter().enumerate() {
+                            let sy = ((gy as isize) + (ky_i as isize) - (ry as isize))
+                                .clamp(0, h - 1) as u32;
+                            let h_idx = ((sy - sy0) as usize) * bw + hx;
+                            let hpx = h_num[h_idx];
+                            for c in 0..4 {
+                                acc[c] += wy * hpx[c];
+                            }
+                            if matches!(mode, StencilMode::DomainRestricted) {
+                                wsum += wy * h_den[h_idx];
+                            }
+                        }
 
-                if m >= 1.0 {
-                    dst.pixels[idx] = filtered;
-                } else {
-                    for c in 0..4 {
-                        dst.pixels[idx][c] = m.mul_add(filtered[c] - orig[c], orig[c]);
+                        let idx = (gy as usize) * (src.width as usize) + (gx as usize);
+                        let orig = src.pixels[idx];
+                        let filtered = if matches!(mode, StencilMode::DomainRestricted) {
+                            if wsum.abs() > 1e-7 {
+                                let inv = 1.0 / wsum;
+                                [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]
+                            } else {
+                                orig
+                            }
+                        } else {
+                            acc
+                        };
+
+                        if !blend_output || m >= 1.0 {
+                            dst.pixels[idx] = filtered;
+                        } else {
+                            for c in 0..4 {
+                                dst.pixels[idx][c] = m.mul_add(filtered[c] - orig[c], orig[c]);
+                            }
+                        }
                     }
                 }
             }
@@ -882,7 +954,8 @@ pub fn gaussian_blur(
     convolve(src, dst, mask, &k, &k, mode)
 }
 
-/// P7: Masked unsharp mask (`src + amount * (src - blur)` when `|src - blur| >= threshold`).
+/// P7: Masked unsharp mask (`src + amount * (src - raw_blur)` when `|src - raw_blur| >= threshold`),
+/// applying mask feathering `m` once at the output blend.
 pub fn unsharp(
     src: &ImageViewF32<'_>,
     dst: &mut ImageViewF32Mut<'_>,
@@ -892,17 +965,27 @@ pub fn unsharp(
     threshold: f32,
     mode: StencilMode,
 ) -> ImgResult<()> {
+    if !sigma.is_finite() || sigma < 0.0 {
+        return Err(ImgError::malformed(
+            "unsharp sigma must be finite and >= 0",
+            None,
+        ));
+    }
     if !amount.is_finite() || !threshold.is_finite() || threshold < 0.0 {
         return Err(ImgError::malformed(
             "unsharp parameters must be finite with threshold >= 0",
             None,
         ));
     }
-    gaussian_blur(src, dst, mask, sigma, mode)?;
-    if mask.is_empty() || amount == 0.0 {
+    verify_view_mask_dims(src.width, src.height, mask)?;
+    verify_view_mask_dims(dst.width, dst.height, mask)?;
+    if mask.is_empty() || amount == 0.0 || sigma == 0.0 {
         dst.pixels.copy_from_slice(src.pixels);
         return Ok(());
     }
+    let k = gaussian_kernel_1d(sigma);
+    // Compute unblended raw blur at active pixels so threshold/amount & alpha are applied once.
+    convolve_core(src, dst, mask, &k, &k, mode, false)?;
     let w = src.width as usize;
     for (tx, ty, _tag) in mask.active_tiles() {
         let (vw, vh) = mask.tile_valid_dims(tx, ty);
@@ -918,16 +1001,20 @@ pub fn unsharp(
                 }
                 let idx = (gy as usize) * w + (gx as usize);
                 let orig = src.pixels[idx];
-                let blur = dst.pixels[idx];
+                let raw_blur = dst.pixels[idx];
                 let mut sharpened = orig;
                 for c in 0..3 {
-                    let diff = orig[c] - blur[c];
+                    let diff = orig[c] - raw_blur[c];
                     if diff.abs() >= threshold {
                         sharpened[c] = orig[c] + amount * diff;
                     }
                 }
-                for c in 0..4 {
-                    dst.pixels[idx][c] = m.mul_add(sharpened[c] - orig[c], orig[c]);
+                if m >= 1.0 {
+                    dst.pixels[idx] = sharpened;
+                } else {
+                    for c in 0..4 {
+                        dst.pixels[idx][c] = m.mul_add(sharpened[c] - orig[c], orig[c]);
+                    }
                 }
             }
         }

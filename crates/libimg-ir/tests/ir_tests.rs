@@ -717,3 +717,316 @@ fn resource_budget_and_malformed_inputs_reject_cleanly() {
     let err_depth = deep_dag.compile(&depth_budget).unwrap_err();
     assert_eq!(err_depth.kind(), Some(BudgetKind::RecursionDepth));
 }
+
+#[test]
+fn unsharp_applies_mask_alpha_once_and_thresholds_raw_delta() {
+    use libimg_ir::{gaussian_blur, gaussian_kernel_1d, unsharp};
+
+    // P2.1: NaN / <= 0 sigma yields unit kernel.
+    assert_eq!(gaussian_kernel_1d(f32::NAN), vec![1.0]);
+    assert_eq!(gaussian_kernel_1d(-1.0), vec![1.0]);
+
+    let budget = ResourceBudget::default();
+    let dims = (64, 64);
+    let mut b = libimg_ir::MaskBuilder::new(dims, AlphaPrecision::U8, &budget).unwrap();
+    let mut tile = [0u8; 4096];
+    for y in 16..48 {
+        for x in 16..48 {
+            tile[y * 64 + x] = 128; // m = 128/255 ≈ 0.50196
+        }
+    }
+    b.set_alpha_u8(0, 0, tile).unwrap();
+    let mask = b.build(&budget).unwrap();
+
+    let full = from_rect(
+        dims,
+        RectU32::new(0, 0, 64, 64).unwrap(),
+        AlphaPrecision::U8,
+        &budget,
+    )
+    .unwrap();
+
+    let mut src_px = vec![[0.2f32, 0.2, 0.2, 1.0]; 64 * 64];
+    for y in 24..40 {
+        for x in 24..40 {
+            src_px[y * 64 + x] = [0.8, 0.8, 0.8, 1.0];
+        }
+    }
+    let src_view = ImageViewF32::new(64, 64, &src_px).unwrap();
+
+    // Reference unblended raw blur at pixel (24, 24) (edge pixel with strong raw delta).
+    let mut raw_blur_px = src_px.clone();
+    {
+        let mut blur_dst = ImageViewF32Mut::new(64, 64, &mut raw_blur_px).unwrap();
+        gaussian_blur(
+            &src_view,
+            &mut blur_dst,
+            &full,
+            1.2,
+            StencilMode::ReadThrough,
+        )
+        .unwrap();
+    }
+
+    let amount = 1.5f32;
+    let mut us_px = src_px.clone();
+    {
+        let mut us_dst = ImageViewF32Mut::new(64, 64, &mut us_px).unwrap();
+        unsharp(
+            &src_view,
+            &mut us_dst,
+            &mask,
+            1.2,
+            amount,
+            0.0,
+            StencilMode::ReadThrough,
+        )
+        .unwrap();
+    }
+
+    let idx = 24 * 64 + 24;
+    let m = mask.pixel_alpha_f32(24, 24);
+    let raw_diff = src_px[idx][0] - raw_blur_px[idx][0];
+    let expected = src_px[idx][0] + m * amount * raw_diff;
+    let wrong_m2 = src_px[idx][0] + m * m * amount * raw_diff;
+    assert!(
+        (us_px[idx][0] - expected).abs() < 1e-5,
+        "expected {expected} (single m), got {}",
+        us_px[idx][0]
+    );
+    assert!((us_px[idx][0] - wrong_m2).abs() > 0.05);
+
+    // Threshold strictly between m * |raw_diff| and |raw_diff| must STILL sharpen!
+    let thr = (m * raw_diff.abs() + raw_diff.abs()) * 0.5;
+    let mut us_thr_px = src_px.clone();
+    {
+        let mut us_dst = ImageViewF32Mut::new(64, 64, &mut us_thr_px).unwrap();
+        unsharp(
+            &src_view,
+            &mut us_dst,
+            &mask,
+            1.2,
+            amount,
+            thr,
+            StencilMode::ReadThrough,
+        )
+        .unwrap();
+    }
+    assert!((us_thr_px[idx][0] - expected).abs() < 1e-5);
+}
+
+#[test]
+fn partial_alpha_eight_conn_boundary_and_signed_distance() {
+    use libimg_ir::{Connectivity, boundary, signed_distance};
+
+    let budget = ResourceBudget::default();
+    let dims = (64, 64);
+    let mut b = libimg_ir::MaskBuilder::new(dims, AlphaPrecision::U8, &budget).unwrap();
+    let mut tile = [0u8; 4096];
+    for y in 8..56 {
+        for x in 8..56 {
+            tile[y * 64 + x] = 128;
+        }
+    }
+    b.set_alpha_u8(0, 0, tile).unwrap();
+    let mask = b.build(&budget).unwrap();
+
+    let bnd = boundary(&mask, Connectivity::Eight, &budget).unwrap();
+    // Interior [9..55, 9..55] must be 0, outer border ring must be active.
+    assert_eq!(bnd.pixel_alpha_u16(32, 32), 0);
+    assert_eq!(bnd.pixel_alpha_u16(9, 9), 0);
+    assert_eq!(bnd.pixel_alpha_u16(8, 8), u16::MAX);
+    assert_eq!(bnd.pixel_alpha_u16(55, 32), u16::MAX);
+
+    let sdf = signed_distance(&mask, 24.0, &budget).unwrap();
+    assert!(sdf.distance_at(32, 32, &mask) < -10.0);
+    assert!(sdf.distance_at(4, 32, &mask) > 3.0);
+}
+
+#[test]
+fn unbounded_morphology_radii_and_builder_budget_enforced() {
+    use libimg_ir::{dilate, erode};
+
+    let budget = ResourceBudget::default();
+    let dims = (256, 256);
+    let rect_mask = from_rect(
+        dims,
+        RectU32::new(110, 110, 30, 30).unwrap(),
+        AlphaPrecision::U8,
+        &budget,
+    )
+    .unwrap();
+
+    // Large radius exact geometry (rx=100, ry=80).
+    let d_large = dilate(&rect_mask, 100, 80, &budget).unwrap();
+    assert_eq!(
+        d_large.active_bbox(),
+        RectU32::new(10, 30, 230, 190).unwrap()
+    );
+    let e_large = erode(&d_large, 100, 80, &budget).unwrap();
+    assert_eq!(
+        e_large.active_bbox(),
+        RectU32::new(110, 110, 30, 30).unwrap()
+    );
+
+    // Extreme u32::MAX radii complete cleanly without loops or OOM.
+    let d_max = dilate(&rect_mask, u32::MAX, u32::MAX, &budget).unwrap();
+    assert_eq!(d_max.active_bbox(), RectU32::new(0, 0, 256, 256).unwrap());
+    let e_max = erode(&rect_mask, u32::MAX, u32::MAX, &budget).unwrap();
+    assert!(e_max.is_empty());
+
+    // PartialAlpha with u32::MAX radius completes safely.
+    let mut ab = libimg_ir::MaskBuilder::new((128, 128), AlphaPrecision::U8, &budget).unwrap();
+    ab.set_pixel_alpha_u16(64, 64, 32768).unwrap();
+    let alpha_mask = ab.build(&budget).unwrap();
+    assert!(erode(&alpha_mask, u32::MAX, 0, &budget).unwrap().is_empty());
+    let ad = dilate(&alpha_mask, u32::MAX, 0, &budget).unwrap();
+    assert_eq!(ad.active_bbox(), RectU32::new(0, 64, 128, 1).unwrap());
+
+    // P1.4: MaskBuilder enforces max_live_bytes incrementally AND reuses overwritten slab slots.
+    let tight = ResourceBudget {
+        max_live_bytes: 64 * 1024,
+        ..ResourceBudget::default()
+    };
+    let mut big_b = libimg_ir::MaskBuilder::new((4096, 4096), AlphaPrecision::U8, &tight).unwrap();
+    let err = (0..200u32)
+        .try_for_each(|tx| big_b.set_alpha_u8(tx % 64, tx / 64, [128u8; 4096]))
+        .unwrap_err();
+    assert_eq!(err.kind(), Some(BudgetKind::LiveBytes));
+
+    // Overwriting the same tile 100 times reuses its slab slot.
+    let mut reuse_b =
+        libimg_ir::MaskBuilder::new((4096, 4096), AlphaPrecision::U8, &tight).unwrap();
+    for v in 1..=100u8 {
+        reuse_b.set_alpha_u8(0, 0, [v; 4096]).unwrap();
+    }
+    let m = reuse_b.build(&tight).unwrap();
+    assert_eq!(m.tile_counts().partial_alpha, 1);
+}
+
+#[test]
+fn dag_post_coalesce_budget_codec_tile_shape_and_version_check() {
+    use libimg_io::{ByteRange, RangeCoalescer};
+
+    let budget = ResourceBudget::default();
+    // P1.5c: Empty version rejected fail-closed.
+    let empty_ver = DagGraph {
+        version: String::new(),
+        nodes: Vec::new(),
+    };
+    assert!(empty_ver.compile(&budget).is_err());
+
+    // P1.5b: Non-64x64 codec tile_shape (256x256 on 512x512) maps M_0 onto 2x2 codec grid.
+    let out_mask = from_rect(
+        (512, 512),
+        RectU32::new(100, 100, 1, 1).unwrap(),
+        AlphaPrecision::U8,
+        &budget,
+    )
+    .unwrap();
+    let dag = DagGraph::new().push(DagNode::Stencil(StencilSpec::Separable {
+        kernel_x: vec![0.2; 15], // rx = 7 -> [93..=107, 93..=107], strictly inside (0,0) of 256x256
+        kernel_y: vec![0.2; 15],
+        mode: StencilMode::ReadThrough,
+    }));
+    let compiled = dag.compile(&budget).unwrap();
+    let tmap_2x2 = TileByteMap::new(
+        (2, 2),
+        vec![
+            Some(ByteRange::new(0, 1024).unwrap()),
+            Some(ByteRange::new(1024, 1024).unwrap()),
+            Some(ByteRange::new(2048, 1024).unwrap()),
+            Some(ByteRange::new(3072, 1024).unwrap()),
+        ],
+        &budget,
+    )
+    .unwrap();
+    let caps_256 = DecodeCapabilities {
+        seek_tier: SeekTier::TierATile2D,
+        tile_shape: Some((256, 256)),
+        ..DecodeCapabilities::default()
+    }
+    .with_normalized_tile_grid(2, 2);
+
+    let plan_256 = compiled
+        .plan_backward(
+            &out_mask,
+            &caps_256,
+            Some(&tmap_2x2),
+            RangeCoalescer::zero_copy(),
+            Some(4096),
+            &budget,
+        )
+        .unwrap();
+    assert_eq!(plan_256.required_source_tiles, vec![(0, 0)]);
+    assert_eq!(plan_256.skipped_source_tiles, 3);
+
+    // P1.5a: 16 adjacent tiles coalescing into 1 range pass max_range_requests = 1.
+    let full_mask = from_rect(
+        (256, 256),
+        RectU32::new(0, 0, 256, 256).unwrap(),
+        AlphaPrecision::U8,
+        &budget,
+    )
+    .unwrap();
+    let mut ranges_4x4 = Vec::with_capacity(16);
+    for idx in 0..16u64 {
+        ranges_4x4.push(Some(ByteRange::new(idx * 1024, 1024).unwrap()));
+    }
+    let tmap_4x4 = TileByteMap::new((4, 4), ranges_4x4, &budget).unwrap();
+    let caps_4x4 = DecodeCapabilities {
+        seek_tier: SeekTier::TierATile2D,
+        ..DecodeCapabilities::default()
+    }
+    .with_normalized_tile_grid(4, 4);
+    let tight_req = ResourceBudget {
+        max_range_requests: 1,
+        ..ResourceBudget::default()
+    };
+    let compiled_id = DagGraph::new().compile(&tight_req).unwrap();
+    let plan_coal = compiled_id
+        .plan_backward(
+            &full_mask,
+            &caps_4x4,
+            Some(&tmap_4x4),
+            RangeCoalescer::http_range(),
+            Some(16 * 1024),
+            &tight_req,
+        )
+        .unwrap();
+    assert_eq!(plan_coal.required_byte_ranges.len(), 16);
+    assert_eq!(plan_coal.coalesced_spans.len(), 1);
+}
+
+#[test]
+fn opchain_rejects_and_guards_float_overflow_and_gamma_underflow() {
+    assert!(OpChain::from_ops(vec![Op::Exposure { ev: 200.0 }]).is_err());
+    assert!(
+        OpChain::from_ops(vec![Op::Levels {
+            in_min: [0.0; 4],
+            in_max: [1e-39; 4],
+            gamma: [1.0; 4],
+            out_min: [0.0; 4],
+            out_max: [1.0; 4],
+        }])
+        .is_err()
+    );
+
+    // Adjacent huge Muls stay unfused rather than overflowing to inf during affine compose.
+    let overflow_chain = OpChain::new()
+        .push(Op::Mul { value: [1e20; 4] })
+        .push(Op::Mul { value: [1e20; 4] })
+        .compile()
+        .unwrap();
+    assert_eq!(overflow_chain.stage_count(), 2);
+
+    // Adjacent tiny Gammas stay unfused rather than underflowing g1*g2 to 0.0 (where 0^0 == 1.0).
+    let tiny_gamma = OpChain::new()
+        .push(Op::Gamma { gamma: [1e-25; 4] })
+        .push(Op::Gamma { gamma: [1e-25; 4] })
+        .compile()
+        .unwrap();
+    assert_eq!(tiny_gamma.stage_count(), 2);
+    let px = tiny_gamma.eval_pixel(0, 0, [0.0; 4]);
+    assert_eq!(px, [0.0; 4]);
+}

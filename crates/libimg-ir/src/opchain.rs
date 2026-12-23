@@ -112,9 +112,21 @@ impl Op {
                 check_finite_4(*out_min, "levels_out_min")?;
                 check_finite_4(*out_max, "levels_out_max")?;
                 for c in 0..4 {
-                    if (in_max[c] - in_min[c]).abs() <= f32::EPSILON {
+                    let in_diff = in_max[c] - in_min[c];
+                    if !in_diff.is_finite()
+                        || in_diff.abs() <= f32::EPSILON
+                        || !(1.0 / in_diff).is_finite()
+                    {
                         return Err(ImgError::malformed(
-                            format!("levels in_max[{c}] == in_min[{c}]"),
+                            format!(
+                                "levels in_max[{c}] - in_min[{c}] has invalid or non-finite reciprocal"
+                            ),
+                            None,
+                        ));
+                    }
+                    if !(out_max[c] - out_min[c]).is_finite() {
+                        return Err(ImgError::malformed(
+                            format!("levels out_max[{c}] - out_min[{c}] overflows f32"),
                             None,
                         ));
                     }
@@ -127,8 +139,11 @@ impl Op {
                 }
             }
             Self::Exposure { ev } => {
-                if !ev.is_finite() {
-                    return Err(ImgError::malformed("exposure ev must be finite", None));
+                if !ev.is_finite() || !2.0f32.powf(*ev).is_finite() {
+                    return Err(ImgError::malformed(
+                        "exposure ev must be finite and yield finite gain",
+                        None,
+                    ));
                 }
             }
             Self::WhiteBalance { scales } => {
@@ -178,8 +193,14 @@ impl Op {
             }
             Self::MaskLerp { target, amount } => {
                 check_finite_4(*target, "mask_lerp_target")?;
-                if !amount.is_finite() {
-                    return Err(ImgError::malformed("mask_lerp amount must be finite", None));
+                if !amount.is_finite()
+                    || !(1.0 - *amount).is_finite()
+                    || !target.iter().all(|t| (t * *amount).is_finite())
+                {
+                    return Err(ImgError::malformed(
+                        "mask_lerp parameters produce non-finite intermediate values",
+                        None,
+                    ));
                 }
             }
         }
@@ -510,12 +531,14 @@ fn push_and_collapse(stages: &mut Vec<CompiledStage>, op: &Op) {
                 return;
             }
             let (m, b) = compose_affine(m1, b1, m2, b2);
-            *prev = if let Some(diag) = is_diagonal_matrix(&m) {
-                CompiledStage::DiagFma { mul: diag, add: b }
-            } else {
-                CompiledStage::Affine4x4 { matrix: m, bias: b }
-            };
-            return;
+            if m.iter().flatten().all(|v| v.is_finite()) && b.iter().all(|v| v.is_finite()) {
+                *prev = if let Some(diag) = is_diagonal_matrix(&m) {
+                    CompiledStage::DiagFma { mul: diag, add: b }
+                } else {
+                    CompiledStage::Affine4x4 { matrix: m, bias: b }
+                };
+                return;
+            }
         }
 
         // Collapse consecutive Clamp stages.
@@ -534,13 +557,16 @@ fn push_and_collapse(stages: &mut Vec<CompiledStage>, op: &Op) {
             return;
         }
 
-        // Collapse consecutive Gamma stages: (x^g1)^g2 = x^(g1 * g2).
+        // Collapse consecutive Gamma stages: (x^g1)^g2 = x^(g1 * g2), guarding against
+        // underflow to 0.0 (where 0^0 would evaluate to 1.0) and overflow to inf.
         if let (CompiledStage::Gamma { gamma: g1 }, CompiledStage::Gamma { gamma: g2 }) =
             (*prev, next)
         {
             let gamma = [g1[0] * g2[0], g1[1] * g2[1], g1[2] * g2[2], g1[3] * g2[3]];
-            *prev = CompiledStage::Gamma { gamma };
-            return;
+            if gamma.iter().all(|g| g.is_finite() && *g > 0.0) {
+                *prev = CompiledStage::Gamma { gamma };
+                return;
+            }
         }
     }
 

@@ -263,8 +263,10 @@ impl CpuBackend {
         Ok(total)
     }
 
-    /// Execute a single `64x64` tile located inside a `64`-row band (`band_pixels`)
-    /// or standalone tile buffer (`row_stride >= vw`).
+    /// Execute a single `64x64` tile located inside a full-width `64`-row horizontal band
+    /// (`band_pixels`), where `row_stride_px >= (tx * 64) + vw` and
+    /// `band_pixels.len() >= (vh - 1) * row_stride_px + (tx * 64) + vw`.
+    /// For standalone `64x64` tile buffers, use [`Self::process_standalone_tile`].
     pub fn process_tile_in_band(
         &self,
         tx: u32,
@@ -273,6 +275,77 @@ impl CpuBackend {
         chain: &CompiledOpChain,
         band_pixels: &mut [[f32; 4]],
         row_stride_px: usize,
+    ) -> ExecutionStats {
+        let (vw, vh) = mask.tile_valid_dims(tx, ty);
+        let x0 = tx * MASK_TILE_EDGE;
+        if vw > 0 && vh > 0 {
+            let needed = (vh as usize - 1) * row_stride_px + (x0 as usize) + (vw as usize);
+            assert!(
+                row_stride_px >= (x0 as usize) + (vw as usize) && band_pixels.len() >= needed,
+                "band_pixels too small for tile ({tx}, {ty}): len={}, needed={needed}, row_stride={row_stride_px}",
+                band_pixels.len()
+            );
+        }
+        self.process_tile_slice_with_x_offset(
+            (tx, ty),
+            mask,
+            chain,
+            band_pixels,
+            row_stride_px,
+            x0 as usize,
+        )
+    }
+
+    /// Execute a standalone tile buffer (`tile_pixels` starting at local `(0, 0)` of tile `(tx, ty)`),
+    /// validating `row_stride_px >= vw` and `tile_pixels.len() >= (vh - 1) * row_stride_px + vw`.
+    pub fn process_standalone_tile(
+        &self,
+        tx: u32,
+        ty: u32,
+        mask: &Mask,
+        chain: &CompiledOpChain,
+        tile_pixels: &mut [[f32; 4]],
+        row_stride_px: usize,
+    ) -> ImgResult<ExecutionStats> {
+        let (vw, vh) = mask.tile_valid_dims(tx, ty);
+        if vw > 0 && vh > 0 {
+            let vw_us = vw as usize;
+            let vh_us = vh as usize;
+            if row_stride_px < vw_us {
+                return Err(ImgError::malformed(
+                    format!("tile row_stride_px {row_stride_px} < tile valid width {vw_us}"),
+                    None,
+                ));
+            }
+            let needed = (vh_us - 1) * row_stride_px + vw_us;
+            if tile_pixels.len() < needed {
+                return Err(ImgError::malformed(
+                    format!(
+                        "tile_pixels len {} < required {needed} for tile ({tx}, {ty})",
+                        tile_pixels.len()
+                    ),
+                    None,
+                ));
+            }
+        }
+        Ok(self.process_tile_slice_with_x_offset(
+            (tx, ty),
+            mask,
+            chain,
+            tile_pixels,
+            row_stride_px,
+            0,
+        ))
+    }
+
+    fn process_tile_slice_with_x_offset(
+        &self,
+        (tx, ty): (u32, u32),
+        mask: &Mask,
+        chain: &CompiledOpChain,
+        pixels: &mut [[f32; 4]],
+        row_stride_px: usize,
+        x_buf_offset: usize,
     ) -> ExecutionStats {
         let mut stats = ExecutionStats::default();
         let tag = mask.tile_tag(tx, ty);
@@ -290,8 +363,8 @@ impl CpuBackend {
                 stats.tiles_full = 1;
                 for ly in 0..vh_us {
                     let gy = y0 + ly as u32;
-                    let off = ly * row_stride_px + (x0 as usize);
-                    let row = &mut band_pixels[off..off + vw_us];
+                    let off = ly * row_stride_px + x_buf_offset;
+                    let row = &mut pixels[off..off + vw_us];
                     eval_full_row_chunked(chain, gy, x0, row);
                     stats.pixels_evaluated += vw as u64;
                 }
@@ -307,8 +380,8 @@ impl CpuBackend {
                     if word == 0 {
                         continue;
                     }
-                    let off = ly * row_stride_px + (x0 as usize);
-                    let row = &mut band_pixels[off..off + vw_us];
+                    let off = ly * row_stride_px + x_buf_offset;
+                    let row = &mut pixels[off..off + vw_us];
 
                     if word == row_mask {
                         stats.partial_binary_coherent_rows += 1;
@@ -355,8 +428,8 @@ impl CpuBackend {
 
                 for ly in 0..vh_us {
                     let gy = y0 + ly as u32;
-                    let off = ly * row_stride_px + (x0 as usize);
-                    let row = &mut band_pixels[off..off + vw_us];
+                    let off = ly * row_stride_px + x_buf_offset;
+                    let row = &mut pixels[off..off + vw_us];
 
                     let (all_zero, all_max) = match mask.alpha_slab() {
                         AlphaSlab::U8(slab) => {

@@ -236,3 +236,30 @@ fn rayon_executor_matches_sequential_executor() {
     assert_eq!(seq_buf, par_buf);
     assert_eq!(s1, s2);
 }
+
+#[test]
+fn standalone_tile_buffer_works_for_nonzero_tile_coords() {
+    let budget = ResourceBudget::default();
+    let mask = libimg_ir::from_rect(
+        (256, 256),
+        libimg_ir::RectU32::new(128, 64, 64, 64).unwrap(), // tile (2, 1)
+        AlphaPrecision::U8,
+        &budget,
+    )
+    .unwrap();
+    let chain = OpChain::new()
+        .push(Op::Add {
+            value: [0.25, 0.0, 0.0, 0.0],
+        })
+        .compile()
+        .unwrap();
+
+    let mut tile_buf = vec![[0.5f32, 0.25, 0.25, 1.0]; 64 * 64];
+    let backend = CpuBackend::new();
+    let stats = backend
+        .process_standalone_tile(2, 1, &mask, &chain, &mut tile_buf, 64)
+        .unwrap();
+    assert_eq!(stats.tiles_full, 1);
+    assert_eq!(stats.pixels_evaluated, 4096);
+    assert!((tile_buf[0][0] - 0.75).abs() < 1e-6);
+}

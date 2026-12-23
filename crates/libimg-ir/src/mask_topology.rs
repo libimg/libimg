@@ -612,18 +612,18 @@ pub fn fill_holes(mask: &Mask, conn: Connectivity, budget: &ResourceBudget) -> I
     crate::mask_ops::union(mask, &filled_support, budget)
 }
 
-/// P3: Extract the 1-pixel inner boundary of active regions (`mask & !erode(mask, 1, 1)`).
+/// P3: Extract the 1-pixel inner boundary of active regions (`support & !erode(support, 1, 1)`).
 pub fn boundary(mask: &Mask, conn: Connectivity, budget: &ResourceBudget) -> ImgResult<Mask> {
     if mask.is_empty() {
         return Mask::new_empty(mask.dims(), mask.alpha_precision(), budget);
     }
-    // 4-connected boundary checks 4 neighbors (so erode with 4-connected cross);
-    // 8-connected boundary checks 8 neighbors (erode with 3x3 box).
-    let eroded = match conn {
-        Connectivity::Four => erode_cross1(mask, budget)?,
-        Connectivity::Eight => erode(mask, 1, 1, budget)?,
-    };
+    // 4-connected boundary checks 4 neighbors (erode binary support with 4-connected cross);
+    // 8-connected boundary checks 8 neighbors (erode binary support with 3x3 box).
     let support = crate::mask_ops::threshold(mask, 1, budget)?;
+    let eroded = match conn {
+        Connectivity::Four => erode_cross1(&support, budget)?,
+        Connectivity::Eight => erode(&support, 1, 1, budget)?,
+    };
     crate::mask_ops::difference(&support, &eroded, budget)
 }
 
@@ -758,134 +758,158 @@ pub fn morph_gradient(mask: &Mask, rx: u32, ry: u32, budget: &ResourceBudget) ->
     crate::mask_ops::difference(&d, &e, budget)
 }
 
+#[inline]
+fn stamp_row_range(tiles: &mut [BinaryTile], ly: usize, start: u32, end: u32) {
+    if start >= end {
+        return;
+    }
+    let tx0 = (start / MASK_TILE_EDGE) as usize;
+    let tx1 = ((end - 1) / MASK_TILE_EDGE) as usize;
+    for (tx, tile) in tiles.iter_mut().enumerate().take(tx1 + 1).skip(tx0) {
+        let a = if tx == tx0 { start % MASK_TILE_EDGE } else { 0 };
+        let b = if tx == tx1 {
+            (end - 1) % MASK_TILE_EDGE + 1
+        } else {
+            MASK_TILE_EDGE
+        };
+        let len = b - a;
+        let bits = if len >= MASK_TILE_EDGE {
+            u64::MAX
+        } else {
+            ((1u64 << len) - 1) << a
+        };
+        tile.rows[ly] |= bits;
+    }
+}
+
 fn morph_binary_h(
     mask: &Mask,
     rx: u32,
     is_dilate: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<Mask> {
+    if rx == 0 || mask.is_empty() {
+        return Ok(mask.clone());
+    }
+    let (w, _) = mask.dims();
+    if is_dilate && w <= 1 {
+        return Ok(mask.clone());
+    }
+    if !is_dilate && rx >= w.div_ceil(2) {
+        return Mask::new_empty(mask.dims(), mask.alpha_precision(), budget);
+    }
+    let rx = if is_dilate { rx.min(w - 1) } else { rx };
+
     let (cols, rows) = mask.grid_dims();
-    let tile_rad = rx.div_ceil(64) as i64;
+    let scratch_bytes = (cols as u64)
+        .checked_mul(std::mem::size_of::<BinaryTile>() as u64)
+        .ok_or_else(|| ImgError::overflow("morph_h_scratch", Some(u64::from(cols)), None))?;
+    if scratch_bytes > budget.max_live_bytes {
+        return Err(ImgError::budget_exceeded(
+            libimg_core::BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            scratch_bytes,
+        ));
+    }
+
     let mut builder = MaskBuilder::new(mask.dims(), mask.alpha_precision(), budget)?;
+    let mut row_tiles = vec![BinaryTile::EMPTY; cols as usize];
 
     for ty in 0..rows {
         let (_, vh) = mask.tile_valid_dims(0, ty);
-        for tx in 0..cols {
-            let (vw, _) = mask.tile_valid_dims(tx, ty);
-            let row_mask = row_valid_mask(vw);
-            let tx_i = i64::from(tx);
+        let any_active = (0..cols).any(|tx| mask.tile_tag(tx, ty).is_active());
+        if !any_active {
+            continue;
+        }
+        if is_dilate && (0..cols).all(|tx| mask.tile_tag(tx, ty).is_full()) {
+            for tx in 0..cols {
+                builder.set_full(tx, ty);
+            }
+            continue;
+        }
 
-            // Tile-level quick check across horizontal span [tx - tile_rad ..= tx + tile_rad].
-            let mut any_active = false;
-            let mut all_full = true;
-            for dtx in -tile_rad..=tile_rad {
-                let ntx = tx_i + dtx;
-                if ntx < 0 || ntx >= i64::from(cols) {
-                    all_full = false;
+        row_tiles.fill(BinaryTile::EMPTY);
+        for ly in 0..(vh as usize) {
+            let mut cur_run: Option<(u32, u32)> = None;
+            for tx in 0..cols {
+                let tag = mask.tile_tag(tx, ty);
+                if tag.is_empty() {
                     continue;
                 }
-                let tag = mask.tile_tag(ntx as u32, ty);
-                if tag.is_active() {
-                    any_active = true;
+                let (vw, _) = mask.tile_valid_dims(tx, ty);
+                let x_base = tx * MASK_TILE_EDGE;
+                if tag.is_full() {
+                    let ra = x_base;
+                    let rb = x_base + vw;
+                    let (ea, eb) = if is_dilate {
+                        (ra.saturating_sub(rx), rb.saturating_add(rx).min(w))
+                    } else {
+                        (ra, rb)
+                    };
+                    match cur_run {
+                        Some((ca, cb)) if (is_dilate && ea <= cb) || (!is_dilate && ea == cb) => {
+                            cur_run = Some((ca, cb.max(eb)));
+                        }
+                        Some((ca, cb)) => {
+                            if is_dilate {
+                                stamp_row_range(&mut row_tiles, ly, ca, cb);
+                            } else if cb - ca > 2 * rx {
+                                stamp_row_range(&mut row_tiles, ly, ca + rx, cb - rx);
+                            }
+                            cur_run = Some((ea, eb));
+                        }
+                        None => cur_run = Some((ea, eb)),
+                    }
+                    continue;
                 }
-                if !tag.is_full() {
-                    all_full = false;
+
+                let mut rem = row_word(mask, tag, ly, vw);
+                while rem != 0 {
+                    let s = rem.trailing_zeros();
+                    let len = (rem >> s).trailing_ones();
+                    let ra = x_base + s;
+                    let rb = ra + len;
+                    let (ea, eb) = if is_dilate {
+                        (ra.saturating_sub(rx), rb.saturating_add(rx).min(w))
+                    } else {
+                        (ra, rb)
+                    };
+                    match cur_run {
+                        Some((ca, cb)) if (is_dilate && ea <= cb) || (!is_dilate && ea == cb) => {
+                            cur_run = Some((ca, cb.max(eb)));
+                        }
+                        Some((ca, cb)) => {
+                            if is_dilate {
+                                stamp_row_range(&mut row_tiles, ly, ca, cb);
+                            } else if cb - ca > 2 * rx {
+                                stamp_row_range(&mut row_tiles, ly, ca + rx, cb - rx);
+                            }
+                            cur_run = Some((ea, eb));
+                        }
+                        None => cur_run = Some((ea, eb)),
+                    }
+                    let clear = if len >= MASK_TILE_EDGE {
+                        u64::MAX
+                    } else {
+                        ((1u64 << len) - 1) << s
+                    };
+                    rem &= !clear;
                 }
             }
-            if is_dilate && !any_active {
-                continue;
-            }
-            if !is_dilate && mask.tile_tag(tx, ty).is_empty() {
-                continue;
-            }
-            if !is_dilate && all_full && (tx * 64) >= rx && (tx * 64 + vw + rx) <= mask.width() {
-                builder.set_full(tx, ty);
-                continue;
-            }
-            if is_dilate && mask.tile_tag(tx, ty).is_full() {
-                builder.set_full(tx, ty);
-                continue;
-            }
-
-            let mut out = BinaryTile::EMPTY;
-            for ly in 0..(vh as usize) {
-                let mut row_val = if is_dilate { 0u64 } else { row_mask };
-                let x_base = i64::from(tx * 64);
-                // Compute bit-parallel shifts across overlapping source tiles.
-                let min_src_tx = ((x_base - i64::from(rx)).max(0) / 64) as u32;
-                let max_src_tx = (((x_base + i64::from(vw) - 1 + i64::from(rx))
-                    .min(i64::from(mask.width()) - 1))
-                    / 64) as u32;
-
+            if let Some((ca, cb)) = cur_run {
                 if is_dilate {
-                    for stx in min_src_tx..=max_src_tx {
-                        let stag = mask.tile_tag(stx, ty);
-                        if stag.is_empty() {
-                            continue;
-                        }
-                        let (svw, _) = mask.tile_valid_dims(stx, ty);
-                        let src_word = row_word(mask, stag, ly, svw);
-                        if src_word == 0 {
-                            continue;
-                        }
-                        let shift_base = i64::from(stx * 64) - x_base;
-                        // A source bit at local sx covers [sx - rx, sx + rx] in target tile.
-                        for k in -(i64::from(rx))..=i64::from(rx) {
-                            let total_shift = shift_base + k;
-                            if total_shift >= 64 || total_shift <= -64 {
-                                continue;
-                            }
-                            let shifted = if total_shift >= 0 {
-                                src_word << (total_shift as u32)
-                            } else {
-                                src_word >> ((-total_shift) as u32)
-                            };
-                            row_val |= shifted;
-                        }
-                    }
-                    out.rows[ly] = row_val & row_mask;
-                } else {
-                    // Erosion: bit x survives iff all x + k for k in -rx..=rx are 1 and in-bounds.
-                    let mut acc = row_mask;
-                    let w_img = i64::from(mask.width());
-                    for k in -(i64::from(rx))..=i64::from(rx) {
-                        // Sample at target_x + k -> we want source bit at (x_base + target_x + k).
-                        let s_x0 = x_base + k;
-                        let s_x1 = x_base + i64::from(vw) - 1 + k;
-                        if s_x1 < 0 || s_x0 >= w_img {
-                            acc = 0;
-                            break;
-                        }
-                        let mut sample_word = 0u64;
-                        let t0 = s_x0.max(0) / 64;
-                        let t1 = s_x1.min(w_img - 1) / 64;
-                        for stx in t0..=t1 {
-                            let stag = mask.tile_tag(stx as u32, ty);
-                            if stag.is_empty() {
-                                continue;
-                            }
-                            let (svw, _) = mask.tile_valid_dims(stx as u32, ty);
-                            let sw = row_word(mask, stag, ly, svw);
-                            let rel = stx * 64 - (x_base + k);
-                            if rel >= 64 || rel <= -64 {
-                                continue;
-                            }
-                            let placed = if rel >= 0 {
-                                sw << (rel as u32)
-                            } else {
-                                sw >> ((-rel) as u32)
-                            };
-                            sample_word |= placed;
-                        }
-                        acc &= sample_word;
-                        if acc == 0 {
-                            break;
-                        }
-                    }
-                    out.rows[ly] = acc & row_mask;
+                    stamp_row_range(&mut row_tiles, ly, ca, cb);
+                } else if cb - ca > 2 * rx {
+                    stamp_row_range(&mut row_tiles, ly, ca + rx, cb - rx);
                 }
             }
-            builder.set_binary(tx, ty, out)?;
+        }
+
+        for (tx, tile) in row_tiles.iter().enumerate() {
+            let (vw, _) = mask.tile_valid_dims(tx as u32, ty);
+            if !tile.is_empty_bounded(vw, vh) {
+                builder.set_binary(tx as u32, ty, *tile)?;
+            }
         }
     }
     builder.build(budget)
@@ -897,91 +921,162 @@ fn morph_binary_v(
     is_dilate: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<Mask> {
+    if ry == 0 || mask.is_empty() {
+        return Ok(mask.clone());
+    }
+    let (_, h) = mask.dims();
+    if is_dilate && h <= 1 {
+        return Ok(mask.clone());
+    }
+    if !is_dilate && ry >= h.div_ceil(2) {
+        return Mask::new_empty(mask.dims(), mask.alpha_precision(), budget);
+    }
+    let ry = if is_dilate { ry.min(h - 1) } else { ry };
+    let ry_i = i64::from(ry);
+
     let (cols, rows) = mask.grid_dims();
-    let tile_rad = ry.div_ceil(64) as i64;
+    let scratch_bytes = (rows as u64)
+        .checked_mul(std::mem::size_of::<BinaryTile>() as u64)
+        .ok_or_else(|| ImgError::overflow("morph_v_scratch", Some(u64::from(rows)), None))?;
+    if scratch_bytes > budget.max_live_bytes {
+        return Err(ImgError::budget_exceeded(
+            libimg_core::BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            scratch_bytes,
+        ));
+    }
+
     let mut builder = MaskBuilder::new(mask.dims(), mask.alpha_precision(), budget)?;
+    let mut col_tiles = vec![BinaryTile::EMPTY; rows as usize];
 
-    for ty in 0..rows {
-        let (_, vh) = mask.tile_valid_dims(0, ty);
-        let ty_i = i64::from(ty);
-        for tx in 0..cols {
-            let (vw, _) = mask.tile_valid_dims(tx, ty);
-            let row_mask = row_valid_mask(vw);
-
-            let mut any_active = false;
-            let mut all_full = true;
-            for dty in -tile_rad..=tile_rad {
-                let nty = ty_i + dty;
-                if nty < 0 || nty >= i64::from(rows) {
-                    all_full = false;
-                    continue;
-                }
-                let tag = mask.tile_tag(tx, nty as u32);
-                if tag.is_active() {
-                    any_active = true;
-                }
-                if !tag.is_full() {
-                    all_full = false;
-                }
-            }
-            if is_dilate && !any_active {
-                continue;
-            }
-            if !is_dilate && mask.tile_tag(tx, ty).is_empty() {
-                continue;
-            }
-            if !is_dilate && all_full && (ty * 64) >= ry && (ty * 64 + vh + ry) <= mask.height() {
+    for tx in 0..cols {
+        let any_active = (0..rows).any(|ty| mask.tile_tag(tx, ty).is_active());
+        if !any_active {
+            continue;
+        }
+        if is_dilate && (0..rows).all(|ty| mask.tile_tag(tx, ty).is_full()) {
+            for ty in 0..rows {
                 builder.set_full(tx, ty);
-                continue;
             }
-            if is_dilate && mask.tile_tag(tx, ty).is_full() {
-                builder.set_full(tx, ty);
-                continue;
-            }
+            continue;
+        }
 
-            let mut out = BinaryTile::EMPTY;
-            let h_img = i64::from(mask.height());
-            for ly in 0..(vh as usize) {
-                let gy = i64::from(ty * 64) + (ly as i64);
-                let y0 = (gy - i64::from(ry)).max(0);
-                let y1 = (gy + i64::from(ry)).min(h_img - 1);
-                if is_dilate {
-                    let mut acc = 0u64;
-                    for sy in y0..=y1 {
-                        let sty = (sy as u32) / 64;
-                        let sly = (sy as u32) % 64;
-                        let stag = mask.tile_tag(tx, sty);
-                        if !stag.is_empty() {
-                            acc |= row_word(mask, stag, sly as usize, vw);
-                            if acc == row_mask {
-                                break;
-                            }
+        col_tiles.fill(BinaryTile::EMPTY);
+        if is_dilate {
+            let mut last_one_y = [i64::MIN / 4; 64];
+            for ty in 0..rows {
+                let (vw, vh) = mask.tile_valid_dims(tx, ty);
+                let tag = mask.tile_tag(tx, ty);
+                for ly in 0..vh {
+                    let gy = i64::from(ty * MASK_TILE_EDGE + ly);
+                    if tag.is_full() {
+                        last_one_y[..(vw as usize)].fill(gy);
+                    } else if !tag.is_empty() {
+                        let mut rem = row_word(mask, tag, ly as usize, vw);
+                        while rem != 0 {
+                            let b = rem.trailing_zeros() as usize;
+                            last_one_y[b] = gy;
+                            rem &= rem - 1;
                         }
                     }
-                    out.rows[ly] = acc & row_mask;
-                } else {
-                    if gy - i64::from(ry) < 0 || gy + i64::from(ry) >= h_img {
-                        out.rows[ly] = 0;
-                        continue;
-                    }
-                    let mut acc = row_mask;
-                    for sy in y0..=y1 {
-                        let sty = (sy as u32) / 64;
-                        let sly = (sy as u32) % 64;
-                        let stag = mask.tile_tag(tx, sty);
-                        if stag.is_empty() {
-                            acc = 0;
-                            break;
-                        }
-                        acc &= row_word(mask, stag, sly as usize, vw);
-                        if acc == 0 {
-                            break;
+                    let mut fwd = 0u64;
+                    for (b, &ly_seen) in last_one_y.iter().enumerate().take(vw as usize) {
+                        if gy - ly_seen <= ry_i {
+                            fwd |= 1u64 << b;
                         }
                     }
-                    out.rows[ly] = acc & row_mask;
+                    col_tiles[ty as usize].rows[ly as usize] = fwd;
                 }
             }
-            builder.set_binary(tx, ty, out)?;
+
+            let mut next_one_y = [i64::MAX / 4; 64];
+            for ty in (0..rows).rev() {
+                let (vw, vh) = mask.tile_valid_dims(tx, ty);
+                let tag = mask.tile_tag(tx, ty);
+                for ly in (0..vh).rev() {
+                    let gy = i64::from(ty * MASK_TILE_EDGE + ly);
+                    if tag.is_full() {
+                        next_one_y[..(vw as usize)].fill(gy);
+                    } else if !tag.is_empty() {
+                        let mut rem = row_word(mask, tag, ly as usize, vw);
+                        while rem != 0 {
+                            let b = rem.trailing_zeros() as usize;
+                            next_one_y[b] = gy;
+                            rem &= rem - 1;
+                        }
+                    }
+                    let mut bwd = 0u64;
+                    for (b, &ny_seen) in next_one_y.iter().enumerate().take(vw as usize) {
+                        if ny_seen - gy <= ry_i {
+                            bwd |= 1u64 << b;
+                        }
+                    }
+                    col_tiles[ty as usize].rows[ly as usize] |= bwd;
+                }
+            }
+        } else {
+            let mut last_zero_y = [-1i64; 64];
+            for ty in 0..rows {
+                let (vw, vh) = mask.tile_valid_dims(tx, ty);
+                let row_mask = row_valid_mask(vw);
+                let tag = mask.tile_tag(tx, ty);
+                for ly in 0..vh {
+                    let gy = i64::from(ty * MASK_TILE_EDGE + ly);
+                    if tag.is_empty() {
+                        last_zero_y[..(vw as usize)].fill(gy);
+                    } else if !tag.is_full() {
+                        let word = row_word(mask, tag, ly as usize, vw);
+                        let mut rem = (!word) & row_mask;
+                        while rem != 0 {
+                            let b = rem.trailing_zeros() as usize;
+                            last_zero_y[b] = gy;
+                            rem &= rem - 1;
+                        }
+                    }
+                    let mut fwd = 0u64;
+                    for (b, &lz) in last_zero_y.iter().enumerate().take(vw as usize) {
+                        if gy - lz > ry_i {
+                            fwd |= 1u64 << b;
+                        }
+                    }
+                    col_tiles[ty as usize].rows[ly as usize] = fwd;
+                }
+            }
+
+            let mut next_zero_y = [i64::from(h); 64];
+            for ty in (0..rows).rev() {
+                let (vw, vh) = mask.tile_valid_dims(tx, ty);
+                let row_mask = row_valid_mask(vw);
+                let tag = mask.tile_tag(tx, ty);
+                for ly in (0..vh).rev() {
+                    let gy = i64::from(ty * MASK_TILE_EDGE + ly);
+                    if tag.is_empty() {
+                        next_zero_y[..(vw as usize)].fill(gy);
+                    } else if !tag.is_full() {
+                        let word = row_word(mask, tag, ly as usize, vw);
+                        let mut rem = (!word) & row_mask;
+                        while rem != 0 {
+                            let b = rem.trailing_zeros() as usize;
+                            next_zero_y[b] = gy;
+                            rem &= rem - 1;
+                        }
+                    }
+                    let mut bwd = 0u64;
+                    for (b, &nz) in next_zero_y.iter().enumerate().take(vw as usize) {
+                        if nz - gy > ry_i {
+                            bwd |= 1u64 << b;
+                        }
+                    }
+                    col_tiles[ty as usize].rows[ly as usize] &= bwd;
+                }
+            }
+        }
+
+        for (ty, tile) in col_tiles.iter().enumerate() {
+            let (vw, vh) = mask.tile_valid_dims(tx, ty as u32);
+            if !tile.is_empty_bounded(vw, vh) {
+                builder.set_binary(tx, ty as u32, *tile)?;
+            }
         }
     }
     builder.build(budget)
@@ -1029,17 +1124,26 @@ fn vhgw_1d(src: &[u16], dst: &mut [u16], radius: usize, is_max: bool, border: u1
         dst.copy_from_slice(src);
         return;
     }
-    let k = 2 * radius + 1;
+    if !is_max && border == 0 && radius >= n.div_ceil(2) {
+        dst.fill(0);
+        return;
+    }
+    if is_max && radius >= n.saturating_sub(1) {
+        let gmax = src.iter().copied().fold(border, u16::max);
+        dst.fill(gmax);
+        return;
+    }
+    let k = radius.saturating_mul(2).saturating_add(1);
     if k >= n {
-        // Fallback when kernel covers the full line.
+        // Fallback when kernel covers most of the line.
         for (i, d) in dst.iter_mut().enumerate() {
-            let mut acc = if i < radius || i + radius >= n {
+            let mut acc = if i < radius || i.saturating_add(radius) >= n {
                 border
             } else {
                 src[i]
             };
             let lo = i.saturating_sub(radius);
-            let hi = (i + radius).min(n - 1);
+            let hi = i.saturating_add(radius).min(n - 1);
             for &v in &src[lo..=hi] {
                 acc = if is_max { acc.max(v) } else { acc.min(v) };
             }
@@ -1106,6 +1210,20 @@ fn morph_alpha_vhgw(
         return Ok(mask.clone());
     }
     let (w, h) = mask.dims();
+    if !is_dilate && (rx >= bbox.width.div_ceil(2) || ry >= bbox.height.div_ceil(2)) {
+        return Mask::new_empty(mask.dims(), mask.alpha_precision(), budget);
+    }
+    let rx = if is_dilate {
+        rx.min(w.saturating_sub(1))
+    } else {
+        rx
+    };
+    let ry = if is_dilate {
+        ry.min(h.saturating_sub(1))
+    } else {
+        ry
+    };
+
     let pad_x = if is_dilate { rx } else { 0 };
     let pad_y = if is_dilate { ry } else { 0 };
     let x0 = bbox.x.saturating_sub(pad_x);
@@ -1122,11 +1240,16 @@ fn morph_alpha_vhgw(
         .checked_mul(rh as u64)
         .and_then(|p| p.checked_mul(4))
         .ok_or_else(|| ImgError::overflow("vhgw_roi", Some(rw as u64), Some(rh as u64)))?;
-    if roi_bytes > budget.max_live_bytes {
+    // Account for 1D VHGW line scratch (~3 * 3 * 2 bytes per max dimension).
+    let line_scratch = (rw.max(rh) as u64).saturating_mul(18);
+    let total_scratch = roi_bytes
+        .checked_add(line_scratch)
+        .ok_or_else(|| ImgError::overflow("vhgw_scratch", Some(roi_bytes), Some(line_scratch)))?;
+    if total_scratch > budget.max_live_bytes {
         return Err(ImgError::budget_exceeded(
             libimg_core::BudgetKind::LiveBytes,
             budget.max_live_bytes,
-            roi_bytes,
+            total_scratch,
         ));
     }
 

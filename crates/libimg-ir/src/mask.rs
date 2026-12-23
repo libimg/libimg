@@ -840,8 +840,10 @@ impl Mask {
         )
     }
 
-    /// Convert to a mutable [`MaskBuilder`] for in-place/tile-by-tile composition.
+    /// Convert to a mutable [`MaskBuilder`] with default live-memory bounds.
     pub fn to_builder(&self) -> MaskBuilder {
+        let live_bytes = self.memory_bytes() as u64;
+        let max_live_bytes = ResourceBudget::default().max_live_bytes.max(live_bytes);
         let alpha_slab = match &self.alpha_slab {
             AlphaSlab::U8(s) => AlphaSlabVec::U8(s.to_vec()),
             AlphaSlab::U16(s) => AlphaSlabVec::U16(s.to_vec()),
@@ -852,7 +854,35 @@ impl Mask {
             tags: self.tags.to_vec(),
             binary_slab: self.binary_slab.to_vec(),
             alpha_slab,
+            live_bytes,
+            max_live_bytes,
         }
+    }
+
+    /// Convert to a mutable [`MaskBuilder`] bounded by `budget.max_live_bytes`.
+    pub fn to_builder_with_budget(&self, budget: &ResourceBudget) -> ImgResult<MaskBuilder> {
+        budget.validate()?;
+        let live_bytes = self.memory_bytes() as u64;
+        if live_bytes > budget.max_live_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                live_bytes,
+            ));
+        }
+        let alpha_slab = match &self.alpha_slab {
+            AlphaSlab::U8(s) => AlphaSlabVec::U8(s.to_vec()),
+            AlphaSlab::U16(s) => AlphaSlabVec::U16(s.to_vec()),
+        };
+        Ok(MaskBuilder {
+            dims: self.dims,
+            grid: self.grid,
+            tags: self.tags.to_vec(),
+            binary_slab: self.binary_slab.to_vec(),
+            alpha_slab,
+            live_bytes,
+            max_live_bytes: budget.max_live_bytes,
+        })
     }
 
     pub(crate) fn finalize_canonical(
@@ -1089,6 +1119,36 @@ impl AlphaSlabVec {
         }
     }
 
+    pub fn set_u8(&mut self, idx: usize, tile: [u8; MASK_TILE_PIXELS]) {
+        match self {
+            Self::U8(v) => v[idx] = tile,
+            Self::U16(v) => {
+                for (dst, &src) in v[idx].iter_mut().zip(tile.iter()) {
+                    let s = u16::from(src);
+                    *dst = (s << 8) | s;
+                }
+            }
+        }
+    }
+
+    pub fn set_u16(&mut self, idx: usize, tile: [u16; MASK_TILE_PIXELS]) {
+        match self {
+            Self::U16(v) => v[idx] = tile,
+            Self::U8(v) => {
+                for (dst, &src) in v[idx].iter_mut().zip(tile.iter()) {
+                    *dst = (src >> 8) as u8;
+                }
+            }
+        }
+    }
+
+    pub const fn tile_bytes(&self) -> u64 {
+        match self {
+            Self::U8(_) => MASK_TILE_PIXELS as u64,
+            Self::U16(_) => (MASK_TILE_PIXELS * 2) as u64,
+        }
+    }
+
     pub fn into_arc(self) -> AlphaSlab {
         match self {
             Self::U8(v) => AlphaSlab::U8(Arc::from(v)),
@@ -1105,6 +1165,8 @@ pub struct MaskBuilder {
     pub tags: Vec<TileTag>,
     pub binary_slab: Vec<BinaryTile>,
     pub alpha_slab: AlphaSlabVec,
+    live_bytes: u64,
+    max_live_bytes: u64,
 }
 
 impl MaskBuilder {
@@ -1115,13 +1177,33 @@ impl MaskBuilder {
     ) -> ImgResult<Self> {
         let grid = Mask::validate_dims(dims, budget)?;
         let total = (grid.0 as usize) * (grid.1 as usize);
+        let live_bytes = (total as u64) * 4;
         Ok(Self {
             dims,
             grid,
             tags: vec![TileTag::EMPTY; total],
             binary_slab: Vec::new(),
             alpha_slab: AlphaSlabVec::empty(precision),
+            live_bytes,
+            max_live_bytes: budget.max_live_bytes,
         })
+    }
+
+    #[inline]
+    fn reserve_live_bytes(&mut self, additional: u64) -> ImgResult<()> {
+        let next = self
+            .live_bytes
+            .checked_add(additional)
+            .ok_or_else(|| ImgError::overflow("mask_builder_live_bytes", None, None))?;
+        if next > self.max_live_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                self.max_live_bytes,
+                next,
+            ));
+        }
+        self.live_bytes = next;
+        Ok(())
     }
 
     #[inline]
@@ -1141,6 +1223,12 @@ impl MaskBuilder {
 
     pub fn set_binary(&mut self, tx: u32, ty: u32, tile: BinaryTile) -> ImgResult<()> {
         let idx = self.tile_index(tx, ty);
+        if self.tags[idx].state() == TileState::PartialBinary {
+            let slab_idx = self.tags[idx].slab_index();
+            self.binary_slab[slab_idx] = tile;
+            return Ok(());
+        }
+        self.reserve_live_bytes(std::mem::size_of::<BinaryTile>() as u64)?;
         let slab_idx = self.binary_slab.len();
         self.binary_slab.push(tile);
         self.tags[idx] = TileTag::partial_binary(slab_idx)?;
@@ -1154,6 +1242,12 @@ impl MaskBuilder {
         tile: [u8; MASK_TILE_PIXELS],
     ) -> ImgResult<()> {
         let idx = self.tile_index(tx, ty);
+        if self.tags[idx].state() == TileState::PartialAlpha {
+            let slab_idx = self.tags[idx].slab_index();
+            self.alpha_slab.set_u8(slab_idx, tile);
+            return Ok(());
+        }
+        self.reserve_live_bytes(self.alpha_slab.tile_bytes())?;
         let slab_idx = self.alpha_slab.push_u8(tile);
         self.tags[idx] = TileTag::partial_alpha(slab_idx)?;
         Ok(())
@@ -1166,6 +1260,12 @@ impl MaskBuilder {
         tile: [u16; MASK_TILE_PIXELS],
     ) -> ImgResult<()> {
         let idx = self.tile_index(tx, ty);
+        if self.tags[idx].state() == TileState::PartialAlpha {
+            let slab_idx = self.tags[idx].slab_index();
+            self.alpha_slab.set_u16(slab_idx, tile);
+            return Ok(());
+        }
+        self.reserve_live_bytes(self.alpha_slab.tile_bytes())?;
         let slab_idx = self.alpha_slab.push_u16(tile);
         self.tags[idx] = TileTag::partial_alpha(slab_idx)?;
         Ok(())
@@ -1187,6 +1287,7 @@ impl MaskBuilder {
                 if !active {
                     return Ok(());
                 }
+                self.reserve_live_bytes(std::mem::size_of::<BinaryTile>() as u64)?;
                 let mut tile = BinaryTile::EMPTY;
                 tile.set(lx, ly, true);
                 let sidx = self.binary_slab.len();
@@ -1197,6 +1298,7 @@ impl MaskBuilder {
                 if active {
                     return Ok(());
                 }
+                self.reserve_live_bytes(std::mem::size_of::<BinaryTile>() as u64)?;
                 let mut tile = BinaryTile::FULL;
                 let (vw, vh) = (
                     self.dims.0.saturating_sub(tx * MASK_TILE_EDGE).min(64),
@@ -1241,6 +1343,7 @@ impl MaskBuilder {
                 if alpha == 0 || alpha == u16::MAX {
                     return self.set_pixel_binary(x, y, alpha == u16::MAX);
                 }
+                self.reserve_live_bytes(self.alpha_slab.tile_bytes())?;
                 let mut arr = match self.tags[idx].state() {
                     TileState::Empty => [0u16; MASK_TILE_PIXELS],
                     TileState::Full => [u16::MAX; MASK_TILE_PIXELS],
