@@ -1,3 +1,7 @@
+use libimg_bench::dashboard::{
+    DASHBOARD_SCHEMA_VERSION, DashboardExportOptions, DashboardPayload, DashboardServer,
+    export_dashboard_bundle,
+};
 use libimg_bench::doctor::{CalibrationMode, DoctorOptions, run_doctor};
 use libimg_bench::ingest::{has_wal_or_shm_sidecars, ingest_paths};
 use libimg_bench::procure::{
@@ -1936,4 +1940,183 @@ fn h11_rejects_unrejected_fast_bomb_and_ignores_bench_ref() {
     assert!(out2.any_gate_failed);
     let h11_2 = out2.hypotheses.iter().find(|h| h.id == "H11").unwrap();
     assert_eq!(h11_2.verdict, GateVerdict::Fail);
+}
+
+#[test]
+fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
+    let root = repo_root();
+    let db_path = root.join("data/benchmarks.sqlite");
+    assert!(db_path.is_file(), "expected {}", db_path.display());
+    assert!(
+        !has_wal_or_shm_sidecars(&db_path),
+        "baseline sqlite must start without -wal/-shm sidecars"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("dash_bundle");
+    let summary = export_dashboard_bundle(&DashboardExportOptions {
+        db_path: db_path.clone(),
+        out_dir: out_dir.clone(),
+    })
+    .unwrap();
+
+    // Verify strictly read-only open left zero -wal/-shm sidecars in data/
+    assert!(
+        !has_wal_or_shm_sidecars(&db_path),
+        "dashboard export must open SQLite strictly read-only without creating -wal/-shm"
+    );
+
+    for asset in ["index.html", "styles.css", "app.js", "data.json"] {
+        assert!(
+            out_dir.join(asset).is_file(),
+            "missing exported bundle file {asset}"
+        );
+    }
+
+    let raw_json = fs::read_to_string(out_dir.join("data.json")).unwrap();
+    let payload: DashboardPayload = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(payload.schema_version, DASHBOARD_SCHEMA_VERSION);
+    assert!(!payload.runs.is_empty());
+    assert!(!payload.host_envs.is_empty());
+    assert!(!payload.binaries.is_empty());
+    assert!(!payload.inputs.is_empty());
+    assert!(!payload.tests.is_empty());
+    assert!(!payload.trials.is_empty());
+    assert!(!payload.leaderboard.is_empty());
+    assert!(!payload.corpus_rates.is_empty());
+    assert!(!payload.pareto_slices.is_empty());
+    assert!(!payload.regression_series.is_empty());
+    assert!(!payload.safety_rows.is_empty());
+    assert_eq!(payload.hypothesis_gates.len(), 11);
+    assert_eq!(summary.trial_count, payload.trials.len());
+    assert_eq!(summary.hypothesis_gate_count, 11);
+
+    // Check per-trial sample / quantile / join / logical_gb_s fields
+    let first_ranked = payload
+        .trials
+        .iter()
+        .find(|t| t.valid_for_ranking && !t.timing.samples_ns.is_empty())
+        .expect("expected ranked trial with timing samples");
+    assert!(first_ranked.timing.median_ns > 0);
+    assert!(first_ranked.timing.min_ns > 0);
+    assert!(first_ranked.throughput.src_mp_s > 0.0);
+    assert!(first_ranked.logical_gb_s > 0.0);
+    assert!(!first_ranked.binary_spec_sha256.is_empty());
+    assert!(!first_ranked.input_spec_sha256.is_empty());
+    assert!(!first_ranked.test_spec_sha256.is_empty());
+    assert!(!first_ranked.host_env_sha256.is_empty());
+
+    // Check sorted facets
+    assert!(!payload.facets.tiers.is_empty());
+    assert!(!payload.facets.libraries.is_empty());
+    assert!(!payload.facets.formats.is_empty());
+    assert!(!payload.facets.threads.is_empty());
+
+    // Serve bundle via tiny_http on 127.0.0.1:0 and verify HTTP endpoints & path safety
+    let srv = DashboardServer::start(&out_dir, 0).unwrap();
+    assert!(srv.addr().starts_with("127.0.0.1:"));
+    let base = srv.url();
+
+    let cfg = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .build();
+    let agent: ureq::Agent = cfg.into();
+
+    let mut r_index = agent.get(&base).call().unwrap();
+    assert_eq!(r_index.status().as_u16(), 200);
+    assert_eq!(
+        r_index
+            .headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        r_index
+            .headers()
+            .get("X-Content-Type-Options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let html_body = r_index.body_mut().read_to_string().unwrap();
+    assert!(html_body.contains("libimg Benchmark Telemetry"));
+
+    let mut r_css = agent.get(&format!("{base}styles.css")).call().unwrap();
+    assert_eq!(r_css.status().as_u16(), 200);
+    assert_eq!(
+        r_css
+            .headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/css")
+    );
+    assert!(!r_css.body_mut().read_to_string().unwrap().is_empty());
+
+    let mut r_js = agent.get(&format!("{base}app.js")).call().unwrap();
+    assert_eq!(r_js.status().as_u16(), 200);
+    assert_eq!(
+        r_js.headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/javascript")
+    );
+    assert!(!r_js.body_mut().read_to_string().unwrap().is_empty());
+
+    let mut r_data = agent.get(&format!("{base}data.json")).call().unwrap();
+    assert_eq!(r_data.status().as_u16(), 200);
+    assert_eq!(
+        r_data
+            .headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let served_payload: DashboardPayload =
+        serde_json::from_str(&r_data.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(served_payload.trials.len(), payload.trials.len());
+
+    let mut r_health = agent.get(&format!("{base}healthz")).call().unwrap();
+    assert_eq!(r_health.status().as_u16(), 200);
+    assert_eq!(
+        r_health
+            .headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    assert!(
+        r_health
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+            .contains("\"ok\"")
+    );
+
+    // Path traversal / unknown routes must return 404
+    let r_traversal = agent.get(&format!("{base}../etc/passwd")).call().unwrap();
+    assert_eq!(r_traversal.status().as_u16(), 404);
+    let r_missing = agent.get(&format!("{base}nonexistent")).call().unwrap();
+    assert_eq!(r_missing.status().as_u16(), 404);
+}
+
+#[test]
+fn cli_dashboard_exports_bundle_without_serve() {
+    let root = repo_root();
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("cli_dash");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_libimg-bench"))
+        .args([
+            "dashboard",
+            "--db",
+            root.join("data/benchmarks.sqlite").to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(out_dir.join("data.json").is_file());
+    assert!(out_dir.join("index.html").is_file());
 }

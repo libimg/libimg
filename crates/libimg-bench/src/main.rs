@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use libimg_bench::dashboard::{
+    DashboardExportOptions, export_dashboard_bundle, serve_dashboard_blocking,
+};
 use libimg_bench::doctor::{CalibrationMode, DEFAULT_BUNDLE_PREFIX, DoctorOptions, run_doctor};
 use libimg_bench::ingest::ingest_paths;
 use libimg_bench::procure::{SliceFilter, procure_baselines, procure_corpus, sync_corpus};
@@ -43,6 +46,8 @@ enum TopCommand {
     Report(ReportArgs),
     /// Expand and execute declarative TrialSpec matrices across 4 passes & transports
     Run(RunArgs),
+    /// Export static dashboard bundle (`data.json`, `index.html`, `styles.css`, `app.js`) and optionally serve on 127.0.0.1
+    Dashboard(DashboardArgs),
     /// Headless stdio worker endpoint invoked over SSH
     Worker(WorkerArgs),
 }
@@ -55,6 +60,7 @@ enum BenchCommand {
     Ingest(IngestArgs),
     Report(ReportArgs),
     Run(RunArgs),
+    Dashboard(DashboardArgs),
     Worker(WorkerArgs),
 }
 
@@ -239,6 +245,22 @@ struct RunArgs {
 }
 
 #[derive(Args, Debug)]
+struct DashboardArgs {
+    /// SQLite telemetry database path (opened strictly read-only)
+    #[arg(long, default_value = "data/benchmarks.sqlite")]
+    db: PathBuf,
+    /// Output directory for static dashboard bundle (`index.html`, `styles.css`, `app.js`, `data.json`)
+    #[arg(long, default_value = "target/dashboard")]
+    out: PathBuf,
+    /// Start local 127.0.0.1 HTTP server after exporting dashboard bundle
+    #[arg(long)]
+    serve: bool,
+    /// TCP port for `--serve` (bound strictly to 127.0.0.1)
+    #[arg(long, default_value_t = 8787)]
+    port: u16,
+}
+
+#[derive(Args, Debug)]
 struct WorkerArgs {
     /// Run newline-delimited JSONL WorkerRequest/WorkerEvent protocol over stdin/stdout
     #[arg(long)]
@@ -274,6 +296,7 @@ fn run() -> Result<ExitCode> {
         TopCommand::Ingest(a) => BenchCommand::Ingest(a),
         TopCommand::Report(a) => BenchCommand::Report(a),
         TopCommand::Run(a) => BenchCommand::Run(a),
+        TopCommand::Dashboard(a) => BenchCommand::Dashboard(a),
         TopCommand::Worker(a) => BenchCommand::Worker(a),
     };
 
@@ -417,6 +440,17 @@ fn run() -> Result<ExitCode> {
                 seed: args.seed,
             })?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        BenchCommand::Dashboard(args) => {
+            let summary = export_dashboard_bundle(&DashboardExportOptions {
+                db_path: args.db,
+                out_dir: args.out.clone(),
+            })?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            if args.serve {
+                serve_dashboard_blocking(&args.out, args.port)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         BenchCommand::Worker(args) => {

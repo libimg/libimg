@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod dashboard;
 pub mod doctor;
 pub mod energy;
 pub mod ingest;
