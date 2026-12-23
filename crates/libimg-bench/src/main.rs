@@ -6,7 +6,9 @@ use libimg_bench::procure::{SliceFilter, procure_baselines, procure_corpus, sync
 use libimg_bench::report::{
     ReportFormat, ReportOptions, ReportView, generate_report, render_report,
 };
-use libimg_bench::runner::{run_stub, worker_stub};
+use libimg_bench::runner::{RunOptions, execute_run};
+use libimg_bench::worker::{exec_isolated_memory_trial_stdio, run_worker_stdio};
+use libimg_bench_schema::BenchTier;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,7 +17,7 @@ use std::process::ExitCode;
 #[command(
     name = "libimg-bench",
     version,
-    about = "Declarative benchmark harness CLI (doctor, procure, sync, ingest, report) for libimg"
+    about = "Declarative benchmark harness CLI (doctor, procure, sync, run, worker, ingest, report) for libimg"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,9 +41,9 @@ enum TopCommand {
     Ingest(IngestArgs),
     /// Query SQLite views, enforce tier/mode/host separation, and grade H1-H11 gates
     Report(ReportArgs),
-    /// Expand and execute declarative TrialSpec matrices (Step 3 hook)
+    /// Expand and execute declarative TrialSpec matrices across 4 passes & transports
     Run(RunArgs),
-    /// Headless stdio worker endpoint invoked over SSH (Step 3 hook)
+    /// Headless stdio worker endpoint invoked over SSH
     Worker(WorkerArgs),
 }
 
@@ -195,22 +197,61 @@ struct ReportArgs {
 
 #[derive(Args, Debug)]
 struct RunArgs {
+    /// Declarative suite TOML or TrialSpec JSON/JSONL file
     #[arg(long)]
     trials: PathBuf,
-    #[arg(long = "host", value_delimiter = ',')]
+    /// Comma-separated target hosts (`local` or `ssh://user@host`)
+    #[arg(long = "host", alias = "hosts", value_delimiter = ',')]
     hosts: Vec<String>,
+    /// Orthogonal passes to run (`timing,memory,pmu_energy,oracle`)
     #[arg(long = "passes", value_delimiter = ',')]
     passes: Vec<String>,
+    /// Baseline manifest TOML files or directories (`configs/bench/baselines`)
+    #[arg(long = "baselines")]
+    baselines: Vec<PathBuf>,
+    /// Local CAS & materialized corpus cache directory
+    #[arg(long, default_value = "data/corpus_cache")]
+    cache_dir: PathBuf,
+    /// Local scratch directory for worker lock and adapter artifacts
+    #[arg(long, default_value = "data/worker_tmp")]
+    work_dir: PathBuf,
+    /// Remote NVMe scratch directory for SSH `worker --stdio`
+    #[arg(long, default_value = "/opt/libimg-bench/corpus")]
+    remote_work_dir: PathBuf,
+    /// Optional tier filter (`micro_kernel`, `pipeline`, `e2e_serving`)
+    #[arg(long)]
+    tier: Option<String>,
+    /// Optional `*`-wildcard glob filter over trial IDs
+    #[arg(long)]
+    filter: Option<String>,
+    /// Skip binaries in matrix whose adapters are not yet present on the host
+    #[arg(long)]
+    allow_missing: bool,
+    /// Output JSONL path for validated BenchRecord telemetry
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Optional SQLite telemetry database to ingest results into atomically
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Deterministic PRNG seed for bootstrap CI & interleaved A/B ordering
+    #[arg(long)]
+    seed: Option<u64>,
 }
 
 #[derive(Args, Debug)]
 struct WorkerArgs {
+    /// Run newline-delimited JSONL WorkerRequest/WorkerEvent protocol over stdin/stdout
     #[arg(long)]
     stdio: bool,
+    /// Exclusive lock and scratch directory on local NVMe
     #[arg(long, default_value = "data/worker_tmp")]
     work_dir: PathBuf,
+    /// Optional materialized corpus root directory (defaults to work_dir)
+    #[arg(long)]
+    corpus_dir: Option<PathBuf>,
+    /// Internal isolated child-process memory probe mode (reads MemChildRequest from stdin)
+    #[arg(long, hide = true)]
+    exec_mem_trial: bool,
 }
 
 fn main() -> ExitCode {
@@ -346,13 +387,40 @@ fn run() -> Result<ExitCode> {
             }
         }
         BenchCommand::Run(args) => {
-            let rep = run_stub(&args.trials, &args.hosts, &args.passes, args.out.as_deref())?;
+            let tier_filter = match args.tier.as_deref() {
+                None => None,
+                Some("micro_kernel") => Some(BenchTier::MicroKernel),
+                Some("pipeline") => Some(BenchTier::Pipeline),
+                Some("e2e_serving") => Some(BenchTier::E2eServing),
+                Some(other) => bail!("unsupported --tier '{other}'"),
+            };
+            let rep = execute_run(&RunOptions {
+                trials_path: args.trials,
+                hosts: args.hosts,
+                passes: args.passes,
+                baselines_paths: args.baselines,
+                cache_dir: args.cache_dir,
+                work_dir: args.work_dir,
+                remote_work_dir: args.remote_work_dir,
+                tier_filter,
+                filter_glob: args.filter,
+                allow_missing_binaries: args.allow_missing,
+                out_path: args.out,
+                db_path: args.db,
+                seed: args.seed,
+            })?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
             Ok(ExitCode::SUCCESS)
         }
         BenchCommand::Worker(args) => {
-            let msg = worker_stub(args.stdio, &args.work_dir)?;
-            println!("{msg}");
+            if args.exec_mem_trial {
+                exec_isolated_memory_trial_stdio()?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !args.stdio {
+                bail!("libimg-bench worker requires --stdio");
+            }
+            run_worker_stdio(&args.work_dir, args.corpus_dir.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
     }

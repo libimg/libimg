@@ -1,9 +1,30 @@
+use crate::adapters::resolve_adapter;
+use crate::doctor::{CalibrationMode, DEFAULT_BUNDLE_PREFIX, DoctorOptions, probe_local_host};
+use crate::ingest::{BenchRecord, ingest_paths};
+use crate::procure::{
+    CorpusAssetEntry, CorpusManifest, SliceFilter, entry_to_input_spec, posix_shell_quote,
+    procure_corpus, validate_ssh_target,
+};
+use crate::stats::interleave_ab_indices;
+use crate::worker::{
+    BenchPass, ProtocolOverrides, WorkerEvent, WorkerHostLock, WorkerRequest, execute_trial_locally,
+};
 use anyhow::{Context, Result, bail};
-use libimg_bench_schema::{BenchTier, ComparisonMode, CorpusSlice, OracleClass};
+use chrono::Utc;
+use libimg_bench_schema::{
+    BaselineManifest, BenchTier, BinarySpec, BuildProvenance, CachePolicy, ComparisonMode,
+    CorpusSlice, DagNodeSpec, ExecutionConfig, FairnessTier, HostEnvSpec, MathContract,
+    OperationKind, OperationSpec, OracleClass, OracleSpec, ResourceBudget, ResultsSpec,
+    RunMetadata, SCHEMA_VERSION_V1, TestSpec, TransportProfile, TransportSpec, TrialSpec,
+    UnsafeTier,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 pub const SUITE_SCHEMA_VERSION_V1: &str = "libimg.bench.suite.v1";
 
@@ -55,6 +76,10 @@ pub struct SuiteOperation {
 pub struct SuiteOracle {
     pub class: Option<OracleClass>,
     pub reference_id: Option<String>,
+    #[serde(default)]
+    pub metrics: Vec<String>,
+    #[serde(default)]
+    pub thresholds: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,52 +113,1092 @@ impl SuiteFile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunStubReport {
-    pub status: String,
-    pub trials_path: String,
-    pub suite_id: Option<String>,
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub trials_path: PathBuf,
     pub hosts: Vec<String>,
     pub passes: Vec<String>,
-    pub out_path: Option<String>,
-    pub message: String,
+    pub baselines_paths: Vec<PathBuf>,
+    pub cache_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub remote_work_dir: PathBuf,
+    pub tier_filter: Option<BenchTier>,
+    pub filter_glob: Option<String>,
+    pub allow_missing_binaries: bool,
+    pub out_path: Option<PathBuf>,
+    pub db_path: Option<PathBuf>,
+    pub seed: Option<u64>,
 }
 
-pub fn run_stub(
-    trials_path: &Path,
-    hosts: &[String],
-    passes: &[String],
-    out_path: Option<&Path>,
-) -> Result<RunStubReport> {
-    let raw = fs::read_to_string(trials_path)
-        .with_context(|| format!("reading trials/suite file {}", trials_path.display()))?;
-    let suite_id = if trials_path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
-    {
-        Some(SuiteFile::from_toml_str(&raw)?.suite_id)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub status: String,
+    pub run_id: String,
+    pub suite_id: String,
+    pub trials_executed: usize,
+    pub trials_skipped: usize,
+    pub results_valid_for_ranking: usize,
+    pub out_path: Option<String>,
+    pub db_path: Option<String>,
+    pub hosts: Vec<String>,
+    pub passes: Vec<BenchPass>,
+    pub skipped_binaries: Vec<String>,
+    pub results: Vec<ResultsSpec>,
+}
+
+struct PlannedTrial {
+    trial: TrialSpec,
+    asset_rel_path: String,
+}
+
+pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
+    let passes = BenchPass::parse_list(&opts.passes)?;
+    let hosts = if opts.hosts.is_empty() {
+        vec!["local".to_string()]
     } else {
-        None
+        opts.hosts.clone()
     };
 
-    Ok(RunStubReport {
-        status: "step3_not_implemented".to_string(),
-        trials_path: trials_path.to_string_lossy().to_string(),
+    let raw = fs::read_to_string(&opts.trials_path)
+        .with_context(|| format!("reading trials/suite file {}", opts.trials_path.display()))?;
+    let is_toml = opts
+        .trials_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+
+    let git_sha = current_git_sha();
+    let started_at_utc = Utc::now().to_rfc3339();
+    let run_id = format!("run-{}", Utc::now().format("%Y%m%dT%H%M%SZ"));
+    let seed = opts.seed.unwrap_or_else(|| derive_seed(&run_id));
+
+    let mut all_results: Vec<ResultsSpec> = Vec::new();
+    let mut emitted_hosts: BTreeMap<String, HostEnvSpec> = BTreeMap::new();
+    let mut emitted_binaries: BTreeMap<String, BinarySpec> = BTreeMap::new();
+    let mut emitted_inputs: BTreeMap<String, libimg_bench_schema::InputSpec> = BTreeMap::new();
+    let mut emitted_tests: BTreeMap<String, TestSpec> = BTreeMap::new();
+    let mut emitted_trials: Vec<TrialSpec> = Vec::new();
+    let mut skipped_binaries = BTreeSet::new();
+    let mut trials_skipped = 0usize;
+
+    let (suite_id, corpus_slice, protocol_overrides) = if is_toml {
+        let suite = SuiteFile::from_toml_str(&raw)?;
+        let protocol_ov = ProtocolOverrides {
+            warmup_ms: suite
+                .test
+                .protocol
+                .get("warmup_ms")
+                .and_then(|v| v.as_u64()),
+            min_sample_ms: suite
+                .test
+                .protocol
+                .get("min_sample_ms")
+                .and_then(|v| v.as_u64()),
+            max_sample_ms: suite
+                .test
+                .protocol
+                .get("max_sample_ms")
+                .and_then(|v| v.as_u64()),
+        };
+
+        // Ensure local corpus cache is materialized
+        let manifest_path =
+            resolve_relative_to_ancestors(&suite.inputs.manifest, &opts.trials_path);
+        let manifest_raw = fs::read_to_string(&manifest_path)
+            .with_context(|| format!("reading corpus manifest {}", manifest_path.display()))?;
+        let manifest = CorpusManifest::from_toml_str(&manifest_raw)?;
+        let slice_filter = if suite.inputs.assets.is_empty() {
+            match suite.inputs.corpus_slice {
+                CorpusSlice::CiFast => SliceFilter::CiFast,
+                CorpusSlice::Full => SliceFilter::Full,
+                CorpusSlice::Adversarial => SliceFilter::Adversarial,
+            }
+        } else {
+            SliceFilter::All
+        };
+        let _proc = procure_corpus(
+            &manifest_path,
+            &opts.cache_dir,
+            slice_filter,
+            &suite.inputs.assets,
+            None,
+        )?;
+
+        let selected_entries = select_suite_assets(&manifest, &suite)?;
+        let baseline_map = load_binary_specs(&opts.baselines_paths, Some(&opts.trials_path))?;
+        let transport_spec = build_transport_spec(&suite.inputs.transport)?;
+        let test_spec = build_test_spec(&suite.test)?;
+
+        if let Some(tf) = opts.tier_filter
+            && test_spec.tier != tf
+        {
+            bail!(
+                "suite '{}' tier {:?} filtered out by --tier {:?}",
+                suite.suite_id,
+                test_spec.tier,
+                tf
+            );
+        }
+
+        let warmup_iters = u32::try_from(
+            suite
+                .test
+                .protocol
+                .get("warmup_iters")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1),
+        )
+        .unwrap_or(1)
+        .max(1);
+        let min_samples = u32::try_from(
+            suite
+                .test
+                .protocol
+                .get("timed_runs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(match test_spec.tier {
+                    BenchTier::MicroKernel => 31,
+                    BenchTier::Pipeline => 15,
+                    BenchTier::E2eServing => 10,
+                }),
+        )
+        .unwrap_or(15)
+        .max(1);
+
+        let threads_list = if suite.matrix.inner_threads_n.is_empty() {
+            vec![1]
+        } else {
+            suite.matrix.inner_threads_n.clone()
+        };
+
+        for host in &hosts {
+            if is_local_host(host) {
+                let _lock = WorkerHostLock::acquire(&opts.work_dir)?;
+                let doc = probe_local_host(&DoctorOptions {
+                    hosts: vec!["local".to_string()],
+                    bundle_prefix: PathBuf::from(DEFAULT_BUNDLE_PREFIX),
+                    calibration: CalibrationMode::Quick,
+                    baseline_paths: Vec::new(),
+                })?;
+                let host_env = doc.host_env;
+
+                let mut planned = Vec::new();
+                for bin_id in &suite.matrix.binaries {
+                    let Some(bin_spec) = baseline_map.get(bin_id).cloned() else {
+                        if opts.allow_missing_binaries {
+                            skipped_binaries.insert(bin_id.clone());
+                            continue;
+                        }
+                        bail!("binary '{bin_id}' not found in baseline manifests");
+                    };
+                    if resolve_adapter(&bin_spec, &opts.work_dir)?.is_none() {
+                        if opts.allow_missing_binaries {
+                            skipped_binaries.insert(bin_id.clone());
+                            continue;
+                        }
+                        bail!("binary '{bin_id}' adapter unavailable on host '{host}'");
+                    }
+
+                    for entry in &selected_entries {
+                        let mut input_spec = entry_to_input_spec(entry)?;
+                        input_spec.transport = transport_spec.clone();
+                        for &th in &threads_list {
+                            let trial_id = format!(
+                                "{}__{}__{}__t{th}",
+                                suite.suite_id, bin_id, entry.asset_id
+                            );
+                            if let Some(ref pat) = opts.filter_glob
+                                && !glob_match(pat, &trial_id)
+                            {
+                                trials_skipped += 1;
+                                continue;
+                            }
+                            let exec = ExecutionConfig {
+                                threads: th,
+                                worker_pool_m: 1,
+                                inner_threads_n: th,
+                                warmup_iters,
+                                min_samples,
+                                target_rel_ci_pct: 5.0,
+                                max_wall_s: (test_spec.budget.max_wall_ms as f64 / 1000.0).max(5.0),
+                                cpu_pinning: "none".to_string(),
+                                interleave_order: "seeded_ab".to_string(),
+                                cache_policy: CachePolicy {
+                                    op_cache_bytes: 0,
+                                    tile_cache_bytes: 0,
+                                    rep_cache_multiple: None,
+                                },
+                            };
+                            let trial = TrialSpec::build(
+                                trial_id,
+                                bin_spec.clone(),
+                                input_spec.clone(),
+                                test_spec.clone(),
+                                host_env.clone(),
+                                exec,
+                            )?;
+                            planned.push(PlannedTrial {
+                                trial,
+                                asset_rel_path: entry.rel_path.clone(),
+                            });
+                        }
+                    }
+                }
+
+                let order = interleave_ab_indices(&planned, seed, |p| {
+                    (
+                        p.trial.test.test_id.clone(),
+                        p.trial.input.input_id.clone(),
+                        p.trial.execution.threads,
+                        p.trial.binary.binary_id.clone(),
+                    )
+                });
+                let corpus_root = opts.cache_dir.clone();
+                for idx in order {
+                    let p = &planned[idx];
+                    let asset_path = corpus_root.join(&p.asset_rel_path);
+                    let res = execute_trial_locally(
+                        &run_id,
+                        &p.trial,
+                        &passes,
+                        &asset_path,
+                        &opts.work_dir,
+                        &protocol_ov,
+                        seed,
+                    )?;
+                    record_dimensions(
+                        &p.trial,
+                        &mut emitted_hosts,
+                        &mut emitted_binaries,
+                        &mut emitted_inputs,
+                        &mut emitted_tests,
+                    )?;
+                    emitted_trials.push(p.trial.clone());
+                    all_results.push(res);
+                }
+            } else {
+                // Remote SSH worker execution via JSONL stdio
+                let batch = run_suite_over_ssh_worker(SshWorkerRunReq {
+                    host,
+                    remote_work_dir: &opts.remote_work_dir,
+                    run_id: &run_id,
+                    suite: &suite,
+                    selected_entries: &selected_entries,
+                    baseline_map: &baseline_map,
+                    transport_spec: &transport_spec,
+                    test_spec: &test_spec,
+                    threads_list: &threads_list,
+                    warmup_iters,
+                    min_samples,
+                    passes: &passes,
+                    protocol_ov: &protocol_ov,
+                    seed,
+                    filter_glob: opts.filter_glob.as_deref(),
+                    allow_missing_binaries: opts.allow_missing_binaries,
+                })?;
+                let h_sha = batch.host_env.canonical_sha256()?;
+                emitted_hosts.insert(h_sha, batch.host_env);
+                for b in batch.skipped {
+                    skipped_binaries.insert(b);
+                }
+                for t in batch.trials {
+                    record_dimensions(
+                        &t,
+                        &mut emitted_hosts,
+                        &mut emitted_binaries,
+                        &mut emitted_inputs,
+                        &mut emitted_tests,
+                    )?;
+                    emitted_trials.push(t);
+                }
+                all_results.extend(batch.results);
+            }
+        }
+        (suite.suite_id, suite.inputs.corpus_slice, protocol_ov)
+    } else {
+        // Explicit TrialSpec JSON / JSONL file
+        let trials = load_explicit_trials(&raw)?;
+        let protocol_ov = ProtocolOverrides::default();
+        let corpus_root = opts.cache_dir.clone();
+        let _lock = WorkerHostLock::acquire(&opts.work_dir)?;
+
+        let order = interleave_ab_indices(&trials, seed, |t| {
+            (
+                t.test.test_id.clone(),
+                t.input.input_id.clone(),
+                t.execution.threads,
+                t.binary.binary_id.clone(),
+            )
+        });
+        for idx in order {
+            let trial = &trials[idx];
+            if let Some(tf) = opts.tier_filter
+                && trial.test.tier != tf
+            {
+                trials_skipped += 1;
+                continue;
+            }
+            if let Some(ref pat) = opts.filter_glob
+                && !glob_match(pat, &trial.trial_id)
+            {
+                trials_skipped += 1;
+                continue;
+            }
+            let asset_path = resolve_explicit_asset_path(
+                &corpus_root,
+                &trial.input.assets[0].asset_id,
+                &trial.input.assets[0].sha256,
+            )?;
+            let res = execute_trial_locally(
+                &run_id,
+                trial,
+                &passes,
+                &asset_path,
+                &opts.work_dir,
+                &protocol_ov,
+                seed,
+            )?;
+            record_dimensions(
+                trial,
+                &mut emitted_hosts,
+                &mut emitted_binaries,
+                &mut emitted_inputs,
+                &mut emitted_tests,
+            )?;
+            emitted_trials.push(trial.clone());
+            all_results.push(res);
+        }
+        let sid = trials
+            .first()
+            .map_or_else(|| "explicit_trials".to_string(), |t| t.test.test_id.clone());
+        let slice = trials
+            .first()
+            .map_or(CorpusSlice::CiFast, |t| t.input.corpus_slice);
+        (sid, slice, protocol_ov)
+    };
+    let _ = protocol_overrides;
+
+    let finished_at_utc = Utc::now().to_rfc3339();
+    let run_meta = RunMetadata {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        run_id: run_id.clone(),
+        started_at_utc,
+        finished_at_utc: Some(finished_at_utc),
+        git_sha,
+        suite_id: suite_id.clone(),
+        corpus_slice,
+        notes: None,
+    };
+    run_meta.validate()?;
+
+    let mut records = Vec::new();
+    for h in emitted_hosts.into_values() {
+        records.push(BenchRecord::HostEnv(Box::new(h)));
+    }
+    for b in emitted_binaries.into_values() {
+        records.push(BenchRecord::Binary(Box::new(b)));
+    }
+    for i in emitted_inputs.into_values() {
+        records.push(BenchRecord::Input(Box::new(i)));
+    }
+    for t in emitted_tests.into_values() {
+        records.push(BenchRecord::Test(Box::new(t)));
+    }
+    records.push(BenchRecord::Run(Box::new(run_meta)));
+    for tr in &emitted_trials {
+        records.push(BenchRecord::Trial(Box::new(tr.clone())));
+    }
+    for res in &all_results {
+        records.push(BenchRecord::Result(Box::new(res.clone())));
+    }
+
+    if let Some(ref out_p) = opts.out_path {
+        write_records_jsonl(out_p, &records)?;
+        if let Some(ref db_p) = opts.db_path {
+            ingest_paths(std::slice::from_ref(out_p), db_p, Some(&run_id))?;
+        }
+    } else if let Some(ref db_p) = opts.db_path {
+        let tmp = tempfile::Builder::new().suffix(".jsonl").tempfile()?;
+        write_records_jsonl(tmp.path(), &records)?;
+        ingest_paths(&[tmp.path().to_path_buf()], db_p, Some(&run_id))?;
+    }
+
+    let valid_count = all_results.iter().filter(|r| r.valid_for_ranking).count();
+    Ok(RunSummary {
+        status: "ok".to_string(),
+        run_id,
         suite_id,
-        hosts: hosts.to_vec(),
-        passes: passes.to_vec(),
-        out_path: out_path.map(|p| p.to_string_lossy().to_string()),
-        message: "Suite validated; multi-pass trial execution (`run`) is scheduled for Step 3."
-            .to_string(),
+        trials_executed: all_results.len(),
+        trials_skipped,
+        results_valid_for_ranking: valid_count,
+        out_path: opts
+            .out_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
+        db_path: opts
+            .db_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
+        hosts,
+        passes,
+        skipped_binaries: skipped_binaries.into_iter().collect(),
+        results: all_results,
     })
 }
 
-pub fn worker_stub(stdio: bool, work_dir: &Path) -> Result<String> {
-    let payload = serde_json::json!({
-        "status": "step3_not_implemented",
-        "stdio": stdio,
-        "work_dir": work_dir.to_string_lossy(),
-        "message": "Headless stdio worker endpoint (`worker`) is scheduled for Step 3."
+struct SshWorkerRunReq<'a> {
+    host: &'a str,
+    remote_work_dir: &'a Path,
+    run_id: &'a str,
+    suite: &'a SuiteFile,
+    selected_entries: &'a [CorpusAssetEntry],
+    baseline_map: &'a BTreeMap<String, BinarySpec>,
+    transport_spec: &'a TransportSpec,
+    test_spec: &'a TestSpec,
+    threads_list: &'a [u32],
+    warmup_iters: u32,
+    min_samples: u32,
+    passes: &'a [BenchPass],
+    protocol_ov: &'a ProtocolOverrides,
+    seed: u64,
+    filter_glob: Option<&'a str>,
+    allow_missing_binaries: bool,
+}
+
+struct SshWorkerBatch {
+    host_env: HostEnvSpec,
+    results: Vec<ResultsSpec>,
+    trials: Vec<TrialSpec>,
+    skipped: Vec<String>,
+}
+
+fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch> {
+    let SshWorkerRunReq {
+        host,
+        remote_work_dir,
+        run_id,
+        suite,
+        selected_entries,
+        baseline_map,
+        transport_spec,
+        test_spec,
+        threads_list,
+        warmup_iters,
+        min_samples,
+        passes,
+        protocol_ov,
+        seed,
+        filter_glob,
+        allow_missing_binaries,
+    } = req;
+    let raw_target = host.strip_prefix("ssh://").unwrap_or(host);
+    let ssh_target = validate_ssh_target(raw_target)?;
+    let remote_dir_q = posix_shell_quote(&remote_work_dir.to_string_lossy());
+    let remote_cmd = format!("libimg-bench worker --stdio --work-dir {remote_dir_q}");
+
+    let mut child = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "--",
+            ssh_target,
+            &remote_cmd,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning ssh worker on {ssh_target}"))?;
+
+    let mut stdin = BufWriter::new(child.stdin.take().context("missing ssh worker stdin")?);
+    let mut stdout = BufReader::new(child.stdout.take().context("missing ssh worker stdout")?);
+
+    // 1. Probe remote HostEnvSpec
+    send_worker_req(&mut stdin, &WorkerRequest::ProbeHost)?;
+    let host_env = match read_worker_event(&mut stdout)? {
+        WorkerEvent::HostProbed { host_env, .. } => *host_env,
+        other => bail!("expected HostProbed from remote worker, got {other:?}"),
+    };
+
+    let mut planned = Vec::new();
+    let mut skipped = Vec::new();
+    for bin_id in &suite.matrix.binaries {
+        let Some(bin_spec) = baseline_map.get(bin_id).cloned() else {
+            if allow_missing_binaries {
+                skipped.push(bin_id.clone());
+                continue;
+            }
+            bail!("binary '{bin_id}' not found in baseline manifests");
+        };
+        for entry in selected_entries {
+            let mut input_spec = entry_to_input_spec(entry)?;
+            input_spec.transport = transport_spec.clone();
+            for &th in threads_list {
+                let trial_id = format!("{}__{}__{}__t{th}", suite.suite_id, bin_id, entry.asset_id);
+                if let Some(pat) = filter_glob
+                    && !glob_match(pat, &trial_id)
+                {
+                    continue;
+                }
+                let exec = ExecutionConfig {
+                    threads: th,
+                    worker_pool_m: 1,
+                    inner_threads_n: th,
+                    warmup_iters,
+                    min_samples,
+                    target_rel_ci_pct: 5.0,
+                    max_wall_s: (test_spec.budget.max_wall_ms as f64 / 1000.0).max(5.0),
+                    cpu_pinning: "none".to_string(),
+                    interleave_order: "seeded_ab".to_string(),
+                    cache_policy: CachePolicy {
+                        op_cache_bytes: 0,
+                        tile_cache_bytes: 0,
+                        rep_cache_multiple: None,
+                    },
+                };
+                let trial = TrialSpec::build(
+                    trial_id,
+                    bin_spec.clone(),
+                    input_spec.clone(),
+                    test_spec.clone(),
+                    host_env.clone(),
+                    exec,
+                )?;
+                planned.push(PlannedTrial {
+                    trial,
+                    asset_rel_path: entry.rel_path.clone(),
+                });
+            }
+        }
+    }
+
+    let order = interleave_ab_indices(&planned, seed, |p| {
+        (
+            p.trial.test.test_id.clone(),
+            p.trial.input.input_id.clone(),
+            p.trial.execution.threads,
+            p.trial.binary.binary_id.clone(),
+        )
     });
-    Ok(serde_json::to_string_pretty(&payload)?)
+
+    let mut results = Vec::new();
+    let mut trials = Vec::new();
+    for idx in order {
+        let p = &planned[idx];
+        send_worker_req(
+            &mut stdin,
+            &WorkerRequest::ExecuteTrial {
+                run_id: run_id.to_string(),
+                trial: Box::new(p.trial.clone()),
+                passes: passes.to_vec(),
+                asset_rel_path: p.asset_rel_path.clone(),
+                protocol: protocol_ov.clone(),
+                seed,
+            },
+        )?;
+        loop {
+            match read_worker_event(&mut stdout)? {
+                WorkerEvent::TrialStarted { .. } => continue,
+                WorkerEvent::TrialResult { result } => {
+                    result.validate()?;
+                    trials.push(p.trial.clone());
+                    results.push(*result);
+                    break;
+                }
+                WorkerEvent::TrialError { trial_id, error } => {
+                    if allow_missing_binaries && error.contains("is not available on this host") {
+                        skipped.push(p.trial.binary.binary_id.clone());
+                        break;
+                    }
+                    bail!("remote trial '{trial_id}' failed: {error}");
+                }
+                other => bail!("unexpected worker event: {other:?}"),
+            }
+        }
+    }
+
+    send_worker_req(&mut stdin, &WorkerRequest::Shutdown)?;
+    let _ = child.wait();
+    Ok(SshWorkerBatch {
+        host_env,
+        results,
+        trials,
+        skipped,
+    })
+}
+
+fn send_worker_req<W: Write>(w: &mut W, req: &WorkerRequest) -> Result<()> {
+    serde_json::to_writer(&mut *w, req)?;
+    w.write_all(b"\n")?;
+    w.flush()?;
+    Ok(())
+}
+
+fn read_worker_event<R: BufRead>(r: &mut R) -> Result<WorkerEvent> {
+    let mut line = String::new();
+    let n = r.read_line(&mut line)?;
+    if n == 0 {
+        bail!("unexpected EOF from remote worker stdout");
+    }
+    serde_json::from_str(line.trim()).context("parsing WorkerEvent JSON from remote worker")
+}
+
+fn write_records_jsonl(path: &Path, records: &[BenchRecord]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    for rec in records {
+        serde_json::to_writer(&mut w, rec)?;
+        w.write_all(b"\n")?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn record_dimensions(
+    trial: &TrialSpec,
+    hosts: &mut BTreeMap<String, HostEnvSpec>,
+    binaries: &mut BTreeMap<String, BinarySpec>,
+    inputs: &mut BTreeMap<String, libimg_bench_schema::InputSpec>,
+    tests: &mut BTreeMap<String, TestSpec>,
+) -> Result<()> {
+    hosts.insert(trial.host_env_sha256.clone(), trial.host_env.clone());
+    binaries.insert(trial.binary_spec_sha256.clone(), trial.binary.clone());
+    inputs.insert(trial.input_spec_sha256.clone(), trial.input.clone());
+    tests.insert(trial.test_spec_sha256.clone(), trial.test.clone());
+    Ok(())
+}
+
+fn is_local_host(target: &str) -> bool {
+    let t = target.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("local") || t == "localhost"
+}
+
+fn select_suite_assets(
+    manifest: &CorpusManifest,
+    suite: &SuiteFile,
+) -> Result<Vec<CorpusAssetEntry>> {
+    if !suite.inputs.assets.is_empty() {
+        let wanted: BTreeSet<&str> = suite.inputs.assets.iter().map(String::as_str).collect();
+        let selected: Vec<CorpusAssetEntry> = manifest
+            .assets
+            .iter()
+            .filter(|a| wanted.contains(a.asset_id.as_str()))
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            bail!("suite inputs.assets matched zero entries in corpus manifest");
+        }
+        return Ok(selected);
+    }
+    let selected: Vec<CorpusAssetEntry> = manifest
+        .assets
+        .iter()
+        .filter(|a| a.slice == suite.inputs.corpus_slice)
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        bail!("suite corpus_slice matched zero entries");
+    }
+    Ok(selected)
+}
+
+fn load_binary_specs(
+    paths: &[PathBuf],
+    anchor_file: Option<&Path>,
+) -> Result<BTreeMap<String, BinarySpec>> {
+    let mut map = BTreeMap::new();
+    // Always register built-in reference oracle target for self-tests and baseline verification.
+    let ref_bin = reference_binary_spec();
+    map.insert(ref_bin.binary_id.clone(), ref_bin);
+
+    let effective_paths = if paths.is_empty() {
+        let default_dir = PathBuf::from("configs/bench/baselines");
+        if default_dir.is_dir() {
+            vec![default_dir]
+        } else if let Some(anchor) = anchor_file {
+            let mut found = Vec::new();
+            for anc in anchor.ancestors() {
+                let cand = anc.join("configs/bench/baselines");
+                if cand.is_dir() {
+                    found.push(cand);
+                    break;
+                }
+            }
+            found
+        } else {
+            Vec::new()
+        }
+    } else {
+        paths.to_vec()
+    };
+
+    for p in effective_paths {
+        if p.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(&p)?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|x| x.extension().is_some_and(|e| e == "toml"))
+                .collect();
+            entries.sort();
+            for file in entries {
+                let raw = fs::read_to_string(&file)?;
+                let m = BaselineManifest::from_toml_str(&raw)
+                    .with_context(|| format!("loading baseline manifest {}", file.display()))?;
+                for b in m.binaries {
+                    map.insert(b.binary_id.clone(), b);
+                }
+            }
+        } else if p.is_file() {
+            let raw = fs::read_to_string(&p)?;
+            let m = BaselineManifest::from_toml_str(&raw)
+                .with_context(|| format!("loading baseline manifest {}", p.display()))?;
+            for b in m.binaries {
+                map.insert(b.binary_id.clone(), b);
+            }
+        }
+    }
+    Ok(map)
+}
+
+pub fn reference_binary_spec() -> BinarySpec {
+    BinarySpec {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        binary_id: "libimg-bench-ref".to_string(),
+        library_name: "libimg-bench-ref".to_string(),
+        version_or_commit: env!("CARGO_PKG_VERSION").to_string(),
+        license: "MIT OR Apache-2.0".to_string(),
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        fairness_tier: FairnessTier::PureSafe,
+        build: BuildProvenance {
+            compiler: "rustc 1.93.0".to_string(),
+            opt_level: "3".to_string(),
+            lto: "thin".to_string(),
+            codegen_units: Some(1),
+            target_cpu: std::env::consts::ARCH.to_string(),
+            pgo: None,
+            allocator: "system".to_string(),
+            linked_deps: vec![],
+            wasm_artifact: None,
+            git_commit: None,
+            git_dirty: None,
+            target_triple: None,
+            rustflags: None,
+            cflags: None,
+            cxxflags: None,
+            features: vec![],
+            binary_sha256: None,
+            build_timestamp_utc: None,
+        },
+        runtime_tuning: BTreeMap::new(),
+        invocation_args: vec![],
+        env_overrides: BTreeMap::new(),
+    }
+}
+
+fn build_transport_spec(raw: &BTreeMap<String, serde_json::Value>) -> Result<TransportSpec> {
+    let profile = match raw
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("T_mem")
+    {
+        "T_mem" => TransportProfile::TMem,
+        "T_warm_fs" => TransportProfile::TWarmFs,
+        "T_cold_ooc" => TransportProfile::TColdOoc,
+        "T_stream" => TransportProfile::TStream,
+        "T_range_http" => TransportProfile::TRangeHttp,
+        other => bail!("unsupported transport.profile '{other}'"),
+    };
+    Ok(TransportSpec {
+        profile,
+        api: raw
+            .get("api")
+            .and_then(|v| v.as_str())
+            .unwrap_or("slice")
+            .to_string(),
+        chunk_bytes: raw.get("chunk_bytes").and_then(|v| v.as_u64()),
+        rtt_ms: raw.get("rtt_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        bandwidth_mbps: raw.get("bandwidth_mbps").and_then(|v| v.as_f64()),
+        coalesce_max_gap_bytes: raw
+            .get("coalesce_max_gap_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        cold_evict: raw
+            .get("cold_evict")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(profile == TransportProfile::TColdOoc),
+        verify_mincore_zero: raw
+            .get("verify_mincore_zero")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        cgroup_memory_max_bytes: raw.get("cgroup_memory_max_bytes").and_then(|v| v.as_u64()),
+    })
+}
+
+fn build_test_spec(st: &SuiteTest) -> Result<TestSpec> {
+    let math_contract = MathContract {
+        working_precision: st
+            .math_contract
+            .get("working_precision")
+            .and_then(|v| v.as_str())
+            .unwrap_or("f32")
+            .to_string(),
+        transfer_space: st
+            .math_contract
+            .get("transfer_space")
+            .and_then(|v| v.as_str())
+            .unwrap_or("encoded_srgb")
+            .to_string(),
+        alpha_mode: st
+            .math_contract
+            .get("alpha_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("straight")
+            .to_string(),
+        filter: None,
+        allow_shrink_on_load: st
+            .math_contract
+            .get("allow_shrink_on_load")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        allow_fast_dct_or_upsample: st
+            .math_contract
+            .get("allow_fast_dct_or_upsample")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    };
+
+    let mut nodes: Vec<DagNodeSpec> = Vec::new();
+    let mut edges = Vec::new();
+    for (idx, raw_node) in st.operation.nodes.iter().enumerate() {
+        let id = raw_node
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("n{idx}"));
+        let op = raw_node
+            .get("op")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "decode".to_string());
+        let mut params = raw_node.clone();
+        params.remove("id");
+        params.remove("op");
+        params.remove("in");
+        if idx > 0 {
+            edges.push([nodes[idx - 1].id.clone(), id.clone()]);
+        }
+        nodes.push(DagNodeSpec { id, op, params });
+    }
+    if nodes.is_empty() {
+        nodes.push(DagNodeSpec {
+            id: "n0".to_string(),
+            op: "decode".to_string(),
+            params: BTreeMap::new(),
+        });
+    }
+
+    let oracle_class = st.oracle.class.unwrap_or(OracleClass::Class2);
+    let metrics = if st.oracle.metrics.is_empty() {
+        vec![match oracle_class {
+            OracleClass::Class1 => "sha256".to_string(),
+            OracleClass::Class2 => "max_abs_err".to_string(),
+            OracleClass::Class3 => "de00_p95".to_string(),
+            OracleClass::Class4 => "ssim".to_string(),
+            OracleClass::Class5 => "max_rel_err".to_string(),
+        }]
+    } else {
+        st.oracle.metrics.clone()
+    };
+
+    let sb = st.safety_budget.as_ref();
+    let budget = ResourceBudget {
+        max_live_bytes: sb
+            .and_then(|m| m.get("max_live_bytes"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(128 * 1024 * 1024),
+        max_total_bytes: sb
+            .and_then(|m| m.get("max_total_bytes"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(512 * 1024 * 1024),
+        max_bytes_read: sb
+            .and_then(|m| m.get("max_bytes_read"))
+            .and_then(|v| v.as_u64()),
+        max_wall_ms: sb
+            .and_then(|m| m.get("max_wall_ms"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5000),
+        max_scans: sb
+            .and_then(|m| m.get("max_scans"))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok()),
+        max_frames: sb
+            .and_then(|m| m.get("max_frames"))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok()),
+    };
+
+    let spec = TestSpec {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        test_id: st.test_id.clone(),
+        tier: st.tier,
+        comparison_mode: st.comparison_mode,
+        math_contract,
+        operation: OperationSpec {
+            kind: OperationKind::BuiltinDag,
+            nodes,
+            edges,
+            compiled_kernel: None,
+        },
+        multi_rep: None,
+        oracle: OracleSpec {
+            class: oracle_class,
+            metrics,
+            thresholds: st.oracle.thresholds.clone(),
+        },
+        budget,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
+fn load_explicit_trials(raw: &str) -> Result<Vec<TrialSpec>> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        if let Ok(list) = serde_json::from_str::<Vec<TrialSpec>>(trimmed) {
+            return Ok(list);
+        }
+        if let Ok(one) = serde_json::from_str::<TrialSpec>(trimmed) {
+            return Ok(vec![one]);
+        }
+    }
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let tr: TrialSpec = serde_json::from_str(t)
+            .with_context(|| format!("parsing TrialSpec JSONL line {}", idx + 1))?;
+        tr.validate()?;
+        out.push(tr);
+    }
+    if out.is_empty() {
+        bail!("no TrialSpec records found in explicit trials file");
+    }
+    Ok(out)
+}
+
+fn resolve_explicit_asset_path(
+    corpus_root: &Path,
+    asset_id: &str,
+    sha256: &str,
+) -> Result<PathBuf> {
+    let direct = corpus_root.join(asset_id);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let sha_p = corpus_root.join("sha256").join(sha256);
+    if sha_p.is_file() {
+        return Ok(sha_p);
+    }
+    let cas_p = corpus_root.join("cas").join(sha256);
+    if cas_p.is_file() {
+        return Ok(cas_p);
+    }
+    // Search procured manifest rel_paths if asset_id was passed
+    let manifest_p = Path::new("configs/bench/corpus.lock.toml");
+    if manifest_p.is_file() {
+        let raw = fs::read_to_string(manifest_p)?;
+        let m = CorpusManifest::from_toml_str(&raw)?;
+        if let Some(entry) = m.assets.iter().find(|a| a.asset_id == asset_id) {
+            let p = corpus_root.join(&entry.rel_path);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    bail!(
+        "could not locate asset '{asset_id}' (sha256={sha256}) under {}",
+        corpus_root.display()
+    )
+}
+
+fn resolve_relative_to_ancestors(target: &Path, anchor_file: &Path) -> PathBuf {
+    if target.is_file() {
+        return target.to_path_buf();
+    }
+    if target.is_relative() {
+        for anc in anchor_file.ancestors() {
+            let cand = anc.join(target);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    target.to_path_buf()
+}
+
+fn current_git_sha() -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn derive_seed(run_id: &str) -> u64 {
+    let digest = Sha256::digest(run_id.as_bytes());
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+/// Simple `*`-wildcard glob matcher for `--filter`.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return text.contains(pattern);
+    }
+    let mut pos = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 && !pattern.starts_with('*') {
+            if !text.starts_with(part) {
+                return false;
+            }
+            pos = part.len();
+        } else if idx + 1 == parts.len() && !pattern.ends_with('*') {
+            return text[pos..].ends_with(part);
+        } else if let Some(found) = text[pos..].find(part) {
+            pos += found + part.len();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_match_supports_wildcards_and_substrings() {
+        assert!(glob_match("ci_fast*", "ci_fast_smoke_v1__image-rs__syn"));
+        assert!(glob_match("*image-rs*", "ci_fast_smoke_v1__image-rs__syn"));
+        assert!(!glob_match("*zune*", "ci_fast_smoke_v1__image-rs__syn"));
+        assert!(glob_match("*__t1", "a__b__t1"));
+    }
 }

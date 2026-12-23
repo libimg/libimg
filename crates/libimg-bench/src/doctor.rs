@@ -436,6 +436,7 @@ if [ -n "$BUNDLE_DIR" ] && [ -d "$BUNDLE_DIR" ]; then
 fi
 "#;
 
+    let quoted_bundle = crate::procure::posix_shell_quote(bundle_dir.as_ref());
     let mut child = Command::new("ssh")
         .args([
             "-o",
@@ -447,7 +448,7 @@ fi
             "sh",
             "-s",
             "--",
-            bundle_dir.as_ref(),
+            &quoted_bundle,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

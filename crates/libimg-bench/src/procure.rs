@@ -1189,7 +1189,7 @@ pub fn sync_corpus(
             }
 
             let rs = Command::new("rsync")
-                .args(["-az", "--checksum", "--", &src_slash, &dst_spec])
+                .args(["-az", "-s", "--checksum", "--", &src_slash, &dst_spec])
                 .output()
                 .with_context(|| format!("running rsync to {dst_spec}"))?;
             if !rs.status.success() {
@@ -1204,7 +1204,7 @@ pub fn sync_corpus(
                     bail!("unsafe bundle_dir '{b_slash}'");
                 }
                 let rs_b = Command::new("rsync")
-                    .args(["-az", "--checksum", "--", &b_slash, &b_dst])
+                    .args(["-az", "-s", "--checksum", "--", &b_slash, &b_dst])
                     .output()
                     .with_context(|| format!("running bundle rsync to {b_dst}"))?;
                 if !rs_b.status.success() {
@@ -1600,6 +1600,9 @@ fn run_git_cmake_recipe(rec: &BinaryRecipe, work_dir: &Path) -> Result<(String, 
         .git_rev
         .as_deref()
         .context("git_cmake recipe requires git_rev")?;
+    if rev.is_empty() || rev.starts_with('-') {
+        bail!("git_rev '{rev}' must not be empty or start with '-'");
+    }
     let src_dir = work_dir.join(&rec.binary_id).join("src");
     let build_dir = work_dir.join(&rec.binary_id).join("build");
     fs::create_dir_all(&src_dir)?;

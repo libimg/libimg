@@ -1,5 +1,13 @@
+pub mod adapters;
 pub mod doctor;
+pub mod energy;
 pub mod ingest;
+pub mod memory;
+pub mod oracles;
 pub mod procure;
 pub mod report;
 pub mod runner;
+pub mod stats;
+pub mod transport;
+pub mod wasm_runner;
+pub mod worker;

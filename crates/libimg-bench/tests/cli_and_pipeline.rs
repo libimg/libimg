@@ -763,13 +763,38 @@ fn cli_binary_supports_direct_and_bench_subcommand_aliases() {
         String::from_utf8_lossy(&out2.stderr)
     );
 
+    let tmp = TempDir::new().unwrap();
     let suite = repo_root().join("configs/bench/suites/ci_fast_smoke.toml");
+    let baselines = repo_root().join("configs/bench/baselines");
+    let out_jsonl = tmp.path().join("out.jsonl");
     let out3 = Command::new(bin)
-        .args(["run", "--trials", suite.to_str().unwrap()])
+        .args([
+            "run",
+            "--trials",
+            suite.to_str().unwrap(),
+            "--baselines",
+            baselines.to_str().unwrap(),
+            "--cache-dir",
+            tmp.path().join("corpus").to_str().unwrap(),
+            "--work-dir",
+            tmp.path().join("work").to_str().unwrap(),
+            "--passes",
+            "timing,memory,oracle",
+            "--filter",
+            "*syn_s0_checker_png*t1",
+            "--allow-missing",
+            "--out",
+            out_jsonl.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
-    assert!(out3.status.success());
+    assert!(
+        out3.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
     assert!(String::from_utf8_lossy(&out3.stdout).contains("ci_fast_smoke_v1"));
+    assert!(out_jsonl.is_file());
 }
 
 #[test]
@@ -1333,4 +1358,450 @@ fn r2_p1_atomic_ingest_rolls_back_completely_on_error_and_records_standalone_dim
     assert_eq!(db.table_row_count("binaries").unwrap(), 1);
     assert_eq!(db.table_row_count("inputs").unwrap(), 1);
     assert_eq!(db.table_row_count("tests").unwrap(), 1);
+}
+
+#[test]
+fn step3_e2e_procure_run_ingest_report_pipeline_passes() {
+    let bin = env!("CARGO_BIN_EXE_libimg-bench");
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("corpus_cache");
+    let work_dir = tmp.path().join("work");
+    let out_jsonl = tmp.path().join("results.jsonl");
+    let db_path = tmp.path().join("bench.sqlite");
+    let manifest = repo_root().join("configs/bench/corpus.lock.toml");
+    let suite = repo_root().join("configs/bench/suites/ci_fast_smoke.toml");
+
+    let proc_out = Command::new(bin)
+        .args([
+            "procure",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--slice",
+            "ci_fast",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        proc_out.status.success(),
+        "procure failed: {}",
+        String::from_utf8_lossy(&proc_out.stderr)
+    );
+
+    // Run full 4-pass execution (omitting --baselines to also verify ancestor auto-discovery)
+    let run_out = Command::new(bin)
+        .args([
+            "run",
+            "--trials",
+            suite.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--work-dir",
+            work_dir.to_str().unwrap(),
+            "--passes",
+            "timing,memory,pmu_energy,oracle",
+            "--allow-missing",
+            "--out",
+            out_jsonl.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--seed",
+            "42",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(run_json["status"], "ok");
+    assert_eq!(run_json["trials_executed"], 20);
+    assert_eq!(run_json["results_valid_for_ranking"], 20);
+
+    // Report leaderboard & safety views + H11 gate
+    let rep_lb = Command::new(bin)
+        .args([
+            "report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--view",
+            "leaderboard",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rep_lb.status.success(),
+        "report leaderboard failed: {}",
+        String::from_utf8_lossy(&rep_lb.stderr)
+    );
+    let lb_json: serde_json::Value = serde_json::from_slice(&rep_lb.stdout).unwrap();
+    assert!(!lb_json["leaderboard"].as_array().unwrap().is_empty());
+
+    let rep_safety = Command::new(bin)
+        .args([
+            "report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--view",
+            "safety",
+            "--check-hypotheses",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rep_safety.status.success(),
+        "report safety failed: {}",
+        String::from_utf8_lossy(&rep_safety.stderr)
+    );
+    let safety_json: serde_json::Value = serde_json::from_slice(&rep_safety.stdout).unwrap();
+    let safety_rows = safety_json["safety"].as_array().unwrap();
+    assert!(!safety_rows.is_empty());
+    assert!(
+        safety_rows.iter().all(|r| r["budget_honored"] == true
+            && r["crash_or_ub"] == false
+            && r["leaked_bytes"] == 0),
+        "all executed bomb rows must be budget-honored, zero-crash, zero-leak: {safety_rows:?}"
+    );
+    let h11 = safety_json["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "H11")
+        .unwrap();
+    assert_eq!(h11["verdict"], "INSUFFICIENT_DATA");
+
+    let rep_rates = Command::new(bin)
+        .args([
+            "report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--view",
+            "corpus_rates",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rep_rates.status.success(),
+        "report corpus_rates failed: {}",
+        String::from_utf8_lossy(&rep_rates.stderr)
+    );
+    let rates_json: serde_json::Value = serde_json::from_slice(&rep_rates.stdout).unwrap();
+    assert!(
+        !rates_json["sql_corpus_rates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn step3_worker_stdio_executes_trial_and_rejects_second_lock() {
+    use libimg_bench::procure::procure_corpus;
+    use libimg_bench::worker::{BenchPass, ProtocolOverrides, WorkerEvent, WorkerRequest};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_libimg-bench");
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("corpus");
+    let work_dir = tmp.path().join("work");
+    let manifest = repo_root().join("configs/bench/corpus.lock.toml");
+    let proc_res = procure_corpus(
+        &manifest,
+        &cache_dir,
+        SliceFilter::CiFast,
+        &["syn_s0_checker_png".to_string()],
+        None,
+    )
+    .unwrap();
+    let rel_path = proc_res.verified_assets[0].rel_path.clone();
+
+    let mut child = Command::new(bin)
+        .args([
+            "worker",
+            "--stdio",
+            "--work-dir",
+            work_dir.to_str().unwrap(),
+            "--corpus-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. ProbeHost
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&WorkerRequest::ProbeHost).unwrap()
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let ev: WorkerEvent = serde_json::from_str(line.trim()).unwrap();
+    let host_env = match ev {
+        WorkerEvent::HostProbed { host_env, .. } => *host_env,
+        other => panic!("expected HostProbed, got {other:?}"),
+    };
+
+    // Concurrent worker on the same work_dir must fail due to exclusive flock
+    let lock_out = Command::new(bin)
+        .args([
+            "worker",
+            "--stdio",
+            "--work-dir",
+            work_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !lock_out.status.success(),
+        "second worker on same work_dir must fail flock"
+    );
+
+    // 2. ExecuteTrial on syn_s0_checker_png
+    let m_raw = fs::read_to_string(&manifest).unwrap();
+    let m = CorpusManifest::from_toml_str(&m_raw).unwrap();
+    let entry = m
+        .assets
+        .into_iter()
+        .find(|a| a.asset_id == "syn_s0_checker_png")
+        .unwrap();
+    let inp = libimg_bench::procure::entry_to_input_spec(&entry).unwrap();
+    let b_raw =
+        fs::read_to_string(repo_root().join("configs/bench/baselines/rust_crates.toml")).unwrap();
+    let bm = BaselineManifest::from_toml_str(&b_raw).unwrap();
+    let bin_spec = bm
+        .binaries
+        .into_iter()
+        .find(|b| b.binary_id == "image-rs-0.25")
+        .unwrap();
+    let tst = sample_test(
+        "worker_png_decode",
+        BenchTier::MicroKernel,
+        ComparisonMode::KernelEquivalent,
+    );
+    let trial = TrialSpec::build("worker_t1", bin_spec, inp, tst, host_env, sample_exec()).unwrap();
+
+    let req = WorkerRequest::ExecuteTrial {
+        run_id: "run-worker-test".to_string(),
+        trial: Box::new(trial),
+        asset_rel_path: rel_path,
+        passes: vec![BenchPass::Timing, BenchPass::Memory, BenchPass::Oracle],
+        protocol: ProtocolOverrides {
+            warmup_ms: Some(10),
+            min_sample_ms: Some(10),
+            max_sample_ms: Some(100),
+        },
+        seed: 7,
+    };
+    writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<WorkerEvent>(line.trim()).unwrap(),
+        WorkerEvent::TrialStarted { .. }
+    ));
+
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    match serde_json::from_str::<WorkerEvent>(line.trim()).unwrap() {
+        WorkerEvent::TrialResult { result } => {
+            assert!(result.timing.median_ns > 0);
+            assert!(result.memory.vm_hwm_bytes > 0);
+            assert!(result.fidelity.passed);
+            assert!(result.valid_for_ranking);
+        }
+        other => panic!("expected TrialResult, got {other:?}"),
+    }
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&WorkerRequest::Shutdown).unwrap()
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<WorkerEvent>(line.trim()).unwrap(),
+        WorkerEvent::Done
+    ));
+    let st = child.wait().unwrap();
+    assert!(st.success());
+}
+
+#[test]
+fn step3_run_covers_all_five_transports_including_range_http() {
+    use libimg_bench::ingest::BenchRecord;
+    use libimg_bench::procure::procure_corpus;
+    use libimg_bench::runner::{RunOptions, execute_run};
+
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("corpus");
+    let work_dir = tmp.path().join("work");
+    let trials_path = tmp.path().join("explicit_trials.jsonl");
+    let out_jsonl = tmp.path().join("out.jsonl");
+    let manifest = repo_root().join("configs/bench/corpus.lock.toml");
+    procure_corpus(
+        &manifest,
+        &cache_dir,
+        SliceFilter::CiFast,
+        &["syn_s0_checker_png".to_string()],
+        None,
+    )
+    .unwrap();
+
+    let m_raw = fs::read_to_string(&manifest).unwrap();
+    let m = CorpusManifest::from_toml_str(&m_raw).unwrap();
+    let entry = m
+        .assets
+        .into_iter()
+        .find(|a| a.asset_id == "syn_s0_checker_png")
+        .unwrap();
+    let base_inp = libimg_bench::procure::entry_to_input_spec(&entry).unwrap();
+    let b_raw =
+        fs::read_to_string(repo_root().join("configs/bench/baselines/rust_crates.toml")).unwrap();
+    let bm = BaselineManifest::from_toml_str(&b_raw).unwrap();
+    let bin_spec = bm
+        .binaries
+        .into_iter()
+        .find(|b| b.binary_id == "image-rs-0.25")
+        .unwrap();
+    let host = sample_host("local");
+    let tst = sample_test(
+        "transport_decode",
+        BenchTier::MicroKernel,
+        ComparisonMode::KernelEquivalent,
+    );
+
+    let transports = vec![
+        TransportSpec {
+            profile: TransportProfile::TMem,
+            api: "slice".to_string(),
+            chunk_bytes: None,
+            rtt_ms: 0.0,
+            bandwidth_mbps: None,
+            coalesce_max_gap_bytes: 0,
+            cold_evict: false,
+            verify_mincore_zero: false,
+            cgroup_memory_max_bytes: None,
+        },
+        TransportSpec {
+            profile: TransportProfile::TStream,
+            api: "stream".to_string(),
+            chunk_bytes: Some(1024),
+            rtt_ms: 0.0,
+            bandwidth_mbps: None,
+            coalesce_max_gap_bytes: 0,
+            cold_evict: false,
+            verify_mincore_zero: false,
+            cgroup_memory_max_bytes: None,
+        },
+        TransportSpec {
+            profile: TransportProfile::TWarmFs,
+            api: "file".to_string(),
+            chunk_bytes: None,
+            rtt_ms: 0.0,
+            bandwidth_mbps: None,
+            coalesce_max_gap_bytes: 0,
+            cold_evict: false,
+            verify_mincore_zero: false,
+            cgroup_memory_max_bytes: None,
+        },
+        TransportSpec {
+            profile: TransportProfile::TColdOoc,
+            api: "file".to_string(),
+            chunk_bytes: None,
+            rtt_ms: 0.0,
+            bandwidth_mbps: None,
+            coalesce_max_gap_bytes: 0,
+            cold_evict: true,
+            verify_mincore_zero: false,
+            cgroup_memory_max_bytes: None,
+        },
+        TransportSpec {
+            profile: TransportProfile::TRangeHttp,
+            api: "http_range".to_string(),
+            chunk_bytes: Some(1024),
+            rtt_ms: 1.0,
+            bandwidth_mbps: None,
+            coalesce_max_gap_bytes: 512,
+            cold_evict: false,
+            verify_mincore_zero: false,
+            cgroup_memory_max_bytes: None,
+        },
+    ];
+
+    let mut jsonl = String::new();
+    for (idx, tr_spec) in transports.into_iter().enumerate() {
+        let mut inp = base_inp.clone();
+        inp.transport = tr_spec;
+        let trial = TrialSpec::build(
+            format!("transport_trial_{idx}"),
+            bin_spec.clone(),
+            inp,
+            tst.clone(),
+            host.clone(),
+            sample_exec(),
+        )
+        .unwrap();
+        jsonl.push_str(&serde_json::to_string(&trial).unwrap());
+        jsonl.push('\n');
+    }
+    fs::write(&trials_path, jsonl).unwrap();
+
+    let summary = execute_run(&RunOptions {
+        trials_path,
+        baselines_paths: Vec::new(),
+        cache_dir,
+        work_dir,
+        remote_work_dir: PathBuf::from("/tmp/libimg-bench-remote"),
+        hosts: vec!["local".to_string()],
+        passes: vec!["timing".to_string(), "oracle".to_string()],
+        out_path: Some(out_jsonl.clone()),
+        db_path: None,
+        seed: Some(99),
+        tier_filter: None,
+        filter_glob: None,
+        allow_missing_binaries: false,
+    })
+    .unwrap();
+    assert_eq!(summary.trials_executed, 5);
+
+    let out_raw = fs::read_to_string(&out_jsonl).unwrap();
+    let results: Vec<ResultsSpec> = out_raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<BenchRecord>(l).ok())
+        .filter_map(|r| match r {
+            BenchRecord::Result(res) => Some(*res),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 5);
+    let range_res = results
+        .iter()
+        .find(|r| r.transport.profile == TransportProfile::TRangeHttp)
+        .unwrap();
+    assert!(range_res.transport.range_requests >= 2);
+    assert!(range_res.transport.bytes_read >= range_res.transport.file_size_bytes);
 }
