@@ -6,7 +6,7 @@ mod native {
     use crate::canonical::to_canonical_json;
     use crate::error::{Result, SchemaError};
     use crate::types::{ResultsSpec, RunMetadata, TrialSpec};
-    use rusqlite::{Connection, params};
+    use rusqlite::{Connection, OpenFlags, params};
     use std::collections::BTreeMap;
     use std::path::Path;
 
@@ -54,6 +54,15 @@ mod native {
             db.configure_pragmas(false)?;
             db.migrate()?;
             Ok(db)
+        }
+
+        /// Open an existing file-backed telemetry SQLite DB strictly read-only without running migrations.
+        pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+            let conn = Connection::open_with_flags(
+                path.as_ref(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            Ok(Self { conn })
         }
 
         /// Open an in-memory telemetry SQLite DB (useful for fast unit tests).

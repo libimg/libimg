@@ -602,7 +602,7 @@ fn sqlite_pragmas_idempotency_fk_and_all_five_views() {
 fn on_disk_benchmarks_sqlite_matches_canonical_ddl() {
     let db_path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/benchmarks.sqlite");
-    let on_disk = TelemetryDb::open(&db_path).expect("data/benchmarks.sqlite opens cleanly");
+    let on_disk = TelemetryDb::open_read_only(&db_path).expect("data/benchmarks.sqlite opens RO");
     let fresh = TelemetryDb::open_in_memory().unwrap();
 
     let query_schema = |db: &TelemetryDb| -> Vec<(String, String, String)> {
