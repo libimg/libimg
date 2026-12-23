@@ -578,11 +578,11 @@ where
                         for x in 0..lw {
                             let sx0 = (x * 2).min(pw - 1);
                             let sx1 = (x * 2 + 1).min(pw - 1);
-                            let sum = prev_plane[sy0 * pw + sx0]
-                                + prev_plane[sy0 * pw + sx1]
-                                + prev_plane[sy1 * pw + sx0]
-                                + prev_plane[sy1 * pw + sx1];
-                            next_plane[y * lw + x] = sum * 0.25;
+                            let sum = f64::from(prev_plane[sy0 * pw + sx0])
+                                + f64::from(prev_plane[sy0 * pw + sx1])
+                                + f64::from(prev_plane[sy1 * pw + sx0])
+                                + f64::from(prev_plane[sy1 * pw + sx1]);
+                            next_plane[y * lw + x] = (sum * 0.25) as f32;
                         }
                     }
                 }

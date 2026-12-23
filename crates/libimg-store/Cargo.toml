@@ -10,9 +10,7 @@ description = "64-bit tile-epoch multi-representation store, clean-first 4-tier 
 [dependencies]
 half.workspace = true
 libimg-core.workspace = true
-libimg-io.workspace = true
 serde.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

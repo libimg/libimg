@@ -717,3 +717,139 @@ fn one_by_one_pyramid_and_concurrent_mutate_tile_region_serialize() {
     assert_eq!(final_data.as_u8().unwrap()[0], 40);
     assert_eq!(store.auth_epoch(c0).unwrap(), 42);
 }
+
+#[test]
+fn p0_p1_concurrent_reserve_cross_rep_reads_and_drop_never_leak_or_exceed_hard_budget() {
+    // 1. Concurrent StorePool::reserve fast-path + slow-path stress: peak_live_bytes <= hard_budget.
+    let pool = StorePool::with_watermarks(64, 100).expect("pool");
+    std::thread::scope(|s| {
+        for tid in 0..4u64 {
+            let p = Arc::clone(&pool);
+            s.spawn(move || {
+                for iter in 0..200u64 {
+                    let amt = if (iter + tid).is_multiple_of(2) {
+                        25
+                    } else {
+                        40
+                    };
+                    if p.reserve(amt).is_ok() {
+                        assert!(p.live_bytes() <= p.hard_budget());
+                        p.release(amt);
+                    }
+                }
+            });
+        }
+    });
+    assert!(pool.peak_live_bytes() <= pool.hard_budget());
+    assert_eq!(pool.live_bytes(), 0);
+
+    // 2. Concurrent write_tile + cross-rep read_tile on sourceless store:
+    //    - zero spurious MalformedContainer("uninitialized")
+    //    - zero live_bytes leak after drop
+    let tile_bytes = 64 * 64 * 4usize;
+    let store_pool = StorePool::with_watermarks(256 * 1024, 512 * 1024).expect("store pool");
+    let store = ImageStore::with_pool(rgba8_spec(64, 64), Arc::clone(&store_pool)).expect("store");
+    let c0 = TileCoord::new(0, 0);
+    store
+        .seed_source_tile(
+            RepKind::Planar,
+            c0,
+            TileData::from_u8(vec![1u8; tile_bytes]),
+        )
+        .unwrap();
+
+    std::thread::scope(|s| {
+        for w in 0..2u8 {
+            let st = store.clone();
+            s.spawn(move || {
+                for i in 0..80u8 {
+                    let rep = if (i + w).is_multiple_of(2) {
+                        RepKind::Interleaved
+                    } else {
+                        RepKind::Planar
+                    };
+                    st.write_tile(
+                        rep,
+                        c0,
+                        TileData::from_u8(vec![i.wrapping_add(2); tile_bytes]),
+                    )
+                    .unwrap();
+                }
+            });
+        }
+        for _ in 0..2 {
+            let st = store.clone();
+            s.spawn(move || {
+                for i in 0..80u32 {
+                    let rep = match i % 3 {
+                        0 => RepKind::Interleaved,
+                        1 => RepKind::Tiled,
+                        _ => RepKind::Pyramid,
+                    };
+                    let _ = st
+                        .read_tile(rep, c0)
+                        .expect("must never fail on initialized tile");
+                }
+            });
+        }
+    });
+
+    drop(store);
+    assert_eq!(store_pool.live_bytes(), 0);
+}
+
+#[test]
+fn p1_mutate_consumes_idle_unread_and_p2_f32_hdr_pyramid_no_overflow() {
+    // 1. mutate_tile_region on an idle-synced slot decrements tiles_synced_unread.
+    let tile_bytes = 64 * 64 * 4usize;
+    let store = ImageStore::new(rgba8_spec(64, 64), ResourceBudget::default()).expect("store");
+    let c0 = TileCoord::new(0, 0);
+    store
+        .write_tile(
+            RepKind::Planar,
+            c0,
+            TileData::from_u8(vec![10u8; tile_bytes]),
+        )
+        .unwrap();
+    store
+        .set_idle_policy(IdleSyncPolicy::Adaptive {
+            quiet_window_ms: 0,
+            tile_quantum: 4,
+            max_pool_fraction: 0.9,
+        })
+        .unwrap();
+    store.hint_prepare(RepKind::Interleaved).unwrap();
+    let step = store.step_idle_sync(50_000).unwrap();
+    assert_eq!(step.tiles_synced, 2); // Pyramid + Interleaved
+    assert_eq!(store.telemetry().tiles_synced_unread, 2);
+
+    store
+        .mutate_tile_region(RepKind::Interleaved, c0, (0, 0, 8, 8), |base, _, _| {
+            let mut next = base.as_u8().unwrap().to_vec();
+            next[0] = 55;
+            Ok(TileData::from_u8(next))
+        })
+        .unwrap();
+    assert_eq!(store.telemetry().tiles_synced_unread, 1);
+
+    // 2. P2: F32 2x2 box average uses f64 accumulator so large HDR floats stay finite.
+    let hdr_fmt =
+        PixelFormat::new(ChannelLayout::Gray, SampleType::F32, BitDepth::B32, false).unwrap();
+    let hdr_store = ImageStore::new(
+        ImageSpec::new(2, 2, hdr_fmt).unwrap(),
+        ResourceBudget::default(),
+    )
+    .unwrap();
+    let big = f32::MAX * 0.5;
+    hdr_store
+        .write_tile(
+            RepKind::Planar,
+            c0,
+            TileData::from_f32(vec![big, big, big, big]),
+        )
+        .unwrap();
+    let pyr = hdr_store.read_tile(RepKind::Pyramid, c0).unwrap();
+    let avg = pyr.as_f32().unwrap()[0];
+    assert!(avg.is_finite());
+    assert!((avg - big).abs() <= big * 1e-6);
+}

@@ -266,36 +266,54 @@ impl StorePool {
             self.evict_up_to_tier(target_live, EvictionTier::StaleNonAuthoritative);
         }
 
-        // Strictly enforce hard_budget across Tiers 0 -> 1 -> 2.
-        let cur_live = self.live_bytes.load(Ordering::Acquire);
-        let projected = cur_live.checked_add(bytes).ok_or_else(|| {
-            ImgError::overflow("pool_reserve_projected", Some(cur_live), Some(bytes))
-        })?;
-        if projected > self.hard_budget {
-            let target_live = self.hard_budget.saturating_sub(bytes);
-            self.evict_up_to_tier(target_live, EvictionTier::UnmodifiedSourceBacked);
+        // Strictly enforce hard_budget across Tiers 0 -> 1 -> 2, and commit atomically via CAS
+        // so concurrent fast-path reservations cannot push live_bytes past hard_budget.
+        loop {
+            let cur_live = self.live_bytes.load(Ordering::Acquire);
+            let projected = cur_live.checked_add(bytes).ok_or_else(|| {
+                ImgError::overflow("pool_reserve_projected", Some(cur_live), Some(bytes))
+            })?;
+            if projected > self.hard_budget {
+                let target_live = self.hard_budget.saturating_sub(bytes);
+                self.evict_up_to_tier(target_live, EvictionTier::UnmodifiedSourceBacked);
+                let after_evict = self.live_bytes.load(Ordering::Acquire);
+                let after_proj = after_evict.checked_add(bytes).ok_or_else(|| {
+                    ImgError::overflow("pool_reserve_after_evict", Some(after_evict), Some(bytes))
+                })?;
+                if after_proj > self.hard_budget {
+                    return Err(ImgError::budget_exceeded(
+                        BudgetKind::LiveBytes,
+                        self.hard_budget,
+                        after_proj,
+                    ));
+                }
+                if self
+                    .live_bytes
+                    .compare_exchange_weak(
+                        after_evict,
+                        after_proj,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    self.peak_live_bytes
+                        .fetch_max(after_proj, Ordering::Relaxed);
+                    self.total_bytes_allocated
+                        .fetch_add(bytes, Ordering::Relaxed);
+                    return Ok(());
+                }
+            } else if self
+                .live_bytes
+                .compare_exchange_weak(cur_live, projected, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.peak_live_bytes.fetch_max(projected, Ordering::Relaxed);
+                self.total_bytes_allocated
+                    .fetch_add(bytes, Ordering::Relaxed);
+                return Ok(());
+            }
         }
-
-        let final_live = self.live_bytes.load(Ordering::Acquire);
-        let final_projected = final_live.checked_add(bytes).ok_or_else(|| {
-            ImgError::overflow("pool_reserve_final", Some(final_live), Some(bytes))
-        })?;
-        if final_projected > self.hard_budget {
-            return Err(ImgError::budget_exceeded(
-                BudgetKind::LiveBytes,
-                self.hard_budget,
-                final_projected,
-            ));
-        }
-
-        let new_live = self
-            .live_bytes
-            .fetch_add(bytes, Ordering::AcqRel)
-            .saturating_add(bytes);
-        self.peak_live_bytes.fetch_max(new_live, Ordering::Relaxed);
-        self.total_bytes_allocated
-            .fetch_add(bytes, Ordering::Relaxed);
-        Ok(())
     }
 
     /// Release `bytes` back to the pool.

@@ -394,24 +394,35 @@ impl ImageStore {
             ));
         }
         self.inner.pool.reserve(new_bytes)?;
-        {
+        let displaced = {
             let mut slot = tile.slots[rep.index()]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *slot = Some(TilePayload {
-                epoch: 1,
-                data,
-                bytes: new_bytes,
-            });
+            let prev = slot
+                .replace(TilePayload {
+                    epoch: 1,
+                    data,
+                    bytes: new_bytes,
+                })
+                .map_or(0, |p| p.bytes);
+            tile.slot_last_access[rep.index()]
+                .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
+            tile.slot_idle_unread[rep.index()].store(false, Ordering::Release);
+            tile.set_present(rep);
+            tile.view_epoch[rep.index()].store(1, Ordering::Release);
+            prev
+        };
+        if displaced > 0 {
+            self.inner.pool.release(displaced);
         }
-        tile.slot_last_access[rep.index()]
-            .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
-        tile.slot_idle_unread[rep.index()].store(false, Ordering::Release);
-        tile.set_present(rep);
-        tile.view_epoch[rep.index()].store(1, Ordering::Release);
-        tile.auth_rep.store(rep as u8, Ordering::Release);
-        tile.mip_damage.store(MipDamage::ALL, Ordering::Release);
-        tile.auth_epoch.store(1, Ordering::Release);
+        {
+            let _pyr_guard = tile.slots[RepKind::Pyramid.index()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tile.auth_rep.store(rep as u8, Ordering::Release);
+            tile.mip_damage.store(MipDamage::ALL, Ordering::Release);
+            tile.auth_epoch.store(1, Ordering::Release);
+        }
         self.inner.telemetry.record_bytes_copied(new_bytes);
         Ok(1)
     }
@@ -496,23 +507,26 @@ impl ImageStore {
                 && existing.epoch == cur_auth_e
             {
                 let cloned = existing.data.clone();
-                drop(slot_guard);
-                self.inner.pool.release(new_bytes);
+                let existing_bytes = existing.bytes;
                 tile.slot_last_access[rep.index()]
                     .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
+                if tile.slot_idle_unread[rep.index()].swap(false, Ordering::AcqRel) {
+                    self.inner
+                        .telemetry
+                        .record_idle_tile_consumed(existing_bytes);
+                }
+                drop(slot_guard);
+                self.inner.pool.release(new_bytes);
                 return Ok(cloned);
             }
 
-            let old_bytes = slot_guard.as_ref().map(|p| p.bytes).unwrap_or(0);
-            *slot_guard = Some(TilePayload {
-                epoch: cur_auth_e,
-                data: converted.clone(),
-                bytes: new_bytes,
-            });
-            drop(slot_guard);
-            if old_bytes > 0 {
-                self.inner.pool.release(old_bytes);
-            }
+            let old_bytes = slot_guard
+                .replace(TilePayload {
+                    epoch: cur_auth_e,
+                    data: converted.clone(),
+                    bytes: new_bytes,
+                })
+                .map_or(0, |p| p.bytes);
 
             tile.view_epoch[rep.index()].store(cur_auth_e, Ordering::Release);
             tile.set_present(rep);
@@ -522,9 +536,14 @@ impl ImageStore {
             if rep == RepKind::Pyramid {
                 tile.mip_damage.store(0, Ordering::Release);
             }
-
             let prev_conv =
                 tile.slot_last_converted_epoch[rep.index()].swap(cur_auth_e, Ordering::AcqRel);
+            drop(slot_guard);
+
+            if old_bytes > 0 {
+                self.inner.pool.release(old_bytes);
+            }
+
             let redundant = if prev_conv >= cur_auth_e {
                 new_bytes
             } else {
@@ -558,16 +577,6 @@ impl ImageStore {
             }
         }
 
-        if self.inner.source.is_none() {
-            return Err(ImgError::malformed(
-                format!(
-                    "tile ({}, {}) is uninitialized and store has no TileSource",
-                    coord.tx, coord.ty
-                ),
-                None,
-            ));
-        }
-
         let _wg = tile.write_guard.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_authoritative_loaded_locked(tile, coord)
     }
@@ -587,6 +596,8 @@ impl ImageStore {
             if let Some(payload) = guard.as_ref()
                 && payload.epoch == auth_e
             {
+                tile.slot_last_access[auth_r.index()]
+                    .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
                 return Ok((auth_e, auth_r, payload.data.clone()));
             }
         }
@@ -616,24 +627,39 @@ impl ImageStore {
         let bytes = src_data.byte_len_u64()?;
         self.inner.pool.reserve(bytes)?;
 
-        {
+        let displaced = {
             let mut slot = tile.slots[src_rep.index()]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *slot = Some(TilePayload {
-                epoch: 1,
-                data: src_data.clone(),
-                bytes,
-            });
+            let prev = slot
+                .replace(TilePayload {
+                    epoch: 1,
+                    data: src_data.clone(),
+                    bytes,
+                })
+                .map_or(0, |p| p.bytes);
+            tile.slot_last_access[src_rep.index()]
+                .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
+            tile.slot_idle_unread[src_rep.index()].store(false, Ordering::Release);
+            tile.set_present(src_rep);
+            tile.view_epoch[src_rep.index()].store(1, Ordering::Release);
+            prev
+        };
+        if displaced > 0 {
+            self.inner.pool.release(displaced);
         }
-        tile.slot_last_access[src_rep.index()]
-            .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
-        tile.slot_idle_unread[src_rep.index()].store(false, Ordering::Release);
-        tile.set_present(src_rep);
-        tile.view_epoch[src_rep.index()].store(1, Ordering::Release);
-        tile.auth_rep.store(src_rep as u8, Ordering::Release);
-        tile.mip_damage.store(MipDamage::ALL, Ordering::Release);
-        tile.auth_epoch.store(1, Ordering::Release);
+        {
+            let pyr_guard = tile.slots[RepKind::Pyramid.index()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let pyr_still_clean = pyr_guard.as_ref().is_some_and(|p| p.epoch == 1)
+                && tile.view_epoch[RepKind::Pyramid.index()].load(Ordering::Acquire) == 1;
+            tile.auth_rep.store(src_rep as u8, Ordering::Release);
+            if !pyr_still_clean {
+                tile.mip_damage.store(MipDamage::ALL, Ordering::Release);
+            }
+            tile.auth_epoch.store(1, Ordering::Release);
+        }
         self.inner.telemetry.record_bytes_copied(bytes);
         Ok((1, src_rep, src_data))
     }
@@ -664,8 +690,9 @@ impl ImageStore {
                 .unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(|p| p.bytes).unwrap_or(0)
         };
-        if new_bytes > existing_bytes {
-            self.inner.pool.reserve(new_bytes - existing_bytes)?;
+        let reserved = new_bytes.saturating_sub(existing_bytes);
+        if reserved > 0 {
+            self.inner.pool.reserve(reserved)?;
         }
 
         let prev_e = tile.auth_epoch.load(Ordering::Acquire);
@@ -674,28 +701,37 @@ impl ImageStore {
             .checked_add(1)
             .ok_or_else(|| ImgError::overflow("auth_epoch", Some(prev_e), Some(1)))?;
 
-        {
+        let displaced = {
             let mut slot = tile.slots[rep.index()]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *slot = Some(TilePayload {
-                epoch: next_e,
-                data,
-                bytes: new_bytes,
-            });
-        }
-        if existing_bytes > new_bytes {
-            self.inner.pool.release(existing_bytes - new_bytes);
+            let prev = slot
+                .replace(TilePayload {
+                    epoch: next_e,
+                    data,
+                    bytes: new_bytes,
+                })
+                .map_or(0, |p| p.bytes);
+            tile.slot_last_access[rep.index()]
+                .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
+            tile.slot_idle_unread[rep.index()].store(false, Ordering::Release);
+            tile.set_present(rep);
+            tile.view_epoch[rep.index()].store(next_e, Ordering::Release);
+            prev
+        };
+        let release_bytes = displaced.saturating_add(reserved).saturating_sub(new_bytes);
+        if release_bytes > 0 {
+            self.inner.pool.release(release_bytes);
         }
 
-        tile.slot_last_access[rep.index()]
-            .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
-        tile.slot_idle_unread[rep.index()].store(false, Ordering::Release);
-        tile.set_present(rep);
-        tile.view_epoch[rep.index()].store(next_e, Ordering::Release);
-        tile.auth_rep.store(rep as u8, Ordering::Release);
-        tile.mip_damage.store(MipDamage::ALL, Ordering::Release);
-        tile.auth_epoch.store(next_e, Ordering::Release);
+        {
+            let _pyr_guard = tile.slots[RepKind::Pyramid.index()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tile.auth_rep.store(rep as u8, Ordering::Release);
+            tile.mip_damage.store(MipDamage::ALL, Ordering::Release);
+            tile.auth_epoch.store(next_e, Ordering::Release);
+        }
         self.inner.telemetry.record_bytes_copied(new_bytes);
         Ok(next_e)
     }
@@ -735,10 +771,14 @@ impl ImageStore {
                 let guard = tile.slots[rep.index()]
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                guard
-                    .as_ref()
-                    .filter(|p| p.epoch == auth_e)
-                    .map(|p| p.data.clone())
+                guard.as_ref().filter(|p| p.epoch == auth_e).map(|p| {
+                    if tile.slot_idle_unread[rep.index()].swap(false, Ordering::AcqRel) {
+                        self.inner.telemetry.record_idle_tile_consumed(p.bytes);
+                    }
+                    tile.slot_last_access[rep.index()]
+                        .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
+                    p.data.clone()
+                })
             } else {
                 None
             };
@@ -781,8 +821,9 @@ impl ImageStore {
                 .unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(|p| p.bytes).unwrap_or(0)
         };
-        if new_bytes > existing_bytes {
-            self.inner.pool.reserve(new_bytes - existing_bytes)?;
+        let reserved = new_bytes.saturating_sub(existing_bytes);
+        if reserved > 0 {
+            self.inner.pool.reserve(reserved)?;
         }
 
         let prev_e = tile.auth_epoch.load(Ordering::Acquire);
@@ -791,18 +832,27 @@ impl ImageStore {
             .checked_add(1)
             .ok_or_else(|| ImgError::overflow("auth_epoch", Some(prev_e), Some(1)))?;
 
-        {
+        let displaced = {
             let mut slot = tile.slots[rep.index()]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *slot = Some(TilePayload {
-                epoch: next_e,
-                data: mutated,
-                bytes: new_bytes,
-            });
-        }
-        if existing_bytes > new_bytes {
-            self.inner.pool.release(existing_bytes - new_bytes);
+            let prev = slot
+                .replace(TilePayload {
+                    epoch: next_e,
+                    data: mutated,
+                    bytes: new_bytes,
+                })
+                .map_or(0, |p| p.bytes);
+            tile.slot_last_access[rep.index()]
+                .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
+            tile.slot_idle_unread[rep.index()].store(false, Ordering::Release);
+            tile.set_present(rep);
+            tile.view_epoch[rep.index()].store(next_e, Ordering::Release);
+            prev
+        };
+        let release_bytes = displaced.saturating_add(reserved).saturating_sub(new_bytes);
+        if release_bytes > 0 {
+            self.inner.pool.release(release_bytes);
         }
 
         let dmg = MipDamage::mask_for_rect(
@@ -813,14 +863,14 @@ impl ImageStore {
             tile.tile_w,
             tile.tile_h,
         );
-        tile.slot_last_access[rep.index()]
-            .store(self.inner.pool.next_access_tick(), Ordering::Relaxed);
-        tile.slot_idle_unread[rep.index()].store(false, Ordering::Release);
-        tile.set_present(rep);
-        tile.view_epoch[rep.index()].store(next_e, Ordering::Release);
-        tile.auth_rep.store(rep as u8, Ordering::Release);
-        tile.mip_damage.fetch_or(dmg, Ordering::AcqRel);
-        tile.auth_epoch.store(next_e, Ordering::Release);
+        {
+            let _pyr_guard = tile.slots[RepKind::Pyramid.index()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tile.auth_rep.store(rep as u8, Ordering::Release);
+            tile.mip_damage.fetch_or(dmg, Ordering::AcqRel);
+            tile.auth_epoch.store(next_e, Ordering::Release);
+        }
         self.inner.telemetry.record_bytes_copied(new_bytes);
         Ok(next_e)
     }
@@ -1064,16 +1114,13 @@ impl ImageStore {
                         continue;
                     }
 
-                    let old_bytes = dst_guard.as_ref().map(|p| p.bytes).unwrap_or(0);
-                    *dst_guard = Some(TilePayload {
-                        epoch: e0,
-                        data: converted,
-                        bytes: new_bytes,
-                    });
-                    drop(dst_guard);
-                    if old_bytes > 0 {
-                        self.inner.pool.release(old_bytes);
-                    }
+                    let old_bytes = dst_guard
+                        .replace(TilePayload {
+                            epoch: e0,
+                            data: converted,
+                            bytes: new_bytes,
+                        })
+                        .map_or(0, |p| p.bytes);
 
                     tile.set_present(target_rep);
                     tile.slot_last_access[target_rep.index()]
@@ -1083,8 +1130,13 @@ impl ImageStore {
                     if target_rep == RepKind::Pyramid {
                         tile.mip_damage.store(0, Ordering::Release);
                     }
-
                     self.inner.telemetry.record_idle_sync(new_bytes);
+                    drop(dst_guard);
+
+                    if old_bytes > 0 {
+                        self.inner.pool.release(old_bytes);
+                    }
+
                     report.tiles_synced += 1;
                     synced_this_step += 1;
                 }
