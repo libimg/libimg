@@ -145,6 +145,12 @@ impl ResourceBudget {
 
     /// Check image width, height, and checked `width * height` pixel count against the budget.
     pub fn check_dimensions(&self, width: u32, height: u32) -> ImgResult<u64> {
+        if width == 0 || height == 0 {
+            return Err(ImgError::malformed(
+                "image dimensions must be strictly positive",
+                None,
+            ));
+        }
         if width > self.max_width {
             return Err(ImgError::budget_exceeded(
                 BudgetKind::Width,
@@ -208,8 +214,9 @@ impl ResourceBudget {
         Ok(())
     }
 
-    /// Check an entire [`ImageSpec`] (dimensions, tile count, and total raster bytes) before alloc.
+    /// Check an entire [`ImageSpec`] (dimensions, format, tile count, and total raster bytes) before alloc.
     pub fn check_spec(&self, spec: &ImageSpec) -> ImgResult<u64> {
+        spec.format.validate()?;
         let pixels = self.check_dimensions(spec.width, spec.height)?;
         if let Some(tiles) = spec.tile_count()? {
             self.check_tile_count(tiles)?;
@@ -272,8 +279,14 @@ impl ResourceBudget {
         Ok(())
     }
 
-    /// Check multi-frame/page count against `max_frames`.
+    /// Check multi-frame/page count against `max_frames` (rejecting `0` frames).
     pub fn check_frames(&self, frames: u32) -> ImgResult<()> {
+        if frames == 0 {
+            return Err(ImgError::malformed(
+                "frame count must be strictly positive",
+                None,
+            ));
+        }
         if frames > self.max_frames {
             return Err(ImgError::budget_exceeded(
                 BudgetKind::Frames,

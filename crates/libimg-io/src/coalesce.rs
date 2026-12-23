@@ -1,8 +1,11 @@
-use libimg_core::{ImgError, ImgResult, ResourceBudget};
+use libimg_core::{ImgError, ImgResult, IoErrorKind, ResourceBudget};
 use serde::{Deserialize, Serialize};
 
 use crate::meter::IoMeter;
 use crate::source::ByteSource;
+
+/// Maximum supported alignment granularity (`64 MiB`) for [`RangeCoalescer`].
+pub const MAX_COALESCE_ALIGN: u64 = 64 * 1024 * 1024;
 
 /// Explicit byte range `[offset, offset + len)` with overflow-checked bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,6 +49,8 @@ pub struct SpanMember {
 pub struct CoalescedSpan {
     pub offset: u64,
     pub len: u64,
+    /// Exclusive byte offset of the highest raw requested byte within this span.
+    pub required_end: u64,
     pub useful_bytes: u64,
     pub wasted_gap_bytes: u64,
     pub members: Vec<SpanMember>,
@@ -106,6 +111,15 @@ impl RangeCoalescer {
         ranges: &[ByteRange],
         source_len: Option<u64>,
     ) -> ImgResult<Vec<CoalescedSpan>> {
+        if self.align > 1 && (!self.align.is_power_of_two() || self.align > MAX_COALESCE_ALIGN) {
+            return Err(ImgError::malformed_bounds(
+                "RangeCoalescer align must be 0, 1, or a power of two <= 64 MiB",
+                None,
+                MAX_COALESCE_ALIGN,
+                self.align,
+            ));
+        }
+
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
@@ -224,6 +238,11 @@ impl RangeCoalescer {
             useful_bytes = useful_bytes.saturating_add(cur_raw_end - cur_raw_start);
             let wasted_gap_bytes = span_len.saturating_sub(useful_bytes);
 
+            let required_end = group
+                .iter()
+                .map(|it| it.raw_end)
+                .max()
+                .unwrap_or(span_start);
             let mut members = Vec::with_capacity(group.len());
             for it in group {
                 let offset_in_span = usize::try_from(it.raw_start - span_start).map_err(|_| {
@@ -242,6 +261,7 @@ impl RangeCoalescer {
             spans.push(CoalescedSpan {
                 offset: span_start,
                 len: span_len,
+                required_end,
                 useful_bytes,
                 wasted_gap_bytes,
                 members,
@@ -264,7 +284,7 @@ struct PlannedItem {
 }
 
 /// Execute a vectored read over `source` using `coalescer`, optionally recording metrics in
-/// `meter` and enforcing read/request caps in `budget` prior to allocation.
+/// `meter` and enforcing read/request/live-memory caps in `budget` prior to allocation.
 pub fn read_vectored_coalesced(
     source: &dyn ByteSource,
     ranges: &[ByteRange],
@@ -272,38 +292,185 @@ pub fn read_vectored_coalesced(
     meter: Option<&IoMeter>,
     budget: Option<&ResourceBudget>,
 ) -> ImgResult<Vec<Vec<u8>>> {
-    let spans = coalescer.plan(ranges, source.len())?;
+    let source_len = source.len();
+    let spans = coalescer.plan(ranges, source_len)?;
+
+    // Reject out-of-bounds ranges against known source length before allocating any buffers.
+    if let Some(total_len) = source_len {
+        for r in ranges {
+            if r.len > 0 {
+                let end = r.end()?;
+                if end > total_len {
+                    return Err(ImgError::IoError {
+                        io_kind: IoErrorKind::UnexpectedEof,
+                        message: format!(
+                            "range [{}, {end}) exceeds source length {total_len}",
+                            r.offset
+                        ),
+                        offset: Some(total_len),
+                    });
+                }
+            }
+        }
+    }
+
+    // Account for cumulative live memory of all materialized output slices (including aliased
+    // ranges) plus the largest temporary span buffer before allocating.
+    let vec_header_bytes = (ranges.len() as u64)
+        .checked_mul(std::mem::size_of::<Vec<u8>>() as u64)
+        .ok_or_else(|| {
+            ImgError::overflow("vectored_header_bytes", Some(ranges.len() as u64), None)
+        })?;
+    let mut total_output_bytes = vec_header_bytes;
+    for r in ranges {
+        total_output_bytes = total_output_bytes.checked_add(r.len).ok_or_else(|| {
+            ImgError::overflow(
+                "vectored_output_bytes",
+                Some(total_output_bytes),
+                Some(r.len),
+            )
+        })?;
+    }
+
+    let mut max_span_bytes: u64 = 0;
+    let mut planned_min_bytes: u64 = 0;
+    let mut stream_cursor = if !source.is_seekable() {
+        source.stream_position()
+    } else {
+        None
+    };
+
+    for span in &spans {
+        let required_len = span.required_end.saturating_sub(span.offset);
+        let min_span_bytes = if source_len.is_some() {
+            span.len
+        } else {
+            required_len
+        };
+        let skip_bytes = stream_cursor
+            .map(|pos| span.offset.saturating_sub(pos))
+            .unwrap_or(0);
+        if let Some(ref mut pos) = stream_cursor {
+            *pos = span.offset.saturating_add(min_span_bytes);
+        }
+
+        planned_min_bytes = planned_min_bytes
+            .checked_add(skip_bytes)
+            .and_then(|v| v.checked_add(min_span_bytes))
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "planned_bytes_read",
+                    Some(planned_min_bytes),
+                    Some(min_span_bytes),
+                )
+            })?;
+        max_span_bytes = max_span_bytes.max(span.len);
+    }
 
     if let Some(b) = budget {
         let planned_spans = spans.len() as u64;
         let current_requests = meter.map_or(0, IoMeter::range_requests);
         b.check_range_requests(current_requests.saturating_add(planned_spans))?;
 
-        let mut planned_bytes: u64 = 0;
-        let mut max_span_bytes: u64 = 0;
-        for span in &spans {
-            planned_bytes = planned_bytes.checked_add(span.len).ok_or_else(|| {
-                ImgError::overflow("planned_bytes_read", Some(planned_bytes), Some(span.len))
-            })?;
-            max_span_bytes = max_span_bytes.max(span.len);
-        }
         let current_bytes = meter.map_or(0, IoMeter::bytes_read);
-        b.check_bytes_read(current_bytes.saturating_add(planned_bytes))?;
-        b.check_alloc_bytes(max_span_bytes)?;
+        let total_planned = current_bytes
+            .checked_add(planned_min_bytes)
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "budget_bytes_read",
+                    Some(current_bytes),
+                    Some(planned_min_bytes),
+                )
+            })?;
+        b.check_bytes_read(total_planned)?;
+
+        let peak_live = total_output_bytes
+            .checked_add(max_span_bytes)
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "vectored_peak_live",
+                    Some(total_output_bytes),
+                    Some(max_span_bytes),
+                )
+            })?;
+        b.check_alloc_bytes(peak_live)?;
     }
 
     let mut out = vec![Vec::new(); ranges.len()];
     let mut total_wasted: u64 = 0;
 
     for span in &spans {
-        let buf_len = usize::try_from(span.len)
-            .map_err(|_| ImgError::overflow("span_buf_len", Some(span.len), None))?;
+        // On unknown-length streams, clamp trailing alignment padding to remaining read budget
+        // (while always keeping >= required_len, already verified above).
+        let required_len_u64 = span.required_end.saturating_sub(span.offset);
+        let max_read_len = match (source_len, budget) {
+            (None, Some(b)) => {
+                let used = meter.map_or(0, IoMeter::bytes_read);
+                let skip = if !source.is_seekable() {
+                    source
+                        .stream_position()
+                        .map_or(0, |pos| span.offset.saturating_sub(pos))
+                } else {
+                    0
+                };
+                let rem = b.max_bytes_read.saturating_sub(used).saturating_sub(skip);
+                span.len.min(rem.max(required_len_u64))
+            }
+            _ => span.len,
+        };
+
+        let buf_len = usize::try_from(max_read_len)
+            .map_err(|_| ImgError::overflow("span_buf_len", Some(max_read_len), None))?;
+        let required_len = usize::try_from(required_len_u64)
+            .map_err(|_| ImgError::overflow("span_required_len", Some(required_len_u64), None))?;
+
+        let prev_pos = if !source.is_seekable() {
+            source.stream_position()
+        } else {
+            None
+        };
+
         let mut buf = vec![0u8; buf_len];
-        source.read_exact_at(span.offset, &mut buf)?;
-        if let Some(m) = meter {
-            m.record_read(span.offset, span.len);
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let cur_off = span.offset.checked_add(filled as u64).ok_or_else(|| {
+                ImgError::overflow("span_read_offset", Some(span.offset), Some(filled as u64))
+            })?;
+            match source.read_at(cur_off, &mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(ImgError::IoError {
+                    io_kind: IoErrorKind::Interrupted,
+                    ..
+                }) => continue,
+                Err(e) => return Err(e),
+            }
         }
-        total_wasted = total_wasted.saturating_add(span.wasted_gap_bytes);
+
+        if filled < required_len {
+            let eof_off = span.offset.saturating_add(filled as u64);
+            return Err(ImgError::IoError {
+                io_kind: IoErrorKind::UnexpectedEof,
+                message: format!(
+                    "unexpected EOF at offset {eof_off} (needed {required_len} bytes, got {filled})"
+                ),
+                offset: Some(eof_off),
+            });
+        }
+
+        let actual_span_bytes = filled as u64;
+        let actual_wasted = actual_span_bytes.saturating_sub(span.useful_bytes);
+        if let Some(m) = meter {
+            if let Some(p0) = prev_pos {
+                let p1 = source
+                    .stream_position()
+                    .unwrap_or_else(|| span.offset.saturating_add(actual_span_bytes));
+                m.record_read(p0, p1.saturating_sub(p0));
+            } else {
+                m.record_read(span.offset, actual_span_bytes);
+            }
+        }
+        total_wasted = total_wasted.saturating_add(actual_wasted);
 
         for member in &span.members {
             let end = member
@@ -323,6 +490,10 @@ pub fn read_vectored_coalesced(
                 )
             })?;
             out[member.input_index] = slice.to_vec();
+        }
+
+        if let (Some(b), Some(m)) = (budget, meter) {
+            b.check_bytes_read(m.bytes_read())?;
         }
     }
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -103,38 +103,47 @@ impl FormatProbe {
         magic_bytes: Vec<u8>,
         magic_mask: Option<Vec<u8>>,
     ) -> ImgResult<Self> {
-        let format_id = format_id.into();
-        if format_id.trim().is_empty() {
-            return Err(ImgError::malformed("format_id cannot be empty", None));
-        }
-        if magic_bytes.is_empty() {
-            return Err(ImgError::malformed(
-                "FormatProbe requires non-empty magic_bytes",
-                None,
-            ));
-        }
-        if let Some(ref mask) = magic_mask
-            && mask.len() != magic_bytes.len()
-        {
-            return Err(ImgError::malformed_bounds(
-                "FormatProbe magic_mask length must equal magic_bytes length",
-                None,
-                magic_bytes.len() as u64,
-                mask.len() as u64,
-            ));
-        }
-        Ok(Self {
-            format_id,
+        let probe = Self {
+            format_id: format_id.into(),
             mime_type: mime_type.into(),
             extensions,
             magic_offset,
             magic_bytes,
             magic_mask,
-        })
+        };
+        probe.validate()?;
+        Ok(probe)
+    }
+
+    /// Validate `format_id`, non-empty `magic_bytes`, and matching `magic_mask` length.
+    pub fn validate(&self) -> ImgResult<()> {
+        if self.format_id.trim().is_empty() {
+            return Err(ImgError::malformed("format_id cannot be empty", None));
+        }
+        if self.magic_bytes.is_empty() {
+            return Err(ImgError::malformed(
+                "FormatProbe requires non-empty magic_bytes",
+                None,
+            ));
+        }
+        if let Some(ref mask) = self.magic_mask
+            && mask.len() != self.magic_bytes.len()
+        {
+            return Err(ImgError::malformed_bounds(
+                "FormatProbe magic_mask length must equal magic_bytes length",
+                None,
+                self.magic_bytes.len() as u64,
+                mask.len() as u64,
+            ));
+        }
+        Ok(())
     }
 
     /// Match this probe against a file header slice without panicking or overflowing.
     pub fn matches(&self, head: &[u8]) -> bool {
+        if self.magic_bytes.is_empty() {
+            return false;
+        }
         let Ok(start) = usize::try_from(self.magic_offset) else {
             return false;
         };
@@ -238,11 +247,12 @@ impl CodecRegistry {
         Self::default()
     }
 
-    /// Register a new codec, rejecting empty IDs or duplicate registrations.
+    /// Register a new codec, rejecting empty IDs, invalid probes, or duplicate registrations.
     pub fn register(&mut self, info: CodecInfo) -> ImgResult<()> {
         if info.id.trim().is_empty() {
             return Err(ImgError::malformed("codec id cannot be empty", None));
         }
+        info.probe.validate()?;
         if self.codecs.contains_key(&info.id) {
             return Err(ImgError::malformed(
                 format!("codec '{}' is already registered", info.id),
@@ -253,11 +263,12 @@ impl CodecRegistry {
         Ok(())
     }
 
-    /// Register or replace an existing codec entry.
+    /// Register or replace an existing codec entry after validating ID and probe.
     pub fn register_or_replace(&mut self, info: CodecInfo) -> ImgResult<()> {
         if info.id.trim().is_empty() {
             return Err(ImgError::malformed("codec id cannot be empty", None));
         }
+        info.probe.validate()?;
         self.codecs.insert(info.id.clone(), info);
         Ok(())
     }
@@ -319,21 +330,44 @@ impl OpRegistry {
         Self::default()
     }
 
-    /// Register a typed operator descriptor, validating IDs and parameter constraints.
+    /// Register a typed operator descriptor, validating IDs, parameter constraints, and uniqueness.
     pub fn register(&mut self, desc: OpDescriptor) -> ImgResult<()> {
-        if desc.id.trim().is_empty() {
-            return Err(ImgError::malformed("op id cannot be empty", None));
-        }
+        Self::validate_descriptor(&desc)?;
         if self.ops.contains_key(&desc.id) {
             return Err(ImgError::malformed(
                 format!("op '{}' is already registered", desc.id),
                 None,
             ));
         }
+        self.ops.insert(desc.id.clone(), desc);
+        Ok(())
+    }
+
+    /// Register or replace a typed operator descriptor after validation.
+    pub fn register_or_replace(&mut self, desc: OpDescriptor) -> ImgResult<()> {
+        Self::validate_descriptor(&desc)?;
+        self.ops.insert(desc.id.clone(), desc);
+        Ok(())
+    }
+
+    fn validate_descriptor(desc: &OpDescriptor) -> ImgResult<()> {
+        if desc.id.trim().is_empty() {
+            return Err(ImgError::malformed("op id cannot be empty", None));
+        }
+        let mut seen_params = HashSet::with_capacity(desc.parameters.len());
         for param in &desc.parameters {
             if param.name.trim().is_empty() {
                 return Err(ImgError::malformed(
                     format!("op '{}' contains parameter with empty name", desc.id),
+                    None,
+                ));
+            }
+            if !seen_params.insert(param.name.as_str()) {
+                return Err(ImgError::malformed(
+                    format!(
+                        "op '{}' contains duplicate parameter name '{}'",
+                        desc.id, param.name
+                    ),
                     None,
                 ));
             }
@@ -373,7 +407,6 @@ impl OpRegistry {
                 _ => {}
             }
         }
-        self.ops.insert(desc.id.clone(), desc);
         Ok(())
     }
 

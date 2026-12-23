@@ -46,8 +46,18 @@ impl SampleType {
 }
 
 /// Validated sample bit depth (supporting packed 10/12/14-bit inside 16-bit containers).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct BitDepth(u8);
+
+impl<'de> Deserialize<'de> for BitDepth {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = u8::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl BitDepth {
     pub const B1: Self = Self(1);
@@ -139,12 +149,30 @@ impl ChannelLayout {
 }
 
 /// Complete pixel format descriptor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct PixelFormat {
     pub layout: ChannelLayout,
     pub sample_type: SampleType,
     pub bit_depth: BitDepth,
     pub is_planar: bool,
+}
+
+impl<'de> Deserialize<'de> for PixelFormat {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawPixelFormat {
+            layout: ChannelLayout,
+            sample_type: SampleType,
+            bit_depth: BitDepth,
+            is_planar: bool,
+        }
+        let raw = RawPixelFormat::deserialize(deserializer)?;
+        Self::new(raw.layout, raw.sample_type, raw.bit_depth, raw.is_planar)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl PixelFormat {
@@ -205,27 +233,34 @@ impl PixelFormat {
         bit_depth: BitDepth,
         is_planar: bool,
     ) -> ImgResult<Self> {
-        if layout.channel_count() == 0 {
+        let fmt = Self {
+            layout,
+            sample_type,
+            bit_depth,
+            is_planar,
+        };
+        fmt.validate()?;
+        Ok(fmt)
+    }
+
+    /// Validate channel count and bit-depth-vs-container-type invariants.
+    pub fn validate(&self) -> ImgResult<()> {
+        if self.channel_count() == 0 {
             return Err(ImgError::malformed(
                 "pixel format requires at least 1 channel",
                 None,
             ));
         }
-        let max_bits = sample_type.bit_depth().bits();
-        if bit_depth.bits() > max_bits {
+        let max_bits = self.sample_type.bit_depth().bits();
+        if self.bit_depth.bits() == 0 || self.bit_depth.bits() > max_bits {
             return Err(ImgError::malformed_bounds(
-                "bit depth exceeds container sample type capacity",
+                "bit depth out of range for container sample type",
                 None,
                 u64::from(max_bits),
-                u64::from(bit_depth.bits()),
+                u64::from(self.bit_depth.bits()),
             ));
         }
-        Ok(Self {
-            layout,
-            sample_type,
-            bit_depth,
-            is_planar,
-        })
+        Ok(())
     }
 
     /// Number of channels.
@@ -242,10 +277,8 @@ impl PixelFormat {
 
     /// Checked total storage bytes per pixel across all channels.
     pub fn bytes_per_pixel(&self) -> ImgResult<usize> {
+        self.validate()?;
         let channels = usize::from(self.channel_count());
-        if channels == 0 {
-            return Err(ImgError::malformed("zero channels in pixel format", None));
-        }
         channels
             .checked_mul(self.bytes_per_sample())
             .ok_or_else(|| {
@@ -487,6 +520,12 @@ pub struct ImageSpec {
 impl ImageSpec {
     /// Construct a validated [`ImageSpec`] with default sRGB color and single frame.
     pub fn new(width: u32, height: u32, format: PixelFormat) -> ImgResult<Self> {
+        if width == 0 || height == 0 {
+            return Err(ImgError::malformed(
+                "image dimensions must be strictly positive",
+                None,
+            ));
+        }
         let _ = format.bytes_per_pixel()?;
         Ok(Self {
             width,

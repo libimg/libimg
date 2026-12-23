@@ -259,3 +259,119 @@ fn codec_and_op_registries_runtime_extensible_and_json_schema() {
     );
     assert_eq!(schema["properties"]["exposure"]["x-libimg-fusible"], true);
 }
+
+#[test]
+fn zero_dimensions_and_zero_frames_rejected() {
+    assert!(matches!(
+        ImageSpec::new(0, 64, PixelFormat::RGBA8),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    assert!(matches!(
+        ImageSpec::new(64, 0, PixelFormat::RGBA8),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    let budget = ResourceBudget::default();
+    assert!(matches!(
+        budget.check_dimensions(0, 64),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    assert!(matches!(
+        budget.check_dimensions(64, 0),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    assert!(matches!(
+        budget.check_frames(0),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    let mut zero_frame_spec = ImageSpec::new(16, 16, PixelFormat::RGBA8).unwrap();
+    zero_frame_spec.frame_count = 0;
+    assert!(matches!(
+        budget.check_spec(&zero_frame_spec),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+}
+
+#[test]
+fn bit_depth_and_pixel_format_deserialize_rejects_invalid() {
+    assert!(serde_json::from_str::<BitDepth>("0").is_err());
+    assert!(serde_json::from_str::<BitDepth>("33").is_err());
+    assert!(serde_json::from_str::<BitDepth>("255").is_err());
+    assert_eq!(
+        serde_json::from_str::<BitDepth>("12").unwrap(),
+        BitDepth::B12
+    );
+
+    // Invalid U8 container with 16-bit depth must fail JSON deserialization
+    let bad_fmt_json = r#"{"layout":"rgba","sample_type":"u8","bit_depth":16,"is_planar":false}"#;
+    assert!(serde_json::from_str::<PixelFormat>(bad_fmt_json).is_err());
+
+    // Even if mutated in Rust, check_spec/bytes_per_pixel reject it
+    let mut bad_fmt = PixelFormat::RGBA8;
+    bad_fmt.bit_depth = BitDepth::B16;
+    assert!(bad_fmt.bytes_per_pixel().is_err());
+}
+
+#[test]
+fn codec_and_op_registry_reject_empty_magic_and_duplicate_params() {
+    let mut codecs = CodecRegistry::new();
+    let empty_magic_probe = FormatProbe {
+        format_id: "evil".to_owned(),
+        mime_type: "image/x-evil".to_owned(),
+        extensions: vec!["evil".to_owned()],
+        magic_offset: 0,
+        magic_bytes: Vec::new(),
+        magic_mask: None,
+    };
+    assert!(!empty_magic_probe.matches(&[1, 2, 3, 4]));
+    assert!(!empty_magic_probe.matches(&[]));
+
+    let bad_codec = CodecInfo {
+        id: "evil".to_owned(),
+        display_name: "Evil".to_owned(),
+        probe: empty_magic_probe,
+        capabilities: DecodeCapabilities::default(),
+        can_decode: true,
+        can_encode: false,
+        priority: 999,
+        origin: CodecOrigin::DataConfig,
+    };
+    assert!(codecs.register(bad_codec.clone()).is_err());
+    assert!(codecs.register_or_replace(bad_codec).is_err());
+
+    let mut ops = OpRegistry::new();
+    let dup_op = OpDescriptor {
+        id: "dup_param_op".to_owned(),
+        category: "test".to_owned(),
+        description: "Duplicate parameter test".to_owned(),
+        parameters: vec![
+            OpParameterSchema {
+                name: "gain".to_owned(),
+                description: "first".to_owned(),
+                required: true,
+                kind: OpParameterKind::Float {
+                    min: 0.0,
+                    max: 2.0,
+                    default: 1.0,
+                },
+            },
+            OpParameterSchema {
+                name: "gain".to_owned(),
+                description: "duplicate".to_owned(),
+                required: true,
+                kind: OpParameterKind::Float {
+                    min: 0.0,
+                    max: 2.0,
+                    default: 1.0,
+                },
+            },
+        ],
+        halo_radius: 0,
+        is_fusible: false,
+        supports_sparse_mask: false,
+        origin: CodecOrigin::Builtin,
+    };
+    assert!(ops.register(dup_op.clone()).is_err());
+    assert!(ops.register_or_replace(dup_op).is_err());
+}

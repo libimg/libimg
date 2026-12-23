@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
-use libimg_core::{ImgError, ImgResult, IoErrorKind, ResourceBudget};
+use libimg_core::{BudgetKind, ImgError, ImgResult, IoErrorKind, ResourceBudget};
 
 use crate::coalesce::{ByteRange, RangeCoalescer, read_vectored_coalesced};
 use crate::meter::IoMeter;
@@ -19,6 +19,11 @@ pub trait ByteSource: Send + Sync {
     /// Whether arbitrary backward/random positional `read_at` seeks are supported.
     fn is_seekable(&self) -> bool;
 
+    /// Current stream cursor position for non-seekable sequential sources (`None` if stateless).
+    fn stream_position(&self) -> Option<u64> {
+        None
+    }
+
     /// Zero-copy fast path when the entire payload resides in contiguous memory.
     fn as_slice(&self) -> Option<&[u8]> {
         None
@@ -27,25 +32,31 @@ pub trait ByteSource: Send + Sync {
     /// Read up to `dst.len()` bytes starting at `offset`, returning the number of bytes read.
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<usize>;
 
-    /// Read exactly `dst.len()` bytes starting at `offset`, failing on premature EOF.
+    /// Read exactly `dst.len()` bytes starting at `offset`, retrying `EINTR` and failing on EOF.
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<()> {
         let mut filled = 0usize;
         while filled < dst.len() {
             let cur_offset = offset.checked_add(filled as u64).ok_or_else(|| {
                 ImgError::overflow("read_exact_at_offset", Some(offset), Some(filled as u64))
             })?;
-            let n = self.read_at(cur_offset, &mut dst[filled..])?;
-            if n == 0 {
-                return Err(ImgError::IoError {
-                    io_kind: IoErrorKind::UnexpectedEof,
-                    message: format!(
-                        "unexpected EOF at offset {cur_offset} (needed {} more bytes)",
-                        dst.len() - filled
-                    ),
-                    offset: Some(cur_offset),
-                });
+            match self.read_at(cur_offset, &mut dst[filled..]) {
+                Ok(0) => {
+                    return Err(ImgError::IoError {
+                        io_kind: IoErrorKind::UnexpectedEof,
+                        message: format!(
+                            "unexpected EOF at offset {cur_offset} (needed {} more bytes)",
+                            dst.len() - filled
+                        ),
+                        offset: Some(cur_offset),
+                    });
+                }
+                Ok(n) => filled += n,
+                Err(ImgError::IoError {
+                    io_kind: IoErrorKind::Interrupted,
+                    ..
+                }) => continue,
+                Err(e) => return Err(e),
             }
-            filled += n;
         }
         Ok(())
     }
@@ -216,6 +227,10 @@ impl<R: Read + Send> ByteSource for StreamSource<R> {
         false
     }
 
+    fn stream_position(&self) -> Option<u64> {
+        Some(self.position())
+    }
+
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<usize> {
         let mut state = self.inner.lock().map_err(|_| ImgError::IoError {
             io_kind: IoErrorKind::Other,
@@ -238,13 +253,16 @@ impl<R: Read + Send> ByteSource for StreamSource<R> {
             let mut to_skip = offset - state.pos;
             let mut discard = [0u8; 8192];
             while to_skip > 0 {
-                let chunk = (to_skip as usize).min(discard.len());
-                let n = state.reader.read(&mut discard[..chunk])?;
-                if n == 0 {
-                    return Ok(0);
+                let chunk = to_skip.min(discard.len() as u64) as usize;
+                match state.reader.read(&mut discard[..chunk]) {
+                    Ok(0) => return Ok(0),
+                    Ok(n) => {
+                        state.pos = state.pos.saturating_add(n as u64);
+                        to_skip -= n as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
                 }
-                state.pos = state.pos.saturating_add(n as u64);
-                to_skip -= n as u64;
             }
         }
 
@@ -252,9 +270,16 @@ impl<R: Read + Send> ByteSource for StreamSource<R> {
             return Ok(0);
         }
 
-        let n = state.reader.read(dst)?;
-        state.pos = state.pos.saturating_add(n as u64);
-        Ok(n)
+        loop {
+            match state.reader.read(dst) {
+                Ok(n) => {
+                    state.pos = state.pos.saturating_add(n as u64);
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 }
 
@@ -307,8 +332,13 @@ impl ByteSource for FileSource {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            let n = self.file.read_at(dst, offset)?;
-            Ok(n)
+            loop {
+                match self.file.read_at(dst, offset) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         #[cfg(not(unix))]
         {
@@ -319,8 +349,13 @@ impl ByteSource for FileSource {
                 offset: Some(offset),
             })?;
             f.seek(std::io::SeekFrom::Start(offset))?;
-            let n = f.read(dst)?;
-            Ok(n)
+            loop {
+                match f.read(dst) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
     }
 }
@@ -384,19 +419,74 @@ impl<S: ByteSource> ByteSource for MeteredSource<S> {
         self.inner.is_seekable()
     }
 
-    fn as_slice(&self) -> Option<&[u8]> {
-        self.inner.as_slice()
+    fn stream_position(&self) -> Option<u64> {
+        self.inner.stream_position()
     }
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<usize> {
-        if let Some(ref b) = self.budget {
+        let prev_pos = if !self.inner.is_seekable() {
+            self.inner.stream_position()
+        } else {
+            None
+        };
+
+        // Fail fast on backward seeks for non-seekable streams before budget accounting.
+        if let Some(p0) = prev_pos
+            && offset < p0
+        {
+            return self.inner.read_at(offset, dst);
+        }
+
+        let skip = prev_pos.map_or(0, |p0| offset.saturating_sub(p0));
+
+        let slice_len = if let Some(ref b) = self.budget {
             let next_req = self.meter.range_requests().saturating_add(1);
             b.check_range_requests(next_req)?;
-            let next_bytes = self.meter.bytes_read().saturating_add(dst.len() as u64);
-            b.check_bytes_read(next_bytes)?;
+
+            let used = self.meter.bytes_read();
+            let remaining = b.max_bytes_read.saturating_sub(used);
+            if skip > remaining {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::BytesRead,
+                    b.max_bytes_read,
+                    used.saturating_add(skip),
+                ));
+            }
+            let rem_after_skip = remaining - skip;
+            if !dst.is_empty() && rem_after_skip == 0 {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::BytesRead,
+                    b.max_bytes_read,
+                    used.saturating_add(skip).saturating_add(1),
+                ));
+            }
+            dst.len()
+                .min(usize::try_from(rem_after_skip).unwrap_or(usize::MAX))
+        } else {
+            dst.len()
+        };
+
+        let n = self.inner.read_at(offset, &mut dst[..slice_len])?;
+        if let Some(p0) = prev_pos {
+            let p1 = self
+                .inner
+                .stream_position()
+                .unwrap_or_else(|| offset.saturating_add(n as u64));
+            self.meter.record_read(p0, p1.saturating_sub(p0));
+        } else {
+            self.meter.record_read(offset, n as u64);
         }
-        let n = self.inner.read_at(offset, dst)?;
-        self.meter.record_read(offset, n as u64);
         Ok(n)
+    }
+
+    fn read_vectored(
+        &self,
+        ranges: &[ByteRange],
+        coalescer: &RangeCoalescer,
+    ) -> ImgResult<Vec<Vec<u8>>>
+    where
+        Self: Sized,
+    {
+        self.read_vectored_coalesced(ranges, coalescer)
     }
 }

@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::time::Instant;
 
 use libimg_core::{BudgetKind, ImgError, IoErrorKind, ResourceBudget};
@@ -237,4 +237,157 @@ fn sources_memory_slice_stream_and_native_file_work_and_meter_backward_seeks() {
     let fsrc = FileSource::open(tmp.path()).unwrap();
     assert_eq!(fsrc.len(), Some(4096));
     assert_eq!(fsrc.read_suffix(32).unwrap(), &payload[4064..]);
+}
+
+struct EintrReader {
+    data: Vec<u8>,
+    pos: usize,
+    fail_next: bool,
+}
+
+impl Read for EintrReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.fail_next {
+            self.fail_next = false;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "simulated EINTR",
+            ));
+        }
+        self.fail_next = true;
+        let rem = &self.data[self.pos..];
+        let n = rem.len().min(buf.len()).min(13);
+        buf[..n].copy_from_slice(&rem[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn read_vectored_coalesced_rejects_aliased_oom_and_pre_alloc_eof() {
+    // 1. Classic TIFF TileOffsets aliasing OOM bomb: 4096 aliased 512 KiB ranges
+    let backing = vec![0xABu8; 512 * 1024];
+    let src = MemorySource::new(backing);
+    let aliased = vec![ByteRange::new(0, 512 * 1024).unwrap(); 4096];
+    let budget = ResourceBudget {
+        max_live_bytes: 1024 * 1024,
+        max_total_bytes: 2 * 1024 * 1024,
+        max_bytes_read: 1024 * 1024,
+        ..ResourceBudget::strict()
+    };
+    let err = read_vectored_coalesced(
+        &src,
+        &aliased,
+        &RangeCoalescer::default(),
+        None,
+        Some(&budget),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), Some(BudgetKind::LiveBytes));
+
+    // 2. Single 1 GiB range against a 64-byte source fails pre-alloc with UnexpectedEof
+    let tiny = MemorySource::new(vec![1u8; 64]);
+    let oob = [ByteRange::new(0, 1024 * 1024 * 1024).unwrap()];
+    let oob_err =
+        read_vectored_coalesced(&tiny, &oob, &RangeCoalescer::default(), None, None).unwrap_err();
+    assert!(matches!(
+        oob_err,
+        ImgError::IoError {
+            io_kind: IoErrorKind::UnexpectedEof,
+            ..
+        }
+    ));
+
+    // 3. Unknown-length StreamSource with align=4096 tolerates trailing alignment pad at EOF
+    let stream_payload: Vec<u8> = (0u8..=199).collect();
+    let stream = StreamSource::new(Cursor::new(stream_payload.clone()));
+    let meter = IoMeter::new();
+    let slices = read_vectored_coalesced(
+        &stream,
+        &[ByteRange::new(16, 112).unwrap()],
+        &RangeCoalescer::local_nvme(),
+        Some(&meter),
+        Some(&budget),
+    )
+    .unwrap();
+    assert_eq!(slices[0], &stream_payload[16..128]);
+    assert_eq!(meter.bytes_read(), 200);
+
+    // 4. Non-power-of-two and absurd align values rejected cleanly
+    assert!(
+        RangeCoalescer {
+            max_gap: 0,
+            max_span: 4096,
+            align: u64::MAX,
+        }
+        .plan(&[ByteRange::new(1, 1).unwrap()], None)
+        .is_err()
+    );
+    assert!(
+        RangeCoalescer {
+            max_gap: 0,
+            max_span: 4096,
+            align: 3,
+        }
+        .plan(&[ByteRange::new(1, 1).unwrap()], None)
+        .is_err()
+    );
+}
+
+#[test]
+fn metered_source_enforces_budget_across_streams_probes_and_vectored() {
+    let strict = ResourceBudget {
+        max_bytes_read: 1024,
+        ..ResourceBudget::strict()
+    };
+
+    // 1. StreamSource 10 GiB forward skip blocked by MeteredSource before draining
+    let stream = StreamSource::new(Cursor::new(vec![7u8; 4096]));
+    let metered_stream = MeteredSource::with_budget(stream, strict.clone());
+    let mut small = [0u8; 8];
+    let skip_err = metered_stream
+        .read_at(10_000_000_000, &mut small)
+        .unwrap_err();
+    assert_eq!(skip_err.kind(), Some(BudgetKind::BytesRead));
+    assert_eq!(metered_stream.inner().position(), 0);
+
+    // 2. Header probe (4096-byte buffer on 100-byte source) succeeds without false rejection
+    let tiny = MeteredSource::with_budget(MemorySource::new(vec![42u8; 100]), strict.clone());
+    let mut probe_buf = [0u8; 4096];
+    assert_eq!(tiny.read_at(0, &mut probe_buf).unwrap(), 100);
+    assert_eq!(tiny.meter().bytes_read(), 100);
+    assert!(tiny.as_slice().is_none());
+
+    // 3. Large read_exact_at on 5000-byte source hits max_bytes_read = 1024 cleanly
+    let big = MeteredSource::with_budget(MemorySource::new(vec![9u8; 5000]), strict);
+    let mut too_much = [0u8; 2048];
+    let read_err = big.read_exact_at(0, &mut too_much).unwrap_err();
+    assert_eq!(read_err.kind(), Some(BudgetKind::BytesRead));
+
+    // 4. ByteSource::read_vectored on MeteredSource records coalesced_spans & wasted_gap_bytes
+    let backing = vec![5u8; 8192];
+    let metered_vec = MeteredSource::new(MemorySource::new(backing));
+    let out = metered_vec
+        .read_vectored(
+            &[
+                ByteRange::new(0, 512).unwrap(),
+                ByteRange::new(1024, 512).unwrap(),
+            ],
+            &RangeCoalescer::default(),
+        )
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(metered_vec.meter().coalesced_spans(), 1);
+    assert_eq!(metered_vec.meter().wasted_gap_bytes(), 512);
+
+    // 5. EINTR retries transparently in StreamSource + read_exact_at
+    let eintr_payload: Vec<u8> = (0u8..120).collect();
+    let eintr_src = StreamSource::new(EintrReader {
+        data: eintr_payload.clone(),
+        pos: 0,
+        fail_next: true,
+    });
+    let mut out_eintr = [0u8; 80];
+    eintr_src.read_exact_at(20, &mut out_eintr).unwrap();
+    assert_eq!(&out_eintr, &eintr_payload[20..100]);
 }
