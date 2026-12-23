@@ -1,0 +1,16 @@
+[package]
+name = "libimg-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Core image specifications, checked resource budgets, structured errors, and runtime codec/op registries for libimg"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

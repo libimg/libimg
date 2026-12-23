@@ -1,0 +1,18 @@
+[package]
+name = "libimg-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Positional range-read transport, range coalescing, I/O metering, SafeCursor, and CycleGuard for libimg"
+
+[dependencies]
+libimg-core.workspace = true
+serde.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
