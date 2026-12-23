@@ -1,3 +1,4 @@
+use crate::procure::{BaselineRecipeFile, validate_ssh_target};
 use anyhow::{Context, Result, bail};
 use libimg_bench_schema::{
     BaselineManifest, GpuDeviceSpec, HostEnvSpec, SCHEMA_VERSION_V1, WasmHostSpec,
@@ -140,7 +141,8 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<DoctorSuiteReport> {
         } else {
             probe_remote_host(target, opts)?
         };
-        rep.baseline_checks = check_baselines_against_tools(&baselines, &rep.discovered_tools);
+        rep.baseline_checks =
+            check_baselines_against_tools(&baselines, &rep.discovered_tools, &rep.bundle_tools);
         reports.push(rep);
     }
 
@@ -154,7 +156,7 @@ fn is_local_target(target: &str) -> bool {
     target.trim().is_empty() || target.eq_ignore_ascii_case("local") || target == "localhost"
 }
 
-fn load_baselines(paths: &[PathBuf]) -> Result<Vec<BaselineManifest>> {
+fn load_baselines(paths: &[PathBuf]) -> Result<Vec<BaselineRecipeFile>> {
     let mut manifests = Vec::new();
     for path in paths {
         if path.is_dir() {
@@ -167,16 +169,20 @@ fn load_baselines(paths: &[PathBuf]) -> Result<Vec<BaselineManifest>> {
             for p in entries {
                 let raw = fs::read_to_string(&p)
                     .with_context(|| format!("reading baseline {}", p.display()))?;
+                let _ = BaselineManifest::from_toml_str(&raw)
+                    .with_context(|| format!("validating baseline {}", p.display()))?;
                 manifests.push(
-                    BaselineManifest::from_toml_str(&raw)
+                    toml::from_str::<BaselineRecipeFile>(&raw)
                         .with_context(|| format!("parsing baseline {}", p.display()))?,
                 );
             }
         } else {
             let raw = fs::read_to_string(path)
                 .with_context(|| format!("reading baseline {}", path.display()))?;
+            let _ = BaselineManifest::from_toml_str(&raw)
+                .with_context(|| format!("validating baseline {}", path.display()))?;
             manifests.push(
-                BaselineManifest::from_toml_str(&raw)
+                toml::from_str::<BaselineRecipeFile>(&raw)
                     .with_context(|| format!("parsing baseline {}", path.display()))?,
             );
         }
@@ -184,16 +190,46 @@ fn load_baselines(paths: &[PathBuf]) -> Result<Vec<BaselineManifest>> {
     Ok(manifests)
 }
 
+fn find_matching_tool<'a>(
+    probe_list: &'a [ToolProbe],
+    recipe_exe: Option<&str>,
+    library_name: &str,
+    binary_id: &str,
+) -> Option<&'a ToolProbe> {
+    if let Some(exe) = recipe_exe
+        && let Some(hit) = probe_list.iter().find(|t| t.found && t.name == exe)
+    {
+        return Some(hit);
+    }
+    probe_list
+        .iter()
+        .find(|t| t.found && (t.name == library_name || t.name == binary_id))
+}
+
 fn check_baselines_against_tools(
-    manifests: &[BaselineManifest],
-    tools: &[ToolProbe],
+    manifests: &[BaselineRecipeFile],
+    discovered_tools: &[ToolProbe],
+    bundle_tools: &[ToolProbe],
 ) -> Vec<BaselineCheckStatus> {
     let mut out = Vec::new();
     for m in manifests {
+        let exe_by_id: BTreeMap<&str, &str> = m
+            .recipes
+            .iter()
+            .filter_map(|r| r.executable.as_deref().map(|e| (r.binary_id.as_str(), e)))
+            .collect();
         for bin in &m.binaries {
-            let matched = tools
-                .iter()
-                .find(|t| t.found && (t.name == bin.library_name || t.name == bin.binary_id));
+            let recipe_exe = exe_by_id.get(bin.binary_id.as_str()).copied();
+            let matched =
+                find_matching_tool(bundle_tools, recipe_exe, &bin.library_name, &bin.binary_id)
+                    .or_else(|| {
+                        find_matching_tool(
+                            discovered_tools,
+                            recipe_exe,
+                            &bin.library_name,
+                            &bin.binary_id,
+                        )
+                    });
             let status = match (matched, bin.build.binary_sha256.as_deref()) {
                 (Some(t), Some(expected)) => {
                     if t.sha256.as_deref() == Some(expected) {
@@ -337,10 +373,10 @@ pub fn probe_local_host(opts: &DoctorOptions) -> Result<DoctorReport> {
 }
 
 fn probe_remote_host(target: &str, opts: &DoctorOptions) -> Result<DoctorReport> {
-    let ssh_target = target.strip_prefix("ssh://").unwrap_or(target);
+    let ssh_target = validate_ssh_target(target.strip_prefix("ssh://").unwrap_or(target))?;
     let bundle_dir = opts.bundle_prefix.to_string_lossy();
-    let script = format!(
-        r#"set +e
+    let script = r#"set +e
+BUNDLE_DIR="$1"
 echo "===HOSTNAME==="
 hostname 2>/dev/null || uname -n
 echo "===UNAME==="
@@ -385,21 +421,20 @@ for t in wasmtime google-chrome chromium chromium-browser firefox rustc gcc clan
   if [ -n "$p" ]; then
     v=$("$p" --version 2>/dev/null | head -n 1)
     [ -z "$v" ] && v=$("$p" -version 2>/dev/null | head -n 1)
-    h=$(sha256sum "$p" 2>/dev/null | awk '{{print $1}}')
+    h=$(sha256sum "$p" 2>/dev/null | awk '{print $1}')
     echo "tool:$t|$p|$v|$h"
   else
     echo "tool:$t|||"
   fi
 done
 echo "===BUNDLE==="
-if [ -d "{bundle_dir}" ]; then
-  find "{bundle_dir}" -maxdepth 3 -type f -executable 2>/dev/null | head -n 64 | while read -r bp; do
-    bh=$(sha256sum "$bp" 2>/dev/null | awk '{{print $1}}')
+if [ -n "$BUNDLE_DIR" ] && [ -d "$BUNDLE_DIR" ]; then
+  find "$BUNDLE_DIR" -maxdepth 3 -type f -executable 2>/dev/null | head -n 64 | while read -r bp; do
+    bh=$(sha256sum "$bp" 2>/dev/null | awk '{print $1}')
     echo "bundle:$(basename "$bp")|$bp||$bh"
   done
 fi
-"#
-    );
+"#;
 
     let mut child = Command::new("ssh")
         .args([
@@ -407,9 +442,12 @@ fi
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
+            "--",
             ssh_target,
             "sh",
             "-s",
+            "--",
+            bundle_dir.as_ref(),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

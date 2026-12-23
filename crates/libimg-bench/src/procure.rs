@@ -14,8 +14,77 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+pub fn validate_ssh_target(target: &str) -> Result<&str> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        bail!("SSH target cannot be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("SSH target '{trimmed}' cannot start with '-'");
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                ';' | '&' | '|' | '$' | '`' | '\'' | '"' | '\\' | '<' | '>'
+            )
+    }) {
+        bail!("SSH target '{trimmed}' contains unsafe characters");
+    }
+    Ok(trimmed)
+}
+
+pub fn posix_shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub fn validate_sha256_hex(sha: &str, field: &str) -> Result<()> {
+    if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("{field} must be 64 lowercase hex characters, got '{sha}'");
+    }
+    Ok(())
+}
+
+pub fn validate_rel_path(rel: &str, field: &str) -> Result<()> {
+    if rel.is_empty() {
+        bail!("{field} cannot be empty");
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        bail!("{field} '{rel}' must be relative, not absolute");
+    }
+    for comp in p.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            bail!("{field} '{rel}' contains disallowed path component");
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_safe_id(id: &str, field: &str) -> Result<()> {
+    if id.is_empty() || id.starts_with('-') || id.contains('/') || id.contains('\\') {
+        bail!("{field} '{id}' must be a safe single path segment");
+    }
+    let mut comps = Path::new(id).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => bail!("{field} '{id}' must be a single normal path component"),
+    }
+}
 
 pub const CORPUS_SCHEMA_VERSION_V1: &str = "libimg.bench.corpus.v1";
 
@@ -236,6 +305,11 @@ pub fn procure_corpus(
     let mut input_specs = Vec::with_capacity(selected.len());
 
     for entry in selected {
+        validate_sha256_hex(&entry.sha256, &format!("corpus.{}.sha256", entry.asset_id))?;
+        validate_rel_path(
+            &entry.rel_path,
+            &format!("corpus.{}.rel_path", entry.asset_id),
+        )?;
         let cas_path = cas_dir.join(&entry.sha256);
         let mat_path = cache_dir.join(&entry.rel_path);
         if let Some(parent) = mat_path.parent() {
@@ -436,8 +510,19 @@ fn fetch_url_bytes(url: &str) -> Result<Vec<u8>> {
     if let Some(file_path) = url.strip_prefix("file://") {
         return fs::read(file_path).with_context(|| format!("reading {url}"));
     }
+    if url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("unsafe URL '{url}'");
+    }
     let out = Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "10", url])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--proto",
+            "=https,http",
+            "--",
+            url,
+        ])
         .output()
         .with_context(|| format!("invoking curl for {url}"))?;
     if !out.status.success() {
@@ -987,6 +1072,15 @@ pub fn sync_corpus(
     bundle_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<SyncReport> {
+    if let Some(b) = bundle_dir
+        && !b.is_dir()
+    {
+        bail!(
+            "bundle directory '{}' does not exist or is not a directory",
+            b.display()
+        );
+    }
+
     let corpus_report = procure_corpus(manifest_path, cache_dir, slice, &[], None)?;
     let target_hosts = if hosts.is_empty() {
         vec!["local".to_string()]
@@ -997,11 +1091,26 @@ pub fn sync_corpus(
     let mut targets = Vec::with_capacity(target_hosts.len());
     for host in &target_hosts {
         let remote_str = remote_dir.to_string_lossy();
+        if remote_str.starts_with('-')
+            || remote_str
+                .chars()
+                .any(|c| c == '\0' || c == '\n' || c == '\r')
+        {
+            bail!("unsafe remote_dir '{}'", remote_dir.display());
+        }
         if host.eq_ignore_ascii_case("local") || host == "localhost" {
-            let cmd = format!("copy/verify {} -> {remote_str}", cache_dir.display());
+            let mut cmd = format!("copy/verify {} -> {remote_str}", cache_dir.display());
+            if let Some(b) = bundle_dir {
+                cmd.push_str(&format!(
+                    " && copy/verify {} -> {}/bundle",
+                    b.display(),
+                    remote_str.trim_end_matches('/')
+                ));
+            }
             if !dry_run {
                 fs::create_dir_all(remote_dir)?;
                 for asset in &corpus_report.verified_assets {
+                    validate_rel_path(&asset.rel_path, "sync.asset.rel_path")?;
                     let dst = remote_dir.join(&asset.rel_path);
                     if let Some(parent) = dst.parent() {
                         fs::create_dir_all(parent)?;
@@ -1012,6 +1121,9 @@ pub fn sync_corpus(
                     {
                         fs::copy(src, &dst)?;
                     }
+                }
+                if let Some(b) = bundle_dir {
+                    copy_dir_recursive(b, &remote_dir.join("bundle"))?;
                 }
             }
             targets.push(HostSyncOutcome {
@@ -1027,19 +1139,34 @@ pub fn sync_corpus(
             continue;
         }
 
-        let ssh_target = host.strip_prefix("ssh://").unwrap_or(host);
+        let ssh_target = validate_ssh_target(host.strip_prefix("ssh://").unwrap_or(host))?;
+        let remote_base = remote_str.trim_end_matches('/');
+        let remote_bundle = format!("{remote_base}/bundle");
         let src_slash = format!("{}/", cache_dir.to_string_lossy().trim_end_matches('/'));
-        let dst_spec = format!("{ssh_target}:{}/", remote_str.trim_end_matches('/'));
-        let mut preview = format!(
-            "ssh -o BatchMode=yes {ssh_target} mkdir -p {remote_str} && rsync -az --checksum {src_slash} {dst_spec}"
-        );
-        if let Some(b) = bundle_dir {
-            preview.push_str(&format!(
-                " && rsync -az --checksum {}/ {ssh_target}:{}/bundle/",
-                b.to_string_lossy().trim_end_matches('/'),
-                remote_str.trim_end_matches('/')
-            ));
+        if src_slash.starts_with('-') {
+            bail!("unsafe cache_dir '{}'", cache_dir.display());
         }
+        let dst_spec = format!("{ssh_target}:{remote_base}/");
+        let mkdir_cmd = if bundle_dir.is_some() {
+            format!(
+                "mkdir -p {} {}",
+                posix_shell_quote(&remote_str),
+                posix_shell_quote(&remote_bundle)
+            )
+        } else {
+            format!("mkdir -p {}", posix_shell_quote(&remote_str))
+        };
+        let mut preview = format!(
+            "ssh -o BatchMode=yes -- {ssh_target} {} && rsync -az --checksum -- {src_slash} {dst_spec}",
+            posix_shell_quote(&mkdir_cmd)
+        );
+        let bundle_rsync_pair = bundle_dir.map(|b| {
+            let b_str = b.to_string_lossy();
+            let b_slash = format!("{}/", b_str.trim_end_matches('/'));
+            let b_dst = format!("{ssh_target}:{remote_bundle}/");
+            preview.push_str(&format!(" && rsync -az --checksum -- {b_slash} {b_dst}"));
+            (b_slash, b_dst)
+        });
 
         if !dry_run {
             let mk = Command::new("ssh")
@@ -1048,10 +1175,9 @@ pub fn sync_corpus(
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=10",
+                    "--",
                     ssh_target,
-                    "mkdir",
-                    "-p",
-                    &remote_str,
+                    &mkdir_cmd,
                 ])
                 .output()
                 .with_context(|| format!("creating remote dir on {ssh_target}"))?;
@@ -1063,7 +1189,7 @@ pub fn sync_corpus(
             }
 
             let rs = Command::new("rsync")
-                .args(["-az", "--checksum", &src_slash, &dst_spec])
+                .args(["-az", "--checksum", "--", &src_slash, &dst_spec])
                 .output()
                 .with_context(|| format!("running rsync to {dst_spec}"))?;
             if !rs.status.success() {
@@ -1071,6 +1197,22 @@ pub fn sync_corpus(
                     "rsync failed to {dst_spec}: {}",
                     String::from_utf8_lossy(&rs.stderr).trim()
                 );
+            }
+
+            if let Some((b_slash, b_dst)) = bundle_rsync_pair {
+                if b_slash.starts_with('-') {
+                    bail!("unsafe bundle_dir '{b_slash}'");
+                }
+                let rs_b = Command::new("rsync")
+                    .args(["-az", "--checksum", "--", &b_slash, &b_dst])
+                    .output()
+                    .with_context(|| format!("running bundle rsync to {b_dst}"))?;
+                if !rs_b.status.success() {
+                    bail!(
+                        "bundle rsync failed to {b_dst}: {}",
+                        String::from_utf8_lossy(&rs_b.stderr).trim()
+                    );
+                }
             }
         }
 
@@ -1091,6 +1233,22 @@ pub fn sync_corpus(
         dry_run,
         targets,
     })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let ftype = entry.file_type()?;
+        if ftype.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if ftype.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1216,6 +1374,7 @@ fn procure_one_binary(
     execute_build: bool,
     work_dir: &Path,
 ) -> Result<ProcuredBinaryStatus> {
+    validate_safe_id(&bin.binary_id, "binary.binary_id")?;
     let now_utc = Utc::now().to_rfc3339();
     let strategy_label = recipe
         .map(|r| match r.strategy {
@@ -1227,9 +1386,13 @@ fn procure_one_binary(
         .unwrap_or("declarative_spec");
 
     let mut exec_path: Option<PathBuf> = None;
+    let mut git_probe_dir: Option<PathBuf> = None;
     let mut status_msg = "declarative_validated".to_string();
 
     if let Some(rec) = recipe {
+        if rec.binary_id != bin.binary_id {
+            validate_safe_id(&rec.binary_id, "recipe.binary_id")?;
+        }
         match rec.strategy {
             RecipeStrategy::ProbeSystem => {
                 let exe_name = rec.executable.as_deref().unwrap_or(&bin.library_name);
@@ -1241,16 +1404,23 @@ fn procure_one_binary(
                 }
             }
             RecipeStrategy::CargoBuild => {
+                let manifest = rec
+                    .manifest_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("Cargo.toml"));
+                git_probe_dir = Some(
+                    manifest
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf(),
+                );
                 if let Some(exe_name) = rec.executable.as_deref()
                     && let Some(found) = find_in_path(exe_name)
                 {
                     exec_path = Some(found);
                     status_msg = "probed_existing".to_string();
                 } else if execute_build {
-                    let manifest = rec
-                        .manifest_path
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("Cargo.toml"));
                     let mut cmd = Command::new("cargo");
                     cmd.args(["build", "--release", "--offline", "--manifest-path"]);
                     cmd.arg(&manifest);
@@ -1268,19 +1438,30 @@ fn procure_one_binary(
                             String::from_utf8_lossy(&out.stderr).trim()
                         );
                     }
+                    let exe_candidate_name = rec
+                        .executable
+                        .as_deref()
+                        .or(rec.crate_name.as_deref())
+                        .unwrap_or(&bin.library_name);
+                    if let Some(built) = resolve_cargo_release_bin(&manifest, exe_candidate_name) {
+                        exec_path = Some(built);
+                    }
                     status_msg = "built_cargo".to_string();
                 } else {
                     status_msg = "planned_cargo_build".to_string();
                 }
             }
             RecipeStrategy::GitCmake => {
+                git_probe_dir = Some(work_dir.join(&rec.binary_id).join("src"));
                 if let Some(exe_name) = rec.executable.as_deref()
                     && let Some(found) = find_in_path(exe_name)
                 {
                     exec_path = Some(found);
                     status_msg = "probed_system".to_string();
                 } else if execute_build {
-                    status_msg = run_git_cmake_recipe(rec, work_dir)?;
+                    let (msg, built_exe) = run_git_cmake_recipe(rec, work_dir)?;
+                    status_msg = msg;
+                    exec_path = built_exe;
                 } else {
                     status_msg = "planned_git_cmake".to_string();
                 }
@@ -1289,6 +1470,7 @@ fn procure_one_binary(
                 if let Some(url) = &rec.tarball_url
                     && let Some(expected_sha) = &rec.tarball_sha256
                 {
+                    validate_sha256_hex(expected_sha, "recipe.tarball_sha256")?;
                     if execute_build {
                         let bytes = fetch_url_bytes(url)?;
                         let actual = sha256_bytes(&bytes);
@@ -1312,7 +1494,19 @@ fn procure_one_binary(
     }
 
     if let Some(ref exe) = exec_path {
-        bin.build.binary_sha256 = Some(sha256_file(exe)?);
+        let actual_sha = sha256_file(exe)?;
+        if let Some(ref expected_sha) = bin.build.binary_sha256 {
+            validate_sha256_hex(expected_sha, "binary.build.binary_sha256")?;
+            if &actual_sha != expected_sha {
+                bail!(
+                    "binary SHA-256 mismatch for {} ({}): expected {expected_sha}, got {actual_sha}",
+                    bin.binary_id,
+                    exe.display()
+                );
+            }
+        } else {
+            bin.build.binary_sha256 = Some(actual_sha);
+        }
         bin.build.build_timestamp_utc = Some(now_utc.clone());
         let ver_args: Vec<&str> = recipe
             .filter(|r| !r.version_args.is_empty())
@@ -1335,7 +1529,9 @@ fn procure_one_binary(
     }
 
     if bin.build.git_commit.is_none()
-        && let Some((commit, dirty)) = probe_git_provenance(Path::new("."))
+        && let Some(ref repo_dir) = git_probe_dir
+        && repo_dir.exists()
+        && let Some((commit, dirty)) = probe_git_provenance(repo_dir)
     {
         bin.build.git_commit = Some(commit);
         bin.build.git_dirty = Some(dirty);
@@ -1363,7 +1559,39 @@ fn procure_one_binary(
     })
 }
 
-fn run_git_cmake_recipe(rec: &BinaryRecipe, work_dir: &Path) -> Result<String> {
+fn resolve_cargo_release_bin(manifest: &Path, exe_name: &str) -> Option<PathBuf> {
+    if let Ok(out) = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .output()
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(target_dir) = val.get("target_directory").and_then(|v| v.as_str())
+    {
+        let p = PathBuf::from(target_dir).join("release").join(exe_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let fallback = manifest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("target")
+        .join("release")
+        .join(exe_name);
+    fallback.is_file().then_some(fallback)
+}
+
+fn run_git_cmake_recipe(rec: &BinaryRecipe, work_dir: &Path) -> Result<(String, Option<PathBuf>)> {
+    validate_safe_id(&rec.binary_id, "recipe.binary_id")?;
     let url = rec
         .git_url
         .as_deref()
@@ -1379,7 +1607,7 @@ fn run_git_cmake_recipe(rec: &BinaryRecipe, work_dir: &Path) -> Result<String> {
 
     if !src_dir.join(".git").exists() {
         let out = Command::new("git")
-            .args(["clone", "--no-checkout", url])
+            .args(["clone", "--no-checkout", "--", url])
             .arg(&src_dir)
             .output()?;
         if !out.status.success() {
@@ -1421,7 +1649,30 @@ fn run_git_cmake_recipe(rec: &BinaryRecipe, work_dir: &Path) -> Result<String> {
             String::from_utf8_lossy(&bld.stderr).trim()
         );
     }
-    Ok("built_git_cmake".to_string())
+    let built_exe = rec
+        .executable
+        .as_deref()
+        .and_then(|exe| find_file_in_dir(&build_dir, exe, 3));
+    Ok(("built_git_cmake".to_string(), built_exe))
+}
+
+fn find_file_in_dir(root: &Path, filename: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 {
+        return None;
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.file_name().and_then(|s| s.to_str()) == Some(filename) {
+            return Some(p);
+        }
+        if p.is_dir()
+            && let Some(hit) = find_file_in_dir(&p, filename, max_depth - 1)
+        {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 pub fn inspect_linked_libs(exe: &Path) -> Vec<LinkedDepSpec> {

@@ -5,7 +5,9 @@ mod native {
     use super::SQLITE_V1_DDL;
     use crate::canonical::to_canonical_json;
     use crate::error::{Result, SchemaError};
-    use crate::types::{ResultsSpec, RunMetadata, TrialSpec};
+    use crate::types::{
+        BinarySpec, HostEnvSpec, InputSpec, ResultsSpec, RunMetadata, TestSpec, TrialSpec,
+    };
     use rusqlite::{Connection, OpenFlags, params};
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -34,6 +36,16 @@ mod native {
         pub threads: u32,
         pub n_trials: usize,
         pub geomean_src_mp_s: f64,
+    }
+
+    pub struct AtomicIngestBatch<'a> {
+        pub hosts: &'a [HostEnvSpec],
+        pub binaries: &'a [BinarySpec],
+        pub inputs: &'a [InputSpec],
+        pub tests: &'a [TestSpec],
+        pub runs: &'a [RunMetadata],
+        pub trials: &'a [TrialSpec],
+        pub results: &'a [ResultsSpec],
     }
 
     pub struct TelemetryDb {
@@ -114,8 +126,12 @@ mod native {
 
         pub fn ingest_run(&self, run: &RunMetadata) -> Result<()> {
             run.validate()?;
+            Self::upsert_run_conn(&self.conn, run)
+        }
+
+        fn upsert_run_conn(conn: &Connection, run: &RunMetadata) -> Result<()> {
             let raw_json = to_canonical_json(run)?;
-            self.conn.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO runs (
                 run_id, started_at_utc, finished_at_utc, git_sha, suite_id,
                 corpus_slice, schema_version, notes, raw_json
@@ -143,19 +159,19 @@ mod native {
             Ok(())
         }
 
-        fn ingest_trial_in_tx(tx: &rusqlite::Transaction<'_>, trial: &TrialSpec) -> Result<()> {
-            let machine_json = to_canonical_json(&trial.host_env)?;
-            let gpu_vendor = trial.host_env.gpu.as_ref().map(|g| g.vendor.as_str());
-            let gpu_adapter = trial.host_env.gpu.as_ref().map(|g| g.adapter.as_str());
-            let gpu_backend = trial.host_env.gpu.as_ref().map(|g| g.backend.as_str());
-            let wasm_host_kind = trial.host_env.wasm_host.as_ref().map(|w| w.kind.as_str());
-            let wasm_host_version = trial
-                .host_env
-                .wasm_host
-                .as_ref()
-                .map(|w| w.version.as_str());
+        fn upsert_host_conn(
+            conn: &Connection,
+            host_env_sha256: &str,
+            host_env: &HostEnvSpec,
+        ) -> Result<()> {
+            let machine_json = to_canonical_json(host_env)?;
+            let gpu_vendor = host_env.gpu.as_ref().map(|g| g.vendor.as_str());
+            let gpu_adapter = host_env.gpu.as_ref().map(|g| g.adapter.as_str());
+            let gpu_backend = host_env.gpu.as_ref().map(|g| g.backend.as_str());
+            let wasm_host_kind = host_env.wasm_host.as_ref().map(|w| w.kind.as_str());
+            let wasm_host_version = host_env.wasm_host.as_ref().map(|w| w.version.as_str());
 
-            tx.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO machines (
                 host_env_sha256, machine_id, os, arch, cpu_model,
                 physical_cores, logical_cores, ram_bytes,
@@ -163,14 +179,14 @@ mod native {
                 wasm_host_kind, wasm_host_version, raw_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
-                    trial.host_env_sha256,
-                    trial.host_env.machine_id,
-                    trial.host_env.os,
-                    trial.host_env.arch,
-                    trial.host_env.cpu_model,
-                    i64::from(trial.host_env.physical_cores),
-                    i64::from(trial.host_env.logical_cores),
-                    to_sql_i64(trial.host_env.ram_bytes, "host_env.ram_bytes")?,
+                    host_env_sha256,
+                    host_env.machine_id,
+                    host_env.os,
+                    host_env.arch,
+                    host_env.cpu_model,
+                    i64::from(host_env.physical_cores),
+                    i64::from(host_env.logical_cores),
+                    to_sql_i64(host_env.ram_bytes, "host_env.ram_bytes")?,
                     gpu_vendor,
                     gpu_adapter,
                     gpu_backend,
@@ -179,27 +195,34 @@ mod native {
                     machine_json,
                 ],
             )?;
+            Ok(())
+        }
 
-            let binary_json = to_canonical_json(&trial.binary)?;
-            let wasm_art = trial.binary.build.wasm_artifact.as_ref();
-            tx.execute(
+        fn upsert_binary_conn(
+            conn: &Connection,
+            binary_spec_sha256: &str,
+            binary: &BinarySpec,
+        ) -> Result<()> {
+            let binary_json = to_canonical_json(binary)?;
+            let wasm_art = binary.build.wasm_artifact.as_ref();
+            conn.execute(
                 "INSERT OR IGNORE INTO binaries (
                 binary_spec_sha256, binary_id, library_name, version_or_commit, license,
                 unsafe_tier, fairness_tier, compiler, opt_level, target_cpu, allocator,
                 wasm_raw_bytes, wasm_gzip_bytes, wasm_brotli_bytes, wasm_features_profile, raw_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
-                    trial.binary_spec_sha256,
-                    trial.binary.binary_id,
-                    trial.binary.library_name,
-                    trial.binary.version_or_commit,
-                    trial.binary.license,
-                    trial.binary.unsafe_tier.as_str(),
-                    trial.binary.fairness_tier.as_str(),
-                    trial.binary.build.compiler,
-                    trial.binary.build.opt_level,
-                    trial.binary.build.target_cpu,
-                    trial.binary.build.allocator,
+                    binary_spec_sha256,
+                    binary.binary_id,
+                    binary.library_name,
+                    binary.version_or_commit,
+                    binary.license,
+                    binary.unsafe_tier.as_str(),
+                    binary.fairness_tier.as_str(),
+                    binary.build.compiler,
+                    binary.build.opt_level,
+                    binary.build.target_cpu,
+                    binary.build.allocator,
                     to_sql_opt_i64(
                         wasm_art.map(|w| w.raw_bytes),
                         "binary.build.wasm_artifact.raw_bytes",
@@ -216,63 +239,85 @@ mod native {
                     binary_json,
                 ],
             )?;
+            Ok(())
+        }
 
-            let input_json = to_canonical_json(&trial.input)?;
-            let primary = &trial.input.assets[0];
-            let bomb_class = trial.input.bomb_class.map(|b| b.as_str());
-            let mask_topo = trial.input.mask.as_ref().map(|m| m.topology.as_str());
-            let mask_alpha = trial.input.mask.as_ref().map(|m| m.alpha);
-            tx.execute(
-            "INSERT OR IGNORE INTO inputs (
+        fn upsert_input_conn(
+            conn: &Connection,
+            input_spec_sha256: &str,
+            input: &InputSpec,
+        ) -> Result<()> {
+            let input_json = to_canonical_json(input)?;
+            let primary = &input.assets[0];
+            let bomb_class = input.bomb_class.map(|b| b.as_str());
+            let mask_topo = input.mask.as_ref().map(|m| m.topology.as_str());
+            let mask_alpha = input.mask.as_ref().map(|m| m.alpha);
+            conn.execute(
+                "INSERT OR IGNORE INTO inputs (
                 input_spec_sha256, input_id, corpus_slice, bomb_class, size_class,
                 format_family, format_variant, bitstream_tier,
                 width, height, frames, channels, sample_type, byte_len,
                 transport_profile, mask_topology, mask_alpha, raw_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-            params![
-                trial.input_spec_sha256,
-                trial.input.input_id,
-                trial.input.corpus_slice.as_str(),
-                bomb_class,
-                trial.input.size_class.as_str(),
-                primary.format_family,
-                primary.format_variant,
-                primary.bitstream_tier.as_str(),
-                i64::from(primary.width),
-                i64::from(primary.height),
-                i64::from(primary.frames),
-                i64::from(primary.channels),
-                primary.sample_type,
-                to_sql_i64(primary.byte_len, "input.assets[0].byte_len")?,
-                trial.input.transport.profile.as_str(),
-                mask_topo,
-                mask_alpha,
-                input_json,
-            ],
-        )?;
+                params![
+                    input_spec_sha256,
+                    input.input_id,
+                    input.corpus_slice.as_str(),
+                    bomb_class,
+                    input.size_class.as_str(),
+                    primary.format_family,
+                    primary.format_variant,
+                    primary.bitstream_tier.as_str(),
+                    i64::from(primary.width),
+                    i64::from(primary.height),
+                    i64::from(primary.frames),
+                    i64::from(primary.channels),
+                    primary.sample_type,
+                    to_sql_i64(primary.byte_len, "input.assets[0].byte_len")?,
+                    input.transport.profile.as_str(),
+                    mask_topo,
+                    mask_alpha,
+                    input_json,
+                ],
+            )?;
+            Ok(())
+        }
 
-            let test_json = to_canonical_json(&trial.test)?;
-            let mr_regime = trial.test.multi_rep.as_ref().map(|m| m.regime.as_str());
-            tx.execute(
+        fn upsert_test_conn(
+            conn: &Connection,
+            test_spec_sha256: &str,
+            test: &TestSpec,
+        ) -> Result<()> {
+            let test_json = to_canonical_json(test)?;
+            let mr_regime = test.multi_rep.as_ref().map(|m| m.regime.as_str());
+            conn.execute(
                 "INSERT OR IGNORE INTO tests (
                 test_spec_sha256, test_id, tier, comparison_mode, op_kind,
                 working_precision, transfer_space, alpha_mode, oracle_class,
                 multi_rep_regime, raw_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
-                    trial.test_spec_sha256,
-                    trial.test.test_id,
-                    trial.test.tier.as_str(),
-                    trial.test.comparison_mode.as_str(),
-                    trial.test.operation.kind.as_str(),
-                    trial.test.math_contract.working_precision,
-                    trial.test.math_contract.transfer_space,
-                    trial.test.math_contract.alpha_mode,
-                    trial.test.oracle.class.as_str(),
+                    test_spec_sha256,
+                    test.test_id,
+                    test.tier.as_str(),
+                    test.comparison_mode.as_str(),
+                    test.operation.kind.as_str(),
+                    test.math_contract.working_precision,
+                    test.math_contract.transfer_space,
+                    test.math_contract.alpha_mode,
+                    test.oracle.class.as_str(),
                     mr_regime,
                     test_json,
                 ],
             )?;
+            Ok(())
+        }
+
+        fn ingest_trial_in_tx(tx: &rusqlite::Transaction<'_>, trial: &TrialSpec) -> Result<()> {
+            Self::upsert_host_conn(tx, &trial.host_env_sha256, &trial.host_env)?;
+            Self::upsert_binary_conn(tx, &trial.binary_spec_sha256, &trial.binary)?;
+            Self::upsert_input_conn(tx, &trial.input_spec_sha256, &trial.input)?;
+            Self::upsert_test_conn(tx, &trial.test_spec_sha256, &trial.test)?;
 
             let trial_json = to_canonical_json(trial)?;
             tx.execute(
@@ -474,37 +519,67 @@ mod native {
             trials: &[TrialSpec],
             results: &[ResultsSpec],
         ) -> Result<()> {
-            run.validate()?;
-            for t in trials {
+            let runs = std::slice::from_ref(run);
+            let batch = AtomicIngestBatch {
+                hosts: &[],
+                binaries: &[],
+                inputs: &[],
+                tests: &[],
+                runs,
+                trials,
+                results,
+            };
+            self.ingest_atomic(&batch)
+        }
+
+        /// Atomically validate and ingest dimensions, runs, trials, and results in a single SQLite transaction.
+        pub fn ingest_atomic(&mut self, batch: &AtomicIngestBatch<'_>) -> Result<()> {
+            for h in batch.hosts {
+                h.validate()?;
+            }
+            for b in batch.binaries {
+                b.validate()?;
+            }
+            for i in batch.inputs {
+                i.validate()?;
+            }
+            for t in batch.tests {
                 t.validate()?;
             }
-            for r in results {
+            for r in batch.runs {
+                r.validate()?;
+            }
+            for t in batch.trials {
+                t.validate()?;
+            }
+            for r in batch.results {
                 r.validate()?;
             }
 
-            let run_json = to_canonical_json(run)?;
             let tx = self.conn.transaction()?;
-            tx.execute(
-                "INSERT OR IGNORE INTO runs (
-                run_id, started_at_utc, finished_at_utc, git_sha, suite_id,
-                corpus_slice, schema_version, notes, raw_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    run.run_id,
-                    run.started_at_utc,
-                    run.finished_at_utc,
-                    run.git_sha,
-                    run.suite_id,
-                    run.corpus_slice.as_str(),
-                    run.schema_version,
-                    run.notes,
-                    run_json,
-                ],
-            )?;
-            for t in trials {
+            for h in batch.hosts {
+                let sha = h.canonical_sha256()?;
+                Self::upsert_host_conn(&tx, &sha, h)?;
+            }
+            for b in batch.binaries {
+                let sha = b.canonical_sha256()?;
+                Self::upsert_binary_conn(&tx, &sha, b)?;
+            }
+            for i in batch.inputs {
+                let sha = i.canonical_sha256()?;
+                Self::upsert_input_conn(&tx, &sha, i)?;
+            }
+            for t in batch.tests {
+                let sha = t.canonical_sha256()?;
+                Self::upsert_test_conn(&tx, &sha, t)?;
+            }
+            for r in batch.runs {
+                Self::upsert_run_conn(&tx, r)?;
+            }
+            for t in batch.trials {
                 Self::ingest_trial_in_tx(&tx, t)?;
             }
-            for r in results {
+            for r in batch.results {
                 Self::ingest_result_conn(&tx, r)?;
             }
             tx.commit()?;
@@ -625,4 +700,4 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{CorpusGeomeanRate, TelemetryDb};
+pub use native::{AtomicIngestBatch, CorpusGeomeanRate, TelemetryDb};

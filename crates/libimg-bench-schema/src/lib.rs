@@ -7,7 +7,7 @@ pub use canonical::{canonical_sha256_hex, check_finite, check_opt_finite, to_can
 pub use error::{Result, SchemaError};
 pub use sqlite::SQLITE_V1_DDL;
 #[cfg(not(target_arch = "wasm32"))]
-pub use sqlite::{CorpusGeomeanRate, TelemetryDb};
+pub use sqlite::{AtomicIngestBatch, CorpusGeomeanRate, TelemetryDb};
 pub use types::{
     AdversarialBombClass, AssetSpec, BaselineManifest, BenchTier, BinarySpec, BitstreamTier,
     BuildProvenance, CachePolicy, ColorMetadata, ComparisonMode, CompiledKernelRef, CorpusSlice,

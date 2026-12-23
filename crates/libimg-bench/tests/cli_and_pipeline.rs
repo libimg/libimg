@@ -1,7 +1,8 @@
 use libimg_bench::doctor::{CalibrationMode, DoctorOptions, run_doctor};
 use libimg_bench::ingest::{has_wal_or_shm_sidecars, ingest_paths};
 use libimg_bench::procure::{
-    CorpusManifest, SliceFilter, procure_baselines, procure_corpus, sync_corpus,
+    CorpusManifest, SliceFilter, procure_baselines, procure_corpus, sync_corpus, validate_rel_path,
+    validate_safe_id, validate_sha256_hex, validate_ssh_target,
 };
 use libimg_bench::report::{
     GateVerdict, ReportFormat, ReportOptions, ReportView, generate_report, render_report,
@@ -769,4 +770,567 @@ fn cli_binary_supports_direct_and_bench_subcommand_aliases() {
         .unwrap();
     assert!(out3.status.success());
     assert!(String::from_utf8_lossy(&out3.stdout).contains("ci_fast_smoke_v1"));
+}
+
+#[test]
+fn r2_p0_boundary_validation_rejects_traversal_and_ssh_injection() {
+    assert!(validate_ssh_target("-oProxyCommand=id").is_err());
+    assert!(validate_ssh_target("host;id").is_err());
+    assert!(validate_ssh_target("host name").is_err());
+    assert!(validate_ssh_target("").is_err());
+    assert_eq!(
+        validate_ssh_target("bench@worker-01.internal").unwrap(),
+        "bench@worker-01.internal"
+    );
+
+    assert!(validate_rel_path("../escape.png", "rel_path").is_err());
+    assert!(validate_rel_path("/etc/passwd", "rel_path").is_err());
+    assert!(validate_rel_path("a/../../b.png", "rel_path").is_err());
+    assert!(validate_rel_path("synthetic/s0.png", "rel_path").is_ok());
+
+    assert!(validate_sha256_hex("not-hex", "sha").is_err());
+    assert!(validate_sha256_hex(&"A".repeat(64), "sha").is_err());
+    assert!(validate_sha256_hex(&"a".repeat(64), "sha").is_ok());
+
+    assert!(validate_safe_id("../bad", "binary_id").is_err());
+    assert!(validate_safe_id("-flag", "binary_id").is_err());
+    assert!(validate_safe_id("a/b", "binary_id").is_err());
+    assert!(validate_safe_id("libimg-safe", "binary_id").is_ok());
+
+    let tmp = TempDir::new().unwrap();
+    let bad_manifest = tmp.path().join("bad_corpus.toml");
+    fs::write(
+        &bad_manifest,
+        format!(
+            "schema_version = \"libimg.bench.corpus.v1\"\n\
+             [[assets]]\n\
+             asset_id = \"evil\"\n\
+             slice = \"ci_fast\"\n\
+             rel_path = \"../escape.png\"\n\
+             sha256 = \"{}\"\n\
+             byte_len = 10\n\
+             license = \"CC0-1.0\"\n\
+             size_class = \"S0\"\n\
+             format_family = \"png\"\n\
+             format_variant = \"rgb_8bit\"\n\
+             bitstream_tier = \"B\"\n\
+             width = 1\n\
+             height = 1\n\
+             channels = 3\n\
+             sample_type = \"u8\"\n\
+             layout = \"interleaved\"\n\
+             alpha_mode = \"none\"\n\
+             [assets.source]\n\
+             kind = \"local\"\n\
+             path = \"missing.png\"\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    let err = procure_corpus(
+        &bad_manifest,
+        &tmp.path().join("cache"),
+        SliceFilter::All,
+        &[],
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("disallowed path component"),
+        "unexpected err: {err}"
+    );
+}
+
+#[test]
+fn r2_p1_sync_copies_bundle_dir_and_rejects_missing_bundle() {
+    let root = repo_root();
+    let manifest_path = root.join("configs/bench/corpus.lock.toml");
+    let tmp = TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let remote = tmp.path().join("remote");
+    let bundle = tmp.path().join("bundle_src");
+    fs::create_dir_all(bundle.join("bin")).unwrap();
+    fs::write(bundle.join("bin/worker"), b"dummy-worker").unwrap();
+
+    let rep = sync_corpus(
+        &manifest_path,
+        &cache,
+        SliceFilter::Adversarial,
+        &["local".to_string()],
+        &remote,
+        Some(&bundle),
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep.targets[0].status, "synced_local");
+    assert!(remote.join("bombs/b1_png_deflate.png").is_file());
+    assert_eq!(
+        fs::read(remote.join("bundle/bin/worker")).unwrap(),
+        b"dummy-worker"
+    );
+
+    let err = sync_corpus(
+        &manifest_path,
+        &cache,
+        SliceFilter::Adversarial,
+        &["local".to_string()],
+        &remote,
+        Some(&tmp.path().join("does_not_exist")),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("bundle directory"));
+}
+
+#[test]
+fn r2_p1_procure_baselines_provenance_scoping_and_pinned_sha_mismatch() {
+    let root = repo_root();
+    let tmp = TempDir::new().unwrap();
+    let sys_toml = root.join("configs/bench/baselines/system_cli_baselines.toml");
+    let rep = procure_baselines(&[sys_toml], false, tmp.path()).unwrap();
+    let rustc_entry = rep
+        .binaries
+        .iter()
+        .find(|b| b.binary_id == "rustc-system")
+        .unwrap();
+    // P1.2: ProbeSystem must NOT stamp libimg's own git commit onto third-party binaries
+    assert!(rustc_entry.binary.build.git_commit.is_none());
+    assert!(rustc_entry.binary.build.git_dirty.is_none());
+    assert!(rustc_entry.binary.build.binary_sha256.is_some());
+
+    // P1.2: Pinned binary_sha256 mismatch must bail instead of overwriting
+    let pinned_toml = tmp.path().join("pinned_bad.toml");
+    fs::write(
+        &pinned_toml,
+        format!(
+            "schema_version = \"libimg.bench.v1\"\n\
+             bundle_id = \"pinned_test\"\n\
+             [[binaries]]\n\
+             schema_version = \"libimg.bench.v1\"\n\
+             binary_id = \"rustc-system\"\n\
+             library_name = \"rustc\"\n\
+             version_or_commit = \"system\"\n\
+             license = \"MIT OR Apache-2.0\"\n\
+             unsafe_tier = \"forbid_unsafe\"\n\
+             fairness_tier = \"matched_llvm\"\n\
+             [binaries.build]\n\
+             compiler = \"rustc 1.93.0\"\n\
+             opt_level = \"3\"\n\
+             lto = \"thin\"\n\
+             target_cpu = \"x86-64-v3\"\n\
+             allocator = \"system\"\n\
+             linked_deps = []\n\
+             binary_sha256 = \"{}\"\n\
+             [binaries.runtime_tuning]\n\
+             role = \"toolchain_probe\"\n\
+             [[recipes]]\n\
+             binary_id = \"rustc-system\"\n\
+             strategy = \"probe_system\"\n\
+             executable = \"rustc\"\n\
+             version_args = [\"--version\"]\n",
+            "f".repeat(64)
+        ),
+    )
+    .unwrap();
+    let err = procure_baselines(&[pinned_toml], false, tmp.path()).unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256 mismatch"),
+        "unexpected err: {err}"
+    );
+}
+
+#[test]
+fn r2_p1_report_op_and_transport_separation_filters_and_h11_scoping() {
+    let tmp = TempDir::new().unwrap();
+    let jsonl = tmp.path().join("sep.jsonl");
+    let db_path = tmp.path().join("sep.sqlite");
+
+    let run = RunMetadata {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        run_id: "run-sep-001".to_string(),
+        started_at_utc: "2026-12-23T20:00:00Z".to_string(),
+        finished_at_utc: Some("2026-12-23T20:01:00Z".to_string()),
+        git_sha: "9953528".to_string(),
+        suite_id: "sep_suite".to_string(),
+        corpus_slice: CorpusSlice::CiFast,
+        notes: None,
+    };
+    let host = sample_host("host-1");
+    let bin_base = sample_binary(
+        "base-bin",
+        "base-lib",
+        UnsafeTier::ForbidUnsafe,
+        FairnessTier::PureSafe,
+        false,
+    );
+    let bin_libimg = sample_binary(
+        "libimg-safe",
+        "libimg",
+        UnsafeTier::ForbidUnsafe,
+        FairnessTier::PureSafe,
+        false,
+    );
+    let bin_comp_bad = sample_binary(
+        "comp-bad",
+        "competitor",
+        UnsafeTier::NativeCCpp,
+        FairnessTier::UpstreamDefault,
+        false,
+    );
+
+    // Same input_id "shared_input" with two different transport profiles!
+    let inp_mem = sample_input("shared_input", CorpusSlice::CiFast, None);
+    let mut inp_http = sample_input("shared_input", CorpusSlice::CiFast, None);
+    inp_http.transport.profile = TransportProfile::TRangeHttp;
+    let inp_bomb = sample_input(
+        "b1_bomb",
+        CorpusSlice::Adversarial,
+        Some(AdversarialBombClass::B1PngDeflate),
+    );
+
+    let t_decode = sample_test(
+        "decode_op",
+        BenchTier::MicroKernel,
+        ComparisonMode::KernelEquivalent,
+    );
+    let t_encode = sample_test(
+        "encode_op",
+        BenchTier::MicroKernel,
+        ComparisonMode::KernelEquivalent,
+    );
+    let t_bomb = sample_test(
+        "bomb_op",
+        BenchTier::E2eServing,
+        ComparisonMode::KernelEquivalent,
+    );
+
+    // Baseline: decode=1000 MP/s, encode=200 MP/s on T_mem; decode_http=500 MP/s
+    let tr_b_dec = TrialSpec::build(
+        "tr_b_dec",
+        bin_base.clone(),
+        inp_mem.clone(),
+        t_decode.clone(),
+        host.clone(),
+        sample_exec(),
+    )
+    .unwrap();
+    let tr_b_enc = TrialSpec::build(
+        "tr_b_enc",
+        bin_base.clone(),
+        inp_mem.clone(),
+        t_encode.clone(),
+        host.clone(),
+        sample_exec(),
+    )
+    .unwrap();
+    let tr_b_http = TrialSpec::build(
+        "tr_b_http",
+        bin_base,
+        inp_http.clone(),
+        t_decode.clone(),
+        host.clone(),
+        sample_exec(),
+    )
+    .unwrap();
+
+    // libimg: decode=2000 MP/s (2.0x!), encode=400 MP/s (2.0x!), decode_http=1500 MP/s (3.0x!)
+    let tr_l_dec = TrialSpec::build(
+        "tr_l_dec",
+        bin_libimg.clone(),
+        inp_mem.clone(),
+        t_decode.clone(),
+        host.clone(),
+        sample_exec(),
+    )
+    .unwrap();
+    let tr_l_enc = TrialSpec::build(
+        "tr_l_enc",
+        bin_libimg.clone(),
+        inp_mem,
+        t_encode,
+        host.clone(),
+        sample_exec(),
+    )
+    .unwrap();
+    let tr_l_http = TrialSpec::build(
+        "tr_l_http",
+        bin_libimg,
+        inp_http,
+        t_decode,
+        host.clone(),
+        sample_exec(),
+    )
+    .unwrap();
+
+    // Competitor fails safety on bomb, while no libimg safety row exists yet -> H11 must be InsufficientData!
+    let tr_comp_bomb = TrialSpec::build(
+        "tr_comp_bomb",
+        bin_comp_bad,
+        inp_bomb,
+        t_bomb,
+        host,
+        sample_exec(),
+    )
+    .unwrap();
+
+    let records = vec![
+        serde_json::to_string(&run).unwrap(),
+        serde_json::to_string(&tr_b_dec).unwrap(),
+        serde_json::to_string(&tr_b_enc).unwrap(),
+        serde_json::to_string(&tr_b_http).unwrap(),
+        serde_json::to_string(&tr_l_dec).unwrap(),
+        serde_json::to_string(&tr_l_enc).unwrap(),
+        serde_json::to_string(&tr_l_http).unwrap(),
+        serde_json::to_string(&tr_comp_bomb).unwrap(),
+        serde_json::to_string(&sample_result(
+            &run.run_id,
+            &tr_b_dec,
+            2_000_000,
+            1000.0,
+            true,
+            false,
+            None,
+            None,
+            false,
+        ))
+        .unwrap(),
+        serde_json::to_string(&sample_result(
+            &run.run_id,
+            &tr_b_enc,
+            10_000_000,
+            200.0,
+            true,
+            false,
+            None,
+            None,
+            false,
+        ))
+        .unwrap(),
+        serde_json::to_string(&sample_result(
+            &run.run_id,
+            &tr_b_http,
+            4_000_000,
+            500.0,
+            true,
+            false,
+            None,
+            None,
+            false,
+        ))
+        .unwrap(),
+        serde_json::to_string(&sample_result(
+            &run.run_id,
+            &tr_l_dec,
+            1_000_000,
+            2000.0,
+            true,
+            false,
+            None,
+            None,
+            false,
+        ))
+        .unwrap(),
+        serde_json::to_string(&sample_result(
+            &run.run_id,
+            &tr_l_enc,
+            5_000_000,
+            400.0,
+            true,
+            false,
+            None,
+            None,
+            false,
+        ))
+        .unwrap(),
+        serde_json::to_string(&sample_result(
+            &run.run_id,
+            &tr_l_http,
+            1_333_333,
+            1500.0,
+            true,
+            false,
+            None,
+            None,
+            false,
+        ))
+        .unwrap(),
+        serde_json::to_string(&sample_result(
+            &run.run_id,
+            &tr_comp_bomb,
+            500_000,
+            0.0,
+            false,
+            true,
+            Some(500_000),
+            Some(128_000),
+            false,
+        ))
+        .unwrap(),
+    ];
+    fs::write(&jsonl, records.join("\n") + "\n").unwrap();
+    ingest_paths(std::slice::from_ref(&jsonl), &db_path, None).unwrap();
+
+    let out = generate_report(&ReportOptions {
+        db_path: Some(db_path.clone()),
+        view: ReportView::All,
+        format: ReportFormat::Json,
+        tier: Some("micro_kernel".to_string()),
+        comparison_mode: Some("kernel_equivalent".to_string()),
+        host_id: Some("host-1".to_string()),
+        baseline: Some("base-bin".to_string()),
+        check_hypotheses: true,
+        require_all_gates: false,
+        strict_single_stratum: true,
+        jsonl_inputs: Vec::new(),
+    })
+    .unwrap();
+
+    // Verify decode vs encode vs T_range_http NEVER collide on baseline ratio!
+    let dec_row = out
+        .leaderboard
+        .iter()
+        .find(|r| r.trial_id == "tr_l_dec")
+        .unwrap();
+    let enc_row = out
+        .leaderboard
+        .iter()
+        .find(|r| r.trial_id == "tr_l_enc")
+        .unwrap();
+    let http_row = out
+        .leaderboard
+        .iter()
+        .find(|r| r.trial_id == "tr_l_http")
+        .unwrap();
+    assert!((dec_row.ratio_vs_baseline.unwrap() - 2.0).abs() < 1e-6);
+    assert!((enc_row.ratio_vs_baseline.unwrap() - 2.0).abs() < 1e-6);
+    assert!((http_row.ratio_vs_baseline.unwrap() - 3.0).abs() < 1e-6);
+
+    // Stratum rates separate test_id (decode_op vs encode_op) AND transport_profile
+    assert_eq!(out.stratum_rates.len(), 6);
+    // Competitor safety failure filtered by tier=micro_kernel (bomb is e2e_serving) -> safety empty AND H11 InsufficientData
+    assert!(out.safety.is_empty());
+    let h11 = out.hypotheses.iter().find(|h| h.id == "H11").unwrap();
+    assert_eq!(h11.verdict, GateVerdict::InsufficientData);
+
+    // Unfiltered: competitor failed e2e_serving bomb, still NO libimg safety rows -> H11 remains InsufficientData!
+    let out_all = generate_report(&ReportOptions {
+        db_path: Some(db_path),
+        check_hypotheses: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(out_all.safety.len(), 1);
+    let h11_all = out_all.hypotheses.iter().find(|h| h.id == "H11").unwrap();
+    assert_eq!(h11_all.verdict, GateVerdict::InsufficientData);
+}
+
+#[test]
+fn r2_p1_atomic_ingest_rolls_back_completely_on_error_and_records_standalone_dims() {
+    let tmp = TempDir::new().unwrap();
+    let bad_jsonl = tmp.path().join("bad_batch.jsonl");
+    let db_path = tmp.path().join("atomic.sqlite");
+
+    let run = RunMetadata {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        run_id: "run-good-1".to_string(),
+        started_at_utc: "2026-12-23T20:00:00Z".to_string(),
+        finished_at_utc: Some("2026-12-23T20:01:00Z".to_string()),
+        git_sha: "9953528".to_string(),
+        suite_id: "atomic".to_string(),
+        corpus_slice: CorpusSlice::CiFast,
+        notes: None,
+    };
+    let host = sample_host("host-atomic");
+    let bin = sample_binary(
+        "bin-atomic",
+        "libimg",
+        UnsafeTier::ForbidUnsafe,
+        FairnessTier::PureSafe,
+        false,
+    );
+    let inp = sample_input("inp-atomic", CorpusSlice::CiFast, None);
+    let tst = sample_test(
+        "tst-atomic",
+        BenchTier::MicroKernel,
+        ComparisonMode::KernelEquivalent,
+    );
+    let tr = TrialSpec::build("tr-atomic", bin, inp, tst, host, sample_exec()).unwrap();
+    let good_res = sample_result(
+        &run.run_id,
+        &tr,
+        1_000_000,
+        100.0,
+        true,
+        false,
+        None,
+        None,
+        false,
+    );
+    // Second result references an unknown run_id -> FK failure must roll back run-good-1, tr, and good_res!
+    let bad_res = sample_result(
+        "run-does-not-exist",
+        &tr,
+        1_000_000,
+        100.0,
+        true,
+        false,
+        None,
+        None,
+        false,
+    );
+
+    let payload = [
+        serde_json::to_string(&run).unwrap(),
+        serde_json::to_string(&tr).unwrap(),
+        serde_json::to_string(&good_res).unwrap(),
+        serde_json::to_string(&bad_res).unwrap(),
+    ]
+    .join("\n")
+        + "\n";
+    fs::write(&bad_jsonl, payload).unwrap();
+
+    assert!(ingest_paths(std::slice::from_ref(&bad_jsonl), &db_path, None).is_err());
+
+    let db = TelemetryDb::open_read_only(&db_path).unwrap();
+    for table in [
+        "runs", "machines", "binaries", "inputs", "tests", "trials", "results",
+    ] {
+        assert_eq!(
+            db.table_row_count(table).unwrap(),
+            0,
+            "table {table} must be empty after rollback"
+        );
+    }
+
+    // P2.2: Standalone HostEnv/Binary/Input/Test records persist cleanly & report dimensions_ingested
+    let dims_jsonl = tmp.path().join("dims.jsonl");
+    let host2 = sample_host("host-standalone");
+    let bin2 = sample_binary(
+        "bin-standalone",
+        "libimg",
+        UnsafeTier::ForbidUnsafe,
+        FairnessTier::PureSafe,
+        false,
+    );
+    let inp2 = sample_input("inp-standalone", CorpusSlice::CiFast, None);
+    let tst2 = sample_test(
+        "tst-standalone",
+        BenchTier::MicroKernel,
+        ComparisonMode::KernelEquivalent,
+    );
+    let dims_payload = [
+        serde_json::to_string(&host2).unwrap(),
+        serde_json::to_string(&bin2).unwrap(),
+        serde_json::to_string(&inp2).unwrap(),
+        serde_json::to_string(&tst2).unwrap(),
+    ]
+    .join("\n")
+        + "\n";
+    fs::write(&dims_jsonl, dims_payload).unwrap();
+    let summary = ingest_paths(&[dims_jsonl], &db_path, None).unwrap();
+    assert_eq!(summary.dimensions_ingested, 4);
+    assert_eq!(db.table_row_count("machines").unwrap(), 1);
+    assert_eq!(db.table_row_count("binaries").unwrap(), 1);
+    assert_eq!(db.table_row_count("inputs").unwrap(), 1);
+    assert_eq!(db.table_row_count("tests").unwrap(), 1);
 }

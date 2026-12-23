@@ -90,6 +90,10 @@ pub struct LeaderboardRow {
     pub run_id: String,
     pub trial_date_utc: String,
     pub trial_id: String,
+    pub test_id: String,
+    pub test_spec_sha256: String,
+    pub input_spec_sha256: String,
+    pub host_env_sha256: String,
     pub tier: String,
     pub comparison_mode: String,
     pub machine_id: String,
@@ -124,6 +128,7 @@ pub struct StratumRateRow {
     pub tier: String,
     pub comparison_mode: String,
     pub machine_id: String,
+    pub test_id: String,
     pub library_name: String,
     pub binary_id: String,
     pub unsafe_tier: String,
@@ -328,7 +333,7 @@ pub fn build_report_from_db(db: &TelemetryDb, opts: &ReportOptions) -> Result<Re
     let safety = query_safety(db, opts)?;
 
     let hypotheses = if opts.check_hypotheses {
-        evaluate_hypotheses(db, &leaderboard, &stratum_rates, &wasm, &safety)?
+        evaluate_hypotheses(db, opts, &leaderboard, &stratum_rates, &wasm, &safety)?
     } else {
         Vec::new()
     };
@@ -355,14 +360,18 @@ pub fn build_report_from_db(db: &TelemetryDb, opts: &ReportOptions) -> Result<Re
 fn query_leaderboard(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<LeaderboardRow>> {
     let mut stmt = db.connection().prepare(
         "SELECT
-            run_id, trial_date_utc, trial_id, tier, comparison_mode, machine_id,
-            binary_id, library_name, version_or_commit, unsafe_tier, fairness_tier,
-            corpus_slice, input_id, format_family, size_class, transport_profile,
-            threads, median_ns, mad_ns, src_mp_s, vm_hwm_bytes, peak_live_bytes,
-            wsa, bytes_read, read_amplification, ssimulacra2, butteraugli, de00_p95,
-            total_energy_uj
-         FROM v_leaderboard
-         ORDER BY tier ASC, comparison_mode ASC, machine_id ASC, format_family ASC, size_class ASC, src_mp_s DESC",
+            vl.run_id, vl.trial_date_utc, vl.trial_id, t.test_id,
+            tr.test_spec_sha256, tr.input_spec_sha256, tr.host_env_sha256,
+            vl.tier, vl.comparison_mode, vl.machine_id,
+            vl.binary_id, vl.library_name, vl.version_or_commit, vl.unsafe_tier, vl.fairness_tier,
+            vl.corpus_slice, vl.input_id, vl.format_family, vl.size_class, vl.transport_profile,
+            vl.threads, vl.median_ns, vl.mad_ns, vl.src_mp_s, vl.vm_hwm_bytes, vl.peak_live_bytes,
+            vl.wsa, vl.bytes_read, vl.read_amplification, vl.ssimulacra2, vl.butteraugli, vl.de00_p95,
+            vl.total_energy_uj
+         FROM v_leaderboard vl
+         JOIN trials tr ON tr.trial_spec_sha256 = vl.trial_spec_sha256
+         JOIN tests t   ON t.test_spec_sha256 = tr.test_spec_sha256
+         ORDER BY vl.tier ASC, vl.comparison_mode ASC, vl.machine_id ASC, t.test_id ASC, vl.format_family ASC, vl.size_class ASC, vl.src_mp_s DESC",
     )?;
 
     let rows = stmt
@@ -371,33 +380,37 @@ fn query_leaderboard(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<Leade
                 run_id: r.get(0)?,
                 trial_date_utc: r.get(1)?,
                 trial_id: r.get(2)?,
-                tier: r.get(3)?,
-                comparison_mode: r.get(4)?,
-                machine_id: r.get(5)?,
-                binary_id: r.get(6)?,
-                library_name: r.get(7)?,
-                version_or_commit: r.get(8)?,
-                unsafe_tier: r.get(9)?,
-                fairness_tier: r.get(10)?,
-                corpus_slice: r.get(11)?,
-                input_id: r.get(12)?,
-                format_family: r.get(13)?,
-                size_class: r.get(14)?,
-                transport_profile: r.get(15)?,
-                threads: u32::try_from(r.get::<_, i64>(16)?).unwrap_or(1),
-                median_ns: u64::try_from(r.get::<_, i64>(17)?).unwrap_or(0),
-                mad_ns: u64::try_from(r.get::<_, i64>(18)?).unwrap_or(0),
-                src_mp_s: r.get(19)?,
-                vm_hwm_bytes: u64::try_from(r.get::<_, i64>(20)?).unwrap_or(0),
-                peak_live_bytes: u64::try_from(r.get::<_, i64>(21)?).unwrap_or(0),
-                wsa: r.get(22)?,
-                bytes_read: u64::try_from(r.get::<_, i64>(23)?).unwrap_or(0),
-                read_amplification: r.get(24)?,
-                ssimulacra2: r.get(25)?,
-                butteraugli: r.get(26)?,
-                de00_p95: r.get(27)?,
+                test_id: r.get(3)?,
+                test_spec_sha256: r.get(4)?,
+                input_spec_sha256: r.get(5)?,
+                host_env_sha256: r.get(6)?,
+                tier: r.get(7)?,
+                comparison_mode: r.get(8)?,
+                machine_id: r.get(9)?,
+                binary_id: r.get(10)?,
+                library_name: r.get(11)?,
+                version_or_commit: r.get(12)?,
+                unsafe_tier: r.get(13)?,
+                fairness_tier: r.get(14)?,
+                corpus_slice: r.get(15)?,
+                input_id: r.get(16)?,
+                format_family: r.get(17)?,
+                size_class: r.get(18)?,
+                transport_profile: r.get(19)?,
+                threads: u32::try_from(r.get::<_, i64>(20)?).unwrap_or(1),
+                median_ns: u64::try_from(r.get::<_, i64>(21)?).unwrap_or(0),
+                mad_ns: u64::try_from(r.get::<_, i64>(22)?).unwrap_or(0),
+                src_mp_s: r.get(23)?,
+                vm_hwm_bytes: u64::try_from(r.get::<_, i64>(24)?).unwrap_or(0),
+                peak_live_bytes: u64::try_from(r.get::<_, i64>(25)?).unwrap_or(0),
+                wsa: r.get(26)?,
+                bytes_read: u64::try_from(r.get::<_, i64>(27)?).unwrap_or(0),
+                read_amplification: r.get(28)?,
+                ssimulacra2: r.get(29)?,
+                butteraugli: r.get(30)?,
+                de00_p95: r.get(31)?,
                 total_energy_uj: r
-                    .get::<_, Option<i64>>(28)?
+                    .get::<_, Option<i64>>(32)?
                     .and_then(|v| u64::try_from(v).ok()),
                 ratio_vs_baseline: None,
             })
@@ -410,22 +423,48 @@ fn query_leaderboard(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<Leade
         .collect())
 }
 
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some((values[mid - 1] + values[mid]) * 0.5)
+    }
+}
+
 fn apply_within_stratum_baseline_ratios(rows: &mut [LeaderboardRow], baseline_binary_id: &str) {
-    // Key strictly within identical (tier, comparison_mode, machine_id, input_id, threads)
-    // so ratios NEVER cross tiers, comparison modes, or hosts.
-    let mut base_rates: BTreeMap<(String, String, String, String, u32), f64> = BTreeMap::new();
+    // Key strictly within identical (tier, comparison_mode, machine_id, host_env_sha256,
+    // test_spec_sha256, input_spec_sha256, transport_profile, threads) so ratios NEVER
+    // cross tiers, comparison modes, hosts, operations, or transport profiles.
+    type BaselineKey = (String, String, String, String, String, String, String, u32);
+    let mut base_samples: BTreeMap<BaselineKey, Vec<f64>> = BTreeMap::new();
     for row in rows.iter() {
         if row.binary_id == baseline_binary_id && row.src_mp_s > 0.0 {
-            base_rates.insert(
-                (
+            base_samples
+                .entry((
                     row.tier.clone(),
                     row.comparison_mode.clone(),
                     row.machine_id.clone(),
-                    row.input_id.clone(),
+                    row.host_env_sha256.clone(),
+                    row.test_spec_sha256.clone(),
+                    row.input_spec_sha256.clone(),
+                    row.transport_profile.clone(),
                     row.threads,
-                ),
-                row.src_mp_s,
-            );
+                ))
+                .or_default()
+                .push(row.src_mp_s);
+        }
+    }
+    let mut base_rates: BTreeMap<BaselineKey, f64> = BTreeMap::new();
+    for (k, mut samples) in base_samples {
+        if let Some(med) = median_f64(&mut samples)
+            && med > 0.0
+        {
+            base_rates.insert(k, med);
         }
     }
     for row in rows.iter_mut() {
@@ -433,7 +472,10 @@ fn apply_within_stratum_baseline_ratios(rows: &mut [LeaderboardRow], baseline_bi
             row.tier.clone(),
             row.comparison_mode.clone(),
             row.machine_id.clone(),
-            row.input_id.clone(),
+            row.host_env_sha256.clone(),
+            row.test_spec_sha256.clone(),
+            row.input_spec_sha256.clone(),
+            row.transport_profile.clone(),
             row.threads,
         );
         if let Some(&base_mp_s) = base_rates.get(&key)
@@ -445,19 +487,19 @@ fn apply_within_stratum_baseline_ratios(rows: &mut [LeaderboardRow], baseline_bi
 }
 
 fn compute_stratum_rates(db: &TelemetryDb, rows: &[LeaderboardRow]) -> Result<Vec<StratumRateRow>> {
-    // Fetch pixel workloads from inputs joined via input_id for exact harmonic mean Sum(W)/Sum(t)
+    // Fetch pixel workloads keyed strictly by input_spec_sha256 for exact harmonic mean Sum(W)/Sum(t)
     let mut px_map: BTreeMap<String, f64> = BTreeMap::new();
     let mut stmt = db
         .connection()
-        .prepare("SELECT input_id, width, height, frames FROM inputs")?;
+        .prepare("SELECT input_spec_sha256, width, height, frames FROM inputs")?;
     let mut q = stmt.query([])?;
     while let Some(r) = q.next()? {
-        let input_id: String = r.get(0)?;
+        let input_sha: String = r.get(0)?;
         let w: i64 = r.get(1)?;
         let h: i64 = r.get(2)?;
         let f: i64 = r.get(3)?;
         let mp = ((w as f64) * (h as f64) * (f as f64)) / 1_000_000.0;
-        px_map.insert(input_id, mp);
+        px_map.insert(input_sha, mp);
     }
 
     #[derive(Default)]
@@ -474,7 +516,9 @@ fn compute_stratum_rates(db: &TelemetryDb, rows: &[LeaderboardRow]) -> Result<Ve
         n_ra: usize,
     }
 
-    type StratumKey = (
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct StratumKey(
+        String,
         String,
         String,
         String,
@@ -491,10 +535,11 @@ fn compute_stratum_rates(db: &TelemetryDb, rows: &[LeaderboardRow]) -> Result<Ve
 
     let mut groups: BTreeMap<StratumKey, Acc> = BTreeMap::new();
     for row in rows {
-        let key: StratumKey = (
+        let key = StratumKey(
             row.tier.clone(),
             row.comparison_mode.clone(),
             row.machine_id.clone(),
+            row.test_id.clone(),
             row.library_name.clone(),
             row.binary_id.clone(),
             row.unsafe_tier.clone(),
@@ -507,7 +552,7 @@ fn compute_stratum_rates(db: &TelemetryDb, rows: &[LeaderboardRow]) -> Result<Ve
         );
         let acc = groups.entry(key).or_default();
         acc.n += 1;
-        let mp = px_map.get(&row.input_id).copied().unwrap_or(0.0);
+        let mp = px_map.get(&row.input_spec_sha256).copied().unwrap_or(0.0);
         let sec = (row.median_ns as f64) * 1e-9;
         acc.sum_mp += mp;
         acc.sum_sec += sec;
@@ -547,15 +592,16 @@ fn compute_stratum_rates(db: &TelemetryDb, rows: &[LeaderboardRow]) -> Result<Ve
                 tier: k.0,
                 comparison_mode: k.1,
                 machine_id: k.2,
-                library_name: k.3,
-                binary_id: k.4,
-                unsafe_tier: k.5,
-                fairness_tier: k.6,
-                corpus_slice: k.7,
-                format_family: k.8,
-                size_class: k.9,
-                transport_profile: k.10,
-                threads: k.11,
+                test_id: k.3,
+                library_name: k.4,
+                binary_id: k.5,
+                unsafe_tier: k.6,
+                fairness_tier: k.7,
+                corpus_slice: k.8,
+                format_family: k.9,
+                size_class: k.10,
+                transport_profile: k.11,
+                threads: k.12,
                 n_trials: acc.n,
                 harmonic_src_mp_s: harmonic,
                 geomean_src_mp_s: geomean,
@@ -569,6 +615,96 @@ fn compute_stratum_rates(db: &TelemetryDb, rows: &[LeaderboardRow]) -> Result<Ve
 }
 
 fn query_sql_corpus_rates(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<SqlCorpusRateRow>> {
+    // When comparison_mode or host_id filters are active, aggregate strictly over filtered
+    // v_leaderboard rows so cross-mode/cross-host rows never leak into sql_corpus_rates.
+    if opts.comparison_mode.is_some() || opts.host_id.is_some() {
+        let lb = query_leaderboard(db, opts)?;
+        #[derive(Default)]
+        struct SqlAcc {
+            n: usize,
+            sum_mp_s: f64,
+            min_mp_s: f64,
+            max_mp_s: f64,
+            sum_hwm: f64,
+            sum_ra: f64,
+            n_ra: usize,
+            sum_log: f64,
+            n_pos: usize,
+        }
+        type Key = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            u32,
+        );
+        let mut groups: BTreeMap<Key, SqlAcc> = BTreeMap::new();
+        for r in lb {
+            let k = (
+                r.library_name,
+                r.unsafe_tier,
+                r.fairness_tier,
+                r.corpus_slice,
+                r.format_family,
+                r.size_class,
+                r.transport_profile,
+                r.tier,
+                r.threads,
+            );
+            let a = groups.entry(k).or_insert_with(|| SqlAcc {
+                min_mp_s: f64::INFINITY,
+                max_mp_s: f64::NEG_INFINITY,
+                ..Default::default()
+            });
+            a.n += 1;
+            a.sum_mp_s += r.src_mp_s;
+            a.min_mp_s = a.min_mp_s.min(r.src_mp_s);
+            a.max_mp_s = a.max_mp_s.max(r.src_mp_s);
+            a.sum_hwm += r.vm_hwm_bytes as f64;
+            if let Some(ra) = r.read_amplification {
+                a.sum_ra += ra;
+                a.n_ra += 1;
+            }
+            if r.src_mp_s > 0.0 {
+                a.sum_log += r.src_mp_s.ln();
+                a.n_pos += 1;
+            }
+        }
+        return Ok(groups
+            .into_iter()
+            .map(|(k, a)| {
+                let avg = a.sum_mp_s / (a.n.max(1) as f64);
+                let gm = if a.n_pos > 0 {
+                    (a.sum_log / (a.n_pos as f64)).exp()
+                } else {
+                    avg
+                };
+                SqlCorpusRateRow {
+                    library_name: k.0,
+                    unsafe_tier: k.1,
+                    fairness_tier: k.2,
+                    corpus_slice: k.3,
+                    format_family: k.4,
+                    size_class: k.5,
+                    transport_profile: k.6,
+                    tier: k.7,
+                    threads: k.8,
+                    n_trials: a.n,
+                    avg_src_mp_s: avg,
+                    min_src_mp_s: a.min_mp_s,
+                    max_src_mp_s: a.max_mp_s,
+                    avg_vm_hwm_bytes: a.sum_hwm / (a.n.max(1) as f64),
+                    avg_read_amplification: (a.n_ra > 0).then(|| a.sum_ra / (a.n_ra as f64)),
+                    geomean_src_mp_s: gm,
+                }
+            })
+            .collect());
+    }
+
     let geomeans = db.corpus_geomean_rates()?;
     let mut gm_map = BTreeMap::new();
     for g in geomeans {
@@ -711,16 +847,23 @@ fn query_pareto(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<ParetoRow>
 fn query_regression(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<RegressionRow>> {
     let mut stmt = db.connection().prepare(
         "SELECT
-            trial_date_utc, git_sha, run_id, trial_id, binary_id,
-            library_name, version_or_commit, unsafe_tier, machine_id,
-            host_env_sha256, median_ns, mad_ns, src_mp_s, vm_hwm_bytes,
-            valid_for_ranking, budget_honored, crash_or_ub, leaked_bytes
-         FROM v_regression_series",
+            r.trial_date_utc, rn.git_sha, r.run_id, r.trial_id, b.binary_id,
+            b.library_name, b.version_or_commit, b.unsafe_tier, m.machine_id,
+            tr.host_env_sha256, r.median_ns, r.mad_ns, r.src_mp_s, r.vm_hwm_bytes,
+            r.valid_for_ranking, r.budget_honored, r.crash_or_ub, r.leaked_bytes,
+            t.tier, t.comparison_mode
+         FROM results r
+         JOIN runs rn    ON rn.run_id = r.run_id
+         JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
+         JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
+         JOIN tests t    ON t.test_spec_sha256 = tr.test_spec_sha256
+         JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
+         ORDER BY r.trial_date_utc ASC, r.result_id ASC",
     )?;
 
     let rows = stmt
         .query_map([], |r| {
-            Ok(RegressionRow {
+            let row = RegressionRow {
                 trial_date_utc: r.get(0)?,
                 git_sha: r.get(1)?,
                 run_id: r.get(2)?,
@@ -739,31 +882,50 @@ fn query_regression(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<Regres
                 budget_honored: r.get::<_, i64>(15)? != 0,
                 crash_or_ub: r.get::<_, i64>(16)? != 0,
                 leaked_bytes: u64::try_from(r.get::<_, i64>(17)?).unwrap_or(0),
-            })
+            };
+            let tier: String = r.get(18)?;
+            let mode: String = r.get(19)?;
+            Ok((row, tier, mode))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     Ok(rows
         .into_iter()
-        .filter(|row| opts.host_id.as_deref().is_none_or(|h| h == row.machine_id))
+        .filter(|(row, tier, mode)| matches_filters(opts, tier, mode, &row.machine_id))
+        .map(|(row, _, _)| row)
         .collect())
 }
 
-fn query_wasm(db: &TelemetryDb, _opts: &ReportOptions) -> Result<Vec<WasmBundleRow>> {
+fn query_wasm(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<WasmBundleRow>> {
     let mut stmt = db.connection().prepare(
-        "SELECT
-            run_id, trial_date_utc, binary_id, library_name, version_or_commit,
-            fairness_tier, wasm_features_profile, wasm_raw_bytes, wasm_gzip_bytes,
-            wasm_brotli_bytes, wasm_host_kind, wasm_host_version,
-            wasm_fetch_compile_ms, wasm_instantiate_ms, src_mp_s, vm_hwm_bytes,
-            valid_for_ranking
-         FROM v_wasm_bundles
-         ORDER BY wasm_brotli_bytes ASC, src_mp_s DESC",
+        "WITH latest_valid_wasm AS (
+            SELECT
+                r.*,
+                ROW_NUMBER() OVER (
+                    PARTITION BY r.trial_spec_sha256
+                    ORDER BY r.trial_date_utc DESC, r.finished_at_utc DESC, r.result_id DESC
+                ) AS rn
+            FROM results r
+            WHERE r.valid_for_ranking = 1
+        )
+        SELECT
+            r.run_id, r.trial_date_utc, b.binary_id, b.library_name, b.version_or_commit,
+            b.fairness_tier, b.wasm_features_profile, b.wasm_raw_bytes, b.wasm_gzip_bytes,
+            b.wasm_brotli_bytes, m.wasm_host_kind, m.wasm_host_version,
+            r.wasm_fetch_compile_ms, r.wasm_instantiate_ms, r.src_mp_s, r.vm_hwm_bytes,
+            r.valid_for_ranking, t.tier, t.comparison_mode, m.machine_id
+         FROM latest_valid_wasm r
+         JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
+         JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
+         JOIN tests t    ON t.test_spec_sha256 = tr.test_spec_sha256
+         JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
+         WHERE r.rn = 1 AND (b.wasm_raw_bytes IS NOT NULL OR r.wasm_instantiate_ms IS NOT NULL)
+         ORDER BY b.wasm_brotli_bytes ASC, r.src_mp_s DESC",
     )?;
 
     let rows = stmt
         .query_map([], |r| {
-            Ok(WasmBundleRow {
+            let row = WasmBundleRow {
                 run_id: r.get(0)?,
                 trial_date_utc: r.get(1)?,
                 binary_id: r.get(2)?,
@@ -787,11 +949,19 @@ fn query_wasm(db: &TelemetryDb, _opts: &ReportOptions) -> Result<Vec<WasmBundleR
                 src_mp_s: r.get(14)?,
                 vm_hwm_bytes: u64::try_from(r.get::<_, i64>(15)?).unwrap_or(0),
                 valid_for_ranking: r.get::<_, i64>(16)? != 0,
-            })
+            };
+            let tier: String = r.get(17)?;
+            let mode: String = r.get(18)?;
+            let host: String = r.get(19)?;
+            Ok((row, tier, mode, host))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .filter(|(_, tier, mode, host)| matches_filters(opts, tier, mode, host))
+        .map(|(row, _, _, _)| row)
+        .collect())
 }
 
 fn query_safety(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<SafetyRow>> {
@@ -801,11 +971,12 @@ fn query_safety(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<SafetyRow>
             m.machine_id, i.corpus_slice, i.bomb_class, r.sanitizer_mode,
             r.budget_honored, r.leaked_bytes, r.crash_or_ub,
             r.abort_latency_ns, r.abort_peak_bytes, r.valid_for_ranking,
-            r.raw_json
+            r.raw_json, t.tier, t.comparison_mode
          FROM results r
          JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
          JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
          JOIN inputs i   ON i.input_spec_sha256 = tr.input_spec_sha256
+         JOIN tests t    ON t.test_spec_sha256 = tr.test_spec_sha256
          JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
          WHERE i.corpus_slice = 'adversarial'
             OR i.bomb_class IS NOT NULL
@@ -821,7 +992,7 @@ fn query_safety(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<SafetyRow>
             let invalid_reason = serde_json::from_str::<ResultsSpec>(&raw_json)
                 .ok()
                 .and_then(|res| res.invalid_reason);
-            Ok(SafetyRow {
+            let row = SafetyRow {
                 run_id: r.get(0)?,
                 trial_id: r.get(1)?,
                 binary_id: r.get(2)?,
@@ -842,13 +1013,17 @@ fn query_safety(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<SafetyRow>
                     .and_then(|v| u64::try_from(v).ok()),
                 valid_for_ranking: r.get::<_, i64>(14)? != 0,
                 invalid_reason,
-            })
+            };
+            let tier: String = r.get(16)?;
+            let mode: String = r.get(17)?;
+            Ok((row, tier, mode))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     Ok(rows
         .into_iter()
-        .filter(|row| opts.host_id.as_deref().is_none_or(|h| h == row.machine_id))
+        .filter(|(row, tier, mode)| matches_filters(opts, tier, mode, &row.machine_id))
+        .map(|(row, _, _)| row)
         .collect())
 }
 
@@ -858,27 +1033,39 @@ fn matches_filters(opts: &ReportOptions, tier: &str, mode: &str, host: &str) -> 
         && opts.host_id.as_deref().is_none_or(|h| h == host)
 }
 
+fn is_libimg_library(library_name: &str) -> bool {
+    library_name == "libimg" || library_name.starts_with("libimg-")
+}
+
 fn evaluate_hypotheses(
     db: &TelemetryDb,
+    opts: &ReportOptions,
     leaderboard: &[LeaderboardRow],
     _stratum_rates: &[StratumRateRow],
     wasm: &[WasmBundleRow],
     safety: &[SafetyRow],
 ) -> Result<Vec<HypothesisGateResult>> {
-    // Load raw ResultsSpec for multi_rep / sparse_mask / gpu / serving fields
+    // Load latest valid ResultsSpec filtered identically to active (tier, comparison_mode, host_id)
     let mut raw_results = Vec::<(String, String, ResultsSpec)>::new();
     let mut stmt = db.connection().prepare(
-        "SELECT b.library_name, t.tier, r.raw_json
+        "SELECT b.library_name, t.tier, t.comparison_mode, m.machine_id, r.raw_json
          FROM results r
-         JOIN trials tr ON tr.trial_spec_sha256 = r.trial_spec_sha256
-         JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
-         JOIN tests t ON t.test_spec_sha256 = tr.test_spec_sha256",
+         JOIN trials tr   ON tr.trial_spec_sha256 = r.trial_spec_sha256
+         JOIN binaries b  ON b.binary_spec_sha256 = tr.binary_spec_sha256
+         JOIN tests t     ON t.test_spec_sha256 = tr.test_spec_sha256
+         JOIN machines m  ON m.host_env_sha256 = tr.host_env_sha256
+         WHERE r.valid_for_ranking = 1",
     )?;
     let mut q = stmt.query([])?;
     while let Some(row) = q.next()? {
         let lib: String = row.get(0)?;
         let tier: String = row.get(1)?;
-        let json: String = row.get(2)?;
+        let mode: String = row.get(2)?;
+        let host: String = row.get(3)?;
+        if !matches_filters(opts, &tier, &mode, &host) {
+            continue;
+        }
+        let json: String = row.get(4)?;
         if let Ok(parsed) = serde_json::from_str::<ResultsSpec>(&json) {
             raw_results.push((lib, tier, parsed));
         }
@@ -1352,15 +1539,19 @@ fn evaluate_hypotheses(
         });
     }
 
-    // H11: Adversarial bomb & OSS-Fuzz safety gate
+    // H11: Adversarial bomb & OSS-Fuzz safety gate (scoped strictly to libimg binaries)
     {
-        let (verdict, detail) = if safety.is_empty() {
+        let libimg_safety: Vec<_> = safety
+            .iter()
+            .filter(|s| is_libimg_library(&s.library_name))
+            .collect();
+        let (verdict, detail) = if libimg_safety.is_empty() {
             (
                 GateVerdict::InsufficientData,
-                "no adversarial / bomb safety trials recorded".to_string(),
+                "no adversarial / bomb safety trials recorded for libimg".to_string(),
             )
         } else {
-            let violations: Vec<_> = safety
+            let violations: Vec<_> = libimg_safety
                 .iter()
                 .filter(|s| {
                     let basic_fail = !s.budget_honored || s.crash_or_ub || s.leaked_bytes > 0;
@@ -1372,23 +1563,41 @@ fn evaluate_hypotheses(
                     basic_fail || header_slow || header_big
                 })
                 .collect();
-            if violations.is_empty() {
-                (
-                    GateVerdict::Pass,
-                    format!(
-                        "all {} adversarial trials honored budgets with 0 crashes/UB/leaks and <100us/<64KiB header abort",
-                        safety.len()
-                    ),
-                )
-            } else {
+            if !violations.is_empty() {
                 (
                     GateVerdict::Fail,
                     format!(
-                        "{}/{} adversarial safety trials failed budget, crash/UB, leak, or <100us/<64KiB header-abort bounds",
+                        "{}/{} libimg adversarial safety trials failed budget, crash/UB, leak, or <100us/<64KiB header-abort bounds",
                         violations.len(),
-                        safety.len()
+                        libimg_safety.len()
                     ),
                 )
+            } else {
+                let missing_abort_metrics = libimg_safety
+                    .iter()
+                    .filter(|s| {
+                        s.bomb_class.as_deref().is_some_and(|b| b.starts_with('b'))
+                            && (s.abort_latency_ns.is_none() || s.abort_peak_bytes.is_none())
+                    })
+                    .count();
+                if missing_abort_metrics > 0 {
+                    (
+                        GateVerdict::InsufficientData,
+                        format!(
+                            "{}/{} libimg B1-B10 trials omit abort_latency_ns or abort_peak_bytes",
+                            missing_abort_metrics,
+                            libimg_safety.len()
+                        ),
+                    )
+                } else {
+                    (
+                        GateVerdict::Pass,
+                        format!(
+                            "all {} libimg adversarial trials honored budgets with 0 crashes/UB/leaks and <100us/<64KiB header abort",
+                            libimg_safety.len()
+                        ),
+                    )
+                }
             }
         };
         gates.push(HypothesisGateResult {
@@ -1396,7 +1605,7 @@ fn evaluate_hypotheses(
             claim: "100% memory-safe deterministic rejection across OSS-Fuzz & B1-B10 bombs"
                 .to_string(),
             verdict,
-            sample_count: safety.len(),
+            sample_count: libimg_safety.len(),
             detail,
         });
     }
@@ -1491,19 +1700,20 @@ fn render_markdown(out: &ReportOutput, opts: &ReportOptions) -> String {
         } else {
             let _ = writeln!(
                 s,
-                "| Tier | Mode | Host | Library | Binary | Unsafe | Slice | Format | Size | Transport | Threads | N | Harmonic MP/s | Geomean MP/s | Avg VmHWM (MiB) |"
+                "| Tier | Mode | Host | Test | Library | Binary | Unsafe | Slice | Format | Size | Transport | Threads | N | Harmonic MP/s | Geomean MP/s | Avg VmHWM (MiB) |"
             );
             let _ = writeln!(
                 s,
-                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
             );
             for r in &out.stratum_rates {
                 let _ = writeln!(
                     s,
-                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2} |",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2} |",
                     r.tier,
                     r.comparison_mode,
                     r.machine_id,
+                    r.test_id,
                     r.library_name,
                     r.binary_id,
                     r.unsafe_tier,
@@ -1745,15 +1955,16 @@ fn render_csv(out: &ReportOutput, opts: &ReportOptions) -> String {
         ReportView::CorpusRates => {
             let _ = writeln!(
                 s,
-                "tier,comparison_mode,machine_id,library_name,binary_id,unsafe_tier,fairness_tier,corpus_slice,format_family,size_class,transport_profile,threads,n_trials,harmonic_src_mp_s,geomean_src_mp_s,avg_vm_hwm_bytes"
+                "tier,comparison_mode,machine_id,test_id,library_name,binary_id,unsafe_tier,fairness_tier,corpus_slice,format_family,size_class,transport_profile,threads,n_trials,harmonic_src_mp_s,geomean_src_mp_s,avg_vm_hwm_bytes"
             );
             for r in &out.stratum_rates {
                 let _ = writeln!(
                     s,
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{:.6},{:.2}",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{:.6},{:.2}",
                     csv_esc(&r.tier),
                     csv_esc(&r.comparison_mode),
                     csv_esc(&r.machine_id),
+                    csv_esc(&r.test_id),
                     csv_esc(&r.library_name),
                     csv_esc(&r.binary_id),
                     csv_esc(&r.unsafe_tier),

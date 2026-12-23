@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail};
 use libimg_bench_schema::{
-    BinarySpec, HostEnvSpec, InputSpec, ResultsSpec, RunMetadata, TelemetryDb, TestSpec, TrialSpec,
+    AtomicIngestBatch, BinarySpec, HostEnvSpec, InputSpec, ResultsSpec, RunMetadata, TelemetryDb,
+    TestSpec, TrialSpec,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,7 @@ pub struct IngestSummary {
     pub db_path: String,
     pub journal_mode: String,
     pub files_read: usize,
+    pub dimensions_ingested: usize,
     pub runs_ingested: usize,
     pub trials_ingested: usize,
     pub results_ingested: usize,
@@ -41,6 +43,10 @@ pub struct IngestSummary {
 
 #[derive(Default)]
 struct CollectedRecords {
+    hosts: BTreeMap<String, HostEnvSpec>,
+    binaries: BTreeMap<String, BinarySpec>,
+    inputs: BTreeMap<String, InputSpec>,
+    tests: BTreeMap<String, TestSpec>,
     runs: BTreeMap<String, RunMetadata>,
     trials: BTreeMap<String, TrialSpec>,
     results: Vec<ResultsSpec>,
@@ -74,9 +80,10 @@ pub fn ingest_paths(
         db_path: db_path.to_string_lossy().to_string(),
         journal_mode,
         files_read: collected.files_read,
-        runs_ingested: counts.0,
-        trials_ingested: counts.1,
-        results_ingested: counts.2,
+        dimensions_ingested: counts.0,
+        runs_ingested: counts.1,
+        trials_ingested: counts.2,
+        results_ingested: counts.3,
         wal_or_shm_present,
     })
 }
@@ -93,9 +100,10 @@ pub fn ingest_into_in_memory(
         db_path: ":memory:".to_string(),
         journal_mode,
         files_read: collected.files_read,
-        runs_ingested: counts.0,
-        trials_ingested: counts.1,
-        results_ingested: counts.2,
+        dimensions_ingested: counts.0,
+        runs_ingested: counts.1,
+        trials_ingested: counts.2,
+        results_ingested: counts.3,
         wal_or_shm_present: false,
     };
     Ok((db, summary))
@@ -104,74 +112,29 @@ pub fn ingest_into_in_memory(
 fn apply_collected(
     db: &mut TelemetryDb,
     collected: &CollectedRecords,
-) -> Result<(usize, usize, usize)> {
-    let mut trials_by_run: BTreeMap<String, Vec<TrialSpec>> = BTreeMap::new();
-    let mut results_by_run: BTreeMap<String, Vec<ResultsSpec>> = BTreeMap::new();
-    let mut attached_trial_shas = BTreeSet::new();
+) -> Result<(usize, usize, usize, usize)> {
+    let hosts: Vec<HostEnvSpec> = collected.hosts.values().cloned().collect();
+    let binaries: Vec<BinarySpec> = collected.binaries.values().cloned().collect();
+    let inputs: Vec<InputSpec> = collected.inputs.values().cloned().collect();
+    let tests: Vec<TestSpec> = collected.tests.values().cloned().collect();
+    let runs: Vec<RunMetadata> = collected.runs.values().cloned().collect();
+    let trials: Vec<TrialSpec> = collected.trials.values().cloned().collect();
+    let results: &[ResultsSpec] = &collected.results;
 
-    for res in &collected.results {
-        res.validate()
-            .with_context(|| format!("validating result for trial '{}'", res.trial_id))?;
-        results_by_run
-            .entry(res.run_id.clone())
-            .or_default()
-            .push(res.clone());
-        if let Some(t) = collected.trials.get(&res.trial_spec_sha256) {
-            attached_trial_shas.insert(t.trial_spec_sha256.clone());
-            trials_by_run
-                .entry(res.run_id.clone())
-                .or_default()
-                .push(t.clone());
-        }
-    }
+    let batch = AtomicIngestBatch {
+        hosts: &hosts,
+        binaries: &binaries,
+        inputs: &inputs,
+        tests: &tests,
+        runs: &runs,
+        trials: &trials,
+        results,
+    };
+    db.ingest_atomic(&batch)
+        .context("atomically ingesting batch into SQLite")?;
 
-    let mut runs_ingested = 0usize;
-    let mut trials_ingested = 0usize;
-    let mut results_ingested = 0usize;
-
-    for (run_id, run) in &collected.runs {
-        run.validate()
-            .with_context(|| format!("validating run '{run_id}'"))?;
-        let r_trials = trials_by_run.remove(run_id).unwrap_or_default();
-        let r_results = results_by_run.remove(run_id).unwrap_or_default();
-        let nt = r_trials.len();
-        let nr = r_results.len();
-        db.ingest_batch(run, &r_trials, &r_results)
-            .with_context(|| format!("ingesting batch for run '{run_id}'"))?;
-        runs_ingested += 1;
-        trials_ingested += nt;
-        results_ingested += nr;
-    }
-
-    // Ingest standalone trials not tied to a RunMetadata in this batch
-    for (sha, trial) in &collected.trials {
-        if !attached_trial_shas.contains(sha) {
-            trial.validate()?;
-            db.ingest_trial(trial)?;
-            trials_ingested += 1;
-        }
-    }
-
-    // Ingest remaining results whose RunMetadata already exists in the DB
-    for (run_id, r_results) in results_by_run {
-        let r_trials = trials_by_run.remove(&run_id).unwrap_or_default();
-        for t in &r_trials {
-            t.validate()?;
-            db.ingest_trial(t)?;
-            trials_ingested += 1;
-        }
-        for res in &r_results {
-            db.ingest_result(res).with_context(|| {
-                format!(
-                    "ingesting result for trial '{}' (run '{run_id}')",
-                    res.trial_id
-                )
-            })?;
-            results_ingested += 1;
-        }
-    }
-
-    Ok((runs_ingested, trials_ingested, results_ingested))
+    let dims = hosts.len() + binaries.len() + inputs.len() + tests.len();
+    Ok((dims, runs.len(), trials.len(), results.len()))
 }
 
 fn collect_from_paths(inputs: &[PathBuf], run_id_filter: Option<&str>) -> Result<CollectedRecords> {
@@ -278,18 +241,26 @@ fn ingest_json_value(
             }
             BenchRecord::HostEnv(h) => {
                 h.validate()?;
+                let sha = h.canonical_sha256()?;
+                out.hosts.insert(sha, *h);
                 Ok(())
             }
             BenchRecord::Binary(b) => {
                 b.validate()?;
+                let sha = b.canonical_sha256()?;
+                out.binaries.insert(sha, *b);
                 Ok(())
             }
             BenchRecord::Input(i) => {
                 i.validate()?;
+                let sha = i.canonical_sha256()?;
+                out.inputs.insert(sha, *i);
                 Ok(())
             }
             BenchRecord::Test(t) => {
                 t.validate()?;
+                let sha = t.canonical_sha256()?;
+                out.tests.insert(sha, *t);
                 Ok(())
             }
         };
@@ -327,21 +298,29 @@ fn ingest_json_value(
     if val.get("machine_id").is_some() && val.get("cpu_model").is_some() {
         let h: HostEnvSpec = serde_json::from_value(val.clone())?;
         h.validate()?;
+        let sha = h.canonical_sha256()?;
+        out.hosts.insert(sha, h);
         return Ok(());
     }
     if val.get("binary_id").is_some() && val.get("unsafe_tier").is_some() {
         let b: BinarySpec = serde_json::from_value(val.clone())?;
         b.validate()?;
+        let sha = b.canonical_sha256()?;
+        out.binaries.insert(sha, b);
         return Ok(());
     }
     if val.get("input_id").is_some() && val.get("assets").is_some() {
         let i: InputSpec = serde_json::from_value(val.clone())?;
         i.validate()?;
+        let sha = i.canonical_sha256()?;
+        out.inputs.insert(sha, i);
         return Ok(());
     }
     if val.get("test_id").is_some() && val.get("math_contract").is_some() {
         let t: TestSpec = serde_json::from_value(val.clone())?;
         t.validate()?;
+        let sha = t.canonical_sha256()?;
+        out.tests.insert(sha, t);
         return Ok(());
     }
 
