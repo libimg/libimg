@@ -2041,6 +2041,11 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
     );
     let html_body = r_index.body_mut().read_to_string().unwrap();
     assert!(html_body.contains("libimg Benchmark Telemetry"));
+    assert!(html_body.contains("theme-toggle"));
+    assert!(html_body.contains("#/overview"));
+    assert!(html_body.contains("#/cut"));
+    assert!(html_body.contains("#/compare"));
+    assert!(html_body.contains("#/safety"));
 
     let mut r_css = agent.get(&format!("{base}styles.css")).call().unwrap();
     assert_eq!(r_css.status().as_u16(), 200);
@@ -2051,7 +2056,9 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
             .and_then(|v| v.to_str().ok()),
         Some("text/css")
     );
-    assert!(!r_css.body_mut().read_to_string().unwrap().is_empty());
+    let css_body = r_css.body_mut().read_to_string().unwrap();
+    assert!(css_body.contains("data-theme=\"light\""));
+    assert!(css_body.contains("data-theme=\"dark\""));
 
     let mut r_js = agent.get(&format!("{base}app.js")).call().unwrap();
     assert_eq!(r_js.status().as_u16(), 200);
@@ -2061,7 +2068,23 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
             .and_then(|v| v.to_str().ok()),
         Some("application/javascript")
     );
-    assert!(!r_js.body_mut().read_to_string().unwrap().is_empty());
+    let js_body = r_js.body_mut().read_to_string().unwrap();
+    assert!(!js_body.contains("innerHTML"));
+    for fn_name in [
+        "normalizePayload",
+        "computeParetoFrontier",
+        "renderCompareView",
+        "renderSafetyView",
+        "renderSamplesHistogramSvg",
+        "renderTrialDetail",
+        "renderRunDetail",
+        "renderLibraryDetail",
+    ] {
+        assert!(
+            js_body.contains(fn_name),
+            "app.js missing expected function {fn_name}"
+        );
+    }
 
     let mut r_data = agent.get(&format!("{base}data.json")).call().unwrap();
     assert_eq!(r_data.status().as_u16(), 200);

@@ -581,13 +581,13 @@ pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<Dashboar
     )?;
     write_atomic(
         &opts.out_dir.join("index.html"),
-        BOOTSTRAP_INDEX_HTML.as_bytes(),
+        DASHBOARD_INDEX_HTML.as_bytes(),
     )?;
     write_atomic(
         &opts.out_dir.join("styles.css"),
-        BOOTSTRAP_STYLES_CSS.as_bytes(),
+        DASHBOARD_STYLES_CSS.as_bytes(),
     )?;
-    write_atomic(&opts.out_dir.join("app.js"), BOOTSTRAP_APP_JS.as_bytes())?;
+    write_atomic(&opts.out_dir.join("app.js"), DASHBOARD_APP_JS.as_bytes())?;
 
     Ok(DashboardExportSummary {
         out_dir: opts.out_dir.clone(),
@@ -810,268 +810,9 @@ fn build_text_response(
     resp
 }
 
-const BOOTSTRAP_INDEX_HTML: &str = r##"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>libimg Benchmark Dashboard</title>
-  <link rel="stylesheet" href="./styles.css" />
-  <script src="./app.js" defer></script>
-</head>
-<body>
-  <header class="site-header">
-    <div>
-      <h1>libimg Benchmark Telemetry</h1>
-      <p id="meta-line" class="muted">Loading telemetry bundle from <code>data.json</code>…</p>
-    </div>
-    <span id="status-pill" class="pill">Loading</span>
-  </header>
-  <main class="container">
-    <div id="error-banner" class="error-banner" hidden></div>
-    <section aria-labelledby="kpi-heading">
-      <h2 id="kpi-heading">Overview</h2>
-      <div id="kpi-grid" class="kpi-grid"></div>
-    </section>
-    <section aria-labelledby="gates-heading">
-      <h2 id="gates-heading">Hypothesis Gates (H1–H11)</h2>
-      <div class="table-wrap">
-        <table id="gates-table">
-          <thead>
-            <tr>
-              <th>Gate</th>
-              <th>Verdict</th>
-              <th>Samples</th>
-              <th>Claim</th>
-              <th>Detail</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
-      </div>
-    </section>
-    <section aria-labelledby="leaderboard-heading">
-      <h2 id="leaderboard-heading">Leaderboard Snapshot</h2>
-      <div class="table-wrap">
-        <table id="leaderboard-table">
-          <thead>
-            <tr>
-              <th>Tier</th>
-              <th>Mode</th>
-              <th>Binary</th>
-              <th>Format</th>
-              <th>Size</th>
-              <th>Input</th>
-              <th>Median (ms)</th>
-              <th>Src MP/s</th>
-              <th>VmHWM (MiB)</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
-      </div>
-    </section>
-  </main>
-</body>
-</html>
-"##;
-
-const BOOTSTRAP_STYLES_CSS: &str = r##":root {
-  color-scheme: light dark;
-  --bg: #f8fafc;
-  --card: #ffffff;
-  --fg: #0f172a;
-  --muted: #475569;
-  --border: #cbd5e1;
-  --accent: #0f766e;
-  --pass: #15803d;
-  --fail: #b91c1c;
-  --warn: #a16207;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0b1120;
-    --card: #111827;
-    --fg: #f1f5f9;
-    --muted: #94a3b8;
-    --border: #334155;
-    --accent: #2dd4bf;
-    --pass: #4ade80;
-    --fail: #f87171;
-    --warn: #fbbf24;
-  }
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-  background: var(--bg);
-  color: var(--fg);
-  line-height: 1.5;
-}
-.site-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 1.25rem 2rem;
-  border-bottom: 1px solid var(--border);
-  background: var(--card);
-}
-.site-header h1 { margin: 0 0 0.25rem; font-size: 1.35rem; }
-.muted { margin: 0; color: var(--muted); font-size: 0.9rem; }
-.container { max-width: 1200px; margin: 0 auto; padding: 1.5rem 2rem 3rem; }
-h2 { margin: 1.75rem 0 0.75rem; font-size: 1.1rem; }
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
-  gap: 0.85rem;
-}
-.kpi-card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 0.9rem 1rem;
-}
-.kpi-label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.kpi-value { font-size: 1.45rem; font-weight: 600; margin-top: 0.25rem; }
-.table-wrap {
-  overflow-x: auto;
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-}
-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-th, td { padding: 0.55rem 0.75rem; border-bottom: 1px solid var(--border); text-align: left; }
-th { font-weight: 600; color: var(--muted); }
-.pill {
-  display: inline-block;
-  padding: 0.2rem 0.6rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  font-size: 0.78rem;
-  font-weight: 600;
-}
-.pill-pass { color: var(--pass); border-color: var(--pass); }
-.pill-fail { color: var(--fail); border-color: var(--fail); }
-.pill-warn { color: var(--warn); border-color: var(--warn); }
-.error-banner {
-  margin-top: 1rem;
-  padding: 0.9rem 1rem;
-  border: 1px solid var(--fail);
-  border-radius: 8px;
-  color: var(--fail);
-  background: var(--card);
-}
-"##;
-
-const BOOTSTRAP_APP_JS: &str = r##"async function loadDashboard() {
-  const statusPill = document.getElementById("status-pill");
-  const metaLine = document.getElementById("meta-line");
-  const errorBanner = document.getElementById("error-banner");
-
-  try {
-    const resp = await fetch("./data.json", { cache: "no-store" });
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} loading data.json`);
-    }
-    const data = await resp.json();
-
-    statusPill.textContent = "Ready";
-    statusPill.classList.add("pill-pass");
-    metaLine.textContent = `Schema ${data.schema_version} | DB: ${data.db_path} | Generated: ${data.generated_at_utc}`;
-
-    const ov = data.overview || {};
-    const kpis = [
-      ["Runs", ov.run_count ?? 0],
-      ["Trials", ov.trial_count ?? 0],
-      ["Valid Ranked", ov.valid_for_ranking_count ?? 0],
-      ["Leaderboard Rows", ov.leaderboard_count ?? 0],
-      ["Binaries", ov.binary_count ?? 0],
-      ["Hosts", ov.host_count ?? 0],
-      ["Safety Pass", `${ov.safety_pass_count ?? 0} / ${ov.safety_row_count ?? 0}`],
-      ["Gates Pass / Fail", `${ov.gates_passed ?? 0} / ${ov.gates_failed ?? 0}`],
-    ];
-
-    const kpiGrid = document.getElementById("kpi-grid");
-    kpiGrid.replaceChildren();
-    for (const [label, value] of kpis) {
-      const card = document.createElement("div");
-      card.className = "kpi-card";
-      const lbl = document.createElement("div");
-      lbl.className = "kpi-label";
-      lbl.textContent = String(label);
-      const val = document.createElement("div");
-      val.className = "kpi-value";
-      val.textContent = String(value);
-      card.append(lbl, val);
-      kpiGrid.appendChild(card);
-    }
-
-    const gatesBody = document.querySelector("#gates-table tbody");
-    gatesBody.replaceChildren();
-    for (const gate of data.hypothesis_gates || []) {
-      const tr = document.createElement("tr");
-      const badgeClass =
-        gate.verdict === "PASS"
-          ? "pill pill-pass"
-          : gate.verdict === "FAIL"
-            ? "pill pill-fail"
-            : "pill pill-warn";
-
-      const tdId = document.createElement("td");
-      tdId.textContent = gate.id;
-
-      const tdVerdict = document.createElement("td");
-      const span = document.createElement("span");
-      span.className = badgeClass;
-      span.textContent = gate.verdict;
-      tdVerdict.appendChild(span);
-
-      const tdSamples = document.createElement("td");
-      tdSamples.textContent = String(gate.sample_count);
-
-      const tdClaim = document.createElement("td");
-      tdClaim.textContent = gate.claim;
-
-      const tdDetail = document.createElement("td");
-      tdDetail.textContent = gate.detail;
-
-      tr.append(tdId, tdVerdict, tdSamples, tdClaim, tdDetail);
-      gatesBody.appendChild(tr);
-    }
-
-    const lbBody = document.querySelector("#leaderboard-table tbody");
-    lbBody.replaceChildren();
-    for (const row of data.leaderboard || []) {
-      const tr = document.createElement("tr");
-      const cells = [
-        row.tier,
-        row.comparison_mode,
-        row.binary_id,
-        row.format_family,
-        row.size_class,
-        row.input_id,
-        (Number(row.median_ns || 0) / 1e6).toFixed(3),
-        Number(row.src_mp_s || 0).toFixed(2),
-        (Number(row.vm_hwm_bytes || 0) / (1024 * 1024)).toFixed(2),
-      ];
-      for (const c of cells) {
-        const td = document.createElement("td");
-        td.textContent = String(c);
-        tr.appendChild(td);
-      }
-      lbBody.appendChild(tr);
-    }
-  } catch (err) {
-    statusPill.textContent = "Error";
-    statusPill.classList.add("pill-fail");
-    errorBanner.hidden = false;
-    errorBanner.textContent = `Failed to load benchmark telemetry: ${err.message}. Run via "libimg-bench dashboard --serve".`;
-  }
-}
-
-window.addEventListener("DOMContentLoaded", loadDashboard);
-"##;
+const DASHBOARD_INDEX_HTML: &str = include_str!("../assets/dashboard/index.html");
+const DASHBOARD_STYLES_CSS: &str = include_str!("../assets/dashboard/styles.css");
+const DASHBOARD_APP_JS: &str = include_str!("../assets/dashboard/app.js");
 
 #[cfg(test)]
 mod tests {
@@ -1094,5 +835,188 @@ mod tests {
         assert_eq!(compute_logical_gb_s_from_throughput(100.0, 200.0, 0), 0.0);
         let gbs = compute_logical_gb_s_from_throughput(100.0, 2000.0, 1_000_000);
         assert!((gbs - 2.202_009_6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn embedded_dashboard_assets_are_zero_cdn_and_xss_safe() {
+        assert!(!DASHBOARD_INDEX_HTML.trim().is_empty());
+        assert!(!DASHBOARD_STYLES_CSS.trim().is_empty());
+        assert!(!DASHBOARD_APP_JS.trim().is_empty());
+
+        for (name, content) in [
+            ("index.html", DASHBOARD_INDEX_HTML),
+            ("styles.css", DASHBOARD_STYLES_CSS),
+            ("app.js", DASHBOARD_APP_JS),
+        ] {
+            let sanitized = content
+                .to_ascii_lowercase()
+                .replace("http://www.w3.org/2000/svg", "");
+            assert!(
+                !sanitized.contains("http://")
+                    && !sanitized.contains("https://")
+                    && !sanitized.contains("//cdn"),
+                "{name} must remain 100% self-contained with zero external CDN URLs"
+            );
+        }
+
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+        ] {
+            assert!(
+                !DASHBOARD_APP_JS.contains(forbidden),
+                "app.js must never use unsafe DOM/eval sink {forbidden}"
+            );
+        }
+
+        for required_route in [
+            "#/overview",
+            "#/cut",
+            "#/compare",
+            "#/safety",
+            "\"trial\"",
+            "\"run\"",
+            "\"library\"",
+            "N/A — rootless",
+        ] {
+            assert!(
+                DASHBOARD_APP_JS.contains(required_route)
+                    || DASHBOARD_INDEX_HTML.contains(required_route),
+                "dashboard assets missing required route/marker {required_route}"
+            );
+        }
+
+        assert!(DASHBOARD_STYLES_CSS.contains("data-theme=\"light\""));
+        assert!(DASHBOARD_STYLES_CSS.contains("data-theme=\"dark\""));
+
+        verify_js_delimiters_balanced(DASHBOARD_APP_JS);
+    }
+
+    fn verify_js_delimiters_balanced(src: &str) {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            Code,
+            LineComment,
+            BlockComment,
+            SingleQuote,
+            DoubleQuote,
+            Template(usize),
+        }
+
+        let bytes = src.as_bytes();
+        let mut stack: Vec<(char, usize)> = Vec::new();
+        let mut mode_stack: Vec<Mode> = vec![Mode::Code];
+        let mut i = 0;
+        let mut line = 1usize;
+
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            if c == '\n' {
+                line += 1;
+            }
+            let mode = *mode_stack.last().unwrap();
+            match mode {
+                Mode::LineComment => {
+                    if c == '\n' {
+                        mode_stack.pop();
+                    }
+                    i += 1;
+                }
+                Mode::BlockComment => {
+                    if c == '*' && bytes.get(i + 1) == Some(&b'/') {
+                        mode_stack.pop();
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Mode::SingleQuote => {
+                    if c == '\\' {
+                        i += 2;
+                    } else if c == '\'' {
+                        mode_stack.pop();
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Mode::DoubleQuote => {
+                    if c == '\\' {
+                        i += 2;
+                    } else if c == '"' {
+                        mode_stack.pop();
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Mode::Template(_) => {
+                    if c == '\\' {
+                        i += 2;
+                    } else if c == '`' {
+                        mode_stack.pop();
+                        i += 1;
+                    } else if c == '$' && bytes.get(i + 1) == Some(&b'{') {
+                        stack.push(('`', line));
+                        mode_stack.push(Mode::Code);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Mode::Code => {
+                    if c == '/' && bytes.get(i + 1) == Some(&b'/') {
+                        mode_stack.push(Mode::LineComment);
+                        i += 2;
+                    } else if c == '/' && bytes.get(i + 1) == Some(&b'*') {
+                        mode_stack.push(Mode::BlockComment);
+                        i += 2;
+                    } else if c == '\'' {
+                        mode_stack.push(Mode::SingleQuote);
+                        i += 1;
+                    } else if c == '"' {
+                        mode_stack.push(Mode::DoubleQuote);
+                        i += 1;
+                    } else if c == '`' {
+                        mode_stack.push(Mode::Template(line));
+                        i += 1;
+                    } else if matches!(c, '{' | '(' | '[') {
+                        stack.push((c, line));
+                        i += 1;
+                    } else if matches!(c, '}' | ')' | ']') {
+                        let expected = match c {
+                            '}' => '{',
+                            ')' => '(',
+                            ']' => '[',
+                            _ => unreachable!(),
+                        };
+                        let popped = stack.pop().unwrap_or_else(|| {
+                            panic!("unexpected closing '{c}' at line {line}");
+                        });
+                        if c == '}' && popped.0 == '`' {
+                            mode_stack.pop();
+                        } else {
+                            assert_eq!(
+                                popped.0, expected,
+                                "mismatched delimiter at line {line}: closed '{c}' for '{}' opened at line {}",
+                                popped.0, popped.1
+                            );
+                        }
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            mode_stack,
+            vec![Mode::Code],
+            "unclosed JS comment/string/template literal"
+        );
+        assert!(stack.is_empty(), "unclosed JS delimiters: {stack:?}");
     }
 }

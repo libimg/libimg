@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>libimg Benchmark Telemetry</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-block">
+        <div class="brand-row">
+          <a href="#/overview" class="brand-title">libimg Benchmark Telemetry</a>
+          <span id="status-pill" class="pill pill-warn">Loading</span>
+        </div>
+        <p id="meta-line" class="meta-line">Loading telemetry bundle from <code>data.json</code>…</p>
+      </div>
+      <div class="header-controls">
+        <nav class="main-nav" aria-label="Primary dashboard views">
+          <a href="#/overview" data-route="overview" class="nav-link">Overview</a>
+          <a href="#/cut" data-route="cut" class="nav-link">By Cut</a>
+          <a href="#/compare" data-route="compare" class="nav-link">Compare</a>
+          <a href="#/safety" data-route="safety" class="nav-link">Safety</a>
+        </nav>
+        <button id="theme-toggle" type="button" class="btn btn-ghost" aria-label="Toggle light or dark theme">
+          Dark Mode
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="app-main" class="container">
+    <div id="error-banner" class="error-banner" hidden></div>
+    <div id="view-root" class="view-root" aria-live="polite">
+      <section class="panel">
+        <p class="muted">Initializing telemetry views…</p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span id="footer-provenance" class="muted">Read-only SQLite export · Zero external CDN</span>
+      <span class="muted">Hash routes: <code>#/overview</code> · <code>#/cut</code> · <code>#/compare</code> · <code>#/safety</code></span>
+    </div>
+  </footer>
+</body>
+</html>
