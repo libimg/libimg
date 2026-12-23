@@ -217,7 +217,9 @@ JOIN binaries b  ON b.binary_spec_sha256 = tr.binary_spec_sha256
 JOIN inputs i    ON i.input_spec_sha256 = tr.input_spec_sha256
 JOIN tests t     ON t.test_spec_sha256 = tr.test_spec_sha256
 JOIN machines m  ON m.host_env_sha256 = tr.host_env_sha256
-WHERE r.rn = 1;
+WHERE r.rn = 1
+  AND i.corpus_slice != 'adversarial'
+  AND i.bomb_class IS NULL;
 
 -- 2. Corpus throughput & memory rollup over latest valid rows by library / format / size / tier
 -- (Exact geometric mean `geomean_src_mp_s` is computed by `TelemetryDb::corpus_geomean_rates()`

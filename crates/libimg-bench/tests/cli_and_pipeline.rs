@@ -58,7 +58,7 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
     let manifest_path = root.join("configs/bench/corpus.lock.toml");
     let raw = fs::read_to_string(&manifest_path).unwrap();
     let parsed = CorpusManifest::from_toml_str(&raw).unwrap();
-    assert_eq!(parsed.assets.len(), 25);
+    assert_eq!(parsed.assets.len(), 26);
 
     let tmp = TempDir::new().unwrap();
     let cache = tmp.path().join("corpus");
@@ -71,7 +71,7 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
         Some(&inputs_jsonl),
     )
     .unwrap();
-    assert_eq!(rep_ci.total_selected, 13);
+    assert_eq!(rep_ci.total_selected, 14);
     for a in &rep_ci.verified_assets {
         assert_eq!(a.status, "generated_verified");
         assert!(Path::new(&a.materialized_path).is_file());
@@ -562,7 +562,7 @@ fn ingest_and_report_views_separation_and_h11_gate() {
     let tr_pipe_b = TrialSpec::build(
         "tr_pipe_b",
         bin_safe.clone(),
-        inp_s2,
+        inp_s2.clone(),
         tst_t2,
         host_b,
         sample_exec(),
@@ -571,7 +571,7 @@ fn ingest_and_report_views_separation_and_h11_gate() {
     let tr_wasm = TrialSpec::build(
         "tr_wasm",
         bin_wasm,
-        inp_bomb.clone(),
+        inp_s2,
         tst_t3_bomb.clone(),
         host_a.clone(),
         sample_exec(),
@@ -1804,4 +1804,136 @@ fn step3_run_covers_all_five_transports_including_range_http() {
         .unwrap();
     assert!(range_res.transport.range_requests >= 2);
     assert!(range_res.transport.bytes_read >= range_res.transport.file_size_bytes);
+}
+
+#[test]
+fn h11_rejects_unrejected_fast_bomb_and_ignores_bench_ref() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("h11.sqlite");
+    let jsonl_path = tmp.path().join("h11.jsonl");
+
+    let run = RunMetadata {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        run_id: "run-h11-001".to_string(),
+        started_at_utc: "2026-12-23T20:00:00Z".to_string(),
+        finished_at_utc: Some("2026-12-23T20:00:01Z".to_string()),
+        git_sha: "abc1234".to_string(),
+        suite_id: "ci_fast_bombs".to_string(),
+        corpus_slice: CorpusSlice::Adversarial,
+        notes: None,
+    };
+    let host = sample_host("worker-zen4");
+    let bin_ref = sample_binary(
+        "libimg-bench-ref",
+        "libimg-bench-ref",
+        UnsafeTier::ForbidUnsafe,
+        FairnessTier::PureSafe,
+        false,
+    );
+    let bin_libimg = sample_binary(
+        "libimg-safe",
+        "libimg",
+        UnsafeTier::ForbidUnsafe,
+        FairnessTier::PureSafe,
+        false,
+    );
+    let inp_bomb = sample_input(
+        "b5_bomb",
+        CorpusSlice::Adversarial,
+        Some(AdversarialBombClass::B5MetadataChunkBomb),
+    );
+    let tst = sample_test(
+        "t3_bomb",
+        BenchTier::E2eServing,
+        ComparisonMode::TaskEquivalent,
+    );
+
+    let tr_ref = TrialSpec::build(
+        "tr_ref_b5",
+        bin_ref,
+        inp_bomb.clone(),
+        tst.clone(),
+        host.clone(),
+        sample_exec(),
+    )
+    .unwrap();
+    let tr_libimg = TrialSpec::build(
+        "tr_libimg_b5",
+        bin_libimg,
+        inp_bomb,
+        tst,
+        host,
+        sample_exec(),
+    )
+    .unwrap();
+
+    // 1. Only libimg-bench-ref fails bomb rejection -> H11 must remain INSUFFICIENT_DATA,
+    //    and v_leaderboard must exclude adversarial rows.
+    let mut r_ref = sample_result(
+        &run.run_id,
+        &tr_ref,
+        1_000,
+        0.0,
+        true,
+        false,
+        Some(1_000),
+        Some(128),
+        false,
+    );
+    r_ref.fidelity.passed = false;
+    r_ref.valid_for_ranking = false;
+    r_ref.invalid_reason = Some("fidelity.passed=false".to_string());
+
+    let mut lines = format!(
+        "{}\n{}\n{}\n",
+        serde_json::to_string(&run).unwrap(),
+        serde_json::to_string(&tr_ref).unwrap(),
+        serde_json::to_string(&r_ref).unwrap(),
+    );
+    fs::write(&jsonl_path, &lines).unwrap();
+    ingest_paths(std::slice::from_ref(&jsonl_path), &db_path, None).unwrap();
+
+    let opts = ReportOptions {
+        db_path: Some(db_path.clone()),
+        check_hypotheses: true,
+        ..Default::default()
+    };
+    let out1 = generate_report(&opts).unwrap();
+    assert!(
+        out1.leaderboard.is_empty(),
+        "adversarial rows must not pollute leaderboard"
+    );
+    assert_eq!(out1.safety.len(), 1);
+    assert!(!out1.safety[0].fidelity_passed);
+    let h11_1 = out1.hypotheses.iter().find(|h| h.id == "H11").unwrap();
+    assert_eq!(h11_1.verdict, GateVerdict::InsufficientData);
+    assert!(!out1.any_gate_failed);
+
+    // 2. Real libimg binary fails to reject a bomb in <100us / <64KiB -> H11 MUST Fail.
+    let mut r_libimg = sample_result(
+        &run.run_id,
+        &tr_libimg,
+        1_200,
+        0.0,
+        true,
+        false,
+        Some(1_200),
+        Some(256),
+        false,
+    );
+    r_libimg.fidelity.passed = false;
+    r_libimg.valid_for_ranking = false;
+    r_libimg.invalid_reason = Some("fidelity.passed=false".to_string());
+
+    lines.push_str(&serde_json::to_string(&tr_libimg).unwrap());
+    lines.push('\n');
+    lines.push_str(&serde_json::to_string(&r_libimg).unwrap());
+    lines.push('\n');
+    fs::write(&jsonl_path, &lines).unwrap();
+    ingest_paths(std::slice::from_ref(&jsonl_path), &db_path, None).unwrap();
+
+    let out2 = generate_report(&opts).unwrap();
+    assert!(out2.any_gate_failed);
+    let h11_2 = out2.hypotheses.iter().find(|h| h.id == "H11").unwrap();
+    assert_eq!(h11_2.verdict, GateVerdict::Fail);
 }

@@ -132,6 +132,12 @@ pub enum GeneratorKind {
         pattern: SyntheticPattern,
         seed: u64,
     },
+    SyntheticJpeg {
+        pattern: SyntheticPattern,
+        seed: u64,
+        #[serde(default = "default_jpeg_quality")]
+        quality: u8,
+    },
     SyntheticRaw {
         seed: u64,
     },
@@ -145,6 +151,10 @@ pub enum GeneratorKind {
     AdversarialBomb {
         bomb_class: AdversarialBombClass,
     },
+}
+
+fn default_jpeg_quality() -> u8 {
+    90
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -553,6 +563,11 @@ pub fn generate_deterministic_bytes(
         GeneratorKind::SyntheticPng { pattern, seed } => {
             gen_png(entry.width, entry.height, entry.channels, *pattern, *seed)
         }
+        GeneratorKind::SyntheticJpeg {
+            pattern,
+            seed,
+            quality,
+        } => gen_jpeg(entry.width, entry.height, *pattern, *seed, *quality),
         GeneratorKind::SyntheticRaw { seed } => {
             Ok(gen_raw(entry.width, entry.height, entry.channels, *seed))
         }
@@ -695,6 +710,29 @@ fn gen_png(
     push_png_chunk(&mut png, b"IDAT", &idat);
     push_png_chunk(&mut png, b"IEND", &[]);
     Ok(png)
+}
+
+fn gen_jpeg(
+    width: u32,
+    height: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+    quality: u8,
+) -> Result<Vec<u8>> {
+    let px_count = (width as usize).saturating_mul(height as usize);
+    let mut rgb = Vec::with_capacity(px_count.saturating_mul(3));
+    let mut rng = seed ^ 0x9b05_688c_2b3e_6c1f;
+    for y in 0..height {
+        for x in 0..width {
+            let rgba = sample_pixel(x, y, width, height, pattern, &mut rng);
+            rgb.extend_from_slice(&rgba[..3]);
+        }
+    }
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .context("encoding deterministic synthetic JPEG")?;
+    Ok(out)
 }
 
 fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {

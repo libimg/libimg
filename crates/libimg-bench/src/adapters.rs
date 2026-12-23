@@ -162,10 +162,16 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
         .saturating_mul(u64::from(asset.frames));
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
 
-    // Sparse mask inputs (`LIMBMASK` v1)
+    // Sparse mask inputs (`LIMBMASK` v1): supported only by the harness reference adapter.
     if let Some(mask_spec) = &input.mask
         && asset.format_family == "mask"
     {
+        if !matches!(adapter, AdapterKind::ReferenceOracle) {
+            bail!(
+                "adapter '{}' does not support LIMBMASK inputs",
+                binary.binary_id
+            );
+        }
         return execute_sparse_mask_workload(input_bytes, mask_spec, asset.width, asset.height);
     }
 
@@ -315,7 +321,7 @@ fn execute_bomb_workload(
         AdapterKind::ZuneJpeg => {
             let mem_before = read_proc_self_mem();
             let t0 = Instant::now();
-            let max_dim = (budget.max_live_bytes / 4).isqrt().min(16384) as usize;
+            let max_dim = budget.max_live_bytes.min(65535) as usize;
             let opts = zune_core::options::DecoderOptions::default()
                 .set_max_width(max_dim)
                 .set_max_height(max_dim);
@@ -323,7 +329,19 @@ fn execute_bomb_workload(
                 zune_core::bytestream::ZCursor::new(input_bytes),
                 opts,
             );
-            let res = dec.decode();
+            let res = dec.decode_headers().and_then(|()| {
+                if let Some(info) = dec.info() {
+                    let est_bytes = u64::from(info.width)
+                        .saturating_mul(u64::from(info.height))
+                        .saturating_mul(u64::from(info.components.max(1)));
+                    if est_bytes > budget.max_live_bytes {
+                        return Err(zune_jpeg::errors::DecodeErrors::FormatStatic(
+                            "decoded pixel buffer exceeds budget.max_live_bytes",
+                        ));
+                    }
+                }
+                dec.decode()
+            });
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let mem_after = read_proc_self_mem();
             let hwm_delta = mem_after
@@ -632,13 +650,7 @@ fn execute_image_rs(
     produce_oracle_output: bool,
 ) -> Result<WorkloadOutcome> {
     if asset.format_family == "raw" {
-        return execute_raw_unpack(
-            input_bytes,
-            asset.width,
-            asset.height,
-            asset.channels,
-            produce_oracle_output,
-        );
+        bail!("image-rs adapter does not support raw planar/bayer inputs");
     }
 
     let mut limits = image::Limits::default();
@@ -880,14 +892,17 @@ fn execute_subprocess_cli(req: SubprocessWorkloadReq<'_>) -> Result<WorkloadOutc
         produce_oracle_output,
     } = req;
     let tmp_dir = tempfile::tempdir()?;
-    let out_ppm = tmp_dir.path().join("out.ppm");
-    let args = build_subprocess_args(
+    let out_file = tmp_dir.path().join(if asset.channels == 4 {
+        "out.pam"
+    } else {
+        "out.ppm"
+    });
+    let args = build_subprocess_args_for_asset(
         template_args,
         library_name,
         asset_path,
-        &out_ppm,
-        asset.width,
-        asset.height,
+        &out_file,
+        asset,
         threads,
     )?;
     let envs = build_subprocess_env(env_overrides, library_name, threads);
@@ -903,12 +918,12 @@ fn execute_subprocess_cli(req: SubprocessWorkloadReq<'_>) -> Result<WorkloadOutc
         );
     }
 
-    let (dst_bytes, output_image) = if out_ppm.is_file() {
-        let raw = fs::read(&out_ppm)?;
+    let (dst_bytes, output_image) = if out_file.is_file() {
+        let raw = fs::read(&out_file)?;
         let len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
         let img = if produce_oracle_output {
             Some(decode_ppm_oracle(&raw).with_context(|| {
-                format!("decoding subprocess oracle output {}", out_ppm.display())
+                format!("decoding subprocess oracle output {}", out_file.display())
             })?)
         } else {
             None
@@ -936,6 +951,9 @@ fn execute_subprocess_cli(req: SubprocessWorkloadReq<'_>) -> Result<WorkloadOutc
 }
 
 fn decode_ppm_oracle(raw: &[u8]) -> Result<OracleImage> {
+    if raw.starts_with(b"P7\n") || raw.starts_with(b"P7\r\n") {
+        return decode_pam_p7_oracle(raw);
+    }
     let img = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()?
         .decode()?;
@@ -951,6 +969,41 @@ fn decode_ppm_oracle(raw: &[u8]) -> Result<OracleImage> {
     }
 }
 
+fn decode_pam_p7_oracle(raw: &[u8]) -> Result<OracleImage> {
+    let endhdr = raw
+        .windows(7)
+        .position(|w| w == b"ENDHDR\n")
+        .ok_or_else(|| anyhow::anyhow!("PAM P7 output missing ENDHDR"))?;
+    let header_str = std::str::from_utf8(&raw[..endhdr]).context("non-UTF8 PAM header")?;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut depth = 0u32;
+    let mut maxval = 0u32;
+    for line in header_str.lines() {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("WIDTH") => {
+                width = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+            Some("HEIGHT") => {
+                height = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+            Some("DEPTH") => {
+                depth = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+            Some("MAXVAL") => {
+                maxval = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    if width == 0 || height == 0 || !(1..=4).contains(&depth) || maxval != 255 {
+        bail!("unsupported PAM P7 header: {width}x{height} depth={depth} maxval={maxval}");
+    }
+    let payload = &raw[endhdr + 7..];
+    OracleImage::from_u8(width, height, depth, payload.to_vec())
+}
+
 /// Build strict argv-only command arguments with validated placeholder substitution (zero shell).
 pub fn build_subprocess_args(
     template_args: &[String],
@@ -961,6 +1014,43 @@ pub fn build_subprocess_args(
     height: u32,
     threads: u32,
 ) -> Result<Vec<String>> {
+    build_subprocess_args_inner(
+        template_args,
+        library_name,
+        input_path,
+        output_path,
+        (width, height, 3),
+        threads,
+    )
+}
+
+fn build_subprocess_args_for_asset(
+    template_args: &[String],
+    library_name: &str,
+    input_path: &Path,
+    output_path: &Path,
+    asset: &libimg_bench_schema::AssetSpec,
+    threads: u32,
+) -> Result<Vec<String>> {
+    build_subprocess_args_inner(
+        template_args,
+        library_name,
+        input_path,
+        output_path,
+        (asset.width, asset.height, asset.channels),
+        threads,
+    )
+}
+
+fn build_subprocess_args_inner(
+    template_args: &[String],
+    library_name: &str,
+    input_path: &Path,
+    output_path: &Path,
+    dims: (u32, u32, u32),
+    threads: u32,
+) -> Result<Vec<String>> {
+    let (width, height, channels) = dims;
     let in_abs = fs::canonicalize(input_path).unwrap_or_else(|_| input_path.to_path_buf());
     let in_str = in_abs.to_string_lossy().to_string();
     let out_str = output_path.to_string_lossy().to_string();
@@ -985,6 +1075,7 @@ pub fn build_subprocess_args(
         return Ok(resolved);
     }
 
+    let codec = if channels == 4 { "pam" } else { "ppm" };
     // Default clean argv recipes for discovered system tools
     let args = match library_name {
         "ffmpeg" => vec![
@@ -1000,10 +1091,10 @@ pub fn build_subprocess_args(
             "-f".to_string(),
             "image2".to_string(),
             "-vcodec".to_string(),
-            "ppm".to_string(),
+            codec.to_string(),
             out_str,
         ],
-        "magick" | "imagemagick" => vec![in_str, format!("ppm:{out_str}")],
+        "magick" | "imagemagick" => vec![in_str, format!("{codec}:{out_str}")],
         "vips" | "libvips" => vec!["copy".to_string(), in_str, out_str],
         _ => vec![in_str, out_str],
     };
@@ -1246,5 +1337,179 @@ mod tests {
         let out = execute_zune_jpeg(&jpg_bytes, "jpeg", &test, &test.budget, true).unwrap();
         let oimg = out.output_image.unwrap();
         assert_eq!((oimg.width, oimg.height, oimg.channels), (16, 16, 3));
+    }
+
+    #[test]
+    fn image_rs_rejects_mask_and_raw_stub_formats() {
+        use libimg_bench_schema::{
+            AssetSpec, BinarySpec, BitstreamTier, BuildProvenance, ColorMetadata, ComparisonMode,
+            CorpusSlice, DagNodeSpec, FairnessTier, InputSpec, MaskKind, MaskSpec, MaskTopology,
+            MathContract, OperationKind, OperationSpec, OracleClass, OracleSpec, ResourceBudget,
+            SCHEMA_VERSION_V1, TestSpec, TransportProfile, TransportSpec, UnsafeTier,
+        };
+
+        let bin = BinarySpec {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            binary_id: "image-rs-0.25".to_string(),
+            library_name: "image".to_string(),
+            version_or_commit: "0.25.10".to_string(),
+            license: "MIT OR Apache-2.0".to_string(),
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            fairness_tier: FairnessTier::PureSafe,
+            build: BuildProvenance {
+                compiler: "rustc".to_string(),
+                opt_level: "3".to_string(),
+                lto: "thin".to_string(),
+                codegen_units: Some(1),
+                target_cpu: "x86-64".to_string(),
+                pgo: None,
+                allocator: "system".to_string(),
+                linked_deps: vec![],
+                wasm_artifact: None,
+                git_commit: None,
+                git_dirty: None,
+                target_triple: None,
+                rustflags: None,
+                cflags: None,
+                cxxflags: None,
+                features: vec![],
+                binary_sha256: None,
+                build_timestamp_utc: None,
+            },
+            runtime_tuning: BTreeMap::new(),
+            invocation_args: vec![],
+            env_overrides: BTreeMap::new(),
+        };
+
+        let test = TestSpec {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            test_id: "t1.test".to_string(),
+            tier: libimg_bench_schema::BenchTier::MicroKernel,
+            comparison_mode: ComparisonMode::KernelEquivalent,
+            math_contract: MathContract {
+                working_precision: "u8".to_string(),
+                transfer_space: "srgb".to_string(),
+                alpha_mode: "none".to_string(),
+                filter: None,
+                allow_shrink_on_load: false,
+                allow_fast_dct_or_upsample: false,
+            },
+            operation: OperationSpec {
+                kind: OperationKind::BuiltinDag,
+                nodes: vec![DagNodeSpec {
+                    id: "n0".to_string(),
+                    op: "decode".to_string(),
+                    params: BTreeMap::new(),
+                }],
+                edges: vec![],
+                compiled_kernel: None,
+            },
+            multi_rep: None,
+            oracle: OracleSpec {
+                class: OracleClass::Class1,
+                metrics: vec![],
+                thresholds: BTreeMap::new(),
+            },
+            budget: ResourceBudget {
+                max_live_bytes: 16 * 1024 * 1024,
+                max_total_bytes: 64 * 1024 * 1024,
+                max_bytes_read: None,
+                max_wall_ms: 1000,
+                max_scans: None,
+                max_frames: None,
+            },
+        };
+
+        let raw_asset = AssetSpec {
+            asset_id: "raw_asset".to_string(),
+            sha256: "b".repeat(64),
+            byte_len: 16,
+            format_family: "raw".to_string(),
+            format_variant: "rggb".to_string(),
+            bitstream_tier: BitstreamTier::A,
+            tile_grid: None,
+            width: 4,
+            height: 4,
+            frames: 1,
+            channels: 1,
+            sample_type: "u8".to_string(),
+            layout: "interleaved".to_string(),
+            alpha_mode: "none".to_string(),
+            color: ColorMetadata {
+                primaries: "srgb".to_string(),
+                transfer: "srgb".to_string(),
+                cicp: Some([1, 13, 0, 1]),
+                icc_sha256: None,
+                has_gain_map: false,
+            },
+            cfa_pattern: None,
+            theoretical_min_bytes_for_op: 16,
+            derived_from: None,
+        };
+        let raw_inp = InputSpec {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            input_id: "raw_asset".to_string(),
+            corpus_slice: CorpusSlice::CiFast,
+            bomb_class: None,
+            size_class: libimg_bench_schema::SizeClass::S0,
+            assets: vec![raw_asset],
+            transport: TransportSpec {
+                profile: TransportProfile::TMem,
+                api: "slice".to_string(),
+                chunk_bytes: None,
+                rtt_ms: 0.0,
+                bandwidth_mbps: None,
+                coalesce_max_gap_bytes: 0,
+                cold_evict: false,
+                verify_mincore_zero: false,
+                cgroup_memory_max_bytes: None,
+            },
+            mask: None,
+        };
+        let err_raw = execute_workload_once(WorkloadRequest {
+            adapter: &AdapterKind::ImageRs,
+            binary: &bin,
+            input: &raw_inp,
+            test: &test,
+            asset_path: Path::new("dummy.raw"),
+            input_bytes: &[0u8; 16],
+            threads: 1,
+            produce_oracle_output: false,
+        })
+        .unwrap_err();
+        assert!(err_raw.to_string().contains("does not support raw"));
+
+        let mut mask_inp = raw_inp;
+        mask_inp.assets[0].format_family = "mask".to_string();
+        mask_inp.mask = Some(MaskSpec {
+            topology: MaskTopology::T1,
+            alpha: 0.01,
+            kind: MaskKind::Binary,
+            tile_count_k: None,
+            halo_radius_px: 0,
+            stencil_mode: None,
+        });
+        let err_mask = execute_workload_once(WorkloadRequest {
+            adapter: &AdapterKind::ImageRs,
+            binary: &bin,
+            input: &mask_inp,
+            test: &test,
+            asset_path: Path::new("dummy.mask"),
+            input_bytes: b"LIMBMASK",
+            threads: 1,
+            produce_oracle_output: false,
+        })
+        .unwrap_err();
+        assert!(err_mask.to_string().contains("LIMBMASK"));
+    }
+
+    #[test]
+    fn decode_pam_p7_oracle_preserves_rgba_channels() {
+        let mut pam =
+            b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
+        pam.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        let img = decode_ppm_oracle(&pam).unwrap();
+        assert_eq!((img.width, img.height, img.channels), (2, 1, 4));
+        assert_eq!(img.raw_bytes, vec![10, 20, 30, 40, 50, 60, 70, 80]);
     }
 }

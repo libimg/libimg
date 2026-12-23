@@ -9,15 +9,14 @@ assets = [
   "syn_s0_checker_png",
   "syn_s1_uialpha_png",
   "syn_strip_2x65536_ppm",
-  "mask_t1_a001_u8",
-  "mask_t2_k128_a010_u8",
-  "mask_t4_checker_a050_bin",
+  "syn_s2_noise_png",
+  "syn_s2_gradient_jpg",
   "bomb_b1_png_deflate",
+  "bomb_b2_extreme_aspect_overflow",
   "bomb_b4_cyclic_ifd_chain",
   "bomb_b7_isobmff_grid_box_loop",
 ]
 transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
-mask = { alpha = [0.001, 0.01, 0.10, 0.50, 1.0], topology = ["T1", "T2", "T3", "T4", "T5"], seed = 20261223 }
 
 [test]
 test_id = "t1.ci_fast_synthetic_and_bomb_smoke"

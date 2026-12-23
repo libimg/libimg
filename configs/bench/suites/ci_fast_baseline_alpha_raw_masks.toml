@@ -5,7 +5,6 @@ suite_id = "ci_fast_baseline_alpha_raw_masks_v1"
 manifest = "configs/bench/corpus.lock.toml"
 corpus_slice = "ci_fast"
 assets = [
-  "syn_s1_uialpha_png",
   "syn_s1_raw_bayer",
   "mask_t1_a0001_bin",
   "mask_t1_a001_u8",
@@ -34,7 +33,7 @@ id = "n1"
 op = "sink_memory"
 
 [matrix]
-binaries = ["libimg-bench-ref", "image-rs-0.25"]
+binaries = ["libimg-bench-ref"]
 inner_threads_n = [1]
 backends = ["cpu"]
 require_matching_fairness_tier = false

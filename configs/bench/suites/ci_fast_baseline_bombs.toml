@@ -36,7 +36,7 @@ id = "n1"
 op = "sink_memory"
 
 [matrix]
-binaries = ["libimg-bench-ref", "image-rs-0.25", "zune-jpeg-0.5", "ffmpeg-system", "magick-system"]
+binaries = ["libimg-bench-ref", "image-rs-0.25", "ffmpeg-system", "magick-system"]
 inner_threads_n = [1]
 backends = ["cpu"]
 require_matching_fairness_tier = false

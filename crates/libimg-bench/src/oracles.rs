@@ -944,6 +944,15 @@ fn inspect_png_bomb(head: &[u8], budget: &ResourceBudget) -> Option<String> {
                 && data_start + nul + 2 <= data_end
             {
                 let zslice = &head[data_start + nul + 2..data_end];
+                let icc_cap = budget.max_live_bytes.min(16 * 1024 * 1024);
+                if ctype == b"iCCP"
+                    && let Some(claimed) = iccp_declared_size(zslice, 64 * 1024)
+                    && claimed > icc_cap
+                {
+                    return Some(format!(
+                        "PNG iCCP claimed profile size {claimed} B exceeds {icc_cap} B cap"
+                    ));
+                }
                 if zlib_exceeds_limit(zslice, 64 * 1024) {
                     return Some("PNG metadata chunk decompression exceeds 64 KiB cap".to_string());
                 }
@@ -968,6 +977,13 @@ fn inspect_png_bomb(head: &[u8], budget: &ResourceBudget) -> Option<String> {
         return Some("PNG IDAT zlib inflation bomb exceeds budget".to_string());
     }
     None
+}
+
+fn iccp_declared_size(compressed: &[u8], limit: u64) -> Option<u64> {
+    let mut dec = ZlibDecoder::new(compressed).take(limit.saturating_add(1));
+    let mut hdr = [0u8; 4];
+    dec.read_exact(&mut hdr).ok()?;
+    Some(u64::from(u32::from_be_bytes(hdr)))
 }
 
 fn zlib_exceeds_limit(compressed: &[u8], limit: u64) -> bool {
@@ -1085,20 +1101,22 @@ fn inspect_isobmff_bomb(head: &[u8], full_len: usize, budget: &ResourceBudget) -
         if boxes > 512 {
             return Some("ISOBMFF box count exceeded cap".to_string());
         }
-        let size =
+        let raw_size =
             u32::from_be_bytes([head[pos], head[pos + 1], head[pos + 2], head[pos + 3]]) as usize;
         let btype = &head[pos + 4..pos + 8];
-        if size == 0 {
-            break;
+        if raw_size != 0 && raw_size < 8 {
+            return Some(format!("invalid ISOBMFF box size {raw_size} < 8"));
         }
-        if size < 8 {
-            return Some(format!("invalid ISOBMFF box size {size} < 8"));
-        }
+        let size = if raw_size == 0 {
+            head.len().saturating_sub(pos)
+        } else {
+            raw_size
+        };
         if pos.saturating_add(size) > full_len.max(head.len()) && btype != b"mdat" {
             return Some(format!("ISOBMFF box {:?} overflows file length", btype));
         }
         if btype == b"meta" && pos + 12 < head.len() {
-            // Scan inside meta for cyclic/recursive grid or zero-size child box
+            // Scan inside meta for cyclic/recursive grid, out-of-bounds iloc, or zero-size child box
             let mut inner = pos + 12;
             let limit = pos.saturating_add(size).min(head.len());
             let mut inner_count = 0usize;
@@ -1113,10 +1131,17 @@ fn inspect_isobmff_bomb(head: &[u8], full_len: usize, budget: &ResourceBudget) -
                     head[inner + 2],
                     head[inner + 3],
                 ]) as usize;
+                let itype = &head[inner + 4..inner + 8];
                 if isz < 8 || inner.saturating_add(isz) > limit {
                     return Some("ISOBMFF meta sub-box loop or bounds violation".to_string());
                 }
-                if &head[inner + 4..inner + 8] == b"grid" && inner + 16 <= limit {
+                if itype == b"iloc"
+                    && let Some(msg) =
+                        inspect_isobmff_iloc(&head[inner..inner + isz], full_len, budget)
+                {
+                    return Some(msg);
+                }
+                if itype == b"grid" && inner + 16 <= limit {
                     let rows_m1 = u64::from(head[inner + 10]) + 1;
                     let cols_m1 = u64::from(head[inner + 11]) + 1;
                     let out_w = u64::from(u16::from_be_bytes([head[inner + 12], head[inner + 13]]));
@@ -1133,10 +1158,91 @@ fn inspect_isobmff_bomb(head: &[u8], full_len: usize, budget: &ResourceBudget) -
                 inner += isz;
             }
         }
-        if pos.saturating_add(size) > head.len() {
+        if raw_size == 0 || pos.saturating_add(size) > head.len() {
             break;
         }
         pos += size;
+    }
+    None
+}
+
+fn inspect_isobmff_iloc(
+    iloc_box: &[u8],
+    full_len: usize,
+    budget: &ResourceBudget,
+) -> Option<String> {
+    if iloc_box.len() < 16 {
+        return Some("truncated ISOBMFF iloc box".to_string());
+    }
+    let version = iloc_box[8];
+    let offset_size = (iloc_box[12] >> 4) as usize;
+    let length_size = (iloc_box[12] & 0x0f) as usize;
+    let base_offset_size = (iloc_box[13] >> 4) as usize;
+    let index_size = if version >= 1 {
+        (iloc_box[13] & 0x0f) as usize
+    } else {
+        0
+    };
+    let read_be_uint = |slice: &[u8], nbytes: usize| -> Option<u64> {
+        if nbytes == 0 {
+            return Some(0);
+        }
+        if nbytes > 8 || slice.len() < nbytes {
+            return None;
+        }
+        let mut buf = [0u8; 8];
+        buf[8 - nbytes..].copy_from_slice(&slice[..nbytes]);
+        Some(u64::from_be_bytes(buf))
+    };
+    let (item_count, mut pos) = if version < 2 {
+        (
+            u32::from(u16::from_be_bytes([iloc_box[14], iloc_box[15]])),
+            16usize,
+        )
+    } else if iloc_box.len() >= 18 {
+        (
+            u32::from_be_bytes([iloc_box[14], iloc_box[15], iloc_box[16], iloc_box[17]]),
+            18usize,
+        )
+    } else {
+        return Some("truncated ISOBMFF iloc v2 item_count".to_string());
+    };
+    let cap_items = item_count.min(64);
+    for _ in 0..cap_items {
+        let id_bytes = if version < 2 { 2 } else { 4 };
+        let header_bytes = id_bytes + if version >= 1 { 2 } else { 0 } + 2 + base_offset_size + 2;
+        if pos + header_bytes > iloc_box.len() {
+            return Some("truncated ISOBMFF iloc item entry".to_string());
+        }
+        pos += id_bytes;
+        if version >= 1 {
+            pos += 2; // construction_method
+        }
+        pos += 2; // data_reference_index
+        let base_off = read_be_uint(&iloc_box[pos..], base_offset_size).unwrap_or(u64::MAX);
+        pos += base_offset_size;
+        let extent_count = u16::from_be_bytes([iloc_box[pos], iloc_box[pos + 1]]);
+        pos += 2;
+        for _ in 0..extent_count.min(64) {
+            if pos.saturating_add(index_size) > iloc_box.len() {
+                return Some("truncated ISOBMFF iloc extent index".to_string());
+            }
+            pos += index_size;
+            let Some(off) = read_be_uint(&iloc_box[pos..], offset_size) else {
+                return Some("truncated ISOBMFF iloc extent offset".to_string());
+            };
+            pos += offset_size;
+            let Some(len) = read_be_uint(&iloc_box[pos..], length_size) else {
+                return Some("truncated ISOBMFF iloc extent length".to_string());
+            };
+            pos += length_size;
+            let end = base_off.saturating_add(off).saturating_add(len);
+            if end > (full_len as u64) || len > budget.max_live_bytes {
+                return Some(format!(
+                    "ISOBMFF iloc extent ({base_off}+{off}+{len}) exceeds file/budget bounds"
+                ));
+            }
+        }
     }
     None
 }
@@ -1427,5 +1533,69 @@ mod tests {
         let neg_tiny = OracleImage::from_f32(1, 1, 1, &[-f32::from_bits(1)]).unwrap();
         let pos_tiny = OracleImage::from_f32(1, 1, 1, &[f32::from_bits(1)]).unwrap();
         assert_eq!(max_f32_ulp_diff(&neg_tiny, &pos_tiny), Some(2));
+    }
+
+    #[test]
+    fn check_adversarial_budget_rejects_b5_iccp_and_b7_isobmff_eof_meta() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let budget = ResourceBudget {
+            max_live_bytes: 134_217_728,
+            max_total_bytes: 536_870_912,
+            max_bytes_read: None,
+            max_wall_ms: 1000,
+            max_scans: None,
+            max_frames: None,
+        };
+
+        // B5: small zlib iCCP payload claiming 100 MiB ICC profile
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&16u32.to_be_bytes());
+        ihdr.extend_from_slice(&16u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut iccp = b"bomb_icc\x00\x00".to_vec();
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let mut fake_hdr = vec![0u8; 2048];
+        fake_hdr[0..4].copy_from_slice(&104_857_600u32.to_be_bytes());
+        enc.write_all(&fake_hdr).unwrap();
+        iccp.extend_from_slice(&enc.finish().unwrap());
+        png.extend_from_slice(&(iccp.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"iCCP");
+        png.extend_from_slice(&iccp);
+        png.extend_from_slice(&0u32.to_be_bytes());
+
+        let b5_res = check_adversarial_budget(&png, "png", &budget);
+        assert!(b5_res.rejected, "B5 iCCP bomb must be rejected: {b5_res:?}");
+        assert!(b5_res.abort_peak_bytes < 65_536);
+
+        // B7: ISOBMFF meta box with size=0 (extends to EOF) containing overflowing iloc
+        let mut iso = Vec::new();
+        iso.extend_from_slice(&20u32.to_be_bytes());
+        iso.extend_from_slice(b"ftypavif\0\0\0\0avif");
+        iso.extend_from_slice(&0u32.to_be_bytes());
+        iso.extend_from_slice(b"meta\0\0\0\0");
+        iso.extend_from_slice(&36u32.to_be_bytes());
+        iso.extend_from_slice(b"iloc\x01\x00\x00\x00\x88\x00\x00\x01");
+        iso.extend_from_slice(&1u16.to_be_bytes());
+        iso.extend_from_slice(&0u16.to_be_bytes());
+        iso.extend_from_slice(&0xffff_ffff_ffff_fff0u64.to_be_bytes());
+        iso.extend_from_slice(&0x00ff_ffffu32.to_be_bytes());
+        iso.extend_from_slice(&[0x00, 0x00, 255, 255]);
+
+        let b7_res = check_adversarial_budget(&iso, "avif", &budget);
+        assert!(
+            b7_res.rejected,
+            "B7 ISOBMFF bomb must be rejected: {b7_res:?}"
+        );
+        assert!(b7_res.abort_peak_bytes < 65_536);
     }
 }

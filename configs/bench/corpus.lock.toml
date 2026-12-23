@@ -85,6 +85,27 @@ kind = "generate"
 generator = { type = "synthetic_png", pattern = "noise", seed = 20261223 }
 
 [[assets]]
+asset_id = "syn_s2_gradient_jpg"
+slice = "ci_fast"
+rel_path = "synthetic/s2_gradient_1920x1080.jpg"
+sha256 = "d3a824d959a3d56af85c8c177e24a25eb591d9e1f1fa94cb3a69d6061422e12e"
+byte_len = 212415
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "jpeg"
+format_variant = "baseline_422"
+bitstream_tier = "B"
+width = 1920
+height = 1080
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_jpeg", pattern = "gradient", seed = 20261223, quality = 90 }
+
+[[assets]]
 asset_id = "syn_s3_gradient_png"
 slice = "full"
 rel_path = "synthetic/s3_gradient_9504x6336.png"

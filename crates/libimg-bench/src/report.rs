@@ -259,6 +259,7 @@ pub struct SafetyRow {
     pub corpus_slice: String,
     pub bomb_class: Option<String>,
     pub sanitizer_mode: String,
+    pub fidelity_passed: bool,
     pub budget_honored: bool,
     pub leaked_bytes: u64,
     pub crash_or_ub: bool,
@@ -983,7 +984,7 @@ fn query_safety(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<SafetyRow>
         "SELECT
             r.run_id, r.trial_id, b.binary_id, b.library_name, b.unsafe_tier,
             m.machine_id, i.corpus_slice, i.bomb_class, r.sanitizer_mode,
-            r.budget_honored, r.leaked_bytes, r.crash_or_ub,
+            r.fidelity_passed, r.budget_honored, r.leaked_bytes, r.crash_or_ub,
             r.abort_latency_ns, r.abort_peak_bytes, r.valid_for_ranking,
             r.raw_json, t.tier, t.comparison_mode
          FROM results r
@@ -1002,7 +1003,7 @@ fn query_safety(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<SafetyRow>
 
     let rows = stmt
         .query_map([], |r| {
-            let raw_json: String = r.get(15)?;
+            let raw_json: String = r.get(16)?;
             let invalid_reason = serde_json::from_str::<ResultsSpec>(&raw_json)
                 .ok()
                 .and_then(|res| res.invalid_reason);
@@ -1016,20 +1017,21 @@ fn query_safety(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<SafetyRow>
                 corpus_slice: r.get(6)?,
                 bomb_class: r.get(7)?,
                 sanitizer_mode: r.get(8)?,
-                budget_honored: r.get::<_, i64>(9)? != 0,
-                leaked_bytes: u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0),
-                crash_or_ub: r.get::<_, i64>(11)? != 0,
+                fidelity_passed: r.get::<_, i64>(9)? != 0,
+                budget_honored: r.get::<_, i64>(10)? != 0,
+                leaked_bytes: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+                crash_or_ub: r.get::<_, i64>(12)? != 0,
                 abort_latency_ns: r
-                    .get::<_, Option<i64>>(12)?
-                    .and_then(|v| u64::try_from(v).ok()),
-                abort_peak_bytes: r
                     .get::<_, Option<i64>>(13)?
                     .and_then(|v| u64::try_from(v).ok()),
-                valid_for_ranking: r.get::<_, i64>(14)? != 0,
+                abort_peak_bytes: r
+                    .get::<_, Option<i64>>(14)?
+                    .and_then(|v| u64::try_from(v).ok()),
+                valid_for_ranking: r.get::<_, i64>(15)? != 0,
                 invalid_reason,
             };
-            let tier: String = r.get(16)?;
-            let mode: String = r.get(17)?;
+            let tier: String = r.get(17)?;
+            let mode: String = r.get(18)?;
             Ok((row, tier, mode))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1048,7 +1050,8 @@ fn matches_filters(opts: &ReportOptions, tier: &str, mode: &str, host: &str) -> 
 }
 
 fn is_libimg_library(library_name: &str) -> bool {
-    library_name == "libimg" || library_name.starts_with("libimg-")
+    library_name != "libimg-bench-ref"
+        && (library_name == "libimg" || library_name.starts_with("libimg-"))
 }
 
 fn evaluate_hypotheses(
@@ -1568,20 +1571,22 @@ fn evaluate_hypotheses(
             let violations: Vec<_> = libimg_safety
                 .iter()
                 .filter(|s| {
+                    let is_adversarial = s.corpus_slice == "adversarial" || s.bomb_class.is_some();
+                    let unrejected = is_adversarial && !s.fidelity_passed;
                     let basic_fail = !s.budget_honored || s.crash_or_ub || s.leaked_bytes > 0;
                     let is_b1_b10 = s.bomb_class.as_deref().is_some_and(|b| b.starts_with('b'));
                     let header_slow =
                         is_b1_b10 && s.abort_latency_ns.is_some_and(|ns| ns >= 100_000);
                     let header_big =
                         is_b1_b10 && s.abort_peak_bytes.is_some_and(|bytes| bytes >= 65_536);
-                    basic_fail || header_slow || header_big
+                    unrejected || basic_fail || header_slow || header_big
                 })
                 .collect();
             if !violations.is_empty() {
                 (
                     GateVerdict::Fail,
                     format!(
-                        "{}/{} libimg adversarial safety trials failed budget, crash/UB, leak, or <100us/<64KiB header-abort bounds",
+                        "{}/{} libimg adversarial safety trials failed rejection, budget, crash/UB, leak, or <100us/<64KiB header-abort bounds",
                         violations.len(),
                         libimg_safety.len()
                     ),
@@ -1901,11 +1906,11 @@ fn render_markdown(out: &ReportOutput, views: &[ReportView]) -> String {
         } else {
             let _ = writeln!(
                 s,
-                "| Run | Trial | Binary | Bomb Class | Sanitizer | Budget | Leaked (B) | Crash/UB | Abort (us) | Abort Peak (KiB) |"
+                "| Run | Trial | Binary | Bomb Class | Sanitizer | Rejected | Budget | Leaked (B) | Crash/UB | Abort (us) | Abort Peak (KiB) |"
             );
             let _ = writeln!(
                 s,
-                "| :--- | :--- | :--- | :--- | :--- | :---: | ---: | :---: | ---: | ---: |"
+                "| :--- | :--- | :--- | :--- | :--- | :---: | :---: | ---: | :---: | ---: | ---: |"
             );
             for r in &out.safety {
                 let abort_us = r
@@ -1918,12 +1923,13 @@ fn render_markdown(out: &ReportOutput, views: &[ReportView]) -> String {
                     .unwrap_or_else(|| "-".to_string());
                 let _ = writeln!(
                     s,
-                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                     r.run_id,
                     r.trial_id,
                     r.binary_id,
                     r.bomb_class.as_deref().unwrap_or("-"),
                     r.sanitizer_mode,
+                    r.fidelity_passed,
                     r.budget_honored,
                     r.leaked_bytes,
                     r.crash_or_ub,
@@ -2098,17 +2104,18 @@ fn render_csv(out: &ReportOutput, opts: &ReportOptions) -> String {
         ReportView::Safety => {
             let _ = writeln!(
                 s,
-                "run_id,trial_id,binary_id,bomb_class,sanitizer_mode,budget_honored,leaked_bytes,crash_or_ub,abort_latency_ns,abort_peak_bytes,valid_for_ranking"
+                "run_id,trial_id,binary_id,bomb_class,sanitizer_mode,fidelity_passed,budget_honored,leaked_bytes,crash_or_ub,abort_latency_ns,abort_peak_bytes,valid_for_ranking"
             );
             for r in &out.safety {
                 let _ = writeln!(
                     s,
-                    "{},{},{},{},{},{},{},{},{},{},{}",
+                    "{},{},{},{},{},{},{},{},{},{},{},{}",
                     csv_esc(&r.run_id),
                     csv_esc(&r.trial_id),
                     csv_esc(&r.binary_id),
                     csv_esc(r.bomb_class.as_deref().unwrap_or("")),
                     csv_esc(&r.sanitizer_mode),
+                    r.fidelity_passed,
                     r.budget_honored,
                     r.leaked_bytes,
                     r.crash_or_ub,
