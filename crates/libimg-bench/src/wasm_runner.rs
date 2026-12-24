@@ -344,11 +344,7 @@ pub fn ensure_libimg_wasm_bundle(
         .env("CARGO_TARGET_DIR", &target_dir);
 
     let existing_flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let cleaned_tokens: Vec<&str> = existing_flags
-        .split_whitespace()
-        .filter(|tok| !tok.contains("simd128"))
-        .collect();
-    let mut cleaned = cleaned_tokens.join(" ");
+    let mut cleaned = existing_flags.trim().to_string();
     if !cleaned.is_empty() {
         cleaned.push(' ');
     }
@@ -829,7 +825,7 @@ try {{
   }}
   const dtNs = Math.max(1, Math.round((performance.now() - t0) * 1e6));
   const memDelta = Math.max(0, wasmMod.memory.buffer.byteLength - memBefore);
-  engine.free();
+  if (!trapped) engine.free();
   payload = {{
     ok: true,
     rejected,
@@ -839,7 +835,12 @@ try {{
     wasm_memory_bytes: memDelta,
   }};
 }} catch (e) {{
-  payload = {{ ok: false, rejected: false, trapped: false, error: String(e) }};
+  payload = {{
+    ok: false,
+    rejected: false,
+    trapped: e instanceof WebAssembly.RuntimeError,
+    error: String(e),
+  }};
 }}
 await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
 </script></body></html>"#
