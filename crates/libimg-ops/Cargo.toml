@@ -11,5 +11,8 @@ description = "Modular, zero-unsafe pointwise, color, spatial, and compositing i
 libimg-core.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+libimg-testkit.workspace = true
+
 [lints]
 workspace = true

@@ -239,8 +239,12 @@ impl DecodedImage {
 
         let mut data = Vec::with_capacity(target_spec.buffer_bytes()?);
         let q8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
-        let scale16 =
-            f32::from((1u32 << target_spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+        let scale16 = if target_spec.format.sample_type == SampleType::U16 {
+            let bits = target_spec.format.bit_depth.bits().min(16);
+            ((1u32 << bits) - 1) as f32
+        } else {
+            0.0
+        };
         let q16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * scale16).round() as u16 };
 
         match (target_spec.format.sample_type, target_spec.format.layout) {

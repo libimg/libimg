@@ -721,7 +721,11 @@ fn rgba_f32_to_tile_data(
     bit_depth: u8,
 ) -> ImgResult<TileData> {
     let q8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
-    let scale16 = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
+    let scale16 = if sample_type == SampleType::U16 {
+        ((1u32 << bit_depth.min(16)) - 1) as f32
+    } else {
+        0.0
+    };
     let q16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * scale16).round() as u16 };
     match (sample_type, layout) {
         (SampleType::U8, ChannelLayout::Gray) => Ok(TileData::from_u8(

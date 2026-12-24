@@ -852,6 +852,7 @@ dependencies = [
  "libimg-ir",
  "libimg-ops",
  "libimg-store",
+ "libimg-testkit",
  "tempfile",
 ]
 
@@ -958,6 +959,7 @@ name = "libimg-ops"
 version = "0.1.0"
 dependencies = [
  "libimg-core",
+ "libimg-testkit",
  "serde",
 ]
 
@@ -968,6 +970,18 @@ dependencies = [
  "half",
  "libimg-core",
  "serde",
+]
+
+[[package]]
+name = "libimg-testkit"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libimg-core",
+ "libimg-io",
+ "thiserror",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

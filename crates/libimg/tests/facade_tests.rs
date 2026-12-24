@@ -377,3 +377,324 @@ fn facade_exposes_libimg_ops_and_registry() {
     assert_eq!((w, h), (1, 2));
     assert_eq!(cropped.len(), 2);
 }
+
+fn make_rgba_f32_image(width: u32, height: u32, pixels: &[[f32; 4]]) -> DecodedImage {
+    let fmt = PixelFormat::new(ChannelLayout::Rgba, SampleType::F32, BitDepth::B32, false).unwrap();
+    let mut spec = ImageSpec::new(width, height, fmt).unwrap();
+    spec.color = ColorInfo::srgb();
+    DecodedImage::from_rgba_f32(spec, DecodeCapabilities::default(), pixels).unwrap()
+}
+
+fn build_rich_test_chain() -> OpChain {
+    OpChain::new()
+        // Consecutive affine ops collapse into a single Affine4x4 stage:
+        .push(Op::Exposure { ev: 0.35 })
+        .push(Op::WhiteBalance {
+            scales: [1.05, 1.0, 0.92],
+        })
+        .push(Op::ColorMatrix3x3 {
+            matrix: [[0.9, 0.08, 0.02], [0.04, 0.92, 0.04], [0.02, 0.06, 0.92]],
+        })
+        .push(Op::Add {
+            value: [0.03, 0.01, -0.02, 0.0],
+        })
+        .push(Op::Swizzle {
+            order: [0, 1, 2, 3],
+        })
+        // Consecutive Clamps collapse:
+        .push(Op::Clamp {
+            min: [0.0; 4],
+            max: [1.5; 4],
+        })
+        .push(Op::Clamp {
+            min: [0.01; 4],
+            max: [0.99; 4],
+        })
+        // Consecutive Gammas collapse:
+        .push(Op::Gamma { gamma: [1.1; 4] })
+        .push(Op::Gamma {
+            gamma: [1.0 / 1.1; 4],
+        })
+        // Non-linear + LUT + tone ops:
+        .push(Op::SrgbToLinear)
+        .push(Op::Levels {
+            in_min: [0.0; 4],
+            in_max: [1.0; 4],
+            gamma: [1.05; 4],
+            out_min: [0.02; 4],
+            out_max: [0.98; 4],
+        })
+        .push(Op::Lut1D {
+            table: vec![0.02, 0.35, 0.72, 0.96],
+        })
+        .push(Op::LinearToSrgb)
+        .push(Op::MaskLerp {
+            target: [0.5, 0.4, 0.6, 1.0],
+            amount: 0.15,
+        })
+        .push(Op::Dither {
+            levels: 256,
+            seed: 0xC0FF_EE42,
+        })
+}
+
+#[test]
+fn facade_fused_vs_unfused_opchain_equivalence() {
+    let chain = build_rich_test_chain();
+    let compiled = chain.compile().unwrap();
+    assert!(
+        compiled.stage_count() < chain.len(),
+        "expected algebraic fusion to collapse stages: compiled {} vs raw {}",
+        compiled.stage_count(),
+        chain.len()
+    );
+
+    let ctx = ImgContext::default_context().unwrap();
+
+    for (w, h) in libimg_testkit::generators::ODD_DIMS {
+        let src =
+            libimg_testkit::generators::random_rgba_f32(w, h, u64::from(w) * 733 + u64::from(h));
+
+        // Reference unfused evaluation pixel-by-pixel.
+        let mut unfused = Vec::with_capacity(src.len());
+        for y in 0..h {
+            for x in 0..w {
+                let px = src[(y as usize) * (w as usize) + (x as usize)];
+                unfused.push(chain.eval_unfused_pixel(x, y, px).unwrap());
+            }
+        }
+
+        // Direct compiled span execution.
+        let mut fused_span = src.clone();
+        for y in 0..h {
+            let off = (y as usize) * (w as usize);
+            compiled.eval_span_inplace(y, 0, &mut fused_span[off..off + (w as usize)]);
+        }
+        libimg_testkit::oracles::assert_rgba_f32_close(
+            &fused_span,
+            &unfused,
+            1e-5,
+            1e-6,
+            &format!("fused_span_vs_unfused_{w}x{h}"),
+        );
+
+        // Facade execute_masked_pipeline with Full F32 image & Full mask.
+        let img = make_rgba_f32_image(w, h, &src);
+        let full_mask =
+            libimg::ir::Mask::new_full((w, h), AlphaPrecision::U8, ctx.budget()).unwrap();
+        let (pipelined, stats) = ctx
+            .execute_masked_pipeline(&img, &full_mask, &chain)
+            .unwrap();
+        assert_eq!(stats.tiles_empty_skipped, 0);
+        let out_f32 = pipelined.to_rgba_f32().unwrap();
+        libimg_testkit::oracles::assert_rgba_f32_close(
+            &out_f32,
+            &unfused,
+            1e-5,
+            1e-6,
+            &format!("facade_full_vs_unfused_{w}x{h}"),
+        );
+
+        #[cfg(feature = "parallel")]
+        {
+            let par_exec = libimg::RayonExecutor::new(4).unwrap();
+            let (par_out, par_stats) = ctx
+                .execute_masked_pipeline_with(&img, &full_mask, &chain, &par_exec)
+                .unwrap();
+            assert_eq!(par_stats, stats);
+            libimg_testkit::oracles::assert_rgba_f32_exact(
+                &par_out.to_rgba_f32().unwrap(),
+                &out_f32,
+                &format!("parallel_vs_sequential_{w}x{h}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn facade_sparse_vs_dense_mask_semantic_equivalence() {
+    let (w, h) = (129u32, 127u32); // 3x2 grid of 64x64 tiles with non-tile-aligned edges
+    let ctx = ImgContext::default_context().unwrap();
+    let src = libimg_testkit::generators::random_rgba_f32(w, h, 0x5EA5_CA1E);
+    let img = make_rgba_f32_image(w, h, &src);
+    let chain = build_rich_test_chain();
+
+    let mut mb = libimg::ir::MaskBuilder::new((w, h), AlphaPrecision::U8, ctx.budget()).unwrap();
+    // Tile (0,0): Full
+    mb.set_full(0, 0);
+
+    // Tile (1,0): PartialBinary mixing coherent runs (rows 0..32) + dithered high-transition rows (32..64).
+    let mut bin_tile = libimg::ir::BinaryTile::EMPTY;
+    for y in 0..32u32 {
+        for x in 8..48u32 {
+            bin_tile.set(x, y, true);
+        }
+    }
+    for y in 32..64u32 {
+        for x in (0..64u32).step_by(2) {
+            bin_tile.set(x ^ (y & 1), y, true);
+        }
+    }
+    mb.set_binary(1, 0, bin_tile).unwrap();
+
+    // Tile (2,0): Empty (default)
+
+    // Tile (0,1): PartialAlpha mixing zero rows (0..16), full rows (16..32), and fringe alpha rows (32..63).
+    let mut alpha_tile = [0u8; libimg::ir::MASK_TILE_PIXELS];
+    for y in 16..32usize {
+        for x in 0..64usize {
+            alpha_tile[y * 64 + x] = 255;
+        }
+    }
+    for y in 32..64usize {
+        for x in 0..64usize {
+            alpha_tile[y * 64 + x] = ((x * 4 + y) & 0xFF) as u8;
+        }
+    }
+    mb.set_alpha_u8(0, 1, alpha_tile).unwrap();
+
+    // Tile (1,1): Empty (default)
+
+    // Tile (2,1): PartialAlpha on 1x63 edge corner tile.
+    let mut corner_tile = [0u8; libimg::ir::MASK_TILE_PIXELS];
+    for y in 0..63usize {
+        corner_tile[y * 64] = ((y * 7) % 255) as u8;
+    }
+    mb.set_alpha_u8(2, 1, corner_tile).unwrap();
+
+    let mask = mb.build(ctx.budget()).unwrap();
+    let counts = mask.tile_counts();
+    assert_eq!(counts.full, 1);
+    assert_eq!(counts.partial_binary, 1);
+    assert_eq!(counts.partial_alpha, 2);
+    assert_eq!(counts.empty, 2);
+
+    // Dense pixel-by-pixel reference using Mask::pixel_alpha_f32 + OpChain::eval_unfused_pixel.
+    let mut dense_expected = Vec::with_capacity(src.len());
+    for y in 0..h {
+        for x in 0..w {
+            let orig = src[(y as usize) * (w as usize) + (x as usize)];
+            let a = mask.pixel_alpha_f32(x, y);
+            if a <= 0.0 {
+                dense_expected.push(orig);
+            } else {
+                let evaluated = chain.eval_unfused_pixel(x, y, orig).unwrap();
+                if a >= 1.0 {
+                    dense_expected.push(evaluated);
+                } else {
+                    dense_expected.push([
+                        a.mul_add(evaluated[0] - orig[0], orig[0]),
+                        a.mul_add(evaluated[1] - orig[1], orig[1]),
+                        a.mul_add(evaluated[2] - orig[2], orig[2]),
+                        a.mul_add(evaluated[3] - orig[3], orig[3]),
+                    ]);
+                }
+            }
+        }
+    }
+
+    // Sparse execution via facade execute_masked_pipeline.
+    let (sparse_img, stats) = ctx.execute_masked_pipeline(&img, &mask, &chain).unwrap();
+    assert_eq!(stats.tiles_empty_skipped, 2);
+    assert_eq!(stats.tiles_full, 1);
+    assert_eq!(stats.tiles_partial_binary, 1);
+    assert_eq!(stats.tiles_partial_alpha, 2);
+    assert!(stats.partial_binary_coherent_rows > 0);
+    assert!(stats.partial_binary_branchless_rows > 0);
+    assert!(stats.partial_alpha_zero_rows > 0);
+    assert!(stats.partial_alpha_full_rows > 0);
+    assert!(stats.partial_alpha_fringe_rows > 0);
+
+    let sparse_f32 = sparse_img.to_rgba_f32().unwrap();
+    libimg_testkit::oracles::assert_rgba_f32_close(
+        &sparse_f32,
+        &dense_expected,
+        1e-5,
+        1e-6,
+        "sparse_vs_dense_masked_pipeline",
+    );
+
+    // Sparse execution via ImageStore execute_store_masked_pipeline.
+    let store = ctx.store_from_decoded(&img).unwrap();
+    let store_stats = ctx
+        .execute_store_masked_pipeline(&store, &mask, &chain)
+        .unwrap();
+    assert_eq!(store_stats.tiles_empty_skipped, 2);
+    assert_eq!(store_stats.tiles_full, 1);
+    assert_eq!(store_stats.tiles_partial_binary, 1);
+    assert_eq!(store_stats.tiles_partial_alpha, 2);
+    let from_store = ctx
+        .decoded_from_store(&store, RepKind::Interleaved)
+        .unwrap()
+        .to_rgba_f32()
+        .unwrap();
+    libimg_testkit::oracles::assert_rgba_f32_close(
+        &from_store,
+        &dense_expected,
+        1e-5,
+        1e-6,
+        "store_sparse_vs_dense_masked_pipeline",
+    );
+}
+
+#[test]
+fn facade_fuzz_container_bombs_and_truncation_under_budget() {
+    let strict_ctx = ImgContext::new(ResourceBudget::strict()).unwrap();
+    let tiny_ctx = ImgContext::new(ResourceBudget {
+        max_width: 128,
+        max_height: 128,
+        max_pixels: 4096,
+        ..ResourceBudget::strict()
+    })
+    .unwrap();
+
+    // Header bombs across PNG, JPEG, PNM, QOI, TIFF cycle must abort cleanly at preflight.
+    let png_bomb = libimg_testkit::fuzz::build_png_header_bomb(50_000, 50_000, 8, 6, &[]);
+    libimg_testkit::fuzz::assert_budget_exceeded(
+        &strict_ctx.decode_bytes(&png_bomb).unwrap_err(),
+        BudgetKind::Width,
+    );
+
+    let jpg_bomb = libimg_testkit::fuzz::build_jpeg_sof0_bomb(1024, 1024, 3);
+    libimg_testkit::fuzz::assert_budget_exceeded(
+        &tiny_ctx.decode_bytes(&jpg_bomb).unwrap_err(),
+        BudgetKind::Width,
+    );
+
+    let pnm_bomb = libimg_testkit::fuzz::build_pnm_header_bomb("P6", 512, 512, 255);
+    libimg_testkit::fuzz::assert_budget_exceeded(
+        &tiny_ctx.decode_bytes(&pnm_bomb).unwrap_err(),
+        BudgetKind::Width,
+    );
+
+    let qoi_bomb = libimg_testkit::fuzz::build_qoi_header_bomb(256, 256, 4);
+    libimg_testkit::fuzz::assert_budget_exceeded(
+        &tiny_ctx.decode_bytes(&qoi_bomb).unwrap_err(),
+        BudgetKind::Width,
+    );
+
+    let tiff_cycle = libimg_testkit::fuzz::build_tiff_ifd_cycle(false);
+    libimg_testkit::fuzz::assert_rejected_safely(
+        strict_ctx.decode_bytes(&tiff_cycle),
+        "tiff_ifd_cycle",
+    );
+
+    // Truncated and bit-flipped valid PNG/QOI payloads never panic.
+    let valid = make_rgba_image(16, 16);
+    for fmt in [CodecFormat::Png, CodecFormat::Qoi, CodecFormat::Pnm] {
+        let bytes = strict_ctx.encode_bytes(&valid, fmt).unwrap();
+        libimg_testkit::fuzz::assert_slice_source_within_budget(&bytes, strict_ctx.budget())
+            .unwrap();
+        for keep in [1usize, 4, 8, bytes.len() / 2, bytes.len().saturating_sub(1)] {
+            let trunc = libimg_testkit::fuzz::truncate_bytes(&bytes, keep);
+            libimg_testkit::fuzz::assert_rejected_safely(
+                strict_ctx.decode_bytes(&trunc),
+                &format!("{fmt:?}_trunc_{keep}"),
+            );
+        }
+        for seed in 1..=3u64 {
+            let mutated = libimg_testkit::fuzz::flip_bits(&bytes, seed, 4);
+            let _ = strict_ctx.decode_bytes(&mutated);
+        }
+    }
+}

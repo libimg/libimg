@@ -11,6 +11,7 @@ members = [
     "crates/libimg-hal",
     "crates/libimg-bench-schema",
     "crates/libimg-bench",
+    "crates/libimg-testkit",
 ]
 
 [workspace.package]
@@ -39,6 +40,7 @@ libimg-hal = { path = "crates/libimg-hal" }
 libimg-io = { path = "crates/libimg-io" }
 libimg-ops = { path = "crates/libimg-ops" }
 libimg-store = { path = "crates/libimg-store" }
+libimg-testkit = { path = "crates/libimg-testkit" }
 libimg-ir = { path = "crates/libimg-ir" }
 png = "0.18"
 rayon = "1.12"
