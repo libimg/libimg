@@ -28,13 +28,30 @@ jobs:
 
       - name: Export static benchmark dashboard bundle
         run: |
-          cargo run --release --locked -p libimg-bench -- dashboard --db data/benchmarks.sqlite --out _site
+          rm -rf _site
+          cargo run --release --locked -p libimg-bench -- dashboard --db data/benchmarks.sqlite --out _site/bench
+          cat <<'EOF' > _site/index.html
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <title>libimg Benchmark Telemetry</title>
+            <link rel="canonical" href="./bench/" />
+            <meta http-equiv="refresh" content="0; url=./bench/" />
+            <script>window.location.replace("./bench/" + (window.location.hash || ""));</script>
+          </head>
+          <body>
+            <p>Redirecting to <a href="./bench/">./bench/</a>…</p>
+          </body>
+          </html>
+          EOF
           touch _site/.nojekyll
           chmod -R a+rX _site
           test -s _site/index.html
-          test -s _site/styles.css
-          test -s _site/app.js
-          test -s _site/data.json
+          test -s _site/bench/index.html
+          test -s _site/bench/styles.css
+          test -s _site/bench/app.js
+          test -s _site/bench/data.json
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
