@@ -756,7 +756,31 @@ pub(crate) fn to_libimg_budget(budget: &ResourceBudget) -> libimg::ResourceBudge
     if let Some(ms) = budget.max_scans {
         out.max_scans = ms.max(1);
     }
+    if budget.max_wall_ms > 0 {
+        out.max_wall_ms = budget.max_wall_ms;
+    }
     out
+}
+
+/// Shared predicate gating zero-preload `T_stream` execution across `worker` and `adapters`.
+pub fn supports_zero_preload_tstream(
+    adapter: &AdapterKind,
+    input: &InputSpec,
+    test: &TestSpec,
+) -> bool {
+    matches!(adapter, AdapterKind::LibimgSafe)
+        && input.transport.profile == TransportProfile::TStream
+        && input.bomb_class.is_none()
+        && input
+            .assets
+            .first()
+            .is_some_and(|a| matches!(a.format_family.as_str(), "png" | "pnm" | "qoi" | "tiff"))
+        && test.operation.nodes.iter().all(|n| {
+            matches!(
+                n.op.as_str(),
+                "decode" | "opchain" | "stream_opchain" | "sink_memory"
+            )
+        })
 }
 
 fn build_mask_opchain() -> libimg::OpChain {
@@ -1467,8 +1491,7 @@ impl libimg::StreamSink for StreamBenchSink {
     fn write_row(&mut self, _y: u32, row: &[u8]) -> libimg::ImgResult<()> {
         match self {
             Self::Counting { dst_bytes } => {
-                black_box(row.first());
-                black_box(row.last());
+                black_box(row);
                 *dst_bytes = dst_bytes.saturating_add(row.len() as u64);
             }
             Self::Oracle { raw_bytes, .. } => {
@@ -1512,15 +1535,14 @@ fn execute_libimg_stream(
     let report = if input_bytes.is_empty() {
         let file = fs::File::open(asset_path)
             .with_context(|| format!("opening streaming asset {}", asset_path.display()))?;
-        let reader = NonSeekableChunkReader {
-            inner: BufReader::with_capacity(chunk, file),
-            chunk_bytes: chunk,
-        };
+        let buf = BufReader::with_capacity(chunk, file);
         if input.assets[0].format_family == "tiff" {
-            let seek_file = fs::File::open(asset_path)
-                .with_context(|| format!("opening seekable tiff {}", asset_path.display()))?;
-            pipeline.execute_seekable(BufReader::with_capacity(chunk, seek_file), &mut sink)?
+            pipeline.execute_seekable(buf, &mut sink)?
         } else {
+            let reader = NonSeekableChunkReader {
+                inner: buf,
+                chunk_bytes: chunk,
+            };
             pipeline.execute_reader(reader, &mut sink)?
         }
     } else if input.assets[0].format_family == "tiff" {
@@ -1569,7 +1591,7 @@ fn execute_libimg_stream(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
-        header_ingest_bytes: Some(report.bytes_read.min(4096)),
+        header_ingest_bytes: Some(report.bytes_read.min(65_536)),
         src_pixels,
         dst_pixels,
         src_bytes: report.bytes_read,
@@ -1593,15 +1615,7 @@ fn execute_libimg_safe(
     let lib_budget = to_libimg_budget(budget);
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
 
-    let has_unsupported_stream_ops = test
-        .operation
-        .nodes
-        .iter()
-        .any(|n| matches!(n.op.as_str(), "range_coalesce" | "crop" | "resize" | "blur"));
-    if input.transport.profile == TransportProfile::TStream
-        && !has_unsupported_stream_ops
-        && matches!(asset.format_family.as_str(), "png" | "pnm" | "qoi" | "tiff")
-    {
+    if supports_zero_preload_tstream(&AdapterKind::LibimgSafe, input, test) {
         return execute_libimg_stream(
             asset_path,
             input_bytes,
@@ -2111,7 +2125,12 @@ fn execute_reference_codec(
             dram_amplification: None,
         });
     }
-    if test.operation.nodes.iter().any(|n| n.op == "opchain") {
+    if test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| n.op == "opchain" || n.op == "stream_opchain")
+    {
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(effective_budget.max_live_bytes);
         let (decoded, effective_src_bytes) =
@@ -2188,7 +2207,7 @@ fn execute_reference_codec(
                 header_ingest_bytes: None,
                 src_pixels: px_total,
                 dst_pixels: px_total,
-                src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+                src_bytes: effective_src_bytes,
                 dst_bytes,
                 temp_disk_bytes: 0,
                 fusion_speedup: None,

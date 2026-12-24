@@ -422,7 +422,7 @@ mod codec_impl {
         }
     }
 
-    pub(crate) fn skip_pnm_ws_and_comments(src: &[u8], pos: &mut usize) {
+    fn skip_pnm_ws_and_comments(src: &[u8], pos: &mut usize) {
         while *pos < src.len() {
             let b = src[*pos];
             if b.is_ascii_whitespace() {

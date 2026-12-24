@@ -1,5 +1,6 @@
 use crate::adapters::{
     AdapterKind, WorkloadOutcome, WorkloadRequest, execute_workload_once, resolve_adapter,
+    supports_zero_preload_tstream,
 };
 use crate::doctor::{CalibrationMode, DEFAULT_BUNDLE_PREFIX, DoctorOptions, probe_local_host};
 use crate::energy::measure_rapl_energy;
@@ -280,32 +281,31 @@ pub fn exec_isolated_memory_trial_stdio() -> Result<()> {
     let adapter = resolve_adapter(&req.trial.binary, &req.work_dir)?
         .context("binary adapter unavailable in isolated memory child")?;
     let asset = &req.trial.input.assets[0];
-    let (input_bytes, _t_metrics) = if req.trial.input.transport.profile
-        == TransportProfile::TStream
-        && req.trial.input.bomb_class.is_none()
-        && req.asset_path.is_file()
-    {
-        (
-            Vec::new(),
-            stat_stream_transport(&req.asset_path, asset.theoretical_min_bytes_for_op)?,
-        )
-    } else if req.trial.input.transport.profile == TransportProfile::TRangeHttp
-        && req
-            .trial
-            .test
-            .operation
-            .nodes
-            .iter()
-            .any(|n| n.op == "range_coalesce")
-    {
-        load_coalesced_range_preflight(&req.asset_path, &req.trial.input.transport)?
-    } else {
-        load_via_transport(
-            &req.asset_path,
-            &req.trial.input.transport,
-            asset.theoretical_min_bytes_for_op,
-        )?
-    };
+    let (input_bytes, _t_metrics) =
+        if supports_zero_preload_tstream(&adapter, &req.trial.input, &req.trial.test)
+            && req.asset_path.is_file()
+        {
+            (
+                Vec::new(),
+                stat_stream_transport(&req.asset_path, asset.theoretical_min_bytes_for_op)?,
+            )
+        } else if req.trial.input.transport.profile == TransportProfile::TRangeHttp
+            && req
+                .trial
+                .test
+                .operation
+                .nodes
+                .iter()
+                .any(|n| n.op == "range_coalesce")
+        {
+            load_coalesced_range_preflight(&req.asset_path, &req.trial.input.transport)?
+        } else {
+            load_via_transport(
+                &req.asset_path,
+                &req.trial.input.transport,
+                asset.theoretical_min_bytes_for_op,
+            )?
+        };
 
     let baseline_proc = read_proc_self_mem();
     tls_alloc_reset();
@@ -406,31 +406,30 @@ pub fn execute_trial_locally(
     let trial_date_utc = started_at_utc.get(..10).unwrap_or("1970-01-01").to_string();
 
     let asset = &trial.input.assets[0];
-    let (input_bytes, transport_metrics) = if trial.input.transport.profile
-        == TransportProfile::TStream
-        && trial.input.bomb_class.is_none()
-        && asset_path.is_file()
-    {
-        (
-            Vec::new(),
-            stat_stream_transport(asset_path, asset.theoretical_min_bytes_for_op)?,
-        )
-    } else if trial.input.transport.profile == TransportProfile::TRangeHttp
-        && trial
-            .test
-            .operation
-            .nodes
-            .iter()
-            .any(|n| n.op == "range_coalesce")
-    {
-        load_coalesced_range_preflight(asset_path, &trial.input.transport)?
-    } else {
-        load_via_transport(
-            asset_path,
-            &trial.input.transport,
-            asset.theoretical_min_bytes_for_op,
-        )?
-    };
+    let (input_bytes, transport_metrics) =
+        if supports_zero_preload_tstream(&adapter, &trial.input, &trial.test)
+            && asset_path.is_file()
+        {
+            (
+                Vec::new(),
+                stat_stream_transport(asset_path, asset.theoretical_min_bytes_for_op)?,
+            )
+        } else if trial.input.transport.profile == TransportProfile::TRangeHttp
+            && trial
+                .test
+                .operation
+                .nodes
+                .iter()
+                .any(|n| n.op == "range_coalesce")
+        {
+            load_coalesced_range_preflight(asset_path, &trial.input.transport)?
+        } else {
+            load_via_transport(
+                asset_path,
+                &trial.input.transport,
+                asset.theoretical_min_bytes_for_op,
+            )?
+        };
     if !input_bytes.is_empty() {
         prefault_bytes(&input_bytes);
     }

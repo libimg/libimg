@@ -1,4 +1,5 @@
 use std::io::{Read, Seek, Write};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::Instant;
 
 use libimg_codec::CodecFormat;
@@ -6,10 +7,40 @@ use libimg_codec::stream::{
     RowDecoder, StreamEncoderSink, StreamSink, open_seekable_stream_decoder, open_stream_decoder,
     rgba_f32_to_row_bytes, row_bytes_to_rgba_f32,
 };
-use libimg_core::{BudgetKind, ImageSpec, ImgError, ImgResult, PixelFormat, ResourceBudget};
-use libimg_ir::{CompiledOpChain, OpChain};
+use libimg_core::{
+    AlphaMode, BudgetKind, ImageSpec, ImgError, ImgResult, PixelFormat, ResourceBudget,
+};
+use libimg_ir::OpChain;
 use libimg_ops::spatial::resolve_border_coord;
 use libimg_ops::{BorderMode, SpatialOp, gaussian_kernel_1d};
+
+#[derive(Clone, Copy)]
+struct WallClock {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    start: Instant,
+}
+
+impl WallClock {
+    #[inline]
+    fn start() -> Self {
+        Self {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            start: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(self) -> u64 {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            0
+        }
+    }
+}
 
 /// Default bounded horizontal strip height in scanlines for [`StreamPipeline`].
 pub const DEFAULT_STREAM_STRIP_ROWS: u32 = 64;
@@ -113,7 +144,7 @@ struct StreamRunSpec<'a> {
     in_row_bytes: usize,
     out_row_bytes: usize,
     base_row_scratches: u64,
-    start: Instant,
+    start: WallClock,
 }
 
 struct RingView<'a> {
@@ -207,7 +238,7 @@ impl StreamPipeline {
         decoder: &mut D,
         sink: &mut S,
     ) -> ImgResult<StreamReport> {
-        let start = Instant::now();
+        let start = WallClock::start();
         self.budget.validate()?;
         if self.config.strip_rows == 0 {
             return Err(ImgError::malformed(
@@ -232,11 +263,19 @@ impl StreamPipeline {
         out_format.validate()?;
         let mut output_spec = ImageSpec::new(dst_w, dst_h, out_format)?;
         output_spec.color = input_spec.color.clone();
+        if !out_format.layout.has_alpha() {
+            output_spec.color.alpha = AlphaMode::Opaque;
+        } else if output_spec.color.alpha == AlphaMode::Opaque {
+            output_spec.color.alpha = AlphaMode::Straight;
+        }
         output_spec.frame_count = input_spec.frame_count;
 
         let in_row_bytes = input_spec.row_bytes()?;
         let out_row_bytes = output_spec.row_bytes()?;
-        let base_row_scratches = (in_row_bytes as u64).saturating_add(out_row_bytes as u64);
+        let decoder_working_set = decoder.capabilities().min_working_set_bytes;
+        let base_row_scratches = decoder_working_set
+            .saturating_add(in_row_bytes as u64)
+            .saturating_add(out_row_bytes as u64);
         let run_spec = StreamRunSpec {
             input_spec: &input_spec,
             output_spec: &output_spec,
@@ -314,8 +353,8 @@ impl StreamPipeline {
         self.execute_seekable(reader, &mut sink)
     }
 
-    fn check_wall_budget(&self, start: Instant) -> ImgResult<()> {
-        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    fn check_wall_budget(&self, start: WallClock) -> ImgResult<()> {
+        let elapsed_ms = start.elapsed_ms();
         if elapsed_ms > self.budget.max_wall_ms {
             return Err(ImgError::budget_exceeded(
                 BudgetKind::WallMs,
@@ -326,26 +365,24 @@ impl StreamPipeline {
         Ok(())
     }
 
-    fn compile_combined_pointwise(&self) -> ImgResult<CompiledOpChain> {
-        let mut combined = OpChain::new();
-        combined.ops.extend(self.pre_ops.ops.iter().cloned());
-        combined.ops.extend(self.post_ops.ops.iter().cloned());
-        combined.compile_with_budget(&self.budget)
-    }
-
     fn run_pointwise<D: RowDecoder, S: StreamSink>(
         &self,
         decoder: &mut D,
         sink: &mut S,
         run: &StreamRunSpec<'_>,
     ) -> ImgResult<StreamReport> {
-        let compiled = self.compile_combined_pointwise()?;
-        let bypass_f32 =
-            compiled.stages().is_empty() && run.input_spec.format == run.output_spec.format;
+        let pre = self.pre_ops.compile_with_budget(&self.budget)?;
+        let post = self.post_ops.compile_with_budget(&self.budget)?;
+        let bypass_f32 = pre.stages().is_empty()
+            && post.stages().is_empty()
+            && run.input_spec.format == run.output_spec.format;
 
         if bypass_f32 {
-            let working = run.in_row_bytes as u64;
-            self.budget.check_alloc_bytes(working)?;
+            let working = decoder
+                .capabilities()
+                .min_working_set_bytes
+                .saturating_add(run.in_row_bytes as u64);
+            self.budget.check_alloc_bytes(working)?; /* check includes decoder + 1 raw row */
             sink.begin(run.output_spec, &self.budget)?;
             let mut raw_row = vec![0u8; run.in_row_bytes];
             let mut rows_processed = 0u64;
@@ -420,9 +457,15 @@ impl StreamPipeline {
                 }
                 let row_slice = &mut strip_rgba[local_y * w..(local_y + 1) * w];
                 row_bytes_to_rgba_f32(run.input_spec, &raw_row, row_slice)?;
-                compiled.eval_span_inplace(y_base + (local_y as u32), 0, row_slice);
+                let y = y_base + (local_y as u32);
+                if !pre.stages().is_empty() {
+                    pre.eval_span_inplace(y, 0, row_slice);
+                }
+                if !post.stages().is_empty() {
+                    post.eval_span_inplace(y, 0, row_slice);
+                }
                 rgba_f32_to_row_bytes(run.output_spec, row_slice, &mut out_row)?;
-                sink.write_row(y_base + (local_y as u32), &out_row)?;
+                sink.write_row(y, &out_row)?;
                 rows_processed += 1;
             }
             y_base += batch;
@@ -526,7 +569,7 @@ impl StreamPipeline {
                     "stream ended before declared height",
                     Some(decoder.bytes_read()),
                     u64::from(run.input_spec.height),
-                    rows_processed,
+                    u64::from(y),
                 ));
             }
             if y >= cy && y < cy_end {
@@ -622,6 +665,9 @@ impl StreamPipeline {
                 row_bytes_to_rgba_f32(run.input_spec, &raw_row, slot)?;
                 pre.eval_span_inplace(loaded_up_to as u32, 0, slot);
                 loaded_up_to += 1;
+                if loaded_up_to & 63 == 0 {
+                    self.check_wall_budget(run.start)?;
+                }
             }
 
             let row0 = r0.map(|ry| &ring[ry % ring_len]);
@@ -676,6 +722,9 @@ impl StreamPipeline {
                 ));
             }
             loaded_up_to += 1;
+            if loaded_up_to & 63 == 0 {
+                self.check_wall_budget(run.start)?;
+            }
         }
         self.check_wall_budget(run.start)?;
         decoder.finish()?;

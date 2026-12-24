@@ -261,9 +261,19 @@ pub(crate) fn map_png_error(err: png::DecodingError, max_live_bytes: u64) -> Img
 }
 
 /// Extract and bounded-inflate a PNG `iCCP` chunk directly so inflated bytes exceeding
-/// `budget.max_metadata_bytes` (or corrupt zlib streams) always fail closed deterministically.
+/// `budget.max_metadata_bytes` or `budget.max_live_bytes` (or corrupt zlib streams) always fail closed deterministically.
 pub(crate) fn extract_png_iccp_bounded(
     src: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<Option<Vec<u8>>> {
+    extract_png_iccp_bounded_prefix(src, true, budget)
+}
+
+/// Bounded `iCCP` extraction for a leading PNG prefix (`is_complete == false` stops cleanly when a chunk
+/// spans beyond the prefix window, while still failing closed on malformed or corrupt `iCCP` chunks present in `src`).
+pub(crate) fn extract_png_iccp_bounded_prefix(
+    src: &[u8],
+    is_complete: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<Option<Vec<u8>>> {
     use std::io::Read;
@@ -271,12 +281,20 @@ pub(crate) fn extract_png_iccp_bounded(
     if budget.max_metadata_bytes == 0 || src.len() < 8 {
         return Ok(None);
     }
+    let effective_cap = budget.max_metadata_bytes.min(budget.max_live_bytes);
+    let max_meta = usize::try_from(effective_cap).unwrap_or(usize::MAX);
     let mut cur = libimg_io::SafeCursor::new(src);
     cur.skip(8)?;
     while !cur.is_empty() {
+        if !is_complete && cur.remaining() < 8 {
+            break;
+        }
         let len = cur.read_u32_be()? as usize;
         let ctype = cur.read_array::<4>()?;
         if &ctype == b"IEND" || &ctype == b"IDAT" {
+            break;
+        }
+        if !is_complete && (cur.remaining() as u64) < (len as u64).saturating_add(4) {
             break;
         }
         let payload = cur.read_bytes(len)?;
@@ -296,12 +314,18 @@ pub(crate) fn extract_png_iccp_bounded(
                 ));
             }
             let zstream = &payload[comp_idx + 1..];
-            let max_meta = usize::try_from(budget.max_metadata_bytes).unwrap_or(usize::MAX);
             let decoder = flate2::read::ZlibDecoder::new(zstream);
             let mut limited = decoder.take((max_meta as u64).saturating_add(1));
             let mut out = Vec::new();
             limited.read_to_end(&mut out)?;
             if out.len() > max_meta {
+                if (out.len() as u64) > budget.max_live_bytes {
+                    return Err(ImgError::budget_exceeded(
+                        BudgetKind::LiveBytes,
+                        budget.max_live_bytes,
+                        out.len() as u64,
+                    ));
+                }
                 return Err(ImgError::budget_exceeded(
                     BudgetKind::MetadataBytes,
                     budget.max_metadata_bytes,

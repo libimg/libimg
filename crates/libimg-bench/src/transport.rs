@@ -38,7 +38,7 @@ pub fn stat_stream_transport(path: &Path, theoretical_min_bytes: u64) -> Result<
         read_amplification: Some((meta_len as f64) / (t_min as f64)),
         range_requests: 0,
         coalesced_ranges: 0,
-        header_ingest_bytes: meta_len.min(4096),
+        header_ingest_bytes: meta_len.min(65_536),
         seek_count: 0,
         backward_seeks: 0,
         redundant_tiles: 0,

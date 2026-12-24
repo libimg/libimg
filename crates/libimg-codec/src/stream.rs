@@ -1,14 +1,31 @@
-use std::io::{self, BufRead, BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+use std::io::BufRead;
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+use std::io::BufWriter;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(any(feature = "png", feature = "pnm"))]
+use libimg_core::BitDepth;
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+use libimg_core::ColorInfo;
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+use libimg_core::PixelFormat;
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff"))]
+use libimg_core::SeekTier;
+#[cfg(feature = "png")]
+use libimg_core::{AlphaMode, Cicp};
 use libimg_core::{
-    AlphaMode, BitDepth, BudgetKind, ChannelLayout, Cicp, ColorInfo, DecodeCapabilities, ImageSpec,
-    ImgError, ImgResult, PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier, TransferFn,
+    BudgetKind, ChannelLayout, DecodeCapabilities, ImageSpec, ImgError, ImgResult, ResourceBudget,
+    SampleType,
 };
+#[cfg(feature = "qoi")]
+use libimg_core::{Primaries, TransferFn};
 
 use crate::{CodecFormat, preflight};
 
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 const STREAM_BUF_CAP: usize = 64 * 1024;
 
 /// Shared atomic byte counter + budget cap for streaming readers.
@@ -34,6 +51,7 @@ impl ReadCounter {
     }
 
     #[inline]
+    #[cfg(any(feature = "png", feature = "tiff"))]
     fn is_exceeded(&self) -> bool {
         self.exceeded.load(Ordering::Relaxed)
     }
@@ -72,6 +90,7 @@ impl<R: Read> BudgetedRead<R> {
         }
     }
 
+    #[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
     fn with_initial(inner: R, initial_bytes: u64, max_bytes_read: u64) -> Self {
         Self {
             inner,
@@ -87,6 +106,7 @@ impl<R: Read> BudgetedRead<R> {
     }
 
     #[inline]
+    #[cfg(any(feature = "png", feature = "tiff"))]
     fn counter(&self) -> ReadCounter {
         self.counter.clone()
     }
@@ -102,7 +122,14 @@ impl<R: Read> Read for BudgetedRead<R> {
         if let Some(ref err) = self.pending_budget_err {
             return Err(io::Error::other(err.to_string()));
         }
-        let n = self.inner.read(buf)?;
+        let remaining = self
+            .counter
+            .max_bytes_read
+            .saturating_sub(self.counter.get());
+        let cap = usize::try_from(remaining.saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..cap])?;
         if let Err(budget_err) = self.counter.record(n) {
             let msg = budget_err.to_string();
             self.pending_budget_err = Some(budget_err);
@@ -119,12 +146,14 @@ impl<R: Read + Seek> Seek for BudgetedRead<R> {
 }
 
 /// Chains an in-memory leading header prefix (<= 64 KiB) with the remaining `R: Read` stream.
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 struct PrefixAndRest<R> {
     prefix: Vec<u8>,
     pos: usize,
     rest: R,
 }
 
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 impl<R: Read> PrefixAndRest<R> {
     fn new(prefix: Vec<u8>, start_pos: usize, rest: R) -> Self {
         Self {
@@ -135,6 +164,7 @@ impl<R: Read> PrefixAndRest<R> {
     }
 }
 
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 impl<R: Read> Read for PrefixAndRest<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos < self.prefix.len() {
@@ -152,6 +182,7 @@ impl<R: Read> Read for PrefixAndRest<R> {
 }
 
 /// Bounded [`BufRead`] + non-backward [`Seek`] wrapper over [`BudgetedRead`] for streaming codecs.
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 struct BudgetedBufRead<R> {
     inner: BudgetedRead<PrefixAndRest<R>>,
     buf: Vec<u8>,
@@ -160,6 +191,7 @@ struct BudgetedBufRead<R> {
     delivered: u64,
 }
 
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 impl<R: Read> BudgetedBufRead<R> {
     fn new(inner: BudgetedRead<PrefixAndRest<R>>, buf_cap: usize) -> Self {
         let cap = buf_cap.clamp(4096, STREAM_BUF_CAP);
@@ -173,16 +205,19 @@ impl<R: Read> BudgetedBufRead<R> {
     }
 
     #[inline]
+    #[cfg(feature = "png")]
     fn counter(&self) -> ReadCounter {
         self.inner.counter()
     }
 
     #[inline]
+    #[cfg(any(feature = "pnm", feature = "qoi"))]
     fn bytes_read(&self) -> u64 {
         self.inner.bytes_read()
     }
 
     #[inline]
+    #[cfg(any(feature = "pnm", feature = "qoi"))]
     fn read_u8_opt(&mut self) -> ImgResult<Option<u8>> {
         let avail = self.fill_buf_img()?;
         if avail.is_empty() {
@@ -194,14 +229,17 @@ impl<R: Read> BudgetedBufRead<R> {
     }
 
     #[inline]
+    #[cfg(feature = "qoi")]
     fn read_u8_req(&mut self) -> ImgResult<u8> {
         self.read_u8_opt()?
             .ok_or_else(|| ImgError::malformed("unexpected EOF in stream", Some(self.bytes_read())))
     }
 
+    #[cfg(any(feature = "pnm", feature = "qoi"))]
     fn fill_buf_img(&mut self) -> ImgResult<&[u8]> {
         if self.pos >= self.filled {
             self.pos = 0;
+            self.filled = 0;
             loop {
                 match self.inner.read(&mut self.buf) {
                     Ok(n) => {
@@ -221,6 +259,7 @@ impl<R: Read> BudgetedBufRead<R> {
         Ok(&self.buf[self.pos..self.filled])
     }
 
+    #[cfg(any(feature = "pnm", feature = "qoi"))]
     fn read_exact_img(&mut self, mut dst: &mut [u8]) -> ImgResult<()> {
         while !dst.is_empty() {
             let avail = self.fill_buf_img()?;
@@ -239,6 +278,7 @@ impl<R: Read> BudgetedBufRead<R> {
     }
 }
 
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 impl<R: Read> Read for BudgetedBufRead<R> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         if self.pos < self.filled {
@@ -262,11 +302,22 @@ impl<R: Read> Read for BudgetedBufRead<R> {
     }
 }
 
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 impl<R: Read> BufRead for BudgetedBufRead<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.pos >= self.filled {
             self.pos = 0;
-            self.filled = self.inner.read(&mut self.buf)?;
+            self.filled = 0;
+            loop {
+                match self.inner.read(&mut self.buf) {
+                    Ok(n) => {
+                        self.filled = n;
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
         }
         Ok(&self.buf[self.pos..self.filled])
     }
@@ -278,6 +329,7 @@ impl<R: Read> BufRead for BudgetedBufRead<R> {
     }
 }
 
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 impl<R: Read> Seek for BudgetedBufRead<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         match pos {
@@ -309,17 +361,21 @@ fn read_preflight_window<R: Read>(
     )
     .unwrap_or(preflight::PREFLIGHT_HEADER_WINDOW);
 
-    let mut head = vec![0u8; cap];
-    let mut filled = 0usize;
-    while filled < cap {
-        match reader.read(&mut head[filled..]) {
+    let mut head = Vec::with_capacity(cap.min(4096));
+    let mut chunk = [0u8; 4096];
+    while head.len() < cap {
+        let want = (cap - head.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
             Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(n) => {
+                head.extend_from_slice(&chunk[..n]);
+                budget.check_alloc_bytes(head.len() as u64)?;
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
         }
     }
-    head.truncate(filled);
+    let filled = head.len();
 
     if filled == 0 {
         return Err(ImgError::malformed("empty input stream", Some(0)));
@@ -354,6 +410,16 @@ fn read_preflight_window<R: Read>(
     Ok((head, is_complete, report))
 }
 
+#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[inline]
+fn stream_buf_cap_for_budget(budget: &ResourceBudget) -> usize {
+    if budget.max_live_bytes <= (STREAM_BUF_CAP as u64) * 2 {
+        4096
+    } else {
+        STREAM_BUF_CAP
+    }
+}
+
 /// Incremental row/scanline decoder interface for bounded-memory streaming.
 pub trait RowDecoder {
     fn spec(&self) -> &ImageSpec;
@@ -367,8 +433,12 @@ pub trait RowDecoder {
 
     /// Read up to `max_rows` scanlines into `dst`, resizing `dst` to `rows_read * row_bytes`.
     fn read_strip(&mut self, max_rows: u32, dst: &mut Vec<u8>) -> ImgResult<u32> {
+        if max_rows == 0 {
+            dst.clear();
+            return Ok(0);
+        }
         let row_bytes = self.spec().row_bytes()?;
-        let cap_rows = max_rows.max(1) as usize;
+        let cap_rows = max_rows as usize;
         let needed = cap_rows
             .checked_mul(row_bytes)
             .ok_or_else(|| ImgError::overflow("stream_strip_bytes", None, None))?;
@@ -397,6 +467,9 @@ pub enum StreamRowDecoder<R: Read> {
     Pnm(Box<PnmRowDecoder<R>>),
     #[cfg(feature = "qoi")]
     Qoi(Box<QoiRowDecoder<R>>),
+    #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+    #[doc(hidden)]
+    _Disabled(std::convert::Infallible, std::marker::PhantomData<R>),
 }
 
 impl<R: Read> RowDecoder for StreamRowDecoder<R> {
@@ -408,6 +481,8 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => &d.spec,
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => &d.spec,
+            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            Self::_Disabled(never, _) => match *never {},
         }
     }
 
@@ -419,6 +494,8 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => &d.capabilities,
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => &d.capabilities,
+            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            Self::_Disabled(never, _) => match *never {},
         }
     }
 
@@ -430,6 +507,8 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => d.bytes_read(),
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => d.bytes_read(),
+            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            Self::_Disabled(never, _) => match *never {},
         }
     }
 
@@ -441,6 +520,11 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => d.read_next_row(dst),
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => d.read_next_row(dst),
+            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            Self::_Disabled(never, _) => {
+                let _ = dst;
+                match *never {}
+            }
         }
     }
 
@@ -452,6 +536,8 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => d.finish(),
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => d.finish(),
+            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            Self::_Disabled(never, _) => match *never {},
         }
     }
 }
@@ -523,6 +609,11 @@ fn open_stream_decoder_from_head<R: Read>(
     reader: R,
     budget: &ResourceBudget,
 ) -> ImgResult<StreamRowDecoder<R>> {
+    #[cfg(not(feature = "png"))]
+    let _ = is_complete;
+    #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+    let _ = (head, reader, budget);
+
     match report.container {
         #[cfg(feature = "png")]
         preflight::ContainerKind::Png => {
@@ -561,11 +652,12 @@ pub fn open_seekable_stream_decoder<R: Read + Seek>(
         #[cfg(feature = "tiff")]
         {
             reader.seek(SeekFrom::Start(start_pos))?;
-            let dec = TiffStripDecoder::new(reader, budget)?;
+            let dec = TiffStripDecoder::new(reader, report.frames, budget)?;
             return Ok(SeekableStreamRowDecoder::Tiff(Box::new(dec)));
         }
         #[cfg(not(feature = "tiff"))]
         {
+            let _ = start_pos;
             return Err(ImgError::unsupported(
                 "TIFF codec feature is disabled",
                 Some(0),
@@ -580,7 +672,7 @@ pub fn open_seekable_stream_decoder<R: Read + Seek>(
 pub struct PngRowDecoder<R: Read> {
     reader: png::Reader<BudgetedBufRead<R>>,
     counter: ReadCounter,
-    max_live_bytes: u64,
+    budget: ResourceBudget,
     spec: ImageSpec,
     capabilities: DecodeCapabilities,
     row_bytes: usize,
@@ -601,11 +693,7 @@ impl<R: Read> PngRowDecoder<R> {
             BitDepth as PngBitDepth, ColorType as PngColorType, Decoder, Limits, Transformations,
         };
 
-        let icc = match crate::png_codec::extract_png_iccp_bounded(&head, budget) {
-            Ok(icc) => icc,
-            Err(err) if !is_complete && matches!(err, ImgError::IoError { .. }) => None,
-            Err(err) => return Err(err),
-        };
+        let icc = crate::png_codec::extract_png_iccp_bounded_prefix(&head, is_complete, budget)?;
 
         let max_scanline_bytes = u64::from(report.width.unwrap_or(budget.max_width))
             .saturating_mul(8)
@@ -618,9 +706,10 @@ impl<R: Read> PngRowDecoder<R> {
             .max(1);
         let internal_limit_bytes = usize::try_from(internal_limit_u64).unwrap_or(usize::MAX);
 
+        let buf_cap = stream_buf_cap_for_budget(budget);
         let prefix_stream = PrefixAndRest::new(head, 0, rest);
         let budgeted = BudgetedRead::with_initial(prefix_stream, 0, budget.max_bytes_read);
-        let buf_read = BudgetedBufRead::new(budgeted, STREAM_BUF_CAP);
+        let buf_read = BudgetedBufRead::new(budgeted, buf_cap);
         let counter = buf_read.counter();
 
         let mut decoder = Decoder::new_with_limits(
@@ -631,7 +720,8 @@ impl<R: Read> PngRowDecoder<R> {
         );
         decoder.set_transformations(Transformations::EXPAND);
         decoder.set_ignore_text_chunk(true);
-        decoder.set_ignore_iccp_chunk(true);
+        // Only ignore iCCP when already extracted from the leading prefix (avoid double inflation).
+        decoder.set_ignore_iccp_chunk(icc.is_some() || is_complete);
 
         let reader = decoder.read_info().map_err(|err| {
             if counter.is_exceeded() {
@@ -707,6 +797,10 @@ impl<R: Read> PngRowDecoder<R> {
         };
         if let Some(icc_bytes) = icc {
             color.icc_profile = Some(Arc::from(icc_bytes));
+        } else if let Some(ref icc_bytes) = info.icc_profile {
+            budget.check_metadata_bytes(icc_bytes.len() as u64)?;
+            budget.check_alloc_bytes(icc_bytes.len() as u64)?;
+            color.icc_profile = Some(Arc::from(icc_bytes.as_ref()));
         }
         spec.color = color;
 
@@ -735,7 +829,7 @@ impl<R: Read> PngRowDecoder<R> {
         Ok(Self {
             reader,
             counter,
-            max_live_bytes: budget.max_live_bytes,
+            budget: budget.clone(),
             spec,
             capabilities,
             row_bytes,
@@ -756,7 +850,7 @@ impl<R: Read> PngRowDecoder<R> {
                 self.counter.get(),
             );
         }
-        crate::png_codec::map_png_error(err, self.max_live_bytes)
+        crate::png_codec::map_png_error(err, self.budget.max_live_bytes)
     }
 
     fn read_next_row(&mut self, dst: &mut [u8]) -> ImgResult<bool> {
@@ -781,11 +875,16 @@ impl<R: Read> PngRowDecoder<R> {
                     }
                 }
                 self.rows_read += 1;
+                let decoded_bytes = u64::from(self.rows_read).saturating_mul(self.row_bytes as u64);
+                if decoded_bytes > 64 * 1024 {
+                    self.budget
+                        .check_decompressed_ratio(self.bytes_read().max(1), decoded_bytes)?;
+                }
                 Ok(true)
             }
             Ok(None) => {
-                self.finished = true;
                 if self.rows_read < self.spec.height {
+                    self.finished = true;
                     return Err(ImgError::malformed_bounds(
                         "truncated PNG scanline stream",
                         Some(self.bytes_read()),
@@ -793,6 +892,7 @@ impl<R: Read> PngRowDecoder<R> {
                         u64::from(self.rows_read),
                     ));
                 }
+                self.finish()?;
                 Ok(false)
             }
             Err(err) => Err(self.map_err(err)),
@@ -811,9 +911,7 @@ impl<R: Read> PngRowDecoder<R> {
         if !self.finished {
             let mut empty = [];
             match self.reader.read_row(&mut empty) {
-                Ok(None) => {
-                    self.finished = true;
-                }
+                Ok(None) => {}
                 Ok(Some(_)) => {
                     return Err(ImgError::malformed(
                         "unexpected trailing PNG scanline after height",
@@ -822,6 +920,13 @@ impl<R: Read> PngRowDecoder<R> {
                 }
                 Err(err) => return Err(self.map_err(err)),
             }
+            self.reader.finish().map_err(|err| self.map_err(err))?;
+            self.finished = true;
+        }
+        let decoded_bytes = u64::from(self.rows_read).saturating_mul(self.row_bytes as u64);
+        if decoded_bytes > 64 * 1024 {
+            self.budget
+                .check_decompressed_ratio(self.bytes_read().max(1), decoded_bytes)?;
         }
         Ok(())
     }
@@ -867,7 +972,7 @@ impl<R: Read> PnmRowDecoder<R> {
         let prefix_stream = PrefixAndRest::new(head, info.data_offset, rest);
         let budgeted =
             BudgetedRead::with_initial(prefix_stream, initial_bytes, budget.max_bytes_read);
-        let reader = BudgetedBufRead::new(budgeted, STREAM_BUF_CAP);
+        let reader = BudgetedBufRead::new(budgeted, stream_buf_cap_for_budget(budget));
 
         let capabilities = DecodeCapabilities {
             seek_tier: SeekTier::TierBStrip1D,
@@ -1104,7 +1209,7 @@ impl<R: Read> QoiRowDecoder<R> {
 
         let prefix_stream = PrefixAndRest::new(head, 14, rest);
         let budgeted = BudgetedRead::with_initial(prefix_stream, 14, budget.max_bytes_read);
-        let reader = BudgetedBufRead::new(budgeted, STREAM_BUF_CAP);
+        let reader = BudgetedBufRead::new(budgeted, stream_buf_cap_for_budget(budget));
 
         let capabilities = DecodeCapabilities {
             seek_tier: SeekTier::TierCSequential,
@@ -1268,8 +1373,24 @@ pub struct TiffStripDecoder<R: Read + Seek> {
 
 #[cfg(feature = "tiff")]
 impl<R: Read + Seek> TiffStripDecoder<R> {
-    fn new(reader: R, budget: &ResourceBudget) -> ImgResult<Self> {
+    fn map_tiff_or_budget(
+        err: tiff::TiffError,
+        counter: &ReadCounter,
+        budget: &ResourceBudget,
+    ) -> ImgError {
+        if counter.is_exceeded() {
+            return ImgError::budget_exceeded(
+                BudgetKind::BytesRead,
+                budget.max_bytes_read,
+                counter.get(),
+            );
+        }
+        crate::tiff_codec::map_tiff_error(err, budget)
+    }
+
+    fn new(reader: R, report_frames: u32, budget: &ResourceBudget) -> ImgResult<Self> {
         use tiff::decoder::{ChunkType, Decoder, Limits};
+        use tiff::tags::Tag;
 
         let budgeted = BudgetedRead::new(reader, budget.max_bytes_read);
         let counter = budgeted.counter();
@@ -1277,17 +1398,59 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
         limits.decoding_buffer_size =
             usize::try_from(budget.max_live_bytes.min(budget.max_chunk_bytes))
                 .unwrap_or(usize::MAX);
-        limits.ifd_value_size = usize::try_from(budget.max_metadata_bytes).unwrap_or(usize::MAX);
+        limits.ifd_value_size =
+            usize::try_from(budget.max_metadata_bytes.min(budget.max_live_bytes))
+                .unwrap_or(usize::MAX);
         limits.intermediate_buffer_size =
             usize::try_from(budget.max_chunk_bytes.min(budget.max_live_bytes))
                 .unwrap_or(usize::MAX);
 
         let mut decoder = Decoder::new(budgeted)
-            .map_err(|e| crate::tiff_codec::map_tiff_error(e, budget))?
+            .map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?
             .with_limits(limits);
 
+        let mut tag_count = 0u32;
+        for item in decoder.tag_iter() {
+            item.map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?;
+            tag_count = tag_count.saturating_add(1);
+            budget.check_ifd_entries(tag_count)?;
+        }
+
         let (spec, is_l1, is_cmyk) =
-            crate::tiff_codec::inspect_tiff_page_spec(&mut decoder, 1, budget)?;
+            crate::tiff_codec::inspect_tiff_page_spec(&mut decoder, report_frames, budget)
+                .map_err(|e| {
+                    if counter.is_exceeded() {
+                        ImgError::budget_exceeded(
+                            BudgetKind::BytesRead,
+                            budget.max_bytes_read,
+                            counter.get(),
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+        if budget.max_frames < 2 && decoder.more_images() {
+            budget.check_frames(2)?;
+        }
+
+        let planar_cfg = decoder
+            .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+            .map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?;
+        match planar_cfg {
+            None | Some(1) => {}
+            Some(2) => {
+                return Err(ImgError::unsupported(
+                    "planar TIFF strip streaming is not supported",
+                    None,
+                ));
+            }
+            Some(other) => {
+                return Err(ImgError::malformed(
+                    format!("invalid TIFF PlanarConfiguration {other}"),
+                    None,
+                ));
+            }
+        }
 
         if decoder.get_chunk_type() != ChunkType::Strip {
             return Err(ImgError::unsupported(
@@ -1296,15 +1459,26 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             ));
         }
 
-        let strip_count = decoder
-            .strip_count()
-            .map_err(|e| crate::tiff_codec::map_tiff_error(e, budget))?;
+        let (_cw, ch_dim) = decoder.chunk_dimensions();
+        if ch_dim == 0 {
+            return Err(ImgError::malformed("TIFF RowsPerStrip must be >= 1", None));
+        }
+        let eff_rps = ch_dim.min(spec.height.max(1));
+        let strip_count = spec.height.div_ceil(eff_rps);
         budget.check_tile_count(u64::from(strip_count))?;
 
         let row_bytes = spec.row_bytes()?;
-        let (_cw, ch_dim) = decoder.chunk_dimensions();
-        let est_strip_bytes = u64::from(ch_dim.max(1))
-            .checked_mul(row_bytes as u64)
+        let raw_channels = if is_cmyk {
+            4u64
+        } else {
+            u64::from(spec.format.channel_count())
+        };
+        let raw_row_bytes = u64::from(spec.width)
+            .checked_mul(raw_channels)
+            .and_then(|s| s.checked_mul(spec.format.bytes_per_sample() as u64))
+            .ok_or_else(|| ImgError::overflow("tiff_raw_row_bytes", None, None))?;
+        let est_strip_bytes = u64::from(eff_rps)
+            .checked_mul(raw_row_bytes.max(row_bytes as u64))
             .ok_or_else(|| ImgError::overflow("tiff_strip_bytes", None, None))?;
         budget.check_alloc_bytes(est_strip_bytes)?;
 
@@ -1346,18 +1520,13 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
                 Some(self.bytes_read()),
             ));
         }
+        self.strip_data = Vec::new();
         let strip_idx = self.next_strip;
         let (sw, sh) = self.decoder.chunk_data_dimensions(strip_idx);
-        let buf = self.decoder.read_chunk(strip_idx).map_err(|e| {
-            if self.counter.is_exceeded() {
-                return ImgError::budget_exceeded(
-                    BudgetKind::BytesRead,
-                    self.budget.max_bytes_read,
-                    self.counter.get(),
-                );
-            }
-            crate::tiff_codec::map_tiff_error(e, &self.budget)
-        })?;
+        let buf = self
+            .decoder
+            .read_chunk(strip_idx)
+            .map_err(|e| Self::map_tiff_or_budget(e, &self.counter, &self.budget))?;
         self.strip_data = crate::tiff_codec::decode_single_plane_result(
             buf,
             sw.max(self.spec.width),
@@ -1490,7 +1659,10 @@ impl StreamSink for NullStreamSink {
     }
 
     fn write_row(&mut self, y: u32, row_bytes: &[u8]) -> ImgResult<()> {
-        if y >= self.expected_height || row_bytes.len() != self.expected_row_bytes {
+        if u64::from(y) != self.rows_written
+            || y >= self.expected_height
+            || row_bytes.len() != self.expected_row_bytes
+        {
             return Err(ImgError::malformed_bounds(
                 "NullStreamSink row length or index mismatch",
                 None,
@@ -1561,10 +1733,83 @@ impl Write for SharedBuffer {
     }
 }
 
+/// Error-capturing [`Write`] wrapper so [`png::StreamWriter`] drop-time `IEND` / `BufWriter`
+/// flush failures are never swallowed.
+#[cfg(feature = "png")]
+struct CheckedPngWriter<W: Write + 'static> {
+    inner: Arc<std::sync::Mutex<BufWriter<W>>>,
+    io_err: Arc<std::sync::Mutex<Option<io::Error>>>,
+}
+
+#[cfg(feature = "png")]
+impl<W: Write + 'static> CheckedPngWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(BufWriter::with_capacity(
+                STREAM_BUF_CAP,
+                writer,
+            ))),
+            io_err: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn record_err(&self, err: &io::Error) {
+        let mut slot = match self.io_err.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if slot.is_none() {
+            *slot = Some(io::Error::new(err.kind(), err.to_string()));
+        }
+    }
+}
+
+#[cfg(feature = "png")]
+impl<W: Write + 'static> Clone for CheckedPngWriter<W> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            io_err: Arc::clone(&self.io_err),
+        }
+    }
+}
+
+#[cfg(feature = "png")]
+impl<W: Write + 'static> Write for CheckedPngWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("CheckedPngWriter lock poisoned"))?;
+        match guard.write(buf) {
+            Ok(n) => Ok(n),
+            Err(err) => {
+                self.record_err(&err);
+                Err(err)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("CheckedPngWriter lock poisoned"))?;
+        match guard.flush() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.record_err(&err);
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Streaming PNG row encoder backed by `png::StreamWriter`.
 #[cfg(feature = "png")]
 struct PngStreamEncoderState<W: Write + 'static> {
-    writer: png::StreamWriter<'static, BufWriter<W>>,
+    writer: png::StreamWriter<'static, CheckedPngWriter<W>>,
+    checked: CheckedPngWriter<W>,
     spec: ImageSpec,
     row_bytes: usize,
     be_scratch: Vec<u8>,
@@ -1594,7 +1839,7 @@ impl<W: Write + 'static> PngStreamSink<W> {
 
 #[cfg(feature = "png")]
 impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
-    fn begin(&mut self, spec: &ImageSpec, _budget: &ResourceBudget) -> ImgResult<()> {
+    fn begin(&mut self, spec: &ImageSpec, budget: &ResourceBudget) -> ImgResult<()> {
         spec.format.validate()?;
         if spec.format.is_planar || spec.format.sample_type.is_float() {
             return Err(ImgError::unsupported(
@@ -1632,15 +1877,20 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
             }
         };
 
+        let row_bytes = spec.row_bytes()?;
+        if spec.format.sample_type == SampleType::U16 {
+            budget.check_alloc_bytes(row_bytes as u64)?;
+        }
+
+        let checked = CheckedPngWriter::new(raw_w);
         let mut info = png::Info::with_size(spec.width, spec.height);
         info.color_type = color_type;
         info.bit_depth = bit_depth;
         if let Some(ref icc) = spec.color.icc_profile {
             info.icc_profile = Some(std::borrow::Cow::Borrowed(icc.as_ref()));
         }
-        let encoder =
-            png::Encoder::with_info(BufWriter::with_capacity(STREAM_BUF_CAP, raw_w), info)
-                .map_err(crate::png_codec::map_png_encode_error)?;
+        let encoder = png::Encoder::with_info(checked.clone(), info)
+            .map_err(crate::png_codec::map_png_encode_error)?;
         let mut header_writer = encoder
             .write_header()
             .map_err(crate::png_codec::map_png_encode_error)?;
@@ -1660,7 +1910,6 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
         let stream_writer = header_writer
             .into_stream_writer_with_size(STREAM_BUF_CAP)
             .map_err(crate::png_codec::map_png_encode_error)?;
-        let row_bytes = spec.row_bytes()?;
         let be_scratch = if spec.format.sample_type == SampleType::U16 {
             vec![0u8; row_bytes]
         } else {
@@ -1668,6 +1917,7 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
         };
         self.state = PngWriterLifecycle::Active(Box::new(PngStreamEncoderState {
             writer: stream_writer,
+            checked,
             spec: spec.clone(),
             row_bytes,
             be_scratch,
@@ -1726,9 +1976,16 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
                         u64::from(st.rows_written),
                     ));
                 }
-                st.writer
-                    .finish()
-                    .map_err(crate::png_codec::map_png_encode_error)?;
+                let mut checked = st.checked;
+                let finish_res = st.writer.finish();
+                let flush_res = checked.flush();
+                if let Ok(mut slot) = checked.io_err.lock()
+                    && let Some(err) = slot.take()
+                {
+                    return Err(err.into());
+                }
+                flush_res?;
+                finish_res.map_err(crate::png_codec::map_png_encode_error)?;
                 Ok(())
             }
             PngWriterLifecycle::Finished => Ok(()),
@@ -1749,6 +2006,7 @@ pub struct PnmStreamSink<W: Write> {
     row_bytes: usize,
     be_scratch: Vec<u8>,
     rows_written: u32,
+    finished: bool,
 }
 
 #[cfg(feature = "pnm")]
@@ -1761,13 +2019,14 @@ impl<W: Write> PnmStreamSink<W> {
             row_bytes: 0,
             be_scratch: Vec::new(),
             rows_written: 0,
+            finished: false,
         }
     }
 }
 
 #[cfg(feature = "pnm")]
 impl<W: Write> StreamSink for PnmStreamSink<W> {
-    fn begin(&mut self, spec: &ImageSpec, _budget: &ResourceBudget) -> ImgResult<()> {
+    fn begin(&mut self, spec: &ImageSpec, budget: &ResourceBudget) -> ImgResult<()> {
         spec.format.validate()?;
         if spec.format.is_planar || spec.format.sample_type.is_float() {
             return Err(ImgError::unsupported(
@@ -1780,6 +2039,10 @@ impl<W: Write> StreamSink for PnmStreamSink<W> {
             SampleType::U16 => 65_535u32,
             _ => unreachable!(),
         };
+        let row_bytes = spec.row_bytes()?;
+        if spec.format.sample_type == SampleType::U16 {
+            budget.check_alloc_bytes(row_bytes as u64)?;
+        }
         let channels = spec.format.channel_count();
         let header = if !self.force_pam
             && matches!(spec.format.layout, ChannelLayout::Gray | ChannelLayout::Rgb)
@@ -1804,7 +2067,7 @@ impl<W: Write> StreamSink for PnmStreamSink<W> {
             )
         };
         self.writer.write_all(header.as_bytes())?;
-        self.row_bytes = spec.row_bytes()?;
+        self.row_bytes = row_bytes;
         self.be_scratch = if spec.format.sample_type == SampleType::U16 {
             vec![0u8; self.row_bytes]
         } else {
@@ -1812,6 +2075,7 @@ impl<W: Write> StreamSink for PnmStreamSink<W> {
         };
         self.spec = Some(spec.clone());
         self.rows_written = 0;
+        self.finished = false;
         Ok(())
     }
 
@@ -1848,6 +2112,9 @@ impl<W: Write> StreamSink for PnmStreamSink<W> {
     }
 
     fn finish(&mut self) -> ImgResult<()> {
+        if self.finished {
+            return Ok(());
+        }
         let Some(ref spec) = self.spec else {
             return Err(ImgError::malformed(
                 "PnmStreamSink::finish called before begin",
@@ -1863,6 +2130,7 @@ impl<W: Write> StreamSink for PnmStreamSink<W> {
             ));
         }
         self.writer.flush()?;
+        self.finished = true;
         Ok(())
     }
 }
@@ -1879,6 +2147,7 @@ pub struct QoiStreamSink<W: Write> {
     run: u8,
     rows_written: u32,
     row_out: Vec<u8>,
+    finished: bool,
 }
 
 #[cfg(feature = "qoi")]
@@ -1894,13 +2163,14 @@ impl<W: Write> QoiStreamSink<W> {
             run: 0,
             rows_written: 0,
             row_out: Vec::new(),
+            finished: false,
         }
     }
 }
 
 #[cfg(feature = "qoi")]
 impl<W: Write> StreamSink for QoiStreamSink<W> {
-    fn begin(&mut self, spec: &ImageSpec, _budget: &ResourceBudget) -> ImgResult<()> {
+    fn begin(&mut self, spec: &ImageSpec, budget: &ResourceBudget) -> ImgResult<()> {
         spec.format.validate()?;
         if spec.format.is_planar || spec.format.sample_type != SampleType::U8 {
             return Err(ImgError::unsupported(
@@ -1918,6 +2188,8 @@ impl<W: Write> StreamSink for QoiStreamSink<W> {
                 ));
             }
         };
+        let row_bytes = spec.row_bytes()?;
+        budget.check_alloc_bytes(row_bytes as u64)?;
         let colorspace = u8::from(spec.color.transfer == TransferFn::Linear);
         let mut header = [0u8; 14];
         header[0..4].copy_from_slice(b"qoif");
@@ -1928,13 +2200,14 @@ impl<W: Write> StreamSink for QoiStreamSink<W> {
         self.writer.write_all(&header)?;
 
         self.channels = ch;
-        self.row_bytes = spec.row_bytes()?;
+        self.row_bytes = row_bytes;
         self.index = [[0u8; 4]; 64];
         self.prev = [0u8, 0u8, 0u8, 255u8];
         self.run = 0;
         self.rows_written = 0;
         self.row_out.clear();
         self.spec = Some(spec.clone());
+        self.finished = false;
         Ok(())
     }
 
@@ -2027,6 +2300,9 @@ impl<W: Write> StreamSink for QoiStreamSink<W> {
     }
 
     fn finish(&mut self) -> ImgResult<()> {
+        if self.finished {
+            return Ok(());
+        }
         let Some(ref spec) = self.spec else {
             return Err(ImgError::malformed(
                 "QoiStreamSink::finish called before begin",
@@ -2048,6 +2324,7 @@ impl<W: Write> StreamSink for QoiStreamSink<W> {
         }
         self.writer.write_all(&crate::qoi::QOI_PADDING)?;
         self.writer.flush()?;
+        self.finished = true;
         Ok(())
     }
 }
@@ -2060,10 +2337,16 @@ pub enum StreamEncoderSink<W: Write + 'static> {
     Pnm(PnmStreamSink<W>),
     #[cfg(feature = "qoi")]
     Qoi(Box<QoiStreamSink<W>>),
+    #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+    #[doc(hidden)]
+    _Disabled(std::convert::Infallible, std::marker::PhantomData<W>),
 }
 
 impl<W: Write + 'static> StreamEncoderSink<W> {
     pub fn new(writer: W, format: CodecFormat) -> ImgResult<Self> {
+        #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+        let _ = writer;
+
         match format {
             #[cfg(feature = "png")]
             CodecFormat::Png => Ok(Self::Png(PngStreamSink::new(writer))),
@@ -2091,6 +2374,11 @@ impl<W: Write + 'static> StreamSink for StreamEncoderSink<W> {
             Self::Pnm(s) => s.begin(spec, budget),
             #[cfg(feature = "qoi")]
             Self::Qoi(s) => s.begin(spec, budget),
+            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            Self::_Disabled(never, _) => {
+                let _ = (spec, budget);
+                match *never {}
+            }
         }
     }
 
@@ -2102,6 +2390,11 @@ impl<W: Write + 'static> StreamSink for StreamEncoderSink<W> {
             Self::Pnm(s) => s.write_row(y, row_bytes),
             #[cfg(feature = "qoi")]
             Self::Qoi(s) => s.write_row(y, row_bytes),
+            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            Self::_Disabled(never, _) => {
+                let _ = (y, row_bytes);
+                match *never {}
+            }
         }
     }
 
@@ -2113,6 +2406,8 @@ impl<W: Write + 'static> StreamSink for StreamEncoderSink<W> {
             Self::Pnm(s) => s.finish(),
             #[cfg(feature = "qoi")]
             Self::Qoi(s) => s.finish(),
+            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            Self::_Disabled(never, _) => match *never {},
         }
     }
 }
@@ -2178,14 +2473,16 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
             }
         }
         (SampleType::U16, ChannelLayout::Gray) => {
-            let scale = f32::from((1u32 << spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+            let scale =
+                f32::from((1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16);
             for (dst, pair) in out.iter_mut().zip(row.chunks_exact(2)) {
                 let g = f32::from(u16::from_ne_bytes([pair[0], pair[1]])) / scale;
                 *dst = [g, g, g, 1.0];
             }
         }
         (SampleType::U16, ChannelLayout::GrayAlpha) => {
-            let scale = f32::from((1u32 << spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+            let scale =
+                f32::from((1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16);
             for (dst, chunk) in out.iter_mut().zip(row.chunks_exact(4)) {
                 let g = f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale;
                 let a = f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale;
@@ -2193,7 +2490,8 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
             }
         }
         (SampleType::U16, ChannelLayout::Rgb) => {
-            let scale = f32::from((1u32 << spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+            let scale =
+                f32::from((1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16);
             for (dst, chunk) in out.iter_mut().zip(row.chunks_exact(6)) {
                 *dst = [
                     f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale,
@@ -2204,7 +2502,8 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
             }
         }
         (SampleType::U16, ChannelLayout::Rgba) => {
-            let scale = f32::from((1u32 << spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+            let scale =
+                f32::from((1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16);
             for (dst, chunk) in out.iter_mut().zip(row.chunks_exact(8)) {
                 *dst = [
                     f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale,
@@ -2240,6 +2539,12 @@ pub fn rgba_f32_to_row_bytes(
     rgba: &[[f32; 4]],
     out: &mut [u8],
 ) -> ImgResult<()> {
+    if target_spec.format.is_planar {
+        return Err(ImgError::unsupported(
+            "rgba_f32_to_row_bytes requires interleaved pixels",
+            None,
+        ));
+    }
     let expected_px = target_spec.width as usize;
     if rgba.len() != expected_px {
         return Err(ImgError::malformed_bounds(
