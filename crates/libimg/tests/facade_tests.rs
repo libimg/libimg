@@ -802,3 +802,116 @@ fn facade_dng_decode_develop_and_auto_routing() {
     assert!(libimg::decode_auto(&malformed_preview_dng, ctx.budget()).is_err());
     assert!(ctx.decode_bytes(&malformed_preview_dng).is_err());
 }
+
+#[test]
+fn facade_simd_toggle_keeps_safe_and_simd_pipelines_equivalent() {
+    let safe_ctx = ImgContext::default_context().unwrap();
+    assert!(!safe_ctx.simd_enabled());
+    let simd_ctx = ImgContext::default_context()
+        .unwrap()
+        .with_simd_enabled(true);
+    assert_eq!(simd_ctx.simd_enabled(), libimg::CpuBackend::simd_compiled());
+
+    let (w, h) = (73u32, 67u32);
+    for (layout, ch) in [(ChannelLayout::Rgb, 3usize), (ChannelLayout::Rgba, 4usize)] {
+        let fmt = PixelFormat::new(layout, SampleType::U8, BitDepth::B8, false).unwrap();
+        let spec = ImageSpec::new(w, h, fmt).unwrap();
+        let data: Vec<u8> = (0..(w * h) as usize * ch)
+            .map(|i| ((i.wrapping_mul(53).wrapping_add(11)) & 0xFF) as u8)
+            .collect();
+        let img = DecodedImage::new(spec.clone(), DecodeCapabilities::default(), data).unwrap();
+
+        // Exact u8 -> f32 -> u8 round-trip under both safe and SIMD contexts.
+        let rt_simd = simd_ctx
+            .image_from_rgba_f32(
+                spec.clone(),
+                img.capabilities,
+                &simd_ctx.image_to_rgba_f32(&img).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(rt_simd.data, img.data, "layout={layout:?}");
+
+        // Masked OpChain parity (<= 1 LSB across FMA rounding).
+        let chain = OpChain::new()
+            .push(Op::Exposure { ev: 0.25 })
+            .push(Op::WhiteBalance {
+                scales: [1.04, 1.0, 0.96],
+            })
+            .push(Op::ColorMatrix3x3 {
+                matrix: [[1.02, -0.01, 0.0], [0.0, 1.01, -0.01], [-0.01, 0.0, 1.03]],
+            })
+            .push(Op::Fma {
+                mul: [0.98, 0.99, 1.01, 1.0],
+                add: [0.005, 0.0, -0.005, 0.0],
+            });
+        let mask = libimg::Mask::new_full((w, h), AlphaPrecision::U8, safe_ctx.budget()).unwrap();
+        let (safe_out, safe_st) = safe_ctx
+            .execute_masked_pipeline(&img, &mask, &chain)
+            .unwrap();
+        let (simd_out, simd_st) = simd_ctx
+            .execute_masked_pipeline(&img, &mask, &chain)
+            .unwrap();
+        assert_eq!(safe_st, simd_st);
+        assert!(
+            safe_out
+                .data
+                .iter()
+                .zip(simd_out.data.iter())
+                .all(|(&a, &b)| a.abs_diff(b) <= 1),
+            "opchain parity failed for {layout:?}"
+        );
+
+        // Separable Gaussian blur parity (<= 1 LSB).
+        let blur = libimg::SpatialOp::SeparableGaussian {
+            sigma: 1.5,
+            border: libimg::BorderMode::Clamp,
+        };
+        let safe_blur = safe_ctx.execute_spatial_pipeline(&img, &blur).unwrap();
+        let simd_blur = simd_ctx.execute_spatial_pipeline(&img, &blur).unwrap();
+        assert!(
+            safe_blur
+                .data
+                .iter()
+                .zip(simd_blur.data.iter())
+                .all(|(&a, &b)| a.abs_diff(b) <= 1),
+            "blur parity failed for {layout:?}"
+        );
+
+        // Streaming pipeline parity with SIMD enabled.
+        let png = safe_ctx.encode_bytes(&img, CodecFormat::Png).unwrap();
+        let safe_buf = libimg::SharedBuffer::new();
+        let simd_buf = libimg::SharedBuffer::new();
+        {
+            let mut safe_sink =
+                libimg::StreamEncoderSink::new(safe_buf.clone(), CodecFormat::Pnm).unwrap();
+            libimg::StreamPipeline::new(safe_ctx.budget().clone())
+                .unwrap()
+                .with_simd_enabled(false)
+                .with_pre_ops(chain.clone())
+                .with_spatial(libimg::StreamSpatial::Op(blur.clone()))
+                .execute_reader(png.as_slice(), &mut safe_sink)
+                .unwrap();
+        }
+        {
+            let mut simd_sink =
+                libimg::StreamEncoderSink::new(simd_buf.clone(), CodecFormat::Pnm).unwrap();
+            libimg::StreamPipeline::new(simd_ctx.budget().clone())
+                .unwrap()
+                .with_simd_enabled(true)
+                .with_pre_ops(chain)
+                .with_spatial(libimg::StreamSpatial::Op(blur))
+                .execute_reader(png.as_slice(), &mut simd_sink)
+                .unwrap();
+        }
+        let s_dec = safe_ctx.decode_bytes(&safe_buf.take()).unwrap();
+        let v_dec = safe_ctx.decode_bytes(&simd_buf.take()).unwrap();
+        assert!(
+            s_dec
+                .data
+                .iter()
+                .zip(v_dec.data.iter())
+                .all(|(&a, &b)| a.abs_diff(b) <= 1),
+            "stream parity failed for {layout:?}"
+        );
+    }
+}

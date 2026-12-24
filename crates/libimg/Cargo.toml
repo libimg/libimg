@@ -10,6 +10,7 @@ description = "Safe, portable, zero-unsafe top-level facade composing libimg-cor
 [features]
 default = ["png", "jpeg", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng"]
 parallel = ["libimg-hal/parallel"]
+simd = ["libimg-hal/simd"]
 png = ["libimg-codec/png"]
 jpeg = ["libimg-codec/jpeg"]
 pnm = ["libimg-codec/pnm"]

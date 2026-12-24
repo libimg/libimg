@@ -963,6 +963,7 @@ dependencies = [
  "libimg-core",
  "libimg-ir",
  "libimg-ops",
+ "libimg-simd",
  "rayon",
  "serde",
 ]
@@ -1011,6 +1012,10 @@ dependencies = [
  "thiserror",
  "toml",
 ]
+
+[[package]]
+name = "libimg-simd"
+version = "0.1.0"
 
 [[package]]
 name = "libimg-store"

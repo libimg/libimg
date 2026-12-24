@@ -1422,8 +1422,9 @@ fn step3_e2e_procure_run_ingest_report_pipeline_passes() {
     );
     let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
     assert_eq!(run_json["status"], "ok");
-    assert_eq!(run_json["trials_executed"], 40);
-    assert_eq!(run_json["results_valid_for_ranking"], 40);
+    let expected_trials = if cfg!(feature = "simd") { 60 } else { 40 };
+    assert_eq!(run_json["trials_executed"], expected_trials);
+    assert_eq!(run_json["results_valid_for_ranking"], expected_trials);
 
     // Report leaderboard & safety views + H11 gate
     let rep_lb = Command::new(bin)
@@ -2667,4 +2668,401 @@ fn doctor_sanitizes_machine_id_and_persists_reversible_host_map_via_env() {
     let rev_entry: serde_json::Value = serde_json::from_slice(&rev_out.stdout).unwrap();
     assert_eq!(rev_entry["sanitized_id"].as_str(), Some(machine_id));
     assert_eq!(rev_entry["raw_hostname"].as_str(), Some(raw_host));
+}
+
+#[test]
+fn h1_requires_both_forbid_unsafe_and_isolated_simd_baseline_ratios() {
+    let eval_case = |safe_paired_mp_s: Option<f64>,
+                     simd_paired_mp_s: Option<f64>,
+                     add_unpaired_safe: bool,
+                     add_unpaired_simd: bool|
+     -> libimg_bench::report::HypothesisGateResult {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("h1.sqlite");
+        let host = sample_host("linux-x86_64-0123456789ab");
+        let bin_safe = sample_binary(
+            "libimg-safe",
+            "libimg",
+            UnsafeTier::ForbidUnsafe,
+            FairnessTier::PureSafe,
+            false,
+        );
+        let bin_simd = sample_binary(
+            "libimg-native-simd",
+            "libimg",
+            UnsafeTier::IsolatedSimdAsm,
+            FairnessTier::MatchedLlvm,
+            false,
+        );
+        let bin_base = sample_binary(
+            "image-rs-0.25",
+            "image",
+            UnsafeTier::ForbidUnsafe,
+            FairnessTier::PureSafe,
+            false,
+        );
+        let inp_paired = sample_input("paired_ppm", CorpusSlice::CiFast, None);
+        let inp_unpaired = sample_input("unpaired_mask", CorpusSlice::CiFast, None);
+        let tst = sample_test(
+            "t1_simd_paired",
+            BenchTier::MicroKernel,
+            ComparisonMode::KernelEquivalent,
+        );
+
+        let mut db = TelemetryDb::open(&db_path).unwrap();
+        let run = RunMetadata {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            run_id: "run-h1-gate".to_string(),
+            started_at_utc: "2026-12-24T16:00:00Z".to_string(),
+            finished_at_utc: Some("2026-12-24T16:01:00Z".to_string()),
+            git_sha: "e78f7a4".to_string(),
+            suite_id: "ci_fast_libimg_simd_paired_v1".to_string(),
+            corpus_slice: CorpusSlice::CiFast,
+            notes: None,
+        };
+        db.ingest_run(&run).unwrap();
+        let tr_base = TrialSpec::build(
+            "tr_base",
+            bin_base,
+            inp_paired.clone(),
+            tst.clone(),
+            host.clone(),
+            sample_exec(),
+        )
+        .unwrap();
+        db.ingest_trial(&tr_base).unwrap();
+        db.ingest_result(&sample_result(
+            &run.run_id,
+            &tr_base,
+            1_000_000,
+            100.0,
+            true,
+            false,
+            None,
+            None,
+            false,
+        ))
+        .unwrap();
+
+        if let Some(mp_s) = safe_paired_mp_s {
+            let tr = TrialSpec::build(
+                "tr_safe",
+                bin_safe.clone(),
+                inp_paired.clone(),
+                tst.clone(),
+                host.clone(),
+                sample_exec(),
+            )
+            .unwrap();
+            db.ingest_trial(&tr).unwrap();
+            db.ingest_result(&sample_result(
+                &run.run_id,
+                &tr,
+                1_000_000,
+                mp_s,
+                true,
+                false,
+                None,
+                None,
+                false,
+            ))
+            .unwrap();
+        }
+        if let Some(mp_s) = simd_paired_mp_s {
+            let tr = TrialSpec::build(
+                "tr_simd",
+                bin_simd.clone(),
+                inp_paired,
+                tst.clone(),
+                host.clone(),
+                sample_exec(),
+            )
+            .unwrap();
+            db.ingest_trial(&tr).unwrap();
+            db.ingest_result(&sample_result(
+                &run.run_id,
+                &tr,
+                500_000,
+                mp_s,
+                true,
+                false,
+                None,
+                None,
+                false,
+            ))
+            .unwrap();
+        }
+        if add_unpaired_safe {
+            let tr = TrialSpec::build(
+                "tr_safe_unpaired",
+                bin_safe,
+                inp_unpaired.clone(),
+                tst.clone(),
+                host.clone(),
+                sample_exec(),
+            )
+            .unwrap();
+            db.ingest_trial(&tr).unwrap();
+            db.ingest_result(&sample_result(
+                &run.run_id,
+                &tr,
+                500_000,
+                500.0,
+                true,
+                false,
+                None,
+                None,
+                false,
+            ))
+            .unwrap();
+        }
+        if add_unpaired_simd {
+            let tr = TrialSpec::build(
+                "tr_simd_unpaired",
+                bin_simd,
+                inp_unpaired,
+                tst,
+                host,
+                sample_exec(),
+            )
+            .unwrap();
+            db.ingest_trial(&tr).unwrap();
+            db.ingest_result(&sample_result(
+                &run.run_id,
+                &tr,
+                500_000,
+                500.0,
+                true,
+                false,
+                None,
+                None,
+                false,
+            ))
+            .unwrap();
+        }
+        drop(db);
+
+        let out = generate_report(&ReportOptions {
+            db_path: Some(db_path),
+            baseline: Some("image-rs-0.25".to_string()),
+            check_hypotheses: true,
+            ..Default::default()
+        })
+        .unwrap();
+        out.hypotheses.into_iter().find(|h| h.id == "H1").unwrap()
+    };
+
+    // Unpaired isolated_simd_asm row without baseline ratio must NOT unlock H1.
+    let g = eval_case(Some(120.0), None, false, true);
+    assert_eq!(g.verdict, GateVerdict::InsufficientData, "{}", g.detail);
+
+    // Unpaired forbid_unsafe row without baseline ratio must NOT unlock H1.
+    let g = eval_case(None, Some(220.0), true, false);
+    assert_eq!(g.verdict, GateVerdict::InsufficientData, "{}", g.detail);
+
+    // Regressed forbid_unsafe (0.50x) must fail even when pooled geomean (1.225x) >= 0.90x.
+    let g = eval_case(Some(50.0), Some(300.0), false, false);
+    assert_eq!(g.verdict, GateVerdict::Fail, "{}", g.detail);
+
+    // Regressed isolated_simd_asm (0.80x) must fail even when pooled geomean (1.549x) >= 0.90x.
+    let g = eval_case(Some(300.0), Some(80.0), false, false);
+    assert_eq!(g.verdict, GateVerdict::Fail, "{}", g.detail);
+
+    // Both tiers paired with ratio_vs_baseline and >= 0.90x passes cleanly.
+    let g = eval_case(Some(95.0), Some(240.0), true, false);
+    assert_eq!(g.verdict, GateVerdict::Pass, "{}", g.detail);
+    assert_eq!(g.sample_count, 2);
+}
+
+#[test]
+fn libimg_native_simd_adapter_and_paired_micro_kernel_oracles() {
+    use libimg_bench::adapters::{AdapterKind, resolve_adapter};
+    use libimg_bench::runner::{RunOptions, execute_run};
+
+    let root = repo_root();
+    let dir = tempfile::tempdir().unwrap();
+    let safe_bin = sample_binary(
+        "libimg-safe",
+        "libimg",
+        UnsafeTier::ForbidUnsafe,
+        FairnessTier::PureSafe,
+        false,
+    );
+    let simd_bin = sample_binary(
+        "libimg-native-simd",
+        "libimg",
+        UnsafeTier::IsolatedSimdAsm,
+        FairnessTier::MatchedLlvm,
+        false,
+    );
+    assert!(matches!(
+        resolve_adapter(&safe_bin, dir.path()).unwrap(),
+        Some(AdapterKind::LibimgSafe)
+    ));
+    let resolved_simd = resolve_adapter(&simd_bin, dir.path()).unwrap();
+    if cfg!(feature = "simd") {
+        assert!(matches!(resolved_simd, Some(AdapterKind::LibimgSimd)));
+    } else {
+        assert!(resolved_simd.is_none());
+        return;
+    }
+
+    let cache_dir = dir.path().join("corpus");
+    let work_dir = dir.path().join("work");
+    let db_path = dir.path().join("paired.sqlite");
+
+    // 1. Validate Class1 bit-exact `convert_f32` (`u8 -> rgba_f32 -> u8`) across all 4 adapters.
+    let c1_suite = dir.path().join("convert_f32.toml");
+    fs::write(
+        &c1_suite,
+        format!(
+            r#"schema_version = "libimg.bench.suite.v1"
+suite_id = "test_simd_convert_f32_class1"
+
+[inputs]
+manifest = "{manifest}"
+corpus_slice = "ci_fast"
+assets = ["syn_s0_gradient_ppm", "syn_s1_uialpha_png"]
+transport = {{ profile = "T_mem", api = "slice", rtt_ms = 0.0 }}
+
+[test]
+test_id = "t1.test_simd_convert_f32"
+tier = "micro_kernel"
+comparison_mode = "kernel_equivalent"
+math_contract = {{ working_precision = "f32", transfer_space = "linear", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }}
+protocol = {{ passes = ["timing", "oracle"], warmup_iters = 0, timed_runs = 1, min_sample_ms = 1, interleave_with_baseline = false }}
+oracle = {{ class = "Class1", reference_id = "libimg-bench-ref", metrics = ["exact_bit_mismatches"] }}
+safety_budget = {{ max_live_bytes = 268435456, max_total_bytes = 536870912, max_wall_ms = 10000 }}
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "convert_f32"
+
+[[test.operation.nodes]]
+id = "n2"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe", "libimg-native-simd", "image-rs-0.25", "libimg-bench-ref"]
+inner_threads_n = [1]
+backends = ["cpu"]
+require_matching_fairness_tier = false
+"#,
+            manifest = root.join("configs/bench/corpus.lock.toml").display()
+        ),
+    )
+    .unwrap();
+
+    let mk_opts = |trials_path: PathBuf, out_name: &str, filter_glob: Option<String>| RunOptions {
+        trials_path,
+        baselines_paths: vec![root.join("configs/bench/baselines")],
+        cache_dir: cache_dir.clone(),
+        work_dir: work_dir.clone(),
+        remote_work_dir: dir.path().join("remote"),
+        hosts: vec!["local".to_string()],
+        passes: vec!["timing".to_string(), "oracle".to_string()],
+        out_path: Some(dir.path().join(out_name)),
+        db_path: Some(db_path.clone()),
+        seed: Some(7),
+        tier_filter: None,
+        filter_glob,
+        allow_missing_binaries: false,
+    };
+
+    let c1_summary = execute_run(&mk_opts(c1_suite, "c1.jsonl", None)).unwrap();
+    assert_eq!(c1_summary.trials_executed, 8);
+    assert_eq!(c1_summary.trials_skipped, 0);
+    for r in &c1_summary.results {
+        assert!(r.fidelity.passed, "Class1 failed for {}", r.trial_id);
+        assert_eq!(r.fidelity.exact_bit_mismatches, Some(0));
+    }
+
+    // 2. Validate standalone `opchain` pairing (including `execute_image_rs` opchain support).
+    let op_suite = dir.path().join("opchain_paired.toml");
+    fs::write(
+        &op_suite,
+        format!(
+            r#"schema_version = "libimg.bench.suite.v1"
+suite_id = "test_simd_opchain_paired_class2"
+
+[inputs]
+manifest = "{manifest}"
+corpus_slice = "ci_fast"
+assets = ["syn_s1_uialpha_png"]
+transport = {{ profile = "T_mem", api = "slice", rtt_ms = 0.0 }}
+
+[test]
+test_id = "t1.test_simd_opchain_paired"
+tier = "micro_kernel"
+comparison_mode = "kernel_equivalent"
+math_contract = {{ working_precision = "f32", transfer_space = "linear", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }}
+protocol = {{ passes = ["timing", "oracle"], warmup_iters = 0, timed_runs = 1, min_sample_ms = 1, interleave_with_baseline = false }}
+oracle = {{ class = "Class2", reference_id = "libimg-bench-ref", metrics = ["max_abs_err", "rmse"], thresholds = {{ max_lsb = 1.01, max_rmse = 0.002 }} }}
+safety_budget = {{ max_live_bytes = 268435456, max_total_bytes = 536870912, max_wall_ms = 10000 }}
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "opchain"
+
+[[test.operation.nodes]]
+id = "n2"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe", "libimg-native-simd", "image-rs-0.25", "libimg-bench-ref"]
+inner_threads_n = [1]
+backends = ["cpu"]
+require_matching_fairness_tier = false
+"#,
+            manifest = root.join("configs/bench/corpus.lock.toml").display()
+        ),
+    )
+    .unwrap();
+    let op_summary = execute_run(&mk_opts(op_suite, "op.jsonl", None)).unwrap();
+    assert_eq!(op_summary.trials_executed, 4);
+    for r in &op_summary.results {
+        assert!(
+            r.fidelity.passed,
+            "opchain Class2 failed for {}: {:?}",
+            r.trial_id, r.fidelity
+        );
+    }
+
+    // 3. Validate canonical `ci_fast_libimg_simd_paired.toml` (opchain + blur Class2 <= 1 LSB).
+    let paired_summary = execute_run(&mk_opts(
+        root.join("configs/bench/suites/ci_fast_libimg_simd_paired.toml"),
+        "paired.jsonl",
+        Some("*syn_s0_gradient_ppm*".to_string()),
+    ))
+    .unwrap();
+    assert_eq!(paired_summary.trials_executed, 4);
+    assert_eq!(paired_summary.trials_skipped, 12);
+    assert!(paired_summary.skipped_binaries.is_empty());
+    for r in &paired_summary.results {
+        assert!(
+            r.fidelity.passed,
+            "Class2 failed for {}: {:?}",
+            r.trial_id, r.fidelity
+        );
+    }
+
+    // Both tiers must be paired with image-rs-0.25 in the report leaderboard.
+    let rep = generate_report(&ReportOptions {
+        db_path: Some(db_path),
+        baseline: Some("image-rs-0.25".to_string()),
+        check_hypotheses: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let h1 = rep.hypotheses.iter().find(|h| h.id == "H1").unwrap();
+    assert_ne!(h1.verdict, GateVerdict::InsufficientData, "{}", h1.detail);
+    assert_eq!(h1.sample_count, 8);
 }

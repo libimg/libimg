@@ -10,11 +10,13 @@ description = "Portable CPU capability dispatch, 4-path sparse tile kernel execu
 [features]
 default = []
 parallel = ["dep:rayon"]
+simd = ["dep:libimg-simd"]
 
 [dependencies]
 libimg-core.workspace = true
 libimg-ir.workspace = true
 libimg-ops.workspace = true
+libimg-simd = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 serde.workspace = true
 

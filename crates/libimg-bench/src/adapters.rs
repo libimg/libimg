@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub enum AdapterKind {
     LibimgSafe,
+    LibimgSimd,
     LibimgRaw,
     LibimgAgent,
     DenseNoopTile,
@@ -139,6 +140,18 @@ pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<Ad
         || binary.binary_id.starts_with("libimg-safe")
     {
         return Ok(Some(AdapterKind::LibimgSafe));
+    }
+
+    if binary.library_name == "libimg"
+        && matches!(
+            binary.unsafe_tier,
+            libimg_bench_schema::UnsafeTier::IsolatedSimdAsm
+        )
+    {
+        if libimg::CpuBackend::simd_compiled() {
+            return Ok(Some(AdapterKind::LibimgSimd));
+        }
+        return Ok(None);
     }
 
     // Check explicit executable in runtime_tuning or infer from library_name
@@ -262,13 +275,16 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
         u64::try_from(input_bytes.len()).unwrap_or(u64::MAX)
     };
 
-    // Sparse mask inputs (`LIMBMASK` v1): supported by LibimgSafe, DenseNoopTile, and ReferenceOracle.
+    // Sparse mask inputs (`LIMBMASK` v1): supported by LibimgSafe, LibimgSimd, DenseNoopTile, and ReferenceOracle.
     if let Some(mask_spec) = &input.mask
         && asset.format_family == "mask"
     {
         if !matches!(
             adapter,
-            AdapterKind::ReferenceOracle | AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile
+            AdapterKind::ReferenceOracle
+                | AdapterKind::LibimgSafe
+                | AdapterKind::LibimgSimd
+                | AdapterKind::DenseNoopTile
         ) {
             bail!(
                 "adapter '{}' does not support LIMBMASK inputs",
@@ -294,7 +310,7 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
     // Six-regime (R0-R5) multi-representation store & passive idle sync workloads (H4).
     if let Some(mr_spec) = &test.multi_rep {
         return match adapter {
-            AdapterKind::LibimgSafe => {
+            AdapterKind::LibimgSafe | AdapterKind::LibimgSimd => {
                 execute_libimg_multi_rep(input_bytes, mr_spec, &test.budget, produce_oracle_output)
             }
             AdapterKind::ReferenceOracle => {
@@ -311,13 +327,22 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
     }
 
     match adapter {
-        AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile => execute_libimg_safe(
+        AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile => execute_libimg_with_simd(
             asset_path,
             input_bytes,
             input,
             test,
-            &test.budget,
             threads,
+            false,
+            produce_oracle_output,
+        ),
+        AdapterKind::LibimgSimd => execute_libimg_with_simd(
+            asset_path,
+            input_bytes,
+            input,
+            test,
+            threads,
+            true,
             produce_oracle_output,
         ),
         AdapterKind::LibimgRaw => execute_libimg_raw(
@@ -464,6 +489,7 @@ fn execute_bomb_workload(
 
     match adapter {
         AdapterKind::LibimgSafe
+        | AdapterKind::LibimgSimd
         | AdapterKind::LibimgRaw
         | AdapterKind::LibimgAgent
         | AdapterKind::DenseNoopTile => {
@@ -793,7 +819,7 @@ pub fn supports_zero_preload_tstream(
     input: &InputSpec,
     test: &TestSpec,
 ) -> bool {
-    matches!(adapter, AdapterKind::LibimgSafe)
+    matches!(adapter, AdapterKind::LibimgSafe | AdapterKind::LibimgSimd)
         && input.transport.profile == TransportProfile::TStream
         && input.bomb_class.is_none()
         && test.multi_rep.is_none()
@@ -937,13 +963,18 @@ fn eval_mask_tiles(
     mask: &libimg::Mask,
     compiled: &libimg::CompiledOpChain,
     sparse: bool,
+    simd_enabled: bool,
     exec: Option<&libimg::RayonExecutor>,
 ) -> Result<(u64, u64)> {
     use libimg::hal::TileExecutor;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     const ORIG: [f32; 4] = [0.25, 0.5, 0.625, 1.0];
-    let backend = libimg::CpuBackend::new();
+    let backend = if simd_enabled {
+        libimg::CpuBackend::new_simd()
+    } else {
+        libimg::CpuBackend::new_safe()
+    };
     let (cols, rows) = mask.grid_dims();
 
     let eval_sparse_row = |ty: u32, tile_buf: &mut [[f32; 4]]| -> Result<(u64, u64)> {
@@ -1172,43 +1203,46 @@ fn execute_sparse_mask_workload(
         None
     };
 
+    let use_simd = matches!(adapter, AdapterKind::LibimgSimd);
     let t_exec = Instant::now();
-    let (acc, _px_eval) = eval_mask_tiles(&mask, &compiled, use_sparse, rayon_exec.as_ref())?;
+    let (acc, _px_eval) =
+        eval_mask_tiles(&mask, &compiled, use_sparse, use_simd, rayon_exec.as_ref())?;
     black_box(acc);
     let exec_ns = u64::try_from(t_exec.elapsed().as_nanos())
         .unwrap_or(1)
         .max(1);
     let total_ns = mask_build_ns.saturating_add(exec_ns);
 
-    let (speedup_vs_dense, overhead_at_full) =
-        if produce_oracle_output && matches!(adapter, AdapterKind::LibimgSafe) {
-            let rounds = if threads > 1 { 3usize } else { 1usize };
-            let mut sp_samples = Vec::with_capacity(rounds);
-            let mut dn_samples = Vec::with_capacity(rounds);
-            for _ in 0..rounds {
-                let ts = Instant::now();
-                let (a_s, _) = eval_mask_tiles(&mask, &compiled, true, rayon_exec.as_ref())?;
-                black_box(a_s);
-                sp_samples.push(u64::try_from(ts.elapsed().as_nanos()).unwrap_or(1).max(1));
+    let (speedup_vs_dense, overhead_at_full) = if produce_oracle_output
+        && matches!(adapter, AdapterKind::LibimgSafe | AdapterKind::LibimgSimd)
+    {
+        let rounds = if threads > 1 { 3usize } else { 1usize };
+        let mut sp_samples = Vec::with_capacity(rounds);
+        let mut dn_samples = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let ts = Instant::now();
+            let (a_s, _) = eval_mask_tiles(&mask, &compiled, true, use_simd, rayon_exec.as_ref())?;
+            black_box(a_s);
+            sp_samples.push(u64::try_from(ts.elapsed().as_nanos()).unwrap_or(1).max(1));
 
-                let td = Instant::now();
-                let (a_d, _) = eval_mask_tiles(&mask, &compiled, false, rayon_exec.as_ref())?;
-                black_box(a_d);
-                dn_samples.push(u64::try_from(td.elapsed().as_nanos()).unwrap_or(1).max(1));
-            }
-            sp_samples.sort_unstable();
-            dn_samples.sort_unstable();
-            let sp_tot = mask_build_ns.saturating_add(sp_samples[rounds / 2]);
-            let dn_tot = mask_build_ns.saturating_add(dn_samples[rounds / 2]);
-            let ovh = if (mask_spec.alpha - 1.0).abs() < 1e-6 {
-                Some((sp_tot as f64) / (dn_tot as f64))
-            } else {
-                None
-            };
-            (Some((dn_tot as f64) / (sp_tot as f64)), ovh)
+            let td = Instant::now();
+            let (a_d, _) = eval_mask_tiles(&mask, &compiled, false, use_simd, rayon_exec.as_ref())?;
+            black_box(a_d);
+            dn_samples.push(u64::try_from(td.elapsed().as_nanos()).unwrap_or(1).max(1));
+        }
+        sp_samples.sort_unstable();
+        dn_samples.sort_unstable();
+        let sp_tot = mask_build_ns.saturating_add(sp_samples[rounds / 2]);
+        let dn_tot = mask_build_ns.saturating_add(dn_samples[rounds / 2]);
+        let ovh = if (mask_spec.alpha - 1.0).abs() < 1e-6 {
+            Some((sp_tot as f64) / (dn_tot as f64))
         } else {
-            (None, None)
+            None
         };
+        (Some((dn_tot as f64) / (sp_tot as f64)), ovh)
+    } else {
+        (None, None)
+    };
 
     let tt = total_tiles.max(1) as f64;
     let frame_px = u64::from(width).saturating_mul(u64::from(height)).max(1);
@@ -1262,10 +1296,72 @@ fn execute_sparse_mask_workload(
     })
 }
 
+/// Applies the canonical 6-op `build_bench_opchain()` over an `image::Rgba32FImage`
+/// in idiomatic `image-rs` unfused per-stage form (in-place, zero extra allocations).
+fn apply_image_rs_bench_opchain(buf: &mut image::Rgba32FImage) {
+    let gain_ev = 2.0_f32.powf(0.25);
+    for px in buf.pixels_mut() {
+        px.0[0] *= gain_ev;
+        px.0[1] *= gain_ev;
+        px.0[2] *= gain_ev;
+    }
+    for px in buf.pixels_mut() {
+        px.0[0] *= 1.04;
+        px.0[1] *= 1.0;
+        px.0[2] *= 0.96;
+    }
+    let m = [
+        [1.02_f32, -0.01, 0.0],
+        [0.0, 1.01, -0.01],
+        [-0.01, 0.0, 1.03],
+    ];
+    for px in buf.pixels_mut() {
+        let [r, g, b, a] = px.0;
+        px.0 = [
+            m[0][0] * r + m[0][1] * g + m[0][2] * b,
+            m[1][0] * r + m[1][1] * g + m[1][2] * b,
+            m[2][0] * r + m[2][1] * g + m[2][2] * b,
+            a,
+        ];
+    }
+    let fma_mul = [0.98_f32, 0.99, 1.01, 1.0];
+    let fma_add = [0.005_f32, 0.0, -0.005, 0.0];
+    for px in buf.pixels_mut() {
+        for c in 0..4 {
+            px.0[c] = px.0[c].mul_add(fma_mul[c], fma_add[c]);
+        }
+    }
+    let add_v = [0.01_f32, 0.01, 0.01, 0.0];
+    for px in buf.pixels_mut() {
+        for (p, &a) in px.0.iter_mut().zip(add_v.iter()) {
+            *p += a;
+        }
+    }
+    let mul_v = [0.95_f32, 0.96, 0.97, 1.0];
+    for px in buf.pixels_mut() {
+        for (p, &m) in px.0.iter_mut().zip(mul_v.iter()) {
+            *p *= m;
+        }
+    }
+}
+
 fn apply_pipeline_ops(mut img: DynamicImage, ops: &[DagNodeSpec]) -> DynamicImage {
     for node in ops {
         match node.op.as_str() {
             "decode" | "sink_memory" => {}
+            "convert_f32" => {
+                let f32_buf = img.to_rgba32f();
+                black_box(f32_buf.as_raw().len());
+                img = DynamicImage::ImageRgba32F(f32_buf);
+            }
+            "opchain" | "stream_opchain" => {
+                let mut f32_buf = match img {
+                    DynamicImage::ImageRgba32F(b) => b,
+                    other => other.to_rgba32f(),
+                };
+                apply_image_rs_bench_opchain(&mut f32_buf);
+                img = DynamicImage::ImageRgba32F(f32_buf);
+            }
             "crop" => {
                 let x = node.params.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let y = node.params.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -1386,20 +1482,31 @@ fn execute_image_rs(
             )
         };
     let src_pixels = u64::from(decoded.width()).saturating_mul(u64::from(decoded.height()));
-    let has_post_ops = test
-        .operation
-        .nodes
-        .iter()
-        .any(|n| matches!(n.op.as_str(), "crop" | "resize" | "blur"));
+    let had_alpha = decoded.color().has_alpha();
+    let has_post_ops = test.operation.nodes.iter().any(|n| {
+        matches!(
+            n.op.as_str(),
+            "crop" | "resize" | "blur" | "opchain" | "stream_opchain" | "convert_f32"
+        )
+    });
 
-    if asset.format_family == "exr" && !has_post_ops {
-        let w = decoded.width();
-        let h = decoded.height();
-        let has_alpha = decoded.color().has_alpha();
-        let (channels, f32_samples) = if has_alpha {
-            (4u32, decoded.to_rgba32f().into_raw())
+    if asset.format_family == "exr" {
+        let img = if has_post_ops {
+            apply_pipeline_ops(decoded, &test.operation.nodes)
         } else {
-            (3u32, decoded.to_rgb32f().into_raw())
+            decoded
+        };
+        let w = img.width();
+        let h = img.height();
+        let force_rgba = test
+            .operation
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op.as_str(), "opchain" | "stream_opchain" | "convert_f32"));
+        let (channels, f32_samples) = if had_alpha || force_rgba {
+            (4u32, img.to_rgba32f().into_raw())
+        } else {
+            (3u32, img.to_rgb32f().into_raw())
         };
         let mut raw_bytes = Vec::with_capacity(f32_samples.len().saturating_mul(4));
         for &v in &f32_samples {
@@ -1433,12 +1540,20 @@ fn execute_image_rs(
         });
     }
 
-    let img = apply_pipeline_ops(decoded, &test.operation.nodes);
+    let img = if test.math_contract.working_precision == "f32"
+        && test.operation.nodes.iter().any(|n| n.op == "blur")
+    {
+        apply_pipeline_ops(
+            DynamicImage::ImageRgba32F(decoded.to_rgba32f()),
+            &test.operation.nodes,
+        )
+    } else {
+        apply_pipeline_ops(decoded, &test.operation.nodes)
+    };
 
     let w = img.width();
     let h = img.height();
-    let has_alpha = img.color().has_alpha();
-    let (channels, raw) = if has_alpha {
+    let (channels, raw) = if had_alpha {
         (4u32, img.to_rgba8().into_raw())
     } else {
         (3u32, img.to_rgb8().into_raw())
@@ -1541,9 +1656,11 @@ fn execute_libimg_stream(
     input: &InputSpec,
     test: &TestSpec,
     lib_budget: &libimg::ResourceBudget,
+    simd_enabled: bool,
     produce_oracle_output: bool,
 ) -> Result<WorkloadOutcome> {
-    let mut pipeline = libimg::StreamPipeline::new(lib_budget.clone())?;
+    let mut pipeline =
+        libimg::StreamPipeline::new(lib_budget.clone())?.with_simd_enabled(simd_enabled);
     if test
         .operation
         .nodes
@@ -3185,26 +3302,32 @@ fn execute_reference_multi_rep(
     })
 }
 
-fn execute_libimg_safe(
+fn execute_libimg_with_simd(
     asset_path: &Path,
     input_bytes: &[u8],
     input: &InputSpec,
     test: &TestSpec,
-    budget: &ResourceBudget,
     threads: u32,
+    simd_enabled: bool,
     produce_oracle_output: bool,
 ) -> Result<WorkloadOutcome> {
     let asset = &input.assets[0];
-    let lib_budget = to_libimg_budget(budget);
+    let lib_budget = to_libimg_budget(&test.budget);
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+    let self_kind = if simd_enabled {
+        AdapterKind::LibimgSimd
+    } else {
+        AdapterKind::LibimgSafe
+    };
 
-    if supports_zero_preload_tstream(&AdapterKind::LibimgSafe, input, test) {
+    if supports_zero_preload_tstream(&self_kind, input, test) {
         return execute_libimg_stream(
             asset_path,
             input_bytes,
             input,
             test,
             &lib_budget,
+            simd_enabled,
             produce_oracle_output,
         );
     }
@@ -3282,78 +3405,126 @@ fn execute_libimg_safe(
         return execute_raw_unpack_libimg(input_bytes, asset, &lib_budget, produce_oracle_output);
     }
 
-    let ctx = libimg::ImgContext::new(lib_budget.clone())?;
+    let ctx = libimg::ImgContext::new(lib_budget.clone())?.with_simd_enabled(simd_enabled);
     let decoded = ctx.decode_bytes(input_bytes)?;
     let src_pixels = u64::from(decoded.spec.width).saturating_mul(u64::from(decoded.spec.height));
 
-    if test.operation.nodes.iter().any(|n| n.op == "opchain") {
-        let chain = build_bench_opchain();
-        let compiled = chain.compile_with_budget(&lib_budget)?;
-        let w = decoded.spec.width;
-        let h = decoded.spec.height;
-        let mask = libimg::Mask::new_full((w, h), libimg::AlphaPrecision::U8, &lib_budget)?;
-        let backend = libimg::CpuBackend::new();
-        let mut rgba = decoded.to_rgba_f32()?;
+    let has_native_f32_ops = test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op.as_str(), "opchain" | "convert_f32" | "blur"));
+    let has_legacy_geom_ops = test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op.as_str(), "crop" | "resize"));
+
+    if has_native_f32_ops && !has_legacy_geom_ops {
+        let backend = ctx.backend();
         let rayon_exec = if threads > 1 {
             Some(libimg::RayonExecutor::new(threads as usize)?)
         } else {
             None
         };
         let seq_exec = libimg::SequentialExecutor::new();
-        {
-            let mut view = libimg::ImageViewF32Mut::new(w, h, &mut rgba)?;
-            if let Some(ref exec) = rayon_exec {
-                backend.execute_opchain_f32(&mut view, &mask, &compiled, exec)?;
-            } else {
-                backend.execute_opchain_f32(&mut view, &mask, &compiled, &seq_exec)?;
-            }
-        }
-        let out_img =
-            libimg::DecodedImage::from_rgba_f32(decoded.spec.clone(), decoded.capabilities, &rgba)?;
+        let w = decoded.spec.width;
+        let h = decoded.spec.height;
+        let mut rgba = ctx.image_to_rgba_f32(&decoded)?;
+        let mut compiled_for_fusion: Option<(libimg::OpChain, libimg::CompiledOpChain)> = None;
+        let pure_opchain = test
+            .operation
+            .nodes
+            .iter()
+            .all(|n| matches!(n.op.as_str(), "decode" | "opchain" | "sink_memory"));
 
-        let (fusion_speedup, dram_amplification) = if produce_oracle_output {
-            let base_rgba = decoded.to_rgba_f32()?;
-            let mut fused_ns = [0u64; 3];
-            let mut unfused_ns = [0u64; 3];
-            let stage_chains: Vec<libimg::CompiledOpChain> = chain
-                .ops
-                .iter()
-                .cloned()
-                .map(|op| libimg::OpChain::from_ops(vec![op])?.compile_with_budget(&lib_budget))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for i in 0..3 {
-                let mut f_buf = base_rgba.clone();
-                let tf = Instant::now();
-                let mut view_f = libimg::ImageViewF32Mut::new(w, h, &mut f_buf)?;
-                if let Some(ref exec) = rayon_exec {
-                    backend.execute_opchain_f32(&mut view_f, &mask, &compiled, exec)?;
-                } else {
-                    backend.execute_opchain_f32(&mut view_f, &mask, &compiled, &seq_exec)?;
-                }
-                black_box(view_f.pixels.len());
-                fused_ns[i] = u64::try_from(tf.elapsed().as_nanos()).unwrap_or(1).max(1);
-
-                let mut u_buf = base_rgba.clone();
-                let tu = Instant::now();
-                let mut view_u = libimg::ImageViewF32Mut::new(w, h, &mut u_buf)?;
-                for sc in &stage_chains {
+        for node in &test.operation.nodes {
+            match node.op.as_str() {
+                "decode" | "sink_memory" | "convert_f32" => {}
+                "opchain" => {
+                    let chain = build_bench_opchain();
+                    let compiled = chain.compile_with_budget(&lib_budget)?;
+                    let mask =
+                        libimg::Mask::new_full((w, h), libimg::AlphaPrecision::U8, &lib_budget)?;
+                    let mut view = libimg::ImageViewF32Mut::new(w, h, &mut rgba)?;
                     if let Some(ref exec) = rayon_exec {
-                        backend.execute_opchain_f32(&mut view_u, &mask, sc, exec)?;
+                        backend.execute_opchain_f32(&mut view, &mask, &compiled, exec)?;
                     } else {
-                        backend.execute_opchain_f32(&mut view_u, &mask, sc, &seq_exec)?;
+                        backend.execute_opchain_f32(&mut view, &mask, &compiled, &seq_exec)?;
+                    }
+                    if pure_opchain {
+                        compiled_for_fusion = Some((chain, compiled));
                     }
                 }
-                black_box(view_u.pixels.len());
-                unfused_ns[i] = u64::try_from(tu.elapsed().as_nanos()).unwrap_or(1).max(1);
+                "blur" => {
+                    let sigma = node
+                        .params
+                        .get("sigma")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1.0) as f32;
+                    let op = libimg::SpatialOp::SeparableGaussian {
+                        sigma,
+                        border: libimg::BorderMode::Clamp,
+                    };
+                    let view = libimg::ImageViewF32::new(w, h, &rgba)?;
+                    let (_, _, next) = if let Some(ref exec) = rayon_exec {
+                        backend.execute_spatial_op_f32_with(&view, &op, exec)?
+                    } else {
+                        backend.execute_spatial_op_f32_with(&view, &op, &seq_exec)?
+                    };
+                    rgba = next;
+                }
+                _ => {}
             }
-            fused_ns.sort_unstable();
-            unfused_ns.sort_unstable();
-            let speedup = (unfused_ns[1] as f64) / (fused_ns[1] as f64);
-            let dram_amp = compiled.stage_count().max(1) as f64;
-            (Some(speedup), Some(dram_amp))
-        } else {
-            (None, None)
-        };
+        }
+
+        let out_img = ctx.image_from_rgba_f32(decoded.spec.clone(), decoded.capabilities, &rgba)?;
+
+        let (fusion_speedup, dram_amplification) =
+            if produce_oracle_output && let Some((chain, compiled)) = compiled_for_fusion {
+                let mask = libimg::Mask::new_full((w, h), libimg::AlphaPrecision::U8, &lib_budget)?;
+                let base_rgba = ctx.image_to_rgba_f32(&decoded)?;
+                let mut fused_ns = [0u64; 3];
+                let mut unfused_ns = [0u64; 3];
+                let stage_chains: Vec<libimg::CompiledOpChain> = chain
+                    .ops
+                    .iter()
+                    .cloned()
+                    .map(|op| libimg::OpChain::from_ops(vec![op])?.compile_with_budget(&lib_budget))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for i in 0..3 {
+                    let mut f_buf = base_rgba.clone();
+                    let tf = Instant::now();
+                    let mut view_f = libimg::ImageViewF32Mut::new(w, h, &mut f_buf)?;
+                    if let Some(ref exec) = rayon_exec {
+                        backend.execute_opchain_f32(&mut view_f, &mask, &compiled, exec)?;
+                    } else {
+                        backend.execute_opchain_f32(&mut view_f, &mask, &compiled, &seq_exec)?;
+                    }
+                    black_box(view_f.pixels.len());
+                    fused_ns[i] = u64::try_from(tf.elapsed().as_nanos()).unwrap_or(1).max(1);
+
+                    let mut u_buf = base_rgba.clone();
+                    let tu = Instant::now();
+                    let mut view_u = libimg::ImageViewF32Mut::new(w, h, &mut u_buf)?;
+                    for sc in &stage_chains {
+                        if let Some(ref exec) = rayon_exec {
+                            backend.execute_opchain_f32(&mut view_u, &mask, sc, exec)?;
+                        } else {
+                            backend.execute_opchain_f32(&mut view_u, &mask, sc, &seq_exec)?;
+                        }
+                    }
+                    black_box(view_u.pixels.len());
+                    unfused_ns[i] = u64::try_from(tu.elapsed().as_nanos()).unwrap_or(1).max(1);
+                }
+                fused_ns.sort_unstable();
+                unfused_ns.sort_unstable();
+                let speedup = (unfused_ns[1] as f64) / (fused_ns[1] as f64);
+                let dram_amp = compiled.stage_count().max(1) as f64;
+                (Some(speedup), Some(dram_amp))
+            } else {
+                (None, None)
+            };
 
         return finalize_decoded_libimg_outcome(
             out_img,
@@ -3366,12 +3537,7 @@ fn execute_libimg_safe(
         );
     }
 
-    let has_post_ops = test
-        .operation
-        .nodes
-        .iter()
-        .any(|n| matches!(n.op.as_str(), "crop" | "resize" | "blur"));
-    if has_post_ops {
+    if has_legacy_geom_ops {
         let dyn_img = decoded_image_to_dynamic(&decoded)?;
         let transformed = apply_pipeline_ops(dyn_img, &test.operation.nodes);
         let w = transformed.width();
@@ -3718,6 +3884,11 @@ fn execute_reference_codec(
         .nodes
         .iter()
         .any(|n| n.op == "opchain" || n.op == "stream_opchain")
+        && !test
+            .operation
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op.as_str(), "crop" | "resize" | "blur"))
     {
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(effective_budget.max_live_bytes);
@@ -4604,13 +4775,13 @@ fn execute_libimg_agent(
                                     if !plan.verdict.is_pass() {
                                         bail!("agent dry_run verdict failed");
                                     }
-                                    execute_libimg_safe(
+                                    execute_libimg_with_simd(
                                         Path::new(""),
                                         input_bytes,
                                         input,
                                         test,
-                                        budget,
                                         threads.max(1),
+                                        false,
                                         false,
                                     )
                                     .map(|_| ())

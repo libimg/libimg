@@ -1,0 +1,45 @@
+schema_version = "libimg.bench.suite.v1"
+suite_id = "ci_fast_libimg_simd_paired_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "ci_fast"
+assets = [
+  "syn_s0_gradient_ppm",
+  "syn_s1_uialpha_png",
+  "syn_s2_noise_png",
+  "syn_strip_65536x2_ppm",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t1.ci_fast_libimg_simd_paired_kernels"
+tier = "micro_kernel"
+comparison_mode = "kernel_equivalent"
+math_contract = { working_precision = "f32", transfer_space = "linear", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "pmu_energy", "oracle"], warmup_iters = 2, timed_runs = 7, min_sample_ms = 30, interleave_with_baseline = true }
+oracle = { class = "Class2", reference_id = "libimg-bench-ref", metrics = ["max_abs_err", "rmse"], thresholds = { max_lsb = 1.01, max_rmse = 0.002 } }
+safety_budget = { max_live_bytes = 268435456, max_total_bytes = 536870912, max_wall_ms = 10000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "opchain"
+
+[[test.operation.nodes]]
+id = "n2"
+op = "blur"
+sigma = 4.0
+
+[[test.operation.nodes]]
+id = "n3"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe", "libimg-native-simd", "image-rs-0.25", "libimg-bench-ref"]
+inner_threads_n = [1]
+backends = ["cpu"]
+require_matching_fairness_tier = false

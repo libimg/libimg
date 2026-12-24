@@ -1,9 +1,13 @@
 use libimg_core::{ImgError, ImgResult};
 use libimg_ir::mask::row_valid_mask;
+#[cfg(feature = "simd")]
+use libimg_ir::opchain::CompiledStage;
 use libimg_ir::{
     AlphaSlab, CompiledOpChain, ImageViewF32, ImageViewF32Mut, MASK_TILE_EDGE, Mask, SpanCtx,
     TileState,
 };
+#[cfg(feature = "simd")]
+use libimg_ops::{BorderMode, spatial::gaussian_kernel_1d};
 use libimg_ops::{Op, PorterDuff, SpatialOp};
 use serde::{Deserialize, Serialize};
 
@@ -180,23 +184,48 @@ impl ExecutionStats {
 }
 
 /// Portable CPU capability-dispatched 4-path sparse tile kernel backend.
+///
+/// By default ([`CpuBackend::new`] / [`CpuBackend::new_safe`]), execution stays strictly on the
+/// `#![forbid(unsafe_code)]` portable path even when `libimg-hal/simd` is compiled in. Call
+/// [`CpuBackend::new_simd`] or [`CpuBackend::with_simd_enabled`] to opt into the isolated
+/// `libimg-simd` kernels (`UnsafeTier::IsolatedSimdAsm`).
 #[derive(Debug, Clone, Copy)]
 pub struct CpuBackend {
     pub capabilities: CpuCapabilities,
     pub config: TileKernelConfig,
+    simd_enabled: bool,
 }
 
 impl Default for CpuBackend {
     fn default() -> Self {
-        Self::new()
+        Self::new_safe()
     }
 }
 
 impl CpuBackend {
+    /// Construct a default portable safe [`CpuBackend`] (equivalent to [`Self::new_safe`]).
     pub fn new() -> Self {
+        Self::new_safe()
+    }
+
+    /// Construct a [`CpuBackend`] pinned to the portable `#![forbid(unsafe_code)]` path,
+    /// keeping `libimg-safe` strictly separable from `libimg-native-simd` in the same binary.
+    pub fn new_safe() -> Self {
         Self {
             capabilities: CpuCapabilities::detect(),
             config: TileKernelConfig::default(),
+            simd_enabled: false,
+        }
+    }
+
+    /// Construct a [`CpuBackend`] that dispatches hot pixel, mask, and separable stencil kernels
+    /// through `libimg-simd` when compiled with the `simd` feature (falls back cleanly to the
+    /// portable safe path when compiled without `simd`).
+    pub fn new_simd() -> Self {
+        Self {
+            capabilities: CpuCapabilities::detect(),
+            config: TileKernelConfig::default(),
+            simd_enabled: Self::simd_compiled(),
         }
     }
 
@@ -204,7 +233,145 @@ impl CpuBackend {
         Self {
             capabilities,
             config,
+            simd_enabled: false,
         }
+    }
+
+    /// Return `self` with isolated `libimg-simd` dispatch enabled or disabled (clamped to `false`
+    /// when `libimg-hal` is compiled without the `simd` feature).
+    #[must_use]
+    #[inline]
+    pub const fn with_simd_enabled(mut self, enabled: bool) -> Self {
+        self.simd_enabled = enabled && Self::simd_compiled();
+        self
+    }
+
+    /// Toggle isolated `libimg-simd` dispatch in place (clamped to `false` when `libimg-hal` is
+    /// compiled without the `simd` feature).
+    #[inline]
+    pub fn set_simd_enabled(&mut self, enabled: bool) {
+        self.simd_enabled = enabled && Self::simd_compiled();
+    }
+
+    /// Returns `true` when this backend instance will dispatch to isolated `libimg-simd` kernels.
+    #[inline]
+    pub const fn simd_enabled(&self) -> bool {
+        self.simd_enabled
+    }
+
+    /// Returns `true` when `libimg-hal` was compiled with the `simd` Cargo feature.
+    #[inline]
+    pub const fn simd_compiled() -> bool {
+        cfg!(feature = "simd")
+    }
+
+    /// Convert packed RGBA `u8` bytes (`4 * n`) into normalized `[0.0, 1.0]` RGBA `f32` pixels.
+    #[inline]
+    pub fn rgba_u8_to_f32(&self, src: &[u8], dst: &mut [[f32; 4]]) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::rgba_u8_to_f32(src, dst);
+            return;
+        }
+        let n = dst.len().min(src.len() / 4);
+        for (px, out) in src[..n * 4].chunks_exact(4).zip(dst[..n].iter_mut()) {
+            *out = [
+                f32::from(px[0]) / 255.0,
+                f32::from(px[1]) / 255.0,
+                f32::from(px[2]) / 255.0,
+                f32::from(px[3]) / 255.0,
+            ];
+        }
+    }
+
+    /// Expand packed RGB `u8` bytes (`3 * n`) into normalized `[0.0, 1.0]` RGBA `f32` pixels
+    /// with opaque alpha `1.0`.
+    #[inline]
+    pub fn rgb_u8_to_rgba_f32(&self, src: &[u8], dst: &mut [[f32; 4]]) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::rgb_u8_to_rgba_f32(src, dst);
+            return;
+        }
+        let n = dst.len().min(src.len() / 3);
+        for (px, out) in src[..n * 3].chunks_exact(3).zip(dst[..n].iter_mut()) {
+            *out = [
+                f32::from(px[0]) / 255.0,
+                f32::from(px[1]) / 255.0,
+                f32::from(px[2]) / 255.0,
+                1.0,
+            ];
+        }
+    }
+
+    /// Quantize normalized RGBA `f32` pixels into packed RGBA `u8` bytes (`4 * n`), clamping to
+    /// `[0.0, 1.0]` (`NaN -> 0`) and rounding ties away from zero.
+    #[inline]
+    pub fn rgba_f32_to_u8(&self, src: &[[f32; 4]], dst: &mut [u8]) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::rgba_f32_to_u8(src, dst);
+            return;
+        }
+        let n = src.len().min(dst.len() / 4);
+        for (px, out) in src[..n].iter().zip(dst[..n * 4].chunks_exact_mut(4)) {
+            out[0] = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[1] = (px[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[2] = (px[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[3] = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    /// Quantize normalized RGBA `f32` pixels into packed RGB `u8` bytes (`3 * n`, dropping alpha),
+    /// clamping to `[0.0, 1.0]` (`NaN -> 0`) and rounding ties away from zero.
+    #[inline]
+    pub fn rgba_f32_to_rgb_u8(&self, src: &[[f32; 4]], dst: &mut [u8]) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::rgba_f32_to_rgb_u8(src, dst);
+            return;
+        }
+        let n = src.len().min(dst.len() / 3);
+        for (px, out) in src[..n].iter().zip(dst[..n * 3].chunks_exact_mut(3)) {
+            out[0] = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[1] = (px[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[2] = (px[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    /// Evaluate a compiled [`CompiledOpChain`] in place across an unmasked RGBA `f32` span,
+    /// dispatching affine/matrix stages to `libimg-simd` when [`Self::simd_enabled`] is active.
+    #[inline]
+    pub fn eval_opchain_span_inplace(
+        &self,
+        chain: &CompiledOpChain,
+        y: u32,
+        x_start: u32,
+        row: &mut [[f32; 4]],
+    ) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            eval_opchain_span_simd(chain, y, x_start, row);
+            return;
+        }
+        chain.eval_span_inplace(y, x_start, row);
+    }
+
+    /// Apply clamped-border horizontal 1D convolution across an RGBA `f32` row, dispatching to
+    /// `libimg-simd` when [`Self::simd_enabled`] is active.
+    #[inline]
+    pub fn convolve_h_rgba_f32(
+        &self,
+        src_row: &[[f32; 4]],
+        dst_row: &mut [[f32; 4]],
+        kernel: &[f32],
+    ) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::convolve_h_rgba_f32(src_row, dst_row, kernel);
+            return;
+        }
+        convolve_h_rgba_f32_safe(src_row, dst_row, kernel);
     }
 
     /// Execute a compiled [`CompiledOpChain`] over an RGBA `f32` image view using
@@ -249,9 +416,27 @@ impl CpuBackend {
             .collect();
 
         let width = view.width;
+        let coord_dependent = chain.has_coord_dependent_stage();
         executor.for_each_mut_band(&mut paired, &|ty_idx, (band_pixels, stats)| {
             let ty = ty_idx as u32;
             let row_stride = width as usize;
+            #[cfg(feature = "simd")]
+            if self.simd_enabled
+                && (0..cols).all(|tx| mask.tile_tag(tx, ty).state() == TileState::Full)
+            {
+                let y0 = ty * MASK_TILE_EDGE;
+                if coord_dependent {
+                    for (ly, row) in band_pixels.chunks_exact_mut(row_stride).enumerate() {
+                        eval_opchain_span_simd(chain, y0 + (ly as u32), 0, row);
+                    }
+                } else {
+                    eval_opchain_span_simd(chain, y0, 0, band_pixels);
+                }
+                stats.tiles_full += cols as usize;
+                stats.pixels_evaluated += band_pixels.len() as u64;
+                return;
+            }
+            let _ = coord_dependent;
             for tx in 0..cols {
                 let st = self.process_tile_in_band(tx, ty, mask, chain, band_pixels, row_stride);
                 stats.merge(&st);
@@ -367,7 +552,7 @@ impl CpuBackend {
                     let gy = y0 + ly as u32;
                     let off = ly * row_stride_px + x_buf_offset;
                     let row = &mut pixels[off..off + vw_us];
-                    eval_full_row_chunked(chain, gy, x0, row);
+                    self.eval_opchain_span_inplace(chain, gy, x0, row);
                     stats.pixels_evaluated += vw as u64;
                 }
             }
@@ -387,7 +572,7 @@ impl CpuBackend {
 
                     if word == row_mask {
                         stats.partial_binary_coherent_rows += 1;
-                        eval_full_row_chunked(chain, gy, x0, row);
+                        self.eval_opchain_span_inplace(chain, gy, x0, row);
                         stats.pixels_evaluated += vw as u64;
                         continue;
                     }
@@ -403,7 +588,7 @@ impl CpuBackend {
 
                     if use_branchless {
                         stats.partial_binary_branchless_rows += 1;
-                        eval_binary_row_branchless(chain, gy, x0, word, row);
+                        eval_binary_row_branchless(self, chain, gy, x0, word, row);
                         stats.pixels_evaluated += vw as u64;
                     } else {
                         stats.partial_binary_coherent_rows += 1;
@@ -411,7 +596,12 @@ impl CpuBackend {
                         while rem != 0 {
                             let rx = rem.trailing_zeros() as usize;
                             let len = (rem >> rx).trailing_ones() as usize;
-                            chain.eval_span_inplace(gy, x0 + rx as u32, &mut row[rx..rx + len]);
+                            self.eval_opchain_span_inplace(
+                                chain,
+                                gy,
+                                x0 + rx as u32,
+                                &mut row[rx..rx + len],
+                            );
                             stats.pixels_evaluated += len as u64;
                             let clear = if len >= 64 {
                                 u64::MAX
@@ -427,6 +617,8 @@ impl CpuBackend {
                 stats.tiles_partial_alpha = 1;
                 let sidx = tag.slab_index();
                 let mut alpha_f32 = [0.0f32; 64];
+                #[cfg(feature = "simd")]
+                let mut fringe_scratch = [[0.0f32; 4]; 64];
 
                 for ly in 0..vh_us {
                     let gy = y0 + ly as u32;
@@ -436,18 +628,7 @@ impl CpuBackend {
                     let (all_zero, all_max) = match mask.alpha_slab() {
                         AlphaSlab::U8(slab) => {
                             let src = &slab[sidx][ly * 64..ly * 64 + vw_us];
-                            let mut az = true;
-                            let mut am = true;
-                            for (i, &a) in src.iter().enumerate() {
-                                if a != 0 {
-                                    az = false;
-                                }
-                                if a != u8::MAX {
-                                    am = false;
-                                }
-                                alpha_f32[i] = f32::from(a) * (1.0 / 255.0);
-                            }
-                            (az, am)
+                            self.scan_alpha_u8(src, &mut alpha_f32[..vw_us])
                         }
                         AlphaSlab::U16(slab) => {
                             let src = &slab[sidx][ly * 64..ly * 64 + vw_us];
@@ -470,10 +651,23 @@ impl CpuBackend {
                         stats.partial_alpha_zero_rows += 1;
                     } else if all_max {
                         stats.partial_alpha_full_rows += 1;
-                        eval_full_row_chunked(chain, gy, x0, row);
+                        self.eval_opchain_span_inplace(chain, gy, x0, row);
                         stats.pixels_evaluated += vw as u64;
                     } else {
                         stats.partial_alpha_fringe_rows += 1;
+                        #[cfg(feature = "simd")]
+                        if self.simd_enabled {
+                            fringe_scratch[..vw_us].copy_from_slice(row);
+                            eval_opchain_span_simd(chain, gy, x0, &mut fringe_scratch[..vw_us]);
+                            libimg_simd::masked_lerp_rgba_f32(
+                                row,
+                                &fringe_scratch[..vw_us],
+                                &alpha_f32[..vw_us],
+                            );
+                        } else {
+                            chain.eval_span_masked_alpha(gy, x0, row, &alpha_f32[..vw_us]);
+                        }
+                        #[cfg(not(feature = "simd"))]
                         chain.eval_span_masked_alpha(gy, x0, row, &alpha_f32[..vw_us]);
                         stats.pixels_evaluated += vw as u64;
                     }
@@ -608,18 +802,7 @@ impl CpuBackend {
                             let (az, am) = match mask.alpha_slab() {
                                 AlphaSlab::U8(slab) => {
                                     let src = &slab[sidx][ly * 64..ly * 64 + vw_us];
-                                    let mut z = true;
-                                    let mut m = true;
-                                    for (i, &a) in src.iter().enumerate() {
-                                        if a != 0 {
-                                            z = false;
-                                        }
-                                        if a != u8::MAX {
-                                            m = false;
-                                        }
-                                        alpha_buf[i] = f32::from(a) * (1.0 / 255.0);
-                                    }
-                                    (z, m)
+                                    self.scan_alpha_u8(src, &mut alpha_buf[..vw_us])
                                 }
                                 AlphaSlab::U16(slab) => {
                                     let src = &slab[sidx][ly * 64..ly * 64 + vw_us];
@@ -657,6 +840,27 @@ impl CpuBackend {
                                 continue;
                             }
                             stats.partial_alpha_fringe_rows += 1;
+                            #[cfg(feature = "simd")]
+                            if self.simd_enabled {
+                                orig_buf[..vw_us].copy_from_slice(row);
+                                span_fn(
+                                    SpanCtx {
+                                        y: gy,
+                                        x_start: x0,
+                                        len: vw,
+                                        tile_tx: tx,
+                                        tile_ty: ty,
+                                    },
+                                    &mut orig_buf[..vw_us],
+                                );
+                                libimg_simd::masked_lerp_rgba_f32(
+                                    row,
+                                    &orig_buf[..vw_us],
+                                    &alpha_buf[..vw_us],
+                                );
+                                stats.pixels_evaluated += vw as u64;
+                                continue;
+                            }
                             orig_buf[..vw_us].copy_from_slice(row);
                             span_fn(
                                 SpanCtx {
@@ -694,7 +898,7 @@ impl CpuBackend {
     }
 
     /// Execute a single validated [`Op`] over `view` masked by `mask`, delegating per-pixel
-    /// semantics to `libimg-ops` without intermediate compilation overhead.
+    /// semantics to `libimg-ops` (or `libimg-simd` when [`Self::simd_enabled`] is active).
     pub fn execute_op_f32<E: TileExecutor + ?Sized>(
         &self,
         view: &mut ImageViewF32Mut<'_>,
@@ -703,6 +907,15 @@ impl CpuBackend {
         executor: &E,
     ) -> ImgResult<ExecutionStats> {
         op.validate()?;
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            return self.execute_span_fn_f32(
+                view,
+                mask,
+                &|ctx, span| eval_single_op_span_simd(op, ctx.y, ctx.x_start, span),
+                executor,
+            );
+        }
         self.execute_span_fn_f32(
             view,
             mask,
@@ -711,13 +924,54 @@ impl CpuBackend {
         )
     }
 
-    /// Execute a [`SpatialOp`] over `src` via `libimg-ops`.
+    /// Execute a [`SpatialOp`] over `src` via `libimg-ops` (or isolated `libimg-simd` stencil
+    /// kernels when [`Self::simd_enabled`] is active).
     pub fn execute_spatial_op_f32(
         &self,
         src: &ImageViewF32<'_>,
         op: &SpatialOp,
     ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
+        self.execute_spatial_op_f32_with(src, op, &crate::exec::SequentialExecutor::new())
+    }
+
+    /// Execute a [`SpatialOp`] over `src` using the supplied [`TileExecutor`] (parallelizing
+    /// separable clamped blurs across horizontal bands when `executor.max_workers() > 1` and
+    /// dispatching row kernels through `libimg-simd` when [`Self::simd_enabled`] is active).
+    pub fn execute_spatial_op_f32_with<E: TileExecutor + ?Sized>(
+        &self,
+        src: &ImageViewF32<'_>,
+        op: &SpatialOp,
+        executor: &E,
+    ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled
+            && let Some(res) = try_execute_spatial_op_simd(src, op, executor)?
+        {
+            return Ok(res);
+        }
+        let _ = executor;
         op.apply_rgba_f32(src.width, src.height, src.pixels)
+    }
+
+    #[inline]
+    fn scan_alpha_u8(&self, src: &[u8], dst: &mut [f32]) -> (bool, bool) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            return libimg_simd::alpha_u8_to_f32_scan(src, dst);
+        }
+        let n = src.len().min(dst.len());
+        let mut az = true;
+        let mut am = true;
+        for (i, &a) in src[..n].iter().enumerate() {
+            if a != 0 {
+                az = false;
+            }
+            if a != u8::MAX {
+                am = false;
+            }
+            dst[i] = f32::from(a) * (1.0 / 255.0);
+        }
+        (az, am)
     }
 
     /// Execute masked premultiplied [`PorterDuff`] compositing (`src` onto `dst`) across active
@@ -755,16 +1009,38 @@ impl CpuBackend {
     }
 }
 
-/// Unmasked autovectorizable SIMD-friendly row loop in 16-pixel / 8-pixel chunks.
-#[inline]
-fn eval_full_row_chunked(chain: &CompiledOpChain, y: u32, x0: u32, row: &mut [[f32; 4]]) {
-    chain.eval_span_inplace(y, x0, row);
+/// Safe portable horizontal clamped-border 1D convolution fallback for [`CpuBackend::convolve_h_rgba_f32`].
+fn convolve_h_rgba_f32_safe(src_row: &[[f32; 4]], dst_row: &mut [[f32; 4]], kernel: &[f32]) {
+    let n = src_row.len().min(dst_row.len());
+    if n == 0 {
+        return;
+    }
+    if kernel.is_empty() {
+        dst_row[..n].fill([0.0; 4]);
+        return;
+    }
+    let radius = (kernel.len() / 2) as isize;
+    let max_x = (src_row.len() - 1) as isize;
+    for (x, out) in dst_row[..n].iter_mut().enumerate() {
+        let mut acc = [0.0f32; 4];
+        let xi = x as isize;
+        for (ki, &w) in kernel.iter().enumerate() {
+            let sx = (xi + (ki as isize) - radius).clamp(0, max_x) as usize;
+            let px = src_row[sx];
+            acc[0] += px[0] * w;
+            acc[1] += px[1] * w;
+            acc[2] += px[2] * w;
+            acc[3] += px[3] * w;
+        }
+        *out = acc;
+    }
 }
 
 /// Branchless vector select path for high-transition dithered `PartialBinary` rows.
-/// Evaluates `CompiledOpChain` in 8-pixel register chunks and blends bit-identically with `word`.
+/// Evaluates `CompiledOpChain` in scratch storage and blends bit-identically with `word`.
 #[inline]
 fn eval_binary_row_branchless(
+    backend: &CpuBackend,
     chain: &CompiledOpChain,
     y: u32,
     x0: u32,
@@ -774,7 +1050,7 @@ fn eval_binary_row_branchless(
     let mut scratch = [[0.0f32; 4]; 64];
     let len = row.len();
     scratch[..len].copy_from_slice(row);
-    chain.eval_span_inplace(y, x0, &mut scratch[..len]);
+    backend.eval_opchain_span_inplace(chain, y, x0, &mut scratch[..len]);
     for (lx, (dst, &cand)) in row.iter_mut().zip(scratch[..len].iter()).enumerate() {
         let active = ((word >> lx) & 1) != 0;
         let orig = *dst;
@@ -785,4 +1061,178 @@ fn eval_binary_row_branchless(
             if active { cand[3] } else { orig[3] },
         ];
     }
+}
+
+#[cfg(feature = "simd")]
+#[inline]
+fn pure_rgb_3x3(matrix: &[[f32; 4]; 4], bias: &[f32; 4]) -> Option<[[f32; 3]; 3]> {
+    if *bias == [0.0; 4]
+        && matrix[0][3] == 0.0
+        && matrix[1][3] == 0.0
+        && matrix[2][3] == 0.0
+        && matrix[3] == [0.0, 0.0, 0.0, 1.0]
+    {
+        Some([
+            [matrix[0][0], matrix[0][1], matrix[0][2]],
+            [matrix[1][0], matrix[1][1], matrix[1][2]],
+            [matrix[2][0], matrix[2][1], matrix[2][2]],
+        ])
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "simd")]
+#[inline]
+fn eval_opchain_span_simd(chain: &CompiledOpChain, y: u32, x_start: u32, row: &mut [[f32; 4]]) {
+    if row.is_empty() {
+        return;
+    }
+    for (idx, stage) in chain.stages().iter().enumerate() {
+        match stage {
+            CompiledStage::DiagFma { mul, add } => {
+                libimg_simd::gain_bias_rgba_f32(row, *mul, *add);
+            }
+            CompiledStage::Affine4x4 { matrix, bias } => {
+                if let Some(m3) = pure_rgb_3x3(matrix, bias) {
+                    libimg_simd::color_matrix_3x3_rgba_f32(row, m3);
+                } else {
+                    libimg_simd::affine_4x4_rgba_f32(row, *matrix, *bias);
+                }
+            }
+            _ => chain.eval_stage_span_inplace(idx, y, x_start, row),
+        }
+    }
+}
+
+#[cfg(feature = "simd")]
+#[inline]
+fn eval_single_op_span_simd(op: &Op, y: u32, x_start: u32, span: &mut [[f32; 4]]) {
+    match op {
+        Op::Add { value } => libimg_simd::gain_bias_rgba_f32(span, [1.0; 4], *value),
+        Op::Mul { value } => libimg_simd::gain_bias_rgba_f32(span, *value, [0.0; 4]),
+        Op::Fma { mul, add } => libimg_simd::gain_bias_rgba_f32(span, *mul, *add),
+        Op::Exposure { ev } => {
+            let s = 2.0f32.powf(*ev);
+            libimg_simd::gain_bias_rgba_f32(span, [s, s, s, 1.0], [0.0; 4]);
+        }
+        Op::WhiteBalance { scales } => {
+            libimg_simd::gain_bias_rgba_f32(span, [scales[0], scales[1], scales[2], 1.0], [0.0; 4]);
+        }
+        Op::Invert => {
+            libimg_simd::gain_bias_rgba_f32(span, [-1.0, -1.0, -1.0, 1.0], [1.0, 1.0, 1.0, 0.0]);
+        }
+        Op::ColorMatrix3x3 { matrix } => libimg_simd::color_matrix_3x3_rgba_f32(span, *matrix),
+        Op::ColorMatrix4x4 { matrix } => {
+            libimg_simd::affine_4x4_rgba_f32(span, *matrix, [0.0; 4]);
+        }
+        _ => op.eval_span_inplace(y, x_start, span),
+    }
+}
+
+#[cfg(feature = "simd")]
+type SpatialOutput = (u32, u32, Vec<[f32; 4]>);
+
+#[cfg(feature = "simd")]
+fn try_execute_spatial_op_simd<E: TileExecutor + ?Sized>(
+    src: &ImageViewF32<'_>,
+    op: &SpatialOp,
+    executor: &E,
+) -> ImgResult<Option<SpatialOutput>> {
+    let kernel: Vec<f32> = match *op {
+        SpatialOp::BoxBlur {
+            radius,
+            border: BorderMode::Clamp,
+        } => {
+            op.validate()?;
+            let _ = op.output_dims(src.width, src.height)?;
+            if radius == 0 {
+                return Ok(Some((src.width, src.height, src.pixels.to_vec())));
+            }
+            let taps = (2 * radius + 1) as usize;
+            vec![1.0 / (taps as f32); taps]
+        }
+        SpatialOp::SeparableGaussian {
+            sigma,
+            border: BorderMode::Clamp,
+        } => {
+            op.validate()?;
+            let _ = op.output_dims(src.width, src.height)?;
+            if sigma == 0.0 {
+                return Ok(Some((src.width, src.height, src.pixels.to_vec())));
+            }
+            let k = gaussian_kernel_1d(sigma);
+            if k.len() == 1 {
+                return Ok(Some((src.width, src.height, src.pixels.to_vec())));
+            }
+            k
+        }
+        _ => return Ok(None),
+    };
+
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let taps = kernel.len();
+    let Some(ring_len) = taps.checked_mul(sw) else {
+        return Err(ImgError::malformed(
+            "separable blur ring buffer overflow",
+            None,
+        ));
+    };
+    let radius = (taps / 2) as isize;
+    let max_y = (sh - 1) as isize;
+    let mut dst = vec![[0.0f32; 4]; sw * sh];
+
+    let process_band = |y_start: usize, dst_band: &mut [[f32; 4]]| {
+        let band_rows = dst_band.len() / sw;
+        let mut ring = vec![[0.0f32; 4]; ring_len];
+        let mut ring_row_y = vec![usize::MAX; taps];
+        let mut row_slots = vec![0usize; taps];
+
+        for local_y in 0..band_rows {
+            let y = (y_start + local_y) as isize;
+            for (ki, slot_out) in row_slots.iter_mut().enumerate() {
+                let sy = (y + (ki as isize) - radius).clamp(0, max_y) as usize;
+                let slot = sy % taps;
+                if ring_row_y[slot] != sy {
+                    libimg_simd::convolve_h_rgba_f32(
+                        &src.pixels[sy * sw..(sy + 1) * sw],
+                        &mut ring[slot * sw..(slot + 1) * sw],
+                        &kernel,
+                    );
+                    ring_row_y[slot] = sy;
+                }
+                *slot_out = slot;
+            }
+
+            let dst_row = &mut dst_band[local_y * sw..(local_y + 1) * sw];
+            // Stack array handles all Gaussian kernels (`radius <= 64`, `taps <= 129`) with zero
+            // per-row heap allocation; falls back to `Vec` only for huge `BoxBlur` radii (`> 64`).
+            if taps <= 129 {
+                let mut stack_refs: [&[[f32; 4]]; 129] = [&[]; 129];
+                for (r_out, &slot) in stack_refs[..taps].iter_mut().zip(row_slots.iter()) {
+                    *r_out = &ring[slot * sw..(slot + 1) * sw];
+                }
+                libimg_simd::convolve_v_row_rgba_f32(&stack_refs[..taps], dst_row, &kernel);
+            } else {
+                let refs: Vec<&[[f32; 4]]> = row_slots
+                    .iter()
+                    .map(|&slot| &ring[slot * sw..(slot + 1) * sw])
+                    .collect();
+                libimg_simd::convolve_v_row_rgba_f32(&refs, dst_row, &kernel);
+            }
+        }
+    };
+
+    if executor.max_workers() > 1 && sh > (MASK_TILE_EDGE as usize) {
+        let rows_per_band = MASK_TILE_EDGE as usize;
+        let mut bands: Vec<&mut [[f32; 4]]> = dst.chunks_mut(rows_per_band * sw).collect();
+        executor.for_each_mut_band(&mut bands, &|band_idx, band| {
+            process_band(band_idx * rows_per_band, band);
+        });
+    } else {
+        process_band(0, &mut dst);
+    }
+
+    Ok(Some((src.width, src.height, dst)))
 }

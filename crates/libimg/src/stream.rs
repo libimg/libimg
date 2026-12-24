@@ -8,8 +8,10 @@ use libimg_codec::stream::{
     rgba_f32_to_row_bytes, row_bytes_to_rgba_f32,
 };
 use libimg_core::{
-    AlphaMode, BudgetKind, ImageSpec, ImgError, ImgResult, PixelFormat, ResourceBudget,
+    AlphaMode, BudgetKind, ChannelLayout, ImageSpec, ImgError, ImgResult, PixelFormat,
+    ResourceBudget, SampleType,
 };
+use libimg_hal::CpuBackend;
 use libimg_ir::OpChain;
 use libimg_ops::spatial::resolve_border_coord;
 use libimg_ops::{BorderMode, SpatialOp, gaussian_kernel_1d};
@@ -162,6 +164,7 @@ pub struct StreamPipeline {
     pre_ops: OpChain,
     spatial: Option<StreamSpatial>,
     post_ops: OpChain,
+    backend: CpuBackend,
 }
 
 impl StreamPipeline {
@@ -173,7 +176,29 @@ impl StreamPipeline {
             pre_ops: OpChain::new(),
             spatial: None,
             post_ops: OpChain::new(),
+            backend: CpuBackend::new_safe(),
         })
+    }
+
+    /// Return `self` with isolated `libimg-simd` kernel dispatch enabled or disabled (clamped to
+    /// `false` when `libimg` is compiled without the `simd` feature).
+    #[must_use]
+    #[inline]
+    pub fn with_simd_enabled(mut self, enabled: bool) -> Self {
+        self.backend.set_simd_enabled(enabled);
+        self
+    }
+
+    /// Toggle isolated `libimg-simd` kernel dispatch in place.
+    #[inline]
+    pub fn set_simd_enabled(&mut self, enabled: bool) {
+        self.backend.set_simd_enabled(enabled);
+    }
+
+    /// Returns `true` when this streaming pipeline dispatches to `libimg-simd` kernels.
+    #[inline]
+    pub const fn simd_enabled(&self) -> bool {
+        self.backend.simd_enabled()
     }
 
     #[must_use]
@@ -456,15 +481,17 @@ impl StreamPipeline {
                     ));
                 }
                 let row_slice = &mut strip_rgba[local_y * w..(local_y + 1) * w];
-                row_bytes_to_rgba_f32(run.input_spec, &raw_row, row_slice)?;
+                decode_stream_row(&self.backend, run.input_spec, &raw_row, row_slice)?;
                 let y = y_base + (local_y as u32);
                 if !pre.stages().is_empty() {
-                    pre.eval_span_inplace(y, 0, row_slice);
+                    self.backend
+                        .eval_opchain_span_inplace(&pre, y, 0, row_slice);
                 }
                 if !post.stages().is_empty() {
-                    post.eval_span_inplace(y, 0, row_slice);
+                    self.backend
+                        .eval_opchain_span_inplace(&post, y, 0, row_slice);
                 }
-                rgba_f32_to_row_bytes(run.output_spec, row_slice, &mut out_row)?;
+                encode_stream_row(&self.backend, run.output_spec, row_slice, &mut out_row)?;
                 sink.write_row(y, &out_row)?;
                 rows_processed += 1;
             }
@@ -514,11 +541,13 @@ impl StreamPipeline {
                     rows_processed,
                 ));
             }
-            row_bytes_to_rgba_f32(run.input_spec, &raw_row, &mut row_rgba)?;
-            pre.eval_span_inplace(y, 0, &mut row_rgba);
+            decode_stream_row(&self.backend, run.input_spec, &raw_row, &mut row_rgba)?;
+            self.backend
+                .eval_opchain_span_inplace(&pre, y, 0, &mut row_rgba);
             row_rgba.reverse();
-            post.eval_span_inplace(y, 0, &mut row_rgba);
-            rgba_f32_to_row_bytes(run.output_spec, &row_rgba, &mut out_row)?;
+            self.backend
+                .eval_opchain_span_inplace(&post, y, 0, &mut row_rgba);
+            encode_stream_row(&self.backend, run.output_spec, &row_rgba, &mut out_row)?;
             sink.write_row(y, &out_row)?;
             rows_processed += 1;
             if y & 63 == 63 {
@@ -573,12 +602,14 @@ impl StreamPipeline {
                 ));
             }
             if y >= cy && y < cy_end {
-                row_bytes_to_rgba_f32(run.input_spec, &raw_row, &mut row_rgba)?;
-                pre.eval_span_inplace(y, 0, &mut row_rgba);
+                decode_stream_row(&self.backend, run.input_spec, &raw_row, &mut row_rgba)?;
+                self.backend
+                    .eval_opchain_span_inplace(&pre, y, 0, &mut row_rgba);
                 let cropped = &mut row_rgba[cx as usize..(cx + cw) as usize];
                 let dst_y = y - cy;
-                post.eval_span_inplace(dst_y, 0, cropped);
-                rgba_f32_to_row_bytes(run.output_spec, cropped, &mut out_row)?;
+                self.backend
+                    .eval_opchain_span_inplace(&post, dst_y, 0, cropped);
+                encode_stream_row(&self.backend, run.output_spec, cropped, &mut out_row)?;
                 sink.write_row(dst_y, &out_row)?;
                 rows_processed += 1;
             }
@@ -662,8 +693,9 @@ impl StreamPipeline {
                     ));
                 }
                 let slot = &mut ring[loaded_up_to % ring_len];
-                row_bytes_to_rgba_f32(run.input_spec, &raw_row, slot)?;
-                pre.eval_span_inplace(loaded_up_to as u32, 0, slot);
+                decode_stream_row(&self.backend, run.input_spec, &raw_row, slot)?;
+                self.backend
+                    .eval_opchain_span_inplace(&pre, loaded_up_to as u32, 0, slot);
                 loaded_up_to += 1;
                 if loaded_up_to & 63 == 0 {
                     self.check_wall_budget(run.start)?;
@@ -704,8 +736,9 @@ impl StreamPipeline {
                 }
                 *out_px = out;
             }
-            post.eval_span_inplace(dy as u32, 0, &mut dst_rgba);
-            rgba_f32_to_row_bytes(run.output_spec, &dst_rgba, &mut out_row)?;
+            self.backend
+                .eval_opchain_span_inplace(&post, dy as u32, 0, &mut dst_rgba);
+            encode_stream_row(&self.backend, run.output_spec, &dst_rgba, &mut out_row)?;
             sink.write_row(dy as u32, &out_row)?;
             if dy & 63 == 63 {
                 self.check_wall_budget(run.start)?;
@@ -807,8 +840,9 @@ impl StreamPipeline {
                         loaded_rows as u64,
                     ));
                 }
-                row_bytes_to_rgba_f32(run.input_spec, &raw_row, &mut src_rgba)?;
-                pre.eval_span_inplace(loaded_rows as u32, 0, &mut src_rgba);
+                decode_stream_row(&self.backend, run.input_spec, &raw_row, &mut src_rgba)?;
+                self.backend
+                    .eval_opchain_span_inplace(&pre, loaded_rows as u32, 0, &mut src_rgba);
                 let slot_idx = loaded_rows % ring_len;
 
                 match spatial {
@@ -817,13 +851,39 @@ impl StreamPipeline {
                     }
                     StreamSpatial::Op(SpatialOp::SeparableGaussian { border, .. }) => {
                         if let Some(ref k) = kernel_opt {
-                            horiz_convolve_1d(&src_rgba, &mut ring_primary[slot_idx], k, *border);
+                            if self.backend.simd_enabled() && *border == BorderMode::Clamp {
+                                self.backend.convolve_h_rgba_f32(
+                                    &src_rgba,
+                                    &mut ring_primary[slot_idx],
+                                    k,
+                                );
+                            } else {
+                                horiz_convolve_1d(
+                                    &src_rgba,
+                                    &mut ring_primary[slot_idx],
+                                    k,
+                                    *border,
+                                );
+                            }
                         }
                     }
                     StreamSpatial::Unsharp { border, .. } => {
                         ring_orig[slot_idx].copy_from_slice(&src_rgba);
                         if let Some(ref k) = kernel_opt {
-                            horiz_convolve_1d(&src_rgba, &mut ring_primary[slot_idx], k, *border);
+                            if self.backend.simd_enabled() && *border == BorderMode::Clamp {
+                                self.backend.convolve_h_rgba_f32(
+                                    &src_rgba,
+                                    &mut ring_primary[slot_idx],
+                                    k,
+                                );
+                            } else {
+                                horiz_convolve_1d(
+                                    &src_rgba,
+                                    &mut ring_primary[slot_idx],
+                                    k,
+                                    *border,
+                                );
+                            }
                         }
                     }
                     StreamSpatial::Op(SpatialOp::Sobel { .. } | SpatialOp::Convolve3x3 { .. }) => {
@@ -880,8 +940,9 @@ impl StreamPipeline {
                 _ => {}
             }
 
-            post.eval_span_inplace(y_out as u32, 0, &mut dst_rgba);
-            rgba_f32_to_row_bytes(run.output_spec, &dst_rgba, &mut out_row)?;
+            self.backend
+                .eval_opchain_span_inplace(&post, y_out as u32, 0, &mut dst_rgba);
+            encode_stream_row(&self.backend, run.output_spec, &dst_rgba, &mut out_row)?;
             sink.write_row(y_out as u32, &out_row)?;
             if y_out & 63 == 63 {
                 self.check_wall_budget(run.start)?;
@@ -902,6 +963,52 @@ impl StreamPipeline {
             temp_disk_bytes: 0,
         })
     }
+}
+
+#[inline]
+fn decode_stream_row(
+    backend: &CpuBackend,
+    spec: &ImageSpec,
+    row: &[u8],
+    out: &mut [[f32; 4]],
+) -> ImgResult<()> {
+    if backend.simd_enabled() && !spec.format.is_planar && out.len() == spec.width as usize {
+        match (spec.format.sample_type, spec.format.layout) {
+            (SampleType::U8, ChannelLayout::Rgba) if row.len() == out.len() * 4 => {
+                backend.rgba_u8_to_f32(row, out);
+                return Ok(());
+            }
+            (SampleType::U8, ChannelLayout::Rgb) if row.len() == out.len() * 3 => {
+                backend.rgb_u8_to_rgba_f32(row, out);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    row_bytes_to_rgba_f32(spec, row, out)
+}
+
+#[inline]
+fn encode_stream_row(
+    backend: &CpuBackend,
+    spec: &ImageSpec,
+    row: &[[f32; 4]],
+    out: &mut [u8],
+) -> ImgResult<()> {
+    if backend.simd_enabled() && !spec.format.is_planar && row.len() == spec.width as usize {
+        match (spec.format.sample_type, spec.format.layout) {
+            (SampleType::U8, ChannelLayout::Rgba) if out.len() == row.len() * 4 => {
+                backend.rgba_f32_to_u8(row, out);
+                return Ok(());
+            }
+            (SampleType::U8, ChannelLayout::Rgb) if out.len() == row.len() * 3 => {
+                backend.rgba_f32_to_rgb_u8(row, out);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    rgba_f32_to_row_bytes(spec, row, out)
 }
 
 /// Convenience function to stream `reader` through `chain` into `sink` with default `strip_rows = 64`.

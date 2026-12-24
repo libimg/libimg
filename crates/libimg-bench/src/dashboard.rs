@@ -218,6 +218,7 @@ pub fn build_dashboard_payload_from_db(
         db_path: None,
         jsonl_inputs: Vec::new(),
         view: ReportView::All,
+        baseline: Some("image-rs-0.25".to_string()),
         check_hypotheses: true,
         ..Default::default()
     };

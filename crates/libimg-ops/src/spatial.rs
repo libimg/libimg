@@ -272,6 +272,12 @@ impl SpatialOp {
                     dst.copy_from_slice(src);
                     return Ok(());
                 }
+                if border == BorderMode::Clamp {
+                    let taps = (2 * radius + 1) as usize;
+                    let kernel = vec![1.0 / (taps as f32); taps];
+                    separable_convolve_clamp_safe(src, dst, sw, sh, &kernel);
+                    return Ok(());
+                }
                 let r = radius as isize;
                 let k_len = (2 * radius + 1) as f32;
                 let inv = 1.0 / k_len;
@@ -311,6 +317,10 @@ impl SpatialOp {
                 let kernel = gaussian_kernel_1d(sigma);
                 if kernel.len() == 1 {
                     dst.copy_from_slice(src);
+                    return Ok(());
+                }
+                if border == BorderMode::Clamp {
+                    separable_convolve_clamp_safe(src, dst, sw, sh, &kernel);
                     return Ok(());
                 }
                 let r = ((kernel.len() - 1) / 2) as isize;
@@ -474,6 +484,178 @@ impl SpatialOp {
             }
         }
         Ok(())
+    }
+}
+
+/// Safe, cache-local separable 2D convolution with [`BorderMode::Clamp`] using a `(2*r + 1)`-row
+/// ring buffer and branch-free interior horizontal/vertical loops.
+fn separable_convolve_clamp_safe(
+    src: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
+    sw: usize,
+    sh: usize,
+    kernel: &[f32],
+) {
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let taps = kernel.len();
+    let r = taps / 2;
+    let mut ring = vec![[0.0f32; 4]; taps * sw];
+    let symmetric =
+        taps % 2 == 1 && (0..r).all(|ki| kernel[ki].to_bits() == kernel[taps - 1 - ki].to_bits());
+    let mut ring_row_y = vec![usize::MAX; taps];
+
+    for y in 0..sh {
+        for ki in 0..taps {
+            let sy =
+                ((y as isize) + (ki as isize) - (r as isize)).clamp(0, (sh - 1) as isize) as usize;
+            let slot = sy % taps;
+            if ring_row_y[slot] != sy {
+                convolve_h_row_clamp_safe(
+                    &src[sy * sw..(sy + 1) * sw],
+                    &mut ring[slot * sw..(slot + 1) * sw],
+                    kernel,
+                    symmetric,
+                );
+                ring_row_y[slot] = sy;
+            }
+        }
+
+        let dst_row = &mut dst[y * sw..(y + 1) * sw];
+        if symmetric {
+            let wc = kernel[r];
+            let cy = y.min(sh - 1);
+            let crow = &ring[(cy % taps) * sw..((cy % taps) + 1) * sw];
+            for (d, s) in dst_row.iter_mut().zip(crow.iter()) {
+                *d = [wc * s[0], wc * s[1], wc * s[2], wc * s[3]];
+            }
+            let max_y = (sh - 1) as isize;
+            let r_is = r as isize;
+            for (ki, &w) in kernel[..r].iter().enumerate() {
+                let off = r_is - (ki as isize);
+                let sy0 = ((y as isize) - off).clamp(0, max_y) as usize;
+                let sy1 = ((y as isize) + off).clamp(0, max_y) as usize;
+                let r0 = &ring[(sy0 % taps) * sw..((sy0 % taps) + 1) * sw];
+                let r1 = &ring[(sy1 % taps) * sw..((sy1 % taps) + 1) * sw];
+                for ((d, a), b) in dst_row.iter_mut().zip(r0.iter()).zip(r1.iter()) {
+                    d[0] += w * (a[0] + b[0]);
+                    d[1] += w * (a[1] + b[1]);
+                    d[2] += w * (a[2] + b[2]);
+                    d[3] += w * (a[3] + b[3]);
+                }
+            }
+        } else {
+            dst_row.fill([0.0; 4]);
+            for (ki, &w) in kernel.iter().enumerate() {
+                let sy = ((y as isize) + (ki as isize) - (r as isize)).clamp(0, (sh - 1) as isize)
+                    as usize;
+                let src_row = &ring[(sy % taps) * sw..((sy % taps) + 1) * sw];
+                for (d, s) in dst_row.iter_mut().zip(src_row.iter()) {
+                    d[0] += w * s[0];
+                    d[1] += w * s[1];
+                    d[2] += w * s[2];
+                    d[3] += w * s[3];
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn convolve_h_row_clamp_safe(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &[f32],
+    symmetric: bool,
+) {
+    let sw = src_row.len();
+    let taps = kernel.len();
+    let r = taps / 2;
+    let r_isize = r as isize;
+    let max_x = (sw - 1) as isize;
+
+    if sw <= 2 * r {
+        for (x, out) in dst_row.iter_mut().enumerate() {
+            let mut acc = [0.0f32; 4];
+            for (ki, &w) in kernel.iter().enumerate() {
+                let sx = ((x as isize) + (ki as isize) - r_isize).clamp(0, max_x) as usize;
+                let px = src_row[sx];
+                acc[0] += w * px[0];
+                acc[1] += w * px[1];
+                acc[2] += w * px[2];
+                acc[3] += w * px[3];
+            }
+            *out = acc;
+        }
+        return;
+    }
+
+    let interior_end = sw - r;
+    for (x, out) in dst_row[..r].iter_mut().enumerate() {
+        let mut acc = [0.0f32; 4];
+        for (ki, &w) in kernel.iter().enumerate() {
+            let sx = ((x as isize) + (ki as isize) - r_isize).clamp(0, max_x) as usize;
+            let px = src_row[sx];
+            acc[0] += w * px[0];
+            acc[1] += w * px[1];
+            acc[2] += w * px[2];
+            acc[3] += w * px[3];
+        }
+        *out = acc;
+    }
+
+    // Tap-outer / x-inner sweep over the clamped-free interior keeps streams contiguous so LLVM
+    // autovectorizes safe Rust cleanly while retaining `#![forbid(unsafe_code)]`; symmetric odd
+    // kernels (Gaussian, box) fold mirror pairs into a single multiply per pair.
+    let interior_dst = &mut dst_row[r..interior_end];
+    let interior_len = interior_dst.len();
+    if symmetric {
+        let wc = kernel[r];
+        let center_slice = &src_row[r..r + interior_len];
+        for (d, s) in interior_dst.iter_mut().zip(center_slice.iter()) {
+            *d = [wc * s[0], wc * s[1], wc * s[2], wc * s[3]];
+        }
+        for (ki, &w) in kernel[..r].iter().enumerate() {
+            let hi = taps - 1 - ki;
+            let lo_slice = &src_row[ki..ki + interior_len];
+            let hi_slice = &src_row[hi..hi + interior_len];
+            for ((d, a), b) in interior_dst
+                .iter_mut()
+                .zip(lo_slice.iter())
+                .zip(hi_slice.iter())
+            {
+                d[0] += w * (a[0] + b[0]);
+                d[1] += w * (a[1] + b[1]);
+                d[2] += w * (a[2] + b[2]);
+                d[3] += w * (a[3] + b[3]);
+            }
+        }
+    } else {
+        interior_dst.fill([0.0; 4]);
+        for (ki, &w) in kernel.iter().enumerate() {
+            let tap_slice = &src_row[ki..ki + interior_len];
+            for (d, s) in interior_dst.iter_mut().zip(tap_slice.iter()) {
+                d[0] += w * s[0];
+                d[1] += w * s[1];
+                d[2] += w * s[2];
+                d[3] += w * s[3];
+            }
+        }
+    }
+
+    for (offset, out) in dst_row[interior_end..].iter_mut().enumerate() {
+        let x = interior_end + offset;
+        let mut acc = [0.0f32; 4];
+        for (ki, &w) in kernel.iter().enumerate() {
+            let sx = ((x as isize) + (ki as isize) - r_isize).clamp(0, max_x) as usize;
+            let px = src_row[sx];
+            acc[0] += w * px[0];
+            acc[1] += w * px[1];
+            acc[2] += w * px[2];
+            acc[3] += w * px[3];
+        }
+        *out = acc;
     }
 }
 

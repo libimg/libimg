@@ -11,6 +11,10 @@ description = "Declarative benchmark harness CLI (doctor, procure, sync, ingest,
 name = "libimg-bench"
 path = "src/main.rs"
 
+[features]
+default = ["simd"]
+simd = ["libimg/simd"]
+
 [dependencies]
 anyhow.workspace = true
 brotli.workspace = true

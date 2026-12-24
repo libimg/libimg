@@ -446,6 +446,49 @@ impl CompiledOpChain {
         self.stages.is_empty()
     }
 
+    /// Returns `true` if any compiled stage depends on pixel `(x, y)` coordinates (e.g. dither).
+    #[inline]
+    pub fn has_coord_dependent_stage(&self) -> bool {
+        self.stages
+            .iter()
+            .any(|s| matches!(s, CompiledStage::Dither { .. }))
+    }
+
+    /// Evaluate a single compiled stage in place across `rgba` starting at `(x_start, y)`.
+    pub fn eval_stage_span_inplace(
+        &self,
+        stage_index: usize,
+        y: u32,
+        x_start: u32,
+        rgba: &mut [[f32; 4]],
+    ) {
+        let Some(stage) = self.stages.get(stage_index) else {
+            return;
+        };
+        if rgba.is_empty() {
+            return;
+        }
+        let mut offset = 0usize;
+        while offset + 8 <= rgba.len() {
+            let mut chunk = [
+                rgba[offset],
+                rgba[offset + 1],
+                rgba[offset + 2],
+                rgba[offset + 3],
+                rgba[offset + 4],
+                rgba[offset + 5],
+                rgba[offset + 6],
+                rgba[offset + 7],
+            ];
+            eval_stage_chunk8(stage, &self.luts, x_start + (offset as u32), y, &mut chunk);
+            rgba[offset..offset + 8].copy_from_slice(&chunk);
+            offset += 8;
+        }
+        for (i, px) in rgba[offset..].iter_mut().enumerate() {
+            *px = eval_stage(stage, &self.luts, x_start + ((offset + i) as u32), y, *px);
+        }
+    }
+
     /// Evaluate all compiled stages in-register for a single pixel `(x, y)`.
     #[inline]
     pub fn eval_pixel(&self, x: u32, y: u32, mut px: [f32; 4]) -> [f32; 4] {

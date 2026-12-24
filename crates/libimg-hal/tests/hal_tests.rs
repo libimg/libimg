@@ -316,3 +316,184 @@ fn hal_delegates_op_spatial_and_porter_duff_to_libimg_ops() {
     assert_eq!((rw, rh), (4, 4));
     assert_eq!(resized.len(), 16);
 }
+
+#[test]
+fn safe_vs_simd_backend_parity_across_conversions_masks_opchains_and_blurs() {
+    let safe = CpuBackend::new_safe();
+    let simd = CpuBackend::new_simd();
+    assert!(!safe.simd_enabled());
+    assert_eq!(simd.simd_enabled(), CpuBackend::simd_compiled());
+    assert!(!simd.with_simd_enabled(false).simd_enabled());
+    assert_eq!(
+        safe.with_simd_enabled(true).simd_enabled(),
+        CpuBackend::simd_compiled()
+    );
+
+    // Odd/prime image dimensions (133 x 131) spanning 3x3 tiles with boundary tails.
+    let (w, h) = (133u32, 131u32);
+    let px_count = (w * h) as usize;
+    let rgba_bytes: Vec<u8> = (0..px_count * 4)
+        .map(|i| ((i.wrapping_mul(73).wrapping_add(19)) & 0xFF) as u8)
+        .collect();
+    let rgb_bytes: Vec<u8> = (0..px_count * 3)
+        .map(|i| ((i.wrapping_mul(41).wrapping_add(7)) & 0xFF) as u8)
+        .collect();
+
+    let mut f_safe = vec![[0.0f32; 4]; px_count];
+    let mut f_simd = vec![[0.0f32; 4]; px_count];
+    safe.rgba_u8_to_f32(&rgba_bytes, &mut f_safe);
+    simd.rgba_u8_to_f32(&rgba_bytes, &mut f_simd);
+    for (a, b) in f_safe.iter().zip(f_simd.iter()) {
+        for c in 0..4 {
+            assert!((a[c] - b[c]).abs() <= 1e-6);
+        }
+    }
+    let mut rt_safe = vec![0u8; px_count * 4];
+    let mut rt_simd = vec![0u8; px_count * 4];
+    safe.rgba_f32_to_u8(&f_safe, &mut rt_safe);
+    simd.rgba_f32_to_u8(&f_simd, &mut rt_simd);
+    assert_eq!(rt_safe, rgba_bytes);
+    assert_eq!(rt_simd, rgba_bytes);
+
+    let mut rf_safe = vec![[0.0f32; 4]; px_count];
+    let mut rf_simd = vec![[0.0f32; 4]; px_count];
+    safe.rgb_u8_to_rgba_f32(&rgb_bytes, &mut rf_safe);
+    simd.rgb_u8_to_rgba_f32(&rgb_bytes, &mut rf_simd);
+    let mut rgb_rt = vec![0u8; px_count * 3];
+    simd.rgba_f32_to_rgb_u8(&rf_simd, &mut rgb_rt);
+    assert_eq!(rgb_rt, rgb_bytes);
+
+    // Mixed 4-state mask (Empty, Full, coherent & dithered PartialBinary, PartialAlpha with 0/255/fringe rows).
+    let budget = ResourceBudget::default();
+    let mut mb = libimg_ir::MaskBuilder::new((w, h), AlphaPrecision::U8, &budget).unwrap();
+    mb.set_full(0, 0);
+    mb.set_empty(1, 0);
+    let mut bin = libimg_ir::mask::BinaryTile::new_empty();
+    bin.rows[0] = u64::MAX;
+    bin.rows[1] = 0x0000_FFFF_0000_00FF;
+    bin.rows[2] = 0x5555_5555_5555_5555;
+    mb.set_binary(2, 0, bin).unwrap();
+    let mut alpha = [0u8; 4096];
+    alpha[64..128].fill(255);
+    for x in 0..64 {
+        alpha[128 + x] = match x % 5 {
+            0 => 0,
+            1 => 255,
+            _ => (x as u8).wrapping_mul(4),
+        };
+    }
+    mb.set_alpha_u8(0, 1, alpha).unwrap();
+    mb.set_alpha_u8(2, 2, alpha).unwrap();
+    // Entire row ty=1? Keep (1,1) and (2,1) Full too; make all of row 1 Full in a second mask test.
+    let mixed_mask = mb.build(&budget).unwrap();
+    let full_mask = libimg_ir::Mask::new_full((w, h), AlphaPrecision::U8, &budget).unwrap();
+
+    let chains = [
+        // Pure DiagFma chain
+        OpChain::new()
+            .push(Op::Exposure { ev: 0.3 })
+            .push(Op::Fma {
+                mul: [0.95, 1.02, 0.98, 1.0],
+                add: [0.02, -0.01, 0.01, 0.0],
+            })
+            .compile()
+            .unwrap(),
+        // Pure 3x3 RGB matrix (alpha preserved)
+        OpChain::new()
+            .push(Op::ColorMatrix3x3 {
+                matrix: [
+                    [1.1, -0.05, -0.05],
+                    [-0.02, 1.06, -0.04],
+                    [0.0, -0.08, 1.08],
+                ],
+            })
+            .compile()
+            .unwrap(),
+        // Full 6-op fused Affine4x4 + Clamp + coordinate-dependent Dither
+        OpChain::new()
+            .push(Op::Exposure { ev: 0.2 })
+            .push(Op::WhiteBalance {
+                scales: [1.04, 1.0, 0.96],
+            })
+            .push(Op::ColorMatrix3x3 {
+                matrix: [[1.02, -0.01, 0.0], [0.0, 1.01, -0.01], [-0.01, 0.0, 1.03]],
+            })
+            .push(Op::Add {
+                value: [0.01, -0.005, 0.005, 0.0],
+            })
+            .push(Op::Clamp {
+                min: [0.0; 4],
+                max: [1.0; 4],
+            })
+            .push(Op::Dither {
+                levels: 256,
+                seed: 7,
+            })
+            .compile()
+            .unwrap(),
+    ];
+
+    let seq = SequentialExecutor::new();
+    for mask in [&mixed_mask, &full_mask] {
+        for chain in &chains {
+            let mut a = f_safe.clone();
+            let mut b = f_safe.clone();
+            let st_a = safe
+                .execute_opchain_f32(
+                    &mut ImageViewF32Mut::new(w, h, &mut a).unwrap(),
+                    mask,
+                    chain,
+                    &seq,
+                )
+                .unwrap();
+            let st_b = simd
+                .execute_opchain_f32(
+                    &mut ImageViewF32Mut::new(w, h, &mut b).unwrap(),
+                    mask,
+                    chain,
+                    &seq,
+                )
+                .unwrap();
+            assert_eq!(st_a, st_b);
+            for (pa, pb) in a.iter().zip(b.iter()) {
+                for c in 0..4 {
+                    assert!(
+                        (pa[c] - pb[c]).abs() <= 2e-6,
+                        "diff={}",
+                        (pa[c] - pb[c]).abs()
+                    );
+                }
+            }
+        }
+    }
+
+    // Separable Gaussian and BoxBlur parity (Clamp) across odd dimensions.
+    let src_view = libimg_ir::ImageViewF32::new(w, h, &f_safe).unwrap();
+    for sop in [
+        libimg_ops::SpatialOp::SeparableGaussian {
+            sigma: 1.8,
+            border: libimg_ops::BorderMode::Clamp,
+        },
+        libimg_ops::SpatialOp::BoxBlur {
+            radius: 3,
+            border: libimg_ops::BorderMode::Clamp,
+        },
+    ] {
+        let (wa, ha, out_a) = safe.execute_spatial_op_f32(&src_view, &sop).unwrap();
+        let (wb, hb, out_b) = simd.execute_spatial_op_f32(&src_view, &sop).unwrap();
+        assert_eq!((wa, ha), (wb, hb));
+        for (pa, pb) in out_a.iter().zip(out_b.iter()) {
+            for c in 0..4 {
+                assert!((pa[c] - pb[c]).abs() <= 2e-6);
+            }
+        }
+        #[cfg(feature = "parallel")]
+        {
+            let par = libimg_hal::RayonExecutor::new(4).unwrap();
+            let (_, _, out_par) = simd
+                .execute_spatial_op_f32_with(&src_view, &sop, &par)
+                .unwrap();
+            assert_eq!(out_b, out_par);
+        }
+    }
+}

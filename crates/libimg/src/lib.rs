@@ -159,6 +159,120 @@ impl ImgContext {
         self.backend = backend;
     }
 
+    /// Return `self` with isolated `libimg-simd` execution enabled or disabled on its
+    /// [`CpuBackend`] (clamped to `false` when `libimg` is compiled without the `simd` feature).
+    #[must_use]
+    #[inline]
+    pub fn with_simd_enabled(mut self, enabled: bool) -> Self {
+        self.backend.set_simd_enabled(enabled);
+        self
+    }
+
+    /// Enable or disable isolated `libimg-simd` kernel dispatch on this context's [`CpuBackend`]
+    /// (clamped to `false` when `libimg` is compiled without the `simd` feature).
+    #[inline]
+    pub fn set_simd_enabled(&mut self, enabled: bool) {
+        self.backend.set_simd_enabled(enabled);
+    }
+
+    /// Returns `true` when this context dispatches pixel conversions, `OpChain`s, mask blending,
+    /// and separable blurs through `libimg-simd`.
+    #[inline]
+    pub const fn simd_enabled(&self) -> bool {
+        self.backend.simd_enabled()
+    }
+
+    /// Convert `image` into normalized `[0.0, 1.0]` RGBA `f32` pixels, accelerating `U8` RGB/RGBA
+    /// buffers via `self.backend` when [`Self::simd_enabled`] is active and otherwise using
+    /// [`DecodedImage::to_rgba_f32`].
+    pub fn image_to_rgba_f32(&self, image: &DecodedImage) -> ImgResult<Vec<[f32; 4]>> {
+        if self.backend.simd_enabled() && !image.spec.format.is_planar {
+            match (image.spec.format.sample_type, image.spec.format.layout) {
+                (SampleType::U8, ChannelLayout::Rgba) => {
+                    let px_count = usize::try_from(image.spec.pixel_count()?)
+                        .map_err(|_| ImgError::overflow("decoded_px_count_usize", None, None))?;
+                    let expected = image.spec.buffer_bytes()?;
+                    if image.data.len() != expected {
+                        return Err(ImgError::malformed_bounds(
+                            "RGBA u8 buffer length mismatch",
+                            None,
+                            expected as u64,
+                            image.data.len() as u64,
+                        ));
+                    }
+                    let mut out = vec![[0.0f32; 4]; px_count];
+                    self.backend.rgba_u8_to_f32(&image.data, &mut out);
+                    return Ok(out);
+                }
+                (SampleType::U8, ChannelLayout::Rgb) => {
+                    let px_count = usize::try_from(image.spec.pixel_count()?)
+                        .map_err(|_| ImgError::overflow("decoded_px_count_usize", None, None))?;
+                    let expected = image.spec.buffer_bytes()?;
+                    if image.data.len() != expected {
+                        return Err(ImgError::malformed_bounds(
+                            "RGB u8 buffer length mismatch",
+                            None,
+                            expected as u64,
+                            image.data.len() as u64,
+                        ));
+                    }
+                    let mut out = vec![[0.0f32; 4]; px_count];
+                    self.backend.rgb_u8_to_rgba_f32(&image.data, &mut out);
+                    return Ok(out);
+                }
+                _ => {}
+            }
+        }
+        image.to_rgba_f32()
+    }
+
+    /// Reconstruct a [`DecodedImage`] with `target_spec` from normalized RGBA `f32` pixels,
+    /// accelerating `U8` RGB/RGBA quantization via `self.backend` when [`Self::simd_enabled`] is
+    /// active and otherwise using [`DecodedImage::from_rgba_f32`].
+    pub fn image_from_rgba_f32(
+        &self,
+        target_spec: ImageSpec,
+        capabilities: DecodeCapabilities,
+        rgba: &[[f32; 4]],
+    ) -> ImgResult<DecodedImage> {
+        if self.backend.simd_enabled() && !target_spec.format.is_planar {
+            match (target_spec.format.sample_type, target_spec.format.layout) {
+                (SampleType::U8, ChannelLayout::Rgba) => {
+                    let px_count = usize::try_from(target_spec.pixel_count()?)
+                        .map_err(|_| ImgError::overflow("from_rgba_f32_px_usize", None, None))?;
+                    if rgba.len() != px_count {
+                        return Err(ImgError::malformed_bounds(
+                            "RGBA f32 slice length mismatch",
+                            None,
+                            px_count as u64,
+                            rgba.len() as u64,
+                        ));
+                    }
+                    let mut data = vec![0u8; target_spec.buffer_bytes()?];
+                    self.backend.rgba_f32_to_u8(rgba, &mut data);
+                    return DecodedImage::new(target_spec, capabilities, data);
+                }
+                (SampleType::U8, ChannelLayout::Rgb) => {
+                    let px_count = usize::try_from(target_spec.pixel_count()?)
+                        .map_err(|_| ImgError::overflow("from_rgba_f32_px_usize", None, None))?;
+                    if rgba.len() != px_count {
+                        return Err(ImgError::malformed_bounds(
+                            "RGBA f32 slice length mismatch",
+                            None,
+                            px_count as u64,
+                            rgba.len() as u64,
+                        ));
+                    }
+                    let mut data = vec![0u8; target_spec.buffer_bytes()?];
+                    self.backend.rgba_f32_to_rgb_u8(rgba, &mut data);
+                    return DecodedImage::new(target_spec, capabilities, data);
+                }
+                _ => {}
+            }
+        }
+        DecodedImage::from_rgba_f32(target_spec, capabilities, rgba)
+    }
+
     /// Probe container magic via the registered [`CodecRegistry`], run `B1–B10` preflight,
     /// and decode bytes under `self.budget`.
     pub fn decode_bytes(&self, src: &[u8]) -> ImgResult<DecodedImage> {
@@ -384,13 +498,56 @@ impl ImgContext {
             })?;
         self.budget.check_alloc_bytes(rgba_f32_bytes)?;
         let compiled = chain.compile_with_budget(&self.budget)?;
-        let mut rgba = image.to_rgba_f32()?;
+        let mut rgba = self.image_to_rgba_f32(image)?;
         let mut view = ImageViewF32Mut::new(image.spec.width, image.spec.height, &mut rgba)?;
         let stats = self
             .backend
             .execute_opchain_f32(&mut view, mask, &compiled, executor)?;
-        let out = DecodedImage::from_rgba_f32(image.spec.clone(), image.capabilities, &rgba)?;
+        let out = self.image_from_rgba_f32(image.spec.clone(), image.capabilities, &rgba)?;
         Ok((out, stats))
+    }
+
+    /// Execute a validated [`SpatialOp`] over `image` using [`SequentialExecutor`] under
+    /// `self.budget`, preserving `image.spec` pixel format and honoring [`Self::simd_enabled`].
+    pub fn execute_spatial_pipeline(
+        &self,
+        image: &DecodedImage,
+        op: &SpatialOp,
+    ) -> ImgResult<DecodedImage> {
+        self.execute_spatial_pipeline_with(image, op, &SequentialExecutor::new())
+    }
+
+    /// Execute a validated [`SpatialOp`] over `image` using `executor` under `self.budget`,
+    /// preserving `image.spec` pixel format and honoring [`Self::simd_enabled`].
+    pub fn execute_spatial_pipeline_with<E: TileExecutor + ?Sized>(
+        &self,
+        image: &DecodedImage,
+        op: &SpatialOp,
+        executor: &E,
+    ) -> ImgResult<DecodedImage> {
+        self.budget.check_spec(&image.spec)?;
+        let (out_w, out_h) = op.output_dims(image.spec.width, image.spec.height)?;
+        let mut out_spec = image.spec.clone();
+        out_spec.width = out_w;
+        out_spec.height = out_h;
+        self.budget.check_spec(&out_spec)?;
+        let src_f32_bytes = image
+            .spec
+            .pixel_count()?
+            .checked_mul(16)
+            .ok_or_else(|| ImgError::overflow("execute_spatial_src_rgba_f32", None, None))?;
+        let dst_f32_bytes = out_spec
+            .pixel_count()?
+            .checked_mul(16)
+            .ok_or_else(|| ImgError::overflow("execute_spatial_dst_rgba_f32", None, None))?;
+        self.budget.check_alloc_bytes(src_f32_bytes)?;
+        self.budget.check_alloc_bytes(dst_f32_bytes)?;
+        let src_rgba = self.image_to_rgba_f32(image)?;
+        let src_view = ImageViewF32::new(image.spec.width, image.spec.height, &src_rgba)?;
+        let (_, _, dst_rgba) = self
+            .backend
+            .execute_spatial_op_f32_with(&src_view, op, executor)?;
+        self.image_from_rgba_f32(out_spec, image.capabilities, &dst_rgba)
     }
 
     /// Execute a fused [`OpChain`] directly against active `64x64` tiles in an [`ImageStore`],
@@ -464,7 +621,7 @@ impl ImgContext {
                 coord,
                 (0, 0, tw, th),
                 |base, tile_w, _tile_h| {
-                    let mut rgba = tile_data_to_rgba_f32(base, layout, bit_depth)?;
+                    let mut rgba = tile_data_to_rgba_f32(&self.backend, base, layout, bit_depth)?;
                     tile_stats = self.backend.process_standalone_tile(
                         tx,
                         ty,
@@ -473,7 +630,7 @@ impl ImgContext {
                         &mut rgba,
                         tile_w as usize,
                     )?;
-                    rgba_f32_to_tile_data(&rgba, layout, sample_type, bit_depth)
+                    rgba_f32_to_tile_data(&self.backend, &rgba, layout, sample_type, bit_depth)
                 },
             )?;
             total_stats.tiles_full += tile_stats.tiles_full;
@@ -677,6 +834,7 @@ fn write_tile_to_raster(
 }
 
 fn tile_data_to_rgba_f32(
+    backend: &CpuBackend,
     tile: &TileData,
     layout: ChannelLayout,
     bit_depth: u8,
@@ -696,28 +854,16 @@ fn tile_data_to_rgba_f32(
                 [g, g, g, f32::from(c[1]) / 255.0]
             })
             .collect()),
-        (TileData::U8(s), ChannelLayout::Rgb) => Ok(s
-            .chunks_exact(3)
-            .map(|c| {
-                [
-                    f32::from(c[0]) / 255.0,
-                    f32::from(c[1]) / 255.0,
-                    f32::from(c[2]) / 255.0,
-                    1.0,
-                ]
-            })
-            .collect()),
-        (TileData::U8(s), ChannelLayout::Rgba) => Ok(s
-            .chunks_exact(4)
-            .map(|c| {
-                [
-                    f32::from(c[0]) / 255.0,
-                    f32::from(c[1]) / 255.0,
-                    f32::from(c[2]) / 255.0,
-                    f32::from(c[3]) / 255.0,
-                ]
-            })
-            .collect()),
+        (TileData::U8(s), ChannelLayout::Rgb) => {
+            let mut out = vec![[0.0f32; 4]; s.len() / 3];
+            backend.rgb_u8_to_rgba_f32(s, &mut out);
+            Ok(out)
+        }
+        (TileData::U8(s), ChannelLayout::Rgba) => {
+            let mut out = vec![[0.0f32; 4]; s.len() / 4];
+            backend.rgba_u8_to_f32(s, &mut out);
+            Ok(out)
+        }
         (TileData::U16(s), ChannelLayout::Gray) => {
             let scale = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
             Ok(s.iter()
@@ -777,6 +923,7 @@ fn tile_data_to_rgba_f32(
 }
 
 fn rgba_f32_to_tile_data(
+    backend: &CpuBackend,
     rgba: &[[f32; 4]],
     layout: ChannelLayout,
     sample_type: SampleType,
@@ -802,22 +949,13 @@ fn rgba_f32_to_tile_data(
             Ok(TileData::from_u8(v))
         }
         (SampleType::U8, ChannelLayout::Rgb) => {
-            let mut v = Vec::with_capacity(rgba.len() * 3);
-            for p in rgba {
-                v.push(q8(p[0]));
-                v.push(q8(p[1]));
-                v.push(q8(p[2]));
-            }
+            let mut v = vec![0u8; rgba.len() * 3];
+            backend.rgba_f32_to_rgb_u8(rgba, &mut v);
             Ok(TileData::from_u8(v))
         }
         (SampleType::U8, ChannelLayout::Rgba) => {
-            let mut v = Vec::with_capacity(rgba.len() * 4);
-            for p in rgba {
-                v.push(q8(p[0]));
-                v.push(q8(p[1]));
-                v.push(q8(p[2]));
-                v.push(q8(p[3]));
-            }
+            let mut v = vec![0u8; rgba.len() * 4];
+            backend.rgba_f32_to_u8(rgba, &mut v);
             Ok(TileData::from_u8(v))
         }
         (SampleType::U16, ChannelLayout::Gray) => Ok(TileData::from_u16(

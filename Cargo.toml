@@ -11,6 +11,7 @@ members = [
     "crates/libimg-raw",
     "crates/libimg-store",
     "crates/libimg-ir",
+    "crates/libimg-simd",
     "crates/libimg-hal",
     "crates/libimg-bench-schema",
     "crates/libimg-bench",
@@ -50,6 +51,7 @@ libimg-store = { path = "crates/libimg-store" }
 libimg-test = { path = "crates/libimg-test" }
 libimg-ir = { path = "crates/libimg-ir" }
 libimg-raw = { path = "crates/libimg-raw" }
+libimg-simd = { path = "crates/libimg-simd" }
 libimg-wasm = { path = "crates/libimg-wasm" }
 png = "0.18"
 rayon = "1.12"

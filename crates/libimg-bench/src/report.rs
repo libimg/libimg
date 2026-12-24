@@ -1326,36 +1326,55 @@ fn evaluate_hypotheses(
             .iter()
             .filter(|r| r.tier == "micro_kernel" && r.library_name == "libimg")
             .collect();
-        let has_safe = t1_libimg.iter().any(|r| r.unsafe_tier == "forbid_unsafe");
-        let has_simd = t1_libimg
+        let safe_ratios: Vec<f64> = t1_libimg
             .iter()
-            .any(|r| r.unsafe_tier == "isolated_simd_asm");
-        let t1_ratios: Vec<f64> = t1_libimg
-            .iter()
+            .filter(|r| r.unsafe_tier == "forbid_unsafe")
             .filter_map(|r| r.ratio_vs_baseline)
+            .filter(|v| v.is_finite() && *v > 0.0)
             .collect();
-        let (verdict, detail) = if t1_libimg.is_empty()
-            || !(has_safe && has_simd)
-            || t1_ratios.is_empty()
-        {
+        let simd_ratios: Vec<f64> = t1_libimg
+            .iter()
+            .filter(|r| r.unsafe_tier == "isolated_simd_asm")
+            .filter_map(|r| r.ratio_vs_baseline)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        let paired_count = safe_ratios.len() + simd_ratios.len();
+        let (verdict, detail) = if safe_ratios.is_empty() || simd_ratios.is_empty() {
             (
                 GateVerdict::InsufficientData,
                 format!(
-                    "need paired forbid_unsafe + isolated_simd_asm Tier 1 trials with baseline ratio (found {} libimg rows)",
+                    "need paired forbid_unsafe + isolated_simd_asm Tier 1 trials with baseline ratio (forbid_unsafe={}, isolated_simd_asm={}, total_libimg_rows={})",
+                    safe_ratios.len(),
+                    simd_ratios.len(),
                     t1_libimg.len()
                 ),
             )
         } else {
-            let gm = geometric_mean(&t1_ratios);
-            if gm >= 0.90 {
+            let safe_gm = geometric_mean(&safe_ratios);
+            let simd_gm = geometric_mean(&simd_ratios);
+            let all_ratios: Vec<f64> = safe_ratios
+                .iter()
+                .chain(simd_ratios.iter())
+                .copied()
+                .collect();
+            let gm = geometric_mean(&all_ratios);
+            if safe_gm >= 0.90 && simd_gm >= 0.90 && gm >= 0.90 {
                 (
                     GateVerdict::Pass,
-                    format!("paired Tier 1 geomean ratio={gm:.3}x (>= 0.90x)"),
+                    format!(
+                        "paired Tier 1 geomean ratio={gm:.3}x (forbid_unsafe={safe_gm:.3}x [n={}], isolated_simd_asm={simd_gm:.3}x [n={}], >= 0.90x)",
+                        safe_ratios.len(),
+                        simd_ratios.len()
+                    ),
                 )
             } else {
                 (
                     GateVerdict::Fail,
-                    format!("paired Tier 1 geomean ratio={gm:.3}x (< 0.90x)"),
+                    format!(
+                        "paired Tier 1 geomean ratio={gm:.3}x (forbid_unsafe={safe_gm:.3}x [n={}], isolated_simd_asm={simd_gm:.3}x [n={}], requires both >= 0.90x)",
+                        safe_ratios.len(),
+                        simd_ratios.len()
+                    ),
                 )
             }
         };
@@ -1363,7 +1382,7 @@ fn evaluate_hypotheses(
             id: "H1".to_string(),
             claim: "Paired safe vs isolated-SIMD codecs/kernels match C/C++ ceilings".to_string(),
             verdict,
-            sample_count: t1_libimg.len(),
+            sample_count: paired_count,
             detail,
         });
     }
