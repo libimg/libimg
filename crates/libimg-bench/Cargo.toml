@@ -17,10 +17,12 @@ brotli.workspace = true
 chrono.workspace = true
 clap.workspace = true
 crc32fast.workspace = true
+exr.workspace = true
 flate2.workspace = true
 hex.workspace = true
 image.workspace = true
 libimg = { workspace = true, features = ["parallel"] }
+libimg-agent.workspace = true
 libimg-bench-schema.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

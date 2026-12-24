@@ -62,7 +62,7 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
     let manifest_path = root.join("configs/bench/corpus.lock.toml");
     let raw = fs::read_to_string(&manifest_path).unwrap();
     let parsed = CorpusManifest::from_toml_str(&raw).unwrap();
-    assert_eq!(parsed.assets.len(), 26);
+    assert_eq!(parsed.assets.len(), 31);
 
     let tmp = TempDir::new().unwrap();
     let cache = tmp.path().join("corpus");
@@ -75,7 +75,7 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
         Some(&inputs_jsonl),
     )
     .unwrap();
-    assert_eq!(rep_ci.total_selected, 14);
+    assert_eq!(rep_ci.total_selected, 19);
     for a in &rep_ci.verified_assets {
         assert_eq!(a.status, "generated_verified");
         assert!(Path::new(&a.materialized_path).is_file());
@@ -2166,4 +2166,215 @@ fn cli_dashboard_exports_bundle_without_serve() {
     assert!(status.success());
     assert!(out_dir.join("data.json").is_file());
     assert!(out_dir.join("index.html").is_file());
+}
+
+fn run_suite_to_sqlite(suite_rel: &str, tmp: &TempDir, db_path: &Path) -> usize {
+    let root = repo_root();
+    let suite_path = root.join(suite_rel);
+    let baselines = root.join("configs/bench/baselines");
+    let out_jsonl = tmp
+        .path()
+        .join(format!("{}.jsonl", suite_rel.replace(['/', '.'], "_")));
+    let out = Command::new(env!("CARGO_BIN_EXE_libimg-bench"))
+        .args([
+            "run",
+            "--trials",
+            suite_path.to_str().unwrap(),
+            "--baselines",
+            baselines.to_str().unwrap(),
+            "--cache-dir",
+            tmp.path().join("corpus").to_str().unwrap(),
+            "--work-dir",
+            tmp.path().join("work").to_str().unwrap(),
+            "--passes",
+            "timing,memory,oracle",
+            "--out",
+            out_jsonl.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--seed",
+            "20261224",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "libimg-bench run failed for {suite_rel}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::read_to_string(&out_jsonl)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
+#[test]
+fn m3_codecs_exr_and_raw_dng_pass_oracles_and_h9() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("m3_codecs.sqlite");
+
+    let s_codecs = run_suite_to_sqlite(
+        "configs/bench/suites/ci_fast_libimg_m3_codecs.toml",
+        &tmp,
+        &db_path,
+    );
+    assert!(s_codecs >= 9);
+
+    let s_exr = run_suite_to_sqlite(
+        "configs/bench/suites/ci_fast_libimg_exr.toml",
+        &tmp,
+        &db_path,
+    );
+    assert!(s_exr >= 3);
+
+    let s_dng = run_suite_to_sqlite(
+        "configs/bench/suites/ci_fast_libimg_raw_dng.toml",
+        &tmp,
+        &db_path,
+    );
+    assert!(s_dng >= 2);
+
+    let report = generate_report(&ReportOptions {
+        db_path: Some(db_path),
+        jsonl_inputs: vec![],
+        view: ReportView::All,
+        format: ReportFormat::Json,
+        tier: None,
+        comparison_mode: None,
+        host_id: None,
+        baseline: None,
+        check_hypotheses: true,
+        require_all_gates: false,
+        strict_single_stratum: false,
+    })
+    .unwrap();
+
+    assert_eq!(report.leaderboard.len(), 14);
+    let h9 = report
+        .hypotheses
+        .iter()
+        .find(|g| g.id == "H9")
+        .expect("missing H9 gate");
+    assert_eq!(h9.verdict, GateVerdict::Pass, "H9 failed: {}", h9.detail);
+}
+
+#[test]
+fn m3_agent_probe_dry_run_and_serving_mxn_pass_h10() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("m3_agent.sqlite");
+
+    let summary = run_suite_to_sqlite(
+        "configs/bench/suites/ci_fast_libimg_agent_serving.toml",
+        &tmp,
+        &db_path,
+    );
+    assert!(summary >= 4);
+
+    let db = TelemetryDb::open(&db_path).unwrap();
+    let mut stmt = db
+        .connection()
+        .prepare("SELECT valid_for_ranking, raw_json FROM results")
+        .unwrap();
+    let rows: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    for (valid, raw_json) in &rows {
+        assert_eq!(*valid, 1);
+        let parsed: ResultsSpec = serde_json::from_str(raw_json).unwrap();
+        let ingest = parsed.transport.header_ingest_bytes;
+        assert!(
+            ingest > 0 && ingest <= 65_536,
+            "header_ingest_bytes={ingest}"
+        );
+        let srv = parsed
+            .timing
+            .serving
+            .as_ref()
+            .expect("missing serving metrics");
+        assert_eq!(srv.error_rate, 0.0);
+        assert!(srv.req_per_s > 0.0);
+        assert!(srv.goodput_mp_s > 0.0);
+        assert!(parsed.memory.vm_hwm_bytes > 0);
+    }
+
+    let report = generate_report(&ReportOptions {
+        db_path: Some(db_path),
+        jsonl_inputs: vec![],
+        view: ReportView::All,
+        format: ReportFormat::Json,
+        tier: None,
+        comparison_mode: None,
+        host_id: None,
+        baseline: None,
+        check_hypotheses: true,
+        require_all_gates: false,
+        strict_single_stratum: false,
+    })
+    .unwrap();
+    let h10 = report
+        .hypotheses
+        .iter()
+        .find(|g| g.id == "H10")
+        .expect("missing H10 gate");
+    assert_eq!(h10.verdict, GateVerdict::Pass, "H10 failed: {}", h10.detail);
+}
+
+#[test]
+fn m3_wasm_chrome_pipeline_builds_measures_brotli_and_passes_h7() {
+    assert!(
+        libimg_bench::wasm_runner::has_wasm_runtime_host(),
+        "expected google-chrome or wasmtime host for M3 WASM test"
+    );
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("m3_wasm.sqlite");
+
+    let summary = run_suite_to_sqlite(
+        "configs/bench/suites/ci_fast_libimg_wasm.toml",
+        &tmp,
+        &db_path,
+    );
+    assert!(summary >= 6);
+
+    let report = generate_report(&ReportOptions {
+        db_path: Some(db_path),
+        jsonl_inputs: vec![],
+        view: ReportView::All,
+        format: ReportFormat::Json,
+        tier: None,
+        comparison_mode: None,
+        host_id: None,
+        baseline: None,
+        check_hypotheses: true,
+        require_all_gates: false,
+        strict_single_stratum: false,
+    })
+    .unwrap();
+
+    assert_eq!(report.wasm.len(), 6);
+    for row in &report.wasm {
+        assert!(
+            row.valid_for_ranking,
+            "wasm row invalid: {:?}",
+            row.binary_id
+        );
+        let br = row.wasm_brotli_bytes.expect("missing wasm_brotli_bytes");
+        if row.wasm_features_profile.as_deref() == Some("minimal") {
+            assert!(br <= 250 * 1024, "minimal brotli {br} > 250 KiB");
+        } else {
+            assert!(br <= 600 * 1024, "web_default brotli {br} > 600 KiB");
+        }
+        assert!(row.wasm_fetch_compile_ms.unwrap_or(0.0) > 0.0);
+        assert!(row.wasm_instantiate_ms.unwrap_or(0.0) > 0.0);
+    }
+
+    let h7 = report
+        .hypotheses
+        .iter()
+        .find(|g| g.id == "H7")
+        .expect("missing H7 gate");
+    assert_eq!(h7.verdict, GateVerdict::Pass, "H7 failed: {}", h7.detail);
 }

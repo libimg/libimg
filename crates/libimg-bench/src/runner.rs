@@ -1,4 +1,4 @@
-use crate::adapters::resolve_adapter;
+use crate::adapters::{enrich_wasm_binary_spec, resolve_adapter};
 use crate::doctor::{CalibrationMode, DEFAULT_BUNDLE_PREFIX, DoctorOptions, probe_local_host};
 use crate::ingest::{BenchRecord, ingest_paths};
 use crate::procure::{
@@ -87,6 +87,8 @@ pub struct SuiteMatrix {
     pub binaries: Vec<String>,
     #[serde(default)]
     pub inner_threads_n: Vec<u32>,
+    #[serde(default)]
+    pub worker_pool_m: Vec<u32>,
     #[serde(default)]
     pub backends: Vec<String>,
     #[serde(default)]
@@ -269,6 +271,11 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
         } else {
             suite.matrix.inner_threads_n.clone()
         };
+        let worker_pool_list = if suite.matrix.worker_pool_m.is_empty() {
+            vec![1]
+        } else {
+            suite.matrix.worker_pool_m.clone()
+        };
 
         for host in &hosts {
             if is_local_host(host) {
@@ -283,7 +290,7 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
 
                 let mut planned = Vec::new();
                 for bin_id in &suite.matrix.binaries {
-                    let Some(bin_spec) = baseline_map.get(bin_id).cloned() else {
+                    let Some(mut bin_spec) = baseline_map.get(bin_id).cloned() else {
                         if opts.allow_missing_binaries {
                             skipped_binaries.insert(bin_id.clone());
                             continue;
@@ -297,49 +304,60 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
                         }
                         bail!("binary '{bin_id}' adapter unavailable on host '{host}'");
                     }
+                    enrich_wasm_binary_spec(&mut bin_spec, &opts.work_dir)?;
 
                     for entry in &selected_entries {
                         let mut input_spec = entry_to_input_spec(entry)?;
                         input_spec.transport = transport_spec.clone();
                         for &th in &threads_list {
-                            let trial_id = format!(
-                                "{}__{}__{}__t{th}",
-                                suite.suite_id, bin_id, entry.asset_id
-                            );
-                            if let Some(ref pat) = opts.filter_glob
-                                && !glob_match(pat, &trial_id)
-                            {
-                                trials_skipped += 1;
-                                continue;
+                            for &pool_m in &worker_pool_list {
+                                let trial_id = if worker_pool_list.len() > 1 || pool_m > 1 {
+                                    format!(
+                                        "{}__{}__{}__t{th}__m{pool_m}",
+                                        suite.suite_id, bin_id, entry.asset_id
+                                    )
+                                } else {
+                                    format!(
+                                        "{}__{}__{}__t{th}",
+                                        suite.suite_id, bin_id, entry.asset_id
+                                    )
+                                };
+                                if let Some(ref pat) = opts.filter_glob
+                                    && !glob_match(pat, &trial_id)
+                                {
+                                    trials_skipped += 1;
+                                    continue;
+                                }
+                                let exec = ExecutionConfig {
+                                    threads: th,
+                                    worker_pool_m: pool_m,
+                                    inner_threads_n: th,
+                                    warmup_iters,
+                                    min_samples,
+                                    target_rel_ci_pct: 5.0,
+                                    max_wall_s: (test_spec.budget.max_wall_ms as f64 / 1000.0)
+                                        .max(5.0),
+                                    cpu_pinning: "none".to_string(),
+                                    interleave_order: "seeded_ab".to_string(),
+                                    cache_policy: CachePolicy {
+                                        op_cache_bytes: 0,
+                                        tile_cache_bytes: 0,
+                                        rep_cache_multiple: None,
+                                    },
+                                };
+                                let trial = TrialSpec::build(
+                                    trial_id,
+                                    bin_spec.clone(),
+                                    input_spec.clone(),
+                                    test_spec.clone(),
+                                    host_env.clone(),
+                                    exec,
+                                )?;
+                                planned.push(PlannedTrial {
+                                    trial,
+                                    asset_rel_path: entry.rel_path.clone(),
+                                });
                             }
-                            let exec = ExecutionConfig {
-                                threads: th,
-                                worker_pool_m: 1,
-                                inner_threads_n: th,
-                                warmup_iters,
-                                min_samples,
-                                target_rel_ci_pct: 5.0,
-                                max_wall_s: (test_spec.budget.max_wall_ms as f64 / 1000.0).max(5.0),
-                                cpu_pinning: "none".to_string(),
-                                interleave_order: "seeded_ab".to_string(),
-                                cache_policy: CachePolicy {
-                                    op_cache_bytes: 0,
-                                    tile_cache_bytes: 0,
-                                    rep_cache_multiple: None,
-                                },
-                            };
-                            let trial = TrialSpec::build(
-                                trial_id,
-                                bin_spec.clone(),
-                                input_spec.clone(),
-                                test_spec.clone(),
-                                host_env.clone(),
-                                exec,
-                            )?;
-                            planned.push(PlannedTrial {
-                                trial,
-                                asset_rel_path: entry.rel_path.clone(),
-                            });
                         }
                     }
                 }
@@ -855,6 +873,11 @@ fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch>
 
     let mut planned = Vec::new();
     let mut skipped = Vec::new();
+    let worker_pool_list = if suite.matrix.worker_pool_m.is_empty() {
+        vec![1]
+    } else {
+        suite.matrix.worker_pool_m.clone()
+    };
     for bin_id in &suite.matrix.binaries {
         let Some(bin_spec) = baseline_map.get(bin_id).cloned() else {
             if allow_missing_binaries {
@@ -867,40 +890,49 @@ fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch>
             let mut input_spec = entry_to_input_spec(entry)?;
             input_spec.transport = transport_spec.clone();
             for &th in threads_list {
-                let trial_id = format!("{}__{}__{}__t{th}", suite.suite_id, bin_id, entry.asset_id);
-                if let Some(pat) = filter_glob
-                    && !glob_match(pat, &trial_id)
-                {
-                    continue;
+                for &pool_m in &worker_pool_list {
+                    let trial_id = if worker_pool_list.len() > 1 || pool_m > 1 {
+                        format!(
+                            "{}__{}__{}__t{th}__m{pool_m}",
+                            suite.suite_id, bin_id, entry.asset_id
+                        )
+                    } else {
+                        format!("{}__{}__{}__t{th}", suite.suite_id, bin_id, entry.asset_id)
+                    };
+                    if let Some(pat) = filter_glob
+                        && !glob_match(pat, &trial_id)
+                    {
+                        continue;
+                    }
+                    let exec = ExecutionConfig {
+                        threads: th,
+                        worker_pool_m: pool_m,
+                        inner_threads_n: th,
+                        warmup_iters,
+                        min_samples,
+                        target_rel_ci_pct: 5.0,
+                        max_wall_s: (test_spec.budget.max_wall_ms as f64 / 1000.0).max(5.0),
+                        cpu_pinning: "none".to_string(),
+                        interleave_order: "seeded_ab".to_string(),
+                        cache_policy: CachePolicy {
+                            op_cache_bytes: 0,
+                            tile_cache_bytes: 0,
+                            rep_cache_multiple: None,
+                        },
+                    };
+                    let trial = TrialSpec::build(
+                        trial_id,
+                        bin_spec.clone(),
+                        input_spec.clone(),
+                        test_spec.clone(),
+                        session.host_env.clone(),
+                        exec,
+                    )?;
+                    planned.push(PlannedTrial {
+                        trial,
+                        asset_rel_path: entry.rel_path.clone(),
+                    });
                 }
-                let exec = ExecutionConfig {
-                    threads: th,
-                    worker_pool_m: 1,
-                    inner_threads_n: th,
-                    warmup_iters,
-                    min_samples,
-                    target_rel_ci_pct: 5.0,
-                    max_wall_s: (test_spec.budget.max_wall_ms as f64 / 1000.0).max(5.0),
-                    cpu_pinning: "none".to_string(),
-                    interleave_order: "seeded_ab".to_string(),
-                    cache_policy: CachePolicy {
-                        op_cache_bytes: 0,
-                        tile_cache_bytes: 0,
-                        rep_cache_multiple: None,
-                    },
-                };
-                let trial = TrialSpec::build(
-                    trial_id,
-                    bin_spec.clone(),
-                    input_spec.clone(),
-                    test_spec.clone(),
-                    session.host_env.clone(),
-                    exec,
-                )?;
-                planned.push(PlannedTrial {
-                    trial,
-                    asset_rel_path: entry.rel_path.clone(),
-                });
             }
         }
     }

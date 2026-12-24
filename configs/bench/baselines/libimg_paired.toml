@@ -110,8 +110,74 @@ allocator = "dlmalloc"
 linked_deps = []
 
 [binaries.runtime_tuning]
-shared_array_buffer = true
+shared_array_buffer = false
 wasm_features_profile = "web_default"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "libimg-wasm-minimal"
+library_name = "libimg-wasm"
+version_or_commit = "0.1.0-m3"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "wasm_simd128"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "z"
+lto = "thin"
+codegen_units = 1
+target_cpu = "wasm32-simd128"
+allocator = "dlmalloc"
+linked_deps = []
+
+[binaries.runtime_tuning]
+shared_array_buffer = false
+wasm_features_profile = "minimal"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "libimg-wasm-scalar"
+library_name = "libimg-wasm"
+version_or_commit = "0.1.0-m3"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "wasm_scalar"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "z"
+lto = "thin"
+codegen_units = 1
+target_cpu = "wasm32-scalar"
+allocator = "dlmalloc"
+linked_deps = []
+
+[binaries.runtime_tuning]
+shared_array_buffer = false
+wasm_features_profile = "web_default"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "libimg-agent"
+library_name = "libimg-agent"
+version_or_commit = "0.1.0-m3"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "pure_safe"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+threads_env = "LIBIMG_THREADS"
+simd_policy = "safe_portable"
 
 [[binaries]]
 schema_version = "libimg.bench.v1"

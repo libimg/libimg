@@ -308,6 +308,7 @@ pub fn exec_isolated_memory_trial_stdio() -> Result<()> {
         asset_path: &req.asset_path,
         input_bytes: &input_bytes,
         threads: req.trial.execution.threads,
+        worker_pool_m: req.trial.execution.worker_pool_m,
         produce_oracle_output: false,
     })?;
 
@@ -420,7 +421,7 @@ pub fn execute_trial_locally(
 
     // ---- Pass 1: Timing ----
     let timing_ran = pass_set.contains(&BenchPass::Timing);
-    let (timing, throughput, single_iter_ns, last_outcome) = if timing_ran {
+    let (mut timing, throughput, single_iter_ns, last_outcome) = if timing_ran {
         run_timing_pass(trial, &adapter, asset_path, &input_bytes, protocol, seed)?
     } else {
         let t_probe = Instant::now();
@@ -432,6 +433,7 @@ pub fn execute_trial_locally(
             asset_path,
             input_bytes: &input_bytes,
             threads: trial.execution.threads,
+            worker_pool_m: trial.execution.worker_pool_m,
             produce_oracle_output: false,
         })?;
         let probe_ns = u64::try_from(t_probe.elapsed().as_nanos())
@@ -449,6 +451,15 @@ pub fn execute_trial_locally(
         })?;
         (t, tp, probe_ns, single_outcome)
     };
+    if timing.serving.is_none()
+        && let Some(st) = last_outcome.serving_timing.clone()
+    {
+        timing.serving = Some(st);
+    }
+    let mut transport_metrics = transport_metrics;
+    if let Some(ingest_b) = last_outcome.header_ingest_bytes {
+        transport_metrics.header_ingest_bytes = ingest_b;
+    }
 
     let post_temp_c = read_thermal_c();
     let post_freq_mhz = read_cpu_freq_mhz();
@@ -496,6 +507,7 @@ pub fn execute_trial_locally(
                 asset_path,
                 input_bytes: &input_bytes,
                 threads: trial.execution.threads,
+                worker_pool_m: trial.execution.worker_pool_m,
                 produce_oracle_output: false,
             })?;
             black_box(out.dst_bytes);
@@ -663,7 +675,10 @@ fn run_timing_pass(
     let max_sample_ms = protocol.max_sample_ms.unwrap_or(5_000);
 
     let n_samples = trial.execution.min_samples.max(1) as usize;
-    if let AdapterKind::Wasm { wasm_path } = adapter
+    if let AdapterKind::Wasm {
+        wasm_path,
+        chrome_bundle,
+    } = adapter
         && trial.input.bomb_class.is_none()
         && trial.input.assets[0].format_family != "mask"
     {
@@ -674,17 +689,52 @@ fn run_timing_pass(
                 libimg_bench_schema::FairnessTier::WasmScalar
             )
         });
-        let timeout = Duration::from_millis(trial.test.budget.max_wall_ms.max(1000));
-        let w = crate::wasm_runner::run_wasmtime_bench(
+        let timeout = Duration::from_millis(trial.test.budget.max_wall_ms.max(2_000));
+        let asset = &trial.input.assets[0];
+        let w = if let Some(wt) = crate::wasm_runner::run_wasmtime_bench(
             wasm_path,
             &extra,
             simd128,
             warmup_iters,
             u32::try_from(n_samples).unwrap_or(31),
             timeout,
-        )?
-        .context("wasmtime executable not found on PATH for WASM timing pass")?;
-        let asset = &trial.input.assets[0];
+        )? {
+            wt
+        } else if let Some(bundle) = chrome_bundle {
+            let max_live = trial.test.budget.max_live_bytes.max(1);
+            let max_tot = trial.test.budget.max_total_bytes.max(max_live);
+            let lib_budget = libimg::ResourceBudget {
+                max_live_bytes: max_live,
+                max_total_bytes: max_tot,
+                max_frames: trial.test.budget.max_frames.unwrap_or(128).max(1),
+                ..libimg::ResourceBudget::default()
+            }
+            .clamped_for_wasm32();
+            let budget_json = serde_json::to_string(&lib_budget)?;
+            let format_hint = match asset.format_family.as_str() {
+                "png" | "jpeg" | "webp" | "gif" | "qoi" | "pnm" | "tiff" | "exr" | "dng" => {
+                    Some(asset.format_family.as_str())
+                }
+                _ => None,
+            };
+            let (chrome_out, _, _ver) = crate::wasm_runner::run_headless_chrome_wasm_bench(
+                crate::wasm_runner::ChromeWasmBenchReq {
+                    bundle,
+                    input_bytes,
+                    expected_channels: asset.channels.max(1),
+                    format_hint,
+                    budget_json: Some(&budget_json),
+                    warmup_iters,
+                    timed_runs: u32::try_from(n_samples).unwrap_or(15).min(31),
+                    produce_oracle_output: false,
+                    timeout,
+                },
+            )?
+            .context("neither wasmtime nor headless Chrome available for WASM timing pass")?;
+            chrome_out
+        } else {
+            bail!("wasmtime executable not found on PATH for WASM timing pass");
+        };
         let px = u64::from(asset.width)
             .saturating_mul(u64::from(asset.height))
             .saturating_mul(u64::from(asset.frames));
@@ -708,6 +758,8 @@ fn run_timing_pass(
             bomb_gate: None,
             wasm_output: Some(w),
             subprocess_mem: None,
+            serving_timing: None,
+            header_ingest_bytes: None,
             src_pixels: px,
             dst_pixels: px,
             src_bytes,
@@ -730,6 +782,7 @@ fn run_timing_pass(
             asset_path,
             input_bytes,
             threads: trial.execution.threads,
+            worker_pool_m: trial.execution.worker_pool_m,
             produce_oracle_output: false,
         })?;
         black_box(o.dst_bytes);
@@ -744,6 +797,7 @@ fn run_timing_pass(
             asset_path,
             input_bytes,
             threads: trial.execution.threads,
+            worker_pool_m: trial.execution.worker_pool_m,
             produce_oracle_output: false,
         })?;
         black_box(o.dst_bytes);
@@ -760,6 +814,7 @@ fn run_timing_pass(
                 asset_path,
                 input_bytes,
                 threads: trial.execution.threads,
+                worker_pool_m: trial.execution.worker_pool_m,
                 produce_oracle_output: false,
             })?;
             black_box(o.dst_bytes);
@@ -787,6 +842,7 @@ fn run_timing_pass(
                 asset_path,
                 input_bytes,
                 threads: trial.execution.threads,
+                worker_pool_m: trial.execution.worker_pool_m,
                 produce_oracle_output: false,
             })?;
             black_box(o.dst_bytes);
@@ -817,6 +873,7 @@ fn run_timing_pass(
         bootstrap_seed: seed,
     })?;
     timing.wasm = wasm_metrics;
+    timing.serving = outcome.serving_timing.clone();
     let median_ns = timing.median_ns;
     Ok((timing, throughput, median_ns, outcome))
 }
@@ -843,6 +900,7 @@ fn run_oracle_pass(
         asset_path,
         input_bytes,
         threads: trial.execution.threads,
+        worker_pool_m: trial.execution.worker_pool_m,
         produce_oracle_output: true,
     })?;
 
@@ -876,6 +934,7 @@ fn run_oracle_pass(
         asset_path,
         input_bytes,
         threads: 1,
+        worker_pool_m: 1,
         produce_oracle_output: true,
     })?;
 

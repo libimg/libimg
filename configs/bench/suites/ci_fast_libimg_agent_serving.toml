@@ -1,0 +1,35 @@
+schema_version = "libimg.bench.suite.v1"
+suite_id = "ci_fast_libimg_agent_serving_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "ci_fast"
+assets = [
+  "syn_s0_checker_png",
+  "syn_s1_uialpha_png",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t3.ci_fast_libimg_agent_serving"
+tier = "e2e_serving"
+comparison_mode = "task_equivalent"
+math_contract = { working_precision = "u8", transfer_space = "srgb", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "oracle"], warmup_iters = 1, timed_runs = 8, min_sample_ms = 50, interleave_with_baseline = true }
+oracle = { class = "Class1", reference_id = "libimg-bench-ref", metrics = ["exact_bit_mismatches"] }
+safety_budget = { max_live_bytes = 134217728, max_total_bytes = 536870912, max_wall_ms = 5000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "agent_serve"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-agent"]
+inner_threads_n = [1]
+worker_pool_m = [1, 4]
+backends = ["cpu"]
+require_matching_fairness_tier = false

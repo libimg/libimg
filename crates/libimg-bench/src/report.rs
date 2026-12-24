@@ -1368,13 +1368,20 @@ fn evaluate_hypotheses(
 
     // H7: Web/WASM bundle size & SIMD128
     {
-        let libimg_wasm: Vec<_> = wasm.iter().filter(|w| w.library_name == "libimg").collect();
+        let libimg_wasm: Vec<_> = wasm
+            .iter()
+            .filter(|w| is_libimg_library(&w.library_name))
+            .collect();
         let (verdict, detail) = if libimg_wasm.is_empty() {
             (
                 GateVerdict::InsufficientData,
                 "no libimg WASM bundle trials recorded".to_string(),
             )
         } else {
+            let missing_size = libimg_wasm
+                .iter()
+                .filter(|w| w.wasm_brotli_bytes.is_none())
+                .count();
             let bad = libimg_wasm
                 .iter()
                 .filter(
@@ -1385,7 +1392,15 @@ fn evaluate_hypotheses(
                     },
                 )
                 .count();
-            if bad == 0 {
+            if missing_size > 0 {
+                (
+                    GateVerdict::InsufficientData,
+                    format!(
+                        "{missing_size}/{} WASM bundle trials missing wasm_brotli_bytes",
+                        libimg_wasm.len()
+                    ),
+                )
+            } else if bad == 0 {
                 (
                     GateVerdict::Pass,
                     format!(
@@ -1518,7 +1533,7 @@ fn evaluate_hypotheses(
         let serving: Vec<_> = raw_results
             .iter()
             .filter(|(lib, tier, r)| {
-                lib == "libimg" && tier == "e2e_serving" && r.timing.serving.is_some()
+                is_libimg_library(lib) && tier == "e2e_serving" && r.timing.serving.is_some()
             })
             .collect();
         let (verdict, detail) = if serving.is_empty() {

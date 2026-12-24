@@ -1,14 +1,23 @@
 use crate::doctor::find_in_path;
 use crate::memory::run_subprocess_with_memory_probe;
+use crate::oracles::OracleImage;
 use anyhow::{Context, Result, bail};
 use brotli::CompressorWriter;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use libimg_bench_schema::{WasmArtifactSpec, WasmFeaturesProfile, WasmTimingMetrics};
+use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 /// Inspect a `.wasm` binary and compute exact `raw_bytes`, `gzip_bytes`, and `brotli_bytes`.
 pub fn inspect_wasm_artifact(
@@ -196,6 +205,661 @@ pub fn run_wasmtime_bomb(
     run_args.extend(extra_args.iter().cloned());
     let sub = run_subprocess_with_memory_probe(&wt_exe, &run_args, &[], timeout)?;
     Ok(Some(sub))
+}
+
+#[derive(Debug, Clone)]
+pub struct BuiltWasmBundle {
+    pub profile: WasmFeaturesProfile,
+    pub simd128: bool,
+    pub bundle_dir: PathBuf,
+    pub wasm_path: PathBuf,
+    pub js_path: PathBuf,
+    pub artifact_spec: WasmArtifactSpec,
+}
+
+fn profile_feature_name(profile: WasmFeaturesProfile) -> &'static str {
+    match profile {
+        WasmFeaturesProfile::Minimal => "minimal",
+        WasmFeaturesProfile::WebDefault => "web_default",
+        WasmFeaturesProfile::FullRawHdr => "full_raw_hdr",
+    }
+}
+
+pub fn parse_wasm_profile(raw: &str) -> Result<WasmFeaturesProfile> {
+    match raw.trim() {
+        "minimal" => Ok(WasmFeaturesProfile::Minimal),
+        "web_default" => Ok(WasmFeaturesProfile::WebDefault),
+        "full_raw_hdr" => Ok(WasmFeaturesProfile::FullRawHdr),
+        other => bail!("unsupported wasm_features_profile '{other}'"),
+    }
+}
+
+fn find_workspace_root() -> Result<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+
+    for start in candidates {
+        let mut cur = Some(start.as_path());
+        while let Some(dir) = cur {
+            if dir.join("Cargo.toml").is_file()
+                && dir.join("crates/libimg-wasm/Cargo.toml").is_file()
+            {
+                return Ok(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    bail!("unable to locate libimg workspace root containing crates/libimg-wasm/Cargo.toml")
+}
+
+fn find_wasm_bindgen_exe() -> Option<PathBuf> {
+    if let Some(p) = find_in_path("wasm-bindgen") {
+        return Some(p);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join(".cargo/bin/wasm-bindgen");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn find_headless_chrome() -> Option<(PathBuf, String)> {
+    static CHROME_INFO: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
+    CHROME_INFO
+        .get_or_init(|| {
+            let candidates = [
+                find_in_path("google-chrome"),
+                find_in_path("chromium"),
+                find_in_path("chromium-browser"),
+                Some(PathBuf::from("/usr/bin/google-chrome")).filter(|p| p.is_file()),
+            ];
+            let exe = candidates.into_iter().flatten().next()?;
+            let out = Command::new(&exe).arg("--version").output().ok()?;
+            let version = if out.status.success() {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                "chromium-headless".to_string()
+            };
+            Some((exe, version))
+        })
+        .clone()
+}
+
+pub fn has_wasm_runtime_host() -> bool {
+    find_in_path("wasmtime").is_some() || find_headless_chrome().is_some()
+}
+
+type WasmBundleCache = Mutex<HashMap<(String, bool, bool), BuiltWasmBundle>>;
+
+/// Build (once per process + profile) the real `wasm32-unknown-unknown` `--profile wasm-release`
+/// `libimg-wasm` artifact, bind via `wasm-bindgen --target web`, and measure exact raw/gzip/brotli sizes.
+pub fn ensure_libimg_wasm_bundle(
+    profile: WasmFeaturesProfile,
+    simd128: bool,
+    shared_memory: bool,
+    work_dir: &Path,
+) -> Result<BuiltWasmBundle> {
+    static CACHE: OnceLock<WasmBundleCache> = OnceLock::new();
+    let feat = profile_feature_name(profile);
+    let key = (feat.to_string(), simd128, shared_memory);
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+        && hit.wasm_path.is_file()
+        && hit.js_path.is_file()
+    {
+        return Ok(hit.clone());
+    }
+
+    let ws_root = find_workspace_root()?;
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ws_root.join("target"));
+
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&ws_root)
+        .arg("build")
+        .arg("--offline")
+        .arg("-p")
+        .arg("libimg-wasm")
+        .arg("--target")
+        .arg("wasm32-unknown-unknown")
+        .arg("--profile")
+        .arg("wasm-release")
+        .arg("--no-default-features")
+        .arg("--features")
+        .arg(feat)
+        .env("CARGO_TARGET_DIR", &target_dir);
+
+    if simd128 {
+        let existing_flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+        if !existing_flags.contains("simd128") {
+            let combined = if existing_flags.trim().is_empty() {
+                "-C target-feature=+simd128".to_string()
+            } else {
+                format!("{existing_flags} -C target-feature=+simd128")
+            };
+            cmd.env("RUSTFLAGS", combined);
+        }
+    }
+
+    let build_out = cmd
+        .output()
+        .with_context(|| format!("building libimg-wasm ({feat}) for wasm32-unknown-unknown"))?;
+    if !build_out.status.success() {
+        bail!(
+            "cargo build libimg-wasm ({feat}) failed ({}): {}",
+            build_out.status,
+            String::from_utf8_lossy(&build_out.stderr).trim()
+        );
+    }
+
+    let raw_wasm = target_dir.join("wasm32-unknown-unknown/wasm-release/libimg_wasm.wasm");
+    if !raw_wasm.is_file() {
+        bail!(
+            "expected built wasm artifact at {}, not found",
+            raw_wasm.display()
+        );
+    }
+
+    let simd_tag = if simd128 { "simd128" } else { "scalar" };
+    let bundle_dir = work_dir
+        .join("wasm_bundles")
+        .join(format!("{feat}_{simd_tag}"));
+    fs::create_dir_all(&bundle_dir)
+        .with_context(|| format!("creating WASM bundle dir {}", bundle_dir.display()))?;
+
+    let (wasm_path, js_path, toolchain, opt_flags) = if let Some(wb_exe) = find_wasm_bindgen_exe() {
+        let wb_out = Command::new(&wb_exe)
+            .arg(&raw_wasm)
+            .arg("--out-dir")
+            .arg(&bundle_dir)
+            .arg("--target")
+            .arg("web")
+            .output()
+            .with_context(|| format!("running wasm-bindgen on {}", raw_wasm.display()))?;
+        if !wb_out.status.success() {
+            bail!(
+                "wasm-bindgen failed ({}): {}",
+                wb_out.status,
+                String::from_utf8_lossy(&wb_out.stderr).trim()
+            );
+        }
+        (
+            bundle_dir.join("libimg_wasm_bg.wasm"),
+            bundle_dir.join("libimg_wasm.js"),
+            "rustc+wasm-bindgen",
+            if simd128 {
+                "profile=wasm-release (opt-level=z,lto=true,+simd128)"
+            } else {
+                "profile=wasm-release (opt-level=z,lto=true)"
+            },
+        )
+    } else {
+        let dst = bundle_dir.join("libimg_wasm.wasm");
+        fs::copy(&raw_wasm, &dst)?;
+        (
+            dst,
+            bundle_dir.join("libimg_wasm.js"),
+            "rustc",
+            if simd128 {
+                "profile=wasm-release (opt-level=z,lto=true,+simd128)"
+            } else {
+                "profile=wasm-release (opt-level=z,lto=true)"
+            },
+        )
+    };
+
+    let artifact_spec = inspect_wasm_artifact(
+        &wasm_path,
+        profile,
+        shared_memory,
+        2048,
+        toolchain,
+        opt_flags,
+    )?;
+
+    let built = BuiltWasmBundle {
+        profile,
+        simd128,
+        bundle_dir,
+        wasm_path,
+        js_path,
+        artifact_spec,
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, built.clone());
+    }
+    Ok(built)
+}
+
+#[derive(Debug, Deserialize)]
+struct ChromeBenchPayload {
+    ok: bool,
+    error: Option<String>,
+    fetch_compile_ms: Option<f64>,
+    instantiate_ms: Option<f64>,
+    first_op_ms: Option<f64>,
+    samples_ns: Option<Vec<u64>>,
+    js_bridge_copy_bytes: Option<u64>,
+    wasm_memory_bytes: Option<u64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    rgba_b64: Option<String>,
+    abort_ns: Option<u64>,
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        bail!("invalid base64 length {}", clean.len());
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0]).context("invalid base64 byte 0")?;
+        let b = val(chunk[1]).context("invalid base64 byte 1")?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).context("invalid base64 byte 2")?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).context("invalid base64 byte 3")?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct ChromeChildGuard(Option<Child>);
+
+impl Drop for ChromeChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn serve_wasm_harness_once(
+    bundle: &BuiltWasmBundle,
+    input_bytes: &[u8],
+    html_page: String,
+    chrome_exe: &Path,
+    timeout: Duration,
+) -> Result<ChromeBenchPayload> {
+    if !bundle.js_path.is_file() || !bundle.wasm_path.is_file() {
+        bail!(
+            "WASM bundle incomplete in {} (need libimg_wasm.js and wasm binary)",
+            bundle.bundle_dir.display()
+        );
+    }
+    let js_bytes = fs::read(&bundle.js_path)?;
+    let wasm_bytes = fs::read(&bundle.wasm_path)?;
+    let html_bytes = html_page.into_bytes();
+    let input_vec = input_bytes.to_vec();
+
+    let server = Server::http("127.0.0.1:0")
+        .map_err(|e| anyhow::anyhow!("binding WASM harness tiny_http server: {e}"))?;
+    let addr = server
+        .server_addr()
+        .to_ip()
+        .context("tiny_http server missing IP socket address")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match server.recv_timeout(Duration::from_millis(25)) {
+                Ok(Some(mut req)) => {
+                    let path = req.url().split('?').next().unwrap_or("/").to_string();
+                    if *req.method() == Method::Post && path == "/result" {
+                        let mut body = Vec::new();
+                        let _ = req
+                            .as_reader()
+                            .take(64 * 1024 * 1024)
+                            .read_to_end(&mut body);
+                        let resp =
+                            Response::from_data(b"ok".to_vec()).with_status_code(StatusCode(200));
+                        let _ = req.respond(resp);
+                        let _ = tx.send(body);
+                        break;
+                    }
+                    let (status, mime, body): (u16, &str, Vec<u8>) = match path.as_str() {
+                        "/" | "/bench.html" => {
+                            (200, "text/html; charset=utf-8", html_bytes.clone())
+                        }
+                        "/libimg_wasm.js" => (
+                            200,
+                            "application/javascript; charset=utf-8",
+                            js_bytes.clone(),
+                        ),
+                        "/libimg_wasm_bg.wasm" => (200, "application/wasm", wasm_bytes.clone()),
+                        "/input.bin" => (200, "application/octet-stream", input_vec.clone()),
+                        _ => (404, "text/plain; charset=utf-8", b"not found".to_vec()),
+                    };
+                    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+                    if let Ok(hdr) = Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()) {
+                        resp = resp.with_header(hdr);
+                    }
+                    if let Ok(hdr) = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
+                        resp = resp.with_header(hdr);
+                    }
+                    if let Ok(hdr) =
+                        Header::from_bytes(&b"Cross-Origin-Opener-Policy"[..], &b"same-origin"[..])
+                    {
+                        resp = resp.with_header(hdr);
+                    }
+                    if let Ok(hdr) = Header::from_bytes(
+                        &b"Cross-Origin-Embedder-Policy"[..],
+                        &b"require-corp"[..],
+                    ) {
+                        resp = resp.with_header(hdr);
+                    }
+                    let _ = req.respond(resp);
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let user_data_dir = TempDir::new().context("creating temporary Chrome user-data-dir")?;
+    let url = format!("http://127.0.0.1:{}/bench.html", addr.port());
+    let child = Command::new(chrome_exe)
+        .args([
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            &format!("--user-data-dir={}", user_data_dir.path().display()),
+            &url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("launching headless Chrome at {}", chrome_exe.display()))?;
+    let mut guard = ChromeChildGuard(Some(child));
+
+    let wait_budget = timeout.clamp(Duration::from_secs(2), Duration::from_secs(30));
+    let raw_bytes = match rx.recv_timeout(wait_budget) {
+        Ok(b) => b,
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            drop(guard);
+            let _ = srv_handle.join();
+            bail!(
+                "headless Chrome WASM harness timed out after {}ms waiting for POST /result",
+                wait_budget.as_millis()
+            );
+        }
+    };
+
+    stop.store(true, Ordering::Relaxed);
+    if let Some(mut c) = guard.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let _ = srv_handle.join();
+
+    serde_json::from_slice(&raw_bytes).with_context(|| {
+        let preview = String::from_utf8_lossy(&raw_bytes);
+        let snippet: String = preview.chars().take(240).collect();
+        format!("parsing headless Chrome WASM JSON payload (raw={snippet:?})")
+    })
+}
+
+pub struct ChromeWasmBenchReq<'a> {
+    pub bundle: &'a BuiltWasmBundle,
+    pub input_bytes: &'a [u8],
+    pub expected_channels: u32,
+    pub format_hint: Option<&'a str>,
+    pub budget_json: Option<&'a str>,
+    pub warmup_iters: u32,
+    pub timed_runs: u32,
+    pub produce_oracle_output: bool,
+    pub timeout: Duration,
+}
+
+/// Execute `libimg-wasm` inside real Chromium/V8 WebAssembly (`WebAssembly.compile` +
+/// `instantiate` + `WasmEngine.decode_to_rgba8`) over an in-process localhost server.
+pub fn run_headless_chrome_wasm_bench(
+    req: ChromeWasmBenchReq<'_>,
+) -> Result<Option<(WasmRunOutput, Option<OracleImage>, String)>> {
+    let Some((chrome_exe, chrome_ver)) = find_headless_chrome() else {
+        return Ok(None);
+    };
+
+    let format_hint_js = serde_json::to_string(&req.format_hint)?;
+    let budget_json_js = serde_json::to_string(&req.budget_json)?;
+    let warmup = req.warmup_iters.max(1);
+    let runs = req.timed_runs.max(1);
+    let emit_b64 = if req.produce_oracle_output {
+        "true"
+    } else {
+        "false"
+    };
+
+    let html = format!(
+        r#"<!doctype html><html><body><script type="module">
+function toBase64(u8) {{
+  let s = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {{
+    s += String.fromCharCode(...u8.subarray(i, i + chunk));
+  }}
+  return btoa(s);
+}}
+let payload;
+try {{
+  const t0 = performance.now();
+  const [mod, wasmResp, inResp] = await Promise.all([
+    import('./libimg_wasm.js'),
+    fetch('./libimg_wasm_bg.wasm'),
+    fetch('./input.bin'),
+  ]);
+  const wasmBytes = await wasmResp.arrayBuffer();
+  const compiled = await WebAssembly.compile(wasmBytes);
+  const tCompiled = performance.now();
+  const wasmMod = await mod.default({{ module_or_path: compiled }});
+  const tInst = performance.now();
+  const inputBytes = new Uint8Array(await inResp.arrayBuffer());
+  const engine = new mod.WasmEngine({budget_json_js});
+  const fmtHint = {format_hint_js};
+  let firstOpMs = 0;
+  let lastDecoded = null;
+  for (let i = 0; i < {warmup}; i++) {{
+    const op0 = performance.now();
+    const probe = engine.probe_bytes(inputBytes);
+    probe.free();
+    if (lastDecoded) lastDecoded.free();
+    lastDecoded = engine.decode_to_rgba8(inputBytes, fmtHint);
+    if (i === 0) firstOpMs = performance.now() - op0;
+  }}
+  const inner = firstOpMs < 2.0 ? 64 : 1;
+  const samplesNs = [];
+  for (let i = 0; i < {runs}; i++) {{
+    const s0 = performance.now();
+    for (let k = 0; k < inner; k++) {{
+      if (lastDecoded) lastDecoded.free();
+      lastDecoded = engine.decode_to_rgba8(inputBytes, fmtHint);
+    }}
+    const dtMs = Math.max(0.001, (performance.now() - s0) / inner);
+    samplesNs.push(Math.max(1, Math.round(dtMs * 1e6)));
+  }}
+  const rgba = lastDecoded.rgba;
+  const w = lastDecoded.width;
+  const h = lastDecoded.height;
+  const rgbaB64 = {emit_b64} ? toBase64(rgba) : null;
+  lastDecoded.free();
+  engine.free();
+  payload = {{
+    ok: true,
+    fetch_compile_ms: Math.max(0.01, tCompiled - t0),
+    instantiate_ms: Math.max(0.01, tInst - tCompiled),
+    first_op_ms: Math.max(0.01, firstOpMs),
+    samples_ns: samplesNs,
+    js_bridge_copy_bytes: inputBytes.length + rgba.length,
+    wasm_memory_bytes: wasmMod.memory.buffer.byteLength,
+    width: w,
+    height: h,
+    rgba_b64: rgbaB64,
+  }};
+}} catch (e) {{
+  payload = {{ ok: false, error: String(e) }};
+}}
+await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
+</script></body></html>"#
+    );
+
+    let payload =
+        serve_wasm_harness_once(req.bundle, req.input_bytes, html, &chrome_exe, req.timeout)?;
+    if !payload.ok {
+        bail!(
+            "headless Chrome WASM workload failed: {}",
+            payload
+                .error
+                .unwrap_or_else(|| "unknown JS error".to_string())
+        );
+    }
+
+    let samples_ns = payload
+        .samples_ns
+        .filter(|s| !s.is_empty())
+        .context("headless Chrome WASM payload missing samples_ns")?;
+    let wasm_timing = WasmTimingMetrics {
+        fetch_compile_ms: payload.fetch_compile_ms.unwrap_or(0.1),
+        instantiate_ms: payload.instantiate_ms.unwrap_or(0.1),
+        first_op_ms: payload.first_op_ms.unwrap_or(0.1),
+        js_bridge_copy_bytes: payload.js_bridge_copy_bytes.unwrap_or(0),
+    };
+    let vm_hwm_bytes = payload.wasm_memory_bytes.unwrap_or(0);
+
+    let oracle_img = if req.produce_oracle_output {
+        let w = payload.width.context("missing decoded width")?;
+        let h = payload.height.context("missing decoded height")?;
+        let b64 = payload.rgba_b64.context("missing rgba_b64")?;
+        let rgba = decode_base64(&b64)?;
+        if req.expected_channels == 3 {
+            let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+            for px in rgba.chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            Some(OracleImage::from_u8(w, h, 3, rgb)?)
+        } else {
+            Some(OracleImage::from_u8(w, h, 4, rgba)?)
+        }
+    } else {
+        None
+    };
+
+    Ok(Some((
+        WasmRunOutput {
+            wasm_timing,
+            samples_ns,
+            vm_hwm_bytes,
+            simd128: req.bundle.simd128,
+        },
+        oracle_img,
+        chrome_ver,
+    )))
+}
+
+/// Execute an adversarial bomb against `libimg-wasm` inside headless Chromium V8,
+/// verifying deterministic structured error rejection without trapping or hanging.
+pub fn run_headless_chrome_wasm_bomb(
+    bundle: &BuiltWasmBundle,
+    input_bytes: &[u8],
+    budget_json: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<(bool, u64, u64, String)>> {
+    let Some((chrome_exe, _)) = find_headless_chrome() else {
+        return Ok(None);
+    };
+    let budget_json_js = serde_json::to_string(&budget_json)?;
+    let html = format!(
+        r#"<!doctype html><html><body><script type="module">
+let payload;
+try {{
+  const [mod, wasmResp, inResp] = await Promise.all([
+    import('./libimg_wasm.js'),
+    fetch('./libimg_wasm_bg.wasm'),
+    fetch('./input.bin'),
+  ]);
+  const compiled = await WebAssembly.compile(await wasmResp.arrayBuffer());
+  const wasmMod = await mod.default({{ module_or_path: compiled }});
+  const inputBytes = new Uint8Array(await inResp.arrayBuffer());
+  const engine = new mod.WasmEngine({budget_json_js});
+  const memBefore = wasmMod.memory.buffer.byteLength;
+  const t0 = performance.now();
+  let rejected = false;
+  let msg = '';
+  try {{
+    const probe = engine.probe_bytes(inputBytes);
+    probe.free();
+    const dec = engine.decode_to_rgba8(inputBytes, null);
+    dec.free();
+  }} catch (err) {{
+    rejected = true;
+    msg = String(err);
+  }}
+  const dtNs = Math.max(1, Math.round((performance.now() - t0) * 1e6));
+  const memDelta = Math.max(0, wasmMod.memory.buffer.byteLength - memBefore);
+  engine.free();
+  payload = {{
+    ok: true,
+    error: rejected ? msg : 'bomb unexpectedly accepted',
+    abort_ns: dtNs,
+    wasm_memory_bytes: memDelta,
+  }};
+}} catch (e) {{
+  payload = {{ ok: false, error: String(e) }};
+}}
+await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
+</script></body></html>"#
+    );
+
+    let payload = serve_wasm_harness_once(bundle, input_bytes, html, &chrome_exe, timeout)?;
+    if !payload.ok {
+        return Ok(Some((
+            false,
+            0,
+            0,
+            payload
+                .error
+                .unwrap_or_else(|| "JS harness error".to_string()),
+        )));
+    }
+    let msg = payload.error.unwrap_or_default();
+    let rejected = msg != "bomb unexpectedly accepted" && !msg.is_empty();
+    Ok(Some((
+        rejected,
+        payload.abort_ns.unwrap_or(1),
+        payload.wasm_memory_bytes.unwrap_or(0),
+        msg,
+    )))
 }
 
 #[cfg(test)]

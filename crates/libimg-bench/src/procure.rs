@@ -141,6 +141,25 @@ pub enum GeneratorKind {
     SyntheticRaw {
         seed: u64,
     },
+    SyntheticTiff {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticWebp {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticExr {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticGif {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticDng {
+        seed: u64,
+    },
     SparseMask {
         topology: MaskTopology,
         alpha: f64,
@@ -571,6 +590,19 @@ pub fn generate_deterministic_bytes(
         GeneratorKind::SyntheticRaw { seed } => {
             Ok(gen_raw(entry.width, entry.height, entry.channels, *seed))
         }
+        GeneratorKind::SyntheticTiff { pattern, seed } => {
+            gen_tiff(entry.width, entry.height, entry.channels, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticWebp { pattern, seed } => {
+            gen_webp(entry.width, entry.height, entry.channels, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticExr { pattern, seed } => {
+            gen_exr(entry.width, entry.height, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticGif { pattern, seed } => {
+            gen_gif(entry.width, entry.height, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticDng { seed } => gen_dng(entry.width, entry.height, *seed),
         GeneratorKind::SparseMask {
             topology,
             alpha,
@@ -759,6 +791,155 @@ fn gen_raw(width: u32, height: u32, channels: u32, seed: u64) -> Vec<u8> {
         out.push(((rng >> ((i % 8) * 8)) & 0xff) as u8);
     }
     out
+}
+
+fn gen_u8_pixels(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    if !matches!(channels, 3 | 4) {
+        bail!("unsupported synthetic u8 channel count {channels} (expected 3 or 4)");
+    }
+    let px_count = (width as usize).saturating_mul(height as usize);
+    let mut out = Vec::with_capacity(px_count.saturating_mul(channels as usize));
+    let mut rng = seed ^ 0x4f1b_bcd9_8a73_1029;
+    for y in 0..height {
+        for x in 0..width {
+            let rgba = sample_pixel(x, y, width, height, pattern, &mut rng);
+            match channels {
+                3 => out.extend_from_slice(&rgba[..3]),
+                4 => out.extend_from_slice(&rgba),
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn gen_tiff(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    let fmt = match channels {
+        3 => libimg::PixelFormat::RGB8,
+        4 => libimg::PixelFormat::RGBA8,
+        _ => bail!("unsupported synthetic TIFF channel count {channels}"),
+    };
+    let spec = libimg::ImageSpec::new(width, height, fmt)?;
+    let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
+    Ok(libimg::encode_tiff(&spec, &px)?)
+}
+
+fn gen_webp(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    let fmt = match channels {
+        3 => libimg::PixelFormat::RGB8,
+        4 => libimg::PixelFormat::RGBA8,
+        _ => bail!("unsupported synthetic WebP channel count {channels}"),
+    };
+    let spec = libimg::ImageSpec::new(width, height, fmt)?;
+    let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
+    Ok(libimg::encode_webp(&spec, &px)?)
+}
+
+fn gen_exr(width: u32, height: u32, pattern: SyntheticPattern, seed: u64) -> Result<Vec<u8>> {
+    use exr::prelude::*;
+    let w = width as usize;
+    let h = height as usize;
+    let mut pixels = Vec::with_capacity(w.saturating_mul(h));
+    let mut rng = seed ^ 0x71e3_9c4a_1120_8841;
+    for y in 0..height {
+        for x in 0..width {
+            let rgba = sample_pixel(x, y, width, height, pattern, &mut rng);
+            let r = 0.02 + 0.90 * (f32::from(rgba[0]) / 255.0);
+            let g = 0.02 + 0.90 * (f32::from(rgba[1]) / 255.0);
+            let b = 0.02 + 0.90 * (f32::from(rgba[2]) / 255.0);
+            let a = f32::from(rgba[3]) / 255.0;
+            pixels.push((r, g, b, a));
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut cur = std::io::Cursor::new(&mut out);
+        Image::from_channels(
+            (w, h),
+            SpecificChannels::rgba(|pos: Vec2<usize>| pixels[pos.y() * w + pos.x()]),
+        )
+        .write()
+        .non_parallel()
+        .to_buffered(&mut cur)
+        .context("encoding deterministic synthetic EXR")?;
+    }
+    Ok(out)
+}
+
+fn gen_gif(width: u32, height: u32, pattern: SyntheticPattern, seed: u64) -> Result<Vec<u8>> {
+    let spec = libimg::ImageSpec::new(width, height, libimg::PixelFormat::RGBA8)?;
+    let px = gen_u8_pixels(width, height, 4, pattern, seed)?;
+    Ok(libimg::encode_gif(&spec, &px)?)
+}
+
+fn gen_dng(width: u32, height: u32, seed: u64) -> Result<Vec<u8>> {
+    let reg = libimg::raw::CameraRegistry::with_builtin_defaults()?;
+    let profile = reg
+        .get("synthetic_apsc_14bit")
+        .context("missing builtin synthetic_apsc_14bit camera profile")?;
+    let bit_depth = libimg::BitDepth::new(profile.bit_depth)?;
+    let w_us = width as usize;
+    let h_us = height as usize;
+    let mut samples = Vec::with_capacity(w_us.saturating_mul(h_us));
+    let seed_phase = ((seed & 0xff) as f64) / 255.0 * 0.05;
+    let w_denom = f64::from(width.max(1));
+    let h_denom = f64::from(height.max(1));
+    for y in 0..height {
+        let fy = f64::from(y) / h_denom;
+        for x in 0..width {
+            let fx = f64::from(x) / w_denom;
+            let phase = libimg::raw::bayer_phase_index(x, y);
+            let ch = libimg::raw::bayer_channel_at(profile.cfa_pattern, x, y)?;
+            let lin_cam = match ch {
+                libimg::raw::CfaChannel::Red => (0.20 + 0.55 * fx + seed_phase).clamp(0.05, 0.85),
+                libimg::raw::CfaChannel::GreenOnRedRow
+                | libimg::raw::CfaChannel::GreenOnBlueRow => {
+                    (0.25 + 0.30 * fx + 0.30 * fy).clamp(0.05, 0.85)
+                }
+                libimg::raw::CfaChannel::Blue => (0.20 + 0.55 * fy + seed_phase).clamp(0.05, 0.85),
+            };
+            // Scale by neutral so white-balanced scene remains smooth and well inside [0, 1].
+            let raw_norm = lin_cam * f64::from(profile.as_shot_neutral[ch.rgb_index()]);
+            let b = f64::from(profile.black_level[phase]);
+            let span = f64::from(profile.white_level[phase] - profile.black_level[phase]);
+            let dn = (b + raw_norm * span).round().clamp(0.0, 16383.0) as u16;
+            samples.push(dn);
+        }
+    }
+    let mosaic =
+        libimg::raw::RawMosaicBuffer::new(width, height, profile.cfa_pattern, bit_depth, samples)?;
+    let mut meta = libimg::raw::DngMetadata::from_mosaic(&mosaic)?;
+    meta.make = Some(profile.make.clone());
+    meta.model = Some(profile.model.clone());
+    meta.unique_camera_model = profile.unique_camera_model.clone();
+    meta.black_level = Some(profile.black_level);
+    meta.white_level = Some(profile.white_level);
+    meta.as_shot_neutral = Some(profile.as_shot_neutral);
+    meta.calibration_illuminant1 = Some(profile.calibration_illuminant1);
+    meta.color_matrix_1 = Some(profile.color_matrix_1);
+    Ok(libimg::raw::encode_dng(
+        &mosaic,
+        &meta,
+        &libimg::raw::DngWriteOptions::default(),
+    )?)
 }
 
 /// Deterministic 2-level sparse/dense mask container (`LIMBMASK` v1).
@@ -1905,5 +2086,44 @@ generator = { type = "adversarial_bomb", bomb_class = "b2_extreme_aspect_overflo
         let odeps = parse_otool_output(otool);
         assert_eq!(odeps.len(), 1);
         assert_eq!(odeps[0].name, "libvips.42.dylib");
+    }
+
+    #[test]
+    fn m3_synthetic_generators_are_deterministic() {
+        let tiff = gen_tiff(256, 256, 3, SyntheticPattern::Gradient, 20261223).unwrap();
+        assert_eq!(
+            tiff,
+            gen_tiff(256, 256, 3, SyntheticPattern::Gradient, 20261223).unwrap()
+        );
+        let webp = gen_webp(256, 256, 4, SyntheticPattern::UiAlpha, 20261223).unwrap();
+        assert_eq!(
+            webp,
+            gen_webp(256, 256, 4, SyntheticPattern::UiAlpha, 20261223).unwrap()
+        );
+        let exr = gen_exr(256, 256, SyntheticPattern::Gradient, 20261223).unwrap();
+        assert_eq!(
+            exr,
+            gen_exr(256, 256, SyntheticPattern::Gradient, 20261223).unwrap()
+        );
+        let gif = gen_gif(128, 128, SyntheticPattern::Checkerboard, 20261223).unwrap();
+        assert_eq!(
+            gif,
+            gen_gif(128, 128, SyntheticPattern::Checkerboard, 20261223).unwrap()
+        );
+        let dng = gen_dng(256, 256, 20261223).unwrap();
+        assert_eq!(dng, gen_dng(256, 256, 20261223).unwrap());
+        for (name, bytes) in [
+            ("tiff", tiff),
+            ("webp", webp),
+            ("exr", exr),
+            ("gif", gif),
+            ("dng", dng),
+        ] {
+            eprintln!(
+                "M3_ASSET {name} len={} sha256={}",
+                bytes.len(),
+                hex::encode(Sha256::digest(&bytes))
+            );
+        }
     }
 }
