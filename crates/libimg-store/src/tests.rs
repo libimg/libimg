@@ -892,7 +892,10 @@ fn step_idle_sync_with_hook_preempts_on_enter_fg_without_leaking() {
             res.unwrap()
         });
 
-        while !in_flight.load(Ordering::Acquire) && !bg_done.load(Ordering::Acquire) {
+        while !in_flight.load(Ordering::Acquire)
+            && !bg_done.load(Ordering::Acquire)
+            && !bg.is_finished()
+        {
             std::hint::spin_loop();
         }
         assert!(in_flight.load(Ordering::Acquire));

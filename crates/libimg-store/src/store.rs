@@ -885,9 +885,11 @@ impl ImageStore {
     }
 
     /// Run [`Self::step_idle_sync`], invoking `before_publish` after converting each tile and
-    /// immediately before the foreground-preemption and lock-free CAS publication checks.
+    /// immediately before the foreground-preemption and lock-free CAS publication checks, with
+    /// no tile locks or pool reservation held.
     ///
     /// Enables deterministic, sleep-free preemption and concurrency probes.
+    #[doc(hidden)]
     pub fn step_idle_sync_with_hook<H>(
         &self,
         budget_us: u64,

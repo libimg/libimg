@@ -1704,6 +1704,9 @@ impl MultiRepSource {
     fn from_decoded(decoded: libimg::DecodedImage) -> Result<Self> {
         let w = decoded.spec.width;
         let h = decoded.spec.height;
+        if decoded.spec.format.is_planar {
+            bail!("multi_rep requires an interleaved decoded image");
+        }
         let (mut spec, raw) = match (decoded.spec.format.sample_type, decoded.spec.format.layout) {
             (libimg::SampleType::U8, libimg::ChannelLayout::Rgb | libimg::ChannelLayout::Rgba) => {
                 (decoded.spec, decoded.data)
@@ -1873,13 +1876,22 @@ fn select_dirty_indices(total_tiles: usize, dirty_frac: f64) -> Vec<usize> {
         return Vec::new();
     }
     let count = (((total_tiles as f64) * dirty_frac).floor() as usize).clamp(1, total_tiles);
-    (0..count).map(|i| (i * total_tiles) / count).collect()
+    (0..count)
+        .map(|i| (((i as u128) * (total_tiles as u128)) / (count as u128)) as usize)
+        .collect()
 }
 
 fn record_pool_accounting_after_drop(pool: &libimg::StorePool) {
     let leaked = pool.live_bytes();
     let charged = pool.peak_live_bytes().max(leaked);
     if charged > 0 {
+        let mut excess = pool.total_bytes_allocated().saturating_sub(charged);
+        while excess > 0 {
+            let chunk = excess.min(charged);
+            tls_record_alloc(chunk);
+            tls_record_free(chunk);
+            excess -= chunk;
+        }
         tls_record_alloc(charged);
         tls_record_free(charged.saturating_sub(leaked));
     }
@@ -2398,6 +2410,9 @@ fn run_r5_bg_and_preemption(
 
         if !bg.is_finished() {
             r5_store.set_idle_policy(libimg::IdleSyncPolicy::adaptive_default())?;
+            // Reset last_fg_ns so wall time spent probing a separate store cannot push
+            // `r5_store` past `quiet_window_ms` when `0 < idle_gap_ms < quiet_window_ms`.
+            drop(r5_store.enter_fg());
             r5_store.advance_idle_clock_ms(idle_gap_ms);
             coord.send(R5BgCmd::Prewarm);
             coord.wait_cmd_complete();
