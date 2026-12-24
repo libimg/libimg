@@ -333,4 +333,22 @@ fn facade_u16_sub16_bit_depth_and_guards() {
         ctx_no_png.decode_bytes(&png_bytes),
         Err(ImgError::UnsupportedFeature { .. })
     ));
+
+    // (e) execute_masked_pipeline_with enforces budget.check_alloc_bytes(px * 16) before to_rgba_f32().
+    let tight_ctx = ImgContext::new(ResourceBudget {
+        max_live_bytes: 1024, // 16x16 RGBA U8 raw is 1024 B, but RGBA F32 is 4096 B > 1024 B
+        max_total_bytes: 4096,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let img16 = make_rgba_image(16, 16);
+    let mask16 =
+        libimg::ir::Mask::new_empty((16, 16), AlphaPrecision::U8, tight_ctx.budget()).unwrap();
+    assert!(matches!(
+        tight_ctx.execute_masked_pipeline(&img16, &mask16, &OpChain::new()),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
 }

@@ -731,3 +731,202 @@ fn pnm_bounds_comments_and_scales_non_255_maxval_and_qoi_rejects_overlong_run() 
     let err_qoi = decode_qoi(&bad_qoi, &ResourceBudget::default()).unwrap_err();
     assert!(matches!(err_qoi, ImgError::MalformedContainer { .. }));
 }
+
+#[test]
+fn preflight_png_r2_guards_iccp_unknown_chunks_split_apng_ratio_and_many_idat() {
+    // 1. iCCP zlib bomb: 512 B zlib payload inflating to 128 KiB -> blocked by decode_png Limits::bytes.
+    let img = sample_image(16, 16, 4, 8, ColorInfo::default());
+    let base_png = encode_png(&img.spec, &img.data).unwrap();
+    let idat_pos = base_png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+    let mut inflated = vec![0u8; 128 * 1024];
+    // Give zlib a valid header via flate2/png? Build minimal stored/deflated stream with png crate?
+    // Even simpler: compress 128 KiB of zeros using flate2? We can encode a valid 128 KiB PNG with
+    // png_codec or extract zlib payload from an encoded PNG with 128 KiB zeros!
+    let zero_spec = ImageSpec::new(
+        256,
+        512,
+        PixelFormat::new(ChannelLayout::Gray, SampleType::U8, BitDepth::B8, false).unwrap(),
+    )
+    .unwrap();
+    let zero_png = encode_png(&zero_spec, &inflated).unwrap();
+    inflated.clear();
+    let mut cur_z = &zero_png[8..];
+    while cur_z.len() >= 12 {
+        let len = u32::from_be_bytes([cur_z[0], cur_z[1], cur_z[2], cur_z[3]]) as usize;
+        let ctype = &cur_z[4..8];
+        if ctype == b"IDAT" {
+            inflated.extend_from_slice(&cur_z[8..8 + len]);
+        }
+        cur_z = &cur_z[12 + len..];
+    }
+    let mut iccp_payload = b"icc\0\x00".to_vec();
+    iccp_payload.extend_from_slice(&inflated);
+
+    let mut iccp_bomb = Vec::new();
+    iccp_bomb.extend_from_slice(&base_png[..idat_pos]);
+    iccp_bomb.extend_from_slice(&png_chunk(b"iCCP", &iccp_payload));
+    iccp_bomb.extend_from_slice(&base_png[idat_pos..]);
+    let iccp_budget = ResourceBudget {
+        max_metadata_bytes: 16 * 1024,
+        max_live_bytes: 64 * 1024 * 1024,
+        ..ResourceBudget::default()
+    };
+    let err_iccp = decode_png(&iccp_bomb, &iccp_budget).unwrap_err();
+    assert!(matches!(
+        err_iccp,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        }
+    ));
+
+    // 2. Unknown ancillary chunk counted against max_metadata_bytes.
+    let mut unk_png = Vec::new();
+    unk_png.extend_from_slice(&base_png[..idat_pos]);
+    unk_png.extend_from_slice(&png_chunk(b"zUNK", &vec![0u8; 512]));
+    unk_png.extend_from_slice(&base_png[idat_pos..]);
+    let tight_meta = ResourceBudget {
+        max_metadata_bytes: 128,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        check_container_preflight(&unk_png, &tight_meta),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+
+    // 3. Frame-0 IDAT bomb cannot be diluted by large frame-1 fdAT.
+    let mut big_ihdr = Vec::new();
+    big_ihdr.extend_from_slice(&256u32.to_be_bytes());
+    big_ihdr.extend_from_slice(&256u32.to_be_bytes());
+    big_ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut split_apng = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    split_apng.extend_from_slice(&png_chunk(b"IHDR", &big_ihdr));
+    let mut actl = Vec::new();
+    actl.extend_from_slice(&2u32.to_be_bytes());
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    split_apng.extend_from_slice(&png_chunk(b"acTL", &actl));
+    split_apng.extend_from_slice(&png_chunk(b"IDAT", &[0u8; 16])); // tiny 16 B frame-0 IDAT vs 262 KiB raw
+    split_apng.extend_from_slice(&png_chunk(b"fdAT", &vec![0u8; 64 * 1024]));
+    split_apng.extend_from_slice(&png_chunk(b"IEND", &[]));
+    assert!(matches!(
+        check_container_preflight(&split_apng, &ResourceBudget::default()),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::DecompressedRatio,
+            ..
+        })
+    ));
+
+    // 4. Multi-IDAT PNG (> max_ifd_entries chunks) is NOT falsely rejected as IfdEntries.
+    let mut many_idat = Vec::new();
+    many_idat.extend_from_slice(&base_png[..idat_pos]);
+    for _ in 0..32 {
+        many_idat.extend_from_slice(&png_chunk(b"IDAT", &[1, 2, 3, 4]));
+    }
+    many_idat.extend_from_slice(&png_chunk(b"IEND", &[]));
+    let tight_ifd = ResourceBudget {
+        max_ifd_entries: 8,
+        ..ResourceBudget::default()
+    };
+    assert!(check_container_preflight(&many_idat, &tight_ifd).is_ok());
+}
+
+#[test]
+fn preflight_tiff_bigtiff_u64_dims_multichannel_bps_and_prefix_openexr_decreasing_y() {
+    // 1. BigTIFF with inline LONG8 (type=16) width = 0x1_0000_0008 must trigger BudgetExceeded(Width), not truncate to 8.
+    let mut btiff = Vec::new();
+    btiff.extend_from_slice(b"II");
+    btiff.extend_from_slice(&43u16.to_le_bytes());
+    btiff.extend_from_slice(&8u16.to_le_bytes());
+    btiff.extend_from_slice(&0u16.to_le_bytes());
+    btiff.extend_from_slice(&16u64.to_le_bytes());
+    btiff.extend_from_slice(&2u64.to_le_bytes()); // 2 entries
+    // Width = 0x1_0000_0008 (LONG8)
+    btiff.extend_from_slice(&256u16.to_le_bytes());
+    btiff.extend_from_slice(&16u16.to_le_bytes());
+    btiff.extend_from_slice(&1u64.to_le_bytes());
+    btiff.extend_from_slice(&0x1_0000_0008u64.to_le_bytes());
+    // Height = 4 (LONG8)
+    btiff.extend_from_slice(&257u16.to_le_bytes());
+    btiff.extend_from_slice(&16u16.to_le_bytes());
+    btiff.extend_from_slice(&1u64.to_le_bytes());
+    btiff.extend_from_slice(&4u64.to_le_bytes());
+    btiff.extend_from_slice(&0u64.to_le_bytes());
+    assert!(matches!(
+        check_container_preflight(&btiff, &ResourceBudget::default()),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::Width,
+            ..
+        })
+    ));
+
+    // 2. Classic TIFF RGB16 with BitsPerSample = [16, 16, 16] (count=3, out-of-line) computes 2x live bytes vs 8-bit.
+    let mut tiff16 = Vec::new();
+    tiff16.extend_from_slice(b"II");
+    tiff16.extend_from_slice(&42u16.to_le_bytes());
+    tiff16.extend_from_slice(&8u32.to_le_bytes());
+    tiff16.extend_from_slice(&4u16.to_le_bytes()); // 4 entries: 2+4*12+4 = 54
+    // W=100
+    tiff16.extend_from_slice(&256u16.to_le_bytes());
+    tiff16.extend_from_slice(&4u16.to_le_bytes());
+    tiff16.extend_from_slice(&1u32.to_le_bytes());
+    tiff16.extend_from_slice(&100u32.to_le_bytes());
+    // H=100
+    tiff16.extend_from_slice(&257u16.to_le_bytes());
+    tiff16.extend_from_slice(&4u16.to_le_bytes());
+    tiff16.extend_from_slice(&1u32.to_le_bytes());
+    tiff16.extend_from_slice(&100u32.to_le_bytes());
+    // BitsPerSample: SHORT[3] at offset 62
+    tiff16.extend_from_slice(&258u16.to_le_bytes());
+    tiff16.extend_from_slice(&3u16.to_le_bytes());
+    tiff16.extend_from_slice(&3u32.to_le_bytes());
+    tiff16.extend_from_slice(&62u32.to_le_bytes());
+    // SamplesPerPixel = 3
+    tiff16.extend_from_slice(&277u16.to_le_bytes());
+    tiff16.extend_from_slice(&3u16.to_le_bytes());
+    tiff16.extend_from_slice(&1u32.to_le_bytes());
+    tiff16.extend_from_slice(&3u32.to_le_bytes());
+    tiff16.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+    assert_eq!(tiff16.len(), 62);
+    tiff16.extend_from_slice(&16u16.to_le_bytes());
+    tiff16.extend_from_slice(&16u16.to_le_bytes());
+    tiff16.extend_from_slice(&16u16.to_le_bytes());
+    let rep_t16 = check_container_preflight(&tiff16, &ResourceBudget::default()).unwrap();
+    assert_eq!(rep_t16.estimated_live_bytes, 100 * 100 * 3 * 2);
+    // Prefix view truncated before out-of-line BitsPerSample still succeeds under !is_complete.
+    assert!(
+        check_container_prefix_preflight(&tiff16[..62], false, &ResourceBudget::default()).is_ok()
+    );
+
+    // 3. OpenEXR with DECREASING_Y (lineOrder=1) allows non-monotonic chunk offsets, and prefix succeeds.
+    let mut exr = Vec::new();
+    exr.extend_from_slice(&[0x76, 0x2F, 0x31, 0x01]);
+    exr.extend_from_slice(&2u32.to_le_bytes());
+    // dataWindow: 2x2
+    exr.extend_from_slice(b"dataWindow\0box2i\0");
+    exr.extend_from_slice(&16u32.to_le_bytes());
+    exr.extend_from_slice(&0i32.to_le_bytes());
+    exr.extend_from_slice(&0i32.to_le_bytes());
+    exr.extend_from_slice(&1i32.to_le_bytes());
+    exr.extend_from_slice(&1i32.to_le_bytes());
+    // lineOrder = 1 (DECREASING_Y)
+    exr.extend_from_slice(b"lineOrder\0lineOrder\0");
+    exr.extend_from_slice(&1u32.to_le_bytes());
+    exr.push(1);
+    // compression = 0 (NO_COMPRESSION -> 1 line per chunk -> 2 chunks)
+    exr.extend_from_slice(b"compression\0compression\0");
+    exr.extend_from_slice(&1u32.to_le_bytes());
+    exr.push(0);
+    exr.push(0); // end of header
+    let table_end = (exr.len() + 16) as u64;
+    exr.extend_from_slice(&(table_end + 8).to_le_bytes()); // chunk 0 after chunk 1
+    exr.extend_from_slice(&table_end.to_le_bytes());
+    exr.extend_from_slice(&[0u8; 16]);
+    assert!(check_container_preflight(&exr, &ResourceBudget::default()).is_ok());
+    assert!(
+        check_container_prefix_preflight(&exr[..exr.len() - 16], false, &ResourceBudget::default())
+            .is_ok()
+    );
+}

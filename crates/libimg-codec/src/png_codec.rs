@@ -16,8 +16,19 @@ use crate::{DecodedImage, preflight};
 pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
 
-    let internal_limit_bytes =
-        usize::try_from((budget.max_live_bytes / 2).max(1)).unwrap_or(usize::MAX);
+    // `png 0.18` inflates `iCCP` up to `Limits::bytes` inside `read_info()` (and otherwise only
+    // charges ancillary chunks + 1 scanline row). Ignore text chunks unconditionally and cap
+    // `Limits::bytes` to preflight metadata + budget headroom + 1 scanline, clamped to `max_live_bytes`.
+    let max_scanline_bytes = u64::from(report.width.unwrap_or(budget.max_width))
+        .saturating_mul(8)
+        .saturating_add(64);
+    let internal_limit_u64 = report
+        .metadata_bytes
+        .saturating_add(budget.max_metadata_bytes)
+        .saturating_add(max_scanline_bytes)
+        .min(budget.max_live_bytes)
+        .max(1);
+    let internal_limit_bytes = usize::try_from(internal_limit_u64).unwrap_or(usize::MAX);
     let mut decoder = Decoder::new_with_limits(
         Cursor::new(src),
         Limits {
@@ -25,12 +36,17 @@ pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
         },
     );
     decoder.set_transformations(Transformations::EXPAND);
-    if budget.max_metadata_bytes == 0 {
-        decoder.set_ignore_text_chunk(true);
-        decoder.set_ignore_iccp_chunk(true);
-    }
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
 
-    let mut reader = decoder.read_info().map_err(map_png_error)?;
+    let mut reader = decoder.read_info().map_err(|err| match err {
+        png::DecodingError::LimitsExceeded => ImgError::budget_exceeded(
+            BudgetKind::MetadataBytes,
+            budget.max_metadata_bytes,
+            budget.max_metadata_bytes.saturating_add(1),
+        ),
+        other => map_png_error(other, budget.max_live_bytes),
+    })?;
     let (out_color, out_depth) = reader.output_color_type();
     let info = reader.info();
     let width = info.width;
@@ -84,9 +100,8 @@ pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
         c.alpha = alpha;
         c
     };
-    if let Some(ref icc) = info.icc_profile {
-        budget.check_metadata_bytes(icc.len() as u64)?;
-        color.icc_profile = Some(Arc::from(icc.as_ref()));
+    if let Some(icc) = extract_png_iccp_bounded(src, budget)? {
+        color.icc_profile = Some(Arc::from(icc));
     }
     spec.color = color;
     budget.check_spec(&spec)?;
@@ -114,7 +129,9 @@ pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
     budget.check_alloc_bytes(peak_with_scratch)?;
 
     let mut raw = vec![0u8; out_buf_bytes];
-    let out_info = reader.next_frame(&mut raw).map_err(map_png_error)?;
+    let out_info = reader
+        .next_frame(&mut raw)
+        .map_err(|err| map_png_error(err, budget.max_live_bytes))?;
     let frame_bytes = out_info.buffer_size();
     raw.truncate(frame_bytes);
 
@@ -230,15 +247,68 @@ pub fn encode_png(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     Ok(out)
 }
 
-fn map_png_error(err: png::DecodingError) -> ImgError {
+fn map_png_error(err: png::DecodingError, max_live_bytes: u64) -> ImgError {
     match err {
-        png::DecodingError::LimitsExceeded => {
-            ImgError::budget_exceeded(BudgetKind::LiveBytes, 0, 0)
-        }
+        png::DecodingError::LimitsExceeded => ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            max_live_bytes,
+            max_live_bytes.saturating_add(1),
+        ),
         png::DecodingError::IoError(io_err) => io_err.into(),
         png::DecodingError::Format(msg) => ImgError::malformed(msg.to_string(), None),
         png::DecodingError::Parameter(param) => ImgError::malformed(param.to_string(), None),
     }
+}
+
+/// Extract and bounded-inflate a PNG `iCCP` chunk directly so inflated bytes exceeding
+/// `budget.max_metadata_bytes` (or corrupt zlib streams) always fail closed deterministically.
+fn extract_png_iccp_bounded(src: &[u8], budget: &ResourceBudget) -> ImgResult<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    if budget.max_metadata_bytes == 0 || src.len() < 8 {
+        return Ok(None);
+    }
+    let mut cur = libimg_io::SafeCursor::new(src);
+    cur.skip(8)?;
+    while !cur.is_empty() {
+        let len = cur.read_u32_be()? as usize;
+        let ctype = cur.read_array::<4>()?;
+        let payload = cur.read_bytes(len)?;
+        let _crc = cur.read_u32_be()?;
+        if &ctype == b"IEND" || &ctype == b"IDAT" {
+            break;
+        }
+        if &ctype == b"iCCP" {
+            let Some(nul) = payload.iter().position(|&b| b == 0) else {
+                return Err(ImgError::malformed(
+                    "invalid PNG iCCP profile name",
+                    Some(cur.stream_offset()),
+                ));
+            };
+            let comp_idx = nul + 1;
+            if comp_idx >= payload.len() || payload[comp_idx] != 0 {
+                return Err(ImgError::malformed(
+                    "invalid PNG iCCP compression method",
+                    Some(cur.stream_offset()),
+                ));
+            }
+            let zstream = &payload[comp_idx + 1..];
+            let max_meta = usize::try_from(budget.max_metadata_bytes).unwrap_or(usize::MAX);
+            let decoder = flate2::read::ZlibDecoder::new(zstream);
+            let mut limited = decoder.take((max_meta as u64).saturating_add(1));
+            let mut out = Vec::new();
+            limited.read_to_end(&mut out)?;
+            if out.len() > max_meta {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::MetadataBytes,
+                    budget.max_metadata_bytes,
+                    out.len() as u64,
+                ));
+            }
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
 }
 
 fn map_png_encode_error(err: png::EncodingError) -> ImgError {

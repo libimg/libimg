@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Clean-room decoders/encoders (PNM/PAM, QOI, PNG, JPEG, RAW Bayer) and B1-B10 adversarial preflight guards for libimg"
 
 [dependencies]
+flate2.workspace = true
 libimg-core.workspace = true
 libimg-io.workspace = true
 png.workspace = true

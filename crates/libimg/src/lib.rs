@@ -312,6 +312,12 @@ impl ImgContext {
                 None,
             ));
         }
+        self.budget.check_spec(&image.spec)?;
+        let rgba_f32_bytes =
+            image.spec.pixel_count()?.checked_mul(16).ok_or_else(|| {
+                ImgError::overflow("execute_masked_pipeline_rgba_f32", None, None)
+            })?;
+        self.budget.check_alloc_bytes(rgba_f32_bytes)?;
         let compiled = chain.compile_with_budget(&self.budget)?;
         let mut rgba = image.to_rgba_f32()?;
         let mut view = ImageViewF32Mut::new(image.spec.width, image.spec.height, &mut rgba)?;
