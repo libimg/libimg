@@ -1010,14 +1010,14 @@ byte_len = 66562
 license = "CC0-1.0"
 size_class = "S1"
 format_family = "jxl"
-format_variant = "vardct_patches_rgb_8bit"
+format_variant = "vardct_patches_rgba_8bit"
 bitstream_tier = "B"
 width = 1600
 height = 1096
-channels = 3
+channels = 4
 sample_type = "u8"
 layout = "interleaved"
-alpha_mode = "none"
+alpha_mode = "straight"
 [assets.source]
 kind = "url"
 url = "https://raw.githubusercontent.com/libjxl/conformance/b1d0f990b03e57bf6d137c365cd5dc8b470b9191/testcases/patches/input.jxl"
