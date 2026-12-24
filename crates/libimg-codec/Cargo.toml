@@ -5,10 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Clean-room decoders/encoders (PNM/PAM, QOI, PNG, JPEG, RAW Bayer, TIFF, WebP, OpenEXR, GIF) and B1-B10 adversarial preflight guards for libimg"
+description = "Clean-room decoders/encoders (PNM/PAM, QOI, PNG, JPEG, RAW Bayer, DNG, TIFF, WebP, OpenEXR, GIF) and B1-B10 adversarial preflight guards for libimg"
 
 [features]
-default = ["png", "jpeg", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif"]
+default = ["png", "jpeg", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng"]
 png = ["dep:png", "dep:flate2"]
 jpeg = ["dep:zune-core", "dep:zune-jpeg"]
 pnm = []
@@ -18,6 +18,7 @@ tiff = ["dep:tiff"]
 webp = ["dep:image-webp"]
 exr = ["dep:exr"]
 gif = ["dep:gif"]
+dng = ["dep:libimg-raw"]
 
 [dependencies]
 exr = { workspace = true, optional = true }
@@ -26,6 +27,7 @@ gif = { workspace = true, optional = true }
 image-webp = { workspace = true, optional = true }
 libimg-core.workspace = true
 libimg-io.workspace = true
+libimg-raw = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true

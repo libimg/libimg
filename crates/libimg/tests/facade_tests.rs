@@ -733,3 +733,74 @@ fn facade_fuzz_container_bombs_and_truncation_under_budget() {
         }
     }
 }
+
+#[cfg(all(feature = "dng", feature = "tiff"))]
+#[test]
+fn facade_dng_decode_develop_and_auto_routing() {
+    use libimg::CfaPattern;
+    use libimg::raw::{DngCompression, DngMetadata, DngWriteOptions, RawMosaicBuffer, encode_dng};
+
+    let ctx = ImgContext::default_context().unwrap();
+    let mut samples = Vec::with_capacity(16 * 16);
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let v = match ((x & 1), (y & 1)) {
+                (0, 0) => 1200u16,
+                (1, 0) | (0, 1) => 2000u16,
+                _ => 1600u16,
+            };
+            samples.push(v);
+        }
+    }
+    let mosaic = RawMosaicBuffer::new(16, 16, CfaPattern::Rggb, BitDepth::B12, samples).unwrap();
+    let mut meta = DngMetadata::from_mosaic(&mosaic).unwrap();
+    meta.black_level = Some([0.0; 4]);
+    meta.white_level = Some([4095.0; 4]);
+    meta.as_shot_neutral = Some([0.6, 1.0, 0.8]);
+
+    let dng_bytes = encode_dng(
+        &mosaic,
+        &meta,
+        &DngWriteOptions {
+            compression: DngCompression::LosslessJpeg,
+            emit_subifd_preview: true,
+            ..DngWriteOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Auto-detection routes DNG bytes to CodecFormat::Dng (not plain TIFF)
+    let (detected, auto_img) = libimg::decode_auto(&dng_bytes, ctx.budget()).unwrap();
+    assert_eq!(detected, CodecFormat::Dng);
+    assert_eq!(auto_img.spec.width, 16);
+    assert_eq!(auto_img.spec.height, 16);
+
+    // ImgContext::decode_bytes + develop_dng match
+    let ctx_img = ctx.decode_bytes(&dng_bytes).unwrap();
+    assert_eq!(ctx_img.data, auto_img.data);
+
+    let custom_params = libimg::raw::DevelopParams::from_dng_metadata(&meta, None).unwrap();
+    let dev_img = libimg::develop_dng(&dng_bytes, &custom_params, ctx.budget()).unwrap();
+    assert_eq!(dev_img.data, auto_img.data);
+
+    // Regular RGB TIFF still routes to CodecFormat::Tiff
+    let rgb_img = make_rgba_image(8, 8);
+    let tiff_bytes = encode_bytes(&rgb_img, CodecFormat::Tiff).unwrap();
+    let (tiff_fmt, _) = libimg::decode_auto(&tiff_bytes, ctx.budget()).unwrap();
+    assert_eq!(tiff_fmt, CodecFormat::Tiff);
+
+    // Malformed DNG with valid 2x2 preview thumbnail in IFD0 and invalid CFA SubIFD
+    // must NOT silently fall back to decode_tiff via decode_auto.
+    let mut malformed_preview_dng = dng_bytes.clone();
+    let pattern_needle = [
+        0x8Du8, 0x82, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00,
+    ];
+    let pos = malformed_preview_dng
+        .windows(pattern_needle.len())
+        .position(|w| w == pattern_needle)
+        .expect("CFARepeatPatternDim tag present");
+    malformed_preview_dng[pos + 8..pos + 12].copy_from_slice(&[3, 0, 3, 0]);
+    assert!(libimg::raw::looks_like_dng(&malformed_preview_dng));
+    assert!(libimg::decode_auto(&malformed_preview_dng, ctx.budget()).is_err());
+    assert!(ctx.decode_bytes(&malformed_preview_dng).is_err());
+}

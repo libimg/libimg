@@ -3,6 +3,8 @@
 //! Clean-room image decoders/encoders (`PNM`/`PAM`, `QOI`, `PNG`, `JPEG`, packed `RAW` Bayer,
 //! `TIFF`, `WebP`, `OpenEXR`, `GIF`) and `B1–B10` adversarial container preflight guards for `libimg`.
 
+#[cfg(feature = "dng")]
+pub mod dng_codec;
 #[cfg(feature = "exr")]
 pub mod exr_codec;
 #[cfg(feature = "gif")]
@@ -38,10 +40,14 @@ use libimg_core::{
     feature = "tiff",
     feature = "webp",
     feature = "exr",
-    feature = "gif"
+    feature = "gif",
+    feature = "dng"
 ))]
 use libimg_core::{CodecInfo, CodecOrigin, FormatProbe, SeekTier};
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "dng")]
+pub use dng_codec::{decode_dng, develop_dng, encode_dng};
 
 #[cfg(feature = "exr")]
 pub use exr_codec::{decode_exr, encode_exr};
@@ -78,6 +84,7 @@ pub enum CodecFormat {
     Png,
     Jpeg,
     Raw,
+    Dng,
     Tiff,
     Webp,
     Exr,
@@ -94,6 +101,7 @@ impl CodecFormat {
             Self::Png => "png",
             Self::Jpeg => "jpeg",
             Self::Raw => "raw",
+            Self::Dng => "dng",
             Self::Tiff => "tiff",
             Self::Webp => "webp",
             Self::Exr => "exr",
@@ -109,6 +117,7 @@ impl CodecFormat {
             "png" | "apng" => Some(Self::Png),
             "jpeg" | "jpg" => Some(Self::Jpeg),
             "raw" | "bayer" => Some(Self::Raw),
+            "dng" => Some(Self::Dng),
             "tiff" | "tif" => Some(Self::Tiff),
             "webp" => Some(Self::Webp),
             "exr" | "openexr" => Some(Self::Exr),
@@ -619,6 +628,30 @@ pub fn register_builtin_codecs(registry: &mut CodecRegistry) -> ImgResult<()> {
         priority: 60,
         origin: CodecOrigin::Builtin,
     })?;
+    #[cfg(feature = "dng")]
+    registry.register_or_replace(CodecInfo {
+        id: "dng".to_owned(),
+        display_name: "DNG (Digital Negative Bayer CFA)".to_owned(),
+        probe: FormatProbe::new(
+            "dng",
+            "image/x-adobe-dng",
+            vec!["dng".to_owned()],
+            0,
+            b"II\x2A\x00".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierATile2D,
+            supports_roi: true,
+            supports_streaming: false,
+            max_bit_depth: 16,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 90,
+        origin: CodecOrigin::Builtin,
+    })?;
 
     Ok(())
 }
@@ -635,8 +668,22 @@ pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecForma
         ContainerKind::Qoi => Ok((CodecFormat::Qoi, decode_qoi(src, budget)?)),
         #[cfg(feature = "pnm")]
         ContainerKind::Pnm => Ok((CodecFormat::Pnm, decode_pnm(src, budget)?)),
-        #[cfg(feature = "tiff")]
-        ContainerKind::Tiff => Ok((CodecFormat::Tiff, decode_tiff(src, budget)?)),
+        #[cfg(any(feature = "tiff", feature = "dng"))]
+        ContainerKind::Tiff => {
+            #[cfg(feature = "dng")]
+            if libimg_raw::looks_like_dng(src) {
+                return Ok((CodecFormat::Dng, decode_dng(src, budget)?));
+            }
+            #[cfg(feature = "tiff")]
+            {
+                Ok((CodecFormat::Tiff, decode_tiff(src, budget)?))
+            }
+            #[cfg(not(feature = "tiff"))]
+            Err(ImgError::unsupported(
+                "TIFF input is not a Bayer CFA DNG and the `tiff` codec feature is disabled",
+                Some(0),
+            ))
+        }
         #[cfg(feature = "webp")]
         ContainerKind::Webp => Ok((CodecFormat::Webp, decode_webp(src, budget)?)),
         #[cfg(feature = "exr")]
@@ -668,6 +715,8 @@ pub fn encode_format(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec
         CodecFormat::Exr => encode_exr(&image.spec, &image.data),
         #[cfg(feature = "gif")]
         CodecFormat::Gif => encode_gif(&image.spec, &image.data),
+        #[cfg(feature = "dng")]
+        CodecFormat::Dng => encode_dng(&image.spec, &image.data),
         CodecFormat::Jpeg => Err(ImgError::unsupported(
             "JPEG encoding is not enabled in built-in clean-room codecs",
             None,

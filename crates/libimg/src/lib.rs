@@ -17,6 +17,7 @@ pub use libimg_hal as hal;
 pub use libimg_io as io;
 pub use libimg_ir as ir;
 pub use libimg_ops as ops;
+pub use libimg_raw as raw;
 pub use libimg_store as store;
 
 #[cfg(feature = "jpeg")]
@@ -35,6 +36,8 @@ pub use libimg_codec::{
 pub use libimg_codec::{PnmKind, decode_pnm, encode_pam, encode_pnm};
 #[cfg(feature = "raw")]
 pub use libimg_codec::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
+#[cfg(feature = "dng")]
+pub use libimg_codec::{decode_dng, develop_dng, encode_dng};
 #[cfg(feature = "exr")]
 pub use libimg_codec::{decode_exr, encode_exr};
 #[cfg(feature = "png")]
@@ -151,6 +154,17 @@ impl ImgContext {
     /// and decode bytes under `self.budget`.
     pub fn decode_bytes(&self, src: &[u8]) -> ImgResult<DecodedImage> {
         let report = check_container_preflight(src, &self.budget)?;
+        if report.container == ContainerKind::Tiff {
+            #[cfg(feature = "dng")]
+            if libimg_raw::looks_like_dng(src)
+                && self.codecs.get("dng").is_some_and(|info| info.can_decode)
+            {
+                return self.decode_bytes_as(src, CodecFormat::Dng);
+            }
+            if self.codecs.get("tiff").is_some_and(|info| info.can_decode) {
+                return self.decode_bytes_as(src, CodecFormat::Tiff);
+            }
+        }
         let probed = self.codecs.probe_bytes(src);
         for info in probed {
             if info.can_decode
@@ -159,11 +173,6 @@ impl ImgContext {
             {
                 return self.decode_bytes_as(src, fmt);
             }
-        }
-        if report.container == ContainerKind::Tiff
-            && self.codecs.get("tiff").is_some_and(|info| info.can_decode)
-        {
-            return self.decode_bytes_as(src, CodecFormat::Tiff);
         }
         Err(ImgError::unsupported(
             "no registered enabled decoder matched input bytes",
@@ -191,6 +200,8 @@ impl ImgContext {
             CodecFormat::Exr => decode_exr(src, &self.budget),
             #[cfg(feature = "gif")]
             CodecFormat::Gif => decode_gif(src, &self.budget),
+            #[cfg(feature = "dng")]
+            CodecFormat::Dng => decode_dng(src, &self.budget),
             CodecFormat::Raw => Err(ImgError::unsupported(
                 "RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer",
                 None,

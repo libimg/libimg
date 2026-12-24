@@ -851,6 +851,7 @@ dependencies = [
  "libimg-io",
  "libimg-ir",
  "libimg-ops",
+ "libimg-raw",
  "libimg-store",
  "libimg-testkit",
  "tempfile",
@@ -910,6 +911,7 @@ dependencies = [
  "image-webp",
  "libimg-core",
  "libimg-io",
+ "libimg-raw",
  "libimg-testkit",
  "png",
  "serde",
@@ -967,6 +969,21 @@ dependencies = [
  "libimg-core",
  "libimg-testkit",
  "serde",
+]
+
+[[package]]
+name = "libimg-raw"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libimg-core",
+ "libimg-io",
+ "libimg-ops",
+ "libimg-testkit",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]

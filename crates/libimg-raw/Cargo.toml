@@ -1,0 +1,24 @@
+[package]
+name = "libimg-raw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Clean-room Bayer RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, and Malvar-He-Cutler demosaicing for libimg"
+
+[dependencies]
+flate2.workspace = true
+libimg-core.workspace = true
+libimg-io.workspace = true
+libimg-ops.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+libimg-testkit.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

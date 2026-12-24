@@ -6,6 +6,7 @@ members = [
     "crates/libimg-ops",
     "crates/libimg-io",
     "crates/libimg-codec",
+    "crates/libimg-raw",
     "crates/libimg-store",
     "crates/libimg-ir",
     "crates/libimg-hal",
@@ -45,6 +46,7 @@ libimg-ops = { path = "crates/libimg-ops" }
 libimg-store = { path = "crates/libimg-store" }
 libimg-testkit = { path = "crates/libimg-testkit" }
 libimg-ir = { path = "crates/libimg-ir" }
+libimg-raw = { path = "crates/libimg-raw" }
 png = "0.18"
 rayon = "1.12"
 rusqlite = { version = "0.41", features = ["bundled"] }
