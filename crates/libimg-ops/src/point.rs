@@ -319,6 +319,7 @@ pub fn eval_threshold(
     threshold: [f32; 4],
     low: [f32; 4],
     high: [f32; 4],
+    preserve_alpha: bool,
     px: [f32; 4],
 ) -> [f32; 4] {
     [
@@ -337,7 +338,9 @@ pub fn eval_threshold(
         } else {
             low[2]
         },
-        if px[3] >= threshold[3] {
+        if preserve_alpha {
+            px[3]
+        } else if px[3] >= threshold[3] {
             high[3]
         } else {
             low[3]
@@ -390,8 +393,12 @@ mod tests {
         );
         assert_eq!(eval_invert(px), [0.75, 0.5, 0.25, 0.8]);
         assert_eq!(
-            eval_threshold([0.5; 4], [0.0; 4], [1.0; 4], px),
+            eval_threshold([0.5; 4], [0.0; 4], [1.0; 4], false, px),
             [0.0, 1.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            eval_threshold([0.5; 4], [0.0; 4], [1.0; 4], true, px),
+            [0.0, 1.0, 1.0, 0.8]
         );
         assert_eq!(eval_clamp([0.3; 4], [0.7; 4], px), [0.3, 0.5, 0.7, 0.7]);
         let fma = eval_fma([2.0; 4], [0.1; 4], px);

@@ -1,7 +1,7 @@
 use libimg_core::{ImgError, ImgResult};
 use serde::{Deserialize, Serialize};
 
-use crate::{OpKind, check_rgba_slice, point::check_finite_4};
+use crate::{OpKind, check_rgba_slice, checked_tile_needed, point::check_finite_4};
 
 /// Validate [`MaskLerp`](crate::Op::MaskLerp) parameters.
 pub fn validate_mask_lerp(target: [f32; 4], amount: f32) -> ImgResult<()> {
@@ -198,8 +198,8 @@ impl PorterDuff {
                 None,
             ));
         }
-        let src_needed = (h - 1) * src_stride_px + w;
-        let dst_needed = (h - 1) * dst_stride_px + w;
+        let src_needed = checked_tile_needed(w, h, src_stride_px, "compose_tile_src")?;
+        let dst_needed = checked_tile_needed(w, h, dst_stride_px, "compose_tile_dst")?;
         if src_px.len() < src_needed || dst_px.len() < dst_needed {
             return Err(ImgError::malformed(
                 "tile buffer shorter than required stride * height",
@@ -207,7 +207,8 @@ impl PorterDuff {
             ));
         }
         if let Some((cov, cov_stride)) = coverage {
-            if cov_stride < w || cov.len() < (h - 1) * cov_stride + w {
+            let cov_needed = checked_tile_needed(w, h, cov_stride, "compose_tile_cov")?;
+            if cov_stride < w || cov.len() < cov_needed {
                 return Err(ImgError::malformed(
                     "coverage tile buffer shorter than required stride * height",
                     None,
@@ -295,6 +296,22 @@ mod tests {
         assert!(
             PorterDuff::Over
                 .apply_rgba_f32(2, 2, &src, &mut dst, Some(&[1.0; 3]))
+                .is_err()
+        );
+        // Huge stride must return explicit overflow Err rather than wrapping/panicking.
+        assert!(
+            PorterDuff::Over
+                .apply_tile(2, 2, (&src, usize::MAX), (&mut dst, 2), None)
+                .is_err()
+        );
+        assert!(
+            PorterDuff::Over
+                .apply_tile(2, 2, (&src, 2), (&mut dst, usize::MAX), None)
+                .is_err()
+        );
+        assert!(
+            PorterDuff::Over
+                .apply_tile(2, 2, (&src, 2), (&mut dst, 2), Some((&cov, usize::MAX)))
                 .is_err()
         );
     }

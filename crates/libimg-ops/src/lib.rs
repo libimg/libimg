@@ -76,6 +76,8 @@ pub enum Op {
         threshold: [f32; 4],
         low: [f32; 4],
         high: [f32; 4],
+        #[serde(default)]
+        preserve_alpha: bool,
     },
     Lut1D {
         table: Vec<f32>,
@@ -109,6 +111,7 @@ impl Op {
             threshold: [threshold, threshold, threshold, 0.0],
             low: [0.0, 0.0, 0.0, 0.0],
             high: [1.0, 1.0, 1.0, 1.0],
+            preserve_alpha: true,
         }
     }
 
@@ -201,6 +204,7 @@ impl Op {
                 threshold,
                 low,
                 high,
+                ..
             } => point::validate_threshold(*threshold, *low, *high),
             Self::Lut1D { table } => point::validate_lut1d(table),
             Self::Invert
@@ -241,7 +245,8 @@ impl Op {
                 threshold,
                 low,
                 high,
-            } => point::eval_threshold(*threshold, *low, *high, px),
+                preserve_alpha,
+            } => point::eval_threshold(*threshold, *low, *high, *preserve_alpha, px),
             Self::Lut1D { table } => point::eval_lut1d(table, px),
             Self::SrgbToLinear => color::eval_srgb_to_linear(px),
             Self::LinearToSrgb => color::eval_linear_to_srgb(px),
@@ -258,8 +263,48 @@ impl Op {
     /// Evaluate this op in-place over a horizontal span starting at `(x_start, y)` with zero heap allocations.
     #[inline]
     pub fn eval_span_inplace(&self, y: u32, x_start: u32, rgba: &mut [[f32; 4]]) {
-        for (i, px) in rgba.iter_mut().enumerate() {
-            *px = self.eval_pixel(x_start + (i as u32), y, *px);
+        match self {
+            Self::Exposure { ev } => {
+                let s = 2.0f32.powf(*ev);
+                for px in rgba.iter_mut() {
+                    *px = [px[0] * s, px[1] * s, px[2] * s, px[3]];
+                }
+            }
+            Self::Levels {
+                in_min,
+                in_max,
+                gamma,
+                out_min,
+                out_max,
+            } => {
+                let inv_in_range = [
+                    1.0 / (in_max[0] - in_min[0]),
+                    1.0 / (in_max[1] - in_min[1]),
+                    1.0 / (in_max[2] - in_min[2]),
+                    1.0 / (in_max[3] - in_min[3]),
+                ];
+                let out_range = [
+                    out_max[0] - out_min[0],
+                    out_max[1] - out_min[1],
+                    out_max[2] - out_min[2],
+                    out_max[3] - out_min[3],
+                ];
+                for px in rgba.iter_mut() {
+                    *px = point::eval_levels_precomputed(
+                        *in_min,
+                        inv_in_range,
+                        *gamma,
+                        *out_min,
+                        out_range,
+                        *px,
+                    );
+                }
+            }
+            _ => {
+                for (i, px) in rgba.iter_mut().enumerate() {
+                    *px = self.eval_pixel(x_start.wrapping_add(i as u32), y, *px);
+                }
+            }
         }
     }
 
@@ -306,7 +351,7 @@ impl Op {
                 None,
             ));
         }
-        let needed = (h - 1) * row_stride_px + w;
+        let needed = checked_tile_needed(w, h, row_stride_px, "op_apply_tile")?;
         if pixels.len() < needed {
             return Err(ImgError::malformed_bounds(
                 "tile buffer shorter than required stride * height",
@@ -317,10 +362,26 @@ impl Op {
         }
         for ly in 0..h {
             let off = ly * row_stride_px;
-            self.eval_span_inplace(tile_y0 + (ly as u32), tile_x0, &mut pixels[off..off + w]);
+            self.eval_span_inplace(
+                tile_y0.wrapping_add(ly as u32),
+                tile_x0,
+                &mut pixels[off..off + w],
+            );
         }
         Ok(())
     }
+}
+
+pub(crate) fn checked_tile_needed(
+    w: usize,
+    h: usize,
+    stride: usize,
+    label: &'static str,
+) -> ImgResult<usize> {
+    (h - 1)
+        .checked_mul(stride)
+        .and_then(|base| base.checked_add(w))
+        .ok_or_else(|| ImgError::overflow(label, Some(h as u64), Some(stride as u64)))
 }
 
 /// Checked `width * height` returning `ImgError` on zero or overflow.
@@ -378,10 +439,36 @@ mod tests {
         assert_eq!(img[0], [0.5, 1.0, 0.2, 1.0]);
         assert!(op.apply_rgba_f32(0, 0, &mut []).is_err());
 
-        let mut strided = vec![[0.5, 0.5, 0.5, 1.0]; 8];
+        let mut strided = vec![[0.2, 0.4, 0.6, 0.5]; 8];
         Op::Invert.apply_tile(0, 0, 2, 2, 4, &mut strided).unwrap();
-        assert_eq!(strided[0], [0.5, 0.5, 0.5, 1.0]);
-        assert_eq!(strided[2], [0.5, 0.5, 0.5, 1.0]);
+        assert!((strided[0][0] - 0.8).abs() < 1e-6);
+        assert!((strided[1][1] - 0.6).abs() < 1e-6);
+        assert_eq!(strided[2], [0.2, 0.4, 0.6, 0.5]);
+        assert!((strided[4][2] - 0.4).abs() < 1e-6);
+        assert_eq!(strided[6], [0.2, 0.4, 0.6, 0.5]);
+
+        // Huge stride must return overflow error without wrapping/panicking; u32::MAX coords wrap safely.
+        assert!(
+            Op::Invert
+                .apply_tile(0, 0, 2, 2, usize::MAX, &mut strided)
+                .is_err()
+        );
+        Op::Dither {
+            levels: 16,
+            seed: 7,
+        }
+        .apply_tile(u32::MAX, u32::MAX, 2, 2, 4, &mut strided)
+        .unwrap();
+
+        let thresh = Op::threshold_scalar(0.5);
+        assert_eq!(
+            thresh.eval_pixel(0, 0, [0.8, 0.2, 0.5, 0.0]),
+            [1.0, 0.0, 1.0, 0.0]
+        );
+        assert_eq!(
+            thresh.eval_pixel(0, 0, [0.8, 0.2, 0.5, 0.37]),
+            [1.0, 0.0, 1.0, 0.37]
+        );
 
         let mut tile = [[0.2, 0.4, 0.6, 0.5]; 4];
         Op::Invert.apply_tile(0, 0, 2, 2, 2, &mut tile).unwrap();

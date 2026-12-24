@@ -116,6 +116,7 @@ pub enum CompiledStage {
         threshold: [f32; 4],
         low: [f32; 4],
         high: [f32; 4],
+        preserve_alpha: bool,
     },
     /// Indexed 1D lookup table (table stored once on [`CompiledOpChain`]).
     Lut1D { lut_idx: usize },
@@ -298,10 +299,12 @@ fn op_to_stage(op: &Op, luts: &mut Vec<Vec<f32>>) -> CompiledStage {
             threshold,
             low,
             high,
+            preserve_alpha,
         } => CompiledStage::Threshold {
             threshold: *threshold,
             low: *low,
             high: *high,
+            preserve_alpha: *preserve_alpha,
         },
         Op::Lut1D { table } => {
             let lut_idx = luts.len();
@@ -601,9 +604,10 @@ fn eval_stage_chunk8(
             threshold,
             low,
             high,
+            preserve_alpha,
         } => {
             for px in chunk.iter_mut() {
-                *px = point::eval_threshold(*threshold, *low, *high, *px);
+                *px = point::eval_threshold(*threshold, *low, *high, *preserve_alpha, *px);
             }
         }
         CompiledStage::Lut1D { lut_idx } => {
@@ -680,7 +684,8 @@ fn eval_stage(stage: &CompiledStage, luts: &[Vec<f32>], x: u32, y: u32, px: [f32
             threshold,
             low,
             high,
-        } => point::eval_threshold(*threshold, *low, *high, px),
+            preserve_alpha,
+        } => point::eval_threshold(*threshold, *low, *high, *preserve_alpha, px),
         CompiledStage::Lut1D { lut_idx } => point::eval_lut1d(&luts[*lut_idx], px),
         CompiledStage::SrgbToLinear => color::eval_srgb_to_linear(px),
         CompiledStage::LinearToSrgb => color::eval_linear_to_srgb(px),

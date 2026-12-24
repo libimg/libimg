@@ -150,7 +150,8 @@ impl SpatialOp {
         match self {
             Self::BoxBlur { radius, .. } => (*radius, *radius),
             Self::SeparableGaussian { sigma, .. } => {
-                if !sigma.is_finite() || *sigma <= 0.0 {
+                let denom = 2.0 * (*sigma) * (*sigma);
+                if !sigma.is_finite() || *sigma <= 0.0 || !denom.is_finite() || denom <= 0.0 {
                     (0, 0)
                 } else {
                     let r = (*sigma * 3.0).ceil().clamp(1.0, 64.0) as u32;
@@ -308,6 +309,10 @@ impl SpatialOp {
                     return Ok(());
                 }
                 let kernel = gaussian_kernel_1d(sigma);
+                if kernel.len() == 1 {
+                    dst.copy_from_slice(src);
+                    return Ok(());
+                }
                 let r = ((kernel.len() - 1) / 2) as isize;
                 let mut tmp = vec![[0.0f32; 4]; sw * sh];
                 for y in 0..sh {
@@ -477,9 +482,12 @@ pub fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
     if !sigma.is_finite() || sigma <= 0.0 {
         return vec![1.0];
     }
+    let denom = 2.0 * sigma * sigma;
+    if !denom.is_finite() || denom <= 0.0 {
+        return vec![1.0];
+    }
     let rad = (sigma * 3.0).ceil().clamp(1.0, 64.0) as i32;
     let mut k = Vec::with_capacity((2 * rad + 1) as usize);
-    let denom = 2.0 * sigma * sigma;
     let mut sum = 0.0f32;
     for i in -rad..=rad {
         let x = i as f32;
@@ -511,10 +519,11 @@ pub fn resolve_border_coord(i: isize, len: usize, mode: BorderMode) -> Option<us
             if len == 1 {
                 return Some(0);
             }
-            let p = (len - 1) as isize;
-            let mut idx = i.rem_euclid(2 * p);
-            if idx >= len as isize {
-                idx = 2 * p - idx;
+            let p = (len - 1) as i128;
+            let two_p = 2 * p;
+            let mut idx = (i as i128).rem_euclid(two_p);
+            if idx >= len as i128 {
+                idx = two_p - idx;
             }
             Some(idx as usize)
         }
@@ -721,5 +730,23 @@ mod tests {
             .halo_radius(),
             (5, 5)
         );
+
+        // Tiny positive / subnormal sigma must return identity without NaN.
+        assert_eq!(gaussian_kernel_1d(f32::MIN_POSITIVE), vec![1.0]);
+        assert_eq!(
+            SpatialOp::SeparableGaussian {
+                sigma: f32::MIN_POSITIVE,
+                border: BorderMode::Clamp
+            }
+            .halo_radius(),
+            (0, 0)
+        );
+        let (_, _, tiny_blur) = SpatialOp::SeparableGaussian {
+            sigma: f32::MIN_POSITIVE,
+            border: BorderMode::Clamp,
+        }
+        .apply_rgba_f32(3, 3, &const_img)
+        .unwrap();
+        assert_eq!(tiny_blur, const_img);
     }
 }

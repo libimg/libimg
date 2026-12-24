@@ -133,9 +133,12 @@ pub fn eval_depth_convert(from: SampleType, to: SampleType, px: [f32; 4]) -> [f3
     }
 }
 
-/// Deterministic spatial hash dither over `levels` quantization steps.
+/// Deterministic spatial hash dither over `levels` quantization steps (`levels < 2` is a no-op).
 #[inline]
 pub fn eval_dither(x: u32, y: u32, levels: u16, seed: u64, px: [f32; 4]) -> [f32; 4] {
+    if levels < 2 {
+        return px;
+    }
     let scale = f32::from(levels - 1);
     let inv_scale = 1.0 / scale;
     let mut h = seed
@@ -228,6 +231,8 @@ mod tests {
         let d2 = eval_dither(3, 5, 256, 42, [0.5; 4]);
         assert_eq!(d1, d2);
         assert!(d1.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        assert_eq!(eval_dither(0, 0, 0, 1, [0.5; 4]), [0.5; 4]);
+        assert_eq!(eval_dither(0, 0, 1, 1, [0.5; 4]), [0.5; 4]);
         assert!(validate_dither(1).is_err());
     }
 }

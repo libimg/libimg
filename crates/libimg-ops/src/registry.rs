@@ -272,7 +272,7 @@ pub fn register_builtin_ops(registry: &mut OpRegistry) -> ImgResult<()> {
                 required: true,
                 kind: OpParameterKind::Float {
                     min: 0.0,
-                    max: 128.0,
+                    max: 256.0,
                     default: 1.5,
                 },
             }],
