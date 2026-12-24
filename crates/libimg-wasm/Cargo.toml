@@ -1,0 +1,46 @@
+[package]
+name = "libimg-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Tier-1 WebAssembly (wasm32-unknown-unknown) bindings and tree-shaken feature profiles for libimg"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["web_default"]
+minimal = ["png", "jpeg"]
+web_default = ["minimal", "webp", "gif", "qoi", "pnm"]
+full_raw_hdr = ["web_default", "exr", "tiff", "dng", "raw"]
+
+png = ["libimg/png", "libimg-codec/png"]
+jpeg = ["libimg/jpeg", "libimg-codec/jpeg"]
+webp = ["libimg/webp", "libimg-codec/webp"]
+gif = ["libimg/gif", "libimg-codec/gif"]
+qoi = ["libimg/qoi", "libimg-codec/qoi"]
+pnm = ["libimg/pnm", "libimg-codec/pnm"]
+exr = ["libimg/exr", "libimg-codec/exr"]
+tiff = ["libimg/tiff", "libimg-codec/tiff"]
+dng = ["libimg/dng", "libimg-codec/dng"]
+raw = ["libimg/raw", "libimg-codec/raw"]
+
+[dependencies]
+libimg = { path = "../libimg", default-features = false }
+libimg-codec.workspace = true
+libimg-core.workspace = true
+libimg-ir.workspace = true
+libimg-ops.workspace = true
+libimg-raw.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wasm-bindgen.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+
+[lints]
+workspace = true

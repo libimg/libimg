@@ -1,0 +1,518 @@
+#![forbid(unsafe_code)]
+
+use libimg_core::{BudgetKind, ResourceBudget};
+use libimg_wasm::{
+    WasmEngine, WasmError, WasmResourceBudget, active_profile_name, apply_op_chain_rgba8_raw,
+    decode_to_rgba8_raw, develop_dng_to_rgba8_raw, enabled_codec_ids, encode_from_rgba8_raw,
+    probe_bytes_raw, supported_codecs_json,
+};
+
+fn sample_rgba8(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 37 + y * 13) % 256) as u8;
+            let g = ((x * 19 + y * 43) % 256) as u8;
+            let b = ((x * 7 + y * 61) % 256) as u8;
+            let a = if (x + y) % 5 == 0 { 200 } else { 255 };
+            out.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    out
+}
+
+fn sample_opaque_rgba8(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 31 + y * 17) % 256) as u8;
+            let g = ((x * 23 + y * 41) % 256) as u8;
+            let b = ((x * 11 + y * 59) % 256) as u8;
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    out
+}
+
+#[test]
+fn profile_metadata_matches_enabled_features() {
+    let profile = active_profile_name();
+    let codecs = enabled_codec_ids();
+    let json_codecs: Vec<String> = serde_json::from_str(&supported_codecs_json()).unwrap();
+    assert_eq!(
+        codecs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        json_codecs
+    );
+
+    if cfg!(all(
+        feature = "exr",
+        feature = "tiff",
+        feature = "dng",
+        feature = "raw"
+    )) {
+        assert_eq!(profile, "full_raw_hdr");
+        assert!(codecs.contains(&"exr"));
+        assert!(codecs.contains(&"tiff"));
+        assert!(codecs.contains(&"dng"));
+        assert!(codecs.contains(&"raw"));
+        assert!(codecs.contains(&"webp"));
+    } else if cfg!(all(
+        feature = "webp",
+        feature = "gif",
+        feature = "qoi",
+        feature = "pnm"
+    )) {
+        assert_eq!(profile, "web_default");
+        assert!(codecs.contains(&"png"));
+        assert!(codecs.contains(&"jpeg"));
+        assert!(codecs.contains(&"webp"));
+        assert!(codecs.contains(&"gif"));
+        assert!(codecs.contains(&"qoi"));
+        assert!(codecs.contains(&"pnm"));
+        assert!(!codecs.contains(&"exr"));
+        assert!(!codecs.contains(&"tiff"));
+        assert!(!codecs.contains(&"dng"));
+    } else {
+        assert_eq!(profile, "minimal");
+        assert_eq!(codecs, vec!["png", "jpeg"]);
+    }
+}
+
+#[test]
+fn resource_budget_json_validation_and_strict_mode() {
+    let def = WasmResourceBudget::new();
+    let json = def.to_json_string().unwrap();
+    let roundtrip = WasmResourceBudget::from_json_str(&json).unwrap();
+    assert_eq!(def, roundtrip);
+
+    let strict = WasmResourceBudget::strict();
+    assert_eq!(strict.as_budget(), &ResourceBudget::strict());
+
+    let err_syntax = WasmResourceBudget::from_json_str("{not-json").unwrap_err();
+    assert_eq!(err_syntax.code, "INVALID_ARGUMENT");
+
+    let zero_budget = ResourceBudget {
+        max_live_bytes: 0,
+        ..ResourceBudget::default()
+    };
+    let zero_json = serde_json::to_string(&zero_budget).unwrap();
+    let err_zero = WasmResourceBudget::from_json_str(&zero_json).unwrap_err();
+    assert_eq!(err_zero.code, "MALFORMED_CONTAINER");
+
+    let base = ResourceBudget::default();
+    let bad_order = ResourceBudget {
+        max_live_bytes: base.max_total_bytes + 1,
+        ..base
+    };
+    let order_json = serde_json::to_string(&bad_order).unwrap();
+    let err_order = WasmResourceBudget::from_json_str(&order_json).unwrap_err();
+    assert_eq!(err_order.code, "MALFORMED_CONTAINER");
+}
+
+#[test]
+fn png_probe_decode_encode_roundtrip_and_hint_checks() {
+    let rgba = sample_rgba8(8, 6);
+    let encoded = encode_from_rgba8_raw(8, 6, &rgba, "png").unwrap();
+
+    let probe = probe_bytes_raw(&encoded, None).unwrap();
+    assert_eq!(probe.width(), Some(8));
+    assert_eq!(probe.height(), Some(6));
+    assert_eq!(probe.container(), "png");
+    assert!(probe.estimated_live_bytes() >= 8 * 6 * 4);
+    let probe_json: serde_json::Value =
+        serde_json::from_str(&probe.to_json_string().unwrap()).unwrap();
+    assert_eq!(probe_json["container"], "png");
+
+    let decoded_auto = decode_to_rgba8_raw(&encoded, None, None).unwrap();
+    assert_eq!(decoded_auto.width(), 8);
+    assert_eq!(decoded_auto.height(), 6);
+    assert_eq!(decoded_auto.format(), "png");
+    assert_eq!(decoded_auto.rgba_slice(), rgba.as_slice());
+
+    let decoded_hint = decode_to_rgba8_raw(&encoded, Some("png"), Some("")).unwrap();
+    assert_eq!(decoded_hint.rgba_slice(), rgba.as_slice());
+
+    // Budget rejection on preflight before pixel decode
+    let mut tight = ResourceBudget::strict();
+    tight.max_width = 4;
+    let tight_json = serde_json::to_string(&tight).unwrap();
+    let probe_err = probe_bytes_raw(&encoded, Some(&tight_json)).unwrap_err();
+    assert_eq!(probe_err.code, "BUDGET_EXCEEDED");
+    assert_eq!(probe_err.kind, Some(BudgetKind::Width));
+    let decode_err = decode_to_rgba8_raw(&encoded, None, Some(&tight_json)).unwrap_err();
+    assert_eq!(decode_err.code, "BUDGET_EXCEEDED");
+    let err_json: serde_json::Value = serde_json::from_str(&decode_err.to_json()).unwrap();
+    assert_eq!(err_json["error_type"], "budget_exceeded");
+    assert_eq!(err_json["kind"], "width");
+
+    // Empty / corrupted bytes never panic
+    assert_eq!(
+        probe_bytes_raw(&[], None).unwrap_err().code,
+        "MALFORMED_CONTAINER"
+    );
+    assert_eq!(
+        decode_to_rgba8_raw(b"not-an-image", None, None)
+            .unwrap_err()
+            .code,
+        "UNSUPPORTED_FEATURE"
+    );
+    assert_eq!(
+        decode_to_rgba8_raw(b"not-an-image", Some("png"), None)
+            .unwrap_err()
+            .code,
+        "MALFORMED_CONTAINER"
+    );
+
+    // Crafted PNG IHDR dimension bomb (100_000 x 100_000) rejected on preflight before pixel alloc
+    let mut bomb = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bomb.extend_from_slice(&13u32.to_be_bytes());
+    bomb.extend_from_slice(b"IHDR");
+    bomb.extend_from_slice(&100_000u32.to_be_bytes());
+    bomb.extend_from_slice(&100_000u32.to_be_bytes());
+    bomb.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    bomb.extend_from_slice(&[0u8; 4]); // dummy CRC
+    let bomb_err = decode_to_rgba8_raw(&bomb, Some("png"), None).unwrap_err();
+    assert_eq!(bomb_err.code, "BUDGET_EXCEEDED");
+
+    // Real JPEG probe + decode (exercises JPEG path in minimal & higher profiles)
+    #[cfg(feature = "jpeg")]
+    {
+        let mut jpeg_buf = Vec::new();
+        let img_rgb = image::RgbImage::from_fn(8, 8, |x, y| {
+            image::Rgb([((x * 32) % 256) as u8, ((y * 32) % 256) as u8, 128])
+        });
+        image::DynamicImage::ImageRgb8(img_rgb)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg_buf),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let j_probe = probe_bytes_raw(&jpeg_buf, None).unwrap();
+        assert_eq!(j_probe.container(), "jpeg");
+        assert_eq!((j_probe.width(), j_probe.height()), (Some(8), Some(8)));
+        let j_dec = decode_to_rgba8_raw(&jpeg_buf, None, None).unwrap();
+        assert_eq!(j_dec.format(), "jpeg");
+        assert_eq!((j_dec.width(), j_dec.height()), (8, 8));
+        assert_eq!(j_dec.rgba_slice().len(), 8 * 8 * 4);
+    }
+}
+
+#[test]
+fn web_default_and_full_raw_hdr_codec_roundtrips_and_feature_gates() {
+    let rgba = sample_rgba8(8, 8);
+    let opaque = sample_opaque_rgba8(8, 8);
+
+    #[cfg(feature = "webp")]
+    {
+        let webp_bytes = encode_from_rgba8_raw(8, 8, &rgba, "webp").unwrap();
+        let probe = probe_bytes_raw(&webp_bytes, None).unwrap();
+        assert_eq!(probe.container(), "webp");
+        let dec = decode_to_rgba8_raw(&webp_bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "webp");
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "webp"))]
+    {
+        let err = encode_from_rgba8_raw(8, 8, &rgba, "webp").unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
+
+    #[cfg(feature = "qoi")]
+    {
+        let qoi_bytes = encode_from_rgba8_raw(8, 8, &rgba, "qoi").unwrap();
+        let dec = decode_to_rgba8_raw(&qoi_bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "qoi");
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "qoi"))]
+    {
+        let err = encode_from_rgba8_raw(8, 8, &rgba, "qoi").unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
+
+    #[cfg(feature = "pnm")]
+    {
+        let pnm_bytes = encode_from_rgba8_raw(8, 8, &rgba, "pnm").unwrap();
+        let dec = decode_to_rgba8_raw(&pnm_bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "pnm");
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "pnm"))]
+    {
+        let err = encode_from_rgba8_raw(8, 8, &rgba, "pnm").unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
+
+    #[cfg(feature = "gif")]
+    {
+        let gif_bytes = encode_from_rgba8_raw(8, 8, &opaque, "gif").unwrap();
+        let dec = decode_to_rgba8_raw(&gif_bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "gif");
+        assert_eq!((dec.width(), dec.height()), (8, 8));
+        assert_eq!(dec.rgba_slice().len(), 8 * 8 * 4);
+    }
+    #[cfg(not(feature = "gif"))]
+    {
+        let err = encode_from_rgba8_raw(8, 8, &opaque, "gif").unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
+
+    #[cfg(feature = "tiff")]
+    {
+        let tiff_bytes = encode_from_rgba8_raw(8, 8, &rgba, "tiff").unwrap();
+        let dec = decode_to_rgba8_raw(&tiff_bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "tiff");
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "tiff"))]
+    {
+        let err = encode_from_rgba8_raw(8, 8, &rgba, "tiff").unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
+
+    #[cfg(feature = "exr")]
+    {
+        let exr_bytes = encode_from_rgba8_raw(8, 8, &opaque, "exr").unwrap();
+        let probe = probe_bytes_raw(&exr_bytes, None).unwrap();
+        assert_eq!(probe.container(), "exr");
+        let dec = decode_to_rgba8_raw(&exr_bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "exr");
+        assert_eq!((dec.width(), dec.height()), (8, 8));
+        for (a, b) in dec.rgba_slice().iter().zip(opaque.iter()) {
+            assert!(
+                a.abs_diff(*b) <= 2,
+                "exr sRGB roundtrip delta too large: {a} vs {b}"
+            );
+        }
+    }
+    #[cfg(not(feature = "exr"))]
+    {
+        let err = encode_from_rgba8_raw(8, 8, &opaque, "exr").unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
+}
+
+#[test]
+fn bounds_and_overflow_guards_reject_untrusted_inputs_without_panic() {
+    let rgba = sample_rgba8(4, 4);
+
+    // Zero dimensions
+    assert_eq!(
+        encode_from_rgba8_raw(0, 4, &[], "png").unwrap_err().code,
+        "MALFORMED_CONTAINER"
+    );
+    assert_eq!(
+        apply_op_chain_rgba8_raw(4, 0, &[], "[]", None)
+            .unwrap_err()
+            .code,
+        "MALFORMED_CONTAINER"
+    );
+
+    // u32::MAX * u32::MAX * 4 overflow / budget rejection BEFORE indexing
+    let huge_enc = encode_from_rgba8_raw(u32::MAX, u32::MAX, &[], "png").unwrap_err();
+    assert!(matches!(
+        huge_enc.code.as_str(),
+        "BUDGET_EXCEEDED" | "INTEGER_OVERFLOW"
+    ));
+    let huge_op = apply_op_chain_rgba8_raw(u32::MAX, u32::MAX, &[], "[]", None).unwrap_err();
+    assert!(matches!(
+        huge_op.code.as_str(),
+        "BUDGET_EXCEEDED" | "INTEGER_OVERFLOW"
+    ));
+
+    // Off-by-one rgba length mismatch
+    assert_eq!(
+        encode_from_rgba8_raw(4, 4, &rgba[..63], "png")
+            .unwrap_err()
+            .code,
+        "MALFORMED_CONTAINER"
+    );
+    let mut over = rgba.clone();
+    over.push(0);
+    assert_eq!(
+        apply_op_chain_rgba8_raw(4, 4, &over, "[]", None)
+            .unwrap_err()
+            .code,
+        "MALFORMED_CONTAINER"
+    );
+
+    // Unknown format and unsupported encode formats
+    assert_eq!(
+        encode_from_rgba8_raw(4, 4, &rgba, "avif").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+    assert_eq!(
+        encode_from_rgba8_raw(4, 4, &rgba, "jpeg").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+    assert_eq!(
+        encode_from_rgba8_raw(4, 4, &rgba, "").unwrap_err().code,
+        "INVALID_ARGUMENT"
+    );
+}
+
+#[test]
+fn apply_op_chain_rgba8_supports_full_and_roi_masks() {
+    let w = 6u32;
+    let h = 4u32;
+    let rgba = sample_rgba8(w, h);
+
+    // Array form on full image (Op::Invert preserves alpha)
+    let inverted = apply_op_chain_rgba8_raw(w, h, &rgba, r#"[{"op":"invert"}]"#, None).unwrap();
+    for (src, dst) in rgba.chunks_exact(4).zip(inverted.chunks_exact(4)) {
+        assert_eq!(dst, &[255 - src[0], 255 - src[1], 255 - src[2], src[3]]);
+    }
+
+    // OpChain object form with ROI rect
+    let roi = apply_op_chain_rgba8_raw(
+        w,
+        h,
+        &rgba,
+        r#"{"ops":[{"op":"invert"}]}"#,
+        Some(r#"{"x":2,"y":1,"width":2,"height":2}"#),
+    )
+    .unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let src = &rgba[idx..idx + 4];
+            let dst = &roi[idx..idx + 4];
+            if (2..4).contains(&x) && (1..3).contains(&y) {
+                assert_eq!(dst, &[255 - src[0], 255 - src[1], 255 - src[2], src[3]]);
+            } else {
+                assert_eq!(dst, src);
+            }
+        }
+    }
+
+    // Invalid ops JSON, invalid rect JSON, and RectU32 overflow
+    assert_eq!(
+        apply_op_chain_rgba8_raw(w, h, &rgba, "{bad", None)
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        apply_op_chain_rgba8_raw(w, h, &rgba, "[]", Some("{bad"))
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        apply_op_chain_rgba8_raw(
+            w,
+            h,
+            &rgba,
+            "[]",
+            Some(r#"{"x":4294967295,"y":0,"width":1,"height":1}"#)
+        )
+        .unwrap_err()
+        .code,
+        "INTEGER_OVERFLOW"
+    );
+
+    // Tight WasmEngine budget rejects apply_op_chain_rgba8 before allocating RGBA f32 scratch
+    let mut tight = ResourceBudget::strict();
+    tight.max_live_bytes = 256;
+    let tight_engine =
+        WasmEngine::with_budget(WasmResourceBudget::from_resource_budget(tight).unwrap()).unwrap();
+    let tight_err = tight_engine
+        .apply_op_chain_rgba8_raw(w, h, &rgba, r#"[{"op":"invert"}]"#, None)
+        .unwrap_err();
+    assert_eq!(tight_err.code, "BUDGET_EXCEEDED");
+}
+
+#[test]
+fn develop_dng_to_rgba8_respects_feature_gate_and_profile_toml() {
+    #[cfg(feature = "dng")]
+    {
+        use libimg_core::{BitDepth, CfaPattern};
+        use libimg_raw::{DngMetadata, DngWriteOptions, RawMosaicBuffer, encode_dng};
+
+        let w = 16u32;
+        let h = 12u32;
+        let mut samples = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                samples.push(((x * 211 + y * 317) % 16_384) as u16);
+            }
+        }
+        let mosaic = RawMosaicBuffer::new(w, h, CfaPattern::Rggb, BitDepth::B14, samples).unwrap();
+        let meta = DngMetadata::from_mosaic(&mosaic).unwrap();
+        let dng_bytes = encode_dng(&mosaic, &meta, &DngWriteOptions::default()).unwrap();
+
+        let profile_toml = include_str!("../../../configs/cameras/dng_generic_bayer.toml");
+        let developed = develop_dng_to_rgba8_raw(&dng_bytes, Some(profile_toml), None).unwrap();
+        assert_eq!(developed.width(), w);
+        assert_eq!(developed.height(), h);
+        assert_eq!(developed.format(), "dng");
+        assert_eq!(developed.rgba_slice().len(), (w * h * 4) as usize);
+
+        // Also exercise profile_toml fallback when DNG metadata omits color tags
+        let mut sparse_meta = meta;
+        sparse_meta.black_level = None;
+        sparse_meta.white_level = None;
+        sparse_meta.as_shot_neutral = None;
+        sparse_meta.color_matrix_1 = None;
+        let sparse_dng = encode_dng(&mosaic, &sparse_meta, &DngWriteOptions::default()).unwrap();
+        let developed_sparse =
+            develop_dng_to_rgba8_raw(&sparse_dng, Some(profile_toml), None).unwrap();
+        assert_eq!(
+            (developed_sparse.width(), developed_sparse.height()),
+            (w, h)
+        );
+        assert_eq!(developed_sparse.rgba_slice().len(), (w * h * 4) as usize);
+
+        let developed_no_toml = develop_dng_to_rgba8_raw(&dng_bytes, None, None).unwrap();
+        assert_eq!(
+            (developed_no_toml.width(), developed_no_toml.height()),
+            (w, h)
+        );
+
+        // Invalid TOML returns clean error
+        let bad_toml =
+            develop_dng_to_rgba8_raw(&dng_bytes, Some("not = [valid toml"), None).unwrap_err();
+        assert_eq!(bad_toml.code, "MALFORMED_CONTAINER");
+
+        // Non-DNG bytes return clean error
+        let bad_bytes = develop_dng_to_rgba8_raw(b"not a dng", None, None).unwrap_err();
+        assert_eq!(bad_bytes.code, "MALFORMED_CONTAINER");
+
+        // Tight budget rejects before developing
+        let mut tight = ResourceBudget::strict();
+        tight.max_width = 8;
+        let tight_json = serde_json::to_string(&tight).unwrap();
+        let budget_err = develop_dng_to_rgba8_raw(&dng_bytes, None, Some(&tight_json)).unwrap_err();
+        assert_eq!(budget_err.code, "BUDGET_EXCEEDED");
+    }
+
+    #[cfg(not(feature = "dng"))]
+    {
+        let err = develop_dng_to_rgba8_raw(b"II*\0", None, None).unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
+}
+
+#[test]
+fn stateful_wasm_engine_exercises_all_methods() {
+    let engine = WasmEngine::with_budget(WasmResourceBudget::strict()).unwrap();
+    let rgba = sample_rgba8(6, 6);
+    let png_bytes = engine.encode_from_rgba8_raw(6, 6, &rgba, "png").unwrap();
+    let probe = engine.probe_bytes_raw(&png_bytes).unwrap();
+    assert_eq!(probe.width(), Some(6));
+    let dec = engine.decode_to_rgba8_raw(&png_bytes, Some("png")).unwrap();
+    assert_eq!(dec.rgba_slice(), rgba.as_slice());
+
+    let mul_out = engine
+        .apply_op_chain_rgba8_raw(6, 6, &rgba, r#"[{"op":"invert"}]"#, None)
+        .unwrap();
+    assert_eq!(mul_out.len(), rgba.len());
+
+    let dng_res = engine.develop_dng_to_rgba8_raw(b"garbage", None);
+    let err: WasmError = dng_res.unwrap_err();
+    if cfg!(feature = "dng") {
+        assert_eq!(err.code, "MALFORMED_CONTAINER");
+    } else {
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
+}

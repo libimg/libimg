@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/libimg",
+    "crates/libimg-wasm",
     "crates/libimg-core",
     "crates/libimg-ops",
     "crates/libimg-io",
@@ -47,6 +48,7 @@ libimg-store = { path = "crates/libimg-store" }
 libimg-testkit = { path = "crates/libimg-testkit" }
 libimg-ir = { path = "crates/libimg-ir" }
 libimg-raw = { path = "crates/libimg-raw" }
+libimg-wasm = { path = "crates/libimg-wasm" }
 png = "0.18"
 rayon = "1.12"
 rusqlite = { version = "0.41", features = ["bundled"] }
@@ -62,8 +64,17 @@ tiff = "0.11"
 tiny_http = "0.12"
 toml = "0.8"
 ureq = { version = "3.5", default-features = false }
+wasm-bindgen = "0.2"
 zune-core = "0.5"
 zune-jpeg = "0.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

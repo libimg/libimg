@@ -1012,6 +1012,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "libimg-wasm"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libimg",
+ "libimg-codec",
+ "libimg-core",
+ "libimg-ir",
+ "libimg-ops",
+ "libimg-raw",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
