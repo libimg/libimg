@@ -6,9 +6,7 @@ use libimg_ir::{
     AlphaSlab, CompiledOpChain, ImageViewF32, ImageViewF32Mut, MASK_TILE_EDGE, Mask, SpanCtx,
     TileState,
 };
-#[cfg(feature = "simd")]
-use libimg_ops::{BorderMode, spatial::gaussian_kernel_1d};
-use libimg_ops::{Op, PorterDuff, SpatialOp};
+use libimg_ops::{BorderMode, Op, PorterDuff, SpatialOp, spatial::gaussian_kernel_1d};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::TileExecutor;
@@ -657,13 +655,15 @@ impl CpuBackend {
                         stats.partial_alpha_fringe_rows += 1;
                         #[cfg(feature = "simd")]
                         if self.simd_enabled {
-                            fringe_scratch[..vw_us].copy_from_slice(row);
-                            eval_opchain_span_simd(chain, gy, x0, &mut fringe_scratch[..vw_us]);
-                            libimg_simd::masked_lerp_rgba_f32(
-                                row,
-                                &fringe_scratch[..vw_us],
-                                &alpha_f32[..vw_us],
-                            );
+                            if !chain.is_identity() {
+                                fringe_scratch[..vw_us].copy_from_slice(row);
+                                eval_opchain_span_simd(chain, gy, x0, &mut fringe_scratch[..vw_us]);
+                                libimg_simd::masked_lerp_rgba_f32(
+                                    row,
+                                    &fringe_scratch[..vw_us],
+                                    &alpha_f32[..vw_us],
+                                );
+                            }
                         } else {
                             chain.eval_span_masked_alpha(gy, x0, row, &alpha_f32[..vw_us]);
                         }
@@ -924,6 +924,47 @@ impl CpuBackend {
         )
     }
 
+    /// Evaluate `chain` over a contiguous pixel span with per-pixel `alpha` blending
+    /// (`alpha == 0.0` leaves `row` bit-exact, `alpha == 1.0` copies evaluated pixel bit-exact),
+    /// honoring [`Self::simd_enabled`].
+    #[inline]
+    pub fn eval_opchain_span_masked_alpha(
+        &self,
+        chain: &CompiledOpChain,
+        y: u32,
+        x_start: u32,
+        row: &mut [[f32; 4]],
+        alpha: &[f32],
+    ) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            let n = row.len().min(alpha.len());
+            if n == 0 || chain.is_identity() {
+                return;
+            }
+            let mut scratch = [[0.0f32; 4]; 64];
+            let mut off = 0usize;
+            while off < n {
+                let len = (n - off).min(scratch.len());
+                scratch[..len].copy_from_slice(&row[off..off + len]);
+                eval_opchain_span_simd(
+                    chain,
+                    y,
+                    x_start.saturating_add(off as u32),
+                    &mut scratch[..len],
+                );
+                libimg_simd::masked_lerp_rgba_f32(
+                    &mut row[off..off + len],
+                    &scratch[..len],
+                    &alpha[off..off + len],
+                );
+                off += len;
+            }
+            return;
+        }
+        chain.eval_span_masked_alpha(y, x_start, row, alpha);
+    }
+
     /// Execute a [`SpatialOp`] over `src` via `libimg-ops` (or isolated `libimg-simd` stencil
     /// kernels when [`Self::simd_enabled`] is active).
     pub fn execute_spatial_op_f32(
@@ -934,9 +975,13 @@ impl CpuBackend {
         self.execute_spatial_op_f32_with(src, op, &crate::exec::SequentialExecutor::new())
     }
 
-    /// Execute a [`SpatialOp`] over `src` using the supplied [`TileExecutor`] (parallelizing
-    /// separable clamped blurs across horizontal bands when `executor.max_workers() > 1` and
-    /// dispatching row kernels through `libimg-simd` when [`Self::simd_enabled`] is active).
+    /// Execute a [`SpatialOp`] over `src` using the supplied [`TileExecutor`].
+    ///
+    /// When [`Self::simd_enabled`] is active, clamped `SeparableGaussian` and `BoxBlur` dispatch
+    /// row kernels through `libimg-simd` and parallelize across `64`-row horizontal bands when
+    /// `executor.max_workers() > 1` and `src.height > 64`. On the safe path (and for other
+    /// spatial ops or border modes), `executor` is unused and execution runs sequentially via
+    /// [`SpatialOp::apply_rgba_f32`].
     pub fn execute_spatial_op_f32_with<E: TileExecutor + ?Sized>(
         &self,
         src: &ImageViewF32<'_>,
@@ -951,6 +996,62 @@ impl CpuBackend {
         }
         let _ = executor;
         op.apply_rgba_f32(src.width, src.height, src.pixels)
+    }
+
+    /// Return the transient scratch working-set bytes allocated inside
+    /// [`Self::execute_spatial_op_f32_with`] (in addition to `src` and the returned `dst` buffer)
+    /// for budget validation prior to allocation.
+    pub fn spatial_op_scratch_bytes(
+        &self,
+        src_width: u32,
+        src_height: u32,
+        op: &SpatialOp,
+        max_workers: usize,
+    ) -> ImgResult<u64> {
+        op.validate()?;
+        let _ = op.output_dims(src_width, src_height)?;
+        let (taps, border): (u64, BorderMode) = match *op {
+            SpatialOp::BoxBlur { radius, border } => {
+                if radius == 0 {
+                    return Ok(0);
+                }
+                (u64::from(radius) * 2 + 1, border)
+            }
+            SpatialOp::SeparableGaussian { sigma, border } => {
+                if sigma == 0.0 {
+                    return Ok(0);
+                }
+                let len = gaussian_kernel_1d(sigma).len() as u64;
+                if len <= 1 {
+                    return Ok(0);
+                }
+                (len, border)
+            }
+            _ => return Ok(0),
+        };
+        let row_bytes = u64::from(src_width)
+            .checked_mul(16)
+            .ok_or_else(|| ImgError::overflow("spatial_op_scratch_row_bytes", None, None))?;
+        let sh = u64::from(src_height);
+        if border == BorderMode::Clamp {
+            let ring_rows = taps.min(sh);
+            let per_worker = ring_rows
+                .checked_mul(row_bytes)
+                .ok_or_else(|| ImgError::overflow("spatial_op_scratch_ring_bytes", None, None))?;
+            let active_workers =
+                if self.simd_enabled && max_workers > 1 && src_height > MASK_TILE_EDGE {
+                    let band_count = src_height.div_ceil(MASK_TILE_EDGE) as usize;
+                    u64::try_from(max_workers.min(band_count)).unwrap_or(u64::MAX)
+                } else {
+                    1
+                };
+            per_worker
+                .checked_mul(active_workers)
+                .ok_or_else(|| ImgError::overflow("spatial_op_scratch_total_bytes", None, None))
+        } else {
+            sh.checked_mul(row_bytes)
+                .ok_or_else(|| ImgError::overflow("spatial_op_scratch_tmp_bytes", None, None))
+        }
     }
 
     #[inline]
@@ -1082,26 +1183,42 @@ fn pure_rgb_3x3(matrix: &[[f32; 4]; 4], bias: &[f32; 4]) -> Option<[[f32; 3]; 3]
     }
 }
 
+/// L1-resident chunk size (`1024` RGBA `f32` pixels = `16 KiB`) for multi-stage SIMD opchain
+/// evaluation so intermediate stages stay in L1D on wide bands (e.g. `64 * width` streaming rows).
+#[cfg(feature = "simd")]
+const SIMD_OPCHAIN_CHUNK_PX: usize = 1024;
+
 #[cfg(feature = "simd")]
 #[inline]
 fn eval_opchain_span_simd(chain: &CompiledOpChain, y: u32, x_start: u32, row: &mut [[f32; 4]]) {
-    if row.is_empty() {
+    let stages = chain.stages();
+    if row.is_empty() || stages.is_empty() {
         return;
     }
-    for (idx, stage) in chain.stages().iter().enumerate() {
-        match stage {
-            CompiledStage::DiagFma { mul, add } => {
-                libimg_simd::gain_bias_rgba_f32(row, *mul, *add);
-            }
-            CompiledStage::Affine4x4 { matrix, bias } => {
-                if let Some(m3) = pure_rgb_3x3(matrix, bias) {
-                    libimg_simd::color_matrix_3x3_rgba_f32(row, m3);
-                } else {
-                    libimg_simd::affine_4x4_rgba_f32(row, *matrix, *bias);
+    let eval_chunk = |cx: u32, chunk: &mut [[f32; 4]]| {
+        for (idx, stage) in stages.iter().enumerate() {
+            match stage {
+                CompiledStage::DiagFma { mul, add } => {
+                    libimg_simd::gain_bias_rgba_f32(chunk, *mul, *add);
                 }
+                CompiledStage::Affine4x4 { matrix, bias } => {
+                    if let Some(m3) = pure_rgb_3x3(matrix, bias) {
+                        libimg_simd::color_matrix_3x3_rgba_f32(chunk, m3);
+                    } else {
+                        libimg_simd::affine_4x4_rgba_f32(chunk, *matrix, *bias);
+                    }
+                }
+                _ => chain.eval_stage_span_inplace(idx, y, cx, chunk),
             }
-            _ => chain.eval_stage_span_inplace(idx, y, x_start, row),
         }
+    };
+    if stages.len() > 1 && row.len() > SIMD_OPCHAIN_CHUNK_PX {
+        for (ci, chunk) in row.chunks_mut(SIMD_OPCHAIN_CHUNK_PX).enumerate() {
+            let off = u32::try_from(ci * SIMD_OPCHAIN_CHUNK_PX).unwrap_or(u32::MAX);
+            eval_chunk(x_start.saturating_add(off), chunk);
+        }
+    } else {
+        eval_chunk(x_start, row);
     }
 }
 
@@ -1110,17 +1227,22 @@ fn eval_opchain_span_simd(chain: &CompiledOpChain, y: u32, x_start: u32, row: &m
 fn eval_single_op_span_simd(op: &Op, y: u32, x_start: u32, span: &mut [[f32; 4]]) {
     match op {
         Op::Add { value } => libimg_simd::gain_bias_rgba_f32(span, [1.0; 4], *value),
-        Op::Mul { value } => libimg_simd::gain_bias_rgba_f32(span, *value, [0.0; 4]),
+        Op::Mul { value } => libimg_simd::gain_bias_rgba_f32(span, *value, [-0.0; 4]),
         Op::Fma { mul, add } => libimg_simd::gain_bias_rgba_f32(span, *mul, *add),
         Op::Exposure { ev } => {
             let s = 2.0f32.powf(*ev);
-            libimg_simd::gain_bias_rgba_f32(span, [s, s, s, 1.0], [0.0; 4]);
+            // `-0.0` alpha bias preserves `-0.0` alpha sign under IEEE 754 `a * 1.0 + (-0.0)`.
+            libimg_simd::gain_bias_rgba_f32(span, [s, s, s, 1.0], [0.0, 0.0, 0.0, -0.0]);
         }
         Op::WhiteBalance { scales } => {
-            libimg_simd::gain_bias_rgba_f32(span, [scales[0], scales[1], scales[2], 1.0], [0.0; 4]);
+            libimg_simd::gain_bias_rgba_f32(
+                span,
+                [scales[0], scales[1], scales[2], 1.0],
+                [0.0, 0.0, 0.0, -0.0],
+            );
         }
         Op::Invert => {
-            libimg_simd::gain_bias_rgba_f32(span, [-1.0, -1.0, -1.0, 1.0], [1.0, 1.0, 1.0, 0.0]);
+            libimg_simd::gain_bias_rgba_f32(span, [-1.0, -1.0, -1.0, 1.0], [1.0, 1.0, 1.0, -0.0]);
         }
         Op::ColorMatrix3x3 { matrix } => libimg_simd::color_matrix_3x3_rgba_f32(span, *matrix),
         Op::ColorMatrix4x4 { matrix } => {
@@ -1173,12 +1295,12 @@ fn try_execute_spatial_op_simd<E: TileExecutor + ?Sized>(
     let sw = src.width as usize;
     let sh = src.height as usize;
     let taps = kernel.len();
-    let Some(ring_len) = taps.checked_mul(sw) else {
-        return Err(ImgError::malformed(
-            "separable blur ring buffer overflow",
-            None,
-        ));
-    };
+    // Clamped source rows for any output row span at most `min(taps, sh)` distinct rows, avoiding
+    // slot collisions while preventing `taps * sw` amplification on ultra-wide strips (`sh < taps`).
+    let ring_rows = taps.min(sh);
+    let ring_len = ring_rows
+        .checked_mul(sw)
+        .ok_or_else(|| ImgError::overflow("separable_blur_ring", None, None))?;
     let radius = (taps / 2) as isize;
     let max_y = (sh - 1) as isize;
     let mut dst = vec![[0.0f32; 4]; sw * sh];
@@ -1186,14 +1308,14 @@ fn try_execute_spatial_op_simd<E: TileExecutor + ?Sized>(
     let process_band = |y_start: usize, dst_band: &mut [[f32; 4]]| {
         let band_rows = dst_band.len() / sw;
         let mut ring = vec![[0.0f32; 4]; ring_len];
-        let mut ring_row_y = vec![usize::MAX; taps];
+        let mut ring_row_y = vec![usize::MAX; ring_rows];
         let mut row_slots = vec![0usize; taps];
 
         for local_y in 0..band_rows {
             let y = (y_start + local_y) as isize;
             for (ki, slot_out) in row_slots.iter_mut().enumerate() {
                 let sy = (y + (ki as isize) - radius).clamp(0, max_y) as usize;
-                let slot = sy % taps;
+                let slot = sy % ring_rows;
                 if ring_row_y[slot] != sy {
                     libimg_simd::convolve_h_rgba_f32(
                         &src.pixels[sy * sw..(sy + 1) * sw],

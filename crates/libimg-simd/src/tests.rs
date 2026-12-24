@@ -182,8 +182,8 @@ fn available_backends() -> Vec<Backend> {
 }
 
 fn test_lengths() -> Vec<usize> {
-    let mut lens: Vec<usize> = (0..=67).collect();
-    lens.extend([95, 96, 97, 127, 128, 129, 257, 513]);
+    let mut lens: Vec<usize> = (0..=257).collect();
+    lens.push(513);
     lens
 }
 
@@ -211,6 +211,12 @@ fn active_isa_matches_platform_detection() {
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     assert_eq!(isa, SimdIsa::WasmSimd128);
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    assert_eq!(isa, SimdIsa::Scalar);
 }
 
 #[test]
@@ -444,9 +450,6 @@ fn point_and_matrix_kernels_match_scalar_across_all_tail_lengths() {
         let mut ref_m3 = base.clone();
         scalar::color_matrix_3x3_rgba_f32(&mut ref_m3, mat3);
 
-        let mut ref_m4 = base.clone();
-        scalar::affine_4x4_rgba_f32(&mut ref_m4, mat4, bias4);
-
         for b in &backends {
             let mut got_gb = base.clone();
             (b.gain_bias)(&mut got_gb, gain, bias);
@@ -668,12 +671,14 @@ fn separable_convolve_h_and_v_match_scalar_across_kernels_and_widths() {
         ("gauss_s40", gaussian_kernel(4.0)),
     ];
 
-    let widths = [
-        0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 25, 26, 31, 32, 33, 63, 64, 65, 131,
+    let h_widths: Vec<usize> = (0..=257).collect();
+    let v_widths = [
+        0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 25, 26, 31, 32, 33, 63, 64, 65, 127,
+        128, 129, 256, 257,
     ];
 
     for (kname, kernel) in &kernels {
-        for &w in &widths {
+        for &w in &h_widths {
             let src_row: Vec<[f32; 4]> = (0..w).map(|_| rng.next_rgba(0.0, 1.0)).collect();
             let mut ref_h = vec![[-7.0f32; 4]; w + 2];
             scalar::convolve_h_rgba_f32(&src_row, &mut ref_h, kernel);
@@ -683,21 +688,13 @@ fn separable_convolve_h_and_v_match_scalar_across_kernels_and_widths() {
             let mut ref_short = vec![[-5.0f32; 4]; short_w];
             scalar::convolve_h_rgba_f32(&src_row, &mut ref_short, kernel);
 
-            let row_count = kernel.len().max(1);
-            let rows_owned: Vec<Vec<[f32; 4]>> = (0..row_count)
-                .map(|_| (0..w).map(|_| rng.next_rgba(0.0, 1.0)).collect())
-                .collect();
-            let row_refs: Vec<&[[f32; 4]]> = rows_owned.iter().map(Vec::as_slice).collect();
-            let mut ref_v = vec![[-7.0f32; 4]; w];
-            scalar::convolve_v_row_rgba_f32(&row_refs, &mut ref_v, kernel);
-
             for b in &backends {
                 let mut got_h = vec![[-7.0f32; 4]; w + 2];
                 (b.convolve_h)(&src_row, &mut got_h, kernel);
                 assert_rgba_close(
                     &got_h[..w],
                     &ref_h[..w],
-                    2e-6,
+                    1e-6,
                     &format!("{} conv_h {kname} w={w}", b.name),
                 );
                 assert_rgba_bits_eq(&got_h[w..], &ref_h[w..], b.name);
@@ -707,17 +704,8 @@ fn separable_convolve_h_and_v_match_scalar_across_kernels_and_widths() {
                 assert_rgba_close(
                     &got_short,
                     &ref_short,
-                    2e-6,
+                    1e-6,
                     &format!("{} conv_h_short {kname} w={w}", b.name),
-                );
-
-                let mut got_v = vec![[-7.0f32; 4]; w];
-                (b.convolve_v)(&row_refs, &mut got_v, kernel);
-                assert_rgba_close(
-                    &got_v,
-                    &ref_v,
-                    2e-6,
-                    &format!("{} conv_v {kname} w={w}", b.name),
                 );
 
                 // Quantized u8 parity within <= 1 LSB (even across FMA half-integer ties).
@@ -732,6 +720,27 @@ fn separable_convolve_h_and_v_match_scalar_across_kernels_and_widths() {
                         b.name,
                     );
                 }
+            }
+        }
+
+        for &w in &v_widths {
+            let row_count = kernel.len().max(1);
+            let rows_owned: Vec<Vec<[f32; 4]>> = (0..row_count)
+                .map(|_| (0..w).map(|_| rng.next_rgba(0.0, 1.0)).collect())
+                .collect();
+            let row_refs: Vec<&[[f32; 4]]> = rows_owned.iter().map(Vec::as_slice).collect();
+            let mut ref_v = vec![[-7.0f32; 4]; w];
+            scalar::convolve_v_row_rgba_f32(&row_refs, &mut ref_v, kernel);
+
+            for b in &backends {
+                let mut got_v = vec![[-7.0f32; 4]; w];
+                (b.convolve_v)(&row_refs, &mut got_v, kernel);
+                assert_rgba_close(
+                    &got_v,
+                    &ref_v,
+                    1e-6,
+                    &format!("{} conv_v {kname} w={w}", b.name),
+                );
             }
         }
     }

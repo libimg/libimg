@@ -14,8 +14,10 @@ use crate::scalar::{self, INV_255, is_symmetric_odd};
 fn quantize_unorm8_x4(v: float32x4_t) -> uint32x4_t {
     let zero = vdupq_n_f32(0.0);
     let one = vdupq_n_f32(1.0);
-    // `vmaxnmq_f32` returns the numeric operand `0.0` when `v` is NaN, matching `NaN -> 0`.
-    let clamped = vminnmq_f32(vmaxnmq_f32(v, zero), one);
+    // Ordered `vcgtq_f32` (`FCMGT`) is false for quiet NaN, signaling NaN, and `<= 0.0`,
+    // mapping all of them to `0.0` before clamping the upper bound to `1.0` (whereas
+    // `vmaxnmq_f32` quiet-propagates sNaN and would let outer `vminnmq_f32` return `1.0`).
+    let clamped = vminq_f32(vbslq_f32(vcgtq_f32(v, zero), v, zero), one);
     let scaled = vmulq_n_f32(clamped, 255.0);
     vcvtaq_u32_f32(scaled)
 }

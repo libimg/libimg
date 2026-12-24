@@ -914,4 +914,105 @@ fn facade_simd_toggle_keeps_safe_and_simd_pipelines_equivalent() {
             "stream parity failed for {layout:?}"
         );
     }
+
+    // `execute_spatial_pipeline` enforces peak simultaneously-live `src + dst + scratch` against
+    // `ResourceBudget::max_live_bytes`, while clamping strip blur scratch to `min(taps, sh)` rows.
+    let strip_spec = ImageSpec::new(65_536, 1, PixelFormat::RGB8).unwrap();
+    let strip_img = DecodedImage {
+        spec: strip_spec,
+        data: vec![120u8; 65_536 * 3],
+        capabilities: DecodeCapabilities::default(),
+    };
+    let big_box = libimg::SpatialOp::BoxBlur {
+        radius: 512,
+        border: libimg::BorderMode::Clamp,
+    };
+    // `src` (1 MiB) + `dst` (1 MiB) + `1`-row clamped ring (1 MiB) = 3 MiB fits in an 8 MiB budget
+    // (previously a `1025 * sw` ring would have requested 1 GiB).
+    let strip_budget = ResourceBudget {
+        max_width: 65_536,
+        max_height: 65_536,
+        max_pixels: 1_000_000,
+        max_live_bytes: 8 * 1024 * 1024,
+        ..ResourceBudget::default()
+    };
+    for enabled in [false, true] {
+        let out = ImgContext::new(strip_budget.clone())
+            .unwrap()
+            .with_simd_enabled(enabled)
+            .execute_spatial_pipeline(&strip_img, &big_box)
+            .unwrap();
+        assert_eq!((out.spec.width, out.spec.height), (65_536, 1));
+        assert!(out.data.iter().all(|&b| b == 120));
+    }
+
+    // Peak `src + dst + scratch` > `max_live_bytes` rejects deterministically with `BudgetExceeded`
+    // even when `src_f32_bytes` and `dst_f32_bytes` each individually fit.
+    let mid_spec = ImageSpec::new(1024, 512, PixelFormat::RGB8).unwrap();
+    let mid_img = DecodedImage {
+        spec: mid_spec,
+        data: vec![90u8; 1024 * 512 * 3],
+        capabilities: DecodeCapabilities::default(),
+    };
+    // `src_f32` = 8 MiB, `dst_f32` = 8 MiB (each < 12 MiB), but `src + dst + ring` > 16 MiB.
+    let tight_budget = ResourceBudget {
+        max_live_bytes: 12 * 1024 * 1024,
+        ..ResourceBudget::default()
+    };
+    for enabled in [false, true] {
+        let err = ImgContext::new(tight_budget.clone())
+            .unwrap()
+            .with_simd_enabled(enabled)
+            .execute_spatial_pipeline(
+                &mid_img,
+                &libimg::SpatialOp::SeparableGaussian {
+                    sigma: 2.0,
+                    border: libimg::BorderMode::Clamp,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, ImgError::BudgetExceeded { .. }));
+    }
+    // Non-clamp `Reflect` blur allocates a full `src_f32` (8 MiB) `tmp` buffer -> 24 MiB peak > 20 MiB.
+    let reflect_tight = ResourceBudget {
+        max_live_bytes: 20 * 1024 * 1024,
+        ..ResourceBudget::default()
+    };
+    let err = ImgContext::new(reflect_tight)
+        .unwrap()
+        .execute_spatial_pipeline(
+            &mid_img,
+            &libimg::SpatialOp::BoxBlur {
+                radius: 2,
+                border: libimg::BorderMode::Reflect,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ImgError::BudgetExceeded { .. }));
+
+    // Multi-worker clamped SIMD blur also accounts for per-worker ring buffers (`8 * ring_rows`).
+    #[cfg(all(feature = "simd", feature = "parallel"))]
+    {
+        let par8 = libimg::RayonExecutor::new(8).unwrap();
+        let wide_box = libimg::SpatialOp::BoxBlur {
+            radius: 64,
+            border: libimg::BorderMode::Clamp,
+        };
+        // 1 worker: 8 MiB + 8 MiB + (129 * 1024 * 16 = 2.016 MiB) = 18.02 MiB <= 22 MiB (fits);
+        // 8 workers (capped by 512/64 = 8 bands): 16 MiB + 8 * 2.016 MiB = 32.13 MiB > 22 MiB.
+        let par_budget = ResourceBudget {
+            max_live_bytes: 22 * 1024 * 1024,
+            ..ResourceBudget::default()
+        };
+        let simd_par_ctx = ImgContext::new(par_budget).unwrap().with_simd_enabled(true);
+        assert!(
+            simd_par_ctx
+                .execute_spatial_pipeline(&mid_img, &wide_box)
+                .is_ok()
+        );
+        let par_err = simd_par_ctx
+            .execute_spatial_pipeline_with(&mid_img, &wide_box, &par8)
+            .unwrap_err();
+        assert!(matches!(par_err, ImgError::BudgetExceeded { .. }));
+    }
 }

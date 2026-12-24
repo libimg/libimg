@@ -310,7 +310,7 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
     // Six-regime (R0-R5) multi-representation store & passive idle sync workloads (H4).
     if let Some(mr_spec) = &test.multi_rep {
         return match adapter {
-            AdapterKind::LibimgSafe | AdapterKind::LibimgSimd => {
+            AdapterKind::LibimgSafe => {
                 execute_libimg_multi_rep(input_bytes, mr_spec, &test.budget, produce_oracle_output)
             }
             AdapterKind::ReferenceOracle => {
@@ -1053,7 +1053,8 @@ fn eval_mask_tiles(
                 libimg::TileState::Empty => {
                     for ly in 0..vh {
                         let off = (ly as usize) * vw_us;
-                        compiled.eval_span_masked_alpha(
+                        backend.eval_opchain_span_masked_alpha(
+                            compiled,
                             y0 + ly,
                             x0,
                             &mut tile_buf[off..off + vw_us],
@@ -1064,7 +1065,8 @@ fn eval_mask_tiles(
                 libimg::TileState::Full => {
                     for ly in 0..vh {
                         let off = (ly as usize) * vw_us;
-                        compiled.eval_span_masked_alpha(
+                        backend.eval_opchain_span_masked_alpha(
+                            compiled,
                             y0 + ly,
                             x0,
                             &mut tile_buf[off..off + vw_us],
@@ -1080,7 +1082,8 @@ fn eval_mask_tiles(
                             *dst = if ((bits >> lx) & 1) != 0 { 1.0 } else { 0.0 };
                         }
                         let off = (ly as usize) * vw_us;
-                        compiled.eval_span_masked_alpha(
+                        backend.eval_opchain_span_masked_alpha(
+                            compiled,
                             y0 + ly,
                             x0,
                             &mut tile_buf[off..off + vw_us],
@@ -1099,7 +1102,8 @@ fn eval_mask_tiles(
                                     dyn_alpha[lx] = f32::from(atile[src_row + lx]) * (1.0 / 255.0);
                                 }
                                 let off = (ly as usize) * vw_us;
-                                compiled.eval_span_masked_alpha(
+                                backend.eval_opchain_span_masked_alpha(
+                                    compiled,
                                     y0 + ly,
                                     x0,
                                     &mut tile_buf[off..off + vw_us],
@@ -1116,7 +1120,8 @@ fn eval_mask_tiles(
                                         f32::from(atile[src_row + lx]) * (1.0 / 65535.0);
                                 }
                                 let off = (ly as usize) * vw_us;
-                                compiled.eval_span_masked_alpha(
+                                backend.eval_opchain_span_masked_alpha(
+                                    compiled,
                                     y0 + ly,
                                     x0,
                                     &mut tile_buf[off..off + vw_us],
@@ -3466,6 +3471,13 @@ fn execute_libimg_with_simd(
                         sigma,
                         border: libimg::BorderMode::Clamp,
                     };
+                    let max_workers = rayon_exec
+                        .as_ref()
+                        .map_or(1, libimg::TileExecutor::max_workers);
+                    let scratch = backend.spatial_op_scratch_bytes(w, h, &op, max_workers)?;
+                    let buf_bytes = (rgba.len() as u64).saturating_mul(16);
+                    let peak = buf_bytes.saturating_mul(2).saturating_add(scratch);
+                    lib_budget.check_alloc_bytes(peak)?;
                     let view = libimg::ImageViewF32::new(w, h, &rgba)?;
                     let (_, _, next) = if let Some(ref exec) = rayon_exec {
                         backend.execute_spatial_op_f32_with(&view, &op, exec)?
@@ -3539,10 +3551,11 @@ fn execute_libimg_with_simd(
 
     if has_legacy_geom_ops {
         let dyn_img = decoded_image_to_dynamic(&decoded)?;
+        let had_alpha = dyn_img.color().has_alpha();
         let transformed = apply_pipeline_ops(dyn_img, &test.operation.nodes);
         let w = transformed.width();
         let h = transformed.height();
-        let (channels, raw) = if transformed.color().has_alpha() {
+        let (channels, raw) = if had_alpha {
             (4u32, transformed.to_rgba8().into_raw())
         } else {
             (3u32, transformed.to_rgb8().into_raw())

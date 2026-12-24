@@ -275,8 +275,7 @@ impl SpatialOp {
                 if border == BorderMode::Clamp {
                     let taps = (2 * radius + 1) as usize;
                     let kernel = vec![1.0 / (taps as f32); taps];
-                    separable_convolve_clamp_safe(src, dst, sw, sh, &kernel);
-                    return Ok(());
+                    return separable_convolve_clamp_safe(src, dst, sw, sh, &kernel);
                 }
                 let r = radius as isize;
                 let k_len = (2 * radius + 1) as f32;
@@ -320,8 +319,7 @@ impl SpatialOp {
                     return Ok(());
                 }
                 if border == BorderMode::Clamp {
-                    separable_convolve_clamp_safe(src, dst, sw, sh, &kernel);
-                    return Ok(());
+                    return separable_convolve_clamp_safe(src, dst, sw, sh, &kernel);
                 }
                 let r = ((kernel.len() - 1) / 2) as isize;
                 let mut tmp = vec![[0.0f32; 4]; sw * sh];
@@ -495,22 +493,30 @@ fn separable_convolve_clamp_safe(
     sw: usize,
     sh: usize,
     kernel: &[f32],
-) {
+) -> ImgResult<()> {
     if sw == 0 || sh == 0 {
-        return;
+        return Ok(());
     }
     let taps = kernel.len();
     let r = taps / 2;
-    let mut ring = vec![[0.0f32; 4]; taps * sw];
+    // Any output row `y` touches clamped source rows in a contiguous interval of length at most
+    // `min(taps, sh)`, so `ring_rows = taps.min(sh)` avoids collisions and caps ring memory at
+    // `<= sw * sh` even on ultra-wide strips (`sh << taps`).
+    let ring_rows = taps.min(sh);
+    let ring_len = ring_rows
+        .checked_mul(sw)
+        .ok_or_else(|| ImgError::overflow("separable_blur_ring", None, None))?;
+    let mut ring = vec![[0.0f32; 4]; ring_len];
     let symmetric =
         taps % 2 == 1 && (0..r).all(|ki| kernel[ki].to_bits() == kernel[taps - 1 - ki].to_bits());
-    let mut ring_row_y = vec![usize::MAX; taps];
+    let mut ring_row_y = vec![usize::MAX; ring_rows];
+    let max_y = (sh - 1) as isize;
+    let r_is = r as isize;
 
     for y in 0..sh {
         for ki in 0..taps {
-            let sy =
-                ((y as isize) + (ki as isize) - (r as isize)).clamp(0, (sh - 1) as isize) as usize;
-            let slot = sy % taps;
+            let sy = ((y as isize) + (ki as isize) - r_is).clamp(0, max_y) as usize;
+            let slot = sy % ring_rows;
             if ring_row_y[slot] != sy {
                 convolve_h_row_clamp_safe(
                     &src[sy * sw..(sy + 1) * sw],
@@ -525,19 +531,17 @@ fn separable_convolve_clamp_safe(
         let dst_row = &mut dst[y * sw..(y + 1) * sw];
         if symmetric {
             let wc = kernel[r];
-            let cy = y.min(sh - 1);
-            let crow = &ring[(cy % taps) * sw..((cy % taps) + 1) * sw];
+            let cslot = y.min(sh - 1) % ring_rows;
+            let crow = &ring[cslot * sw..(cslot + 1) * sw];
             for (d, s) in dst_row.iter_mut().zip(crow.iter()) {
                 *d = [wc * s[0], wc * s[1], wc * s[2], wc * s[3]];
             }
-            let max_y = (sh - 1) as isize;
-            let r_is = r as isize;
             for (ki, &w) in kernel[..r].iter().enumerate() {
                 let off = r_is - (ki as isize);
-                let sy0 = ((y as isize) - off).clamp(0, max_y) as usize;
-                let sy1 = ((y as isize) + off).clamp(0, max_y) as usize;
-                let r0 = &ring[(sy0 % taps) * sw..((sy0 % taps) + 1) * sw];
-                let r1 = &ring[(sy1 % taps) * sw..((sy1 % taps) + 1) * sw];
+                let s0 = (((y as isize) - off).clamp(0, max_y) as usize) % ring_rows;
+                let s1 = (((y as isize) + off).clamp(0, max_y) as usize) % ring_rows;
+                let r0 = &ring[s0 * sw..(s0 + 1) * sw];
+                let r1 = &ring[s1 * sw..(s1 + 1) * sw];
                 for ((d, a), b) in dst_row.iter_mut().zip(r0.iter()).zip(r1.iter()) {
                     d[0] += w * (a[0] + b[0]);
                     d[1] += w * (a[1] + b[1]);
@@ -548,9 +552,9 @@ fn separable_convolve_clamp_safe(
         } else {
             dst_row.fill([0.0; 4]);
             for (ki, &w) in kernel.iter().enumerate() {
-                let sy = ((y as isize) + (ki as isize) - (r as isize)).clamp(0, (sh - 1) as isize)
-                    as usize;
-                let src_row = &ring[(sy % taps) * sw..((sy % taps) + 1) * sw];
+                let slot =
+                    (((y as isize) + (ki as isize) - r_is).clamp(0, max_y) as usize) % ring_rows;
+                let src_row = &ring[slot * sw..(slot + 1) * sw];
                 for (d, s) in dst_row.iter_mut().zip(src_row.iter()) {
                     d[0] += w * s[0];
                     d[1] += w * s[1];
@@ -560,6 +564,7 @@ fn separable_convolve_clamp_safe(
             }
         }
     }
+    Ok(())
 }
 
 #[inline]

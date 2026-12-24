@@ -496,4 +496,158 @@ fn safe_vs_simd_backend_parity_across_conversions_masks_opchains_and_blurs() {
             assert_eq!(out_b, out_par);
         }
     }
+
+    // Ultra-wide `w x 1` strip with `BoxBlur { radius: 512, border: Clamp }` (`taps = 1025 > 129`)
+    // clamps ring allocation to `ring_rows = taps.min(sh) = 1` row (zero 1025x amplification) and
+    // keeps safe/SIMD outputs within 1e-6.
+    let strip_w = 257u32;
+    let strip_src: Vec<[f32; 4]> = (0..strip_w as usize)
+        .map(|x| {
+            let t = (x as f32) / (strip_w as f32);
+            [t, 1.0 - t, 0.5 * t, 1.0]
+        })
+        .collect();
+    let strip_view = libimg_ir::ImageViewF32::new(strip_w, 1, &strip_src).unwrap();
+    let big_box = libimg_ops::SpatialOp::BoxBlur {
+        radius: 512,
+        border: libimg_ops::BorderMode::Clamp,
+    };
+    assert_eq!(
+        safe.spatial_op_scratch_bytes(65_536, 1, &big_box, 1)
+            .unwrap(),
+        65_536 * 16
+    );
+    assert_eq!(
+        simd.spatial_op_scratch_bytes(65_536, 1, &big_box, 8)
+            .unwrap(),
+        65_536 * 16
+    );
+    let (_, _, strip_a) = safe.execute_spatial_op_f32(&strip_view, &big_box).unwrap();
+    let (_, _, strip_b) = simd.execute_spatial_op_f32(&strip_view, &big_box).unwrap();
+    let inv_taps_f64 = 1.0f64 / 1025.0f64;
+    for (x, (pa, pb)) in strip_a.iter().zip(strip_b.iter()).enumerate() {
+        let mut exact = [0.0f64; 4];
+        for dx in -512isize..=512 {
+            let sx = ((x as isize) + dx).clamp(0, (strip_w as isize) - 1) as usize;
+            for c in 0..4 {
+                exact[c] += f64::from(strip_src[sx][c]) * inv_taps_f64;
+            }
+        }
+        for c in 0..4 {
+            let ex = exact[c] as f32;
+            // 1025-tap horizontal + 1025-tap vertical accumulation in f32 stays within 1.5e-5 of
+            // exact f64 and within 1e-5 between safe and symmetric-folded FMA SIMD.
+            assert!(
+                (pa[c] - ex).abs() <= 1.5e-5 && (pb[c] - ex).abs() <= 1.5e-5,
+                "x={x} c={c} safe={} simd={} exact={ex}",
+                pa[c],
+                pb[c]
+            );
+            assert!(
+                (pa[c] - pb[c]).abs() <= 1e-5,
+                "x={x} c={c} safe={} simd={}",
+                pa[c],
+                pb[c]
+            );
+        }
+    }
+
+    // Direct `process_standalone_tile` on an identity chain with `±Inf` pixels in a `PartialAlpha`
+    // fringe row preserves `±Inf` bit-for-bit (never `Inf - Inf = NaN`), and `-0.0` alpha sign is
+    // preserved across single-op RGB transforms (`Exposure`, `WhiteBalance`, `Invert`).
+    let empty_compiled = OpChain::new().compile().unwrap();
+    let mut alpha_tile = [128u8; 4096];
+    alpha_tile[0] = 0;
+    alpha_tile[1] = 255;
+    let fringe_mask = Mask::from_parts(
+        (4, 4),
+        vec![TileTag::partial_alpha(0).unwrap()],
+        Vec::new(),
+        AlphaSlabVec::U8(vec![alpha_tile]),
+        &budget,
+    )
+    .unwrap();
+    let inf_init = vec![[f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.0]; 16];
+    let mut tile_safe = inf_init.clone();
+    let mut tile_simd = inf_init.clone();
+    safe.process_standalone_tile(0, 0, &fringe_mask, &empty_compiled, &mut tile_safe, 4)
+        .unwrap();
+    simd.process_standalone_tile(0, 0, &fringe_mask, &empty_compiled, &mut tile_simd, 4)
+        .unwrap();
+    for (pa, pb) in tile_safe.iter().zip(tile_simd.iter()) {
+        for c in 0..4 {
+            assert_eq!(pa[c].to_bits(), pb[c].to_bits());
+        }
+    }
+
+    let neg_zero_mask = Mask::new_full((9, 1), AlphaPrecision::U8, &budget).unwrap();
+    for single_op in [
+        Op::Exposure { ev: 0.5 },
+        Op::WhiteBalance {
+            scales: [1.1, 1.0, 0.9],
+        },
+        Op::Invert,
+        Op::Mul {
+            value: [0.5, 1.5, 2.0, 1.0],
+        },
+    ] {
+        let mut s_buf = vec![[0.25f32, 0.5, 0.75, -0.0]; 9];
+        let mut v_buf = s_buf.clone();
+        let mut sv = ImageViewF32Mut::new(9, 1, &mut s_buf).unwrap();
+        let mut vv = ImageViewF32Mut::new(9, 1, &mut v_buf).unwrap();
+        safe.execute_op_f32(&mut sv, &neg_zero_mask, &single_op, &seq)
+            .unwrap();
+        simd.execute_op_f32(&mut vv, &neg_zero_mask, &single_op, &seq)
+            .unwrap();
+        for (pa, pb) in s_buf.iter().zip(v_buf.iter()) {
+            assert_eq!(pa[3].to_bits(), (-0.0f32).to_bits());
+            assert_eq!(pb[3].to_bits(), (-0.0f32).to_bits());
+        }
+    }
+
+    // Wide (> 1024 px) multi-stage chain with coordinate-dependent `Dither` exercises L1 chunking.
+    let wide_compiled = OpChain::new()
+        .push(Op::Exposure { ev: 0.35 })
+        .push(Op::Clamp {
+            min: [0.0; 4],
+            max: [1.0; 4],
+        })
+        .push(Op::Dither {
+            levels: 256,
+            seed: 0xABCD,
+        })
+        .push(Op::Fma {
+            mul: [0.9, 1.05, 0.95, 1.0],
+            add: [0.02, -0.01, 0.01, 0.0],
+        })
+        .compile()
+        .unwrap();
+    let wide_w = 2309u32;
+    let wide_mask = Mask::new_full((wide_w, 2), AlphaPrecision::U8, &budget).unwrap();
+    let mut wide_a: Vec<[f32; 4]> = (0..(wide_w * 2) as usize)
+        .map(|i| {
+            let t = ((i % 251) as f32) / 250.0;
+            [t, 1.0 - t, 0.5 * t, 1.0]
+        })
+        .collect();
+    let mut wide_b = wide_a.clone();
+    safe.execute_opchain_f32(
+        &mut ImageViewF32Mut::new(wide_w, 2, &mut wide_a).unwrap(),
+        &wide_mask,
+        &wide_compiled,
+        &seq,
+    )
+    .unwrap();
+    simd.execute_opchain_f32(
+        &mut ImageViewF32Mut::new(wide_w, 2, &mut wide_b).unwrap(),
+        &wide_mask,
+        &wide_compiled,
+        &seq,
+    )
+    .unwrap();
+    for (pa, pb) in wide_a.iter().zip(wide_b.iter()) {
+        for c in 0..4 {
+            assert!((pa[c] - pb[c]).abs() <= 1e-6);
+        }
+    }
 }

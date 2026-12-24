@@ -540,13 +540,28 @@ impl ImgContext {
             .pixel_count()?
             .checked_mul(16)
             .ok_or_else(|| ImgError::overflow("execute_spatial_dst_rgba_f32", None, None))?;
-        self.budget.check_alloc_bytes(src_f32_bytes)?;
-        self.budget.check_alloc_bytes(dst_f32_bytes)?;
+        let scratch_bytes = self.backend.spatial_op_scratch_bytes(
+            image.spec.width,
+            image.spec.height,
+            op,
+            executor.max_workers(),
+        )?;
+        let exec_live_bytes = src_f32_bytes
+            .checked_add(dst_f32_bytes)
+            .and_then(|v| v.checked_add(scratch_bytes))
+            .ok_or_else(|| ImgError::overflow("execute_spatial_peak_live_bytes", None, None))?;
+        let pack_live_bytes = dst_f32_bytes
+            .checked_add(out_spec.buffer_bytes_u64()?)
+            .ok_or_else(|| ImgError::overflow("execute_spatial_pack_live_bytes", None, None))?;
+        self.budget
+            .check_alloc_bytes(exec_live_bytes.max(pack_live_bytes))?;
         let src_rgba = self.image_to_rgba_f32(image)?;
-        let src_view = ImageViewF32::new(image.spec.width, image.spec.height, &src_rgba)?;
-        let (_, _, dst_rgba) = self
-            .backend
-            .execute_spatial_op_f32_with(&src_view, op, executor)?;
+        let (_, _, dst_rgba) = {
+            let src_view = ImageViewF32::new(image.spec.width, image.spec.height, &src_rgba)?;
+            self.backend
+                .execute_spatial_op_f32_with(&src_view, op, executor)?
+        };
+        drop(src_rgba);
         self.image_from_rgba_f32(out_spec, image.capabilities, &dst_rgba)
     }
 
