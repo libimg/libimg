@@ -363,6 +363,7 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
             env_overrides: &binary.env_overrides,
             asset_path,
             asset,
+            ops: &test.operation.nodes,
             src_pixels,
             src_bytes,
             threads,

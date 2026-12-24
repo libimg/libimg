@@ -290,9 +290,18 @@ fn plan_trials_for_binary(
 ) -> Result<usize> {
     let mut skipped = 0usize;
     let is_image_rs = bin_spec.library_name == "image" || bin_id.starts_with("image-rs");
+    let is_libimg_or_ref = matches!(
+        bin_spec.library_name.as_str(),
+        "libimg" | "libimg-safe" | "libimg-bench-ref"
+    ) || bin_id.starts_with("libimg-safe")
+        || bin_id == "libimg-bench-ref";
     for expanded in ctx.test_specs {
         for entry in ctx.selected_entries {
-            if is_image_rs && entry.format_family == "avif" && entry.bomb_class.is_none() {
+            let unsupported_format = entry.bomb_class.is_none()
+                && ((is_image_rs
+                    && matches!(entry.format_family.as_str(), "avif" | "dng" | "jxl"))
+                    || (is_libimg_or_ref && entry.format_family == "jxl"));
+            if unsupported_format {
                 skipped += ctx.threads_list.len() * ctx.worker_pool_list.len();
                 continue;
             }

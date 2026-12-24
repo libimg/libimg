@@ -1,0 +1,66 @@
+# Comparative end-to-end multi-op pipeline suite (`decode -> crop -> blur -> resize -> sink`)
+# over real public CC0 / permissive assets (`slice = "full"`).
+# `comparison_mode = "task_equivalent"`: `libimg-safe` executes native `CpuBackend`
+# `SpatialOp::{Crop, SeparableGaussian, BilinearResize}` in-process, `image-rs-0.25` and
+# `libimg-bench-ref` execute `image` ops in-process, and `magick-system` / `ffmpeg-system`
+# execute equivalent CLI pipelines out-of-process (including process startup and PPM/PAM
+# temp-file materialization). Crop bounds clamp identically across all adapters so every
+# asset yields even dimensions for the 0.5x bilinear/triangle resize.
+schema_version = "libimg.bench.suite.v1"
+suite_id = "full_real_cc0_pipeline_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "full"
+assets = [
+  "real_s1_flower_png",
+  "real_s1_flower_q85_420_jpg",
+  "real_s1_red_brick_16bit_png",
+  "real_s1_red_brick_jpg",
+  "real_s0_wesaturate_alpha_png",
+  "real_s1_libwebp_lossless_webp",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t2.full_real_cc0_pipeline"
+tier = "pipeline"
+comparison_mode = "task_equivalent"
+math_contract = { working_precision = "f32", transfer_space = "srgb", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "oracle"], warmup_iters = 2, timed_runs = 15, min_sample_ms = 50, interleave_with_baseline = true }
+oracle = { class = "Class4", reference_id = "libimg-bench-ref", metrics = ["ssim", "psnr", "rmse"], thresholds = { min_ssim = 0.98, min_psnr = 32.0, max_rmse = 0.025 } }
+safety_budget = { max_live_bytes = 536870912, max_total_bytes = 1073741824, max_wall_ms = 15000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "crop"
+x = 16
+y = 16
+w = 1920
+h = 1280
+
+[[test.operation.nodes]]
+id = "n2"
+op = "blur"
+sigma = 1.5
+
+[[test.operation.nodes]]
+id = "n3"
+op = "resize"
+scale_x = 0.5
+scale_y = 0.5
+kernel = "bilinear"
+
+[[test.operation.nodes]]
+id = "n4"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe", "image-rs-0.25", "libimg-bench-ref", "magick-system", "ffmpeg-system"]
+inner_threads_n = [1]
+backends = ["cpu"]
+require_matching_fairness_tier = false

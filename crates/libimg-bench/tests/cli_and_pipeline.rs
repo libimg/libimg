@@ -62,7 +62,45 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
     let manifest_path = root.join("configs/bench/corpus.lock.toml");
     let raw = fs::read_to_string(&manifest_path).unwrap();
     let parsed = CorpusManifest::from_toml_str(&raw).unwrap();
-    assert_eq!(parsed.assets.len(), 36);
+    assert_eq!(parsed.assets.len(), 52);
+
+    // Every URL-backed asset must stay strictly in `slice = "full"` with verified metadata
+    // so `ci_fast` and `adversarial` remain 100% offline/hermetic.
+    let mut url_count = 0usize;
+    for entry in &parsed.assets {
+        if let libimg_bench::procure::AssetSource::Url { url, mirrors } = &entry.source {
+            url_count += 1;
+            assert_eq!(
+                entry.slice,
+                CorpusSlice::Full,
+                "URL asset {} must be in slice = \"full\"",
+                entry.asset_id
+            );
+            assert!(
+                url.starts_with("https://"),
+                "URL asset {} must use https://",
+                entry.asset_id
+            );
+            for m in mirrors {
+                assert!(
+                    m.starts_with("https://"),
+                    "mirror for {} must use https://",
+                    entry.asset_id
+                );
+            }
+            assert!(!entry.license.trim().is_empty());
+            assert!(entry.byte_len > 0);
+            assert_eq!(entry.sha256.len(), 64);
+            assert!(
+                entry
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+            assert!(entry.width > 0 && entry.height > 0 && entry.channels >= 1);
+        }
+    }
+    assert_eq!(url_count, 16);
 
     let tmp = TempDir::new().unwrap();
     let cache = tmp.path().join("corpus");
@@ -141,6 +179,69 @@ fn starter_baseline_and_suite_configs_validate_and_procure() {
         fs::read_to_string(root.join("configs/bench/suites/ci_fast_smoke.toml")).unwrap();
     let suite = SuiteFile::from_toml_str(&suite_raw).unwrap();
     assert_eq!(suite.suite_id, "ci_fast_smoke_v1");
+
+    let corpus_raw = fs::read_to_string(root.join("configs/bench/corpus.lock.toml")).unwrap();
+    let corpus = CorpusManifest::from_toml_str(&corpus_raw).unwrap();
+    let full_ids: std::collections::HashSet<&str> = corpus
+        .assets
+        .iter()
+        .filter(|a| a.slice == CorpusSlice::Full)
+        .map(|a| a.asset_id.as_str())
+        .collect();
+    for (file, expected_id) in [
+        ("full_real_cc0_decode.toml", "full_real_cc0_decode_v1"),
+        ("full_real_cc0_pipeline.toml", "full_real_cc0_pipeline_v1"),
+    ] {
+        let raw = fs::read_to_string(root.join("configs/bench/suites").join(file)).unwrap();
+        let s = SuiteFile::from_toml_str(&raw).unwrap();
+        assert_eq!(s.suite_id, expected_id);
+        assert_eq!(s.inputs.corpus_slice, CorpusSlice::Full);
+        assert_eq!(s.test.comparison_mode, ComparisonMode::TaskEquivalent);
+        assert!(!s.inputs.assets.is_empty());
+        for asset_id in &s.inputs.assets {
+            assert!(
+                full_ids.contains(asset_id.as_str()),
+                "{file} references non-full asset {asset_id}"
+            );
+        }
+        for bin in [
+            "libimg-safe",
+            "image-rs-0.25",
+            "libimg-bench-ref",
+            "magick-system",
+            "ffmpeg-system",
+        ] {
+            assert!(
+                s.matrix.binaries.iter().any(|b| b == bin),
+                "{file} missing comparator {bin}"
+            );
+        }
+        // SuiteOperation node parameters are flat keys (not nested under `params = { ... }`).
+        for node in &s.test.operation.nodes {
+            assert!(
+                !node.contains_key("params"),
+                "{file} node must flatten parameters directly instead of nesting under `params`"
+            );
+        }
+        if expected_id == "full_real_cc0_pipeline_v1" {
+            assert_eq!(
+                s.test.operation.nodes[1].get("x").and_then(|v| v.as_u64()),
+                Some(16)
+            );
+            assert_eq!(
+                s.test.operation.nodes[2]
+                    .get("sigma")
+                    .and_then(|v| v.as_f64()),
+                Some(1.5)
+            );
+            assert_eq!(
+                s.test.operation.nodes[3]
+                    .get("scale_x")
+                    .and_then(|v| v.as_f64()),
+                Some(0.5)
+            );
+        }
+    }
 }
 
 fn sample_host(machine_id: &str) -> HostEnvSpec {

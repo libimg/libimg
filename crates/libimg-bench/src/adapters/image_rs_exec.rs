@@ -61,6 +61,66 @@ fn apply_image_rs_bench_opchain(buf: &mut image::Rgba32FImage) {
     }
 }
 
+/// Resolves a clamped `(x, y, width, height)` crop rectangle against `(src_w, src_h)`.
+pub(super) fn resolve_crop_rect(
+    node: &DagNodeSpec,
+    src_w: u32,
+    src_h: u32,
+) -> (u32, u32, u32, u32) {
+    let x = node.params.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let y = node.params.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let w = node
+        .params
+        .get("w")
+        .or_else(|| node.params.get("width"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(u64::from(src_w)) as u32;
+    let h = node
+        .params
+        .get("h")
+        .or_else(|| node.params.get("height"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(u64::from(src_h)) as u32;
+    let cx = x.min(src_w.saturating_sub(1));
+    let cy = y.min(src_h.saturating_sub(1));
+    let cw = w.min(src_w.saturating_sub(cx)).max(1);
+    let ch = h.min(src_h.saturating_sub(cy)).max(1);
+    (cx, cy, cw, ch)
+}
+
+/// Resolves target `(dst_w, dst_h)` resize dimensions against `(src_w, src_h)`.
+pub(super) fn resolve_resize_dims(node: &DagNodeSpec, src_w: u32, src_h: u32) -> (u32, u32) {
+    let nw = node
+        .params
+        .get("dst_w")
+        .or_else(|| node.params.get("width"))
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as u32).max(1))
+        .unwrap_or_else(|| {
+            let sx = node
+                .params
+                .get("scale_x")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            ((src_w as f64) * sx).round().max(1.0) as u32
+        });
+    let nh = node
+        .params
+        .get("dst_h")
+        .or_else(|| node.params.get("height"))
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as u32).max(1))
+        .unwrap_or_else(|| {
+            let sy = node
+                .params
+                .get("scale_y")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            ((src_h as f64) * sy).round().max(1.0) as u32
+        });
+    (nw, nh)
+}
+
 pub(super) fn apply_pipeline_ops(mut img: DynamicImage, ops: &[DagNodeSpec]) -> DynamicImage {
     for node in ops {
         match node.op.as_str() {
@@ -79,58 +139,11 @@ pub(super) fn apply_pipeline_ops(mut img: DynamicImage, ops: &[DagNodeSpec]) -> 
                 img = DynamicImage::ImageRgba32F(f32_buf);
             }
             "crop" => {
-                let x = node.params.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let y = node.params.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let w = node
-                    .params
-                    .get("w")
-                    .or_else(|| node.params.get("width"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::from(img.width())) as u32;
-                let h = node
-                    .params
-                    .get("h")
-                    .or_else(|| node.params.get("height"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::from(img.height())) as u32;
-                let cw = w.min(img.width().saturating_sub(x)).max(1);
-                let ch = h.min(img.height().saturating_sub(y)).max(1);
-                img = img.crop_imm(
-                    x.min(img.width().saturating_sub(1)),
-                    y.min(img.height().saturating_sub(1)),
-                    cw,
-                    ch,
-                );
+                let (cx, cy, cw, ch) = resolve_crop_rect(node, img.width(), img.height());
+                img = img.crop_imm(cx, cy, cw, ch);
             }
             "resize" => {
-                let nw = node
-                    .params
-                    .get("dst_w")
-                    .or_else(|| node.params.get("width"))
-                    .and_then(|v| v.as_u64())
-                    .map(|v| (v as u32).max(1))
-                    .unwrap_or_else(|| {
-                        let sx = node
-                            .params
-                            .get("scale_x")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(1.0);
-                        ((img.width() as f64) * sx).round().max(1.0) as u32
-                    });
-                let nh = node
-                    .params
-                    .get("dst_h")
-                    .or_else(|| node.params.get("height"))
-                    .and_then(|v| v.as_u64())
-                    .map(|v| (v as u32).max(1))
-                    .unwrap_or_else(|| {
-                        let sy = node
-                            .params
-                            .get("scale_y")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(1.0);
-                        ((img.height() as f64) * sy).round().max(1.0) as u32
-                    });
+                let (nw, nh) = resolve_resize_dims(node, img.width(), img.height());
                 let filter = match node.params.get("kernel").and_then(|v| v.as_str()) {
                     Some("nearest") => FilterType::Nearest,
                     Some("lanczos3") => FilterType::Lanczos3,
@@ -167,6 +180,12 @@ pub(super) fn execute_image_rs(
     }
     if asset.format_family == "avif" {
         bail!("image-rs adapter does not enable a pure-Rust AVIF decoder");
+    }
+    if asset.format_family == "dng" {
+        bail!("image-rs adapter does not support Bayer CFA DNG inputs");
+    }
+    if asset.format_family == "jxl" {
+        bail!("image-rs adapter does not support JPEG XL inputs");
     }
 
     let mut limits = image::Limits::default();
@@ -283,25 +302,46 @@ pub(super) fn execute_image_rs(
 
     let w = img.width();
     let h = img.height();
-    let (channels, raw) = if had_alpha {
-        (4u32, img.to_rgba8().into_raw())
-    } else {
-        (3u32, img.to_rgb8().into_raw())
-    };
-    let tracked = TrackedBuf::from_vec(raw);
-    black_box(tracked.as_slice());
-
     let dst_pixels = u64::from(w).saturating_mul(u64::from(h));
-    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
-    let output_image = if produce_oracle_output {
-        Some(OracleImage::from_u8(
-            w,
-            h,
-            channels,
-            tracked.as_slice().to_vec(),
-        )?)
+    let (dst_bytes, output_image) = if asset.sample_type == "u16" {
+        let (channels, samples) = if had_alpha {
+            (4u32, img.to_rgba16().into_raw())
+        } else {
+            (3u32, img.to_rgb16().into_raw())
+        };
+        let mut raw_bytes = Vec::with_capacity(samples.len().saturating_mul(2));
+        for &v in &samples {
+            raw_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let tracked = TrackedBuf::from_vec(raw_bytes);
+        black_box(tracked.as_slice());
+        let len = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+        let oracle = if produce_oracle_output {
+            Some(OracleImage::from_u16(w, h, channels, &samples)?)
+        } else {
+            None
+        };
+        (len, oracle)
     } else {
-        None
+        let (channels, raw) = if had_alpha {
+            (4u32, img.to_rgba8().into_raw())
+        } else {
+            (3u32, img.to_rgb8().into_raw())
+        };
+        let tracked = TrackedBuf::from_vec(raw);
+        black_box(tracked.as_slice());
+        let len = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+        let oracle = if produce_oracle_output {
+            Some(OracleImage::from_u8(
+                w,
+                h,
+                channels,
+                tracked.as_slice().to_vec(),
+            )?)
+        } else {
+            None
+        };
+        (len, oracle)
     };
 
     Ok(WorkloadOutcome {

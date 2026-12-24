@@ -1,4 +1,4 @@
-use super::image_rs_exec::apply_pipeline_ops;
+use super::image_rs_exec::{apply_pipeline_ops, resolve_crop_rect, resolve_resize_dims};
 use super::raw::execute_raw_unpack_libimg;
 use super::streaming::{execute_libimg_stream, supports_zero_preload_tstream};
 use super::{AdapterKind, WorkloadOutcome, to_libimg_budget};
@@ -144,16 +144,31 @@ pub(super) fn execute_libimg_with_simd(
     let decoded = ctx.decode_bytes(input_bytes)?;
     let src_pixels = u64::from(decoded.spec.width).saturating_mul(u64::from(decoded.spec.height));
 
-    let has_native_f32_ops = test
-        .operation
-        .nodes
-        .iter()
-        .any(|n| matches!(n.op.as_str(), "opchain" | "convert_f32" | "blur"));
+    let is_native_resize = |n: &libimg_bench_schema::DagNodeSpec| {
+        matches!(
+            n.params.get("kernel").and_then(|v| v.as_str()),
+            None | Some("bilinear" | "triangle")
+        )
+    };
+    let has_native_f32_ops = test.operation.nodes.iter().any(|n| {
+        matches!(n.op.as_str(), "opchain" | "convert_f32" | "blur" | "crop")
+            || (n.op == "resize" && is_native_resize(n))
+    });
     let has_legacy_geom_ops = test
         .operation
         .nodes
         .iter()
-        .any(|n| matches!(n.op.as_str(), "crop" | "resize"));
+        .any(|n| n.op == "resize" && !is_native_resize(n));
+    let prefer_f32_oracle = matches!(asset.format_family.as_str(), "exr" | "hdr" | "dng");
+    let force_rgba = test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op.as_str(), "opchain" | "stream_opchain" | "convert_f32"));
+    let strip_opaque_exr_alpha = asset.format_family == "exr"
+        && asset.channels == 3
+        && !force_rgba
+        && decoded.spec.color.alpha == libimg::AlphaMode::Opaque;
 
     if has_native_f32_ops && !has_legacy_geom_ops {
         let backend = ctx.backend();
@@ -163,8 +178,8 @@ pub(super) fn execute_libimg_with_simd(
             None
         };
         let seq_exec = libimg::SequentialExecutor::new();
-        let w = decoded.spec.width;
-        let h = decoded.spec.height;
+        let mut w = decoded.spec.width;
+        let mut h = decoded.spec.height;
         let mut rgba = ctx.image_to_rgba_f32(&decoded)?;
         let mut compiled_for_fusion: Option<(libimg::OpChain, libimg::CompiledOpChain)> = None;
         let pure_opchain = test
@@ -191,36 +206,81 @@ pub(super) fn execute_libimg_with_simd(
                         compiled_for_fusion = Some((chain, compiled));
                     }
                 }
-                "blur" => {
-                    let sigma = node
-                        .params
-                        .get("sigma")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(1.0) as f32;
-                    let op = libimg::SpatialOp::SeparableGaussian {
-                        sigma,
-                        border: libimg::BorderMode::Clamp,
+                "blur" | "crop" | "resize" => {
+                    let (op, out_w, out_h) = match node.op.as_str() {
+                        "blur" => {
+                            let sigma = node
+                                .params
+                                .get("sigma")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(1.0) as f32;
+                            (
+                                libimg::SpatialOp::SeparableGaussian {
+                                    sigma,
+                                    border: libimg::BorderMode::Clamp,
+                                },
+                                w,
+                                h,
+                            )
+                        }
+                        "crop" => {
+                            let (cx, cy, cw, ch) = resolve_crop_rect(node, w, h);
+                            (
+                                libimg::SpatialOp::Crop {
+                                    x: cx,
+                                    y: cy,
+                                    width: cw,
+                                    height: ch,
+                                },
+                                cw,
+                                ch,
+                            )
+                        }
+                        _ => {
+                            let (nw, nh) = resolve_resize_dims(node, w, h);
+                            (
+                                libimg::SpatialOp::BilinearResize {
+                                    dst_width: nw,
+                                    dst_height: nh,
+                                    border: libimg::BorderMode::Clamp,
+                                },
+                                nw,
+                                nh,
+                            )
+                        }
                     };
                     let max_workers = rayon_exec
                         .as_ref()
                         .map_or(1, libimg::TileExecutor::max_workers);
                     let scratch = backend.spatial_op_scratch_bytes(w, h, &op, max_workers)?;
-                    let buf_bytes = (rgba.len() as u64).saturating_mul(16);
-                    let peak = buf_bytes.saturating_mul(2).saturating_add(scratch);
+                    let in_bytes = (rgba.len() as u64).saturating_mul(16);
+                    let out_bytes = u64::from(out_w)
+                        .saturating_mul(u64::from(out_h))
+                        .saturating_mul(16);
+                    let peak = in_bytes.saturating_add(out_bytes).saturating_add(scratch);
                     lib_budget.check_alloc_bytes(peak)?;
                     let view = libimg::ImageViewF32::new(w, h, &rgba)?;
-                    let (_, _, next) = if let Some(ref exec) = rayon_exec {
+                    let (next_w, next_h, next) = if let Some(ref exec) = rayon_exec {
                         backend.execute_spatial_op_f32_with(&view, &op, exec)?
                     } else {
                         backend.execute_spatial_op_f32_with(&view, &op, &seq_exec)?
                     };
+                    w = next_w;
+                    h = next_h;
                     rgba = next;
                 }
                 _ => {}
             }
         }
 
-        let out_img = ctx.image_from_rgba_f32(decoded.spec.clone(), decoded.capabilities, &rgba)?;
+        let out_spec = if w == decoded.spec.width && h == decoded.spec.height {
+            decoded.spec.clone()
+        } else {
+            let mut s = libimg::ImageSpec::new(w, h, decoded.spec.format)?;
+            s.color = decoded.spec.color.clone();
+            s
+        };
+        let out_img = ctx.image_from_rgba_f32(out_spec, decoded.capabilities, &rgba)?;
 
         let (fusion_speedup, dram_amplification) =
             if produce_oracle_output && let Some((chain, compiled)) = compiled_for_fusion {
@@ -268,15 +328,19 @@ pub(super) fn execute_libimg_with_simd(
                 (None, None)
             };
 
-        return finalize_decoded_libimg_outcome(
+        let mut outcome = finalize_decoded_libimg_outcome(
             out_img,
             src_pixels,
             src_bytes,
-            matches!(asset.format_family.as_str(), "exr" | "hdr"),
+            prefer_f32_oracle,
             produce_oracle_output,
             fusion_speedup,
             dram_amplification,
-        );
+        )?;
+        if strip_opaque_exr_alpha {
+            drop_oracle_alpha_f32(&mut outcome.output_image)?;
+        }
+        return Ok(outcome);
     }
 
     if has_legacy_geom_ops {
@@ -328,15 +392,48 @@ pub(super) fn execute_libimg_with_simd(
         });
     }
 
-    finalize_decoded_libimg_outcome(
+    let mut outcome = finalize_decoded_libimg_outcome(
         decoded,
         src_pixels,
         src_bytes,
-        matches!(asset.format_family.as_str(), "exr" | "hdr"),
+        prefer_f32_oracle,
         produce_oracle_output,
         None,
         None,
-    )
+    )?;
+    if strip_opaque_exr_alpha {
+        drop_oracle_alpha_f32(&mut outcome.output_image)?;
+    }
+    Ok(outcome)
+}
+
+/// Drops the synthetic opaque alpha channel that `libimg::decode_exr` appends to 3-channel RGB
+/// EXR images, keeping out-of-loop oracle comparisons aligned with 3-channel `image-rs` and PFM.
+fn drop_oracle_alpha_f32(slot: &mut Option<OracleImage>) -> Result<()> {
+    let Some(img) = slot.as_ref() else {
+        return Ok(());
+    };
+    if img.channels != 4 || img.bits_per_sample != 32 {
+        return Ok(());
+    }
+    let mut rgb = Vec::with_capacity((img.width as usize) * (img.height as usize) * 3);
+    for px in img.raw_bytes.chunks_exact(16) {
+        rgb.push(f32::from_le_bytes([px[0], px[1], px[2], px[3]]));
+        rgb.push(f32::from_le_bytes([px[4], px[5], px[6], px[7]]));
+        rgb.push(f32::from_le_bytes([px[8], px[9], px[10], px[11]]));
+    }
+    *slot = Some(OracleImage::from_f32(img.width, img.height, 3, &rgb)?);
+    Ok(())
+}
+
+fn decode_u16_ne_samples(bytes: &[u8]) -> Result<Vec<u16>> {
+    if !bytes.len().is_multiple_of(2) {
+        anyhow::bail!("U16 DecodedImage byte length {} is not even", bytes.len());
+    }
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .collect())
 }
 
 pub(super) fn decoded_image_to_dynamic(decoded: &libimg::DecodedImage) -> Result<DynamicImage> {
@@ -360,6 +457,24 @@ pub(super) fn decoded_image_to_dynamic(decoded: &libimg::DecodedImage) -> Result
         (libimg::SampleType::U8, libimg::ChannelLayout::Rgba) => Ok(DynamicImage::ImageRgba8(
             image::RgbaImage::from_raw(w, h, decoded.data.clone())
                 .context("invalid Rgba8 DecodedImage")?,
+        )),
+        (libimg::SampleType::U16, libimg::ChannelLayout::Gray) => Ok(DynamicImage::ImageLuma16(
+            image::ImageBuffer::from_raw(w, h, decode_u16_ne_samples(&decoded.data)?)
+                .context("invalid Gray16 DecodedImage")?,
+        )),
+        (libimg::SampleType::U16, libimg::ChannelLayout::GrayAlpha) => {
+            Ok(DynamicImage::ImageLumaA16(
+                image::ImageBuffer::from_raw(w, h, decode_u16_ne_samples(&decoded.data)?)
+                    .context("invalid GrayAlpha16 DecodedImage")?,
+            ))
+        }
+        (libimg::SampleType::U16, libimg::ChannelLayout::Rgb) => Ok(DynamicImage::ImageRgb16(
+            image::ImageBuffer::from_raw(w, h, decode_u16_ne_samples(&decoded.data)?)
+                .context("invalid Rgb16 DecodedImage")?,
+        )),
+        (libimg::SampleType::U16, libimg::ChannelLayout::Rgba) => Ok(DynamicImage::ImageRgba16(
+            image::ImageBuffer::from_raw(w, h, decode_u16_ne_samples(&decoded.data)?)
+                .context("invalid Rgba16 DecodedImage")?,
         )),
         _ => {
             let rgba = decoded.to_rgba_f32()?;
@@ -424,6 +539,35 @@ pub(super) fn finalize_decoded_libimg_outcome(
                 }
                 (libimg::SampleType::U8, libimg::ChannelLayout::Rgba) => {
                     Some(OracleImage::from_u8(w, h, 4, decoded.data.clone())?)
+                }
+                (libimg::SampleType::U16, libimg::ChannelLayout::Rgb) => {
+                    let samples = decode_u16_ne_samples(&decoded.data)?;
+                    Some(OracleImage::from_u16(w, h, 3, &samples)?)
+                }
+                (libimg::SampleType::U16, libimg::ChannelLayout::Rgba) => {
+                    let samples = decode_u16_ne_samples(&decoded.data)?;
+                    Some(OracleImage::from_u16(w, h, 4, &samples)?)
+                }
+                (
+                    libimg::SampleType::U16,
+                    libimg::ChannelLayout::Gray | libimg::ChannelLayout::GrayAlpha,
+                ) => {
+                    let dyn_img = decoded_image_to_dynamic(&decoded)?;
+                    if dyn_img.color().has_alpha() {
+                        Some(OracleImage::from_u16(
+                            w,
+                            h,
+                            4,
+                            &dyn_img.to_rgba16().into_raw(),
+                        )?)
+                    } else {
+                        Some(OracleImage::from_u16(
+                            w,
+                            h,
+                            3,
+                            &dyn_img.to_rgb16().into_raw(),
+                        )?)
+                    }
                 }
                 _ => {
                     let dyn_img = decoded_image_to_dynamic(&decoded)?;

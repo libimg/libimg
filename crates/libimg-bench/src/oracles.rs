@@ -48,6 +48,37 @@ impl OracleImage {
         })
     }
 
+    pub fn from_u16(width: u32, height: u32, channels: u32, samples: &[u16]) -> Result<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(channels as usize))
+            .ok_or_else(|| anyhow::anyhow!("image dimensions overflow"))?;
+        if samples.len() != expected {
+            bail!(
+                "u16 buffer length {} != {}x{}x{} ({})",
+                samples.len(),
+                width,
+                height,
+                channels,
+                expected
+            );
+        }
+        let mut raw_bytes = Vec::with_capacity(samples.len() * 2);
+        let mut samples_f64 = Vec::with_capacity(samples.len());
+        for &v in samples {
+            raw_bytes.extend_from_slice(&v.to_le_bytes());
+            samples_f64.push(f64::from(v) / 65535.0);
+        }
+        Ok(Self {
+            width,
+            height,
+            channels,
+            raw_bytes,
+            samples_f64,
+            bits_per_sample: 16,
+        })
+    }
+
     pub fn from_f32(width: u32, height: u32, channels: u32, samples: &[f32]) -> Result<Self> {
         let expected = (width as usize)
             .checked_mul(height as usize)

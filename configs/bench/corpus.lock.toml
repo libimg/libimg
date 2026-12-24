@@ -787,3 +787,348 @@ bomb_class = "b10_truncated_or_opcode_overflow"
 [assets.source]
 kind = "generate"
 generator = { type = "adversarial_bomb", bomb_class = "b10_truncated_or_opcode_overflow" }
+
+# Real public CC0 / permissive photographic & reference assets (M5, slice = "full" only).
+# `ci_fast` and `adversarial` remain 100% offline/synthetic and hermetic.
+
+[[assets]]
+asset_id = "real_s0_wesaturate_photo_png"
+slice = "full"
+rel_path = "real/wesaturate_keong_macan_500x500.png"
+sha256 = "eb9189de8004dd0e56c5ccd8312567ae325bcef42861e2bfc86b064f4c4861b6"
+byte_len = 368318
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "png"
+format_variant = "rgb_8bit"
+bitstream_tier = "B"
+width = 500
+height = 500
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/libjxl/testdata/73695d303670c90e4d506ea89d9901b081385089/external/wesaturate/500px/cvo9xd_keong_macan_srgb8.png"
+
+[[assets]]
+asset_id = "real_s0_wesaturate_alpha_png"
+slice = "full"
+rel_path = "real/wesaturate_riaphotographs_alpha_500x500.png"
+sha256 = "71139b97f4d1f76a8fa911cd191daa9434c43f9817f18fb2216d2a0b6a598df7"
+byte_len = 374287
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "png"
+format_variant = "rgba_8bit"
+bitstream_tier = "B"
+width = 500
+height = 500
+channels = 4
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "straight"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/libjxl/testdata/73695d303670c90e4d506ea89d9901b081385089/external/wesaturate/500px/tmshre_riaphotographs_alpha.png"
+
+[[assets]]
+asset_id = "real_s1_flower_png"
+slice = "full"
+rel_path = "real/libjxl_flower_2268x1512.png"
+sha256 = "77ea5436547c82c9be2f72308f13b64de3dc889d8c9f3708be3638e6e17cff41"
+byte_len = 4330524
+license = "CC-BY-4.0"
+size_class = "S1"
+format_family = "png"
+format_variant = "rgb_8bit"
+bitstream_tier = "B"
+width = 2268
+height = 1512
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/libjxl/testdata/73695d303670c90e4d506ea89d9901b081385089/jxl/flower/flower.png"
+
+[[assets]]
+asset_id = "real_s0_dji_16bit_png"
+slice = "full"
+rel_path = "real/rawpixls_dji_fc6310_16bit_64x64.png"
+sha256 = "689dcd2bac65263cfa61e501d19caec856e47c92baf12d88809cf14080c28052"
+byte_len = 21284
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "png"
+format_variant = "rgb_16bit"
+bitstream_tier = "B"
+width = 64
+height = 64
+channels = 3
+sample_type = "u16"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/libjxl/testdata/73695d303670c90e4d506ea89d9901b081385089/external/raw.pixls/DJI-FC6310-16bit_709_v4_krita.png"
+
+[[assets]]
+asset_id = "real_s1_red_brick_16bit_png"
+slice = "full"
+rel_path = "real/polyhaven_red_brick_diff_1k_16bit.png"
+sha256 = "6cbeb81b1121713662835b863c0f71859d3b8cd51161d3ddb017631d0bf52d43"
+byte_len = 5485318
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "png"
+format_variant = "rgb_16bit"
+bitstream_tier = "B"
+width = 1024
+height = 1024
+channels = 3
+sample_type = "u16"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/red_brick/red_brick_diff_1k.png"
+
+[[assets]]
+asset_id = "real_s1_red_brick_jpg"
+slice = "full"
+rel_path = "real/polyhaven_red_brick_diff_1k.jpg"
+sha256 = "6dea3a2b5a3185ff48d299d182c405a9f787129d79677792db6de4afd81c47f6"
+byte_len = 766044
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "jpeg"
+format_variant = "baseline_420"
+bitstream_tier = "B"
+width = 1024
+height = 1024
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/red_brick/red_brick_diff_1k.jpg"
+
+[[assets]]
+asset_id = "real_s1_flower_q85_420_jpg"
+slice = "full"
+rel_path = "real/libjxl_flower_q85_420_2268x1512.jpg"
+sha256 = "6ad9a79e9f26d2723ef954a0dca774429606655ab7184f8ab400016f228ca2ce"
+byte_len = 546797
+license = "CC-BY-4.0"
+size_class = "S1"
+format_family = "jpeg"
+format_variant = "baseline_420"
+bitstream_tier = "B"
+width = 2268
+height = 1512
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/libjxl/testdata/73695d303670c90e4d506ea89d9901b081385089/jxl/flower/flower.png.im_q85_420.jpg"
+
+[[assets]]
+asset_id = "real_s1_goldengate_exr"
+slice = "full"
+rel_path = "real/openexr_goldengate_1262x860.exr"
+sha256 = "8790ad440e8708a05044d646082e876327ceba759052dffa7adf8eb7c170bca0"
+byte_len = 3693609
+license = "BSD-3-Clause"
+size_class = "S1"
+format_family = "exr"
+format_variant = "tiled_piz_rgb_f16"
+bitstream_tier = "A"
+width = 1262
+height = 860
+channels = 3
+sample_type = "f16"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/AcademySoftwareFoundation/openexr-images/e38ffb0790f62f05a6f083a6fa4cac150b3b7452/Tiles/GoldenGate.exr"
+
+[[assets]]
+asset_id = "real_s1_red_brick_exr"
+slice = "full"
+rel_path = "real/polyhaven_red_brick_diff_1k.exr"
+sha256 = "6c26342e9d6a846fdc936d0406258d8068bb6f26bf1a9ea0cdcc2e0cea6f06aa"
+byte_len = 1591913
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "exr"
+format_variant = "scanline_dwaa_rgb_f16"
+bitstream_tier = "B"
+width = 1024
+height = 1024
+channels = 3
+sample_type = "f16"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/exr/1k/red_brick/red_brick_diff_1k.exr"
+
+[[assets]]
+asset_id = "real_s1_bicycles_jxl"
+slice = "full"
+rel_path = "real/jxl_conformance_bicycles_1024x631.jxl"
+sha256 = "8ef03ccccb45bdb5f3d37c9a4c392f745e3e4ad7f4ffc2cbc1e1ba68487a75a6"
+byte_len = 73501
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "jxl"
+format_variant = "modular_xyb_rgb_8bit"
+bitstream_tier = "B"
+width = 1024
+height = 631
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/libjxl/conformance/b1d0f990b03e57bf6d137c365cd5dc8b470b9191/testcases/bicycles/input.jxl"
+
+[[assets]]
+asset_id = "real_s1_patches_jxl"
+slice = "full"
+rel_path = "real/jxl_conformance_patches_1600x1096.jxl"
+sha256 = "3d8d3847ba40844b1d829366065261f34cc4b4acc3d9006342c64127c1052a3e"
+byte_len = 66562
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "jxl"
+format_variant = "vardct_patches_rgb_8bit"
+bitstream_tier = "B"
+width = 1600
+height = 1096
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/libjxl/conformance/b1d0f990b03e57bf6d137c365cd5dc8b470b9191/testcases/patches/input.jxl"
+
+[[assets]]
+asset_id = "real_s1_libwebp_lossless_webp"
+slice = "full"
+rel_path = "real/libwebp_test_webp_js_2048x396.webp"
+sha256 = "c8a4935dce6a58bab5fc20a400bffc70c6270a23f7ab772c0e90225e1927294e"
+byte_len = 1321542
+license = "BSD-3-Clause"
+size_class = "S1"
+format_family = "webp"
+format_variant = "vp8l_rgb_8bit"
+bitstream_tier = "A"
+width = 2048
+height = 396
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/webmproject/libwebp/7dbad401961690e1803006f638add386ac38e6c4/webp_js/test_webp_js.webp"
+
+[[assets]]
+asset_id = "real_s0_libwebp_lossy_webp"
+slice = "full"
+rel_path = "real/libwebp_test_128x128.webp"
+sha256 = "1bf9449d529b491c6eb22ec84d42217e43cf9af0ffe391fa7a30b29b037f098a"
+byte_len = 4880
+license = "BSD-3-Clause"
+size_class = "S0"
+format_family = "webp"
+format_variant = "vp8_rgb_8bit"
+bitstream_tier = "A"
+width = 128
+height = 128
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/webmproject/libwebp/7dbad401961690e1803006f638add386ac38e6c4/examples/test.webp"
+
+[[assets]]
+asset_id = "real_s0_paris_avif"
+slice = "full"
+rel_path = "real/libavif_paris_icc_exif_xmp_403x302.avif"
+sha256 = "961bc38b61e60b7651fa20efa24269ae2f35e4958822a81c908c9bbf9b3f66e1"
+byte_len = 21132
+license = "BSD-2-Clause"
+size_class = "S0"
+format_family = "avif"
+format_variant = "av1_yuv444_8bit"
+bitstream_tier = "C-"
+width = 403
+height = 302
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.githubusercontent.com/AOMediaCodec/libavif/5fe987bb5a79625e084b92675b7f4193a3ad815e/tests/data/paris_icc_exif_xmp.avif"
+
+[[assets]]
+asset_id = "real_s1_sigma_fp_dng"
+slice = "full"
+rel_path = "real/rawpixls_sigma_fp_12bit_1936x1090.dng"
+sha256 = "99bcffd118630af5cf5712eeac6832045420311fe258094e3489b94c8d51236a"
+byte_len = 3244544
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "dng"
+format_variant = "dng_12bit_uncompressed"
+bitstream_tier = "B"
+width = 1936
+height = 1090
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Sigma/fp/A002_651_20240229_000001_2k_12bit.DNG"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/7278/nice/Sigma%20-%20fp%20-%2012bit%20(16:9).DNG",
+]
+
+[[assets]]
+asset_id = "real_s1_canon_5d3_dng"
+slice = "full"
+rel_path = "real/rawpixls_canon_5d3_14bit_1920x818.dng"
+sha256 = "1d77dcc6cdb839b10c1948f0b4471984ab48cf15e973fb77520584cee72b603e"
+byte_len = 1538165
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "dng"
+format_variant = "dng_14bit_ljpeg"
+bitstream_tier = "B"
+width = 1920
+height = 818
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Canon/EOS%205D%20Mark%20III/compress.dng"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/2204/nice/Canon%20-%20EOS%205D%20Mark%20III%20-%2014bit%2014bit%20(2.3471882640587).dng",
+]

@@ -1,0 +1,61 @@
+# Comparative decode suite over real public CC0 / permissive assets (`slice = "full"`).
+# `comparison_mode = "task_equivalent"` because `libimg-safe`, `image-rs-0.25`, and
+# `libimg-bench-ref` run in-process over a preloaded slice, whereas `magick-system` and
+# `ffmpeg-system` run out-of-process (including CLI process startup, warm-cache file read,
+# and PPM/PAM/PFM temp-file materialization).
+#
+# Note: `real_s1_bicycles_jxl` and `real_s1_patches_jxl` are locked and verified in
+# `corpus.lock.toml` (`slice = "full"`), but omitted from this oracle-gated decode matrix
+# because `libimg` JXL is currently probe-only, `image-rs` 0.25 has no JXL decoder, and
+# `ImageMagick` 7.1.2-34 on the reference host lacks a JXL delegate (no independent
+# in-workspace reference oracle for `ffmpeg`'s `libjxl` output).
+# `image-rs-0.25` is skipped automatically by the runner on AVIF and Bayer CFA DNG assets.
+schema_version = "libimg.bench.suite.v1"
+suite_id = "full_real_cc0_decode_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "full"
+assets = [
+  "real_s0_wesaturate_photo_png",
+  "real_s0_wesaturate_alpha_png",
+  "real_s1_flower_png",
+  "real_s0_dji_16bit_png",
+  "real_s1_red_brick_16bit_png",
+  "real_s1_red_brick_jpg",
+  "real_s1_flower_q85_420_jpg",
+  "real_s1_goldengate_exr",
+  "real_s1_red_brick_exr",
+  "real_s1_libwebp_lossless_webp",
+  "real_s0_libwebp_lossy_webp",
+  "real_s0_paris_avif",
+  "real_s1_sigma_fp_dng",
+  "real_s1_canon_5d3_dng",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t1.full_real_cc0_decode"
+tier = "micro_kernel"
+comparison_mode = "task_equivalent"
+math_contract = { working_precision = "u8", transfer_space = "srgb", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "oracle"], warmup_iters = 2, timed_runs = 15, min_sample_ms = 50, interleave_with_baseline = true }
+# Normalized Class2 tolerances (~10/255 LSB max_abs_err, 0.01 RMSE) accommodate cross-decoder
+# 4:2:0 JPEG/WebP IDCT & chroma-upsampling and lossy DWAA EXR rounding while strictly rejecting
+# non-HDRI EXR super-white clamping (e.g. Q16 ImageMagick on GoldenGate) and DNG ISP divergence.
+oracle = { class = "Class2", reference_id = "libimg-bench-ref", metrics = ["max_abs_err", "rmse"], thresholds = { max_abs_err = 0.04, max_rmse = 0.01 } }
+safety_budget = { max_live_bytes = 536870912, max_total_bytes = 1073741824, max_wall_ms = 15000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe", "image-rs-0.25", "libimg-bench-ref", "magick-system", "ffmpeg-system"]
+inner_threads_n = [1]
+backends = ["cpu"]
+require_matching_fairness_tier = false

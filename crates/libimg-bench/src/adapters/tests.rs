@@ -1,9 +1,10 @@
 use super::image_rs_exec::{execute_image_rs, execute_zune_jpeg};
+use super::libimg_exec::execute_libimg_with_simd;
 use super::multirep::{
     compute_breakeven_k_star, execute_libimg_multi_rep, execute_reference_multi_rep, safe_ratio,
 };
 use super::multirep_tiles::select_dirty_indices;
-use super::subprocess::decode_ppm_oracle;
+use super::subprocess::{build_subprocess_args_for_asset, build_subprocess_env, decode_ppm_oracle};
 use super::*;
 use libimg_bench_schema::{
     AssetSpec, BenchTier, BitstreamTier, BuildProvenance, ColorMetadata, ComparisonMode,
@@ -869,4 +870,344 @@ fn multi_rep_r0_through_r5_are_class1_exact_and_honor_regime_invariants() {
         );
         assert!(res.is_err(), "expected dirty_frac={bad} to fail");
     }
+}
+
+fn make_test_asset(
+    format_family: &str,
+    sample_type: &str,
+    width: u32,
+    height: u32,
+    channels: u32,
+) -> AssetSpec {
+    AssetSpec {
+        asset_id: format!("test_{format_family}_{width}x{height}"),
+        sha256: "0".repeat(64),
+        byte_len: 1,
+        format_family: format_family.to_string(),
+        format_variant: "test".to_string(),
+        bitstream_tier: BitstreamTier::B,
+        tile_grid: None,
+        width,
+        height,
+        frames: 1,
+        channels,
+        sample_type: sample_type.to_string(),
+        layout: "interleaved".to_string(),
+        alpha_mode: if channels == 4 { "straight" } else { "none" }.to_string(),
+        color: ColorMetadata {
+            primaries: "srgb".to_string(),
+            transfer: "srgb".to_string(),
+            cicp: Some([1, 13, 0, 1]),
+            icc_sha256: None,
+            has_gain_map: false,
+        },
+        cfa_pattern: None,
+        theoretical_min_bytes_for_op: 1,
+        derived_from: None,
+    }
+}
+
+#[test]
+fn decode_subprocess_oracle_supports_u16_ppm_pam_and_pfm_le_be() {
+    // 16-bit big-endian P6 PPM -> canonical little-endian OracleImage (bits_per_sample = 16).
+    let mut ppm16 = b"P6\n1 1\n65535\n".to_vec();
+    for v in [0u16, 0x1234, 65535] {
+        ppm16.extend_from_slice(&v.to_be_bytes());
+    }
+    let img_ppm = decode_ppm_oracle(&ppm16).unwrap();
+    assert_eq!(img_ppm.bits_per_sample, 16);
+    assert_eq!((img_ppm.width, img_ppm.height, img_ppm.channels), (1, 1, 3));
+    assert_eq!(img_ppm.raw_bytes, vec![0x00, 0x00, 0x34, 0x12, 0xff, 0xff]);
+    assert_eq!(img_ppm.samples_f64[0], 0.0);
+    assert!((img_ppm.samples_f64[1] - f64::from(0x1234u16) / 65535.0).abs() < 1e-12);
+    assert_eq!(img_ppm.samples_f64[2], 1.0);
+
+    // 16-bit big-endian P7 PAM RGBA.
+    let mut pam16 =
+        b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
+    for v in [1u16, 256, 32768, 65535] {
+        pam16.extend_from_slice(&v.to_be_bytes());
+    }
+    let img_pam = decode_ppm_oracle(&pam16).unwrap();
+    assert_eq!(img_pam.bits_per_sample, 16);
+    assert_eq!((img_pam.width, img_pam.height, img_pam.channels), (1, 1, 4));
+    assert_eq!(img_pam.raw_bytes, vec![1, 0, 0, 1, 0, 128, 255, 255]);
+    // Odd byte length rejected.
+    let mut bad_pam = pam16.clone();
+    bad_pam.pop();
+    assert!(decode_ppm_oracle(&bad_pam).is_err());
+
+    // PFM little-endian (scale = -1.0), 1x2 RGB, stored bottom-to-top with super-white HDR.
+    let mut pfm_le = b"PF\n1 2\n-1.0\n".to_vec();
+    for v in [4.0f32, 5.0, 6.0, 685.5, 0.25, -0.5] {
+        pfm_le.extend_from_slice(&v.to_le_bytes());
+    }
+    let img_le = decode_ppm_oracle(&pfm_le).unwrap();
+    assert_eq!(img_le.bits_per_sample, 32);
+    assert_eq!((img_le.width, img_le.height, img_le.channels), (1, 2, 3));
+    assert_eq!(img_le.samples_f64, vec![685.5, 0.25, -0.5, 4.0, 5.0, 6.0]);
+
+    // PFM big-endian (scale = 2.0), 1x2 grayscale (`Pf`) with CRLF header.
+    let mut pfm_be = b"Pf\r\n1 2\r\n2.0\r\n".to_vec();
+    for v in [1.5f32, 3.0] {
+        pfm_be.extend_from_slice(&v.to_be_bytes());
+    }
+    let img_be = decode_ppm_oracle(&pfm_be).unwrap();
+    assert_eq!((img_be.width, img_be.height, img_be.channels), (1, 2, 1));
+    assert_eq!(img_be.samples_f64, vec![6.0, 3.0]);
+
+    // Malformed PFM headers / payloads rejected.
+    assert!(decode_ppm_oracle(b"PF\n1 1\n0.0\n\0\0\0\0\0\0\0\0\0\0\0\0").is_err());
+    assert!(decode_ppm_oracle(b"PF\n1 1\nNaN\n\0\0\0\0\0\0\0\0\0\0\0\0").is_err());
+    assert!(decode_ppm_oracle(b"PF\n0 1\n-1.0\n").is_err());
+    assert!(decode_ppm_oracle(b"PF\n1 1\n-1.0\n\0\0\0\0").is_err());
+}
+
+#[test]
+fn subprocess_args_cover_exr_dng_pipeline_and_reject_unsupported_ops() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let out_p = tmp.path();
+
+    // EXR 3-ch uses float PFM + zscale on ffmpeg, pfm: on magick.
+    let exr = make_test_asset("exr", "f16", 1262, 860, 3);
+    let (ff_exr, w, h) =
+        build_subprocess_args_for_asset(&[], "ffmpeg", tmp.path(), out_p, &exr, &[], 1).unwrap();
+    assert_eq!((w, h), (1262, 860));
+    assert!(ff_exr.contains(&"zscale,format=gbrpf32le".to_string()));
+    assert!(ff_exr.contains(&"pfm".to_string()));
+    let (im_exr, _, _) =
+        build_subprocess_args_for_asset(&[], "magick", tmp.path(), out_p, &exr, &[], 1).unwrap();
+    assert!(im_exr.last().unwrap().starts_with("pfm:"));
+
+    // DNG uses 4-ch PAM on both ffmpeg and magick.
+    let dng = make_test_asset("dng", "u16", 1936, 1090, 1);
+    let (ff_dng, _, _) =
+        build_subprocess_args_for_asset(&[], "ffmpeg", tmp.path(), out_p, &dng, &[], 1).unwrap();
+    assert!(ff_dng.contains(&"rgba64be".to_string()));
+    assert!(ff_dng.contains(&"pam".to_string()));
+    let (im_dng, _, _) =
+        build_subprocess_args_for_asset(&[], "magick", tmp.path(), out_p, &dng, &[], 1).unwrap();
+    assert!(im_dng.contains(&"dng:use-camera-wb=true".to_string()));
+    assert!(im_dng.last().unwrap().starts_with("pam:"));
+
+    // Pipeline crop (clamped) -> blur -> resize on 16-bit PNG.
+    let png16 = make_test_asset("png", "u16", 1024, 1024, 3);
+    let ops = vec![
+        DagNodeSpec {
+            id: "n0".to_string(),
+            op: "decode".to_string(),
+            params: BTreeMap::new(),
+        },
+        DagNodeSpec {
+            id: "n1".to_string(),
+            op: "crop".to_string(),
+            params: BTreeMap::from([
+                ("x".to_string(), serde_json::json!(16)),
+                ("y".to_string(), serde_json::json!(16)),
+                ("w".to_string(), serde_json::json!(1920)),
+                ("h".to_string(), serde_json::json!(1280)),
+            ]),
+        },
+        DagNodeSpec {
+            id: "n2".to_string(),
+            op: "blur".to_string(),
+            params: BTreeMap::from([("sigma".to_string(), serde_json::json!(1.5))]),
+        },
+        DagNodeSpec {
+            id: "n3".to_string(),
+            op: "resize".to_string(),
+            params: BTreeMap::from([
+                ("scale_x".to_string(), serde_json::json!(0.5)),
+                ("scale_y".to_string(), serde_json::json!(0.5)),
+                ("kernel".to_string(), serde_json::json!("bilinear")),
+            ]),
+        },
+        DagNodeSpec {
+            id: "n4".to_string(),
+            op: "sink_memory".to_string(),
+            params: BTreeMap::new(),
+        },
+    ];
+    let (ff_pipe, fw, fh) =
+        build_subprocess_args_for_asset(&[], "ffmpeg", tmp.path(), out_p, &png16, &ops, 2).unwrap();
+    assert_eq!((fw, fh), (504, 504));
+    assert!(ff_pipe.contains(&"-filter_threads".to_string()));
+    assert!(ff_pipe.contains(
+        &"crop=1008:1008:16:16,format=gbrp16le,gblur=sigma=1.5:steps=3,scale=504:504:flags=bilinear+accurate_rnd+full_chroma_int".to_string()
+    ));
+
+    let (im_pipe, mw, mh) =
+        build_subprocess_args_for_asset(&[], "magick", tmp.path(), out_p, &png16, &ops, 2).unwrap();
+    assert_eq!((mw, mh), (504, 504));
+    assert!(im_pipe.contains(&"1008x1008+16+16".to_string()));
+    assert!(im_pipe.contains(&"0x1.5".to_string()));
+    assert!(im_pipe.contains(&"Triangle".to_string()));
+    assert!(im_pipe.contains(&"504x504!".to_string()));
+
+    // Unsupported op & non-positive sigma must fail instead of silently skipping.
+    let bad_op = vec![DagNodeSpec {
+        id: "n0".to_string(),
+        op: "opchain".to_string(),
+        params: BTreeMap::new(),
+    }];
+    for lib in ["ffmpeg", "magick", "vips"] {
+        assert!(
+            build_subprocess_args_for_asset(&[], lib, tmp.path(), out_p, &png16, &bad_op, 1)
+                .is_err()
+        );
+    }
+    let bad_blur = vec![DagNodeSpec {
+        id: "n0".to_string(),
+        op: "blur".to_string(),
+        params: BTreeMap::from([("sigma".to_string(), serde_json::json!(0.0))]),
+    }];
+    assert!(
+        build_subprocess_args_for_asset(&[], "ffmpeg", tmp.path(), out_p, &png16, &bad_blur, 1)
+            .is_err()
+    );
+
+    // Magick env pins thread limits and disables OpenCL unless overridden.
+    let env = build_subprocess_env(&BTreeMap::new(), "magick", 3);
+    assert!(env.contains(&("MAGICK_THREAD_LIMIT".to_string(), "3".to_string())));
+    assert!(env.contains(&("OMP_NUM_THREADS".to_string(), "3".to_string())));
+    assert!(env.contains(&("MAGICK_OCL_DEVICE".to_string(), "OFF".to_string())));
+}
+
+#[test]
+fn libimg_and_image_rs_preserve_u16_png_and_native_crop_blur_resize() {
+    let mut rgb16 = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::new(16, 16);
+    for (x, y, px) in rgb16.enumerate_pixels_mut() {
+        *px = image::Rgb([
+            (x * 4000 + 17) as u16,
+            (y * 3500 + 257) as u16,
+            ((x + y) * 2000 + 3) as u16,
+        ]);
+    }
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgb16(rgb16)
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+
+    let asset = make_test_asset("png", "u16", 16, 16, 3);
+    let input = InputSpec {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        input_id: "u16_test".to_string(),
+        corpus_slice: libimg_bench_schema::CorpusSlice::Full,
+        size_class: libimg_bench_schema::SizeClass::S0,
+        assets: vec![asset.clone()],
+        transport: libimg_bench_schema::TransportSpec {
+            profile: TransportProfile::TMem,
+            api: "slice".to_string(),
+            chunk_bytes: None,
+            rtt_ms: 0.0,
+            bandwidth_mbps: None,
+            coalesce_max_gap_bytes: 0,
+            cold_evict: false,
+            verify_mincore_zero: false,
+            cgroup_memory_max_bytes: None,
+        },
+        mask: None,
+        bomb_class: None,
+    };
+    let budget = ResourceBudget {
+        max_live_bytes: 64 * 1024 * 1024,
+        max_total_bytes: 128 * 1024 * 1024,
+        max_bytes_read: Some(64 * 1024 * 1024),
+        max_wall_ms: 5_000,
+        max_frames: Some(64),
+        max_scans: Some(64),
+    };
+    let make_test = |nodes: Vec<DagNodeSpec>| TestSpec {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        test_id: "u16_test".to_string(),
+        tier: BenchTier::Pipeline,
+        comparison_mode: ComparisonMode::TaskEquivalent,
+        operation: OperationSpec {
+            kind: OperationKind::BuiltinDag,
+            nodes,
+            edges: Vec::new(),
+            compiled_kernel: None,
+        },
+        math_contract: MathContract {
+            working_precision: "f32".to_string(),
+            transfer_space: "srgb".to_string(),
+            alpha_mode: "none".to_string(),
+            filter: None,
+            allow_shrink_on_load: false,
+            allow_fast_dct_or_upsample: false,
+        },
+        oracle: OracleSpec {
+            class: OracleClass::Class1,
+            metrics: vec!["exact_bit_mismatches".to_string()],
+            thresholds: BTreeMap::new(),
+        },
+        budget: budget.clone(),
+        multi_rep: None,
+    };
+
+    let decode_test = make_test(vec![DagNodeSpec {
+        id: "n0".to_string(),
+        op: "decode".to_string(),
+        params: BTreeMap::new(),
+    }]);
+    let dummy = Path::new("/nonexistent.png");
+    let li =
+        execute_libimg_with_simd(dummy, &png_bytes, &input, &decode_test, 1, false, true).unwrap();
+    let ir = execute_image_rs(
+        dummy,
+        &png_bytes,
+        &input,
+        &asset,
+        &decode_test,
+        &budget,
+        true,
+    )
+    .unwrap();
+    let li_img = li.output_image.unwrap();
+    let ir_img = ir.output_image.unwrap();
+    assert_eq!(li_img.bits_per_sample, 16);
+    assert_eq!(li_img.channels, 3);
+    assert_eq!(li_img, ir_img);
+
+    // Native crop (2,2,12,12) -> blur (1.0) -> resize (0.5x -> 6x6) preserves 16-bit RGB.
+    let pipe_test = make_test(vec![
+        DagNodeSpec {
+            id: "n0".to_string(),
+            op: "crop".to_string(),
+            params: BTreeMap::from([
+                ("x".to_string(), serde_json::json!(2)),
+                ("y".to_string(), serde_json::json!(2)),
+                ("w".to_string(), serde_json::json!(12)),
+                ("h".to_string(), serde_json::json!(12)),
+            ]),
+        },
+        DagNodeSpec {
+            id: "n1".to_string(),
+            op: "blur".to_string(),
+            params: BTreeMap::from([("sigma".to_string(), serde_json::json!(1.0))]),
+        },
+        DagNodeSpec {
+            id: "n2".to_string(),
+            op: "resize".to_string(),
+            params: BTreeMap::from([
+                ("scale_x".to_string(), serde_json::json!(0.5)),
+                ("scale_y".to_string(), serde_json::json!(0.5)),
+                ("kernel".to_string(), serde_json::json!("bilinear")),
+            ]),
+        },
+    ]);
+    let li_pipe =
+        execute_libimg_with_simd(dummy, &png_bytes, &input, &pipe_test, 1, false, true).unwrap();
+    assert_eq!(li_pipe.src_pixels, 256);
+    assert_eq!(li_pipe.dst_pixels, 36);
+    let li_pipe_img = li_pipe.output_image.unwrap();
+    assert_eq!(
+        (
+            li_pipe_img.width,
+            li_pipe_img.height,
+            li_pipe_img.channels,
+            li_pipe_img.bits_per_sample
+        ),
+        (6, 6, 3, 16)
+    );
 }
