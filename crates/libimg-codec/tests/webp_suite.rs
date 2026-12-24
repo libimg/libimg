@@ -261,6 +261,8 @@ fn webp_animated_vp8x_anmf_and_adversarial_bombs() {
 
     // (c) Prefix preflight catches oversized ICCP metadata chunk before reading full metadata payload.
     let mut iccp_bomb = make_webp_container(&[(b"VP8X", &[0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0])]);
+    let declared_riff_size = 4u32 + 18 + 8 + 1024 * 1024;
+    iccp_bomb[4..8].copy_from_slice(&declared_riff_size.to_le_bytes());
     iccp_bomb.extend_from_slice(b"ICCP");
     iccp_bomb.extend_from_slice(&(1024u32 * 1024).to_le_bytes());
     iccp_bomb.extend_from_slice(&[0u8; 16]); // truncated prefix

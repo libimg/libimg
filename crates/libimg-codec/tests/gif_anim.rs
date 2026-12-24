@@ -131,7 +131,9 @@ fn gif_multiframe_subframe_disposal_and_differential() {
     // Roundtrip encode_gif_frames + decode_gif_frames (including GifDisposal::Previous).
     let f0 = solid_rgba(8, 8, [255, 0, 0, 255]);
     let f1 = solid_rgba(8, 8, [0, 255, 0, 255]);
-    let f2 = solid_rgba(8, 8, [0, 0, 255, 255]);
+    let mut f2 = solid_rgba(8, 8, [0, 0, 255, 255]);
+    // Transparent pixel 0 in f2 must reveal f0's red (restored by f1's Previous disposal), not f1's green.
+    f2[..4].copy_from_slice(&[0, 0, 0, 0]);
     let anim = encode_gif_frames(
         8,
         8,
@@ -160,7 +162,8 @@ fn gif_multiframe_subframe_disposal_and_differential() {
     assert_eq!(dec_anim[0].image.data, f0);
     assert_eq!(dec_anim[1].image.data, f1);
     assert_eq!(dec_anim[1].disposal, GifDisposal::Previous);
-    assert_eq!(dec_anim[2].image.data, f2);
+    assert_eq!(&dec_anim[2].image.data[..4], &[255, 0, 0, 255]);
+    assert_eq!(&dec_anim[2].image.data[4..8], &[0, 0, 255, 255]);
     assert_eq!(dec_anim[2].disposal, GifDisposal::Background);
 }
 

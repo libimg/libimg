@@ -2883,7 +2883,7 @@ fn preflight_webp(
                         }
                         // Inspect nested frame bitstream ([ALPH +] VP8 / VP8L) before decoder runs.
                         let mut anmf_pos = 16usize;
-                        if payload_slice.len() >= anmf_pos + 8 {
+                        if payload_slice.len().saturating_sub(anmf_pos) >= 8 {
                             let sub_tag: [u8; 4] = payload_slice[anmf_pos..anmf_pos + 4]
                                 .try_into()
                                 .unwrap_or([0; 4]);
@@ -2910,7 +2910,7 @@ fn preflight_webp(
                                 }
                             } else if &sub_tag == b"ALPH" {
                                 anmf_pos = anmf_pos.saturating_add(sub_padded);
-                                if payload_slice.len() >= anmf_pos + 8 {
+                                if payload_slice.len().saturating_sub(anmf_pos) >= 8 {
                                     let img_tag: [u8; 4] = payload_slice[anmf_pos..anmf_pos + 4]
                                         .try_into()
                                         .unwrap_or([0; 4]);
