@@ -1,3 +1,5 @@
+#![cfg(feature = "png")]
+
 use image::{DynamicImage, ImageFormat};
 use libimg_codec::{
     ContainerKind, DecodedImage, check_container_preflight, decode_png, encode_png, sniff_container,

@@ -1,3 +1,5 @@
+#![cfg(feature = "raw")]
+
 use libimg_codec::{
     ContainerKind, RawPackFormat, RawUnpackParams, check_container_preflight, pack_raw_bayer,
     sniff_container, unpack_raw_bayer,

@@ -1,11 +1,24 @@
+#![cfg(all(
+    feature = "png",
+    feature = "jpeg",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "raw",
+    feature = "tiff",
+    feature = "webp",
+    feature = "exr",
+    feature = "gif"
+))]
+
 use std::io::Cursor;
 
 use image::codecs::openexr::OpenExrEncoder;
 use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 use libimg_codec::{
     ContainerKind, check_container_prefix_preflight, check_container_preflight,
-    check_source_preflight, decode_jpeg, decode_png, decode_pnm, decode_qoi, encode_png,
-    encode_qoi, sniff_container,
+    check_source_preflight, decode_auto, decode_exr, decode_gif, decode_jpeg, decode_png,
+    decode_pnm, decode_qoi, decode_tiff, decode_webp, encode_exr, encode_gif, encode_png,
+    encode_qoi, encode_tiff, encode_webp, sniff_container,
 };
 use libimg_core::{BudgetKind, ImageSpec, ImgError, PixelFormat, ResourceBudget};
 use libimg_io::{MeteredSource, StreamSource};
@@ -341,6 +354,11 @@ fn adversarial_deterministic_seeded_fuzz_never_panics() {
         .copied()
         .chain([99u8; 8 * 8 * 3])
         .collect::<Vec<_>>();
+    let base_tiff = encode_tiff(&spec, &[123u8; 8 * 8 * 4]).unwrap();
+    let base_webp = encode_webp(&spec, &[123u8; 8 * 8 * 4]).unwrap();
+    let base_gif = encode_gif(&spec, &[123u8; 8 * 8 * 4]).unwrap();
+    let exr_spec = ImageSpec::new(8, 8, PixelFormat::RGBA_F32).unwrap();
+    let base_exr = encode_exr(&exr_spec, &[0u8; 8 * 8 * 16]).unwrap();
 
     let budget = ResourceBudget {
         max_width: 256,
@@ -374,5 +392,64 @@ fn adversarial_deterministic_seeded_fuzz_never_panics() {
 
         let mutated_pnm = flip_bits(&base_pnm, seed ^ 3, 4);
         let _ = decode_pnm(&mutated_pnm, &budget);
+
+        let mutated_tiff = if iter % 4 == 2 {
+            truncate_bytes(&base_tiff, (seed as usize) % base_tiff.len())
+        } else {
+            flip_bits(&base_tiff, seed ^ 4, 6)
+        };
+        let _ = check_container_preflight(&mutated_tiff, &budget);
+        let _ = decode_tiff(&mutated_tiff, &budget);
+
+        let mutated_webp = if iter % 4 == 3 {
+            truncate_bytes(&base_webp, (seed as usize) % base_webp.len())
+        } else {
+            flip_bits(&base_webp, seed ^ 5, 6)
+        };
+        let _ = check_container_preflight(&mutated_webp, &budget);
+        let _ = decode_webp(&mutated_webp, &budget);
+
+        let mutated_gif = if iter % 5 == 0 {
+            truncate_bytes(&base_gif, (seed as usize) % base_gif.len())
+        } else {
+            flip_bits(&base_gif, seed ^ 6, 6)
+        };
+        let _ = check_container_preflight(&mutated_gif, &budget);
+        let _ = decode_gif(&mutated_gif, &budget);
+
+        let mutated_exr = if iter % 5 == 1 {
+            truncate_bytes(&base_exr, (seed as usize) % base_exr.len())
+        } else {
+            flip_bits(&base_exr, seed ^ 7, 6)
+        };
+        let _ = check_container_preflight(&mutated_exr, &budget);
+        let _ = decode_exr(&mutated_exr, &budget);
+        let _ = decode_auto(&mutated_exr, &budget);
     }
+
+    // Explicit WebP/GIF/TIFF/EXR dimension & frame bombs fail preflight without panics or OOM.
+    let tight_bomb = ResourceBudget {
+        max_width: 512,
+        max_height: 512,
+        max_pixels: 512 * 512,
+        max_frames: 2,
+        max_live_bytes: 1024 * 1024,
+        ..ResourceBudget::default()
+    };
+    let mut gif_bomb = b"GIF89a".to_vec();
+    gif_bomb.extend_from_slice(&4096u16.to_le_bytes());
+    gif_bomb.extend_from_slice(&4096u16.to_le_bytes());
+    gif_bomb.extend_from_slice(&[0, 0, 0, 0x3B]);
+    assert_budget_exceeded(
+        &decode_gif(&gif_bomb, &tight_bomb).unwrap_err(),
+        BudgetKind::Width,
+    );
+
+    let mut webp_bomb = b"RIFF\x16\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00\x10\x00\x00\x00".to_vec();
+    webp_bomb.extend_from_slice(&4095u32.to_le_bytes()[..3]);
+    webp_bomb.extend_from_slice(&4095u32.to_le_bytes()[..3]);
+    assert_budget_exceeded(
+        &decode_webp(&webp_bomb, &tight_bomb).unwrap_err(),
+        BudgetKind::Width,
+    );
 }

@@ -1,30 +1,73 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room image decoders/encoders (`PNM`/`PAM`, `QOI`, `PNG`, `JPEG`, packed `RAW` Bayer)
-//! and `B1–B10` adversarial container preflight guards for `libimg`.
+//! Clean-room image decoders/encoders (`PNM`/`PAM`, `QOI`, `PNG`, `JPEG`, packed `RAW` Bayer,
+//! `TIFF`, `WebP`, `OpenEXR`, `GIF`) and `B1–B10` adversarial container preflight guards for `libimg`.
 
+#[cfg(feature = "exr")]
+pub mod exr_codec;
+#[cfg(feature = "gif")]
+pub mod gif_codec;
+#[cfg(feature = "jpeg")]
 pub mod jpeg_codec;
+#[cfg(feature = "png")]
 pub mod png_codec;
+#[cfg(feature = "pnm")]
 pub mod pnm;
+#[cfg(not(feature = "pnm"))]
+mod pnm;
 pub mod preflight;
+#[cfg(feature = "qoi")]
 pub mod qoi;
+#[cfg(feature = "raw")]
 pub mod raw_unpack;
+#[cfg(feature = "tiff")]
+pub mod tiff_codec;
+#[cfg(feature = "webp")]
+pub mod webp_codec;
 
 use libimg_core::{
-    ChannelLayout, CodecInfo, CodecOrigin, CodecRegistry, DecodeCapabilities, FormatProbe,
-    ImageSpec, ImgError, ImgResult, ResourceBudget, SampleType, SeekTier,
+    ChannelLayout, CodecRegistry, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
+    ResourceBudget, SampleType,
 };
+#[cfg(any(
+    feature = "png",
+    feature = "jpeg",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "raw",
+    feature = "tiff",
+    feature = "webp",
+    feature = "exr",
+    feature = "gif"
+))]
+use libimg_core::{CodecInfo, CodecOrigin, FormatProbe, SeekTier};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "exr")]
+pub use exr_codec::{decode_exr, encode_exr};
+#[cfg(feature = "gif")]
+pub use gif_codec::{
+    GifDecodedFrame, GifDisposal, GifFrameInput, decode_gif, decode_gif_frames, encode_gif,
+    encode_gif_frames,
+};
+#[cfg(feature = "jpeg")]
 pub use jpeg_codec::decode_jpeg;
+#[cfg(feature = "png")]
 pub use png_codec::{decode_png, encode_png};
+#[cfg(feature = "pnm")]
 pub use pnm::{PnmKind, decode_pnm, encode_pam, encode_pnm};
 pub use preflight::{
     ContainerKind, PREFLIGHT_HEADER_WINDOW, PreflightReport, check_container_prefix_preflight,
     check_container_preflight, check_source_preflight, sniff_container,
 };
+#[cfg(feature = "qoi")]
 pub use qoi::{decode_qoi, encode_qoi};
+#[cfg(feature = "raw")]
 pub use raw_unpack::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
+#[cfg(feature = "tiff")]
+pub use tiff_codec::{decode_tiff, decode_tiff_pages, encode_tiff};
+#[cfg(feature = "webp")]
+pub use webp_codec::{decode_webp, decode_webp_frames, encode_webp};
 
 /// Built-in image codec family supported by `libimg-codec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,6 +78,10 @@ pub enum CodecFormat {
     Png,
     Jpeg,
     Raw,
+    Tiff,
+    Webp,
+    Exr,
+    Gif,
 }
 
 impl CodecFormat {
@@ -47,6 +94,10 @@ impl CodecFormat {
             Self::Png => "png",
             Self::Jpeg => "jpeg",
             Self::Raw => "raw",
+            Self::Tiff => "tiff",
+            Self::Webp => "webp",
+            Self::Exr => "exr",
+            Self::Gif => "gif",
         }
     }
 
@@ -58,6 +109,10 @@ impl CodecFormat {
             "png" | "apng" => Some(Self::Png),
             "jpeg" | "jpg" => Some(Self::Jpeg),
             "raw" | "bayer" => Some(Self::Raw),
+            "tiff" | "tif" => Some(Self::Tiff),
+            "webp" => Some(Self::Webp),
+            "exr" | "openexr" => Some(Self::Exr),
+            "gif" => Some(Self::Gif),
             _ => None,
         }
     }
@@ -108,6 +163,24 @@ impl DecodedImage {
         let mut out = Vec::with_capacity(self.data.len() / 2);
         for pair in self.data.chunks_exact(2) {
             out.push(u16::from_ne_bytes([pair[0], pair[1]]));
+        }
+        Ok(out)
+    }
+
+    /// Decode native-endian `f32` sample vector when `spec.format.sample_type == SampleType::F32`.
+    pub fn samples_f32(&self) -> ImgResult<Vec<f32>> {
+        if self.spec.format.sample_type != SampleType::F32 {
+            return Err(ImgError::unsupported(
+                format!(
+                    "samples_f32 requires SampleType::F32, got {:?}",
+                    self.spec.format.sample_type
+                ),
+                None,
+            ));
+        }
+        let mut out = Vec::with_capacity(self.data.len() / 4);
+        for quad in self.data.chunks_exact(4) {
+            out.push(f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]));
         }
         Ok(out)
     }
@@ -319,135 +392,234 @@ impl DecodedImage {
     }
 }
 
-/// Register all built-in `libimg-codec` formats (`pnm`, `qoi`, `png`, `jpeg`, `raw`) into `registry`.
+/// Register all enabled built-in `libimg-codec` formats into `registry`.
 pub fn register_builtin_codecs(registry: &mut CodecRegistry) -> ImgResult<()> {
-    let entries = [
-        CodecInfo {
-            id: "png".to_owned(),
-            display_name: "PNG (Portable Network Graphics)".to_owned(),
-            probe: FormatProbe::new(
-                "png",
-                "image/png",
-                vec!["png".to_owned(), "apng".to_owned()],
-                0,
-                vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
-                None,
-            )?,
-            capabilities: DecodeCapabilities {
-                seek_tier: SeekTier::TierCSequential,
-                supports_roi: false,
-                supports_streaming: true,
-                max_bit_depth: 16,
-                ..DecodeCapabilities::default()
-            },
-            can_decode: true,
-            can_encode: true,
-            priority: 100,
-            origin: CodecOrigin::Builtin,
+    let _ = registry;
+    #[cfg(feature = "png")]
+    registry.register_or_replace(CodecInfo {
+        id: "png".to_owned(),
+        display_name: "PNG (Portable Network Graphics)".to_owned(),
+        probe: FormatProbe::new(
+            "png",
+            "image/png",
+            vec!["png".to_owned(), "apng".to_owned()],
+            0,
+            vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierCSequential,
+            supports_roi: false,
+            supports_streaming: true,
+            max_bit_depth: 16,
+            ..DecodeCapabilities::default()
         },
-        CodecInfo {
-            id: "jpeg".to_owned(),
-            display_name: "JPEG (JFIF / Exif)".to_owned(),
-            probe: FormatProbe::new(
-                "jpeg",
-                "image/jpeg",
-                vec!["jpg".to_owned(), "jpeg".to_owned()],
-                0,
-                vec![0xFF, 0xD8, 0xFF],
-                None,
-            )?,
-            capabilities: DecodeCapabilities {
-                seek_tier: SeekTier::TierBMinusRestartScan,
-                supports_roi: false,
-                supports_streaming: true,
-                max_bit_depth: 8,
-                shrink_scales: 4,
-                ..DecodeCapabilities::default()
-            },
-            can_decode: true,
-            can_encode: false,
-            priority: 100,
-            origin: CodecOrigin::Builtin,
+        can_decode: true,
+        can_encode: true,
+        priority: 100,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "jpeg")]
+    registry.register_or_replace(CodecInfo {
+        id: "jpeg".to_owned(),
+        display_name: "JPEG (JFIF / Exif)".to_owned(),
+        probe: FormatProbe::new(
+            "jpeg",
+            "image/jpeg",
+            vec!["jpg".to_owned(), "jpeg".to_owned()],
+            0,
+            vec![0xFF, 0xD8, 0xFF],
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBMinusRestartScan,
+            supports_roi: false,
+            supports_streaming: true,
+            max_bit_depth: 8,
+            shrink_scales: 4,
+            ..DecodeCapabilities::default()
         },
-        CodecInfo {
-            id: "qoi".to_owned(),
-            display_name: "QOI (Quite OK Image)".to_owned(),
-            probe: FormatProbe::new(
-                "qoi",
-                "image/qoi",
-                vec!["qoi".to_owned()],
-                0,
-                b"qoif".to_vec(),
-                None,
-            )?,
-            capabilities: DecodeCapabilities {
-                seek_tier: SeekTier::TierCSequential,
-                supports_roi: false,
-                supports_streaming: true,
-                max_bit_depth: 8,
-                ..DecodeCapabilities::default()
-            },
-            can_decode: true,
-            can_encode: true,
-            priority: 90,
-            origin: CodecOrigin::Builtin,
+        can_decode: true,
+        can_encode: false,
+        priority: 100,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "tiff")]
+    registry.register_or_replace(CodecInfo {
+        id: "tiff".to_owned(),
+        display_name: "TIFF / BigTIFF".to_owned(),
+        probe: FormatProbe::new(
+            "tiff",
+            "image/tiff",
+            vec!["tif".to_owned(), "tiff".to_owned()],
+            0,
+            b"II\x2A\x00".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBStrip1D,
+            supports_roi: true,
+            supports_streaming: true,
+            max_bit_depth: 32,
+            ..DecodeCapabilities::default()
         },
-        CodecInfo {
-            id: "pnm".to_owned(),
-            display_name: "PNM / PAM (P5, P6, P7)".to_owned(),
-            probe: FormatProbe::new(
-                "pnm",
-                "image/x-portable-anymap",
-                vec![
-                    "pnm".to_owned(),
-                    "pgm".to_owned(),
-                    "ppm".to_owned(),
-                    "pam".to_owned(),
-                ],
-                0,
-                vec![b'P', 0x30],
-                Some(vec![0xFF, 0xF8]), // matches 'P' + '0'..'7'
-            )?,
-            capabilities: DecodeCapabilities {
-                seek_tier: SeekTier::TierBStrip1D,
-                supports_roi: true,
-                supports_streaming: true,
-                max_bit_depth: 16,
-                ..DecodeCapabilities::default()
-            },
-            can_decode: true,
-            can_encode: true,
-            priority: 80,
-            origin: CodecOrigin::Builtin,
+        can_decode: true,
+        can_encode: true,
+        priority: 95,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "webp")]
+    registry.register_or_replace(CodecInfo {
+        id: "webp".to_owned(),
+        display_name: "WebP (VP8 / VP8L / VP8X)".to_owned(),
+        probe: FormatProbe::new(
+            "webp",
+            "image/webp",
+            vec!["webp".to_owned()],
+            0,
+            b"RIFF\0\0\0\0WEBP".to_vec(),
+            Some(vec![
+                0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+            ]),
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierCSequential,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 8,
+            ..DecodeCapabilities::default()
         },
-        CodecInfo {
-            id: "raw".to_owned(),
-            display_name: "Bayer RAW Unpack (12/14/16-bit)".to_owned(),
-            probe: FormatProbe::new(
-                "raw",
-                "image/x-raw",
-                vec!["raw".to_owned(), "cfa".to_owned(), "dng".to_owned()],
-                0,
-                b"II\x2A\x00".to_vec(),
-                None,
-            )?,
-            capabilities: DecodeCapabilities {
-                seek_tier: SeekTier::TierBStrip1D,
-                supports_roi: true,
-                supports_streaming: true,
-                max_bit_depth: 16,
-                ..DecodeCapabilities::default()
-            },
-            can_decode: true,
-            can_encode: false,
-            priority: 60,
-            origin: CodecOrigin::Builtin,
+        can_decode: true,
+        can_encode: true,
+        priority: 95,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "exr")]
+    registry.register_or_replace(CodecInfo {
+        id: "exr".to_owned(),
+        display_name: "OpenEXR (HDR f16/f32)".to_owned(),
+        probe: FormatProbe::new(
+            "exr",
+            "image/x-exr",
+            vec!["exr".to_owned()],
+            0,
+            vec![0x76, 0x2F, 0x31, 0x01],
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBStrip1D,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 32,
+            ..DecodeCapabilities::default()
         },
-    ];
+        can_decode: true,
+        can_encode: true,
+        priority: 95,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "gif")]
+    registry.register_or_replace(CodecInfo {
+        id: "gif".to_owned(),
+        display_name: "GIF (87a / 89a)".to_owned(),
+        probe: FormatProbe::new(
+            "gif",
+            "image/gif",
+            vec!["gif".to_owned()],
+            0,
+            b"GIF8".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierCSequential,
+            supports_roi: false,
+            supports_streaming: true,
+            max_bit_depth: 8,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 90,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "qoi")]
+    registry.register_or_replace(CodecInfo {
+        id: "qoi".to_owned(),
+        display_name: "QOI (Quite OK Image)".to_owned(),
+        probe: FormatProbe::new(
+            "qoi",
+            "image/qoi",
+            vec!["qoi".to_owned()],
+            0,
+            b"qoif".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierCSequential,
+            supports_roi: false,
+            supports_streaming: true,
+            max_bit_depth: 8,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 90,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "pnm")]
+    registry.register_or_replace(CodecInfo {
+        id: "pnm".to_owned(),
+        display_name: "PNM / PAM (P5, P6, P7)".to_owned(),
+        probe: FormatProbe::new(
+            "pnm",
+            "image/x-portable-anymap",
+            vec![
+                "pnm".to_owned(),
+                "pgm".to_owned(),
+                "ppm".to_owned(),
+                "pam".to_owned(),
+            ],
+            0,
+            vec![b'P', 0x30],
+            Some(vec![0xFF, 0xF8]), // matches 'P' + '0'..'7'
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBStrip1D,
+            supports_roi: true,
+            supports_streaming: true,
+            max_bit_depth: 16,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 80,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "raw")]
+    registry.register_or_replace(CodecInfo {
+        id: "raw".to_owned(),
+        display_name: "Bayer RAW Unpack (12/14/16-bit)".to_owned(),
+        probe: FormatProbe::new(
+            "raw",
+            "image/x-raw",
+            vec!["raw".to_owned(), "cfa".to_owned(), "dng".to_owned()],
+            0,
+            b"II\x2A\x00".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBStrip1D,
+            supports_roi: true,
+            supports_streaming: true,
+            max_bit_depth: 16,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: false,
+        priority: 60,
+        origin: CodecOrigin::Builtin,
+    })?;
 
-    for info in entries {
-        registry.register_or_replace(info)?;
-    }
     Ok(())
 }
 
@@ -455,12 +627,24 @@ pub fn register_builtin_codecs(registry: &mut CodecRegistry) -> ImgResult<()> {
 pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecFormat, DecodedImage)> {
     let report = check_container_preflight(src, budget)?;
     match report.container {
+        #[cfg(feature = "png")]
         ContainerKind::Png => Ok((CodecFormat::Png, decode_png(src, budget)?)),
+        #[cfg(feature = "jpeg")]
         ContainerKind::Jpeg => Ok((CodecFormat::Jpeg, decode_jpeg(src, budget)?)),
+        #[cfg(feature = "qoi")]
         ContainerKind::Qoi => Ok((CodecFormat::Qoi, decode_qoi(src, budget)?)),
+        #[cfg(feature = "pnm")]
         ContainerKind::Pnm => Ok((CodecFormat::Pnm, decode_pnm(src, budget)?)),
+        #[cfg(feature = "tiff")]
+        ContainerKind::Tiff => Ok((CodecFormat::Tiff, decode_tiff(src, budget)?)),
+        #[cfg(feature = "webp")]
+        ContainerKind::Webp => Ok((CodecFormat::Webp, decode_webp(src, budget)?)),
+        #[cfg(feature = "exr")]
+        ContainerKind::OpenExr => Ok((CodecFormat::Exr, decode_exr(src, budget)?)),
+        #[cfg(feature = "gif")]
+        ContainerKind::Gif => Ok((CodecFormat::Gif, decode_gif(src, budget)?)),
         other => Err(ImgError::unsupported(
-            format!("no built-in decoder for detected container {other:?}"),
+            format!("no built-in enabled decoder for detected container {other:?}"),
             Some(0),
         )),
     }
@@ -468,16 +652,33 @@ pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecForma
 
 /// Encode `image` into the requested built-in [`CodecFormat`].
 pub fn encode_format(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec<u8>> {
+    let _ = image;
     match format {
+        #[cfg(feature = "png")]
         CodecFormat::Png => encode_png(&image.spec, &image.data),
+        #[cfg(feature = "qoi")]
         CodecFormat::Qoi => encode_qoi(&image.spec, &image.data),
+        #[cfg(feature = "pnm")]
         CodecFormat::Pnm => encode_pnm(&image.spec, &image.data),
+        #[cfg(feature = "tiff")]
+        CodecFormat::Tiff => encode_tiff(&image.spec, &image.data),
+        #[cfg(feature = "webp")]
+        CodecFormat::Webp => encode_webp(&image.spec, &image.data),
+        #[cfg(feature = "exr")]
+        CodecFormat::Exr => encode_exr(&image.spec, &image.data),
+        #[cfg(feature = "gif")]
+        CodecFormat::Gif => encode_gif(&image.spec, &image.data),
         CodecFormat::Jpeg => Err(ImgError::unsupported(
             "JPEG encoding is not enabled in built-in clean-room codecs",
             None,
         )),
         CodecFormat::Raw => Err(ImgError::unsupported(
             "use pack_raw_bayer(spec, data, pack) with explicit RawPackFormat",
+            None,
+        )),
+        #[allow(unreachable_patterns)]
+        other => Err(ImgError::unsupported(
+            format!("codec feature `{}` is not enabled", other.id()),
             None,
         )),
     }

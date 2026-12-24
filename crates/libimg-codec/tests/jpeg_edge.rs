@@ -1,3 +1,5 @@
+#![cfg(feature = "jpeg")]
+
 use image::ImageFormat;
 use libimg_codec::{ContainerKind, check_container_preflight, decode_jpeg, sniff_container};
 use libimg_core::{BudgetKind, ChannelLayout, ImgError, PixelFormat, ResourceBudget};

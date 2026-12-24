@@ -28,13 +28,16 @@ bytemuck = "1.25"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6", features = ["derive"] }
 crc32fast = "1.5"
+exr = { version = "1.74", default-features = false }
 flate2 = "1.1"
+gif = "0.14"
 half = "2.7"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff", "exr", "qoi", "pnm", "hdr", "gif", "bmp", "rayon"] }
+image-webp = "0.2"
 libimg = { path = "crates/libimg" }
 libimg-bench-schema = { path = "crates/libimg-bench-schema" }
-libimg-codec = { path = "crates/libimg-codec" }
+libimg-codec = { path = "crates/libimg-codec", default-features = false }
 libimg-core = { path = "crates/libimg-core" }
 libimg-hal = { path = "crates/libimg-hal" }
 libimg-io = { path = "crates/libimg-io" }
@@ -53,6 +56,7 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3.27"
 thiserror = "2.0"
+tiff = "0.11"
 tiny_http = "0.12"
 toml = "0.8"
 ureq = { version = "3.5", default-features = false }

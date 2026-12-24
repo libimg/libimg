@@ -13,6 +13,7 @@ pub enum ContainerKind {
     Jpeg,
     Tiff,
     Gif,
+    Webp,
     Isobmff,
     OpenExr,
     Jxl,
@@ -68,6 +69,7 @@ pub fn check_container_prefix_preflight(
         ContainerKind::Jpeg => preflight_jpeg(src, is_complete, budget),
         ContainerKind::Tiff => preflight_tiff(src, is_complete, budget),
         ContainerKind::Gif => preflight_gif(src, is_complete, budget),
+        ContainerKind::Webp => preflight_webp(src, is_complete, budget),
         ContainerKind::Isobmff => preflight_isobmff(src, is_complete, budget),
         ContainerKind::OpenExr => preflight_openexr(src, is_complete, budget),
         ContainerKind::Jxl => preflight_jxl(src, is_complete, budget),
@@ -138,6 +140,8 @@ pub fn sniff_container(head: &[u8]) -> ContainerKind {
         ContainerKind::Tiff
     } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
         ContainerKind::Gif
+    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        ContainerKind::Webp
     } else if head.starts_with(&[0xFF, 0x0A])
         || head.starts_with(&[
             0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
@@ -494,6 +498,7 @@ fn validate_png_iccp_header(
         ));
     }
     let zslice = payload.remaining_slice();
+    #[cfg(feature = "png")]
     if !zslice.is_empty() {
         use std::io::Read;
         // ICC.1 / ISO 15076-1 headers are 128 bytes; shorter test payloads are not ICC headers.
@@ -516,6 +521,8 @@ fn validate_png_iccp_header(
             budget.check_metadata_bytes(declared_icc_bytes)?;
         }
     }
+    #[cfg(not(feature = "png"))]
+    let _ = (zslice, budget);
     Ok(())
 }
 
@@ -1843,6 +1850,7 @@ fn preflight_openexr(
     let mut guard = CycleGuard::from_budget(budget);
     let mut metadata_bytes = 0u64;
     let mut data_window: Option<(i32, i32, i32, i32)> = None;
+    let mut display_window: Option<(i32, i32, i32, i32)> = None;
     let mut bpp: u64 = 0;
     let mut compression: Option<u8> = None;
     let mut line_order: Option<u8> = None;
@@ -1939,6 +1947,19 @@ fn preflight_openexr(
                 let x_max = attr_cur.read_i32_le()?;
                 let y_max = attr_cur.read_i32_le()?;
                 data_window = Some((x_min, y_min, x_max, y_max));
+            }
+            (b"displayWindow", b"box2i") => {
+                if attr_len != 16 {
+                    return Err(ImgError::malformed(
+                        "invalid OpenEXR displayWindow size",
+                        Some(attr_cur.stream_offset()),
+                    ));
+                }
+                let x_min = attr_cur.read_i32_le()?;
+                let y_min = attr_cur.read_i32_le()?;
+                let x_max = attr_cur.read_i32_le()?;
+                let y_max = attr_cur.read_i32_le()?;
+                display_window = Some((x_min, y_min, x_max, y_max));
             }
             (b"channels", b"chlist") => {
                 let mut ch_bpp = 0u64;
@@ -2043,6 +2064,42 @@ fn preflight_openexr(
         )
     })?;
     budget.check_dimensions(width, height)?;
+    if let Some((dx_min, dy_min, dx_max, dy_max)) = display_window {
+        let dw_i64 = i64::from(dx_max) - i64::from(dx_min) + 1;
+        let dh_i64 = i64::from(dy_max) - i64::from(dy_min) + 1;
+        if dw_i64 <= 0 || dh_i64 <= 0 {
+            return Err(ImgError::malformed(
+                "OpenEXR displayWindow has non-positive dimensions",
+                Some(8),
+            ));
+        }
+        let dw = u32::try_from(dw_i64).map_err(|_| {
+            ImgError::budget_exceeded(
+                BudgetKind::Width,
+                u64::from(budget.max_width),
+                dw_i64 as u64,
+            )
+        })?;
+        let dh = u32::try_from(dh_i64).map_err(|_| {
+            ImgError::budget_exceeded(
+                BudgetKind::Height,
+                u64::from(budget.max_height),
+                dh_i64 as u64,
+            )
+        })?;
+        budget.check_dimensions(dw, dh)?;
+        let disp_rgba_f32 = u64::from(dw)
+            .checked_mul(u64::from(dh))
+            .and_then(|px| px.checked_mul(16))
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "exr_display_bytes",
+                    Some(u64::from(dw)),
+                    Some(u64::from(dh)),
+                )
+            })?;
+        budget.check_alloc_bytes(disp_rgba_f32)?;
+    }
 
     let effective_bpp = bpp.max(4);
     let live_bytes = u64::from(width)
@@ -2417,4 +2474,364 @@ fn preflight_qoi(
         metadata_bytes: 14,
         chunks_or_boxes_inspected: 1,
     })
+}
+
+fn preflight_webp(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    let mut cur = SafeCursor::new(src);
+    let riff = cur.read_array::<4>()?;
+    let riff_size = cur.read_u32_le()?;
+    let webp = cur.read_array::<4>()?;
+    if &riff != b"RIFF" || &webp != b"WEBP" {
+        return Err(ImgError::malformed(
+            "invalid WebP RIFF/WEBP header",
+            Some(0),
+        ));
+    }
+    if riff_size < 4 {
+        return Err(ImgError::malformed_bounds(
+            "WebP RIFF chunk size smaller than 4-byte WEBP form type",
+            Some(4),
+            4,
+            u64::from(riff_size),
+        ));
+    }
+    if is_complete && (u64::from(riff_size) + 8) > src.len() as u64 {
+        return Err(ImgError::malformed_bounds(
+            "truncated WebP RIFF payload",
+            Some(4),
+            u64::from(riff_size) + 8,
+            src.len() as u64,
+        ));
+    }
+
+    let mut guard = CycleGuard::from_budget(budget);
+    if !is_complete && cur.remaining() < 8 {
+        return Ok(PreflightReport {
+            container: ContainerKind::Webp,
+            width: None,
+            height: None,
+            estimated_live_bytes: 0,
+            frames: 1,
+            progressive_scans: 0,
+            metadata_bytes: 0,
+            chunks_or_boxes_inspected: 0,
+        });
+    }
+
+    guard.visit_offset(cur.stream_offset())?;
+    let first_fourcc = cur.read_array::<4>()?;
+    let first_size = cur.read_u32_le()?;
+    let first_size_u64 = u64::from(first_size);
+    budget.check_chunk_bytes(first_size_u64)?;
+
+    match &first_fourcc {
+        b"VP8 " => {
+            if first_size < 10 {
+                return Err(ImgError::malformed_bounds(
+                    "WebP VP8 chunk smaller than 10-byte frame header",
+                    Some(cur.stream_offset()),
+                    10,
+                    first_size_u64,
+                ));
+            }
+            if is_complete && (cur.remaining() as u64) < first_size_u64 {
+                return Err(ImgError::malformed_bounds(
+                    "truncated WebP VP8 chunk",
+                    Some(cur.stream_offset()),
+                    first_size_u64,
+                    cur.remaining() as u64,
+                ));
+            }
+            if !is_complete && cur.remaining() < 10 {
+                return Ok(PreflightReport {
+                    container: ContainerKind::Webp,
+                    width: None,
+                    height: None,
+                    estimated_live_bytes: 0,
+                    frames: 1,
+                    progressive_scans: 0,
+                    metadata_bytes: 0,
+                    chunks_or_boxes_inspected: guard.steps(),
+                });
+            }
+            let frame_tag = cur.read_array::<3>()?;
+            if (frame_tag[0] & 1) != 0 {
+                return Err(ImgError::unsupported(
+                    "WebP VP8 non-keyframe is not supported",
+                    Some(cur.stream_offset()),
+                ));
+            }
+            let start_code = cur.read_array::<3>()?;
+            if start_code != [0x9D, 0x01, 0x2A] {
+                return Err(ImgError::malformed(
+                    "invalid WebP VP8 keyframe start code",
+                    Some(cur.stream_offset()),
+                ));
+            }
+            let width = u32::from(cur.read_u16_le()? & 0x3FFF);
+            let height = u32::from(cur.read_u16_le()? & 0x3FFF);
+            budget.check_dimensions(width, height)?;
+            let live_bytes = u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| {
+                    ImgError::overflow(
+                        "webp_live_bytes",
+                        Some(u64::from(width)),
+                        Some(u64::from(height)),
+                    )
+                })?;
+            budget.check_alloc_bytes(live_bytes)?;
+            Ok(PreflightReport {
+                container: ContainerKind::Webp,
+                width: Some(width),
+                height: Some(height),
+                estimated_live_bytes: live_bytes,
+                frames: 1,
+                progressive_scans: 0,
+                metadata_bytes: 0,
+                chunks_or_boxes_inspected: guard.steps(),
+            })
+        }
+        b"VP8L" => {
+            if first_size < 5 {
+                return Err(ImgError::malformed_bounds(
+                    "WebP VP8L chunk smaller than 5-byte header",
+                    Some(cur.stream_offset()),
+                    5,
+                    first_size_u64,
+                ));
+            }
+            if is_complete && (cur.remaining() as u64) < first_size_u64 {
+                return Err(ImgError::malformed_bounds(
+                    "truncated WebP VP8L chunk",
+                    Some(cur.stream_offset()),
+                    first_size_u64,
+                    cur.remaining() as u64,
+                ));
+            }
+            if !is_complete && cur.remaining() < 5 {
+                return Ok(PreflightReport {
+                    container: ContainerKind::Webp,
+                    width: None,
+                    height: None,
+                    estimated_live_bytes: 0,
+                    frames: 1,
+                    progressive_scans: 0,
+                    metadata_bytes: 0,
+                    chunks_or_boxes_inspected: guard.steps(),
+                });
+            }
+            let sig = cur.read_u8()?;
+            if sig != 0x2F {
+                return Err(ImgError::malformed(
+                    "invalid WebP VP8L signature",
+                    Some(cur.stream_offset()),
+                ));
+            }
+            let header = cur.read_u32_le()?;
+            let version = header >> 29;
+            if version != 0 {
+                return Err(ImgError::malformed(
+                    format!("unsupported WebP VP8L version {version}"),
+                    Some(cur.stream_offset()),
+                ));
+            }
+            let width = (header & 0x3FFF) + 1;
+            let height = ((header >> 14) & 0x3FFF) + 1;
+            let has_alpha = ((header >> 28) & 1) != 0;
+            budget.check_dimensions(width, height)?;
+            let bpp = if has_alpha { 4u64 } else { 3u64 };
+            let live_bytes = u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|px| px.checked_mul(bpp))
+                .ok_or_else(|| {
+                    ImgError::overflow(
+                        "webp_live_bytes",
+                        Some(u64::from(width)),
+                        Some(u64::from(height)),
+                    )
+                })?;
+            budget.check_alloc_bytes(live_bytes)?;
+            Ok(PreflightReport {
+                container: ContainerKind::Webp,
+                width: Some(width),
+                height: Some(height),
+                estimated_live_bytes: live_bytes,
+                frames: 1,
+                progressive_scans: 0,
+                metadata_bytes: 0,
+                chunks_or_boxes_inspected: guard.steps(),
+            })
+        }
+        b"VP8X" => {
+            if first_size != 10 {
+                return Err(ImgError::malformed_bounds(
+                    "WebP VP8X chunk must be 10 bytes",
+                    Some(cur.stream_offset()),
+                    10,
+                    first_size_u64,
+                ));
+            }
+            if !is_complete && cur.remaining() < 10 {
+                return Ok(PreflightReport {
+                    container: ContainerKind::Webp,
+                    width: None,
+                    height: None,
+                    estimated_live_bytes: 0,
+                    frames: 1,
+                    progressive_scans: 0,
+                    metadata_bytes: 0,
+                    chunks_or_boxes_inspected: guard.steps(),
+                });
+            }
+            let flags = cur.read_u32_le()?;
+            let has_alpha = (flags & 0x10) != 0;
+            let is_anim = (flags & 0x02) != 0;
+            let w_bytes = cur.read_array::<3>()?;
+            let h_bytes = cur.read_array::<3>()?;
+            let width = (u32::from(w_bytes[0])
+                | (u32::from(w_bytes[1]) << 8)
+                | (u32::from(w_bytes[2]) << 16))
+                + 1;
+            let height = (u32::from(h_bytes[0])
+                | (u32::from(h_bytes[1]) << 8)
+                | (u32::from(h_bytes[2]) << 16))
+                + 1;
+            budget.check_dimensions(width, height)?;
+            let bpp = if has_alpha || is_anim { 4u64 } else { 3u64 };
+            let live_bytes = u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|px| px.checked_mul(bpp))
+                .ok_or_else(|| {
+                    ImgError::overflow(
+                        "webp_live_bytes",
+                        Some(u64::from(width)),
+                        Some(u64::from(height)),
+                    )
+                })?;
+            budget.check_alloc_bytes(live_bytes)?;
+
+            let mut metadata_bytes = 0u64;
+            let mut frames = 0u32;
+            let mut saw_image_data = false;
+
+            let max_end = (u64::from(riff_size) + 8).min(src.len() as u64);
+            while cur.stream_offset() < max_end {
+                if !is_complete && (max_end - cur.stream_offset()) < 8 {
+                    break;
+                }
+                guard.visit_offset(cur.stream_offset())?;
+                let fourcc = cur.read_array::<4>()?;
+                let size = cur.read_u32_le()?;
+                let size_u64 = u64::from(size);
+                budget.check_chunk_bytes(size_u64)?;
+                let padded = size_u64 + (size_u64 & 1);
+                if (cur.remaining() as u64) < size_u64 {
+                    if !is_complete {
+                        break;
+                    }
+                    return Err(ImgError::malformed_bounds(
+                        "truncated WebP subchunk",
+                        Some(cur.stream_offset()),
+                        size_u64,
+                        cur.remaining() as u64,
+                    ));
+                }
+                match &fourcc {
+                    b"ICCP" | b"EXIF" | b"XMP " => {
+                        metadata_bytes = metadata_bytes.checked_add(size_u64).ok_or_else(|| {
+                            ImgError::overflow(
+                                "webp_metadata_bytes",
+                                Some(metadata_bytes),
+                                Some(size_u64),
+                            )
+                        })?;
+                        budget.check_metadata_bytes(metadata_bytes)?;
+                    }
+                    b"ANMF" => {
+                        if size < 16 {
+                            return Err(ImgError::malformed_bounds(
+                                "WebP ANMF chunk smaller than 16-byte frame header",
+                                Some(cur.stream_offset()),
+                                16,
+                                size_u64,
+                            ));
+                        }
+                        frames = frames.saturating_add(1);
+                        budget.check_frames(frames)?;
+                        let header_off = cur.stream_offset() as usize;
+                        let header_slice =
+                            src.get(header_off..header_off + 16).ok_or_else(|| {
+                                ImgError::malformed_bounds(
+                                    "truncated WebP ANMF header",
+                                    Some(cur.stream_offset()),
+                                    16,
+                                    cur.remaining() as u64,
+                                )
+                            })?;
+                        let fx = (u32::from(header_slice[0])
+                            | (u32::from(header_slice[1]) << 8)
+                            | (u32::from(header_slice[2]) << 16))
+                            * 2;
+                        let fy = (u32::from(header_slice[3])
+                            | (u32::from(header_slice[4]) << 8)
+                            | (u32::from(header_slice[5]) << 16))
+                            * 2;
+                        let fw = (u32::from(header_slice[6])
+                            | (u32::from(header_slice[7]) << 8)
+                            | (u32::from(header_slice[8]) << 16))
+                            + 1;
+                        let fh = (u32::from(header_slice[9])
+                            | (u32::from(header_slice[10]) << 8)
+                            | (u32::from(header_slice[11]) << 16))
+                            + 1;
+                        budget.check_dimensions(fw, fh)?;
+                        if fx.checked_add(fw).is_none_or(|x| x > width)
+                            || fy.checked_add(fh).is_none_or(|y| y > height)
+                        {
+                            return Err(ImgError::malformed(
+                                "WebP ANMF frame rectangle exceeds canvas bounds",
+                                Some(cur.stream_offset()),
+                            ));
+                        }
+                        saw_image_data = true;
+                    }
+                    b"VP8 " | b"VP8L" => {
+                        saw_image_data = true;
+                    }
+                    _ => {}
+                }
+                let advance = usize::try_from(padded.min(cur.remaining() as u64))
+                    .map_err(|_| ImgError::overflow("webp_chunk_advance", Some(padded), None))?;
+                cur.skip(advance)?;
+            }
+
+            if is_complete && !saw_image_data {
+                return Err(ImgError::malformed(
+                    "WebP VP8X container missing VP8/VP8L/ANMF image data",
+                    Some(cur.stream_offset()),
+                ));
+            }
+
+            Ok(PreflightReport {
+                container: ContainerKind::Webp,
+                width: Some(width),
+                height: Some(height),
+                estimated_live_bytes: live_bytes,
+                frames: frames.max(1),
+                progressive_scans: 0,
+                metadata_bytes,
+                chunks_or_boxes_inspected: guard.steps(),
+            })
+        }
+        other => Err(ImgError::malformed(
+            format!("unexpected WebP first chunk {other:?}"),
+            Some(12),
+        )),
+    }
 }

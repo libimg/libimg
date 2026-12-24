@@ -1,3 +1,15 @@
+#![cfg(all(
+    feature = "png",
+    feature = "jpeg",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "raw",
+    feature = "tiff",
+    feature = "webp",
+    feature = "exr",
+    feature = "gif"
+))]
+
 use std::sync::Arc;
 
 use image::ImageEncoder;
@@ -511,7 +523,9 @@ fn source_preflight_reads_bounded_window_and_registry_registers_all() {
 
     let mut reg = CodecRegistry::new();
     register_builtin_codecs(&mut reg).unwrap();
-    for id in ["pnm", "qoi", "png", "jpeg", "raw"] {
+    for id in [
+        "pnm", "qoi", "png", "jpeg", "raw", "tiff", "webp", "exr", "gif",
+    ] {
         assert!(reg.get(id).is_some(), "missing builtin codec {id}");
     }
 }

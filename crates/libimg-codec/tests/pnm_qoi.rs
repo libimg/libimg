@@ -1,3 +1,5 @@
+#![cfg(all(feature = "pnm", feature = "qoi"))]
+
 use image::ImageFormat;
 use libimg_codec::{
     ContainerKind, decode_pnm, decode_qoi, encode_pam, encode_pnm, encode_qoi, sniff_container,

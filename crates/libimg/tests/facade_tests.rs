@@ -33,22 +33,45 @@ fn make_rgba_image(width: u32, height: u32) -> DecodedImage {
 #[test]
 fn facade_encode_decode_bytes_and_file_source() {
     let ctx = ImgContext::default_context().unwrap();
-    assert!(ctx.codecs().get("png").is_some());
-    assert!(ctx.codecs().get("qoi").is_some());
-    assert!(ctx.codecs().get("pnm").is_some());
-    assert!(ctx.codecs().get("jpeg").is_some());
-    assert!(ctx.codecs().get("raw").is_some());
+    for id in [
+        "png", "qoi", "pnm", "jpeg", "raw", "tiff", "webp", "exr", "gif",
+    ] {
+        assert!(ctx.codecs().get(id).is_some(), "missing codec {id}");
+    }
     assert!(!ctx.ops().list().is_empty());
     let _caps = ctx.backend().capabilities;
 
     let img = make_rgba_image(48, 32);
-    for fmt in [CodecFormat::Png, CodecFormat::Qoi, CodecFormat::Pnm] {
+    for fmt in [
+        CodecFormat::Png,
+        CodecFormat::Qoi,
+        CodecFormat::Pnm,
+        CodecFormat::Tiff,
+        CodecFormat::Webp,
+    ] {
         let encoded = encode_bytes(&img, fmt).unwrap();
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded.spec.width, 48);
         assert_eq!(decoded.spec.height, 32);
         assert_eq!(decoded.data, img.data);
     }
+
+    // GIF and OpenEXR roundtrip through facade encode_bytes / decode_bytes.
+    let gif_bytes = encode_bytes(&img, CodecFormat::Gif).unwrap();
+    let gif_dec = decode_bytes(&gif_bytes).unwrap();
+    assert_eq!(gif_dec.spec.width, 48);
+    assert_eq!(gif_dec.spec.height, 32);
+
+    let mut hdr_data = Vec::with_capacity(16 * 12 * 16);
+    for i in 0..(16 * 12 * 4) {
+        hdr_data.extend_from_slice(&(((i as f32) * 0.125) - 0.5).to_ne_bytes());
+    }
+    let hdr_spec = ImageSpec::new(16, 12, PixelFormat::RGBA_F32).unwrap();
+    let hdr_img = DecodedImage::new(hdr_spec, DecodeCapabilities::default(), hdr_data).unwrap();
+    let exr_bytes = encode_bytes(&hdr_img, CodecFormat::Exr).unwrap();
+    let exr_dec = decode_bytes(&exr_bytes).unwrap();
+    assert_eq!(exr_dec.spec.format, PixelFormat::RGBA_F32);
+    assert_eq!(exr_dec.data, hdr_img.data);
 
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let png_bytes = ctx.encode_bytes(&img, CodecFormat::Png).unwrap();

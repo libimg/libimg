@@ -903,14 +903,18 @@ dependencies = [
 name = "libimg-codec"
 version = "0.1.0"
 dependencies = [
+ "exr",
  "flate2",
+ "gif",
  "image",
+ "image-webp",
  "libimg-core",
  "libimg-io",
  "libimg-testkit",
  "png",
  "serde",
  "thiserror",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]

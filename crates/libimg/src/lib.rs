@@ -19,13 +19,32 @@ pub use libimg_ir as ir;
 pub use libimg_ops as ops;
 pub use libimg_store as store;
 
+#[cfg(feature = "jpeg")]
+pub use libimg_codec::decode_jpeg;
 pub use libimg_codec::{
-    CodecFormat, ContainerKind, DecodedImage, PreflightReport, RawPackFormat, RawUnpackParams,
-    check_container_prefix_preflight, check_container_preflight, check_source_preflight,
-    decode_auto, decode_jpeg, decode_png, decode_pnm, decode_qoi, encode_format, encode_pam,
-    encode_png, encode_pnm, encode_qoi, pack_raw_bayer, register_builtin_codecs, sniff_container,
-    unpack_raw_bayer,
+    CodecFormat, ContainerKind, DecodedImage, PreflightReport, check_container_prefix_preflight,
+    check_container_preflight, check_source_preflight, decode_auto, encode_format,
+    register_builtin_codecs, sniff_container,
 };
+#[cfg(feature = "gif")]
+pub use libimg_codec::{
+    GifDecodedFrame, GifDisposal, GifFrameInput, decode_gif, decode_gif_frames, encode_gif,
+    encode_gif_frames,
+};
+#[cfg(feature = "pnm")]
+pub use libimg_codec::{PnmKind, decode_pnm, encode_pam, encode_pnm};
+#[cfg(feature = "raw")]
+pub use libimg_codec::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
+#[cfg(feature = "exr")]
+pub use libimg_codec::{decode_exr, encode_exr};
+#[cfg(feature = "png")]
+pub use libimg_codec::{decode_png, encode_png};
+#[cfg(feature = "qoi")]
+pub use libimg_codec::{decode_qoi, encode_qoi};
+#[cfg(feature = "tiff")]
+pub use libimg_codec::{decode_tiff, decode_tiff_pages, encode_tiff};
+#[cfg(feature = "webp")]
+pub use libimg_codec::{decode_webp, encode_webp};
 pub use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, BudgetTracker, CANONICAL_TILE_EDGE, CfaPattern, ChannelLayout,
     Cicp, CodecInfo, CodecOrigin, CodecRegistry, ColorInfo, DecodeCapabilities, FormatProbe,
@@ -131,7 +150,7 @@ impl ImgContext {
     /// Probe container magic via the registered [`CodecRegistry`], run `B1–B10` preflight,
     /// and decode bytes under `self.budget`.
     pub fn decode_bytes(&self, src: &[u8]) -> ImgResult<DecodedImage> {
-        let _report = check_container_preflight(src, &self.budget)?;
+        let report = check_container_preflight(src, &self.budget)?;
         let probed = self.codecs.probe_bytes(src);
         for info in probed {
             if info.can_decode
@@ -140,6 +159,11 @@ impl ImgContext {
             {
                 return self.decode_bytes_as(src, fmt);
             }
+        }
+        if report.container == ContainerKind::Tiff
+            && self.codecs.get("tiff").is_some_and(|info| info.can_decode)
+        {
+            return self.decode_bytes_as(src, CodecFormat::Tiff);
         }
         Err(ImgError::unsupported(
             "no registered enabled decoder matched input bytes",
@@ -150,12 +174,29 @@ impl ImgContext {
     /// Decode bytes explicitly using `format` under `self.budget`.
     pub fn decode_bytes_as(&self, src: &[u8], format: CodecFormat) -> ImgResult<DecodedImage> {
         match format {
+            #[cfg(feature = "png")]
             CodecFormat::Png => decode_png(src, &self.budget),
+            #[cfg(feature = "jpeg")]
             CodecFormat::Jpeg => decode_jpeg(src, &self.budget),
+            #[cfg(feature = "qoi")]
             CodecFormat::Qoi => decode_qoi(src, &self.budget),
+            #[cfg(feature = "pnm")]
             CodecFormat::Pnm => decode_pnm(src, &self.budget),
+            #[cfg(feature = "tiff")]
+            CodecFormat::Tiff => decode_tiff(src, &self.budget),
+            #[cfg(feature = "webp")]
+            CodecFormat::Webp => decode_webp(src, &self.budget),
+            #[cfg(feature = "exr")]
+            CodecFormat::Exr => decode_exr(src, &self.budget),
+            #[cfg(feature = "gif")]
+            CodecFormat::Gif => decode_gif(src, &self.budget),
             CodecFormat::Raw => Err(ImgError::unsupported(
                 "RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer",
+                None,
+            )),
+            #[allow(unreachable_patterns)]
+            other => Err(ImgError::unsupported(
+                format!("codec feature `{}` is not enabled", other.id()),
                 None,
             )),
         }
