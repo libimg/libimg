@@ -1,0 +1,13 @@
+id = "jxl"
+display_name = "JPEG XL (probe-only)"
+mime_type = "image/jxl"
+extensions = ["jxl"]
+magic_offset = 0
+magic_hex = "ff0a"
+seek_tier = "tier_a_minus_group_2d"
+supports_roi = true
+supports_streaming = true
+max_bit_depth = 32
+priority = 70
+can_decode = false
+can_encode = false

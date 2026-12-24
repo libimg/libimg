@@ -20,7 +20,7 @@ use libimg_core::{
 };
 use libimg_ir::{AlphaPrecision, Mask, Op, OpChain, RectU32, from_rect};
 use libimg_ops::color::eval_linear_to_srgb;
-#[cfg(feature = "exr")]
+#[cfg(any(feature = "exr", feature = "hdr"))]
 use libimg_ops::color::srgb_to_linear_channel;
 #[cfg(not(feature = "dng"))]
 use libimg_raw as _;
@@ -535,6 +535,11 @@ pub fn active_profile_name() -> String {
         feature = "tiff",
         feature = "dng",
         feature = "raw",
+        feature = "bmp",
+        feature = "tga",
+        feature = "hdr",
+        feature = "ico",
+        feature = "avif",
         feature = "webp",
         feature = "gif",
         feature = "qoi",
@@ -570,6 +575,11 @@ pub fn enabled_codec_ids() -> Vec<&'static str> {
         CodecFormat::Exr,
         CodecFormat::Dng,
         CodecFormat::Raw,
+        CodecFormat::Bmp,
+        CodecFormat::Tga,
+        CodecFormat::Hdr,
+        CodecFormat::Ico,
+        CodecFormat::Avif,
     ];
     all.into_iter()
         .filter(|&fmt| is_format_enabled(fmt))
@@ -600,6 +610,11 @@ pub const fn is_format_enabled(format: CodecFormat) -> bool {
         CodecFormat::Exr => cfg!(feature = "exr"),
         CodecFormat::Dng => cfg!(feature = "dng"),
         CodecFormat::Raw => cfg!(feature = "raw"),
+        CodecFormat::Bmp => cfg!(feature = "bmp"),
+        CodecFormat::Tga => cfg!(feature = "tga"),
+        CodecFormat::Hdr => cfg!(feature = "hdr"),
+        CodecFormat::Ico => cfg!(feature = "ico"),
+        CodecFormat::Avif => cfg!(feature = "avif"),
     }
 }
 
@@ -901,8 +916,8 @@ fn encode_from_rgba8_with_ctx(
     let _ = validate_rgba8_slice(width, height, rgba, budget)?;
     let fmt = parse_format_str(format)?;
 
-    #[cfg(feature = "exr")]
-    if fmt == CodecFormat::Exr {
+    #[cfg(any(feature = "exr", feature = "hdr"))]
+    if matches!(fmt, CodecFormat::Exr | CodecFormat::Hdr) {
         let pixels = budget.check_dimensions(width, height)?;
         let f32_bytes = pixels
             .checked_mul(16)
@@ -1050,6 +1065,10 @@ const fn container_kind_str(kind: ContainerKind) -> &'static str {
         ContainerKind::Jxl => "jxl",
         ContainerKind::Pnm => "pnm",
         ContainerKind::Qoi => "qoi",
+        ContainerKind::Bmp => "bmp",
+        ContainerKind::Tga => "tga",
+        ContainerKind::Hdr => "hdr",
+        ContainerKind::Ico => "ico",
         ContainerKind::Unknown => "unknown",
     }
 }

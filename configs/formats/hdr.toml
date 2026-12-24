@@ -1,0 +1,13 @@
+id = "hdr"
+display_name = "Radiance HDR (RGBE / XYZE)"
+mime_type = "image/vnd.radiance"
+extensions = ["hdr", "rgbe", "pic"]
+magic_offset = 0
+magic_hex = "233f52414449414e4345"
+seek_tier = "tier_c_sequential"
+supports_roi = false
+supports_streaming = true
+max_bit_depth = 32
+priority = 90
+can_decode = true
+can_encode = true

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use libimg_codec::{
     ContainerKind, PREFLIGHT_HEADER_WINDOW, PreflightReport, check_container_prefix_preflight,
+    is_avif_brand,
 };
 use libimg_core::{CodecInfo, DecodeCapabilities, ImgError, ResourceBudget, SeekTier};
 use libimg_io::{ByteSource, FileSource, MeteredSource, SliceSource};
@@ -258,7 +259,13 @@ fn resolve_codec<'a>(
         ContainerKind::OpenExr => Some("exr"),
         ContainerKind::Pnm => Some("pnm"),
         ContainerKind::Qoi => Some("qoi"),
-        ContainerKind::Isobmff | ContainerKind::Jxl | ContainerKind::Unknown => None,
+        ContainerKind::Bmp => Some("bmp"),
+        ContainerKind::Tga => Some("tga"),
+        ContainerKind::Hdr => Some("hdr"),
+        ContainerKind::Ico => Some("ico"),
+        ContainerKind::Isobmff if is_avif_brand(head) => Some("avif"),
+        ContainerKind::Jxl => Some("jxl"),
+        ContainerKind::Isobmff | ContainerKind::Unknown => None,
     };
     if let Some(id) = container_id
         && let Some(info) = ctx.codecs().get(id)
@@ -403,6 +410,10 @@ const fn container_str(c: ContainerKind) -> &'static str {
         ContainerKind::Jxl => "jxl",
         ContainerKind::Pnm => "pnm",
         ContainerKind::Qoi => "qoi",
+        ContainerKind::Bmp => "bmp",
+        ContainerKind::Tga => "tga",
+        ContainerKind::Hdr => "hdr",
+        ContainerKind::Ico => "ico",
         ContainerKind::Unknown => "unknown",
     }
 }

@@ -19,6 +19,10 @@ pub enum ContainerKind {
     Jxl,
     Pnm,
     Qoi,
+    Bmp,
+    Tga,
+    Hdr,
+    Ico,
     Unknown,
 }
 
@@ -63,7 +67,14 @@ pub fn check_container_prefix_preflight(
     }
     budget.check_bytes_read(src.len() as u64)?;
 
-    let container = sniff_container(src);
+    let sniffed = sniff_container(src);
+    // TGA v2 detection relies on the trailing 26-byte footer, which is only authoritative on a
+    // complete buffer.
+    let container = if !is_complete && sniffed == ContainerKind::Tga {
+        ContainerKind::Unknown
+    } else {
+        sniffed
+    };
     match container {
         ContainerKind::Png => preflight_png(src, is_complete, budget),
         ContainerKind::Jpeg => preflight_jpeg(src, is_complete, budget),
@@ -75,6 +86,10 @@ pub fn check_container_prefix_preflight(
         ContainerKind::Jxl => preflight_jxl(src, is_complete, budget),
         ContainerKind::Pnm => preflight_pnm(src, is_complete, budget),
         ContainerKind::Qoi => preflight_qoi(src, is_complete, budget),
+        ContainerKind::Bmp => preflight_bmp(src, is_complete, budget),
+        ContainerKind::Tga => preflight_tga(src, is_complete, budget),
+        ContainerKind::Hdr => preflight_hdr(src, is_complete, budget),
+        ContainerKind::Ico => preflight_ico(src, is_complete, budget),
         ContainerKind::Unknown => Ok(PreflightReport {
             container: ContainerKind::Unknown,
             width: None,
@@ -158,9 +173,66 @@ pub fn sniff_container(head: &[u8]) -> ContainerKind {
         && head.get(2).is_some_and(|b| b.is_ascii_whitespace())
     {
         ContainerKind::Pnm
+    } else if head.starts_with(b"BM") {
+        ContainerKind::Bmp
+    } else if head.starts_with(b"#?RADIANCE") || head.starts_with(b"#?RGBE") {
+        ContainerKind::Hdr
+    } else if head.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        ContainerKind::Ico
+    } else if head.len() >= 44 && head.ends_with(b"TRUEVISION-XFILE.\0") {
+        ContainerKind::Tga
     } else {
         ContainerKind::Unknown
     }
+}
+
+/// Return `true` when an ISOBMFF `ftyp` header carries an AVIF-routable brand (`avif`, `avis`,
+/// or `mif1` without HEIC-only compatible brands).
+pub fn is_avif_brand(head: &[u8]) -> bool {
+    if head.len() < 12 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    let (brand_off, ftyp_end) = if size32 == 1 {
+        if head.len() < 20 {
+            return false;
+        }
+        let large = u64::from_be_bytes([
+            head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+        ]);
+        if large < 20 {
+            return false;
+        }
+        (16usize, usize::try_from(large).unwrap_or(head.len()))
+    } else if size32 == 0 {
+        (8usize, head.len())
+    } else if size32 < 12 {
+        return false;
+    } else {
+        (8usize, size32 as usize)
+    };
+    let end = ftyp_end.min(head.len()).min(brand_off.saturating_add(512));
+    let Some(major) = head.get(brand_off..brand_off + 4) else {
+        return false;
+    };
+    if major == b"avif" || major == b"avis" {
+        return true;
+    }
+    if matches!(major, b"heic" | b"heix" | b"hevc" | b"hevx") {
+        return false;
+    }
+    let mut has_avif = false;
+    let mut has_heic = false;
+    if let Some(compat) = head.get(brand_off + 8..end) {
+        for brand in compat.chunks_exact(4) {
+            if brand == b"avif" || brand == b"avis" {
+                has_avif = true;
+            } else if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx") {
+                has_heic = true;
+            }
+        }
+    }
+    has_avif || (major == b"mif1" && !has_heic)
 }
 
 fn preflight_png(
@@ -1520,6 +1592,32 @@ fn preflight_isobmff(
             Some(0),
         ));
     }
+    if state.has_high_bitdepth && state.estimated_live_bytes > 0 {
+        let hi_live = state.estimated_live_bytes.checked_mul(2).ok_or_else(|| {
+            ImgError::overflow(
+                "isobmff_high_bitdepth_live_bytes",
+                Some(state.estimated_live_bytes),
+                Some(2),
+            )
+        })?;
+        budget.check_alloc_bytes(hi_live)?;
+        state.estimated_live_bytes = hi_live;
+    }
+    if is_complete && state.estimated_live_bytes > 64 * 1024 {
+        budget.check_decompressed_ratio(src.len() as u64, state.estimated_live_bytes)?;
+    }
+    check_iref_acyclic(
+        &mut state.dimg_edges,
+        budget.max_recursion_depth,
+        state.iref_offset,
+        guard.steps(),
+    )?;
+    check_iref_acyclic(
+        &mut state.auxl_edges,
+        budget.max_recursion_depth,
+        state.iref_offset,
+        guard.steps(),
+    )?;
     Ok(PreflightReport {
         container: ContainerKind::Isobmff,
         width: state.width,
@@ -1535,12 +1633,18 @@ fn preflight_isobmff(
 #[derive(Default)]
 struct IsobmffScanState {
     saw_ftyp: bool,
+    in_meta: bool,
+    has_high_bitdepth: bool,
     width: Option<u32>,
     height: Option<u32>,
     estimated_live_bytes: u64,
     frames: u32,
     metadata_bytes: u64,
     jxl_header_checked: bool,
+    iref_offset: u64,
+    total_iref_refs: u32,
+    dimg_edges: Vec<(u32, u32)>,
+    auxl_edges: Vec<(u32, u32)>,
 }
 
 fn scan_isobmff_boxes(
@@ -1705,18 +1809,54 @@ fn scan_isobmff_boxes(
                     state.jxl_header_checked = true;
                 }
             }
+            b"av1C" => {
+                if payload_len >= 4 {
+                    let rec = payload.peek_bytes(4)?;
+                    if (rec[2] & 0x60) != 0 {
+                        state.has_high_bitdepth = true;
+                    }
+                }
+            }
+            b"colr" => {
+                if payload_len >= 4 {
+                    let ctype = payload.peek_bytes(4)?;
+                    if ctype == b"prof" || ctype == b"rICC" {
+                        state.metadata_bytes = state
+                            .metadata_bytes
+                            .saturating_add(payload_u64.saturating_sub(4));
+                        budget.check_metadata_bytes(state.metadata_bytes)?;
+                    }
+                }
+            }
             b"Exif" | b"xml " => {
                 state.metadata_bytes = state.metadata_bytes.saturating_add(payload_u64);
                 budget.check_metadata_bytes(state.metadata_bytes)?;
             }
             b"meta" => {
+                if state.in_meta {
+                    let step = guard.steps();
+                    let depth = guard.depth();
+                    guard.leave();
+                    return Err(ImgError::CycleDetected {
+                        offset: box_offset,
+                        step,
+                        depth,
+                        limit: Some(u64::from(budget.max_recursion_depth)),
+                    });
+                }
                 if payload_len >= 4 {
                     let _fullbox_header = payload.read_u32_be()?;
-                    scan_isobmff_boxes(&mut payload, budget, guard, state, true)?;
+                    state.in_meta = true;
+                    let res = scan_isobmff_boxes(&mut payload, budget, guard, state, true);
+                    state.in_meta = false;
+                    res?;
                 }
             }
-            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"iprp" | b"ipco" | b"iref"
-            | b"dinf" | b"udta" => {
+            b"iref" => {
+                check_isobmff_iref(&mut payload, box_offset, budget, guard, state)?;
+            }
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"iprp" | b"ipco" | b"dinf"
+            | b"udta" => {
                 scan_isobmff_boxes(&mut payload, budget, guard, state, true)?;
             }
             _ => {}
@@ -3016,4 +3156,1416 @@ fn preflight_webp(
             Some(12),
         )),
     }
+}
+
+/// Hard cap on tracked `iref` edges during preflight so live memory stays strictly `< 64 KiB`.
+const MAX_PREFLIGHT_IREF_EDGES: usize = 2_048;
+
+fn check_isobmff_iref(
+    payload: &mut SafeCursor<'_>,
+    iref_offset: u64,
+    budget: &ResourceBudget,
+    guard: &mut CycleGuard,
+    state: &mut IsobmffScanState,
+) -> ImgResult<()> {
+    if payload.remaining() < 4 {
+        return Err(ImgError::malformed(
+            "truncated ISOBMFF iref FullBox header",
+            Some(iref_offset),
+        ));
+    }
+    let version = payload.read_u8()?;
+    let _flags = payload.read_array::<3>()?;
+    if version > 1 {
+        return Err(ImgError::malformed(
+            format!("unsupported ISOBMFF iref version {version}"),
+            Some(iref_offset),
+        ));
+    }
+    state.iref_offset = iref_offset;
+    while !payload.is_empty() {
+        let ref_offset = payload.stream_offset();
+        let size32 = payload.read_u32_be()?;
+        let ref_type = payload.read_array::<4>()?;
+        let (box_size, header_bytes) = if size32 == 1 {
+            (payload.read_u64_be()?, 16u64)
+        } else if size32 == 0 {
+            let rem = (payload.remaining() as u64).checked_add(8).ok_or_else(|| {
+                ImgError::overflow(
+                    "iref_eof_box_size",
+                    Some(payload.remaining() as u64),
+                    Some(8),
+                )
+            })?;
+            (rem, 8u64)
+        } else {
+            (u64::from(size32), 8u64)
+        };
+        let _end = guard.enter_box(ref_offset, box_size, header_bytes)?;
+        let body_u64 = box_size - header_bytes;
+        if (payload.remaining() as u64) < body_u64 {
+            guard.leave();
+            return Err(ImgError::malformed_bounds(
+                "truncated ISOBMFF iref entry payload",
+                Some(ref_offset),
+                body_u64,
+                payload.remaining() as u64,
+            ));
+        }
+        let body_len = usize::try_from(body_u64)
+            .map_err(|_| ImgError::overflow("iref_body_usize", Some(body_u64), None))?;
+        let mut entry = payload.sub_cursor(body_len)?;
+        let from_id = if version == 0 {
+            u32::from(entry.read_u16_be()?)
+        } else {
+            entry.read_u32_be()?
+        };
+        let ref_count = entry.read_u16_be()?;
+        state.total_iref_refs = state
+            .total_iref_refs
+            .checked_add(u32::from(ref_count))
+            .ok_or_else(|| {
+                ImgError::budget_exceeded(
+                    BudgetKind::IfdEntries,
+                    u64::from(budget.max_ifd_entries),
+                    u64::from(u32::MAX),
+                )
+            })?;
+        budget.check_ifd_entries(state.total_iref_refs)?;
+        for _ in 0..ref_count {
+            let to_id = if version == 0 {
+                u32::from(entry.read_u16_be()?)
+            } else {
+                entry.read_u32_be()?
+            };
+            if from_id == to_id {
+                let step = guard.steps();
+                let depth = guard.depth();
+                guard.leave();
+                return Err(ImgError::CycleDetected {
+                    offset: ref_offset,
+                    step,
+                    depth,
+                    limit: Some(u64::from(budget.max_recursion_depth)),
+                });
+            }
+            // Track `dimg` and `auxl` separately so valid premultiplied AVIFs
+            // (`auxl: alpha -> primary` plus `prem: primary -> alpha`) are not flagged.
+            match &ref_type {
+                b"dimg" if state.dimg_edges.len() < MAX_PREFLIGHT_IREF_EDGES => {
+                    state.dimg_edges.push((from_id, to_id));
+                }
+                b"auxl" if state.auxl_edges.len() < MAX_PREFLIGHT_IREF_EDGES => {
+                    state.auxl_edges.push((from_id, to_id));
+                }
+                _ => {}
+            }
+        }
+        guard.leave();
+        if size32 == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Iterative 3-color DFS over a bounded directed edge list to reject `iref` cycles and
+/// chains deeper than `max_depth` without recursive stack growth.
+fn check_iref_acyclic(
+    edges: &mut Vec<(u32, u32)>,
+    max_depth: u32,
+    offset: u64,
+    base_step: u64,
+) -> ImgResult<()> {
+    if edges.is_empty() {
+        return Ok(());
+    }
+    edges.sort_unstable();
+    edges.dedup();
+
+    // Compact table of unique source nodes with their `(start, end)` slice in `edges`.
+    let mut sources: Vec<(u32, u32, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < edges.len() {
+        let from = edges[i].0;
+        let start = i;
+        while i < edges.len() && edges[i].0 == from {
+            i += 1;
+        }
+        sources.push((from, start as u32, i as u32));
+    }
+
+    // 0 = unvisited, 1 = on active stack, 2 = finished.
+    let mut color = vec![0u8; sources.len()];
+    let mut stack: Vec<(usize, u32)> = Vec::new();
+    let mut step = base_step;
+
+    for root in 0..sources.len() {
+        if color[root] != 0 {
+            continue;
+        }
+        color[root] = 1;
+        stack.push((root, sources[root].1));
+        while let Some((node_idx, edge_idx)) = stack.last_mut() {
+            let end = sources[*node_idx].2;
+            if *edge_idx >= end {
+                color[*node_idx] = 2;
+                stack.pop();
+                continue;
+            }
+            let to_id = edges[*edge_idx as usize].1;
+            *edge_idx += 1;
+            step = step.saturating_add(1);
+            if let Ok(next_idx) = sources.binary_search_by_key(&to_id, |&(id, _, _)| id) {
+                match color[next_idx] {
+                    1 => {
+                        return Err(ImgError::CycleDetected {
+                            offset,
+                            step,
+                            depth: stack.len() as u32,
+                            limit: Some(u64::from(max_depth)),
+                        });
+                    }
+                    0 => {
+                        let next_depth = (stack.len() as u32).saturating_add(1);
+                        if next_depth > max_depth {
+                            return Err(ImgError::budget_exceeded_at(
+                                BudgetKind::RecursionDepth,
+                                u64::from(max_depth),
+                                u64::from(next_depth),
+                                offset,
+                                "ISOBMFF iref reference chain exceeds max_recursion_depth",
+                            ));
+                        }
+                        color[next_idx] = 1;
+                        stack.push((next_idx, sources[next_idx].1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// BMP, TGA, Radiance HDR, and ICO header parsers & preflight guards
+// ============================================================================
+
+/// BMP compression mode validated during preflight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BmpCompression {
+    Rgb,
+    Rle8,
+    Rle4,
+    Bitfields,
+    AlphaBitfields,
+}
+
+/// Validated BMP DIB header shared between [`preflight_bmp`], [`preflight_ico`], and `bmp_codec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BmpDibHeader {
+    pub width: u32,
+    pub height: u32,
+    pub bpp: u16,
+    pub compression: BmpCompression,
+    pub palette_offset: usize,
+    pub palette_entry_size: usize,
+    pub palette_count: u32,
+    pub explicit_clr_used: bool,
+    pub has_alpha: bool,
+    pub row_stride: u64,
+    pub metadata_bytes: u64,
+    #[cfg(feature = "bmp")]
+    pub top_down: bool,
+    #[cfg(feature = "bmp")]
+    pub masks: [u32; 4],
+}
+
+fn validate_bmp_mask(mask: u32, bpp: u16, offset: u64) -> ImgResult<()> {
+    if mask == 0 {
+        return Ok(());
+    }
+    if bpp == 16 && mask > 0xFFFF {
+        return Err(ImgError::malformed(
+            format!("16-bpp BMP bitfield mask 0x{mask:08X} exceeds 16 bits"),
+            Some(offset),
+        ));
+    }
+    let shifted = mask >> mask.trailing_zeros();
+    if shifted & shifted.wrapping_add(1) != 0 {
+        return Err(ImgError::malformed(
+            format!("non-contiguous BMP bitfield mask 0x{mask:08X}"),
+            Some(offset),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse and validate a BMP DIB header starting at `dib[0]` (stream offset `base_offset`).
+///
+/// When `is_ico` is `true`, the DIB stores doubled height (`2 * h` for XOR + AND masks) and must
+/// be strictly positive and even; the returned `height` is the single-image height `h`.
+pub(crate) fn parse_bmp_dib_header(
+    dib: &[u8],
+    base_offset: u64,
+    is_ico: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<BmpDibHeader> {
+    let mut cur = SafeCursor::with_base_offset(dib, base_offset);
+    let dib_size = cur.read_u32_le()?;
+    if !matches!(dib_size, 12 | 40 | 52 | 56 | 108 | 124) {
+        if dib_size < 12 {
+            return Err(ImgError::malformed_bounds(
+                "BMP DIB header size too small",
+                Some(base_offset),
+                12,
+                u64::from(dib_size),
+            ));
+        }
+        return Err(ImgError::unsupported(
+            format!("unsupported BMP DIB header size {dib_size}"),
+            Some(base_offset),
+        ));
+    }
+    let dib_len = dib_size as usize;
+    if dib.len() < dib_len {
+        return Err(ImgError::malformed_bounds(
+            "truncated BMP DIB header",
+            Some(base_offset),
+            u64::from(dib_size),
+            dib.len() as u64,
+        ));
+    }
+
+    let (
+        width,
+        height,
+        top_down,
+        bpp,
+        compression,
+        clr_used,
+        palette_entry_size,
+        mut metadata_bytes,
+    ) = if dib_size == 12 {
+        let w = u32::from(cur.read_u16_le()?);
+        let raw_h = u32::from(cur.read_u16_le()?);
+        let planes = cur.read_u16_le()?;
+        let bpp = cur.read_u16_le()?;
+        if planes != 1 {
+            return Err(ImgError::malformed(
+                format!("invalid BMP planes count {planes} (expected 1)"),
+                Some(base_offset + 8),
+            ));
+        }
+        let h = if is_ico {
+            if raw_h == 0 || raw_h % 2 != 0 {
+                return Err(ImgError::malformed(
+                    format!("ICO BMP DIB height must be positive and even, got {raw_h}"),
+                    Some(base_offset + 6),
+                ));
+            }
+            raw_h / 2
+        } else {
+            raw_h
+        };
+        (w, h, false, bpp, BmpCompression::Rgb, 0u32, 3usize, 0u64)
+    } else {
+        let raw_w = cur.read_i32_le()?;
+        let raw_h = cur.read_i32_le()?;
+        let planes = cur.read_u16_le()?;
+        let bpp = cur.read_u16_le()?;
+        let comp_raw = cur.read_u32_le()?;
+        let _image_size = cur.read_u32_le()?;
+        let _x_ppm = cur.read_i32_le()?;
+        let _y_ppm = cur.read_i32_le()?;
+        let clr_used = cur.read_u32_le()?;
+        let _clr_important = cur.read_u32_le()?;
+
+        if raw_w <= 0 {
+            return Err(ImgError::malformed(
+                format!("BMP width must be strictly positive, got {raw_w}"),
+                Some(base_offset + 4),
+            ));
+        }
+        let (h, top_down) = if is_ico {
+            if raw_h <= 0 || raw_h % 2 != 0 {
+                return Err(ImgError::malformed(
+                    format!("ICO BMP DIB height must be positive and even, got {raw_h}"),
+                    Some(base_offset + 8),
+                ));
+            }
+            ((raw_h as u32) / 2, false)
+        } else {
+            if raw_h == 0 {
+                return Err(ImgError::malformed(
+                    "BMP height must be non-zero",
+                    Some(base_offset + 8),
+                ));
+            }
+            let abs_h = raw_h.checked_abs().ok_or_else(|| {
+                ImgError::overflow("bmp_height_abs", Some(raw_h as u32 as u64), None)
+            })?;
+            (abs_h as u32, raw_h < 0)
+        };
+        if planes != 1 {
+            return Err(ImgError::malformed(
+                format!("invalid BMP planes count {planes} (expected 1)"),
+                Some(base_offset + 12),
+            ));
+        }
+        let compression = match comp_raw {
+            0 => BmpCompression::Rgb,
+            1 => BmpCompression::Rle8,
+            2 => BmpCompression::Rle4,
+            3 => BmpCompression::Bitfields,
+            6 => BmpCompression::AlphaBitfields,
+            other => {
+                return Err(ImgError::unsupported(
+                    format!("unsupported BMP compression mode {other}"),
+                    Some(base_offset + 16),
+                ));
+            }
+        };
+        let meta = if dib_size == 124 {
+            let profile_size = u32::from_le_bytes([dib[116], dib[117], dib[118], dib[119]]);
+            u64::from(profile_size)
+        } else {
+            0
+        };
+        (
+            raw_w as u32,
+            h,
+            top_down,
+            bpp,
+            compression,
+            clr_used,
+            4usize,
+            meta,
+        )
+    };
+
+    if !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
+        return Err(ImgError::malformed(
+            format!("invalid or unsupported BMP bit count {bpp}"),
+            Some(base_offset),
+        ));
+    }
+    match compression {
+        BmpCompression::Rgb => {}
+        BmpCompression::Rle8 => {
+            if bpp != 8 || top_down || is_ico {
+                return Err(ImgError::malformed(
+                    "BMP BI_RLE8 requires bottom-up 8-bpp standalone BMP",
+                    Some(base_offset + 16),
+                ));
+            }
+        }
+        BmpCompression::Rle4 => {
+            if bpp != 4 || top_down || is_ico {
+                return Err(ImgError::malformed(
+                    "BMP BI_RLE4 requires bottom-up 4-bpp standalone BMP",
+                    Some(base_offset + 16),
+                ));
+            }
+        }
+        BmpCompression::Bitfields | BmpCompression::AlphaBitfields => {
+            if !matches!(bpp, 16 | 32) {
+                return Err(ImgError::malformed(
+                    format!("BMP BI_BITFIELDS requires 16 or 32 bpp, got {bpp}"),
+                    Some(base_offset + 16),
+                ));
+            }
+        }
+    }
+
+    // Reject palette bombs (biClrUsed > 256, or > 1<<bpp for indexed formats).
+    let (palette_count, explicit_clr_used) = if bpp <= 8 {
+        let max_pal = 1u32 << bpp;
+        if clr_used > max_pal {
+            return Err(ImgError::malformed_bounds(
+                "BMP biClrUsed exceeds maximum palette entries for bit depth",
+                Some(base_offset + 32),
+                u64::from(max_pal),
+                u64::from(clr_used),
+            ));
+        }
+        if clr_used == 0 {
+            (max_pal, false)
+        } else {
+            (clr_used, true)
+        }
+    } else {
+        if clr_used > 256 {
+            return Err(ImgError::malformed_bounds(
+                "BMP biClrUsed exceeds 256-entry palette cap",
+                Some(base_offset + 32),
+                256,
+                u64::from(clr_used),
+            ));
+        }
+        (clr_used, clr_used > 0)
+    };
+
+    let mut palette_offset = dib_len;
+    let masks = match compression {
+        BmpCompression::Bitfields | BmpCompression::AlphaBitfields => {
+            let need_alpha_ext = compression == BmpCompression::AlphaBitfields;
+            let (r, g, b, a) = if dib_size == 40 {
+                let extra = if need_alpha_ext { 16usize } else { 12usize };
+                if dib.len() < 40 + extra {
+                    return Err(ImgError::malformed_bounds(
+                        "truncated BMP bitfield masks",
+                        Some(base_offset + 40),
+                        (40 + extra) as u64,
+                        dib.len() as u64,
+                    ));
+                }
+                palette_offset = 40 + extra;
+                let r = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
+                let g = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
+                let b = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
+                let a = if need_alpha_ext {
+                    u32::from_le_bytes([dib[52], dib[53], dib[54], dib[55]])
+                } else {
+                    0
+                };
+                (r, g, b, a)
+            } else if dib_size == 52 {
+                let r = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
+                let g = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
+                let b = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
+                (r, g, b, 0)
+            } else {
+                let r = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
+                let g = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
+                let b = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
+                let a = u32::from_le_bytes([dib[52], dib[53], dib[54], dib[55]]);
+                (r, g, b, a)
+            };
+            for m in [r, g, b, a] {
+                validate_bmp_mask(m, bpp, base_offset + 40)?;
+            }
+            [r, g, b, a]
+        }
+        BmpCompression::Rgb if bpp == 16 => [0x7C00, 0x03E0, 0x001F, 0],
+        BmpCompression::Rgb if bpp == 32 => [
+            0x00FF_0000,
+            0x0000_FF00,
+            0x0000_00FF,
+            if is_ico { 0xFF00_0000 } else { 0 },
+        ],
+        _ => [0, 0, 0, 0],
+    };
+
+    let has_alpha = is_ico || masks[3] != 0;
+    let palette_bytes = u64::from(palette_count) * (palette_entry_size as u64);
+    metadata_bytes = metadata_bytes.saturating_add(palette_bytes);
+    budget.check_metadata_bytes(metadata_bytes)?;
+
+    let pixels = budget.check_dimensions(width, height)?;
+    let out_bpp = if has_alpha { 4u64 } else { 3u64 };
+    let live_bytes = pixels
+        .checked_mul(out_bpp)
+        .ok_or_else(|| ImgError::overflow("bmp_live_bytes", Some(pixels), Some(out_bpp)))?;
+    budget.check_alloc_bytes(live_bytes)?;
+
+    let row_bits = u64::from(width)
+        .checked_mul(u64::from(bpp))
+        .ok_or_else(|| {
+            ImgError::overflow("bmp_row_bits", Some(u64::from(width)), Some(u64::from(bpp)))
+        })?;
+    let row_stride = row_bits
+        .div_ceil(32)
+        .checked_mul(4)
+        .ok_or_else(|| ImgError::overflow("bmp_row_stride", Some(row_bits), Some(4)))?;
+
+    Ok(BmpDibHeader {
+        width,
+        height,
+        bpp,
+        compression,
+        palette_offset,
+        palette_entry_size,
+        palette_count,
+        explicit_clr_used,
+        has_alpha,
+        row_stride,
+        metadata_bytes,
+        #[cfg(feature = "bmp")]
+        top_down,
+        #[cfg(feature = "bmp")]
+        masks,
+    })
+}
+
+fn preflight_bmp(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    if src.len() < 18 {
+        if !is_complete {
+            return Ok(PreflightReport {
+                container: ContainerKind::Bmp,
+                width: None,
+                height: None,
+                estimated_live_bytes: 0,
+                frames: 1,
+                progressive_scans: 0,
+                metadata_bytes: 0,
+                chunks_or_boxes_inspected: 0,
+            });
+        }
+        return Err(ImgError::malformed_bounds(
+            "truncated BMP header",
+            Some(0),
+            18,
+            src.len() as u64,
+        ));
+    }
+    if &src[0..2] != b"BM" {
+        return Err(ImgError::malformed("invalid BMP signature", Some(0)));
+    }
+    let data_offset = u64::from(u32::from_le_bytes([src[10], src[11], src[12], src[13]]));
+    let dib_size = u32::from_le_bytes([src[14], src[15], src[16], src[17]]);
+    if !is_complete && matches!(dib_size, 12 | 40 | 52 | 56 | 108 | 124) {
+        let need = 14 + dib_size as usize;
+        let need_masks = dib_size == 40
+            && src.len() >= 34
+            && matches!(
+                u32::from_le_bytes([src[30], src[31], src[32], src[33]]),
+                3 | 6
+            );
+        if src.len() < need || (need_masks && src.len() < need + 16) {
+            return Ok(PreflightReport {
+                container: ContainerKind::Bmp,
+                width: None,
+                height: None,
+                estimated_live_bytes: 0,
+                frames: 1,
+                progressive_scans: 0,
+                metadata_bytes: 0,
+                chunks_or_boxes_inspected: 1,
+            });
+        }
+    }
+    let hdr = parse_bmp_dib_header(&src[14..], 14, false, budget)?;
+    let min_data_off = 14u64 + hdr.palette_offset as u64;
+    if data_offset < min_data_off {
+        return Err(ImgError::malformed_bounds(
+            "BMP pixel data offset overlaps header",
+            Some(10),
+            min_data_off,
+            data_offset,
+        ));
+    }
+    if hdr.explicit_clr_used && hdr.bpp <= 8 {
+        let needed_pal =
+            min_data_off + u64::from(hdr.palette_count) * hdr.palette_entry_size as u64;
+        if data_offset < needed_pal {
+            return Err(ImgError::malformed_bounds(
+                "BMP pixel data offset overlaps declared palette",
+                Some(10),
+                needed_pal,
+                data_offset,
+            ));
+        }
+    }
+    let out_bpp = if hdr.has_alpha { 4u64 } else { 3u64 };
+    let live_bytes = u64::from(hdr.width) * u64::from(hdr.height) * out_bpp;
+
+    if is_complete {
+        if data_offset > src.len() as u64 {
+            return Err(ImgError::malformed_bounds(
+                "BMP pixel data offset past end of input",
+                Some(10),
+                src.len() as u64,
+                data_offset,
+            ));
+        }
+        let avail = (src.len() as u64) - data_offset;
+        match hdr.compression {
+            BmpCompression::Rle8 | BmpCompression::Rle4 => {
+                if live_bytes > 64 * 1024 {
+                    budget.check_decompressed_ratio(avail, live_bytes)?;
+                }
+            }
+            BmpCompression::Rgb | BmpCompression::Bitfields | BmpCompression::AlphaBitfields => {
+                let required = hdr
+                    .row_stride
+                    .checked_mul(u64::from(hdr.height))
+                    .ok_or_else(|| {
+                        ImgError::overflow(
+                            "bmp_raw_bytes",
+                            Some(hdr.row_stride),
+                            Some(u64::from(hdr.height)),
+                        )
+                    })?;
+                if avail < required {
+                    return Err(ImgError::malformed_bounds(
+                        "truncated BMP pixel payload",
+                        Some(data_offset),
+                        required,
+                        avail,
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(PreflightReport {
+        container: ContainerKind::Bmp,
+        width: Some(hdr.width),
+        height: Some(hdr.height),
+        estimated_live_bytes: live_bytes,
+        frames: 1,
+        progressive_scans: 0,
+        metadata_bytes: hdr.metadata_bytes,
+        chunks_or_boxes_inspected: 2,
+    })
+}
+
+/// Validated TGA 18-byte header shared between [`preflight_tga`] and `tga_codec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TgaHeader {
+    pub width: u32,
+    pub height: u32,
+    pub is_rle: bool,
+    pub bytes_per_src_pixel: usize,
+    pub out_channels: usize,
+    pub data_offset: usize,
+    pub metadata_bytes: u64,
+    #[cfg(feature = "tga")]
+    pub is_color_mapped: bool,
+    #[cfg(feature = "tga")]
+    pub is_grayscale: bool,
+    #[cfg(feature = "tga")]
+    pub cmap_offset: usize,
+    #[cfg(feature = "tga")]
+    pub cmap_origin: u16,
+    #[cfg(feature = "tga")]
+    pub cmap_len: u16,
+    #[cfg(feature = "tga")]
+    pub cmap_depth: u8,
+    #[cfg(feature = "tga")]
+    pub pixel_depth: u8,
+    #[cfg(feature = "tga")]
+    pub right_to_left: bool,
+    #[cfg(feature = "tga")]
+    pub top_to_bottom: bool,
+}
+
+pub(crate) fn parse_tga_header(src: &[u8], budget: &ResourceBudget) -> ImgResult<TgaHeader> {
+    if src.len() < 18 {
+        return Err(ImgError::malformed_bounds(
+            "truncated TGA header",
+            Some(0),
+            18,
+            src.len() as u64,
+        ));
+    }
+    let mut cur = SafeCursor::new(src);
+    let id_len = cur.read_u8()?;
+    let color_map_type = cur.read_u8()?;
+    let image_type = cur.read_u8()?;
+    let cmap_origin = cur.read_u16_le()?;
+    let cmap_len = cur.read_u16_le()?;
+    let cmap_depth = cur.read_u8()?;
+    let _x_origin = cur.read_u16_le()?;
+    let _y_origin = cur.read_u16_le()?;
+    let width = u32::from(cur.read_u16_le()?);
+    let height = u32::from(cur.read_u16_le()?);
+    let pixel_depth = cur.read_u8()?;
+    let descriptor = cur.read_u8()?;
+
+    if color_map_type > 1 {
+        return Err(ImgError::malformed(
+            format!("invalid TGA color_map_type {color_map_type}"),
+            Some(1),
+        ));
+    }
+    let (is_color_mapped, is_grayscale, is_rle) = match image_type {
+        1 => (true, false, false),
+        2 => (false, false, false),
+        3 => (false, true, false),
+        9 => (true, false, true),
+        10 => (false, false, true),
+        11 => (false, true, true),
+        other => {
+            return Err(ImgError::unsupported(
+                format!("unsupported TGA image type {other}"),
+                Some(2),
+            ));
+        }
+    };
+    if (descriptor & 0xC0) != 0 {
+        return Err(ImgError::unsupported(
+            "unsupported interleaved TGA image descriptor",
+            Some(17),
+        ));
+    }
+    let attr_bits = descriptor & 0x0F;
+
+    let cmap_bytes = if color_map_type == 1 {
+        if cmap_len == 0 {
+            if is_color_mapped {
+                return Err(ImgError::malformed(
+                    "color-mapped TGA has empty color map",
+                    Some(5),
+                ));
+            }
+            0usize
+        } else {
+            if !matches!(cmap_depth, 15 | 16 | 24 | 32) {
+                return Err(ImgError::unsupported(
+                    format!("unsupported TGA color map entry depth {cmap_depth}"),
+                    Some(7),
+                ));
+            }
+            if is_color_mapped && (u32::from(cmap_origin) + u32::from(cmap_len) > 256) {
+                return Err(ImgError::malformed_bounds(
+                    "TGA 8-bit color map exceeds 256 entries",
+                    Some(5),
+                    256,
+                    u64::from(cmap_origin) + u64::from(cmap_len),
+                ));
+            }
+            let entry_bytes = usize::from(cmap_depth).div_ceil(8);
+            usize::from(cmap_len) * entry_bytes
+        }
+    } else {
+        if is_color_mapped {
+            return Err(ImgError::malformed(
+                "color-mapped TGA missing color map (color_map_type == 0)",
+                Some(1),
+            ));
+        }
+        0usize
+    };
+
+    let (bytes_per_src_pixel, out_channels) = if is_color_mapped {
+        if pixel_depth != 8 {
+            return Err(ImgError::unsupported(
+                format!("unsupported color-mapped TGA index depth {pixel_depth} (expected 8)"),
+                Some(16),
+            ));
+        }
+        let ch = match cmap_depth {
+            15 | 16 | 24 => 3,
+            32 => 4,
+            _ => {
+                return Err(ImgError::unsupported(
+                    format!("unsupported TGA color map depth {cmap_depth}"),
+                    Some(7),
+                ));
+            }
+        };
+        (1usize, ch)
+    } else if is_grayscale {
+        match (pixel_depth, attr_bits) {
+            (8, 0 | 8) => (1usize, 1usize),
+            (16, 8) => (2usize, 2usize),
+            _ => {
+                return Err(ImgError::unsupported(
+                    format!(
+                        "unsupported grayscale TGA depth {pixel_depth} with {attr_bits} attribute bits"
+                    ),
+                    Some(16),
+                ));
+            }
+        }
+    } else {
+        match (pixel_depth, attr_bits) {
+            (15, 0) | (16, 0 | 1) => (2usize, 3usize),
+            (24, 0) => (3usize, 3usize),
+            (32, 0 | 8) => (4usize, 4usize),
+            _ => {
+                return Err(ImgError::unsupported(
+                    format!(
+                        "unsupported true-color TGA depth {pixel_depth} with {attr_bits} attribute bits"
+                    ),
+                    Some(16),
+                ));
+            }
+        }
+    };
+
+    let cmap_offset = 18usize + usize::from(id_len);
+    let data_offset = cmap_offset + cmap_bytes;
+    let metadata_bytes = (usize::from(id_len) + cmap_bytes) as u64;
+    budget.check_metadata_bytes(metadata_bytes)?;
+
+    let pixels = budget.check_dimensions(width, height)?;
+    let live_bytes = pixels.checked_mul(out_channels as u64).ok_or_else(|| {
+        ImgError::overflow("tga_live_bytes", Some(pixels), Some(out_channels as u64))
+    })?;
+    budget.check_alloc_bytes(live_bytes)?;
+
+    Ok(TgaHeader {
+        width,
+        height,
+        is_rle,
+        bytes_per_src_pixel,
+        out_channels,
+        data_offset,
+        metadata_bytes,
+        #[cfg(feature = "tga")]
+        is_color_mapped,
+        #[cfg(feature = "tga")]
+        is_grayscale,
+        #[cfg(feature = "tga")]
+        cmap_offset,
+        #[cfg(feature = "tga")]
+        cmap_origin,
+        #[cfg(feature = "tga")]
+        cmap_len,
+        #[cfg(feature = "tga")]
+        cmap_depth,
+        #[cfg(feature = "tga")]
+        pixel_depth,
+        #[cfg(feature = "tga")]
+        right_to_left: (descriptor & 0x10) != 0,
+        #[cfg(feature = "tga")]
+        top_to_bottom: (descriptor & 0x20) != 0,
+    })
+}
+
+pub(crate) fn preflight_tga(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    if !is_complete && src.len() < 18 {
+        return Ok(PreflightReport {
+            container: ContainerKind::Tga,
+            width: None,
+            height: None,
+            estimated_live_bytes: 0,
+            frames: 1,
+            progressive_scans: 0,
+            metadata_bytes: 0,
+            chunks_or_boxes_inspected: 0,
+        });
+    }
+    let hdr = parse_tga_header(src, budget)?;
+    let pixels = u64::from(hdr.width) * u64::from(hdr.height);
+    let live_bytes = pixels * (hdr.out_channels as u64);
+
+    if is_complete {
+        if hdr.data_offset > src.len() {
+            return Err(ImgError::malformed_bounds(
+                "truncated TGA ID or color map",
+                Some(18),
+                hdr.data_offset as u64,
+                src.len() as u64,
+            ));
+        }
+        let avail = (src.len() - hdr.data_offset) as u64;
+        if hdr.is_rle {
+            if live_bytes > 64 * 1024 {
+                budget.check_decompressed_ratio(avail, live_bytes)?;
+            }
+        } else {
+            let required = pixels
+                .checked_mul(hdr.bytes_per_src_pixel as u64)
+                .ok_or_else(|| {
+                    ImgError::overflow(
+                        "tga_raw_bytes",
+                        Some(pixels),
+                        Some(hdr.bytes_per_src_pixel as u64),
+                    )
+                })?;
+            if avail < required {
+                return Err(ImgError::malformed_bounds(
+                    "truncated TGA pixel payload",
+                    Some(hdr.data_offset as u64),
+                    required,
+                    avail,
+                ));
+            }
+        }
+    }
+
+    Ok(PreflightReport {
+        container: ContainerKind::Tga,
+        width: Some(hdr.width),
+        height: Some(hdr.height),
+        estimated_live_bytes: live_bytes,
+        frames: 1,
+        progressive_scans: 0,
+        metadata_bytes: hdr.metadata_bytes,
+        chunks_or_boxes_inspected: 1,
+    })
+}
+
+/// Maximum single line length accepted in a Radiance HDR header.
+const MAX_HDR_LINE_BYTES: usize = 4_096;
+
+/// Radiance HDR pixel encoding declared by `FORMAT=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HdrEncoding {
+    Rgbe,
+    Xyze,
+}
+
+/// Validated Radiance HDR header shared between [`preflight_hdr`] and `hdr_codec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HdrHeader {
+    pub width: u32,
+    pub height: u32,
+    pub data_offset: usize,
+    pub metadata_bytes: u64,
+    pub lines_inspected: u64,
+    #[cfg(feature = "hdr")]
+    pub encoding: HdrEncoding,
+    #[cfg(feature = "hdr")]
+    pub y_major: bool,
+    #[cfg(feature = "hdr")]
+    pub flip_x: bool,
+    #[cfg(feature = "hdr")]
+    pub flip_y: bool,
+}
+
+fn read_hdr_line<'a>(src: &'a [u8], pos: &mut usize) -> ImgResult<Option<&'a [u8]>> {
+    let start = *pos;
+    let rem = &src[start..];
+    let scan_len = rem.len().min(MAX_HDR_LINE_BYTES + 1);
+    if let Some(nl) = rem[..scan_len].iter().position(|&b| b == b'\n') {
+        if nl > MAX_HDR_LINE_BYTES {
+            return Err(ImgError::malformed_bounds(
+                "Radiance HDR header line exceeds maximum length",
+                Some(start as u64),
+                MAX_HDR_LINE_BYTES as u64,
+                nl as u64,
+            ));
+        }
+        *pos = start + nl + 1;
+        let line = &rem[..nl];
+        Ok(Some(line.strip_suffix(b"\r").unwrap_or(line)))
+    } else if rem.len() > MAX_HDR_LINE_BYTES {
+        Err(ImgError::malformed_bounds(
+            "Radiance HDR header line exceeds maximum length",
+            Some(start as u64),
+            MAX_HDR_LINE_BYTES as u64,
+            rem.len() as u64,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn parse_hdr_header(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<HdrHeader>> {
+    let mut pos = 0usize;
+    let mut guard = CycleGuard::from_budget(budget);
+
+    guard.visit_offset(0)?;
+    let Some(magic) = read_hdr_line(src, &mut pos)? else {
+        if !is_complete {
+            return Ok(None);
+        }
+        return Err(ImgError::malformed(
+            "truncated Radiance HDR magic line",
+            Some(0),
+        ));
+    };
+    if magic != b"#?RADIANCE" && magic != b"#?RGBE" {
+        return Err(ImgError::malformed(
+            "invalid Radiance HDR signature (expected #?RADIANCE or #?RGBE)",
+            Some(0),
+        ));
+    }
+    budget.check_metadata_bytes(pos as u64)?;
+
+    let mut encoding = HdrEncoding::Rgbe;
+    loop {
+        let line_off = pos as u64;
+        guard.visit_offset(line_off)?;
+        let Some(line) = read_hdr_line(src, &mut pos)? else {
+            if !is_complete {
+                return Ok(None);
+            }
+            return Err(ImgError::malformed(
+                "truncated Radiance HDR header before blank separator line",
+                Some(line_off),
+            ));
+        };
+        budget.check_metadata_bytes(pos as u64)?;
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(b"#") {
+            continue;
+        }
+        if let Some(eq) = line.iter().position(|&b| b == b'=') {
+            let key = std::str::from_utf8(&line[..eq]).map(str::trim);
+            if key == Ok("FORMAT") {
+                let val = std::str::from_utf8(&line[eq + 1..])
+                    .map(str::trim)
+                    .map_err(|_| {
+                        ImgError::malformed("non-UTF-8 Radiance HDR FORMAT line", Some(line_off))
+                    })?;
+                encoding = match val {
+                    "32-bit_rle_rgbe" => HdrEncoding::Rgbe,
+                    "32-bit_rle_xyze" => HdrEncoding::Xyze,
+                    other => {
+                        return Err(ImgError::unsupported(
+                            format!("unsupported Radiance HDR FORMAT `{other}`"),
+                            Some(line_off),
+                        ));
+                    }
+                };
+            }
+        }
+    }
+
+    let res_off = pos as u64;
+    guard.visit_offset(res_off)?;
+    let Some(res_bytes) = read_hdr_line(src, &mut pos)? else {
+        if !is_complete {
+            return Ok(None);
+        }
+        return Err(ImgError::malformed(
+            "missing Radiance HDR resolution line",
+            Some(res_off),
+        ));
+    };
+    budget.check_metadata_bytes(pos as u64)?;
+
+    let res_str = std::str::from_utf8(res_bytes).map_err(|_| {
+        ImgError::malformed("non-UTF-8 Radiance HDR resolution line", Some(res_off))
+    })?;
+    let mut parts = res_str.split_ascii_whitespace();
+    let (Some(a1), Some(n1_s), Some(a2), Some(n2_s), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(ImgError::malformed(
+            "malformed Radiance HDR resolution line",
+            Some(res_off),
+        ));
+    };
+    let n1: u32 = n1_s.parse().map_err(|_| {
+        ImgError::malformed("invalid Radiance HDR primary dimension", Some(res_off))
+    })?;
+    let n2: u32 = n2_s.parse().map_err(|_| {
+        ImgError::malformed("invalid Radiance HDR secondary dimension", Some(res_off))
+    })?;
+
+    let (width, height, y_major, flip_x, flip_y) = match (a1, a2) {
+        ("-Y", "+X") => (n2, n1, true, false, false),
+        ("-Y", "-X") => (n2, n1, true, true, false),
+        ("+Y", "+X") => (n2, n1, true, false, true),
+        ("+Y", "-X") => (n2, n1, true, true, true),
+        ("+X", "-Y") => (n1, n2, false, false, false),
+        ("+X", "+Y") => (n1, n2, false, false, true),
+        ("-X", "-Y") => (n1, n2, false, true, false),
+        ("-X", "+Y") => (n1, n2, false, true, true),
+        _ => {
+            return Err(ImgError::malformed(
+                format!("invalid Radiance HDR orientation `{a1} {a2}`"),
+                Some(res_off),
+            ));
+        }
+    };
+
+    let pixels = budget.check_dimensions(width, height)?;
+    let live_bytes = pixels
+        .checked_mul(12)
+        .ok_or_else(|| ImgError::overflow("hdr_live_bytes", Some(pixels), Some(12)))?;
+    budget.check_alloc_bytes(live_bytes)?;
+
+    #[cfg(not(feature = "hdr"))]
+    let _ = (encoding, y_major, flip_x, flip_y);
+
+    Ok(Some(HdrHeader {
+        width,
+        height,
+        data_offset: pos,
+        metadata_bytes: pos as u64,
+        lines_inspected: guard.steps(),
+        #[cfg(feature = "hdr")]
+        encoding,
+        #[cfg(feature = "hdr")]
+        y_major,
+        #[cfg(feature = "hdr")]
+        flip_x,
+        #[cfg(feature = "hdr")]
+        flip_y,
+    }))
+}
+
+fn preflight_hdr(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    let Some(hdr) = parse_hdr_header(src, is_complete, budget)? else {
+        return Ok(PreflightReport {
+            container: ContainerKind::Hdr,
+            width: None,
+            height: None,
+            estimated_live_bytes: 0,
+            frames: 1,
+            progressive_scans: 0,
+            metadata_bytes: src.len() as u64,
+            chunks_or_boxes_inspected: 0,
+        });
+    };
+    let live_bytes = u64::from(hdr.width) * u64::from(hdr.height) * 12;
+    if is_complete && live_bytes > 64 * 1024 {
+        let avail = (src.len() - hdr.data_offset) as u64;
+        budget.check_decompressed_ratio(avail, live_bytes)?;
+    }
+    Ok(PreflightReport {
+        container: ContainerKind::Hdr,
+        width: Some(hdr.width),
+        height: Some(hdr.height),
+        estimated_live_bytes: live_bytes,
+        frames: 1,
+        progressive_scans: 0,
+        metadata_bytes: hdr.metadata_bytes,
+        chunks_or_boxes_inspected: hdr.lines_inspected,
+    })
+}
+
+/// Validated `ICONDIRENTRY` record shared between [`preflight_ico`] and `ico_codec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IcoDirEntry {
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_pixel: u16,
+    pub image_len: u32,
+    pub image_offset: u32,
+}
+
+pub(crate) fn parse_ico_entry(
+    cur: &mut SafeCursor<'_>,
+    dir_end: u64,
+    src_len: u64,
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<IcoDirEntry> {
+    let entry_off = cur.stream_offset();
+    let w_raw = cur.read_u8()?;
+    let h_raw = cur.read_u8()?;
+    let _color_count = cur.read_u8()?;
+    let _reserved = cur.read_u8()?;
+    let _planes = cur.read_u16_le()?;
+    let bits_per_pixel = cur.read_u16_le()?;
+    let image_len = cur.read_u32_le()?;
+    let image_offset = cur.read_u32_le()?;
+
+    if image_len == 0 {
+        return Err(ImgError::malformed(
+            "ICO directory entry has zero payload length",
+            Some(entry_off + 8),
+        ));
+    }
+    budget.check_chunk_bytes(u64::from(image_len))?;
+    if u64::from(image_offset) < dir_end {
+        return Err(ImgError::malformed_bounds(
+            "ICO entry payload offset overlaps ICONDIR header",
+            Some(entry_off + 12),
+            dir_end,
+            u64::from(image_offset),
+        ));
+    }
+    let end = u64::from(image_offset)
+        .checked_add(u64::from(image_len))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "ico_entry_end",
+                Some(u64::from(image_offset)),
+                Some(u64::from(image_len)),
+            )
+        })?;
+    if is_complete && end > src_len {
+        return Err(ImgError::malformed_bounds(
+            "ICO entry payload extends past end of input",
+            Some(entry_off + 12),
+            src_len,
+            end,
+        ));
+    }
+    let width = if w_raw == 0 { 256 } else { u32::from(w_raw) };
+    let height = if h_raw == 0 { 256 } else { u32::from(h_raw) };
+    let pixels = budget.check_dimensions(width, height)?;
+    let live = pixels
+        .checked_mul(4)
+        .ok_or_else(|| ImgError::overflow("ico_entry_live_bytes", Some(pixels), Some(4)))?;
+    budget.check_alloc_bytes(live)?;
+
+    Ok(IcoDirEntry {
+        width,
+        height,
+        bits_per_pixel,
+        image_len,
+        image_offset,
+    })
+}
+
+fn preflight_ico(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    if src.len() < 6 {
+        if !is_complete {
+            return Ok(PreflightReport {
+                container: ContainerKind::Ico,
+                width: None,
+                height: None,
+                estimated_live_bytes: 0,
+                frames: 1,
+                progressive_scans: 0,
+                metadata_bytes: 0,
+                chunks_or_boxes_inspected: 0,
+            });
+        }
+        return Err(ImgError::malformed_bounds(
+            "truncated ICO ICONDIR header",
+            Some(0),
+            6,
+            src.len() as u64,
+        ));
+    }
+    let mut cur = SafeCursor::new(src);
+    let reserved = cur.read_u16_le()?;
+    let image_type = cur.read_u16_le()?;
+    let count = cur.read_u16_le()?;
+    if reserved != 0 || image_type != 1 {
+        return Err(ImgError::malformed(
+            format!("invalid ICO ICONDIR header (reserved={reserved}, type={image_type})"),
+            Some(0),
+        ));
+    }
+    budget.check_frames(u32::from(count))?;
+    budget.check_ifd_entries(u32::from(count))?;
+    let dir_end = 6u64 + u64::from(count) * 16;
+    budget.check_metadata_bytes(dir_end)?;
+    if is_complete && (src.len() as u64) < dir_end {
+        return Err(ImgError::malformed_bounds(
+            "truncated ICO directory table",
+            Some(6),
+            dir_end,
+            src.len() as u64,
+        ));
+    }
+
+    let mut guard = CycleGuard::from_budget(budget);
+    let mut best_score: Option<(u16, u64)> = None;
+    let mut best_dims: Option<(u32, u32)> = None;
+    let mut max_live = 0u64;
+    let mut metadata_bytes = dir_end;
+
+    for _ in 0..count {
+        if !is_complete && cur.remaining() < 16 {
+            break;
+        }
+        let entry_off = cur.stream_offset();
+        guard.visit_offset(entry_off)?;
+        let entry = parse_ico_entry(&mut cur, dir_end, src.len() as u64, is_complete, budget)?;
+        let mut entry_w = entry.width;
+        let mut entry_h = entry.height;
+        let mut entry_live = u64::from(entry_w) * u64::from(entry_h) * 4;
+
+        let start = entry.image_offset as usize;
+        if start < src.len() {
+            let end = start
+                .saturating_add(entry.image_len as usize)
+                .min(src.len());
+            let entry_complete = (end - start) as u64 == u64::from(entry.image_len);
+            let payload = &src[start..end];
+            if payload.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+                let png_rep = preflight_png(payload, entry_complete, budget)?;
+                if let (Some(pw), Some(ph)) = (png_rep.width, png_rep.height) {
+                    entry_w = pw;
+                    entry_h = ph;
+                }
+                entry_live = entry_live.max(png_rep.estimated_live_bytes);
+                metadata_bytes = metadata_bytes.saturating_add(png_rep.metadata_bytes);
+                budget.check_metadata_bytes(metadata_bytes)?;
+            } else if entry_complete || payload.len() >= 124 {
+                let dib =
+                    parse_bmp_dib_header(payload, u64::from(entry.image_offset), true, budget)?;
+                entry_w = dib.width;
+                entry_h = dib.height;
+                entry_live = u64::from(dib.width) * u64::from(dib.height) * 4;
+                metadata_bytes = metadata_bytes.saturating_add(dib.metadata_bytes);
+                budget.check_metadata_bytes(metadata_bytes)?;
+                if entry_complete {
+                    let pal_bytes = u64::from(dib.palette_count) * (dib.palette_entry_size as u64);
+                    let xor_off = (dib.palette_offset as u64) + pal_bytes;
+                    let xor_bytes = dib
+                        .row_stride
+                        .checked_mul(u64::from(dib.height))
+                        .ok_or_else(|| {
+                            ImgError::overflow(
+                                "ico_xor_bytes",
+                                Some(dib.row_stride),
+                                Some(u64::from(dib.height)),
+                            )
+                        })?;
+                    let xor_end = xor_off.checked_add(xor_bytes).ok_or_else(|| {
+                        ImgError::overflow("ico_xor_end", Some(xor_off), Some(xor_bytes))
+                    })?;
+                    let and_stride = u64::from(dib.width).div_ceil(32) * 4;
+                    let and_bytes =
+                        and_stride
+                            .checked_mul(u64::from(dib.height))
+                            .ok_or_else(|| {
+                                ImgError::overflow(
+                                    "ico_and_bytes",
+                                    Some(and_stride),
+                                    Some(u64::from(dib.height)),
+                                )
+                            })?;
+                    let min_len = if dib.bpp < 32 {
+                        xor_end.checked_add(and_bytes).ok_or_else(|| {
+                            ImgError::overflow("ico_dib_total", Some(xor_end), Some(and_bytes))
+                        })?
+                    } else {
+                        xor_end
+                    };
+                    if (payload.len() as u64) < min_len {
+                        return Err(ImgError::malformed_bounds(
+                            "truncated ICO BMP DIB XOR/AND mask payload",
+                            Some(u64::from(entry.image_offset)),
+                            min_len,
+                            payload.len() as u64,
+                        ));
+                    }
+                }
+            }
+        }
+
+        max_live = max_live.max(entry_live);
+        let score = (
+            entry.bits_per_pixel,
+            u64::from(entry.width) * u64::from(entry.height),
+        );
+        if best_score.is_none_or(|cur_best| score > cur_best) {
+            best_score = Some(score);
+            best_dims = Some((entry_w, entry_h));
+        }
+    }
+
+    Ok(PreflightReport {
+        container: ContainerKind::Ico,
+        width: best_dims.map(|(w, _)| w),
+        height: best_dims.map(|(_, h)| h),
+        estimated_live_bytes: max_live,
+        frames: u32::from(count),
+        progressive_scans: 0,
+        metadata_bytes,
+        chunks_or_boxes_inspected: guard.steps(),
+    })
 }

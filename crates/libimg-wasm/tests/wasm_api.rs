@@ -48,7 +48,12 @@ fn profile_metadata_matches_enabled_features() {
         feature = "exr",
         feature = "tiff",
         feature = "dng",
-        feature = "raw"
+        feature = "raw",
+        feature = "bmp",
+        feature = "tga",
+        feature = "hdr",
+        feature = "ico",
+        feature = "avif"
     )) {
         assert_eq!(profile, "full_raw_hdr");
         assert!(codecs.contains(&"exr"));
@@ -56,6 +61,9 @@ fn profile_metadata_matches_enabled_features() {
         assert!(codecs.contains(&"dng"));
         assert!(codecs.contains(&"raw"));
         assert!(codecs.contains(&"webp"));
+        for id in ["bmp", "tga", "hdr", "ico", "avif"] {
+            assert!(codecs.contains(&id), "missing {id} in full_raw_hdr");
+        }
     } else if cfg!(all(
         feature = "webp",
         feature = "gif",
@@ -72,6 +80,9 @@ fn profile_metadata_matches_enabled_features() {
         assert!(!codecs.contains(&"exr"));
         assert!(!codecs.contains(&"tiff"));
         assert!(!codecs.contains(&"dng"));
+        for id in ["bmp", "tga", "hdr", "ico", "avif"] {
+            assert!(!codecs.contains(&id), "{id} must stay out of web_default");
+        }
     } else {
         assert_eq!(profile, "minimal");
         assert_eq!(codecs, vec!["png", "jpeg"]);
@@ -290,6 +301,105 @@ fn web_default_and_full_raw_hdr_codec_roundtrips_and_feature_gates() {
         let err = encode_from_rgba8_raw(8, 8, &opaque, "exr").unwrap_err();
         assert_eq!(err.code, "UNSUPPORTED_FEATURE");
     }
+
+    #[cfg(feature = "bmp")]
+    {
+        let bytes = encode_from_rgba8_raw(8, 8, &rgba, "bmp").unwrap();
+        assert_eq!(probe_bytes_raw(&bytes, None).unwrap().container(), "bmp");
+        let dec = decode_to_rgba8_raw(&bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "bmp");
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "bmp"))]
+    assert_eq!(
+        encode_from_rgba8_raw(8, 8, &rgba, "bmp").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+
+    #[cfg(feature = "tga")]
+    {
+        let bytes = encode_from_rgba8_raw(8, 8, &rgba, "tga").unwrap();
+        assert_eq!(probe_bytes_raw(&bytes, None).unwrap().container(), "tga");
+        let dec = decode_to_rgba8_raw(&bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "tga");
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "tga"))]
+    assert_eq!(
+        encode_from_rgba8_raw(8, 8, &rgba, "tga").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+
+    #[cfg(feature = "hdr")]
+    {
+        let bytes = encode_from_rgba8_raw(8, 8, &opaque, "hdr").unwrap();
+        assert_eq!(probe_bytes_raw(&bytes, None).unwrap().container(), "hdr");
+        let dec = decode_to_rgba8_raw(&bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "hdr");
+        assert_eq!((dec.width(), dec.height()), (8, 8));
+        // RGBE shares one 8-bit exponent across RGB in linear space (step <= max_lin / 128),
+        // plus 8-bit sRGB re-quantization when converting back to RGBA8.
+        let to_lin = |v: u8| -> f32 {
+            let s = f32::from(v) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        for (got, exp) in dec.rgba_slice().chunks_exact(4).zip(opaque.chunks_exact(4)) {
+            let max_lin = to_lin(exp[0]).max(to_lin(exp[1])).max(to_lin(exp[2]));
+            let tol = max_lin / 128.0 + 0.01;
+            for c in 0..3 {
+                let err = (to_lin(got[c]) - to_lin(exp[c])).abs();
+                assert!(
+                    err <= tol,
+                    "hdr linear roundtrip delta too large: got={} exp={} err={err} tol={tol}",
+                    got[c],
+                    exp[c]
+                );
+            }
+            assert_eq!(got[3], 255);
+        }
+    }
+    #[cfg(not(feature = "hdr"))]
+    assert_eq!(
+        encode_from_rgba8_raw(8, 8, &opaque, "hdr")
+            .unwrap_err()
+            .code,
+        "UNSUPPORTED_FEATURE"
+    );
+
+    #[cfg(feature = "ico")]
+    {
+        let bytes = encode_from_rgba8_raw(8, 8, &rgba, "ico").unwrap();
+        assert_eq!(probe_bytes_raw(&bytes, None).unwrap().container(), "ico");
+        let dec = decode_to_rgba8_raw(&bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "ico");
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "ico"))]
+    assert_eq!(
+        encode_from_rgba8_raw(8, 8, &rgba, "ico").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+
+    #[cfg(feature = "avif")]
+    {
+        let bytes = encode_from_rgba8_raw(8, 8, &rgba, "avif").unwrap();
+        assert_eq!(
+            probe_bytes_raw(&bytes, None).unwrap().container(),
+            "isobmff"
+        );
+        let dec = decode_to_rgba8_raw(&bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "avif");
+        assert_eq!((dec.width(), dec.height()), (8, 8));
+    }
+    #[cfg(not(feature = "avif"))]
+    assert_eq!(
+        encode_from_rgba8_raw(8, 8, &rgba, "avif").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
 }
 
 #[test]
@@ -338,7 +448,7 @@ fn bounds_and_overflow_guards_reject_untrusted_inputs_without_panic() {
 
     // Unknown format and unsupported encode formats
     assert_eq!(
-        encode_from_rgba8_raw(4, 4, &rgba, "avif").unwrap_err().code,
+        encode_from_rgba8_raw(4, 4, &rgba, "heic").unwrap_err().code,
         "UNSUPPORTED_FEATURE"
     );
     assert_eq!(

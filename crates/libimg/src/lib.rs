@@ -33,9 +33,13 @@ pub use stream::{
 
 #[cfg(feature = "jpeg")]
 pub use libimg_codec::decode_jpeg;
+#[cfg(feature = "avif")]
+pub use libimg_codec::{
+    AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_options,
+};
 pub use libimg_codec::{
     CodecFormat, ContainerKind, DecodedImage, PreflightReport, check_container_prefix_preflight,
-    check_container_preflight, check_source_preflight, decode_auto, encode_format,
+    check_container_preflight, check_source_preflight, decode_auto, encode_format, is_avif_brand,
     register_builtin_codecs, sniff_container,
 };
 #[cfg(feature = "gif")]
@@ -43,18 +47,28 @@ pub use libimg_codec::{
     GifDecodedFrame, GifDisposal, GifFrameInput, decode_gif, decode_gif_frames, encode_gif,
     encode_gif_frames,
 };
+#[cfg(feature = "ico")]
+pub use libimg_codec::{
+    IcoEntryInput, IcoPayloadFormat, decode_ico, decode_ico_entries, encode_ico, encode_ico_entries,
+};
 #[cfg(feature = "pnm")]
 pub use libimg_codec::{PnmKind, decode_pnm, encode_pam, encode_pnm};
 #[cfg(feature = "raw")]
 pub use libimg_codec::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
+#[cfg(feature = "bmp")]
+pub use libimg_codec::{decode_bmp, encode_bmp};
 #[cfg(feature = "dng")]
 pub use libimg_codec::{decode_dng, develop_dng, encode_dng};
 #[cfg(feature = "exr")]
 pub use libimg_codec::{decode_exr, encode_exr};
+#[cfg(feature = "hdr")]
+pub use libimg_codec::{decode_hdr, encode_hdr};
 #[cfg(feature = "png")]
 pub use libimg_codec::{decode_png, encode_png};
 #[cfg(feature = "qoi")]
 pub use libimg_codec::{decode_qoi, encode_qoi};
+#[cfg(feature = "tga")]
+pub use libimg_codec::{decode_tga, encode_tga};
 #[cfg(feature = "tiff")]
 pub use libimg_codec::{decode_tiff, decode_tiff_pages, encode_tiff};
 #[cfg(feature = "webp")]
@@ -297,6 +311,22 @@ impl ImgContext {
                 return self.decode_bytes_as(src, CodecFormat::Tiff);
             }
         }
+        // Route footer-sniffed TGA 2.0, multi-magic HDR (`#?RADIANCE`/`#?RGBE`), and
+        // multi-brand AVIF (`avif`/`avis`/`mif1`) directly when registered & enabled.
+        let direct_fmt = match report.container {
+            ContainerKind::Tga => Some(CodecFormat::Tga),
+            ContainerKind::Hdr => Some(CodecFormat::Hdr),
+            ContainerKind::Isobmff if is_avif_brand(src) => Some(CodecFormat::Avif),
+            _ => None,
+        };
+        if let Some(fmt) = direct_fmt
+            && self
+                .codecs
+                .get(fmt.id())
+                .is_some_and(|info| info.can_decode)
+        {
+            return self.decode_bytes_as(src, fmt);
+        }
         let probed = self.codecs.probe_bytes(src);
         for info in probed {
             if info.can_decode
@@ -334,6 +364,16 @@ impl ImgContext {
             CodecFormat::Gif => decode_gif(src, &self.budget),
             #[cfg(feature = "dng")]
             CodecFormat::Dng => decode_dng(src, &self.budget),
+            #[cfg(feature = "bmp")]
+            CodecFormat::Bmp => decode_bmp(src, &self.budget),
+            #[cfg(feature = "tga")]
+            CodecFormat::Tga => decode_tga(src, &self.budget),
+            #[cfg(feature = "hdr")]
+            CodecFormat::Hdr => decode_hdr(src, &self.budget),
+            #[cfg(feature = "ico")]
+            CodecFormat::Ico => decode_ico(src, &self.budget),
+            #[cfg(feature = "avif")]
+            CodecFormat::Avif => decode_avif(src, &self.budget),
             CodecFormat::Raw => Err(ImgError::unsupported(
                 "RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer",
                 None,

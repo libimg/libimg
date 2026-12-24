@@ -1,0 +1,13 @@
+id = "psd"
+display_name = "Adobe Photoshop PSD / PSB (probe-only)"
+mime_type = "image/vnd.adobe.photoshop"
+extensions = ["psd", "psb"]
+magic_offset = 0
+magic_hex = "38425053"
+seek_tier = "tier_c_minus_multi_pass"
+supports_roi = false
+supports_streaming = false
+max_bit_depth = 32
+priority = 70
+can_decode = false
+can_encode = false

@@ -1,0 +1,16 @@
+# TGA 2.0 stores its "TRUEVISION-XFILE.\0" signature in the trailing 26-byte
+# footer (detected by sniff_container); headerless TGA 1.0 uses explicit format
+# dispatch. Storing the signature avoids false-positive header matches.
+id = "tga"
+display_name = "TGA (Truevision Targa)"
+mime_type = "image/x-tga"
+extensions = ["tga", "targa"]
+magic_offset = 0
+magic_hex = "54525545564953494f4e2d5846494c452e00"
+seek_tier = "tier_b_strip_1d"
+supports_roi = false
+supports_streaming = false
+max_bit_depth = 8
+priority = 50
+can_decode = true
+can_encode = true

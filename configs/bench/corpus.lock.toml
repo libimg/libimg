@@ -323,6 +323,113 @@ cfa_pattern = "rggb"
 kind = "generate"
 generator = { type = "synthetic_dng", seed = 20261223 }
 
+[[assets]]
+asset_id = "syn_s1_gradient_bmp"
+slice = "ci_fast"
+rel_path = "synthetic/s1_gradient_256x256.bmp"
+sha256 = "6b3d1324a617de91072daad87d2c6553f3f83650e395e1478e4e91c433a412f8"
+byte_len = 196662
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "bmp"
+format_variant = "rgb_8bit"
+bitstream_tier = "B"
+width = 256
+height = 256
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_bmp", pattern = "gradient", seed = 20261224 }
+
+[[assets]]
+asset_id = "syn_s1_uialpha_tga"
+slice = "ci_fast"
+rel_path = "synthetic/s1_uialpha_256x256.tga"
+sha256 = "5ea66fbc661870ca4be98293514577bcda13d5002b6000daa58695dbb05143bf"
+byte_len = 262188
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "tga"
+format_variant = "rgba_8bit_v2"
+bitstream_tier = "B"
+width = 256
+height = 256
+channels = 4
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "straight"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_tga", pattern = "ui_alpha", seed = 20261224 }
+
+[[assets]]
+asset_id = "syn_s1_radiance_hdr"
+slice = "ci_fast"
+rel_path = "synthetic/s1_radiance_256x256.hdr"
+sha256 = "a65cc89b753e08b40545f97245071733c232501da688fc3884ab9295f3d08225"
+byte_len = 141027
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "hdr"
+format_variant = "rgbe_rle_f32"
+bitstream_tier = "C"
+width = 256
+height = 256
+channels = 3
+sample_type = "f32"
+layout = "interleaved"
+alpha_mode = "none"
+primaries = "srgb"
+transfer = "linear"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_hdr", pattern = "gradient", seed = 20261224 }
+
+[[assets]]
+asset_id = "syn_s0_uialpha_ico"
+slice = "ci_fast"
+rel_path = "synthetic/s0_uialpha_128x128.ico"
+sha256 = "b7a8e7d636bd5cc2f0557961f4adcd6bd99bb1fb7c75051e6fe2ad4a4424f074"
+byte_len = 464
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "ico"
+format_variant = "png_rgba_8bit"
+bitstream_tier = "B"
+width = 128
+height = 128
+channels = 4
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "straight"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_ico", pattern = "ui_alpha", seed = 20261224 }
+
+[[assets]]
+asset_id = "syn_s0_gradient_avif"
+slice = "ci_fast"
+rel_path = "synthetic/s0_gradient_128x128.avif"
+sha256 = "dc8b59e23e9d9efe64333be021c825827acf88e72de4fd3e07789dbe454c4196"
+byte_len = 1208
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "avif"
+format_variant = "av1_rgb_8bit"
+bitstream_tier = "C-"
+width = 128
+height = 128
+channels = 3
+sample_type = "u8"
+layout = "interleaved"
+alpha_mode = "none"
+[assets.source]
+kind = "generate"
+generator = { type = "synthetic_avif", pattern = "gradient", seed = 20261224 }
+
 # ============================================================================
 # Sparse Mask Fixtures (T1-T5 across alpha in {0.1%, 1%, 10%, 50%, 100%})
 # ============================================================================

@@ -448,9 +448,8 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
                 let lib_budget = to_libimg_budget(&test.budget).clamped_for_wasm32();
                 let budget_json = serde_json::to_string(&lib_budget)?;
                 let format_hint = match asset.format_family.as_str() {
-                    "png" | "jpeg" | "webp" | "gif" | "qoi" | "pnm" | "tiff" | "exr" | "dng" => {
-                        Some(asset.format_family.as_str())
-                    }
+                    "png" | "jpeg" | "webp" | "gif" | "qoi" | "pnm" | "tiff" | "exr" | "dng"
+                    | "bmp" | "tga" | "hdr" | "ico" | "avif" => Some(asset.format_family.as_str()),
                     _ => None,
                 };
                 if let Some((w, oracle_img, _ver)) =
@@ -1715,6 +1714,9 @@ fn execute_image_rs(
     if asset.format_family == "raw" {
         bail!("image-rs adapter does not support raw planar/bayer inputs");
     }
+    if asset.format_family == "avif" {
+        bail!("image-rs adapter does not enable a pure-Rust AVIF decoder");
+    }
 
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(budget.max_live_bytes);
@@ -1732,6 +1734,9 @@ fn execute_image_rs(
             let mut reader = image::ImageReader::new(BufReader::with_capacity(chunk, file))
                 .with_guessed_format()
                 .context("guessing image format for image-rs stream")?;
+            if reader.format().is_none() && asset.format_family == "tga" {
+                reader.set_format(image::ImageFormat::Tga);
+            }
             reader.limits(limits);
             (
                 reader.decode().context("image-rs stream decode failed")?,
@@ -1741,6 +1746,9 @@ fn execute_image_rs(
             let mut reader = image::ImageReader::new(Cursor::new(input_bytes))
                 .with_guessed_format()
                 .context("guessing image format for image-rs")?;
+            if reader.format().is_none() && asset.format_family == "tga" {
+                reader.set_format(image::ImageFormat::Tga);
+            }
             reader.limits(limits);
             (
                 reader.decode().context("image-rs decode failed")?,
@@ -1756,7 +1764,7 @@ fn execute_image_rs(
         )
     });
 
-    if asset.format_family == "exr" {
+    if matches!(asset.format_family.as_str(), "exr" | "hdr") {
         let img = if has_post_ops {
             apply_pipeline_ops(decoded, &test.operation.nodes)
         } else {
@@ -1994,7 +2002,7 @@ fn execute_libimg_stream(
                 decoded,
                 src_pixels,
                 report.bytes_read,
-                input.assets[0].format_family == "exr",
+                matches!(input.assets[0].format_family.as_str(), "exr" | "hdr"),
                 true,
                 None,
                 None,
@@ -3833,7 +3841,7 @@ fn execute_libimg_with_simd(
             out_img,
             src_pixels,
             src_bytes,
-            asset.format_family == "exr",
+            matches!(asset.format_family.as_str(), "exr" | "hdr"),
             produce_oracle_output,
             fusion_speedup,
             dram_amplification,
@@ -3893,7 +3901,7 @@ fn execute_libimg_with_simd(
         decoded,
         src_pixels,
         src_bytes,
-        asset.format_family == "exr",
+        matches!(asset.format_family.as_str(), "exr" | "hdr"),
         produce_oracle_output,
         None,
         None,
@@ -4251,7 +4259,7 @@ fn execute_reference_codec(
         let h = decoded.height();
         let has_alpha = decoded.color().has_alpha();
         let chain = build_bench_opchain();
-        if asset.format_family == "exr" {
+        if matches!(asset.format_family.as_str(), "exr" | "hdr") {
             let rgba_f32 = decoded.to_rgba32f().into_raw();
             let mut out_f32 = Vec::with_capacity(rgba_f32.len());
             for y in 0..h {
@@ -4379,6 +4387,24 @@ fn execute_reference_codec(
             input_bytes,
             effective_budget,
             produce_oracle_output,
+        );
+    }
+    if asset.format_family == "avif" {
+        // `image` 0.25 has no pure-Rust AVIF decoder enabled in this workspace;
+        // decode via `libimg::decode_avif` (backed by `fabric_av1`) for determinism checks.
+        let lib_budget = to_libimg_budget(effective_budget);
+        let decoded = libimg::decode_avif(input_bytes, &lib_budget)?;
+        let src_pixels =
+            u64::from(decoded.spec.width).saturating_mul(u64::from(decoded.spec.height));
+        let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+        return finalize_decoded_libimg_outcome(
+            decoded,
+            src_pixels,
+            src_bytes,
+            false,
+            produce_oracle_output,
+            None,
+            None,
         );
     }
     // Use image-rs with strict limits as canonical reference decoder + DAG evaluator.
@@ -5186,7 +5212,7 @@ fn execute_libimg_agent(
             decoded,
             src_pixels,
             src_bytes,
-            asset.format_family == "exr",
+            matches!(asset.format_family.as_str(), "exr" | "hdr"),
             produce_oracle_output,
             None,
             None,
@@ -5214,7 +5240,7 @@ fn execute_libimg_agent(
         decoded,
         src_pixels,
         src_bytes,
-        asset.format_family == "exr",
+        matches!(asset.format_family.as_str(), "exr" | "hdr"),
         produce_oracle_output,
         None,
         None,

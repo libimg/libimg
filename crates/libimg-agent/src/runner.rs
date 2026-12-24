@@ -686,7 +686,10 @@ fn resolve_output_format(
         return CodecFormat::from_id(id).ok_or_else(|| {
             AgentError::unsupported(
                 format!("unknown or unsupported output format `{id}`"),
-                Some("Use one of: png, qoi, pnm, tiff, webp, exr, gif, dng.".to_owned()),
+                Some(
+                    "Use one of: png, qoi, pnm, tiff, webp, exr, gif, dng, bmp, tga, hdr, ico, avif."
+                        .to_owned(),
+                ),
             )
         });
     }
@@ -694,7 +697,7 @@ fn resolve_output_format(
         return CodecFormat::from_id(ext).ok_or_else(|| {
             AgentError::unsupported(
                 format!("unknown or unsupported output extension `.{ext}`"),
-                Some("Use a supported extension (png, qoi, pnm, tiff, webp, exr, gif) or pass `--out-format`.".to_owned()),
+                Some("Use a supported extension (png, qoi, pnm, tiff, webp, exr, gif, bmp, tga, hdr, ico, avif) or pass `--out-format`.".to_owned()),
             )
         });
     }
@@ -720,7 +723,7 @@ fn adapt_for_encode(
                 )
                 || img.spec.format.is_planar
         }
-        CodecFormat::Webp => {
+        CodecFormat::Webp | CodecFormat::Bmp | CodecFormat::Tga | CodecFormat::Ico => {
             img.spec.format.sample_type != SampleType::U8
                 || img.spec.format.is_planar
                 || !matches!(
@@ -731,7 +734,7 @@ fn adapt_for_encode(
                         | ChannelLayout::Rgba
                 )
         }
-        CodecFormat::Png | CodecFormat::Pnm => {
+        CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Avif => {
             !matches!(
                 img.spec.format.sample_type,
                 SampleType::U8 | SampleType::U16
@@ -770,6 +773,14 @@ fn adapt_for_encode(
                 ChannelLayout::Rgb | ChannelLayout::Rgba
             ) || img.spec.format.is_planar
         }
+        CodecFormat::Hdr => {
+            img.spec.format.sample_type != SampleType::F32
+                || !matches!(
+                    img.spec.format.layout,
+                    ChannelLayout::Rgb | ChannelLayout::Rgba
+                )
+                || img.spec.format.is_planar
+        }
         CodecFormat::Dng | CodecFormat::Jpeg | CodecFormat::Raw => false,
     };
 
@@ -785,7 +796,7 @@ fn adapt_for_encode(
         .ok_or_else(|| AgentError::from(ImgError::overflow("adapt_f32_bytes", None, None)))?;
 
     let target_fmt = match target {
-        CodecFormat::Exr => PixelFormat::RGBA_F32,
+        CodecFormat::Exr | CodecFormat::Hdr => PixelFormat::RGBA_F32,
         _ => PixelFormat::RGBA8,
     };
     let mut target_spec =

@@ -62,7 +62,7 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
     let manifest_path = root.join("configs/bench/corpus.lock.toml");
     let raw = fs::read_to_string(&manifest_path).unwrap();
     let parsed = CorpusManifest::from_toml_str(&raw).unwrap();
-    assert_eq!(parsed.assets.len(), 31);
+    assert_eq!(parsed.assets.len(), 36);
 
     let tmp = TempDir::new().unwrap();
     let cache = tmp.path().join("corpus");
@@ -75,7 +75,7 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
         Some(&inputs_jsonl),
     )
     .unwrap();
-    assert_eq!(rep_ci.total_selected, 19);
+    assert_eq!(rep_ci.total_selected, 24);
     for a in &rep_ci.verified_assets {
         assert_eq!(a.status, "generated_verified");
         assert!(Path::new(&a.materialized_path).is_file());

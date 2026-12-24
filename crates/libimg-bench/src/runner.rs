@@ -289,8 +289,13 @@ fn plan_trials_for_binary(
     planned: &mut Vec<PlannedTrial>,
 ) -> Result<usize> {
     let mut skipped = 0usize;
+    let is_image_rs = bin_spec.library_name == "image" || bin_id.starts_with("image-rs");
     for expanded in ctx.test_specs {
         for entry in ctx.selected_entries {
+            if is_image_rs && entry.format_family == "avif" && entry.bomb_class.is_none() {
+                skipped += ctx.threads_list.len() * ctx.worker_pool_list.len();
+                continue;
+            }
             let mut input_spec = entry_to_input_spec(entry)?;
             input_spec.transport = ctx.transport_spec.clone();
             for &th in ctx.threads_list {

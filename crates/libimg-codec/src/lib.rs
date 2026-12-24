@@ -1,14 +1,23 @@
 #![forbid(unsafe_code)]
 
 //! Clean-room image decoders/encoders (`PNM`/`PAM`, `QOI`, `PNG`, `JPEG`, packed `RAW` Bayer,
-//! `TIFF`, `WebP`, `OpenEXR`, `GIF`) and `B1–B10` adversarial container preflight guards for `libimg`.
+//! `DNG`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`) and `B1–B10`
+//! adversarial container preflight guards for `libimg`.
 
+#[cfg(feature = "avif")]
+pub mod avif_codec;
+#[cfg(feature = "bmp")]
+pub mod bmp_codec;
 #[cfg(feature = "dng")]
 pub mod dng_codec;
 #[cfg(feature = "exr")]
 pub mod exr_codec;
 #[cfg(feature = "gif")]
 pub mod gif_codec;
+#[cfg(feature = "hdr")]
+pub mod hdr_codec;
+#[cfg(feature = "ico")]
+pub mod ico_codec;
 #[cfg(feature = "jpeg")]
 pub mod jpeg_codec;
 #[cfg(feature = "png")]
@@ -23,6 +32,8 @@ pub mod qoi;
 #[cfg(feature = "raw")]
 pub mod raw_unpack;
 pub mod stream;
+#[cfg(feature = "tga")]
+pub mod tga_codec;
 #[cfg(feature = "tiff")]
 pub mod tiff_codec;
 #[cfg(feature = "webp")]
@@ -42,11 +53,22 @@ use libimg_core::{
     feature = "webp",
     feature = "exr",
     feature = "gif",
-    feature = "dng"
+    feature = "dng",
+    feature = "bmp",
+    feature = "tga",
+    feature = "hdr",
+    feature = "ico",
+    feature = "avif"
 ))]
 use libimg_core::{CodecInfo, CodecOrigin, FormatProbe, SeekTier};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "avif")]
+pub use avif_codec::{
+    AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_options,
+};
+#[cfg(feature = "bmp")]
+pub use bmp_codec::{decode_bmp, encode_bmp};
 #[cfg(feature = "dng")]
 pub use dng_codec::{decode_dng, develop_dng, encode_dng};
 
@@ -57,6 +79,12 @@ pub use gif_codec::{
     GifDecodedFrame, GifDisposal, GifFrameInput, decode_gif, decode_gif_frames, encode_gif,
     encode_gif_frames,
 };
+#[cfg(feature = "hdr")]
+pub use hdr_codec::{decode_hdr, encode_hdr};
+#[cfg(feature = "ico")]
+pub use ico_codec::{
+    IcoEntryInput, IcoPayloadFormat, decode_ico, decode_ico_entries, encode_ico, encode_ico_entries,
+};
 #[cfg(feature = "jpeg")]
 pub use jpeg_codec::decode_jpeg;
 #[cfg(feature = "png")]
@@ -65,12 +93,14 @@ pub use png_codec::{decode_png, encode_png};
 pub use pnm::{PnmKind, decode_pnm, encode_pam, encode_pnm};
 pub use preflight::{
     ContainerKind, PREFLIGHT_HEADER_WINDOW, PreflightReport, check_container_prefix_preflight,
-    check_container_preflight, check_source_preflight, sniff_container,
+    check_container_preflight, check_source_preflight, is_avif_brand, sniff_container,
 };
 #[cfg(feature = "qoi")]
 pub use qoi::{decode_qoi, encode_qoi};
 #[cfg(feature = "raw")]
 pub use raw_unpack::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
+#[cfg(feature = "tga")]
+pub use tga_codec::{decode_tga, encode_tga};
 #[cfg(feature = "tiff")]
 pub use tiff_codec::{decode_tiff, decode_tiff_pages, encode_tiff};
 #[cfg(feature = "webp")]
@@ -90,6 +120,11 @@ pub enum CodecFormat {
     Webp,
     Exr,
     Gif,
+    Bmp,
+    Tga,
+    Hdr,
+    Ico,
+    Avif,
 }
 
 impl CodecFormat {
@@ -107,6 +142,11 @@ impl CodecFormat {
             Self::Webp => "webp",
             Self::Exr => "exr",
             Self::Gif => "gif",
+            Self::Bmp => "bmp",
+            Self::Tga => "tga",
+            Self::Hdr => "hdr",
+            Self::Ico => "ico",
+            Self::Avif => "avif",
         }
     }
 
@@ -123,6 +163,11 @@ impl CodecFormat {
             "webp" => Some(Self::Webp),
             "exr" | "openexr" => Some(Self::Exr),
             "gif" => Some(Self::Gif),
+            "bmp" | "dib" => Some(Self::Bmp),
+            "tga" | "targa" => Some(Self::Tga),
+            "hdr" | "rgbe" | "pic" => Some(Self::Hdr),
+            "ico" => Some(Self::Ico),
+            "avif" => Some(Self::Avif),
             _ => None,
         }
     }
@@ -283,6 +328,16 @@ impl DecodedImage {
                     ]);
                 }
             }
+            (SampleType::F32, ChannelLayout::Rgb) => {
+                for chunk in self.data.chunks_exact(12) {
+                    out.push([
+                        f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                        f32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                        f32::from_ne_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                        1.0,
+                    ]);
+                }
+            }
             (SampleType::F32, ChannelLayout::Rgba) => {
                 for chunk in self.data.chunks_exact(16) {
                     out.push([
@@ -381,6 +436,13 @@ impl DecodedImage {
                     data.extend_from_slice(&q16(p[1]).to_ne_bytes());
                     data.extend_from_slice(&q16(p[2]).to_ne_bytes());
                     data.extend_from_slice(&q16(p[3]).to_ne_bytes());
+                }
+            }
+            (SampleType::F32, ChannelLayout::Rgb) => {
+                for p in rgba {
+                    for ch in &p[..3] {
+                        data.extend_from_slice(&ch.to_ne_bytes());
+                    }
                 }
             }
             (SampleType::F32, ChannelLayout::Rgba) => {
@@ -653,6 +715,128 @@ pub fn register_builtin_codecs(registry: &mut CodecRegistry) -> ImgResult<()> {
         priority: 90,
         origin: CodecOrigin::Builtin,
     })?;
+    #[cfg(feature = "bmp")]
+    registry.register_or_replace(CodecInfo {
+        id: "bmp".to_owned(),
+        display_name: "BMP (Windows / OS/2 DIB)".to_owned(),
+        probe: FormatProbe::new(
+            "bmp",
+            "image/bmp",
+            vec!["bmp".to_owned(), "dib".to_owned()],
+            0,
+            b"BM".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBStrip1D,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 8,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 85,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "tga")]
+    registry.register_or_replace(CodecInfo {
+        id: "tga".to_owned(),
+        display_name: "TGA (Truevision Targa)".to_owned(),
+        probe: FormatProbe::new(
+            "tga",
+            "image/x-tga",
+            vec!["tga".to_owned(), "targa".to_owned()],
+            0,
+            // TGA 2.0 signature lives in the trailing footer (sniffed by `sniff_container`);
+            // storing it here satisfies `FormatProbe` without false-matching arbitrary headers.
+            b"TRUEVISION-XFILE.\0".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBStrip1D,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 8,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 50,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "hdr")]
+    registry.register_or_replace(CodecInfo {
+        id: "hdr".to_owned(),
+        display_name: "Radiance HDR (RGBE / XYZE)".to_owned(),
+        probe: FormatProbe::new(
+            "hdr",
+            "image/vnd.radiance",
+            vec!["hdr".to_owned(), "rgbe".to_owned(), "pic".to_owned()],
+            0,
+            b"#?RADIANCE".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierCSequential,
+            supports_roi: false,
+            supports_streaming: true,
+            max_bit_depth: 32,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 90,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "ico")]
+    registry.register_or_replace(CodecInfo {
+        id: "ico".to_owned(),
+        display_name: "ICO (Windows Icon)".to_owned(),
+        probe: FormatProbe::new(
+            "ico",
+            "image/vnd.microsoft.icon",
+            vec!["ico".to_owned()],
+            0,
+            vec![0x00, 0x00, 0x01, 0x00],
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBStrip1D,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 8,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 85,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "avif")]
+    registry.register_or_replace(CodecInfo {
+        id: "avif".to_owned(),
+        display_name: "AVIF (AV1 Image File Format)".to_owned(),
+        probe: FormatProbe::new(
+            "avif",
+            "image/avif",
+            vec!["avif".to_owned()],
+            4,
+            b"ftypavif".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierCMinusMultiPass,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 10,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 95,
+        origin: CodecOrigin::Builtin,
+    })?;
 
     Ok(())
 }
@@ -691,6 +875,18 @@ pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecForma
         ContainerKind::OpenExr => Ok((CodecFormat::Exr, decode_exr(src, budget)?)),
         #[cfg(feature = "gif")]
         ContainerKind::Gif => Ok((CodecFormat::Gif, decode_gif(src, budget)?)),
+        #[cfg(feature = "bmp")]
+        ContainerKind::Bmp => Ok((CodecFormat::Bmp, decode_bmp(src, budget)?)),
+        #[cfg(feature = "tga")]
+        ContainerKind::Tga => Ok((CodecFormat::Tga, decode_tga(src, budget)?)),
+        #[cfg(feature = "hdr")]
+        ContainerKind::Hdr => Ok((CodecFormat::Hdr, decode_hdr(src, budget)?)),
+        #[cfg(feature = "ico")]
+        ContainerKind::Ico => Ok((CodecFormat::Ico, decode_ico(src, budget)?)),
+        #[cfg(feature = "avif")]
+        ContainerKind::Isobmff if is_avif_brand(src) => {
+            Ok((CodecFormat::Avif, decode_avif(src, budget)?))
+        }
         other => Err(ImgError::unsupported(
             format!("no built-in enabled decoder for detected container {other:?}"),
             Some(0),
@@ -718,6 +914,16 @@ pub fn encode_format(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec
         CodecFormat::Gif => encode_gif(&image.spec, &image.data),
         #[cfg(feature = "dng")]
         CodecFormat::Dng => encode_dng(&image.spec, &image.data),
+        #[cfg(feature = "bmp")]
+        CodecFormat::Bmp => encode_bmp(&image.spec, &image.data),
+        #[cfg(feature = "tga")]
+        CodecFormat::Tga => encode_tga(&image.spec, &image.data),
+        #[cfg(feature = "hdr")]
+        CodecFormat::Hdr => encode_hdr(&image.spec, &image.data),
+        #[cfg(feature = "ico")]
+        CodecFormat::Ico => encode_ico(&image.spec, &image.data),
+        #[cfg(feature = "avif")]
+        CodecFormat::Avif => encode_avif(&image.spec, &image.data),
         CodecFormat::Jpeg => Err(ImgError::unsupported(
             "JPEG encoding is not enabled in built-in clean-room codecs",
             None,

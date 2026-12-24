@@ -1,0 +1,13 @@
+id = "dds"
+display_name = "DirectDraw Surface DDS (probe-only)"
+mime_type = "image/vnd-ms.dds"
+extensions = ["dds"]
+magic_offset = 0
+magic_hex = "44445320"
+seek_tier = "tier_a_tile_2d"
+supports_roi = false
+supports_streaming = false
+max_bit_depth = 32
+priority = 70
+can_decode = false
+can_encode = false

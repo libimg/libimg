@@ -1,0 +1,245 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+use libimg::{CodecFormat, ImgContext};
+use libimg_agent::config::{AgentContext, DataFormatConfig};
+use libimg_agent::probe::probe_bytes;
+use libimg_agent::runner::convert_path;
+use libimg_codec::{
+    AvifBitDepth, AvifEncodeOptions, ContainerKind, encode_avif_with_options, encode_bmp,
+    encode_hdr, encode_ico, encode_png, encode_tga, sniff_container,
+};
+use libimg_core::{
+    BitDepth, ChannelLayout, CodecOrigin, CodecRegistry, ImageSpec, PixelFormat, SampleType,
+};
+use tempfile::TempDir;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn mp4_ftyp(major: &[u8; 4], compat: &[u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20);
+    out.extend_from_slice(&20u32.to_be_bytes());
+    out.extend_from_slice(b"ftyp");
+    out.extend_from_slice(major);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(compat);
+    out
+}
+
+#[test]
+fn all_declarative_format_packs_validate_and_hot_load_without_collisions() {
+    let formats_dir = repo_root().join("configs/formats");
+    let expected_ids: BTreeSet<&str> = [
+        "bmp", "tga", "hdr", "ico", "avif", "jxl", "heic", "farbfeld", "psd", "dds",
+    ]
+    .into_iter()
+    .collect();
+    let expected_magic: [(&str, u64, &[u8], bool); 10] = [
+        ("bmp", 0, b"BM", true),
+        ("tga", 0, b"TRUEVISION-XFILE.\0", true),
+        ("hdr", 0, b"#?RADIANCE", true),
+        ("ico", 0, &[0x00, 0x00, 0x01, 0x00], true),
+        ("avif", 4, b"ftypavif", true),
+        ("jxl", 0, &[0xFF, 0x0A], false),
+        ("heic", 4, b"ftypheic", false),
+        ("farbfeld", 0, b"farbfeld", false),
+        ("psd", 0, b"8BPS", false),
+        ("dds", 0, b"DDS ", false),
+    ];
+
+    let mut seen = BTreeSet::new();
+    let mut fresh_reg = CodecRegistry::new();
+    for entry in fs::read_dir(&formats_dir).expect("read configs/formats") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).expect("read toml");
+        let cfg = DataFormatConfig::from_toml_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid {}: {e}", path.display()));
+        assert!(
+            seen.insert(cfg.id.clone()),
+            "duplicate format id `{}`",
+            cfg.id
+        );
+        let info = cfg.to_codec_info().expect("to_codec_info");
+        assert_eq!(info.origin, CodecOrigin::DataConfig);
+        assert!(
+            fresh_reg.get(&info.id).is_none(),
+            "collision on `{}`",
+            info.id
+        );
+        fresh_reg.register_or_replace(info).expect("register");
+    }
+    let seen_refs: BTreeSet<&str> = seen.iter().map(String::as_str).collect();
+    assert_eq!(seen_refs, expected_ids);
+    assert_eq!(fresh_reg.list().len(), 10);
+
+    // Hot-load via AgentContext::load_config_path on configs/formats and verify DataConfig origin.
+    let mut ctx = AgentContext::default_context().expect("ctx");
+    let summary = ctx
+        .load_config_path(&formats_dir)
+        .expect("load configs/formats");
+    assert_eq!(summary.formats_loaded, 10);
+
+    for (id, offset, magic, codec_enabled) in expected_magic {
+        let info = ctx
+            .codecs()
+            .get(id)
+            .unwrap_or_else(|| panic!("missing `{id}`"));
+        assert_eq!(info.origin, CodecOrigin::DataConfig, "origin for {id}");
+        assert_eq!(info.probe.magic_offset, offset, "offset for {id}");
+        assert_eq!(info.probe.magic_bytes.as_slice(), magic, "magic for {id}");
+        assert_eq!(info.can_decode, codec_enabled, "can_decode for {id}");
+        assert_eq!(info.can_encode, codec_enabled, "can_encode for {id}");
+    }
+
+    // Also confirm loading the parent `configs/` directory works cleanly.
+    let mut ctx_root = AgentContext::default_context().expect("ctx");
+    let root_summary = ctx_root
+        .load_config_path(&repo_root().join("configs"))
+        .expect("load configs/");
+    assert_eq!(root_summary.formats_loaded, 10);
+    assert!(root_summary.cameras_loaded >= 1);
+
+    // Probe all 10 formats (including #?RGBE, mif1 AVIF, and unknown non-collision).
+    let s4_rgb = ImageSpec::new(4, 4, PixelFormat::RGB8).unwrap();
+    let s4_rgba = ImageSpec::new(4, 4, PixelFormat::RGBA8).unwrap();
+    let bmp = encode_bmp(&s4_rgb, &[42u8; 48]).unwrap();
+    let tga = encode_tga(&s4_rgba, &[42u8; 64]).unwrap();
+    let f32_fmt =
+        PixelFormat::new(ChannelLayout::Rgb, SampleType::F32, BitDepth::B32, false).unwrap();
+    let hdr_bytes: Vec<u8> = [0.5f32; 48].iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let hdr = encode_hdr(&ImageSpec::new(4, 4, f32_fmt).unwrap(), &hdr_bytes).unwrap();
+    let hdr_rgbe = b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x81";
+    let ico = encode_ico(&s4_rgba, &[42u8; 64]).unwrap();
+    let avif = encode_avif_with_options(
+        &s4_rgb,
+        &[42u8; 48],
+        AvifEncodeOptions {
+            quality: 80.0,
+            alpha_quality: 80.0,
+            speed: 10,
+            bit_depth: AvifBitDepth::Eight,
+        },
+    )
+    .unwrap();
+    let avif_mif1 = mp4_ftyp(b"mif1", b"avif");
+    let heic = mp4_ftyp(b"heic", b"mif1");
+    // Minimal JXL bare codestream header (0xFF 0x0A + small=1, ysize_div8_minus1=0, ratio=1 -> 8x8)
+    let jxl = [0xFFu8, 0x0A, 0b0100_0001, 0x00, 0x00, 0x00];
+    let farbfeld = b"farbfeld\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\xff\xff";
+    let psd = b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x01\x00\x08\x00\x03";
+    let dds = b"DDS \x7c\x00\x00\x00\x00\x00\x00\x00";
+
+    let probes: [(&str, &[u8]); 12] = [
+        ("bmp", &bmp),
+        ("tga", &tga),
+        ("hdr", &hdr),
+        ("hdr", hdr_rgbe),
+        ("ico", &ico),
+        ("avif", &avif),
+        ("avif", &avif_mif1),
+        ("heic", &heic),
+        ("jxl", &jxl),
+        ("farbfeld", farbfeld),
+        ("psd", psd),
+        ("dds", dds),
+    ];
+    for (expected_id, bytes) in probes {
+        let rep = probe_bytes(bytes, &ctx)
+            .unwrap_or_else(|e| panic!("probe failed for {expected_id}: {e}"));
+        assert_eq!(
+            rep.format_id.as_deref(),
+            Some(expected_id),
+            "probe mismatch for {expected_id}"
+        );
+    }
+
+    let unknown = probe_bytes(
+        b"\x00\x00\x02\x00\x00\x00\x00\x00random_payload_bytes",
+        &ctx,
+    )
+    .expect("probe unknown");
+    assert_eq!(unknown.format_id, None);
+}
+
+#[test]
+fn hot_load_rejects_duplicate_format_ids_and_bad_toml_atomically() {
+    let tmp = TempDir::new().expect("tempdir");
+    let a = r#"
+id = "custom_alpha"
+display_name = "Custom Alpha"
+mime_type = "image/x-alpha"
+extensions = ["alp"]
+magic_hex = "414c5031"
+can_decode = false
+"#;
+    let dup = r#"
+id = "custom_alpha"
+display_name = "Duplicate Alpha"
+mime_type = "image/x-alpha2"
+extensions = ["alp2"]
+magic_hex = "414c5032"
+can_decode = false
+"#;
+    fs::write(tmp.path().join("01_a.toml"), a).unwrap();
+    fs::write(tmp.path().join("02_dup.toml"), dup).unwrap();
+
+    let mut ctx = AgentContext::default_context().expect("ctx");
+    let before_count = ctx.codecs().list().len();
+    assert!(ctx.load_config_path(tmp.path()).is_err());
+    assert_eq!(ctx.codecs().list().len(), before_count);
+    assert!(ctx.codecs().get("custom_alpha").is_none());
+    assert!(ctx.loaded_configs().is_empty());
+
+    // Replace duplicate with malformed TOML -> still atomic rollback.
+    fs::write(tmp.path().join("02_dup.toml"), "not = [valid").unwrap();
+    assert!(ctx.load_config_path(tmp.path()).is_err());
+    assert!(ctx.codecs().get("custom_alpha").is_none());
+    assert!(ctx.loaded_configs().is_empty());
+}
+
+#[test]
+fn headerless_tga_decode_bytes_as_and_agent_convert_m4_formats() {
+    let img_ctx = ImgContext::default_context().expect("img ctx");
+    let (w, h) = (8, 8);
+    let rgba: Vec<u8> = (0..(w * h * 4)).map(|i| ((i * 13) & 0xFF) as u8).collect();
+    let spec = ImageSpec::new(w, h, PixelFormat::RGBA8).unwrap();
+
+    let tga_v2 = encode_tga(&spec, &rgba).unwrap();
+    assert_eq!(img_ctx.decode_bytes(&tga_v2).unwrap().data, rgba);
+
+    // Headerless TGA 1.0 (no trailing 26-byte footer) requires explicit CodecFormat::Tga.
+    let tga_v1 = &tga_v2[..tga_v2.len() - 26];
+    assert_eq!(sniff_container(tga_v1), ContainerKind::Unknown);
+    assert!(img_ctx.decode_bytes(tga_v1).is_err());
+    let dec_v1 = img_ctx
+        .decode_bytes_as(tga_v1, CodecFormat::Tga)
+        .expect("decode headerless TGA 1.0");
+    assert_eq!(dec_v1.data, rgba);
+
+    // Agent convert_path from PNG into all 5 M4 formats and decode back via ImgContext.
+    let tmp = TempDir::new().expect("tempdir");
+    let in_png = tmp.path().join("src.png");
+    fs::write(&in_png, encode_png(&spec, &rgba).unwrap()).unwrap();
+    let agent_ctx = AgentContext::default_context().expect("agent ctx");
+    for ext in ["bmp", "tga", "hdr", "ico", "avif"] {
+        let out_path = tmp.path().join(format!("out.{ext}"));
+        let rep = convert_path(&in_png, &out_path, None, &agent_ctx)
+            .unwrap_or_else(|e| panic!("convert to {ext} failed: {e}"));
+        assert_eq!(rep.output_format, ext);
+        let out_bytes = fs::read(&out_path).unwrap();
+        let round = img_ctx
+            .decode_bytes(&out_bytes)
+            .unwrap_or_else(|e| panic!("decode {ext} failed: {e}"));
+        assert_eq!((round.spec.width, round.spec.height), (w, h));
+    }
+}

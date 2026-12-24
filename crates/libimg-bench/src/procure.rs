@@ -160,6 +160,26 @@ pub enum GeneratorKind {
     SyntheticDng {
         seed: u64,
     },
+    SyntheticBmp {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticTga {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticHdr {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticIco {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
+    SyntheticAvif {
+        pattern: SyntheticPattern,
+        seed: u64,
+    },
     SparseMask {
         topology: MaskTopology,
         alpha: f64,
@@ -603,6 +623,21 @@ pub fn generate_deterministic_bytes(
             gen_gif(entry.width, entry.height, *pattern, *seed)
         }
         GeneratorKind::SyntheticDng { seed } => gen_dng(entry.width, entry.height, *seed),
+        GeneratorKind::SyntheticBmp { pattern, seed } => {
+            gen_bmp(entry.width, entry.height, entry.channels, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticTga { pattern, seed } => {
+            gen_tga(entry.width, entry.height, entry.channels, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticHdr { pattern, seed } => {
+            gen_hdr(entry.width, entry.height, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticIco { pattern, seed } => {
+            gen_ico(entry.width, entry.height, entry.channels, *pattern, *seed)
+        }
+        GeneratorKind::SyntheticAvif { pattern, seed } => {
+            gen_avif(entry.width, entry.height, entry.channels, *pattern, *seed)
+        }
         GeneratorKind::SparseMask {
             topology,
             alpha,
@@ -904,6 +939,107 @@ fn gen_gif(width: u32, height: u32, pattern: SyntheticPattern, seed: u64) -> Res
             .context("encoding deterministic 2-frame animated GIF")?;
     }
     Ok(out)
+}
+
+fn gen_bmp(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    let fmt = match channels {
+        3 => libimg::PixelFormat::RGB8,
+        4 => libimg::PixelFormat::RGBA8,
+        _ => bail!("unsupported synthetic BMP channel count {channels}"),
+    };
+    let spec = libimg::ImageSpec::new(width, height, fmt)?;
+    let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
+    Ok(libimg::encode_bmp(&spec, &px)?)
+}
+
+fn gen_tga(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    let fmt = match channels {
+        3 => libimg::PixelFormat::RGB8,
+        4 => libimg::PixelFormat::RGBA8,
+        _ => bail!("unsupported synthetic TGA channel count {channels}"),
+    };
+    let spec = libimg::ImageSpec::new(width, height, fmt)?;
+    let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
+    Ok(libimg::encode_tga(&spec, &px)?)
+}
+
+fn gen_hdr(width: u32, height: u32, pattern: SyntheticPattern, seed: u64) -> Result<Vec<u8>> {
+    let fmt = libimg::PixelFormat::new(
+        libimg::ChannelLayout::Rgb,
+        libimg::SampleType::F32,
+        libimg::BitDepth::B32,
+        false,
+    )?;
+    let spec = libimg::ImageSpec::new(width, height, fmt)?;
+    let mut data = Vec::with_capacity((width as usize).saturating_mul(height as usize) * 12);
+    let mut rng = seed ^ 0x53a9_1f0d_88c2_4417;
+    for y in 0..height {
+        for x in 0..width {
+            let rgba = sample_pixel(x, y, width, height, pattern, &mut rng);
+            let r = 0.02 + 2.50 * (f32::from(rgba[0]) / 255.0);
+            let g = 0.02 + 2.50 * (f32::from(rgba[1]) / 255.0);
+            let b = 0.02 + 2.50 * (f32::from(rgba[2]) / 255.0);
+            for v in [r, g, b] {
+                data.extend_from_slice(&v.to_ne_bytes());
+            }
+        }
+    }
+    Ok(libimg::encode_hdr(&spec, &data)?)
+}
+
+fn gen_ico(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    let fmt = match channels {
+        3 => libimg::PixelFormat::RGB8,
+        4 => libimg::PixelFormat::RGBA8,
+        _ => bail!("unsupported synthetic ICO channel count {channels}"),
+    };
+    let spec = libimg::ImageSpec::new(width, height, fmt)?;
+    let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
+    Ok(libimg::encode_ico(&spec, &px)?)
+}
+
+fn gen_avif(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pattern: SyntheticPattern,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    let fmt = match channels {
+        3 => libimg::PixelFormat::RGB8,
+        4 => libimg::PixelFormat::RGBA8,
+        _ => bail!("unsupported synthetic AVIF channel count {channels}"),
+    };
+    let spec = libimg::ImageSpec::new(width, height, fmt)?;
+    let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
+    Ok(libimg::encode_avif_with_options(
+        &spec,
+        &px,
+        libimg::AvifEncodeOptions {
+            quality: 90.0,
+            alpha_quality: 90.0,
+            speed: 10,
+            bit_depth: libimg::AvifBitDepth::Eight,
+        },
+    )?)
 }
 
 fn gen_dng(width: u32, height: u32, seed: u64) -> Result<Vec<u8>> {

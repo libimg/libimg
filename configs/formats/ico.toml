@@ -1,0 +1,13 @@
+id = "ico"
+display_name = "ICO (Windows Icon)"
+mime_type = "image/vnd.microsoft.icon"
+extensions = ["ico"]
+magic_offset = 0
+magic_hex = "00000100"
+seek_tier = "tier_b_strip_1d"
+supports_roi = false
+supports_streaming = false
+max_bit_depth = 8
+priority = 85
+can_decode = true
+can_encode = true

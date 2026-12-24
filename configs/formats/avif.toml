@@ -1,0 +1,13 @@
+id = "avif"
+display_name = "AVIF (AV1 Image File Format)"
+mime_type = "image/avif"
+extensions = ["avif"]
+magic_offset = 4
+magic_hex = "6674797061766966"
+seek_tier = "tier_c_minus_multi_pass"
+supports_roi = false
+supports_streaming = false
+max_bit_depth = 10
+priority = 95
+can_decode = true
+can_encode = true

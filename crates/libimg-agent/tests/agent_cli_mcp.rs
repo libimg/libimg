@@ -866,7 +866,7 @@ fn dag_branching_porter_duff_stats_and_cli_edge_cases() {
     let tmp = TempDir::new().expect("tempdir");
     let in_png = tmp.path().join("in.png");
     let out_png = tmp.path().join("out.png");
-    let out_avif = tmp.path().join("out.avif");
+    let out_heic = tmp.path().join("out.heic");
     let out_webp = tmp.path().join("out.webp");
     let u16_png = tmp.path().join("u16.png");
     write_test_png(&in_png, 128, 128);
@@ -918,7 +918,7 @@ fn dag_branching_porter_duff_stats_and_cli_edge_cases() {
         .args([
             "convert",
             in_png.to_str().expect("utf8"),
-            out_avif.to_str().expect("utf8"),
+            out_heic.to_str().expect("utf8"),
         ])
         .output()
         .expect("run convert unknown ext");

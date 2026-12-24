@@ -747,9 +747,8 @@ fn run_timing_pass(
                 crate::adapters::to_libimg_budget(&trial.test.budget).clamped_for_wasm32();
             let budget_json = serde_json::to_string(&lib_budget)?;
             let format_hint = match asset.format_family.as_str() {
-                "png" | "jpeg" | "webp" | "gif" | "qoi" | "pnm" | "tiff" | "exr" | "dng" => {
-                    Some(asset.format_family.as_str())
-                }
+                "png" | "jpeg" | "webp" | "gif" | "qoi" | "pnm" | "tiff" | "exr" | "dng"
+                | "bmp" | "tga" | "hdr" | "ico" | "avif" => Some(asset.format_family.as_str()),
                 _ => None,
             };
             let (chrome_out, _, _ver) = crate::wasm_runner::run_headless_chrome_wasm_bench(

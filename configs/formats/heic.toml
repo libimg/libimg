@@ -1,0 +1,13 @@
+id = "heic"
+display_name = "HEIC / HEIF (probe-only)"
+mime_type = "image/heic"
+extensions = ["heic", "heif"]
+magic_offset = 4
+magic_hex = "6674797068656963"
+seek_tier = "tier_a_tile_2d"
+supports_roi = false
+supports_streaming = false
+max_bit_depth = 10
+priority = 70
+can_decode = false
+can_encode = false

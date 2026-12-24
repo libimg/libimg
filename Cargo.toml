@@ -34,11 +34,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4.6", features = ["derive"] }
 crc32fast = "1.5"
 exr = { version = "1.74", default-features = false }
+fabric_av1 = "0.1.3"
 flate2 = "1.1"
 gif = "0.14"
 half = "2.7"
 hex = "0.4"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff", "exr", "qoi", "pnm", "hdr", "gif", "bmp", "rayon"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff", "exr", "qoi", "pnm", "hdr", "gif", "bmp", "tga", "ico", "rayon"] }
 image-webp = "0.2"
 libimg = { path = "crates/libimg" }
 libimg-agent = { path = "crates/libimg-agent" }
@@ -58,6 +59,7 @@ libimg-wgpu = { path = "crates/libimg-wgpu" }
 naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 png = "0.18"
 pollster = { version = "0.4", default-features = false }
+ravif = { version = "0.13", default-features = false }
 rayon = "1.12"
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs"] }
@@ -90,3 +92,9 @@ panic = "abort"
 
 [profile.dev.package.brotli]
 opt-level = 3
+
+[profile.dev.package.fabric_av1]
+opt-level = 2
+
+[profile.dev.package.rav1e]
+opt-level = 2

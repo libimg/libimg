@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -101,6 +102,17 @@ const fn default_bit_depth() -> u8 {
 
 const fn default_priority() -> i32 {
     50
+}
+
+fn record_unique_format_id(seen: &mut HashSet<String>, id: &str, label: &str) -> AgentResult<()> {
+    if !seen.insert(id.to_owned()) {
+        return Err(AgentError::schema_invalid(
+            format!("duplicate format config id `{id}` in `{label}`"),
+            None,
+            Some("Assign a unique `id` to each format config in a directory or bundle.".to_owned()),
+        ));
+    }
+    Ok(())
 }
 
 impl DataFormatConfig {
@@ -310,9 +322,12 @@ impl AgentContext {
             .extension()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase);
+        let mut seen_formats = HashSet::new();
         let summary = match ext.as_deref() {
-            Some("json") => self.load_json_config_str(&path.display().to_string(), &raw)?,
-            _ => self.load_toml_config_str(&path.display().to_string(), &raw)?,
+            Some("json") => {
+                self.load_json_config_str(&path.display().to_string(), &raw, &mut seen_formats)?
+            }
+            _ => self.load_toml_config_str(&path.display().to_string(), &raw, &mut seen_formats)?,
         };
         self.loaded_configs.push(summary.clone());
         Ok(summary)
@@ -323,6 +338,7 @@ impl AgentContext {
         let mut total_cameras = 0usize;
         let mut total_formats = 0usize;
         let mut budget_updated = false;
+        let mut seen_formats = HashSet::new();
 
         let cameras_dir = dir.join("cameras");
         if cameras_dir.is_dir() {
@@ -354,6 +370,7 @@ impl AgentContext {
                     _ => DataFormatConfig::from_toml_str(&raw)?,
                 };
                 let info = cfg.to_codec_info()?;
+                record_unique_format_id(&mut seen_formats, &info.id, &file.display().to_string())?;
                 staged
                     .img
                     .codecs_mut()
@@ -370,9 +387,9 @@ impl AgentContext {
                 .and_then(|s| s.to_str())
                 .map(str::to_ascii_lowercase);
             let s = if ext.as_deref() == Some("json") {
-                staged.load_json_config_str(&file.display().to_string(), &raw)?
+                staged.load_json_config_str(&file.display().to_string(), &raw, &mut seen_formats)?
             } else {
-                staged.load_toml_config_str(&file.display().to_string(), &raw)?
+                staged.load_toml_config_str(&file.display().to_string(), &raw, &mut seen_formats)?
             };
             total_cameras += s.cameras_loaded;
             total_formats += s.formats_loaded;
@@ -390,7 +407,12 @@ impl AgentContext {
         Ok(summary)
     }
 
-    fn load_toml_config_str(&mut self, label: &str, raw: &str) -> AgentResult<LoadedConfigSummary> {
+    fn load_toml_config_str(
+        &mut self,
+        label: &str,
+        raw: &str,
+        seen_formats: &mut HashSet<String>,
+    ) -> AgentResult<LoadedConfigSummary> {
         if let Ok(profile) = CameraProfile::from_toml_str(raw) {
             self.cameras.register(profile).map_err(AgentError::from)?;
             return Ok(LoadedConfigSummary {
@@ -402,6 +424,7 @@ impl AgentContext {
         }
         if let Ok(fmt) = DataFormatConfig::from_toml_str(raw) {
             let info = fmt.to_codec_info()?;
+            record_unique_format_id(seen_formats, &info.id, label)?;
             self.img
                 .codecs_mut()
                 .register_or_replace(info)
@@ -420,10 +443,15 @@ impl AgentContext {
                 Some("Provide valid TOML matching configs/cameras/*.toml or DataFormatConfig.".to_owned()),
             )
         })?;
-        self.apply_bundle(label, bundle)
+        self.apply_bundle(label, bundle, seen_formats)
     }
 
-    fn load_json_config_str(&mut self, label: &str, raw: &str) -> AgentResult<LoadedConfigSummary> {
+    fn load_json_config_str(
+        &mut self,
+        label: &str,
+        raw: &str,
+        seen_formats: &mut HashSet<String>,
+    ) -> AgentResult<LoadedConfigSummary> {
         if let Ok(profile) = serde_json::from_str::<CameraProfile>(raw) {
             profile.validate().map_err(AgentError::from)?;
             self.cameras.register(profile).map_err(AgentError::from)?;
@@ -436,6 +464,7 @@ impl AgentContext {
         }
         if let Ok(fmt) = serde_json::from_str::<DataFormatConfig>(raw) {
             let info = fmt.to_codec_info()?;
+            record_unique_format_id(seen_formats, &info.id, label)?;
             self.img
                 .codecs_mut()
                 .register_or_replace(info)
@@ -454,13 +483,14 @@ impl AgentContext {
                 Some("Provide valid JSON matching CameraProfile, DataFormatConfig, or HotConfigBundle.".to_owned()),
             )
         })?;
-        self.apply_bundle(label, bundle)
+        self.apply_bundle(label, bundle, seen_formats)
     }
 
     fn apply_bundle(
         &mut self,
         label: &str,
         bundle: HotConfigBundle,
+        seen_formats: &mut HashSet<String>,
     ) -> AgentResult<LoadedConfigSummary> {
         let mut staged = self.clone();
         for cam in &bundle.cameras {
@@ -471,6 +501,7 @@ impl AgentContext {
         }
         for fmt in &bundle.formats {
             let info = fmt.to_codec_info()?;
+            record_unique_format_id(seen_formats, &info.id, label)?;
             staged
                 .img
                 .codecs_mut()
