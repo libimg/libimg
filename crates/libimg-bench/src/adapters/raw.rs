@@ -1,0 +1,559 @@
+use super::{WorkloadOutcome, to_libimg_budget};
+use crate::memory::TrackedBuf;
+use crate::oracles::OracleImage;
+use crate::procure::validate_rel_path;
+use anyhow::{Context, Result, bail};
+use libimg_bench_schema::{AssetSpec, BinarySpec, ResourceBudget, TestSpec};
+use std::hint::black_box;
+
+pub(super) fn execute_raw_unpack(
+    input_bytes: &[u8],
+    width: u32,
+    height: u32,
+    channels: u32,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(channels.max(1) as usize);
+    let mut out = vec![0u8; expected];
+    let n = input_bytes.len().min(expected);
+    out[..n].copy_from_slice(&input_bytes[..n]);
+    let tracked = TrackedBuf::from_vec(out);
+    black_box(tracked.as_slice());
+
+    let px = u64::from(width).saturating_mul(u64::from(height));
+    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+    let output_image = if produce_oracle_output {
+        Some(OracleImage::from_u8(
+            width,
+            height,
+            channels.max(1),
+            tracked.as_slice().to_vec(),
+        )?)
+    } else {
+        None
+    };
+
+    Ok(WorkloadOutcome {
+        output_image,
+        multi_rep: None,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
+        header_ingest_bytes: None,
+        src_pixels: px,
+        dst_pixels: px,
+        src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+        dst_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
+pub(super) fn execute_raw_unpack_libimg(
+    input_bytes: &[u8],
+    asset: &AssetSpec,
+    budget: &libimg::ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let w = asset.width;
+    let h = asset.height;
+    let pattern = match asset.cfa_pattern.as_deref() {
+        Some("bggr") => libimg::CfaPattern::Bggr,
+        Some("gbrg") => libimg::CfaPattern::Gbrg,
+        Some("grbg") => libimg::CfaPattern::Grbg,
+        _ => libimg::CfaPattern::Rggb,
+    };
+
+    let variant_lc = asset.format_variant.to_ascii_lowercase();
+    let is_u8_fixture = input_bytes.len() == (w as usize).saturating_mul(h as usize);
+    let decoded = if is_u8_fixture {
+        let mut widened = Vec::with_capacity(input_bytes.len().saturating_mul(2));
+        for &b in input_bytes {
+            widened.push(b);
+            widened.push(0);
+        }
+        libimg::unpack_raw_bayer(
+            &widened,
+            libimg::RawUnpackParams {
+                width: w,
+                height: h,
+                pattern,
+                pack: libimg::RawPackFormat::Unpacked16Le { bit_depth: 8 },
+                row_stride_bytes: None,
+            },
+            budget,
+        )?
+    } else {
+        let pack = if variant_lc.contains("packed12_be") {
+            libimg::RawPackFormat::Packed12Be
+        } else if variant_lc.contains("packed12") {
+            libimg::RawPackFormat::Packed12Le
+        } else if variant_lc.contains("packed14_be") {
+            libimg::RawPackFormat::Packed14Be
+        } else if variant_lc.contains("packed14") {
+            libimg::RawPackFormat::Packed14Le
+        } else if variant_lc.contains("16_be") {
+            libimg::RawPackFormat::Unpacked16Be { bit_depth: 16 }
+        } else {
+            libimg::RawPackFormat::Unpacked16Le { bit_depth: 16 }
+        };
+        libimg::unpack_raw_bayer(
+            input_bytes,
+            libimg::RawUnpackParams {
+                width: w,
+                height: h,
+                pattern,
+                pack,
+                row_stride_bytes: None,
+            },
+            budget,
+        )?
+    };
+
+    let tracked = TrackedBuf::from_vec(decoded.data);
+    black_box(tracked.as_slice());
+
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+    let output_image = if produce_oracle_output {
+        if is_u8_fixture {
+            let low_bytes: Vec<u8> = tracked.as_slice().chunks_exact(2).map(|c| c[0]).collect();
+            Some(OracleImage::from_u8(w, h, 1, low_bytes)?)
+        } else {
+            let scale = 1.0f32
+                / f32::from(
+                    (1u32 << decoded.spec.format.bit_depth.bits()).saturating_sub(1) as u16,
+                );
+            let f32_samples: Vec<f32> = tracked
+                .as_slice()
+                .chunks_exact(2)
+                .map(|c| f32::from(u16::from_le_bytes([c[0], c[1]])) * scale)
+                .collect();
+            Some(OracleImage::from_f32(w, h, 1, &f32_samples)?)
+        }
+    } else {
+        None
+    };
+
+    Ok(WorkloadOutcome {
+        output_image,
+        multi_rep: None,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
+        header_ingest_bytes: None,
+        src_pixels: px,
+        dst_pixels: px,
+        src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+        dst_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
+fn resolve_camera_profile_from_tuning(
+    binary: &BinarySpec,
+) -> Result<Option<libimg::raw::CameraProfile>> {
+    let mut reg = libimg::raw::CameraRegistry::with_builtin_defaults()?;
+    if let Some(dir_rel) = binary
+        .runtime_tuning
+        .get("cameras_config")
+        .and_then(|v| v.as_str())
+    {
+        validate_rel_path(dir_rel, "runtime_tuning.cameras_config")?;
+        let ws_root = crate::wasm_runner::find_workspace_root()?;
+        let cam_dir = ws_root.join(dir_rel);
+        if !cam_dir.is_dir() {
+            bail!(
+                "runtime_tuning.cameras_config '{}' does not exist at {}",
+                dir_rel,
+                cam_dir.display()
+            );
+        }
+        reg.load_dir(&cam_dir)
+            .with_context(|| format!("loading CameraRegistry from {}", cam_dir.display()))?;
+    }
+
+    let Some(raw) = binary
+        .runtime_tuning
+        .get("camera_profile")
+        .and_then(|v| v.as_str())
+    else {
+        return Ok(None);
+    };
+    if let Some(found) = reg.get(raw) {
+        return Ok(Some(found.clone()));
+    }
+    if raw.eq_ignore_ascii_case("srgb") || raw.eq_ignore_ascii_case("identity") {
+        return Ok(Some(libimg::raw::CameraProfile {
+            id: "srgb_identity".to_string(),
+            make: "libimg".to_string(),
+            model: "sRGB-Identity".to_string(),
+            unique_camera_model: None,
+            cfa_pattern: libimg::CfaPattern::Rggb,
+            bit_depth: 16,
+            black_level: [0.0; 4],
+            white_level: [65535.0; 4],
+            as_shot_neutral: [1.0, 1.0, 1.0],
+            calibration_illuminant1: 21,
+            color_matrix_1: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }));
+    }
+    bail!("unknown runtime_tuning.camera_profile '{raw}' in CameraRegistry")
+}
+
+pub(super) fn execute_libimg_raw(
+    input_bytes: &[u8],
+    binary: &BinarySpec,
+    asset: &AssetSpec,
+    test: &TestSpec,
+    budget: &ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let lib_budget = to_libimg_budget(budget);
+    let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+
+    if asset.format_family == "dng" {
+        let dng = libimg::raw::decode_dng(input_bytes, &lib_budget)?;
+        let w = dng.mosaic.width();
+        let h = dng.mosaic.height();
+        let px = u64::from(w).saturating_mul(u64::from(h));
+        let wants_unpack_only = test.operation.nodes.iter().any(|n| n.op == "raw_unpack")
+            && !test
+                .operation
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op.as_str(), "raw_develop" | "demosaic"));
+        if wants_unpack_only {
+            let mut f32_samples = Vec::with_capacity(dng.mosaic.samples.len());
+            let denom = f32::from(((1u32 << dng.mosaic.bit_depth().bits().min(16)) - 1) as u16);
+            for &s in &dng.mosaic.samples {
+                f32_samples.push(f32::from(s) / denom.max(1.0));
+            }
+            let tracked =
+                TrackedBuf::from_vec(f32_samples.iter().flat_map(|v| v.to_le_bytes()).collect());
+            black_box(tracked.as_slice());
+            let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+            let output_image = if produce_oracle_output {
+                Some(OracleImage::from_f32(w, h, 1, &f32_samples)?)
+            } else {
+                None
+            };
+            return Ok(WorkloadOutcome {
+                output_image,
+                multi_rep: None,
+                sparse_mask: None,
+                bomb_gate: None,
+                wasm_output: None,
+                subprocess_mem: None,
+                serving_timing: None,
+                gpu_timing: None,
+                vram_peak_bytes: None,
+                h2d_bytes: None,
+                d2h_bytes: None,
+                gpu_leaked_bytes: None,
+                header_ingest_bytes: None,
+                src_pixels: px,
+                dst_pixels: px,
+                src_bytes,
+                dst_bytes,
+                temp_disk_bytes: 0,
+                fusion_speedup: None,
+                dram_amplification: None,
+            });
+        }
+        let fallback_profile = resolve_camera_profile_from_tuning(binary)?;
+        let mut params = libimg::raw::DevelopParams::from_dng_metadata(
+            &dng.metadata,
+            fallback_profile.as_ref(),
+        )?;
+        if test
+            .operation
+            .nodes
+            .iter()
+            .any(|n| n.params.get("algorithm").and_then(|v| v.as_str()) == Some("bilinear"))
+        {
+            params.algorithm = libimg::raw::DemosaicAlgorithm::Bilinear;
+        }
+        let pixels = libimg::raw::develop_raw_pixels(&dng.mosaic, &params, &lib_budget)?;
+        let mut f32_samples = Vec::with_capacity(pixels.len().saturating_mul(4));
+        for p in pixels {
+            f32_samples.extend_from_slice(&p);
+        }
+        let mut raw_bytes = Vec::with_capacity(f32_samples.len().saturating_mul(4));
+        for &v in &f32_samples {
+            raw_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let tracked = TrackedBuf::from_vec(raw_bytes);
+        black_box(tracked.as_slice());
+        let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+        let output_image = if produce_oracle_output {
+            Some(OracleImage::from_f32(w, h, 4, &f32_samples)?)
+        } else {
+            None
+        };
+        return Ok(WorkloadOutcome {
+            output_image,
+            multi_rep: None,
+            sparse_mask: None,
+            bomb_gate: None,
+            wasm_output: None,
+            subprocess_mem: None,
+            serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
+            header_ingest_bytes: None,
+            src_pixels: px,
+            dst_pixels: px,
+            src_bytes,
+            dst_bytes,
+            temp_disk_bytes: 0,
+            fusion_speedup: None,
+            dram_amplification: None,
+        });
+    }
+
+    execute_raw_unpack_libimg(input_bytes, asset, &lib_budget, produce_oracle_output)
+}
+
+/// f64-precision reference DNG develop oracle (verifies f32-vs-f64 linearization + MHC demosaic parity).
+pub(super) fn execute_reference_dng_develop_f64(
+    input_bytes: &[u8],
+    budget: &ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let lib_budget = to_libimg_budget(budget);
+    let dng = libimg::raw::decode_dng(input_bytes, &lib_budget)?;
+    let params = libimg::raw::DevelopParams::from_dng_metadata(&dng.metadata, None)?;
+    let w = dng.mosaic.width() as usize;
+    let h = dng.mosaic.height() as usize;
+    let pattern = dng.mosaic.pattern()?;
+
+    let wb_gains = [
+        1.0f64 / f64::from(params.as_shot_neutral[0]),
+        1.0f64 / f64::from(params.as_shot_neutral[1]),
+        1.0f64 / f64::from(params.as_shot_neutral[2]),
+    ];
+    let cam_wb_to_srgb_f32 =
+        libimg::raw::camera_wb_to_linear_srgb(&params.color_matrix_1, params.as_shot_neutral)?;
+    let cam_wb_to_srgb = [
+        [
+            f64::from(cam_wb_to_srgb_f32[0][0]),
+            f64::from(cam_wb_to_srgb_f32[0][1]),
+            f64::from(cam_wb_to_srgb_f32[0][2]),
+        ],
+        [
+            f64::from(cam_wb_to_srgb_f32[1][0]),
+            f64::from(cam_wb_to_srgb_f32[1][1]),
+            f64::from(cam_wb_to_srgb_f32[1][2]),
+        ],
+        [
+            f64::from(cam_wb_to_srgb_f32[2][0]),
+            f64::from(cam_wb_to_srgb_f32[2][1]),
+            f64::from(cam_wb_to_srgb_f32[2][2]),
+        ],
+    ];
+
+    let mut norm = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let phase = ((y & 1) << 1) | (x & 1);
+            let ch = libimg::raw::bayer_channel_at(pattern, x as u32, y as u32)?;
+            let raw = f64::from(dng.mosaic.samples[y * w + x]);
+            let black = f64::from(params.black_level[phase]);
+            let white = f64::from(params.white_level[phase]);
+            let lin = ((raw - black) / (white - black)).max(0.0);
+            norm.push(lin * wb_gains[ch.rgb_index()]);
+        }
+    }
+
+    let sample = |ix: isize, iy: isize| -> f64 {
+        let mirror2 = |idx: isize, len: usize| -> usize {
+            if idx < 0 {
+                (idx + 2).clamp(0, (len - 1) as isize) as usize
+            } else if idx >= len as isize {
+                (idx - 2).clamp(0, (len - 1) as isize) as usize
+            } else {
+                idx as usize
+            }
+        };
+        let cx = mirror2(ix, w);
+        let cy = mirror2(iy, h);
+        norm[cy * w + cx]
+    };
+
+    let mut out_f32 = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let xi = x as isize;
+            let yi = y as isize;
+            let c = sample(xi, yi);
+            let ch = libimg::raw::bayer_channel_at(pattern, x as u32, y as u32)?;
+            let (r, g, b) = match ch {
+                libimg::raw::CfaChannel::Red => {
+                    let g_val = (4.0 * c
+                        + 2.0
+                            * (sample(xi - 1, yi)
+                                + sample(xi + 1, yi)
+                                + sample(xi, yi - 1)
+                                + sample(xi, yi + 1))
+                        - (sample(xi - 2, yi)
+                            + sample(xi + 2, yi)
+                            + sample(xi, yi - 2)
+                            + sample(xi, yi + 2)))
+                        / 8.0;
+                    let b_val = (6.0 * c
+                        + 2.0
+                            * (sample(xi - 1, yi - 1)
+                                + sample(xi + 1, yi - 1)
+                                + sample(xi - 1, yi + 1)
+                                + sample(xi + 1, yi + 1))
+                        - 1.5
+                            * (sample(xi - 2, yi)
+                                + sample(xi + 2, yi)
+                                + sample(xi, yi - 2)
+                                + sample(xi, yi + 2)))
+                        / 8.0;
+                    (c, g_val, b_val)
+                }
+                libimg::raw::CfaChannel::Blue => {
+                    let g_val = (4.0 * c
+                        + 2.0
+                            * (sample(xi - 1, yi)
+                                + sample(xi + 1, yi)
+                                + sample(xi, yi - 1)
+                                + sample(xi, yi + 1))
+                        - (sample(xi - 2, yi)
+                            + sample(xi + 2, yi)
+                            + sample(xi, yi - 2)
+                            + sample(xi, yi + 2)))
+                        / 8.0;
+                    let r_val = (6.0 * c
+                        + 2.0
+                            * (sample(xi - 1, yi - 1)
+                                + sample(xi + 1, yi - 1)
+                                + sample(xi - 1, yi + 1)
+                                + sample(xi + 1, yi + 1))
+                        - 1.5
+                            * (sample(xi - 2, yi)
+                                + sample(xi + 2, yi)
+                                + sample(xi, yi - 2)
+                                + sample(xi, yi + 2)))
+                        / 8.0;
+                    (r_val, g_val, c)
+                }
+                libimg::raw::CfaChannel::GreenOnRedRow => {
+                    let r_val = (5.0 * c + 4.0 * (sample(xi - 1, yi) + sample(xi + 1, yi))
+                        - (sample(xi - 1, yi - 1)
+                            + sample(xi + 1, yi - 1)
+                            + sample(xi - 1, yi + 1)
+                            + sample(xi + 1, yi + 1)
+                            + sample(xi - 2, yi)
+                            + sample(xi + 2, yi))
+                        + 0.5 * (sample(xi, yi - 2) + sample(xi, yi + 2)))
+                        / 8.0;
+                    let b_val = (5.0 * c + 4.0 * (sample(xi, yi - 1) + sample(xi, yi + 1))
+                        - (sample(xi - 1, yi - 1)
+                            + sample(xi + 1, yi - 1)
+                            + sample(xi - 1, yi + 1)
+                            + sample(xi + 1, yi + 1)
+                            + sample(xi, yi - 2)
+                            + sample(xi, yi + 2))
+                        + 0.5 * (sample(xi - 2, yi) + sample(xi + 2, yi)))
+                        / 8.0;
+                    (r_val, c, b_val)
+                }
+                libimg::raw::CfaChannel::GreenOnBlueRow => {
+                    let b_val = (5.0 * c + 4.0 * (sample(xi - 1, yi) + sample(xi + 1, yi))
+                        - (sample(xi - 1, yi - 1)
+                            + sample(xi + 1, yi - 1)
+                            + sample(xi - 1, yi + 1)
+                            + sample(xi + 1, yi + 1)
+                            + sample(xi - 2, yi)
+                            + sample(xi + 2, yi))
+                        + 0.5 * (sample(xi, yi - 2) + sample(xi, yi + 2)))
+                        / 8.0;
+                    let r_val = (5.0 * c + 4.0 * (sample(xi, yi - 1) + sample(xi, yi + 1))
+                        - (sample(xi - 1, yi - 1)
+                            + sample(xi + 1, yi - 1)
+                            + sample(xi - 1, yi + 1)
+                            + sample(xi + 1, yi + 1)
+                            + sample(xi, yi - 2)
+                            + sample(xi, yi + 2))
+                        + 0.5 * (sample(xi - 2, yi) + sample(xi + 2, yi)))
+                        / 8.0;
+                    (r_val, c, b_val)
+                }
+            };
+            let (mut sr, mut sg, mut sb) = if (r - g).abs() < 1e-12 && (g - b).abs() < 1e-12 {
+                (r, r, r)
+            } else {
+                (
+                    cam_wb_to_srgb[0][0] * r + cam_wb_to_srgb[0][1] * g + cam_wb_to_srgb[0][2] * b,
+                    cam_wb_to_srgb[1][0] * r + cam_wb_to_srgb[1][1] * g + cam_wb_to_srgb[1][2] * b,
+                    cam_wb_to_srgb[2][0] * r + cam_wb_to_srgb[2][1] * g + cam_wb_to_srgb[2][2] * b,
+                )
+            };
+            if params.clamp_output {
+                sr = sr.clamp(0.0, 1.0);
+                sg = sg.clamp(0.0, 1.0);
+                sb = sb.clamp(0.0, 1.0);
+            }
+            out_f32.push(sr as f32);
+            out_f32.push(sg as f32);
+            out_f32.push(sb as f32);
+            out_f32.push(1.0);
+        }
+    }
+
+    let px = u64::try_from(w * h).unwrap_or(u64::MAX);
+    let dst_bytes = u64::try_from(out_f32.len().saturating_mul(4)).unwrap_or(u64::MAX);
+    let output_image = if produce_oracle_output {
+        Some(OracleImage::from_f32(w as u32, h as u32, 4, &out_f32)?)
+    } else {
+        None
+    };
+    Ok(WorkloadOutcome {
+        output_image,
+        multi_rep: None,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
+        header_ingest_bytes: None,
+        src_pixels: px,
+        dst_pixels: px,
+        src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+        dst_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
