@@ -1,0 +1,39 @@
+schema_version = "libimg.bench.suite.v1"
+suite_id = "ci_fast_libimg_multirep_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "ci_fast"
+assets = [
+  "syn_s2_noise_png",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t2.ci_fast_libimg_multirep"
+tier = "pipeline"
+comparison_mode = "kernel_equivalent"
+math_contract = { working_precision = "u8", transfer_space = "srgb", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+multi_rep = { regime = "R0", idle_gap_ms = 500, dirty_frac = 0.01 }
+protocol = { passes = ["timing", "memory", "pmu_energy", "oracle"], warmup_iters = 1, timed_runs = 5, min_sample_ms = 20, max_sample_ms = 5000, interleave_with_baseline = false }
+oracle = { class = "Class1", reference_id = "libimg-bench-ref", metrics = ["exact_bit_mismatches"] }
+safety_budget = { max_live_bytes = 67108864, max_total_bytes = 268435456, max_wall_ms = 10000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "multi_rep"
+
+[[test.operation.nodes]]
+id = "n2"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe"]
+inner_threads_n = [1]
+backends = ["cpu"]
+multi_rep_regimes = ["R0", "R1", "R2", "R3", "R4", "R5"]
+require_matching_fairness_tier = false

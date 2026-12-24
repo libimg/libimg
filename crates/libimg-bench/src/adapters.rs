@@ -1,10 +1,11 @@
 use crate::doctor::find_in_path;
 use crate::memory::{
     ProcMemSnapshot, TrackedBuf, read_proc_self_mem, run_subprocess_with_memory_probe,
-    tls_alloc_snapshot,
+    tls_alloc_snapshot, tls_record_alloc, tls_record_free,
 };
 use crate::oracles::{BombGateResult, OracleImage, check_adversarial_budget};
 use crate::procure::{validate_rel_path, validate_safe_id};
+use crate::stats::{median_sorted_u64, percentile_sorted_u64, read_thread_cpu_time_ns};
 use crate::wasm_runner::{
     BuiltWasmBundle, ChromeWasmBenchReq, WasmRunOutput, ensure_libimg_wasm_bundle,
     parse_wasm_profile, run_headless_chrome_wasm_bench, run_headless_chrome_wasm_bomb,
@@ -14,15 +15,17 @@ use anyhow::{Context, Result, bail};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageReader};
 use libimg_bench_schema::{
-    AssetSpec, BinarySpec, DagNodeSpec, InputSpec, MaskSpec, ResourceBudget, ServingTimingMetrics,
-    SparseMaskMetrics, TestSpec, TransportProfile, WasmFeaturesProfile,
+    AssetSpec, BinarySpec, DagNodeSpec, InputSpec, MaskSpec, MultiRepMetrics, MultiRepRegime,
+    MultiRepSpec, ResourceBudget, ServingTimingMetrics, SparseMaskMetrics, TestSpec,
+    TransportProfile, WasmFeaturesProfile,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::hint::black_box;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,7 @@ pub enum AdapterKind {
 #[derive(Debug, Clone)]
 pub struct WorkloadOutcome {
     pub output_image: Option<OracleImage>,
+    pub multi_rep: Option<MultiRepMetrics>,
     pub sparse_mask: Option<SparseMaskMetrics>,
     pub bomb_gate: Option<BombGateResult>,
     pub wasm_output: Option<WasmRunOutput>,
@@ -287,6 +291,25 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
         );
     }
 
+    // Six-regime (R0-R5) multi-representation store & passive idle sync workloads (H4).
+    if let Some(mr_spec) = &test.multi_rep {
+        return match adapter {
+            AdapterKind::LibimgSafe => {
+                execute_libimg_multi_rep(input_bytes, mr_spec, &test.budget, produce_oracle_output)
+            }
+            AdapterKind::ReferenceOracle => {
+                execute_reference_multi_rep(input_bytes, &test.budget, produce_oracle_output)
+            }
+            _ => bail!(
+                "adapter '{}' does not support multi_rep workloads",
+                binary.binary_id
+            ),
+        };
+    }
+    if test.operation.nodes.iter().any(|n| n.op == "multi_rep") {
+        bail!("operation 'multi_rep' requires test.multi_rep to be set");
+    }
+
     match adapter {
         AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile => execute_libimg_safe(
             asset_path,
@@ -400,6 +423,7 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
             let vm_hwm = wasm_out.as_ref().map_or(0, |w| w.vm_hwm_bytes);
             Ok(WorkloadOutcome {
                 output_image,
+                multi_rep: None,
                 sparse_mask: None,
                 bomb_gate: None,
                 wasm_output: wasm_out,
@@ -726,6 +750,7 @@ fn execute_bomb_workload(
 
     Ok(WorkloadOutcome {
         output_image: None,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: Some(bomb_gate),
         wasm_output: None,
@@ -771,6 +796,7 @@ pub fn supports_zero_preload_tstream(
     matches!(adapter, AdapterKind::LibimgSafe)
         && input.transport.profile == TransportProfile::TStream
         && input.bomb_class.is_none()
+        && test.multi_rep.is_none()
         && input
             .assets
             .first()
@@ -1219,6 +1245,7 @@ fn execute_sparse_mask_workload(
     let ref_img = OracleImage::from_u8(8, 1, 1, summary)?;
     Ok(WorkloadOutcome {
         output_image: Some(ref_img),
+        multi_rep: None,
         sparse_mask: Some(sparse_mask),
         bomb_gate: None,
         wasm_output: None,
@@ -1389,6 +1416,7 @@ fn execute_image_rs(
         };
         return Ok(WorkloadOutcome {
             output_image,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: None,
@@ -1433,6 +1461,7 @@ fn execute_image_rs(
 
     Ok(WorkloadOutcome {
         output_image,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: None,
         wasm_output: None,
@@ -1586,6 +1615,7 @@ fn execute_libimg_stream(
 
     Ok(WorkloadOutcome {
         output_image,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: None,
         wasm_output: None,
@@ -1597,6 +1627,1544 @@ fn execute_libimg_stream(
         src_bytes: report.bytes_read,
         dst_bytes,
         temp_disk_bytes: report.temp_disk_bytes,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
+/// Default dirty-tile fraction for `R4`/`R5` when `MultiRepSpec::dirty_frac` is omitted.
+pub const DEFAULT_MULTI_REP_DIRTY_FRAC: f64 = 0.01;
+const DEFAULT_MULTI_REP_IDLE_GAP_MS: u64 = 500;
+const DEFAULT_MULTI_REP_QUIET_WINDOW_MS: u64 = 50;
+const MULTI_REP_DIRTY_XOR_MASK: u8 = 0x5A;
+const MULTI_REP_R5_PROBE_ROUNDS: usize = 16;
+const MULTI_REP_R5_PROBE_BUDGET_US: u64 = 5_000_000;
+const MULTI_REP_R3_K_OPS: usize = 2;
+const MULTI_REP_R3_TIMING_REPS: usize = 3;
+// Fixed-point Q8 per-channel curve (alpha channel 3 is identity).
+// Max product + bias is 255 * 256 + 0 = 65_280 <= u16::MAX, so `>> 8` always fits in `u8`.
+const MR_CURVE_MUL: [u16; 4] = [243, 250, 238, 256];
+const MR_CURVE_ADD: [u16; 4] = [512, 256, 768, 0];
+
+#[inline]
+fn apply_mr_curve_u8(v: u8, ch: usize) -> u8 {
+    let idx = ch & 3;
+    ((u16::from(v) * MR_CURVE_MUL[idx] + MR_CURVE_ADD[idx]) >> 8) as u8
+}
+
+#[inline]
+fn safe_ratio(num: f64, den: f64) -> f64 {
+    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+        return 0.0;
+    }
+    let r = num / den;
+    if r.is_finite() { r } else { 0.0 }
+}
+
+#[inline]
+fn duration_ns_u64(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[inline]
+fn saturating_delta_i64(a: u64, b: u64) -> i64 {
+    let diff = i128::from(a) - i128::from(b);
+    diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// Smallest `K >= 1` satisfying `t_conv + K * t_op_opt < K * t_op_src`
+/// (`specs/benchmarks.md` §2.2), or `None` when `L_opt` is not faster than `L_src`.
+fn compute_breakeven_k_star(t_conv_ns: u64, t_op_opt_ns: u64, t_op_src_ns: u64) -> Option<u32> {
+    if t_op_opt_ns >= t_op_src_ns {
+        return None;
+    }
+    let delta = u128::from(t_op_src_ns - t_op_opt_ns);
+    let k = (u128::from(t_conv_ns) / delta).saturating_add(1);
+    u32::try_from(k).ok()
+}
+
+struct MultiRepTile {
+    coord: libimg::TileCoord,
+    rect: (u32, u32, u32, u32),
+    interleaved: libimg::TileData,
+    byte_len: u64,
+    pyr_byte_len: u64,
+}
+
+struct MultiRepSource {
+    spec: libimg::ImageSpec,
+    channels: usize,
+    canonical_bytes: u64,
+    max_tile_bytes: u64,
+    max_pyr_tile_bytes: u64,
+    tiles: Vec<MultiRepTile>,
+}
+
+impl MultiRepSource {
+    fn from_decoded(decoded: libimg::DecodedImage) -> Result<Self> {
+        let w = decoded.spec.width;
+        let h = decoded.spec.height;
+        let (mut spec, raw) = match (decoded.spec.format.sample_type, decoded.spec.format.layout) {
+            (libimg::SampleType::U8, libimg::ChannelLayout::Rgb | libimg::ChannelLayout::Rgba) => {
+                (decoded.spec, decoded.data)
+            }
+            _ => {
+                let dyn_img = decoded_image_to_dynamic(&decoded)?;
+                let (layout, bytes) = if dyn_img.color().has_alpha() {
+                    (libimg::ChannelLayout::Rgba, dyn_img.to_rgba8().into_raw())
+                } else {
+                    (libimg::ChannelLayout::Rgb, dyn_img.to_rgb8().into_raw())
+                };
+                let fmt = libimg::PixelFormat::new(
+                    layout,
+                    libimg::SampleType::U8,
+                    libimg::BitDepth::B8,
+                    false,
+                )?;
+                (libimg::ImageSpec::new(w, h, fmt)?, bytes)
+            }
+        };
+        let grid = libimg::TileGridSpec::default();
+        spec.tile_grid = Some(grid);
+        let ch_u16 = spec.format.channel_count();
+        let channels = usize::from(ch_u16);
+        let canonical_bytes = spec.buffer_bytes_u64()?;
+        let (cols, rows) = grid.grid_dims(w, h)?;
+        let total_tiles = usize::try_from(grid.tile_count(w, h)?)
+            .context("multi_rep tile count exceeds usize")?;
+        let img_stride = (w as usize)
+            .checked_mul(channels)
+            .context("multi_rep row stride overflow")?;
+
+        let mut tiles = Vec::with_capacity(total_tiles);
+        let mut max_tile_bytes = 0u64;
+        let mut max_pyr_tile_bytes = 0u64;
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let coord = libimg::TileCoord::new(tx, ty);
+                let rect = coord.pixel_rect(&spec, &grid)?;
+                let (x0, y0, tw, th) = rect;
+                let row_bytes = (tw as usize) * channels;
+                let mut buf = vec![0u8; row_bytes * (th as usize)];
+                for row in 0..(th as usize) {
+                    let src_off = ((y0 as usize) + row) * img_stride + (x0 as usize) * channels;
+                    let dst_off = row * row_bytes;
+                    buf[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&raw[src_off..src_off + row_bytes]);
+                }
+                let interleaved = libimg::TileData::from_u8(buf);
+                let byte_len = interleaved.byte_len_u64()?;
+                let pyr_samples =
+                    libimg::store::expected_sample_count(libimg::RepKind::Pyramid, tw, th, ch_u16)?;
+                let pyr_byte_len = u64::try_from(pyr_samples).unwrap_or(u64::MAX);
+                max_tile_bytes = max_tile_bytes.max(byte_len);
+                max_pyr_tile_bytes = max_pyr_tile_bytes.max(pyr_byte_len);
+                tiles.push(MultiRepTile {
+                    coord,
+                    rect,
+                    interleaved,
+                    byte_len,
+                    pyr_byte_len,
+                });
+            }
+        }
+        Ok(Self {
+            spec,
+            channels,
+            canonical_bytes,
+            max_tile_bytes,
+            max_pyr_tile_bytes,
+            tiles,
+        })
+    }
+
+    fn make_pool(
+        &self,
+        lib_budget: &libimg::ResourceBudget,
+        target_hard_bytes: u64,
+    ) -> Result<Arc<libimg::StorePool>> {
+        let mut b = lib_budget.clone();
+        b.max_live_bytes = target_hard_bytes.min(lib_budget.max_live_bytes).max(1);
+        b.max_total_bytes = b.max_total_bytes.max(b.max_live_bytes);
+        Ok(libimg::StorePool::from_budget(b)?)
+    }
+
+    fn seed_interleaved(
+        &self,
+        pool: Arc<libimg::StorePool>,
+        dirty_mask: &[bool],
+    ) -> Result<libimg::ImageStore> {
+        let store = libimg::ImageStore::with_pool(self.spec.clone(), pool)?;
+        for (idx, t) in self.tiles.iter().enumerate() {
+            let data = if dirty_mask.get(idx).copied().unwrap_or(false) {
+                let (_, _, tw, th) = t.rect;
+                let local_rect = dirty_local_rect(tw, th);
+                xor_tile_rect_u8(&t.interleaved, tw, th, self.channels, local_rect)?
+            } else {
+                t.interleaved.clone()
+            };
+            store.seed_source_tile(libimg::RepKind::Interleaved, t.coord, data)?;
+        }
+        Ok(store)
+    }
+
+    fn seed_planar(&self, pool: Arc<libimg::StorePool>) -> Result<libimg::ImageStore> {
+        let store = libimg::ImageStore::with_pool(self.spec.clone(), pool)?;
+        let ch = self.channels;
+        for t in &self.tiles {
+            let (_, _, tw, th) = t.rect;
+            let plane_len = (tw as usize) * (th as usize);
+            let aos = t
+                .interleaved
+                .as_u8()
+                .context("expected u8 interleaved tile")?;
+            let mut soa = vec![0u8; aos.len()];
+            for px in 0..plane_len {
+                let base = px * ch;
+                for c in 0..ch {
+                    soa[c * plane_len + px] = aos[base + c];
+                }
+            }
+            store.seed_source_tile(
+                libimg::RepKind::Planar,
+                t.coord,
+                libimg::TileData::from_u8(soa),
+            )?;
+        }
+        Ok(store)
+    }
+}
+
+#[inline]
+fn dirty_local_rect(tw: u32, th: u32) -> (u32, u32, u32, u32) {
+    (0, 0, tw.div_ceil(2).max(1), th.div_ceil(2).max(1))
+}
+
+fn xor_tile_rect_u8(
+    data: &libimg::TileData,
+    tw: u32,
+    th: u32,
+    channels: usize,
+    local_rect: (u32, u32, u32, u32),
+) -> libimg::ImgResult<libimg::TileData> {
+    let Some(bytes) = data.as_u8() else {
+        return Err(libimg::ImgError::malformed(
+            "expected u8 tile in multi_rep dirty mutation",
+            None,
+        ));
+    };
+    let mut out = bytes.to_vec();
+    let (rx, ry, rw, rh) = local_rect;
+    let x_end = rx.saturating_add(rw).min(tw) as usize;
+    let y_end = ry.saturating_add(rh).min(th) as usize;
+    let stride = (tw as usize) * channels;
+    for y in (ry as usize)..y_end {
+        let start = y * stride + (rx as usize) * channels;
+        let end = y * stride + x_end * channels;
+        for b in &mut out[start..end] {
+            *b ^= MULTI_REP_DIRTY_XOR_MASK;
+        }
+    }
+    Ok(libimg::TileData::from_u8(out))
+}
+
+fn select_dirty_indices(total_tiles: usize, dirty_frac: f64) -> Vec<usize> {
+    if total_tiles == 0 || !dirty_frac.is_finite() || dirty_frac <= 0.0 {
+        return Vec::new();
+    }
+    let count = (((total_tiles as f64) * dirty_frac).floor() as usize).clamp(1, total_tiles);
+    (0..count).map(|i| (i * total_tiles) / count).collect()
+}
+
+fn record_pool_accounting_after_drop(pool: &libimg::StorePool) {
+    let leaked = pool.live_bytes();
+    let charged = pool.peak_live_bytes().max(leaked);
+    if charged > 0 {
+        tls_record_alloc(charged);
+        tls_record_free(charged.saturating_sub(leaked));
+    }
+}
+
+fn apply_planar_curve_tile(
+    tile: &libimg::TileData,
+    dst: &mut [u8],
+    plane_len: usize,
+    channels: usize,
+) -> Result<u64> {
+    let src = tile.as_u8().context("expected u8 planar tile")?;
+    let total = plane_len * channels;
+    for ch in 0..channels {
+        let mul = MR_CURVE_MUL[ch & 3];
+        let add = MR_CURVE_ADD[ch & 3];
+        let off = ch * plane_len;
+        let sp = &src[off..off + plane_len];
+        let dp = &mut dst[off..off + plane_len];
+        for (d, &s) in dp.iter_mut().zip(sp.iter()) {
+            *d = ((u16::from(s) * mul + add) >> 8) as u8;
+        }
+    }
+    black_box(&dst[..total]);
+    Ok((total as u64).saturating_mul(2))
+}
+
+fn apply_interleaved_curve_tile(
+    tile: &libimg::TileData,
+    dst: &mut [u8],
+    plane_len: usize,
+    channels: usize,
+) -> Result<u64> {
+    let src = tile.as_u8().context("expected u8 interleaved tile")?;
+    let total = plane_len * channels;
+    for px in 0..plane_len {
+        let base = px * channels;
+        for ch in 0..channels {
+            dst[base + ch] = apply_mr_curve_u8(src[base + ch], ch);
+        }
+    }
+    black_box(&dst[..total]);
+    Ok((total as u64).saturating_mul(2))
+}
+
+fn consume_pyramid_mip1(
+    tile: &libimg::TileData,
+    dst: &mut [u8],
+    tw: u32,
+    th: u32,
+    channels: usize,
+) -> Result<u64> {
+    let src = tile.as_u8().context("expected u8 pyramid tile")?;
+    let mip1_len = (tw.div_ceil(2) as usize) * (th.div_ceil(2) as usize) * channels;
+    dst[..mip1_len].copy_from_slice(&src[..mip1_len]);
+    black_box(&dst[..mip1_len]);
+    Ok((mip1_len as u64).saturating_mul(2))
+}
+
+fn apply_interleaved_curve_and_mip1_tile(
+    tile: &libimg::TileData,
+    dst_curve: &mut [u8],
+    dst_mip1: &mut [u8],
+    tw: u32,
+    th: u32,
+    channels: usize,
+) -> Result<u64> {
+    let (pw, ph) = (tw as usize, th as usize);
+    let curve_bytes = apply_interleaved_curve_tile(tile, dst_curve, pw * ph, channels)?;
+    let src = tile.as_u8().context("expected u8 interleaved tile")?;
+    let (lw, lh) = (tw.div_ceil(2) as usize, th.div_ceil(2) as usize);
+    let mip_plane = lw * lh;
+    for ch in 0..channels {
+        let dp = &mut dst_mip1[ch * mip_plane..(ch + 1) * mip_plane];
+        for y in 0..lh {
+            let sy0 = (y * 2).min(ph - 1);
+            let sy1 = (y * 2 + 1).min(ph - 1);
+            for x in 0..lw {
+                let sx0 = (x * 2).min(pw - 1);
+                let sx1 = (x * 2 + 1).min(pw - 1);
+                let sum = u32::from(src[(sy0 * pw + sx0) * channels + ch])
+                    + u32::from(src[(sy0 * pw + sx1) * channels + ch])
+                    + u32::from(src[(sy1 * pw + sx0) * channels + ch])
+                    + u32::from(src[(sy1 * pw + sx1) * channels + ch]);
+                dp[y * lw + x] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    let mip1_len = mip_plane * channels;
+    black_box(&dst_mip1[..mip1_len]);
+    Ok(curve_bytes
+        .saturating_add(src.len() as u64)
+        .saturating_add(mip1_len as u64))
+}
+
+fn read_tile_timed_miss(
+    store: &libimg::ImageStore,
+    rep: libimg::RepKind,
+    coord: libimg::TileCoord,
+    conv_ns: &mut u64,
+) -> Result<libimg::TileData> {
+    let is_miss = store.view_epoch(rep, coord)? != store.auth_epoch(coord)?;
+    if is_miss {
+        let t0 = Instant::now();
+        let tile = store.read_tile(rep, coord)?;
+        *conv_ns = conv_ns.saturating_add(duration_ns_u64(t0.elapsed()));
+        Ok(tile)
+    } else {
+        Ok(store.read_tile(rep, coord)?)
+    }
+}
+
+struct FgPassStats {
+    wall_ns: u64,
+    conv_ns: u64,
+    op_bytes: u64,
+}
+
+fn run_planar_and_pyramid_fg_pass(
+    store: &libimg::ImageStore,
+    tiles: &[MultiRepTile],
+    channels: usize,
+    curve_scratch: &mut [u8],
+    mip_scratch: &mut [u8],
+) -> Result<FgPassStats> {
+    let mut conv_ns = 0u64;
+    let mut op_bytes = 0u64;
+    let t0 = Instant::now();
+    for t in tiles {
+        let (_, _, tw, th) = t.rect;
+        let planar = read_tile_timed_miss(store, libimg::RepKind::Planar, t.coord, &mut conv_ns)?;
+        let pyr = read_tile_timed_miss(store, libimg::RepKind::Pyramid, t.coord, &mut conv_ns)?;
+        op_bytes = op_bytes.saturating_add(apply_planar_curve_tile(
+            &planar,
+            curve_scratch,
+            (tw as usize) * (th as usize),
+            channels,
+        )?);
+        op_bytes =
+            op_bytes.saturating_add(consume_pyramid_mip1(&pyr, mip_scratch, tw, th, channels)?);
+    }
+    Ok(FgPassStats {
+        wall_ns: duration_ns_u64(t0.elapsed()),
+        conv_ns,
+        op_bytes,
+    })
+}
+
+fn materialize_oracle_from_planar(
+    store: &libimg::ImageStore,
+    src: &MultiRepSource,
+    curve_scratch: &mut [u8],
+) -> Result<OracleImage> {
+    let w = src.spec.width;
+    let h = src.spec.height;
+    let ch = src.channels;
+    let img_stride = (w as usize) * ch;
+    let mut out = vec![0u8; src.spec.buffer_bytes()?];
+    for t in &src.tiles {
+        let (x0, y0, tw, th) = t.rect;
+        let plane_len = (tw as usize) * (th as usize);
+        let planar = store.read_tile(libimg::RepKind::Planar, t.coord)?;
+        let _ = apply_planar_curve_tile(&planar, curve_scratch, plane_len, ch)?;
+        for y in 0..(th as usize) {
+            let row_off = ((y0 as usize) + y) * img_stride + (x0 as usize) * ch;
+            let tile_row = y * (tw as usize);
+            for x in 0..(tw as usize) {
+                let dst_base = row_off + x * ch;
+                let px = tile_row + x;
+                for c in 0..ch {
+                    out[dst_base + c] = curve_scratch[c * plane_len + px];
+                }
+            }
+        }
+    }
+    OracleImage::from_u8(w, h, u32::try_from(ch).unwrap_or(3), out)
+}
+
+fn mutate_dirty_tiles(
+    store: &libimg::ImageStore,
+    src: &MultiRepSource,
+    dirty_indices: &[usize],
+) -> Result<u64> {
+    let mut mutated_bytes = 0u64;
+    let ch = src.channels;
+    for &idx in dirty_indices {
+        let t = &src.tiles[idx];
+        let (_, _, tw, th) = t.rect;
+        let local_rect = dirty_local_rect(tw, th);
+        store.mutate_tile_region(
+            libimg::RepKind::Interleaved,
+            t.coord,
+            local_rect,
+            |data, w, h| xor_tile_rect_u8(data, w, h, ch, local_rect),
+        )?;
+        mutated_bytes = mutated_bytes.saturating_add(t.byte_len);
+    }
+    Ok(mutated_bytes)
+}
+
+struct SetTrueOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetTrueOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum R5BgCmd {
+    Idle,
+    ProbeStep(usize),
+    Prewarm,
+    Stop,
+}
+
+struct R5BgCoord {
+    /// `(command, cmd_complete, bg_exited)`
+    state: Mutex<(R5BgCmd, bool, bool)>,
+    cv: Condvar,
+    bg_entered: AtomicBool,
+    bg_done: AtomicBool,
+    bg_preempted: AtomicBool,
+    bg_exit_rel_ns: AtomicU64,
+}
+
+impl R5BgCoord {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((R5BgCmd::Idle, false, false)),
+            cv: Condvar::new(),
+            bg_entered: AtomicBool::new(false),
+            bg_done: AtomicBool::new(false),
+            bg_preempted: AtomicBool::new(false),
+            bg_exit_rel_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn send(&self, cmd: R5BgCmd) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = cmd;
+        g.1 = false;
+        self.cv.notify_all();
+    }
+
+    fn mark_cmd_complete(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != R5BgCmd::Stop {
+            g.0 = R5BgCmd::Idle;
+        }
+        g.1 = true;
+        self.cv.notify_all();
+    }
+
+    fn mark_exited(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        g.2 = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_cmd_complete(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !g.1 && !g.2 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct R5BgExitGuard<'a>(&'a R5BgCoord);
+
+impl Drop for R5BgExitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.mark_exited();
+    }
+}
+
+struct R5BgStopGuard<'a>(&'a R5BgCoord);
+
+impl Drop for R5BgStopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send(R5BgCmd::Stop);
+    }
+}
+
+/// Deterministic, sleep-free fallback preemption probe on a single-tile store using
+/// `ImageStore::step_idle_sync_with_hook` (guarantees mid-flight `enter_fg()` preemption
+/// even on 1-tile images or under severe OS scheduler preemption).
+fn run_r5_hooked_preemption_probe(
+    src: &MultiRepSource,
+    lib_budget: &libimg::ResourceBudget,
+) -> Result<(Option<u64>, u64, u64)> {
+    let first = src.tiles.first().context("multi_rep source has no tiles")?;
+    let (_, _, tw, th) = first.rect;
+    let mut one_spec = libimg::ImageSpec::new(tw, th, src.spec.format)?;
+    one_spec.tile_grid = Some(libimg::TileGridSpec::default());
+    let cap = first
+        .byte_len
+        .saturating_add(first.pyr_byte_len)
+        .saturating_mul(4)
+        .max(1);
+    let pool = src.make_pool(lib_budget, cap)?;
+    let store = libimg::ImageStore::with_pool(one_spec, Arc::clone(&pool))?;
+    store.seed_source_tile(
+        libimg::RepKind::Interleaved,
+        libimg::TileCoord::new(0, 0),
+        first.interleaved.clone(),
+    )?;
+    store.set_idle_policy(libimg::IdleSyncPolicy::adaptive_default())?;
+    store.hint_prepare(libimg::RepKind::Planar)?;
+    store.reset_telemetry();
+    store.advance_idle_clock_ms(DEFAULT_MULTI_REP_QUIET_WINDOW_MS);
+
+    let in_flight = AtomicBool::new(false);
+    let fg_entered = AtomicBool::new(false);
+    let bg_done = AtomicBool::new(false);
+    let hooked_once = AtomicBool::new(false);
+    let bg_exit_rel_ns = AtomicU64::new(0);
+    let epoch = Instant::now();
+
+    let (cancel_ns, bg_cpu_ns) = std::thread::scope(|s| -> Result<(Option<u64>, u64)> {
+        let store_bg = &store;
+        let bg = s.spawn(|| -> Result<(bool, u64)> {
+            let _done_guard = SetTrueOnDrop(&bg_done);
+            let cpu0 = read_thread_cpu_time_ns();
+            let rep = store_bg.step_idle_sync_with_hook(MULTI_REP_R5_PROBE_BUDGET_US, &|| {
+                if !hooked_once.swap(true, Ordering::AcqRel) {
+                    in_flight.store(true, Ordering::Release);
+                    while !fg_entered.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                }
+            })?;
+            bg_exit_rel_ns.store(duration_ns_u64(epoch.elapsed()), Ordering::Release);
+            let cpu_ns = read_thread_cpu_time_ns().saturating_sub(cpu0);
+            Ok((rep.pre_empted, cpu_ns))
+        });
+
+        let _release_guard = SetTrueOnDrop(&fg_entered);
+        while !in_flight.load(Ordering::Acquire) && !bg_done.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        let t_enter_ns = duration_ns_u64(epoch.elapsed());
+        let fg_guard = store.enter_fg();
+        fg_entered.store(true, Ordering::Release);
+        while !bg_done.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        drop(fg_guard);
+
+        let (preempted, cpu_ns) = bg
+            .join()
+            .map_err(|_| anyhow::anyhow!("R5 hooked preemption worker panicked"))??;
+        let cancel = preempted.then(|| {
+            bg_exit_rel_ns
+                .load(Ordering::Acquire)
+                .saturating_sub(t_enter_ns)
+        });
+        Ok((cancel, cpu_ns))
+    })?;
+
+    let snap = store.telemetry();
+    let probe_bytes = snap
+        .bytes_copied
+        .saturating_add(snap.redundant_conversion_bytes);
+    drop(store);
+    record_pool_accounting_after_drop(&pool);
+    Ok((cancel_ns, bg_cpu_ns, probe_bytes))
+}
+
+struct R5BgOutcome {
+    contended_fg_ns: Vec<u64>,
+    cancel_samples_ns: Vec<u64>,
+    bg_cpu_ns: u64,
+    probe_op_bytes: u64,
+}
+
+fn run_r5_bg_and_preemption(
+    src: &MultiRepSource,
+    probe_store: &libimg::ImageStore,
+    r5_store: &libimg::ImageStore,
+    idle_gap_ms: u64,
+    curve_scratch: &mut [u8],
+) -> Result<R5BgOutcome> {
+    let coord = R5BgCoord::new();
+    let epoch = Instant::now();
+    let n_tiles = src.tiles.len().max(1);
+    let probe_quantum = src.tiles.len().saturating_mul(2).max(1);
+    probe_store.set_idle_policy(libimg::IdleSyncPolicy::Adaptive {
+        quiet_window_ms: DEFAULT_MULTI_REP_QUIET_WINDOW_MS,
+        tile_quantum: probe_quantum,
+        max_pool_fraction: 0.75,
+    })?;
+
+    std::thread::scope(|s| -> Result<R5BgOutcome> {
+        let bg = s.spawn(|| -> Result<u64> {
+            let _exit_guard = R5BgExitGuard(&coord);
+            let cpu0 = read_thread_cpu_time_ns();
+            loop {
+                let cmd = {
+                    let mut g = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while g.0 == R5BgCmd::Idle {
+                        g = coord.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    g.0
+                };
+                match cmd {
+                    R5BgCmd::Idle => continue,
+                    R5BgCmd::Stop => break,
+                    R5BgCmd::ProbeStep(_) => {
+                        let _done = SetTrueOnDrop(&coord.bg_done);
+                        coord.bg_entered.store(true, Ordering::Release);
+                        let res = probe_store.step_idle_sync(MULTI_REP_R5_PROBE_BUDGET_US);
+                        coord
+                            .bg_exit_rel_ns
+                            .store(duration_ns_u64(epoch.elapsed()), Ordering::Release);
+                        match res {
+                            Ok(rep) => {
+                                coord.bg_preempted.store(rep.pre_empted, Ordering::Release);
+                                coord.mark_cmd_complete();
+                            }
+                            Err(e) => {
+                                coord.mark_cmd_complete();
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                    R5BgCmd::Prewarm => {
+                        let budget_us = idle_gap_ms.saturating_mul(1_000);
+                        let t_start = Instant::now();
+                        let mut err = None;
+                        loop {
+                            let used_us =
+                                u64::try_from(t_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            let rem_us = budget_us.saturating_sub(used_us);
+                            if rem_us == 0 {
+                                break;
+                            }
+                            match r5_store.step_idle_sync(rem_us) {
+                                Ok(rep) => {
+                                    if rep.tiles_synced == 0
+                                        || rep.pre_empted
+                                        || rep.tiles_skipped_budget > 0
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        coord.mark_cmd_complete();
+                        if let Some(e) = err {
+                            return Err(e.into());
+                        }
+                    }
+                }
+            }
+            Ok(read_thread_cpu_time_ns().saturating_sub(cpu0))
+        });
+
+        let _stop_guard = R5BgStopGuard(&coord);
+        let mut contended_fg_ns = Vec::with_capacity(MULTI_REP_R5_PROBE_ROUNDS);
+        let mut cancel_samples_ns = Vec::with_capacity(MULTI_REP_R5_PROBE_ROUNDS);
+        let mut probe_op_bytes = 0u64;
+
+        for round in 0..MULTI_REP_R5_PROBE_ROUNDS {
+            let prev_synced = probe_store.telemetry().tiles_synced_idle;
+            coord.bg_entered.store(false, Ordering::Release);
+            coord.bg_done.store(false, Ordering::Release);
+            coord.bg_preempted.store(false, Ordering::Release);
+            probe_store.advance_idle_clock_ms(DEFAULT_MULTI_REP_QUIET_WINDOW_MS);
+            coord.send(R5BgCmd::ProbeStep(round));
+
+            while !coord.bg_done.load(Ordering::Acquire)
+                && (!coord.bg_entered.load(Ordering::Acquire)
+                    || probe_store.telemetry().tiles_synced_idle == prev_synced)
+            {
+                if bg.is_finished() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+
+            let t_info = &src.tiles[round % n_tiles];
+            let (_, _, tw, th) = t_info.rect;
+            let t_fg_start_ns = duration_ns_u64(epoch.elapsed());
+            let fg_guard = probe_store.enter_fg();
+            let tile = probe_store.read_tile(libimg::RepKind::Interleaved, t_info.coord)?;
+            let touched = apply_interleaved_curve_tile(
+                &tile,
+                curve_scratch,
+                (tw as usize) * (th as usize),
+                src.channels,
+            )?;
+            let fg_ns = duration_ns_u64(epoch.elapsed()).saturating_sub(t_fg_start_ns);
+            probe_op_bytes = probe_op_bytes.saturating_add(touched);
+            contended_fg_ns.push(fg_ns);
+
+            while !coord.bg_done.load(Ordering::Acquire) && !bg.is_finished() {
+                std::hint::spin_loop();
+            }
+            drop(fg_guard);
+
+            if coord.bg_preempted.load(Ordering::Acquire) {
+                let exit_ns = coord.bg_exit_rel_ns.load(Ordering::Acquire);
+                cancel_samples_ns.push(exit_ns.saturating_sub(t_fg_start_ns));
+            }
+            if bg.is_finished() {
+                break;
+            }
+            coord.wait_cmd_complete();
+        }
+
+        if !bg.is_finished() {
+            r5_store.set_idle_policy(libimg::IdleSyncPolicy::adaptive_default())?;
+            r5_store.advance_idle_clock_ms(idle_gap_ms);
+            coord.send(R5BgCmd::Prewarm);
+            coord.wait_cmd_complete();
+        }
+
+        coord.send(R5BgCmd::Stop);
+        let bg_cpu_ns = bg
+            .join()
+            .map_err(|_| anyhow::anyhow!("R5 idle-sync background thread panicked"))??;
+
+        Ok(R5BgOutcome {
+            contended_fg_ns,
+            cancel_samples_ns,
+            bg_cpu_ns,
+            probe_op_bytes,
+        })
+    })
+}
+
+fn execute_libimg_multi_rep(
+    input_bytes: &[u8],
+    mr_spec: &MultiRepSpec,
+    budget: &ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let dirty_frac = mr_spec.dirty_frac.unwrap_or(DEFAULT_MULTI_REP_DIRTY_FRAC);
+    if !dirty_frac.is_finite() || !(0.0..=1.0).contains(&dirty_frac) {
+        bail!("multi_rep.dirty_frac must be finite and in [0.0, 1.0], got {dirty_frac}");
+    }
+    let idle_gap_ms = mr_spec.idle_gap_ms.unwrap_or(DEFAULT_MULTI_REP_IDLE_GAP_MS);
+    let lib_budget = to_libimg_budget(budget);
+    let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+
+    let ctx = libimg::ImgContext::new(lib_budget.clone())?;
+    let decoded = ctx.decode_bytes(input_bytes)?;
+    let src = MultiRepSource::from_decoded(decoded)?;
+    let src_pixels = u64::from(src.spec.width).saturating_mul(u64::from(src.spec.height));
+    let canonical_bytes = src.canonical_bytes;
+    let canonical_f64 = canonical_bytes as f64;
+    let full_cap = canonical_bytes.saturating_mul(4).max(
+        canonical_bytes
+            .saturating_add(src.max_tile_bytes)
+            .saturating_add(src.max_pyr_tile_bytes)
+            .saturating_mul(2),
+    );
+    let mut curve_scratch =
+        vec![0u8; usize::try_from(src.max_tile_bytes).context("tile scratch exceeds usize")?];
+    let mut mip_scratch =
+        vec![0u8; usize::try_from(src.max_pyr_tile_bytes).context("mip scratch exceeds usize")?];
+    let no_dirty: [bool; 0] = [];
+
+    let (metrics, output_image) = match mr_spec.regime {
+        MultiRepRegime::R0 => {
+            let pool = src.make_pool(&lib_budget, canonical_bytes)?;
+            let store = src.seed_planar(Arc::clone(&pool))?;
+            store.reset_telemetry();
+            let cpu0 = read_thread_cpu_time_ns();
+            let mut op_bytes = 0u64;
+            for t in &src.tiles {
+                let (_, _, tw, th) = t.rect;
+                let tile = store.read_tile(libimg::RepKind::Planar, t.coord)?;
+                op_bytes = op_bytes.saturating_add(apply_planar_curve_tile(
+                    &tile,
+                    &mut curve_scratch,
+                    (tw as usize) * (th as usize),
+                    src.channels,
+                )?);
+            }
+            let cpu_ns = read_thread_cpu_time_ns().saturating_sub(cpu0);
+            let snap = store.telemetry();
+            let retained = pool.live_bytes();
+            let out_img = if produce_oracle_output {
+                Some(materialize_oracle_from_planar(
+                    &store,
+                    &src,
+                    &mut curve_scratch,
+                )?)
+            } else {
+                None
+            };
+            drop(store);
+            record_pool_accounting_after_drop(&pool);
+            (
+                MultiRepMetrics {
+                    regime: MultiRepRegime::R0,
+                    t_conv_ns: 0,
+                    tiles_converted: snap.tiles_converted_fg,
+                    bytes_converted: snap.bytes_copied,
+                    retained_cache_ratio: safe_ratio(retained as f64, canonical_f64),
+                    cache_hit_rate: safe_ratio(
+                        snap.cache_hits as f64,
+                        snap.cache_hits.saturating_add(snap.cache_misses) as f64,
+                    ),
+                    eviction_count: snap.eviction_count,
+                    redundant_conversion_bytes: snap.redundant_conversion_bytes,
+                    breakeven_k_star: None,
+                    dirty_sync_ratio: None,
+                    fg_gain_vs_r1: None,
+                    fg_delta_p50_ns: None,
+                    fg_delta_p99_ns: None,
+                    cancel_latency_ns: None,
+                    wasted_sync_ratio: None,
+                    total_all_threads_cpu_ns: cpu_ns,
+                    total_all_threads_dram_bytes: snap.bytes_copied.saturating_add(op_bytes),
+                    total_all_threads_joules: None,
+                },
+                out_img,
+            )
+        }
+        MultiRepRegime::R1 => {
+            let pool = src.make_pool(&lib_budget, full_cap)?;
+            let store = src.seed_interleaved(Arc::clone(&pool), &no_dirty)?;
+            store.reset_telemetry();
+            let cpu0 = read_thread_cpu_time_ns();
+            let pass = run_planar_and_pyramid_fg_pass(
+                &store,
+                &src.tiles,
+                src.channels,
+                &mut curve_scratch,
+                &mut mip_scratch,
+            )?;
+            let cpu_ns = read_thread_cpu_time_ns().saturating_sub(cpu0);
+            let snap = store.telemetry();
+            let retained = pool.live_bytes();
+            let out_img = if produce_oracle_output {
+                Some(materialize_oracle_from_planar(
+                    &store,
+                    &src,
+                    &mut curve_scratch,
+                )?)
+            } else {
+                None
+            };
+            drop(store);
+            record_pool_accounting_after_drop(&pool);
+            (
+                MultiRepMetrics {
+                    regime: MultiRepRegime::R1,
+                    t_conv_ns: pass.conv_ns,
+                    tiles_converted: snap.tiles_converted_fg,
+                    bytes_converted: snap.bytes_copied,
+                    retained_cache_ratio: safe_ratio(retained as f64, canonical_f64),
+                    cache_hit_rate: safe_ratio(
+                        snap.cache_hits as f64,
+                        snap.cache_hits.saturating_add(snap.cache_misses) as f64,
+                    ),
+                    eviction_count: snap.eviction_count,
+                    redundant_conversion_bytes: snap.redundant_conversion_bytes,
+                    breakeven_k_star: None,
+                    dirty_sync_ratio: None,
+                    fg_gain_vs_r1: None,
+                    fg_delta_p50_ns: None,
+                    fg_delta_p99_ns: None,
+                    cancel_latency_ns: None,
+                    wasted_sync_ratio: None,
+                    total_all_threads_cpu_ns: cpu_ns,
+                    total_all_threads_dram_bytes: snap.bytes_copied.saturating_add(pass.op_bytes),
+                    total_all_threads_joules: None,
+                },
+                out_img,
+            )
+        }
+        MultiRepRegime::R2 => {
+            let pool = src.make_pool(&lib_budget, full_cap)?;
+            let store = src.seed_interleaved(Arc::clone(&pool), &no_dirty)?;
+            for t in &src.tiles {
+                let _ = store.read_tile(libimg::RepKind::Planar, t.coord)?;
+                let _ = store.read_tile(libimg::RepKind::Pyramid, t.coord)?;
+                let auth_e = store.auth_epoch(t.coord)?;
+                if store.view_epoch(libimg::RepKind::Planar, t.coord)? != auth_e
+                    || store.view_epoch(libimg::RepKind::Pyramid, t.coord)? != auth_e
+                {
+                    bail!(
+                        "R2 pre-warm failed to match auth_epoch={auth_e} at tile ({}, {})",
+                        t.coord.tx,
+                        t.coord.ty
+                    );
+                }
+            }
+            store.reset_telemetry();
+            let cpu0 = read_thread_cpu_time_ns();
+            let pass = run_planar_and_pyramid_fg_pass(
+                &store,
+                &src.tiles,
+                src.channels,
+                &mut curve_scratch,
+                &mut mip_scratch,
+            )?;
+            let cpu_ns = read_thread_cpu_time_ns().saturating_sub(cpu0);
+            let snap = store.telemetry();
+            let retained = pool.live_bytes();
+            let out_img = if produce_oracle_output {
+                Some(materialize_oracle_from_planar(
+                    &store,
+                    &src,
+                    &mut curve_scratch,
+                )?)
+            } else {
+                None
+            };
+            drop(store);
+            record_pool_accounting_after_drop(&pool);
+            (
+                MultiRepMetrics {
+                    regime: MultiRepRegime::R2,
+                    t_conv_ns: if snap.tiles_converted_fg == 0 {
+                        0
+                    } else {
+                        pass.conv_ns
+                    },
+                    tiles_converted: snap.tiles_converted_fg,
+                    bytes_converted: snap.bytes_copied,
+                    retained_cache_ratio: safe_ratio(retained as f64, canonical_f64),
+                    cache_hit_rate: safe_ratio(
+                        snap.cache_hits as f64,
+                        snap.cache_hits.saturating_add(snap.cache_misses) as f64,
+                    ),
+                    eviction_count: snap.eviction_count,
+                    redundant_conversion_bytes: snap.redundant_conversion_bytes,
+                    breakeven_k_star: None,
+                    dirty_sync_ratio: None,
+                    fg_gain_vs_r1: None,
+                    fg_delta_p50_ns: None,
+                    fg_delta_p99_ns: None,
+                    cancel_latency_ns: None,
+                    wasted_sync_ratio: None,
+                    total_all_threads_cpu_ns: cpu_ns,
+                    total_all_threads_dram_bytes: snap.bytes_copied.saturating_add(pass.op_bytes),
+                    total_all_threads_joules: None,
+                },
+                out_img,
+            )
+        }
+        MultiRepRegime::R3 => {
+            // 1.75x canonical cap (within [1.5x, 2.0x]), with a floor allowing one tile's
+            // Planar + Pyramid alongside authoritative Interleaved for 1-tile images.
+            let min_cap = canonical_bytes
+                .saturating_add(src.max_tile_bytes)
+                .saturating_add(src.max_pyr_tile_bytes);
+            let tight_cap = (canonical_bytes.saturating_mul(7) / 4).max(min_cap);
+            let pool = src.make_pool(&lib_budget, tight_cap)?;
+            let store = src.seed_interleaved(Arc::clone(&pool), &no_dirty)?;
+            store.reset_telemetry();
+
+            let cpu0 = read_thread_cpu_time_ns();
+            let mut conv_ns = 0u64;
+            let mut op_bytes = 0u64;
+
+            // Measure empirical T_conv, T_op(L_opt), and T_op(L_src) on a prefix of tiles
+            // that fits cleanly under soft_watermark without eviction distortion.
+            let headroom = pool.soft_watermark().saturating_sub(pool.live_bytes());
+            let mut fit_bytes = 0u64;
+            let mut fit_count = 0usize;
+            for t in &src.tiles {
+                let need = t.byte_len.saturating_add(t.pyr_byte_len);
+                if fit_bytes.saturating_add(need) > headroom {
+                    break;
+                }
+                fit_bytes = fit_bytes.saturating_add(need);
+                fit_count += 1;
+            }
+            let fit_count = fit_count.clamp(1, src.tiles.len());
+            let fit_tiles = &src.tiles[..fit_count];
+
+            let t_conv_start = Instant::now();
+            for t in fit_tiles {
+                let _ = store.read_tile(libimg::RepKind::Planar, t.coord)?;
+                let _ = store.read_tile(libimg::RepKind::Pyramid, t.coord)?;
+            }
+            let t_conv_fit = duration_ns_u64(t_conv_start.elapsed());
+            conv_ns = conv_ns.saturating_add(t_conv_fit);
+
+            let mut opt_samples = [0u64; MULTI_REP_R3_TIMING_REPS];
+            let mut src_samples = [0u64; MULTI_REP_R3_TIMING_REPS];
+            for rep_idx in 0..MULTI_REP_R3_TIMING_REPS {
+                let t_opt = Instant::now();
+                for t in fit_tiles {
+                    let (_, _, tw, th) = t.rect;
+                    let planar = store.read_tile(libimg::RepKind::Planar, t.coord)?;
+                    let pyr = store.read_tile(libimg::RepKind::Pyramid, t.coord)?;
+                    op_bytes = op_bytes.saturating_add(apply_planar_curve_tile(
+                        &planar,
+                        &mut curve_scratch,
+                        (tw as usize) * (th as usize),
+                        src.channels,
+                    )?);
+                    op_bytes = op_bytes.saturating_add(consume_pyramid_mip1(
+                        &pyr,
+                        &mut mip_scratch,
+                        tw,
+                        th,
+                        src.channels,
+                    )?);
+                }
+                opt_samples[rep_idx] = duration_ns_u64(t_opt.elapsed());
+
+                let t_src = Instant::now();
+                for t in fit_tiles {
+                    let (_, _, tw, th) = t.rect;
+                    let inter = store.read_tile(libimg::RepKind::Interleaved, t.coord)?;
+                    op_bytes = op_bytes.saturating_add(apply_interleaved_curve_and_mip1_tile(
+                        &inter,
+                        &mut curve_scratch,
+                        &mut mip_scratch,
+                        tw,
+                        th,
+                        src.channels,
+                    )?);
+                }
+                src_samples[rep_idx] = duration_ns_u64(t_src.elapsed());
+            }
+            opt_samples.sort_unstable();
+            src_samples.sort_unstable();
+            let breakeven_k_star = compute_breakeven_k_star(
+                t_conv_fit,
+                median_sorted_u64(&opt_samples),
+                median_sorted_u64(&src_samples),
+            );
+
+            // Alternating mixed-rep K-op trace under the bounded pool:
+            // Planar (K ops) -> Interleaved -> Tiled -> Pyramid -> Planar (triggers LRU
+            // eviction of clean secondary replicas and redundant re-conversion).
+            for t in &src.tiles[fit_count..] {
+                let (_, _, tw, th) = t.rect;
+                let plane_len = (tw as usize) * (th as usize);
+                for _ in 0..MULTI_REP_R3_K_OPS {
+                    let planar = read_tile_timed_miss(
+                        &store,
+                        libimg::RepKind::Planar,
+                        t.coord,
+                        &mut conv_ns,
+                    )?;
+                    op_bytes = op_bytes.saturating_add(apply_planar_curve_tile(
+                        &planar,
+                        &mut curve_scratch,
+                        plane_len,
+                        src.channels,
+                    )?);
+                }
+            }
+            for t in &src.tiles {
+                let (_, _, tw, th) = t.rect;
+                let inter = read_tile_timed_miss(
+                    &store,
+                    libimg::RepKind::Interleaved,
+                    t.coord,
+                    &mut conv_ns,
+                )?;
+                op_bytes = op_bytes.saturating_add(apply_interleaved_curve_tile(
+                    &inter,
+                    &mut curve_scratch,
+                    (tw as usize) * (th as usize),
+                    src.channels,
+                )?);
+            }
+            for t in &src.tiles {
+                let (_, _, tw, th) = t.rect;
+                let tiled =
+                    read_tile_timed_miss(&store, libimg::RepKind::Tiled, t.coord, &mut conv_ns)?;
+                op_bytes = op_bytes.saturating_add(apply_planar_curve_tile(
+                    &tiled,
+                    &mut curve_scratch,
+                    (tw as usize) * (th as usize),
+                    src.channels,
+                )?);
+            }
+            for t in &src.tiles {
+                let (_, _, tw, th) = t.rect;
+                let pyr =
+                    read_tile_timed_miss(&store, libimg::RepKind::Pyramid, t.coord, &mut conv_ns)?;
+                op_bytes = op_bytes.saturating_add(consume_pyramid_mip1(
+                    &pyr,
+                    &mut mip_scratch,
+                    tw,
+                    th,
+                    src.channels,
+                )?);
+            }
+            for t in &src.tiles {
+                let (_, _, tw, th) = t.rect;
+                let planar =
+                    read_tile_timed_miss(&store, libimg::RepKind::Planar, t.coord, &mut conv_ns)?;
+                op_bytes = op_bytes.saturating_add(apply_planar_curve_tile(
+                    &planar,
+                    &mut curve_scratch,
+                    (tw as usize) * (th as usize),
+                    src.channels,
+                )?);
+            }
+
+            let cpu_ns = read_thread_cpu_time_ns().saturating_sub(cpu0);
+            let snap = store.telemetry();
+            let retained = pool.live_bytes();
+            let out_img = if produce_oracle_output {
+                Some(materialize_oracle_from_planar(
+                    &store,
+                    &src,
+                    &mut curve_scratch,
+                )?)
+            } else {
+                None
+            };
+            drop(store);
+            record_pool_accounting_after_drop(&pool);
+            (
+                MultiRepMetrics {
+                    regime: MultiRepRegime::R3,
+                    t_conv_ns: conv_ns,
+                    tiles_converted: snap.tiles_converted_fg,
+                    bytes_converted: snap.bytes_copied,
+                    retained_cache_ratio: safe_ratio(retained as f64, canonical_f64),
+                    cache_hit_rate: safe_ratio(
+                        snap.cache_hits as f64,
+                        snap.cache_hits.saturating_add(snap.cache_misses) as f64,
+                    ),
+                    eviction_count: snap.eviction_count,
+                    redundant_conversion_bytes: snap.redundant_conversion_bytes,
+                    breakeven_k_star,
+                    dirty_sync_ratio: None,
+                    fg_gain_vs_r1: None,
+                    fg_delta_p50_ns: None,
+                    fg_delta_p99_ns: None,
+                    cancel_latency_ns: None,
+                    wasted_sync_ratio: None,
+                    total_all_threads_cpu_ns: cpu_ns,
+                    total_all_threads_dram_bytes: snap.bytes_copied.saturating_add(op_bytes),
+                    total_all_threads_joules: None,
+                },
+                out_img,
+            )
+        }
+        MultiRepRegime::R4 => {
+            let dirty_indices = select_dirty_indices(src.tiles.len(), dirty_frac);
+            let mut dirty_mask = vec![false; src.tiles.len()];
+            for &idx in &dirty_indices {
+                dirty_mask[idx] = true;
+            }
+            let pool = src.make_pool(&lib_budget, full_cap)?;
+            // Seed dirty tiles pre-XORed so pre-warmed Planar holds genuinely stale pixels;
+            // `mutate_tile_region` XORs them back and bumps `auth_epoch` to 2, ensuring any
+            // stale read fails the Class1 oracle while keeping R0..R5 outputs bit-identical.
+            let store = src.seed_interleaved(Arc::clone(&pool), &dirty_mask)?;
+            for t in &src.tiles {
+                let _ = store.read_tile(libimg::RepKind::Planar, t.coord)?;
+            }
+            let dirty_mutated_bytes = mutate_dirty_tiles(&store, &src, &dirty_indices)?;
+            store.reset_telemetry();
+
+            let cpu0 = read_thread_cpu_time_ns();
+            let mut conv_ns = 0u64;
+            let mut op_bytes = 0u64;
+            for t in &src.tiles {
+                let (_, _, tw, th) = t.rect;
+                let planar =
+                    read_tile_timed_miss(&store, libimg::RepKind::Planar, t.coord, &mut conv_ns)?;
+                op_bytes = op_bytes.saturating_add(apply_planar_curve_tile(
+                    &planar,
+                    &mut curve_scratch,
+                    (tw as usize) * (th as usize),
+                    src.channels,
+                )?);
+            }
+            let cpu_ns = read_thread_cpu_time_ns().saturating_sub(cpu0);
+            let snap = store.telemetry();
+            let retained = pool.live_bytes();
+            let bytes_converted = snap.bytes_copied;
+            let out_img = if produce_oracle_output {
+                Some(materialize_oracle_from_planar(
+                    &store,
+                    &src,
+                    &mut curve_scratch,
+                )?)
+            } else {
+                None
+            };
+            drop(store);
+            record_pool_accounting_after_drop(&pool);
+            (
+                MultiRepMetrics {
+                    regime: MultiRepRegime::R4,
+                    t_conv_ns: conv_ns,
+                    tiles_converted: snap.tiles_converted_fg,
+                    bytes_converted,
+                    retained_cache_ratio: safe_ratio(retained as f64, canonical_f64),
+                    cache_hit_rate: safe_ratio(
+                        snap.cache_hits as f64,
+                        snap.cache_hits.saturating_add(snap.cache_misses) as f64,
+                    ),
+                    eviction_count: snap.eviction_count,
+                    redundant_conversion_bytes: snap.redundant_conversion_bytes,
+                    breakeven_k_star: None,
+                    dirty_sync_ratio: Some(safe_ratio(bytes_converted as f64, canonical_f64)),
+                    fg_gain_vs_r1: None,
+                    fg_delta_p50_ns: None,
+                    fg_delta_p99_ns: None,
+                    cancel_latency_ns: None,
+                    wasted_sync_ratio: None,
+                    total_all_threads_cpu_ns: cpu_ns,
+                    total_all_threads_dram_bytes: bytes_converted
+                        .saturating_add(dirty_mutated_bytes)
+                        .saturating_add(op_bytes),
+                    total_all_threads_joules: None,
+                },
+                out_img,
+            )
+        }
+        MultiRepRegime::R5 => {
+            // 1. Paired cold R1 foreground latency (dropped before creating R5 store to keep
+            //    peak memory bounded, and excluded from R5's own CPU/DRAM totals).
+            let r1_fg_ns = {
+                let r1_pool = src.make_pool(&lib_budget, full_cap)?;
+                let r1_store = src.seed_interleaved(Arc::clone(&r1_pool), &no_dirty)?;
+                let r1_pass = run_planar_and_pyramid_fg_pass(
+                    &r1_store,
+                    &src.tiles,
+                    src.channels,
+                    &mut curve_scratch,
+                    &mut mip_scratch,
+                )?;
+                drop(r1_store);
+                record_pool_accounting_after_drop(&r1_pool);
+                r1_pass.wall_ns
+            };
+
+            let dirty_indices = select_dirty_indices(src.tiles.len(), dirty_frac);
+            let mut dirty_mask = vec![false; src.tiles.len()];
+            for &idx in &dirty_indices {
+                dirty_mask[idx] = true;
+            }
+            let pool = src.make_pool(&lib_budget, full_cap)?;
+            let store = src.seed_interleaved(Arc::clone(&pool), &dirty_mask)?;
+
+            // 2. Quiet foreground baseline latency (no background worker active).
+            let n_tiles = src.tiles.len().max(1);
+            let mut baseline_fg_ns = Vec::with_capacity(MULTI_REP_R5_PROBE_ROUNDS);
+            for round in 0..MULTI_REP_R5_PROBE_ROUNDS {
+                let t_info = &src.tiles[round % n_tiles];
+                let (_, _, tw, th) = t_info.rect;
+                let t0 = Instant::now();
+                let fg_guard = store.enter_fg();
+                let tile = store.read_tile(libimg::RepKind::Interleaved, t_info.coord)?;
+                let _ = apply_interleaved_curve_tile(
+                    &tile,
+                    &mut curve_scratch,
+                    (tw as usize) * (th as usize),
+                    src.channels,
+                )?;
+                baseline_fg_ns.push(duration_ns_u64(t0.elapsed()));
+                drop(fg_guard);
+            }
+            baseline_fg_ns.sort_unstable();
+
+            store.hint_prepare(libimg::RepKind::Planar)?;
+            store.reset_telemetry();
+
+            // 3. Real foreground + background preemption probes and passive idle pre-warm.
+            //    When `idle_gap_ms < quiet_window_ms`, probe preemption on a separate store
+            //    so `store` remains genuinely cold.
+            let fg_cpu0 = read_thread_cpu_time_ns();
+            let (mut bg_out, mut extra_probe_bytes) =
+                if idle_gap_ms >= DEFAULT_MULTI_REP_QUIET_WINDOW_MS {
+                    let out = run_r5_bg_and_preemption(
+                        &src,
+                        &store,
+                        &store,
+                        idle_gap_ms,
+                        &mut curve_scratch,
+                    )?;
+                    (out, 0u64)
+                } else {
+                    let p_pool = src.make_pool(&lib_budget, full_cap)?;
+                    let p_store = src.seed_interleaved(Arc::clone(&p_pool), &no_dirty)?;
+                    p_store.hint_prepare(libimg::RepKind::Planar)?;
+                    p_store.reset_telemetry();
+                    let out = run_r5_bg_and_preemption(
+                        &src,
+                        &p_store,
+                        &store,
+                        idle_gap_ms,
+                        &mut curve_scratch,
+                    )?;
+                    let p_snap = p_store.telemetry();
+                    let p_bytes = p_snap
+                        .bytes_copied
+                        .saturating_add(p_snap.redundant_conversion_bytes);
+                    drop(p_store);
+                    record_pool_accounting_after_drop(&p_pool);
+                    (out, p_bytes)
+                };
+
+            let mut bg_cpu_ns = bg_out.bg_cpu_ns;
+            if bg_out.cancel_samples_ns.is_empty() {
+                let (hook_cancel, hook_cpu, hook_bytes) =
+                    run_r5_hooked_preemption_probe(&src, &lib_budget)?;
+                if let Some(c) = hook_cancel {
+                    bg_out.cancel_samples_ns.push(c);
+                }
+                bg_cpu_ns = bg_cpu_ns.saturating_add(hook_cpu);
+                extra_probe_bytes = extra_probe_bytes.saturating_add(hook_bytes);
+            }
+
+            // Capture aborted-CAS bytes from idle sync before foreground reads (those are
+            // recorded in `redundant_conversion_bytes` rather than `bytes_copied`).
+            let idle_aborted_bytes = store.telemetry().redundant_conversion_bytes;
+
+            // 4. Churn: re-dirty `dirty_frac` tiles before the foreground read, restoring
+            //    canonical pixels and leaving their pre-warmed replicas unread (wasted).
+            let dirty_mutated_bytes = mutate_dirty_tiles(&store, &src, &dirty_indices)?;
+
+            // 5. Foreground read of Planar + Pyramid + kernel op (apples-to-apples with R1).
+            let r5_pass = run_planar_and_pyramid_fg_pass(
+                &store,
+                &src.tiles,
+                src.channels,
+                &mut curve_scratch,
+                &mut mip_scratch,
+            )?;
+            let fg_cpu_ns = read_thread_cpu_time_ns().saturating_sub(fg_cpu0);
+
+            let snap = store.telemetry();
+            let retained = pool.live_bytes();
+            bg_out.contended_fg_ns.sort_unstable();
+            bg_out.cancel_samples_ns.sort_unstable();
+
+            let fg_delta_p50_ns = (!bg_out.contended_fg_ns.is_empty()).then(|| {
+                saturating_delta_i64(
+                    percentile_sorted_u64(&bg_out.contended_fg_ns, 50.0),
+                    percentile_sorted_u64(&baseline_fg_ns, 50.0),
+                )
+            });
+            let fg_delta_p99_ns = (!bg_out.contended_fg_ns.is_empty()).then(|| {
+                saturating_delta_i64(
+                    percentile_sorted_u64(&bg_out.contended_fg_ns, 99.0),
+                    percentile_sorted_u64(&baseline_fg_ns, 99.0),
+                )
+            });
+            let cancel_latency_ns = (!bg_out.cancel_samples_ns.is_empty())
+                .then(|| median_sorted_u64(&bg_out.cancel_samples_ns));
+            let bytes_converted = snap.bytes_copied.saturating_sub(dirty_mutated_bytes);
+            // Logical memory traffic across foreground + background threads (store copies,
+            // aborted idle CAS buffers, preemption probe traffic, and kernel reads/writes).
+            let total_dram_bytes = snap
+                .bytes_copied
+                .saturating_add(idle_aborted_bytes)
+                .saturating_add(bg_out.probe_op_bytes)
+                .saturating_add(extra_probe_bytes)
+                .saturating_add(r5_pass.op_bytes);
+
+            let out_img = if produce_oracle_output {
+                Some(materialize_oracle_from_planar(
+                    &store,
+                    &src,
+                    &mut curve_scratch,
+                )?)
+            } else {
+                None
+            };
+            drop(store);
+            record_pool_accounting_after_drop(&pool);
+
+            (
+                MultiRepMetrics {
+                    regime: MultiRepRegime::R5,
+                    t_conv_ns: r5_pass.conv_ns,
+                    tiles_converted: snap
+                        .tiles_converted_fg
+                        .saturating_add(snap.tiles_synced_idle),
+                    bytes_converted,
+                    retained_cache_ratio: safe_ratio(retained as f64, canonical_f64),
+                    cache_hit_rate: safe_ratio(
+                        snap.cache_hits as f64,
+                        snap.cache_hits.saturating_add(snap.cache_misses) as f64,
+                    ),
+                    eviction_count: snap.eviction_count,
+                    redundant_conversion_bytes: snap.redundant_conversion_bytes,
+                    breakeven_k_star: None,
+                    dirty_sync_ratio: None,
+                    fg_gain_vs_r1: Some(safe_ratio(r1_fg_ns as f64, r5_pass.wall_ns as f64)),
+                    fg_delta_p50_ns,
+                    fg_delta_p99_ns,
+                    cancel_latency_ns,
+                    wasted_sync_ratio: Some(safe_ratio(
+                        snap.bytes_synced_unread as f64,
+                        snap.bytes_synced_idle as f64,
+                    )),
+                    total_all_threads_cpu_ns: fg_cpu_ns.saturating_add(bg_cpu_ns),
+                    total_all_threads_dram_bytes: total_dram_bytes,
+                    total_all_threads_joules: None,
+                },
+                out_img,
+            )
+        }
+    };
+
+    Ok(WorkloadOutcome {
+        output_image,
+        multi_rep: Some(metrics),
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        header_ingest_bytes: None,
+        src_pixels,
+        dst_pixels: src_pixels,
+        src_bytes,
+        dst_bytes: canonical_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
+fn execute_reference_multi_rep(
+    input_bytes: &[u8],
+    budget: &ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(budget.max_live_bytes);
+    let mut reader = ImageReader::new(Cursor::new(input_bytes))
+        .with_guessed_format()
+        .context("guessing image format for reference multi_rep")?;
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .context("reference multi_rep decode failed")?;
+    let w = decoded.width();
+    let h = decoded.height();
+    let (channels, mut raw) = if decoded.color().has_alpha() {
+        (4usize, decoded.to_rgba8().into_raw())
+    } else {
+        (3usize, decoded.to_rgb8().into_raw())
+    };
+    for pixel in raw.chunks_exact_mut(channels) {
+        for (ch, sample) in pixel.iter_mut().enumerate() {
+            *sample = apply_mr_curve_u8(*sample, ch);
+        }
+    }
+    let tracked = TrackedBuf::from_vec(raw);
+    black_box(tracked.as_slice());
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+    let output_image = if produce_oracle_output {
+        Some(OracleImage::from_u8(
+            w,
+            h,
+            u32::try_from(channels).unwrap_or(3),
+            tracked.as_slice().to_vec(),
+        )?)
+    } else {
+        None
+    };
+    Ok(WorkloadOutcome {
+        output_image,
+        multi_rep: None,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        header_ingest_bytes: None,
+        src_pixels: px,
+        dst_pixels: px,
+        src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+        dst_bytes,
+        temp_disk_bytes: 0,
         fusion_speedup: None,
         dram_amplification: None,
     })
@@ -1678,6 +3246,7 @@ fn execute_libimg_safe(
         let px = u64::from(w).saturating_mul(u64::from(h));
         return Ok(WorkloadOutcome {
             output_image,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: None,
@@ -1813,6 +3382,7 @@ fn execute_libimg_safe(
         };
         return Ok(WorkloadOutcome {
             output_image,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: None,
@@ -1949,6 +3519,7 @@ fn finalize_decoded_libimg_outcome(
     let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
     Ok(WorkloadOutcome {
         output_image,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: None,
         wasm_output: None,
@@ -2051,6 +3622,7 @@ fn execute_zune_jpeg(
     };
     Ok(WorkloadOutcome {
         output_image,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: None,
         wasm_output: None,
@@ -2110,6 +3682,7 @@ fn execute_reference_codec(
         let px = u64::from(w).saturating_mul(u64::from(h));
         return Ok(WorkloadOutcome {
             output_image,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: None,
@@ -2199,6 +3772,7 @@ fn execute_reference_codec(
             };
             return Ok(WorkloadOutcome {
                 output_image,
+                multi_rep: None,
                 sparse_mask: None,
                 bomb_gate: None,
                 wasm_output: None,
@@ -2255,6 +3829,7 @@ fn execute_reference_codec(
         };
         return Ok(WorkloadOutcome {
             output_image,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: None,
@@ -2329,6 +3904,7 @@ fn execute_raw_unpack(
 
     Ok(WorkloadOutcome {
         output_image,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: None,
         wasm_output: None,
@@ -2433,6 +4009,7 @@ fn execute_raw_unpack_libimg(
 
     Ok(WorkloadOutcome {
         output_image,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: None,
         wasm_output: None,
@@ -2539,6 +4116,7 @@ fn execute_libimg_raw(
             };
             return Ok(WorkloadOutcome {
                 output_image,
+                multi_rep: None,
                 sparse_mask: None,
                 bomb_gate: None,
                 wasm_output: None,
@@ -2586,6 +4164,7 @@ fn execute_libimg_raw(
         };
         return Ok(WorkloadOutcome {
             output_image,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: None,
@@ -2804,6 +4383,7 @@ fn execute_reference_dng_develop_f64(
     };
     Ok(WorkloadOutcome {
         output_image,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: None,
         wasm_output: None,
@@ -2901,6 +4481,7 @@ fn execute_libimg_agent(
         let px = u64::from(w).saturating_mul(u64::from(h));
         return Ok(WorkloadOutcome {
             output_image,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: None,
@@ -2946,6 +4527,7 @@ fn execute_libimg_agent(
         let px = u64::from(w).saturating_mul(u64::from(h));
         return Ok(WorkloadOutcome {
             output_image,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: None,
@@ -3161,6 +4743,7 @@ fn execute_subprocess_cli(req: SubprocessWorkloadReq<'_>) -> Result<WorkloadOutc
 
     Ok(WorkloadOutcome {
         output_image,
+        multi_rep: None,
         sparse_mask: None,
         bomb_gate: None,
         wasm_output: None,
@@ -3953,6 +5536,268 @@ mod tests {
             .unwrap();
             let o = out.output_image.unwrap();
             assert_eq!((o.width, o.height, o.channels), (8, 6, ch));
+        }
+    }
+
+    fn encode_test_png(w: u32, h: u32, rgba: bool) -> Vec<u8> {
+        let dyn_img = if rgba {
+            let img = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([
+                    (x.wrapping_mul(17) ^ y.wrapping_mul(31)) as u8,
+                    (x.wrapping_mul(7).wrapping_add(y.wrapping_mul(13))) as u8,
+                    (x.wrapping_add(y).wrapping_mul(29)) as u8,
+                    (x.wrapping_mul(3).wrapping_add(y.wrapping_mul(5))) as u8,
+                ])
+            });
+            image::DynamicImage::ImageRgba8(img)
+        } else {
+            let img = image::RgbImage::from_fn(w, h, |x, y| {
+                image::Rgb([
+                    (x.wrapping_mul(17) ^ y.wrapping_mul(31)) as u8,
+                    (x.wrapping_mul(7).wrapping_add(y.wrapping_mul(13))) as u8,
+                    (x.wrapping_add(y).wrapping_mul(29)) as u8,
+                ])
+            });
+            image::DynamicImage::ImageRgb8(img)
+        };
+        let mut buf = Vec::new();
+        dyn_img
+            .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    fn assert_multi_rep_finite(m: &MultiRepMetrics) {
+        assert!(m.retained_cache_ratio.is_finite() && m.retained_cache_ratio >= 0.0);
+        assert!(m.cache_hit_rate.is_finite() && (0.0..=1.0).contains(&m.cache_hit_rate));
+        for v in [
+            m.dirty_sync_ratio,
+            m.fg_gain_vs_r1,
+            m.wasted_sync_ratio,
+            m.total_all_threads_joules,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(v.is_finite(), "non-finite metric in {:?}: {v}", m.regime);
+        }
+    }
+
+    #[test]
+    fn multi_rep_math_helpers_guard_zero_and_non_finite() {
+        assert_eq!(safe_ratio(0.0, 0.0), 0.0);
+        assert_eq!(safe_ratio(5.0, 0.0), 0.0);
+        assert_eq!(safe_ratio(5.0, -1.0), 0.0);
+        assert_eq!(safe_ratio(f64::NAN, 1.0), 0.0);
+        assert_eq!(safe_ratio(1.0, f64::INFINITY), 0.0);
+        assert_eq!(safe_ratio(f64::MAX, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(safe_ratio(3.0, 4.0), 0.75);
+
+        // t_conv + K * t_opt < K * t_src
+        assert_eq!(compute_breakeven_k_star(100, 50, 50), None);
+        assert_eq!(compute_breakeven_k_star(100, 60, 50), None);
+        assert_eq!(compute_breakeven_k_star(100, 50, 100), Some(3)); // 100+150 < 300; K=2 ties
+        assert_eq!(compute_breakeven_k_star(0, 50, 100), Some(1));
+        assert_eq!(compute_breakeven_k_star(u64::MAX, 0, 1), None);
+
+        assert!(select_dirty_indices(0, 0.5).is_empty());
+        assert!(select_dirty_indices(16, 0.0).is_empty());
+        assert!(select_dirty_indices(16, f64::NAN).is_empty());
+        assert_eq!(select_dirty_indices(16, 0.01).len(), 1);
+        assert_eq!(select_dirty_indices(16, 0.25).len(), 4);
+        assert_eq!(select_dirty_indices(16, 1.0).len(), 16);
+        assert_eq!(select_dirty_indices(510, 0.01).len(), 5);
+    }
+
+    #[test]
+    fn multi_rep_r0_through_r5_are_class1_exact_and_honor_regime_invariants() {
+        let budget = ResourceBudget {
+            max_live_bytes: 16 * 1024 * 1024,
+            max_total_bytes: 64 * 1024 * 1024,
+            max_bytes_read: None,
+            max_wall_ms: 10_000,
+            max_scans: None,
+            max_frames: None,
+        };
+        let oracle_spec = OracleSpec {
+            class: OracleClass::Class1,
+            metrics: vec!["exact_bit_mismatches".to_string()],
+            thresholds: BTreeMap::new(),
+        };
+
+        // 256x256 RGB8 = 16 canonical 64x64 tiles.
+        let png = encode_test_png(256, 256, false);
+        let ref_img = execute_reference_multi_rep(&png, &budget, true)
+            .unwrap()
+            .output_image
+            .unwrap();
+
+        for regime in [
+            MultiRepRegime::R0,
+            MultiRepRegime::R1,
+            MultiRepRegime::R2,
+            MultiRepRegime::R3,
+            MultiRepRegime::R4,
+            MultiRepRegime::R5,
+        ] {
+            let spec = MultiRepSpec {
+                regime,
+                idle_gap_ms: Some(500),
+                dirty_frac: Some(0.25),
+            };
+            let out = execute_libimg_multi_rep(&png, &spec, &budget, true).unwrap();
+            let cand = out.output_image.unwrap();
+            let fid = crate::oracles::evaluate_oracle(&oracle_spec, &ref_img, &cand, None).unwrap();
+            assert!(fid.passed, "Class1 oracle failed for {regime:?}: {fid:?}");
+            assert_eq!(fid.exact_bit_mismatches, Some(0));
+
+            let m = out.multi_rep.unwrap();
+            assert_eq!(m.regime, regime);
+            assert_multi_rep_finite(&m);
+            assert!(m.total_all_threads_dram_bytes > 0);
+            #[cfg(target_os = "linux")]
+            assert!(m.total_all_threads_cpu_ns > 0);
+
+            match regime {
+                MultiRepRegime::R0 => {
+                    assert_eq!(m.t_conv_ns, 0);
+                    assert_eq!(m.tiles_converted, 0);
+                    assert_eq!(m.bytes_converted, 0);
+                    assert_eq!(m.cache_hit_rate, 1.0);
+                }
+                MultiRepRegime::R1 => {
+                    assert_eq!(m.tiles_converted, 32);
+                    assert!(m.bytes_converted > 0);
+                    assert_eq!(m.cache_hit_rate, 0.0);
+                }
+                MultiRepRegime::R2 => {
+                    assert_eq!(m.t_conv_ns, 0);
+                    assert_eq!(m.tiles_converted, 0);
+                    assert_eq!(m.bytes_converted, 0);
+                    assert_eq!(m.cache_hit_rate, 1.0);
+                    assert!(m.retained_cache_ratio > 2.0);
+                }
+                MultiRepRegime::R3 => {
+                    assert!(m.eviction_count > 0, "expected R3 LRU evictions");
+                    assert!(
+                        m.redundant_conversion_bytes > 0,
+                        "expected R3 redundant re-conversion"
+                    );
+                    assert!(m.cache_hit_rate > 0.0 && m.cache_hit_rate < 1.0);
+                }
+                MultiRepRegime::R4 => {
+                    assert_eq!(m.tiles_converted, 4);
+                    assert_eq!(m.dirty_sync_ratio, Some(0.25));
+                }
+                MultiRepRegime::R5 => {
+                    assert!(m.fg_gain_vs_r1.is_some());
+                    assert!(m.cancel_latency_ns.is_some());
+                    assert!(m.fg_delta_p50_ns.is_some());
+                    assert!(m.fg_delta_p99_ns.is_some());
+                    assert!(m.wasted_sync_ratio.is_some());
+                }
+            }
+        }
+
+        // R4 O(d) scaling including dirty_frac = 0.0 and 1.0.
+        for (d, expected_tiles, expected_ratio) in [(0.0, 0, 0.0), (0.5, 8, 0.5), (1.0, 16, 1.0)] {
+            let spec = MultiRepSpec {
+                regime: MultiRepRegime::R4,
+                idle_gap_ms: None,
+                dirty_frac: Some(d),
+            };
+            let out = execute_libimg_multi_rep(&png, &spec, &budget, true).unwrap();
+            let fid = crate::oracles::evaluate_oracle(
+                &oracle_spec,
+                &ref_img,
+                out.output_image.as_ref().unwrap(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(fid.exact_bit_mismatches, Some(0));
+            let m = out.multi_rep.unwrap();
+            assert_eq!(m.tiles_converted, expected_tiles);
+            assert_eq!(m.dirty_sync_ratio, Some(expected_ratio));
+        }
+
+        // R5 with idle_gap_ms = 0 stays cold (0/0 wasted_sync_ratio guard) and still measures
+        // preemption deterministically.
+        let cold_r5 = execute_libimg_multi_rep(
+            &png,
+            &MultiRepSpec {
+                regime: MultiRepRegime::R5,
+                idle_gap_ms: Some(0),
+                dirty_frac: Some(0.0),
+            },
+            &budget,
+            true,
+        )
+        .unwrap();
+        let cold_m = cold_r5.multi_rep.unwrap();
+        assert_multi_rep_finite(&cold_m);
+        assert_eq!(cold_m.wasted_sync_ratio, Some(0.0));
+        assert!(cold_m.cancel_latency_ns.is_some());
+        assert_eq!(
+            crate::oracles::evaluate_oracle(
+                &oracle_spec,
+                &ref_img,
+                cold_r5.output_image.as_ref().unwrap(),
+                None,
+            )
+            .unwrap()
+            .exact_bit_mismatches,
+            Some(0)
+        );
+
+        // Single-tile 32x32 RGBA8 exercises R3 cap floor and R5 deterministic hooked probe.
+        let small_png = encode_test_png(32, 32, true);
+        let small_ref = execute_reference_multi_rep(&small_png, &budget, true)
+            .unwrap()
+            .output_image
+            .unwrap();
+        for regime in [MultiRepRegime::R3, MultiRepRegime::R5] {
+            let out = execute_libimg_multi_rep(
+                &small_png,
+                &MultiRepSpec {
+                    regime,
+                    idle_gap_ms: Some(500),
+                    dirty_frac: Some(0.0),
+                },
+                &budget,
+                true,
+            )
+            .unwrap();
+            let m = out.multi_rep.unwrap();
+            assert_multi_rep_finite(&m);
+            if regime == MultiRepRegime::R5 {
+                assert!(m.cancel_latency_ns.is_some());
+            }
+            assert_eq!(
+                crate::oracles::evaluate_oracle(
+                    &oracle_spec,
+                    &small_ref,
+                    out.output_image.as_ref().unwrap(),
+                    None,
+                )
+                .unwrap()
+                .exact_bit_mismatches,
+                Some(0)
+            );
+        }
+
+        // Invalid dirty_frac rejected cleanly.
+        for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+            let res = execute_libimg_multi_rep(
+                &small_png,
+                &MultiRepSpec {
+                    regime: MultiRepRegime::R4,
+                    idle_gap_ms: None,
+                    dirty_frac: Some(bad),
+                },
+                &budget,
+                false,
+            );
+            assert!(res.is_err(), "expected dirty_frac={bad} to fail");
         }
     }
 }

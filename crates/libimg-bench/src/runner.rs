@@ -14,9 +14,9 @@ use chrono::Utc;
 use libimg_bench_schema::{
     BaselineManifest, BenchTier, BinarySpec, BuildProvenance, CachePolicy, ComparisonMode,
     CorpusSlice, DagNodeSpec, ExecutionConfig, FairnessTier, HostEnvSpec, MathContract,
-    OperationKind, OperationSpec, OracleClass, OracleSpec, ResourceBudget, ResultsSpec,
-    RunMetadata, SCHEMA_VERSION_V1, TestSpec, TransportProfile, TransportSpec, TrialSpec,
-    UnsafeTier,
+    MultiRepRegime, MultiRepSpec, OperationKind, OperationSpec, OracleClass, OracleSpec,
+    ResourceBudget, ResultsSpec, RunMetadata, SCHEMA_VERSION_V1, TestSpec, TransportProfile,
+    TransportSpec, TrialSpec, UnsafeTier,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -59,6 +59,8 @@ pub struct SuiteTest {
     #[serde(default)]
     pub operation: SuiteOperation,
     #[serde(default)]
+    pub multi_rep: Option<MultiRepSpec>,
+    #[serde(default)]
     pub protocol: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub oracle: SuiteOracle,
@@ -92,6 +94,8 @@ pub struct SuiteMatrix {
     #[serde(default)]
     pub backends: Vec<String>,
     #[serde(default)]
+    pub multi_rep_regimes: Vec<MultiRepRegime>,
+    #[serde(default)]
     pub require_matching_fairness_tier: bool,
 }
 
@@ -110,6 +114,21 @@ impl SuiteFile {
         }
         if parsed.matrix.binaries.is_empty() {
             bail!("suite matrix.binaries must not be empty");
+        }
+        if let Some(mr) = &parsed.test.multi_rep
+            && let Some(d) = mr.dirty_frac
+            && (!d.is_finite() || !(0.0..=1.0).contains(&d))
+        {
+            bail!("suite test.multi_rep.dirty_frac must be finite and in [0.0, 1.0], got {d}");
+        }
+        let mut seen_regimes = BTreeSet::new();
+        for regime in &parsed.matrix.multi_rep_regimes {
+            if !seen_regimes.insert(regime.as_str()) {
+                bail!(
+                    "duplicate regime '{}' in suite matrix.multi_rep_regimes",
+                    regime.as_str()
+                );
+            }
         }
         Ok(parsed)
     }
@@ -151,6 +170,109 @@ pub struct RunSummary {
 struct PlannedTrial {
     trial: TrialSpec,
     asset_rel_path: String,
+}
+
+struct ExpandedTestSpec {
+    spec: TestSpec,
+    regime_suffix: Option<MultiRepRegime>,
+}
+
+struct TrialPlanCtx<'a> {
+    suite_id: &'a str,
+    selected_entries: &'a [CorpusAssetEntry],
+    transport_spec: &'a TransportSpec,
+    test_specs: &'a [ExpandedTestSpec],
+    threads_list: &'a [u32],
+    worker_pool_list: &'a [u32],
+    warmup_iters: u32,
+    min_samples: u32,
+    filter_glob: Option<&'a str>,
+    host_env: &'a HostEnvSpec,
+}
+
+fn format_suite_trial_id(
+    suite_id: &str,
+    bin_id: &str,
+    asset_id: &str,
+    regime_suffix: Option<MultiRepRegime>,
+    threads: u32,
+    pool_m: u32,
+    include_pool_m: bool,
+) -> String {
+    let mut id = format!("{suite_id}__{bin_id}__{asset_id}");
+    if let Some(regime) = regime_suffix {
+        id.push_str("__");
+        id.push_str(regime.as_str());
+    }
+    id.push_str(&format!("__t{threads}"));
+    if include_pool_m {
+        id.push_str(&format!("__m{pool_m}"));
+    }
+    id
+}
+
+fn plan_trials_for_binary(
+    ctx: &TrialPlanCtx<'_>,
+    bin_id: &str,
+    bin_spec: &BinarySpec,
+    planned: &mut Vec<PlannedTrial>,
+) -> Result<usize> {
+    let mut skipped = 0usize;
+    for expanded in ctx.test_specs {
+        for entry in ctx.selected_entries {
+            let mut input_spec = entry_to_input_spec(entry)?;
+            input_spec.transport = ctx.transport_spec.clone();
+            for &th in ctx.threads_list {
+                for &pool_m in ctx.worker_pool_list {
+                    let include_pool_m = ctx.worker_pool_list.len() > 1 || pool_m > 1;
+                    let trial_id = format_suite_trial_id(
+                        ctx.suite_id,
+                        bin_id,
+                        &entry.asset_id,
+                        expanded.regime_suffix,
+                        th,
+                        pool_m,
+                        include_pool_m,
+                    );
+                    if let Some(pat) = ctx.filter_glob
+                        && !glob_match(pat, &trial_id)
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    let exec = ExecutionConfig {
+                        threads: th,
+                        worker_pool_m: pool_m,
+                        inner_threads_n: th,
+                        warmup_iters: ctx.warmup_iters,
+                        min_samples: ctx.min_samples,
+                        target_rel_ci_pct: 5.0,
+                        max_wall_s: (expanded.spec.budget.max_wall_ms as f64 / 1000.0).max(5.0),
+                        cpu_pinning: "none".to_string(),
+                        interleave_order: "seeded_ab".to_string(),
+                        cache_policy: CachePolicy {
+                            op_cache_bytes: 0,
+                            tile_cache_bytes: 0,
+                            rep_cache_multiple: None,
+                        },
+                    };
+                    let trial = TrialSpec::build(
+                        trial_id,
+                        bin_spec.clone(),
+                        input_spec.clone(),
+                        expanded.spec.clone(),
+                        ctx.host_env.clone(),
+                        exec,
+                    )?;
+                    planned.push(PlannedTrial {
+                        trial,
+                        asset_rel_path: entry.rel_path.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(skipped)
 }
 
 pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
@@ -228,15 +350,16 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
         let selected_entries = select_suite_assets(&manifest, &suite)?;
         let baseline_map = load_binary_specs(&opts.baselines_paths, Some(&opts.trials_path))?;
         let transport_spec = build_transport_spec(&suite.inputs.transport)?;
-        let test_spec = build_test_spec(&suite.test)?;
+        let test_specs = expand_test_specs(&suite.test, &suite.matrix.multi_rep_regimes)?;
+        let suite_tier = suite.test.tier;
 
         if let Some(tf) = opts.tier_filter
-            && test_spec.tier != tf
+            && suite_tier != tf
         {
             bail!(
                 "suite '{}' tier {:?} filtered out by --tier {:?}",
                 suite.suite_id,
-                test_spec.tier,
+                suite_tier,
                 tf
             );
         }
@@ -257,7 +380,7 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
                 .protocol
                 .get("timed_runs")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(match test_spec.tier {
+                .unwrap_or(match suite_tier {
                     BenchTier::MicroKernel => 31,
                     BenchTier::Pipeline => 15,
                     BenchTier::E2eServing => 10,
@@ -306,60 +429,23 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
                     }
                     enrich_wasm_binary_spec(&mut bin_spec, &opts.work_dir)?;
 
-                    for entry in &selected_entries {
-                        let mut input_spec = entry_to_input_spec(entry)?;
-                        input_spec.transport = transport_spec.clone();
-                        for &th in &threads_list {
-                            for &pool_m in &worker_pool_list {
-                                let trial_id = if worker_pool_list.len() > 1 || pool_m > 1 {
-                                    format!(
-                                        "{}__{}__{}__t{th}__m{pool_m}",
-                                        suite.suite_id, bin_id, entry.asset_id
-                                    )
-                                } else {
-                                    format!(
-                                        "{}__{}__{}__t{th}",
-                                        suite.suite_id, bin_id, entry.asset_id
-                                    )
-                                };
-                                if let Some(ref pat) = opts.filter_glob
-                                    && !glob_match(pat, &trial_id)
-                                {
-                                    trials_skipped += 1;
-                                    continue;
-                                }
-                                let exec = ExecutionConfig {
-                                    threads: th,
-                                    worker_pool_m: pool_m,
-                                    inner_threads_n: th,
-                                    warmup_iters,
-                                    min_samples,
-                                    target_rel_ci_pct: 5.0,
-                                    max_wall_s: (test_spec.budget.max_wall_ms as f64 / 1000.0)
-                                        .max(5.0),
-                                    cpu_pinning: "none".to_string(),
-                                    interleave_order: "seeded_ab".to_string(),
-                                    cache_policy: CachePolicy {
-                                        op_cache_bytes: 0,
-                                        tile_cache_bytes: 0,
-                                        rep_cache_multiple: None,
-                                    },
-                                };
-                                let trial = TrialSpec::build(
-                                    trial_id,
-                                    bin_spec.clone(),
-                                    input_spec.clone(),
-                                    test_spec.clone(),
-                                    host_env.clone(),
-                                    exec,
-                                )?;
-                                planned.push(PlannedTrial {
-                                    trial,
-                                    asset_rel_path: entry.rel_path.clone(),
-                                });
-                            }
-                        }
-                    }
+                    trials_skipped += plan_trials_for_binary(
+                        &TrialPlanCtx {
+                            suite_id: &suite.suite_id,
+                            selected_entries: &selected_entries,
+                            transport_spec: &transport_spec,
+                            test_specs: &test_specs,
+                            threads_list: &threads_list,
+                            worker_pool_list: &worker_pool_list,
+                            warmup_iters,
+                            min_samples,
+                            filter_glob: opts.filter_glob.as_deref(),
+                            host_env: &host_env,
+                        },
+                        bin_id,
+                        &bin_spec,
+                        &mut planned,
+                    )?;
                 }
 
                 let order = interleave_ab_indices(&planned, seed, |p| {
@@ -403,7 +489,7 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
                     selected_entries: &selected_entries,
                     baseline_map: &baseline_map,
                     transport_spec: &transport_spec,
-                    test_spec: &test_spec,
+                    test_specs: &test_specs,
                     threads_list: &threads_list,
                     warmup_iters,
                     min_samples,
@@ -628,7 +714,7 @@ struct SshWorkerRunReq<'a> {
     selected_entries: &'a [CorpusAssetEntry],
     baseline_map: &'a BTreeMap<String, BinarySpec>,
     transport_spec: &'a TransportSpec,
-    test_spec: &'a TestSpec,
+    test_specs: &'a [ExpandedTestSpec],
     threads_list: &'a [u32],
     warmup_iters: u32,
     min_samples: u32,
@@ -859,7 +945,7 @@ fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch>
         selected_entries,
         baseline_map,
         transport_spec,
-        test_spec,
+        test_specs,
         threads_list,
         warmup_iters,
         min_samples,
@@ -878,63 +964,27 @@ fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch>
     } else {
         suite.matrix.worker_pool_m.clone()
     };
+    let plan_ctx = TrialPlanCtx {
+        suite_id: &suite.suite_id,
+        selected_entries,
+        transport_spec,
+        test_specs,
+        threads_list,
+        worker_pool_list: &worker_pool_list,
+        warmup_iters,
+        min_samples,
+        filter_glob,
+        host_env: &session.host_env,
+    };
     for bin_id in &suite.matrix.binaries {
-        let Some(bin_spec) = baseline_map.get(bin_id).cloned() else {
+        let Some(bin_spec) = baseline_map.get(bin_id) else {
             if allow_missing_binaries {
                 skipped.push(bin_id.clone());
                 continue;
             }
             bail!("binary '{bin_id}' not found in baseline manifests");
         };
-        for entry in selected_entries {
-            let mut input_spec = entry_to_input_spec(entry)?;
-            input_spec.transport = transport_spec.clone();
-            for &th in threads_list {
-                for &pool_m in &worker_pool_list {
-                    let trial_id = if worker_pool_list.len() > 1 || pool_m > 1 {
-                        format!(
-                            "{}__{}__{}__t{th}__m{pool_m}",
-                            suite.suite_id, bin_id, entry.asset_id
-                        )
-                    } else {
-                        format!("{}__{}__{}__t{th}", suite.suite_id, bin_id, entry.asset_id)
-                    };
-                    if let Some(pat) = filter_glob
-                        && !glob_match(pat, &trial_id)
-                    {
-                        continue;
-                    }
-                    let exec = ExecutionConfig {
-                        threads: th,
-                        worker_pool_m: pool_m,
-                        inner_threads_n: th,
-                        warmup_iters,
-                        min_samples,
-                        target_rel_ci_pct: 5.0,
-                        max_wall_s: (test_spec.budget.max_wall_ms as f64 / 1000.0).max(5.0),
-                        cpu_pinning: "none".to_string(),
-                        interleave_order: "seeded_ab".to_string(),
-                        cache_policy: CachePolicy {
-                            op_cache_bytes: 0,
-                            tile_cache_bytes: 0,
-                            rep_cache_multiple: None,
-                        },
-                    };
-                    let trial = TrialSpec::build(
-                        trial_id,
-                        bin_spec.clone(),
-                        input_spec.clone(),
-                        test_spec.clone(),
-                        session.host_env.clone(),
-                        exec,
-                    )?;
-                    planned.push(PlannedTrial {
-                        trial,
-                        asset_rel_path: entry.rel_path.clone(),
-                    });
-                }
-            }
-        }
+        let _skipped = plan_trials_for_binary(&plan_ctx, bin_id, bin_spec, &mut planned)?;
     }
 
     let mut batch = session.run_planned(
@@ -1275,7 +1325,7 @@ fn build_test_spec(st: &SuiteTest) -> Result<TestSpec> {
             edges,
             compiled_kernel: None,
         },
-        multi_rep: None,
+        multi_rep: st.multi_rep.clone(),
         oracle: OracleSpec {
             class: oracle_class,
             metrics,
@@ -1285,6 +1335,36 @@ fn build_test_spec(st: &SuiteTest) -> Result<TestSpec> {
     };
     spec.validate()?;
     Ok(spec)
+}
+
+fn expand_test_specs(st: &SuiteTest, regimes: &[MultiRepRegime]) -> Result<Vec<ExpandedTestSpec>> {
+    let base = build_test_spec(st)?;
+    if regimes.is_empty() {
+        return Ok(vec![ExpandedTestSpec {
+            spec: base,
+            regime_suffix: None,
+        }]);
+    }
+    let (idle_gap_ms, dirty_frac) = base
+        .multi_rep
+        .as_ref()
+        .map_or((None, None), |mr| (mr.idle_gap_ms, mr.dirty_frac));
+    let mut out = Vec::with_capacity(regimes.len());
+    for &regime in regimes {
+        let mut spec = base.clone();
+        spec.test_id = format!("{}.{}", base.test_id, regime.as_str());
+        spec.multi_rep = Some(MultiRepSpec {
+            regime,
+            idle_gap_ms,
+            dirty_frac,
+        });
+        spec.validate()?;
+        out.push(ExpandedTestSpec {
+            spec,
+            regime_suffix: Some(regime),
+        });
+    }
+    Ok(out)
 }
 
 fn load_explicit_trials(raw: &str) -> Result<Vec<TrialSpec>> {
@@ -1572,5 +1652,107 @@ mod tests {
                 || msg.contains("nonexistent-r1-test"),
             "expected SSH failure rather than local fallback, got: {msg}"
         );
+    }
+
+    #[test]
+    fn suite_multi_rep_parses_expands_and_rejects_invalid_configs() {
+        let toml_raw = r#"
+schema_version = "libimg.bench.suite.v1"
+suite_id = "mr_suite"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "ci_fast"
+assets = ["syn_s1_uialpha_png"]
+
+[test]
+test_id = "t2.mr"
+tier = "pipeline"
+comparison_mode = "task_equivalent"
+multi_rep = { regime = "R0", idle_gap_ms = 500, dirty_frac = 0.01 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "multi_rep"
+
+[matrix]
+binaries = ["libimg-safe"]
+inner_threads_n = [1]
+multi_rep_regimes = ["R0", "R1", "R2", "R3", "R4", "R5"]
+"#;
+        let suite = SuiteFile::from_toml_str(toml_raw).unwrap();
+        let expanded = expand_test_specs(&suite.test, &suite.matrix.multi_rep_regimes).unwrap();
+        assert_eq!(expanded.len(), 6);
+        let mut test_ids = BTreeSet::new();
+        let mut trial_ids = BTreeSet::new();
+        let mut digests = BTreeSet::new();
+        for (item, expected) in expanded.iter().zip([
+            MultiRepRegime::R0,
+            MultiRepRegime::R1,
+            MultiRepRegime::R2,
+            MultiRepRegime::R3,
+            MultiRepRegime::R4,
+            MultiRepRegime::R5,
+        ]) {
+            assert_eq!(item.spec.test_id, format!("t2.mr.{}", expected.as_str()));
+            assert_eq!(item.regime_suffix, Some(expected));
+            assert_eq!(
+                item.spec.multi_rep,
+                Some(MultiRepSpec {
+                    regime: expected,
+                    idle_gap_ms: Some(500),
+                    dirty_frac: Some(0.01),
+                })
+            );
+            assert!(test_ids.insert(item.spec.test_id.clone()));
+            assert!(digests.insert(item.spec.canonical_sha256().unwrap()));
+            let tid = format_suite_trial_id(
+                &suite.suite_id,
+                "libimg-safe",
+                "syn_s1_uialpha_png",
+                item.regime_suffix,
+                1,
+                1,
+                false,
+            );
+            assert_eq!(
+                tid,
+                format!(
+                    "mr_suite__libimg-safe__syn_s1_uialpha_png__{}__t1",
+                    expected.as_str()
+                )
+            );
+            assert!(trial_ids.insert(tid));
+        }
+
+        // Empty multi_rep_regimes preserves legacy test_id and trial_id format.
+        let single = expand_test_specs(&suite.test, &[]).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].spec.test_id, "t2.mr");
+        assert_eq!(single[0].regime_suffix, None);
+        assert_eq!(
+            format_suite_trial_id("s", "b", "a", None, 2, 4, true),
+            "s__b__a__t2__m4"
+        );
+        assert_eq!(
+            format_suite_trial_id("s", "b", "a", Some(MultiRepRegime::R3), 2, 4, true),
+            "s__b__a__R3__t2__m4"
+        );
+
+        // Duplicate regime rejected.
+        let dup = toml_raw.replace(
+            r#"["R0", "R1", "R2", "R3", "R4", "R5"]"#,
+            r#"["R0", "R1", "R0"]"#,
+        );
+        assert!(SuiteFile::from_toml_str(&dup).is_err());
+
+        // Out-of-range and non-finite dirty_frac rejected.
+        for bad in ["-0.1", "1.01", "nan", "inf"] {
+            let bad_toml = toml_raw.replace("dirty_frac = 0.01", &format!("dirty_frac = {bad}"));
+            assert!(
+                SuiteFile::from_toml_str(&bad_toml).is_err(),
+                "expected dirty_frac={bad} to fail"
+            );
+        }
     }
 }

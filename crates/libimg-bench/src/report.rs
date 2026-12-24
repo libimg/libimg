@@ -1,6 +1,6 @@
 use crate::ingest::ingest_into_in_memory;
 use anyhow::{Context, Result, bail};
-use libimg_bench_schema::{ResultsSpec, TelemetryDb};
+use libimg_bench_schema::{MultiRepMetrics, MultiRepRegime, ResultsSpec, TelemetryDb, TestSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as FmtWrite;
@@ -1054,6 +1054,254 @@ fn is_libimg_library(library_name: &str) -> bool {
         && (library_name == "libimg" || library_name.starts_with("libimg-"))
 }
 
+const H4_REQUIRED_REGIMES: [MultiRepRegime; 6] = [
+    MultiRepRegime::R0,
+    MultiRepRegime::R1,
+    MultiRepRegime::R2,
+    MultiRepRegime::R3,
+    MultiRepRegime::R4,
+    MultiRepRegime::R5,
+];
+const H4_R4_DIRTY_SYNC_SLACK: f64 = 1.25;
+const H4_R5_MIN_FG_GAIN_VS_R1: f64 = 3.0;
+const H4_R5_MAX_WASTED_SYNC_RATIO: f64 = 0.20;
+
+#[derive(Debug, Clone)]
+struct H4Row {
+    metrics: MultiRepMetrics,
+    leaked_bytes: u64,
+    fidelity_passed: bool,
+    dirty_frac: Option<f64>,
+    width: u32,
+    height: u32,
+}
+
+/// Spec `H4` `O(d)` upper bound on `R4` `dirty_sync_ratio`:
+/// `1.25 * max(d, tile_area / frame_area)` (capped at `1.0`; `0.0` when `d == 0.0`).
+fn r4_dirty_sync_bound(dirty_frac: f64, width: u32, height: u32) -> Option<f64> {
+    if !dirty_frac.is_finite() || !(0.0..=1.0).contains(&dirty_frac) {
+        return None;
+    }
+    if dirty_frac == 0.0 {
+        return Some(0.0);
+    }
+    let tile_edge = f64::from(libimg::CANONICAL_TILE_EDGE);
+    let tile_area = tile_edge * tile_edge;
+    let frame_area = f64::from(width) * f64::from(height);
+    let tile_frac = if frame_area > 0.0 {
+        (tile_area / frame_area).min(1.0)
+    } else {
+        1.0
+    };
+    Some((H4_R4_DIRTY_SYNC_SLACK * dirty_frac.max(tile_frac)).min(1.0))
+}
+
+fn load_h4_rows(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<H4Row>> {
+    // Include `r.leaked_bytes > 0` and `r.fidelity_passed = 0` rows because `sqlite_v1.sql`
+    // enforces `valid_for_ranking = 0` for them; filtering solely on `valid_for_ranking = 1`
+    // would hide leaking or oracle-failing multi-rep trials from H4.
+    let mut stmt = db.connection().prepare(
+        "SELECT b.library_name, t.tier, t.comparison_mode, m.machine_id,
+                r.leaked_bytes, r.fidelity_passed, r.raw_json, t.raw_json, i.width, i.height
+         FROM results r
+         JOIN trials tr   ON tr.trial_spec_sha256 = r.trial_spec_sha256
+         JOIN binaries b  ON b.binary_spec_sha256 = tr.binary_spec_sha256
+         JOIN tests t     ON t.test_spec_sha256 = tr.test_spec_sha256
+         JOIN inputs i    ON i.input_spec_sha256 = tr.input_spec_sha256
+         JOIN machines m  ON m.host_env_sha256 = tr.host_env_sha256
+         WHERE r.valid_for_ranking = 1 OR r.leaked_bytes > 0 OR r.fidelity_passed = 0",
+    )?;
+    let mut rows = Vec::new();
+    let mut q = stmt.query([])?;
+    while let Some(row) = q.next()? {
+        let lib: String = row.get(0)?;
+        let tier: String = row.get(1)?;
+        let mode: String = row.get(2)?;
+        let host: String = row.get(3)?;
+        if !is_libimg_library(&lib) || !matches_filters(opts, &tier, &mode, &host) {
+            continue;
+        }
+        let sql_leaked = u64::try_from(row.get::<_, i64>(4)?).unwrap_or(u64::MAX);
+        let sql_fidelity_passed = row.get::<_, i64>(5)? == 1;
+        let res_json: String = row.get(6)?;
+        let Ok(res) = serde_json::from_str::<ResultsSpec>(&res_json) else {
+            continue;
+        };
+        let Some(metrics) = res.multi_rep else {
+            continue;
+        };
+        let test_json: String = row.get(7)?;
+        let test_spec: TestSpec =
+            serde_json::from_str(&test_json).context("parsing TestSpec JSON for H4 gate")?;
+        let dirty_frac = test_spec.multi_rep.and_then(|mr| mr.dirty_frac);
+        let width = u32::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+        let height = u32::try_from(row.get::<_, i64>(9)?).unwrap_or(0);
+        rows.push(H4Row {
+            metrics,
+            leaked_bytes: res.leaked_bytes.max(sql_leaked),
+            fidelity_passed: res.fidelity.passed && sql_fidelity_passed,
+            dirty_frac,
+            width,
+            height,
+        });
+    }
+    Ok(rows)
+}
+
+fn evaluate_h4_gate(rows: &[H4Row]) -> HypothesisGateResult {
+    let (verdict, detail) = if rows.is_empty() {
+        (
+            GateVerdict::InsufficientData,
+            "no multi_rep R0-R5 trials recorded".to_string(),
+        )
+    } else {
+        let seen: BTreeSet<&'static str> = rows.iter().map(|r| r.metrics.regime.as_str()).collect();
+        let missing_regimes: Vec<&'static str> = H4_REQUIRED_REGIMES
+            .iter()
+            .map(|r| r.as_str())
+            .filter(|name| !seen.contains(name))
+            .collect();
+        if !missing_regimes.is_empty() {
+            (
+                GateVerdict::InsufficientData,
+                format!(
+                    "missing multi_rep regimes: {} (found {} trials)",
+                    missing_regimes.join(", "),
+                    rows.len()
+                ),
+            )
+        } else {
+            let mut failures = Vec::new();
+            let mut missing_metrics = 0usize;
+            for row in rows {
+                let m = &row.metrics;
+                let mut row_bad = false;
+                if row.leaked_bytes > 0 {
+                    failures.push(format!(
+                        "{} leaked_bytes={}",
+                        m.regime.as_str(),
+                        row.leaked_bytes
+                    ));
+                    row_bad = true;
+                }
+                if !row.fidelity_passed {
+                    failures.push(format!("{} fidelity failed", m.regime.as_str()));
+                    row_bad = true;
+                }
+                if !m.retained_cache_ratio.is_finite()
+                    || m.retained_cache_ratio < 0.0
+                    || !m.cache_hit_rate.is_finite()
+                    || !(0.0..=1.0).contains(&m.cache_hit_rate)
+                {
+                    failures.push(format!("{} invalid cache ratio", m.regime.as_str()));
+                    row_bad = true;
+                }
+                match m.regime {
+                    MultiRepRegime::R4 => match m.dirty_sync_ratio {
+                        None => missing_metrics += 1,
+                        Some(ratio) => {
+                            let d = row
+                                .dirty_frac
+                                .unwrap_or(crate::adapters::DEFAULT_MULTI_REP_DIRTY_FRAC);
+                            match r4_dirty_sync_bound(d, row.width, row.height) {
+                                Some(bound)
+                                    if ratio.is_finite() && ratio >= 0.0 && ratio <= bound => {}
+                                Some(bound) => {
+                                    failures.push(format!(
+                                        "R4 dirty_sync_ratio={ratio:.4} > {bound:.4} (d={d})"
+                                    ));
+                                    row_bad = true;
+                                }
+                                None => {
+                                    failures.push(format!("R4 invalid dirty_frac={d}"));
+                                    row_bad = true;
+                                }
+                            }
+                        }
+                    },
+                    MultiRepRegime::R5 => {
+                        match m.fg_gain_vs_r1 {
+                            None => missing_metrics += 1,
+                            Some(g) if !g.is_finite() || g < H4_R5_MIN_FG_GAIN_VS_R1 => {
+                                failures.push(format!(
+                                    "R5 fg_gain_vs_r1={g:.2} < {H4_R5_MIN_FG_GAIN_VS_R1:.1}"
+                                ));
+                                row_bad = true;
+                            }
+                            Some(_) => {}
+                        }
+                        match m.wasted_sync_ratio {
+                            None => missing_metrics += 1,
+                            Some(w)
+                                if !w.is_finite()
+                                    || !(0.0..=H4_R5_MAX_WASTED_SYNC_RATIO).contains(&w) =>
+                            {
+                                failures.push(format!(
+                                    "R5 wasted_sync_ratio={w:.4} outside [0, {H4_R5_MAX_WASTED_SYNC_RATIO:.2}]"
+                                ));
+                                row_bad = true;
+                            }
+                            Some(_) => {}
+                        }
+                        if m.cancel_latency_ns.is_none()
+                            || m.fg_delta_p50_ns.is_none()
+                            || m.fg_delta_p99_ns.is_none()
+                        {
+                            missing_metrics += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                if m.regime != MultiRepRegime::R5
+                    && !row_bad
+                    && m.fg_gain_vs_r1
+                        .is_some_and(|g| !g.is_finite() || g < H4_R5_MIN_FG_GAIN_VS_R1)
+                {
+                    failures.push(format!(
+                        "{} fg_gain_vs_r1 < {H4_R5_MIN_FG_GAIN_VS_R1:.1}",
+                        m.regime.as_str()
+                    ));
+                }
+            }
+            if !failures.is_empty() {
+                (
+                    GateVerdict::Fail,
+                    format!(
+                        "{} H4 violation(s) across {} multi-rep trials: {}",
+                        failures.len(),
+                        rows.len(),
+                        failures.join("; ")
+                    ),
+                )
+            } else if missing_metrics > 0 {
+                (
+                    GateVerdict::InsufficientData,
+                    format!(
+                        "{missing_metrics} required R4/R5 multi_rep metric(s) missing across {} trials",
+                        rows.len()
+                    ),
+                )
+            } else {
+                (
+                    GateVerdict::Pass,
+                    format!(
+                        "all 6 regimes (R0-R5, {} trials) pass leak=0, R4 O(d) dirty_sync_ratio, R5 gain>={H4_R5_MIN_FG_GAIN_VS_R1:.1}x & wasted<={H4_R5_MAX_WASTED_SYNC_RATIO:.2}",
+                        rows.len()
+                    ),
+                )
+            }
+        }
+    };
+    HypothesisGateResult {
+        id: "H4".to_string(),
+        claim: "R0-R5 multi-rep store & passive idle sync accelerate edits without hidden cost"
+            .to_string(),
+        verdict,
+        sample_count: rows.len(),
+        detail,
+    }
+}
+
 fn evaluate_hypotheses(
     db: &TelemetryDb,
     opts: &ReportOptions,
@@ -1241,49 +1489,8 @@ fn evaluate_hypotheses(
 
     // H4: Six-regime (R0-R5) multi-rep store
     {
-        let mr: Vec<_> = raw_results
-            .iter()
-            .filter(|(lib, _, r)| lib == "libimg" && r.multi_rep.is_some())
-            .collect();
-        let (verdict, detail) = if mr.is_empty() {
-            (
-                GateVerdict::InsufficientData,
-                "no multi_rep R0-R5 trials recorded".to_string(),
-            )
-        } else {
-            let bad = mr
-                .iter()
-                .filter(|(_, _, r)| {
-                    let m = r.multi_rep.as_ref().expect("filtered");
-                    m.fg_gain_vs_r1.is_some_and(|g| g < 3.0) || r.leaked_bytes > 0
-                })
-                .count();
-            if bad == 0 {
-                (
-                    GateVerdict::Pass,
-                    format!(
-                        "{} multi-rep R0-R5 trials pass idle-sync/leak bounds",
-                        mr.len()
-                    ),
-                )
-            } else {
-                (
-                    GateVerdict::Fail,
-                    format!(
-                        "{bad}/{} multi-rep trials missed R5 gain or leaked bytes",
-                        mr.len()
-                    ),
-                )
-            }
-        };
-        gates.push(HypothesisGateResult {
-            id: "H4".to_string(),
-            claim: "R0-R5 multi-rep store & passive idle sync accelerate edits without hidden cost"
-                .to_string(),
-            verdict,
-            sample_count: mr.len(),
-            detail,
-        });
+        let h4_rows = load_h4_rows(db, opts)?;
+        gates.push(evaluate_h4_gate(&h4_rows));
     }
 
     // H5: Sparse mask P1-P9 overhead_at_full <= 1.03 & speedup_vs_dense >= 8x at alpha=1%
@@ -2196,5 +2403,111 @@ mod tests {
         assert!(md.contains("## Corpus Rates"));
         assert!(md.contains("## Adversarial & Budget Safety"));
         assert!(!md.contains("## Pareto Frontier"));
+    }
+
+    fn sample_h4_rows() -> Vec<H4Row> {
+        H4_REQUIRED_REGIMES
+            .into_iter()
+            .map(|regime| H4Row {
+                metrics: MultiRepMetrics {
+                    regime,
+                    t_conv_ns: if matches!(regime, MultiRepRegime::R0 | MultiRepRegime::R2) {
+                        0
+                    } else {
+                        1_000
+                    },
+                    tiles_converted: 0,
+                    bytes_converted: 0,
+                    retained_cache_ratio: 1.0,
+                    cache_hit_rate: 1.0,
+                    eviction_count: u64::from(regime == MultiRepRegime::R3),
+                    redundant_conversion_bytes: 0,
+                    breakeven_k_star: (regime == MultiRepRegime::R3).then_some(2),
+                    dirty_sync_ratio: (regime == MultiRepRegime::R4).then_some(0.01),
+                    fg_gain_vs_r1: (regime == MultiRepRegime::R5).then_some(4.5),
+                    fg_delta_p50_ns: (regime == MultiRepRegime::R5).then_some(100),
+                    fg_delta_p99_ns: (regime == MultiRepRegime::R5).then_some(500),
+                    cancel_latency_ns: (regime == MultiRepRegime::R5).then_some(2_000),
+                    wasted_sync_ratio: (regime == MultiRepRegime::R5).then_some(0.01),
+                    total_all_threads_cpu_ns: 10_000,
+                    total_all_threads_dram_bytes: 4096,
+                    total_all_threads_joules: None,
+                },
+                leaked_bytes: 0,
+                fidelity_passed: true,
+                dirty_frac: Some(0.01),
+                width: 1920,
+                height: 1080,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn h4_gate_validates_completeness_leaks_r4_and_r5_bounds() {
+        assert_eq!(evaluate_h4_gate(&[]).verdict, GateVerdict::InsufficientData);
+
+        let full = sample_h4_rows();
+        assert_eq!(evaluate_h4_gate(&full).verdict, GateVerdict::Pass);
+
+        // Missing any single regime -> InsufficientData.
+        for drop_idx in 0..full.len() {
+            let mut partial = full.clone();
+            let removed = partial.remove(drop_idx);
+            let res = evaluate_h4_gate(&partial);
+            assert_eq!(res.verdict, GateVerdict::InsufficientData);
+            assert!(res.detail.contains(removed.metrics.regime.as_str()));
+        }
+
+        // Missing required R4/R5 fields -> InsufficientData.
+        let mut missing_r4 = full.clone();
+        missing_r4[4].metrics.dirty_sync_ratio = None;
+        assert_eq!(
+            evaluate_h4_gate(&missing_r4).verdict,
+            GateVerdict::InsufficientData
+        );
+        let mut missing_r5_waste = full.clone();
+        missing_r5_waste[5].metrics.wasted_sync_ratio = None;
+        assert_eq!(
+            evaluate_h4_gate(&missing_r5_waste).verdict,
+            GateVerdict::InsufficientData
+        );
+        let mut missing_r5_cancel = full.clone();
+        missing_r5_cancel[5].metrics.cancel_latency_ns = None;
+        assert_eq!(
+            evaluate_h4_gate(&missing_r5_cancel).verdict,
+            GateVerdict::InsufficientData
+        );
+
+        // Leak -> Fail.
+        let mut leaked = full.clone();
+        leaked[2].leaked_bytes = 64;
+        assert_eq!(evaluate_h4_gate(&leaked).verdict, GateVerdict::Fail);
+
+        // R4 dirty_sync_ratio > 1.25 * max(d, tile_area/frame_area) -> Fail.
+        let mut bad_r4 = full.clone();
+        bad_r4[4].metrics.dirty_sync_ratio = Some(0.02);
+        assert_eq!(evaluate_h4_gate(&bad_r4).verdict, GateVerdict::Fail);
+
+        // R4 dirty_frac = 0.0 requires 0.0.
+        let mut zero_r4 = full.clone();
+        zero_r4[4].dirty_frac = Some(0.0);
+        zero_r4[4].metrics.dirty_sync_ratio = Some(0.001);
+        assert_eq!(evaluate_h4_gate(&zero_r4).verdict, GateVerdict::Fail);
+        zero_r4[4].metrics.dirty_sync_ratio = Some(0.0);
+        assert_eq!(evaluate_h4_gate(&zero_r4).verdict, GateVerdict::Pass);
+
+        // R5 fg_gain_vs_r1 < 3.0 or NaN -> Fail.
+        for bad_gain in [2.99, f64::NAN, f64::INFINITY] {
+            let mut bad_r5 = full.clone();
+            bad_r5[5].metrics.fg_gain_vs_r1 = Some(bad_gain);
+            assert_eq!(evaluate_h4_gate(&bad_r5).verdict, GateVerdict::Fail);
+        }
+
+        // R5 wasted_sync_ratio > 0.20, negative, or NaN -> Fail.
+        for bad_waste in [0.2001, -0.01, f64::NAN] {
+            let mut bad_r5 = full.clone();
+            bad_r5[5].metrics.wasted_sync_ratio = Some(bad_waste);
+            assert_eq!(evaluate_h4_gate(&bad_r5).verdict, GateVerdict::Fail);
+        }
     }
 }

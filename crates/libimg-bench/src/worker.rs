@@ -20,8 +20,8 @@ use crate::transport::{
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use libimg_bench_schema::{
-    FidelityMetrics, HostEnvSpec, MemoryMetrics, ResultsSpec, SCHEMA_VERSION_V1, SparseMaskMetrics,
-    TimingMetrics, TransportProfile, TrialSpec,
+    FidelityMetrics, HostEnvSpec, MemoryMetrics, MultiRepMetrics, ResultsSpec, SCHEMA_VERSION_V1,
+    SparseMaskMetrics, TimingMetrics, TransportProfile, TrialSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -537,34 +537,42 @@ pub fn execute_trial_locally(
     };
 
     // ---- Pass 4: Out-of-Loop Fidelity Oracle + H11 Bomb Gate ----
-    let (fidelity, bomb_gate, oracle_sparse_mask, oracle_fusion_speedup, oracle_dram_amp) =
-        if pass_set.contains(&BenchPass::Oracle) {
-            run_oracle_pass(trial, &adapter, asset_path, &input_bytes)?
-        } else {
-            let mem_bg = mem_out.bomb_gate.clone().or(last_outcome.bomb_gate.clone());
-            let passed = mem_bg.as_ref().is_none_or(|bg| {
-                bg.rejected && bg.budget_honored && !bg.crash_or_ub && bg.leaked_bytes == 0
-            });
-            (
-                FidelityMetrics {
-                    passed,
-                    oracle_class: trial.test.oracle.class,
-                    exact_bit_mismatches: None,
-                    max_abs_err: None,
-                    rmse: None,
-                    de00_p95: None,
-                    de00_max: None,
-                    ssimulacra2: None,
-                    butteraugli: None,
-                    hdr_flip_mean: None,
-                    bpp: None,
-                },
-                mem_bg,
-                None,
-                None,
-                None,
-            )
-        };
+    let oracle_out = if pass_set.contains(&BenchPass::Oracle) {
+        run_oracle_pass(trial, &adapter, asset_path, &input_bytes)?
+    } else {
+        let mem_bg = mem_out.bomb_gate.clone().or(last_outcome.bomb_gate.clone());
+        let passed = mem_bg.as_ref().is_none_or(|bg| {
+            bg.rejected && bg.budget_honored && !bg.crash_or_ub && bg.leaked_bytes == 0
+        });
+        OraclePassOutput {
+            fidelity: FidelityMetrics {
+                passed,
+                oracle_class: trial.test.oracle.class,
+                exact_bit_mismatches: None,
+                max_abs_err: None,
+                rmse: None,
+                de00_p95: None,
+                de00_max: None,
+                ssimulacra2: None,
+                butteraugli: None,
+                hdr_flip_mean: None,
+                bpp: None,
+            },
+            bomb_gate: mem_bg,
+            multi_rep: None,
+            sparse_mask: None,
+            fusion_speedup: None,
+            dram_amplification: None,
+        }
+    };
+    let OraclePassOutput {
+        fidelity,
+        bomb_gate,
+        multi_rep: oracle_multi_rep,
+        sparse_mask: oracle_sparse_mask,
+        fusion_speedup: oracle_fusion_speedup,
+        dram_amplification: oracle_dram_amp,
+    } = oracle_out;
 
     let mem_ok = !pass_set.contains(&BenchPass::Memory)
         || (mem_out.memory.peak_live_bytes <= trial.test.budget.max_live_bytes
@@ -633,6 +641,15 @@ pub fn execute_trial_locally(
     if throughput.dram_amplification.is_none() {
         throughput.dram_amplification = oracle_dram_amp.or(last_outcome.dram_amplification);
     }
+    let mut multi_rep = last_outcome.multi_rep.or(oracle_multi_rep);
+    if let (Some(mr), Some(e)) = (multi_rep.as_mut(), energy.as_ref())
+        && mr.total_all_threads_joules.is_none()
+    {
+        let joules = (e.total_energy_uj as f64) / 1_000_000.0;
+        if joules.is_finite() {
+            mr.total_all_threads_joules = Some(joules);
+        }
+    }
 
     let finished_at_utc = Utc::now().to_rfc3339();
     let res = ResultsSpec {
@@ -664,7 +681,7 @@ pub fn execute_trial_locally(
         timing,
         throughput,
         memory: mem_out.memory,
-        multi_rep: None,
+        multi_rep,
         sparse_mask: oracle_sparse_mask.or(last_outcome.sparse_mask),
         transport: transport_metrics,
         fidelity,
@@ -699,6 +716,7 @@ fn run_timing_pass(
         chrome_bundle,
     } = adapter
         && trial.input.bomb_class.is_none()
+        && trial.test.multi_rep.is_none()
         && trial.input.assets[0].format_family != "mask"
     {
         let extra = vec![asset_path.to_string_lossy().to_string()];
@@ -764,6 +782,7 @@ fn run_timing_pass(
         let median_ns = timing.median_ns;
         let outcome = WorkloadOutcome {
             output_image: None,
+            multi_rep: None,
             sparse_mask: None,
             bomb_gate: None,
             wasm_output: Some(w),
@@ -888,13 +907,14 @@ fn run_timing_pass(
     Ok((timing, throughput, median_ns, outcome))
 }
 
-type OraclePassOutput = (
-    FidelityMetrics,
-    Option<crate::oracles::BombGateResult>,
-    Option<SparseMaskMetrics>,
-    Option<f64>,
-    Option<f64>,
-);
+struct OraclePassOutput {
+    fidelity: FidelityMetrics,
+    bomb_gate: Option<crate::oracles::BombGateResult>,
+    multi_rep: Option<MultiRepMetrics>,
+    sparse_mask: Option<SparseMaskMetrics>,
+    fusion_speedup: Option<f64>,
+    dram_amplification: Option<f64>,
+}
 
 fn run_oracle_pass(
     trial: &TrialSpec,
@@ -915,8 +935,8 @@ fn run_oracle_pass(
     })?;
 
     if let Some(bg) = cand_outcome.bomb_gate {
-        return Ok((
-            FidelityMetrics {
+        return Ok(OraclePassOutput {
+            fidelity: FidelityMetrics {
                 passed: bg.rejected && bg.budget_honored && !bg.crash_or_ub && bg.leaked_bytes == 0,
                 oracle_class: trial.test.oracle.class,
                 exact_bit_mismatches: None,
@@ -929,11 +949,12 @@ fn run_oracle_pass(
                 hdr_flip_mean: None,
                 bpp: None,
             },
-            Some(bg),
-            cand_outcome.sparse_mask,
-            cand_outcome.fusion_speedup,
-            cand_outcome.dram_amplification,
-        ));
+            bomb_gate: Some(bg),
+            multi_rep: cand_outcome.multi_rep,
+            sparse_mask: cand_outcome.sparse_mask,
+            fusion_speedup: cand_outcome.fusion_speedup,
+            dram_amplification: cand_outcome.dram_amplification,
+        });
     }
 
     let ref_outcome = execute_workload_once(WorkloadRequest {
@@ -978,13 +999,14 @@ fn run_oracle_pass(
             bpp,
         },
     };
-    Ok((
+    Ok(OraclePassOutput {
         fidelity,
-        None,
-        cand_outcome.sparse_mask,
-        cand_outcome.fusion_speedup,
-        cand_outcome.dram_amplification,
-    ))
+        bomb_gate: None,
+        multi_rep: cand_outcome.multi_rep,
+        sparse_mask: cand_outcome.sparse_mask,
+        fusion_speedup: cand_outcome.fusion_speedup,
+        dram_amplification: cand_outcome.dram_amplification,
+    })
 }
 
 fn resolve_worker_asset_path(base_corpus: &Path, asset_rel_path: &str, sha256: &str) -> PathBuf {

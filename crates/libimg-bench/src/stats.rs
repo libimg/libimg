@@ -147,6 +147,44 @@ pub fn read_process_cpu_time_ns() -> u64 {
     0
 }
 
+/// Read cumulative CPU time (in nanoseconds) consumed by the calling OS thread.
+///
+/// Uses `CLOCK_THREAD_CPUTIME_ID` via safe `rustix::time::clock_gettime` on supported Unix
+/// targets, returning `0` on platforms without a safe thread CPU-time clock.
+pub fn read_thread_cpu_time_ns() -> u64 {
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "horizon",
+            target_os = "netbsd",
+            target_os = "redox",
+            target_os = "vita"
+        ))
+    ))]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nsecs = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000_000).saturating_add(nsecs)
+    }
+    #[cfg(not(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "horizon",
+            target_os = "netbsd",
+            target_os = "redox",
+            target_os = "vita"
+        ))
+    )))]
+    {
+        0
+    }
+}
+
 pub fn median_sorted_u64(sorted: &[u64]) -> u64 {
     if sorted.is_empty() {
         return 0;
@@ -431,5 +469,21 @@ mod tests {
         assert!(check_temp_drift_ok(None, None, 5.0));
         assert!(check_temp_drift_ok(Some(50.0), Some(54.9), 5.0));
         assert!(!check_temp_drift_ok(Some(50.0), Some(56.0), 5.0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_thread_cpu_time_ns_advances_monotonically() {
+        let before = read_thread_cpu_time_ns();
+        let mut acc = 0u64;
+        for i in 0..100_000u64 {
+            acc = acc.wrapping_add(std::hint::black_box(i));
+        }
+        std::hint::black_box(acc);
+        let after = read_thread_cpu_time_ns();
+        assert!(
+            after > before,
+            "expected thread CPU clock to advance: before={before}, after={after}"
+        );
     }
 }

@@ -36,7 +36,7 @@ zune-core.workspace = true
 zune-jpeg.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true

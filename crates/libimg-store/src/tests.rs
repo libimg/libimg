@@ -853,3 +853,60 @@ fn p1_mutate_consumes_idle_unread_and_p2_f32_hdr_pyramid_no_overflow() {
     assert!(avg.is_finite());
     assert!((avg - big).abs() <= big * 1e-6);
 }
+
+#[test]
+fn step_idle_sync_with_hook_preempts_on_enter_fg_without_leaking() {
+    let tile_bytes = 64 * 64 * 4usize;
+    let pool = StorePool::with_watermarks(256 * 1024, 512 * 1024).expect("pool");
+    let store = ImageStore::with_pool(rgba8_spec(64, 64), Arc::clone(&pool)).expect("store");
+    let coord = TileCoord::new(0, 0);
+    store
+        .seed_source_tile(
+            RepKind::Interleaved,
+            coord,
+            TileData::from_u8(vec![42u8; tile_bytes]),
+        )
+        .unwrap();
+    store
+        .set_idle_policy(IdleSyncPolicy::adaptive_default())
+        .unwrap();
+    store.hint_prepare(RepKind::Planar).unwrap();
+    store.advance_idle_clock_ms(50);
+
+    let in_flight = AtomicBool::new(false);
+    let fg_entered = AtomicBool::new(false);
+    let bg_done = AtomicBool::new(false);
+    let hooked_once = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        let bg = s.spawn(|| {
+            let res = store.step_idle_sync_with_hook(5_000_000, &|| {
+                if !hooked_once.swap(true, Ordering::AcqRel) {
+                    in_flight.store(true, Ordering::Release);
+                    while !fg_entered.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            bg_done.store(true, Ordering::Release);
+            res.unwrap()
+        });
+
+        while !in_flight.load(Ordering::Acquire) && !bg_done.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        assert!(in_flight.load(Ordering::Acquire));
+        let fg_guard = store.enter_fg();
+        fg_entered.store(true, Ordering::Release);
+        let report = bg.join().unwrap();
+        drop(fg_guard);
+
+        assert!(report.pre_empted);
+        assert_eq!(report.tiles_synced, 0);
+        assert_eq!(report.tiles_aborted_cas, 1);
+    });
+
+    assert_eq!(pool.live_bytes(), tile_bytes as u64);
+    drop(store);
+    assert_eq!(pool.live_bytes(), 0);
+}

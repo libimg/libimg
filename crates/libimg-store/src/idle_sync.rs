@@ -130,18 +130,18 @@ impl MonotonicClock {
         {
             let wall = self.origin.elapsed().as_nanos();
             let wall_u64 = u64::try_from(wall).unwrap_or(u64::MAX);
-            let offset = self.logical_ns.load(Ordering::Relaxed);
+            let offset = self.logical_ns.load(Ordering::Acquire);
             wall_u64.saturating_add(offset)
         }
         #[cfg(target_arch = "wasm32")]
         {
             // Cooperative monotonic tick: never calls `std::time::Instant::now()` (which panics on wasm32-unknown-unknown).
-            self.logical_ns.fetch_add(1_000, Ordering::Relaxed)
+            self.logical_ns.fetch_add(1_000, Ordering::AcqRel)
         }
     }
 
     #[inline]
     pub(crate) fn advance_ns(&self, delta_ns: u64) {
-        self.logical_ns.fetch_add(delta_ns, Ordering::Relaxed);
+        self.logical_ns.fetch_add(delta_ns, Ordering::AcqRel);
     }
 }
