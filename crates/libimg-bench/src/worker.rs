@@ -121,7 +121,7 @@ pub struct MemChildRequest {
 
 /// Exclusive advisory host lock (`flock`) held for the duration of a worker session.
 pub struct WorkerHostLock {
-    _file: File,
+    file: File,
     pub lock_path: PathBuf,
 }
 
@@ -140,19 +140,39 @@ impl WorkerHostLock {
 
         #[cfg(unix)]
         {
-            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                .with_context(|| {
-                    format!(
-                        "another libimg-bench worker holds exclusive host lock {}",
-                        lock_path.display()
-                    )
-                })?;
+            rustix::io::retry_on_intr(|| {
+                rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            })
+            .with_context(|| {
+                format!(
+                    "another libimg-bench worker holds exclusive host lock {}",
+                    lock_path.display()
+                )
+            })?;
         }
 
-        Ok(Self {
-            _file: file,
-            lock_path,
-        })
+        Ok(Self { file, lock_path })
+    }
+}
+
+impl Drop for WorkerHostLock {
+    fn drop(&mut self) {
+        // `flock(2)` locks live on the open file description (OFD), not the fd. Even with
+        // `O_CLOEXEC`, a concurrent thread spawning a subprocess (`clone`/`fork` without
+        // `CLONE_FILES`) briefly duplicates this fd before `execve` closes it; relying on
+        // `close(2)` alone leaves `LOCK_EX` held until the child calls `execve` or exits.
+        // Each `WorkerHostLock` owns a distinct private OFD, so explicit `LOCK_UN` releases
+        // the lock immediately without affecting any other holder.
+        #[cfg(unix)]
+        {
+            let _ = rustix::io::retry_on_intr(|| {
+                rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock)
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.file;
+        }
     }
 }
 
@@ -1108,7 +1128,60 @@ mod tests {
             "second exclusive flock on same work_dir must fail"
         );
         drop(lock1);
-        assert!(WorkerHostLock::acquire(tmp.path()).is_ok());
+        WorkerHostLock::acquire(tmp.path())
+            .expect("re-acquiring exclusive flock after drop must succeed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_host_lock_drop_unlocks_with_duplicated_ofd() {
+        // Simulates a concurrent thread's `Command::spawn` (`clone`/`fork` without
+        // `CLONE_FILES`) holding a duplicated fd to the same open file description
+        // in the window before `execve` closes `O_CLOEXEC` descriptors.
+        let tmp = TempDir::new().unwrap();
+        let lock1 = WorkerHostLock::acquire(tmp.path()).unwrap();
+        let dup_fd = lock1.file.try_clone().unwrap();
+        assert!(
+            WorkerHostLock::acquire(tmp.path()).is_err(),
+            "second exclusive flock must fail while lock1 is alive"
+        );
+        drop(lock1);
+        let lock3 = WorkerHostLock::acquire(tmp.path())
+            .expect("dropping WorkerHostLock must unlock OFD immediately despite duplicated fd");
+        drop(dup_fd);
+        assert!(
+            WorkerHostLock::acquire(tmp.path()).is_err(),
+            "new holder lock3 must remain exclusive after stale duplicated fd closes"
+        );
+        drop(lock3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_host_lock_reacquire_under_concurrent_spawn() {
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let spawner = std::thread::spawn(move || {
+            for _ in 0..16 {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = Command::new("/bin/true").status();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        for i in 0..64 {
+            let lock = WorkerHostLock::acquire(tmp.path())
+                .unwrap_or_else(|err| panic!("acquire iteration {i} failed: {err:#}"));
+            drop(lock);
+        }
+        stop.store(true, Ordering::Relaxed);
+        spawner.join().unwrap();
     }
 
     #[test]

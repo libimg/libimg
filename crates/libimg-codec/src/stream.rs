@@ -1362,6 +1362,7 @@ pub struct TiffStripDecoder<R: Read + Seek> {
     capabilities: DecodeCapabilities,
     is_l1: bool,
     is_cmyk: bool,
+    has_dng_version: bool,
     strip_count: u32,
     next_strip: u32,
     strip_rows: u32,
@@ -1409,9 +1410,14 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             .map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?
             .with_limits(limits);
 
+        const TAG_DNG_VERSION: u16 = 50706;
         let mut tag_count = 0u32;
+        let mut has_dng_version = false;
         for item in decoder.tag_iter() {
-            item.map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?;
+            let (tag, _) = item.map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?;
+            if tag.to_u16() == TAG_DNG_VERSION {
+                has_dng_version = true;
+            }
             tag_count = tag_count.saturating_add(1);
             budget.check_ifd_entries(tag_count)?;
         }
@@ -1499,6 +1505,7 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             capabilities,
             is_l1,
             is_cmyk,
+            has_dng_version,
             strip_count,
             next_strip: 0,
             strip_rows: 0,
@@ -1507,6 +1514,12 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             row_bytes,
             rows_read: 0,
         })
+    }
+
+    /// Returns `true` when IFD0 carries the `DNGVersion` tag (`50706`).
+    #[inline]
+    pub fn has_dng_version(&self) -> bool {
+        self.has_dng_version
     }
 
     fn bytes_read(&self) -> u64 {
