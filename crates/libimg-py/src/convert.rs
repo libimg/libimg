@@ -167,8 +167,9 @@ impl InputBytes {
 }
 
 /// Extract a bytes-like Python object (`bytes`, `bytearray`, or `u8` buffer
-/// such as `memoryview`), enforcing `budget.max_bytes_read` before copying any
-/// mutable buffer.
+/// such as `memoryview`), enforcing `budget.max_bytes_read` (and
+/// `budget.check_alloc_bytes` before copying any mutable/generic buffer into
+/// owned Rust storage).
 pub(crate) fn extract_input_bytes(
     data: &Bound<'_, PyAny>,
     budget: &ResourceBudget,
@@ -180,15 +181,15 @@ pub(crate) fn extract_input_bytes(
         return Ok(InputBytes::Backed(PyBackedBytes::from(bytes.clone())));
     }
     if let Ok(bytearray) = data.cast::<PyByteArray>() {
-        budget
-            .check_bytes_read(bytearray.len() as u64)
-            .map_err(img_err_to_py)?;
+        let len = bytearray.len() as u64;
+        budget.check_bytes_read(len).map_err(img_err_to_py)?;
+        budget.check_alloc_bytes(len).map_err(img_err_to_py)?;
         return Ok(InputBytes::Backed(PyBackedBytes::from(bytearray.clone())));
     }
     let buf = PyBuffer::<u8>::get(data)?;
-    budget
-        .check_bytes_read(buf.len_bytes() as u64)
-        .map_err(img_err_to_py)?;
+    let len = buf.len_bytes() as u64;
+    budget.check_bytes_read(len).map_err(img_err_to_py)?;
+    budget.check_alloc_bytes(len).map_err(img_err_to_py)?;
     Ok(InputBytes::Owned(buf.to_vec(data.py())?))
 }
 

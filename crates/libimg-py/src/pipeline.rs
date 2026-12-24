@@ -179,7 +179,7 @@ impl PyPipeline {
 
     /// Remap RGB `[in_min, in_max]` through `gamma` to `[out_min, out_max]`.
     ///
-    /// Alpha is mapped identically and clamped over `[0.0, 1.0]`.
+    /// Alpha is identity-mapped and clamped over `[0.0, 1.0]`.
     fn levels(&self, in_min: f32, in_max: f32, gamma: f32, out_min: f32, out_max: f32) -> Self {
         self.with_step(PipelineStep::Levels {
             in_min,

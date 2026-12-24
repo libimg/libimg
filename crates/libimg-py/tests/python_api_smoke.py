@@ -1,4 +1,8 @@
-"""End-to-end stdlib-only smoke and parity suite for the `libimg` PyO3 module."""
+"""End-to-end stdlib-only smoke and parity suite for the `libimg` PyO3 module.
+
+Requires Python 3.12+ to run (uses `tomllib`, `inspect.BufferFlags`, and PEP 688
+`__buffer__`), though the packaged extension itself targets `>=3.9`.
+"""
 
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
@@ -181,9 +185,9 @@ def test_buffer_protocol(fixtures: Path) -> None:
     # Zero-copy: two independent Py_buffer exports point to the exact same address.
     v1 = PyBuffer()
     v2 = PyBuffer()
-    assert _GET_BUFFER(img, ctypes.byref(v1), int(bf.FULL_RO)) == 0
-    assert _GET_BUFFER(img, ctypes.byref(v2), int(bf.SIMPLE)) == 0
     try:
+        assert _GET_BUFFER(img, ctypes.byref(v1), int(bf.FULL_RO)) == 0
+        assert _GET_BUFFER(img, ctypes.byref(v2), int(bf.SIMPLE)) == 0
         assert v1.buf == v2.buf and v1.buf is not None
         assert v1.ndim == 3
         assert (v1.shape[0], v1.shape[1], v1.shape[2]) == (12, 16, 4)
@@ -203,14 +207,22 @@ def test_buffer_protocol(fixtures: Path) -> None:
 
     # PyBUF_ND (shape set, strides NULL) and PyBUF_STRIDES (both set, format NULL).
     vnd = PyBuffer()
-    assert _GET_BUFFER(img, ctypes.byref(vnd), int(bf.ND)) == 0
+    vstr = PyBuffer()
     try:
+        assert _GET_BUFFER(img, ctypes.byref(vnd), int(bf.ND)) == 0
         assert vnd.ndim == 3
         assert (vnd.shape[0], vnd.shape[1], vnd.shape[2]) == (12, 16, 4)
         assert not vnd.strides
         assert vnd.format is None
+
+        assert _GET_BUFFER(img, ctypes.byref(vstr), int(bf.STRIDES)) == 0
+        assert vstr.ndim == 3
+        assert (vstr.shape[0], vstr.shape[1], vstr.shape[2]) == (12, 16, 4)
+        assert (vstr.strides[0], vstr.strides[1], vstr.strides[2]) == (64, 4, 1)
+        assert vstr.format is None
     finally:
         _RELEASE_BUFFER(ctypes.byref(vnd))
+        _RELEASE_BUFFER(ctypes.byref(vstr))
 
     # Lifetime / GC safety: drop `img` while `mv` and a derived slice are held.
     ref = weakref.ref(img)

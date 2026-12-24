@@ -584,6 +584,23 @@ fn extract_input_bytes_checks_budget_and_copies_mutable_bytearray() {
             assert!(err.is_instance_of::<PyMemoryError>(py));
         }
 
+        // Copying paths also enforce `max_live_bytes` when smaller than `max_bytes_read`.
+        let tight_alloc = ResourceBudget {
+            max_bytes_read: 4,
+            max_live_bytes: 2,
+            ..ResourceBudget::strict()
+        };
+        assert_eq!(
+            extract_input_bytes(py_bytes.as_any(), &tight_alloc)
+                .unwrap()
+                .as_slice(),
+            b"abcd"
+        );
+        for obj in [py_ba.as_any(), mv.as_any()] {
+            let err = extract_input_bytes(obj, &tight_alloc).unwrap_err();
+            assert!(err.is_instance_of::<PyMemoryError>(py));
+        }
+
         let s = "abcd".into_pyobject(py).unwrap();
         assert!(
             extract_input_bytes(s.as_any(), &budget)
