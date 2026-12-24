@@ -900,6 +900,62 @@ fn preflight_tiff_bigtiff_u64_dims_multichannel_bps_and_prefix_openexr_decreasin
         check_container_prefix_preflight(&tiff16[..62], false, &ResourceBudget::default()).is_ok()
     );
 
+    // 2b. Big-Endian (MM) RGB16 TIFF with out-of-line BitsPerSample (tag 258 SHORT[3] @ 0x0000_003E)
+    // and LE TIFF with out-of-line BYTE tag (tag 700 XMP @ 0x0000_0100, low byte = 0x00) must not truncate offsets.
+    let mut tiff_be = Vec::new();
+    tiff_be.extend_from_slice(&[b'M', b'M', 0x00, 0x2A]);
+    tiff_be.extend_from_slice(&8u32.to_be_bytes());
+    tiff_be.extend_from_slice(&4u16.to_be_bytes());
+    // W=50
+    tiff_be.extend_from_slice(&256u16.to_be_bytes());
+    tiff_be.extend_from_slice(&4u16.to_be_bytes());
+    tiff_be.extend_from_slice(&1u32.to_be_bytes());
+    tiff_be.extend_from_slice(&50u32.to_be_bytes());
+    // H=40
+    tiff_be.extend_from_slice(&257u16.to_be_bytes());
+    tiff_be.extend_from_slice(&4u16.to_be_bytes());
+    tiff_be.extend_from_slice(&1u32.to_be_bytes());
+    tiff_be.extend_from_slice(&40u32.to_be_bytes());
+    // BitsPerSample: SHORT[3] at offset 62 (0x0000_003E — high u16 bytes are 0x0000!)
+    tiff_be.extend_from_slice(&258u16.to_be_bytes());
+    tiff_be.extend_from_slice(&3u16.to_be_bytes());
+    tiff_be.extend_from_slice(&3u32.to_be_bytes());
+    tiff_be.extend_from_slice(&62u32.to_be_bytes());
+    // SamplesPerPixel = 3 (SHORT[1] BE in first 2 bytes of value field)
+    tiff_be.extend_from_slice(&277u16.to_be_bytes());
+    tiff_be.extend_from_slice(&3u16.to_be_bytes());
+    tiff_be.extend_from_slice(&1u32.to_be_bytes());
+    tiff_be.extend_from_slice(&3u16.to_be_bytes());
+    tiff_be.extend_from_slice(&0u16.to_be_bytes());
+    tiff_be.extend_from_slice(&0u32.to_be_bytes()); // next IFD = 0
+    assert_eq!(tiff_be.len(), 62);
+    tiff_be.extend_from_slice(&16u16.to_be_bytes());
+    tiff_be.extend_from_slice(&16u16.to_be_bytes());
+    tiff_be.extend_from_slice(&16u16.to_be_bytes());
+    let rep_be = check_container_preflight(&tiff_be, &ResourceBudget::default()).unwrap();
+    assert_eq!(rep_be.estimated_live_bytes, 50 * 40 * 3 * 2);
+
+    let mut tiff_xmp = Vec::new();
+    tiff_xmp.extend_from_slice(&[b'I', b'I', 0x2A, 0x00]);
+    tiff_xmp.extend_from_slice(&8u32.to_le_bytes());
+    tiff_xmp.extend_from_slice(&3u16.to_le_bytes());
+    tiff_xmp.extend_from_slice(&256u16.to_le_bytes());
+    tiff_xmp.extend_from_slice(&4u16.to_le_bytes());
+    tiff_xmp.extend_from_slice(&1u32.to_le_bytes());
+    tiff_xmp.extend_from_slice(&8u32.to_le_bytes());
+    tiff_xmp.extend_from_slice(&257u16.to_le_bytes());
+    tiff_xmp.extend_from_slice(&4u16.to_le_bytes());
+    tiff_xmp.extend_from_slice(&1u32.to_le_bytes());
+    tiff_xmp.extend_from_slice(&8u32.to_le_bytes());
+    // Tag 700 BYTE[16] at offset 256 (0x0000_0100 — low byte is 0x00!)
+    tiff_xmp.extend_from_slice(&700u16.to_le_bytes());
+    tiff_xmp.extend_from_slice(&1u16.to_le_bytes());
+    tiff_xmp.extend_from_slice(&16u32.to_le_bytes());
+    tiff_xmp.extend_from_slice(&256u32.to_le_bytes());
+    tiff_xmp.extend_from_slice(&0u32.to_le_bytes());
+    tiff_xmp.resize(272, b'x');
+    assert!(check_container_preflight(&tiff_xmp, &ResourceBudget::default()).is_ok());
+
     // 3. OpenEXR with DECREASING_Y (lineOrder=1) allows non-monotonic chunk offsets, and prefix succeeds.
     let mut exr = Vec::new();
     exr.extend_from_slice(&[0x76, 0x2F, 0x31, 0x01]);

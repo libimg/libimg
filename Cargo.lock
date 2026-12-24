@@ -900,6 +900,7 @@ dependencies = [
 name = "libimg-codec"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "image",
  "libimg-core",
  "libimg-io",

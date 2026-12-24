@@ -1027,6 +1027,30 @@ fn scan_single_tiff_ifd(
             ImgError::overflow("tiff_tag_payload_bytes", Some(count), Some(type_size))
         })?;
 
+        let read_offset_u64 = || -> u64 {
+            match (state.big_endian, state.is_bigtiff) {
+                (true, true) => {
+                    let arr: [u8; 8] = raw_val_bytes[..8].try_into().unwrap_or([0; 8]);
+                    u64::from_be_bytes(arr)
+                }
+                (false, true) => {
+                    let arr: [u8; 8] = raw_val_bytes[..8].try_into().unwrap_or([0; 8]);
+                    u64::from_le_bytes(arr)
+                }
+                (true, false) => u64::from(u32::from_be_bytes([
+                    raw_val_bytes[0],
+                    raw_val_bytes[1],
+                    raw_val_bytes[2],
+                    raw_val_bytes[3],
+                ])),
+                (false, false) => u64::from(u32::from_le_bytes([
+                    raw_val_bytes[0],
+                    raw_val_bytes[1],
+                    raw_val_bytes[2],
+                    raw_val_bytes[3],
+                ])),
+            }
+        };
         let read_inline_u64 = || -> u64 {
             match (field_type, state.big_endian, state.is_bigtiff) {
                 (1 | 6, _, _) => u64::from(raw_val_bytes[0]),
@@ -1081,7 +1105,7 @@ fn scan_single_tiff_ifd(
 
         let mut out_of_line_in_window = true;
         if payload_bytes > inline_cap {
-            let data_off = read_inline_u64();
+            let data_off = read_offset_u64();
             if data_off < tiff_header_bytes {
                 return Err(ImgError::malformed_bounds(
                     format!("TIFF tag {tag} out-of-line offset overlaps TIFF header"),
@@ -1152,7 +1176,7 @@ fn scan_single_tiff_ifd(
                     }
                     bps = max_bps;
                 } else if out_of_line_in_window && count <= 64 {
-                    let off = usize::try_from(read_inline_u64())
+                    let off = usize::try_from(read_offset_u64())
                         .map_err(|_| ImgError::overflow("tiff_bps_table", None, None))?;
                     let mut bps_cur = SafeCursor::new(state.src);
                     bps_cur.seek(off)?;
@@ -1171,7 +1195,7 @@ fn scan_single_tiff_ifd(
             277 => spp = read_inline_u64().clamp(1, 64) as u32,
             330 | 34665 | 34853 | 40965 => {
                 if count == 1 {
-                    let sub_off = read_inline_u64();
+                    let sub_off = read_offset_u64();
                     if sub_off != 0 {
                         let projected = state
                             .total_entries
@@ -1196,7 +1220,7 @@ fn scan_single_tiff_ifd(
                         ));
                     }
                     if out_of_line_in_window {
-                        let off = usize::try_from(read_inline_u64())
+                        let off = usize::try_from(read_offset_u64())
                             .map_err(|_| ImgError::overflow("tiff_subifd_table", None, None))?;
                         let mut sub_cur = SafeCursor::new(state.src);
                         sub_cur.seek(off)?;
@@ -1215,7 +1239,7 @@ fn scan_single_tiff_ifd(
             }
             51008 | 51009 | 51022 => {
                 if payload_bytes >= 4 && payload_bytes > inline_cap && out_of_line_in_window {
-                    let off = usize::try_from(read_inline_u64())
+                    let off = usize::try_from(read_offset_u64())
                         .map_err(|_| ImgError::overflow("dng_opcode_offset", None, None))?;
                     let mut op_cur = SafeCursor::new(state.src);
                     op_cur.seek(off)?;
@@ -1317,11 +1341,22 @@ fn preflight_gif(
     let mut frames = 0u32;
     let mut saw_trailer = false;
 
+    let max_gif_blocks = budget
+        .max_ifd_entries
+        .max(budget.max_frames.saturating_mul(2));
     while !cur.is_empty() {
         let off = cur.stream_offset();
         gif_steps = gif_steps.saturating_add(1);
         non_subblock_blocks = non_subblock_blocks.saturating_add(1);
-        budget.check_ifd_entries(non_subblock_blocks)?;
+        if non_subblock_blocks > max_gif_blocks {
+            return Err(ImgError::budget_exceeded_at(
+                BudgetKind::IfdEntries,
+                u64::from(max_gif_blocks),
+                u64::from(non_subblock_blocks),
+                off,
+                "GIF block count exceeds budget",
+            ));
+        }
         let intro = cur.read_u8()?;
         match intro {
             0x3B => {
