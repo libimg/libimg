@@ -1030,3 +1030,61 @@ fn opchain_rejects_and_guards_float_overflow_and_gamma_underflow() {
     let px = tiny_gamma.eval_pixel(0, 0, [0.0; 4]);
     assert_eq!(px, [0.0; 4]);
 }
+
+#[test]
+fn opchain_fuses_invert_and_luma_and_runs_lut_srgb_threshold() {
+    // Invert + Invert cancels algebraically to identity (0 stages).
+    let canceled = OpChain::new()
+        .push(Op::Invert)
+        .push(Op::Invert)
+        .compile()
+        .unwrap();
+    assert!(canceled.is_identity());
+
+    // Exposure + RgbToLuma + Invert collapses into 1 Affine4x4 stage.
+    let collapsed = OpChain::new()
+        .push(Op::Exposure { ev: 1.0 })
+        .push(Op::RgbToLuma)
+        .push(Op::Invert)
+        .compile()
+        .unwrap();
+    assert_eq!(collapsed.stage_count(), 1);
+    let px = [0.25f32, 0.25, 0.25, 0.9];
+    assert_eq!(
+        collapsed.eval_pixel(0, 0, px),
+        collapsed.eval_pixel(1, 1, px)
+    );
+    let ref_px = OpChain::new()
+        .push(Op::Exposure { ev: 1.0 })
+        .push(Op::RgbToLuma)
+        .push(Op::Invert)
+        .eval_unfused_pixel(0, 0, px)
+        .unwrap();
+    let fused_px = collapsed.eval_pixel(0, 0, px);
+    for (&got, &expected) in fused_px.iter().zip(ref_px.iter()) {
+        assert!((got - expected).abs() < 1e-5);
+    }
+
+    // SrgbToLinear + Lut1D + LinearToSrgb + Threshold parity with unfused.
+    let mixed = OpChain::new()
+        .push(Op::SrgbToLinear)
+        .push(Op::Lut1D {
+            table: vec![0.0, 0.5, 1.0],
+        })
+        .push(Op::LinearToSrgb)
+        .push(Op::threshold_scalar(0.4));
+    let compiled_mixed = mixed.compile().unwrap();
+    assert_eq!(compiled_mixed.stage_count(), 4);
+    for (i, sample) in [
+        [0.1f32, 0.6, 0.9, 0.8],
+        [0.0, 0.5, 1.0, 0.2],
+        [0.3, 0.3, 0.3, 1.0],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let u = mixed.eval_unfused_pixel(i as u32, 0, *sample).unwrap();
+        let f = compiled_mixed.eval_pixel(i as u32, 0, *sample);
+        assert_eq!(u, f);
+    }
+}

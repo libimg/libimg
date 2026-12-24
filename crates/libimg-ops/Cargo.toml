@@ -1,0 +1,15 @@
+[package]
+name = "libimg-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Modular, zero-unsafe pointwise, color, spatial, and compositing image operators for libimg"
+
+[dependencies]
+libimg-core.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -479,25 +479,9 @@ pub fn feather_gaussian(mask: &Mask, radius: f32, budget: &ResourceBudget) -> Im
 }
 
 /// Build normalized 1D Gaussian kernel with radius `ceil(3 * sigma)`.
+#[inline]
 pub fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
-    if !sigma.is_finite() || sigma <= 0.0 {
-        return vec![1.0];
-    }
-    let rad = (sigma * 3.0).ceil().clamp(1.0, 64.0) as i32;
-    let mut k = Vec::with_capacity((2 * rad + 1) as usize);
-    let denom = 2.0 * sigma * sigma;
-    let mut sum = 0.0f32;
-    for i in -rad..=rad {
-        let x = i as f32;
-        let w = (-(x * x) / denom).exp();
-        sum += w;
-        k.push(w);
-    }
-    let inv = 1.0 / sum;
-    for w in &mut k {
-        *w *= inv;
-    }
-    k
+    libimg_ops::gaussian_kernel_1d(sigma)
 }
 
 fn convolve_1d_f32(src: &[f32], dst: &mut [f32], kernel: &[f32]) {

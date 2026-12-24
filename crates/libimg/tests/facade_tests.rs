@@ -352,3 +352,28 @@ fn facade_u16_sub16_bit_depth_and_guards() {
         })
     ));
 }
+
+#[test]
+fn facade_exposes_libimg_ops_and_registry() {
+    let ctx = ImgContext::default_context().unwrap();
+    assert!(ctx.ops().get("srgb_to_linear").is_some());
+    assert!(ctx.ops().get("porter_duff_over").is_some());
+    assert!(ctx.ops().get("bilinear_resize").is_some());
+
+    let mut buf = vec![[0.2, 0.4, 0.6, 1.0]; 4];
+    let op = libimg::ops::Op::Invert;
+    assert_eq!(op.kind(), libimg::OpKind::Point);
+    op.apply_rgba_f32(2, 2, &mut buf).unwrap();
+    assert!((buf[0][0] - 0.8).abs() < 1e-6);
+
+    let (w, h, cropped) = (libimg::SpatialOp::Crop {
+        x: 1,
+        y: 0,
+        width: 1,
+        height: 2,
+    })
+    .apply_rgba_f32(2, 2, &buf)
+    .unwrap();
+    assert_eq!((w, h), (1, 2));
+    assert_eq!(cropped.len(), 2);
+}

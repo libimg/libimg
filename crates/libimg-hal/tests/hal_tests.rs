@@ -263,3 +263,56 @@ fn standalone_tile_buffer_works_for_nonzero_tile_coords() {
     assert_eq!(stats.pixels_evaluated, 4096);
     assert!((tile_buf[0][0] - 0.75).abs() < 1e-6);
 }
+
+#[test]
+fn hal_delegates_op_spatial_and_porter_duff_to_libimg_ops() {
+    let budget = ResourceBudget::default();
+    let mask = libimg_ir::from_rect(
+        (8, 8),
+        libimg_ir::RectU32::new(2, 2, 4, 4).unwrap(),
+        AlphaPrecision::U8,
+        &budget,
+    )
+    .unwrap();
+    let backend = CpuBackend::new();
+    let seq = SequentialExecutor::new();
+
+    let mut pixels = vec![[0.25f32, 0.5, 0.75, 1.0]; 64];
+    backend
+        .execute_op_f32(
+            &mut ImageViewF32Mut::new(8, 8, &mut pixels).unwrap(),
+            &mask,
+            &Op::Invert,
+            &seq,
+        )
+        .unwrap();
+    assert_eq!(pixels[0], [0.25, 0.5, 0.75, 1.0]);
+    assert_eq!(pixels[2 * 8 + 2], [0.75, 0.5, 0.25, 1.0]);
+
+    let src = vec![[0.5f32, 0.0, 0.0, 0.5]; 64];
+    let mut dst = vec![[0.0f32, 0.5, 0.0, 0.5]; 64];
+    backend
+        .execute_porter_duff_f32(
+            &mut ImageViewF32Mut::new(8, 8, &mut dst).unwrap(),
+            &libimg_ir::ImageViewF32::new(8, 8, &src).unwrap(),
+            &mask,
+            libimg_ops::PorterDuff::Over,
+            &seq,
+        )
+        .unwrap();
+    assert_eq!(dst[0], [0.0, 0.5, 0.0, 0.5]);
+    assert_eq!(dst[2 * 8 + 2], [0.5, 0.25, 0.0, 0.75]);
+
+    let (rw, rh, resized) = backend
+        .execute_spatial_op_f32(
+            &libimg_ir::ImageViewF32::new(8, 8, &src).unwrap(),
+            &libimg_ops::SpatialOp::BilinearResize {
+                dst_width: 4,
+                dst_height: 4,
+                border: libimg_ops::BorderMode::Clamp,
+            },
+        )
+        .unwrap();
+    assert_eq!((rw, rh), (4, 4));
+    assert_eq!(resized.len(), 16);
+}

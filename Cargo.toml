@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/libimg",
     "crates/libimg-core",
+    "crates/libimg-ops",
     "crates/libimg-io",
     "crates/libimg-codec",
     "crates/libimg-store",
@@ -36,6 +37,7 @@ libimg-codec = { path = "crates/libimg-codec" }
 libimg-core = { path = "crates/libimg-core" }
 libimg-hal = { path = "crates/libimg-hal" }
 libimg-io = { path = "crates/libimg-io" }
+libimg-ops = { path = "crates/libimg-ops" }
 libimg-store = { path = "crates/libimg-store" }
 libimg-ir = { path = "crates/libimg-ir" }
 png = "0.18"

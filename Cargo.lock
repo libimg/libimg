@@ -850,6 +850,7 @@ dependencies = [
  "libimg-hal",
  "libimg-io",
  "libimg-ir",
+ "libimg-ops",
  "libimg-store",
  "tempfile",
 ]
@@ -927,6 +928,7 @@ version = "0.1.0"
 dependencies = [
  "libimg-core",
  "libimg-ir",
+ "libimg-ops",
  "rayon",
  "serde",
 ]
@@ -946,8 +948,17 @@ version = "0.1.0"
 dependencies = [
  "libimg-core",
  "libimg-io",
+ "libimg-ops",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "libimg-ops"
+version = "0.1.0"
+dependencies = [
+ "libimg-core",
+ "serde",
 ]
 
 [[package]]

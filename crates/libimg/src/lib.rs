@@ -2,6 +2,7 @@
 
 //! Safe, portable, zero-unsafe top-level facade for `libimg`, composing:
 //! - [`core`] (`libimg-core`): `ImageSpec`, `ResourceBudget`, `ImgError`, `CodecRegistry`, `OpRegistry`
+//! - [`ops`] (`libimg-ops`): modular pointwise, color, spatial (`SpatialOp`), and compositing (`PorterDuff`) operators
 //! - [`io`] (`libimg-io`): `ByteSource`, `MeteredSource`, `IoMeter`, `SafeCursor`, `CycleGuard`
 //! - [`codec`] (`libimg-codec`): `B1–B10` preflight, `PNM`/`PAM`, `QOI`, `PNG`, `JPEG`, packed `RAW` Bayer
 //! - [`store`] (`libimg-store`): 64-bit tile-epoch `ImageStore`, 4-tier `StorePool`, passive idle sync
@@ -15,6 +16,7 @@ pub use libimg_core as core;
 pub use libimg_hal as hal;
 pub use libimg_io as io;
 pub use libimg_ir as ir;
+pub use libimg_ops as ops;
 pub use libimg_store as store;
 
 pub use libimg_codec::{
@@ -47,6 +49,7 @@ pub use libimg_ir::{
     MASK_TILE_EDGE, Mask, MaskBuilder, Op, OpChain, RectU32, TileByteMap, TileState,
     register_builtin_ops,
 };
+pub use libimg_ops::{BorderMode, Lut1D, OpKind, PorterDuff, SpatialOp};
 pub use libimg_store::{
     EvictionTier, FnTileSource, IdleStepReport, IdleSyncPolicy, ImageStore, MipDamage, RepKind,
     RepMask, StorePool, StoreTelemetry, TileCoord, TileData, TileSource,

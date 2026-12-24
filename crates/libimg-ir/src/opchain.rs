@@ -1,224 +1,10 @@
-use libimg_core::{
-    CodecOrigin, ImgError, ImgResult, OpDescriptor, OpParameterKind, OpParameterSchema, OpRegistry,
-    ResourceBudget, SampleType,
-};
+use libimg_core::{ImgError, ImgResult, ResourceBudget, SampleType};
+pub use libimg_ops::{Op, register_builtin_ops};
+use libimg_ops::{color, point};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of operations allowed in a single [`OpChain`] unless overridden by budget.
 pub const MAX_OPCHAIN_LEN: usize = 4096;
-
-/// Typed, zero-DSL image pixel operation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum Op {
-    Add {
-        value: [f32; 4],
-    },
-    Mul {
-        value: [f32; 4],
-    },
-    Fma {
-        mul: [f32; 4],
-        add: [f32; 4],
-    },
-    Clamp {
-        min: [f32; 4],
-        max: [f32; 4],
-    },
-    Gamma {
-        gamma: [f32; 4],
-    },
-    Levels {
-        in_min: [f32; 4],
-        in_max: [f32; 4],
-        gamma: [f32; 4],
-        out_min: [f32; 4],
-        out_max: [f32; 4],
-    },
-    Exposure {
-        ev: f32,
-    },
-    WhiteBalance {
-        scales: [f32; 3],
-    },
-    ColorMatrix3x3 {
-        matrix: [[f32; 3]; 3],
-    },
-    ColorMatrix4x4 {
-        matrix: [[f32; 4]; 4],
-    },
-    Premul,
-    Unpremul,
-    Swizzle {
-        order: [u8; 4],
-    },
-    DepthConvert {
-        from: SampleType,
-        to: SampleType,
-    },
-    Dither {
-        levels: u16,
-        seed: u64,
-    },
-    MaskLerp {
-        target: [f32; 4],
-        amount: f32,
-    },
-}
-
-impl Op {
-    /// Validate op parameters at boundary construction/compilation time.
-    pub fn validate(&self) -> ImgResult<()> {
-        match self {
-            Self::Add { value } | Self::Mul { value } | Self::Gamma { gamma: value } => {
-                check_finite_4(*value, "op_vec4")?;
-                if let Self::Gamma { gamma } = self {
-                    for &g in gamma {
-                        if g <= 0.0 {
-                            return Err(ImgError::malformed(
-                                "gamma exponent must be strictly positive",
-                                None,
-                            ));
-                        }
-                    }
-                }
-            }
-            Self::Fma { mul, add } => {
-                check_finite_4(*mul, "fma_mul")?;
-                check_finite_4(*add, "fma_add")?;
-            }
-            Self::Clamp { min, max } => {
-                check_finite_4(*min, "clamp_min")?;
-                check_finite_4(*max, "clamp_max")?;
-                for c in 0..4 {
-                    if min[c] > max[c] {
-                        return Err(ImgError::malformed(
-                            format!("clamp min[{c}] exceeds max[{c}]"),
-                            None,
-                        ));
-                    }
-                }
-            }
-            Self::Levels {
-                in_min,
-                in_max,
-                gamma,
-                out_min,
-                out_max,
-            } => {
-                check_finite_4(*in_min, "levels_in_min")?;
-                check_finite_4(*in_max, "levels_in_max")?;
-                check_finite_4(*gamma, "levels_gamma")?;
-                check_finite_4(*out_min, "levels_out_min")?;
-                check_finite_4(*out_max, "levels_out_max")?;
-                for c in 0..4 {
-                    let in_diff = in_max[c] - in_min[c];
-                    if !in_diff.is_finite()
-                        || in_diff.abs() <= f32::EPSILON
-                        || !(1.0 / in_diff).is_finite()
-                    {
-                        return Err(ImgError::malformed(
-                            format!(
-                                "levels in_max[{c}] - in_min[{c}] has invalid or non-finite reciprocal"
-                            ),
-                            None,
-                        ));
-                    }
-                    if !(out_max[c] - out_min[c]).is_finite() {
-                        return Err(ImgError::malformed(
-                            format!("levels out_max[{c}] - out_min[{c}] overflows f32"),
-                            None,
-                        ));
-                    }
-                    if gamma[c] <= 0.0 {
-                        return Err(ImgError::malformed(
-                            format!("levels gamma[{c}] must be strictly positive"),
-                            None,
-                        ));
-                    }
-                }
-            }
-            Self::Exposure { ev } => {
-                if !ev.is_finite() || !2.0f32.powf(*ev).is_finite() {
-                    return Err(ImgError::malformed(
-                        "exposure ev must be finite and yield finite gain",
-                        None,
-                    ));
-                }
-            }
-            Self::WhiteBalance { scales } => {
-                for &s in scales {
-                    if !s.is_finite() {
-                        return Err(ImgError::malformed(
-                            "white balance scale must be finite",
-                            None,
-                        ));
-                    }
-                }
-            }
-            Self::ColorMatrix3x3 { matrix } => {
-                for row in matrix {
-                    for &v in row {
-                        if !v.is_finite() {
-                            return Err(ImgError::malformed(
-                                "color matrix 3x3 entry must be finite",
-                                None,
-                            ));
-                        }
-                    }
-                }
-            }
-            Self::ColorMatrix4x4 { matrix } => {
-                for row in matrix {
-                    check_finite_4(*row, "color_matrix_4x4")?;
-                }
-            }
-            Self::Premul | Self::Unpremul | Self::DepthConvert { .. } => {}
-            Self::Swizzle { order } => {
-                for &idx in order {
-                    if idx >= 4 {
-                        return Err(ImgError::malformed_bounds(
-                            "swizzle index must be in 0..4",
-                            None,
-                            3,
-                            u64::from(idx),
-                        ));
-                    }
-                }
-            }
-            Self::Dither { levels, .. } => {
-                if *levels < 2 {
-                    return Err(ImgError::malformed("dither levels must be >= 2", None));
-                }
-            }
-            Self::MaskLerp { target, amount } => {
-                check_finite_4(*target, "mask_lerp_target")?;
-                if !amount.is_finite()
-                    || !(1.0 - *amount).is_finite()
-                    || !target.iter().all(|t| (t * *amount).is_finite())
-                {
-                    return Err(ImgError::malformed(
-                        "mask_lerp parameters produce non-finite intermediate values",
-                        None,
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn check_finite_4(v: [f32; 4], label: &str) -> ImgResult<()> {
-    for &x in &v {
-        if !x.is_finite() {
-            return Err(ImgError::malformed(
-                format!("{label} contains non-finite float"),
-                None,
-            ));
-        }
-    }
-    Ok(())
-}
 
 /// Composable sequence of typed [`Op`] stages prior to algebraic compilation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -277,9 +63,10 @@ impl OpChain {
         }
 
         let mut stages: Vec<CompiledStage> = Vec::new();
+        let mut luts: Vec<Vec<f32>> = Vec::new();
         for op in &self.ops {
             op.validate()?;
-            push_and_collapse(&mut stages, op);
+            push_and_collapse(&mut stages, &mut luts, op);
         }
 
         // Remove no-op identity stages produced by collapsing.
@@ -287,6 +74,7 @@ impl OpChain {
 
         Ok(CompiledOpChain {
             stages,
+            luts,
             raw_op_count: self.ops.len(),
         })
     }
@@ -295,7 +83,7 @@ impl OpChain {
     pub fn eval_unfused_pixel(&self, x: u32, y: u32, mut px: [f32; 4]) -> ImgResult<[f32; 4]> {
         for op in &self.ops {
             op.validate()?;
-            px = eval_single_op(op, x, y, px);
+            px = op.eval_pixel(x, y, px);
         }
         Ok(px)
     }
@@ -323,6 +111,18 @@ pub enum CompiledStage {
         out_min: [f32; 4],
         out_range: [f32; 4],
     },
+    /// Per-channel step threshold.
+    Threshold {
+        threshold: [f32; 4],
+        low: [f32; 4],
+        high: [f32; 4],
+    },
+    /// Indexed 1D lookup table (table stored once on [`CompiledOpChain`]).
+    Lut1D { lut_idx: usize },
+    /// IEC 61966-2-1 sRGB -> linear EOTF.
+    SrgbToLinear,
+    /// IEC 61966-2-1 linear -> sRGB inverse EOTF.
+    LinearToSrgb,
     /// Premultiply RGB by A.
     Premul,
     /// Unpremultiply RGB by A (zero-safe).
@@ -345,6 +145,10 @@ impl CompiledStage {
             Self::DepthConvert { from, to } => from == to,
             Self::Clamp { .. }
             | Self::Levels { .. }
+            | Self::Threshold { .. }
+            | Self::Lut1D { .. }
+            | Self::SrgbToLinear
+            | Self::LinearToSrgb
             | Self::Premul
             | Self::Unpremul
             | Self::Dither { .. } => false,
@@ -422,7 +226,7 @@ fn is_diagonal_matrix(m: &[[f32; 4]; 4]) -> Option<[f32; 4]> {
     Some([m[0][0], m[1][1], m[2][2], m[3][3]])
 }
 
-fn op_to_stage(op: &Op) -> CompiledStage {
+fn op_to_stage(op: &Op, luts: &mut Vec<Vec<f32>>) -> CompiledStage {
     match op {
         Op::Add { value } => CompiledStage::DiagFma {
             mul: [1.0; 4],
@@ -486,6 +290,35 @@ fn op_to_stage(op: &Op) -> CompiledStage {
             matrix: *matrix,
             bias: [0.0; 4],
         },
+        Op::Invert => CompiledStage::DiagFma {
+            mul: [-1.0, -1.0, -1.0, 1.0],
+            add: [1.0, 1.0, 1.0, 0.0],
+        },
+        Op::Threshold {
+            threshold,
+            low,
+            high,
+        } => CompiledStage::Threshold {
+            threshold: *threshold,
+            low: *low,
+            high: *high,
+        },
+        Op::Lut1D { table } => {
+            let lut_idx = luts.len();
+            luts.push(table.clone());
+            CompiledStage::Lut1D { lut_idx }
+        }
+        Op::SrgbToLinear => CompiledStage::SrgbToLinear,
+        Op::LinearToSrgb => CompiledStage::LinearToSrgb,
+        Op::RgbToLuma => CompiledStage::Affine4x4 {
+            matrix: [
+                [0.2126, 0.7152, 0.0722, 0.0],
+                [0.2126, 0.7152, 0.0722, 0.0],
+                [0.2126, 0.7152, 0.0722, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            bias: [0.0; 4],
+        },
         Op::Premul => CompiledStage::Premul,
         Op::Unpremul => CompiledStage::Unpremul,
         Op::Swizzle { order } => CompiledStage::Swizzle { order: *order },
@@ -508,8 +341,8 @@ fn op_to_stage(op: &Op) -> CompiledStage {
     }
 }
 
-fn push_and_collapse(stages: &mut Vec<CompiledStage>, op: &Op) {
-    let next = op_to_stage(op);
+fn push_and_collapse(stages: &mut Vec<CompiledStage>, luts: &mut Vec<Vec<f32>>, op: &Op) {
+    let next = op_to_stage(op, luts);
     if next.is_identity() {
         return;
     }
@@ -577,6 +410,7 @@ fn push_and_collapse(stages: &mut Vec<CompiledStage>, op: &Op) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledOpChain {
     stages: Vec<CompiledStage>,
+    luts: Vec<Vec<f32>>,
     raw_op_count: usize,
 }
 
@@ -584,6 +418,7 @@ impl CompiledOpChain {
     pub fn empty() -> Self {
         Self {
             stages: Vec::new(),
+            luts: Vec::new(),
             raw_op_count: 0,
         }
     }
@@ -612,7 +447,7 @@ impl CompiledOpChain {
     #[inline]
     pub fn eval_pixel(&self, x: u32, y: u32, mut px: [f32; 4]) -> [f32; 4] {
         for stage in &self.stages {
-            px = eval_stage(stage, x, y, px);
+            px = eval_stage(stage, &self.luts, x, y, px);
         }
         px
     }
@@ -636,7 +471,7 @@ impl CompiledOpChain {
             ];
             let base_x = x_start + (offset as u32);
             for stage in &self.stages {
-                eval_stage_chunk8(stage, base_x, y, &mut chunk);
+                eval_stage_chunk8(stage, &self.luts, base_x, y, &mut chunk);
             }
             rgba[offset..offset + 8].copy_from_slice(&chunk);
             offset += 8;
@@ -656,10 +491,7 @@ impl CompiledOpChain {
         alpha: &[f32],
     ) {
         let len = rgba.len().min(alpha.len());
-        if len == 0 {
-            return;
-        }
-        if self.stages.is_empty() {
+        if len == 0 || self.stages.is_empty() {
             return;
         }
         let mut offset = 0usize;
@@ -677,7 +509,7 @@ impl CompiledOpChain {
             let mut chunk = orig;
             let base_x = x_start + (offset as u32);
             for stage in &self.stages {
-                eval_stage_chunk8(stage, base_x, y, &mut chunk);
+                eval_stage_chunk8(stage, &self.luts, base_x, y, &mut chunk);
             }
             for k in 0..8 {
                 let a = alpha[offset + k];
@@ -712,13 +544,17 @@ impl CompiledOpChain {
 }
 
 #[inline]
-fn eval_stage_chunk8(stage: &CompiledStage, base_x: u32, y: u32, chunk: &mut [[f32; 4]; 8]) {
+fn eval_stage_chunk8(
+    stage: &CompiledStage,
+    luts: &[Vec<f32>],
+    base_x: u32,
+    y: u32,
+    chunk: &mut [[f32; 4]; 8],
+) {
     match stage {
         CompiledStage::DiagFma { mul, add } => {
             for px in chunk.iter_mut() {
-                for c in 0..4 {
-                    px[c] = mul[c].mul_add(px[c], add[c]);
-                }
+                *px = point::eval_fma(*mul, *add, *px);
             }
         }
         CompiledStage::Affine4x4 { matrix, bias } => {
@@ -735,16 +571,12 @@ fn eval_stage_chunk8(stage: &CompiledStage, base_x: u32, y: u32, chunk: &mut [[f
         }
         CompiledStage::Clamp { min, max } => {
             for px in chunk.iter_mut() {
-                for c in 0..4 {
-                    px[c] = px[c].clamp(min[c], max[c]);
-                }
+                *px = point::eval_clamp(*min, *max, *px);
             }
         }
         CompiledStage::Gamma { gamma } => {
             for px in chunk.iter_mut() {
-                for c in 0..4 {
-                    px[c] = px[c].max(0.0).powf(gamma[c]);
-                }
+                *px = point::eval_gamma(*gamma, *px);
             }
         }
         CompiledStage::Levels {
@@ -755,69 +587,73 @@ fn eval_stage_chunk8(stage: &CompiledStage, base_x: u32, y: u32, chunk: &mut [[f
             out_range,
         } => {
             for px in chunk.iter_mut() {
-                for c in 0..4 {
-                    let t = ((px[c] - in_min[c]) * inv_in_range[c]).clamp(0.0, 1.0);
-                    let g = t.powf(gamma[c]);
-                    px[c] = g.mul_add(out_range[c], out_min[c]);
-                }
+                *px = point::eval_levels_precomputed(
+                    *in_min,
+                    *inv_in_range,
+                    *gamma,
+                    *out_min,
+                    *out_range,
+                    *px,
+                );
+            }
+        }
+        CompiledStage::Threshold {
+            threshold,
+            low,
+            high,
+        } => {
+            for px in chunk.iter_mut() {
+                *px = point::eval_threshold(*threshold, *low, *high, *px);
+            }
+        }
+        CompiledStage::Lut1D { lut_idx } => {
+            let table = &luts[*lut_idx];
+            for px in chunk.iter_mut() {
+                *px = point::eval_lut1d(table, *px);
+            }
+        }
+        CompiledStage::SrgbToLinear => {
+            for px in chunk.iter_mut() {
+                *px = color::eval_srgb_to_linear(*px);
+            }
+        }
+        CompiledStage::LinearToSrgb => {
+            for px in chunk.iter_mut() {
+                *px = color::eval_linear_to_srgb(*px);
             }
         }
         CompiledStage::Premul => {
             for px in chunk.iter_mut() {
-                let a = px[3];
-                px[0] *= a;
-                px[1] *= a;
-                px[2] *= a;
+                *px = color::eval_premul(*px);
             }
         }
         CompiledStage::Unpremul => {
             for px in chunk.iter_mut() {
-                let a = px[3];
-                if a > 1e-7 {
-                    let inv = 1.0 / a;
-                    px[0] *= inv;
-                    px[1] *= inv;
-                    px[2] *= inv;
-                } else {
-                    px[0] = 0.0;
-                    px[1] = 0.0;
-                    px[2] = 0.0;
-                }
+                *px = color::eval_unpremul(*px);
             }
         }
         CompiledStage::Swizzle { order } => {
             for px in chunk.iter_mut() {
-                let src = *px;
-                *px = [
-                    src[order[0] as usize],
-                    src[order[1] as usize],
-                    src[order[2] as usize],
-                    src[order[3] as usize],
-                ];
+                *px = color::eval_swizzle(*order, *px);
             }
         }
         CompiledStage::DepthConvert { from, to } => {
             for px in chunk.iter_mut() {
-                *px = eval_depth_convert(*from, *to, *px);
+                *px = color::eval_depth_convert(*from, *to, *px);
             }
         }
         CompiledStage::Dither { levels, seed } => {
             for (k, px) in chunk.iter_mut().enumerate() {
-                *px = eval_dither(base_x + k as u32, y, *levels, *seed, *px);
+                *px = color::eval_dither(base_x + k as u32, y, *levels, *seed, *px);
             }
         }
     }
 }
 
 #[inline]
-fn eval_stage(stage: &CompiledStage, x: u32, y: u32, px: [f32; 4]) -> [f32; 4] {
+fn eval_stage(stage: &CompiledStage, luts: &[Vec<f32>], x: u32, y: u32, px: [f32; 4]) -> [f32; 4] {
     match stage {
-        CompiledStage::DiagFma { mul, add } => [
-            mul[0].mul_add(px[0], add[0]),
-            mul[1].mul_add(px[1], add[1]),
-            mul[2].mul_add(px[2], add[2]),
-            mul[3].mul_add(px[3], add[3]),
-        ],
+        CompiledStage::DiagFma { mul, add } => point::eval_fma(*mul, *add, px),
         CompiledStage::Affine4x4 { matrix, bias } => {
             let mut out = [0.0f32; 4];
             for r in 0..4 {
@@ -829,18 +665,8 @@ fn eval_stage(stage: &CompiledStage, x: u32, y: u32, px: [f32; 4]) -> [f32; 4] {
             }
             out
         }
-        CompiledStage::Clamp { min, max } => [
-            px[0].clamp(min[0], max[0]),
-            px[1].clamp(min[1], max[1]),
-            px[2].clamp(min[2], max[2]),
-            px[3].clamp(min[3], max[3]),
-        ],
-        CompiledStage::Gamma { gamma } => [
-            px[0].max(0.0).powf(gamma[0]),
-            px[1].max(0.0).powf(gamma[1]),
-            px[2].max(0.0).powf(gamma[2]),
-            px[3].max(0.0).powf(gamma[3]),
-        ],
+        CompiledStage::Clamp { min, max } => point::eval_clamp(*min, *max, px),
+        CompiledStage::Gamma { gamma } => point::eval_gamma(*gamma, px),
         CompiledStage::Levels {
             in_min,
             inv_in_range,
@@ -848,159 +674,20 @@ fn eval_stage(stage: &CompiledStage, x: u32, y: u32, px: [f32; 4]) -> [f32; 4] {
             out_min,
             out_range,
         } => {
-            let mut out = [0.0f32; 4];
-            for c in 0..4 {
-                let t = ((px[c] - in_min[c]) * inv_in_range[c]).clamp(0.0, 1.0);
-                out[c] = t.powf(gamma[c]).mul_add(out_range[c], out_min[c]);
-            }
-            out
+            point::eval_levels_precomputed(*in_min, *inv_in_range, *gamma, *out_min, *out_range, px)
         }
-        CompiledStage::Premul => [px[0] * px[3], px[1] * px[3], px[2] * px[3], px[3]],
-        CompiledStage::Unpremul => {
-            let a = px[3];
-            if a > 1e-7 {
-                let inv = 1.0 / a;
-                [px[0] * inv, px[1] * inv, px[2] * inv, a]
-            } else {
-                [0.0, 0.0, 0.0, a]
-            }
-        }
-        CompiledStage::Swizzle { order } => [
-            px[order[0] as usize],
-            px[order[1] as usize],
-            px[order[2] as usize],
-            px[order[3] as usize],
-        ],
-        CompiledStage::DepthConvert { from, to } => eval_depth_convert(*from, *to, px),
-        CompiledStage::Dither { levels, seed } => eval_dither(x, y, *levels, *seed, px),
+        CompiledStage::Threshold {
+            threshold,
+            low,
+            high,
+        } => point::eval_threshold(*threshold, *low, *high, px),
+        CompiledStage::Lut1D { lut_idx } => point::eval_lut1d(&luts[*lut_idx], px),
+        CompiledStage::SrgbToLinear => color::eval_srgb_to_linear(px),
+        CompiledStage::LinearToSrgb => color::eval_linear_to_srgb(px),
+        CompiledStage::Premul => color::eval_premul(px),
+        CompiledStage::Unpremul => color::eval_unpremul(px),
+        CompiledStage::Swizzle { order } => color::eval_swizzle(*order, px),
+        CompiledStage::DepthConvert { from, to } => color::eval_depth_convert(*from, *to, px),
+        CompiledStage::Dither { levels, seed } => color::eval_dither(x, y, *levels, *seed, px),
     }
-}
-
-fn eval_single_op(op: &Op, x: u32, y: u32, px: [f32; 4]) -> [f32; 4] {
-    let stage = op_to_stage(op);
-    eval_stage(&stage, x, y, px)
-}
-
-#[inline]
-fn eval_depth_convert(from: SampleType, to: SampleType, px: [f32; 4]) -> [f32; 4] {
-    if from == to {
-        return px;
-    }
-    match to {
-        SampleType::U8 => {
-            let mut out = [0.0f32; 4];
-            for c in 0..4 {
-                out[c] = (px[c].clamp(0.0, 1.0) * 255.0).round() / 255.0;
-            }
-            out
-        }
-        SampleType::U16 => {
-            let mut out = [0.0f32; 4];
-            for c in 0..4 {
-                out[c] = (px[c].clamp(0.0, 1.0) * 65535.0).round() / 65535.0;
-            }
-            out
-        }
-        SampleType::F16 | SampleType::F32 => px,
-    }
-}
-
-#[inline]
-fn eval_dither(x: u32, y: u32, levels: u16, seed: u64, px: [f32; 4]) -> [f32; 4] {
-    let scale = f32::from(levels - 1);
-    let inv_scale = 1.0 / scale;
-    let mut h = seed
-        ^ (u64::from(x).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        ^ (u64::from(y).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 27;
-    let u = ((h & 0xFFFF) as f32) / 65535.0 - 0.5;
-    let mut out = [0.0f32; 4];
-    for c in 0..4 {
-        out[c] = (px[c].clamp(0.0, 1.0) * scale + u)
-            .round()
-            .clamp(0.0, scale)
-            * inv_scale;
-    }
-    out
-}
-
-/// Register built-in fusible ops into an [`OpRegistry`] for runtime schema introspection.
-pub fn register_builtin_ops(registry: &mut OpRegistry) -> ImgResult<()> {
-    let descriptors = [
-        OpDescriptor {
-            id: "exposure".to_owned(),
-            category: "color".to_owned(),
-            description: "Adjust exposure in photographic EV stops (2^ev)".to_owned(),
-            halo_radius: 0,
-            is_fusible: true,
-            supports_sparse_mask: true,
-            origin: CodecOrigin::Builtin,
-            parameters: vec![OpParameterSchema {
-                name: "ev".to_owned(),
-                description: "Exposure compensation in EV".to_owned(),
-                required: true,
-                kind: OpParameterKind::Float {
-                    min: -20.0,
-                    max: 20.0,
-                    default: 0.0,
-                },
-            }],
-        },
-        OpDescriptor {
-            id: "clamp".to_owned(),
-            category: "pointwise".to_owned(),
-            description: "Clamp pixel channels to [min, max]".to_owned(),
-            halo_radius: 0,
-            is_fusible: true,
-            supports_sparse_mask: true,
-            origin: CodecOrigin::Builtin,
-            parameters: vec![],
-        },
-        OpDescriptor {
-            id: "gamma".to_owned(),
-            category: "tone".to_owned(),
-            description: "Apply per-channel gamma power curve".to_owned(),
-            halo_radius: 0,
-            is_fusible: true,
-            supports_sparse_mask: true,
-            origin: CodecOrigin::Builtin,
-            parameters: vec![],
-        },
-        OpDescriptor {
-            id: "color_matrix_3x3".to_owned(),
-            category: "color".to_owned(),
-            description: "Apply 3x3 linear RGB color matrix".to_owned(),
-            halo_radius: 0,
-            is_fusible: true,
-            supports_sparse_mask: true,
-            origin: CodecOrigin::Builtin,
-            parameters: vec![],
-        },
-        OpDescriptor {
-            id: "gaussian_blur".to_owned(),
-            category: "stencil".to_owned(),
-            description: "Masked separable Gaussian blur (ReadThrough or DomainRestricted)"
-                .to_owned(),
-            halo_radius: 16,
-            is_fusible: false,
-            supports_sparse_mask: true,
-            origin: CodecOrigin::Builtin,
-            parameters: vec![OpParameterSchema {
-                name: "sigma".to_owned(),
-                description: "Gaussian standard deviation in pixels".to_owned(),
-                required: true,
-                kind: OpParameterKind::Float {
-                    min: 0.0,
-                    max: 128.0,
-                    default: 1.5,
-                },
-            }],
-        },
-    ];
-    for desc in descriptors {
-        registry.register(desc)?;
-    }
-    Ok(())
 }

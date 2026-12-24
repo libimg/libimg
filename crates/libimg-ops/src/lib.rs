@@ -1,0 +1,402 @@
+#![forbid(unsafe_code)]
+
+//! Modular, zero-unsafe image operators for `libimg`:
+//! - [`point`]: exposure, white balance, color matrices, levels, gamma, FMA, clamp, invert, threshold, 1D LUT
+//! - [`color`]: sRGB/linear EOTF, Rec.709 luma, premul/unpremul, swizzle, depth convert, dither
+//! - [`spatial`]: box blur, separable Gaussian, Sobel, 3x3 convolution, flip, rotate90, crop, bilinear resize
+//! - [`compose`]: mask lerp and premultiplied Porter-Duff compositing (`Over`, `In`, `Out`, `Screen`, `Multiply`)
+//! - [`registry`]: built-in operator registration for [`OpRegistry`](libimg_core::OpRegistry)
+
+pub mod color;
+pub mod compose;
+pub mod point;
+pub mod registry;
+pub mod spatial;
+
+pub use compose::PorterDuff;
+pub use point::Lut1D;
+pub use registry::register_builtin_ops;
+pub use spatial::{BorderMode, SpatialOp, gaussian_kernel_1d};
+
+use libimg_core::{ImgError, ImgResult, SampleType};
+use serde::{Deserialize, Serialize};
+
+/// High-level operator category metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpKind {
+    Point,
+    Color,
+    Spatial,
+    Compose,
+}
+
+/// Typed, zero-DSL image pixel operation (pointwise, color, or single-image mask blend).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    Add {
+        value: [f32; 4],
+    },
+    Mul {
+        value: [f32; 4],
+    },
+    Fma {
+        mul: [f32; 4],
+        add: [f32; 4],
+    },
+    Clamp {
+        min: [f32; 4],
+        max: [f32; 4],
+    },
+    Gamma {
+        gamma: [f32; 4],
+    },
+    Levels {
+        in_min: [f32; 4],
+        in_max: [f32; 4],
+        gamma: [f32; 4],
+        out_min: [f32; 4],
+        out_max: [f32; 4],
+    },
+    Exposure {
+        ev: f32,
+    },
+    WhiteBalance {
+        scales: [f32; 3],
+    },
+    ColorMatrix3x3 {
+        matrix: [[f32; 3]; 3],
+    },
+    ColorMatrix4x4 {
+        matrix: [[f32; 4]; 4],
+    },
+    Invert,
+    Threshold {
+        threshold: [f32; 4],
+        low: [f32; 4],
+        high: [f32; 4],
+    },
+    Lut1D {
+        table: Vec<f32>,
+    },
+    SrgbToLinear,
+    LinearToSrgb,
+    RgbToLuma,
+    Premul,
+    Unpremul,
+    Swizzle {
+        order: [u8; 4],
+    },
+    DepthConvert {
+        from: SampleType,
+        to: SampleType,
+    },
+    Dither {
+        levels: u16,
+        seed: u64,
+    },
+    MaskLerp {
+        target: [f32; 4],
+        amount: f32,
+    },
+}
+
+impl Op {
+    /// Convenience constructor for a uniform binary RGB threshold preserving alpha.
+    pub const fn threshold_scalar(threshold: f32) -> Self {
+        Self::Threshold {
+            threshold: [threshold, threshold, threshold, 0.0],
+            low: [0.0, 0.0, 0.0, 0.0],
+            high: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    /// Operator category metadata.
+    #[inline]
+    pub const fn kind(&self) -> OpKind {
+        match self {
+            Self::Add { .. }
+            | Self::Mul { .. }
+            | Self::Fma { .. }
+            | Self::Clamp { .. }
+            | Self::Gamma { .. }
+            | Self::Levels { .. }
+            | Self::Exposure { .. }
+            | Self::WhiteBalance { .. }
+            | Self::ColorMatrix3x3 { .. }
+            | Self::ColorMatrix4x4 { .. }
+            | Self::Invert
+            | Self::Threshold { .. }
+            | Self::Lut1D { .. } => OpKind::Point,
+            Self::SrgbToLinear
+            | Self::LinearToSrgb
+            | Self::RgbToLuma
+            | Self::Premul
+            | Self::Unpremul
+            | Self::Swizzle { .. }
+            | Self::DepthConvert { .. }
+            | Self::Dither { .. } => OpKind::Color,
+            Self::MaskLerp { .. } => OpKind::Compose,
+        }
+    }
+
+    /// Canonical registry identifier for this operator.
+    #[inline]
+    pub const fn id(&self) -> &'static str {
+        match self {
+            Self::Add { .. } => "add",
+            Self::Mul { .. } => "mul",
+            Self::Fma { .. } => "fma",
+            Self::Clamp { .. } => "clamp",
+            Self::Gamma { .. } => "gamma",
+            Self::Levels { .. } => "levels",
+            Self::Exposure { .. } => "exposure",
+            Self::WhiteBalance { .. } => "white_balance",
+            Self::ColorMatrix3x3 { .. } => "color_matrix_3x3",
+            Self::ColorMatrix4x4 { .. } => "color_matrix_4x4",
+            Self::Invert => "invert",
+            Self::Threshold { .. } => "threshold",
+            Self::Lut1D { .. } => "lut_1d",
+            Self::SrgbToLinear => "srgb_to_linear",
+            Self::LinearToSrgb => "linear_to_srgb",
+            Self::RgbToLuma => "rgb_to_luma",
+            Self::Premul => "premul",
+            Self::Unpremul => "unpremul",
+            Self::Swizzle { .. } => "swizzle",
+            Self::DepthConvert { .. } => "depth_convert",
+            Self::Dither { .. } => "dither",
+            Self::MaskLerp { .. } => "mask_lerp",
+        }
+    }
+
+    /// Spatial halo radius `(rx, ry)` required by this operator (`(0, 0)` for all pointwise ops).
+    #[inline]
+    pub const fn halo_radius(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// Validate op parameters at boundary construction/compilation time.
+    pub fn validate(&self) -> ImgResult<()> {
+        match self {
+            Self::Add { value } | Self::Mul { value } => point::check_finite_4(*value, "op_vec4"),
+            Self::Gamma { gamma } => point::validate_gamma(*gamma),
+            Self::Fma { mul, add } => {
+                point::check_finite_4(*mul, "fma_mul")?;
+                point::check_finite_4(*add, "fma_add")
+            }
+            Self::Clamp { min, max } => point::validate_clamp(*min, *max),
+            Self::Levels {
+                in_min,
+                in_max,
+                gamma,
+                out_min,
+                out_max,
+            } => point::validate_levels(*in_min, *in_max, *gamma, *out_min, *out_max),
+            Self::Exposure { ev } => point::validate_exposure(*ev),
+            Self::WhiteBalance { scales } => point::validate_white_balance(*scales),
+            Self::ColorMatrix3x3 { matrix } => point::validate_color_matrix_3x3(matrix),
+            Self::ColorMatrix4x4 { matrix } => point::validate_color_matrix_4x4(matrix),
+            Self::Threshold {
+                threshold,
+                low,
+                high,
+            } => point::validate_threshold(*threshold, *low, *high),
+            Self::Lut1D { table } => point::validate_lut1d(table),
+            Self::Invert
+            | Self::SrgbToLinear
+            | Self::LinearToSrgb
+            | Self::RgbToLuma
+            | Self::Premul
+            | Self::Unpremul
+            | Self::DepthConvert { .. } => Ok(()),
+            Self::Swizzle { order } => color::validate_swizzle(*order),
+            Self::Dither { levels, .. } => color::validate_dither(*levels),
+            Self::MaskLerp { target, amount } => compose::validate_mask_lerp(*target, *amount),
+        }
+    }
+
+    /// Evaluate a single RGBA `f32` pixel at `(x, y)` with zero heap allocations.
+    #[inline]
+    pub fn eval_pixel(&self, x: u32, y: u32, px: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Add { value } => point::eval_add(*value, px),
+            Self::Mul { value } => point::eval_mul(*value, px),
+            Self::Fma { mul, add } => point::eval_fma(*mul, *add, px),
+            Self::Clamp { min, max } => point::eval_clamp(*min, *max, px),
+            Self::Gamma { gamma } => point::eval_gamma(*gamma, px),
+            Self::Levels {
+                in_min,
+                in_max,
+                gamma,
+                out_min,
+                out_max,
+            } => point::eval_levels(*in_min, *in_max, *gamma, *out_min, *out_max, px),
+            Self::Exposure { ev } => point::eval_exposure(*ev, px),
+            Self::WhiteBalance { scales } => point::eval_white_balance(*scales, px),
+            Self::ColorMatrix3x3 { matrix } => point::eval_color_matrix_3x3(matrix, px),
+            Self::ColorMatrix4x4 { matrix } => point::eval_color_matrix_4x4(matrix, px),
+            Self::Invert => point::eval_invert(px),
+            Self::Threshold {
+                threshold,
+                low,
+                high,
+            } => point::eval_threshold(*threshold, *low, *high, px),
+            Self::Lut1D { table } => point::eval_lut1d(table, px),
+            Self::SrgbToLinear => color::eval_srgb_to_linear(px),
+            Self::LinearToSrgb => color::eval_linear_to_srgb(px),
+            Self::RgbToLuma => color::eval_rgb_to_luma(px),
+            Self::Premul => color::eval_premul(px),
+            Self::Unpremul => color::eval_unpremul(px),
+            Self::Swizzle { order } => color::eval_swizzle(*order, px),
+            Self::DepthConvert { from, to } => color::eval_depth_convert(*from, *to, px),
+            Self::Dither { levels, seed } => color::eval_dither(x, y, *levels, *seed, px),
+            Self::MaskLerp { target, amount } => compose::eval_mask_lerp(px, *target, *amount),
+        }
+    }
+
+    /// Evaluate this op in-place over a horizontal span starting at `(x_start, y)` with zero heap allocations.
+    #[inline]
+    pub fn eval_span_inplace(&self, y: u32, x_start: u32, rgba: &mut [[f32; 4]]) {
+        for (i, px) in rgba.iter_mut().enumerate() {
+            *px = self.eval_pixel(x_start + (i as u32), y, *px);
+        }
+    }
+
+    /// Execute this op in-place over a dense `width x height` RGBA `f32` image buffer.
+    pub fn apply_rgba_f32(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &mut [[f32; 4]],
+    ) -> ImgResult<()> {
+        self.validate()?;
+        let _ = check_rgba_slice(width, height, pixels.len(), "op")?;
+        let w = width as usize;
+        for y in 0..height {
+            let start = (y as usize) * w;
+            self.eval_span_inplace(y, 0, &mut pixels[start..start + w]);
+        }
+        Ok(())
+    }
+
+    /// Execute this op in-place over a strided tile (`tile_w x tile_h`) anchored at `(tile_x0, tile_y0)`
+    /// with zero heap allocations.
+    pub fn apply_tile(
+        &self,
+        tile_x0: u32,
+        tile_y0: u32,
+        tile_w: u32,
+        tile_h: u32,
+        row_stride_px: usize,
+        pixels: &mut [[f32; 4]],
+    ) -> ImgResult<()> {
+        self.validate()?;
+        if tile_w == 0 || tile_h == 0 {
+            return Err(ImgError::malformed(
+                "tile dimensions must be strictly positive",
+                None,
+            ));
+        }
+        let w = tile_w as usize;
+        let h = tile_h as usize;
+        if row_stride_px < w {
+            return Err(ImgError::malformed(
+                format!("tile row_stride_px {row_stride_px} < tile_w {w}"),
+                None,
+            ));
+        }
+        let needed = (h - 1) * row_stride_px + w;
+        if pixels.len() < needed {
+            return Err(ImgError::malformed_bounds(
+                "tile buffer shorter than required stride * height",
+                None,
+                needed as u64,
+                pixels.len() as u64,
+            ));
+        }
+        for ly in 0..h {
+            let off = ly * row_stride_px;
+            self.eval_span_inplace(tile_y0 + (ly as u32), tile_x0, &mut pixels[off..off + w]);
+        }
+        Ok(())
+    }
+}
+
+/// Checked `width * height` returning `ImgError` on zero or overflow.
+pub(crate) fn checked_pixel_count(width: u32, height: u32) -> ImgResult<usize> {
+    if width == 0 || height == 0 {
+        return Err(ImgError::malformed(
+            "image dimensions must be strictly positive",
+            None,
+        ));
+    }
+    let total = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "ops_pixel_count",
+                Some(u64::from(width)),
+                Some(u64::from(height)),
+            )
+        })?;
+    usize::try_from(total)
+        .map_err(|_| ImgError::overflow("ops_pixel_count_usize", Some(total), None))
+}
+
+pub(crate) fn check_rgba_slice(
+    width: u32,
+    height: u32,
+    len: usize,
+    label: &str,
+) -> ImgResult<usize> {
+    let expected = checked_pixel_count(width, height)?;
+    if len != expected {
+        return Err(ImgError::malformed_bounds(
+            format!("{label} RGBA f32 slice length does not match {width}x{height}"),
+            None,
+            expected as u64,
+            len as u64,
+        ));
+    }
+    Ok(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_metadata_and_standalone_apply_rgba_and_tile() {
+        let op = Op::Exposure { ev: 1.0 };
+        assert_eq!(op.kind(), OpKind::Point);
+        assert_eq!(op.id(), "exposure");
+        assert_eq!(op.halo_radius(), (0, 0));
+
+        let mut img = vec![[0.25, 0.5, 0.1, 1.0]; 4];
+        op.apply_rgba_f32(2, 2, &mut img).unwrap();
+        assert_eq!(img[0], [0.5, 1.0, 0.2, 1.0]);
+        assert!(op.apply_rgba_f32(0, 0, &mut []).is_err());
+
+        let mut strided = vec![[0.5, 0.5, 0.5, 1.0]; 8];
+        Op::Invert.apply_tile(0, 0, 2, 2, 4, &mut strided).unwrap();
+        assert_eq!(strided[0], [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(strided[2], [0.5, 0.5, 0.5, 1.0]);
+
+        let mut tile = [[0.2, 0.4, 0.6, 0.5]; 4];
+        Op::Invert.apply_tile(0, 0, 2, 2, 2, &mut tile).unwrap();
+        assert!((tile[0][0] - 0.8).abs() < 1e-6);
+        assert!((tile[0][1] - 0.6).abs() < 1e-6);
+        assert_eq!(tile[0][3], 0.5);
+
+        assert_eq!(Op::SrgbToLinear.kind(), OpKind::Color);
+        assert_eq!(
+            Op::MaskLerp {
+                target: [1.0; 4],
+                amount: 0.5
+            }
+            .kind(),
+            OpKind::Compose
+        );
+    }
+}

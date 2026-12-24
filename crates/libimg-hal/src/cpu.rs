@@ -1,8 +1,10 @@
 use libimg_core::{ImgError, ImgResult};
 use libimg_ir::mask::row_valid_mask;
 use libimg_ir::{
-    AlphaSlab, CompiledOpChain, ImageViewF32Mut, MASK_TILE_EDGE, Mask, SpanCtx, TileState,
+    AlphaSlab, CompiledOpChain, ImageViewF32, ImageViewF32Mut, MASK_TILE_EDGE, Mask, SpanCtx,
+    TileState,
 };
+use libimg_ops::{Op, PorterDuff, SpatialOp};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::TileExecutor;
@@ -689,6 +691,67 @@ impl CpuBackend {
             total.merge(st);
         }
         Ok(total)
+    }
+
+    /// Execute a single validated [`Op`] over `view` masked by `mask`, delegating per-pixel
+    /// semantics to `libimg-ops` without intermediate compilation overhead.
+    pub fn execute_op_f32<E: TileExecutor + ?Sized>(
+        &self,
+        view: &mut ImageViewF32Mut<'_>,
+        mask: &Mask,
+        op: &Op,
+        executor: &E,
+    ) -> ImgResult<ExecutionStats> {
+        op.validate()?;
+        self.execute_span_fn_f32(
+            view,
+            mask,
+            &|ctx, span| op.eval_span_inplace(ctx.y, ctx.x_start, span),
+            executor,
+        )
+    }
+
+    /// Execute a [`SpatialOp`] over `src` via `libimg-ops`.
+    pub fn execute_spatial_op_f32(
+        &self,
+        src: &ImageViewF32<'_>,
+        op: &SpatialOp,
+    ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
+        op.apply_rgba_f32(src.width, src.height, src.pixels)
+    }
+
+    /// Execute masked premultiplied [`PorterDuff`] compositing (`src` onto `dst`) across active
+    /// sparse mask tiles using the supplied [`TileExecutor`].
+    pub fn execute_porter_duff_f32<E: TileExecutor + ?Sized>(
+        &self,
+        dst: &mut ImageViewF32Mut<'_>,
+        src: &ImageViewF32<'_>,
+        mask: &Mask,
+        mode: PorterDuff,
+        executor: &E,
+    ) -> ImgResult<ExecutionStats> {
+        if (src.width, src.height) != (dst.width, dst.height) {
+            return Err(ImgError::malformed(
+                format!(
+                    "compose src dims ({}x{}) do not match dst dims ({}x{})",
+                    src.width, src.height, dst.width, dst.height
+                ),
+                None,
+            ));
+        }
+        let width = dst.width as usize;
+        self.execute_span_fn_f32(
+            dst,
+            mask,
+            &|ctx, span| {
+                let base = (ctx.y as usize) * width + (ctx.x_start as usize);
+                let src_span = &src.pixels[base..base + span.len()];
+                for (d, &s) in span.iter_mut().zip(src_span.iter()) {
+                    *d = mode.compose_pixel(s, *d);
+                }
+            },
+            executor,
+        )
     }
 }
 
