@@ -1,0 +1,517 @@
+use std::sync::Arc;
+
+use image::ImageEncoder;
+use libimg_codec::{
+    CodecFormat, ContainerKind, DecodedImage, RawPackFormat, RawUnpackParams,
+    check_container_prefix_preflight, check_container_preflight, check_source_preflight,
+    decode_auto, decode_jpeg, decode_png, decode_pnm, decode_qoi, encode_format, encode_pam,
+    encode_png, encode_pnm, encode_qoi, pack_raw_bayer, register_builtin_codecs, sniff_container,
+    unpack_raw_bayer,
+};
+use libimg_core::{
+    AlphaMode, BitDepth, BudgetKind, CfaPattern, ChannelLayout, Cicp, CodecRegistry, ColorInfo,
+    DecodeCapabilities, ImageSpec, ImgError, PixelFormat, ResourceBudget, SampleType,
+};
+use libimg_io::SliceSource;
+
+fn sample_image(
+    width: u32,
+    height: u32,
+    channels: u8,
+    bits_per_sample: u8,
+    color: ColorInfo,
+) -> DecodedImage {
+    let sample_bytes = if bits_per_sample > 8 { 2usize } else { 1usize };
+    let total = (width as usize) * (height as usize) * (channels as usize) * sample_bytes;
+    let mut data = vec![0u8; total];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            for c in 0..channels as usize {
+                let idx = (y * width as usize + x) * channels as usize + c;
+                if sample_bytes == 1 {
+                    // Mix repeated pixels (triggers QOI RUN/INDEX), small deltas (DIFF/LUMA), and jumps (RGB/RGBA).
+                    data[idx] = if x < 4 && y == 0 {
+                        42
+                    } else if c == 3 {
+                        ((x * 17 + y * 31) & 0xFF) as u8
+                    } else {
+                        ((x * 5 + y * 9 + c * 43) & 0xFF) as u8
+                    };
+                } else {
+                    let v = (((x * 97 + y * 193 + c * 1021) & 0xFFFF) as u16).to_ne_bytes();
+                    data[idx * 2] = v[0];
+                    data[idx * 2 + 1] = v[1];
+                }
+            }
+        }
+    }
+    let layout = match channels {
+        1 => ChannelLayout::Gray,
+        2 => ChannelLayout::GrayAlpha,
+        3 => ChannelLayout::Rgb,
+        4 => ChannelLayout::Rgba,
+        _ => unreachable!(),
+    };
+    let sample_type = if bits_per_sample > 8 {
+        SampleType::U16
+    } else {
+        SampleType::U8
+    };
+    let bit_depth = BitDepth::new(bits_per_sample).unwrap();
+    let fmt = PixelFormat::new(layout, sample_type, bit_depth, false).unwrap();
+    let mut spec = ImageSpec::new(width, height, fmt).unwrap();
+    spec.color = color;
+    DecodedImage::new(spec, DecodeCapabilities::default(), data).unwrap()
+}
+
+fn png_chunk(chunk_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out
+}
+
+fn build_synthetic_png(ihdr_w: u32, ihdr_h: u32, extra_chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&ihdr_w.to_be_bytes());
+    ihdr.extend_from_slice(&ihdr_h.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // RGBA
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+    out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    for (tag, payload) in extra_chunks {
+        out.extend_from_slice(&png_chunk(tag, payload));
+    }
+    out.extend_from_slice(&png_chunk(b"IEND", &[]));
+    out
+}
+
+#[test]
+fn pnm_and_pam_roundtrip_variants() {
+    for (channels, bits, kind_tag) in [
+        (1u8, 8u8, "P5_8"),
+        (1u8, 16u8, "P5_16"),
+        (3u8, 8u8, "P6_8"),
+        (3u8, 16u8, "P6_16"),
+        (2u8, 8u8, "PAM_GA"),
+        (4u8, 8u8, "PAM_RGBA"),
+        (4u8, 16u8, "PAM_RGBA16"),
+    ] {
+        let img = sample_image(19, 13, channels, bits, ColorInfo::default());
+        let encoded = match (channels, bits) {
+            (1 | 3, _) => encode_pnm(&img.spec, &img.data).expect(kind_tag),
+            (2 | 4, _) => encode_pam(&img.spec, &img.data).expect(kind_tag),
+            _ => unreachable!(),
+        };
+        assert_eq!(sniff_container(&encoded), ContainerKind::Pnm);
+        let decoded = decode_pnm(&encoded, &ResourceBudget::default()).expect(kind_tag);
+        assert_eq!(decoded.spec.width, 19);
+        assert_eq!(decoded.spec.height, 13);
+        assert_eq!(decoded.spec.format.layout, img.spec.format.layout);
+        assert_eq!(decoded.spec.format.sample_type, img.spec.format.sample_type);
+        assert_eq!(decoded.data, img.data, "mismatch for {kind_tag}");
+
+        let (fmt, auto) = decode_auto(&encoded, &ResourceBudget::default()).expect(kind_tag);
+        assert_eq!(fmt, CodecFormat::Pnm);
+        assert_eq!(auto.data, img.data);
+    }
+}
+
+#[test]
+fn pnm_comments_and_malformed_maxval() {
+    let raw = b"P6\n# header comment\n2 # width\n2\n# maxval\n255\n\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c";
+    let decoded = decode_pnm(raw, &ResourceBudget::default()).unwrap();
+    assert_eq!(decoded.spec.width, 2);
+    assert_eq!(decoded.spec.height, 2);
+    assert_eq!(decoded.data.len(), 12);
+
+    let bad_maxval = b"P6\n2 2\n0\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    let err = decode_pnm(bad_maxval, &ResourceBudget::default()).unwrap_err();
+    assert!(matches!(err, ImgError::MalformedContainer { .. }));
+}
+
+#[test]
+fn qoi_roundtrip_all_opcodes_and_cross_check() {
+    for (channels, color) in [
+        (3u8, ColorInfo::srgb()),
+        (4u8, ColorInfo::srgb()),
+        (4u8, ColorInfo::from_cicp(Cicp::SRGB, AlphaMode::Straight)),
+    ] {
+        let img = sample_image(37, 23, channels, 8, color);
+        let encoded = encode_qoi(&img.spec, &img.data).unwrap();
+        assert_eq!(sniff_container(&encoded), ContainerKind::Qoi);
+        let decoded = decode_qoi(&encoded, &ResourceBudget::default()).unwrap();
+        assert_eq!(decoded.spec.width, img.spec.width);
+        assert_eq!(decoded.spec.height, img.spec.height);
+        assert_eq!(decoded.spec.format.layout, img.spec.format.layout);
+        assert_eq!(decoded.data, img.data);
+
+        // Cross-verify against external `image` crate QOI decoder.
+        let ext = image::load_from_memory_with_format(&encoded, image::ImageFormat::Qoi).unwrap();
+        if channels == 3 {
+            assert_eq!(ext.into_rgb8().into_raw(), img.data);
+        } else {
+            assert_eq!(ext.into_rgba8().into_raw(), img.data);
+        }
+    }
+
+    // Truncated QOI missing 8-byte end marker is rejected in preflight (B10).
+    let img4 = sample_image(4, 4, 4, 8, ColorInfo::default());
+    let mut bad = encode_qoi(&img4.spec, &img4.data).unwrap();
+    bad.pop();
+    let err = decode_qoi(&bad, &ResourceBudget::default()).unwrap_err();
+    assert!(matches!(err, ImgError::MalformedContainer { .. }));
+}
+
+#[test]
+fn png_roundtrip_bit_depths_and_colorimetry() {
+    for (channels, bits) in [(1, 8), (1, 16), (2, 8), (3, 8), (3, 16), (4, 8), (4, 16)] {
+        let color = ColorInfo {
+            cicp: Some(Cicp::REC2020_PQ),
+            icc_profile: Some(Arc::from(&b"FAKE_ICC_BLOB_1234"[..])),
+            alpha: if channels % 2 == 0 {
+                AlphaMode::Straight
+            } else {
+                AlphaMode::Opaque
+            },
+            ..ColorInfo::from_cicp(Cicp::REC2020_PQ, AlphaMode::Straight)
+        };
+        let img = sample_image(25, 17, channels, bits, color);
+        let encoded = encode_png(&img.spec, &img.data).unwrap();
+        assert_eq!(sniff_container(&encoded), ContainerKind::Png);
+        let decoded = decode_png(&encoded, &ResourceBudget::default()).unwrap();
+        assert_eq!(decoded.spec.width, 25);
+        assert_eq!(decoded.spec.height, 17);
+        assert_eq!(decoded.spec.format.layout, img.spec.format.layout);
+        assert_eq!(decoded.spec.format.sample_type, img.spec.format.sample_type);
+        assert_eq!(decoded.data, img.data);
+        assert_eq!(decoded.spec.color.cicp, Some(Cicp::REC2020_PQ));
+        assert_eq!(
+            decoded.spec.color.icc_profile.as_deref(),
+            Some(&b"FAKE_ICC_BLOB_1234"[..])
+        );
+    }
+
+    // Cross-check 8-bit RGBA decode against `image` crate PNG encoder.
+    let img = sample_image(21, 15, 4, 8, ColorInfo::default());
+    let mut ext_png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut ext_png)
+        .write_image(&img.data, 21, 15, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let (fmt, decoded) = decode_auto(&ext_png, &ResourceBudget::default()).unwrap();
+    assert_eq!(fmt, CodecFormat::Png);
+    assert_eq!(decoded.data, img.data);
+}
+
+#[test]
+fn jpeg_baseline_decode_and_icc_profile() {
+    let img = sample_image(32, 24, 3, 8, ColorInfo::default());
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 95)
+        .write_image(&img.data, 32, 24, image::ExtendedColorType::Rgb8)
+        .unwrap();
+
+    assert_eq!(sniff_container(&jpg), ContainerKind::Jpeg);
+    let report = check_container_preflight(&jpg, &ResourceBudget::default()).unwrap();
+    assert_eq!(report.container, ContainerKind::Jpeg);
+    assert_eq!(report.width, Some(32));
+    assert_eq!(report.height, Some(24));
+    assert_eq!(report.progressive_scans, 1);
+
+    let decoded = decode_jpeg(&jpg, &ResourceBudget::default()).unwrap();
+    assert_eq!(decoded.spec.width, 32);
+    assert_eq!(decoded.spec.height, 24);
+    assert_eq!(decoded.spec.format.layout, ChannelLayout::Rgb);
+    assert_eq!(decoded.spec.format.sample_type, SampleType::U8);
+    assert_eq!(decoded.data.len(), 32 * 24 * 3);
+
+    // Inject an APP2 ICC_PROFILE segment after SOI (bytes 0..2).
+    let mut icc_seg_payload = Vec::from(&b"ICC_PROFILE\0\x01\x01"[..]);
+    icc_seg_payload.extend_from_slice(b"TEST_JPEG_ICC_PROFILE");
+    let mut jpg_with_icc = Vec::with_capacity(jpg.len() + icc_seg_payload.len() + 4);
+    jpg_with_icc.extend_from_slice(&jpg[..2]);
+    jpg_with_icc.extend_from_slice(&[0xFF, 0xE2]);
+    jpg_with_icc.extend_from_slice(&((icc_seg_payload.len() + 2) as u16).to_be_bytes());
+    jpg_with_icc.extend_from_slice(&icc_seg_payload);
+    jpg_with_icc.extend_from_slice(&jpg[2..]);
+
+    let (fmt, decoded_icc) = decode_auto(&jpg_with_icc, &ResourceBudget::default()).unwrap();
+    assert_eq!(fmt, CodecFormat::Jpeg);
+    assert_eq!(
+        decoded_icc.spec.color.icc_profile.as_deref(),
+        Some(&b"TEST_JPEG_ICC_PROFILE"[..])
+    );
+}
+
+#[test]
+fn raw_bayer_pack_unpack_roundtrips() {
+    let width = 16u32;
+    let height = 8u32;
+    let pixels: Vec<u16> = (0..(width * height) as u16)
+        .map(|i| i.wrapping_mul(137))
+        .collect();
+
+    for pack in [
+        RawPackFormat::Packed12Be,
+        RawPackFormat::Packed12Le,
+        RawPackFormat::Packed14Be,
+        RawPackFormat::Packed14Le,
+        RawPackFormat::Unpacked16Le { bit_depth: 12 },
+        RawPackFormat::Unpacked16Be { bit_depth: 16 },
+    ] {
+        let bits = pack.bit_depth().unwrap().bits();
+        let mask = if bits == 16 {
+            0xFFFFu16
+        } else {
+            (1u16 << bits) - 1
+        };
+        let masked: Vec<u16> = pixels.iter().map(|&v| v & mask).collect();
+        let fmt = PixelFormat::new(
+            ChannelLayout::Cfa {
+                pattern: CfaPattern::Rggb,
+            },
+            SampleType::U16,
+            pack.bit_depth().unwrap(),
+            false,
+        )
+        .unwrap();
+        let spec = ImageSpec::new(width, height, fmt).unwrap();
+        let mut raw_bytes = Vec::with_capacity(masked.len() * 2);
+        for &v in &masked {
+            raw_bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+        let params = RawUnpackParams {
+            width,
+            height,
+            pack,
+            pattern: CfaPattern::Rggb,
+            row_stride_bytes: None,
+        };
+        let packed = pack_raw_bayer(&spec, &raw_bytes, pack).unwrap();
+        let decoded = unpack_raw_bayer(&packed, params, &ResourceBudget::default()).unwrap();
+        assert_eq!(
+            decoded.spec.format.layout,
+            ChannelLayout::Cfa {
+                pattern: CfaPattern::Rggb
+            }
+        );
+        assert_eq!(decoded.spec.format.sample_type, SampleType::U16);
+        let unpacked = decoded.samples_u16().unwrap();
+        assert_eq!(unpacked, masked, "RAW roundtrip failed for {pack:?}");
+    }
+}
+
+#[test]
+fn adversarial_preflight_bombs_b1_through_b10() {
+    // B1: High-ratio DEFLATE PNG bomb (1024x1024 RGBA = 4 MiB uncompressed vs 4-byte IDAT -> 1,000,000x ratio).
+    let b1_budget = ResourceBudget {
+        max_decompressed_ratio: 200,
+        ..ResourceBudget::default()
+    };
+    let b1_png = build_synthetic_png(1024, 1024, &[(b"IDAT", &[0x78, 0x9C, 0x03, 0x00])]);
+    let err = check_container_preflight(&b1_png, &b1_budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::DecompressedRatio,
+            ..
+        }
+    ));
+
+    // B2: Dimension bomb (65536 x 65536 QOI).
+    let mut b2_qoi = Vec::from(*b"qoif");
+    b2_qoi.extend_from_slice(&65_536u32.to_be_bytes());
+    b2_qoi.extend_from_slice(&65_536u32.to_be_bytes());
+    b2_qoi.push(4);
+    b2_qoi.push(0);
+    b2_qoi.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    let b2_budget = ResourceBudget {
+        max_width: 16_384,
+        ..ResourceBudget::default()
+    };
+    let err = check_container_preflight(&b2_qoi, &b2_budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::Width,
+            ..
+        }
+    ));
+
+    // B3: Progressive JPEG scan bomb (> max_scans).
+    let b3_budget = ResourceBudget {
+        max_scans: 2,
+        ..ResourceBudget::default()
+    };
+    let mut b3_jpg = vec![0xFF, 0xD8];
+    b3_jpg.extend_from_slice(&[0xFF, 0xC2, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    for _ in 0..3 {
+        b3_jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
+    }
+    b3_jpg.extend_from_slice(&[0xFF, 0xD9]);
+    let err = check_container_preflight(&b3_jpg, &b3_budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::Scans,
+            ..
+        }
+    ));
+
+    // B4: Multi-frame APNG bomb (acTL num_frames > max_frames).
+    let b4_budget = ResourceBudget {
+        max_frames: 8,
+        ..ResourceBudget::default()
+    };
+    let mut actl = Vec::new();
+    actl.extend_from_slice(&100u32.to_be_bytes());
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    let b4_png = build_synthetic_png(8, 8, &[(b"acTL", &actl), (b"IDAT", &[1, 2, 3, 4])]);
+    let err = check_container_preflight(&b4_png, &b4_budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::Frames,
+            ..
+        }
+    ));
+
+    // B5: PNG metadata bomb (> max_metadata_bytes).
+    let b5_budget = ResourceBudget {
+        max_metadata_bytes: 64,
+        ..ResourceBudget::default()
+    };
+    let big_meta = vec![b'A'; 128];
+    let b5_png = build_synthetic_png(8, 8, &[(b"tEXt", &big_meta), (b"IDAT", &[1, 2, 3, 4])]);
+    let err = check_container_preflight(&b5_png, &b5_budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        }
+    ));
+
+    // B6: Cyclic TIFF IFD pointer.
+    let b6_tiff = vec![
+        b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // IFD0 @ offset 8
+        0x01, 0x00, // 1 entry
+        0x00, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // width=8
+        0x08, 0x00, 0x00, 0x00, // next_ifd = 8 (SELF-CYCLE!)
+    ];
+    let err = check_container_preflight(&b6_tiff, &ResourceBudget::default()).unwrap_err();
+    assert!(matches!(err, ImgError::CycleDetected { .. }));
+
+    // B7: Deeply nested ISOBMFF boxes (> max_recursion_depth).
+    let b7_budget = ResourceBudget {
+        max_recursion_depth: 3,
+        ..ResourceBudget::default()
+    };
+    let mut inner = Vec::new();
+    for _ in 0..5 {
+        let mut wrapped = Vec::new();
+        wrapped.extend_from_slice(&((8 + inner.len()) as u32).to_be_bytes());
+        wrapped.extend_from_slice(b"moov");
+        wrapped.extend_from_slice(&inner);
+        inner = wrapped;
+    }
+    let mut b7_iso = Vec::new();
+    b7_iso.extend_from_slice(&16u32.to_be_bytes());
+    b7_iso.extend_from_slice(b"ftyp");
+    b7_iso.extend_from_slice(b"avif");
+    b7_iso.extend_from_slice(&0u32.to_be_bytes());
+    b7_iso.extend_from_slice(&inner);
+    let err = check_container_preflight(&b7_iso, &b7_budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::RecursionDepth,
+            ..
+        }
+    ));
+
+    // B8: ISOBMFF grid tile-count bomb.
+    let b8_budget = ResourceBudget {
+        max_tile_count: 16,
+        ..ResourceBudget::default()
+    };
+    let mut b8_iso = Vec::new();
+    b8_iso.extend_from_slice(&16u32.to_be_bytes());
+    b8_iso.extend_from_slice(b"ftyp");
+    b8_iso.extend_from_slice(b"avif");
+    b8_iso.extend_from_slice(&0u32.to_be_bytes());
+    // grid box: 8 header + 8 payload (ver, flags=0, rows-1=99, cols-1=99, w=64, h=64 => 10_000 tiles)
+    b8_iso.extend_from_slice(&16u32.to_be_bytes());
+    b8_iso.extend_from_slice(b"grid");
+    b8_iso.extend_from_slice(&[0, 0, 99, 99, 0, 64, 0, 64]);
+    let err = check_container_preflight(&b8_iso, &b8_budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::TileCount,
+            ..
+        }
+    ));
+
+    // B9: Oversized PNG chunk length > max_chunk_bytes.
+    let b9_budget = ResourceBudget {
+        max_chunk_bytes: 32,
+        ..ResourceBudget::default()
+    };
+    let b9_png = build_synthetic_png(8, 8, &[(b"IDAT", &[0u8; 64])]);
+    let err = check_container_preflight(&b9_png, &b9_budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::ChunkBytes,
+            ..
+        }
+    ));
+
+    // B10: Truncated PNG missing IEND.
+    let mut b10_png = build_synthetic_png(8, 8, &[(b"IDAT", &[1, 2, 3, 4])]);
+    b10_png.truncate(b10_png.len() - 12);
+    let err = check_container_preflight(&b10_png, &ResourceBudget::default()).unwrap_err();
+    assert!(matches!(err, ImgError::MalformedContainer { .. }));
+
+    // Prefix preflight (`is_complete = false`): valid partial PNG prefix passes while bomb fails.
+    let prefix = &b10_png[..b10_png.len() - 2];
+    let ok_prefix =
+        check_container_prefix_preflight(prefix, false, &ResourceBudget::default()).unwrap();
+    assert_eq!(ok_prefix.width, Some(8));
+    assert_eq!(ok_prefix.height, Some(8));
+    let tiny_budget = ResourceBudget {
+        max_width: 4,
+        ..ResourceBudget::default()
+    };
+    let err_prefix = check_container_prefix_preflight(prefix, false, &tiny_budget).unwrap_err();
+    assert!(matches!(
+        err_prefix,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::Width,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn source_preflight_reads_bounded_window_and_registry_registers_all() {
+    let img = sample_image(16, 16, 3, 8, ColorInfo::default());
+    let encoded = encode_format(&img, CodecFormat::Png).unwrap();
+    let src = SliceSource::new(&encoded);
+    let report = check_source_preflight(&src, &ResourceBudget::default()).unwrap();
+    assert_eq!(report.container, ContainerKind::Png);
+    assert_eq!(report.width, Some(16));
+    assert_eq!(report.height, Some(16));
+
+    let mut reg = CodecRegistry::new();
+    register_builtin_codecs(&mut reg).unwrap();
+    for id in ["pnm", "qoi", "png", "jpeg", "raw"] {
+        assert!(reg.get(id).is_some(), "missing builtin codec {id}");
+    }
+}

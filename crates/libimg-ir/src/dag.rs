@@ -408,7 +408,30 @@ impl CompiledDag {
         let (mask_cols, mask_rows) = m0.grid_dims();
         let (codec_cols, codec_rows, codec_tw, codec_th) =
             resolve_codec_grid(w, h, mask_cols, mask_rows, capabilities)?;
-        let total_source_tiles = (codec_cols as usize) * (codec_rows as usize);
+        let total_source_tiles_u64 = u64::from(codec_cols)
+            .checked_mul(u64::from(codec_rows))
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "dag_total_source_tiles",
+                    Some(u64::from(codec_cols)),
+                    Some(u64::from(codec_rows)),
+                )
+            })?;
+        budget.check_tile_count(total_source_tiles_u64)?;
+        if total_source_tiles_u64 > budget.max_live_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                total_source_tiles_u64,
+            ));
+        }
+        let total_source_tiles = usize::try_from(total_source_tiles_u64).map_err(|_| {
+            ImgError::overflow(
+                "dag_total_source_tiles_usize",
+                Some(total_source_tiles_u64),
+                None,
+            )
+        })?;
 
         if let Some(tmap) = tile_bytes
             && tmap.grid != (codec_cols, codec_rows)
@@ -424,8 +447,15 @@ impl CompiledDag {
         }
 
         // Intersect M_0 with DecodeCapabilities to derive exact required source tiles.
-        let required_source_tiles =
-            collect_required_tiles(m0, capabilities, codec_cols, codec_rows, codec_tw, codec_th);
+        let required_source_tiles = collect_required_tiles(
+            m0,
+            capabilities,
+            codec_cols,
+            codec_rows,
+            codec_tw,
+            codec_th,
+            budget,
+        )?;
         let skipped_source_tiles = total_source_tiles.saturating_sub(required_source_tiles.len());
 
         let mut required_byte_ranges = Vec::new();
@@ -529,8 +559,27 @@ fn project_active_codec_tiles(
     codec_rows: u32,
     codec_tw: u32,
     codec_th: u32,
-) -> Vec<bool> {
-    let mut visited = vec![false; (codec_cols as usize) * (codec_rows as usize)];
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<bool>> {
+    let total_tiles_u64 = u64::from(codec_cols)
+        .checked_mul(u64::from(codec_rows))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "dag_visited_tiles",
+                Some(u64::from(codec_cols)),
+                Some(u64::from(codec_rows)),
+            )
+        })?;
+    if total_tiles_u64 > budget.max_live_bytes {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            total_tiles_u64,
+        ));
+    }
+    let total_tiles = usize::try_from(total_tiles_u64)
+        .map_err(|_| ImgError::overflow("dag_visited_tiles_usize", Some(total_tiles_u64), None))?;
+    let mut visited = vec![false; total_tiles];
     let (mask_cols, _) = m0.grid_dims();
     let _ = mask_cols;
     for (tx, ty, tag) in m0.active_tiles() {
@@ -563,7 +612,7 @@ fn project_active_codec_tiles(
             }
         }
     }
-    visited
+    Ok(visited)
 }
 
 fn collect_required_tiles(
@@ -573,15 +622,17 @@ fn collect_required_tiles(
     codec_rows: u32,
     codec_tw: u32,
     codec_th: u32,
-) -> Vec<(u32, u32)> {
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<(u32, u32)>> {
     if m0.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match caps.seek_tier {
         SeekTier::TierATile2D | SeekTier::TierAMinusGroup2D => {
             if caps.tile_grid.is_some() || caps.tile_shape.is_some() {
-                let visited =
-                    project_active_codec_tiles(m0, codec_cols, codec_rows, codec_tw, codec_th);
+                let visited = project_active_codec_tiles(
+                    m0, codec_cols, codec_rows, codec_tw, codec_th, budget,
+                )?;
                 let mut out = Vec::new();
                 for cty in 0..codec_rows {
                     for ctx in 0..codec_cols {
@@ -590,15 +641,15 @@ fn collect_required_tiles(
                         }
                     }
                 }
-                out
+                Ok(out)
             } else {
                 // Single-tile bitstream: all tiles in image must be decoded if any pixel is active.
-                all_tiles(codec_cols, codec_rows)
+                Ok(all_tiles(codec_cols, codec_rows))
             }
         }
         SeekTier::TierBStrip1D | SeekTier::TierBMinusRestartScan => {
             let visited =
-                project_active_codec_tiles(m0, codec_cols, codec_rows, codec_tw, codec_th);
+                project_active_codec_tiles(m0, codec_cols, codec_rows, codec_tw, codec_th, budget)?;
             let mut out = Vec::new();
             for cty in 0..codec_rows {
                 let row_active = (0..codec_cols)
@@ -609,7 +660,7 @@ fn collect_required_tiles(
                     }
                 }
             }
-            out
+            Ok(out)
         }
         SeekTier::TierCSequential => {
             if caps.early_abort_scanline {
@@ -620,12 +671,12 @@ fn collect_required_tiles(
                         out.push((ctx, cty));
                     }
                 }
-                out
+                Ok(out)
             } else {
-                all_tiles(codec_cols, codec_rows)
+                Ok(all_tiles(codec_cols, codec_rows))
             }
         }
-        SeekTier::TierCMinusMultiPass => all_tiles(codec_cols, codec_rows),
+        SeekTier::TierCMinusMultiPass => Ok(all_tiles(codec_cols, codec_rows)),
     }
 }
 

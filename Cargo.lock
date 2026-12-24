@@ -841,6 +841,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "libimg"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libimg-codec",
+ "libimg-core",
+ "libimg-hal",
+ "libimg-io",
+ "libimg-ir",
+ "libimg-store",
+ "tempfile",
+]
+
+[[package]]
 name = "libimg-bench"
 version = "0.1.0"
 dependencies = [
@@ -880,6 +894,22 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "libimg-codec"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "image",
+ "libimg-core",
+ "libimg-io",
+ "png",
+ "serde",
+ "thiserror",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
