@@ -22,6 +22,7 @@ pub mod preflight;
 pub mod qoi;
 #[cfg(feature = "raw")]
 pub mod raw_unpack;
+pub mod stream;
 #[cfg(feature = "tiff")]
 pub mod tiff_codec;
 #[cfg(feature = "webp")]

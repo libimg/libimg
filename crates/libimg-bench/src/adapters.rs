@@ -15,12 +15,12 @@ use image::imageops::FilterType;
 use image::{DynamicImage, ImageReader};
 use libimg_bench_schema::{
     AssetSpec, BinarySpec, DagNodeSpec, InputSpec, MaskSpec, ResourceBudget, ServingTimingMetrics,
-    SparseMaskMetrics, TestSpec, WasmFeaturesProfile,
+    SparseMaskMetrics, TestSpec, TransportProfile, WasmFeaturesProfile,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::hint::black_box;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -250,7 +250,13 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
     let src_pixels = u64::from(asset.width)
         .saturating_mul(u64::from(asset.height))
         .saturating_mul(u64::from(asset.frames));
-    let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+    let src_bytes = if input_bytes.is_empty() && asset_path.is_file() {
+        fs::metadata(asset_path)
+            .map(|m| m.len())
+            .unwrap_or(asset.byte_len)
+    } else {
+        u64::try_from(input_bytes.len()).unwrap_or(u64::MAX)
+    };
 
     // Sparse mask inputs (`LIMBMASK` v1): supported by LibimgSafe, DenseNoopTile, and ReferenceOracle.
     if let Some(mask_spec) = &input.mask
@@ -283,6 +289,7 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
 
     match adapter {
         AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile => execute_libimg_safe(
+            asset_path,
             input_bytes,
             input,
             test,
@@ -308,7 +315,9 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
             produce_oracle_output,
         ),
         AdapterKind::ImageRs => execute_image_rs(
+            asset_path,
             input_bytes,
+            input,
             asset,
             test,
             &test.budget,
@@ -322,7 +331,9 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
             produce_oracle_output,
         ),
         AdapterKind::ReferenceOracle => execute_reference_codec(
+            asset_path,
             input_bytes,
+            input,
             asset,
             test,
             &test.budget,
@@ -1280,7 +1291,9 @@ fn apply_pipeline_ops(mut img: DynamicImage, ops: &[DagNodeSpec]) -> DynamicImag
 }
 
 fn execute_image_rs(
+    asset_path: &Path,
     input_bytes: &[u8],
+    input: &InputSpec,
     asset: &AssetSpec,
     test: &TestSpec,
     budget: &ResourceBudget,
@@ -1293,11 +1306,34 @@ fn execute_image_rs(
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(budget.max_live_bytes);
 
-    let mut reader = image::ImageReader::new(Cursor::new(input_bytes))
-        .with_guessed_format()
-        .context("guessing image format for image-rs")?;
-    reader.limits(limits);
-    let decoded = reader.decode().context("image-rs decode failed")?;
+    let (decoded, effective_src_bytes) =
+        if input.transport.profile == TransportProfile::TStream && input_bytes.is_empty() {
+            let meta_len = fs::metadata(asset_path)
+                .with_context(|| format!("stating asset {}", asset_path.display()))?
+                .len();
+            let file = fs::File::open(asset_path).with_context(|| {
+                format!("opening asset {} for image-rs stream", asset_path.display())
+            })?;
+            let chunk =
+                usize::try_from(input.transport.chunk_bytes.unwrap_or(65_536)).unwrap_or(65_536);
+            let mut reader = image::ImageReader::new(BufReader::with_capacity(chunk, file))
+                .with_guessed_format()
+                .context("guessing image format for image-rs stream")?;
+            reader.limits(limits);
+            (
+                reader.decode().context("image-rs stream decode failed")?,
+                meta_len,
+            )
+        } else {
+            let mut reader = image::ImageReader::new(Cursor::new(input_bytes))
+                .with_guessed_format()
+                .context("guessing image format for image-rs")?;
+            reader.limits(limits);
+            (
+                reader.decode().context("image-rs decode failed")?,
+                u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+            )
+        };
     let src_pixels = u64::from(decoded.width()).saturating_mul(u64::from(decoded.height()));
     let has_post_ops = test
         .operation
@@ -1337,7 +1373,7 @@ fn execute_image_rs(
             header_ingest_bytes: None,
             src_pixels,
             dst_pixels,
-            src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+            src_bytes: effective_src_bytes,
             dst_bytes,
             temp_disk_bytes: 0,
             fusion_speedup: None,
@@ -1381,7 +1417,7 @@ fn execute_image_rs(
         header_ingest_bytes: None,
         src_pixels,
         dst_pixels,
-        src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+        src_bytes: effective_src_bytes,
         dst_bytes,
         temp_disk_bytes: 0,
         fusion_speedup: None,
@@ -1389,7 +1425,163 @@ fn execute_image_rs(
     })
 }
 
+struct NonSeekableChunkReader<R> {
+    inner: R,
+    chunk_bytes: usize,
+}
+
+impl<R: Read> Read for NonSeekableChunkReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let cap = buf.len().min(self.chunk_bytes.max(1));
+        self.inner.read(&mut buf[..cap])
+    }
+}
+
+enum StreamBenchSink {
+    Counting {
+        dst_bytes: u64,
+    },
+    Oracle {
+        spec: Option<libimg::ImageSpec>,
+        raw_bytes: Vec<u8>,
+    },
+}
+
+impl libimg::StreamSink for StreamBenchSink {
+    fn begin(
+        &mut self,
+        output_spec: &libimg::ImageSpec,
+        _budget: &libimg::ResourceBudget,
+    ) -> libimg::ImgResult<()> {
+        if let Self::Oracle { spec, raw_bytes } = self {
+            *spec = Some(output_spec.clone());
+            let total = output_spec
+                .row_bytes()?
+                .saturating_mul(output_spec.height as usize);
+            raw_bytes.clear();
+            raw_bytes.reserve(total);
+        }
+        Ok(())
+    }
+
+    fn write_row(&mut self, _y: u32, row: &[u8]) -> libimg::ImgResult<()> {
+        match self {
+            Self::Counting { dst_bytes } => {
+                black_box(row.first());
+                black_box(row.last());
+                *dst_bytes = dst_bytes.saturating_add(row.len() as u64);
+            }
+            Self::Oracle { raw_bytes, .. } => {
+                raw_bytes.extend_from_slice(row);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> libimg::ImgResult<()> {
+        Ok(())
+    }
+}
+
+fn execute_libimg_stream(
+    asset_path: &Path,
+    input_bytes: &[u8],
+    input: &InputSpec,
+    test: &TestSpec,
+    lib_budget: &libimg::ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let mut pipeline = libimg::StreamPipeline::new(lib_budget.clone())?;
+    if test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| n.op == "opchain" || n.op == "stream_opchain")
+    {
+        pipeline = pipeline.with_opchain(build_bench_opchain());
+    }
+    let chunk = usize::try_from(input.transport.chunk_bytes.unwrap_or(65_536)).unwrap_or(65_536);
+    let mut sink = if produce_oracle_output {
+        StreamBenchSink::Oracle {
+            spec: None,
+            raw_bytes: Vec::new(),
+        }
+    } else {
+        StreamBenchSink::Counting { dst_bytes: 0 }
+    };
+    let report = if input_bytes.is_empty() {
+        let file = fs::File::open(asset_path)
+            .with_context(|| format!("opening streaming asset {}", asset_path.display()))?;
+        let reader = NonSeekableChunkReader {
+            inner: BufReader::with_capacity(chunk, file),
+            chunk_bytes: chunk,
+        };
+        if input.assets[0].format_family == "tiff" {
+            let seek_file = fs::File::open(asset_path)
+                .with_context(|| format!("opening seekable tiff {}", asset_path.display()))?;
+            pipeline.execute_seekable(BufReader::with_capacity(chunk, seek_file), &mut sink)?
+        } else {
+            pipeline.execute_reader(reader, &mut sink)?
+        }
+    } else if input.assets[0].format_family == "tiff" {
+        pipeline.execute_seekable(Cursor::new(input_bytes), &mut sink)?
+    } else {
+        let reader = NonSeekableChunkReader {
+            inner: Cursor::new(input_bytes),
+            chunk_bytes: chunk,
+        };
+        pipeline.execute_reader(reader, &mut sink)?
+    };
+
+    let src_pixels =
+        u64::from(report.input_spec.width).saturating_mul(u64::from(report.input_spec.height));
+    let dst_pixels =
+        u64::from(report.output_spec.width).saturating_mul(u64::from(report.output_spec.height));
+    let (dst_bytes, output_image) = match sink {
+        StreamBenchSink::Counting { dst_bytes } => (dst_bytes, None),
+        StreamBenchSink::Oracle { spec, raw_bytes } => {
+            let out_spec = spec.unwrap_or_else(|| report.output_spec.clone());
+            let decoded = libimg::DecodedImage::new(
+                out_spec,
+                libimg::DecodeCapabilities::default(),
+                raw_bytes,
+            )?;
+            let outcome = finalize_decoded_libimg_outcome(
+                decoded,
+                src_pixels,
+                report.bytes_read,
+                input.assets[0].format_family == "exr",
+                true,
+                None,
+                None,
+            )?;
+            return Ok(WorkloadOutcome {
+                temp_disk_bytes: report.temp_disk_bytes,
+                ..outcome
+            });
+        }
+    };
+
+    Ok(WorkloadOutcome {
+        output_image,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        header_ingest_bytes: Some(report.bytes_read.min(4096)),
+        src_pixels,
+        dst_pixels,
+        src_bytes: report.bytes_read,
+        dst_bytes,
+        temp_disk_bytes: report.temp_disk_bytes,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
 fn execute_libimg_safe(
+    asset_path: &Path,
     input_bytes: &[u8],
     input: &InputSpec,
     test: &TestSpec,
@@ -1400,6 +1592,25 @@ fn execute_libimg_safe(
     let asset = &input.assets[0];
     let lib_budget = to_libimg_budget(budget);
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+
+    let has_unsupported_stream_ops = test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op.as_str(), "range_coalesce" | "crop" | "resize" | "blur"));
+    if input.transport.profile == TransportProfile::TStream
+        && !has_unsupported_stream_ops
+        && matches!(asset.format_family.as_str(), "png" | "pnm" | "qoi" | "tiff")
+    {
+        return execute_libimg_stream(
+            asset_path,
+            input_bytes,
+            input,
+            test,
+            &lib_budget,
+            produce_oracle_output,
+        );
+    }
 
     if test
         .operation
@@ -1843,19 +2054,34 @@ fn execute_zune_jpeg(
 }
 
 fn execute_reference_codec(
+    asset_path: &Path,
     input_bytes: &[u8],
+    input: &InputSpec,
     asset: &AssetSpec,
     test: &TestSpec,
     budget: &ResourceBudget,
     produce_oracle_output: bool,
 ) -> Result<WorkloadOutcome> {
+    let oracle_budget;
+    let effective_budget =
+        if produce_oracle_output && input.transport.profile == TransportProfile::TStream {
+            oracle_budget = ResourceBudget {
+                max_live_bytes: budget.max_live_bytes.max(2 * 1024 * 1024 * 1024),
+                max_total_bytes: budget.max_total_bytes.max(4 * 1024 * 1024 * 1024),
+                max_wall_ms: budget.max_wall_ms.max(120_000),
+                ..budget.clone()
+            };
+            &oracle_budget
+        } else {
+            budget
+        };
     if test
         .operation
         .nodes
         .iter()
         .any(|n| n.op == "range_coalesce")
     {
-        let lib_budget = to_libimg_budget(budget);
+        let lib_budget = to_libimg_budget(effective_budget);
         let report = libimg::check_container_prefix_preflight(input_bytes, false, &lib_budget)?;
         let w = report.width.unwrap_or(asset.width);
         let h = report.height.unwrap_or(asset.height);
@@ -1887,12 +2113,38 @@ fn execute_reference_codec(
     }
     if test.operation.nodes.iter().any(|n| n.op == "opchain") {
         let mut limits = image::Limits::default();
-        limits.max_alloc = Some(budget.max_live_bytes);
-        let mut reader = image::ImageReader::new(Cursor::new(input_bytes))
-            .with_guessed_format()
-            .context("guessing image format for reference opchain")?;
-        reader.limits(limits);
-        let decoded = reader.decode().context("reference opchain decode failed")?;
+        limits.max_alloc = Some(effective_budget.max_live_bytes);
+        let (decoded, effective_src_bytes) =
+            if input.transport.profile == TransportProfile::TStream && input_bytes.is_empty() {
+                let meta_len = fs::metadata(asset_path)
+                    .with_context(|| format!("stating asset {}", asset_path.display()))?
+                    .len();
+                let file = fs::File::open(asset_path).with_context(|| {
+                    format!(
+                        "opening asset {} for reference opchain",
+                        asset_path.display()
+                    )
+                })?;
+                let mut reader = image::ImageReader::new(BufReader::with_capacity(65_536, file))
+                    .with_guessed_format()
+                    .context("guessing image format for reference opchain stream")?;
+                reader.limits(limits);
+                (
+                    reader
+                        .decode()
+                        .context("reference opchain stream decode failed")?,
+                    meta_len,
+                )
+            } else {
+                let mut reader = image::ImageReader::new(Cursor::new(input_bytes))
+                    .with_guessed_format()
+                    .context("guessing image format for reference opchain")?;
+                reader.limits(limits);
+                (
+                    reader.decode().context("reference opchain decode failed")?,
+                    u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+                )
+            };
         let w = decoded.width();
         let h = decoded.height();
         let has_alpha = decoded.color().has_alpha();
@@ -1992,7 +2244,7 @@ fn execute_reference_codec(
             header_ingest_bytes: None,
             src_pixels: px_total,
             dst_pixels: px_total,
-            src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+            src_bytes: effective_src_bytes,
             dst_bytes,
             temp_disk_bytes: 0,
             fusion_speedup: None,
@@ -2009,10 +2261,22 @@ fn execute_reference_codec(
         );
     }
     if asset.format_family == "dng" {
-        return execute_reference_dng_develop_f64(input_bytes, budget, produce_oracle_output);
+        return execute_reference_dng_develop_f64(
+            input_bytes,
+            effective_budget,
+            produce_oracle_output,
+        );
     }
     // Use image-rs with strict limits as canonical reference decoder + DAG evaluator.
-    execute_image_rs(input_bytes, asset, test, budget, produce_oracle_output)
+    execute_image_rs(
+        asset_path,
+        input_bytes,
+        input,
+        asset,
+        test,
+        effective_budget,
+        produce_oracle_output,
+    )
 }
 
 fn execute_raw_unpack(
@@ -2725,6 +2989,7 @@ fn execute_libimg_agent(
                                         bail!("agent dry_run verdict failed");
                                     }
                                     execute_libimg_safe(
+                                        Path::new(""),
                                         input_bytes,
                                         input,
                                         test,
@@ -3213,7 +3478,36 @@ mod tests {
             theoretical_min_bytes_for_op: 1,
             derived_from: None,
         };
-        let out = execute_image_rs(&png_bytes, &asset, &test, &test.budget, true).unwrap();
+        let inp = InputSpec {
+            schema_version: libimg_bench_schema::SCHEMA_VERSION_V1.to_string(),
+            input_id: "test_inp".to_string(),
+            corpus_slice: libimg_bench_schema::CorpusSlice::CiFast,
+            size_class: libimg_bench_schema::SizeClass::S0,
+            assets: vec![asset.clone()],
+            transport: libimg_bench_schema::TransportSpec {
+                profile: TransportProfile::TMem,
+                api: "slice".to_string(),
+                chunk_bytes: None,
+                rtt_ms: 0.0,
+                bandwidth_mbps: None,
+                coalesce_max_gap_bytes: 0,
+                cold_evict: false,
+                verify_mincore_zero: false,
+                cgroup_memory_max_bytes: None,
+            },
+            mask: None,
+            bomb_class: None,
+        };
+        let out = execute_image_rs(
+            Path::new(""),
+            &png_bytes,
+            &inp,
+            &asset,
+            &test,
+            &test.budget,
+            true,
+        )
+        .unwrap();
         let oimg = out.output_image.unwrap();
         assert_eq!((oimg.width, oimg.height, oimg.channels), (8, 8, 3));
     }

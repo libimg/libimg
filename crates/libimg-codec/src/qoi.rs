@@ -6,17 +6,17 @@ use libimg_io::SafeCursor;
 
 use crate::{DecodedImage, preflight};
 
-const QOI_OP_INDEX: u8 = 0x00;
-const QOI_OP_DIFF: u8 = 0x40;
-const QOI_OP_LUMA: u8 = 0x80;
-const QOI_OP_RUN: u8 = 0xC0;
-const QOI_OP_RGB: u8 = 0xFE;
-const QOI_OP_RGBA: u8 = 0xFF;
-const QOI_MASK_2: u8 = 0xC0;
-const QOI_PADDING: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1];
+pub(crate) const QOI_OP_INDEX: u8 = 0x00;
+pub(crate) const QOI_OP_DIFF: u8 = 0x40;
+pub(crate) const QOI_OP_LUMA: u8 = 0x80;
+pub(crate) const QOI_OP_RUN: u8 = 0xC0;
+pub(crate) const QOI_OP_RGB: u8 = 0xFE;
+pub(crate) const QOI_OP_RGBA: u8 = 0xFF;
+pub(crate) const QOI_MASK_2: u8 = 0xC0;
+pub(crate) const QOI_PADDING: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1];
 
 #[inline]
-const fn qoi_hash(px: [u8; 4]) -> usize {
+pub(crate) const fn qoi_hash(px: [u8; 4]) -> usize {
     ((px[0] as usize) * 3 + (px[1] as usize) * 5 + (px[2] as usize) * 7 + (px[3] as usize) * 11)
         & 63
 }

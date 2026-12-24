@@ -13,7 +13,9 @@ use crate::stats::{
     TimingStatsInput, calibrate_empty_loop_ns, check_temp_drift_ok, choose_adaptive_iters,
     compute_timing_stats, read_cpu_freq_mhz, read_process_cpu_time_ns, read_thermal_c,
 };
-use crate::transport::{load_coalesced_range_preflight, load_via_transport, prefault_bytes};
+use crate::transport::{
+    load_coalesced_range_preflight, load_via_transport, prefault_bytes, stat_stream_transport,
+};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use libimg_bench_schema::{
@@ -279,7 +281,15 @@ pub fn exec_isolated_memory_trial_stdio() -> Result<()> {
         .context("binary adapter unavailable in isolated memory child")?;
     let asset = &req.trial.input.assets[0];
     let (input_bytes, _t_metrics) = if req.trial.input.transport.profile
-        == TransportProfile::TRangeHttp
+        == TransportProfile::TStream
+        && req.trial.input.bomb_class.is_none()
+        && req.asset_path.is_file()
+    {
+        (
+            Vec::new(),
+            stat_stream_transport(&req.asset_path, asset.theoretical_min_bytes_for_op)?,
+        )
+    } else if req.trial.input.transport.profile == TransportProfile::TRangeHttp
         && req
             .trial
             .test
@@ -397,7 +407,15 @@ pub fn execute_trial_locally(
 
     let asset = &trial.input.assets[0];
     let (input_bytes, transport_metrics) = if trial.input.transport.profile
-        == TransportProfile::TRangeHttp
+        == TransportProfile::TStream
+        && trial.input.bomb_class.is_none()
+        && asset_path.is_file()
+    {
+        (
+            Vec::new(),
+            stat_stream_transport(asset_path, asset.theoretical_min_bytes_for_op)?,
+        )
+    } else if trial.input.transport.profile == TransportProfile::TRangeHttp
         && trial
             .test
             .operation
@@ -413,7 +431,9 @@ pub fn execute_trial_locally(
             asset.theoretical_min_bytes_for_op,
         )?
     };
-    prefault_bytes(&input_bytes);
+    if !input_bytes.is_empty() {
+        prefault_bytes(&input_bytes);
+    }
 
     let pass_set: BTreeSet<BenchPass> = passes.iter().copied().collect();
     let pre_temp_c = read_thermal_c();
@@ -931,7 +951,14 @@ fn run_oracle_pass(
 
     let bpp = {
         let px = cand_outcome.src_pixels.max(1) as f64;
-        Some(((input_bytes.len() as f64) * 8.0) / px)
+        let payload_len = if input_bytes.is_empty() {
+            fs::metadata(asset_path)
+                .map(|m| m.len())
+                .unwrap_or(trial.input.assets[0].byte_len)
+        } else {
+            input_bytes.len() as u64
+        };
+        Some(((payload_len as f64) * 8.0) / px)
     };
 
     let fidelity = match (ref_outcome.output_image, cand_outcome.output_image) {

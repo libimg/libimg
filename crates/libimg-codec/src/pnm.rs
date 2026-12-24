@@ -405,7 +405,7 @@ mod codec_impl {
     }
 
     #[inline]
-    fn scale_pnm_u8(raw: u32, maxval: u32) -> u8 {
+    pub(crate) fn scale_pnm_u8(raw: u32, maxval: u32) -> u8 {
         if maxval == 255 {
             raw as u8
         } else {
@@ -414,7 +414,7 @@ mod codec_impl {
     }
 
     #[inline]
-    fn scale_pnm_u16(raw: u16, maxval: u32) -> u16 {
+    pub(crate) fn scale_pnm_u16(raw: u16, maxval: u32) -> u16 {
         if maxval == 65_535 {
             raw
         } else {
@@ -422,7 +422,7 @@ mod codec_impl {
         }
     }
 
-    fn skip_pnm_ws_and_comments(src: &[u8], pos: &mut usize) {
+    pub(crate) fn skip_pnm_ws_and_comments(src: &[u8], pos: &mut usize) {
         while *pos < src.len() {
             let b = src[*pos];
             if b.is_ascii_whitespace() {
@@ -640,3 +640,5 @@ mod codec_impl {
 
 #[cfg(feature = "pnm")]
 pub use codec_impl::{decode_pnm, encode_pam, encode_pnm};
+#[cfg(feature = "pnm")]
+pub(crate) use codec_impl::{scale_pnm_u8, scale_pnm_u16};

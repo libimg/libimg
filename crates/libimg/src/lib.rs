@@ -20,6 +20,15 @@ pub use libimg_ops as ops;
 pub use libimg_raw as raw;
 pub use libimg_store as store;
 
+pub mod stream;
+pub use libimg_codec::stream::{
+    NullStreamSink, RowDecoder, SharedBuffer, StreamEncoderSink, StreamSink,
+};
+pub use stream::{
+    DEFAULT_STREAM_STRIP_ROWS, StreamPipeline, StreamPipelineConfig, StreamReport, StreamSpatial,
+    execute_stream_pipeline, execute_stream_to_format,
+};
+
 #[cfg(feature = "jpeg")]
 pub use libimg_codec::decode_jpeg;
 pub use libimg_codec::{

@@ -247,7 +247,7 @@ pub fn encode_png(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     Ok(out)
 }
 
-fn map_png_error(err: png::DecodingError, max_live_bytes: u64) -> ImgError {
+pub(crate) fn map_png_error(err: png::DecodingError, max_live_bytes: u64) -> ImgError {
     match err {
         png::DecodingError::LimitsExceeded => ImgError::budget_exceeded(
             BudgetKind::LiveBytes,
@@ -262,7 +262,10 @@ fn map_png_error(err: png::DecodingError, max_live_bytes: u64) -> ImgError {
 
 /// Extract and bounded-inflate a PNG `iCCP` chunk directly so inflated bytes exceeding
 /// `budget.max_metadata_bytes` (or corrupt zlib streams) always fail closed deterministically.
-fn extract_png_iccp_bounded(src: &[u8], budget: &ResourceBudget) -> ImgResult<Option<Vec<u8>>> {
+pub(crate) fn extract_png_iccp_bounded(
+    src: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<Option<Vec<u8>>> {
     use std::io::Read;
 
     if budget.max_metadata_bytes == 0 || src.len() < 8 {
@@ -273,11 +276,11 @@ fn extract_png_iccp_bounded(src: &[u8], budget: &ResourceBudget) -> ImgResult<Op
     while !cur.is_empty() {
         let len = cur.read_u32_be()? as usize;
         let ctype = cur.read_array::<4>()?;
-        let payload = cur.read_bytes(len)?;
-        let _crc = cur.read_u32_be()?;
         if &ctype == b"IEND" || &ctype == b"IDAT" {
             break;
         }
+        let payload = cur.read_bytes(len)?;
+        let _crc = cur.read_u32_be()?;
         if &ctype == b"iCCP" {
             let Some(nul) = payload.iter().position(|&b| b == 0) else {
                 return Err(ImgError::malformed(
@@ -311,7 +314,7 @@ fn extract_png_iccp_bounded(src: &[u8], budget: &ResourceBudget) -> ImgResult<Op
     Ok(None)
 }
 
-fn map_png_encode_error(err: png::EncodingError) -> ImgError {
+pub(crate) fn map_png_encode_error(err: png::EncodingError) -> ImgError {
     match err {
         png::EncodingError::IoError(io_err) => io_err.into(),
         other => ImgError::malformed(other.to_string(), None),

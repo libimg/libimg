@@ -22,6 +22,32 @@ pub fn prefault_bytes(buf: &[u8]) {
     black_box(acc);
 }
 
+/// Build `TransportMetrics` for a true zero-preload `T_stream` execution directly from `path`.
+pub fn stat_stream_transport(path: &Path, theoretical_min_bytes: u64) -> Result<TransportMetrics> {
+    let meta_len = std::fs::metadata(path)
+        .with_context(|| format!("stating T_stream asset {}", path.display()))?
+        .len();
+    let t_min = theoretical_min_bytes.max(1);
+    Ok(TransportMetrics {
+        profile: TransportProfile::TStream,
+        file_size_bytes: meta_len,
+        bytes_read: meta_len,
+        bytes_written: 0,
+        file_fraction_read: 1.0,
+        theoretical_min_bytes: t_min,
+        read_amplification: Some((meta_len as f64) / (t_min as f64)),
+        range_requests: 0,
+        coalesced_ranges: 0,
+        header_ingest_bytes: meta_len.min(4096),
+        seek_count: 0,
+        backward_seeks: 0,
+        redundant_tiles: 0,
+        redundant_bytes: 0,
+        fileopen_ns: 0,
+        fileio_ns: 0,
+    })
+}
+
 /// Non-seekable chunked stream reader (`T_stream`) tracking read bytes and I/O wall time.
 pub struct ChunkedStreamReader<'a> {
     data: &'a [u8],

@@ -327,12 +327,11 @@ fn open_tiff_decoder<'a>(
     Ok(decoder)
 }
 
-fn decode_current_page(
-    decoder: &mut Decoder<Cursor<&[u8]>>,
+pub(crate) fn inspect_tiff_page_spec<R: std::io::Read + std::io::Seek>(
+    decoder: &mut Decoder<R>,
     frame_count: u32,
-    prior_bytes: u64,
     budget: &ResourceBudget,
-) -> ImgResult<DecodedImage> {
+) -> ImgResult<(ImageSpec, bool, bool)> {
     let (width, height) = decoder
         .dimensions()
         .map_err(|e| map_tiff_error(e, budget))?;
@@ -396,6 +395,19 @@ fn decode_current_page(
         color.icc_profile = Some(Arc::from(icc));
     }
     spec.color = color;
+    Ok((spec, is_l1, is_cmyk))
+}
+
+fn decode_current_page(
+    decoder: &mut Decoder<Cursor<&[u8]>>,
+    frame_count: u32,
+    prior_bytes: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
+    let (spec, is_l1, is_cmyk) = inspect_tiff_page_spec(decoder, frame_count, budget)?;
+    let width = spec.width;
+    let height = spec.height;
+    let target_format = spec.format;
     budget.check_spec(&spec)?;
 
     let out_bytes = spec.buffer_bytes_u64()?;
@@ -633,7 +645,7 @@ fn map_tiff_colortype(
     }
 }
 
-fn decode_single_plane_result(
+pub(crate) fn decode_single_plane_result(
     buffer: DecodingResult,
     width: u32,
     height: u32,
@@ -771,7 +783,7 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
     out
 }
 
-fn map_tiff_error(err: tiff::TiffError, budget: &ResourceBudget) -> ImgError {
+pub(crate) fn map_tiff_error(err: tiff::TiffError, budget: &ResourceBudget) -> ImgError {
     match err {
         tiff::TiffError::IoError(io_err) => io_err.into(),
         tiff::TiffError::LimitsExceeded => ImgError::budget_exceeded(
