@@ -1,3 +1,15 @@
+#![cfg(all(
+    feature = "png",
+    feature = "jpeg",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "raw",
+    feature = "tiff",
+    feature = "webp",
+    feature = "exr",
+    feature = "gif"
+))]
+
 use std::io::Cursor;
 
 use libimg::codec::{CodecFormat, DecodedImage};

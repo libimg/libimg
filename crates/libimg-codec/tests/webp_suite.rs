@@ -7,7 +7,7 @@ use std::sync::Arc;
 use image::AnimationDecoder as _;
 use image::ImageDecoder as _;
 use image::ImageEncoder as _;
-use libimg_codec::preflight::check_container_preflight;
+use libimg_codec::preflight::{check_container_prefix_preflight, check_container_preflight};
 use libimg_codec::{
     CodecFormat, ContainerKind, DecodedImage, decode_auto, decode_webp, decode_webp_frames,
     encode_format, encode_webp,
@@ -220,6 +220,58 @@ fn webp_animated_vp8x_anmf_and_adversarial_bombs() {
         decode_webp(&lossy_bomb, &tight),
         Err(ImgError::BudgetExceeded {
             kind: BudgetKind::Width,
+            ..
+        })
+    ));
+
+    // P1.1 regressions:
+    // (a) VP8X declaring 1x1 canvas wrapping inner VP8 declaring 16383x16383.
+    let vp8x_1x1 = [0x00u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut vp8_16k = vec![0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A];
+    vp8_16k.extend_from_slice(&16383u16.to_le_bytes());
+    vp8_16k.extend_from_slice(&16383u16.to_le_bytes());
+    let smuggled_vp8x = make_webp_container(&[(b"VP8X", &vp8x_1x1), (b"VP8 ", &vp8_16k)]);
+    assert!(matches!(
+        decode_webp(&smuggled_vp8x, &tight),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::Width,
+            ..
+        })
+    ));
+
+    // (b) VP8X + ANIM + ANMF (1x1) wrapping ALPH + VP8 (16383x16383).
+    let mut vp8x_anim_1x1 = [0x12u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    vp8x_anim_1x1[0] = 0x12;
+    let mut anmf_smuggled = Vec::new();
+    anmf_smuggled.extend_from_slice(&[0u8; 16]); // x=0, y=0, fw=1, fh=1, dur=0, flags=0
+    anmf_smuggled.extend_from_slice(&riff_chunk(b"ALPH", &[0u8; 4]));
+    anmf_smuggled.extend_from_slice(&riff_chunk(b"VP8 ", &vp8_16k));
+    let smuggled_anim = make_webp_container(&[
+        (b"VP8X", &vp8x_anim_1x1),
+        (b"ANIM", &[0u8; 6]),
+        (b"ANMF", &anmf_smuggled),
+    ]);
+    assert!(matches!(
+        decode_webp_frames(&smuggled_anim, &tight),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::Width,
+            ..
+        })
+    ));
+
+    // (c) Prefix preflight catches oversized ICCP metadata chunk before reading full metadata payload.
+    let mut iccp_bomb = make_webp_container(&[(b"VP8X", &[0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0])]);
+    iccp_bomb.extend_from_slice(b"ICCP");
+    iccp_bomb.extend_from_slice(&(1024u32 * 1024).to_le_bytes());
+    iccp_bomb.extend_from_slice(&[0u8; 16]); // truncated prefix
+    let tight_meta = ResourceBudget {
+        max_metadata_bytes: 256,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        check_container_prefix_preflight(&iccp_bomb, false, &tight_meta),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
             ..
         })
     ));

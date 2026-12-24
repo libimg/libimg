@@ -24,7 +24,7 @@ pub fn decode_tiff(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
     }
 
     let mut decoder = open_tiff_decoder(src, budget)?;
-    decode_current_page(&mut decoder, report.frames.max(1), budget)
+    decode_current_page(&mut decoder, report.frames.max(1), 0, budget)
 }
 
 /// Decode every IFD page in a multi-page TIFF under cumulative `budget.max_frames` and
@@ -50,7 +50,7 @@ pub fn decode_tiff_pages(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<D
             .map_err(|_| ImgError::overflow("tiff_page_index", Some(pages.len() as u64), None))?;
         budget.check_frames(next_idx)?;
 
-        let page = decode_current_page(&mut decoder, total_pages, budget)?;
+        let page = decode_current_page(&mut decoder, total_pages, cumulative_bytes, budget)?;
         cumulative_bytes = cumulative_bytes
             .checked_add(page.data.len() as u64)
             .ok_or_else(|| {
@@ -330,6 +330,7 @@ fn open_tiff_decoder<'a>(
 fn decode_current_page(
     decoder: &mut Decoder<Cursor<&[u8]>>,
     frame_count: u32,
+    prior_bytes: u64,
     budget: &ResourceBudget,
 ) -> ImgResult<DecodedImage> {
     let (width, height) = decoder
@@ -341,9 +342,15 @@ fn decode_current_page(
     let sample_formats = decoder
         .find_tag_unsigned_vec::<u16>(Tag::SampleFormat)
         .map_err(|e| map_tiff_error(e, budget))?;
-    if let Some(formats) = sample_formats {
-        for sf in formats {
-            validate_tiff_sample_format(sf, tiff_ct)?;
+    match sample_formats {
+        Some(formats) if !formats.is_empty() => {
+            for sf in formats {
+                validate_tiff_sample_format(sf, tiff_ct)?;
+            }
+        }
+        _ => {
+            // Per TIFF 6.0 §8, omitted SampleFormat defaults to 1 (Uint).
+            validate_tiff_sample_format(SampleFormat::Uint.to_u16(), tiff_ct)?;
         }
     }
     let extra_samples = decoder
@@ -407,7 +414,15 @@ fn decode_current_page(
     } else {
         out_bytes
     };
-    budget.check_alloc_bytes(out_bytes.max(raw_tiff_bytes))?;
+    let page_peak_bytes = out_bytes.max(raw_tiff_bytes);
+    let total_need = prior_bytes.checked_add(page_peak_bytes).ok_or_else(|| {
+        ImgError::overflow(
+            "tiff_cumulative_page_bytes",
+            Some(prior_bytes),
+            Some(page_peak_bytes),
+        )
+    })?;
+    budget.check_alloc_bytes(total_need)?;
 
     let chunk_type = decoder.get_chunk_type();
     let (tile_shape, chunk_count) = match chunk_type {
@@ -444,7 +459,10 @@ fn decode_current_page(
                 None,
             ));
         }
-        let plane_stride = layout.plane_stride.map_or(0, |n| n.get());
+        let plane_stride = layout
+            .plane_stride
+            .ok_or_else(|| ImgError::malformed("planar TIFF missing plane_stride", None))?
+            .get();
         let expected_planes = usize::from(target_format.channel_count());
         let buf_view = buffer.as_buffer(0);
         let raw_bytes = buf_view.as_bytes();
@@ -676,10 +694,25 @@ fn decode_single_plane_result(
             }
             Ok(out)
         }
-        other => Err(ImgError::unsupported(
-            format!("unsupported TIFF decoded sample buffer {other:?}"),
-            None,
-        )),
+        other => {
+            let kind = match other {
+                DecodingResult::U8(_) => "U8",
+                DecodingResult::U16(_) => "U16",
+                DecodingResult::U32(_) => "U32",
+                DecodingResult::U64(_) => "U64",
+                DecodingResult::I8(_) => "I8",
+                DecodingResult::I16(_) => "I16",
+                DecodingResult::I32(_) => "I32",
+                DecodingResult::I64(_) => "I64",
+                DecodingResult::F16(_) => "F16",
+                DecodingResult::F32(_) => "F32",
+                DecodingResult::F64(_) => "F64",
+            };
+            Err(ImgError::unsupported(
+                format!("unsupported TIFF decoded sample buffer ({kind})"),
+                None,
+            ))
+        }
     }
 }
 

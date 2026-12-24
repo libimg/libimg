@@ -54,6 +54,8 @@ pub fn decode_exr(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
     spec.color = ColorInfo {
         primaries: Primaries::Srgb,
         transfer: TransferFn::Linear,
+        // Note: OpenEXR convention stores premultiplied alpha, but `decode_exr` preserves raw
+        // decoded channel values without unpremultiplying (matching `image` crate parity).
         alpha: if has_alpha {
             AlphaMode::Straight
         } else {

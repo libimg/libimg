@@ -2476,6 +2476,106 @@ fn preflight_qoi(
     })
 }
 
+fn parse_webp_vp8_dims(payload: &[u8], offset: u64) -> ImgResult<(u32, u32)> {
+    if payload.len() < 10 {
+        return Err(ImgError::malformed_bounds(
+            "WebP VP8 chunk smaller than 10-byte frame header",
+            Some(offset),
+            10,
+            payload.len() as u64,
+        ));
+    }
+    if (payload[0] & 1) != 0 {
+        return Err(ImgError::unsupported(
+            "WebP VP8 non-keyframe is not supported",
+            Some(offset),
+        ));
+    }
+    if payload[3..6] != [0x9D, 0x01, 0x2A] {
+        return Err(ImgError::malformed(
+            "invalid WebP VP8 keyframe start code",
+            Some(offset),
+        ));
+    }
+    let width = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+    let height = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+    Ok((width, height))
+}
+
+fn parse_webp_vp8l_header(payload: &[u8], offset: u64) -> ImgResult<(u32, u32, bool)> {
+    if payload.len() < 5 {
+        return Err(ImgError::malformed_bounds(
+            "WebP VP8L chunk smaller than 5-byte header",
+            Some(offset),
+            5,
+            payload.len() as u64,
+        ));
+    }
+    if payload[0] != 0x2F {
+        return Err(ImgError::malformed(
+            "invalid WebP VP8L signature",
+            Some(offset),
+        ));
+    }
+    let header = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let version = header >> 29;
+    if version != 0 {
+        return Err(ImgError::malformed(
+            format!("unsupported WebP VP8L version {version}"),
+            Some(offset),
+        ));
+    }
+    let width = (header & 0x3FFF) + 1;
+    let height = ((header >> 14) & 0x3FFF) + 1;
+    let has_alpha = ((header >> 28) & 1) != 0;
+    Ok((width, height, has_alpha))
+}
+
+fn validate_webp_inner_bitstream(
+    fourcc: &[u8; 4],
+    payload: &[u8],
+    offset: u64,
+    expected_w: u32,
+    expected_h: u32,
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    match fourcc {
+        b"VP8 " => {
+            if !is_complete && payload.len() < 10 {
+                return Ok(());
+            }
+            let (iw, ih) = parse_webp_vp8_dims(payload, offset)?;
+            budget.check_dimensions(iw, ih)?;
+            if (iw, ih) != (expected_w, expected_h) {
+                return Err(ImgError::malformed(
+                    format!(
+                        "WebP inner VP8 dimensions {iw}x{ih} do not match container/frame {expected_w}x{expected_h}"
+                    ),
+                    Some(offset),
+                ));
+            }
+        }
+        b"VP8L" => {
+            if !is_complete && payload.len() < 5 {
+                return Ok(());
+            }
+            let (iw, ih, _) = parse_webp_vp8l_header(payload, offset)?;
+            budget.check_dimensions(iw, ih)?;
+            if (iw, ih) != (expected_w, expected_h) {
+                return Err(ImgError::malformed(
+                    format!(
+                        "WebP inner VP8L dimensions {iw}x{ih} do not match container/frame {expected_w}x{expected_h}"
+                    ),
+                    Some(offset),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn preflight_webp(
     src: &[u8],
     is_complete: bool,
@@ -2558,22 +2658,8 @@ fn preflight_webp(
                     chunks_or_boxes_inspected: guard.steps(),
                 });
             }
-            let frame_tag = cur.read_array::<3>()?;
-            if (frame_tag[0] & 1) != 0 {
-                return Err(ImgError::unsupported(
-                    "WebP VP8 non-keyframe is not supported",
-                    Some(cur.stream_offset()),
-                ));
-            }
-            let start_code = cur.read_array::<3>()?;
-            if start_code != [0x9D, 0x01, 0x2A] {
-                return Err(ImgError::malformed(
-                    "invalid WebP VP8 keyframe start code",
-                    Some(cur.stream_offset()),
-                ));
-            }
-            let width = u32::from(cur.read_u16_le()? & 0x3FFF);
-            let height = u32::from(cur.read_u16_le()? & 0x3FFF);
+            let header = cur.read_array::<10>()?;
+            let (width, height) = parse_webp_vp8_dims(&header, cur.stream_offset())?;
             budget.check_dimensions(width, height)?;
             let live_bytes = u64::from(width)
                 .checked_mul(u64::from(height))
@@ -2626,24 +2712,8 @@ fn preflight_webp(
                     chunks_or_boxes_inspected: guard.steps(),
                 });
             }
-            let sig = cur.read_u8()?;
-            if sig != 0x2F {
-                return Err(ImgError::malformed(
-                    "invalid WebP VP8L signature",
-                    Some(cur.stream_offset()),
-                ));
-            }
-            let header = cur.read_u32_le()?;
-            let version = header >> 29;
-            if version != 0 {
-                return Err(ImgError::malformed(
-                    format!("unsupported WebP VP8L version {version}"),
-                    Some(cur.stream_offset()),
-                ));
-            }
-            let width = (header & 0x3FFF) + 1;
-            let height = ((header >> 14) & 0x3FFF) + 1;
-            let has_alpha = ((header >> 28) & 1) != 0;
+            let header = cur.read_array::<5>()?;
+            let (width, height, has_alpha) = parse_webp_vp8l_header(&header, cur.stream_offset())?;
             budget.check_dimensions(width, height)?;
             let bpp = if has_alpha { 4u64 } else { 3u64 };
             let live_bytes = u64::from(width)
@@ -2720,18 +2790,46 @@ fn preflight_webp(
             let mut frames = 0u32;
             let mut saw_image_data = false;
 
-            let max_end = (u64::from(riff_size) + 8).min(src.len() as u64);
+            // `image-webp` scans up to `30 + riff_size.saturating_sub(12)` (= `riff_size + 18`),
+            // which can extend up to 10 bytes past `riff_size + 8` if trailing bytes exist.
+            let max_end = u64::from(riff_size)
+                .saturating_add(18)
+                .min(src.len() as u64);
             while cur.stream_offset() < max_end {
-                if !is_complete && (max_end - cur.stream_offset()) < 8 {
-                    break;
+                let avail_in_riff = max_end.saturating_sub(cur.stream_offset());
+                if avail_in_riff < 8 {
+                    if !is_complete {
+                        break;
+                    }
+                    // Trailing padding/bytes past `riff_size + 8` without a full chunk header:
+                    // stop scanning once past the RIFF boundary (`riff_size + 8`).
+                    if cur.stream_offset() >= u64::from(riff_size).saturating_add(8) {
+                        break;
+                    }
+                    return Err(ImgError::malformed_bounds(
+                        "truncated WebP subchunk header",
+                        Some(cur.stream_offset()),
+                        8,
+                        avail_in_riff,
+                    ));
                 }
                 guard.visit_offset(cur.stream_offset())?;
                 let fourcc = cur.read_array::<4>()?;
                 let size = cur.read_u32_le()?;
                 let size_u64 = u64::from(size);
                 budget.check_chunk_bytes(size_u64)?;
-                let padded = size_u64 + (size_u64 & 1);
-                if (cur.remaining() as u64) < size_u64 {
+                if matches!(&fourcc, b"ICCP" | b"EXIF" | b"XMP ") {
+                    metadata_bytes = metadata_bytes.checked_add(size_u64).ok_or_else(|| {
+                        ImgError::overflow(
+                            "webp_metadata_bytes",
+                            Some(metadata_bytes),
+                            Some(size_u64),
+                        )
+                    })?;
+                    budget.check_metadata_bytes(metadata_bytes)?;
+                }
+                let payload_avail = max_end.saturating_sub(cur.stream_offset());
+                if payload_avail < size_u64 {
                     if !is_complete {
                         break;
                     }
@@ -2739,20 +2837,13 @@ fn preflight_webp(
                         "truncated WebP subchunk",
                         Some(cur.stream_offset()),
                         size_u64,
-                        cur.remaining() as u64,
+                        payload_avail,
                     ));
                 }
+                let padded = size_u64 + (size_u64 & 1);
+                let payload_off = cur.stream_offset() as usize;
+                let payload_slice = &src[payload_off..payload_off + size_u64 as usize];
                 match &fourcc {
-                    b"ICCP" | b"EXIF" | b"XMP " => {
-                        metadata_bytes = metadata_bytes.checked_add(size_u64).ok_or_else(|| {
-                            ImgError::overflow(
-                                "webp_metadata_bytes",
-                                Some(metadata_bytes),
-                                Some(size_u64),
-                            )
-                        })?;
-                        budget.check_metadata_bytes(metadata_bytes)?;
-                    }
                     b"ANMF" => {
                         if size < 16 {
                             return Err(ImgError::malformed_bounds(
@@ -2764,16 +2855,7 @@ fn preflight_webp(
                         }
                         frames = frames.saturating_add(1);
                         budget.check_frames(frames)?;
-                        let header_off = cur.stream_offset() as usize;
-                        let header_slice =
-                            src.get(header_off..header_off + 16).ok_or_else(|| {
-                                ImgError::malformed_bounds(
-                                    "truncated WebP ANMF header",
-                                    Some(cur.stream_offset()),
-                                    16,
-                                    cur.remaining() as u64,
-                                )
-                            })?;
+                        let header_slice = &payload_slice[..16];
                         let fx = (u32::from(header_slice[0])
                             | (u32::from(header_slice[1]) << 8)
                             | (u32::from(header_slice[2]) << 16))
@@ -2799,14 +2881,114 @@ fn preflight_webp(
                                 Some(cur.stream_offset()),
                             ));
                         }
+                        // Inspect nested frame bitstream ([ALPH +] VP8 / VP8L) before decoder runs.
+                        let mut anmf_pos = 16usize;
+                        if payload_slice.len() >= anmf_pos + 8 {
+                            let sub_tag: [u8; 4] = payload_slice[anmf_pos..anmf_pos + 4]
+                                .try_into()
+                                .unwrap_or([0; 4]);
+                            let sub_len = u32::from_le_bytes([
+                                payload_slice[anmf_pos + 4],
+                                payload_slice[anmf_pos + 5],
+                                payload_slice[anmf_pos + 6],
+                                payload_slice[anmf_pos + 7],
+                            ]);
+                            let sub_len_u64 = u64::from(sub_len);
+                            budget.check_chunk_bytes(sub_len_u64)?;
+                            anmf_pos += 8;
+                            let sub_avail = payload_slice.len().saturating_sub(anmf_pos);
+                            let sub_padded =
+                                (sub_len as usize).saturating_add((sub_len as usize) & 1);
+                            if (sub_avail as u64) < sub_len_u64 {
+                                if is_complete {
+                                    return Err(ImgError::malformed_bounds(
+                                        "truncated WebP ANMF nested frame chunk",
+                                        Some(cur.stream_offset() + anmf_pos as u64),
+                                        sub_len_u64,
+                                        sub_avail as u64,
+                                    ));
+                                }
+                            } else if &sub_tag == b"ALPH" {
+                                anmf_pos = anmf_pos.saturating_add(sub_padded);
+                                if payload_slice.len() >= anmf_pos + 8 {
+                                    let img_tag: [u8; 4] = payload_slice[anmf_pos..anmf_pos + 4]
+                                        .try_into()
+                                        .unwrap_or([0; 4]);
+                                    let img_len = u32::from_le_bytes([
+                                        payload_slice[anmf_pos + 4],
+                                        payload_slice[anmf_pos + 5],
+                                        payload_slice[anmf_pos + 6],
+                                        payload_slice[anmf_pos + 7],
+                                    ]);
+                                    budget.check_chunk_bytes(u64::from(img_len))?;
+                                    if &img_tag != b"VP8 " {
+                                        return Err(ImgError::malformed(
+                                            "WebP ANMF ALPH must be followed by VP8 chunk",
+                                            Some(cur.stream_offset() + anmf_pos as u64),
+                                        ));
+                                    }
+                                    anmf_pos += 8;
+                                    let img_avail = payload_slice.len().saturating_sub(anmf_pos);
+                                    if (img_avail as u64) < u64::from(img_len) {
+                                        if is_complete {
+                                            return Err(ImgError::malformed_bounds(
+                                                "truncated WebP ANMF VP8 chunk after ALPH",
+                                                Some(cur.stream_offset() + anmf_pos as u64),
+                                                u64::from(img_len),
+                                                img_avail as u64,
+                                            ));
+                                        }
+                                    } else {
+                                        validate_webp_inner_bitstream(
+                                            &img_tag,
+                                            &payload_slice[anmf_pos..anmf_pos + img_len as usize],
+                                            cur.stream_offset() + anmf_pos as u64,
+                                            fw,
+                                            fh,
+                                            is_complete,
+                                            budget,
+                                        )?;
+                                    }
+                                } else if is_complete {
+                                    return Err(ImgError::malformed(
+                                        "WebP ANMF ALPH missing following VP8 chunk",
+                                        Some(cur.stream_offset() + anmf_pos as u64),
+                                    ));
+                                }
+                            } else {
+                                validate_webp_inner_bitstream(
+                                    &sub_tag,
+                                    &payload_slice[anmf_pos..anmf_pos + sub_len as usize],
+                                    cur.stream_offset() + anmf_pos as u64,
+                                    fw,
+                                    fh,
+                                    is_complete,
+                                    budget,
+                                )?;
+                            }
+                        } else if is_complete {
+                            return Err(ImgError::malformed(
+                                "WebP ANMF missing nested frame chunk",
+                                Some(cur.stream_offset()),
+                            ));
+                        }
                         saw_image_data = true;
                     }
                     b"VP8 " | b"VP8L" => {
+                        validate_webp_inner_bitstream(
+                            &fourcc,
+                            payload_slice,
+                            cur.stream_offset(),
+                            width,
+                            height,
+                            is_complete,
+                            budget,
+                        )?;
                         saw_image_data = true;
                     }
                     _ => {}
                 }
-                let advance = usize::try_from(padded.min(cur.remaining() as u64))
+                let advance = usize::try_from(padded.min(payload_avail))
                     .map_err(|_| ImgError::overflow("webp_chunk_advance", Some(padded), None))?;
                 cur.skip(advance)?;
             }

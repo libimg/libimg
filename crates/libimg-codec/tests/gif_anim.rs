@@ -128,9 +128,10 @@ fn gif_multiframe_subframe_disposal_and_differential() {
         );
     }
 
-    // Roundtrip encode_gif_frames + decode_gif_frames.
+    // Roundtrip encode_gif_frames + decode_gif_frames (including GifDisposal::Previous).
     let f0 = solid_rgba(8, 8, [255, 0, 0, 255]);
     let f1 = solid_rgba(8, 8, [0, 255, 0, 255]);
+    let f2 = solid_rgba(8, 8, [0, 0, 255, 255]);
     let anim = encode_gif_frames(
         8,
         8,
@@ -143,6 +144,11 @@ fn gif_multiframe_subframe_disposal_and_differential() {
             GifFrameInput {
                 rgba8: &f1,
                 delay_cs: 12,
+                disposal: GifDisposal::Previous,
+            },
+            GifFrameInput {
+                rgba8: &f2,
+                delay_cs: 16,
                 disposal: GifDisposal::Background,
             },
         ],
@@ -150,9 +156,12 @@ fn gif_multiframe_subframe_disposal_and_differential() {
     )
     .unwrap();
     let dec_anim = decode_gif_frames(&anim, &budget).unwrap();
-    assert_eq!(dec_anim.len(), 2);
+    assert_eq!(dec_anim.len(), 3);
     assert_eq!(dec_anim[0].image.data, f0);
     assert_eq!(dec_anim[1].image.data, f1);
+    assert_eq!(dec_anim[1].disposal, GifDisposal::Previous);
+    assert_eq!(dec_anim[2].image.data, f2);
+    assert_eq!(dec_anim[2].disposal, GifDisposal::Background);
 }
 
 #[test]

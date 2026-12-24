@@ -346,4 +346,94 @@ fn tiff_multipage_ifd_and_adversarial_budgets() {
         err,
         ImgError::MalformedContainer { .. } | ImgError::IoError { .. }
     ));
+
+    // P2.1: cumulative budget in decode_tiff_pages rejects before decoding page 2.
+    let tight_cumul = ResourceBudget {
+        max_live_bytes: (page0.data.len() + 16) as u64,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        decode_tiff_pages(&multi, &tight_cumul),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
+
+    // P2.2: BigTIFF roundtrip via TiffEncoder::new_big.
+    let mut big_bytes = Vec::new();
+    TiffEncoder::new_big(Cursor::new(&mut big_bytes))
+        .unwrap()
+        .write_image::<colortype::RGBA8>(10, 6, &page1.data)
+        .unwrap();
+    let big_rep = check_container_preflight(&big_bytes, &ResourceBudget::default()).unwrap();
+    assert_eq!(big_rep.container, ContainerKind::Tiff);
+    assert_eq!(
+        decode_tiff(&big_bytes, &ResourceBudget::default())
+            .unwrap()
+            .data,
+        page1.data
+    );
+
+    // P1.2: 32-bit TIFF missing Tag::SampleFormat (defaults to Uint -> unsupported u32 sample)
+    // must fail with Unsupported BEFORE decoding or dumping pixel buffers.
+    for is_planar in [false, true] {
+        let mut u32_tiff = Vec::new();
+        u32_tiff.extend_from_slice(b"II");
+        u32_tiff.extend_from_slice(&42u16.to_le_bytes());
+        let w = 2u32;
+        let h = 2u32;
+        let payload_len = w * h * 3 * 4;
+        let bps_off = 8 + payload_len;
+        let strip_off_arr = bps_off + 6;
+        let strip_cnt_arr = strip_off_arr + 12;
+        let ifd_off = if is_planar {
+            strip_cnt_arr + 12
+        } else {
+            bps_off + 6
+        };
+        u32_tiff.extend_from_slice(&ifd_off.to_le_bytes());
+        u32_tiff.extend_from_slice(&vec![0xFFu8; payload_len as usize]);
+        for _ in 0..3 {
+            u32_tiff.extend_from_slice(&32u16.to_le_bytes());
+        }
+        if is_planar {
+            for i in 0..3u32 {
+                u32_tiff.extend_from_slice(&(8 + i * 16).to_le_bytes());
+            }
+            for _ in 0..3 {
+                u32_tiff.extend_from_slice(&16u32.to_le_bytes());
+            }
+        }
+        let entry_count = if is_planar { 9u16 } else { 8u16 };
+        let push_ifd = |buf: &mut Vec<u8>, tag: u16, ty: u16, cnt: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        u32_tiff.extend_from_slice(&entry_count.to_le_bytes());
+        push_ifd(&mut u32_tiff, 256, 4, 1, w);
+        push_ifd(&mut u32_tiff, 257, 4, 1, h);
+        push_ifd(&mut u32_tiff, 258, 3, 3, bps_off);
+        push_ifd(&mut u32_tiff, 259, 3, 1, 1);
+        push_ifd(&mut u32_tiff, 262, 3, 1, 2);
+        if is_planar {
+            push_ifd(&mut u32_tiff, 273, 4, 3, strip_off_arr);
+            push_ifd(&mut u32_tiff, 277, 3, 1, 3);
+            push_ifd(&mut u32_tiff, 279, 4, 3, strip_cnt_arr);
+            push_ifd(&mut u32_tiff, 284, 3, 1, 2);
+        } else {
+            push_ifd(&mut u32_tiff, 273, 4, 1, 8);
+            push_ifd(&mut u32_tiff, 277, 3, 1, 3);
+            push_ifd(&mut u32_tiff, 279, 4, 1, payload_len);
+        }
+        u32_tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = decode_tiff(&u32_tiff, &ResourceBudget::default()).unwrap_err();
+        assert!(
+            matches!(err, ImgError::UnsupportedFeature { .. }),
+            "expected UnsupportedFeature for 32-bit Uint TIFF (planar={is_planar}), got {err:?}"
+        );
+    }
 }

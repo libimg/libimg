@@ -44,7 +44,7 @@ pub use libimg_codec::{decode_qoi, encode_qoi};
 #[cfg(feature = "tiff")]
 pub use libimg_codec::{decode_tiff, decode_tiff_pages, encode_tiff};
 #[cfg(feature = "webp")]
-pub use libimg_codec::{decode_webp, encode_webp};
+pub use libimg_codec::{decode_webp, decode_webp_frames, encode_webp};
 pub use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, BudgetTracker, CANONICAL_TILE_EDGE, CfaPattern, ChannelLayout,
     Cicp, CodecInfo, CodecOrigin, CodecRegistry, ColorInfo, DecodeCapabilities, FormatProbe,
@@ -173,6 +173,7 @@ impl ImgContext {
 
     /// Decode bytes explicitly using `format` under `self.budget`.
     pub fn decode_bytes_as(&self, src: &[u8], format: CodecFormat) -> ImgResult<DecodedImage> {
+        let _ = src;
         match format {
             #[cfg(feature = "png")]
             CodecFormat::Png => decode_png(src, &self.budget),
