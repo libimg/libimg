@@ -1,0 +1,32 @@
+[package]
+name = "libimg-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Python bindings (PyO3 + PEP 3118 buffer protocol) over the Layer-1 libimg API"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Kept opt-in (not in `default`) so `cargo test --workspace` links `libimg-py`
+# against libpython cleanly; enable when building the standalone `libimg`
+# Python extension module (via maturin or `cargo build --features extension-module`).
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+libimg.workspace = true
+pyo3.workspace = true
+
+[dev-dependencies]
+libimg-test.workspace = true
+tempfile.workspace = true
+
+# Intentionally overrides `[workspace.lints.rust] unsafe_code = "forbid"` solely
+# for this PyO3 / PEP 3118 buffer-protocol boundary crate. `src/lib.rs` enforces
+# `#![deny(unsafe_op_in_unsafe_fn)]` and `#![forbid(clippy::undocumented_unsafe_blocks)]`,
+# while all core `libimg-*` crates retain `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "allow"

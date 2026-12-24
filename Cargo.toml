@@ -4,6 +4,7 @@ members = [
     "crates/libimg",
     "crates/libimg-agent",
     "crates/libimg-ffi",
+    "crates/libimg-py",
     "crates/libimg-wasm",
     "crates/libimg-core",
     "crates/libimg-ops",
@@ -51,6 +52,7 @@ libimg-ffi = { path = "crates/libimg-ffi" }
 libimg-hal = { path = "crates/libimg-hal" }
 libimg-io = { path = "crates/libimg-io" }
 libimg-ops = { path = "crates/libimg-ops" }
+libimg-py = { path = "crates/libimg-py" }
 libimg-store = { path = "crates/libimg-store" }
 libimg-test = { path = "crates/libimg-test" }
 libimg-ir = { path = "crates/libimg-ir" }
@@ -61,6 +63,7 @@ libimg-wgpu = { path = "crates/libimg-wgpu" }
 naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 png = "0.18"
 pollster = { version = "0.4", default-features = false }
+pyo3 = "0.30"
 ravif = { version = "0.13", default-features = false }
 rayon = "1.12"
 rusqlite = { version = "0.41", features = ["bundled"] }
