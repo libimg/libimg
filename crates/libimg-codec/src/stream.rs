@@ -651,8 +651,12 @@ pub fn open_seekable_stream_decoder<R: Read + Seek>(
     if report.container == preflight::ContainerKind::Tiff {
         #[cfg(feature = "tiff")]
         {
+            let is_bigtiff = matches!(
+                head.get(..4),
+                Some([b'I', b'I', 43, 0] | [b'M', b'M', 0, 43])
+            );
             reader.seek(SeekFrom::Start(start_pos))?;
-            let dec = TiffStripDecoder::new(reader, report.frames, budget)?;
+            let dec = TiffStripDecoder::new(reader, report.frames, is_bigtiff, budget)?;
             return Ok(SeekableStreamRowDecoder::Tiff(Box::new(dec)));
         }
         #[cfg(not(feature = "tiff"))]
@@ -1389,7 +1393,12 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
         crate::tiff_codec::map_tiff_error(err, budget)
     }
 
-    fn new(reader: R, report_frames: u32, budget: &ResourceBudget) -> ImgResult<Self> {
+    fn new(
+        reader: R,
+        report_frames: u32,
+        is_bigtiff: bool,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Self> {
         use tiff::decoder::{ChunkType, Decoder, Limits};
         use tiff::tags::Tag;
 
@@ -1410,16 +1419,47 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             .map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?
             .with_limits(limits);
 
+        // Inspect raw directory entries instead of `tag_iter()`: `tiff-0.11` ignores
+        // `Limits::ifd_value_size` and eagerly reads/boxes every tag value (32 B/byte
+        // `Vec<Value>` for BYTE/UNDEFINED, strict ASCII validation, and duplicate reads
+        // against `BudgetedRead`). Enforce IFD entry, tile-count, and out-of-line
+        // metadata budgets here (matching `preflight::scan_single_tiff_ifd`) before
+        // `inspect_tiff_page_spec` reads `IccProfile`.
         const TAG_DNG_VERSION: u16 = 50706;
+        let inline_cap: u64 = if is_bigtiff { 8 } else { 4 };
         let mut tag_count = 0u32;
+        let mut metadata_bytes = 0u64;
         let mut has_dng_version = false;
-        for item in decoder.tag_iter() {
-            let (tag, _) = item.map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?;
-            if tag.to_u16() == TAG_DNG_VERSION {
-                has_dng_version = true;
-            }
+        for (tag, entry) in decoder.image_ifd().directory().iter() {
             tag_count = tag_count.saturating_add(1);
             budget.check_ifd_entries(tag_count)?;
+            let tag_id = tag.to_u16();
+            if tag_id == TAG_DNG_VERSION {
+                has_dng_version = true;
+            }
+            let count = entry.count();
+            let is_strip_or_tile_array = preflight::tiff_is_strip_or_tile_array(tag_id);
+            if is_strip_or_tile_array {
+                budget.check_tile_count(count)?;
+            }
+            let type_size = preflight::tiff_field_type_size(entry.field_type().to_u16());
+            let payload_bytes = count.checked_mul(type_size).ok_or_else(|| {
+                ImgError::overflow("tiff_tag_payload_bytes", Some(count), Some(type_size))
+            })?;
+            if payload_bytes > inline_cap
+                && !is_strip_or_tile_array
+                && !preflight::tiff_is_subifd_ptr(tag_id)
+            {
+                budget.check_metadata_bytes(payload_bytes)?;
+                metadata_bytes = metadata_bytes.checked_add(payload_bytes).ok_or_else(|| {
+                    ImgError::overflow(
+                        "tiff_metadata_bytes",
+                        Some(metadata_bytes),
+                        Some(payload_bytes),
+                    )
+                })?;
+                budget.check_metadata_bytes(metadata_bytes)?;
+            }
         }
 
         let (spec, is_l1, is_cmyk) =

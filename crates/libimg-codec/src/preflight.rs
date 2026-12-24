@@ -1049,6 +1049,27 @@ fn scan_tiff_ifd_chain(
     Ok(())
 }
 
+#[inline]
+pub(crate) fn tiff_field_type_size(field_type: u16) -> u64 {
+    match field_type {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 | 13 => 4,
+        5 | 10 | 12 | 16 | 17 | 18 => 8,
+        _ => 1,
+    }
+}
+
+#[inline]
+pub(crate) fn tiff_is_strip_or_tile_array(tag: u16) -> bool {
+    matches!(tag, 273 | 279 | 324 | 325)
+}
+
+#[inline]
+pub(crate) fn tiff_is_subifd_ptr(tag: u16) -> bool {
+    matches!(tag, 330 | 34665 | 34853 | 40965)
+}
+
 fn scan_single_tiff_ifd(
     state: &mut TiffScanState<'_>,
     cur: &mut SafeCursor<'_>,
@@ -1122,13 +1143,7 @@ fn scan_single_tiff_ifd(
             cur.read_array::<4>()?.to_vec()
         };
 
-        let type_size: u64 = match field_type {
-            1 | 2 | 6 | 7 => 1,
-            3 | 8 => 2,
-            4 | 9 | 11 | 13 => 4,
-            5 | 10 | 12 | 16 | 17 | 18 => 8,
-            _ => 1,
-        };
+        let type_size = tiff_field_type_size(field_type);
         let payload_bytes = count.checked_mul(type_size).ok_or_else(|| {
             ImgError::overflow("tiff_tag_payload_bytes", Some(count), Some(type_size))
         })?;
@@ -1202,8 +1217,8 @@ fn scan_single_tiff_ifd(
         };
 
         let tiff_header_bytes: u64 = if state.is_bigtiff { 16 } else { 8 };
-        let is_strip_or_tile_array = matches!(tag, 273 | 279 | 324 | 325);
-        let is_subifd_ptr = matches!(tag, 330 | 34665 | 34853 | 40965);
+        let is_strip_or_tile_array = tiff_is_strip_or_tile_array(tag);
+        let is_subifd_ptr = tiff_is_subifd_ptr(tag);
 
         if is_strip_or_tile_array {
             state.budget.check_tile_count(count)?;

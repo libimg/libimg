@@ -1170,7 +1170,7 @@ mod tests {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                let _ = Command::new("/bin/true").status();
+                let _ = Command::new("true").status();
             }
         });
 

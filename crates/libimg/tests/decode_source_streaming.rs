@@ -339,6 +339,15 @@ fn make_le_tiff_rgb8_leading_ifd(
     out
 }
 
+struct ExtraTiffTag<'a> {
+    tag: u16,
+    ty: u16,
+    count: u32,
+    /// When `Some`, appended after the IFD and its offset is written into the entry.
+    payload: Option<&'a [u8]>,
+    inline_val: [u8; 4],
+}
+
 /// Build a little-endian uncompressed RGB8 TIFF with IFD0 placed AFTER the pixel data
 /// (and optional `leading_pad`), with out-of-line tag values immediately after IFD0.
 fn make_le_tiff_rgb8_trailing_ifd(
@@ -348,6 +357,25 @@ fn make_le_tiff_rgb8_trailing_ifd(
     planar: bool,
     with_dng_version: bool,
     leading_pad: usize,
+) -> Vec<u8> {
+    let dng = [ExtraTiffTag {
+        tag: 50706,
+        ty: 1,
+        count: 4,
+        payload: None,
+        inline_val: [1, 4, 0, 0], // DNGVersion
+    }];
+    let extra = if with_dng_version { &dng[..] } else { &[] };
+    make_le_tiff_rgb8_trailing_ifd_with_tags(w, h, rgb_interleaved, planar, leading_pad, extra)
+}
+
+fn make_le_tiff_rgb8_trailing_ifd_with_tags(
+    w: u32,
+    h: u32,
+    rgb_interleaved: &[u8],
+    planar: bool,
+    leading_pad: usize,
+    extra_tags: &[ExtraTiffTag<'_>],
 ) -> Vec<u8> {
     assert_eq!(rgb_interleaved.len(), (w as usize) * (h as usize) * 3);
     let mut strips: Vec<Vec<u8>> = Vec::new();
@@ -378,7 +406,7 @@ fn make_le_tiff_rgb8_trailing_ifd(
 
     let ifd_off = out.len();
     out[4..8].copy_from_slice(&u32::try_from(ifd_off).unwrap().to_le_bytes());
-    let num_tags: u16 = if with_dng_version { 11 } else { 10 };
+    let num_tags = u16::try_from(10 + extra_tags.len()).unwrap();
     let ifd_end = ifd_off + 2 + (num_tags as usize) * 12 + 4;
     let bps_off = ifd_end;
     let mut cursor = bps_off + 6;
@@ -387,26 +415,41 @@ fn make_le_tiff_rgb8_trailing_ifd(
         let o = cursor;
         cursor += strip_count * 4;
         let c = cursor;
+        cursor += strip_count * 4;
         (Some(o), Some(c))
     } else {
         (None, None)
     };
 
-    out.extend_from_slice(&num_tags.to_le_bytes());
-    push_tiff_entry(&mut out, 256, 4, 1, w.to_le_bytes());
-    push_tiff_entry(&mut out, 257, 4, 1, h.to_le_bytes());
-    push_tiff_entry(&mut out, 258, 3, 3, (bps_off as u32).to_le_bytes());
-    push_tiff_entry(&mut out, 259, 3, 1, short_val(1));
-    push_tiff_entry(&mut out, 262, 3, 1, short_val(2));
     let off_val = offsets_table_off.map_or(strip_offsets[0], |o| o as u32);
-    push_tiff_entry(&mut out, 273, 4, strip_count as u32, off_val.to_le_bytes());
-    push_tiff_entry(&mut out, 277, 3, 1, short_val(3));
-    push_tiff_entry(&mut out, 278, 4, 1, h.to_le_bytes());
     let cnt_val = counts_table_off.map_or(strip_counts[0], |c| c as u32);
-    push_tiff_entry(&mut out, 279, 4, strip_count as u32, cnt_val.to_le_bytes());
-    push_tiff_entry(&mut out, 284, 3, 1, short_val(if planar { 2 } else { 1 }));
-    if with_dng_version {
-        push_tiff_entry(&mut out, 50706, 1, 4, [1, 4, 0, 0]); // DNGVersion
+    let mut entries: Vec<(u16, u16, u32, [u8; 4])> = vec![
+        (256, 4, 1, w.to_le_bytes()),
+        (257, 4, 1, h.to_le_bytes()),
+        (258, 3, 3, (bps_off as u32).to_le_bytes()),
+        (259, 3, 1, short_val(1)),
+        (262, 3, 1, short_val(2)),
+        (273, 4, strip_count as u32, off_val.to_le_bytes()),
+        (277, 3, 1, short_val(3)),
+        (278, 4, 1, h.to_le_bytes()),
+        (279, 4, strip_count as u32, cnt_val.to_le_bytes()),
+        (284, 3, 1, short_val(if planar { 2 } else { 1 })),
+    ];
+    for extra in extra_tags {
+        let val = if let Some(payload) = extra.payload {
+            let off = u32::try_from(cursor).unwrap();
+            cursor += payload.len();
+            off.to_le_bytes()
+        } else {
+            extra.inline_val
+        };
+        entries.push((extra.tag, extra.ty, extra.count, val));
+    }
+    entries.sort_by_key(|e| e.0);
+
+    out.extend_from_slice(&num_tags.to_le_bytes());
+    for (tag, ty, count, val) in entries {
+        push_tiff_entry(&mut out, tag, ty, count, val);
     }
     out.extend_from_slice(&0u32.to_le_bytes());
     for _ in 0..3 {
@@ -418,6 +461,11 @@ fn make_le_tiff_rgb8_trailing_ifd(
         }
         for c in &strip_counts {
             out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for extra in extra_tags {
+        if let Some(payload) = extra.payload {
+            out.extend_from_slice(payload);
         }
     }
     out
@@ -563,7 +611,7 @@ fn decode_source_png_pnm_qoi_parity_stream_and_http_range() {
         assert_eq!(snap4.backward_seeks, 0, "{label} http backward_seeks");
         assert!(h1.max_requested_len() <= PREFLIGHT_HEADER_WINDOW);
 
-        // 5. Unknown-length MockHttpRangeSource with short reads + EINTR in head and tail.
+        // 5. Unknown-length MockHttpRangeSource with short reads + EINTR past the 64 KiB head.
         let h2 = MockHttpRangeSource::new(Arc::clone(&shared))
             .with_unknown_len()
             .with_max_chunk(11_111)
@@ -630,6 +678,20 @@ fn decode_source_seekable_tiff_parity_and_range_telemetry() {
                 "{label} reqs={}",
                 snap1.range_requests
             );
+
+            // Exact-fit max_bytes_read succeeds because directory scanning does not
+            // re-read out-of-line BitsPerSample/StripOffsets/StripByteCounts through
+            // BudgetedRead. (TiffEncoder output additionally writes out-of-line
+            // SampleFormat, read by both tiff::Decoder and inspect_tiff_page_spec.)
+            let exact_ctx = ImgContext::new(ResourceBudget {
+                max_bytes_read: total,
+                ..ResourceBudget::default()
+            })
+            .unwrap();
+            let h_exact = MockHttpRangeSource::new(Arc::clone(&shared));
+            let (d_exact, snap_exact) = exact_ctx.decode_source(&h_exact).unwrap();
+            assert_eq!(d_exact.data, expected.data, "{label} exact-fit data");
+            assert_eq!(snap_exact.bytes_read, total, "{label} exact-fit bytes_read");
         }
 
         // Short-read unknown-length MockHttpRangeSource with EINTR.
@@ -1165,6 +1227,258 @@ fn decode_source_preserves_dng_in_tiff_routing_over_64kib() {
     assert_eq!(got_err, expected_err);
 }
 
+#[test]
+fn decode_source_tiff_directory_metadata_budgets_and_no_eager_tag_reads() {
+    let rgb = vec![0x42u8; 4 * 4 * 3];
+    let pad = PREFLIGHT_HEADER_WINDOW + 64;
+    let default_ctx = ImgContext::default_context().unwrap();
+
+    // (a1) Trailing-IFD TIFF with a real 60 KiB XMP tag (700, BYTE) under
+    //      max_metadata_bytes = 1024 must match decode_bytes and reject.
+    let tight_meta_ctx = ImgContext::new(ResourceBudget {
+        max_metadata_bytes: 1024,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let xmp_60k = vec![b'x'; 60 * 1024];
+    let tiff_xmp_60k = make_le_tiff_rgb8_trailing_ifd_with_tags(
+        4,
+        4,
+        &rgb,
+        false,
+        pad,
+        &[ExtraTiffTag {
+            tag: 700,
+            ty: 1, // BYTE
+            count: xmp_60k.len() as u32,
+            payload: Some(&xmp_60k),
+            inline_val: [0; 4],
+        }],
+    );
+    for (label, err) in [
+        (
+            "decode_bytes",
+            tight_meta_ctx.decode_bytes(&tiff_xmp_60k).unwrap_err(),
+        ),
+        (
+            "decode_source",
+            tight_meta_ctx
+                .decode_source(&MockHttpRangeSource::new(tiff_xmp_60k))
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(
+                err,
+                ImgError::BudgetExceeded {
+                    kind: BudgetKind::MetadataBytes,
+                    limit: 1024,
+                    ..
+                }
+            ),
+            "{label}: expected MetadataBytes, got {err:?}"
+        );
+    }
+
+    // (a2) Cumulative out-of-line metadata across multiple tags (600 + 600 > 1024).
+    let chunk_600 = vec![b'a'; 600];
+    let tiff_cum = make_le_tiff_rgb8_trailing_ifd_with_tags(
+        4,
+        4,
+        &rgb,
+        false,
+        pad,
+        &[
+            ExtraTiffTag {
+                tag: 270,
+                ty: 2, // ASCII
+                count: 600,
+                payload: Some(&chunk_600),
+                inline_val: [0; 4],
+            },
+            ExtraTiffTag {
+                tag: 700,
+                ty: 1, // BYTE
+                count: 600,
+                payload: Some(&chunk_600),
+                inline_val: [0; 4],
+            },
+        ],
+    );
+    assert!(matches!(
+        tight_meta_ctx
+            .decode_source(&MockHttpRangeSource::new(tiff_cum))
+            .unwrap_err(),
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            limit: 1024,
+            ..
+        }
+    ));
+
+    // (a3) Huge-count ASCII/BYTE tags on a ~65 KiB trailing-IFD TIFF reject on
+    //      max_metadata_bytes without eagerly allocating tag values.
+    let one_mib_meta_ctx = ImgContext::new(ResourceBudget {
+        max_metadata_bytes: 1024 * 1024,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    for (label, ctx, tag, ty, count) in [
+        ("ascii_200m", &default_ctx, 270u16, 2u16, 200_000_000u32),
+        ("byte_20m", &default_ctx, 700u16, 1u16, 20_000_000u32),
+        (
+            "byte_8m_1mib_cap",
+            &one_mib_meta_ctx,
+            700u16,
+            1u16,
+            8_000_000u32,
+        ),
+    ] {
+        let bomb = make_le_tiff_rgb8_trailing_ifd_with_tags(
+            4,
+            4,
+            &rgb,
+            false,
+            pad,
+            &[ExtraTiffTag {
+                tag,
+                ty,
+                count,
+                payload: None,
+                inline_val: 8u32.to_le_bytes(),
+            }],
+        );
+        let err = ctx
+            .decode_source(&MockHttpRangeSource::new(bomb))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImgError::BudgetExceeded {
+                    kind: BudgetKind::MetadataBytes,
+                    observed,
+                    ..
+                } if observed == u64::from(count)
+            ),
+            "{label}: expected MetadataBytes({count}), got {err:?}"
+        );
+    }
+
+    // (a4) Trailing-IFD max_tile_count is checked on StripOffsets/StripByteCounts
+    //      (3-plane planar TIFF has 3 strips > max_tile_count = 2).
+    let tight_tile_ctx = ImgContext::new(ResourceBudget {
+        max_tile_count: 2,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let planar_3 = make_le_tiff_rgb8_trailing_ifd(4, 4, &rgb, true, false, pad);
+    assert!(matches!(
+        tight_tile_ctx
+            .decode_source(&MockHttpRangeSource::new(planar_3))
+            .unwrap_err(),
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::TileCount,
+            limit: 2,
+            observed: 3,
+            ..
+        }
+    ));
+
+    // (b1) Valid > 64 KiB TIFF with a 512 KiB XMP tag under max_live_bytes = 8 MiB
+    //      succeeds (no 32 B/byte Vec<Value> boxing -> 16 MiB) and skips reading XMP.
+    let live_8m_ctx = ImgContext::new(ResourceBudget {
+        max_live_bytes: 8 * 1024 * 1024,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let xmp_512k = vec![b' '; 512 * 1024];
+    let tiff_xmp_512k = make_le_tiff_rgb8_trailing_ifd_with_tags(
+        4,
+        4,
+        &rgb,
+        false,
+        pad,
+        &[ExtraTiffTag {
+            tag: 700,
+            ty: 1, // BYTE
+            count: xmp_512k.len() as u32,
+            payload: Some(&xmp_512k),
+            inline_val: [0; 4],
+        }],
+    );
+    let expected = live_8m_ctx.decode_bytes(&tiff_xmp_512k).unwrap();
+    let src = MockHttpRangeSource::new(tiff_xmp_512k.clone());
+    let (decoded, snap) = live_8m_ctx.decode_source(&src).unwrap();
+    assert_eq!(decoded.spec, expected.spec);
+    assert_eq!(decoded.data, expected.data);
+    assert!(
+        snap.bytes_read < (tiff_xmp_512k.len() as u64) / 2,
+        "expected ancillary XMP payload to stay unread: {} of {}",
+        snap.bytes_read,
+        tiff_xmp_512k.len()
+    );
+
+    // (b2) Valid > 64 KiB TIFF with a non-UTF-8, non-NUL-terminated Software (305)
+    //      ASCII tag matches decode_bytes instead of failing on eager tag decoding.
+    let bad_ascii = b"cam\xFF\xFEv1";
+    let tiff_sw = make_le_tiff_rgb8_trailing_ifd_with_tags(
+        4,
+        4,
+        &rgb,
+        false,
+        pad,
+        &[ExtraTiffTag {
+            tag: 305,
+            ty: 2, // ASCII
+            count: bad_ascii.len() as u32,
+            payload: Some(bad_ascii),
+            inline_val: [0; 4],
+        }],
+    );
+    let expected_sw = default_ctx.decode_bytes(&tiff_sw).unwrap();
+    let (decoded_sw, _) = default_ctx
+        .decode_source(&MockHttpRangeSource::new(tiff_sw))
+        .unwrap();
+    assert_eq!(decoded_sw.data, expected_sw.data);
+}
+
+#[test]
+fn decode_source_rejects_truncated_known_len_pnm_and_qoi_upfront() {
+    let ctx = ImgContext::default_context().unwrap();
+    let total_len = PREFLIGHT_HEADER_WINDOW + 4096;
+
+    // P6 claiming 4096x4096 RGB8 (48 MiB) in a 68 KiB known-length source.
+    let mut p6 = b"P6\n4096 4096\n255\n".to_vec();
+    p6.resize(total_len, 0);
+    let expected_p6 = ctx.decode_bytes(&p6).unwrap_err();
+    let p6_src = MockHttpRangeSource::new(p6);
+    assert_eq!(ctx.decode_source(&p6_src).unwrap_err(), expected_p6);
+    assert_eq!(p6_src.total_bytes_read(), PREFLIGHT_HEADER_WINDOW as u64);
+
+    // P4 claiming 8192x8192 (8 MiB packed wire bytes) in a 68 KiB known-length source.
+    let mut p4 = b"P4\n8192 8192\n".to_vec();
+    p4.resize(total_len, 0);
+    let expected_p4 = ctx.decode_bytes(&p4).unwrap_err();
+    let p4_src = MockHttpRangeSource::new(p4);
+    assert_eq!(ctx.decode_source(&p4_src).unwrap_err(), expected_p4);
+    assert_eq!(p4_src.total_bytes_read(), PREFLIGHT_HEADER_WINDOW as u64);
+
+    // QOI claiming 4096x4096 RGB (min 14 + 8 + ceil(16_777_216 / 62) = 270,623 B).
+    let mut qoi = vec![0u8; total_len];
+    qoi[0..4].copy_from_slice(b"qoif");
+    qoi[4..8].copy_from_slice(&4096u32.to_be_bytes());
+    qoi[8..12].copy_from_slice(&4096u32.to_be_bytes());
+    qoi[12] = 3; // RGB
+    qoi[13] = 0; // sRGB
+    qoi[total_len - 1] = 1; // end marker
+    let qoi_src = MockHttpRangeSource::new(qoi);
+    assert!(matches!(
+        ctx.decode_source(&qoi_src).unwrap_err(),
+        ImgError::MalformedContainer { .. }
+    ));
+    assert_eq!(qoi_src.total_bytes_read(), PREFLIGHT_HEADER_WINDOW as u64);
+}
+
 #[cfg(target_os = "linux")]
 mod rss_check {
     use super::*;
@@ -1395,9 +1709,13 @@ mod rss_check {
         }
     }
 
-    fn assert_low_peak_rss<S: ByteSource>(label: &str, src: &S, expected_fill: u8) {
+    fn assert_low_peak_rss<S: ByteSource>(label: &str, warm: &S, src: &S, expected_fill: u8) {
         let payload_len = src.len().unwrap();
         let ctx = ImgContext::default_context().unwrap();
+        // Warm a small (> 64 KiB) streaming decode so first-call `.text` page faults
+        // are excluded from the 32 MiB payload's VmHWM delta.
+        assert!(warm.len().unwrap() > PREFLIGHT_HEADER_WINDOW as u64);
+        drop(ctx.decode_source(warm).unwrap());
         let hwm_before = read_proc_status_bytes("VmHWM:");
         let (decoded, snap) = ctx.decode_source(src).unwrap();
         let hwm_after = read_proc_status_bytes("VmHWM:");
@@ -1426,13 +1744,15 @@ mod rss_check {
         const ENV_KEY: &str = "LIBIMG_M5_RSS_CHILD";
         match std::env::var(ENV_KEY).as_deref() {
             Ok("tiff") => {
+                let warm = VirtualMultiStripTiff::new(1024, 32, 16);
                 let src = VirtualMultiStripTiff::new(1024, 8192, 16);
-                assert_low_peak_rss("tiff_32mib", &src, 0x5A);
+                assert_low_peak_rss("tiff_32mib", &warm, &src, 0x5A);
                 return;
             }
             Ok("png") => {
+                let warm = VirtualStoredPng::new(1024, 8, 4, 0x3C);
                 let src = VirtualStoredPng::new(1024, 8, 1024, 0x3C);
-                assert_low_peak_rss("png_32mib", &src, 0x3C);
+                assert_low_peak_rss("png_32mib", &warm, &src, 0x3C);
                 return;
             }
             _ => {}
@@ -1458,7 +1778,7 @@ mod rss_check {
                     && stdout.contains("RSS_METRICS"),
                 "RSS child ({kind}) failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
             );
-            for line in stdout.lines().filter(|l| l.starts_with("RSS_METRICS")) {
+            for line in stdout.lines().filter(|l| l.contains("RSS_METRICS")) {
                 println!("{line}");
             }
         }

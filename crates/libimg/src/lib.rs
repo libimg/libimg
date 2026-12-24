@@ -458,18 +458,22 @@ impl ImgContext {
             return Ok((decoded, metered.meter().snapshot()));
         }
 
-        let decoded = self.decode_incomplete_source(&metered, preflight.container, head)?;
+        let decoded = self.decode_incomplete_source(&metered, &preflight, head)?;
         Ok((decoded, metered.meter().snapshot()))
     }
 
     fn decode_incomplete_source<S: ByteSource + ?Sized>(
         &self,
         metered: &MeteredSource<BorrowSource<'_, S>>,
-        container: ContainerKind,
+        preflight: &PreflightReport,
         head: Vec<u8>,
     ) -> ImgResult<DecodedImage> {
         #[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
-        if let Some(stream_fmt) = self.sequential_stream_format(container, &head) {
+        if let Some(stream_fmt) = self.sequential_stream_format(preflight.container, &head) {
+            #[cfg(any(feature = "pnm", feature = "qoi"))]
+            if let Some(total) = metered.len() {
+                check_known_len_lower_bound(stream_fmt, head.get(..2), preflight, total)?;
+            }
             let mut reader = PrefixedSourceReader::new(metered, head);
             let res = (|| {
                 let mut decoder = open_stream_decoder(&mut reader, &self.budget)?;
@@ -479,7 +483,7 @@ impl ImgContext {
         }
 
         #[cfg(feature = "tiff")]
-        if container == ContainerKind::Tiff
+        if preflight.container == ContainerKind::Tiff
             && metered.is_seekable()
             && self.should_stream_tiff(&head)
         {
@@ -512,7 +516,7 @@ impl ImgContext {
         }
 
         #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff")))]
-        let _ = container;
+        let _ = preflight;
 
         let full = read_source_bounded_from(metered, &self.budget, head)?;
         self.decode_bytes(&full)
@@ -1329,6 +1333,80 @@ impl<S: ByteSource + ?Sized> std::io::Seek for SeekableSourceReader<'_, S> {
         self.pos = next;
         Ok(next)
     }
+}
+
+/// Reject known-length truncated binary PNM/PAM and QOI payloads before allocating the
+/// full output frame buffer.
+#[cfg(any(feature = "pnm", feature = "qoi"))]
+fn check_known_len_lower_bound(
+    format: CodecFormat,
+    magic: Option<&[u8]>,
+    preflight: &PreflightReport,
+    total_len: u64,
+) -> ImgResult<()> {
+    #[cfg(not(feature = "pnm"))]
+    let _ = magic;
+
+    #[cfg(feature = "pnm")]
+    if format == CodecFormat::Pnm {
+        let min_wire_bytes = match magic {
+            Some(b"P5" | b"P6" | b"P7") => Some(preflight.estimated_live_bytes),
+            Some(b"P4") => match (preflight.width, preflight.height) {
+                (Some(w), Some(h)) => Some(
+                    u64::from(w)
+                        .div_ceil(8)
+                        .checked_mul(u64::from(h))
+                        .ok_or_else(|| {
+                            ImgError::overflow(
+                                "p4_wire_bytes",
+                                Some(u64::from(w)),
+                                Some(u64::from(h)),
+                            )
+                        })?,
+                ),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(min_wire) = min_wire_bytes {
+            let data_offset = preflight.metadata_bytes;
+            let available = total_len.saturating_sub(data_offset);
+            if available < min_wire {
+                return Err(ImgError::malformed_bounds(
+                    "truncated PNM/PAM raster payload",
+                    Some(data_offset),
+                    min_wire,
+                    available,
+                ));
+            }
+        }
+    }
+    #[cfg(feature = "qoi")]
+    if format == CodecFormat::Qoi
+        && let (Some(w), Some(h)) = (preflight.width, preflight.height)
+    {
+        // QOI has a 14-byte header, 8-byte end marker, and QOI_OP_RUN encodes
+        // at most 62 pixels per byte.
+        const QOI_OVERHEAD_BYTES: u64 = 14 + 8;
+        const QOI_MAX_RUN_PIXELS: u64 = 62;
+        let pixels = u64::from(w).checked_mul(u64::from(h)).ok_or_else(|| {
+            ImgError::overflow(
+                "qoi_min_wire_pixels",
+                Some(u64::from(w)),
+                Some(u64::from(h)),
+            )
+        })?;
+        let min_wire = QOI_OVERHEAD_BYTES + pixels.div_ceil(QOI_MAX_RUN_PIXELS);
+        if total_len < min_wire {
+            return Err(ImgError::malformed_bounds(
+                "truncated QOI stream",
+                Some(total_len),
+                min_wire,
+                total_len,
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff"))]
