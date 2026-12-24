@@ -1642,6 +1642,8 @@ struct IsobmffScanState {
     metadata_bytes: u64,
     jxl_header_checked: bool,
     iref_offset: u64,
+    total_iloc_items: u32,
+    total_iloc_extents: u32,
     total_iref_refs: u32,
     dimg_edges: Vec<(u32, u32)>,
     auxl_edges: Vec<(u32, u32)>,
@@ -1776,7 +1778,7 @@ fn scan_isobmff_boxes(
                 state.estimated_live_bytes = state.estimated_live_bytes.max(live);
             }
             b"iloc" => {
-                check_isobmff_iloc(&mut payload, budget)?;
+                check_isobmff_iloc(&mut payload, budget, state)?;
             }
             b"stsz" => {
                 if payload_len >= 12 {
@@ -1828,6 +1830,12 @@ fn scan_isobmff_boxes(
                     }
                 }
             }
+            b"auxC" => {
+                state.metadata_bytes = state
+                    .metadata_bytes
+                    .saturating_add(payload_u64.saturating_sub(4));
+                budget.check_metadata_bytes(state.metadata_bytes)?;
+            }
             b"Exif" | b"xml " => {
                 state.metadata_bytes = state.metadata_bytes.saturating_add(payload_u64);
                 budget.check_metadata_bytes(state.metadata_bytes)?;
@@ -1870,7 +1878,11 @@ fn scan_isobmff_boxes(
     Ok(())
 }
 
-fn check_isobmff_iloc(payload: &mut SafeCursor<'_>, budget: &ResourceBudget) -> ImgResult<()> {
+fn check_isobmff_iloc(
+    payload: &mut SafeCursor<'_>,
+    budget: &ResourceBudget,
+    state: &mut IsobmffScanState,
+) -> ImgResult<()> {
     if payload.remaining() < 6 {
         return Err(ImgError::malformed(
             "truncated iloc box",
@@ -1907,8 +1919,17 @@ fn check_isobmff_iloc(payload: &mut SafeCursor<'_>, budget: &ResourceBudget) -> 
             Some(payload.stream_offset()),
         ));
     };
-    budget.check_ifd_entries(item_count)?;
-    let mut total_extents = 0u32;
+    state.total_iloc_items = state
+        .total_iloc_items
+        .checked_add(item_count)
+        .ok_or_else(|| {
+            ImgError::budget_exceeded(
+                BudgetKind::IfdEntries,
+                u64::from(budget.max_ifd_entries),
+                u64::from(u32::MAX),
+            )
+        })?;
+    budget.check_ifd_entries(state.total_iloc_items)?;
     for _ in 0..item_count {
         let _item_id = if version < 2 {
             u32::from(payload.read_u16_be()?)
@@ -1921,7 +1942,8 @@ fn check_isobmff_iloc(payload: &mut SafeCursor<'_>, budget: &ResourceBudget) -> 
         let _dref = payload.read_u16_be()?;
         let base_offset = read_sized_uint(payload, base_offset_size)?;
         let extent_count = payload.read_u16_be()?;
-        total_extents = total_extents
+        state.total_iloc_extents = state
+            .total_iloc_extents
             .checked_add(u32::from(extent_count))
             .ok_or_else(|| {
                 ImgError::budget_exceeded(
@@ -1930,7 +1952,7 @@ fn check_isobmff_iloc(payload: &mut SafeCursor<'_>, budget: &ResourceBudget) -> 
                     u64::from(u32::MAX),
                 )
             })?;
-        budget.check_ifd_entries(total_extents)?;
+        budget.check_ifd_entries(state.total_iloc_extents)?;
         for _ in 0..extent_count {
             if (version == 1 || version == 2) && index_size > 0 {
                 let _ = read_sized_uint(payload, index_size)?;
@@ -3251,14 +3273,25 @@ fn check_isobmff_iref(
             }
             // Track `dimg` and `auxl` separately so valid premultiplied AVIFs
             // (`auxl: alpha -> primary` plus `prem: primary -> alpha`) are not flagged.
-            match &ref_type {
-                b"dimg" if state.dimg_edges.len() < MAX_PREFLIGHT_IREF_EDGES => {
-                    state.dimg_edges.push((from_id, to_id));
+            // Fail closed past `MAX_PREFLIGHT_IREF_EDGES` even if a caller raises
+            // `max_ifd_entries`, keeping preflight memory strictly `< 64 KiB`.
+            let edge_list = match &ref_type {
+                b"dimg" => Some(&mut state.dimg_edges),
+                b"auxl" => Some(&mut state.auxl_edges),
+                _ => None,
+            };
+            if let Some(list) = edge_list {
+                if list.len() >= MAX_PREFLIGHT_IREF_EDGES {
+                    guard.leave();
+                    return Err(ImgError::budget_exceeded_at(
+                        BudgetKind::IfdEntries,
+                        MAX_PREFLIGHT_IREF_EDGES as u64,
+                        (list.len() as u64).saturating_add(1),
+                        ref_offset,
+                        "ISOBMFF iref edge count exceeds preflight tracking cap",
+                    ));
                 }
-                b"auxl" if state.auxl_edges.len() < MAX_PREFLIGHT_IREF_EDGES => {
-                    state.auxl_edges.push((from_id, to_id));
-                }
-                _ => {}
+                list.push((from_id, to_id));
             }
         }
         guard.leave();
@@ -3283,8 +3316,9 @@ fn check_iref_acyclic(
     edges.sort_unstable();
     edges.dedup();
 
-    // Compact table of unique source nodes with their `(start, end)` slice in `edges`.
-    let mut sources: Vec<(u32, u32, u32)> = Vec::new();
+    // Compact table of unique source nodes with their `(start, end)` slice in `edges`
+    // (`edges.len() <= MAX_PREFLIGHT_IREF_EDGES <= u16::MAX`).
+    let mut sources: Vec<(u32, u16, u16)> = Vec::new();
     let mut i = 0usize;
     while i < edges.len() {
         let from = edges[i].0;
@@ -3292,12 +3326,15 @@ fn check_iref_acyclic(
         while i < edges.len() && edges[i].0 == from {
             i += 1;
         }
-        sources.push((from, start as u32, i as u32));
+        sources.push((from, start as u16, i as u16));
     }
 
     // 0 = unvisited, 1 = on active stack, 2 = finished.
     let mut color = vec![0u8; sources.len()];
-    let mut stack: Vec<(usize, u32)> = Vec::new();
+    // Longest source-node chain starting at each node (1 = points only to leaves),
+    // memoized so decreasing-ID chains cannot bypass `max_depth` via `color == 2`.
+    let mut height = vec![1u16; sources.len()];
+    let mut stack: Vec<(usize, u16)> = Vec::new();
     let mut step = base_step;
 
     for root in 0..sources.len() {
@@ -3307,10 +3344,25 @@ fn check_iref_acyclic(
         color[root] = 1;
         stack.push((root, sources[root].1));
         while let Some((node_idx, edge_idx)) = stack.last_mut() {
-            let end = sources[*node_idx].2;
+            let cur_node = *node_idx;
+            let end = sources[cur_node].2;
             if *edge_idx >= end {
-                color[*node_idx] = 2;
+                color[cur_node] = 2;
+                let child_h = height[cur_node];
                 stack.pop();
+                if let Some(&(parent_idx, _)) = stack.last() {
+                    let cand = child_h.saturating_add(1);
+                    if u32::from(cand) > max_depth {
+                        return Err(ImgError::budget_exceeded_at(
+                            BudgetKind::RecursionDepth,
+                            u64::from(max_depth),
+                            u64::from(cand),
+                            offset,
+                            "ISOBMFF iref reference chain exceeds max_recursion_depth",
+                        ));
+                    }
+                    height[parent_idx] = height[parent_idx].max(cand);
+                }
                 continue;
             }
             let to_id = edges[*edge_idx as usize].1;
@@ -3340,7 +3392,20 @@ fn check_iref_acyclic(
                         color[next_idx] = 1;
                         stack.push((next_idx, sources[next_idx].1));
                     }
-                    _ => {}
+                    _ => {
+                        let child_h = height[next_idx];
+                        let chain_depth = (stack.len() as u32).saturating_add(u32::from(child_h));
+                        if chain_depth > max_depth {
+                            return Err(ImgError::budget_exceeded_at(
+                                BudgetKind::RecursionDepth,
+                                u64::from(max_depth),
+                                u64::from(chain_depth),
+                                offset,
+                                "ISOBMFF iref reference chain exceeds max_recursion_depth",
+                            ));
+                        }
+                        height[cur_node] = height[cur_node].max(child_h.saturating_add(1));
+                    }
                 }
             }
         }
@@ -4465,6 +4530,8 @@ fn preflight_ico(
     let mut best_dims: Option<(u32, u32)> = None;
     let mut max_live = 0u64;
     let mut metadata_bytes = dir_end;
+    let mut payload_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut nested_chunks = 0u64;
 
     for _ in 0..count {
         if !is_complete && cur.remaining() < 16 {
@@ -4473,6 +4540,28 @@ fn preflight_ico(
         let entry_off = cur.stream_offset();
         guard.visit_offset(entry_off)?;
         let entry = parse_ico_entry(&mut cur, dir_end, src.len() as u64, is_complete, budget)?;
+        let range_start = u64::from(entry.image_offset);
+        let range_end = range_start
+            .checked_add(u64::from(entry.image_len))
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "ico_entry_range_end",
+                    Some(range_start),
+                    Some(u64::from(entry.image_len)),
+                )
+            })?;
+        if range_end > range_start {
+            let pos = payload_ranges.partition_point(|&(s, _)| s < range_start);
+            let overlaps_prev = pos > 0 && payload_ranges[pos - 1].1 > range_start;
+            let overlaps_next = pos < payload_ranges.len() && payload_ranges[pos].0 < range_end;
+            if overlaps_prev || overlaps_next {
+                return Err(ImgError::malformed(
+                    "overlapping or duplicate ICO entry payload range",
+                    Some(entry_off),
+                ));
+            }
+            payload_ranges.insert(pos, (range_start, range_end));
+        }
         let mut entry_w = entry.width;
         let mut entry_h = entry.height;
         let mut entry_live = u64::from(entry_w) * u64::from(entry_h) * 4;
@@ -4486,6 +4575,7 @@ fn preflight_ico(
             let payload = &src[start..end];
             if payload.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
                 let png_rep = preflight_png(payload, entry_complete, budget)?;
+                nested_chunks = nested_chunks.saturating_add(png_rep.chunks_or_boxes_inspected);
                 if let (Some(pw), Some(ph)) = (png_rep.width, png_rep.height) {
                     entry_w = pw;
                     entry_h = ph;
@@ -4566,6 +4656,6 @@ fn preflight_ico(
         frames: u32::from(count),
         progressive_scans: 0,
         metadata_bytes,
-        chunks_or_boxes_inspected: guard.steps(),
+        chunks_or_boxes_inspected: guard.steps().saturating_add(nested_chunks),
     })
 }

@@ -177,7 +177,7 @@ pub(crate) fn decode_bmp_dib_for_ico(
     })?;
     let and_slice = dib.get(xor_end..xor_end.saturating_add(and_bytes));
 
-    let apply_and = if hdr.bpp < 32 {
+    let apply_and = if hdr.bpp < 32 || hdr.masks[3] == 0 {
         true
     } else {
         // For 32-bpp BGRA icons, preserve explicit alpha whenever any pixel has non-zero alpha;
@@ -479,7 +479,7 @@ fn decode_bmp_rle(
                     "BMP RLE encoded run exceeds row/image bounds",
                     Some(op_off),
                     w as u64,
-                    (x + n) as u64,
+                    x.saturating_add(n) as u64,
                 ));
             }
             let dst_y = h - 1 - y;
@@ -543,7 +543,7 @@ fn decode_bmp_rle(
                             "BMP RLE absolute run exceeds row/image bounds",
                             Some(op_off),
                             w as u64,
-                            (x + n) as u64,
+                            x.saturating_add(n) as u64,
                         ));
                     }
                     let dst_y = h - 1 - y;

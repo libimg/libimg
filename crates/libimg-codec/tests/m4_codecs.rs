@@ -16,12 +16,12 @@ use libimg_codec::{
     AvifBitDepth, AvifEncodeOptions, CodecFormat, ContainerKind, DecodedImage, IcoEntryInput,
     IcoPayloadFormat, check_container_preflight, decode_auto, decode_avif, decode_bmp, decode_hdr,
     decode_ico, decode_ico_entries, decode_tga, encode_avif, encode_avif_with_options, encode_bmp,
-    encode_format, encode_hdr, encode_ico, encode_ico_entries, encode_tga, is_avif_brand,
-    sniff_container,
+    encode_format, encode_hdr, encode_ico, encode_ico_entries, encode_png, encode_tga,
+    is_avif_brand, sniff_container,
 };
 use libimg_core::{
-    AlphaMode, BitDepth, ChannelLayout, DecodeCapabilities, ImageSpec, ImgError, PixelFormat,
-    Primaries, ResourceBudget, SampleType, TransferFn,
+    AlphaMode, BitDepth, BudgetKind, ChannelLayout, DecodeCapabilities, ImageSpec, ImgError,
+    PixelFormat, Primaries, ResourceBudget, SampleType, TransferFn,
 };
 
 fn pattern_rgb(w: u32, h: u32) -> Vec<u8> {
@@ -1355,8 +1355,22 @@ fn avif_roundtrip_8bit_alpha_10bit_and_mono() {
     assert_eq!(dec_u16.spec.format.layout, ChannelLayout::Rgba);
     let s_out = dec_u16.samples_u16().unwrap();
     assert!(s_out.iter().all(|&v| v <= 1023));
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let base = (y * w as usize + x) * 4;
+            let exp = [(x * 60) as i32, (y * 60) as i32, 512, 768];
+            for c in 0..4 {
+                assert!(
+                    (i32::from(s_out[base + c]) - exp[c]).abs() <= 40,
+                    "10-bit U16 mismatch at ({x},{y}) c={c}: got {} exp {}",
+                    s_out[base + c],
+                    exp[c]
+                );
+            }
+        }
+    }
 
-    // U16 input with explicit AvifBitDepth::Eight honors 8-bit output
+    // U16 input with explicit AvifBitDepth::Eight honors 8-bit output & RGBA values
     let avif_u16_to_8 = encode_avif_with_options(
         &spec_u16,
         &u16_bytes,
@@ -1370,7 +1384,20 @@ fn avif_roundtrip_8bit_alpha_10bit_and_mono() {
     .unwrap();
     let dec_u16_to_8 = decode_avif(&avif_u16_to_8, &budget).unwrap();
     assert_eq!(dec_u16_to_8.spec.format, PixelFormat::RGBA8);
-    assert!((i32::from(s_out[3]) - 768).abs() <= 40);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let base = (y * w as usize + x) * 4;
+            let exp10 = [(x * 60) as i32, (y * 60) as i32, 512, 768];
+            for (c, &e10) in exp10.iter().enumerate() {
+                let exp8 = (e10 * 255 + 511) / 1023;
+                assert!(
+                    (i32::from(dec_u16_to_8.data[base + c]) - exp8).abs() <= 16,
+                    "U16->8-bit mismatch at ({x},{y}) c={c}: got {} exp {exp8}",
+                    dec_u16_to_8.data[base + c]
+                );
+            }
+        }
+    }
 
     // encode_format dispatch smoke for Gray8
     let gray_img = DecodedImage::new(
@@ -1557,4 +1584,448 @@ fn avif_grid_and_b7_bombs() {
     assert!(
         encode_avif_with_options(&s8, &[0; 192], AvifEncodeOptions { speed: 0, ..opts }).is_err()
     );
+}
+
+fn ipma_v0(entries: &[(u16, &[(bool, u8)])]) -> Vec<u8> {
+    let mut body = (entries.len() as u32).to_be_bytes().to_vec();
+    for &(item_id, assocs) in entries {
+        body.extend_from_slice(&item_id.to_be_bytes());
+        body.push(assocs.len() as u8);
+        for &(essential, idx) in assocs {
+            body.push(if essential { 0x80 | idx } else { idx });
+        }
+    }
+    full_box(b"ipma", 0, 0, &body)
+}
+
+#[test]
+fn avif_budget_amplification_metadata_and_cicp_guards() {
+    let budget = ResourceBudget::default();
+    let opts = AvifEncodeOptions {
+        quality: 90.0,
+        alpha_quality: 90.0,
+        speed: 10,
+        bit_depth: AvifBitDepth::Eight,
+    };
+    let s8 = ImageSpec::new(8, 8, PixelFormat::RGB8).unwrap();
+    let red_avif = encode_avif_with_options(&s8, &[240, 20, 20].repeat(64), opts).unwrap();
+    let red_obu = extract_mdat_payload(&red_avif);
+
+    // P1-3(b): decoded RGB Cicp reports Identity matrix (0) and full_range = true,
+    // even when the container colr nclx specifies BT.601 (6) limited-range.
+    let nclx_601_limited = mp4_box(b"colr", b"nclx\x00\x01\x00\x0d\x00\x06\x00");
+    let mut iinf1 = 1u16.to_be_bytes().to_vec();
+    iinf1.extend_from_slice(&infe_v2(1, b"av01"));
+    let mut iprp_body = mp4_box(b"ipco", &nclx_601_limited);
+    iprp_body.extend_from_slice(&ipma_v0(&[(1, &[(false, 1)])]));
+    let mut m = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+    m.extend_from_slice(&full_box(b"iinf", 0, 0, &iinf1));
+    m.extend_from_slice(&build_idat_iloc(&[(1, 0, red_obu.len() as u32)]));
+    m.extend_from_slice(&mp4_box(b"iprp", &iprp_body));
+    m.extend_from_slice(&mp4_box(b"idat", &red_obu));
+    let mut cicp_avif = ftyp_box(b"avif", &[*b"mif1"]);
+    cicp_avif.extend_from_slice(&full_box(b"meta", 0, 0, &m));
+    let dec_cicp = decode_avif(&cicp_avif, &budget).unwrap();
+    let cicp = dec_cicp.spec.color.cicp.expect("cicp present");
+    assert_eq!(cicp.matrix_coefficients, 0);
+    assert!(cicp.full_range);
+
+    // P1-1(a): nested 1x2 grids G1 -> [leaf, G2], G2 -> [leaf, leaf] (each 8x8 RGB = 192 B).
+    // Peak live is G1 canvas (192) + G2 canvas (192) + leaf (192) = 576 B.
+    let grid_1x2 = [0u8, 0, 0, 1, 0, 8, 0, 8];
+    let mut idat = grid_1x2.to_vec();
+    let off_leaf = idat.len() as u32;
+    idat.extend_from_slice(&red_obu);
+    let mut iinf3 = 3u16.to_be_bytes().to_vec();
+    iinf3.extend_from_slice(&infe_v2(1, b"grid"));
+    iinf3.extend_from_slice(&infe_v2(2, b"grid"));
+    iinf3.extend_from_slice(&infe_v2(3, b"av01"));
+    let mut iref_b = iref_entry_v0(b"dimg", 1, &[3, 2]);
+    iref_b.extend_from_slice(&iref_entry_v0(b"dimg", 2, &[3, 3]));
+    let mut nm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+    nm.extend_from_slice(&full_box(b"iinf", 0, 0, &iinf3));
+    nm.extend_from_slice(&build_idat_iloc(&[
+        (1, 0, grid_1x2.len() as u32),
+        (2, 0, grid_1x2.len() as u32),
+        (3, off_leaf, red_obu.len() as u32),
+    ]));
+    nm.extend_from_slice(&full_box(b"iref", 0, 0, &iref_b));
+    nm.extend_from_slice(&mp4_box(b"idat", &idat));
+    let mut nested_grid = ftyp_box(b"avif", &[*b"mif1"]);
+    nested_grid.extend_from_slice(&full_box(b"meta", 0, 0, &nm));
+    let tight_384 = ResourceBudget {
+        max_live_bytes: 384, // fits 2 * 192, not 3 * 192
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        decode_avif(&nested_grid, &tight_384),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
+    let fit_576 = ResourceBudget {
+        max_live_bytes: 576,
+        ..ResourceBudget::default()
+    };
+    assert!(decode_avif(&nested_grid, &fit_576).is_ok());
+
+    // P1-1(a): color + alpha + out peak live check (8x8 RGBA: 192 + 64 + 256 = 512 B).
+    let s8a = ImageSpec::new(8, 8, PixelFormat::RGBA8).unwrap();
+    let rgba_avif = encode_avif_with_options(&s8a, &[200, 10, 10, 128].repeat(64), opts).unwrap();
+    assert!(matches!(
+        decode_avif(
+            &rgba_avif,
+            &ResourceBudget {
+                max_live_bytes: 511,
+                ..ResourceBudget::default()
+            }
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
+    assert!(
+        decode_avif(
+            &rgba_avif,
+            &ResourceBudget {
+                max_live_bytes: 512,
+                ..ResourceBudget::default()
+            }
+        )
+        .is_ok()
+    );
+
+    // P1-1(b): ispe-less B2 ratio bomb via 1024x1024 OBU_SEQUENCE_HEADER (3 MiB from ~120 B)
+    // profile=0(3), still=1(1), reduced=1(1), level=0(5), w_bits-1=9(4), h_bits-1=9(4),
+    // max_w-1=1023(10), max_h-1=1023(10) -> 38 bits
+    let seq_1024 = [0b0001_1000, 0b0010_0110, 0b0111_1111, 0xFF, 0b1111_1100];
+    let mut obu_1024 = vec![0x0A, seq_1024.len() as u8];
+    obu_1024.extend_from_slice(&seq_1024);
+    let mut b2m = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+    b2m.extend_from_slice(&full_box(b"iinf", 0, 0, &iinf1));
+    b2m.extend_from_slice(&build_idat_iloc(&[(1, 0, obu_1024.len() as u32)]));
+    b2m.extend_from_slice(&mp4_box(b"idat", &obu_1024));
+    let mut b2_av01 = ftyp_box(b"avif", &[]);
+    b2_av01.extend_from_slice(&full_box(b"meta", 0, 0, &b2m));
+    assert!(matches!(
+        decode_avif(&b2_av01, &budget),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::DecompressedRatio,
+            ..
+        })
+    ));
+
+    // P1-1(b): ispe-less B2 ratio bomb via ImageGrid descriptor (1024x1024 = 3 MiB from ~120 B)
+    let big_grid = [0u8, 0, 0, 0, 0x04, 0x00, 0x04, 0x00];
+    let mut iinf_g = 1u16.to_be_bytes().to_vec();
+    iinf_g.extend_from_slice(&infe_v2(1, b"grid"));
+    let mut gm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+    gm.extend_from_slice(&full_box(b"iinf", 0, 0, &iinf_g));
+    gm.extend_from_slice(&build_idat_iloc(&[(1, 0, big_grid.len() as u32)]));
+    gm.extend_from_slice(&mp4_box(b"idat", &big_grid));
+    let mut b2_grid = ftyp_box(b"avif", &[]);
+    b2_grid.extend_from_slice(&full_box(b"meta", 0, 0, &gm));
+    assert!(matches!(
+        decode_avif(&b2_grid, &budget),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::DecompressedRatio,
+            ..
+        })
+    ));
+
+    // P1-2(a): sibling zero-sized iloc boxes (2 * 2048 extents) rejected in preflight,
+    // and single 2048-extent iloc rejected under max_live_bytes = 1024 in decode_avif.
+    let zero_iloc = |item_id: u16, ext_count: u16| {
+        let mut b = vec![0u8, 0]; // offset_size=length_size=base_offset_size=0
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&item_id.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes()); // dref=0
+        b.extend_from_slice(&ext_count.to_be_bytes());
+        full_box(b"iloc", 0, 0, &b)
+    };
+    let mut dup_iloc_meta = zero_iloc(1, 2048);
+    dup_iloc_meta.extend_from_slice(&zero_iloc(2, 2048));
+    let mut dup_iloc = ftyp_box(b"avif", &[]);
+    dup_iloc.extend_from_slice(&full_box(b"meta", 0, 0, &dup_iloc_meta));
+    assert!(matches!(
+        check_container_preflight(&dup_iloc, &budget),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::IfdEntries,
+            ..
+        })
+    ));
+    let mut one_iloc = ftyp_box(b"avif", &[]);
+    one_iloc.extend_from_slice(&full_box(b"meta", 0, 0, &zero_iloc(1, 2048)));
+    assert!(matches!(
+        decode_avif(
+            &one_iloc,
+            &ResourceBudget {
+                max_live_bytes: 1024,
+                ..ResourceBudget::default()
+            }
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
+    // Duplicate small iinf / iloc / iref rejected in decode_avif
+    for dup_box in [
+        full_box(b"iinf", 0, 0, &0u16.to_be_bytes()),
+        zero_iloc(1, 0),
+        full_box(b"iref", 0, 0, &[]),
+    ] {
+        let mut dm = dup_box.clone();
+        dm.extend_from_slice(&dup_box);
+        let mut f = ftyp_box(b"avif", &[]);
+        f.extend_from_slice(&full_box(b"meta", 0, 0, &dm));
+        let err = decode_avif(&f, &budget).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "got: {err}");
+    }
+    // Cumulative ipma associations across multiple ipma boxes
+    let mut multi_ipma = mp4_box(b"ipco", &mp4_box(b"pasp", &[0, 0, 0, 1, 0, 0, 0, 1]));
+    let ten = [(false, 1u8); 10];
+    multi_ipma.extend_from_slice(&ipma_v0(&[(1, &ten)]));
+    multi_ipma.extend_from_slice(&ipma_v0(&[(1, &ten)]));
+    let mut ipma_f = ftyp_box(b"avif", &[]);
+    ipma_f.extend_from_slice(&full_box(b"meta", 0, 0, &mp4_box(b"iprp", &multi_ipma)));
+    assert!(matches!(
+        decode_avif(
+            &ipma_f,
+            &ResourceBudget {
+                max_ifd_entries: 16,
+                ..ResourceBudget::default()
+            }
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::IfdEntries,
+            ..
+        })
+    ));
+
+    // P1-2(b): > 1 irot or > 1 imir per item rejected
+    for prop in [mp4_box(b"irot", &[1]), mp4_box(b"imir", &[1])] {
+        let mut ip = mp4_box(b"ipco", &prop);
+        ip.extend_from_slice(&ipma_v0(&[(1, &[(true, 1), (true, 1)])]));
+        let mut tm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+        tm.extend_from_slice(&full_box(b"iinf", 0, 0, &iinf1));
+        tm.extend_from_slice(&build_idat_iloc(&[(1, 0, red_obu.len() as u32)]));
+        tm.extend_from_slice(&mp4_box(b"iprp", &ip));
+        tm.extend_from_slice(&mp4_box(b"idat", &red_obu));
+        let mut tf = ftyp_box(b"avif", &[]);
+        tf.extend_from_slice(&full_box(b"meta", 0, 0, &tm));
+        assert!(decode_avif(&tf, &budget).is_err());
+    }
+
+    // P1-2(c): oversized auxC rejected under max_metadata_bytes = 16
+    let big_auxc = full_box(b"auxC", 0, 0, &[b'a'; 64]);
+    let mut auxc_f = ftyp_box(b"avif", &[]);
+    auxc_f.extend_from_slice(&full_box(
+        b"meta",
+        0,
+        0,
+        &mp4_box(b"iprp", &mp4_box(b"ipco", &big_auxc)),
+    ));
+    assert!(matches!(
+        decode_avif(
+            &auxc_f,
+            &ResourceBudget {
+                max_metadata_bytes: 16,
+                ..ResourceBudget::default()
+            }
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+
+    // P2-1: decreasing-ID iref chain 100 -> 99 -> ... -> 1 rejected in preflight,
+    // and > 2048 dimg edges fail closed even when max_ifd_entries is raised.
+    let mut dec_chain = Vec::new();
+    for id in (2u16..=100).rev() {
+        dec_chain.extend_from_slice(&iref_entry_v0(b"dimg", id, &[id - 1]));
+    }
+    let mut chain_f = ftyp_box(b"avif", &[]);
+    chain_f.extend_from_slice(&full_box(
+        b"meta",
+        0,
+        0,
+        &full_box(b"iref", 0, 0, &dec_chain),
+    ));
+    assert!(matches!(
+        check_container_preflight(&chain_f, &budget),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::RecursionDepth,
+            ..
+        })
+    ));
+    let many_targets: Vec<u16> = (2u16..=2050).collect(); // 2049 edges
+    let mut many_f = ftyp_box(b"avif", &[]);
+    many_f.extend_from_slice(&full_box(
+        b"meta",
+        0,
+        0,
+        &full_box(b"iref", 0, 0, &iref_entry_v0(b"dimg", 1, &many_targets)),
+    ));
+    assert!(matches!(
+        check_container_preflight(
+            &many_f,
+            &ResourceBudget {
+                max_ifd_entries: 4096,
+                ..ResourceBudget::default()
+            }
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::IfdEntries,
+            ..
+        })
+    ));
+
+    // P2-4(a): unrelated non-alpha auxl item with essential unknown property is ignored
+    let mut ipco_aux = full_box(b"auxC", 0, 0, b"urn:example:gainmap\0");
+    ipco_aux.extend_from_slice(&mp4_box(b"zzzz", &[1, 2, 3, 4]));
+    let mut iprp_aux = mp4_box(b"ipco", &ipco_aux);
+    iprp_aux.extend_from_slice(&ipma_v0(&[(2, &[(false, 1), (true, 2)])]));
+    let mut iinf2 = 2u16.to_be_bytes().to_vec();
+    iinf2.extend_from_slice(&infe_v2(1, b"av01"));
+    iinf2.extend_from_slice(&infe_v2(2, b"av01"));
+    let mut am = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+    am.extend_from_slice(&full_box(b"iinf", 0, 0, &iinf2));
+    am.extend_from_slice(&build_idat_iloc(&[(1, 0, red_obu.len() as u32)]));
+    am.extend_from_slice(&full_box(b"iref", 0, 0, &iref_entry_v0(b"auxl", 2, &[1])));
+    am.extend_from_slice(&mp4_box(b"iprp", &iprp_aux));
+    am.extend_from_slice(&mp4_box(b"idat", &red_obu));
+    let mut aux_f = ftyp_box(b"avif", &[]);
+    aux_f.extend_from_slice(&full_box(b"meta", 0, 0, &am));
+    let dec_aux = decode_avif(&aux_f, &budget).unwrap();
+    assert_eq!(dec_aux.spec.format, PixelFormat::RGB8);
+
+    // P2-4(b): grid tile without its own colr nclx inherits parent grid's colr nclx
+    let grid_1x1 = [0u8, 0, 0, 0, 0, 8, 0, 8];
+    let mut g_idat = grid_1x1.to_vec();
+    g_idat.extend_from_slice(&red_obu);
+    let mut iinf_gt = 2u16.to_be_bytes().to_vec();
+    iinf_gt.extend_from_slice(&infe_v2(1, b"grid"));
+    iinf_gt.extend_from_slice(&infe_v2(2, b"av01"));
+    let mut iprp_g = mp4_box(b"ipco", &nclx_601_limited);
+    iprp_g.extend_from_slice(&ipma_v0(&[(1, &[(false, 1)])]));
+    let mut gnm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+    gnm.extend_from_slice(&full_box(b"iinf", 0, 0, &iinf_gt));
+    gnm.extend_from_slice(&build_idat_iloc(&[
+        (1, 0, grid_1x1.len() as u32),
+        (2, grid_1x1.len() as u32, red_obu.len() as u32),
+    ]));
+    gnm.extend_from_slice(&full_box(b"iref", 0, 0, &iref_entry_v0(b"dimg", 1, &[2])));
+    gnm.extend_from_slice(&mp4_box(b"iprp", &iprp_g));
+    gnm.extend_from_slice(&mp4_box(b"idat", &g_idat));
+    let mut grid_nclx = ftyp_box(b"avif", &[]);
+    grid_nclx.extend_from_slice(&full_box(b"meta", 0, 0, &gnm));
+    let dec_gn = decode_avif(&grid_nclx, &budget).unwrap();
+    assert_eq!(dec_gn.data, dec_cicp.data);
+    assert_ne!(dec_gn.data, dec_aux.data);
+}
+
+#[test]
+fn ico_overlap_tie_bitfields_and_hdr_exponent_guards() {
+    let budget = ResourceBudget::default();
+
+    // P2-2: overlapping/duplicate ICO entry payload ranges rejected in preflight
+    let s1 = ImageSpec::new(2, 2, PixelFormat::RGBA8).unwrap();
+    let png = encode_png(&s1, &[255, 0, 0, 255].repeat(4)).unwrap();
+    let mut dup_ico = Vec::new();
+    dup_ico.extend_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let off = 6u32 + 32;
+    for _ in 0..2 {
+        dup_ico.extend_from_slice(&[2, 2, 0, 0, 1, 0, 32, 0]);
+        dup_ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        dup_ico.extend_from_slice(&off.to_le_bytes());
+    }
+    dup_ico.extend_from_slice(&png);
+    assert!(check_container_preflight(&dup_ico, &budget).is_err());
+    assert!(decode_ico_entries(&dup_ico, &budget).is_err());
+
+    // P2-2: cumulative decompressed ratio check across disjoint ICO entries (> 64 KiB total)
+    let s128 = ImageSpec::new(128, 128, PixelFormat::RGBA8).unwrap();
+    let zeros = vec![0u8; 128 * 128 * 4];
+    let two_ico = encode_ico_entries(&[
+        IcoEntryInput {
+            spec: &s128,
+            data: &zeros,
+            payload: IcoPayloadFormat::Png,
+        },
+        IcoEntryInput {
+            spec: &s128,
+            data: &zeros,
+            payload: IcoPayloadFormat::Png,
+        },
+    ])
+    .unwrap();
+    assert!(matches!(
+        decode_ico_entries(
+            &two_ico,
+            &ResourceBudget {
+                max_decompressed_ratio: 100,
+                ..ResourceBudget::default()
+            }
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::DecompressedRatio,
+            ..
+        })
+    ));
+
+    // P2-3: 32-bpp BI_BITFIELDS ICO DIB with zero alpha mask (dib_size=40) applies 1-bit AND mask
+    let mut dib = Vec::new();
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&2i32.to_le_bytes());
+    dib.extend_from_slice(&2i32.to_le_bytes()); // doubled height: 2 * 1
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+    dib.extend_from_slice(&[0u8; 20]);
+    for m in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF] {
+        dib.extend_from_slice(&m.to_le_bytes());
+    }
+    dib.extend_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0]); // XOR: red, green (BGR0)
+    dib.extend_from_slice(&[0b1000_0000, 0, 0, 0]); // AND: px0 transparent, px1 opaque
+    let mut bf_ico = vec![0, 0, 1, 0, 1, 0, 2, 1, 0, 0, 1, 0, 32, 0];
+    bf_ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+    bf_ico.extend_from_slice(&22u32.to_le_bytes());
+    bf_ico.extend_from_slice(&dib);
+    assert_eq!(
+        decode_ico(&bf_ico, &budget).unwrap().data,
+        vec![255, 0, 0, 0, 0, 255, 0, 255]
+    );
+
+    // P3-2: 2-way tie picks the first entry (matching preflight_ico)
+    let red = [255u8, 0, 0, 255].repeat(4);
+    let blue = [0u8, 0, 255, 255].repeat(4);
+    let tie_ico = encode_ico_entries(&[
+        IcoEntryInput {
+            spec: &s1,
+            data: &red,
+            payload: IcoPayloadFormat::Png,
+        },
+        IcoEntryInput {
+            spec: &s1,
+            data: &blue,
+            payload: IcoPayloadFormat::Png,
+        },
+    ])
+    .unwrap();
+    assert_eq!(decode_ico(&tie_ico, &budget).unwrap().data, red);
+
+    // P3-3: HDR RGBE exponent for value just below 2^64 does not round up (biased = 64 + 128 = 192)
+    let near_pow2 = f32::from_bits(2.0_f32.powi(64).to_bits() - 1);
+    let f32_fmt =
+        PixelFormat::new(ChannelLayout::Rgb, SampleType::F32, BitDepth::B32, false).unwrap();
+    let px: Vec<u8> = [near_pow2; 3]
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect();
+    let hdr = encode_hdr(&ImageSpec::new(1, 1, f32_fmt).unwrap(), &px).unwrap();
+    assert_eq!(&hdr[hdr.len() - 4..], &[255, 255, 255, 192]);
 }

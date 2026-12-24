@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use libimg_codec::{CodecFormat, DecodedImage};
 use libimg_core::{
-    AlphaMode, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec, ImgError, PixelFormat,
-    ResourceBudget, SampleType,
+    AlphaMode, BitDepth, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec, ImgError,
+    PixelFormat, ResourceBudget, SampleType,
 };
 use libimg_hal::ExecutionStats;
 use libimg_io::{FileSource, IoSnapshot};
@@ -785,6 +785,41 @@ fn adapt_for_encode(
     };
 
     if !needs_convert {
+        // Sub-16-bit `U16` samples (e.g. 10-bit AVIF in `0..=1023`) must be scaled to
+        // full-range `BitDepth::B16` for PNG/PNM/TIFF encoders, which expect `0..=65535`.
+        if matches!(
+            target,
+            CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Tiff
+        ) && img.spec.format.sample_type == SampleType::U16
+            && img.spec.format.bit_depth != BitDepth::B16
+        {
+            let target_fmt = PixelFormat::new(
+                img.spec.format.layout,
+                SampleType::U16,
+                BitDepth::B16,
+                false,
+            )
+            .map_err(AgentError::from)?;
+            let mut target_spec = ImageSpec::new(img.spec.width, img.spec.height, target_fmt)
+                .map_err(AgentError::from)?;
+            target_spec.color = img.spec.color.clone();
+            target_spec.frame_count = 1;
+            let img_bytes = img.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+            let out_bytes = target_spec.buffer_bytes_u64().map_err(AgentError::from)?;
+            budget
+                .check_alloc_bytes(img_bytes.saturating_add(out_bytes))
+                .map_err(AgentError::from)?;
+            let bits = u32::from(img.spec.format.bit_depth.bits().clamp(1, 16));
+            let src_max = (1u64 << bits) - 1;
+            let mut scaled = Vec::with_capacity(img.data.len());
+            for chunk in img.data.chunks_exact(2) {
+                let v = u64::from(u16::from_ne_bytes([chunk[0], chunk[1]])).min(src_max);
+                let s = ((v * 65_535 + src_max / 2) / src_max) as u16;
+                scaled.extend_from_slice(&s.to_ne_bytes());
+            }
+            return DecodedImage::new(target_spec, DecodeCapabilities::default(), scaled)
+                .map_err(AgentError::from);
+        }
         return Ok(img.clone());
     }
 

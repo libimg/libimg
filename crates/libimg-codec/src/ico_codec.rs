@@ -190,15 +190,15 @@ fn normalize_to_rgba8(img: DecodedImage, budget: &ResourceBudget) -> ImgResult<D
 /// Ranks entries by `(bits_per_pixel, width * height)` (matching `image` 0.25). Use
 /// [`decode_ico_entries`] to decode every entry in directory order.
 pub fn decode_ico(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
-    let mut entries = read_ico_directory(src, budget)?;
-    let mut best = entries
-        .pop()
+    let mut iter = read_ico_directory(src, budget)?.into_iter();
+    let mut best = iter
+        .next()
         .ok_or_else(|| ImgError::malformed("ICO container has no entries", Some(4)))?;
     let mut best_score = (
         best.bits_per_pixel,
         u64::from(best.width) * u64::from(best.height),
     );
-    for entry in entries {
+    for entry in iter {
         let score = (
             entry.bits_per_pixel,
             u64::from(entry.width) * u64::from(entry.height),
@@ -228,6 +228,11 @@ pub fn decode_ico_entries(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<
         }
         let mut entry_budget = budget.clone();
         entry_budget.max_live_bytes = remaining;
+        let entry_est = u64::from(entry.width) * u64::from(entry.height) * 4;
+        let est_total = cumulative_bytes.saturating_add(entry_est);
+        if est_total > 64 * 1024 {
+            budget.check_decompressed_ratio(src.len() as u64, est_total)?;
+        }
         let img = decode_ico_entry(src, entry, &entry_budget)?;
         cumulative_bytes = cumulative_bytes
             .checked_add(img.data.len() as u64)
@@ -239,6 +244,9 @@ pub fn decode_ico_entries(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<
                 )
             })?;
         budget.check_alloc_bytes(cumulative_bytes)?;
+        if cumulative_bytes > 64 * 1024 {
+            budget.check_decompressed_ratio(src.len() as u64, cumulative_bytes)?;
+        }
         images.push(img);
     }
     Ok(images)

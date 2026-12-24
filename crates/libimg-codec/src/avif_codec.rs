@@ -93,7 +93,7 @@ enum ItemProperty<'a> {
     Av1C(&'a [u8]),
     ColrNclx(NclxColor),
     ColrIcc(&'a [u8]),
-    AuxC(String),
+    AuxC(&'a str),
     Pixi(u8),
     Irot(u8),
     Imir(u8),
@@ -119,6 +119,15 @@ struct AvifMeta<'a> {
     auxl: Vec<(u32, u32)>,
     prem: HashSet<(u32, u32)>,
     metadata_bytes: u64,
+    saw_iinf: bool,
+    saw_iloc: bool,
+    saw_iref: bool,
+    total_iinf_items: u32,
+    total_iloc_items: u32,
+    total_iloc_extents: u32,
+    total_ipma_entries: u32,
+    total_ipma_assocs: u32,
+    total_iref_refs: u32,
 }
 
 #[derive(Default)]
@@ -127,7 +136,6 @@ struct ResolvedProps<'a> {
     av1c: Option<&'a [u8]>,
     nclx: Option<NclxColor>,
     icc: Option<&'a [u8]>,
-    aux_type: Option<&'a str>,
     max_pixi_bits: Option<u8>,
     transforms: Vec<Transform>,
 }
@@ -140,9 +148,59 @@ enum Transform {
     Mirror(u8),
 }
 
+const RATIO_CHECK_MIN_BYTES: u64 = 64 * 1024;
+
+fn check_ratio(budget: &ResourceBudget, compressed_len: u64, decompressed: u64) -> ImgResult<()> {
+    if decompressed > RATIO_CHECK_MIN_BYTES {
+        budget.check_decompressed_ratio(compressed_len, decompressed)?;
+    }
+    Ok(())
+}
+
+fn remaining_budget(budget: &ResourceBudget, held_bytes: u64) -> ImgResult<ResourceBudget> {
+    let remaining = budget.max_live_bytes.saturating_sub(held_bytes);
+    if remaining == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            held_bytes.saturating_add(1),
+        ));
+    }
+    let mut child = budget.clone();
+    child.max_live_bytes = remaining;
+    Ok(child)
+}
+
+fn add_ifd_entries(total: &mut u32, delta: u32, budget: &ResourceBudget) -> ImgResult<()> {
+    *total = total.checked_add(delta).ok_or_else(|| {
+        ImgError::budget_exceeded(
+            BudgetKind::IfdEntries,
+            u64::from(budget.max_ifd_entries),
+            u64::from(u32::MAX),
+        )
+    })?;
+    budget.check_ifd_entries(*total)
+}
+
 enum RasterSamples {
     U8(Vec<u8>),
     U16(Vec<u16>),
+}
+
+impl RasterSamples {
+    fn byte_len(&self) -> u64 {
+        match self {
+            Self::U8(v) => v.len() as u64,
+            Self::U16(v) => (v.len() as u64).saturating_mul(2),
+        }
+    }
+}
+
+struct DecodeCtx<'a> {
+    src: &'a [u8],
+    meta: &'a AvifMeta<'a>,
+    active: HashSet<u32>,
+    tile_steps: u64,
 }
 
 struct DecodedRgb {
@@ -191,17 +249,14 @@ pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
         .primary_item_id
         .ok_or_else(|| ImgError::malformed("AVIF meta box missing pitm primary item", None))?;
 
-    let mut active = HashSet::new();
-    let mut tile_steps = 0u64;
-    let color = decode_rgb_item(
+    let mut ctx = DecodeCtx {
         src,
-        &meta,
-        primary_id,
-        budget,
-        &mut active,
-        0,
-        &mut tile_steps,
-    )?;
+        meta: &meta,
+        active: HashSet::new(),
+        tile_steps: 0,
+    };
+    let color = decode_rgb_item(&mut ctx, primary_id, budget, 0, None)?;
+    let color_bytes = color.samples.byte_len();
 
     let alpha_id = find_alpha_item(&meta, primary_id)?;
     let (alpha, is_premultiplied) = if let Some(aid) = alpha_id {
@@ -213,8 +268,9 @@ pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
                 limit: Some(u64::from(budget.max_recursion_depth)),
             });
         }
-        let mut a_active = HashSet::new();
-        let a = decode_alpha_item(src, &meta, aid, budget, &mut a_active, 0, &mut tile_steps)?;
+        let alpha_budget = remaining_budget(budget, color_bytes)?;
+        ctx.active.clear();
+        let a = decode_alpha_item(&mut ctx, aid, &alpha_budget, 0)?;
         if a.width != color.width || a.height != color.height {
             return Err(ImgError::malformed(
                 format!(
@@ -261,7 +317,25 @@ pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
     spec.color = build_color_info(color.nclx, color.icc, alpha_mode);
     budget.check_spec(&spec)?;
     let out_len = spec.buffer_bytes()?;
-    budget.check_alloc_bytes(out_len as u64)?;
+    let out_bytes = out_len as u64;
+    check_ratio(budget, src.len() as u64, out_bytes)?;
+    let peak_live = match (&color.samples, &alpha) {
+        (RasterSamples::U8(_), None) => out_bytes,
+        (_, alpha_opt) => {
+            let alpha_bytes = alpha_opt.as_ref().map_or(0, |a| a.samples.byte_len());
+            color_bytes
+                .checked_add(alpha_bytes)
+                .and_then(|s| s.checked_add(out_bytes))
+                .ok_or_else(|| {
+                    ImgError::overflow(
+                        "avif_compose_peak_bytes",
+                        Some(color_bytes),
+                        Some(out_bytes),
+                    )
+                })?
+        }
+    };
+    budget.check_alloc_bytes(peak_live)?;
 
     let px_count = (color.width as usize) * (color.height as usize);
     let data = match (color.samples, alpha) {
@@ -346,17 +420,14 @@ fn build_color_info(
     alpha: AlphaMode,
 ) -> ColorInfo {
     if let Some(n) = nclx
-        && let (Ok(cp), Ok(tc), Ok(mc)) = (
-            u8::try_from(n.primaries),
-            u8::try_from(n.transfer),
-            u8::try_from(n.matrix),
-        )
+        && let (Ok(cp), Ok(tc)) = (u8::try_from(n.primaries), u8::try_from(n.transfer))
     {
+        // Pixels have already been converted to full-range RGB (Identity matrix).
         let cicp = Cicp {
             color_primaries: cp,
             transfer_characteristics: tc,
-            matrix_coefficients: mc,
-            full_range: n.full_range,
+            matrix_coefficients: 0,
+            full_range: true,
         };
         return ColorInfo {
             primaries: cicp.to_primaries(),
@@ -502,6 +573,13 @@ fn parse_iinf(
     guard: &mut CycleGuard,
     meta: &mut AvifMeta<'_>,
 ) -> ImgResult<()> {
+    if meta.saw_iinf {
+        return Err(ImgError::malformed(
+            "duplicate AVIF iinf box in meta",
+            Some(base_offset),
+        ));
+    }
+    meta.saw_iinf = true;
     let mut cur = SafeCursor::with_base_offset(body, base_offset);
     let version = cur.read_u8()?;
     let _flags = cur.read_array::<3>()?;
@@ -510,7 +588,7 @@ fn parse_iinf(
     } else {
         cur.read_u32_be()?
     };
-    budget.check_ifd_entries(count)?;
+    add_ifd_entries(&mut meta.total_iinf_items, count, budget)?;
 
     let mut seen = 0u32;
     while !cur.is_empty() && seen < count {
@@ -560,6 +638,13 @@ fn parse_iloc(
     budget: &ResourceBudget,
     meta: &mut AvifMeta<'_>,
 ) -> ImgResult<()> {
+    if meta.saw_iloc {
+        return Err(ImgError::malformed(
+            "duplicate AVIF iloc box in meta",
+            Some(base_offset),
+        ));
+    }
+    meta.saw_iloc = true;
     let mut cur = SafeCursor::with_base_offset(body, base_offset);
     let version = cur.read_u8()?;
     let _flags = cur.read_array::<3>()?;
@@ -583,8 +668,7 @@ fn parse_iloc(
             ));
         }
     };
-    budget.check_ifd_entries(item_count)?;
-    let mut total_extents = 0u32;
+    add_ifd_entries(&mut meta.total_iloc_items, item_count, budget)?;
     for _ in 0..item_count {
         let item_id = if version < 2 {
             u32::from(cur.read_u16_be()?)
@@ -605,16 +689,10 @@ fn parse_iloc(
         }
         let item_base = read_sized_be(&mut cur, base_offset_size)?;
         let ext_count = cur.read_u16_be()?;
-        total_extents = total_extents
-            .checked_add(u32::from(ext_count))
-            .ok_or_else(|| {
-                ImgError::budget_exceeded(
-                    BudgetKind::IfdEntries,
-                    u64::from(budget.max_ifd_entries),
-                    u64::from(u32::MAX),
-                )
-            })?;
-        budget.check_ifd_entries(total_extents)?;
+        add_ifd_entries(&mut meta.total_iloc_extents, u32::from(ext_count), budget)?;
+        let ext_storage = u64::from(meta.total_iloc_extents)
+            .saturating_mul(std::mem::size_of::<ItemExtent>() as u64);
+        budget.check_alloc_bytes(ext_storage)?;
         let mut extents = Vec::with_capacity(usize::from(ext_count));
         for _ in 0..ext_count {
             if (version == 1 || version == 2) && index_size > 0 {
@@ -734,12 +812,12 @@ fn parse_ipco<'a>(
                         ));
                     }
                     let rest = &bx.body[4..];
+                    meta.metadata_bytes = meta.metadata_bytes.saturating_add(rest.len() as u64);
+                    budget.check_metadata_bytes(meta.metadata_bytes)?;
                     let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-                    let urn = std::str::from_utf8(&rest[..nul])
-                        .map_err(|_| {
-                            ImgError::malformed("invalid UTF-8 in AVIF auxC URN", Some(bx.offset))
-                        })?
-                        .to_owned();
+                    let urn = std::str::from_utf8(&rest[..nul]).map_err(|_| {
+                        ImgError::malformed("invalid UTF-8 in AVIF auxC URN", Some(bx.offset))
+                    })?;
                     Ok(ItemProperty::AuxC(urn))
                 }
                 b"pixi" => {
@@ -786,8 +864,7 @@ fn parse_ipma(
     let flags_b = cur.read_array::<3>()?;
     let wide_index = (flags_b[2] & 1) != 0;
     let entry_count = cur.read_u32_be()?;
-    budget.check_ifd_entries(entry_count)?;
-    let mut total_assocs = 0u32;
+    add_ifd_entries(&mut meta.total_ipma_entries, entry_count, budget)?;
     for _ in 0..entry_count {
         let item_id = if version < 1 {
             u32::from(cur.read_u16_be()?)
@@ -795,8 +872,10 @@ fn parse_ipma(
             cur.read_u32_be()?
         };
         let assoc_count = cur.read_u8()?;
-        total_assocs = total_assocs.saturating_add(u32::from(assoc_count));
-        budget.check_ifd_entries(total_assocs)?;
+        add_ifd_entries(&mut meta.total_ipma_assocs, u32::from(assoc_count), budget)?;
+        let assoc_storage = u64::from(meta.total_ipma_assocs)
+            .saturating_mul(std::mem::size_of::<PropAssoc>() as u64);
+        budget.check_alloc_bytes(assoc_storage)?;
         let list = meta.associations.entry(item_id).or_default();
         for _ in 0..assoc_count {
             let (essential, index) = if wide_index {
@@ -821,6 +900,13 @@ fn parse_iref(
     guard: &mut CycleGuard,
     meta: &mut AvifMeta<'_>,
 ) -> ImgResult<()> {
+    if meta.saw_iref {
+        return Err(ImgError::malformed(
+            "duplicate AVIF iref box in meta",
+            Some(base_offset),
+        ));
+    }
+    meta.saw_iref = true;
     let mut cur = SafeCursor::with_base_offset(body, base_offset);
     let version = cur.read_u8()?;
     let _flags = cur.read_array::<3>()?;
@@ -830,7 +916,6 @@ fn parse_iref(
             Some(base_offset),
         ));
     }
-    let mut total_refs = 0u32;
     while !cur.is_empty() {
         let bx = next_box(&mut cur, guard)?;
         let res = (|| -> ImgResult<()> {
@@ -841,8 +926,7 @@ fn parse_iref(
                 rc.read_u32_be()?
             };
             let ref_count = rc.read_u16_be()?;
-            total_refs = total_refs.saturating_add(u32::from(ref_count));
-            budget.check_ifd_entries(total_refs)?;
+            add_ifd_entries(&mut meta.total_iref_refs, u32::from(ref_count), budget)?;
             for _ in 0..ref_count {
                 let to_id = if version == 0 {
                     u32::from(rc.read_u16_be()?)
@@ -879,6 +963,8 @@ fn resolve_item_props<'a>(meta: &'a AvifMeta<'a>, item_id: u32) -> ImgResult<Res
     let Some(assocs) = meta.associations.get(&item_id) else {
         return Ok(out);
     };
+    let mut saw_irot = false;
+    let mut saw_imir = false;
     for assoc in assocs {
         let idx = usize::from(assoc.index) - 1;
         let prop = meta.properties.get(idx).ok_or_else(|| {
@@ -894,11 +980,28 @@ fn resolve_item_props<'a>(meta: &'a AvifMeta<'a>, item_id: u32) -> ImgResult<Res
             ItemProperty::Av1C(bytes) => out.av1c = Some(bytes),
             ItemProperty::ColrNclx(n) => out.nclx = Some(*n),
             ItemProperty::ColrIcc(bytes) => out.icc = Some(bytes),
-            ItemProperty::AuxC(urn) => out.aux_type = Some(urn.as_str()),
+            ItemProperty::AuxC(_) | ItemProperty::KnownDescriptive => {}
             ItemProperty::Pixi(b) => out.max_pixi_bits = Some(*b),
-            ItemProperty::Irot(angle) => out.transforms.push(Transform::Rotate(*angle)),
-            ItemProperty::Imir(axis) => out.transforms.push(Transform::Mirror(*axis)),
-            ItemProperty::KnownDescriptive => {}
+            ItemProperty::Irot(angle) => {
+                if saw_irot {
+                    return Err(ImgError::malformed(
+                        format!("AVIF item {item_id} has multiple irot properties"),
+                        None,
+                    ));
+                }
+                saw_irot = true;
+                out.transforms.push(Transform::Rotate(*angle));
+            }
+            ItemProperty::Imir(axis) => {
+                if saw_imir {
+                    return Err(ImgError::malformed(
+                        format!("AVIF item {item_id} has multiple imir properties"),
+                        None,
+                    ));
+                }
+                saw_imir = true;
+                out.transforms.push(Transform::Mirror(*axis));
+            }
             ItemProperty::Unknown(fourcc) if assoc.essential => {
                 return Err(ImgError::unsupported(
                     format!(
@@ -914,13 +1017,39 @@ fn resolve_item_props<'a>(meta: &'a AvifMeta<'a>, item_id: u32) -> ImgResult<Res
     Ok(out)
 }
 
+fn item_aux_type<'a>(meta: &'a AvifMeta<'a>, item_id: u32) -> ImgResult<Option<&'a str>> {
+    let Some(assocs) = meta.associations.get(&item_id) else {
+        return Ok(None);
+    };
+    let mut aux_type = None;
+    for assoc in assocs {
+        let idx = usize::from(assoc.index) - 1;
+        let prop = meta.properties.get(idx).ok_or_else(|| {
+            ImgError::malformed_bounds(
+                "AVIF ipma property index out of range",
+                None,
+                meta.properties.len() as u64,
+                u64::from(assoc.index),
+            )
+        })?;
+        if let ItemProperty::AuxC(urn) = prop {
+            aux_type = Some(*urn);
+        }
+    }
+    Ok(aux_type)
+}
+
 fn find_alpha_item(meta: &AvifMeta<'_>, primary_id: u32) -> ImgResult<Option<u32>> {
     for &(from_id, to_id) in &meta.auxl {
         if to_id != primary_id {
             continue;
         }
-        let props = resolve_item_props(meta, from_id)?;
-        if matches!(props.aux_type, Some(ALPHA_URN_CICP | ALPHA_URN_HEVC)) {
+        // Inspect only `auxC` here so unrelated auxiliary items (e.g. gain/depth maps)
+        // with essential unknown properties do not abort decoding the primary image.
+        if matches!(
+            item_aux_type(meta, from_id)?,
+            Some(ALPHA_URN_CICP | ALPHA_URN_HEVC)
+        ) {
             return Ok(Some(from_id));
         }
     }
@@ -1007,7 +1136,10 @@ fn read_item_data<'a>(
     }
     budget.check_chunk_bytes(total)?;
     budget.check_alloc_bytes(total)?;
-    let mut buf = Vec::with_capacity(total as usize);
+    check_ratio(budget, src.len() as u64, total)?;
+    let cap = usize::try_from(total)
+        .map_err(|_| ImgError::overflow("avif_item_total_usize", Some(total), None))?;
+    let mut buf = Vec::with_capacity(cap);
     for &ext in &loc.extents {
         buf.extend_from_slice(resolve_extent(ext)?);
     }
@@ -1123,6 +1255,7 @@ fn parse_av1_seq_header_dims(payload: &[u8]) -> ImgResult<(u32, u32)> {
 fn precheck_av1_obus(
     obus: &[u8],
     bytes_per_pixel: u64,
+    src_len: u64,
     budget: &ResourceBudget,
 ) -> ImgResult<bool> {
     let mut pos = 0usize;
@@ -1175,6 +1308,7 @@ fn precheck_av1_obus(
                 ImgError::overflow("av1_seq_live_bytes", Some(px), Some(bytes_per_pixel))
             })?;
             budget.check_alloc_bytes(est)?;
+            check_ratio(budget, src_len, est)?;
             saw_seq = true;
         }
         pos = end;
@@ -1201,6 +1335,7 @@ fn decode_av01_picture(
     channels: u64,
     budget: &ResourceBudget,
 ) -> ImgResult<Picture> {
+    let src_len = src.len() as u64;
     let payload = read_item_data(src, meta, item_id, budget)?;
     let mut high_bd = props.max_pixi_bits.is_some_and(|b| b > 8);
     let mut saw_seq = false;
@@ -1211,7 +1346,7 @@ fn decode_av01_picture(
         }
         let bpp = channels * if high_bd { 2 } else { 1 };
         if !cfg.config_obus.is_empty() {
-            saw_seq |= precheck_av1_obus(cfg.config_obus, bpp, budget)?;
+            saw_seq |= precheck_av1_obus(cfg.config_obus, bpp, src_len, budget)?;
         }
     }
     let bpp = channels * if high_bd { 2 } else { 1 };
@@ -1221,8 +1356,9 @@ fn decode_av01_picture(
             .checked_mul(bpp)
             .ok_or_else(|| ImgError::overflow("avif_ispe_bytes", Some(px), Some(bpp)))?;
         budget.check_alloc_bytes(est)?;
+        check_ratio(budget, src_len, est)?;
     }
-    saw_seq |= precheck_av1_obus(&payload, bpp, budget)?;
+    saw_seq |= precheck_av1_obus(&payload, bpp, src_len, budget)?;
     if !saw_seq {
         return Err(ImgError::malformed(
             format!("AVIF item {item_id} contains no AV1 sequence header OBU"),
@@ -1269,6 +1405,7 @@ fn decode_av01_picture(
         .checked_mul(actual_bpp)
         .ok_or_else(|| ImgError::overflow("avif_pic_bytes", Some(px), Some(actual_bpp)))?;
     budget.check_alloc_bytes(est)?;
+    check_ratio(budget, src_len, est)?;
     Ok(pic)
 }
 
@@ -1353,25 +1490,68 @@ fn enter_item(
     Ok(())
 }
 
+fn grid_canvas_bytes(grid: &GridSpec, channels: u64, elem_bytes: u64) -> ImgResult<(u64, u64)> {
+    let samples = u64::from(grid.out_w)
+        .checked_mul(u64::from(grid.out_h))
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "avif_grid_samples",
+                Some(u64::from(grid.out_w)),
+                Some(u64::from(grid.out_h)),
+            )
+        })?;
+    let bytes = samples.checked_mul(elem_bytes).ok_or_else(|| {
+        ImgError::overflow("avif_grid_canvas_bytes", Some(samples), Some(elem_bytes))
+    })?;
+    Ok((samples, bytes))
+}
+
+fn alloc_grid_canvas(
+    grid: &GridSpec,
+    channels: u64,
+    bit_depth: u8,
+    tile_bytes: u64,
+    src_len: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<(RasterSamples, u64)> {
+    let elem = if bit_depth > 8 { 2u64 } else { 1u64 };
+    let (samples, canvas_bytes) = grid_canvas_bytes(grid, channels, elem)?;
+    let peak = canvas_bytes.checked_add(tile_bytes).ok_or_else(|| {
+        ImgError::overflow("avif_grid_peak_bytes", Some(canvas_bytes), Some(tile_bytes))
+    })?;
+    budget.check_alloc_bytes(peak)?;
+    check_ratio(budget, src_len, canvas_bytes)?;
+    let n = usize::try_from(samples)
+        .map_err(|_| ImgError::overflow("avif_grid_samples_usize", Some(samples), None))?;
+    let buf = if bit_depth == 8 {
+        RasterSamples::U8(vec![0u8; n])
+    } else {
+        RasterSamples::U16(vec![0u16; n])
+    };
+    Ok((buf, canvas_bytes))
+}
+
 fn decode_rgb_item(
-    src: &[u8],
-    meta: &AvifMeta<'_>,
+    ctx: &mut DecodeCtx<'_>,
     item_id: u32,
     budget: &ResourceBudget,
-    active: &mut HashSet<u32>,
     depth: u32,
-    tile_steps: &mut u64,
+    inherited_nclx: Option<NclxColor>,
 ) -> ImgResult<DecodedRgb> {
-    enter_item(item_id, active, depth, tile_steps, budget)?;
+    enter_item(item_id, &mut ctx.active, depth, &mut ctx.tile_steps, budget)?;
     let res = (|| -> ImgResult<DecodedRgb> {
+        let src = ctx.src;
+        let meta = ctx.meta;
         let item_type = meta.item_types.get(&item_id).copied().ok_or_else(|| {
             ImgError::malformed(format!("AVIF item {item_id} missing infe type"), None)
         })?;
         let props = resolve_item_props(meta, item_id)?;
+        let effective_nclx = props.nclx.or(inherited_nclx);
         let mut decoded = match &item_type {
             b"av01" => {
                 let pic = decode_av01_picture(src, meta, item_id, &props, 3, budget)?;
-                let samples = picture_to_rgb(&pic, props.nclx)?;
+                let samples = picture_to_rgb(&pic, effective_nclx)?;
                 DecodedRgb {
                     width: pic.width as u32,
                     height: pic.height as u32,
@@ -1379,13 +1559,18 @@ fn decode_rgb_item(
                     samples,
                     tile_grid: None,
                     tile_shape: None,
-                    nclx: props.nclx,
+                    nclx: effective_nclx,
                     icc: props.icc.map(Arc::from),
                 }
             }
             b"grid" => {
-                let desc = read_item_data(src, meta, item_id, budget)?;
-                let grid = parse_grid_descriptor(&desc, budget)?;
+                let grid = {
+                    let desc = read_item_data(src, meta, item_id, budget)?;
+                    parse_grid_descriptor(&desc, budget)?
+                };
+                let (_, min_canvas) = grid_canvas_bytes(&grid, 3, 1)?;
+                budget.check_alloc_bytes(min_canvas)?;
+                check_ratio(budget, src.len() as u64, min_canvas)?;
                 let tiles = meta.dimg.get(&item_id).ok_or_else(|| {
                     ImgError::malformed(
                         format!("AVIF grid item {item_id} missing dimg references"),
@@ -1402,23 +1587,28 @@ fn decode_rgb_item(
                     ));
                 }
                 let mut canvas: Option<(u8, u32, u32, RasterSamples)> = None;
+                let mut held_canvas_bytes = 0u64;
                 let mut first_nclx = None;
                 let mut first_icc = None;
                 for (idx, &tid) in tiles.iter().enumerate() {
-                    let tile =
-                        decode_rgb_item(src, meta, tid, budget, active, depth + 1, tile_steps)?;
+                    let tile = if held_canvas_bytes > 0 {
+                        let child_budget = remaining_budget(budget, held_canvas_bytes)?;
+                        decode_rgb_item(ctx, tid, &child_budget, depth + 1, effective_nclx)?
+                    } else {
+                        decode_rgb_item(ctx, tid, budget, depth + 1, effective_nclx)?
+                    };
                     let (bd, tw, th, dst) = match &mut canvas {
                         None => {
                             validate_grid_coverage(&grid, tile.width, tile.height)?;
-                            let bpp = 3u64 * if tile.bit_depth > 8 { 2 } else { 1 };
-                            let canvas_bytes = u64::from(grid.out_w) * u64::from(grid.out_h) * bpp;
-                            budget.check_alloc_bytes(canvas_bytes)?;
-                            let n = (grid.out_w as usize) * (grid.out_h as usize) * 3;
-                            let buf = if tile.bit_depth == 8 {
-                                RasterSamples::U8(vec![0u8; n])
-                            } else {
-                                RasterSamples::U16(vec![0u16; n])
-                            };
+                            let (buf, cb) = alloc_grid_canvas(
+                                &grid,
+                                3,
+                                tile.bit_depth,
+                                tile.samples.byte_len(),
+                                src.len() as u64,
+                                budget,
+                            )?;
+                            held_canvas_bytes = cb;
                             first_nclx = tile.nclx;
                             first_icc = tile.icc;
                             canvas.insert((tile.bit_depth, tile.width, tile.height, buf))
@@ -1495,21 +1685,20 @@ fn decode_rgb_item(
         }
         Ok(decoded)
     })();
-    active.remove(&item_id);
+    ctx.active.remove(&item_id);
     res
 }
 
 fn decode_alpha_item(
-    src: &[u8],
-    meta: &AvifMeta<'_>,
+    ctx: &mut DecodeCtx<'_>,
     item_id: u32,
     budget: &ResourceBudget,
-    active: &mut HashSet<u32>,
     depth: u32,
-    tile_steps: &mut u64,
 ) -> ImgResult<DecodedAlpha> {
-    enter_item(item_id, active, depth, tile_steps, budget)?;
+    enter_item(item_id, &mut ctx.active, depth, &mut ctx.tile_steps, budget)?;
     let res = (|| -> ImgResult<DecodedAlpha> {
+        let src = ctx.src;
+        let meta = ctx.meta;
         let item_type = meta.item_types.get(&item_id).copied().ok_or_else(|| {
             ImgError::malformed(format!("AVIF alpha item {item_id} missing infe type"), None)
         })?;
@@ -1527,8 +1716,13 @@ fn decode_alpha_item(
                 }
             }
             b"grid" => {
-                let desc = read_item_data(src, meta, item_id, budget)?;
-                let grid = parse_grid_descriptor(&desc, budget)?;
+                let grid = {
+                    let desc = read_item_data(src, meta, item_id, budget)?;
+                    parse_grid_descriptor(&desc, budget)?
+                };
+                let (_, min_canvas) = grid_canvas_bytes(&grid, 1, 1)?;
+                budget.check_alloc_bytes(min_canvas)?;
+                check_ratio(budget, src.len() as u64, min_canvas)?;
                 let tiles = meta.dimg.get(&item_id).ok_or_else(|| {
                     ImgError::malformed(
                         format!("AVIF alpha grid item {item_id} missing dimg references"),
@@ -1545,21 +1739,26 @@ fn decode_alpha_item(
                     ));
                 }
                 let mut canvas: Option<(u8, u32, u32, RasterSamples)> = None;
+                let mut held_canvas_bytes = 0u64;
                 for (idx, &tid) in tiles.iter().enumerate() {
-                    let tile =
-                        decode_alpha_item(src, meta, tid, budget, active, depth + 1, tile_steps)?;
+                    let tile = if held_canvas_bytes > 0 {
+                        let child_budget = remaining_budget(budget, held_canvas_bytes)?;
+                        decode_alpha_item(ctx, tid, &child_budget, depth + 1)?
+                    } else {
+                        decode_alpha_item(ctx, tid, budget, depth + 1)?
+                    };
                     let (_, tw, th, dst) = match &mut canvas {
                         None => {
                             validate_grid_coverage(&grid, tile.width, tile.height)?;
-                            let bpp = if tile.bit_depth > 8 { 2u64 } else { 1u64 };
-                            let canvas_bytes = u64::from(grid.out_w) * u64::from(grid.out_h) * bpp;
-                            budget.check_alloc_bytes(canvas_bytes)?;
-                            let n = (grid.out_w as usize) * (grid.out_h as usize);
-                            let buf = if tile.bit_depth == 8 {
-                                RasterSamples::U8(vec![0u8; n])
-                            } else {
-                                RasterSamples::U16(vec![0u16; n])
-                            };
+                            let (buf, cb) = alloc_grid_canvas(
+                                &grid,
+                                1,
+                                tile.bit_depth,
+                                tile.samples.byte_len(),
+                                src.len() as u64,
+                                budget,
+                            )?;
+                            held_canvas_bytes = cb;
                             canvas.insert((tile.bit_depth, tile.width, tile.height, buf))
                         }
                         Some(c) => {
@@ -1618,7 +1817,7 @@ fn decode_alpha_item(
         }
         Ok(decoded)
     })();
-    active.remove(&item_id);
+    ctx.active.remove(&item_id);
     res
 }
 
@@ -1732,12 +1931,11 @@ fn apply_transforms(
     transforms: &[Transform],
     budget: &ResourceBudget,
 ) -> ImgResult<(u32, u32, RasterSamples)> {
-    let elem_bytes = match &samples {
-        RasterSamples::U8(_) => 1u64,
-        RasterSamples::U16(_) => 2u64,
-    };
-    let buf_bytes = u64::from(w) * u64::from(h) * (ch as u64) * elem_bytes;
-    budget.check_alloc_bytes(buf_bytes.saturating_mul(2))?;
+    let buf_bytes = samples.byte_len();
+    let peak = buf_bytes
+        .checked_mul(2)
+        .ok_or_else(|| ImgError::overflow("avif_transform_peak_bytes", Some(buf_bytes), Some(2)))?;
+    budget.check_alloc_bytes(peak)?;
     for &t in transforms {
         if matches!(t, Transform::Rotate(1 | 3)) {
             budget.check_dimensions(h, w)?;

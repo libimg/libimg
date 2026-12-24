@@ -243,3 +243,70 @@ fn headerless_tga_decode_bytes_as_and_agent_convert_m4_formats() {
         assert_eq!((round.spec.width, round.spec.height), (w, h));
     }
 }
+
+#[test]
+fn convert_10bit_avif_to_png_pnm_tiff_scales_to_full_range_b16() {
+    let (w, h) = (8, 8);
+    let fmt10 = PixelFormat::new(
+        ChannelLayout::Rgb,
+        SampleType::U16,
+        BitDepth::new(10).unwrap(),
+        false,
+    )
+    .unwrap();
+    let spec10 = ImageSpec::new(w, h, fmt10).unwrap();
+    // Bright solid 10-bit RGB (900, 512, 256) out of 1023.
+    let mut raw10 = Vec::with_capacity((w * h * 6) as usize);
+    for _ in 0..(w * h) {
+        for v in [900u16, 512, 256] {
+            raw10.extend_from_slice(&v.to_ne_bytes());
+        }
+    }
+    let avif10 = encode_avif_with_options(
+        &spec10,
+        &raw10,
+        AvifEncodeOptions {
+            quality: 95.0,
+            alpha_quality: 95.0,
+            speed: 10,
+            bit_depth: AvifBitDepth::Ten,
+        },
+    )
+    .unwrap();
+
+    let tmp = TempDir::new().expect("tempdir");
+    let in_avif = tmp.path().join("src10.avif");
+    fs::write(&in_avif, &avif10).unwrap();
+
+    let agent_ctx = AgentContext::default_context().expect("agent ctx");
+    let img_ctx = ImgContext::default_context().expect("img ctx");
+    let expected16 = [
+        (900i32 * 65_535 + 511) / 1023,
+        (512i32 * 65_535 + 511) / 1023,
+        (256i32 * 65_535 + 511) / 1023,
+    ];
+    for ext in ["png", "ppm", "tiff"] {
+        let out_path = tmp.path().join(format!("out10.{ext}"));
+        convert_path(&in_avif, &out_path, None, &agent_ctx)
+            .unwrap_or_else(|e| panic!("10-bit AVIF -> {ext} failed: {e}"));
+        let out_bytes = fs::read(&out_path).unwrap();
+        let dec = img_ctx
+            .decode_bytes(&out_bytes)
+            .unwrap_or_else(|e| panic!("decode {ext} failed: {e}"));
+        assert_eq!(dec.spec.format.sample_type, SampleType::U16, "{ext}");
+        assert_eq!(dec.spec.format.bit_depth, BitDepth::B16, "{ext}");
+        let samples = dec.samples_u16().unwrap();
+        for c in 0..3 {
+            assert!(
+                (i32::from(samples[c]) - expected16[c]).abs() <= 2_500,
+                "{ext} channel {c}: got {} expected ~{}",
+                samples[c],
+                expected16[c]
+            );
+        }
+        if let Some(cicp) = dec.spec.color.cicp {
+            assert_eq!(cicp.matrix_coefficients, 0, "{ext} cICP matrix");
+            assert!(cicp.full_range, "{ext} cICP full_range");
+        }
+    }
+}

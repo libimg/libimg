@@ -56,7 +56,7 @@ fn f32_to_rgbe(r: f32, g: f32, b: f32) -> [u8; 4] {
         let cap = |v: f32| -> u8 { if v.is_infinite() { 255 } else { 0 } };
         return [cap(sr), cap(sg), cap(sb), 255];
     }
-    let exp = (mx.log2().floor() as i32) + 1;
+    let exp = (f64::from(mx).log2().floor() as i32) + 1;
     let biased = exp + 128;
     if biased < 1 {
         return [0, 0, 0, 0];
