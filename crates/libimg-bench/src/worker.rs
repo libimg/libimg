@@ -13,12 +13,12 @@ use crate::stats::{
     TimingStatsInput, calibrate_empty_loop_ns, check_temp_drift_ok, choose_adaptive_iters,
     compute_timing_stats, read_cpu_freq_mhz, read_process_cpu_time_ns, read_thermal_c,
 };
-use crate::transport::{load_via_transport, prefault_bytes};
+use crate::transport::{load_coalesced_range_preflight, load_via_transport, prefault_bytes};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use libimg_bench_schema::{
-    FidelityMetrics, HostEnvSpec, MemoryMetrics, ResultsSpec, SCHEMA_VERSION_V1, TimingMetrics,
-    TrialSpec,
+    FidelityMetrics, HostEnvSpec, MemoryMetrics, ResultsSpec, SCHEMA_VERSION_V1, SparseMaskMetrics,
+    TimingMetrics, TransportProfile, TrialSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -278,11 +278,24 @@ pub fn exec_isolated_memory_trial_stdio() -> Result<()> {
     let adapter = resolve_adapter(&req.trial.binary, &req.work_dir)?
         .context("binary adapter unavailable in isolated memory child")?;
     let asset = &req.trial.input.assets[0];
-    let (input_bytes, _t_metrics) = load_via_transport(
-        &req.asset_path,
-        &req.trial.input.transport,
-        asset.theoretical_min_bytes_for_op,
-    )?;
+    let (input_bytes, _t_metrics) = if req.trial.input.transport.profile
+        == TransportProfile::TRangeHttp
+        && req
+            .trial
+            .test
+            .operation
+            .nodes
+            .iter()
+            .any(|n| n.op == "range_coalesce")
+    {
+        load_coalesced_range_preflight(&req.asset_path, &req.trial.input.transport)?
+    } else {
+        load_via_transport(
+            &req.asset_path,
+            &req.trial.input.transport,
+            asset.theoretical_min_bytes_for_op,
+        )?
+    };
 
     let baseline_proc = read_proc_self_mem();
     tls_alloc_reset();
@@ -382,11 +395,23 @@ pub fn execute_trial_locally(
     let trial_date_utc = started_at_utc.get(..10).unwrap_or("1970-01-01").to_string();
 
     let asset = &trial.input.assets[0];
-    let (input_bytes, transport_metrics) = load_via_transport(
-        asset_path,
-        &trial.input.transport,
-        asset.theoretical_min_bytes_for_op,
-    )?;
+    let (input_bytes, transport_metrics) = if trial.input.transport.profile
+        == TransportProfile::TRangeHttp
+        && trial
+            .test
+            .operation
+            .nodes
+            .iter()
+            .any(|n| n.op == "range_coalesce")
+    {
+        load_coalesced_range_preflight(asset_path, &trial.input.transport)?
+    } else {
+        load_via_transport(
+            asset_path,
+            &trial.input.transport,
+            asset.theoretical_min_bytes_for_op,
+        )?
+    };
     prefault_bytes(&input_bytes);
 
     let pass_set: BTreeSet<BenchPass> = passes.iter().copied().collect();
@@ -481,30 +506,34 @@ pub fn execute_trial_locally(
     };
 
     // ---- Pass 4: Out-of-Loop Fidelity Oracle + H11 Bomb Gate ----
-    let (fidelity, bomb_gate) = if pass_set.contains(&BenchPass::Oracle) {
-        run_oracle_pass(trial, &adapter, asset_path, &input_bytes)?
-    } else {
-        let mem_bg = mem_out.bomb_gate.clone().or(last_outcome.bomb_gate.clone());
-        let passed = mem_bg.as_ref().is_none_or(|bg| {
-            bg.rejected && bg.budget_honored && !bg.crash_or_ub && bg.leaked_bytes == 0
-        });
-        (
-            FidelityMetrics {
-                passed,
-                oracle_class: trial.test.oracle.class,
-                exact_bit_mismatches: None,
-                max_abs_err: None,
-                rmse: None,
-                de00_p95: None,
-                de00_max: None,
-                ssimulacra2: None,
-                butteraugli: None,
-                hdr_flip_mean: None,
-                bpp: None,
-            },
-            mem_bg,
-        )
-    };
+    let (fidelity, bomb_gate, oracle_sparse_mask, oracle_fusion_speedup, oracle_dram_amp) =
+        if pass_set.contains(&BenchPass::Oracle) {
+            run_oracle_pass(trial, &adapter, asset_path, &input_bytes)?
+        } else {
+            let mem_bg = mem_out.bomb_gate.clone().or(last_outcome.bomb_gate.clone());
+            let passed = mem_bg.as_ref().is_none_or(|bg| {
+                bg.rejected && bg.budget_honored && !bg.crash_or_ub && bg.leaked_bytes == 0
+            });
+            (
+                FidelityMetrics {
+                    passed,
+                    oracle_class: trial.test.oracle.class,
+                    exact_bit_mismatches: None,
+                    max_abs_err: None,
+                    rmse: None,
+                    de00_p95: None,
+                    de00_max: None,
+                    ssimulacra2: None,
+                    butteraugli: None,
+                    hdr_flip_mean: None,
+                    bpp: None,
+                },
+                mem_bg,
+                None,
+                None,
+                None,
+            )
+        };
 
     let mem_ok = !pass_set.contains(&BenchPass::Memory)
         || (mem_out.memory.peak_live_bytes <= trial.test.budget.max_live_bytes
@@ -566,6 +595,14 @@ pub fn execute_trial_locally(
         guards.push("thermal_guard_ok".to_string());
     }
 
+    let mut throughput = throughput;
+    if throughput.fusion_speedup.is_none() {
+        throughput.fusion_speedup = oracle_fusion_speedup.or(last_outcome.fusion_speedup);
+    }
+    if throughput.dram_amplification.is_none() {
+        throughput.dram_amplification = oracle_dram_amp.or(last_outcome.dram_amplification);
+    }
+
     let finished_at_utc = Utc::now().to_rfc3339();
     let res = ResultsSpec {
         schema_version: SCHEMA_VERSION_V1.to_string(),
@@ -597,7 +634,7 @@ pub fn execute_trial_locally(
         throughput,
         memory: mem_out.memory,
         multi_rep: None,
-        sparse_mask: last_outcome.sparse_mask,
+        sparse_mask: oracle_sparse_mask.or(last_outcome.sparse_mask),
         transport: transport_metrics,
         fidelity,
         energy,
@@ -676,6 +713,8 @@ fn run_timing_pass(
             src_bytes,
             dst_bytes,
             temp_disk_bytes: 0,
+            fusion_speedup: None,
+            dram_amplification: None,
         };
         return Ok((timing, throughput, median_ns, outcome));
     }
@@ -782,12 +821,20 @@ fn run_timing_pass(
     Ok((timing, throughput, median_ns, outcome))
 }
 
+type OraclePassOutput = (
+    FidelityMetrics,
+    Option<crate::oracles::BombGateResult>,
+    Option<SparseMaskMetrics>,
+    Option<f64>,
+    Option<f64>,
+);
+
 fn run_oracle_pass(
     trial: &TrialSpec,
     adapter: &AdapterKind,
     asset_path: &Path,
     input_bytes: &[u8],
-) -> Result<(FidelityMetrics, Option<crate::oracles::BombGateResult>)> {
+) -> Result<OraclePassOutput> {
     let cand_outcome = execute_workload_once(WorkloadRequest {
         adapter,
         binary: &trial.binary,
@@ -815,6 +862,9 @@ fn run_oracle_pass(
                 bpp: None,
             },
             Some(bg),
+            cand_outcome.sparse_mask,
+            cand_outcome.fusion_speedup,
+            cand_outcome.dram_amplification,
         ));
     }
 
@@ -852,7 +902,13 @@ fn run_oracle_pass(
             bpp,
         },
     };
-    Ok((fidelity, None))
+    Ok((
+        fidelity,
+        None,
+        cand_outcome.sparse_mask,
+        cand_outcome.fusion_speedup,
+        cand_outcome.dram_amplification,
+    ))
 }
 
 fn resolve_worker_asset_path(base_corpus: &Path, asset_rel_path: &str, sha256: &str) -> PathBuf {

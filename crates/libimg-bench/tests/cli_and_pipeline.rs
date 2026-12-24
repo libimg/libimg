@@ -1422,8 +1422,8 @@ fn step3_e2e_procure_run_ingest_report_pipeline_passes() {
     );
     let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
     assert_eq!(run_json["status"], "ok");
-    assert_eq!(run_json["trials_executed"], 20);
-    assert_eq!(run_json["results_valid_for_ranking"], 20);
+    assert_eq!(run_json["trials_executed"], 40);
+    assert_eq!(run_json["results_valid_for_ranking"], 40);
 
     // Report leaderboard & safety views + H11 gate
     let rep_lb = Command::new(bin)
@@ -1479,7 +1479,7 @@ fn step3_e2e_procure_run_ingest_report_pipeline_passes() {
         .iter()
         .find(|h| h["id"] == "H11")
         .unwrap();
-    assert_eq!(h11["verdict"], "INSUFFICIENT_DATA");
+    assert_eq!(h11["verdict"], "PASS");
 
     let rep_rates = Command::new(bin)
         .args([

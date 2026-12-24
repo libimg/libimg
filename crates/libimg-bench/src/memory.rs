@@ -20,6 +20,7 @@ pub struct ProcMemSnapshot {
 #[derive(Debug, Clone, Copy, Default)]
 struct TlsAllocState {
     live_bytes: u64,
+    peak_live_bytes: u64,
     total_alloc_bytes: u64,
     alloc_count: u64,
     free_count: u64,
@@ -37,10 +38,35 @@ pub struct TlsAllocSnapshot {
 static GLOBAL_PEAK_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+static TEST_ALLOC_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+thread_local! {
+    static IN_EXCLUSIVE_ALLOC_TEST: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn with_test_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(test)]
+    {
+        if IN_EXCLUSIVE_ALLOC_TEST.with(|c| c.get()) {
+            return f();
+        }
+        let _guard = TEST_ALLOC_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+    #[cfg(not(test))]
+    {
+        f()
+    }
+}
+
 thread_local! {
     static TLS_ALLOC: Cell<TlsAllocState> = const {
         Cell::new(TlsAllocState {
             live_bytes: 0,
+            peak_live_bytes: 0,
             total_alloc_bytes: 0,
             alloc_count: 0,
             free_count: 0,
@@ -50,8 +76,10 @@ thread_local! {
 
 /// Reset lock-free thread-local + global live allocation counters before an isolated memory pass.
 pub fn tls_alloc_reset() {
-    GLOBAL_LIVE_BYTES.store(0, Ordering::Relaxed);
-    GLOBAL_PEAK_LIVE_BYTES.store(0, Ordering::Relaxed);
+    with_test_shared_alloc(|| {
+        GLOBAL_LIVE_BYTES.store(0, Ordering::Relaxed);
+        GLOBAL_PEAK_LIVE_BYTES.store(0, Ordering::Relaxed);
+    });
     TLS_ALLOC.with(|cell| {
         cell.set(TlsAllocState::default());
     });
@@ -62,14 +90,17 @@ pub fn tls_record_alloc(bytes: u64) {
     TLS_ALLOC.with(|cell| {
         let mut st = cell.get();
         st.live_bytes = st.live_bytes.saturating_add(bytes);
+        st.peak_live_bytes = st.peak_live_bytes.max(st.live_bytes);
         st.total_alloc_bytes = st.total_alloc_bytes.saturating_add(bytes);
         st.alloc_count = st.alloc_count.saturating_add(1);
         cell.set(st);
     });
-    let live = GLOBAL_LIVE_BYTES
-        .fetch_add(bytes, Ordering::Relaxed)
-        .saturating_add(bytes);
-    GLOBAL_PEAK_LIVE_BYTES.fetch_max(live, Ordering::Relaxed);
+    with_test_shared_alloc(|| {
+        let live = GLOBAL_LIVE_BYTES
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        GLOBAL_PEAK_LIVE_BYTES.fetch_max(live, Ordering::Relaxed);
+    });
 }
 
 /// Record a deallocation in the lock-free thread-local tracker.
@@ -80,22 +111,26 @@ pub fn tls_record_free(bytes: u64) {
         st.free_count = st.free_count.saturating_add(1);
         cell.set(st);
     });
-    // Saturated atomic decrement using fetch_update to guard against underflow across threads.
-    let _ = GLOBAL_LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_sub(bytes))
+    with_test_shared_alloc(|| {
+        // Saturated atomic decrement using fetch_update to guard against underflow across threads.
+        let _ = GLOBAL_LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(bytes))
+        });
     });
 }
 
 /// Snapshot thread-local allocation totals and global live peak.
 pub fn tls_alloc_snapshot() -> TlsAllocSnapshot {
     let tls = TLS_ALLOC.with(|cell| cell.get());
+    let (global_live, global_peak) = with_test_shared_alloc(|| {
+        (
+            GLOBAL_LIVE_BYTES.load(Ordering::Relaxed),
+            GLOBAL_PEAK_LIVE_BYTES.load(Ordering::Relaxed),
+        )
+    });
     TlsAllocSnapshot {
-        live_bytes: GLOBAL_LIVE_BYTES
-            .load(Ordering::Relaxed)
-            .max(tls.live_bytes),
-        peak_live_bytes: GLOBAL_PEAK_LIVE_BYTES
-            .load(Ordering::Relaxed)
-            .max(tls.live_bytes),
+        live_bytes: global_live.max(tls.live_bytes),
+        peak_live_bytes: global_peak.max(tls.peak_live_bytes),
         total_alloc_bytes: tls.total_alloc_bytes,
         alloc_count: tls.alloc_count,
         free_count: tls.free_count,
@@ -434,6 +469,15 @@ mod tests {
 
     #[test]
     fn tls_alloc_tracker_tracks_peak_and_zero_leak_on_drop() {
+        struct ExclusiveGuard<'a>(#[allow(dead_code)] std::sync::RwLockWriteGuard<'a, ()>);
+        impl Drop for ExclusiveGuard<'_> {
+            fn drop(&mut self) {
+                IN_EXCLUSIVE_ALLOC_TEST.with(|c| c.set(false));
+            }
+        }
+        let guard = ExclusiveGuard(TEST_ALLOC_LOCK.write().unwrap_or_else(|e| e.into_inner()));
+        IN_EXCLUSIVE_ALLOC_TEST.with(|c| c.set(true));
+
         tls_alloc_reset();
         {
             let _a = TrackedBuf::from_vec(vec![1u8; 4096]);
@@ -448,5 +492,6 @@ mod tests {
         assert_eq!(end.peak_live_bytes, 6144);
         assert_eq!(end.total_alloc_bytes, 6144);
         assert_eq!(end.free_count, 2);
+        drop(guard);
     }
 }

@@ -5,7 +5,7 @@ bundle_id = "libimg-paired-v1"
 schema_version = "libimg.bench.v1"
 binary_id = "libimg-safe"
 library_name = "libimg"
-version_or_commit = "0.1.0-m0"
+version_or_commit = "0.1.0-m1"
 license = "MIT OR Apache-2.0"
 unsafe_tier = "forbid_unsafe"
 fairness_tier = "pure_safe"
@@ -112,3 +112,25 @@ linked_deps = []
 [binaries.runtime_tuning]
 shared_array_buffer = true
 wasm_features_profile = "web_default"
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
+binary_id = "dense-noop-tile"
+library_name = "dense-noop-tile"
+version_or_commit = "0.1.0-m1"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "pure_safe"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = []
+
+[binaries.runtime_tuning]
+mask_strategy = "dense_branchless_noop"
+simd_policy = "safe_portable"

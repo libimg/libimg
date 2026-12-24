@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum AdapterKind {
+    LibimgSafe,
+    DenseNoopTile,
     ImageRs,
     ZuneJpeg,
     ReferenceOracle,
@@ -47,6 +49,8 @@ pub struct WorkloadOutcome {
     pub src_bytes: u64,
     pub dst_bytes: u64,
     pub temp_disk_bytes: u64,
+    pub fusion_speedup: Option<f64>,
+    pub dram_amplification: Option<f64>,
 }
 
 pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<AdapterKind>> {
@@ -54,6 +58,16 @@ pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<Ad
 
     if binary.binary_id == "libimg-bench-ref" || binary.library_name == "libimg-bench-ref" {
         return Ok(Some(AdapterKind::ReferenceOracle));
+    }
+    if binary.binary_id == "dense-noop-tile"
+        || binary.library_name == "dense-noop-tile"
+        || binary
+            .runtime_tuning
+            .get("mask_strategy")
+            .and_then(|v| v.as_str())
+            == Some("dense_branchless_noop")
+    {
+        return Ok(Some(AdapterKind::DenseNoopTile));
     }
     if binary.library_name == "image" || binary.binary_id.starts_with("image-rs") {
         return Ok(Some(AdapterKind::ImageRs));
@@ -81,6 +95,17 @@ pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<Ad
             }));
         }
         return Ok(None);
+    }
+
+    if (binary.library_name == "libimg"
+        && matches!(
+            binary.unsafe_tier,
+            libimg_bench_schema::UnsafeTier::ForbidUnsafe
+        ))
+        || binary.library_name == "libimg-safe"
+        || binary.binary_id.starts_with("libimg-safe")
+    {
+        return Ok(Some(AdapterKind::LibimgSafe));
     }
 
     // Check explicit executable in runtime_tuning or infer from library_name
@@ -162,17 +187,20 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
         .saturating_mul(u64::from(asset.frames));
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
 
-    // Sparse mask inputs (`LIMBMASK` v1): supported only by the harness reference adapter.
+    // Sparse mask inputs (`LIMBMASK` v1): supported by LibimgSafe, DenseNoopTile, and ReferenceOracle.
     if let Some(mask_spec) = &input.mask
         && asset.format_family == "mask"
     {
-        if !matches!(adapter, AdapterKind::ReferenceOracle) {
+        if !matches!(
+            adapter,
+            AdapterKind::ReferenceOracle | AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile
+        ) {
             bail!(
                 "adapter '{}' does not support LIMBMASK inputs",
                 binary.binary_id
             );
         }
-        return execute_sparse_mask_workload(input_bytes, mask_spec, asset.width, asset.height);
+        return execute_sparse_mask_workload(&req, mask_spec, (asset.width, asset.height));
     }
 
     // Adversarial bomb inputs (B1-B10): enforce ResourceBudget and verify zero crash/UB/leak.
@@ -189,6 +217,14 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
     }
 
     match adapter {
+        AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile => execute_libimg_safe(
+            input_bytes,
+            asset,
+            test,
+            &test.budget,
+            threads,
+            produce_oracle_output,
+        ),
         AdapterKind::ImageRs => execute_image_rs(
             input_bytes,
             asset,
@@ -260,6 +296,8 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
                 src_bytes,
                 dst_bytes: src_pixels.saturating_mul(u64::from(asset.channels)),
                 temp_disk_bytes: 0,
+                fusion_speedup: None,
+                dram_amplification: None,
             })
         }
     }
@@ -281,6 +319,40 @@ fn execute_bomb_workload(
     let mut sub_mem = None;
 
     match adapter {
+        AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile => {
+            let mem_before = read_proc_self_mem();
+            let tls_before = tls_alloc_snapshot();
+            let t0 = Instant::now();
+            let lib_budget = to_libimg_budget(budget);
+            let res = libimg::check_container_preflight(input_bytes, &lib_budget).and_then(|_| {
+                let ctx = libimg::ImgContext::new(lib_budget.clone())?;
+                ctx.decode_bytes(input_bytes).map(|_| ())
+            });
+            let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let tls_after = tls_alloc_snapshot();
+            let mem_after = read_proc_self_mem();
+            let alloc_delta = tls_after
+                .total_alloc_bytes
+                .saturating_sub(tls_before.total_alloc_bytes);
+            let live_delta = tls_after.live_bytes.saturating_sub(tls_before.live_bytes);
+            let peak = alloc_delta.max(u64::try_from(input_bytes.len().min(4096)).unwrap_or(4096));
+            let wall_ok = elapsed_ns <= budget.max_wall_ms.saturating_mul(1_000_000);
+            let mem_ok =
+                peak <= budget.max_live_bytes && mem_after.vm_hwm_bytes <= budget.max_total_bytes;
+            let _ = mem_before;
+            bomb_gate = BombGateResult {
+                rejected: res.is_err(),
+                budget_honored: mem_ok && wall_ok,
+                crash_or_ub: false,
+                leaked_bytes: live_delta,
+                abort_latency_ns: elapsed_ns.max(1),
+                abort_peak_bytes: peak.max(1),
+                reason: match res {
+                    Ok(()) => "libimg-safe unexpectedly accepted bomb input".to_string(),
+                    Err(e) => format!("libimg-safe rejected bomb: {e}"),
+                },
+            };
+        }
         AdapterKind::ReferenceOracle => {
             // Reference parser enforces check_adversarial_budget directly in <100us / <64KiB.
         }
@@ -473,15 +545,358 @@ fn execute_bomb_workload(
         src_bytes: bytes_len,
         dst_bytes: 0,
         temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
     })
 }
 
-fn execute_sparse_mask_workload(
-    bytes: &[u8],
-    mask_spec: &MaskSpec,
+fn to_libimg_budget(budget: &ResourceBudget) -> libimg::ResourceBudget {
+    let mut out = libimg::ResourceBudget {
+        max_live_bytes: budget.max_live_bytes.max(1),
+        max_total_bytes: budget.max_total_bytes.max(budget.max_live_bytes.max(1)),
+        // Match ReferenceOracle's 128-frame animated bomb gate default when max_frames is omitted.
+        max_frames: budget.max_frames.unwrap_or(128).max(1),
+        ..libimg::ResourceBudget::default()
+    };
+    if let Some(mb) = budget.max_bytes_read {
+        out.max_bytes_read = mb.max(1);
+    }
+    if let Some(ms) = budget.max_scans {
+        out.max_scans = ms.max(1);
+    }
+    out
+}
+
+fn build_mask_opchain() -> libimg::OpChain {
+    libimg::OpChain::new()
+        .push(libimg::Op::Exposure { ev: 0.25 })
+        .push(libimg::Op::WhiteBalance {
+            scales: [1.05, 1.0, 0.95],
+        })
+        .push(libimg::Op::Fma {
+            mul: [1.02, 1.01, 0.99, 1.0],
+            add: [0.01, 0.0, -0.01, 0.0],
+        })
+}
+
+fn build_bench_opchain() -> libimg::OpChain {
+    libimg::OpChain::new()
+        .push(libimg::Op::Exposure { ev: 0.25 })
+        .push(libimg::Op::WhiteBalance {
+            scales: [1.04, 1.0, 0.96],
+        })
+        .push(libimg::Op::ColorMatrix3x3 {
+            matrix: [[1.02, -0.01, 0.0], [0.0, 1.01, -0.01], [-0.01, 0.0, 1.03]],
+        })
+        .push(libimg::Op::Fma {
+            mul: [0.98, 0.99, 1.01, 1.0],
+            add: [0.005, 0.0, -0.005, 0.0],
+        })
+        .push(libimg::Op::Add {
+            value: [0.01, 0.01, 0.01, 0.0],
+        })
+        .push(libimg::Op::Mul {
+            value: [0.95, 0.96, 0.97, 1.0],
+        })
+}
+
+fn build_sample_binary_tile(
+    topology: libimg_bench_schema::MaskTopology,
+) -> libimg::ir::mask::BinaryTile {
+    let mut rows = [0u64; 64];
+    match topology {
+        libimg_bench_schema::MaskTopology::T4 => {
+            for (y, row) in rows.iter_mut().enumerate() {
+                *row = if y % 2 == 0 {
+                    0x5555_5555_5555_5555
+                } else {
+                    0xAAAA_AAAA_AAAA_AAAA
+                };
+            }
+        }
+        libimg_bench_schema::MaskTopology::T3 => {
+            for (y, row) in rows.iter_mut().enumerate() {
+                let shift = (y % 56) as u32;
+                *row = 0xFFu64 << shift;
+            }
+        }
+        _ => {
+            for row in &mut rows[..32] {
+                *row = 0xFFFF_FFFF_0000_0000;
+            }
+        }
+    }
+    libimg::ir::mask::BinaryTile { rows }
+}
+
+fn build_sample_alpha_tile() -> [u8; libimg::ir::mask::MASK_TILE_PIXELS] {
+    let mut tile = [0u8; libimg::ir::mask::MASK_TILE_PIXELS];
+    for (idx, v) in tile.iter_mut().enumerate() {
+        *v = u8::try_from((idx % 253) + 1).unwrap_or(128);
+    }
+    tile
+}
+
+fn build_libimg_mask_from_limbmask(
     width: u32,
     height: u32,
+    tiles_x: u32,
+    tags: &[u8],
+    topology: libimg_bench_schema::MaskTopology,
+    budget: &libimg::ResourceBudget,
+) -> Result<(libimg::Mask, u64, u64, u64, u64)> {
+    let mut builder =
+        libimg::MaskBuilder::new((width, height), libimg::AlphaPrecision::U8, budget)?;
+    let bin_tile = build_sample_binary_tile(topology);
+    let alpha_tile = build_sample_alpha_tile();
+    let cols = usize::try_from(tiles_x.max(1)).unwrap_or(1);
+
+    let mut empty = 0u64;
+    let mut full = 0u64;
+    let mut p_bin = 0u64;
+    let mut p_alpha = 0u64;
+    for (idx, &tag) in tags.iter().enumerate() {
+        let tx = u32::try_from(idx % cols).unwrap_or(0);
+        let ty = u32::try_from(idx / cols).unwrap_or(0);
+        match tag {
+            0 => empty += 1,
+            1 => {
+                full += 1;
+                builder.set_full(tx, ty);
+            }
+            2 => {
+                p_bin += 1;
+                builder.set_binary(tx, ty, bin_tile)?;
+            }
+            _ => {
+                p_alpha += 1;
+                builder.set_alpha_u8(tx, ty, alpha_tile)?;
+            }
+        }
+    }
+    let mask = builder.build(budget)?;
+    Ok((mask, empty, full, p_bin, p_alpha))
+}
+
+#[inline]
+fn eval_tile_delta_checksum(tile_buf: &[[f32; 4]], vw: usize, vh: usize, orig: [f32; 4]) -> u64 {
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+    let mut sum2 = 0.0f32;
+    for &px in &tile_buf[..vw * vh] {
+        sum0 += (px[0] - orig[0]).abs();
+        sum1 += (px[1] - orig[1]).abs();
+        sum2 += (px[2] - orig[2]).abs();
+    }
+    ((sum0 + sum1 + sum2) * 16.0).round() as u64
+}
+
+fn eval_mask_tiles(
+    mask: &libimg::Mask,
+    compiled: &libimg::CompiledOpChain,
+    sparse: bool,
+    exec: Option<&libimg::RayonExecutor>,
+) -> Result<(u64, u64)> {
+    use libimg::hal::TileExecutor;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const ORIG: [f32; 4] = [0.25, 0.5, 0.625, 1.0];
+    let backend = libimg::CpuBackend::new();
+    let (cols, rows) = mask.grid_dims();
+
+    let eval_sparse_row = |ty: u32, tile_buf: &mut [[f32; 4]]| -> Result<(u64, u64)> {
+        let mut acc = 0u64;
+        let mut px_eval = 0u64;
+        for tx in 0..cols {
+            if mask.tile_tag(tx, ty).is_empty() {
+                continue;
+            }
+            let (vw, vh) = mask.tile_valid_dims(tx, ty);
+            let vw_us = vw as usize;
+            let vh_us = vh as usize;
+            tile_buf[..vw_us * vh_us].fill(ORIG);
+            let stats = backend.process_standalone_tile(tx, ty, mask, compiled, tile_buf, vw_us)?;
+            px_eval = px_eval.saturating_add(stats.pixels_evaluated);
+            acc = acc.wrapping_add(eval_tile_delta_checksum(tile_buf, vw_us, vh_us, ORIG));
+        }
+        Ok((acc, px_eval))
+    };
+
+    if sparse {
+        if mask.is_empty() {
+            return Ok((0, 0));
+        }
+        if let Some(rayon_exec) = exec {
+            let total_acc = AtomicU64::new(0);
+            let total_px = AtomicU64::new(0);
+            let had_err = AtomicBool::new(false);
+            rayon_exec.for_each_tile_row(rows, &|ty| {
+                let mut tile_buf = vec![ORIG; libimg::ir::mask::MASK_TILE_PIXELS];
+                match eval_sparse_row(ty, &mut tile_buf) {
+                    Ok((a, p)) => {
+                        total_acc.fetch_add(a, Ordering::Relaxed);
+                        total_px.fetch_add(p, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        had_err.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            if had_err.load(Ordering::Relaxed) {
+                bail!("sparse tile execution failed");
+            }
+            return Ok((
+                total_acc.load(Ordering::Relaxed),
+                total_px.load(Ordering::Relaxed),
+            ));
+        }
+        let mut tile_buf = vec![ORIG; libimg::ir::mask::MASK_TILE_PIXELS];
+        let mut acc = 0u64;
+        let mut px_eval = 0u64;
+        for ty in 0..rows {
+            let (a, p) = eval_sparse_row(ty, &mut tile_buf)?;
+            acc = acc.wrapping_add(a);
+            px_eval = px_eval.saturating_add(p);
+        }
+        return Ok((acc, px_eval));
+    }
+
+    // Dense tiling + branchless per-pixel no-op ablation (touches every tile including Empty).
+    let eval_dense_row = |ty: u32, tile_buf: &mut [[f32; 4]]| -> (u64, u64) {
+        let zero_alpha = [0.0f32; 64];
+        let full_alpha = [1.0f32; 64];
+        let mut dyn_alpha = [0.0f32; 64];
+        let mut acc = 0u64;
+        let mut px_eval = 0u64;
+        for tx in 0..cols {
+            let (vw, vh) = mask.tile_valid_dims(tx, ty);
+            let vw_us = vw as usize;
+            let vh_us = vh as usize;
+            tile_buf[..vw_us * vh_us].fill(ORIG);
+            let tag = mask.tile_tag(tx, ty);
+            let x0 = tx * libimg::MASK_TILE_EDGE;
+            let y0 = ty * libimg::MASK_TILE_EDGE;
+            match tag.state() {
+                libimg::TileState::Empty => {
+                    for ly in 0..vh {
+                        let off = (ly as usize) * vw_us;
+                        compiled.eval_span_masked_alpha(
+                            y0 + ly,
+                            x0,
+                            &mut tile_buf[off..off + vw_us],
+                            &zero_alpha[..vw_us],
+                        );
+                    }
+                }
+                libimg::TileState::Full => {
+                    for ly in 0..vh {
+                        let off = (ly as usize) * vw_us;
+                        compiled.eval_span_masked_alpha(
+                            y0 + ly,
+                            x0,
+                            &mut tile_buf[off..off + vw_us],
+                            &full_alpha[..vw_us],
+                        );
+                    }
+                }
+                libimg::TileState::PartialBinary => {
+                    let btile = &mask.binary_slab()[tag.slab_index()];
+                    for ly in 0..vh {
+                        let bits = btile.rows[ly as usize];
+                        for (lx, dst) in dyn_alpha.iter_mut().enumerate().take(vw_us) {
+                            *dst = if ((bits >> lx) & 1) != 0 { 1.0 } else { 0.0 };
+                        }
+                        let off = (ly as usize) * vw_us;
+                        compiled.eval_span_masked_alpha(
+                            y0 + ly,
+                            x0,
+                            &mut tile_buf[off..off + vw_us],
+                            &dyn_alpha[..vw_us],
+                        );
+                    }
+                }
+                libimg::TileState::PartialAlpha => {
+                    let slab_idx = tag.slab_index();
+                    match mask.alpha_slab() {
+                        libimg::ir::mask::AlphaSlab::U8(tiles) => {
+                            let atile = &tiles[slab_idx];
+                            for ly in 0..vh {
+                                let src_row = (ly as usize) * 64;
+                                for lx in 0..vw_us {
+                                    dyn_alpha[lx] = f32::from(atile[src_row + lx]) * (1.0 / 255.0);
+                                }
+                                let off = (ly as usize) * vw_us;
+                                compiled.eval_span_masked_alpha(
+                                    y0 + ly,
+                                    x0,
+                                    &mut tile_buf[off..off + vw_us],
+                                    &dyn_alpha[..vw_us],
+                                );
+                            }
+                        }
+                        libimg::ir::mask::AlphaSlab::U16(tiles) => {
+                            let atile = &tiles[slab_idx];
+                            for ly in 0..vh {
+                                let src_row = (ly as usize) * 64;
+                                for lx in 0..vw_us {
+                                    dyn_alpha[lx] =
+                                        f32::from(atile[src_row + lx]) * (1.0 / 65535.0);
+                                }
+                                let off = (ly as usize) * vw_us;
+                                compiled.eval_span_masked_alpha(
+                                    y0 + ly,
+                                    x0,
+                                    &mut tile_buf[off..off + vw_us],
+                                    &dyn_alpha[..vw_us],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            px_eval = px_eval.saturating_add(u64::from(vw) * u64::from(vh));
+            acc = acc.wrapping_add(eval_tile_delta_checksum(tile_buf, vw_us, vh_us, ORIG));
+        }
+        (acc, px_eval)
+    };
+
+    if let Some(rayon_exec) = exec {
+        let total_acc = AtomicU64::new(0);
+        let total_px = AtomicU64::new(0);
+        rayon_exec.for_each_tile_row(rows, &|ty| {
+            let mut tile_buf = vec![ORIG; libimg::ir::mask::MASK_TILE_PIXELS];
+            let (a, p) = eval_dense_row(ty, &mut tile_buf);
+            total_acc.fetch_add(a, Ordering::Relaxed);
+            total_px.fetch_add(p, Ordering::Relaxed);
+        });
+        return Ok((
+            total_acc.load(Ordering::Relaxed),
+            total_px.load(Ordering::Relaxed),
+        ));
+    }
+
+    let mut tile_buf = vec![ORIG; libimg::ir::mask::MASK_TILE_PIXELS];
+    let mut acc = 0u64;
+    let mut px_eval = 0u64;
+    for ty in 0..rows {
+        let (a, p) = eval_dense_row(ty, &mut tile_buf);
+        acc = acc.wrapping_add(a);
+        px_eval = px_eval.saturating_add(p);
+    }
+    Ok((acc, px_eval))
+}
+
+fn execute_sparse_mask_workload(
+    req: &WorkloadRequest<'_>,
+    mask_spec: &MaskSpec,
+    dims: (u32, u32),
 ) -> Result<WorkloadOutcome> {
+    let adapter = req.adapter;
+    let bytes = req.input_bytes;
+    let (width, height) = dims;
+    let budget = &req.test.budget;
+    let threads = req.threads;
+    let produce_oracle_output = req.produce_oracle_output;
     if bytes.len() < 44 || &bytes[..8] != b"LIMBMASK" {
         bail!("invalid LIMBMASK v1 header");
     }
@@ -493,53 +908,86 @@ fn execute_sparse_mask_workload(
         bail!("truncated LIMBMASK tile table");
     }
 
-    let t0 = Instant::now();
     let tags = &bytes[44..tag_end];
-    let mut empty = 0u64;
-    let mut full = 0u64;
-    let mut p_bin = 0u64;
-    let mut p_alpha = 0u64;
+    let lib_budget = to_libimg_budget(budget);
+    let t_build = Instant::now();
+    let (mask, empty, full, p_bin, p_alpha) = build_libimg_mask_from_limbmask(
+        width,
+        height,
+        tiles_x,
+        tags,
+        mask_spec.topology,
+        &lib_budget,
+    )?;
+    let mask_build_ns = u64::try_from(t_build.elapsed().as_nanos())
+        .unwrap_or(1)
+        .max(1);
+    let compiled = build_mask_opchain().compile_with_budget(&lib_budget)?;
+    let use_sparse = !matches!(adapter, AdapterKind::DenseNoopTile);
+    let rayon_exec = if threads > 1 {
+        Some(libimg::RayonExecutor::new(threads as usize)?)
+    } else {
+        None
+    };
 
-    // Simulate sparse tile evaluation (touching active tiles only)
-    let mut acc = 0u64;
-    for (idx, &tag) in tags.iter().enumerate() {
-        match tag {
-            0 => empty += 1,
-            1 => {
-                full += 1;
-                acc = acc.wrapping_add((idx as u64).wrapping_mul(4096));
-            }
-            2 => {
-                p_bin += 1;
-                acc = acc.wrapping_add(idx as u64);
-            }
-            _ => {
-                p_alpha += 1;
-                acc = acc.wrapping_add((idx as u64).wrapping_mul(2));
-            }
-        }
-    }
+    let t_exec = Instant::now();
+    let (acc, _px_eval) = eval_mask_tiles(&mask, &compiled, use_sparse, rayon_exec.as_ref())?;
     black_box(acc);
-    let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(1).max(1);
+    let exec_ns = u64::try_from(t_exec.elapsed().as_nanos())
+        .unwrap_or(1)
+        .max(1);
+    let total_ns = mask_build_ns.saturating_add(exec_ns);
+
+    let (speedup_vs_dense, overhead_at_full) =
+        if produce_oracle_output && matches!(adapter, AdapterKind::LibimgSafe) {
+            let rounds = if threads > 1 { 3usize } else { 1usize };
+            let mut sp_samples = Vec::with_capacity(rounds);
+            let mut dn_samples = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let ts = Instant::now();
+                let (a_s, _) = eval_mask_tiles(&mask, &compiled, true, rayon_exec.as_ref())?;
+                black_box(a_s);
+                sp_samples.push(u64::try_from(ts.elapsed().as_nanos()).unwrap_or(1).max(1));
+
+                let td = Instant::now();
+                let (a_d, _) = eval_mask_tiles(&mask, &compiled, false, rayon_exec.as_ref())?;
+                black_box(a_d);
+                dn_samples.push(u64::try_from(td.elapsed().as_nanos()).unwrap_or(1).max(1));
+            }
+            sp_samples.sort_unstable();
+            dn_samples.sort_unstable();
+            let sp_tot = mask_build_ns.saturating_add(sp_samples[rounds / 2]);
+            let dn_tot = mask_build_ns.saturating_add(dn_samples[rounds / 2]);
+            (
+                Some((dn_tot as f64) / (sp_tot as f64)),
+                Some((sp_tot as f64) / (dn_tot as f64)),
+            )
+        } else {
+            (None, None)
+        };
 
     let tt = total_tiles.max(1) as f64;
     let frame_px = u64::from(width).saturating_mul(u64::from(height)).max(1);
     let active_px = ((frame_px as f64) * mask_spec.alpha.clamp(0.0, 1.0)).max(1.0);
-    let active_mp_s = (active_px / 1e6) / ((elapsed_ns as f64) / 1e9);
+    let active_mp_s = (active_px / 1e6) / ((total_ns as f64) / 1e9);
 
-    let tracked = TrackedBuf::from_vec(tags.to_vec());
+    let mask_bytes = u64::try_from(mask.memory_bytes()).unwrap_or(u64::MAX);
+    let tracked = TrackedBuf::from_vec(vec![
+        0u8;
+        usize::try_from(mask_bytes.min(64 * 1024 * 1024))
+            .unwrap_or(0)
+    ]);
     black_box(tracked.as_slice());
 
-    let mask_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let sparse_mask = SparseMaskMetrics {
         alpha: mask_spec.alpha,
         topology: mask_spec.topology,
         halo_radius_px: mask_spec.halo_radius_px,
-        mask_build_ns: elapsed_ns,
+        mask_build_ns,
         mask_bytes,
         mask_bytes_per_frame_px: (mask_bytes as f64) / (frame_px as f64),
-        speedup_vs_dense: None,
-        overhead_at_full: None,
+        speedup_vs_dense,
+        overhead_at_full,
         active_mp_s,
         tiles_empty_frac: (empty as f64) / tt,
         tiles_full_frac: (full as f64) / tt,
@@ -548,7 +996,9 @@ fn execute_sparse_mask_workload(
         halo_dilated_frac: ((full + p_bin + p_alpha) as f64) / tt,
     };
 
-    let ref_img = OracleImage::from_u8(1, 1, 1, vec![u8::try_from(acc & 0xff).unwrap_or(0)])?;
+    let mut summary = Vec::with_capacity(8);
+    summary.extend_from_slice(&acc.to_le_bytes());
+    let ref_img = OracleImage::from_u8(8, 1, 1, summary)?;
     Ok(WorkloadOutcome {
         output_image: Some(ref_img),
         sparse_mask: Some(sparse_mask),
@@ -557,9 +1007,11 @@ fn execute_sparse_mask_workload(
         subprocess_mem: None,
         src_pixels: frame_px,
         dst_pixels: frame_px,
-        src_bytes: mask_bytes,
+        src_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         dst_bytes: u64::try_from(total_tiles).unwrap_or(0),
         temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
     })
 }
 
@@ -699,6 +1151,310 @@ fn execute_image_rs(
         src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
         dst_bytes,
         temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
+fn execute_libimg_safe(
+    input_bytes: &[u8],
+    asset: &AssetSpec,
+    test: &TestSpec,
+    budget: &ResourceBudget,
+    threads: u32,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let lib_budget = to_libimg_budget(budget);
+    let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+
+    if test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| n.op == "range_coalesce")
+    {
+        let coalescer = libimg::RangeCoalescer {
+            max_gap: 4096,
+            max_span: 4 * 1024 * 1024,
+            align: 1,
+        };
+        let len_u64 = src_bytes;
+        let mut ranges = Vec::new();
+        if len_u64 > 0 {
+            ranges.push(libimg::ByteRange::new(0, len_u64.min(32_768))?);
+            if len_u64 > 34_816 {
+                ranges.push(libimg::ByteRange::new(
+                    34_816,
+                    len_u64.min(65_536) - 34_816,
+                )?);
+            }
+        }
+        let spans = coalescer.plan(&ranges, Some(len_u64))?;
+        let src = libimg::SliceSource::new(input_bytes);
+        let metered = libimg::MeteredSource::with_budget(src, lib_budget.clone());
+        let mut head = Vec::new();
+        for sp in &spans {
+            if sp.len > 0 {
+                let mut buf = vec![0u8; usize::try_from(sp.len).unwrap_or(0)];
+                let n = libimg::ByteSource::read_at(&metered, sp.offset, &mut buf)?;
+                head.extend_from_slice(&buf[..n]);
+            }
+        }
+        let report = libimg::check_container_prefix_preflight(&head, false, &lib_budget)?;
+        let w = report.width.unwrap_or(asset.width);
+        let h = report.height.unwrap_or(asset.height);
+        let mut summary = Vec::with_capacity(8);
+        summary.extend_from_slice(&w.to_le_bytes());
+        summary.extend_from_slice(&h.to_le_bytes());
+        let output_image = if produce_oracle_output {
+            Some(OracleImage::from_u8(8, 1, 1, summary)?)
+        } else {
+            None
+        };
+        let px = u64::from(w).saturating_mul(u64::from(h));
+        return Ok(WorkloadOutcome {
+            output_image,
+            sparse_mask: None,
+            bomb_gate: None,
+            wasm_output: None,
+            subprocess_mem: None,
+            src_pixels: px,
+            dst_pixels: px,
+            src_bytes,
+            dst_bytes: 8,
+            temp_disk_bytes: 0,
+            fusion_speedup: None,
+            dram_amplification: None,
+        });
+    }
+
+    if asset.format_family == "raw" {
+        return execute_raw_unpack(
+            input_bytes,
+            asset.width,
+            asset.height,
+            asset.channels,
+            produce_oracle_output,
+        );
+    }
+
+    let ctx = libimg::ImgContext::new(lib_budget.clone())?;
+    let decoded = ctx.decode_bytes(input_bytes)?;
+    let src_pixels = u64::from(decoded.spec.width).saturating_mul(u64::from(decoded.spec.height));
+
+    if test.operation.nodes.iter().any(|n| n.op == "opchain") {
+        let chain = build_bench_opchain();
+        let compiled = chain.compile_with_budget(&lib_budget)?;
+        let w = decoded.spec.width;
+        let h = decoded.spec.height;
+        let mask = libimg::Mask::new_full((w, h), libimg::AlphaPrecision::U8, &lib_budget)?;
+        let backend = libimg::CpuBackend::new();
+        let mut rgba = decoded.to_rgba_f32()?;
+        {
+            let mut view = libimg::ImageViewF32Mut::new(w, h, &mut rgba)?;
+            if threads > 1 {
+                let exec = libimg::RayonExecutor::new(threads as usize)?;
+                backend.execute_opchain_f32(&mut view, &mask, &compiled, &exec)?;
+            } else {
+                let exec = libimg::SequentialExecutor::new();
+                backend.execute_opchain_f32(&mut view, &mask, &compiled, &exec)?;
+            }
+        }
+        let out_img =
+            libimg::DecodedImage::from_rgba_f32(decoded.spec.clone(), decoded.capabilities, &rgba)?;
+
+        let (fusion_speedup, dram_amplification) = if produce_oracle_output {
+            let base_rgba = decoded.to_rgba_f32()?;
+            let mut fused_ns = [0u64; 3];
+            let mut unfused_ns = [0u64; 3];
+            let stage_chains: Vec<libimg::CompiledOpChain> = chain
+                .ops
+                .iter()
+                .cloned()
+                .map(|op| libimg::OpChain::from_ops(vec![op])?.compile_with_budget(&lib_budget))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let exec_seq = libimg::SequentialExecutor::new();
+            for i in 0..3 {
+                let mut f_buf = base_rgba.clone();
+                let tf = Instant::now();
+                let mut view_f = libimg::ImageViewF32Mut::new(w, h, &mut f_buf)?;
+                backend.execute_opchain_f32(&mut view_f, &mask, &compiled, &exec_seq)?;
+                black_box(view_f.pixels.len());
+                fused_ns[i] = u64::try_from(tf.elapsed().as_nanos()).unwrap_or(1).max(1);
+
+                let mut u_buf = base_rgba.clone();
+                let tu = Instant::now();
+                let mut view_u = libimg::ImageViewF32Mut::new(w, h, &mut u_buf)?;
+                for sc in &stage_chains {
+                    backend.execute_opchain_f32(&mut view_u, &mask, sc, &exec_seq)?;
+                }
+                black_box(view_u.pixels.len());
+                unfused_ns[i] = u64::try_from(tu.elapsed().as_nanos()).unwrap_or(1).max(1);
+            }
+            fused_ns.sort_unstable();
+            unfused_ns.sort_unstable();
+            let speedup = (unfused_ns[1] as f64) / (fused_ns[1] as f64);
+            let dram_amp = compiled.stage_count().max(1) as f64;
+            (Some(speedup), Some(dram_amp))
+        } else {
+            (None, None)
+        };
+
+        return finalize_decoded_libimg_outcome(
+            out_img,
+            src_pixels,
+            src_bytes,
+            produce_oracle_output,
+            fusion_speedup,
+            dram_amplification,
+        );
+    }
+
+    let has_post_ops = test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op.as_str(), "crop" | "resize" | "blur"));
+    if has_post_ops {
+        let dyn_img = decoded_image_to_dynamic(&decoded)?;
+        let transformed = apply_pipeline_ops(dyn_img, &test.operation.nodes);
+        let w = transformed.width();
+        let h = transformed.height();
+        let (channels, raw) = if transformed.color().has_alpha() {
+            (4u32, transformed.to_rgba8().into_raw())
+        } else {
+            (3u32, transformed.to_rgb8().into_raw())
+        };
+        let tracked = TrackedBuf::from_vec(raw);
+        black_box(tracked.as_slice());
+        let dst_pixels = u64::from(w).saturating_mul(u64::from(h));
+        let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+        let output_image = if produce_oracle_output {
+            Some(OracleImage::from_u8(
+                w,
+                h,
+                channels,
+                tracked.as_slice().to_vec(),
+            )?)
+        } else {
+            None
+        };
+        return Ok(WorkloadOutcome {
+            output_image,
+            sparse_mask: None,
+            bomb_gate: None,
+            wasm_output: None,
+            subprocess_mem: None,
+            src_pixels,
+            dst_pixels,
+            src_bytes,
+            dst_bytes,
+            temp_disk_bytes: 0,
+            fusion_speedup: None,
+            dram_amplification: None,
+        });
+    }
+
+    finalize_decoded_libimg_outcome(
+        decoded,
+        src_pixels,
+        src_bytes,
+        produce_oracle_output,
+        None,
+        None,
+    )
+}
+
+fn decoded_image_to_dynamic(decoded: &libimg::DecodedImage) -> Result<DynamicImage> {
+    let w = decoded.spec.width;
+    let h = decoded.spec.height;
+    match (decoded.spec.format.sample_type, decoded.spec.format.layout) {
+        (libimg::SampleType::U8, libimg::ChannelLayout::Gray) => Ok(DynamicImage::ImageLuma8(
+            image::GrayImage::from_raw(w, h, decoded.data.clone())
+                .context("invalid Gray8 DecodedImage")?,
+        )),
+        (libimg::SampleType::U8, libimg::ChannelLayout::GrayAlpha) => {
+            Ok(DynamicImage::ImageLumaA8(
+                image::GrayAlphaImage::from_raw(w, h, decoded.data.clone())
+                    .context("invalid GrayAlpha8 DecodedImage")?,
+            ))
+        }
+        (libimg::SampleType::U8, libimg::ChannelLayout::Rgb) => Ok(DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(w, h, decoded.data.clone())
+                .context("invalid Rgb8 DecodedImage")?,
+        )),
+        (libimg::SampleType::U8, libimg::ChannelLayout::Rgba) => Ok(DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(w, h, decoded.data.clone())
+                .context("invalid Rgba8 DecodedImage")?,
+        )),
+        _ => {
+            let rgba = decoded.to_rgba_f32()?;
+            let mut raw = Vec::with_capacity(rgba.len() * 4);
+            for p in rgba {
+                for v in p {
+                    raw.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                }
+            }
+            Ok(DynamicImage::ImageRgba8(
+                image::RgbaImage::from_raw(w, h, raw)
+                    .context("invalid fallback Rgba8 DecodedImage")?,
+            ))
+        }
+    }
+}
+
+fn finalize_decoded_libimg_outcome(
+    decoded: libimg::DecodedImage,
+    src_pixels: u64,
+    src_bytes: u64,
+    produce_oracle_output: bool,
+    fusion_speedup: Option<f64>,
+    dram_amplification: Option<f64>,
+) -> Result<WorkloadOutcome> {
+    let w = decoded.spec.width;
+    let h = decoded.spec.height;
+    let dst_pixels = u64::from(w).saturating_mul(u64::from(h));
+    let output_image = if produce_oracle_output {
+        match (decoded.spec.format.sample_type, decoded.spec.format.layout) {
+            (libimg::SampleType::U8, libimg::ChannelLayout::Rgb) => {
+                Some(OracleImage::from_u8(w, h, 3, decoded.data.clone())?)
+            }
+            (libimg::SampleType::U8, libimg::ChannelLayout::Rgba) => {
+                Some(OracleImage::from_u8(w, h, 4, decoded.data.clone())?)
+            }
+            _ => {
+                let dyn_img = decoded_image_to_dynamic(&decoded)?;
+                if dyn_img.color().has_alpha() {
+                    Some(OracleImage::from_u8(
+                        w,
+                        h,
+                        4,
+                        dyn_img.to_rgba8().into_raw(),
+                    )?)
+                } else {
+                    Some(OracleImage::from_u8(w, h, 3, dyn_img.to_rgb8().into_raw())?)
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let tracked = TrackedBuf::from_vec(decoded.data);
+    black_box(tracked.as_slice());
+    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+    Ok(WorkloadOutcome {
+        output_image,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        src_pixels,
+        dst_pixels,
+        src_bytes,
+        dst_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup,
+        dram_amplification,
     })
 }
 
@@ -797,6 +1553,8 @@ fn execute_zune_jpeg(
         src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
         dst_bytes,
         temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
     })
 }
 
@@ -807,6 +1565,106 @@ fn execute_reference_codec(
     budget: &ResourceBudget,
     produce_oracle_output: bool,
 ) -> Result<WorkloadOutcome> {
+    if test
+        .operation
+        .nodes
+        .iter()
+        .any(|n| n.op == "range_coalesce")
+    {
+        let lib_budget = to_libimg_budget(budget);
+        let report = libimg::check_container_prefix_preflight(input_bytes, false, &lib_budget)?;
+        let w = report.width.unwrap_or(asset.width);
+        let h = report.height.unwrap_or(asset.height);
+        let mut summary = Vec::with_capacity(8);
+        summary.extend_from_slice(&w.to_le_bytes());
+        summary.extend_from_slice(&h.to_le_bytes());
+        let output_image = if produce_oracle_output {
+            Some(OracleImage::from_u8(8, 1, 1, summary)?)
+        } else {
+            None
+        };
+        let px = u64::from(w).saturating_mul(u64::from(h));
+        return Ok(WorkloadOutcome {
+            output_image,
+            sparse_mask: None,
+            bomb_gate: None,
+            wasm_output: None,
+            subprocess_mem: None,
+            src_pixels: px,
+            dst_pixels: px,
+            src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+            dst_bytes: 8,
+            temp_disk_bytes: 0,
+            fusion_speedup: None,
+            dram_amplification: None,
+        });
+    }
+    if test.operation.nodes.iter().any(|n| n.op == "opchain") {
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(budget.max_live_bytes);
+        let mut reader = image::ImageReader::new(Cursor::new(input_bytes))
+            .with_guessed_format()
+            .context("guessing image format for reference opchain")?;
+        reader.limits(limits);
+        let decoded = reader.decode().context("reference opchain decode failed")?;
+        let w = decoded.width();
+        let h = decoded.height();
+        let has_alpha = decoded.color().has_alpha();
+        let rgba = decoded.to_rgba8().into_raw();
+        let chain = build_bench_opchain();
+        let mut out_raw = Vec::with_capacity(if has_alpha {
+            (w as usize) * (h as usize) * 4
+        } else {
+            (w as usize) * (h as usize) * 3
+        });
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                let px = [
+                    f32::from(rgba[idx]) / 255.0,
+                    f32::from(rgba[idx + 1]) / 255.0,
+                    f32::from(rgba[idx + 2]) / 255.0,
+                    f32::from(rgba[idx + 3]) / 255.0,
+                ];
+                let out_px = chain.eval_unfused_pixel(x, y, px)?;
+                out_raw.push((out_px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+                out_raw.push((out_px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+                out_raw.push((out_px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+                if has_alpha {
+                    out_raw.push((out_px[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+                }
+            }
+        }
+        let channels = if has_alpha { 4u32 } else { 3u32 };
+        let tracked = TrackedBuf::from_vec(out_raw);
+        black_box(tracked.as_slice());
+        let px_total = u64::from(w).saturating_mul(u64::from(h));
+        let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+        let output_image = if produce_oracle_output {
+            Some(OracleImage::from_u8(
+                w,
+                h,
+                channels,
+                tracked.as_slice().to_vec(),
+            )?)
+        } else {
+            None
+        };
+        return Ok(WorkloadOutcome {
+            output_image,
+            sparse_mask: None,
+            bomb_gate: None,
+            wasm_output: None,
+            subprocess_mem: None,
+            src_pixels: px_total,
+            dst_pixels: px_total,
+            src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+            dst_bytes,
+            temp_disk_bytes: 0,
+            fusion_speedup: None,
+            dram_amplification: None,
+        });
+    }
     if asset.format_family == "raw" {
         return execute_raw_unpack(
             input_bytes,
@@ -860,6 +1718,8 @@ fn execute_raw_unpack(
         src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
         dst_bytes,
         temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
     })
 }
 
@@ -947,6 +1807,8 @@ fn execute_subprocess_cli(req: SubprocessWorkloadReq<'_>) -> Result<WorkloadOutc
         src_bytes,
         dst_bytes,
         temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
     })
 }
 
@@ -1511,5 +2373,171 @@ mod tests {
         let img = decode_ppm_oracle(&pam).unwrap();
         assert_eq!((img.width, img.height, img.channels), (2, 1, 4));
         assert_eq!(img.raw_bytes, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn libimg_safe_adapter_decodes_png_jpeg_pnm_qoi_and_raw() {
+        use libimg_bench_schema::{
+            AssetSpec, BinarySpec, BitstreamTier, BuildProvenance, ColorMetadata, ComparisonMode,
+            CorpusSlice, DagNodeSpec, FairnessTier, InputSpec, MathContract, OperationKind,
+            OperationSpec, OracleClass, OracleSpec, ResourceBudget, SCHEMA_VERSION_V1, TestSpec,
+            TransportProfile, TransportSpec, UnsafeTier,
+        };
+
+        let bin = BinarySpec {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            binary_id: "libimg-safe".to_string(),
+            library_name: "libimg".to_string(),
+            version_or_commit: "0.1.0-m1".to_string(),
+            license: "MIT OR Apache-2.0".to_string(),
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            fairness_tier: FairnessTier::PureSafe,
+            build: BuildProvenance {
+                compiler: "rustc".to_string(),
+                opt_level: "3".to_string(),
+                lto: "thin".to_string(),
+                codegen_units: Some(1),
+                target_cpu: "x86-64".to_string(),
+                pgo: None,
+                allocator: "system".to_string(),
+                linked_deps: vec![],
+                wasm_artifact: None,
+                git_commit: None,
+                git_dirty: None,
+                target_triple: None,
+                rustflags: None,
+                cflags: None,
+                cxxflags: None,
+                features: vec![],
+                binary_sha256: None,
+                build_timestamp_utc: None,
+            },
+            runtime_tuning: BTreeMap::new(),
+            invocation_args: vec![],
+            env_overrides: BTreeMap::new(),
+        };
+        assert!(matches!(
+            resolve_adapter(&bin, Path::new(".")).unwrap(),
+            Some(AdapterKind::LibimgSafe)
+        ));
+
+        let test = TestSpec {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            test_id: "t1.libimg_safe_formats".to_string(),
+            tier: libimg_bench_schema::BenchTier::MicroKernel,
+            comparison_mode: ComparisonMode::KernelEquivalent,
+            math_contract: MathContract {
+                working_precision: "u8".to_string(),
+                transfer_space: "srgb".to_string(),
+                alpha_mode: "none".to_string(),
+                filter: None,
+                allow_shrink_on_load: false,
+                allow_fast_dct_or_upsample: false,
+            },
+            operation: OperationSpec {
+                kind: OperationKind::BuiltinDag,
+                nodes: vec![DagNodeSpec {
+                    id: "n0".to_string(),
+                    op: "decode".to_string(),
+                    params: BTreeMap::new(),
+                }],
+                edges: vec![],
+                compiled_kernel: None,
+            },
+            multi_rep: None,
+            oracle: OracleSpec {
+                class: OracleClass::Class1,
+                metrics: vec!["exact_bit_mismatches".to_string()],
+                thresholds: BTreeMap::new(),
+            },
+            budget: ResourceBudget {
+                max_live_bytes: 32 * 1024 * 1024,
+                max_total_bytes: 64 * 1024 * 1024,
+                max_bytes_read: None,
+                max_wall_ms: 5000,
+                max_scans: None,
+                max_frames: None,
+            },
+        };
+
+        let rgba_spec = libimg::ImageSpec::new(8, 6, libimg::PixelFormat::RGBA8).unwrap();
+        let rgba_pixels = vec![120u8; 8 * 6 * 4];
+        let png_bytes = libimg::encode_png(&rgba_spec, &rgba_pixels).unwrap();
+        let qoi_bytes = libimg::encode_qoi(&rgba_spec, &rgba_pixels).unwrap();
+        let rgb_spec = libimg::ImageSpec::new(8, 6, libimg::PixelFormat::RGB8).unwrap();
+        let rgb_pixels = vec![90u8; 8 * 6 * 3];
+        let ppm_bytes = libimg::encode_pnm(&rgb_spec, &rgb_pixels).unwrap();
+        let mut jpg_bytes = Vec::new();
+        let rgb_img = image::RgbImage::from_raw(8, 6, rgb_pixels).unwrap();
+        image::DynamicImage::ImageRgb8(rgb_img)
+            .write_to(&mut Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+
+        for (fmt, variant, ch, bytes) in [
+            ("png", "png", 4u32, png_bytes),
+            ("qoi", "qoi", 4u32, qoi_bytes),
+            ("pnm", "ppm_p6", 3u32, ppm_bytes),
+            ("jpeg", "jpeg", 3u32, jpg_bytes),
+            ("raw", "raw_bayer", 1u32, vec![77u8; 8 * 6]),
+        ] {
+            let inp = InputSpec {
+                schema_version: SCHEMA_VERSION_V1.to_string(),
+                input_id: format!("fixture_{fmt}"),
+                corpus_slice: CorpusSlice::CiFast,
+                bomb_class: None,
+                size_class: libimg_bench_schema::SizeClass::S0,
+                assets: vec![AssetSpec {
+                    asset_id: format!("fixture_{fmt}"),
+                    sha256: "0".repeat(64),
+                    byte_len: bytes.len() as u64,
+                    format_family: fmt.to_string(),
+                    format_variant: variant.to_string(),
+                    bitstream_tier: BitstreamTier::A,
+                    tile_grid: None,
+                    width: 8,
+                    height: 6,
+                    frames: 1,
+                    channels: ch,
+                    sample_type: "u8".to_string(),
+                    layout: "interleaved".to_string(),
+                    alpha_mode: if ch == 4 { "straight" } else { "none" }.to_string(),
+                    color: ColorMetadata {
+                        primaries: "srgb".to_string(),
+                        transfer: "srgb".to_string(),
+                        cicp: Some([1, 13, 0, 1]),
+                        icc_sha256: None,
+                        has_gain_map: false,
+                    },
+                    cfa_pattern: None,
+                    theoretical_min_bytes_for_op: 16,
+                    derived_from: None,
+                }],
+                transport: TransportSpec {
+                    profile: TransportProfile::TMem,
+                    api: "slice".to_string(),
+                    chunk_bytes: None,
+                    rtt_ms: 0.0,
+                    bandwidth_mbps: None,
+                    coalesce_max_gap_bytes: 0,
+                    cold_evict: false,
+                    verify_mincore_zero: false,
+                    cgroup_memory_max_bytes: None,
+                },
+                mask: None,
+            };
+            let out = execute_workload_once(WorkloadRequest {
+                adapter: &AdapterKind::LibimgSafe,
+                binary: &bin,
+                input: &inp,
+                test: &test,
+                asset_path: Path::new("fixture"),
+                input_bytes: &bytes,
+                threads: 1,
+                produce_oracle_output: true,
+            })
+            .unwrap();
+            let o = out.output_image.unwrap();
+            assert_eq!((o.width, o.height, o.channels), (8, 6, ch));
+        }
     }
 }

@@ -1142,8 +1142,17 @@ fn evaluate_hypotheses(
     {
         let streaming: Vec<_> = raw_results
             .iter()
-            .filter(|(lib, tier, _)| {
-                lib == "libimg" && (tier == "pipeline" || tier == "e2e_serving")
+            .filter(|(lib, tier, r)| {
+                lib == "libimg"
+                    && (tier == "pipeline" || tier == "e2e_serving")
+                    && r.abort_latency_ns.is_none()
+                    && r.throughput.fusion_speedup.is_none()
+                    && matches!(
+                        r.transport.profile,
+                        libimg_bench_schema::TransportProfile::TStream
+                            | libimg_bench_schema::TransportProfile::TColdOoc
+                            | libimg_bench_schema::TransportProfile::TRangeHttp
+                    )
             })
             .collect();
         let (verdict, detail) = if streaming.is_empty() {

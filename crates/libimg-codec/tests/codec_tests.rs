@@ -985,4 +985,33 @@ fn preflight_tiff_bigtiff_u64_dims_multichannel_bps_and_prefix_openexr_decreasin
         check_container_prefix_preflight(&exr[..exr.len() - 16], false, &ResourceBudget::default())
             .is_ok()
     );
+
+    // 4. Big-Endian (MM) BigTIFF with LONG[1] (type=4, 4B inline) SubIFD pointing back to IFD0 (cycle).
+    let mut btiff_be_subifd = Vec::new();
+    btiff_be_subifd.extend_from_slice(&[b'M', b'M', 0x00, 0x2B]);
+    btiff_be_subifd.extend_from_slice(&8u16.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&0u16.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&16u64.to_be_bytes()); // IFD0 at offset 16
+    btiff_be_subifd.extend_from_slice(&3u64.to_be_bytes()); // 3 entries: 8 + 3*20 + 8 = 76
+    // W=32 (LONG8)
+    btiff_be_subifd.extend_from_slice(&256u16.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&16u16.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&1u64.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&32u64.to_be_bytes());
+    // H=32 (LONG8)
+    btiff_be_subifd.extend_from_slice(&257u16.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&16u16.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&1u64.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&32u64.to_be_bytes());
+    // SubIFD (tag 330): LONG[1] (type=4) inline BE offset=16 in first 4 bytes, trailing 4 zero bytes
+    btiff_be_subifd.extend_from_slice(&330u16.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&4u16.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&1u64.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&16u32.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&0u32.to_be_bytes());
+    btiff_be_subifd.extend_from_slice(&0u64.to_be_bytes());
+    assert!(matches!(
+        check_container_preflight(&btiff_be_subifd, &ResourceBudget::default()),
+        Err(ImgError::CycleDetected { .. })
+    ));
 }

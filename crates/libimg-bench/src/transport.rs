@@ -239,6 +239,66 @@ pub fn load_via_transport(
     }
 }
 
+/// Coalesced HTTP Range preflight (`T_range_http` + `range_coalesce` operation).
+/// Uses `libimg::RangeCoalescer` to coalesce nearby header/metadata byte spans and fetches
+/// strictly the coalesced ranges via `LoopbackRangeServer`.
+pub fn load_coalesced_range_preflight(
+    path: &Path,
+    spec: &TransportSpec,
+) -> Result<(Vec<u8>, TransportMetrics)> {
+    let backing = std::fs::read(path)
+        .with_context(|| format!("loading asset for T_range_http {}", path.display()))?;
+    let server = LoopbackRangeServer::start(backing, spec.rtt_ms)?;
+    let client = RangeHttpClient::new(server.base_url());
+    let t_open = Instant::now();
+    let total_len = client.head_len()?;
+    let open_ns = u64::try_from(t_open.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+    let max_gap = spec.coalesce_max_gap_bytes.max(4096);
+    let coalescer = libimg::RangeCoalescer {
+        max_gap,
+        max_span: 4 * 1024 * 1024,
+        align: 1,
+    };
+    let mut ranges = Vec::new();
+    let mut requested_sum = 0u64;
+    if total_len > 65_536 {
+        ranges.push(libimg::ByteRange::new(0, 32_768)?);
+        ranges.push(libimg::ByteRange::new(34_816, 65_536 - 34_816)?);
+        requested_sum = 32_768 + (65_536 - 34_816);
+    } else if total_len > 0 {
+        let head_len = total_len.min(65_536);
+        ranges.push(libimg::ByteRange::new(0, head_len)?);
+        requested_sum = head_len;
+    }
+    let spans = coalescer.plan(&ranges, Some(total_len))?;
+
+    let t_io = Instant::now();
+    let mut out = Vec::new();
+    for span in &spans {
+        if span.len > 0 {
+            let end_inclusive = span.offset.saturating_add(span.len).saturating_sub(1);
+            let part = client.get_range(span.offset, end_inclusive)?;
+            let start_us = usize::try_from(span.offset).unwrap_or(0);
+            if start_us == out.len() {
+                out.extend_from_slice(&part);
+            } else {
+                let end_us = start_us.saturating_add(part.len());
+                if end_us > out.len() {
+                    out.resize(end_us, 0);
+                }
+                out[start_us..start_us + part.len()].copy_from_slice(&part);
+            }
+        }
+    }
+    let io_ns = u64::try_from(t_io.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let mut metrics = server.snapshot_metrics(requested_sum.max(1));
+    metrics.coalesced_ranges = u64::try_from(spans.len()).unwrap_or(u64::MAX);
+    metrics.fileopen_ns = open_ns;
+    metrics.fileio_ns = io_ns;
+    Ok((out, metrics))
+}
+
 /// Safe `posix_fadvise(..., POSIX_FADV_DONTNEED)` wrapper using `rustix` (zero `unsafe`).
 pub fn drop_file_page_cache(file: &File, len: u64) {
     #[cfg(unix)]

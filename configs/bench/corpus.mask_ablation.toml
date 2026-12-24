@@ -1,0 +1,184 @@
+schema_version = "libimg.bench.corpus.v1"
+
+[[assets]]
+asset_id = "mask_ablate_t1_a001_u8"
+slice = "ci_fast"
+rel_path = "masks/ablate_t1_9504x6336_a001_u8.limbmask"
+sha256 = "4a9713e287911f61b09ef085ca770a36a1b75d6ab2875171cbc21c1570cf6292"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T1"
+alpha = 0.01
+kind = "alpha_u8"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T1", alpha = 0.01, kind = "alpha_u8", seed = 20261224 }
+
+[[assets]]
+asset_id = "mask_ablate_t1_a005_u8"
+slice = "ci_fast"
+rel_path = "masks/ablate_t1_9504x6336_a005_u8.limbmask"
+sha256 = "89b85cfe07ee5d69377d1277086b134b36b7e895d85a6528030d04acef5a7449"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T1"
+alpha = 0.05
+kind = "alpha_u8"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T1", alpha = 0.05, kind = "alpha_u8", seed = 20261224 }
+
+[[assets]]
+asset_id = "mask_ablate_t1_a020_u8"
+slice = "ci_fast"
+rel_path = "masks/ablate_t1_9504x6336_a020_u8.limbmask"
+sha256 = "9e6115a1b038ce05cc7680546322d87ab56383420cb56672e7bf28daf249000c"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T1"
+alpha = 0.20
+kind = "alpha_u8"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T1", alpha = 0.20, kind = "alpha_u8", seed = 20261224 }
+
+[[assets]]
+asset_id = "mask_ablate_t1_a050_u8"
+slice = "ci_fast"
+rel_path = "masks/ablate_t1_9504x6336_a050_u8.limbmask"
+sha256 = "52be2c70aebe49f56b2eb441e9dcc8e54d3097dac567754e450c1cdd034fff43"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T1"
+alpha = 0.50
+kind = "alpha_u8"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T1", alpha = 0.50, kind = "alpha_u8", seed = 20261224 }
+
+[[assets]]
+asset_id = "mask_ablate_t1_a080_u8"
+slice = "ci_fast"
+rel_path = "masks/ablate_t1_9504x6336_a080_u8.limbmask"
+sha256 = "f39a58f62355b449f7aea2e65a3fc96126c2fb50082bbb46c8d8c985919c7476"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T1"
+alpha = 0.80
+kind = "alpha_u8"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T1", alpha = 0.80, kind = "alpha_u8", seed = 20261224 }
+
+[[assets]]
+asset_id = "mask_ablate_t5_a100_u8"
+slice = "ci_fast"
+rel_path = "masks/ablate_t5_9504x6336_a100_u8.limbmask"
+sha256 = "b3f49e3832a9ff1ca64e8877e375b82538139b95d089afa5e7b808388c396f6d"
+byte_len = 18483
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "straight"
+[assets.mask]
+topology = "T5"
+alpha = 1.00
+kind = "alpha_u8"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T5", alpha = 1.00, kind = "alpha_u8", seed = 20261224 }
+
+[[assets]]
+asset_id = "mask_ablate_t4_checker_bin"
+slice = "ci_fast"
+rel_path = "masks/ablate_t4_9504x6336_a050_bin.limbmask"
+sha256 = "a338c5ed37add79393131eefa2400c2c712f82b4c2848890f33ba2c76e2e45cb"
+byte_len = 14797
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "mask"
+format_variant = "limbmask_v1"
+bitstream_tier = "A"
+width = 9504
+height = 6336
+channels = 1
+sample_type = "u8"
+layout = "tiled_64x64"
+alpha_mode = "none"
+[assets.mask]
+topology = "T4"
+alpha = 0.50
+kind = "binary"
+halo_radius_px = 0
+[assets.source]
+kind = "generate"
+generator = { type = "sparse_mask", topology = "T4", alpha = 0.50, kind = "binary", seed = 20261224 }
+

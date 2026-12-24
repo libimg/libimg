@@ -386,7 +386,7 @@ fn preflight_png(
             }
             other => {
                 if other == b"iCCP" {
-                    validate_png_iccp_header(&mut payload, chunk_offset)?;
+                    validate_png_iccp_header(&mut payload, chunk_offset, budget)?;
                 }
                 metadata_bytes = metadata_bytes.checked_add(chunk_len_u64).ok_or_else(|| {
                     ImgError::overflow(
@@ -461,7 +461,11 @@ fn preflight_png(
     })
 }
 
-fn validate_png_iccp_header(payload: &mut SafeCursor<'_>, chunk_offset: u64) -> ImgResult<()> {
+fn validate_png_iccp_header(
+    payload: &mut SafeCursor<'_>,
+    chunk_offset: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
     // PNG iCCP: 1..=79 byte Latin-1 profile name + NUL + 1-byte compression method (0 = zlib) + stream.
     let mut name_len = 0usize;
     let mut found_nul = false;
@@ -488,6 +492,26 @@ fn validate_png_iccp_header(payload: &mut SafeCursor<'_>, chunk_offset: u64) -> 
             format!("unsupported PNG iCCP compression method {compression}"),
             Some(chunk_offset),
         ));
+    }
+    let zslice = payload.remaining_slice();
+    if !zslice.is_empty() {
+        use std::io::Read;
+        // ICC.1 / ISO 15076-1 headers are 128 bytes; shorter test payloads are not ICC headers.
+        let mut dec = flate2::read::ZlibDecoder::new(zslice).take(128);
+        let mut hdr = [0u8; 128];
+        let mut read_len = 0usize;
+        while read_len < hdr.len() {
+            match dec.read(&mut hdr[read_len..]) {
+                Ok(0) => break,
+                Ok(n) => read_len += n,
+                Err(_) => break,
+            }
+        }
+        if read_len >= 128 {
+            let declared_icc_bytes =
+                u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+            budget.check_metadata_bytes(declared_icc_bytes)?;
+        }
     }
     Ok(())
 }
@@ -1195,7 +1219,7 @@ fn scan_single_tiff_ifd(
             277 => spp = read_inline_u64().clamp(1, 64) as u32,
             330 | 34665 | 34853 | 40965 => {
                 if count == 1 {
-                    let sub_off = read_offset_u64();
+                    let sub_off = read_inline_u64();
                     if sub_off != 0 {
                         let projected = state
                             .total_entries

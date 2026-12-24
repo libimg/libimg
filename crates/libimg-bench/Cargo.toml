@@ -20,6 +20,7 @@ crc32fast.workspace = true
 flate2.workspace = true
 hex.workspace = true
 image.workspace = true
+libimg = { workspace = true, features = ["parallel"] }
 libimg-bench-schema.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

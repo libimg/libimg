@@ -866,6 +866,7 @@ dependencies = [
  "flate2",
  "hex",
  "image",
+ "libimg",
  "libimg-bench-schema",
  "rusqlite",
  "rustix",
