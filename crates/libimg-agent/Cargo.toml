@@ -1,0 +1,38 @@
+[package]
+name = "libimg-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Agent-first CLI, Draft 2020-12 JSON schemas, content-addressed libimg.dag@v1 dry-run planner, and stdio MCP server for libimg"
+
+[[bin]]
+name = "libimg"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+hex.workspace = true
+libimg.workspace = true
+libimg-codec.workspace = true
+libimg-core.workspace = true
+libimg-hal.workspace = true
+libimg-io.workspace = true
+libimg-ir.workspace = true
+libimg-ops.workspace = true
+libimg-raw.workspace = true
+libimg-store.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+libimg-testkit.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

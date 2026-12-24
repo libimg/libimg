@@ -1,0 +1,231 @@
+use libimg_core::{CodecInfo, CodecOrigin, DecodeCapabilities, OpDescriptor, SeekTier};
+use schemars::{JsonSchema, schema_for};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::AgentContext;
+use crate::dag::DagDocument;
+use crate::error::AgentError;
+
+/// Canonical JSON Schema Draft 2020-12 URI.
+pub const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// Summary report returned by `libimg ops` / MCP `ops`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OpsCatalogReport {
+    pub ops: Vec<OpDescriptorSummary>,
+    pub codecs: Vec<CodecDescriptorSummary>,
+    pub camera_profiles: Vec<String>,
+}
+
+/// Serialized operator entry for `ops` catalog output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OpDescriptorSummary {
+    pub id: String,
+    pub category: String,
+    pub description: String,
+    pub halo_radius: u32,
+    pub is_fusible: bool,
+    pub supports_sparse_mask: bool,
+    pub origin: String,
+    pub parameters: Value,
+}
+
+/// Serialized codec entry for `ops` catalog output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodecDescriptorSummary {
+    pub id: String,
+    pub display_name: String,
+    pub mime_type: String,
+    pub extensions: Vec<String>,
+    pub can_decode: bool,
+    pub can_encode: bool,
+    pub priority: i32,
+    pub origin: String,
+    pub seek_tier: String,
+    pub supports_roi: bool,
+    pub supports_streaming: bool,
+    pub max_bit_depth: u8,
+}
+
+/// Build the full catalog of registered operators, codecs, and camera profiles.
+pub fn build_ops_catalog(ctx: &AgentContext, category_filter: Option<&str>) -> OpsCatalogReport {
+    let ops = match category_filter {
+        Some(cat) => ctx.ops().list_by_category(cat),
+        None => ctx.ops().list(),
+    }
+    .into_iter()
+    .map(op_summary)
+    .collect();
+
+    let codecs = ctx.codecs().list().into_iter().map(codec_summary).collect();
+
+    let camera_profiles = ctx
+        .cameras()
+        .list()
+        .into_iter()
+        .map(|c| c.id.clone())
+        .collect();
+
+    OpsCatalogReport {
+        ops,
+        codecs,
+        camera_profiles,
+    }
+}
+
+/// Derive a single Draft 2020-12 JSON Schema bundle from [`OpRegistry::to_json_schema`],
+/// [`CodecRegistry`], [`DagDocument`], and [`AgentError`].
+pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
+    let ops_schema = ctx.ops().to_json_schema();
+    let codecs_schema = codec_registry_to_json_schema(ctx);
+    let dag_schema = serde_json::to_value(schema_for!(DagDocument)).unwrap_or_else(|_| json!({}));
+    let error_schema = serde_json::to_value(schema_for!(AgentError)).unwrap_or_else(|_| json!({}));
+
+    json!({
+        "$schema": DRAFT_2020_12_SCHEMA_URI,
+        "title": "libimg Agent Registry & DAG Schema Bundle",
+        "type": "object",
+        "properties": {
+            "ops": ops_schema,
+            "codecs": codecs_schema,
+            "dag": dag_schema,
+            "error": error_schema,
+        },
+        "required": ["ops", "codecs", "dag", "error"],
+        "additionalProperties": false
+    })
+}
+
+/// Derive a Draft 2020-12 JSON Schema describing every registered codec in [`CodecRegistry`].
+pub fn codec_registry_to_json_schema(ctx: &AgentContext) -> Value {
+    let mut codec_props = serde_json::Map::new();
+    for codec in ctx.codecs().list() {
+        let caps = &codec.capabilities;
+        codec_props.insert(
+            codec.id.clone(),
+            json!({
+                "type": "object",
+                "description": codec.display_name,
+                "properties": {
+                    "id": { "type": "string", "const": codec.id },
+                    "mime_type": { "type": "string", "const": codec.probe.mime_type },
+                    "extensions": { "type": "array", "items": { "type": "string" }, "default": codec.probe.extensions },
+                    "can_decode": { "type": "boolean", "const": codec.can_decode },
+                    "can_encode": { "type": "boolean", "const": codec.can_encode },
+                    "priority": { "type": "integer", "const": codec.priority },
+                    "origin": { "type": "string", "const": origin_str(codec.origin) },
+                    "capabilities": capabilities_schema(caps),
+                },
+                "additionalProperties": false
+            }),
+        );
+    }
+
+    json!({
+        "$schema": DRAFT_2020_12_SCHEMA_URI,
+        "title": "libimg CodecRegistry",
+        "type": "object",
+        "properties": codec_props,
+    })
+}
+
+fn capabilities_schema(caps: &DecodeCapabilities) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "seek_tier": { "type": "string", "const": seek_tier_str(caps.seek_tier) },
+            "supports_roi": { "type": "boolean", "const": caps.supports_roi },
+            "supports_streaming": { "type": "boolean", "const": caps.supports_streaming },
+            "max_bit_depth": { "type": "integer", "const": caps.max_bit_depth },
+            "shrink_scales": { "type": "integer", "const": caps.shrink_scales },
+            "sparse_zero_tiles": { "type": "boolean", "const": caps.sparse_zero_tiles },
+            "early_abort_scanline": { "type": "boolean", "const": caps.early_abort_scanline },
+        },
+        "additionalProperties": false
+    })
+}
+
+fn op_summary(op: &OpDescriptor) -> OpDescriptorSummary {
+    OpDescriptorSummary {
+        id: op.id.clone(),
+        category: op.category.clone(),
+        description: op.description.clone(),
+        halo_radius: op.halo_radius,
+        is_fusible: op.is_fusible,
+        supports_sparse_mask: op.supports_sparse_mask,
+        origin: origin_str(op.origin).to_owned(),
+        parameters: serde_json::to_value(&op.parameters).unwrap_or_else(|_| json!([])),
+    }
+}
+
+fn codec_summary(codec: &CodecInfo) -> CodecDescriptorSummary {
+    CodecDescriptorSummary {
+        id: codec.id.clone(),
+        display_name: codec.display_name.clone(),
+        mime_type: codec.probe.mime_type.clone(),
+        extensions: codec.probe.extensions.clone(),
+        can_decode: codec.can_decode,
+        can_encode: codec.can_encode,
+        priority: codec.priority,
+        origin: origin_str(codec.origin).to_owned(),
+        seek_tier: seek_tier_str(codec.capabilities.seek_tier).to_owned(),
+        supports_roi: codec.capabilities.supports_roi,
+        supports_streaming: codec.capabilities.supports_streaming,
+        max_bit_depth: codec.capabilities.max_bit_depth,
+    }
+}
+
+const fn origin_str(origin: CodecOrigin) -> &'static str {
+    match origin {
+        CodecOrigin::Builtin => "builtin",
+        CodecOrigin::DataConfig => "data_config",
+        CodecOrigin::WasmPlugin => "wasm_plugin",
+        CodecOrigin::NativePlugin => "native_plugin",
+    }
+}
+
+const fn seek_tier_str(tier: SeekTier) -> &'static str {
+    match tier {
+        SeekTier::TierATile2D => "tier_a_tile_2d",
+        SeekTier::TierAMinusGroup2D => "tier_a_minus_group_2d",
+        SeekTier::TierBStrip1D => "tier_b_strip_1d",
+        SeekTier::TierBMinusRestartScan => "tier_b_minus_restart_scan",
+        SeekTier::TierCSequential => "tier_c_sequential",
+        SeekTier::TierCMinusMultiPass => "tier_c_minus_multi_pass",
+    }
+}
+
+/// JSON Schema proxy for [`libimg_core::SeekTier`].
+#[derive(JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+pub enum SeekTierSchema {
+    TierATile2d,
+    TierAMinusGroup2d,
+    TierBStrip1d,
+    TierBMinusRestartScan,
+    TierCSequential,
+    TierCMinusMultiPass,
+}
+
+/// JSON Schema proxy for [`libimg_io::IoSnapshot`].
+#[derive(JsonSchema)]
+pub struct IoSnapshotSchema {
+    pub bytes_read: u64,
+    pub range_requests: u64,
+    pub backward_seeks: u64,
+    pub coalesced_spans: u64,
+    pub wasted_gap_bytes: u64,
+}
+
+/// JSON Schema proxy for [`libimg_core::ImageSpec`].
+#[derive(JsonSchema)]
+pub struct ImageSpecSchema {
+    pub width: u32,
+    pub height: u32,
+    pub format: Value,
+    pub color: Value,
+    pub tile_grid: Option<Value>,
+    pub frame_count: u32,
+    pub has_gain_map: bool,
+}

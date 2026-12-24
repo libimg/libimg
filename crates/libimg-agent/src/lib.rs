@@ -1,0 +1,39 @@
+#![forbid(unsafe_code)]
+
+//! Agent-ergonomic CLI, JSON DAG planner/runner, and stdio MCP server for `libimg`.
+
+pub mod config;
+pub mod dag;
+pub mod diff;
+pub mod error;
+pub mod mcp;
+pub mod planner;
+pub mod probe;
+pub mod runner;
+pub mod schema;
+
+pub use config::{
+    AgentContext, BudgetOverrides, DataFormatConfig, HotConfigBundle, LoadedConfigSummary,
+};
+pub use dag::{
+    DAG_SCHEMA_VERSION, DagDocument, DagMaskSpec, DagNodeSpec, DagSinkSpec, DagSourceSpec,
+    MaskRectSpec, ParsedDagOp, ValidatedDag, ValidatedDagNode,
+};
+pub use diff::{DiffReport, diff_images, diff_paths};
+pub use error::{AgentError, AgentResult, remediation_for_budget_kind};
+pub use mcp::{MAX_MCP_RESPONSE_BYTES, run_mcp_stdio};
+pub use planner::{
+    BudgetVerdict, DryRunPlan, FusedStageSummary, FusionPlan, HaloPlan, dry_run, dry_run_bytes,
+    dry_run_path,
+};
+pub use probe::{
+    ProbeCapabilities, ProbeReport, StreamingTrap, probe_bytes, probe_path, probe_source,
+};
+pub use runner::{
+    ConvertReport, MAX_PREVIEW_EDGE, MAX_PREVIEW_INLINE_BYTES, PreviewReport, RunReport,
+    convert_path, preview_path, run_dag_path,
+};
+pub use schema::{
+    CodecDescriptorSummary, DRAFT_2020_12_SCHEMA_URI, OpDescriptorSummary, OpsCatalogReport,
+    build_ops_catalog, build_registry_json_schema, codec_registry_to_json_schema,
+};

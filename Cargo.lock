@@ -858,6 +858,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "libimg-agent"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hex",
+ "libimg",
+ "libimg-codec",
+ "libimg-core",
+ "libimg-hal",
+ "libimg-io",
+ "libimg-ir",
+ "libimg-ops",
+ "libimg-raw",
+ "libimg-store",
+ "libimg-testkit",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "libimg-bench"
 version = "0.1.0"
 dependencies = [
