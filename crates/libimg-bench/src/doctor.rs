@@ -1237,6 +1237,23 @@ fn probe_local_gpu() -> Option<GpuDeviceSpec> {
     {
         return Some(gpu);
     }
+    probe_wgpu_adapter()
+}
+
+#[cfg(feature = "wgpu")]
+fn probe_wgpu_adapter() -> Option<GpuDeviceSpec> {
+    let info = libimg::probe_default_adapter()?;
+    Some(GpuDeviceSpec {
+        vendor: info.vendor,
+        adapter: info.adapter,
+        backend: info.backend,
+        driver_version: info.driver_version,
+        unified_memory: info.unified_memory,
+    })
+}
+
+#[cfg(not(feature = "wgpu"))]
+fn probe_wgpu_adapter() -> Option<GpuDeviceSpec> {
     None
 }
 

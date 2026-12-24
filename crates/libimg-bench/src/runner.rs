@@ -130,6 +130,20 @@ impl SuiteFile {
                 );
             }
         }
+        let mut seen_backends = BTreeSet::new();
+        for raw_backend in &parsed.matrix.backends {
+            let canon = match raw_backend.as_str() {
+                "cpu" => "cpu",
+                "gpu" | "wgpu" => "gpu",
+                "wasm" => "wasm",
+                other => bail!(
+                    "unsupported backend '{other}' in suite matrix.backends (expected cpu|gpu|wgpu|wasm)"
+                ),
+            };
+            if !seen_backends.insert(canon) {
+                bail!("duplicate backend '{raw_backend}' in suite matrix.backends");
+            }
+        }
         Ok(parsed)
     }
 }
@@ -190,16 +204,73 @@ struct TrialPlanCtx<'a> {
     host_env: &'a HostEnvSpec,
 }
 
+fn is_wgpu_binary_spec(spec: &BinarySpec) -> bool {
+    spec.binary_id.starts_with("libimg-wgpu")
+        || spec.library_name == "libimg-wgpu"
+        || matches!(
+            spec.runtime_tuning.get("backend").and_then(|v| v.as_str()),
+            Some("wgpu" | "gpu")
+        )
+}
+
+fn expand_binary_for_suite_backends(
+    bin_spec: &BinarySpec,
+    backends: &[String],
+) -> Vec<(BinarySpec, Option<&'static str>)> {
+    if backends.is_empty()
+        || (backends.len() == 1 && matches!(backends[0].as_str(), "cpu" | "wasm"))
+        || bin_spec.binary_id == "libimg-bench-ref"
+        || bin_spec.library_name == "libimg-bench-ref"
+    {
+        return vec![(bin_spec.clone(), None)];
+    }
+
+    let is_gpu_native = is_wgpu_binary_spec(bin_spec);
+    let can_route_gpu = bin_spec.library_name == "libimg" && !is_gpu_native;
+    let multi = backends.len() > 1;
+    let mut out = Vec::new();
+    for b in backends {
+        match b.as_str() {
+            "gpu" | "wgpu" => {
+                if is_gpu_native {
+                    out.push((bin_spec.clone(), multi.then_some("gpu")));
+                } else if can_route_gpu {
+                    let mut gpu_spec = bin_spec.clone();
+                    gpu_spec.runtime_tuning.insert(
+                        "backend".to_string(),
+                        serde_json::Value::String("wgpu".to_string()),
+                    );
+                    out.push((gpu_spec, multi.then_some("gpu")));
+                } else if !multi {
+                    out.push((bin_spec.clone(), None));
+                }
+            }
+            "cpu" => {
+                if !is_gpu_native {
+                    out.push((bin_spec.clone(), (multi && can_route_gpu).then_some("cpu")));
+                }
+            }
+            "wasm" => {
+                if !is_gpu_native {
+                    out.push((bin_spec.clone(), multi.then_some("wasm")));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn format_suite_trial_id(
     suite_id: &str,
-    bin_id: &str,
+    bin_label: &str,
     asset_id: &str,
     regime_suffix: Option<MultiRepRegime>,
     threads: u32,
     pool_m: u32,
     include_pool_m: bool,
 ) -> String {
-    let mut id = format!("{suite_id}__{bin_id}__{asset_id}");
+    let mut id = format!("{suite_id}__{bin_label}__{asset_id}");
     if let Some(regime) = regime_suffix {
         id.push_str("__");
         id.push_str(regime.as_str());
@@ -413,39 +484,47 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunSummary> {
 
                 let mut planned = Vec::new();
                 for bin_id in &suite.matrix.binaries {
-                    let Some(mut bin_spec) = baseline_map.get(bin_id).cloned() else {
+                    let Some(bin_spec) = baseline_map.get(bin_id).cloned() else {
                         if opts.allow_missing_binaries {
                             skipped_binaries.insert(bin_id.clone());
                             continue;
                         }
                         bail!("binary '{bin_id}' not found in baseline manifests");
                     };
-                    if resolve_adapter(&bin_spec, &opts.work_dir)?.is_none() {
-                        if opts.allow_missing_binaries {
-                            skipped_binaries.insert(bin_id.clone());
-                            continue;
+                    for (mut variant_spec, backend_suffix) in
+                        expand_binary_for_suite_backends(&bin_spec, &suite.matrix.backends)
+                    {
+                        let bin_label = match backend_suffix {
+                            Some(sfx) => format!("{bin_id}_{sfx}"),
+                            None => bin_id.clone(),
+                        };
+                        if resolve_adapter(&variant_spec, &opts.work_dir)?.is_none() {
+                            if opts.allow_missing_binaries {
+                                skipped_binaries.insert(bin_label);
+                                continue;
+                            }
+                            bail!("binary '{bin_label}' adapter unavailable on host '{host}'");
                         }
-                        bail!("binary '{bin_id}' adapter unavailable on host '{host}'");
-                    }
-                    enrich_wasm_binary_spec(&mut bin_spec, &opts.work_dir)?;
+                        enrich_wasm_binary_spec(&mut variant_spec, &opts.work_dir)?;
 
-                    trials_skipped += plan_trials_for_binary(
-                        &TrialPlanCtx {
-                            suite_id: &suite.suite_id,
-                            selected_entries: &selected_entries,
-                            transport_spec: &transport_spec,
-                            test_specs: &test_specs,
-                            threads_list: &threads_list,
-                            worker_pool_list: &worker_pool_list,
-                            warmup_iters,
-                            min_samples,
-                            filter_glob: opts.filter_glob.as_deref(),
-                            host_env: &host_env,
-                        },
-                        bin_id,
-                        &bin_spec,
-                        &mut planned,
-                    )?;
+                        trials_skipped += plan_trials_for_binary(
+                            &TrialPlanCtx {
+                                suite_id: &suite.suite_id,
+                                selected_entries: &selected_entries,
+                                transport_spec: &transport_spec,
+                                test_specs: &test_specs,
+                                threads_list: &threads_list,
+                                worker_pool_list: &worker_pool_list,
+                                warmup_iters,
+                                min_samples,
+                                filter_glob: opts.filter_glob.as_deref(),
+                                host_env: &host_env,
+                            },
+                            &bin_label,
+                            &variant_spec,
+                            &mut planned,
+                        )?;
+                    }
                 }
 
                 let order = interleave_ab_indices(&planned, seed, |p| {
@@ -984,7 +1063,16 @@ fn run_suite_over_ssh_worker(req: SshWorkerRunReq<'_>) -> Result<SshWorkerBatch>
             }
             bail!("binary '{bin_id}' not found in baseline manifests");
         };
-        let _skipped = plan_trials_for_binary(&plan_ctx, bin_id, bin_spec, &mut planned)?;
+        for (variant_spec, backend_suffix) in
+            expand_binary_for_suite_backends(bin_spec, &suite.matrix.backends)
+        {
+            let bin_label = match backend_suffix {
+                Some(sfx) => format!("{bin_id}_{sfx}"),
+                None => bin_id.clone(),
+            };
+            let _skipped =
+                plan_trials_for_binary(&plan_ctx, &bin_label, &variant_spec, &mut planned)?;
+        }
     }
 
     let mut batch = session.run_planned(

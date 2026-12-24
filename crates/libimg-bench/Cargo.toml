@@ -12,8 +12,9 @@ name = "libimg-bench"
 path = "src/main.rs"
 
 [features]
-default = ["simd"]
+default = ["simd", "wgpu"]
 simd = ["libimg/simd"]
+wgpu = ["libimg/wgpu"]
 
 [dependencies]
 anyhow.workspace = true

@@ -47,6 +47,33 @@ simd_policy = "isolated_simd_asm"
 
 [[binaries]]
 schema_version = "libimg.bench.v1"
+binary_id = "libimg-wgpu"
+library_name = "libimg"
+version_or_commit = "0.1.0-m4"
+license = "MIT OR Apache-2.0"
+unsafe_tier = "forbid_unsafe"
+fairness_tier = "pure_safe"
+
+[binaries.build]
+compiler = "rustc 1.93.0"
+opt_level = "3"
+lto = "thin"
+codegen_units = 1
+target_cpu = "x86-64-v3"
+allocator = "system"
+linked_deps = [
+  { name = "wgpu", version_or_commit = "30.0.2", license = "MIT OR Apache-2.0" },
+  { name = "naga", version_or_commit = "30.0.2", license = "MIT OR Apache-2.0" },
+]
+features = ["wgpu"]
+
+[binaries.runtime_tuning]
+backend = "wgpu"
+wgpu_backend = "auto"
+frame_lag = 5
+
+[[binaries]]
+schema_version = "libimg.bench.v1"
 binary_id = "libimg-raw-cleanroom"
 library_name = "libimg-raw"
 version_or_commit = "0.1.0-m0"

@@ -1284,6 +1284,258 @@ fn evaluate_h4_gate(rows: &[H4Row]) -> HypothesisGateResult {
     }
 }
 
+struct H6Row {
+    trial_id: String,
+    gpu: Option<libimg_bench_schema::GpuTimingMetrics>,
+    leaked_bytes: u64,
+    crash_or_ub: bool,
+    budget_honored: bool,
+    fidelity_passed: bool,
+    vram_peak_bytes: Option<u64>,
+    h2d_bytes: Option<u64>,
+    d2h_bytes: Option<u64>,
+    expected_dst_bytes: Option<u64>,
+}
+
+fn sample_type_byte_width(sample_type: &str) -> Option<u64> {
+    match sample_type {
+        "u8" | "i8" => Some(1),
+        "u16" | "i16" | "f16" | "u10" | "u12" | "u14" => Some(2),
+        "u32" | "i32" | "f32" => Some(4),
+        "f64" => Some(8),
+        _ => None,
+    }
+}
+
+fn checked_input_dst_bytes(
+    width: i64,
+    height: i64,
+    frames: i64,
+    channels: i64,
+    sample_type: &str,
+) -> Option<u64> {
+    let w = u64::try_from(width).ok()?;
+    let h = u64::try_from(height).ok()?;
+    let f = u64::try_from(frames).ok()?;
+    let c = u64::try_from(channels).ok()?;
+    let bps = sample_type_byte_width(sample_type)?;
+    if w == 0 || h == 0 || f == 0 || c == 0 {
+        return None;
+    }
+    w.checked_mul(h)?
+        .checked_mul(f)?
+        .checked_mul(c)?
+        .checked_mul(bps)
+}
+
+fn load_h6_rows(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<H6Row>> {
+    // Include invalid rows (`leaked_bytes > 0`, `fidelity_passed = 0`, `budget_honored = 0`,
+    // `crash_or_ub = 1`) so failing GPU trials are never hidden behind `valid_for_ranking = 1`.
+    let mut stmt = db.connection().prepare(
+        "SELECT b.library_name, b.binary_id, t.tier, t.comparison_mode, m.machine_id,
+                r.valid_for_ranking, r.leaked_bytes, r.crash_or_ub, r.budget_honored,
+                r.fidelity_passed, r.raw_json,
+                i.width, i.height, i.frames, i.channels, i.sample_type
+         FROM results r
+         JOIN trials tr   ON tr.trial_spec_sha256 = r.trial_spec_sha256
+         JOIN binaries b  ON b.binary_spec_sha256 = tr.binary_spec_sha256
+         JOIN tests t     ON t.test_spec_sha256 = tr.test_spec_sha256
+         JOIN inputs i    ON i.input_spec_sha256 = tr.input_spec_sha256
+         JOIN machines m  ON m.host_env_sha256 = tr.host_env_sha256
+         WHERE r.valid_for_ranking = 1
+            OR r.leaked_bytes > 0
+            OR r.fidelity_passed = 0
+            OR r.budget_honored = 0
+            OR r.crash_or_ub = 1
+         ORDER BY r.finished_at_utc ASC, r.result_id ASC",
+    )?;
+    let mut rows = Vec::new();
+    let mut q = stmt.query([])?;
+    while let Some(row) = q.next()? {
+        let lib: String = row.get(0)?;
+        let bin_id: String = row.get(1)?;
+        let tier: String = row.get(2)?;
+        let mode: String = row.get(3)?;
+        let host: String = row.get(4)?;
+        let is_libimg_gpu_lib = lib == "libimg" || lib == "libimg-wgpu";
+        if !is_libimg_gpu_lib || !matches_filters(opts, &tier, &mode, &host) {
+            continue;
+        }
+        let sql_valid = row.get::<_, i64>(5)? == 1;
+        let sql_leaked = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(u64::MAX);
+        let sql_crash = row.get::<_, i64>(7)? != 0;
+        let sql_budget = row.get::<_, i64>(8)? == 1;
+        let sql_fidelity = row.get::<_, i64>(9)? == 1;
+        let res_json: String = row.get(10)?;
+        let Ok(res) = serde_json::from_str::<ResultsSpec>(&res_json) else {
+            continue;
+        };
+        let is_gpu_binary = bin_id.starts_with("libimg-wgpu") || lib == "libimg-wgpu";
+        if res.timing.gpu.is_none() && !is_gpu_binary {
+            continue;
+        }
+        // Ignore timing-skipped diagnostic runs unless they tripped a safety/fidelity invariant.
+        if !sql_valid
+            && res.timing.gpu.is_none()
+            && sql_leaked == 0
+            && !sql_crash
+            && sql_budget
+            && sql_fidelity
+        {
+            continue;
+        }
+        let expected_dst_bytes = checked_input_dst_bytes(
+            row.get(11)?,
+            row.get(12)?,
+            row.get(13)?,
+            row.get(14)?,
+            &row.get::<_, String>(15)?,
+        );
+        rows.push(H6Row {
+            trial_id: res.trial_id,
+            gpu: res.timing.gpu,
+            leaked_bytes: res.leaked_bytes.max(sql_leaked),
+            crash_or_ub: res.crash_or_ub || sql_crash,
+            budget_honored: res.budget_honored && sql_budget,
+            fidelity_passed: res.fidelity.passed && sql_fidelity,
+            vram_peak_bytes: res.memory.vram_peak_bytes,
+            h2d_bytes: res.memory.h2d_bytes,
+            d2h_bytes: res.memory.d2h_bytes,
+            expected_dst_bytes,
+        });
+    }
+    Ok(rows)
+}
+
+fn check_h6_row(row: &H6Row) -> std::result::Result<(), String> {
+    let Some(ref g) = row.gpu else {
+        return Err("missing timing.gpu payload".to_string());
+    };
+    if g.t_cold_init_ns == 0
+        || g.t_kernel_pipelined_ns == 0
+        || g.t_e2e_host_pageable_ns == 0
+        || g.t_e2e_host_pinned_ns == 0
+    {
+        return Err(format!(
+            "zero 3-number field (cold={}, kernel={}, pageable={}, pinned={})",
+            g.t_cold_init_ns,
+            g.t_kernel_pipelined_ns,
+            g.t_e2e_host_pageable_ns,
+            g.t_e2e_host_pinned_ns
+        ));
+    }
+    if g.t_e2e_unified_shared_ns == Some(0) {
+        return Err("t_e2e_unified_shared_ns == 0".to_string());
+    }
+    if g.t_chain_k_ns.is_none_or(|v| v == 0) {
+        return Err(format!("t_chain_k_ns invalid ({:?})", g.t_chain_k_ns));
+    }
+    if row.crash_or_ub {
+        return Err("crash_or_ub=true".to_string());
+    }
+    if !row.budget_honored {
+        return Err("budget_honored=false".to_string());
+    }
+    if row.leaked_bytes > 0 {
+        return Err(format!("leaked_bytes={}", row.leaked_bytes));
+    }
+    if !row.fidelity_passed {
+        return Err("fidelity.passed=false".to_string());
+    }
+    if row.vram_peak_bytes.is_none_or(|v| v == 0) {
+        return Err(format!(
+            "vram_peak_bytes invalid ({:?})",
+            row.vram_peak_bytes
+        ));
+    }
+    if row.h2d_bytes.is_none_or(|v| v == 0) {
+        return Err(format!("h2d_bytes invalid ({:?})", row.h2d_bytes));
+    }
+    let Some(dst_bytes) = row.expected_dst_bytes else {
+        return Err("unable to compute expected dst_bytes for input".to_string());
+    };
+    let Some(d2h_bytes) = row.d2h_bytes else {
+        return Err("missing memory.d2h_bytes".to_string());
+    };
+    if d2h_bytes == 0 {
+        return Err("memory.d2h_bytes == 0".to_string());
+    }
+    if d2h_bytes > dst_bytes {
+        return Err(format!(
+            "silent readback detected (d2h_bytes={d2h_bytes} > dst_bytes={dst_bytes})"
+        ));
+    }
+    Ok(())
+}
+
+fn evaluate_h6_gate(rows: &[H6Row]) -> HypothesisGateResult {
+    let claim =
+        "Portable wgpu GPU path reports 3-number timing with zero silent readbacks".to_string();
+    if rows.is_empty() {
+        return HypothesisGateResult {
+            id: "H6".to_string(),
+            claim,
+            verdict: GateVerdict::InsufficientData,
+            sample_count: 0,
+            detail: "no GPU 3-number timing trials recorded".to_string(),
+        };
+    }
+
+    let mut failures = Vec::new();
+    let mut kern_ns = Vec::with_capacity(rows.len());
+    let mut pin_ns = Vec::with_capacity(rows.len());
+    let mut chain_ns = Vec::with_capacity(rows.len());
+    for row in rows {
+        match check_h6_row(row) {
+            Ok(()) => {
+                if let Some(ref g) = row.gpu {
+                    kern_ns.push(g.t_kernel_pipelined_ns);
+                    pin_ns.push(g.t_e2e_host_pinned_ns);
+                    if let Some(c) = g.t_chain_k_ns {
+                        chain_ns.push(c);
+                    }
+                }
+            }
+            Err(reason) => failures.push(format!("{}: {reason}", row.trial_id)),
+        }
+    }
+
+    let (verdict, detail) = if failures.is_empty() {
+        kern_ns.sort_unstable();
+        pin_ns.sort_unstable();
+        chain_ns.sort_unstable();
+        let med_ms = |v: &[u64]| (crate::stats::median_sorted_u64(v) as f64) / 1_000_000.0;
+        (
+            GateVerdict::Pass,
+            format!(
+                "all {} GPU trials pass 3-number + chain_k timing, Class2 fidelity, 0 leaks, 0 silent readbacks (d2h<=dst; median kernel={:.3}ms, pinned_e2e={:.3}ms, chain_k={:.3}ms)",
+                rows.len(),
+                med_ms(&kern_ns),
+                med_ms(&pin_ns),
+                med_ms(&chain_ns),
+            ),
+        )
+    } else {
+        (
+            GateVerdict::Fail,
+            format!(
+                "{}/{} GPU trials failed H6 ({})",
+                failures.len(),
+                rows.len(),
+                failures[0]
+            ),
+        )
+    };
+
+    HypothesisGateResult {
+        id: "H6".to_string(),
+        claim,
+        verdict,
+        sample_count: rows.len(),
+        detail,
+    }
+}
+
 fn evaluate_hypotheses(
     db: &TelemetryDb,
     opts: &ReportOptions,
@@ -1544,34 +1796,10 @@ fn evaluate_hypotheses(
         });
     }
 
-    // H6: Portable wgpu GPU 3-number core accounting
+    // H6: Portable wgpu GPU 3-number core accounting & zero silent readbacks
     {
-        let gpu: Vec<_> = raw_results
-            .iter()
-            .filter(|(lib, _, r)| lib == "libimg" && r.timing.gpu.is_some())
-            .collect();
-        let (verdict, detail) = if gpu.is_empty() {
-            (
-                GateVerdict::InsufficientData,
-                "no GPU 3-number timing trials recorded".to_string(),
-            )
-        } else {
-            (
-                GateVerdict::Pass,
-                format!(
-                    "{} GPU trials include full 3-number timing accounting",
-                    gpu.len()
-                ),
-            )
-        };
-        gates.push(HypothesisGateResult {
-            id: "H6".to_string(),
-            claim: "Portable wgpu GPU path reports 3-number timing with zero silent readbacks"
-                .to_string(),
-            verdict,
-            sample_count: gpu.len(),
-            detail,
-        });
+        let h6_rows = load_h6_rows(db, opts)?;
+        gates.push(evaluate_h6_gate(&h6_rows));
     }
 
     // H7: Web/WASM bundle size & SIMD128

@@ -1016,3 +1016,178 @@ fn facade_simd_toggle_keeps_safe_and_simd_pipelines_equivalent() {
         assert!(matches!(par_err, ImgError::BudgetExceeded { .. }));
     }
 }
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn facade_wgpu_opchain_matches_cpu_and_records_zero_silent_readbacks() {
+    libimg::wgpu::shaders::validate_all_shaders().unwrap();
+
+    let adapter = libimg::probe_default_adapter()
+        .expect("wgpu adapter (e.g. Vulkan Lavapipe) must be discoverable");
+    assert!(!adapter.adapter.is_empty());
+    assert!(!adapter.backend.is_empty());
+
+    let gpu = libimg::WgpuBackend::new().unwrap();
+    let ctx = ImgContext::default_context().unwrap();
+
+    // Non-multiple-of-16 and multi-tile dimensions (85x69) exercise workgroup and mask tile edges.
+    let (w, h) = (85u32, 69u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgba.push(((x * 255) / (w - 1)) as u8);
+            rgba.push(((y * 255) / (h - 1)) as u8);
+            rgba.push((((x + y) * 197) % 256) as u8);
+            rgba.push((40 + ((x * 7 + y * 13) % 216)) as u8);
+        }
+    }
+    let img = DecodedImage {
+        spec: ImageSpec::new(w, h, PixelFormat::RGBA8).unwrap(),
+        data: rgba,
+        capabilities: DecodeCapabilities::default(),
+    };
+
+    let chain = libimg::OpChain::new()
+        .push(libimg::Op::SrgbToLinear)
+        .push(libimg::Op::Exposure { ev: 0.45 })
+        .push(libimg::Op::WhiteBalance {
+            scales: [1.06, 1.0, 0.94],
+        })
+        .push(libimg::Op::Clamp {
+            min: [0.0; 4],
+            max: [1.0; 4],
+        })
+        .push(libimg::Op::LinearToSrgb);
+
+    // 1. Full mask: single final readback (`d2h_bytes == dst_bytes`), <= 1 LSB vs CPU.
+    let full = libimg::Mask::new_full((w, h), libimg::AlphaPrecision::U8, ctx.budget()).unwrap();
+    let (cpu_full, _) = ctx.execute_masked_pipeline(&img, &full, &chain).unwrap();
+    let (gpu_full, stats_full) = ctx
+        .execute_wgpu_masked_pipeline(&gpu, &img, &full, &chain)
+        .unwrap();
+    assert_eq!(gpu_full.spec, img.spec);
+    assert_eq!(stats_full.readback_count, 1);
+    assert_eq!(stats_full.d2h_bytes, (w * h * 4) as u64);
+    assert!(stats_full.h2d_bytes > 0);
+    assert!(stats_full.vram_peak_bytes > 0);
+    assert_eq!(stats_full.vram_live_bytes, 0);
+    let max_diff_full = cpu_full
+        .data
+        .iter()
+        .zip(&gpu_full.data)
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff_full <= 1,
+        "full-mask RGBA8 expected <= 1 LSB vs CPU, got {max_diff_full}"
+    );
+
+    // 2. Partial mixed mask (Full + Empty + PartialAlpha): masked lerp runs on GPU, 1 readback.
+    let mut mb =
+        libimg::MaskBuilder::new((w, h), libimg::AlphaPrecision::U8, ctx.budget()).unwrap();
+    mb.set_full(0, 0);
+    let mut alpha_tile = [0u8; 64 * 64];
+    for (i, slot) in alpha_tile.iter_mut().enumerate() {
+        *slot = ((i * 37) % 256) as u8;
+    }
+    mb.set_alpha_u8(1, 0, alpha_tile).unwrap();
+    let partial = mb.build(ctx.budget()).unwrap();
+    let (cpu_part, _) = ctx.execute_masked_pipeline(&img, &partial, &chain).unwrap();
+    let (gpu_part, stats_part) = ctx
+        .execute_wgpu_masked_pipeline(&gpu, &img, &partial, &chain)
+        .unwrap();
+    assert_eq!(stats_part.readback_count, 1);
+    assert_eq!(stats_part.d2h_bytes, (w * h * 4) as u64);
+    assert_eq!(stats_part.vram_live_bytes, 0);
+    let max_diff_part = cpu_part
+        .data
+        .iter()
+        .zip(&gpu_part.data)
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff_part <= 1,
+        "partial-mask RGBA8 expected <= 1 LSB vs CPU, got {max_diff_part}"
+    );
+
+    // 3. Empty mask: short-circuits with zero GPU transfers and exact byte identity.
+    let empty = libimg::Mask::new_empty((w, h), libimg::AlphaPrecision::U8, ctx.budget()).unwrap();
+    let (gpu_empty, stats_empty) = ctx
+        .execute_wgpu_masked_pipeline(&gpu, &img, &empty, &chain)
+        .unwrap();
+    assert_eq!(gpu_empty.data, img.data);
+    assert_eq!(stats_empty.d2h_bytes, 0);
+    assert_eq!(stats_empty.readback_count, 0);
+
+    // 4. Budget enforcement: tight `max_live_bytes` rejects both packed-U8 GPU VRAM and RGBA16 host peak.
+    let tight_ctx = ImgContext::new(ResourceBudget {
+        max_live_bytes: 16 * 1024,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let err_u8 = tight_ctx
+        .execute_wgpu_masked_pipeline(&gpu, &img, &full, &chain)
+        .unwrap_err();
+    assert!(matches!(err_u8, ImgError::BudgetExceeded { .. }));
+
+    let img16 = DecodedImage {
+        spec: ImageSpec::new(w, h, PixelFormat::RGBA16).unwrap(),
+        data: vec![128u8; (w * h * 8) as usize],
+        capabilities: DecodeCapabilities::default(),
+    };
+    let tight16_ctx = ImgContext::new(ResourceBudget {
+        // Single `f32` buffer is 85*69*16 = 93_840 B (< 120 KiB), but `src + dst` = 187_680 B (> 120 KiB).
+        max_live_bytes: 120 * 1024,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let err_16 = tight16_ctx
+        .execute_wgpu_masked_pipeline(&gpu, &img16, &full, &chain)
+        .unwrap_err();
+    assert!(matches!(err_16, ImgError::BudgetExceeded { .. }));
+
+    // 5. Exact peak VRAM budget fits `execute_wgpu_masked_pipeline`, while a second-stage realloc
+    //    via `execute_chain_packed_u8_pinned` growing a small staging ring trips `TotalBytes`.
+    let exact_ctx = ImgContext::new(ResourceBudget {
+        max_live_bytes: stats_full.vram_peak_bytes,
+        max_total_bytes: stats_full.vram_peak_bytes,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    assert!(
+        exact_ctx
+            .execute_wgpu_masked_pipeline(&gpu, &img, &full, &chain)
+            .is_ok()
+    );
+    let mut small_ring = libimg::PinnedStagingRing::new(&gpu, 64, 64, ctx.budget()).unwrap();
+    let total_err = gpu
+        .execute_chain_packed_u8_pinned(
+            &mut small_ring,
+            libimg::PackedU8Input {
+                width: 8,
+                height: 8,
+                channels: 4,
+                bytes: &[0u8; 256],
+            },
+            &[],
+            &ResourceBudget {
+                max_live_bytes: 600,
+                max_total_bytes: 600,
+                ..ResourceBudget::default()
+            },
+        )
+        .unwrap_err();
+    small_ring.destroy();
+    assert!(
+        matches!(
+            total_err,
+            ImgError::BudgetExceeded {
+                kind: libimg::BudgetKind::TotalBytes,
+                ..
+            }
+        ),
+        "expected TotalBytes, got {total_err:?}"
+    );
+}

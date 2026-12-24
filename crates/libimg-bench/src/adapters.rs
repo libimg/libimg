@@ -15,9 +15,9 @@ use anyhow::{Context, Result, bail};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageReader};
 use libimg_bench_schema::{
-    AssetSpec, BinarySpec, DagNodeSpec, InputSpec, MaskSpec, MultiRepMetrics, MultiRepRegime,
-    MultiRepSpec, ResourceBudget, ServingTimingMetrics, SparseMaskMetrics, TestSpec,
-    TransportProfile, WasmFeaturesProfile,
+    AssetSpec, BinarySpec, DagNodeSpec, GpuTimingMetrics, InputSpec, MaskSpec, MultiRepMetrics,
+    MultiRepRegime, MultiRepSpec, ResourceBudget, ServingTimingMetrics, SparseMaskMetrics,
+    TestSpec, TransportProfile, WasmFeaturesProfile,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 pub enum AdapterKind {
     LibimgSafe,
     LibimgSimd,
+    LibimgWgpu,
     LibimgRaw,
     LibimgAgent,
     DenseNoopTile,
@@ -58,6 +59,11 @@ pub struct WorkloadOutcome {
     pub wasm_output: Option<WasmRunOutput>,
     pub subprocess_mem: Option<ProcMemSnapshot>,
     pub serving_timing: Option<ServingTimingMetrics>,
+    pub gpu_timing: Option<GpuTimingMetrics>,
+    pub vram_peak_bytes: Option<u64>,
+    pub h2d_bytes: Option<u64>,
+    pub d2h_bytes: Option<u64>,
+    pub gpu_leaked_bytes: Option<u64>,
     pub header_ingest_bytes: Option<u64>,
     pub src_pixels: u64,
     pub dst_pixels: u64,
@@ -129,6 +135,27 @@ pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<Ad
             }));
         }
         return Ok(None);
+    }
+
+    if binary.binary_id.starts_with("libimg-wgpu")
+        || binary.library_name == "libimg-wgpu"
+        || (binary.library_name == "libimg"
+            && matches!(
+                binary
+                    .runtime_tuning
+                    .get("backend")
+                    .and_then(|v| v.as_str()),
+                Some("wgpu" | "gpu")
+            ))
+    {
+        #[cfg(feature = "wgpu")]
+        {
+            return Ok(Some(AdapterKind::LibimgWgpu));
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            return Ok(None);
+        }
     }
 
     if (binary.library_name == "libimg"
@@ -353,6 +380,9 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
             &test.budget,
             produce_oracle_output,
         ),
+        AdapterKind::LibimgWgpu => {
+            execute_libimg_wgpu(binary, input_bytes, input, test, produce_oracle_output)
+        }
         AdapterKind::LibimgAgent => execute_libimg_agent(
             input_bytes,
             input,
@@ -459,6 +489,11 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
                     major_page_faults: 0,
                 }),
                 serving_timing: None,
+                gpu_timing: None,
+                vram_peak_bytes: None,
+                h2d_bytes: None,
+                d2h_bytes: None,
+                gpu_leaked_bytes: None,
                 header_ingest_bytes: None,
                 src_pixels,
                 dst_pixels: src_pixels,
@@ -490,6 +525,7 @@ fn execute_bomb_workload(
     match adapter {
         AdapterKind::LibimgSafe
         | AdapterKind::LibimgSimd
+        | AdapterKind::LibimgWgpu
         | AdapterKind::LibimgRaw
         | AdapterKind::LibimgAgent
         | AdapterKind::DenseNoopTile => {
@@ -782,6 +818,11 @@ fn execute_bomb_workload(
         wasm_output: None,
         subprocess_mem: sub_mem,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels: 1,
         dst_pixels: 1,
@@ -845,6 +886,218 @@ fn build_mask_opchain() -> libimg::OpChain {
             mul: [1.02, 1.01, 0.99, 1.0],
             add: [0.01, 0.0, -0.01, 0.0],
         })
+}
+
+#[cfg(feature = "wgpu")]
+fn parse_wgpu_config(binary: &BinarySpec) -> Result<libimg::WgpuConfig> {
+    let backends = match binary
+        .runtime_tuning
+        .get("wgpu_backend")
+        .and_then(|v| v.as_str())
+    {
+        None | Some("auto" | "primary") => libimg::GpuBackendSelection::Primary,
+        Some("vulkan") => libimg::GpuBackendSelection::Vulkan,
+        Some("metal") => libimg::GpuBackendSelection::Metal,
+        Some("dx12") => libimg::GpuBackendSelection::Dx12,
+        Some("webgpu") => libimg::GpuBackendSelection::BrowserWebGpu,
+        Some("none") => libimg::GpuBackendSelection::None,
+        Some(other) => bail!(
+            "unsupported runtime_tuning.wgpu_backend '{other}' (expected auto|primary|vulkan|metal|dx12|webgpu|none)"
+        ),
+    };
+    let allow_fallback_adapter = binary
+        .runtime_tuning
+        .get("allow_fallback_adapter")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let enable_timestamp_query = binary
+        .runtime_tuning
+        .get("enable_timestamp_query")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    Ok(libimg::WgpuConfig {
+        backends,
+        allow_fallback_adapter,
+        enable_timestamp_query,
+    })
+}
+
+#[cfg(feature = "wgpu")]
+fn cached_wgpu_backend(config: libimg::WgpuConfig) -> Result<Arc<libimg::WgpuBackend>> {
+    use std::sync::OnceLock;
+    type CachedWgpuSlot = Option<(libimg::WgpuConfig, Arc<libimg::WgpuBackend>)>;
+    static CACHE: OnceLock<Mutex<CachedWgpuSlot>> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = slot.lock()
+        && let Some((cached_cfg, ref backend)) = *guard
+        && cached_cfg == config
+    {
+        return Ok(Arc::clone(backend));
+    }
+    // Fail loudly if no compatible WebGPU/Vulkan/Metal/DX12 adapter exists — never synthesize timings.
+    let fresh = Arc::new(
+        libimg::WgpuBackend::with_config(config)
+            .context("initializing wgpu compute backend (no synthetic fallback)")?,
+    );
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((config, Arc::clone(&fresh)));
+    }
+    Ok(fresh)
+}
+
+#[cfg(feature = "wgpu")]
+fn execute_libimg_wgpu(
+    binary: &BinarySpec,
+    input_bytes: &[u8],
+    input: &InputSpec,
+    test: &TestSpec,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let lib_budget = to_libimg_budget(&test.budget);
+    let wgpu_cfg = parse_wgpu_config(binary)?;
+    let frame_lag = binary
+        .runtime_tuning
+        .get("frame_lag")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(libimg::DEFAULT_GPU_FRAME_LAG)
+        .clamp(1, 64);
+
+    let ctx = libimg::ImgContext::new(lib_budget.clone())?;
+    let decoded = ctx
+        .decode_bytes(input_bytes)
+        .context("libimg-wgpu source decode failed")?;
+    let w = decoded.spec.width;
+    let h = decoded.spec.height;
+    let channels: u32 = if !decoded.spec.format.is_planar && decoded.spec.frame_count == 1 {
+        match (decoded.spec.format.sample_type, decoded.spec.format.layout) {
+            (libimg::SampleType::U8, libimg::ChannelLayout::Rgb) => 3,
+            (libimg::SampleType::U8, libimg::ChannelLayout::Rgba) => 4,
+            (st, layout) => bail!(
+                "libimg-wgpu benchmark requires packed U8 Rgb/Rgba input, got {st:?}/{layout:?}"
+            ),
+        }
+    } else {
+        bail!("libimg-wgpu benchmark requires single-frame interleaved U8 Rgb/Rgba input");
+    };
+
+    let mut kernel_stages = Vec::<libimg::GpuStage>::new();
+    let mut chain_stages = Vec::<libimg::GpuStage>::new();
+    for node in &test.operation.nodes {
+        match node.op.as_str() {
+            "decode" | "sink_memory" | "convert_f32" => {}
+            "opchain" | "stream_opchain" => {
+                let chain = build_bench_opchain();
+                let compiled = chain.compile_with_budget(&lib_budget)?;
+                kernel_stages.extend(libimg::lower_compiled_opchain(&compiled)?);
+                chain_stages.extend(libimg::lower_opchain_unfused(&chain)?);
+            }
+            "blur" => {
+                let sigma = node
+                    .params
+                    .get("sigma")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0) as f32;
+                let blur = libimg::GpuStage::separable_gaussian(
+                    sigma,
+                    libimg::ops::spatial::BorderMode::Clamp,
+                )?;
+                kernel_stages.push(blur.clone());
+                chain_stages.push(blur);
+            }
+            other => {
+                bail!("libimg-wgpu does not support DAG node op '{other}' without CPU fallback")
+            }
+        }
+    }
+    if kernel_stages.is_empty() {
+        bail!(
+            "libimg-wgpu workload '{}' contains no GPU compute stage (expected opchain or blur)",
+            test.test_id
+        );
+    }
+
+    let gpu = cached_wgpu_backend(wgpu_cfg)?;
+    let report = gpu
+        .measure_three_number_timing(&libimg::GpuBenchmarkRequest {
+            width: w,
+            height: h,
+            channels,
+            src_u8: &decoded.data,
+            kernel_stages: &kernel_stages,
+            chain_stages: &chain_stages,
+            frame_lag,
+            budget: &lib_budget,
+        })
+        .context("executing libimg-wgpu 3-number timing & resident chain")?;
+    drop(decoded);
+
+    let tracked = TrackedBuf::from_vec(report.output_u8);
+    black_box(tracked.as_slice());
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let src_bytes = if input_bytes.is_empty() {
+        input.assets.first().map_or(0, |a| a.byte_len)
+    } else {
+        u64::try_from(input_bytes.len()).unwrap_or(u64::MAX)
+    };
+    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+    let output_image = if produce_oracle_output {
+        Some(OracleImage::from_u8(
+            w,
+            h,
+            channels,
+            tracked.as_slice().to_vec(),
+        )?)
+    } else {
+        None
+    };
+    drop(tracked);
+
+    let gpu_timing = GpuTimingMetrics {
+        t_cold_init_ns: report.timing.t_cold_init_ns,
+        t_kernel_pipelined_ns: report.timing.t_kernel_pipelined_ns,
+        t_e2e_host_pageable_ns: report.timing.t_e2e_host_pageable_ns,
+        t_e2e_host_pinned_ns: report.timing.t_e2e_host_pinned_ns,
+        t_e2e_unified_shared_ns: report.timing.t_e2e_unified_shared_ns,
+        t_chain_k_ns: report.timing.t_chain_k_ns,
+    };
+
+    Ok(WorkloadOutcome {
+        output_image,
+        multi_rep: None,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        gpu_timing: Some(gpu_timing),
+        vram_peak_bytes: Some(report.transfer.vram_peak_bytes),
+        h2d_bytes: Some(report.transfer.h2d_bytes),
+        d2h_bytes: Some(report.transfer.d2h_bytes),
+        gpu_leaked_bytes: Some(report.transfer.vram_live_bytes),
+        header_ingest_bytes: None,
+        src_pixels: px,
+        dst_pixels: px,
+        src_bytes,
+        dst_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
+#[cfg(not(feature = "wgpu"))]
+fn execute_libimg_wgpu(
+    binary: &BinarySpec,
+    _input_bytes: &[u8],
+    _input: &InputSpec,
+    _test: &TestSpec,
+    _produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    bail!(
+        "binary '{}' requires libimg-bench built with the 'wgpu' feature",
+        binary.binary_id
+    )
 }
 
 fn build_bench_opchain() -> libimg::OpChain {
@@ -1290,6 +1543,11 @@ fn execute_sparse_mask_workload(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels: frame_px,
         dst_pixels: frame_px,
@@ -1534,6 +1792,11 @@ fn execute_image_rs(
             wasm_output: None,
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: None,
             src_pixels,
             dst_pixels,
@@ -1587,6 +1850,11 @@ fn execute_image_rs(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels,
         dst_pixels,
@@ -1743,6 +2011,11 @@ fn execute_libimg_stream(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: Some(report.bytes_read.min(65_536)),
         src_pixels,
         dst_pixels,
@@ -3237,6 +3510,11 @@ fn execute_libimg_multi_rep(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels,
         dst_pixels: src_pixels,
@@ -3296,6 +3574,11 @@ fn execute_reference_multi_rep(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels: px,
         dst_pixels: px,
@@ -3395,6 +3678,11 @@ fn execute_libimg_with_simd(
             wasm_output: None,
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: Some(metered.meter().snapshot().bytes_read),
             src_pixels: px,
             dst_pixels: px,
@@ -3582,6 +3870,11 @@ fn execute_libimg_with_simd(
             wasm_output: None,
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: None,
             src_pixels,
             dst_pixels,
@@ -3719,6 +4012,11 @@ fn finalize_decoded_libimg_outcome(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels,
         dst_pixels,
@@ -3822,6 +4120,11 @@ fn execute_zune_jpeg(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels,
         dst_pixels,
@@ -3882,6 +4185,11 @@ fn execute_reference_codec(
             wasm_output: None,
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: None,
             src_pixels: px,
             dst_pixels: px,
@@ -3977,6 +4285,11 @@ fn execute_reference_codec(
                 wasm_output: None,
                 subprocess_mem: None,
                 serving_timing: None,
+                gpu_timing: None,
+                vram_peak_bytes: None,
+                h2d_bytes: None,
+                d2h_bytes: None,
+                gpu_leaked_bytes: None,
                 header_ingest_bytes: None,
                 src_pixels: px_total,
                 dst_pixels: px_total,
@@ -4034,6 +4347,11 @@ fn execute_reference_codec(
             wasm_output: None,
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: None,
             src_pixels: px_total,
             dst_pixels: px_total,
@@ -4109,6 +4427,11 @@ fn execute_raw_unpack(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels: px,
         dst_pixels: px,
@@ -4214,6 +4537,11 @@ fn execute_raw_unpack_libimg(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels: px,
         dst_pixels: px,
@@ -4321,6 +4649,11 @@ fn execute_libimg_raw(
                 wasm_output: None,
                 subprocess_mem: None,
                 serving_timing: None,
+                gpu_timing: None,
+                vram_peak_bytes: None,
+                h2d_bytes: None,
+                d2h_bytes: None,
+                gpu_leaked_bytes: None,
                 header_ingest_bytes: None,
                 src_pixels: px,
                 dst_pixels: px,
@@ -4369,6 +4702,11 @@ fn execute_libimg_raw(
             wasm_output: None,
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: None,
             src_pixels: px,
             dst_pixels: px,
@@ -4588,6 +4926,11 @@ fn execute_reference_dng_develop_f64(
         wasm_output: None,
         subprocess_mem: None,
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels: px,
         dst_pixels: px,
@@ -4686,6 +5029,11 @@ fn execute_libimg_agent(
             wasm_output: None,
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: Some(ingest_bytes),
             src_pixels: px,
             dst_pixels: px,
@@ -4732,6 +5080,11 @@ fn execute_libimg_agent(
             wasm_output: None,
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: Some(ingest_bytes),
             src_pixels: px,
             dst_pixels: px,
@@ -4948,6 +5301,11 @@ fn execute_subprocess_cli(req: SubprocessWorkloadReq<'_>) -> Result<WorkloadOutc
         wasm_output: None,
         subprocess_mem: Some(sub.mem),
         serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
         header_ingest_bytes: None,
         src_pixels,
         dst_pixels: src_pixels,

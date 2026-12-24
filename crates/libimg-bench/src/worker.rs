@@ -369,11 +369,13 @@ pub fn exec_isolated_memory_trial_stdio() -> Result<()> {
                 .minor_page_faults
                 .saturating_sub(baseline_proc.minor_page_faults)
                 .max(outcome.subprocess_mem.map_or(0, |m| m.minor_page_faults)),
-            vram_peak_bytes: None,
-            h2d_bytes: None,
-            d2h_bytes: None,
+            vram_peak_bytes: outcome.vram_peak_bytes,
+            h2d_bytes: outcome.h2d_bytes,
+            d2h_bytes: outcome.d2h_bytes,
         },
-        leaked_bytes: bomb_leaked.max(tls.live_bytes),
+        leaked_bytes: bomb_leaked
+            .max(tls.live_bytes)
+            .max(outcome.gpu_leaked_bytes.unwrap_or(0)),
         crash_or_ub,
         abort_latency_ns,
         abort_peak_bytes,
@@ -475,6 +477,16 @@ pub fn execute_trial_locally(
     {
         timing.serving = Some(st);
     }
+    if timing.gpu.is_none()
+        && let Some(gt) = last_outcome.gpu_timing.clone()
+    {
+        timing.gpu = Some(gt);
+    }
+    if timing.cold_init_ns.is_none()
+        && let Some(ref gt) = timing.gpu
+    {
+        timing.cold_init_ns = Some(gt.t_cold_init_ns);
+    }
     let mut transport_metrics = transport_metrics;
     if let Some(ingest_b) = last_outcome.header_ingest_bytes {
         transport_metrics.header_ingest_bytes = ingest_b;
@@ -503,11 +515,11 @@ pub fn execute_trial_locally(
                 temp_disk_bytes: 0,
                 major_page_faults: 0,
                 minor_page_faults: 0,
-                vram_peak_bytes: None,
-                h2d_bytes: None,
-                d2h_bytes: None,
+                vram_peak_bytes: last_outcome.vram_peak_bytes,
+                h2d_bytes: last_outcome.h2d_bytes,
+                d2h_bytes: last_outcome.d2h_bytes,
             },
-            leaked_bytes: 0,
+            leaked_bytes: last_outcome.gpu_leaked_bytes.unwrap_or(0),
             crash_or_ub: false,
             abort_latency_ns: None,
             abort_peak_bytes: None,
@@ -576,7 +588,11 @@ pub fn execute_trial_locally(
 
     let mem_ok = !pass_set.contains(&BenchPass::Memory)
         || (mem_out.memory.peak_live_bytes <= trial.test.budget.max_live_bytes
-            && mem_out.memory.vm_hwm_bytes <= trial.test.budget.max_total_bytes);
+            && mem_out.memory.vm_hwm_bytes <= trial.test.budget.max_total_bytes
+            && mem_out
+                .memory
+                .vram_peak_bytes
+                .is_none_or(|v| v <= trial.test.budget.max_live_bytes));
 
     let (budget_honored, crash_or_ub, leaked_bytes, abort_latency_ns, abort_peak_bytes) =
         if let Some(bg) = bomb_gate {
@@ -788,6 +804,11 @@ fn run_timing_pass(
             wasm_output: Some(w),
             subprocess_mem: None,
             serving_timing: None,
+            gpu_timing: None,
+            vram_peak_bytes: None,
+            h2d_bytes: None,
+            d2h_bytes: None,
+            gpu_leaked_bytes: None,
             header_ingest_bytes: None,
             src_pixels: px,
             dst_pixels: px,
@@ -856,6 +877,7 @@ fn run_timing_pass(
     let total_start = Instant::now();
     let cpu_before = read_process_cpu_time_ns();
     let mut wasm_metrics = None;
+    let mut gpu_samples: Vec<libimg_bench_schema::GpuTimingMetrics> = Vec::new();
 
     for sample_idx in 0..n_samples {
         if sample_idx > 0 && total_start.elapsed() >= max_wall {
@@ -880,6 +902,9 @@ fn run_timing_pass(
             {
                 wasm_metrics = Some(w.wasm_timing.clone());
             }
+            if let Some(ref gt) = o.gpu_timing {
+                gpu_samples.push(gt.clone());
+            }
             last_outcome = Some(o);
         }
         let batch_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -903,8 +928,47 @@ fn run_timing_pass(
     })?;
     timing.wasm = wasm_metrics;
     timing.serving = outcome.serving_timing.clone();
+    timing.gpu = median_gpu_timing(&gpu_samples).or_else(|| outcome.gpu_timing.clone());
+    if let Some(ref gt) = timing.gpu {
+        timing.cold_init_ns = Some(gt.t_cold_init_ns);
+    }
     let median_ns = timing.median_ns;
     Ok((timing, throughput, median_ns, outcome))
+}
+
+fn median_gpu_timing(
+    samples: &[libimg_bench_schema::GpuTimingMetrics],
+) -> Option<libimg_bench_schema::GpuTimingMetrics> {
+    if samples.is_empty() {
+        return None;
+    }
+    let median_of = |mut vals: Vec<u64>| -> u64 {
+        vals.sort_unstable();
+        crate::stats::median_sorted_u64(&vals)
+    };
+    let median_opt = |mut vals: Vec<u64>| -> Option<u64> {
+        if vals.is_empty() {
+            None
+        } else {
+            vals.sort_unstable();
+            Some(crate::stats::median_sorted_u64(&vals))
+        }
+    };
+    Some(libimg_bench_schema::GpuTimingMetrics {
+        t_cold_init_ns: median_of(samples.iter().map(|s| s.t_cold_init_ns).collect()),
+        t_kernel_pipelined_ns: median_of(samples.iter().map(|s| s.t_kernel_pipelined_ns).collect()),
+        t_e2e_host_pageable_ns: median_of(
+            samples.iter().map(|s| s.t_e2e_host_pageable_ns).collect(),
+        ),
+        t_e2e_host_pinned_ns: median_of(samples.iter().map(|s| s.t_e2e_host_pinned_ns).collect()),
+        t_e2e_unified_shared_ns: median_opt(
+            samples
+                .iter()
+                .filter_map(|s| s.t_e2e_unified_shared_ns)
+                .collect(),
+        ),
+        t_chain_k_ns: median_opt(samples.iter().filter_map(|s| s.t_chain_k_ns).collect()),
+    })
 }
 
 struct OraclePassOutput {

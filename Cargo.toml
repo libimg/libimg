@@ -13,6 +13,7 @@ members = [
     "crates/libimg-ir",
     "crates/libimg-simd",
     "crates/libimg-hal",
+    "crates/libimg-wgpu",
     "crates/libimg-bench-schema",
     "crates/libimg-bench",
     "crates/libimg-test",
@@ -53,7 +54,10 @@ libimg-ir = { path = "crates/libimg-ir" }
 libimg-raw = { path = "crates/libimg-raw" }
 libimg-simd = { path = "crates/libimg-simd" }
 libimg-wasm = { path = "crates/libimg-wasm" }
+libimg-wgpu = { path = "crates/libimg-wgpu" }
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 png = "0.18"
+pollster = { version = "0.4", default-features = false }
 rayon = "1.12"
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs"] }
@@ -69,6 +73,7 @@ tiny_http = "0.12"
 toml = "0.8"
 ureq = { version = "3.5", default-features = false }
 wasm-bindgen = "0.2"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "dx12", "wgsl", "webgpu"] }
 zune-core = "0.5"
 zune-jpeg = "0.5"
 

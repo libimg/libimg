@@ -316,7 +316,7 @@ fn sample_result(run_id: &str, trial: &TrialSpec, valid: bool, wasm: bool) -> Re
 fn paired_baseline_manifest_parses_and_validates() {
     let manifest_text = include_str!("../../../configs/bench/baselines/libimg_paired.toml");
     let manifest = BaselineManifest::from_toml_str(manifest_text).expect("valid baseline TOML");
-    assert_eq!(manifest.binaries.len(), 10);
+    assert_eq!(manifest.binaries.len(), 11);
     let tiers: Vec<(&str, UnsafeTier)> = manifest
         .binaries
         .iter()
@@ -324,6 +324,7 @@ fn paired_baseline_manifest_parses_and_validates() {
         .collect();
     assert!(tiers.contains(&("libimg-safe", UnsafeTier::ForbidUnsafe)));
     assert!(tiers.contains(&("libimg-native-simd", UnsafeTier::IsolatedSimdAsm)));
+    assert!(tiers.contains(&("libimg-wgpu", UnsafeTier::ForbidUnsafe)));
     assert!(tiers.contains(&("libimg-raw-cleanroom", UnsafeTier::ForbidUnsafe)));
     assert!(tiers.contains(&("libimg-raw-fallback", UnsafeTier::IpcSandboxed)));
     assert!(tiers.contains(&("dense-noop-tile", UnsafeTier::ForbidUnsafe)));

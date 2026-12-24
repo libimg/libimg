@@ -19,6 +19,8 @@ pub use libimg_ir as ir;
 pub use libimg_ops as ops;
 pub use libimg_raw as raw;
 pub use libimg_store as store;
+#[cfg(feature = "wgpu")]
+pub use libimg_wgpu as wgpu;
 
 pub mod stream;
 pub use libimg_codec::stream::{
@@ -84,6 +86,13 @@ pub use libimg_ops::{BorderMode, Lut1D, OpKind, PorterDuff, SpatialOp};
 pub use libimg_store::{
     EvictionTier, FnTileSource, IdleStepReport, IdleSyncPolicy, ImageStore, MipDamage, RepKind,
     RepMask, StorePool, StoreTelemetry, TileCoord, TileData, TileSource,
+};
+#[cfg(feature = "wgpu")]
+pub use libimg_wgpu::{
+    DEFAULT_GPU_FRAME_LAG, GpuAdapterInfo, GpuBackendSelection, GpuBenchmarkReport,
+    GpuBenchmarkRequest, GpuExecOutput, GpuOpChainParams, GpuSparseDispatchStats, GpuStage,
+    GpuTimingBreakdown, GpuTransferStats, PackedU8Input, PinnedStagingRing, WgpuBackend,
+    WgpuConfig, lower_compiled_opchain, lower_opchain_unfused, probe_default_adapter,
 };
 
 /// Top-level execution context owning a shared [`ResourceBudget`], [`CodecRegistry`],
@@ -505,6 +514,105 @@ impl ImgContext {
             .execute_opchain_f32(&mut view, mask, &compiled, executor)?;
         let out = self.image_from_rgba_f32(image.spec.clone(), image.capabilities, &rgba)?;
         Ok((out, stats))
+    }
+
+    /// Execute a fused [`OpChain`] (optionally masked by `mask`) on `gpu` with GPU-resident
+    /// ping-pong storage buffers and a single final readback, honoring `self.budget` and
+    /// preserving `image.spec` pixel format (`Rgb8`/`Rgba8` pack directly on-device).
+    #[cfg(feature = "wgpu")]
+    pub fn execute_wgpu_masked_pipeline(
+        &self,
+        gpu: &WgpuBackend,
+        image: &DecodedImage,
+        mask: &Mask,
+        chain: &OpChain,
+    ) -> ImgResult<(DecodedImage, GpuTransferStats)> {
+        if (image.spec.width, image.spec.height) != mask.dims() {
+            return Err(ImgError::malformed(
+                format!(
+                    "image dims ({}x{}) do not match mask dims ({}x{})",
+                    image.spec.width,
+                    image.spec.height,
+                    mask.width(),
+                    mask.height()
+                ),
+                None,
+            ));
+        }
+        self.budget.check_spec(&image.spec)?;
+        let compiled = chain.compile_with_budget(&self.budget)?;
+        let mut stages = lower_compiled_opchain(&compiled)?;
+        if mask.is_empty() {
+            let expected = image.spec.buffer_bytes()?;
+            if image.data.len() != expected {
+                return Err(ImgError::malformed_bounds(
+                    "execute_wgpu_masked_pipeline source byte length mismatch",
+                    None,
+                    expected as u64,
+                    image.data.len() as u64,
+                ));
+            }
+            return Ok((image.clone(), GpuTransferStats::default()));
+        }
+        let counts = mask.tile_counts();
+        let is_all_full =
+            counts.empty == 0 && counts.partial_binary == 0 && counts.partial_alpha == 0;
+        if !is_all_full && !stages.is_empty() {
+            stages.push(GpuStage::MaskedLerp { mask: mask.clone() });
+        }
+        let channels = if !image.spec.format.is_planar && image.spec.frame_count == 1 {
+            match (image.spec.format.sample_type, image.spec.format.layout) {
+                (SampleType::U8, ChannelLayout::Rgb) => Some(3u32),
+                (SampleType::U8, ChannelLayout::Rgba) => Some(4u32),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(ch) = channels {
+            let out = gpu.execute_chain_packed_u8(
+                image.spec.width,
+                image.spec.height,
+                ch,
+                &image.data,
+                &stages,
+                &self.budget,
+            )?;
+            let decoded = DecodedImage {
+                spec: image.spec.clone(),
+                data: out.data,
+                capabilities: image.capabilities,
+            };
+            return Ok((decoded, out.stats));
+        }
+        let f32_bytes = image
+            .spec
+            .pixel_count()?
+            .checked_mul(16)
+            .ok_or_else(|| ImgError::overflow("execute_wgpu_rgba_f32_bytes", None, None))?;
+        let host_peak = f32_bytes
+            .checked_mul(2)
+            .ok_or_else(|| ImgError::overflow("execute_wgpu_host_peak_bytes", None, None))?
+            .max(
+                f32_bytes
+                    .checked_add(image.spec.buffer_bytes_u64()?)
+                    .ok_or_else(|| {
+                        ImgError::overflow("execute_wgpu_host_pack_bytes", None, None)
+                    })?,
+            );
+        self.budget.check_alloc_bytes(host_peak)?;
+        let rgba = self.image_to_rgba_f32(image)?;
+        let out = gpu.execute_chain_rgba_f32(
+            image.spec.width,
+            image.spec.height,
+            &rgba,
+            &stages,
+            &self.budget,
+        )?;
+        drop(rgba);
+        let decoded =
+            self.image_from_rgba_f32(image.spec.clone(), image.capabilities, &out.data)?;
+        Ok((decoded, out.stats))
     }
 
     /// Execute a validated [`SpatialOp`] over `image` using [`SequentialExecutor`] under
