@@ -29,7 +29,7 @@ jobs:
       - name: Export static benchmark dashboard bundle
         run: |
           rm -rf _site
-          cargo run --release --locked -p libimg-bench -- dashboard --db data/benchmarks.sqlite --out _site/bench
+          cargo run --release --locked --no-default-features -p libimg-bench -- dashboard --db data/benchmarks.sqlite --out _site/bench
           cat <<'EOF' > _site/index.html
           <!doctype html>
           <html lang="en">

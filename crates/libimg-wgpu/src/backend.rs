@@ -130,6 +130,9 @@ pub struct GpuTimingBreakdown {
     /// End-to-end latency using a persistent pre-allocated `MAP_WRITE`/`MAP_READ` staging ring.
     pub t_e2e_host_pinned_ns: u64,
     /// End-to-end latency on unified/shared-memory GPUs (`None` on discrete and software adapters).
+    /// Currently executes over the persistent host-visible `MAP_WRITE`/`MAP_READ` ring with
+    /// explicit `wgpu` staging copies (portable across all WebGPU backends without requiring
+    /// non-standard `MAPPABLE_PRIMARY_BUFFERS`).
     pub t_e2e_unified_shared_ns: Option<u64>,
     /// End-to-end latency of a `K`-stage GPU-resident ping-pong chain with 1 upload + 1 readback.
     pub t_chain_k_ns: Option<u64>,
@@ -142,9 +145,12 @@ pub struct GpuTransferStats {
     pub vram_peak_bytes: u64,
     /// Residual live GPU buffer bytes after execution cleanup (`0` when leak-free).
     pub vram_live_bytes: u64,
-    /// Total host-to-device bytes uploaded (pixel payload + stage parameters/slabs).
+    /// Total host-to-device bytes uploaded (pixel payload + stage parameters/slabs, padded to
+    /// `wgpu::COPY_BUFFER_ALIGNMENT = 4` B).
     pub h2d_bytes: u64,
-    /// Total device-to-host pixel bytes read back (single readback at chain exit).
+    /// Total device-to-host payload bytes read back into host output (single readback at chain
+    /// exit; on non-4-byte-aligned odd RGB8 frames the mapped slice is rounded up by at most 3 B
+    /// to `COPY_BUFFER_ALIGNMENT` while `d2h_bytes` records exact unpadded payload length).
     pub d2h_bytes: u64,
     /// Total compute pass dispatches encoded.
     pub compute_dispatches: u32,
@@ -1069,6 +1075,24 @@ impl WgpuBackend {
                 None,
             ));
         }
+        if required_limits.max_compute_workgroup_size_x < WORKGROUP_EDGE_2D
+            || required_limits.max_compute_workgroup_size_y < WORKGROUP_EDGE_2D
+            || required_limits.max_compute_invocations_per_workgroup
+                < WORKGROUP_EDGE_2D * WORKGROUP_EDGE_2D
+            || required_limits.max_compute_workgroups_per_dimension < 4
+        {
+            return Err(ImgError::unsupported(
+                format!(
+                    "wgpu adapter '{}' compute limits ({}x{}, {} invocations, {} workgroups/dim) below required 16x16 / 256 / 4",
+                    adapter_info.adapter,
+                    required_limits.max_compute_workgroup_size_x,
+                    required_limits.max_compute_workgroup_size_y,
+                    required_limits.max_compute_invocations_per_workgroup,
+                    required_limits.max_compute_workgroups_per_dimension,
+                ),
+                None,
+            ));
+        }
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("libimg-wgpu-device"),
@@ -1264,11 +1288,11 @@ impl WgpuBackend {
         drop(src_buf);
         drop(dst_buf);
 
-        let raw = self.map_read_vec(&ledger, &readback.buffer, f32_bytes, f32_bytes as usize)?;
+        let data =
+            self.map_read_rgba_f32_vec(&ledger, &readback.buffer, f32_bytes, pixels as usize)?;
         drop(readback);
         self.poll_wait()?;
 
-        let data = bytes_to_rgba_f32_vec(&raw, pixels as usize)?;
         Ok(GpuExecOutput {
             data,
             stats: ledger.snapshot(),
@@ -1455,10 +1479,10 @@ impl WgpuBackend {
         drop(pong);
         drop(ping);
 
-        let raw = self.map_read_vec(&ledger, &readback.buffer, f32_bytes, f32_bytes as usize)?;
+        let data =
+            self.map_read_rgba_f32_vec(&ledger, &readback.buffer, f32_bytes, pixels as usize)?;
         drop(readback);
         self.poll_wait()?;
-        let data = bytes_to_rgba_f32_vec(&raw, pixels as usize)?;
         Ok(GpuExecOutput {
             data,
             stats: ledger.snapshot(),
@@ -1590,10 +1614,10 @@ impl WgpuBackend {
         drop(edit_buf);
         drop(base_buf);
 
-        let raw = self.map_read_vec(&ledger, &readback.buffer, f32_bytes, f32_bytes as usize)?;
+        let data =
+            self.map_read_rgba_f32_vec(&ledger, &readback.buffer, f32_bytes, pixels as usize)?;
         drop(readback);
         self.poll_wait()?;
-        let data = bytes_to_rgba_f32_vec(&raw, pixels as usize)?;
         let sparse_stats = GpuSparseDispatchStats {
             total_tiles,
             active_tiles_dispatched: active_tiles,
@@ -1962,25 +1986,39 @@ impl WgpuBackend {
                 .map_async(wgpu::MapMode::Write, move |res| {
                     let _ = w_tx.send(res);
                 });
-            let poll_res = self.poll_wait();
+            if let Err(poll_err) = self.poll_wait() {
+                staging.readback.buffer.unmap();
+                staging.upload.buffer.unmap();
+                staging.upload_mapped = false;
+                return Err(poll_err);
+            }
             let w_res = recv_map_result(&w_rx, "pinned upload re-arm");
             staging.upload_mapped = w_res.is_ok();
-            poll_res?;
-            recv_map_result(&r_rx, "pinned readback map")?;
-            let data = {
-                let mapped = staging
-                    .readback
-                    .buffer
-                    .slice(..u8_aligned)
-                    .get_mapped_range()
-                    .map_err(|err| {
-                        ImgError::unsupported(format!("wgpu get_mapped_range failed: {err}"), None)
-                    })?;
-                let out = mapped[..byte_len].to_vec();
-                black_box(out.as_slice());
-                out
+            if let Err(r_err) = recv_map_result(&r_rx, "pinned readback map") {
+                staging.readback.buffer.unmap();
+                return Err(r_err);
+            }
+            let range_res = staging
+                .readback
+                .buffer
+                .slice(..u8_aligned)
+                .get_mapped_range()
+                .map_err(|err| {
+                    ImgError::unsupported(format!("wgpu get_mapped_range failed: {err}"), None)
+                });
+            let data = match range_res {
+                Ok(mapped) => {
+                    let out = mapped[..byte_len].to_vec();
+                    black_box(out.as_slice());
+                    drop(mapped);
+                    staging.readback.buffer.unmap();
+                    out
+                }
+                Err(err) => {
+                    staging.readback.buffer.unmap();
+                    return Err(err);
+                }
             };
-            staging.readback.buffer.unmap();
             ledger.record_d2h(byte_len as u64);
 
             w_res?;
@@ -2032,8 +2070,9 @@ impl WgpuBackend {
         let frame_lag = req.frame_lag.max(1);
 
         // 1. Steady-state pipelined kernel latency over already GPU-resident buffers (0 H2D/D2H).
-        let (t_kernel_pipelined_ns, used_timestamp_query) =
+        let (t_kernel_pipelined_ns, used_timestamp_query, kernel_peak_bytes) =
             self.measure_resident_kernel_ns(req, frame_lag)?;
+        let mut overall_vram_peak = kernel_peak_bytes;
 
         // 2. End-to-end latency over pageable host memory (write_buffer + compute + fresh MAP_READ).
         let t_page = Instant::now();
@@ -2047,6 +2086,7 @@ impl WgpuBackend {
         )?;
         black_box(pageable_out.data.as_slice());
         let t_e2e_host_pageable_ns = elapsed_ns_nonzero(t_page.elapsed());
+        overall_vram_peak = overall_vram_peak.max(pageable_out.stats.vram_peak_bytes);
         drop(pageable_out);
 
         // 3. End-to-end latency over pre-allocated persistent MAP_WRITE/MAP_READ pinned staging.
@@ -2066,6 +2106,7 @@ impl WgpuBackend {
         )?;
         black_box(pinned_out.data.as_slice());
         let t_e2e_host_pinned_ns = elapsed_ns_nonzero(t_pin.elapsed());
+        overall_vram_peak = overall_vram_peak.max(pinned_out.stats.vram_peak_bytes);
         drop(pinned_out);
 
         // 4. Unified shared-memory path (recorded only on genuine unified-memory GPU adapters).
@@ -2078,6 +2119,7 @@ impl WgpuBackend {
                 req.budget,
             )?;
             black_box(uni_out.data.as_slice());
+            overall_vram_peak = overall_vram_peak.max(uni_out.stats.vram_peak_bytes);
             Some(elapsed_ns_nonzero(t_uni.elapsed()))
         } else {
             None
@@ -2099,6 +2141,9 @@ impl WgpuBackend {
         ring.destroy();
         self.poll_wait()?;
 
+        let mut transfer = chain_out.stats;
+        transfer.vram_peak_bytes = transfer.vram_peak_bytes.max(overall_vram_peak);
+
         let chain_k: usize = req.chain_stages.iter().map(GpuStage::kernel_count).sum();
         let timing = GpuTimingBreakdown {
             t_cold_init_ns: self.cold_init_ns.max(1),
@@ -2112,7 +2157,7 @@ impl WgpuBackend {
         Ok(GpuBenchmarkReport {
             adapter: self.adapter_info.clone(),
             timing,
-            transfer: chain_out.stats,
+            transfer,
             chain_k: u32::try_from(chain_k).unwrap_or(u32::MAX),
             used_timestamp_query,
             output_u8: chain_out.data,
@@ -2123,7 +2168,7 @@ impl WgpuBackend {
         &self,
         req: &GpuBenchmarkRequest<'_>,
         frame_lag: u32,
-    ) -> ImgResult<(u64, bool)> {
+    ) -> ImgResult<(u64, bool, u64)> {
         let width = req.width;
         let height = req.height;
         let channels = req.channels;
@@ -2220,9 +2265,35 @@ impl WgpuBackend {
             None
         };
 
-        // Pre-upload stage uniform/weight/mask buffers before the timed submit so the timed batch
-        // contains strictly GPU-resident compute dispatches.
+        // Pre-upload stage uniform/weight/mask buffers (and optional MaskedLerp base snapshot)
+        // and flush pending queue writes so the timed submit contains strictly GPU-resident
+        // compute dispatches even on the non-TIMESTAMP_QUERY wall-clock fallback.
         let prepared = self.prepare_stages(&ledger, width, height, stages, budget)?;
+        let shared_mask_base = if prepared
+            .iter()
+            .any(|s| matches!(s, PreparedStage::MaskedLerp(_)))
+        {
+            let snap = self.alloc_buffer(
+                &ledger,
+                "libimg-kern-mask-base",
+                f32_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                BufAllocOpts::STORAGE,
+                budget,
+            )?;
+            let mut snap_enc =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("libimg-kern-mask-base-enc"),
+                    });
+            snap_enc.copy_buffer_to_buffer(&ping.buffer, 0, &snap.buffer, 0, f32_bytes);
+            self.queue.submit(Some(snap_enc.finish()));
+            Some(snap)
+        } else {
+            self.queue.submit([]);
+            None
+        };
+        self.poll_wait()?;
 
         let mut encoder = self
             .device
@@ -2245,18 +2316,12 @@ impl WgpuBackend {
             pass_idx: 0,
             total_passes,
         };
-        let mut loop_transient = Vec::new();
+        let mask_base_ref = shared_mask_base.as_ref().map(|b| &b.buffer);
         for _ in 0..frame_lag {
-            let mut ectx = EncodeCtx {
-                encoder: &mut encoder,
-                ledger: &ledger,
-                transient: &mut loop_transient,
-                budget,
-            };
-            let _ = self.encode_prepared_chain(
-                &mut ectx,
-                f32_bytes,
-                [&ping.buffer, &pong.buffer],
+            let _ = self.encode_prepared_chain_with_base(
+                &mut encoder,
+                &ledger,
+                (f32_bytes, [&ping.buffer, &pong.buffer], mask_base_ref),
                 &prepared,
                 &mut ts_cursor,
             )?;
@@ -2274,7 +2339,7 @@ impl WgpuBackend {
         self.poll_wait()?;
         let wall_total_ns = elapsed_ns_nonzero(t_wall.elapsed());
         let wall_per_iter_ns = (wall_total_ns / u64::from(frame_lag)).max(1);
-        drop(loop_transient);
+        drop(shared_mask_base);
 
         let mut kernel_ns = wall_per_iter_ns;
         let mut used_ts = false;
@@ -2308,7 +2373,7 @@ impl WgpuBackend {
         drop(ping);
         self.poll_wait()?;
 
-        Ok((kernel_ns, used_ts))
+        Ok((kernel_ns, used_ts, ledger.snapshot().vram_peak_bytes))
     }
 
     fn validate_frame_dims(
@@ -2436,6 +2501,51 @@ impl WgpuBackend {
         Ok(buf)
     }
 
+    fn map_read_with<T>(
+        &self,
+        ledger: &GpuVramLedger,
+        readback: &wgpu::Buffer,
+        map_bytes: u64,
+        out_len: usize,
+        decode: impl FnOnce(&[u8]) -> ImgResult<T>,
+    ) -> ImgResult<T> {
+        let (tx, rx) = mpsc::channel();
+        readback
+            .slice(..map_bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        if let Err(err) = self.poll_wait() {
+            readback.unmap();
+            return Err(err);
+        }
+        if let Err(err) = recv_map_result(&rx, "readback map_async") {
+            readback.unmap();
+            return Err(err);
+        }
+        let view_res = readback
+            .slice(..map_bytes)
+            .get_mapped_range()
+            .map_err(|err| {
+                ImgError::unsupported(format!("wgpu get_mapped_range failed: {err}"), None)
+            });
+        let out_res = match view_res {
+            Ok(view) => {
+                let res = decode(&view[..out_len]);
+                drop(view);
+                readback.unmap();
+                res
+            }
+            Err(err) => {
+                readback.unmap();
+                return Err(err);
+            }
+        };
+        let out = out_res?;
+        ledger.record_d2h(out_len as u64);
+        Ok(out)
+    }
+
     fn map_read_vec(
         &self,
         ledger: &GpuVramLedger,
@@ -2443,26 +2553,26 @@ impl WgpuBackend {
         map_bytes: u64,
         out_len: usize,
     ) -> ImgResult<Vec<u8>> {
-        let (tx, rx) = mpsc::channel();
-        readback
-            .slice(..map_bytes)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-        self.poll_wait()?;
-        recv_map_result(&rx, "readback map_async")?;
-        let out = {
-            let view = readback
-                .slice(..map_bytes)
-                .get_mapped_range()
-                .map_err(|err| {
-                    ImgError::unsupported(format!("wgpu get_mapped_range failed: {err}"), None)
-                })?;
-            view[..out_len].to_vec()
-        };
-        readback.unmap();
-        ledger.record_d2h(out_len as u64);
-        Ok(out)
+        self.map_read_with(ledger, readback, map_bytes, out_len, |slice| {
+            Ok(slice.to_vec())
+        })
+    }
+
+    fn map_read_rgba_f32_vec(
+        &self,
+        ledger: &GpuVramLedger,
+        readback: &wgpu::Buffer,
+        f32_bytes: u64,
+        pixels: usize,
+    ) -> ImgResult<Vec<[f32; 4]>> {
+        let byte_len = pixels.checked_mul(16).ok_or_else(|| {
+            ImgError::overflow("map_read_rgba_f32_vec", Some(pixels as u64), Some(16))
+        })?;
+        // Decode directly from the mapped staging `BufferView` to avoid holding a duplicate
+        // intermediate `Vec<u8>` alongside the output `Vec<[f32; 4]>`.
+        self.map_read_with(ledger, readback, f32_bytes, byte_len, |raw| {
+            bytes_to_rgba_f32_vec(raw, pixels)
+        })
     }
 
     fn poll_wait(&self) -> ImgResult<()> {
@@ -2725,7 +2835,25 @@ impl WgpuBackend {
         } else {
             None
         };
+        let base_ref = base_snapshot_idx.map(|idx| &ectx.transient[idx].buffer);
+        self.encode_prepared_chain_with_base(
+            ectx.encoder,
+            ectx.ledger,
+            (f32_bytes, ping_pong, base_ref),
+            prepared,
+            ts_cursor,
+        )
+    }
 
+    fn encode_prepared_chain_with_base<'q>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ledger: &Arc<GpuVramLedger>,
+        buffers: (u64, [&wgpu::Buffer; 2], Option<&wgpu::Buffer>),
+        prepared: &[PreparedStage],
+        ts_cursor: &mut TimestampCursor<'q>,
+    ) -> ImgResult<usize> {
+        let (f32_bytes, ping_pong, mask_base) = buffers;
         let mut cur = 0usize;
         for stage in prepared {
             match stage {
@@ -2742,17 +2870,15 @@ impl WgpuBackend {
                             ],
                         });
                         let ts = ts_cursor.next_writes();
-                        let mut pass =
-                            ectx.encoder
-                                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("libimg-opchain-pass"),
-                                    timestamp_writes: ts,
-                                });
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("libimg-opchain-pass"),
+                            timestamp_writes: ts,
+                        });
                         pass.set_pipeline(&self.opchain.pipeline);
                         pass.set_bind_group(0, &bg, &[]);
                         pass.dispatch_workgroups(*wg_x, *wg_y, 1);
                         drop(pass);
-                        ectx.ledger.record_dispatch();
+                        ledger.record_dispatch();
                     }
                     cur = next;
                 }
@@ -2774,17 +2900,15 @@ impl WgpuBackend {
                             ],
                         });
                         let ts = ts_cursor.next_writes();
-                        let mut pass =
-                            ectx.encoder
-                                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("libimg-convolve-h-pass"),
-                                    timestamp_writes: ts,
-                                });
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("libimg-convolve-h-pass"),
+                            timestamp_writes: ts,
+                        });
                         pass.set_pipeline(&self.convolve_h.pipeline);
                         pass.set_bind_group(0, &bg_h, &[]);
                         pass.dispatch_workgroups(*wg_x, *wg_y, 1);
                         drop(pass);
-                        ectx.ledger.record_dispatch();
+                        ledger.record_dispatch();
                     }
                     // Vertical pass: mid -> cur (0 intermediate readbacks).
                     let dst = cur;
@@ -2800,34 +2924,30 @@ impl WgpuBackend {
                             ],
                         });
                         let ts = ts_cursor.next_writes();
-                        let mut pass =
-                            ectx.encoder
-                                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("libimg-convolve-v-pass"),
-                                    timestamp_writes: ts,
-                                });
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("libimg-convolve-v-pass"),
+                            timestamp_writes: ts,
+                        });
                         pass.set_pipeline(&self.convolve_v.pipeline);
                         pass.set_bind_group(0, &bg_v, &[]);
                         pass.dispatch_workgroups(*wg_x, *wg_y, 1);
                         drop(pass);
-                        ectx.ledger.record_dispatch();
+                        ledger.record_dispatch();
                     }
                     cur = dst;
                 }
                 PreparedStage::MaskedLerp(prep) => {
-                    let Some(snap_idx) = base_snapshot_idx else {
+                    let Some(base) = mask_base else {
                         return Err(ImgError::malformed(
                             "missing base snapshot for MaskedLerp stage",
                             None,
                         ));
                     };
-                    let base = &ectx.transient[snap_idx].buffer;
                     let next = 1 - cur;
-                    ectx.encoder
-                        .copy_buffer_to_buffer(base, 0, ping_pong[next], 0, f32_bytes);
+                    encoder.copy_buffer_to_buffer(base, 0, ping_pong[next], 0, f32_bytes);
                     self.dispatch_prepared_mask(
-                        ectx.encoder,
-                        ectx.ledger,
+                        encoder,
+                        ledger,
                         prep,
                         (base, ping_pong[cur], ping_pong[next]),
                         ts_cursor,
@@ -2853,28 +2973,20 @@ impl WgpuBackend {
             ImgError::overflow("gpu_mask_total_tiles_u32", Some(total_tiles_u64), None)
         })?;
 
-        let mut active_words: Vec<u32> = Vec::new();
+        // Zero-alloc pre-count of non-Empty tiles so budget + storage-binding limits are enforced
+        // before allocating host packing buffers (even when `mask` was built under a looser budget).
         let mut active_count = 0u32;
         for ty in 0..rows {
             for tx in 0..cols {
-                let tag = mask.tile_tag(tx, ty);
-                let state_code = match tag.state() {
-                    TileState::Empty => continue,
-                    TileState::Full => 1u32,
-                    TileState::PartialBinary => 2u32,
-                    TileState::PartialAlpha => 3u32,
-                };
-                let slab_idx = u32::try_from(tag.slab_index()).map_err(|_| {
-                    ImgError::overflow("gpu_mask_slab_idx_u32", Some(tag.slab_index() as u64), None)
-                })?;
-                active_words.extend_from_slice(&[tx, ty, state_code, slab_idx]);
-                active_count = active_count.checked_add(1).ok_or_else(|| {
-                    ImgError::overflow(
-                        "gpu_mask_active_count",
-                        Some(u64::from(active_count)),
-                        Some(1),
-                    )
-                })?;
+                if mask.tile_tag(tx, ty).state() != TileState::Empty {
+                    active_count = active_count.checked_add(1).ok_or_else(|| {
+                        ImgError::overflow(
+                            "gpu_mask_active_count",
+                            Some(u64::from(active_count)),
+                            Some(1),
+                        )
+                    })?;
+                }
             }
         }
         let empty_count = total_tiles.saturating_sub(active_count);
@@ -2891,12 +3003,131 @@ impl WgpuBackend {
             });
         }
 
-        // Pack binary slab (each BinaryTile has 64 little-endian u64 rows -> 128 u32 words).
+        let active_words_len = (active_count as usize).checked_mul(4).ok_or_else(|| {
+            ImgError::overflow(
+                "gpu_mask_active_words",
+                Some(u64::from(active_count)),
+                Some(4),
+            )
+        })?;
+        let active_bytes = u64::from(active_count).checked_mul(16).ok_or_else(|| {
+            ImgError::overflow(
+                "gpu_mask_active_bytes",
+                Some(u64::from(active_count)),
+                Some(16),
+            )
+        })?;
+        self.check_storage_limit(active_bytes)?;
+        if active_bytes > budget.max_live_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                active_bytes,
+            ));
+        }
+
+        // Pre-validate binary slab size (`slab_idx * 128u` fits u32 when len < 2^25).
         let bin_slab = mask.binary_slab();
+        if bin_slab.len() as u64 >= (1u64 << 25) {
+            return Err(ImgError::overflow(
+                "gpu_mask_binary_slab_u32_word_index",
+                Some(bin_slab.len() as u64),
+                Some(128),
+            ));
+        }
+        let bin_words_len = if bin_slab.is_empty() {
+            1usize
+        } else {
+            bin_slab.len().checked_mul(128).ok_or_else(|| {
+                ImgError::overflow(
+                    "gpu_mask_binary_words",
+                    Some(bin_slab.len() as u64),
+                    Some(128),
+                )
+            })?
+        };
+        let bin_bytes = (bin_words_len as u64).checked_mul(4).ok_or_else(|| {
+            ImgError::overflow("gpu_mask_binary_bytes", Some(bin_words_len as u64), Some(4))
+        })?;
+        self.check_storage_limit(bin_bytes)?;
+
+        // Pre-validate alpha slab size (`slab_idx * 1024u` for U8 -> len < 2^22;
+        // `slab_idx * 2048u` for U16 -> len < 2^21 so WGSL u32 word indexing never wraps).
+        let alpha_bytes = match mask.alpha_slab() {
+            AlphaSlab::U8(tiles) if tiles.is_empty() => 4u64,
+            AlphaSlab::U8(tiles) => {
+                if tiles.len() as u64 >= (1u64 << 22) {
+                    return Err(ImgError::overflow(
+                        "gpu_mask_alpha_u8_slab_u32_word_index",
+                        Some(tiles.len() as u64),
+                        Some(1024),
+                    ));
+                }
+                (tiles.len() as u64).checked_mul(4096).ok_or_else(|| {
+                    ImgError::overflow(
+                        "gpu_mask_alpha_u8_bytes",
+                        Some(tiles.len() as u64),
+                        Some(4096),
+                    )
+                })?
+            }
+            AlphaSlab::U16(tiles) if tiles.is_empty() => 4u64,
+            AlphaSlab::U16(tiles) => {
+                if tiles.len() as u64 >= (1u64 << 21) {
+                    return Err(ImgError::overflow(
+                        "gpu_mask_alpha_u16_slab_u32_word_index",
+                        Some(tiles.len() as u64),
+                        Some(2048),
+                    ));
+                }
+                (tiles.len() as u64).checked_mul(8192).ok_or_else(|| {
+                    ImgError::overflow(
+                        "gpu_mask_alpha_u16_bytes",
+                        Some(tiles.len() as u64),
+                        Some(8192),
+                    )
+                })?
+            }
+        };
+        self.check_storage_limit(alpha_bytes)?;
+        let total_mask_bytes = active_bytes
+            .checked_add(bin_bytes)
+            .and_then(|v| v.checked_add(alpha_bytes))
+            .ok_or_else(|| ImgError::overflow("gpu_mask_total_bytes", Some(active_bytes), None))?;
+        let projected_live = ledger
+            .snapshot()
+            .vram_live_bytes
+            .saturating_add(total_mask_bytes);
+        if projected_live > budget.max_live_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                projected_live,
+            ));
+        }
+
+        let mut active_words: Vec<u32> = Vec::with_capacity(active_words_len);
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let tag = mask.tile_tag(tx, ty);
+                let state_code = match tag.state() {
+                    TileState::Empty => continue,
+                    TileState::Full => 1u32,
+                    TileState::PartialBinary => 2u32,
+                    TileState::PartialAlpha => 3u32,
+                };
+                let slab_idx = u32::try_from(tag.slab_index()).map_err(|_| {
+                    ImgError::overflow("gpu_mask_slab_idx_u32", Some(tag.slab_index() as u64), None)
+                })?;
+                active_words.extend_from_slice(&[tx, ty, state_code, slab_idx]);
+            }
+        }
+
+        // Pack binary slab (each BinaryTile has 64 little-endian u64 rows -> 128 u32 words).
         let mut bin_words: Vec<u32> = if bin_slab.is_empty() {
             vec![0u32; 1]
         } else {
-            Vec::with_capacity(bin_slab.len() * 128)
+            Vec::with_capacity(bin_words_len)
         };
         for tile in bin_slab {
             for &row_bits in &tile.rows {
@@ -2905,34 +3136,7 @@ impl WgpuBackend {
             }
         }
 
-        // Pack alpha slab (U8: 4 bytes/u32 = 1024 words/tile; U16: 2 u16/u32 = 2048 words/tile).
-        let (alpha_is_u16, alpha_bytes_vec): (u32, Vec<u8>) = match mask.alpha_slab() {
-            AlphaSlab::U8(tiles) => {
-                if tiles.is_empty() {
-                    (0, vec![0u8; 4])
-                } else {
-                    let mut raw = Vec::with_capacity(tiles.len() * 4096);
-                    for t in tiles.iter() {
-                        raw.extend_from_slice(t);
-                    }
-                    (0, raw)
-                }
-            }
-            AlphaSlab::U16(tiles) => {
-                if tiles.is_empty() {
-                    (1, vec![0u8; 4])
-                } else {
-                    let mut raw = Vec::with_capacity(tiles.len() * 8192);
-                    for t in tiles.iter() {
-                        for &sample in t {
-                            raw.extend_from_slice(&sample.to_le_bytes());
-                        }
-                    }
-                    (1, raw)
-                }
-            }
-        };
-
+        // Upload active-tile & binary slabs first, then upload alpha slab (zero-copy borrow for U8).
         let tiles_buf = self.upload_storage_bytes(
             ledger,
             "libimg-mask-active-tiles",
@@ -2940,6 +3144,7 @@ impl WgpuBackend {
             wgpu::BufferUsages::empty(),
             budget,
         )?;
+        drop(active_words);
         let binary_buf = self.upload_storage_bytes(
             ledger,
             "libimg-mask-binary-slab",
@@ -2947,13 +3152,63 @@ impl WgpuBackend {
             wgpu::BufferUsages::empty(),
             budget,
         )?;
-        let alpha_buf = self.upload_storage_bytes(
-            ledger,
-            "libimg-mask-alpha-slab",
-            &alpha_bytes_vec,
-            wgpu::BufferUsages::empty(),
-            budget,
-        )?;
+        drop(bin_words);
+
+        let dummy_alpha = [0u8; 4];
+        let (alpha_is_u16, alpha_buf) = match mask.alpha_slab() {
+            AlphaSlab::U8(tiles) => {
+                let raw: &[u8] = if tiles.is_empty() {
+                    &dummy_alpha
+                } else {
+                    bytemuck::cast_slice(tiles)
+                };
+                let buf = self.upload_storage_bytes(
+                    ledger,
+                    "libimg-mask-alpha-slab",
+                    raw,
+                    wgpu::BufferUsages::empty(),
+                    budget,
+                )?;
+                (0u32, buf)
+            }
+            AlphaSlab::U16(tiles) => {
+                let buf = if tiles.is_empty() {
+                    self.upload_storage_bytes(
+                        ledger,
+                        "libimg-mask-alpha-slab",
+                        &dummy_alpha,
+                        wgpu::BufferUsages::empty(),
+                        budget,
+                    )?
+                } else if cfg!(target_endian = "little") {
+                    self.upload_storage_bytes(
+                        ledger,
+                        "libimg-mask-alpha-slab",
+                        bytemuck::cast_slice(tiles),
+                        wgpu::BufferUsages::empty(),
+                        budget,
+                    )?
+                } else {
+                    let byte_cap = usize::try_from(alpha_bytes).map_err(|_| {
+                        ImgError::overflow("gpu_mask_alpha_u16_usize", Some(alpha_bytes), None)
+                    })?;
+                    let mut raw = Vec::with_capacity(byte_cap);
+                    for t in tiles.iter() {
+                        for &sample in t {
+                            raw.extend_from_slice(&sample.to_le_bytes());
+                        }
+                    }
+                    self.upload_storage_bytes(
+                        ledger,
+                        "libimg-mask-alpha-slab",
+                        &raw,
+                        wgpu::BufferUsages::empty(),
+                        budget,
+                    )?
+                };
+                (1u32, buf)
+            }
+        };
 
         let max_wg_z = self.limits.max_compute_workgroups_per_dimension.max(1);
         let mut chunk_uniforms = Vec::new();
@@ -3189,9 +3444,10 @@ fn make_ts_writes(
 fn create_instance(backends: GpuBackendSelection) -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends.to_wgpu();
-    // Disable optional VK_EXT_debug_utils / validation-layer hooks: avoids a known Khronos Vulkan
-    // loader SIGSEGV when multiple threads concurrently create/destroy instances in debug builds
-    // and keeps cold-init & kernel-dispatch telemetry free of debug-layer overhead.
+    // Disable implicit `InstanceFlags::from_build_config()` validation layers (`VK_LAYER_KHRONOS_validation`
+    // / `VK_EXT_debug_utils`): avoids multi-threaded instance teardown crashes in headless
+    // Vulkan/Lavapipe test runs (see `wgpu::InstanceFlags::VALIDATION` + gfx-rs/wgpu Vulkan hal
+    // debug-messenger lifecycle) and keeps debug & release GPU timings free of layer overhead.
     desc.flags = wgpu::InstanceFlags::empty();
     wgpu::Instance::new(desc)
 }

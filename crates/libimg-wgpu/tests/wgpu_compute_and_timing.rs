@@ -434,13 +434,15 @@ fn sparse_masked_lerp_skips_empty_tiles_and_matches_cpu_across_all_tile_tags() {
         })
         .collect();
 
-    // 1. AlphaU8 mask with Full (1,0), Binary (3,1 partial right edge), AlphaU8 (2,2 partial bottom), 9 Empty.
+    // 1. AlphaU8 mask with Full (1,0), full interior Binary (0,1, exercises gid.x >= 32 half == 1),
+    //    partial right-edge Binary (3,1), AlphaU8 (2,2 partial bottom), 8 Empty.
     let mut b8 = MaskBuilder::new((w, h), AlphaPrecision::U8, &budget).unwrap();
     b8.set_full(1, 0);
     let mut bits = BinaryTile::EMPTY;
     for k in 0..64usize {
         bits.rows[k] = 0xA5A5_5A5A_F0F0_0F0Fu64.rotate_left((k % 13) as u32);
     }
+    b8.set_binary(0, 1, bits).unwrap();
     b8.set_binary(3, 1, bits).unwrap();
     let mut alpha8 = [0u8; MASK_TILE_PIXELS];
     for (idx, a) in alpha8.iter_mut().enumerate() {
@@ -463,8 +465,8 @@ fn sparse_masked_lerp_skips_empty_tiles_and_matches_cpu_across_all_tile_tags() {
         .execute_masked_lerp_f32(w, h, &base, &edit, &mask_u8, &budget)
         .unwrap();
     assert_eq!(sparse.total_tiles, 12);
-    assert_eq!(sparse.active_tiles_dispatched, 3);
-    assert_eq!(sparse.empty_tiles_skipped, 9);
+    assert_eq!(sparse.active_tiles_dispatched, 4);
+    assert_eq!(sparse.empty_tiles_skipped, 8);
     assert_eq!(sparse.transfer.compute_dispatches, 1);
     assert_eq!(sparse.transfer.vram_live_bytes, 0);
     assert_eq!(sparse.transfer.readback_count, 1);
@@ -646,8 +648,21 @@ fn three_number_timing_and_k_stage_resident_chain_zero_silent_readbacks() {
 
 #[test]
 fn budget_enforcement_and_loud_no_adapter_failure() {
-    // 1. Selecting an unavailable backend (Dx12 on Linux) must fail loudly with UnsupportedFeature
+    // 1. Selecting an empty or unavailable backend must fail loudly with UnsupportedFeature
     // — NEVER synthesize fake timings.
+    let none_cfg = WgpuConfig {
+        backends: GpuBackendSelection::None,
+        allow_fallback_adapter: true,
+        enable_timestamp_query: false,
+    };
+    assert!(matches!(
+        probe_adapter(none_cfg).expect_err("GpuBackendSelection::None must fail loudly"),
+        ImgError::UnsupportedFeature { .. }
+    ));
+    assert!(matches!(
+        WgpuBackend::with_config(none_cfg).expect_err("WgpuBackend(None) must fail loudly"),
+        ImgError::UnsupportedFeature { .. }
+    ));
     #[cfg(target_os = "linux")]
     {
         let cfg = WgpuConfig {
@@ -687,6 +702,35 @@ fn budget_enforcement_and_loud_no_adapter_failure() {
             }
         ),
         "expected LiveBytes BudgetExceeded, got {err:?}"
+    );
+
+    // 2b. Mask built under a generous budget and executed under a tighter `max_live_bytes` rejects
+    //     during slab pre-check before allocating/uploading the 4 KiB U8 alpha slab.
+    let mut mb = MaskBuilder::new((2, 2), AlphaPrecision::U8, &ResourceBudget::default()).unwrap();
+    mb.set_alpha_u8(0, 0, [128u8; MASK_TILE_PIXELS]).unwrap();
+    let loose_mask = mb.build(&ResourceBudget::default()).unwrap();
+    let mask_err = gpu
+        .execute_masked_lerp_f32(
+            2,
+            2,
+            &[[0.0; 4]; 4],
+            &[[1.0; 4]; 4],
+            &loose_mask,
+            &ResourceBudget {
+                max_live_bytes: 1024,
+                ..ResourceBudget::default()
+            },
+        )
+        .expect_err("must reject 4 KiB mask alpha slab under 1 KiB live budget");
+    assert!(
+        matches!(
+            mask_err,
+            ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            }
+        ),
+        "expected LiveBytes BudgetExceeded for mask slab, got {mask_err:?}"
     );
 
     // 3. Cross-backend PinnedStagingRing misuse fails cleanly with ImgError (no panic).

@@ -1333,7 +1333,7 @@ fn load_h6_rows(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<H6Row>> {
     // `crash_or_ub = 1`) so failing GPU trials are never hidden behind `valid_for_ranking = 1`.
     let mut stmt = db.connection().prepare(
         "SELECT b.library_name, b.binary_id, t.tier, t.comparison_mode, m.machine_id,
-                r.valid_for_ranking, r.leaked_bytes, r.crash_or_ub, r.budget_honored,
+                b.raw_json, r.leaked_bytes, r.crash_or_ub, r.budget_honored,
                 r.fidelity_passed, r.raw_json,
                 i.width, i.height, i.frames, i.channels, i.sample_type
          FROM results r
@@ -1361,7 +1361,7 @@ fn load_h6_rows(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<H6Row>> {
         if !is_libimg_gpu_lib || !matches_filters(opts, &tier, &mode, &host) {
             continue;
         }
-        let sql_valid = row.get::<_, i64>(5)? == 1;
+        let bin_json: String = row.get(5)?;
         let sql_leaked = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(u64::MAX);
         let sql_crash = row.get::<_, i64>(7)? != 0;
         let sql_budget = row.get::<_, i64>(8)? == 1;
@@ -1370,18 +1370,18 @@ fn load_h6_rows(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<H6Row>> {
         let Ok(res) = serde_json::from_str::<ResultsSpec>(&res_json) else {
             continue;
         };
-        let is_gpu_binary = bin_id.starts_with("libimg-wgpu") || lib == "libimg-wgpu";
+        let has_gpu_backend_tuning = serde_json::from_str::<serde_json::Value>(&bin_json)
+            .ok()
+            .and_then(|v| {
+                v.get("runtime_tuning")
+                    .and_then(|rt| rt.get("backend"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|b| matches!(b, "wgpu" | "gpu"))
+            })
+            .unwrap_or(false);
+        let is_gpu_binary =
+            bin_id.starts_with("libimg-wgpu") || lib == "libimg-wgpu" || has_gpu_backend_tuning;
         if res.timing.gpu.is_none() && !is_gpu_binary {
-            continue;
-        }
-        // Ignore timing-skipped diagnostic runs unless they tripped a safety/fidelity invariant.
-        if !sql_valid
-            && res.timing.gpu.is_none()
-            && sql_leaked == 0
-            && !sql_crash
-            && sql_budget
-            && sql_fidelity
-        {
             continue;
         }
         let expected_dst_bytes = checked_input_dst_bytes(
@@ -1508,7 +1508,7 @@ fn evaluate_h6_gate(rows: &[H6Row]) -> HypothesisGateResult {
         (
             GateVerdict::Pass,
             format!(
-                "all {} GPU trials pass 3-number + chain_k timing, Class2 fidelity, 0 leaks, 0 silent readbacks (d2h<=dst; median kernel={:.3}ms, pinned_e2e={:.3}ms, chain_k={:.3}ms)",
+                "all {} GPU trials pass 3-number + chain_k timing, oracle fidelity, 0 leaks, 0 silent readbacks (d2h<=dst; median kernel={:.3}ms, pinned_e2e={:.3}ms, chain_k={:.3}ms)",
                 rows.len(),
                 med_ms(&kern_ns),
                 med_ms(&pin_ns),

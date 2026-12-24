@@ -1017,6 +1017,9 @@ fn execute_libimg_wgpu(
         );
     }
 
+    // Note: outer wall-clock `timing.median_ns` covers host decode + all sub-passes of
+    // `measure_three_number_timing` (pipelined kernel, pageable E2E, pinned E2E, optional UMA,
+    // and K-op chain); authoritative per-regime GPU latencies are recorded in `timing.gpu`.
     let gpu = cached_wgpu_backend(wgpu_cfg)?;
     let report = gpu
         .measure_three_number_timing(&libimg::GpuBenchmarkRequest {

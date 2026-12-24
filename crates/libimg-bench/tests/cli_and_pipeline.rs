@@ -3001,7 +3001,7 @@ tier = "micro_kernel"
 comparison_mode = "kernel_equivalent"
 math_contract = {{ working_precision = "f32", transfer_space = "linear", alpha_mode = "straight", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }}
 protocol = {{ passes = ["timing", "oracle"], warmup_iters = 0, timed_runs = 1, min_sample_ms = 1, interleave_with_baseline = false }}
-oracle = {{ class = "Class2", reference_id = "libimg-bench-ref", metrics = ["de00_p95"] }}
+oracle = {{ class = "Class2", reference_id = "libimg-bench-ref", metrics = ["max_abs_err", "rmse"], thresholds = {{ max_lsb = 1.01, max_rmse = 0.002 }} }}
 safety_budget = {{ max_live_bytes = 268435456, max_total_bytes = 536870912, max_wall_ms = 10000 }}
 
 [[test.operation.nodes]]
@@ -3249,6 +3249,70 @@ fn h6_gate_enforces_three_number_chain_readback_leak_and_fidelity_invariants() {
         let (v, _, d) = eval_case(f);
         assert_eq!(v, GateVerdict::Fail, "{label} should FAIL H6, got: {d}");
     }
+
+    // 6. A `libimg-safe` trial routed through `backends = ["gpu"]` (`runtime_tuning.backend = "gpu"`)
+    //    whose `timing.gpu` is missing must also FAIL H6 rather than being skipped.
+    {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("routed.sqlite");
+        let mut db = TelemetryDb::open(&db_path).unwrap();
+        let run = RunMetadata {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            run_id: "run-h6-routed-missing".to_string(),
+            started_at_utc: "2026-12-24T18:02:00Z".to_string(),
+            finished_at_utc: Some("2026-12-24T18:03:00Z".to_string()),
+            git_sha: "e78f7a4".to_string(),
+            suite_id: "ci_fast_libimg_wgpu_v1".to_string(),
+            corpus_slice: CorpusSlice::CiFast,
+            notes: None,
+        };
+        db.ingest_run(&run).unwrap();
+        let mut routed_bin = sample_binary(
+            "libimg-safe",
+            "libimg",
+            UnsafeTier::ForbidUnsafe,
+            FairnessTier::PureSafe,
+            false,
+        );
+        routed_bin
+            .runtime_tuning
+            .insert("backend".to_string(), serde_json::json!("gpu"));
+        let tr = TrialSpec::build(
+            "tr_h6_routed",
+            routed_bin,
+            sample_input("syn_h6_rgb", CorpusSlice::CiFast, None),
+            sample_test(
+                "t2.ci_fast_libimg_wgpu_opchain_h6",
+                BenchTier::Pipeline,
+                ComparisonMode::TaskEquivalent,
+            ),
+            sample_host("host_h6"),
+            sample_exec(),
+        )
+        .unwrap();
+        db.ingest_trial(&tr).unwrap();
+        let res = sample_result(
+            &run.run_id,
+            &tr,
+            2_100_000,
+            952.0,
+            true,
+            false,
+            None,
+            None,
+            false,
+        );
+        db.ingest_result(&res).unwrap();
+        let report = generate_report(&ReportOptions {
+            db_path: Some(db_path),
+            check_hypotheses: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let h6 = report.hypotheses.iter().find(|h| h.id == "H6").unwrap();
+        assert_eq!(h6.verdict, GateVerdict::Fail, "{}", h6.detail);
+        assert!(h6.detail.contains("missing timing.gpu"), "{}", h6.detail);
+    }
 }
 
 #[test]
@@ -3321,7 +3385,7 @@ fn wgpu_doctor_suite_and_multi_backend_routing_pass_h6_end_to_end() {
     assert!(
         matches!(
             active_gpu.backend.as_str(),
-            "vulkan" | "metal" | "dx12" | "webgpu" | "gl"
+            "vulkan" | "metal" | "dx12" | "browser_webgpu" | "gles"
         ),
         "unexpected gpu backend: {}",
         active_gpu.backend
