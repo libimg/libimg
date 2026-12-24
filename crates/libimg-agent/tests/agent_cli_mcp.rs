@@ -8,11 +8,18 @@ use libimg::ImgContext;
 use libimg_agent::{
     AgentContext, BudgetOverrides, BudgetVerdict, DAG_SCHEMA_VERSION, DagDocument,
     MAX_MCP_RESPONSE_BYTES, MAX_PREVIEW_INLINE_BYTES, build_ops_catalog,
-    build_registry_json_schema, diff_paths, dry_run, preview_path, probe_source, run_mcp_stdio,
+    build_registry_json_schema, diff_paths, dry_run, preview_path, probe_source, run_dag_path,
+    run_mcp_stdio,
 };
 use libimg_codec::{CodecFormat, DecodedImage};
-use libimg_core::{DecodeCapabilities, ImageSpec, ImgError, PixelFormat, ResourceBudget};
+use libimg_core::{
+    DecodeCapabilities, ImageSpec, ImgError, PixelFormat, ResourceBudget, SampleType,
+};
 use libimg_io::ByteSource;
+use libimg_testkit::fuzz::{
+    build_jpeg_sof0_bomb, build_png_header_bomb, build_pnm_header_bomb, build_qoi_header_bomb,
+    build_tiff_ifd_cycle, flip_bits, truncate_bytes,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -169,13 +176,13 @@ fn canonical_dag_hash_is_invariant_across_json_key_order_and_toml() {
         "name": "grade",
         "nodes": [
             { "id": "b", "inputs": ["a"], "op": "gamma", "params": { "gamma": 1.8 } },
-            { "id": "a", "inputs": [], "op": "exposure", "params": { "stops": -0.0 } }
+            { "id": "a", "inputs": [], "op": "exposure", "params": { "ev": -0.0 } }
         ]
     }"#;
     let json_b = r#"{
         "nodes": [
             { "params": { "gamma": 1.8 }, "op": "gamma", "inputs": ["a"], "id": "b" },
-            { "params": { "stops": 0.0 }, "op": "exposure", "id": "a" }
+            { "params": { "ev": 0.0 }, "op": "exposure", "id": "a" }
         ],
         "name": "grade",
         "version": "libimg.dag@v1"
@@ -196,21 +203,20 @@ fn canonical_dag_hash_is_invariant_across_json_key_order_and_toml() {
         inputs = []
         op = "exposure"
         [nodes.params]
-        stops = 0.0
+        ev = 0.0
     "#;
 
-    let h1 = DagDocument::from_json_str(json_a)
-        .expect("a")
-        .content_hash()
-        .expect("h1");
-    let h2 = DagDocument::from_json_str(json_b)
-        .expect("b")
-        .content_hash()
-        .expect("h2");
-    let h3 = DagDocument::from_toml_str(toml_c)
-        .expect("c")
-        .content_hash()
-        .expect("h3");
+    let ctx = AgentContext::default_context().expect("ctx");
+    let d1 = DagDocument::from_json_str(json_a).expect("a");
+    let d2 = DagDocument::from_json_str(json_b).expect("b");
+    let d3 = DagDocument::from_toml_str(toml_c).expect("c");
+    assert!(d1.validate(&ctx).is_ok());
+    assert!(d2.validate(&ctx).is_ok());
+    assert!(d3.validate(&ctx).is_ok());
+
+    let h1 = d1.content_hash().expect("h1");
+    let h2 = d2.content_hash().expect("h2");
+    let h3 = d3.content_hash().expect("h3");
 
     assert_eq!(h1.len(), 64);
     assert_eq!(h1, h2);
@@ -539,6 +545,12 @@ fn mcp_stdio_in_process_and_subprocess_framing() {
     );
     let r_probe_clamped: Value = serde_json::from_str(lines[4]).expect("probe clamped");
     assert_eq!(r_probe_clamped["result"]["isError"], true);
+    let r_diff: Value = serde_json::from_str(lines[5]).expect("diff result under tight budget");
+    assert_eq!(r_diff["result"]["isError"], true);
+    assert_eq!(
+        r_diff["result"]["structuredContent"]["code"],
+        "BUDGET_EXCEEDED"
+    );
 
     // 2. Real subprocess test (`libimg mcp`) exercising `tools/call` -> `run`.
     let mut child = Command::new(libimg_bin())
@@ -676,4 +688,460 @@ fn streaming_trap_preview_cap_diff_mismatch_and_repo_configs() {
     assert!(plan_res.status.success());
     let plan_json: Value = serde_json::from_slice(&plan_res.stdout).expect("plan json");
     assert_eq!(plan_json["verdict"]["status"].as_str(), Some("pass"));
+}
+
+fn collect_refs_and_nested_schemas(
+    val: &Value,
+    is_root: bool,
+    refs: &mut Vec<String>,
+    nested_schemas: &mut usize,
+) {
+    match val {
+        Value::Object(map) => {
+            if !is_root && map.contains_key("$schema") {
+                *nested_schemas += 1;
+            }
+            if let Some(Value::String(r)) = map.get("$ref") {
+                refs.push(r.clone());
+            }
+            for v in map.values() {
+                collect_refs_and_nested_schemas(v, false, refs, nested_schemas);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_refs_and_nested_schemas(v, false, refs, nested_schemas);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn schema_refs_resolve_and_seek_tier_wire_contract_is_unified() {
+    let ctx = AgentContext::default_context().expect("ctx");
+    let bundle = build_registry_json_schema(&ctx);
+    let root_defs = bundle["$defs"].as_object().expect("root $defs");
+    let mut refs = Vec::new();
+    let mut nested_schemas = 0usize;
+    collect_refs_and_nested_schemas(&bundle, true, &mut refs, &mut nested_schemas);
+    assert_eq!(nested_schemas, 0, "no nested $schema allowed");
+    assert!(!refs.is_empty(), "expected hoisted $refs");
+    for r in &refs {
+        let name = r
+            .strip_prefix("#/$defs/")
+            .expect("every $ref must point to root #/$defs/...");
+        assert!(
+            root_defs.contains_key(name),
+            "dangling $ref `{r}` missing from root $defs"
+        );
+    }
+
+    // Unified SeekTier naming across format JSON/TOML config, ProbeCapabilities, and JSON schema.
+    let tmp = TempDir::new().expect("tempdir");
+    let fmt_dir = tmp.path().join("formats");
+    std::fs::create_dir_all(&fmt_dir).expect("mkdir formats");
+    std::fs::write(
+        fmt_dir.join("custom.json"),
+        r#"{
+            "id": "custom_tiled",
+            "display_name": "Custom Tiled",
+            "mime_type": "image/x-custom-tiled",
+            "extensions": ["ctld"],
+            "magic_hex": "43544C44",
+            "seek_tier": "tier_a_tile_2d",
+            "supports_roi": true,
+            "supports_streaming": true
+        }"#,
+    )
+    .expect("write formats/custom.json");
+
+    let mut cfg_ctx = AgentContext::default_context().expect("ctx");
+    let loaded = cfg_ctx
+        .load_config_path(tmp.path())
+        .expect("load formats/*.json");
+    assert_eq!(loaded.formats_loaded, 1);
+    let catalog = build_ops_catalog(&cfg_ctx, None);
+    let custom = catalog
+        .codecs
+        .iter()
+        .find(|c| c.id == "custom_tiled")
+        .expect("custom_tiled present");
+    assert_eq!(custom.seek_tier, "tier_a_tile_2d");
+}
+
+#[test]
+fn planner_budget_bypasses_and_intermediate_stage_bounds_are_blocked() {
+    let tight_budget = ResourceBudget {
+        max_width: 64,
+        max_height: 64,
+        max_live_bytes: 1024 * 1024,
+        max_total_bytes: 2 * 1024 * 1024,
+        ..ResourceBudget::default()
+    };
+    let tight_ctx = AgentContext::new(tight_budget).expect("tight ctx");
+
+    // P1-1: 32768x32768 with feather_gaussian under 1 MiB budget must NOT allocate 8 GiB,
+    // and must return BudgetVerdict::Fail instantaneously.
+    let huge_feather_dag = DagDocument::from_json_str(
+        r#"{
+            "version": "libimg.dag@v1",
+            "source": { "width": 32768, "height": 32768 },
+            "mask": {
+                "kind": "feather_gaussian",
+                "sigma": 2.0,
+                "inner": { "kind": "rect", "x": 1, "y": 1, "width": 32766, "height": 32766 }
+            },
+            "nodes": [{ "id": "inv", "op": "invert" }]
+        }"#,
+    )
+    .expect("parse huge feather");
+    let plan = dry_run(&huge_feather_dag, None, &tight_ctx).expect("dry_run returns verdict");
+    assert!(!plan.verdict.is_pass());
+
+    // Mask recursion depth > max_recursion_depth and Rect coordinate overflow fail validate().
+    let mut deep_mask = json!({ "kind": "full" });
+    for _ in 0..70 {
+        deep_mask = json!({ "kind": "invert", "inner": deep_mask });
+    }
+    let deep_dag: DagDocument = serde_json::from_value(json!({
+        "version": DAG_SCHEMA_VERSION,
+        "mask": deep_mask,
+        "nodes": [{ "id": "i", "op": "invert" }]
+    }))
+    .expect("parse deep mask");
+    let err = deep_dag.validate(&tight_ctx).expect_err("depth exceeded");
+    assert_eq!(err.code.as_ref(), "BUDGET_EXCEEDED");
+
+    let overflow_rect = DagDocument::from_json_str(
+        r#"{
+            "version": "libimg.dag@v1",
+            "mask": { "kind": "rect", "x": 4294967295, "y": 0, "width": 10, "height": 10 },
+            "nodes": [{ "id": "i", "op": "invert" }]
+        }"#,
+    )
+    .expect("parse overflow rect");
+    assert!(overflow_rect.validate(&tight_ctx).is_err());
+
+    // P1-2(1): Intermediate bilinear_resize(100_000, 100_000) -> bilinear_resize(16, 16)
+    // must NOT return BudgetVerdict::Pass.
+    let upsize_downsize_dag = DagDocument::from_json_str(
+        r#"{
+            "version": "libimg.dag@v1",
+            "source": { "width": 16, "height": 16 },
+            "nodes": [
+                { "id": "up", "op": "bilinear_resize", "params": { "dst_width": 100000, "dst_height": 100000 } },
+                { "id": "down", "inputs": ["up"], "op": "bilinear_resize", "params": { "dst_width": 16, "dst_height": 16 } }
+            ]
+        }"#,
+    )
+    .expect("parse resize sandwich");
+    let up_plan = dry_run(&upsize_downsize_dag, None, &tight_ctx).expect("dry_run verdict");
+    assert!(
+        !up_plan.verdict.is_pass(),
+        "intermediate resize exceeding max_width/max_mem must fail budget verdict"
+    );
+
+    // P1-5: Planner and runner agree on `dag.mask` in input_spec coordinates.
+    let mask_crop_dag = DagDocument::from_json_str(
+        r#"{
+            "version": "libimg.dag@v1",
+            "source": { "width": 512, "height": 512 },
+            "mask": { "kind": "rect", "x": 256, "y": 256, "width": 64, "height": 64 },
+            "nodes": [
+                { "id": "exp", "op": "exposure", "params": { "ev": 0.5 } },
+                { "id": "c", "inputs": ["exp"], "op": "crop", "params": { "x": 256, "y": 256, "width": 64, "height": 64 } }
+            ]
+        }"#,
+    )
+    .expect("parse mask crop");
+    let default_ctx = AgentContext::default_context().expect("default ctx");
+    let mc_plan = dry_run(&mask_crop_dag, None, &default_ctx).expect("plan");
+    assert!(mc_plan.active_tile_fraction > 0.0);
+    assert!(mc_plan.halo_plan.required_source_tiles >= 1);
+}
+
+#[test]
+fn dag_branching_porter_duff_stats_and_cli_edge_cases() {
+    let tmp = TempDir::new().expect("tempdir");
+    let in_png = tmp.path().join("in.png");
+    let out_png = tmp.path().join("out.png");
+    let out_avif = tmp.path().join("out.avif");
+    let out_webp = tmp.path().join("out.webp");
+    let u16_png = tmp.path().join("u16.png");
+    write_test_png(&in_png, 128, 128);
+
+    let ctx = AgentContext::default_context().expect("ctx");
+
+    // P1-4: Real DAG branching + Porter-Duff over + tiles_empty_skipped > 0 + RGBA8 input_spec.
+    let branch_dag = DagDocument::from_json_str(
+        r#"{
+            "version": "libimg.dag@v1",
+            "mask": { "kind": "rect", "x": 0, "y": 0, "width": 64, "height": 64 },
+            "nodes": [
+                { "id": "fg", "inputs": ["source"], "op": "invert" },
+                { "id": "comp", "inputs": ["fg", "source"], "op": "porter_duff_over", "params": { "coverage": 1.0 } }
+            ]
+        }"#,
+    )
+    .expect("parse branch dag");
+    let report = run_dag_path(&branch_dag, Some(&in_png), Some(&out_png), None, &ctx)
+        .expect("run branch dag");
+    assert_eq!(report.input_spec.format.sample_type, SampleType::U8);
+    assert!(
+        report.tiles_empty_skipped >= 3,
+        "expected empty tiles outside [0..64,0..64] on 128x128 (got {})",
+        report.tiles_empty_skipped
+    );
+
+    // P1-7: `libimg plan --dry-run` accepted.
+    let dag_file = tmp.path().join("d.json");
+    std::fs::write(
+        &dag_file,
+        r#"{ "version": "libimg.dag@v1", "nodes": [{ "id": "i", "op": "invert" }] }"#,
+    )
+    .expect("write dag");
+    let plan_dr = Command::new(libimg_bin())
+        .args([
+            "plan",
+            "--dry-run",
+            dag_file.to_str().expect("utf8"),
+            "--input",
+            in_png.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run plan --dry-run");
+    assert!(plan_dr.status.success());
+
+    // P1-7: unknown extension returns UNSUPPORTED_FEATURE (exit 6), not silent PNG fallback.
+    let bad_ext = Command::new(libimg_bin())
+        .args([
+            "convert",
+            in_png.to_str().expect("utf8"),
+            out_avif.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run convert unknown ext");
+    assert_eq!(bad_ext.status.code(), Some(6));
+
+    // P1-7: U16 PNG -> WebP converts cleanly to RGBA8 instead of failing encoder.
+    let u16_img = {
+        let spec = ImageSpec::new(16, 16, PixelFormat::RGBA16).expect("spec");
+        DecodedImage::new(
+            spec,
+            DecodeCapabilities::default(),
+            vec![0x80u8; 16 * 16 * 8],
+        )
+        .expect("u16 img")
+    };
+    let u16_bytes = ctx
+        .img()
+        .encode_bytes(&u16_img, CodecFormat::Png)
+        .expect("encode u16 png");
+    std::fs::write(&u16_png, u16_bytes).expect("write u16 png");
+    let conv_webp = libimg_agent::convert_path(&u16_png, &out_webp, None, &ctx)
+        .expect("convert u16 png -> webp succeeds");
+    assert_eq!(conv_webp.output_format, "webp");
+
+    // P1-7 + P2-4: `preview` with max_edge = 8 never upscales past 8, and `-o` preserves full preview.
+    let prev_out = tmp.path().join("prev8.png");
+    let prev = preview_path(
+        &in_png,
+        Some(&prev_out),
+        8,
+        Some("png"),
+        true,
+        Some(32),
+        &ctx,
+    )
+    .expect("preview 8");
+    assert!(prev_out.exists());
+    assert!(prev.preview_width <= 8 && prev.preview_height <= 8);
+
+    // P1-3: diff / preview / convert enforce budget BEFORE calling `to_rgba_f32()`.
+    let big_gray = {
+        let spec = ImageSpec::new(256, 256, PixelFormat::GRAY8).expect("gray8");
+        DecodedImage::new(spec, DecodeCapabilities::default(), vec![128u8; 256 * 256])
+            .expect("gray img")
+    };
+    let gray_path = tmp.path().join("gray.png");
+    let gray_bytes = ctx
+        .img()
+        .encode_bytes(&big_gray, CodecFormat::Png)
+        .expect("encode gray");
+    std::fs::write(&gray_path, gray_bytes).expect("write gray");
+    let small_mem_ctx = AgentContext::new(ResourceBudget {
+        max_live_bytes: 256 * 1024, // fits 64 KiB Gray8, rejects 1 MiB f32 conversion
+        max_total_bytes: 512 * 1024,
+        ..ResourceBudget::default()
+    })
+    .expect("small mem ctx");
+    let diff_mem_err = diff_paths(&gray_path, &gray_path, 0.0, &small_mem_ctx)
+        .expect_err("diff must reject f32 alloc exceeding max_live_bytes");
+    assert_eq!(diff_mem_err.code.as_ref(), "BUDGET_EXCEEDED");
+    let prev_mem_err = preview_path(
+        &gray_path,
+        None,
+        32,
+        Some("png"),
+        false,
+        None,
+        &small_mem_ctx,
+    )
+    .expect_err("preview resize must reject f32 alloc exceeding max_live_bytes");
+    assert_eq!(prev_mem_err.code.as_ref(), "BUDGET_EXCEEDED");
+}
+
+#[test]
+fn adversarial_b1_to_b10_bombs_and_mcp_hardening() {
+    let ctx = AgentContext::default_context().expect("ctx");
+
+    // B1/B5/B4/B6 bombs from `libimg_testkit::fuzz`.
+    let bombs: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "png_bomb",
+            build_png_header_bomb(500_000, 500_000, 8, 6, &[]),
+        ),
+        ("jpeg_bomb", build_jpeg_sof0_bomb(65_000, 65_000, 3)),
+        (
+            "pnm_bomb",
+            build_pnm_header_bomb("P7", 500_000, 500_000, 255),
+        ),
+        ("qoi_bomb", build_qoi_header_bomb(500_000, 500_000, 4)),
+        ("tiff_cycle", build_tiff_ifd_cycle(false)),
+    ];
+    for (name, bytes) in bombs {
+        assert!(
+            probe_source(&libimg_io::SliceSource::new(&bytes), &ctx).is_err(),
+            "{name} must be rejected safely"
+        );
+    }
+
+    let valid_png = {
+        let img = make_gradient_rgba_image(32, 32);
+        ctx.img().encode_bytes(&img, CodecFormat::Png).expect("png")
+    };
+    let trunc = truncate_bytes(&valid_png, 12);
+    assert!(probe_source(&libimg_io::SliceSource::new(&trunc), &ctx).is_err());
+    let flipped = flip_bits(&valid_png, 42, 4);
+    let _ = probe_source(&libimg_io::SliceSource::new(&flipped), &ctx);
+
+    // Progressive JPEG scan bomb (> max_scans SOS markers) + tile-count bomb in dry_run.
+    let mut scan_bomb = vec![
+        0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x0B, 8, 0, 16, 0, 16, 1, 1, 0x11, 0,
+    ];
+    for _ in 0..8 {
+        scan_bomb.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x06, 1, 1, 0, 0]);
+    }
+    scan_bomb.extend_from_slice(&[0xFF, 0xD9]);
+    let scan_ctx = AgentContext::new(ResourceBudget {
+        max_scans: 2,
+        ..ResourceBudget::default()
+    })
+    .expect("scan ctx");
+    assert!(probe_source(&libimg_io::SliceSource::new(&scan_bomb), &scan_ctx).is_err());
+
+    let tile_ctx = AgentContext::new(ResourceBudget {
+        max_tile_count: 1,
+        ..ResourceBudget::default()
+    })
+    .expect("tile ctx");
+    let big_png = {
+        let img = make_gradient_rgba_image(128, 128);
+        ctx.img()
+            .encode_bytes(&img, CodecFormat::Png)
+            .expect("128 png")
+    };
+    let tile_dag = DagDocument::from_json_str(
+        r#"{ "version": "libimg.dag@v1", "nodes": [{ "id": "i", "op": "invert" }] }"#,
+    )
+    .expect("dag");
+    let tile_plan = dry_run(
+        &tile_dag,
+        Some(&libimg_io::SliceSource::new(&big_png)),
+        &tile_ctx,
+    )
+    .expect("tile dry_run");
+    assert!(!tile_plan.verdict.is_pass());
+
+    // P1-3 + P2-7 + P1-8: MCP `initialize`, missing `jsonrpc`, `ops`, `plan`, `convert`, `preview`
+    // and oversized `id` cap.
+    let tmp = TempDir::new().expect("tempdir");
+    let in_png = tmp.path().join("in.png");
+    let out_qoi = tmp.path().join("out.qoi");
+    std::fs::write(&in_png, &valid_png).expect("write in.png");
+    let huge_id = "x".repeat(300 * 1024);
+    let mcp_input = [
+        json!({ "jsonrpc": "2.0", "id": null, "method": "initialize", "params": {} }).to_string(),
+        json!({ "id": 2, "method": "tools/list" }).to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": huge_id,
+            "method": "tools/call",
+            "params": { "name": "ops", "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "plan",
+                "arguments": {
+                    "dag": { "version": DAG_SCHEMA_VERSION, "nodes": [{ "id": "i", "op": "invert" }] },
+                    "input": in_png.to_str().expect("utf8")
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "convert",
+                "arguments": {
+                    "input": in_png.to_str().expect("utf8"),
+                    "output": out_qoi.to_str().expect("utf8")
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "preview",
+                "arguments": {
+                    "input": in_png.to_str().expect("utf8"),
+                    "max_edge": 16,
+                    "inline_base64": true
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let mut out = Vec::new();
+    run_mcp_stdio(&ctx, Cursor::new(mcp_input.as_bytes()), &mut out).expect("mcp runs");
+    let out_str = String::from_utf8(out).expect("utf8");
+    let lines: Vec<&str> = out_str.lines().collect();
+    assert_eq!(lines.len(), 6);
+    for line in &lines {
+        assert!(line.len() < MAX_MCP_RESPONSE_BYTES);
+    }
+    let r_null: Value = serde_json::from_str(lines[0]).expect("id:null response");
+    assert_eq!(r_null["id"], Value::Null);
+    assert!(r_null["result"].is_object());
+    let r_missing_ver: Value = serde_json::from_str(lines[1]).expect("missing jsonrpc");
+    assert_eq!(r_missing_ver["error"]["code"], -32600);
+    let r_plan: Value = serde_json::from_str(lines[3]).expect("plan resp");
+    assert_eq!(r_plan["result"]["isError"], false);
+    let r_conv: Value = serde_json::from_str(lines[4]).expect("convert resp");
+    assert_eq!(r_conv["result"]["isError"], false);
+    assert!(out_qoi.exists());
+    let r_prev: Value = serde_json::from_str(lines[5]).expect("preview resp");
+    assert_eq!(r_prev["result"]["isError"], false);
+    assert!(r_prev["result"]["structuredContent"]["inline_base64"].is_string());
 }

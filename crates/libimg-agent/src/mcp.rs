@@ -1,13 +1,13 @@
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
 use libimg_core::BudgetKind;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{AgentContext, BudgetOverrides};
-use crate::dag::DagDocument;
+use crate::dag::{DagDocument, MAX_DAG_FILE_BYTES};
 use crate::diff::diff_paths;
 use crate::error::{AgentError, AgentResult};
 use crate::planner::dry_run_path;
@@ -17,15 +17,26 @@ use crate::schema::{build_ops_catalog, build_registry_json_schema};
 
 /// Strict upper bound on a single MCP JSON-RPC response line (`256 KiB`).
 pub const MAX_MCP_RESPONSE_BYTES: usize = 256 * 1024;
+/// Strict upper bound on a single MCP JSON-RPC request line (`16 MiB`).
+pub const MAX_MCP_REQUEST_BYTES: usize = MAX_DAG_FILE_BYTES as usize;
+const MAX_ECHOED_ID_BYTES: usize = 1024;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     jsonrpc: Option<String>,
-    id: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present_opt")]
+    id: Option<Option<Value>>,
     method: String,
     #[serde(default)]
     params: Option<Value>,
+}
+
+fn deserialize_present_opt<'de, D>(deserializer: D) -> Result<Option<Option<Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Value>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -153,12 +164,60 @@ struct ToolDescriptor {
 /// Run the synchronous JSON-RPC 2.0 MCP server over `reader` and `writer`.
 pub fn run_mcp_stdio(
     ctx: &AgentContext,
-    reader: impl BufRead,
+    mut reader: impl BufRead,
     mut writer: impl Write,
 ) -> AgentResult<()> {
-    for line_res in reader.lines() {
-        let line =
-            line_res.map_err(|e| AgentError::io(format!("MCP stdin read error: {e}"), false))?;
+    let mut raw_buf = Vec::new();
+    loop {
+        raw_buf.clear();
+        let n = reader
+            .by_ref()
+            .take((MAX_MCP_REQUEST_BYTES as u64).saturating_add(1))
+            .read_until(b'\n', &mut raw_buf)
+            .map_err(|e| AgentError::io(format!("MCP stdin read error: {e}"), false))?;
+        if n == 0 {
+            break;
+        }
+        if raw_buf.len() > MAX_MCP_REQUEST_BYTES {
+            if !raw_buf.ends_with(b"\n") {
+                let mut discard = Vec::new();
+                while discard.last() != Some(&b'\n') {
+                    discard.clear();
+                    let m = reader
+                        .by_ref()
+                        .take(64 * 1024)
+                        .read_until(b'\n', &mut discard)
+                        .map_err(|e| {
+                            AgentError::io(format!("MCP stdin drain error: {e}"), false)
+                        })?;
+                    if m == 0 {
+                        break;
+                    }
+                }
+            }
+            let resp = jsonrpc_error(
+                Value::Null,
+                -32600,
+                &format!("Invalid Request: request line exceeds {MAX_MCP_REQUEST_BYTES} byte cap"),
+                None,
+            );
+            write_line(&mut writer, &resp)?;
+            continue;
+        }
+
+        let line = match std::str::from_utf8(&raw_buf) {
+            Ok(s) => s,
+            Err(err) => {
+                let resp = jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    &format!("Parse error: invalid UTF-8: {err}"),
+                    None,
+                );
+                write_line(&mut writer, &resp)?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -173,20 +232,21 @@ pub fn run_mcp_stdio(
             }
         };
 
-        // JSON-RPC notifications (no `id`, or `notifications/*`) must not produce responses.
+        // JSON-RPC notifications (omitted `id`, or `notifications/*`) must not produce responses.
+        // Explicit `"id": null` IS a request and must receive a response.
         if req.id.is_none() || req.method.starts_with("notifications/") {
             continue;
         }
-        let id = req.id.clone().unwrap_or(Value::Null);
-        if let Some(ref version) = req.jsonrpc
-            && version != "2.0"
-        {
-            let resp = jsonrpc_error(
-                id,
-                -32600,
-                &format!("Invalid Request: unsupported jsonrpc version `{version}`"),
-                None,
-            );
+        let id = sanitize_id(req.id.flatten().unwrap_or(Value::Null));
+        if req.jsonrpc.as_deref() != Some("2.0") {
+            let detail = match req.jsonrpc {
+                Some(ref v) => {
+                    let preview: String = v.chars().take(64).collect();
+                    format!("Invalid Request: unsupported jsonrpc version `{preview}`")
+                }
+                None => "Invalid Request: missing required `jsonrpc: \"2.0\"` field".to_owned(),
+            };
+            let resp = jsonrpc_error(id, -32600, &detail, None);
             write_line(&mut writer, &resp)?;
             continue;
         }
@@ -339,9 +399,10 @@ fn to_value<T: Serialize>(tool: &str, report: T) -> AgentResult<Value> {
 }
 
 fn build_tool_result(id: Value, payload: Value, is_error: bool) -> Value {
+    let safe_id = sanitize_id(id);
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     let envelope = jsonrpc_ok(
-        id.clone(),
+        safe_id.clone(),
         json!({
             "content": [{ "type": "text", "text": text }],
             "structuredContent": payload,
@@ -349,18 +410,22 @@ fn build_tool_result(id: Value, payload: Value, is_error: bool) -> Value {
         }),
     );
 
-    let serialized_len = serde_json::to_string(&envelope).map_or(usize::MAX, |s| s.len());
+    let serialized_len = serde_json::to_string(&envelope).map_or(usize::MAX, |s| s.len() + 1);
     if serialized_len <= MAX_MCP_RESPONSE_BYTES {
         return envelope;
     }
 
+    overflow_tool_result(safe_id, serialized_len)
+}
+
+fn overflow_tool_result(id: Value, observed_bytes: usize) -> Value {
     let overflow_err = AgentError::budget_exceeded(
         BudgetKind::TotalBytes,
         MAX_MCP_RESPONSE_BYTES as u64,
-        serialized_len as u64,
+        observed_bytes as u64,
         None,
         format!(
-            "MCP response payload ({serialized_len} bytes) exceeds 256 KiB cap ({MAX_MCP_RESPONSE_BYTES} bytes)"
+            "MCP response payload ({observed_bytes} bytes) exceeds 256 KiB cap ({MAX_MCP_RESPONSE_BYTES} bytes)"
         ),
     )
     .with_remediation(
@@ -369,13 +434,22 @@ fn build_tool_result(id: Value, payload: Value, is_error: bool) -> Value {
     let err_json = serde_json::to_value(&overflow_err).unwrap_or_default();
     let err_text = serde_json::to_string(&err_json).unwrap_or_else(|_| "{}".to_owned());
     jsonrpc_ok(
-        id,
+        sanitize_id(id),
         json!({
             "content": [{ "type": "text", "text": err_text }],
             "structuredContent": err_json,
             "isError": true,
         }),
     )
+}
+
+fn sanitize_id(id: Value) -> Value {
+    let len = serde_json::to_string(&id).map_or(usize::MAX, |s| s.len());
+    if len <= MAX_ECHOED_ID_BYTES {
+        id
+    } else {
+        Value::Null
+    }
 }
 
 fn tool_descriptors() -> Vec<ToolDescriptor> {
@@ -431,23 +505,35 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
 }
 
 fn jsonrpc_error(id: Value, code: i32, message: &str, data: Option<Value>) -> Value {
+    let truncated_msg: String = message.chars().take(4096).collect();
     let mut err = json!({
         "code": code,
-        "message": message,
+        "message": truncated_msg,
     });
     if let Some(d) = data {
         err["data"] = d;
     }
     json!({
         "jsonrpc": "2.0",
-        "id": id,
+        "id": sanitize_id(id),
         "error": err,
     })
 }
 
 fn write_line(writer: &mut impl Write, val: &Value) -> AgentResult<()> {
-    let line = serde_json::to_string(val)
+    let mut line = serde_json::to_string(val)
         .map_err(|e| AgentError::internal(format!("failed to serialize MCP response: {e}")))?;
+    if line.len().saturating_add(1) > MAX_MCP_RESPONSE_BYTES {
+        let safe_id = val
+            .get("id")
+            .cloned()
+            .map(sanitize_id)
+            .unwrap_or(Value::Null);
+        let fallback = overflow_tool_result(safe_id, line.len().saturating_add(1));
+        line = serde_json::to_string(&fallback).map_err(|e| {
+            AgentError::internal(format!("failed to serialize MCP overflow response: {e}"))
+        })?;
+    }
     writeln!(writer, "{line}")
         .and_then(|()| writer.flush())
         .map_err(|e| AgentError::io(format!("failed to write MCP response: {e}"), false))

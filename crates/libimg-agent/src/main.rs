@@ -4,12 +4,13 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, error::ErrorKind};
 use libimg_agent::{
-    AgentContext, AgentError, AgentResult, BudgetOverrides, DagDocument, convert_path, diff_paths,
-    dry_run_path, preview_path, probe_path, run_dag_path, run_mcp_stdio,
+    AgentContext, AgentError, AgentResult, BudgetOverrides, DagDocument, MAX_DAG_FILE_BYTES,
+    convert_path, diff_paths, dry_run_path, preview_path, probe_path, run_dag_path, run_mcp_stdio,
     schema::{build_ops_catalog, build_registry_json_schema},
 };
+use libimg_core::BudgetKind;
 use serde::Serialize;
 
 #[derive(Debug, Parser)]
@@ -81,6 +82,9 @@ enum Commands {
         /// Optional input image path (overrides `dag.source.path`)
         #[arg(long)]
         input: Option<PathBuf>,
+        /// Explicit zero-pixel dry-run flag (`plan` is always zero-pixel dry-run)
+        #[arg(long = "dry-run", default_value_t = false)]
+        dry_run: bool,
     },
     /// Execute a `libimg.dag@v1` pipeline under ResourceBudget (runs dry-run preflight first)
     Run {
@@ -133,7 +137,20 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            let _ = err.print();
+            return ExitCode::from(3);
+        }
+    };
     let format = resolve_output_format(&cli);
     match run_cli(cli, format) {
         Ok(code) => ExitCode::from(code),
@@ -258,7 +275,11 @@ fn run_cli(cli: Cli, out_fmt: CliFormat) -> AgentResult<u8> {
             })?;
             Ok(0)
         }
-        Commands::Plan { dag, input } => {
+        Commands::Plan {
+            dag,
+            input,
+            dry_run: _,
+        } => {
             let doc = load_dag(&dag)?;
             let report = dry_run_path(&doc, input.as_deref(), &ctx)?;
             let failed = !report.verdict.is_pass();
@@ -385,8 +406,18 @@ fn load_dag(path: &Path) -> AgentResult<DagDocument> {
     if path == Path::new("-") {
         let mut buf = String::new();
         io::stdin()
+            .take(MAX_DAG_FILE_BYTES.saturating_add(1))
             .read_to_string(&mut buf)
             .map_err(|e| AgentError::io(format!("failed to read DAG from stdin: {e}"), false))?;
+        if (buf.len() as u64) > MAX_DAG_FILE_BYTES {
+            return Err(AgentError::budget_exceeded(
+                BudgetKind::BytesRead,
+                MAX_DAG_FILE_BYTES,
+                buf.len() as u64,
+                None,
+                format!("stdin DAG exceeds max read cap {MAX_DAG_FILE_BYTES} B"),
+            ));
+        }
         DagDocument::from_str_auto(&buf)
     } else {
         DagDocument::from_path(path)

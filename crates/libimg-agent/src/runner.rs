@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::AgentContext;
-use crate::dag::{DagDocument, DagMaskSpec, ParsedDagOp};
+use crate::dag::{DagDocument, DagMaskSpec, ParsedDagOp, ValidatedDagNode};
 use crate::error::{AgentError, AgentResult};
 use crate::planner::{BudgetVerdict, dry_run_path};
 
@@ -121,160 +122,305 @@ pub fn run_dag_path(
             false,
         )
     })?;
-    let (mut current_img, io_snapshot) =
-        ctx.img().decode_source(&source).map_err(AgentError::from)?;
+    let (decoded_img, io_snapshot) = ctx.img().decode_source(&source).map_err(AgentError::from)?;
     check_wall_timeout(started, ctx.budget())?;
+    check_decoded_against_budget(&decoded_img, ctx.budget())?;
 
+    let decoded_input_spec = decoded_img.spec.clone();
     let validated = dag.validate(ctx)?;
     let mask_spec = dag.mask.as_ref().unwrap_or(&DagMaskSpec::Full);
-    let mut current_mask = mask_spec.evaluate(
-        current_img.spec.width,
-        current_img.spec.height,
+    // `dag.mask` is defined in `input_spec` pixel coordinates (matching `planner.rs`);
+    // nodes operating on transformed dimensions run under a `Full` mask.
+    let base_mask = mask_spec.evaluate(
+        decoded_input_spec.width,
+        decoded_input_spec.height,
         ctx.budget(),
     )?;
 
     let mut total_stats = ExecutionStats::default();
-    let mut idx = 0usize;
     let nodes = &validated.ordered_nodes;
-    while idx < nodes.len() {
-        check_wall_timeout(started, ctx.budget())?;
-        if matches!(nodes[idx].parsed, ParsedDagOp::Point(_)) {
-            let mut chain = OpChain::new();
-            while idx < nodes.len() {
-                if let ParsedDagOp::Point(ref op) = nodes[idx].parsed {
-                    chain.ops.push(op.clone());
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
-            let (next_img, stats) = ctx
-                .img()
-                .execute_masked_pipeline(&current_img, &current_mask, &chain)
-                .map_err(AgentError::from)?;
-            current_img = next_img;
-            accumulate_stats(&mut total_stats, &stats);
-            continue;
-        }
+    let current_img = if nodes.is_empty() {
+        decoded_img
+    } else {
+        let mut source_opt = Some(decoded_img);
+        let mut source_uses = nodes
+            .iter()
+            .flat_map(|n| n.inputs.iter())
+            .filter(|id| id.as_str() == "source")
+            .count();
+        let mut remaining_uses: BTreeMap<String, usize> =
+            nodes.iter().map(|n| (n.id.clone(), n.out_degree)).collect();
+        let mut node_outputs: BTreeMap<String, DecodedImage> = BTreeMap::new();
+        let mut last_id: Option<String> = None;
 
-        let node = &nodes[idx];
-        idx += 1;
-        match &node.parsed {
-            ParsedDagOp::Point(_) => {}
-            ParsedDagOp::Stencil(spec) => {
-                let mut rgba = current_img
-                    .to_rgba_f32()
-                    .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                let mut out_rgba = vec![[0.0f32; 4]; rgba.len()];
-                let src_view =
-                    ImageViewF32::new(current_img.spec.width, current_img.spec.height, &rgba)
-                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                let mut dst_view = ImageViewF32Mut::new(
-                    current_img.spec.width,
-                    current_img.spec.height,
-                    &mut out_rgba,
-                )
-                .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                match spec {
-                    libimg_ir::StencilSpec::GaussianBlur { sigma, mode } => {
-                        gaussian_blur(&src_view, &mut dst_view, &current_mask, *sigma, *mode)
+        let mut idx = 0usize;
+        while idx < nodes.len() {
+            check_wall_timeout(started, ctx.budget())?;
+            if matches!(nodes[idx].parsed, ParsedDagOp::Point(_)) {
+                let first_input_id = nodes[idx].inputs[0].clone();
+                let mut chain = OpChain::new();
+                let mut last_chain_node = &nodes[idx];
+                while idx < nodes.len() {
+                    let cur = &nodes[idx];
+                    let can_fuse = if chain.ops.is_empty() {
+                        true
+                    } else {
+                        last_chain_node.out_degree == 1
+                            && cur.inputs.len() == 1
+                            && cur.inputs[0] == last_chain_node.id
+                    };
+                    if !can_fuse {
+                        break;
                     }
-                    libimg_ir::StencilSpec::Unsharp {
-                        sigma,
-                        amount,
-                        threshold,
-                        mode,
-                    } => unsharp(
-                        &src_view,
-                        &mut dst_view,
-                        &current_mask,
-                        *sigma,
-                        *amount,
-                        *threshold,
-                        *mode,
-                    ),
-                    libimg_ir::StencilSpec::Separable {
-                        kernel_x,
-                        kernel_y,
-                        mode,
-                    } => convolve(
-                        &src_view,
-                        &mut dst_view,
-                        &current_mask,
-                        kernel_x,
-                        kernel_y,
-                        *mode,
-                    ),
+                    if let ParsedDagOp::Point(ref op) = cur.parsed {
+                        chain.ops.push(op.clone());
+                        last_chain_node = cur;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
                 }
-                .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                rgba.clear();
-                current_img = DecodedImage::from_rgba_f32(
-                    current_img.spec.clone(),
-                    current_img.capabilities,
-                    &out_rgba,
-                )
-                .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                total_stats.pixels_evaluated = total_stats.pixels_evaluated.saturating_add(
-                    u64::from(current_img.spec.width) * u64::from(current_img.spec.height),
-                );
+                let in_img = take_input_image(
+                    &first_input_id,
+                    &mut source_opt,
+                    &mut source_uses,
+                    &mut node_outputs,
+                    &mut remaining_uses,
+                )?;
+                let stage_mask = mask_for_dims(
+                    &base_mask,
+                    in_img.spec.width,
+                    in_img.spec.height,
+                    ctx.budget(),
+                )?;
+                let (next_img, stats) = ctx
+                    .img()
+                    .execute_masked_pipeline(&in_img, &stage_mask, &chain)
+                    .map_err(|e| AgentError::from(e).with_node_id(&last_chain_node.id))?;
+                accumulate_stats(&mut total_stats, &stats);
+                last_id = Some(last_chain_node.id.clone());
+                node_outputs.insert(last_chain_node.id.clone(), next_img);
+                continue;
             }
-            ParsedDagOp::Spatial(sp) => {
-                let (dst_w, dst_h) = sp
-                    .output_dims(current_img.spec.width, current_img.spec.height)
+
+            let node: &ValidatedDagNode = &nodes[idx];
+            idx += 1;
+            let next_img = match &node.parsed {
+                ParsedDagOp::Point(_) => unreachable!(),
+                ParsedDagOp::Stencil(spec) => {
+                    let in_img = take_input_image(
+                        &node.inputs[0],
+                        &mut source_opt,
+                        &mut source_uses,
+                        &mut node_outputs,
+                        &mut remaining_uses,
+                    )?;
+                    let w = in_img.spec.width;
+                    let h = in_img.spec.height;
+                    let px = u64::from(w) * u64::from(h);
+                    let f32_bytes = px.saturating_mul(16);
+                    let two_f32 = f32_bytes.saturating_mul(2);
+                    let in_bytes = in_img.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+                    ctx.budget()
+                        .check_alloc_bytes(in_bytes.saturating_add(two_f32))
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+
+                    let stage_mask = mask_for_dims(&base_mask, w, h, ctx.budget())?;
+                    let rgba = in_img
+                        .to_rgba_f32()
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    let mut out_rgba = vec![[0.0f32; 4]; rgba.len()];
+                    let src_view = ImageViewF32::new(w, h, &rgba)
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    let mut dst_view = ImageViewF32Mut::new(w, h, &mut out_rgba)
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    match spec {
+                        libimg_ir::StencilSpec::GaussianBlur { sigma, mode } => {
+                            gaussian_blur(&src_view, &mut dst_view, &stage_mask, *sigma, *mode)
+                        }
+                        libimg_ir::StencilSpec::Unsharp {
+                            sigma,
+                            amount,
+                            threshold,
+                            mode,
+                        } => unsharp(
+                            &src_view,
+                            &mut dst_view,
+                            &stage_mask,
+                            *sigma,
+                            *amount,
+                            *threshold,
+                            *mode,
+                        ),
+                        libimg_ir::StencilSpec::Separable {
+                            kernel_x,
+                            kernel_y,
+                            mode,
+                        } => convolve(
+                            &src_view,
+                            &mut dst_view,
+                            &stage_mask,
+                            kernel_x,
+                            kernel_y,
+                            *mode,
+                        ),
+                    }
                     .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                ctx.budget()
-                    .check_dimensions(dst_w, dst_h)
+                    drop(rgba);
+                    let out = DecodedImage::from_rgba_f32(
+                        in_img.spec.clone(),
+                        in_img.capabilities,
+                        &out_rgba,
+                    )
                     .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                let out_bytes = u64::from(dst_w)
-                    .checked_mul(u64::from(dst_h))
-                    .and_then(|p| p.checked_mul(16))
-                    .ok_or_else(|| {
-                        AgentError::from(ImgError::overflow("spatial_out_bytes", None, None))
+                    let counts = stage_mask.tile_counts();
+                    total_stats.tiles_full += counts.full;
+                    total_stats.tiles_partial_binary += counts.partial_binary;
+                    total_stats.tiles_partial_alpha += counts.partial_alpha;
+                    total_stats.tiles_empty_skipped += counts.empty;
+                    total_stats.pixels_evaluated = total_stats.pixels_evaluated.saturating_add(px);
+                    out
+                }
+                ParsedDagOp::Spatial(sp) => {
+                    let in_img = take_input_image(
+                        &node.inputs[0],
+                        &mut source_opt,
+                        &mut source_uses,
+                        &mut node_outputs,
+                        &mut remaining_uses,
+                    )?;
+                    let (dst_w, dst_h) = sp
+                        .output_dims(in_img.spec.width, in_img.spec.height)
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    ctx.budget()
+                        .check_dimensions(dst_w, dst_h)
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    let src_px = u64::from(in_img.spec.width) * u64::from(in_img.spec.height);
+                    let dst_px = u64::from(dst_w) * u64::from(dst_h);
+                    let src_f32 = src_px.checked_mul(16).ok_or_else(|| {
+                        AgentError::from(ImgError::overflow("spatial_src_bytes", None, None))
                             .with_node_id(&node.id)
                     })?;
-                ctx.budget()
-                    .check_alloc_bytes(out_bytes)
-                    .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    let dst_f32 = dst_px.checked_mul(16).ok_or_else(|| {
+                        AgentError::from(ImgError::overflow("spatial_dst_bytes", None, None))
+                            .with_node_id(&node.id)
+                    })?;
+                    let total_f32 = src_f32.checked_add(dst_f32).ok_or_else(|| {
+                        AgentError::from(ImgError::overflow("spatial_total_bytes", None, None))
+                            .with_node_id(&node.id)
+                    })?;
+                    let in_bytes = in_img.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+                    ctx.budget()
+                        .check_alloc_bytes(in_bytes.saturating_add(total_f32))
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
 
-                let rgba = current_img
-                    .to_rgba_f32()
-                    .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                let (rw, rh, out_rgba) = sp
-                    .apply_rgba_f32(current_img.spec.width, current_img.spec.height, &rgba)
-                    .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                let mut next_spec = current_img.spec.clone();
-                next_spec.width = rw;
-                next_spec.height = rh;
-                current_img =
-                    DecodedImage::from_rgba_f32(next_spec, current_img.capabilities, &out_rgba)
+                    let rgba = in_img
+                        .to_rgba_f32()
                         .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                if (rw, rh) != current_mask.dims() {
-                    current_mask = Mask::new_full((rw, rh), AlphaPrecision::U8, ctx.budget())
+                    let (rw, rh, out_rgba) = sp
+                        .apply_rgba_f32(in_img.spec.width, in_img.spec.height, &rgba)
                         .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    drop(rgba);
+                    let mut next_spec = in_img.spec.clone();
+                    next_spec.width = rw;
+                    next_spec.height = rh;
+                    let out =
+                        DecodedImage::from_rgba_f32(next_spec, in_img.capabilities, &out_rgba)
+                            .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    total_stats.pixels_evaluated = total_stats
+                        .pixels_evaluated
+                        .saturating_add(u64::from(rw) * u64::from(rh));
+                    out
                 }
-                total_stats.pixels_evaluated = total_stats
-                    .pixels_evaluated
-                    .saturating_add(u64::from(rw) * u64::from(rh));
-            }
-            ParsedDagOp::PorterDuff(pd, coverage) => {
-                let mut rgba = current_img
-                    .to_rgba_f32()
+                ParsedDagOp::PorterDuff(pd, coverage) => {
+                    let fg_img = take_input_image(
+                        &node.inputs[0],
+                        &mut source_opt,
+                        &mut source_uses,
+                        &mut node_outputs,
+                        &mut remaining_uses,
+                    )?;
+                    let bg_img = take_input_image(
+                        &node.inputs[1],
+                        &mut source_opt,
+                        &mut source_uses,
+                        &mut node_outputs,
+                        &mut remaining_uses,
+                    )?;
+                    if (fg_img.spec.width, fg_img.spec.height)
+                        != (bg_img.spec.width, bg_img.spec.height)
+                    {
+                        return Err(AgentError::schema_invalid(
+                            format!(
+                                "Porter-Duff node `{}` input dimensions mismatch: fg is {}x{}, bg is {}x{}",
+                                node.id,
+                                fg_img.spec.width,
+                                fg_img.spec.height,
+                                bg_img.spec.width,
+                                bg_img.spec.height
+                            ),
+                            Some(node.id.clone()),
+                            Some(
+                                "Ensure both Porter-Duff inputs have identical dimensions."
+                                    .to_owned(),
+                            ),
+                        ));
+                    }
+                    let w = fg_img.spec.width;
+                    let h = fg_img.spec.height;
+                    let px = u64::from(w) * u64::from(h);
+                    let three_f32 = px.saturating_mul(48);
+                    let fg_bytes = fg_img.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+                    let bg_bytes = bg_img.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+                    ctx.budget()
+                        .check_alloc_bytes(
+                            fg_bytes.saturating_add(bg_bytes).saturating_add(three_f32),
+                        )
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+
+                    let stage_mask = mask_for_dims(&base_mask, w, h, ctx.budget())?;
+                    let fg_rgba = fg_img
+                        .to_rgba_f32()
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    let bg_rgba = bg_img
+                        .to_rgba_f32()
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    let mut out_rgba = vec![[0.0f32; 4]; fg_rgba.len()];
+                    let w_usize = w as usize;
+                    for (idx_px, ((fg_px, bg_px), dst_px)) in
+                        fg_rgba.iter().zip(&bg_rgba).zip(&mut out_rgba).enumerate()
+                    {
+                        let x = (idx_px % w_usize) as u32;
+                        let y = (idx_px / w_usize) as u32;
+                        let m_alpha = stage_mask.pixel_alpha_f32(x, y);
+                        *dst_px = pd.compose_pixel_masked(*fg_px, *bg_px, m_alpha * *coverage);
+                    }
+                    drop(fg_rgba);
+                    drop(bg_rgba);
+                    let out = DecodedImage::from_rgba_f32(
+                        bg_img.spec.clone(),
+                        bg_img.capabilities,
+                        &out_rgba,
+                    )
                     .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                for px in &mut rgba {
-                    *px = pd.compose_pixel_masked(*px, *px, *coverage);
+                    let counts = stage_mask.tile_counts();
+                    total_stats.tiles_full += counts.full;
+                    total_stats.tiles_partial_binary += counts.partial_binary;
+                    total_stats.tiles_partial_alpha += counts.partial_alpha;
+                    total_stats.tiles_empty_skipped += counts.empty;
+                    total_stats.pixels_evaluated = total_stats.pixels_evaluated.saturating_add(px);
+                    out
                 }
-                current_img = DecodedImage::from_rgba_f32(
-                    current_img.spec.clone(),
-                    current_img.capabilities,
-                    &rgba,
-                )
-                .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
-                total_stats.pixels_evaluated = total_stats
-                    .pixels_evaluated
-                    .saturating_add(rgba.len() as u64);
-            }
+            };
+            last_id = Some(node.id.clone());
+            node_outputs.insert(node.id.clone(), next_img);
         }
-    }
+
+        let sink_key = last_id.ok_or_else(|| AgentError::internal("DAG produced no output"))?;
+        node_outputs
+            .remove(&sink_key)
+            .ok_or_else(|| AgentError::internal("DAG sink output missing"))?
+    };
 
     check_wall_timeout(started, ctx.budget())?;
 
@@ -307,7 +453,7 @@ pub fn run_dag_path(
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(RunReport {
         content_hash: plan.content_hash,
-        input_spec: plan.input_spec,
+        input_spec: decoded_input_spec,
         output_spec: encode_ready.spec,
         output_format: target_fmt.id().to_owned(),
         output_path: resolved_output_path.map(|p| p.display().to_string()),
@@ -409,13 +555,23 @@ pub fn preview_path(
         .encode_bytes(&ready, target_fmt)
         .map_err(AgentError::from)?;
 
-    // If inline_base64 is requested and encoded bytes exceed inline_cap, shrink once more
+    if let Some(out_p) = output {
+        std::fs::write(out_p, &encoded).map_err(|e| {
+            AgentError::io(
+                format!("failed to write preview `{}`: {e}", out_p.display()),
+                false,
+            )
+        })?;
+    }
+
+    // If inline_base64 is requested and base64-encoded bytes exceed inline_cap, shrink once more
     // before marking truncated=true so MCP/CLI stdout never emits unbounded base64.
     let mut truncated = false;
     let mut out_base64 = None;
     if inline_base64 {
-        if encoded.len() > inline_cap {
-            let shrunk_edge = (max_edge / 2).clamp(16, 64);
+        let raw_cap = (inline_cap / 4) * 3;
+        if encoded.len() > raw_cap {
+            let shrunk_edge = (max_edge / 2).clamp(1, 64);
             let (sw, sh) = scaled_dims(decoded.spec.width, decoded.spec.height, shrunk_edge);
             if (sw, sh) != (preview_img.spec.width, preview_img.spec.height) {
                 preview_img = resize_decoded(&decoded, sw, sh, ctx.budget())?;
@@ -426,20 +582,11 @@ pub fn preview_path(
                     .map_err(AgentError::from)?;
             }
         }
-        if encoded.len() <= inline_cap {
+        if encoded.len() <= raw_cap {
             out_base64 = Some(encode_base64(&encoded));
         } else {
             truncated = true;
         }
-    }
-
-    if let Some(out_p) = output {
-        std::fs::write(out_p, &encoded).map_err(|e| {
-            AgentError::io(
-                format!("failed to write preview `{}`: {e}", out_p.display()),
-                false,
-            )
-        })?;
     }
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -466,6 +613,56 @@ fn check_wall_timeout(started: Instant, budget: &ResourceBudget) -> AgentResult<
     Ok(())
 }
 
+fn check_decoded_against_budget(img: &DecodedImage, budget: &ResourceBudget) -> AgentResult<()> {
+    budget.check_spec(&img.spec).map_err(AgentError::from)?;
+    Ok(())
+}
+
+fn take_input_image(
+    id: &str,
+    source_opt: &mut Option<DecodedImage>,
+    source_uses: &mut usize,
+    node_outputs: &mut BTreeMap<String, DecodedImage>,
+    remaining_uses: &mut BTreeMap<String, usize>,
+) -> AgentResult<DecodedImage> {
+    if id == "source" {
+        *source_uses = source_uses.saturating_sub(1);
+        if *source_uses == 0 {
+            source_opt
+                .take()
+                .ok_or_else(|| AgentError::internal("DAG source image already consumed"))
+        } else {
+            source_opt
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| AgentError::internal("DAG source image missing"))
+        }
+    } else {
+        let rem = remaining_uses.get_mut(id).ok_or_else(|| {
+            AgentError::internal(format!("DAG input node `{id}` use counter missing"))
+        })?;
+        *rem = rem.saturating_sub(1);
+        if *rem == 0 {
+            node_outputs
+                .remove(id)
+                .ok_or_else(|| AgentError::internal(format!("DAG input `{id}` already consumed")))
+        } else {
+            node_outputs
+                .get(id)
+                .cloned()
+                .ok_or_else(|| AgentError::internal(format!("DAG input `{id}` missing")))
+        }
+    }
+}
+
+fn mask_for_dims(base_mask: &Mask, w: u32, h: u32, budget: &ResourceBudget) -> AgentResult<Mask> {
+    if base_mask.dims() == (w, h) {
+        Ok(base_mask.clone())
+    } else {
+        Mask::new_full((w, h), AlphaPrecision::U8, budget).map_err(AgentError::from)
+    }
+}
+
 fn accumulate_stats(dst: &mut ExecutionStats, src: &ExecutionStats) {
     dst.tiles_full += src.tiles_full;
     dst.tiles_partial_binary += src.tiles_partial_binary;
@@ -475,6 +672,7 @@ fn accumulate_stats(dst: &mut ExecutionStats, src: &ExecutionStats) {
     dst.partial_alpha_zero_rows += src.partial_alpha_zero_rows;
     dst.partial_alpha_full_rows += src.partial_alpha_full_rows;
     dst.partial_alpha_fringe_rows += src.partial_alpha_fringe_rows;
+    dst.tiles_empty_skipped += src.tiles_empty_skipped;
     dst.pixels_evaluated = dst.pixels_evaluated.saturating_add(src.pixels_evaluated);
 }
 
@@ -492,10 +690,13 @@ fn resolve_output_format(
             )
         });
     }
-    if let Some(ext) = path.and_then(|p| p.extension()).and_then(|s| s.to_str())
-        && let Some(fmt) = CodecFormat::from_id(ext)
-    {
-        return Ok(fmt);
+    if let Some(ext) = path.and_then(|p| p.extension()).and_then(|s| s.to_str()) {
+        return CodecFormat::from_id(ext).ok_or_else(|| {
+            AgentError::unsupported(
+                format!("unknown or unsupported output extension `.{ext}`"),
+                Some("Use a supported extension (png, qoi, pnm, tiff, webp, exr, gif) or pass `--out-format`.".to_owned()),
+            )
+        });
     }
     Ok(default_fmt)
 }
@@ -519,9 +720,8 @@ fn adapt_for_encode(
                 )
                 || img.spec.format.is_planar
         }
-        CodecFormat::Webp | CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Tiff => {
-            img.spec.format.sample_type == SampleType::F32
-                || img.spec.format.sample_type == SampleType::F16
+        CodecFormat::Webp => {
+            img.spec.format.sample_type != SampleType::U8
                 || img.spec.format.is_planar
                 || !matches!(
                     img.spec.format.layout,
@@ -530,6 +730,36 @@ fn adapt_for_encode(
                         | ChannelLayout::Rgb
                         | ChannelLayout::Rgba
                 )
+        }
+        CodecFormat::Png | CodecFormat::Pnm => {
+            !matches!(
+                img.spec.format.sample_type,
+                SampleType::U8 | SampleType::U16
+            ) || img.spec.format.is_planar
+                || !matches!(
+                    img.spec.format.layout,
+                    ChannelLayout::Gray
+                        | ChannelLayout::GrayAlpha
+                        | ChannelLayout::Rgb
+                        | ChannelLayout::Rgba
+                )
+        }
+        CodecFormat::Tiff => {
+            img.spec.format.is_planar
+                || match img.spec.format.sample_type {
+                    SampleType::U8 | SampleType::U16 => !matches!(
+                        img.spec.format.layout,
+                        ChannelLayout::Gray
+                            | ChannelLayout::GrayAlpha
+                            | ChannelLayout::Rgb
+                            | ChannelLayout::Rgba
+                    ),
+                    SampleType::F32 => !matches!(
+                        img.spec.format.layout,
+                        ChannelLayout::Gray | ChannelLayout::Rgb | ChannelLayout::Rgba
+                    ),
+                    SampleType::F16 => true,
+                }
         }
         CodecFormat::Exr => {
             !matches!(
@@ -547,7 +777,13 @@ fn adapt_for_encode(
         return Ok(img.clone());
     }
 
-    let rgba = img.to_rgba_f32().map_err(AgentError::from)?;
+    let px = u64::from(img.spec.width)
+        .checked_mul(u64::from(img.spec.height))
+        .ok_or_else(|| AgentError::from(ImgError::overflow("adapt_pixels", None, None)))?;
+    let f32_bytes = px
+        .checked_mul(16)
+        .ok_or_else(|| AgentError::from(ImgError::overflow("adapt_f32_bytes", None, None)))?;
+
     let target_fmt = match target {
         CodecFormat::Exr => PixelFormat::RGBA_F32,
         _ => PixelFormat::RGBA8,
@@ -564,9 +800,17 @@ fn adapt_for_encode(
     };
     target_spec.frame_count = 1;
     let out_bytes = target_spec.buffer_bytes_u64().map_err(AgentError::from)?;
+    let img_bytes = img.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+
     budget
-        .check_alloc_bytes(out_bytes)
+        .check_alloc_bytes(
+            img_bytes
+                .saturating_add(f32_bytes)
+                .saturating_add(out_bytes),
+        )
         .map_err(AgentError::from)?;
+
+    let rgba = img.to_rgba_f32().map_err(AgentError::from)?;
     DecodedImage::from_rgba_f32(target_spec, DecodeCapabilities::default(), &rgba)
         .map_err(AgentError::from)
 }
@@ -587,6 +831,28 @@ fn resize_decoded(
     dst_h: u32,
     budget: &ResourceBudget,
 ) -> AgentResult<DecodedImage> {
+    let src_px = u64::from(decoded.spec.width)
+        .checked_mul(u64::from(decoded.spec.height))
+        .ok_or_else(|| AgentError::from(ImgError::overflow("resize_src_px", None, None)))?;
+    let dst_px = u64::from(dst_w)
+        .checked_mul(u64::from(dst_h))
+        .ok_or_else(|| AgentError::from(ImgError::overflow("resize_dst_px", None, None)))?;
+    let src_f32 = src_px
+        .checked_mul(16)
+        .ok_or_else(|| AgentError::from(ImgError::overflow("resize_src_f32", None, None)))?;
+    let dst_f32 = dst_px
+        .checked_mul(16)
+        .ok_or_else(|| AgentError::from(ImgError::overflow("resize_dst_f32", None, None)))?;
+    let dec_bytes = decoded.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+    let mut spec = ImageSpec::new(dst_w, dst_h, PixelFormat::RGBA8).map_err(AgentError::from)?;
+    spec.color = decoded.spec.color.clone();
+    let out_bytes = spec.buffer_bytes_u64().map_err(AgentError::from)?;
+
+    let alloc_total = src_f32.saturating_add(dst_f32).saturating_add(out_bytes);
+    budget
+        .check_alloc_bytes(dec_bytes.saturating_add(alloc_total))
+        .map_err(AgentError::from)?;
+
     let rgba = decoded.to_rgba_f32().map_err(AgentError::from)?;
     let sp = SpatialOp::BilinearResize {
         dst_width: dst_w,
@@ -596,10 +862,11 @@ fn resize_decoded(
     let (rw, rh, resized) = sp
         .apply_rgba_f32(decoded.spec.width, decoded.spec.height, &rgba)
         .map_err(AgentError::from)?;
-    let mut spec = ImageSpec::new(rw, rh, PixelFormat::RGBA8).map_err(AgentError::from)?;
-    spec.color = decoded.spec.color.clone();
-    let bytes = spec.buffer_bytes_u64().map_err(AgentError::from)?;
-    budget.check_alloc_bytes(bytes).map_err(AgentError::from)?;
+    drop(rgba);
+    if (rw, rh) != (dst_w, dst_h) {
+        spec.width = rw;
+        spec.height = rh;
+    }
     DecodedImage::from_rgba_f32(spec, DecodeCapabilities::default(), &resized)
         .map_err(AgentError::from)
 }

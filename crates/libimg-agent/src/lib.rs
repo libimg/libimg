@@ -17,11 +17,11 @@ pub use config::{
 };
 pub use dag::{
     DAG_SCHEMA_VERSION, DagDocument, DagMaskSpec, DagNodeSpec, DagSinkSpec, DagSourceSpec,
-    MaskRectSpec, ParsedDagOp, ValidatedDag, ValidatedDagNode,
+    MAX_DAG_FILE_BYTES, MaskRectSpec, ParsedDagOp, ValidatedDag, ValidatedDagNode,
 };
-pub use diff::{DiffReport, diff_images, diff_paths};
+pub use diff::{DiffReport, diff_images, diff_images_with_budget, diff_paths};
 pub use error::{AgentError, AgentResult, remediation_for_budget_kind};
-pub use mcp::{MAX_MCP_RESPONSE_BYTES, run_mcp_stdio};
+pub use mcp::{MAX_MCP_REQUEST_BYTES, MAX_MCP_RESPONSE_BYTES, run_mcp_stdio};
 pub use planner::{
     BudgetVerdict, DryRunPlan, FusedStageSummary, FusionPlan, HaloPlan, dry_run, dry_run_bytes,
     dry_run_path,

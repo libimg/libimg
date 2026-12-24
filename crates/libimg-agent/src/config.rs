@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use libimg::ImgContext;
@@ -11,6 +12,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, AgentResult};
+
+/// Maximum config/profile file size loaded via `--config` (`4 MiB`).
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// CLI/MCP/config budget overrides applied on top of [`ResourceBudget::default()`] (or a loaded bundle).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -66,7 +70,7 @@ pub struct DataFormatConfig {
     pub magic_hex: String,
     #[serde(default)]
     pub magic_mask_hex: Option<String>,
-    #[serde(default = "default_seek_tier")]
+    #[serde(default = "default_seek_tier", with = "crate::schema::serde_seek_tier")]
     #[schemars(with = "crate::schema::SeekTierSchema")]
     pub seek_tier: SeekTier,
     #[serde(default)]
@@ -223,9 +227,13 @@ impl AgentContext {
         for path in config_paths {
             ctx.load_config_path(path)?;
         }
-        // Re-apply CLI overrides so explicit CLI flags always win over bundle defaults.
+        // Re-apply explicit CLI/env overrides so they always win over bundle defaults,
+        // including restoring `max_total_bytes` if a bundle elevated it above default.
         if *overrides != BudgetOverrides::default() {
             let mut merged = ctx.budget().clone();
+            if overrides.max_mem.is_some() {
+                merged.max_total_bytes = ResourceBudget::default().max_total_bytes;
+            }
             overrides.apply_to(&mut merged)?;
             ctx.rebuild_with_budget(merged)?;
         }
@@ -297,12 +305,7 @@ impl AgentContext {
         if path.is_dir() {
             return self.load_config_dir(path);
         }
-        let raw = std::fs::read_to_string(path).map_err(|e| {
-            AgentError::io(
-                format!("failed to read config `{}`: {e}", path.display()),
-                false,
-            )
-        })?;
+        let raw = read_to_string_capped(path, MAX_CONFIG_FILE_BYTES)?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -316,13 +319,14 @@ impl AgentContext {
     }
 
     fn load_config_dir(&mut self, dir: &Path) -> AgentResult<LoadedConfigSummary> {
+        let mut staged = self.clone();
         let mut total_cameras = 0usize;
         let mut total_formats = 0usize;
         let mut budget_updated = false;
 
         let cameras_dir = dir.join("cameras");
         if cameras_dir.is_dir() {
-            let loaded = self
+            let loaded = staged
                 .cameras
                 .load_dir(&cameras_dir)
                 .map_err(AgentError::from)?;
@@ -332,10 +336,26 @@ impl AgentContext {
         let formats_dir = dir.join("formats");
         if formats_dir.is_dir() {
             for file in sorted_config_files(&formats_dir)? {
-                let raw = std::fs::read_to_string(&file)?;
-                let cfg = DataFormatConfig::from_toml_str(&raw)?;
+                let raw = read_to_string_capped(&file, MAX_CONFIG_FILE_BYTES)?;
+                let ext = file
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase);
+                let cfg = match ext.as_deref() {
+                    Some("json") => {
+                        serde_json::from_str::<DataFormatConfig>(&raw).map_err(|e| {
+                            AgentError::schema_invalid(
+                                format!("invalid format JSON `{}`: {e}", file.display()),
+                                None,
+                                None,
+                            )
+                        })?
+                    }
+                    _ => DataFormatConfig::from_toml_str(&raw)?,
+                };
                 let info = cfg.to_codec_info()?;
-                self.img
+                staged
+                    .img
                     .codecs_mut()
                     .register_or_replace(info)
                     .map_err(AgentError::from)?;
@@ -344,15 +364,15 @@ impl AgentContext {
         }
 
         for file in sorted_config_files(dir)? {
-            let raw = std::fs::read_to_string(&file)?;
+            let raw = read_to_string_capped(&file, MAX_CONFIG_FILE_BYTES)?;
             let ext = file
                 .extension()
                 .and_then(|s| s.to_str())
                 .map(str::to_ascii_lowercase);
             let s = if ext.as_deref() == Some("json") {
-                self.load_json_config_str(&file.display().to_string(), &raw)?
+                staged.load_json_config_str(&file.display().to_string(), &raw)?
             } else {
-                self.load_toml_config_str(&file.display().to_string(), &raw)?
+                staged.load_toml_config_str(&file.display().to_string(), &raw)?
             };
             total_cameras += s.cameras_loaded;
             total_formats += s.formats_loaded;
@@ -365,7 +385,8 @@ impl AgentContext {
             formats_loaded: total_formats,
             budget_updated,
         };
-        self.loaded_configs.push(summary.clone());
+        staged.loaded_configs.push(summary.clone());
+        *self = staged;
         Ok(summary)
     }
 
@@ -441,30 +462,29 @@ impl AgentContext {
         label: &str,
         bundle: HotConfigBundle,
     ) -> AgentResult<LoadedConfigSummary> {
-        let mut staged_cameras = self.cameras.clone();
+        let mut staged = self.clone();
         for cam in &bundle.cameras {
-            staged_cameras
+            staged
+                .cameras
                 .register(cam.clone())
                 .map_err(AgentError::from)?;
         }
-        let mut staged_codecs = Vec::with_capacity(bundle.formats.len());
         for fmt in &bundle.formats {
-            staged_codecs.push(fmt.to_codec_info()?);
-        }
-        let mut budget_updated = false;
-        if let Some(ref ov) = bundle.budget {
-            let mut merged = self.budget().clone();
-            ov.apply_to(&mut merged)?;
-            self.rebuild_with_budget(merged)?;
-            budget_updated = true;
-        }
-        self.cameras = staged_cameras;
-        for info in staged_codecs {
-            self.img
+            let info = fmt.to_codec_info()?;
+            staged
+                .img
                 .codecs_mut()
                 .register_or_replace(info)
                 .map_err(AgentError::from)?;
         }
+        let mut budget_updated = false;
+        if let Some(ref ov) = bundle.budget {
+            let mut merged = staged.budget().clone();
+            ov.apply_to(&mut merged)?;
+            staged.rebuild_with_budget(merged)?;
+            budget_updated = true;
+        }
+        *self = staged;
         Ok(LoadedConfigSummary {
             path: label.to_owned(),
             cameras_loaded: bundle.cameras.len(),
@@ -513,4 +533,49 @@ fn sorted_config_files(dir: &Path) -> AgentResult<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+fn read_to_string_capped(path: &Path, max_bytes: u64) -> AgentResult<String> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        AgentError::io(
+            format!("failed to open config `{}`: {e}", path.display()),
+            false,
+        )
+    })?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes
+    {
+        return Err(AgentError::budget_exceeded(
+            libimg_core::BudgetKind::BytesRead,
+            max_bytes,
+            meta.len(),
+            None,
+            format!(
+                "config `{}` size {} B exceeds cap {max_bytes} B",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut buf = String::new();
+    limited.read_to_string(&mut buf).map_err(|e| {
+        AgentError::io(
+            format!("failed to read config `{}`: {e}", path.display()),
+            false,
+        )
+    })?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(AgentError::budget_exceeded(
+            libimg_core::BudgetKind::BytesRead,
+            max_bytes,
+            buf.len() as u64,
+            None,
+            format!(
+                "config `{}` exceeds max read cap {max_bytes} B",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
 }

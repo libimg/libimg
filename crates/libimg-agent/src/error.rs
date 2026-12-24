@@ -64,7 +64,7 @@ impl AgentError {
             observed: None,
             retryable: false,
             remediation: Some(
-                "Run `libimg ops --json-schema` to inspect valid operator IDs and parameter schemas."
+                "Run `libimg ops` to inspect valid operator IDs and `libimg ops --json-schema` for schemas."
                     .into(),
             ),
         }
@@ -279,7 +279,7 @@ pub fn remediation_for_budget_kind(kind: BudgetKind, limit: u64, observed: u64) 
             "Observed height {observed} exceeds limit {limit}; raise `--max-height` or crop/downscale to a smaller ROI."
         ),
         BudgetKind::Pixels => format!(
-            "Observed pixel count {observed} exceeds limit {limit}; add a crop/mask ROI or raise `--max-width`/`--max-height`."
+            "Observed pixel count {observed} exceeds limit {limit}; add a crop/mask ROI or resize to fewer pixels."
         ),
         BudgetKind::LiveBytes | BudgetKind::TotalBytes => format!(
             "Estimated memory {observed} B exceeds limit {limit} B; raise `--max-mem`, restrict active mask/ROI, or convert to a tiled COG/TIFF/EXR."

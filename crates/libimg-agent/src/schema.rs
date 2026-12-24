@@ -75,14 +75,27 @@ pub fn build_ops_catalog(ctx: &AgentContext, category_filter: Option<&str>) -> O
 }
 
 /// Derive a single Draft 2020-12 JSON Schema bundle from [`OpRegistry::to_json_schema`],
-/// [`CodecRegistry`], [`DagDocument`], and [`AgentError`].
+/// [`CodecRegistry`], [`DagDocument`], and [`AgentError`], hoisting all `$defs` to the root
+/// and stripping nested `$schema` declarations so every `#/$defs/...` reference resolves cleanly.
 pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
-    let ops_schema = ctx.ops().to_json_schema();
-    let codecs_schema = codec_registry_to_json_schema(ctx);
-    let dag_schema = serde_json::to_value(schema_for!(DagDocument)).unwrap_or_else(|_| json!({}));
-    let error_schema = serde_json::to_value(schema_for!(AgentError)).unwrap_or_else(|_| json!({}));
+    let mut root_defs = serde_json::Map::new();
+    let mut ops_schema = ctx.ops().to_json_schema();
+    let mut codecs_schema = codec_registry_to_json_schema(ctx);
+    let mut dag_schema =
+        serde_json::to_value(schema_for!(DagDocument)).unwrap_or_else(|_| json!({}));
+    let mut error_schema =
+        serde_json::to_value(schema_for!(AgentError)).unwrap_or_else(|_| json!({}));
 
-    json!({
+    for sub in [
+        &mut ops_schema,
+        &mut codecs_schema,
+        &mut dag_schema,
+        &mut error_schema,
+    ] {
+        hoist_defs_and_strip_schema(sub, &mut root_defs);
+    }
+
+    let mut bundle = json!({
         "$schema": DRAFT_2020_12_SCHEMA_URI,
         "title": "libimg Agent Registry & DAG Schema Bundle",
         "type": "object",
@@ -94,7 +107,28 @@ pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
         },
         "required": ["ops", "codecs", "dag", "error"],
         "additionalProperties": false
-    })
+    });
+    if !root_defs.is_empty()
+        && let Some(obj) = bundle.as_object_mut()
+    {
+        obj.insert("$defs".to_owned(), Value::Object(root_defs));
+    }
+    bundle
+}
+
+fn hoist_defs_and_strip_schema(val: &mut Value, root_defs: &mut serde_json::Map<String, Value>) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("$schema");
+        if let Some(defs_val) = obj.remove("$defs")
+            && let Some(defs_obj) = defs_val.as_object()
+        {
+            for (k, v) in defs_obj {
+                let mut cloned = v.clone();
+                hoist_defs_and_strip_schema(&mut cloned, root_defs);
+                root_defs.insert(k.clone(), cloned);
+            }
+        }
+    }
 }
 
 /// Derive a Draft 2020-12 JSON Schema describing every registered codec in [`CodecRegistry`].
@@ -185,7 +219,7 @@ const fn origin_str(origin: CodecOrigin) -> &'static str {
     }
 }
 
-const fn seek_tier_str(tier: SeekTier) -> &'static str {
+pub const fn seek_tier_str(tier: SeekTier) -> &'static str {
     match tier {
         SeekTier::TierATile2D => "tier_a_tile_2d",
         SeekTier::TierAMinusGroup2D => "tier_a_minus_group_2d",
@@ -196,15 +230,54 @@ const fn seek_tier_str(tier: SeekTier) -> &'static str {
     }
 }
 
-/// JSON Schema proxy for [`libimg_core::SeekTier`].
+/// Serde serializer/deserializer for [`SeekTier`] matching [`seek_tier_str`] and [`SeekTierSchema`],
+/// while accepting `libimg_core`'s `tier_*2_d` spellings on input for backwards compatibility.
+pub mod serde_seek_tier {
+    use libimg_core::SeekTier;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::seek_tier_str;
+
+    pub fn serialize<S>(tier: &SeekTier, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(seek_tier_str(*tier))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<SeekTier, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "tier_a_tile_2d" | "tier_a_tile2_d" => Ok(SeekTier::TierATile2D),
+            "tier_a_minus_group_2d" | "tier_a_minus_group2_d" => Ok(SeekTier::TierAMinusGroup2D),
+            "tier_b_strip_1d" | "tier_b_strip1_d" => Ok(SeekTier::TierBStrip1D),
+            "tier_b_minus_restart_scan" => Ok(SeekTier::TierBMinusRestartScan),
+            "tier_c_sequential" => Ok(SeekTier::TierCSequential),
+            "tier_c_minus_multi_pass" => Ok(SeekTier::TierCMinusMultiPass),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown seek_tier `{other}`; expected one of: tier_a_tile_2d, tier_a_minus_group_2d, tier_b_strip_1d, tier_b_minus_restart_scan, tier_c_sequential, tier_c_minus_multi_pass"
+            ))),
+        }
+    }
+}
+
+/// JSON Schema proxy for [`libimg_core::SeekTier`] matching [`seek_tier_str`].
 #[derive(JsonSchema)]
-#[schemars(rename_all = "snake_case")]
 pub enum SeekTierSchema {
-    TierATile2d,
-    TierAMinusGroup2d,
-    TierBStrip1d,
+    #[schemars(rename = "tier_a_tile_2d")]
+    TierATile2D,
+    #[schemars(rename = "tier_a_minus_group_2d")]
+    TierAMinusGroup2D,
+    #[schemars(rename = "tier_b_strip_1d")]
+    TierBStrip1D,
+    #[schemars(rename = "tier_b_minus_restart_scan")]
     TierBMinusRestartScan,
+    #[schemars(rename = "tier_c_sequential")]
     TierCSequential,
+    #[schemars(rename = "tier_c_minus_multi_pass")]
     TierCMinusMultiPass,
 }
 

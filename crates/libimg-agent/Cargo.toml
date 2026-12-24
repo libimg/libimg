@@ -22,7 +22,6 @@ libimg-io.workspace = true
 libimg-ir.workspace = true
 libimg-ops.workspace = true
 libimg-raw.workspace = true
-libimg-store.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

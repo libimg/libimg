@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
 
-use libimg_core::{ImgError, ResourceBudget, SampleType};
+use libimg_core::{BudgetKind, ImgError, ResourceBudget, SampleType};
 use libimg_ir::{
     AlphaPrecision, DagGraph, DagNode, Mask, Op, OpChain, RectU32, StencilMode, StencilSpec,
     difference, dilate, erode, feather_gaussian, from_rect, from_rects, intersect, invert, union,
@@ -17,6 +18,8 @@ use crate::error::{AgentError, AgentResult};
 
 /// Canonical DAG document version.
 pub const DAG_SCHEMA_VERSION: &str = "libimg.dag@v1";
+/// Maximum DAG document byte size accepted from disk or stdin (`16 MiB`).
+pub const MAX_DAG_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Source specification embedded in a [`DagDocument`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -107,9 +110,28 @@ pub enum DagMaskSpec {
 impl DagMaskSpec {
     /// Validate mask specification parameters before allocation.
     pub fn validate(&self) -> AgentResult<()> {
+        self.validate_with_depth(0, 64)
+    }
+
+    /// Validate mask specification parameters enforcing `max_recursion_depth`.
+    pub fn validate_with_depth(&self, depth: u32, max_depth: u32) -> AgentResult<()> {
+        if depth > max_depth {
+            return Err(AgentError::budget_exceeded(
+                BudgetKind::RecursionDepth,
+                u64::from(max_depth),
+                u64::from(depth),
+                None,
+                format!("mask AST depth {depth} exceeds max_recursion_depth {max_depth}"),
+            ));
+        }
         match self {
             Self::Full | Self::Empty => Ok(()),
-            Self::Rect { width, height, .. } => {
+            Self::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 if *width == 0 || *height == 0 {
                     return Err(AgentError::schema_invalid(
                         "mask rect width and height must be > 0",
@@ -119,6 +141,7 @@ impl DagMaskSpec {
                         ),
                     ));
                 }
+                RectU32::new(*x, *y, *width, *height).map_err(AgentError::from)?;
                 Ok(())
             }
             Self::Rects { rects } => {
@@ -137,16 +160,17 @@ impl DagMaskSpec {
                             None,
                         ));
                     }
+                    r.to_rect_u32()?;
                 }
                 Ok(())
             }
             Self::Union { lhs, rhs }
             | Self::Intersect { lhs, rhs }
             | Self::Difference { lhs, rhs } => {
-                lhs.validate()?;
-                rhs.validate()
+                lhs.validate_with_depth(depth + 1, max_depth)?;
+                rhs.validate_with_depth(depth + 1, max_depth)
             }
-            Self::Invert { inner } => inner.validate(),
+            Self::Invert { inner } => inner.validate_with_depth(depth + 1, max_depth),
             Self::Dilate { inner, radius } | Self::Erode { inner, radius } => {
                 if *radius > 512 {
                     return Err(AgentError::schema_invalid(
@@ -155,7 +179,7 @@ impl DagMaskSpec {
                         None,
                     ));
                 }
-                inner.validate()
+                inner.validate_with_depth(depth + 1, max_depth)
             }
             Self::FeatherGaussian { inner, sigma } => {
                 if !sigma.is_finite() || *sigma < 0.0 || *sigma > 256.0 {
@@ -165,17 +189,42 @@ impl DagMaskSpec {
                         None,
                     ));
                 }
-                inner.validate()
+                inner.validate_with_depth(depth + 1, max_depth)
             }
         }
     }
 
     /// Evaluate this mask AST into a concrete `64x64`-tiled [`Mask`] of `(width, height)`.
     pub fn evaluate(&self, width: u32, height: u32, budget: &ResourceBudget) -> AgentResult<Mask> {
-        self.validate()?;
+        self.validate_with_depth(0, budget.max_recursion_depth)?;
         budget
             .check_dimensions(width, height)
             .map_err(AgentError::from)?;
+        self.evaluate_inner(width, height, budget, false)
+    }
+
+    /// Evaluate spatial support of this mask for zero-pixel `dry_run()` planning without
+    /// allocating dense `f32` Gaussian feathering slabs.
+    pub fn evaluate_for_plan(
+        &self,
+        width: u32,
+        height: u32,
+        budget: &ResourceBudget,
+    ) -> AgentResult<Mask> {
+        self.validate_with_depth(0, budget.max_recursion_depth)?;
+        budget
+            .check_dimensions(width, height)
+            .map_err(AgentError::from)?;
+        self.evaluate_inner(width, height, budget, true)
+    }
+
+    fn evaluate_inner(
+        &self,
+        width: u32,
+        height: u32,
+        budget: &ResourceBudget,
+        plan_support_only: bool,
+    ) -> AgentResult<Mask> {
         match self {
             Self::Full => Mask::new_full((width, height), AlphaPrecision::U8, budget)
                 .map_err(AgentError::from),
@@ -200,35 +249,40 @@ impl DagMaskSpec {
                     .map_err(AgentError::from)
             }
             Self::Union { lhs, rhs } => {
-                let a = lhs.evaluate(width, height, budget)?;
-                let b = rhs.evaluate(width, height, budget)?;
+                let a = lhs.evaluate_inner(width, height, budget, plan_support_only)?;
+                let b = rhs.evaluate_inner(width, height, budget, plan_support_only)?;
                 union(&a, &b, budget).map_err(AgentError::from)
             }
             Self::Intersect { lhs, rhs } => {
-                let a = lhs.evaluate(width, height, budget)?;
-                let b = rhs.evaluate(width, height, budget)?;
+                let a = lhs.evaluate_inner(width, height, budget, plan_support_only)?;
+                let b = rhs.evaluate_inner(width, height, budget, plan_support_only)?;
                 intersect(&a, &b, budget).map_err(AgentError::from)
             }
             Self::Difference { lhs, rhs } => {
-                let a = lhs.evaluate(width, height, budget)?;
-                let b = rhs.evaluate(width, height, budget)?;
+                let a = lhs.evaluate_inner(width, height, budget, plan_support_only)?;
+                let b = rhs.evaluate_inner(width, height, budget, plan_support_only)?;
                 difference(&a, &b, budget).map_err(AgentError::from)
             }
             Self::Invert { inner } => {
-                let m = inner.evaluate(width, height, budget)?;
+                let m = inner.evaluate_inner(width, height, budget, plan_support_only)?;
                 invert(&m, budget).map_err(AgentError::from)
             }
             Self::Dilate { inner, radius } => {
-                let m = inner.evaluate(width, height, budget)?;
+                let m = inner.evaluate_inner(width, height, budget, plan_support_only)?;
                 dilate(&m, *radius, *radius, budget).map_err(AgentError::from)
             }
             Self::Erode { inner, radius } => {
-                let m = inner.evaluate(width, height, budget)?;
+                let m = inner.evaluate_inner(width, height, budget, plan_support_only)?;
                 erode(&m, *radius, *radius, budget).map_err(AgentError::from)
             }
             Self::FeatherGaussian { inner, sigma } => {
-                let m = inner.evaluate(width, height, budget)?;
-                feather_gaussian(&m, *sigma, budget).map_err(AgentError::from)
+                let m = inner.evaluate_inner(width, height, budget, plan_support_only)?;
+                if plan_support_only {
+                    let k_rad = ((*sigma * 1.5).ceil() as u32).min(512);
+                    dilate(&m, k_rad, k_rad, budget).map_err(AgentError::from)
+                } else {
+                    feather_gaussian(&m, *sigma, budget).map_err(AgentError::from)
+                }
             }
         }
     }
@@ -303,14 +357,50 @@ impl DagDocument {
         }
     }
 
-    /// Read and parse a JSON or TOML `libimg.dag@v1` file from disk.
+    /// Read and parse a JSON or TOML `libimg.dag@v1` file from disk (capped at `MAX_DAG_FILE_BYTES`).
     pub fn from_path(path: &Path) -> AgentResult<Self> {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+        let file = std::fs::File::open(path).map_err(|e| {
             AgentError::io(
-                format!("failed to read DAG file `{}`: {e}", path.display()),
+                format!("failed to open DAG file `{}`: {e}", path.display()),
                 false,
             )
         })?;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_DAG_FILE_BYTES
+        {
+            return Err(AgentError::budget_exceeded(
+                BudgetKind::BytesRead,
+                MAX_DAG_FILE_BYTES,
+                meta.len(),
+                None,
+                format!(
+                    "DAG file `{}` size {} B exceeds cap {MAX_DAG_FILE_BYTES} B",
+                    path.display(),
+                    meta.len()
+                ),
+            ));
+        }
+        let mut raw = String::new();
+        file.take(MAX_DAG_FILE_BYTES.saturating_add(1))
+            .read_to_string(&mut raw)
+            .map_err(|e| {
+                AgentError::io(
+                    format!("failed to read DAG file `{}`: {e}", path.display()),
+                    false,
+                )
+            })?;
+        if (raw.len() as u64) > MAX_DAG_FILE_BYTES {
+            return Err(AgentError::budget_exceeded(
+                BudgetKind::BytesRead,
+                MAX_DAG_FILE_BYTES,
+                raw.len() as u64,
+                None,
+                format!(
+                    "DAG file `{}` exceeds max read cap {MAX_DAG_FILE_BYTES} B",
+                    path.display()
+                ),
+            ));
+        }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -371,7 +461,29 @@ impl DagDocument {
         }
 
         if let Some(ref mask) = self.mask {
-            mask.validate()?;
+            mask.validate_with_depth(0, ctx.budget().max_recursion_depth)?;
+        }
+
+        if let Some(ref src) = self.source {
+            if let Some(ref fmt) = src.format
+                && ctx.codecs().get(fmt).is_none()
+            {
+                return Err(AgentError::unsupported(
+                    format!("DAG source.format `{fmt}` is not registered in CodecRegistry"),
+                    Some(
+                        "Run `libimg ops` to inspect registered codec IDs or supply `--config`."
+                            .to_owned(),
+                    ),
+                ));
+            }
+            if let Some(ref cam) = src.camera_profile
+                && ctx.cameras().get(cam).is_none()
+            {
+                return Err(AgentError::unsupported(
+                    format!("DAG source.camera_profile `{cam}` is not registered in CameraRegistry"),
+                    Some("Run `libimg ops` to inspect registered camera profiles or supply `--config`.".to_owned()),
+                ));
+            }
         }
 
         // Index nodes and enforce unique, non-empty, non-reserved node IDs.
@@ -403,13 +515,26 @@ impl DagDocument {
 
         // Resolve dependency edges (`inputs`) and detect cycles before op validation or topological order.
         let all_inputs_empty = self.nodes.iter().all(|n| n.inputs.is_empty());
-        let resolved_inputs: Vec<Vec<usize>> = if all_inputs_empty {
-            (0..self.nodes.len())
-                .map(|i| if i == 0 { Vec::new() } else { vec![i - 1] })
-                .collect()
+        let mut resolved_inputs: Vec<Vec<usize>> = Vec::with_capacity(self.nodes.len());
+        let mut effective_input_ids: Vec<Vec<String>> = Vec::with_capacity(self.nodes.len());
+
+        if all_inputs_empty {
+            for (i, _) in self.nodes.iter().enumerate() {
+                if i == 0 {
+                    resolved_inputs.push(Vec::new());
+                    effective_input_ids.push(vec!["source".to_owned()]);
+                } else {
+                    resolved_inputs.push(vec![i - 1]);
+                    effective_input_ids.push(vec![self.nodes[i - 1].id.clone()]);
+                }
+            }
         } else {
-            let mut edges = Vec::with_capacity(self.nodes.len());
             for node in &self.nodes {
+                if node.inputs.is_empty() {
+                    resolved_inputs.push(Vec::new());
+                    effective_input_ids.push(vec!["source".to_owned()]);
+                    continue;
+                }
                 let mut deps = Vec::with_capacity(node.inputs.len());
                 for inp in &node.inputs {
                     if inp == "source" {
@@ -424,14 +549,41 @@ impl DagDocument {
                     };
                     deps.push(dep_idx);
                 }
-                edges.push(deps);
+                resolved_inputs.push(deps);
+                effective_input_ids.push(node.inputs.clone());
             }
-            edges
-        };
+        }
 
         let topo_order = topological_sort_or_cycle(&self.nodes, &resolved_inputs)?;
 
-        // Validate every node against `OpRegistry` and parse strongly typed operations.
+        // Compute out-degrees across original node indices so branching/multi-sink topologies are explicit.
+        let mut out_degree = vec![0usize; self.nodes.len()];
+        for deps in &resolved_inputs {
+            for &dep_idx in deps {
+                out_degree[dep_idx] += 1;
+            }
+        }
+        if self.nodes.len() > 1 {
+            let sinks: Vec<&str> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| out_degree[i] == 0)
+                .map(|(_, n)| n.id.as_str())
+                .collect();
+            if sinks.len() > 1 {
+                return Err(AgentError::schema_invalid(
+                    format!(
+                        "DAG has multiple disconnected sink nodes ({}); expected a single terminal output",
+                        sinks.join(", ")
+                    ),
+                    Some(sinks[0].to_owned()),
+                    Some("Wire all branches into a single downstream binary node or remove unused sink nodes.".to_owned()),
+                ));
+            }
+        }
+
+        // Validate every node against `OpRegistry`, parse typed parameters, and enforce input arity.
         let mut parsed_nodes = Vec::with_capacity(self.nodes.len());
         for &idx in &topo_order {
             let node = &self.nodes[idx];
@@ -439,11 +591,45 @@ impl DagDocument {
                 return Err(AgentError::unknown_op(&node.id, &node.op));
             }
             let parsed_op = parse_node_op(node)?;
+            let eff_inputs = &effective_input_ids[idx];
+            match &parsed_op {
+                ParsedDagOp::PorterDuff(_, _) => {
+                    if eff_inputs.len() != 2 {
+                        return Err(AgentError::schema_invalid(
+                            format!(
+                                "Porter-Duff node `{}` requires exactly 2 inputs [fg, bg], got {}",
+                                node.id,
+                                eff_inputs.len()
+                            ),
+                            Some(node.id.clone()),
+                            Some(
+                                "Set `inputs: [\"<fg_node_or_source>\", \"<bg_node_or_source>\"]`."
+                                    .to_owned(),
+                            ),
+                        ));
+                    }
+                }
+                ParsedDagOp::Point(_) | ParsedDagOp::Stencil(_) | ParsedDagOp::Spatial(_) => {
+                    if eff_inputs.len() != 1 {
+                        return Err(AgentError::schema_invalid(
+                            format!(
+                                "unary node `{}` (`{}`) accepts exactly 1 input, got {}",
+                                node.id,
+                                node.op,
+                                eff_inputs.len()
+                            ),
+                            Some(node.id.clone()),
+                            Some("Pass a single input ID (or `source`) in `inputs`.".to_owned()),
+                        ));
+                    }
+                }
+            }
             parsed_nodes.push(ValidatedDagNode {
                 id: node.id.clone(),
-                inputs: node.inputs.clone(),
+                inputs: eff_inputs.clone(),
                 op_id: node.op.clone(),
                 parsed: parsed_op,
+                out_degree: out_degree[idx],
             });
         }
 
@@ -472,20 +658,7 @@ impl ParsedDagOp {
         match self {
             Self::Point(op) => op.halo_radius(),
             Self::Stencil(spec) => spec.halo_radius(),
-            Self::Spatial(sp) => match sp {
-                SpatialOp::BoxBlur { radius, .. } => (*radius, *radius),
-                SpatialOp::SeparableGaussian { sigma, .. } => StencilSpec::GaussianBlur {
-                    sigma: *sigma,
-                    mode: StencilMode::ReadThrough,
-                }
-                .halo_radius(),
-                SpatialOp::Sobel { .. }
-                | SpatialOp::Convolve3x3 { .. }
-                | SpatialOp::BilinearResize { .. } => (1, 1),
-                SpatialOp::Flip { .. } | SpatialOp::Rotate90 { .. } | SpatialOp::Crop { .. } => {
-                    (0, 0)
-                }
-            },
+            Self::Spatial(sp) => sp.halo_radius(),
             Self::PorterDuff(pd, _) => pd.halo_radius(),
         }
     }
@@ -498,6 +671,7 @@ pub struct ValidatedDagNode {
     pub inputs: Vec<String>,
     pub op_id: String,
     pub parsed: ParsedDagOp,
+    pub out_degree: usize,
 }
 
 /// Validated, cycle-free DAG paired with its canonical SHA-256 hash and compiled IR [`DagGraph`].
@@ -511,10 +685,23 @@ pub struct ValidatedDag {
 fn build_ir_dag(nodes: &[ValidatedDagNode]) -> DagGraph {
     let mut dag = DagGraph::new();
     let mut pending_chain: Option<OpChain> = None;
+    let mut prev_node_id: Option<&str> = None;
+    let mut prev_out_degree: usize = 0;
 
     for node in nodes {
         match &node.parsed {
             ParsedDagOp::Point(op) => {
+                let can_fuse_with_prev = match &pending_chain {
+                    None => true,
+                    Some(_) => {
+                        prev_out_degree == 1
+                            && prev_node_id
+                                .is_some_and(|pid| node.inputs.len() == 1 && node.inputs[0] == pid)
+                    }
+                };
+                if !can_fuse_with_prev && let Some(chain) = pending_chain.take() {
+                    dag = dag.push(DagNode::OpChain(chain));
+                }
                 let chain = pending_chain.get_or_insert_with(OpChain::new);
                 chain.ops.push(op.clone());
             }
@@ -536,6 +723,8 @@ fn build_ir_dag(nodes: &[ValidatedDagNode]) -> DagGraph {
                 });
             }
         }
+        prev_node_id = Some(node.id.as_str());
+        prev_out_degree = node.out_degree;
     }
     if let Some(chain) = pending_chain.take() {
         dag = dag.push(DagNode::OpChain(chain));
@@ -1162,7 +1351,37 @@ fn req_mat4(
     }
     let mut out = [[0.0f32; 4]; 4];
     for (r, row_val) in rows.iter().enumerate() {
-        out[r] = parse_vec4_or_scalar(node_id, key, row_val)?;
+        let cols = row_val.as_array().ok_or_else(|| {
+            AgentError::schema_invalid(
+                format!("node `{node_id}` parameter `{key}` row {r} must be [f32; 4]"),
+                Some(node_id.to_owned()),
+                None,
+            )
+        })?;
+        if cols.len() != 4 {
+            return Err(AgentError::schema_invalid(
+                format!("node `{node_id}` parameter `{key}` row {r} must have 4 columns"),
+                Some(node_id.to_owned()),
+                None,
+            ));
+        }
+        for (c, cell) in cols.iter().enumerate() {
+            let v = cell.as_f64().ok_or_else(|| {
+                AgentError::schema_invalid(
+                    format!("node `{node_id}` parameter `{key}`[{r}][{c}] must be numeric"),
+                    Some(node_id.to_owned()),
+                    None,
+                )
+            })?;
+            if !v.is_finite() {
+                return Err(AgentError::schema_invalid(
+                    format!("node `{node_id}` parameter `{key}`[{r}][{c}] must be finite"),
+                    Some(node_id.to_owned()),
+                    None,
+                ));
+            }
+            out[r][c] = v as f32;
+        }
     }
     Ok(out)
 }

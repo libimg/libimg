@@ -1,6 +1,8 @@
 use std::path::Path;
+use std::time::Instant;
 
 use libimg_codec::DecodedImage;
+use libimg_core::{ImgError, ResourceBudget};
 use libimg_io::FileSource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,8 @@ pub fn diff_paths(
     abs_tol: f64,
     ctx: &AgentContext,
 ) -> AgentResult<DiffReport> {
+    let started = Instant::now();
+    let budget = ctx.budget();
     if !abs_tol.is_finite() || abs_tol < 0.0 {
         return Err(AgentError::invalid_input(
             "abs_tol must be finite and >= 0.0",
@@ -52,16 +56,26 @@ pub fn diff_paths(
         )
     })?;
 
-    let (left_img, _) = ctx
+    let (left_img, left_snap) = ctx
         .img()
         .decode_source(&left_src)
         .map_err(AgentError::from)?;
-    let (right_img, _) = ctx
+    check_diff_timeout(started, budget)?;
+
+    let (right_img, right_snap) = ctx
         .img()
         .decode_source(&right_src)
         .map_err(AgentError::from)?;
+    check_diff_timeout(started, budget)?;
 
-    diff_images(&left_img, &right_img, abs_tol)
+    let combined_read = left_snap.bytes_read.saturating_add(right_snap.bytes_read);
+    budget
+        .check_bytes_read(combined_read)
+        .map_err(AgentError::from)?;
+
+    let report = diff_images_with_budget(&left_img, &right_img, abs_tol, budget)?;
+    check_diff_timeout(started, budget)?;
+    Ok(report)
 }
 
 /// Compare two already-decoded images under normalized RGBA `f32` semantics.
@@ -69,6 +83,17 @@ pub fn diff_images(
     left: &DecodedImage,
     right: &DecodedImage,
     abs_tol: f64,
+) -> AgentResult<DiffReport> {
+    diff_images_with_budget(left, right, abs_tol, &ResourceBudget::default())
+}
+
+/// Compare two already-decoded images under normalized RGBA `f32` semantics while
+/// enforcing `budget` before allocating `32 B/px` (`left_rgba + right_rgba`).
+pub fn diff_images_with_budget(
+    left: &DecodedImage,
+    right: &DecodedImage,
+    abs_tol: f64,
+    budget: &ResourceBudget,
 ) -> AgentResult<DiffReport> {
     if !abs_tol.is_finite() || abs_tol < 0.0 {
         return Err(AgentError::invalid_input(
@@ -85,6 +110,29 @@ pub fn diff_images(
             Some("Resize or crop images to matching dimensions before diffing.".to_owned()),
         ));
     }
+
+    let w = left.spec.width;
+    let h = left.spec.height;
+    budget.check_dimensions(w, h).map_err(AgentError::from)?;
+    let px = u64::from(w).checked_mul(u64::from(h)).ok_or_else(|| {
+        AgentError::from(ImgError::overflow(
+            "diff_pixels",
+            Some(u64::from(w)),
+            Some(u64::from(h)),
+        ))
+    })?;
+    let f32_pair_bytes = px.checked_mul(32).ok_or_else(|| {
+        AgentError::from(ImgError::overflow("diff_rgba_f32_pair", Some(px), Some(32)))
+    })?;
+    let left_buf = left.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+    let right_buf = right.spec.buffer_bytes_u64().map_err(AgentError::from)?;
+    let live_total = left_buf
+        .checked_add(right_buf)
+        .and_then(|v| v.checked_add(f32_pair_bytes))
+        .ok_or_else(|| AgentError::from(ImgError::overflow("diff_live_bytes", None, None)))?;
+    budget
+        .check_alloc_bytes(live_total)
+        .map_err(AgentError::from)?;
 
     let left_rgba = left.to_rgba_f32().map_err(AgentError::from)?;
     let right_rgba = right.to_rgba_f32().map_err(AgentError::from)?;
@@ -150,6 +198,14 @@ pub fn diff_images(
         sha256_left_rgba,
         sha256_right_rgba,
     })
+}
+
+fn check_diff_timeout(started: Instant, budget: &ResourceBudget) -> AgentResult<()> {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if elapsed_ms > budget.max_wall_ms {
+        return Err(AgentError::timeout(budget.max_wall_ms, elapsed_ms));
+    }
+    Ok(())
 }
 
 fn sha256_rgba_f32(pixels: &[[f32; 4]]) -> String {

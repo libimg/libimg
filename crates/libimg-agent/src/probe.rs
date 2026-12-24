@@ -62,15 +62,7 @@ pub struct ProbeCapabilities {
 
 impl From<DecodeCapabilities> for ProbeCapabilities {
     fn from(caps: DecodeCapabilities) -> Self {
-        let seek_tier = match caps.seek_tier {
-            SeekTier::TierATile2D => "tier_a_tile_2d",
-            SeekTier::TierAMinusGroup2D => "tier_a_minus_group_2d",
-            SeekTier::TierBStrip1D => "tier_b_strip_1d",
-            SeekTier::TierBMinusRestartScan => "tier_b_minus_restart_scan",
-            SeekTier::TierCSequential => "tier_c_sequential",
-            SeekTier::TierCMinusMultiPass => "tier_c_minus_multi_pass",
-        }
-        .to_owned();
+        let seek_tier = crate::schema::seek_tier_str(caps.seek_tier).to_owned();
         Self {
             seek_tier,
             tile_grid: caps.tile_grid,
@@ -93,6 +85,7 @@ pub(crate) struct DetailedProbe {
     pub report: ProbeReport,
     pub preflight: PreflightReport,
     pub capabilities: DecodeCapabilities,
+    pub preflight_violation: Option<AgentError>,
 }
 
 /// Zero-pixel probe of a local file path, reading at most `64 KiB` (`PREFLIGHT_HEADER_WINDOW`).
@@ -164,9 +157,11 @@ pub(crate) fn probe_source_detailed<S: ByteSource + ?Sized>(
         filled < window_cap || source_len.is_some_and(|total| (filled as u64) >= total);
     let io_snap = metered.meter().snapshot();
 
+    let mut preflight_violation: Option<AgentError> = None;
     let preflight = match check_container_prefix_preflight(&head, is_complete, budget) {
         Ok(report) => report,
         Err(err @ ImgError::BudgetExceeded { .. }) if inspect_budget_failures => {
+            preflight_violation = Some(AgentError::from(err.clone()));
             // Re-run prefix preflight with an unconstrained inspection budget so `dry_run()` can
             // still surface analytical `peak_live_bytes` and `BudgetVerdict::Fail` remediations,
             // while still enforcing all structural cycle/malformed checks.
@@ -235,6 +230,7 @@ pub(crate) fn probe_source_detailed<S: ByteSource + ?Sized>(
         report,
         preflight,
         capabilities,
+        preflight_violation,
     })
 }
 

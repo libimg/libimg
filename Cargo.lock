@@ -871,7 +871,6 @@ dependencies = [
  "libimg-ir",
  "libimg-ops",
  "libimg-raw",
- "libimg-store",
  "libimg-testkit",
  "schemars",
  "serde",

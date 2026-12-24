@@ -1,13 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use libimg_codec::PREFLIGHT_HEADER_WINDOW;
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec,
-    ImgError, PixelFormat, ResourceBudget, SampleType, SeekTier,
+    PixelFormat, ResourceBudget, SampleType, SeekTier,
 };
 use libimg_io::{ByteSource, FileSource, RangeCoalescer, SliceSource};
-use libimg_ir::{AlphaPrecision, CompiledDagStage, Mask};
-use libimg_ops::SpatialOp;
+use libimg_ir::CompiledDagStage;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +16,11 @@ use crate::dag::{DagDocument, DagMaskSpec, ParsedDagOp, ValidatedDag};
 use crate::error::{AgentError, AgentResult, remediation_for_budget_kind};
 use crate::probe::{DetailedProbe, ProbeReport, StreamingTrap, probe_source_detailed};
 
-/// Cap on mask tile allocations inside `dry_run()` so oversized headers never cause large planner allocs.
-const PLANNER_MASK_TILE_CAP: u64 = 262_144;
+/// Cap on mask tile allocations inside `dry_run()` (`4096` tiles = `16 MiB` U8 mask max)
+/// so oversized headers never cause large planner allocations.
+const PLANNER_MASK_TILE_CAP: u64 = 4_096;
+/// Hard byte cap on planner mask materialization (`16 MiB`).
+const PLANNER_MASK_BYTES_CAP: u64 = 16 * 1024 * 1024;
 
 /// Summary of a fused stage inside the compiled `OpChain` / `DagGraph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -166,7 +169,8 @@ pub fn dry_run(
         input_probe,
     } = resolve_input_model(dag, probed.as_ref())?;
 
-    let output_spec = compute_output_spec(&input_spec, &validated, dag)?;
+    let stage_summary = compute_stage_summary(&input_spec, &validated, dag)?;
+    let output_spec = stage_summary.output_spec.clone();
 
     let compiled_dag = validated.ir_dag.compile(budget).map_err(AgentError::from)?;
     let fusion_plan = build_fusion_plan(&validated, &compiled_dag.stages);
@@ -186,7 +190,6 @@ pub fn dry_run(
         dag,
         compiled_dag: &compiled_dag,
         input_spec: &input_spec,
-        output_spec: &output_spec,
         caps: &input_caps,
         source_len,
         stage_halos: &stage_halos,
@@ -197,20 +200,18 @@ pub fn dry_run(
     let active_tile_fraction = halo_plan.active_tile_fraction;
     let estimates = compute_analytical_estimates(EstimateInput {
         input_spec: &input_spec,
-        output_spec: &output_spec,
+        stage_summary: &stage_summary,
         caps: &input_caps,
         probed: probed.as_ref(),
         source_len,
         header_bytes_read,
         active_tile_fraction,
         coalesced_span_count,
-        stages: &compiled_dag.stages,
     });
 
     let verdict = evaluate_budget_verdict(
         budget,
-        &input_spec,
-        &output_spec,
+        &stage_summary,
         probed.as_ref(),
         &halo_plan,
         &estimates,
@@ -330,64 +331,199 @@ fn resolve_input_model(
     })
 }
 
-fn compute_output_spec(
+struct StageSummary {
+    output_spec: ImageSpec,
+    peak_width: u32,
+    peak_height: u32,
+    peak_pixels: u64,
+    peak_stage_live_bytes: u64,
+    total_stage_alloc_bytes: u64,
+    overflowed: bool,
+}
+
+fn compute_stage_summary(
     input_spec: &ImageSpec,
     validated: &ValidatedDag,
     dag: &DagDocument,
-) -> AgentResult<ImageSpec> {
-    let mut w = input_spec.width;
-    let mut h = input_spec.height;
+) -> AgentResult<StageSummary> {
+    let bpp = u64::try_from(input_spec.format.bytes_per_pixel().unwrap_or(4)).unwrap_or(4);
+    let mut node_dims: BTreeMap<String, (u32, u32, u64)> = BTreeMap::new();
+    let in_px = u64::from(input_spec.width).saturating_mul(u64::from(input_spec.height));
+    let in_raster = input_spec.buffer_bytes_u64().unwrap_or(u64::MAX);
+    node_dims.insert(
+        "source".to_owned(),
+        (input_spec.width, input_spec.height, in_raster),
+    );
+
+    let mut remaining_uses: BTreeMap<String, usize> = BTreeMap::new();
+    let mut source_uses = 0usize;
     for node in &validated.ordered_nodes {
-        match &node.parsed {
-            ParsedDagOp::Spatial(SpatialOp::Crop {
-                x,
-                y,
-                width,
-                height,
-            }) => {
-                let end_x = x.checked_add(*width).ok_or_else(|| {
-                    AgentError::from(ImgError::overflow(
-                        "crop_end_x",
-                        Some(u64::from(*x)),
-                        Some(u64::from(*width)),
-                    ))
-                    .with_node_id(&node.id)
-                })?;
-                let end_y = y.checked_add(*height).ok_or_else(|| {
-                    AgentError::from(ImgError::overflow(
-                        "crop_end_y",
-                        Some(u64::from(*y)),
-                        Some(u64::from(*height)),
-                    ))
-                    .with_node_id(&node.id)
-                })?;
-                if end_x > w || end_y > h {
+        remaining_uses.insert(node.id.clone(), node.out_degree);
+        for inp in &node.inputs {
+            if inp == "source" {
+                source_uses += 1;
+            }
+        }
+    }
+
+    let mut peak_w = input_spec.width;
+    let mut peak_h = input_spec.height;
+    let mut peak_px = in_px;
+    let mut peak_stage_live_bytes = in_raster;
+    let mut total_stage_alloc_bytes = in_raster;
+    let mut overflowed = false;
+
+    let mut prev_point_node: Option<String> = None;
+    let mut last_dims = (input_spec.width, input_spec.height);
+
+    for node in &validated.ordered_nodes {
+        let mut live_inputs_bytes = 0u64;
+        for (k, v) in &node_dims {
+            let keep = if k == "source" {
+                source_uses > 0
+            } else {
+                remaining_uses.get(k).copied().unwrap_or(0) > 0
+            };
+            if keep {
+                live_inputs_bytes = live_inputs_bytes.saturating_add(v.2);
+            }
+        }
+
+        let (out_w, out_h, stage_extra_live, stage_alloc) = match &node.parsed {
+            ParsedDagOp::Point(_) => {
+                let (iw, ih, _) = node_dims[&node.inputs[0]];
+                let px = u64::from(iw).checked_mul(u64::from(ih)).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let f32_bytes = px.checked_mul(16).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let is_fused_with_prev = prev_point_node
+                    .as_deref()
+                    .is_some_and(|pid| node.inputs.len() == 1 && node.inputs[0] == pid)
+                    && validated
+                        .ordered_nodes
+                        .iter()
+                        .find(|n| Some(n.id.as_str()) == prev_point_node.as_deref())
+                        .is_some_and(|n| n.out_degree == 1);
+                prev_point_node = Some(node.id.clone());
+                if is_fused_with_prev {
+                    (iw, ih, f32_bytes, 0)
+                } else {
+                    (iw, ih, f32_bytes, f32_bytes)
+                }
+            }
+            ParsedDagOp::Stencil(_) => {
+                prev_point_node = None;
+                let (iw, ih, _) = node_dims[&node.inputs[0]];
+                let px = u64::from(iw).checked_mul(u64::from(ih)).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                // Stencil holds `current_img` + `rgba` (16 B/px) + `out_rgba` (16 B/px).
+                let two_f32 = px.checked_mul(32).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                (iw, ih, two_f32, two_f32)
+            }
+            ParsedDagOp::Spatial(sp) => {
+                prev_point_node = None;
+                let (iw, ih, _) = node_dims[&node.inputs[0]];
+                let (rw, rh) = sp
+                    .output_dims(iw, ih)
+                    .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                let src_px = u64::from(iw).checked_mul(u64::from(ih)).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let dst_px = u64::from(rw).checked_mul(u64::from(rh)).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                // Spatial holds `current_img` + `src_rgba` (16 B/px) + `dst_rgba` (16 B/px).
+                let src_f32 = src_px.checked_mul(16).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let dst_f32 = dst_px.checked_mul(16).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let total_f32 = src_f32.checked_add(dst_f32).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                (rw, rh, total_f32, total_f32)
+            }
+            ParsedDagOp::PorterDuff(_, _) => {
+                prev_point_node = None;
+                let (fw, fh, _) = node_dims[&node.inputs[0]];
+                let (bw, bh, _) = node_dims[&node.inputs[1]];
+                if (fw, fh) != (bw, bh) {
                     return Err(AgentError::schema_invalid(
                         format!(
-                            "crop ({x},{y},{width}x{height}) exceeds current dimensions ({w}x{h})"
+                            "Porter-Duff node `{}` input dimensions mismatch: fg is {}x{}, bg is {}x{}",
+                            node.id, fw, fh, bw, bh
                         ),
                         Some(node.id.clone()),
-                        Some("Keep crop bounds within input dimensions.".to_owned()),
+                        Some(
+                            "Ensure both Porter-Duff inputs have identical dimensions.".to_owned(),
+                        ),
                     ));
                 }
-                w = *width;
-                h = *height;
+                let px = u64::from(fw).checked_mul(u64::from(fh)).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                // Holds fg_img + bg_img + fg_rgba + bg_rgba + out_rgba (48 B/px f32).
+                let three_f32 = px.checked_mul(48).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                (fw, fh, three_f32, three_f32)
             }
-            ParsedDagOp::Spatial(SpatialOp::BilinearResize {
-                dst_width,
-                dst_height,
-                ..
-            }) => {
-                w = *dst_width;
-                h = *dst_height;
+        };
+
+        let out_px = u64::from(out_w)
+            .checked_mul(u64::from(out_h))
+            .unwrap_or_else(|| {
+                overflowed = true;
+                u64::MAX
+            });
+        let out_raster = out_px.checked_mul(bpp).unwrap_or_else(|| {
+            overflowed = true;
+            u64::MAX
+        });
+
+        peak_w = peak_w.max(out_w);
+        peak_h = peak_h.max(out_h);
+        peak_px = peak_px.max(out_px);
+        let stage_live = live_inputs_bytes
+            .checked_add(stage_extra_live)
+            .unwrap_or_else(|| {
+                overflowed = true;
+                u64::MAX
+            });
+        peak_stage_live_bytes = peak_stage_live_bytes.max(stage_live);
+        total_stage_alloc_bytes = total_stage_alloc_bytes
+            .checked_add(stage_alloc)
+            .unwrap_or_else(|| {
+                overflowed = true;
+                u64::MAX
+            });
+
+        for inp in &node.inputs {
+            if inp == "source" {
+                source_uses = source_uses.saturating_sub(1);
+            } else if let Some(rem) = remaining_uses.get_mut(inp) {
+                *rem = rem.saturating_sub(1);
             }
-            ParsedDagOp::Spatial(SpatialOp::Rotate90 { quarter_turns }) => {
-                if quarter_turns % 2 == 1 {
-                    std::mem::swap(&mut w, &mut h);
-                }
-            }
-            _ => {}
         }
+        node_dims.insert(node.id.clone(), (out_w, out_h, out_raster));
+        last_dims = (out_w, out_h);
     }
 
     let mut out_fmt = input_spec.format;
@@ -398,10 +534,32 @@ fn compute_output_spec(
         out_fmt = PixelFormat::RGBA8;
     }
 
-    let mut out = ImageSpec::new(w, h, out_fmt).map_err(AgentError::from)?;
-    out.color = input_spec.color.clone();
-    out.frame_count = input_spec.frame_count;
-    Ok(out)
+    let mut output_spec =
+        ImageSpec::new(last_dims.0, last_dims.1, out_fmt).map_err(AgentError::from)?;
+    output_spec.color = input_spec.color.clone();
+    output_spec.frame_count = input_spec.frame_count;
+
+    let out_raster_bytes = output_spec.buffer_bytes_u64().unwrap_or_else(|_| {
+        overflowed = true;
+        u64::MAX
+    });
+    peak_stage_live_bytes = peak_stage_live_bytes.max(out_raster_bytes);
+    total_stage_alloc_bytes = total_stage_alloc_bytes
+        .checked_add(out_raster_bytes)
+        .unwrap_or_else(|| {
+            overflowed = true;
+            u64::MAX
+        });
+
+    Ok(StageSummary {
+        output_spec,
+        peak_width: peak_w,
+        peak_height: peak_h,
+        peak_pixels: peak_px,
+        peak_stage_live_bytes,
+        total_stage_alloc_bytes,
+        overflowed,
+    })
 }
 
 fn build_fusion_plan(validated: &ValidatedDag, stages: &[CompiledDagStage]) -> FusionPlan {
@@ -474,7 +632,6 @@ struct HaloPlanInput<'a> {
     dag: &'a DagDocument,
     compiled_dag: &'a libimg_ir::CompiledDag,
     input_spec: &'a ImageSpec,
-    output_spec: &'a ImageSpec,
     caps: &'a DecodeCapabilities,
     source_len: Option<u64>,
     stage_halos: &'a [(u32, u32)],
@@ -483,66 +640,45 @@ struct HaloPlanInput<'a> {
 }
 
 fn compute_halo_plan(input: HaloPlanInput<'_>) -> AgentResult<(HaloPlan, u64)> {
-    let tile_edge = u64::from(libimg_core::CANONICAL_TILE_EDGE);
+    let tile_edge_u32 = libimg_core::CANONICAL_TILE_EDGE;
+    let tile_edge = u64::from(tile_edge_u32);
     let cols = u64::from(input.input_spec.width).div_ceil(tile_edge);
     let rows = u64::from(input.input_spec.height).div_ceil(tile_edge);
     let total_tiles_u64 = cols.saturating_mul(rows);
 
-    let out_cols = u64::from(input.output_spec.width).div_ceil(tile_edge);
-    let out_rows = u64::from(input.output_spec.height).div_ceil(tile_edge);
-    let out_tiles_u64 = out_cols.saturating_mul(out_rows);
-
+    let est_mask_bytes = u64::from(input.input_spec.width)
+        .saturating_mul(u64::from(input.input_spec.height))
+        .saturating_mul(3);
+    let planner_mem_cap = input.budget.max_live_bytes.min(PLANNER_MASK_BYTES_CAP);
     let can_materialize_mask = total_tiles_u64 <= PLANNER_MASK_TILE_CAP
-        && out_tiles_u64 <= PLANNER_MASK_TILE_CAP
-        && input.input_spec.width <= input.budget.max_width.max(16_384)
-        && input.input_spec.height <= input.budget.max_height.max(16_384)
-        && input.output_spec.width <= input.budget.max_width.max(16_384)
-        && input.output_spec.height <= input.budget.max_height.max(16_384);
+        && total_tiles_u64 <= input.budget.max_tile_count
+        && input.input_spec.width <= input.budget.max_width
+        && input.input_spec.height <= input.budget.max_height
+        && est_mask_bytes <= planner_mem_cap;
 
     if can_materialize_mask {
         let planner_budget = ResourceBudget {
-            max_width: input.output_spec.width.max(input.input_spec.width),
-            max_height: input.output_spec.height.max(input.input_spec.height),
-            max_pixels: u64::from(input.output_spec.width.max(input.input_spec.width))
-                .saturating_mul(u64::from(
-                    input.output_spec.height.max(input.input_spec.height),
-                ))
+            max_width: input.input_spec.width,
+            max_height: input.input_spec.height,
+            max_pixels: u64::from(input.input_spec.width)
+                .saturating_mul(u64::from(input.input_spec.height))
                 .max(1),
-            max_tile_count: PLANNER_MASK_TILE_CAP,
-            max_live_bytes: u64::MAX / 2,
-            max_total_bytes: u64::MAX / 2,
-            max_bytes_read: u64::MAX / 2,
-            max_range_requests: u64::MAX / 2,
+            max_tile_count: input.budget.max_tile_count.min(PLANNER_MASK_TILE_CAP),
+            max_live_bytes: planner_mem_cap,
+            max_total_bytes: input.budget.max_total_bytes.min(PLANNER_MASK_BYTES_CAP * 2),
+            max_bytes_read: input.budget.max_bytes_read,
+            max_range_requests: input.budget.max_range_requests,
             ..input.budget.clone()
         };
 
-        // Evaluate output mask at output dimensions, then map to input dims if geometry matches.
+        // Evaluate `dag.mask` in `input_spec` coordinates (matching `runner.rs`) without
+        // allocating dense `f32` Gaussian feathering slabs.
         let mask_spec = input.dag.mask.as_ref().unwrap_or(&DagMaskSpec::Full);
-        let output_mask = mask_spec.evaluate(
-            input.output_spec.width,
-            input.output_spec.height,
+        let plan_mask = mask_spec.evaluate_for_plan(
+            input.input_spec.width,
+            input.input_spec.height,
             &planner_budget,
         )?;
-        let plan_mask = if output_mask.dims() == (input.input_spec.width, input.input_spec.height) {
-            output_mask
-        } else {
-            let bbox = output_mask.active_bbox();
-            if bbox.is_empty() {
-                Mask::new_empty(
-                    (input.input_spec.width, input.input_spec.height),
-                    AlphaPrecision::U8,
-                    &planner_budget,
-                )
-                .map_err(AgentError::from)?
-            } else {
-                Mask::new_full(
-                    (input.input_spec.width, input.input_spec.height),
-                    AlphaPrecision::U8,
-                    &planner_budget,
-                )
-                .map_err(AgentError::from)?
-            }
-        };
 
         let dag_plan = input
             .compiled_dag
@@ -615,16 +751,24 @@ fn compute_halo_plan(input: HaloPlanInput<'_>) -> AgentResult<(HaloPlan, u64)> {
                 .min(input.input_spec.height);
             let ew = rx1.saturating_sub(rx0);
             let eh = ry1.saturating_sub(ry0);
-            let req_cols = u64::from(ew).div_ceil(tile_edge);
-            let req_rows = u64::from(eh).div_ceil(tile_edge);
-            let req_u64 = req_cols.saturating_mul(req_rows).min(total_tiles_u64);
-            let req = usize::try_from(req_u64).unwrap_or(usize::MAX);
-            let frac = if total_tiles_u64 == 0 {
-                0.0
+            if ew == 0 || eh == 0 {
+                (0.0, 0usize, None)
             } else {
-                (req_u64 as f64) / (total_tiles_u64 as f64)
-            };
-            (frac, req, Some([rx0, ry0, ew, eh]))
+                let first_col = u64::from(rx0 / tile_edge_u32);
+                let last_col = u64::from((rx1 - 1) / tile_edge_u32);
+                let first_row = u64::from(ry0 / tile_edge_u32);
+                let last_row = u64::from((ry1 - 1) / tile_edge_u32);
+                let req_cols = last_col.saturating_sub(first_col).saturating_add(1);
+                let req_rows = last_row.saturating_sub(first_row).saturating_add(1);
+                let req_u64 = req_cols.saturating_mul(req_rows).min(total_tiles_u64);
+                let req = usize::try_from(req_u64).unwrap_or(usize::MAX);
+                let frac = if total_tiles_u64 == 0 {
+                    0.0
+                } else {
+                    (req_u64 as f64) / (total_tiles_u64 as f64)
+                };
+                (frac, req, Some([rx0, ry0, ew, eh]))
+            }
         }
         _ => (
             1.0,
@@ -649,14 +793,13 @@ fn compute_halo_plan(input: HaloPlanInput<'_>) -> AgentResult<(HaloPlan, u64)> {
 
 struct EstimateInput<'a> {
     input_spec: &'a ImageSpec,
-    output_spec: &'a ImageSpec,
+    stage_summary: &'a StageSummary,
     caps: &'a DecodeCapabilities,
     probed: Option<&'a DetailedProbe>,
     source_len: Option<u64>,
     header_bytes_read: u64,
     active_tile_fraction: f64,
     coalesced_span_count: u64,
-    stages: &'a [CompiledDagStage],
 }
 
 struct AnalyticalEstimates {
@@ -668,72 +811,19 @@ struct AnalyticalEstimates {
 }
 
 fn compute_analytical_estimates(input: EstimateInput<'_>) -> AnalyticalEstimates {
-    let mut overflowed = false;
-
-    let in_pixels = u64::from(input.input_spec.width)
-        .checked_mul(u64::from(input.input_spec.height))
-        .unwrap_or_else(|| {
-            overflowed = true;
-            u64::MAX
-        });
-    let out_pixels = u64::from(input.output_spec.width)
-        .checked_mul(u64::from(input.output_spec.height))
-        .unwrap_or_else(|| {
-            overflowed = true;
-            u64::MAX
-        });
+    let mut overflowed = input.stage_summary.overflowed;
 
     let in_raster_bytes = input.input_spec.buffer_bytes_u64().unwrap_or_else(|_| {
         overflowed = true;
         u64::MAX
     });
-    let out_raster_bytes = input.output_spec.buffer_bytes_u64().unwrap_or_else(|_| {
-        overflowed = true;
-        u64::MAX
-    });
-    let working_f32_bytes = in_pixels
-        .max(out_pixels)
-        .checked_mul(16)
-        .unwrap_or_else(|| {
-            overflowed = true;
-            u64::MAX
-        });
-
     let preflight_floor = input.probed.map_or(0, |p| p.preflight.estimated_live_bytes);
 
-    let peak_decode_and_work = in_raster_bytes
-        .max(preflight_floor)
-        .checked_add(if input.stages.is_empty() {
-            0
-        } else {
-            working_f32_bytes
-        })
-        .unwrap_or_else(|| {
-            overflowed = true;
-            u64::MAX
-        });
-
-    let peak_live_bytes = peak_decode_and_work.max(out_raster_bytes);
-
-    let non_fused_copies = (input.stages.len() as u64).saturating_sub(1);
-    let extra_stage_alloc = working_f32_bytes
-        .checked_mul(non_fused_copies)
-        .unwrap_or_else(|| {
-            overflowed = true;
-            u64::MAX
-        });
-    let total_alloc_bytes = in_raster_bytes
-        .checked_add(if input.stages.is_empty() {
-            0
-        } else {
-            working_f32_bytes
-        })
-        .and_then(|v| v.checked_add(extra_stage_alloc))
-        .and_then(|v| v.checked_add(out_raster_bytes))
-        .unwrap_or_else(|| {
-            overflowed = true;
-            u64::MAX
-        });
+    let peak_live_bytes = input
+        .stage_summary
+        .peak_stage_live_bytes
+        .max(preflight_floor.max(in_raster_bytes));
+    let total_alloc_bytes = input.stage_summary.total_stage_alloc_bytes;
 
     let estimated_bytes_read = match input.source_len {
         Some(total_len) => {
@@ -770,8 +860,7 @@ fn compute_analytical_estimates(input: EstimateInput<'_>) -> AnalyticalEstimates
 
 fn evaluate_budget_verdict(
     budget: &ResourceBudget,
-    input_spec: &ImageSpec,
-    output_spec: &ImageSpec,
+    stage_summary: &StageSummary,
     probed: Option<&DetailedProbe>,
     halo_plan: &HaloPlan,
     est: &AnalyticalEstimates,
@@ -779,8 +868,8 @@ fn evaluate_budget_verdict(
     let mut violations = Vec::new();
     let mut remediations = Vec::new();
 
-    let max_w = input_spec.width.max(output_spec.width);
-    let max_h = input_spec.height.max(output_spec.height);
+    let max_w = stage_summary.peak_width;
+    let max_h = stage_summary.peak_height;
 
     if max_w > budget.max_width {
         let msg = format!("image width {max_w} exceeds max_width {}", budget.max_width);
@@ -817,12 +906,7 @@ fn evaluate_budget_verdict(
         ));
     }
 
-    let in_px = u64::from(input_spec.width).checked_mul(u64::from(input_spec.height));
-    let out_px = u64::from(output_spec.width).checked_mul(u64::from(output_spec.height));
-    let max_px = match (in_px, out_px) {
-        (Some(a), Some(b)) => a.max(b),
-        _ => u64::MAX,
-    };
+    let max_px = stage_summary.peak_pixels;
     if max_px > budget.max_pixels {
         let msg = format!(
             "pixel count {max_px} exceeds max_pixels {}",
@@ -984,6 +1068,17 @@ fn evaluate_budget_verdict(
                     p.preflight.metadata_bytes, budget.max_metadata_bytes
                 ),
             ));
+        }
+        if let Some(ref pv) = p.preflight_violation {
+            let already_represented = violations
+                .iter()
+                .any(|v| v.limit == pv.limit && v.observed == pv.observed);
+            if !already_represented {
+                if let Some(ref rem) = pv.remediation {
+                    remediations.push(rem.to_string());
+                }
+                violations.push(pv.clone());
+            }
         }
     }
 
