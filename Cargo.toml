@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/libimg",
     "crates/libimg-agent",
+    "crates/libimg-ffi",
     "crates/libimg-wasm",
     "crates/libimg-core",
     "crates/libimg-ops",
@@ -46,6 +47,7 @@ libimg-agent = { path = "crates/libimg-agent" }
 libimg-bench-schema = { path = "crates/libimg-bench-schema" }
 libimg-codec = { path = "crates/libimg-codec", default-features = false }
 libimg-core = { path = "crates/libimg-core" }
+libimg-ffi = { path = "crates/libimg-ffi" }
 libimg-hal = { path = "crates/libimg-hal" }
 libimg-io = { path = "crates/libimg-io" }
 libimg-ops = { path = "crates/libimg-ops" }

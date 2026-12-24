@@ -1081,6 +1081,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libimg-ffi"
+version = "0.1.0"
+dependencies = [
+ "libimg",
+ "libimg-test",
+ "tempfile",
+]
+
+[[package]]
 name = "libimg-hal"
 version = "0.1.0"
 dependencies = [

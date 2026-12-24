@@ -12,7 +12,7 @@ This document maps the full public Rust API of the `libimg` facade crate (`crate
    - **Layer 1 (Core):** Top-level I/O and probe functions, `CodecFormat`, `DecodedImage` accessors, and the fluent `Pipeline<'a>` builder.
    - **Layer 2 (Context & Execution):** `ImgContext`, `ResourceBudget`, `ImgError`, sparse `64×64` `Mask`, bounded-memory `StreamPipeline`, and CPU/SIMD/parallel/`wgpu` backends.
    - **Layer 3 (Sub-crate seams):** Direct re-exports of `core`, `io`, `codec`, `raw`, `ops`, `ir`, `store`, `hal`, and optional `wgpu`.
-2. **Zero-`unsafe` default:** Every crate in the workspace enforces `unsafe_code = "forbid"` via `[workspace.lints.rust]` (with `#![forbid(unsafe_code)]` on the library crates) except `libimg-simd`, which holds isolated SIMD kernels behind safe, bounds-checked slices. Even when `feature = "simd"` is compiled in, `CpuBackend::new()`, `ImgContext::new()`, and `StreamPipeline::new()` stay on the portable safe path until you explicitly opt in with `with_simd_enabled(true)` / `set_simd_enabled(true)`.
+2. **Zero-`unsafe` default:** Every crate in the workspace enforces `unsafe_code = "forbid"` via `[workspace.lints.rust]` (with `#![forbid(unsafe_code)]` on the library crates) except `libimg-simd` (isolated SIMD kernels behind safe, bounds-checked slices) and `libimg-ffi` (isolated C-ABI boundary enforcing `#![deny(unsafe_op_in_unsafe_fn)]`, `#![forbid(clippy::undocumented_unsafe_blocks)]`, and `catch_unwind` at every `extern "C"` entrypoint). Even when `feature = "simd"` is compiled in, `CpuBackend::new()`, `ImgContext::new()`, and `StreamPipeline::new()` stay on the portable safe path until you explicitly opt in with `with_simd_enabled(true)` / `set_simd_enabled(true)`.
 3. **Validate before allocate:** Container preflight (`B1–B10`), `ResourceBudget` checks, mask dimensions, geometry compatibility, and `wgpu` stage lowering run before pixel working buffers are allocated.
 4. **No silent panics or `unwrap`s:** Public APIs return `ImgResult<T>` (`Result<T, ImgError>`) with structured, serializable, `Clone`-safe errors.
 
@@ -281,6 +281,7 @@ For images larger than you want to materialize in memory, `StreamPipeline` execu
 
 Companion workspace crates (not re-exported by `libimg`):
 - `libimg-simd` — isolated SIMD kernels consumed by `libimg-hal` under `feature = "simd"`.
+- `libimg-ffi` — C99 ABI shared/static library (`cdylib`, `staticlib`, `rlib`) and `include/libimg.h` over the Layer-1 `libimg` API.
 - `libimg-wasm` — `wasm-bindgen` bindings (`minimal`, `web_default`, `full_raw_hdr` profiles).
 - `libimg-agent` — `libimg` CLI (`probe`, `ops`, `plan`, `run`, `convert`, `preview`, `diff`, `mcp`) and Draft 2020-12 JSON schemas.
 - `libimg-bench` & `libimg-bench-schema` — declarative benchmark harness, SQLite telemetry, and static dashboard exporter.

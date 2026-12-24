@@ -8,7 +8,7 @@ Safe, portable, budget-enforced Rust image **read / write / manipulate** library
 - **Architecture Spec:** [`specs/architecture.md`](specs/architecture.md)
 - **Benchmark & SQLite Telemetry Spec:** [`specs/benchmarks.md`](specs/benchmarks.md)
 
-Every workspace crate enforces `unsafe_code = "forbid"` (via `[workspace.lints.rust]`, and `#![forbid(unsafe_code)]` on the library crates) except the opt-in, isolated `libimg-simd` kernel crate (disabled at runtime by default even when the `simd` feature is compiled in). Every probe, decode, and pipeline validates untrusted inputs against a `ResourceBudget`—covering adversarial container bomb classes `B1–B10`—before allocating pixel buffers.
+Every workspace crate enforces `unsafe_code = "forbid"` (via `[workspace.lints.rust]`, and `#![forbid(unsafe_code)]` on the library crates) except the opt-in, isolated `libimg-simd` kernel crate (disabled at runtime by default even when the `simd` feature is compiled in) and the isolated `libimg-ffi` C-ABI boundary crate (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![forbid(clippy::undocumented_unsafe_blocks)]`, `catch_unwind` at every `extern "C"` entrypoint). Every probe, decode, and pipeline validates untrusted inputs against a `ResourceBudget`—covering adversarial container bomb classes `B1–B10`—before allocating pixel buffers.
 
 ## 30-Second Quickstart
 
@@ -107,7 +107,11 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
   cargo run --locked -p libimg-agent -- probe path/to/image.png
   cargo run --locked -p libimg-agent -- ops --json-schema
   ```
-- **C ABI & Python bindings:** `libimg-ffi` and `libimg-py` are planned follow-on crates on top of this Rust API and are not yet in the workspace.
+- **C ABI ([`crates/libimg-ffi`](crates/libimg-ffi/Cargo.toml)):** `cdylib`/`staticlib`/`rlib` C99 bindings with a self-contained header ([`include/libimg.h`](crates/libimg-ffi/include/libimg.h)) over the Layer-1 `libimg` API (`LibimgContext`, `LibimgBudget`, `LibimgPreflight`, `LibimgImage`, `libimg_apply_ops`, and owned `char **out_err` reporting).
+  ```bash
+  cargo build --release --locked -p libimg-ffi
+  ```
+- **Python bindings:** `libimg-py` is a planned follow-on crate on top of this Rust API and is not yet in the workspace.
 - **Test utilities ([`crates/libimg-test`](crates/libimg-test/Cargo.toml)):** shared workspace test fixtures and helpers.
 
 ## Benchmarks & Docs

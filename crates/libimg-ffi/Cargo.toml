@@ -1,0 +1,25 @@
+[package]
+name = "libimg-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Panic-free C99 ABI shared/static library bindings over the Layer-1 libimg API"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+libimg.workspace = true
+
+[dev-dependencies]
+libimg-test.workspace = true
+tempfile.workspace = true
+
+# Intentionally overrides `[workspace.lints.rust] unsafe_code = "forbid"` solely
+# for this C-ABI boundary crate. `src/lib.rs` enforces
+# `#![deny(unsafe_op_in_unsafe_fn)]` and `#![forbid(clippy::undocumented_unsafe_blocks)]`,
+# while all core `libimg-*` crates retain `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "allow"

@@ -1,0 +1,889 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(missing_docs)]
+#![forbid(clippy::undocumented_unsafe_blocks)]
+
+//! Panic-free C99 ABI shared/static library bindings over the Layer-1 [`libimg`] API.
+//!
+//! The matching self-contained C99 header lives at `include/libimg.h`.
+//!
+//! # Safety Boundary
+//!
+//! This crate is the isolated C-ABI boundary for `libimg`; all underlying core,
+//! codec, I/O, IR, ops, and facade crates retain `#![forbid(unsafe_code)]`.
+//! Every `extern "C"` entrypoint wraps execution in
+//! [`std::panic::catch_unwind`] so panics never unwind across the C boundary,
+//! validates pointer nullability, alignment, slice byte-length bounds, UTF-8,
+//! and raw `u32` enum tags before dereferencing or delegating, and reports
+//! errors via caller-owned `char **out_err` strings (no global mutable state).
+
+use std::any::Any;
+use std::ffi::{CStr, CString, c_char};
+use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::slice;
+
+use libimg::{CodecFormat, CodecRegistry, ImgContext, ResourceBudget, register_builtin_codecs};
+
+#[cfg(test)]
+mod tests;
+mod types;
+
+use types::{FfiError, append_op};
+pub use types::{
+    LibimgBorderMode, LibimgBudget, LibimgContainerKind, LibimgContext, LibimgImage, LibimgOp,
+    LibimgOpClamp, LibimgOpCrop, LibimgOpFlip, LibimgOpKind, LibimgOpLevels, LibimgOpParams,
+    LibimgOpResize, LibimgPreflight, LibimgSampleType, LibimgStatus,
+};
+
+/// Monotonic C-ABI version matching `LIBIMG_FFI_ABI_VERSION` in `include/libimg.h`.
+pub const LIBIMG_FFI_ABI_VERSION: u32 = 1;
+
+const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+// ---- Internal boundary helpers ----
+
+/// Allocate a NUL-terminated `CString`, replacing any interior NUL byte with `U+FFFD`.
+fn into_c_string_ptr(message: &str) -> *mut c_char {
+    let cstr = if message.as_bytes().contains(&0) {
+        CString::new(message.replace('\0', "\u{FFFD}"))
+    } else {
+        CString::new(message)
+    };
+    match cstr {
+        Ok(s) => s.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("internal panic: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("internal panic: {s}")
+    } else {
+        "internal panic: non-string payload".to_owned()
+    }
+}
+
+/// Write a sanitized error message into `out_err` without allowing unwinding.
+///
+/// # Safety
+/// `out_err` must be non-null, properly aligned, and writable for `*mut c_char`.
+unsafe fn write_err_no_unwind(out_err: *mut *mut c_char, message: &str) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let raw = into_c_string_ptr(message);
+        // SAFETY: Caller guarantees `out_err` is non-null, aligned, and writable.
+        unsafe { ptr::write(out_err, raw) };
+    }));
+}
+
+/// Reset an output pointer to `value` when it is non-null and properly aligned.
+///
+/// # Safety
+/// If `out` is non-null and aligned, it must be valid for writes of `T`.
+unsafe fn clear_out<T>(out: *mut T, value: T) {
+    if !out.is_null() && out.is_aligned() {
+        // SAFETY: `out` is non-null, aligned, and valid for writes per caller contract.
+        unsafe { ptr::write(out, value) };
+    }
+}
+
+/// Execute a fallible FFI body inside `catch_unwind`, mapping errors and panics
+/// to [`LibimgStatus`] and optionally populating `*out_err`.
+///
+/// # Safety
+/// If `out_err` is non-null and aligned, it must be valid for writes of `*mut c_char`.
+unsafe fn ffi_guard<F>(out_err: *mut *mut c_char, f: F) -> LibimgStatus
+where
+    F: FnOnce() -> Result<(), FfiError>,
+{
+    let can_write_err = !out_err.is_null() && out_err.is_aligned();
+    if can_write_err {
+        // SAFETY: `out_err` is non-null, aligned, and writable per caller contract.
+        unsafe { ptr::write(out_err, ptr::null_mut()) };
+    } else if !out_err.is_null() {
+        return LibimgStatus::InvalidArg;
+    }
+
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => LibimgStatus::Ok,
+        Ok(Err(err)) => {
+            if can_write_err {
+                // SAFETY: `out_err` is non-null, aligned, and writable per caller contract.
+                unsafe { write_err_no_unwind(out_err, &err.message) };
+            }
+            err.status
+        }
+        Err(payload) => {
+            let _ = catch_unwind(AssertUnwindSafe(move || {
+                if can_write_err {
+                    let msg = format_panic_payload(payload.as_ref());
+                    let raw = into_c_string_ptr(&msg);
+                    // SAFETY: `out_err` is non-null, aligned, and writable per caller contract.
+                    unsafe { ptr::write(out_err, raw) };
+                }
+                drop(payload);
+            }));
+            LibimgStatus::InternalPanic
+        }
+    }
+}
+
+/// Execute an infallible FFI body inside `catch_unwind`, returning `fallback` on panic.
+fn ffi_guard_value<T, F>(fallback: T, f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(val) => val,
+        Err(payload) => {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
+            fallback
+        }
+    }
+}
+
+fn require_out_ptr<T>(out: *mut T, name: &str) -> Result<*mut T, FfiError> {
+    if out.is_null() {
+        return Err(FfiError::null_arg(name));
+    }
+    if !out.is_aligned() {
+        return Err(FfiError::invalid_arg(format!(
+            "argument `{name}` is not properly aligned"
+        )));
+    }
+    Ok(out)
+}
+
+/// Validate a non-null, aligned raw pointer and borrow it for `'a`.
+///
+/// # Safety
+/// If `ptr` is non-null and aligned, it must point to a valid, initialized `T`
+/// that remains alive and unmutated for `'a`.
+unsafe fn borrow_ref<'a, T>(ptr: *const T, name: &str) -> Result<&'a T, FfiError> {
+    if ptr.is_null() {
+        return Err(FfiError::null_arg(name));
+    }
+    if !ptr.is_aligned() {
+        return Err(FfiError::invalid_arg(format!(
+            "argument `{name}` is not properly aligned"
+        )));
+    }
+    // SAFETY: `ptr` is verified non-null and aligned; caller guarantees validity for `'a`.
+    Ok(unsafe { &*ptr })
+}
+
+/// Validate a required, non-empty input byte buffer against `isize::MAX` and
+/// `budget.max_bytes_read` before constructing a Rust slice.
+///
+/// # Safety
+/// If `data` is non-null and `0 < len <= min(isize::MAX, budget.max_bytes_read)`,
+/// `[data, data + len)` must be valid for reads of initialized `u8` bytes within
+/// a single allocated object and unmutated for `'a`.
+unsafe fn borrow_input_bytes<'a>(
+    data: *const u8,
+    len: usize,
+    budget: &ResourceBudget,
+    name: &str,
+) -> Result<&'a [u8], FfiError> {
+    if data.is_null() {
+        return Err(FfiError::null_arg(name));
+    }
+    if len == 0 {
+        return Err(FfiError::invalid_arg(format!(
+            "argument `{name}` length must be greater than 0"
+        )));
+    }
+    if len > isize::MAX as usize {
+        return Err(FfiError::invalid_arg(format!(
+            "argument `{name}` length {len} exceeds maximum slice size ({})",
+            isize::MAX
+        )));
+    }
+    budget.check_bytes_read(len as u64)?;
+    // SAFETY: `data` is non-null, `u8` has alignment 1, `0 < len <= isize::MAX`,
+    // and caller guarantees `[data, data + len)` is initialized and live for `'a`.
+    Ok(unsafe { slice::from_raw_parts(data, len) })
+}
+
+/// Validate a possibly-empty slice of `T`. When `len == 0`, returns `&[]`
+/// without calling `slice::from_raw_parts` (so `ptr` may be null).
+///
+/// # Safety
+/// When `len > 0`, `ptr` is non-null, aligned, and `len * size_of::<T>() <= isize::MAX`,
+/// `[ptr, ptr + len)` must refer to `len` initialized `T` values within a single
+/// allocated object and remain unmutated for `'a`.
+unsafe fn borrow_optional_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+    name: &str,
+) -> Result<&'a [T], FfiError> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(FfiError::null_arg(name));
+    }
+    if !ptr.is_aligned() {
+        return Err(FfiError::invalid_arg(format!(
+            "argument `{name}` is not properly aligned"
+        )));
+    }
+    let total_bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| {
+        FfiError::invalid_arg(format!("argument `{name}` byte length overflows usize"))
+    })?;
+    if total_bytes > isize::MAX as usize {
+        return Err(FfiError::invalid_arg(format!(
+            "argument `{name}` byte length {total_bytes} exceeds maximum slice size ({})",
+            isize::MAX
+        )));
+    }
+    // SAFETY: `ptr` is non-null and aligned, `len * size_of::<T>() <= isize::MAX`,
+    // and caller guarantees `[ptr, ptr + len)` is initialized and live for `'a`.
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// Validate a required NUL-terminated UTF-8 C string.
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to a valid NUL-terminated byte sequence
+/// of length `<= isize::MAX` within a single allocation, unmutated for `'a`.
+unsafe fn borrow_utf8_cstr<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, FfiError> {
+    if ptr.is_null() {
+        return Err(FfiError::null_arg(name));
+    }
+    // SAFETY: `ptr` is non-null; caller guarantees a valid NUL-terminated C string for `'a`.
+    let cstr = unsafe { CStr::from_ptr(ptr) };
+    cstr.to_str().map_err(|err| {
+        FfiError::new(
+            LibimgStatus::InvalidUtf8,
+            format!("argument `{name}` is not valid UTF-8: {err}"),
+        )
+    })
+}
+
+fn parse_format(format: &str) -> Result<CodecFormat, FfiError> {
+    CodecFormat::from_id(format).ok_or_else(|| {
+        FfiError::new(
+            LibimgStatus::UnsupportedFeature,
+            format!("unsupported image format `{format}`"),
+        )
+    })
+}
+
+// ---- Version & capability queries ----
+
+/// Return the compiled C-ABI version ([`LIBIMG_FFI_ABI_VERSION`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn libimg_abi_version() -> u32 {
+    ffi_guard_value(0, || LIBIMG_FFI_ABI_VERSION)
+}
+
+/// Return a static, NUL-terminated UTF-8 crate version string.
+///
+/// The returned pointer is owned by the library and must **not** be passed to
+/// [`libimg_string_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn libimg_version_string() -> *const c_char {
+    ffi_guard_value(ptr::null(), || VERSION_CSTR.as_ptr().cast::<c_char>())
+}
+
+/// Write a heap-allocated, sorted, comma-separated list of built-in codec IDs
+/// usable through [`libimg_decode_bytes_as`] into `*out_formats`.
+///
+/// Note that `jpeg` is decode-only, and headerless Bayer `raw` is excluded
+/// because it requires explicit unpack parameters. Free `*out_formats` with
+/// [`libimg_string_free`].
+///
+/// # Safety
+/// - If non-null and aligned, `out_formats` and `out_err` must be valid for
+///   writes of `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_supported_formats(
+    out_formats: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_formats` is writable when non-null and aligned.
+    unsafe { clear_out(out_formats, ptr::null_mut()) };
+    let body = || {
+        let out_formats = require_out_ptr(out_formats, "out_formats")?;
+        let mut registry = CodecRegistry::new();
+        register_builtin_codecs(&mut registry)?;
+        let mut ids: Vec<&str> = registry
+            .list()
+            .into_iter()
+            .filter(|info| {
+                info.can_decode
+                    && CodecFormat::from_id(&info.id).is_some_and(|fmt| fmt != CodecFormat::Raw)
+            })
+            .map(|info| info.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        let joined = ids.join(",");
+        let raw = into_c_string_ptr(&joined);
+        // SAFETY: `out_formats` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_formats, raw) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+// ---- Budgets & contexts ----
+
+/// Return [`ResourceBudget::default()`] as a [`LibimgBudget`].
+#[unsafe(no_mangle)]
+pub extern "C" fn libimg_budget_default() -> LibimgBudget {
+    ffi_guard_value(LibimgBudget::default(), || {
+        LibimgBudget::from(ResourceBudget::default())
+    })
+}
+
+/// Return [`ResourceBudget::strict()`] as a [`LibimgBudget`].
+#[unsafe(no_mangle)]
+pub extern "C" fn libimg_budget_strict() -> LibimgBudget {
+    ffi_guard_value(LibimgBudget::default(), || {
+        LibimgBudget::from(ResourceBudget::strict())
+    })
+}
+
+/// Create a new [`LibimgContext`] from a validated copy of `*budget`.
+///
+/// # Safety
+/// - If non-null and aligned, `budget` must point to an initialized [`LibimgBudget`].
+/// - If non-null and aligned, `out_ctx` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_context_new(
+    budget: *const LibimgBudget,
+    out_ctx: *mut *mut LibimgContext,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_ctx` is writable when non-null and aligned.
+    unsafe { clear_out(out_ctx, ptr::null_mut()) };
+    let body = || {
+        // SAFETY: Caller guarantees `budget` is initialized when non-null and aligned.
+        let budget_ref = unsafe { borrow_ref(budget, "budget") }?;
+        let out_ctx = require_out_ptr(out_ctx, "out_ctx")?;
+        let budget = ResourceBudget::from(*budget_ref);
+        budget
+            .validate()
+            .map_err(|err| FfiError::invalid_arg(err.to_string()))?;
+        let inner = ImgContext::new(budget)?;
+        let handle = Box::into_raw(Box::new(LibimgContext { inner }));
+        // SAFETY: `out_ctx` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_ctx, handle) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Create a new [`LibimgContext`] using [`ResourceBudget::default()`].
+///
+/// # Safety
+/// - If non-null and aligned, `out_ctx` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_context_default(
+    out_ctx: *mut *mut LibimgContext,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_ctx` is writable when non-null and aligned.
+    unsafe { clear_out(out_ctx, ptr::null_mut()) };
+    let body = || {
+        let out_ctx = require_out_ptr(out_ctx, "out_ctx")?;
+        let inner = ImgContext::default_context()?;
+        let handle = Box::into_raw(Box::new(LibimgContext { inner }));
+        // SAFETY: `out_ctx` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_ctx, handle) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+// ---- Preflight, decode, encode & file I/O ----
+
+/// Run zero-pixel `B1–B10` container preflight on `[data, data + len)` under `ctx`'s budget.
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` must be a live [`LibimgContext`] handle.
+/// - If `data` is non-null and `0 < len <= min(isize::MAX, ctx.budget.max_bytes_read)`,
+///   `[data, data + len)` must point to initialized readable bytes for this call.
+/// - If non-null and aligned, `out_preflight` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_preflight(
+    ctx: *const LibimgContext,
+    data: *const u8,
+    len: usize,
+    out_preflight: *mut LibimgPreflight,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_preflight` is writable when non-null and aligned.
+    unsafe { clear_out(out_preflight, LibimgPreflight::default()) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        let out_preflight = require_out_ptr(out_preflight, "out_preflight")?;
+        // SAFETY: Caller guarantees `[data, data + len)` is readable when within bounds.
+        let bytes = unsafe { borrow_input_bytes(data, len, ctx.inner.budget(), "data") }?;
+        let report = ctx.inner.probe(bytes)?;
+        // SAFETY: `out_preflight` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_preflight, LibimgPreflight::from(report)) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Open and decode the image file at NUL-terminated UTF-8 `path` under `ctx`'s budget.
+///
+/// Returns [`LibimgStatus::UnsupportedFeature`] on `wasm32`.
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` must be a live [`LibimgContext`] handle.
+/// - If non-null, `path` must point to a valid NUL-terminated C string.
+/// - If non-null and aligned, `out_image` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_open(
+    ctx: *const LibimgContext,
+    path: *const c_char,
+    out_image: *mut *mut LibimgImage,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_image` is writable when non-null and aligned.
+    unsafe { clear_out(out_image, ptr::null_mut()) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        // SAFETY: Caller guarantees `path` is a valid NUL-terminated C string when non-null.
+        let path = unsafe { borrow_utf8_cstr(path, "path") }?;
+        let out_image = require_out_ptr(out_image, "out_image")?;
+        if path.is_empty() {
+            return Err(FfiError::invalid_arg("argument `path` must not be empty"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let inner = ctx.inner.open(path)?;
+            let handle = Box::into_raw(Box::new(LibimgImage { inner }));
+            // SAFETY: `out_image` is validated non-null and aligned, and writable per caller.
+            unsafe { ptr::write(out_image, handle) };
+            Ok(())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (ctx, out_image);
+            Err(FfiError::new(
+                LibimgStatus::UnsupportedFeature,
+                "libimg_open is not supported on wasm32",
+            ))
+        }
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Auto-detect format, run `B1–B10` preflight, and decode `[data, data + len)`
+/// under `ctx`'s budget.
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` must be a live [`LibimgContext`] handle.
+/// - If `data` is non-null and `0 < len <= min(isize::MAX, ctx.budget.max_bytes_read)`,
+///   `[data, data + len)` must point to initialized readable bytes for this call.
+/// - If non-null and aligned, `out_image` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_decode_bytes(
+    ctx: *const LibimgContext,
+    data: *const u8,
+    len: usize,
+    out_image: *mut *mut LibimgImage,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_image` is writable when non-null and aligned.
+    unsafe { clear_out(out_image, ptr::null_mut()) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        let out_image = require_out_ptr(out_image, "out_image")?;
+        // SAFETY: Caller guarantees `[data, data + len)` is readable when within bounds.
+        let bytes = unsafe { borrow_input_bytes(data, len, ctx.inner.budget(), "data") }?;
+        let inner = ctx.inner.decode_bytes(bytes)?;
+        let handle = Box::into_raw(Box::new(LibimgImage { inner }));
+        // SAFETY: `out_image` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_image, handle) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Decode `[data, data + len)` explicitly using `format` under `ctx`'s budget.
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` must be a live [`LibimgContext`] handle.
+/// - If `data` is non-null and `0 < len <= min(isize::MAX, ctx.budget.max_bytes_read)`,
+///   `[data, data + len)` must point to initialized readable bytes for this call.
+/// - If non-null, `format` must point to a valid NUL-terminated C string.
+/// - If non-null and aligned, `out_image` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_decode_bytes_as(
+    ctx: *const LibimgContext,
+    data: *const u8,
+    len: usize,
+    format: *const c_char,
+    out_image: *mut *mut LibimgImage,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_image` is writable when non-null and aligned.
+    unsafe { clear_out(out_image, ptr::null_mut()) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        // SAFETY: Caller guarantees `format` is a valid NUL-terminated C string when non-null.
+        let format_str = unsafe { borrow_utf8_cstr(format, "format") }?;
+        let out_image = require_out_ptr(out_image, "out_image")?;
+        // SAFETY: Caller guarantees `[data, data + len)` is readable when within bounds.
+        let bytes = unsafe { borrow_input_bytes(data, len, ctx.inner.budget(), "data") }?;
+        let fmt = parse_format(format_str)?;
+        let inner = ctx.inner.decode_bytes_as(bytes, fmt)?;
+        let handle = Box::into_raw(Box::new(LibimgImage { inner }));
+        // SAFETY: `out_image` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_image, handle) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Encode `image` into `format`, returning an owned byte buffer via `*out_data`
+/// and `*out_len` (free with [`libimg_bytes_free`]).
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` and `image` must be live handles.
+/// - If non-null, `format` must point to a valid NUL-terminated C string.
+/// - If non-null and aligned, `out_data`, `out_len`, and `out_err` must be valid
+///   for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_encode_bytes(
+    ctx: *const LibimgContext,
+    image: *const LibimgImage,
+    format: *const c_char,
+    out_data: *mut *mut u8,
+    out_len: *mut usize,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_data` is writable when non-null and aligned.
+    unsafe { clear_out(out_data, ptr::null_mut()) };
+    // SAFETY: Caller guarantees `out_len` is writable when non-null and aligned.
+    unsafe { clear_out(out_len, 0) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+        let image = unsafe { borrow_ref(image, "image") }?;
+        // SAFETY: Caller guarantees `format` is a valid NUL-terminated C string when non-null.
+        let format_str = unsafe { borrow_utf8_cstr(format, "format") }?;
+        let out_data = require_out_ptr(out_data, "out_data")?;
+        let out_len = require_out_ptr(out_len, "out_len")?;
+        let fmt = parse_format(format_str)?;
+        let boxed = ctx
+            .inner
+            .encode_bytes(&image.inner, fmt)?
+            .into_boxed_slice();
+        let (raw, len) = if boxed.is_empty() {
+            (ptr::null_mut(), 0)
+        } else {
+            let len = boxed.len();
+            (Box::into_raw(boxed).cast::<u8>(), len)
+        };
+        // SAFETY: `out_data` and `out_len` are validated non-null, aligned, and writable.
+        unsafe {
+            ptr::write(out_data, raw);
+            ptr::write(out_len, len);
+        }
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Encode `image` and write it to NUL-terminated UTF-8 `path`, inferring the
+/// format from `path`'s extension.
+///
+/// Returns [`LibimgStatus::UnsupportedFeature`] on `wasm32`.
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` and `image` must be live handles.
+/// - If non-null, `path` must point to a valid NUL-terminated C string.
+/// - If non-null and aligned, `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_save(
+    ctx: *const LibimgContext,
+    image: *const LibimgImage,
+    path: *const c_char,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+        let image = unsafe { borrow_ref(image, "image") }?;
+        // SAFETY: Caller guarantees `path` is a valid NUL-terminated C string when non-null.
+        let path = unsafe { borrow_utf8_cstr(path, "path") }?;
+        if path.is_empty() {
+            return Err(FfiError::invalid_arg("argument `path` must not be empty"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ctx.inner.save(&image.inner, path)?;
+            Ok(())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (ctx, image);
+            Err(FfiError::new(
+                LibimgStatus::UnsupportedFeature,
+                "libimg_save is not supported on wasm32",
+            ))
+        }
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+// ---- Image inspection ----
+
+/// Read a field from a live `LibimgImage` inside `catch_unwind`, returning
+/// `fallback` if `image` is null, misaligned, or on panic.
+///
+/// # Safety
+/// If `image` is non-null and aligned, it must be a live [`LibimgImage`] handle.
+unsafe fn with_image<T: Copy, F>(image: *const LibimgImage, fallback: T, f: F) -> T
+where
+    F: FnOnce(&libimg::DecodedImage) -> T,
+{
+    ffi_guard_value(fallback, || {
+        if image.is_null() || !image.is_aligned() {
+            return fallback;
+        }
+        // SAFETY: `image` is non-null and aligned; caller guarantees it is a live handle.
+        let img = unsafe { &*image };
+        f(&img.inner)
+    })
+}
+
+/// Return image width in pixels, or `0` if `image` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `image` must be a live [`LibimgImage`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_image_width(image: *const LibimgImage) -> u32 {
+    // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+    unsafe { with_image(image, 0, libimg::DecodedImage::width) }
+}
+
+/// Return image height in pixels, or `0` if `image` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `image` must be a live [`LibimgImage`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_image_height(image: *const LibimgImage) -> u32 {
+    // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+    unsafe { with_image(image, 0, libimg::DecodedImage::height) }
+}
+
+/// Return channel count per pixel, or `0` if `image` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `image` must be a live [`LibimgImage`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_image_channels(image: *const LibimgImage) -> u32 {
+    // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+    unsafe {
+        with_image(image, 0, |img| {
+            u32::from(img.channel_layout().channel_count())
+        })
+    }
+}
+
+/// Return per-channel sample type, or [`LibimgSampleType::Unknown`] if `image`
+/// is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `image` must be a live [`LibimgImage`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_image_sample_type(image: *const LibimgImage) -> LibimgSampleType {
+    // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+    unsafe {
+        with_image(image, LibimgSampleType::Unknown, |img| {
+            LibimgSampleType::from(img.sample_type())
+        })
+    }
+}
+
+/// Return per-sample bit depth (`1..=32`), or `0` if `image` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `image` must be a live [`LibimgImage`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_image_bit_depth(image: *const LibimgImage) -> u8 {
+    // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+    unsafe { with_image(image, 0, |img| img.bit_depth().bits()) }
+}
+
+/// Return a borrowed pointer to raw native-endian pixel bytes, or null if
+/// `image` is null, misaligned, or empty.
+///
+/// Valid until [`libimg_image_free`] is called on `image`. Do **not** free this pointer.
+///
+/// # Safety
+/// If non-null and aligned, `image` must be a live [`LibimgImage`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_image_data(image: *const LibimgImage) -> *const u8 {
+    // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+    unsafe {
+        with_image(image, ptr::null(), |img| {
+            let bytes = img.as_bytes();
+            if bytes.is_empty() {
+                ptr::null()
+            } else {
+                bytes.as_ptr()
+            }
+        })
+    }
+}
+
+/// Return the byte length of [`libimg_image_data`], or `0` if `image` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `image` must be a live [`LibimgImage`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_image_len(image: *const LibimgImage) -> usize {
+    // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+    unsafe { with_image(image, 0, |img| img.as_bytes().len()) }
+}
+
+// ---- Pipeline execution ----
+
+/// Apply `ops[0..ops_len)` to `image` via [`libimg::Pipeline`] under `ctx`'s
+/// [`ResourceBudget`].
+///
+/// When `ops_len == 0`, `ops` may be null or non-null and a validated clone of
+/// `image` is returned.
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` and `image` must be live handles.
+/// - When `ops_len > 0`, `ops` is non-null, aligned, and
+///   `ops_len * size_of::<LibimgOp>() <= isize::MAX`, `[ops, ops + ops_len)`
+///   must point to `ops_len` [`LibimgOp`] values whose `kind`, `border`, and
+///   active `params` union member are initialized for the duration of this call.
+/// - If non-null and aligned, `out_image` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_apply_ops(
+    ctx: *const LibimgContext,
+    image: *const LibimgImage,
+    ops: *const LibimgOp,
+    ops_len: usize,
+    out_image: *mut *mut LibimgImage,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_image` is writable when non-null and aligned.
+    unsafe { clear_out(out_image, ptr::null_mut()) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        // SAFETY: Caller guarantees `image` is live when non-null and aligned.
+        let image = unsafe { borrow_ref(image, "image") }?;
+        let out_image = require_out_ptr(out_image, "out_image")?;
+        // SAFETY: Caller guarantees `ops[0..ops_len)` is initialized when non-empty and in bounds.
+        let ops_slice = unsafe { borrow_optional_slice(ops, ops_len, "ops") }?;
+
+        let mut pipeline = ctx.inner.pipeline(&image.inner);
+        for (index, op) in ops_slice.iter().enumerate() {
+            // SAFETY: Caller guarantees the active `params` union member for `op.kind` is initialized.
+            pipeline = unsafe { append_op(pipeline, op, index) }?;
+        }
+        let inner = pipeline.run()?;
+        let handle = Box::into_raw(Box::new(LibimgImage { inner }));
+        // SAFETY: `out_image` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_image, handle) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+// ---- Deallocation ----
+
+/// Free a string returned by [`libimg_supported_formats`] or `out_err`.
+///
+/// Passing null is a safe no-op.
+///
+/// # Safety
+/// If non-null, `s` must have been returned by this library via `out_err` or
+/// [`libimg_supported_formats`], must not have been freed previously, and must
+/// not have had its length or NUL terminator altered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_string_free(s: *mut c_char) {
+    ffi_guard_value((), || {
+        if !s.is_null() {
+            // SAFETY: `s` is non-null and was created by `CString::into_raw` per caller contract.
+            drop(unsafe { CString::from_raw(s) });
+        }
+    });
+}
+
+/// Free a byte buffer returned by [`libimg_encode_bytes`].
+///
+/// Passing null is a safe no-op.
+///
+/// # Safety
+/// If non-null, `data` must have been returned by [`libimg_encode_bytes`] with
+/// the exact matching `len`, and must not have been freed previously.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_bytes_free(data: *mut u8, len: usize) {
+    ffi_guard_value((), || {
+        if data.is_null() || len == 0 || len > isize::MAX as usize {
+            return;
+        }
+        let slice_ptr = ptr::slice_from_raw_parts_mut(data, len);
+        // SAFETY: `data` is non-null with `0 < len <= isize::MAX` and originated from
+        // `Box::<[u8]>::into_raw` with the exact length `len` per caller contract.
+        drop(unsafe { Box::from_raw(slice_ptr) });
+    });
+}
+
+/// Free an image handle returned by [`libimg_open`], [`libimg_decode_bytes`],
+/// [`libimg_decode_bytes_as`], or [`libimg_apply_ops`].
+///
+/// Passing null is a safe no-op.
+///
+/// # Safety
+/// If non-null, `image` must be a uniquely owned handle returned by this library
+/// that has not been freed previously and is not concurrently accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_image_free(image: *mut LibimgImage) {
+    ffi_guard_value((), || {
+        if !image.is_null() && image.is_aligned() {
+            // SAFETY: `image` is non-null, aligned, and uniquely owned from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(image) });
+        }
+    });
+}
+
+/// Free a context handle returned by [`libimg_context_new`] or [`libimg_context_default`].
+///
+/// Passing null is a safe no-op.
+///
+/// # Safety
+/// If non-null, `ctx` must be a uniquely owned handle returned by this library
+/// that has not been freed previously and is not concurrently accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_context_free(ctx: *mut LibimgContext) {
+    ffi_guard_value((), || {
+        if !ctx.is_null() && ctx.is_aligned() {
+            // SAFETY: `ctx` is non-null, aligned, and uniquely owned from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(ctx) });
+        }
+    });
+}
