@@ -368,8 +368,8 @@ fn read_preflight_window<R: Read>(
         match reader.read(&mut chunk[..want]) {
             Ok(0) => break,
             Ok(n) => {
+                budget.check_alloc_bytes((head.len() + n) as u64)?;
                 head.extend_from_slice(&chunk[..n]);
-                budget.check_alloc_bytes(head.len() as u64)?;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
@@ -1784,7 +1784,9 @@ impl<W: Write + 'static> Write for CheckedPngWriter<W> {
         match guard.write(buf) {
             Ok(n) => Ok(n),
             Err(err) => {
-                self.record_err(&err);
+                if err.kind() != io::ErrorKind::Interrupted {
+                    self.record_err(&err);
+                }
                 Err(err)
             }
         }

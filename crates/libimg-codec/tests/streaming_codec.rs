@@ -390,19 +390,23 @@ fn png_stream_sink_propagates_write_errors_on_finish() {
 
 #[test]
 fn budgeted_buf_read_handles_eintr_without_stale_replay() {
-    let spec = ImageSpec::new(128, 128, PixelFormat::RGB8).unwrap();
+    // Use high-entropy pixels so encoded PNG > 64 KiB (preflight reads 16x4KiB, then BudgetedBufRead::fill_buf reads rest).
+    let spec = ImageSpec::new(256, 256, PixelFormat::RGB8).unwrap();
     let mut raw = Vec::with_capacity(spec.buffer_bytes().unwrap());
-    for i in 0..spec.buffer_bytes().unwrap() {
-        raw.push((i % 251) as u8);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..spec.buffer_bytes().unwrap() {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        raw.push((state >> 56) as u8);
     }
     let png = encode_png(&spec, &raw).unwrap();
+    assert!(png.len() > 64 * 1024);
 
-    // Inject EINTR after preflight has read head (read #3 happens inside BudgetedBufRead)
+    // Inject EINTR after 64 KiB preflight window (read #18 lands inside BudgetedBufRead::fill_buf).
     let mut dec = open_stream_decoder(
         InterruptingReader {
             inner: Cursor::new(&png),
             reads_done: 0,
-            inject_on_read: 3,
+            inject_on_read: 18,
         },
         &ResourceBudget::default(),
     )
@@ -451,9 +455,7 @@ fn tiff_strip_rejects_planar_and_handles_u32_max_rows_per_strip() {
 
 #[test]
 fn large_png_missing_iend_and_high_ratio_bomb_fail_closed() {
-    // Build a > 64 KiB all-zero PNG (65 KiB tEXt + 16384x16 RGB8 all-zeros -> 786 KiB raw, tiny IDAT)
-    //Wait: use 4096x256 RGB8 all-zeros (3 MiB raw, ~10 KiB IDAT) + 60 KiB tEXt -> > 64 KiB total, ratio ~45x,
-    // or 16384x128 (6 MiB raw, ~8 KiB IDAT) + 60 KiB tEXt -> ~90x, or 16384x512 (24 MiB raw, ~32 KiB IDAT) + 40 KiB tEXt -> ~330x > 256!
+    // > 64 KiB all-zero PNG (16384x512 = 24 MiB raw, ~32 KiB IDAT + 40 KiB tEXt -> ratio > 256).
     let base_png = make_minimal_png(16_384, 512, 0);
     let mut pad_text = b"Pad\0".to_vec();
     pad_text.resize(40 * 1024, b'a');
