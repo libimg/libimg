@@ -3,7 +3,10 @@ use clap::{Args, Parser, Subcommand};
 use libimg_bench::dashboard::{
     DashboardExportOptions, export_dashboard_bundle, serve_dashboard_blocking,
 };
-use libimg_bench::doctor::{CalibrationMode, DEFAULT_BUNDLE_PREFIX, DoctorOptions, run_doctor};
+use libimg_bench::doctor::{
+    CalibrationMode, DEFAULT_BUNDLE_PREFIX, DoctorOptions, default_host_map_path,
+    load_host_map_from, resolve_host_map_entry, run_doctor,
+};
 use libimg_bench::ingest::ingest_paths;
 use libimg_bench::procure::{SliceFilter, procure_baselines, procure_corpus, sync_corpus};
 use libimg_bench::report::{
@@ -90,6 +93,12 @@ struct DoctorArgs {
     /// Write output to a file instead of stdout
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Print the local sanitized_id -> raw_hostname map JSON and exit
+    #[arg(long, conflicts_with = "map_host")]
+    show_host_map: bool,
+    /// Look up a sanitized machine_id or raw hostname in the local host map and exit
+    #[arg(long, value_name = "ID_OR_HOST")]
+    map_host: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -302,6 +311,41 @@ fn run() -> Result<ExitCode> {
 
     match cmd {
         BenchCommand::Doctor(args) => {
+            if args.show_host_map || args.map_host.is_some() {
+                let map_path = default_host_map_path()?;
+                let map = load_host_map_from(&map_path)?;
+                let rendered = if let Some(ref query) = args.map_host {
+                    let Some((sanitized_id, raw_hostname)) = resolve_host_map_entry(&map, query)
+                    else {
+                        bail!(
+                            "host map {} has no entry matching '{}'",
+                            map_path.display(),
+                            query.trim()
+                        );
+                    };
+                    let entry = serde_json::json!({
+                        "sanitized_id": sanitized_id,
+                        "raw_hostname": raw_hostname,
+                    });
+                    match args.format.as_str() {
+                        "json" => serde_json::to_string_pretty(&entry)?,
+                        "toml" => toml::to_string_pretty(&entry)?,
+                        other => {
+                            bail!("unsupported doctor --format '{other}' (expected json or toml)")
+                        }
+                    }
+                } else {
+                    match args.format.as_str() {
+                        "json" => serde_json::to_string_pretty(&map)?,
+                        "toml" => toml::to_string_pretty(&map)?,
+                        other => {
+                            bail!("unsupported doctor --format '{other}' (expected json or toml)")
+                        }
+                    }
+                };
+                emit_output(&rendered, args.out.as_deref())?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let calibration = if args.no_calibrate {
                 CalibrationMode::None
             } else if args.calibrate {

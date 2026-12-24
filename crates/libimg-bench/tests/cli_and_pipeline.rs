@@ -2600,3 +2600,71 @@ inner_threads_n = [1]
     assert!(!s.crash_or_ub, "{} crashed/trapped", s.binary_id);
     assert_eq!(s.leaked_bytes, 0, "{} leaked bytes", s.binary_id);
 }
+
+#[test]
+fn doctor_sanitizes_machine_id_and_persists_reversible_host_map_via_env() {
+    let bin = env!("CARGO_BIN_EXE_libimg-bench");
+    let tmp = TempDir::new().unwrap();
+    let map_path = tmp.path().join("nested").join("host_map.local.json");
+
+    let out = Command::new(bin)
+        .env("LIBIMG_HOST_MAP", &map_path)
+        .args(["doctor", "--no-calibrate", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let host_env = &doc["hosts"][0]["host_env"];
+    let machine_id = host_env["machine_id"].as_str().unwrap();
+    let os = host_env["os"].as_str().unwrap();
+    let arch = host_env["arch"].as_str().unwrap();
+    let prefix = format!("{os}-{arch}-");
+    assert!(
+        machine_id.starts_with(&prefix),
+        "expected sanitized prefix {prefix}, got {machine_id}"
+    );
+    let suffix = &machine_id[prefix.len()..];
+    assert_eq!(suffix.len(), 12);
+    assert!(suffix.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+
+    let show_out = Command::new(bin)
+        .env("LIBIMG_HOST_MAP", &map_path)
+        .args(["doctor", "--show-host-map", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let map_val: serde_json::Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    let raw_host = map_val[machine_id]
+        .as_str()
+        .expect("sanitized machine_id present in host map");
+    assert!(!raw_host.is_empty());
+    assert!(!host_env.to_string().contains(raw_host));
+    assert_eq!(
+        machine_id,
+        libimg_bench::doctor::sanitize_machine_id(raw_host, os, arch)
+    );
+
+    let lookup_out = Command::new(bin)
+        .env("LIBIMG_HOST_MAP", &map_path)
+        .args(["doctor", "--map-host", machine_id, "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(lookup_out.status.success());
+    let entry: serde_json::Value = serde_json::from_slice(&lookup_out.stdout).unwrap();
+    assert_eq!(entry["sanitized_id"].as_str(), Some(machine_id));
+    assert_eq!(entry["raw_hostname"].as_str(), Some(raw_host));
+
+    let rev_out = Command::new(bin)
+        .env("LIBIMG_HOST_MAP", &map_path)
+        .args(["doctor", "--map-host", raw_host, "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(rev_out.status.success());
+    let rev_entry: serde_json::Value = serde_json::from_slice(&rev_out.stdout).unwrap();
+    assert_eq!(rev_entry["sanitized_id"].as_str(), Some(machine_id));
+    assert_eq!(rev_entry["raw_hostname"].as_str(), Some(raw_host));
+}

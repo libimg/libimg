@@ -9,4 +9,6 @@ data/worker_tmp/
 data/*.sqlite-wal
 data/*.sqlite-shm
 data/*.sqlite-journal
+*host_map*local*
+*host_map*.json
 *.tmp

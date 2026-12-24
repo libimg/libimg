@@ -14,6 +14,142 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 pub const DEFAULT_BUNDLE_PREFIX: &str = "/opt/libimg-bench";
+pub const HOST_MAP_ENV_VAR: &str = "LIBIMG_HOST_MAP";
+
+pub fn sanitize_machine_id(raw_host: &str, os: &str, arch: &str) -> String {
+    let os_tok = sanitize_label_token(os, "unknown");
+    let arch_tok = sanitize_label_token(arch, "unknown");
+    let host_tok = raw_host.trim();
+    let mut hasher = Sha256::new();
+    hasher.update(os_tok.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(arch_tok.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(host_tok.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("{os_tok}-{arch_tok}-{}", &digest[..12])
+}
+
+fn sanitize_label_token(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn default_host_map_path() -> Result<PathBuf> {
+    if let Some(val) = std::env::var_os(HOST_MAP_ENV_VAR)
+        && !val.is_empty()
+    {
+        return Ok(PathBuf::from(val));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("libimg").join("host_map.json"));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home)
+            .join(".config")
+            .join("libimg")
+            .join("host_map.json"));
+    }
+    bail!(
+        "cannot determine local host_map.json path (set HOME, XDG_CONFIG_HOME, or {HOST_MAP_ENV_VAR})"
+    )
+}
+
+pub fn load_host_map_from(path: &Path) -> Result<BTreeMap<String, String>> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("reading host map {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_str(&raw).with_context(|| format!("parsing host map {}", path.display()))
+}
+
+pub fn record_host_mapping_at(path: &Path, sanitized_id: &str, raw_host: &str) -> Result<()> {
+    let sanitized_id = sanitized_id.trim();
+    let raw_host = raw_host.trim();
+    if sanitized_id.is_empty() || raw_host.is_empty() {
+        bail!("host map entries require non-empty sanitized_id and raw_host");
+    }
+
+    let mut map = load_host_map_from(path)?;
+    if let Some(existing) = map.get(sanitized_id) {
+        if existing == raw_host {
+            return Ok(());
+        }
+        bail!(
+            "host map collision for '{sanitized_id}' in {} (existing entry differs)",
+            path.display()
+        );
+    }
+    map.insert(sanitized_id.to_string(), raw_host.to_string());
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating host map directory {}", parent.display()))?;
+
+    let mut payload = serde_json::to_string_pretty(&map)?;
+    payload.push('\n');
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temp host map in {}", parent.display()))?;
+    tmp.write_all(payload.as_bytes())?;
+    tmp.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting permissions on {}", tmp.path().display()))?;
+    }
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("persisting host map {}", path.display()))?;
+    Ok(())
+}
+
+pub fn record_default_host_mapping(sanitized_id: &str, raw_host: &str) -> Result<PathBuf> {
+    let path = default_host_map_path()?;
+    record_host_mapping_at(&path, sanitized_id, raw_host)?;
+    Ok(path)
+}
+
+pub fn resolve_host_map_entry<'a>(
+    map: &'a BTreeMap<String, String>,
+    query: &str,
+) -> Option<(&'a str, &'a str)> {
+    let q = query.trim();
+    if let Some((k, v)) = map.get_key_value(q) {
+        return Some((k.as_str(), v.as_str()));
+    }
+    map.iter()
+        .find(|(_, v)| v.as_str() == q)
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+}
 
 pub const DISCOVERY_TOOLS: &[&str] = &[
     "rustc",
@@ -257,7 +393,8 @@ fn check_baselines_against_tools(
 pub fn probe_local_host(opts: &DoctorOptions) -> Result<DoctorReport> {
     let os = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
-    let machine_id = read_machine_id();
+    let raw_host = read_raw_machine_id();
+    let machine_id = sanitize_machine_id(&raw_host, &os, &arch);
     let os_kernel = run_cmd_stdout("uname", &["-sr"])
         .ok()
         .map(|s| s.trim().to_string())
@@ -344,12 +481,15 @@ pub fn probe_local_host(opts: &DoctorOptions) -> Result<DoctorReport> {
     };
     let host_env_sha256 = host_env.canonical_sha256()?;
 
-    let warnings = build_warnings(
+    let mut warnings = build_warnings(
         &host_env,
         aslr_randomize_va_space,
         perf_event_paranoid,
         &rapl_detail,
     );
+    if let Err(err) = record_default_host_mapping(&host_env.machine_id, &raw_host) {
+        warnings.push(format!("failed to record local host map: {err:#}"));
+    }
 
     Ok(DoctorReport {
         host_target: "local".to_string(),
@@ -472,12 +612,23 @@ fi
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_remote_probe_output(target, &stdout)
+    let (mut report, raw_host) = parse_remote_probe_output_with_raw(target, &stdout)?;
+    if let Err(err) = record_default_host_mapping(&report.host_env.machine_id, &raw_host) {
+        report
+            .warnings
+            .push(format!("failed to record remote host map: {err:#}"));
+    }
+    Ok(report)
 }
 
 pub fn parse_remote_probe_output(target: &str, raw: &str) -> Result<DoctorReport> {
+    let (report, _) = parse_remote_probe_output_with_raw(target, raw)?;
+    Ok(report)
+}
+
+fn parse_remote_probe_output_with_raw(target: &str, raw: &str) -> Result<(DoctorReport, String)> {
     let sections = split_sections(raw);
-    let machine_id = sections
+    let raw_host = sections
         .get("HOSTNAME")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -495,6 +646,7 @@ pub fn parse_remote_probe_output(target: &str, raw: &str) -> Result<DoctorReport
         .get(1)
         .map(|s| (*s).to_string())
         .unwrap_or_else(|| "x86_64".to_string());
+    let machine_id = sanitize_machine_id(&raw_host, &os, &arch);
     let os_kernel = uname_lines.get(2).map(|s| (*s).to_string());
 
     let cpuinfo = sections.get("CPUINFO").map(String::as_str);
@@ -656,31 +808,34 @@ pub fn parse_remote_probe_output(target: &str, raw: &str) -> Result<DoctorReport
         &rapl_detail,
     );
 
-    Ok(DoctorReport {
-        host_target: target.to_string(),
-        host_env,
-        host_env_sha256,
-        cpu_stepping: cpu_parsed.cpu_stepping,
-        cpu_microcode: cpu_parsed.cpu_microcode,
-        nvme_devices,
-        aslr_randomize_va_space,
-        perf_event_paranoid,
-        thp_enabled,
-        rapl_detail,
-        wasmtime,
-        browsers,
-        calibration: CalibrationMetrics {
-            mode: CalibrationMode::None,
-            timer_overhead_ns: None,
-            memcpy_1t_gb_s: None,
-            triad_1t_gb_s: None,
-            triad_mt_gb_s: None,
+    Ok((
+        DoctorReport {
+            host_target: target.to_string(),
+            host_env,
+            host_env_sha256,
+            cpu_stepping: cpu_parsed.cpu_stepping,
+            cpu_microcode: cpu_parsed.cpu_microcode,
+            nvme_devices,
+            aslr_randomize_va_space,
+            perf_event_paranoid,
+            thp_enabled,
+            rapl_detail,
+            wasmtime,
+            browsers,
+            calibration: CalibrationMetrics {
+                mode: CalibrationMode::None,
+                timer_overhead_ns: None,
+                memcpy_1t_gb_s: None,
+                triad_1t_gb_s: None,
+                triad_mt_gb_s: None,
+            },
+            discovered_tools,
+            bundle_tools,
+            baseline_checks: Vec::new(),
+            warnings,
         },
-        discovered_tools,
-        bundle_tools,
-        baseline_checks: Vec::new(),
-        warnings,
-    })
+        raw_host,
+    ))
 }
 
 fn split_sections(raw: &str) -> BTreeMap<String, String> {
@@ -1414,7 +1569,7 @@ fn build_warnings(
     warnings
 }
 
-fn read_machine_id() -> String {
+fn read_raw_machine_id() -> String {
     if let Some(h) = read_trimmed("/etc/hostname")
         && !h.is_empty()
     {
@@ -1553,7 +1708,11 @@ tool:rustc|/usr/bin/rustc|rustc 1.93.0|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ===BUNDLE===
 ";
         let rep = parse_remote_probe_output("ssh://zen4-worker-01", sample).unwrap();
-        assert_eq!(rep.host_env.machine_id, "zen4-worker-01");
+        let expected_id = sanitize_machine_id("zen4-worker-01", "linux", "x86_64");
+        assert_eq!(rep.host_env.machine_id, expected_id);
+        assert!(rep.host_env.machine_id.starts_with("linux-x86_64-"));
+        assert_eq!(rep.host_env.machine_id.len(), "linux-x86_64-".len() + 12);
+        assert!(!rep.host_env.machine_id.contains("zen4-worker-01"));
         assert_eq!(rep.host_env.physical_cores, 2);
         assert_eq!(rep.host_env.logical_cores, 2);
         assert_eq!(rep.host_env.l1d_bytes, 32 * 1024);
@@ -1569,5 +1728,41 @@ tool:rustc|/usr/bin/rustc|rustc 1.93.0|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
         assert_eq!(rep.thp_enabled.as_deref(), Some("madvise"));
         assert!(!rep.warnings.is_empty());
         assert_eq!(rep.host_env_sha256.len(), 64);
+    }
+
+    #[test]
+    fn sanitize_machine_id_is_deterministic_unique_and_reversible() {
+        let a1 = sanitize_machine_id("node-alpha.internal.example", "linux", "x86_64");
+        let a2 = sanitize_machine_id("  node-alpha.internal.example\n", "Linux", "x86_64");
+        let b = sanitize_machine_id("node-beta.internal.example", "linux", "x86_64");
+        let c = sanitize_machine_id("node-alpha.internal.example", "macos", "aarch64");
+
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        assert_ne!(a1, c);
+        assert!(a1.starts_with("linux-x86_64-"));
+        assert_eq!(a1.len(), "linux-x86_64-".len() + 12);
+        assert!(c.starts_with("macos-aarch64-"));
+        assert!(!a1.contains("node-alpha"));
+        assert!(!a1.contains("internal.example"));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let map_path = tmp.path().join("cfg").join("host_map.json");
+        record_host_mapping_at(&map_path, &a1, "node-alpha.internal.example").unwrap();
+        record_host_mapping_at(&map_path, &b, "node-beta.internal.example").unwrap();
+        // Idempotent repeat write preserves existing entries.
+        record_host_mapping_at(&map_path, &a1, "node-alpha.internal.example").unwrap();
+
+        let loaded = load_host_map_from(&map_path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            resolve_host_map_entry(&loaded, &a1),
+            Some((a1.as_str(), "node-alpha.internal.example"))
+        );
+        assert_eq!(
+            resolve_host_map_entry(&loaded, "node-beta.internal.example"),
+            Some((b.as_str(), "node-beta.internal.example"))
+        );
+        assert_eq!(resolve_host_map_entry(&loaded, "missing-host"), None);
     }
 }
