@@ -5,6 +5,7 @@
 //! - [`oracles`]: exact RGBA, RMSE/PSNR/max-abs assertions, differential `image` 0.25 & `zune-jpeg` 0.5 helpers
 //! - [`fuzz`]: deterministic truncation, bit-flip, header-bomb builders, and budget abort assertions
 
+pub mod containers;
 pub mod fuzz;
 pub mod generators;
 pub mod oracles;

@@ -907,6 +907,7 @@ dependencies = [
  "image",
  "libimg-core",
  "libimg-io",
+ "libimg-testkit",
  "png",
  "serde",
  "thiserror",
@@ -939,6 +940,7 @@ name = "libimg-io"
 version = "0.1.0"
 dependencies = [
  "libimg-core",
+ "libimg-testkit",
  "serde",
  "tempfile",
 ]
@@ -969,6 +971,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "libimg-core",
+ "libimg-testkit",
  "serde",
 ]
 
@@ -976,9 +979,12 @@ dependencies = [
 name = "libimg-testkit"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "image",
  "libimg-core",
  "libimg-io",
+ "png",
  "thiserror",
  "zune-core",
  "zune-jpeg",

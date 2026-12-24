@@ -150,7 +150,7 @@ pub fn sniff_container(head: &[u8]) -> ContainerKind {
         ContainerKind::OpenExr
     } else if head.starts_with(b"qoif") {
         ContainerKind::Qoi
-    } else if (head.starts_with(b"P5") || head.starts_with(b"P6") || head.starts_with(b"P7"))
+    } else if matches!(head.get(..2), Some([b'P', b'1'..=b'7']))
         && head.get(2).is_some_and(|b| b.is_ascii_whitespace())
     {
         ContainerKind::Pnm
@@ -1847,6 +1847,7 @@ fn preflight_openexr(
     let mut compression: Option<u8> = None;
     let mut line_order: Option<u8> = None;
     let mut tile_desc: Option<(u32, u32, u8)> = None;
+    let mut saw_header_end = false;
 
     loop {
         if !is_complete && cur.is_empty() {
@@ -1879,6 +1880,7 @@ fn preflight_openexr(
             Err(e) => return Err(e),
         };
         if name.is_empty() {
+            saw_header_end = true;
             break;
         }
         if !is_complete && cur.is_empty() {
@@ -2058,6 +2060,18 @@ fn preflight_openexr(
     // Validate chunk offset table bounds & monotonicity (B8/B9).
     let chunk_count: u64 = if is_tiled {
         let Some((tx, ty, _mode)) = tile_desc else {
+            if !is_complete && !saw_header_end {
+                return Ok(PreflightReport {
+                    container: ContainerKind::OpenExr,
+                    width: Some(width),
+                    height: Some(height),
+                    estimated_live_bytes: live_bytes,
+                    frames: 1,
+                    progressive_scans: 0,
+                    metadata_bytes,
+                    chunks_or_boxes_inspected: guard.steps(),
+                });
+            }
             return Err(ImgError::malformed(
                 "tiled OpenEXR missing tiles attribute",
                 None,
@@ -2070,8 +2084,9 @@ fn preflight_openexr(
     } else {
         let lines_per_chunk: u32 = match compression.unwrap_or(0) {
             0..=2 => 1,
-            3..=7 => 16,
-            8 | 9 => 32,
+            3 | 5 => 16,
+            4 | 6 | 7 | 8 | 11 => 32,
+            9 | 10 | 12 => 256,
             _ => 1,
         };
         u64::from(height.div_ceil(lines_per_chunk))
@@ -2300,12 +2315,36 @@ fn preflight_pnm(
     budget.check_alloc_bytes(expected_bytes)?;
 
     if is_complete {
+        let min_wire_bytes = match info.kind {
+            crate::pnm::PnmKind::P5Gray
+            | crate::pnm::PnmKind::P6Rgb
+            | crate::pnm::PnmKind::P7Pam => expected_bytes,
+            crate::pnm::PnmKind::P4BitmapBinary => u64::from(info.width)
+                .div_ceil(8)
+                .checked_mul(u64::from(info.height))
+                .ok_or_else(|| {
+                    ImgError::overflow(
+                        "p4_wire_bytes",
+                        Some(u64::from(info.width)),
+                        Some(u64::from(info.height)),
+                    )
+                })?,
+            crate::pnm::PnmKind::P1BitmapAscii
+            | crate::pnm::PnmKind::P2GrayAscii
+            | crate::pnm::PnmKind::P3RgbAscii => {
+                if expected_bytes > 0 {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
         let available = (src.len().saturating_sub(info.data_offset)) as u64;
-        if available < expected_bytes {
+        if available < min_wire_bytes {
             return Err(ImgError::malformed_bounds(
                 "truncated PNM/PAM raster payload",
                 Some(info.data_offset as u64),
-                expected_bytes,
+                min_wire_bytes,
                 available,
             ));
         }

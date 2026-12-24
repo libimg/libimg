@@ -9,9 +9,12 @@ publish = false
 description = "Dev-only deterministic generators, differential oracles, and adversarial fuzz helpers for libimg"
 
 [dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
 image.workspace = true
 libimg-core.workspace = true
 libimg-io.workspace = true
+png.workspace = true
 thiserror.workspace = true
 zune-core.workspace = true
 zune-jpeg.workspace = true

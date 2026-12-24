@@ -11,6 +11,9 @@ description = "Positional range-read transport, range coalescing, I/O metering, 
 libimg-core.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+libimg-testkit.workspace = true
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile.workspace = true
 

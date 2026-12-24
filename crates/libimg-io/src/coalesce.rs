@@ -192,7 +192,9 @@ impl RangeCoalescer {
                 let candidate_span_len = candidate_end - span_start;
 
                 let within_gap = gap <= self.max_gap;
-                let within_span = if self.max_span == 0 {
+                let within_span = if candidate_end <= span_end {
+                    true
+                } else if self.max_span == 0 {
                     // Only coalesce true overlaps/adjacent ranges when max_span == 0.
                     next.aligned_start <= span_end
                 } else {
