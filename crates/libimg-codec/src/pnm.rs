@@ -105,6 +105,15 @@ fn read_pnm_u32_token(src: &[u8], pos: &mut usize, budget: &ResourceBudget) -> I
             *pos += 1;
         } else if b == b'#' {
             while *pos < src.len() && src[*pos] != b'\n' {
+                if *pos >= header_cap {
+                    return Err(ImgError::budget_exceeded_at(
+                        libimg_core::BudgetKind::MetadataBytes,
+                        budget.max_metadata_bytes,
+                        *pos as u64,
+                        *pos as u64,
+                        "PNM header comment exceeded metadata limit",
+                    ));
+                }
                 *pos += 1;
             }
         } else {
@@ -165,7 +174,17 @@ fn parse_pam_header(src: &[u8], budget: &ResourceBudget) -> ImgResult<PnmHeaderI
             ));
         }
         let line_start = pos;
-        let Some(nl_rel) = src[pos..].iter().position(|&b| b == b'\n') else {
+        let search_end = src.len().min(header_cap.saturating_add(1));
+        let Some(nl_rel) = src[pos..search_end].iter().position(|&b| b == b'\n') else {
+            if search_end < src.len() {
+                return Err(ImgError::budget_exceeded_at(
+                    libimg_core::BudgetKind::MetadataBytes,
+                    budget.max_metadata_bytes,
+                    search_end as u64,
+                    search_end as u64,
+                    "PAM header line exceeded metadata limit",
+                ));
+            }
             return Err(ImgError::malformed(
                 "unterminated PAM header",
                 Some(pos as u64),
@@ -293,12 +312,22 @@ pub fn decode_pnm(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
     let data = if is_u16 {
         let mut out = Vec::with_capacity(expected_bytes);
         for pair in raw_payload.chunks_exact(2) {
-            let val = u16::from_be_bytes([pair[0], pair[1]]);
-            out.extend_from_slice(&val.to_ne_bytes());
+            let raw_val = u16::from_be_bytes([pair[0], pair[1]]);
+            let scaled = if info.maxval == 65_535 {
+                raw_val
+            } else {
+                ((u32::from(raw_val) * 65_535 + info.maxval / 2) / info.maxval).min(65_535) as u16
+            };
+            out.extend_from_slice(&scaled.to_ne_bytes());
         }
         out
-    } else {
+    } else if info.maxval == 255 {
         raw_payload.to_vec()
+    } else {
+        raw_payload
+            .iter()
+            .map(|&b| ((u32::from(b) * 255 + info.maxval / 2) / info.maxval).min(255) as u8)
+            .collect()
     };
 
     let capabilities = DecodeCapabilities {

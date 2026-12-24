@@ -327,6 +327,12 @@ fn preflight_png(
                 }
                 let num_frames = payload.read_u32_be()?;
                 let _num_plays = payload.read_u32_be()?;
+                if num_frames == 0 {
+                    return Err(ImgError::malformed(
+                        "APNG acTL num_frames must be >= 1",
+                        Some(chunk_offset),
+                    ));
+                }
                 budget.check_frames(num_frames)?;
                 declared_frames = Some(num_frames);
             }
@@ -384,6 +390,24 @@ fn preflight_png(
         }
     }
 
+    let frames = declared_frames.unwrap_or(0).max(fctl_frames).max(1);
+    budget.check_frames(frames)?;
+    let per_frame_live = decoded_live_bytes.max(raw_uncompressed_bytes);
+    let total_live_bytes = if frames > 1 {
+        per_frame_live
+            .checked_mul(u64::from(frames))
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "png_apng_live_bytes",
+                    Some(per_frame_live),
+                    Some(u64::from(frames)),
+                )
+            })?
+    } else {
+        per_frame_live
+    };
+    budget.check_alloc_bytes(total_live_bytes)?;
+
     if is_complete {
         if !saw_iend {
             return Err(ImgError::malformed(
@@ -394,20 +418,26 @@ fn preflight_png(
         if idat_bytes == 0 {
             return Err(ImgError::malformed("PNG missing IDAT payload", Some(8)));
         }
+        let total_raw_bytes = raw_uncompressed_bytes
+            .checked_mul(u64::from(frames))
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "png_total_raw_bytes",
+                    Some(raw_uncompressed_bytes),
+                    Some(u64::from(frames)),
+                )
+            })?;
         // Enforce B1 high-ratio DEFLATE bomb guard above the 64 KiB preflight floor.
-        if raw_uncompressed_bytes > 64 * 1024 {
-            budget.check_decompressed_ratio(idat_bytes, raw_uncompressed_bytes)?;
+        if total_raw_bytes > 64 * 1024 {
+            budget.check_decompressed_ratio(idat_bytes, total_raw_bytes)?;
         }
     }
-
-    let frames = declared_frames.unwrap_or_else(|| fctl_frames.max(1));
-    budget.check_frames(frames)?;
 
     Ok(PreflightReport {
         container: ContainerKind::Png,
         width: Some(width),
         height: Some(height),
-        estimated_live_bytes: decoded_live_bytes.max(raw_uncompressed_bytes),
+        estimated_live_bytes: total_live_bytes,
         frames,
         progressive_scans: 0,
         metadata_bytes,
@@ -429,6 +459,7 @@ fn preflight_jpeg(
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
     let mut components: Option<u8> = None;
+    let mut max_v_samp: u32 = 1;
     let mut is_progressive = false;
     let mut scans = 0u32;
     let mut metadata_bytes = 0u64;
@@ -521,6 +552,8 @@ fn preflight_jpeg(
                     payload_len as u64,
                 ));
             }
+            let mut hv_sum = 0u16;
+            let mut sof_max_v = 1u32;
             for _ in 0..comps {
                 let _cid = seg.read_u8()?;
                 let hv = seg.read_u8()?;
@@ -532,13 +565,22 @@ fn preflight_jpeg(
                         Some(marker_offset),
                     ));
                 }
+                hv_sum = hv_sum.saturating_add(u16::from(h_samp) * u16::from(v_samp));
+                sof_max_v = sof_max_v.max(u32::from(v_samp));
                 let _qt = seg.read_u8()?;
+            }
+            if comps > 1 && hv_sum > 10 {
+                return Err(ImgError::malformed(
+                    format!("JPEG MCU sampling factor sum {hv_sum} exceeds ITU-T T.81 limit 10"),
+                    Some(marker_offset),
+                ));
             }
             budget.check_dimensions(w, h)?;
             is_progressive = matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
             width = Some(w);
             height = Some(h);
             components = Some(comps);
+            max_v_samp = sof_max_v;
         } else if marker == 0xDD {
             if payload_len != 2 {
                 return Err(ImgError::malformed(
@@ -568,7 +610,7 @@ fn preflight_jpeg(
             }
             let ns = seg.read_u8()?;
             let expected_sos = 1usize + 2usize * usize::from(ns) + 3usize;
-            if ns == 0 || payload_len != expected_sos {
+            if ns == 0 || payload_len != expected_sos || components.is_some_and(|c| ns > c) {
                 return Err(ImgError::malformed(
                     "invalid JPEG SOS component count/length",
                     Some(marker_offset),
@@ -652,13 +694,29 @@ fn preflight_jpeg(
             ImgError::overflow("jpeg_output_bytes", Some(u64::from(w)), Some(u64::from(h)))
         })?;
 
+    let padded_w = u64::from(w.div_ceil(8))
+        .checked_mul(8)
+        .ok_or_else(|| ImgError::overflow("jpeg_mcu_w", Some(u64::from(w)), Some(8)))?;
+    let padded_h = u64::from(h.div_ceil(8))
+        .checked_mul(8)
+        .ok_or_else(|| ImgError::overflow("jpeg_mcu_h", Some(u64::from(h)), Some(8)))?;
+    // Account for MCU IDCT strip + YCbCr/chroma-upsample scratch per row strip.
+    let mcu_strip_h = u64::from(max_v_samp).saturating_mul(8);
+    let mcu_scratch_bytes = padded_w
+        .checked_mul(mcu_strip_h)
+        .and_then(|px| px.checked_mul(u64::from(comps).saturating_mul(2).saturating_add(out_comps)))
+        .ok_or_else(|| ImgError::overflow("jpeg_mcu_scratch", Some(padded_w), Some(mcu_strip_h)))?;
+    estimated_live = estimated_live
+        .checked_add(mcu_scratch_bytes)
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "jpeg_live_plus_mcu",
+                Some(estimated_live),
+                Some(mcu_scratch_bytes),
+            )
+        })?;
+
     if is_progressive {
-        let padded_w = u64::from(w.div_ceil(8))
-            .checked_mul(8)
-            .ok_or_else(|| ImgError::overflow("jpeg_jcoef_w", Some(u64::from(w)), Some(8)))?;
-        let padded_h = u64::from(h.div_ceil(8))
-            .checked_mul(8)
-            .ok_or_else(|| ImgError::overflow("jpeg_jcoef_h", Some(u64::from(h)), Some(8)))?;
         let jcoef_bytes = padded_w
             .checked_mul(padded_h)
             .and_then(|px| px.checked_mul(u64::from(comps)))
@@ -941,8 +999,24 @@ fn scan_single_tiff_ifd(
             }
         };
 
+        let tiff_header_bytes: u64 = if state.is_bigtiff { 16 } else { 8 };
+        let is_strip_or_tile_array = matches!(tag, 273 | 279 | 324 | 325);
+        let is_subifd_ptr = matches!(tag, 330 | 34665 | 34853 | 40965);
+
+        if is_strip_or_tile_array {
+            state.budget.check_tile_count(count)?;
+        }
+
         if payload_bytes > inline_cap {
             let data_off = read_inline_u64();
+            if data_off < tiff_header_bytes {
+                return Err(ImgError::malformed_bounds(
+                    format!("TIFF tag {tag} out-of-line offset overlaps TIFF header"),
+                    Some(entry_off),
+                    tiff_header_bytes,
+                    data_off,
+                ));
+            }
             let end = data_off.checked_add(payload_bytes).ok_or_else(|| {
                 ImgError::overflow("tiff_tag_offset_end", Some(data_off), Some(payload_bytes))
             })?;
@@ -954,6 +1028,21 @@ fn scan_single_tiff_ifd(
                     end,
                 ));
             }
+            if !is_strip_or_tile_array && !is_subifd_ptr {
+                state.budget.check_metadata_bytes(payload_bytes)?;
+                state.metadata_bytes =
+                    state
+                        .metadata_bytes
+                        .checked_add(payload_bytes)
+                        .ok_or_else(|| {
+                            ImgError::overflow(
+                                "tiff_metadata_bytes",
+                                Some(state.metadata_bytes),
+                                Some(payload_bytes),
+                            )
+                        })?;
+                state.budget.check_metadata_bytes(state.metadata_bytes)?;
+            }
         }
 
         match tag {
@@ -961,18 +1050,28 @@ fn scan_single_tiff_ifd(
             257 => cur_h = Some(read_inline_u32()),
             258 if count == 1 => bps = read_inline_u32().clamp(1, 64),
             277 => spp = read_inline_u32().clamp(1, 64),
-            330 | 34665 => {
+            330 | 34665 | 34853 | 40965 => {
                 if count == 1 {
                     let sub_off = read_inline_u64();
                     if sub_off != 0 {
+                        let projected = state
+                            .total_entries
+                            .saturating_add(u32::try_from(sub_ifds.len()).unwrap_or(u32::MAX))
+                            .saturating_add(1);
+                        state.budget.check_ifd_entries(projected)?;
                         sub_ifds.push(sub_off);
                     }
                 } else if payload_bytes > inline_cap {
-                    if count > u64::from(state.budget.max_ifd_entries) {
+                    let projected = u64::from(state.total_entries)
+                        .saturating_add(sub_ifds.len() as u64)
+                        .saturating_add(count);
+                    if count > u64::from(state.budget.max_ifd_entries)
+                        || projected > u64::from(state.budget.max_ifd_entries)
+                    {
                         return Err(ImgError::budget_exceeded_at(
                             BudgetKind::IfdEntries,
                             u64::from(state.budget.max_ifd_entries),
-                            count,
+                            projected.max(count),
                             entry_off,
                             "too many SubIFD offsets",
                         ));
@@ -994,19 +1093,6 @@ fn scan_single_tiff_ifd(
                 }
             }
             51008 | 51009 | 51022 => {
-                state.budget.check_metadata_bytes(payload_bytes)?;
-                state.metadata_bytes =
-                    state
-                        .metadata_bytes
-                        .checked_add(payload_bytes)
-                        .ok_or_else(|| {
-                            ImgError::overflow(
-                                "dng_opcode_meta",
-                                Some(state.metadata_bytes),
-                                Some(payload_bytes),
-                            )
-                        })?;
-                state.budget.check_metadata_bytes(state.metadata_bytes)?;
                 if payload_bytes >= 4 && payload_bytes > inline_cap {
                     let off = usize::try_from(read_inline_u64())
                         .map_err(|_| ImgError::overflow("dng_opcode_offset", None, None))?;
@@ -1032,20 +1118,6 @@ fn scan_single_tiff_ifd(
                         ));
                     }
                 }
-            }
-            700 | 34675 => {
-                state.metadata_bytes =
-                    state
-                        .metadata_bytes
-                        .checked_add(payload_bytes)
-                        .ok_or_else(|| {
-                            ImgError::overflow(
-                                "tiff_metadata_bytes",
-                                Some(state.metadata_bytes),
-                                Some(payload_bytes),
-                            )
-                        })?;
-                state.budget.check_metadata_bytes(state.metadata_bytes)?;
             }
             _ => {}
         }
@@ -1500,6 +1572,7 @@ fn check_isobmff_iloc(payload: &mut SafeCursor<'_>, budget: &ResourceBudget) -> 
         ));
     };
     budget.check_ifd_entries(item_count)?;
+    let mut total_extents = 0u32;
     for _ in 0..item_count {
         let _item_id = if version < 2 {
             u32::from(payload.read_u16_be()?)
@@ -1512,7 +1585,16 @@ fn check_isobmff_iloc(payload: &mut SafeCursor<'_>, budget: &ResourceBudget) -> 
         let _dref = payload.read_u16_be()?;
         let base_offset = read_sized_uint(payload, base_offset_size)?;
         let extent_count = payload.read_u16_be()?;
-        budget.check_ifd_entries(u32::from(extent_count))?;
+        total_extents = total_extents
+            .checked_add(u32::from(extent_count))
+            .ok_or_else(|| {
+                ImgError::budget_exceeded(
+                    BudgetKind::IfdEntries,
+                    u64::from(budget.max_ifd_entries),
+                    u64::from(u32::MAX),
+                )
+            })?;
+        budget.check_ifd_entries(total_extents)?;
         for _ in 0..extent_count {
             if (version == 1 || version == 2) && index_size > 0 {
                 let _ = read_sized_uint(payload, index_size)?;

@@ -16,8 +16,14 @@ use crate::{DecodedImage, preflight};
 pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
 
-    let limit_bytes = usize::try_from(budget.max_live_bytes).unwrap_or(usize::MAX);
-    let mut decoder = Decoder::new_with_limits(Cursor::new(src), Limits { bytes: limit_bytes });
+    let internal_limit_bytes =
+        usize::try_from((budget.max_live_bytes / 2).max(1)).unwrap_or(usize::MAX);
+    let mut decoder = Decoder::new_with_limits(
+        Cursor::new(src),
+        Limits {
+            bytes: internal_limit_bytes,
+        },
+    );
     decoder.set_transformations(Transformations::EXPAND);
     if budget.max_metadata_bytes == 0 {
         decoder.set_ignore_text_chunk(true);
@@ -92,7 +98,20 @@ pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
             Some(u64::from(height)),
         )
     })?;
-    budget.check_alloc_bytes(out_buf_bytes as u64)?;
+    let total_frame_bytes = (out_buf_bytes as u64)
+        .checked_mul(u64::from(spec.frame_count.max(1)))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "png_total_frame_bytes",
+                Some(out_buf_bytes as u64),
+                Some(u64::from(spec.frame_count)),
+            )
+        })?;
+    budget.check_alloc_bytes(total_frame_bytes)?;
+    let peak_with_scratch = (out_buf_bytes as u64)
+        .checked_add((spec.row_bytes()? as u64).saturating_mul(4))
+        .ok_or_else(|| ImgError::overflow("png_peak_bytes", Some(out_buf_bytes as u64), None))?;
+    budget.check_alloc_bytes(peak_with_scratch)?;
 
     let mut raw = vec![0u8; out_buf_bytes];
     let out_info = reader.next_frame(&mut raw).map_err(map_png_error)?;
@@ -109,17 +128,15 @@ pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
         ));
     }
 
-    // PNG stores 16-bit samples big-endian; normalize to native-endian `u16` matching `TileData::U16`.
-    let data = if sample_type == SampleType::U16 {
-        let mut native = Vec::with_capacity(expected);
-        for pair in raw.chunks_exact(2) {
+    // PNG stores 16-bit samples big-endian; normalize in-place to native-endian `u16`
+    // matching `TileData::U16` without allocating a second full-frame buffer.
+    if sample_type == SampleType::U16 {
+        for pair in raw.chunks_exact_mut(2) {
             let val = u16::from_be_bytes([pair[0], pair[1]]);
-            native.extend_from_slice(&val.to_ne_bytes());
+            pair.copy_from_slice(&val.to_ne_bytes());
         }
-        native
-    } else {
-        raw
-    };
+    }
+    let data = raw;
 
     let capabilities = DecodeCapabilities {
         seek_tier: SeekTier::TierCSequential,

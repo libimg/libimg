@@ -168,29 +168,35 @@ impl DecodedImage {
                 }
             }
             (SampleType::U16, ChannelLayout::GrayAlpha) => {
+                let scale =
+                    f32::from((1u32 << self.spec.format.bit_depth.bits()).saturating_sub(1) as u16);
                 for chunk in self.data.chunks_exact(4) {
-                    let g = f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / 65_535.0;
-                    let a = f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / 65_535.0;
+                    let g = f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale;
+                    let a = f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale;
                     out.push([g, g, g, a]);
                 }
             }
             (SampleType::U16, ChannelLayout::Rgb) => {
+                let scale =
+                    f32::from((1u32 << self.spec.format.bit_depth.bits()).saturating_sub(1) as u16);
                 for chunk in self.data.chunks_exact(6) {
                     out.push([
-                        f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / 65_535.0,
-                        f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / 65_535.0,
-                        f32::from(u16::from_ne_bytes([chunk[4], chunk[5]])) / 65_535.0,
+                        f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale,
+                        f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale,
+                        f32::from(u16::from_ne_bytes([chunk[4], chunk[5]])) / scale,
                         1.0,
                     ]);
                 }
             }
             (SampleType::U16, ChannelLayout::Rgba) => {
+                let scale =
+                    f32::from((1u32 << self.spec.format.bit_depth.bits()).saturating_sub(1) as u16);
                 for chunk in self.data.chunks_exact(8) {
                     out.push([
-                        f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / 65_535.0,
-                        f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / 65_535.0,
-                        f32::from(u16::from_ne_bytes([chunk[4], chunk[5]])) / 65_535.0,
-                        f32::from(u16::from_ne_bytes([chunk[6], chunk[7]])) / 65_535.0,
+                        f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale,
+                        f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale,
+                        f32::from(u16::from_ne_bytes([chunk[4], chunk[5]])) / scale,
+                        f32::from(u16::from_ne_bytes([chunk[6], chunk[7]])) / scale,
                     ]);
                 }
             }
@@ -233,7 +239,9 @@ impl DecodedImage {
 
         let mut data = Vec::with_capacity(target_spec.buffer_bytes()?);
         let q8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
-        let q16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65_535.0).round() as u16 };
+        let scale16 =
+            f32::from((1u32 << target_spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+        let q16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * scale16).round() as u16 };
 
         match (target_spec.format.sample_type, target_spec.format.layout) {
             (SampleType::U8, ChannelLayout::Gray) => {

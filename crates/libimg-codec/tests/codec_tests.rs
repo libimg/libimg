@@ -12,7 +12,7 @@ use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, CfaPattern, ChannelLayout, Cicp, CodecRegistry, ColorInfo,
     DecodeCapabilities, ImageSpec, ImgError, PixelFormat, ResourceBudget, SampleType,
 };
-use libimg_io::SliceSource;
+use libimg_io::{ByteSource, MeteredSource, SliceSource};
 
 fn sample_image(
     width: u32,
@@ -514,4 +514,220 @@ fn source_preflight_reads_bounded_window_and_registry_registers_all() {
     for id in ["pnm", "qoi", "png", "jpeg", "raw"] {
         assert!(reg.get(id).is_some(), "missing builtin codec {id}");
     }
+}
+
+struct NonSliceBytes<'a>(&'a [u8]);
+
+impl ByteSource for NonSliceBytes<'_> {
+    fn len(&self) -> Option<u64> {
+        Some(self.0.len() as u64)
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, ImgError> {
+        let off = usize::try_from(offset).unwrap_or(self.0.len());
+        if off >= self.0.len() {
+            return Ok(0);
+        }
+        let n = (self.0.len() - off).min(dst.len());
+        dst[..n].copy_from_slice(&self.0[off..off + n]);
+        Ok(n)
+    }
+}
+
+#[test]
+fn non_slice_metered_source_preflight_reads_at_most_64_kib_on_bomb() {
+    let mut payload = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    payload.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    payload.extend_from_slice(&png_chunk(b"IDAT", &vec![0u8; 128 * 1024]));
+    payload.extend_from_slice(&png_chunk(b"IEND", &[]));
+
+    let metered = MeteredSource::new(NonSliceBytes(&payload));
+    let err = check_source_preflight(&metered, &ResourceBudget::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::Width,
+            ..
+        }
+    ));
+    let snap = metered.meter().snapshot();
+    assert!(
+        snap.bytes_read <= 64 * 1024,
+        "expected <= 64 KiB read, got {}",
+        snap.bytes_read
+    );
+}
+
+#[test]
+fn preflight_png_rejects_apng_frame_amplification_and_tight_png_limits() {
+    let img = sample_image(64, 64, 4, 8, ColorInfo::default());
+    let base_png = encode_png(&img.spec, &img.data).unwrap();
+
+    // Inject an acTL chunk claiming 200 frames before IDAT.
+    let idat_pos = base_png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+    let mut apng = Vec::new();
+    apng.extend_from_slice(&base_png[..idat_pos]);
+    let mut actl = Vec::new();
+    actl.extend_from_slice(&200u32.to_be_bytes());
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    apng.extend_from_slice(&png_chunk(b"acTL", &actl));
+    apng.extend_from_slice(&base_png[idat_pos..]);
+
+    let budget = ResourceBudget {
+        max_live_bytes: 512 * 1024,
+        max_frames: 1000,
+        ..ResourceBudget::default()
+    };
+    let err = check_container_preflight(&apng, &budget).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        }
+    ));
+
+    // Also verify decode_png honors tight max_live_bytes with headroom for png::Limits::bytes.
+    let tight = ResourceBudget {
+        max_live_bytes: 20_000, // single 64x64 RGBA is 16_384 bytes; 20_000 / 2 = 10_000 internal limit
+        ..ResourceBudget::default()
+    };
+    assert!(decode_png(&base_png, &tight).is_ok());
+}
+
+#[test]
+fn preflight_jpeg_rejects_oversized_mcu_sampling_and_accounts_for_scratch() {
+    // Craft minimal JPEG with SOF0 (8-bit, 16x16, 3 comps) where H*V sum = 12 > 10.
+    let mut bad_mcu = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 17, 8, 0, 16, 0, 16, 3];
+    bad_mcu.extend_from_slice(&[1, 0x22, 0]); // 2*2 = 4
+    bad_mcu.extend_from_slice(&[2, 0x22, 0]); // 2*2 = 4
+    bad_mcu.extend_from_slice(&[3, 0x22, 0]); // 2*2 = 4 -> sum 12 > 10
+    bad_mcu.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0, 0, 63, 0, 0xFF, 0xD9]);
+    let err = check_container_preflight(&bad_mcu, &ResourceBudget::default()).unwrap_err();
+    assert!(matches!(err, ImgError::MalformedContainer { .. }));
+
+    // Verify valid JPEG preflight includes MCU scratch above raw output size (64 * 64 * 3 = 12_288).
+    let img = sample_image(64, 64, 3, 8, ColorInfo::default());
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90)
+        .write_image(&img.data, 64, 64, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let report = check_container_preflight(&jpg, &ResourceBudget::default()).unwrap();
+    assert!(report.estimated_live_bytes > 64 * 64 * 3);
+}
+
+#[test]
+fn preflight_tiff_and_isobmff_guard_metadata_and_iloc_product() {
+    // Classic TIFF with out-of-line tag 270 (ImageDescription) claiming 1024 bytes when max_metadata_bytes = 64.
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD entry
+    tiff.extend_from_slice(&270u16.to_le_bytes()); // ImageDescription
+    tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    tiff.extend_from_slice(&1024u32.to_le_bytes());
+    tiff.extend_from_slice(&26u32.to_le_bytes()); // offset after IFD
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+    tiff.extend(std::iter::repeat_n(b'A', 1024));
+
+    let tight_meta = ResourceBudget {
+        max_metadata_bytes: 64,
+        ..ResourceBudget::default()
+    };
+    let err = check_container_preflight(&tiff, &tight_meta).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        }
+    ));
+
+    // ISOBMFF iloc box where item_count = 3, each with extent_count = 2 -> total_extents = 6 > max_ifd_entries(4).
+    let mut isobmff = Vec::new();
+    isobmff.extend_from_slice(&24u32.to_be_bytes());
+    isobmff.extend_from_slice(b"ftyp");
+    isobmff.extend_from_slice(b"heic");
+    isobmff.extend_from_slice(&0u32.to_be_bytes());
+    isobmff.extend_from_slice(b"heic");
+    isobmff.extend_from_slice(b"mif1");
+
+    let mut iloc = Vec::new();
+    iloc.extend_from_slice(&[0u8, 0, 0, 0]); // fullbox version=0, flags=0
+    iloc.extend_from_slice(&[0x00, 0x00]); // offset_size=0, length_size=0, base_offset_size=0
+    iloc.extend_from_slice(&3u16.to_be_bytes()); // item_count = 3
+    for id in 1u16..=3 {
+        iloc.extend_from_slice(&id.to_be_bytes());
+        iloc.extend_from_slice(&0u16.to_be_bytes()); // dref
+        iloc.extend_from_slice(&2u16.to_be_bytes()); // extent_count = 2
+    }
+    let iloc_box_len = (8 + iloc.len()) as u32;
+    let mut meta_payload = vec![0u8; 4]; // fullbox
+    meta_payload.extend_from_slice(&iloc_box_len.to_be_bytes());
+    meta_payload.extend_from_slice(b"iloc");
+    meta_payload.extend_from_slice(&iloc);
+
+    let meta_box_len = (8 + meta_payload.len()) as u32;
+    isobmff.extend_from_slice(&meta_box_len.to_be_bytes());
+    isobmff.extend_from_slice(b"meta");
+    isobmff.extend_from_slice(&meta_payload);
+
+    let tight_ifd = ResourceBudget {
+        max_ifd_entries: 4,
+        ..ResourceBudget::default()
+    };
+    let err_iloc = check_container_preflight(&isobmff, &tight_ifd).unwrap_err();
+    assert!(matches!(
+        err_iloc,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::IfdEntries,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn pnm_bounds_comments_and_scales_non_255_maxval_and_qoi_rejects_overlong_run() {
+    // 1. Multi-KiB newline-less PNM comment exceeding tight max_metadata_bytes.
+    let mut pnm_comment_bomb = b"P5\n# ".to_vec();
+    pnm_comment_bomb.extend(std::iter::repeat_n(b'x', 4096));
+    pnm_comment_bomb.extend_from_slice(b"\n2 2\n255\n\x00\x00\x00\x00");
+    let tight_meta = ResourceBudget {
+        max_metadata_bytes: 128,
+        ..ResourceBudget::default()
+    };
+    let err = decode_pnm(&pnm_comment_bomb, &tight_meta).unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        }
+    ));
+
+    // 2. Netpbm maxval = 15 scaling -> sample 15 maps to 255, sample 0 maps to 0.
+    let pnm_15 = b"P5\n2 1\n15\n\x00\x0f";
+    let decoded = decode_pnm(pnm_15, &ResourceBudget::default()).unwrap();
+    assert_eq!(decoded.data, vec![0u8, 255u8]);
+
+    // 3. Overlong final QOI_OP_RUN on a 1x1 RGB image (run=2 -> run leaves remainder 1 != 0).
+    let mut bad_qoi = Vec::new();
+    bad_qoi.extend_from_slice(b"qoif");
+    bad_qoi.extend_from_slice(&1u32.to_be_bytes());
+    bad_qoi.extend_from_slice(&1u32.to_be_bytes());
+    bad_qoi.push(3);
+    bad_qoi.push(0);
+    bad_qoi.push(0xC0 | 1); // QOI_OP_RUN length 2 for 1-pixel image
+    bad_qoi.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    let err_qoi = decode_qoi(&bad_qoi, &ResourceBudget::default()).unwrap_err();
+    assert!(matches!(err_qoi, ImgError::MalformedContainer { .. }));
 }

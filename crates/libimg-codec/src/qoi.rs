@@ -139,9 +139,9 @@ pub fn decode_qoi(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
         pixel_out.copy_from_slice(&px[..ch]);
     }
 
-    if !stream.is_empty() {
+    if run != 0 || !stream.is_empty() {
         return Err(ImgError::malformed(
-            "trailing unconsumed bytes before QOI end marker",
+            "overlong final QOI_OP_RUN or trailing unconsumed bytes before QOI end marker",
             Some(stream.stream_offset()),
         ));
     }

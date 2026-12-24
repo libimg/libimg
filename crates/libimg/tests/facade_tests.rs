@@ -9,7 +9,7 @@ use libimg::hal::SequentialExecutor;
 use libimg::io::{ByteRange, FileSource, RangeCoalescer, SliceSource, StreamSource};
 use libimg::ir::{
     AlphaPrecision, DagGraph, DagNode, Op, OpChain, RectU32, StencilMode, StencilSpec, TileByteMap,
-    from_rect, from_rects,
+    from_rect,
 };
 use libimg::store::RepKind;
 use libimg::{ImgContext, decode_bytes, decode_source, encode_bytes, execute_masked_pipeline};
@@ -183,7 +183,7 @@ fn facade_parallel_executor_matches_sequential() {
 
     let ctx = ImgContext::default_context().unwrap();
     let img = make_rgba_image(128, 128);
-    let mask = from_rects(
+    let mask = libimg::ir::from_rects(
         (128, 128),
         &[
             RectU32::new(0, 0, 64, 64).unwrap(),
@@ -258,4 +258,79 @@ fn ir_dag_plan_backward_non_64x64_tile_map_and_halo() {
         plan.required_byte_ranges,
         vec![ByteRange::new(5 * 4096, 4096).unwrap()]
     );
+}
+
+#[test]
+fn facade_u16_sub16_bit_depth_and_guards() {
+    // (a) U16 Rgb with B12 scales cleanly by 4095 rather than 65_535.
+    let fmt12 =
+        PixelFormat::new(ChannelLayout::Rgb, SampleType::U16, BitDepth::B12, false).unwrap();
+    let spec12 = ImageSpec::new(4, 4, fmt12).unwrap();
+    let mut data12 = Vec::with_capacity(4 * 4 * 3 * 2);
+    for _ in 0..(4 * 4 * 3) {
+        data12.extend_from_slice(&4095u16.to_ne_bytes());
+    }
+    let img12 = DecodedImage::new(spec12, DecodeCapabilities::default(), data12).unwrap();
+    let rgba = img12.to_rgba_f32().unwrap();
+    assert!((rgba[0][0] - 1.0).abs() < 1e-5);
+    let round = DecodedImage::from_rgba_f32(img12.spec.clone(), img12.capabilities, &rgba).unwrap();
+    let first = u16::from_ne_bytes([round.data[0], round.data[1]]);
+    assert_eq!(first, 4095);
+
+    let ctx = ImgContext::default_context().unwrap();
+    let store12 = ctx.store_from_decoded(&img12).unwrap();
+    let mask = from_rect(
+        (4, 4),
+        RectU32::new(0, 0, 4, 4).unwrap(),
+        AlphaPrecision::U8,
+        ctx.budget(),
+    )
+    .unwrap();
+    ctx.execute_store_masked_pipeline(
+        &store12,
+        &mask,
+        &OpChain::new().push(Op::Exposure { ev: 0.0 }),
+    )
+    .unwrap();
+    let out12 = ctx
+        .decoded_from_store(&store12, RepKind::Interleaved)
+        .unwrap();
+    assert_eq!(u16::from_ne_bytes([out12.data[0], out12.data[1]]), 4095);
+
+    // (b) execute_store_masked_pipeline rejects unsupported formats even when mask is empty/identity.
+    let cfa_fmt = PixelFormat::new(
+        ChannelLayout::Cfa {
+            pattern: libimg::core::CfaPattern::Rggb,
+        },
+        SampleType::U16,
+        BitDepth::B12,
+        false,
+    )
+    .unwrap();
+    let cfa_store = libimg::store::ImageStore::new(
+        ImageSpec::new(4, 4, cfa_fmt).unwrap(),
+        ctx.budget().clone(),
+    )
+    .unwrap();
+    let empty_mask = libimg::ir::Mask::new_empty((4, 4), AlphaPrecision::U8, ctx.budget()).unwrap();
+    assert!(matches!(
+        ctx.execute_store_masked_pipeline(&cfa_store, &empty_mask, &OpChain::new()),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+
+    // (c) decoded_from_store rejects RepKind::Planar.
+    assert!(matches!(
+        ctx.decoded_from_store(&store12, RepKind::Planar),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+
+    // (d) ImgContext::decode_bytes respects unregistered codecs without falling back to decode_auto.
+    let rgba_img = make_rgba_image(8, 8);
+    let png_bytes = encode_bytes(&rgba_img, CodecFormat::Png).unwrap();
+    let mut ctx_no_png = ImgContext::default_context().unwrap();
+    assert!(ctx_no_png.codecs_mut().unregister("png").is_some());
+    assert!(matches!(
+        ctx_no_png.decode_bytes(&png_bytes),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
 }

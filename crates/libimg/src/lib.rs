@@ -138,8 +138,10 @@ impl ImgContext {
                 return self.decode_bytes_as(src, fmt);
             }
         }
-        let (_, decoded) = decode_auto(src, &self.budget)?;
-        Ok(decoded)
+        Err(ImgError::unsupported(
+            "no registered enabled decoder matched input bytes",
+            None,
+        ))
     }
 
     /// Decode bytes explicitly using `format` under `self.budget`.
@@ -242,6 +244,14 @@ impl ImgContext {
 
     /// Reconstruct a contiguous interleaved [`DecodedImage`] from `store` in representation `rep`.
     pub fn decoded_from_store(&self, store: &ImageStore, rep: RepKind) -> ImgResult<DecodedImage> {
+        if matches!(rep, RepKind::Planar | RepKind::Pyramid) {
+            return Err(ImgError::unsupported(
+                format!(
+                    "decoded_from_store produces an interleaved DecodedImage and does not accept {rep:?}; use RepKind::Interleaved, RepKind::Tiled, or RepKind::CfaMosaic"
+                ),
+                None,
+            ));
+        }
         let spec = store.spec().clone();
         self.budget.check_spec(&spec)?;
         let out_bytes = spec.buffer_bytes()?;
@@ -340,6 +350,25 @@ impl ImgContext {
                 None,
             ));
         }
+        let layout = spec.format.layout;
+        let sample_type = spec.format.sample_type;
+        let bit_depth = spec.format.bit_depth.bits();
+        if !matches!(
+            (sample_type, layout),
+            (
+                SampleType::U8 | SampleType::U16,
+                ChannelLayout::Gray
+                    | ChannelLayout::GrayAlpha
+                    | ChannelLayout::Rgb
+                    | ChannelLayout::Rgba
+            ) | (SampleType::F32, ChannelLayout::Rgba)
+        ) {
+            return Err(ImgError::unsupported(
+                format!("store masked pipeline does not support {sample_type:?} {layout:?}"),
+                None,
+            ));
+        }
+
         let compiled = chain.compile_with_budget(&self.budget)?;
         let (cols, rows) = mask.grid_dims();
         let total_tiles = (cols as usize) * (rows as usize);
@@ -354,10 +383,6 @@ impl ImgContext {
         let mut total_stats = ExecutionStats::default();
         let active_tiles = mask.active_tiles();
         total_stats.tiles_empty_skipped = total_tiles.saturating_sub(active_tiles.len());
-
-        let layout = spec.format.layout;
-        let sample_type = spec.format.sample_type;
-        let bit_depth = spec.format.bit_depth.bits();
 
         for (tx, ty, _tag) in active_tiles {
             let coord = TileCoord::new(tx, ty);
@@ -377,7 +402,7 @@ impl ImgContext {
                         &mut rgba,
                         tile_w as usize,
                     )?;
-                    rgba_f32_to_tile_data(&rgba, layout, sample_type)
+                    rgba_f32_to_tile_data(&rgba, layout, sample_type, bit_depth)
                 },
             )?;
             total_stats.tiles_full += tile_stats.tiles_full;
@@ -631,35 +656,41 @@ fn tile_data_to_rgba_f32(
                 })
                 .collect())
         }
-        (TileData::U16(s), ChannelLayout::GrayAlpha) => Ok(s
-            .chunks_exact(2)
-            .map(|c| {
-                let g = f32::from(c[0]) / 65_535.0;
-                [g, g, g, f32::from(c[1]) / 65_535.0]
-            })
-            .collect()),
-        (TileData::U16(s), ChannelLayout::Rgb) => Ok(s
-            .chunks_exact(3)
-            .map(|c| {
-                [
-                    f32::from(c[0]) / 65_535.0,
-                    f32::from(c[1]) / 65_535.0,
-                    f32::from(c[2]) / 65_535.0,
-                    1.0,
-                ]
-            })
-            .collect()),
-        (TileData::U16(s), ChannelLayout::Rgba) => Ok(s
-            .chunks_exact(4)
-            .map(|c| {
-                [
-                    f32::from(c[0]) / 65_535.0,
-                    f32::from(c[1]) / 65_535.0,
-                    f32::from(c[2]) / 65_535.0,
-                    f32::from(c[3]) / 65_535.0,
-                ]
-            })
-            .collect()),
+        (TileData::U16(s), ChannelLayout::GrayAlpha) => {
+            let scale = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
+            Ok(s.chunks_exact(2)
+                .map(|c| {
+                    let g = f32::from(c[0]) / scale;
+                    [g, g, g, f32::from(c[1]) / scale]
+                })
+                .collect())
+        }
+        (TileData::U16(s), ChannelLayout::Rgb) => {
+            let scale = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
+            Ok(s.chunks_exact(3)
+                .map(|c| {
+                    [
+                        f32::from(c[0]) / scale,
+                        f32::from(c[1]) / scale,
+                        f32::from(c[2]) / scale,
+                        1.0,
+                    ]
+                })
+                .collect())
+        }
+        (TileData::U16(s), ChannelLayout::Rgba) => {
+            let scale = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
+            Ok(s.chunks_exact(4)
+                .map(|c| {
+                    [
+                        f32::from(c[0]) / scale,
+                        f32::from(c[1]) / scale,
+                        f32::from(c[2]) / scale,
+                        f32::from(c[3]) / scale,
+                    ]
+                })
+                .collect())
+        }
         (TileData::F32(s), ChannelLayout::Rgba) => Ok(s
             .chunks_exact(4)
             .map(|c| [c[0], c[1], c[2], c[3]])
@@ -678,9 +709,11 @@ fn rgba_f32_to_tile_data(
     rgba: &[[f32; 4]],
     layout: ChannelLayout,
     sample_type: SampleType,
+    bit_depth: u8,
 ) -> ImgResult<TileData> {
     let q8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
-    let q16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65_535.0).round() as u16 };
+    let scale16 = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
+    let q16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * scale16).round() as u16 };
     match (sample_type, layout) {
         (SampleType::U8, ChannelLayout::Gray) => Ok(TileData::from_u8(
             rgba.iter().map(|p| q8(p[0])).collect::<Vec<u8>>(),
