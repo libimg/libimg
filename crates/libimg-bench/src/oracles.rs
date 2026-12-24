@@ -78,35 +78,6 @@ impl OracleImage {
             bits_per_sample: 32,
         })
     }
-
-    pub fn from_f64(width: u32, height: u32, channels: u32, samples: Vec<f64>) -> Result<Self> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|v| v.checked_mul(channels as usize))
-            .ok_or_else(|| anyhow::anyhow!("image dimensions overflow"))?;
-        if samples.len() != expected {
-            bail!(
-                "f64 buffer length {} != {}x{}x{} ({})",
-                samples.len(),
-                width,
-                height,
-                channels,
-                expected
-            );
-        }
-        let mut raw_bytes = Vec::with_capacity(samples.len() * 8);
-        for &v in &samples {
-            raw_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        Ok(Self {
-            width,
-            height,
-            channels,
-            raw_bytes,
-            samples_f64: samples,
-            bits_per_sample: 64,
-        })
-    }
 }
 
 /// Evaluate candidate output against a reference image using the declared Class 1..5 oracle.

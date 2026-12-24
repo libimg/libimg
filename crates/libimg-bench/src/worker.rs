@@ -683,33 +683,15 @@ fn run_timing_pass(
         && trial.input.assets[0].format_family != "mask"
     {
         let extra = vec![asset_path.to_string_lossy().to_string()];
-        let simd128 = trial.binary.build.wasm_artifact.as_ref().is_none_or(|_| {
-            !matches!(
-                trial.binary.fairness_tier,
-                libimg_bench_schema::FairnessTier::WasmScalar
-            )
-        });
+        let simd128 = !matches!(
+            trial.binary.fairness_tier,
+            libimg_bench_schema::FairnessTier::WasmScalar
+        );
         let timeout = Duration::from_millis(trial.test.budget.max_wall_ms.max(2_000));
         let asset = &trial.input.assets[0];
-        let w = if let Some(wt) = crate::wasm_runner::run_wasmtime_bench(
-            wasm_path,
-            &extra,
-            simd128,
-            warmup_iters,
-            u32::try_from(n_samples).unwrap_or(31),
-            timeout,
-        )? {
-            wt
-        } else if let Some(bundle) = chrome_bundle {
-            let max_live = trial.test.budget.max_live_bytes.max(1);
-            let max_tot = trial.test.budget.max_total_bytes.max(max_live);
-            let lib_budget = libimg::ResourceBudget {
-                max_live_bytes: max_live,
-                max_total_bytes: max_tot,
-                max_frames: trial.test.budget.max_frames.unwrap_or(128).max(1),
-                ..libimg::ResourceBudget::default()
-            }
-            .clamped_for_wasm32();
+        let w = if let Some(bundle) = chrome_bundle {
+            let lib_budget =
+                crate::adapters::to_libimg_budget(&trial.test.budget).clamped_for_wasm32();
             let budget_json = serde_json::to_string(&lib_budget)?;
             let format_hint = match asset.format_family.as_str() {
                 "png" | "jpeg" | "webp" | "gif" | "qoi" | "pnm" | "tiff" | "exr" | "dng" => {
@@ -730,8 +712,17 @@ fn run_timing_pass(
                     timeout,
                 },
             )?
-            .context("neither wasmtime nor headless Chrome available for WASM timing pass")?;
+            .context("headless Chrome executable not available for WASM timing pass")?;
             chrome_out
+        } else if let Some(wt) = crate::wasm_runner::run_wasmtime_bench(
+            wasm_path,
+            &extra,
+            simd128,
+            warmup_iters,
+            u32::try_from(n_samples).unwrap_or(31),
+            timeout,
+        )? {
+            wt
         } else {
             bail!("wasmtime executable not found on PATH for WASM timing pass");
         };

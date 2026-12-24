@@ -17,7 +17,7 @@ use libimg_bench_schema::{
     AssetSpec, BinarySpec, DagNodeSpec, InputSpec, MaskSpec, ResourceBudget, ServingTimingMetrics,
     SparseMaskMetrics, TestSpec, WasmFeaturesProfile,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::hint::black_box;
 use std::io::Cursor;
@@ -115,7 +115,8 @@ pub fn resolve_adapter(binary: &BinarySpec, work_dir: &Path) -> Result<Option<Ad
                 chrome_bundle: None,
             }));
         }
-        if binary.library_name == "libimg-wasm" && crate::wasm_runner::has_wasm_runtime_host() {
+        if binary.library_name == "libimg-wasm" && crate::wasm_runner::has_chrome_wasm_bundle_host()
+        {
             let bundle = ensure_wasm_bundle_for_binary(binary, work_dir)?;
             return Ok(Some(AdapterKind::Wasm {
                 wasm_path: bundle.wasm_path.clone(),
@@ -213,10 +214,7 @@ fn ensure_wasm_bundle_for_binary(binary: &BinarySpec, work_dir: &Path) -> Result
 /// Populate `BinarySpec.build.wasm_artifact` with live measured raw/gzip/brotli bundle metrics
 /// when resolving a `libimg-wasm` target.
 pub fn enrich_wasm_binary_spec(binary: &mut BinarySpec, work_dir: &Path) -> Result<()> {
-    if binary.library_name == "libimg-wasm"
-        && binary.build.wasm_artifact.is_none()
-        && crate::wasm_runner::has_wasm_runtime_host()
-    {
+    if binary.library_name == "libimg-wasm" && crate::wasm_runner::has_chrome_wasm_bundle_host() {
         let bundle = ensure_wasm_bundle_for_binary(binary, work_dir)?;
         binary.build.wasm_artifact = Some(bundle.artifact_spec);
     }
@@ -302,7 +300,7 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
         ),
         AdapterKind::LibimgAgent => execute_libimg_agent(
             input_bytes,
-            asset,
+            input,
             test,
             &test.budget,
             threads,
@@ -352,44 +350,42 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
             chrome_bundle,
         } => {
             let extra = vec![asset_path.to_string_lossy().to_string()];
-            let simd128 = binary.build.wasm_artifact.as_ref().is_none_or(|_w| {
-                !matches!(
-                    binary.fairness_tier,
-                    libimg_bench_schema::FairnessTier::WasmScalar
-                )
-            });
+            let simd128 = !matches!(
+                binary.fairness_tier,
+                libimg_bench_schema::FairnessTier::WasmScalar
+            );
             let timeout = Duration::from_millis(test.budget.max_wall_ms.max(2_000));
-            let (wasm_out, output_image) =
-                if let Some(w) = run_wasmtime_bench(wasm_path, &extra, simd128, 1, 1, timeout)? {
-                    (Some(w), None)
-                } else if let Some(bundle) = chrome_bundle {
-                    let lib_budget = to_libimg_budget(&test.budget).clamped_for_wasm32();
-                    let budget_json = serde_json::to_string(&lib_budget)?;
-                    let format_hint = match asset.format_family.as_str() {
-                        "png" | "jpeg" | "webp" | "gif" | "qoi" | "pnm" | "tiff" | "exr"
-                        | "dng" => Some(asset.format_family.as_str()),
-                        _ => None,
-                    };
-                    if let Some((w, oracle_img, _ver)) =
-                        run_headless_chrome_wasm_bench(ChromeWasmBenchReq {
-                            bundle,
-                            input_bytes,
-                            expected_channels: asset.channels.max(1),
-                            format_hint,
-                            budget_json: Some(&budget_json),
-                            warmup_iters: 1,
-                            timed_runs: 1,
-                            produce_oracle_output,
-                            timeout,
-                        })?
-                    {
-                        (Some(w), oracle_img)
-                    } else {
-                        (None, None)
+            let (wasm_out, output_image) = if let Some(bundle) = chrome_bundle {
+                let lib_budget = to_libimg_budget(&test.budget).clamped_for_wasm32();
+                let budget_json = serde_json::to_string(&lib_budget)?;
+                let format_hint = match asset.format_family.as_str() {
+                    "png" | "jpeg" | "webp" | "gif" | "qoi" | "pnm" | "tiff" | "exr" | "dng" => {
+                        Some(asset.format_family.as_str())
                     }
+                    _ => None,
+                };
+                if let Some((w, oracle_img, _ver)) =
+                    run_headless_chrome_wasm_bench(ChromeWasmBenchReq {
+                        bundle,
+                        input_bytes,
+                        expected_channels: asset.channels.max(1),
+                        format_hint,
+                        budget_json: Some(&budget_json),
+                        warmup_iters: 1,
+                        timed_runs: 1,
+                        produce_oracle_output,
+                        timeout,
+                    })?
+                {
+                    (Some(w), oracle_img)
                 } else {
                     (None, None)
-                };
+                }
+            } else if let Some(w) = run_wasmtime_bench(wasm_path, &extra, simd128, 1, 1, timeout)? {
+                (Some(w), None)
+            } else {
+                (None, None)
+            };
             let vm_hwm = wasm_out.as_ref().map_or(0, |w| w.vm_hwm_bytes);
             Ok(WorkloadOutcome {
                 output_image,
@@ -440,15 +436,15 @@ fn execute_bomb_workload(
             let tls_before = tls_alloc_snapshot();
             let t0 = Instant::now();
             let lib_budget = to_libimg_budget(budget);
+            let mut probe_over_read: Option<u64> = None;
             let res: Result<(), anyhow::Error> = match adapter {
                 AdapterKind::LibimgAgent => {
                     let ctx = agent_context_for_budget(&lib_budget)?;
                     match libimg_agent::probe_bytes(input_bytes, &ctx) {
-                        Ok(probe) if probe.bytes_read > 65_536 => Err(anyhow::anyhow!(
-                            "probe exceeded 64 KiB cap: {}",
-                            probe.bytes_read
-                        )),
-                        Ok(_) => {
+                        Ok(probe) => {
+                            if probe.bytes_read > 65_536 {
+                                probe_over_read = Some(probe.bytes_read);
+                            }
                             let dag = build_agent_dag_doc(&[]);
                             match libimg_agent::dry_run_bytes(&dag, Some(input_bytes), &ctx) {
                                 Ok(plan) if !plan.verdict.is_pass() => Err(anyhow::anyhow!(
@@ -492,16 +488,21 @@ fn execute_bomb_workload(
             let mem_ok =
                 peak <= budget.max_live_bytes && mem_after.vm_hwm_bytes <= budget.max_total_bytes;
             let _ = mem_before;
+            let over_read_ok = probe_over_read.is_none();
             bomb_gate = BombGateResult {
-                rejected: res.is_err(),
-                budget_honored: mem_ok && wall_ok,
+                rejected: res.is_err() && over_read_ok,
+                budget_honored: mem_ok && wall_ok && over_read_ok,
                 crash_or_ub: false,
                 leaked_bytes: live_delta,
                 abort_latency_ns: elapsed_ns.max(1),
                 abort_peak_bytes: peak.max(1),
-                reason: match res {
-                    Ok(()) => "libimg unexpectedly accepted bomb input".to_string(),
-                    Err(e) => format!("libimg rejected bomb: {e}"),
+                reason: if let Some(read_bytes) = probe_over_read {
+                    format!("libimg-agent probe exceeded 64 KiB cap: {read_bytes} bytes")
+                } else {
+                    match res {
+                        Ok(()) => "libimg unexpectedly accepted bomb input".to_string(),
+                        Err(e) => format!("libimg rejected bomb: {e}"),
+                    }
                 },
             };
         }
@@ -644,74 +645,69 @@ fn execute_bomb_workload(
             chrome_bundle,
         } => {
             let extra = vec![asset_path.to_string_lossy().to_string()];
-            let simd128 = binary.build.wasm_artifact.as_ref().is_none_or(|_| {
-                !matches!(
-                    binary.fairness_tier,
-                    libimg_bench_schema::FairnessTier::WasmScalar
-                )
-            });
+            let simd128 = !matches!(
+                binary.fairness_tier,
+                libimg_bench_schema::FairnessTier::WasmScalar
+            );
             let timeout = Duration::from_millis(budget.max_wall_ms.max(200));
             let t0 = Instant::now();
-            match run_wasmtime_bomb(wasm_path, &extra, simd128, timeout) {
-                Ok(Some(sub)) => {
-                    let st = sub.status;
-                    let crash = !st.success() && st.code().is_none();
-                    let mem_ok = sub.mem.vm_hwm_bytes <= budget.max_total_bytes;
-                    let wall_ok = sub.wall_ns <= budget.max_wall_ms.saturating_mul(1_000_000);
-                    let abort_peak = sub.mem.vm_hwm_bytes.max(1);
-                    sub_mem = Some(sub.mem);
+            if let Some(bundle) = chrome_bundle {
+                let lib_budget = to_libimg_budget(budget).clamped_for_wasm32();
+                let budget_json = serde_json::to_string(&lib_budget)?;
+                if let Some(verdict) = run_headless_chrome_wasm_bomb(
+                    bundle,
+                    input_bytes,
+                    Some(&budget_json),
+                    timeout.max(Duration::from_millis(2_000)),
+                )? {
+                    let mem_ok = verdict.mem_delta_bytes <= budget.max_total_bytes;
+                    let wall_ok = verdict.abort_ns <= budget.max_wall_ms.saturating_mul(1_000_000);
                     bomb_gate = BombGateResult {
-                        rejected: !st.success() && !crash,
+                        rejected: verdict.rejected,
                         budget_honored: mem_ok && wall_ok,
-                        crash_or_ub: crash,
+                        crash_or_ub: verdict.trapped,
                         leaked_bytes: 0,
-                        abort_latency_ns: sub.wall_ns.max(1),
-                        abort_peak_bytes: abort_peak,
-                        reason: format!("wasmtime exit={st}"),
+                        abort_latency_ns: verdict.abort_ns.max(1),
+                        abort_peak_bytes: verdict.mem_delta_bytes.max(1),
+                        reason: verdict.reason,
                     };
+                } else {
+                    bail!("headless Chrome executable not available for WASM bomb workload");
                 }
-                Ok(None) => {
-                    if let Some(bundle) = chrome_bundle {
-                        let lib_budget = to_libimg_budget(budget).clamped_for_wasm32();
-                        let budget_json = serde_json::to_string(&lib_budget)?;
-                        if let Some((rejected, abort_ns, mem_delta, reason)) =
-                            run_headless_chrome_wasm_bomb(
-                                bundle,
-                                input_bytes,
-                                Some(&budget_json),
-                                timeout.max(Duration::from_millis(2_000)),
-                            )?
-                        {
-                            let mem_ok = mem_delta <= budget.max_total_bytes;
-                            bomb_gate = BombGateResult {
-                                rejected,
-                                budget_honored: mem_ok,
-                                crash_or_ub: false,
-                                leaked_bytes: 0,
-                                abort_latency_ns: abort_ns.max(1),
-                                abort_peak_bytes: mem_delta.max(1),
-                                reason,
-                            };
-                        } else {
-                            bail!(
-                                "neither wasmtime nor headless Chrome available for WASM bomb workload"
-                            );
-                        }
-                    } else {
+            } else {
+                match run_wasmtime_bomb(wasm_path, &extra, simd128, timeout) {
+                    Ok(Some(sub)) => {
+                        let st = sub.status;
+                        let crash = !st.success() && st.code().is_none();
+                        let mem_ok = sub.mem.vm_hwm_bytes <= budget.max_total_bytes;
+                        let wall_ok = sub.wall_ns <= budget.max_wall_ms.saturating_mul(1_000_000);
+                        let abort_peak = sub.mem.vm_hwm_bytes.max(1);
+                        sub_mem = Some(sub.mem);
+                        bomb_gate = BombGateResult {
+                            rejected: !st.success() && !crash,
+                            budget_honored: mem_ok && wall_ok,
+                            crash_or_ub: crash,
+                            leaked_bytes: 0,
+                            abort_latency_ns: sub.wall_ns.max(1),
+                            abort_peak_bytes: abort_peak,
+                            reason: format!("wasmtime exit={st}"),
+                        };
+                    }
+                    Ok(None) => {
                         bail!("wasmtime executable not found on PATH for bomb workload");
                     }
-                }
-                Err(e) => {
-                    let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    bomb_gate = BombGateResult {
-                        rejected: false,
-                        budget_honored: false,
-                        crash_or_ub: false,
-                        leaked_bytes: 0,
-                        abort_latency_ns: elapsed.max(1),
-                        abort_peak_bytes: budget.max_total_bytes,
-                        reason: format!("wasmtime timed out or aborted: {e}"),
-                    };
+                    Err(e) => {
+                        let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        bomb_gate = BombGateResult {
+                            rejected: false,
+                            budget_honored: false,
+                            crash_or_ub: false,
+                            leaked_bytes: 0,
+                            abort_latency_ns: elapsed.max(1),
+                            abort_peak_bytes: budget.max_total_bytes,
+                            reason: format!("wasmtime timed out or aborted: {e}"),
+                        };
+                    }
                 }
             }
         }
@@ -735,7 +731,7 @@ fn execute_bomb_workload(
     })
 }
 
-fn to_libimg_budget(budget: &ResourceBudget) -> libimg::ResourceBudget {
+pub(crate) fn to_libimg_budget(budget: &ResourceBudget) -> libimg::ResourceBudget {
     let mut out = libimg::ResourceBudget {
         max_live_bytes: budget.max_live_bytes.max(1),
         max_total_bytes: budget.max_total_bytes.max(budget.max_live_bytes.max(1)),
@@ -2170,13 +2166,41 @@ fn execute_raw_unpack_libimg(
     })
 }
 
-fn resolve_camera_profile_from_tuning(binary: &BinarySpec) -> Option<libimg::raw::CameraProfile> {
-    let raw = binary
+fn resolve_camera_profile_from_tuning(
+    binary: &BinarySpec,
+) -> Result<Option<libimg::raw::CameraProfile>> {
+    let mut reg = libimg::raw::CameraRegistry::with_builtin_defaults()?;
+    if let Some(dir_rel) = binary
+        .runtime_tuning
+        .get("cameras_config")
+        .and_then(|v| v.as_str())
+    {
+        validate_rel_path(dir_rel, "runtime_tuning.cameras_config")?;
+        let ws_root = crate::wasm_runner::find_workspace_root()?;
+        let cam_dir = ws_root.join(dir_rel);
+        if !cam_dir.is_dir() {
+            bail!(
+                "runtime_tuning.cameras_config '{}' does not exist at {}",
+                dir_rel,
+                cam_dir.display()
+            );
+        }
+        reg.load_dir(&cam_dir)
+            .with_context(|| format!("loading CameraRegistry from {}", cam_dir.display()))?;
+    }
+
+    let Some(raw) = binary
         .runtime_tuning
         .get("camera_profile")
-        .and_then(|v| v.as_str())?;
+        .and_then(|v| v.as_str())
+    else {
+        return Ok(None);
+    };
+    if let Some(found) = reg.get(raw) {
+        return Ok(Some(found.clone()));
+    }
     if raw.eq_ignore_ascii_case("srgb") || raw.eq_ignore_ascii_case("identity") {
-        Some(libimg::raw::CameraProfile {
+        return Ok(Some(libimg::raw::CameraProfile {
             id: "srgb_identity".to_string(),
             make: "libimg".to_string(),
             model: "sRGB-Identity".to_string(),
@@ -2188,10 +2212,9 @@ fn resolve_camera_profile_from_tuning(binary: &BinarySpec) -> Option<libimg::raw
             as_shot_neutral: [1.0, 1.0, 1.0],
             calibration_illuminant1: 21,
             color_matrix_1: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        })
-    } else {
-        None
+        }));
     }
+    bail!("unknown runtime_tuning.camera_profile '{raw}' in CameraRegistry")
 }
 
 fn execute_libimg_raw(
@@ -2248,7 +2271,7 @@ fn execute_libimg_raw(
                 dram_amplification: None,
             });
         }
-        let fallback_profile = resolve_camera_profile_from_tuning(binary);
+        let fallback_profile = resolve_camera_profile_from_tuning(binary)?;
         let mut params = libimg::raw::DevelopParams::from_dng_metadata(
             &dng.metadata,
             fallback_profile.as_ref(),
@@ -2299,7 +2322,7 @@ fn execute_libimg_raw(
     execute_raw_unpack_libimg(input_bytes, asset, &lib_budget, produce_oracle_output)
 }
 
-/// Independent f64-precision reference DNG develop oracle (linearization + Bradford WB/matrix + MHC demosaic).
+/// f64-precision reference DNG develop oracle (verifies f32-vs-f64 linearization + MHC demosaic parity).
 fn execute_reference_dng_develop_f64(
     input_bytes: &[u8],
     budget: &ResourceBudget,
@@ -2351,22 +2374,17 @@ fn execute_reference_dng_develop_f64(
     }
 
     let sample = |ix: isize, iy: isize| -> f64 {
-        let cx = if ix < 0 {
-            (-ix).min((w - 1) as isize) as usize
-        } else if ix >= w as isize {
-            let max_i = (w - 1) as isize;
-            (2 * max_i - ix).max(0) as usize
-        } else {
-            ix as usize
+        let mirror2 = |idx: isize, len: usize| -> usize {
+            if idx < 0 {
+                (idx + 2).clamp(0, (len - 1) as isize) as usize
+            } else if idx >= len as isize {
+                (idx - 2).clamp(0, (len - 1) as isize) as usize
+            } else {
+                idx as usize
+            }
         };
-        let cy = if iy < 0 {
-            (-iy).min((h - 1) as isize) as usize
-        } else if iy >= h as isize {
-            let max_i = (h - 1) as isize;
-            (2 * max_i - iy).max(0) as usize
-        } else {
-            iy as usize
-        };
+        let cx = mirror2(ix, w);
+        let cy = mirror2(iy, h);
         norm[cy * w + cx]
     };
 
@@ -2522,11 +2540,8 @@ fn execute_reference_dng_develop_f64(
 fn agent_context_for_budget(
     lib_budget: &libimg::ResourceBudget,
 ) -> Result<libimg_agent::AgentContext> {
-    match libimg_agent::AgentContext::new(lib_budget.clone()) {
-        Ok(ctx) => Ok(ctx),
-        Err(_) => libimg_agent::AgentContext::default_context()
-            .map_err(|e| anyhow::anyhow!("initializing default libimg-agent context: {e}")),
-    }
+    libimg_agent::AgentContext::new(lib_budget.clone())
+        .map_err(|e| anyhow::anyhow!("invalid libimg-agent resource budget: {e}"))
 }
 
 fn build_agent_dag_doc(nodes: &[DagNodeSpec]) -> libimg_agent::DagDocument {
@@ -2568,13 +2583,14 @@ fn build_agent_dag_doc(nodes: &[DagNodeSpec]) -> libimg_agent::DagDocument {
 
 fn execute_libimg_agent(
     input_bytes: &[u8],
-    asset: &AssetSpec,
+    input: &InputSpec,
     test: &TestSpec,
     budget: &ResourceBudget,
     threads: u32,
     worker_pool_m: u32,
     produce_oracle_output: bool,
 ) -> Result<WorkloadOutcome> {
+    let asset = &input.assets[0];
     let lib_budget = to_libimg_budget(budget);
     let ctx = agent_context_for_budget(&lib_budget)?;
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
@@ -2673,33 +2689,55 @@ fn execute_libimg_agent(
         let workers = worker_pool_m.clamp(1, 16) as usize;
         let requests = (workers * 2).max(4);
         let t_serve = Instant::now();
-        let queue = Arc::new(Mutex::new(
-            (0..requests).map(|_| Instant::now()).collect::<Vec<_>>(),
-        ));
-        let wait_ns_vec = Arc::new(Mutex::new(Vec::with_capacity(requests)));
+        let queue = Arc::new(Mutex::new((0..requests).collect::<VecDeque<usize>>()));
+        let lock_wait_ns_vec = Arc::new(Mutex::new(Vec::with_capacity(requests)));
         let err_vec = Arc::new(Mutex::new(Vec::new()));
         let img_ctx = libimg::ImgContext::new(lib_budget.clone())?;
+        let has_dag_ops = !dag_doc.nodes.is_empty();
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let q = Arc::clone(&queue);
-                let waits = Arc::clone(&wait_ns_vec);
+                let waits = Arc::clone(&lock_wait_ns_vec);
                 let errs = Arc::clone(&err_vec);
                 let ic = &img_ctx;
+                let ag_ctx = &ctx;
+                let d_doc = &dag_doc;
                 s.spawn(move || {
                     loop {
-                        let enqueued = {
+                        let t_lock = Instant::now();
+                        let next_item = {
                             let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.pop()
+                            guard.pop_front()
                         };
-                        let Some(t_q) = enqueued else {
+                        let lock_wait_ns = u64::try_from(t_lock.elapsed().as_nanos()).unwrap_or(0);
+                        let Some(_) = next_item else {
                             break;
                         };
-                        let wait_ns = u64::try_from(t_q.elapsed().as_nanos()).unwrap_or(0);
                         {
                             let mut wguard = waits.lock().unwrap_or_else(|e| e.into_inner());
-                            wguard.push(wait_ns);
+                            wguard.push(lock_wait_ns);
                         }
-                        if let Err(e) = ic.decode_bytes(input_bytes) {
+                        let req_res: Result<()> = if has_dag_ops {
+                            libimg_agent::dry_run_bytes(d_doc, Some(input_bytes), ag_ctx)
+                                .map_err(|e| anyhow::anyhow!("agent dry_run: {e}"))
+                                .and_then(|plan| {
+                                    if !plan.verdict.is_pass() {
+                                        bail!("agent dry_run verdict failed");
+                                    }
+                                    execute_libimg_safe(
+                                        input_bytes,
+                                        input,
+                                        test,
+                                        budget,
+                                        threads.max(1),
+                                        false,
+                                    )
+                                    .map(|_| ())
+                                })
+                        } else {
+                            ic.decode_bytes(input_bytes).map(|_| ()).map_err(Into::into)
+                        };
+                        if let Err(e) = req_res {
                             let mut eguard = errs.lock().unwrap_or_else(|e| e.into_inner());
                             eguard.push(e.to_string());
                         }
@@ -2708,13 +2746,16 @@ fn execute_libimg_agent(
             }
         });
         let errs = err_vec.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(first_err) = errs.first() {
-            bail!("libimg-agent serving worker failed: {first_err}");
+        let err_count = errs.len();
+        if err_count == requests
+            && let Some(first_err) = errs.first()
+        {
+            bail!("all {requests} libimg-agent serving requests failed: {first_err}");
         }
         let total_serve_ns = u64::try_from(t_serve.elapsed().as_nanos())
             .unwrap_or(1)
             .max(1);
-        let mut waits = wait_ns_vec.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waits = lock_wait_ns_vec.lock().unwrap_or_else(|e| e.into_inner());
         waits.sort_unstable();
         let median_wait = waits.get(waits.len() / 2).copied().unwrap_or(0);
         let decoded = img_ctx.decode_bytes(input_bytes)?;
@@ -2730,13 +2771,14 @@ fn execute_libimg_agent(
             None,
         )?;
         let total_serve_s = (total_serve_ns as f64) / 1e9;
+        let ok_reqs = requests.saturating_sub(err_count);
         let req_per_s = (requests as f64) / total_serve_s.max(1e-9);
-        let goodput_mp_s =
-            ((src_pixels as f64) * (requests as f64) / 1e6) / total_serve_s.max(1e-9);
+        let goodput_mp_s = ((src_pixels as f64) * (ok_reqs as f64) / 1e6) / total_serve_s.max(1e-9);
+        let error_rate = (err_count as f64) / (requests as f64);
         out.serving_timing = Some(ServingTimingMetrics {
             req_per_s,
             goodput_mp_s,
-            error_rate: 0.0,
+            error_rate,
             lock_wait_ns: median_wait,
         });
         out.header_ingest_bytes = Some(ingest_bytes);

@@ -885,9 +885,25 @@ fn gen_exr(width: u32, height: u32, pattern: SyntheticPattern, seed: u64) -> Res
 }
 
 fn gen_gif(width: u32, height: u32, pattern: SyntheticPattern, seed: u64) -> Result<Vec<u8>> {
-    let spec = libimg::ImageSpec::new(width, height, libimg::PixelFormat::RGBA8)?;
-    let px = gen_u8_pixels(width, height, 4, pattern, seed)?;
-    Ok(libimg::encode_gif(&spec, &px)?)
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{Delay, Frame, RgbaImage};
+    let px0 = gen_u8_pixels(width, height, 4, pattern, seed)?;
+    let px1 = gen_u8_pixels(width, height, 4, pattern, seed.wrapping_add(1))?;
+    let mut out = Vec::new();
+    {
+        let mut enc = GifEncoder::new_with_speed(&mut out, 10);
+        enc.set_repeat(Repeat::Infinite)
+            .context("setting GIF repeat mode")?;
+        let img0 =
+            RgbaImage::from_raw(width, height, px0).context("building GIF frame 0 buffer")?;
+        let img1 =
+            RgbaImage::from_raw(width, height, px1).context("building GIF frame 1 buffer")?;
+        let f0 = Frame::from_parts(img0, 0, 0, Delay::from_numer_denom_ms(40, 1));
+        let f1 = Frame::from_parts(img1, 0, 0, Delay::from_numer_denom_ms(40, 1));
+        enc.encode_frames([f0, f1])
+            .context("encoding deterministic 2-frame animated GIF")?;
+    }
+    Ok(out)
 }
 
 fn gen_dng(width: u32, height: u32, seed: u64) -> Result<Vec<u8>> {

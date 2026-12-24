@@ -28,7 +28,7 @@ id = "n1"
 op = "sink_memory"
 
 [matrix]
-binaries = ["libimg-wasm-minimal", "libimg-wasm-web-default", "libimg-wasm-scalar"]
+binaries = ["libimg-wasm-minimal", "libimg-wasm-web-default", "libimg-wasm-full-raw-hdr", "libimg-wasm-scalar"]
 inner_threads_n = [1]
 backends = ["cpu"]
 require_matching_fairness_tier = false

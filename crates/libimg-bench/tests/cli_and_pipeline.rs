@@ -1461,8 +1461,9 @@ fn step3_e2e_procure_run_ingest_report_pipeline_passes() {
         .unwrap();
     assert!(
         rep_safety.status.success(),
-        "report safety failed: {}",
-        String::from_utf8_lossy(&rep_safety.stderr)
+        "report safety failed: stderr={} stdout={}",
+        String::from_utf8_lossy(&rep_safety.stderr),
+        String::from_utf8_lossy(&rep_safety.stdout)
     );
     let safety_json: serde_json::Value = serde_json::from_slice(&rep_safety.stdout).unwrap();
     let safety_rows = safety_json["safety"].as_array().unwrap();
@@ -2235,6 +2236,13 @@ fn m3_codecs_exr_and_raw_dng_pass_oracles_and_h9() {
     );
     assert!(s_dng >= 2);
 
+    let s_raw = run_suite_to_sqlite(
+        "configs/bench/suites/ci_fast_libimg_raw.toml",
+        &tmp,
+        &db_path,
+    );
+    assert!(s_raw >= 3);
+
     let report = generate_report(&ReportOptions {
         db_path: Some(db_path),
         jsonl_inputs: vec![],
@@ -2250,13 +2258,18 @@ fn m3_codecs_exr_and_raw_dng_pass_oracles_and_h9() {
     })
     .unwrap();
 
-    assert_eq!(report.leaderboard.len(), 14);
+    assert_eq!(report.leaderboard.len(), 17);
     let h9 = report
         .hypotheses
         .iter()
         .find(|g| g.id == "H9")
         .expect("missing H9 gate");
     assert_eq!(h9.verdict, GateVerdict::Pass, "H9 failed: {}", h9.detail);
+    assert!(
+        h9.sample_count >= 2,
+        "expected >=2 libimg-raw samples (unpack + DNG develop), got {}",
+        h9.sample_count
+    );
 }
 
 #[test]
@@ -2326,8 +2339,8 @@ fn m3_agent_probe_dry_run_and_serving_mxn_pass_h10() {
 #[test]
 fn m3_wasm_chrome_pipeline_builds_measures_brotli_and_passes_h7() {
     assert!(
-        libimg_bench::wasm_runner::has_wasm_runtime_host(),
-        "expected google-chrome or wasmtime host for M3 WASM test"
+        libimg_bench::wasm_runner::has_chrome_wasm_bundle_host(),
+        "expected google-chrome + wasm-bindgen host for M3 WASM test"
     );
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("m3_wasm.sqlite");
@@ -2337,7 +2350,7 @@ fn m3_wasm_chrome_pipeline_builds_measures_brotli_and_passes_h7() {
         &tmp,
         &db_path,
     );
-    assert!(summary >= 6);
+    assert!(summary >= 8);
 
     let report = generate_report(&ReportOptions {
         db_path: Some(db_path),
@@ -2354,7 +2367,10 @@ fn m3_wasm_chrome_pipeline_builds_measures_brotli_and_passes_h7() {
     })
     .unwrap();
 
-    assert_eq!(report.wasm.len(), 6);
+    assert_eq!(report.wasm.len(), 8);
+    let mut saw_minimal = false;
+    let mut saw_web_default = false;
+    let mut saw_full_raw_hdr = false;
     for row in &report.wasm {
         assert!(
             row.valid_for_ranking,
@@ -2362,14 +2378,25 @@ fn m3_wasm_chrome_pipeline_builds_measures_brotli_and_passes_h7() {
             row.binary_id
         );
         let br = row.wasm_brotli_bytes.expect("missing wasm_brotli_bytes");
-        if row.wasm_features_profile.as_deref() == Some("minimal") {
-            assert!(br <= 250 * 1024, "minimal brotli {br} > 250 KiB");
-        } else {
-            assert!(br <= 600 * 1024, "web_default brotli {br} > 600 KiB");
+        match row.wasm_features_profile.as_deref() {
+            Some("minimal") => {
+                saw_minimal = true;
+                assert!(br <= 250 * 1024, "minimal brotli {br} > 250 KiB");
+            }
+            Some("web_default") => {
+                saw_web_default = true;
+                assert!(br <= 600 * 1024, "web_default brotli {br} > 600 KiB");
+            }
+            Some("full_raw_hdr") => {
+                saw_full_raw_hdr = true;
+                assert!(br > 0, "full_raw_hdr brotli must be > 0");
+            }
+            other => panic!("unexpected wasm_features_profile: {other:?}"),
         }
         assert!(row.wasm_fetch_compile_ms.unwrap_or(0.0) > 0.0);
         assert!(row.wasm_instantiate_ms.unwrap_or(0.0) > 0.0);
     }
+    assert!(saw_minimal && saw_web_default && saw_full_raw_hdr);
 
     let h7 = report
         .hypotheses
@@ -2377,4 +2404,199 @@ fn m3_wasm_chrome_pipeline_builds_measures_brotli_and_passes_h7() {
         .find(|g| g.id == "H7")
         .expect("missing H7 gate");
     assert_eq!(h7.verdict, GateVerdict::Pass, "H7 failed: {}", h7.detail);
+
+    // Verify libimg-wasm-web-default rejects B1 decompression bomb cleanly inside Chrome
+    // without triggering an OOM/trap, reusing the same warm --work-dir bundle cache.
+    let bomb_db = tmp.path().join("m3_wasm_bomb.sqlite");
+    let bomb_suite = tmp.path().join("m3_wasm_b1_bomb.toml");
+    let root = repo_root();
+    fs::write(
+        &bomb_suite,
+        format!(
+            r#"schema_version = "libimg.bench.suite.v1"
+suite_id = "m3_wasm_b1_bomb_v1"
+
+[inputs]
+manifest = "{}"
+corpus_slice = "adversarial"
+assets = ["bomb_b1_png_deflate"]
+transport = {{ profile = "T_mem", api = "slice", rtt_ms = 0.0 }}
+
+[test]
+test_id = "t3.m3_wasm_b1_bomb"
+tier = "e2e_serving"
+comparison_mode = "task_equivalent"
+math_contract = {{ working_precision = "u8", transfer_space = "srgb", alpha_mode = "none", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }}
+protocol = {{ passes = ["timing", "memory", "oracle"], warmup_iters = 1, timed_runs = 2, min_sample_ms = 10, max_sample_ms = 500, interleave_with_baseline = true }}
+oracle = {{ class = "Class1", reference_id = "libimg-bench-ref", metrics = ["exact_bit_mismatches"] }}
+safety_budget = {{ max_live_bytes = 134217728, max_total_bytes = 536870912, max_wall_ms = 5000 }}
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-wasm-web-default"]
+inner_threads_n = [1]
+"#,
+            root.join("configs/bench/corpus.lock.toml").display()
+        ),
+    )
+    .unwrap();
+    let bomb_jsonl = tmp.path().join("m3_wasm_bomb.jsonl");
+    let bomb_out = Command::new(env!("CARGO_BIN_EXE_libimg-bench"))
+        .args([
+            "run",
+            "--trials",
+            bomb_suite.to_str().unwrap(),
+            "--baselines",
+            root.join("configs/bench/baselines").to_str().unwrap(),
+            "--cache-dir",
+            tmp.path().join("corpus").to_str().unwrap(),
+            "--work-dir",
+            tmp.path().join("work").to_str().unwrap(),
+            "--passes",
+            "timing,memory,oracle",
+            "--out",
+            bomb_jsonl.to_str().unwrap(),
+            "--db",
+            bomb_db.to_str().unwrap(),
+            "--seed",
+            "20261224",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bomb_out.status.success(),
+        "wasm b1 bomb run failed: {}",
+        String::from_utf8_lossy(&bomb_out.stderr)
+    );
+    let bomb_report = generate_report(&ReportOptions {
+        db_path: Some(bomb_db),
+        jsonl_inputs: vec![],
+        view: ReportView::All,
+        format: ReportFormat::Json,
+        tier: None,
+        comparison_mode: None,
+        host_id: None,
+        baseline: None,
+        check_hypotheses: false,
+        require_all_gates: false,
+        strict_single_stratum: false,
+    })
+    .unwrap();
+    assert_eq!(bomb_report.safety.len(), 1);
+    let ws = &bomb_report.safety[0];
+    assert!(
+        ws.fidelity_passed,
+        "wasm B1 not rejected cleanly: {:?}",
+        ws.invalid_reason
+    );
+    assert!(ws.budget_honored, "wasm B1 exceeded budget");
+    assert!(!ws.crash_or_ub, "wasm B1 crashed/trapped");
+    assert_eq!(ws.leaked_bytes, 0, "wasm B1 leaked bytes");
+}
+
+#[test]
+fn m3_agent_rejects_b1_bomb_cleanly_in_native_subprocess() {
+    let root = repo_root();
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("m3_agent_bombs.sqlite");
+    let suite_path = tmp.path().join("m3_agent_b1_bombs.toml");
+    let corpus_manifest = root.join("configs/bench/corpus.lock.toml");
+    fs::write(
+        &suite_path,
+        format!(
+            r#"schema_version = "libimg.bench.suite.v1"
+suite_id = "m3_agent_b1_bombs_v1"
+
+[inputs]
+manifest = "{}"
+corpus_slice = "adversarial"
+assets = ["bomb_b1_png_deflate"]
+transport = {{ profile = "T_mem", api = "slice", rtt_ms = 0.0 }}
+
+[test]
+test_id = "t3.m3_agent_b1_bombs"
+tier = "e2e_serving"
+comparison_mode = "task_equivalent"
+math_contract = {{ working_precision = "u8", transfer_space = "srgb", alpha_mode = "none", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }}
+protocol = {{ passes = ["timing", "memory", "oracle"], warmup_iters = 1, timed_runs = 3, min_sample_ms = 10, max_sample_ms = 500, interleave_with_baseline = true }}
+oracle = {{ class = "Class1", reference_id = "libimg-bench-ref", metrics = ["exact_bit_mismatches"] }}
+safety_budget = {{ max_live_bytes = 134217728, max_total_bytes = 536870912, max_wall_ms = 5000 }}
+
+[[test.operation.nodes]]
+id = "n0"
+op = "decode"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-agent"]
+inner_threads_n = [1]
+"#,
+            corpus_manifest.display()
+        ),
+    )
+    .unwrap();
+
+    let out_jsonl = tmp.path().join("m3_agent_bombs.jsonl");
+    let out = Command::new(env!("CARGO_BIN_EXE_libimg-bench"))
+        .args([
+            "run",
+            "--trials",
+            suite_path.to_str().unwrap(),
+            "--baselines",
+            root.join("configs/bench/baselines").to_str().unwrap(),
+            "--cache-dir",
+            tmp.path().join("corpus").to_str().unwrap(),
+            "--work-dir",
+            tmp.path().join("work").to_str().unwrap(),
+            "--passes",
+            "timing,memory,oracle",
+            "--out",
+            out_jsonl.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--seed",
+            "20261224",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "m3 agent bomb run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report = generate_report(&ReportOptions {
+        db_path: Some(db_path),
+        jsonl_inputs: vec![],
+        view: ReportView::All,
+        format: ReportFormat::Json,
+        tier: None,
+        comparison_mode: None,
+        host_id: None,
+        baseline: None,
+        check_hypotheses: false,
+        require_all_gates: false,
+        strict_single_stratum: false,
+    })
+    .unwrap();
+    assert_eq!(report.safety.len(), 1);
+    let s = &report.safety[0];
+    assert!(
+        s.fidelity_passed,
+        "{} failed to reject B1 bomb cleanly: {:?}",
+        s.binary_id, s.invalid_reason
+    );
+    assert!(s.budget_honored, "{} exceeded budget", s.binary_id);
+    assert!(!s.crash_or_ub, "{} crashed/trapped", s.binary_id);
+    assert_eq!(s.leaked_bytes, 0, "{} leaked bytes", s.binary_id);
 }

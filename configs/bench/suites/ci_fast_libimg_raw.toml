@@ -27,7 +27,7 @@ id = "n1"
 op = "sink_memory"
 
 [matrix]
-binaries = ["libimg-safe", "libimg-bench-ref"]
+binaries = ["libimg-safe", "libimg-raw-cleanroom", "libimg-bench-ref"]
 inner_threads_n = [1]
 backends = ["cpu"]
 require_matching_fairness_tier = false

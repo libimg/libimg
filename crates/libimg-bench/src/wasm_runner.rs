@@ -61,7 +61,7 @@ pub fn inspect_wasm_bytes(
 
     let mut br_vec = Vec::new();
     {
-        let mut br = CompressorWriter::new(&mut br_vec, 4096, 11, 22);
+        let mut br = CompressorWriter::new(&mut br_vec, 4096, 9, 22);
         br.write_all(raw)?;
     }
     let brotli_bytes = u64::try_from(br_vec.len()).unwrap_or(u64::MAX);
@@ -234,7 +234,7 @@ pub fn parse_wasm_profile(raw: &str) -> Result<WasmFeaturesProfile> {
     }
 }
 
-fn find_workspace_root() -> Result<PathBuf> {
+pub(crate) fn find_workspace_root() -> Result<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd);
@@ -294,6 +294,10 @@ pub fn has_wasm_runtime_host() -> bool {
     find_in_path("wasmtime").is_some() || find_headless_chrome().is_some()
 }
 
+pub fn has_chrome_wasm_bundle_host() -> bool {
+    find_headless_chrome().is_some() && find_wasm_bindgen_exe().is_some()
+}
+
 type WasmBundleCache = Mutex<HashMap<(String, bool, bool), BuiltWasmBundle>>;
 
 /// Build (once per process + profile) the real `wasm32-unknown-unknown` `--profile wasm-release`
@@ -327,6 +331,7 @@ pub fn ensure_libimg_wasm_bundle(
     cmd.current_dir(&ws_root)
         .arg("build")
         .arg("--offline")
+        .arg("--locked")
         .arg("-p")
         .arg("libimg-wasm")
         .arg("--target")
@@ -338,17 +343,21 @@ pub fn ensure_libimg_wasm_bundle(
         .arg(feat)
         .env("CARGO_TARGET_DIR", &target_dir);
 
-    if simd128 {
-        let existing_flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-        if !existing_flags.contains("simd128") {
-            let combined = if existing_flags.trim().is_empty() {
-                "-C target-feature=+simd128".to_string()
-            } else {
-                format!("{existing_flags} -C target-feature=+simd128")
-            };
-            cmd.env("RUSTFLAGS", combined);
-        }
+    let existing_flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+    let cleaned_tokens: Vec<&str> = existing_flags
+        .split_whitespace()
+        .filter(|tok| !tok.contains("simd128"))
+        .collect();
+    let mut cleaned = cleaned_tokens.join(" ");
+    if !cleaned.is_empty() {
+        cleaned.push(' ');
     }
+    if simd128 {
+        cleaned.push_str("-C target-feature=+simd128");
+    } else {
+        cleaned.push_str("-C target-feature=-simd128");
+    }
+    cmd.env("RUSTFLAGS", cleaned);
 
     let build_out = cmd
         .output()
@@ -445,6 +454,8 @@ pub fn ensure_libimg_wasm_bundle(
 struct ChromeBenchPayload {
     ok: bool,
     error: Option<String>,
+    rejected: Option<bool>,
+    trapped: Option<bool>,
     fetch_compile_ms: Option<f64>,
     instantiate_ms: Option<f64>,
     first_op_ms: Option<f64>,
@@ -453,40 +464,8 @@ struct ChromeBenchPayload {
     wasm_memory_bytes: Option<u64>,
     width: Option<u32>,
     height: Option<u32>,
-    rgba_b64: Option<String>,
+    rgba_hex: Option<String>,
     abort_ns: Option<u64>,
-}
-
-fn decode_base64(input: &str) -> Result<Vec<u8>> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        bail!("invalid base64 length {}", clean.len());
-    }
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
-        let a = val(chunk[0]).context("invalid base64 byte 0")?;
-        let b = val(chunk[1]).context("invalid base64 byte 1")?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]).context("invalid base64 byte 2")?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]).context("invalid base64 byte 3")?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
 }
 
 struct ChromeChildGuard(Option<Child>);
@@ -496,6 +475,20 @@ impl Drop for ChromeChildGuard {
         if let Some(mut c) = self.0.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+    }
+}
+
+struct ServerThreadGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ServerThreadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
         }
     }
 }
@@ -517,6 +510,7 @@ fn serve_wasm_harness_once(
     let wasm_bytes = fs::read(&bundle.wasm_path)?;
     let html_bytes = html_page.into_bytes();
     let input_vec = input_bytes.to_vec();
+    let user_data_dir = TempDir::new().context("creating temporary Chrome user-data-dir")?;
 
     let server = Server::http("127.0.0.1:0")
         .map_err(|e| anyhow::anyhow!("binding WASM harness tiny_http server: {e}"))?;
@@ -583,8 +577,11 @@ fn serve_wasm_harness_once(
             }
         }
     });
+    let _srv_guard = ServerThreadGuard {
+        stop: Arc::clone(&stop),
+        handle: Some(srv_handle),
+    };
 
-    let user_data_dir = TempDir::new().context("creating temporary Chrome user-data-dir")?;
     let url = format!("http://127.0.0.1:{}/bench.html", addr.port());
     let child = Command::new(chrome_exe)
         .args([
@@ -601,28 +598,15 @@ fn serve_wasm_harness_once(
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("launching headless Chrome at {}", chrome_exe.display()))?;
-    let mut guard = ChromeChildGuard(Some(child));
+    let _chrome_guard = ChromeChildGuard(Some(child));
 
     let wait_budget = timeout.clamp(Duration::from_secs(2), Duration::from_secs(30));
-    let raw_bytes = match rx.recv_timeout(wait_budget) {
-        Ok(b) => b,
-        Err(_) => {
-            stop.store(true, Ordering::Relaxed);
-            drop(guard);
-            let _ = srv_handle.join();
-            bail!(
-                "headless Chrome WASM harness timed out after {}ms waiting for POST /result",
-                wait_budget.as_millis()
-            );
-        }
-    };
-
-    stop.store(true, Ordering::Relaxed);
-    if let Some(mut c) = guard.0.take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    let _ = srv_handle.join();
+    let raw_bytes = rx.recv_timeout(wait_budget).with_context(|| {
+        format!(
+            "headless Chrome WASM harness timed out after {}ms waiting for POST /result",
+            wait_budget.as_millis()
+        )
+    })?;
 
     serde_json::from_slice(&raw_bytes).with_context(|| {
         let preview = String::from_utf8_lossy(&raw_bytes);
@@ -664,13 +648,11 @@ pub fn run_headless_chrome_wasm_bench(
 
     let html = format!(
         r#"<!doctype html><html><body><script type="module">
-function toBase64(u8) {{
-  let s = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < u8.length; i += chunk) {{
-    s += String.fromCharCode(...u8.subarray(i, i + chunk));
-  }}
-  return btoa(s);
+const HEX = Array.from({{ length: 256 }}, (_, i) => i.toString(16).padStart(2, '0'));
+function toHex(u8) {{
+  const out = new Array(u8.length);
+  for (let i = 0; i < u8.length; i++) out[i] = HEX[u8[i]];
+  return out.join('');
 }}
 let payload;
 try {{
@@ -712,7 +694,7 @@ try {{
   const rgba = lastDecoded.rgba;
   const w = lastDecoded.width;
   const h = lastDecoded.height;
-  const rgbaB64 = {emit_b64} ? toBase64(rgba) : null;
+  const rgbaHex = {emit_b64} ? toHex(rgba) : null;
   lastDecoded.free();
   engine.free();
   payload = {{
@@ -725,7 +707,7 @@ try {{
     wasm_memory_bytes: wasmMod.memory.buffer.byteLength,
     width: w,
     height: h,
-    rgba_b64: rgbaB64,
+    rgba_hex: rgbaHex,
   }};
 }} catch (e) {{
   payload = {{ ok: false, error: String(e) }};
@@ -750,18 +732,28 @@ await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
         .filter(|s| !s.is_empty())
         .context("headless Chrome WASM payload missing samples_ns")?;
     let wasm_timing = WasmTimingMetrics {
-        fetch_compile_ms: payload.fetch_compile_ms.unwrap_or(0.1),
-        instantiate_ms: payload.instantiate_ms.unwrap_or(0.1),
-        first_op_ms: payload.first_op_ms.unwrap_or(0.1),
-        js_bridge_copy_bytes: payload.js_bridge_copy_bytes.unwrap_or(0),
+        fetch_compile_ms: payload
+            .fetch_compile_ms
+            .context("headless Chrome WASM payload missing fetch_compile_ms")?,
+        instantiate_ms: payload
+            .instantiate_ms
+            .context("headless Chrome WASM payload missing instantiate_ms")?,
+        first_op_ms: payload
+            .first_op_ms
+            .context("headless Chrome WASM payload missing first_op_ms")?,
+        js_bridge_copy_bytes: payload
+            .js_bridge_copy_bytes
+            .context("headless Chrome WASM payload missing js_bridge_copy_bytes")?,
     };
-    let vm_hwm_bytes = payload.wasm_memory_bytes.unwrap_or(0);
+    let vm_hwm_bytes = payload
+        .wasm_memory_bytes
+        .context("headless Chrome WASM payload missing wasm_memory_bytes")?;
 
     let oracle_img = if req.produce_oracle_output {
         let w = payload.width.context("missing decoded width")?;
         let h = payload.height.context("missing decoded height")?;
-        let b64 = payload.rgba_b64.context("missing rgba_b64")?;
-        let rgba = decode_base64(&b64)?;
+        let hex_str = payload.rgba_hex.context("missing rgba_hex")?;
+        let rgba = hex::decode(&hex_str).context("decoding rgba_hex from headless Chrome")?;
         if req.expected_channels == 3 {
             let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
             for px in rgba.chunks_exact(4) {
@@ -787,6 +779,14 @@ await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
     )))
 }
 
+pub struct ChromeWasmBombVerdict {
+    pub rejected: bool,
+    pub trapped: bool,
+    pub abort_ns: u64,
+    pub mem_delta_bytes: u64,
+    pub reason: String,
+}
+
 /// Execute an adversarial bomb against `libimg-wasm` inside headless Chromium V8,
 /// verifying deterministic structured error rejection without trapping or hanging.
 pub fn run_headless_chrome_wasm_bomb(
@@ -794,7 +794,7 @@ pub fn run_headless_chrome_wasm_bomb(
     input_bytes: &[u8],
     budget_json: Option<&str>,
     timeout: Duration,
-) -> Result<Option<(bool, u64, u64, String)>> {
+) -> Result<Option<ChromeWasmBombVerdict>> {
     let Some((chrome_exe, _)) = find_headless_chrome() else {
         return Ok(None);
     };
@@ -815,6 +815,7 @@ try {{
   const memBefore = wasmMod.memory.buffer.byteLength;
   const t0 = performance.now();
   let rejected = false;
+  let trapped = false;
   let msg = '';
   try {{
     const probe = engine.probe_bytes(inputBytes);
@@ -823,6 +824,7 @@ try {{
     dec.free();
   }} catch (err) {{
     rejected = true;
+    trapped = err instanceof WebAssembly.RuntimeError;
     msg = String(err);
   }}
   const dtNs = Math.max(1, Math.round((performance.now() - t0) * 1e6));
@@ -830,12 +832,14 @@ try {{
   engine.free();
   payload = {{
     ok: true,
-    error: rejected ? msg : 'bomb unexpectedly accepted',
+    rejected,
+    trapped,
+    error: rejected ? msg : 'accepted',
     abort_ns: dtNs,
     wasm_memory_bytes: memDelta,
   }};
 }} catch (e) {{
-  payload = {{ ok: false, error: String(e) }};
+  payload = {{ ok: false, rejected: false, trapped: false, error: String(e) }};
 }}
 await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
 </script></body></html>"#
@@ -843,23 +847,29 @@ await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
 
     let payload = serve_wasm_harness_once(bundle, input_bytes, html, &chrome_exe, timeout)?;
     if !payload.ok {
-        return Ok(Some((
-            false,
-            0,
-            0,
-            payload
+        return Ok(Some(ChromeWasmBombVerdict {
+            rejected: false,
+            trapped: payload.trapped.unwrap_or(false),
+            abort_ns: 0,
+            mem_delta_bytes: 0,
+            reason: payload
                 .error
                 .unwrap_or_else(|| "JS harness error".to_string()),
-        )));
+        }));
     }
-    let msg = payload.error.unwrap_or_default();
-    let rejected = msg != "bomb unexpectedly accepted" && !msg.is_empty();
-    Ok(Some((
+    let trapped = payload.trapped.unwrap_or(false);
+    let rejected = payload.rejected.unwrap_or(false) && !trapped;
+    Ok(Some(ChromeWasmBombVerdict {
         rejected,
-        payload.abort_ns.unwrap_or(1),
-        payload.wasm_memory_bytes.unwrap_or(0),
-        msg,
-    )))
+        trapped,
+        abort_ns: payload
+            .abort_ns
+            .context("headless Chrome WASM bomb payload missing abort_ns")?,
+        mem_delta_bytes: payload
+            .wasm_memory_bytes
+            .context("headless Chrome WASM bomb payload missing wasm_memory_bytes")?,
+        reason: payload.error.unwrap_or_default(),
+    }))
 }
 
 #[cfg(test)]
