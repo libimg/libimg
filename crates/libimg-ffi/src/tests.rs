@@ -320,7 +320,7 @@ fn all_twenty_ops_match_rust_pipeline_and_reject_bad_tags() {
     let ffi_src = Box::into_raw(Box::new(LibimgImage { inner: src.clone() }));
 
     let mat = [0.9, 0.05, 0.05, 0.0, 1.0, 0.0, 0.1, 0.0, 0.9];
-    let kernel = [0.0, -0.25, 0.0, -0.25, 2.0, -0.25, 0.0, -0.25, 0.0];
+    let kernel = [0.0, -0.5, 0.25, -0.1, 1.5, 0.2, 0.0, -0.25, -0.1];
 
     let ops = [
         make_op(
@@ -352,7 +352,7 @@ fn all_twenty_ops_match_rust_pipeline_and_reject_bad_tags() {
                 levels: LibimgOpLevels {
                     in_min: 0.05,
                     in_max: 0.95,
-                    gamma: 1.0,
+                    gamma: 1.3,
                     out_min: 0.1,
                     out_max: 0.9,
                 },
@@ -454,13 +454,13 @@ fn all_twenty_ops_match_rust_pipeline_and_reject_bad_tags() {
         ),
     ];
 
-    let expected = rust_ctx
+    let pre_sobel_pipe = rust_ctx
         .pipeline(&src)
         .srgb_to_linear()
         .exposure(0.25)
         .gamma(1.1)
         .white_balance([1.05, 1.0, 0.95])
-        .levels(0.05, 0.95, 1.0, 0.1, 0.9)
+        .levels(0.05, 0.95, 1.3, 0.1, 0.9)
         .color_matrix([[0.9, 0.05, 0.05], [0.0, 1.0, 0.0], [0.1, 0.0, 0.9]])
         .premul()
         .unpremul()
@@ -476,9 +476,11 @@ fn all_twenty_ops_match_rust_pipeline_and_reject_bad_tags() {
             border: BorderMode::Reflect,
         })
         .spatial(SpatialOp::Convolve3x3 {
-            kernel: [[0.0, -0.25, 0.0], [-0.25, 2.0, -0.25], [0.0, -0.25, 0.0]],
+            kernel: [[0.0, -0.5, 0.25], [-0.1, 1.5, 0.2], [0.0, -0.25, -0.1]],
             border: BorderMode::Zero,
-        })
+        });
+    let expected_pre_sobel = pre_sobel_pipe.run().expect("pre-sobel pipeline succeeds");
+    let expected = pre_sobel_pipe
         .spatial(SpatialOp::Sobel {
             border: BorderMode::Clamp,
         })
@@ -494,29 +496,88 @@ fn all_twenty_ops_match_rust_pipeline_and_reject_bad_tags() {
         .run()
         .expect("rust pipeline succeeds");
 
+    let assert_matches = |label: &str, slice_ops: &[LibimgOp], want: &DecodedImage| {
+        let mut out: *mut LibimgImage = ptr::null_mut();
+        let mut e: *mut c_char = ptr::null_mut();
+        // SAFETY: `ffi_ctx`, `ffi_src`, `slice_ops`, and out pointers are live and initialized.
+        let st = unsafe {
+            libimg_apply_ops(
+                ffi_ctx,
+                ffi_src,
+                slice_ops.as_ptr(),
+                slice_ops.len(),
+                &mut out,
+                &mut e,
+            )
+        };
+        assert_eq!(st, LibimgStatus::Ok, "{label}");
+        assert!(e.is_null(), "{label}");
+        // SAFETY: `out` was just returned by `libimg_apply_ops` and is non-null.
+        unsafe {
+            assert_eq!(libimg_image_width(out), want.width(), "{label}");
+            assert_eq!(libimg_image_height(out), want.height(), "{label}");
+            let data = slice::from_raw_parts(libimg_image_data(out), libimg_image_len(out));
+            assert_eq!(data, want.as_bytes(), "{label}");
+            libimg_image_free(out);
+        }
+    };
+
+    // Check pre-Sobel/pre-Threshold output and standalone premul/unpremul/levels/matrix/kernel
+    // so neither binarization nor adjacent cancellation can mask field-order/transposition bugs.
+    assert_matches("pre_sobel", &ops[..14], &expected_pre_sobel);
+    assert_matches(
+        "levels",
+        &ops[4..5],
+        &rust_ctx
+            .pipeline(&src)
+            .levels(0.05, 0.95, 1.3, 0.1, 0.9)
+            .run()
+            .expect("levels"),
+    );
+    assert_matches(
+        "color_matrix_3x3",
+        &ops[5..6],
+        &rust_ctx
+            .pipeline(&src)
+            .color_matrix([[0.9, 0.05, 0.05], [0.0, 1.0, 0.0], [0.1, 0.0, 0.9]])
+            .run()
+            .expect("color_matrix"),
+    );
+    assert_matches(
+        "premul",
+        &ops[6..7],
+        &rust_ctx.pipeline(&src).premul().run().expect("premul"),
+    );
+    assert_matches(
+        "unpremul",
+        &ops[7..8],
+        &rust_ctx.pipeline(&src).unpremul().run().expect("unpremul"),
+    );
+    assert_matches(
+        "convolve_3x3",
+        &ops[13..14],
+        &rust_ctx
+            .pipeline(&src)
+            .spatial(SpatialOp::Convolve3x3 {
+                kernel: [[0.0, -0.5, 0.25], [-0.1, 1.5, 0.2], [0.0, -0.25, -0.1]],
+                border: BorderMode::Zero,
+            })
+            .run()
+            .expect("convolve_3x3"),
+    );
+    assert_matches(
+        "threshold",
+        &ops[15..16],
+        &rust_ctx
+            .pipeline(&src)
+            .threshold(0.2)
+            .run()
+            .expect("threshold"),
+    );
+    assert_matches("all_20", &ops, &expected);
+
     let mut out_img: *mut LibimgImage = ptr::null_mut();
     let mut err: *mut c_char = ptr::null_mut();
-    // SAFETY: `ffi_ctx`, `ffi_src`, `ops`, and out pointers are all live and initialized.
-    let st = unsafe {
-        libimg_apply_ops(
-            ffi_ctx,
-            ffi_src,
-            ops.as_ptr(),
-            ops.len(),
-            &mut out_img,
-            &mut err,
-        )
-    };
-    assert_eq!(st, LibimgStatus::Ok);
-    assert!(err.is_null());
-    // SAFETY: `out_img` was just returned by `libimg_apply_ops` and is non-null.
-    unsafe {
-        assert_eq!(libimg_image_width(out_img), expected.width());
-        assert_eq!(libimg_image_height(out_img), expected.height());
-        let data = slice::from_raw_parts(libimg_image_data(out_img), libimg_image_len(out_img));
-        assert_eq!(data, expected.as_bytes());
-        libimg_image_free(out_img);
-    }
 
     // Out-of-range op kind and border mode return InvalidArg cleanly (no enum UB).
     let bad_kind = LibimgOp {

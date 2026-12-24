@@ -421,9 +421,7 @@ fn c99_api_links_and_passes_against_staticlib() {
 #[test]
 fn c99_api_links_and_passes_against_cdylib() {
     compile_and_run_c99("cdylib", |gcc, artifacts| {
-        gcc.arg("-L")
-            .arg(&artifacts.profile_dir)
-            .arg("-llibimg_ffi")
+        gcc.arg(&artifacts.cdylib)
             .arg(format!("-Wl,-rpath,{}", artifacts.profile_dir.display()));
     });
 }

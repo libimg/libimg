@@ -130,6 +130,7 @@ typedef struct LibimgImage LibimgImage;
  * Context-scoped resource and adversarial-bomb limits (mirrors `ResourceBudget`).
  *
  * Every field must be strictly positive and `max_live_bytes <= max_total_bytes`.
+ * Contains implicit alignment padding; compare field-by-field, not via `memcmp`.
  */
 typedef struct LibimgBudget {
     uint32_t max_width;
@@ -150,7 +151,10 @@ typedef struct LibimgBudget {
     uint64_t max_tile_count;
 } LibimgBudget;
 
-/** Zero-pixel container preflight summary (mirrors `PreflightReport`). */
+/**
+ * Zero-pixel container preflight summary (mirrors `PreflightReport`).
+ * Contains implicit alignment padding; compare field-by-field, not via `memcmp`.
+ */
 typedef struct LibimgPreflight {
     uint32_t container;               /* LibimgContainerKind */
     uint32_t width;                   /* 0 when has_width == 0 */
@@ -164,7 +168,7 @@ typedef struct LibimgPreflight {
     uint64_t chunks_or_boxes_inspected;
 } LibimgPreflight;
 
-/** Parameters for `LIBIMG_OP_LEVELS` (RGB remapped; alpha preserved). */
+/** Parameters for `LIBIMG_OP_LEVELS` (RGB remapped; alpha mapped/clamped over [0.0, 1.0]). */
 typedef struct LibimgOpLevels {
     float in_min;
     float in_max;
@@ -382,7 +386,9 @@ uint8_t libimg_image_bit_depth(const LibimgImage *image);
 
 /**
  * Return a borrowed pointer to raw native-endian pixel bytes, or NULL if
- * `image` is NULL, misaligned, or empty. Valid until `libimg_image_free(image)`.
+ * `image` is NULL, misaligned, or empty. Only 1-byte alignment is guaranteed;
+ * use `memcpy` when reading `U16`/`F16`/`F32` samples rather than casting
+ * directly to `uint16_t *` or `float *`. Valid until `libimg_image_free(image)`.
  * Do NOT free the returned pointer.
  */
 const uint8_t *libimg_image_data(const LibimgImage *image);
