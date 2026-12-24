@@ -1123,6 +1123,32 @@ fn pipeline_budget_validation_and_custom_executor() {
         }
     ));
 
+    // Untiled image exceeding max_tile_count fails up front before running earlier stages.
+    let tile_ctx = ImgContext::new(ResourceBudget {
+        max_tile_count: 2,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let tile_exec = CountingExecutor::new();
+    let err = tile_ctx
+        .pipeline(&img)
+        .invert()
+        .resize(128, 128)
+        .invert()
+        .executor(&tile_exec)
+        .run()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ImgError::BudgetExceeded {
+            kind: BudgetKind::TileCount,
+            limit: 2,
+            observed: 4,
+            ..
+        }
+    ));
+    assert_eq!(tile_exec.band_calls.load(Ordering::Relaxed), 0);
+
     // Invalid operator parameters.
     for res in [
         img.pipeline().exposure(f32::NAN).run(),

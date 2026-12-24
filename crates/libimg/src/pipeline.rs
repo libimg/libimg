@@ -7,8 +7,7 @@ use libimg_codec::DecodedImage;
 use libimg_core::{ImageSpec, ImgError, ImgResult, ResourceBudget};
 use libimg_hal::{CpuBackend, ExecutionStats, SequentialExecutor, TileExecutor};
 use libimg_ir::{
-    AlphaPrecision, CompiledOpChain, ImageViewF32, ImageViewF32Mut, MASK_TILE_EDGE, Mask, Op,
-    OpChain, SpanCtx,
+    AlphaPrecision, CompiledOpChain, ImageViewF32, ImageViewF32Mut, Mask, Op, OpChain, SpanCtx,
 };
 #[cfg(feature = "wgpu")]
 use libimg_ops::gaussian_kernel_1d;
@@ -652,6 +651,7 @@ impl<'a> Pipeline<'a> {
         let partial_mask = self.mask.filter(|m| !is_mask_all_full(m));
         let peak_live = self.cpu_peak_live_bytes(
             &plan,
+            budget,
             backend,
             executor.max_workers(),
             partial_mask.is_some(),
@@ -761,6 +761,7 @@ impl<'a> Pipeline<'a> {
     fn cpu_peak_live_bytes(
         &self,
         plan: &CompiledPlan,
+        budget: &ResourceBudget,
         backend: CpuBackend,
         max_workers: usize,
         has_partial_mask: bool,
@@ -775,7 +776,8 @@ impl<'a> Pipeline<'a> {
                 CompiledPipelineStage::Pointwise(_) => {
                     let needs_full_mask = plan.has_spatial || self.mask.is_none();
                     if needs_full_mask {
-                        cached_mask_bytes = full_mask_tag_bytes(cur_w, cur_h)?;
+                        let (cols, rows) = Mask::validate_dims((cur_w, cur_h), budget)?;
+                        cached_mask_bytes = full_mask_tag_bytes(cols, rows)?;
                         let live = cur_f32.checked_add(cached_mask_bytes).ok_or_else(|| {
                             ImgError::overflow("pipeline_pointwise_live_bytes", None, None)
                         })?;
@@ -926,9 +928,9 @@ fn rgba_f32_bytes(width: u32, height: u32) -> ImgResult<u64> {
         })
 }
 
-fn full_mask_tag_bytes(width: u32, height: u32) -> ImgResult<u64> {
-    let cols = u64::from(width.div_ceil(MASK_TILE_EDGE));
-    let rows = u64::from(height.div_ceil(MASK_TILE_EDGE));
+fn full_mask_tag_bytes(cols: u32, rows: u32) -> ImgResult<u64> {
+    let cols = u64::from(cols);
+    let rows = u64::from(rows);
     cols.checked_mul(rows)
         .and_then(|tiles| tiles.checked_mul(4))
         .ok_or_else(|| ImgError::overflow("pipeline_mask_tag_bytes", Some(cols), Some(rows)))

@@ -40,6 +40,7 @@ jobs:
           cargo doc --no-deps --locked -p libimg
           mkdir -p _site/api
           cp -r "$doc_dir/." _site/api/
+          rm -f _site/api/.lock
           cat <<'EOF' > _site/api/index.html
           <!doctype html>
           <html lang="en">

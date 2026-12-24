@@ -290,4 +290,4 @@ Companion workspace crates (not re-exported by `libimg`):
 
 - `open`, `open_with`, `save`, `save_as`, `ImgContext::{open, save, save_as}`, and `FileSource` are gated on `#[cfg(not(target_arch = "wasm32"))]`.
 - `CodecFormat::{from_extension, from_path}`, `probe`, `probe_source`, `decode_bytes`, `decode_source`, `encode_bytes`, `Pipeline`, `ImgContext`, and `StreamPipeline` compile on `wasm32-unknown-unknown` under both `--no-default-features` and `--all-features`.
-- `ResourceBudget::default()` clamps memory and read limits strictly below `4 GiB` on `wasm32` (`2 GiB` live, `3 GiB` total/read, `256 MiB` chunk).
+- `ResourceBudget::default()` applies `clamped_for_wasm32()` on `wasm32`, capping limits strictly below `4 GiB` (`2 GiB` live, `3 GiB` total/read caps, `256 MiB` chunk; `default().max_bytes_read` remains `2 GiB`).
