@@ -1,8 +1,8 @@
 use libimg_ops::{Lut1D, Op, OpKind};
-use libimg_testkit::generators::{
+use libimg_test::generators::{
     ODD_DIMS, constant_rgba_f32, ramp_rgba_f32, random_hdr_rgba_f32, random_rgba_f32,
 };
-use libimg_testkit::oracles::{assert_all_finite, assert_rgba_f32_close, assert_rgba_f32_exact};
+use libimg_test::oracles::{assert_all_finite, assert_rgba_f32_close, assert_rgba_f32_exact};
 
 #[test]
 fn point_ops_algebraic_identities_and_inverses() {

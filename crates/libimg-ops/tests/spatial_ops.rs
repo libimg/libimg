@@ -1,9 +1,9 @@
 use libimg_ops::{BorderMode, SpatialOp, gaussian_kernel_1d};
-use libimg_testkit::generators::{
+use libimg_test::generators::{
     ODD_DIMS, checkerboard_rgba_f32, constant_rgba_f32, impulse_rgba_f32, linear_plane_rgba_f32,
     random_rgba_f32, random_rgba_u8, rgba_u8_to_f32,
 };
-use libimg_testkit::oracles::{
+use libimg_test::oracles::{
     assert_all_finite, assert_rgba_f32_close, assert_rgba_f32_exact, imageops_blur_u8,
     imageops_crop, imageops_filter3x3_u8, imageops_flip_h, imageops_flip_v,
     imageops_resize_triangle_u8, imageops_rotate90, imageops_rotate180, imageops_rotate270,

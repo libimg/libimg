@@ -22,14 +22,14 @@ use libimg_codec::{
 };
 use libimg_core::{BudgetKind, ImageSpec, ImgError, PixelFormat, ResourceBudget};
 use libimg_io::{MeteredSource, StreamSource};
-use libimg_testkit::containers::{
+use libimg_test::containers::{
     JpegMode, JpegSubsampling, encode_jpeg_synthetic, inject_png_chunk_before_iend, png_chunk_crc,
     zlib_compress,
 };
-use libimg_testkit::fuzz::{
+use libimg_test::fuzz::{
     assert_budget_exceeded, assert_rejected_safely, flip_bits, truncate_bytes,
 };
-use libimg_testkit::generators::SplitMix64;
+use libimg_test::generators::SplitMix64;
 
 fn build_synthetic_exr_uncompressed(
     origin_x: i32,

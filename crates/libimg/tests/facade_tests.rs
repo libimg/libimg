@@ -486,9 +486,8 @@ fn facade_fused_vs_unfused_opchain_equivalence() {
 
     let ctx = ImgContext::default_context().unwrap();
 
-    for (w, h) in libimg_testkit::generators::ODD_DIMS {
-        let src =
-            libimg_testkit::generators::random_rgba_f32(w, h, u64::from(w) * 733 + u64::from(h));
+    for (w, h) in libimg_test::generators::ODD_DIMS {
+        let src = libimg_test::generators::random_rgba_f32(w, h, u64::from(w) * 733 + u64::from(h));
 
         // Reference unfused evaluation pixel-by-pixel.
         let mut unfused = Vec::with_capacity(src.len());
@@ -505,7 +504,7 @@ fn facade_fused_vs_unfused_opchain_equivalence() {
             let off = (y as usize) * (w as usize);
             compiled.eval_span_inplace(y, 0, &mut fused_span[off..off + (w as usize)]);
         }
-        libimg_testkit::oracles::assert_rgba_f32_close(
+        libimg_test::oracles::assert_rgba_f32_close(
             &fused_span,
             &unfused,
             1e-5,
@@ -522,7 +521,7 @@ fn facade_fused_vs_unfused_opchain_equivalence() {
             .unwrap();
         assert_eq!(stats.tiles_empty_skipped, 0);
         let out_f32 = pipelined.to_rgba_f32().unwrap();
-        libimg_testkit::oracles::assert_rgba_f32_close(
+        libimg_test::oracles::assert_rgba_f32_close(
             &out_f32,
             &unfused,
             1e-5,
@@ -537,7 +536,7 @@ fn facade_fused_vs_unfused_opchain_equivalence() {
                 .execute_masked_pipeline_with(&img, &full_mask, &chain, &par_exec)
                 .unwrap();
             assert_eq!(par_stats, stats);
-            libimg_testkit::oracles::assert_rgba_f32_exact(
+            libimg_test::oracles::assert_rgba_f32_exact(
                 &par_out.to_rgba_f32().unwrap(),
                 &out_f32,
                 &format!("parallel_vs_sequential_{w}x{h}"),
@@ -550,7 +549,7 @@ fn facade_fused_vs_unfused_opchain_equivalence() {
 fn facade_sparse_vs_dense_mask_semantic_equivalence() {
     let (w, h) = (129u32, 127u32); // 3x2 grid of 64x64 tiles with non-tile-aligned edges
     let ctx = ImgContext::default_context().unwrap();
-    let src = libimg_testkit::generators::random_rgba_f32(w, h, 0x5EA5_CA1E);
+    let src = libimg_test::generators::random_rgba_f32(w, h, 0x5EA5_CA1E);
     let img = make_rgba_f32_image(w, h, &src);
     let chain = build_rich_test_chain();
 
@@ -641,7 +640,7 @@ fn facade_sparse_vs_dense_mask_semantic_equivalence() {
     assert!(stats.partial_alpha_fringe_rows > 0);
 
     let sparse_f32 = sparse_img.to_rgba_f32().unwrap();
-    libimg_testkit::oracles::assert_rgba_f32_close(
+    libimg_test::oracles::assert_rgba_f32_close(
         &sparse_f32,
         &dense_expected,
         1e-5,
@@ -663,7 +662,7 @@ fn facade_sparse_vs_dense_mask_semantic_equivalence() {
         .unwrap()
         .to_rgba_f32()
         .unwrap();
-    libimg_testkit::oracles::assert_rgba_f32_close(
+    libimg_test::oracles::assert_rgba_f32_close(
         &from_store,
         &dense_expected,
         1e-5,
@@ -684,32 +683,32 @@ fn facade_fuzz_container_bombs_and_truncation_under_budget() {
     .unwrap();
 
     // Header bombs across PNG, JPEG, PNM, QOI, TIFF cycle must abort cleanly at preflight.
-    let png_bomb = libimg_testkit::fuzz::build_png_header_bomb(50_000, 50_000, 8, 6, &[]);
-    libimg_testkit::fuzz::assert_budget_exceeded(
+    let png_bomb = libimg_test::fuzz::build_png_header_bomb(50_000, 50_000, 8, 6, &[]);
+    libimg_test::fuzz::assert_budget_exceeded(
         &strict_ctx.decode_bytes(&png_bomb).unwrap_err(),
         BudgetKind::Width,
     );
 
-    let jpg_bomb = libimg_testkit::fuzz::build_jpeg_sof0_bomb(1024, 1024, 3);
-    libimg_testkit::fuzz::assert_budget_exceeded(
+    let jpg_bomb = libimg_test::fuzz::build_jpeg_sof0_bomb(1024, 1024, 3);
+    libimg_test::fuzz::assert_budget_exceeded(
         &tiny_ctx.decode_bytes(&jpg_bomb).unwrap_err(),
         BudgetKind::Width,
     );
 
-    let pnm_bomb = libimg_testkit::fuzz::build_pnm_header_bomb("P6", 512, 512, 255);
-    libimg_testkit::fuzz::assert_budget_exceeded(
+    let pnm_bomb = libimg_test::fuzz::build_pnm_header_bomb("P6", 512, 512, 255);
+    libimg_test::fuzz::assert_budget_exceeded(
         &tiny_ctx.decode_bytes(&pnm_bomb).unwrap_err(),
         BudgetKind::Width,
     );
 
-    let qoi_bomb = libimg_testkit::fuzz::build_qoi_header_bomb(256, 256, 4);
-    libimg_testkit::fuzz::assert_budget_exceeded(
+    let qoi_bomb = libimg_test::fuzz::build_qoi_header_bomb(256, 256, 4);
+    libimg_test::fuzz::assert_budget_exceeded(
         &tiny_ctx.decode_bytes(&qoi_bomb).unwrap_err(),
         BudgetKind::Width,
     );
 
-    let tiff_cycle = libimg_testkit::fuzz::build_tiff_ifd_cycle(false);
-    libimg_testkit::fuzz::assert_rejected_safely(
+    let tiff_cycle = libimg_test::fuzz::build_tiff_ifd_cycle(false);
+    libimg_test::fuzz::assert_rejected_safely(
         strict_ctx.decode_bytes(&tiff_cycle),
         "tiff_ifd_cycle",
     );
@@ -718,17 +717,16 @@ fn facade_fuzz_container_bombs_and_truncation_under_budget() {
     let valid = make_rgba_image(16, 16);
     for fmt in [CodecFormat::Png, CodecFormat::Qoi, CodecFormat::Pnm] {
         let bytes = strict_ctx.encode_bytes(&valid, fmt).unwrap();
-        libimg_testkit::fuzz::assert_slice_source_within_budget(&bytes, strict_ctx.budget())
-            .unwrap();
+        libimg_test::fuzz::assert_slice_source_within_budget(&bytes, strict_ctx.budget()).unwrap();
         for keep in [1usize, 4, 8, bytes.len() / 2, bytes.len().saturating_sub(1)] {
-            let trunc = libimg_testkit::fuzz::truncate_bytes(&bytes, keep);
-            libimg_testkit::fuzz::assert_rejected_safely(
+            let trunc = libimg_test::fuzz::truncate_bytes(&bytes, keep);
+            libimg_test::fuzz::assert_rejected_safely(
                 strict_ctx.decode_bytes(&trunc),
                 &format!("{fmt:?}_trunc_{keep}"),
             );
         }
         for seed in 1..=3u64 {
-            let mutated = libimg_testkit::fuzz::flip_bits(&bytes, seed, 4);
+            let mutated = libimg_test::fuzz::flip_bits(&bytes, seed, 4);
             let _ = strict_ctx.decode_bytes(&mutated);
         }
     }

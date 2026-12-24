@@ -5,8 +5,8 @@ use libimg_core::{BudgetKind, ImageSpec, ImgError, PixelFormat, ResourceBudget, 
 use libimg_store::{
     FnTileSource, IdleSyncPolicy, ImageStore, RepKind, StorePool, TileCoord, TileData,
 };
-use libimg_testkit::fuzz::assert_budget_exceeded;
-use libimg_testkit::generators::SplitMix64;
+use libimg_test::fuzz::assert_budget_exceeded;
+use libimg_test::generators::SplitMix64;
 
 fn tile_spec(w: u32, h: u32, tile_w: u32, tile_h: u32) -> ImageSpec {
     let mut spec = ImageSpec::new(w, h, PixelFormat::RGBA8).unwrap();

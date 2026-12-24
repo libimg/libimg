@@ -13,7 +13,7 @@ libimg-core.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
-libimg-testkit.workspace = true
+libimg-test.workspace = true
 
 [lints]
 workspace = true

@@ -1,8 +1,8 @@
 use libimg_ops::{Op, OpKind, PorterDuff};
-use libimg_testkit::generators::{
+use libimg_test::generators::{
     ODD_DIMS, SplitMix64, constant_rgba_f32, random_premul_rgba_f32, random_rgba_f32,
 };
-use libimg_testkit::oracles::{assert_all_finite, assert_rgba_f32_close, assert_rgba_f32_exact};
+use libimg_test::oracles::{assert_all_finite, assert_rgba_f32_close, assert_rgba_f32_exact};
 
 #[test]
 fn porter_duff_algebraic_identities_across_all_modes() {

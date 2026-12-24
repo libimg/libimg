@@ -8,12 +8,12 @@ use libimg_core::{
     AlphaMode, BitDepth, ChannelLayout, DecodeCapabilities, ImageSpec, PixelFormat, ResourceBudget,
     SampleType,
 };
-use libimg_testkit::containers::{
+use libimg_test::containers::{
     PngEncodeOptions, corrupt_png_chunk_crc, corrupt_png_idat_zlib, encode_png_adam7,
     encode_png_custom, strip_png_iend,
 };
-use libimg_testkit::fuzz::assert_rejected_safely;
-use libimg_testkit::generators::SplitMix64;
+use libimg_test::fuzz::assert_rejected_safely;
+use libimg_test::generators::SplitMix64;
 
 fn assert_matches_image_png(png_bytes: &[u8], ctx: &str) -> DecodedImage {
     let decoded = decode_png(png_bytes, &ResourceBudget::default())

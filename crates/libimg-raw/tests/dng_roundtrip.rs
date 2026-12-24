@@ -304,13 +304,13 @@ fn dng_adversarial_ifd_cycle_subifd_cycle_and_bombs_rejected() {
         trunc_stream[strip_len_tag_off..strip_len_tag_off + 4]
             .copy_from_slice(&(shrink as u32).to_le_bytes());
         trunc_stream.truncate(strip_off + shrink);
-        libimg_testkit::fuzz::assert_rejected_safely(
+        libimg_test::fuzz::assert_rejected_safely(
             decode_dng(&trunc_stream, &budget),
             &format!("ljpeg_stream_trunc_{shrink}"),
         );
     }
     for seed in 1..=5u64 {
-        let mut flipped = libimg_testkit::fuzz::flip_bits(&ljpeg_bytes, seed, 6);
+        let mut flipped = libimg_test::fuzz::flip_bits(&ljpeg_bytes, seed, 6);
         if flipped.len() > 20 {
             let _ = decode_dng(&flipped, &budget);
             let last = flipped.len() - 1;

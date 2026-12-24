@@ -853,7 +853,7 @@ dependencies = [
  "libimg-ops",
  "libimg-raw",
  "libimg-store",
- "libimg-testkit",
+ "libimg-test",
  "tempfile",
 ]
 
@@ -871,7 +871,7 @@ dependencies = [
  "libimg-ir",
  "libimg-ops",
  "libimg-raw",
- "libimg-testkit",
+ "libimg-test",
  "schemars",
  "serde",
  "serde_json",
@@ -938,7 +938,7 @@ dependencies = [
  "libimg-core",
  "libimg-io",
  "libimg-raw",
- "libimg-testkit",
+ "libimg-test",
  "png",
  "serde",
  "thiserror",
@@ -972,7 +972,7 @@ name = "libimg-io"
 version = "0.1.0"
 dependencies = [
  "libimg-core",
- "libimg-testkit",
+ "libimg-test",
  "serde",
  "tempfile",
 ]
@@ -993,7 +993,7 @@ name = "libimg-ops"
 version = "0.1.0"
 dependencies = [
  "libimg-core",
- "libimg-testkit",
+ "libimg-test",
  "serde",
 ]
 
@@ -1005,7 +1005,7 @@ dependencies = [
  "libimg-core",
  "libimg-io",
  "libimg-ops",
- "libimg-testkit",
+ "libimg-test",
  "serde",
  "tempfile",
  "thiserror",
@@ -1018,12 +1018,12 @@ version = "0.1.0"
 dependencies = [
  "half",
  "libimg-core",
- "libimg-testkit",
+ "libimg-test",
  "serde",
 ]
 
 [[package]]
-name = "libimg-testkit"
+name = "libimg-test"
 version = "0.1.0"
 dependencies = [
  "crc32fast",

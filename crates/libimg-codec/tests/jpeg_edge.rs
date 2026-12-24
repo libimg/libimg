@@ -3,10 +3,10 @@
 use image::ImageFormat;
 use libimg_codec::{ContainerKind, check_container_preflight, decode_jpeg, sniff_container};
 use libimg_core::{BudgetKind, ChannelLayout, ImgError, PixelFormat, ResourceBudget};
-use libimg_testkit::containers::{JpegMode, JpegSubsampling, encode_jpeg_synthetic};
-use libimg_testkit::fuzz::{assert_budget_exceeded, assert_rejected_safely, truncate_bytes};
-use libimg_testkit::generators::ramp_rgba_f32;
-use libimg_testkit::oracles::{compute_rgba_f32_metrics, to_image_rgba8, zune_decode_jpeg_rgb};
+use libimg_test::containers::{JpegMode, JpegSubsampling, encode_jpeg_synthetic};
+use libimg_test::fuzz::{assert_budget_exceeded, assert_rejected_safely, truncate_bytes};
+use libimg_test::generators::ramp_rgba_f32;
+use libimg_test::oracles::{compute_rgba_f32_metrics, to_image_rgba8, zune_decode_jpeg_rgb};
 
 fn smooth_rgb_and_luma(width: u16, height: u16) -> (Vec<u8>, Vec<u8>) {
     let rgba_f32 = ramp_rgba_f32(u32::from(width), u32::from(height), 1.0);

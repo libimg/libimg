@@ -33,7 +33,7 @@ libimg-store.workspace = true
 
 [dev-dependencies]
 image.workspace = true
-libimg-testkit.workspace = true
+libimg-test.workspace = true
 tempfile.workspace = true
 
 [lints]

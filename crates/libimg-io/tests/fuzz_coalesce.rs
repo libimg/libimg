@@ -5,8 +5,8 @@ use libimg_io::{
     ByteRange, ByteSource, CycleGuard, MemorySource, MeteredSource, RangeCoalescer, SafeCursor,
     SliceSource, StreamSource,
 };
-use libimg_testkit::fuzz::assert_budget_exceeded;
-use libimg_testkit::generators::SplitMix64;
+use libimg_test::fuzz::assert_budget_exceeded;
+use libimg_test::generators::SplitMix64;
 
 struct ChunkedReader {
     data: Vec<u8>,

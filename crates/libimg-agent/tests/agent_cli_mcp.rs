@@ -16,7 +16,7 @@ use libimg_core::{
     DecodeCapabilities, ImageSpec, ImgError, PixelFormat, ResourceBudget, SampleType,
 };
 use libimg_io::ByteSource;
-use libimg_testkit::fuzz::{
+use libimg_test::fuzz::{
     build_jpeg_sof0_bomb, build_png_header_bomb, build_pnm_header_bomb, build_qoi_header_bomb,
     build_tiff_ifd_cycle, flip_bits, truncate_bytes,
 };
@@ -996,7 +996,7 @@ fn dag_branching_porter_duff_stats_and_cli_edge_cases() {
 fn adversarial_b1_to_b10_bombs_and_mcp_hardening() {
     let ctx = AgentContext::default_context().expect("ctx");
 
-    // B1/B5/B4/B6 bombs from `libimg_testkit::fuzz`.
+    // B1/B5/B4/B6 bombs from `libimg_test::fuzz`.
     let bombs: Vec<(&str, Vec<u8>)> = vec![
         (
             "png_bomb",

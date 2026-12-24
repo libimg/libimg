@@ -8,8 +8,8 @@ use libimg_core::{
     BitDepth, BudgetKind, CfaPattern, ChannelLayout, ImageSpec, ImgError, PixelFormat,
     ResourceBudget, SampleType,
 };
-use libimg_testkit::fuzz::{assert_budget_exceeded, assert_rejected_safely};
-use libimg_testkit::generators::SplitMix64;
+use libimg_test::fuzz::{assert_budget_exceeded, assert_rejected_safely};
+use libimg_test::generators::SplitMix64;
 
 fn build_tiff_subifd_fixture(big_endian: bool, is_bigtiff: bool, w: u32, h: u32) -> Vec<u8> {
     let mut out = Vec::new();

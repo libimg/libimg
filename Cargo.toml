@@ -14,7 +14,7 @@ members = [
     "crates/libimg-hal",
     "crates/libimg-bench-schema",
     "crates/libimg-bench",
-    "crates/libimg-testkit",
+    "crates/libimg-test",
 ]
 
 [workspace.package]
@@ -47,7 +47,7 @@ libimg-hal = { path = "crates/libimg-hal" }
 libimg-io = { path = "crates/libimg-io" }
 libimg-ops = { path = "crates/libimg-ops" }
 libimg-store = { path = "crates/libimg-store" }
-libimg-testkit = { path = "crates/libimg-testkit" }
+libimg-test = { path = "crates/libimg-test" }
 libimg-ir = { path = "crates/libimg-ir" }
 libimg-raw = { path = "crates/libimg-raw" }
 libimg-wasm = { path = "crates/libimg-wasm" }

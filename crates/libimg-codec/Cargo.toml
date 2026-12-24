@@ -37,7 +37,7 @@ zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
 image.workspace = true
-libimg-testkit.workspace = true
+libimg-test.workspace = true
 zune-jpeg.workspace = true
 
 [lints]

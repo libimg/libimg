@@ -8,8 +8,8 @@ use libimg_core::{
     BitDepth, ChannelLayout, ColorInfo, ImageSpec, ImgError, PixelFormat, ResourceBudget,
     SampleType, TransferFn,
 };
-use libimg_testkit::fuzz::assert_rejected_safely;
-use libimg_testkit::generators::SplitMix64;
+use libimg_test::fuzz::assert_rejected_safely;
+use libimg_test::generators::SplitMix64;
 
 #[test]
 fn pnm_all_7_formats_comments_odd_dims_and_image_differential() {

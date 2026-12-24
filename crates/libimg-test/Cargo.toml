@@ -1,5 +1,5 @@
 [package]
-name = "libimg-testkit"
+name = "libimg-test"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
