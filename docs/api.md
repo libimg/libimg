@@ -1,0 +1,293 @@
+# `libimg` Public API & Budget Reference
+
+This document maps the full public Rust API of the `libimg` facade crate (`crates/libimg`), its execution semantics, and its `ResourceBudget` invariants.
+
+- **Generated Rustdoc:** <https://libimg.github.io/libimg/api/libimg/>
+- **Benchmark Dashboard:** <https://libimg.github.io/libimg/bench/>
+- **Architecture Spec:** [`specs/architecture.md`](../specs/architecture.md)
+
+## Design & Safety Model
+
+1. **Three-layer facade:**
+   - **Layer 1 (Core):** Top-level I/O and probe functions, `CodecFormat`, `DecodedImage` accessors, and the fluent `Pipeline<'a>` builder.
+   - **Layer 2 (Context & Execution):** `ImgContext`, `ResourceBudget`, `ImgError`, sparse `64×64` `Mask`, bounded-memory `StreamPipeline`, and CPU/SIMD/parallel/`wgpu` backends.
+   - **Layer 3 (Sub-crate seams):** Direct re-exports of `core`, `io`, `codec`, `raw`, `ops`, `ir`, `store`, `hal`, and optional `wgpu`.
+2. **Zero-`unsafe` default:** Every crate in the workspace enforces `unsafe_code = "forbid"` via `[workspace.lints.rust]` (with `#![forbid(unsafe_code)]` on the library crates) except `libimg-simd`, which holds isolated SIMD kernels behind safe, bounds-checked slices. Even when `feature = "simd"` is compiled in, `CpuBackend::new()`, `ImgContext::new()`, and `StreamPipeline::new()` stay on the portable safe path until you explicitly opt in with `with_simd_enabled(true)` / `set_simd_enabled(true)`.
+3. **Validate before allocate:** Container preflight (`B1–B10`), `ResourceBudget` checks, mask dimensions, geometry compatibility, and `wgpu` stage lowering run before pixel working buffers are allocated.
+4. **No silent panics or `unwrap`s:** Public APIs return `ImgResult<T>` (`Result<T, ImgError>`) with structured, serializable, `Clone`-safe errors.
+
+---
+
+## Layer 1 — Core API
+
+### Top-Level Functions
+
+| Function | Target | Behavior |
+|---|---|---|
+| `open(path: impl AsRef<Path>) -> ImgResult<DecodedImage>` | non-`wasm32` | Calls `open_with(path, ResourceBudget::default())`. |
+| `open_with(path: impl AsRef<Path>, budget: ResourceBudget) -> ImgResult<DecodedImage>` | non-`wasm32` | Validates `budget`, opens `path` read-only via `FileSource::open`, and decodes through `ImgContext::decode_source` (checking `max_bytes_read` and `B1–B10` preflight before buffering). |
+| `save(image: &DecodedImage, path: impl AsRef<Path>) -> ImgResult<()>` | non-`wasm32` | Infers `CodecFormat` via `CodecFormat::from_path(path)` and delegates to `save_as`. |
+| `save_as(image: &DecodedImage, path: impl AsRef<Path>, format: CodecFormat) -> ImgResult<()>` | non-`wasm32` | Encodes via `encode_format` **before** calling `std::fs::write`, so unsupported formats or encode errors never create or truncate `path`. |
+| `probe(src: &[u8]) -> ImgResult<PreflightReport>` | all | Runs zero-pixel `B1–B10` container preflight under `ResourceBudget::default()`. |
+| `probe_source<S: ByteSource + ?Sized>(source: &S) -> ImgResult<PreflightReport>` | all | Zero-copy when `source.as_slice()` is `Some`; otherwise wraps `source` in `MeteredSource` and reads at most `min(max_bytes_read, PREFLIGHT_HEADER_WINDOW)` (`64 KiB`) with `EINTR` retry and over-report rejection. |
+| `decode_bytes(src: &[u8]) -> ImgResult<DecodedImage>` | all | Decodes `src` via `ImgContext::default_context()?.decode_bytes(src)`. |
+| `decode_source<S: ByteSource + ?Sized>(source: &S) -> ImgResult<(DecodedImage, IoSnapshot)>` | all | Decodes `source` via `ImgContext::default_context()?.decode_source(source)` and returns I/O telemetry. |
+| `encode_bytes(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec<u8>>` | all | Encodes `image` into `format` via `encode_format`. |
+| `execute_masked_pipeline(image, mask, chain) -> ImgResult<(DecodedImage, ExecutionStats)>` | all | Runs a fused `OpChain` masked by `mask` under `ResourceBudget::default()`. |
+
+### `PreflightReport`
+
+Returned by `probe`, `probe_source`, `check_container_preflight`, `check_container_prefix_preflight`, and `check_source_preflight` without allocating pixel buffers:
+
+- `container: ContainerKind` (`Png`, `Jpeg`, `Tiff`, `Gif`, `Webp`, `Isobmff`, `OpenExr`, `Jxl`, `Pnm`, `Qoi`, `Bmp`, `Tga`, `Hdr`, `Ico`, `Unknown`)
+- `width: Option<u32>`, `height: Option<u32>`
+- `estimated_live_bytes: u64`
+- `frames: u32`
+- `progressive_scans: u32`
+- `metadata_bytes: u64`
+- `chunks_or_boxes_inspected: u64`
+
+Note: TGA 2.0 detection relies on its trailing 26-byte footer (`TRUEVISION-XFILE.\0`), so an incomplete prefix (`> 64 KiB` non-slice `probe_source`) reports `ContainerKind::Unknown` until the full payload is inspected.
+
+### `CodecFormat` & Codec Matrix
+
+- `CodecFormat::id(self) -> &'static str` — canonical registry ID.
+- `CodecFormat::from_extension(ext: &str) -> Option<Self>` — case-insensitive ASCII lookup, accepting an optional single leading `.` (e.g. `"png"`, `".PNG"`). Excludes headerless `.raw`.
+- `CodecFormat::from_path(path: impl AsRef<Path>) -> ImgResult<Self>` — inspects `path.extension()` without touching the filesystem; returns `ImgError::UnsupportedFeature` on missing, non-UTF-8, or unknown extensions.
+- `CodecFormat::from_id(id: &str) -> Option<Self>` — accepts all `from_extension` names (without a leading `.`) plus `"raw"` / `"bayer"` (`CodecFormat::Raw`) and `"openexr"` (`CodecFormat::Exr`).
+
+| Variant | Feature | `from_extension` | Decode | Encode | `decode_source` path | `StreamEncoderSink` | `SeekTier` | Max bits |
+|---|---|---|---|---|---|---|---|---|
+| `Png` | `png` | `png`, `apng` | Yes | Yes | Stream (non-interlaced); buffer (Adam7) | Yes | `TierCSequential` | 16 |
+| `Jpeg` | `jpeg` | `jpg`, `jpeg` | Yes | No (`UnsupportedFeature`) | Bounded buffer | No | `TierBMinusRestartScan` | 8 |
+| `Pnm` | `pnm` | `pnm`, `pam`, `ppm`, `pgm`, `pbm` | Yes (P1–P7) | Yes (P5/P6/P7) | Stream | Yes | `TierBStrip1D` | 16 |
+| `Qoi` | `qoi` | `qoi` | Yes | Yes | Stream | Yes | `TierCSequential` | 8 |
+| `Tiff` | `tiff` | `tiff`, `tif` | Yes (+ `decode_tiff_pages`) | Yes | Stream (seekable non-DNG strip); buffer (other) | No | `TierBStrip1D` | 32 |
+| `Webp` | `webp` | `webp` | Yes (+ `decode_webp_frames`) | Yes | Bounded buffer | No | `TierCSequential` | 8 |
+| `Exr` | `exr` | `exr` | Yes | Yes | Bounded buffer | No | `TierBStrip1D` | 32 |
+| `Gif` | `gif` | `gif` | Yes (+ `decode_gif_frames`) | Yes (+ `encode_gif_frames`) | Bounded buffer | No | `TierCSequential` | 8 |
+| `Dng` | `dng` | `dng` | Yes (+ `develop_dng`) | Yes | Bounded buffer | No | `TierATile2D` | 16 |
+| `Bmp` | `bmp` | `bmp`, `dib` | Yes | Yes | Bounded buffer | No | `TierBStrip1D` | 8 |
+| `Tga` | `tga` | `tga`, `targa` | Yes | Yes | Bounded buffer | No | `TierBStrip1D` | 8 |
+| `Hdr` | `hdr` | `hdr`, `rgbe`, `pic` | Yes | Yes | Bounded buffer | No | `TierCSequential` | 32 |
+| `Ico` | `ico` (`bmp`+`png`) | `ico` | Yes (+ `decode_ico_entries`) | Yes (+ `encode_ico_entries`) | Bounded buffer | No | `TierBStrip1D` | 8 |
+| `Avif` | `avif` | `avif` | Yes | Yes (+ `encode_avif_with_options`) | Bounded buffer | No | `TierCMinusMultiPass` | 10 |
+| `Raw` | `raw` | *(none)* | `unpack_raw_bayer` | `pack_raw_bayer` | — | No | `TierBStrip1D` | 16 |
+
+Notes:
+- `save` on `.pbm` maps to `CodecFormat::Pnm` and encodes via `encode_pnm` (`P5` for integer `Gray`, `P6` for integer `Rgb`, `P7` PAM otherwise). Use `encode_pam` to force `P7`.
+- `save` on `.jpg`/`.jpeg` maps to `CodecFormat::Jpeg` and returns `ImgError::UnsupportedFeature` because the built-in JPEG codec is decode-only.
+- Resident `ByteSource`s (`as_slice() == Some(_)`) always decode zero-copy in `decode_source`.
+
+### `DecodedImage`
+
+Owned native-endian pixel raster with public fields `spec: ImageSpec`, `capabilities: DecodeCapabilities`, and `data: Vec<u8>`.
+
+- **Constructor:** `DecodedImage::new(spec, capabilities, data) -> ImgResult<Self>` (verifies `data.len() == spec.buffer_bytes()`).
+- **Accessors:**
+  - `width(&self) -> u32`
+  - `height(&self) -> u32`
+  - `dimensions(&self) -> (u32, u32)`
+  - `pixel_format(&self) -> PixelFormat`
+  - `sample_type(&self) -> SampleType` (`U8`, `U16`, `F16`, `F32`)
+  - `channel_layout(&self) -> ChannelLayout` (`Gray`, `GrayAlpha`, `Rgb`, `Rgba`, `Bgr`, `Bgra`, `Cmyk`, `YCbCr`, `Cfa { pattern }`, `Custom { channels }`)
+  - `bit_depth(&self) -> BitDepth` (validated `1..=32`; call `.bits()` for `u8`)
+  - `is_planar(&self) -> bool`
+  - `frame_count(&self) -> u32`
+  - `as_bytes(&self) -> &[u8]`
+  - `spec(&self) -> &ImageSpec`
+  - `capabilities(&self) -> &DecodeCapabilities`
+- **Conversions:**
+  - `samples_u16(&self) -> ImgResult<Vec<u16>>`
+  - `samples_f32(&self) -> ImgResult<Vec<f32>>`
+  - `to_rgba_f32(&self) -> ImgResult<Vec<[f32; 4]>>` (interleaved `U8`/`U16` `Gray`/`GrayAlpha`/`Rgb`/`Rgba`, and `F32` `Rgb`/`Rgba`)
+  - `from_rgba_f32(target_spec, capabilities, rgba) -> ImgResult<Self>`
+
+### Unified `Pipeline<'a>` & `ImagePipelineExt`
+
+Create a pipeline via any of:
+- `img.pipeline()` (via `ImagePipelineExt`; uses a default `ImgContext` on `run`)
+- `img.pipeline_with(&ctx)` (via `ImagePipelineExt`)
+- `ctx.pipeline(&img)`
+- `Pipeline::new(&img)` / `Pipeline::with_context(&ctx, &img)`
+
+Consecutive pointwise stages fuse into a single `OpChain` pass and compile algebraically via `OpChain::compile_with_budget` (max `4096` ops per `OpChain`). Spatial stages execute in declaration order. Intermediate buffers remain in RGBA `f32` (no intermediate `u8`/`u16` re-quantization), and the output preserves the source `PixelFormat`.
+
+#### Pointwise stages
+
+| Method | Lowered `Op` | Alpha behavior | `wgpu` support |
+|---|---|---|---|
+| `.op(op: Op)` | `op` (any `Op` variant) | Per `Op` | Depends on `CompiledStage` (see below) |
+| `.exposure(ev: f32)` | `Op::Exposure { ev }` | Preserved | Yes |
+| `.gamma(gamma: f32)` | `Op::Gamma { gamma: [g, g, g, 1.0] }` | `max(a, 0)^1` | No |
+| `.invert()` | `Op::Invert` | Preserved | Yes |
+| `.white_balance(scales: [f32; 3])` | `Op::WhiteBalance { scales }` | Preserved | Yes |
+| `.levels(in_min, in_max, gamma, out_min, out_max)` | `Op::Levels` (RGB uniform, A `0..1`) | Clamped/identity on `[0, 1]` | No |
+| `.threshold(threshold: f32)` | `Op::threshold_scalar(threshold)` | Preserved | No |
+| `.srgb_to_linear()` | `Op::SrgbToLinear` | Preserved | Yes |
+| `.linear_to_srgb()` | `Op::LinearToSrgb` | Preserved | Yes |
+| `.premul()` | `Op::Premul` | Preserved | Yes |
+| `.unpremul()` | `Op::Unpremul` | Preserved (zero-safe) | Yes |
+| `.clamp(min: f32, max: f32)` | `Op::Clamp { min: [min; 4], max: [max; 4] }` | Clamped to `[min, max]` | Yes |
+| `.color_matrix(matrix: [[f32; 3]; 3])` | `Op::ColorMatrix3x3 { matrix }` | Preserved | Yes |
+
+Additional `Op` variants available via `.op(...)`: `Add`, `Mul`, `Fma`, `ColorMatrix4x4`, `RgbToLuma`, `Swizzle`, `MaskLerp` (all `wgpu`-supported), plus `Lut1D`, `DepthConvert`, and `Dither` (CPU-only).
+
+#### Spatial stages
+
+| Method | Lowered `SpatialOp` | Uses `.border(...)`? | Changes dims? | `wgpu` support |
+|---|---|---|---|---|
+| `.spatial(op: SpatialOp)` | `op` | No (keeps `op`'s own border) | Per `op` | `BoxBlur` / `SeparableGaussian` only |
+| `.box_blur(radius: u32)` | `BoxBlur` (`radius <= 512`) | Yes | No | Yes (`radius == 0` is no-op) |
+| `.gaussian_blur(sigma: f32)` | `SeparableGaussian` (`0.0..=256.0`) | Yes | No | Yes (`sigma == 0.0` is no-op) |
+| `.sobel()` | `Sobel` | Yes | No | No |
+| `.convolve3x3(kernel: [[f32; 3]; 3])` | `Convolve3x3` | Yes | No | No |
+| `.crop(x, y, width, height)` | `Crop` | No | When `(width, height) != cur` | No |
+| `.resize(width, height)` | `BilinearResize` | Yes | When `(width, height) != cur` | No |
+| `.flip(horizontal, vertical)` | `Flip` | No | No | No |
+| `.rotate90(quarter_turns: u32)` | `Rotate90` (clockwise) | No | When `quarter_turns % 2 == 1 && w != h` | No |
+
+#### Configuration & execution
+
+- `.border(mode: BorderMode)` — sets `Clamp` (default), `Zero`, or `Reflect` (reflect-101) for all border-aware convenience spatial stages regardless of call order. Use `.spatial(op)` for an independent per-stage border.
+- `.mask(mask: &'a Mask)` — restricts output with a sparse `64×64` `Mask`:
+  - `mask.dims()` must equal `image.dimensions()`, else `ImgError::MalformedContainer`.
+  - Any spatial stage whose output dimensions differ from its input dimensions (even if a later stage resizes back) fails with `ImgError::MalformedContainer` before allocation or GPU lowering. Omit the mask or run a second pipeline with a post-op mask.
+  - **Empty mask:** after validating all stages, specs, and (on `wgpu`) backend lowering, returns `image.clone()` without allocating working buffers.
+  - **Pointwise-only:** executes directly through `CpuBackend::execute_opchain_f32` (4-path sparse tile culling, skipping `Empty` tiles).
+  - **With spatial stages (partial mask):** runs the full chain in RGBA `f32`, then blends `lerp(base, processed, mask)` via `CpuBackend::execute_span_fn_f32` (or `GpuStage::MaskedLerp` on `wgpu`), avoiding double-masking of `PartialAlpha` pixels and keeping CPU/GPU semantics aligned.
+  - **All-full mask:** skips the final blend pass.
+- `.executor<E: TileExecutor>(executor: &'a E)` — selects the CPU backend with `executor` (replacing any prior backend). Because `TileExecutor` exposes generic `for_each_mut_band<T>` / `try_for_each_mut_band<T>` methods and is not directly dyn-compatible, `Pipeline` type-erases `executor` internally so `Pipeline<'a>` stays parameterized only by `'a`.
+- `.wgpu(backend: &'a WgpuBackend)` *(`feature = "wgpu"`)* — selects the GPU compute backend (replacing any prior CPU executor), running in GPU-resident ping-pong buffers with a single final readback (and on-device `u8` packing for single-frame interleaved `RGB8`/`RGBA8`). Unsupported ops return `ImgError::UnsupportedFeature`.
+- `.run(&self) -> ImgResult<DecodedImage>`
+- `.run_with_stats(&self) -> ImgResult<(DecodedImage, PipelineStats)>`
+
+`PipelineStats` fields:
+- `pointwise_passes: usize` — fused pointwise passes executed (`0` when skipped).
+- `spatial_passes: usize` — spatial stages executed (`0` when skipped).
+- `raw_pointwise_ops: usize` — pointwise `Op` count before fusion.
+- `fused_pointwise_stages: usize` — compiled micro-stage count after fusion.
+- `cpu: ExecutionStats` — aggregated 4-path sparse tile stats across CPU pointwise passes and any final masked blend (zeroed on `wgpu`).
+- `gpu: Option<GpuTransferStats>` *(`feature = "wgpu"`)* — `vram_peak_bytes`, `vram_live_bytes`, `h2d_bytes`, `d2h_bytes`, `compute_dispatches`, `readback_count`.
+
+#### `Pipeline` CPU peak-memory check
+
+Before allocating pixel buffers, `Pipeline` validates every intermediate `ImageSpec` with `budget.check_spec` and checks the maximum of:
+- `cur_f32` (+ `4 B/tile` full-mask tag array when a full mask is synthesized),
+- `src_f32 + dst_f32 + backend.spatial_op_scratch_bytes(...)` (+ retained full-mask tags) for each spatial stage,
+- `2 * f32_bytes` for a final partial-mask blend (re-converting `base` after spatial stages finish so peak stays `2×`, not `3×`, for multi-stage chains),
+- `out_f32 + out_spec.buffer_bytes_u64()` for final output packing.
+
+---
+
+## Layer 2 — Context, Budgets, Streaming & Backends
+
+### `ImgContext`
+
+Owns a shared `ResourceBudget`, `CodecRegistry`, `OpRegistry`, `Arc<StorePool>`, and `CpuBackend`.
+
+- **Construction & config:** `new(budget)`, `default_context()`, `budget()`, `codecs()`, `codecs_mut()`, `ops()`, `ops_mut()`, `pool()`, `backend()`, `set_backend(backend)`, `with_simd_enabled(bool)`, `set_simd_enabled(bool)`, `simd_enabled()`.
+- **I/O & probing:** `probe(src)`, `probe_source(source)`, `open(path)` *(non-`wasm32`)*, `decode_bytes(src)`, `decode_bytes_as(src, format)`, `decode_source(source)`, `encode_bytes(image, format)`, `save(image, path)` *(non-`wasm32`)*, `save_as(image, path, format)` *(non-`wasm32`)*.
+- **Pixel conversion:** `image_to_rgba_f32(image)`, `image_from_rgba_f32(target_spec, capabilities, rgba)` (SIMD-accelerated for interleaved `U8` `Rgb`/`Rgba` when `simd_enabled()`).
+- **Pipelines:** `pipeline(image)`, `execute_masked_pipeline(image, mask, chain)`, `execute_masked_pipeline_with(image, mask, chain, executor)`, `execute_spatial_pipeline(image, op)`, `execute_spatial_pipeline_with(image, op, executor)`, `execute_store_masked_pipeline(store, mask, chain)`, and `execute_wgpu_masked_pipeline(gpu, image, mask, chain)` *(`feature = "wgpu"`)*.
+- **Tiled store bridge:** `store_from_decoded(image)`, `decoded_from_store(store, rep)` (accepts `RepKind::Interleaved`, `Tiled`, or `CfaMosaic`; rejects `Planar` and `Pyramid`).
+
+### `ResourceBudget` Invariants
+
+Every field must be strictly positive (`> 0`), and `max_live_bytes <= max_total_bytes` (checked by `ResourceBudget::validate()`). On `wasm32`, `ResourceBudget::default()` automatically applies `clamped_for_wasm32()`.
+
+| Field | `default()` (native) | `strict()` | `clamped_for_wasm32()` cap |
+|---|---|---|---|
+| `max_width` | `65_536` | `16_384` | — |
+| `max_height` | `65_536` | `16_384` | — |
+| `max_pixels` | `268_435_456` (256 MiPx) | `67_108_864` (64 MiPx) | — |
+| `max_live_bytes` | `2 GiB` | `256 MiB` | `2 GiB` (`WASM32_MAX_LIVE_BYTES`) |
+| `max_total_bytes` | `4 GiB` | `512 MiB` | `3 GiB` (`WASM32_MAX_BYTES`) |
+| `max_wall_ms` | `30_000` | `5_000` | — |
+| `max_frames` | `10_000` | `1_024` | — |
+| `max_ifd_entries` | `2_048` | `1_024` | — |
+| `max_scans` | `64` | `16` | — |
+| `max_decompressed_ratio` | `256` | `100` | — |
+| `max_chunk_bytes` | `256 MiB` | `32 MiB` | `256 MiB` (`WASM32_MAX_CHUNK_BYTES`) |
+| `max_recursion_depth` | `64` | `32` | — |
+| `max_bytes_read` | `2 GiB` | `256 MiB` | `3 GiB` (`WASM32_MAX_BYTES`) |
+| `max_range_requests` | `10_000` | `1_024` | — |
+| `max_metadata_bytes` | `16 MiB` | `4 MiB` | — |
+| `max_tile_count` | `1_048_576` | `65_536` | — |
+
+`BudgetTracker` provides atomic `try_alloc`, `free`, `live_bytes`, `peak_live_bytes`, and `total_bytes` accounting against a `ResourceBudget`.
+
+### Adversarial Preflight (`B1–B10`)
+
+`check_container_preflight` / `probe` / `probe_source` inspect at most `PREFLIGHT_HEADER_WINDOW` (`64 KiB`) on non-slice sources before decoding:
+
+- **B1** High-ratio decompression & forged header dimensions (`max_width`, `max_height`, `max_pixels`, `max_live_bytes`, `max_decompressed_ratio`).
+- **B2** Extreme aspect ratios & integer overflow (checked arithmetic on `W × H × C × bpp` and strides).
+- **B3** Progressive JPEG scan bombs (`max_scans`).
+- **B4** Cyclic / deep TIFF, EXIF, and DNG IFD chains (`CycleGuard`, `max_ifd_entries`, `max_recursion_depth`, `max_tile_count`).
+- **B5** Metadata chunk bombs (`iCCP`, `zTXt`, `iTXt`, `XMP`, `APPn`, out-of-line TIFF tags bounded by `max_metadata_bytes` before allocation).
+- **B6** Multi-frame disposal bombs (`max_frames`).
+- **B7** ISOBMFF recursive box nesting & `grid`/`iloc` amplification (`max_recursion_depth`, `max_tile_count`, checked offsets).
+- **B8** JXL modular squeeze / spline / patch amplification bounds.
+- **B9** OpenEXR corrupt chunk tables & `dataWindow` bounds.
+- **B10** Truncated mid-entropy streams & malformed DNG opcodes (typed `MalformedContainer` / `BudgetExceeded`, including known-length lower-bound checks for PNM `P4–P7` and QOI before streaming output allocation).
+
+### `ImgError`
+
+All errors are `Clone + PartialEq + Eq + Serialize + Deserialize` and expose `kind()`, `limit()`, `observed()`, `offset()`, `code()`, `category()`, `retryable()`, and `context()`:
+
+- `BudgetExceeded { kind: BudgetKind, limit, observed, offset, detail }`
+- `MalformedContainer { kind, message, limit, observed, offset }`
+- `UnsupportedFeature { message, offset }`
+- `IoError { io_kind: IoErrorKind, message, offset }` (implements `From<std::io::Error>`)
+- `CycleDetected { offset, step, depth, limit }`
+- `Cancelled { reason }`
+- `IntegerOverflow { operation, lhs, rhs, offset }`
+
+### Bounded-Memory Streaming (`libimg::stream`)
+
+For images larger than you want to materialize in memory, `StreamPipeline` executes `Decode -> PreOps -> Spatial -> PostOps -> Sink` in horizontal strips (default `DEFAULT_STREAM_STRIP_ROWS = 64`), enforcing `max_live_bytes` and `max_wall_ms` (on non-`wasm32-unknown-unknown` targets):
+
+- `StreamPipeline::new(budget)`
+- Builders: `with_strip_rows`, `with_output_format`, `with_opchain`, `with_pre_ops`, `with_spatial(StreamSpatial)`, `with_post_ops`, `with_simd_enabled` / `set_simd_enabled` / `simd_enabled`
+- `StreamSpatial`: `Op(SpatialOp)` or `Unsharp { sigma, amount, threshold, border }`
+- Runners: `execute_reader`, `execute_seekable`, `execute_row_decoder`, `execute_to_format`, `execute_seekable_to_format` → `ImgResult<StreamReport>`
+- Sinks: `StreamEncoderSink` (`Png`, `Pnm`, `Qoi`), `NullStreamSink`, `SharedBuffer`, or custom `StreamSink`
+- Convenience functions: `execute_stream_pipeline`, `execute_stream_to_format`
+
+### Sparse Masks & Execution Backends
+
+- **`Mask` (`64×64` tiles, `MASK_TILE_EDGE = 64`):** 4 canonical states (`Empty`, `Full`, `PartialBinary`, `PartialAlpha`) with `AlphaPrecision::U8` or `U16`. Construct via `Mask::new_empty`, `Mask::new_full`, `Mask::from_parts`, `MaskBuilder`, or `libimg::ir::{from_rect, from_rects, from_bitmap, from_rle, from_predicate, from_predicate_fn}`.
+- **`SequentialExecutor`:** deterministic single-threaded default (native and `wasm32`).
+- **`RayonExecutor`** *(`feature = "parallel"`)*: `RayonExecutor::new(threads)` (`threads >= 1`) bounded thread pool.
+- **SIMD** *(`feature = "simd"`)*: runtime-detected via `CpuCapabilities::detect()` (`SimdLevel`); opt in via `ImgContext::with_simd_enabled(true)` or `CpuBackend::new_simd()`.
+- **`WgpuBackend`** *(`feature = "wgpu"`)*: `WgpuBackend::new()`, `WgpuConfig`, `GpuBackendSelection`, `probe_default_adapter()`, `GpuStage` (`OpChain`, `SeparableConvolve`, `MaskedLerp`), `PinnedStagingRing`, `lower_compiled_opchain`, `lower_opchain_unfused`.
+
+---
+
+## Layer 3 — Sub-Crate Seams & Companion Crates
+
+| Module | Crate | Role |
+|---|---|---|
+| `libimg::core` | `libimg-core` | `ImageSpec`, `PixelFormat` (`GRAY8`, `GRAY16`, `RGB8`, `RGBA8`, `RGBA16`, `RGBA_F16`, `RGBA_F32`), `ColorInfo`, `Cicp`, `Primaries`, `TransferFn`, `AlphaMode`, `ResourceBudget`, `BudgetTracker`, `ImgError`, `CodecRegistry`, `OpRegistry`, `DecodeCapabilities`, `SeekTier` |
+| `libimg::io` | `libimg-io` | `ByteSource`, `SliceSource`, `MemorySource`, `StreamSource`, `FileSource` *(non-`wasm32`)*, `MeteredSource`, `IoMeter`, `IoSnapshot`, `ByteRange`, `RangeCoalescer`, `CoalescedSpan`, `SafeCursor`, `CycleGuard` |
+| `libimg::codec` | `libimg-codec` | `CodecFormat`, `DecodedImage`, `B1–B10` preflight, per-format `decode_*`/`encode_*`, `decode_auto`, `encode_format`, `stream::{RowDecoder, StreamSink, StreamEncoderSink, ...}` |
+| `libimg::raw` | `libimg-raw` | `CameraProfile`, `CameraRegistry`, `DngImage`, `DngMetadata`, `decode_dng_roi_source`, `demosaic_bayer`, `develop_raw`, `DemosaicAlgorithm`, `DevelopParams`, packed Bayer unpack/pack |
+| `libimg::ops` | `libimg-ops` | `Op`, `OpKind`, `SpatialOp`, `BorderMode`, `Lut1D`, `PorterDuff` (`Over`, `In`, `Out`, `Screen`, `Multiply`), `gaussian_kernel_1d` |
+| `libimg::ir` | `libimg-ir` | `Mask`, `MaskBuilder`, mask algebra/morphology/topology (`union`, `intersect`, `dilate`, `erode`, `feather_gaussian`, `connected_components`, `signed_distance`, etc.), `OpChain`, `CompiledOpChain`, `DagGraph`, `CompiledDag`, `DagPlan`, `TileByteMap` |
+| `libimg::store` | `libimg-store` | 64-bit tile-epoch `ImageStore`, 4-tier LRU `StorePool`, `EvictionTier`, `RepKind`, `RepMask`, `TileCoord`, `TileData`, `TileSource`, `FnTileSource`, `IdleSyncPolicy`, `IdleStepReport`, `MipDamage`, `StoreTelemetry` |
+| `libimg::hal` | `libimg-hal` | `CpuBackend`, `CpuCapabilities`, `SimdLevel`, `TileKernelConfig`, `PartialBinaryDispatchMode`, `ExecutionStats`, `TileExecutor`, `SequentialExecutor`, `RayonExecutor` *(`parallel`)* |
+| `libimg::wgpu` | `libimg-wgpu` *(`wgpu`)* | Naga-validated WGSL compute shaders, `WgpuBackend`, `GpuStage`, `GpuTransferStats`, `GpuTimingBreakdown`, `GpuBenchmarkRequest`/`Report` |
+
+Companion workspace crates (not re-exported by `libimg`):
+- `libimg-simd` — isolated SIMD kernels consumed by `libimg-hal` under `feature = "simd"`.
+- `libimg-wasm` — `wasm-bindgen` bindings (`minimal`, `web_default`, `full_raw_hdr` profiles).
+- `libimg-agent` — `libimg` CLI (`probe`, `ops`, `plan`, `run`, `convert`, `preview`, `diff`, `mcp`) and Draft 2020-12 JSON schemas.
+- `libimg-bench` & `libimg-bench-schema` — declarative benchmark harness, SQLite telemetry, and static dashboard exporter.
+- `libimg-test` — shared workspace test helpers.
+
+## `wasm32` Portability
+
+- `open`, `open_with`, `save`, `save_as`, `ImgContext::{open, save, save_as}`, and `FileSource` are gated on `#[cfg(not(target_arch = "wasm32"))]`.
+- `CodecFormat::{from_extension, from_path}`, `probe`, `probe_source`, `decode_bytes`, `decode_source`, `encode_bytes`, `Pipeline`, `ImgContext`, and `StreamPipeline` compile on `wasm32-unknown-unknown` under both `--no-default-features` and `--all-features`.
+- `ResourceBudget::default()` clamps memory and read limits strictly below `4 GiB` on `wasm32` (`2 GiB` live, `3 GiB` total/read, `256 MiB` chunk).

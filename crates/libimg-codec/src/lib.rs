@@ -39,9 +39,11 @@ pub mod tiff_codec;
 #[cfg(feature = "webp")]
 pub mod webp_codec;
 
+use std::path::Path;
+
 use libimg_core::{
-    ChannelLayout, CodecRegistry, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
-    ResourceBudget, SampleType,
+    BitDepth, ChannelLayout, CodecRegistry, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
+    PixelFormat, ResourceBudget, SampleType,
 };
 #[cfg(any(
     feature = "png",
@@ -152,17 +154,33 @@ impl CodecFormat {
 
     /// Map a registry codec ID string to [`CodecFormat`].
     pub fn from_id(id: &str) -> Option<Self> {
-        match id.to_ascii_lowercase().as_str() {
-            "pnm" | "pam" | "pgm" | "ppm" => Some(Self::Pnm),
-            "qoi" => Some(Self::Qoi),
-            "png" | "apng" => Some(Self::Png),
-            "jpeg" | "jpg" => Some(Self::Jpeg),
+        if id.starts_with('.') {
+            return None;
+        }
+        Self::from_extension(id).or_else(|| match id.to_ascii_lowercase().as_str() {
             "raw" | "bayer" => Some(Self::Raw),
-            "dng" => Some(Self::Dng),
-            "tiff" | "tif" => Some(Self::Tiff),
+            "openexr" => Some(Self::Exr),
+            _ => None,
+        })
+    }
+
+    /// Map a filename extension (case-insensitive, with or without a single leading `.`)
+    /// to [`CodecFormat`].
+    ///
+    /// Headerless Bayer RAW (`.raw`) is intentionally excluded because it requires explicit
+    /// `RawUnpackParams` / `RawPackFormat`; use [`Self::from_id`] for registry IDs.
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        let ext = ext.strip_prefix('.').unwrap_or(ext);
+        match ext.to_ascii_lowercase().as_str() {
+            "png" | "apng" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
             "webp" => Some(Self::Webp),
-            "exr" | "openexr" => Some(Self::Exr),
             "gif" => Some(Self::Gif),
+            "qoi" => Some(Self::Qoi),
+            "pnm" | "pam" | "ppm" | "pgm" | "pbm" => Some(Self::Pnm),
+            "tiff" | "tif" => Some(Self::Tiff),
+            "exr" => Some(Self::Exr),
+            "dng" => Some(Self::Dng),
             "bmp" | "dib" => Some(Self::Bmp),
             "tga" | "targa" => Some(Self::Tga),
             "hdr" | "rgbe" | "pic" => Some(Self::Hdr),
@@ -170,6 +188,32 @@ impl CodecFormat {
             "avif" => Some(Self::Avif),
             _ => None,
         }
+    }
+
+    /// Infer [`CodecFormat`] from `path`'s file extension without touching the filesystem.
+    ///
+    /// Returns [`ImgError::UnsupportedFeature`] when `path` has no extension, a non-UTF-8
+    /// extension, or an unrecognized extension.
+    pub fn from_path(path: impl AsRef<Path>) -> ImgResult<Self> {
+        let path = path.as_ref();
+        let Some(ext_os) = path.extension() else {
+            return Err(ImgError::unsupported(
+                format!(
+                    "path `{}` has no file extension; specify a CodecFormat explicitly",
+                    path.display()
+                ),
+                None,
+            ));
+        };
+        let Some(ext) = ext_os.to_str() else {
+            return Err(ImgError::unsupported(
+                format!("path `{}` has a non-UTF-8 file extension", path.display()),
+                None,
+            ));
+        };
+        Self::from_extension(ext).ok_or_else(|| {
+            ImgError::unsupported(format!("unsupported image file extension `.{ext}`"), None)
+        })
     }
 }
 
@@ -202,6 +246,78 @@ impl DecodedImage {
             capabilities,
             data,
         })
+    }
+
+    /// Image width in pixels.
+    #[inline]
+    pub const fn width(&self) -> u32 {
+        self.spec.width
+    }
+
+    /// Image height in pixels.
+    #[inline]
+    pub const fn height(&self) -> u32 {
+        self.spec.height
+    }
+
+    /// Image `(width, height)` in pixels.
+    #[inline]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.spec.width, self.spec.height)
+    }
+
+    /// Full [`PixelFormat`] descriptor (layout, sample type, bit depth, planarity).
+    #[inline]
+    pub const fn pixel_format(&self) -> PixelFormat {
+        self.spec.format
+    }
+
+    /// Scalar [`SampleType`] stored per channel.
+    #[inline]
+    pub const fn sample_type(&self) -> SampleType {
+        self.spec.format.sample_type
+    }
+
+    /// Semantic [`ChannelLayout`] of each pixel.
+    #[inline]
+    pub const fn channel_layout(&self) -> ChannelLayout {
+        self.spec.format.layout
+    }
+
+    /// Validated per-sample [`BitDepth`].
+    #[inline]
+    pub const fn bit_depth(&self) -> BitDepth {
+        self.spec.format.bit_depth
+    }
+
+    /// Returns `true` when channels are stored in planar rather than interleaved order.
+    #[inline]
+    pub const fn is_planar(&self) -> bool {
+        self.spec.format.is_planar
+    }
+
+    /// Number of frames/pages recorded in [`ImageSpec::frame_count`].
+    #[inline]
+    pub const fn frame_count(&self) -> u32 {
+        self.spec.frame_count
+    }
+
+    /// Borrow the raw native-endian pixel buffer bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Borrow the validated [`ImageSpec`].
+    #[inline]
+    pub const fn spec(&self) -> &ImageSpec {
+        &self.spec
+    }
+
+    /// Borrow the [`DecodeCapabilities`] reported when this image was produced.
+    #[inline]
+    pub const fn capabilities(&self) -> &DecodeCapabilities {
+        &self.capabilities
     }
 
     /// Decode native-endian `u16` sample vector when `spec.format.sample_type == SampleType::U16`.

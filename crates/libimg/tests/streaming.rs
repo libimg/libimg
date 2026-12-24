@@ -1,3 +1,5 @@
+#![cfg(all(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff"))]
+
 use std::io::Cursor;
 
 use libimg::codec::stream::{SharedBuffer, rgba_f32_to_row_bytes, row_bytes_to_rgba_f32};

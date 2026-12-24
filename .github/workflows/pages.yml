@@ -1,4 +1,4 @@
-name: Deploy Benchmark Dashboard to GitHub Pages
+name: Deploy Docs and Benchmark Dashboard to GitHub Pages
 
 on:
   push:
@@ -30,24 +30,126 @@ jobs:
         run: |
           rm -rf _site
           cargo run --release --locked --no-default-features -p libimg-bench -- dashboard --db data/benchmarks.sqlite --out _site/bench
+
+      - name: Build Rustdoc API reference
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          doc_dir="${CARGO_TARGET_DIR:-target}/doc"
+          rm -rf "$doc_dir"
+          cargo doc --no-deps --locked -p libimg
+          mkdir -p _site/api
+          cp -r "$doc_dir/." _site/api/
+          cat <<'EOF' > _site/api/index.html
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <title>libimg API Reference</title>
+            <link rel="canonical" href="./libimg/" />
+            <meta http-equiv="refresh" content="0; url=./libimg/" />
+            <script>window.location.replace("./libimg/" + (window.location.hash || ""));</script>
+          </head>
+          <body>
+            <p>Redirecting to <a href="./libimg/">libimg Rustdoc</a>… (<a href="../bench/">Benchmark Dashboard</a>)</p>
+          </body>
+          </html>
+          EOF
+
+      - name: Write landing page and verify site bundle
+        run: |
           cat <<'EOF' > _site/index.html
           <!doctype html>
           <html lang="en">
           <head>
             <meta charset="utf-8" />
-            <title>libimg Benchmark Telemetry</title>
-            <link rel="canonical" href="./bench/" />
-            <meta http-equiv="refresh" content="0; url=./bench/" />
-            <script>window.location.replace("./bench/" + (window.location.hash || ""));</script>
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>libimg — API Docs &amp; Benchmark Telemetry</title>
+            <script>
+              if (window.location.hash && window.location.hash.startsWith("#/")) {
+                window.location.replace("./bench/" + window.location.hash);
+              }
+            </script>
+            <style>
+              :root {
+                color-scheme: light dark;
+                --bg: #f8fafc;
+                --card: #ffffff;
+                --fg: #0f172a;
+                --muted: #475569;
+                --bd: #e2e8f0;
+                --accent: #1d4ed8;
+              }
+              @media (prefers-color-scheme: dark) {
+                :root {
+                  --bg: #0b1120;
+                  --card: #111827;
+                  --fg: #f1f5f9;
+                  --muted: #94a3b8;
+                  --bd: #1e293b;
+                  --accent: #60a5fa;
+                }
+              }
+              * { box-sizing: border-box; }
+              body {
+                margin: 0;
+                min-height: 100vh;
+                display: grid;
+                place-items: center;
+                padding: 2rem 1.25rem;
+                background: var(--bg);
+                color: var(--fg);
+                font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+                line-height: 1.5;
+              }
+              main { width: 100%; max-width: 44rem; }
+              h1 { margin: 0 0 0.5rem; font-size: 2rem; letter-spacing: -0.02em; }
+              p.lead { margin: 0 0 1.75rem; color: var(--muted); }
+              .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1rem; }
+              a.card {
+                display: block;
+                padding: 1.25rem;
+                border: 1px solid var(--bd);
+                border-radius: 0.75rem;
+                background: var(--card);
+                color: inherit;
+                text-decoration: none;
+              }
+              a.card:hover, a.card:focus-visible { border-color: var(--accent); outline: none; }
+              a.card h2 { margin: 0 0 0.35rem; font-size: 1.125rem; color: var(--accent); }
+              a.card p { margin: 0; font-size: 0.95rem; color: var(--muted); }
+              footer { margin-top: 1.75rem; font-size: 0.875rem; color: var(--muted); }
+              footer a { color: var(--accent); }
+            </style>
           </head>
           <body>
-            <p>Redirecting to <a href="./bench/">./bench/</a>…</p>
+            <main>
+              <h1>libimg</h1>
+              <p class="lead">Safe, portable, budget-enforced Rust image read / write / manipulate library and declarative benchmark suite.</p>
+              <div class="grid">
+                <a class="card" href="./api/libimg/">
+                  <h2>API Reference (Rustdoc) &rarr;</h2>
+                  <p>Layer 1&ndash;3 public Rust API: <code>open</code>/<code>save</code>/<code>probe</code>, <code>DecodedImage</code>, <code>Pipeline</code>, <code>ImgContext</code>, and <code>StreamPipeline</code>.</p>
+                </a>
+                <a class="card" href="./bench/">
+                  <h2>Benchmark Telemetry &rarr;</h2>
+                  <p>Interactive throughput, memory, Pareto, and adversarial safety dashboard exported from SQLite.</p>
+                </a>
+              </div>
+              <footer>
+                <a href="https://github.com/libimg/libimg">GitHub</a> &middot;
+                <a href="https://github.com/libimg/libimg/blob/main/docs/api.md">API Guide</a> &middot;
+                MIT OR Apache-2.0
+              </footer>
+            </main>
           </body>
           </html>
           EOF
           touch _site/.nojekyll
           chmod -R a+rX _site
           test -s _site/index.html
+          test -s _site/api/index.html
+          test -s _site/api/libimg/index.html
           test -s _site/bench/index.html
           test -s _site/bench/styles.css
           test -s _site/bench/app.js
