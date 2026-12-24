@@ -1151,7 +1151,6 @@ fn evaluate_hypotheses(
                         r.transport.profile,
                         libimg_bench_schema::TransportProfile::TStream
                             | libimg_bench_schema::TransportProfile::TColdOoc
-                            | libimg_bench_schema::TransportProfile::TRangeHttp
                     )
             })
             .collect();

@@ -254,7 +254,7 @@ pub fn load_coalesced_range_preflight(
     let total_len = client.head_len()?;
     let open_ns = u64::try_from(t_open.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
-    let max_gap = spec.coalesce_max_gap_bytes.max(4096);
+    let max_gap = spec.coalesce_max_gap_bytes;
     let coalescer = libimg::RangeCoalescer {
         max_gap,
         max_span: 4 * 1024 * 1024,

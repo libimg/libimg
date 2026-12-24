@@ -219,7 +219,7 @@ pub fn execute_workload_once(req: WorkloadRequest<'_>) -> Result<WorkloadOutcome
     match adapter {
         AdapterKind::LibimgSafe | AdapterKind::DenseNoopTile => execute_libimg_safe(
             input_bytes,
-            asset,
+            input,
             test,
             &test.budget,
             threads,
@@ -958,10 +958,12 @@ fn execute_sparse_mask_workload(
             dn_samples.sort_unstable();
             let sp_tot = mask_build_ns.saturating_add(sp_samples[rounds / 2]);
             let dn_tot = mask_build_ns.saturating_add(dn_samples[rounds / 2]);
-            (
-                Some((dn_tot as f64) / (sp_tot as f64)),
-                Some((sp_tot as f64) / (dn_tot as f64)),
-            )
+            let ovh = if (mask_spec.alpha - 1.0).abs() < 1e-6 {
+                Some((sp_tot as f64) / (dn_tot as f64))
+            } else {
+                None
+            };
+            (Some((dn_tot as f64) / (sp_tot as f64)), ovh)
         } else {
             (None, None)
         };
@@ -1158,12 +1160,13 @@ fn execute_image_rs(
 
 fn execute_libimg_safe(
     input_bytes: &[u8],
-    asset: &AssetSpec,
+    input: &InputSpec,
     test: &TestSpec,
     budget: &ResourceBudget,
     threads: u32,
     produce_oracle_output: bool,
 ) -> Result<WorkloadOutcome> {
+    let asset = &input.assets[0];
     let lib_budget = to_libimg_budget(budget);
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
 
@@ -1174,7 +1177,7 @@ fn execute_libimg_safe(
         .any(|n| n.op == "range_coalesce")
     {
         let coalescer = libimg::RangeCoalescer {
-            max_gap: 4096,
+            max_gap: input.transport.coalesce_max_gap_bytes,
             max_span: 4 * 1024 * 1024,
             align: 1,
         };
@@ -1197,7 +1200,12 @@ fn execute_libimg_safe(
             if sp.len > 0 {
                 let mut buf = vec![0u8; usize::try_from(sp.len).unwrap_or(0)];
                 let n = libimg::ByteSource::read_at(&metered, sp.offset, &mut buf)?;
-                head.extend_from_slice(&buf[..n]);
+                let start = usize::try_from(sp.offset).unwrap_or(0);
+                let end = start.saturating_add(n);
+                if end > head.len() {
+                    head.resize(end, 0);
+                }
+                head[start..end].copy_from_slice(&buf[..n]);
             }
         }
         let report = libimg::check_container_prefix_preflight(&head, false, &lib_budget)?;
@@ -1229,13 +1237,7 @@ fn execute_libimg_safe(
     }
 
     if asset.format_family == "raw" {
-        return execute_raw_unpack(
-            input_bytes,
-            asset.width,
-            asset.height,
-            asset.channels,
-            produce_oracle_output,
-        );
+        return execute_raw_unpack_libimg(input_bytes, asset, &lib_budget, produce_oracle_output);
     }
 
     let ctx = libimg::ImgContext::new(lib_budget.clone())?;
@@ -1250,14 +1252,18 @@ fn execute_libimg_safe(
         let mask = libimg::Mask::new_full((w, h), libimg::AlphaPrecision::U8, &lib_budget)?;
         let backend = libimg::CpuBackend::new();
         let mut rgba = decoded.to_rgba_f32()?;
+        let rayon_exec = if threads > 1 {
+            Some(libimg::RayonExecutor::new(threads as usize)?)
+        } else {
+            None
+        };
+        let seq_exec = libimg::SequentialExecutor::new();
         {
             let mut view = libimg::ImageViewF32Mut::new(w, h, &mut rgba)?;
-            if threads > 1 {
-                let exec = libimg::RayonExecutor::new(threads as usize)?;
-                backend.execute_opchain_f32(&mut view, &mask, &compiled, &exec)?;
+            if let Some(ref exec) = rayon_exec {
+                backend.execute_opchain_f32(&mut view, &mask, &compiled, exec)?;
             } else {
-                let exec = libimg::SequentialExecutor::new();
-                backend.execute_opchain_f32(&mut view, &mask, &compiled, &exec)?;
+                backend.execute_opchain_f32(&mut view, &mask, &compiled, &seq_exec)?;
             }
         }
         let out_img =
@@ -1273,12 +1279,15 @@ fn execute_libimg_safe(
                 .cloned()
                 .map(|op| libimg::OpChain::from_ops(vec![op])?.compile_with_budget(&lib_budget))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let exec_seq = libimg::SequentialExecutor::new();
             for i in 0..3 {
                 let mut f_buf = base_rgba.clone();
                 let tf = Instant::now();
                 let mut view_f = libimg::ImageViewF32Mut::new(w, h, &mut f_buf)?;
-                backend.execute_opchain_f32(&mut view_f, &mask, &compiled, &exec_seq)?;
+                if let Some(ref exec) = rayon_exec {
+                    backend.execute_opchain_f32(&mut view_f, &mask, &compiled, exec)?;
+                } else {
+                    backend.execute_opchain_f32(&mut view_f, &mask, &compiled, &seq_exec)?;
+                }
                 black_box(view_f.pixels.len());
                 fused_ns[i] = u64::try_from(tf.elapsed().as_nanos()).unwrap_or(1).max(1);
 
@@ -1286,7 +1295,11 @@ fn execute_libimg_safe(
                 let tu = Instant::now();
                 let mut view_u = libimg::ImageViewF32Mut::new(w, h, &mut u_buf)?;
                 for sc in &stage_chains {
-                    backend.execute_opchain_f32(&mut view_u, &mask, sc, &exec_seq)?;
+                    if let Some(ref exec) = rayon_exec {
+                        backend.execute_opchain_f32(&mut view_u, &mask, sc, exec)?;
+                    } else {
+                        backend.execute_opchain_f32(&mut view_u, &mask, sc, &seq_exec)?;
+                    }
                 }
                 black_box(view_u.pixels.len());
                 unfused_ns[i] = u64::try_from(tu.elapsed().as_nanos()).unwrap_or(1).max(1);
@@ -1703,6 +1716,108 @@ fn execute_raw_unpack(
             channels.max(1),
             tracked.as_slice().to_vec(),
         )?)
+    } else {
+        None
+    };
+
+    Ok(WorkloadOutcome {
+        output_image,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        src_pixels: px,
+        dst_pixels: px,
+        src_bytes: u64::try_from(input_bytes.len()).unwrap_or(u64::MAX),
+        dst_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
+fn execute_raw_unpack_libimg(
+    input_bytes: &[u8],
+    asset: &AssetSpec,
+    budget: &libimg::ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let w = asset.width;
+    let h = asset.height;
+    let pattern = match asset.cfa_pattern.as_deref() {
+        Some("bggr") => libimg::CfaPattern::Bggr,
+        Some("gbrg") => libimg::CfaPattern::Gbrg,
+        Some("grbg") => libimg::CfaPattern::Grbg,
+        _ => libimg::CfaPattern::Rggb,
+    };
+
+    let variant_lc = asset.format_variant.to_ascii_lowercase();
+    let is_u8_fixture = input_bytes.len() == (w as usize).saturating_mul(h as usize);
+    let decoded = if is_u8_fixture {
+        let mut widened = Vec::with_capacity(input_bytes.len().saturating_mul(2));
+        for &b in input_bytes {
+            widened.push(b);
+            widened.push(0);
+        }
+        libimg::unpack_raw_bayer(
+            &widened,
+            libimg::RawUnpackParams {
+                width: w,
+                height: h,
+                pattern,
+                pack: libimg::RawPackFormat::Unpacked16Le { bit_depth: 8 },
+                row_stride_bytes: None,
+            },
+            budget,
+        )?
+    } else {
+        let pack = if variant_lc.contains("packed12_be") {
+            libimg::RawPackFormat::Packed12Be
+        } else if variant_lc.contains("packed12") {
+            libimg::RawPackFormat::Packed12Le
+        } else if variant_lc.contains("packed14_be") {
+            libimg::RawPackFormat::Packed14Be
+        } else if variant_lc.contains("packed14") {
+            libimg::RawPackFormat::Packed14Le
+        } else if variant_lc.contains("16_be") {
+            libimg::RawPackFormat::Unpacked16Be { bit_depth: 16 }
+        } else {
+            libimg::RawPackFormat::Unpacked16Le { bit_depth: 16 }
+        };
+        libimg::unpack_raw_bayer(
+            input_bytes,
+            libimg::RawUnpackParams {
+                width: w,
+                height: h,
+                pattern,
+                pack,
+                row_stride_bytes: None,
+            },
+            budget,
+        )?
+    };
+
+    let tracked = TrackedBuf::from_vec(decoded.data);
+    black_box(tracked.as_slice());
+
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+    let output_image = if produce_oracle_output {
+        if is_u8_fixture {
+            let low_bytes: Vec<u8> = tracked.as_slice().chunks_exact(2).map(|c| c[0]).collect();
+            Some(OracleImage::from_u8(w, h, 1, low_bytes)?)
+        } else {
+            let scale = 1.0f32
+                / f32::from(
+                    (1u32 << decoded.spec.format.bit_depth.bits()).saturating_sub(1) as u16,
+                );
+            let f32_samples: Vec<f32> = tracked
+                .as_slice()
+                .chunks_exact(2)
+                .map(|c| f32::from(u16::from_le_bytes([c[0], c[1]])) * scale)
+                .collect();
+            Some(OracleImage::from_f32(w, h, 1, &f32_samples)?)
+        }
     } else {
         None
     };
@@ -2473,21 +2588,39 @@ mod tests {
             .write_to(&mut Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
             .unwrap();
 
-        for (fmt, variant, ch, bytes) in [
-            ("png", "png", 4u32, png_bytes),
-            ("qoi", "qoi", 4u32, qoi_bytes),
-            ("pnm", "ppm_p6", 3u32, ppm_bytes),
-            ("jpeg", "jpeg", 3u32, jpg_bytes),
-            ("raw", "raw_bayer", 1u32, vec![77u8; 8 * 6]),
+        for (fmt, variant, sample_type, ch, bytes) in [
+            ("png", "png", "u8", 4u32, png_bytes),
+            ("qoi", "qoi", "u8", 4u32, qoi_bytes),
+            ("pnm", "ppm_p6", "u8", 3u32, ppm_bytes),
+            ("jpeg", "jpeg", "u8", 3u32, jpg_bytes),
+            ("raw", "raw_bayer", "u8", 1u32, vec![77u8; 8 * 6]),
+            ("raw", "packed12_le", "u16", 1u32, {
+                let cfa_fmt = libimg::PixelFormat::new(
+                    libimg::core::ChannelLayout::Cfa {
+                        pattern: libimg::CfaPattern::Rggb,
+                    },
+                    libimg::core::SampleType::U16,
+                    libimg::BitDepth::B12,
+                    false,
+                )
+                .unwrap();
+                let cfa_spec = libimg::ImageSpec::new(8, 6, cfa_fmt).unwrap();
+                let mut raw_u16 = Vec::with_capacity(8 * 6 * 2);
+                for i in 0..(8 * 6) {
+                    raw_u16.extend_from_slice(&(((i as u16) * 53) & 0x0FFF).to_le_bytes());
+                }
+                libimg::pack_raw_bayer(&cfa_spec, &raw_u16, libimg::RawPackFormat::Packed12Le)
+                    .unwrap()
+            }),
         ] {
             let inp = InputSpec {
                 schema_version: SCHEMA_VERSION_V1.to_string(),
-                input_id: format!("fixture_{fmt}"),
+                input_id: format!("fixture_{fmt}_{variant}"),
                 corpus_slice: CorpusSlice::CiFast,
                 bomb_class: None,
                 size_class: libimg_bench_schema::SizeClass::S0,
                 assets: vec![AssetSpec {
-                    asset_id: format!("fixture_{fmt}"),
+                    asset_id: format!("fixture_{fmt}_{variant}"),
                     sha256: "0".repeat(64),
                     byte_len: bytes.len() as u64,
                     format_family: fmt.to_string(),
@@ -2498,7 +2631,7 @@ mod tests {
                     height: 6,
                     frames: 1,
                     channels: ch,
-                    sample_type: "u8".to_string(),
+                    sample_type: sample_type.to_string(),
                     layout: "interleaved".to_string(),
                     alpha_mode: if ch == 4 { "straight" } else { "none" }.to_string(),
                     color: ColorMetadata {

@@ -507,6 +507,9 @@ fn validate_png_iccp_header(
                 Err(_) => break,
             }
         }
+        if read_len > 0 {
+            budget.check_metadata_bytes(read_len as u64)?;
+        }
         if read_len >= 128 {
             let declared_icc_bytes =
                 u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
