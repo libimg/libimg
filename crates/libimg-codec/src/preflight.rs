@@ -2655,6 +2655,7 @@ fn preflight_qoi(
             )
         })?;
     budget.check_alloc_bytes(live_bytes)?;
+    budget.check_metadata_bytes(14)?;
 
     if is_complete && (src.len() < 14 + 8 || src[src.len() - 8..] != [0, 0, 0, 0, 0, 0, 0, 1]) {
         return Err(ImgError::malformed(
@@ -4410,6 +4411,8 @@ fn preflight_hdr(
     budget: &ResourceBudget,
 ) -> ImgResult<PreflightReport> {
     let Some(hdr) = parse_hdr_header(src, is_complete, budget)? else {
+        let metadata_bytes = src.len() as u64;
+        budget.check_metadata_bytes(metadata_bytes)?;
         return Ok(PreflightReport {
             container: ContainerKind::Hdr,
             width: None,
@@ -4417,7 +4420,7 @@ fn preflight_hdr(
             estimated_live_bytes: 0,
             frames: 1,
             progressive_scans: 0,
-            metadata_bytes: src.len() as u64,
+            metadata_bytes,
             chunks_or_boxes_inspected: 0,
         });
     };

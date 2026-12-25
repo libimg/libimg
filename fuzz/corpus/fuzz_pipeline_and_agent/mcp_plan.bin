@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"plan","arguments":{"dag":{"version":"libimg.dag@v1","source":{"width":4,"height":4},"nodes":[{"id":"n0","op":"invert"}]}}}}

@@ -223,6 +223,32 @@ pub fn run_mcp_stdio(
             continue;
         }
 
+        // Validate via `serde_json::Value` first so unknown top-level fields
+        // obey the same numeric-range and recursion-depth limits as known
+        // fields (rather than being skipped by `IgnoredAny`), and enforce
+        // JSON-RPC 2.0 §4 so positional JSON arrays cannot deserialize into
+        // `JsonRpcRequest` via `visit_seq`.
+        let raw_val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let resp = jsonrpc_error(Value::Null, -32700, &format!("Parse error: {err}"), None);
+                write_line(&mut writer, &resp)?;
+                continue;
+            }
+        };
+        if !raw_val.is_object() {
+            let resp = jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: JSON-RPC request must be a JSON object",
+                None,
+            );
+            write_line(&mut writer, &resp)?;
+            continue;
+        }
+
+        // Re-parse `trimmed` (not `raw_val`) to preserve duplicate-key
+        // rejection on `JsonRpcRequest`'s top-level fields.
         let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(err) => {

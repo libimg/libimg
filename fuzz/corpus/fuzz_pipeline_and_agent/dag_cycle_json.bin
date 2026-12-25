@@ -1,0 +1,1 @@
+{"version":"libimg.dag@v1","nodes":[{"id":"a","inputs":["b"],"op":"invert"},{"id":"b","inputs":["a"],"op":"invert"}]}

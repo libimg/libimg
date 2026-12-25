@@ -1,0 +1,1 @@
+{"version":"libimg.dag@v1","source":{"width":4,"height":4,"format":"pnm"},"mask":{"kind":"rect","x":0,"y":0,"width":2,"height":2},"nodes":[{"id":"n0","inputs":["source"],"op":"exposure","params":{"ev":0.5}},{"id":"n1","inputs":["n0"],"op":"box_blur","params":{"radius":1}}]}

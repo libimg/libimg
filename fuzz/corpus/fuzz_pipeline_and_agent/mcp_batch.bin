@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops","arguments":{"kind":"point"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"probe","arguments":{"path":"sample.ppm"}}}

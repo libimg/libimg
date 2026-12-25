@@ -60,8 +60,9 @@ Each format family is isolated in its own feature-gated integration test binary:
   features)
 - `avif_isobmff.rs` — AVIF brand sniffing, 8/10-bit/alpha/mono round-trips,
   ISOBMFF grid/metadata/CICP, and `B7` bomb guards (`avif` feature)
-- `codec_tests.rs`, `streaming_codec.rs`, `adversarial_fuzz.rs` — cross-codec,
-  streaming, and adversarial preflight suites
+- `codec_tests.rs`, `streaming_codec.rs`, `adversarial_fuzz.rs`,
+  `fuzz_regressions.rs` — cross-codec, streaming, adversarial preflight, and
+  deterministic fuzz-seed/corpus replay suites
 
 ### `crates/libimg-bench/tests/`
 
@@ -79,13 +80,97 @@ Each format family is isolated in its own feature-gated integration test binary:
   `tests/common/` (not `tests/common.rs`) so Cargo does not compile them as
   standalone test binaries
 
+## Fuzzing & Regression Replay (`fuzz/`)
+
+`fuzz/` is a standalone Cargo workspace (`[workspace]` +
+`[package.metadata] cargo-fuzz = true` in `fuzz/Cargo.toml`, pinned by its own
+`fuzz/Cargo.lock`) so `libfuzzer-sys` and `arbitrary` stay isolated from the
+root workspace, `scripts/test-subset`, and `cargo test --workspace`. Every fuzz
+source file enforces `#![forbid(unsafe_code)]`, and `arbitrary::Arbitrary` is
+implemented manually (no `derive` feature required) so offline builds succeed
+without `derive_arbitrary`.
+
+### Targets
+
+All five targets run under strict `ResourceBudget` caps (`fuzz_budget`:
+`<= 2048x2048`, `<= 512*512` pixels, `<= 16 MiB` live, `<= 256 KiB` metadata;
+`tight_fuzz_budget`: `<= 256x256`, `<= 512 KiB` live, `<= 1024 B` metadata;
+`pipeline_fuzz_budget`: `<= 128x128`, `<= 8 MiB` live):
+
+| Target | Entrypoints & Invariants |
+|---|---|
+| `fuzz_probe` | `sniff_container`, `is_avif_brand`, `check_container_preflight`, `check_container_prefix_preflight`, `check_source_preflight`, `ImgContext::{probe,probe_source}`, and `libimg_agent::probe_bytes`; asserts slice/probe parity, budget bounds on every `Ok(PreflightReport)`, and `<= PREFLIGHT_HEADER_WINDOW` (64 KiB) bytes read. |
+| `fuzz_decode` | `decode_auto`, `ImgContext::{decode_bytes,decode_bytes_as}` across all 14 self-describing container formats, plus multi-frame/page/entry decoders (GIF, TIFF, WebP, ICO); asserts `decode_auto` vs `decode_bytes` parity and `spec`/`data`/budget consistency. |
+| `fuzz_decode_source` | Chunked/interrupted non-seekable `StreamSource` (unknown, exact, and forged lengths), chunked seekable `ByteSource`, `ImgContext::decode_source`, `open_stream_decoder`, and `open_seekable_stream_decoder` parity against slice decode. |
+| `fuzz_dng_parse` | `looks_like_dng`, `preflight_dng_source`, `decode_dng_source`, `decode_dng_roi_source`, `develop_raw` (metadata, neutral, and extreme/fuzzed `DevelopParams`), `libimg_codec::decode_dng`, `unpack_raw_bayer`, and `CameraProfile::from_toml_str`. |
+| `fuzz_pipeline_and_agent` | Structured `Arbitrary` `Pipeline` op chains (point, color, spatial, mask, compose), raw & structured `DagDocument` (JSON/TOML) validation/canonicalization/dry-run, and `libimg_agent::run_mcp_stdio` (with all file-path arguments for path-taking MCP tools rewritten into a per-call `tempfile::TempDir` sandbox so fuzzing never reads or writes arbitrary host paths). |
+
+### Running `fuzz/` Offline
+
+Check, lint, and format-check the standalone package:
+
+```bash
+cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+cargo check --offline --locked --manifest-path fuzz/Cargo.toml --all-targets
+cargo clippy --offline --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+```
+
+On Linux with a host C++ compiler (e.g. `g++`), you can compile and run
+coverage-guided `libFuzzer` sweeps directly on stable `rustc` using LLVM
+SanitizerCoverage (pass `--target` so build scripts and proc-macros are not
+instrumented, and pass a scratch output corpus directory *before*
+`fuzz/corpus/<target>` so committed seeds stay clean):
+
+```bash
+CARGO_TARGET_DIR=/tmp/libimg-fuzz-sancov \
+RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares -C debug-assertions -C overflow-checks" \
+cargo build --offline --locked --manifest-path fuzz/Cargo.toml \
+  --target x86_64-unknown-linux-gnu --all-targets
+
+mkdir -p /tmp/libimg-fuzz-out/probe /tmp/libimg-fuzz-out/artifacts
+/tmp/libimg-fuzz-sancov/x86_64-unknown-linux-gnu/debug/fuzz_probe \
+  -runs=5000 -rss_limit_mb=512 -timeout=10 \
+  -artifact_prefix=/tmp/libimg-fuzz-out/artifacts/ \
+  /tmp/libimg-fuzz-out/probe fuzz/corpus/fuzz_probe
+```
+
+With nightly `rustc` and `cargo-fuzz` installed, the same targets also run via
+`cargo +nightly fuzz run <target>`.
+
+### Deterministic Seed Corpus & Replay Suites
+
+Curated, 100% synthetic/clean-room seeds and minimized crash regressions
+(`reg_*`) live under `fuzz/corpus/<target>/` and are replayed deterministically
+(each suite `< 3s`) inside standard `cargo test --offline --locked --workspace`:
+
+- `crates/libimg-codec/tests/fuzz_regressions.rs` — `B1–B10` bombs, extreme
+  aspect/overflow/metadata bombs, truncated/inline DNG `OpcodeList1–3` (classic
+  TIFF & BigTIFF, LE & BE), all-14-format truncation & `mutate_bytes` sweeps,
+  HDR/PNM/PAM/QOI `max_metadata_bytes` boundary regressions, and replay of
+  `fuzz/corpus/{fuzz_probe,fuzz_decode,fuzz_dng_parse}`.
+- `crates/libimg/tests/fuzz_source_and_ops.rs` — chunked `probe_source` /
+  `decode_source` bomb rejection, all-14-format chunked stream parity (including
+  forged lengths and splits across the 64 KiB preflight window), structured
+  `Pipeline` boundary/fuzz seeds, and replay of
+  `fuzz/corpus/fuzz_decode_source`.
+- `crates/libimg-agent/tests/fuzz_mcp_regressions.rs` — pathological/mutated
+  JSON & TOML `DagDocument` seeds, sandboxed `run_mcp_stdio` fuzz seeds, and
+  replay of `fuzz/corpus/fuzz_pipeline_and_agent`.
+
+When a fuzz run finds a bug, minimize the input, commit it as
+`fuzz/corpus/<target>/reg_<short_name>.<ext>`, and add a targeted assertion to
+the matching replay suite before landing the fix.
+
 ## Full Local Verification Checks
 
 ```bash
 cargo fmt --all -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 cargo test --offline --locked --workspace
 cargo check --offline --locked -p libimg-wasm --target wasm32-unknown-unknown
+cargo check --offline --locked --manifest-path fuzz/Cargo.toml --all-targets
+cargo clippy --offline --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg
 ```
 

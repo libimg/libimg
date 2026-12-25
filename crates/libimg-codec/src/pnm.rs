@@ -36,7 +36,7 @@ pub(crate) fn parse_pnm_header(src: &[u8], budget: &ResourceBudget) -> ImgResult
     if src.len() < 3 {
         return Err(ImgError::malformed("truncated PNM/PAM header", Some(0)));
     }
-    if src.starts_with(b"P1") && src[2].is_ascii_whitespace() {
+    let info = if src.starts_with(b"P1") && src[2].is_ascii_whitespace() {
         parse_pnm_bitmap_header(src, PnmKind::P1BitmapAscii, budget)
     } else if src.starts_with(b"P2") && src[2].is_ascii_whitespace() {
         parse_pnm_plain_header(src, PnmKind::P2GrayAscii, 1, ChannelLayout::Gray, budget)
@@ -55,7 +55,11 @@ pub(crate) fn parse_pnm_header(src: &[u8], budget: &ResourceBudget) -> ImgResult
             "expected PNM/PAM magic (P1..=P7)",
             Some(0),
         ))
-    }
+    }?;
+    // Enforce the metadata cap on the final header offset, including the
+    // trailing numeric token and separator byte (or PAM `ENDHDR\n`).
+    budget.check_metadata_bytes(info.data_offset as u64)?;
+    Ok(info)
 }
 
 fn parse_pnm_bitmap_header(

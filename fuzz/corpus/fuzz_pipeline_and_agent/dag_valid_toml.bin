@@ -1,0 +1,4 @@
+version = "libimg.dag@v1"
+[[nodes]]
+id = "n0"
+op = "invert"

@@ -1,0 +1,77 @@
+[package]
+name = "libimg-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1.5", default-features = false }
+libfuzzer-sys = "0.4"
+libimg = { path = "../crates/libimg" }
+libimg-agent = { path = "../crates/libimg-agent" }
+libimg-codec = { path = "../crates/libimg-codec" }
+libimg-core = { path = "../crates/libimg-core" }
+libimg-io = { path = "../crates/libimg-io" }
+libimg-ir = { path = "../crates/libimg-ir" }
+libimg-ops = { path = "../crates/libimg-ops" }
+libimg-raw = { path = "../crates/libimg-raw" }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+tempfile = "3.27"
+
+[lib]
+name = "libimg_fuzz"
+path = "src/lib.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_probe"
+path = "fuzz_targets/fuzz_probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decode"
+path = "fuzz_targets/fuzz_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decode_source"
+path = "fuzz_targets/fuzz_decode_source.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dng_parse"
+path = "fuzz_targets/fuzz_dng_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pipeline_and_agent"
+path = "fuzz_targets/fuzz_pipeline_and_agent.rs"
+test = false
+doc = false
+bench = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev.package.fabric_av1]
+opt-level = 2
+
+[profile.dev.package.rav1e]
+opt-level = 2
