@@ -824,8 +824,13 @@ impl ImgContext {
     fn decode_with_plugin(&self, plugin: &dyn CodecPlugin, src: &[u8]) -> ImgResult<DecodedImage> {
         let image = plugin.decode(src, &self.budget)?;
         validate_plugin_image(&image, &self.budget)?;
+        let gain_map_bytes = image
+            .gain_map
+            .as_ref()
+            .map_or(0, |gm| gm.image_data.len() as u64);
+        let decompressed_bytes = (image.data.len() as u64).saturating_add(gain_map_bytes);
         self.budget
-            .check_decompressed_ratio(src.len() as u64, image.data.len() as u64)?;
+            .check_decompressed_ratio(src.len() as u64, decompressed_bytes)?;
         Ok(image)
     }
 

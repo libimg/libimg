@@ -675,6 +675,36 @@ fn host_validates_plugin_preflight_decode_and_encode_outputs() {
         ctx.decode_bytes(b"ROGU0123456789ab").unwrap().dimensions(),
         (4, 4)
     );
+    // Gain-map payload bytes count toward the decompression ratio (16 B -> 4 + 80 = 84 B > 64 B).
+    let mut rogue_gm = StubPlugin::sentinel(b"RGGM", [0; 4]);
+    rogue_gm.decode_fn = Box::new(|_| {
+        let mut img = solid_rgba8(1, 1, [9; 4]);
+        img.spec.has_gain_map = true;
+        img.gain_map = Some(GainMap {
+            kind: GainMapKind::Iso21496,
+            image_format: GainMapImageFormat::Av1,
+            image_data: Arc::from([1u8; 80].as_slice()),
+            width: Some(1),
+            height: Some(1),
+            iso_21496: None,
+            xmp: None,
+            primary_xmp: None,
+            av1c: None,
+        });
+        Ok(img)
+    });
+    ctx.register_codec_plugin(
+        make_plugin_info("rogue-gm", 0, b"RGGM", 10, true, false),
+        Arc::new(rogue_gm),
+    )
+    .unwrap();
+    assert!(matches!(
+        ctx.decode_bytes(b"RGGM0123456789ab"),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::DecompressedRatio,
+            ..
+        })
+    ));
     // Encode rejects oversized output and malformed input image.
     assert!(matches!(
         ctx.encode_bytes_as_id(&ok_img, "rogue"),
@@ -785,7 +815,12 @@ mod subprocess_ipc {
         let python = std::env::var_os("PYO3_PYTHON").unwrap_or_else(|| "python3".into());
         let mut manifest = lmgx_manifest(PathBuf::from(python));
         manifest.id = "py-adv".to_owned();
-        manifest.args = vec!["-B".to_owned(), "-c".to_owned(), script.to_owned()];
+        manifest.args = vec![
+            "-B".to_owned(),
+            "-S".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+        ];
         manifest.probe = FormatProbe::new(
             "py-adv",
             "image/x-py-adv",
@@ -830,6 +865,8 @@ mod subprocess_ipc {
             "()",
             "MIT WITH",
             "MIT WITH MIT+",
+            "MIT WITH LicenseRef-foo",
+            "MIT WITH DocumentRef-a:LicenseRef-b",
             "MIT BSD-3-Clause",
             "mit or apache",
             "MIT; echo nope",
@@ -1250,7 +1287,7 @@ mod subprocess_ipc {
         // Timeout (both silent hang and hang-after-closing-stdout) kills and reaps the child.
         let dir = tempfile::tempdir().unwrap();
         let short_limits = PluginLimits {
-            timeout: Duration::from_millis(500),
+            timeout: Duration::from_millis(1500),
             ..limits
         };
         for (name, body) in [

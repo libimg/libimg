@@ -39,9 +39,12 @@
     `min(max_live_bytes, max_total_bytes)`). Both cover the full `LIPC` v1 frame payload,
     including the fixed 52-byte budget envelope and 36-byte image header (or 44-byte preflight
     report).
-  - `max_metadata_bytes` (clamped to `min(budget.max_metadata_bytes, max_response_bytes)`).
-  - `max_stderr_bytes` (default `16 KiB`, hard cap `1 MiB`; excess `stderr` is drained and
-    discarded so noisy plugins cannot deadlock OS pipe buffers or exhaust host memory).
+  - `max_metadata_bytes` (clamped to
+    `min(budget.max_metadata_bytes, max_live_bytes, max_total_bytes, u32::MAX)`; frame caps
+    still bound actual decode/encode payloads).
+  - `max_stderr_bytes` (default `16 KiB`, hard cap `1 MiB`, preserved by `clamped_to_budget`;
+    excess `stderr` is drained and discarded so noisy plugins cannot deadlock OS pipe buffers
+    or exhaust host memory).
   - `timeout` (clamped to `budget.max_wall_ms`; strictly `> 0`).
 - **Incremental reads & kill-on-drop:** The host checks `payload_len` and (for `decode`)
   validates the 36-byte image header, `ImageSpec`, metadata total, live-byte total, and
@@ -56,7 +59,9 @@
   - `CodecPlugin::probe` on `SubprocessCodecPlugin` matches `PluginManifest::probe` in-process
     without spawning a subprocess; call `SubprocessCodecPlugin::probe_ipc` to invoke `OP_PROBE`
     over IPC explicitly.
-  - Never place secrets in `PluginManifest::args`.
+  - Never place secrets in `PluginManifest::args`. `SubprocessCodecPlugin` also inherits the
+    host process environment, so scrub sensitive environment variables in the caller or
+    sandbox wrapper (for example `env -i`).
   - Plugins must not leak inherited `stdin`/`stdout`/`stderr` file descriptors to background
     descendant processes; in production, wrap untrusted Tier-2 executables in an OS sandbox
     (for example `seccomp`, `bubblewrap`, or `rlimit`).

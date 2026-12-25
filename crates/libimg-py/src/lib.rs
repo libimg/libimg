@@ -554,7 +554,7 @@ impl PyImage {
         self.inner.frame_count()
     }
 
-    /// Embedded ICC profile bytes, or `None` if absent.
+    /// Embedded ICC profile bytes, or `None` if absent or empty.
     #[getter]
     fn icc_profile<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         self.inner
@@ -562,13 +562,17 @@ impl PyImage {
             .color
             .icc_profile
             .as_deref()
+            .filter(|b| !b.is_empty())
             .map(|b| PyBytes::new(py, b))
     }
 
-    /// Raw TIFF-headered EXIF metadata bytes, or `None` if absent.
+    /// Raw TIFF-headered EXIF metadata bytes, or `None` if absent or empty.
     #[getter]
     fn exif<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
-        self.inner.exif().map(|b| PyBytes::new(py, b))
+        self.inner
+            .exif()
+            .filter(|b| !b.is_empty())
+            .map(|b| PyBytes::new(py, b))
     }
 
     /// Parsed EXIF display orientation (`1..=8`), or `None` if absent.

@@ -263,9 +263,9 @@ pub fn validate_spdx_expression(expr: &str) -> ImgResult<()> {
     Ok(())
 }
 
-fn is_valid_spdx_id(tok: &str, allow_plus: bool) -> bool {
+fn is_valid_spdx_id(tok: &str, is_license: bool) -> bool {
     let (base, has_plus) = match tok.strip_suffix('+') {
-        Some(stripped) if allow_plus => (stripped, true),
+        Some(stripped) if is_license => (stripped, true),
         Some(_) => return false,
         None => (tok, false),
     };
@@ -285,10 +285,10 @@ fn is_valid_spdx_id(tok: &str, allow_plus: bool) -> bool {
         let Some(lic_id) = lic.strip_prefix("LicenseRef-") else {
             return false;
         };
-        return !has_plus && is_spdx_id_string(doc_id) && is_spdx_id_string(lic_id);
+        return is_license && !has_plus && is_spdx_id_string(doc_id) && is_spdx_id_string(lic_id);
     }
     if let Some(lic_id) = base.strip_prefix("LicenseRef-") {
-        return !has_plus && is_spdx_id_string(lic_id);
+        return is_license && !has_plus && is_spdx_id_string(lic_id);
     }
     if base.starts_with("DocumentRef-") {
         return false;
@@ -360,7 +360,8 @@ impl PluginLimits {
         Ok(limits)
     }
 
-    /// Return the element-wise minimum of `self` and the limits derived from `budget`.
+    /// Return the element-wise minimum of `self` and the limits derived from `budget`,
+    /// preserving `self.max_stderr_bytes`.
     pub fn clamped_to_budget(&self, budget: &ResourceBudget) -> ImgResult<Self> {
         self.validate()?;
         let from_budget = Self::from_budget(budget)?;
@@ -622,17 +623,32 @@ impl SubprocessCodecPlugin {
                     let stderr_text = stderr_handle
                         .join()
                         .unwrap_or_else(|_| String::from("<stderr reader panicked>"));
-                    if let Ok(Err(write_err)) = writer.join() {
-                        return Err(attach_stderr_if_io(
-                            ImgError::IoError {
-                                io_kind: IoErrorKind::from(write_err.kind()),
-                                message: format!(
-                                    "failed to write IPC request to plugin `{plugin_id}`: {write_err}"
-                                ),
-                                offset: None,
-                            },
-                            &stderr_text,
-                        ));
+                    match writer.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(write_err)) => {
+                            return Err(attach_stderr_if_io(
+                                ImgError::IoError {
+                                    io_kind: IoErrorKind::from(write_err.kind()),
+                                    message: format!(
+                                        "failed to write IPC request to plugin `{plugin_id}`: {write_err}"
+                                    ),
+                                    offset: None,
+                                },
+                                &stderr_text,
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(attach_stderr_if_io(
+                                ImgError::IoError {
+                                    io_kind: IoErrorKind::Other,
+                                    message: format!(
+                                        "IPC writer thread panicked for plugin `{plugin_id}`"
+                                    ),
+                                    offset: None,
+                                },
+                                &stderr_text,
+                            ));
+                        }
                     }
                     if !status.success() {
                         return Err(attach_stderr_if_io(
