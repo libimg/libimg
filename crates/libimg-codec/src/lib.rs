@@ -1,18 +1,22 @@
 #![forbid(unsafe_code)]
 
 //! Clean-room image decoders/encoders (`PNM`/`PAM`, `QOI`, `PNG`, `JPEG`, packed `RAW` Bayer,
-//! `DNG`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`) and `B1–B10`
-//! adversarial container preflight guards for `libimg`.
+//! `DNG`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`, `farbfeld`,
+//! `DDS`, `PSD`/`PSB`) and `B1–B10` adversarial container preflight guards for `libimg`.
 
 #[cfg(feature = "avif")]
 pub mod avif_codec;
 #[cfg(feature = "bmp")]
 pub mod bmp_codec;
+#[cfg(feature = "dds")]
+pub mod dds;
 #[cfg(feature = "dng")]
 pub mod dng_codec;
 pub mod exif;
 #[cfg(feature = "exr")]
 pub mod exr_codec;
+#[cfg(feature = "farbfeld")]
+pub mod farbfeld;
 pub mod gainmap;
 #[cfg(feature = "gif")]
 pub mod gif_codec;
@@ -29,6 +33,8 @@ pub mod pnm;
 #[cfg(not(feature = "pnm"))]
 mod pnm;
 pub mod preflight;
+#[cfg(feature = "psd")]
+pub mod psd;
 #[cfg(feature = "qoi")]
 pub mod qoi;
 #[cfg(feature = "raw")]
@@ -63,7 +69,10 @@ use libimg_core::{
     feature = "tga",
     feature = "hdr",
     feature = "ico",
-    feature = "avif"
+    feature = "avif",
+    feature = "farbfeld",
+    feature = "dds",
+    feature = "psd"
 ))]
 use libimg_core::{CodecInfo, CodecOrigin, FormatProbe, SeekTier};
 use serde::{Deserialize, Serialize};
@@ -75,6 +84,8 @@ pub use avif_codec::{
 };
 #[cfg(feature = "bmp")]
 pub use bmp_codec::{decode_bmp, encode_bmp};
+#[cfg(feature = "dds")]
+pub use dds::{decode_dds, encode_dds};
 #[cfg(feature = "dng")]
 pub use dng_codec::{decode_dng, develop_dng, encode_dng};
 pub use exif::{
@@ -84,6 +95,8 @@ pub use exif::{
 
 #[cfg(feature = "exr")]
 pub use exr_codec::{decode_exr, encode_exr};
+#[cfg(feature = "farbfeld")]
+pub use farbfeld::{decode_farbfeld, encode_farbfeld};
 pub use gainmap::{
     GainMap, GainMapImageFormat, GainMapKind, Iso21496Channel, Iso21496Metadata, parse_iso_21496_1,
 };
@@ -111,6 +124,8 @@ pub use preflight::{
     ContainerKind, PREFLIGHT_HEADER_WINDOW, PreflightReport, check_container_prefix_preflight,
     check_container_preflight, check_source_preflight, is_avif_brand, sniff_container,
 };
+#[cfg(feature = "psd")]
+pub use psd::decode_psd;
 #[cfg(feature = "qoi")]
 pub use qoi::{decode_qoi, encode_qoi};
 #[cfg(feature = "raw")]
@@ -145,6 +160,9 @@ pub enum CodecFormat {
     Hdr,
     Ico,
     Avif,
+    Farbfeld,
+    Dds,
+    Psd,
 }
 
 impl CodecFormat {
@@ -167,6 +185,9 @@ impl CodecFormat {
             Self::Hdr => "hdr",
             Self::Ico => "ico",
             Self::Avif => "avif",
+            Self::Farbfeld => "farbfeld",
+            Self::Dds => "dds",
+            Self::Psd => "psd",
         }
     }
 
@@ -178,6 +199,7 @@ impl CodecFormat {
         Self::from_extension(id).or_else(|| match id.to_ascii_lowercase().as_str() {
             "raw" | "bayer" => Some(Self::Raw),
             "openexr" => Some(Self::Exr),
+            "farbfeld" => Some(Self::Farbfeld),
             _ => None,
         })
     }
@@ -204,6 +226,9 @@ impl CodecFormat {
             "hdr" | "rgbe" | "pic" => Some(Self::Hdr),
             "ico" => Some(Self::Ico),
             "avif" => Some(Self::Avif),
+            "ff" => Some(Self::Farbfeld),
+            "dds" => Some(Self::Dds),
+            "psd" | "psb" => Some(Self::Psd),
             _ => None,
         }
     }
@@ -1000,6 +1025,78 @@ pub fn register_builtin_codecs(registry: &mut CodecRegistry) -> ImgResult<()> {
         priority: 95,
         origin: CodecOrigin::Builtin,
     })?;
+    #[cfg(feature = "farbfeld")]
+    registry.register_or_replace(CodecInfo {
+        id: "farbfeld".to_owned(),
+        display_name: "farbfeld".to_owned(),
+        probe: FormatProbe::new(
+            "farbfeld",
+            "image/x-farbfeld",
+            vec!["ff".to_owned()],
+            0,
+            b"farbfeld".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierBStrip1D,
+            supports_roi: false,
+            supports_streaming: true,
+            max_bit_depth: 16,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 85,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "dds")]
+    registry.register_or_replace(CodecInfo {
+        id: "dds".to_owned(),
+        display_name: "DirectDraw Surface (DDS)".to_owned(),
+        probe: FormatProbe::new(
+            "dds",
+            "image/vnd-ms.dds",
+            vec!["dds".to_owned()],
+            0,
+            b"DDS ".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierATile2D,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 32,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: true,
+        priority: 85,
+        origin: CodecOrigin::Builtin,
+    })?;
+    #[cfg(feature = "psd")]
+    registry.register_or_replace(CodecInfo {
+        id: "psd".to_owned(),
+        display_name: "Adobe Photoshop (PSD / PSB)".to_owned(),
+        probe: FormatProbe::new(
+            "psd",
+            "image/vnd.adobe.photoshop",
+            vec!["psd".to_owned(), "psb".to_owned()],
+            0,
+            b"8BPS".to_vec(),
+            None,
+        )?,
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierCMinusMultiPass,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 32,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: true,
+        can_encode: false,
+        priority: 85,
+        origin: CodecOrigin::Builtin,
+    })?;
 
     Ok(())
 }
@@ -1050,6 +1147,12 @@ pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecForma
         ContainerKind::Isobmff if is_avif_brand(src) => {
             Ok((CodecFormat::Avif, decode_avif(src, budget)?))
         }
+        #[cfg(feature = "farbfeld")]
+        ContainerKind::Farbfeld => Ok((CodecFormat::Farbfeld, decode_farbfeld(src, budget)?)),
+        #[cfg(feature = "dds")]
+        ContainerKind::Dds => Ok((CodecFormat::Dds, decode_dds(src, budget)?)),
+        #[cfg(feature = "psd")]
+        ContainerKind::Psd => Ok((CodecFormat::Psd, decode_psd(src, budget)?)),
         other => Err(ImgError::unsupported(
             format!("no built-in enabled decoder for detected container {other:?}"),
             Some(0),
@@ -1093,8 +1196,16 @@ pub fn encode_format(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec
             }
             encode_avif_with_gain_map(&image.spec, &image.data, opts, image.gain_map.as_ref())
         }
+        #[cfg(feature = "farbfeld")]
+        CodecFormat::Farbfeld => encode_farbfeld(&image.spec, &image.data),
+        #[cfg(feature = "dds")]
+        CodecFormat::Dds => encode_dds(&image.spec, &image.data),
         CodecFormat::Jpeg => Err(ImgError::unsupported(
             "JPEG encoding is not enabled in built-in clean-room codecs",
+            None,
+        )),
+        CodecFormat::Psd => Err(ImgError::unsupported(
+            "PSD/PSB encoding is not supported in built-in clean-room codecs",
             None,
         )),
         CodecFormat::Raw => Err(ImgError::unsupported(

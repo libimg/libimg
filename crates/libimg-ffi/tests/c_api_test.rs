@@ -278,6 +278,9 @@ fn expected_rust_layout() -> BTreeMap<String, usize> {
     rec_enum!("LIBIMG_CONTAINER_TGA", LibimgContainerKind::Tga);
     rec_enum!("LIBIMG_CONTAINER_HDR", LibimgContainerKind::Hdr);
     rec_enum!("LIBIMG_CONTAINER_ICO", LibimgContainerKind::Ico);
+    rec_enum!("LIBIMG_CONTAINER_FARBFELD", LibimgContainerKind::Farbfeld);
+    rec_enum!("LIBIMG_CONTAINER_DDS", LibimgContainerKind::Dds);
+    rec_enum!("LIBIMG_CONTAINER_PSD", LibimgContainerKind::Psd);
 
     rec_enum!("LIBIMG_BORDER_CLAMP", LibimgBorderMode::Clamp);
     rec_enum!("LIBIMG_BORDER_ZERO", LibimgBorderMode::Zero);

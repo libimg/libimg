@@ -1,5 +1,5 @@
 id = "psd"
-display_name = "Adobe Photoshop PSD / PSB (probe-only)"
+display_name = "Adobe Photoshop (PSD / PSB)"
 mime_type = "image/vnd.adobe.photoshop"
 extensions = ["psd", "psb"]
 magic_offset = 0
@@ -8,6 +8,6 @@ seek_tier = "tier_c_minus_multi_pass"
 supports_roi = false
 supports_streaming = false
 max_bit_depth = 32
-priority = 70
-can_decode = false
+priority = 85
+can_decode = true
 can_encode = false

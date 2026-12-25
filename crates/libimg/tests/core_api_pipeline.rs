@@ -236,6 +236,10 @@ fn codec_format_from_extension_from_path_and_from_id() {
         ("pic", CodecFormat::Hdr),
         ("ico", CodecFormat::Ico),
         ("avif", CodecFormat::Avif),
+        ("ff", CodecFormat::Farbfeld),
+        ("dds", CodecFormat::Dds),
+        ("psd", CodecFormat::Psd),
+        ("psb", CodecFormat::Psd),
     ];
 
     for (ext, expected) in cases {
@@ -468,6 +472,8 @@ fn open_save_error_paths_and_no_truncate_on_failure() {
     feature = "exr",
     feature = "hdr",
     feature = "dng",
+    feature = "farbfeld",
+    feature = "dds",
 ))]
 #[test]
 fn open_open_with_save_and_save_as_roundtrip_all_writable_formats() {
@@ -478,13 +484,35 @@ fn open_open_with_save_and_save_as_roundtrip_all_writable_formats() {
     let rgba = make_rgba8(16, 12);
 
     for ext in [
-        "png", "qoi", "pnm", "pam", "ppm", "pgm", "pbm", "tiff", "tif", "webp", "bmp", "tga", "ico",
+        "png", "qoi", "pnm", "pam", "ppm", "pgm", "pbm", "tiff", "tif", "webp", "bmp", "tga",
+        "ico", "dds",
     ] {
         let path = dir.path().join(format!("img.{ext}"));
         libimg::save(&rgba, &path).unwrap_or_else(|e| panic!("save {ext}: {e}"));
         let decoded = libimg::open(&path).unwrap_or_else(|e| panic!("open {ext}: {e}"));
         assert_eq!(decoded.dimensions(), (16, 12), "{ext}");
         assert_eq!(decoded.as_bytes(), rgba.as_bytes(), "{ext}");
+    }
+
+    // 16-bit lossless RGBA: farbfeld.
+    {
+        let rgba16_bytes: Vec<u8> = rgba
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &b)| ((u16::from(b) * 257) ^ (i as u16 & 0x00FF)).to_ne_bytes())
+            .collect();
+        let rgba16 = DecodedImage::new(
+            ImageSpec::new(16, 12, PixelFormat::RGBA16).unwrap(),
+            DecodeCapabilities::default(),
+            rgba16_bytes,
+        )
+        .unwrap();
+        let path = dir.path().join("img.ff");
+        libimg::save(&rgba16, &path).expect("save ff");
+        let decoded = libimg::open(&path).expect("open ff");
+        assert_eq!(decoded.dimensions(), (16, 12));
+        assert_eq!(decoded.as_bytes(), rgba16.as_bytes());
     }
 
     // Lossy / quantized formats: GIF & AVIF.

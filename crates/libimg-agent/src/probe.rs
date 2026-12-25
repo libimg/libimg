@@ -263,6 +263,9 @@ fn resolve_codec<'a>(
         ContainerKind::Tga => Some("tga"),
         ContainerKind::Hdr => Some("hdr"),
         ContainerKind::Ico => Some("ico"),
+        ContainerKind::Farbfeld => Some("farbfeld"),
+        ContainerKind::Dds => Some("dds"),
+        ContainerKind::Psd => Some("psd"),
         ContainerKind::Isobmff if is_avif_brand(head) => Some("avif"),
         ContainerKind::Jxl => Some("jxl"),
         ContainerKind::Isobmff | ContainerKind::Unknown => None,
@@ -414,6 +417,9 @@ const fn container_str(c: ContainerKind) -> &'static str {
         ContainerKind::Tga => "tga",
         ContainerKind::Hdr => "hdr",
         ContainerKind::Ico => "ico",
+        ContainerKind::Farbfeld => "farbfeld",
+        ContainerKind::Dds => "dds",
+        ContainerKind::Psd => "psd",
         ContainerKind::Unknown => "unknown",
     }
 }

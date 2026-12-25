@@ -53,7 +53,7 @@ test profiles:
 |---|---|---|
 | `core` | `libimg-core`, `libimg-io`, `libimg-store`, `libimg-ir`, `libimg-test`, `libimg` | Core types, budgets, I/O, store, IR, fixtures, and top-level facade (default features). |
 | `ops` | `libimg-ops`, `libimg-simd`, `libimg-hal` | Point/color/spatial/compose ops, isolated SIMD kernels, and CPU HAL. Pass `--features libimg-hal/parallel,libimg-hal/simd` for optional HAL features. |
-| `codecs` | `libimg-codec` | All 15 built-in codec features (16 integration test targets), streaming codecs, and `B1–B10` preflight guards. |
+| `codecs` | `libimg-codec` | All 18 built-in codec features (17 integration test targets), streaming codecs, and `B1–B10` preflight guards. |
 | `raw` | `libimg-raw` | Clean-room DNG decoding, demosaicing, and camera TOML profiles. (Packed RAW Bayer in `libimg-codec` lives in `scripts/test-subset codecs --test raw_bayer`.) |
 | `gpu` | `libimg-wgpu` | `naga` WGSL validation and `wgpu` compute/timing tests. Requires a Vulkan (e.g. Mesa Lavapipe), Metal, or DX12 adapter. |
 | `bindings` | `libimg-ffi`, `libimg-py`, `libimg-wasm`, `libimg-agent` | C99 ABI, PyO3/PEP 3118, host-side WASM API, and agent CLI/MCP tests. |
@@ -77,8 +77,11 @@ Each format family is isolated in its own feature-gated integration test binary:
   features)
 - `avif_isobmff.rs` — AVIF brand sniffing, 8/10-bit/alpha/mono round-trips,
   ISOBMFF grid/metadata/CICP, and `B7` bomb guards (`avif` feature)
+- `m6_formats.rs` — farbfeld, DDS (DX9/DX10, BC1–BC5, BC7 modes 0–7,
+  uncompressed encode), and PSD/PSB (Raw/PackBits/ZIP, ICC/EXIF) unit, edge,
+  and adversarial/budget tests (`farbfeld`, `dds`, `psd` features)
 - `diff_oracles.rs`, `format_edge_matrix.rs` (plus shared `common/mod.rs`) —
-  differential pixel oracles and 14-format edge-case matrix
+  differential pixel oracles and 17-container (18-codec) edge-case matrix
 - `codec_tests.rs`, `streaming_codec.rs`, `adversarial_fuzz.rs`,
   `fuzz_regressions.rs` — cross-codec, streaming, adversarial preflight, and
   deterministic fuzz-seed/corpus replay suites
@@ -119,7 +122,7 @@ All five targets run under strict `ResourceBudget` caps (`fuzz_budget`:
 | Target | Entrypoints & Invariants |
 |---|---|
 | `fuzz_probe` | `sniff_container`, `is_avif_brand`, `check_container_preflight`, `check_container_prefix_preflight`, `check_source_preflight`, `ImgContext::{probe,probe_source}`, and `libimg_agent::probe_bytes`; asserts slice/probe parity, budget bounds on every `Ok(PreflightReport)`, and `<= PREFLIGHT_HEADER_WINDOW` (64 KiB) bytes read. |
-| `fuzz_decode` | `decode_auto`, `ImgContext::{decode_bytes,decode_bytes_as}` across all 14 self-describing container formats, plus multi-frame/page/entry decoders (GIF, TIFF, WebP, ICO); asserts `decode_auto` vs `decode_bytes` parity and `spec`/`data`/budget consistency. |
+| `fuzz_decode` | `decode_auto`, `ImgContext::{decode_bytes,decode_bytes_as}` across all 17 self-describing container formats, plus multi-frame/page/entry decoders (GIF, TIFF, WebP, ICO); asserts `decode_auto` vs `decode_bytes` parity and `spec`/`data`/budget consistency. |
 | `fuzz_decode_source` | Chunked/interrupted non-seekable `StreamSource` (unknown, exact, and forged lengths), chunked seekable `ByteSource`, `ImgContext::decode_source`, `open_stream_decoder`, and `open_seekable_stream_decoder` parity against slice decode. |
 | `fuzz_dng_parse` | `looks_like_dng`, `preflight_dng_source`, `decode_dng_source`, `decode_dng_roi_source`, `develop_raw` (metadata, neutral, and extreme/fuzzed `DevelopParams`), `libimg_codec::decode_dng`, `unpack_raw_bayer`, and `CameraProfile::from_toml_str`. |
 | `fuzz_pipeline_and_agent` | Structured `Arbitrary` `Pipeline` op chains (point, color, spatial, mask, compose), raw & structured `DagDocument` (JSON/TOML) validation/canonicalization/dry-run, and `libimg_agent::run_mcp_stdio` (with all file-path arguments for path-taking MCP tools rewritten into a per-call `tempfile::TempDir` sandbox so fuzzing never reads or writes arbitrary host paths). |

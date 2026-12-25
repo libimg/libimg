@@ -788,15 +788,30 @@ fn adapt_for_encode(
                 )
                 || img.spec.format.is_planar
         }
-        CodecFormat::Dng | CodecFormat::Jpeg | CodecFormat::Raw => false,
+        CodecFormat::Farbfeld => {
+            img.spec.format.sample_type != SampleType::U16
+                || img.spec.format.layout != ChannelLayout::Rgba
+                || img.spec.format.is_planar
+        }
+        CodecFormat::Dds => {
+            img.spec.format.is_planar
+                || img.spec.format.layout != ChannelLayout::Rgba
+                || !matches!(
+                    (img.spec.format.sample_type, img.spec.format.bit_depth),
+                    (SampleType::U8, BitDepth::B8)
+                        | (SampleType::F16, BitDepth::B16)
+                        | (SampleType::F32, BitDepth::B32)
+                )
+        }
+        CodecFormat::Dng | CodecFormat::Jpeg | CodecFormat::Raw | CodecFormat::Psd => false,
     };
 
     if !needs_convert {
         // Sub-16-bit `U16` samples (e.g. 10-bit AVIF in `0..=1023`) must be scaled to
-        // full-range `BitDepth::B16` for PNG/PNM/TIFF encoders, which expect `0..=65535`.
+        // full-range `BitDepth::B16` for PNG/PNM/TIFF/farbfeld encoders, which expect `0..=65535`.
         if matches!(
             target,
-            CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Tiff
+            CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Tiff | CodecFormat::Farbfeld
         ) && img.spec.format.sample_type == SampleType::U16
             && img.spec.format.bit_depth != BitDepth::B16
         {
@@ -839,6 +854,8 @@ fn adapt_for_encode(
 
     let target_fmt = match target {
         CodecFormat::Exr | CodecFormat::Hdr => PixelFormat::RGBA_F32,
+        CodecFormat::Farbfeld => PixelFormat::RGBA16,
+        CodecFormat::Dds if img.spec.format.sample_type == SampleType::F32 => PixelFormat::RGBA_F32,
         _ => PixelFormat::RGBA8,
     };
     let mut target_spec =

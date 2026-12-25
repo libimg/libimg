@@ -110,11 +110,11 @@ fuzz_target!(|data: &[u8]| -> Corpus {
         (Err(_), Err(_)) => {}
     }
 
-    // 2. Selector-routed explicit decode across all 14 container formats (including headerless
-    //    TGA and explicit DNG/TIFF/AVIF/ICO/BMP/HDR/EXR/WebP/GIF/PNG/JPEG/PNM/QOI), plus
-    //    tight-budget mode controlled by bit 7.
+    // 2. Selector-routed explicit decode across all 17 container formats (including headerless
+    //    TGA and explicit DNG/TIFF/AVIF/ICO/BMP/HDR/EXR/WebP/GIF/PNG/JPEG/PNM/QOI/farbfeld/DDS/PSD),
+    //    plus tight-budget mode controlled by bit 7.
     if let Some((&selector, tail)) = data.split_first() {
-        let fmt = CONTAINER_FORMATS[(selector as usize & 0x0F) % CONTAINER_FORMATS.len()];
+        let fmt = CONTAINER_FORMATS[(selector as usize & 0x1F) % CONTAINER_FORMATS.len()];
         let (ctx, budget) = if selector & 0x80 != 0 {
             (&ctxs.img_tight, &ctxs.tight)
         } else {

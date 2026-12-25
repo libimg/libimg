@@ -13,7 +13,7 @@ Every workspace crate enforces `unsafe_code = "forbid"` (via `[workspace.lints.r
 
 ## 30-Second Quickstart
 
-Add `libimg` to your `Cargo.toml` (all 15 built-in codec features are enabled by default):
+Add `libimg` to your `Cargo.toml` (all 18 built-in codec features are enabled by default):
 
 ```toml
 [dependencies]
@@ -88,11 +88,14 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
 | Radiance HDR | `hdr` | `hdr`, `rgbe`, `pic` | Yes | Yes | Bounded buffer |
 | ICO | `ico` *(implies `bmp`, `png`)* | `ico` | Yes | Yes | Bounded buffer |
 | AVIF | `avif` | `avif` | Yes | Yes | Bounded buffer |
+| farbfeld | `farbfeld` | `ff` | Yes (RGBA16) | Yes (RGBA16) | Yes |
+| DDS | `dds` | `dds` | Yes (DX9/DX10, BC1–BC5, BC7) | Yes (RGBA8/16F/32F) | Bounded buffer |
+| PSD / PSB | `psd` | `psd`, `psb` | Yes (flattened composite) | No | Bounded buffer |
 | Packed RAW Bayer | `raw` | *(explicit API)* | `unpack_raw_bayer` | `pack_raw_bayer` | — |
 
 ### Cargo Features
 
-- `default`: all 15 codec features above.
+- `default`: all 18 codec features above.
 - `parallel`: bounded multi-threaded `RayonExecutor` (`libimg-hal/parallel`).
 - `simd`: compiles isolated `libimg-simd` kernels; opt in at runtime with `ImgContext::with_simd_enabled(true)` or `StreamPipeline::with_simd_enabled(true)`.
 - `wgpu`: portable WebGPU/Vulkan/Metal/DX12 compute backend (`libimg-wgpu`) and `Pipeline::wgpu`.

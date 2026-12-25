@@ -8,7 +8,7 @@ use libimg_agent::probe::probe_bytes;
 use libimg_agent::runner::convert_path;
 use libimg_codec::{
     AvifBitDepth, AvifEncodeOptions, ContainerKind, encode_avif_with_options, encode_bmp,
-    encode_hdr, encode_ico, encode_png, encode_tga, sniff_container,
+    encode_dds, encode_hdr, encode_ico, encode_png, encode_tga, sniff_container,
 };
 use libimg_core::{
     BitDepth, ChannelLayout, CodecOrigin, CodecRegistry, ImageSpec, PixelFormat, SampleType,
@@ -41,17 +41,17 @@ fn all_declarative_format_packs_validate_and_hot_load_without_collisions() {
     ]
     .into_iter()
     .collect();
-    let expected_magic: [(&str, u64, &[u8], bool); 10] = [
-        ("bmp", 0, b"BM", true),
-        ("tga", 0, b"TRUEVISION-XFILE.\0", true),
-        ("hdr", 0, b"#?RADIANCE", true),
-        ("ico", 0, &[0x00, 0x00, 0x01, 0x00], true),
-        ("avif", 4, b"ftypavif", true),
-        ("jxl", 0, &[0xFF, 0x0A], false),
-        ("heic", 4, b"ftypheic", false),
-        ("farbfeld", 0, b"farbfeld", false),
-        ("psd", 0, b"8BPS", false),
-        ("dds", 0, b"DDS ", false),
+    let expected_magic: [(&str, u64, &[u8], bool, bool); 10] = [
+        ("bmp", 0, b"BM", true, true),
+        ("tga", 0, b"TRUEVISION-XFILE.\0", true, true),
+        ("hdr", 0, b"#?RADIANCE", true, true),
+        ("ico", 0, &[0x00, 0x00, 0x01, 0x00], true, true),
+        ("avif", 4, b"ftypavif", true, true),
+        ("jxl", 0, &[0xFF, 0x0A], false, false),
+        ("heic", 4, b"ftypheic", false, false),
+        ("farbfeld", 0, b"farbfeld", true, true),
+        ("psd", 0, b"8BPS", true, false),
+        ("dds", 0, b"DDS ", true, true),
     ];
 
     let mut seen = BTreeSet::new();
@@ -89,7 +89,7 @@ fn all_declarative_format_packs_validate_and_hot_load_without_collisions() {
         .expect("load configs/formats");
     assert_eq!(summary.formats_loaded, 10);
 
-    for (id, offset, magic, codec_enabled) in expected_magic {
+    for (id, offset, magic, can_decode, can_encode) in expected_magic {
         let info = ctx
             .codecs()
             .get(id)
@@ -97,8 +97,8 @@ fn all_declarative_format_packs_validate_and_hot_load_without_collisions() {
         assert_eq!(info.origin, CodecOrigin::DataConfig, "origin for {id}");
         assert_eq!(info.probe.magic_offset, offset, "offset for {id}");
         assert_eq!(info.probe.magic_bytes.as_slice(), magic, "magic for {id}");
-        assert_eq!(info.can_decode, codec_enabled, "can_decode for {id}");
-        assert_eq!(info.can_encode, codec_enabled, "can_encode for {id}");
+        assert_eq!(info.can_decode, can_decode, "can_decode for {id}");
+        assert_eq!(info.can_encode, can_encode, "can_encode for {id}");
     }
 
     // Also confirm loading the parent `configs/` directory works cleanly.
@@ -136,8 +136,10 @@ fn all_declarative_format_packs_validate_and_hot_load_without_collisions() {
     // Minimal JXL bare codestream header (0xFF 0x0A + small=1, ysize_div8_minus1=0, ratio=1 -> 8x8)
     let jxl = [0xFFu8, 0x0A, 0b0100_0001, 0x00, 0x00, 0x00];
     let farbfeld = b"farbfeld\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\xff\xff";
-    let psd = b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x01\x00\x08\x00\x03";
-    let dds = b"DDS \x7c\x00\x00\x00\x00\x00\x00\x00";
+    // Minimal complete 1x1 8-bit RGB Raw PSD (26B header + 3 empty section lengths + comp=0 + RGB).
+    let psd = b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x01\x00\x08\x00\x03\
+                \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x20\x30";
+    let dds = encode_dds(&s4_rgba, &[42u8; 64]).unwrap();
 
     let probes: [(&str, &[u8]); 12] = [
         ("bmp", &bmp),
@@ -151,7 +153,7 @@ fn all_declarative_format_packs_validate_and_hot_load_without_collisions() {
         ("jxl", &jxl),
         ("farbfeld", farbfeld),
         ("psd", psd),
-        ("dds", dds),
+        ("dds", &dds),
     ];
     for (expected_id, bytes) in probes {
         let rep = probe_bytes(bytes, &ctx)

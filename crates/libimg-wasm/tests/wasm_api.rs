@@ -53,7 +53,10 @@ fn profile_metadata_matches_enabled_features() {
         feature = "tga",
         feature = "hdr",
         feature = "ico",
-        feature = "avif"
+        feature = "avif",
+        feature = "farbfeld",
+        feature = "dds",
+        feature = "psd"
     )) {
         assert_eq!(profile, "full_raw_hdr");
         assert!(codecs.contains(&"exr"));
@@ -61,7 +64,7 @@ fn profile_metadata_matches_enabled_features() {
         assert!(codecs.contains(&"dng"));
         assert!(codecs.contains(&"raw"));
         assert!(codecs.contains(&"webp"));
-        for id in ["bmp", "tga", "hdr", "ico", "avif"] {
+        for id in ["bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"] {
             assert!(codecs.contains(&id), "missing {id} in full_raw_hdr");
         }
     } else if cfg!(all(
@@ -80,7 +83,7 @@ fn profile_metadata_matches_enabled_features() {
         assert!(!codecs.contains(&"exr"));
         assert!(!codecs.contains(&"tiff"));
         assert!(!codecs.contains(&"dng"));
-        for id in ["bmp", "tga", "hdr", "ico", "avif"] {
+        for id in ["bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"] {
             assert!(!codecs.contains(&id), "{id} must stay out of web_default");
         }
     } else {
@@ -398,6 +401,46 @@ fn web_default_and_full_raw_hdr_codec_roundtrips_and_feature_gates() {
     #[cfg(not(feature = "avif"))]
     assert_eq!(
         encode_from_rgba8_raw(8, 8, &rgba, "avif").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+
+    #[cfg(feature = "farbfeld")]
+    {
+        let bytes = encode_from_rgba8_raw(8, 8, &rgba, "farbfeld").unwrap();
+        assert_eq!(
+            probe_bytes_raw(&bytes, None).unwrap().container(),
+            "farbfeld"
+        );
+        let dec = decode_to_rgba8_raw(&bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "farbfeld");
+        assert_eq!((dec.width(), dec.height()), (8, 8));
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "farbfeld"))]
+    assert_eq!(
+        encode_from_rgba8_raw(8, 8, &rgba, "farbfeld")
+            .unwrap_err()
+            .code,
+        "UNSUPPORTED_FEATURE"
+    );
+
+    #[cfg(feature = "dds")]
+    {
+        let bytes = encode_from_rgba8_raw(8, 8, &rgba, "dds").unwrap();
+        assert_eq!(probe_bytes_raw(&bytes, None).unwrap().container(), "dds");
+        let dec = decode_to_rgba8_raw(&bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "dds");
+        assert_eq!((dec.width(), dec.height()), (8, 8));
+        assert_eq!(dec.rgba_slice(), rgba.as_slice());
+    }
+    #[cfg(not(feature = "dds"))]
+    assert_eq!(
+        encode_from_rgba8_raw(8, 8, &rgba, "dds").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+
+    assert_eq!(
+        encode_from_rgba8_raw(8, 8, &rgba, "psd").unwrap_err().code,
         "UNSUPPORTED_FEATURE"
     );
 }

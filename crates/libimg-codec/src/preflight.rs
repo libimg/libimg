@@ -23,6 +23,9 @@ pub enum ContainerKind {
     Tga,
     Hdr,
     Ico,
+    Farbfeld,
+    Dds,
+    Psd,
     Unknown,
 }
 
@@ -96,6 +99,9 @@ pub fn check_container_prefix_preflight(
         ContainerKind::Tga => preflight_tga(src, is_complete, budget),
         ContainerKind::Hdr => preflight_hdr(src, is_complete, budget),
         ContainerKind::Ico => preflight_ico(src, is_complete, budget),
+        ContainerKind::Farbfeld => preflight_farbfeld(src, is_complete, budget),
+        ContainerKind::Dds => preflight_dds(src, is_complete, budget),
+        ContainerKind::Psd => preflight_psd(src, is_complete, budget),
         ContainerKind::Unknown => Ok(PreflightReport {
             container: ContainerKind::Unknown,
             width: None,
@@ -187,6 +193,12 @@ pub fn sniff_container(head: &[u8]) -> ContainerKind {
         ContainerKind::Hdr
     } else if head.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         ContainerKind::Ico
+    } else if head.starts_with(b"farbfeld") {
+        ContainerKind::Farbfeld
+    } else if head.starts_with(b"DDS ") {
+        ContainerKind::Dds
+    } else if head.starts_with(b"8BPS") {
+        ContainerKind::Psd
     } else if head.len() >= 44 && head.ends_with(b"TRUEVISION-XFILE.\0") {
         ContainerKind::Tga
     } else {
@@ -5051,6 +5063,1347 @@ fn preflight_ico(
         metadata_bytes,
         chunks_or_boxes_inspected: guard.steps().saturating_add(nested_chunks),
         orientation: None,
+        has_gain_map: false,
+    })
+}
+
+#[inline(never)]
+fn incomplete_header_report(
+    container: ContainerKind,
+    len: usize,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    let metadata_bytes = len as u64;
+    budget.check_metadata_bytes(metadata_bytes)?;
+    Ok(PreflightReport {
+        container,
+        width: None,
+        height: None,
+        estimated_live_bytes: 0,
+        frames: 1,
+        progressive_scans: 0,
+        metadata_bytes,
+        chunks_or_boxes_inspected: 0,
+        orientation: None,
+        has_gain_map: false,
+    })
+}
+
+pub(crate) const FARBFELD_HEADER_BYTES: usize = 16;
+
+#[inline(never)]
+fn preflight_farbfeld(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    if src.len() < FARBFELD_HEADER_BYTES {
+        if !is_complete {
+            return incomplete_header_report(ContainerKind::Farbfeld, src.len(), budget);
+        }
+        return Err(ImgError::malformed_bounds(
+            "truncated farbfeld header",
+            Some(src.len() as u64),
+            FARBFELD_HEADER_BYTES as u64,
+            src.len() as u64,
+        ));
+    }
+    let mut cur = SafeCursor::new(src);
+    if &cur.read_array::<8>()? != b"farbfeld" {
+        return Err(ImgError::malformed("invalid farbfeld magic", Some(0)));
+    }
+    let header_bytes = FARBFELD_HEADER_BYTES as u64;
+    budget.check_metadata_bytes(header_bytes)?;
+    let width = cur.read_u32_be()?;
+    let height = cur.read_u32_be()?;
+    let pixels = budget.check_dimensions(width, height)?;
+    let live_bytes = pixels
+        .checked_mul(8)
+        .ok_or_else(|| ImgError::overflow("farbfeld_live_bytes", Some(pixels), Some(8)))?;
+    budget.check_alloc_bytes(live_bytes)?;
+    let expected_total = live_bytes
+        .checked_add(header_bytes)
+        .ok_or_else(|| ImgError::overflow("farbfeld_total_bytes", Some(live_bytes), Some(16)))?;
+
+    if is_complete {
+        let avail = (src.len() - FARBFELD_HEADER_BYTES) as u64;
+        if avail < live_bytes {
+            return Err(ImgError::malformed_bounds(
+                "truncated farbfeld pixel payload",
+                Some(header_bytes),
+                live_bytes,
+                avail,
+            ));
+        }
+        if avail > live_bytes {
+            return Err(ImgError::malformed_bounds(
+                "trailing bytes after farbfeld pixel payload",
+                Some(expected_total),
+                live_bytes,
+                avail,
+            ));
+        }
+    }
+
+    Ok(PreflightReport {
+        container: ContainerKind::Farbfeld,
+        width: Some(width),
+        height: Some(height),
+        estimated_live_bytes: live_bytes,
+        frames: 1,
+        progressive_scans: 0,
+        metadata_bytes: header_bytes,
+        chunks_or_boxes_inspected: 1,
+        orientation: None,
+        has_gain_map: false,
+    })
+}
+
+const DDS_HEADER_BYTES: usize = 128;
+const DDS_DX10_HEADER_BYTES: usize = 20;
+const DDSD_PITCH: u32 = 0x8;
+const DDSD_MIPMAPCOUNT: u32 = 0x2_0000;
+const DDSD_LINEARSIZE: u32 = 0x8_0000;
+const DDSD_DEPTH: u32 = 0x80_0000;
+const DDPF_ALPHAPIXELS: u32 = 0x1;
+const DDPF_ALPHA: u32 = 0x2;
+const DDPF_FOURCC: u32 = 0x4;
+const DDPF_RGB: u32 = 0x40;
+const DDPF_LUMINANCE: u32 = 0x2_0000;
+const DDSCAPS2_CUBEMAP: u32 = 0x200;
+const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0xFC00;
+const DDSCAPS2_VOLUME: u32 = 0x20_0000;
+const DDS_RESOURCE_MISC_TEXTURECUBE: u32 = 0x4;
+
+/// Validated DDS wire pixel encoding shared between [`preflight_dds`] and `dds`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DdsFormat {
+    Rgb8,
+    Bgr8,
+    Rgba8,
+    Rgbx8,
+    Bgra8,
+    Bgrx8,
+    L8,
+    A8,
+    R16F,
+    Rgba16F,
+    R32F,
+    Rgba32F,
+    Bc1,
+    Bc2,
+    Bc3,
+    Bc4Unorm,
+    Bc4Snorm,
+    Bc5Unorm,
+    Bc5Snorm,
+    Bc7,
+}
+
+impl DdsFormat {
+    /// Return `(is_block_compressed, wire_bytes_per_pixel_or_4x4_block, decoded_bytes_per_pixel)`.
+    const fn layout_bytes(self) -> (bool, u64, u64) {
+        match self {
+            Self::Rgb8 | Self::Bgr8 => (false, 3, 3),
+            Self::Rgba8 | Self::Bgra8 => (false, 4, 4),
+            Self::Rgbx8 | Self::Bgrx8 => (false, 4, 3),
+            Self::L8 => (false, 1, 1),
+            Self::A8 => (false, 1, 4),
+            Self::R16F => (false, 2, 2),
+            Self::Rgba16F => (false, 8, 8),
+            Self::R32F => (false, 4, 4),
+            Self::Rgba32F => (false, 16, 16),
+            Self::Bc1 => (true, 8, 4),
+            Self::Bc2 | Self::Bc3 | Self::Bc7 => (true, 16, 4),
+            Self::Bc4Unorm => (true, 8, 1),
+            Self::Bc4Snorm => (true, 8, 4),
+            Self::Bc5Unorm => (true, 16, 3),
+            Self::Bc5Snorm => (true, 16, 12),
+        }
+    }
+}
+
+/// Validated DDS header metadata shared between [`preflight_dds`] and `dds`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DdsHeader {
+    pub width: u32,
+    pub height: u32,
+    pub data_offset: usize,
+    pub frames: u32,
+    pub subresources: u64,
+    pub base_decoded_bytes: u64,
+    #[cfg(feature = "dds")]
+    pub format: DdsFormat,
+    #[cfg(feature = "dds")]
+    pub srgb: bool,
+    #[cfg(feature = "dds")]
+    pub alpha_mode: u8,
+    #[cfg(feature = "dds")]
+    pub base_row_stride: usize,
+    #[cfg(feature = "dds")]
+    pub base_slice_bytes: usize,
+}
+
+#[inline(never)]
+fn parse_dds_dxgi_format(dxgi: u32) -> ImgResult<(DdsFormat, bool)> {
+    let pair = match dxgi {
+        2 => (DdsFormat::Rgba32F, false),
+        10 => (DdsFormat::Rgba16F, false),
+        28 => (DdsFormat::Rgba8, false),
+        29 => (DdsFormat::Rgba8, true),
+        41 => (DdsFormat::R32F, false),
+        54 => (DdsFormat::R16F, false),
+        61 => (DdsFormat::L8, false),
+        65 => (DdsFormat::A8, false),
+        71 => (DdsFormat::Bc1, false),
+        72 => (DdsFormat::Bc1, true),
+        74 => (DdsFormat::Bc2, false),
+        75 => (DdsFormat::Bc2, true),
+        77 => (DdsFormat::Bc3, false),
+        78 => (DdsFormat::Bc3, true),
+        80 => (DdsFormat::Bc4Unorm, false),
+        81 => (DdsFormat::Bc4Snorm, false),
+        83 => (DdsFormat::Bc5Unorm, false),
+        84 => (DdsFormat::Bc5Snorm, false),
+        87 => (DdsFormat::Bgra8, false),
+        88 => (DdsFormat::Bgrx8, false),
+        91 => (DdsFormat::Bgra8, true),
+        93 => (DdsFormat::Bgrx8, true),
+        98 => (DdsFormat::Bc7, false),
+        99 => (DdsFormat::Bc7, true),
+        _ => {
+            return Err(ImgError::unsupported(
+                "unsupported DDS DXGI format",
+                Some(128),
+            ));
+        }
+    };
+    Ok(pair)
+}
+
+#[inline(never)]
+fn parse_dds_dx9_format(
+    pf_flags: u32,
+    fourcc: [u8; 4],
+    bit_count: u32,
+    masks: [u32; 4],
+) -> ImgResult<(DdsFormat, bool, u8)> {
+    if pf_flags & DDPF_FOURCC != 0 {
+        let out = match &fourcc {
+            b"DXT1" => (DdsFormat::Bc1, true, 0),
+            b"DXT2" => (DdsFormat::Bc2, true, 2),
+            b"DXT3" => (DdsFormat::Bc2, true, 1),
+            b"DXT4" => (DdsFormat::Bc3, true, 2),
+            b"DXT5" => (DdsFormat::Bc3, true, 1),
+            b"ATI1" | b"BC4U" => (DdsFormat::Bc4Unorm, false, 3),
+            b"BC4S" => (DdsFormat::Bc4Snorm, false, 3),
+            b"ATI2" | b"BC5U" => (DdsFormat::Bc5Unorm, false, 3),
+            b"BC5S" => (DdsFormat::Bc5Snorm, false, 3),
+            _ => match u32::from_le_bytes(fourcc) {
+                111 => (DdsFormat::R16F, false, 3),
+                113 => (DdsFormat::Rgba16F, false, 1),
+                114 => (DdsFormat::R32F, false, 3),
+                116 => (DdsFormat::Rgba32F, false, 1),
+                _ => {
+                    return Err(ImgError::unsupported(
+                        "unsupported DDS FourCC format",
+                        Some(84),
+                    ));
+                }
+            },
+        };
+        return Ok(out);
+    }
+
+    let [rm, gm, bm, am] = masks;
+    let has_alpha = pf_flags & DDPF_ALPHAPIXELS != 0;
+    if pf_flags & DDPF_RGB != 0 {
+        let fmt = match (bit_count, rm, gm, bm) {
+            (32, 0x0000_00FF, 0x0000_FF00, 0x00FF_0000) => {
+                if has_alpha && am == 0xFF00_0000 {
+                    Some((DdsFormat::Rgba8, 1))
+                } else if !has_alpha || am == 0 {
+                    Some((DdsFormat::Rgbx8, 3))
+                } else {
+                    None
+                }
+            }
+            (32, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) => {
+                if has_alpha && am == 0xFF00_0000 {
+                    Some((DdsFormat::Bgra8, 1))
+                } else if !has_alpha || am == 0 {
+                    Some((DdsFormat::Bgrx8, 3))
+                } else {
+                    None
+                }
+            }
+            (24, 0x0000_00FF, 0x0000_FF00, 0x00FF_0000) if !has_alpha => Some((DdsFormat::Rgb8, 3)),
+            (24, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) if !has_alpha => Some((DdsFormat::Bgr8, 3)),
+            _ => None,
+        };
+        if let Some((f, a)) = fmt {
+            return Ok((f, true, a));
+        }
+    } else if pf_flags & DDPF_LUMINANCE != 0 && !has_alpha && bit_count == 8 && rm == 0xFF {
+        return Ok((DdsFormat::L8, true, 3));
+    } else if pf_flags & DDPF_ALPHA != 0 && bit_count == 8 && am == 0xFF {
+        return Ok((DdsFormat::A8, true, 1));
+    }
+
+    Err(ImgError::unsupported(
+        "unsupported DDS pixel format",
+        Some(80),
+    ))
+}
+
+#[inline(never)]
+fn check_frames_u64(budget: &ResourceBudget, count: u64) -> ImgResult<u32> {
+    if count == 0 {
+        return Err(ImgError::malformed(
+            "frame count must be strictly positive",
+            None,
+        ));
+    }
+    if count > u64::from(budget.max_frames) {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::Frames,
+            u64::from(budget.max_frames),
+            count,
+        ));
+    }
+    Ok(count as u32)
+}
+
+#[inline(never)]
+pub(crate) fn parse_dds_header(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<DdsHeader>> {
+    if src.len() < DDS_HEADER_BYTES {
+        if !is_complete {
+            return Ok(None);
+        }
+        return Err(ImgError::malformed_bounds(
+            "truncated DDS header",
+            Some(src.len() as u64),
+            DDS_HEADER_BYTES as u64,
+            src.len() as u64,
+        ));
+    }
+    let mut cur = SafeCursor::new(src);
+    if &cur.read_array::<4>()? != b"DDS " {
+        return Err(ImgError::malformed("invalid DDS magic", Some(0)));
+    }
+    let dw_size = cur.read_u32_le()?;
+    if dw_size != 124 {
+        return Err(ImgError::malformed_bounds(
+            "invalid DDS header dwSize",
+            Some(4),
+            124,
+            u64::from(dw_size),
+        ));
+    }
+    let flags = cur.read_u32_le()?;
+    let height = cur.read_u32_le()?;
+    let width = cur.read_u32_le()?;
+    let pitch_or_linear = cur.read_u32_le()?;
+    let raw_depth = cur.read_u32_le()?;
+    let raw_mip_count = cur.read_u32_le()?;
+    cur.skip(44)?; // dwReserved1[11]
+
+    let pf_size = cur.read_u32_le()?;
+    if pf_size != 32 {
+        return Err(ImgError::malformed_bounds(
+            "invalid DDS pixel format dwSize",
+            Some(76),
+            32,
+            u64::from(pf_size),
+        ));
+    }
+    let pf_flags = cur.read_u32_le()?;
+    let fourcc = cur.read_array::<4>()?;
+    let bit_count = cur.read_u32_le()?;
+    let masks = [
+        cur.read_u32_le()?,
+        cur.read_u32_le()?,
+        cur.read_u32_le()?,
+        cur.read_u32_le()?,
+    ];
+    let _caps = cur.read_u32_le()?;
+    let caps2 = cur.read_u32_le()?;
+    cur.skip(12)?; // dwCaps3, dwCaps4, dwReserved2
+
+    let has_dx10 = (pf_flags & DDPF_FOURCC) != 0 && &fourcc == b"DX10";
+    let data_offset = if has_dx10 {
+        DDS_HEADER_BYTES + DDS_DX10_HEADER_BYTES
+    } else {
+        DDS_HEADER_BYTES
+    };
+    if src.len() < data_offset {
+        if !is_complete {
+            return Ok(None);
+        }
+        return Err(ImgError::malformed_bounds(
+            "truncated DDS DX10 header",
+            Some(src.len() as u64),
+            data_offset as u64,
+            src.len() as u64,
+        ));
+    }
+    budget.check_metadata_bytes(data_offset as u64)?;
+
+    let pixels = budget.check_dimensions(width, height)?;
+    if flags & (DDSD_PITCH | DDSD_LINEARSIZE) != 0 {
+        budget.check_chunk_bytes(u64::from(pitch_or_linear))?;
+    }
+
+    let has_depth_flag = flags & DDSD_DEPTH != 0;
+    let has_volume_cap = caps2 & DDSCAPS2_VOLUME != 0;
+    let (format, srgb, alpha_mode, depth, array_size, faces) = if has_dx10 {
+        let dxgi = cur.read_u32_le()?;
+        let resource_dim = cur.read_u32_le()?;
+        let misc_flag = cur.read_u32_le()?;
+        let array_size = cur.read_u32_le()?;
+        let misc_flags2 = cur.read_u32_le()?;
+        let alpha_bits = (misc_flags2 & 0x7) as u8;
+        if alpha_bits > 4 {
+            return Err(ImgError::malformed(
+                "invalid DDS DX10 alpha mode",
+                Some(144),
+            ));
+        }
+        if array_size == 0 {
+            return Err(ImgError::malformed(
+                "DDS DX10 arraySize must be non-zero",
+                Some(140),
+            ));
+        }
+        let is_cube =
+            (misc_flag & DDS_RESOURCE_MISC_TEXTURECUBE) != 0 || (caps2 & DDSCAPS2_CUBEMAP) != 0;
+        let depth = match resource_dim {
+            2 => {
+                if height != 1 || is_cube || has_volume_cap || (has_depth_flag && raw_depth != 1) {
+                    return Err(ImgError::malformed(
+                        "invalid DDS DX10 1D texture dimensions",
+                        Some(132),
+                    ));
+                }
+                1
+            }
+            3 => {
+                if has_volume_cap || (has_depth_flag && raw_depth != 1) {
+                    return Err(ImgError::malformed(
+                        "invalid DDS DX10 2D texture depth",
+                        Some(24),
+                    ));
+                }
+                1
+            }
+            4 => {
+                if raw_depth == 0 {
+                    return Err(ImgError::malformed(
+                        "DDS 3D texture depth must be non-zero",
+                        Some(24),
+                    ));
+                }
+                if array_size != 1 || is_cube {
+                    return Err(ImgError::malformed(
+                        "invalid DDS DX10 3D texture array or cubemap flag",
+                        Some(132),
+                    ));
+                }
+                raw_depth
+            }
+            _ => {
+                return Err(ImgError::malformed(
+                    "invalid DDS DX10 resourceDimension",
+                    Some(132),
+                ));
+            }
+        };
+        let (fmt, is_srgb) = parse_dds_dxgi_format(dxgi)?;
+        let faces = if is_cube { 6u32 } else { 1u32 };
+        (fmt, is_srgb, alpha_bits, depth, array_size, faces)
+    } else {
+        let is_cube = caps2 & DDSCAPS2_CUBEMAP != 0;
+        let is_volume = has_depth_flag || has_volume_cap;
+        if is_cube && is_volume {
+            return Err(ImgError::malformed(
+                "DDS cannot be both cubemap and volume",
+                Some(112),
+            ));
+        }
+        let depth = if is_volume {
+            if raw_depth == 0 {
+                return Err(ImgError::malformed(
+                    "DDS volume depth must be non-zero",
+                    Some(24),
+                ));
+            }
+            raw_depth
+        } else {
+            1
+        };
+        let faces = if is_cube {
+            let count = (caps2 & DDSCAPS2_CUBEMAP_ALLFACES).count_ones();
+            if count == 0 {
+                return Err(ImgError::malformed(
+                    "DDS cubemap specifies no faces",
+                    Some(112),
+                ));
+            }
+            count
+        } else {
+            1
+        };
+        let (fmt, is_srgb, alpha_bits) = parse_dds_dx9_format(pf_flags, fourcc, bit_count, masks)?;
+        (fmt, is_srgb, alpha_bits, depth, 1u32, faces)
+    };
+
+    budget.check_frames(depth)?;
+    let surfaces = u64::from(array_size)
+        .checked_mul(u64::from(faces))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "dds_surfaces",
+                Some(u64::from(array_size)),
+                Some(u64::from(faces)),
+            )
+        })?;
+    check_frames_u64(budget, surfaces)?;
+
+    let mip_count = if flags & DDSD_MIPMAPCOUNT != 0 {
+        if raw_mip_count == 0 {
+            return Err(ImgError::malformed(
+                "DDS mipmap count must be non-zero",
+                Some(28),
+            ));
+        }
+        raw_mip_count
+    } else if raw_mip_count == 0 {
+        1
+    } else {
+        raw_mip_count
+    };
+    budget.check_frames(mip_count)?;
+    let max_mips = 1 + width.max(height).max(depth).ilog2();
+    if mip_count > max_mips {
+        return Err(ImgError::malformed_bounds(
+            "DDS mipmap count exceeds dimension chain",
+            Some(28),
+            u64::from(max_mips),
+            u64::from(mip_count),
+        ));
+    }
+    let subresources = surfaces.checked_mul(u64::from(mip_count)).ok_or_else(|| {
+        ImgError::overflow(
+            "dds_subresources",
+            Some(surfaces),
+            Some(u64::from(mip_count)),
+        )
+    })?;
+    check_frames_u64(budget, subresources)?;
+
+    let (is_bc, wire_unit, out_bpp) = format.layout_bytes();
+    let base_decoded_bytes = pixels
+        .checked_mul(out_bpp)
+        .ok_or_else(|| ImgError::overflow("dds_decoded_bytes", Some(pixels), Some(out_bpp)))?;
+    budget.check_alloc_bytes(base_decoded_bytes)?;
+
+    let mut chain_bytes = 0u64;
+    let mut chain_slices = 0u64;
+    let mut base_row_stride = 0u64;
+    let mut base_slice_bytes = 0u64;
+    for m in 0..mip_count {
+        let mw = (width >> m).max(1);
+        let mh = (height >> m).max(1);
+        let md = (depth >> m).max(1);
+        let (row_stride, slice_bytes) = if is_bc {
+            let bw = u64::from(mw).div_ceil(4);
+            let bh = u64::from(mh).div_ceil(4);
+            let row = bw
+                .checked_mul(wire_unit)
+                .ok_or_else(|| ImgError::overflow("dds_bc_row_bytes", Some(bw), Some(wire_unit)))?;
+            let slice = row
+                .checked_mul(bh)
+                .ok_or_else(|| ImgError::overflow("dds_bc_slice_bytes", Some(row), Some(bh)))?;
+            (row, slice)
+        } else {
+            let tight = u64::from(mw).checked_mul(wire_unit).ok_or_else(|| {
+                ImgError::overflow("dds_row_bytes", Some(u64::from(mw)), Some(wire_unit))
+            })?;
+            let row = if m == 0 && (flags & DDSD_PITCH) != 0 && pitch_or_linear != 0 {
+                let p = u64::from(pitch_or_linear);
+                if p < tight {
+                    return Err(ImgError::malformed_bounds(
+                        "DDS row pitch smaller than row width",
+                        Some(20),
+                        tight,
+                        p,
+                    ));
+                }
+                p
+            } else {
+                tight
+            };
+            let slice = row.checked_mul(u64::from(mh)).ok_or_else(|| {
+                ImgError::overflow("dds_slice_bytes", Some(row), Some(u64::from(mh)))
+            })?;
+            (row, slice)
+        };
+        budget.check_chunk_bytes(slice_bytes)?;
+        if m == 0 {
+            base_row_stride = row_stride;
+            base_slice_bytes = slice_bytes;
+        }
+        let mip_bytes = slice_bytes.checked_mul(u64::from(md)).ok_or_else(|| {
+            ImgError::overflow("dds_mip_bytes", Some(slice_bytes), Some(u64::from(md)))
+        })?;
+        chain_bytes = chain_bytes.checked_add(mip_bytes).ok_or_else(|| {
+            ImgError::overflow("dds_chain_bytes", Some(chain_bytes), Some(mip_bytes))
+        })?;
+        chain_slices = chain_slices.checked_add(u64::from(md)).ok_or_else(|| {
+            ImgError::overflow("dds_chain_slices", Some(chain_slices), Some(u64::from(md)))
+        })?;
+    }
+
+    let total_slices = surfaces.checked_mul(chain_slices).ok_or_else(|| {
+        ImgError::overflow("dds_total_slices", Some(surfaces), Some(chain_slices))
+    })?;
+    let frames = check_frames_u64(budget, total_slices)?;
+
+    let total_wire_bytes = chain_bytes.checked_mul(surfaces).ok_or_else(|| {
+        ImgError::overflow("dds_total_wire_bytes", Some(chain_bytes), Some(surfaces))
+    })?;
+    if total_wire_bytes > budget.max_total_bytes {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::TotalBytes,
+            budget.max_total_bytes,
+            total_wire_bytes,
+        ));
+    }
+    let expected_total = (data_offset as u64)
+        .checked_add(total_wire_bytes)
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "dds_expected_total",
+                Some(data_offset as u64),
+                Some(total_wire_bytes),
+            )
+        })?;
+    budget.check_bytes_read(expected_total)?;
+
+    if is_bc && base_decoded_bytes > 64 * 1024 {
+        budget.check_decompressed_ratio(base_slice_bytes, base_decoded_bytes)?;
+    }
+    if is_complete {
+        let avail = (src.len() - data_offset) as u64;
+        if avail < total_wire_bytes {
+            return Err(ImgError::malformed_bounds(
+                "truncated DDS pixel payload",
+                Some(data_offset as u64),
+                total_wire_bytes,
+                avail,
+            ));
+        }
+    }
+
+    #[cfg(feature = "dds")]
+    let base_row_stride_usize = usize::try_from(base_row_stride)
+        .map_err(|_| ImgError::overflow("dds_row_stride_usize", Some(base_row_stride), None))?;
+    #[cfg(feature = "dds")]
+    let base_slice_bytes_usize = usize::try_from(base_slice_bytes)
+        .map_err(|_| ImgError::overflow("dds_slice_bytes_usize", Some(base_slice_bytes), None))?;
+    #[cfg(not(feature = "dds"))]
+    let _ = (srgb, alpha_mode, base_row_stride);
+
+    Ok(Some(DdsHeader {
+        width,
+        height,
+        data_offset,
+        frames,
+        subresources,
+        base_decoded_bytes,
+        #[cfg(feature = "dds")]
+        format,
+        #[cfg(feature = "dds")]
+        srgb,
+        #[cfg(feature = "dds")]
+        alpha_mode,
+        #[cfg(feature = "dds")]
+        base_row_stride: base_row_stride_usize,
+        #[cfg(feature = "dds")]
+        base_slice_bytes: base_slice_bytes_usize,
+    }))
+}
+
+#[inline(never)]
+fn preflight_dds(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    let Some(hdr) = parse_dds_header(src, is_complete, budget)? else {
+        return incomplete_header_report(ContainerKind::Dds, src.len(), budget);
+    };
+    Ok(PreflightReport {
+        container: ContainerKind::Dds,
+        width: Some(hdr.width),
+        height: Some(hdr.height),
+        estimated_live_bytes: hdr.base_decoded_bytes,
+        frames: hdr.frames,
+        progressive_scans: 0,
+        metadata_bytes: hdr.data_offset as u64,
+        chunks_or_boxes_inspected: hdr.subresources,
+        orientation: None,
+        has_gain_map: false,
+    })
+}
+
+const PSD_HEADER_BYTES: usize = 26;
+const PSD_MAX_DIM_V1: u32 = 30_000;
+const PSD_MAX_DIM_V2: u32 = 300_000;
+const PSD_RES_ICC_PROFILE: u16 = 1039;
+const PSD_RES_EXIF_1: u16 = 1058;
+const PSD_RES_EXIF_3: u16 = 1059;
+pub(crate) const PSD_ZIP_WINDOW_BYTES: usize = 32 * 1024;
+pub(crate) const PSD_ZIP_BUF_MAX: usize = PSD_ZIP_WINDOW_BYTES * 2;
+
+/// Supported PSD/PSB color modes shared between [`preflight_psd`] and `psd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PsdColorMode {
+    Grayscale,
+    Rgb,
+    Cmyk,
+}
+
+/// PSD/PSB composite image compression method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PsdCompression {
+    Raw,
+    Rle,
+    Zip,
+    ZipPred,
+}
+
+/// Validated PSD/PSB composite image data descriptor.
+#[cfg(feature = "psd")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PsdImageData {
+    pub compression: PsdCompression,
+    pub data_offset: usize,
+    pub rle_table_bytes: usize,
+    pub raw_total_bytes: u64,
+    pub row_bytes: usize,
+    pub zip_buf_cap: usize,
+}
+
+/// Validated PSD/PSB header and section layout shared between [`preflight_psd`] and `psd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PsdHeader {
+    pub width: u32,
+    pub height: u32,
+    pub estimated_live_bytes: u64,
+    pub metadata_bytes: u64,
+    pub chunks_inspected: u64,
+    pub orientation: Option<Orientation>,
+    #[cfg(feature = "psd")]
+    pub is_psb: bool,
+    #[cfg(feature = "psd")]
+    pub channels: u16,
+    #[cfg(feature = "psd")]
+    pub depth: u16,
+    #[cfg(feature = "psd")]
+    pub color_mode: PsdColorMode,
+    #[cfg(feature = "psd")]
+    pub has_alpha: bool,
+    #[cfg(feature = "psd")]
+    pub icc_range: Option<(usize, usize)>,
+    #[cfg(feature = "psd")]
+    pub exif_range: Option<(usize, usize)>,
+    #[cfg(feature = "psd")]
+    pub image_data: Option<PsdImageData>,
+}
+
+#[inline(never)]
+fn add_psd_meta(
+    meta_total: &mut u64,
+    field_len: u64,
+    section_len: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let next = meta_total
+        .checked_add(field_len)
+        .and_then(|v| v.checked_add(section_len))
+        .ok_or_else(|| {
+            ImgError::overflow("psd_metadata_bytes", Some(*meta_total), Some(section_len))
+        })?;
+    budget.check_metadata_bytes(next)?;
+    budget.check_chunk_bytes(section_len)?;
+    *meta_total = next;
+    Ok(())
+}
+
+#[inline(never)]
+pub(crate) fn parse_psd_header(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<PsdHeader>> {
+    if src.len() < PSD_HEADER_BYTES {
+        if !is_complete {
+            return Ok(None);
+        }
+        return Err(ImgError::malformed_bounds(
+            "truncated PSD header",
+            Some(src.len() as u64),
+            PSD_HEADER_BYTES as u64,
+            src.len() as u64,
+        ));
+    }
+    let mut cur = SafeCursor::new(src);
+    if &cur.read_array::<4>()? != b"8BPS" {
+        return Err(ImgError::malformed("invalid PSD magic", Some(0)));
+    }
+    let version = cur.read_u16_be()?;
+    let is_psb = match version {
+        1 => false,
+        2 => true,
+        _ => return Err(ImgError::malformed("invalid PSD version", Some(4))),
+    };
+    if cur.read_array::<6>()? != [0u8; 6] {
+        return Err(ImgError::malformed(
+            "non-zero PSD reserved header bytes",
+            Some(6),
+        ));
+    }
+    let channels = cur.read_u16_be()?;
+    if !(1..=56).contains(&channels) {
+        return Err(ImgError::malformed_bounds(
+            "PSD channel count out of range 1..=56",
+            Some(12),
+            56,
+            u64::from(channels),
+        ));
+    }
+    let height = cur.read_u32_be()?;
+    let width = cur.read_u32_be()?;
+    let pixels = budget.check_dimensions(width, height)?;
+    let spec_max = if is_psb {
+        PSD_MAX_DIM_V2
+    } else {
+        PSD_MAX_DIM_V1
+    };
+    if width > spec_max || height > spec_max {
+        return Err(ImgError::malformed_bounds(
+            "PSD dimension exceeds format maximum",
+            Some(14),
+            u64::from(spec_max),
+            u64::from(width.max(height)),
+        ));
+    }
+    let depth = cur.read_u16_be()?;
+    let bytes_per_sample: u64 = match depth {
+        8 => 1,
+        16 => 2,
+        32 => 4,
+        1 => {
+            return Err(ImgError::unsupported(
+                "PSD 1-bit depth is not supported",
+                Some(22),
+            ));
+        }
+        _ => return Err(ImgError::malformed("invalid PSD bit depth", Some(22))),
+    };
+    let raw_mode = cur.read_u16_be()?;
+    let (color_mode, min_ch, base_out_ch): (PsdColorMode, u16, u64) = match raw_mode {
+        1 => (PsdColorMode::Grayscale, 1, 1),
+        3 => (PsdColorMode::Rgb, 3, 3),
+        4 => (PsdColorMode::Cmyk, 4, 3),
+        0 | 2 | 7 | 8 | 9 => {
+            return Err(ImgError::unsupported(
+                "unsupported PSD color mode",
+                Some(24),
+            ));
+        }
+        _ => return Err(ImgError::malformed("invalid PSD color mode", Some(24))),
+    };
+    if channels < min_ch {
+        return Err(ImgError::malformed_bounds(
+            "PSD channel count too small for color mode",
+            Some(12),
+            u64::from(min_ch),
+            u64::from(channels),
+        ));
+    }
+    let has_alpha = channels > min_ch;
+    let out_ch = base_out_ch + u64::from(has_alpha);
+    let out_bpp = out_ch * bytes_per_sample;
+    let out_bytes = pixels
+        .checked_mul(out_bpp)
+        .ok_or_else(|| ImgError::overflow("psd_out_bytes", Some(pixels), Some(out_bpp)))?;
+    budget.check_alloc_bytes(out_bytes)?;
+
+    let row_bytes = u64::from(width)
+        .checked_mul(bytes_per_sample)
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "psd_row_bytes",
+                Some(u64::from(width)),
+                Some(bytes_per_sample),
+            )
+        })?;
+    let raw_total_bytes = row_bytes
+        .checked_mul(u64::from(height))
+        .and_then(|p| p.checked_mul(u64::from(channels)))
+        .ok_or_else(|| {
+            ImgError::overflow("psd_raw_bytes", Some(pixels), Some(u64::from(channels)))
+        })?;
+    if raw_total_bytes > budget.max_total_bytes {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::TotalBytes,
+            budget.max_total_bytes,
+            raw_total_bytes,
+        ));
+    }
+
+    let mut meta_total = PSD_HEADER_BYTES as u64;
+    budget.check_metadata_bytes(meta_total)?;
+    #[cfg(not(feature = "psd"))]
+    let _ = color_mode;
+
+    let mut hdr = PsdHeader {
+        width,
+        height,
+        estimated_live_bytes: out_bytes,
+        metadata_bytes: meta_total,
+        chunks_inspected: 1,
+        orientation: None,
+        #[cfg(feature = "psd")]
+        is_psb,
+        #[cfg(feature = "psd")]
+        channels,
+        #[cfg(feature = "psd")]
+        depth,
+        #[cfg(feature = "psd")]
+        color_mode,
+        #[cfg(feature = "psd")]
+        has_alpha,
+        #[cfg(feature = "psd")]
+        icc_range: None,
+        #[cfg(feature = "psd")]
+        exif_range: None,
+        #[cfg(feature = "psd")]
+        image_data: None,
+    };
+
+    let src_len = src.len() as u64;
+    let mut pos = PSD_HEADER_BYTES;
+
+    // Section 2: Color Mode Data (must be 0 for Grayscale/RGB/CMYK).
+    if src.len() - pos < 4 {
+        return if is_complete {
+            Err(ImgError::malformed(
+                "truncated PSD color mode section",
+                Some(pos as u64),
+            ))
+        } else {
+            Ok(Some(hdr))
+        };
+    }
+    let cm_len = u64::from(u32::from_be_bytes([
+        src[pos],
+        src[pos + 1],
+        src[pos + 2],
+        src[pos + 3],
+    ]));
+    add_psd_meta(&mut meta_total, 4, cm_len, budget)?;
+    hdr.metadata_bytes = meta_total;
+    hdr.chunks_inspected += 1;
+    if cm_len != 0 {
+        return Err(ImgError::malformed_bounds(
+            "non-empty PSD color mode data for non-indexed mode",
+            Some(pos as u64),
+            0,
+            cm_len,
+        ));
+    }
+    pos += 4;
+
+    // Section 3: Image Resources (8BIM blocks; extract ICC 1039 and EXIF 1058/1059).
+    if src.len() - pos < 4 {
+        return if is_complete {
+            Err(ImgError::malformed(
+                "truncated PSD image resources length",
+                Some(pos as u64),
+            ))
+        } else {
+            Ok(Some(hdr))
+        };
+    }
+    let ir_len = u64::from(u32::from_be_bytes([
+        src[pos],
+        src[pos + 1],
+        src[pos + 2],
+        src[pos + 3],
+    ]));
+    add_psd_meta(&mut meta_total, 4, ir_len, budget)?;
+    hdr.metadata_bytes = meta_total;
+    hdr.chunks_inspected += 1;
+    pos += 4;
+    let ir_end = (pos as u64)
+        .checked_add(ir_len)
+        .ok_or_else(|| ImgError::overflow("psd_resources_end", Some(pos as u64), Some(ir_len)))?;
+    if is_complete && ir_end > src_len {
+        return Err(ImgError::malformed_bounds(
+            "truncated PSD image resources section",
+            Some(pos as u64),
+            ir_len,
+            src_len - pos as u64,
+        ));
+    }
+
+    let mut res_count = 0u32;
+    let mut saw_icc = false;
+    let mut saw_exif1 = false;
+    let mut saw_exif3 = false;
+    let mut icc_copy_len = 0u64;
+    let mut exif_copy_len = 0u64;
+    while (pos as u64) < ir_end {
+        let b_off = pos as u64;
+        if ir_end - b_off < 12 {
+            return Err(ImgError::malformed(
+                "truncated PSD image resource block",
+                Some(b_off),
+            ));
+        }
+        if src.len() - pos < 7 {
+            return Ok(Some(hdr));
+        }
+        res_count = res_count.saturating_add(1);
+        budget.check_ifd_entries(res_count)?;
+        if &src[pos..pos + 4] != b"8BIM" {
+            return Err(ImgError::malformed(
+                "invalid PSD image resource signature",
+                Some(b_off),
+            ));
+        }
+        let res_id = u16::from_be_bytes([src[pos + 4], src[pos + 5]]);
+        let name_len = u64::from(src[pos + 6]);
+        let name_padded = (name_len + 2) & !1;
+        let data_start = b_off + 6 + name_padded + 4;
+        if data_start > ir_end {
+            return Err(ImgError::malformed(
+                "PSD image resource name exceeds section",
+                Some(b_off),
+            ));
+        }
+        if data_start > src_len {
+            return Ok(Some(hdr));
+        }
+        let ds = data_start as usize;
+        let data_len = u64::from(u32::from_be_bytes([
+            src[ds - 4],
+            src[ds - 3],
+            src[ds - 2],
+            src[ds - 1],
+        ]));
+        let data_padded = data_len + (data_len & 1);
+        let block_end = data_start.checked_add(data_padded).ok_or_else(|| {
+            ImgError::overflow("psd_resource_end", Some(data_start), Some(data_padded))
+        })?;
+        if block_end > ir_end {
+            return Err(ImgError::malformed_bounds(
+                "PSD image resource exceeds section",
+                Some(b_off),
+                ir_end - data_start,
+                data_padded,
+            ));
+        }
+        if block_end > src_len {
+            return Ok(Some(hdr));
+        }
+        let dl = data_len as usize;
+        let payload = &src[ds..ds + dl];
+        if res_id == PSD_RES_ICC_PROFILE && dl > 0 && !saw_icc {
+            if dl >= 128 {
+                let declared = u64::from(u32::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3],
+                ]));
+                budget.check_metadata_bytes(declared)?;
+            }
+            saw_icc = true;
+            icc_copy_len = data_len;
+            #[cfg(feature = "psd")]
+            {
+                hdr.icc_range = Some((ds, dl));
+            }
+        } else if dl > 0
+            && ((res_id == PSD_RES_EXIF_1 && !saw_exif1)
+                || (res_id == PSD_RES_EXIF_3 && !saw_exif1 && !saw_exif3))
+        {
+            let stripped = crate::exif::strip_exif_prefix(payload);
+            if !stripped.is_empty() {
+                hdr.orientation =
+                    crate::exif::parse_exif_orientation(stripped, budget.max_ifd_entries);
+                exif_copy_len = stripped.len() as u64;
+                #[cfg(feature = "psd")]
+                {
+                    hdr.exif_range = Some((ds, dl));
+                }
+                if res_id == PSD_RES_EXIF_1 {
+                    saw_exif1 = true;
+                } else {
+                    saw_exif3 = true;
+                }
+            }
+        }
+        hdr.chunks_inspected += 1;
+        pos = block_end as usize;
+    }
+
+    let copied_meta = icc_copy_len.checked_add(exif_copy_len).ok_or_else(|| {
+        ImgError::overflow("psd_copied_meta", Some(icc_copy_len), Some(exif_copy_len))
+    })?;
+
+    // Section 4: Layer and Mask Information (skip-bounded without unpacking layer trees).
+    let lm_field_len = if is_psb { 8usize } else { 4usize };
+    if src.len() - pos < lm_field_len {
+        return if is_complete {
+            Err(ImgError::malformed(
+                "truncated PSD layer and mask length",
+                Some(pos as u64),
+            ))
+        } else {
+            Ok(Some(hdr))
+        };
+    }
+    let lm_len = if is_psb {
+        u64::from_be_bytes([
+            src[pos],
+            src[pos + 1],
+            src[pos + 2],
+            src[pos + 3],
+            src[pos + 4],
+            src[pos + 5],
+            src[pos + 6],
+            src[pos + 7],
+        ])
+    } else {
+        u64::from(u32::from_be_bytes([
+            src[pos],
+            src[pos + 1],
+            src[pos + 2],
+            src[pos + 3],
+        ]))
+    };
+    add_psd_meta(&mut meta_total, lm_field_len as u64, lm_len, budget)?;
+    hdr.metadata_bytes = meta_total;
+    hdr.chunks_inspected += 1;
+    pos += lm_field_len;
+    let lm_end = (pos as u64)
+        .checked_add(lm_len)
+        .ok_or_else(|| ImgError::overflow("psd_layer_end", Some(pos as u64), Some(lm_len)))?;
+    if lm_end > src_len {
+        return if is_complete {
+            Err(ImgError::malformed_bounds(
+                "truncated PSD layer and mask section",
+                Some(pos as u64),
+                lm_len,
+                src_len - pos as u64,
+            ))
+        } else {
+            Ok(Some(hdr))
+        };
+    }
+    pos = lm_end as usize;
+
+    // Section 5: Flattened composite Image Data.
+    if src.len() - pos < 2 {
+        return if is_complete {
+            Err(ImgError::malformed(
+                "truncated PSD image data header",
+                Some(pos as u64),
+            ))
+        } else {
+            Ok(Some(hdr))
+        };
+    }
+    let compression = match u16::from_be_bytes([src[pos], src[pos + 1]]) {
+        0 => PsdCompression::Raw,
+        1 => PsdCompression::Rle,
+        2 => PsdCompression::Zip,
+        3 => PsdCompression::ZipPred,
+        _ => {
+            return Err(ImgError::malformed(
+                "invalid PSD compression method",
+                Some(pos as u64),
+            ));
+        }
+    };
+    pos += 2;
+    hdr.chunks_inspected += 1;
+    let avail = (src.len() - pos) as u64;
+
+    let (scratch_bytes, rle_table_bytes, zip_buf_cap) = match compression {
+        PsdCompression::Raw => {
+            if is_complete && avail < raw_total_bytes {
+                return Err(ImgError::malformed_bounds(
+                    "truncated PSD raw image data",
+                    Some(pos as u64),
+                    raw_total_bytes,
+                    avail,
+                ));
+            }
+            (0u64, 0u64, 0u64)
+        }
+        PsdCompression::Rle => {
+            let count_size = if is_psb { 4u64 } else { 2u64 };
+            let num_rows = u64::from(height)
+                .checked_mul(u64::from(channels))
+                .ok_or_else(|| {
+                    ImgError::overflow(
+                        "psd_rle_rows",
+                        Some(u64::from(height)),
+                        Some(u64::from(channels)),
+                    )
+                })?;
+            let table_bytes = num_rows.checked_mul(count_size).ok_or_else(|| {
+                ImgError::overflow("psd_rle_table_bytes", Some(num_rows), Some(count_size))
+            })?;
+            budget.check_chunk_bytes(table_bytes)?;
+            let table_end = (pos as u64).checked_add(table_bytes).ok_or_else(|| {
+                ImgError::overflow("psd_rle_table_end", Some(pos as u64), Some(table_bytes))
+            })?;
+            budget.check_bytes_read(table_end)?;
+            if is_complete {
+                if avail < table_bytes {
+                    return Err(ImgError::malformed_bounds(
+                        "truncated PSD RLE scanline byte-count table",
+                        Some(pos as u64),
+                        table_bytes,
+                        avail,
+                    ));
+                }
+                let mut total_rle = 0u64;
+                let table = &src[pos..pos + table_bytes as usize];
+                if is_psb {
+                    for (i, entry) in table.as_chunks::<4>().0.iter().enumerate() {
+                        let c = u64::from(u32::from_be_bytes(*entry));
+                        if c == 0 {
+                            return Err(ImgError::malformed(
+                                "empty PSD RLE scanline",
+                                Some((pos + i * 4) as u64),
+                            ));
+                        }
+                        total_rle = total_rle.checked_add(c).ok_or_else(|| {
+                            ImgError::overflow("psd_rle_total_bytes", Some(total_rle), Some(c))
+                        })?;
+                    }
+                } else {
+                    for (i, entry) in table.as_chunks::<2>().0.iter().enumerate() {
+                        let c = u64::from(u16::from_be_bytes(*entry));
+                        if c == 0 {
+                            return Err(ImgError::malformed(
+                                "empty PSD RLE scanline",
+                                Some((pos + i * 2) as u64),
+                            ));
+                        }
+                        total_rle = total_rle.checked_add(c).ok_or_else(|| {
+                            ImgError::overflow("psd_rle_total_bytes", Some(total_rle), Some(c))
+                        })?;
+                    }
+                }
+                let payload_avail = avail - table_bytes;
+                if total_rle > payload_avail {
+                    return Err(ImgError::malformed_bounds(
+                        "truncated PSD RLE image data",
+                        Some(table_end),
+                        total_rle,
+                        payload_avail,
+                    ));
+                }
+                if raw_total_bytes > 64 * 1024 {
+                    budget.check_decompressed_ratio(total_rle, raw_total_bytes)?;
+                }
+            }
+            (row_bytes, table_bytes, 0u64)
+        }
+        PsdCompression::Zip | PsdCompression::ZipPred => {
+            budget.check_chunk_bytes(avail)?;
+            if is_complete {
+                if avail < 6 {
+                    return Err(ImgError::malformed_bounds(
+                        "truncated PSD ZIP image data",
+                        Some(pos as u64),
+                        6,
+                        avail,
+                    ));
+                }
+                if raw_total_bytes > 64 * 1024 {
+                    budget.check_decompressed_ratio(avail, raw_total_bytes)?;
+                }
+            }
+            let zcap = raw_total_bytes
+                .saturating_add(1)
+                .min(PSD_ZIP_BUF_MAX as u64);
+            let scratch = row_bytes.checked_add(zcap).ok_or_else(|| {
+                ImgError::overflow("psd_zip_scratch", Some(row_bytes), Some(zcap))
+            })?;
+            (scratch, 0u64, zcap)
+        }
+    };
+
+    let peak_live = out_bytes
+        .checked_add(scratch_bytes)
+        .and_then(|v| v.checked_add(copied_meta))
+        .ok_or_else(|| {
+            ImgError::overflow("psd_peak_live_bytes", Some(out_bytes), Some(scratch_bytes))
+        })?;
+    budget.check_alloc_bytes(peak_live)?;
+    hdr.estimated_live_bytes = peak_live;
+
+    #[cfg(feature = "psd")]
+    {
+        let row_bytes_usize = usize::try_from(row_bytes)
+            .map_err(|_| ImgError::overflow("psd_row_bytes_usize", Some(row_bytes), None))?;
+        let rle_table_usize = usize::try_from(rle_table_bytes)
+            .map_err(|_| ImgError::overflow("psd_rle_table_usize", Some(rle_table_bytes), None))?;
+        hdr.image_data = Some(PsdImageData {
+            compression,
+            data_offset: pos,
+            rle_table_bytes: rle_table_usize,
+            raw_total_bytes,
+            row_bytes: row_bytes_usize,
+            zip_buf_cap: zip_buf_cap as usize,
+        });
+    }
+    #[cfg(not(feature = "psd"))]
+    let _ = (rle_table_bytes, zip_buf_cap);
+
+    Ok(Some(hdr))
+}
+
+#[inline(never)]
+fn preflight_psd(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    let Some(hdr) = parse_psd_header(src, is_complete, budget)? else {
+        return incomplete_header_report(ContainerKind::Psd, src.len(), budget);
+    };
+    Ok(PreflightReport {
+        container: ContainerKind::Psd,
+        width: Some(hdr.width),
+        height: Some(hdr.height),
+        estimated_live_bytes: hdr.estimated_live_bytes,
+        frames: 1,
+        progressive_scans: 0,
+        metadata_bytes: hdr.metadata_bytes,
+        chunks_or_boxes_inspected: hdr.chunks_inspected,
+        orientation: hdr.orientation,
         has_gain_map: false,
     })
 }

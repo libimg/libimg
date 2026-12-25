@@ -80,7 +80,10 @@ typedef enum LibimgContainerKind {
     LIBIMG_CONTAINER_BMP = 11,
     LIBIMG_CONTAINER_TGA = 12,
     LIBIMG_CONTAINER_HDR = 13,
-    LIBIMG_CONTAINER_ICO = 14
+    LIBIMG_CONTAINER_ICO = 14,
+    LIBIMG_CONTAINER_FARBFELD = 15,
+    LIBIMG_CONTAINER_DDS = 16,
+    LIBIMG_CONTAINER_PSD = 17
 } LibimgContainerKind;
 
 /** Boundary sampling policy for border-aware spatial operators. */

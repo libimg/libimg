@@ -1,14 +1,31 @@
 //! Bounded, metered [`ByteSource`] preflight, streaming, and range-read adapters.
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld",
+    feature = "tiff"
+))]
 use libimg_codec::stream::RowDecoder;
 #[cfg(all(feature = "tiff", feature = "dng"))]
 use libimg_codec::stream::SeekableStreamRowDecoder;
 #[cfg(feature = "tiff")]
 use libimg_codec::stream::open_seekable_stream_decoder;
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 use libimg_codec::stream::open_stream_decoder;
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld",
+    feature = "tiff"
+))]
 use libimg_codec::{CodecFormat, ContainerKind};
 use libimg_codec::{
     DecodedImage, PREFLIGHT_HEADER_WINDOW, PreflightReport, check_container_prefix_preflight,
@@ -72,9 +89,14 @@ impl ImgContext {
         preflight: &PreflightReport,
         head: Vec<u8>,
     ) -> ImgResult<DecodedImage> {
-        #[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+        #[cfg(any(
+            feature = "png",
+            feature = "pnm",
+            feature = "qoi",
+            feature = "farbfeld"
+        ))]
         if let Some(stream_fmt) = self.sequential_stream_format(preflight.container, &head) {
-            #[cfg(any(feature = "pnm", feature = "qoi"))]
+            #[cfg(any(feature = "pnm", feature = "qoi", feature = "farbfeld"))]
             if let Some(total) = metered.len() {
                 check_known_len_lower_bound(stream_fmt, head.get(..2), preflight, total)?;
             }
@@ -119,14 +141,25 @@ impl ImgContext {
             return self.decode_bytes(&full);
         }
 
-        #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff")))]
+        #[cfg(not(any(
+            feature = "png",
+            feature = "pnm",
+            feature = "qoi",
+            feature = "farbfeld",
+            feature = "tiff"
+        )))]
         let _ = preflight;
 
         let full = read_source_bounded_from(metered, &self.budget, head)?;
         self.decode_bytes(&full)
     }
 
-    #[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+    #[cfg(any(
+        feature = "png",
+        feature = "pnm",
+        feature = "qoi",
+        feature = "farbfeld"
+    ))]
     fn sequential_stream_format(
         &self,
         container: ContainerKind,
@@ -143,6 +176,8 @@ impl ImgContext {
             ContainerKind::Pnm => CodecFormat::Pnm,
             #[cfg(feature = "qoi")]
             ContainerKind::Qoi => CodecFormat::Qoi,
+            #[cfg(feature = "farbfeld")]
+            ContainerKind::Farbfeld => CodecFormat::Farbfeld,
             _ => return None,
         };
         (self.resolve_probed_format(head) == Some(candidate)).then_some(candidate)
@@ -274,6 +309,7 @@ fn read_at_retry_eintr<S: ByteSource + ?Sized>(
     feature = "png",
     feature = "pnm",
     feature = "qoi",
+    feature = "farbfeld",
     feature = "tiff",
     test
 ))]
@@ -296,7 +332,13 @@ fn img_err_to_io(err: &ImgError) -> std::io::Error {
     std::io::Error::new(kind, err.clone())
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld",
+    feature = "tiff"
+))]
 #[inline]
 fn finish_with_source_error<T>(res: ImgResult<T>, source_err: Option<ImgError>) -> ImgResult<T> {
     if let Some(err) = source_err {
@@ -307,7 +349,13 @@ fn finish_with_source_error<T>(res: ImgResult<T>, source_err: Option<ImgError>) 
 
 /// Sequential `std::io::Read` bridge serving an already-fetched `[0..head.len())` prefix
 /// (freed once drained) before issuing bounded `read_at` calls to `source`.
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi", test))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld",
+    test
+))]
 struct PrefixedSourceReader<'a, S: ?Sized> {
     source: &'a S,
     head: Vec<u8>,
@@ -315,7 +363,13 @@ struct PrefixedSourceReader<'a, S: ?Sized> {
     last_err: Option<ImgError>,
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi", test))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld",
+    test
+))]
 impl<'a, S: ByteSource + ?Sized> PrefixedSourceReader<'a, S> {
     fn new(source: &'a S, head: Vec<u8>) -> Self {
         Self {
@@ -344,7 +398,13 @@ impl<'a, S: ByteSource + ?Sized> PrefixedSourceReader<'a, S> {
     }
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi", test))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld",
+    test
+))]
 impl<S: ByteSource + ?Sized> std::io::Read for PrefixedSourceReader<'_, S> {
     fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
         if let Some(ref err) = self.last_err {
@@ -598,9 +658,9 @@ impl<S: ByteSource + ?Sized> std::io::Seek for SeekableSourceReader<'_, S> {
     }
 }
 
-/// Reject known-length truncated binary PNM/PAM and QOI payloads before allocating the
-/// full output frame buffer.
-#[cfg(any(feature = "pnm", feature = "qoi"))]
+/// Reject known-length truncated binary PNM/PAM and QOI payloads (and truncated or
+/// over-length farbfeld payloads) before allocating the full output frame buffer.
+#[cfg(any(feature = "pnm", feature = "qoi", feature = "farbfeld"))]
 fn check_known_len_lower_bound(
     format: CodecFormat,
     magic: Option<&[u8]>,
@@ -669,10 +729,38 @@ fn check_known_len_lower_bound(
             ));
         }
     }
+    #[cfg(feature = "farbfeld")]
+    if format == CodecFormat::Farbfeld && preflight.width.is_some() {
+        const FARBFELD_HEADER_BYTES: u64 = 16;
+        let expected = preflight.estimated_live_bytes;
+        let available = total_len.saturating_sub(FARBFELD_HEADER_BYTES);
+        if total_len < FARBFELD_HEADER_BYTES || available < expected {
+            return Err(ImgError::malformed_bounds(
+                "truncated farbfeld pixel payload",
+                Some(FARBFELD_HEADER_BYTES),
+                expected,
+                available,
+            ));
+        }
+        if available > expected {
+            return Err(ImgError::malformed_bounds(
+                "trailing bytes after farbfeld pixel payload",
+                Some(FARBFELD_HEADER_BYTES.saturating_add(expected)),
+                expected,
+                available,
+            ));
+        }
+    }
     Ok(())
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld",
+    feature = "tiff"
+))]
 fn collect_row_decoder<D: RowDecoder>(
     decoder: &mut D,
     format: CodecFormat,

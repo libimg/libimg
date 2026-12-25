@@ -149,6 +149,12 @@ pub enum LibimgContainerKind {
     Hdr = 13,
     /// ICO.
     Ico = 14,
+    /// farbfeld.
+    Farbfeld = 15,
+    /// DirectDraw Surface (DDS).
+    Dds = 16,
+    /// Adobe Photoshop PSD / PSB.
+    Psd = 17,
 }
 
 impl From<ContainerKind> for LibimgContainerKind {
@@ -169,6 +175,9 @@ impl From<ContainerKind> for LibimgContainerKind {
             ContainerKind::Tga => Self::Tga,
             ContainerKind::Hdr => Self::Hdr,
             ContainerKind::Ico => Self::Ico,
+            ContainerKind::Farbfeld => Self::Farbfeld,
+            ContainerKind::Dds => Self::Dds,
+            ContainerKind::Psd => Self::Psd,
         }
     }
 }

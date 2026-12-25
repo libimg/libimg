@@ -540,6 +540,9 @@ pub fn active_profile_name() -> String {
         feature = "hdr",
         feature = "ico",
         feature = "avif",
+        feature = "farbfeld",
+        feature = "dds",
+        feature = "psd",
         feature = "webp",
         feature = "gif",
         feature = "qoi",
@@ -580,6 +583,9 @@ pub fn enabled_codec_ids() -> Vec<&'static str> {
         CodecFormat::Hdr,
         CodecFormat::Ico,
         CodecFormat::Avif,
+        CodecFormat::Farbfeld,
+        CodecFormat::Dds,
+        CodecFormat::Psd,
     ];
     all.into_iter()
         .filter(|&fmt| is_format_enabled(fmt))
@@ -615,6 +621,9 @@ pub const fn is_format_enabled(format: CodecFormat) -> bool {
         CodecFormat::Hdr => cfg!(feature = "hdr"),
         CodecFormat::Ico => cfg!(feature = "ico"),
         CodecFormat::Avif => cfg!(feature = "avif"),
+        CodecFormat::Farbfeld => cfg!(feature = "farbfeld"),
+        CodecFormat::Dds => cfg!(feature = "dds"),
+        CodecFormat::Psd => cfg!(feature = "psd"),
     }
 }
 
@@ -941,6 +950,24 @@ fn encode_from_rgba8_with_ctx(
         return Ok(ctx.encode_bytes(&img, fmt)?);
     }
 
+    #[cfg(feature = "farbfeld")]
+    if fmt == CodecFormat::Farbfeld {
+        let pixels = budget.check_dimensions(width, height)?;
+        let u16_bytes = pixels.checked_mul(8).ok_or_else(|| {
+            ImgError::overflow("encode_farbfeld_u16_bytes", Some(pixels), Some(8))
+        })?;
+        budget.check_alloc_bytes(u16_bytes)?;
+        let u16_len = usize::try_from(u16_bytes)
+            .map_err(|_| ImgError::overflow("encode_farbfeld_u16_usize", Some(u16_bytes), None))?;
+        let mut expanded = Vec::with_capacity(u16_len);
+        for &b in rgba {
+            expanded.extend_from_slice(&(u16::from(b) * 257).to_ne_bytes());
+        }
+        let spec = ImageSpec::new(width, height, PixelFormat::RGBA16)?;
+        let img = DecodedImage::new(spec, DecodeCapabilities::default(), expanded)?;
+        return Ok(ctx.encode_bytes(&img, fmt)?);
+    }
+
     let spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;
     let img = DecodedImage::new(spec, DecodeCapabilities::default(), rgba.to_vec())?;
     Ok(ctx.encode_bytes(&img, fmt)?)
@@ -1069,6 +1096,9 @@ const fn container_kind_str(kind: ContainerKind) -> &'static str {
         ContainerKind::Tga => "tga",
         ContainerKind::Hdr => "hdr",
         ContainerKind::Ico => "ico",
+        ContainerKind::Farbfeld => "farbfeld",
+        ContainerKind::Dds => "dds",
+        ContainerKind::Psd => "psd",
         ContainerKind::Unknown => "unknown",
     }
 }

@@ -8,10 +8,14 @@ use std::sync::Arc;
 use libimg_codec::decode_avif;
 #[cfg(feature = "bmp")]
 use libimg_codec::decode_bmp;
+#[cfg(feature = "dds")]
+use libimg_codec::decode_dds;
 #[cfg(feature = "dng")]
 use libimg_codec::decode_dng;
 #[cfg(feature = "exr")]
 use libimg_codec::decode_exr;
+#[cfg(feature = "farbfeld")]
+use libimg_codec::decode_farbfeld;
 #[cfg(feature = "gif")]
 use libimg_codec::decode_gif;
 #[cfg(feature = "hdr")]
@@ -24,6 +28,8 @@ use libimg_codec::decode_jpeg;
 use libimg_codec::decode_png;
 #[cfg(feature = "pnm")]
 use libimg_codec::decode_pnm;
+#[cfg(feature = "psd")]
+use libimg_codec::decode_psd;
 #[cfg(feature = "qoi")]
 use libimg_codec::decode_qoi;
 #[cfg(feature = "tga")]
@@ -529,6 +535,12 @@ impl ImgContext {
             CodecFormat::Ico => decode_ico(src, &self.budget),
             #[cfg(feature = "avif")]
             CodecFormat::Avif => decode_avif(src, &self.budget),
+            #[cfg(feature = "farbfeld")]
+            CodecFormat::Farbfeld => decode_farbfeld(src, &self.budget),
+            #[cfg(feature = "dds")]
+            CodecFormat::Dds => decode_dds(src, &self.budget),
+            #[cfg(feature = "psd")]
+            CodecFormat::Psd => decode_psd(src, &self.budget),
             CodecFormat::Raw => Err(ImgError::unsupported(
                 "RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer",
                 None,
@@ -548,6 +560,9 @@ impl ImgContext {
                 feature = "hdr",
                 feature = "ico",
                 feature = "avif",
+                feature = "farbfeld",
+                feature = "dds",
+                feature = "psd",
             )))]
             other => Err(ImgError::unsupported(
                 format!("codec feature `{}` is not enabled", other.id()),

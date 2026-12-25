@@ -234,12 +234,19 @@ pub(crate) fn prepare_exif_for_encode_with_budget<'a>(
     feature = "webp",
     feature = "avif",
     feature = "tiff",
-    feature = "dng"
+    feature = "dng",
+    feature = "psd"
 ))]
 pub(crate) type ParsedExif = (Option<Orientation>, Option<Arc<[u8]>>);
 
 /// Validate and copy a raw EXIF blob under `budget`, returning `(orientation, exif_arc)`.
-#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "avif"))]
+#[cfg(any(
+    feature = "jpeg",
+    feature = "png",
+    feature = "webp",
+    feature = "avif",
+    feature = "psd"
+))]
 pub(crate) fn copy_exif_bounded(
     raw: &[u8],
     prior_meta_bytes: u64,

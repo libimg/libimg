@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Fast (`< 3s`), deterministic fuzz-seed and regression replay suite for `libimg-codec`
-//! and `libimg-raw`: covers all 14 container formats, `B1–B10` adversarial bombs,
+//! and `libimg-raw`: covers all 17 container formats, `B1–B10` adversarial bombs,
 //! truncated/inline DNG `OpcodeList1–3` (classic TIFF & BigTIFF, LE & BE), extreme aspect
 //! and metadata bombs, and replays every seed committed under `fuzz/corpus/{fuzz_probe,
 //! fuzz_decode,fuzz_dng_parse}`.
@@ -438,6 +438,26 @@ fn extreme_aspect_overflow_and_metadata_bombs_rejected() {
             build_exr_data_window(0, 0, 7, 7, Some((0, 4))),
         ),
         ("exr_nonmono_offsets", exr_nonmono),
+        (
+            "farbfeld_u32_max",
+            b"farbfeld\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF".to_vec(),
+        ),
+        (
+            "farbfeld_zero_dim",
+            b"farbfeld\x00\x00\x00\x00\x00\x00\x00\x01".to_vec(),
+        ),
+        ("dds_bad_dwsize", {
+            let mut d = vec![0u8; 128];
+            d[..4].copy_from_slice(b"DDS ");
+            d[4..8].copy_from_slice(&120u32.to_le_bytes());
+            d
+        }),
+        (
+            "psb_layer_u64_max",
+            b"8BPS\x00\x02\0\0\0\0\0\0\x00\x03\0\0\0\x01\0\0\0\x01\x00\x08\x00\x03\
+              \0\0\0\0\0\0\0\0\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"
+                .to_vec(),
+        ),
         ("empty", Vec::new()),
         ("single_nul", vec![0]),
         ("all_ff_64", vec![0xFF; 64]),
@@ -700,6 +720,29 @@ fn hdr_prefix_and_pnm_header_metadata_budget_regressions() {
             ..
         })
     ));
+
+    // Farbfeld (16B) and incomplete farbfeld/DDS/PSD prefixes must honor `max_metadata_bytes`.
+    for (prefix, limit) in [
+        (
+            b"farbfeld\x00\x00\x00\x01\x00\x00\x00\x01".as_slice(),
+            15u64,
+        ),
+        (b"farbfeld\x00\x00".as_slice(), 9u64),
+        (b"DDS \x7c\x00\x00\x00".as_slice(), 7u64),
+        (b"8BPS\x00\x01\0\0\0\0".as_slice(), 9u64),
+    ] {
+        let tight = ResourceBudget {
+            max_metadata_bytes: limit,
+            ..strict_fuzz_budget()
+        };
+        assert!(matches!(
+            check_container_prefix_preflight(prefix, false, &tight),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::MetadataBytes,
+                ..
+            })
+        ));
+    }
 }
 
 #[cfg(all(
@@ -718,17 +761,20 @@ fn hdr_prefix_and_pnm_header_metadata_budget_regressions() {
     feature = "hdr",
     feature = "ico",
     feature = "avif",
+    feature = "farbfeld",
+    feature = "dds",
+    feature = "psd",
 ))]
 mod all_formats {
     use super::*;
     use libimg_codec::{
         AvifBitDepth, AvifEncodeOptions, CodecFormat, GifDisposal, GifFrameInput, IcoEntryInput,
-        IcoPayloadFormat, decode_avif, decode_bmp, decode_dng, decode_exr, decode_gif,
-        decode_gif_frames, decode_hdr, decode_ico, decode_ico_entries, decode_jpeg, decode_png,
-        decode_pnm, decode_qoi, decode_tga, decode_tiff, decode_tiff_pages, decode_webp,
-        decode_webp_frames, encode_avif_with_options, encode_bmp, encode_exr, encode_gif_frames,
-        encode_hdr, encode_ico_entries, encode_pam, encode_png, encode_pnm, encode_qoi, encode_tga,
-        encode_tiff, encode_webp,
+        IcoPayloadFormat, decode_avif, decode_bmp, decode_dds, decode_dng, decode_exr,
+        decode_farbfeld, decode_gif, decode_gif_frames, decode_hdr, decode_ico, decode_ico_entries,
+        decode_jpeg, decode_png, decode_pnm, decode_psd, decode_qoi, decode_tga, decode_tiff,
+        decode_tiff_pages, decode_webp, decode_webp_frames, encode_avif_with_options, encode_bmp,
+        encode_dds, encode_exr, encode_farbfeld, encode_gif_frames, encode_hdr, encode_ico_entries,
+        encode_pam, encode_png, encode_pnm, encode_qoi, encode_tga, encode_tiff, encode_webp,
     };
     use libimg_core::{BitDepth, CfaPattern, ImageSpec, PixelFormat};
     use libimg_io::SliceSource;
@@ -769,6 +815,9 @@ mod all_formats {
             CodecFormat::Hdr => decode_hdr(bytes, budget),
             CodecFormat::Ico => decode_ico(bytes, budget),
             CodecFormat::Avif => decode_avif(bytes, budget),
+            CodecFormat::Farbfeld => decode_farbfeld(bytes, budget),
+            CodecFormat::Dds => decode_dds(bytes, budget),
+            CodecFormat::Psd => decode_psd(bytes, budget),
             CodecFormat::Raw => unreachable!("headerless RAW tested via unpack_raw_bayer"),
         }
     }
@@ -825,7 +874,7 @@ mod all_formats {
         encode_dng(&mosaic, &meta, &opts).unwrap()
     }
 
-    fn build_all_14_seeds() -> Vec<(&'static str, CodecFormat, usize, Vec<u8>)> {
+    fn build_all_17_seeds() -> Vec<(&'static str, CodecFormat, usize, Vec<u8>)> {
         let (w, h) = (8u32, 8u32);
         let rgba = random_rgba_u8(w, h, 0x55AA_1234);
         let rgba2 = random_rgba_u8(w, h, 0x55AA_5678);
@@ -995,13 +1044,69 @@ mod all_formats {
             ),
             ("ico", CodecFormat::Ico, 4, ico),
             ("avif", CodecFormat::Avif, 12, avif),
+            ("farbfeld", CodecFormat::Farbfeld, 8, {
+                let ff_spec =
+                    ImageSpec::new(rgba_spec.width, rgba_spec.height, PixelFormat::RGBA16).unwrap();
+                let ff_data: Vec<u8> = rgba
+                    .iter()
+                    .flat_map(|&b| (u16::from(b) * 257).to_ne_bytes())
+                    .collect();
+                encode_farbfeld(&ff_spec, &ff_data).unwrap()
+            }),
+            (
+                "dds_dx10_rgba8",
+                CodecFormat::Dds,
+                4,
+                encode_dds(&rgba_spec, &rgba).unwrap(),
+            ),
+            ("dds_bc7", CodecFormat::Dds, 4, {
+                let mut d = Vec::with_capacity(148 + 16);
+                d.extend_from_slice(b"DDS ");
+                for f in [124u32, 0x8_1007, 4, 4, 16, 0, 1] {
+                    d.extend_from_slice(&f.to_le_bytes());
+                }
+                d.extend_from_slice(&[0u8; 44]);
+                d.extend_from_slice(&32u32.to_le_bytes());
+                d.extend_from_slice(&4u32.to_le_bytes());
+                d.extend_from_slice(b"DX10");
+                d.extend_from_slice(&[0u8; 20]);
+                d.extend_from_slice(&0x1000u32.to_le_bytes());
+                d.extend_from_slice(&[0u8; 16]);
+                for f in [98u32, 3, 0, 1, 1] {
+                    d.extend_from_slice(&f.to_le_bytes());
+                }
+                d.extend_from_slice(&[
+                    0x40, 0x55, 0xAA, 0x33, 0xCC, 0x11, 0xEE, 0x77, 0x10, 0x32, 0x54, 0x76, 0x98,
+                    0xBA, 0xDC, 0xFE,
+                ]);
+                d
+            }),
+            ("psd_zip", CodecFormat::Psd, 4, {
+                let mut planar = Vec::with_capacity(rgba.len());
+                for ch in 0..4 {
+                    for px in rgba.as_chunks::<4>().0 {
+                        planar.push(px[ch]);
+                    }
+                }
+                let z = zlib_compress(&planar);
+                let mut p = Vec::with_capacity(40 + z.len());
+                p.extend_from_slice(b"8BPS\x00\x01\0\0\0\0\0\0\x00\x04");
+                p.extend_from_slice(&rgba_spec.height.to_be_bytes());
+                p.extend_from_slice(&rgba_spec.width.to_be_bytes());
+                p.extend_from_slice(&8u16.to_be_bytes());
+                p.extend_from_slice(&3u16.to_be_bytes());
+                p.extend_from_slice(&[0u8; 12]);
+                p.extend_from_slice(&2u16.to_be_bytes());
+                p.extend_from_slice(&z);
+                p
+            }),
         ]
     }
 
     #[test]
-    fn all_14_formats_truncation_and_deterministic_mutation_sweep() {
+    fn all_17_formats_truncation_and_deterministic_mutation_sweep() {
         let budget = strict_fuzz_budget();
-        let seeds = build_all_14_seeds();
+        let seeds = build_all_17_seeds();
 
         for (idx, (name, fmt, prefix, bytes)) in seeds.iter().enumerate() {
             // Baseline valid seed must decode cleanly and honor budget.
@@ -1203,6 +1308,9 @@ mod all_formats {
             CodecFormat::Hdr,
             CodecFormat::Ico,
             CodecFormat::Avif,
+            CodecFormat::Farbfeld,
+            CodecFormat::Dds,
+            CodecFormat::Psd,
         ];
 
         for (name, bytes) in read_corpus_dir("fuzz_decode") {
@@ -1211,7 +1319,7 @@ mod all_formats {
                 exercise_multi(fmt, &bytes, &budget, &name);
             }
             if let Some((&sel, tail)) = bytes.split_first() {
-                let fmt = all_fmts[(sel as usize & 0x0F) % all_fmts.len()];
+                let fmt = all_fmts[(sel as usize & 0x1F) % all_fmts.len()];
                 let active = if sel & 0x80 != 0 { &tight } else { &budget };
                 let target = if sel & 0x40 != 0 { &bytes[..] } else { tail };
                 if let Ok(img) = decode_explicit(fmt, target, active) {

@@ -18,8 +18,8 @@ pub const MAX_STREAM_FUZZ_INPUT_BYTES: usize = 256 * 1024;
 /// Hard input cap for raw DAG / MCP text fuzzing.
 pub const MAX_AGENT_FUZZ_INPUT_BYTES: usize = 64 * 1024;
 
-/// All 14 self-describing container formats (excluding headerless `CodecFormat::Raw`).
-pub const CONTAINER_FORMATS: [CodecFormat; 14] = [
+/// All 17 self-describing container formats (excluding headerless `CodecFormat::Raw`).
+pub const CONTAINER_FORMATS: [CodecFormat; 17] = [
     CodecFormat::Png,
     CodecFormat::Jpeg,
     CodecFormat::Pnm,
@@ -34,6 +34,9 @@ pub const CONTAINER_FORMATS: [CodecFormat; 14] = [
     CodecFormat::Hdr,
     CodecFormat::Ico,
     CodecFormat::Avif,
+    CodecFormat::Farbfeld,
+    CodecFormat::Dds,
+    CodecFormat::Psd,
 ];
 
 /// Strict default fuzz budget (`max_dims <= 2048x2048`, `max_live_bytes <= 16 MiB`).

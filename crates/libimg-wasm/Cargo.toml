@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["web_default"]
 minimal = ["png", "jpeg"]
 web_default = ["minimal", "webp", "gif", "qoi", "pnm"]
-full_raw_hdr = ["web_default", "exr", "tiff", "dng", "raw", "bmp", "tga", "hdr", "ico", "avif"]
+full_raw_hdr = ["web_default", "exr", "tiff", "dng", "raw", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
 
 png = ["libimg/png", "libimg-codec/png"]
 jpeg = ["libimg/jpeg", "libimg-codec/jpeg"]
@@ -31,6 +31,9 @@ tga = ["libimg/tga", "libimg-codec/tga"]
 hdr = ["libimg/hdr", "libimg-codec/hdr"]
 ico = ["bmp", "png", "libimg/ico", "libimg-codec/ico"]
 avif = ["libimg/avif", "libimg-codec/avif"]
+farbfeld = ["libimg/farbfeld", "libimg-codec/farbfeld"]
+dds = ["libimg/dds", "libimg-codec/dds"]
+psd = ["libimg/psd", "libimg-codec/psd"]
 
 [dependencies]
 libimg = { path = "../libimg", default-features = false }

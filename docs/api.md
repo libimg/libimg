@@ -72,11 +72,14 @@ Note: TGA 2.0 detection relies on its trailing 26-byte footer (`TRUEVISION-XFILE
 | `Hdr` | `hdr` | `hdr`, `rgbe`, `pic` | Yes | Yes | Bounded buffer | No | `TierCSequential` | 32 |
 | `Ico` | `ico` (`bmp`+`png`) | `ico` | Yes (+ `decode_ico_entries`) | Yes (+ `encode_ico_entries`) | Bounded buffer | No | `TierBStrip1D` | 8 |
 | `Avif` | `avif` | `avif` | Yes | Yes (+ `encode_avif_with_options`) | Bounded buffer | No | `TierCMinusMultiPass` | 10 |
+| `Farbfeld` | `farbfeld` | `ff` | Yes (RGBA16) | Yes (RGBA16) | Yes | No | `TierBStrip1D` | 16 |
+| `Dds` | `dds` | `dds` | Yes (DX9/DX10, BC1–BC5, BC7) | Yes (RGBA8/16F/32F) | Bounded buffer | No | `TierATile2D` | 32 |
+| `Psd` | `psd` | `psd`, `psb` | Yes (flattened composite) | No | Bounded buffer | No | `TierCMinusMultiPass` | 32 |
 | `Raw` | `raw` | *(none)* | `unpack_raw_bayer` | `pack_raw_bayer` | — | No | `TierBStrip1D` | 16 |
 
 Notes:
 - `save` on `.pbm` maps to `CodecFormat::Pnm` and encodes via `encode_pnm` (`P5` for integer `Gray`, `P6` for integer `Rgb`, `P7` PAM otherwise). Use `encode_pam` to force `P7`.
-- `save` on `.jpg`/`.jpeg` maps to `CodecFormat::Jpeg` and returns `ImgError::UnsupportedFeature` because the built-in JPEG codec is decode-only.
+- `save` on `.jpg`/`.jpeg` maps to `CodecFormat::Jpeg` and `save` on `.psd`/`.psb` maps to `CodecFormat::Psd`; both return `ImgError::UnsupportedFeature` because those built-in codecs are decode-only.
 - Resident `ByteSource`s (`as_slice() == Some(_)`) always decode zero-copy in `decode_source`.
 
 ### `DecodedImage`

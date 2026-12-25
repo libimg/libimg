@@ -181,6 +181,8 @@ pub use stream::{
     execute_stream_pipeline, execute_stream_to_format,
 };
 
+#[cfg(feature = "psd")]
+pub use libimg_codec::decode_psd;
 #[cfg(feature = "avif")]
 pub use libimg_codec::{
     AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_gain_map,
@@ -215,10 +217,14 @@ pub use libimg_codec::{PnmKind, decode_pnm, encode_pam, encode_pnm};
 pub use libimg_codec::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
 #[cfg(feature = "bmp")]
 pub use libimg_codec::{decode_bmp, encode_bmp};
+#[cfg(feature = "dds")]
+pub use libimg_codec::{decode_dds, encode_dds};
 #[cfg(feature = "dng")]
 pub use libimg_codec::{decode_dng, develop_dng, encode_dng};
 #[cfg(feature = "exr")]
 pub use libimg_codec::{decode_exr, encode_exr};
+#[cfg(feature = "farbfeld")]
+pub use libimg_codec::{decode_farbfeld, encode_farbfeld};
 #[cfg(feature = "hdr")]
 pub use libimg_codec::{decode_hdr, encode_hdr};
 #[cfg(feature = "png")]

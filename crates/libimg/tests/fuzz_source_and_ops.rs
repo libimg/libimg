@@ -447,13 +447,16 @@ fn replay_fuzz_decode_source_corpus() {
     feature = "hdr",
     feature = "ico",
     feature = "avif",
+    feature = "farbfeld",
+    feature = "dds",
+    feature = "psd",
 ))]
 mod streaming_parity {
     use super::*;
     use libimg::codec::{
-        AvifBitDepth, AvifEncodeOptions, encode_avif_with_options, encode_bmp, encode_exr,
-        encode_gif, encode_hdr, encode_ico, encode_png, encode_pnm, encode_qoi, encode_tga,
-        encode_tiff, encode_webp,
+        AvifBitDepth, AvifEncodeOptions, encode_avif_with_options, encode_bmp, encode_dds,
+        encode_exr, encode_farbfeld, encode_gif, encode_hdr, encode_ico, encode_png, encode_pnm,
+        encode_qoi, encode_tga, encode_tiff, encode_webp,
     };
     use libimg::core::{BitDepth, CfaPattern};
     use libimg::raw::{RawMosaicBuffer, encode_dng_simple};
@@ -462,7 +465,7 @@ mod streaming_parity {
     use libimg_test::generators::random_rgba_u8;
 
     #[test]
-    fn chunked_stream_parity_across_all_14_formats_and_forged_lengths() {
+    fn chunked_stream_parity_across_all_17_formats_and_forged_lengths() {
         let budget = strict_fuzz_budget();
         let ctx = ImgContext::new(budget.clone()).unwrap();
         let (w, h) = (8u32, 8u32);
@@ -518,6 +521,30 @@ mod streaming_parity {
                 )
                 .unwrap(),
             ),
+            ("farbfeld", {
+                let ff_spec = ImageSpec::new(w, h, PixelFormat::RGBA16).unwrap();
+                let ff_data: Vec<u8> = rgba
+                    .iter()
+                    .flat_map(|&b| (u16::from(b) * 257).to_ne_bytes())
+                    .collect();
+                encode_farbfeld(&ff_spec, &ff_data).unwrap()
+            }),
+            ("dds", encode_dds(&rgba_spec, &rgba).unwrap()),
+            ("psd", {
+                let mut psd = Vec::with_capacity(40 + rgb.len());
+                psd.extend_from_slice(b"8BPS\x00\x01\0\0\0\0\0\0\x00\x03");
+                psd.extend_from_slice(&h.to_be_bytes());
+                psd.extend_from_slice(&w.to_be_bytes());
+                psd.extend_from_slice(&8u16.to_be_bytes());
+                psd.extend_from_slice(&3u16.to_be_bytes());
+                psd.extend_from_slice(&[0u8; 14]);
+                for ch in 0..3 {
+                    for px in rgb.as_chunks::<3>().0 {
+                        psd.push(px[ch]);
+                    }
+                }
+                psd
+            }),
         ];
 
         for (name, bytes) in &samples {

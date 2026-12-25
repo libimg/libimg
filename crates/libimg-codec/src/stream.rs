@@ -1,4 +1,9 @@
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 use std::io::BufRead;
 #[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 use std::io::BufWriter;
@@ -25,7 +30,12 @@ use libimg_core::{Primaries, TransferFn};
 
 use crate::{CodecFormat, preflight};
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 const STREAM_BUF_CAP: usize = 64 * 1024;
 
 /// Shared atomic byte counter + budget cap for streaming readers.
@@ -90,7 +100,12 @@ impl<R: Read> BudgetedRead<R> {
         }
     }
 
-    #[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+    #[cfg(any(
+        feature = "png",
+        feature = "pnm",
+        feature = "qoi",
+        feature = "farbfeld"
+    ))]
     fn with_initial(inner: R, initial_bytes: u64, max_bytes_read: u64) -> Self {
         Self {
             inner,
@@ -146,14 +161,24 @@ impl<R: Read + Seek> Seek for BudgetedRead<R> {
 }
 
 /// Chains an in-memory leading header prefix (<= 64 KiB) with the remaining `R: Read` stream.
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 struct PrefixAndRest<R> {
     prefix: Vec<u8>,
     pos: usize,
     rest: R,
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 impl<R: Read> PrefixAndRest<R> {
     fn new(prefix: Vec<u8>, start_pos: usize, rest: R) -> Self {
         Self {
@@ -164,7 +189,12 @@ impl<R: Read> PrefixAndRest<R> {
     }
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 impl<R: Read> Read for PrefixAndRest<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos < self.prefix.len() {
@@ -182,7 +212,12 @@ impl<R: Read> Read for PrefixAndRest<R> {
 }
 
 /// Bounded [`BufRead`] + non-backward [`Seek`] wrapper over [`BudgetedRead`] for streaming codecs.
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 struct BudgetedBufRead<R> {
     inner: BudgetedRead<PrefixAndRest<R>>,
     buf: Vec<u8>,
@@ -191,7 +226,12 @@ struct BudgetedBufRead<R> {
     delivered: u64,
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 impl<R: Read> BudgetedBufRead<R> {
     fn new(inner: BudgetedRead<PrefixAndRest<R>>, buf_cap: usize) -> Self {
         let cap = buf_cap.clamp(4096, STREAM_BUF_CAP);
@@ -211,13 +251,13 @@ impl<R: Read> BudgetedBufRead<R> {
     }
 
     #[inline]
-    #[cfg(any(feature = "pnm", feature = "qoi"))]
+    #[cfg(any(feature = "pnm", feature = "qoi", feature = "farbfeld"))]
     fn bytes_read(&self) -> u64 {
         self.inner.bytes_read()
     }
 
     #[inline]
-    #[cfg(any(feature = "pnm", feature = "qoi"))]
+    #[cfg(any(feature = "pnm", feature = "qoi", feature = "farbfeld"))]
     fn read_u8_opt(&mut self) -> ImgResult<Option<u8>> {
         let avail = self.fill_buf_img()?;
         if avail.is_empty() {
@@ -235,7 +275,7 @@ impl<R: Read> BudgetedBufRead<R> {
             .ok_or_else(|| ImgError::malformed("unexpected EOF in stream", Some(self.bytes_read())))
     }
 
-    #[cfg(any(feature = "pnm", feature = "qoi"))]
+    #[cfg(any(feature = "pnm", feature = "qoi", feature = "farbfeld"))]
     fn fill_buf_img(&mut self) -> ImgResult<&[u8]> {
         if self.pos >= self.filled {
             self.pos = 0;
@@ -259,7 +299,7 @@ impl<R: Read> BudgetedBufRead<R> {
         Ok(&self.buf[self.pos..self.filled])
     }
 
-    #[cfg(any(feature = "pnm", feature = "qoi"))]
+    #[cfg(any(feature = "pnm", feature = "qoi", feature = "farbfeld"))]
     fn read_exact_img(&mut self, mut dst: &mut [u8]) -> ImgResult<()> {
         while !dst.is_empty() {
             let avail = self.fill_buf_img()?;
@@ -278,7 +318,12 @@ impl<R: Read> BudgetedBufRead<R> {
     }
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 impl<R: Read> Read for BudgetedBufRead<R> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         if self.pos < self.filled {
@@ -302,7 +347,12 @@ impl<R: Read> Read for BudgetedBufRead<R> {
     }
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 impl<R: Read> BufRead for BudgetedBufRead<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.pos >= self.filled {
@@ -329,7 +379,12 @@ impl<R: Read> BufRead for BudgetedBufRead<R> {
     }
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 impl<R: Read> Seek for BudgetedBufRead<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         match pos {
@@ -410,7 +465,12 @@ fn read_preflight_window<R: Read>(
     Ok((head, is_complete, report))
 }
 
-#[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
+#[cfg(any(
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "farbfeld"
+))]
 #[inline]
 fn stream_buf_cap_for_budget(budget: &ResourceBudget) -> usize {
     if budget.max_live_bytes <= (STREAM_BUF_CAP as u64) * 2 {
@@ -459,7 +519,7 @@ pub trait RowDecoder {
     }
 }
 
-/// Row-streaming decoder over any `R: Read` (`PNG`, `PNM`/`PAM`, `QOI`).
+/// Row-streaming decoder over any `R: Read` (`PNG`, `PNM`/`PAM`, `QOI`, `farbfeld`).
 pub enum StreamRowDecoder<R: Read> {
     #[cfg(feature = "png")]
     Png(Box<PngRowDecoder<R>>),
@@ -467,7 +527,14 @@ pub enum StreamRowDecoder<R: Read> {
     Pnm(Box<PnmRowDecoder<R>>),
     #[cfg(feature = "qoi")]
     Qoi(Box<QoiRowDecoder<R>>),
-    #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+    #[cfg(feature = "farbfeld")]
+    Farbfeld(Box<FarbfeldRowDecoder<R>>),
+    #[cfg(not(any(
+        feature = "png",
+        feature = "pnm",
+        feature = "qoi",
+        feature = "farbfeld"
+    )))]
     #[doc(hidden)]
     _Disabled(std::convert::Infallible, std::marker::PhantomData<R>),
 }
@@ -481,7 +548,14 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => &d.spec,
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => &d.spec,
-            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            #[cfg(feature = "farbfeld")]
+            Self::Farbfeld(d) => &d.spec,
+            #[cfg(not(any(
+                feature = "png",
+                feature = "pnm",
+                feature = "qoi",
+                feature = "farbfeld"
+            )))]
             Self::_Disabled(never, _) => match *never {},
         }
     }
@@ -494,7 +568,14 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => &d.capabilities,
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => &d.capabilities,
-            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            #[cfg(feature = "farbfeld")]
+            Self::Farbfeld(d) => &d.capabilities,
+            #[cfg(not(any(
+                feature = "png",
+                feature = "pnm",
+                feature = "qoi",
+                feature = "farbfeld"
+            )))]
             Self::_Disabled(never, _) => match *never {},
         }
     }
@@ -507,7 +588,14 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => d.bytes_read(),
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => d.bytes_read(),
-            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            #[cfg(feature = "farbfeld")]
+            Self::Farbfeld(d) => d.bytes_read(),
+            #[cfg(not(any(
+                feature = "png",
+                feature = "pnm",
+                feature = "qoi",
+                feature = "farbfeld"
+            )))]
             Self::_Disabled(never, _) => match *never {},
         }
     }
@@ -520,7 +608,14 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => d.read_next_row(dst),
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => d.read_next_row(dst),
-            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            #[cfg(feature = "farbfeld")]
+            Self::Farbfeld(d) => d.read_next_row(dst),
+            #[cfg(not(any(
+                feature = "png",
+                feature = "pnm",
+                feature = "qoi",
+                feature = "farbfeld"
+            )))]
             Self::_Disabled(never, _) => {
                 let _ = dst;
                 match *never {}
@@ -536,7 +631,14 @@ impl<R: Read> RowDecoder for StreamRowDecoder<R> {
             Self::Pnm(d) => d.finish(),
             #[cfg(feature = "qoi")]
             Self::Qoi(d) => d.finish(),
-            #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+            #[cfg(feature = "farbfeld")]
+            Self::Farbfeld(d) => d.finish(),
+            #[cfg(not(any(
+                feature = "png",
+                feature = "pnm",
+                feature = "qoi",
+                feature = "farbfeld"
+            )))]
             Self::_Disabled(never, _) => match *never {},
         }
     }
@@ -593,7 +695,8 @@ impl<R: Read + Seek> RowDecoder for SeekableStreamRowDecoder<R> {
 
 /// Open a bounded-memory row-streaming decoder from any `R: Read`.
 ///
-/// Runs `< 64 KiB` preflight before allocating any row buffer. Supports `PNG`, `PNM`/`PAM`, and `QOI`.
+/// Runs `< 64 KiB` preflight before allocating any row buffer. Supports `PNG`, `PNM`/`PAM`,
+/// `QOI`, and `farbfeld`.
 pub fn open_stream_decoder<R: Read>(
     mut reader: R,
     budget: &ResourceBudget,
@@ -611,7 +714,12 @@ fn open_stream_decoder_from_head<R: Read>(
 ) -> ImgResult<StreamRowDecoder<R>> {
     #[cfg(not(feature = "png"))]
     let _ = is_complete;
-    #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
+    #[cfg(not(any(
+        feature = "png",
+        feature = "pnm",
+        feature = "qoi",
+        feature = "farbfeld"
+    )))]
     let _ = (head, reader, budget);
 
     match report.container {
@@ -629,6 +737,11 @@ fn open_stream_decoder_from_head<R: Read>(
         preflight::ContainerKind::Qoi => {
             let dec = QoiRowDecoder::from_head(head, reader, budget)?;
             Ok(StreamRowDecoder::Qoi(Box::new(dec)))
+        }
+        #[cfg(feature = "farbfeld")]
+        preflight::ContainerKind::Farbfeld => {
+            let dec = FarbfeldRowDecoder::from_head(head, reader, budget)?;
+            Ok(StreamRowDecoder::Farbfeld(Box::new(dec)))
         }
         preflight::ContainerKind::Tiff => Err(ImgError::unsupported(
             "TIFF strip streaming requires Read + Seek; use open_seekable_stream_decoder",
@@ -1170,6 +1283,99 @@ impl<R: Read> PnmRowDecoder<R> {
                 u64::from(self.rows_read),
             ));
         }
+        Ok(())
+    }
+}
+
+/// Bounded-memory row-streaming decoder for farbfeld (`RGBA16`) streams.
+#[cfg(feature = "farbfeld")]
+pub struct FarbfeldRowDecoder<R: Read> {
+    reader: BudgetedBufRead<R>,
+    spec: ImageSpec,
+    capabilities: DecodeCapabilities,
+    row_bytes: usize,
+    rows_read: u32,
+    finished: bool,
+}
+
+#[cfg(feature = "farbfeld")]
+impl<R: Read> FarbfeldRowDecoder<R> {
+    fn from_head(head: Vec<u8>, rest: R, budget: &ResourceBudget) -> ImgResult<Self> {
+        let prefix_stream = PrefixAndRest::new(head, 0, rest);
+        let budgeted = BudgetedRead::with_initial(prefix_stream, 0, budget.max_bytes_read);
+        let mut reader = BudgetedBufRead::new(budgeted, stream_buf_cap_for_budget(budget));
+
+        let mut hdr = [0u8; preflight::FARBFELD_HEADER_BYTES];
+        reader.read_exact_img(&mut hdr)?;
+        if &hdr[..8] != b"farbfeld" {
+            return Err(ImgError::malformed("invalid farbfeld magic", Some(0)));
+        }
+        budget.check_metadata_bytes(preflight::FARBFELD_HEADER_BYTES as u64)?;
+        let width = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let height = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+        let pixels = budget.check_dimensions(width, height)?;
+        let _ = pixels
+            .checked_mul(8)
+            .ok_or_else(|| ImgError::overflow("farbfeld_live_bytes", Some(pixels), Some(8)))?;
+
+        let (spec, capabilities) = crate::farbfeld::farbfeld_spec_and_caps(width, height)?;
+        let row_bytes = spec.row_bytes()?;
+        budget.check_alloc_bytes(row_bytes as u64)?;
+
+        Ok(Self {
+            reader,
+            spec,
+            capabilities,
+            row_bytes,
+            rows_read: 0,
+            finished: false,
+        })
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.reader.bytes_read()
+    }
+
+    fn read_next_row(&mut self, dst: &mut [u8]) -> ImgResult<bool> {
+        if self.rows_read >= self.spec.height {
+            return Ok(false);
+        }
+        if dst.len() != self.row_bytes {
+            return Err(ImgError::malformed_bounds(
+                "farbfeld row destination buffer length mismatch",
+                None,
+                self.row_bytes as u64,
+                dst.len() as u64,
+            ));
+        }
+        self.reader.read_exact_img(dst)?;
+        crate::farbfeld::be_u16_to_ne_in_place(dst);
+        self.rows_read += 1;
+        Ok(true)
+    }
+
+    fn finish(&mut self) -> ImgResult<()> {
+        if self.finished {
+            return Ok(());
+        }
+        if self.rows_read < self.spec.height {
+            return Err(ImgError::malformed_bounds(
+                "farbfeld stream finished before reading all scanlines",
+                Some(self.bytes_read()),
+                u64::from(self.spec.height),
+                u64::from(self.rows_read),
+            ));
+        }
+        if self.reader.read_u8_opt()?.is_some() {
+            let expected = (self.row_bytes as u64) * u64::from(self.spec.height);
+            return Err(ImgError::malformed_bounds(
+                "trailing bytes after farbfeld pixel payload",
+                Some(preflight::FARBFELD_HEADER_BYTES as u64 + expected),
+                expected,
+                expected.saturating_add(1),
+            ));
+        }
+        self.finished = true;
         Ok(())
     }
 }

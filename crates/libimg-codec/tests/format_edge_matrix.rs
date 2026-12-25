@@ -13,13 +13,18 @@
     feature = "hdr",
     feature = "ico",
     feature = "avif",
+    feature = "farbfeld",
+    feature = "dds",
+    feature = "psd",
 ))]
 #![forbid(unsafe_code)]
 
-//! Canonical format-edge matrix across all 14 decodable container families
-//! (`PNG`, `JPEG`, `TIFF`/`BigTIFF`, `WebP`, `OpenEXR`, `GIF`, `BMP`, `TGA`,
-//! `HDR`, `ICO`, `AVIF`, `PNM`/`PAM`, `QOI`, `DNG`) plus `JXL` container
-//! preflight/unsupported handling and non-seekable chunked stream parity.
+//! Canonical format-edge matrix across all 17 decodable container families
+//! (18 built-in codec families with headerless packed RAW Bayer):
+//! `PNG`, `JPEG`, `TIFF`/`BigTIFF`, `WebP`, `OpenEXR`, `GIF`, `BMP`, `TGA`,
+//! `HDR`, `ICO`, `AVIF`, `PNM`/`PAM`, `QOI`, `DNG`, `farbfeld`, `DDS`, and
+//! `PSD`/`PSB`, plus `JXL` container preflight/unsupported handling and
+//! non-seekable chunked stream parity.
 
 mod common;
 
@@ -48,9 +53,9 @@ use libimg_codec::{
     decode_auto, decode_avif, decode_bmp, decode_dng, decode_exr, decode_gif, decode_gif_frames,
     decode_hdr, decode_ico, decode_ico_entries, decode_jpeg, decode_png, decode_pnm, decode_qoi,
     decode_tga, decode_tiff, decode_tiff_pages, decode_webp, decode_webp_frames, develop_dng,
-    encode_avif_with_options, encode_bmp, encode_dng, encode_exr, encode_gif, encode_hdr,
-    encode_ico_entries, encode_png, encode_pnm, encode_qoi, encode_tga, encode_tiff, encode_webp,
-    sniff_container,
+    encode_avif_with_options, encode_bmp, encode_dds, encode_dng, encode_exr, encode_farbfeld,
+    encode_gif, encode_hdr, encode_ico_entries, encode_png, encode_pnm, encode_qoi, encode_tga,
+    encode_tiff, encode_webp, sniff_container,
 };
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, CfaPattern, ChannelLayout, Cicp, ImageSpec, ImgError,
@@ -2380,7 +2385,7 @@ fn edge_pnm_qoi_dng_and_jxl_containers() {
 }
 
 #[test]
-fn edge_non_seekable_chunked_stream_parity_all_14_families() {
+fn edge_non_seekable_chunked_stream_parity_all_17_families() {
     let budget = ResourceBudget::default();
     let mut rng = SplitMix64::new(0xE900);
     let (w, h) = (9u32, 7u32);
@@ -2479,16 +2484,51 @@ fn edge_non_seekable_chunked_stream_parity_all_14_families() {
             CodecFormat::Dng,
             libimg_raw::encode_dng_simple(&mosaic).unwrap(),
         ),
+        (CodecFormat::Farbfeld, {
+            let ff_spec =
+                ImageSpec::new(rgba_spec.width, rgba_spec.height, PixelFormat::RGBA16).unwrap();
+            let ff_data: Vec<u8> = rgba_data
+                .iter()
+                .flat_map(|&b| (u16::from(b) * 257).to_ne_bytes())
+                .collect();
+            encode_farbfeld(&ff_spec, &ff_data).unwrap()
+        }),
+        (
+            CodecFormat::Dds,
+            encode_dds(&rgba_spec, &rgba_data).unwrap(),
+        ),
+        (CodecFormat::Psd, {
+            let mut psd = Vec::with_capacity(40 + rgb_data.len());
+            psd.extend_from_slice(b"8BPS");
+            psd.extend_from_slice(&1u16.to_be_bytes());
+            psd.extend_from_slice(&[0u8; 6]);
+            psd.extend_from_slice(&3u16.to_be_bytes());
+            psd.extend_from_slice(&rgb_spec.height.to_be_bytes());
+            psd.extend_from_slice(&rgb_spec.width.to_be_bytes());
+            psd.extend_from_slice(&8u16.to_be_bytes());
+            psd.extend_from_slice(&3u16.to_be_bytes());
+            psd.extend_from_slice(&[0u8; 12]); // empty color mode, resources, layer/mask
+            psd.extend_from_slice(&0u16.to_be_bytes()); // Raw
+            for ch in 0..3 {
+                for px in rgb_data.as_chunks::<3>().0 {
+                    psd.push(px[ch]);
+                }
+            }
+            psd
+        }),
     ];
-    assert_eq!(families.len(), 14);
+    assert_eq!(families.len(), 17);
 
     for (fmt, bytes) in &families {
         let (got_fmt, expected) = decode_auto(bytes, &budget).unwrap();
         assert_eq!(got_fmt, *fmt);
         for chunk in [1usize, 7, 63, 4096] {
-            let lbl = format!("stream14 {fmt:?}");
+            let lbl = format!("stream17 {fmt:?}");
             assert_chunked_source_parity(bytes, *fmt, &expected, &budget, chunk, &lbl);
-            if matches!(fmt, CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Qoi) {
+            if matches!(
+                fmt,
+                CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Qoi | CodecFormat::Farbfeld
+            ) {
                 assert_row_stream_parity(bytes, &expected, &budget, chunk, 5, &lbl);
             }
         }
@@ -2518,4 +2558,130 @@ fn edge_non_seekable_chunked_stream_parity_all_14_families() {
     assert!(big_tiff.len() > PREFLIGHT_HEADER_WINDOW);
     let expected_tiff = decode_tiff(&big_tiff, &budget).unwrap();
     assert_seekable_stream_parity(&big_tiff, &expected_tiff, &budget, 509, "big64k tiff");
+
+    // > 64 KiB farbfeld, DDS, and PSD crossing PREFLIGHT_HEADER_WINDOW.
+    let big_ff_spec = ImageSpec::new(lw, lh, PixelFormat::RGBA16).unwrap();
+    let big_ff_data: Vec<u8> = big_rgba
+        .iter()
+        .flat_map(|&b| (u16::from(b) * 257).to_ne_bytes())
+        .collect();
+    let big_ff = encode_farbfeld(&big_ff_spec, &big_ff_data).unwrap();
+    assert!(big_ff.len() > PREFLIGHT_HEADER_WINDOW);
+    let (_, expected_ff) = decode_auto(&big_ff, &budget).unwrap();
+    assert_chunked_source_parity(
+        &big_ff,
+        CodecFormat::Farbfeld,
+        &expected_ff,
+        &budget,
+        1021,
+        "big64k ff",
+    );
+    assert_row_stream_parity(&big_ff, &expected_ff, &budget, 317, 7, "big64k ff");
+
+    let big_dds = encode_dds(&big_spec, &big_rgba).unwrap();
+    assert!(big_dds.len() > PREFLIGHT_HEADER_WINDOW);
+    let (_, expected_dds) = decode_auto(&big_dds, &budget).unwrap();
+    assert_chunked_source_parity(
+        &big_dds,
+        CodecFormat::Dds,
+        &expected_dds,
+        &budget,
+        1021,
+        "big64k dds",
+    );
+
+    let mut big_psd = Vec::with_capacity(40 + big_rgba.len());
+    big_psd.extend_from_slice(b"8BPS\x00\x01\0\0\0\0\0\0\x00\x04");
+    big_psd.extend_from_slice(&lh.to_be_bytes());
+    big_psd.extend_from_slice(&lw.to_be_bytes());
+    big_psd.extend_from_slice(&8u16.to_be_bytes());
+    big_psd.extend_from_slice(&3u16.to_be_bytes());
+    big_psd.extend_from_slice(&[0u8; 14]); // empty sections + Raw compression
+    for ch in 0..4 {
+        for px in big_rgba.as_chunks::<4>().0 {
+            big_psd.push(px[ch]);
+        }
+    }
+    assert!(big_psd.len() > PREFLIGHT_HEADER_WINDOW);
+    let (_, expected_psd) = decode_auto(&big_psd, &budget).unwrap();
+    assert_chunked_source_parity(
+        &big_psd,
+        CodecFormat::Psd,
+        &expected_psd,
+        &budget,
+        1021,
+        "big64k psd",
+    );
+}
+
+#[test]
+fn farbfeld_dds_psd_edge_dimensions_and_registry_matrix() {
+    let budget = ResourceBudget::default();
+    let mut reg = libimg_core::CodecRegistry::new();
+    libimg_codec::register_builtin_codecs(&mut reg).unwrap();
+    #[cfg(feature = "raw")]
+    assert_eq!(reg.list().len(), 18, "expected all 18 built-in codecs");
+
+    // Odd/non-multiple-of-4/1x1/prime dimensions for farbfeld, DDS (RGBA8 + BC1), and PSD/PSB.
+    for (w, h) in [(1u32, 1), (1, 7), (7, 1), (3, 5), (17, 13)] {
+        let px = (w * h) as usize;
+        let rgba16: Vec<u8> = (0..px * 4)
+            .flat_map(|i| ((i as u16).wrapping_mul(0x1357)).to_ne_bytes())
+            .collect();
+        let ff_spec = ImageSpec::new(w, h, PixelFormat::RGBA16).unwrap();
+        let ff = encode_farbfeld(&ff_spec, &rgba16).unwrap();
+        assert_eq!(sniff_container(&ff), ContainerKind::Farbfeld);
+        let (fmt, dec) = decode_auto(&ff, &budget).unwrap();
+        assert_eq!(fmt, CodecFormat::Farbfeld);
+        assert_eq!(dec.dimensions(), (w, h));
+        assert_eq!(dec.data, rgba16);
+
+        let rgba8: Vec<u8> = (0..px * 4).map(|i| (i * 37 + 11) as u8).collect();
+        let dds_spec = ImageSpec::new(w, h, PixelFormat::RGBA8).unwrap();
+        let dds = encode_dds(&dds_spec, &rgba8).unwrap();
+        assert_eq!(sniff_container(&dds), ContainerKind::Dds);
+        let (fmt, dec) = decode_auto(&dds, &budget).unwrap();
+        assert_eq!(fmt, CodecFormat::Dds);
+        assert_eq!(dec.dimensions(), (w, h));
+        assert_eq!(dec.data, rgba8);
+
+        // Non-multiple-of-4 DDS BC1 (DXT1) solid white (0xFFFF) clipped to (w, h).
+        let bc1_blocks = (w.div_ceil(4) * h.div_ceil(4)) as usize;
+        let bc1_len = bc1_blocks * 8;
+        let mut bc1 = Vec::with_capacity(128 + bc1_len);
+        bc1.extend_from_slice(b"DDS ");
+        for f in [124u32, 0x8_1007, h, w, bc1_len as u32, 0, 1] {
+            bc1.extend_from_slice(&f.to_le_bytes());
+        }
+        bc1.extend_from_slice(&[0u8; 44]);
+        bc1.extend_from_slice(&32u32.to_le_bytes());
+        bc1.extend_from_slice(&4u32.to_le_bytes());
+        bc1.extend_from_slice(b"DXT1");
+        bc1.extend_from_slice(&[0u8; 20]);
+        bc1.extend_from_slice(&0x1000u32.to_le_bytes());
+        bc1.extend_from_slice(&[0u8; 16]);
+        for _ in 0..bc1_blocks {
+            bc1.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00, 0, 0, 0, 0]);
+        }
+        let (fmt, dec_bc1) = decode_auto(&bc1, &budget).unwrap();
+        assert_eq!(fmt, CodecFormat::Dds);
+        assert_eq!(dec_bc1.dimensions(), (w, h));
+        assert_eq!(dec_bc1.data, vec![255u8; px * 4]);
+
+        // PSB v2 Grayscale 8-bit Raw.
+        let gray: Vec<u8> = (0..px).map(|i| (i * 53) as u8).collect();
+        let mut psb = Vec::with_capacity(44 + px);
+        psb.extend_from_slice(b"8BPS\x00\x02\0\0\0\0\0\0\x00\x01");
+        psb.extend_from_slice(&h.to_be_bytes());
+        psb.extend_from_slice(&w.to_be_bytes());
+        psb.extend_from_slice(&8u16.to_be_bytes());
+        psb.extend_from_slice(&1u16.to_be_bytes());
+        psb.extend_from_slice(&[0u8; 4 + 4 + 8 + 2]); // cm, ir, 64-bit lm, Raw
+        psb.extend_from_slice(&gray);
+        assert_eq!(sniff_container(&psb), ContainerKind::Psd);
+        let (fmt, dec) = decode_auto(&psb, &budget).unwrap();
+        assert_eq!(fmt, CodecFormat::Psd);
+        assert_eq!(dec.dimensions(), (w, h));
+        assert_eq!(dec.data, gray);
+    }
 }
