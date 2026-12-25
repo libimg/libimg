@@ -2,11 +2,8 @@
 //! staging ring, and 3-number + `T_chain(K)` timing & transfer telemetry.
 
 use std::hint::black_box;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
@@ -20,6 +17,63 @@ use crate::shaders::{
     CONVOLVE_H_WGSL, CONVOLVE_V_WGSL, MASKED_LERP_RGBA_F32_WGSL, OPCHAIN_WGSL, RGBA_F32_TO_U8_WGSL,
     RGBA_U8_TO_F32_WGSL, WORKGROUP_EDGE_2D, validate_all_shaders,
 };
+
+static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Serializes `wgpu` instance creation, adapter enumeration, `request_device` (including
+/// `vkGetDeviceProcAddr`), and final `Queue`/`Device`/`Instance` teardown within the process.
+///
+/// In the Khronos Vulkan loader (observed in `libvulkan.so.1` 1.4.341.0),
+/// `loader_get_icd_and_device` (called by `vkGetDeviceProcAddr` and `vkDestroyDevice`) walks the
+/// global `loader.instances` -> `icd_terms` -> `logical_device_list` holding only
+/// `loader_global_instance_list_lock`, while `vkEnumeratePhysicalDevices` (unloading/freeing
+/// zero-device ICDs via `dlclose`), `vkCreateDevice`, and `vkDestroyDevice` mutate those lists
+/// holding only `loader_lock`. Serializing the lifecycle boundary—paired with
+/// `InstanceFlags::empty()` in [`create_instance`] so `VK_EXT_debug_utils` never invokes
+/// `loader_get_icd_and_device` during steady-state execution—prevents the cross-thread UAF while
+/// keeping shader validation, pipeline compilation, and GPU dispatch parallel.
+static WGPU_LOADER_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_loader_lifecycle() -> MutexGuard<'static, ()> {
+    WGPU_LOADER_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps the underlying `wgpu` `Queue`, `Device`, and `Instance` alive until every referencing
+/// [`WgpuBackend`] and [`PinnedStagingRing`] field has dropped, then drops the final handles while
+/// holding [`WGPU_LOADER_LIFECYCLE_LOCK`].
+///
+/// Must never be dropped while the current thread already holds [`WGPU_LOADER_LIFECYCLE_LOCK`].
+struct DeviceLease {
+    handles: Option<(wgpu::Queue, wgpu::Device, wgpu::Instance)>,
+}
+
+impl DeviceLease {
+    fn new_shared(
+        queue: wgpu::Queue,
+        device: wgpu::Device,
+        instance: wgpu::Instance,
+    ) -> (Arc<Self>, wgpu::Device, wgpu::Queue) {
+        let device_clone = device.clone();
+        let queue_clone = queue.clone();
+        let lease = Arc::new(Self {
+            handles: Some((queue, device, instance)),
+        });
+        (lease, device_clone, queue_clone)
+    }
+}
+
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        let _guard = lock_loader_lifecycle();
+        if let Some((queue, device, instance)) = self.handles.take() {
+            drop(queue);
+            drop(device);
+            drop(instance);
+        }
+    }
+}
 
 /// Default pipelined dispatch depth (`gpu_frame_lag = 5`, matching benchmark pitfall guard `P6`).
 pub const DEFAULT_GPU_FRAME_LAG: u32 = 5;
@@ -848,6 +902,10 @@ pub struct PinnedStagingRing {
     readback_capacity: u64,
     upload_mapped: bool,
     ledger: Arc<GpuVramLedger>,
+    // Must stay last (struct fields drop in declaration order) so `upload` and `readback` drop
+    // before `DeviceLease::drop` acquires `WGPU_LOADER_LIFECYCLE_LOCK` if this ring outlives its
+    // owning `WgpuBackend`.
+    _device_lease: Arc<DeviceLease>,
 }
 
 impl PinnedStagingRing {
@@ -896,6 +954,7 @@ impl PinnedStagingRing {
             readback_capacity: dn_cap,
             upload_mapped: true,
             ledger,
+            _device_lease: Arc::clone(&backend.device_lease),
         })
     }
 
@@ -985,8 +1044,6 @@ struct CompiledPipeline {
 pub struct WgpuBackend {
     backend_id: u64,
     adapter_info: GpuAdapterInfo,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
     limits: wgpu::Limits,
     cold_init_ns: u64,
     timestamp_query_enabled: bool,
@@ -997,6 +1054,12 @@ pub struct WgpuBackend {
     convolve_h: CompiledPipeline,
     convolve_v: CompiledPipeline,
     f32_to_u8: CompiledPipeline,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    // Must stay last (struct fields drop in declaration order) so every pipeline, queue, and
+    // device clone drops before `DeviceLease::drop` acquires `WGPU_LOADER_LIFECYCLE_LOCK` for
+    // final device/instance teardown.
+    device_lease: Arc<DeviceLease>,
 }
 
 impl std::fmt::Debug for WgpuBackend {
@@ -1018,6 +1081,8 @@ pub fn probe_default_adapter() -> Option<GpuAdapterInfo> {
 /// Discover the preferred `wgpu` adapter for `config`, failing with [`ImgError::UnsupportedFeature`]
 /// when no adapter is available.
 pub fn probe_adapter(config: WgpuConfig) -> ImgResult<GpuAdapterInfo> {
+    // Declared first so `adapter` and `instance` both drop while the loader lock is held.
+    let _loader_guard = lock_loader_lifecycle();
     let instance = create_instance(config.backends);
     let (adapter, is_fallback) = select_adapter(&instance, config.allow_fallback_adapter)?;
     Ok(build_adapter_info(&adapter, is_fallback))
@@ -1033,76 +1098,101 @@ impl WgpuBackend {
     /// Initialize a [`WgpuBackend`] with explicit [`WgpuConfig`], validating every WGSL module via
     /// `naga` before pipeline creation and recording `cold_init_ns`.
     pub fn with_config(config: WgpuConfig) -> ImgResult<Self> {
-        let t0 = Instant::now();
-
-        // Validate all WGSL kernels through naga at the init boundary.
+        // Validate all WGSL kernels through naga at the init boundary outside the loader lock.
+        let t_validate = Instant::now();
         let _validated = validate_all_shaders()?;
+        let validate_elapsed = t_validate.elapsed();
 
-        let instance = create_instance(config.backends);
-        let (adapter, is_fallback) = select_adapter(&instance, config.allow_fallback_adapter)?;
-        let adapter_info = build_adapter_info(&adapter, is_fallback);
+        let (adapter_info, timestamp_query_enabled, raw_handles, t_init) = {
+            // Declared first so `adapter` (and `instance` on early `Err`) drops under the lock.
+            let _loader_guard = lock_loader_lifecycle();
+            let t_init = Instant::now();
 
-        let timestamp_query_enabled =
-            config.enable_timestamp_query && adapter_info.supports_timestamp_query;
-        let required_features = if timestamp_query_enabled {
-            wgpu::Features::TIMESTAMP_QUERY
-        } else {
-            wgpu::Features::empty()
+            let instance = create_instance(config.backends);
+            let (adapter, is_fallback) = select_adapter(&instance, config.allow_fallback_adapter)?;
+            let adapter_info = build_adapter_info(&adapter, is_fallback);
+
+            let timestamp_query_enabled =
+                config.enable_timestamp_query && adapter_info.supports_timestamp_query;
+            let required_features = if timestamp_query_enabled {
+                wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            };
+
+            let adapter_limits = adapter.limits();
+            let mut required_limits =
+                wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+            required_limits.max_storage_buffer_binding_size =
+                adapter_limits.max_storage_buffer_binding_size;
+            required_limits.max_buffer_size = adapter_limits.max_buffer_size;
+            required_limits.max_compute_workgroup_size_x =
+                adapter_limits.max_compute_workgroup_size_x;
+            required_limits.max_compute_workgroup_size_y =
+                adapter_limits.max_compute_workgroup_size_y;
+            required_limits.max_compute_workgroup_size_z =
+                adapter_limits.max_compute_workgroup_size_z;
+            required_limits.max_compute_invocations_per_workgroup =
+                adapter_limits.max_compute_invocations_per_workgroup;
+            required_limits.max_compute_workgroups_per_dimension =
+                adapter_limits.max_compute_workgroups_per_dimension;
+            required_limits.max_storage_buffers_per_shader_stage =
+                adapter_limits.max_storage_buffers_per_shader_stage;
+
+            if required_limits.max_storage_buffers_per_shader_stage < 6 {
+                return Err(ImgError::unsupported(
+                    format!(
+                        "wgpu adapter '{}' supports only {} storage buffers/stage (need >= 6)",
+                        adapter_info.adapter, required_limits.max_storage_buffers_per_shader_stage
+                    ),
+                    None,
+                ));
+            }
+            if required_limits.max_compute_workgroup_size_x < WORKGROUP_EDGE_2D
+                || required_limits.max_compute_workgroup_size_y < WORKGROUP_EDGE_2D
+                || required_limits.max_compute_invocations_per_workgroup
+                    < WORKGROUP_EDGE_2D * WORKGROUP_EDGE_2D
+                || required_limits.max_compute_workgroups_per_dimension < 4
+            {
+                return Err(ImgError::unsupported(
+                    format!(
+                        "wgpu adapter '{}' compute limits ({}x{}, {} invocations, {} workgroups/dim) below required 16x16 / 256 / 4",
+                        adapter_info.adapter,
+                        required_limits.max_compute_workgroup_size_x,
+                        required_limits.max_compute_workgroup_size_y,
+                        required_limits.max_compute_invocations_per_workgroup,
+                        required_limits.max_compute_workgroups_per_dimension,
+                    ),
+                    None,
+                ));
+            }
+
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("libimg-wgpu-device"),
+                    required_features,
+                    required_limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                }))
+                .map_err(|err| {
+                    ImgError::unsupported(format!("wgpu request_device failed: {err}"), None)
+                })?;
+
+            (
+                adapter_info,
+                timestamp_query_enabled,
+                (queue, device, instance),
+                t_init,
+            )
         };
 
-        let adapter_limits = adapter.limits();
-        let mut required_limits =
-            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
-        required_limits.max_storage_buffer_binding_size =
-            adapter_limits.max_storage_buffer_binding_size;
-        required_limits.max_buffer_size = adapter_limits.max_buffer_size;
-        required_limits.max_compute_workgroup_size_x = adapter_limits.max_compute_workgroup_size_x;
-        required_limits.max_compute_workgroup_size_y = adapter_limits.max_compute_workgroup_size_y;
-        required_limits.max_compute_workgroup_size_z = adapter_limits.max_compute_workgroup_size_z;
-        required_limits.max_compute_invocations_per_workgroup =
-            adapter_limits.max_compute_invocations_per_workgroup;
-        required_limits.max_compute_workgroups_per_dimension =
-            adapter_limits.max_compute_workgroups_per_dimension;
-        required_limits.max_storage_buffers_per_shader_stage =
-            adapter_limits.max_storage_buffers_per_shader_stage;
-
-        if required_limits.max_storage_buffers_per_shader_stage < 6 {
-            return Err(ImgError::unsupported(
-                format!(
-                    "wgpu adapter '{}' supports only {} storage buffers/stage (need >= 6)",
-                    adapter_info.adapter, required_limits.max_storage_buffers_per_shader_stage
-                ),
-                None,
-            ));
-        }
-        if required_limits.max_compute_workgroup_size_x < WORKGROUP_EDGE_2D
-            || required_limits.max_compute_workgroup_size_y < WORKGROUP_EDGE_2D
-            || required_limits.max_compute_invocations_per_workgroup
-                < WORKGROUP_EDGE_2D * WORKGROUP_EDGE_2D
-            || required_limits.max_compute_workgroups_per_dimension < 4
-        {
-            return Err(ImgError::unsupported(
-                format!(
-                    "wgpu adapter '{}' compute limits ({}x{}, {} invocations, {} workgroups/dim) below required 16x16 / 256 / 4",
-                    adapter_info.adapter,
-                    required_limits.max_compute_workgroup_size_x,
-                    required_limits.max_compute_workgroup_size_y,
-                    required_limits.max_compute_invocations_per_workgroup,
-                    required_limits.max_compute_workgroups_per_dimension,
-                ),
-                None,
-            ));
-        }
-
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("libimg-wgpu-device"),
-            required_features,
-            required_limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        }))
-        .map_err(|err| ImgError::unsupported(format!("wgpu request_device failed: {err}"), None))?;
+        // Constructed after releasing `_loader_guard` so `DeviceLease::drop` can never re-enter
+        // the mutex, and bound before `device`/`queue`/pipelines so Rust's reverse local drop
+        // order releases `device_lease` last on any early return or panic.
+        let (device_lease, device, queue) =
+            DeviceLease::new_shared(raw_handles.0, raw_handles.1, raw_handles.2);
 
         let limits = device.limits();
         let timestamp_period_ns = if timestamp_query_enabled {
@@ -1179,13 +1269,11 @@ impl WgpuBackend {
                 ImgError::unsupported(format!("wgpu initial poll failed: {err}"), None)
             })?;
 
-        let cold_init_ns = elapsed_ns_nonzero(t0.elapsed());
+        let cold_init_ns = elapsed_ns_nonzero(validate_elapsed.saturating_add(t_init.elapsed()));
 
         Ok(Self {
             backend_id: NEXT_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             adapter_info,
-            device,
-            queue,
             limits,
             cold_init_ns,
             timestamp_query_enabled,
@@ -1196,6 +1284,9 @@ impl WgpuBackend {
             convolve_h,
             convolve_v,
             f32_to_u8,
+            queue,
+            device,
+            device_lease,
         })
     }
 
@@ -3444,10 +3535,11 @@ fn make_ts_writes(
 fn create_instance(backends: GpuBackendSelection) -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends.to_wgpu();
-    // Disable implicit `InstanceFlags::from_build_config()` validation layers (`VK_LAYER_KHRONOS_validation`
-    // / `VK_EXT_debug_utils`): avoids multi-threaded instance teardown crashes in headless
-    // Vulkan/Lavapipe test runs (see `wgpu::InstanceFlags::VALIDATION` + gfx-rs/wgpu Vulkan hal
-    // debug-messenger lifecycle) and keeps debug & release GPU timings free of layer overhead.
+    // Disable implicit `InstanceFlags::from_build_config()` validation and debug flags
+    // (`VK_LAYER_KHRONOS_validation` / `VK_EXT_debug_utils`): prevents steady-state
+    // `vkSetDebugUtilsObjectNameEXT` calls from entering the Vulkan loader's
+    // `loader_get_icd_and_device` outside `WGPU_LOADER_LIFECYCLE_LOCK`, and keeps debug & release
+    // GPU timings free of layer overhead.
     desc.flags = wgpu::InstanceFlags::empty();
     wgpu::Instance::new(desc)
 }

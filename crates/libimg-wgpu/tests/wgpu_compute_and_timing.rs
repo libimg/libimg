@@ -754,3 +754,50 @@ fn budget_enforcement_and_loud_no_adapter_failure() {
     assert!(matches!(cross_err, ImgError::UnsupportedFeature { .. }));
     foreign_ring.destroy();
 }
+
+#[test]
+fn concurrent_probe_init_and_outliving_ring_drop_are_safe() {
+    // Regression test for concurrent Vulkan loader lifecycle calls
+    // (vkEnumeratePhysicalDevices / vkCreateDevice / vkGetDeviceProcAddr /
+    // vkDestroyDevice / vkDestroyInstance), including a PinnedStagingRing
+    // that outlives its owning WgpuBackend.
+    let barrier = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..4 {
+                    let info = probe_default_adapter().unwrap();
+                    assert!(!info.adapter.is_empty());
+                }
+            });
+        }
+        for tid in 0..3u32 {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                let budget = ResourceBudget::default();
+                let gpu = WgpuBackend::new().unwrap();
+                let mut ring = PinnedStagingRing::new(&gpu, 64, 64, &budget).unwrap();
+                let px = make_rgba8_pattern(2, 2, tid + 100);
+                let out = gpu
+                    .execute_chain_packed_u8_pinned(
+                        &mut ring,
+                        PackedU8Input {
+                            width: 2,
+                            height: 2,
+                            channels: 4,
+                            bytes: &px,
+                        },
+                        &[],
+                        &budget,
+                    )
+                    .unwrap();
+                assert_eq!(out.data, px);
+                // Drop backend before ring so the ring holds the final device lease.
+                drop(gpu);
+                ring.destroy();
+            });
+        }
+    });
+}

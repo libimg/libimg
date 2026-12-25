@@ -614,13 +614,21 @@ pub fn execute_trial_locally(
                 .vram_peak_bytes
                 .is_none_or(|v| v <= trial.test.budget.max_live_bytes));
 
+    let timing_abort_latency_ns = if timing_ran {
+        last_outcome.bomb_gate.as_ref().map(|b| b.abort_latency_ns)
+    } else {
+        None
+    };
     let (budget_honored, crash_or_ub, leaked_bytes, abort_latency_ns, abort_peak_bytes) =
         if let Some(bg) = bomb_gate {
             (
                 bg.budget_honored && mem_ok,
                 bg.crash_or_ub || mem_out.crash_or_ub,
                 bg.leaked_bytes.max(mem_out.leaked_bytes),
-                Some(bg.abort_latency_ns),
+                Some(resolve_abort_latency_ns(
+                    timing_abort_latency_ns,
+                    bg.abort_latency_ns,
+                )),
                 Some(bg.abort_peak_bytes),
             )
         } else {
@@ -897,11 +905,14 @@ fn run_timing_pass(
     let cpu_before = read_process_cpu_time_ns();
     let mut wasm_metrics = None;
     let mut gpu_samples: Vec<libimg_bench_schema::GpuTimingMetrics> = Vec::new();
+    let mut abort_samples_ns: Vec<u64> = Vec::with_capacity(n_samples);
 
     for sample_idx in 0..n_samples {
         if sample_idx > 0 && total_start.elapsed() >= max_wall {
             break;
         }
+        let mut batch_abort_ns: u128 = 0;
+        let mut batch_abort_count: u64 = 0;
         let t0 = Instant::now();
         for _ in 0..iters_per_run {
             let o = execute_workload_once(WorkloadRequest {
@@ -924,16 +935,25 @@ fn run_timing_pass(
             if let Some(ref gt) = o.gpu_timing {
                 gpu_samples.push(gt.clone());
             }
+            if let Some(ref bg) = o.bomb_gate {
+                batch_abort_ns = batch_abort_ns.saturating_add(u128::from(bg.abort_latency_ns));
+                batch_abort_count = batch_abort_count.saturating_add(1);
+            }
             last_outcome = Some(o);
         }
         let batch_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let per_iter_ns = (batch_ns / u64::from(iters_per_run)).max(1);
         samples_ns.push(per_iter_ns);
+        if batch_abort_count > 0 {
+            let per_iter_abort_ns =
+                u64::try_from(batch_abort_ns / u128::from(batch_abort_count)).unwrap_or(u64::MAX);
+            abort_samples_ns.push(per_iter_abort_ns.max(1));
+        }
     }
 
     let cpu_after = read_process_cpu_time_ns();
     let cpu_time_ns = cpu_after.saturating_sub(cpu_before);
-    let outcome = last_outcome.context("timing pass produced no outcome")?;
+    let mut outcome = last_outcome.context("timing pass produced no outcome")?;
 
     let (mut timing, throughput) = compute_timing_stats(TimingStatsInput {
         samples_ns: &samples_ns,
@@ -951,8 +971,30 @@ fn run_timing_pass(
     if let Some(ref gt) = timing.gpu {
         timing.cold_init_ns = Some(gt.t_cold_init_ns);
     }
+    if let (Some(bg), Some(median_abort_ns)) = (
+        outcome.bomb_gate.as_mut(),
+        median_abort_latency_ns(&abort_samples_ns),
+    ) {
+        bg.abort_latency_ns = median_abort_ns;
+    }
     let median_ns = timing.median_ns;
     Ok((timing, throughput, median_ns, outcome))
+}
+
+fn median_abort_latency_ns(samples: &[u64]) -> Option<u64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    Some(crate::stats::median_sorted_u64(&sorted).max(1))
+}
+
+/// Prefer the warmed-up Pass 1 median `abort_latency_ns` when the timing pass ran so a single-shot
+/// Pass 4 oracle call cannot turn an OS scheduler preemption into a spurious H11 latency spike;
+/// fall back to the oracle/memory pass measurement when timing was skipped.
+fn resolve_abort_latency_ns(timing_median_ns: Option<u64>, fallback_ns: u64) -> u64 {
+    timing_median_ns.unwrap_or(fallback_ns)
 }
 
 fn median_gpu_timing(
@@ -1331,5 +1373,20 @@ mod tests {
                 .unwrap_or("")
                 .contains("timing_pass_skipped")
         );
+    }
+
+    #[test]
+    fn abort_latency_prefers_timing_pass_median_over_single_shot_outlier() {
+        assert_eq!(median_abort_latency_ns(&[]), None);
+        assert_eq!(median_abort_latency_ns(&[0]), Some(1));
+        let median = median_abort_latency_ns(&[152_760, 4_200, 3_900, 110_670, 4_500]);
+        assert_eq!(median, Some(4_500));
+        // Even with a single-shot Pass 4 preemption spike, Pass 1's median wins.
+        assert_eq!(resolve_abort_latency_ns(median, 152_760), 4_500);
+        // When the timing pass is skipped, fall back to the oracle/memory measurement.
+        assert_eq!(resolve_abort_latency_ns(None, 12_345), 12_345);
+        // Genuinely slow aborts stay above the 100 us H11 threshold.
+        let slow = median_abort_latency_ns(&[210_000, 250_000, 230_000]);
+        assert_eq!(resolve_abort_latency_ns(slow, 5_000), 230_000);
     }
 }

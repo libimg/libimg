@@ -33,12 +33,14 @@ pub(super) fn execute_bomb_workload(
         | AdapterKind::LibimgRaw
         | AdapterKind::LibimgAgent
         | AdapterKind::DenseNoopTile => {
+            let lib_budget = to_libimg_budget(budget);
             let mem_before = read_proc_self_mem();
             let tls_before = tls_alloc_snapshot();
-            let t0 = Instant::now();
-            let lib_budget = to_libimg_budget(budget);
             let mut probe_over_read: Option<u64> = None;
-            let res: Result<(), anyhow::Error> = match adapter {
+            let t0 = Instant::now();
+            // Avoid `anyhow::Error` conversion (and any `RUST_BACKTRACE` capture) inside the
+            // timed header-abort window, and stop the clock before formatting rejection strings.
+            let (elapsed, res): (Duration, Result<(), String>) = match adapter {
                 AdapterKind::LibimgAgent => {
                     let ctx = agent_context_for_budget(&lib_budget)?;
                     match libimg_agent::probe_bytes(input_bytes, &ctx) {
@@ -48,36 +50,39 @@ pub(super) fn execute_bomb_workload(
                             }
                             let dag = build_agent_dag_doc(&[]);
                             match libimg_agent::dry_run_bytes(&dag, Some(input_bytes), &ctx) {
-                                Ok(plan) if !plan.verdict.is_pass() => Err(anyhow::anyhow!(
-                                    "agent dry_run rejected bomb: {:?}",
-                                    plan.verdict.first_error()
-                                )),
+                                Ok(plan) if !plan.verdict.is_pass() => (
+                                    t0.elapsed(),
+                                    Err(format!(
+                                        "agent dry_run rejected bomb: {:?}",
+                                        plan.verdict.first_error()
+                                    )),
+                                ),
                                 Ok(_) => {
                                     let img_ctx = libimg::ImgContext::new(lib_budget.clone())?;
-                                    img_ctx
-                                        .decode_bytes(input_bytes)
-                                        .map(|_| ())
-                                        .map_err(Into::into)
+                                    let r = img_ctx.decode_bytes(input_bytes);
+                                    (t0.elapsed(), r.map(|_| ()).map_err(|e| e.to_string()))
                                 }
-                                Err(e) => Err(e.into()),
+                                Err(e) => (t0.elapsed(), Err(e.to_string())),
                             }
                         }
-                        Err(e) => Err(e.into()),
+                        Err(e) => (t0.elapsed(), Err(e.to_string())),
                     }
                 }
                 AdapterKind::LibimgRaw if format_family == "dng" => {
-                    libimg::raw::decode_dng(input_bytes, &lib_budget)
-                        .map(|_| ())
-                        .map_err(Into::into)
+                    let r = libimg::raw::decode_dng(input_bytes, &lib_budget);
+                    (t0.elapsed(), r.map(|_| ()).map_err(|e| e.to_string()))
                 }
-                _ => libimg::check_container_preflight(input_bytes, &lib_budget)
-                    .and_then(|_| {
-                        let ctx = libimg::ImgContext::new(lib_budget.clone())?;
-                        ctx.decode_bytes(input_bytes).map(|_| ())
-                    })
-                    .map_err(Into::into),
+                _ => {
+                    let r = libimg::check_container_preflight(input_bytes, &lib_budget).and_then(
+                        |_| {
+                            let ctx = libimg::ImgContext::new(lib_budget.clone())?;
+                            ctx.decode_bytes(input_bytes).map(|_| ())
+                        },
+                    );
+                    (t0.elapsed(), r.map_err(|e| e.to_string()))
+                }
             };
-            let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
             let tls_after = tls_alloc_snapshot();
             let mem_after = read_proc_self_mem();
             let alloc_delta = tls_after

@@ -4,6 +4,7 @@ Safe, portable, budget-enforced Rust image **read / write / manipulate** library
 
 - **Rustdoc API Reference:** <https://libimg.github.io/libimg/api/libimg/>
 - **Full API & Budget Guide:** [`docs/api.md`](docs/api.md)
+- **Testing & Subset Runner Guide:** [`docs/testing.md`](docs/testing.md)
 - **Live Benchmark Dashboard:** <https://libimg.github.io/libimg/bench/>
 - **Architecture Spec:** [`specs/architecture.md`](specs/architecture.md)
 - **Benchmark & SQLite Telemetry Spec:** [`specs/benchmarks.md`](specs/benchmarks.md)

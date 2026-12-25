@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Run a named, offline, locked subset of the libimg workspace test suite.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+print_list() {
+  cat <<'EOF'
+core      Core types, I/O, store, IR, test helpers, and top-level facade
+          (libimg-core, libimg-io, libimg-store, libimg-ir, libimg-test, libimg)
+ops       Image operations, isolated SIMD kernels, and CPU HAL
+          (libimg-ops, libimg-simd, libimg-hal)
+codecs    Built-in image codecs, streaming codecs, and B1-B10 preflight guards
+          (libimg-codec)
+raw       Clean-room RAW/DNG decoding, demosaicing, and camera profiles
+          (libimg-raw)
+gpu       Portable wgpu compute backend and naga-validated WGSL shaders
+          (libimg-wgpu)
+bindings  C ABI, Python (PyO3), WebAssembly, and agent CLI/MCP crates
+          (libimg-ffi, libimg-py, libimg-wasm, libimg-agent)
+bench     Benchmark schema/SQLite and declarative benchmark harness CLI
+          (libimg-bench-schema, libimg-bench)
+fast      Pure-Rust inner loop (excludes gpu, bindings, and libimg-bench)
+          (core + ops + codecs + raw + libimg-bench-schema)
+all       Full workspace (--workspace)
+EOF
+}
+
+print_usage() {
+  cat <<'EOF'
+Usage:
+  scripts/test-subset --list
+  scripts/test-subset <subset> [cargo-test-args...] [-- <libtest-args...>]
+
+Runs `cargo test --offline --locked` for the selected workspace subset from the
+repository root at default test parallelism. All arguments after <subset> are
+forwarded verbatim to `cargo test`.
+
+Subsets:
+EOF
+  print_list
+  cat <<'EOF'
+
+Examples:
+  scripts/test-subset --list
+  scripts/test-subset core
+  scripts/test-subset ops -- spatial_ops
+  scripts/test-subset codecs --test avif_isobmff -- avif_brand
+  scripts/test-subset bench --test sqlite_and_dashboard -- --nocapture
+  scripts/test-subset all
+EOF
+}
+
+if [[ $# -eq 0 ]]; then
+  echo "error: missing subset name (use --list to inspect available subsets)" >&2
+  print_usage >&2
+  exit 2
+fi
+
+subset="$1"
+shift
+
+case "${subset}" in
+  --list)
+    if [[ $# -ne 0 ]]; then
+      echo "error: --list does not accept extra arguments: $*" >&2
+      exit 2
+    fi
+    print_list
+    exit 0
+    ;;
+  -h|--help)
+    print_usage
+    exit 0
+    ;;
+  core)
+    pkg_args=(
+      -p libimg-core
+      -p libimg-io
+      -p libimg-store
+      -p libimg-ir
+      -p libimg-test
+      -p libimg
+    )
+    ;;
+  ops)
+    pkg_args=(
+      -p libimg-ops
+      -p libimg-simd
+      -p libimg-hal
+    )
+    ;;
+  codecs)
+    pkg_args=(-p libimg-codec)
+    ;;
+  raw)
+    pkg_args=(-p libimg-raw)
+    ;;
+  gpu)
+    pkg_args=(-p libimg-wgpu)
+    ;;
+  bindings)
+    pkg_args=(
+      -p libimg-ffi
+      -p libimg-py
+      -p libimg-wasm
+      -p libimg-agent
+    )
+    ;;
+  bench)
+    pkg_args=(
+      -p libimg-bench-schema
+      -p libimg-bench
+    )
+    ;;
+  fast)
+    pkg_args=(
+      -p libimg-core
+      -p libimg-io
+      -p libimg-store
+      -p libimg-ir
+      -p libimg-test
+      -p libimg-ops
+      -p libimg-simd
+      -p libimg-hal
+      -p libimg-codec
+      -p libimg-raw
+      -p libimg
+      -p libimg-bench-schema
+    )
+    ;;
+  all)
+    pkg_args=(--workspace)
+    ;;
+  *)
+    echo "error: unknown subset '${subset}'" >&2
+    echo "Run 'scripts/test-subset --list' to see available subsets." >&2
+    exit 2
+    ;;
+esac
+
+cd "${REPO_ROOT}"
+exec cargo test --offline --locked "${pkg_args[@]}" "$@"
