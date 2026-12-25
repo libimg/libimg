@@ -290,53 +290,82 @@ fn is_non_tiff_raw_magic(head: &[u8]) -> bool {
     }
 }
 
-/// Return `true` when an ISOBMFF `ftyp` header carries an AVIF-routable brand (`avif`, `avis`,
-/// or `mif1` without HEIC-only compatible brands).
-pub fn is_avif_brand(head: &[u8]) -> bool {
+fn ftyp_brand_slice(head: &[u8]) -> Option<(&[u8], &[u8])> {
     if head.len() < 12 || &head[4..8] != b"ftyp" {
-        return false;
+        return None;
     }
     let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
     let (brand_off, ftyp_end) = if size32 == 1 {
         if head.len() < 20 {
-            return false;
+            return None;
         }
         let large = u64::from_be_bytes([
             head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
         ]);
         if large < 20 {
-            return false;
+            return None;
         }
         (16usize, usize::try_from(large).unwrap_or(head.len()))
     } else if size32 == 0 {
         (8usize, head.len())
     } else if size32 < 12 {
-        return false;
+        return None;
     } else {
         (8usize, size32 as usize)
     };
     let end = ftyp_end.min(head.len()).min(brand_off.saturating_add(512));
-    let Some(major) = head.get(brand_off..brand_off + 4) else {
+    let major = head.get(brand_off..brand_off + 4)?;
+    let compat = head.get(brand_off + 8..end).unwrap_or(&[]);
+    Some((major, compat))
+}
+
+#[inline]
+fn is_hevc_brand(brand: &[u8]) -> bool {
+    matches!(
+        brand,
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+    )
+}
+
+/// Return `true` when an ISOBMFF `ftyp` header carries an AVIF- or ISO/IEC 23001-17
+/// `unci`-routable brand (`avif`, `avis`, or `mif1`/`msf1`/`unif` without HEIC/HEVC-only brands).
+pub fn is_avif_brand(head: &[u8]) -> bool {
+    let Some((major, compat)) = ftyp_brand_slice(head) else {
         return false;
     };
     if major == b"avif" || major == b"avis" {
         return true;
     }
-    if matches!(major, b"heic" | b"heix" | b"hevc" | b"hevx") {
+    if is_hevc_brand(major) {
         return false;
     }
     let mut has_avif = false;
+    let mut has_unif = false;
     let mut has_heic = false;
-    if let Some(compat) = head.get(brand_off + 8..end) {
-        for brand in compat.as_chunks::<4>().0 {
-            if brand == b"avif" || brand == b"avis" {
-                has_avif = true;
-            } else if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx") {
-                has_heic = true;
-            }
+    for brand in compat.as_chunks::<4>().0 {
+        if brand == b"avif" || brand == b"avis" {
+            has_avif = true;
+        } else if brand == b"unif" {
+            has_unif = true;
+        } else if is_hevc_brand(brand) {
+            has_heic = true;
         }
     }
-    has_avif || (major == b"mif1" && !has_heic)
+    has_avif || (!has_heic && (matches!(major, b"mif1" | b"msf1" | b"unif") || has_unif))
+}
+
+/// Return `true` when an ISOBMFF `ftyp` header advertises an image-sequence brand (`avis`/`msf1`).
+#[cfg(feature = "avif")]
+pub(crate) fn has_avis_brand(head: &[u8]) -> bool {
+    let Some((major, compat)) = ftyp_brand_slice(head) else {
+        return false;
+    };
+    matches!(major, b"avis" | b"msf1")
+        || compat
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| matches!(b, b"avis" | b"msf1"))
 }
 
 fn preflight_png(
@@ -1480,18 +1509,43 @@ fn scan_single_tiff_ifd(
                 }
             }
             277 => spp = read_inline_u64().clamp(1, 64) as u32,
-            330 | 34665 | 34853 | 40965 => {
-                if count == 1 {
-                    let sub_off = read_inline_u64();
-                    if sub_off != 0 {
-                        let projected = state
-                            .total_entries
-                            .saturating_add(u32::try_from(sub_ifds.len()).unwrap_or(u32::MAX))
-                            .saturating_add(1);
-                        state.budget.check_ifd_entries(projected)?;
-                        sub_ifds.push(sub_off);
+            330 | 34665 | 34853 | 40965 if count > 0 => {
+                if !matches!(field_type, 4 | 13 | 16 | 18) {
+                    return Err(ImgError::malformed(
+                        "invalid TIFF SubIFD pointer field type",
+                        Some(entry_off),
+                    ));
+                }
+                let check_sub_off = |sub_off: u64| -> ImgResult<()> {
+                    if sub_off < tiff_header_bytes {
+                        return Err(ImgError::malformed_bounds(
+                            "TIFF SubIFD offset overlaps TIFF header",
+                            Some(entry_off),
+                            tiff_header_bytes,
+                            sub_off,
+                        ));
                     }
-                } else if payload_bytes > inline_cap {
+                    Ok(())
+                };
+                if payload_bytes <= inline_cap {
+                    let mut sub_cur = SafeCursor::new(&raw_val_bytes[..payload_bytes as usize]);
+                    for _ in 0..count {
+                        let sub_off = if type_size == 8 {
+                            tiff_read_u64(&mut sub_cur, state.big_endian)?
+                        } else {
+                            u64::from(tiff_read_u32(&mut sub_cur, state.big_endian)?)
+                        };
+                        if sub_off != 0 {
+                            check_sub_off(sub_off)?;
+                            let projected = state
+                                .total_entries
+                                .saturating_add(u32::try_from(sub_ifds.len()).unwrap_or(u32::MAX))
+                                .saturating_add(1);
+                            state.budget.check_ifd_entries(projected)?;
+                            sub_ifds.push(sub_off);
+                        }
+                    }
+                } else {
                     let projected = u64::from(state.total_entries)
                         .saturating_add(sub_ifds.len() as u64)
                         .saturating_add(count);
@@ -1518,6 +1572,7 @@ fn scan_single_tiff_ifd(
                                 u64::from(tiff_read_u32(&mut sub_cur, state.big_endian)?)
                             };
                             if sub_off != 0 {
+                                check_sub_off(sub_off)?;
                                 sub_ifds.push(sub_off);
                             }
                         }
@@ -1851,6 +1906,7 @@ fn preflight_isobmff(
 struct IsobmffScanState {
     saw_ftyp: bool,
     in_meta: bool,
+    in_stsd: bool,
     has_high_bitdepth: bool,
     has_gain_map: bool,
     exif_item_id: Option<u32>,
@@ -1868,6 +1924,50 @@ struct IsobmffScanState {
     total_iref_refs: u32,
     dimg_edges: Vec<(u32, u32)>,
     auxl_edges: Vec<(u32, u32)>,
+}
+
+fn record_isobmff_dims(
+    w: u32,
+    h: u32,
+    budget: &ResourceBudget,
+    state: &mut IsobmffScanState,
+) -> ImgResult<()> {
+    budget.check_dimensions(w, h)?;
+    let live = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            ImgError::overflow("ispe_live_bytes", Some(u64::from(w)), Some(u64::from(h)))
+        })?;
+    budget.check_alloc_bytes(live)?;
+    state.width = Some(state.width.map_or(w, |cur_w| cur_w.max(w)));
+    state.height = Some(state.height.map_or(h, |cur_h| cur_h.max(h)));
+    state.estimated_live_bytes = state.estimated_live_bytes.max(live);
+    Ok(())
+}
+
+fn check_isobmff_table_bytes(
+    count: u32,
+    stride: u64,
+    extra: u64,
+    remaining: usize,
+    box_offset: u64,
+) -> ImgResult<()> {
+    let needed = u64::from(count)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(extra))
+        .ok_or_else(|| {
+            ImgError::overflow("isobmff_table_bytes", Some(u64::from(count)), Some(stride))
+        })?;
+    if needed > remaining as u64 {
+        return Err(ImgError::malformed_bounds(
+            "truncated ISOBMFF table box",
+            Some(box_offset),
+            needed,
+            remaining as u64,
+        ));
+    }
+    Ok(())
 }
 
 fn scan_isobmff_boxes(
@@ -1937,21 +2037,7 @@ fn scan_isobmff_boxes(
                 let _ver_flags = payload.read_u32_be()?;
                 let w = payload.read_u32_be()?;
                 let h = payload.read_u32_be()?;
-                budget.check_dimensions(w, h)?;
-                let live = u64::from(w)
-                    .checked_mul(u64::from(h))
-                    .and_then(|px| px.checked_mul(4))
-                    .ok_or_else(|| {
-                        ImgError::overflow(
-                            "ispe_live_bytes",
-                            Some(u64::from(w)),
-                            Some(u64::from(h)),
-                        )
-                    })?;
-                budget.check_alloc_bytes(live)?;
-                state.width = Some(state.width.map_or(w, |cur_w| cur_w.max(w)));
-                state.height = Some(state.height.map_or(h, |cur_h| cur_h.max(h)));
-                state.estimated_live_bytes = state.estimated_live_bytes.max(live);
+                record_isobmff_dims(w, h, budget, state)?;
             }
             b"grid" => {
                 if payload_len < 8 {
@@ -2016,14 +2102,151 @@ fn scan_isobmff_boxes(
                 scan_isobmff_iinf_flags(bytes, budget.max_ifd_entries, state);
             }
             b"stsz" => {
-                if payload_len >= 12 {
-                    let _ver_flags = payload.read_u32_be()?;
-                    let _sample_size = payload.read_u32_be()?;
-                    let sample_count = payload.read_u32_be()?;
-                    if sample_count > 0 {
-                        budget.check_frames(sample_count)?;
-                        state.frames = state.frames.max(sample_count);
+                if payload_len < 12 {
+                    return Err(ImgError::malformed("truncated stsz box", Some(box_offset)));
+                }
+                let _ver_flags = payload.read_u32_be()?;
+                let sample_size = payload.read_u32_be()?;
+                let sample_count = payload.read_u32_be()?;
+                if sample_count > 0 {
+                    budget.check_frames(sample_count)?;
+                    state.frames = state.frames.max(sample_count);
+                }
+                if sample_size == 0 {
+                    check_isobmff_table_bytes(sample_count, 4, 0, payload.remaining(), box_offset)?;
+                }
+            }
+            b"stts" => {
+                if payload_len < 8 {
+                    return Err(ImgError::malformed("truncated stts box", Some(box_offset)));
+                }
+                let _ver_flags = payload.read_u32_be()?;
+                let entry_count = payload.read_u32_be()?;
+                if entry_count > 0 {
+                    budget.check_frames(entry_count)?;
+                }
+                check_isobmff_table_bytes(entry_count, 8, 0, payload.remaining(), box_offset)?;
+                let mut total = 0u32;
+                for _ in 0..entry_count {
+                    let sc = payload.read_u32_be()?;
+                    let _delta = payload.read_u32_be()?;
+                    total = total.checked_add(sc).ok_or_else(|| {
+                        ImgError::overflow(
+                            "stts_sample_count",
+                            Some(u64::from(total)),
+                            Some(u64::from(sc)),
+                        )
+                    })?;
+                    if total > 0 {
+                        budget.check_frames(total)?;
                     }
+                }
+            }
+            b"stsc" | b"stco" | b"co64" => {
+                if payload_len < 8 {
+                    return Err(ImgError::malformed(
+                        "truncated ISOBMFF sample table box",
+                        Some(box_offset),
+                    ));
+                }
+                let _ver_flags = payload.read_u32_be()?;
+                let entry_count = payload.read_u32_be()?;
+                if entry_count > 0 {
+                    budget.check_frames(entry_count)?;
+                }
+                let stride = match &box_type {
+                    b"stsc" => 12,
+                    b"co64" => 8,
+                    _ => 4,
+                };
+                check_isobmff_table_bytes(entry_count, stride, 0, payload.remaining(), box_offset)?;
+            }
+            b"elst" => {
+                if payload_len < 8 {
+                    return Err(ImgError::malformed("truncated elst box", Some(box_offset)));
+                }
+                let ver = payload.read_u8()?;
+                payload.skip(3)?;
+                let entry_count = payload.read_u32_be()?;
+                budget.check_ifd_entries(entry_count)?;
+                if let Some(stride) = match ver {
+                    0 => Some(12),
+                    1 => Some(20),
+                    _ => None,
+                } {
+                    check_isobmff_table_bytes(
+                        entry_count,
+                        stride,
+                        0,
+                        payload.remaining(),
+                        box_offset,
+                    )?;
+                }
+            }
+            b"stsd" => {
+                if payload_len < 8 {
+                    return Err(ImgError::malformed("truncated stsd box", Some(box_offset)));
+                }
+                let _ver_flags = payload.read_u32_be()?;
+                let entry_count = payload.read_u32_be()?;
+                budget.check_ifd_entries(entry_count)?;
+                check_isobmff_table_bytes(entry_count, 8, 0, payload.remaining(), box_offset)?;
+                let prev = state.in_stsd;
+                state.in_stsd = true;
+                let res = scan_isobmff_boxes(&mut payload, budget, guard, state, true);
+                state.in_stsd = prev;
+                res?;
+            }
+            b"av01" if state.in_stsd => {
+                if payload_len < 78 {
+                    return Err(ImgError::malformed(
+                        "truncated av01 sample entry",
+                        Some(box_offset),
+                    ));
+                }
+                payload.skip(24)?;
+                let w = u32::from(payload.read_u16_be()?);
+                let h = u32::from(payload.read_u16_be()?);
+                payload.skip(50)?;
+                if w > 0 && h > 0 {
+                    record_isobmff_dims(w, h, budget, state)?;
+                }
+                state.in_stsd = false;
+                let res = scan_isobmff_boxes(&mut payload, budget, guard, state, true);
+                state.in_stsd = true;
+                res?;
+            }
+            b"cmpd" => {
+                if payload_len < 4 {
+                    return Err(ImgError::malformed("truncated cmpd box", Some(box_offset)));
+                }
+                let count = payload.read_u32_be()?;
+                budget.check_ifd_entries(count)?;
+                check_isobmff_table_bytes(count, 2, 0, payload.remaining(), box_offset)?;
+            }
+            b"uncC" => {
+                if payload_len < 8 {
+                    return Err(ImgError::malformed("truncated uncC box", Some(box_offset)));
+                }
+                let ver = payload.read_u8()?;
+                payload.skip(7)?;
+                if ver == 0 {
+                    let count = payload.read_u32_be()?;
+                    budget.check_ifd_entries(count)?;
+                    check_isobmff_table_bytes(count, 5, 24, payload.remaining(), box_offset)?;
+                    for _ in 0..count {
+                        let entry = payload.read_array::<5>()?;
+                        if entry[2] >= 8 {
+                            state.has_high_bitdepth = true;
+                        }
+                    }
+                    payload.skip(16)?;
+                    let cols = u64::from(payload.read_u32_be()?) + 1;
+                    let rows = u64::from(payload.read_u32_be()?) + 1;
+                    let tiles = cols.checked_mul(rows).ok_or_else(|| {
+                        ImgError::overflow("uncc_tile_count", Some(cols), Some(rows))
+                    })?;
+                    budget.check_tile_count(tiles)?;
                 }
             }
             b"jxlc" | b"jxlp" => {
@@ -2082,6 +2305,12 @@ fn scan_isobmff_boxes(
                     }
                 }
             }
+            b"auxi" => {
+                state.metadata_bytes = state
+                    .metadata_bytes
+                    .saturating_add(payload_u64.saturating_sub(4));
+                budget.check_metadata_bytes(state.metadata_bytes)?;
+            }
             b"Exif" | b"xml " => {
                 state.metadata_bytes = state.metadata_bytes.saturating_add(payload_u64);
                 budget.check_metadata_bytes(state.metadata_bytes)?;
@@ -2109,9 +2338,13 @@ fn scan_isobmff_boxes(
             b"iref" => {
                 check_isobmff_iref(&mut payload, box_offset, budget, guard, state)?;
             }
-            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"iprp" | b"ipco" | b"dinf"
-            | b"udta" => {
-                scan_isobmff_boxes(&mut payload, budget, guard, state, true)?;
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"tref" | b"iprp"
+            | b"ipco" | b"dinf" | b"udta" => {
+                let prev_stsd = state.in_stsd;
+                state.in_stsd = false;
+                let res = scan_isobmff_boxes(&mut payload, budget, guard, state, true);
+                state.in_stsd = prev_stsd;
+                res?;
             }
             _ => {}
         }

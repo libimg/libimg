@@ -8,13 +8,15 @@ use image::ImageDecoder as _;
 use image::ImageEncoder as _;
 use libimg_codec::preflight::check_container_preflight;
 use libimg_codec::{
-    CodecFormat, ContainerKind, DecodedImage, decode_auto, decode_tiff, decode_tiff_pages,
-    encode_format, encode_tiff,
+    CodecFormat, ContainerKind, DecodedImage, ImageFrame, ImageSequence, LoopCount, decode_auto,
+    decode_frames, decode_frames_source, decode_tiff, decode_tiff_frames, decode_tiff_pages,
+    encode_format, encode_frames, encode_tiff, encode_tiff_frames, encode_tiff_pages,
 };
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec,
     ImgError, PixelFormat, ResourceBudget, SampleType, SeekTier,
 };
+use libimg_io::{SliceSource, StreamSource};
 use tiff::encoder::{TiffEncoder, colortype};
 
 fn make_u8_image(width: u32, height: u32, layout: ChannelLayout, alpha: AlphaMode) -> DecodedImage {
@@ -436,4 +438,256 @@ fn tiff_multipage_ifd_and_adversarial_budgets() {
             "expected UnsupportedFeature for 32-bit Uint TIFF (planar={is_planar}), got {err:?}"
         );
     }
+}
+
+#[test]
+fn tiff_frames_parity_heterogeneous_pagenumber_and_streaming() {
+    let budget = ResourceBudget::default();
+    let pages = vec![
+        make_u8_image(5, 3, ChannelLayout::Gray, AlphaMode::Opaque),
+        make_u8_image(9, 7, ChannelLayout::Rgb, AlphaMode::Opaque),
+        make_u16_image(4, 6, ChannelLayout::Rgba, AlphaMode::Straight),
+        make_f32_image(3, 2, ChannelLayout::Rgb, AlphaMode::Opaque),
+    ];
+    let seq = ImageSequence::from_frames(pages.iter().cloned().map(ImageFrame::new).collect())
+        .unwrap()
+        .with_loop_count(LoopCount::ONCE);
+
+    let by_frames = encode_tiff_frames(&seq).unwrap();
+    let by_pages = encode_tiff_pages(&pages).unwrap();
+    let by_generic = encode_frames(&seq, CodecFormat::Tiff).unwrap();
+    assert_eq!(by_frames, by_pages);
+    assert_eq!(by_frames, by_generic);
+
+    // Multi-page TIFF writes 0-based PageNumber (tag 297, SHORT[2]).
+    let mut raw_dec = tiff::decoder::Decoder::new(Cursor::new(&by_frames)).unwrap();
+    for i in 0..4u16 {
+        let pn = raw_dec
+            .find_tag_unsigned_vec::<u16>(tiff::tags::Tag::Unknown(297))
+            .unwrap();
+        assert_eq!(pn, Some(vec![i, 4]));
+        if i + 1 < 4 {
+            raw_dec.next_image().unwrap();
+        }
+    }
+
+    // Single-page TIFF omits PageNumber.
+    let single_seq = ImageSequence::from_frames(vec![ImageFrame::new(pages[0].clone())])
+        .unwrap()
+        .with_loop_count(LoopCount::ONCE);
+    let single_bytes = encode_tiff_frames(&single_seq).unwrap();
+    let mut single_dec = tiff::decoder::Decoder::new(Cursor::new(&single_bytes)).unwrap();
+    assert_eq!(
+        single_dec
+            .find_tag_unsigned_vec::<u16>(tiff::tags::Tag::Unknown(297))
+            .unwrap(),
+        None
+    );
+
+    // Parity across decode_tiff_frames, decode_tiff_pages, decode_frames, decode_frames_source.
+    let dec_seq = decode_tiff_frames(&by_frames, &budget).unwrap();
+    let dec_pages = decode_tiff_pages(&by_frames, &budget).unwrap();
+    let dec_generic = decode_frames(&by_frames, &budget).unwrap();
+    let (dec_slice, _) = decode_frames_source(&SliceSource::new(&by_frames), &budget).unwrap();
+    let (dec_stream, _) =
+        decode_frames_source(&StreamSource::new(Cursor::new(by_frames.clone())), &budget).unwrap();
+    assert_eq!(dec_pages.len(), 4);
+    for s in [&dec_seq, &dec_generic, &dec_slice, &dec_stream] {
+        assert_eq!((s.width, s.height), (5, 3));
+        assert_eq!(s.loop_count, LoopCount::ONCE);
+        assert_eq!(s.frames.len(), 4);
+        for ((f, p), orig) in s.frames.iter().zip(&dec_pages).zip(&pages) {
+            assert_eq!(f.image.spec.width, orig.spec.width);
+            assert_eq!(f.image.spec.height, orig.spec.height);
+            assert_eq!(f.image.spec.format, orig.spec.format);
+            assert_eq!(f.image.spec.frame_count, 4);
+            assert_eq!(f.image.data, orig.data);
+            assert_eq!(f.image.data, p.data);
+        }
+    }
+
+    // Deceptive PageNumber = [99, 65535] is strictly advisory and succeeds under max_frames = 1.
+    let mut deceptive = Vec::new();
+    {
+        let mut enc = TiffEncoder::new(Cursor::new(&mut deceptive)).unwrap();
+        let mut img = enc.new_image::<colortype::Gray8>(2, 2).unwrap();
+        img.encoder()
+            .write_tag(tiff::tags::Tag::Unknown(297), &[99u16, 65535u16][..])
+            .unwrap();
+        img.write_data(&[1, 2, 3, 4]).unwrap();
+    }
+    let mut one_frame = budget.clone();
+    one_frame.max_frames = 1;
+    let dec_adv = decode_tiff_frames(&deceptive, &one_frame).unwrap();
+    assert_eq!(dec_adv.frames.len(), 1);
+    assert_eq!(dec_adv.frames[0].image.data, [1, 2, 3, 4]);
+
+    // LoopCount::Finite(0) rejected.
+    assert!(matches!(
+        encode_tiff_frames(&single_seq.with_loop_count(LoopCount::Finite(0))),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+}
+
+#[test]
+fn tiff_bigtiff_multipage_le_be_and_subifd_budget_safety() {
+    let budget = ResourceBudget::default();
+
+    // BigTIFF LE heterogeneous 3-page via TiffEncoder::new_big.
+    let mut big_le = Vec::new();
+    {
+        let mut enc = TiffEncoder::new_big(Cursor::new(&mut big_le)).unwrap();
+        enc.write_image::<colortype::Gray8>(3, 2, &[1, 2, 3, 4, 5, 6])
+            .unwrap();
+        enc.write_image::<colortype::RGB8>(2, 2, &[10, 20, 30, 40, 50, 60, 70, 80, 90, 1, 2, 3])
+            .unwrap();
+        enc.write_image::<colortype::RGBA16>(1, 2, &[100, 200, 300, 65535, 400, 500, 600, 0])
+            .unwrap();
+    }
+    let seq_le = decode_tiff_frames(&big_le, &budget).unwrap();
+    let (seq_le_stream, _) =
+        decode_frames_source(&StreamSource::new(Cursor::new(big_le)), &budget).unwrap();
+    assert_eq!(seq_le.loop_count, LoopCount::ONCE);
+    assert_eq!(seq_le.frames.len(), 3);
+    assert_eq!(seq_le.frames[0].image.spec.format, PixelFormat::GRAY8);
+    assert_eq!(seq_le.frames[1].image.spec.format, PixelFormat::RGB8);
+    assert_eq!(seq_le.frames[2].image.spec.format, PixelFormat::RGBA16);
+    assert_eq!(seq_le_stream.frames.len(), 3);
+    assert_eq!(
+        seq_le_stream.frames[2].image.data,
+        seq_le.frames[2].image.data
+    );
+
+    // Hand-crafted BigTIFF BE 2-page (Gray8 3x2 + Rgb8 2x1).
+    let push_big_be = |buf: &mut Vec<u8>, tag: u16, ty: u16, cnt: u64, raw: [u8; 8]| {
+        buf.extend_from_slice(&tag.to_be_bytes());
+        buf.extend_from_slice(&ty.to_be_bytes());
+        buf.extend_from_slice(&cnt.to_be_bytes());
+        buf.extend_from_slice(&raw);
+    };
+    let short_be = |v: u16| -> [u8; 8] {
+        let b = v.to_be_bytes();
+        [b[0], b[1], 0, 0, 0, 0, 0, 0]
+    };
+    let mut big_be = Vec::new();
+    big_be.extend_from_slice(&[b'M', b'M', 0, 43, 0, 8, 0, 0]);
+    let p0_off = 16u64;
+    let p0_px = [11u8, 22, 33, 44, 55, 66];
+    let p1_off = p0_off + 6;
+    let p1_px = [1u8, 2, 3, 200, 210, 220];
+    let ifd0_off = p1_off + 6; // 28
+    let ifd_size = 8 + 9 * 20 + 8; // 196
+    let ifd1_off = ifd0_off + ifd_size;
+    big_be.extend_from_slice(&ifd0_off.to_be_bytes());
+    big_be.extend_from_slice(&p0_px);
+    big_be.extend_from_slice(&p1_px);
+    // IFD0: Gray8 3x2
+    big_be.extend_from_slice(&9u64.to_be_bytes());
+    push_big_be(&mut big_be, 256, 16, 1, 3u64.to_be_bytes());
+    push_big_be(&mut big_be, 257, 16, 1, 2u64.to_be_bytes());
+    push_big_be(&mut big_be, 258, 3, 1, short_be(8));
+    push_big_be(&mut big_be, 259, 3, 1, short_be(1));
+    push_big_be(&mut big_be, 262, 3, 1, short_be(1));
+    push_big_be(&mut big_be, 273, 16, 1, p0_off.to_be_bytes());
+    push_big_be(&mut big_be, 277, 3, 1, short_be(1));
+    push_big_be(&mut big_be, 278, 16, 1, 2u64.to_be_bytes());
+    push_big_be(&mut big_be, 279, 16, 1, 6u64.to_be_bytes());
+    big_be.extend_from_slice(&ifd1_off.to_be_bytes());
+    // IFD1: Rgb8 2x1 (BitsPerSample [8,8,8] fits inline in 8 bytes!)
+    big_be.extend_from_slice(&9u64.to_be_bytes());
+    push_big_be(&mut big_be, 256, 16, 1, 2u64.to_be_bytes());
+    push_big_be(&mut big_be, 257, 16, 1, 1u64.to_be_bytes());
+    push_big_be(&mut big_be, 258, 3, 3, [0, 8, 0, 8, 0, 8, 0, 0]);
+    push_big_be(&mut big_be, 259, 3, 1, short_be(1));
+    push_big_be(&mut big_be, 262, 3, 1, short_be(2));
+    push_big_be(&mut big_be, 273, 16, 1, p1_off.to_be_bytes());
+    push_big_be(&mut big_be, 277, 3, 1, short_be(3));
+    push_big_be(&mut big_be, 278, 16, 1, 1u64.to_be_bytes());
+    push_big_be(&mut big_be, 279, 16, 1, 6u64.to_be_bytes());
+    big_be.extend_from_slice(&0u64.to_be_bytes());
+
+    let (seq_be, _) =
+        decode_frames_source(&StreamSource::new(Cursor::new(big_be)), &budget).unwrap();
+    assert_eq!(seq_be.frames.len(), 2);
+    assert_eq!(seq_be.frames[0].image.data, p0_px);
+    assert_eq!(seq_be.frames[1].image.spec.format, PixelFormat::RGB8);
+    assert_eq!(seq_be.frames[1].image.data, p1_px);
+
+    // BigTIFF inline count=2 LONG SubIFDs (tag 330): 2nd offset cycles back to IFD0 (16).
+    let make_big_subifd = |ty: u16, cnt: u64, raw: [u8; 8]| -> Vec<u8> {
+        let mut b = vec![b'I', b'I', 43, 0, 8, 0, 0, 0];
+        b.extend_from_slice(&16u64.to_le_bytes()); // IFD0 at 16
+        b.extend_from_slice(&1u64.to_le_bytes()); // 1 entry
+        b.extend_from_slice(&330u16.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&cnt.to_le_bytes());
+        b.extend_from_slice(&raw);
+        b.extend_from_slice(&0u64.to_le_bytes()); // next IFD = 0
+        // Empty valid SubIFD at offset 52 (16 + 8 + 20 + 8).
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b
+    };
+    let mut two_longs = [0u8; 8];
+    two_longs[0..4].copy_from_slice(&52u32.to_le_bytes());
+    two_longs[4..8].copy_from_slice(&16u32.to_le_bytes()); // cycle to IFD0
+    assert!(matches!(
+        check_container_preflight(&make_big_subifd(4, 2, two_longs), &budget),
+        Err(ImgError::CycleDetected { .. })
+    ));
+    // SubIFD overlapping BigTIFF header (< 16) and invalid field type (SHORT = 3).
+    assert!(matches!(
+        check_container_preflight(&make_big_subifd(16, 1, 8u64.to_le_bytes()), &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    assert!(matches!(
+        check_container_preflight(&make_big_subifd(3, 1, 52u64.to_le_bytes()), &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // Cumulative per-page ICC metadata budget & live-byte budget across 2 pages.
+    let mut p0 = make_u8_image(32, 32, ChannelLayout::Rgb, AlphaMode::Opaque);
+    let mut p1 = make_u8_image(32, 32, ChannelLayout::Rgb, AlphaMode::Opaque);
+    let icc: Arc<[u8]> = Arc::from(vec![0x42u8; 128]);
+    p0.spec.color.icc_profile = Some(icc.clone());
+    p1.spec.color.icc_profile = Some(icc.clone());
+    let two_icc = encode_tiff_pages(&[p0, p1]).unwrap();
+    let mut tight_meta = budget.clone();
+    tight_meta.max_metadata_bytes = 200; // fits 1 page (128), not 2 (256)
+    assert!(matches!(
+        decode_tiff_frames(&two_icc, &tight_meta),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+    let mut tight_live = budget.clone();
+    // Fits 1 page (3072+128=3200), tiff's Value scratch, and 2 pages of pixels alone (6144),
+    // but not 2 pages of pixels + ICC (6400).
+    tight_live.max_live_bytes = 6200;
+    let first = decode_tiff(&two_icc, &tight_live).unwrap();
+    assert_eq!(first.spec.color.icc_profile.as_deref(), Some(&icc[..]));
+    let live_res = decode_tiff_frames(&two_icc, &tight_live);
+    assert!(
+        matches!(
+            live_res,
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ),
+        "expected LiveBytes BudgetExceeded, got {live_res:?}"
+    );
+    // Also verify tiff's LimitsExceeded while reading ICC is not silently dropped.
+    let mut small = make_u8_image(4, 4, ChannelLayout::Rgb, AlphaMode::Opaque);
+    small.spec.color.icc_profile = Some(icc);
+    let small_icc = encode_tiff(&small.spec, &small.data).unwrap();
+    tight_live.max_live_bytes = 250; // fits 48+128=176, below tiff's Vec<Value> tag limit
+    assert!(matches!(
+        decode_tiff(&small_icc, &tight_live),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
 }

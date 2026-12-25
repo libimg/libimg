@@ -656,7 +656,7 @@ impl ImgContext {
             }
         }
         // Route footer-sniffed TGA 2.0, multi-magic HDR (`#?RADIANCE`/`#?RGBE`),
-        // multi-brand AVIF (`avif`/`avis`/`mif1`), and non-TIFF camera RAW
+        // multi-brand AVIF/unci (`avif`/`avis`/`mif1`/`msf1`/`unif`), and non-TIFF camera RAW
         // (`ORF`/`RW2`/`RAF`) directly when registered & enabled.
         let direct_fmt = match container {
             ContainerKind::Tga => Some(CodecFormat::Tga),
@@ -857,8 +857,8 @@ impl ImgContext {
         encode_format(image, format)
     }
 
-    /// Decode all frames or pages (`GIF`, `APNG`/`PNG`, `WebP`, multi-page `TIFF`) from `src`
-    /// under `self.budget`.
+    /// Decode all frames or pages (`GIF`, `APNG`/`PNG`, `WebP`, `AVIF`/`avis`, multi-page `TIFF`)
+    /// from `src` under `self.budget`.
     pub fn decode_frames(&self, src: &[u8]) -> ImgResult<libimg_codec::ImageSequence> {
         libimg_codec::decode_frames(src, &self.budget)
     }

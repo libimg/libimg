@@ -82,7 +82,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "avif")]
 pub use avif_codec::{
-    AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_gain_map,
+    AvifBitDepth, AvifEncodeOptions, decode_avif, decode_avif_frames, encode_avif,
+    encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_gain_map,
     encode_avif_with_options,
 };
 #[cfg(feature = "bmp")]
@@ -151,7 +152,10 @@ pub use sequence::{
 #[cfg(feature = "tga")]
 pub use tga_codec::{decode_tga, encode_tga};
 #[cfg(feature = "tiff")]
-pub use tiff_codec::{decode_tiff, decode_tiff_pages, encode_tiff, encode_tiff_pages};
+pub use tiff_codec::{
+    decode_tiff, decode_tiff_frames, decode_tiff_pages, encode_tiff, encode_tiff_frames,
+    encode_tiff_pages,
+};
 #[cfg(feature = "webp")]
 pub use webp_codec::{decode_webp, decode_webp_frames, encode_webp, encode_webp_frames};
 

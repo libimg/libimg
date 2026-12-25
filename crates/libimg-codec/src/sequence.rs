@@ -1,5 +1,5 @@
 //! Unified multi-frame animation and multi-page image sequence API spanning `GIF`, `APNG`,
-//! animated `WebP`, and multi-page `TIFF`.
+//! animated `WebP`, animated `AVIF` (`avis`), and multi-page `TIFF`.
 
 use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 use libimg_io::{ByteSource, IoSnapshot, MeteredSource};
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CodecFormat, ContainerKind, DecodedImage, PREFLIGHT_HEADER_WINDOW,
-    check_container_prefix_preflight, sniff_container,
+    check_container_prefix_preflight, is_avif_brand, sniff_container,
 };
 
 /// Frame disposal method applied to the frame rectangle after displaying a frame.
@@ -188,13 +188,17 @@ impl ImageSequence {
 fn is_sequence_container(kind: ContainerKind) -> bool {
     matches!(
         kind,
-        ContainerKind::Gif | ContainerKind::Png | ContainerKind::Webp | ContainerKind::Tiff
+        ContainerKind::Gif
+            | ContainerKind::Png
+            | ContainerKind::Webp
+            | ContainerKind::Tiff
+            | ContainerKind::Isobmff
     )
 }
 
-/// Decode all frames or pages of a `GIF`, `PNG`/`APNG`, `WebP`, or `TIFF` container under
-/// `budget`, enforcing `budget.check_frames` and cumulative live-byte caps before allocating
-/// frame buffers.
+/// Decode all frames or pages of a `GIF`, `PNG`/`APNG`, `WebP`, `AVIF` (`avis`/still/`unci`), or
+/// `TIFF` container under `budget`, enforcing `budget.check_frames` and cumulative live-byte caps
+/// before allocating frame buffers.
 ///
 /// DNG containers (when the `dng` feature is enabled) are rejected with
 /// [`ImgError::UnsupportedFeature`]; use `decode_dng` instead.
@@ -211,6 +215,10 @@ pub fn decode_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequ
         ContainerKind::Png => crate::png_codec::decode_png_frames(src, budget),
         #[cfg(feature = "webp")]
         ContainerKind::Webp => crate::webp_codec::decode_webp_sequence(src, budget),
+        #[cfg(feature = "avif")]
+        ContainerKind::Isobmff if is_avif_brand(src) => {
+            crate::avif_codec::decode_avif_frames(src, budget)
+        }
         #[cfg(feature = "tiff")]
         ContainerKind::Tiff => {
             #[cfg(feature = "raw")]
@@ -227,7 +235,7 @@ pub fn decode_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequ
                     Some(0),
                 ));
             }
-            crate::tiff_codec::decode_tiff_sequence(src, budget)
+            crate::tiff_codec::decode_tiff_frames(src, budget)
         }
         other => Err(ImgError::unsupported(
             format!(
@@ -309,7 +317,10 @@ pub fn decode_frames_source<S: ByteSource + ?Sized>(
         }
         Err(err) => return Err(err),
     };
-    if !is_sequence_container(report.container) {
+    if !is_sequence_container(report.container)
+        || (report.container == ContainerKind::Isobmff
+            && (!cfg!(feature = "avif") || !is_avif_brand(&buf)))
+    {
         return Err(ImgError::unsupported(
             format!(
                 "multi-frame decode_frames_source does not support container {:?}",
@@ -396,19 +407,16 @@ pub fn decode_frames_source<S: ByteSource + ?Sized>(
     Ok((seq, metered.meter().snapshot()))
 }
 
-/// Encode an [`ImageSequence`] as `GIF`, `PNG`/`APNG`, animated lossless `WebP`, or multi-page
-/// `TIFF` under [`ResourceBudget::default()`].
+/// Encode an [`ImageSequence`] as `GIF`, `PNG`/`APNG`, animated lossless `WebP`, animated `AVIF`
+/// (`avis`), or multi-page `TIFF` under [`ResourceBudget::default()`].
 pub fn encode_frames(sequence: &ImageSequence, format: CodecFormat) -> ImgResult<Vec<u8>> {
     encode_frames_with_budget(sequence, format, &ResourceBudget::default())
 }
 
-/// Encode an [`ImageSequence`] as `GIF`, `PNG`/`APNG`, animated lossless `WebP`, or multi-page
-/// `TIFF`, validating frame count, dimensions, and cumulative pixel bytes against `budget`.
-pub fn encode_frames_with_budget(
+pub(crate) fn validate_encode_sequence(
     sequence: &ImageSequence,
-    format: CodecFormat,
     budget: &ResourceBudget,
-) -> ImgResult<Vec<u8>> {
+) -> ImgResult<()> {
     budget.validate()?;
     if sequence.width == 0 || sequence.height == 0 {
         return Err(ImgError::malformed(
@@ -459,6 +467,18 @@ pub fn encode_frames_with_budget(
         })?;
         budget.check_alloc_bytes(cumulative)?;
     }
+    Ok(())
+}
+
+/// Encode an [`ImageSequence`] as `GIF`, `PNG`/`APNG`, animated lossless `WebP`, animated `AVIF`
+/// (`avis`), or multi-page `TIFF`, validating frame count, dimensions, and cumulative pixel bytes
+/// against `budget`.
+pub fn encode_frames_with_budget(
+    sequence: &ImageSequence,
+    format: CodecFormat,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    validate_encode_sequence(sequence, budget)?;
 
     match format {
         #[cfg(feature = "gif")]
@@ -467,6 +487,8 @@ pub fn encode_frames_with_budget(
         CodecFormat::Png => crate::png_codec::encode_png_frames_with_budget(sequence, budget),
         #[cfg(feature = "webp")]
         CodecFormat::Webp => crate::webp_codec::encode_webp_frames_with_budget(sequence, budget),
+        #[cfg(feature = "avif")]
+        CodecFormat::Avif => crate::avif_codec::encode_avif_frames_with_budget(sequence, budget),
         #[cfg(feature = "tiff")]
         CodecFormat::Tiff => crate::tiff_codec::encode_tiff_sequence_with_budget(sequence, budget),
         other => Err(ImgError::unsupported(

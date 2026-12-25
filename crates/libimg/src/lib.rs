@@ -199,7 +199,8 @@ pub use stream::{
 pub use libimg_codec::decode_psd;
 #[cfg(feature = "avif")]
 pub use libimg_codec::{
-    AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_gain_map,
+    AvifBitDepth, AvifEncodeOptions, decode_avif, decode_avif_frames, encode_avif,
+    encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_gain_map,
     encode_avif_with_options,
 };
 pub use libimg_codec::{
@@ -257,7 +258,10 @@ pub use libimg_codec::{decode_qoi, encode_qoi};
 #[cfg(feature = "tga")]
 pub use libimg_codec::{decode_tga, encode_tga};
 #[cfg(feature = "tiff")]
-pub use libimg_codec::{decode_tiff, decode_tiff_pages, encode_tiff, encode_tiff_pages};
+pub use libimg_codec::{
+    decode_tiff, decode_tiff_frames, decode_tiff_pages, encode_tiff, encode_tiff_frames,
+    encode_tiff_pages,
+};
 #[cfg(feature = "webp")]
 pub use libimg_codec::{decode_webp, decode_webp_frames, encode_webp, encode_webp_frames};
 pub use libimg_core::{

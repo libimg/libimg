@@ -18,6 +18,8 @@ use crate::exif::{
 use crate::sequence::{ImageFrame, ImageSequence, LoopCount};
 use crate::{ContainerKind, DecodedImage, preflight};
 
+const TAG_PAGE_NUMBER: Tag = Tag::Unknown(297);
+
 /// Decode the primary IFD (page 0) of a TIFF or BigTIFF image gated by
 /// [`preflight::check_container_preflight`] (`B1–B10`, IFD cycles) and [`ResourceBudget`].
 pub fn decode_tiff(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
@@ -30,7 +32,7 @@ pub fn decode_tiff(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
     }
 
     let mut decoder = open_tiff_decoder(src, budget)?;
-    decode_current_page(&mut decoder, src, 0, report.frames.max(1), 0, budget)
+    decode_current_page(&mut decoder, src, 0, report.frames.max(1), 0, 0, budget)
 }
 
 /// Decode every IFD page in a multi-page TIFF under cumulative `budget.max_frames` and
@@ -50,6 +52,7 @@ pub fn decode_tiff_pages(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<D
     let mut decoder = open_tiff_decoder(src, budget)?;
     let mut pages = Vec::new();
     let mut cumulative_bytes = 0u64;
+    let mut cumulative_meta_bytes = 0u64;
 
     loop {
         let next_idx = u32::try_from(pages.len() + 1)
@@ -63,12 +66,38 @@ pub fn decode_tiff_pages(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<D
             page_idx,
             total_pages,
             cumulative_bytes,
+            cumulative_meta_bytes,
             budget,
         )?;
         let page_exif_bytes = page.spec.exif.as_ref().map_or(0u64, |b| b.len() as u64);
+        let page_icc_bytes = page
+            .spec
+            .color
+            .icc_profile
+            .as_ref()
+            .map_or(0u64, |b| b.len() as u64);
+        let page_meta_bytes = page_exif_bytes.checked_add(page_icc_bytes).ok_or_else(|| {
+            ImgError::overflow(
+                "tiff_page_meta_bytes",
+                Some(page_exif_bytes),
+                Some(page_icc_bytes),
+            )
+        })?;
+        cumulative_meta_bytes = cumulative_meta_bytes
+            .checked_add(page_meta_bytes)
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "tiff_cumulative_meta_bytes",
+                    Some(cumulative_meta_bytes),
+                    Some(page_meta_bytes),
+                )
+            })?;
+        if cumulative_meta_bytes > 0 {
+            budget.check_metadata_bytes(cumulative_meta_bytes)?;
+        }
         cumulative_bytes = cumulative_bytes
             .checked_add(page.data.len() as u64)
-            .and_then(|v| v.checked_add(page_exif_bytes))
+            .and_then(|v| v.checked_add(page_meta_bytes))
             .ok_or_else(|| {
                 ImgError::overflow(
                     "tiff_cumulative_bytes",
@@ -90,17 +119,26 @@ pub fn decode_tiff_pages(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<D
     Ok(pages)
 }
 
-/// Decode every IFD page of a TIFF into a unified [`ImageSequence`].
+/// Decode every IFD page of a TIFF or BigTIFF container into a unified [`ImageSequence`].
 ///
-/// Sequence `(width, height)` records page 0's dimensions (matching [`ImageSequence::from_frames`]);
-/// individual pages may carry heterogeneous dimensions and pixel formats.
-pub(crate) fn decode_tiff_sequence(
-    src: &[u8],
-    budget: &ResourceBudget,
-) -> ImgResult<ImageSequence> {
+/// Sequence `(width, height)` records page 0's dimensions (matching [`ImageSequence::from_frames`]),
+/// and `loop_count` is [`LoopCount::ONCE`]; individual pages may carry heterogeneous dimensions
+/// and pixel formats. Advisory `PageNumber` (tag 297) values never override the actual IFD count
+/// or drive buffer allocation.
+pub fn decode_tiff_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequence> {
     let pages = decode_tiff_pages(src, budget)?;
     let frames = pages.into_iter().map(ImageFrame::new).collect();
     Ok(ImageSequence::from_frames(frames)?.with_loop_count(LoopCount::ONCE))
+}
+
+/// Encode a unified [`ImageSequence`] as a multi-page uncompressed TIFF container under
+/// [`ResourceBudget::default()`].
+pub fn encode_tiff_frames(sequence: &ImageSequence) -> ImgResult<Vec<u8>> {
+    crate::sequence::encode_frames_with_budget(
+        sequence,
+        crate::CodecFormat::Tiff,
+        &ResourceBudget::default(),
+    )
 }
 
 /// Encode one or more [`DecodedImage`] pages into a multi-page uncompressed TIFF container
@@ -145,7 +183,9 @@ where
     let mut cumulative_out = 0u64;
     let mut cumulative_meta = 0u64;
     let mut max_scratch = 0u64;
+    let mut page_count = 0usize;
     for image in images.clone() {
+        page_count += 1;
         let spec = &image.spec;
         budget.check_spec(spec)?;
         validate_tiff_encode_input(spec, &image.data)?;
@@ -182,12 +222,18 @@ where
         .ok_or_else(|| ImgError::overflow("tiff_encode_peak_bytes", None, None))?;
     budget.check_alloc_bytes(peak)?;
 
+    let total_pages_u16 = u16::try_from(page_count).unwrap_or(0);
     let mut out = Vec::new();
     {
         let mut cur = Cursor::new(&mut out);
         let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
-        for image in images {
-            encode_tiff_page(&mut encoder, &image.spec, &image.data, budget)?;
+        for (idx, image) in images.enumerate() {
+            let page_number = if page_count > 1 {
+                u16::try_from(idx).ok().map(|p| [p, total_pages_u16])
+            } else {
+                None
+            };
+            encode_tiff_page(&mut encoder, &image.spec, &image.data, page_number, budget)?;
         }
     }
     Ok(out)
@@ -204,7 +250,7 @@ pub fn encode_tiff(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     {
         let mut cur = Cursor::new(&mut out);
         let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
-        encode_tiff_page(&mut encoder, spec, data, &budget)?;
+        encode_tiff_page(&mut encoder, spec, data, None, &budget)?;
     }
     Ok(out)
 }
@@ -239,6 +285,7 @@ struct TiffPageMeta<'a> {
     icc: Option<&'a [u8]>,
     alpha: Option<AlphaMode>,
     orientation: Option<Orientation>,
+    page_number: Option<[u16; 2]>,
     ifd0_tags: &'a [RawTiffTag],
     exif_ifd_offset: Option<u32>,
     gps_ifd_offset: Option<u32>,
@@ -290,6 +337,7 @@ fn encode_tiff_page<W: std::io::Write + std::io::Seek>(
     encoder: &mut TiffEncoder<W>,
     spec: &ImageSpec,
     data: &[u8],
+    page_number: Option<[u16; 2]>,
     budget: &ResourceBudget,
 ) -> ImgResult<()> {
     let parsed_exif = match spec.exif.as_deref() {
@@ -310,6 +358,7 @@ fn encode_tiff_page<W: std::io::Write + std::io::Seek>(
         icc: spec.color.icc_profile.as_deref(),
         alpha: has_alpha.then_some(spec.color.alpha),
         orientation: spec.orientation,
+        page_number,
         ifd0_tags,
         exif_ifd_offset,
         gps_ifd_offset,
@@ -494,6 +543,11 @@ where
             .write_tag(Tag::Orientation, orientation.to_exif())
             .map_err(map_tiff_encode_error)?;
     }
+    if let Some(page_number) = meta.page_number {
+        img.encoder()
+            .write_tag(TAG_PAGE_NUMBER, &page_number[..])
+            .map_err(map_tiff_encode_error)?;
+    }
     if let Some(off) = meta.exif_ifd_offset {
         img.encoder()
             .write_tag(Tag::ExifDirectory, off)
@@ -585,9 +639,13 @@ pub(crate) fn inspect_tiff_page_spec<R: std::io::Read + std::io::Seek>(
         c
     };
 
-    if let Ok(icc) = decoder.get_tag_u8_vec(Tag::IccProfile) {
-        budget.check_metadata_bytes(icc.len() as u64)?;
-        color.icc_profile = Some(Arc::from(icc));
+    match decoder.get_tag_u8_vec(Tag::IccProfile) {
+        Ok(icc) => {
+            budget.check_metadata_bytes(icc.len() as u64)?;
+            color.icc_profile = Some(Arc::from(icc));
+        }
+        Err(err @ tiff::TiffError::LimitsExceeded) => return Err(map_tiff_error(err, budget)),
+        Err(_) => {}
     }
     spec.color = color;
     if let Ok(Some(raw_orient)) = decoder.find_tag_unsigned::<u16>(Tag::Orientation) {
@@ -602,6 +660,7 @@ fn decode_current_page(
     page_index: usize,
     frame_count: u32,
     prior_bytes: u64,
+    prior_meta_bytes: u64,
     budget: &ResourceBudget,
 ) -> ImgResult<DecodedImage> {
     let (mut spec, is_l1, is_cmyk) = inspect_tiff_page_spec(decoder, frame_count, budget)?;
@@ -610,10 +669,24 @@ fn decode_current_page(
         .icc_profile
         .as_ref()
         .map_or(0u64, |b| b.len() as u64);
+    let meta_with_icc = prior_meta_bytes.checked_add(icc_bytes).ok_or_else(|| {
+        ImgError::overflow(
+            "tiff_cumulative_icc_bytes",
+            Some(prior_meta_bytes),
+            Some(icc_bytes),
+        )
+    })?;
+    if meta_with_icc > 0 {
+        budget.check_metadata_bytes(meta_with_icc)?;
+    }
+    let held_with_icc = prior_bytes.checked_add(icc_bytes).ok_or_else(|| {
+        ImgError::overflow("tiff_held_icc_bytes", Some(prior_bytes), Some(icc_bytes))
+    })?;
+    budget.check_alloc_bytes(held_with_icc)?;
     let mut exif_budget = budget.clone();
-    exif_budget.max_live_bytes = budget.max_live_bytes.saturating_sub(prior_bytes);
+    exif_budget.max_live_bytes = budget.max_live_bytes.saturating_sub(held_with_icc);
     let (exif_orient, exif_blob) =
-        extract_tiff_exif_and_orientation(src, page_index, icc_bytes, &exif_budget)?;
+        extract_tiff_exif_and_orientation(src, page_index, meta_with_icc, &exif_budget)?;
     let exif_bytes = exif_blob.as_ref().map_or(0u64, |b| b.len() as u64);
     if spec.orientation.is_none() {
         spec.orientation = exif_orient;
@@ -641,13 +714,13 @@ fn decode_current_page(
         out_bytes
     };
     let page_peak_bytes = out_bytes.max(raw_tiff_bytes);
-    let total_need = prior_bytes
+    let total_need = held_with_icc
         .checked_add(exif_bytes)
         .and_then(|v| v.checked_add(page_peak_bytes))
         .ok_or_else(|| {
             ImgError::overflow(
                 "tiff_cumulative_page_bytes",
-                Some(prior_bytes),
+                Some(held_with_icc),
                 Some(page_peak_bytes),
             )
         })?;

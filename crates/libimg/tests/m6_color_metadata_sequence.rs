@@ -2402,3 +2402,98 @@ fn sequence_exact_budget_unknown_len_dng_reject_and_avif_guards() {
         Some(Orientation::Rotate90)
     );
 }
+
+#[test]
+fn m8_facade_avis_unci_and_tiff_frames_smoke() {
+    let ctx = ImgContext::default_context().unwrap();
+    let opts = AvifEncodeOptions {
+        quality: 90.0,
+        alpha_quality: 90.0,
+        speed: 10,
+        bit_depth: AvifBitDepth::Eight,
+    };
+    let seq = ImageSequence::from_frames(vec![
+        ImageFrame::new(make_solid_rgba8(8, 8, [220, 20, 20, 255])).with_delay_ms(40),
+        ImageFrame::new(make_solid_rgba8(8, 8, [20, 200, 40, 128])).with_delay_ms(80),
+    ])
+    .unwrap()
+    .with_loop_count(LoopCount::Finite(2));
+
+    let avis = libimg::encode_avif_frames_with_options(&seq, opts).unwrap();
+    let rep = probe(&avis).unwrap();
+    assert_eq!(rep.frames, 2);
+    let dec = ctx.decode_frames(&avis).unwrap();
+    assert_eq!(dec.frames.len(), 2);
+    assert_eq!(dec.loop_count, LoopCount::Finite(2));
+    assert_eq!(
+        libimg::decode_avif_frames(&avis, &ResourceBudget::default())
+            .unwrap()
+            .frames
+            .len(),
+        2
+    );
+    let (dec_stream, _) = ctx
+        .decode_frames_source(&StreamSource::new(Cursor::new(avis.clone())))
+        .unwrap();
+    assert_eq!(dec_stream.frames.len(), 2);
+    assert_eq!(decode_bytes(&avis).unwrap().spec.frame_count, 2);
+    let one = ImageSequence::from_frames(vec![seq.frames[0].clone()]).unwrap();
+    assert_eq!(
+        libimg::encode_avif_frames(&one).unwrap(),
+        ctx.encode_frames(&one, CodecFormat::Avif).unwrap()
+    );
+
+    // `unif` `unci` (uncC v1 `rgb3`) routes through `ImgContext::decode_bytes` and `probe`.
+    let bx = |tag: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(tag);
+        v.extend_from_slice(body);
+        v
+    };
+    let fbx = |tag: &[u8; 4], ver: u8, body: &[u8]| -> Vec<u8> {
+        let mut v = vec![ver, 0, 0, 0];
+        v.extend_from_slice(body);
+        bx(tag, &v)
+    };
+    let infe = fbx(b"infe", 2, b"\x00\x01\x00\x00unci\0");
+    let iinf = fbx(b"iinf", 0, &[&[0u8, 1][..], &infe].concat());
+    let iloc = fbx(
+        b"iloc",
+        1,
+        &[
+            0x44, 0x00, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3,
+        ],
+    );
+    let ipco = bx(
+        b"ipco",
+        &[
+            fbx(b"ispe", 0, &[0, 0, 0, 1, 0, 0, 0, 1]),
+            fbx(b"uncC", 1, b"rgb3"),
+        ]
+        .concat(),
+    );
+    let ipma = fbx(b"ipma", 0, &[0, 0, 0, 1, 0, 1, 2, 1, 0x82]);
+    let meta = fbx(
+        b"meta",
+        0,
+        &[
+            fbx(b"pitm", 0, &[0, 1]),
+            iinf,
+            iloc,
+            bx(b"iprp", &[ipco, ipma].concat()),
+            bx(b"idat", &[9, 8, 7]),
+        ]
+        .concat(),
+    );
+    let unci = [bx(b"ftyp", b"unif\0\0\0\0"), meta].concat();
+    assert_eq!(probe(&unci).unwrap().width, Some(1));
+    let dec_unci = ctx.decode_bytes(&unci).unwrap();
+    assert_eq!(dec_unci.spec.format, PixelFormat::RGB8);
+    assert_eq!(dec_unci.data, [9, 8, 7]);
+
+    // Multi-page TIFF facade re-exports.
+    let tiff_bytes = libimg::encode_tiff_frames(&seq).unwrap();
+    let tiff_seq = libimg::decode_tiff_frames(&tiff_bytes, &ResourceBudget::default()).unwrap();
+    assert_eq!(tiff_seq.frames.len(), 2);
+    assert_eq!(tiff_seq.loop_count, LoopCount::ONCE);
+}
