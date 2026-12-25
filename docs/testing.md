@@ -100,6 +100,15 @@ Each format family is isolated in its own feature-gated integration test binary:
   `<target_dir>/plugin-example-target`), and adversarial `LIPC` v1 framing,
   bounded-`stderr`, and timeout/kill-and-reap tests (uses `PYO3_PYTHON` or
   `python3` on non-`wasm32`)
+- `m8_jxl_plugin.rs` — standalone `plugins/libimg-plugin-jxl` (built offline
+  `--locked` into `<target_dir>/plugin-jxl-target`) and `libimg::plugin` Tier-2
+  JXL bridge tests: dual-magic (`0xFF 0x0A` and ISOBMFF `JXL `) routing,
+  pure-Rust `Probe`/`Preflight` (`SizeHeader`, `jxlc`/`jxlp`), `B1–B10` and
+  container bomb/cycle rejections, hermetic `djxl`/`cjxl` `Decode`/`Encode`
+  parity (`Gray`/`GrayAlpha`/`Rgb`/`Rgba` `U8`/`U16`), missing-tool
+  `UnsupportedFeature`, env/`PATH` resolution, timeout/kill and RAII temp
+  cleanup, ratio-bomb/response-cap guards, and `> 64 KiB` `StreamSource` (uses
+  `PYO3_PYTHON` or `python3` for executable shims on Unix)
 
 ### `crates/libimg-bench/tests/`
 
@@ -242,6 +251,7 @@ scripts/test-subset --check
 cargo fmt --all -- --check
 cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 cargo fmt --manifest-path plugins/libimg-plugin-example/Cargo.toml --all -- --check
+cargo fmt --manifest-path plugins/libimg-plugin-jxl/Cargo.toml --all -- --check
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 cargo test --offline --locked --workspace
 cargo check --offline --locked -p libimg-py --features extension-module
@@ -249,6 +259,7 @@ cargo check --offline --locked -p libimg-wasm --target wasm32-unknown-unknown
 cargo check --offline --locked --manifest-path fuzz/Cargo.toml --all-targets
 cargo clippy --offline --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 cargo clippy --offline --locked --manifest-path plugins/libimg-plugin-example/Cargo.toml --all-targets -- -D warnings
+cargo clippy --offline --locked --manifest-path plugins/libimg-plugin-jxl/Cargo.toml --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
 ```
 

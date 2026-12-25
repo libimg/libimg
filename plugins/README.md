@@ -56,9 +56,12 @@
   `validate_plugin_preflight` and every `DecodedImage` with `validate_plugin_image` (plus
   `ResourceBudget::check_decompressed_ratio` on decode and `check_alloc_bytes` on encode).
 - **Operational notes:**
-  - `CodecPlugin::probe` on `SubprocessCodecPlugin` matches `PluginManifest::probe` in-process
-    without spawning a subprocess; call `SubprocessCodecPlugin::probe_ipc` to invoke `OP_PROBE`
-    over IPC explicitly.
+  - `CodecPlugin::probe` on `SubprocessCodecPlugin` matches `PluginManifest::probe` and any
+    secondary probes attached via `SubprocessCodecPlugin::with_extra_probes` (each bounded to
+    `PREFLIGHT_HEADER_WINDOW`, `64 KiB`) in-process without spawning a subprocess; call
+    `SubprocessCodecPlugin::probe_ipc` to invoke `OP_PROBE` over IPC explicitly.
+    `CodecRegistry::probe_bytes` remains metadata-only and inspects only the primary
+    `PluginManifest::probe`.
   - Never place secrets in `PluginManifest::args`. `SubprocessCodecPlugin` also inherits the
     host process environment, so scrub sensitive environment variables in the caller or
     sandbox wrapper (for example `env -i`).
@@ -198,3 +201,82 @@ ctx.register_codec_plugin(plugin.codec_info(), Arc::new(plugin))?;
 ```
 
 End-to-end and adversarial IPC tests live in `crates/libimg/tests/m6_plugins.rs`.
+
+## Tier-2 JPEG XL Plugin: `plugins/libimg-plugin-jxl`
+
+`libimg-plugin-jxl` is a standalone, clean-room, `MIT OR Apache-2.0`, zero-dependency,
+`#![forbid(unsafe_code)]` `LIPC` v1 plugin for JPEG XL (`ContainerKind::Jxl`), covering both
+bare `0xFF 0x0A` codestreams and ISO BMFF `JXL ` containers (`00 00 00 0C 4A 58 4C 20 0D 0A 87 0A`
+with `jxlc` or sequential `jxlp` partial codestream boxes). Like `libimg-plugin-example`, it
+declares its own `[workspace]` and `Cargo.lock` outside the 18-crate root workspace so core stays
+free of C FFI, `dlopen`, and `libjxl` dependencies, and `libimg-wasm` is unaffected.
+
+- **Pure-Rust `Probe` & `Preflight`:** Runs with zero external binaries. Parses the ISO/IEC
+  18181-1 `SizeHeader` (all `div8`, `u32` selector, and aspect-ratio modes) and walks ISO/IEC
+  18181-2 container boxes (`JXL `, `ftyp`, `jxll`, `jxlc`, sequential `jxlp` including
+  cross-box `SizeHeader` reassembly, `Exif`, `xml `, `brob`, `jbrd`, `jhgm`, `colr`, `jumb`,
+  `ispe`, and nested ISOBMFF containers) under `WireBudget`, enforcing metadata caps, a
+  2,048-box step cap, a depth-32 nesting cap, nested-`meta` cycle rejection, and forbidden
+  recursive `brob` wrapping. On `> 64 KiB` streaming prefixes, `Preflight` inspects the available
+  prefix of a truncated `jxlc`/`jxlp` box so oversized headers abort before the host buffers the
+  remainder.
+- **Bounded `djxl` / `cjxl` `Decode` & `Encode` bridge:**
+  - Tool resolution order: `--djxl <path>` / `--djxl=<path>` and `--cjxl <path>` /
+    `--cjxl=<path>`, then `LIBIMG_JXL_DJXL` / `LIBIMG_JXL_CJXL`, then `djxl` / `cjxl` on `PATH`.
+    Pass `--container` to forward `--container=1` to `cjxl` for ISO BMFF `JXL ` output. Never
+    place secrets in tool paths or `argv`.
+  - When `djxl` or `cjxl` is absent (`NotFound`), the plugin returns `STATUS_ERR_UNSUPPORTED`
+    (`ImgError::UnsupportedFeature`) before creating temporary files.
+  - Lossless binary Netpbm pixel exchange in a private (`0700` on Unix), RAII-removed temporary
+    directory with `0600` staged input files: `cjxl -d 0 [--container=1]` receives `P5` PGM
+    (`Gray`), `P6` PPM (`Rgb`), or `P7` PAM (`GrayAlpha`, `Rgba`) for full-width interleaved
+    `U8` and `U16` (little-endian ↔ big-endian swapped); `djxl input.jxl output.pam` output is
+    parsed from `P7` PAM, `P6` PPM, or `P5` PGM (exact for `MAXVAL` `255`/`65535`; intermediate
+    `MAXVAL` such as `1023`/`4095` is bounds-checked and linearly scaled to `U8`/`U16`;
+    90°/270° orientation-swapped `h × w` dimensions are accepted; multi-frame `output-*.pam` /
+    `output.pam-*.pam` outputs return `STATUS_ERR_UNSUPPORTED`, while `djxl` versions that write
+    only frame 0 to `output.pam` decode that single frame).
+  - Netpbm exchange is single-frame and pixel-only: decoded frames are tagged sRGB
+    (`Opaque` for `Gray`/`Rgb`, `Straight` for `GrayAlpha`/`Rgba`) with no ICC/EXIF/gain-map
+    payloads, and validated ICC/EXIF bytes on `Encode` requests are drained without buffering.
+  - Safety guards: `stdin`/`stdout` are redirected to null and `stderr` is drained up to `16 KiB`
+    (never leaking host `LIPC` pipes; custom wrapper scripts should `exec` the tool rather than
+    leaving background grandchildren holding `stderr` open); `max_wall_ms` reserves a small margin
+    (`min(max_wall_ms / 5, 100 ms)`) so the plugin kills/reaps the tool, drops its temp dir, and
+    returns `STATUS_ERR_BUDGET_EXCEEDED` before the host terminates it; pre-spawn and post-spawn
+    `max_decompressed_ratio`, `max_response_bytes`, live temp-output polling, regular-file
+    (non-symlink) checks, and post-encode `SizeHeader` verification all apply.
+
+Build it offline in its own target directory:
+
+```bash
+cargo build --offline --locked \
+  --manifest-path plugins/libimg-plugin-jxl/Cargo.toml \
+  --target-dir /tmp/libimg-plugin-jxl-target
+```
+
+Register it on `ImgContext` via the non-`wasm32` `libimg::plugin` helpers (which attach both
+`jxl_codestream_probe()` and `jxl_container_probe()` under `JXL_CODEC_ID = "jxl"` at default
+priority `JXL_DEFAULT_PRIORITY = 70`):
+
+```rust,no_run
+use libimg::plugin::{JxlPluginOptions, register_jxl_plugin};
+use libimg::{ImgContext, PluginLimits, ResourceBudget};
+
+# fn main() -> libimg::ImgResult<()> {
+let budget = ResourceBudget::strict();
+let mut ctx = ImgContext::new(budget.clone())?;
+let _plugin = register_jxl_plugin(
+    &mut ctx,
+    "/tmp/libimg-plugin-jxl-target/debug/libimg-plugin-jxl",
+    PluginLimits::from_budget(&budget)?,
+    &JxlPluginOptions::default(),
+)?;
+# Ok(())
+# }
+```
+
+Offline integration tests (native `Probe`/`Preflight`, `B1–B10`/container bombs, hermetic
+`djxl`/`cjxl` `Decode`/`Encode` parity, missing-tool `UnsupportedFeature`, timeout/kill,
+ratio-bomb rejection, and `> 64 KiB` `StreamSource`) live in
+`crates/libimg/tests/m8_jxl_plugin.rs`.

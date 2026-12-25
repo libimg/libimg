@@ -42,11 +42,12 @@ jobs:
           ./scripts/test-subset --list
           ./scripts/test-subset --check
 
-      - name: Check formatting (workspace, fuzz, and example plugin)
+      - name: Check formatting (workspace, fuzz, and standalone plugins)
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
           cargo fmt --manifest-path plugins/libimg-plugin-example/Cargo.toml --all -- --check
+          cargo fmt --manifest-path plugins/libimg-plugin-jxl/Cargo.toml --all -- --check
 
   check:
     name: Clippy, docs, WASM, PyO3 & fuzz
@@ -89,11 +90,12 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
 
-      - name: Check and clippy standalone fuzz workspace and example plugin
+      - name: Check and clippy standalone fuzz workspace and plugins
         run: |
           cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
           cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path plugins/libimg-plugin-example/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path plugins/libimg-plugin-jxl/Cargo.toml --all-targets -- -D warnings
 
   test:
     name: Workspace tests (Lavapipe & headless Chrome WASM)

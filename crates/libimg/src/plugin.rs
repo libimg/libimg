@@ -18,11 +18,13 @@
 //! - full host-side validation of returned [`PreflightReport`] and [`DecodedImage`] values
 //!   before returning them to callers.
 //!
-//! See `plugins/README.md` for the complete `LIPC` v1 wire specification and
-//! `plugins/libimg-plugin-example/` for a runnable `MIT OR Apache-2.0` reference plugin.
+//! See `plugins/README.md` for the complete `LIPC` v1 wire specification,
+//! `plugins/libimg-plugin-example/` for a runnable `MIT OR Apache-2.0` reference plugin, and
+//! `plugins/libimg-plugin-jxl/` for the standalone Tier-2 JPEG XL plugin (paired with
+//! [`jxl_plugin_manifest`], [`jxl_subprocess_plugin`], and [`register_jxl_plugin`]).
 
 use std::io::{ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -30,16 +32,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use libimg_codec::{
-    CodecPlugin, ContainerKind, DecodedImage, PreflightReport, validate_plugin_image,
-    validate_plugin_preflight,
+    CodecPlugin, ContainerKind, DecodedImage, PREFLIGHT_HEADER_WINDOW, PreflightReport,
+    validate_plugin_image, validate_plugin_preflight,
 };
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, Cicp, CodecInfo, CodecOrigin, ColorInfo,
     DecodeCapabilities, FormatProbe, ImageSpec, ImgError, ImgResult, IoErrorKind, Orientation,
-    PixelFormat, Primaries, ResourceBudget, SampleType, TransferFn,
+    PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier, TransferFn,
 };
 
-use crate::context::validate_plugin_id;
+use crate::context::{ImgContext, validate_plugin_id};
 
 /// Four-byte magic prefix for `LIPC` v1 IPC frames.
 pub const PLUGIN_IPC_MAGIC: [u8; 4] = *b"LIPC";
@@ -51,6 +53,17 @@ pub const PLUGIN_IPC_HEADER_LEN: usize = 12;
 pub const DEFAULT_MAX_STDERR_BYTES: usize = 16 * 1024;
 /// Hard ceiling on [`PluginLimits::max_stderr_bytes`].
 pub const MAX_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Canonical codec ID registered by [`jxl_plugin_manifest`] and [`register_jxl_plugin`].
+pub const JXL_CODEC_ID: &str = "jxl";
+/// Two-byte bare JPEG XL codestream signature (ISO/IEC 18181-1 §A.1).
+pub const JXL_CODESTREAM_MAGIC: [u8; 2] = [0xFF, 0x0A];
+/// Twelve-byte ISO BMFF JPEG XL container signature box (ISO/IEC 18181-2 §A.2.1).
+pub const JXL_CONTAINER_MAGIC: [u8; 12] = [
+    0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+];
+/// Default dispatch priority for the Tier-2 JPEG XL plugin (matches `configs/formats/jxl.toml`).
+pub const JXL_DEFAULT_PRIORITY: i32 = 70;
 
 const MAX_SPDX_LEN: usize = 256;
 const MAX_SPDX_DEPTH: usize = 32;
@@ -415,9 +428,9 @@ impl PluginLimits {
 
 /// Process-isolated Tier-2 [`CodecPlugin`] backed by a one-shot `LIPC` v1 subprocess.
 ///
-/// [`CodecPlugin::probe`] evaluates [`PluginManifest::probe`] in-process without spawning a
-/// child. Use [`Self::probe_ipc`] when you explicitly want to exercise the plugin's `OP_PROBE`
-/// IPC handler.
+/// [`CodecPlugin::probe`] evaluates [`PluginManifest::probe`] and any secondary probes attached
+/// via [`Self::with_extra_probes`] in-process without spawning a child. Use [`Self::probe_ipc`]
+/// when you explicitly want to exercise the plugin's `OP_PROBE` IPC handler.
 ///
 /// Plugins must not leak inherited `stdin`/`stdout`/`stderr` descriptors to background
 /// descendant processes; on timeout or error the host kills and reaps the direct child process
@@ -425,6 +438,7 @@ impl PluginLimits {
 #[derive(Debug, Clone)]
 pub struct SubprocessCodecPlugin {
     manifest: PluginManifest,
+    extra_probes: Vec<FormatProbe>,
     limits: PluginLimits,
 }
 
@@ -433,13 +447,58 @@ impl SubprocessCodecPlugin {
     pub fn new(manifest: PluginManifest, limits: PluginLimits) -> ImgResult<Self> {
         manifest.validate()?;
         limits.validate()?;
-        Ok(Self { manifest, limits })
+        Ok(Self {
+            manifest,
+            extra_probes: Vec::new(),
+            limits,
+        })
+    }
+
+    /// Append validated secondary [`FormatProbe`] rules evaluated by [`CodecPlugin::probe`] for
+    /// multi-signature formats (such as bare vs. ISOBMFF-containerized JPEG XL).
+    ///
+    /// Each secondary probe's magic window (`magic_offset + magic_bytes.len()`) must fit within
+    /// [`PREFLIGHT_HEADER_WINDOW`] so [`ImgContext::decode_source`] can evaluate it on the initial
+    /// header prefix without bypassing built-in streaming guards. Note that
+    /// [`libimg_core::CodecRegistry::probe_bytes`] remains metadata-only and inspects only the
+    /// primary [`PluginManifest::probe`].
+    pub fn with_extra_probes<I>(mut self, probes: I) -> ImgResult<Self>
+    where
+        I: IntoIterator<Item = FormatProbe>,
+    {
+        for probe in probes {
+            probe.validate()?;
+            let magic_len = probe.magic_bytes.len() as u64;
+            let magic_end = probe.magic_offset.checked_add(magic_len).ok_or_else(|| {
+                ImgError::overflow(
+                    "plugin_extra_probe_end",
+                    Some(probe.magic_offset),
+                    Some(magic_len),
+                )
+            })?;
+            if magic_end > PREFLIGHT_HEADER_WINDOW as u64 {
+                return Err(ImgError::malformed_bounds(
+                    "plugin extra probe magic window exceeds PREFLIGHT_HEADER_WINDOW",
+                    Some(probe.magic_offset),
+                    PREFLIGHT_HEADER_WINDOW as u64,
+                    magic_end,
+                ));
+            }
+            self.extra_probes.push(probe);
+        }
+        Ok(self)
     }
 
     /// Borrow the validated [`PluginManifest`].
     #[inline]
     pub fn manifest(&self) -> &PluginManifest {
         &self.manifest
+    }
+
+    /// Borrow any secondary [`FormatProbe`] rules attached via [`Self::with_extra_probes`].
+    #[inline]
+    pub fn extra_probes(&self) -> &[FormatProbe] {
+        &self.extra_probes
     }
 
     /// Return the configured [`PluginLimits`] (before per-call [`ResourceBudget`] clamping).
@@ -671,7 +730,7 @@ impl SubprocessCodecPlugin {
 
 impl CodecPlugin for SubprocessCodecPlugin {
     fn probe(&self, head: &[u8]) -> bool {
-        self.manifest.probe.matches(head)
+        self.manifest.probe.matches(head) || self.extra_probes.iter().any(|p| p.matches(head))
     }
 
     fn preflight(&self, src: &[u8], budget: &ResourceBudget) -> ImgResult<PreflightReport> {
@@ -781,6 +840,174 @@ impl CodecPlugin for SubprocessCodecPlugin {
             },
         )
     }
+}
+
+/// Configuration for registering the standalone Tier-2 `libimg-plugin-jxl` `LIPC` v1 plugin.
+///
+/// Never place secrets in `djxl` or `cjxl` paths; they are forwarded as `--djxl=<path>` and
+/// `--cjxl=<path>` CLI arguments in [`PluginManifest::args`]. When omitted, `libimg-plugin-jxl`
+/// falls back to `LIBIMG_JXL_DJXL` / `LIBIMG_JXL_CJXL` and then `djxl` / `cjxl` on `PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JxlPluginOptions {
+    /// Optional explicit path to the `djxl` decoder executable.
+    pub djxl: Option<PathBuf>,
+    /// Optional explicit path to the `cjxl` encoder executable.
+    pub cjxl: Option<PathBuf>,
+    /// When `true`, pass `--container` so `cjxl` emits an ISO BMFF `JXL ` container
+    /// (`--container=1`) instead of its default output (bare codestream, or container when
+    /// required by the codestream level).
+    pub container: bool,
+    /// Dispatch priority (higher wins; ties break lexicographically by codec ID).
+    pub priority: i32,
+    /// Whether the registered plugin advertises `preflight` and `decode`.
+    pub can_decode: bool,
+    /// Whether the registered plugin advertises `encode`.
+    pub can_encode: bool,
+}
+
+impl Default for JxlPluginOptions {
+    fn default() -> Self {
+        Self {
+            djxl: None,
+            cjxl: None,
+            container: false,
+            priority: JXL_DEFAULT_PRIORITY,
+            can_decode: true,
+            can_encode: true,
+        }
+    }
+}
+
+/// Return `true` when `head` begins with either [`JXL_CODESTREAM_MAGIC`] (`0xFF 0x0A`) or
+/// [`JXL_CONTAINER_MAGIC`] (the 12-byte ISO BMFF `JXL ` signature box).
+#[inline]
+#[must_use]
+pub fn is_jxl_magic(head: &[u8]) -> bool {
+    head.starts_with(&JXL_CODESTREAM_MAGIC) || head.starts_with(&JXL_CONTAINER_MAGIC)
+}
+
+/// Return the declarative [`FormatProbe`] for bare JPEG XL codestreams (`0xFF 0x0A` at offset 0).
+#[must_use]
+pub fn jxl_codestream_probe() -> FormatProbe {
+    FormatProbe {
+        format_id: JXL_CODEC_ID.to_owned(),
+        mime_type: "image/jxl".to_owned(),
+        extensions: vec!["jxl".to_owned()],
+        magic_offset: 0,
+        magic_bytes: JXL_CODESTREAM_MAGIC.to_vec(),
+        magic_mask: None,
+    }
+}
+
+/// Return the declarative [`FormatProbe`] for ISO BMFF JPEG XL containers (`JXL ` signature box
+/// at offset 0).
+#[must_use]
+pub fn jxl_container_probe() -> FormatProbe {
+    FormatProbe {
+        format_id: JXL_CODEC_ID.to_owned(),
+        mime_type: "image/jxl".to_owned(),
+        extensions: vec!["jxl".to_owned()],
+        magic_offset: 0,
+        magic_bytes: JXL_CONTAINER_MAGIC.to_vec(),
+        magic_mask: None,
+    }
+}
+
+/// Build and validate a [`PluginManifest`] for the standalone `libimg-plugin-jxl` binary.
+///
+/// The manifest uses [`JXL_CODEC_ID`] (`"jxl"`), SPDX license `"MIT OR Apache-2.0"`, and
+/// [`jxl_codestream_probe`] as its primary registry probe. Prefer [`jxl_subprocess_plugin`] or
+/// [`register_jxl_plugin`] so [`jxl_container_probe`] is also attached for in-process dual-magic
+/// routing of ISO BMFF `JXL ` containers.
+pub fn jxl_plugin_manifest(
+    executable: impl Into<PathBuf>,
+    options: &JxlPluginOptions,
+) -> ImgResult<PluginManifest> {
+    let mut args = Vec::new();
+    if let Some(ref djxl) = options.djxl {
+        args.push(format_jxl_tool_arg("djxl", djxl)?);
+    }
+    if let Some(ref cjxl) = options.cjxl {
+        args.push(format_jxl_tool_arg("cjxl", cjxl)?);
+    }
+    if options.container {
+        args.push("--container".to_owned());
+    }
+
+    let manifest = PluginManifest {
+        id: JXL_CODEC_ID.to_owned(),
+        display_name: "JPEG XL (Tier-2 LIPC Plugin)".to_owned(),
+        version: "0.1.0".to_owned(),
+        license: "MIT OR Apache-2.0".to_owned(),
+        executable: executable.into(),
+        args,
+        probe: jxl_codestream_probe(),
+        capabilities: DecodeCapabilities {
+            seek_tier: SeekTier::TierCMinusMultiPass,
+            supports_roi: false,
+            supports_streaming: false,
+            max_bit_depth: 16,
+            early_abort_scanline: false,
+            ..DecodeCapabilities::default()
+        },
+        can_decode: options.can_decode,
+        can_encode: options.can_encode,
+        priority: options.priority,
+    };
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+fn format_jxl_tool_arg(flag: &str, path: &Path) -> ImgResult<String> {
+    if path.as_os_str().is_empty() {
+        return Err(ImgError::malformed(
+            format!("JXL plugin {flag} path cannot be empty"),
+            None,
+        ));
+    }
+    let Some(text) = path.to_str() else {
+        return Err(ImgError::malformed(
+            format!("JXL plugin {flag} path must be valid UTF-8"),
+            None,
+        ));
+    };
+    if text.contains('\0') {
+        return Err(ImgError::malformed(
+            format!("JXL plugin {flag} path cannot contain NUL bytes"),
+            None,
+        ));
+    }
+    Ok(format!("--{flag}={text}"))
+}
+
+/// Construct a validated [`SubprocessCodecPlugin`] for `libimg-plugin-jxl` that matches both bare
+/// `0xFF 0x0A` codestreams and ISO BMFF `JXL ` containers in-process without spawning a child.
+pub fn jxl_subprocess_plugin(
+    executable: impl Into<PathBuf>,
+    limits: PluginLimits,
+    options: &JxlPluginOptions,
+) -> ImgResult<SubprocessCodecPlugin> {
+    let manifest = jxl_plugin_manifest(executable, options)?;
+    SubprocessCodecPlugin::new(manifest, limits)?.with_extra_probes([jxl_container_probe()])
+}
+
+/// Construct and register the Tier-2 `libimg-plugin-jxl` plugin on `ctx` under [`JXL_CODEC_ID`]
+/// (`"jxl"`), routing both bare `0xFF 0x0A` codestreams and ISO BMFF `JXL ` containers through
+/// [`ImgContext::probe`], [`ImgContext::probe_source`], [`ImgContext::decode_bytes`],
+/// [`ImgContext::decode_source`], [`ImgContext::open`], [`ImgContext::decode_bytes_as_id`], and
+/// [`ImgContext::encode_bytes_as_id`].
+///
+/// Call `ctx.unregister_codec(JXL_CODEC_ID)` first if an entry named `"jxl"` (for example a
+/// probe-only data-config descriptor) is already registered.
+pub fn register_jxl_plugin(
+    ctx: &mut ImgContext,
+    executable: impl Into<PathBuf>,
+    limits: PluginLimits,
+    options: &JxlPluginOptions,
+) -> ImgResult<Arc<SubprocessCodecPlugin>> {
+    let plugin = Arc::new(jxl_subprocess_plugin(executable, limits, options)?);
+    ctx.register_codec_plugin(plugin.codec_info(), plugin.clone())?;
+    Ok(plugin)
 }
 
 /// RAII guard that kills and reaps a spawned child process on drop so no orphan or zombie

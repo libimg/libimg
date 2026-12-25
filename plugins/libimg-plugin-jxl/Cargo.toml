@@ -1,0 +1,15 @@
+[package]
+name = "libimg-plugin-jxl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+rust-version = "1.89"
+description = "Clean-room standalone LIPC v1 Tier-2 JPEG XL codec plugin for libimg"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
