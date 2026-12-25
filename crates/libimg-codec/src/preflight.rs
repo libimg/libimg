@@ -1359,12 +1359,34 @@ fn scan_single_tiff_ifd(
                 }
             }
             51008 | 51009 | 51022 => {
-                if payload_bytes >= 4 && payload_bytes > inline_cap && out_of_line_in_window {
+                if payload_bytes < 4 {
+                    return Err(ImgError::malformed_bounds(
+                        "DNG OpcodeList tag shorter than 4-byte opcode_count header",
+                        Some(entry_off),
+                        4,
+                        payload_bytes,
+                    ));
+                }
+                let count_and_off = if payload_bytes <= inline_cap {
+                    Some((
+                        u32::from_be_bytes([
+                            raw_val_bytes[0],
+                            raw_val_bytes[1],
+                            raw_val_bytes[2],
+                            raw_val_bytes[3],
+                        ]),
+                        entry_off,
+                    ))
+                } else if out_of_line_in_window {
                     let off = usize::try_from(read_offset_u64())
                         .map_err(|_| ImgError::overflow("dng_opcode_offset", None, None))?;
                     let mut op_cur = SafeCursor::new(state.src);
                     op_cur.seek(off)?;
-                    let opcode_count = op_cur.read_u32_be()?;
+                    Some((op_cur.read_u32_be()?, off as u64))
+                } else {
+                    None
+                };
+                if let Some((opcode_count, err_off)) = count_and_off {
                     let min_needed = u64::from(opcode_count)
                         .checked_mul(16)
                         .and_then(|v| v.checked_add(4))
@@ -1378,7 +1400,7 @@ fn scan_single_tiff_ifd(
                     if min_needed > payload_bytes {
                         return Err(ImgError::malformed_bounds(
                             "DNG OpcodeList opcode_count exceeds tag payload size",
-                            Some(off as u64),
+                            Some(err_off),
                             payload_bytes,
                             min_needed,
                         ));

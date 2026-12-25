@@ -1286,9 +1286,16 @@ fn inspect_dng_source<S: ByteSource + ?Sized>(
     let inline_cap = if is_bigtiff { 8u64 } else { 4u64 };
     for tag_id in [TAG_OPCODE_LIST_1, TAG_OPCODE_LIST_2, TAG_OPCODE_LIST_3] {
         for ifd in [ifd0, raw_ifd] {
-            if let Some(t) = ifd.raw_tags.get(&tag_id)
-                && t.payload_bytes >= 4
-            {
+            if let Some(t) = ifd.raw_tags.get(&tag_id) {
+                let err_offset = (t.payload_bytes > inline_cap).then_some(t.out_of_line_offset);
+                if t.payload_bytes < 4 {
+                    return Err(ImgError::malformed_bounds(
+                        "DNG OpcodeList tag shorter than 4-byte opcode_count header",
+                        err_offset,
+                        4,
+                        t.payload_bytes,
+                    ));
+                }
                 let hdr4 = if t.payload_bytes <= inline_cap {
                     [
                         t.inline_bytes[0],
@@ -1314,7 +1321,7 @@ fn inspect_dng_source<S: ByteSource + ?Sized>(
                 if min_needed > t.payload_bytes {
                     return Err(ImgError::malformed_bounds(
                         "DNG OpcodeList opcode_count exceeds tag payload size",
-                        Some(t.out_of_line_offset),
+                        err_offset,
                         t.payload_bytes,
                         min_needed,
                     ));

@@ -94,19 +94,48 @@ fn decode_ico_entry(
     }
 }
 
+fn rgba8_spec_from(src: &ImageSpec) -> ImgResult<ImageSpec> {
+    let mut spec = ImageSpec::new(src.width, src.height, PixelFormat::RGBA8)?;
+    spec.color = ColorInfo {
+        alpha: if src.format.layout.has_alpha() {
+            src.color.alpha
+        } else {
+            AlphaMode::Opaque
+        },
+        ..src.color.clone()
+    };
+    Ok(spec)
+}
+
+fn expand_u8_to_rgba8(layout: ChannelLayout, src: &[u8], out: &mut Vec<u8>) -> bool {
+    match layout {
+        ChannelLayout::Gray => {
+            for &g in src {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            true
+        }
+        ChannelLayout::GrayAlpha => {
+            for px in src.chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            true
+        }
+        ChannelLayout::Rgb => {
+            for px in src.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn normalize_to_rgba8(img: DecodedImage, budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     if img.spec.format == PixelFormat::RGBA8 {
         return Ok(img);
     }
-    let mut spec = ImageSpec::new(img.spec.width, img.spec.height, PixelFormat::RGBA8)?;
-    spec.color = ColorInfo {
-        alpha: if img.spec.format.layout.has_alpha() {
-            img.spec.color.alpha
-        } else {
-            AlphaMode::Opaque
-        },
-        ..img.spec.color.clone()
-    };
+    let spec = rgba8_spec_from(&img.spec)?;
     budget.check_spec(&spec)?;
     let out_len = spec.buffer_bytes()?;
     let in_len = img.data.len() as u64;
@@ -114,21 +143,7 @@ fn normalize_to_rgba8(img: DecodedImage, budget: &ResourceBudget) -> ImgResult<D
 
     let mut out = Vec::with_capacity(out_len);
     match (img.spec.format.sample_type, img.spec.format.layout) {
-        (SampleType::U8, ChannelLayout::Gray) => {
-            for &g in &img.data {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-        }
-        (SampleType::U8, ChannelLayout::GrayAlpha) => {
-            for px in img.data.chunks_exact(2) {
-                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
-            }
-        }
-        (SampleType::U8, ChannelLayout::Rgb) => {
-            for px in img.data.chunks_exact(3) {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-        }
+        (SampleType::U8, layout) if expand_u8_to_rgba8(layout, &img.data, &mut out) => {}
         (SampleType::U16, layout) => {
             let to8 = |b: &[u8]| -> u8 {
                 let v = u16::from_ne_bytes([b[0], b[1]]);
@@ -252,6 +267,38 @@ pub fn decode_ico_entries(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<
     Ok(images)
 }
 
+fn encode_png_for_ico(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
+    if spec.format.layout == ChannelLayout::Rgba {
+        return encode_png(spec, data);
+    }
+    if !matches!(
+        spec.format.layout,
+        ChannelLayout::Gray | ChannelLayout::GrayAlpha | ChannelLayout::Rgb
+    ) {
+        return Err(ImgError::unsupported(
+            format!(
+                "ICO encoder does not support channel layout {:?}",
+                spec.format.layout
+            ),
+            None,
+        ));
+    }
+    let expected = spec.buffer_bytes()?;
+    if data.len() != expected {
+        return Err(ImgError::malformed_bounds(
+            "ICO PNG encoder input byte length mismatch",
+            None,
+            expected as u64,
+            data.len() as u64,
+        ));
+    }
+    let rgba_spec = rgba8_spec_from(spec)?;
+    let mut rgba = Vec::with_capacity(rgba_spec.buffer_bytes()?);
+    let expanded = expand_u8_to_rgba8(spec.format.layout, data, &mut rgba);
+    debug_assert!(expanded);
+    encode_png(&rgba_spec, &rgba)
+}
+
 /// Encode a single interleaved `U8` image (`1..=256` per side) as a PNG-backed ICO file.
 pub fn encode_ico(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     encode_ico_entries(&[IcoEntryInput {
@@ -302,23 +349,11 @@ pub fn encode_ico_entries(entries: &[IcoEntryInput<'_>]) -> ImgResult<Vec<u8>> {
                 None,
             ));
         }
-        let bpp: u16 = match entry.payload {
-            IcoPayloadFormat::Bmp => 32,
-            IcoPayloadFormat::Png => match spec.format.layout {
-                ChannelLayout::Gray => 8,
-                ChannelLayout::GrayAlpha => 16,
-                ChannelLayout::Rgb => 24,
-                ChannelLayout::Rgba => 32,
-                other => {
-                    return Err(ImgError::unsupported(
-                        format!("ICO encoder does not support channel layout {other:?}"),
-                        None,
-                    ));
-                }
-            },
-        };
+        // Windows ICO requires embedded PNG payloads to be 32-bpp RGBA (matching BMP DIB output
+        // and strict decoders such as `image` 0.25); keep existing RGBA8 input bytes unchanged.
+        let bpp: u16 = 32;
         let encoded = match entry.payload {
-            IcoPayloadFormat::Png => encode_png(spec, entry.data)?,
+            IcoPayloadFormat::Png => encode_png_for_ico(spec, entry.data)?,
             IcoPayloadFormat::Bmp => encode_bmp_dib_for_ico(spec, entry.data)?,
         };
         total_payload = total_payload
