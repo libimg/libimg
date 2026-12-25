@@ -651,3 +651,153 @@ fn safe_vs_simd_backend_parity_across_conversions_masks_opchains_and_blurs() {
         }
     }
 }
+
+#[test]
+fn cpu_spatial_owned_resample_and_srgb_parity_safe_simd_parallel() {
+    use libimg_ir::ImageViewF32;
+    use libimg_ops::{BorderMode, SpatialOp};
+
+    let safe = CpuBackend::new_safe();
+    let seq = SequentialExecutor::new();
+    #[cfg(feature = "simd")]
+    let simd = CpuBackend::new_simd();
+    #[cfg(feature = "parallel")]
+    let par = libimg_hal::RayonExecutor::new(4).unwrap();
+
+    let assert_close = |a: &[[f32; 4]], b: &[[f32; 4]], label: &str| {
+        assert_eq!(a.len(), b.len(), "{label}: len");
+        for (i, (pa, pb)) in a.iter().zip(b.iter()).enumerate() {
+            for c in 0..4 {
+                assert!(
+                    (pa[c] - pb[c]).abs() <= 1e-5,
+                    "{label} [{i}][{c}]: {} vs {}",
+                    pa[c],
+                    pb[c]
+                );
+            }
+        }
+    };
+
+    for (sw, sh, dw, dh) in [(1u32, 1u32, 3u32, 5u32), (17, 13, 9, 19), (23, 67, 11, 71)] {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (u64::from(sw) << 16) ^ u64::from(sh);
+        let mut next_f = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        let src: Vec<[f32; 4]> = (0..(sw * sh))
+            .map(|_| [next_f(), next_f(), next_f(), next_f()])
+            .collect();
+        let view = ImageViewF32::new(sw, sh, &src).unwrap();
+
+        for border in [BorderMode::Clamp, BorderMode::Reflect, BorderMode::Zero] {
+            let ops = [
+                SpatialOp::BoxBlur { radius: 3, border },
+                SpatialOp::SeparableGaussian { sigma: 2.2, border },
+                SpatialOp::BilinearResize {
+                    dst_width: dw,
+                    dst_height: dh,
+                    border,
+                },
+                SpatialOp::BicubicResize {
+                    dst_width: dw,
+                    dst_height: dh,
+                    border,
+                },
+                SpatialOp::Lanczos3Resize {
+                    dst_width: dw,
+                    dst_height: dh,
+                    border,
+                },
+                SpatialOp::Crop {
+                    x: if sw > 2 { 1 } else { 0 },
+                    y: if sh > 2 { 1 } else { 0 },
+                    width: sw.saturating_sub(1).max(1),
+                    height: sh.saturating_sub(1).max(1),
+                },
+            ];
+            for op in &ops {
+                let (rw, rh, expected) = op.apply_rgba_f32(sw, sh, &src).unwrap();
+                let (ow, oh, out_with) = safe.execute_spatial_op_f32_with(&view, op, &seq).unwrap();
+                assert_eq!((ow, oh), (rw, rh));
+                assert_close(&out_with, &expected, &format!("safe_with {op:?} {sw}x{sh}"));
+
+                let (ow2, oh2, out_owned) = safe
+                    .execute_spatial_op_f32_owned(sw, sh, src.clone(), op, &seq)
+                    .unwrap();
+                assert_eq!((ow2, oh2), (rw, rh));
+                assert_close(
+                    &out_owned,
+                    &expected,
+                    &format!("safe_owned {op:?} {sw}x{sh}"),
+                );
+
+                #[cfg(feature = "parallel")]
+                {
+                    let (_, _, out_par) =
+                        safe.execute_spatial_op_f32_with(&view, op, &par).unwrap();
+                    assert_close(&out_par, &expected, &format!("safe_par {op:?} {sw}x{sh}"));
+                }
+
+                #[cfg(feature = "simd")]
+                {
+                    let (_, _, out_simd) =
+                        simd.execute_spatial_op_f32_with(&view, op, &seq).unwrap();
+                    assert_close(&out_simd, &expected, &format!("simd_with {op:?} {sw}x{sh}"));
+                    let (_, _, out_simd_owned) = simd
+                        .execute_spatial_op_f32_owned(sw, sh, src.clone(), op, &seq)
+                        .unwrap();
+                    assert_close(
+                        &out_simd_owned,
+                        &expected,
+                        &format!("simd_owned {op:?} {sw}x{sh}"),
+                    );
+                    #[cfg(feature = "parallel")]
+                    {
+                        let (_, _, out_simd_par) =
+                            simd.execute_spatial_op_f32_with(&view, op, &par).unwrap();
+                        assert_close(
+                            &out_simd_par,
+                            &expected,
+                            &format!("simd_par {op:?} {sw}x{sh}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // sRGB <-> linear safe vs SIMD parity including HDR, negative, non-finite, and verbatim alpha.
+    let srgb_src = vec![
+        [0.0, 0.02, 0.04045, -0.0],
+        [0.04046, 0.5, 1.0, 0.37],
+        [-1.0, f32::NAN, f32::INFINITY, f32::from_bits(0x7fc0_beef)],
+        [1.25, 3.5, 0.003_130_8, 2.5],
+        [0.13, 0.77, 0.99, 1.0],
+    ];
+    let orig_alpha: Vec<u32> = srgb_src.iter().map(|p| p[3].to_bits()).collect();
+    let mut safe_s2l = srgb_src.clone();
+    safe.srgb_to_linear_rgba_f32(&mut safe_s2l);
+    let mut safe_l2s = srgb_src.clone();
+    safe.linear_to_srgb_rgba_f32(&mut safe_l2s);
+    for ((a, b), &ab) in safe_s2l.iter().zip(&safe_l2s).zip(&orig_alpha) {
+        assert_eq!(a[3].to_bits(), ab);
+        assert_eq!(b[3].to_bits(), ab);
+    }
+    #[cfg(feature = "simd")]
+    {
+        let mut simd_s2l = srgb_src.clone();
+        simd.srgb_to_linear_rgba_f32(&mut simd_s2l);
+        let mut simd_l2s = srgb_src.clone();
+        simd.linear_to_srgb_rgba_f32(&mut simd_l2s);
+        for i in 0..srgb_src.len() {
+            for c in 0..3 {
+                assert!((safe_s2l[i][c] - simd_s2l[i][c]).abs() <= 1e-5);
+                assert!((safe_l2s[i][c] - simd_l2s[i][c]).abs() <= 1e-5);
+            }
+            assert_eq!(simd_s2l[i][3].to_bits(), orig_alpha[i]);
+            assert_eq!(simd_l2s[i][3].to_bits(), orig_alpha[i]);
+        }
+    }
+}

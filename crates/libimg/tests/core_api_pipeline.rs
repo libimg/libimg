@@ -1388,3 +1388,177 @@ fn pipeline_wgpu_matches_cpu_and_validates_masks_and_unsupported_ops() {
         .unwrap();
     assert!(back_to_gpu.gpu.is_some());
 }
+
+#[test]
+fn pipeline_leading_crop_folding_and_resample_builders_match_reference() {
+    let ctx = ImgContext::default_context().unwrap();
+    let img = make_rgba8(23, 19);
+
+    // Chained leading crops (direct-byte path) match sequential `SpatialOp::Crop` and preserve
+    // `stats.spatial_passes`.
+    let (cropped, stats) = ctx
+        .pipeline(&img)
+        .crop(3, 2, 15, 13)
+        .crop(4, 5, 7, 6)
+        .run_with_stats()
+        .unwrap();
+    assert_eq!(stats.spatial_passes, 2);
+    assert_eq!(stats.pointwise_passes, 0);
+    let src_f32 = img.to_rgba_f32().unwrap();
+    let (_, _, ref_crop) = SpatialOp::Crop {
+        x: 7,
+        y: 7,
+        width: 7,
+        height: 6,
+    }
+    .apply_rgba_f32(23, 19, &src_f32)
+    .unwrap();
+    let ref_img =
+        DecodedImage::from_rgba_f32(cropped.spec.clone(), img.capabilities, &ref_crop).unwrap();
+    assert_eq!(cropped.data, ref_img.data);
+
+    // Leading crop followed by pointwise + bicubic/lanczos3 resize inherits `.border(...)`.
+    for border in [BorderMode::Clamp, BorderMode::Reflect, BorderMode::Zero] {
+        let (bic, bstats) = ctx
+            .pipeline(&img)
+            .crop(2, 1, 17, 13)
+            .crop(1, 2, 13, 9)
+            .srgb_to_linear()
+            .linear_to_srgb()
+            .resize_bicubic(7, 11)
+            .border(border)
+            .run_with_stats()
+            .unwrap();
+        assert_eq!(bstats.spatial_passes, 3);
+        assert_eq!(bic.dimensions(), (7, 11));
+        let single_crop = ctx.pipeline(&img).crop(3, 3, 13, 9).run().unwrap();
+        let bic_ref = ctx
+            .pipeline(&single_crop)
+            .srgb_to_linear()
+            .linear_to_srgb()
+            .spatial(SpatialOp::BicubicResize {
+                dst_width: 7,
+                dst_height: 11,
+                border,
+            })
+            .run()
+            .unwrap();
+        assert_eq!(bic.data, bic_ref.data);
+
+        let lan = ctx
+            .pipeline(&img)
+            .resize_lanczos3(11, 25)
+            .border(border)
+            .run()
+            .unwrap();
+        let lan_ref = ctx
+            .execute_spatial_pipeline(
+                &img,
+                &SpatialOp::Lanczos3Resize {
+                    dst_width: 11,
+                    dst_height: 25,
+                    border,
+                },
+            )
+            .unwrap();
+        assert_eq!(lan.data, lan_ref.data);
+    }
+
+    // U16 B12 crop (non-16-bit) must NOT take raw-byte identity if values exceed 4095, and U16
+    // B12 round-trip matches `DecodedImage::to_rgba_f32` -> `from_rgba_f32` clamping.
+    let b12_fmt = PixelFormat {
+        sample_type: SampleType::U16,
+        bit_depth: BitDepth::B12,
+        layout: ChannelLayout::Rgb,
+        is_planar: false,
+    };
+    let b12_spec = ImageSpec::new(4, 3, b12_fmt).unwrap();
+    let mut b12_bytes = Vec::with_capacity(4 * 3 * 6);
+    for i in 0..(4 * 3 * 3) {
+        let v: u16 = if i % 5 == 0 { 5000 } else { (i * 137) as u16 };
+        b12_bytes.extend_from_slice(&v.to_ne_bytes());
+    }
+    let b12_img = DecodedImage::new(b12_spec, DecodeCapabilities::default(), b12_bytes).unwrap();
+    let b12_crop = ctx.pipeline(&b12_img).crop(1, 1, 2, 2).run().unwrap();
+    let b12_f32 = b12_img.to_rgba_f32().unwrap();
+    let (_, _, b12_ref_f32) = SpatialOp::Crop {
+        x: 1,
+        y: 1,
+        width: 2,
+        height: 2,
+    }
+    .apply_rgba_f32(4, 3, &b12_f32)
+    .unwrap();
+    let b12_ref =
+        DecodedImage::from_rgba_f32(b12_crop.spec.clone(), b12_img.capabilities, &b12_ref_f32)
+            .unwrap();
+    assert_eq!(b12_crop.data, b12_ref.data);
+
+    // U16 B16 and F32 RGBA direct-byte crop match exact bytes.
+    let b16_spec = ImageSpec::new(5, 4, PixelFormat::RGBA16).unwrap();
+    let b16_bytes: Vec<u8> = (0u16..(5 * 4 * 4))
+        .flat_map(|i| i.wrapping_mul(811).to_ne_bytes())
+        .collect();
+    let b16_img = DecodedImage::new(b16_spec, DecodeCapabilities::default(), b16_bytes).unwrap();
+    let b16_crop = ctx.pipeline(&b16_img).crop(1, 1, 3, 2).run().unwrap();
+    let (_, _, b16_ref_f32) = SpatialOp::Crop {
+        x: 1,
+        y: 1,
+        width: 3,
+        height: 2,
+    }
+    .apply_rgba_f32(5, 4, &b16_img.to_rgba_f32().unwrap())
+    .unwrap();
+    let b16_ref =
+        DecodedImage::from_rgba_f32(b16_crop.spec.clone(), b16_img.capabilities, &b16_ref_f32)
+            .unwrap();
+    assert_eq!(b16_crop.data, b16_ref.data);
+
+    let f32_spec = ImageSpec::new(5, 4, PixelFormat::RGBA_F32).unwrap();
+    let f32_bytes: Vec<u8> = (0u32..(5 * 4 * 4))
+        .flat_map(|i| ((i as f32) * 0.125 - 1.5).to_ne_bytes())
+        .collect();
+    let f32_img = DecodedImage::new(f32_spec, DecodeCapabilities::default(), f32_bytes).unwrap();
+    let f32_crop = ctx.pipeline(&f32_img).crop(2, 1, 2, 3).run().unwrap();
+    let (_, _, f32_ref_px) = SpatialOp::Crop {
+        x: 2,
+        y: 1,
+        width: 2,
+        height: 3,
+    }
+    .apply_rgba_f32(5, 4, &f32_img.to_rgba_f32().unwrap())
+    .unwrap();
+    let f32_ref =
+        DecodedImage::from_rgba_f32(f32_crop.spec.clone(), f32_img.capabilities, &f32_ref_px)
+            .unwrap();
+    assert_eq!(f32_crop.data, f32_ref.data);
+
+    #[cfg(feature = "simd")]
+    {
+        let mut simd_ctx = ImgContext::default_context().unwrap();
+        simd_ctx.set_simd_enabled(true);
+        let safe_out = ctx
+            .pipeline(&img)
+            .crop(1, 1, 19, 15)
+            .srgb_to_linear()
+            .gaussian_blur(1.5)
+            .resize_lanczos3(11, 9)
+            .linear_to_srgb()
+            .border(BorderMode::Reflect)
+            .run()
+            .unwrap();
+        let simd_out = simd_ctx
+            .pipeline(&img)
+            .crop(1, 1, 19, 15)
+            .srgb_to_linear()
+            .gaussian_blur(1.5)
+            .resize_lanczos3(11, 9)
+            .linear_to_srgb()
+            .border(BorderMode::Reflect)
+            .run()
+            .unwrap();
+        for (&a, &b) in safe_out.data.iter().zip(&simd_out.data) {
+            assert!(a.abs_diff(b) <= 1, "safe={a} simd={b}");
+        }
+    }
+}

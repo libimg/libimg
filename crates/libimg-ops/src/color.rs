@@ -23,20 +23,72 @@ pub fn validate_dither(levels: u16) -> ImgResult<()> {
     Ok(())
 }
 
+/// Clean-room degree-7 Remez minimax polynomial coefficients (ascending powers of `t`) for
+/// `t^0.8 / 1.055^2.4` on `t = sqrt(x + 0.055)`, `x in [0.04045, 1.0]`, so
+/// `((x + 0.055) / 1.055)^2.4 ≈ u * u * P(sqrt(u))` with max abs error `< 6e-7` in `f32`.
+const S2L_POLY: [f32; 8] = [
+    2.522_545_3e-2,
+    1.250_356_8,
+    -1.077_798_2,
+    1.645_711_1,
+    -1.852_807_3,
+    1.353_664_5,
+    -5.691_079e-1,
+    1.041_707_7e-1,
+];
+
+/// Clean-room degree-7 Remez minimax polynomial coefficients (ascending powers of `t`) for
+/// `1.055 * t^(5/3) - 0.055` on `t = sqrt(sqrt(x))`, `x in [0.0031308, 1.0]`, with max abs
+/// error `< 6e-7` in `f32`.
+const L2S_POLY: [f32; 8] = [
+    -5.844_659e-2,
+    1.235_758_7e-1,
+    1.461_525_9,
+    -1.155_896_4,
+    1.209_151_7,
+    -8.984_146e-1,
+    3.947_142_4e-1,
+    -7.621_052e-2,
+];
+
+#[inline]
+fn horner8(t: f32, c: &[f32; 8]) -> f32 {
+    let mut acc = c[7];
+    acc = acc * t + c[6];
+    acc = acc * t + c[5];
+    acc = acc * t + c[4];
+    acc = acc * t + c[3];
+    acc = acc * t + c[2];
+    acc = acc * t + c[1];
+    acc * t + c[0]
+}
+
 /// IEC 61966-2-1 sRGB EOTF (sRGB -> linear) for a single channel.
+///
+/// Uses a `powf`-free minimax polynomial on `(0.04045, 1.0]` (max abs error `< 1e-6` vs exact
+/// `powf`), maps non-finite and `<= 0.0` inputs to `+0.0`, and falls back to exact `powf` for
+/// finite HDR inputs `> 1.0`.
 #[inline]
 pub fn srgb_to_linear_channel(x: f32) -> f32 {
     if !x.is_finite() || x <= 0.0 {
         return 0.0;
     }
     if x <= 0.04045 {
-        x / 12.92
+        x * (1.0 / 12.92)
+    } else if x <= 1.0 {
+        let u = x + 0.055;
+        let t = u.sqrt();
+        (u * u * horner8(t, &S2L_POLY)).min(1.0)
     } else {
         ((x + 0.055) / 1.055).powf(2.4)
     }
 }
 
 /// IEC 61966-2-1 inverse sRGB EOTF (linear -> sRGB) for a single channel.
+///
+/// Uses a `powf`-free minimax polynomial on `(0.0031308, 1.0]` (max abs error `< 1e-6` vs exact
+/// `powf`), maps non-finite and `<= 0.0` inputs to `+0.0`, and falls back to exact `powf` for
+/// finite HDR inputs `> 1.0`.
 #[inline]
 pub fn linear_to_srgb_channel(x: f32) -> f32 {
     if !x.is_finite() || x <= 0.0 {
@@ -44,6 +96,9 @@ pub fn linear_to_srgb_channel(x: f32) -> f32 {
     }
     if x <= 0.003_130_8 {
         x * 12.92
+    } else if x <= 1.0 {
+        let t = x.sqrt().sqrt();
+        horner8(t, &L2S_POLY).min(1.0)
     } else {
         1.055 * x.powf(1.0 / 2.4) - 0.055
     }
@@ -69,6 +124,22 @@ pub fn eval_linear_to_srgb(px: [f32; 4]) -> [f32; 4] {
         linear_to_srgb_channel(px[2]),
         px[3],
     ]
+}
+
+/// Convert an RGBA `f32` span from sRGB to linear light in place, preserving alpha verbatim.
+#[inline]
+pub fn srgb_to_linear_span_inplace(pixels: &mut [[f32; 4]]) {
+    for px in pixels.iter_mut() {
+        *px = eval_srgb_to_linear(*px);
+    }
+}
+
+/// Convert an RGBA `f32` span from linear light to sRGB in place, preserving alpha verbatim.
+#[inline]
+pub fn linear_to_srgb_span_inplace(pixels: &mut [[f32; 4]]) {
+    for px in pixels.iter_mut() {
+        *px = eval_linear_to_srgb(*px);
+    }
 }
 
 /// Compute Rec.709 relative luminance `Y = 0.2126 R + 0.7152 G + 0.0722 B` across RGB, preserving alpha.

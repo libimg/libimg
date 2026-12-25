@@ -351,6 +351,26 @@ fn streaming_spatial_halo_ops_match_full_buffer_across_borders() {
                 dst_height: 15,
                 border,
             }),
+            StreamSpatial::Op(SpatialOp::BicubicResize {
+                dst_width: 13,
+                dst_height: 15,
+                border,
+            }),
+            StreamSpatial::Op(SpatialOp::BicubicResize {
+                dst_width: 29,
+                dst_height: 31,
+                border,
+            }),
+            StreamSpatial::Op(SpatialOp::Lanczos3Resize {
+                dst_width: 13,
+                dst_height: 15,
+                border,
+            }),
+            StreamSpatial::Op(SpatialOp::Lanczos3Resize {
+                dst_width: 29,
+                dst_height: 31,
+                border,
+            }),
         ];
         if border == BorderMode::Clamp {
             spatials.push(StreamSpatial::Unsharp {
@@ -439,6 +459,27 @@ fn streaming_spatial_halo_ops_match_full_buffer_across_borders() {
                 collector.data, ref_bytes.data,
                 "halo mismatch for spatial={spatial:?} border={border:?}"
             );
+
+            #[cfg(feature = "simd")]
+            {
+                let mut simd_collector = PixelCollectorSink::new();
+                StreamPipeline::new(budget.clone())
+                    .unwrap()
+                    .with_simd_enabled(true)
+                    .with_strip_rows(8)
+                    .with_pre_ops(pre.clone())
+                    .with_spatial(spatial.clone())
+                    .with_post_ops(post.clone())
+                    .execute_reader(Cursor::new(&encoded), &mut simd_collector)
+                    .unwrap();
+                assert_eq!(simd_collector.data.len(), ref_bytes.data.len());
+                for (&a, &b) in simd_collector.data.iter().zip(&ref_bytes.data) {
+                    assert!(
+                        a.abs_diff(b) <= 1,
+                        "simd stream mismatch for spatial={spatial:?} border={border:?}: {a} vs {b}"
+                    );
+                }
+            }
         }
     }
 }

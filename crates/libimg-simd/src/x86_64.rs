@@ -4,13 +4,20 @@
 //! `#[target_feature]` functions in [`avx2`] and [`sse42`]. Every pointer operation uses
 //! unaligned loads/stores (`loadu`/`storeu`) with explicit bounds proofs against slice lengths.
 
-use crate::scalar::{self, INV_255, is_symmetric_odd};
+use crate::SimdBorder;
+use crate::scalar::{
+    self, INV_255, INV_SRGB_SLOPE, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET,
+    SRGB_SLOPE, SRGB_TO_LINEAR_KNEE, is_symmetric_odd,
+};
 
 /// `x86_64` AVX2 + FMA kernels (256-bit `ymm` registers).
 pub(crate) mod avx2 {
     use core::arch::x86_64::*;
 
-    use super::{INV_255, is_symmetric_odd, scalar};
+    use super::{
+        INV_255, INV_SRGB_SLOPE, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET, SRGB_SLOPE,
+        SRGB_TO_LINEAR_KNEE, SimdBorder, is_symmetric_odd, scalar,
+    };
 
     /// Quantize 8 `f32` lanes into 8 `i32` lanes in `0..=255` with `[0.0, 1.0]` clamping,
     /// `NaN -> 0`, and exact ties-away-from-zero rounding (`f32::round`).
@@ -808,13 +815,407 @@ pub(crate) mod avx2 {
             x += 1;
         }
     }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn convolve_h_border_rgba_f32(
+        src_row: &[[f32; 4]],
+        dst_row: &mut [[f32; 4]],
+        kernel: &[f32],
+        border: SimdBorder,
+    ) {
+        scalar::convolve_h_border_with_clamped(src_row, dst_row, kernel, border, |s, d, k| {
+            // SAFETY: Caller of `convolve_h_border_rgba_f32` guarantees AVX2 and FMA support.
+            unsafe { convolve_h_rgba_f32(s, d, k) };
+        });
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn accum_tap(
+        acc: __m128,
+        src_ptr: *const f32,
+        src_len: usize,
+        idx: u32,
+        w: f32,
+    ) -> __m128 {
+        let i = idx as usize;
+        if i < src_len {
+            // SAFETY: `i < src_len`, so 4 readable `f32`s exist at `src_ptr + i * 4`.
+            let px = unsafe { _mm_loadu_ps(src_ptr.add(i * 4)) };
+            _mm_fmadd_ps(px, _mm_set1_ps(w), acc)
+        } else {
+            acc
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn resample_h_rgba_f32(
+        src_row: &[[f32; 4]],
+        dst_row: &mut [[f32; 4]],
+        tap_indices: &[u32],
+        tap_weights: &[f32],
+        taps_per_pixel: usize,
+    ) {
+        if dst_row.is_empty() {
+            return;
+        }
+        if taps_per_pixel == 0 {
+            dst_row.fill([0.0; 4]);
+            return;
+        }
+        let n = dst_row
+            .len()
+            .min(tap_indices.len() / taps_per_pixel)
+            .min(tap_weights.len() / taps_per_pixel);
+        if n == 0 {
+            return;
+        }
+        let src_len = src_row.len();
+        if src_len == 0 {
+            dst_row[..n].fill([0.0; 4]);
+            return;
+        }
+        let src_ptr = src_row.as_ptr().cast::<f32>();
+        let dst_ptr = dst_row.as_mut_ptr().cast::<f32>();
+        let total = n * taps_per_pixel;
+        let idxs = &tap_indices[..total];
+        let ws = &tap_weights[..total];
+
+        match taps_per_pixel {
+            2 => {
+                let mut x = 0usize;
+                while x + 2 <= n {
+                    let b = x * 2;
+                    let i0 = idxs[b] as usize;
+                    let i1 = idxs[b + 1] as usize;
+                    let i2 = idxs[b + 2] as usize;
+                    let i3 = idxs[b + 3] as usize;
+                    if i0 < src_len && i1 < src_len && i2 < src_len && i3 < src_len {
+                        // SAFETY: `i0..i3 < src_len` and `x + 2 <= n <= dst_row.len()`, so each
+                        // 4-`f32` load and both 4-`f32` stores are strictly in bounds.
+                        unsafe {
+                            let p0 = _mm_loadu_ps(src_ptr.add(i0 * 4));
+                            let p1 = _mm_loadu_ps(src_ptr.add(i1 * 4));
+                            let p2 = _mm_loadu_ps(src_ptr.add(i2 * 4));
+                            let p3 = _mm_loadu_ps(src_ptr.add(i3 * 4));
+                            let o0 = _mm_fmadd_ps(
+                                p1,
+                                _mm_set1_ps(ws[b + 1]),
+                                _mm_mul_ps(p0, _mm_set1_ps(ws[b])),
+                            );
+                            let o1 = _mm_fmadd_ps(
+                                p3,
+                                _mm_set1_ps(ws[b + 3]),
+                                _mm_mul_ps(p2, _mm_set1_ps(ws[b + 2])),
+                            );
+                            _mm_storeu_ps(dst_ptr.add(x * 4), o0);
+                            _mm_storeu_ps(dst_ptr.add((x + 1) * 4), o1);
+                        }
+                    } else {
+                        for dx in 0..2 {
+                            let bd = (x + dx) * 2;
+                            // SAFETY: `src_ptr` covers `src_len` pixels and `x + dx < n`.
+                            unsafe {
+                                let acc =
+                                    accum_tap(_mm_setzero_ps(), src_ptr, src_len, idxs[bd], ws[bd]);
+                                let acc =
+                                    accum_tap(acc, src_ptr, src_len, idxs[bd + 1], ws[bd + 1]);
+                                _mm_storeu_ps(dst_ptr.add((x + dx) * 4), acc);
+                            }
+                        }
+                    }
+                    x += 2;
+                }
+                if x < n {
+                    let b = x * 2;
+                    // SAFETY: `src_ptr` covers `src_len` pixels and `x < n <= dst_row.len()`.
+                    unsafe {
+                        let acc = accum_tap(_mm_setzero_ps(), src_ptr, src_len, idxs[b], ws[b]);
+                        let acc = accum_tap(acc, src_ptr, src_len, idxs[b + 1], ws[b + 1]);
+                        _mm_storeu_ps(dst_ptr.add(x * 4), acc);
+                    }
+                }
+            }
+            4 => {
+                for x in 0..n {
+                    let b = x * 4;
+                    let i0 = idxs[b] as usize;
+                    let i1 = idxs[b + 1] as usize;
+                    let i2 = idxs[b + 2] as usize;
+                    let i3 = idxs[b + 3] as usize;
+                    if i0 < src_len && i1 < src_len && i2 < src_len && i3 < src_len {
+                        // SAFETY: `i0..i3 < src_len` and `x < n <= dst_row.len()`.
+                        unsafe {
+                            let a0 = _mm_fmadd_ps(
+                                _mm_loadu_ps(src_ptr.add(i1 * 4)),
+                                _mm_set1_ps(ws[b + 1]),
+                                _mm_mul_ps(_mm_loadu_ps(src_ptr.add(i0 * 4)), _mm_set1_ps(ws[b])),
+                            );
+                            let a1 = _mm_fmadd_ps(
+                                _mm_loadu_ps(src_ptr.add(i3 * 4)),
+                                _mm_set1_ps(ws[b + 3]),
+                                _mm_mul_ps(
+                                    _mm_loadu_ps(src_ptr.add(i2 * 4)),
+                                    _mm_set1_ps(ws[b + 2]),
+                                ),
+                            );
+                            _mm_storeu_ps(dst_ptr.add(x * 4), _mm_add_ps(a0, a1));
+                        }
+                    } else {
+                        let mut acc = _mm_setzero_ps();
+                        for k in 0..4 {
+                            // SAFETY: `accum_tap` bounds-checks `idx` against `src_len`.
+                            acc =
+                                unsafe { accum_tap(acc, src_ptr, src_len, idxs[b + k], ws[b + k]) };
+                        }
+                        // SAFETY: `x < n <= dst_row.len()`.
+                        unsafe { _mm_storeu_ps(dst_ptr.add(x * 4), acc) };
+                    }
+                }
+            }
+            6 => {
+                for x in 0..n {
+                    let b = x * 6;
+                    let mut a0 = _mm_setzero_ps();
+                    let mut a1 = _mm_setzero_ps();
+                    // SAFETY: `accum_tap` bounds-checks every tap against `src_len`, and
+                    // `x < n <= dst_row.len()`.
+                    unsafe {
+                        a0 = accum_tap(a0, src_ptr, src_len, idxs[b], ws[b]);
+                        a0 = accum_tap(a0, src_ptr, src_len, idxs[b + 1], ws[b + 1]);
+                        a0 = accum_tap(a0, src_ptr, src_len, idxs[b + 2], ws[b + 2]);
+                        a1 = accum_tap(a1, src_ptr, src_len, idxs[b + 3], ws[b + 3]);
+                        a1 = accum_tap(a1, src_ptr, src_len, idxs[b + 4], ws[b + 4]);
+                        a1 = accum_tap(a1, src_ptr, src_len, idxs[b + 5], ws[b + 5]);
+                        _mm_storeu_ps(dst_ptr.add(x * 4), _mm_add_ps(a0, a1));
+                    }
+                }
+            }
+            _ => {
+                for x in 0..n {
+                    let b = x * taps_per_pixel;
+                    let mut acc = _mm_setzero_ps();
+                    for k in 0..taps_per_pixel {
+                        let idx = idxs[b + k] as usize;
+                        if idx < src_len {
+                            // SAFETY: `idx < src_len`, so 4 `f32`s are readable at `idx * 4`.
+                            let px = unsafe { _mm_loadu_ps(src_ptr.add(idx * 4)) };
+                            acc = _mm_fmadd_ps(px, _mm_set1_ps(ws[b + k]), acc);
+                        }
+                    }
+                    // SAFETY: `x < n <= dst_row.len()`, so 4 `f32`s are writable at `x * 4`.
+                    unsafe { _mm_storeu_ps(dst_ptr.add(x * 4), acc) };
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn resample_v_fixed<const T: usize>(
+        ptrs: [*const f32; T],
+        ws: [f32; T],
+        dst_ptr: *mut f32,
+        n: usize,
+    ) {
+        let mut wv = [_mm256_setzero_ps(); T];
+        for k in 0..T {
+            wv[k] = _mm256_set1_ps(ws[k]);
+        }
+        let mut x = 0usize;
+        while x + 4 <= n {
+            let off = x * 4;
+            // SAFETY: Caller guarantees every `ptrs[k]` and `dst_ptr` has at least `n * 4` valid
+            // `f32`s, and `x + 4 <= n`.
+            unsafe {
+                let mut a0 = _mm256_mul_ps(_mm256_loadu_ps(ptrs[0].add(off)), wv[0]);
+                let mut a1 = _mm256_mul_ps(_mm256_loadu_ps(ptrs[0].add(off + 8)), wv[0]);
+                for k in 1..T {
+                    let rp = ptrs[k].add(off);
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(rp), wv[k], a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(8)), wv[k], a1);
+                }
+                _mm256_storeu_ps(dst_ptr.add(off), a0);
+                _mm256_storeu_ps(dst_ptr.add(off + 8), a1);
+            }
+            x += 4;
+        }
+        while x + 2 <= n {
+            let off = x * 4;
+            // SAFETY: `x + 2 <= n`, so 8 `f32`s are valid at `off` in all rows and `dst_ptr`.
+            unsafe {
+                let mut a = _mm256_mul_ps(_mm256_loadu_ps(ptrs[0].add(off)), wv[0]);
+                for k in 1..T {
+                    a = _mm256_fmadd_ps(_mm256_loadu_ps(ptrs[k].add(off)), wv[k], a);
+                }
+                _mm256_storeu_ps(dst_ptr.add(off), a);
+            }
+            x += 2;
+        }
+        if x < n {
+            let off = x * 4;
+            // SAFETY: `x < n`, so 4 `f32`s are valid at `off` in all rows and `dst_ptr`.
+            unsafe {
+                let mut a = _mm_mul_ps(_mm_loadu_ps(ptrs[0].add(off)), _mm_set1_ps(ws[0]));
+                for k in 1..T {
+                    a = _mm_fmadd_ps(_mm_loadu_ps(ptrs[k].add(off)), _mm_set1_ps(ws[k]), a);
+                }
+                _mm_storeu_ps(dst_ptr.add(off), a);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn resample_v_row_rgba_f32(
+        src_rows: &[&[[f32; 4]]],
+        dst_row: &mut [[f32; 4]],
+        weights: &[f32],
+    ) {
+        let taps = src_rows.len().min(weights.len());
+        if dst_row.is_empty() {
+            return;
+        }
+        if taps == 0 {
+            dst_row.fill([0.0; 4]);
+            return;
+        }
+        let mut n = dst_row.len();
+        for row in &src_rows[..taps] {
+            n = n.min(row.len());
+        }
+        if n == 0 {
+            return;
+        }
+        let dst_ptr = dst_row.as_mut_ptr().cast::<f32>();
+        let rp = |k: usize| src_rows[k].as_ptr().cast::<f32>();
+        match taps {
+            1 => {
+                // SAFETY: `n <= src_rows[0].len()` and `n <= dst_row.len()`.
+                unsafe { resample_v_fixed([rp(0)], [weights[0]], dst_ptr, n) };
+            }
+            2 => {
+                // SAFETY: `n <= src_rows[0..2]` lengths and `n <= dst_row.len()`.
+                unsafe { resample_v_fixed([rp(0), rp(1)], [weights[0], weights[1]], dst_ptr, n) };
+            }
+            4 => {
+                // SAFETY: `n <= src_rows[0..4]` lengths and `n <= dst_row.len()`.
+                unsafe {
+                    resample_v_fixed(
+                        [rp(0), rp(1), rp(2), rp(3)],
+                        [weights[0], weights[1], weights[2], weights[3]],
+                        dst_ptr,
+                        n,
+                    )
+                };
+            }
+            6 => {
+                // SAFETY: `n <= src_rows[0..6]` lengths and `n <= dst_row.len()`.
+                unsafe {
+                    resample_v_fixed(
+                        [rp(0), rp(1), rp(2), rp(3), rp(4), rp(5)],
+                        [
+                            weights[0], weights[1], weights[2], weights[3], weights[4], weights[5],
+                        ],
+                        dst_ptr,
+                        n,
+                    )
+                };
+            }
+            _ => {
+                // SAFETY: Caller guarantees AVX2 and FMA support.
+                unsafe { convolve_v_row_rgba_f32(src_rows, dst_row, weights) };
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    fn horner8_x8(t: __m256, c: &[__m256; 8]) -> __m256 {
+        let mut acc = c[7];
+        acc = _mm256_fmadd_ps(acc, t, c[6]);
+        acc = _mm256_fmadd_ps(acc, t, c[5]);
+        acc = _mm256_fmadd_ps(acc, t, c[4]);
+        acc = _mm256_fmadd_ps(acc, t, c[3]);
+        acc = _mm256_fmadd_ps(acc, t, c[2]);
+        acc = _mm256_fmadd_ps(acc, t, c[1]);
+        _mm256_fmadd_ps(acc, t, c[0])
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn srgb_to_linear_rgba_f32(pixels: &mut [[f32; 4]]) {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let knee = _mm256_set1_ps(SRGB_TO_LINEAR_KNEE);
+        let inv_slope = _mm256_set1_ps(INV_SRGB_SLOPE);
+        let offset = _mm256_set1_ps(SRGB_OFFSET);
+        let c = S2L_POLY.map(|v| _mm256_set1_ps(v));
+
+        let (chunks, tail) = pixels.as_chunks_mut::<2>();
+        for chunk in chunks {
+            let p = chunk.as_mut_ptr().cast::<f32>();
+            // SAFETY: `chunk` is `&mut [[f32; 4]; 2]`, so 8 `f32`s are valid at `p`.
+            let v = unsafe { _mm256_loadu_ps(p) };
+            // Ordered `> 1.0` catches finite HDR and `+Inf` on RGB lanes (bits 0..2, 4..6).
+            if (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(v, one)) & 0b0111_0111) != 0 {
+                scalar::srgb_to_linear_rgba_f32(chunk);
+                continue;
+            }
+            // `maxps(v, 0.0)` maps `NaN`, `-Inf`, `-0.0`, and `<= 0.0` to `+0.0`.
+            let pos = _mm256_max_ps(v, zero);
+            let lin = _mm256_mul_ps(pos, inv_slope);
+            let u = _mm256_add_ps(pos, offset);
+            let t = _mm256_sqrt_ps(u);
+            let curve = _mm256_min_ps(_mm256_mul_ps(_mm256_mul_ps(u, u), horner8_x8(t, &c)), one);
+            let rgb = _mm256_blendv_ps(curve, lin, _mm256_cmp_ps::<_CMP_LE_OQ>(pos, knee));
+            let out = _mm256_blend_ps::<0b1000_1000>(rgb, v);
+            // SAFETY: `chunk` has 8 writable `f32`s at `p` and was not reborrowed on this branch.
+            unsafe { _mm256_storeu_ps(p, out) };
+        }
+        if !tail.is_empty() {
+            scalar::srgb_to_linear_rgba_f32(tail);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let knee = _mm256_set1_ps(LINEAR_TO_SRGB_KNEE);
+        let slope = _mm256_set1_ps(SRGB_SLOPE);
+        let c = L2S_POLY.map(|v| _mm256_set1_ps(v));
+
+        let (chunks, tail) = pixels.as_chunks_mut::<2>();
+        for chunk in chunks {
+            let p = chunk.as_mut_ptr().cast::<f32>();
+            // SAFETY: `chunk` is `&mut [[f32; 4]; 2]`, so 8 `f32`s are valid at `p`.
+            let v = unsafe { _mm256_loadu_ps(p) };
+            if (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(v, one)) & 0b0111_0111) != 0 {
+                scalar::linear_to_srgb_rgba_f32(chunk);
+                continue;
+            }
+            let pos = _mm256_max_ps(v, zero);
+            let lin = _mm256_mul_ps(pos, slope);
+            let t = _mm256_sqrt_ps(_mm256_sqrt_ps(pos));
+            let curve = _mm256_min_ps(horner8_x8(t, &c), one);
+            let rgb = _mm256_blendv_ps(curve, lin, _mm256_cmp_ps::<_CMP_LE_OQ>(pos, knee));
+            let out = _mm256_blend_ps::<0b1000_1000>(rgb, v);
+            // SAFETY: `chunk` has 8 writable `f32`s at `p` and was not reborrowed on this branch.
+            unsafe { _mm256_storeu_ps(p, out) };
+        }
+        if !tail.is_empty() {
+            scalar::linear_to_srgb_rgba_f32(tail);
+        }
+    }
 }
 
 /// `x86_64` SSE4.2 kernels (128-bit `xmm` registers, no FMA requirement).
 pub(crate) mod sse42 {
     use core::arch::x86_64::*;
 
-    use super::{INV_255, scalar};
+    use super::{
+        INV_255, INV_SRGB_SLOPE, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET, SRGB_SLOPE,
+        SRGB_TO_LINEAR_KNEE, SimdBorder, scalar,
+    };
 
     #[target_feature(enable = "sse4.2")]
     #[inline]
@@ -1274,6 +1675,298 @@ pub(crate) mod sse42 {
             }
             // SAFETY: `x < n <= dst_row.len()`, so 4 `f32`s are writable at `off`.
             unsafe { _mm_storeu_ps(dst_ptr.add(off), acc) };
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    pub(crate) unsafe fn convolve_h_border_rgba_f32(
+        src_row: &[[f32; 4]],
+        dst_row: &mut [[f32; 4]],
+        kernel: &[f32],
+        border: SimdBorder,
+    ) {
+        scalar::convolve_h_border_with_clamped(src_row, dst_row, kernel, border, |s, d, k| {
+            // SAFETY: Caller guarantees SSE4.2 support.
+            unsafe { convolve_h_rgba_f32(s, d, k) };
+        });
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    #[inline]
+    unsafe fn accum_tap(
+        acc: __m128,
+        src_ptr: *const f32,
+        src_len: usize,
+        idx: u32,
+        w: f32,
+    ) -> __m128 {
+        let i = idx as usize;
+        if i < src_len {
+            // SAFETY: `i < src_len`, so 4 readable `f32`s exist at `src_ptr + i * 4`.
+            let px = unsafe { _mm_loadu_ps(src_ptr.add(i * 4)) };
+            _mm_add_ps(acc, _mm_mul_ps(px, _mm_set1_ps(w)))
+        } else {
+            acc
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    #[inline]
+    unsafe fn resample_h_fixed<const T: usize>(
+        src_ptr: *const f32,
+        src_len: usize,
+        dst_ptr: *mut f32,
+        idxs: &[u32],
+        ws: &[f32],
+        n: usize,
+    ) {
+        for x in 0..n {
+            let b = x * T;
+            let mut acc = _mm_setzero_ps();
+            for k in 0..T {
+                // SAFETY: `src_ptr` covers `src_len` pixels and `accum_tap` bounds-checks `idx`.
+                acc = unsafe { accum_tap(acc, src_ptr, src_len, idxs[b + k], ws[b + k]) };
+            }
+            // SAFETY: `x < n` and caller guarantees `dst_ptr` has at least `n * 4` writable `f32`s.
+            unsafe { _mm_storeu_ps(dst_ptr.add(x * 4), acc) };
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    pub(crate) unsafe fn resample_h_rgba_f32(
+        src_row: &[[f32; 4]],
+        dst_row: &mut [[f32; 4]],
+        tap_indices: &[u32],
+        tap_weights: &[f32],
+        taps_per_pixel: usize,
+    ) {
+        if dst_row.is_empty() {
+            return;
+        }
+        if taps_per_pixel == 0 {
+            dst_row.fill([0.0; 4]);
+            return;
+        }
+        let n = dst_row
+            .len()
+            .min(tap_indices.len() / taps_per_pixel)
+            .min(tap_weights.len() / taps_per_pixel);
+        if n == 0 {
+            return;
+        }
+        let src_len = src_row.len();
+        if src_len == 0 {
+            dst_row[..n].fill([0.0; 4]);
+            return;
+        }
+        let src_ptr = src_row.as_ptr().cast::<f32>();
+        let dst_ptr = dst_row.as_mut_ptr().cast::<f32>();
+        let total = n * taps_per_pixel;
+        let idxs = &tap_indices[..total];
+        let ws = &tap_weights[..total];
+
+        match taps_per_pixel {
+            2 => {
+                // SAFETY: `src_ptr` covers `src_len`, `dst_ptr` covers `n`, `idxs`/`ws` have `2*n`.
+                unsafe { resample_h_fixed::<2>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+            }
+            4 => {
+                // SAFETY: `src_ptr` covers `src_len`, `dst_ptr` covers `n`, `idxs`/`ws` have `4*n`.
+                unsafe { resample_h_fixed::<4>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+            }
+            6 => {
+                // SAFETY: `src_ptr` covers `src_len`, `dst_ptr` covers `n`, `idxs`/`ws` have `6*n`.
+                unsafe { resample_h_fixed::<6>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+            }
+            _ => {
+                for x in 0..n {
+                    let b = x * taps_per_pixel;
+                    let mut acc = _mm_setzero_ps();
+                    for k in 0..taps_per_pixel {
+                        // SAFETY: `src_ptr` covers `src_len` and `accum_tap` checks `idx`.
+                        acc = unsafe { accum_tap(acc, src_ptr, src_len, idxs[b + k], ws[b + k]) };
+                    }
+                    // SAFETY: `x < n <= dst_row.len()`.
+                    unsafe { _mm_storeu_ps(dst_ptr.add(x * 4), acc) };
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    #[inline]
+    unsafe fn resample_v_fixed<const T: usize>(
+        ptrs: [*const f32; T],
+        ws: [f32; T],
+        dst_ptr: *mut f32,
+        n: usize,
+    ) {
+        let mut wv = [_mm_setzero_ps(); T];
+        for k in 0..T {
+            wv[k] = _mm_set1_ps(ws[k]);
+        }
+        let mut x = 0usize;
+        while x + 2 <= n {
+            let o0 = x * 4;
+            let o1 = o0 + 4;
+            // SAFETY: Caller guarantees every `ptrs[k]` and `dst_ptr` has at least `n * 4` valid
+            // `f32`s, and `x + 2 <= n`.
+            unsafe {
+                let mut a0 = _mm_mul_ps(_mm_loadu_ps(ptrs[0].add(o0)), wv[0]);
+                let mut a1 = _mm_mul_ps(_mm_loadu_ps(ptrs[0].add(o1)), wv[0]);
+                for k in 1..T {
+                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(ptrs[k].add(o0)), wv[k]));
+                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(ptrs[k].add(o1)), wv[k]));
+                }
+                _mm_storeu_ps(dst_ptr.add(o0), a0);
+                _mm_storeu_ps(dst_ptr.add(o1), a1);
+            }
+            x += 2;
+        }
+        if x < n {
+            let off = x * 4;
+            // SAFETY: `x < n`, so 4 `f32`s are valid at `off` in all rows and `dst_ptr`.
+            unsafe {
+                let mut a = _mm_mul_ps(_mm_loadu_ps(ptrs[0].add(off)), wv[0]);
+                for k in 1..T {
+                    a = _mm_add_ps(a, _mm_mul_ps(_mm_loadu_ps(ptrs[k].add(off)), wv[k]));
+                }
+                _mm_storeu_ps(dst_ptr.add(off), a);
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    pub(crate) unsafe fn resample_v_row_rgba_f32(
+        src_rows: &[&[[f32; 4]]],
+        dst_row: &mut [[f32; 4]],
+        weights: &[f32],
+    ) {
+        let taps = src_rows.len().min(weights.len());
+        if dst_row.is_empty() {
+            return;
+        }
+        if taps == 0 {
+            dst_row.fill([0.0; 4]);
+            return;
+        }
+        let mut n = dst_row.len();
+        for row in &src_rows[..taps] {
+            n = n.min(row.len());
+        }
+        if n == 0 {
+            return;
+        }
+        let dst_ptr = dst_row.as_mut_ptr().cast::<f32>();
+        let rp = |k: usize| src_rows[k].as_ptr().cast::<f32>();
+        match taps {
+            1 => {
+                // SAFETY: `n <= src_rows[0].len()` and `n <= dst_row.len()`.
+                unsafe { resample_v_fixed([rp(0)], [weights[0]], dst_ptr, n) };
+            }
+            2 => {
+                // SAFETY: `n <= src_rows[0..2]` lengths and `n <= dst_row.len()`.
+                unsafe { resample_v_fixed([rp(0), rp(1)], [weights[0], weights[1]], dst_ptr, n) };
+            }
+            4 => {
+                // SAFETY: `n <= src_rows[0..4]` lengths and `n <= dst_row.len()`.
+                unsafe {
+                    resample_v_fixed(
+                        [rp(0), rp(1), rp(2), rp(3)],
+                        [weights[0], weights[1], weights[2], weights[3]],
+                        dst_ptr,
+                        n,
+                    )
+                };
+            }
+            6 => {
+                // SAFETY: `n <= src_rows[0..6]` lengths and `n <= dst_row.len()`.
+                unsafe {
+                    resample_v_fixed(
+                        [rp(0), rp(1), rp(2), rp(3), rp(4), rp(5)],
+                        [
+                            weights[0], weights[1], weights[2], weights[3], weights[4], weights[5],
+                        ],
+                        dst_ptr,
+                        n,
+                    )
+                };
+            }
+            _ => {
+                // SAFETY: Caller guarantees SSE4.2 support.
+                unsafe { convolve_v_row_rgba_f32(src_rows, dst_row, weights) };
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    #[inline]
+    fn horner8_x4(t: __m128, c: &[__m128; 8]) -> __m128 {
+        let mut acc = c[7];
+        acc = _mm_add_ps(_mm_mul_ps(acc, t), c[6]);
+        acc = _mm_add_ps(_mm_mul_ps(acc, t), c[5]);
+        acc = _mm_add_ps(_mm_mul_ps(acc, t), c[4]);
+        acc = _mm_add_ps(_mm_mul_ps(acc, t), c[3]);
+        acc = _mm_add_ps(_mm_mul_ps(acc, t), c[2]);
+        acc = _mm_add_ps(_mm_mul_ps(acc, t), c[1]);
+        _mm_add_ps(_mm_mul_ps(acc, t), c[0])
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    pub(crate) unsafe fn srgb_to_linear_rgba_f32(pixels: &mut [[f32; 4]]) {
+        let zero = _mm_setzero_ps();
+        let one = _mm_set1_ps(1.0);
+        let knee = _mm_set1_ps(SRGB_TO_LINEAR_KNEE);
+        let inv_slope = _mm_set1_ps(INV_SRGB_SLOPE);
+        let offset = _mm_set1_ps(SRGB_OFFSET);
+        let c = S2L_POLY.map(|v| _mm_set1_ps(v));
+
+        for px in pixels.iter_mut() {
+            let p = px.as_mut_ptr();
+            // SAFETY: `px` is `&mut [f32; 4]`, so 4 `f32`s are valid at `p`.
+            let v = unsafe { _mm_loadu_ps(p) };
+            // Ordered `> 1.0` catches finite HDR and `+Inf` on RGB lanes (bits 0..2).
+            if (_mm_movemask_ps(_mm_cmpgt_ps(v, one)) & 0b0111) != 0 {
+                scalar::srgb_to_linear_rgba_f32(core::slice::from_mut(px));
+                continue;
+            }
+            // `maxps(v, 0.0)` maps `NaN`, `-Inf`, `-0.0`, and `<= 0.0` to `+0.0`.
+            let pos = _mm_max_ps(v, zero);
+            let lin = _mm_mul_ps(pos, inv_slope);
+            let u = _mm_add_ps(pos, offset);
+            let t = _mm_sqrt_ps(u);
+            let curve = _mm_min_ps(_mm_mul_ps(_mm_mul_ps(u, u), horner8_x4(t, &c)), one);
+            let rgb = _mm_blendv_ps(curve, lin, _mm_cmple_ps(pos, knee));
+            let out = _mm_blend_ps::<0b1000>(rgb, v);
+            // SAFETY: `px` has 4 writable `f32`s at `p` and was not reborrowed on this branch.
+            unsafe { _mm_storeu_ps(p, out) };
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    pub(crate) unsafe fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
+        let zero = _mm_setzero_ps();
+        let one = _mm_set1_ps(1.0);
+        let knee = _mm_set1_ps(LINEAR_TO_SRGB_KNEE);
+        let slope = _mm_set1_ps(SRGB_SLOPE);
+        let c = L2S_POLY.map(|v| _mm_set1_ps(v));
+
+        for px in pixels.iter_mut() {
+            let p = px.as_mut_ptr();
+            // SAFETY: `px` is `&mut [f32; 4]`, so 4 `f32`s are valid at `p`.
+            let v = unsafe { _mm_loadu_ps(p) };
+            if (_mm_movemask_ps(_mm_cmpgt_ps(v, one)) & 0b0111) != 0 {
+                scalar::linear_to_srgb_rgba_f32(core::slice::from_mut(px));
+                continue;
+            }
+            let pos = _mm_max_ps(v, zero);
+            let lin = _mm_mul_ps(pos, slope);
+            let t = _mm_sqrt_ps(_mm_sqrt_ps(pos));
+            let curve = _mm_min_ps(horner8_x4(t, &c), one);
+            let rgb = _mm_blendv_ps(curve, lin, _mm_cmple_ps(pos, knee));
+            let out = _mm_blend_ps::<0b1000>(rgb, v);
+            // SAFETY: `px` has 4 writable `f32`s at `p` and was not reborrowed on this branch.
+            unsafe { _mm_storeu_ps(p, out) };
         }
     }
 }

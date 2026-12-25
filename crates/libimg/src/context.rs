@@ -32,6 +32,7 @@ use libimg_codec::decode_tga;
 use libimg_codec::decode_tiff;
 #[cfg(feature = "webp")]
 use libimg_codec::decode_webp;
+use libimg_codec::stream::row_bytes_to_rgba_f32;
 use libimg_codec::{
     CodecFormat, ContainerKind, DecodedImage, PreflightReport, check_container_preflight,
     encode_format, is_avif_brand, register_builtin_codecs,
@@ -43,9 +44,7 @@ use libimg_core::{
 use libimg_hal::{CpuBackend, ExecutionStats, SequentialExecutor, TileExecutor};
 #[cfg(not(target_arch = "wasm32"))]
 use libimg_io::FileSource;
-use libimg_ir::{
-    ImageViewF32, ImageViewF32Mut, MASK_TILE_EDGE, Mask, OpChain, register_builtin_ops,
-};
+use libimg_ir::{ImageViewF32Mut, MASK_TILE_EDGE, Mask, OpChain, register_builtin_ops};
 use libimg_ops::SpatialOp;
 use libimg_store::{ImageStore, RepKind, StorePool, TileCoord, TileData};
 #[cfg(feature = "wgpu")]
@@ -150,91 +149,273 @@ impl ImgContext {
     }
 
     /// Convert `image` into normalized `[0.0, 1.0]` RGBA `f32` pixels, accelerating `U8` RGB/RGBA
-    /// buffers via `self.backend` when [`Self::simd_enabled`] is active and otherwise using
-    /// [`DecodedImage::to_rgba_f32`].
+    /// buffers via `self.backend` (SIMD when [`Self::simd_enabled`] is active, bit-exact LUT
+    /// otherwise) and `U16` RGB/RGBA via reciprocal scaling, falling back to
+    /// [`DecodedImage::to_rgba_f32`] for other formats.
     pub fn image_to_rgba_f32(&self, image: &DecodedImage) -> ImgResult<Vec<[f32; 4]>> {
-        if self.backend.simd_enabled() && !image.spec.format.is_planar {
-            match (image.spec.format.sample_type, image.spec.format.layout) {
-                (SampleType::U8, ChannelLayout::Rgba) => {
-                    let px_count = usize::try_from(image.spec.pixel_count()?)
-                        .map_err(|_| ImgError::overflow("decoded_px_count_usize", None, None))?;
-                    let expected = image.spec.buffer_bytes()?;
-                    if image.data.len() != expected {
-                        return Err(ImgError::malformed_bounds(
-                            "RGBA u8 buffer length mismatch",
-                            None,
-                            expected as u64,
-                            image.data.len() as u64,
-                        ));
-                    }
-                    let mut out = vec![[0.0f32; 4]; px_count];
-                    self.backend.rgba_u8_to_f32(&image.data, &mut out);
-                    return Ok(out);
+        if !image.spec.format.is_planar {
+            let st = image.spec.format.sample_type;
+            let layout = image.spec.format.layout;
+            if matches!(
+                (st, layout),
+                (
+                    SampleType::U8 | SampleType::U16,
+                    ChannelLayout::Rgb | ChannelLayout::Rgba
+                )
+            ) {
+                let px_count = usize::try_from(image.spec.pixel_count()?)
+                    .map_err(|_| ImgError::overflow("decoded_px_count_usize", None, None))?;
+                let expected = image.spec.buffer_bytes()?;
+                if image.data.len() != expected {
+                    return Err(ImgError::malformed_bounds(
+                        "decoded pixel buffer length mismatch",
+                        None,
+                        expected as u64,
+                        image.data.len() as u64,
+                    ));
                 }
-                (SampleType::U8, ChannelLayout::Rgb) => {
-                    let px_count = usize::try_from(image.spec.pixel_count()?)
-                        .map_err(|_| ImgError::overflow("decoded_px_count_usize", None, None))?;
-                    let expected = image.spec.buffer_bytes()?;
-                    if image.data.len() != expected {
-                        return Err(ImgError::malformed_bounds(
-                            "RGB u8 buffer length mismatch",
-                            None,
-                            expected as u64,
-                            image.data.len() as u64,
-                        ));
-                    }
-                    let mut out = vec![[0.0f32; 4]; px_count];
-                    self.backend.rgb_u8_to_rgba_f32(&image.data, &mut out);
-                    return Ok(out);
-                }
-                _ => {}
+                let mut out = vec![[0.0f32; 4]; px_count];
+                self.convert_fast_row_to_rgba_f32(&image.spec, &image.data, &mut out);
+                return Ok(out);
             }
         }
         image.to_rgba_f32()
     }
 
+    /// Convert only the validated sub-rectangle `(x, y, width, height)` of `image` into normalized
+    /// RGBA `f32` pixels, avoiding full-frame conversion and an extra crop allocation.
+    pub(crate) fn image_rect_to_rgba_f32(
+        &self,
+        image: &DecodedImage,
+        rect: (u32, u32, u32, u32),
+    ) -> ImgResult<Vec<[f32; 4]>> {
+        let (x, y, width, height) = rect;
+        if x == 0 && y == 0 && width == image.spec.width && height == image.spec.height {
+            return self.image_to_rgba_f32(image);
+        }
+        if image.spec.format.is_planar {
+            return Err(ImgError::unsupported(
+                "to_rgba_f32 requires interleaved pixels",
+                None,
+            ));
+        }
+        let expected = image.spec.buffer_bytes()?;
+        if image.data.len() != expected {
+            return Err(ImgError::malformed_bounds(
+                "decoded pixel buffer length mismatch",
+                None,
+                expected as u64,
+                image.data.len() as u64,
+            ));
+        }
+        let st = image.spec.format.sample_type;
+        let layout = image.spec.format.layout;
+        let is_fast = matches!(
+            (st, layout),
+            (
+                SampleType::U8 | SampleType::U16,
+                ChannelLayout::Rgb | ChannelLayout::Rgba
+            )
+        );
+        let is_supported = is_fast
+            || matches!(
+                (st, layout),
+                (
+                    SampleType::U8 | SampleType::U16,
+                    ChannelLayout::Gray | ChannelLayout::GrayAlpha
+                ) | (SampleType::F32, ChannelLayout::Rgb | ChannelLayout::Rgba)
+            );
+        if !is_supported {
+            return Err(ImgError::unsupported(
+                format!("to_rgba_f32 does not support {st:?} {layout:?}"),
+                None,
+            ));
+        }
+        let mut row_spec = image.spec.clone();
+        row_spec.width = width;
+        row_spec.height = 1;
+        let src_row_bytes = image.spec.row_bytes()?;
+        let dst_row_bytes = row_spec.row_bytes()?;
+        let bpp = image.spec.format.bytes_per_pixel()?;
+        let x_byte = (x as usize) * bpp;
+        let cw = width as usize;
+        let ch = height as usize;
+        let mut out = vec![[0.0f32; 4]; cw * ch];
+        for row in 0..ch {
+            let src_off = ((y as usize) + row) * src_row_bytes + x_byte;
+            let src_row = &image.data[src_off..src_off + dst_row_bytes];
+            let dst_row = &mut out[row * cw..(row + 1) * cw];
+            if is_fast {
+                self.convert_fast_row_to_rgba_f32(&image.spec, src_row, dst_row);
+            } else {
+                row_bytes_to_rgba_f32(&row_spec, src_row, dst_row)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Copy a validated crop rectangle directly from raw interleaved bytes when
+    /// `to_rgba_f32 -> from_rgba_f32` is an exact byte identity for `image.spec.format`.
+    pub(crate) fn try_crop_image_bytes(
+        &self,
+        image: &DecodedImage,
+        out_spec: &ImageSpec,
+        x: u32,
+        y: u32,
+    ) -> ImgResult<Option<DecodedImage>> {
+        let fmt = image.spec.format;
+        if fmt.is_planar {
+            return Ok(None);
+        }
+        let exact_identity = match (fmt.sample_type, fmt.layout) {
+            (
+                SampleType::U8,
+                ChannelLayout::Gray
+                | ChannelLayout::GrayAlpha
+                | ChannelLayout::Rgb
+                | ChannelLayout::Rgba,
+            ) => true,
+            (
+                SampleType::U16,
+                ChannelLayout::Gray
+                | ChannelLayout::GrayAlpha
+                | ChannelLayout::Rgb
+                | ChannelLayout::Rgba,
+            ) => fmt.bit_depth.bits() == 16,
+            (SampleType::F32, ChannelLayout::Rgb | ChannelLayout::Rgba) => true,
+            _ => false,
+        };
+        if !exact_identity {
+            return Ok(None);
+        }
+        let expected = image.spec.buffer_bytes()?;
+        if image.data.len() != expected {
+            return Err(ImgError::malformed_bounds(
+                "decoded pixel buffer length mismatch",
+                None,
+                expected as u64,
+                image.data.len() as u64,
+            ));
+        }
+        let src_row_bytes = image.spec.row_bytes()?;
+        let dst_row_bytes = out_spec.row_bytes()?;
+        let x_byte = (x as usize) * fmt.bytes_per_pixel()?;
+        let ch = out_spec.height as usize;
+        let mut data = Vec::with_capacity(out_spec.buffer_bytes()?);
+        if x == 0 && dst_row_bytes == src_row_bytes {
+            let start = (y as usize) * src_row_bytes;
+            data.extend_from_slice(&image.data[start..start + ch * dst_row_bytes]);
+        } else {
+            for row in 0..ch {
+                let start = ((y as usize) + row) * src_row_bytes + x_byte;
+                data.extend_from_slice(&image.data[start..start + dst_row_bytes]);
+            }
+        }
+        DecodedImage::new(out_spec.clone(), image.capabilities, data).map(Some)
+    }
+
+    #[inline]
+    fn convert_fast_row_to_rgba_f32(&self, spec: &ImageSpec, src: &[u8], dst: &mut [[f32; 4]]) {
+        match (spec.format.sample_type, spec.format.layout) {
+            (SampleType::U8, ChannelLayout::Rgba) => self.backend.rgba_u8_to_f32(src, dst),
+            (SampleType::U8, ChannelLayout::Rgb) => self.backend.rgb_u8_to_rgba_f32(src, dst),
+            (SampleType::U16, ChannelLayout::Rgb) => {
+                let scale =
+                    f32::from((1u32 << spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+                let inv = 1.0 / scale;
+                let (chunks, _) = src.as_chunks::<6>();
+                for (c, out) in chunks.iter().zip(dst.iter_mut()) {
+                    *out = [
+                        f32::from(u16::from_ne_bytes([c[0], c[1]])) * inv,
+                        f32::from(u16::from_ne_bytes([c[2], c[3]])) * inv,
+                        f32::from(u16::from_ne_bytes([c[4], c[5]])) * inv,
+                        1.0,
+                    ];
+                }
+            }
+            (SampleType::U16, ChannelLayout::Rgba) => {
+                let scale =
+                    f32::from((1u32 << spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+                let inv = 1.0 / scale;
+                let (chunks, _) = src.as_chunks::<8>();
+                for (c, out) in chunks.iter().zip(dst.iter_mut()) {
+                    *out = [
+                        f32::from(u16::from_ne_bytes([c[0], c[1]])) * inv,
+                        f32::from(u16::from_ne_bytes([c[2], c[3]])) * inv,
+                        f32::from(u16::from_ne_bytes([c[4], c[5]])) * inv,
+                        f32::from(u16::from_ne_bytes([c[6], c[7]])) * inv,
+                    ];
+                }
+            }
+            _ => unreachable!("guarded by caller"),
+        }
+    }
+
     /// Reconstruct a [`DecodedImage`] with `target_spec` from normalized RGBA `f32` pixels,
-    /// accelerating `U8` RGB/RGBA quantization via `self.backend` when [`Self::simd_enabled`] is
-    /// active and otherwise using [`DecodedImage::from_rgba_f32`].
+    /// accelerating `U8` RGB/RGBA quantization via `self.backend` and `U16` RGB/RGBA without
+    /// per-channel `roundf` calls, falling back to [`DecodedImage::from_rgba_f32`] otherwise.
     pub fn image_from_rgba_f32(
         &self,
         target_spec: ImageSpec,
         capabilities: DecodeCapabilities,
         rgba: &[[f32; 4]],
     ) -> ImgResult<DecodedImage> {
-        if self.backend.simd_enabled() && !target_spec.format.is_planar {
-            match (target_spec.format.sample_type, target_spec.format.layout) {
-                (SampleType::U8, ChannelLayout::Rgba) => {
-                    let px_count = usize::try_from(target_spec.pixel_count()?)
-                        .map_err(|_| ImgError::overflow("from_rgba_f32_px_usize", None, None))?;
-                    if rgba.len() != px_count {
-                        return Err(ImgError::malformed_bounds(
-                            "RGBA f32 slice length mismatch",
-                            None,
-                            px_count as u64,
-                            rgba.len() as u64,
-                        ));
-                    }
-                    let mut data = vec![0u8; target_spec.buffer_bytes()?];
-                    self.backend.rgba_f32_to_u8(rgba, &mut data);
-                    return DecodedImage::new(target_spec, capabilities, data);
+        if !target_spec.format.is_planar {
+            let st = target_spec.format.sample_type;
+            let layout = target_spec.format.layout;
+            if matches!(
+                (st, layout),
+                (
+                    SampleType::U8 | SampleType::U16,
+                    ChannelLayout::Rgb | ChannelLayout::Rgba
+                )
+            ) {
+                let px_count = usize::try_from(target_spec.pixel_count()?)
+                    .map_err(|_| ImgError::overflow("from_rgba_f32_px_usize", None, None))?;
+                if rgba.len() != px_count {
+                    return Err(ImgError::malformed_bounds(
+                        "RGBA f32 slice length mismatch",
+                        None,
+                        px_count as u64,
+                        rgba.len() as u64,
+                    ));
                 }
-                (SampleType::U8, ChannelLayout::Rgb) => {
-                    let px_count = usize::try_from(target_spec.pixel_count()?)
-                        .map_err(|_| ImgError::overflow("from_rgba_f32_px_usize", None, None))?;
-                    if rgba.len() != px_count {
-                        return Err(ImgError::malformed_bounds(
-                            "RGBA f32 slice length mismatch",
-                            None,
-                            px_count as u64,
-                            rgba.len() as u64,
-                        ));
+                let mut data = vec![0u8; target_spec.buffer_bytes()?];
+                match (st, layout) {
+                    (SampleType::U8, ChannelLayout::Rgba) => {
+                        self.backend.rgba_f32_to_u8(rgba, &mut data);
                     }
-                    let mut data = vec![0u8; target_spec.buffer_bytes()?];
-                    self.backend.rgba_f32_to_rgb_u8(rgba, &mut data);
-                    return DecodedImage::new(target_spec, capabilities, data);
+                    (SampleType::U8, ChannelLayout::Rgb) => {
+                        self.backend.rgba_f32_to_rgb_u8(rgba, &mut data);
+                    }
+                    (SampleType::U16, ChannelLayout::Rgb) => {
+                        let bits = target_spec.format.bit_depth.bits().min(16);
+                        let max_v = ((1u32 << bits) - 1) as u16;
+                        let scale = f32::from(max_v);
+                        let (chunks, _) = data.as_chunks_mut::<6>();
+                        for (p, out) in rgba.iter().zip(chunks.iter_mut()) {
+                            let r = quantize_unorm16_fast(p[0], scale, max_v).to_ne_bytes();
+                            let g = quantize_unorm16_fast(p[1], scale, max_v).to_ne_bytes();
+                            let b = quantize_unorm16_fast(p[2], scale, max_v).to_ne_bytes();
+                            *out = [r[0], r[1], g[0], g[1], b[0], b[1]];
+                        }
+                    }
+                    (SampleType::U16, ChannelLayout::Rgba) => {
+                        let bits = target_spec.format.bit_depth.bits().min(16);
+                        let max_v = ((1u32 << bits) - 1) as u16;
+                        let scale = f32::from(max_v);
+                        let (chunks, _) = data.as_chunks_mut::<8>();
+                        for (p, out) in rgba.iter().zip(chunks.iter_mut()) {
+                            let r = quantize_unorm16_fast(p[0], scale, max_v).to_ne_bytes();
+                            let g = quantize_unorm16_fast(p[1], scale, max_v).to_ne_bytes();
+                            let b = quantize_unorm16_fast(p[2], scale, max_v).to_ne_bytes();
+                            let a = quantize_unorm16_fast(p[3], scale, max_v).to_ne_bytes();
+                            *out = [r[0], r[1], g[0], g[1], b[0], b[1], a[0], a[1]];
+                        }
+                    }
+                    _ => unreachable!("guarded above"),
                 }
-                _ => {}
+                return DecodedImage::new(target_spec, capabilities, data);
             }
         }
         DecodedImage::from_rgba_f32(target_spec, capabilities, rgba)
@@ -669,13 +850,19 @@ impl ImgContext {
             .ok_or_else(|| ImgError::overflow("execute_spatial_pack_live_bytes", None, None))?;
         self.budget
             .check_alloc_bytes(exec_live_bytes.max(pack_live_bytes))?;
+        if let SpatialOp::Crop { x, y, .. } = *op
+            && let Some(cropped) = self.try_crop_image_bytes(image, &out_spec, x, y)?
+        {
+            return Ok(cropped);
+        }
         let src_rgba = self.image_to_rgba_f32(image)?;
-        let (_, _, dst_rgba) = {
-            let src_view = ImageViewF32::new(image.spec.width, image.spec.height, &src_rgba)?;
-            self.backend
-                .execute_spatial_op_f32_with(&src_view, op, executor)?
-        };
-        drop(src_rgba);
+        let (_, _, dst_rgba) = self.backend.execute_spatial_op_f32_owned(
+            image.spec.width,
+            image.spec.height,
+            src_rgba,
+            op,
+            executor,
+        )?;
         self.image_from_rgba_f32(out_spec, image.capabilities, &dst_rgba)
     }
 
@@ -1057,5 +1244,19 @@ fn rgba_f32_to_tile_data(
             format!("store masked pipeline does not support {sample_type:?} {layout:?}"),
             None,
         )),
+    }
+}
+
+/// Bit-exact `(v.clamp(0.0, 1.0) * scale).round() as u16` for `scale = f32::from(max_v)` without
+/// calling libm `roundf` (`0x3eff_ffff` is `0.5 - 2^-25`, matching round-half-away-from-zero on
+/// `[0.0, 65535.0]`, and `NaN` maps to `0`).
+#[inline]
+fn quantize_unorm16_fast(v: f32, scale: f32, max_v: u16) -> u16 {
+    if v >= 1.0 {
+        max_v
+    } else if v > 0.0 {
+        ((v * scale + f32::from_bits(0x3eff_ffff)) as u16).min(max_v)
+    } else {
+        0
     }
 }

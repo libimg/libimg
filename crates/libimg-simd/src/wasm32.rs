@@ -2,7 +2,11 @@
 
 use core::arch::wasm32::*;
 
-use crate::scalar::{self, INV_255, is_symmetric_odd};
+use crate::SimdBorder;
+use crate::scalar::{
+    self, INV_255, INV_SRGB_SLOPE, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET,
+    SRGB_SLOPE, SRGB_TO_LINEAR_KNEE, is_symmetric_odd,
+};
 
 /// Quantize 4 `f32` lanes into 4 `i32` lanes in `0..=255` with `[0.0, 1.0]` clamping,
 /// `NaN -> 0`, and exact ties-away-from-zero rounding (`f32::round`).
@@ -464,5 +468,259 @@ pub(crate) fn convolve_v_row_rgba_f32(
             // SAFETY: `x < n <= dst_row.len()`.
             unsafe { v128_store(dst_ptr.add(x), acc) };
         }
+    }
+}
+
+#[inline]
+pub(crate) fn convolve_h_border_rgba_f32(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &[f32],
+    border: SimdBorder,
+) {
+    scalar::convolve_h_border_with_clamped(src_row, dst_row, kernel, border, convolve_h_rgba_f32);
+}
+
+#[inline]
+unsafe fn accum_tap(acc: v128, src_ptr: *const v128, src_len: usize, idx: u32, w: f32) -> v128 {
+    let i = idx as usize;
+    if i < src_len {
+        // SAFETY: `i < src_len`, so one 16-byte `[f32; 4]` is readable at `src_ptr + i`.
+        let px = unsafe { v128_load(src_ptr.add(i)) };
+        f32x4_add(acc, f32x4_mul(px, f32x4_splat(w)))
+    } else {
+        acc
+    }
+}
+
+#[inline]
+unsafe fn resample_h_fixed<const T: usize>(
+    src_ptr: *const v128,
+    src_len: usize,
+    dst_ptr: *mut v128,
+    idxs: &[u32],
+    ws: &[f32],
+    n: usize,
+) {
+    for x in 0..n {
+        let b = x * T;
+        let mut acc = f32x4_splat(0.0);
+        for k in 0..T {
+            // SAFETY: `src_ptr` covers `src_len` pixels and `accum_tap` bounds-checks `idx`.
+            acc = unsafe { accum_tap(acc, src_ptr, src_len, idxs[b + k], ws[b + k]) };
+        }
+        // SAFETY: `x < n` and caller guarantees `dst_ptr` has at least `n` writable `v128`s.
+        unsafe { v128_store(dst_ptr.add(x), acc) };
+    }
+}
+
+#[inline]
+pub(crate) fn resample_h_rgba_f32(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    tap_indices: &[u32],
+    tap_weights: &[f32],
+    taps_per_pixel: usize,
+) {
+    if dst_row.is_empty() {
+        return;
+    }
+    if taps_per_pixel == 0 {
+        dst_row.fill([0.0; 4]);
+        return;
+    }
+    let n = dst_row
+        .len()
+        .min(tap_indices.len() / taps_per_pixel)
+        .min(tap_weights.len() / taps_per_pixel);
+    if n == 0 {
+        return;
+    }
+    let src_len = src_row.len();
+    if src_len == 0 {
+        dst_row[..n].fill([0.0; 4]);
+        return;
+    }
+    let src_ptr = src_row.as_ptr().cast::<v128>();
+    let dst_ptr = dst_row.as_mut_ptr().cast::<v128>();
+    let total = n * taps_per_pixel;
+    let idxs = &tap_indices[..total];
+    let ws = &tap_weights[..total];
+
+    match taps_per_pixel {
+        2 => {
+            // SAFETY: `src_ptr` covers `src_len` pixels, `dst_ptr` covers `n`, `idxs`/`ws` have `2*n`.
+            unsafe { resample_h_fixed::<2>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+        }
+        4 => {
+            // SAFETY: `src_ptr` covers `src_len` pixels, `dst_ptr` covers `n`, `idxs`/`ws` have `4*n`.
+            unsafe { resample_h_fixed::<4>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+        }
+        6 => {
+            // SAFETY: `src_ptr` covers `src_len` pixels, `dst_ptr` covers `n`, `idxs`/`ws` have `6*n`.
+            unsafe { resample_h_fixed::<6>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+        }
+        _ => {
+            for x in 0..n {
+                let b = x * taps_per_pixel;
+                let mut acc = f32x4_splat(0.0);
+                for k in 0..taps_per_pixel {
+                    // SAFETY: `src_ptr` covers `src_len` pixels and `accum_tap` checks `idx`.
+                    acc = unsafe { accum_tap(acc, src_ptr, src_len, idxs[b + k], ws[b + k]) };
+                }
+                // SAFETY: `x < n <= dst_row.len()`.
+                unsafe { v128_store(dst_ptr.add(x), acc) };
+            }
+        }
+    }
+}
+
+#[inline]
+unsafe fn resample_v_fixed<const T: usize>(
+    ptrs: [*const v128; T],
+    ws: [f32; T],
+    dst_ptr: *mut v128,
+    n: usize,
+) {
+    let wv = ws.map(|v| f32x4_splat(v));
+    for x in 0..n {
+        // SAFETY: Caller guarantees every `ptrs[k]` and `dst_ptr` has at least `n` valid
+        // 16-byte `[f32; 4]` elements, and `x < n`.
+        unsafe {
+            let mut acc = f32x4_mul(v128_load(ptrs[0].add(x)), wv[0]);
+            for k in 1..T {
+                acc = f32x4_add(acc, f32x4_mul(v128_load(ptrs[k].add(x)), wv[k]));
+            }
+            v128_store(dst_ptr.add(x), acc);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn resample_v_row_rgba_f32(
+    src_rows: &[&[[f32; 4]]],
+    dst_row: &mut [[f32; 4]],
+    weights: &[f32],
+) {
+    let taps = src_rows.len().min(weights.len());
+    if dst_row.is_empty() {
+        return;
+    }
+    if taps == 0 {
+        dst_row.fill([0.0; 4]);
+        return;
+    }
+    let mut n = dst_row.len();
+    for row in &src_rows[..taps] {
+        n = n.min(row.len());
+    }
+    if n == 0 {
+        return;
+    }
+    let dst_ptr = dst_row.as_mut_ptr().cast::<v128>();
+    let rp = |k: usize| src_rows[k].as_ptr().cast::<v128>();
+    match taps {
+        1 => {
+            // SAFETY: `n <= src_rows[0].len()` and `n <= dst_row.len()`.
+            unsafe { resample_v_fixed([rp(0)], [weights[0]], dst_ptr, n) };
+        }
+        2 => {
+            // SAFETY: `n <= src_rows[0..2]` lengths and `n <= dst_row.len()`.
+            unsafe { resample_v_fixed([rp(0), rp(1)], [weights[0], weights[1]], dst_ptr, n) };
+        }
+        4 => {
+            // SAFETY: `n <= src_rows[0..4]` lengths and `n <= dst_row.len()`.
+            unsafe {
+                resample_v_fixed(
+                    [rp(0), rp(1), rp(2), rp(3)],
+                    [weights[0], weights[1], weights[2], weights[3]],
+                    dst_ptr,
+                    n,
+                )
+            };
+        }
+        6 => {
+            // SAFETY: `n <= src_rows[0..6]` lengths and `n <= dst_row.len()`.
+            unsafe {
+                resample_v_fixed(
+                    [rp(0), rp(1), rp(2), rp(3), rp(4), rp(5)],
+                    [
+                        weights[0], weights[1], weights[2], weights[3], weights[4], weights[5],
+                    ],
+                    dst_ptr,
+                    n,
+                )
+            };
+        }
+        _ => convolve_v_row_rgba_f32(src_rows, dst_row, weights),
+    }
+}
+
+#[inline]
+fn horner8_x4(t: v128, c: &[v128; 8]) -> v128 {
+    let mut acc = c[7];
+    acc = f32x4_add(f32x4_mul(acc, t), c[6]);
+    acc = f32x4_add(f32x4_mul(acc, t), c[5]);
+    acc = f32x4_add(f32x4_mul(acc, t), c[4]);
+    acc = f32x4_add(f32x4_mul(acc, t), c[3]);
+    acc = f32x4_add(f32x4_mul(acc, t), c[2]);
+    acc = f32x4_add(f32x4_mul(acc, t), c[1]);
+    f32x4_add(f32x4_mul(acc, t), c[0])
+}
+
+#[inline]
+pub(crate) fn srgb_to_linear_rgba_f32(pixels: &mut [[f32; 4]]) {
+    let zero = f32x4_splat(0.0);
+    let one = f32x4_splat(1.0);
+    let knee = f32x4_splat(SRGB_TO_LINEAR_KNEE);
+    let inv_slope = f32x4_splat(INV_SRGB_SLOPE);
+    let offset = f32x4_splat(SRGB_OFFSET);
+    let c = S2L_POLY.map(|v| f32x4_splat(v));
+
+    for px in pixels.iter_mut() {
+        let p = px.as_mut_ptr().cast::<v128>();
+        // SAFETY: `px` is `&mut [f32; 4]` (16 bytes), valid for unaligned `v128_load`.
+        let v = unsafe { v128_load(p) };
+        if (u32x4_bitmask(f32x4_gt(v, one)) & 0b0111) != 0 {
+            scalar::srgb_to_linear_rgba_f32(core::slice::from_mut(px));
+            continue;
+        }
+        // `f32x4_pmax(0.0, v)` evaluates `0.0 < v ? v : 0.0`, mapping NaN and `<= 0.0` to `+0.0`.
+        let pos = f32x4_pmax(zero, v);
+        let lin = f32x4_mul(pos, inv_slope);
+        let u = f32x4_add(pos, offset);
+        let t = f32x4_sqrt(u);
+        let curve = f32x4_pmin(one, f32x4_mul(f32x4_mul(u, u), horner8_x4(t, &c)));
+        let rgb = v128_bitselect(lin, curve, f32x4_le(pos, knee));
+        let out = i32x4_shuffle::<0, 1, 2, 7>(rgb, v);
+        // SAFETY: `px` is 16 writable bytes at `p` and was not reborrowed on this branch.
+        unsafe { v128_store(p, out) };
+    }
+}
+
+#[inline]
+pub(crate) fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
+    let zero = f32x4_splat(0.0);
+    let one = f32x4_splat(1.0);
+    let knee = f32x4_splat(LINEAR_TO_SRGB_KNEE);
+    let slope = f32x4_splat(SRGB_SLOPE);
+    let c = L2S_POLY.map(|v| f32x4_splat(v));
+
+    for px in pixels.iter_mut() {
+        let p = px.as_mut_ptr().cast::<v128>();
+        // SAFETY: `px` is `&mut [f32; 4]` (16 bytes), valid for unaligned `v128_load`.
+        let v = unsafe { v128_load(p) };
+        if (u32x4_bitmask(f32x4_gt(v, one)) & 0b0111) != 0 {
+            scalar::linear_to_srgb_rgba_f32(core::slice::from_mut(px));
+            continue;
+        }
+        let pos = f32x4_pmax(zero, v);
+        let lin = f32x4_mul(pos, slope);
+        let t = f32x4_sqrt(f32x4_sqrt(pos));
+        let curve = f32x4_pmin(one, horner8_x4(t, &c));
+        let rgb = v128_bitselect(lin, curve, f32x4_le(pos, knee));
+        let out = i32x4_shuffle::<0, 1, 2, 7>(rgb, v);
+        // SAFETY: `px` is 16 writable bytes at `p` and was not reborrowed on this branch.
+        unsafe { v128_store(p, out) };
     }
 }

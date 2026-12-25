@@ -14,7 +14,7 @@ use libimg_core::{
 use libimg_hal::CpuBackend;
 use libimg_ir::OpChain;
 use libimg_ops::spatial::resolve_border_coord;
-use libimg_ops::{BorderMode, SpatialOp, gaussian_kernel_1d};
+use libimg_ops::{BorderMode, ResampleFilter, ResampleTable, SpatialOp, gaussian_kernel_1d};
 
 #[derive(Clone, Copy)]
 struct WallClock {
@@ -346,11 +346,31 @@ impl StreamPipeline {
                 dst_width,
                 dst_height,
                 border,
-            })) => self.run_bilinear_resize(
+            })) => self.run_separable_resize(
                 decoder,
                 sink,
                 &run_spec,
-                (*dst_width, *dst_height, *border),
+                (*dst_width, *dst_height, ResampleFilter::Bilinear, *border),
+            ),
+            Some(StreamSpatial::Op(SpatialOp::BicubicResize {
+                dst_width,
+                dst_height,
+                border,
+            })) => self.run_separable_resize(
+                decoder,
+                sink,
+                &run_spec,
+                (*dst_width, *dst_height, ResampleFilter::Bicubic, *border),
+            ),
+            Some(StreamSpatial::Op(SpatialOp::Lanczos3Resize {
+                dst_width,
+                dst_height,
+                border,
+            })) => self.run_separable_resize(
+                decoder,
+                sink,
+                &run_spec,
+                (*dst_width, *dst_height, ResampleFilter::Lanczos3, *border),
             ),
             Some(spatial) => self.run_stencil_ring(decoder, sink, &run_spec, spatial),
         }
@@ -579,16 +599,28 @@ impl StreamPipeline {
         let (cx, cy, cw, ch) = crop;
         let pre = self.pre_ops.compile_with_budget(&self.budget)?;
         let post = self.post_ops.compile_with_budget(&self.budget)?;
-        let sw = run.input_spec.width as usize;
+        let interleaved = !run.input_spec.format.is_planar;
+        let buf_w = if interleaved {
+            cw as usize
+        } else {
+            run.input_spec.width as usize
+        };
         let peak_bytes = run
             .base_row_scratches
-            .saturating_add((sw as u64).saturating_mul(16));
+            .saturating_add((buf_w as u64).saturating_mul(16));
         self.budget.check_alloc_bytes(peak_bytes)?;
+
+        let mut crop_in_spec = run.input_spec.clone();
+        crop_in_spec.width = cw;
+        crop_in_spec.height = 1;
+        let bpp = run.input_spec.format.bytes_per_pixel()?;
+        let x_byte_start = (cx as usize) * bpp;
+        let x_byte_end = x_byte_start + (cw as usize) * bpp;
 
         sink.begin(run.output_spec, &self.budget)?;
         let mut raw_row = vec![0u8; run.in_row_bytes];
         let mut out_row = vec![0u8; run.out_row_bytes];
-        let mut row_rgba = vec![[0.0f32; 4]; sw];
+        let mut row_rgba = vec![[0.0f32; 4]; buf_w];
         let mut rows_processed = 0u64;
         let cy_end = cy + ch;
 
@@ -602,10 +634,19 @@ impl StreamPipeline {
                 ));
             }
             if y >= cy && y < cy_end {
-                decode_stream_row(&self.backend, run.input_spec, &raw_row, &mut row_rgba)?;
-                self.backend
-                    .eval_opchain_span_inplace(&pre, y, 0, &mut row_rgba);
-                let cropped = &mut row_rgba[cx as usize..(cx + cw) as usize];
+                let cropped = if interleaved {
+                    decode_stream_row(
+                        &self.backend,
+                        &crop_in_spec,
+                        &raw_row[x_byte_start..x_byte_end],
+                        &mut row_rgba,
+                    )?;
+                    &mut row_rgba[..]
+                } else {
+                    decode_stream_row(&self.backend, run.input_spec, &raw_row, &mut row_rgba)?;
+                    &mut row_rgba[cx as usize..(cx + cw) as usize]
+                };
+                self.backend.eval_opchain_span_inplace(&pre, y, cx, cropped);
                 let dst_y = y - cy;
                 self.backend
                     .eval_opchain_span_inplace(&post, dst_y, 0, cropped);
@@ -632,28 +673,62 @@ impl StreamPipeline {
         })
     }
 
-    fn run_bilinear_resize<D: RowDecoder, S: StreamSink>(
+    fn run_separable_resize<D: RowDecoder, S: StreamSink>(
         &self,
         decoder: &mut D,
         sink: &mut S,
         run: &StreamRunSpec<'_>,
-        params: (u32, u32, BorderMode),
+        params: (u32, u32, ResampleFilter, BorderMode),
     ) -> ImgResult<StreamReport> {
-        let (dw_u32, dh_u32, border) = params;
+        const MAX_STACK_TAPS: usize = 129;
+        let (dw_u32, dh_u32, filter, border) = params;
         let pre = self.pre_ops.compile_with_budget(&self.budget)?;
         let post = self.post_ops.compile_with_budget(&self.budget)?;
-        let sw = run.input_spec.width as usize;
-        let sh = run.input_spec.height as usize;
+        let sw_u32 = run.input_spec.width;
+        let sh_u32 = run.input_spec.height;
+        let sw = sw_u32 as usize;
+        let sh = sh_u32 as usize;
         let dw = dw_u32 as usize;
         let dh = dh_u32 as usize;
 
-        let ring_len = 3usize.min(sh);
-        let ring_bytes = (ring_len as u64)
-            .saturating_mul(sw as u64)
-            .saturating_mul(16);
+        let table_bytes = ResampleTable::byte_size_estimate(sw_u32, dw_u32, filter)?
+            .saturating_add(ResampleTable::byte_size_estimate(sh_u32, dh_u32, filter)?);
+        self.budget
+            .check_alloc_bytes(run.base_row_scratches.saturating_add(table_bytes))?;
+        let table_x = ResampleTable::build(sw_u32, dw_u32, filter, border)?;
+        let table_y = ResampleTable::build(sh_u32, dh_u32, filter, border)?;
+        let taps_y = table_y.taps_per_pixel;
+
+        // Compute the exact sliding-ring window so every active vertical tap stays resident
+        // even when `BorderMode::Reflect` pulls an earlier row back after advancing.
+        let mut running_max_end = 0usize;
+        let mut max_span = 1usize;
+        for dy in 0..dh {
+            let base = dy * taps_y;
+            let mut row_min = usize::MAX;
+            let mut row_max_end = 0usize;
+            for t in 0..taps_y {
+                let idx = table_y.indices[base + t];
+                let w = table_y.weights[base + t];
+                if idx != u32::MAX && w != 0.0 {
+                    let ry = idx as usize;
+                    row_min = row_min.min(ry);
+                    row_max_end = row_max_end.max(ry + 1);
+                }
+            }
+            if row_min != usize::MAX {
+                running_max_end = running_max_end.max(row_max_end.min(sh));
+                max_span = max_span.max(running_max_end - row_min);
+            }
+        }
+        let ring_len = max_span.min(sh);
+        let src_row_f32_bytes = (sw as u64).saturating_mul(16);
         let dst_row_f32_bytes = (dw as u64).saturating_mul(16);
+        let ring_bytes = (ring_len as u64).saturating_mul(dst_row_f32_bytes);
         let peak_bytes = run
             .base_row_scratches
+            .saturating_add(table_bytes)
+            .saturating_add(src_row_f32_bytes)
             .saturating_add(ring_bytes)
             .saturating_add(dst_row_f32_bytes);
         self.budget.check_alloc_bytes(peak_bytes)?;
@@ -661,27 +736,23 @@ impl StreamPipeline {
         sink.begin(run.output_spec, &self.budget)?;
         let mut raw_row = vec![0u8; run.in_row_bytes];
         let mut out_row = vec![0u8; run.out_row_bytes];
-        let mut ring = vec![vec![[0.0f32; 4]; sw]; ring_len];
+        let mut src_rgba = vec![[0.0f32; 4]; sw];
+        let mut ring = vec![vec![[0.0f32; 4]; dw]; ring_len];
         let mut dst_rgba = vec![[0.0f32; 4]; dw];
         let mut loaded_up_to = 0usize;
 
-        let scale_x = (sw as f32) / (dw as f32);
-        let scale_y = (sh as f32) / (dh as f32);
-
         for dy in 0..dh {
-            let sy = ((dy as f32) + 0.5) * scale_y - 0.5;
-            let y0 = sy.floor() as isize;
-            let fy = sy - (y0 as f32);
-            let y1 = y0 + 1;
-
-            let r0 = resolve_border_coord(y0, sh, border);
-            let r1 = resolve_border_coord(y1, sh, border);
-            let needed_max = [r0, r1]
-                .into_iter()
-                .flatten()
-                .max()
-                .map_or(0, |m| m + 1)
-                .min(sh);
+            let base = dy * taps_y;
+            let mut needed_max = 0usize;
+            for t in 0..taps_y {
+                let idx = table_y.indices[base + t];
+                let w = table_y.weights[base + t];
+                if idx != u32::MAX && w != 0.0 {
+                    needed_max = needed_max.max((idx as usize) + 1);
+                }
+            }
+            needed_max = needed_max.min(sh);
+            let keep_from = needed_max.saturating_sub(ring_len);
 
             while loaded_up_to < needed_max {
                 if !decoder.read_next_row(&mut raw_row)? {
@@ -692,57 +763,44 @@ impl StreamPipeline {
                         loaded_up_to as u64,
                     ));
                 }
-                let slot = &mut ring[loaded_up_to % ring_len];
-                decode_stream_row(&self.backend, run.input_spec, &raw_row, slot)?;
-                self.backend
-                    .eval_opchain_span_inplace(&pre, loaded_up_to as u32, 0, slot);
+                if loaded_up_to >= keep_from {
+                    decode_stream_row(&self.backend, run.input_spec, &raw_row, &mut src_rgba)?;
+                    self.backend.eval_opchain_span_inplace(
+                        &pre,
+                        loaded_up_to as u32,
+                        0,
+                        &mut src_rgba,
+                    );
+                    let slot = &mut ring[loaded_up_to % ring_len];
+                    self.backend.resample_h_rgba_f32(&src_rgba, slot, &table_x);
+                }
                 loaded_up_to += 1;
                 if loaded_up_to & 63 == 0 {
                     self.check_wall_budget(run.start)?;
                 }
             }
 
-            let row0 = r0.map(|ry| &ring[ry % ring_len]);
-            let row1 = r1.map(|ry| &ring[ry % ring_len]);
-
-            for (dx, out_px) in dst_rgba.iter_mut().enumerate() {
-                let sx = ((dx as f32) + 0.5) * scale_x - 0.5;
-                let x0 = sx.floor() as isize;
-                let fx = sx - (x0 as f32);
-                let x1 = x0 + 1;
-                let c0 = resolve_border_coord(x0, sw, border);
-                let c1 = resolve_border_coord(x1, sw, border);
-                let p00 = match (row0, c0) {
-                    (Some(r), Some(cx)) => r[cx],
-                    _ => [0.0; 4],
-                };
-                let p10 = match (row0, c1) {
-                    (Some(r), Some(cx)) => r[cx],
-                    _ => [0.0; 4],
-                };
-                let p01 = match (row1, c0) {
-                    (Some(r), Some(cx)) => r[cx],
-                    _ => [0.0; 4],
-                };
-                let p11 = match (row1, c1) {
-                    (Some(r), Some(cx)) => r[cx],
-                    _ => [0.0; 4],
-                };
-                let mut out = [0.0f32; 4];
-                let lerp = |a: f32, b: f32, t: f32| {
-                    let diff = b - a;
-                    if diff.is_finite() {
-                        t.mul_add(diff, a)
-                    } else {
-                        (1.0 - t).mul_add(a, t * b)
-                    }
-                };
-                for c in 0..4 {
-                    let top = lerp(p00[c], p10[c], fx);
-                    let bot = lerp(p01[c], p11[c], fx);
-                    out[c] = lerp(top, bot, fy);
+            let empty: &[[f32; 4]] = &[];
+            let mut row_refs = [empty; MAX_STACK_TAPS];
+            let mut row_weights = [0.0f32; MAX_STACK_TAPS];
+            let mut active = 0usize;
+            for t in 0..taps_y {
+                let idx = table_y.indices[base + t];
+                let w = table_y.weights[base + t];
+                if idx != u32::MAX && w != 0.0 {
+                    row_refs[active] = &ring[(idx as usize) % ring_len];
+                    row_weights[active] = w;
+                    active += 1;
                 }
-                *out_px = out;
+            }
+            if active == 0 {
+                dst_rgba.fill([0.0; 4]);
+            } else {
+                self.backend.resample_v_row_rgba_f32(
+                    &row_refs[..active],
+                    &mut dst_rgba,
+                    &row_weights[..active],
+                );
             }
             self.backend
                 .eval_opchain_span_inplace(&post, dy as u32, 0, &mut dst_rgba);
@@ -859,39 +917,23 @@ impl StreamPipeline {
                     }
                     StreamSpatial::Op(SpatialOp::SeparableGaussian { border, .. }) => {
                         if let Some(ref k) = kernel_opt {
-                            if self.backend.simd_enabled() && *border == BorderMode::Clamp {
-                                self.backend.convolve_h_rgba_f32(
-                                    &src_rgba,
-                                    &mut ring_primary[slot_idx],
-                                    k,
-                                );
-                            } else {
-                                horiz_convolve_1d(
-                                    &src_rgba,
-                                    &mut ring_primary[slot_idx],
-                                    k,
-                                    *border,
-                                );
-                            }
+                            self.backend.convolve_h_border_rgba_f32(
+                                &src_rgba,
+                                &mut ring_primary[slot_idx],
+                                k,
+                                *border,
+                            );
                         }
                     }
                     StreamSpatial::Unsharp { border, .. } => {
                         ring_orig[slot_idx].copy_from_slice(&src_rgba);
                         if let Some(ref k) = kernel_opt {
-                            if self.backend.simd_enabled() && *border == BorderMode::Clamp {
-                                self.backend.convolve_h_rgba_f32(
-                                    &src_rgba,
-                                    &mut ring_primary[slot_idx],
-                                    k,
-                                );
-                            } else {
-                                horiz_convolve_1d(
-                                    &src_rgba,
-                                    &mut ring_primary[slot_idx],
-                                    k,
-                                    *border,
-                                );
-                            }
+                            self.backend.convolve_h_border_rgba_f32(
+                                &src_rgba,
+                                &mut ring_primary[slot_idx],
+                                k,
+                                *border,
+                            );
                         }
                     }
                     StreamSpatial::Op(SpatialOp::Sobel { .. } | SpatialOp::Convolve3x3 { .. }) => {
@@ -914,7 +956,7 @@ impl StreamPipeline {
                 }
                 StreamSpatial::Op(SpatialOp::SeparableGaussian { border, .. }) => {
                     if let Some(ref k) = kernel_opt {
-                        vert_convolve_1d(&view, k, *border, &mut dst_rgba);
+                        vert_convolve_1d(&self.backend, &view, k, *border, &mut dst_rgba);
                     }
                 }
                 StreamSpatial::Unsharp {
@@ -924,7 +966,7 @@ impl StreamPipeline {
                     ..
                 } => {
                     if let Some(ref k) = kernel_opt {
-                        vert_convolve_1d(&view, k, *border, &mut dst_rgba);
+                        vert_convolve_1d(&self.backend, &view, k, *border, &mut dst_rgba);
                         let orig_row = &ring_orig[y_out % ring_len];
                         for (dst_px, &orig) in dst_rgba.iter_mut().zip(orig_row.iter()) {
                             let raw_blur = *dst_px;
@@ -980,7 +1022,7 @@ fn decode_stream_row(
     row: &[u8],
     out: &mut [[f32; 4]],
 ) -> ImgResult<()> {
-    if backend.simd_enabled() && !spec.format.is_planar && out.len() == spec.width as usize {
+    if !spec.format.is_planar && out.len() == spec.width as usize {
         match (spec.format.sample_type, spec.format.layout) {
             (SampleType::U8, ChannelLayout::Rgba) if row.len() == out.len() * 4 => {
                 backend.rgba_u8_to_f32(row, out);
@@ -1003,7 +1045,7 @@ fn encode_stream_row(
     row: &[[f32; 4]],
     out: &mut [u8],
 ) -> ImgResult<()> {
-    if backend.simd_enabled() && !spec.format.is_planar && row.len() == spec.width as usize {
+    if !spec.format.is_planar && row.len() == spec.width as usize {
         match (spec.format.sample_type, spec.format.layout) {
             (SampleType::U8, ChannelLayout::Rgba) if out.len() == row.len() * 4 => {
                 backend.rgba_f32_to_u8(row, out);
@@ -1092,38 +1134,42 @@ fn vert_box_blur(view: &RingView<'_>, radius: u32, border: BorderMode, dst: &mut
     }
 }
 
-fn horiz_convolve_1d(src: &[[f32; 4]], dst: &mut [[f32; 4]], kernel: &[f32], border: BorderMode) {
-    let r = ((kernel.len() - 1) / 2) as isize;
-    for (x, out) in dst.iter_mut().enumerate() {
-        let mut acc = [0.0f32; 4];
-        for (ki, &w) in kernel.iter().enumerate() {
-            let dx = (ki as isize) - r;
-            let px = sample_row_px(src, (x as isize) + dx, border);
-            for c in 0..4 {
-                acc[c] += w * px[c];
-            }
-        }
-        *out = acc;
-    }
-}
-
-fn vert_convolve_1d(view: &RingView<'_>, kernel: &[f32], border: BorderMode, dst: &mut [[f32; 4]]) {
+fn vert_convolve_1d(
+    backend: &CpuBackend,
+    view: &RingView<'_>,
+    kernel: &[f32],
+    border: BorderMode,
+    dst: &mut [[f32; 4]],
+) {
+    const MAX_STACK_TAPS: usize = 129;
     let ring_len = view.ring.len();
     let r = ((kernel.len() - 1) / 2) as isize;
-    for px in dst.iter_mut() {
-        *px = [0.0; 4];
+    if kernel.len() <= MAX_STACK_TAPS {
+        let empty: &[[f32; 4]] = &[];
+        let mut row_refs = [empty; MAX_STACK_TAPS];
+        let mut row_weights = [0.0f32; MAX_STACK_TAPS];
+        let mut active = 0usize;
+        for (ki, &w) in kernel.iter().enumerate() {
+            let dy = (ki as isize) - r;
+            if let Some(sy) = resolve_border_coord((view.y_out as isize) + dy, view.sh, border) {
+                row_refs[active] = &view.ring[sy % ring_len];
+                row_weights[active] = w;
+                active += 1;
+            }
+        }
+        backend.convolve_v_row_rgba_f32(&row_refs[..active], dst, &row_weights[..active]);
+        return;
     }
+    let mut row_refs = Vec::with_capacity(kernel.len());
+    let mut row_weights = Vec::with_capacity(kernel.len());
     for (ki, &w) in kernel.iter().enumerate() {
         let dy = (ki as isize) - r;
         if let Some(sy) = resolve_border_coord((view.y_out as isize) + dy, view.sh, border) {
-            let row = &view.ring[sy % ring_len];
-            for x in 0..view.sw {
-                for c in 0..4 {
-                    dst[x][c] += w * row[x][c];
-                }
-            }
+            row_refs.push(view.ring[sy % ring_len].as_slice());
+            row_weights.push(w);
         }
     }
+    backend.convolve_v_row_rgba_f32(&row_refs, dst, &row_weights);
 }
 
 fn eval_sobel_row(view: &RingView<'_>, border: BorderMode, dst: &mut [[f32; 4]]) {

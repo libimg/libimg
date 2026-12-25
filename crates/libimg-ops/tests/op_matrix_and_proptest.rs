@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Exhaustive 30-op (`22 Op` + `8 SpatialOp`) × 4 `SampleType` × 11 `ChannelLayout`
+//! Exhaustive 32-op (`22 Op` + `10 SpatialOp`) × 4 `SampleType` × 11 `ChannelLayout`
 //! × 6 odd/prime/strip dimension × 3 `BorderMode` Cartesian matrix and `proptest!`
 //! algebraic invariants for `libimg-ops`.
 //!
@@ -91,7 +91,7 @@ fn op_variant_index(op: &Op) -> usize {
     }
 }
 
-/// Exhaustive compile-time tag for all 8 `SpatialOp` variants (no wildcard arm).
+/// Exhaustive compile-time tag for all 10 `SpatialOp` variants (no wildcard arm).
 fn spatial_variant_index(op: &SpatialOp) -> usize {
     match op {
         SpatialOp::BoxBlur { .. } => 0,
@@ -102,6 +102,8 @@ fn spatial_variant_index(op: &SpatialOp) -> usize {
         SpatialOp::Rotate90 { .. } => 5,
         SpatialOp::Crop { .. } => 6,
         SpatialOp::BilinearResize { .. } => 7,
+        SpatialOp::BicubicResize { .. } => 8,
+        SpatialOp::Lanczos3Resize { .. } => 9,
     }
 }
 
@@ -268,6 +270,16 @@ fn spatial_ops_for_border(w: u32, h: u32, border: BorderMode) -> Vec<SpatialOp> 
             height: ch,
         },
         SpatialOp::BilinearResize {
+            dst_width: rw,
+            dst_height: rh,
+            border,
+        },
+        SpatialOp::BicubicResize {
+            dst_width: rw,
+            dst_height: rh,
+            border,
+        },
+        SpatialOp::Lanczos3Resize {
             dst_width: rw,
             dst_height: rh,
             border,
@@ -507,7 +519,7 @@ fn registry_covers_all_30_ops_and_5_porter_duff_modes() {
         "missing Op variant in matrix"
     );
 
-    let mut seen_spatial = [false; 8];
+    let mut seen_spatial = [false; 10];
     for op in spatial_ops_for_border(13, 19, BorderMode::Clamp) {
         seen_spatial[spatial_variant_index(&op)] = true;
         assert_eq!(op.kind(), OpKind::Spatial);
@@ -533,7 +545,7 @@ fn registry_covers_all_30_ops_and_5_porter_duff_modes() {
         assert_eq!(pd.halo_radius(), (0, 0));
         assert!(reg.get(pd.id()).is_some(), "missing `{}`", pd.id());
     }
-    assert_eq!(reg.list().len(), 35);
+    assert_eq!(reg.list().len(), 37);
 }
 
 #[test]
@@ -776,6 +788,35 @@ fn matrix_all_8_spatial_ops_x_dtypes_x_layouts_x_odd_dims_x_borders() {
                                     }
                                 }
                             }
+                            SpatialOp::BicubicResize { border: b, .. }
+                            | SpatialOp::Lanczos3Resize { border: b, .. } => {
+                                // Negative-lobe kernels may overshoot the convex hull, so verify
+                                // partition-of-unity (opaque alpha and constant 1x1 preservation)
+                                // and bounded overshoot (<= 0.5 * span per 2D pass).
+                                if matches!(b, BorderMode::Clamp | BorderMode::Reflect) {
+                                    for (i, o) in out.iter().enumerate() {
+                                        for c in 0..4 {
+                                            let span = src_max[c] - src_min[c];
+                                            let margin = 0.5 * span + 1e-5 * span.max(1.0);
+                                            assert!(
+                                                o[c] >= src_min[c] - margin
+                                                    && o[c] <= src_max[c] + margin,
+                                                "{ctx}: overshoot bound violated at {i}[{c}]: {} not in [{}, {}]",
+                                                o[c],
+                                                src_min[c] - margin,
+                                                src_max[c] + margin
+                                            );
+                                        }
+                                        if opaque_alpha {
+                                            assert!(
+                                                (o[3] - 1.0).abs() <= 1e-5,
+                                                "{ctx}: opaque alpha drifted at {i}: {}",
+                                                o[3]
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             SpatialOp::Crop { x, y, .. } => {
                                 for ry in 0..dh as usize {
                                     for rx in 0..dw as usize {
@@ -804,7 +845,7 @@ fn matrix_all_8_spatial_ops_x_dtypes_x_layouts_x_odd_dims_x_borders() {
         }
     }
 
-    assert_eq!(executed, 4 * 11 * 6 * 3 * 8);
+    assert_eq!(executed, 4 * 11 * 6 * 3 * 10);
 }
 
 #[test]

@@ -1,7 +1,9 @@
 use crate::{
-    SimdIsa, active_isa, affine_4x4_rgba_f32, alpha_u8_to_f32_scan, color_matrix_3x3_rgba_f32,
-    convolve_h_rgba_f32, convolve_v_row_rgba_f32, gain_bias_rgba_f32, masked_lerp_rgba_f32,
-    rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8, rgba_f32_to_u8, rgba_u8_to_f32, scalar,
+    SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, affine_4x4_rgba_f32, alpha_u8_to_f32_scan,
+    color_matrix_3x3_rgba_f32, convolve_h_border_rgba_f32, convolve_h_rgba_f32,
+    convolve_v_row_rgba_f32, gain_bias_rgba_f32, linear_to_srgb_rgba_f32, masked_lerp_rgba_f32,
+    resample_h_rgba_f32, resample_v_row_rgba_f32, rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8,
+    rgba_f32_to_u8, rgba_u8_to_f32, scalar, srgb_to_linear_rgba_f32,
 };
 
 /// Deterministic SplitMix64 PRNG for reproducible fuzz-style differential tests without external deps.
@@ -842,5 +844,308 @@ fn separable_2d_blur_preserves_constant_image_and_within_1lsb_of_scalar() {
             .max()
             .unwrap_or(0);
         assert!(max_diff <= 1, "{}: max_diff={max_diff}", b.name);
+    }
+}
+
+fn assert_srgb_close(got: &[[f32; 4]], exp: &[[f32; 4]], tol: f32, ctx: &str) {
+    assert_eq!(got.len(), exp.len(), "{ctx}: len mismatch");
+    for (i, (g, e)) in got.iter().zip(exp.iter()).enumerate() {
+        for c in 0..3 {
+            if e[c].is_infinite() || e[c].is_nan() {
+                assert_eq!(
+                    g[c].to_bits(),
+                    e[c].to_bits(),
+                    "{ctx}: [{i}][{c}] got={:?} exp={:?}",
+                    g[c],
+                    e[c]
+                );
+            } else {
+                let diff = (g[c] - e[c]).abs();
+                assert!(
+                    diff <= tol,
+                    "{ctx}: [{i}][{c}] got={} exp={} diff={diff} > tol={tol}",
+                    g[c],
+                    e[c]
+                );
+            }
+        }
+        assert_eq!(
+            g[3].to_bits(),
+            e[3].to_bits(),
+            "{ctx}: [{i}] alpha bits modified: got={:#x} exp={:#x}",
+            g[3].to_bits(),
+            e[3].to_bits()
+        );
+    }
+}
+
+#[test]
+fn srgb_transfer_matches_scalar_dense_hdr_and_specials() {
+    let mut rng = Rng::new(0x512b_2026);
+    for len in test_lengths() {
+        let mut backing = vec![[0.0f32; 4]; len + 1];
+        for px in &mut backing {
+            *px = [
+                rng.next_f32(-0.5, 1.5),
+                rng.next_f32(0.0, 1.0),
+                rng.next_f32(0.0, 0.06),
+                rng.next_f32(-10.0, 10.0),
+            ];
+        }
+        let src = &backing[1..];
+        let mut exp_l = src.to_vec();
+        let mut exp_s = src.to_vec();
+        scalar::srgb_to_linear_rgba_f32(&mut exp_l);
+        scalar::linear_to_srgb_rgba_f32(&mut exp_s);
+
+        let mut got_l = src.to_vec();
+        let mut got_s = src.to_vec();
+        srgb_to_linear_rgba_f32(&mut got_l);
+        linear_to_srgb_rgba_f32(&mut got_s);
+        assert_srgb_close(&got_l, &exp_l, 1e-6, &format!("dispatch s2l len={len}"));
+        assert_srgb_close(&got_s, &exp_s, 1e-6, &format!("dispatch l2s len={len}"));
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                let mut sse_l = src.to_vec();
+                let mut sse_s = src.to_vec();
+                // SAFETY: SSE4.2 runtime availability checked immediately above.
+                unsafe {
+                    crate::x86_64::sse42::srgb_to_linear_rgba_f32(&mut sse_l);
+                    crate::x86_64::sse42::linear_to_srgb_rgba_f32(&mut sse_s);
+                }
+                assert_srgb_close(&sse_l, &exp_l, 1e-6, &format!("sse42 s2l len={len}"));
+                assert_srgb_close(&sse_s, &exp_s, 1e-6, &format!("sse42 l2s len={len}"));
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let mut avx_l = src.to_vec();
+                let mut avx_s = src.to_vec();
+                // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+                unsafe {
+                    crate::x86_64::avx2::srgb_to_linear_rgba_f32(&mut avx_l);
+                    crate::x86_64::avx2::linear_to_srgb_rgba_f32(&mut avx_s);
+                }
+                assert_srgb_close(&avx_l, &exp_l, 1e-6, &format!("avx2 s2l len={len}"));
+                assert_srgb_close(&avx_s, &exp_s, 1e-6, &format!("avx2 l2s len={len}"));
+            }
+        }
+    }
+
+    // Dense 65,537-point sweep over [0, 1] + all 256 u8 levels + knees + HDR + NaN/Inf/-0.0.
+    let mut sweep = Vec::with_capacity(65_537 + 256 + 16);
+    for i in 0..=65_536 {
+        let x = i as f32 / 65_536.0;
+        sweep.push([x, x * 0.01, 1.0 - x, -0.0]);
+    }
+    for v in 0..=255u8 {
+        let x = v as f32 / 255.0;
+        sweep.push([x, x, x, f32::from_bits(0x7fc0_1234)]);
+    }
+    sweep.extend_from_slice(&[
+        [0.0, -0.0, 1.0, f32::NAN],
+        [
+            0.04045,
+            0.04045 - f32::EPSILON,
+            0.04045 + f32::EPSILON,
+            f32::INFINITY,
+        ],
+        [
+            0.003_130_8,
+            0.003_130_8 - 1e-7,
+            0.003_130_8 + 1e-7,
+            f32::NEG_INFINITY,
+        ],
+        [-1.0, -1e30, 0.25, 2.5], // alpha > 1.0 must stay on fast path and remain untouched
+        [1.000_1, 2.5, 16.0, 0.375],
+        [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -42.0],
+        [f32::NAN, 0.5, f32::from_bits(0x7fc0_abcd), 0.75],
+        [1e-40, f32::MIN_POSITIVE, f32::MAX, -0.0],
+    ]);
+
+    let mut exp_l = sweep.clone();
+    let mut exp_s = sweep.clone();
+    scalar::srgb_to_linear_rgba_f32(&mut exp_l);
+    scalar::linear_to_srgb_rgba_f32(&mut exp_s);
+
+    let mut got_l = sweep.clone();
+    let mut got_s = sweep.clone();
+    srgb_to_linear_rgba_f32(&mut got_l);
+    linear_to_srgb_rgba_f32(&mut got_s);
+    assert_srgb_close(&got_l, &exp_l, 1e-6, "dispatch s2l dense+edges");
+    assert_srgb_close(&got_s, &exp_s, 1e-6, "dispatch l2s dense+edges");
+
+    // Non-finite and -0.0 RGB lanes must produce exact +0.0 (not -0.0).
+    let mut zeros = [
+        [f32::NAN, -0.0, f32::NEG_INFINITY, -0.0],
+        [f32::INFINITY, -5.0, 0.0, 3.0],
+    ];
+    srgb_to_linear_rgba_f32(&mut zeros);
+    for px in zeros {
+        for ch in &px[..3] {
+            assert_eq!(ch.to_bits(), 0.0f32.to_bits());
+        }
+    }
+    assert_eq!(zeros[0][3].to_bits(), (-0.0f32).to_bits());
+    assert_eq!(zeros[1][3], 3.0);
+
+    // Exact round-trip on all 256 u8 sRGB values.
+    let mut rt: Vec<[f32; 4]> = (0..=255u8)
+        .map(|v| [v as f32 / 255.0, v as f32 / 255.0, v as f32 / 255.0, 1.0])
+        .collect();
+    srgb_to_linear_rgba_f32(&mut rt);
+    linear_to_srgb_rgba_f32(&mut rt);
+    for (v, px) in rt.iter().enumerate() {
+        assert_eq!((px[0].clamp(0.0, 1.0) * 255.0).round() as u8, v as u8);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        let mut sse_l = sweep.clone();
+        let mut sse_s = sweep;
+        // SAFETY: SSE4.2 runtime availability checked immediately above.
+        unsafe {
+            crate::x86_64::sse42::srgb_to_linear_rgba_f32(&mut sse_l);
+            crate::x86_64::sse42::linear_to_srgb_rgba_f32(&mut sse_s);
+        }
+        assert_srgb_close(&sse_l, &exp_l, 1e-6, "sse42 s2l dense+edges");
+        assert_srgb_close(&sse_s, &exp_s, 1e-6, "sse42 l2s dense+edges");
+    }
+}
+
+#[test]
+fn convolve_h_border_matches_scalar_all_modes() {
+    let mut rng = Rng::new(0xb04d_e401);
+    let kernels: [&[f32]; 7] = [
+        &[],
+        &[1.0],
+        &[0.25, 0.5, 0.25],
+        &[-0.2, 0.7, 0.4, 0.1],
+        &[0.06, 0.24, 0.4, 0.24, 0.06],
+        &[-0.1, 0.05, 0.2, 0.5, 0.25, 0.15, -0.05],
+        &[
+            0.01, 0.02, 0.04, 0.08, 0.12, 0.15, 0.16, 0.15, 0.12, 0.08, 0.04, 0.02, 0.01,
+        ],
+    ];
+    for border in [SimdBorder::Clamp, SimdBorder::Reflect, SimdBorder::Zero] {
+        for &len in &[0, 1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 31, 64, 129] {
+            let src: Vec<[f32; 4]> = (0..len).map(|_| rng.next_rgba(-2.0, 2.0)).collect();
+            for kernel in kernels {
+                let mut exp = vec![[99.0; 4]; len + 2];
+                let mut got = vec![[99.0; 4]; len + 2];
+                scalar::convolve_h_border_rgba_f32(&src, &mut exp, kernel, border);
+                convolve_h_border_rgba_f32(&src, &mut got, kernel, border);
+                assert_rgba_close(
+                    &got,
+                    &exp,
+                    1e-5,
+                    &format!("conv_h_border {border:?} len={len} k={}", kernel.len()),
+                );
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("sse4.2") {
+                    let mut sse = vec![[99.0; 4]; len + 2];
+                    // SAFETY: SSE4.2 runtime availability checked immediately above.
+                    unsafe {
+                        crate::x86_64::sse42::convolve_h_border_rgba_f32(
+                            &src, &mut sse, kernel, border,
+                        );
+                    }
+                    assert_rgba_close(
+                        &sse,
+                        &exp,
+                        1e-5,
+                        &format!(
+                            "sse42 conv_h_border {border:?} len={len} k={}",
+                            kernel.len()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn resample_h_and_v_match_scalar_and_oob_taps() {
+    let mut rng = Rng::new(0x4e5a_0001);
+    for &src_len in &[0, 1, 2, 3, 7, 17, 64] {
+        let src: Vec<[f32; 4]> = (0..src_len).map(|_| rng.next_rgba(-2.0, 2.0)).collect();
+        for &dst_len in &[0, 1, 2, 3, 5, 8, 9, 17, 33] {
+            for &taps in &[0, 1, 2, 3, 4, 6, 9, 15] {
+                let mut idxs = Vec::with_capacity(dst_len * taps);
+                let mut ws = Vec::with_capacity(dst_len * taps);
+                for j in 0..(dst_len * taps) {
+                    if src_len == 0 || j % 7 == 0 {
+                        idxs.push(ZERO_TAP_INDEX);
+                        ws.push(if j % 14 == 0 { f32::NAN } else { 0.25 });
+                    } else if j % 11 == 0 {
+                        idxs.push(src_len as u32);
+                        ws.push(f32::INFINITY);
+                    } else {
+                        idxs.push((rng.next_u64() as usize % src_len) as u32);
+                        ws.push(rng.next_f32(-0.5, 1.2));
+                    }
+                }
+                let mut exp = vec![[77.0; 4]; dst_len + 1];
+                let mut got = vec![[77.0; 4]; dst_len + 1];
+                scalar::resample_h_rgba_f32(&src, &mut exp, &idxs, &ws, taps);
+                resample_h_rgba_f32(&src, &mut got, &idxs, &ws, taps);
+                assert_rgba_close(
+                    &got,
+                    &exp,
+                    1e-5,
+                    &format!("resample_h s={src_len} d={dst_len} t={taps}"),
+                );
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("sse4.2") {
+                    let mut sse = vec![[77.0; 4]; dst_len + 1];
+                    // SAFETY: SSE4.2 runtime availability checked immediately above.
+                    unsafe {
+                        crate::x86_64::sse42::resample_h_rgba_f32(&src, &mut sse, &idxs, &ws, taps);
+                    }
+                    assert_rgba_close(
+                        &sse,
+                        &exp,
+                        1e-5,
+                        &format!("sse42 resample_h s={src_len} d={dst_len} t={taps}"),
+                    );
+                }
+            }
+        }
+    }
+
+    for &width in &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 129] {
+        for &taps in &[0, 1, 2, 3, 4, 6, 9, 15] {
+            let rows_owned: Vec<Vec<[f32; 4]>> = (0..taps)
+                .map(|r| {
+                    (0..(width + (r % 2)))
+                        .map(|_| rng.next_rgba(-2.0, 2.0))
+                        .collect()
+                })
+                .collect();
+            let rows: Vec<&[[f32; 4]]> = rows_owned.iter().map(Vec::as_slice).collect();
+            let ws: Vec<f32> = (0..taps).map(|_| rng.next_f32(-0.5, 1.2)).collect();
+            let mut exp = vec![[55.0; 4]; width + 2];
+            let mut got = vec![[55.0; 4]; width + 2];
+            scalar::resample_v_row_rgba_f32(&rows, &mut exp, &ws);
+            resample_v_row_rgba_f32(&rows, &mut got, &ws);
+            assert_rgba_close(&got, &exp, 1e-5, &format!("resample_v w={width} t={taps}"));
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                let mut sse = vec![[55.0; 4]; width + 2];
+                // SAFETY: SSE4.2 runtime availability checked immediately above.
+                unsafe {
+                    crate::x86_64::sse42::resample_v_row_rgba_f32(&rows, &mut sse, &ws);
+                }
+                assert_rgba_close(
+                    &sse,
+                    &exp,
+                    1e-5,
+                    &format!("sse42 resample_v w={width} t={taps}"),
+                );
+            }
+        }
     }
 }

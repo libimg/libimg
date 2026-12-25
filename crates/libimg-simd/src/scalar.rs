@@ -4,8 +4,80 @@
 
 #![forbid(unsafe_code)]
 
+use crate::SimdBorder;
+
 /// Reciprocal `1.0 / 255.0` in IEEE-754 `f32` (`0.0 * INV_255 == 0.0`, `255.0 * INV_255 == 1.0`).
 pub(crate) const INV_255: f32 = 1.0 / 255.0;
+
+/// IEC 61966-2-1 sRGB EOTF linear-segment knee and reciprocal slope.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const SRGB_TO_LINEAR_KNEE: f32 = 0.04045;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const LINEAR_TO_SRGB_KNEE: f32 = 0.003_130_8;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const SRGB_SLOPE: f32 = 12.92;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const INV_SRGB_SLOPE: f32 = 1.0 / 12.92;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const SRGB_OFFSET: f32 = 0.055;
+
+/// Clean-room degree-7 Remez minimax polynomial coefficients (ascending powers of `t`) for
+/// `t^0.8 / 1.055^2.4` on `t = sqrt(x + 0.055)`, `x in [0.04045, 1.0]`, so
+/// `((x + 0.055) / 1.055)^2.4 ≈ u * u * P(sqrt(u))` with max abs error `< 6e-7` in `f32`.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const S2L_POLY: [f32; 8] = [
+    2.522_545_3e-2,
+    1.250_356_8,
+    -1.077_798_2,
+    1.645_711_1,
+    -1.852_807_3,
+    1.353_664_5,
+    -5.691_079e-1,
+    1.041_707_7e-1,
+];
+
+/// Clean-room degree-7 Remez minimax polynomial coefficients (ascending powers of `t`) for
+/// `1.055 * t^(5/3) - 0.055` on `t = sqrt(sqrt(x))`, `x in [0.0031308, 1.0]`, with max abs
+/// error `< 6e-7` in `f32`.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const L2S_POLY: [f32; 8] = [
+    -5.844_659e-2,
+    1.235_758_7e-1,
+    1.461_525_9,
+    -1.155_896_4,
+    1.209_151_7,
+    -8.984_146e-1,
+    3.947_142_4e-1,
+    -7.621_052e-2,
+];
 
 /// Quantize a single normalized `f32` sample to `u8` with `[0.0, 1.0]` clamping,
 /// `NaN -> 0`, and ties-away-from-zero rounding (`f32::round`).
@@ -251,4 +323,234 @@ pub(crate) fn is_symmetric_odd(kernel: &[f32]) -> bool {
         i += 1;
     }
     true
+}
+
+/// Map signed coordinate `i` into `0..len` according to [`SimdBorder`].
+#[inline]
+pub(crate) fn resolve_border_coord(i: isize, len: usize, border: SimdBorder) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if i >= 0 && (i as usize) < len {
+        return Some(i as usize);
+    }
+    match border {
+        SimdBorder::Zero => None,
+        SimdBorder::Clamp => Some(if i < 0 { 0 } else { len - 1 }),
+        SimdBorder::Reflect => {
+            if len == 1 {
+                return Some(0);
+            }
+            let p = (len - 1) as i128;
+            let two_p = 2 * p;
+            let mut idx = (i as i128).rem_euclid(two_p);
+            if idx >= len as i128 {
+                idx = two_p - idx;
+            }
+            Some(idx as usize)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn convolve_h_border_range(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &[f32],
+    border: SimdBorder,
+    start: usize,
+    end: usize,
+) {
+    let src_len = src_row.len();
+    let radius = (kernel.len() / 2) as isize;
+    for (off, out) in dst_row[start..end].iter_mut().enumerate() {
+        let xi = (start + off) as isize;
+        let mut acc = [0.0f32; 4];
+        for (ki, &w) in kernel.iter().enumerate() {
+            if let Some(sx) = resolve_border_coord(xi + (ki as isize) - radius, src_len, border) {
+                let px = src_row[sx];
+                acc[0] += px[0] * w;
+                acc[1] += px[1] * w;
+                acc[2] += px[2] * w;
+                acc[3] += px[3] * w;
+            }
+        }
+        *out = acc;
+    }
+}
+
+/// Shared helper executing a SIMD clamped-border horizontal pass for the interior and fixing only
+/// the `0..left` and `interior_end..n` edge pixels for non-clamped [`SimdBorder`] modes.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[inline]
+pub(crate) fn convolve_h_border_with_clamped<F>(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &[f32],
+    border: SimdBorder,
+    clamped_fn: F,
+) where
+    F: FnOnce(&[[f32; 4]], &mut [[f32; 4]], &[f32]),
+{
+    if border == SimdBorder::Clamp {
+        clamped_fn(src_row, dst_row, kernel);
+        return;
+    }
+    let src_len = src_row.len();
+    let n = src_len.min(dst_row.len());
+    if n == 0 {
+        return;
+    }
+    let klen = kernel.len();
+    if klen == 0 {
+        dst_row[..n].fill([0.0; 4]);
+        return;
+    }
+    let left = klen / 2;
+    let right = klen - 1 - left;
+    if src_len < klen || n <= left {
+        convolve_h_border_range(src_row, dst_row, kernel, border, 0, n);
+        return;
+    }
+    let interior_end = n.min(src_len - right);
+    clamped_fn(src_row, dst_row, kernel);
+    convolve_h_border_range(src_row, dst_row, kernel, border, 0, left);
+    convolve_h_border_range(src_row, dst_row, kernel, border, interior_end, n);
+}
+
+/// Apply border-aware 1D horizontal convolution with `kernel` (centered at `kernel.len() / 2`)
+/// across `n = src_row.len().min(dst_row.len())` RGBA `f32` pixels.
+///
+/// An empty `kernel` writes zeros to `dst_row[..n]`.
+#[inline]
+pub fn convolve_h_border_rgba_f32(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &[f32],
+    border: SimdBorder,
+) {
+    if border == SimdBorder::Clamp {
+        convolve_h_rgba_f32(src_row, dst_row, kernel);
+        return;
+    }
+    let n = src_row.len().min(dst_row.len());
+    if n == 0 {
+        return;
+    }
+    if kernel.is_empty() {
+        dst_row[..n].fill([0.0; 4]);
+        return;
+    }
+    convolve_h_border_range(src_row, dst_row, kernel, border, 0, n);
+}
+
+/// Horizontally resample an RGBA `f32` row using a precomputed fixed-stride tap table.
+///
+/// Any tap index `>= src_row.len()` (such as [`crate::ZERO_TAP_INDEX`]) contributes `[0.0; 4]`
+/// without reading `src_row`. If `taps_per_pixel == 0`, fills `dst_row` with zeros.
+#[inline]
+pub fn resample_h_rgba_f32(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    tap_indices: &[u32],
+    tap_weights: &[f32],
+    taps_per_pixel: usize,
+) {
+    if dst_row.is_empty() {
+        return;
+    }
+    if taps_per_pixel == 0 {
+        dst_row.fill([0.0; 4]);
+        return;
+    }
+    let n = dst_row
+        .len()
+        .min(tap_indices.len() / taps_per_pixel)
+        .min(tap_weights.len() / taps_per_pixel);
+    if n == 0 {
+        return;
+    }
+    let src_len = src_row.len();
+    if src_len == 0 {
+        dst_row[..n].fill([0.0; 4]);
+        return;
+    }
+    for (x, out) in dst_row[..n].iter_mut().enumerate() {
+        let base = x * taps_per_pixel;
+        let mut acc = [0.0f32; 4];
+        for k in 0..taps_per_pixel {
+            let idx = tap_indices[base + k] as usize;
+            if idx < src_len {
+                let w = tap_weights[base + k];
+                let px = src_row[idx];
+                acc[0] += px[0] * w;
+                acc[1] += px[1] * w;
+                acc[2] += px[2] * w;
+                acc[3] += px[3] * w;
+            }
+        }
+        *out = acc;
+    }
+}
+
+/// Vertically combine `taps = src_rows.len().min(weights.len())` RGBA `f32` rows weighted by
+/// `weights[..taps]` into `dst_row[..n]`, where `n` is the minimum of `dst_row.len()` and each
+/// participating source row's length. If `taps == 0`, fills `dst_row` with zeros.
+#[inline]
+pub fn resample_v_row_rgba_f32(
+    src_rows: &[&[[f32; 4]]],
+    dst_row: &mut [[f32; 4]],
+    weights: &[f32],
+) {
+    convolve_v_row_rgba_f32(src_rows, dst_row, weights);
+}
+
+#[inline]
+fn srgb_to_linear_channel_exact(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_channel_exact(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Exact IEC 61966-2-1 sRGB-to-linear reference conversion in place, preserving alpha (`[3]`)
+/// bit-identically and mapping non-finite or `<= 0.0` RGB lanes to `+0.0`.
+#[inline]
+pub fn srgb_to_linear_rgba_f32(pixels: &mut [[f32; 4]]) {
+    for px in pixels.iter_mut() {
+        px[0] = srgb_to_linear_channel_exact(px[0]);
+        px[1] = srgb_to_linear_channel_exact(px[1]);
+        px[2] = srgb_to_linear_channel_exact(px[2]);
+    }
+}
+
+/// Exact IEC 61966-2-1 linear-to-sRGB reference conversion in place, preserving alpha (`[3]`)
+/// bit-identically and mapping non-finite or `<= 0.0` RGB lanes to `+0.0`.
+#[inline]
+pub fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
+    for px in pixels.iter_mut() {
+        px[0] = linear_to_srgb_channel_exact(px[0]);
+        px[1] = linear_to_srgb_channel_exact(px[1]);
+        px[2] = linear_to_srgb_channel_exact(px[2]);
+    }
 }

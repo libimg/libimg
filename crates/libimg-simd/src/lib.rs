@@ -23,6 +23,23 @@ mod wasm32;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
+/// Sentinel tap index representing an out-of-bounds zero-contributing tap (`[0.0; 4]`) in
+/// [`resample_h_rgba_f32`]. Any index `>= src_row.len()` is likewise treated as `[0.0; 4]`
+/// without reading `src_row`.
+pub const ZERO_TAP_INDEX: u32 = u32::MAX;
+
+/// Boundary sampling mode for [`convolve_h_border_rgba_f32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SimdBorder {
+    /// Clamp out-of-bounds coordinates to `[0, len - 1]`.
+    #[default]
+    Clamp,
+    /// Treat out-of-bounds coordinates as `[0.0; 4]` without reading `src_row`.
+    Zero,
+    /// Mirror around border pixels (`reflect-101`), safe even when `len == 1`.
+    Reflect,
+}
+
 /// SIMD instruction-set backend selected by [`active_isa`] on the current host/target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SimdIsa {
@@ -448,4 +465,237 @@ pub fn convolve_v_row_rgba_f32(src_rows: &[&[[f32; 4]]], dst_row: &mut [[f32; 4]
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::convolve_v_row_rgba_f32(src_rows, dst_row, kernel);
+}
+
+/// Apply border-aware 1D horizontal convolution with `kernel` (centered at `kernel.len() / 2`)
+/// across `n = src_row.len().min(dst_row.len())` RGBA `f32` pixels using [`SimdBorder`].
+///
+/// The branch-free interior runs through the active SIMD [`convolve_h_rgba_f32`] path (including
+/// symmetric-odd tap folding for Gaussian/box blurs), while only out-of-bounds edge lanes apply
+/// `border`. An empty `kernel` writes zeros to `dst_row[..n]`.
+#[inline]
+pub fn convolve_h_border_rgba_f32(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &[f32],
+    border: SimdBorder,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe { x86_64::avx2::convolve_h_border_rgba_f32(src_row, dst_row, kernel, border) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 runtime availability checked immediately above.
+            unsafe { x86_64::sse42::convolve_h_border_rgba_f32(src_row, dst_row, kernel, border) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::convolve_h_border_rgba_f32(src_row, dst_row, kernel, border) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::convolve_h_border_rgba_f32(src_row, dst_row, kernel, border);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::convolve_h_border_rgba_f32(src_row, dst_row, kernel, border);
+}
+
+/// Horizontally resample an RGBA `f32` row using a precomputed fixed-stride tap table
+/// (`taps_per_pixel` entries per output pixel, supporting bilinear, bicubic, Lanczos-3, and
+/// widened anti-aliased downsampling kernels) with zero heap allocation.
+///
+/// Writes `n = dst_row.len().min(tap_indices.len() / taps_per_pixel).min(tap_weights.len() / taps_per_pixel)`
+/// pixels (leaving `dst_row[n..]` untouched). If `taps_per_pixel == 0`, fills `dst_row` with
+/// zeros; if `src_row` is empty, fills `dst_row[..n]` with zeros. Any tap index
+/// `>= src_row.len()` (such as [`ZERO_TAP_INDEX`]) contributes `[0.0; 4]` without reading
+/// `src_row`.
+#[inline]
+pub fn resample_h_rgba_f32(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    tap_indices: &[u32],
+    tap_weights: &[f32],
+    taps_per_pixel: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe {
+                x86_64::avx2::resample_h_rgba_f32(
+                    src_row,
+                    dst_row,
+                    tap_indices,
+                    tap_weights,
+                    taps_per_pixel,
+                )
+            };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::sse42::resample_h_rgba_f32(
+                    src_row,
+                    dst_row,
+                    tap_indices,
+                    tap_weights,
+                    taps_per_pixel,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::resample_h_rgba_f32(
+                    src_row,
+                    dst_row,
+                    tap_indices,
+                    tap_weights,
+                    taps_per_pixel,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::resample_h_rgba_f32(src_row, dst_row, tap_indices, tap_weights, taps_per_pixel);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::resample_h_rgba_f32(src_row, dst_row, tap_indices, tap_weights, taps_per_pixel);
+}
+
+/// Vertically combine `taps = src_rows.len().min(weights.len())` RGBA `f32` rows weighted by
+/// `weights[..taps]` into `dst_row[..n]`, where `n` is the minimum of `dst_row.len()` and each
+/// participating source row's length (zero heap allocation).
+///
+/// Specializes common separable resampling tap counts (`1`, `2` bilinear, `4` bicubic,
+/// `6` Lanczos-3) and handles arbitrary widened tap counts via [`convolve_v_row_rgba_f32`].
+/// If `taps == 0`, fills `dst_row` with zeros.
+#[inline]
+pub fn resample_v_row_rgba_f32(
+    src_rows: &[&[[f32; 4]]],
+    dst_row: &mut [[f32; 4]],
+    weights: &[f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe { x86_64::avx2::resample_v_row_rgba_f32(src_rows, dst_row, weights) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 runtime availability checked immediately above.
+            unsafe { x86_64::sse42::resample_v_row_rgba_f32(src_rows, dst_row, weights) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::resample_v_row_rgba_f32(src_rows, dst_row, weights) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::resample_v_row_rgba_f32(src_rows, dst_row, weights);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::resample_v_row_rgba_f32(src_rows, dst_row, weights);
+}
+
+/// Convert RGB channels from IEC 61966-2-1 sRGB to linear light in place, preserving alpha (`[3]`)
+/// bit-identically.
+///
+/// Non-finite and `<= 0.0` RGB lanes map to `+0.0`, `[0.0, 1.0]` lanes use a `powf`-free minimax
+/// polynomial accurate to `< 1e-6` (well within `1e-5`) against [`scalar::srgb_to_linear_rgba_f32`],
+/// and finite HDR lanes `> 1.0` fall back to exact `powf(2.4)`.
+#[inline]
+pub fn srgb_to_linear_rgba_f32(pixels: &mut [[f32; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe { x86_64::avx2::srgb_to_linear_rgba_f32(pixels) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 runtime availability checked immediately above.
+            unsafe { x86_64::sse42::srgb_to_linear_rgba_f32(pixels) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::srgb_to_linear_rgba_f32(pixels) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::srgb_to_linear_rgba_f32(pixels);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::srgb_to_linear_rgba_f32(pixels);
+}
+
+/// Convert RGB channels from linear light to IEC 61966-2-1 sRGB in place, preserving alpha (`[3]`)
+/// bit-identically.
+///
+/// Non-finite and `<= 0.0` RGB lanes map to `+0.0`, `[0.0, 1.0]` lanes use a `powf`-free minimax
+/// polynomial accurate to `< 1e-6` (well within `1e-5`) against [`scalar::linear_to_srgb_rgba_f32`],
+/// and finite HDR lanes `> 1.0` fall back to exact `powf(1.0 / 2.4)`.
+#[inline]
+pub fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe { x86_64::avx2::linear_to_srgb_rgba_f32(pixels) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 runtime availability checked immediately above.
+            unsafe { x86_64::sse42::linear_to_srgb_rgba_f32(pixels) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::linear_to_srgb_rgba_f32(pixels) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::linear_to_srgb_rgba_f32(pixels);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::linear_to_srgb_rgba_f32(pixels);
 }

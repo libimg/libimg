@@ -102,6 +102,15 @@ trait PipelineExecutor: Send + Sync {
         op: &SpatialOp,
     ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)>;
 
+    fn execute_spatial_owned(
+        &self,
+        backend: CpuBackend,
+        src_width: u32,
+        src_height: u32,
+        src: Vec<[f32; 4]>,
+        op: &SpatialOp,
+    ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)>;
+
     fn blend_masked(
         &self,
         backend: CpuBackend,
@@ -134,6 +143,17 @@ impl<E: TileExecutor> PipelineExecutor for E {
         op: &SpatialOp,
     ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
         backend.execute_spatial_op_f32_with(src, op, self)
+    }
+
+    fn execute_spatial_owned(
+        &self,
+        backend: CpuBackend,
+        src_width: u32,
+        src_height: u32,
+        src: Vec<[f32; 4]>,
+        op: &SpatialOp,
+    ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
+        backend.execute_spatial_op_f32_owned(src_width, src_height, src, op, self)
     }
 
     fn blend_masked(
@@ -179,7 +199,8 @@ enum PipelineBackend<'a> {
 ///
 /// When [`.mask(m)`](Self::mask) is supplied, `m.dims()` must match the source image dimensions,
 /// and any spatial stage that changes dimensions (`Crop` smaller than the image, odd-turn
-/// `Rotate90` when `width != height`, or `BilinearResize` to different dimensions) is rejected
+/// `Rotate90` when `width != height`, or `BilinearResize`/`BicubicResize`/`Lanczos3Resize` to
+/// different dimensions) is rejected
 /// with [`ImgError::MalformedContainer`].
 ///
 /// - **Pointwise-only pipelines** execute directly through the 4-path sparse tile kernel,
@@ -451,6 +472,30 @@ impl<'a> Pipeline<'a> {
         })
     }
 
+    /// Resize to `(width, height)` using separable bicubic (Catmull-Rom) resampling and the
+    /// pipeline's [`Self::border`] mode.
+    #[must_use]
+    pub fn resize_bicubic(self, width: u32, height: u32) -> Self {
+        let border = self.border;
+        self.push_spatial_inherited(SpatialOp::BicubicResize {
+            dst_width: width,
+            dst_height: height,
+            border,
+        })
+    }
+
+    /// Resize to `(width, height)` using separable Lanczos-3 resampling and the pipeline's
+    /// [`Self::border`] mode.
+    #[must_use]
+    pub fn resize_lanczos3(self, width: u32, height: u32) -> Self {
+        let border = self.border;
+        self.push_spatial_inherited(SpatialOp::Lanczos3Resize {
+            dst_width: width,
+            dst_height: height,
+            border,
+        })
+    }
+
     /// Flip horizontally and/or vertically.
     #[must_use]
     pub fn flip(self, horizontal: bool, vertical: bool) -> Self {
@@ -701,11 +746,40 @@ impl<'a> Pipeline<'a> {
             return Ok((out, stats));
         }
 
-        let mut cur = ctx.image_to_rgba_f32(self.image)?;
+        // Fold leading unmasked `Crop` stages so we never convert discarded pixels to `f32`
+        // (and copy raw bytes directly when the entire pipeline is crops on an identity format).
+        let mut stage_start = 0usize;
+        let mut crop_x = 0u32;
+        let mut crop_y = 0u32;
         let (mut cur_w, mut cur_h) = (src_w, src_h);
+        if partial_mask.is_none() {
+            while let Some(CompiledPipelineStage::Spatial(SpatialOp::Crop {
+                x,
+                y,
+                width,
+                height,
+            })) = plan.stages.get(stage_start)
+            {
+                crop_x += *x;
+                crop_y += *y;
+                cur_w = *width;
+                cur_h = *height;
+                stage_start += 1;
+            }
+            if stage_start == plan.stages.len()
+                && let Some(cropped) =
+                    ctx.try_crop_image_bytes(self.image, &plan.out_spec, crop_x, crop_y)?
+            {
+                stats.spatial_passes = stage_start;
+                return Ok((cropped, stats));
+            }
+        }
+        stats.spatial_passes += stage_start;
+
+        let mut cur = ctx.image_rect_to_rgba_f32(self.image, (crop_x, crop_y, cur_w, cur_h))?;
         let mut cached_full_mask: Option<Mask> = None;
 
-        for stage in &plan.stages {
+        for stage in &plan.stages[stage_start..] {
             match stage {
                 CompiledPipelineStage::Pointwise(compiled) => {
                     let needs_new = cached_full_mask
@@ -730,10 +804,8 @@ impl<'a> Pipeline<'a> {
                     if (nw, nh) != (cur_w, cur_h) {
                         cached_full_mask = None;
                     }
-                    let (out_w, out_h, next) = {
-                        let src_view = ImageViewF32::new(cur_w, cur_h, &cur)?;
-                        executor.execute_spatial(backend, &src_view, op)?
-                    };
+                    let (out_w, out_h, next) =
+                        executor.execute_spatial_owned(backend, cur_w, cur_h, cur, op)?;
                     cur = next;
                     cur_w = out_w;
                     cur_h = out_h;
@@ -907,6 +979,24 @@ fn resolve_spatial_border(op: &SpatialOp, inherit_border: bool, border: BorderMo
             dst_height,
             ..
         } => SpatialOp::BilinearResize {
+            dst_width,
+            dst_height,
+            border,
+        },
+        SpatialOp::BicubicResize {
+            dst_width,
+            dst_height,
+            ..
+        } => SpatialOp::BicubicResize {
+            dst_width,
+            dst_height,
+            border,
+        },
+        SpatialOp::Lanczos3Resize {
+            dst_width,
+            dst_height,
+            ..
+        } => SpatialOp::Lanczos3Resize {
             dst_width,
             dst_height,
             border,

@@ -2,7 +2,7 @@
 
 //! Boundary, schema, cost-accuracy, and parity tests for `libimg-agent` MCP `tools/call`
 //! and the `libimg` CLI (`libimg plan --dry-run`, `env!("CARGO_BIN_EXE_libimg")`):
-//! - every MCP tool (7/7) and every registered `OpRegistry` op (35/35: 22 point + 8
+//! - every MCP tool (7/7) and every registered `OpRegistry` op (37/37: 22 point + 10
 //!   spatial/stencil + 5 Porter-Duff) schema resolution, valid execution, and
 //!   unknown-parameter rejection,
 //! - invalid LLM inputs (`NaN`/`Inf`/`-Inf`, `f32`-overflowing `f64`, TOML `nan`/`inf`,
@@ -156,8 +156,8 @@ fn single_op_dag(op: &str, params: Value, binary: bool, source: Value) -> Value 
     })
 }
 
-/// Valid minimal fixture for all 35 registered `libimg.dag@v1` operators.
-fn all_35_op_fixtures() -> Vec<(&'static str, bool, Value)> {
+/// Valid minimal fixture for all 37 registered `libimg.dag@v1` operators.
+fn all_37_op_fixtures() -> Vec<(&'static str, bool, Value)> {
     vec![
         ("add", false, json!({ "value": [0.05, -0.05, 0.1, 0.0] })),
         ("mul", false, json!({ "value": [0.9, 1.1, 0.8, 1.0] })),
@@ -243,6 +243,16 @@ fn all_35_op_fixtures() -> Vec<(&'static str, bool, Value)> {
             false,
             json!({ "dst_width": 9, "dst_height": 11, "border": "clamp" }),
         ),
+        (
+            "bicubic_resize",
+            false,
+            json!({ "dst_width": 9, "dst_height": 11, "border": "clamp" }),
+        ),
+        (
+            "lanczos3_resize",
+            false,
+            json!({ "dst_width": 9, "dst_height": 11, "border": "clamp" }),
+        ),
         ("porter_duff_over", true, json!({ "coverage": 0.75 })),
         ("porter_duff_in", true, json!({ "coverage": 0.5 })),
         ("porter_duff_out", true, json!({ "coverage": 1.0 })),
@@ -302,7 +312,7 @@ fn mcp_every_tool_and_every_registered_op_schema_and_execution() {
         assert_all_refs_resolve(schema, schema, name);
     }
 
-    // 2. ops catalog + Draft 2020-12 JSON schema bundle match all 35 registered ops exactly.
+    // 2. ops catalog + Draft 2020-12 JSON schema bundle match all 37 registered ops exactly.
     let ops_resp = mcp_call(&ctx, "ops", json!({}));
     let ops_cat = assert_tool_ok(&ops_resp, "ops catalog");
     let catalog_ids: BTreeSet<String> = ops_cat["ops"]
@@ -321,14 +331,14 @@ fn mcp_every_tool_and_every_registered_op_schema_and_execution() {
         .unwrap();
     let schema_ids: BTreeSet<String> = schema_ops.keys().cloned().collect();
 
-    let fixtures = all_35_op_fixtures();
+    let fixtures = all_37_op_fixtures();
     let fixture_ids: BTreeSet<String> =
         fixtures.iter().map(|(id, _, _)| (*id).to_owned()).collect();
-    assert_eq!(catalog_ids.len(), 35);
+    assert_eq!(catalog_ids.len(), 37);
     assert_eq!(catalog_ids, schema_ids);
     assert_eq!(catalog_ids, fixture_ids);
 
-    // 3. Exercise every single one of the 35 ops through MCP plan + run + unknown-param rejection.
+    // 3. Exercise every single one of the 37 ops through MCP plan + run + unknown-param rejection.
     for (op_id, binary, params) in &fixtures {
         let op_schema = &schema_ops[*op_id];
         assert_eq!(op_schema["type"], "object", "{op_id}");

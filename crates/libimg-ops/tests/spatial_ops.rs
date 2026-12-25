@@ -452,3 +452,207 @@ fn spatial_ops_border_modes_subnormal_and_error_paths() {
         .is_err()
     );
 }
+
+#[test]
+fn bicubic_and_lanczos3_resize_invariants_and_edges() {
+    use libimg_ops::{ResampleFilter, ResampleTable, ZERO_TAP_INDEX, crop_rgba_f32_in_place};
+
+    // Zero dimensions rejected.
+    for (dw, dh) in [(0, 4), (4, 0), (0, 0)] {
+        assert!(
+            SpatialOp::BicubicResize {
+                dst_width: dw,
+                dst_height: dh,
+                border: BorderMode::Clamp,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SpatialOp::Lanczos3Resize {
+                dst_width: dw,
+                dst_height: dh,
+                border: BorderMode::Clamp,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    // Identity at src == dst (Catmull-Rom and Lanczos-3 are both interpolating kernels).
+    let src = random_rgba_f32(13, 7, 0xB1C0_B1C3);
+    for border in [BorderMode::Clamp, BorderMode::Reflect, BorderMode::Zero] {
+        for op in [
+            SpatialOp::BicubicResize {
+                dst_width: 13,
+                dst_height: 7,
+                border,
+            },
+            SpatialOp::Lanczos3Resize {
+                dst_width: 13,
+                dst_height: 7,
+                border,
+            },
+        ] {
+            let (dw, dh, out) = op.apply_rgba_f32(13, 7, &src).unwrap();
+            assert_eq!((dw, dh), (13, 7));
+            assert_rgba_f32_close(
+                &out,
+                &src,
+                1e-5,
+                1e-6,
+                &format!("id {} {border:?}", op.id()),
+            );
+        }
+    }
+
+    // Constant image preserved across 1px, odd/non-multiple-of-4 upscale, and steep downscale.
+    let val = [0.23, 0.61, 0.87, 0.42];
+    for ((sw, sh), (dw, dh)) in [
+        ((1, 1), (5, 3)),
+        ((1, 17), (1, 3)),
+        ((17, 1), (3, 1)),
+        ((7, 5), (19, 13)),
+        ((19, 13), (5, 3)),
+        ((257, 3), (3, 1)),
+    ] {
+        let csrc = constant_rgba_f32(sw, sh, val);
+        let expected = constant_rgba_f32(dw, dh, val);
+        for border in [BorderMode::Clamp, BorderMode::Reflect] {
+            for op in [
+                SpatialOp::BicubicResize {
+                    dst_width: dw,
+                    dst_height: dh,
+                    border,
+                },
+                SpatialOp::Lanczos3Resize {
+                    dst_width: dw,
+                    dst_height: dh,
+                    border,
+                },
+            ] {
+                let (_, _, out) = op.apply_rgba_f32(sw, sh, &csrc).unwrap();
+                assert_rgba_f32_close(
+                    &out,
+                    &expected,
+                    1e-5,
+                    1e-5,
+                    &format!("const {} {border:?} {sw}x{sh}->{dw}x{dh}", op.id()),
+                );
+            }
+        }
+    }
+
+    // ResampleTable caps taps_per_pixel <= 129 and matches byte_size_estimate.
+    for filter in [
+        ResampleFilter::Bilinear,
+        ResampleFilter::Bicubic,
+        ResampleFilter::Lanczos3,
+    ] {
+        let t = ResampleTable::build(4096, 3, filter, BorderMode::Zero).unwrap();
+        assert!(t.taps_per_pixel <= 129);
+        assert_eq!(
+            (t.indices.len() * 4 + t.weights.len() * 4) as u64,
+            ResampleTable::byte_size_estimate(4096, 3, filter).unwrap()
+        );
+        assert!(t.indices.iter().all(|&i| i < 4096 || i == ZERO_TAP_INDEX));
+    }
+
+    // In-place crop matches allocating Crop bit-for-bit without reallocating.
+    let base = random_rgba_f32(19, 13, 0xC209_1234);
+    for (x, y, cw, ch) in [(0, 0, 19, 13), (0, 3, 19, 5), (4, 2, 7, 9), (18, 12, 1, 1)] {
+        let (_, _, expected) = SpatialOp::Crop {
+            x,
+            y,
+            width: cw,
+            height: ch,
+        }
+        .apply_rgba_f32(19, 13, &base)
+        .unwrap();
+        let mut buf = base.clone();
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+        crop_rgba_f32_in_place(19, 13, &mut buf, (x, y, cw, ch)).unwrap();
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+        assert_rgba_f32_exact(&buf, &expected, "crop_rgba_f32_in_place");
+    }
+}
+
+#[test]
+fn fast_srgb_transfer_matches_exact_powf_and_preserves_alpha() {
+    use libimg_ops::color::{
+        linear_to_srgb_channel, linear_to_srgb_span_inplace, srgb_to_linear_channel,
+        srgb_to_linear_span_inplace,
+    };
+    let ref_s2l = |x: f32| -> f32 {
+        if !x.is_finite() || x <= 0.0 {
+            0.0
+        } else if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let ref_l2s = |x: f32| -> f32 {
+        if !x.is_finite() || x <= 0.0 {
+            0.0
+        } else if x <= 0.003_130_8 {
+            x * 12.92
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    for i in 0..=10_000 {
+        let x = (i as f32) / 10_000.0;
+        assert!(
+            (srgb_to_linear_channel(x) - ref_s2l(x)).abs() <= 1e-6,
+            "s2l({x})"
+        );
+        assert!(
+            (linear_to_srgb_channel(x) - ref_l2s(x)).abs() <= 1e-6,
+            "l2s({x})"
+        );
+    }
+    for x in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -1.5,
+        -0.0,
+        0.0,
+        0.003_130_8,
+        0.04045,
+        1.0,
+        1.0001,
+        2.5,
+        16.0,
+    ] {
+        assert!(
+            (srgb_to_linear_channel(x) - ref_s2l(x)).abs() <= 1e-6,
+            "s2l edge {x}"
+        );
+        assert!(
+            (linear_to_srgb_channel(x) - ref_l2s(x)).abs() <= 1e-6,
+            "l2s edge {x}"
+        );
+    }
+    let alpha_bits = [
+        (-0.0f32).to_bits(),
+        0.37f32.to_bits(),
+        2.5f32.to_bits(),
+        0x7fc0_1234,
+    ];
+    let mut px: Vec<[f32; 4]> = alpha_bits
+        .iter()
+        .map(|&b| [0.2, 0.5, 1.5, f32::from_bits(b)])
+        .collect();
+    srgb_to_linear_span_inplace(&mut px);
+    for (p, &b) in px.iter().zip(&alpha_bits) {
+        assert_eq!(p[3].to_bits(), b);
+    }
+    linear_to_srgb_span_inplace(&mut px);
+    for (p, &b) in px.iter().zip(&alpha_bits) {
+        assert_eq!(p[3].to_bits(), b);
+    }
+}

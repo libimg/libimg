@@ -420,7 +420,7 @@ fn make_rgba_f32_image(width: u32, height: u32, pixels: &[[f32; 4]]) -> DecodedI
     DecodedImage::from_rgba_f32(spec, DecodeCapabilities::default(), pixels).unwrap()
 }
 
-fn build_rich_test_chain() -> OpChain {
+fn build_rich_smooth_chain() -> OpChain {
     OpChain::new()
         // Consecutive affine ops collapse into a single Affine4x4 stage:
         .push(Op::Exposure { ev: 0.35 })
@@ -467,14 +467,19 @@ fn build_rich_test_chain() -> OpChain {
             target: [0.5, 0.4, 0.6, 1.0],
             amount: 0.15,
         })
-        .push(Op::Dither {
-            levels: 256,
-            seed: 0xC0FF_EE42,
-        })
+}
+
+fn build_rich_test_chain() -> OpChain {
+    build_rich_smooth_chain().push(Op::Dither {
+        levels: 256,
+        seed: 0xC0FF_EE42,
+    })
 }
 
 #[test]
 fn facade_fused_vs_unfused_opchain_equivalence() {
+    let smooth_chain = build_rich_smooth_chain();
+    let smooth_compiled = smooth_chain.compile().unwrap();
     let chain = build_rich_test_chain();
     let compiled = chain.compile().unwrap();
     assert!(
@@ -489,7 +494,29 @@ fn facade_fused_vs_unfused_opchain_equivalence() {
     for (w, h) in libimg_test::generators::ODD_DIMS {
         let src = libimg_test::generators::random_rgba_f32(w, h, u64::from(w) * 733 + u64::from(h));
 
-        // Reference unfused evaluation pixel-by-pixel.
+        // Continuous (pre-Dither) fused vs unfused must agree within tight f32 tolerance.
+        let mut smooth_unfused = Vec::with_capacity(src.len());
+        for y in 0..h {
+            for x in 0..w {
+                let px = src[(y as usize) * (w as usize) + (x as usize)];
+                smooth_unfused.push(smooth_chain.eval_unfused_pixel(x, y, px).unwrap());
+            }
+        }
+        let mut smooth_fused = src.clone();
+        for y in 0..h {
+            let off = (y as usize) * (w as usize);
+            smooth_compiled.eval_span_inplace(y, 0, &mut smooth_fused[off..off + (w as usize)]);
+        }
+        libimg_test::oracles::assert_rgba_f32_close(
+            &smooth_fused,
+            &smooth_unfused,
+            1e-5,
+            1e-6,
+            &format!("fused_smooth_vs_unfused_{w}x{h}"),
+        );
+
+        // Reference unfused evaluation pixel-by-pixel (including discontinuous 256-level Dither,
+        // where a ~1e-7 algebraic-fusion rounding delta can flip a single half-way tie by 1/255).
         let mut unfused = Vec::with_capacity(src.len());
         for y in 0..h {
             for x in 0..w {
@@ -507,12 +534,12 @@ fn facade_fused_vs_unfused_opchain_equivalence() {
         libimg_test::oracles::assert_rgba_f32_close(
             &fused_span,
             &unfused,
-            1e-5,
-            1e-6,
+            1.0 / 255.0 + 1e-6,
+            1e-4,
             &format!("fused_span_vs_unfused_{w}x{h}"),
         );
 
-        // Facade execute_masked_pipeline with Full F32 image & Full mask.
+        // Facade execute_masked_pipeline with Full F32 image & Full mask matches fused_span exactly.
         let img = make_rgba_f32_image(w, h, &src);
         let full_mask =
             libimg::ir::Mask::new_full((w, h), AlphaPrecision::U8, ctx.budget()).unwrap();
@@ -521,12 +548,10 @@ fn facade_fused_vs_unfused_opchain_equivalence() {
             .unwrap();
         assert_eq!(stats.tiles_empty_skipped, 0);
         let out_f32 = pipelined.to_rgba_f32().unwrap();
-        libimg_test::oracles::assert_rgba_f32_close(
+        libimg_test::oracles::assert_rgba_f32_exact(
             &out_f32,
-            &unfused,
-            1e-5,
-            1e-6,
-            &format!("facade_full_vs_unfused_{w}x{h}"),
+            &fused_span,
+            &format!("facade_full_vs_fused_span_{w}x{h}"),
         );
 
         #[cfg(feature = "parallel")]

@@ -964,16 +964,29 @@ fn parse_node_op(node: &DagNodeSpec) -> AgentResult<ParsedDagOp> {
                 height,
             })
         }
-        "bilinear_resize" => {
+        op_name @ ("bilinear_resize" | "bicubic_resize" | "lanczos3_resize") => {
             reject_unknown_keys(id, p, &["dst_width", "dst_height", "border"])?;
             let dst_width = req_u32(id, p, "dst_width")?;
             let dst_height = req_u32(id, p, "dst_height")?;
             let border = opt_border_mode(id, p, "border")?.unwrap_or(BorderMode::Clamp);
-            ParsedDagOp::Spatial(SpatialOp::BilinearResize {
-                dst_width,
-                dst_height,
-                border,
-            })
+            let op = match op_name {
+                "bilinear_resize" => SpatialOp::BilinearResize {
+                    dst_width,
+                    dst_height,
+                    border,
+                },
+                "bicubic_resize" => SpatialOp::BicubicResize {
+                    dst_width,
+                    dst_height,
+                    border,
+                },
+                _ => SpatialOp::Lanczos3Resize {
+                    dst_width,
+                    dst_height,
+                    border,
+                },
+            };
+            ParsedDagOp::Spatial(op)
         }
         "porter_duff_over" => {
             reject_unknown_keys(id, p, &["coverage"])?;

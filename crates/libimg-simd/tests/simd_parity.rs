@@ -6,9 +6,11 @@
 //! symmetric/asymmetric/even/empty convolution kernels, and IEEE-754 edge values.
 
 use libimg_simd::{
-    SimdIsa, active_isa, affine_4x4_rgba_f32, alpha_u8_to_f32_scan, color_matrix_3x3_rgba_f32,
-    convolve_h_rgba_f32, convolve_v_row_rgba_f32, gain_bias_rgba_f32, masked_lerp_rgba_f32,
-    rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8, rgba_f32_to_u8, rgba_u8_to_f32, scalar,
+    SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, affine_4x4_rgba_f32, alpha_u8_to_f32_scan,
+    color_matrix_3x3_rgba_f32, convolve_h_border_rgba_f32, convolve_h_rgba_f32,
+    convolve_v_row_rgba_f32, gain_bias_rgba_f32, linear_to_srgb_rgba_f32, masked_lerp_rgba_f32,
+    resample_h_rgba_f32, resample_v_row_rgba_f32, rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8,
+    rgba_f32_to_u8, rgba_u8_to_f32, scalar, srgb_to_linear_rgba_f32,
 };
 use proptest::prelude::*;
 
@@ -512,5 +514,149 @@ proptest! {
             }
             assert_rgba_bits_eq(&simd_v[nv..], &ref_v[nv..], "convolve_v tail");
         }
+    }
+
+    #[test]
+    fn prop_srgb_transfer_matches_scalar(
+        pixels in prop::collection::vec(
+            prop::array::uniform4(prop_oneof![
+                6 => 0.0f32..=1.0f32,
+                2 => 0.0f32..=0.05f32,
+                2 => -2.0f32..=8.0f32,
+                1 => Just(f32::NAN),
+                1 => Just(f32::INFINITY),
+                1 => Just(f32::NEG_INFINITY),
+                1 => Just(-0.0f32),
+            ]),
+            0..=140,
+        ),
+        offset in 0usize..=3,
+    ) {
+        let mut backing_l = vec![SENTINEL_PX; offset + pixels.len()];
+        backing_l[offset..].copy_from_slice(&pixels);
+        let mut ref_l = pixels.clone();
+        scalar::srgb_to_linear_rgba_f32(&mut ref_l);
+        srgb_to_linear_rgba_f32(&mut backing_l[offset..]);
+        assert_srgb_parity(&backing_l[offset..], &ref_l, "prop_srgb_to_linear");
+        assert!(backing_l[..offset].iter().all(|&p| p == SENTINEL_PX));
+
+        let mut backing_s = vec![SENTINEL_PX; offset + pixels.len()];
+        backing_s[offset..].copy_from_slice(&pixels);
+        let mut ref_s = pixels;
+        scalar::linear_to_srgb_rgba_f32(&mut ref_s);
+        linear_to_srgb_rgba_f32(&mut backing_s[offset..]);
+        assert_srgb_parity(&backing_s[offset..], &ref_s, "prop_linear_to_srgb");
+        assert!(backing_s[..offset].iter().all(|&p| p == SENTINEL_PX));
+    }
+
+    #[test]
+    fn prop_convolve_h_border_matches_scalar(
+        src in arb_rgba_vec(80, -2.0, 2.0),
+        kernel in arb_kernel(17),
+        border_idx in 0usize..3,
+        dst_extra in 0usize..=3,
+    ) {
+        let border = [SimdBorder::Clamp, SimdBorder::Reflect, SimdBorder::Zero][border_idx];
+        let mut ref_h = vec![SENTINEL_PX; src.len() + dst_extra];
+        let mut simd_h = vec![SENTINEL_PX; src.len() + dst_extra];
+        scalar::convolve_h_border_rgba_f32(&src, &mut ref_h, &kernel, border);
+        convolve_h_border_rgba_f32(&src, &mut simd_h, &kernel, border);
+        for (x, (g, e)) in simd_h[..src.len()].iter().zip(&ref_h[..src.len()]).enumerate() {
+            for c in 0..4 {
+                let diff = (g[c] - e[c]).abs();
+                prop_assert!(
+                    diff <= 1e-5,
+                    "convolve_h_border {border:?} x={x} c={c} got={} exp={} diff={diff}",
+                    g[c],
+                    e[c]
+                );
+            }
+        }
+        assert_rgba_bits_eq(&simd_h[src.len()..], &ref_h[src.len()..], "convolve_h_border tail");
+    }
+
+    #[test]
+    fn prop_resample_h_and_v_match_scalar(
+        src in arb_rgba_vec(48, -2.0, 2.0),
+        dst_len in 0usize..=40,
+        taps in prop_oneof![Just(0usize), Just(1), Just(2), Just(4), Just(6), 3usize..=12],
+        raw_idxs in prop::collection::vec(0u32..=64, 0..=512),
+        raw_ws in prop::collection::vec(-0.5f32..=1.2f32, 0..=512),
+    ) {
+        let idxs: Vec<u32> = raw_idxs
+            .iter()
+            .map(|&v| if v == 64 { ZERO_TAP_INDEX } else { v })
+            .collect();
+        let mut ref_h = vec![SENTINEL_PX; dst_len + 2];
+        let mut simd_h = vec![SENTINEL_PX; dst_len + 2];
+        scalar::resample_h_rgba_f32(&src, &mut ref_h, &idxs, &raw_ws, taps);
+        resample_h_rgba_f32(&src, &mut simd_h, &idxs, &raw_ws, taps);
+        let nh = idxs
+            .len()
+            .min(raw_ws.len())
+            .checked_div(taps)
+            .map_or(ref_h.len(), |cap| ref_h.len().min(cap));
+        for (x, (g, e)) in simd_h[..nh].iter().zip(&ref_h[..nh]).enumerate() {
+            for c in 0..4 {
+                let diff = (g[c] - e[c]).abs();
+                prop_assert!(
+                    diff <= 1e-5,
+                    "resample_h taps={taps} x={x} c={c} got={} exp={} diff={diff}",
+                    g[c],
+                    e[c]
+                );
+            }
+        }
+        assert_rgba_bits_eq(&simd_h[nh..], &ref_h[nh..], "resample_h tail");
+
+        let v_taps = taps.min(raw_ws.len());
+        let rows: Vec<&[[f32; 4]]> = (0..v_taps)
+            .map(|k| &src[k.min(src.len())..])
+            .collect();
+        let mut ref_v = vec![SENTINEL_PX; dst_len + 2];
+        let mut simd_v = vec![SENTINEL_PX; dst_len + 2];
+        scalar::resample_v_row_rgba_f32(&rows, &mut ref_v, &raw_ws[..v_taps]);
+        resample_v_row_rgba_f32(&rows, &mut simd_v, &raw_ws[..v_taps]);
+        let nv = if v_taps == 0 {
+            ref_v.len()
+        } else {
+            rows.iter().fold(ref_v.len(), |acc, r| acc.min(r.len()))
+        };
+        for (x, (g, e)) in simd_v[..nv].iter().zip(&ref_v[..nv]).enumerate() {
+            for c in 0..4 {
+                let diff = (g[c] - e[c]).abs();
+                prop_assert!(
+                    diff <= 1e-5,
+                    "resample_v taps={v_taps} x={x} c={c} got={} exp={} diff={diff}",
+                    g[c],
+                    e[c]
+                );
+            }
+        }
+        assert_rgba_bits_eq(&simd_v[nv..], &ref_v[nv..], "resample_v tail");
+    }
+}
+
+fn assert_srgb_parity(got: &[[f32; 4]], exp: &[[f32; 4]], ctx: &str) {
+    assert_eq!(got.len(), exp.len(), "{ctx}: len mismatch");
+    for (i, (g, e)) in got.iter().zip(exp.iter()).enumerate() {
+        for c in 0..3 {
+            if !e[c].is_finite() {
+                assert_eq!(g[c].to_bits(), e[c].to_bits(), "{ctx}: [{i}][{c}]");
+            } else {
+                let diff = (g[c] - e[c]).abs();
+                assert!(
+                    diff <= 1e-6,
+                    "{ctx}: [{i}][{c}] got={} exp={} diff={diff}",
+                    g[c],
+                    e[c]
+                );
+            }
+        }
+        assert_eq!(
+            g[3].to_bits(),
+            e[3].to_bits(),
+            "{ctx}: [{i}] alpha bits changed"
+        );
     }
 }

@@ -246,7 +246,9 @@ pub use libimg_ir::{
     MASK_TILE_EDGE, Mask, MaskBuilder, Op, OpChain, RectU32, TileByteMap, TileState,
     register_builtin_ops,
 };
-pub use libimg_ops::{BorderMode, Lut1D, OpKind, PorterDuff, SpatialOp};
+pub use libimg_ops::{
+    BorderMode, Lut1D, OpKind, PorterDuff, ResampleFilter, ResampleTable, SpatialOp,
+};
 pub use libimg_store::{
     EvictionTier, FnTileSource, IdleStepReport, IdleSyncPolicy, ImageStore, MipDamage, RepKind,
     RepMask, StorePool, StoreTelemetry, TileCoord, TileData, TileSource,

@@ -325,6 +325,22 @@ pub fn register_builtin_ops(registry: &mut OpRegistry) -> ImgResult<()> {
             false,
             vec![],
         ),
+        simple_op(
+            "bicubic_resize",
+            "spatial",
+            "Bicubic (Catmull-Rom) image resampling",
+            2,
+            false,
+            vec![],
+        ),
+        simple_op(
+            "lanczos3_resize",
+            "spatial",
+            "Lanczos-3 windowed-sinc image resampling",
+            3,
+            false,
+            vec![],
+        ),
     ];
 
     for desc in descriptors {

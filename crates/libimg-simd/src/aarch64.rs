@@ -5,7 +5,11 @@
 
 use core::arch::aarch64::*;
 
-use crate::scalar::{self, INV_255, is_symmetric_odd};
+use crate::SimdBorder;
+use crate::scalar::{
+    self, INV_255, INV_SRGB_SLOPE, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET,
+    SRGB_SLOPE, SRGB_TO_LINEAR_KNEE, is_symmetric_odd,
+};
 
 /// Quantize 4 `f32` lanes into 4 `u32` lanes in `0..=255` with `[0.0, 1.0]` clamping,
 /// `NaN -> 0`, and ties-away-from-zero rounding (`vcvtaq_u32_f32`).
@@ -500,5 +504,294 @@ pub(crate) unsafe fn convolve_v_row_rgba_f32(
             // SAFETY: `x < n <= dst_row.len()`.
             unsafe { vst1q_f32(dst_ptr.add(off), acc) };
         }
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn convolve_h_border_rgba_f32(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &[f32],
+    border: SimdBorder,
+) {
+    scalar::convolve_h_border_with_clamped(src_row, dst_row, kernel, border, |s, d, k| {
+        // SAFETY: Caller of `convolve_h_border_rgba_f32` guarantees NEON support.
+        unsafe { convolve_h_rgba_f32(s, d, k) };
+    });
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn accum_tap(
+    acc: float32x4_t,
+    src_ptr: *const f32,
+    src_len: usize,
+    idx: u32,
+    w: f32,
+) -> float32x4_t {
+    let i = idx as usize;
+    if i < src_len {
+        // SAFETY: `i < src_len`, so 4 readable `f32`s exist at `src_ptr + i * 4`.
+        let px = unsafe { vld1q_f32(src_ptr.add(i * 4)) };
+        vfmaq_n_f32(acc, px, w)
+    } else {
+        acc
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn resample_h_fixed<const T: usize>(
+    src_ptr: *const f32,
+    src_len: usize,
+    dst_ptr: *mut f32,
+    idxs: &[u32],
+    ws: &[f32],
+    n: usize,
+) {
+    for x in 0..n {
+        let b = x * T;
+        let mut acc = vdupq_n_f32(0.0);
+        for k in 0..T {
+            // SAFETY: `src_ptr` covers `src_len` pixels and `accum_tap` bounds-checks `idx`.
+            acc = unsafe { accum_tap(acc, src_ptr, src_len, idxs[b + k], ws[b + k]) };
+        }
+        // SAFETY: `x < n` and caller guarantees `dst_ptr` has at least `n * 4` writable `f32`s.
+        unsafe { vst1q_f32(dst_ptr.add(x * 4), acc) };
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn resample_h_rgba_f32(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    tap_indices: &[u32],
+    tap_weights: &[f32],
+    taps_per_pixel: usize,
+) {
+    if dst_row.is_empty() {
+        return;
+    }
+    if taps_per_pixel == 0 {
+        dst_row.fill([0.0; 4]);
+        return;
+    }
+    let n = dst_row
+        .len()
+        .min(tap_indices.len() / taps_per_pixel)
+        .min(tap_weights.len() / taps_per_pixel);
+    if n == 0 {
+        return;
+    }
+    let src_len = src_row.len();
+    if src_len == 0 {
+        dst_row[..n].fill([0.0; 4]);
+        return;
+    }
+    let src_ptr = src_row.as_ptr().cast::<f32>();
+    let dst_ptr = dst_row.as_mut_ptr().cast::<f32>();
+    let total = n * taps_per_pixel;
+    let idxs = &tap_indices[..total];
+    let ws = &tap_weights[..total];
+
+    match taps_per_pixel {
+        2 => {
+            // SAFETY: `src_ptr` covers `src_len` pixels, `dst_ptr` covers `n`, `idxs`/`ws` have `2*n`.
+            unsafe { resample_h_fixed::<2>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+        }
+        4 => {
+            // SAFETY: `src_ptr` covers `src_len` pixels, `dst_ptr` covers `n`, `idxs`/`ws` have `4*n`.
+            unsafe { resample_h_fixed::<4>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+        }
+        6 => {
+            // SAFETY: `src_ptr` covers `src_len` pixels, `dst_ptr` covers `n`, `idxs`/`ws` have `6*n`.
+            unsafe { resample_h_fixed::<6>(src_ptr, src_len, dst_ptr, idxs, ws, n) };
+        }
+        _ => {
+            for x in 0..n {
+                let b = x * taps_per_pixel;
+                let mut acc = vdupq_n_f32(0.0);
+                for k in 0..taps_per_pixel {
+                    // SAFETY: `src_ptr` covers `src_len` pixels and `accum_tap` checks `idx`.
+                    acc = unsafe { accum_tap(acc, src_ptr, src_len, idxs[b + k], ws[b + k]) };
+                }
+                // SAFETY: `x < n <= dst_row.len()`.
+                unsafe { vst1q_f32(dst_ptr.add(x * 4), acc) };
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn resample_v_fixed<const T: usize>(
+    ptrs: [*const f32; T],
+    ws: [f32; T],
+    dst_ptr: *mut f32,
+    n: usize,
+) {
+    let mut x = 0usize;
+    while x + 2 <= n {
+        let off = x * 4;
+        // SAFETY: Caller guarantees every `ptrs[k]` and `dst_ptr` has at least `n * 4` valid
+        // `f32`s, and `x + 2 <= n`.
+        unsafe {
+            let mut a0 = vmulq_n_f32(vld1q_f32(ptrs[0].add(off)), ws[0]);
+            let mut a1 = vmulq_n_f32(vld1q_f32(ptrs[0].add(off + 4)), ws[0]);
+            for k in 1..T {
+                let rp = ptrs[k].add(off);
+                a0 = vfmaq_n_f32(a0, vld1q_f32(rp), ws[k]);
+                a1 = vfmaq_n_f32(a1, vld1q_f32(rp.add(4)), ws[k]);
+            }
+            vst1q_f32(dst_ptr.add(off), a0);
+            vst1q_f32(dst_ptr.add(off + 4), a1);
+        }
+        x += 2;
+    }
+    if x < n {
+        let off = x * 4;
+        // SAFETY: `x < n`, so 4 `f32`s are valid at `off` in all rows and `dst_ptr`.
+        unsafe {
+            let mut a = vmulq_n_f32(vld1q_f32(ptrs[0].add(off)), ws[0]);
+            for k in 1..T {
+                a = vfmaq_n_f32(a, vld1q_f32(ptrs[k].add(off)), ws[k]);
+            }
+            vst1q_f32(dst_ptr.add(off), a);
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn resample_v_row_rgba_f32(
+    src_rows: &[&[[f32; 4]]],
+    dst_row: &mut [[f32; 4]],
+    weights: &[f32],
+) {
+    let taps = src_rows.len().min(weights.len());
+    if dst_row.is_empty() {
+        return;
+    }
+    if taps == 0 {
+        dst_row.fill([0.0; 4]);
+        return;
+    }
+    let mut n = dst_row.len();
+    for row in &src_rows[..taps] {
+        n = n.min(row.len());
+    }
+    if n == 0 {
+        return;
+    }
+    let dst_ptr = dst_row.as_mut_ptr().cast::<f32>();
+    let rp = |k: usize| src_rows[k].as_ptr().cast::<f32>();
+    match taps {
+        1 => {
+            // SAFETY: `n <= src_rows[0].len()` and `n <= dst_row.len()`.
+            unsafe { resample_v_fixed([rp(0)], [weights[0]], dst_ptr, n) };
+        }
+        2 => {
+            // SAFETY: `n <= src_rows[0..2]` lengths and `n <= dst_row.len()`.
+            unsafe { resample_v_fixed([rp(0), rp(1)], [weights[0], weights[1]], dst_ptr, n) };
+        }
+        4 => {
+            // SAFETY: `n <= src_rows[0..4]` lengths and `n <= dst_row.len()`.
+            unsafe {
+                resample_v_fixed(
+                    [rp(0), rp(1), rp(2), rp(3)],
+                    [weights[0], weights[1], weights[2], weights[3]],
+                    dst_ptr,
+                    n,
+                )
+            };
+        }
+        6 => {
+            // SAFETY: `n <= src_rows[0..6]` lengths and `n <= dst_row.len()`.
+            unsafe {
+                resample_v_fixed(
+                    [rp(0), rp(1), rp(2), rp(3), rp(4), rp(5)],
+                    [
+                        weights[0], weights[1], weights[2], weights[3], weights[4], weights[5],
+                    ],
+                    dst_ptr,
+                    n,
+                )
+            };
+        }
+        _ => {
+            // SAFETY: Caller guarantees NEON support.
+            unsafe { convolve_v_row_rgba_f32(src_rows, dst_row, weights) };
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn horner8_x4(t: float32x4_t, c: &[float32x4_t; 8]) -> float32x4_t {
+    // Note: `vfmaq_f32(a, b, c)` computes `a + b * c`.
+    let mut acc = c[7];
+    acc = vfmaq_f32(c[6], acc, t);
+    acc = vfmaq_f32(c[5], acc, t);
+    acc = vfmaq_f32(c[4], acc, t);
+    acc = vfmaq_f32(c[3], acc, t);
+    acc = vfmaq_f32(c[2], acc, t);
+    acc = vfmaq_f32(c[1], acc, t);
+    vfmaq_f32(c[0], acc, t)
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn srgb_to_linear_rgba_f32(pixels: &mut [[f32; 4]]) {
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    let knee = vdupq_n_f32(SRGB_TO_LINEAR_KNEE);
+    let inv_slope = vdupq_n_f32(INV_SRGB_SLOPE);
+    let offset = vdupq_n_f32(SRGB_OFFSET);
+    let c = S2L_POLY.map(|v| vdupq_n_f32(v));
+
+    for px in pixels.iter_mut() {
+        let p = px.as_mut_ptr();
+        // SAFETY: `px` is `&mut [f32; 4]`, so 4 `f32`s are valid at `p`.
+        let v = unsafe { vld1q_f32(p) };
+        let gt_one = vsetq_lane_u32::<3>(0, vcgtq_f32(v, one));
+        if vmaxvq_u32(gt_one) != 0 {
+            scalar::srgb_to_linear_rgba_f32(core::slice::from_mut(px));
+            continue;
+        }
+        let pos = vbslq_f32(vcgtq_f32(v, zero), v, zero);
+        let lin = vmulq_f32(pos, inv_slope);
+        let u = vaddq_f32(pos, offset);
+        let t = vsqrtq_f32(u);
+        let curve = vminq_f32(vmulq_f32(vmulq_f32(u, u), horner8_x4(t, &c)), one);
+        let rgb = vbslq_f32(vcleq_f32(pos, knee), lin, curve);
+        let out = vcopyq_laneq_f32::<3, 3>(rgb, v);
+        // SAFETY: `px` has 4 writable `f32`s at `p` and was not reborrowed on this branch.
+        unsafe { vst1q_f32(p, out) };
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    let knee = vdupq_n_f32(LINEAR_TO_SRGB_KNEE);
+    let slope = vdupq_n_f32(SRGB_SLOPE);
+    let c = L2S_POLY.map(|v| vdupq_n_f32(v));
+
+    for px in pixels.iter_mut() {
+        let p = px.as_mut_ptr();
+        // SAFETY: `px` is `&mut [f32; 4]`, so 4 `f32`s are valid at `p`.
+        let v = unsafe { vld1q_f32(p) };
+        let gt_one = vsetq_lane_u32::<3>(0, vcgtq_f32(v, one));
+        if vmaxvq_u32(gt_one) != 0 {
+            scalar::linear_to_srgb_rgba_f32(core::slice::from_mut(px));
+            continue;
+        }
+        let pos = vbslq_f32(vcgtq_f32(v, zero), v, zero);
+        let lin = vmulq_f32(pos, slope);
+        let t = vsqrtq_f32(vsqrtq_f32(pos));
+        let curve = vminq_f32(horner8_x4(t, &c), one);
+        let rgb = vbslq_f32(vcleq_f32(pos, knee), lin, curve);
+        let out = vcopyq_laneq_f32::<3, 3>(rgb, v);
+        // SAFETY: `px` has 4 writable `f32`s at `p` and was not reborrowed on this branch.
+        unsafe { vst1q_f32(p, out) };
     }
 }

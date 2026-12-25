@@ -180,7 +180,10 @@ pub(super) fn execute_libimg_with_simd(
         let seq_exec = libimg::SequentialExecutor::new();
         let mut w = decoded.spec.width;
         let mut h = decoded.spec.height;
-        let mut rgba = ctx.image_to_rgba_f32(&decoded)?;
+        let mut pipeline = ctx.pipeline(&decoded);
+        if let Some(ref exec) = rayon_exec {
+            pipeline = pipeline.executor(exec);
+        }
         let mut compiled_for_fusion: Option<(libimg::OpChain, libimg::CompiledOpChain)> = None;
         let pure_opchain = test
             .operation
@@ -193,94 +196,39 @@ pub(super) fn execute_libimg_with_simd(
                 "decode" | "sink_memory" | "convert_f32" => {}
                 "opchain" => {
                     let chain = build_bench_opchain();
-                    let compiled = chain.compile_with_budget(&lib_budget)?;
-                    let mask =
-                        libimg::Mask::new_full((w, h), libimg::AlphaPrecision::U8, &lib_budget)?;
-                    let mut view = libimg::ImageViewF32Mut::new(w, h, &mut rgba)?;
-                    if let Some(ref exec) = rayon_exec {
-                        backend.execute_opchain_f32(&mut view, &mask, &compiled, exec)?;
-                    } else {
-                        backend.execute_opchain_f32(&mut view, &mask, &compiled, &seq_exec)?;
+                    for op in &chain.ops {
+                        pipeline = pipeline.op(op.clone());
                     }
-                    if pure_opchain {
+                    if pure_opchain && produce_oracle_output {
+                        let compiled = chain.compile_with_budget(&lib_budget)?;
                         compiled_for_fusion = Some((chain, compiled));
                     }
                 }
-                "blur" | "crop" | "resize" => {
-                    let (op, out_w, out_h) = match node.op.as_str() {
-                        "blur" => {
-                            let sigma = node
-                                .params
-                                .get("sigma")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(1.0) as f32;
-                            (
-                                libimg::SpatialOp::SeparableGaussian {
-                                    sigma,
-                                    border: libimg::BorderMode::Clamp,
-                                },
-                                w,
-                                h,
-                            )
-                        }
-                        "crop" => {
-                            let (cx, cy, cw, ch) = resolve_crop_rect(node, w, h);
-                            (
-                                libimg::SpatialOp::Crop {
-                                    x: cx,
-                                    y: cy,
-                                    width: cw,
-                                    height: ch,
-                                },
-                                cw,
-                                ch,
-                            )
-                        }
-                        _ => {
-                            let (nw, nh) = resolve_resize_dims(node, w, h);
-                            (
-                                libimg::SpatialOp::BilinearResize {
-                                    dst_width: nw,
-                                    dst_height: nh,
-                                    border: libimg::BorderMode::Clamp,
-                                },
-                                nw,
-                                nh,
-                            )
-                        }
-                    };
-                    let max_workers = rayon_exec
-                        .as_ref()
-                        .map_or(1, libimg::TileExecutor::max_workers);
-                    let scratch = backend.spatial_op_scratch_bytes(w, h, &op, max_workers)?;
-                    let in_bytes = (rgba.len() as u64).saturating_mul(16);
-                    let out_bytes = u64::from(out_w)
-                        .saturating_mul(u64::from(out_h))
-                        .saturating_mul(16);
-                    let peak = in_bytes.saturating_add(out_bytes).saturating_add(scratch);
-                    lib_budget.check_alloc_bytes(peak)?;
-                    let view = libimg::ImageViewF32::new(w, h, &rgba)?;
-                    let (next_w, next_h, next) = if let Some(ref exec) = rayon_exec {
-                        backend.execute_spatial_op_f32_with(&view, &op, exec)?
-                    } else {
-                        backend.execute_spatial_op_f32_with(&view, &op, &seq_exec)?
-                    };
-                    w = next_w;
-                    h = next_h;
-                    rgba = next;
+                "blur" => {
+                    let sigma = node
+                        .params
+                        .get("sigma")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1.0) as f32;
+                    pipeline = pipeline.gaussian_blur(sigma);
+                }
+                "crop" => {
+                    let (cx, cy, cw, ch) = resolve_crop_rect(node, w, h);
+                    pipeline = pipeline.crop(cx, cy, cw, ch);
+                    w = cw;
+                    h = ch;
+                }
+                "resize" => {
+                    let (nw, nh) = resolve_resize_dims(node, w, h);
+                    pipeline = pipeline.resize(nw, nh);
+                    w = nw;
+                    h = nh;
                 }
                 _ => {}
             }
         }
 
-        let out_spec = if w == decoded.spec.width && h == decoded.spec.height {
-            decoded.spec.clone()
-        } else {
-            let mut s = libimg::ImageSpec::new(w, h, decoded.spec.format)?;
-            s.color = decoded.spec.color.clone();
-            s
-        };
-        let out_img = ctx.image_from_rgba_f32(out_spec, decoded.capabilities, &rgba)?;
+        let out_img = pipeline.run()?;
 
         let (fusion_speedup, dram_amplification) =
             if produce_oracle_output && let Some((chain, compiled)) = compiled_for_fusion {

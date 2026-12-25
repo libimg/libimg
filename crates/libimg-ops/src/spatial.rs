@@ -16,6 +16,32 @@ pub enum BorderMode {
     Reflect,
 }
 
+/// Sentinel tap index representing an out-of-bounds `[0.0; 4]` contribution (or unused padding
+/// slot) inside [`ResampleTable::indices`]. Matches `libimg_simd::ZERO_TAP_INDEX`.
+pub const ZERO_TAP_INDEX: u32 = u32::MAX;
+
+/// Maximum widened support radius (in source pixels) for anti-aliased `Bicubic` / `Lanczos3`
+/// downsampling, bounding `taps_per_pixel <= 129` (matching [`gaussian_kernel_1d`]'s radius cap).
+const MAX_RESAMPLE_SUPPORT: f64 = 64.0;
+
+/// Maximum separable tap count served from stack-allocated row-slice arrays without heap
+/// allocation (`2 * 64 + 1`).
+pub const MAX_STACK_TAPS: usize = 129;
+
+/// Separable 1D/2D resampling filter kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResampleFilter {
+    /// Pure 2×2 center-aligned bilinear interpolation (`(d + 0.5) * src / dst - 0.5`).
+    Bilinear,
+    /// Center-aligned Catmull-Rom bicubic (`B = 0, C = 0.5`, base radius `2`), widened for
+    /// anti-aliased downsampling (capped at support radius `64`).
+    Bicubic,
+    /// Center-aligned Lanczos-3 windowed sinc (base radius `3`), widened for anti-aliased
+    /// downsampling (capped at support radius `64`).
+    Lanczos3,
+}
+
 /// Spatial neighborhood and geometric image operators.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "spatial_op", rename_all = "snake_case")]
@@ -49,6 +75,16 @@ pub enum SpatialOp {
         height: u32,
     },
     BilinearResize {
+        dst_width: u32,
+        dst_height: u32,
+        border: BorderMode,
+    },
+    BicubicResize {
+        dst_width: u32,
+        dst_height: u32,
+        border: BorderMode,
+    },
+    Lanczos3Resize {
         dst_width: u32,
         dst_height: u32,
         border: BorderMode,
@@ -88,6 +124,8 @@ impl SpatialOp {
             Self::Rotate90 { .. } => "rotate90",
             Self::Crop { .. } => "crop",
             Self::BilinearResize { .. } => "bilinear_resize",
+            Self::BicubicResize { .. } => "bicubic_resize",
+            Self::Lanczos3Resize { .. } => "lanczos3_resize",
         }
     }
 
@@ -136,6 +174,16 @@ impl SpatialOp {
                 dst_width,
                 dst_height,
                 ..
+            }
+            | Self::BicubicResize {
+                dst_width,
+                dst_height,
+                ..
+            }
+            | Self::Lanczos3Resize {
+                dst_width,
+                dst_height,
+                ..
             } => {
                 let _ = checked_pixel_count(*dst_width, *dst_height)?;
             }
@@ -159,6 +207,8 @@ impl SpatialOp {
                 }
             }
             Self::Sobel { .. } | Self::Convolve3x3 { .. } | Self::BilinearResize { .. } => (1, 1),
+            Self::BicubicResize { .. } => (2, 2),
+            Self::Lanczos3Resize { .. } => (3, 3),
             Self::Flip { .. } | Self::Rotate90 { .. } | Self::Crop { .. } => (0, 0),
         }
     }
@@ -211,6 +261,16 @@ impl SpatialOp {
                 Ok((width, height))
             }
             Self::BilinearResize {
+                dst_width,
+                dst_height,
+                ..
+            }
+            | Self::BicubicResize {
+                dst_width,
+                dst_height,
+                ..
+            }
+            | Self::Lanczos3Resize {
                 dst_width,
                 dst_height,
                 ..
@@ -272,41 +332,9 @@ impl SpatialOp {
                     dst.copy_from_slice(src);
                     return Ok(());
                 }
-                if border == BorderMode::Clamp {
-                    let taps = (2 * radius + 1) as usize;
-                    let kernel = vec![1.0 / (taps as f32); taps];
-                    return separable_convolve_clamp_safe(src, dst, sw, sh, &kernel);
-                }
-                let r = radius as isize;
-                let k_len = (2 * radius + 1) as f32;
-                let inv = 1.0 / k_len;
-                let mut tmp = vec![[0.0f32; 4]; sw * sh];
-                for y in 0..sh {
-                    let row_off = y * sw;
-                    for x in 0..sw {
-                        let mut acc = [0.0f32; 4];
-                        for dx in -r..=r {
-                            let px = sample_px(src, sw, sh, (x as isize) + dx, y as isize, border);
-                            for c in 0..4 {
-                                acc[c] += px[c];
-                            }
-                        }
-                        tmp[row_off + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
-                    }
-                }
-                for y in 0..sh {
-                    let row_off = y * sw;
-                    for x in 0..sw {
-                        let mut acc = [0.0f32; 4];
-                        for dy in -r..=r {
-                            let px = sample_px(&tmp, sw, sh, x as isize, (y as isize) + dy, border);
-                            for c in 0..4 {
-                                acc[c] += px[c];
-                            }
-                        }
-                        dst[row_off + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
-                    }
-                }
+                let taps = (2 * radius + 1) as usize;
+                let kernel = vec![1.0 / (taps as f32); taps];
+                return separable_convolve_safe(src, dst, sw, sh, &kernel, border);
             }
             Self::SeparableGaussian { sigma, border } => {
                 if sigma == 0.0 {
@@ -318,39 +346,7 @@ impl SpatialOp {
                     dst.copy_from_slice(src);
                     return Ok(());
                 }
-                if border == BorderMode::Clamp {
-                    return separable_convolve_clamp_safe(src, dst, sw, sh, &kernel);
-                }
-                let r = ((kernel.len() - 1) / 2) as isize;
-                let mut tmp = vec![[0.0f32; 4]; sw * sh];
-                for y in 0..sh {
-                    let row_off = y * sw;
-                    for x in 0..sw {
-                        let mut acc = [0.0f32; 4];
-                        for (ki, &w) in kernel.iter().enumerate() {
-                            let dx = (ki as isize) - r;
-                            let px = sample_px(src, sw, sh, (x as isize) + dx, y as isize, border);
-                            for c in 0..4 {
-                                acc[c] += w * px[c];
-                            }
-                        }
-                        tmp[row_off + x] = acc;
-                    }
-                }
-                for y in 0..sh {
-                    let row_off = y * sw;
-                    for x in 0..sw {
-                        let mut acc = [0.0f32; 4];
-                        for (ki, &w) in kernel.iter().enumerate() {
-                            let dy = (ki as isize) - r;
-                            let px = sample_px(&tmp, sw, sh, x as isize, (y as isize) + dy, border);
-                            for c in 0..4 {
-                                acc[c] += w * px[c];
-                            }
-                        }
-                        dst[row_off + x] = acc;
-                    }
-                }
+                return separable_convolve_safe(src, dst, sw, sh, &kernel, border);
             }
             Self::Sobel { border } => {
                 const GX: [[f32; 3]; 3] = [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]];
@@ -452,110 +448,693 @@ impl SpatialOp {
                 dst_height: dh_u32,
                 border,
             } => {
-                let dw = dw_u32 as usize;
-                let dh = dh_u32 as usize;
-                let scale_x = (sw as f32) / (dw as f32);
-                let scale_y = (sh as f32) / (dh as f32);
-                for dy in 0..dh {
-                    let sy = ((dy as f32) + 0.5) * scale_y - 0.5;
-                    let y0 = sy.floor() as isize;
-                    let fy = sy - (y0 as f32);
-                    let y1 = y0 + 1;
-                    for dx in 0..dw {
-                        let sx = ((dx as f32) + 0.5) * scale_x - 0.5;
-                        let x0 = sx.floor() as isize;
-                        let fx = sx - (x0 as f32);
-                        let x1 = x0 + 1;
-                        let p00 = sample_px(src, sw, sh, x0, y0, border);
-                        let p10 = sample_px(src, sw, sh, x1, y0, border);
-                        let p01 = sample_px(src, sw, sh, x0, y1, border);
-                        let p11 = sample_px(src, sw, sh, x1, y1, border);
-                        let mut out = [0.0f32; 4];
-                        for c in 0..4 {
-                            let top = crate::lerp_f32(p00[c], p10[c], fx);
-                            let bot = crate::lerp_f32(p01[c], p11[c], fx);
-                            out[c] = crate::lerp_f32(top, bot, fy);
-                        }
-                        dst[dy * dw + dx] = out;
-                    }
-                }
+                let xt = ResampleTable::build(src_width, dw_u32, ResampleFilter::Bilinear, border)?;
+                let yt =
+                    ResampleTable::build(src_height, dh_u32, ResampleFilter::Bilinear, border)?;
+                return resample_rgba_f32_safe(src, dst, &xt, &yt);
+            }
+            Self::BicubicResize {
+                dst_width: dw_u32,
+                dst_height: dh_u32,
+                border,
+            } => {
+                let xt = ResampleTable::build(src_width, dw_u32, ResampleFilter::Bicubic, border)?;
+                let yt = ResampleTable::build(src_height, dh_u32, ResampleFilter::Bicubic, border)?;
+                return resample_rgba_f32_safe(src, dst, &xt, &yt);
+            }
+            Self::Lanczos3Resize {
+                dst_width: dw_u32,
+                dst_height: dh_u32,
+                border,
+            } => {
+                let xt = ResampleTable::build(src_width, dw_u32, ResampleFilter::Lanczos3, border)?;
+                let yt =
+                    ResampleTable::build(src_height, dh_u32, ResampleFilter::Lanczos3, border)?;
+                return resample_rgba_f32_safe(src, dst, &xt, &yt);
             }
         }
         Ok(())
     }
 }
 
-/// Safe, cache-local separable 2D convolution with [`BorderMode::Clamp`] using a `(2*r + 1)`-row
-/// ring buffer and branch-free interior horizontal/vertical loops.
-fn separable_convolve_clamp_safe(
+/// Crop a dense `src_width x src_height` RGBA `f32` buffer in place to `(x, y, width, height)`
+/// using `copy_within` and `truncate` with zero heap allocation.
+pub fn crop_rgba_f32_in_place(
+    src_width: u32,
+    src_height: u32,
+    pixels: &mut Vec<[f32; 4]>,
+    rect: (u32, u32, u32, u32),
+) -> ImgResult<()> {
+    let (x, y, width, height) = rect;
+    let _ = check_rgba_slice(src_width, src_height, pixels.len(), "crop src")?;
+    let _ = (SpatialOp::Crop {
+        x,
+        y,
+        width,
+        height,
+    })
+    .output_dims(src_width, src_height)?;
+    let sw = src_width as usize;
+    let cx = x as usize;
+    let cy = y as usize;
+    let cw = width as usize;
+    let ch = height as usize;
+    let total = cw * ch;
+    if cx == 0 && cw == sw {
+        if cy > 0 {
+            let start = cy * sw;
+            pixels.copy_within(start..start + total, 0);
+        }
+    } else {
+        for row in 0..ch {
+            let src_start = (cy + row) * sw + cx;
+            let dst_start = row * cw;
+            if src_start != dst_start {
+                pixels.copy_within(src_start..src_start + cw, dst_start);
+            }
+        }
+    }
+    pixels.truncate(total);
+    Ok(())
+}
+
+/// Precomputed fixed-stride 1D separable resampling tap table.
+///
+/// For each output coordinate `d in 0..dst_len`, entries
+/// `d * taps_per_pixel .. (d + 1) * taps_per_pixel` store resolved source indices (or
+/// [`ZERO_TAP_INDEX`] for out-of-bounds [`BorderMode::Zero`] / unused padding slots) and
+/// normalized `f32` weights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResampleTable {
+    pub src_len: u32,
+    pub dst_len: u32,
+    pub taps_per_pixel: usize,
+    pub indices: Vec<u32>,
+    pub weights: Vec<f32>,
+}
+
+#[inline]
+fn catmull_rom(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-12 {
+        1.0
+    } else {
+        let px = core::f64::consts::PI * x;
+        px.sin() / px
+    }
+}
+
+#[inline]
+fn lanczos3(x: f64) -> f64 {
+    if x.abs() < 3.0 {
+        sinc(x) * sinc(x / 3.0)
+    } else {
+        0.0
+    }
+}
+
+impl ResampleTable {
+    /// Return the fixed `taps_per_pixel` stride produced by [`Self::build`] (always `<= 129`).
+    #[inline]
+    pub fn taps_per_pixel_for(src_len: u32, dst_len: u32, filter: ResampleFilter) -> usize {
+        if src_len == 0 || dst_len == 0 {
+            return 0;
+        }
+        let base_radius = match filter {
+            ResampleFilter::Bilinear => return 2,
+            ResampleFilter::Bicubic => 2.0,
+            ResampleFilter::Lanczos3 => 3.0,
+        };
+        if src_len <= dst_len {
+            return (base_radius as usize) * 2;
+        }
+        let ratio = f64::from(src_len) / f64::from(dst_len);
+        let support = (base_radius * ratio).min(MAX_RESAMPLE_SUPPORT);
+        ((2.0 * support).floor() as usize + 1).min(MAX_STACK_TAPS)
+    }
+
+    /// Estimate the heap byte footprint (`indices` + `weights`) of [`Self::build`] before
+    /// allocating, for [`ResourceBudget`](libimg_core::ResourceBudget) checks.
+    pub fn byte_size_estimate(
+        src_len: u32,
+        dst_len: u32,
+        filter: ResampleFilter,
+    ) -> ImgResult<u64> {
+        let taps = Self::taps_per_pixel_for(src_len, dst_len, filter) as u64;
+        u64::from(dst_len)
+            .checked_mul(taps)
+            .and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| ImgError::overflow("resample_table_bytes", None, None))
+    }
+
+    /// Build a center-aligned 1D tap table mapping `src_len` samples to `dst_len` samples.
+    pub fn build(
+        src_len: u32,
+        dst_len: u32,
+        filter: ResampleFilter,
+        border: BorderMode,
+    ) -> ImgResult<Self> {
+        if src_len == 0 || dst_len == 0 {
+            return Err(ImgError::malformed(
+                "resample dimensions must be strictly positive",
+                None,
+            ));
+        }
+        if src_len == ZERO_TAP_INDEX {
+            return Err(ImgError::overflow(
+                "resample_src_len",
+                Some(u64::from(src_len)),
+                None,
+            ));
+        }
+        let sl = src_len as usize;
+        let dl = dst_len as usize;
+        let taps = Self::taps_per_pixel_for(src_len, dst_len, filter);
+        let total = dl
+            .checked_mul(taps)
+            .ok_or_else(|| ImgError::overflow("resample_table_len", None, None))?;
+        let mut indices = vec![ZERO_TAP_INDEX; total];
+        let mut weights = vec![0.0f32; total];
+
+        if filter == ResampleFilter::Bilinear {
+            let scale = (sl as f32) / (dl as f32);
+            for d in 0..dl {
+                let s = ((d as f32) + 0.5) * scale - 0.5;
+                let i0 = s.floor() as isize;
+                let f = s - (i0 as f32);
+                let b = d * 2;
+                indices[b] =
+                    resolve_border_coord(i0, sl, border).map_or(ZERO_TAP_INDEX, |idx| idx as u32);
+                indices[b + 1] = resolve_border_coord(i0 + 1, sl, border)
+                    .map_or(ZERO_TAP_INDEX, |idx| idx as u32);
+                // `w0 = 1.0 - f` and `w1 = f` stay in `[0, 1]` and avoid `b - a` overflow on
+                // opposite-sign `f32::MAX` neighbors without calling `f32::mul_add`.
+                weights[b] = 1.0 - f;
+                weights[b + 1] = f;
+            }
+            return Ok(Self {
+                src_len,
+                dst_len,
+                taps_per_pixel: taps,
+                indices,
+                weights,
+            });
+        }
+
+        let (base_radius, kernel_fn): (f64, fn(f64) -> f64) = match filter {
+            ResampleFilter::Bicubic => (2.0, catmull_rom),
+            ResampleFilter::Lanczos3 => (3.0, lanczos3),
+            ResampleFilter::Bilinear => unreachable!(),
+        };
+        let ratio = f64::from(src_len) / f64::from(dst_len);
+        let filter_scale = ratio.clamp(1.0, MAX_RESAMPLE_SUPPORT / base_radius);
+        let inv_scale = 1.0 / filter_scale;
+        let support = (base_radius * filter_scale).min(MAX_RESAMPLE_SUPPORT);
+        let upsampling = src_len <= dst_len;
+        let half_up = (base_radius as isize) - 1;
+        let mut raw_w = [0.0f64; MAX_STACK_TAPS];
+
+        for d in 0..dl {
+            let center = (d as f64 + 0.5) * ratio - 0.5;
+            let (left, count) = if upsampling {
+                ((center.floor() as isize) - half_up, taps)
+            } else {
+                let l = (center - support).ceil() as isize;
+                let r = (center + support).floor() as isize;
+                let cnt = if r >= l {
+                    ((r - l + 1) as usize).min(taps)
+                } else {
+                    0
+                };
+                (l, cnt)
+            };
+            let mut sum = 0.0f64;
+            for (k, slot) in raw_w[..count].iter_mut().enumerate() {
+                let pos = (left + k as isize) as f64;
+                let w = kernel_fn((pos - center) * inv_scale);
+                *slot = w;
+                sum += w;
+            }
+            let b = d * taps;
+            if sum.abs() > 1e-12 {
+                let inv_sum = 1.0 / sum;
+                for (k, &w) in raw_w[..count].iter().enumerate() {
+                    if let Some(idx) = resolve_border_coord(left + k as isize, sl, border) {
+                        indices[b + k] = idx as u32;
+                        weights[b + k] = (w * inv_sum) as f32;
+                    }
+                }
+            } else {
+                let nearest = center.round() as isize;
+                if let Some(idx) = resolve_border_coord(nearest, sl, border) {
+                    indices[b] = idx as u32;
+                    weights[b] = 1.0;
+                }
+            }
+        }
+
+        Ok(Self {
+            src_len,
+            dst_len,
+            taps_per_pixel: taps,
+            indices,
+            weights,
+        })
+    }
+}
+
+/// Safe, zero-allocation horizontal RGBA `f32` resample using a precomputed [`ResampleTable`].
+#[inline]
+pub fn resample_h_row_safe(src_row: &[[f32; 4]], dst_row: &mut [[f32; 4]], table: &ResampleTable) {
+    if dst_row.is_empty() {
+        return;
+    }
+    let taps = table.taps_per_pixel;
+    if taps == 0 {
+        dst_row.fill([0.0; 4]);
+        return;
+    }
+    let n = dst_row
+        .len()
+        .min(table.indices.len() / taps)
+        .min(table.weights.len() / taps);
+    if n == 0 {
+        return;
+    }
+    let src_len = src_row.len();
+    if src_len == 0 {
+        dst_row[..n].fill([0.0; 4]);
+        return;
+    }
+    let idxs = &table.indices[..n * taps];
+    let ws = &table.weights[..n * taps];
+    let dst = &mut dst_row[..n];
+
+    match taps {
+        2 => {
+            let (ic, _) = idxs.as_chunks::<2>();
+            let (wc, _) = ws.as_chunks::<2>();
+            for ((out, &[i0, i1]), &[w0, w1]) in dst.iter_mut().zip(ic).zip(wc) {
+                let (i0, i1) = (i0 as usize, i1 as usize);
+                if i0 < src_len && i1 < src_len {
+                    let p0 = src_row[i0];
+                    let p1 = src_row[i1];
+                    *out = [
+                        p0[0] * w0 + p1[0] * w1,
+                        p0[1] * w0 + p1[1] * w1,
+                        p0[2] * w0 + p1[2] * w1,
+                        p0[3] * w0 + p1[3] * w1,
+                    ];
+                } else {
+                    let mut acc = [0.0f32; 4];
+                    if i0 < src_len {
+                        let p = src_row[i0];
+                        acc = [p[0] * w0, p[1] * w0, p[2] * w0, p[3] * w0];
+                    }
+                    if i1 < src_len {
+                        let p = src_row[i1];
+                        acc[0] += p[0] * w1;
+                        acc[1] += p[1] * w1;
+                        acc[2] += p[2] * w1;
+                        acc[3] += p[3] * w1;
+                    }
+                    *out = acc;
+                }
+            }
+        }
+        4 => resample_h_fixed_safe::<4>(src_row, dst, idxs, ws),
+        6 => resample_h_fixed_safe::<6>(src_row, dst, idxs, ws),
+        _ => {
+            for (x, out) in dst.iter_mut().enumerate() {
+                let b = x * taps;
+                let mut acc = [0.0f32; 4];
+                for (&idx, &w) in idxs[b..b + taps].iter().zip(&ws[b..b + taps]) {
+                    if let Some(&p) = src_row.get(idx as usize) {
+                        acc[0] += p[0] * w;
+                        acc[1] += p[1] * w;
+                        acc[2] += p[2] * w;
+                        acc[3] += p[3] * w;
+                    }
+                }
+                *out = acc;
+            }
+        }
+    }
+}
+
+#[inline]
+fn resample_h_fixed_safe<const T: usize>(
+    src_row: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
+    idxs: &[u32],
+    ws: &[f32],
+) {
+    let (ic, _) = idxs.as_chunks::<T>();
+    let (wc, _) = ws.as_chunks::<T>();
+    for ((out, ti), tw) in dst.iter_mut().zip(ic).zip(wc) {
+        let mut acc = [0.0f32; 4];
+        for k in 0..T {
+            if let Some(&p) = src_row.get(ti[k] as usize) {
+                let w = tw[k];
+                acc[0] += p[0] * w;
+                acc[1] += p[1] * w;
+                acc[2] += p[2] * w;
+                acc[3] += p[3] * w;
+            }
+        }
+        *out = acc;
+    }
+}
+
+/// Safe, zero-allocation vertical RGBA `f32` row combination with unrolled `1`/`2`/`4`/`6`-tap
+/// fast paths (falling back to [`convolve_v_row_safe`] for other tap counts).
+#[inline]
+pub fn resample_v_row_safe(src_rows: &[&[[f32; 4]]], dst_row: &mut [[f32; 4]], weights: &[f32]) {
+    if dst_row.is_empty() {
+        return;
+    }
+    let taps = src_rows.len().min(weights.len());
+    if taps == 0 {
+        dst_row.fill([0.0; 4]);
+        return;
+    }
+    let mut n = dst_row.len();
+    for row in &src_rows[..taps] {
+        n = n.min(row.len());
+    }
+    if n == 0 {
+        return;
+    }
+    let dst = &mut dst_row[..n];
+    match taps {
+        1 => {
+            let w0 = weights[0];
+            for (d, &p0) in dst.iter_mut().zip(&src_rows[0][..n]) {
+                *d = [p0[0] * w0, p0[1] * w0, p0[2] * w0, p0[3] * w0];
+            }
+        }
+        2 => {
+            let (w0, w1) = (weights[0], weights[1]);
+            for ((d, &p0), &p1) in dst.iter_mut().zip(&src_rows[0][..n]).zip(&src_rows[1][..n]) {
+                *d = [
+                    p0[0] * w0 + p1[0] * w1,
+                    p0[1] * w0 + p1[1] * w1,
+                    p0[2] * w0 + p1[2] * w1,
+                    p0[3] * w0 + p1[3] * w1,
+                ];
+            }
+        }
+        4 => {
+            let (w0, w1, w2, w3) = (weights[0], weights[1], weights[2], weights[3]);
+            let (r0, r1, r2, r3) = (
+                &src_rows[0][..n],
+                &src_rows[1][..n],
+                &src_rows[2][..n],
+                &src_rows[3][..n],
+            );
+            for ((((d, &p0), &p1), &p2), &p3) in dst.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
+                *d = [
+                    (p0[0] * w0 + p1[0] * w1) + (p2[0] * w2 + p3[0] * w3),
+                    (p0[1] * w0 + p1[1] * w1) + (p2[1] * w2 + p3[1] * w3),
+                    (p0[2] * w0 + p1[2] * w1) + (p2[2] * w2 + p3[2] * w3),
+                    (p0[3] * w0 + p1[3] * w1) + (p2[3] * w2 + p3[3] * w3),
+                ];
+            }
+        }
+        6 => {
+            let (w0, w1, w2, w3, w4, w5) = (
+                weights[0], weights[1], weights[2], weights[3], weights[4], weights[5],
+            );
+            let (r0, r1, r2, r3, r4, r5) = (
+                &src_rows[0][..n],
+                &src_rows[1][..n],
+                &src_rows[2][..n],
+                &src_rows[3][..n],
+                &src_rows[4][..n],
+                &src_rows[5][..n],
+            );
+            for x in 0..n {
+                let (p0, p1, p2, p3, p4, p5) = (r0[x], r1[x], r2[x], r3[x], r4[x], r5[x]);
+                dst[x] = [
+                    (p0[0] * w0 + p1[0] * w1 + p2[0] * w2) + (p3[0] * w3 + p4[0] * w4 + p5[0] * w5),
+                    (p0[1] * w0 + p1[1] * w1 + p2[1] * w2) + (p3[1] * w3 + p4[1] * w4 + p5[1] * w5),
+                    (p0[2] * w0 + p1[2] * w1 + p2[2] * w2) + (p3[2] * w3 + p4[2] * w4 + p5[2] * w5),
+                    (p0[3] * w0 + p1[3] * w1 + p2[3] * w2) + (p3[3] * w3 + p4[3] * w4 + p5[3] * w5),
+                ];
+            }
+        }
+        _ => convolve_v_row_safe(src_rows, dst_row, weights),
+    }
+}
+
+fn resample_rgba_f32_safe(
+    src: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
+    x_table: &ResampleTable,
+    y_table: &ResampleTable,
+) -> ImgResult<()> {
+    let sw = x_table.src_len as usize;
+    let sh = y_table.src_len as usize;
+    let dw = x_table.dst_len as usize;
+    let dh = y_table.dst_len as usize;
+    let ytaps = y_table.taps_per_pixel;
+    let ring_rows = ytaps.min(sh);
+    let ring_len = ring_rows
+        .checked_mul(dw)
+        .ok_or_else(|| ImgError::overflow("resample_ring", None, None))?;
+    let mut ring = vec![[0.0f32; 4]; ring_len];
+    let mut ring_row_y = vec![usize::MAX; ring_rows];
+    let mut active_slots = [0usize; MAX_STACK_TAPS];
+    let mut active_ws = [0.0f32; MAX_STACK_TAPS];
+
+    for dy in 0..dh {
+        let b = dy * ytaps;
+        let mut active = 0usize;
+        for k in 0..ytaps {
+            let sy = y_table.indices[b + k] as usize;
+            if sy < sh {
+                let slot = sy % ring_rows;
+                if ring_row_y[slot] != sy {
+                    resample_h_row_safe(
+                        &src[sy * sw..(sy + 1) * sw],
+                        &mut ring[slot * dw..(slot + 1) * dw],
+                        x_table,
+                    );
+                    ring_row_y[slot] = sy;
+                }
+                active_slots[active] = slot;
+                active_ws[active] = y_table.weights[b + k];
+                active += 1;
+            }
+        }
+        let mut refs: [&[[f32; 4]]; MAX_STACK_TAPS] = [&[]; MAX_STACK_TAPS];
+        for (r_out, &slot) in refs[..active].iter_mut().zip(&active_slots[..active]) {
+            *r_out = &ring[slot * dw..(slot + 1) * dw];
+        }
+        resample_v_row_safe(
+            &refs[..active],
+            &mut dst[dy * dw..(dy + 1) * dw],
+            &active_ws[..active],
+        );
+    }
+    Ok(())
+}
+
+#[inline]
+fn is_symmetric_odd(kernel: &[f32]) -> bool {
+    let taps = kernel.len();
+    taps % 2 == 1 && (0..taps / 2).all(|k| kernel[k].to_bits() == kernel[taps - 1 - k].to_bits())
+}
+
+/// Safe, cache-local separable 2D convolution for all [`BorderMode`]s using a
+/// `min(taps, sh)`-row ring buffer and register-accumulated / L1-tiled row kernels.
+fn separable_convolve_safe(
     src: &[[f32; 4]],
     dst: &mut [[f32; 4]],
     sw: usize,
     sh: usize,
     kernel: &[f32],
+    border: BorderMode,
 ) -> ImgResult<()> {
     if sw == 0 || sh == 0 {
         return Ok(());
     }
     let taps = kernel.len();
-    let r = taps / 2;
-    // Any output row `y` touches clamped source rows in a contiguous interval of length at most
-    // `min(taps, sh)`, so `ring_rows = taps.min(sh)` avoids collisions and caps ring memory at
-    // `<= sw * sh` even on ultra-wide strips (`sh << taps`).
+    let r_is = (taps / 2) as isize;
+    // `resolve_border_coord` is 1-Lipschitz on `[y - r, y + r]`, so distinct resolved rows span
+    // at most `min(taps, sh)` and `sy % ring_rows` never collides (and caps ring memory at
+    // `<= sw * sh` even on ultra-wide strips `sh << taps`).
     let ring_rows = taps.min(sh);
     let ring_len = ring_rows
         .checked_mul(sw)
         .ok_or_else(|| ImgError::overflow("separable_blur_ring", None, None))?;
     let mut ring = vec![[0.0f32; 4]; ring_len];
-    let symmetric =
-        taps % 2 == 1 && (0..r).all(|ki| kernel[ki].to_bits() == kernel[taps - 1 - ki].to_bits());
     let mut ring_row_y = vec![usize::MAX; ring_rows];
-    let max_y = (sh - 1) as isize;
-    let r_is = r as isize;
+    let mut row_slots = vec![0usize; taps];
+    let mut row_ws = vec![0.0f32; taps];
 
     for y in 0..sh {
-        for ki in 0..taps {
-            let sy = ((y as isize) + (ki as isize) - r_is).clamp(0, max_y) as usize;
-            let slot = sy % ring_rows;
-            if ring_row_y[slot] != sy {
-                convolve_h_row_clamp_safe(
-                    &src[sy * sw..(sy + 1) * sw],
-                    &mut ring[slot * sw..(slot + 1) * sw],
-                    kernel,
-                    symmetric,
-                );
-                ring_row_y[slot] = sy;
+        let mut active = 0usize;
+        for (ki, &w) in kernel.iter().enumerate() {
+            if let Some(sy) = resolve_border_coord((y as isize) + (ki as isize) - r_is, sh, border)
+            {
+                let slot = sy % ring_rows;
+                if ring_row_y[slot] != sy {
+                    convolve_h_row_safe(
+                        &src[sy * sw..(sy + 1) * sw],
+                        &mut ring[slot * sw..(slot + 1) * sw],
+                        kernel,
+                        border,
+                    );
+                    ring_row_y[slot] = sy;
+                }
+                row_slots[active] = slot;
+                row_ws[active] = w;
+                active += 1;
             }
         }
 
         let dst_row = &mut dst[y * sw..(y + 1) * sw];
-        if symmetric {
-            let wc = kernel[r];
-            let cslot = y.min(sh - 1) % ring_rows;
-            let crow = &ring[cslot * sw..(cslot + 1) * sw];
-            for (d, s) in dst_row.iter_mut().zip(crow.iter()) {
-                *d = [wc * s[0], wc * s[1], wc * s[2], wc * s[3]];
+        if active <= MAX_STACK_TAPS {
+            let mut refs: [&[[f32; 4]]; MAX_STACK_TAPS] = [&[]; MAX_STACK_TAPS];
+            for (r_out, &slot) in refs[..active].iter_mut().zip(&row_slots[..active]) {
+                *r_out = &ring[slot * sw..(slot + 1) * sw];
             }
-            for (ki, &w) in kernel[..r].iter().enumerate() {
-                let off = r_is - (ki as isize);
-                let s0 = (((y as isize) - off).clamp(0, max_y) as usize) % ring_rows;
-                let s1 = (((y as isize) + off).clamp(0, max_y) as usize) % ring_rows;
-                let r0 = &ring[s0 * sw..(s0 + 1) * sw];
-                let r1 = &ring[s1 * sw..(s1 + 1) * sw];
-                for ((d, a), b) in dst_row.iter_mut().zip(r0.iter()).zip(r1.iter()) {
-                    d[0] += w * (a[0] + b[0]);
-                    d[1] += w * (a[1] + b[1]);
-                    d[2] += w * (a[2] + b[2]);
-                    d[3] += w * (a[3] + b[3]);
-                }
-            }
+            convolve_v_row_safe(&refs[..active], dst_row, &row_ws[..active]);
         } else {
-            dst_row.fill([0.0; 4]);
+            let refs: Vec<&[[f32; 4]]> = row_slots[..active]
+                .iter()
+                .map(|&slot| &ring[slot * sw..(slot + 1) * sw])
+                .collect();
+            convolve_v_row_safe(&refs, dst_row, &row_ws[..active]);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn convolve_h_edge_safe(
+    src_row: &[[f32; 4]],
+    dst_slice: &mut [[f32; 4]],
+    x_start: usize,
+    kernel: &[f32],
+    border: BorderMode,
+) {
+    let sw = src_row.len();
+    let r_is = (kernel.len() / 2) as isize;
+    for (off, out) in dst_slice.iter_mut().enumerate() {
+        let xi = (x_start + off) as isize;
+        let mut acc = [0.0f32; 4];
+        for (ki, &w) in kernel.iter().enumerate() {
+            if let Some(sx) = resolve_border_coord(xi + (ki as isize) - r_is, sw, border) {
+                let px = src_row[sx];
+                acc[0] += w * px[0];
+                acc[1] += w * px[1];
+                acc[2] += w * px[2];
+                acc[3] += w * px[3];
+            }
+        }
+        *out = acc;
+    }
+}
+
+/// L1D-friendly horizontal strip width (`128` RGBA `f32` pixels = `2 KiB` per row) for safe
+/// separable convolution so multi-tap sweeps avoid L1/L2 thrashing on wide rows.
+const SAFE_CONV_TILE_X: usize = 128;
+
+/// Safe, zero-allocation border-aware 1D horizontal convolution across
+/// `n = src_row.len().min(dst_row.len())` RGBA `f32` pixels, folding symmetric-odd kernels and
+/// accumulating 2 pixels at a time in registers over the branch-free interior.
+pub fn convolve_h_row_safe(
+    src_row: &[[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &[f32],
+    border: BorderMode,
+) {
+    let sw = src_row.len();
+    let n = sw.min(dst_row.len());
+    if n == 0 {
+        return;
+    }
+    let taps = kernel.len();
+    if taps == 0 {
+        dst_row[..n].fill([0.0; 4]);
+        return;
+    }
+    let left = taps / 2;
+    let right = taps - 1 - left;
+    if sw < taps || n <= left {
+        convolve_h_edge_safe(src_row, &mut dst_row[..n], 0, kernel, border);
+        return;
+    }
+
+    let interior_end = n.min(sw - right);
+    convolve_h_edge_safe(src_row, &mut dst_row[..left], 0, kernel, border);
+
+    let interior_dst = &mut dst_row[left..interior_end];
+    if is_symmetric_odd(kernel) {
+        let wc = kernel[left];
+        let half = &kernel[..left];
+        let (pairs, tail) = interior_dst.as_chunks_mut::<2>();
+        for (pi, pair) in pairs.iter_mut().enumerate() {
+            let base = pi * 2;
+            let win = &src_row[base..base + taps + 1];
+            let c0 = win[left];
+            let c1 = win[left + 1];
+            let mut a0 = [wc * c0[0], wc * c0[1], wc * c0[2], wc * c0[3]];
+            let mut a1 = [wc * c1[0], wc * c1[1], wc * c1[2], wc * c1[3]];
+            for (ki, &w) in half.iter().enumerate() {
+                let hi = taps - 1 - ki;
+                let l0 = win[ki];
+                let h0 = win[hi];
+                let l1 = win[ki + 1];
+                let h1 = win[hi + 1];
+                a0[0] += w * (l0[0] + h0[0]);
+                a0[1] += w * (l0[1] + h0[1]);
+                a0[2] += w * (l0[2] + h0[2]);
+                a0[3] += w * (l0[3] + h0[3]);
+                a1[0] += w * (l1[0] + h1[0]);
+                a1[1] += w * (l1[1] + h1[1]);
+                a1[2] += w * (l1[2] + h1[2]);
+                a1[3] += w * (l1[3] + h1[3]);
+            }
+            pair[0] = a0;
+            pair[1] = a1;
+        }
+        if let Some(out) = tail.first_mut() {
+            let base = pairs.len() * 2;
+            let win = &src_row[base..base + taps];
+            let c = win[left];
+            let mut a = [wc * c[0], wc * c[1], wc * c[2], wc * c[3]];
+            for (ki, &w) in half.iter().enumerate() {
+                let l = win[ki];
+                let h = win[taps - 1 - ki];
+                a[0] += w * (l[0] + h[0]);
+                a[1] += w * (l[1] + h[1]);
+                a[2] += w * (l[2] + h[2]);
+                a[3] += w * (l[3] + h[3]);
+            }
+            *out = a;
+        }
+    } else {
+        for (ti, dst_tile) in interior_dst.chunks_mut(SAFE_CONV_TILE_X).enumerate() {
+            let base = ti * SAFE_CONV_TILE_X;
+            let len = dst_tile.len();
+            dst_tile.fill([0.0; 4]);
             for (ki, &w) in kernel.iter().enumerate() {
-                let slot =
-                    (((y as isize) + (ki as isize) - r_is).clamp(0, max_y) as usize) % ring_rows;
-                let src_row = &ring[slot * sw..(slot + 1) * sw];
-                for (d, s) in dst_row.iter_mut().zip(src_row.iter()) {
+                let tap_slice = &src_row[base + ki..base + ki + len];
+                for (d, s) in dst_tile.iter_mut().zip(tap_slice.iter()) {
                     d[0] += w * s[0];
                     d[1] += w * s[1];
                     d[2] += w * s[2];
@@ -564,103 +1143,72 @@ fn separable_convolve_clamp_safe(
             }
         }
     }
-    Ok(())
+
+    convolve_h_edge_safe(
+        src_row,
+        &mut dst_row[interior_end..n],
+        interior_end,
+        kernel,
+        border,
+    );
 }
 
-#[inline]
-fn convolve_h_row_clamp_safe(
-    src_row: &[[f32; 4]],
-    dst_row: &mut [[f32; 4]],
-    kernel: &[f32],
-    symmetric: bool,
-) {
-    let sw = src_row.len();
-    let taps = kernel.len();
-    let r = taps / 2;
-    let r_isize = r as isize;
-    let max_x = (sw - 1) as isize;
-
-    if sw <= 2 * r {
-        for (x, out) in dst_row.iter_mut().enumerate() {
-            let mut acc = [0.0f32; 4];
-            for (ki, &w) in kernel.iter().enumerate() {
-                let sx = ((x as isize) + (ki as isize) - r_isize).clamp(0, max_x) as usize;
-                let px = src_row[sx];
-                acc[0] += w * px[0];
-                acc[1] += w * px[1];
-                acc[2] += w * px[2];
-                acc[3] += w * px[3];
-            }
-            *out = acc;
-        }
+/// Safe, zero-allocation L1-tiled 1D vertical convolution across `src_rows` weighted by `kernel`,
+/// folding symmetric-odd kernels into a single multiply per mirror pair.
+pub fn convolve_v_row_safe(src_rows: &[&[[f32; 4]]], dst_row: &mut [[f32; 4]], kernel: &[f32]) {
+    if dst_row.is_empty() {
         return;
     }
-
-    let interior_end = sw - r;
-    for (x, out) in dst_row[..r].iter_mut().enumerate() {
-        let mut acc = [0.0f32; 4];
-        for (ki, &w) in kernel.iter().enumerate() {
-            let sx = ((x as isize) + (ki as isize) - r_isize).clamp(0, max_x) as usize;
-            let px = src_row[sx];
-            acc[0] += w * px[0];
-            acc[1] += w * px[1];
-            acc[2] += w * px[2];
-            acc[3] += w * px[3];
-        }
-        *out = acc;
+    let taps = src_rows.len().min(kernel.len());
+    if taps == 0 {
+        dst_row.fill([0.0; 4]);
+        return;
     }
-
-    // Tap-outer / x-inner sweep over the clamped-free interior keeps streams contiguous so LLVM
-    // autovectorizes safe Rust cleanly while retaining `#![forbid(unsafe_code)]`; symmetric odd
-    // kernels (Gaussian, box) fold mirror pairs into a single multiply per pair.
-    let interior_dst = &mut dst_row[r..interior_end];
-    let interior_len = interior_dst.len();
-    if symmetric {
-        let wc = kernel[r];
-        let center_slice = &src_row[r..r + interior_len];
-        for (d, s) in interior_dst.iter_mut().zip(center_slice.iter()) {
-            *d = [wc * s[0], wc * s[1], wc * s[2], wc * s[3]];
-        }
-        for (ki, &w) in kernel[..r].iter().enumerate() {
-            let hi = taps - 1 - ki;
-            let lo_slice = &src_row[ki..ki + interior_len];
-            let hi_slice = &src_row[hi..hi + interior_len];
-            for ((d, a), b) in interior_dst
-                .iter_mut()
-                .zip(lo_slice.iter())
-                .zip(hi_slice.iter())
-            {
-                d[0] += w * (a[0] + b[0]);
-                d[1] += w * (a[1] + b[1]);
-                d[2] += w * (a[2] + b[2]);
-                d[3] += w * (a[3] + b[3]);
+    let rows = &src_rows[..taps];
+    let kslice = &kernel[..taps];
+    let mut n = dst_row.len();
+    for row in rows {
+        n = n.min(row.len());
+    }
+    if n == 0 {
+        return;
+    }
+    let dst = &mut dst_row[..n];
+    if is_symmetric_odd(kslice) {
+        let mid = taps / 2;
+        let wc = kslice[mid];
+        let crow = &rows[mid][..n];
+        for (ti, dst_tile) in dst.chunks_mut(SAFE_CONV_TILE_X).enumerate() {
+            let base = ti * SAFE_CONV_TILE_X;
+            let end = base + dst_tile.len();
+            for (d, s) in dst_tile.iter_mut().zip(&crow[base..end]) {
+                *d = [wc * s[0], wc * s[1], wc * s[2], wc * s[3]];
+            }
+            for (ki, &w) in kslice[..mid].iter().enumerate() {
+                let r0 = &rows[ki][base..end];
+                let r1 = &rows[taps - 1 - ki][base..end];
+                for ((d, a), b) in dst_tile.iter_mut().zip(r0).zip(r1) {
+                    d[0] += w * (a[0] + b[0]);
+                    d[1] += w * (a[1] + b[1]);
+                    d[2] += w * (a[2] + b[2]);
+                    d[3] += w * (a[3] + b[3]);
+                }
             }
         }
     } else {
-        interior_dst.fill([0.0; 4]);
-        for (ki, &w) in kernel.iter().enumerate() {
-            let tap_slice = &src_row[ki..ki + interior_len];
-            for (d, s) in interior_dst.iter_mut().zip(tap_slice.iter()) {
-                d[0] += w * s[0];
-                d[1] += w * s[1];
-                d[2] += w * s[2];
-                d[3] += w * s[3];
+        for (ti, dst_tile) in dst.chunks_mut(SAFE_CONV_TILE_X).enumerate() {
+            let base = ti * SAFE_CONV_TILE_X;
+            let end = base + dst_tile.len();
+            dst_tile.fill([0.0; 4]);
+            for (row, &w) in rows.iter().zip(kslice.iter()) {
+                for (d, s) in dst_tile.iter_mut().zip(&row[base..end]) {
+                    d[0] += w * s[0];
+                    d[1] += w * s[1];
+                    d[2] += w * s[2];
+                    d[3] += w * s[3];
+                }
             }
         }
-    }
-
-    for (offset, out) in dst_row[interior_end..].iter_mut().enumerate() {
-        let x = interior_end + offset;
-        let mut acc = [0.0f32; 4];
-        for (ki, &w) in kernel.iter().enumerate() {
-            let sx = ((x as isize) + (ki as isize) - r_isize).clamp(0, max_x) as usize;
-            let px = src_row[sx];
-            acc[0] += w * px[0];
-            acc[1] += w * px[1];
-            acc[2] += w * px[2];
-            acc[3] += w * px[3];
-        }
-        *out = acc;
     }
 }
 

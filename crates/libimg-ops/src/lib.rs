@@ -3,7 +3,7 @@
 //! Modular, zero-unsafe image operators for `libimg`:
 //! - [`point`]: exposure, white balance, color matrices, levels, gamma, FMA, clamp, invert, threshold, 1D LUT
 //! - [`color`]: sRGB/linear EOTF, Rec.709 luma, premul/unpremul, swizzle, depth convert, dither
-//! - [`spatial`]: box blur, separable Gaussian, Sobel, 3x3 convolution, flip, rotate90, crop, bilinear resize
+//! - [`spatial`]: box blur, separable Gaussian, Sobel, 3x3 convolution, flip, rotate90, crop, bilinear/bicubic/Lanczos-3 resize
 //! - [`compose`]: mask lerp and premultiplied Porter-Duff compositing (`Over`, `In`, `Out`, `Screen`, `Multiply`)
 //! - [`registry`]: built-in operator registration for [`OpRegistry`](libimg_core::OpRegistry)
 
@@ -16,7 +16,10 @@ pub mod spatial;
 pub use compose::PorterDuff;
 pub use point::Lut1D;
 pub use registry::register_builtin_ops;
-pub use spatial::{BorderMode, SpatialOp, gaussian_kernel_1d};
+pub use spatial::{
+    BorderMode, ResampleFilter, ResampleTable, SpatialOp, ZERO_TAP_INDEX, crop_rgba_f32_in_place,
+    gaussian_kernel_1d,
+};
 
 use libimg_core::{ImgError, ImgResult, SampleType};
 use serde::{Deserialize, Serialize};

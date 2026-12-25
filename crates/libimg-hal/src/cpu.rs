@@ -6,7 +6,14 @@ use libimg_ir::{
     AlphaSlab, CompiledOpChain, ImageViewF32, ImageViewF32Mut, MASK_TILE_EDGE, Mask, SpanCtx,
     TileState,
 };
-use libimg_ops::{BorderMode, Op, PorterDuff, SpatialOp, spatial::gaussian_kernel_1d};
+use libimg_ops::{
+    BorderMode, Op, PorterDuff, ResampleFilter, ResampleTable, SpatialOp,
+    color::{linear_to_srgb_span_inplace, srgb_to_linear_span_inplace},
+    spatial::{
+        MAX_STACK_TAPS, convolve_h_row_safe, convolve_v_row_safe, crop_rgba_f32_in_place,
+        gaussian_kernel_1d, resample_h_row_safe, resample_v_row_safe, resolve_border_coord,
+    },
+};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::TileExecutor;
@@ -272,12 +279,13 @@ impl CpuBackend {
             return;
         }
         let n = dst.len().min(src.len() / 4);
-        for (px, out) in src[..n * 4].chunks_exact(4).zip(dst[..n].iter_mut()) {
+        let (chunks, _) = src[..n * 4].as_chunks::<4>();
+        for (px, out) in chunks.iter().zip(dst[..n].iter_mut()) {
             *out = [
-                f32::from(px[0]) / 255.0,
-                f32::from(px[1]) / 255.0,
-                f32::from(px[2]) / 255.0,
-                f32::from(px[3]) / 255.0,
+                U8_TO_F32_LUT[px[0] as usize],
+                U8_TO_F32_LUT[px[1] as usize],
+                U8_TO_F32_LUT[px[2] as usize],
+                U8_TO_F32_LUT[px[3] as usize],
             ];
         }
     }
@@ -292,11 +300,12 @@ impl CpuBackend {
             return;
         }
         let n = dst.len().min(src.len() / 3);
-        for (px, out) in src[..n * 3].chunks_exact(3).zip(dst[..n].iter_mut()) {
+        let (chunks, _) = src[..n * 3].as_chunks::<3>();
+        for (px, out) in chunks.iter().zip(dst[..n].iter_mut()) {
             *out = [
-                f32::from(px[0]) / 255.0,
-                f32::from(px[1]) / 255.0,
-                f32::from(px[2]) / 255.0,
+                U8_TO_F32_LUT[px[0] as usize],
+                U8_TO_F32_LUT[px[1] as usize],
+                U8_TO_F32_LUT[px[2] as usize],
                 1.0,
             ];
         }
@@ -312,11 +321,14 @@ impl CpuBackend {
             return;
         }
         let n = src.len().min(dst.len() / 4);
-        for (px, out) in src[..n].iter().zip(dst[..n * 4].chunks_exact_mut(4)) {
-            out[0] = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[1] = (px[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[2] = (px[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[3] = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let (chunks, _) = dst[..n * 4].as_chunks_mut::<4>();
+        for (px, out) in src[..n].iter().zip(chunks.iter_mut()) {
+            *out = [
+                quantize_unorm8_fast(px[0]),
+                quantize_unorm8_fast(px[1]),
+                quantize_unorm8_fast(px[2]),
+                quantize_unorm8_fast(px[3]),
+            ];
         }
     }
 
@@ -330,15 +342,19 @@ impl CpuBackend {
             return;
         }
         let n = src.len().min(dst.len() / 3);
-        for (px, out) in src[..n].iter().zip(dst[..n * 3].chunks_exact_mut(3)) {
-            out[0] = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[1] = (px[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[2] = (px[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let (chunks, _) = dst[..n * 3].as_chunks_mut::<3>();
+        for (px, out) in src[..n].iter().zip(chunks.iter_mut()) {
+            *out = [
+                quantize_unorm8_fast(px[0]),
+                quantize_unorm8_fast(px[1]),
+                quantize_unorm8_fast(px[2]),
+            ];
         }
     }
 
     /// Evaluate a compiled [`CompiledOpChain`] in place across an unmasked RGBA `f32` span,
-    /// dispatching affine/matrix stages to `libimg-simd` when [`Self::simd_enabled`] is active.
+    /// dispatching affine/matrix and sRGB transfer stages to `libimg-simd` when
+    /// [`Self::simd_enabled`] is active.
     #[inline]
     pub fn eval_opchain_span_inplace(
         &self,
@@ -355,6 +371,30 @@ impl CpuBackend {
         chain.eval_span_inplace(y, x_start, row);
     }
 
+    /// Convert an RGBA `f32` span from IEC 61966-2-1 sRGB to linear light in place, preserving
+    /// alpha verbatim and dispatching to `libimg-simd` when [`Self::simd_enabled`] is active.
+    #[inline]
+    pub fn srgb_to_linear_rgba_f32(&self, pixels: &mut [[f32; 4]]) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::srgb_to_linear_rgba_f32(pixels);
+            return;
+        }
+        srgb_to_linear_span_inplace(pixels);
+    }
+
+    /// Convert an RGBA `f32` span from linear light to IEC 61966-2-1 sRGB in place, preserving
+    /// alpha verbatim and dispatching to `libimg-simd` when [`Self::simd_enabled`] is active.
+    #[inline]
+    pub fn linear_to_srgb_rgba_f32(&self, pixels: &mut [[f32; 4]]) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::linear_to_srgb_rgba_f32(pixels);
+            return;
+        }
+        linear_to_srgb_span_inplace(pixels);
+    }
+
     /// Apply clamped-border horizontal 1D convolution across an RGBA `f32` row, dispatching to
     /// `libimg-simd` when [`Self::simd_enabled`] is active.
     #[inline]
@@ -364,12 +404,87 @@ impl CpuBackend {
         dst_row: &mut [[f32; 4]],
         kernel: &[f32],
     ) {
+        self.convolve_h_border_rgba_f32(src_row, dst_row, kernel, BorderMode::Clamp);
+    }
+
+    /// Apply border-aware horizontal 1D convolution across an RGBA `f32` row, dispatching to
+    /// `libimg-simd` when [`Self::simd_enabled`] is active.
+    #[inline]
+    pub fn convolve_h_border_rgba_f32(
+        &self,
+        src_row: &[[f32; 4]],
+        dst_row: &mut [[f32; 4]],
+        kernel: &[f32],
+        border: BorderMode,
+    ) {
         #[cfg(feature = "simd")]
         if self.simd_enabled {
-            libimg_simd::convolve_h_rgba_f32(src_row, dst_row, kernel);
+            libimg_simd::convolve_h_border_rgba_f32(
+                src_row,
+                dst_row,
+                kernel,
+                to_simd_border(border),
+            );
             return;
         }
-        convolve_h_rgba_f32_safe(src_row, dst_row, kernel);
+        convolve_h_row_safe(src_row, dst_row, kernel, border);
+    }
+
+    /// Apply vertical 1D convolution across `src_rows` into `dst_row`, dispatching to
+    /// `libimg-simd` when [`Self::simd_enabled`] is active.
+    #[inline]
+    pub fn convolve_v_row_rgba_f32(
+        &self,
+        src_rows: &[&[[f32; 4]]],
+        dst_row: &mut [[f32; 4]],
+        kernel: &[f32],
+    ) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::convolve_v_row_rgba_f32(src_rows, dst_row, kernel);
+            return;
+        }
+        convolve_v_row_safe(src_rows, dst_row, kernel);
+    }
+
+    /// Horizontally resample an RGBA `f32` row using a precomputed [`ResampleTable`], dispatching
+    /// to `libimg-simd` when [`Self::simd_enabled`] is active.
+    #[inline]
+    pub fn resample_h_rgba_f32(
+        &self,
+        src_row: &[[f32; 4]],
+        dst_row: &mut [[f32; 4]],
+        table: &ResampleTable,
+    ) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::resample_h_rgba_f32(
+                src_row,
+                dst_row,
+                &table.indices,
+                &table.weights,
+                table.taps_per_pixel,
+            );
+            return;
+        }
+        resample_h_row_safe(src_row, dst_row, table);
+    }
+
+    /// Vertically combine `src_rows` weighted by `weights` into `dst_row`, dispatching to
+    /// `libimg-simd` when [`Self::simd_enabled`] is active.
+    #[inline]
+    pub fn resample_v_row_rgba_f32(
+        &self,
+        src_rows: &[&[[f32; 4]]],
+        dst_row: &mut [[f32; 4]],
+        weights: &[f32],
+    ) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::resample_v_row_rgba_f32(src_rows, dst_row, weights);
+            return;
+        }
+        resample_v_row_safe(src_rows, dst_row, weights);
     }
 
     /// Execute a compiled [`CompiledOpChain`] over an RGBA `f32` image view using
@@ -418,23 +533,19 @@ impl CpuBackend {
         executor.for_each_mut_band(&mut paired, &|ty_idx, (band_pixels, stats)| {
             let ty = ty_idx as u32;
             let row_stride = width as usize;
-            #[cfg(feature = "simd")]
-            if self.simd_enabled
-                && (0..cols).all(|tx| mask.tile_tag(tx, ty).state() == TileState::Full)
-            {
+            if (0..cols).all(|tx| mask.tile_tag(tx, ty).state() == TileState::Full) {
                 let y0 = ty * MASK_TILE_EDGE;
                 if coord_dependent {
                     for (ly, row) in band_pixels.chunks_exact_mut(row_stride).enumerate() {
-                        eval_opchain_span_simd(chain, y0 + (ly as u32), 0, row);
+                        self.eval_opchain_span_inplace(chain, y0 + (ly as u32), 0, row);
                     }
                 } else {
-                    eval_opchain_span_simd(chain, y0, 0, band_pixels);
+                    self.eval_opchain_span_inplace(chain, y0, 0, band_pixels);
                 }
                 stats.tiles_full += cols as usize;
                 stats.pixels_evaluated += band_pixels.len() as u64;
                 return;
             }
-            let _ = coord_dependent;
             for tx in 0..cols {
                 let st = self.process_tile_in_band(tx, ty, mask, chain, band_pixels, row_stride);
                 stats.merge(&st);
@@ -977,28 +1088,97 @@ impl CpuBackend {
 
     /// Execute a [`SpatialOp`] over `src` using the supplied [`TileExecutor`].
     ///
-    /// When [`Self::simd_enabled`] is active, clamped `SeparableGaussian` and `BoxBlur` dispatch
-    /// row kernels through `libimg-simd` and parallelize across `64`-row horizontal bands when
-    /// `executor.max_workers() > 1` and `src.height > 64`. On the safe path (and for other
-    /// spatial ops or border modes), `executor` is unused and execution runs sequentially via
-    /// [`SpatialOp::apply_rgba_f32`].
+    /// `SeparableGaussian`, `BoxBlur`, `BilinearResize`, `BicubicResize`, and `Lanczos3Resize`
+    /// (across all [`BorderMode`]s) dispatch row kernels through `libimg-simd` when
+    /// [`Self::simd_enabled`] is active (or zero-unsafe ring-buffered kernels otherwise) and
+    /// parallelize across horizontal bands when `executor.max_workers() > 1` and output height
+    /// exceeds `64`. Other spatial ops run sequentially via [`SpatialOp::apply_rgba_f32`].
     pub fn execute_spatial_op_f32_with<E: TileExecutor + ?Sized>(
         &self,
         src: &ImageViewF32<'_>,
         op: &SpatialOp,
         executor: &E,
     ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
-        #[cfg(feature = "simd")]
-        if self.simd_enabled
-            && let Some(res) = try_execute_spatial_op_simd(src, op, executor)?
-        {
+        if let Some(res) = self.try_execute_spatial_op_fast(src, op, executor)? {
             return Ok(res);
         }
-        let _ = executor;
         op.apply_rgba_f32(src.width, src.height, src.pixels)
     }
 
-    /// Return the transient scratch working-set bytes allocated inside
+    /// Execute a [`SpatialOp`] consuming an owned RGBA `f32` buffer, avoiding a full-frame
+    /// destination allocation for `Crop`, identity ops, and sequential separable blurs
+    /// (`BoxBlur` / `SeparableGaussian`), and otherwise delegating to
+    /// [`Self::execute_spatial_op_f32_with`].
+    pub fn execute_spatial_op_f32_owned<E: TileExecutor + ?Sized>(
+        &self,
+        width: u32,
+        height: u32,
+        mut pixels: Vec<[f32; 4]>,
+        op: &SpatialOp,
+        executor: &E,
+    ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
+        let _ = ImageViewF32::new(width, height, &pixels)?;
+        let (out_w, out_h) = op.output_dims(width, height)?;
+        match *op {
+            SpatialOp::Crop {
+                x,
+                y,
+                width: cw,
+                height: ch,
+            } => {
+                crop_rgba_f32_in_place(width, height, &mut pixels, (x, y, cw, ch))?;
+                return Ok((out_w, out_h, pixels));
+            }
+            SpatialOp::Flip {
+                horizontal: false,
+                vertical: false,
+            } => return Ok((out_w, out_h, pixels)),
+            SpatialOp::Rotate90 { quarter_turns } if quarter_turns % 4 == 0 => {
+                return Ok((out_w, out_h, pixels));
+            }
+            SpatialOp::BoxBlur { radius, border } => {
+                if radius == 0 {
+                    return Ok((out_w, out_h, pixels));
+                }
+                if executor.max_workers() <= 1 || height <= MASK_TILE_EDGE {
+                    let taps = (2 * radius + 1) as usize;
+                    let kernel = vec![1.0 / (taps as f32); taps];
+                    self.separable_convolve_in_place(
+                        &mut pixels,
+                        width as usize,
+                        height as usize,
+                        &kernel,
+                        border,
+                    )?;
+                    return Ok((out_w, out_h, pixels));
+                }
+            }
+            SpatialOp::SeparableGaussian { sigma, border } => {
+                if sigma == 0.0 {
+                    return Ok((out_w, out_h, pixels));
+                }
+                let kernel = gaussian_kernel_1d(sigma);
+                if kernel.len() == 1 {
+                    return Ok((out_w, out_h, pixels));
+                }
+                if executor.max_workers() <= 1 || height <= MASK_TILE_EDGE {
+                    self.separable_convolve_in_place(
+                        &mut pixels,
+                        width as usize,
+                        height as usize,
+                        &kernel,
+                        border,
+                    )?;
+                    return Ok((out_w, out_h, pixels));
+                }
+            }
+            _ => {}
+        }
+        let view = ImageViewF32::new(width, height, &pixels)?;
+        self.execute_spatial_op_f32_with(&view, op, executor)
+    }
+
+    /// Return a conservative upper bound on transient scratch working-set bytes allocated inside
     /// [`Self::execute_spatial_op_f32_with`] (in addition to `src` and the returned `dst` buffer)
     /// for budget validation prior to allocation.
     pub fn spatial_op_scratch_bytes(
@@ -1010,6 +1190,14 @@ impl CpuBackend {
     ) -> ImgResult<u64> {
         op.validate()?;
         let _ = op.output_dims(src_width, src_height)?;
+        let active_workers_for = |out_h: u32| -> u64 {
+            if max_workers > 1 && out_h > MASK_TILE_EDGE {
+                let band_count = out_h.div_ceil(MASK_TILE_EDGE) as usize;
+                u64::try_from(max_workers.min(band_count)).unwrap_or(u64::MAX)
+            } else {
+                1
+            }
+        };
         let (taps, border): (u64, BorderMode) = match *op {
             SpatialOp::BoxBlur { radius, border } => {
                 if radius == 0 {
@@ -1027,30 +1215,67 @@ impl CpuBackend {
                 }
                 (len, border)
             }
+            SpatialOp::BilinearResize {
+                dst_width,
+                dst_height,
+                ..
+            }
+            | SpatialOp::BicubicResize {
+                dst_width,
+                dst_height,
+                ..
+            }
+            | SpatialOp::Lanczos3Resize {
+                dst_width,
+                dst_height,
+                ..
+            } => {
+                let filter = match op {
+                    SpatialOp::BilinearResize { .. } => ResampleFilter::Bilinear,
+                    SpatialOp::BicubicResize { .. } => ResampleFilter::Bicubic,
+                    _ => ResampleFilter::Lanczos3,
+                };
+                let xt_bytes = ResampleTable::byte_size_estimate(src_width, dst_width, filter)?;
+                let yt_bytes = ResampleTable::byte_size_estimate(src_height, dst_height, filter)?;
+                let ytaps =
+                    ResampleTable::taps_per_pixel_for(src_height, dst_height, filter) as u64;
+                let ring_rows = ytaps.min(u64::from(src_height));
+                let ring_total = ring_rows
+                    .checked_mul(u64::from(dst_width))
+                    .and_then(|px| px.checked_mul(16))
+                    .and_then(|b| b.checked_mul(active_workers_for(dst_height)))
+                    .ok_or_else(|| {
+                        ImgError::overflow("spatial_op_scratch_resample_ring", None, None)
+                    })?;
+                return xt_bytes
+                    .checked_add(yt_bytes)
+                    .and_then(|b| b.checked_add(ring_total))
+                    .ok_or_else(|| {
+                        ImgError::overflow("spatial_op_scratch_resample_total", None, None)
+                    });
+            }
             _ => return Ok(0),
         };
         let row_bytes = u64::from(src_width)
             .checked_mul(16)
             .ok_or_else(|| ImgError::overflow("spatial_op_scratch_row_bytes", None, None))?;
         let sh = u64::from(src_height);
+        let ring_rows = taps.min(sh);
+        let per_worker = ring_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| ImgError::overflow("spatial_op_scratch_ring_bytes", None, None))?;
+        let ring_total = per_worker
+            .checked_mul(active_workers_for(src_height))
+            .ok_or_else(|| ImgError::overflow("spatial_op_scratch_total_bytes", None, None))?;
         if border == BorderMode::Clamp {
-            let ring_rows = taps.min(sh);
-            let per_worker = ring_rows
-                .checked_mul(row_bytes)
-                .ok_or_else(|| ImgError::overflow("spatial_op_scratch_ring_bytes", None, None))?;
-            let active_workers =
-                if self.simd_enabled && max_workers > 1 && src_height > MASK_TILE_EDGE {
-                    let band_count = src_height.div_ceil(MASK_TILE_EDGE) as usize;
-                    u64::try_from(max_workers.min(band_count)).unwrap_or(u64::MAX)
-                } else {
-                    1
-                };
-            per_worker
-                .checked_mul(active_workers)
-                .ok_or_else(|| ImgError::overflow("spatial_op_scratch_total_bytes", None, None))
+            Ok(ring_total)
         } else {
-            sh.checked_mul(row_bytes)
-                .ok_or_else(|| ImgError::overflow("spatial_op_scratch_tmp_bytes", None, None))
+            // Preserve the conservative full-frame upper bound for non-clamp blurs while still
+            // covering multi-worker ring buffers when `active_workers * ring_rows > sh`.
+            let full_tmp = sh
+                .checked_mul(row_bytes)
+                .ok_or_else(|| ImgError::overflow("spatial_op_scratch_tmp_bytes", None, None))?;
+            Ok(ring_total.max(full_tmp))
         }
     }
 
@@ -1110,30 +1335,40 @@ impl CpuBackend {
     }
 }
 
-/// Safe portable horizontal clamped-border 1D convolution fallback for [`CpuBackend::convolve_h_rgba_f32`].
-fn convolve_h_rgba_f32_safe(src_row: &[[f32; 4]], dst_row: &mut [[f32; 4]], kernel: &[f32]) {
-    let n = src_row.len().min(dst_row.len());
-    if n == 0 {
-        return;
+/// Bit-exact lookup table for `f32::from(v) / 255.0` (1 KiB, avoids per-channel `divss`).
+const U8_TO_F32_LUT: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as f32) / 255.0;
+        i += 1;
     }
-    if kernel.is_empty() {
-        dst_row[..n].fill([0.0; 4]);
-        return;
+    table
+};
+
+/// Largest `f32` strictly below `0.5` (`0.5 - 2^-25`). Under IEEE-754 round-to-nearest-even,
+/// `(s + HALF_MINUS_ULP) as u8` matches `s.round() as u8` for every `s in [0.0, 255.0]`
+/// (including `0.49999997 -> 0` and `0.5 -> 1`) without calling `libm::roundf`.
+const HALF_MINUS_ULP: f32 = f32::from_bits(0x3eff_ffff);
+
+#[inline]
+fn quantize_unorm8_fast(v: f32) -> u8 {
+    if v >= 1.0 {
+        255
+    } else if v > 0.0 {
+        (v * 255.0 + HALF_MINUS_ULP) as u8
+    } else {
+        0
     }
-    let radius = (kernel.len() / 2) as isize;
-    let max_x = (src_row.len() - 1) as isize;
-    for (x, out) in dst_row[..n].iter_mut().enumerate() {
-        let mut acc = [0.0f32; 4];
-        let xi = x as isize;
-        for (ki, &w) in kernel.iter().enumerate() {
-            let sx = (xi + (ki as isize) - radius).clamp(0, max_x) as usize;
-            let px = src_row[sx];
-            acc[0] += px[0] * w;
-            acc[1] += px[1] * w;
-            acc[2] += px[2] * w;
-            acc[3] += px[3] * w;
-        }
-        *out = acc;
+}
+
+#[cfg(feature = "simd")]
+#[inline]
+const fn to_simd_border(border: BorderMode) -> libimg_simd::SimdBorder {
+    match border {
+        BorderMode::Clamp => libimg_simd::SimdBorder::Clamp,
+        BorderMode::Zero => libimg_simd::SimdBorder::Zero,
+        BorderMode::Reflect => libimg_simd::SimdBorder::Reflect,
     }
 }
 
@@ -1208,6 +1443,8 @@ fn eval_opchain_span_simd(chain: &CompiledOpChain, y: u32, x_start: u32, row: &m
                         libimg_simd::affine_4x4_rgba_f32(chunk, *matrix, *bias);
                     }
                 }
+                CompiledStage::SrgbToLinear => libimg_simd::srgb_to_linear_rgba_f32(chunk),
+                CompiledStage::LinearToSrgb => libimg_simd::linear_to_srgb_rgba_f32(chunk),
                 _ => chain.eval_stage_span_inplace(idx, y, cx, chunk),
             }
         }
@@ -1248,113 +1485,323 @@ fn eval_single_op_span_simd(op: &Op, y: u32, x_start: u32, span: &mut [[f32; 4]]
         Op::ColorMatrix4x4 { matrix } => {
             libimg_simd::affine_4x4_rgba_f32(span, *matrix, [0.0; 4]);
         }
+        Op::SrgbToLinear => libimg_simd::srgb_to_linear_rgba_f32(span),
+        Op::LinearToSrgb => libimg_simd::linear_to_srgb_rgba_f32(span),
         _ => op.eval_span_inplace(y, x_start, span),
     }
 }
 
-#[cfg(feature = "simd")]
 type SpatialOutput = (u32, u32, Vec<[f32; 4]>);
 
-#[cfg(feature = "simd")]
-fn try_execute_spatial_op_simd<E: TileExecutor + ?Sized>(
-    src: &ImageViewF32<'_>,
-    op: &SpatialOp,
-    executor: &E,
-) -> ImgResult<Option<SpatialOutput>> {
-    let kernel: Vec<f32> = match *op {
-        SpatialOp::BoxBlur {
-            radius,
-            border: BorderMode::Clamp,
-        } => {
-            op.validate()?;
-            let _ = op.output_dims(src.width, src.height)?;
-            if radius == 0 {
-                return Ok(Some((src.width, src.height, src.pixels.to_vec())));
-            }
-            let taps = (2 * radius + 1) as usize;
-            vec![1.0 / (taps as f32); taps]
-        }
-        SpatialOp::SeparableGaussian {
-            sigma,
-            border: BorderMode::Clamp,
-        } => {
-            op.validate()?;
-            let _ = op.output_dims(src.width, src.height)?;
-            if sigma == 0.0 {
-                return Ok(Some((src.width, src.height, src.pixels.to_vec())));
-            }
-            let k = gaussian_kernel_1d(sigma);
-            if k.len() == 1 {
-                return Ok(Some((src.width, src.height, src.pixels.to_vec())));
-            }
-            k
-        }
-        _ => return Ok(None),
-    };
-
-    let sw = src.width as usize;
-    let sh = src.height as usize;
-    let taps = kernel.len();
-    // Clamped source rows for any output row span at most `min(taps, sh)` distinct rows, avoiding
-    // slot collisions while preventing `taps * sw` amplification on ultra-wide strips (`sh < taps`).
-    let ring_rows = taps.min(sh);
-    let ring_len = ring_rows
-        .checked_mul(sw)
-        .ok_or_else(|| ImgError::overflow("separable_blur_ring", None, None))?;
-    let radius = (taps / 2) as isize;
-    let max_y = (sh - 1) as isize;
-    let mut dst = vec![[0.0f32; 4]; sw * sh];
-
-    let process_band = |y_start: usize, dst_band: &mut [[f32; 4]]| {
-        let band_rows = dst_band.len() / sw;
-        let mut ring = vec![[0.0f32; 4]; ring_len];
-        let mut ring_row_y = vec![usize::MAX; ring_rows];
-        let mut row_slots = vec![0usize; taps];
-
-        for local_y in 0..band_rows {
-            let y = (y_start + local_y) as isize;
-            for (ki, slot_out) in row_slots.iter_mut().enumerate() {
-                let sy = (y + (ki as isize) - radius).clamp(0, max_y) as usize;
-                let slot = sy % ring_rows;
-                if ring_row_y[slot] != sy {
-                    libimg_simd::convolve_h_rgba_f32(
-                        &src.pixels[sy * sw..(sy + 1) * sw],
-                        &mut ring[slot * sw..(slot + 1) * sw],
-                        &kernel,
-                    );
-                    ring_row_y[slot] = sy;
+impl CpuBackend {
+    fn try_execute_spatial_op_fast<E: TileExecutor + ?Sized>(
+        &self,
+        src: &ImageViewF32<'_>,
+        op: &SpatialOp,
+        executor: &E,
+    ) -> ImgResult<Option<SpatialOutput>> {
+        match *op {
+            SpatialOp::BoxBlur { radius, border } => {
+                op.validate()?;
+                let _ = op.output_dims(src.width, src.height)?;
+                if radius == 0 {
+                    return Ok(Some((src.width, src.height, src.pixels.to_vec())));
                 }
-                *slot_out = slot;
+                let taps = (2 * radius + 1) as usize;
+                let kernel = vec![1.0 / (taps as f32); taps];
+                self.execute_separable_blur(src, &kernel, border, executor)
+                    .map(Some)
             }
-
-            let dst_row = &mut dst_band[local_y * sw..(local_y + 1) * sw];
-            // Stack array handles all Gaussian kernels (`radius <= 64`, `taps <= 129`) with zero
-            // per-row heap allocation; falls back to `Vec` only for huge `BoxBlur` radii (`> 64`).
-            if taps <= 129 {
-                let mut stack_refs: [&[[f32; 4]]; 129] = [&[]; 129];
-                for (r_out, &slot) in stack_refs[..taps].iter_mut().zip(row_slots.iter()) {
-                    *r_out = &ring[slot * sw..(slot + 1) * sw];
+            SpatialOp::SeparableGaussian { sigma, border } => {
+                op.validate()?;
+                let _ = op.output_dims(src.width, src.height)?;
+                if sigma == 0.0 {
+                    return Ok(Some((src.width, src.height, src.pixels.to_vec())));
                 }
-                libimg_simd::convolve_v_row_rgba_f32(&stack_refs[..taps], dst_row, &kernel);
-            } else {
-                let refs: Vec<&[[f32; 4]]> = row_slots
-                    .iter()
-                    .map(|&slot| &ring[slot * sw..(slot + 1) * sw])
-                    .collect();
-                libimg_simd::convolve_v_row_rgba_f32(&refs, dst_row, &kernel);
+                let kernel = gaussian_kernel_1d(sigma);
+                if kernel.len() == 1 {
+                    return Ok(Some((src.width, src.height, src.pixels.to_vec())));
+                }
+                self.execute_separable_blur(src, &kernel, border, executor)
+                    .map(Some)
             }
+            SpatialOp::BilinearResize {
+                dst_width,
+                dst_height,
+                border,
+            } => self
+                .execute_resample(
+                    src,
+                    (dst_width, dst_height),
+                    ResampleFilter::Bilinear,
+                    border,
+                    executor,
+                )
+                .map(Some),
+            SpatialOp::BicubicResize {
+                dst_width,
+                dst_height,
+                border,
+            } => self
+                .execute_resample(
+                    src,
+                    (dst_width, dst_height),
+                    ResampleFilter::Bicubic,
+                    border,
+                    executor,
+                )
+                .map(Some),
+            SpatialOp::Lanczos3Resize {
+                dst_width,
+                dst_height,
+                border,
+            } => self
+                .execute_resample(
+                    src,
+                    (dst_width, dst_height),
+                    ResampleFilter::Lanczos3,
+                    border,
+                    executor,
+                )
+                .map(Some),
+            _ => Ok(None),
         }
-    };
-
-    if executor.max_workers() > 1 && sh > (MASK_TILE_EDGE as usize) {
-        let rows_per_band = MASK_TILE_EDGE as usize;
-        let mut bands: Vec<&mut [[f32; 4]]> = dst.chunks_mut(rows_per_band * sw).collect();
-        executor.for_each_mut_band(&mut bands, &|band_idx, band| {
-            process_band(band_idx * rows_per_band, band);
-        });
-    } else {
-        process_band(0, &mut dst);
     }
 
-    Ok(Some((src.width, src.height, dst)))
+    #[inline]
+    fn emit_ring_convolve_v(
+        &self,
+        ring: &[[f32; 4]],
+        sw: usize,
+        slots: &[usize],
+        weights: &[f32],
+        dst_row: &mut [[f32; 4]],
+    ) {
+        let active = slots.len();
+        if active <= MAX_STACK_TAPS {
+            let mut stack_refs: [&[[f32; 4]]; MAX_STACK_TAPS] = [&[]; MAX_STACK_TAPS];
+            for (r_out, &slot) in stack_refs[..active].iter_mut().zip(slots.iter()) {
+                *r_out = &ring[slot * sw..(slot + 1) * sw];
+            }
+            self.convolve_v_row_rgba_f32(&stack_refs[..active], dst_row, weights);
+        } else {
+            let refs: Vec<&[[f32; 4]]> = slots
+                .iter()
+                .map(|&slot| &ring[slot * sw..(slot + 1) * sw])
+                .collect();
+            self.convolve_v_row_rgba_f32(&refs, dst_row, weights);
+        }
+    }
+
+    /// In-place sequential separable 2D convolution using a `min(taps, sh)`-row ring buffer.
+    ///
+    /// For odd `taps = 2 * r + 1`, loading `0..min(y + r + 1, sh)` monotonically into `ring`
+    /// ensures every `resolve_border_coord(y + ki - r, sh, border)` stays resident in `ring`
+    /// (since `resolve_border_coord` is 1-Lipschitz and `|y + ki - r| <= y + r`) and `pixels[y]`
+    /// is never read again after being overwritten.
+    fn separable_convolve_in_place(
+        &self,
+        pixels: &mut [[f32; 4]],
+        sw: usize,
+        sh: usize,
+        kernel: &[f32],
+        border: BorderMode,
+    ) -> ImgResult<()> {
+        if sw == 0 || sh == 0 {
+            return Ok(());
+        }
+        let taps = kernel.len();
+        let r = taps / 2;
+        let r_is = r as isize;
+        let ring_rows = taps.min(sh);
+        let ring_len = ring_rows
+            .checked_mul(sw)
+            .ok_or_else(|| ImgError::overflow("separable_blur_ring", None, None))?;
+        let mut ring = vec![[0.0f32; 4]; ring_len];
+        let mut row_slots = vec![0usize; taps];
+        let mut row_ws = vec![0.0f32; taps];
+        let mut loaded_up_to = 0usize;
+
+        for y in 0..sh {
+            let need_end = (y + r + 1).min(sh);
+            while loaded_up_to < need_end {
+                let slot = loaded_up_to % ring_rows;
+                self.convolve_h_border_rgba_f32(
+                    &pixels[loaded_up_to * sw..(loaded_up_to + 1) * sw],
+                    &mut ring[slot * sw..(slot + 1) * sw],
+                    kernel,
+                    border,
+                );
+                loaded_up_to += 1;
+            }
+            let mut active = 0usize;
+            for (ki, &w) in kernel.iter().enumerate() {
+                if let Some(sy) =
+                    resolve_border_coord((y as isize) + (ki as isize) - r_is, sh, border)
+                {
+                    row_slots[active] = sy % ring_rows;
+                    row_ws[active] = w;
+                    active += 1;
+                }
+            }
+            self.emit_ring_convolve_v(
+                &ring,
+                sw,
+                &row_slots[..active],
+                &row_ws[..active],
+                &mut pixels[y * sw..(y + 1) * sw],
+            );
+        }
+        Ok(())
+    }
+
+    fn execute_separable_blur<E: TileExecutor + ?Sized>(
+        &self,
+        src: &ImageViewF32<'_>,
+        kernel: &[f32],
+        border: BorderMode,
+        executor: &E,
+    ) -> ImgResult<SpatialOutput> {
+        let sw = src.width as usize;
+        let sh = src.height as usize;
+        let taps = kernel.len();
+        let ring_rows = taps.min(sh);
+        let ring_len = ring_rows
+            .checked_mul(sw)
+            .ok_or_else(|| ImgError::overflow("separable_blur_ring", None, None))?;
+        let r_is = (taps / 2) as isize;
+        let mut dst = vec![[0.0f32; 4]; sw * sh];
+
+        let process_band = |y_start: usize, dst_band: &mut [[f32; 4]]| {
+            let band_rows = dst_band.len() / sw;
+            let mut ring = vec![[0.0f32; 4]; ring_len];
+            let mut ring_row_y = vec![usize::MAX; ring_rows];
+            let mut row_slots = vec![0usize; taps];
+            let mut row_ws = vec![0.0f32; taps];
+
+            for local_y in 0..band_rows {
+                let y = (y_start + local_y) as isize;
+                let mut active = 0usize;
+                for (ki, &w) in kernel.iter().enumerate() {
+                    if let Some(sy) = resolve_border_coord(y + (ki as isize) - r_is, sh, border) {
+                        let slot = sy % ring_rows;
+                        if ring_row_y[slot] != sy {
+                            self.convolve_h_border_rgba_f32(
+                                &src.pixels[sy * sw..(sy + 1) * sw],
+                                &mut ring[slot * sw..(slot + 1) * sw],
+                                kernel,
+                                border,
+                            );
+                            ring_row_y[slot] = sy;
+                        }
+                        row_slots[active] = slot;
+                        row_ws[active] = w;
+                        active += 1;
+                    }
+                }
+                self.emit_ring_convolve_v(
+                    &ring,
+                    sw,
+                    &row_slots[..active],
+                    &row_ws[..active],
+                    &mut dst_band[local_y * sw..(local_y + 1) * sw],
+                );
+            }
+        };
+
+        let workers = executor.max_workers();
+        if workers > 1 && sh > (MASK_TILE_EDGE as usize) {
+            let rows_per_band = sh.div_ceil(workers).max(MASK_TILE_EDGE as usize);
+            let mut bands: Vec<&mut [[f32; 4]]> = dst.chunks_mut(rows_per_band * sw).collect();
+            executor.for_each_mut_band(&mut bands, &|band_idx, band| {
+                process_band(band_idx * rows_per_band, band);
+            });
+        } else {
+            process_band(0, &mut dst);
+        }
+
+        Ok((src.width, src.height, dst))
+    }
+
+    fn execute_resample<E: TileExecutor + ?Sized>(
+        &self,
+        src: &ImageViewF32<'_>,
+        dst_dims: (u32, u32),
+        filter: ResampleFilter,
+        border: BorderMode,
+        executor: &E,
+    ) -> ImgResult<SpatialOutput> {
+        let (dw_u32, dh_u32) = dst_dims;
+        let x_table = ResampleTable::build(src.width, dw_u32, filter, border)?;
+        let y_table = ResampleTable::build(src.height, dh_u32, filter, border)?;
+        let sw = src.width as usize;
+        let sh = src.height as usize;
+        let dw = dw_u32 as usize;
+        let dh = dh_u32 as usize;
+        let dst_len = dw.checked_mul(dh).ok_or_else(|| {
+            ImgError::overflow(
+                "resample_dst_pixels",
+                Some(u64::from(dw_u32)),
+                Some(u64::from(dh_u32)),
+            )
+        })?;
+        let ytaps = y_table.taps_per_pixel;
+        let ring_rows = ytaps.min(sh);
+        let ring_len = ring_rows
+            .checked_mul(dw)
+            .ok_or_else(|| ImgError::overflow("resample_ring", None, None))?;
+        let mut dst = vec![[0.0f32; 4]; dst_len];
+
+        let process_band = |y_start: usize, dst_band: &mut [[f32; 4]]| {
+            let band_rows = dst_band.len() / dw;
+            let mut ring = vec![[0.0f32; 4]; ring_len];
+            let mut ring_row_y = vec![usize::MAX; ring_rows];
+            let mut active_slots = [0usize; MAX_STACK_TAPS];
+            let mut active_ws = [0.0f32; MAX_STACK_TAPS];
+
+            for local_y in 0..band_rows {
+                let b = (y_start + local_y) * ytaps;
+                let mut active = 0usize;
+                for k in 0..ytaps {
+                    let sy = y_table.indices[b + k] as usize;
+                    if sy < sh {
+                        let slot = sy % ring_rows;
+                        if ring_row_y[slot] != sy {
+                            self.resample_h_rgba_f32(
+                                &src.pixels[sy * sw..(sy + 1) * sw],
+                                &mut ring[slot * dw..(slot + 1) * dw],
+                                &x_table,
+                            );
+                            ring_row_y[slot] = sy;
+                        }
+                        active_slots[active] = slot;
+                        active_ws[active] = y_table.weights[b + k];
+                        active += 1;
+                    }
+                }
+                let mut refs: [&[[f32; 4]]; MAX_STACK_TAPS] = [&[]; MAX_STACK_TAPS];
+                for (r_out, &slot) in refs[..active].iter_mut().zip(&active_slots[..active]) {
+                    *r_out = &ring[slot * dw..(slot + 1) * dw];
+                }
+                self.resample_v_row_rgba_f32(
+                    &refs[..active],
+                    &mut dst_band[local_y * dw..(local_y + 1) * dw],
+                    &active_ws[..active],
+                );
+            }
+        };
+
+        let workers = executor.max_workers();
+        if workers > 1 && dh > (MASK_TILE_EDGE as usize) {
+            let rows_per_band = dh.div_ceil(workers).max(MASK_TILE_EDGE as usize);
+            let mut bands: Vec<&mut [[f32; 4]]> = dst.chunks_mut(rows_per_band * dw).collect();
+            executor.for_each_mut_band(&mut bands, &|band_idx, band| {
+                process_band(band_idx * rows_per_band, band);
+            });
+        } else {
+            process_band(0, &mut dst);
+        }
+
+        Ok((dw_u32, dh_u32, dst))
+    }
 }
