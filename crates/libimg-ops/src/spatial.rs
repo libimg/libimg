@@ -611,7 +611,10 @@ impl ResampleTable {
                 None,
             ));
         }
-        if src_len == ZERO_TAP_INDEX {
+        // Reserve `ZERO_TAP_INDEX` and keep `src_len <= isize::MAX / 2` so `f32`/`f64` tap
+        // coordinates (`i0 + 1`, `left + k`) cannot saturate or overflow `isize` on 32-bit targets
+        // (no `[[f32; 4]]` slice can exceed `isize::MAX / 16` elements).
+        if src_len == ZERO_TAP_INDEX || (src_len as usize) > (isize::MAX as usize) / 2 {
             return Err(ImgError::overflow(
                 "resample_src_len",
                 Some(u64::from(src_len)),

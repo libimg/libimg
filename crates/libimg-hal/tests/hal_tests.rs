@@ -801,3 +801,75 @@ fn cpu_spatial_owned_resample_and_srgb_parity_safe_simd_parallel() {
         }
     }
 }
+
+#[test]
+fn cpu_resample_rejects_zero_and_overflow_dims_before_alloc() {
+    use libimg_core::ImgError;
+    use libimg_ir::ImageViewF32;
+    use libimg_ops::{BorderMode, SpatialOp};
+
+    let px = [[0.25f32, 0.5, 0.75, 1.0]];
+    let view = ImageViewF32::new(1, 1, &px).unwrap();
+    let seq = SequentialExecutor::new();
+    let safe = CpuBackend::new_safe();
+    #[cfg(feature = "simd")]
+    let simd = CpuBackend::new_simd();
+
+    let make_ops = |dst_width: u32, dst_height: u32| {
+        [
+            SpatialOp::BilinearResize {
+                dst_width,
+                dst_height,
+                border: BorderMode::Clamp,
+            },
+            SpatialOp::BicubicResize {
+                dst_width,
+                dst_height,
+                border: BorderMode::Clamp,
+            },
+            SpatialOp::Lanczos3Resize {
+                dst_width,
+                dst_height,
+                border: BorderMode::Clamp,
+            },
+        ]
+    };
+
+    for (dw, dh) in [(u32::MAX, 0), (0, u32::MAX), (0, 0)] {
+        for op in make_ops(dw, dh) {
+            assert!(
+                matches!(
+                    safe.execute_spatial_op_f32_with(&view, &op, &seq),
+                    Err(ImgError::MalformedContainer { .. })
+                ),
+                "safe {op:?}"
+            );
+            #[cfg(feature = "simd")]
+            assert!(
+                matches!(
+                    simd.execute_spatial_op_f32_with(&view, &op, &seq),
+                    Err(ImgError::MalformedContainer { .. })
+                ),
+                "simd {op:?}"
+            );
+        }
+    }
+
+    for op in make_ops(u32::MAX, u32::MAX) {
+        assert!(
+            matches!(
+                safe.execute_spatial_op_f32_with(&view, &op, &seq),
+                Err(ImgError::IntegerOverflow { .. })
+            ),
+            "safe overflow {op:?}"
+        );
+        #[cfg(feature = "simd")]
+        assert!(
+            matches!(
+                simd.execute_spatial_op_f32_with(&view, &op, &seq),
+                Err(ImgError::IntegerOverflow { .. })
+            ),
+            "simd overflow {op:?}"
+        );
+    }
+}

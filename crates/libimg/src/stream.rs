@@ -13,8 +13,10 @@ use libimg_core::{
 };
 use libimg_hal::CpuBackend;
 use libimg_ir::OpChain;
-use libimg_ops::spatial::resolve_border_coord;
-use libimg_ops::{BorderMode, ResampleFilter, ResampleTable, SpatialOp, gaussian_kernel_1d};
+use libimg_ops::spatial::{MAX_STACK_TAPS, resolve_border_coord};
+use libimg_ops::{
+    BorderMode, ResampleFilter, ResampleTable, SpatialOp, ZERO_TAP_INDEX, gaussian_kernel_1d,
+};
 
 #[derive(Clone, Copy)]
 struct WallClock {
@@ -680,7 +682,6 @@ impl StreamPipeline {
         run: &StreamRunSpec<'_>,
         params: (u32, u32, ResampleFilter, BorderMode),
     ) -> ImgResult<StreamReport> {
-        const MAX_STACK_TAPS: usize = 129;
         let (dw_u32, dh_u32, filter, border) = params;
         let pre = self.pre_ops.compile_with_budget(&self.budget)?;
         let post = self.post_ops.compile_with_budget(&self.budget)?;
@@ -710,7 +711,7 @@ impl StreamPipeline {
             for t in 0..taps_y {
                 let idx = table_y.indices[base + t];
                 let w = table_y.weights[base + t];
-                if idx != u32::MAX && w != 0.0 {
+                if idx != ZERO_TAP_INDEX && w != 0.0 {
                     let ry = idx as usize;
                     row_min = row_min.min(ry);
                     row_max_end = row_max_end.max(ry + 1);
@@ -747,7 +748,7 @@ impl StreamPipeline {
             for t in 0..taps_y {
                 let idx = table_y.indices[base + t];
                 let w = table_y.weights[base + t];
-                if idx != u32::MAX && w != 0.0 {
+                if idx != ZERO_TAP_INDEX && w != 0.0 {
                     needed_max = needed_max.max((idx as usize) + 1);
                 }
             }
@@ -787,7 +788,7 @@ impl StreamPipeline {
             for t in 0..taps_y {
                 let idx = table_y.indices[base + t];
                 let w = table_y.weights[base + t];
-                if idx != u32::MAX && w != 0.0 {
+                if idx != ZERO_TAP_INDEX && w != 0.0 {
                     row_refs[active] = &ring[(idx as usize) % ring_len];
                     row_weights[active] = w;
                     active += 1;
@@ -1141,7 +1142,6 @@ fn vert_convolve_1d(
     border: BorderMode,
     dst: &mut [[f32; 4]],
 ) {
-    const MAX_STACK_TAPS: usize = 129;
     let ring_len = view.ring.len();
     let r = ((kernel.len() - 1) / 2) as isize;
     if kernel.len() <= MAX_STACK_TAPS {

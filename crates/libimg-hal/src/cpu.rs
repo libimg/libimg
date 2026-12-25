@@ -1732,24 +1732,34 @@ impl CpuBackend {
         executor: &E,
     ) -> ImgResult<SpatialOutput> {
         let (dw_u32, dh_u32) = dst_dims;
-        let x_table = ResampleTable::build(src.width, dw_u32, filter, border)?;
-        let y_table = ResampleTable::build(src.height, dh_u32, filter, border)?;
+        if src.width == 0 || src.height == 0 || dw_u32 == 0 || dh_u32 == 0 {
+            return Err(ImgError::malformed(
+                "resample dimensions must be strictly positive",
+                None,
+            ));
+        }
         let sw = src.width as usize;
         let sh = src.height as usize;
         let dw = dw_u32 as usize;
         let dh = dh_u32 as usize;
-        let dst_len = dw.checked_mul(dh).ok_or_else(|| {
-            ImgError::overflow(
-                "resample_dst_pixels",
-                Some(u64::from(dw_u32)),
-                Some(u64::from(dh_u32)),
-            )
-        })?;
-        let ytaps = y_table.taps_per_pixel;
+        let dst_len = dw
+            .checked_mul(dh)
+            .filter(|n| n.checked_mul(core::mem::size_of::<[f32; 4]>()).is_some())
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "resample_dst_pixels",
+                    Some(u64::from(dw_u32)),
+                    Some(u64::from(dh_u32)),
+                )
+            })?;
+        let ytaps = ResampleTable::taps_per_pixel_for(src.height, dh_u32, filter);
         let ring_rows = ytaps.min(sh);
         let ring_len = ring_rows
             .checked_mul(dw)
+            .filter(|n| n.checked_mul(core::mem::size_of::<[f32; 4]>()).is_some())
             .ok_or_else(|| ImgError::overflow("resample_ring", None, None))?;
+        let x_table = ResampleTable::build(src.width, dw_u32, filter, border)?;
+        let y_table = ResampleTable::build(src.height, dh_u32, filter, border)?;
         let mut dst = vec![[0.0f32; 4]; dst_len];
 
         let process_band = |y_start: usize, dst_band: &mut [[f32; 4]]| {

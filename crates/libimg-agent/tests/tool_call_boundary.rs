@@ -1093,6 +1093,41 @@ fn mcp_rejects_bomb_budgets_and_never_escalates_server_budget() {
         "run resize bomb",
     );
 
+    // 1x129 -> 4096x1 lanczos3_resize: in + src_f32 + dst_f32 (~68 KiB) fits in 256 KiB,
+    // but the 129-row resample ring + tap tables (~8.25 MiB) must trigger BUDGET_EXCEEDED
+    // in both `plan` and `run`.
+    let tall_path = dir.path().join("tall_1x129.png");
+    write_image(
+        &tall_path,
+        &make_image(1, 129, PixelFormat::GRAY8, 17),
+        CodecFormat::Png,
+    );
+    let scratch_bomb = single_op_dag(
+        "lanczos3_resize",
+        json!({ "dst_width": 4096, "dst_height": 1 }),
+        false,
+        json!({ "path": tall_path.to_str().unwrap() }),
+    );
+    let tight_ctx = AgentContext::new(ResourceBudget {
+        max_live_bytes: 256 * 1024,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let spr = mcp_call(&tight_ctx, "plan", json!({ "dag": scratch_bomb }));
+    let spsc = assert_tool_ok(&spr, "plan lanczos3 scratch bomb");
+    assert_eq!(spsc["verdict"]["status"], "fail");
+    let scratch_doc: DagDocument = serde_json::from_value(scratch_bomb).unwrap();
+    let run_err = run_dag_path(
+        &scratch_doc,
+        Some(&tall_path),
+        Some(&never_out),
+        Some("png"),
+        &tight_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(run_err.code.as_ref(), "BUDGET_EXCEEDED", "got {run_err:?}");
+    assert!(!never_out.exists(), "lanczos3 scratch bomb wrote output");
+
     // Zero / negative budget overrides rejected cleanly.
     for bad_budget in [
         json!({ "path": small_str, "max_width": 0 }),
@@ -1226,9 +1261,11 @@ fn cli_plan_dry_run_cost_accuracy_matches_formula_and_execution() {
     let in_px = 65u64 * 33;
     let out_px = 20u64 * 15;
     let bpp = cli_plan.input_spec.format.bytes_per_pixel().unwrap() as u64;
-    let expected_peak = in_px * bpp + 32 * in_px; // box_blur holds in_raster + src_f32 + dst_f32
+    // box_blur(radius=2, clamp) holds in_raster + src_f32 + dst_f32 + 5-row ring scratch.
+    let blur_scratch = 5u64 * 65 * 16;
+    let expected_peak = in_px * bpp + 32 * in_px + blur_scratch;
     let expected_total =
-        in_px * bpp + 16 * in_px + 32 * in_px + 16 * (in_px + out_px) + out_px * bpp;
+        in_px * bpp + 16 * in_px + 32 * in_px + blur_scratch + 16 * (in_px + out_px) + out_px * bpp;
     assert_eq!(cli_plan.peak_live_bytes, expected_peak);
     assert_eq!(cli_plan.total_alloc_bytes, expected_total);
     assert!(cli_plan.total_alloc_bytes >= cli_plan.peak_live_bytes);
@@ -1500,7 +1537,7 @@ proptest! {
 
     #[test]
     fn prop_mcp_arbitrary_llm_op_params_never_panic_or_exceed_cap(
-        op_idx in 0usize..36,
+        op_idx in 0usize..38,
         params in arb_llm_json_value(),
         binary in any::<bool>(),
         w in prop::sample::select(vec![0u32, 1, 13, 65, u32::MAX]),
@@ -1567,13 +1604,23 @@ proptest! {
         let plan = dry_run_bytes(&doc, None, &ctx).unwrap();
         let in_px = u64::from(w) * u64::from(h);
         let out_px = u64::from(rw) * u64::from(rh);
+        let blur_scratch = if radius == 0 {
+            0
+        } else {
+            (u64::from(radius) * 2 + 1).min(u64::from(h)) * u64::from(w) * 16
+        };
         prop_assert_eq!(plan.fusion_plan.raw_op_count, n_point + 2);
         prop_assert_eq!(plan.fusion_plan.fused_stage_count, 3);
         prop_assert_eq!(plan.halo_plan.total_halo_radius, (radius, radius));
-        prop_assert_eq!(plan.peak_live_bytes, in_px * 4 + 32 * in_px);
+        prop_assert_eq!(plan.peak_live_bytes, in_px * 4 + 32 * in_px + blur_scratch);
         prop_assert_eq!(
             plan.total_alloc_bytes,
-            in_px * 4 + 16 * in_px + 32 * in_px + 16 * (in_px + out_px) + out_px * 4
+            in_px * 4
+                + 16 * in_px
+                + 32 * in_px
+                + blur_scratch
+                + 16 * (in_px + out_px)
+                + out_px * 4
         );
         prop_assert!(plan.total_alloc_bytes >= plan.peak_live_bytes);
         prop_assert_eq!(

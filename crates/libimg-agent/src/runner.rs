@@ -7,7 +7,7 @@ use libimg_core::{
     AlphaMode, BitDepth, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec, ImgError,
     PixelFormat, ResourceBudget, SampleType,
 };
-use libimg_hal::ExecutionStats;
+use libimg_hal::{CpuBackend, ExecutionStats};
 use libimg_io::{FileSource, IoSnapshot};
 use libimg_ir::{
     AlphaPrecision, ImageViewF32, ImageViewF32Mut, Mask, OpChain, convolve, gaussian_blur, unsharp,
@@ -305,10 +305,17 @@ pub fn run_dag_path(
                         AgentError::from(ImgError::overflow("spatial_dst_bytes", None, None))
                             .with_node_id(&node.id)
                     })?;
-                    let total_f32 = src_f32.checked_add(dst_f32).ok_or_else(|| {
-                        AgentError::from(ImgError::overflow("spatial_total_bytes", None, None))
-                            .with_node_id(&node.id)
-                    })?;
+                    let scratch = ctx
+                        .backend()
+                        .spatial_op_scratch_bytes(in_img.spec.width, in_img.spec.height, sp, 1)
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    let total_f32 = src_f32
+                        .checked_add(dst_f32)
+                        .and_then(|v| v.checked_add(scratch))
+                        .ok_or_else(|| {
+                            AgentError::from(ImgError::overflow("spatial_total_bytes", None, None))
+                                .with_node_id(&node.id)
+                        })?;
                     let in_bytes = in_img.spec.buffer_bytes_u64().map_err(AgentError::from)?;
                     ctx.budget()
                         .check_alloc_bytes(in_bytes.saturating_add(total_f32))
@@ -894,17 +901,23 @@ fn resize_decoded(
     spec.color = decoded.spec.color.clone();
     let out_bytes = spec.buffer_bytes_u64().map_err(AgentError::from)?;
 
-    let alloc_total = src_f32.saturating_add(dst_f32).saturating_add(out_bytes);
-    budget
-        .check_alloc_bytes(dec_bytes.saturating_add(alloc_total))
-        .map_err(AgentError::from)?;
-
-    let rgba = decoded.to_rgba_f32().map_err(AgentError::from)?;
     let sp = SpatialOp::BilinearResize {
         dst_width: dst_w,
         dst_height: dst_h,
         border: libimg_ops::BorderMode::Clamp,
     };
+    let scratch = CpuBackend::new_safe()
+        .spatial_op_scratch_bytes(decoded.spec.width, decoded.spec.height, &sp, 1)
+        .map_err(AgentError::from)?;
+    let alloc_total = src_f32
+        .saturating_add(dst_f32)
+        .saturating_add(scratch)
+        .saturating_add(out_bytes);
+    budget
+        .check_alloc_bytes(dec_bytes.saturating_add(alloc_total))
+        .map_err(AgentError::from)?;
+
+    let rgba = decoded.to_rgba_f32().map_err(AgentError::from)?;
     let (rw, rh, resized) = sp
         .apply_rgba_f32(decoded.spec.width, decoded.spec.height, &rgba)
         .map_err(AgentError::from)?;
@@ -953,4 +966,23 @@ fn encode_base64(input: &[u8]) -> String {
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_decoded_budgets_resample_scratch() {
+        // 1x2 RGBA8 -> 4096x1: dec(8) + src_f32(32) + dst_f32(65_536) + out(16_384) = 81_960 B,
+        // which fits in 90_000 B, but bilinear ring + x_table scratch adds ~196 KiB.
+        let spec = ImageSpec::new(1, 2, PixelFormat::RGBA8).unwrap();
+        let img = DecodedImage::new(spec, DecodeCapabilities::default(), vec![128u8; 8]).unwrap();
+        let budget = ResourceBudget {
+            max_live_bytes: 90_000,
+            ..ResourceBudget::default()
+        };
+        let err = resize_decoded(&img, 4096, 1, &budget).unwrap_err();
+        assert_eq!(err.code.as_ref(), "BUDGET_EXCEEDED", "got {err:?}");
+    }
 }

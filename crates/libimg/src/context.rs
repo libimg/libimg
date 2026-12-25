@@ -320,8 +320,9 @@ impl ImgContext {
             (SampleType::U8, ChannelLayout::Rgba) => self.backend.rgba_u8_to_f32(src, dst),
             (SampleType::U8, ChannelLayout::Rgb) => self.backend.rgb_u8_to_rgba_f32(src, dst),
             (SampleType::U16, ChannelLayout::Rgb) => {
-                let scale =
-                    f32::from((1u32 << spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+                let scale = f32::from(
+                    (1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16,
+                );
                 let inv = 1.0 / scale;
                 let (chunks, _) = src.as_chunks::<6>();
                 for (c, out) in chunks.iter().zip(dst.iter_mut()) {
@@ -334,8 +335,9 @@ impl ImgContext {
                 }
             }
             (SampleType::U16, ChannelLayout::Rgba) => {
-                let scale =
-                    f32::from((1u32 << spec.format.bit_depth.bits()).saturating_sub(1) as u16);
+                let scale = f32::from(
+                    (1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16,
+                );
                 let inv = 1.0 / scale;
                 let (chunks, _) = src.as_chunks::<8>();
                 for (c, out) in chunks.iter().zip(dst.iter_mut()) {

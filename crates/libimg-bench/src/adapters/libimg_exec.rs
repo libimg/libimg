@@ -191,10 +191,12 @@ pub(super) fn execute_libimg_with_simd(
             .iter()
             .all(|n| matches!(n.op.as_str(), "decode" | "opchain" | "sink_memory"));
 
+        let mut has_pipeline_stage = false;
         for node in &test.operation.nodes {
             match node.op.as_str() {
                 "decode" | "sink_memory" | "convert_f32" => {}
                 "opchain" => {
+                    has_pipeline_stage = true;
                     let chain = build_bench_opchain();
                     for op in &chain.ops {
                         pipeline = pipeline.op(op.clone());
@@ -205,6 +207,7 @@ pub(super) fn execute_libimg_with_simd(
                     }
                 }
                 "blur" => {
+                    has_pipeline_stage = true;
                     let sigma = node
                         .params
                         .get("sigma")
@@ -213,12 +216,14 @@ pub(super) fn execute_libimg_with_simd(
                     pipeline = pipeline.gaussian_blur(sigma);
                 }
                 "crop" => {
+                    has_pipeline_stage = true;
                     let (cx, cy, cw, ch) = resolve_crop_rect(node, w, h);
                     pipeline = pipeline.crop(cx, cy, cw, ch);
                     w = cw;
                     h = ch;
                 }
                 "resize" => {
+                    has_pipeline_stage = true;
                     let (nw, nh) = resolve_resize_dims(node, w, h);
                     pipeline = pipeline.resize(nw, nh);
                     w = nw;
@@ -228,7 +233,13 @@ pub(super) fn execute_libimg_with_simd(
             }
         }
 
-        let out_img = pipeline.run()?;
+        let out_img = if has_pipeline_stage {
+            pipeline.run()?
+        } else {
+            // Standalone `convert_f32` has no `Pipeline` stage; preserve its `f32` round-trip.
+            let rgba = ctx.image_to_rgba_f32(&decoded)?;
+            ctx.image_from_rgba_f32(decoded.spec.clone(), decoded.capabilities, &rgba)?
+        };
 
         let (fusion_speedup, dram_amplification) =
             if produce_oracle_output && let Some((chain, compiled)) = compiled_for_fusion {

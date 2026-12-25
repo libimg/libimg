@@ -6,6 +6,7 @@ use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec,
     PixelFormat, ResourceBudget, SampleType, SeekTier,
 };
+use libimg_hal::CpuBackend;
 use libimg_io::{ByteSource, FileSource, RangeCoalescer, SliceSource};
 use libimg_ir::CompiledDagStage;
 use schemars::JsonSchema;
@@ -443,7 +444,8 @@ fn compute_stage_summary(
                     overflowed = true;
                     u64::MAX
                 });
-                // Spatial holds `current_img` + `src_rgba` (16 B/px) + `dst_rgba` (16 B/px).
+                // Spatial holds `current_img` + `src_rgba` (16 B/px) + `dst_rgba` (16 B/px) +
+                // transient separable ring/tap-table scratch.
                 let src_f32 = src_px.checked_mul(16).unwrap_or_else(|| {
                     overflowed = true;
                     u64::MAX
@@ -452,10 +454,19 @@ fn compute_stage_summary(
                     overflowed = true;
                     u64::MAX
                 });
-                let total_f32 = src_f32.checked_add(dst_f32).unwrap_or_else(|| {
-                    overflowed = true;
-                    u64::MAX
-                });
+                let scratch = CpuBackend::new_safe()
+                    .spatial_op_scratch_bytes(iw, ih, sp, 1)
+                    .unwrap_or_else(|_| {
+                        overflowed = true;
+                        u64::MAX
+                    });
+                let total_f32 = src_f32
+                    .checked_add(dst_f32)
+                    .and_then(|v| v.checked_add(scratch))
+                    .unwrap_or_else(|| {
+                        overflowed = true;
+                        u64::MAX
+                    });
                 (rw, rh, total_f32, total_f32)
             }
             ParsedDagOp::PorterDuff(_, _) => {

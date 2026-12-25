@@ -804,8 +804,14 @@ impl<'a> Pipeline<'a> {
                     if (nw, nh) != (cur_w, cur_h) {
                         cached_full_mask = None;
                     }
-                    let (out_w, out_h, next) =
+                    let (out_w, out_h, mut next) =
                         executor.execute_spatial_owned(backend, cur_w, cur_h, cur, op)?;
+                    // Release excess capacity retained by in-place `Crop` so later stages and
+                    // final packing match `cpu_peak_live_bytes` resetting `cur_f32 = dst_f32`
+                    // (`cur_f32 + dst_f32` is already budgeted for this stage).
+                    if matches!(op, SpatialOp::Crop { .. }) && next.capacity() > next.len() {
+                        next.shrink_to_fit();
+                    }
                     cur = next;
                     cur_w = out_w;
                     cur_h = out_h;
@@ -1024,4 +1030,100 @@ fn full_mask_tag_bytes(cols: u32, rows: u32) -> ImgResult<u64> {
     cols.checked_mul(rows)
         .and_then(|tiles| tiles.checked_mul(4))
         .ok_or_else(|| ImgError::overflow("pipeline_mask_tag_bytes", Some(cols), Some(rows)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use libimg_core::{DecodeCapabilities, PixelFormat};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingExecutor {
+        inner: SequentialExecutor,
+        owned_inputs: Mutex<Vec<(&'static str, usize, usize)>>,
+    }
+
+    impl PipelineExecutor for RecordingExecutor {
+        fn max_workers(&self) -> usize {
+            TileExecutor::max_workers(&self.inner)
+        }
+
+        fn execute_opchain(
+            &self,
+            backend: CpuBackend,
+            view: &mut ImageViewF32Mut<'_>,
+            mask: &Mask,
+            compiled: &CompiledOpChain,
+        ) -> ImgResult<ExecutionStats> {
+            self.inner.execute_opchain(backend, view, mask, compiled)
+        }
+
+        fn execute_spatial(
+            &self,
+            backend: CpuBackend,
+            src: &ImageViewF32<'_>,
+            op: &SpatialOp,
+        ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
+            self.inner.execute_spatial(backend, src, op)
+        }
+
+        fn execute_spatial_owned(
+            &self,
+            backend: CpuBackend,
+            src_width: u32,
+            src_height: u32,
+            src: Vec<[f32; 4]>,
+            op: &SpatialOp,
+        ) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
+            self.owned_inputs
+                .lock()
+                .unwrap()
+                .push((op.id(), src.len(), src.capacity()));
+            self.inner
+                .execute_spatial_owned(backend, src_width, src_height, src, op)
+        }
+
+        fn blend_masked(
+            &self,
+            backend: CpuBackend,
+            base: &mut ImageViewF32Mut<'_>,
+            processed: &ImageViewF32<'_>,
+            mask: &Mask,
+        ) -> ImgResult<ExecutionStats> {
+            self.inner.blend_masked(backend, base, processed, mask)
+        }
+    }
+
+    #[test]
+    fn non_leading_crop_shrinks_capacity_before_next_stage() {
+        // 200x200 Gray8: 640 KB RGBA f32. Budget of 720 KB fits `invert` (640 KB),
+        // `crop(10x10)` (640 KB + 1.6 KB), `resize(200x200)` (1.6 KB + 640 KB + ~13 KB scratch),
+        // and pack (680 KB), but would be exceeded (~1.28 MB) if `crop` retained 40_000 capacity.
+        let budget = ResourceBudget {
+            max_live_bytes: 720_000,
+            ..ResourceBudget::default()
+        };
+        let ctx = ImgContext::new(budget).unwrap();
+        let spec = ImageSpec::new(200, 200, PixelFormat::GRAY8).unwrap();
+        let img =
+            DecodedImage::new(spec, DecodeCapabilities::default(), vec![64u8; 200 * 200]).unwrap();
+        let pipe = ctx
+            .pipeline(&img)
+            .invert()
+            .crop(0, 0, 10, 10)
+            .resize(200, 200);
+        let plan = pipe.compile_plan(ctx.budget()).unwrap();
+        let rec = RecordingExecutor::default();
+        let (out, stats) = pipe.run_cpu(&ctx, plan, &rec).unwrap();
+        assert_eq!(out.dimensions(), (200, 200));
+        assert_eq!(stats.spatial_passes, 2);
+        let seen = rec.owned_inputs.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![("crop", 40_000, 40_000), ("bilinear_resize", 100, 100)]
+        );
+    }
 }
