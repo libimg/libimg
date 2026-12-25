@@ -98,8 +98,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg
   its `WgpuBackend`). This prevents a data race in the Khronos Vulkan loader
   where `loader_get_icd_and_device` walks the global instance/ICD/device lists
   concurrently with `vkEnumeratePhysicalDevices` unloading unused ICDs or
-  `vkCreateDevice`/`vkDestroyDevice` mutating those lists. Shader validation,
-  pipeline compilation, and GPU command execution remain parallel.
+  `vkCreateDevice`/`vkDestroyDevice` mutating those lists. (The lock covers only
+  `libimg-wgpu`'s own instances within a process; external Vulkan or `wgpu`
+  instances created concurrently by an embedding host remain outside it.) Shader
+  validation, pipeline compilation, and GPU command execution remain parallel.
 - **`H11` header-abort latency:** When the `timing` pass runs, `libimg-bench`
   records the median per-iteration `abort_latency_ns` across the warmed-up
   Pass 1 samples (falling back to the single-shot oracle/memory measurement only
