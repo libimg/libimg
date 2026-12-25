@@ -124,10 +124,10 @@ impl PorterDuff {
             return out;
         }
         [
-            coverage.mul_add(out[0] - dst[0], dst[0]),
-            coverage.mul_add(out[1] - dst[1], dst[1]),
-            coverage.mul_add(out[2] - dst[2], dst[2]),
-            coverage.mul_add(out[3] - dst[3], dst[3]),
+            crate::lerp_f32(dst[0], out[0], coverage),
+            crate::lerp_f32(dst[1], out[1], coverage),
+            crate::lerp_f32(dst[2], out[2], coverage),
+            crate::lerp_f32(dst[3], out[3], coverage),
         ]
     }
 

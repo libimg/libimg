@@ -729,10 +729,18 @@ impl StreamPipeline {
                     _ => [0.0; 4],
                 };
                 let mut out = [0.0f32; 4];
+                let lerp = |a: f32, b: f32, t: f32| {
+                    let diff = b - a;
+                    if diff.is_finite() {
+                        t.mul_add(diff, a)
+                    } else {
+                        (1.0 - t).mul_add(a, t * b)
+                    }
+                };
                 for c in 0..4 {
-                    let top = fx.mul_add(p10[c] - p00[c], p00[c]);
-                    let bot = fx.mul_add(p11[c] - p01[c], p01[c]);
-                    out[c] = fy.mul_add(bot - top, top);
+                    let top = lerp(p00[c], p10[c], fx);
+                    let bot = lerp(p01[c], p11[c], fx);
+                    out[c] = lerp(top, bot, fy);
                 }
                 *out_px = out;
             }

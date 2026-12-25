@@ -12,7 +12,9 @@ libimg-core.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+half.workspace = true
 libimg-test.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

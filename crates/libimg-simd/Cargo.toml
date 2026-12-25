@@ -12,3 +12,6 @@ description = "Isolated, zero-allocation, zero-I/O SIMD pixel, mask, and horizon
 # `#![deny(unsafe_op_in_unsafe_fn)]` and `#![forbid(clippy::undocumented_unsafe_blocks)]`
 # with zero external dependencies, zero parsing, zero I/O, and zero heap allocation.
 [dependencies]
+
+[dev-dependencies]
+proptest.workspace = true

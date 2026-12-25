@@ -472,9 +472,9 @@ impl SpatialOp {
                         let p11 = sample_px(src, sw, sh, x1, y1, border);
                         let mut out = [0.0f32; 4];
                         for c in 0..4 {
-                            let top = fx.mul_add(p10[c] - p00[c], p00[c]);
-                            let bot = fx.mul_add(p11[c] - p01[c], p01[c]);
-                            out[c] = fy.mul_add(bot - top, top);
+                            let top = crate::lerp_f32(p00[c], p10[c], fx);
+                            let bot = crate::lerp_f32(p01[c], p11[c], fx);
+                            out[c] = crate::lerp_f32(top, bot, fy);
                         }
                         dst[dy * dw + dx] = out;
                     }
@@ -701,7 +701,7 @@ pub fn resolve_border_coord(i: isize, len: usize, mode: BorderMode) -> Option<us
     }
     match mode {
         BorderMode::Zero => None,
-        BorderMode::Clamp => Some(i.clamp(0, (len - 1) as isize) as usize),
+        BorderMode::Clamp => Some(if i < 0 { 0 } else { len - 1 }),
         BorderMode::Reflect => {
             if len == 1 {
                 return Some(0);

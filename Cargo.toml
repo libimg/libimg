@@ -63,6 +63,7 @@ libimg-wgpu = { path = "crates/libimg-wgpu" }
 naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 png = "0.18"
 pollster = { version = "0.4", default-features = false }
+proptest = "1.12"
 pyo3 = "0.30"
 ravif = { version = "0.13", default-features = false }
 rayon = "1.12"

@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
-use libimg_core::{BudgetKind, ImgError, ResourceBudget, SampleType};
+use libimg_core::{
+    BudgetKind, ImgError, OpDescriptor, OpParameterKind, ResourceBudget, SampleType,
+};
 use libimg_ir::{
     AlphaPrecision, DagGraph, DagNode, Mask, Op, OpChain, RectU32, StencilMode, StencilSpec,
     difference, dilate, erode, feather_gaussian, from_rect, from_rects, intersect, invert, union,
@@ -587,10 +589,11 @@ impl DagDocument {
         let mut parsed_nodes = Vec::with_capacity(self.nodes.len());
         for &idx in &topo_order {
             let node = &self.nodes[idx];
-            if ctx.ops().get(&node.op).is_none() {
+            let Some(desc) = ctx.ops().get(&node.op) else {
                 return Err(AgentError::unknown_op(&node.id, &node.op));
-            }
+            };
             let parsed_op = parse_node_op(node)?;
+            validate_descriptor_params(node, desc)?;
             let eff_inputs = &effective_input_ids[idx];
             match &parsed_op {
                 ParsedDagOp::PorterDuff(_, _) => {
@@ -1023,6 +1026,122 @@ fn parse_node_op(node: &DagNodeSpec) -> AgentResult<ParsedDagOp> {
     }?;
 
     Ok(parsed)
+}
+
+/// Enforce parameter bounds advertised by `OpRegistry::to_json_schema` so the
+/// DAG/MCP validation boundary stays consistent with published `OpDescriptor` schemas
+/// (e.g. `exposure.ev` in `[-20.0, 20.0]`).
+fn validate_descriptor_params(node: &DagNodeSpec, desc: &OpDescriptor) -> AgentResult<()> {
+    for param in &desc.parameters {
+        let Some(val) = node.params.get(&param.name) else {
+            if param.required {
+                return Err(AgentError::schema_invalid(
+                    format!(
+                        "node `{}` missing required parameter `{}`",
+                        node.id, param.name
+                    ),
+                    Some(node.id.clone()),
+                    None,
+                ));
+            }
+            continue;
+        };
+        match &param.kind {
+            OpParameterKind::Float { min, max, .. } => {
+                let Some(f) = val.as_f64() else {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "node `{}` parameter `{}` must be a finite number",
+                            node.id, param.name
+                        ),
+                        Some(node.id.clone()),
+                        None,
+                    ));
+                };
+                if !f.is_finite() || f < *min || f > *max {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "node `{}` parameter `{}` ({f}) is outside schema range [{min}, {max}]",
+                            node.id, param.name
+                        ),
+                        Some(node.id.clone()),
+                        Some(format!("Provide `{}` within [{min}, {max}].", param.name)),
+                    ));
+                }
+            }
+            OpParameterKind::Int { min, max, .. } => {
+                let Some(n) = val.as_i64() else {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "node `{}` parameter `{}` must be an integer in [{min}, {max}]",
+                            node.id, param.name
+                        ),
+                        Some(node.id.clone()),
+                        None,
+                    ));
+                };
+                if n < *min || n > *max {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "node `{}` parameter `{}` ({n}) is outside schema range [{min}, {max}]",
+                            node.id, param.name
+                        ),
+                        Some(node.id.clone()),
+                        Some(format!("Provide `{}` within [{min}, {max}].", param.name)),
+                    ));
+                }
+            }
+            OpParameterKind::Bool { .. } => {
+                if !val.is_boolean() {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "node `{}` parameter `{}` must be a boolean",
+                            node.id, param.name
+                        ),
+                        Some(node.id.clone()),
+                        None,
+                    ));
+                }
+            }
+            OpParameterKind::Enum { variants, .. } => {
+                let Some(s) = val.as_str() else {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "node `{}` parameter `{}` must be a string",
+                            node.id, param.name
+                        ),
+                        Some(node.id.clone()),
+                        None,
+                    ));
+                };
+                if !variants.iter().any(|v| v == s) {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "node `{}` parameter `{}` (`{s}`) is not one of: {}",
+                            node.id,
+                            param.name,
+                            variants.join(", ")
+                        ),
+                        Some(node.id.clone()),
+                        None,
+                    ));
+                }
+            }
+            OpParameterKind::String { .. } => {
+                if !val.is_string() {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "node `{}` parameter `{}` must be a string",
+                            node.id, param.name
+                        ),
+                        Some(node.id.clone()),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reject_unknown_keys(

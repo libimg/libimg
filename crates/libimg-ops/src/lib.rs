@@ -372,6 +372,19 @@ impl Op {
     }
 }
 
+/// Linearly interpolate between `a` and `b` for `t` in `[0.0, 1.0]` without overflowing
+/// or emitting `NaN` when `b - a` overflows `f32` (e.g. opposite-sign `±f32::MAX`).
+/// Preserves bit-identical `t.mul_add(b - a, a)` whenever `b - a` is finite.
+#[inline]
+pub(crate) fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    let diff = b - a;
+    if diff.is_finite() {
+        t.mul_add(diff, a)
+    } else {
+        (1.0 - t).mul_add(a, t * b)
+    }
+}
+
 pub(crate) fn checked_tile_needed(
     w: usize,
     h: usize,

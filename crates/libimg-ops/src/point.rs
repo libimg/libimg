@@ -366,7 +366,7 @@ pub fn eval_lut1d_scalar(table: &[f32], x: f32) -> f32 {
     let lo = (scaled as usize).min(max_idx - 1);
     let hi = lo + 1;
     let frac = (scaled - (lo as f32)).clamp(0.0, 1.0);
-    frac.mul_add(table[hi] - table[lo], table[lo])
+    crate::lerp_f32(table[lo], table[hi], frac)
 }
 
 #[inline]
