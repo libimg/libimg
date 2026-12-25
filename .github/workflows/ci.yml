@@ -148,4 +148,4 @@ jobs:
         run: cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown
 
       - name: Run full workspace test suite
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
