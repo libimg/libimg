@@ -221,10 +221,8 @@ pub fn eval_dither(x: u32, y: u32, levels: u16, seed: u64, px: [f32; 4]) -> [f32
     let u = ((h & 0xFFFF) as f32) / 65535.0 - 0.5;
     let mut out = [0.0f32; 4];
     for c in 0..4 {
-        out[c] = (px[c].clamp(0.0, 1.0) * scale + u)
-            .round()
-            .clamp(0.0, scale)
-            * inv_scale;
+        let rounded = (px[c].clamp(0.0, 1.0) * scale + u).round();
+        out[c] = crate::point::clamp_f32(rounded, 0.0, scale) * inv_scale;
     }
     out
 }

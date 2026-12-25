@@ -386,8 +386,8 @@ fn push_and_collapse(stages: &mut Vec<CompiledStage>, luts: &mut Vec<Vec<f32>>, 
             let mut min = [0.0f32; 4];
             let mut max = [0.0f32; 4];
             for c in 0..4 {
-                min[c] = a1[c].clamp(a2[c], b2[c]);
-                max[c] = b1[c].clamp(a2[c], b2[c]);
+                min[c] = point::clamp_f32(a1[c], a2[c], b2[c]);
+                max[c] = point::clamp_f32(b1[c], a2[c], b2[c]);
             }
             *prev = CompiledStage::Clamp { min, max };
             return;

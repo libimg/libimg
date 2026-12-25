@@ -210,13 +210,29 @@ pub fn eval_fma(mul: [f32; 4], add: [f32; 4], px: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Clamp `x` to `[min, max]` with the exact semantics of [`f32::clamp`] (preserving `NaN` and
+/// signed zero, and panicking when `!(min <= max)`), using a static panic message so callers do
+/// not pull `<f32 as Debug>` and `core::num::flt2dec` into size-constrained WASM builds.
+#[inline]
+pub fn clamp_f32(x: f32, min: f32, max: f32) -> f32 {
+    assert!(min <= max, "clamp: min > max, or either was NaN");
+    let mut out = x;
+    if out < min {
+        out = min;
+    }
+    if out > max {
+        out = max;
+    }
+    out
+}
+
 #[inline]
 pub fn eval_clamp(min: [f32; 4], max: [f32; 4], px: [f32; 4]) -> [f32; 4] {
     [
-        px[0].clamp(min[0], max[0]),
-        px[1].clamp(min[1], max[1]),
-        px[2].clamp(min[2], max[2]),
-        px[3].clamp(min[3], max[3]),
+        clamp_f32(px[0], min[0], max[0]),
+        clamp_f32(px[1], min[1], max[1]),
+        clamp_f32(px[2], min[2], max[2]),
+        clamp_f32(px[3], min[3], max[3]),
     ]
 }
 
@@ -416,6 +432,45 @@ mod tests {
         assert!(validate_clamp([0.8; 4], [0.2; 4]).is_err());
         assert!(validate_color_matrix_3x3(&[[f32::INFINITY; 3]; 3]).is_err());
         assert!(validate_color_matrix_4x4(&[[f32::NAN; 4]; 4]).is_err());
+    }
+
+    #[test]
+    fn clamp_f32_matches_std_nan_and_signed_zero() {
+        for x in [
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            0.5,
+            1.0,
+            2.0,
+            f32::INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ] {
+            for (lo, hi) in [(-0.0, 0.0), (0.0, 1.0), (-0.5, 0.5), (0.25, 0.25)] {
+                let got = clamp_f32(x, lo, hi);
+                let exp = x.clamp(lo, hi);
+                if exp.is_nan() {
+                    assert!(got.is_nan());
+                    assert_eq!(got.to_bits(), exp.to_bits());
+                } else {
+                    assert_eq!(got.to_bits(), exp.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "clamp: min > max, or either was NaN")]
+    fn clamp_f32_panics_on_inverted_bounds() {
+        let _ = clamp_f32(0.5, 1.0, 0.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "clamp: min > max, or either was NaN")]
+    fn clamp_f32_panics_on_nan_bound() {
+        let _ = clamp_f32(0.5, f32::NAN, 1.0);
     }
 
     #[test]

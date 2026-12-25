@@ -5,47 +5,11 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(feature = "avif")]
-use libimg_codec::decode_avif;
-#[cfg(feature = "bmp")]
-use libimg_codec::decode_bmp;
-#[cfg(feature = "raw")]
-use libimg_codec::decode_camera_raw;
-#[cfg(feature = "dds")]
-use libimg_codec::decode_dds;
-#[cfg(feature = "dng")]
-use libimg_codec::decode_dng;
-#[cfg(feature = "exr")]
-use libimg_codec::decode_exr;
-#[cfg(feature = "farbfeld")]
-use libimg_codec::decode_farbfeld;
-#[cfg(feature = "gif")]
-use libimg_codec::decode_gif;
-#[cfg(feature = "hdr")]
-use libimg_codec::decode_hdr;
-#[cfg(feature = "ico")]
-use libimg_codec::decode_ico;
-#[cfg(feature = "jpeg")]
-use libimg_codec::decode_jpeg;
-#[cfg(feature = "png")]
-use libimg_codec::decode_png;
-#[cfg(feature = "pnm")]
-use libimg_codec::decode_pnm;
-#[cfg(feature = "psd")]
-use libimg_codec::decode_psd;
-#[cfg(feature = "qoi")]
-use libimg_codec::decode_qoi;
-#[cfg(feature = "tga")]
-use libimg_codec::decode_tga;
-#[cfg(feature = "tiff")]
-use libimg_codec::decode_tiff;
-#[cfg(feature = "webp")]
-use libimg_codec::decode_webp;
 use libimg_codec::stream::row_bytes_to_rgba_f32;
 use libimg_codec::{
     CodecFormat, CodecPlugin, ContainerKind, DecodedImage, PreflightReport,
-    check_container_preflight, encode_format, is_avif_brand, register_builtin_codecs,
-    validate_plugin_image, validate_plugin_preflight,
+    check_container_preflight, decode_format, encode_format, is_avif_brand,
+    register_builtin_codecs, validate_plugin_image, validate_plugin_preflight,
 };
 use libimg_core::{
     ChannelLayout, CodecInfo, CodecOrigin, CodecRegistry, DecodeCapabilities, ImageSpec, ImgError,
@@ -872,84 +836,7 @@ impl ImgContext {
 
     /// Decode bytes explicitly using `format` under `self.budget`.
     pub fn decode_bytes_as(&self, src: &[u8], format: CodecFormat) -> ImgResult<DecodedImage> {
-        let _ = src;
-        match format {
-            #[cfg(feature = "png")]
-            CodecFormat::Png => decode_png(src, &self.budget),
-            #[cfg(feature = "jpeg")]
-            CodecFormat::Jpeg => decode_jpeg(src, &self.budget),
-            #[cfg(feature = "qoi")]
-            CodecFormat::Qoi => decode_qoi(src, &self.budget),
-            #[cfg(feature = "pnm")]
-            CodecFormat::Pnm => decode_pnm(src, &self.budget),
-            #[cfg(feature = "tiff")]
-            CodecFormat::Tiff => decode_tiff(src, &self.budget),
-            #[cfg(feature = "webp")]
-            CodecFormat::Webp => decode_webp(src, &self.budget),
-            #[cfg(feature = "exr")]
-            CodecFormat::Exr => decode_exr(src, &self.budget),
-            #[cfg(feature = "gif")]
-            CodecFormat::Gif => decode_gif(src, &self.budget),
-            #[cfg(feature = "dng")]
-            CodecFormat::Dng => decode_dng(src, &self.budget),
-            #[cfg(feature = "bmp")]
-            CodecFormat::Bmp => decode_bmp(src, &self.budget),
-            #[cfg(feature = "tga")]
-            CodecFormat::Tga => decode_tga(src, &self.budget),
-            #[cfg(feature = "hdr")]
-            CodecFormat::Hdr => decode_hdr(src, &self.budget),
-            #[cfg(feature = "ico")]
-            CodecFormat::Ico => decode_ico(src, &self.budget),
-            #[cfg(feature = "avif")]
-            CodecFormat::Avif => decode_avif(src, &self.budget),
-            #[cfg(feature = "farbfeld")]
-            CodecFormat::Farbfeld => decode_farbfeld(src, &self.budget),
-            #[cfg(feature = "dds")]
-            CodecFormat::Dds => decode_dds(src, &self.budget),
-            #[cfg(feature = "psd")]
-            CodecFormat::Psd => decode_psd(src, &self.budget),
-            #[cfg(feature = "raw")]
-            CodecFormat::Raw => {
-                if libimg_raw::has_non_tiff_camera_raw_magic(src)
-                    || libimg_raw::looks_like_camera_raw(src)
-                {
-                    decode_camera_raw(src, &self.budget)
-                } else {
-                    Err(ImgError::unsupported(
-                        "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/NEF/ARW/ORF/RW2/RAF container)",
-                        None,
-                    ))
-                }
-            }
-            #[cfg(not(feature = "raw"))]
-            CodecFormat::Raw => Err(ImgError::unsupported(
-                "RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer",
-                None,
-            )),
-            #[cfg(not(all(
-                feature = "png",
-                feature = "jpeg",
-                feature = "qoi",
-                feature = "pnm",
-                feature = "tiff",
-                feature = "webp",
-                feature = "exr",
-                feature = "gif",
-                feature = "dng",
-                feature = "bmp",
-                feature = "tga",
-                feature = "hdr",
-                feature = "ico",
-                feature = "avif",
-                feature = "farbfeld",
-                feature = "dds",
-                feature = "psd",
-            )))]
-            other => Err(ImgError::unsupported(
-                format!("codec feature `{}` is not enabled", other.id()),
-                None,
-            )),
-        }
+        decode_format(src, format, &self.budget)
     }
 
     /// Encode a [`DecodedImage`] using `format`.

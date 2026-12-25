@@ -1194,6 +1194,92 @@ pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecForma
     }
 }
 
+/// Decode `src` explicitly using the requested built-in [`CodecFormat`] under `budget`.
+pub fn decode_format(
+    src: &[u8],
+    format: CodecFormat,
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
+    let _ = (src, budget);
+    match format {
+        #[cfg(feature = "png")]
+        CodecFormat::Png => decode_png(src, budget),
+        #[cfg(feature = "jpeg")]
+        CodecFormat::Jpeg => decode_jpeg(src, budget),
+        #[cfg(feature = "qoi")]
+        CodecFormat::Qoi => decode_qoi(src, budget),
+        #[cfg(feature = "pnm")]
+        CodecFormat::Pnm => decode_pnm(src, budget),
+        #[cfg(feature = "tiff")]
+        CodecFormat::Tiff => decode_tiff(src, budget),
+        #[cfg(feature = "webp")]
+        CodecFormat::Webp => decode_webp(src, budget),
+        #[cfg(feature = "exr")]
+        CodecFormat::Exr => decode_exr(src, budget),
+        #[cfg(feature = "gif")]
+        CodecFormat::Gif => decode_gif(src, budget),
+        #[cfg(feature = "dng")]
+        CodecFormat::Dng => decode_dng(src, budget),
+        #[cfg(feature = "bmp")]
+        CodecFormat::Bmp => decode_bmp(src, budget),
+        #[cfg(feature = "tga")]
+        CodecFormat::Tga => decode_tga(src, budget),
+        #[cfg(feature = "hdr")]
+        CodecFormat::Hdr => decode_hdr(src, budget),
+        #[cfg(feature = "ico")]
+        CodecFormat::Ico => decode_ico(src, budget),
+        #[cfg(feature = "avif")]
+        CodecFormat::Avif => decode_avif(src, budget),
+        #[cfg(feature = "farbfeld")]
+        CodecFormat::Farbfeld => decode_farbfeld(src, budget),
+        #[cfg(feature = "dds")]
+        CodecFormat::Dds => decode_dds(src, budget),
+        #[cfg(feature = "psd")]
+        CodecFormat::Psd => decode_psd(src, budget),
+        #[cfg(feature = "raw")]
+        CodecFormat::Raw => {
+            if libimg_raw::has_non_tiff_camera_raw_magic(src)
+                || libimg_raw::looks_like_camera_raw(src)
+            {
+                decode_camera_raw(src, budget)
+            } else {
+                Err(ImgError::unsupported(
+                    "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/NEF/ARW/ORF/RW2/RAF container)",
+                    None,
+                ))
+            }
+        }
+        #[cfg(not(feature = "raw"))]
+        CodecFormat::Raw => Err(ImgError::unsupported(
+            "RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer",
+            None,
+        )),
+        #[cfg(not(all(
+            feature = "png",
+            feature = "jpeg",
+            feature = "qoi",
+            feature = "pnm",
+            feature = "tiff",
+            feature = "webp",
+            feature = "exr",
+            feature = "gif",
+            feature = "dng",
+            feature = "bmp",
+            feature = "tga",
+            feature = "hdr",
+            feature = "ico",
+            feature = "avif",
+            feature = "farbfeld",
+            feature = "dds",
+            feature = "psd",
+        )))]
+        other => Err(ImgError::unsupported(
+            format!("codec feature `{}` is not enabled", other.id()),
+            None,
+        )),
+    }
+}
+
 /// Encode `image` into the requested built-in [`CodecFormat`].
 pub fn encode_format(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec<u8>> {
     let _ = image;

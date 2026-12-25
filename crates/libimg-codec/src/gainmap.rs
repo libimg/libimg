@@ -1,7 +1,7 @@
 //! Bounded, zero-`unsafe` ISO/TS 21496-1 and UltraHDR gain-map types, parsers, and
 //! JPEG APP1/APP2/MPF inspection helpers.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use libimg_core::{ImgError, ImgResult, ResourceBudget};
@@ -569,7 +569,7 @@ pub(crate) fn find_mpf_gain_map_secondary<'a>(
     let mut rem_markers = budget.max_ifd_entries;
     let mut rem_bytes = (src.len() as u64).min(budget.max_metadata_bytes.max(65_536));
     let dedup = entries.len() > 2;
-    let mut seen_spans: BTreeSet<(u64, u32)> = BTreeSet::new();
+    let mut seen_spans: HashSet<(u64, u32)> = HashSet::new();
     let mut out = MpfSecondaryScan {
         signaled: None,
         #[cfg(feature = "jpeg")]
