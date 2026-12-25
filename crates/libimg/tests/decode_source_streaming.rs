@@ -383,7 +383,9 @@ fn make_le_tiff_rgb8_trailing_ifd_with_tags(
         for plane in 0..3usize {
             strips.push(
                 rgb_interleaved
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|px| px[plane])
                     .collect(),
             );
@@ -772,7 +774,7 @@ fn decode_source_avoids_full_payload_reads_on_streamable_formats() {
     //    chunk (past the 64 KiB preflight window) fails early without draining the rest.
     let png_img = make_noise_image(512, 600, PixelFormat::RGBA8);
     let mut raw_png = Vec::with_capacity(600 * (1 + 512 * 4));
-    for row in png_img.data.chunks_exact(512 * 4) {
+    for row in png_img.data.as_chunks::<{ 512 * 4 }>().0 {
         raw_png.push(0); // filter None
         raw_png.extend_from_slice(row);
     }

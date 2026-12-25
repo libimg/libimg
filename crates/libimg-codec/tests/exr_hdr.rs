@@ -43,7 +43,9 @@ fn make_f32_image(width: u32, height: u32, layout: ChannelLayout) -> DecodedImag
 
 fn f32_samples(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|q| f32::from_ne_bytes([q[0], q[1], q[2], q[3]]))
         .collect()
 }
@@ -78,7 +80,12 @@ fn exr_roundtrip_f32_f16_hdr_unclamped_and_gray() {
     assert_eq!(decoded_rgb.spec.color.alpha, AlphaMode::Opaque);
     let src_rgb = f32_samples(&rgb.data);
     let dst_rgba = f32_samples(&decoded_rgb.data);
-    for (s, d) in src_rgb.chunks_exact(3).zip(dst_rgba.chunks_exact(4)) {
+    for (s, d) in src_rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(dst_rgba.as_chunks::<4>().0)
+    {
         assert_eq!(d[0], s[0]);
         assert_eq!(d[1], s[1]);
         assert_eq!(d[2], s[2]);
@@ -92,7 +99,7 @@ fn exr_roundtrip_f32_f16_hdr_unclamped_and_gray() {
     assert_eq!(decoded_gray.spec.color.alpha, AlphaMode::Opaque);
     let src_y = f32_samples(&gray.data);
     let dst_y = f32_samples(&decoded_gray.data);
-    for (&y_val, px) in src_y.iter().zip(dst_y.chunks_exact(4)) {
+    for (&y_val, px) in src_y.iter().zip(dst_y.as_chunks::<4>().0) {
         assert_eq!(px, &[y_val, y_val, y_val, 1.0]);
     }
 
@@ -159,7 +166,7 @@ fn exr_differential_vs_image_crate_and_compression_preflight() {
     let mut g_ch = Vec::with_capacity(21 * 13);
     let mut b_ch = Vec::with_capacity(21 * 13);
     let mut a_ch = Vec::with_capacity(21 * 13);
-    for q in src_samples.chunks_exact(4) {
+    for q in src_samples.as_chunks::<4>().0 {
         r_ch.push(q[0]);
         g_ch.push(q[1]);
         b_ch.push(q[2]);
@@ -233,12 +240,16 @@ fn exr_differential_vs_image_crate_and_compression_preflight() {
         assert_eq!(decoded_odd.spec.width, ow);
         assert_eq!(decoded_odd.spec.height, oh);
         let in_bits: Vec<u32> = odd_f32
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|q| u32::from_ne_bytes([q[0], q[1], q[2], q[3]]))
             .collect();
         let out_bits: Vec<u32> = decoded_odd
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|q| u32::from_ne_bytes([q[0], q[1], q[2], q[3]]))
             .collect();
         for (i, (&a, &b)) in in_bits.iter().zip(out_bits.iter()).enumerate() {

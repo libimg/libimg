@@ -166,7 +166,12 @@ fn avif_roundtrip_8bit_alpha_10bit_and_mono() {
     let dec_rgba = decode_avif(&avif_rgba, &budget).unwrap();
     assert_eq!(dec_rgba.spec.format, PixelFormat::RGBA8);
     assert_eq!(dec_rgba.spec.color.alpha, AlphaMode::Straight);
-    for (s, d) in rgba.chunks_exact(4).zip(dec_rgba.data.chunks_exact(4)) {
+    for (s, d) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dec_rgba.data.as_chunks::<4>().0)
+    {
         assert!(s[3].abs_diff(d[3]) <= 12, "alpha {} vs {}", s[3], d[3]);
         if s[3] > 0 {
             for c in 0..3 {
@@ -188,7 +193,12 @@ fn avif_roundtrip_8bit_alpha_10bit_and_mono() {
     mono_avif[pitm_pos + 8..pitm_pos + 10].copy_from_slice(&alpha_item_id.to_be_bytes());
     let dec_mono = decode_avif(&mono_avif, &budget).unwrap();
     assert_eq!(dec_mono.spec.format, PixelFormat::RGB8);
-    for (s, d) in rgba.chunks_exact(4).zip(dec_mono.data.chunks_exact(3)) {
+    for (s, d) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dec_mono.data.as_chunks::<3>().0)
+    {
         assert_eq!(d[0], d[1]);
         assert_eq!(d[1], d[2]);
         assert!(s[3].abs_diff(d[0]) <= 12, "mono {} vs {}", s[3], d[0]);
@@ -208,7 +218,7 @@ fn avif_roundtrip_8bit_alpha_10bit_and_mono() {
     assert_eq!(dec_10.spec.format.sample_type, SampleType::U16);
     assert_eq!(dec_10.spec.format.bit_depth.bits(), 10);
     let f10 = dec_10.to_rgba_f32().unwrap();
-    for (s, d) in rgb.chunks_exact(3).zip(&f10) {
+    for (s, d) in rgb.as_chunks::<3>().0.iter().zip(&f10) {
         for c in 0..3 {
             assert!((f32::from(s[c]) / 255.0 - d[c]).abs() < 0.06);
         }

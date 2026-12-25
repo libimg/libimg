@@ -1429,7 +1429,7 @@ fn extract_tile_data(
             let mut buf = Vec::with_capacity(sample_count);
             for y in 0..th {
                 let start = (y0 + y) * row_bytes + x0 * bpp;
-                for pair in raster[start..start + tile_row_bytes].chunks_exact(2) {
+                for pair in raster[start..start + tile_row_bytes].as_chunks::<2>().0 {
                     buf.push(u16::from_ne_bytes([pair[0], pair[1]]));
                 }
             }
@@ -1443,7 +1443,7 @@ fn extract_tile_data(
             let mut buf = Vec::with_capacity(sample_count);
             for y in 0..th {
                 let start = (y0 + y) * row_bytes + x0 * bpp;
-                for quad in raster[start..start + tile_row_bytes].chunks_exact(4) {
+                for quad in raster[start..start + tile_row_bytes].as_chunks::<4>().0 {
                     buf.push(f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]));
                 }
             }
@@ -1517,7 +1517,9 @@ fn tile_data_to_rgba_f32(
             })
             .collect()),
         (TileData::U8(s), ChannelLayout::GrayAlpha) => Ok(s
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| {
                 let g = f32::from(c[0]) / 255.0;
                 [g, g, g, f32::from(c[1]) / 255.0]
@@ -1544,7 +1546,9 @@ fn tile_data_to_rgba_f32(
         }
         (TileData::U16(s), ChannelLayout::GrayAlpha) => {
             let scale = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
-            Ok(s.chunks_exact(2)
+            Ok(s.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| {
                     let g = f32::from(c[0]) / scale;
                     [g, g, g, f32::from(c[1]) / scale]
@@ -1553,7 +1557,9 @@ fn tile_data_to_rgba_f32(
         }
         (TileData::U16(s), ChannelLayout::Rgb) => {
             let scale = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
-            Ok(s.chunks_exact(3)
+            Ok(s.as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| {
                     [
                         f32::from(c[0]) / scale,
@@ -1566,7 +1572,9 @@ fn tile_data_to_rgba_f32(
         }
         (TileData::U16(s), ChannelLayout::Rgba) => {
             let scale = f32::from((1u32 << bit_depth).saturating_sub(1) as u16);
-            Ok(s.chunks_exact(4)
+            Ok(s.as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| {
                     [
                         f32::from(c[0]) / scale,
@@ -1578,7 +1586,9 @@ fn tile_data_to_rgba_f32(
                 .collect())
         }
         (TileData::F32(s), ChannelLayout::Rgba) => Ok(s
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| [c[0], c[1], c[2], c[3]])
             .collect()),
         _ => Err(ImgError::unsupported(

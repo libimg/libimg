@@ -847,7 +847,7 @@ fn hdr_differential_orientations_xyze_and_adversarial() {
     let mut old = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 4\n".to_vec();
     old.extend_from_slice(&[128, 64, 32, 129, 1, 1, 1, 3]);
     let os = decode_hdr(&old, &budget).unwrap().samples_f32().unwrap();
-    for px in os.chunks_exact(3) {
+    for px in os.as_chunks::<3>().0 {
         assert_eq!(px, &[1.0, 0.5, 0.25]);
     }
 
@@ -1054,7 +1054,7 @@ fn ico_differential_multi_entry_and_mask_and_adversarial() {
     dib24.extend_from_slice(&[0b0000_1000, 0, 0, 0]);
     let ico24 = wrap_single_ico(5, 2, 24, &dib24);
     let dec24 = decode_ico(&ico24, &budget).unwrap();
-    let alphas: Vec<u8> = dec24.data.chunks_exact(4).map(|p| p[3]).collect();
+    let alphas: Vec<u8> = dec24.data.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     assert_eq!(alphas, vec![255, 255, 255, 255, 0, 0, 255, 0, 255, 255]);
     assert_eq!(
         image_decode(&ico24, ImageFormat::Ico).to_rgba8().into_raw(),
@@ -1076,7 +1076,7 @@ fn ico_differential_multi_entry_and_mask_and_adversarial() {
     let l = legacy.len();
     legacy[l - 8..].fill(0);
     let dec_leg = decode_ico(&legacy, &budget).unwrap();
-    assert!(dec_leg.data.chunks_exact(4).all(|p| p[3] == 255));
+    assert!(dec_leg.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
 
     // Adversarial: odd DIB height, zero height, truncated AND mask, count=0, overlap, OOB,
     // entry-count budget, cumulative max_live_bytes, encode > 256

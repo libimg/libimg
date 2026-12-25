@@ -190,7 +190,12 @@ fn decode_tga_uncompressed(
                 let dy = if hdr.top_to_bottom { sy } else { h - 1 - sy };
                 let srow = &pixel_src[sy * stride..(sy + 1) * stride];
                 let drow = &mut out[dy * stride..(dy + 1) * stride];
-                for (s, d) in srow.chunks_exact(3).zip(drow.chunks_exact_mut(3)) {
+                for (s, d) in srow
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(drow.as_chunks_mut::<3>().0)
+                {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -204,7 +209,12 @@ fn decode_tga_uncompressed(
                 let dy = if hdr.top_to_bottom { sy } else { h - 1 - sy };
                 let srow = &pixel_src[sy * stride..(sy + 1) * stride];
                 let drow = &mut out[dy * stride..(dy + 1) * stride];
-                for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                for (s, d) in srow
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(drow.as_chunks_mut::<4>().0)
+                {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -350,12 +360,12 @@ pub fn encode_tga(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     match spec.format.layout {
         ChannelLayout::Gray | ChannelLayout::GrayAlpha => out.extend_from_slice(data),
         ChannelLayout::Rgb => {
-            for px in data.chunks_exact(3) {
+            for px in data.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0]]);
             }
         }
         ChannelLayout::Rgba => {
-            for px in data.chunks_exact(4) {
+            for px in data.as_chunks::<4>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
         }

@@ -127,7 +127,13 @@ pub(super) fn execute_raw_unpack_libimg(
     let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
     let output_image = if produce_oracle_output {
         if is_u8_fixture {
-            let low_bytes: Vec<u8> = tracked.as_slice().chunks_exact(2).map(|c| c[0]).collect();
+            let low_bytes: Vec<u8> = tracked
+                .as_slice()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| c[0])
+                .collect();
             Some(OracleImage::from_u8(w, h, 1, low_bytes)?)
         } else {
             let scale = 1.0f32
@@ -136,7 +142,9 @@ pub(super) fn execute_raw_unpack_libimg(
                 );
             let f32_samples: Vec<f32> = tracked
                 .as_slice()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f32::from(u16::from_le_bytes([c[0], c[1]])) * scale)
                 .collect();
             Some(OracleImage::from_f32(w, h, 1, &f32_samples)?)

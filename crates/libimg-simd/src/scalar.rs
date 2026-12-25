@@ -97,7 +97,12 @@ pub(crate) fn quantize_unorm8(v: f32) -> u8 {
 #[inline]
 pub fn rgba_u8_to_f32(src: &[u8], dst: &mut [[f32; 4]]) {
     let n = dst.len().min(src.len() / 4);
-    for (chunk, out) in src[..n * 4].chunks_exact(4).zip(dst[..n].iter_mut()) {
+    for (chunk, out) in src[..n * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst[..n].iter_mut())
+    {
         *out = [
             f32::from(chunk[0]) * INV_255,
             f32::from(chunk[1]) * INV_255,
@@ -112,7 +117,12 @@ pub fn rgba_u8_to_f32(src: &[u8], dst: &mut [[f32; 4]]) {
 #[inline]
 pub fn rgb_u8_to_rgba_f32(src: &[u8], dst: &mut [[f32; 4]]) {
     let n = dst.len().min(src.len() / 3);
-    for (chunk, out) in src[..n * 3].chunks_exact(3).zip(dst[..n].iter_mut()) {
+    for (chunk, out) in src[..n * 3]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(dst[..n].iter_mut())
+    {
         *out = [
             f32::from(chunk[0]) * INV_255,
             f32::from(chunk[1]) * INV_255,
@@ -128,7 +138,7 @@ pub fn rgb_u8_to_rgba_f32(src: &[u8], dst: &mut [[f32; 4]]) {
 #[inline]
 pub fn rgba_f32_to_u8(src: &[[f32; 4]], dst: &mut [u8]) {
     let n = src.len().min(dst.len() / 4);
-    for (px, out) in src[..n].iter().zip(dst[..n * 4].chunks_exact_mut(4)) {
+    for (px, out) in src[..n].iter().zip(dst[..n * 4].as_chunks_mut::<4>().0) {
         out[0] = quantize_unorm8(px[0]);
         out[1] = quantize_unorm8(px[1]);
         out[2] = quantize_unorm8(px[2]);
@@ -142,7 +152,7 @@ pub fn rgba_f32_to_u8(src: &[[f32; 4]], dst: &mut [u8]) {
 #[inline]
 pub fn rgba_f32_to_rgb_u8(src: &[[f32; 4]], dst: &mut [u8]) {
     let n = src.len().min(dst.len() / 3);
-    for (px, out) in src[..n].iter().zip(dst[..n * 3].chunks_exact_mut(3)) {
+    for (px, out) in src[..n].iter().zip(dst[..n * 3].as_chunks_mut::<3>().0) {
         out[0] = quantize_unorm8(px[0]);
         out[1] = quantize_unorm8(px[1]);
         out[2] = quantize_unorm8(px[2]);

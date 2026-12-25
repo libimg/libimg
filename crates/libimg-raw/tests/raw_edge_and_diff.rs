@@ -1127,7 +1127,9 @@ fn raw_demosaic_algorithms_parity_and_edge_dims() {
     assert_eq!(spec.color.transfer, TransferFn::Linear);
     let px = develop_raw_pixels(&edge_m, &params, &budget).unwrap();
     let from_bytes: Vec<f32> = bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let flat_px: Vec<f32> = px.into_iter().flatten().collect();

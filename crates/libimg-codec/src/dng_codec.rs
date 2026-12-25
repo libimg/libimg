@@ -75,7 +75,7 @@ pub fn encode_dng(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
         ));
     }
     let mut samples = Vec::with_capacity(data.len() / 2);
-    for pair in data.chunks_exact(2) {
+    for pair in data.as_chunks::<2>().0 {
         samples.push(u16::from_ne_bytes([pair[0], pair[1]]));
     }
     let mosaic = RawMosaicBuffer::new(

@@ -884,7 +884,7 @@ pub(crate) fn decode_single_plane_result(
         }
         DecodingResult::U8(v) if is_cmyk => {
             let mut out = Vec::with_capacity((v.len() / 4) * 3);
-            for cmyk in v.chunks_exact(4) {
+            for cmyk in v.as_chunks::<4>().0 {
                 let c = f32::from(cmyk[0]);
                 let m = f32::from(cmyk[1]);
                 let y = f32::from(cmyk[2]);
@@ -897,7 +897,7 @@ pub(crate) fn decode_single_plane_result(
         }
         DecodingResult::U16(v) if is_cmyk => {
             let mut out = Vec::with_capacity((v.len() / 4) * 6);
-            for cmyk in v.chunks_exact(4) {
+            for cmyk in v.as_chunks::<4>().0 {
                 let c = f32::from(cmyk[0]);
                 let m = f32::from(cmyk[1]);
                 let y = f32::from(cmyk[2]);
@@ -986,7 +986,7 @@ fn interleave_planar_bytes(
 
 fn bytes_to_u16_vec(bytes: &[u8]) -> Vec<u16> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push(u16::from_ne_bytes([pair[0], pair[1]]));
     }
     out
@@ -994,7 +994,7 @@ fn bytes_to_u16_vec(bytes: &[u8]) -> Vec<u16> {
 
 fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len() / 4);
-    for quad in bytes.chunks_exact(4) {
+    for quad in bytes.as_chunks::<4>().0 {
         out.push(f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]));
     }
     out

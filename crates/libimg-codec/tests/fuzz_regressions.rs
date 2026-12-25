@@ -881,7 +881,9 @@ mod all_formats {
         let rgba = random_rgba_u8(w, h, 0x55AA_1234);
         let rgba2 = random_rgba_u8(w, h, 0x55AA_5678);
         let rgb: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         let rgba_f32: Vec<u8> = rgba

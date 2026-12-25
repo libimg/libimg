@@ -116,13 +116,13 @@ fn expand_u8_to_rgba8(layout: ChannelLayout, src: &[u8], out: &mut Vec<u8>) -> b
             true
         }
         ChannelLayout::GrayAlpha => {
-            for px in src.chunks_exact(2) {
+            for px in src.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             true
         }
         ChannelLayout::Rgb => {
-            for px in src.chunks_exact(3) {
+            for px in src.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             true
@@ -151,19 +151,19 @@ fn normalize_to_rgba8(img: DecodedImage, budget: &ResourceBudget) -> ImgResult<D
             };
             match layout {
                 ChannelLayout::Gray => {
-                    for px in img.data.chunks_exact(2) {
+                    for px in img.data.as_chunks::<2>().0 {
                         let g = to8(px);
                         out.extend_from_slice(&[g, g, g, 255]);
                     }
                 }
                 ChannelLayout::GrayAlpha => {
-                    for px in img.data.chunks_exact(4) {
+                    for px in img.data.as_chunks::<4>().0 {
                         let g = to8(&px[0..2]);
                         out.extend_from_slice(&[g, g, g, to8(&px[2..4])]);
                     }
                 }
                 ChannelLayout::Rgb => {
-                    for px in img.data.chunks_exact(6) {
+                    for px in img.data.as_chunks::<6>().0 {
                         out.extend_from_slice(&[
                             to8(&px[0..2]),
                             to8(&px[2..4]),
@@ -173,7 +173,7 @@ fn normalize_to_rgba8(img: DecodedImage, budget: &ResourceBudget) -> ImgResult<D
                     }
                 }
                 ChannelLayout::Rgba => {
-                    for px in img.data.chunks_exact(8) {
+                    for px in img.data.as_chunks::<8>().0 {
                         out.extend_from_slice(&[
                             to8(&px[0..2]),
                             to8(&px[2..4]),

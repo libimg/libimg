@@ -350,7 +350,13 @@ fn web_default_and_full_raw_hdr_codec_roundtrips_and_feature_gates() {
                 ((s + 0.055) / 1.055).powf(2.4)
             }
         };
-        for (got, exp) in dec.rgba_slice().chunks_exact(4).zip(opaque.chunks_exact(4)) {
+        for (got, exp) in dec
+            .rgba_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(opaque.as_chunks::<4>().0)
+        {
             let max_lin = to_lin(exp[0]).max(to_lin(exp[1])).max(to_lin(exp[2]));
             let tol = max_lin / 128.0 + 0.01;
             for c in 0..3 {
@@ -512,7 +518,12 @@ fn apply_op_chain_rgba8_supports_full_and_roi_masks() {
 
     // Array form on full image (Op::Invert preserves alpha)
     let inverted = apply_op_chain_rgba8_raw(w, h, &rgba, r#"[{"op":"invert"}]"#, None).unwrap();
-    for (src, dst) in rgba.chunks_exact(4).zip(inverted.chunks_exact(4)) {
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(inverted.as_chunks::<4>().0)
+    {
         assert_eq!(dst, &[255 - src[0], 255 - src[1], 255 - src[2], src[3]]);
     }
 

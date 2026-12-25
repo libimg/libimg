@@ -370,7 +370,7 @@ fn flat_sample_to_f32(samples: &FlatSamples, idx: usize) -> ImgResult<f32> {
 
 fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len() / 4);
-    for quad in bytes.chunks_exact(4) {
+    for quad in bytes.as_chunks::<4>().0 {
         out.push(f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]));
     }
     out
@@ -378,7 +378,7 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
 
 fn bytes_to_exr_f16_vec(bytes: &[u8]) -> Vec<ExrF16> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push(ExrF16::from_bits(u16::from_ne_bytes([pair[0], pair[1]])));
     }
     out

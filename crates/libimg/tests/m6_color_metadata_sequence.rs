@@ -60,7 +60,9 @@ fn make_rgba_f32(w: u32, h: u32, pixels: &[[f32; 4]]) -> DecodedImage {
 
 fn read_rgba_f32(img: &DecodedImage) -> Vec<[f32; 4]> {
     img.data
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .map(|b| {
             [
                 f32::from_ne_bytes([b[0], b[1], b[2], b[3]]),

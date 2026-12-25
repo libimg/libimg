@@ -100,7 +100,7 @@ fn facade_stream_source_over_64kib_and_preflight_fail_fast() {
     // window on a non-seekable StreamSource.
     let mut noise = vec![0u8; 256 * 256 * 4];
     let mut state = 0x1234_5678u32;
-    for px in noise.chunks_exact_mut(4) {
+    for px in noise.as_chunks_mut::<4>().0 {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;

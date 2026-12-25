@@ -151,14 +151,14 @@ pub fn unpack_raw_bayer(
             RawPackFormat::Packed14Le => unpack_row_14_le(row, w, &mut out)?,
             RawPackFormat::Unpacked16Le { bit_depth: bits } => {
                 let mask = u16::MAX >> (16 - bits);
-                for pair in row.chunks_exact(2) {
+                for pair in row.as_chunks::<2>().0 {
                     let v = u16::from_le_bytes([pair[0], pair[1]]) & mask;
                     out.extend_from_slice(&v.to_ne_bytes());
                 }
             }
             RawPackFormat::Unpacked16Be { bit_depth: bits } => {
                 let mask = u16::MAX >> (16 - bits);
-                for pair in row.chunks_exact(2) {
+                for pair in row.as_chunks::<2>().0 {
                     let v = u16::from_be_bytes([pair[0], pair[1]]) & mask;
                     out.extend_from_slice(&v.to_ne_bytes());
                 }
@@ -216,7 +216,9 @@ pub fn pack_raw_bayer(spec: &ImageSpec, data: &[u8], pack: RawPackFormat) -> Img
     for y in 0..h {
         let row_bytes = &data[y * w * 2..(y + 1) * w * 2];
         let samples: Vec<u16> = row_bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_ne_bytes([c[0], c[1]]) & mask)
             .collect();
         match pack {

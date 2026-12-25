@@ -3872,7 +3872,7 @@ fn bytes_to_rgba_f32_vec(raw: &[u8], pixels: usize) -> ImgResult<Vec<[f32; 4]>> 
         ));
     }
     let mut out = Vec::with_capacity(pixels);
-    for chunk in raw.chunks_exact(16) {
+    for chunk in raw.as_chunks::<16>().0 {
         out.push([
             f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
             f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),

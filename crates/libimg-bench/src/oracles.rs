@@ -241,8 +241,10 @@ fn max_f32_ulp_diff(reference: &OracleImage, candidate: &OracleImage) -> Option<
     let mut max_ulp = 0u64;
     for (rc, cc) in reference
         .raw_bytes
-        .chunks_exact(4)
-        .zip(candidate.raw_bytes.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(candidate.raw_bytes.as_chunks::<4>().0)
     {
         let r = f32::from_le_bytes([rc[0], rc[1], rc[2], rc[3]]);
         let c = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);

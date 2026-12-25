@@ -197,7 +197,9 @@ pub fn rgba_f32_to_u8(pixels: &[[f32; 4]]) -> Vec<u8> {
 /// Convert interleaved `u8` RGBA bytes into normalized `[0.0, 1.0]` RGBA `f32` pixels.
 pub fn rgba_u8_to_f32(bytes: &[u8]) -> Vec<[f32; 4]> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|px| {
             [
                 f32::from(px[0]) / 255.0,

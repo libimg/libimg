@@ -1002,7 +1002,7 @@ impl<R: Read> PngRowDecoder<R> {
         match self.reader.read_row(dst) {
             Ok(Some(_)) => {
                 if self.spec.format.sample_type == SampleType::U16 {
-                    for pair in dst.chunks_exact_mut(2) {
+                    for pair in dst.as_chunks_mut::<2>().0 {
                         let val = u16::from_be_bytes([pair[0], pair[1]]);
                         pair.copy_from_slice(&val.to_ne_bytes());
                     }
@@ -1241,7 +1241,7 @@ impl<R: Read> PnmRowDecoder<R> {
             crate::pnm::PnmKind::P2GrayAscii | crate::pnm::PnmKind::P3RgbAscii => {
                 let is_u16 = self.spec.format.sample_type == SampleType::U16;
                 if is_u16 {
-                    for pair in dst.chunks_exact_mut(2) {
+                    for pair in dst.as_chunks_mut::<2>().0 {
                         let v = self.read_ascii_u32()?;
                         let scaled = crate::pnm::scale_pnm_u16(v as u16, self.maxval);
                         pair.copy_from_slice(&scaled.to_ne_bytes());
@@ -1258,7 +1258,7 @@ impl<R: Read> PnmRowDecoder<R> {
             | crate::pnm::PnmKind::P7Pam => {
                 self.reader.read_exact_img(dst)?;
                 if self.spec.format.sample_type == SampleType::U16 {
-                    for pair in dst.chunks_exact_mut(2) {
+                    for pair in dst.as_chunks_mut::<2>().0 {
                         let raw_val = u16::from_be_bytes([pair[0], pair[1]]);
                         let scaled = crate::pnm::scale_pnm_u16(raw_val, self.maxval);
                         pair.copy_from_slice(&scaled.to_ne_bytes());
@@ -2268,8 +2268,10 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
         if state.spec.format.sample_type == SampleType::U16 {
             for (dst_pair, src_pair) in state
                 .be_scratch
-                .chunks_exact_mut(2)
-                .zip(row_bytes.chunks_exact(2))
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(row_bytes.as_chunks::<2>().0)
             {
                 let v = u16::from_ne_bytes([src_pair[0], src_pair[1]]);
                 dst_pair.copy_from_slice(&v.to_be_bytes());
@@ -2418,8 +2420,10 @@ impl<W: Write> StreamSink for PnmStreamSink<W> {
         if spec.format.sample_type == SampleType::U16 {
             for (dst_pair, src_pair) in self
                 .be_scratch
-                .chunks_exact_mut(2)
-                .zip(row_bytes.chunks_exact(2))
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(row_bytes.as_chunks::<2>().0)
             {
                 let v = u16::from_ne_bytes([src_pair[0], src_pair[1]]);
                 dst_pair.copy_from_slice(&v.to_be_bytes());
@@ -2768,13 +2772,13 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
             }
         }
         (SampleType::U8, ChannelLayout::GrayAlpha) => {
-            for (dst, px) in out.iter_mut().zip(row.chunks_exact(2)) {
+            for (dst, px) in out.iter_mut().zip(row.as_chunks::<2>().0) {
                 let g = f32::from(px[0]) / 255.0;
                 *dst = [g, g, g, f32::from(px[1]) / 255.0];
             }
         }
         (SampleType::U8, ChannelLayout::Rgb) => {
-            for (dst, px) in out.iter_mut().zip(row.chunks_exact(3)) {
+            for (dst, px) in out.iter_mut().zip(row.as_chunks::<3>().0) {
                 *dst = [
                     f32::from(px[0]) / 255.0,
                     f32::from(px[1]) / 255.0,
@@ -2784,7 +2788,7 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
             }
         }
         (SampleType::U8, ChannelLayout::Rgba) => {
-            for (dst, px) in out.iter_mut().zip(row.chunks_exact(4)) {
+            for (dst, px) in out.iter_mut().zip(row.as_chunks::<4>().0) {
                 *dst = [
                     f32::from(px[0]) / 255.0,
                     f32::from(px[1]) / 255.0,
@@ -2796,7 +2800,7 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
         (SampleType::U16, ChannelLayout::Gray) => {
             let scale =
                 f32::from((1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16);
-            for (dst, pair) in out.iter_mut().zip(row.chunks_exact(2)) {
+            for (dst, pair) in out.iter_mut().zip(row.as_chunks::<2>().0) {
                 let g = f32::from(u16::from_ne_bytes([pair[0], pair[1]])) / scale;
                 *dst = [g, g, g, 1.0];
             }
@@ -2804,7 +2808,7 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
         (SampleType::U16, ChannelLayout::GrayAlpha) => {
             let scale =
                 f32::from((1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16);
-            for (dst, chunk) in out.iter_mut().zip(row.chunks_exact(4)) {
+            for (dst, chunk) in out.iter_mut().zip(row.as_chunks::<4>().0) {
                 let g = f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale;
                 let a = f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale;
                 *dst = [g, g, g, a];
@@ -2813,7 +2817,7 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
         (SampleType::U16, ChannelLayout::Rgb) => {
             let scale =
                 f32::from((1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16);
-            for (dst, chunk) in out.iter_mut().zip(row.chunks_exact(6)) {
+            for (dst, chunk) in out.iter_mut().zip(row.as_chunks::<6>().0) {
                 *dst = [
                     f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale,
                     f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale,
@@ -2825,7 +2829,7 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
         (SampleType::U16, ChannelLayout::Rgba) => {
             let scale =
                 f32::from((1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16);
-            for (dst, chunk) in out.iter_mut().zip(row.chunks_exact(8)) {
+            for (dst, chunk) in out.iter_mut().zip(row.as_chunks::<8>().0) {
                 *dst = [
                     f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale,
                     f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale,
@@ -2835,7 +2839,7 @@ pub fn row_bytes_to_rgba_f32(spec: &ImageSpec, row: &[u8], out: &mut [[f32; 4]])
             }
         }
         (SampleType::F32, ChannelLayout::Rgba) => {
-            for (dst, chunk) in out.iter_mut().zip(row.chunks_exact(16)) {
+            for (dst, chunk) in out.iter_mut().zip(row.as_chunks::<16>().0) {
                 *dst = [
                     f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
                     f32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
@@ -2901,20 +2905,20 @@ pub fn rgba_f32_to_row_bytes(
             }
         }
         (SampleType::U8, ChannelLayout::GrayAlpha) => {
-            for (dst, p) in out.chunks_exact_mut(2).zip(rgba.iter()) {
+            for (dst, p) in out.as_chunks_mut::<2>().0.iter_mut().zip(rgba.iter()) {
                 dst[0] = q8(p[0]);
                 dst[1] = q8(p[3]);
             }
         }
         (SampleType::U8, ChannelLayout::Rgb) => {
-            for (dst, p) in out.chunks_exact_mut(3).zip(rgba.iter()) {
+            for (dst, p) in out.as_chunks_mut::<3>().0.iter_mut().zip(rgba.iter()) {
                 dst[0] = q8(p[0]);
                 dst[1] = q8(p[1]);
                 dst[2] = q8(p[2]);
             }
         }
         (SampleType::U8, ChannelLayout::Rgba) => {
-            for (dst, p) in out.chunks_exact_mut(4).zip(rgba.iter()) {
+            for (dst, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(rgba.iter()) {
                 dst[0] = q8(p[0]);
                 dst[1] = q8(p[1]);
                 dst[2] = q8(p[2]);
@@ -2922,25 +2926,25 @@ pub fn rgba_f32_to_row_bytes(
             }
         }
         (SampleType::U16, ChannelLayout::Gray) => {
-            for (dst, p) in out.chunks_exact_mut(2).zip(rgba.iter()) {
+            for (dst, p) in out.as_chunks_mut::<2>().0.iter_mut().zip(rgba.iter()) {
                 dst.copy_from_slice(&q16(p[0]).to_ne_bytes());
             }
         }
         (SampleType::U16, ChannelLayout::GrayAlpha) => {
-            for (dst, p) in out.chunks_exact_mut(4).zip(rgba.iter()) {
+            for (dst, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(rgba.iter()) {
                 dst[0..2].copy_from_slice(&q16(p[0]).to_ne_bytes());
                 dst[2..4].copy_from_slice(&q16(p[3]).to_ne_bytes());
             }
         }
         (SampleType::U16, ChannelLayout::Rgb) => {
-            for (dst, p) in out.chunks_exact_mut(6).zip(rgba.iter()) {
+            for (dst, p) in out.as_chunks_mut::<6>().0.iter_mut().zip(rgba.iter()) {
                 dst[0..2].copy_from_slice(&q16(p[0]).to_ne_bytes());
                 dst[2..4].copy_from_slice(&q16(p[1]).to_ne_bytes());
                 dst[4..6].copy_from_slice(&q16(p[2]).to_ne_bytes());
             }
         }
         (SampleType::U16, ChannelLayout::Rgba) => {
-            for (dst, p) in out.chunks_exact_mut(8).zip(rgba.iter()) {
+            for (dst, p) in out.as_chunks_mut::<8>().0.iter_mut().zip(rgba.iter()) {
                 dst[0..2].copy_from_slice(&q16(p[0]).to_ne_bytes());
                 dst[2..4].copy_from_slice(&q16(p[1]).to_ne_bytes());
                 dst[4..6].copy_from_slice(&q16(p[2]).to_ne_bytes());
@@ -2948,7 +2952,7 @@ pub fn rgba_f32_to_row_bytes(
             }
         }
         (SampleType::F32, ChannelLayout::Rgba) => {
-            for (dst, p) in out.chunks_exact_mut(16).zip(rgba.iter()) {
+            for (dst, p) in out.as_chunks_mut::<16>().0.iter_mut().zip(rgba.iter()) {
                 dst[0..4].copy_from_slice(&p[0].to_ne_bytes());
                 dst[4..8].copy_from_slice(&p[1].to_ne_bytes());
                 dst[8..12].copy_from_slice(&p[2].to_ne_bytes());

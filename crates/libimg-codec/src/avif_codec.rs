@@ -2317,7 +2317,9 @@ pub fn encode_avif_with_gain_map(
         }
         (SampleType::U8, ChannelLayout::Rgb) => {
             let px: Vec<RGB8> = data
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| RGB8::new(p[0], p[1], p[2]))
                 .collect();
             Ok(enc
@@ -2327,7 +2329,9 @@ pub fn encode_avif_with_gain_map(
         }
         (SampleType::U8, ChannelLayout::GrayAlpha) => {
             let px: Vec<RGBA8> = data
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| RGBA8::new(p[0], p[0], p[0], p[1]))
                 .collect();
             Ok(enc
@@ -2337,7 +2341,9 @@ pub fn encode_avif_with_gain_map(
         }
         (SampleType::U8, ChannelLayout::Rgba) => {
             let px: Vec<RGBA8> = data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| RGBA8::new(p[0], p[1], p[2], p[3]))
                 .collect();
             Ok(enc
@@ -2362,7 +2368,9 @@ pub fn encode_avif_with_gain_map(
             let src_max = (1u32 << bits) - 1;
             if opts.bit_depth == AvifBitDepth::Eight {
                 let u8_data: Vec<u8> = data
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| {
                         let v = u32::from(u16::from_ne_bytes([b[0], b[1]])).min(src_max);
                         ((v * 255 + src_max / 2) / src_max) as u8
@@ -2389,7 +2397,7 @@ pub fn encode_avif_with_gain_map(
             // to preserve full 10-bit precision without YCbCr rounding loss.
             let alpha = match layout {
                 ChannelLayout::Gray => {
-                    for p in data.chunks_exact(2) {
+                    for p in data.as_chunks::<2>().0 {
                         let g = to10(p);
                         planes.push([g, g, g]);
                     }
@@ -2397,7 +2405,7 @@ pub fn encode_avif_with_gain_map(
                 }
                 ChannelLayout::GrayAlpha => {
                     let mut a_vec = Vec::with_capacity(px_count);
-                    for p in data.chunks_exact(4) {
+                    for p in data.as_chunks::<4>().0 {
                         let g = to10(&p[0..2]);
                         planes.push([g, g, g]);
                         a_vec.push(to10(&p[2..4]));
@@ -2405,7 +2413,7 @@ pub fn encode_avif_with_gain_map(
                     Some(a_vec)
                 }
                 ChannelLayout::Rgb => {
-                    for p in data.chunks_exact(6) {
+                    for p in data.as_chunks::<6>().0 {
                         let (r, g, b) = (to10(&p[0..2]), to10(&p[2..4]), to10(&p[4..6]));
                         planes.push([g, b, r]);
                     }
@@ -2413,7 +2421,7 @@ pub fn encode_avif_with_gain_map(
                 }
                 ChannelLayout::Rgba => {
                     let mut a_vec = Vec::with_capacity(px_count);
-                    for p in data.chunks_exact(8) {
+                    for p in data.as_chunks::<8>().0 {
                         let (r, g, b) = (to10(&p[0..2]), to10(&p[2..4]), to10(&p[4..6]));
                         planes.push([g, b, r]);
                         a_vec.push(to10(&p[6..8]));
@@ -3216,7 +3224,7 @@ mod tests {
         let RasterSamples::U8(red) = picture_to_rgb(&pic_red, Some(nclx_601)).unwrap() else {
             panic!("expected U8");
         };
-        for px in red.chunks_exact(3) {
+        for px in red.as_chunks::<3>().0 {
             assert!(px[0] >= 253 && px[1] <= 2 && px[2] <= 2, "got {px:?}");
         }
 

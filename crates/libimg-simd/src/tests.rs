@@ -324,7 +324,9 @@ fn u8_to_f32_and_back_bit_exact_across_all_tails_and_alignments() {
             assert_eq!(
                 &out_rgb[align_off..align_off + n * 3],
                 &rgba_buf[align_off..align_off + n * 4]
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|px| [px[0], px[1], px[2]])
                     .collect::<Vec<u8>>()[..],
                 "{}: rgba_f32_to_rgb_u8 n={n}",
@@ -384,7 +386,9 @@ fn f32_to_u8_bit_exact_on_nan_inf_out_of_range_and_every_half_integer_tie() {
     }
 
     let pixels: Vec<[f32; 4]> = vals
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| [c[0], c[1], c[2], c[3]])
         .collect();
 

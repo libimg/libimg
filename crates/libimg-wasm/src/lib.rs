@@ -1007,13 +1007,13 @@ fn decoded_to_rgba8_bytes(
                 return Ok(out);
             }
             libimg_core::ChannelLayout::GrayAlpha => {
-                for px in decoded.data.chunks_exact(2) {
+                for px in decoded.data.as_chunks::<2>().0 {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
                 return Ok(out);
             }
             libimg_core::ChannelLayout::Rgb => {
-                for px in decoded.data.chunks_exact(3) {
+                for px in decoded.data.as_chunks::<3>().0 {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 return Ok(out);
@@ -1065,7 +1065,7 @@ fn encode_from_rgba8_with_ctx(
         let f32_len = usize::try_from(f32_bytes)
             .map_err(|_| ImgError::overflow("encode_exr_f32_usize", Some(f32_bytes), None))?;
         let mut linear_bytes = Vec::with_capacity(f32_len);
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             let r = srgb_to_linear_channel(f32::from(px[0]) / 255.0);
             let g = srgb_to_linear_channel(f32::from(px[1]) / 255.0);
             let b = srgb_to_linear_channel(f32::from(px[2]) / 255.0);

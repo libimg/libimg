@@ -2525,7 +2525,7 @@ fn decode_uncompressed_chunk(
                     raw.len() as u64,
                 ));
             }
-            for pair in raw[..needed].chunks_exact(2) {
+            for pair in raw[..needed].as_chunks::<2>().0 {
                 let v = if big_endian {
                     u16::from_be_bytes([pair[0], pair[1]])
                 } else {
@@ -2868,11 +2868,15 @@ fn reencode_payload_endian(le_payload: &[u8], field_type: u16, big_endian: bool)
     }
     match field_type {
         TYPE_SHORT => le_payload
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|c| u16::from_le_bytes([c[0], c[1]]).to_be_bytes())
             .collect(),
         TYPE_LONG | TYPE_IFD | TYPE_RATIONAL | TYPE_SRATIONAL => le_payload
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]).to_be_bytes())
             .collect(),
         _ => le_payload.to_vec(),

@@ -186,7 +186,9 @@ pub fn to_image_rgba32f(width: u32, height: u32, rgba: &[[f32; 4]]) -> Rgba32FIm
 /// Convert `image::Rgba32FImage` back to `Vec<[f32; 4]>`.
 pub fn from_image_rgba32f(img: &Rgba32FImage) -> Vec<[f32; 4]> {
     img.as_raw()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|px| [px[0], px[1], px[2], px[3]])
         .collect()
 }
@@ -311,7 +313,7 @@ mod tests {
         assert!(m.psnr_db.is_infinite());
 
         let mut rgb = Vec::with_capacity(16 * 16 * 3);
-        for px in u8_px.chunks_exact(4) {
+        for px in u8_px.as_chunks::<4>().0 {
             rgb.extend_from_slice(&px[..3]);
         }
         let mut jpg = Vec::new();

@@ -290,7 +290,9 @@ fn decode_image_raw_f32<D: image::ImageDecoder>(dec: D) -> (u32, u32, image::Col
     let mut raw = vec![0u8; dec.total_bytes() as usize];
     dec.read_image(&mut raw).unwrap();
     let floats = raw
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     (w, h, ct, floats)
@@ -850,7 +852,13 @@ fn diff_webp_vs_image_vp8_vp8l_alpha_and_animated() {
         "webp vp8+alph",
     );
     // Verify alpha channel actually carries varying transparency.
-    let alphas: BTreeSet<u8> = dec_alph.data.chunks_exact(4).map(|p| p[3]).collect();
+    let alphas: BTreeSet<u8> = dec_alph
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[3])
+        .collect();
     assert!(
         alphas.len() > 10,
         "expected varied alpha, got {}",
@@ -992,7 +1000,9 @@ fn diff_exr_vs_image_f16_and_f32() {
                 ref_vals
             } else {
                 ref_vals
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .flat_map(|c| [c[0], c[1], c[2], 1.0])
                     .collect()
             };
@@ -1028,7 +1038,9 @@ fn diff_exr_vs_image_f16_and_f32() {
                 ref16
             } else {
                 ref16
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .flat_map(|c| [c[0], c[1], c[2], 1.0])
                     .collect()
             };
@@ -1214,8 +1226,10 @@ fn diff_gif_vs_image_multiframe_and_disposal() {
         assert_eq!(dec.dimensions(), raw_ref.dimensions(), "{label}: dims");
         for (i, (o, r)) in dec
             .data
-            .chunks_exact(4)
-            .zip(raw_ref.as_raw().chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(raw_ref.as_raw().as_chunks::<4>().0)
             .enumerate()
         {
             assert_eq!(o[3], r[3], "{label} px{i} alpha");
@@ -1422,7 +1436,9 @@ fn diff_bmp_tga_hdr_ico_pnm_qoi_vs_image() {
         assert_decoded_matches_dynamic(&dec, &load_image(&enc, ImageFormat::Hdr, &lbl), &lbl);
 
         let rgb_px: Vec<Rgb<f32>> = vals
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| Rgb([c[0], c[1], c[2]]))
             .collect();
         let mut ie = Vec::new();
@@ -1478,12 +1494,16 @@ fn diff_bmp_tga_hdr_ico_pnm_qoi_vs_image() {
                 ChannelLayout::Gray => inp.data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
                 ChannelLayout::GrayAlpha => inp
                     .data
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .flat_map(|p| [p[0], p[0], p[0], p[1]])
                     .collect(),
                 ChannelLayout::Rgb => inp
                     .data
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .flat_map(|p| [p[0], p[1], p[2], 255])
                     .collect(),
                 _ => unreachable!(),
@@ -1664,7 +1684,9 @@ fn magick_decode_raw(
 }
 
 fn le_bytes_to_u16(raw: &[u8]) -> Vec<u16> {
-    raw.chunks_exact(2)
+    raw.as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect()
 }
@@ -1811,7 +1833,9 @@ fn diff_optional_host_magick_oracle() {
         let got_ga8 = magick_decode_raw(&dir, &ga8_p, &[], 8, "rgba", "magick tiff ga8");
         let exp_ga8: Vec<u8> = ga8
             .data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[0], p[0], p[1]])
             .collect();
         assert_eq!(got_ga8, exp_ga8, "magick tiff8 gray-alpha");
@@ -1822,7 +1846,9 @@ fn diff_optional_host_magick_oracle() {
         let exp_ga16: Vec<u16> = ga16
             .samples_u16()
             .unwrap()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[0], p[0], p[1]])
             .collect();
         assert_eq!(
@@ -1879,7 +1905,7 @@ fn diff_optional_host_magick_oracle() {
             let (w, h) = (31u32, 23u32);
             let rgb = synth_smooth_rgb(w, h);
             let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-            for (i, c) in rgb.chunks_exact(3).enumerate() {
+            for (i, c) in rgb.as_chunks::<3>().0.iter().enumerate() {
                 rgba.extend_from_slice(&[c[0], c[1], c[2], ((i * 17) & 0xFF) as u8]);
             }
             let rp = dir.write("w.rgba", &rgba);
@@ -1951,8 +1977,10 @@ fn diff_optional_host_magick_oracle() {
             for (px_i, (o, m)) in f
                 .image
                 .data
-                .chunks_exact(4)
-                .zip(slice.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(slice.as_chunks::<4>().0)
                 .enumerate()
             {
                 assert_eq!(o[3], m[3], "magick gif f{i} px{px_i} alpha");
@@ -2267,8 +2295,10 @@ fn diff_optional_host_ffmpeg_oracle() {
         for (px_i, (o, m)) in f
             .image
             .data
-            .chunks_exact(4)
-            .zip(slice.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(slice.as_chunks::<4>().0)
             .enumerate()
         {
             let (x, y) = (px_i % 8, px_i / 8);
@@ -2278,7 +2308,7 @@ fn diff_optional_host_ffmpeg_oracle() {
                 // `image` 0.25, and `magick -coalesce` clear to `[0, 0, 0, 0]`, while FFmpeg's
                 // `gifdec` restores opaque `global_pal[bg_index]` (`[0, 0, 0, 255]`).
                 assert!(
-                    m[3] == 0 || m == [0, 0, 0, 255],
+                    m[3] == 0 || *m == [0, 0, 0, 255],
                     "ffmpeg gif f{i} px{px_i}: expected cleared bg, got {m:?}"
                 );
             } else {
@@ -2308,8 +2338,10 @@ fn diff_optional_host_ffmpeg_oracle() {
     assert_u8_close(&our_alph.data, &ff_alph, 24, 5.0, "ffmpeg VP8X+ALPH");
     for (i, (o, f)) in our_alph
         .data
-        .chunks_exact(4)
-        .zip(ff_alph.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(ff_alph.as_chunks::<4>().0)
         .enumerate()
     {
         assert_eq!(o[3], f[3], "ffmpeg VP8X+ALPH exact alpha px{i}");
@@ -2344,7 +2376,9 @@ fn diff_optional_host_ffmpeg_oracle() {
         );
         let ff_bytes = fs::read(&out_p).unwrap();
         let ff_f: Vec<f32> = ff_bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(ff_f.len(), px * 3);

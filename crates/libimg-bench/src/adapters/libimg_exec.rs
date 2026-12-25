@@ -376,7 +376,7 @@ fn drop_oracle_alpha_f32(slot: &mut Option<OracleImage>) -> Result<()> {
         return Ok(());
     }
     let mut rgb = Vec::with_capacity((img.width as usize) * (img.height as usize) * 3);
-    for px in img.raw_bytes.chunks_exact(16) {
+    for px in img.raw_bytes.as_chunks::<16>().0 {
         rgb.push(f32::from_le_bytes([px[0], px[1], px[2], px[3]]));
         rgb.push(f32::from_le_bytes([px[4], px[5], px[6], px[7]]));
         rgb.push(f32::from_le_bytes([px[8], px[9], px[10], px[11]]));
@@ -390,7 +390,9 @@ fn decode_u16_ne_samples(bytes: &[u8]) -> Result<Vec<u16>> {
         anyhow::bail!("U16 DecodedImage byte length {} is not even", bytes.len());
     }
     Ok(bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_ne_bytes([c[0], c[1]]))
         .collect())
 }
@@ -469,7 +471,9 @@ pub(super) fn finalize_decoded_libimg_outcome(
                 (libimg::SampleType::F32, libimg::ChannelLayout::Rgb) => {
                     let f32_samples: Vec<f32> = decoded
                         .data
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
                         .collect();
                     Some(OracleImage::from_f32(w, h, 3, &f32_samples)?)
@@ -477,7 +481,9 @@ pub(super) fn finalize_decoded_libimg_outcome(
                 (libimg::SampleType::F32, libimg::ChannelLayout::Rgba) => {
                     let f32_samples: Vec<f32> = decoded
                         .data
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
                         .collect();
                     Some(OracleImage::from_f32(w, h, 4, &f32_samples)?)

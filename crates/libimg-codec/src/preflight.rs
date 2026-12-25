@@ -328,7 +328,7 @@ pub fn is_avif_brand(head: &[u8]) -> bool {
     let mut has_avif = false;
     let mut has_heic = false;
     if let Some(compat) = head.get(brand_off + 8..end) {
-        for brand in compat.chunks_exact(4) {
+        for brand in compat.as_chunks::<4>().0 {
             if brand == b"avif" || brand == b"avis" {
                 has_avif = true;
             } else if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx") {

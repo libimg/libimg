@@ -553,14 +553,14 @@ fn to_rgba8_owned(layout: ChannelLayout, data: &[u8]) -> ImgResult<Vec<u8>> {
         }
         ChannelLayout::GrayAlpha => {
             let mut out = Vec::with_capacity(data.len() * 2);
-            for px in data.chunks_exact(2) {
+            for px in data.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             Ok(out)
         }
         ChannelLayout::Rgb => {
             let mut out = Vec::with_capacity((data.len() / 3) * 4);
-            for px in data.chunks_exact(3) {
+            for px in data.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             Ok(out)

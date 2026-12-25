@@ -375,7 +375,7 @@ mod codec_impl {
                 let raw_payload = cur.read_bytes(expected_bytes)?;
                 if is_u16 {
                     let mut out = Vec::with_capacity(expected_bytes);
-                    for pair in raw_payload.chunks_exact(2) {
+                    for pair in raw_payload.as_chunks::<2>().0 {
                         let raw_val = u16::from_be_bytes([pair[0], pair[1]]);
                         let scaled = scale_pnm_u16(raw_val, info.maxval);
                         out.extend_from_slice(&scaled.to_ne_bytes());
@@ -632,7 +632,7 @@ mod codec_impl {
         let mut out = Vec::with_capacity(header.len() + expected);
         out.extend_from_slice(header.as_bytes());
         if spec.format.sample_type == SampleType::U16 {
-            for pair in data.chunks_exact(2) {
+            for pair in data.as_chunks::<2>().0 {
                 let val = u16::from_ne_bytes([pair[0], pair[1]]);
                 out.extend_from_slice(&val.to_be_bytes());
             }

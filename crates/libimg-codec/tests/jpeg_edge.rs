@@ -14,7 +14,7 @@ fn smooth_rgb_and_luma(width: u16, height: u16) -> (Vec<u8>, Vec<u8>) {
     let raw = rgba_img.into_raw();
     let mut rgb = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
     let mut luma = Vec::with_capacity(usize::from(width) * usize::from(height));
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[..3]);
         let y = (0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]))
             .round()
@@ -48,7 +48,9 @@ fn jpeg_edge_subsampling_progressive_dri_and_odd_mcu_differential() {
     for (w, h) in dims {
         let (rgb, luma) = smooth_rgb_and_luma(w, h);
         let gt_rgba: Vec<[f32; 4]> = rgb
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| {
                 [
                     f32::from(c[0]) / 255.0,
@@ -108,7 +110,9 @@ fn jpeg_edge_subsampling_progressive_dri_and_odd_mcu_differential() {
             assert_eq!((zw, zh), (u32::from(w), u32::from(h)));
             let dec_rgba = decoded.to_rgba_f32().unwrap();
             let zune_rgba: Vec<[f32; 4]> = zrgb
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| {
                     [
                         f32::from(c[0]) / 255.0,

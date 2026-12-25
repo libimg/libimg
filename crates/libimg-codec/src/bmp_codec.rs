@@ -183,7 +183,7 @@ pub(crate) fn decode_bmp_dib_for_ico(
         // For 32-bpp BGRA icons, preserve explicit alpha whenever any pixel has non-zero alpha;
         // otherwise apply the AND mask (handles both legacy RGB0 icons and fully transparent
         // icons whose AND mask is all 1s).
-        !out.chunks_exact(4).any(|px| px[3] != 0)
+        !out.as_chunks::<4>().0.iter().any(|px| px[3] != 0)
     };
 
     if apply_and {
@@ -365,7 +365,7 @@ fn decode_bmp_pixels(
                 }
             }
             16 => {
-                for (x, pair) in src_row[..w * 2].chunks_exact(2).enumerate() {
+                for (x, pair) in src_row[..w * 2].as_chunks::<2>().0.iter().enumerate() {
                     let raw = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
                     let rgb = [mr.extract(raw, 0), mg.extract(raw, 0), mb.extract(raw, 0)];
                     let a = ma.extract(raw, 255);
@@ -375,8 +375,10 @@ fn decode_bmp_pixels(
             24 => {
                 if out_ch == 3 {
                     for (s, d) in src_row[..w * 3]
-                        .chunks_exact(3)
-                        .zip(dst_row.chunks_exact_mut(3))
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<3>().0)
                     {
                         d[0] = s[2];
                         d[1] = s[1];
@@ -384,8 +386,10 @@ fn decode_bmp_pixels(
                     }
                 } else {
                     for (s, d) in src_row[..w * 3]
-                        .chunks_exact(3)
-                        .zip(dst_row.chunks_exact_mut(4))
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0)
                     {
                         d[0] = s[2];
                         d[1] = s[1];
@@ -398,8 +402,10 @@ fn decode_bmp_pixels(
                 if out_ch == 4 {
                     let use_alpha = hdr.masks[3] == 0xFF00_0000;
                     for (s, d) in src_row[..w * 4]
-                        .chunks_exact(4)
-                        .zip(dst_row.chunks_exact_mut(4))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0)
                     {
                         d[0] = s[2];
                         d[1] = s[1];
@@ -408,8 +414,10 @@ fn decode_bmp_pixels(
                     }
                 } else {
                     for (s, d) in src_row[..w * 4]
-                        .chunks_exact(4)
-                        .zip(dst_row.chunks_exact_mut(3))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<3>().0)
                     {
                         d[0] = s[2];
                         d[1] = s[1];
@@ -418,7 +426,7 @@ fn decode_bmp_pixels(
                 }
             }
             32 => {
-                for (x, quad) in src_row[..w * 4].chunks_exact(4).enumerate() {
+                for (x, quad) in src_row[..w * 4].as_chunks::<4>().0.iter().enumerate() {
                     let raw = u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                     let rgb = [mr.extract(raw, 0), mg.extract(raw, 0), mb.extract(raw, 0)];
                     let a = ma.extract(raw, 255);
@@ -486,7 +494,7 @@ fn decode_bmp_rle(
             let row_off = (dst_y * w + x) * 3;
             if is_rle8 {
                 let rgb = lookup(val, op_off)?;
-                for d in out[row_off..row_off + n * 3].chunks_exact_mut(3) {
+                for d in out[row_off..row_off + n * 3].as_chunks_mut::<3>().0 {
                     d.copy_from_slice(&rgb);
                 }
             } else {
@@ -497,7 +505,9 @@ fn decode_bmp_rle(
                     hi
                 };
                 for (i, d) in out[row_off..row_off + n * 3]
-                    .chunks_exact_mut(3)
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
                     .enumerate()
                 {
                     d.copy_from_slice(if (i & 1) == 0 { &hi } else { &lo });
@@ -678,7 +688,7 @@ pub fn encode_bmp(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
         ChannelLayout::Rgb => {
             let pad = stride - w * 3;
             for y in (0..h).rev() {
-                for px in data[y * w * 3..(y + 1) * w * 3].chunks_exact(3) {
+                for px in data[y * w * 3..(y + 1) * w * 3].as_chunks::<3>().0 {
                     out.extend_from_slice(&[px[2], px[1], px[0]]);
                 }
                 out.extend_from_slice(&pad_buf[..pad]);
@@ -686,14 +696,14 @@ pub fn encode_bmp(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
         }
         ChannelLayout::Rgba => {
             for y in (0..h).rev() {
-                for px in data[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
+                for px in data[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0 {
                     out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                 }
             }
         }
         ChannelLayout::GrayAlpha => {
             for y in (0..h).rev() {
-                for px in data[y * w * 2..(y + 1) * w * 2].chunks_exact(2) {
+                for px in data[y * w * 2..(y + 1) * w * 2].as_chunks::<2>().0 {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
             }

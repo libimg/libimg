@@ -252,11 +252,6 @@ cargo clippy --offline --locked --manifest-path plugins/libimg-plugin-example/Ca
 RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
 ```
 
-On newer stable Rust toolchains that enable `clippy::chunks_exact_to_as_chunks`
-(such as Rust 1.101), CI temporarily appends
-`-A clippy::chunks_exact_to_as_chunks` to the workspace clippy invocation
-pending a follow-up mechanical `as_chunks` sweep across 180 existing sites.
-
 ## Concurrency & Timing Notes
 
 - **Parallel `wgpu` / Vulkan tests:** `libimg-wgpu` serializes `wgpu` instance

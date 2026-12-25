@@ -834,7 +834,7 @@ fn adapt_for_encode(
             let bits = u32::from(img.spec.format.bit_depth.bits().clamp(1, 16));
             let src_max = (1u64 << bits) - 1;
             let mut scaled = Vec::with_capacity(img.data.len());
-            for chunk in img.data.chunks_exact(2) {
+            for chunk in img.data.as_chunks::<2>().0 {
                 let v = u64::from(u16::from_ne_bytes([chunk[0], chunk[1]])).min(src_max);
                 let s = ((v * 65_535 + src_max / 2) / src_max) as u16;
                 scaled.extend_from_slice(&s.to_ne_bytes());
@@ -956,15 +956,14 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
         out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
         out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
         out.push(TABLE[(n & 0x3F) as usize] as char);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         1 => {
             let n = u32::from(rem[0]) << 16;
@@ -1001,5 +1000,21 @@ mod tests {
         };
         let err = resize_decoded(&img, 4096, 1, &budget).unwrap_err();
         assert_eq!(err.code.as_ref(), "BUDGET_EXCEEDED", "got {err:?}");
+    }
+
+    #[test]
+    fn encode_base64_handles_all_remainder_lengths() {
+        // RFC 4648 section 10 vectors covering empty input and remainders 0, 1, and 2.
+        for (input, expected) in [
+            (b"".as_slice(), ""),
+            (b"f".as_slice(), "Zg=="),
+            (b"fo".as_slice(), "Zm8="),
+            (b"foo".as_slice(), "Zm9v"),
+            (b"foob".as_slice(), "Zm9vYg=="),
+            (b"fooba".as_slice(), "Zm9vYmE="),
+            (b"foobar".as_slice(), "Zm9vYmFy"),
+        ] {
+            assert_eq!(encode_base64(input), expected);
+        }
     }
 }

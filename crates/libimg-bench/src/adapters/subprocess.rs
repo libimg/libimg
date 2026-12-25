@@ -248,7 +248,7 @@ fn decode_pfm_oracle(raw: &[u8]) -> Result<OracleImage> {
     let mut samples = Vec::with_capacity(total_samples);
     for row in (0..height as usize).rev() {
         let slice = &payload[row * row_bytes..(row + 1) * row_bytes];
-        for chunk in slice.chunks_exact(4) {
+        for chunk in slice.as_chunks::<4>().0 {
             let bytes = [chunk[0], chunk[1], chunk[2], chunk[3]];
             let v = if little_endian {
                 f32::from_le_bytes(bytes)
@@ -298,7 +298,9 @@ fn decode_pam_p7_oracle(raw: &[u8]) -> Result<OracleImage> {
             bail!("PAM P7 16-bit payload length {} is not even", payload.len());
         }
         let samples: Vec<u16> = payload
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         OracleImage::from_u16(width, height, depth, &samples)

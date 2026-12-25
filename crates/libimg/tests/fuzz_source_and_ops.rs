@@ -474,7 +474,9 @@ mod streaming_parity {
         let (w, h) = (8u32, 8u32);
         let rgba = random_rgba_u8(w, h, 0xC0DE_6879);
         let rgb: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         let f32b: Vec<u8> = rgba
@@ -621,7 +623,9 @@ mod streaming_parity {
         let (w, h) = (160u32, 160u32);
         let rgba = random_rgba_u8(w, h, 0x6400_BEEF);
         let rgb: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         let rgba_spec = ImageSpec::new(w, h, PixelFormat::RGBA8).unwrap();

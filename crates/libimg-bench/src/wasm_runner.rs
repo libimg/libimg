@@ -752,7 +752,7 @@ await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
         let rgba = hex::decode(&hex_str).context("decoding rgba_hex from headless Chrome")?;
         if req.expected_channels == 3 {
             let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&px[..3]);
             }
             Some(OracleImage::from_u8(w, h, 3, rgb)?)

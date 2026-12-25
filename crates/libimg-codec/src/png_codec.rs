@@ -160,7 +160,7 @@ pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
     // PNG stores 16-bit samples big-endian; normalize in-place to native-endian `u16`
     // matching `TileData::U16` without allocating a second full-frame buffer.
     if sample_type == SampleType::U16 {
-        for pair in raw.chunks_exact_mut(2) {
+        for pair in raw.as_chunks_mut::<2>().0 {
             let val = u16::from_be_bytes([pair[0], pair[1]]);
             pair.copy_from_slice(&val.to_ne_bytes());
         }
@@ -249,7 +249,7 @@ pub fn encode_png(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
         }
         if spec.format.sample_type == SampleType::U16 {
             let mut be = Vec::with_capacity(expected);
-            for pair in data.chunks_exact(2) {
+            for pair in data.as_chunks::<2>().0 {
                 let val = u16::from_ne_bytes([pair[0], pair[1]]);
                 be.extend_from_slice(&val.to_be_bytes());
             }
@@ -476,7 +476,7 @@ pub fn decode_png_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<Image
         }
         let frame_src = &mut scratch[..got];
         if sample_type == SampleType::U16 {
-            for pair in frame_src.chunks_exact_mut(2) {
+            for pair in frame_src.as_chunks_mut::<2>().0 {
                 let val = u16::from_be_bytes([pair[0], pair[1]]);
                 pair.copy_from_slice(&val.to_ne_bytes());
             }
@@ -719,7 +719,7 @@ pub(crate) fn encode_png_frames_with_budget(
             if fmt.sample_type == SampleType::U16 {
                 be_scratch.clear();
                 be_scratch.reserve(f.image.data.len());
-                for pair in f.image.data.chunks_exact(2) {
+                for pair in f.image.data.as_chunks::<2>().0 {
                     let val = u16::from_ne_bytes([pair[0], pair[1]]);
                     be_scratch.extend_from_slice(&val.to_be_bytes());
                 }

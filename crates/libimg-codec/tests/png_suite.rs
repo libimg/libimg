@@ -332,7 +332,9 @@ fn png_suite_adam7_subtile_partial_passes_and_all_5_filters() {
         );
         let dec16 = assert_matches_image_png(&p_rgb16, &format!("Adam7_RGB16_f{filter_idx}"));
         let expected_u16: Vec<u16> = rgb16_be
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(dec16.samples_u16().unwrap(), expected_u16);

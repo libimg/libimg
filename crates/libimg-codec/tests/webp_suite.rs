@@ -113,7 +113,7 @@ fn webp_animated_vp8x_anmf_and_adversarial_bombs() {
     // Extract raw VP8L chunk payload from two encoded frames to assemble a valid animated WebP.
     let f0 = make_image(16, 16, ChannelLayout::Rgba);
     let mut f1 = make_image(8, 8, ChannelLayout::Rgba);
-    for px in f1.data.chunks_exact_mut(4) {
+    for px in f1.data.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[255, 10, 20, 255]);
     }
     let f0_webp = encode_webp(&f0.spec, &f0.data).unwrap();

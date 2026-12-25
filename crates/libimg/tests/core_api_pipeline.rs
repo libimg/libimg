@@ -588,7 +588,7 @@ fn open_open_with_save_and_save_as_roundtrip_all_writable_formats() {
     // reads via FileSource + decode_source) and fails at len - 1 or tight max_width.
     let mut noise = vec![0u8; 256 * 256 * 4];
     let mut state = 0x9E37_79B9u32;
-    for px in noise.chunks_exact_mut(4) {
+    for px in noise.as_chunks_mut::<4>().0 {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
@@ -672,8 +672,10 @@ fn pipeline_pointwise_stages_match_opchain_and_fuse() {
     // Alpha is preserved by all four RGB shorthands.
     for (src_px, dst_px) in img
         .as_bytes()
-        .chunks_exact(4)
-        .zip(fused_out.as_bytes().chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(fused_out.as_bytes().as_chunks::<4>().0)
     {
         assert_eq!(src_px[3], dst_px[3]);
     }
@@ -744,8 +746,10 @@ fn pipeline_pointwise_stages_match_opchain_and_fuse() {
     assert_eq!(thresh.as_bytes(), thresh_ref.as_bytes());
     for (s, d) in img
         .as_bytes()
-        .chunks_exact(4)
-        .zip(thresh.as_bytes().chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(thresh.as_bytes().as_chunks::<4>().0)
     {
         assert!(d[0] == 0 || d[0] == 255);
         assert_eq!(d[3], s[3]);

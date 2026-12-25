@@ -124,7 +124,7 @@ pub fn decode_hdr(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
 
         if standard_order {
             let dst_row = &mut out[line_idx * w * 12..(line_idx + 1) * w * 12];
-            for (i, dst) in dst_row.chunks_exact_mut(12).enumerate() {
+            for (i, dst) in dst_row.as_chunks_mut::<12>().0.iter_mut().enumerate() {
                 let mut rgb = rgbe_to_f32(r_plane[i], g_plane[i], b_plane[i], e_plane[i]);
                 if is_xyze {
                     rgb = xyz_to_linear_srgb(rgb);

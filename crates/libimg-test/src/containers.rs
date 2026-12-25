@@ -434,7 +434,7 @@ pub fn encode_jpeg_synthetic(
             let mut y_plane = Vec::with_capacity(w * h);
             let mut cb_full = Vec::with_capacity(w * h);
             let mut cr_full = Vec::with_capacity(w * h);
-            for rgb in pixels.chunks_exact(3) {
+            for rgb in pixels.as_chunks::<3>().0 {
                 let r = f64::from(rgb[0]);
                 let g = f64::from(rgb[1]);
                 let b = f64::from(rgb[2]);

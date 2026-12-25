@@ -414,7 +414,7 @@ impl DecodedImage {
             ));
         }
         let mut out = Vec::with_capacity(self.data.len() / 2);
-        for pair in self.data.chunks_exact(2) {
+        for pair in self.data.as_chunks::<2>().0 {
             out.push(u16::from_ne_bytes([pair[0], pair[1]]));
         }
         Ok(out)
@@ -432,7 +432,7 @@ impl DecodedImage {
             ));
         }
         let mut out = Vec::with_capacity(self.data.len() / 4);
-        for quad in self.data.chunks_exact(4) {
+        for quad in self.data.as_chunks::<4>().0 {
             out.push(f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]));
         }
         Ok(out)
@@ -459,14 +459,14 @@ impl DecodedImage {
                 }
             }
             (SampleType::U8, ChannelLayout::GrayAlpha) => {
-                for px in self.data.chunks_exact(2) {
+                for px in self.data.as_chunks::<2>().0 {
                     let g = f32::from(px[0]) / 255.0;
                     let a = f32::from(px[1]) / 255.0;
                     out.push([g, g, g, a]);
                 }
             }
             (SampleType::U8, ChannelLayout::Rgb) => {
-                for px in self.data.chunks_exact(3) {
+                for px in self.data.as_chunks::<3>().0 {
                     out.push([
                         f32::from(px[0]) / 255.0,
                         f32::from(px[1]) / 255.0,
@@ -476,7 +476,7 @@ impl DecodedImage {
                 }
             }
             (SampleType::U8, ChannelLayout::Rgba) => {
-                for px in self.data.chunks_exact(4) {
+                for px in self.data.as_chunks::<4>().0 {
                     out.push([
                         f32::from(px[0]) / 255.0,
                         f32::from(px[1]) / 255.0,
@@ -488,7 +488,7 @@ impl DecodedImage {
             (SampleType::U16, ChannelLayout::Gray) => {
                 let scale =
                     f32::from((1u32 << self.spec.format.bit_depth.bits()).saturating_sub(1) as u16);
-                for pair in self.data.chunks_exact(2) {
+                for pair in self.data.as_chunks::<2>().0 {
                     let g = f32::from(u16::from_ne_bytes([pair[0], pair[1]])) / scale;
                     out.push([g, g, g, 1.0]);
                 }
@@ -496,7 +496,7 @@ impl DecodedImage {
             (SampleType::U16, ChannelLayout::GrayAlpha) => {
                 let scale =
                     f32::from((1u32 << self.spec.format.bit_depth.bits()).saturating_sub(1) as u16);
-                for chunk in self.data.chunks_exact(4) {
+                for chunk in self.data.as_chunks::<4>().0 {
                     let g = f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale;
                     let a = f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale;
                     out.push([g, g, g, a]);
@@ -505,7 +505,7 @@ impl DecodedImage {
             (SampleType::U16, ChannelLayout::Rgb) => {
                 let scale =
                     f32::from((1u32 << self.spec.format.bit_depth.bits()).saturating_sub(1) as u16);
-                for chunk in self.data.chunks_exact(6) {
+                for chunk in self.data.as_chunks::<6>().0 {
                     out.push([
                         f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale,
                         f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale,
@@ -517,7 +517,7 @@ impl DecodedImage {
             (SampleType::U16, ChannelLayout::Rgba) => {
                 let scale =
                     f32::from((1u32 << self.spec.format.bit_depth.bits()).saturating_sub(1) as u16);
-                for chunk in self.data.chunks_exact(8) {
+                for chunk in self.data.as_chunks::<8>().0 {
                     out.push([
                         f32::from(u16::from_ne_bytes([chunk[0], chunk[1]])) / scale,
                         f32::from(u16::from_ne_bytes([chunk[2], chunk[3]])) / scale,
@@ -527,7 +527,7 @@ impl DecodedImage {
                 }
             }
             (SampleType::F32, ChannelLayout::Rgb) => {
-                for chunk in self.data.chunks_exact(12) {
+                for chunk in self.data.as_chunks::<12>().0 {
                     out.push([
                         f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
                         f32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
@@ -537,7 +537,7 @@ impl DecodedImage {
                 }
             }
             (SampleType::F32, ChannelLayout::Rgba) => {
-                for chunk in self.data.chunks_exact(16) {
+                for chunk in self.data.as_chunks::<16>().0 {
                     out.push([
                         f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
                         f32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
