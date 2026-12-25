@@ -210,3 +210,491 @@ fn jpeg_edge_rejects_malformed_markers_truncated_huffman_and_scan_bombs() {
         "bad SOS Ns",
     );
 }
+
+#[test]
+fn jpeg_registry_and_encode_feature_gate() {
+    use libimg_codec::{CodecFormat, DecodedImage, encode_format, register_builtin_codecs};
+    use libimg_core::{CodecRegistry, DecodeCapabilities, ImageSpec};
+
+    let mut reg = CodecRegistry::new();
+    register_builtin_codecs(&mut reg).unwrap();
+    let info = reg.get("jpeg").expect("jpeg registered");
+    assert!(info.can_decode);
+    assert_eq!(info.can_encode, cfg!(feature = "jpeg_encode"));
+
+    let spec = ImageSpec::new(4, 4, PixelFormat::RGB8).unwrap();
+    let img = DecodedImage::new(spec, DecodeCapabilities::default(), vec![128u8; 48]).unwrap();
+    let res = encode_format(&img, CodecFormat::Jpeg);
+    #[cfg(feature = "jpeg_encode")]
+    {
+        let jpg = res.expect("jpeg_encode enabled");
+        assert_eq!(sniff_container(&jpg), ContainerKind::Jpeg);
+    }
+    #[cfg(not(feature = "jpeg_encode"))]
+    assert!(matches!(res, Err(ImgError::UnsupportedFeature { .. })));
+}
+
+#[cfg(feature = "jpeg_encode")]
+mod encode_tests {
+    use std::sync::Arc;
+
+    use libimg_codec::{
+        CodecFormat, DecodedImage, GainMap, GainMapImageFormat, GainMapKind,
+        JPEG_ICC_MAX_CHUNK_BYTES, JpegEncodeOptions, JpegSubsampling as EncSub,
+        build_minimal_exif_orientation, encode_format, encode_jpeg, encode_jpeg_with_budget,
+        encode_jpeg_with_options,
+    };
+    use libimg_core::{DecodeCapabilities, ImageSpec, Orientation};
+
+    use super::*;
+
+    struct ParsedMarkers {
+        markers: Vec<u8>,
+        sof0_comps: Vec<(u8, u8, u8)>,
+        entropy_start: usize,
+    }
+
+    fn inspect_primary_jpeg(jpg: &[u8]) -> ParsedMarkers {
+        assert!(jpg.len() >= 4 && jpg[0] == 0xFF && jpg[1] == 0xD8);
+        assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
+        let mut pos = 2usize;
+        let mut markers = Vec::new();
+        let mut sof0_comps = Vec::new();
+        let entropy_start = loop {
+            assert_eq!(jpg[pos], 0xFF, "expected marker at {pos}");
+            let m = jpg[pos + 1];
+            markers.push(m);
+            let seg_len = usize::from(u16::from_be_bytes([jpg[pos + 2], jpg[pos + 3]]));
+            let payload = &jpg[pos + 4..pos + 2 + seg_len];
+            if m == 0xC0 {
+                assert_eq!(payload[0], 8, "SOF0 precision must be 8");
+                let nf = usize::from(payload[5]);
+                assert_eq!(payload.len(), 6 + 3 * nf);
+                for c in payload[6..].as_chunks::<3>().0 {
+                    sof0_comps.push((c[0], c[1], c[2]));
+                }
+            }
+            pos += 2 + seg_len;
+            if m == 0xDA {
+                break pos;
+            }
+        };
+        // Every 0xFF inside entropy-coded baseline scan (no DRI) must be stuffed with 0x00.
+        let entropy = &jpg[entropy_start..jpg.len() - 2];
+        let mut i = 0;
+        while i < entropy.len() {
+            if entropy[i] == 0xFF {
+                assert_eq!(
+                    entropy.get(i + 1),
+                    Some(&0x00),
+                    "unstuffed 0xFF in entropy scan at offset {i}"
+                );
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        ParsedMarkers {
+            markers,
+            sof0_comps,
+            entropy_start,
+        }
+    }
+
+    fn rmse_u8(a: &[u8], b: &[u8]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let sum: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| {
+                let d = f64::from(x) - f64::from(y);
+                d * d
+            })
+            .sum();
+        (sum / a.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn jpeg_encode_roundtrip() {
+        let budget = ResourceBudget::default();
+        let dims = [
+            (1u16, 1u16),
+            (1, 17),
+            (17, 1),
+            (7, 9),
+            (8, 8),
+            (9, 15),
+            (15, 17),
+            (16, 16),
+            (33, 19),
+            (64, 48),
+        ];
+
+        for (w, h) in dims {
+            let (rgb, luma) = smooth_rgb_and_luma(w, h);
+            let mut rgba = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+            for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], ((i * 53) & 0xFF) as u8]);
+            }
+
+            // Gray8 (4:0:0): single-component SOF0, no chroma tables, ignores subsampling field.
+            let g_spec = ImageSpec::new(u32::from(w), u32::from(h), PixelFormat::GRAY8).unwrap();
+            let g_jpg = encode_jpeg_with_options(
+                &g_spec,
+                &luma,
+                JpegEncodeOptions {
+                    quality: 92,
+                    subsampling: EncSub::S420,
+                },
+            )
+            .unwrap();
+            let g_jpg_444 = encode_jpeg_with_options(
+                &g_spec,
+                &luma,
+                JpegEncodeOptions {
+                    quality: 92,
+                    subsampling: EncSub::S444,
+                },
+            )
+            .unwrap();
+            assert_eq!(g_jpg, g_jpg_444, "Gray8 must always emit identical 4:0:0");
+            let g_info = inspect_primary_jpeg(&g_jpg);
+            assert_eq!(g_info.markers, [0xE0, 0xDB, 0xC0, 0xC4, 0xC4, 0xDA]);
+            assert_eq!(g_info.sof0_comps, [(1, 0x11, 0)]);
+            assert_eq!(g_info.entropy_start, 328);
+            let g_dec = decode_jpeg(&g_jpg, &budget).unwrap();
+            assert_eq!(g_dec.spec.format, PixelFormat::GRAY8);
+            assert_eq!(g_dec.dimensions(), (u32::from(w), u32::from(h)));
+            let g_img = image::load_from_memory_with_format(&g_jpg, ImageFormat::Jpeg).unwrap();
+            assert_eq!(g_dec.data, g_img.to_luma8().into_raw());
+            assert!(
+                rmse_u8(&g_dec.data, &luma) <= 8.0,
+                "gray {w}x{h} rmse={}",
+                rmse_u8(&g_dec.data, &luma)
+            );
+
+            // Rgb8 and Rgba8 (alpha-stripped -> byte-identical) for 4:4:4 and 4:2:0.
+            let rgb_spec = ImageSpec::new(u32::from(w), u32::from(h), PixelFormat::RGB8).unwrap();
+            let rgba_spec = ImageSpec::new(u32::from(w), u32::from(h), PixelFormat::RGBA8).unwrap();
+            for (sub, expected_hv) in [(EncSub::S444, 0x11u8), (EncSub::S420, 0x22u8)] {
+                let opts = JpegEncodeOptions {
+                    quality: 92,
+                    subsampling: sub,
+                };
+                let jpg = encode_jpeg_with_options(&rgb_spec, &rgb, opts).unwrap();
+                let jpg_rgba = encode_jpeg_with_options(&rgba_spec, &rgba, opts).unwrap();
+                assert_eq!(jpg, jpg_rgba, "Rgba8 must drop alpha identically to Rgb8");
+
+                let info = inspect_primary_jpeg(&jpg);
+                assert_eq!(
+                    info.markers,
+                    [0xE0, 0xDB, 0xDB, 0xC0, 0xC4, 0xC4, 0xC4, 0xC4, 0xDA]
+                );
+                assert_eq!(
+                    info.sof0_comps,
+                    [(1, expected_hv, 0), (2, 0x11, 1), (3, 0x11, 1)]
+                );
+                assert_eq!(info.entropy_start, 623);
+
+                let rep = check_container_preflight(&jpg, &budget).unwrap();
+                assert_eq!(rep.container, ContainerKind::Jpeg);
+                assert_eq!(
+                    (rep.width, rep.height),
+                    (Some(u32::from(w)), Some(u32::from(h)))
+                );
+                assert_eq!(rep.progressive_scans, 1);
+
+                let dec = decode_jpeg(&jpg, &budget).unwrap();
+                assert_eq!(dec.spec.format, PixelFormat::RGB8);
+                assert_eq!(dec.dimensions(), (u32::from(w), u32::from(h)));
+
+                let (zw, zh, zrgb) = zune_decode_jpeg_rgb(&jpg).unwrap();
+                assert_eq!((zw, zh), (u32::from(w), u32::from(h)));
+                assert_eq!(dec.data, zrgb, "zune mismatch {w}x{h} {sub:?}");
+
+                let img_ext = image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg).unwrap();
+                assert_eq!(dec.data, img_ext.to_rgb8().into_raw());
+
+                let tol = if sub == EncSub::S420 && (w < 16 || h < 16) {
+                    26.0
+                } else {
+                    8.0
+                };
+                let r = rmse_u8(&dec.data, &rgb);
+                assert!(r <= tol, "rgb {w}x{h} {sub:?} rmse={r:.2} > {tol}");
+            }
+        }
+
+        // Edge-replicated partial MCU padding: 1x1 and 3x5 solid black stay black (no white halo).
+        for (w, h) in [(1u32, 1), (3, 5)] {
+            let spec = ImageSpec::new(w, h, PixelFormat::RGB8).unwrap();
+            for val in [0u8, 255] {
+                let src = vec![val; (w * h * 3) as usize];
+                let jpg = encode_jpeg_with_options(
+                    &spec,
+                    &src,
+                    JpegEncodeOptions {
+                        quality: 50,
+                        subsampling: EncSub::S420,
+                    },
+                )
+                .unwrap();
+                let dec = decode_jpeg(&jpg, &budget).unwrap();
+                assert!(
+                    dec.data.iter().all(|&b| b.abs_diff(val) <= 1),
+                    "solid {val} {w}x{h} drifted: {:?}",
+                    &dec.data[..3]
+                );
+            }
+        }
+
+        // Default encode_jpeg matches encode_jpeg_with_options(Default) and encode_format.
+        let spec = ImageSpec::new(17, 13, PixelFormat::RGB8).unwrap();
+        let (rgb, _) = smooth_rgb_and_luma(17, 13);
+        let img =
+            DecodedImage::new(spec.clone(), DecodeCapabilities::default(), rgb.clone()).unwrap();
+        let a = encode_jpeg(&spec, &rgb).unwrap();
+        let b = encode_jpeg_with_options(&spec, &rgb, JpegEncodeOptions::default()).unwrap();
+        let c = encode_format(&img, CodecFormat::Jpeg).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+    }
+
+    #[test]
+    fn jpeg_encode_quality_monotonicity_subsampling_and_extremes() {
+        let budget = ResourceBudget::default();
+        let (w, h) = (64u32, 64u32);
+        let mut tex = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = f64::from(x);
+                let fy = f64::from(y);
+                let r = 128.0 + 60.0 * (fx * 0.17).sin() + 45.0 * (fy * 0.43 + fx * 0.29).cos();
+                let g = 128.0 + 55.0 * (fy * 0.23).cos() + 50.0 * ((fx - fy) * 0.61).sin();
+                let b = 128.0 + 65.0 * ((fx + fy) * 0.13).sin() + 40.0 * (fx * 0.91).cos();
+                tex.push(r.round().clamp(0.0, 255.0) as u8);
+                tex.push(g.round().clamp(0.0, 255.0) as u8);
+                tex.push(b.round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        let spec = ImageSpec::new(w, h, PixelFormat::RGB8).unwrap();
+
+        for sub in [EncSub::S444, EncSub::S420] {
+            let mut prev_len = 0usize;
+            let mut prev_rmse = f64::INFINITY;
+            for quality in [1u8, 10, 30, 50, 75, 90, 100] {
+                let jpg = encode_jpeg_with_options(
+                    &spec,
+                    &tex,
+                    JpegEncodeOptions {
+                        quality,
+                        subsampling: sub,
+                    },
+                )
+                .unwrap();
+                let dec = decode_jpeg(&jpg, &budget).unwrap();
+                let r = rmse_u8(&dec.data, &tex);
+                assert!(
+                    jpg.len() > prev_len,
+                    "{sub:?} q={quality}: len {} not > prev {prev_len}",
+                    jpg.len()
+                );
+                assert!(
+                    r < prev_rmse,
+                    "{sub:?} q={quality}: rmse {r:.3} not < prev {prev_rmse:.3}"
+                );
+                prev_len = jpg.len();
+                prev_rmse = r;
+            }
+            if sub == EncSub::S444 {
+                assert!(prev_rmse < 2.0, "Q100 4:4:4 rmse={prev_rmse:.3}");
+            }
+        }
+
+        // 4:4:4 preserves a sharp 1px red/cyan chroma checkerboard far better than 4:2:0.
+        let mut chroma_chk = Vec::with_capacity(32 * 32 * 3);
+        for y in 0..32 {
+            for x in 0..32 {
+                if (x + y) % 2 == 0 {
+                    chroma_chk.extend_from_slice(&[240, 20, 20]);
+                } else {
+                    chroma_chk.extend_from_slice(&[20, 220, 240]);
+                }
+            }
+        }
+        let c_spec = ImageSpec::new(32, 32, PixelFormat::RGB8).unwrap();
+        let j444 = encode_jpeg_with_options(
+            &c_spec,
+            &chroma_chk,
+            JpegEncodeOptions {
+                quality: 95,
+                subsampling: EncSub::S444,
+            },
+        )
+        .unwrap();
+        let j420 = encode_jpeg_with_options(
+            &c_spec,
+            &chroma_chk,
+            JpegEncodeOptions {
+                quality: 95,
+                subsampling: EncSub::S420,
+            },
+        )
+        .unwrap();
+        let r444 = rmse_u8(&decode_jpeg(&j444, &budget).unwrap().data, &chroma_chk);
+        let r420 = rmse_u8(&decode_jpeg(&j420, &budget).unwrap().data, &chroma_chk);
+        assert!(r444 < 10.0 && r420 > r444 * 5.0, "r444={r444} r420={r420}");
+
+        // Extreme DC swing (0 -> 255 -> 0 8x8 blocks at Q100 => DIFF = ±2040, category 11)
+        // and 1px 0/255 checkerboard (high-frequency AC + ZRL 0xF0 runs).
+        let mut extreme = vec![0u8; 32 * 8];
+        for y in 0..8 {
+            for x in 0..32 {
+                extreme[y * 32 + x] = match x / 8 {
+                    0 => 0,
+                    1 => 255,
+                    2 => 0,
+                    _ => {
+                        if (x + y) % 2 == 0 {
+                            255
+                        } else {
+                            0
+                        }
+                    }
+                };
+            }
+        }
+        let e_spec = ImageSpec::new(32, 8, PixelFormat::GRAY8).unwrap();
+        let e_jpg = encode_jpeg_with_options(
+            &e_spec,
+            &extreme,
+            JpegEncodeOptions {
+                quality: 100,
+                subsampling: EncSub::S444,
+            },
+        )
+        .unwrap();
+        let e_info = inspect_primary_jpeg(&e_jpg);
+        let entropy = &e_jpg[e_info.entropy_start..e_jpg.len() - 2];
+        assert!(
+            entropy.windows(2).any(|w| w == [0xFF, 0x00]),
+            "expected at least one stuffed 0xFF 0x00 byte in extreme Q100 scan"
+        );
+        let e_dec = decode_jpeg(&e_jpg, &budget).unwrap();
+        assert!(rmse_u8(&e_dec.data, &extreme) <= 1.0);
+        let e_img = image::load_from_memory_with_format(&e_jpg, ImageFormat::Jpeg).unwrap();
+        assert_eq!(e_dec.data, e_img.to_luma8().into_raw());
+    }
+
+    #[test]
+    fn jpeg_encode_metadata_icc_exif_orientation_and_gain_map_roundtrip() {
+        let budget = ResourceBudget::default();
+        let (rgb, _) = smooth_rgb_and_luma(16, 12);
+        let plain_spec = ImageSpec::new(16, 12, PixelFormat::RGB8).unwrap();
+        let plain = encode_jpeg(&plain_spec, &rgb).unwrap();
+
+        // Identity orientation + empty ICC + empty/prefix-only EXIF stay single-pass (no APP1/APP2).
+        let mut noop_spec = plain_spec.clone();
+        noop_spec.orientation = Some(Orientation::Normal);
+        noop_spec.color.icc_profile = Some(Arc::from(&[][..]));
+        noop_spec.exif = Some(Arc::from(&b"Exif\0\0"[..]));
+        assert_eq!(encode_jpeg(&noop_spec, &rgb).unwrap(), plain);
+
+        // Multi-chunk ICC APP2 + synthesized Orientation::Rotate90 APP1 EXIF.
+        let multi_icc: Vec<u8> = (0..(JPEG_ICC_MAX_CHUNK_BYTES + 777))
+            .map(|i| ((i * 29 + 13) & 0xFF) as u8)
+            .collect();
+        let mut rich_spec = plain_spec.clone();
+        rich_spec.color.icc_profile = Some(Arc::from(multi_icc.as_slice()));
+        rich_spec.orientation = Some(Orientation::Rotate90);
+        let rich_jpg = encode_jpeg(&rich_spec, &rgb).unwrap();
+        let rich_info = inspect_primary_jpeg(&rich_jpg);
+        assert_eq!(rich_info.markers.iter().filter(|&&m| m == 0xE1).count(), 1);
+        assert_eq!(rich_info.markers.iter().filter(|&&m| m == 0xE2).count(), 2);
+        let rich_dec = decode_jpeg(&rich_jpg, &budget).unwrap();
+        assert_eq!(
+            rich_dec.spec.color.icc_profile.as_deref(),
+            Some(multi_icc.as_slice())
+        );
+        assert_eq!(rich_dec.spec.orientation, Some(Orientation::Rotate90));
+        assert_eq!(rich_dec.data, decode_jpeg(&plain, &budget).unwrap().data);
+
+        // Existing EXIF with Rotate180 updated to FlipHorizontal via spec.orientation.
+        let mut exif_spec = plain_spec.clone();
+        exif_spec.exif = Some(Arc::from(build_minimal_exif_orientation(
+            Orientation::Rotate180,
+        )));
+        exif_spec.orientation = Some(Orientation::FlipHorizontal);
+        let exif_dec = decode_jpeg(&encode_jpeg(&exif_spec, &rgb).unwrap(), &budget).unwrap();
+        assert_eq!(exif_dec.spec.orientation, Some(Orientation::FlipHorizontal));
+
+        // Existing EXIF preserved when spec.orientation is None.
+        exif_spec.orientation = None;
+        let exif_keep = decode_jpeg(&encode_jpeg(&exif_spec, &rgb).unwrap(), &budget).unwrap();
+        assert_eq!(exif_keep.spec.orientation, Some(Orientation::Rotate180));
+
+        // JPEG GainMap (XMP hdrgm + MPF) round-trips via encode_jpeg_with_budget & encode_format.
+        let sec_spec = ImageSpec::new(8, 6, PixelFormat::GRAY8).unwrap();
+        let sec_jpg = encode_jpeg(&sec_spec, &[200u8; 48]).unwrap();
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0" hdrgm:GainMapMax="2.0"/></rdf:RDF></x:xmpmeta>"#;
+        let gm = GainMap {
+            kind: GainMapKind::UltraHdrXmp,
+            image_format: GainMapImageFormat::Jpeg,
+            image_data: Arc::from(sec_jpg.as_slice()),
+            width: Some(8),
+            height: Some(6),
+            iso_21496: None,
+            xmp: Some(Arc::from(&xmp[..])),
+            primary_xmp: None,
+            av1c: None,
+        };
+        let gm_jpg = encode_jpeg_with_budget(
+            &plain_spec,
+            &rgb,
+            JpegEncodeOptions::default(),
+            Some(&gm),
+            &budget,
+        )
+        .unwrap();
+        let gm_img = DecodedImage::new(
+            plain_spec.clone(),
+            DecodeCapabilities::default(),
+            rgb.clone(),
+        )
+        .unwrap()
+        .with_gain_map(Some(gm));
+        assert_eq!(encode_format(&gm_img, CodecFormat::Jpeg).unwrap(), gm_jpg);
+        let gm_dec = decode_jpeg(&gm_jpg, &budget).unwrap();
+        assert!(gm_dec.spec.has_gain_map);
+        let got_gm = gm_dec.gain_map.expect("gain map preserved");
+        assert_eq!(got_gm.image_format, GainMapImageFormat::Jpeg);
+        assert_eq!((got_gm.width, got_gm.height), (Some(8), Some(6)));
+
+        // Non-JPEG (AV1) gain map: rejected by encode_jpeg_with_budget, dropped by encode_format.
+        let av1_gm = GainMap {
+            kind: GainMapKind::Iso21496,
+            image_format: GainMapImageFormat::Av1,
+            image_data: Arc::from(&[0x12, 0x00][..]),
+            width: Some(8),
+            height: Some(6),
+            iso_21496: None,
+            xmp: None,
+            primary_xmp: None,
+            av1c: None,
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(
+                &plain_spec,
+                &rgb,
+                JpegEncodeOptions::default(),
+                Some(&av1_gm),
+                &budget,
+            ),
+            Err(ImgError::UnsupportedFeature { .. })
+        ));
+        let av1_img = DecodedImage::new(plain_spec, DecodeCapabilities::default(), rgb)
+            .unwrap()
+            .with_gain_map(Some(av1_gm));
+        assert_eq!(encode_format(&av1_img, CodecFormat::Jpeg).unwrap(), plain);
+    }
+}

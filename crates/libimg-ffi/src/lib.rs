@@ -320,11 +320,12 @@ pub extern "C" fn libimg_version_string() -> *const c_char {
 /// Write a heap-allocated, sorted, comma-separated list of built-in codec IDs
 /// usable through [`libimg_decode_bytes_as`] into `*out_formats`.
 ///
-/// Note that `jpeg` and `psd` are decode-only, and `raw` is excluded because
-/// headerless Bayer RAW requires explicit unpack parameters (vendor camera RAW
-/// containers `CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF` decode via
-/// [`libimg_decode_bytes`] or [`libimg_decode_bytes_as`] with `"raw"` or their
-/// extension). Free `*out_formats` with [`libimg_string_free`].
+/// Note that `psd` is decode-only (`jpeg` encodes baseline 8-bit JPEG via
+/// `libimg`'s default `jpeg_encode` feature, dropping alpha on `RGBA8`), and
+/// `raw` is excluded because headerless Bayer RAW requires explicit unpack
+/// parameters (vendor camera RAW containers `CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`
+/// decode via [`libimg_decode_bytes`] or [`libimg_decode_bytes_as`] with
+/// `"raw"` or their extension). Free `*out_formats` with [`libimg_string_free`].
 ///
 /// # Safety
 /// - If non-null and aligned, `out_formats` and `out_err` must be valid for

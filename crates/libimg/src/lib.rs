@@ -141,7 +141,7 @@
 //!
 //! - [`core`] (`libimg-core`): [`ImageSpec`], [`PixelFormat`], [`ColorInfo`], [`ResourceBudget`], [`ImgError`], [`CodecRegistry`], [`OpRegistry`]
 //! - [`io`] (`libimg-io`): [`ByteSource`], [`SliceSource`], [`MemorySource`], [`StreamSource`], `FileSource` (non-`wasm32`), [`MeteredSource`], [`IoMeter`], [`RangeCoalescer`], [`SafeCursor`], [`CycleGuard`]
-//! - [`codec`] (`libimg-codec`): `B1–B10` preflight, 18 built-in codec families (`PNG`, `JPEG` decode-only, `PNM`/`PAM`, `QOI`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `DNG`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`, `farbfeld`, `DDS`, `PSD`/`PSB` decode-only, camera `RAW` & packed Bayer), [`RowDecoder`], [`StreamSink`]
+//! - [`codec`] (`libimg-codec`): `B1–B10` preflight, 18 built-in codec families (`PNG`, `JPEG`, `PNM`/`PAM`, `QOI`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `DNG`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`, `farbfeld`, `DDS`, `PSD`/`PSB` decode-only, camera `RAW` & packed Bayer), [`RowDecoder`], [`StreamSink`]
 //! - [`raw`] (`libimg-raw`): Bayer/X-Trans RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, vendor camera RAW (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decoding, and demosaicing (incl. RCD and X-Trans 6×6)
 //! - [`ops`] (`libimg-ops`): [`Op`], [`SpatialOp`], [`BorderMode`], [`Lut1D`], [`PorterDuff`], [`OpKind`]
 //! - [`ir`] (`libimg-ir`): 4-state `64×64` sparse [`Mask`], mask algebra, [`OpChain`], [`CompiledOpChain`], [`DagGraph`], [`DagPlan`]
@@ -151,9 +151,10 @@
 //!
 //! # Cargo Features
 //!
-//! - `default`: enables all 18 codec features (`png`, `jpeg`, `pnm`, `qoi`, `raw`, `tiff`, `webp`,
-//!   `exr`, `gif`, `dng`, `bmp`, `tga`, `hdr`, `ico`, `avif`, `farbfeld`, `dds`, `psd`). `ico`
-//!   implies `bmp` and `png`.
+//! - `default`: enables all 18 codec families plus baseline JPEG encoding (`png`, `jpeg`,
+//!   `jpeg_encode`, `pnm`, `qoi`, `raw`, `tiff`, `webp`, `exr`, `gif`, `dng`, `bmp`, `tga`,
+//!   `hdr`, `ico`, `avif`, `farbfeld`, `dds`, `psd`). `jpeg_encode` implies `jpeg`; `ico` implies
+//!   `bmp` and `png`.
 //! - `parallel`: enables bounded multi-threaded `RayonExecutor` via `libimg-hal/parallel`.
 //! - `simd`: compiles opt-in isolated `libimg-simd` kernels (still off by default at runtime until
 //!   [`ImgContext::with_simd_enabled`] or [`StreamPipeline::with_simd_enabled`] is called).
@@ -224,6 +225,11 @@ pub use libimg_codec::{
 pub use libimg_codec::{
     JPEG_ICC_MAX_CHUNK_BYTES, JPEG_ICC_MAX_TOTAL_BYTES, JpegMetadata, decode_jpeg, embed_jpeg_icc,
     embed_jpeg_metadata,
+};
+#[cfg(feature = "jpeg_encode")]
+pub use libimg_codec::{
+    JpegEncodeOptions, JpegSubsampling, encode_jpeg, encode_jpeg_with_budget,
+    encode_jpeg_with_options,
 };
 #[cfg(feature = "pnm")]
 pub use libimg_codec::{PnmKind, decode_pnm, encode_pam, encode_pnm};
@@ -317,8 +323,9 @@ pub fn open_with(path: impl AsRef<Path>, budget: ResourceBudget) -> ImgResult<De
 /// [`CodecFormat::from_path`].
 ///
 /// Returns [`ImgError::UnsupportedFeature`] for missing, non-UTF-8, or unknown extensions (as
-/// well as decode-only formats such as JPEG). Encoding completes before `path` is opened so
-/// errors never create or truncate the destination file.
+/// well as decode-only formats such as PSD/PSB, or JPEG when `jpeg_encode` is disabled).
+/// Encoding completes before `path` is opened so errors never create or truncate the destination
+/// file.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save(image: &DecodedImage, path: impl AsRef<Path>) -> ImgResult<()> {
     let path = path.as_ref();

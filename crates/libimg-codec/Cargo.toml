@@ -8,9 +8,10 @@ rust-version.workspace = true
 description = "Clean-room decoders/encoders (PNM/PAM, QOI, PNG, JPEG, RAW Bayer, DNG, TIFF, WebP, OpenEXR, GIF, BMP, TGA, HDR, ICO, AVIF, Farbfeld, DDS, PSD/PSB) and B1-B10 adversarial preflight guards for libimg"
 
 [features]
-default = ["png", "jpeg", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
+default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
 png = ["dep:png", "dep:fdeflate"]
 jpeg = ["dep:zune-core", "dep:zune-jpeg"]
+jpeg_encode = ["jpeg"]
 pnm = []
 qoi = []
 raw = ["dep:libimg-raw"]

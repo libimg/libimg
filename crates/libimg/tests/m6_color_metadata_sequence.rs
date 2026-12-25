@@ -568,7 +568,19 @@ fn icc_codec_roundtrip_png_webp_tiff_avif_and_jpeg_app2_multichunk() {
         assert_eq!(dec.orientation(), Some(Orientation::Rotate90));
     }
 
-    // JPEG encode_format stays decode-only; embed_jpeg_icc supports single & multi-chunk APP2.
+    // JPEG encode_bytes preserves ICC when `jpeg_encode` is enabled; embed_jpeg_icc supports
+    // single & multi-chunk APP2.
+    #[cfg(feature = "jpeg_encode")]
+    {
+        let jpg_enc = encode_bytes(&img, CodecFormat::Jpeg).unwrap();
+        let jpg_dec = decode_bytes(&jpg_enc).unwrap();
+        assert_eq!(
+            jpg_dec.spec.color.icc_profile.as_deref(),
+            Some(p3_bytes.as_slice()),
+            "ICC round-trip failed for JPEG encode_bytes"
+        );
+    }
+    #[cfg(not(feature = "jpeg_encode"))]
     assert!(matches!(
         encode_bytes(&img, CodecFormat::Jpeg),
         Err(ImgError::UnsupportedFeature { .. })

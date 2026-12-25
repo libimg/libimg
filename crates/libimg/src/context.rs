@@ -954,6 +954,19 @@ impl ImgContext {
 
     /// Encode a [`DecodedImage`] using `format`.
     pub fn encode_bytes(&self, image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec<u8>> {
+        #[cfg(feature = "jpeg_encode")]
+        if format == CodecFormat::Jpeg {
+            return libimg_codec::encode_jpeg_with_budget(
+                &image.spec,
+                &image.data,
+                libimg_codec::JpegEncodeOptions::default(),
+                image
+                    .gain_map
+                    .as_ref()
+                    .filter(|gm| gm.image_format == libimg_codec::GainMapImageFormat::Jpeg),
+                &self.budget,
+            );
+        }
         encode_format(image, format)
     }
 

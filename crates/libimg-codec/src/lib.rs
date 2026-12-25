@@ -119,6 +119,11 @@ pub use jpeg_codec::{
     JPEG_ICC_MAX_CHUNK_BYTES, JPEG_ICC_MAX_TOTAL_BYTES, JpegMetadata, decode_jpeg, embed_jpeg_icc,
     embed_jpeg_metadata,
 };
+#[cfg(feature = "jpeg_encode")]
+pub use jpeg_codec::{
+    JpegEncodeOptions, JpegSubsampling, encode_jpeg, encode_jpeg_with_budget,
+    encode_jpeg_with_options,
+};
 pub use plugin::{CodecPlugin, validate_plugin_image, validate_plugin_preflight};
 #[cfg(feature = "png")]
 pub use png_codec::{decode_png, decode_png_frames, encode_png, encode_png_frames};
@@ -710,7 +715,7 @@ pub fn register_builtin_codecs(registry: &mut CodecRegistry) -> ImgResult<()> {
             ..DecodeCapabilities::default()
         },
         can_decode: true,
-        can_encode: false,
+        can_encode: cfg!(feature = "jpeg_encode"),
         priority: 100,
         origin: CodecOrigin::Builtin,
     })?;
@@ -1229,6 +1234,18 @@ pub fn encode_format(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec
         CodecFormat::Farbfeld => encode_farbfeld(&image.spec, &image.data),
         #[cfg(feature = "dds")]
         CodecFormat::Dds => encode_dds(&image.spec, &image.data),
+        #[cfg(feature = "jpeg_encode")]
+        CodecFormat::Jpeg => encode_jpeg_with_budget(
+            &image.spec,
+            &image.data,
+            JpegEncodeOptions::default(),
+            image
+                .gain_map
+                .as_ref()
+                .filter(|gm| gm.image_format == GainMapImageFormat::Jpeg),
+            &ResourceBudget::default(),
+        ),
+        #[cfg(not(feature = "jpeg_encode"))]
         CodecFormat::Jpeg => Err(ImgError::unsupported(
             "JPEG encoding is not enabled in built-in clean-room codecs",
             None,

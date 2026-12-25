@@ -53,7 +53,7 @@ test profiles:
 |---|---|---|
 | `core` | `libimg-core`, `libimg-io`, `libimg-store`, `libimg-ir`, `libimg-test`, `libimg` | Core types, budgets, I/O, store, IR, fixtures, and top-level facade (default features). |
 | `ops` | `libimg-ops`, `libimg-simd`, `libimg-hal` | Point/color/spatial/compose ops, isolated SIMD kernels, and CPU HAL. Pass `--features libimg-hal/parallel,libimg-hal/simd` for optional HAL features. |
-| `codecs` | `libimg-codec` | All 18 built-in codec features (17 integration test targets), streaming codecs, and `B1–B10` preflight guards. |
+| `codecs` | `libimg-codec` | All 18 built-in codec families (19 codec features incl. `jpeg_encode`; 17 integration test targets), streaming codecs, and `B1–B10` preflight guards. |
 | `raw` | `libimg-raw` | Clean-room DNG and vendor camera RAW (`CR2`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`) decoding, demosaicing (incl. RCD and X-Trans 6×6), and camera TOML profiles. (Packed RAW Bayer in `libimg-codec` lives in `scripts/test-subset codecs --test raw_bayer`; end-to-end vendor RAW dispatch/adversarial tests live in `crates/libimg/tests/m6_raw_formats.rs`.) |
 | `gpu` | `libimg-wgpu` | `naga` WGSL validation and `wgpu` compute/timing tests. Requires a Vulkan (e.g. Mesa Lavapipe), Metal, or DX12 adapter. |
 | `bindings` | `libimg-ffi`, `libimg-py`, `libimg-wasm`, `libimg-agent` | C99 ABI, PyO3/PEP 3118, host-side WASM API, and agent CLI/MCP tests. |

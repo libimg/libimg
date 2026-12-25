@@ -3,8 +3,8 @@
 //! Tier-1 WebAssembly (`wasm32-unknown-unknown`) bindings and pure-Rust wrappers for `libimg`.
 //!
 //! Feature profiles:
-//! - `minimal`: `png` + `jpeg`
-//! - `web_default` (default): `png` + `jpeg` + `webp` + `gif` + `qoi` + `pnm`
+//! - `minimal`: `png` + `jpeg` (JPEG decode-only; keeps `minimal` within the `H7` Brotli budget)
+//! - `web_default` (default): `png` + `jpeg` + `jpeg_encode` + `webp` + `gif` + `qoi` + `pnm`
 //! - `full_raw_hdr`: all web codecs + `exr` + `tiff` + `dng` + `raw` + `bmp` + `tga` + `hdr` +
 //!   `ico` + `avif` + `farbfeld` + `dds` + `psd`
 
@@ -661,7 +661,8 @@ pub fn active_profile_name() -> String {
         feature = "qoi",
         feature = "pnm",
         feature = "png",
-        feature = "jpeg"
+        feature = "jpeg",
+        feature = "jpeg_encode"
     )) {
         "full_raw_hdr".to_owned()
     } else if cfg!(all(
@@ -670,7 +671,8 @@ pub fn active_profile_name() -> String {
         feature = "qoi",
         feature = "pnm",
         feature = "png",
-        feature = "jpeg"
+        feature = "jpeg",
+        feature = "jpeg_encode"
     )) {
         "web_default".to_owned()
     } else {
@@ -707,6 +709,10 @@ pub fn enabled_codec_ids() -> Vec<&'static str> {
 }
 
 /// Return enabled codec IDs serialized as a JSON array string.
+///
+/// Note that `"jpeg"` is decode-only in `minimal` and supports baseline 8-bit encoding (alpha
+/// dropped) via [`encode_from_rgba8`] when `feature = "jpeg_encode"` is enabled (`web_default`
+/// and `full_raw_hdr`).
 #[wasm_bindgen]
 pub fn supported_codecs_json() -> String {
     match serde_json::to_string(&enabled_codec_ids()) {
@@ -1096,6 +1102,18 @@ fn encode_from_rgba8_with_ctx(
         let spec = ImageSpec::new(width, height, PixelFormat::RGBA16)?;
         let img = DecodedImage::new(spec, DecodeCapabilities::default(), expanded)?;
         return Ok(ctx.encode_bytes(&img, fmt)?);
+    }
+
+    #[cfg(feature = "jpeg_encode")]
+    if fmt == CodecFormat::Jpeg {
+        let spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;
+        return Ok(libimg_codec::encode_jpeg_with_budget(
+            &spec,
+            rgba,
+            libimg_codec::JpegEncodeOptions::default(),
+            None,
+            budget,
+        )?);
     }
 
     let spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;

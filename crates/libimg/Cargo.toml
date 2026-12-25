@@ -8,12 +8,13 @@ rust-version.workspace = true
 description = "Safe, portable, zero-unsafe top-level facade composing libimg-core, libimg-ops, libimg-io, libimg-codec, libimg-store, libimg-ir, and libimg-hal"
 
 [features]
-default = ["png", "jpeg", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
+default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
 parallel = ["libimg-hal/parallel"]
 simd = ["libimg-hal/simd"]
 wgpu = ["dep:libimg-wgpu"]
 png = ["libimg-codec/png"]
 jpeg = ["libimg-codec/jpeg"]
+jpeg_encode = ["jpeg", "libimg-codec/jpeg_encode"]
 pnm = ["libimg-codec/pnm"]
 qoi = ["libimg-codec/qoi"]
 raw = ["libimg-codec/raw"]

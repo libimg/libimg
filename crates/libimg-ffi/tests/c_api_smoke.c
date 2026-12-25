@@ -509,8 +509,36 @@ int main(int argc, char **argv) {
     EXPECT_ERR(libimg_encode_bytes(strict_ctx, img, "png", NULL, &enc_len, &err), LIBIMG_STATUS_NULL_ARG, &err);
     EXPECT_ERR(libimg_encode_bytes(strict_ctx, img, "png", &enc_data, NULL, &err), LIBIMG_STATUS_NULL_ARG, &err);
     EXPECT_ERR(libimg_encode_bytes(strict_ctx, img, bad_utf8, &enc_data, &enc_len, &err), LIBIMG_STATUS_INVALID_UTF8, &err);
-    EXPECT_ERR(libimg_encode_bytes(strict_ctx, img, "jpeg", &enc_data, &enc_len, &err),
+    EXPECT_ERR(libimg_encode_bytes(strict_ctx, img, "psd", &enc_data, &enc_len, &err),
                LIBIMG_STATUS_UNSUPPORTED_FEATURE, &err);
+
+    /* Baseline 8-bit JPEG encode + preflight + decode round-trip (RGBA8 -> RGB8). */
+    {
+        uint8_t *jpg_data = NULL;
+        size_t jpg_len = 0;
+        LibimgImage *img_jpg = NULL;
+        LibimgPreflight jpg_pf;
+        memset(&jpg_pf, 0, sizeof(jpg_pf));
+        CHECK(libimg_encode_bytes(strict_ctx, img, "jpeg", &jpg_data, &jpg_len, &err) ==
+              LIBIMG_STATUS_OK);
+        CHECK(jpg_data != NULL && jpg_len > 4u && err == NULL);
+        CHECK(jpg_data[0] == 0xFFu && jpg_data[1] == 0xD8u);
+        CHECK(jpg_data[jpg_len - 2u] == 0xFFu && jpg_data[jpg_len - 1u] == 0xD9u);
+        CHECK(libimg_preflight(strict_ctx, jpg_data, jpg_len, &jpg_pf, &err) == LIBIMG_STATUS_OK);
+        CHECK(jpg_pf.container == LIBIMG_CONTAINER_JPEG);
+        CHECK(jpg_pf.has_width == 1u && jpg_pf.width == 16u);
+        CHECK(jpg_pf.has_height == 1u && jpg_pf.height == 12u);
+        CHECK(libimg_decode_bytes_as(strict_ctx, jpg_data, jpg_len, "jpeg", &img_jpg, &err) ==
+              LIBIMG_STATUS_OK);
+        CHECK(libimg_image_width(img_jpg) == 16u);
+        CHECK(libimg_image_height(img_jpg) == 12u);
+        CHECK(libimg_image_channels(img_jpg) == 3u);
+        CHECK(libimg_image_sample_type(img_jpg) == LIBIMG_SAMPLE_TYPE_U8);
+        CHECK(libimg_image_bit_depth(img_jpg) == 8u);
+        CHECK(libimg_image_len(img_jpg) == 16u * 12u * 3u);
+        libimg_image_free(img_jpg);
+        libimg_bytes_free(jpg_data, jpg_len);
+    }
 
     CHECK(libimg_encode_bytes(strict_ctx, img, "png", &enc_data, &enc_len, &err) == LIBIMG_STATUS_OK);
     CHECK(enc_data != NULL && enc_len > 0u && err == NULL);

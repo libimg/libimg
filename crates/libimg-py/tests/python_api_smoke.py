@@ -427,14 +427,32 @@ def test_codecs_and_io(fixtures: Path) -> None:
     assert_raises(NotImplementedError, libimg.save, rgba8, bad_ext)
     assert not bad_ext.exists()
 
-    existing_jpg = out_dir / "keep.jpg"
-    existing_jpg.write_bytes(b"sentinel")
-    assert_raises(NotImplementedError, rgba8.save, existing_jpg)
-    assert existing_jpg.read_bytes() == b"sentinel"
-    assert_raises(NotImplementedError, rgba8.save_as, existing_jpg, "jpeg")
-    assert existing_jpg.read_bytes() == b"sentinel"
+    # Baseline 8-bit JPEG encode/save/probe/decode round-trip (RGBA8 drops alpha -> RGB8).
+    jpg_bytes = libimg.encode(rgba8, "jpeg")
+    assert jpg_bytes == rgba8.encode("jpeg")
+    assert jpg_bytes[:2] == b"\xff\xd8" and jpg_bytes[-2:] == b"\xff\xd9"
+    jpg_rep = libimg.probe(jpg_bytes, strict)
+    assert jpg_rep.container == "jpeg"
+    assert (jpg_rep.width, jpg_rep.height) == (16, 12)
+    jpg_dec = libimg.decode(jpg_bytes, strict)
+    assert (jpg_dec.width, jpg_dec.height, jpg_dec.channels) == (16, 12, 3)
+    assert jpg_dec.to_bytes() == libimg.decode_as(jpg_bytes, "JPEG", strict).to_bytes()
+    jpg_path = out_dir / "saved.jpg"
+    rgba8.save(jpg_path)
+    assert jpg_path.read_bytes() == jpg_bytes
+    jpg_as_path = out_dir / "saved_as.jpeg"
+    rgba8.save_as(jpg_as_path, "jpeg")
+    assert jpg_as_path.read_bytes() == jpg_bytes
+    assert libimg.open(jpg_path, strict).to_bytes() == jpg_dec.to_bytes()
 
-    assert_raises(NotImplementedError, libimg.encode, rgba8, "jpeg")
+    existing_psd = out_dir / "keep.psd"
+    existing_psd.write_bytes(b"sentinel")
+    assert_raises(NotImplementedError, rgba8.save, existing_psd)
+    assert existing_psd.read_bytes() == b"sentinel"
+    assert_raises(NotImplementedError, rgba8.save_as, existing_psd, "psd")
+    assert existing_psd.read_bytes() == b"sentinel"
+
+    assert_raises(NotImplementedError, libimg.encode, rgba8, "psd")
     assert_raises(NotImplementedError, libimg.encode, rgba8, "hdr")
     assert_raises(NotImplementedError, libimg.encode, rgba8, "no_such_fmt")
     assert_raises(NotImplementedError, libimg.decode_as, b"1234", "raw")

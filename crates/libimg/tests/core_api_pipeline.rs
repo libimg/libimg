@@ -410,8 +410,8 @@ fn open_save_error_paths_and_no_truncate_on_failure() {
     .unwrap_err();
     assert!(matches!(err, ImgError::MalformedContainer { .. }));
 
-    // Unknown, missing, and decode-only (.jpg/.jpeg) extensions fail without creating files.
-    for name in ["out", "out.unknown", "out.jpg", "out.jpeg"] {
+    // Unknown, missing, and decode-only (.psd/.psb) extensions fail without creating files.
+    for name in ["out", "out.unknown", "out.psd", "out.psb"] {
         let p = dir.path().join(name);
         let err = libimg::save(&img, &p).unwrap_err();
         assert!(
@@ -422,17 +422,61 @@ fn open_save_error_paths_and_no_truncate_on_failure() {
     }
 
     // Existing file is not truncated when save / save_as fails.
-    let existing = dir.path().join("keep.jpg");
+    let existing = dir.path().join("keep.psd");
     std::fs::write(&existing, b"sentinel").unwrap();
     assert!(matches!(
         libimg::save(&img, &existing).unwrap_err(),
         ImgError::UnsupportedFeature { .. }
     ));
     assert!(matches!(
-        libimg::save_as(&img, &existing, CodecFormat::Jpeg).unwrap_err(),
+        libimg::save_as(&img, &existing, CodecFormat::Psd).unwrap_err(),
         ImgError::UnsupportedFeature { .. }
     ));
     assert_eq!(std::fs::read(&existing).unwrap(), b"sentinel");
+
+    // JPEG save/save_as/open & ImgContext budget enforcement (gated on `jpeg_encode`).
+    #[cfg(feature = "jpeg_encode")]
+    {
+        for name in ["out.jpg", "out.jpeg"] {
+            let p = dir.path().join(name);
+            libimg::save(&img, &p).unwrap();
+            let raw = std::fs::read(&p).unwrap();
+            assert_eq!(&raw[..2], &[0xFF, 0xD8]);
+            assert_eq!(&raw[raw.len() - 2..], &[0xFF, 0xD9]);
+            let dec = libimg::open(&p).unwrap();
+            assert_eq!(dec.dimensions(), img.dimensions());
+            assert_eq!(dec.spec.format, PixelFormat::RGB8);
+        }
+        let tight_ctx = ImgContext::new(ResourceBudget {
+            max_live_bytes: 512,
+            ..ResourceBudget::default()
+        })
+        .unwrap();
+        let tiny = DecodedImage::new(
+            ImageSpec::new(4, 4, PixelFormat::RGB8).unwrap(),
+            DecodeCapabilities::default(),
+            vec![128u8; 48],
+        )
+        .unwrap();
+        assert!(matches!(
+            tight_ctx
+                .encode_bytes(&tiny, CodecFormat::Jpeg)
+                .unwrap_err(),
+            ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            }
+        ));
+    }
+    #[cfg(not(feature = "jpeg_encode"))]
+    for name in ["out.jpg", "out.jpeg"] {
+        let p = dir.path().join(name);
+        assert!(matches!(
+            libimg::save(&img, &p).unwrap_err(),
+            ImgError::UnsupportedFeature { .. }
+        ));
+        assert!(!p.exists(), "{name} must not be created on error");
+    }
 
     // open_with rejects files exceeding max_bytes_read even for non-image payloads (checked
     // before reading/buffering).

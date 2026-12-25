@@ -76,7 +76,7 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
 | Format | Feature | Extensions | Decode | Encode | Streaming `decode_source` |
 |---|---|---|---|---|---|
 | PNG / APNG | `png` | `png`, `apng` | Yes | Yes | Yes (non-interlaced) |
-| JPEG | `jpeg` | `jpg`, `jpeg` | Yes | No | Bounded buffer |
+| JPEG | `jpeg`, `jpeg_encode` *(implies `jpeg`)* | `jpg`, `jpeg` | Yes | Yes *(baseline 8-bit `SOF0`, `jpeg_encode`)* | Bounded buffer |
 | PNM / PAM | `pnm` | `pnm`, `pam`, `ppm`, `pgm`, `pbm` | Yes (P1–P7) | Yes (P5/P6/P7) | Yes |
 | QOI | `qoi` | `qoi` | Yes | Yes | Yes |
 | TIFF / BigTIFF | `tiff` | `tiff`, `tif` | Yes | Yes | Yes (seekable non-DNG strip) |
@@ -96,14 +96,14 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
 
 ### Cargo Features
 
-- `default`: all 18 codec features above.
+- `default`: all 18 codec families above plus `jpeg_encode` (19 codec features; `jpeg_encode` implies `jpeg`, `ico` implies `bmp` and `png`).
 - `parallel`: bounded multi-threaded `RayonExecutor` (`libimg-hal/parallel`).
 - `simd`: compiles isolated `libimg-simd` kernels; opt in at runtime with `ImgContext::with_simd_enabled(true)` or `StreamPipeline::with_simd_enabled(true)`.
 - `wgpu`: portable WebGPU/Vulkan/Metal/DX12 compute backend (`libimg-wgpu`) and `Pipeline::wgpu`.
 
 ## Bindings, CLI & Companion Crates
 
-- **WebAssembly ([`crates/libimg-wasm`](crates/libimg-wasm/Cargo.toml)):** `wasm-bindgen` bindings for `wasm32-unknown-unknown` (`WasmEngine`, `WasmResourceBudget`, `probe_bytes`, `decode_to_rgba8`, `encode_from_rgba8`, `apply_op_chain_rgba8`, `develop_dng_to_rgba8`, plus `develop_camera_raw_to_rgba8` under `feature = "raw"` / `full_raw_hdr`, `WasmProbeReport::has_gain_map`, and `WasmDecodedRgba8::{color_primaries, transfer_function, has_gain_map, has_icc_profile, has_exif}`) with tree-shaken feature profiles `minimal` (`png`, `jpeg`, `H7` Brotli q9 `<= 256,000 B`), `web_default` (default), and `full_raw_hdr`.
+- **WebAssembly ([`crates/libimg-wasm`](crates/libimg-wasm/Cargo.toml)):** `wasm-bindgen` bindings for `wasm32-unknown-unknown` (`WasmEngine`, `WasmResourceBudget`, `probe_bytes`, `decode_to_rgba8`, `encode_from_rgba8`, `apply_op_chain_rgba8`, `develop_dng_to_rgba8`, plus `develop_camera_raw_to_rgba8` under `feature = "raw"` / `full_raw_hdr`, `WasmProbeReport::has_gain_map`, and `WasmDecodedRgba8::{color_primaries, transfer_function, has_gain_map, has_icc_profile, has_exif}`) with tree-shaken feature profiles `minimal` (`png`, `jpeg` decode-only, `H7` Brotli q9 `<= 256,000 B`), `web_default` (default; includes `jpeg_encode`), and `full_raw_hdr`.
   ```bash
   cargo build --locked --target wasm32-unknown-unknown --profile wasm-release -p libimg-wasm
   ```

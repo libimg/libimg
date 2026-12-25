@@ -803,7 +803,16 @@ fn adapt_for_encode(
                         | (SampleType::F32, BitDepth::B32)
                 )
         }
-        CodecFormat::Dng | CodecFormat::Jpeg | CodecFormat::Raw | CodecFormat::Psd => false,
+        CodecFormat::Jpeg => {
+            img.spec.format.sample_type != SampleType::U8
+                || img.spec.format.bit_depth != BitDepth::B8
+                || img.spec.format.is_planar
+                || !matches!(
+                    img.spec.format.layout,
+                    ChannelLayout::Gray | ChannelLayout::Rgb | ChannelLayout::Rgba
+                )
+        }
+        CodecFormat::Dng | CodecFormat::Raw | CodecFormat::Psd => false,
     };
 
     if !needs_convert {
@@ -856,12 +865,21 @@ fn adapt_for_encode(
         CodecFormat::Exr | CodecFormat::Hdr => PixelFormat::RGBA_F32,
         CodecFormat::Farbfeld => PixelFormat::RGBA16,
         CodecFormat::Dds if img.spec.format.sample_type == SampleType::F32 => PixelFormat::RGBA_F32,
+        CodecFormat::Jpeg
+            if matches!(
+                img.spec.format.layout,
+                ChannelLayout::Gray | ChannelLayout::GrayAlpha
+            ) =>
+        {
+            PixelFormat::GRAY8
+        }
+        CodecFormat::Jpeg => PixelFormat::RGB8,
         _ => PixelFormat::RGBA8,
     };
     let mut target_spec =
         ImageSpec::new(img.spec.width, img.spec.height, target_fmt).map_err(AgentError::from)?;
     target_spec.color = ColorInfo {
-        alpha: if img.spec.format.layout.has_alpha() {
+        alpha: if target_fmt.layout.has_alpha() && img.spec.format.layout.has_alpha() {
             AlphaMode::Straight
         } else {
             AlphaMode::Opaque
@@ -1015,6 +1033,38 @@ mod tests {
             (b"foobar".as_slice(), "Zm9vYmFy"),
         ] {
             assert_eq!(encode_base64(input), expected);
+        }
+    }
+
+    #[test]
+    fn adapt_for_encode_jpeg_preserves_native_u8_and_converts_others() {
+        let budget = ResourceBudget::default();
+        let gray_alpha8 = PixelFormat::new(
+            ChannelLayout::GrayAlpha,
+            SampleType::U8,
+            BitDepth::B8,
+            false,
+        )
+        .unwrap();
+        for (fmt, expected, val) in [
+            (PixelFormat::GRAY8, PixelFormat::GRAY8, 120u8),
+            (PixelFormat::RGB8, PixelFormat::RGB8, 120u8),
+            (PixelFormat::RGBA8, PixelFormat::RGBA8, 120u8),
+            (gray_alpha8, PixelFormat::GRAY8, 120u8),
+            (PixelFormat::GRAY16, PixelFormat::GRAY8, 0x80u8),
+            (PixelFormat::RGBA16, PixelFormat::RGB8, 0x80u8),
+        ] {
+            let spec = ImageSpec::new(3, 2, fmt).unwrap();
+            let len = spec.buffer_bytes().unwrap();
+            let img =
+                DecodedImage::new(spec, DecodeCapabilities::default(), vec![val; len]).unwrap();
+            let adapted = adapt_for_encode(&img, CodecFormat::Jpeg, &budget).unwrap();
+            assert_eq!(adapted.spec.format, expected, "from {fmt:?}");
+            if fmt != expected && !expected.layout.has_alpha() {
+                assert_eq!(adapted.spec.color.alpha, AlphaMode::Opaque);
+            }
+            let jpg = libimg_codec::encode_format(&adapted, CodecFormat::Jpeg).unwrap();
+            assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
         }
     }
 }

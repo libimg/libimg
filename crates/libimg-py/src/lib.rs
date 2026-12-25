@@ -685,7 +685,8 @@ impl PyImage {
 
 /// Return a sorted list of built-in codec IDs usable with `decode_as()`.
 ///
-/// Note that `'jpeg'` and `'psd'` are decode-only. `'raw'` is excluded because
+/// Note that `'psd'` is decode-only (`'jpeg'` encodes baseline 8-bit JPEG,
+/// dropping alpha on `rgba8`). `'raw'` is excluded because
 /// headerless Bayer buffers require explicit unpack parameters; vendor camera
 /// RAW containers (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decode via `decode()`
 /// or `decode_as(..., "raw")` (or their extension alias).

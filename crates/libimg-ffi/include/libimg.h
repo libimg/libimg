@@ -304,7 +304,8 @@ const char *libimg_version_string(void);
 /**
  * Write a heap-allocated, sorted, comma-separated list of built-in codec IDs
  * usable through `libimg_decode_bytes_as` (e.g. "avif,bmp,dds,...,webp"; note
- * `jpeg` and `psd` are decode-only, and `raw` is excluded because headerless
+ * `psd` is decode-only, `jpeg` encodes baseline 8-bit JPEG dropping alpha on
+ * `RGBA8`, and `raw` is excluded because headerless
  * Bayer RAW requires explicit unpack parameters, while vendor camera RAW
  * containers CR2/NEF/ARW/ORF/RW2/RAF decode via `libimg_decode_bytes` or
  * `libimg_decode_bytes_as` with `"raw"` or their extension) into `*out_formats`.
@@ -409,9 +410,9 @@ LibimgStatus libimg_decode_bytes_as(
 );
 
 /**
- * Encode `image` into `format` (NUL-terminated UTF-8 codec ID, e.g. "png").
- * On success, `*out_data` and `*out_len` hold the owned byte buffer (if
- * `*out_len == 0`, `*out_data` is NULL). Free with
+ * Encode `image` into `format` (NUL-terminated UTF-8 codec ID, e.g. "png",
+ * "jpeg"). On success, `*out_data` and `*out_len` hold the owned byte buffer
+ * (if `*out_len == 0`, `*out_data` is NULL). Free with
  * `libimg_bytes_free(*out_data, *out_len)`.
  */
 LibimgStatus libimg_encode_bytes(

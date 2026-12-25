@@ -68,6 +68,7 @@ fn profile_metadata_matches_enabled_features() {
             assert!(codecs.contains(&id), "missing {id} in full_raw_hdr");
         }
     } else if cfg!(all(
+        feature = "jpeg_encode",
         feature = "webp",
         feature = "gif",
         feature = "qoi",
@@ -89,6 +90,12 @@ fn profile_metadata_matches_enabled_features() {
     } else {
         assert_eq!(profile, "minimal");
         assert_eq!(codecs, vec!["png", "jpeg"]);
+        assert_eq!(
+            encode_from_rgba8_raw(1, 1, &[0, 0, 0, 255], "jpeg")
+                .unwrap_err()
+                .code,
+            "UNSUPPORTED_FEATURE"
+        );
     }
 }
 
@@ -215,6 +222,41 @@ fn png_probe_decode_encode_roundtrip_and_hint_checks() {
 fn web_default_and_full_raw_hdr_codec_roundtrips_and_feature_gates() {
     let rgba = sample_rgba8(8, 8);
     let opaque = sample_opaque_rgba8(8, 8);
+
+    #[cfg(feature = "jpeg_encode")]
+    {
+        let odd_rgba = sample_rgba8(15, 17);
+        let jpg_bytes = encode_from_rgba8_raw(15, 17, &odd_rgba, "jpeg").unwrap();
+        assert_eq!(&jpg_bytes[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpg_bytes[jpg_bytes.len() - 2..], &[0xFF, 0xD9]);
+        let probe = probe_bytes_raw(&jpg_bytes, None).unwrap();
+        assert_eq!(probe.container(), "jpeg");
+        assert_eq!((probe.width(), probe.height()), (Some(15), Some(17)));
+        let dec = decode_to_rgba8_raw(&jpg_bytes, None, None).unwrap();
+        assert_eq!(dec.format(), "jpeg");
+        assert_eq!((dec.width(), dec.height()), (15, 17));
+        assert_eq!(dec.rgba_slice().len(), 15 * 17 * 4);
+        assert!(
+            dec.rgba_slice()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255)
+        );
+
+        // SOF0 16-bit limit & tight buffer length errors propagate cleanly.
+        assert_eq!(
+            encode_from_rgba8_raw(65_536, 1, &vec![0u8; 65_536 * 4], "jpeg")
+                .unwrap_err()
+                .code,
+            "MALFORMED_CONTAINER"
+        );
+    }
+    #[cfg(not(feature = "jpeg_encode"))]
+    {
+        let err = encode_from_rgba8_raw(8, 8, &rgba, "jpeg").unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_FEATURE");
+    }
 
     #[cfg(feature = "webp")]
     {
@@ -500,6 +542,11 @@ fn bounds_and_overflow_guards_reject_untrusted_inputs_without_panic() {
         encode_from_rgba8_raw(4, 4, &rgba, "heic").unwrap_err().code,
         "UNSUPPORTED_FEATURE"
     );
+    assert_eq!(
+        encode_from_rgba8_raw(4, 4, &rgba, "psd").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+    #[cfg(not(feature = "jpeg_encode"))]
     assert_eq!(
         encode_from_rgba8_raw(4, 4, &rgba, "jpeg").unwrap_err().code,
         "UNSUPPORTED_FEATURE"

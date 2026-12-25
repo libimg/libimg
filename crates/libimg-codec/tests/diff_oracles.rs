@@ -55,8 +55,8 @@ use libimg_codec::{
     encode_webp,
 };
 use libimg_core::{
-    AlphaMode, BitDepth, ChannelLayout, DecodeCapabilities, ImageSpec, ImgError, PixelFormat,
-    ResourceBudget, SampleType, TransferFn,
+    AlphaMode, BitDepth, ChannelLayout, DecodeCapabilities, ImageSpec, PixelFormat, ResourceBudget,
+    SampleType, TransferFn,
 };
 use libimg_test::containers::{
     JpegMode, JpegSubsampling, PngEncodeOptions, encode_jpeg_synthetic, encode_png_custom,
@@ -609,12 +609,94 @@ fn diff_jpeg_vs_image_and_zune_subsampling_modes_and_odd_dims() {
         }
     }
 
-    // Built-in JPEG encode explicitly returns Unsupported.
+    // Built-in JPEG encode: gated on `jpeg_encode`.
     let sample = synth_u8(4, 4, ChannelLayout::Rgb, 1);
+    #[cfg(not(feature = "jpeg_encode"))]
     assert!(matches!(
         encode_format(&sample, CodecFormat::Jpeg),
-        Err(ImgError::UnsupportedFeature { .. })
+        Err(libimg_core::ImgError::UnsupportedFeature { .. })
     ));
+    #[cfg(feature = "jpeg_encode")]
+    {
+        use libimg_codec::{
+            JpegEncodeOptions, JpegSubsampling as EncSub, encode_jpeg_with_options,
+        };
+
+        let sample_jpg = encode_format(&sample, CodecFormat::Jpeg).unwrap();
+        let sample_dec = decode_jpeg(&sample_jpg, &budget).unwrap();
+        let sample_ref = load_image(&sample_jpg, ImageFormat::Jpeg, "libimg-jpeg sample");
+        assert_u8_close(
+            &sample_dec.data,
+            sample_ref.to_rgb8().as_raw(),
+            1,
+            0.5,
+            "libimg-jpeg sample",
+        );
+
+        // libimg-encoded JPEG -> zune-jpeg (exact) & image (<= 1 LSB) across qualities & odd dims.
+        for (w, h) in [(1u32, 1), (15, 17), (31, 29)] {
+            let rgb = synth_smooth_rgb(w, h);
+            let gray = synth_smooth_gray(w, h);
+            let rgb_spec = ImageSpec::new(w, h, PixelFormat::RGB8).unwrap();
+            let gray_spec = ImageSpec::new(w, h, PixelFormat::GRAY8).unwrap();
+            let rgba_spec = ImageSpec::new(w, h, PixelFormat::RGBA8).unwrap();
+            let rgba: Vec<u8> = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|c| [c[0], c[1], c[2], 123])
+                .collect();
+
+            for q in [1u8, 25, 50, 75, 85, 95, 100] {
+                // 4:0:0 Gray8
+                let g_jpg = encode_jpeg_with_options(
+                    &gray_spec,
+                    &gray,
+                    JpegEncodeOptions {
+                        quality: q,
+                        subsampling: EncSub::S420,
+                    },
+                )
+                .unwrap();
+                let g_lbl = format!("libimg-jpeg gray q={q} {w}x{h}");
+                let g_dec = decode_jpeg(&g_jpg, &budget).unwrap();
+                let g_opts = DecoderOptions::new_safe().jpeg_set_out_colorspace(ColorSpace::Luma);
+                let g_zune = ZuneJpegDecoder::new_with_options(ZCursor::new(&g_jpg), g_opts)
+                    .decode()
+                    .unwrap();
+                assert_eq!(g_dec.data, g_zune, "{g_lbl}: zune-jpeg mismatch");
+                let g_ref = load_image(&g_jpg, ImageFormat::Jpeg, &g_lbl);
+                assert_u8_close(&g_dec.data, g_ref.to_luma8().as_raw(), 1, 0.5, &g_lbl);
+
+                // 4:4:4 and 4:2:0 Rgb8 (+ Rgba8 alpha-strip parity at q=85)
+                for sub in [EncSub::S444, EncSub::S420] {
+                    let opts = JpegEncodeOptions {
+                        quality: q,
+                        subsampling: sub,
+                    };
+                    let jpg = encode_jpeg_with_options(&rgb_spec, &rgb, opts).unwrap();
+                    if q == 85 {
+                        assert_eq!(
+                            jpg,
+                            encode_jpeg_with_options(&rgba_spec, &rgba, opts).unwrap()
+                        );
+                    }
+                    let lbl = format!("libimg-jpeg {sub:?} q={q} {w}x{h}");
+                    let dec = decode_jpeg(&jpg, &budget).unwrap();
+                    let zopts = DecoderOptions::new_safe().jpeg_set_out_colorspace(ColorSpace::RGB);
+                    let zbytes = ZuneJpegDecoder::new_with_options(ZCursor::new(&jpg), zopts)
+                        .decode()
+                        .unwrap();
+                    assert_eq!(dec.data, zbytes, "{lbl}: zune-jpeg mismatch");
+                    let ref_img = load_image(&jpg, ImageFormat::Jpeg, &lbl);
+                    assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 1, 0.5, &lbl);
+                    if q == 100 && sub == EncSub::S444 {
+                        assert_u8_close(&dec.data, &rgb, 3, 1.0, &lbl);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2430,6 +2512,56 @@ fn diff_optional_host_ffmpeg_oracle() {
         assert_u8_close(&dec.data, &ff_rgb, 12, 3.0, &lbl);
     }
     checked.push("MJPEG");
+
+    // libimg-encoded baseline JPEG (4:4:4, 4:2:0, 4:0:0, odd 31x29) -> ffmpeg vs libimg & image.
+    #[cfg(feature = "jpeg_encode")]
+    {
+        use libimg_codec::{
+            JpegEncodeOptions, JpegSubsampling as EncSub, encode_jpeg_with_options,
+        };
+        let rgb_spec = ImageSpec::new(w, h, PixelFormat::RGB8).unwrap();
+        for (tag, sub) in [("444", EncSub::S444), ("420", EncSub::S420)] {
+            let lbl = format!("ffmpeg decode libimg jpeg {tag}");
+            let bytes = encode_jpeg_with_options(
+                &rgb_spec,
+                &smooth,
+                JpegEncodeOptions {
+                    quality: 90,
+                    subsampling: sub,
+                },
+            )
+            .unwrap();
+            let jp = dir.write(&format!("libimg_{tag}.jpg"), &bytes);
+            let dec = decode_jpeg(&bytes, &budget).unwrap();
+            let ref_img = load_image(&bytes, ImageFormat::Jpeg, &lbl);
+            assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 1, 0.5, &lbl);
+            let ff_rgb = ffmpeg_decode_raw(&dir, &jp, "rgb24", Some(1), &lbl);
+            assert_u8_close(&dec.data, &ff_rgb, 12, 3.0, &lbl);
+        }
+        let gray_smooth = synth_smooth_gray(w, h);
+        let gray_spec = ImageSpec::new(w, h, PixelFormat::GRAY8).unwrap();
+        let g_bytes = encode_jpeg_with_options(
+            &gray_spec,
+            &gray_smooth,
+            JpegEncodeOptions {
+                quality: 90,
+                subsampling: EncSub::S420,
+            },
+        )
+        .unwrap();
+        let gp = dir.write("libimg_400.jpg", &g_bytes);
+        let g_dec = decode_jpeg(&g_bytes, &budget).unwrap();
+        let ff_gray =
+            ffmpeg_decode_raw(&dir, &gp, "gray", Some(1), "ffmpeg decode libimg jpeg 400");
+        assert_u8_close(
+            &g_dec.data,
+            &ff_gray,
+            2,
+            0.5,
+            "ffmpeg decode libimg jpeg 400",
+        );
+        checked.push("JPEG_ENC");
+    }
 
     // ffmpeg libwebp-encoded lossy VP8 + alpha -> libimg vs image.
     if ffmpeg_has_codec("libwebp", false, true) {

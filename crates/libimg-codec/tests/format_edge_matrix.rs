@@ -2685,3 +2685,305 @@ fn farbfeld_dds_psd_edge_dimensions_and_registry_matrix() {
         assert_eq!(dec.data, gray);
     }
 }
+
+#[test]
+fn jpeg_encode_adversarial_bounds_and_registry() {
+    let mut reg = libimg_core::CodecRegistry::new();
+    libimg_codec::register_builtin_codecs(&mut reg).unwrap();
+    assert_eq!(
+        reg.get("jpeg").expect("jpeg codec").can_encode,
+        cfg!(feature = "jpeg_encode")
+    );
+
+    #[cfg(not(feature = "jpeg_encode"))]
+    {
+        let spec = ImageSpec::new(4, 4, PixelFormat::RGB8).unwrap();
+        let img = DecodedImage::new(
+            spec,
+            libimg_core::DecodeCapabilities::default(),
+            vec![0; 48],
+        )
+        .unwrap();
+        assert!(matches!(
+            libimg_codec::encode_format(&img, CodecFormat::Jpeg),
+            Err(ImgError::UnsupportedFeature { .. })
+        ));
+    }
+
+    #[cfg(feature = "jpeg_encode")]
+    {
+        use libimg_codec::{
+            JPEG_ICC_MAX_TOTAL_BYTES, JpegEncodeOptions, JpegSubsampling as EncSub, encode_jpeg,
+            encode_jpeg_with_budget, encode_jpeg_with_options,
+        };
+
+        let budget = ResourceBudget::default();
+        let spec8 = ImageSpec::new(8, 8, PixelFormat::RGB8).unwrap();
+        let rgb8 = vec![100u8; 8 * 8 * 3];
+
+        // Quality bounds: 0, 101, 255 rejected; 1 and 100 accepted.
+        for bad_q in [0u8, 101, 255] {
+            let err = encode_jpeg_with_options(
+                &spec8,
+                &rgb8,
+                JpegEncodeOptions {
+                    quality: bad_q,
+                    subsampling: EncSub::S420,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ImgError::MalformedContainer { .. }),
+                "q={bad_q}: {err:?}"
+            );
+        }
+        for ok_q in [1u8, 100] {
+            assert!(
+                encode_jpeg_with_options(
+                    &spec8,
+                    &rgb8,
+                    JpegEncodeOptions {
+                        quality: ok_q,
+                        subsampling: EncSub::S420,
+                    },
+                )
+                .is_ok()
+            );
+        }
+
+        // Zero dimensions rejected.
+        for (w, h) in [(0u32, 8), (8, 0), (0, 0)] {
+            let mut zero = spec8.clone();
+            zero.width = w;
+            zero.height = h;
+            assert!(matches!(
+                encode_jpeg(&zero, &[]),
+                Err(ImgError::MalformedContainer { .. })
+            ));
+        }
+
+        // SOF0 16-bit limit (65_536 fits default max_width=65_536, must fail SOF0 check).
+        for (w, h) in [(65_536u32, 1), (1, 65_536)] {
+            let over = ImageSpec::new(w, h, PixelFormat::GRAY8).unwrap();
+            assert!(matches!(
+                encode_jpeg(&over, &[]),
+                Err(ImgError::MalformedContainer {
+                    limit: Some(65_535),
+                    observed: Some(65_536),
+                    ..
+                })
+            ));
+        }
+        // 65_535 x 1 succeeds and passes preflight.
+        let max_w_spec = ImageSpec::new(65_535, 1, PixelFormat::GRAY8).unwrap();
+        let max_w_jpg = encode_jpeg(&max_w_spec, &vec![128u8; 65_535]).unwrap();
+        let max_w_rep = check_container_preflight(&max_w_jpg, &budget).unwrap();
+        assert_eq!((max_w_rep.width, max_w_rep.height), (Some(65_535), Some(1)));
+
+        // Dimension & pixel budget checks fire before data-length check / allocation.
+        let huge_px = ImageSpec::new(65_535, 65_535, PixelFormat::RGB8).unwrap();
+        assert!(matches!(
+            encode_jpeg(&huge_px, &[]),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::Pixels,
+                ..
+            })
+        ));
+        let tight_w = ResourceBudget {
+            max_width: 7,
+            ..budget.clone()
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(&spec8, &rgb8, JpegEncodeOptions::default(), None, &tight_w),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::Width,
+                ..
+            })
+        ));
+        let tight_h = ResourceBudget {
+            max_height: 7,
+            ..budget.clone()
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(&spec8, &rgb8, JpegEncodeOptions::default(), None, &tight_h),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::Height,
+                ..
+            })
+        ));
+        let invalid_budget = ResourceBudget {
+            max_live_bytes: 0,
+            ..budget.clone()
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(
+                &spec8,
+                &rgb8,
+                JpegEncodeOptions::default(),
+                None,
+                &invalid_budget,
+            ),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+
+        // Allocation budget: below framing, below input raster, and exact output-len boundary.
+        let below_header = ResourceBudget {
+            max_live_bytes: 624,
+            ..budget.clone()
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(
+                &spec8,
+                &rgb8,
+                JpegEncodeOptions::default(),
+                None,
+                &below_header,
+            ),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+        let spec64 = ImageSpec::new(64, 64, PixelFormat::RGB8).unwrap();
+        let below_raster = ResourceBudget {
+            max_live_bytes: 4096,
+            ..budget.clone()
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(
+                &spec64,
+                &[],
+                JpegEncodeOptions::default(),
+                None,
+                &below_raster,
+            ),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+        let mut rng = SplitMix64::new(0x9E37_79B9);
+        let noise: Vec<u8> = (0..16 * 16 * 3).map(|_| rng.next_u8()).collect();
+        let spec16 = ImageSpec::new(16, 16, PixelFormat::RGB8).unwrap();
+        let q100 = JpegEncodeOptions {
+            quality: 100,
+            subsampling: EncSub::S444,
+        };
+        let full = encode_jpeg_with_options(&spec16, &noise, q100).unwrap();
+        assert!(full.len() > noise.len(), "expected Q100 noise > raw 768 B");
+        let exact_budget = ResourceBudget {
+            max_live_bytes: full.len() as u64,
+            ..budget.clone()
+        };
+        assert_eq!(
+            encode_jpeg_with_budget(&spec16, &noise, q100, None, &exact_budget).unwrap(),
+            full
+        );
+        let short_budget = ResourceBudget {
+            max_live_bytes: (full.len() - 1) as u64,
+            ..budget.clone()
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(&spec16, &noise, q100, None, &short_budget),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+
+        // Metadata budget & 255-chunk APP2 ICC cap.
+        let mut icc_spec = spec8.clone();
+        icc_spec.color.icc_profile = Some(Arc::from(vec![0xABu8; 256]));
+        let tight_meta = ResourceBudget {
+            max_metadata_bytes: 128,
+            ..budget.clone()
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(
+                &icc_spec,
+                &rgb8,
+                JpegEncodeOptions::default(),
+                None,
+                &tight_meta,
+            ),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::MetadataBytes,
+                ..
+            })
+        ));
+        icc_spec.color.icc_profile = Some(Arc::from(vec![0u8; JPEG_ICC_MAX_TOTAL_BYTES + 1]));
+        let big_meta = ResourceBudget {
+            max_metadata_bytes: 64 * 1024 * 1024,
+            ..budget
+        };
+        assert!(matches!(
+            encode_jpeg_with_budget(
+                &icc_spec,
+                &rgb8,
+                JpegEncodeOptions::default(),
+                None,
+                &big_meta,
+            ),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+
+        // Single-segment APP1 EXIF cap (65_533 - 6 = 65_527 bytes) fails fast before encoding.
+        let mut exif_spec = spec8.clone();
+        exif_spec.exif = Some(Arc::from(vec![0u8; 65_528]));
+        assert!(matches!(
+            encode_jpeg(&exif_spec, &rgb8),
+            Err(ImgError::MalformedContainer {
+                limit: Some(65_527),
+                observed: Some(65_528),
+                ..
+            })
+        ));
+
+        // Input byte-length mismatch (short & long).
+        assert!(matches!(
+            encode_jpeg(&spec8, &rgb8[..rgb8.len() - 1]),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+        let mut long = rgb8;
+        long.push(0);
+        assert!(matches!(
+            encode_jpeg(&spec8, &long),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+
+        // Unsupported pixel formats (layouts, sample types, planar, sub-8-bit).
+        let bad_fmts = [
+            PixelFormat::new(
+                ChannelLayout::GrayAlpha,
+                SampleType::U8,
+                BitDepth::B8,
+                false,
+            )
+            .unwrap(),
+            PixelFormat::new(ChannelLayout::Bgr, SampleType::U8, BitDepth::B8, false).unwrap(),
+            PixelFormat::new(ChannelLayout::Bgra, SampleType::U8, BitDepth::B8, false).unwrap(),
+            PixelFormat::GRAY16,
+            PixelFormat::RGBA16,
+            PixelFormat::RGBA_F32,
+            PixelFormat::new(ChannelLayout::Rgb, SampleType::U8, BitDepth::B8, true).unwrap(),
+            PixelFormat::new(
+                ChannelLayout::Gray,
+                SampleType::U8,
+                BitDepth::new(4).unwrap(),
+                false,
+            )
+            .unwrap(),
+        ];
+        for fmt in bad_fmts {
+            let s = ImageSpec::new(2, 2, fmt).unwrap();
+            let buf = vec![0u8; s.buffer_bytes().unwrap()];
+            assert!(
+                matches!(
+                    encode_jpeg(&s, &buf),
+                    Err(ImgError::UnsupportedFeature { .. })
+                ),
+                "expected UnsupportedFeature for {fmt:?}"
+            );
+        }
+    }
+}
