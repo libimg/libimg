@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dng::{
     ParsedIfd, RawTagEntry, RefByteSource, TiffReaderCtx, cfa_bytes_to_pattern, read_chunk_bytes,
-    read_u16_from, read_u32_from, tiff_cur_u16,
+    read_u16_from, read_u32_from, reject_overlapping_chunk_ranges, tiff_cur_u16,
 };
 use crate::unpack::{
     RawMosaicBuffer, RawPackFormat, XTransPattern, shift_bayer_pattern, unpack_packed_rows,
@@ -291,7 +291,7 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
     if first_ifd >= src.len() as u64 {
         return TiffSniffResult {
             format: has_cr2_magic.then_some(CameraRawFormat::Cr2),
-            may_be_raw_past_prefix: false,
+            may_be_raw_past_prefix: !has_cr2_magic,
         };
     }
 
@@ -311,7 +311,8 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
     let mut saw_sony_tag = false;
     let mut saw_sony_alt_comp = false;
     let mut saw_cfa = false;
-    let mut saw_truncated_ptr = false;
+    let mut saw_truncated_ifd = false;
+    let mut saw_truncated_make = false;
     let mut make_hint: Option<CameraRawFormat> = None;
 
     while let Some(ifd_off) = queue.pop() {
@@ -322,7 +323,7 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
             continue;
         }
         if ifd_off >= src.len() as u64 {
-            saw_truncated_ptr = true;
+            saw_truncated_ifd = true;
             continue;
         }
         if guard.visit_offset(ifd_off).is_err() {
@@ -333,7 +334,7 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
             continue;
         };
         let Some(cnt_bytes) = src.get(off..off.saturating_add(2)) else {
-            saw_truncated_ptr = true;
+            saw_truncated_ifd = true;
             continue;
         };
         let cnt = u32::from(read_u16_from(cnt_bytes, big_endian));
@@ -351,7 +352,7 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
             continue;
         };
         if next_end > src.len() {
-            saw_truncated_ptr = true;
+            saw_truncated_ifd = true;
             continue;
         }
         for i in 0..(cnt as usize) {
@@ -398,7 +399,7 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
                         let s = String::from_utf8_lossy(b.split(|&c| c == 0).next().unwrap_or(&[]));
                         make_hint = make_hint.or_else(|| classify_tiff_make(&s));
                     } else {
-                        saw_truncated_ptr = true;
+                        saw_truncated_make = true;
                     }
                 }
                 TAG_SUB_IFDS
@@ -421,7 +422,7 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
                                 }
                             }
                         } else {
-                            saw_truncated_ptr = true;
+                            saw_truncated_ifd = true;
                         }
                     }
                 }
@@ -448,7 +449,8 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
     } else {
         None
     };
-    let may_be_raw_past_prefix = format.is_none() && saw_truncated_ptr && make_hint.is_some();
+    let may_be_raw_past_prefix = format.is_none()
+        && (saw_truncated_ifd || (saw_truncated_make && (saw_cfa || saw_sony_alt_comp)));
     TiffSniffResult {
         format,
         may_be_raw_past_prefix,
@@ -541,6 +543,12 @@ pub fn decode_camera_raw_source<S: ByteSource + ?Sized>(
     budget.validate()?;
     let metered = MeteredSource::with_budget(RefByteSource(source), budget.clone());
     let plan = inspect_camera_raw_source(&metered, budget)?;
+    // Enforce cumulative max_bytes_read before any decoder allocates its mosaic or chunk buffer.
+    let projected_reads = metered
+        .meter()
+        .bytes_read()
+        .saturating_add(plan.kind.remaining_payload_bytes());
+    budget.check_bytes_read(projected_reads)?;
     let mosaic = match plan.kind {
         RawPlanKind::Cr2(p) => cr2::decode(&metered, &plan.metadata, p, budget)?,
         RawPlanKind::Nef(p) => nef::decode(&metered, &plan.metadata, p, budget)?,
@@ -576,6 +584,19 @@ enum RawPlanKind {
     Raf(raf::RafPlan),
 }
 
+impl RawPlanKind {
+    fn remaining_payload_bytes(&self) -> u64 {
+        match self {
+            Self::Cr2(p) => p.remaining_payload_bytes(),
+            Self::Nef(p) => p.payload_bytes(),
+            Self::Arw(p) => p.payload_bytes(),
+            Self::Orf(p) => p.payload_bytes(),
+            Self::Rw2(p) => p.payload_bytes(),
+            Self::Raf(p) => p.payload_bytes(),
+        }
+    }
+}
+
 fn inspect_camera_raw_source<S: ByteSource + ?Sized>(
     source: &S,
     budget: &ResourceBudget,
@@ -595,7 +616,7 @@ fn inspect_camera_raw_source<S: ByteSource + ?Sized>(
     source.read_exact_at(0, &mut hdr)?;
 
     if &hdr[0..8] == b"FUJIFILM" {
-        return raf::inspect(source, budget);
+        return raf::inspect(source, hdr, budget);
     }
 
     let big_endian = match &hdr[0..2] {
@@ -631,10 +652,12 @@ fn inspect_tiff42_raw<S: ByteSource + ?Sized>(
     budget: &ResourceBudget,
 ) -> ImgResult<RawPlan> {
     let source_len = source.len();
+    let mut ext = [0u8; 8];
+    let mut ext_len = 0usize;
     let can_read_cr2 = source_len.is_none_or(|len| len >= 16);
     if can_read_cr2 {
-        let mut ext = [0u8; 8];
         source.read_exact_at(8, &mut ext)?;
+        ext_len = 8;
         if is_cr2_signature(&ext[0..4], first_ifd) {
             if ext[2] != 2 || ext[3] != 0 {
                 return Err(ImgError::unsupported(
@@ -651,8 +674,8 @@ fn inspect_tiff42_raw<S: ByteSource + ?Sized>(
     } else if let Some(len) = source_len
         && len >= 12
     {
-        let mut ext = [0u8; 4];
-        source.read_exact_at(8, &mut ext)?;
+        source.read_exact_at(8, &mut ext[..4])?;
+        ext_len = 4;
         if is_cr2_signature(&ext[0..4], first_ifd) {
             return Err(ImgError::malformed_bounds(
                 "truncated Canon CR2 16-byte header",
@@ -663,8 +686,11 @@ fn inspect_tiff42_raw<S: ByteSource + ?Sized>(
         }
     }
 
+    // Reuse the peeked `8..8+ext_len` bytes so classic TIFFs with `first_ifd == 8` do not
+    // incur a duplicate read against `MeteredSource`.
+    let cached = CachedSpanSource::new(source, 8, &ext[..ext_len]);
     let ctx = TiffReaderCtx {
-        source,
+        source: &cached,
         header_bytes: 8,
         source_len,
         big_endian,
@@ -672,16 +698,7 @@ fn inspect_tiff42_raw<S: ByteSource + ?Sized>(
         budget,
     };
     let mut walk = walk_tiff_ifds(&ctx, first_ifd)?;
-    if walk
-        .ifds
-        .iter()
-        .any(|(_, ifd)| ifd.raw_tags.contains_key(&TAG_DNG_VERSION))
-    {
-        return Err(ImgError::unsupported(
-            "DNG container should be decoded via decode_dng rather than decode_camera_raw",
-            Some(0),
-        ));
-    }
+    reject_dng_version(&walk)?;
 
     let fmt = classify_walked_tiff(&ctx, &walk)?;
     match fmt {
@@ -704,7 +721,6 @@ fn classify_walked_tiff<S: ByteSource + ?Sized>(
     let mut saw_sony = false;
     let mut saw_sony_alt = false;
     let mut saw_cfa = false;
-    let mut make_hint = None;
 
     for (_, ifd) in &walk.ifds {
         let tags = &ifd.raw_tags;
@@ -736,18 +752,29 @@ fn classify_walked_tiff<S: ByteSource + ?Sized>(
         if ctx.optional_tag_u64(ifd, TAG_PHOTOMETRIC)? == Some(PHOTOMETRIC_CFA) {
             saw_cfa = true;
         }
-        if make_hint.is_none()
-            && let Some(make) = ctx.read_optional_ascii(ifd, TAG_MAKE)?
-        {
-            make_hint = classify_tiff_make(&make);
-        }
     }
 
     if saw_cr2 {
-        Ok(CameraRawFormat::Cr2)
-    } else if saw_nef {
-        Ok(CameraRawFormat::Nef)
-    } else if saw_sony || (saw_sony_alt && make_hint == Some(CameraRawFormat::Arw)) {
+        return Ok(CameraRawFormat::Cr2);
+    }
+    if saw_nef {
+        return Ok(CameraRawFormat::Nef);
+    }
+    if saw_sony {
+        return Ok(CameraRawFormat::Arw);
+    }
+    let mut make_hint = None;
+    if saw_sony_alt || saw_cfa {
+        for (_, ifd) in &walk.ifds {
+            if let Some(make) = ctx.read_optional_ascii(ifd, TAG_MAKE)?
+                && let Some(hint) = classify_tiff_make(&make)
+            {
+                make_hint = Some(hint);
+                break;
+            }
+        }
+    }
+    if saw_sony_alt && make_hint == Some(CameraRawFormat::Arw) {
         Ok(CameraRawFormat::Arw)
     } else if saw_cfa && let Some(fmt) = make_hint {
         Ok(fmt)
@@ -786,6 +813,51 @@ impl ByteSource for PrefixByteSource<'_> {
     }
 }
 
+/// [`ByteSource`] overlay that serves a single already-peeked `[base, base + data.len())`
+/// span from memory so `MeteredSource` is not charged twice for header/SOF3 peeks.
+pub(super) struct CachedSpanSource<'a, S: ByteSource + ?Sized> {
+    inner: &'a S,
+    base: u64,
+    data: &'a [u8],
+}
+
+impl<'a, S: ByteSource + ?Sized> CachedSpanSource<'a, S> {
+    pub(super) fn new(inner: &'a S, base: u64, data: &'a [u8]) -> Self {
+        Self { inner, base, data }
+    }
+}
+
+impl<S: ByteSource + ?Sized> ByteSource for CachedSpanSource<'_, S> {
+    fn len(&self) -> Option<u64> {
+        self.inner.len()
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<usize> {
+        if self.data.is_empty() || dst.is_empty() {
+            return self.inner.read_at(offset, dst);
+        }
+        let end = self.base.saturating_add(self.data.len() as u64);
+        if offset >= self.base && offset < end {
+            let start = (offset - self.base) as usize;
+            let avail = &self.data[start..];
+            let n = avail.len().min(dst.len());
+            dst[..n].copy_from_slice(&avail[..n]);
+            return Ok(n);
+        }
+        if offset < self.base {
+            let cap = usize::try_from(self.base - offset)
+                .unwrap_or(usize::MAX)
+                .min(dst.len());
+            return self.inner.read_at(offset, &mut dst[..cap]);
+        }
+        self.inner.read_at(offset, dst)
+    }
+}
+
 /// Bounded window over an underlying [`ByteSource`] (used for RAF embedded TIFF containers).
 pub(super) struct SubSliceSource<'a, S: ByteSource + ?Sized> {
     inner: &'a S,
@@ -801,7 +873,9 @@ impl<'a, S: ByteSource + ?Sized> SubSliceSource<'a, S> {
 
 impl<S: ByteSource + ?Sized> ByteSource for SubSliceSource<'_, S> {
     fn len(&self) -> Option<u64> {
-        Some(self.len)
+        // Propagate unknown backing length so `read_chunk_bytes` probes before allocating
+        // during incomplete prefix preflight; `read_at` still clamps strictly to `self.len`.
+        self.inner.len().map(|_| self.len)
     }
 
     fn is_seekable(&self) -> bool {
@@ -900,10 +974,37 @@ impl TiffWalk {
     }
 }
 
+pub(super) fn reject_dng_version(walk: &TiffWalk) -> ImgResult<()> {
+    if walk
+        .ifds
+        .iter()
+        .any(|(_, ifd)| ifd.raw_tags.contains_key(&TAG_DNG_VERSION))
+    {
+        return Err(ImgError::unsupported(
+            "DNG container should be decoded via decode_dng rather than decode_camera_raw",
+            Some(0),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn walk_tiff_ifds<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     first_ifd: u64,
 ) -> ImgResult<TiffWalk> {
+    walk_tiff_ifds_seeded(ctx, first_ifd, 0, 0, 0)
+}
+
+pub(super) fn walk_tiff_ifds_seeded<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    first_ifd: u64,
+    initial_depth: u32,
+    initial_entries: u32,
+    initial_metadata_bytes: u64,
+) -> ImgResult<TiffWalk> {
+    ctx.budget.check_depth(initial_depth)?;
+    ctx.budget.check_ifd_entries(initial_entries)?;
+    ctx.budget.check_metadata_bytes(initial_metadata_bytes)?;
     if first_ifd < ctx.header_bytes {
         return Err(ImgError::malformed_bounds(
             "camera RAW first IFD offset overlaps header",
@@ -915,8 +1016,8 @@ pub(super) fn walk_tiff_ifds<S: ByteSource + ?Sized>(
     let mut walk = TiffWalk {
         ifds: Vec::new(),
         guard: CycleGuard::from_budget(ctx.budget),
-        total_entries: 0,
-        metadata_bytes: 0,
+        total_entries: initial_entries,
+        metadata_bytes: initial_metadata_bytes,
         frames: 0,
     };
     let mut cur = first_ifd;
@@ -938,7 +1039,7 @@ pub(super) fn walk_tiff_ifds<S: ByteSource + ?Sized>(
         let next = parsed.next_ifd;
         walk.ifds.push((cur, parsed));
         if let Some(tag) = sub_tag {
-            visit_subifds_tracked(ctx, &tag, &mut walk)?;
+            visit_subifds_tracked(ctx, &tag, initial_depth, &mut walk)?;
         }
         cur = next;
     }
@@ -948,6 +1049,7 @@ pub(super) fn walk_tiff_ifds<S: ByteSource + ?Sized>(
 fn visit_subifds_tracked<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     sub_tag: &RawTagEntry,
+    initial_depth: u32,
     walk: &mut TiffWalk,
 ) -> ImgResult<()> {
     if !matches!(sub_tag.field_type, TYPE_LONG | TYPE_IFD) {
@@ -973,6 +1075,10 @@ fn visit_subifds_tracked<S: ByteSource + ?Sized>(
                 sub_off,
             ));
         }
+        let next_depth = initial_depth
+            .saturating_add(walk.guard.depth())
+            .saturating_add(1);
+        ctx.budget.check_depth(next_depth)?;
         walk.guard.enter(sub_off)?;
         let res = (|| -> ImgResult<()> {
             let mut cur = sub_off;
@@ -999,7 +1105,7 @@ fn visit_subifds_tracked<S: ByteSource + ?Sized>(
                 let next = parsed.next_ifd;
                 walk.ifds.push((cur, parsed));
                 if let Some(tag) = nested {
-                    visit_subifds_tracked(ctx, &tag, walk)?;
+                    visit_subifds_tracked(ctx, &tag, initial_depth, walk)?;
                 }
                 cur = next;
             }
@@ -1099,11 +1205,20 @@ pub(super) fn select_raw_ifd<S: ByteSource + ?Sized>(
         let subfile = ctx
             .optional_tag_u64(ifd, TAG_NEW_SUBFILE_TYPE)?
             .unwrap_or(0);
-        let is_raw_kind = u8::from(
-            photo == Some(PHOTOMETRIC_CFA)
-                || comp.is_some_and(|c| vendor_compressions.contains(&c))
-                || ifd.raw_tags.contains_key(&TAG_CR2_SLICE_INFO),
-        );
+        // Tier explicit CFA, CR2 SliceInfo, and vendor-specific compressions above generic
+        // JPEG (6/7) so a full-res JPEG preview cannot outrank a CFA IFD.
+        let is_raw_kind: u8 = if photo == Some(PHOTOMETRIC_CFA)
+            || ifd.raw_tags.contains_key(&TAG_CR2_SLICE_INFO)
+            || comp.is_some_and(|c| {
+                vendor_compressions.contains(&c)
+                    && !matches!(c, COMPRESSION_OLD_JPEG | COMPRESSION_JPEG)
+            }) {
+            2
+        } else if comp.is_some_and(|c| vendor_compressions.contains(&c)) {
+            1
+        } else {
+            0
+        };
         let is_full_res = u8::from(subfile == 0);
         let w = ctx.optional_tag_u64(ifd, TAG_IMAGE_WIDTH)?.unwrap_or(0);
         let h = ctx.optional_tag_u64(ifd, TAG_IMAGE_LENGTH)?.unwrap_or(0);
@@ -1205,7 +1320,16 @@ pub(super) fn read_cfa_pattern<S: ByteSource + ?Sized>(
         .get(&TAG_CFA_PATTERN)
         .or_else(|| ifd0.raw_tags.get(&TAG_CFA_PATTERN))
     else {
-        return Ok((CfaPattern::Rggb, None));
+        return match repeat {
+            None | Some((2, 2)) => Ok((CfaPattern::Rggb, None)),
+            Some((6, 6)) if allow_xtrans => {
+                Ok((CfaPattern::XTrans6x6, Some(XTransPattern::STANDARD)))
+            }
+            Some(r) => Err(ImgError::unsupported(
+                format!("unsupported CFARepeatPatternDim {r:?}"),
+                None,
+            )),
+        };
     };
     let bytes = ctx.read_tag_bytes(pat_tag)?;
     if allow_xtrans && (bytes.len() == 36 || repeat == Some((6, 6))) {
@@ -1417,14 +1541,36 @@ pub(super) fn validate_raw_chunk(
     Ok(())
 }
 
-pub(super) fn collect_strips<S: ByteSource + ?Sized>(
+fn check_chunk_table_alloc(
+    count: u64,
+    entry_bytes: usize,
+    companion_bytes: usize,
+    off_payload: u64,
+    cnt_payload: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    // Cover peak live memory across:
+    //   1. reading `offsets` (`off_payload + 8 * count`)
+    //   2. reading `counts` while `offsets` is live (`16 * count + cnt_payload`)
+    //   3. building the chunk table while `offsets`+`counts` (16 B/entry) or the
+    //      post-drop overlap `intervals` (16 B/entry) or a packed-mode table is live.
+    let pair_bytes = count
+        .checked_mul(16)
+        .ok_or_else(|| ImgError::overflow("raw_chunk_pair_bytes", Some(count), Some(16)))?;
+    let per_entry = (entry_bytes.max(1) as u64).saturating_add(companion_bytes.max(16) as u64);
+    let table_peak = count
+        .checked_mul(per_entry)
+        .ok_or_else(|| ImgError::overflow("raw_chunk_table_bytes", Some(count), Some(per_entry)))?;
+    let read_off_peak = (pair_bytes / 2).saturating_add(off_payload);
+    let read_cnt_peak = pair_bytes.saturating_add(cnt_payload);
+    budget.check_alloc_bytes(table_peak.max(read_off_peak).max(read_cnt_peak))
+}
+
+pub(super) fn read_strip_tables<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     ifd: &ParsedIfd,
-    width: u32,
-    height: u32,
-    total_image_raw_bytes: u64,
-    is_compressed: bool,
-) -> ImgResult<Vec<StripChunk>> {
+    expected_count: Option<u64>,
+) -> ImgResult<(Vec<u64>, Vec<u64>)> {
     let off_tag = ifd
         .raw_tags
         .get(&TAG_STRIP_OFFSETS)
@@ -1442,6 +1588,57 @@ pub(super) fn collect_strips<S: ByteSource + ?Sized>(
             cnt_tag.count,
         ));
     }
+    if let Some(expected) = expected_count
+        && off_tag.count != expected
+    {
+        return Err(ImgError::malformed_bounds(
+            "StripOffsets count does not match height / RowsPerStrip",
+            None,
+            expected,
+            off_tag.count,
+        ));
+    }
+    check_chunk_table_alloc(
+        off_tag.count,
+        size_of::<StripChunk>(),
+        size_of::<(StripChunk, RawPackFormat)>(),
+        off_tag.payload_bytes,
+        cnt_tag.payload_bytes,
+        ctx.budget,
+    )?;
+    let offsets = ctx.read_tag_u64_vec(off_tag)?;
+    let counts = ctx.read_tag_u64_vec(cnt_tag)?;
+    Ok((offsets, counts))
+}
+
+pub(super) fn collect_strips<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+    width: u32,
+    height: u32,
+    total_image_raw_bytes: u64,
+    is_compressed: bool,
+) -> ImgResult<Vec<StripChunk>> {
+    collect_strips_with_tables(
+        ctx,
+        ifd,
+        width,
+        height,
+        total_image_raw_bytes,
+        is_compressed,
+        None,
+    )
+}
+
+pub(super) fn collect_strips_with_tables<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+    width: u32,
+    height: u32,
+    total_image_raw_bytes: u64,
+    is_compressed: bool,
+    preloaded: Option<(Vec<u64>, Vec<u64>)>,
+) -> ImgResult<Vec<StripChunk>> {
     let rps_raw = ctx
         .optional_tag_u64(ifd, TAG_ROWS_PER_STRIP)?
         .unwrap_or(u64::from(height));
@@ -1450,16 +1647,20 @@ pub(super) fn collect_strips<S: ByteSource + ?Sized>(
     }
     let rps = rps_raw.min(u64::from(height)) as u32;
     let expected_strips = height.div_ceil(rps);
-    if off_tag.count != u64::from(expected_strips) {
-        return Err(ImgError::malformed_bounds(
-            "StripOffsets count does not match height / RowsPerStrip",
-            None,
-            u64::from(expected_strips),
-            off_tag.count,
-        ));
-    }
-    let offsets = ctx.read_tag_u64_vec(off_tag)?;
-    let counts = ctx.read_tag_u64_vec(cnt_tag)?;
+    let (offsets, counts) = match preloaded {
+        Some((offsets, counts)) => {
+            if offsets.len() as u64 != u64::from(expected_strips) {
+                return Err(ImgError::malformed_bounds(
+                    "StripOffsets count does not match height / RowsPerStrip",
+                    None,
+                    u64::from(expected_strips),
+                    offsets.len() as u64,
+                ));
+            }
+            (offsets, counts)
+        }
+        None => read_strip_tables(ctx, ifd, Some(u64::from(expected_strips)))?,
+    };
     let mut strips = Vec::with_capacity(expected_strips as usize);
     for (i, (&offset, &byte_count)) in offsets.iter().zip(&counts).enumerate() {
         let y0 = (i as u32) * rps;
@@ -1486,6 +1687,13 @@ pub(super) fn collect_strips<S: ByteSource + ?Sized>(
             byte_count,
         });
     }
+    drop(offsets);
+    drop(counts);
+    reject_overlapping_chunk_ranges(
+        strips.iter().map(|s| (s.offset, s.byte_count)),
+        strips.len(),
+        "overlapping camera RAW strip byte ranges",
+    )?;
     Ok(strips)
 }
 
@@ -1529,6 +1737,14 @@ pub(super) fn collect_tiles<S: ByteSource + ?Sized>(
             off_tag.count.min(cnt_tag.count),
         ));
     }
+    check_chunk_table_alloc(
+        expected,
+        size_of::<TileChunk>(),
+        16,
+        off_tag.payload_bytes,
+        cnt_tag.payload_bytes,
+        ctx.budget,
+    )?;
     let offsets = ctx.read_tag_u64_vec(off_tag)?;
     let counts = ctx.read_tag_u64_vec(cnt_tag)?;
     let mut tiles = Vec::with_capacity(expected as usize);
@@ -1563,6 +1779,13 @@ pub(super) fn collect_tiles<S: ByteSource + ?Sized>(
             });
         }
     }
+    drop(offsets);
+    drop(counts);
+    reject_overlapping_chunk_ranges(
+        tiles.iter().map(|t| (t.offset, t.byte_count)),
+        tiles.len(),
+        "overlapping camera RAW tile byte ranges",
+    )?;
     Ok((cols, rows, tiles))
 }
 
@@ -1621,6 +1844,23 @@ pub(super) fn select_pack_format(
     ))
 }
 
+pub(super) fn sum_byte_counts<I: IntoIterator<Item = u64>>(counts: I) -> u64 {
+    counts.into_iter().fold(0u64, u64::saturating_add)
+}
+
+pub(super) fn check_total_bytes_read<I: IntoIterator<Item = u64>>(
+    counts: I,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    budget.check_bytes_read(sum_byte_counts(counts))
+}
+
+/// Two-row `i32` predictor scratch allocated inside `dng::ljpeg::decode_ljpeg`.
+#[inline]
+pub(super) const fn ljpeg_row_scratch_bytes(width: u32) -> u64 {
+    (width as u64).saturating_mul(8)
+}
+
 pub(super) fn decode_packed_strips<S: ByteSource + ?Sized>(
     source: &S,
     width: u32,
@@ -1629,13 +1869,17 @@ pub(super) fn decode_packed_strips<S: ByteSource + ?Sized>(
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u16>> {
     let raw_bytes = check_mosaic_bytes(width, height, budget)?;
+    check_total_bytes_read(strips.iter().map(|(s, _)| s.byte_count), budget)?;
     let max_chunk = strips.iter().map(|(s, _)| s.byte_count).max().unwrap_or(0);
     budget.check_alloc_bytes(raw_bytes.saturating_add(max_chunk))?;
     let px = usize::try_from(raw_bytes / 2)
         .map_err(|_| ImgError::overflow("raw_pixels_usize", Some(raw_bytes / 2), None))?;
-    let mut samples = Vec::with_capacity(px);
+    let mut samples = Vec::new();
     for &(strip, pack) in strips {
         let buf = read_chunk_bytes(source, strip.offset, strip.byte_count, budget)?;
+        if samples.capacity() == 0 {
+            samples.reserve_exact(px);
+        }
         let stride = pack.min_row_bytes(width)?;
         unpack_packed_rows(
             &buf,
@@ -1658,8 +1902,14 @@ pub(super) fn decode_ljpeg_strips<S: ByteSource + ?Sized>(
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u16>> {
     let raw_bytes = check_mosaic_bytes(width, height, budget)?;
+    check_total_bytes_read(strips.iter().map(|s| s.byte_count), budget)?;
+    let row_scratch = ljpeg_row_scratch_bytes(width);
     let max_chunk = strips.iter().map(|s| s.byte_count).max().unwrap_or(0);
-    budget.check_alloc_bytes(raw_bytes.saturating_add(max_chunk))?;
+    budget.check_alloc_bytes(
+        raw_bytes
+            .saturating_add(max_chunk)
+            .saturating_add(row_scratch),
+    )?;
     let px = usize::try_from(raw_bytes / 2)
         .map_err(|_| ImgError::overflow("raw_pixels_usize", Some(raw_bytes / 2), None))?;
     if strips.len() == 1 {
@@ -1680,16 +1930,22 @@ pub(super) fn decode_ljpeg_strips<S: ByteSource + ?Sized>(
             let strip_raw = u64::from(width)
                 .saturating_mul(u64::from(s.rows))
                 .saturating_mul(2);
-            s.byte_count.saturating_add(strip_raw)
+            s.byte_count
+                .saturating_add(strip_raw)
+                .saturating_add(row_scratch)
         })
         .max()
         .unwrap_or(0);
     budget.check_alloc_bytes(raw_bytes.saturating_add(max_strip_scratch))?;
-    let mut samples = Vec::with_capacity(px);
+    let mut samples = Vec::new();
     for &s in strips {
         let buf = read_chunk_bytes(source, s.offset, s.byte_count, budget)?;
         let decoded =
             crate::dng::ljpeg::decode_ljpeg(&buf, width as usize, s.rows as usize, budget)?;
+        drop(buf);
+        if samples.capacity() == 0 {
+            samples.reserve_exact(px);
+        }
         for v in decoded {
             samples.push(v & mask);
         }

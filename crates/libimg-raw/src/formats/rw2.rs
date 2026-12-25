@@ -63,6 +63,12 @@ pub(super) struct Rw2Plan {
     encoding: Rw2Encoding,
 }
 
+impl Rw2Plan {
+    pub(super) const fn payload_bytes(&self) -> u64 {
+        self.byte_count
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Rw2Encoding {
     Packed(RawPackFormat),
@@ -343,6 +349,9 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
     };
 
     let common = read_common_meta(&ctx, ifd0, ifd0)?;
+    // Embedded TIFF/DNG 50714/50717 black/white-level quads follow DNG's
+    // ActiveArea-anchored convention (relative to the cropped/shifted CFA origin),
+    // matching RW2's per-channel 0x001C..=0x001E mapping via shifted `cfa_pattern`.
     let black_level = match common.black_level {
         Some(v) => Some(v),
         None => match (
@@ -525,7 +534,8 @@ fn decode_rw2_v4(
                     pred[p] = ((nonz[p] << 4) | br.read_bits(4)?) as i32;
                 }
             }
-            out.push(pred[p].clamp(0, 0x0FFF) as u16);
+            pred[p] = pred[p].clamp(0, 0x0FFF);
+            out.push(pred[p] as u16);
         }
     }
     Ok(())
@@ -594,6 +604,7 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
     budget: &ResourceBudget,
 ) -> ImgResult<RawMosaicBuffer> {
     let raw_bytes = check_mosaic_bytes(plan.sensor_w, plan.sensor_h, budget)?;
+    budget.check_bytes_read(plan.byte_count)?;
     budget.check_alloc_bytes(raw_bytes.saturating_add(plan.byte_count))?;
     let px = usize::try_from(raw_bytes / 2)
         .map_err(|_| ImgError::overflow("rw2_pixels_usize", Some(raw_bytes / 2), None))?;

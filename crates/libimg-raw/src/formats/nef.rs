@@ -58,6 +58,19 @@ pub(super) struct NefPlan {
     curve: Option<Vec<u16>>,
 }
 
+impl NefPlan {
+    pub(super) fn payload_bytes(&self) -> u64 {
+        match &self.encoding {
+            NefEncoding::Packed(strips) => {
+                super::sum_byte_counts(strips.iter().map(|(s, _)| s.byte_count))
+            }
+            NefEncoding::Ljpeg(strips) | NefEncoding::Nef34713 { strips, .. } => {
+                super::sum_byte_counts(strips.iter().map(|s| s.byte_count))
+            }
+        }
+    }
+}
+
 enum NefEncoding {
     Packed(Vec<(StripChunk, RawPackFormat)>),
     Ljpeg(Vec<StripChunk>),
@@ -470,28 +483,63 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
         ),
         NefEncoding::Nef34713 { strips, vpred, dht } => {
             let raw_bytes = check_mosaic_bytes(meta.width, meta.height, budget)?;
+            super::check_total_bytes_read(strips.iter().map(|s| s.byte_count), budget)?;
             let max_chunk = strips.iter().map(|s| s.byte_count).max().unwrap_or(0);
             budget.check_alloc_bytes(raw_bytes.saturating_add(max_chunk))?;
             let px = usize::try_from(raw_bytes / 2)
                 .map_err(|_| ImgError::overflow("nef_pixels_usize", Some(raw_bytes / 2), None))?;
-            let mut out = Vec::with_capacity(px);
+            let row_scratch = super::ljpeg_row_scratch_bytes(meta.width);
+            let single_strip = strips.len() == 1;
+            let mut out = Vec::new();
             for s in strips {
                 let buf = read_chunk_bytes(source, s.offset, s.byte_count, budget)?;
                 if buf.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                    let strip_raw = u64::from(meta.width)
-                        .saturating_mul(u64::from(s.rows))
-                        .saturating_mul(2);
-                    budget.check_alloc_bytes(
-                        raw_bytes
-                            .saturating_add(s.byte_count)
-                            .saturating_add(strip_raw),
-                    )?;
-                    let dec =
-                        ljpeg::decode_ljpeg(&buf, meta.width as usize, s.rows as usize, budget)?;
-                    for v in dec {
-                        out.push(v & mask);
+                    if single_strip {
+                        budget.check_alloc_bytes(
+                            raw_bytes
+                                .saturating_add(s.byte_count)
+                                .saturating_add(row_scratch),
+                        )?;
+                        let mut dec = ljpeg::decode_ljpeg(
+                            &buf,
+                            meta.width as usize,
+                            s.rows as usize,
+                            budget,
+                        )?;
+                        if mask != u16::MAX {
+                            for v in &mut dec {
+                                *v &= mask;
+                            }
+                        }
+                        out = dec;
+                    } else {
+                        let strip_raw = u64::from(meta.width)
+                            .saturating_mul(u64::from(s.rows))
+                            .saturating_mul(2);
+                        budget.check_alloc_bytes(
+                            raw_bytes
+                                .saturating_add(s.byte_count)
+                                .saturating_add(strip_raw)
+                                .saturating_add(row_scratch),
+                        )?;
+                        let dec = ljpeg::decode_ljpeg(
+                            &buf,
+                            meta.width as usize,
+                            s.rows as usize,
+                            budget,
+                        )?;
+                        drop(buf);
+                        if out.capacity() == 0 {
+                            out.reserve_exact(px);
+                        }
+                        for v in dec {
+                            out.push(v & mask);
+                        }
                     }
                 } else if let (Some(vp), Some(tbl)) = (vpred, dht.as_deref()) {
+                    if out.capacity() == 0 {
+                        out.reserve_exact(px);
+                    }
                     let vp_i32 = [
                         [i32::from(vp[0][0]), i32::from(vp[0][1])],
                         [i32::from(vp[1][0]), i32::from(vp[1][1])],

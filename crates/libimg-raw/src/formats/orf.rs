@@ -49,6 +49,19 @@ pub(super) struct OrfPlan {
     encoding: OrfEncoding,
 }
 
+impl OrfPlan {
+    pub(super) fn payload_bytes(&self) -> u64 {
+        match &self.encoding {
+            OrfEncoding::Strips(strips) => {
+                super::sum_byte_counts(strips.iter().map(|(s, _)| s.byte_count))
+            }
+            OrfEncoding::Ljpeg(strips) => {
+                super::sum_byte_counts(strips.iter().map(|s| s.byte_count))
+            }
+        }
+    }
+}
+
 enum OrfStripMode {
     Packed(RawPackFormat),
     Compressed,
@@ -381,14 +394,18 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
         ),
         OrfEncoding::Strips(strips) => {
             let raw_bytes = check_mosaic_bytes(meta.width, meta.height, budget)?;
+            super::check_total_bytes_read(strips.iter().map(|(s, _)| s.byte_count), budget)?;
             let max_chunk = strips.iter().map(|(s, _)| s.byte_count).max().unwrap_or(0);
             budget.check_alloc_bytes(raw_bytes.saturating_add(max_chunk))?;
             let px = usize::try_from(raw_bytes / 2)
                 .map_err(|_| ImgError::overflow("orf_pixels_usize", Some(raw_bytes / 2), None))?;
-            let mut out = Vec::with_capacity(px);
+            let mut out = Vec::new();
             let mut any_compressed = false;
             for (strip, mode) in strips {
                 let buf = read_chunk_bytes(source, strip.offset, strip.byte_count, budget)?;
+                if out.capacity() == 0 {
+                    out.reserve_exact(px);
+                }
                 match mode {
                     OrfStripMode::Packed(pack) => {
                         let stride = pack.min_row_bytes(meta.width)?;

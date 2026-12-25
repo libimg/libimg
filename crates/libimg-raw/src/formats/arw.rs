@@ -39,6 +39,22 @@ pub(super) struct ArwPlan {
     tone_knees: Option<[u16; 4]>,
 }
 
+impl ArwPlan {
+    pub(super) fn payload_bytes(&self) -> u64 {
+        match &self.encoding {
+            ArwEncoding::Packed(strips) => {
+                super::sum_byte_counts(strips.iter().map(|(s, _)| s.byte_count))
+            }
+            ArwEncoding::LjpegStrips(strips) | ArwEncoding::Arw2(strips) => {
+                super::sum_byte_counts(strips.iter().map(|s| s.byte_count))
+            }
+            ArwEncoding::LjpegTiles { tiles, .. } => {
+                super::sum_byte_counts(tiles.iter().map(|t| t.byte_count))
+            }
+        }
+    }
+}
+
 enum ArwEncoding {
     Packed(Vec<(StripChunk, RawPackFormat)>),
     LjpegStrips(Vec<StripChunk>),
@@ -511,32 +527,31 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
         ),
         ArwEncoding::LjpegTiles { cols, rows, tiles } => {
             let raw_bytes = check_mosaic_bytes(meta.width, meta.height, budget)?;
+            super::check_total_bytes_read(tiles.iter().map(|t| t.byte_count), budget)?;
             let max_tile_scratch = tiles
                 .iter()
                 .map(|t| {
                     let tile_raw = u64::from(t.tile_w)
                         .saturating_mul(u64::from(t.tile_h))
                         .saturating_mul(2);
-                    t.byte_count.saturating_add(tile_raw)
+                    t.byte_count
+                        .saturating_add(tile_raw)
+                        .saturating_add(super::ljpeg_row_scratch_bytes(t.tile_w))
                 })
                 .max()
                 .unwrap_or(0);
             budget.check_alloc_bytes(raw_bytes.saturating_add(max_tile_scratch))?;
             let px = usize::try_from(raw_bytes / 2)
                 .map_err(|_| ImgError::overflow("arw_pixels_usize", Some(raw_bytes / 2), None))?;
-            let mut out = vec![0u16; px];
+            let mut out = Vec::new();
             let w = meta.width as usize;
             for t in tiles {
-                let tile_raw = u64::from(t.tile_w)
-                    .saturating_mul(u64::from(t.tile_h))
-                    .saturating_mul(2);
-                budget.check_alloc_bytes(
-                    raw_bytes
-                        .saturating_add(t.byte_count)
-                        .saturating_add(tile_raw),
-                )?;
                 let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
                 let dec = ljpeg::decode_ljpeg(&buf, t.tile_w as usize, t.tile_h as usize, budget)?;
+                drop(buf);
+                if out.is_empty() {
+                    out = vec![0u16; px];
+                }
                 let tw = t.tile_w as usize;
                 let vw = t.valid_w as usize;
                 for y in 0..(t.valid_h as usize) {
@@ -551,11 +566,12 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
         }
         ArwEncoding::Arw2(strips) => {
             let raw_bytes = check_mosaic_bytes(meta.width, meta.height, budget)?;
+            super::check_total_bytes_read(strips.iter().map(|s| s.byte_count), budget)?;
             let max_chunk = strips.iter().map(|s| s.byte_count).max().unwrap_or(0);
             budget.check_alloc_bytes(raw_bytes.saturating_add(max_chunk))?;
             let px = usize::try_from(raw_bytes / 2)
-                .map_err(|_| ImgError::overflow("arw2_pixels_usize", Some(raw_bytes / 2), None))?;
-            let mut out = vec![0u16; px];
+                .map_err(|_| ImgError::overflow("arw_pixels_usize", Some(raw_bytes / 2), None))?;
+            let mut out = Vec::new();
             let w = meta.width as usize;
             // When an explicit LinearizationTable (50712) is present, keep 11-bit indices
             // unshifted so `apply_curve` indexes the table directly.
@@ -567,6 +583,9 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
             let mut row_off = 0usize;
             for s in strips {
                 let buf = read_chunk_bytes(source, s.offset, s.byte_count, budget)?;
+                if out.is_empty() {
+                    out = vec![0u16; px];
+                }
                 let r = s.rows as usize;
                 decode_arw2_strip(
                     &buf,

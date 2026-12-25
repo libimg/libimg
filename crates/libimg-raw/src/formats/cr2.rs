@@ -13,12 +13,13 @@ use crate::dng::{TiffReaderCtx, ljpeg, read_chunk_bytes};
 use crate::unpack::{RawMosaicBuffer, RawPackFormat};
 
 use super::{
-    COMPRESSION_JPEG, COMPRESSION_OLD_JPEG, COMPRESSION_UNCOMPRESSED, CameraRawFormat,
-    CameraRawMetadata, ChunkBoundsSpec, RawPlan, RawPlanKind, StripChunk, TAG_BITS_PER_SAMPLE,
-    TAG_COMPRESSION, TAG_CR2_SLICE_INFO, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_STRIP_BYTE_COUNTS,
-    TAG_STRIP_OFFSETS, TiffWalk, build_mosaic, check_dim_u64, check_mosaic_bytes, collect_strips,
+    COMPRESSION_JPEG, COMPRESSION_OLD_JPEG, COMPRESSION_UNCOMPRESSED, CachedSpanSource,
+    CameraRawFormat, CameraRawMetadata, ChunkBoundsSpec, RawPlan, RawPlanKind, StripChunk,
+    TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_CR2_SLICE_INFO, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH,
+    TiffWalk, build_mosaic, check_dim_u64, check_mosaic_bytes, collect_strips_with_tables,
     decode_ljpeg_strips, decode_packed_strips, read_cfa_pattern, read_common_meta,
-    select_pack_format, select_raw_ifd, validate_bit_depth, validate_raw_chunk, walk_tiff_ifds,
+    read_strip_tables, reject_dng_version, select_pack_format, select_raw_ifd, sum_byte_counts,
+    validate_bit_depth, validate_raw_chunk, walk_tiff_ifds,
 };
 
 const MAX_SOF3_PEEK_BYTES: u64 = 4096;
@@ -34,6 +35,23 @@ pub(super) struct Cr2Slices {
 pub(super) struct Cr2Plan {
     encoding: Cr2Encoding,
     slices: Option<Cr2Slices>,
+    peeked_strip0: Option<(u64, Vec<u8>)>,
+}
+
+impl Cr2Plan {
+    pub(super) fn remaining_payload_bytes(&self) -> u64 {
+        let total = match &self.encoding {
+            Cr2Encoding::Ljpeg(strips) => sum_byte_counts(strips.iter().map(|s| s.byte_count)),
+            Cr2Encoding::Packed(strips) => {
+                sum_byte_counts(strips.iter().map(|(s, _)| s.byte_count))
+            }
+        };
+        let cached = self
+            .peeked_strip0
+            .as_ref()
+            .map_or(0u64, |(_, head)| head.len() as u64);
+        total.saturating_sub(cached)
+    }
 }
 
 enum Cr2Encoding {
@@ -73,6 +91,7 @@ pub(super) fn inspect_with_header<S: ByteSource + ?Sized>(
         budget,
     };
     let mut walk = walk_tiff_ifds(&ctx, first_ifd)?;
+    reject_dng_version(&walk)?;
     let preferred_idx = if raw_ifd_offset != 0 {
         if let Some(idx) = walk.find_by_offset(raw_ifd_offset) {
             Some(idx)
@@ -88,6 +107,7 @@ pub(super) fn inspect_with_header<S: ByteSource + ?Sized>(
             ctx.check_ifd_dimensions(&parsed)?;
             let idx = walk.ifds.len();
             walk.ifds.push((raw_ifd_offset, parsed));
+            reject_dng_version(&walk)?;
             Some(idx)
         }
     } else {
@@ -130,6 +150,8 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
         check_mosaic_bytes(wu, hu, ctx.budget)?;
     }
 
+    let mut preloaded_strips = None;
+    let mut peeked_strip0 = None;
     let (width, height, bps) = match (tag_w, tag_h, tag_bps) {
         (Some(w), Some(h), Some(b)) => (
             check_dim_u64(w, BudgetKind::Width, ctx.budget.max_width)?,
@@ -137,7 +159,9 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
             b,
         ),
         _ if is_ljpeg => {
-            let sof = peek_first_strip_sof3(ctx, raw_ifd)?;
+            let PeekedSof3 { sof, tables, head } = peek_first_strip_sof3(ctx, raw_ifd)?;
+            preloaded_strips = Some(tables);
+            peeked_strip0 = Some(head);
             let sof_px_w = sof
                 .width
                 .checked_mul(u32::from(sof.components))
@@ -175,7 +199,15 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
     let bit_depth = validate_bit_depth(bps, "CR2")?;
     let raw_bytes = check_mosaic_bytes(width, height, ctx.budget)?;
     let slices = parse_slice_info(ctx, raw_ifd, width)?;
-    let strips = collect_strips(ctx, raw_ifd, width, height, raw_bytes, is_ljpeg)?;
+    let strips = collect_strips_with_tables(
+        ctx,
+        raw_ifd,
+        width,
+        height,
+        raw_bytes,
+        is_ljpeg,
+        preloaded_strips,
+    )?;
 
     if slices.is_some() && strips.len() != 1 {
         return Err(ImgError::malformed_bounds(
@@ -235,20 +267,27 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
     };
     Ok(RawPlan {
         metadata,
-        kind: RawPlanKind::Cr2(Cr2Plan { encoding, slices }),
+        kind: RawPlanKind::Cr2(Cr2Plan {
+            encoding,
+            slices,
+            peeked_strip0,
+        }),
     })
+}
+
+struct PeekedSof3 {
+    sof: ljpeg::Sof3Header,
+    tables: (Vec<u64>, Vec<u64>),
+    head: (u64, Vec<u8>),
 }
 
 fn peek_first_strip_sof3<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     raw_ifd: &crate::dng::ParsedIfd,
-) -> ImgResult<ljpeg::Sof3Header> {
-    let off = ctx
-        .optional_tag_u64(raw_ifd, TAG_STRIP_OFFSETS)?
-        .ok_or_else(|| ImgError::malformed("CR2 RAW IFD missing StripOffsets (273)", None))?;
-    let cnt = ctx
-        .optional_tag_u64(raw_ifd, TAG_STRIP_BYTE_COUNTS)?
-        .ok_or_else(|| ImgError::malformed("CR2 RAW IFD missing StripByteCounts (279)", None))?;
+) -> ImgResult<PeekedSof3> {
+    let (offsets, counts) = read_strip_tables(ctx, raw_ifd, None)?;
+    let off = offsets[0];
+    let cnt = counts[0];
     validate_raw_chunk(
         off,
         cnt,
@@ -263,7 +302,12 @@ fn peek_first_strip_sof3<S: ByteSource + ?Sized>(
     )?;
     let peek_len = cnt.min(MAX_SOF3_PEEK_BYTES);
     let head = read_chunk_bytes(ctx.source, off, peek_len, ctx.budget)?;
-    ljpeg::peek_sof3(&head)
+    let sof = ljpeg::peek_sof3(&head)?;
+    Ok(PeekedSof3 {
+        sof,
+        tables: (offsets, counts),
+        head: (off, head),
+    })
 }
 
 fn parse_slice_info<S: ByteSource + ?Sized>(
@@ -380,10 +424,17 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
 ) -> ImgResult<RawMosaicBuffer> {
     let mask = u16::MAX >> (16 - meta.bit_depth.bits());
     let (mut samples, seek_tier) = match plan.encoding {
-        Cr2Encoding::Ljpeg(strips) => (
-            decode_ljpeg_strips(source, meta.width, meta.height, &strips, mask, budget)?,
-            SeekTier::TierCSequential,
-        ),
+        Cr2Encoding::Ljpeg(strips) => {
+            let (peek_off, peek_bytes) = plan
+                .peeked_strip0
+                .as_ref()
+                .map_or((0u64, &[][..]), |(off, head)| (*off, head.as_slice()));
+            let cached = CachedSpanSource::new(source, peek_off, peek_bytes);
+            let decoded =
+                decode_ljpeg_strips(&cached, meta.width, meta.height, &strips, mask, budget)?;
+            drop(plan.peeked_strip0);
+            (decoded, SeekTier::TierCSequential)
+        }
         Cr2Encoding::Packed(strips) => (
             decode_packed_strips(source, meta.width, meta.height, &strips, budget)?,
             SeekTier::TierBStrip1D,

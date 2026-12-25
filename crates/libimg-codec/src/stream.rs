@@ -1590,6 +1590,7 @@ pub struct TiffStripDecoder<R: Read + Seek> {
     is_cmyk: bool,
     has_dng_version: bool,
     has_camera_raw_hint: bool,
+    has_more_images: bool,
     strip_count: u32,
     next_strip: u32,
     strip_rows: u32,
@@ -1715,8 +1716,17 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
                         e
                     }
                 })?;
-        if budget.max_frames < 2 && decoder.more_images() {
+        let has_more_images = decoder.more_images();
+        if budget.max_frames < 2 && has_more_images {
             budget.check_frames(2)?;
+        }
+        if !has_camera_raw_hint
+            && let Some(comp) = decoder
+                .find_tag_unsigned::<u32>(Tag::Compression)
+                .map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?
+            && matches!(comp, 34713 | 32767 | 32766)
+        {
+            has_camera_raw_hint = true;
         }
 
         let planar_cfg = decoder
@@ -1787,6 +1797,7 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             is_cmyk,
             has_dng_version,
             has_camera_raw_hint,
+            has_more_images,
             strip_count,
             next_strip: 0,
             strip_rows: 0,
@@ -1803,11 +1814,18 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
         self.has_dng_version
     }
 
-    /// Returns `true` when IFD0 carries a `SubIFDs` pointer (`330`) or a vendor
-    /// camera RAW tag that requires full-buffer RAW dispatch.
+    /// Returns `true` when IFD0 carries a `SubIFDs` pointer (`330`), a vendor
+    /// camera RAW tag, or a vendor RAW compression code (`34713`/`32767`/`32766`)
+    /// that requires full-buffer RAW dispatch.
     #[inline]
     pub fn has_camera_raw_hint(&self) -> bool {
         self.has_camera_raw_hint
+    }
+
+    /// Returns `true` when IFD0 chains to another IFD via a non-zero `next_ifd`.
+    #[inline]
+    pub fn has_more_images(&self) -> bool {
+        self.has_more_images
     }
 
     fn bytes_read(&self) -> u64 {

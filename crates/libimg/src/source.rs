@@ -113,6 +113,9 @@ impl ImgContext {
             && metered.is_seekable()
             && self.should_stream_tiff(&head)
         {
+            #[cfg(feature = "raw")]
+            let raw_may_follow_prefix =
+                self.codec_can_decode("raw") && libimg_raw::may_be_camera_raw_prefix(&head);
             let win_cap = seek_window_cap_for_budget(&self.budget);
             let mut reader = SeekableSourceReader::new(metered, head, win_cap);
             let outcome = (|| -> ImgResult<Option<DecodedImage>> {
@@ -132,8 +135,9 @@ impl ImgContext {
                 }
                 #[cfg(feature = "raw")]
                 if let SeekableStreamRowDecoder::Tiff(ref tiff_dec) = decoder
-                    && tiff_dec.has_camera_raw_hint()
                     && self.codec_can_decode("raw")
+                    && (tiff_dec.has_camera_raw_hint()
+                        || (raw_may_follow_prefix && tiff_dec.has_more_images()))
                 {
                     return Ok(None);
                 }
@@ -197,13 +201,33 @@ impl ImgContext {
             return false;
         }
         #[cfg(feature = "raw")]
-        if self.codec_can_decode("raw") && libimg_raw::may_be_camera_raw_prefix(head) {
+        if self.codec_can_decode("raw")
+            && (libimg_raw::looks_like_camera_raw(head)
+                || (!is_classic_tiff_first_ifd_past_prefix(head)
+                    && libimg_raw::may_be_camera_raw_prefix(head)))
+        {
             return false;
         }
         #[cfg(not(any(feature = "dng", feature = "raw")))]
         let _ = head;
         self.codec_can_decode("tiff")
     }
+}
+
+/// Returns `true` when `head` is a classic TIFF-42 header whose `first_ifd` lies at or
+/// beyond `head.len()`. Single-page trailing-IFD TIFFs still stream via `TiffStripDecoder`
+/// and only fall back to full-buffer decode if `IFD0` exposes a RAW hint or `next_ifd != 0`.
+#[cfg(all(feature = "tiff", feature = "raw"))]
+fn is_classic_tiff_first_ifd_past_prefix(head: &[u8]) -> bool {
+    if head.len() < 8 {
+        return false;
+    }
+    let first_ifd = match &head[0..4] {
+        [b'I', b'I', 42, 0] => u32::from_le_bytes([head[4], head[5], head[6], head[7]]),
+        [b'M', b'M', 0, 42] => u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
+        _ => return false,
+    };
+    u64::from(first_ifd) >= head.len() as u64
 }
 
 pub(crate) fn probe_source_with_budget<S: ByteSource + ?Sized>(

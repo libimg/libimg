@@ -5,8 +5,8 @@ use flate2::Compression as FlateCompression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use libimg_core::{
-    BitDepth, BudgetKind, CfaPattern, DecodeCapabilities, ImgError, ImgResult, ResourceBudget,
-    SeekTier,
+    BitDepth, BudgetKind, CfaPattern, DecodeCapabilities, ImgError, ImgResult, IoErrorKind,
+    ResourceBudget, SeekTier,
 };
 use libimg_io::{ByteSource, CycleGuard, MeteredSource, SafeCursor};
 use serde::{Deserialize, Serialize};
@@ -1588,19 +1588,11 @@ fn inspect_dng_source<S: ByteSource + ?Sized>(
     };
 
     // Reject overlapping chunk byte ranges to prevent multi-strip read/decode amplification.
-    let mut intervals: Vec<(u64, u64)> = chunks
-        .iter()
-        .map(|c| (c.offset, c.offset.saturating_add(c.byte_count)))
-        .collect();
-    intervals.sort_unstable();
-    for pair in intervals.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err(ImgError::malformed(
-                "overlapping DNG strip/tile byte ranges",
-                Some(pair[1].0),
-            ));
-        }
-    }
+    reject_overlapping_chunk_ranges(
+        chunks.iter().map(|c| (c.offset, c.byte_count)),
+        chunks.len(),
+        "overlapping DNG strip/tile byte ranges",
+    )?;
 
     // Parse optional camera & colorimetric metadata tags (checking IFD0 and raw_ifd).
     let make = ctx.read_optional_ascii(ifd0, TAG_MAKE)?;
@@ -1894,9 +1886,8 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
                 table_end,
             ));
         }
-        self.budget.check_alloc_bytes(table_bytes as u64)?;
-        let mut table_buf = vec![0u8; table_bytes];
-        self.source.read_exact_at(count_end, &mut table_buf)?;
+        let table_buf =
+            read_exact_bytes_bounded(self.source, count_end, table_bytes as u64, self.budget)?;
 
         let inline_cap: u64 = if self.is_bigtiff { 8 } else { 4 };
         let mut cur = SafeCursor::with_base_offset(&table_buf, count_end);
@@ -2263,6 +2254,37 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
     }
 }
 
+/// Maximum eager allocation for a single read when `source.len()` is unknown (e.g. an
+/// incomplete streaming prefix or an unsized `ByteSource`). Matches the 64 KiB preflight
+/// header window so in-prefix reads incur zero extra range requests.
+const UNKNOWN_LEN_EAGER_CAP: usize = 64 * 1024;
+
+/// Reject overlapping or duplicate `(offset, byte_count)` chunk ranges to prevent
+/// multi-strip/tile read and decode amplification.
+pub(crate) fn reject_overlapping_chunk_ranges<I>(
+    ranges: I,
+    count: usize,
+    message: &'static str,
+) -> ImgResult<()>
+where
+    I: IntoIterator<Item = (u64, u64)>,
+{
+    if count <= 1 {
+        return Ok(());
+    }
+    let mut intervals = Vec::with_capacity(count);
+    for (offset, byte_count) in ranges {
+        intervals.push((offset, offset.saturating_add(byte_count)));
+    }
+    intervals.sort_unstable();
+    for pair in intervals.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(ImgError::malformed(message, Some(pair[1].0)));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn read_chunk_bytes<S: ByteSource + ?Sized>(
     source: &S,
     offset: u64,
@@ -2278,9 +2300,57 @@ pub(crate) fn read_chunk_bytes<S: ByteSource + ?Sized>(
             "DNG read exceeds max_chunk_bytes",
         ));
     }
+    read_exact_bytes_bounded(source, offset, byte_count, budget)
+}
+
+fn read_exact_bytes_bounded<S: ByteSource + ?Sized>(
+    source: &S,
+    offset: u64,
+    byte_count: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    budget.check_bytes_read(byte_count)?;
     budget.check_alloc_bytes(byte_count)?;
+    let end = offset
+        .checked_add(byte_count)
+        .ok_or_else(|| ImgError::overflow("dng_read_end", Some(offset), Some(byte_count)))?;
+    if let Some(total) = source.len()
+        && end > total
+    {
+        return Err(ImgError::IoError {
+            io_kind: IoErrorKind::UnexpectedEof,
+            message: format!("read [{offset}, {end}) exceeds source length {total}"),
+            offset: Some(offset),
+        });
+    }
     let len = usize::try_from(byte_count)
         .map_err(|_| ImgError::overflow("dng_read_usize", Some(byte_count), None))?;
+    if source.len().is_none() && len > UNKNOWN_LEN_EAGER_CAP {
+        if source.is_seekable() {
+            // Probe the final byte before allocating so truncated unknown-length sources
+            // (including incomplete prefix preflight) fail with zero heap allocation and
+            // zero duplicate bytes read on success.
+            let mut last = [0u8; 1];
+            source.read_exact_at(end - 1, &mut last)?;
+            let mut buf = vec![0u8; len];
+            source.read_exact_at(offset, &mut buf[..len - 1])?;
+            buf[len - 1] = last[0];
+            return Ok(buf);
+        }
+        // Non-seekable unknown-length source: grow in bounded chunks with capacity <= len.
+        let mut buf = Vec::new();
+        while buf.len() < len {
+            let start = buf.len();
+            let step = (len - start).min(UNKNOWN_LEN_EAGER_CAP);
+            if buf.capacity() < start + step {
+                let target_extra = (len - start).min(start.max(UNKNOWN_LEN_EAGER_CAP));
+                buf.reserve_exact(target_extra);
+            }
+            buf.resize(start + step, 0);
+            source.read_exact_at(offset + start as u64, &mut buf[start..])?;
+        }
+        return Ok(buf);
+    }
     let mut buf = vec![0u8; len];
     source.read_exact_at(offset, &mut buf)?;
     Ok(buf)

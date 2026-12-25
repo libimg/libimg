@@ -9,6 +9,7 @@
 //! adversarial truncation / overflow / cycle / bit-flip resilience.
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use libimg::{
     CodecFormat, ContainerKind, ImgContext, decode_camera_raw as facade_decode_camera_raw,
@@ -19,7 +20,8 @@ use libimg_codec::{
     decode_auto, decode_frames, sniff_container,
 };
 use libimg_core::{
-    BitDepth, CfaPattern, ImgError, ImgResult, Orientation, ResourceBudget, SeekTier,
+    BitDepth, BudgetKind, CfaPattern, ImgError, ImgResult, IoErrorKind, Orientation,
+    ResourceBudget, SeekTier,
 };
 use libimg_io::{ByteSource, MeteredSource, SliceSource, StreamSource};
 use libimg_raw::{
@@ -3042,4 +3044,982 @@ fn all_six_formats_b1_to_b10_bombs_cycles_truncation_and_bitflips() {
             "adversarial seed {name} must fail closed"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 9. R2 regressions: overlap/table bounds, >64 KiB next_ifd, pre-alloc reads
+// ---------------------------------------------------------------------------
+
+struct TrackingSource<'a> {
+    data: &'a [u8],
+    reported_len: Option<u64>,
+    seekable: bool,
+    max_req_len: AtomicUsize,
+    max_offset: AtomicU64,
+    total_read: AtomicU64,
+}
+
+impl<'a> TrackingSource<'a> {
+    fn new(data: &'a [u8], reported_len: Option<u64>, seekable: bool) -> Self {
+        Self {
+            data,
+            reported_len,
+            seekable,
+            max_req_len: AtomicUsize::new(0),
+            max_offset: AtomicU64::new(0),
+            total_read: AtomicU64::new(0),
+        }
+    }
+}
+
+impl ByteSource for TrackingSource<'_> {
+    fn len(&self) -> Option<u64> {
+        self.reported_len
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.seekable
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<usize> {
+        self.max_req_len.fetch_max(dst.len(), Ordering::Relaxed);
+        self.max_offset.fetch_max(offset, Ordering::Relaxed);
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if off >= self.data.len() {
+            return Ok(0);
+        }
+        let avail = &self.data[off..];
+        let n = avail.len().min(dst.len());
+        dst[..n].copy_from_slice(&avail[..n]);
+        self.total_read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+fn push_raw_le_entry(buf: &mut Vec<u8>, tag: u16, ftype: u16, count: u32, val_or_off: u32) {
+    buf.extend_from_slice(&tag.to_le_bytes());
+    buf.extend_from_slice(&ftype.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&val_or_off.to_le_bytes());
+}
+
+fn build_le_ifd_raw_entries(entries: &[(u16, u16, u32, u32)], next_ifd: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(2 + entries.len() * 12 + 4);
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for &(tag, ftype, count, val) in entries {
+        push_raw_le_entry(&mut buf, tag, ftype, count, val);
+    }
+    buf.extend_from_slice(&next_ifd.to_le_bytes());
+    buf
+}
+
+#[test]
+fn r2_overlapping_strips_tiles_and_chunk_table_budget() {
+    let budget = ResourceBudget::default();
+
+    // P1-1a: 1024x256 uncompressed NEF with 256 strips all aliasing a single 2 KiB strip.
+    let mut aliased_nef = new_tiff_header(false, 42);
+    let strip_off = aliased_nef.len() as u32;
+    aliased_nef.extend_from_slice(&[0u8; 2048]);
+    let (ifd_off, _) = append_ifd(
+        &mut aliased_nef,
+        &[
+            t_short(0x0093, 1, false),
+            t_long(256, 1024, false),
+            t_long(257, 256, false),
+            t_short(258, 16, false),
+            t_short(259, 1, false),
+            t_short(262, 32803, false),
+            t_longs(273, &[strip_off; 256], false),
+            t_long(278, 1, false),
+            t_longs(279, &[2048u32; 256], false),
+        ],
+        false,
+        0,
+    );
+    set_u32(&mut aliased_nef, 4, ifd_off, false);
+    assert!(matches!(
+        preflight_camera_raw_source(&SliceSource::new(&aliased_nef), &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    assert!(matches!(
+        decode_camera_raw(&aliased_nef, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    assert!(matches!(
+        decode_auto(&aliased_nef, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // Partial strip overlap on ORF: [8, 24) and [16, 32) (8x2 u16, 16 B/row).
+    let mut overlap_orf = new_tiff_header(false, 0x4F52);
+    let o0 = overlap_orf.len() as u32;
+    overlap_orf.extend_from_slice(&[0u8; 24]);
+    let (ifd_off, _) = append_ifd(
+        &mut overlap_orf,
+        &[
+            t_long(256, 8, false),
+            t_long(257, 2, false),
+            t_short(258, 12, false),
+            t_short(259, 1, false),
+            t_short(262, 32803, false),
+            t_longs(273, &[o0, o0 + 8], false),
+            t_long(278, 1, false),
+            t_longs(279, &[16, 16], false),
+        ],
+        false,
+        0,
+    );
+    set_u32(&mut overlap_orf, 4, ifd_off, false);
+    assert!(matches!(
+        decode_camera_raw(&overlap_orf, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // Duplicate LJPEG strips on CR2 (4x4, RowsPerStrip=2, both pointing at same strip).
+    let strip_lj = encode_ljpeg(&[100u16; 8], 4, 2, 14, 1);
+    let mut overlap_cr2 = new_tiff_header(false, 42);
+    overlap_cr2.extend_from_slice(&[b'C', b'R', 2, 0, 0, 0, 0, 0]);
+    let lj_off = overlap_cr2.len() as u32;
+    overlap_cr2.extend_from_slice(&strip_lj);
+    if !overlap_cr2.len().is_multiple_of(2) {
+        overlap_cr2.push(0);
+    }
+    let (ifd_off, _) = append_ifd(
+        &mut overlap_cr2,
+        &[
+            t_long(256, 4, false),
+            t_long(257, 4, false),
+            t_short(258, 14, false),
+            t_short(259, 6, false),
+            t_short(262, 32803, false),
+            t_longs(273, &[lj_off, lj_off], false),
+            t_long(278, 2, false),
+            t_longs(279, &[strip_lj.len() as u32, strip_lj.len() as u32], false),
+        ],
+        false,
+        0,
+    );
+    set_u32(&mut overlap_cr2, 4, ifd_off, false);
+    assert!(matches!(
+        decode_camera_raw(&overlap_cr2, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // Overlapping ARW LjpegTiles (8x8, 4x4 tiles, 2x2 grid where tile 3 aliases tile 0).
+    let tile_lj = encode_ljpeg(&[200u16; 16], 4, 4, 14, 1);
+    let tlen = tile_lj.len() as u32;
+    let mut overlap_arw = new_tiff_header(false, 42);
+    let t0 = overlap_arw.len() as u32;
+    overlap_arw.extend_from_slice(&tile_lj);
+    let t1 = overlap_arw.len() as u32;
+    overlap_arw.extend_from_slice(&tile_lj);
+    let t2 = overlap_arw.len() as u32;
+    overlap_arw.extend_from_slice(&tile_lj);
+    if !overlap_arw.len().is_multiple_of(2) {
+        overlap_arw.push(0);
+    }
+    let (ifd_off, _) = append_ifd(
+        &mut overlap_arw,
+        &[
+            t_long(256, 8, false),
+            t_long(257, 8, false),
+            t_short(258, 14, false),
+            t_short(259, 7, false),
+            t_short(262, 32803, false),
+            t_long(322, 4, false),
+            t_long(323, 4, false),
+            t_longs(324, &[t0, t1, t2, t0], false),
+            t_longs(325, &[tlen, tlen, tlen, tlen], false),
+            t_short(0x7000, 0, false),
+        ],
+        false,
+        0,
+    );
+    set_u32(&mut overlap_arw, 4, ifd_off, false);
+    assert!(matches!(
+        preflight_camera_raw_source(&SliceSource::new(&overlap_arw), &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    assert!(matches!(
+        decode_camera_raw(&overlap_arw, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // P1-1b: 1024x1024 ARW with 1x1 tiles (1,048,576 tiles -> 56 MiB chunk-table peak)
+    // rejected under max_live_bytes = 16 MiB BEFORE reading TileOffsets/TileByteCounts.
+    let tile_count = 1024u32 * 1024;
+    let mut tile_bomb = new_tiff_header(false, 42);
+    set_u32(&mut tile_bomb, 4, 8, false);
+    tile_bomb.extend_from_slice(&build_le_ifd_raw_entries(
+        &[
+            (256, 4, 1, 1024),
+            (257, 4, 1, 1024),
+            (258, 3, 1, 14),
+            (259, 3, 1, 7),
+            (262, 3, 1, 32803),
+            (322, 4, 1, 1),
+            (323, 4, 1, 1),
+            (324, 4, tile_count, 4096),
+            (325, 4, tile_count, 4096 + tile_count * 4),
+            (0x7000, 3, 1, 0),
+        ],
+        0,
+    ));
+    let tight_16m = ResourceBudget {
+        max_live_bytes: 16 * 1024 * 1024,
+        ..ResourceBudget::default()
+    };
+    let tracked = TrackingSource::new(&tile_bomb, None, true);
+    assert!(matches!(
+        preflight_camera_raw_source(&tracked, &tight_16m),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
+    assert!(
+        tracked.max_offset.load(Ordering::Relaxed) < 4096,
+        "tile table must be rejected before reading TileOffsets"
+    );
+
+    // Same for a compact 64x64 1x1 tiled ARW (raw=8 KiB, tag=32 KiB, table peak=224 KiB > 128 KiB).
+    let mut small_tile_bomb = new_tiff_header(false, 42);
+    set_u32(&mut small_tile_bomb, 4, 8, false);
+    small_tile_bomb.extend_from_slice(&build_le_ifd_raw_entries(
+        &[
+            (256, 4, 1, 64),
+            (257, 4, 1, 64),
+            (258, 3, 1, 14),
+            (259, 3, 1, 7),
+            (262, 3, 1, 32803),
+            (322, 4, 1, 1),
+            (323, 4, 1, 1),
+            (324, 4, 4096, 4096),
+            (325, 4, 4096, 4096 + 4096 * 4),
+            (0x7000, 3, 1, 0),
+        ],
+        0,
+    ));
+    let tight_128k = ResourceBudget {
+        max_live_bytes: 128 * 1024,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        preflight_camera_raw_prefix(&small_tile_bomb, false, &tight_128k),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
+
+    // Tight strip-table rejection: 1x4096 NEF, RowsPerStrip=1 (raw=8 KiB, peak=224 KiB > 128 KiB).
+    let mut strip_bomb = new_tiff_header(false, 42);
+    set_u32(&mut strip_bomb, 4, 8, false);
+    strip_bomb.extend_from_slice(&build_le_ifd_raw_entries(
+        &[
+            (0x0093, 3, 1, 1),
+            (256, 4, 1, 1),
+            (257, 4, 1, 4096),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 4096, 4096),
+            (278, 4, 1, 1),
+            (279, 4, 4096, 4096 + 4096 * 4),
+        ],
+        0,
+    ));
+    assert!(matches!(
+        preflight_camera_raw_prefix(&strip_bomb, false, &tight_128k),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn r2_over_64kib_next_ifd_and_trailing_first_ifd_parity() {
+    let budget = ResourceBudget::default();
+    let prev_px = [77u8; 4 * 4 * 3];
+    let bps_rgb = [8u8, 0, 8, 0, 8, 0];
+
+    let build_chained = |ifd0_off: u32,
+                         make_at: Option<(u32, &[u8])>,
+                         ifd1_off: u32,
+                         mut raw_tags: Vec<Tag>,
+                         raw_payload: &[u8]|
+     -> Vec<u8> {
+        let mut buf = new_tiff_header(false, 42);
+        set_u32(&mut buf, 4, ifd0_off, false);
+        let prev_off = 512u32;
+        let bps_off = 600u32;
+        let mut entries = vec![
+            (256, 4, 1, 4),
+            (257, 4, 1, 4),
+            (258, 3, 3, bps_off),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+        ];
+        if let Some((m_off, m_bytes)) = make_at {
+            entries.push((271, 2, m_bytes.len() as u32, m_off));
+        }
+        entries.extend_from_slice(&[
+            (273, 4, 1, prev_off),
+            (277, 3, 1, 3),
+            (278, 4, 1, 4),
+            (279, 4, 1, prev_px.len() as u32),
+        ]);
+        let ifd0_bytes = build_le_ifd_raw_entries(&entries, ifd1_off);
+        buf.resize(ifd1_off as usize, 0);
+        buf[prev_off as usize..prev_off as usize + prev_px.len()].copy_from_slice(&prev_px);
+        buf[bps_off as usize..bps_off as usize + bps_rgb.len()].copy_from_slice(&bps_rgb);
+        buf[ifd0_off as usize..ifd0_off as usize + ifd0_bytes.len()].copy_from_slice(&ifd0_bytes);
+        if let Some((m_off, m_bytes)) = make_at {
+            buf[m_off as usize..m_off as usize + m_bytes.len()].copy_from_slice(m_bytes);
+        }
+        let strip_off = ifd1_off + 256;
+        raw_tags.push(t_long(273, strip_off, false));
+        raw_tags.push(t_long(279, raw_payload.len() as u32, false));
+        append_ifd(&mut buf, &raw_tags, false, 0);
+        assert!(buf.len() <= strip_off as usize);
+        buf.resize(strip_off as usize, 0);
+        buf.extend_from_slice(raw_payload);
+        buf
+    };
+
+    let nef_s = make_ramp(8, 8, 14, 0x7201);
+    let nef_p = pack_bayer_samples(8, 8, 14, &nef_s, RawPackFormat::Packed14Le);
+    let nef_tags = || {
+        vec![
+            t_short(0x0093, 9, false),
+            t_long(256, 8, false),
+            t_long(257, 8, false),
+            t_short(258, 14, false),
+            t_short(259, 34713, false),
+            t_short(262, 32803, false),
+        ]
+    };
+
+    // 1. IFD0 at 8, no Make, next_ifd = 66_500 -> NEF IFD1.
+    let nef_no_make = build_chained(8, None, 66_500, nef_tags(), &nef_p);
+    assert!(may_be_camera_raw_prefix(
+        &nef_no_make[..PREFLIGHT_HEADER_WINDOW]
+    ));
+    assert_facade_parity(
+        "next_ifd_nef_no_make",
+        &nef_no_make,
+        ContainerKind::Tiff,
+        8,
+        8,
+        &budget,
+    );
+
+    // 2. IFD0 at 8, out-of-line Make at 66_000, next_ifd = 66_500 -> NEF IFD1.
+    let nef_ool_make = build_chained(
+        8,
+        Some((66_000, b"NIKON CORPORATION\0")),
+        66_500,
+        nef_tags(),
+        &nef_p,
+    );
+    assert!(may_be_camera_raw_prefix(
+        &nef_ool_make[..PREFLIGHT_HEADER_WINDOW]
+    ));
+    assert_facade_parity(
+        "next_ifd_nef_ool_make",
+        &nef_ool_make,
+        ContainerKind::Tiff,
+        8,
+        8,
+        &budget,
+    );
+
+    // 3. Trailing first_ifd = 66_000 (with Make = "NIKON"), next_ifd = 66_500 -> NEF IFD1.
+    let nef_trailing_ifd0 = build_chained(
+        66_000,
+        Some((66_300, b"NIKON\0")),
+        66_500,
+        nef_tags(),
+        &nef_p,
+    );
+    assert!(may_be_camera_raw_prefix(
+        &nef_trailing_ifd0[..PREFLIGHT_HEADER_WINDOW]
+    ));
+    assert_facade_parity(
+        "trailing_ifd0_next_ifd_nef",
+        &nef_trailing_ifd0,
+        ContainerKind::Tiff,
+        8,
+        8,
+        &budget,
+    );
+
+    // 4. IFD0 at 8, no Make, next_ifd = 66_500 -> ARW2 (32767) IFD1.
+    let (blk, _) = encode_arw2_block([500u16; 16]);
+    let mut arw_p = Vec::with_capacity(64);
+    for _ in 0..4 {
+        arw_p.extend_from_slice(&blk);
+    }
+    let arw_no_make = build_chained(
+        8,
+        None,
+        66_500,
+        vec![
+            t_long(256, 32, false),
+            t_long(257, 2, false),
+            t_short(258, 12, false),
+            t_short(259, 32767, false),
+            t_short(262, 32803, false),
+        ],
+        &arw_p,
+    );
+    assert_facade_parity(
+        "next_ifd_arw_no_make",
+        &arw_no_make,
+        ContainerKind::Tiff,
+        32,
+        2,
+        &budget,
+    );
+
+    // 5. IFD0 at 8, no Make, next_ifd = 66_500 -> CR2 (0xC640, no CR\x02\x00) IFD1.
+    let cr2_s = make_ramp(8, 4, 14, 0x7202);
+    let cr2_lj = encode_ljpeg(&cr2_s, 8, 4, 14, 1);
+    let cr2_no_make = build_chained(
+        8,
+        None,
+        66_500,
+        vec![
+            t_long(256, 8, false),
+            t_long(257, 4, false),
+            t_short(258, 14, false),
+            t_short(259, 6, false),
+            t_short(262, 32803, false),
+            t_shorts(0xC640, &[0, 0, 8], false),
+        ],
+        &cr2_lj,
+    );
+    assert_facade_parity(
+        "next_ifd_cr2_no_make",
+        &cr2_no_make,
+        ContainerKind::Tiff,
+        8,
+        4,
+        &budget,
+    );
+
+    // 6. Single-page plain RGB8 TIFF with out-of-line Make past 64 KiB stays streamable.
+    let mut plain_ool_make = new_tiff_header(false, 42);
+    set_u32(&mut plain_ool_make, 4, 8, false);
+    plain_ool_make.extend_from_slice(&build_le_ifd_raw_entries(
+        &[
+            (256, 4, 1, 4),
+            (257, 4, 1, 4),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (271, 2, 18, 66_000),
+            (273, 4, 1, 512),
+            (279, 4, 1, 48),
+        ],
+        0,
+    ));
+    plain_ool_make.resize(PREFLIGHT_HEADER_WINDOW, 0);
+    assert!(!may_be_camera_raw_prefix(&plain_ool_make));
+}
+
+fn build_huge_meta_raf_prefix(meta_len: u32) -> Vec<u8> {
+    let mut hdr = vec![0u8; 108];
+    hdr[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+    hdr[92..96].copy_from_slice(&108u32.to_be_bytes());
+    hdr[96..100].copy_from_slice(&meta_len.to_be_bytes());
+    hdr[100..104].copy_from_slice(&(108u32 + meta_len).to_be_bytes());
+    hdr[104..108].copy_from_slice(&32u32.to_be_bytes());
+    hdr
+}
+
+fn build_huge_strip_nef_header(width: u32, height: u32, strip_off: u32, strip_len: u32) -> Vec<u8> {
+    let mut buf = new_tiff_header(false, 42);
+    set_u32(&mut buf, 4, 8, false);
+    buf.extend_from_slice(&build_le_ifd_raw_entries(
+        &[
+            (0x0093, 3, 1, 1),
+            (256, 4, 1, width),
+            (257, 4, 1, height),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, strip_off),
+            (279, 4, 1, strip_len),
+        ],
+        0,
+    ));
+    buf
+}
+
+#[test]
+fn r2_prealloc_bytes_read_and_no_eager_prefix_alloc() {
+    let strip_off = 4096u32;
+    let strip_100m = 8192u32 * 6400 * 2;
+    let nef_100m = build_huge_strip_nef_header(8192, 6400, strip_off, strip_100m);
+    let strip_128m = 8192u32 * 8192 * 2;
+    let nef_128m = build_huge_strip_nef_header(8192, 8192, strip_off, strip_128m);
+    let tiny_read = ResourceBudget {
+        max_bytes_read: 64 * 1024,
+        ..ResourceBudget::default()
+    };
+    let default_budget = ResourceBudget::default();
+
+    // On Linux, measure VmPeak in a fresh child BEFORE any preflight/decode call so
+    // even lazy-zeroed mmap allocations (vec![0u8; N] / Vec::with_capacity) are caught.
+    #[cfg(target_os = "linux")]
+    const ENV_KEY: &str = "LIBIMG_M6_RAW_VMPEAK_CHILD";
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(ENV_KEY).is_some() {
+        let read_vmpeak_kib = || -> u64 {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            status
+                .lines()
+                .find_map(|line| {
+                    let rest = line.strip_prefix("VmPeak:")?;
+                    rest.split_whitespace().next()?.parse::<u64>().ok()
+                })
+                .unwrap()
+        };
+        let big_meta_budget = ResourceBudget {
+            max_metadata_bytes: 128 * 1024 * 1024,
+            ..ResourceBudget::default()
+        };
+        let raf_64m = build_huge_meta_raf_prefix(64 * 1024 * 1024);
+        let before = read_vmpeak_kib();
+        let _ = preflight_camera_raw_prefix(&raf_64m, false, &big_meta_budget).unwrap();
+        let _ = decode_camera_raw_source(
+            &TrackingSource::new(&nef_100m, Some(u64::from(strip_off + strip_100m)), true),
+            &tiny_read,
+        );
+        let _ =
+            decode_camera_raw_source(&TrackingSource::new(&nef_128m, None, true), &default_budget);
+        let after = read_vmpeak_kib();
+        let delta_kib = after.saturating_sub(before);
+        assert!(
+            delta_kib < 16 * 1024,
+            "unexpected eager virtual allocation: VmPeak delta={delta_kib} KiB ({before} -> {after})"
+        );
+        println!("VMPEAK_OK delta_kib={delta_kib} before={before} after={after}");
+        return;
+    }
+
+    // P1-3a: 100 MiB uncompressed NEF (8192x6400 u16) under max_bytes_read = 64 KiB:
+    // header-only preflight succeeds, decode fails before touching the strip payload.
+    for reported_len in [Some(u64::from(strip_off + strip_100m)), None] {
+        let pre_src = TrackingSource::new(&nef_100m, reported_len, true);
+        let meta = preflight_camera_raw_source(&pre_src, &tiny_read).unwrap();
+        assert_eq!((meta.width, meta.height), (8192, 6400));
+        assert!(pre_src.max_offset.load(Ordering::Relaxed) < u64::from(strip_off));
+
+        let dec_src = TrackingSource::new(&nef_100m, reported_len, true);
+        assert!(matches!(
+            decode_camera_raw_source(&dec_src, &tiny_read),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::BytesRead,
+                ..
+            })
+        ));
+        assert!(
+            dec_src.max_offset.load(Ordering::Relaxed) < u64::from(strip_off),
+            "decode must reject max_bytes_read before issuing any strip read"
+        );
+    }
+
+    // Unknown-length 128 MiB NEF under default budget: probes 1 byte at end - 1, never
+    // requests 128 MiB (both seekable and non-seekable stay <= 64 KiB).
+    let unsized_seek = TrackingSource::new(&nef_128m, None, true);
+    assert!(matches!(
+        decode_camera_raw_source(&unsized_seek, &default_budget),
+        Err(ImgError::IoError {
+            io_kind: IoErrorKind::UnexpectedEof,
+            ..
+        })
+    ));
+    assert!(unsized_seek.max_req_len.load(Ordering::Relaxed) <= 512);
+
+    // Valid > 64 KiB (256x200 = 100 KiB) NEF through a len() == None seekable source:
+    // last-byte probe + remainder read must match slice decode bit-for-bit with 0 dup bytes.
+    let big_s = make_ramp(256, 200, 16, 0x7301);
+    let big_p: Vec<u8> = big_s.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut big_nef = new_tiff_header(false, 42);
+    set_u32(&mut big_nef, 4, 8, false);
+    let ifd_len = 2 + 8 * 12 + 4;
+    let payload_off = (8 + ifd_len) as u32;
+    big_nef.extend_from_slice(&build_le_ifd_raw_entries(
+        &[
+            (0x0093, 3, 1, 1),
+            (256, 4, 1, 256),
+            (257, 4, 1, 200),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, payload_off),
+            (279, 4, 1, big_p.len() as u32),
+        ],
+        0,
+    ));
+    big_nef.extend_from_slice(&big_p);
+    let exact_big = ResourceBudget {
+        max_bytes_read: big_nef.len() as u64,
+        ..ResourceBudget::default()
+    };
+    for seekable in [true, false] {
+        let src = TrackingSource::new(&big_nef, None, seekable);
+        let dec = decode_camera_raw_source(&src, &exact_big).unwrap();
+        assert_eq!(dec.mosaic.samples, big_s, "seekable={seekable}");
+        assert_eq!(
+            src.total_read.load(Ordering::Relaxed),
+            big_nef.len() as u64,
+            "seekable={seekable}"
+        );
+    }
+
+    // P1-3b: 108 B RAF prefix with meta_len = 16 MiB returns incomplete report without
+    // requesting a 16 MiB read; tiny NEF prefix with 16 MiB MakerNote does the same.
+    let raf_16m = build_huge_meta_raf_prefix(16 * 1024 * 1024);
+    let rep = preflight_camera_raw_prefix(&raf_16m, false, &default_budget).unwrap();
+    assert_eq!(rep.format, Some(CameraRawFormat::Raf));
+    assert_eq!((rep.width, rep.height), (None, None));
+    let raf_src = TrackingSource::new(&raf_16m, None, true);
+    assert!(matches!(
+        preflight_camera_raw_source(&raf_src, &default_budget),
+        Err(ImgError::IoError {
+            io_kind: IoErrorKind::UnexpectedEof,
+            ..
+        })
+    ));
+    assert!(raf_src.max_req_len.load(Ordering::Relaxed) <= 108);
+
+    // Tiny NEF prefix with EXIF IFD pointing to a 16 MiB MakerNote (tag 37500).
+    let mut nef_mn = new_tiff_header(false, 42);
+    set_u32(&mut nef_mn, 4, 8, false);
+    let exif_off = 256u32;
+    nef_mn.extend_from_slice(&build_le_ifd_raw_entries(
+        &[
+            (0x0093, 3, 1, 1),
+            (256, 4, 1, 4),
+            (257, 4, 1, 4),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, 512),
+            (279, 4, 1, 32),
+            (34665, 4, 1, exif_off),
+        ],
+        0,
+    ));
+    nef_mn.resize(exif_off as usize, 0);
+    nef_mn.extend_from_slice(&build_le_ifd_raw_entries(
+        &[(37500, 7, 16 * 1024 * 1024, 1024)],
+        0,
+    ));
+    let mn_rep = preflight_camera_raw_prefix(&nef_mn, false, &default_budget).unwrap();
+    assert_eq!(mn_rep.format, Some(CameraRawFormat::Nef));
+    assert_eq!((mn_rep.width, mn_rep.height), (None, None));
+    let mn_src = TrackingSource::new(&nef_mn, None, true);
+    assert!(matches!(
+        preflight_camera_raw_source(&mn_src, &default_budget),
+        Err(ImgError::IoError {
+            io_kind: IoErrorKind::UnexpectedEof,
+            ..
+        })
+    ));
+    assert!(mn_src.max_req_len.load(Ordering::Relaxed) <= 256);
+
+    // RAF prefix with embedded TIFF whose out-of-line tag declares 8 MiB past prefix:
+    // SubSliceSource propagates unknown length so read_chunk_bytes probes 1 byte.
+    let mut raf_emb = vec![0u8; 108];
+    raf_emb[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+    let meta = 0u32.to_be_bytes();
+    raf_emb[92..96].copy_from_slice(&108u32.to_be_bytes());
+    raf_emb[96..100].copy_from_slice(&4u32.to_be_bytes());
+    raf_emb[100..104].copy_from_slice(&112u32.to_be_bytes());
+    raf_emb[104..108].copy_from_slice(&(16u32 * 1024 * 1024).to_be_bytes());
+    raf_emb.extend_from_slice(&meta);
+    raf_emb.extend_from_slice(&[b'I', b'I', 42, 0, 8, 0, 0, 0]);
+    raf_emb.extend_from_slice(&build_le_ifd_raw_entries(
+        &[
+            (256, 4, 1, 4),
+            (257, 4, 1, 4),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (271, 2, 8 * 1024 * 1024, 1024),
+            (273, 4, 1, 512),
+            (279, 4, 1, 32),
+        ],
+        0,
+    ));
+    let emb_src = TrackingSource::new(&raf_emb, None, true);
+    assert!(matches!(
+        preflight_camera_raw_source(&emb_src, &default_budget),
+        Err(ImgError::IoError {
+            io_kind: IoErrorKind::UnexpectedEof,
+            ..
+        })
+    ));
+    assert!(emb_src.max_req_len.load(Ordering::Relaxed) <= 256);
+
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .env(ENV_KEY, "1")
+            .args([
+                "r2_prealloc_bytes_read_and_no_eager_prefix_alloc",
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("VMPEAK_OK"),
+            "VmPeak child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn r2_dng_precedence_exact_bytes_raf_depth_and_ifd_tiering() {
+    let budget = ResourceBudget::default();
+
+    // P2-1: direct decode_camera_raw rejects CR\x02\x00 + DNGVersion with UnsupportedFeature.
+    let dng_cr2 = build_single_ifd_tiff(
+        false,
+        42,
+        Some((2, 0)),
+        vec![
+            t_long(256, 4, false),
+            t_long(257, 4, false),
+            t_short(258, 14, false),
+            t_short(259, 1, false),
+            t_bytes(50706, &[1, 4, 0, 0]),
+            t_long(279, 32, false),
+        ],
+        273,
+        &[0u8; 32],
+    );
+    assert!(matches!(
+        decode_camera_raw(&dng_cr2, &budget),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+
+    // P2-2: exact max_bytes_read == src.len() succeeds for RAF, CR2 SOF3-peek, and NEF first_ifd=8.
+    let mut raf_px = vec![0u8; 4 * 4 * 2];
+    // P3-2: first 4 raw pixel bytes happen to equal `II*\0` with exact raw geometry.
+    raf_px[..4].copy_from_slice(b"II*\0");
+    let raf_raw = build_raf(RafSpec {
+        model: "Exact RAF",
+        compression: 0,
+        jpeg: &[],
+        tlvs: &[(0x0100, raf_hw(4, 4))],
+        cfa: &raf_px,
+        pad_before_cfa: 0,
+    });
+    let raf_dec = decode_camera_raw(
+        &raf_raw,
+        &ResourceBudget {
+            max_bytes_read: raf_raw.len() as u64,
+            ..ResourceBudget::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(raf_dec.mosaic.samples[0], 0x4949);
+    assert_eq!(raf_dec.mosaic.samples[1], 0x002A);
+
+    let cr2_s = make_ramp(4, 4, 14, 0x7401);
+    let cr2_lj = encode_ljpeg(&cr2_s, 4, 4, 14, 1);
+    let cr2_sof3 = build_single_ifd_tiff(
+        false,
+        42,
+        Some((2, 0)),
+        vec![
+            t_short(259, 6, false),
+            t_short(262, 32803, false),
+            t_long(279, cr2_lj.len() as u32, false),
+        ],
+        273,
+        &cr2_lj,
+    );
+    let cr2_dec = decode_camera_raw(
+        &cr2_sof3,
+        &ResourceBudget {
+            max_bytes_read: cr2_sof3.len() as u64,
+            ..ResourceBudget::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cr2_dec.mosaic.samples, cr2_s);
+
+    let mut nef_exact = new_tiff_header(false, 42);
+    set_u32(&mut nef_exact, 4, 8, false);
+    let nef_strip_off = (8 + 2 + 8 * 12 + 4) as u32;
+    let (nef_ifd_off, _) = append_ifd(
+        &mut nef_exact,
+        &[
+            t_short(0x0093, 3, false),
+            t_long(256, 4, false),
+            t_long(257, 4, false),
+            t_short(258, 14, false),
+            t_short(259, 34713, false),
+            t_short(262, 32803, false),
+            t_long(273, nef_strip_off, false),
+            t_long(279, cr2_lj.len() as u32, false),
+        ],
+        false,
+        0,
+    );
+    assert_eq!(nef_ifd_off, 8);
+    assert_eq!(nef_exact.len(), nef_strip_off as usize);
+    nef_exact.extend_from_slice(&cr2_lj);
+    let nef_dec = decode_camera_raw(
+        &nef_exact,
+        &ResourceBudget {
+            max_bytes_read: nef_exact.len() as u64,
+            ..ResourceBudget::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(nef_dec.mosaic.samples, cr2_s);
+
+    // P2-3: RAF embedded TIFF with 1 SubIFD (total depth = 2) fails at max_recursion_depth = 1
+    // and succeeds at max_recursion_depth = 2. Also checks P3-2: CFARepeatPatternDim=(6,6)
+    // without CFAPattern defaults to XTrans6x6 for RAF.
+    let mut emb = new_tiff_header(false, 42);
+    let px_off = 256u32;
+    let sub_off = 128u32;
+    set_u32(&mut emb, 4, 8, false);
+    emb.extend_from_slice(&build_le_ifd_raw_entries(&[(330, 4, 1, sub_off)], 0));
+    emb.resize(sub_off as usize, 0);
+    append_ifd(
+        &mut emb,
+        &[
+            t_long(256, 6, false),
+            t_long(257, 6, false),
+            t_short(258, 16, false),
+            t_short(259, 1, false),
+            t_short(262, 32803, false),
+            t_long(273, px_off, false),
+            t_long(279, 72, false),
+            t_shorts(33421, &[6, 6], false),
+        ],
+        false,
+        0,
+    );
+    emb.resize(px_off as usize, 0);
+    emb.extend_from_slice(&[0u8; 72]);
+    let raf_sub = build_raf(RafSpec {
+        model: "SubIFD RAF",
+        compression: 0,
+        jpeg: &[],
+        tlvs: &[(0x0100, raf_hw(6, 6))],
+        cfa: &emb,
+        pad_before_cfa: 0,
+    });
+    assert!(matches!(
+        decode_camera_raw(
+            &raf_sub,
+            &ResourceBudget {
+                max_recursion_depth: 1,
+                ..ResourceBudget::default()
+            },
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::RecursionDepth,
+            ..
+        })
+    ));
+    let raf_sub_dec = decode_camera_raw(
+        &raf_sub,
+        &ResourceBudget {
+            max_recursion_depth: 2,
+            ..ResourceBudget::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(raf_sub_dec.metadata.cfa_pattern, CfaPattern::XTrans6x6);
+    assert_eq!(
+        raf_sub_dec.metadata.xtrans_pattern,
+        Some(XTransPattern::STANDARD)
+    );
+
+    // P3-2: NEF (Bayer-only) with CFARepeatPatternDim=(6,6) and absent CFAPattern fails closed.
+    let nef_6x6 = build_single_ifd_tiff(
+        false,
+        42,
+        None,
+        vec![
+            t_short(0x0093, 1, false),
+            t_long(256, 6, false),
+            t_long(257, 6, false),
+            t_short(258, 16, false),
+            t_short(259, 1, false),
+            t_short(262, 32803, false),
+            t_long(279, 72, false),
+            t_shorts(33421, &[6, 6], false),
+        ],
+        273,
+        &[0u8; 72],
+    );
+    assert!(matches!(
+        decode_camera_raw(&nef_6x6, &budget),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+
+    // P3-3: CR2 with raw_ifd_offset=0 prefers smaller CFA IFD1 over larger JPEG preview IFD0.
+    let mut cr2_tier = new_tiff_header(false, 42);
+    cr2_tier.extend_from_slice(&[b'C', b'R', 2, 0, 0, 0, 0, 0]);
+    let prev_off = cr2_tier.len() as u32;
+    cr2_tier.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
+    let raw_off = cr2_tier.len() as u32;
+    cr2_tier.extend_from_slice(&cr2_lj);
+    if !cr2_tier.len().is_multiple_of(2) {
+        cr2_tier.push(0);
+    }
+    let (ifd0_off, next_pos) = append_ifd(
+        &mut cr2_tier,
+        &[
+            t_long(254, 0, false),
+            t_long(256, 16, false),
+            t_long(257, 16, false),
+            t_short(258, 8, false),
+            t_short(259, 6, false),
+            t_short(262, 6, false),
+            t_long(273, prev_off, false),
+            t_long(279, 4, false),
+        ],
+        false,
+        0,
+    );
+    let (ifd1_off, _) = append_ifd(
+        &mut cr2_tier,
+        &[
+            t_long(254, 0, false),
+            t_long(256, 4, false),
+            t_long(257, 4, false),
+            t_short(258, 14, false),
+            t_short(259, 6, false),
+            t_short(262, 32803, false),
+            t_long(273, raw_off, false),
+            t_long(279, cr2_lj.len() as u32, false),
+        ],
+        false,
+        0,
+    );
+    set_u32(&mut cr2_tier, 4, ifd0_off, false);
+    set_u32(&mut cr2_tier, next_pos, ifd1_off, false);
+    let tiered = decode_camera_raw(&cr2_tier, &budget).unwrap();
+    assert_eq!((tiered.metadata.width, tiered.metadata.height), (4, 4));
+    assert_eq!(tiered.mosaic.samples, cr2_s);
 }

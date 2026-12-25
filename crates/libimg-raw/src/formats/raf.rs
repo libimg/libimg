@@ -25,7 +25,7 @@ use super::{
     TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, build_mosaic,
     check_mosaic_bytes, collect_strips, crop_samples, decode_ljpeg_strips, decode_packed_strips,
     read_cfa_pattern, read_common_meta, select_pack_format, select_raw_ifd, shift_cfa_for_crop,
-    validate_bit_depth, walk_tiff_ifds, wb_rgb_gains_to_neutral,
+    validate_bit_depth, walk_tiff_ifds_seeded, wb_rgb_gains_to_neutral,
 };
 
 const RAF_HEADER_LEN: u64 = 108;
@@ -44,6 +44,20 @@ pub(super) struct RafPlan {
     cfa_offset: u64,
     cfa_length: u64,
     encoding: RafEncoding,
+}
+
+impl RafPlan {
+    pub(super) fn payload_bytes(&self) -> u64 {
+        match &self.encoding {
+            RafEncoding::Raw(_) => self.cfa_length,
+            RafEncoding::TiffPacked(strips) => {
+                super::sum_byte_counts(strips.iter().map(|(s, _)| s.byte_count))
+            }
+            RafEncoding::TiffLjpeg(strips) => {
+                super::sum_byte_counts(strips.iter().map(|s| s.byte_count))
+            }
+        }
+    }
 }
 
 enum RafEncoding {
@@ -66,6 +80,7 @@ struct RafCfaHeader {
 
 pub(super) fn inspect<S: ByteSource + ?Sized>(
     source: &S,
+    hdr_prefix: [u8; 8],
     budget: &ResourceBudget,
 ) -> ImgResult<RawPlan> {
     let source_len = source.len();
@@ -80,7 +95,8 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
         ));
     }
     let mut hdr = [0u8; RAF_HEADER_LEN as usize];
-    source.read_exact_at(0, &mut hdr)?;
+    hdr[..8].copy_from_slice(&hdr_prefix);
+    source.read_exact_at(8, &mut hdr[8..])?;
     if &hdr[0..16] != RAF_MAGIC {
         return Err(ImgError::malformed(
             "invalid Fujifilm RAF magic (expected \"FUJIFILMCCD-RAW \")",
@@ -159,8 +175,13 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
     }
 
     // Peek CFA payload head to detect an embedded TIFF container (`II*\0` / `MM\0*`).
+    // Skip the peek when `cfa_len` already matches an exact raw packed/unpacked geometry
+    // for the declared CFA header dimensions: this avoids both misclassifying raw pixel
+    // bytes starting with `II*\0`/`MM\0*` and double-reading `cfa_off..+8` on decode.
+    let matches_exact_raw =
+        hdr_dims.is_some_and(|(w, h)| select_raf_raw_pack(w, h, cfa_len).is_ok());
     let mut is_embedded_tiff = None;
-    if cfa_len >= 8 {
+    if cfa_len >= 8 && !matches_exact_raw {
         let mut probe = [0u8; 8];
         match source.read_exact_at(cfa_off, &mut probe) {
             Ok(()) => match &probe[0..4] {
@@ -171,19 +192,12 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
             Err(ImgError::IoError {
                 io_kind: IoErrorKind::UnexpectedEof,
                 ..
-            }) if source_len.is_none() && hdr_dims.is_some() => {
-                // During incomplete prefix preflight, fall through using CFA header dims
-                // when the payload matches a raw packed size, else surface UnexpectedEof.
-                let Some((w, h)) = hdr_dims else {
-                    return Err(ImgError::malformed("RAF missing dimensions", None));
-                };
-                if select_raf_raw_pack(w, h, cfa_len).is_err() {
-                    return Err(ImgError::IoError {
-                        io_kind: IoErrorKind::UnexpectedEof,
-                        message: "RAF CFA payload starts past prefix".to_owned(),
-                        offset: Some(cfa_off),
-                    });
-                }
+            }) if source_len.is_none() => {
+                return Err(ImgError::IoError {
+                    io_kind: IoErrorKind::UnexpectedEof,
+                    message: "RAF CFA payload starts past prefix".to_owned(),
+                    offset: Some(cfa_off),
+                });
             }
             Err(err) => return Err(err),
         }
@@ -220,12 +234,10 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
             is_bigtiff: false,
             budget,
         };
-        let walk = walk_tiff_ifds(&ctx, first_ifd)?;
-        budget.check_ifd_entries(cfa_hdr.entry_count.saturating_add(walk.total_entries))?;
-        total_meta_bytes = total_meta_bytes
-            .checked_add(walk.metadata_bytes)
-            .ok_or_else(|| ImgError::overflow("raf_metadata_bytes", None, None))?;
-        budget.check_metadata_bytes(total_meta_bytes)?;
+        // Seed depth=1 (embedded inside RAF) and prior CFA-header entry/metadata totals
+        // so cumulative recursion, IFD-entry, and metadata budgets apply during the walk.
+        let walk = walk_tiff_ifds_seeded(&ctx, first_ifd, 1, cfa_hdr.entry_count, meta_len)?;
+        total_meta_bytes = walk.metadata_bytes;
         let raw_idx = select_raw_ifd(&ctx, &walk, &[COMPRESSION_PACKED_RAW, COMPRESSION_JPEG])?;
         let raw_ifd = &walk.ifds[raw_idx].1;
         let ifd0 = walk.ifd0();
@@ -395,6 +407,8 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
             tm.model.or(header_model),
             tm.unique_camera_model,
             tm.orientation,
+            // Embedded TIFF/DNG 50714/50717 quads follow DNG's ActiveArea-anchored
+            // convention (relative to the cropped/shifted CFA origin), so keep unshifted.
             tm.black_level,
             tm.white_level,
             tm.as_shot_neutral.or(raf_wb),
@@ -590,6 +604,7 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
     let (samples, seek_tier) = match plan.encoding {
         RafEncoding::Raw(pack) => {
             let raw_bytes = check_mosaic_bytes(plan.sensor_w, plan.sensor_h, budget)?;
+            budget.check_bytes_read(plan.cfa_length)?;
             budget.check_alloc_bytes(raw_bytes.saturating_add(plan.cfa_length))?;
             let px = usize::try_from(raw_bytes / 2)
                 .map_err(|_| ImgError::overflow("raf_pixels_usize", Some(raw_bytes / 2), None))?;
