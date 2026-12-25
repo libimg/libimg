@@ -41,6 +41,10 @@ DEFINE_ALIGN_PROBE(LibimgOpResize);
 DEFINE_ALIGN_PROBE(LibimgOpFlip);
 DEFINE_ALIGN_PROBE(LibimgOpParams);
 DEFINE_ALIGN_PROBE(LibimgOp);
+DEFINE_ALIGN_PROBE(LibimgPrimaries);
+DEFINE_ALIGN_PROBE(LibimgTransferFn);
+DEFINE_ALIGN_PROBE(LibimgAlphaMode);
+DEFINE_ALIGN_PROBE(LibimgColorSpace);
 
 #define PRINT_TYPE(T)                                                         \
     do {                                                                      \
@@ -189,6 +193,44 @@ static void print_layout(void) {
     PRINT_ENUM(LIBIMG_OP_RESIZE);
     PRINT_ENUM(LIBIMG_OP_FLIP);
     PRINT_ENUM(LIBIMG_OP_ROTATE90);
+
+    PRINT_TYPE(LibimgPrimaries);
+    PRINT_TYPE(LibimgTransferFn);
+    PRINT_TYPE(LibimgAlphaMode);
+    PRINT_TYPE(LibimgColorSpace);
+
+    PRINT_FIELD(LibimgColorSpace, primaries);
+    PRINT_FIELD(LibimgColorSpace, transfer);
+    PRINT_FIELD(LibimgColorSpace, alpha);
+    PRINT_FIELD(LibimgColorSpace, has_cicp);
+    PRINT_FIELD(LibimgColorSpace, cicp_primaries);
+    PRINT_FIELD(LibimgColorSpace, cicp_transfer);
+    PRINT_FIELD(LibimgColorSpace, cicp_matrix);
+    PRINT_FIELD(LibimgColorSpace, cicp_full_range);
+    PRINT_FIELD(LibimgColorSpace, has_icc_profile);
+    PRINT_FIELD(LibimgColorSpace, reserved);
+
+    PRINT_ENUM(LIBIMG_PRIMARIES_UNSPECIFIED);
+    PRINT_ENUM(LIBIMG_PRIMARIES_SRGB);
+    PRINT_ENUM(LIBIMG_PRIMARIES_DISPLAY_P3);
+    PRINT_ENUM(LIBIMG_PRIMARIES_REC2020);
+    PRINT_ENUM(LIBIMG_PRIMARIES_ADOBE_RGB);
+    PRINT_ENUM(LIBIMG_PRIMARIES_PRO_PHOTO_RGB);
+    PRINT_ENUM(LIBIMG_PRIMARIES_XYZ);
+    PRINT_ENUM(LIBIMG_PRIMARIES_CUSTOM);
+
+    PRINT_ENUM(LIBIMG_TRANSFER_UNSPECIFIED);
+    PRINT_ENUM(LIBIMG_TRANSFER_SRGB);
+    PRINT_ENUM(LIBIMG_TRANSFER_LINEAR);
+    PRINT_ENUM(LIBIMG_TRANSFER_PQ);
+    PRINT_ENUM(LIBIMG_TRANSFER_HLG);
+    PRINT_ENUM(LIBIMG_TRANSFER_GAMMA22);
+    PRINT_ENUM(LIBIMG_TRANSFER_GAMMA24);
+    PRINT_ENUM(LIBIMG_TRANSFER_CUSTOM);
+
+    PRINT_ENUM(LIBIMG_ALPHA_STRAIGHT);
+    PRINT_ENUM(LIBIMG_ALPHA_PREMULTIPLIED);
+    PRINT_ENUM(LIBIMG_ALPHA_OPAQUE);
 }
 
 static uint8_t *read_file(const char *path, size_t *out_len) {
@@ -292,7 +334,7 @@ int main(int argc, char **argv) {
     LibimgOp single_op = {0};
     FILE *probe_fp = NULL;
 
-    CHECK(argc == 7);
+    CHECK(argc == 18);
     sample_path = argv[1];
     bomb_path = argv[2];
     expected_ops_path = argv[3];
@@ -601,7 +643,215 @@ int main(int argc, char **argv) {
     EXPECT_ERR(libimg_apply_ops(strict_ctx, img, &single_op, 1, &img_tmp, &err),
                LIBIMG_STATUS_BUDGET_EXCEEDED, &err);
 
-    /* 8. Clean up all owned resources. */
+    /* 8. M6 additive parity: ICC, EXIF, orientation, GainMap, color space, conversions, codecs. */
+    {
+        size_t p3_png_len = 0, p3_icc_len = 0, srgb_icc_len = 0, exif_len = 0;
+        size_t gm_avif_len = 0, exp_srgb_len = 0, exp_icc_len = 0, exp_orient_len = 0;
+        size_t psd_len = 0, raw_len = 0, ff_len = 0;
+        uint8_t *p3_png = read_file(argv[7], &p3_png_len);
+        uint8_t *p3_icc = read_file(argv[8], &p3_icc_len);
+        uint8_t *srgb_icc = read_file(argv[9], &srgb_icc_len);
+        uint8_t *exif = read_file(argv[10], &exif_len);
+        uint8_t *gm_avif = read_file(argv[11], &gm_avif_len);
+        uint8_t *exp_srgb = read_file(argv[12], &exp_srgb_len);
+        uint8_t *exp_icc = read_file(argv[13], &exp_icc_len);
+        uint8_t *exp_orient = read_file(argv[14], &exp_orient_len);
+        uint8_t *psd = read_file(argv[15], &psd_len);
+        uint8_t *raw = read_file(argv[16], &raw_len);
+        uint8_t *ff = read_file(argv[17], &ff_len);
+
+        size_t meta_len = 123u;
+        uint8_t has_gm = 0xAAu;
+        LibimgColorSpace cs;
+        const uint8_t *ptr = NULL;
+        LibimgImage *p3_img = NULL;
+        LibimgImage *gm_img = NULL;
+        LibimgImage *conv = NULL;
+        LibimgImage *m6_img = NULL;
+        LibimgImage *m6_rt = NULL;
+        uint8_t *m6_enc = NULL;
+        size_t m6_enc_len = 0;
+        char *m6_fmts = NULL;
+
+        /* supported_formats includes farbfeld, dds, psd. */
+        CHECK(libimg_supported_formats(&m6_fmts, &err) == LIBIMG_STATUS_OK);
+        CHECK(strstr(m6_fmts, "farbfeld") != NULL);
+        CHECK(strstr(m6_fmts, "dds") != NULL);
+        CHECK(strstr(m6_fmts, "psd") != NULL);
+        libimg_string_free(m6_fmts);
+
+        /* Null & invalid-arg guards + stale out-param resets. */
+        CHECK(libimg_image_icc_profile(NULL, &meta_len) == NULL && meta_len == 0u);
+        CHECK(libimg_image_icc_profile(NULL, NULL) == NULL);
+        meta_len = 456u;
+        CHECK(libimg_image_exif(NULL, &meta_len) == NULL && meta_len == 0u);
+        CHECK(libimg_image_exif(NULL, NULL) == NULL);
+        CHECK(libimg_image_orientation(NULL) == 0u);
+        CHECK(libimg_image_has_gain_map(NULL) == 0u);
+
+        memset(&cs, 0xAA, sizeof(cs));
+        EXPECT_ERR(libimg_image_color_space(NULL, &cs, &err), LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(cs.primaries == 0u && cs.has_icc_profile == 0u && cs.reserved[0] == 0u);
+        EXPECT_ERR(libimg_image_color_space(img, NULL, &err), LIBIMG_STATUS_NULL_ARG, &err);
+
+        has_gm = 0xAAu;
+        EXPECT_ERR(libimg_preflight_has_gain_map(NULL, sample, sample_len, &has_gm, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(has_gm == 0u);
+        EXPECT_ERR(libimg_preflight_has_gain_map(strict_ctx, NULL, 0, &has_gm, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_preflight_has_gain_map(strict_ctx, sample, sample_len, NULL, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_preflight_has_gain_map(strict_ctx, &dummy_byte, 0, &has_gm, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        EXPECT_ERR(libimg_preflight_has_gain_map(strict_ctx, bomb, bomb_len, &has_gm, &err),
+                   LIBIMG_STATUS_BUDGET_EXCEEDED, &err);
+
+        conv = img;
+        EXPECT_ERR(libimg_image_convert_to_srgb(NULL, img, &conv, &err), LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(conv == NULL);
+        EXPECT_ERR(libimg_image_convert_to_srgb(strict_ctx, NULL, &conv, &err), LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_image_convert_to_srgb(strict_ctx, img, NULL, &err), LIBIMG_STATUS_NULL_ARG, &err);
+
+        conv = img;
+        EXPECT_ERR(libimg_image_auto_orient(NULL, img, &conv, &err), LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(conv == NULL);
+        EXPECT_ERR(libimg_image_auto_orient(strict_ctx, NULL, &conv, &err), LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_image_auto_orient(strict_ctx, img, NULL, &err), LIBIMG_STATUS_NULL_ARG, &err);
+
+        conv = img;
+        EXPECT_ERR(libimg_image_convert_icc(NULL, img, srgb_icc, srgb_icc_len, &conv, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(conv == NULL);
+        EXPECT_ERR(libimg_image_convert_icc(strict_ctx, NULL, srgb_icc, srgb_icc_len, &conv, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_image_convert_icc(strict_ctx, img, NULL, 0, &conv, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_image_convert_icc(strict_ctx, img, srgb_icc, srgb_icc_len, NULL, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_image_convert_icc(strict_ctx, img, &dummy_byte, 0, &conv, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        EXPECT_ERR(libimg_image_convert_icc(strict_ctx, img, &dummy_byte, SIZE_MAX, &conv, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        EXPECT_ERR(libimg_image_convert_icc(strict_ctx, img, &dummy_byte,
+                                            (size_t)strict_budget.max_metadata_bytes + 1u,
+                                            &conv, &err),
+                   LIBIMG_STATUS_BUDGET_EXCEEDED, &err);
+        EXPECT_ERR(libimg_image_convert_icc(strict_ctx, img, unknown_bytes, sizeof(unknown_bytes),
+                                            &conv, &err),
+                   LIBIMG_STATUS_MALFORMED_CONTAINER, &err);
+
+        /* Plain PNG has no ICC/EXIF/GainMap and reports sRGB. */
+        CHECK(libimg_preflight_has_gain_map(strict_ctx, sample, sample_len, &has_gm, &err) == LIBIMG_STATUS_OK);
+        CHECK(has_gm == 0u);
+        meta_len = 99u;
+        CHECK(libimg_image_icc_profile(img, &meta_len) == NULL && meta_len == 0u);
+        meta_len = 99u;
+        CHECK(libimg_image_exif(img, &meta_len) == NULL && meta_len == 0u);
+        CHECK(libimg_image_has_gain_map(img) == 0u);
+        CHECK(libimg_image_color_space(img, &cs, &err) == LIBIMG_STATUS_OK);
+        CHECK(cs.primaries == LIBIMG_PRIMARIES_SRGB);
+        CHECK(cs.transfer == LIBIMG_TRANSFER_SRGB);
+        CHECK(cs.has_icc_profile == 0u);
+        CHECK(cs.reserved[0] == 0u && cs.reserved[1] == 0u);
+
+        /* Display P3 + EXIF (Rotate90) PNG metadata + conversions match Rust oracles. */
+        CHECK(libimg_decode_bytes(strict_ctx, p3_png, p3_png_len, &p3_img, &err) == LIBIMG_STATUS_OK);
+        ptr = libimg_image_icc_profile(p3_img, &meta_len);
+        CHECK(ptr != NULL && meta_len == p3_icc_len && memcmp(ptr, p3_icc, p3_icc_len) == 0);
+        CHECK(libimg_image_icc_profile(p3_img, NULL) == ptr);
+        ptr = libimg_image_exif(p3_img, &meta_len);
+        CHECK(ptr != NULL && meta_len == exif_len && memcmp(ptr, exif, exif_len) == 0);
+        CHECK(libimg_image_orientation(p3_img) == 6u);
+        CHECK(libimg_image_color_space(p3_img, &cs, &err) == LIBIMG_STATUS_OK);
+        CHECK(cs.has_icc_profile == 1u);
+
+        /* Note: test harness enables moxcms/avx via dev-dep libimg-test -> image, while the
+         * standalone --lib builds scalar moxcms (`lut` only), allowing <= 1 LSB RGB rounding. */
+        CHECK(libimg_image_convert_to_srgb(strict_ctx, p3_img, &conv, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_len(conv) == exp_srgb_len);
+        CHECK(memcmp(libimg_image_data(conv), libimg_image_data(p3_img), exp_srgb_len) != 0);
+        for (size_t i = 0; i < exp_srgb_len; i++) {
+            int diff = (int)libimg_image_data(conv)[i] - (int)exp_srgb[i];
+            CHECK((i % 4u == 3u) ? (diff == 0) : (diff >= -1 && diff <= 1));
+        }
+        CHECK(libimg_image_color_space(conv, &cs, &err) == LIBIMG_STATUS_OK);
+        CHECK(cs.primaries == LIBIMG_PRIMARIES_SRGB && cs.transfer == LIBIMG_TRANSFER_SRGB);
+        libimg_image_free(conv);
+
+        CHECK(libimg_image_convert_icc(strict_ctx, p3_img, srgb_icc, srgb_icc_len, &conv, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_len(conv) == exp_icc_len);
+        CHECK(memcmp(libimg_image_data(conv), libimg_image_data(p3_img), exp_icc_len) != 0);
+        for (size_t i = 0; i < exp_icc_len; i++) {
+            int diff = (int)libimg_image_data(conv)[i] - (int)exp_icc[i];
+            CHECK((i % 4u == 3u) ? (diff == 0) : (diff >= -1 && diff <= 1));
+        }
+        libimg_image_free(conv);
+
+        CHECK(libimg_image_auto_orient(strict_ctx, p3_img, &conv, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_width(conv) == 12u && libimg_image_height(conv) == 16u);
+        CHECK(libimg_image_len(conv) == exp_orient_len);
+        CHECK(memcmp(libimg_image_data(conv), exp_orient, exp_orient_len) == 0);
+        CHECK(libimg_image_orientation(conv) <= 1u);
+        libimg_image_free(conv);
+        libimg_image_free(p3_img);
+
+        /* AVIF with ISO 21496-1 GainMap + ICC + EXIF. */
+        CHECK(libimg_preflight_has_gain_map(strict_ctx, gm_avif, gm_avif_len, &has_gm, &err) == LIBIMG_STATUS_OK);
+        CHECK(has_gm == 1u);
+        CHECK(libimg_decode_bytes(strict_ctx, gm_avif, gm_avif_len, &gm_img, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_has_gain_map(gm_img) == 1u);
+        CHECK(libimg_image_orientation(gm_img) == 6u);
+        ptr = libimg_image_icc_profile(gm_img, &meta_len);
+        CHECK(ptr != NULL && meta_len == p3_icc_len && memcmp(ptr, p3_icc, p3_icc_len) == 0);
+        libimg_image_free(gm_img);
+
+        /* DDS (RGBA8) and farbfeld (RGBA16) encode/decode-by-id round-trips. */
+        CHECK(libimg_encode_bytes(strict_ctx, img, "dds", &m6_enc, &m6_enc_len, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_decode_bytes_as(strict_ctx, m6_enc, m6_enc_len, "dds", &m6_rt, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_len(m6_rt) == libimg_image_len(img));
+        CHECK(memcmp(libimg_image_data(m6_rt), libimg_image_data(img), libimg_image_len(img)) == 0);
+        libimg_image_free(m6_rt);
+        libimg_bytes_free(m6_enc, m6_enc_len);
+
+        CHECK(libimg_decode_bytes_as(strict_ctx, ff, ff_len, "farbfeld", &m6_img, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_sample_type(m6_img) == LIBIMG_SAMPLE_TYPE_U16);
+        CHECK(libimg_encode_bytes(strict_ctx, m6_img, "ff", &m6_enc, &m6_enc_len, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_decode_bytes(strict_ctx, m6_enc, m6_enc_len, &m6_rt, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_len(m6_rt) == libimg_image_len(m6_img));
+        CHECK(memcmp(libimg_image_data(m6_rt), libimg_image_data(m6_img), libimg_image_len(m6_img)) == 0);
+        libimg_image_free(m6_rt);
+        libimg_image_free(m6_img);
+        libimg_bytes_free(m6_enc, m6_enc_len);
+
+        /* PSD decode-only and camera RAW (NEF) auto + explicit decode-by-id. */
+        CHECK(libimg_decode_bytes_as(strict_ctx, psd, psd_len, "psd", &m6_img, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_width(m6_img) > 0u && libimg_image_height(m6_img) > 0u);
+        EXPECT_ERR(libimg_encode_bytes(strict_ctx, m6_img, "psd", &m6_enc, &m6_enc_len, &err),
+                   LIBIMG_STATUS_UNSUPPORTED_FEATURE, &err);
+        libimg_image_free(m6_img);
+
+        CHECK(libimg_decode_bytes(strict_ctx, raw, raw_len, &m6_img, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_decode_bytes_as(strict_ctx, raw, raw_len, "raw", &m6_rt, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_image_len(m6_img) == libimg_image_len(m6_rt));
+        CHECK(memcmp(libimg_image_data(m6_img), libimg_image_data(m6_rt), libimg_image_len(m6_img)) == 0);
+        libimg_image_free(m6_rt);
+        libimg_image_free(m6_img);
+
+        free(ff);
+        free(raw);
+        free(psd);
+        free(exp_orient);
+        free(exp_icc);
+        free(exp_srgb);
+        free(gm_avif);
+        free(exif);
+        free(srgb_icc);
+        free(p3_icc);
+        free(p3_png);
+    }
+
+    /* 9. Clean up all owned resources. */
     libimg_image_free(img);
     libimg_context_free(strict_ctx);
     libimg_context_free(def_ctx);

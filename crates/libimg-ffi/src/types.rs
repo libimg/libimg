@@ -4,8 +4,8 @@
 use std::fmt;
 
 use libimg::{
-    BorderMode, ContainerKind, DecodedImage, ImgContext, ImgError, Pipeline, PreflightReport,
-    ResourceBudget, SampleType, SpatialOp,
+    AlphaMode, BorderMode, ColorInfo, ContainerKind, DecodedImage, ImgContext, ImgError, Pipeline,
+    PreflightReport, Primaries, ResourceBudget, SampleType, SpatialOp, TransferFn,
 };
 
 /// Internal error pair carrying a [`LibimgStatus`] and UTF-8 diagnostic message.
@@ -438,6 +438,157 @@ impl From<PreflightReport> for LibimgPreflight {
             estimated_live_bytes: r.estimated_live_bytes,
             metadata_bytes: r.metadata_bytes,
             chunks_or_boxes_inspected: r.chunks_or_boxes_inspected,
+        }
+    }
+}
+
+/// Color primaries discriminant stored in [`LibimgColorSpace::primaries`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LibimgPrimaries {
+    /// Unspecified primaries.
+    Unspecified = 0,
+    /// sRGB / Rec. 709.
+    Srgb = 1,
+    /// Display P3 (D65).
+    DisplayP3 = 2,
+    /// ITU-R BT.2020 / Rec. 2020.
+    Rec2020 = 3,
+    /// Adobe RGB (1998).
+    AdobeRgb = 4,
+    /// ProPhoto RGB (ROMM RGB).
+    ProPhotoRgb = 5,
+    /// CIE XYZ.
+    Xyz = 6,
+    /// Custom/other CICP primaries code.
+    Custom = 7,
+}
+
+impl From<Primaries> for LibimgPrimaries {
+    fn from(p: Primaries) -> Self {
+        match p {
+            Primaries::Unspecified => Self::Unspecified,
+            Primaries::Srgb => Self::Srgb,
+            Primaries::DisplayP3 => Self::DisplayP3,
+            Primaries::Rec2020 => Self::Rec2020,
+            Primaries::AdobeRgb => Self::AdobeRgb,
+            Primaries::ProPhotoRgb => Self::ProPhotoRgb,
+            Primaries::Xyz => Self::Xyz,
+            Primaries::Custom(_) => Self::Custom,
+        }
+    }
+}
+
+/// Electro-optical transfer function discriminant stored in [`LibimgColorSpace::transfer`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LibimgTransferFn {
+    /// Unspecified transfer function.
+    Unspecified = 0,
+    /// IEC 61966-2-1 sRGB transfer curve.
+    Srgb = 1,
+    /// Linear light.
+    Linear = 2,
+    /// SMPTE ST 2084 PQ.
+    Pq = 3,
+    /// ARIB STD-B67 HLG.
+    Hlg = 4,
+    /// Pure gamma 2.2.
+    Gamma22 = 5,
+    /// Pure gamma 2.4.
+    Gamma24 = 6,
+    /// Custom/other CICP transfer code.
+    Custom = 7,
+}
+
+impl From<TransferFn> for LibimgTransferFn {
+    fn from(t: TransferFn) -> Self {
+        match t {
+            TransferFn::Unspecified => Self::Unspecified,
+            TransferFn::Srgb => Self::Srgb,
+            TransferFn::Linear => Self::Linear,
+            TransferFn::Pq => Self::Pq,
+            TransferFn::Hlg => Self::Hlg,
+            TransferFn::Gamma22 => Self::Gamma22,
+            TransferFn::Gamma24 => Self::Gamma24,
+            TransferFn::Custom(_) => Self::Custom,
+        }
+    }
+}
+
+/// Alpha channel interpretation stored in [`LibimgColorSpace::alpha`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LibimgAlphaMode {
+    /// Unassociated (straight) alpha.
+    Straight = 0,
+    /// Associated (premultiplied) alpha.
+    Premultiplied = 1,
+    /// Opaque (no transparency).
+    Opaque = 2,
+}
+
+impl From<AlphaMode> for LibimgAlphaMode {
+    fn from(a: AlphaMode) -> Self {
+        match a {
+            AlphaMode::Straight => Self::Straight,
+            AlphaMode::Premultiplied => Self::Premultiplied,
+            AlphaMode::Opaque => Self::Opaque,
+        }
+    }
+}
+
+/// Additive color-space descriptor mirroring [`ColorInfo`] (20 bytes, 4-byte aligned, no
+/// implicit padding).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibimgColorSpace {
+    /// [`LibimgPrimaries`] discriminant.
+    pub primaries: u32,
+    /// [`LibimgTransferFn`] discriminant.
+    pub transfer: u32,
+    /// [`LibimgAlphaMode`] discriminant.
+    pub alpha: u32,
+    /// `1` if CICP signaling is present, else `0`.
+    pub has_cicp: u8,
+    /// ITU-T H.273 `color_primaries` (`0` when `has_cicp == 0`).
+    pub cicp_primaries: u8,
+    /// ITU-T H.273 `transfer_characteristics` (`0` when `has_cicp == 0`).
+    pub cicp_transfer: u8,
+    /// ITU-T H.273 `matrix_coefficients` (`0` when `has_cicp == 0`).
+    pub cicp_matrix: u8,
+    /// `1` if CICP full-range flag is set, else `0`.
+    pub cicp_full_range: u8,
+    /// `1` if a non-empty ICC profile is attached, else `0`.
+    pub has_icc_profile: u8,
+    /// Reserved padding bytes (always `0`).
+    pub reserved: [u8; 2],
+}
+
+impl From<&ColorInfo> for LibimgColorSpace {
+    fn from(color: &ColorInfo) -> Self {
+        let (has_cicp, cicp_primaries, cicp_transfer, cicp_matrix, cicp_full_range) =
+            match color.cicp {
+                Some(c) => (
+                    1,
+                    c.color_primaries,
+                    c.transfer_characteristics,
+                    c.matrix_coefficients,
+                    u8::from(c.full_range),
+                ),
+                None => (0, 0, 0, 0, 0),
+            };
+        Self {
+            primaries: LibimgPrimaries::from(color.primaries) as u32,
+            transfer: LibimgTransferFn::from(color.transfer) as u32,
+            alpha: LibimgAlphaMode::from(color.alpha) as u32,
+            has_cicp,
+            cicp_primaries,
+            cicp_transfer,
+            cicp_matrix,
+            cicp_full_range,
+            has_icc_profile: u8::from(color.icc_profile.as_ref().is_some_and(|b| !b.is_empty())),
+            reserved: [0; 2],
         }
     }
 }

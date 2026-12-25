@@ -104,6 +104,14 @@
 //! | Sparse masks | [`Mask`], [`MaskBuilder`], [`AlphaPrecision`], [`RectU32`], [`TileState`] |
 //! | Bounded-memory streaming | [`stream`], [`StreamPipeline`], [`StreamPipelineConfig`], [`StreamSpatial`], [`StreamReport`], [`execute_stream_pipeline`], [`execute_stream_to_format`] |
 //! | Executors & acceleration | [`TileExecutor`], [`SequentialExecutor`], `RayonExecutor` (`feature = "parallel"`), [`ImgContext::with_simd_enabled`] (`feature = "simd"`), `WgpuBackend` (`feature = "wgpu"`) |
+#![cfg_attr(
+    not(target_arch = "wasm32"),
+    doc = "| Runtime codec plugins | [`CodecPlugin`], [`ImgContext::register_codec_plugin`], [`ImgContext::unregister_codec`], [`ImgContext::decode_bytes_as_id`], [`ImgContext::encode_bytes_as_id`], [`SubprocessCodecPlugin`], [`PluginManifest`], [`PluginLimits`] |"
+)]
+#![cfg_attr(
+    target_arch = "wasm32",
+    doc = "| Runtime codec plugins | [`CodecPlugin`], [`ImgContext::register_codec_plugin`], [`ImgContext::unregister_codec`], [`ImgContext::decode_bytes_as_id`], [`ImgContext::encode_bytes_as_id`] (`SubprocessCodecPlugin` is non-`wasm32`) |"
+)]
 //!
 //! ```
 //! use libimg::ir::from_rect;
@@ -143,8 +151,9 @@
 //!
 //! # Cargo Features
 //!
-//! - `default`: enables all 15 codec features (`png`, `jpeg`, `pnm`, `qoi`, `raw`, `tiff`, `webp`,
-//!   `exr`, `gif`, `dng`, `bmp`, `tga`, `hdr`, `ico`, `avif`). `ico` implies `bmp` and `png`.
+//! - `default`: enables all 18 codec features (`png`, `jpeg`, `pnm`, `qoi`, `raw`, `tiff`, `webp`,
+//!   `exr`, `gif`, `dng`, `bmp`, `tga`, `hdr`, `ico`, `avif`, `farbfeld`, `dds`, `psd`). `ico`
+//!   implies `bmp` and `png`.
 //! - `parallel`: enables bounded multi-threaded `RayonExecutor` via `libimg-hal/parallel`.
 //! - `simd`: compiles opt-in isolated `libimg-simd` kernels (still off by default at runtime until
 //!   [`ImgContext::with_simd_enabled`] or [`StreamPipeline::with_simd_enabled`] is called).
@@ -155,12 +164,16 @@ use std::path::Path;
 
 mod context;
 pub mod pipeline;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plugin;
 mod source;
 pub mod stream;
 
 pub use context::ImgContext;
 #[doc(inline)]
 pub use pipeline::{ImagePipelineExt, Pipeline, PipelineStats};
+#[cfg(not(target_arch = "wasm32"))]
+pub use plugin::{PluginLimits, PluginManifest, SubprocessCodecPlugin};
 
 pub use libimg_codec as codec;
 pub use libimg_core as core;
@@ -189,13 +202,14 @@ pub use libimg_codec::{
     encode_avif_with_options,
 };
 pub use libimg_codec::{
-    CodecFormat, ContainerKind, DecodedImage, FrameBlend, FrameDisposal, GainMap,
+    CodecFormat, CodecPlugin, ContainerKind, DecodedImage, FrameBlend, FrameDisposal, GainMap,
     GainMapImageFormat, GainMapKind, ImageFrame, ImageSequence, Iso21496Channel, Iso21496Metadata,
     LoopCount, PreflightReport, build_minimal_exif_orientation, check_container_prefix_preflight,
     check_container_preflight, check_source_preflight, decode_auto, decode_frames,
     decode_frames_source, encode_format, encode_frames, encode_frames_with_budget, is_avif_brand,
     parse_exif_orientation, parse_iso_21496_1, register_builtin_codecs, set_exif_orientation,
-    sniff_container, strip_exif_prefix, unwrap_heif_exif,
+    sniff_container, strip_exif_prefix, unwrap_heif_exif, validate_plugin_image,
+    validate_plugin_preflight,
 };
 #[cfg(feature = "gif")]
 pub use libimg_codec::{
@@ -215,8 +229,8 @@ pub use libimg_codec::{
 pub use libimg_codec::{PnmKind, decode_pnm, encode_pam, encode_pnm};
 #[cfg(feature = "raw")]
 pub use libimg_codec::{
-    RawPackFormat, RawUnpackParams, decode_camera_raw, decode_camera_raw_with_registry,
-    develop_camera_raw, pack_raw_bayer, unpack_raw_bayer,
+    RawPackFormat, RawUnpackParams, decode_camera_raw, decode_camera_raw_with_profile,
+    decode_camera_raw_with_registry, develop_camera_raw, pack_raw_bayer, unpack_raw_bayer,
 };
 #[cfg(feature = "bmp")]
 pub use libimg_codec::{decode_bmp, encode_bmp};

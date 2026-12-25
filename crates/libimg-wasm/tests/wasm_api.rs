@@ -669,3 +669,148 @@ fn stateful_wasm_engine_exercises_all_methods() {
         assert_eq!(err.code, "UNSUPPORTED_FEATURE");
     }
 }
+
+#[test]
+fn m6_color_metadata_and_gain_map_getters() {
+    let rgba = sample_rgba8(8, 8);
+    let png_bytes = encode_from_rgba8_raw(8, 8, &rgba, "png").unwrap();
+    let probe = probe_bytes_raw(&png_bytes, None).unwrap();
+    assert!(!probe.has_gain_map());
+    let dec = decode_to_rgba8_raw(&png_bytes, None, None).unwrap();
+    assert_eq!(dec.color_primaries(), "srgb");
+    assert_eq!(dec.transfer_function(), "srgb");
+    assert!(!dec.has_gain_map());
+    assert!(!dec.has_icc_profile());
+    assert!(!dec.has_exif());
+
+    #[cfg(feature = "jpeg")]
+    {
+        use std::sync::Arc;
+
+        use libimg_codec::{
+            GainMap, GainMapImageFormat, GainMapKind, JpegMetadata, build_minimal_exif_orientation,
+            embed_jpeg_metadata,
+        };
+        use libimg_core::Orientation;
+
+        let base_jpeg = include_bytes!("../../../fuzz/corpus/fuzz_decode/valid_jpeg_base.bin");
+        let icc = libimg_ops::ColorProfile::display_p3()
+            .to_icc_bytes()
+            .unwrap();
+        let exif = build_minimal_exif_orientation(Orientation::Rotate90);
+        let xmp = br#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/>"#;
+        let gm = GainMap {
+            kind: GainMapKind::UltraHdrXmp,
+            image_format: GainMapImageFormat::Jpeg,
+            image_data: Arc::from(&base_jpeg[..]),
+            width: None,
+            height: None,
+            iso_21496: None,
+            xmp: Some(Arc::from(&xmp[..])),
+            primary_xmp: None,
+            av1c: None,
+        };
+        let enriched = embed_jpeg_metadata(
+            base_jpeg,
+            &JpegMetadata {
+                icc_profile: Some(&icc),
+                exif: Some(&exif),
+                orientation: Some(Orientation::Rotate90),
+                gain_map: Some(&gm),
+            },
+            &ResourceBudget::strict(),
+        )
+        .unwrap();
+
+        let j_probe = probe_bytes_raw(&enriched, None).unwrap();
+        assert!(j_probe.has_gain_map());
+        let j_dec = decode_to_rgba8_raw(&enriched, None, None).unwrap();
+        assert!(j_dec.has_gain_map());
+        assert!(j_dec.has_icc_profile());
+        assert!(j_dec.has_exif());
+    }
+
+    // Non-sRGB CICP (Display P3 + PQ) PNG preserves primaries and non-linear transfer label.
+    {
+        use libimg_core::{AlphaMode, Cicp, ColorInfo, ImageSpec, PixelFormat};
+
+        let mut spec = ImageSpec::new(2, 2, PixelFormat::RGBA8).unwrap();
+        spec.color = ColorInfo::from_cicp(
+            Cicp {
+                color_primaries: 12,
+                transfer_characteristics: 16,
+                matrix_coefficients: 0,
+                full_range: true,
+            },
+            AlphaMode::Straight,
+        );
+        let pq_png = libimg_codec::encode_png(&spec, &[128u8; 16]).unwrap();
+        let pq_dec = decode_to_rgba8_raw(&pq_png, None, None).unwrap();
+        assert_eq!(pq_dec.color_primaries(), "display_p3");
+        assert_eq!(pq_dec.transfer_function(), "pq");
+    }
+
+    #[cfg(feature = "exr")]
+    {
+        // Linear EXR is converted to sRGB during RGBA8 conversion, so the returned buffer
+        // reports `"srgb"` transfer.
+        let opaque = sample_opaque_rgba8(4, 4);
+        let exr_bytes = encode_from_rgba8_raw(4, 4, &opaque, "exr").unwrap();
+        let exr_dec = decode_to_rgba8_raw(&exr_bytes, None, None).unwrap();
+        assert_eq!(exr_dec.transfer_function(), "srgb");
+    }
+}
+
+#[cfg(feature = "raw")]
+#[test]
+fn develop_camera_raw_to_rgba8_decodes_and_enforces_budget() {
+    use libimg_wasm::develop_camera_raw_to_rgba8_raw;
+
+    let nef = include_bytes!("../../../fuzz/corpus/fuzz_decode/raw_nef_packed12_be.bin");
+    let raf = include_bytes!("../../../fuzz/corpus/fuzz_decode/raw_raf_xtrans16.bin");
+    let profile_toml = include_str!("../../../configs/cameras/dng_generic_bayer.toml");
+
+    let dev_nef = develop_camera_raw_to_rgba8_raw(nef, None, None).unwrap();
+    assert_eq!(dev_nef.format(), "raw");
+    assert!(dev_nef.width() > 0 && dev_nef.height() > 0);
+    assert_eq!(
+        dev_nef.rgba_slice().len(),
+        (dev_nef.width() * dev_nef.height() * 4) as usize
+    );
+    assert!(!dev_nef.has_gain_map());
+
+    let dev_nef_prof = develop_camera_raw_to_rgba8_raw(nef, Some(profile_toml), None).unwrap();
+    assert_eq!(
+        (dev_nef_prof.width(), dev_nef_prof.height()),
+        (dev_nef.width(), dev_nef.height())
+    );
+
+    let engine = WasmEngine::with_budget(WasmResourceBudget::strict()).unwrap();
+    let dev_raf = engine.develop_camera_raw_to_rgba8_raw(raf, None).unwrap();
+    assert_eq!(dev_raf.format(), "raw");
+    assert!(dev_raf.width() > 0 && dev_raf.height() > 0);
+
+    assert_eq!(
+        develop_camera_raw_to_rgba8_raw(nef, Some("not = [valid toml"), None)
+            .unwrap_err()
+            .code,
+        "MALFORMED_CONTAINER"
+    );
+    assert_eq!(
+        develop_camera_raw_to_rgba8_raw(&[], None, None)
+            .unwrap_err()
+            .code,
+        "MALFORMED_CONTAINER"
+    );
+    assert!(develop_camera_raw_to_rgba8_raw(b"not a camera raw", None, None).is_err());
+
+    let mut tight = ResourceBudget::strict();
+    tight.max_width = 1;
+    let tight_json = serde_json::to_string(&tight).unwrap();
+    assert_eq!(
+        develop_camera_raw_to_rgba8_raw(nef, None, Some(&tight_json))
+            .unwrap_err()
+            .code,
+        "BUDGET_EXCEEDED"
+    );
+}

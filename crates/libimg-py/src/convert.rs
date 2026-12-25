@@ -1,10 +1,12 @@
 //! Boundary conversions between Python values/exceptions and `libimg` types.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use ::libimg::core::IoErrorKind;
 use ::libimg::{
-    BorderMode, ChannelLayout, CodecFormat, ContainerKind, ImgError, ResourceBudget, SampleType,
+    BorderMode, ChannelLayout, CodecFormat, ContainerKind, GainMapImageFormat, GainMapKind,
+    ImgError, Primaries, ResourceBudget, SampleType, TransferFn,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
@@ -139,6 +141,55 @@ pub(crate) const fn container_kind_str(kind: ContainerKind) -> &'static str {
     }
 }
 
+/// Canonical lowercase label for [`Primaries`] (matching `libimg-wasm`).
+#[inline]
+pub(crate) const fn primaries_str(primaries: Primaries) -> &'static str {
+    match primaries {
+        Primaries::Srgb => "srgb",
+        Primaries::DisplayP3 => "display_p3",
+        Primaries::Rec2020 => "rec2020",
+        Primaries::AdobeRgb => "adobe_rgb",
+        Primaries::ProPhotoRgb => "pro_photo_rgb",
+        Primaries::Xyz => "xyz",
+        Primaries::Unspecified => "unspecified",
+        Primaries::Custom(_) => "custom",
+    }
+}
+
+/// Canonical lowercase label for [`TransferFn`] (matching `libimg-wasm`).
+#[inline]
+pub(crate) const fn transfer_fn_str(transfer: TransferFn) -> &'static str {
+    match transfer {
+        TransferFn::Srgb => "srgb",
+        TransferFn::Linear => "linear",
+        TransferFn::Pq => "pq",
+        TransferFn::Hlg => "hlg",
+        TransferFn::Gamma22 => "gamma22",
+        TransferFn::Gamma24 => "gamma24",
+        TransferFn::Unspecified => "unspecified",
+        TransferFn::Custom(_) => "custom",
+    }
+}
+
+/// Canonical lowercase label for [`GainMapKind`].
+#[inline]
+pub(crate) const fn gain_map_kind_str(kind: GainMapKind) -> &'static str {
+    match kind {
+        GainMapKind::Iso21496 => "iso_21496",
+        GainMapKind::UltraHdrXmp => "ultra_hdr_xmp",
+        GainMapKind::Auxiliary => "auxiliary",
+    }
+}
+
+/// Canonical lowercase label for [`GainMapImageFormat`].
+#[inline]
+pub(crate) const fn gain_map_image_format_str(format: GainMapImageFormat) -> &'static str {
+    match format {
+        GainMapImageFormat::Jpeg => "jpeg",
+        GainMapImageFormat::Av1 => "av1",
+    }
+}
+
 /// Reject empty filesystem paths with `ValueError` before performing I/O.
 pub(crate) fn validate_non_empty_path(path: &Path) -> PyResult<()> {
     if path.as_os_str().is_empty() {
@@ -195,6 +246,36 @@ pub(crate) fn extract_input_bytes(
     budget.check_bytes_read(len).map_err(img_err_to_py)?;
     budget.check_alloc_bytes(len).map_err(img_err_to_py)?;
     Ok(InputBytes::Owned(buf.to_vec(data.py())?))
+}
+
+/// Extract a non-empty bytes-like metadata payload (such as an ICC profile) into
+/// `Arc<[u8]>`, enforcing `budget.max_metadata_bytes`, `budget.check_alloc_bytes`,
+/// and `budget.max_bytes_read` before copying into owned Rust storage.
+pub(crate) fn extract_metadata_bytes(
+    data: &Bound<'_, PyAny>,
+    budget: &ResourceBudget,
+) -> PyResult<Arc<[u8]>> {
+    let check_len = |len: u64| -> PyResult<()> {
+        if len == 0 {
+            return Err(PyValueError::new_err("ICC profile must not be empty"));
+        }
+        budget.check_metadata_bytes(len).map_err(img_err_to_py)?;
+        budget.check_alloc_bytes(len).map_err(img_err_to_py)?;
+        budget.check_bytes_read(len).map_err(img_err_to_py)?;
+        Ok(())
+    };
+    if let Ok(bytes) = data.cast::<PyBytes>() {
+        let slice = bytes.as_bytes();
+        check_len(slice.len() as u64)?;
+        return Ok(Arc::from(slice));
+    }
+    if let Ok(bytearray) = data.cast::<PyByteArray>() {
+        check_len(bytearray.len() as u64)?;
+        return Ok(Arc::from(bytearray.to_vec()));
+    }
+    let buf = PyBuffer::<u8>::get(data)?;
+    check_len(buf.len_bytes() as u64)?;
+    Ok(Arc::from(buf.to_vec(data.py())?))
 }
 
 fn assign_budget_u32(slot: &mut u32, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {

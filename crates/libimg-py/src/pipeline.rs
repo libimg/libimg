@@ -5,11 +5,11 @@ use std::sync::Arc;
 use ::libimg::{BorderMode, DecodedImage, ImgContext, ImgResult, Pipeline, ResourceBudget};
 use pyo3::prelude::*;
 
-use crate::convert::{border_mode_str, img_err_to_py, parse_border_mode};
+use crate::convert::{border_mode_str, extract_metadata_bytes, img_err_to_py, parse_border_mode};
 use crate::{PyImage, PyResourceBudget};
 
 /// Deferred Layer-1 [`libimg::Pipeline`] stage, replayed without holding the GIL.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum PipelineStep {
     Exposure(f32),
     Gamma(f32),
@@ -46,16 +46,27 @@ enum PipelineStep {
         width: u32,
         height: u32,
     },
+    ResizeBicubic {
+        width: u32,
+        height: u32,
+    },
+    ResizeLanczos3 {
+        width: u32,
+        height: u32,
+    },
     Flip {
         horizontal: bool,
         vertical: bool,
     },
     Rotate90(u32),
+    AutoOrient,
+    ConvertToSrgb,
+    ConvertIcc(Arc<[u8]>),
 }
 
 impl PipelineStep {
-    fn apply(self, pipeline: Pipeline<'_>) -> Pipeline<'_> {
-        match self {
+    fn apply<'a>(&self, pipeline: Pipeline<'a>) -> Pipeline<'a> {
+        match *self {
             Self::Exposure(ev) => pipeline.exposure(ev),
             Self::Gamma(gamma) => pipeline.gamma(gamma),
             Self::Invert => pipeline.invert(),
@@ -85,11 +96,16 @@ impl PipelineStep {
                 height,
             } => pipeline.crop(x, y, width, height),
             Self::Resize { width, height } => pipeline.resize(width, height),
+            Self::ResizeBicubic { width, height } => pipeline.resize_bicubic(width, height),
+            Self::ResizeLanczos3 { width, height } => pipeline.resize_lanczos3(width, height),
             Self::Flip {
                 horizontal,
                 vertical,
             } => pipeline.flip(horizontal, vertical),
             Self::Rotate90(quarter_turns) => pipeline.rotate90(quarter_turns),
+            Self::AutoOrient => pipeline.auto_orient(),
+            Self::ConvertToSrgb => pipeline.convert_to_srgb(),
+            Self::ConvertIcc(ref icc) => pipeline.convert_icc(icc.as_ref()),
         }
     }
 }
@@ -102,7 +118,7 @@ fn execute_pipeline(
 ) -> ImgResult<DecodedImage> {
     let ctx = ImgContext::new(budget)?;
     let mut pipeline = ctx.pipeline(image);
-    for &step in steps {
+    for step in steps {
         pipeline = step.apply(pipeline);
     }
     pipeline.border(border).run()
@@ -260,6 +276,16 @@ impl PyPipeline {
         self.with_step(PipelineStep::Resize { width, height })
     }
 
+    /// Resize to `(width, height)` using Catmull-Rom bicubic resampling.
+    fn resize_bicubic(&self, width: u32, height: u32) -> Self {
+        self.with_step(PipelineStep::ResizeBicubic { width, height })
+    }
+
+    /// Resize to `(width, height)` using Lanczos-3 resampling.
+    fn resize_lanczos3(&self, width: u32, height: u32) -> Self {
+        self.with_step(PipelineStep::ResizeLanczos3 { width, height })
+    }
+
     /// Flip horizontally and/or vertically.
     fn flip(&self, horizontal: bool, vertical: bool) -> Self {
         self.with_step(PipelineStep::Flip {
@@ -271,6 +297,27 @@ impl PyPipeline {
     /// Rotate clockwise by `quarter_turns * 90` degrees.
     fn rotate90(&self, quarter_turns: u32) -> Self {
         self.with_step(PipelineStep::Rotate90(quarter_turns))
+    }
+
+    /// Apply the source image's EXIF display orientation (`1..=8`) and reset it to `1`.
+    fn auto_orient(&self) -> Self {
+        self.with_step(PipelineStep::AutoOrient)
+    }
+
+    /// Convert the image into standard sRGB using its embedded ICC profile or CICP/color tags.
+    fn convert_to_srgb(&self) -> Self {
+        self.with_step(PipelineStep::ConvertToSrgb)
+    }
+
+    /// Convert the image into the destination ICC profile `icc` (bytes-like).
+    ///
+    /// Checks `icc`'s length against the pipeline's `ResourceBudget`
+    /// (`max_metadata_bytes`, `max_live_bytes`, `max_total_bytes`, `max_bytes_read`)
+    /// before copying into owned storage; `run(budget=...)` re-validates under
+    /// the execution budget.
+    fn convert_icc(&self, icc: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let bytes = extract_metadata_bytes(icc, &self.budget)?;
+        Ok(self.with_step(PipelineStep::ConvertIcc(bytes)))
     }
 
     /// Set the border mode (`'clamp'`, `'zero'`, or `'reflect'`) for all

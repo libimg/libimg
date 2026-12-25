@@ -5,7 +5,8 @@
 //! Feature profiles:
 //! - `minimal`: `png` + `jpeg`
 //! - `web_default` (default): `png` + `jpeg` + `webp` + `gif` + `qoi` + `pnm`
-//! - `full_raw_hdr`: all web codecs + `exr` + `tiff` + `dng` + `raw`
+//! - `full_raw_hdr`: all web codecs + `exr` + `tiff` + `dng` + `raw` + `bmp` + `tga` + `hdr` +
+//!   `ico` + `avif` + `farbfeld` + `dds` + `psd`
 
 use std::ops::Deref;
 
@@ -15,17 +16,19 @@ use libimg_codec::{
     decode_auto,
 };
 use libimg_core::{
-    BudgetKind, DecodeCapabilities, ErrorContext, ImageSpec, ImgError, PixelFormat, ResourceBudget,
-    TransferFn,
+    BudgetKind, DecodeCapabilities, ErrorContext, ImageSpec, ImgError, PixelFormat, Primaries,
+    ResourceBudget, TransferFn,
 };
 use libimg_ir::{AlphaPrecision, Mask, Op, OpChain, RectU32, from_rect};
 use libimg_ops::color::eval_linear_to_srgb;
 #[cfg(any(feature = "exr", feature = "hdr"))]
 use libimg_ops::color::srgb_to_linear_channel;
-#[cfg(not(feature = "dng"))]
+#[cfg(not(any(feature = "dng", feature = "raw")))]
 use libimg_raw as _;
+#[cfg(any(feature = "dng", feature = "raw"))]
+use libimg_raw::CameraProfile;
 #[cfg(feature = "dng")]
-use libimg_raw::{CameraProfile, DevelopParams};
+use libimg_raw::DevelopParams;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wasm_bindgen::prelude::*;
@@ -248,6 +251,8 @@ pub struct WasmProbeReport {
     progressive_scans: u32,
     metadata_bytes: u64,
     chunks_or_boxes_inspected: u64,
+    #[serde(default)]
+    has_gain_map: bool,
 }
 
 impl WasmProbeReport {
@@ -261,6 +266,7 @@ impl WasmProbeReport {
             progressive_scans: report.progressive_scans,
             metadata_bytes: report.metadata_bytes,
             chunks_or_boxes_inspected: report.chunks_or_boxes_inspected,
+            has_gain_map: report.has_gain_map,
         }
     }
 
@@ -313,23 +319,70 @@ impl WasmProbeReport {
         self.chunks_or_boxes_inspected
     }
 
+    /// `true` when the container signals an ISO/TS 21496-1 or UltraHDR gain map.
+    #[wasm_bindgen(getter)]
+    pub fn has_gain_map(&self) -> bool {
+        self.has_gain_map
+    }
+
     /// Serialize this probe report as a JSON string.
     pub fn to_json(&self) -> Result<String, JsValue> {
         self.to_json_string().map_err(WasmError::into_js_value)
     }
 }
 
-/// Decoded RGBA8 pixel buffer paired with dimensions and detected/requested format.
+/// Decoded RGBA8 pixel buffer paired with dimensions, format, and color/metadata flags.
 #[wasm_bindgen]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmDecodedRgba8 {
     width: u32,
     height: u32,
-    format: String,
+    format: &'static str,
+    color_primaries: &'static str,
+    transfer_function: &'static str,
+    has_gain_map: bool,
+    has_icc_profile: bool,
+    has_exif: bool,
     rgba: Vec<u8>,
 }
 
 impl WasmDecodedRgba8 {
+    fn from_decoded(
+        format: &'static str,
+        decoded: DecodedImage,
+        budget: &ResourceBudget,
+    ) -> Result<Self, WasmError> {
+        let width = decoded.spec.width;
+        let height = decoded.spec.height;
+        let color_primaries = primaries_str(decoded.spec.color.primaries);
+        let transfer = if decoded.spec.color.transfer == TransferFn::Linear {
+            TransferFn::Srgb
+        } else {
+            decoded.spec.color.transfer
+        };
+        let transfer_function = transfer_fn_str(transfer);
+        let has_gain_map = decoded.spec.has_gain_map || decoded.gain_map.is_some();
+        let has_icc_profile = decoded
+            .spec
+            .color
+            .icc_profile
+            .as_ref()
+            .is_some_and(|b| !b.is_empty());
+        let has_exif = decoded.spec.exif.as_ref().is_some_and(|b| !b.is_empty());
+        let rgba = decoded_to_rgba8_bytes(decoded, budget)?;
+        Ok(Self {
+            width,
+            height,
+            format,
+            color_primaries,
+            transfer_function,
+            has_gain_map,
+            has_icc_profile,
+            has_exif,
+            rgba,
+        })
+    }
+
     /// Borrow the tightly-packed RGBA8 pixel bytes (`width * height * 4`).
     #[inline]
     pub fn rgba_slice(&self) -> &[u8] {
@@ -357,7 +410,40 @@ impl WasmDecodedRgba8 {
 
     #[wasm_bindgen(getter)]
     pub fn format(&self) -> String {
-        self.format.clone()
+        self.format.to_owned()
+    }
+
+    /// Color primaries name (`"srgb"`, `"display_p3"`, `"rec2020"`, `"adobe_rgb"`,
+    /// `"pro_photo_rgb"`, `"xyz"`, `"unspecified"`, or `"custom"`).
+    #[wasm_bindgen(getter)]
+    pub fn color_primaries(&self) -> String {
+        self.color_primaries.to_owned()
+    }
+
+    /// Transfer function name of the returned RGBA8 buffer (linear inputs are converted to
+    /// `"srgb"` during RGBA8 conversion).
+    #[wasm_bindgen(getter)]
+    pub fn transfer_function(&self) -> String {
+        self.transfer_function.to_owned()
+    }
+
+    /// `true` when the decoded container signaled or carried an ISO/TS 21496-1 or UltraHDR gain
+    /// map.
+    #[wasm_bindgen(getter)]
+    pub fn has_gain_map(&self) -> bool {
+        self.has_gain_map
+    }
+
+    /// `true` when the decoded container carried a non-empty embedded ICC profile.
+    #[wasm_bindgen(getter)]
+    pub fn has_icc_profile(&self) -> bool {
+        self.has_icc_profile
+    }
+
+    /// `true` when the decoded container carried a non-empty EXIF metadata payload.
+    #[wasm_bindgen(getter)]
+    pub fn has_exif(&self) -> bool {
+        self.has_exif
     }
 
     #[wasm_bindgen(getter)]
@@ -453,6 +539,17 @@ impl WasmEngine {
     ) -> Result<WasmDecodedRgba8, WasmError> {
         develop_dng_to_rgba8_with_budget(self.budget.as_budget(), bytes, profile_toml)
     }
+
+    /// Pure-Rust vendor camera RAW (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) development to sRGB
+    /// RGBA8 under `self.budget`.
+    #[cfg(feature = "raw")]
+    pub fn develop_camera_raw_to_rgba8_raw(
+        &self,
+        bytes: &[u8],
+        profile_toml: Option<&str>,
+    ) -> Result<WasmDecodedRgba8, WasmError> {
+        develop_camera_raw_to_rgba8_with_budget(self.budget.as_budget(), bytes, profile_toml)
+    }
 }
 
 #[wasm_bindgen]
@@ -524,6 +621,22 @@ impl WasmEngine {
     /// Return the list of enabled codec IDs as JSON.
     pub fn supported_codecs_json(&self) -> String {
         supported_codecs_json()
+    }
+}
+
+#[cfg(feature = "raw")]
+#[wasm_bindgen]
+impl WasmEngine {
+    /// Develop a vendor camera RAW container (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) into sRGB
+    /// RGBA8 pixels using an optional fallback camera profile TOML (defaults to the built-in
+    /// clean-room camera registry).
+    pub fn develop_camera_raw_to_rgba8(
+        &self,
+        bytes: &[u8],
+        profile_toml: Option<String>,
+    ) -> Result<WasmDecodedRgba8, JsValue> {
+        self.develop_camera_raw_to_rgba8_raw(bytes, profile_toml.as_deref())
+            .map_err(WasmError::into_js_value)
     }
 }
 
@@ -691,6 +804,17 @@ pub fn develop_dng_to_rgba8_raw(
     develop_dng_to_rgba8_with_budget(budget.as_budget(), bytes, profile_toml)
 }
 
+/// Pure-Rust `develop_camera_raw_to_rgba8` entry point returning [`WasmError`].
+#[cfg(feature = "raw")]
+pub fn develop_camera_raw_to_rgba8_raw(
+    bytes: &[u8],
+    profile_toml: Option<&str>,
+    budget_json: Option<&str>,
+) -> Result<WasmDecodedRgba8, WasmError> {
+    let budget = parse_optional_budget(budget_json)?;
+    develop_camera_raw_to_rgba8_with_budget(budget.as_budget(), bytes, profile_toml)
+}
+
 /// Probe untrusted image bytes (`B1-B10` container preflight) without decoding pixel buffers.
 #[wasm_bindgen]
 pub fn probe_bytes(bytes: &[u8], budget_json: Option<String>) -> Result<WasmProbeReport, JsValue> {
@@ -740,6 +864,20 @@ pub fn develop_dng_to_rgba8(
     budget_json: Option<String>,
 ) -> Result<WasmDecodedRgba8, JsValue> {
     develop_dng_to_rgba8_raw(bytes, profile_toml.as_deref(), budget_json.as_deref())
+        .map_err(WasmError::into_js_value)
+}
+
+/// Develop a vendor camera RAW container (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) into sRGB RGBA8
+/// using an optional fallback camera profile TOML (defaults to the built-in clean-room camera
+/// registry).
+#[cfg(feature = "raw")]
+#[wasm_bindgen]
+pub fn develop_camera_raw_to_rgba8(
+    bytes: &[u8],
+    profile_toml: Option<String>,
+    budget_json: Option<String>,
+) -> Result<WasmDecodedRgba8, JsValue> {
+    develop_camera_raw_to_rgba8_raw(bytes, profile_toml.as_deref(), budget_json.as_deref())
         .map_err(WasmError::into_js_value)
 }
 
@@ -833,15 +971,7 @@ fn decode_to_rgba8_with_ctx(
         }
     };
 
-    let width = decoded.spec.width;
-    let height = decoded.spec.height;
-    let rgba = decoded_to_rgba8_bytes(decoded, budget)?;
-    Ok(WasmDecodedRgba8 {
-        width,
-        height,
-        format: fmt.id().to_owned(),
-        rgba,
-    })
+    WasmDecodedRgba8::from_decoded(fmt.id(), decoded, budget)
 }
 
 fn decoded_to_rgba8_bytes(
@@ -1033,6 +1163,17 @@ fn apply_op_chain_rgba8_with_ctx(
     Ok(out.data)
 }
 
+#[cfg(any(feature = "dng", feature = "raw"))]
+fn parse_optional_profile(profile_toml: Option<&str>) -> Result<Option<CameraProfile>, WasmError> {
+    match profile_toml
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "null")
+    {
+        None => Ok(None),
+        Some(toml_src) => Ok(Some(CameraProfile::from_toml_str(toml_src)?)),
+    }
+}
+
 fn develop_dng_to_rgba8_with_budget(
     budget: &ResourceBudget,
     bytes: &[u8],
@@ -1048,27 +1189,13 @@ fn develop_dng_to_rgba8_with_budget(
                 Some(0),
             )));
         }
-        let fallback = match profile_toml
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "null")
-        {
-            None => None,
-            Some(toml_src) => Some(CameraProfile::from_toml_str(toml_src)?),
-        };
+        let fallback = parse_optional_profile(profile_toml)?;
         let dng = libimg_raw::decode_dng(bytes, budget)?;
         let params = DevelopParams::from_dng_metadata(&dng.metadata, fallback.as_ref())?;
         let (spec, caps, data) = libimg_raw::develop_raw(&dng.mosaic, &params, budget)?;
         drop(dng);
         let decoded = DecodedImage::new(spec, caps, data)?;
-        let width = decoded.spec.width;
-        let height = decoded.spec.height;
-        let rgba = decoded_to_rgba8_bytes(decoded, budget)?;
-        Ok(WasmDecodedRgba8 {
-            width,
-            height,
-            format: CodecFormat::Dng.id().to_owned(),
-            rgba,
-        })
+        WasmDecodedRgba8::from_decoded(CodecFormat::Dng.id(), decoded, budget)
     }
     #[cfg(not(feature = "dng"))]
     {
@@ -1077,6 +1204,44 @@ fn develop_dng_to_rgba8_with_budget(
             "codec feature `dng` is not enabled in this `{}` WASM profile",
             active_profile_name()
         )))
+    }
+}
+
+#[cfg(feature = "raw")]
+fn develop_camera_raw_to_rgba8_with_budget(
+    budget: &ResourceBudget,
+    bytes: &[u8],
+    profile_toml: Option<&str>,
+) -> Result<WasmDecodedRgba8, WasmError> {
+    budget.validate()?;
+    let fallback = parse_optional_profile(profile_toml)?;
+    let decoded = libimg_codec::decode_camera_raw_with_profile(bytes, fallback.as_ref(), budget)?;
+    WasmDecodedRgba8::from_decoded(CodecFormat::Raw.id(), decoded, budget)
+}
+
+const fn primaries_str(primaries: Primaries) -> &'static str {
+    match primaries {
+        Primaries::Srgb => "srgb",
+        Primaries::DisplayP3 => "display_p3",
+        Primaries::Rec2020 => "rec2020",
+        Primaries::AdobeRgb => "adobe_rgb",
+        Primaries::ProPhotoRgb => "pro_photo_rgb",
+        Primaries::Xyz => "xyz",
+        Primaries::Unspecified => "unspecified",
+        Primaries::Custom(_) => "custom",
+    }
+}
+
+const fn transfer_fn_str(transfer: TransferFn) -> &'static str {
+    match transfer {
+        TransferFn::Srgb => "srgb",
+        TransferFn::Linear => "linear",
+        TransferFn::Pq => "pq",
+        TransferFn::Hlg => "hlg",
+        TransferFn::Gamma22 => "gamma22",
+        TransferFn::Gamma24 => "gamma24",
+        TransferFn::Unspecified => "unspecified",
+        TransferFn::Custom(_) => "custom",
     }
 }
 

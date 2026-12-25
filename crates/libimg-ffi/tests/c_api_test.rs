@@ -13,16 +13,19 @@ use std::fs;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use libimg::core::{Orientation, Primaries, TransferFn};
 use libimg::{
-    BorderMode, CodecFormat, DecodeCapabilities, DecodedImage, ImageSpec, ImgContext, PixelFormat,
-    ResourceBudget,
+    AvifEncodeOptions, BorderMode, CodecFormat, ColorProfile, DecodeCapabilities, DecodedImage,
+    GainMap, GainMapImageFormat, GainMapKind, ImageSpec, ImgContext, PixelFormat, ResourceBudget,
+    build_minimal_exif_orientation, encode_avif_with_gain_map,
 };
 use libimg_ffi::{
-    LIBIMG_FFI_ABI_VERSION, LibimgBorderMode, LibimgBudget, LibimgContainerKind, LibimgOp,
-    LibimgOpClamp, LibimgOpCrop, LibimgOpFlip, LibimgOpKind, LibimgOpLevels, LibimgOpParams,
-    LibimgOpResize, LibimgPreflight, LibimgSampleType, LibimgStatus,
+    LIBIMG_FFI_ABI_VERSION, LibimgAlphaMode, LibimgBorderMode, LibimgBudget, LibimgColorSpace,
+    LibimgContainerKind, LibimgOp, LibimgOpClamp, LibimgOpCrop, LibimgOpFlip, LibimgOpKind,
+    LibimgOpLevels, LibimgOpParams, LibimgOpResize, LibimgPreflight, LibimgPrimaries,
+    LibimgSampleType, LibimgStatus, LibimgTransferFn,
 };
 use libimg_test::fuzz::build_png_header_bomb;
 
@@ -308,7 +311,71 @@ fn expected_rust_layout() -> BTreeMap<String, usize> {
     rec_enum!("LIBIMG_OP_FLIP", LibimgOpKind::Flip);
     rec_enum!("LIBIMG_OP_ROTATE90", LibimgOpKind::Rotate90);
 
+    // Additive M6 color-space types (existing ABI_VERSION = 1 structs above stay unchanged).
+    rec_type!(LibimgPrimaries);
+    rec_type!(LibimgTransferFn);
+    rec_type!(LibimgAlphaMode);
+    rec_type!(LibimgColorSpace);
+
+    rec_field!(LibimgColorSpace, primaries);
+    rec_field!(LibimgColorSpace, transfer);
+    rec_field!(LibimgColorSpace, alpha);
+    rec_field!(LibimgColorSpace, has_cicp);
+    rec_field!(LibimgColorSpace, cicp_primaries);
+    rec_field!(LibimgColorSpace, cicp_transfer);
+    rec_field!(LibimgColorSpace, cicp_matrix);
+    rec_field!(LibimgColorSpace, cicp_full_range);
+    rec_field!(LibimgColorSpace, has_icc_profile);
+    rec_field!(LibimgColorSpace, reserved);
+
+    rec_enum!("LIBIMG_PRIMARIES_UNSPECIFIED", LibimgPrimaries::Unspecified);
+    rec_enum!("LIBIMG_PRIMARIES_SRGB", LibimgPrimaries::Srgb);
+    rec_enum!("LIBIMG_PRIMARIES_DISPLAY_P3", LibimgPrimaries::DisplayP3);
+    rec_enum!("LIBIMG_PRIMARIES_REC2020", LibimgPrimaries::Rec2020);
+    rec_enum!("LIBIMG_PRIMARIES_ADOBE_RGB", LibimgPrimaries::AdobeRgb);
+    rec_enum!(
+        "LIBIMG_PRIMARIES_PRO_PHOTO_RGB",
+        LibimgPrimaries::ProPhotoRgb
+    );
+    rec_enum!("LIBIMG_PRIMARIES_XYZ", LibimgPrimaries::Xyz);
+    rec_enum!("LIBIMG_PRIMARIES_CUSTOM", LibimgPrimaries::Custom);
+
+    rec_enum!("LIBIMG_TRANSFER_UNSPECIFIED", LibimgTransferFn::Unspecified);
+    rec_enum!("LIBIMG_TRANSFER_SRGB", LibimgTransferFn::Srgb);
+    rec_enum!("LIBIMG_TRANSFER_LINEAR", LibimgTransferFn::Linear);
+    rec_enum!("LIBIMG_TRANSFER_PQ", LibimgTransferFn::Pq);
+    rec_enum!("LIBIMG_TRANSFER_HLG", LibimgTransferFn::Hlg);
+    rec_enum!("LIBIMG_TRANSFER_GAMMA22", LibimgTransferFn::Gamma22);
+    rec_enum!("LIBIMG_TRANSFER_GAMMA24", LibimgTransferFn::Gamma24);
+    rec_enum!("LIBIMG_TRANSFER_CUSTOM", LibimgTransferFn::Custom);
+
+    rec_enum!("LIBIMG_ALPHA_STRAIGHT", LibimgAlphaMode::Straight);
+    rec_enum!("LIBIMG_ALPHA_PREMULTIPLIED", LibimgAlphaMode::Premultiplied);
+    rec_enum!("LIBIMG_ALPHA_OPAQUE", LibimgAlphaMode::Opaque);
+
     m
+}
+
+fn build_minimal_iso_21496() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.push(0x40); // single-channel, use_base_color_space
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&2500u32.to_be_bytes());
+    out.extend_from_slice(&1000u32.to_be_bytes());
+    out.extend_from_slice(&0i32.to_be_bytes());
+    out.extend_from_slice(&100u32.to_be_bytes());
+    out.extend_from_slice(&200i32.to_be_bytes());
+    out.extend_from_slice(&100u32.to_be_bytes());
+    out.extend_from_slice(&100u32.to_be_bytes());
+    out.extend_from_slice(&100u32.to_be_bytes());
+    out.extend_from_slice(&1i32.to_be_bytes());
+    out.extend_from_slice(&64u32.to_be_bytes());
+    out.extend_from_slice(&1i32.to_be_bytes());
+    out.extend_from_slice(&64u32.to_be_bytes());
+    out
 }
 
 fn compile_and_run_c99(label: &str, link_args: impl FnOnce(&mut Command, &BuiltArtifacts)) {
@@ -382,6 +449,82 @@ fn compile_and_run_c99(label: &str, link_args: impl FnOnce(&mut Command, &BuiltA
     fs::write(&bomb_path, &b1_bomb).expect("write bomb");
     fs::write(&expected_ops_path, expected_ops.as_bytes()).expect("write oracle");
 
+    // M6 parity fixtures: Display P3 ICC + EXIF (Rotate90) PNG, AVIF with ISO 21496-1 GainMap,
+    // color-conversion / auto-orient oracles, plus PSD and camera RAW corpus samples.
+    let p3_icc = ColorProfile::display_p3()
+        .to_icc_bytes()
+        .expect("display p3 icc");
+    let srgb_icc = ColorProfile::srgb().to_icc_bytes().expect("srgb icc");
+    let exif = build_minimal_exif_orientation(Orientation::Rotate90);
+
+    let mut p3_img = src_img.clone();
+    p3_img.spec.color.primaries = Primaries::DisplayP3;
+    p3_img.spec.color.transfer = TransferFn::Srgb;
+    p3_img.spec.color.cicp = None;
+    p3_img.spec.color.icc_profile = Some(Arc::clone(&p3_icc));
+    p3_img.spec.orientation = Some(Orientation::Rotate90);
+    p3_img.spec.exif = Some(Arc::from(exif.as_slice()));
+    let p3_png = libimg::encode_bytes(&p3_img, CodecFormat::Png).expect("encode p3 png");
+    let p3_decoded = ctx.decode_bytes(&p3_png).expect("decode p3 png");
+    let expected_srgb = ctx
+        .pipeline(&p3_decoded)
+        .convert_to_srgb()
+        .run()
+        .expect("srgb oracle");
+    let expected_icc = ctx
+        .pipeline(&p3_decoded)
+        .convert_icc(&srgb_icc)
+        .run()
+        .expect("icc oracle");
+    let expected_orient = ctx
+        .pipeline(&p3_decoded)
+        .auto_orient()
+        .run()
+        .expect("orient oracle");
+
+    let gm = GainMap {
+        kind: GainMapKind::Iso21496,
+        image_format: GainMapImageFormat::Av1,
+        image_data: Arc::from([0x11u8; 64].as_slice()),
+        width: Some(8),
+        height: Some(6),
+        iso_21496: Some(Arc::from(build_minimal_iso_21496())),
+        xmp: None,
+        primary_xmp: None,
+        av1c: Some(Arc::from([0x81u8, 0x00, 0x0C, 0x00].as_slice())),
+    };
+    let gm_avif = encode_avif_with_gain_map(
+        &p3_img.spec,
+        &p3_img.data,
+        AvifEncodeOptions {
+            speed: 10,
+            ..AvifEncodeOptions::default()
+        },
+        Some(&gm),
+    )
+    .expect("encode gainmap avif");
+
+    let corpus_dir = manifest_dir().join("../../fuzz/corpus/fuzz_decode");
+    let p3_png_path = dir.path().join("p3_meta.png");
+    let p3_icc_path = dir.path().join("p3.icc");
+    let srgb_icc_path = dir.path().join("srgb.icc");
+    let exif_path = dir.path().join("exif.bin");
+    let gm_avif_path = dir.path().join("gainmap.avif");
+    let expected_srgb_path = dir.path().join("expected_srgb.raw");
+    let expected_icc_path = dir.path().join("expected_icc.raw");
+    let expected_orient_path = dir.path().join("expected_orient.raw");
+    let psd_path = corpus_dir.join("valid_psd_rle.bin");
+    let raw_path = corpus_dir.join("raw_nef_packed12_be.bin");
+    let ff_path = corpus_dir.join("valid_farbfeld.bin");
+    fs::write(&p3_png_path, &p3_png).expect("write p3 png");
+    fs::write(&p3_icc_path, p3_icc.as_ref()).expect("write p3 icc");
+    fs::write(&srgb_icc_path, srgb_icc.as_ref()).expect("write srgb icc");
+    fs::write(&exif_path, &exif).expect("write exif");
+    fs::write(&gm_avif_path, &gm_avif).expect("write gm avif");
+    fs::write(&expected_srgb_path, expected_srgb.as_bytes()).expect("write srgb oracle");
+    fs::write(&expected_icc_path, expected_icc.as_bytes()).expect("write icc oracle");
+    fs::write(&expected_orient_path, expected_orient.as_bytes()).expect("write orient oracle");
+
     let run = Command::new(&bin_path)
         .arg(&sample_path)
         .arg(&bomb_path)
@@ -389,6 +532,17 @@ fn compile_and_run_c99(label: &str, link_args: impl FnOnce(&mut Command, &BuiltA
         .arg(&save_path)
         .arg(&bad_save_path)
         .arg(env!("CARGO_PKG_VERSION"))
+        .arg(&p3_png_path)
+        .arg(&p3_icc_path)
+        .arg(&srgb_icc_path)
+        .arg(&exif_path)
+        .arg(&gm_avif_path)
+        .arg(&expected_srgb_path)
+        .arg(&expected_icc_path)
+        .arg(&expected_orient_path)
+        .arg(&psd_path)
+        .arg(&raw_path)
+        .arg(&ff_path)
         .output()
         .expect("run compiled C99 binary");
     let stdout = String::from_utf8_lossy(&run.stdout);

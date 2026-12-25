@@ -172,6 +172,54 @@ typedef struct LibimgPreflight {
     uint64_t chunks_or_boxes_inspected;
 } LibimgPreflight;
 
+/** Color primaries discriminant stored in `LibimgColorSpace.primaries`. */
+typedef enum LibimgPrimaries {
+    LIBIMG_PRIMARIES_UNSPECIFIED = 0,
+    LIBIMG_PRIMARIES_SRGB = 1,
+    LIBIMG_PRIMARIES_DISPLAY_P3 = 2,
+    LIBIMG_PRIMARIES_REC2020 = 3,
+    LIBIMG_PRIMARIES_ADOBE_RGB = 4,
+    LIBIMG_PRIMARIES_PRO_PHOTO_RGB = 5,
+    LIBIMG_PRIMARIES_XYZ = 6,
+    LIBIMG_PRIMARIES_CUSTOM = 7
+} LibimgPrimaries;
+
+/** Transfer function discriminant stored in `LibimgColorSpace.transfer`. */
+typedef enum LibimgTransferFn {
+    LIBIMG_TRANSFER_UNSPECIFIED = 0,
+    LIBIMG_TRANSFER_SRGB = 1,
+    LIBIMG_TRANSFER_LINEAR = 2,
+    LIBIMG_TRANSFER_PQ = 3,
+    LIBIMG_TRANSFER_HLG = 4,
+    LIBIMG_TRANSFER_GAMMA22 = 5,
+    LIBIMG_TRANSFER_GAMMA24 = 6,
+    LIBIMG_TRANSFER_CUSTOM = 7
+} LibimgTransferFn;
+
+/** Alpha channel interpretation stored in `LibimgColorSpace.alpha`. */
+typedef enum LibimgAlphaMode {
+    LIBIMG_ALPHA_STRAIGHT = 0,
+    LIBIMG_ALPHA_PREMULTIPLIED = 1,
+    LIBIMG_ALPHA_OPAQUE = 2
+} LibimgAlphaMode;
+
+/**
+ * Additive color-space descriptor mirroring `ColorInfo` (20 bytes, 4-byte
+ * aligned, no implicit padding; `reserved` is always zero).
+ */
+typedef struct LibimgColorSpace {
+    uint32_t primaries;       /* LibimgPrimaries */
+    uint32_t transfer;        /* LibimgTransferFn */
+    uint32_t alpha;           /* LibimgAlphaMode */
+    uint8_t has_cicp;         /* 1 if CICP is present, else 0 */
+    uint8_t cicp_primaries;   /* 0 when has_cicp == 0 */
+    uint8_t cicp_transfer;    /* 0 when has_cicp == 0 */
+    uint8_t cicp_matrix;      /* 0 when has_cicp == 0 */
+    uint8_t cicp_full_range;  /* 1 if full range, else 0 */
+    uint8_t has_icc_profile;  /* 1 if non-empty ICC profile is attached, else 0 */
+    uint8_t reserved[2];      /* always 0 */
+} LibimgColorSpace;
+
 /** Parameters for `LIBIMG_OP_LEVELS` (RGB remapped; alpha mapped/clamped over [0.0, 1.0]). */
 typedef struct LibimgOpLevels {
     float in_min;
@@ -255,9 +303,11 @@ const char *libimg_version_string(void);
 
 /**
  * Write a heap-allocated, sorted, comma-separated list of built-in codec IDs
- * usable through `libimg_decode_bytes_as` (e.g. "avif,bmp,...,webp"; note
- * `jpeg` is decode-only, and headerless Bayer `raw` is excluded because it
- * requires explicit unpack parameters) into `*out_formats`.
+ * usable through `libimg_decode_bytes_as` (e.g. "avif,bmp,dds,...,webp"; note
+ * `jpeg` and `psd` are decode-only, and `raw` is excluded because headerless
+ * Bayer RAW requires explicit unpack parameters, while vendor camera RAW
+ * containers CR2/NEF/ARW/ORF/RW2/RAF decode via `libimg_decode_bytes` or
+ * `libimg_decode_bytes_as` with `"raw"` or their extension) into `*out_formats`.
  * Free `*out_formats` with `libimg_string_free`.
  */
 LibimgStatus libimg_supported_formats(char **out_formats, char **out_err);
@@ -299,6 +349,21 @@ LibimgStatus libimg_preflight(
     const uint8_t *data,
     size_t len,
     LibimgPreflight *out_preflight,
+    char **out_err
+);
+
+/**
+ * Run zero-pixel B1-B10 container preflight on `[data, data + len)` under
+ * `ctx`'s budget and write `1` to `*out_has_gain_map` if the container signals
+ * an ISO/TS 21496-1 or UltraHDR gain map, else `0`.
+ *
+ * Exposed additively so `LibimgPreflight`'s ABI v1 layout stays unchanged.
+ */
+LibimgStatus libimg_preflight_has_gain_map(
+    const LibimgContext *ctx,
+    const uint8_t *data,
+    size_t len,
+    uint8_t *out_has_gain_map,
     char **out_err
 );
 
@@ -400,7 +465,41 @@ const uint8_t *libimg_image_data(const LibimgImage *image);
 /** Return byte length of `libimg_image_data(image)`, or 0 if `image` is NULL/misaligned. */
 size_t libimg_image_len(const LibimgImage *image);
 
-/* ---- Pipeline execution ---- */
+/**
+ * Return a borrowed pointer to the embedded ICC profile bytes, or NULL if
+ * `image` is NULL/misaligned, `out_len` is misaligned, or no non-empty ICC
+ * profile is attached. When `out_len` is non-NULL and aligned, writes the byte
+ * length (or 0 when returning NULL). Valid until `libimg_image_free(image)`.
+ * Do NOT free the returned pointer.
+ */
+const uint8_t *libimg_image_icc_profile(const LibimgImage *image, size_t *out_len);
+
+/**
+ * Return a borrowed pointer to the raw TIFF-headered EXIF metadata bytes, or
+ * NULL if `image` is NULL/misaligned, `out_len` is misaligned, or no non-empty
+ * EXIF payload is attached. When `out_len` is non-NULL and aligned, writes the
+ * byte length (or 0 when returning NULL). Valid until `libimg_image_free(image)`.
+ * Do NOT free the returned pointer.
+ */
+const uint8_t *libimg_image_exif(const LibimgImage *image, size_t *out_len);
+
+/** Return EXIF display orientation (`1..8`), or `0` if absent or `image` is NULL/misaligned. */
+uint8_t libimg_image_orientation(const LibimgImage *image);
+
+/**
+ * Return `1` if `image` signals or carries an ISO/TS 21496-1 or UltraHDR gain
+ * map, else `0` (including when `image` is NULL/misaligned).
+ */
+uint8_t libimg_image_has_gain_map(const LibimgImage *image);
+
+/** Populate `*out_color` with `image`'s color-space metadata (`LibimgColorSpace`). */
+LibimgStatus libimg_image_color_space(
+    const LibimgImage *image,
+    LibimgColorSpace *out_color,
+    char **out_err
+);
+
+/* ---- Pipeline execution & color conversion ---- */
 
 /**
  * Apply `ops[0..ops_len)` to `image` via `libimg::Pipeline` under `ctx`'s
@@ -417,6 +516,44 @@ LibimgStatus libimg_apply_ops(
     const LibimgImage *image,
     const LibimgOp *ops,
     size_t ops_len,
+    LibimgImage **out_image,
+    char **out_err
+);
+
+/**
+ * Convert `image` into standard sRGB via `libimg::Pipeline::convert_to_srgb`
+ * under `ctx`'s `ResourceBudget`. Free `*out_image` with `libimg_image_free`.
+ */
+LibimgStatus libimg_image_convert_to_srgb(
+    const LibimgContext *ctx,
+    const LibimgImage *image,
+    LibimgImage **out_image,
+    char **out_err
+);
+
+/**
+ * Convert `image` into the destination ICC profile `[icc_data, icc_data + icc_len)`
+ * via `libimg::Pipeline::convert_icc` under `ctx`'s `ResourceBudget`.
+ * `icc_data` must be non-NULL and `0 < icc_len <= PTRDIFF_MAX`, and `icc_len`
+ * is checked against `max_metadata_bytes`, `max_live_bytes`, `max_total_bytes`,
+ * and `max_bytes_read` before reading. Free `*out_image` with `libimg_image_free`.
+ */
+LibimgStatus libimg_image_convert_icc(
+    const LibimgContext *ctx,
+    const LibimgImage *image,
+    const uint8_t *icc_data,
+    size_t icc_len,
+    LibimgImage **out_image,
+    char **out_err
+);
+
+/**
+ * Apply `image`'s EXIF orientation (`1..8`) via `libimg::Pipeline::auto_orient`
+ * under `ctx`'s `ResourceBudget`. Free `*out_image` with `libimg_image_free`.
+ */
+LibimgStatus libimg_image_auto_orient(
+    const LibimgContext *ctx,
+    const LibimgImage *image,
     LibimgImage **out_image,
     char **out_err
 );

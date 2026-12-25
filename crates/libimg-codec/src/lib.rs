@@ -26,6 +26,7 @@ pub mod hdr_codec;
 pub mod ico_codec;
 #[cfg(feature = "jpeg")]
 pub mod jpeg_codec;
+pub mod plugin;
 #[cfg(feature = "png")]
 pub mod png_codec;
 #[cfg(feature = "pnm")]
@@ -118,6 +119,7 @@ pub use jpeg_codec::{
     JPEG_ICC_MAX_CHUNK_BYTES, JPEG_ICC_MAX_TOTAL_BYTES, JpegMetadata, decode_jpeg, embed_jpeg_icc,
     embed_jpeg_metadata,
 };
+pub use plugin::{CodecPlugin, validate_plugin_image, validate_plugin_preflight};
 #[cfg(feature = "png")]
 pub use png_codec::{decode_png, decode_png_frames, encode_png, encode_png_frames};
 #[cfg(feature = "pnm")]
@@ -131,7 +133,10 @@ pub use psd::decode_psd;
 #[cfg(feature = "qoi")]
 pub use qoi::{decode_qoi, encode_qoi};
 #[cfg(feature = "raw")]
-pub use raw_codec::{decode_camera_raw, decode_camera_raw_with_registry, develop_camera_raw};
+pub use raw_codec::{
+    decode_camera_raw, decode_camera_raw_with_profile, decode_camera_raw_with_registry,
+    develop_camera_raw,
+};
 #[cfg(feature = "raw")]
 pub use raw_unpack::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
 pub use sequence::{

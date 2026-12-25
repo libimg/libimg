@@ -3,6 +3,7 @@
 This document maps the full public Rust API of the `libimg` facade crate (`crates/libimg`), its execution semantics, and its `ResourceBudget` invariants.
 
 - **Generated Rustdoc:** <https://libimg.github.io/libimg/api/libimg/>
+- **Plugin SDK & Tier-2 IPC Guide:** [`plugins/README.md`](../plugins/README.md)
 - **Benchmark Dashboard:** <https://libimg.github.io/libimg/bench/>
 - **Architecture Spec:** [`specs/architecture.md`](../specs/architecture.md)
 
@@ -33,6 +34,9 @@ This document maps the full public Rust API of the `libimg` facade crate (`crate
 | `decode_bytes(src: &[u8]) -> ImgResult<DecodedImage>` | all | Decodes `src` via `ImgContext::default_context()?.decode_bytes(src)`. |
 | `decode_source<S: ByteSource + ?Sized>(source: &S) -> ImgResult<(DecodedImage, IoSnapshot)>` | all | Decodes `source` via `ImgContext::default_context()?.decode_source(source)` and returns I/O telemetry. |
 | `encode_bytes(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec<u8>>` | all | Encodes `image` into `format` via `encode_format`. |
+| `decode_frames(src, budget) -> ImgResult<ImageSequence>` | all | Re-exported from `libimg-codec`; decodes animated/multi-frame sequences (GIF, APNG, WebP, multi-page TIFF, or single-frame images) under `budget`. |
+| `decode_frames_source(source, budget) -> ImgResult<(ImageSequence, IoSnapshot)>` | all | Re-exported from `libimg-codec`; decodes an `ImageSequence` from a `ByteSource` with I/O telemetry. |
+| `encode_frames(seq, format) -> ImgResult<Vec<u8>>` | all | Re-exported from `libimg-codec` (plus `encode_frames_with_budget(seq, format, budget)`); encodes an `ImageSequence` (GIF, APNG, WebP, multi-page TIFF). |
 | `execute_masked_pipeline(image, mask, chain) -> ImgResult<(DecodedImage, ExecutionStats)>` | all | Runs a fused `OpChain` masked by `mask` under `ResourceBudget::default()`. |
 
 ### `PreflightReport`
@@ -46,6 +50,8 @@ Returned by `probe`, `probe_source`, `check_container_preflight`, `check_contain
 - `progressive_scans: u32`
 - `metadata_bytes: u64`
 - `chunks_or_boxes_inspected: u64`
+- `orientation: Option<Orientation>` (EXIF display orientation `1..=8`, when present)
+- `has_gain_map: bool` (whether an ISO 21496-1, Ultra HDR XMP, or auxiliary HDR gain map was detected)
 
 Note: TGA 2.0 detection relies on its trailing 26-byte footer (`TRUEVISION-XFILE.\0`), so an incomplete prefix (`> 64 KiB` non-slice `probe_source`) reports `ContainerKind::Unknown` until the full payload is inspected.
 
@@ -84,9 +90,9 @@ Notes:
 
 ### `DecodedImage`
 
-Owned native-endian pixel raster with public fields `spec: ImageSpec`, `capabilities: DecodeCapabilities`, and `data: Vec<u8>`.
+Owned native-endian pixel raster with public fields `spec: ImageSpec`, `capabilities: DecodeCapabilities`, `data: Vec<u8>`, and `gain_map: Option<GainMap>`.
 
-- **Constructor:** `DecodedImage::new(spec, capabilities, data) -> ImgResult<Self>` (verifies `data.len() == spec.buffer_bytes()`).
+- **Constructors:** `DecodedImage::new(spec, capabilities, data) -> ImgResult<Self>` (verifies `data.len() == spec.buffer_bytes()`), `with_gain_map(self, gain_map: Option<GainMap>) -> Self`.
 - **Accessors:**
   - `width(&self) -> u32`
   - `height(&self) -> u32`
@@ -98,8 +104,11 @@ Owned native-endian pixel raster with public fields `spec: ImageSpec`, `capabili
   - `is_planar(&self) -> bool`
   - `frame_count(&self) -> u32`
   - `as_bytes(&self) -> &[u8]`
-  - `spec(&self) -> &ImageSpec`
+  - `spec(&self) -> &ImageSpec` (includes `spec.color.icc_profile`, `spec.color.{primaries, transfer, alpha, cicp}`, `spec.has_gain_map`)
   - `capabilities(&self) -> &DecodeCapabilities`
+  - `exif(&self) -> Option<&[u8]>`
+  - `orientation(&self) -> Option<Orientation>`
+  - `gain_map(&self) -> Option<&GainMap>`
 - **Conversions:**
   - `samples_u16(&self) -> ImgResult<Vec<u16>>`
   - `samples_f32(&self) -> ImgResult<Vec<f32>>`
@@ -147,8 +156,17 @@ Additional `Op` variants available via `.op(...)`: `Add`, `Mul`, `Fma`, `ColorMa
 | `.convolve3x3(kernel: [[f32; 3]; 3])` | `Convolve3x3` | Yes | No | No |
 | `.crop(x, y, width, height)` | `Crop` | No | When `(width, height) != cur` | No |
 | `.resize(width, height)` | `BilinearResize` | Yes | When `(width, height) != cur` | No |
+| `.resize_bicubic(width, height)` | `BicubicResize` | Yes | When `(width, height) != cur` | No |
+| `.resize_lanczos3(width, height)` | `Lanczos3Resize` | Yes | When `(width, height) != cur` | No |
 | `.flip(horizontal, vertical)` | `Flip` | No | No | No |
 | `.rotate90(quarter_turns: u32)` | `Rotate90` (clockwise) | No | When `quarter_turns % 2 == 1 && w != h` | No |
+| `.auto_orient()` | `Flip` / `Rotate90` per `spec.orientation` | No | For orientations `5..=8` when `w != h` | No |
+
+#### Color-management stages
+
+- `.convert_to_srgb()` — converts RGB/RGBA pixels from the image's embedded ICC profile or `ColorInfo` to sRGB (`Primaries::Srgb`, `TransferFn::Srgb`), preserving alpha (CPU-only).
+- `.convert_icc(icc: &[u8])` — converts to the target ICC profile bytes (validated against `max_metadata_bytes` and parsed via `ColorProfile` / `ColorTransform`; CPU-only).
+- `.color_op(op: ColorOp)` — appends an explicit `libimg_ops::ColorOp` stage.
 
 #### Configuration & execution
 
@@ -189,11 +207,18 @@ Before allocating pixel buffers, `Pipeline` validates every intermediate `ImageS
 
 Owns a shared `ResourceBudget`, `CodecRegistry`, `OpRegistry`, `Arc<StorePool>`, and `CpuBackend`.
 
-- **Construction & config:** `new(budget)`, `default_context()`, `budget()`, `codecs()`, `codecs_mut()`, `ops()`, `ops_mut()`, `pool()`, `backend()`, `set_backend(backend)`, `with_simd_enabled(bool)`, `set_simd_enabled(bool)`, `simd_enabled()`.
-- **I/O & probing:** `probe(src)`, `probe_source(source)`, `open(path)` *(non-`wasm32`)*, `decode_bytes(src)`, `decode_bytes_as(src, format)`, `decode_source(source)`, `encode_bytes(image, format)`, `save(image, path)` *(non-`wasm32`)*, `save_as(image, path, format)` *(non-`wasm32`)*.
+- **Construction & config:** `new(budget)`, `default_context()`, `budget()`, `codecs()`, `codecs_mut()`, `register_codec_plugin(info, plugin)`, `unregister_codec(id)`, `ops()`, `ops_mut()`, `pool()`, `backend()`, `set_backend(backend)`, `with_simd_enabled(bool)`, `set_simd_enabled(bool)`, `simd_enabled()`.
+- **I/O & probing:** `probe(src)`, `probe_source(source)`, `open(path)` *(non-`wasm32`)*, `decode_bytes(src)`, `decode_bytes_as(src, format)`, `decode_bytes_as_id(src, id)`, `decode_source(source)`, `encode_bytes(image, format)`, `encode_bytes_as_id(image, id)`, `decode_frames(src)`, `decode_frames_source(source)`, `encode_frames(seq, format)`, `save(image, path)` *(non-`wasm32`)*, `save_as(image, path, format)` *(non-`wasm32`)*.
 - **Pixel conversion:** `image_to_rgba_f32(image)`, `image_from_rgba_f32(target_spec, capabilities, rgba)` (SIMD-accelerated for interleaved `U8` `Rgb`/`Rgba` when `simd_enabled()`).
 - **Pipelines:** `pipeline(image)`, `execute_masked_pipeline(image, mask, chain)`, `execute_masked_pipeline_with(image, mask, chain, executor)`, `execute_spatial_pipeline(image, op)`, `execute_spatial_pipeline_with(image, op, executor)`, `execute_store_masked_pipeline(store, mask, chain)`, and `execute_wgpu_masked_pipeline(gpu, image, mask, chain)` *(`feature = "wgpu"`)*.
 - **Tiled store bridge:** `store_from_decoded(image)`, `decoded_from_store(store, rep)` (accepts `RepKind::Interleaved`, `Tiled`, or `CfaMosaic`; rejects `Planar` and `Pyramid`).
+
+### Runtime Codec Plugins & Tier-2 IPC (`CodecPlugin`, `libimg::plugin`)
+
+- **`CodecPlugin: Send + Sync`** (defined in `libimg-codec`, re-exported as `libimg::CodecPlugin`, `#![forbid(unsafe_code)]`): exposes `probe(&self, head: &[u8]) -> bool`, `preflight(&self, src: &[u8], budget: &ResourceBudget) -> ImgResult<PreflightReport>`, `decode(&self, src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage>`, and `encode(&self, image: &DecodedImage, budget: &ResourceBudget) -> ImgResult<Vec<u8>>`.
+- **Registration & dispatch:** `ImgContext::register_codec_plugin(info, Arc<dyn CodecPlugin>)` validates the ID and `FormatProbe`, rejects `CodecOrigin::Builtin`, duplicates, and `can_decode == false && can_encode == false`. `unregister_codec(id)` removes both the `CodecRegistry` descriptor and any attached plugin. `probe`, `probe_source`, `decode_bytes`, and `decode_source` rank active decoding plugins against matching built-ins by descending `priority` (tie-breaking by ascending `id`), running built-in `B1–B10` preflight first and aborting oversized plugin headers on `> 64 KiB` non-slice sources before buffering the remainder. `decode_bytes_as_id` and `encode_bytes_as_id` dispatch to a registered plugin ID or built-in `CodecFormat` ID/alias.
+- **Host-side validation:** `validate_plugin_preflight` and `validate_plugin_image` verify dimensions, exact `data.len() == spec.buffer_bytes()`, `tile_grid` against `max_tile_count`, `GainMap` consistency/bounds, `max_metadata_bytes`, and combined `max_live_bytes`/`max_total_bytes` (plus `max_decompressed_ratio` on decode and `check_alloc_bytes` on encode output) before returning.
+- **Process-isolated Tier-2 IPC** *(non-`wasm32`, `#![forbid(unsafe_code)]`, no `dlopen`)*: `SubprocessCodecPlugin::new(PluginManifest, PluginLimits)` executes external one-shot binaries over length-prefixed `LIPC` v1 `stdin`/`stdout` frames (`PLUGIN_IPC_MAGIC = b"LIPC"`, `PLUGIN_IPC_VERSION = 1`, `12`-byte header). `PluginManifest` requires a valid SPDX `license` expression (`libimg::plugin::validate_spdx_expression`); `PluginLimits` clamps per-call request/response/metadata caps and `timeout` to the active `ResourceBudget`, drains `stderr` up to `max_stderr_bytes`, validates decode headers before allocating incrementally, and kills/reaps the child process on timeout, error, or drop. See [`plugins/README.md`](../plugins/README.md) and the standalone reference plugin [`plugins/libimg-plugin-example`](../plugins/libimg-plugin-example/Cargo.toml).
 
 ### `ResourceBudget` Invariants
 
@@ -274,9 +299,9 @@ For images larger than you want to materialize in memory, `StreamPipeline` execu
 |---|---|---|
 | `libimg::core` | `libimg-core` | `ImageSpec`, `PixelFormat` (`GRAY8`, `GRAY16`, `RGB8`, `RGBA8`, `RGBA16`, `RGBA_F16`, `RGBA_F32`), `ColorInfo`, `Cicp`, `Primaries`, `TransferFn`, `AlphaMode`, `ResourceBudget`, `BudgetTracker`, `ImgError`, `CodecRegistry`, `OpRegistry`, `DecodeCapabilities`, `SeekTier` |
 | `libimg::io` | `libimg-io` | `ByteSource`, `SliceSource`, `MemorySource`, `StreamSource`, `FileSource` *(non-`wasm32`)*, `MeteredSource`, `IoMeter`, `IoSnapshot`, `ByteRange`, `RangeCoalescer`, `CoalescedSpan`, `SafeCursor`, `CycleGuard` |
-| `libimg::codec` | `libimg-codec` | `CodecFormat`, `DecodedImage`, `B1–B10` preflight, per-format `decode_*`/`encode_*`, `decode_auto`, `encode_format`, `stream::{RowDecoder, StreamSink, StreamEncoderSink, ...}` |
+| `libimg::codec` | `libimg-codec` | `CodecFormat`, `CodecPlugin`, `validate_plugin_preflight`, `validate_plugin_image`, `DecodedImage`, `GainMap`, `Iso21496Metadata`, `parse_iso_21496_1`, `ImageSequence`, `ImageFrame`, `decode_frames`, `encode_frames`, `embed_jpeg_icc`, `embed_jpeg_metadata`, `encode_avif_with_gain_map`, `decode_camera_raw*`, `develop_camera_raw`, `B1–B10` preflight, per-format `decode_*`/`encode_*`, `decode_auto`, `encode_format`, `stream::{RowDecoder, StreamSink, StreamEncoderSink, ...}` |
 | `libimg::raw` | `libimg-raw` | `CameraProfile`, `CameraRegistry`, `CameraRawFormat`, `CameraRawImage`, `CameraRawMetadata`, `decode_camera_raw`, `preflight_camera_raw_source`, `DngImage`, `DngMetadata`, `decode_dng_roi_source`, `demosaic_bayer`, `demosaic_xtrans`, `develop_raw`, `DemosaicAlgorithm` (incl. `Rcd`, `XTransBilinear`, `XTransDirectional`), `DevelopParams`, `XTransPattern`, packed Bayer/X-Trans unpack/pack |
-| `libimg::ops` | `libimg-ops` | `Op`, `OpKind`, `SpatialOp`, `BorderMode`, `Lut1D`, `PorterDuff` (`Over`, `In`, `Out`, `Screen`, `Multiply`), `gaussian_kernel_1d` |
+| `libimg::ops` | `libimg-ops` | `Op`, `OpKind`, `ColorOp`, `ColorProfile`, `ColorTransform`, `SpatialOp` (incl. `BicubicResize`, `Lanczos3Resize`), `BorderMode`, `Lut1D`, `PorterDuff` (`Over`, `In`, `Out`, `Screen`, `Multiply`), `gaussian_kernel_1d` |
 | `libimg::ir` | `libimg-ir` | `Mask`, `MaskBuilder`, mask algebra/morphology/topology (`union`, `intersect`, `dilate`, `erode`, `feather_gaussian`, `connected_components`, `signed_distance`, etc.), `OpChain`, `CompiledOpChain`, `DagGraph`, `CompiledDag`, `DagPlan`, `TileByteMap` |
 | `libimg::store` | `libimg-store` | 64-bit tile-epoch `ImageStore`, 4-tier LRU `StorePool`, `EvictionTier`, `RepKind`, `RepMask`, `TileCoord`, `TileData`, `TileSource`, `FnTileSource`, `IdleSyncPolicy`, `IdleStepReport`, `MipDamage`, `StoreTelemetry` |
 | `libimg::hal` | `libimg-hal` | `CpuBackend`, `CpuCapabilities`, `SimdLevel`, `TileKernelConfig`, `PartialBinaryDispatchMode`, `ExecutionStats`, `TileExecutor`, `SequentialExecutor`, `RayonExecutor` *(`parallel`)* |
@@ -284,15 +309,15 @@ For images larger than you want to materialize in memory, `StreamPipeline` execu
 
 Companion workspace crates (not re-exported by `libimg`):
 - `libimg-simd` — isolated SIMD kernels consumed by `libimg-hal` under `feature = "simd"`.
-- `libimg-ffi` — C99 ABI shared/static library (`cdylib`, `staticlib`, `rlib`) and `include/libimg.h` over the Layer-1 `libimg` API.
-- `libimg-py` — PyO3 Python bindings (`cdylib`, `rlib`, `maturin` `pyproject.toml`, opt-in `extension-module` feature) exposing module `libimg` with `ResourceBudget`, `PreflightReport`, `Image` (read-only zero-copy PEP 3118 `(H, W, C)` buffer protocol for single-frame interleaved rasters; `'B'`/`'H'`/`'e'`/`'f'`), immutable fluent `Pipeline` (each builder method returns a new `Pipeline`), GIL-released I/O/codec/pipeline calls, and typed Python exceptions (`MemoryError`, `ValueError`, `NotImplementedError`, `OSError`, `OverflowError`, `RuntimeError`).
-- `libimg-wasm` — `wasm-bindgen` bindings (`minimal`, `web_default`, `full_raw_hdr` profiles).
+- `libimg-ffi` — C99 ABI shared/static library (`cdylib`, `staticlib`, `rlib`, `LIBIMG_FFI_ABI_VERSION = 1`) and `include/libimg.h` over the Layer-1 `libimg` API, including additive M6 types (`LibimgPrimaries`, `LibimgTransferFn`, `LibimgAlphaMode`, `LibimgColorSpace`), metadata/color entrypoints (`libimg_preflight_has_gain_map`, `libimg_image_icc_profile`, `libimg_image_exif`, `libimg_image_orientation`, `libimg_image_has_gain_map`, `libimg_image_color_space`, `libimg_image_convert_to_srgb`, `libimg_image_convert_icc`, `libimg_image_auto_orient`), and `libimg_decode_bytes_as` / `libimg_encode_bytes` routed through `ImgContext::{decode_bytes_as_id, encode_bytes_as_id}` (supporting farbfeld, DDS, PSD, and camera RAW containers).
+- `libimg-py` — PyO3 Python bindings (`cdylib`, `rlib`, `maturin` `pyproject.toml`, opt-in `extension-module` feature) exposing module `libimg` with `ResourceBudget`, `PreflightReport` (incl. `orientation`, `has_gain_map`), frozen `GainMap`, `Image` (incl. `icc_profile`, `exif`, `orientation`, `has_gain_map`, `gain_map`, `color_primaries`, `transfer_function`, and read-only zero-copy PEP 3118 `(H, W, C)` buffer protocol for single-frame interleaved rasters; `'B'`/`'H'`/`'e'`/`'f'`), immutable fluent `Pipeline` (incl. `resize_bicubic`, `resize_lanczos3`, `auto_orient`, `convert_to_srgb`, `convert_icc`; each builder method returns a new `Pipeline`), GIL-released I/O/codec/pipeline calls, and typed Python exceptions (`MemoryError`, `ValueError`, `NotImplementedError`, `OSError`, `OverflowError`, `RuntimeError`).
+- `libimg-wasm` — `wasm-bindgen` bindings (`minimal`, `web_default`, `full_raw_hdr` profiles), exposing `WasmProbeReport::has_gain_map`, `WasmDecodedRgba8::{color_primaries, transfer_function, has_gain_map, has_icc_profile, has_exif}`, and `#[cfg(feature = "raw")]` `develop_camera_raw_to_rgba8` (on `WasmEngine` and top-level in `full_raw_hdr`).
 - `libimg-agent` — `libimg` CLI (`probe`, `ops`, `plan`, `run`, `convert`, `preview`, `diff`, `mcp`) and Draft 2020-12 JSON schemas.
 - `libimg-bench` & `libimg-bench-schema` — declarative benchmark harness, SQLite telemetry, and static dashboard exporter.
 - `libimg-test` — shared workspace test helpers.
 
 ## `wasm32` Portability
 
-- `open`, `open_with`, `save`, `save_as`, `ImgContext::{open, save, save_as}`, and `FileSource` are gated on `#[cfg(not(target_arch = "wasm32"))]`.
-- `CodecFormat::{from_extension, from_path}`, `probe`, `probe_source`, `decode_bytes`, `decode_source`, `encode_bytes`, `Pipeline`, `ImgContext`, and `StreamPipeline` compile on `wasm32-unknown-unknown` under both `--no-default-features` and `--all-features`.
+- `open`, `open_with`, `save`, `save_as`, `ImgContext::{open, save, save_as}`, `FileSource`, and `libimg::plugin` (`SubprocessCodecPlugin`, `PluginManifest`, `PluginLimits`) are gated on `#[cfg(not(target_arch = "wasm32"))]`.
+- `CodecFormat::{from_extension, from_path}`, `CodecPlugin`, `probe`, `probe_source`, `decode_bytes`, `decode_source`, `encode_bytes`, `Pipeline`, `ImgContext`, and `StreamPipeline` compile on `wasm32-unknown-unknown` under both `--no-default-features` and `--all-features`.
 - `ResourceBudget::default()` applies `clamped_for_wasm32()` on `wasm32`, capping limits strictly below `4 GiB` (`2 GiB` live, `3 GiB` total/read caps, `256 MiB` chunk; `default().max_bytes_read` remains `2 GiB`).

@@ -62,13 +62,33 @@ def read_oracle(path: Path) -> tuple[int, int, bytes]:
 def test_module_and_pyproject(staged_so: Path, pyproject: Path, version: str) -> None:
     assert Path(libimg.__file__).resolve() == staged_so.resolve()
     assert libimg.__version__ == version
-    for cls in (libimg.ResourceBudget, libimg.PreflightReport, libimg.Image, libimg.Pipeline):
+    for cls in (
+        libimg.ResourceBudget,
+        libimg.PreflightReport,
+        libimg.GainMap,
+        libimg.Image,
+        libimg.Pipeline,
+    ):
         assert cls.__module__ == "libimg"
 
     fmts = libimg.supported_formats()
     assert fmts == sorted(fmts)
     assert "raw" not in fmts
-    for required in ("png", "qoi", "bmp", "tga", "hdr", "ico", "avif", "jpeg", "exr", "gif"):
+    for required in (
+        "png",
+        "qoi",
+        "bmp",
+        "tga",
+        "hdr",
+        "ico",
+        "avif",
+        "jpeg",
+        "exr",
+        "gif",
+        "farbfeld",
+        "dds",
+        "psd",
+    ):
         assert required in fmts, f"missing {required} in {fmts}"
 
     meta = tomllib.loads(pyproject.read_text(encoding="utf-8"))
@@ -571,6 +591,124 @@ def test_multithreaded_gil_released_execution(fixtures: Path) -> None:
     assert results == [True] * 16
 
 
+def test_m6_metadata_color_and_codecs(fixtures: Path) -> None:
+    strict = libimg.ResourceBudget.strict()
+    oracle_dir = fixtures / "oracles"
+
+    # Plain PNG defaults.
+    plain_bytes = (fixtures / "sample_rgba8.png").read_bytes()
+    plain_rep = libimg.probe(plain_bytes, strict)
+    assert plain_rep.has_gain_map is False
+    assert plain_rep.orientation is None
+    plain = libimg.decode(plain_bytes, strict)
+    assert plain.icc_profile is None
+    assert plain.exif is None
+    assert plain.orientation is None
+    assert plain.has_gain_map is False
+    assert plain.gain_map is None
+    assert plain.color_primaries == "srgb"
+    assert plain.transfer_function == "srgb"
+
+    # OpenEXR reports linear transfer function.
+    exr = libimg.open(fixtures / "sample_rgba_f32.exr", strict)
+    assert exr.transfer_function == "linear"
+
+    # Display P3 ICC + EXIF (Rotate90) PNG + Pipeline color/orient/resize parity.
+    p3_icc = (fixtures / "display_p3.icc").read_bytes()
+    srgb_icc = (fixtures / "srgb.icc").read_bytes()
+    exif = (fixtures / "sample_exif.bin").read_bytes()
+    p3_img = libimg.open(fixtures / "sample_p3_meta.png", strict)
+    assert p3_img.icc_profile == p3_icc
+    assert p3_img.exif == exif
+    assert p3_img.orientation == 6
+    assert p3_img.has_gain_map is False
+
+    for name, pipe in (
+        ("resize_bicubic", plain.pipeline(strict).resize_bicubic(11, 7)),
+        ("resize_lanczos3", plain.pipeline(strict).resize_lanczos3(11, 7)),
+        ("auto_orient", p3_img.pipeline(strict).auto_orient()),
+        ("convert_to_srgb", p3_img.pipeline(strict).convert_to_srgb()),
+        ("convert_icc_srgb", p3_img.pipeline(strict).convert_icc(srgb_icc)),
+        ("convert_icc_srgb", p3_img.pipeline(strict).convert_icc(bytearray(srgb_icc))),
+        ("convert_icc_srgb", p3_img.pipeline(strict).convert_icc(memoryview(srgb_icc))),
+    ):
+        exp_w, exp_h, exp_bytes = read_oracle(oracle_dir / f"{name}.oracle")
+        out = pipe.run()
+        assert out.dimensions == (exp_w, exp_h), f"{name}: {out.dimensions}"
+        got_bytes = out.to_bytes()
+        if name in ("convert_to_srgb", "convert_icc_srgb"):
+            # The test harness enables moxcms/avx via dev-dep libimg-test -> image, while the
+            # standalone --lib cdylib compiles moxcms with scalar `lut` only (<= 1 LSB rounding).
+            assert len(got_bytes) == len(exp_bytes)
+            assert got_bytes != p3_img.to_bytes(), f"{name}: expected non-identity conversion"
+            max_diff = max(abs(a - b) for a, b in zip(got_bytes, exp_bytes))
+            assert max_diff <= 1, f"{name}: max_diff={max_diff} vs Rust oracle"
+            assert got_bytes[3::4] == exp_bytes[3::4], f"{name}: alpha channel diverged"
+        else:
+            assert got_bytes == exp_bytes, f"{name}: diverged from Rust oracle"
+
+    srgb_out = p3_img.pipeline(strict).convert_to_srgb().run()
+    assert srgb_out.color_primaries == "srgb"
+    assert srgb_out.transfer_function == "srgb"
+    oriented = p3_img.pipeline(strict).auto_orient().run()
+    assert oriented.dimensions == (12, 16)
+    assert oriented.orientation in (None, 1)
+
+    assert_raises(TypeError, p3_img.pipeline(strict).convert_icc, "not-bytes")
+    assert_raises(ValueError, p3_img.pipeline(strict).convert_icc(b"bad-icc").run)
+    tiny_meta = strict.replace(max_metadata_bytes=16)
+    assert_raises(MemoryError, p3_img.pipeline(tiny_meta).convert_icc, srgb_icc)
+
+    # AVIF with ISO 21496-1 GainMap + ICC + EXIF.
+    gm_bytes = (fixtures / "sample_gainmap.avif").read_bytes()
+    gm_rep = libimg.probe(gm_bytes, strict)
+    assert gm_rep.has_gain_map is True
+    assert gm_rep.orientation == 6
+    gm_img = libimg.decode(gm_bytes, strict)
+    assert gm_img.has_gain_map is True
+    assert gm_img.icc_profile == p3_icc
+    assert gm_img.orientation == 6
+    gm = gm_img.gain_map
+    assert isinstance(gm, libimg.GainMap)
+    assert gm.kind == "iso_21496"
+    assert gm.image_format == "av1"
+    assert gm.image_data == (fixtures / "sample_gm_av1.bin").read_bytes()
+    assert (gm.width, gm.height) == (8, 6)
+    assert gm.iso_21496 == (fixtures / "sample_gm_iso.bin").read_bytes()
+    assert gm.xmp == (fixtures / "sample_gm_xmp.bin").read_bytes()
+    assert gm.primary_xmp is None
+    assert gm.av1c == b"\x81\x00\x0c\x00"
+    assert gm.metadata_bytes > 0
+    assert gm.total_bytes == len(gm.image_data) + gm.metadata_bytes
+    assert gm == libimg.decode(gm_bytes, strict).gain_map
+    assert "GainMap(" in repr(gm)
+    assert_raises(AttributeError, setattr, gm, "width", 1)
+
+    # Farbfeld (RGBA16) and DDS (RGBA8) lossless round-trips.
+    rgba16 = libimg.open(fixtures / "sample_rgba16.png", strict)
+    ff_bytes = libimg.encode(rgba16, "farbfeld")
+    assert libimg.probe(ff_bytes, strict).container == "farbfeld"
+    assert libimg.decode_as(ff_bytes, "ff", strict).to_bytes() == rgba16.to_bytes()
+
+    dds_bytes = libimg.encode(plain, "dds")
+    assert libimg.probe(dds_bytes, strict).container == "dds"
+    assert libimg.decode_as(dds_bytes, "dds", strict).to_bytes() == plain.to_bytes()
+
+    # PSD decode-only and camera RAW (NEF) auto + explicit decode_as.
+    psd_bytes = (fixtures / "sample_psd.psd").read_bytes()
+    assert libimg.probe(psd_bytes, strict).container == "psd"
+    psd_img = libimg.decode_as(psd_bytes, "psd", strict)
+    assert psd_img.width > 0 and psd_img.height > 0
+    assert_raises(NotImplementedError, libimg.encode, psd_img, "psd")
+
+    raw_bytes = (fixtures / "sample_raw.nef").read_bytes()
+    raw_auto = libimg.decode(raw_bytes, strict)
+    raw_id = libimg.decode_as(raw_bytes, "raw", strict)
+    raw_ext = libimg.decode_as(raw_bytes, "nef", strict)
+    assert raw_auto.to_bytes() == raw_id.to_bytes() == raw_ext.to_bytes()
+    assert raw_auto.width > 0 and raw_auto.height > 0
+
+
 def main() -> None:
     fixtures = Path(sys.argv[1])
     staged_so = Path(sys.argv[2])
@@ -583,6 +721,7 @@ def main() -> None:
     test_buffer_protocol(fixtures)
     test_codecs_and_io(fixtures)
     test_pipeline_parity(fixtures)
+    test_m6_metadata_color_and_codecs(fixtures)
     test_multithreaded_gil_released_execution(fixtures)
     print("PYTHON_API_SMOKE_OK")
 

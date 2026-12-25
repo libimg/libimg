@@ -86,6 +86,21 @@ Each format family is isolated in its own feature-gated integration test binary:
   `fuzz_regressions.rs` — cross-codec, streaming, adversarial preflight, and
   deterministic fuzz-seed/corpus replay suites
 
+### `crates/libimg/tests/` (M6 facade & plugin suites)
+
+- `m6_color_metadata_sequence.rs` — ICC/CICP color conversion (`moxcms`
+  oracles), EXIF orientation & `auto_orient`, JPEG/AVIF `GainMap` (ISO 21496-1 /
+  Ultra HDR XMP) round-trips, and `ImageSequence` animation tests
+- `m6_raw_formats.rs` — end-to-end vendor camera RAW (`CR2`, `NEF`, `ARW`,
+  `ORF`, `RW2`, `RAF`) dispatch, streaming parity, and adversarial/budget tests
+- `m6_plugins.rs` — in-process `CodecPlugin` registration/priority/override and
+  host-side `ResourceBudget` validation, SPDX/`PluginManifest`/`PluginLimits`
+  checks, end-to-end `SubprocessCodecPlugin` execution against the standalone
+  `plugins/libimg-plugin-example` binary (built offline `--locked` into
+  `<target_dir>/plugin-example-target`), and adversarial `LIPC` v1 framing,
+  bounded-`stderr`, and timeout/kill-and-reap tests (uses `PYO3_PYTHON` or
+  `python3` on non-`wasm32`)
+
 ### `crates/libimg-bench/tests/`
 
 - `procure_and_cli.rs` — `doctor`, offline `corpus.lock.toml` procurement,
@@ -226,12 +241,14 @@ scripts/check-cleanroom
 scripts/test-subset --check
 cargo fmt --all -- --check
 cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+cargo fmt --manifest-path plugins/libimg-plugin-example/Cargo.toml --all -- --check
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 cargo test --offline --locked --workspace
 cargo check --offline --locked -p libimg-py --features extension-module
 cargo check --offline --locked -p libimg-wasm --target wasm32-unknown-unknown
 cargo check --offline --locked --manifest-path fuzz/Cargo.toml --all-targets
 cargo clippy --offline --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+cargo clippy --offline --locked --manifest-path plugins/libimg-plugin-example/Cargo.toml --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
 ```
 

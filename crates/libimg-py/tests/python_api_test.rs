@@ -11,12 +11,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use libimg::core::{Orientation, Primaries, TransferFn};
 use libimg::{
-    BitDepth, BorderMode, ChannelLayout, CodecFormat, DecodeCapabilities, DecodedImage,
-    GifDisposal, GifFrameInput, ImageSpec, ImgContext, PixelFormat, ResourceBudget, SampleType,
-    encode_gif_frames,
+    AvifEncodeOptions, BitDepth, BorderMode, ChannelLayout, CodecFormat, ColorProfile,
+    DecodeCapabilities, DecodedImage, GainMap, GainMapImageFormat, GainMapKind, GifDisposal,
+    GifFrameInput, ImageSpec, ImgContext, PixelFormat, ResourceBudget, SampleType,
+    build_minimal_exif_orientation, encode_avif_with_gain_map, encode_gif_frames,
 };
 use libimg_test::fuzz::build_png_header_bomb;
 
@@ -412,6 +414,107 @@ fn write_fixtures(dir: &Path) {
     for (name, img) in &oracles {
         write_oracle(&oracle_dir, name, img);
     }
+
+    // 11. M6 parity fixtures: ICC, EXIF (Rotate90), ISO 21496-1 GainMap AVIF, color/resize/orient
+    //     oracles, plus PSD and camera RAW corpus samples.
+    let p3_icc = ColorProfile::display_p3()
+        .to_icc_bytes()
+        .expect("display p3 icc");
+    let srgb_icc = ColorProfile::srgb().to_icc_bytes().expect("srgb icc");
+    let exif = build_minimal_exif_orientation(Orientation::Rotate90);
+    fs::write(dir.join("display_p3.icc"), p3_icc.as_ref()).expect("write p3 icc");
+    fs::write(dir.join("srgb.icc"), srgb_icc.as_ref()).expect("write srgb icc");
+    fs::write(dir.join("sample_exif.bin"), &exif).expect("write exif");
+
+    let mut p3_img = rgba8.clone();
+    p3_img.spec.color.primaries = Primaries::DisplayP3;
+    p3_img.spec.color.transfer = TransferFn::Srgb;
+    p3_img.spec.color.cicp = None;
+    p3_img.spec.color.icc_profile = Some(Arc::clone(&p3_icc));
+    p3_img.spec.orientation = Some(Orientation::Rotate90);
+    p3_img.spec.exif = Some(Arc::from(exif.as_slice()));
+    let p3_png = libimg::encode_bytes(&p3_img, CodecFormat::Png).expect("encode p3 png");
+    fs::write(dir.join("sample_p3_meta.png"), &p3_png).expect("write p3 png");
+
+    let p3_dec = ctx.decode_bytes(&p3_png).expect("decode p3 png");
+    write_oracle(
+        &oracle_dir,
+        "resize_bicubic",
+        &ctx.pipeline(&rgba8).resize_bicubic(11, 7).run().unwrap(),
+    );
+    write_oracle(
+        &oracle_dir,
+        "resize_lanczos3",
+        &ctx.pipeline(&rgba8).resize_lanczos3(11, 7).run().unwrap(),
+    );
+    write_oracle(
+        &oracle_dir,
+        "auto_orient",
+        &ctx.pipeline(&p3_dec).auto_orient().run().unwrap(),
+    );
+    write_oracle(
+        &oracle_dir,
+        "convert_to_srgb",
+        &ctx.pipeline(&p3_dec).convert_to_srgb().run().unwrap(),
+    );
+    write_oracle(
+        &oracle_dir,
+        "convert_icc_srgb",
+        &ctx.pipeline(&p3_dec).convert_icc(&srgb_icc).run().unwrap(),
+    );
+
+    let mut iso = Vec::new();
+    iso.extend_from_slice(&0u16.to_be_bytes());
+    iso.extend_from_slice(&0u16.to_be_bytes());
+    iso.push(0x40);
+    for v in [0u32, 1, 2500, 1000] {
+        iso.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [0i32, 100, 200, 100, 100, 100, 1, 64, 1, 64] {
+        iso.extend_from_slice(&v.to_be_bytes());
+    }
+    let xmp = br#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/>"#;
+    let fake_av1: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(13).wrapping_add(5))
+        .collect();
+    let av1c = [0x81u8, 0x00, 0x0C, 0x00];
+    let gm = GainMap {
+        kind: GainMapKind::Iso21496,
+        image_format: GainMapImageFormat::Av1,
+        image_data: Arc::from(fake_av1.as_slice()),
+        width: Some(8),
+        height: Some(6),
+        iso_21496: Some(Arc::from(iso.as_slice())),
+        xmp: Some(Arc::from(&xmp[..])),
+        primary_xmp: None,
+        av1c: Some(Arc::from(&av1c[..])),
+    };
+    let gm_avif = encode_avif_with_gain_map(
+        &p3_img.spec,
+        &p3_img.data,
+        AvifEncodeOptions {
+            speed: 10,
+            ..AvifEncodeOptions::default()
+        },
+        Some(&gm),
+    )
+    .expect("encode gainmap avif");
+    fs::write(dir.join("sample_gainmap.avif"), &gm_avif).expect("write gm avif");
+    fs::write(dir.join("sample_gm_av1.bin"), &fake_av1).expect("write gm av1");
+    fs::write(dir.join("sample_gm_iso.bin"), &iso).expect("write gm iso");
+    fs::write(dir.join("sample_gm_xmp.bin"), xmp).expect("write gm xmp");
+
+    let corpus_dir = manifest_dir().join("../../fuzz/corpus/fuzz_decode");
+    fs::copy(
+        corpus_dir.join("valid_psd_rle.bin"),
+        dir.join("sample_psd.psd"),
+    )
+    .expect("copy psd");
+    fs::copy(
+        corpus_dir.join("raw_nef_packed12_be.bin"),
+        dir.join("sample_raw.nef"),
+    )
+    .expect("copy nef");
 }
 
 #[test]

@@ -740,3 +740,105 @@ fn repr_c_op_layout_is_compact() {
     assert_eq!(offset_of!(LibimgOp, border), 4);
     assert_eq!(offset_of!(LibimgOp, params), 8);
 }
+
+#[test]
+fn m6_color_space_layout_and_empty_metadata_pointers() {
+    use libimg::core::{AlphaMode, Cicp, ColorInfo, Primaries, TransferFn};
+    use std::sync::Arc;
+
+    assert_eq!(size_of::<LibimgColorSpace>(), 20);
+    assert_eq!(align_of::<LibimgColorSpace>(), 4);
+    assert_eq!(offset_of!(LibimgColorSpace, primaries), 0);
+    assert_eq!(offset_of!(LibimgColorSpace, transfer), 4);
+    assert_eq!(offset_of!(LibimgColorSpace, alpha), 8);
+    assert_eq!(offset_of!(LibimgColorSpace, has_cicp), 12);
+    assert_eq!(offset_of!(LibimgColorSpace, has_icc_profile), 17);
+    assert_eq!(offset_of!(LibimgColorSpace, reserved), 18);
+
+    for (src, dst) in [
+        (Primaries::Unspecified, LibimgPrimaries::Unspecified),
+        (Primaries::Srgb, LibimgPrimaries::Srgb),
+        (Primaries::DisplayP3, LibimgPrimaries::DisplayP3),
+        (Primaries::Rec2020, LibimgPrimaries::Rec2020),
+        (Primaries::AdobeRgb, LibimgPrimaries::AdobeRgb),
+        (Primaries::ProPhotoRgb, LibimgPrimaries::ProPhotoRgb),
+        (Primaries::Xyz, LibimgPrimaries::Xyz),
+        (Primaries::Custom(42), LibimgPrimaries::Custom),
+    ] {
+        assert_eq!(LibimgPrimaries::from(src), dst);
+    }
+    for (src, dst) in [
+        (TransferFn::Unspecified, LibimgTransferFn::Unspecified),
+        (TransferFn::Srgb, LibimgTransferFn::Srgb),
+        (TransferFn::Linear, LibimgTransferFn::Linear),
+        (TransferFn::Pq, LibimgTransferFn::Pq),
+        (TransferFn::Hlg, LibimgTransferFn::Hlg),
+        (TransferFn::Gamma22, LibimgTransferFn::Gamma22),
+        (TransferFn::Gamma24, LibimgTransferFn::Gamma24),
+        (TransferFn::Custom(7), LibimgTransferFn::Custom),
+    ] {
+        assert_eq!(LibimgTransferFn::from(src), dst);
+    }
+    for (src, dst) in [
+        (AlphaMode::Straight, LibimgAlphaMode::Straight),
+        (AlphaMode::Premultiplied, LibimgAlphaMode::Premultiplied),
+        (AlphaMode::Opaque, LibimgAlphaMode::Opaque),
+    ] {
+        assert_eq!(LibimgAlphaMode::from(src), dst);
+    }
+
+    // Empty ICC/EXIF slices yield NULL (never a dangling pointer) and zero out_len.
+    let mut spec = ImageSpec::new(1, 1, PixelFormat::RGBA8).expect("spec");
+    spec.color = ColorInfo {
+        primaries: Primaries::Rec2020,
+        transfer: TransferFn::Pq,
+        alpha: AlphaMode::Premultiplied,
+        cicp: Some(Cicp {
+            color_primaries: 9,
+            transfer_characteristics: 16,
+            matrix_coefficients: 0,
+            full_range: true,
+        }),
+        icc_profile: Some(Arc::from([].as_slice())),
+    };
+    spec.exif = Some(Arc::from([].as_slice()));
+    let handle = LibimgImage {
+        inner: DecodedImage {
+            spec,
+            capabilities: DecodeCapabilities::default(),
+            data: vec![1, 2, 3, 4],
+            gain_map: None,
+        },
+    };
+    let mut len = 99usize;
+    let mut cs = LibimgColorSpace::default();
+    let mut err: *mut c_char = ptr::null_mut();
+    // SAFETY: `&handle`, `&mut len`, `&mut cs`, and `&mut err` are live stack-allocated values.
+    unsafe {
+        assert!(libimg_image_icc_profile(&handle, &mut len).is_null());
+        assert_eq!(len, 0);
+        len = 77;
+        assert!(libimg_image_exif(&handle, &mut len).is_null());
+        assert_eq!(len, 0);
+        assert_eq!(
+            libimg_image_color_space(&handle, &mut cs, &mut err),
+            LibimgStatus::Ok
+        );
+    }
+    assert!(err.is_null());
+    assert_eq!(cs.primaries, LibimgPrimaries::Rec2020 as u32);
+    assert_eq!(cs.transfer, LibimgTransferFn::Pq as u32);
+    assert_eq!(cs.alpha, LibimgAlphaMode::Premultiplied as u32);
+    assert_eq!(cs.has_cicp, 1);
+    assert_eq!(
+        (
+            cs.cicp_primaries,
+            cs.cicp_transfer,
+            cs.cicp_matrix,
+            cs.cicp_full_range
+        ),
+        (9, 16, 0, 1)
+    );
+    assert_eq!(cs.has_icc_profile, 0);
+    assert_eq!(cs.reserved, [0, 0]);
+}

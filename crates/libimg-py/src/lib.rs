@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ::libimg::{
-    CodecFormat, CodecRegistry, DecodedImage, ImgContext, PreflightReport, ResourceBudget,
+    CodecFormat, CodecRegistry, DecodedImage, GainMap, ImgContext, PreflightReport, ResourceBudget,
     register_builtin_codecs,
 };
 use pyo3::ffi;
@@ -35,7 +35,8 @@ pub use pipeline::PyPipeline;
 use crate::buffer::{fill_image_buffer, release_image_buffer};
 use crate::convert::{
     apply_budget_kwargs, channel_layout_str, container_kind_str, extract_input_bytes,
-    img_err_to_py, parse_format, sample_type_str, validate_non_empty_path,
+    gain_map_image_format_str, gain_map_kind_str, img_err_to_py, parse_format, primaries_str,
+    sample_type_str, transfer_fn_str, validate_non_empty_path,
 };
 
 fn resolve_budget(budget: Option<&PyResourceBudget>) -> ResourceBudget {
@@ -332,6 +333,128 @@ impl PyPreflightReport {
         self.inner.chunks_or_boxes_inspected
     }
 
+    /// Optional EXIF/TIFF IFD0 display orientation (`1..=8`), or `None` if absent.
+    #[getter]
+    fn orientation(&self) -> Option<u16> {
+        self.inner.orientation.map(::libimg::Orientation::to_exif)
+    }
+
+    /// `True` when the container signals an ISO/TS 21496-1 or UltraHDR gain map.
+    #[getter]
+    fn has_gain_map(&self) -> bool {
+        self.inner.has_gain_map
+    }
+
+    fn __repr__(&self) -> String {
+        let w = self
+            .inner
+            .width
+            .map_or_else(|| "None".to_owned(), |v| v.to_string());
+        let h = self
+            .inner
+            .height
+            .map_or_else(|| "None".to_owned(), |v| v.to_string());
+        let orientation = self
+            .orientation()
+            .map_or_else(|| "None".to_owned(), |v| v.to_string());
+        let has_gain_map = if self.inner.has_gain_map {
+            "True"
+        } else {
+            "False"
+        };
+        format!(
+            "PreflightReport(container='{}', width={w}, height={h}, estimated_live_bytes={}, \
+             frames={}, progressive_scans={}, metadata_bytes={}, chunks_or_boxes_inspected={}, \
+             orientation={orientation}, has_gain_map={has_gain_map})",
+            container_kind_str(self.inner.container),
+            self.inner.estimated_live_bytes,
+            self.inner.frames,
+            self.inner.progressive_scans,
+            self.inner.metadata_bytes,
+            self.inner.chunks_or_boxes_inspected,
+        )
+    }
+}
+
+/// Preserved HDR gain-map payload extracted from a JPEG (MPF + ISO/TS 21496-1 / XMP `hdrgm`)
+/// or AVIF (`tmap` / `urn:com:photo:aux:hdrgainmap`) container.
+#[pyclass(name = "GainMap", module = "libimg", frozen, eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PyGainMap {
+    inner: GainMap,
+}
+
+#[pymethods]
+impl PyGainMap {
+    /// Gain-map signaling kind (`'iso_21496'`, `'ultra_hdr_xmp'`, or `'auxiliary'`).
+    #[getter]
+    fn kind(&self) -> &'static str {
+        gain_map_kind_str(self.inner.kind)
+    }
+
+    /// Encoded bitstream format of `image_data` (`'jpeg'` or `'av1'`).
+    #[getter]
+    fn image_format(&self) -> &'static str {
+        gain_map_image_format_str(self.inner.image_format)
+    }
+
+    /// Raw encoded secondary gain-map image bytes.
+    #[getter]
+    fn image_data<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.image_data)
+    }
+
+    /// Gain-map width in pixels, or `None` if unknown.
+    #[getter]
+    fn width(&self) -> Option<u32> {
+        self.inner.width
+    }
+
+    /// Gain-map height in pixels, or `None` if unknown.
+    #[getter]
+    fn height(&self) -> Option<u32> {
+        self.inner.height
+    }
+
+    /// Raw ISO/TS 21496-1 `GainMapMetadata` bytes, or `None`.
+    #[getter]
+    fn iso_21496<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inner.iso_21496.as_deref().map(|b| PyBytes::new(py, b))
+    }
+
+    /// Raw gain-map XMP packet bytes, or `None`.
+    #[getter]
+    fn xmp<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inner.xmp.as_deref().map(|b| PyBytes::new(py, b))
+    }
+
+    /// Optional primary-image XMP packet bytes, or `None`.
+    #[getter]
+    fn primary_xmp<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inner
+            .primary_xmp
+            .as_deref()
+            .map(|b| PyBytes::new(py, b))
+    }
+
+    /// Optional raw AVIF `av1C` codec configuration property bytes, or `None`.
+    #[getter]
+    fn av1c<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inner.av1c.as_deref().map(|b| PyBytes::new(py, b))
+    }
+
+    /// Total size of attached gain-map metadata blobs in bytes.
+    #[getter]
+    fn metadata_bytes(&self) -> u64 {
+        self.inner.metadata_bytes()
+    }
+
+    /// Total size of `image_data` plus attached gain-map metadata blobs in bytes.
+    #[getter]
+    fn total_bytes(&self) -> u64 {
+        self.inner.total_bytes()
+    }
+
     fn __repr__(&self) -> String {
         let w = self
             .inner
@@ -342,14 +465,10 @@ impl PyPreflightReport {
             .height
             .map_or_else(|| "None".to_owned(), |v| v.to_string());
         format!(
-            "PreflightReport(container='{}', width={w}, height={h}, estimated_live_bytes={}, \
-             frames={}, progressive_scans={}, metadata_bytes={}, chunks_or_boxes_inspected={})",
-            container_kind_str(self.inner.container),
-            self.inner.estimated_live_bytes,
-            self.inner.frames,
-            self.inner.progressive_scans,
-            self.inner.metadata_bytes,
-            self.inner.chunks_or_boxes_inspected,
+            "GainMap(kind='{}', image_format='{}', width={w}, height={h}, total_bytes={})",
+            self.kind(),
+            self.image_format(),
+            self.total_bytes(),
         )
     }
 }
@@ -435,6 +554,58 @@ impl PyImage {
         self.inner.frame_count()
     }
 
+    /// Embedded ICC profile bytes, or `None` if absent.
+    #[getter]
+    fn icc_profile<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inner
+            .spec()
+            .color
+            .icc_profile
+            .as_deref()
+            .map(|b| PyBytes::new(py, b))
+    }
+
+    /// Raw TIFF-headered EXIF metadata bytes, or `None` if absent.
+    #[getter]
+    fn exif<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inner.exif().map(|b| PyBytes::new(py, b))
+    }
+
+    /// Parsed EXIF display orientation (`1..=8`), or `None` if absent.
+    #[getter]
+    fn orientation(&self) -> Option<u16> {
+        self.inner.orientation().map(::libimg::Orientation::to_exif)
+    }
+
+    /// `True` when this image signals or carries an ISO/TS 21496-1 or UltraHDR gain map.
+    #[getter]
+    fn has_gain_map(&self) -> bool {
+        self.inner.spec().has_gain_map || self.inner.gain_map().is_some()
+    }
+
+    /// Preserved ISO/TS 21496-1 or UltraHDR [`GainMap`](PyGainMap) payload, or `None`.
+    #[getter]
+    fn gain_map(&self) -> Option<PyGainMap> {
+        self.inner
+            .gain_map()
+            .cloned()
+            .map(|inner| PyGainMap { inner })
+    }
+
+    /// Color primaries label (`'srgb'`, `'display_p3'`, `'rec2020'`, `'adobe_rgb'`,
+    /// `'pro_photo_rgb'`, `'xyz'`, `'unspecified'`, or `'custom'`).
+    #[getter]
+    fn color_primaries(&self) -> &'static str {
+        primaries_str(self.inner.spec().color.primaries)
+    }
+
+    /// Transfer function label (`'srgb'`, `'linear'`, `'pq'`, `'hlg'`, `'gamma22'`,
+    /// `'gamma24'`, `'unspecified'`, or `'custom'`).
+    #[getter]
+    fn transfer_function(&self) -> &'static str {
+        transfer_fn_str(self.inner.spec().color.transfer)
+    }
+
     /// Return a copy of the raw native-endian pixel buffer as Python `bytes`.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, self.inner.as_bytes())
@@ -510,8 +681,10 @@ impl PyImage {
 
 /// Return a sorted list of built-in codec IDs usable with `decode_as()`.
 ///
-/// Note that `'jpeg'` is decode-only, and headerless Bayer `'raw'` is excluded
-/// because it requires explicit unpack parameters.
+/// Note that `'jpeg'` and `'psd'` are decode-only. `'raw'` is excluded because
+/// headerless Bayer buffers require explicit unpack parameters; vendor camera
+/// RAW containers (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decode via `decode()`
+/// or `decode_as(..., "raw")` (or their extension alias).
 #[pyfunction]
 fn supported_formats() -> PyResult<Vec<String>> {
     let mut registry = CodecRegistry::new();
@@ -624,6 +797,7 @@ fn libimg(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyResourceBudget>()?;
     m.add_class::<PyPreflightReport>()?;
+    m.add_class::<PyGainMap>()?;
     m.add_class::<PyImage>()?;
     m.add_class::<PyPipeline>()?;
     m.add_function(wrap_pyfunction!(supported_formats, m)?)?;

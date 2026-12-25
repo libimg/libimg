@@ -41,9 +41,25 @@ impl ImgContext {
     ///
     /// Resident sources (`as_slice() == Some(_)`) are inspected zero-copy; non-slice sources are
     /// wrapped in [`MeteredSource`] and read at most [`crate::codec::PREFLIGHT_HEADER_WINDOW`]
-    /// bytes (clamped to `self.budget.max_bytes_read`).
+    /// bytes (clamped to `self.budget.max_bytes_read`). When a registered
+    /// [`crate::CodecPlugin`] outranks any matching built-in decoder on the inspected slice or
+    /// header window, its preflight is invoked and validated against `self.budget`.
     pub fn probe_source<S: ByteSource + ?Sized>(&self, source: &S) -> ImgResult<PreflightReport> {
-        probe_source_with_budget(source, &self.budget)
+        if !self.has_plugins() {
+            return probe_source_with_budget(source, &self.budget);
+        }
+        self.budget.validate()?;
+        check_source_known_len(source, &self.budget)?;
+        if let Some(slice) = source.as_slice() {
+            return self.probe(slice);
+        }
+        let metered = MeteredSource::with_budget(BorrowSource(source), self.budget.clone());
+        let (head, _is_complete, preflight) =
+            read_preflight_head(&metered, source.len(), &self.budget)?;
+        if let Some(plugin) = self.winning_plugin_for(preflight.container, &head) {
+            return self.preflight_with_plugin(plugin, &head);
+        }
+        Ok(preflight)
     }
 
     /// Decode from any [`ByteSource`] wrapped in [`MeteredSource`] under `self.budget`,
@@ -152,14 +168,12 @@ impl ImgContext {
             return self.decode_bytes(&full);
         }
 
-        #[cfg(not(any(
-            feature = "png",
-            feature = "pnm",
-            feature = "qoi",
-            feature = "farbfeld",
-            feature = "tiff"
-        )))]
-        let _ = preflight;
+        // Reject oversized plugin headers before buffering the remainder of a > 64 KiB source.
+        if self.has_plugins()
+            && let Some(plugin) = self.winning_plugin_for(preflight.container, &head)
+        {
+            self.preflight_with_plugin(plugin, &head)?;
+        }
 
         let full = read_source_bounded_from(metered, &self.budget, head)?;
         self.decode_bytes(&full)
@@ -191,7 +205,9 @@ impl ImgContext {
             ContainerKind::Farbfeld => CodecFormat::Farbfeld,
             _ => return None,
         };
-        (self.resolve_probed_format(head) == Some(candidate)).then_some(candidate)
+        (self.resolve_probed_format(head) == Some(candidate)
+            && !self.plugin_may_override_builtin(candidate.id(), head))
+        .then_some(candidate)
     }
 
     #[cfg(feature = "tiff")]
@@ -208,9 +224,7 @@ impl ImgContext {
         {
             return false;
         }
-        #[cfg(not(any(feature = "dng", feature = "raw")))]
-        let _ = head;
-        self.codec_can_decode("tiff")
+        self.builtin_can_decode("tiff") && !self.plugin_may_override_builtin("tiff", head)
     }
 }
 

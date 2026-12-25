@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use libimg_core::{ImageSpec, ImgError, ImgResult, Orientation, ResourceBudget};
-use libimg_raw::{CameraRawMetadata, CameraRegistry, DevelopParams};
+use libimg_raw::{CameraProfile, CameraRawMetadata, CameraRegistry, DevelopParams};
 
 use crate::{ContainerKind, DecodedImage, preflight};
 
@@ -29,6 +29,28 @@ pub fn decode_camera_raw_with_registry(
     registry: &CameraRegistry,
     budget: &ResourceBudget,
 ) -> ImgResult<DecodedImage> {
+    decode_camera_raw_with_resolver(src, budget, |meta| registry.lookup_for_raw(meta))
+}
+
+/// Decode and develop a vendor camera RAW container using an explicit fallback
+/// [`CameraProfile`] when `fallback` is `Some`, or the built-in clean-room [`CameraRegistry`]
+/// when `fallback` is `None`.
+pub fn decode_camera_raw_with_profile(
+    src: &[u8],
+    fallback: Option<&CameraProfile>,
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
+    match fallback {
+        Some(profile) => decode_camera_raw_with_resolver(src, budget, |_| Some(profile)),
+        None => decode_camera_raw(src, budget),
+    }
+}
+
+fn decode_camera_raw_with_resolver<'a>(
+    src: &[u8],
+    budget: &ResourceBudget,
+    resolve: impl FnOnce(&CameraRawMetadata) -> Option<&'a CameraProfile>,
+) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
     if !matches!(report.container, ContainerKind::Raw | ContainerKind::Tiff) {
         return Err(ImgError::malformed(
@@ -40,7 +62,7 @@ pub fn decode_camera_raw_with_registry(
         ));
     }
     let raw = libimg_raw::decode_camera_raw(src, budget)?;
-    let fallback = registry.lookup_for_raw(&raw.metadata);
+    let fallback = resolve(&raw.metadata);
     let params = DevelopParams::from_camera_raw_metadata(&raw.metadata, fallback)?;
     let (mut spec, caps, data) = libimg_raw::develop_raw(&raw.mosaic, &params, budget)?;
     attach_raw_exif(src, report.container, &raw.metadata, &mut spec, budget)?;
