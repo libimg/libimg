@@ -1,0 +1,17 @@
+id = "raf_generic_xtrans"
+make = "FUJIFILM"
+model = "Generic RAF X-Trans"
+unique_camera_model = "FUJIFILM Generic RAF X-Trans"
+cfa_pattern = "x_trans6x6"
+xtrans_pattern = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG"
+bit_depth = 14
+black_level = [0.0, 0.0, 0.0, 0.0]
+white_level = [16383.0, 16383.0, 16383.0, 16383.0]
+as_shot_neutral = [1.0, 1.0, 1.0]
+calibration_illuminant1 = 21
+# Clean-room identity CIE XYZ -> camera matrix (neutral [1,1,1] adapts cleanly to D65 sRGB)
+color_matrix_1 = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+]

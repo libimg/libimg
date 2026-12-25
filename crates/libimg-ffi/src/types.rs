@@ -155,6 +155,8 @@ pub enum LibimgContainerKind {
     Dds = 16,
     /// Adobe Photoshop PSD / PSB.
     Psd = 17,
+    /// Non-TIFF vendor camera RAW container (ORF / RW2 / RAF).
+    Raw = 18,
 }
 
 impl From<ContainerKind> for LibimgContainerKind {
@@ -178,6 +180,7 @@ impl From<ContainerKind> for LibimgContainerKind {
             ContainerKind::Farbfeld => Self::Farbfeld,
             ContainerKind::Dds => Self::Dds,
             ContainerKind::Psd => Self::Psd,
+            ContainerKind::Raw => Self::Raw,
         }
     }
 }

@@ -769,20 +769,22 @@ mod all_formats {
     use super::*;
     use libimg_codec::{
         AvifBitDepth, AvifEncodeOptions, CodecFormat, GifDisposal, GifFrameInput, IcoEntryInput,
-        IcoPayloadFormat, decode_avif, decode_bmp, decode_dds, decode_dng, decode_exr,
-        decode_farbfeld, decode_gif, decode_gif_frames, decode_hdr, decode_ico, decode_ico_entries,
-        decode_jpeg, decode_png, decode_pnm, decode_psd, decode_qoi, decode_tga, decode_tiff,
-        decode_tiff_pages, decode_webp, decode_webp_frames, encode_avif_with_options, encode_bmp,
-        encode_dds, encode_exr, encode_farbfeld, encode_gif_frames, encode_hdr, encode_ico_entries,
-        encode_pam, encode_png, encode_pnm, encode_qoi, encode_tga, encode_tiff, encode_webp,
+        IcoPayloadFormat, decode_avif, decode_bmp, decode_camera_raw, decode_dds, decode_dng,
+        decode_exr, decode_farbfeld, decode_gif, decode_gif_frames, decode_hdr, decode_ico,
+        decode_ico_entries, decode_jpeg, decode_png, decode_pnm, decode_psd, decode_qoi,
+        decode_tga, decode_tiff, decode_tiff_pages, decode_webp, decode_webp_frames,
+        encode_avif_with_options, encode_bmp, encode_dds, encode_exr, encode_farbfeld,
+        encode_gif_frames, encode_hdr, encode_ico_entries, encode_pam, encode_png, encode_pnm,
+        encode_qoi, encode_tga, encode_tiff, encode_webp,
     };
     use libimg_core::{BitDepth, CfaPattern, ImageSpec, PixelFormat};
     use libimg_io::SliceSource;
     use libimg_raw::{
         CameraProfile, DemosaicAlgorithm, DevelopParams, DngCompression, DngEndianness,
         DngMetadata, DngWriteOptions, RawMosaicBuffer, RawPackFormat, RawUnpackParams,
-        decode_dng_roi_source, decode_dng_source, develop_raw, encode_dng, looks_like_dng,
-        preflight_dng_source, unpack_raw_bayer,
+        decode_camera_raw_source, decode_dng_roi_source, decode_dng_source, develop_raw,
+        encode_dng, looks_like_camera_raw, looks_like_dng, preflight_camera_raw_prefix,
+        preflight_camera_raw_source, preflight_dng_source, unpack_raw_bayer,
     };
     use libimg_test::containers::{JpegMode, JpegSubsampling, encode_jpeg_synthetic};
     use libimg_test::fuzz::truncate_bytes;
@@ -818,7 +820,7 @@ mod all_formats {
             CodecFormat::Farbfeld => decode_farbfeld(bytes, budget),
             CodecFormat::Dds => decode_dds(bytes, budget),
             CodecFormat::Psd => decode_psd(bytes, budget),
-            CodecFormat::Raw => unreachable!("headerless RAW tested via unpack_raw_bayer"),
+            CodecFormat::Raw => decode_camera_raw(bytes, budget),
         }
     }
 
@@ -1311,6 +1313,7 @@ mod all_formats {
             CodecFormat::Farbfeld,
             CodecFormat::Dds,
             CodecFormat::Psd,
+            CodecFormat::Raw,
         ];
 
         for (name, bytes) in read_corpus_dir("fuzz_decode") {
@@ -1353,6 +1356,7 @@ mod all_formats {
                 for algo in [
                     DemosaicAlgorithm::Bilinear,
                     DemosaicAlgorithm::MalvarHeCutler,
+                    DemosaicAlgorithm::Rcd,
                 ] {
                     if let Ok(mut p) = DevelopParams::from_dng_metadata(&dng.metadata, None) {
                         p.algorithm = algo;
@@ -1364,6 +1368,57 @@ mod all_formats {
                 }
             }
             if let Ok(img) = decode_dng(&bytes, &budget) {
+                assert_decoded_within_budget(&img, &budget, &name);
+            }
+            let _ = looks_like_camera_raw(&bytes);
+            for b in [&budget, &tight] {
+                if let Ok(meta) = preflight_camera_raw_source(&src, b) {
+                    assert!(meta.width > 0 && meta.width <= b.max_width, "{name}");
+                    assert!(meta.height > 0 && meta.height <= b.max_height, "{name}");
+                    assert!(
+                        u64::from(meta.width) * u64::from(meta.height) <= b.max_pixels,
+                        "{name}"
+                    );
+                    assert!(meta.estimated_live_bytes <= b.max_live_bytes, "{name}");
+                    assert!(meta.metadata_bytes <= b.max_metadata_bytes, "{name}");
+                    assert!(meta.frames <= b.max_frames, "{name}");
+                }
+                if let Ok(pre) = preflight_camera_raw_prefix(&bytes, false, b) {
+                    if let (Some(w), Some(h)) = (pre.width, pre.height) {
+                        assert!(w > 0 && w <= b.max_width, "{name}");
+                        assert!(h > 0 && h <= b.max_height, "{name}");
+                        assert!(u64::from(w) * u64::from(h) <= b.max_pixels, "{name}");
+                    }
+                    assert!(pre.estimated_live_bytes <= b.max_live_bytes, "{name}");
+                    assert!(pre.metadata_bytes <= b.max_metadata_bytes, "{name}");
+                }
+            }
+            if let Ok(raw) = decode_camera_raw_source(&src, &budget) {
+                let algos: &[DemosaicAlgorithm] =
+                    if raw.metadata.cfa_pattern == CfaPattern::XTrans6x6 {
+                        &[
+                            DemosaicAlgorithm::XTransBilinear,
+                            DemosaicAlgorithm::XTransDirectional,
+                        ]
+                    } else {
+                        &[
+                            DemosaicAlgorithm::Bilinear,
+                            DemosaicAlgorithm::MalvarHeCutler,
+                            DemosaicAlgorithm::Rcd,
+                        ]
+                    };
+                for &algo in algos {
+                    if let Ok(mut p) = DevelopParams::from_camera_raw_metadata(&raw.metadata, None)
+                    {
+                        p.algorithm = algo;
+                        if let Ok((spec, _, out)) = develop_raw(&raw.mosaic, &p, &budget) {
+                            assert_eq!(out.len(), spec.buffer_bytes().unwrap(), "{name}");
+                            assert!((out.len() as u64) <= budget.max_live_bytes, "{name}");
+                        }
+                    }
+                }
+            }
+            if let Ok(img) = decode_camera_raw(&bytes, &budget) {
                 assert_decoded_within_budget(&img, &budget, &name);
             }
             if let Some((&0x7E, rest)) = bytes.split_first()

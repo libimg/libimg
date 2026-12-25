@@ -13,7 +13,7 @@ use libimg_fuzz::{
     assert_decoded_within_budget, fuzz_budget, sanitize_interrupt_every,
 };
 use libimg_io::StreamSource;
-use libimg_raw::looks_like_dng;
+use libimg_raw::{looks_like_camera_raw, looks_like_dng};
 
 #[derive(Debug)]
 struct StreamFuzzInput<'a> {
@@ -292,13 +292,15 @@ fuzz_target!(|input: StreamFuzzInput<'_>| -> Corpus {
     // 4. Direct seekable open_seekable_stream_decoder (PNG / PNM / QOI / strip TIFF).
     let seek_reader = ScheduledSeekReader::new(payload, schedule, interrupt_every);
     if let Ok(mut dec) = open_seekable_stream_decoder(seek_reader, &budget) {
-        let is_dng = looks_like_dng(payload)
+        let is_dng_or_raw = looks_like_dng(payload)
+            || looks_like_camera_raw(payload)
             || matches!(
                 &dec,
-                SeekableStreamRowDecoder::Tiff(tiff_dec) if tiff_dec.has_dng_version()
+                SeekableStreamRowDecoder::Tiff(tiff_dec)
+                    if tiff_dec.has_dng_version() || tiff_dec.has_camera_raw_hint()
             );
         if let Ok((spec, Some(pixels))) = drain_row_decoder(&mut dec, strip_rows, &budget)
-            && !is_dng
+            && !is_dng_or_raw
             && let Ok(ref expected) = slice_res
         {
             assert_eq!(

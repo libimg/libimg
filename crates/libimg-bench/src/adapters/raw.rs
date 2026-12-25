@@ -209,6 +209,7 @@ fn resolve_camera_profile_from_tuning(
             model: "sRGB-Identity".to_string(),
             unique_camera_model: None,
             cfa_pattern: libimg::CfaPattern::Rggb,
+            xtrans_pattern: None,
             bit_depth: 16,
             black_level: [0.0; 4],
             white_level: [65535.0; 4],

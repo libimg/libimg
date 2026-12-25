@@ -1364,3 +1364,651 @@ fn raw_dng_tiff_preview_and_optional_magick_diff() {
     }
     eprintln!("[magick dng oracle] verified preview + {verified} RAW develop cases");
 }
+
+// ---------------------------------------------------------------------------
+// M6 Step 4: RCD Bayer demosaicing, X-Trans 6x6 demosaicing & CameraRegistry
+// ---------------------------------------------------------------------------
+
+mod m6_rcd_xtrans_and_cameras {
+    use std::path::PathBuf;
+
+    use libimg_core::{BitDepth, CfaPattern, ImgError, ResourceBudget};
+    use libimg_raw::{
+        CameraProfile, CameraRawFormat, CameraRawMetadata, CameraRegistry, CfaChannel,
+        DemosaicAlgorithm, DevelopParams, RawMosaicBuffer, RawPackFormat, RawUnpackParams,
+        XTransPattern, bayer_channel_at, camera_wb_to_linear_srgb, demosaic_bayer, demosaic_cfa,
+        demosaic_xtrans, develop_raw, develop_raw_pixels, pack_raw_bayer, unpack_raw_bayer,
+        unpack_raw_xtrans, validate_cfa_pattern,
+    };
+    use libimg_test::generators::SplitMix64;
+
+    use super::ALL_BAYER;
+
+    fn sample_bayer_scene<F>(w: u32, h: u32, pattern: CfaPattern, scene: F) -> RawMosaicBuffer
+    where
+        F: Fn(u32, u32) -> [f32; 3],
+    {
+        let mut samples = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let rgb = scene(x, y);
+                let ch = bayer_channel_at(pattern, x, y).unwrap().rgb_index();
+                let v = (rgb[ch].clamp(0.0, 1.0) * 16383.0).round() as u16;
+                samples.push(v);
+            }
+        }
+        RawMosaicBuffer::new(w, h, pattern, BitDepth::new(14).unwrap(), samples).unwrap()
+    }
+
+    fn sample_xtrans_scene<F>(w: u32, h: u32, xp: XTransPattern, scene: F) -> RawMosaicBuffer
+    where
+        F: Fn(u32, u32) -> [f32; 3],
+    {
+        let mut samples = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let rgb = scene(x, y);
+                let ch = xp.channel_at(x, y).rgb_index();
+                let v = (rgb[ch].clamp(0.0, 1.0) * 16383.0).round() as u16;
+                samples.push(v);
+            }
+        }
+        RawMosaicBuffer::new_xtrans(w, h, xp, BitDepth::new(14).unwrap(), samples).unwrap()
+    }
+
+    fn interior_rmse<F>(out: &[[f32; 4]], w: u32, h: u32, margin: u32, scene: F) -> f64
+    where
+        F: Fn(u32, u32) -> [f32; 3],
+    {
+        let mut sum_sq = 0.0f64;
+        let mut count = 0u64;
+        for y in margin..(h - margin) {
+            for x in margin..(w - margin) {
+                let got = out[(y * w + x) as usize];
+                let want = scene(x, y);
+                for c in 0..3 {
+                    assert!(got[c].is_finite(), "non-finite pixel at ({x},{y}) ch {c}");
+                    let d = f64::from(got[c] - want[c]);
+                    sum_sq += d * d;
+                    count += 1;
+                }
+                assert_eq!(got[3], 1.0);
+            }
+        }
+        (sum_sq / count as f64).sqrt()
+    }
+
+    fn assert_all_finite_alpha_one(out: &[[f32; 4]], label: &str) {
+        for (idx, px) in out.iter().enumerate() {
+            for c in 0..3 {
+                assert!(
+                    px[c].is_finite(),
+                    "{label}: non-finite at idx={idx} ch={c}: {px:?}"
+                );
+            }
+            assert_eq!(px[3], 1.0, "{label}: alpha != 1 at idx={idx}");
+        }
+    }
+
+    #[test]
+    fn rcd_exact_on_flat_and_constant_color_all_bayer_phases() {
+        let budget = ResourceBudget::default();
+        let colors = [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.5, 0.5, 0.5],
+            [1.0 / 16383.0, 2.0 / 16383.0, 1.0 / 16383.0],
+            [0.8, 0.35, 0.15],
+            [0.12, 0.65, 0.9],
+            [0.9, 0.0, 0.0],
+            [0.0, 0.75, 0.0],
+            [0.0, 0.0, 0.85],
+        ];
+        for pattern in ALL_BAYER {
+            for rgb in colors {
+                let mosaic = sample_bayer_scene(16, 16, pattern, |_, _| rgb);
+                let out = demosaic_bayer(&mosaic, DemosaicAlgorithm::Rcd, &budget).unwrap();
+                assert_eq!(out.len(), 256);
+                assert_all_finite_alpha_one(&out, "rcd_flat");
+                for (i, px) in out.iter().enumerate() {
+                    for c in 0..3 {
+                        assert!(
+                            (px[c] - rgb[c]).abs() < 2e-3,
+                            "pattern={pattern:?} rgb={rgb:?} idx={i} ch={c}: got {} want {}",
+                            px[c],
+                            rgb[c]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rcd_outperforms_bilinear_on_high_frequency_bayer_edges() {
+        let budget = ResourceBudget::default();
+        let (w, h) = (48u32, 48u32);
+
+        // 1. Sharp vertical + horizontal step edges & fine 2-px luminance/tinted grating.
+        let vh_edges = |x: u32, y: u32| -> [f32; 3] {
+            let luma = if y < 24 {
+                if (x / 2).is_multiple_of(2) {
+                    0.85
+                } else {
+                    0.15
+                }
+            } else if (y / 2).is_multiple_of(2) {
+                0.82
+            } else {
+                0.18
+            };
+            [luma * 0.95, luma, luma * 0.80]
+        };
+        // 2. Single sharp vertical/horizontal cross with colored contrast (constant hue ratio).
+        let cross_edge = |x: u32, y: u32| -> [f32; 3] {
+            let luma = if (x < 24) ^ (y < 24) { 0.9 } else { 0.2 };
+            [luma, luma * 0.85, luma * 0.65]
+        };
+        // 3. Diagonal high-frequency grating (45 deg).
+        let diag_edges = |x: u32, y: u32| -> [f32; 3] {
+            let luma = if ((x + y) / 3).is_multiple_of(2) {
+                0.85
+            } else {
+                0.20
+            };
+            [luma * 0.9, luma, luma * 0.75]
+        };
+        // 4. Radial zone-plate (aliasing / high-frequency circular rings).
+        let zone_plate = |x: u32, y: u32| -> [f32; 3] {
+            let dx = x as f32 - 23.5;
+            let dy = y as f32 - 23.5;
+            let r2 = dx * dx + dy * dy;
+            let luma = 0.5 + 0.35 * (0.045 * r2).cos();
+            [luma * 0.92, luma, luma * 0.85]
+        };
+
+        type SceneFn = fn(u32, u32) -> [f32; 3];
+        let scenes: [(&str, SceneFn, f64); 4] = [
+            ("vh_grating", vh_edges, 0.75),
+            ("cross_edge", cross_edge, 0.80),
+            ("diag_grating", diag_edges, 0.95),
+            ("zone_plate", zone_plate, 0.85),
+        ];
+
+        for pattern in ALL_BAYER {
+            for (name, scene, max_ratio) in scenes {
+                let mosaic = sample_bayer_scene(w, h, pattern, scene);
+                let bil = demosaic_bayer(&mosaic, DemosaicAlgorithm::Bilinear, &budget).unwrap();
+                let rcd = demosaic_bayer(&mosaic, DemosaicAlgorithm::Rcd, &budget).unwrap();
+                let rmse_bil = interior_rmse(&bil, w, h, 6, scene);
+                let rmse_rcd = interior_rmse(&rcd, w, h, 6, scene);
+                assert!(
+                    rmse_rcd < rmse_bil * max_ratio,
+                    "RCD should beat Bilinear on {name} ({pattern:?}): rcd={rmse_rcd:.5} bil={rmse_bil:.5} ratio={:.3} (limit {max_ratio})",
+                    rmse_rcd / rmse_bil
+                );
+            }
+        }
+
+        // Also verify `develop_raw` with RCD handles clamp_output=true/false and over-white/below-black.
+        let mosaic = RawMosaicBuffer::new(
+            8,
+            8,
+            CfaPattern::Rggb,
+            BitDepth::new(14).unwrap(),
+            (0..64u16)
+                .map(|i| if i % 2 == 0 { 10 } else { 16000 })
+                .collect(),
+        )
+        .unwrap();
+        let mut params = DevelopParams::from_mosaic(&mosaic);
+        params.algorithm = DemosaicAlgorithm::Rcd;
+        params.black_level = [200.0; 4];
+        params.white_level = [8000.0; 4];
+        params.clamp_output = true;
+        let clamped = develop_raw_pixels(&mosaic, &params, &budget).unwrap();
+        for px in &clamped {
+            for c in 0..3 {
+                assert!((0.0..=1.0).contains(&px[c]), "clamped out of [0,1]: {px:?}");
+            }
+        }
+        params.clamp_output = false;
+        let unclamped = develop_raw_pixels(&mosaic, &params, &budget).unwrap();
+        assert_all_finite_alpha_one(&unclamped, "rcd_unclamped");
+        assert!(
+            unclamped
+                .iter()
+                .any(|px| px[0] > 1.0 || px[1] > 1.0 || px[2] > 1.0),
+            "expected over-white headroom when clamp_output=false"
+        );
+    }
+
+    #[test]
+    fn rcd_tiny_and_odd_boundaries_and_budget() {
+        let budget = ResourceBudget::default();
+        let dims = [
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (2, 2),
+            (3, 3),
+            (1, 7),
+            (7, 1),
+            (5, 3),
+            (9, 5),
+        ];
+        let mut rng = SplitMix64::new(0x6907_0001);
+        for pattern in ALL_BAYER {
+            for (w, h) in dims {
+                let samples: Vec<u16> = (0..(w * h))
+                    .map(|_| (rng.next_u64() & 0x3FFF) as u16)
+                    .collect();
+                let mosaic =
+                    RawMosaicBuffer::new(w, h, pattern, BitDepth::new(14).unwrap(), samples)
+                        .unwrap();
+                let out = demosaic_cfa(&mosaic, DemosaicAlgorithm::Rcd, &budget).unwrap();
+                assert_eq!(out.len(), (w * h) as usize);
+                assert_all_finite_alpha_one(&out, &format!("rcd_{pattern:?}_{w}x{h}"));
+            }
+        }
+
+        // RCD requires 24 B/px (4 norm + 4 vh_dir + 16 RGBA f32), vs 20 B/px for Bilinear.
+        let (w, h) = (10u32, 10u32);
+        let mosaic = sample_bayer_scene(w, h, CfaPattern::Rggb, |_, _| [0.4, 0.5, 0.6]);
+        let tight_20 = ResourceBudget {
+            max_live_bytes: 100 * 20,
+            max_total_bytes: 100 * 20,
+            ..ResourceBudget::default()
+        };
+        assert!(demosaic_bayer(&mosaic, DemosaicAlgorithm::Bilinear, &tight_20).is_ok());
+        assert!(matches!(
+            demosaic_bayer(&mosaic, DemosaicAlgorithm::Rcd, &tight_20),
+            Err(ImgError::BudgetExceeded { .. })
+        ));
+        let exact_24 = ResourceBudget {
+            max_live_bytes: 100 * 24,
+            max_total_bytes: 100 * 24,
+            ..ResourceBudget::default()
+        };
+        assert!(demosaic_bayer(&mosaic, DemosaicAlgorithm::Rcd, &exact_24).is_ok());
+    }
+
+    #[test]
+    fn xtrans_pattern_validation_all_36_phases_and_unpack_roundtrip() {
+        let std_xp = XTransPattern::STANDARD;
+        std_xp.validate().unwrap();
+        let mut counts = [0usize; 3];
+        for &ch in std_xp.cells() {
+            counts[ch.rgb_index()] += 1;
+        }
+        assert_eq!(counts, [8, 20, 8], "standard X-Trans has 8R, 20G, 8B");
+        for i in 0..6u32 {
+            let mut row_seen = [false; 3];
+            let mut col_seen = [false; 3];
+            for j in 0..6u32 {
+                row_seen[std_xp.channel_at(j, i).rgb_index()] = true;
+                col_seen[std_xp.channel_at(i, j).rgb_index()] = true;
+            }
+            assert_eq!(row_seen, [true; 3], "row {i} missing RGB");
+            assert_eq!(col_seen, [true; 3], "col {i} missing RGB");
+        }
+
+        let s = std_xp.to_pattern_string();
+        assert_eq!(s.len(), 36);
+        assert_eq!(XTransPattern::from_pattern_str(&s).unwrap(), std_xp);
+        assert!(XTransPattern::from_pattern_str("RGB").is_err());
+        assert!(XTransPattern::from_pattern_str(&"G".repeat(36)).is_err());
+        assert!(XTransPattern::from_pattern_str(&"RG".repeat(18)).is_err());
+        assert!(XTransPattern::from_pattern_str(&format!("X{}", &s[1..])).is_err());
+        assert!(XTransPattern::from_rgb_bytes(&[0u8; 35]).is_err());
+        assert!(XTransPattern::from_rgb_bytes(&[3u8; 36]).is_err());
+        assert!(XTransPattern::new([CfaChannel::Red; 36]).is_err());
+
+        for oy in 0..6u32 {
+            for ox in 0..6u32 {
+                let sh = std_xp.shifted(ox, oy);
+                assert_eq!(sh, std_xp.shifted(ox + 6, oy + 12));
+                for y in 0..12u32 {
+                    for x in 0..12u32 {
+                        assert_eq!(sh.channel_at(x, y), std_xp.channel_at(x + ox, y + oy));
+                    }
+                }
+            }
+        }
+
+        // Compatibility checks between CFA patterns and DemosaicAlgorithm.
+        assert!(validate_cfa_pattern(CfaPattern::XTrans6x6).is_ok());
+        assert!(validate_cfa_pattern(CfaPattern::FourColor).is_err());
+        assert_eq!(
+            DemosaicAlgorithm::default_for_pattern(CfaPattern::XTrans6x6),
+            DemosaicAlgorithm::XTransDirectional
+        );
+        for bayer_algo in [
+            DemosaicAlgorithm::Bilinear,
+            DemosaicAlgorithm::MalvarHeCutler,
+            DemosaicAlgorithm::Rcd,
+        ] {
+            assert!(bayer_algo.validate_for_pattern(CfaPattern::Rggb).is_ok());
+            assert!(
+                bayer_algo
+                    .validate_for_pattern(CfaPattern::XTrans6x6)
+                    .is_err()
+            );
+        }
+        for xt_algo in [
+            DemosaicAlgorithm::XTransBilinear,
+            DemosaicAlgorithm::XTransDirectional,
+        ] {
+            assert!(xt_algo.validate_for_pattern(CfaPattern::XTrans6x6).is_ok());
+            assert!(xt_algo.validate_for_pattern(CfaPattern::Rggb).is_err());
+            assert!(xt_algo.validate_for_pattern(CfaPattern::FourColor).is_err());
+        }
+
+        // Unpack/pack round-trip for X-Trans across 12/14/16-bit LE & BE.
+        let budget = ResourceBudget::default();
+        let phase = std_xp.shifted(3, 5);
+        let packs = [
+            (RawPackFormat::Packed12Le, 12u8),
+            (RawPackFormat::Packed12Be, 12u8),
+            (RawPackFormat::Packed14Le, 14u8),
+            (RawPackFormat::Packed14Be, 14u8),
+            (RawPackFormat::Unpacked16Le { bit_depth: 16 }, 16u8),
+            (RawPackFormat::Unpacked16Be { bit_depth: 14 }, 14u8),
+        ];
+        for (pack, bits) in packs {
+            let mask = u16::MAX >> (16 - bits);
+            let samples: Vec<u16> = (0..(13 * 7u32))
+                .map(|i| ((i * 977 + 13) as u16) & mask)
+                .collect();
+            let src_m = RawMosaicBuffer::new_xtrans(
+                13,
+                7,
+                phase,
+                BitDepth::new(bits).unwrap(),
+                samples.clone(),
+            )
+            .unwrap();
+            let packed = pack_raw_bayer(&src_m, pack).unwrap();
+            let params = RawUnpackParams {
+                width: 13,
+                height: 7,
+                pattern: CfaPattern::XTrans6x6,
+                pack,
+                row_stride_bytes: None,
+            };
+            let unpacked = unpack_raw_xtrans(&packed, 13, 7, phase, pack, &budget).unwrap();
+            assert_eq!(unpacked.samples, samples, "pack={pack:?}");
+            assert_eq!(unpacked.xtrans_pattern(), Some(phase));
+            assert_eq!(unpacked.channel_at(4, 2).unwrap(), phase.channel_at(4, 2));
+            // `unpack_raw_bayer` continues to reject non-Bayer X-Trans.
+            assert!(unpack_raw_bayer(&packed, params, &budget).is_err());
+        }
+    }
+
+    #[test]
+    fn xtrans_demosaic_all_36_phases_edges_tiny_dims_and_custom_tile() {
+        let budget = ResourceBudget::default();
+        let algos = [
+            DemosaicAlgorithm::XTransBilinear,
+            DemosaicAlgorithm::XTransDirectional,
+        ];
+
+        // Flat constant-color recovery across all 36 shifted phases.
+        for oy in 0..6u32 {
+            for ox in 0..6u32 {
+                let xp = XTransPattern::STANDARD.shifted(ox, oy);
+                for rgb in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.75, 0.4, 0.2]] {
+                    let mosaic = sample_xtrans_scene(18, 18, xp, |_, _| rgb);
+                    for algo in algos {
+                        let out = demosaic_xtrans(&mosaic, algo, &budget).unwrap();
+                        assert_all_finite_alpha_one(&out, "xtrans_flat");
+                        for px in &out {
+                            for c in 0..3 {
+                                assert!(
+                                    (px[c] - rgb[c]).abs() < 2e-3,
+                                    "algo={algo:?} phase=({ox},{oy}) rgb={rgb:?}: got {px:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tiny/odd dimensions & arbitrary custom valid 6x6 tile (zero OOB/NaN/Inf).
+        let custom =
+            XTransPattern::from_pattern_str("RGBGRGGRGBGBBGRGRGRGBGBGGRGRGBBGBGRG").unwrap();
+        let mut rng = SplitMix64::new(0x6907_0002);
+        for (w, h) in [
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (2, 2),
+            (3, 3),
+            (5, 5),
+            (6, 6),
+            (7, 5),
+            (1, 12),
+            (12, 1),
+            (13, 11),
+        ] {
+            for xp in [XTransPattern::STANDARD.shifted(2, 4), custom] {
+                let samples: Vec<u16> = (0..(w * h))
+                    .map(|_| (rng.next_u64() & 0x3FFF) as u16)
+                    .collect();
+                let mosaic =
+                    RawMosaicBuffer::new_xtrans(w, h, xp, BitDepth::new(14).unwrap(), samples)
+                        .unwrap();
+                for algo in algos {
+                    let out = demosaic_cfa(&mosaic, algo, &budget).unwrap();
+                    assert_eq!(out.len(), (w * h) as usize);
+                    assert_all_finite_alpha_one(&out, &format!("{algo:?}_{w}x{h}"));
+                }
+            }
+        }
+
+        // Phase-shift equivariance: interior of a cropped & shifted mosaic matches full mosaic.
+        let scene = |x: u32, y: u32| -> [f32; 3] {
+            let l = if (x / 3 + y / 5).is_multiple_of(2) {
+                0.82
+            } else {
+                0.22
+            };
+            [l * 0.9, l, l * 0.7]
+        };
+        let full = sample_xtrans_scene(30, 30, XTransPattern::STANDARD, scene);
+        let (ox, oy) = (3u32, 2u32);
+        let (cw, ch) = (24u32, 24u32);
+        let cropped =
+            sample_xtrans_scene(cw, ch, XTransPattern::STANDARD.shifted(ox, oy), |x, y| {
+                scene(x + ox, y + oy)
+            });
+        for algo in algos {
+            let full_out = demosaic_xtrans(&full, algo, &budget).unwrap();
+            let crop_out = demosaic_xtrans(&cropped, algo, &budget).unwrap();
+            for y in 6..(ch - 6) {
+                for x in 6..(cw - 6) {
+                    let a = full_out[((y + oy) * 30 + (x + ox)) as usize];
+                    let b = crop_out[(y * cw + x) as usize];
+                    for c in 0..4 {
+                        assert!(
+                            (a[c] - b[c]).abs() < 1e-6,
+                            "phase equivariance mismatch {algo:?} at ({x},{y}): {a:?} vs {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Directional X-Trans beats XTransBilinear on sharp vertical/horizontal edges.
+        let edge_scene = |x: u32, y: u32| -> [f32; 3] {
+            let l = if y < 24 {
+                if (x / 3).is_multiple_of(2) {
+                    0.85
+                } else {
+                    0.18
+                }
+            } else if (y / 3).is_multiple_of(2) {
+                0.85
+            } else {
+                0.18
+            };
+            [l * 0.95, l, l * 0.8]
+        };
+        let m = sample_xtrans_scene(48, 48, XTransPattern::STANDARD, edge_scene);
+        let bil = demosaic_xtrans(&m, DemosaicAlgorithm::XTransBilinear, &budget).unwrap();
+        let dir = demosaic_xtrans(&m, DemosaicAlgorithm::XTransDirectional, &budget).unwrap();
+        let r_bil = interior_rmse(&bil, 48, 48, 6, edge_scene);
+        let r_dir = interior_rmse(&dir, 48, 48, 6, edge_scene);
+        assert!(
+            r_dir < r_bil,
+            "XTransDirectional should beat XTransBilinear: dir={r_dir:.5} bil={r_bil:.5}"
+        );
+
+        // `develop_raw` with `synthetic_xtrans_14bit` preserves D65 neutral and enforces budget.
+        let reg = CameraRegistry::with_builtin_defaults().unwrap();
+        let prof = reg.get("synthetic_xtrans_14bit").unwrap();
+        let params = DevelopParams::from_camera_profile(prof).unwrap();
+        assert_eq!(params.algorithm, DemosaicAlgorithm::XTransDirectional);
+        let span = 16383.0 - 256.0;
+        let neutral_m = sample_xtrans_scene(12, 12, XTransPattern::STANDARD, |_, _| {
+            [
+                (256.0 + 0.5 * prof.as_shot_neutral[0] * span) / 16383.0,
+                (256.0 + 0.5 * prof.as_shot_neutral[1] * span) / 16383.0,
+                (256.0 + 0.5 * prof.as_shot_neutral[2] * span) / 16383.0,
+            ]
+        });
+        let (spec, _caps, bytes) = develop_raw(&neutral_m, &params, &budget).unwrap();
+        assert_eq!(bytes.len(), spec.buffer_bytes().unwrap());
+        let center_off = (6 * 12 + 6) * 16;
+        let r = f32::from_ne_bytes(bytes[center_off..center_off + 4].try_into().unwrap());
+        let g = f32::from_ne_bytes(bytes[center_off + 4..center_off + 8].try_into().unwrap());
+        let b = f32::from_ne_bytes(bytes[center_off + 8..center_off + 12].try_into().unwrap());
+        assert!(
+            (r - g).abs() < 2e-3 && (g - b).abs() < 2e-3,
+            "neutral rgb=({r},{g},{b})"
+        );
+        let tiny_budget = ResourceBudget {
+            max_live_bytes: 100,
+            max_total_bytes: 100,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            develop_raw(&neutral_m, &params, &tiny_budget),
+            Err(ImgError::BudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn camera_registry_builtin_and_load_dir_all_m6_profiles() {
+        let builtin = CameraRegistry::with_builtin_defaults().unwrap();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../configs/cameras");
+        let mut from_disk = CameraRegistry::new();
+        let loaded = from_disk.load_dir(&dir).unwrap();
+        assert_eq!(loaded, builtin.len());
+        assert_eq!(builtin.len(), 10);
+
+        let expected_ids = [
+            "dng_generic_bayer",
+            "synthetic_apsc_14bit",
+            "cr2_generic_bayer",
+            "nef_generic_bayer",
+            "arw_generic_bayer",
+            "orf_generic_bayer",
+            "rw2_generic_bayer",
+            "raf_generic_bayer",
+            "raf_generic_xtrans",
+            "synthetic_xtrans_14bit",
+        ];
+        for id in expected_ids {
+            let bp = builtin
+                .get(id)
+                .unwrap_or_else(|| panic!("missing builtin {id}"));
+            let dp = from_disk
+                .get(id)
+                .unwrap_or_else(|| panic!("missing disk {id}"));
+            assert_eq!(bp, dp, "builtin vs disk mismatch for {id}");
+            bp.validate().unwrap();
+            let round = CameraProfile::from_toml_str(&bp.to_toml_string().unwrap()).unwrap();
+            assert_eq!(&round, bp, "TOML round-trip mismatch for {id}");
+
+            // WB-normalized neutral [1, 1, 1] maps to D65 linear sRGB [1, 1, 1].
+            let mat = camera_wb_to_linear_srgb(&bp.color_matrix_1, bp.as_shot_neutral).unwrap();
+            for (row_idx, row) in mat.iter().enumerate() {
+                let sum = row[0] + row[1] + row[2];
+                assert!(
+                    (sum - 1.0).abs() < 1e-4,
+                    "{id} row {row_idx} D65 white sum={sum}"
+                );
+            }
+        }
+
+        // Verify lookup_for_raw fallback vs exact lookup.
+        let mk_meta =
+            |format, cfa_pattern, make: Option<&str>, model: Option<&str>, unique: Option<&str>| {
+                CameraRawMetadata {
+                    format,
+                    width: 8,
+                    height: 8,
+                    bit_depth: BitDepth::new(14).unwrap(),
+                    cfa_pattern,
+                    xtrans_pattern: (cfa_pattern == CfaPattern::XTrans6x6)
+                        .then_some(XTransPattern::STANDARD),
+                    compression: 1,
+                    make: make.map(str::to_owned),
+                    model: model.map(str::to_owned),
+                    unique_camera_model: unique.map(str::to_owned),
+                    orientation: None,
+                    black_level: None,
+                    white_level: None,
+                    as_shot_neutral: None,
+                    color_matrix_1: None,
+                    calibration_illuminant1: None,
+                    estimated_live_bytes: 128,
+                    metadata_bytes: 0,
+                    frames: 1,
+                    chunks_inspected: 1,
+                }
+            };
+
+        for (fmt, cfa, want_id) in [
+            (CameraRawFormat::Cr2, CfaPattern::Rggb, "cr2_generic_bayer"),
+            (CameraRawFormat::Nef, CfaPattern::Rggb, "nef_generic_bayer"),
+            (CameraRawFormat::Arw, CfaPattern::Rggb, "arw_generic_bayer"),
+            (CameraRawFormat::Orf, CfaPattern::Rggb, "orf_generic_bayer"),
+            (CameraRawFormat::Rw2, CfaPattern::Rggb, "rw2_generic_bayer"),
+            (CameraRawFormat::Raf, CfaPattern::Rggb, "raf_generic_bayer"),
+            (
+                CameraRawFormat::Raf,
+                CfaPattern::XTrans6x6,
+                "raf_generic_xtrans",
+            ),
+        ] {
+            let m = mk_meta(fmt, cfa, Some("Unknown"), Some("Body"), None);
+            assert!(builtin.lookup_exact_for_raw(&m).is_none());
+            assert_eq!(builtin.lookup_for_raw(&m).unwrap().id, want_id);
+        }
+        let exact_u = mk_meta(
+            CameraRawFormat::Raf,
+            CfaPattern::XTrans6x6,
+            None,
+            None,
+            Some("LibImg Labs Synthetic X-Trans 14-bit"),
+        );
+        assert_eq!(
+            builtin.lookup_exact_for_raw(&exact_u).unwrap().id,
+            "synthetic_xtrans_14bit"
+        );
+        let exact_mm = mk_meta(
+            CameraRawFormat::Raf,
+            CfaPattern::XTrans6x6,
+            Some("FUJIFILM"),
+            Some("LibImg Synthetic X-Trans 14-bit"),
+            None,
+        );
+        assert_eq!(
+            builtin.lookup_for_raw(&exact_mm).unwrap().id,
+            "synthetic_xtrans_14bit"
+        );
+    }
+}

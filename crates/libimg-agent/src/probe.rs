@@ -6,7 +6,10 @@ use libimg_codec::{
 };
 use libimg_core::{CodecInfo, DecodeCapabilities, ImgError, ResourceBudget, SeekTier};
 use libimg_io::{ByteSource, FileSource, MeteredSource, SliceSource};
-use libimg_raw::{DngMetadata, looks_like_dng, preflight_dng_source};
+use libimg_raw::{
+    CameraRawMetadata, DngMetadata, looks_like_camera_raw, looks_like_dng,
+    preflight_camera_raw_source, preflight_dng_source,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -183,26 +186,46 @@ pub(crate) fn probe_source_detailed<S: ByteSource + ?Sized>(
     };
 
     let matched_codec = resolve_codec(&head, &preflight, ctx);
-    let dng_metadata = if preflight.container == ContainerKind::Tiff && looks_like_dng(&head) {
-        preflight_dng_source(&SliceSource::new(&head), budget).ok()
+    let is_camera_raw = preflight.container == ContainerKind::Raw
+        || (preflight.container == ContainerKind::Tiff && looks_like_camera_raw(&head));
+    let raw_metadata = if is_camera_raw {
+        preflight_camera_raw_source(&SliceSource::new(&head), budget).ok()
     } else {
         None
     };
+    let dng_metadata =
+        if !is_camera_raw && preflight.container == ContainerKind::Tiff && looks_like_dng(&head) {
+            preflight_dng_source(&SliceSource::new(&head), budget).ok()
+        } else {
+            None
+        };
 
-    let capabilities = refine_capabilities(&preflight, matched_codec, dng_metadata.as_ref());
-    let camera_profile_id = dng_metadata.as_ref().and_then(|meta| {
-        if let Some(unique) = meta.unique_camera_model.as_deref()
-            && let Some(cam) = ctx.cameras().lookup_unique_model(unique)
-        {
-            return Some(cam.id.clone());
-        }
-        if let (Some(make), Some(model)) = (meta.make.as_deref(), meta.model.as_deref())
-            && let Some(cam) = ctx.cameras().lookup_make_model(make, model)
-        {
-            return Some(cam.id.clone());
-        }
-        None
-    });
+    let capabilities = refine_capabilities(
+        &preflight,
+        matched_codec,
+        dng_metadata.as_ref(),
+        raw_metadata.as_ref(),
+    );
+    let camera_profile_id = dng_metadata
+        .as_ref()
+        .and_then(|meta| {
+            if let Some(unique) = meta.unique_camera_model.as_deref()
+                && let Some(cam) = ctx.cameras().lookup_unique_model(unique)
+            {
+                return Some(cam.id.clone());
+            }
+            if let (Some(make), Some(model)) = (meta.make.as_deref(), meta.model.as_deref())
+                && let Some(cam) = ctx.cameras().lookup_make_model(make, model)
+            {
+                return Some(cam.id.clone());
+            }
+            None
+        })
+        .or_else(|| {
+            raw_metadata
+                .as_ref()
+                .and_then(|meta| ctx.cameras().lookup_for_raw(meta).map(|c| c.id.clone()))
+        });
 
     let streaming_traps =
         diagnose_streaming_traps(&preflight, &capabilities, source.is_seekable(), is_complete);
@@ -241,6 +264,11 @@ fn resolve_codec<'a>(
     ctx: &'a AgentContext,
 ) -> Option<&'a CodecInfo> {
     if preflight.container == ContainerKind::Tiff {
+        if looks_like_camera_raw(head)
+            && let Some(info) = ctx.codecs().get("raw")
+        {
+            return Some(info);
+        }
         if looks_like_dng(head)
             && let Some(info) = ctx.codecs().get("dng")
         {
@@ -266,6 +294,7 @@ fn resolve_codec<'a>(
         ContainerKind::Farbfeld => Some("farbfeld"),
         ContainerKind::Dds => Some("dds"),
         ContainerKind::Psd => Some("psd"),
+        ContainerKind::Raw => Some("raw"),
         ContainerKind::Isobmff if is_avif_brand(head) => Some("avif"),
         ContainerKind::Jxl => Some("jxl"),
         ContainerKind::Isobmff | ContainerKind::Unknown => None,
@@ -282,6 +311,7 @@ fn refine_capabilities(
     preflight: &PreflightReport,
     codec: Option<&CodecInfo>,
     dng_meta: Option<&DngMetadata>,
+    raw_meta: Option<&CameraRawMetadata>,
 ) -> DecodeCapabilities {
     let mut caps = codec.map(|c| c.capabilities).unwrap_or_default();
 
@@ -303,6 +333,12 @@ fn refine_capabilities(
             caps.seek_tier = SeekTier::TierBStrip1D;
             caps.tile_grid = None;
         }
+    } else if let Some(meta) = raw_meta {
+        caps.max_bit_depth = meta.bit_depth.bits();
+        caps.supports_streaming = false;
+        caps.supports_roi = false;
+        caps.seek_tier = SeekTier::TierCSequential;
+        caps.min_working_set_bytes = preflight.estimated_live_bytes;
     } else if preflight.container == ContainerKind::Jpeg && preflight.progressive_scans > 0 {
         caps.seek_tier = SeekTier::TierCMinusMultiPass;
         caps.supports_streaming = false;
@@ -420,6 +456,7 @@ const fn container_str(c: ContainerKind) -> &'static str {
         ContainerKind::Farbfeld => "farbfeld",
         ContainerKind::Dds => "dds",
         ContainerKind::Psd => "psd",
+        ContainerKind::Raw => "raw",
         ContainerKind::Unknown => "unknown",
     }
 }

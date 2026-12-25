@@ -312,3 +312,208 @@ fn convert_10bit_avif_to_png_pnm_tiff_scales_to_full_range_b16() {
         }
     }
 }
+
+#[test]
+fn agent_probe_bytes_identifies_all_six_camera_raw_formats_and_profiles() {
+    use libimg_agent::probe_bytes;
+
+    fn build_min_tiff_raw(
+        magic: [u8; 4],
+        cr2_hdr: bool,
+        entries: &[(u16, u16, u32, Vec<u8>)],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let hdr_len = if cr2_hdr { 16usize } else { 8usize };
+        let ifd_len = 2 + entries.len() * 12 + 4;
+        let mut extra = Vec::new();
+        let mut sorted = entries.to_vec();
+        sorted.sort_by_key(|e| e.0);
+        let mut out = Vec::new();
+        out.extend_from_slice(&magic);
+        out.extend_from_slice(&(hdr_len as u32).to_le_bytes());
+        if cr2_hdr {
+            out.extend_from_slice(b"CR\x02\x00");
+            out.extend_from_slice(&(hdr_len as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&(sorted.len() as u16).to_le_bytes());
+        let mut extra_total = 0usize;
+        for (_, _, _, v) in &sorted {
+            if v.len() > 4 {
+                extra_total += v.len();
+            }
+        }
+        let payload_off = (hdr_len + ifd_len + extra_total) as u32;
+        for (tag, ftype, count, val) in sorted {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ftype.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            if tag == 273 || tag == 0x0118 {
+                out.extend_from_slice(&payload_off.to_le_bytes());
+            } else if val.len() <= 4 {
+                let mut slot = [0u8; 4];
+                slot[..val.len()].copy_from_slice(&val);
+                out.extend_from_slice(&slot);
+            } else {
+                let off = (hdr_len + ifd_len + extra.len()) as u32;
+                out.extend_from_slice(&off.to_le_bytes());
+                extra.extend_from_slice(&val);
+            }
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&extra);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let u16e = |t: u16, v: u16| (t, 3u16, 1u32, v.to_le_bytes().to_vec());
+    let u32e = |t: u16, v: u32| (t, 4u16, 1u32, v.to_le_bytes().to_vec());
+    let px_4x4 = vec![0u8; 4 * 4 * 2];
+
+    let cr2 = build_min_tiff_raw(
+        *b"II\x2A\x00",
+        true,
+        &[
+            u32e(256, 4),
+            u32e(257, 4),
+            u16e(258, 14),
+            u16e(259, 1),
+            u16e(262, 32803),
+            u32e(273, 0),
+            u32e(279, px_4x4.len() as u32),
+        ],
+        &px_4x4,
+    );
+    let nef = build_min_tiff_raw(
+        *b"II\x2A\x00",
+        false,
+        &[
+            u32e(256, 4),
+            u32e(257, 4),
+            u16e(258, 14),
+            u16e(259, 34713),
+            u16e(262, 32803),
+            u16e(0x0093, 2),
+            u32e(273, 0),
+            u32e(279, px_4x4.len() as u32),
+        ],
+        &px_4x4,
+    );
+    let arw = build_min_tiff_raw(
+        *b"II\x2A\x00",
+        false,
+        &[
+            u32e(256, 4),
+            u32e(257, 4),
+            u16e(258, 16),
+            u16e(259, 32767),
+            u16e(262, 32803),
+            u16e(0x7000, 0),
+            u32e(273, 0),
+            u32e(279, px_4x4.len() as u32),
+        ],
+        &px_4x4,
+    );
+    let orf = build_min_tiff_raw(
+        *b"IIRO",
+        false,
+        &[
+            u32e(256, 4),
+            u32e(257, 4),
+            u16e(258, 12),
+            u16e(259, 1),
+            u32e(273, 0),
+            u32e(279, px_4x4.len() as u32),
+        ],
+        &px_4x4,
+    );
+    let rw2 = build_min_tiff_raw(
+        [b'I', b'I', 0x55, 0x00],
+        false,
+        &[
+            u16e(0x0002, 4),
+            u16e(0x0003, 4),
+            u16e(0x000A, 12),
+            u16e(0x002D, 1),
+            u32e(0x0118, 0),
+            u32e(279, px_4x4.len() as u32),
+        ],
+        &px_4x4,
+    );
+
+    let build_raf = |xtrans: bool, model: &str| -> Vec<u8> {
+        let mut meta = Vec::new();
+        let count: u32 = if xtrans { 2 } else { 1 };
+        meta.extend_from_slice(&count.to_be_bytes());
+        meta.extend_from_slice(&0x0100u16.to_be_bytes());
+        meta.extend_from_slice(&4u16.to_be_bytes());
+        meta.extend_from_slice(&6u16.to_be_bytes());
+        meta.extend_from_slice(&6u16.to_be_bytes());
+        if xtrans {
+            meta.extend_from_slice(&0x0131u16.to_be_bytes());
+            meta.extend_from_slice(&36u16.to_be_bytes());
+            let cells = libimg_raw::XTransPattern::STANDARD.cells();
+            for i in (0..36).rev() {
+                meta.push(cells[i].rgb_index() as u8);
+            }
+        }
+        let cfa = vec![0u8; 6 * 6 * 2];
+        let meta_off = 112u32;
+        let cfa_off = meta_off + meta.len() as u32;
+        let mut out = vec![0u8; 112];
+        out[0..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        let mb = model.as_bytes();
+        out[28..28 + mb.len().min(32)].copy_from_slice(&mb[..mb.len().min(32)]);
+        out[92..96].copy_from_slice(&meta_off.to_be_bytes());
+        out[96..100].copy_from_slice(&(meta.len() as u32).to_be_bytes());
+        out[100..104].copy_from_slice(&cfa_off.to_be_bytes());
+        out[104..108].copy_from_slice(&(cfa.len() as u32).to_be_bytes());
+        out.extend_from_slice(&meta);
+        out.extend_from_slice(&cfa);
+        out
+    };
+    let raf_bayer = build_raf(false, "Test Bayer");
+    let raf_xt = build_raf(true, "Test XTrans");
+    let raf_synth = build_raf(true, "LibImg Synthetic X-Trans 14-bit");
+
+    let ctx = AgentContext::new(libimg_core::ResourceBudget::default()).unwrap();
+    let cases = [
+        ("cr2", &cr2, "tiff", 4, 4, 14, "cr2_generic_bayer"),
+        ("nef", &nef, "tiff", 4, 4, 14, "nef_generic_bayer"),
+        ("arw", &arw, "tiff", 4, 4, 14, "arw_generic_bayer"),
+        ("orf", &orf, "raw", 4, 4, 12, "orf_generic_bayer"),
+        ("rw2", &rw2, "raw", 4, 4, 12, "rw2_generic_bayer"),
+        (
+            "raf_bayer",
+            &raf_bayer,
+            "raw",
+            6,
+            6,
+            16,
+            "raf_generic_bayer",
+        ),
+        ("raf_xt", &raf_xt, "raw", 6, 6, 16, "raf_generic_xtrans"),
+        (
+            "raf_synth",
+            &raf_synth,
+            "raw",
+            6,
+            6,
+            16,
+            "synthetic_xtrans_14bit",
+        ),
+    ];
+    for (lbl, bytes, want_container, w, h, bits, want_profile) in cases {
+        let rep = probe_bytes(bytes, &ctx).unwrap_or_else(|e| panic!("{lbl} probe failed: {e}"));
+        assert_eq!(rep.container, want_container, "{lbl}");
+        assert_eq!(rep.format_id.as_deref(), Some("raw"), "{lbl}");
+        assert_eq!(rep.width, Some(w), "{lbl}");
+        assert_eq!(rep.height, Some(h), "{lbl}");
+        assert_eq!(rep.capabilities.max_bit_depth, bits, "{lbl}");
+        assert!(!rep.capabilities.supports_streaming, "{lbl}");
+        assert_eq!(
+            rep.camera_profile_id.as_deref(),
+            Some(want_profile),
+            "{lbl}"
+        );
+    }
+}

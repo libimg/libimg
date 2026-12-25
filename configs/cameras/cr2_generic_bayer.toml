@@ -1,0 +1,16 @@
+id = "cr2_generic_bayer"
+make = "Canon"
+model = "Generic CR2 Bayer"
+unique_camera_model = "Canon Generic CR2 Bayer"
+cfa_pattern = "rggb"
+bit_depth = 14
+black_level = [0.0, 0.0, 0.0, 0.0]
+white_level = [16383.0, 16383.0, 16383.0, 16383.0]
+as_shot_neutral = [1.0, 1.0, 1.0]
+calibration_illuminant1 = 21
+# Clean-room identity CIE XYZ -> camera matrix (neutral [1,1,1] adapts cleanly to D65 sRGB)
+color_matrix_1 = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+]

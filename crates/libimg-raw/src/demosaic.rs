@@ -9,19 +9,68 @@ use serde::{Deserialize, Serialize};
 
 use crate::camera::{CameraProfile, det_3x3};
 use crate::dng::DngMetadata;
+use crate::formats::CameraRawMetadata;
 use crate::unpack::{
-    CfaChannel, RawMosaicBuffer, bayer_channel_at, bayer_phase_index, validate_bayer_pattern,
+    CfaChannel, RawMosaicBuffer, XTransPattern, bayer_channel_at, bayer_phase_index,
+    validate_bayer_pattern, validate_cfa_pattern,
 };
 
-/// Bayer CFA demosaicing algorithm selection.
+/// CFA demosaicing algorithm selection (2×2 Bayer and 6×6 X-Trans).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DemosaicAlgorithm {
-    /// Bilinear 2x2 neighborhood interpolation.
+    /// Bilinear 2x2 Bayer neighborhood interpolation.
     Bilinear,
-    /// Malvar-He-Cutler (2004) 5x5 gradient-corrected linear interpolation.
+    /// Malvar-He-Cutler (2004) 5x5 gradient-corrected linear Bayer interpolation.
     #[default]
     MalvarHeCutler,
+    /// Clean-room Ratio Corrected Demosaicing (RCD) for 2x2 Bayer mosaics:
+    /// directional V/H and diagonal P/Q discrimination with bounded color-ratio correction.
+    Rcd,
+    /// Clean-room inverse-distance-weighted neighborhood interpolation for 6x6 X-Trans mosaics.
+    XTransBilinear,
+    /// Clean-room two-pass directional green + edge-aware ratio-corrected chroma interpolation
+    /// for 6x6 X-Trans mosaics.
+    XTransDirectional,
+}
+
+impl DemosaicAlgorithm {
+    /// Default demosaicing algorithm for `pattern`.
+    #[inline]
+    pub const fn default_for_pattern(pattern: CfaPattern) -> Self {
+        match pattern {
+            CfaPattern::XTrans6x6 => Self::XTransDirectional,
+            _ => Self::MalvarHeCutler,
+        }
+    }
+
+    /// Extra scratch bytes per pixel beyond the 4 B/px normalized plane and 16 B/px RGBA output.
+    #[inline]
+    const fn extra_scratch_bytes_per_pixel(self) -> u64 {
+        match self {
+            Self::Rcd => 4, // `vh_dir` f32 plane
+            Self::Bilinear
+            | Self::MalvarHeCutler
+            | Self::XTransBilinear
+            | Self::XTransDirectional => 0,
+        }
+    }
+
+    /// Validate that this algorithm is compatible with `pattern`.
+    pub fn validate_for_pattern(self, pattern: CfaPattern) -> ImgResult<()> {
+        validate_cfa_pattern(pattern)?;
+        match (pattern, self) {
+            (
+                CfaPattern::Rggb | CfaPattern::Bggr | CfaPattern::Grbg | CfaPattern::Gbrg,
+                Self::Bilinear | Self::MalvarHeCutler | Self::Rcd,
+            )
+            | (CfaPattern::XTrans6x6, Self::XTransBilinear | Self::XTransDirectional) => Ok(()),
+            _ => Err(ImgError::unsupported(
+                format!("demosaic algorithm {self:?} is incompatible with CFA pattern {pattern:?}"),
+                None,
+            )),
+        }
+    }
 }
 
 /// Parameters controlling sensor linearization, white balance, demosaicing, and color transform.
@@ -39,8 +88,12 @@ impl DevelopParams {
     /// Build neutral linear develop parameters sized to `mosaic.bit_depth()`.
     pub fn from_mosaic(mosaic: &RawMosaicBuffer) -> Self {
         let max_val = ((1u32 << mosaic.bit_depth().bits().min(16)) - 1) as f32;
+        let algorithm = mosaic
+            .pattern()
+            .map(DemosaicAlgorithm::default_for_pattern)
+            .unwrap_or(DemosaicAlgorithm::MalvarHeCutler);
         Self {
-            algorithm: DemosaicAlgorithm::MalvarHeCutler,
+            algorithm,
             black_level: [0.0; 4],
             white_level: [max_val; 4],
             as_shot_neutral: [1.0, 1.0, 1.0],
@@ -53,7 +106,7 @@ impl DevelopParams {
     pub fn from_camera_profile(profile: &CameraProfile) -> ImgResult<Self> {
         profile.validate()?;
         Ok(Self {
-            algorithm: DemosaicAlgorithm::MalvarHeCutler,
+            algorithm: DemosaicAlgorithm::default_for_pattern(profile.cfa_pattern),
             black_level: profile.black_level,
             white_level: profile.white_level,
             as_shot_neutral: profile.as_shot_neutral,
@@ -86,6 +139,44 @@ impl DevelopParams {
             .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         let params = Self {
             algorithm: DemosaicAlgorithm::MalvarHeCutler,
+            black_level,
+            white_level,
+            as_shot_neutral,
+            color_matrix_1,
+            clamp_output: true,
+        };
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Build develop parameters from decoded [`CameraRawMetadata`], filling missing tags from
+    /// `fallback` (applying profile black/white levels when `fallback.bit_depth` matches
+    /// `meta.bit_depth`) or bit-depth defaults.
+    pub fn from_camera_raw_metadata(
+        meta: &CameraRawMetadata,
+        fallback: Option<&CameraProfile>,
+    ) -> ImgResult<Self> {
+        let bits = meta.bit_depth.bits().min(16);
+        let default_white = ((1u32 << bits) - 1) as f32;
+        let same_depth_fallback = fallback.filter(|p| p.bit_depth == bits);
+        let black_level = meta
+            .black_level
+            .or_else(|| same_depth_fallback.map(|p| p.black_level))
+            .unwrap_or([0.0; 4]);
+        let white_level = meta
+            .white_level
+            .or_else(|| same_depth_fallback.map(|p| p.white_level))
+            .unwrap_or([default_white; 4]);
+        let as_shot_neutral = meta
+            .as_shot_neutral
+            .or_else(|| fallback.map(|p| p.as_shot_neutral))
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let color_matrix_1 = meta
+            .color_matrix_1
+            .or_else(|| fallback.map(|p| p.color_matrix_1))
+            .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let params = Self {
+            algorithm: DemosaicAlgorithm::default_for_pattern(meta.cfa_pattern),
             black_level,
             white_level,
             as_shot_neutral,
@@ -146,11 +237,39 @@ impl DevelopParams {
     }
 }
 
-/// Demosaic a [`RawMosaicBuffer`] directly into linear sensor-space `[R, G, B, 1.0]` `f32`
-/// pixels (normalized to `[0.0, 1.0]` against `2^bit_depth - 1`, without white-balance scaling or
-/// XYZ/sRGB color matrix conversion). Use [`develop_raw_pixels`] or [`develop_raw`] for full
-/// camera-to-sRGB development.
+/// Demosaic a 2×2 Bayer [`RawMosaicBuffer`] directly into linear sensor-space `[R, G, B, 1.0]`
+/// `f32` pixels (normalized to `[0.0, 1.0]` against `2^bit_depth - 1`, without white-balance
+/// scaling or XYZ/sRGB color matrix conversion). Use [`develop_raw_pixels`] or [`develop_raw`]
+/// for full camera-to-sRGB development.
 pub fn demosaic_bayer(
+    mosaic: &RawMosaicBuffer,
+    algorithm: DemosaicAlgorithm,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<[f32; 4]>> {
+    validate_bayer_pattern(mosaic.pattern()?)?;
+    demosaic_cfa(mosaic, algorithm, budget)
+}
+
+/// Demosaic a 6×6 X-Trans [`RawMosaicBuffer`] directly into linear sensor-space `[R, G, B, 1.0]`
+/// `f32` pixels (normalized to `[0.0, 1.0]` against `2^bit_depth - 1`).
+pub fn demosaic_xtrans(
+    mosaic: &RawMosaicBuffer,
+    algorithm: DemosaicAlgorithm,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<[f32; 4]>> {
+    let pattern = mosaic.pattern()?;
+    if pattern != CfaPattern::XTrans6x6 {
+        return Err(ImgError::unsupported(
+            format!("X-Trans 6x6 CFA pattern required, got {pattern:?}"),
+            None,
+        ));
+    }
+    demosaic_cfa(mosaic, algorithm, budget)
+}
+
+/// Demosaic a 2×2 Bayer or 6×6 X-Trans [`RawMosaicBuffer`] directly into linear sensor-space
+/// `[R, G, B, 1.0]` `f32` pixels (normalized to `[0.0, 1.0]` against `2^bit_depth - 1`).
+pub fn demosaic_cfa(
     mosaic: &RawMosaicBuffer,
     algorithm: DemosaicAlgorithm,
     budget: &ResourceBudget,
@@ -159,10 +278,12 @@ pub fn demosaic_bayer(
     let w = mosaic.width();
     let h = mosaic.height();
     let pattern = mosaic.pattern()?;
+    algorithm.validate_for_pattern(pattern)?;
     let px_u64 = budget.check_dimensions(w, h)?;
-    let norm_bytes = px_u64
-        .checked_mul(4)
-        .ok_or_else(|| ImgError::overflow("demosaic_norm_bytes", Some(px_u64), Some(4)))?;
+    let scratch_bpp = 4u64 + algorithm.extra_scratch_bytes_per_pixel();
+    let norm_bytes = px_u64.checked_mul(scratch_bpp).ok_or_else(|| {
+        ImgError::overflow("demosaic_norm_bytes", Some(px_u64), Some(scratch_bpp))
+    })?;
     let out_bytes = px_u64
         .checked_mul(16)
         .ok_or_else(|| ImgError::overflow("demosaic_out_bytes", Some(px_u64), Some(16)))?;
@@ -190,12 +311,20 @@ pub fn demosaic_bayer(
     }
 
     let mut out = vec![[0.0f32, 0.0, 0.0, 1.0]; expected_px];
-    demosaic_normalized_plane(&norm, w as usize, h as usize, pattern, algorithm, &mut out)?;
+    demosaic_normalized_plane(
+        &norm,
+        w as usize,
+        h as usize,
+        pattern,
+        mosaic.xtrans_pattern(),
+        algorithm,
+        &mut out,
+    )?;
     Ok(out)
 }
 
 /// Develop a [`RawMosaicBuffer`] through black/white normalization, white balance,
-/// Bayer demosaicing, and DNG `ColorMatrix1` + Bradford chromatic adaptation into a
+/// Bayer or X-Trans demosaicing, and DNG `ColorMatrix1` + Bradford chromatic adaptation into a
 /// linear `RGBA_F32` pixel buffer (`ChannelLayout::Rgba`, `SampleType::F32`).
 pub fn develop_raw_pixels(
     mosaic: &RawMosaicBuffer,
@@ -205,7 +334,7 @@ pub fn develop_raw_pixels(
     budget.validate()?;
     params.validate()?;
     let pattern = mosaic.pattern()?;
-    validate_bayer_pattern(pattern)?;
+    params.algorithm.validate_for_pattern(pattern)?;
 
     let w = mosaic.width();
     let h = mosaic.height();
@@ -213,10 +342,11 @@ pub fn develop_raw_pixels(
     let rgba_bytes = px_u64
         .checked_mul(16)
         .ok_or_else(|| ImgError::overflow("develop_raw_rgba_bytes", Some(px_u64), Some(16)))?;
-    // Account for normalized scratch plane (4 bytes/px) + output RGBA f32 (16 bytes/px).
-    let scratch_bytes = px_u64
-        .checked_mul(4)
-        .ok_or_else(|| ImgError::overflow("develop_raw_scratch_bytes", Some(px_u64), Some(4)))?;
+    // Account for normalized scratch plane (4 B/px) + algorithm scratch + output RGBA f32 (16 B/px).
+    let scratch_bpp = 4u64 + params.algorithm.extra_scratch_bytes_per_pixel();
+    let scratch_bytes = px_u64.checked_mul(scratch_bpp).ok_or_else(|| {
+        ImgError::overflow("develop_raw_scratch_bytes", Some(px_u64), Some(scratch_bpp))
+    })?;
     let total_live = rgba_bytes.checked_add(scratch_bytes).ok_or_else(|| {
         ImgError::overflow(
             "develop_raw_live_bytes",
@@ -263,20 +393,43 @@ pub fn develop_raw_pixels(
     let w_usize = w as usize;
     let h_usize = h as usize;
 
+    let xtrans = mosaic.xtrans_pattern();
     for y in 0..h {
         let row_off = (y as usize) * w_usize;
         for x in 0..w {
-            let phase = bayer_phase_index(x, y);
-            let ch = bayer_channel_at(pattern, x, y)?;
+            let (phase, ch) = if let Some(xp) = xtrans {
+                let ch = xp.channel_at(x, y);
+                let phase = match ch.rgb_index() {
+                    0 => 0,
+                    1 => 1 + (y & 1) as usize,
+                    _ => 3,
+                };
+                (phase, ch)
+            } else {
+                (bayer_phase_index(x, y), bayer_channel_at(pattern, x, y)?)
+            };
             let raw = f32::from(mosaic.samples[row_off + (x as usize)]);
             let lin = ((raw - params.black_level[phase]) * inv_span[phase]).max(0.0);
             let wb_px = eval_white_balance(wb_gains, [lin, lin, lin, 1.0]);
-            norm.push(wb_px[ch.rgb_index()]);
+            let val = wb_px[ch.rgb_index()];
+            norm.push(if val.is_finite() {
+                val.max(0.0)
+            } else {
+                f32::MAX
+            });
         }
     }
 
     let mut out = vec![[0.0f32, 0.0, 0.0, 1.0]; expected_px];
-    demosaic_normalized_plane(&norm, w_usize, h_usize, pattern, params.algorithm, &mut out)?;
+    demosaic_normalized_plane(
+        &norm,
+        w_usize,
+        h_usize,
+        pattern,
+        xtrans,
+        params.algorithm,
+        &mut out,
+    )?;
 
     for px in &mut out {
         // Exact neutral preservation: camera_wb_to_linear_srgb maps [1, 1, 1] -> [1, 1, 1]
@@ -347,9 +500,28 @@ fn demosaic_normalized_plane(
     w: usize,
     h: usize,
     pattern: CfaPattern,
+    xtrans: Option<XTransPattern>,
     algorithm: DemosaicAlgorithm,
     out: &mut [[f32; 4]],
 ) -> ImgResult<()> {
+    algorithm.validate_for_pattern(pattern)?;
+    if pattern == CfaPattern::XTrans6x6 {
+        let xp = xtrans.unwrap_or(XTransPattern::STANDARD);
+        match algorithm {
+            DemosaicAlgorithm::XTransBilinear => demosaic_xtrans_bilinear(plane, w, h, &xp, out),
+            DemosaicAlgorithm::XTransDirectional => {
+                demosaic_xtrans_directional(plane, w, h, &xp, out)
+            }
+            _ => {
+                return Err(ImgError::unsupported(
+                    format!("demosaic algorithm {algorithm:?} requires a 2x2 Bayer pattern"),
+                    None,
+                ));
+            }
+        }
+        return Ok(());
+    }
+
     if w == 1 && h == 1 {
         let v = plane[0];
         out[0] = [v, v, v, 1.0];
@@ -392,6 +564,10 @@ fn demosaic_normalized_plane(
             }
         }
         return Ok(());
+    }
+
+    if algorithm == DemosaicAlgorithm::Rcd {
+        return demosaic_rcd(plane, w, h, pattern, out);
     }
 
     let tap = |cx: usize, cy: usize, dx: isize, dy: isize| -> f32 {
@@ -493,11 +669,527 @@ fn demosaic_normalized_plane(
                         [r, c, b]
                     }
                 },
+                DemosaicAlgorithm::Rcd
+                | DemosaicAlgorithm::XTransBilinear
+                | DemosaicAlgorithm::XTransDirectional => {
+                    return Err(ImgError::unsupported(
+                        format!(
+                            "demosaic algorithm {algorithm:?} is incompatible with CFA pattern {pattern:?}"
+                        ),
+                        None,
+                    ));
+                }
             };
             out[y * w + x] = [rgb[0], rgb[1], rgb[2], 1.0];
         }
     }
     Ok(())
+}
+
+/// Parity-preserving reflection into `0..len` for arbitrary offsets (`len >= 2`).
+///
+/// Both `-idx` and `2 * (len - 1) - idx` preserve `idx mod 2`, so every reflected
+/// tap stays on the same 2×2 Bayer CFA channel.
+#[inline]
+fn mirror_bayer(mut idx: isize, len: usize) -> usize {
+    debug_assert!(len >= 2);
+    let last = (len - 1) as isize;
+    while idx < 0 || idx > last {
+        if idx < 0 {
+            idx = -idx;
+        } else {
+            idx = 2 * last - idx;
+        }
+    }
+    idx as usize
+}
+
+#[inline]
+fn safe_disc(a: f64, b: f64) -> f64 {
+    const EPS_SQ: f64 = 1e-12;
+    let sum = a + b;
+    if !sum.is_finite() || sum <= EPS_SQ {
+        0.5
+    } else {
+        (a / sum).clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn lerp_exact(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+#[inline]
+fn rcd_green_ratio_est(g_n: f64, c: f64, c_2: f64) -> f64 {
+    const EPS: f64 = 1e-5;
+    if c == c_2 {
+        g_n
+    } else {
+        let ratio = (2.0 * (c + EPS)) / (c + c_2 + 2.0 * EPS);
+        g_n * ratio
+    }
+}
+
+/// Scale-invariant bounded color-ratio chroma estimate from a neighbor `(c_n, g_n)` to `g_c`.
+///
+/// Preserves exact flat colors (`g_c == g_n`) and proportional linear ramps while capping
+/// division blow-up when `g_n` approaches zero next to a bright green region.
+#[inline]
+fn rcd_chroma_est(c_n: f64, g_n: f64, g_c: f64) -> f64 {
+    const EPS: f64 = 1e-5;
+    if g_c == g_n {
+        return c_n;
+    }
+    let ratio = c_n * (g_c + EPS) / (g_n + EPS);
+    let cap = c_n + 2.0 * (g_c - g_n).max(0.0);
+    if ratio.is_finite() {
+        ratio.clamp(0.0, cap)
+    } else {
+        cap
+    }
+}
+
+#[inline]
+fn clamp_finite_f32(v: f64) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, f64::from(f32::MAX)) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Clean-room Ratio Corrected Demosaicing (RCD) for 2×2 Bayer planes (`w >= 2, h >= 2`).
+///
+/// 1. Compute V/H directional discrimination `vh_dir` (`0` = interpolate vertically,
+///    `1` = interpolate horizontally) from same-color gradients/Laplacians plus a symmetric
+///    cross-color tie-breaker for 1-pixel achromatic gratings.
+/// 2. Reconstruct the full green plane in `out[*][1]` using one-sided cardinal gradient
+///    weights and bounded `2 * C(0) / (C(0) + C(±2))` color-ratio correction.
+/// 3. Reconstruct R at B and B at R along P (`NW-SE`) and Q (`NE-SW`) diagonals using
+///    the complete green plane and bounded color-ratio correction.
+/// 4. Reconstruct R and B at G sites from the four populated cardinal R/B neighbors.
+fn demosaic_rcd(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    pattern: CfaPattern,
+    out: &mut [[f32; 4]],
+) -> ImgResult<()> {
+    const EPS: f64 = 1e-5;
+    let tap = |cx: usize, cy: usize, dx: isize, dy: isize| -> f64 {
+        let sx = mirror_bayer(cx as isize + dx, w);
+        let sy = mirror_bayer(cy as isize + dy, h);
+        f64::from(plane[sy * w + sx])
+    };
+
+    // Pass 1: directional V/H discrimination map (0.0 = vertical, 1.0 = horizontal).
+    let mut vh_dir = vec![0.5f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let c = f64::from(plane[y * w + x]);
+            let n1 = tap(x, y, 0, -1);
+            let s1 = tap(x, y, 0, 1);
+            let w1 = tap(x, y, -1, 0);
+            let e1 = tap(x, y, 1, 0);
+            let n2 = tap(x, y, 0, -2);
+            let s2 = tap(x, y, 0, 2);
+            let w2 = tap(x, y, -2, 0);
+            let e2 = tap(x, y, 2, 0);
+            let nw = tap(x, y, -1, -1);
+            let ne = tap(x, y, 1, -1);
+            let sw = tap(x, y, -1, 1);
+            let se = tap(x, y, 1, 1);
+
+            let v_diff = (n1 - s1).abs()
+                + (2.0 * c - n2 - s2).abs()
+                + 0.5 * ((nw - sw).abs() + (ne - se).abs());
+            let h_diff = (w1 - e1).abs()
+                + (2.0 * c - w2 - e2).abs()
+                + 0.5 * ((nw - ne).abs() + (sw - se).abs());
+            let v_x = (c - 0.5 * (n1 + s1)).abs();
+            let h_x = (c - 0.5 * (w1 + e1)).abs();
+            let v_tie = (v_x - h_x).max(0.0);
+            let h_tie = (h_x - v_x).max(0.0);
+            let v_stat = v_diff * v_diff + 0.0625 * v_tie * v_tie;
+            let h_stat = h_diff * h_diff + 0.0625 * h_tie * h_tie;
+            vh_dir[y * w + x] = safe_disc(v_stat, h_stat) as f32;
+        }
+    }
+
+    let tap_vh = |cx: usize, cy: usize, dx: isize, dy: isize| -> f64 {
+        let sx = mirror_bayer(cx as isize + dx, w);
+        let sy = mirror_bayer(cy as isize + dy, h);
+        f64::from(vh_dir[sy * w + sx])
+    };
+
+    // Pass 2: seed native channels and interpolate green at R/B sites.
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let ch = bayer_channel_at(pattern, x as u32, y as u32)?;
+            let raw = plane[idx];
+            match ch {
+                CfaChannel::GreenOnRedRow | CfaChannel::GreenOnBlueRow => {
+                    out[idx] = [0.0, raw, 0.0, 1.0];
+                }
+                CfaChannel::Red | CfaChannel::Blue => {
+                    let c = f64::from(raw);
+                    let g_n = tap(x, y, 0, -1);
+                    let g_s = tap(x, y, 0, 1);
+                    let g_w = tap(x, y, -1, 0);
+                    let g_e = tap(x, y, 1, 0);
+                    let c_n2 = tap(x, y, 0, -2);
+                    let c_s2 = tap(x, y, 0, 2);
+                    let c_w2 = tap(x, y, -2, 0);
+                    let c_e2 = tap(x, y, 2, 0);
+                    let g_n3 = tap(x, y, 0, -3);
+                    let g_s3 = tap(x, y, 0, 3);
+                    let g_w3 = tap(x, y, -3, 0);
+                    let g_e3 = tap(x, y, 3, 0);
+
+                    let ns_mid = 0.5 * (g_n - g_s).abs();
+                    let we_mid = 0.5 * (g_w - g_e).abs();
+                    let n_grad = EPS + (c - c_n2).abs() + (g_n - g_n3).abs() + ns_mid;
+                    let s_grad = EPS + (c - c_s2).abs() + (g_s - g_s3).abs() + ns_mid;
+                    let w_grad = EPS + (c - c_w2).abs() + (g_w - g_w3).abs() + we_mid;
+                    let e_grad = EPS + (c - c_e2).abs() + (g_e - g_e3).abs() + we_mid;
+
+                    let n_est = rcd_green_ratio_est(g_n, c, c_n2);
+                    let s_est = rcd_green_ratio_est(g_s, c, c_s2);
+                    let w_est = rcd_green_ratio_est(g_w, c, c_w2);
+                    let e_est = rcd_green_ratio_est(g_e, c, c_e2);
+
+                    let v_est = lerp_exact(n_est, s_est, safe_disc(n_grad, s_grad));
+                    let h_est = lerp_exact(w_est, e_est, safe_disc(w_grad, e_grad));
+
+                    let vh = 0.5 * f64::from(vh_dir[idx])
+                        + 0.125
+                            * (tap_vh(x, y, 0, -1)
+                                + tap_vh(x, y, 0, 1)
+                                + tap_vh(x, y, -1, 0)
+                                + tap_vh(x, y, 1, 0));
+                    let g = clamp_finite_f32(lerp_exact(v_est, h_est, vh));
+                    out[idx] = if ch == CfaChannel::Red {
+                        [raw, g, 0.0, 1.0]
+                    } else {
+                        [0.0, g, raw, 1.0]
+                    };
+                }
+            }
+        }
+    }
+
+    // Pass 3: interpolate B at R sites and R at B sites along P (NW-SE) / Q (NE-SW) diagonals.
+    for y in 0..h {
+        for x in 0..w {
+            let ch = bayer_channel_at(pattern, x as u32, y as u32)?;
+            let target = match ch {
+                CfaChannel::Red => 2usize,
+                CfaChannel::Blue => 0usize,
+                CfaChannel::GreenOnRedRow | CfaChannel::GreenOnBlueRow => continue,
+            };
+            let idx = y * w + x;
+            let g_at = |dx: isize, dy: isize| -> f64 {
+                let sx = mirror_bayer(x as isize + dx, w);
+                let sy = mirror_bayer(y as isize + dy, h);
+                f64::from(out[sy * w + sx][1])
+            };
+            let g_c = f64::from(out[idx][1]);
+            let (c_nw, g_nw) = (tap(x, y, -1, -1), g_at(-1, -1));
+            let (c_se, g_se) = (tap(x, y, 1, 1), g_at(1, 1));
+            let (c_ne, g_ne) = (tap(x, y, 1, -1), g_at(1, -1));
+            let (c_sw, g_sw) = (tap(x, y, -1, 1), g_at(-1, 1));
+
+            let p_mid = 0.5 * (c_nw - c_se).abs();
+            let q_mid = 0.5 * (c_ne - c_sw).abs();
+            let nw_grad = EPS + (g_c - g_nw).abs() + (g_nw - g_at(-2, -2)).abs() + p_mid;
+            let se_grad = EPS + (g_c - g_se).abs() + (g_se - g_at(2, 2)).abs() + p_mid;
+            let ne_grad = EPS + (g_c - g_ne).abs() + (g_ne - g_at(2, -2)).abs() + q_mid;
+            let sw_grad = EPS + (g_c - g_sw).abs() + (g_sw - g_at(-2, 2)).abs() + q_mid;
+
+            let p_diff =
+                (g_nw - g_se).abs() + (c_nw - c_se).abs() + (2.0 * g_c - g_nw - g_se).abs();
+            let q_diff =
+                (g_ne - g_sw).abs() + (c_ne - c_sw).abs() + (2.0 * g_c - g_ne - g_sw).abs();
+            let pq = safe_disc(p_diff * p_diff, q_diff * q_diff);
+
+            let p_est = lerp_exact(
+                rcd_chroma_est(c_nw, g_nw, g_c),
+                rcd_chroma_est(c_se, g_se, g_c),
+                safe_disc(nw_grad, se_grad),
+            );
+            let q_est = lerp_exact(
+                rcd_chroma_est(c_ne, g_ne, g_c),
+                rcd_chroma_est(c_sw, g_sw, g_c),
+                safe_disc(ne_grad, sw_grad),
+            );
+            out[idx][target] = clamp_finite_f32(lerp_exact(p_est, q_est, pq));
+        }
+    }
+
+    // Pass 4: interpolate R and B at G sites from the four populated cardinal R/B neighbors.
+    // All four cardinal neighbors have opposite (x + y) parity, so reads and writes are disjoint.
+    for y in 0..h {
+        for x in 0..w {
+            let ch = bayer_channel_at(pattern, x as u32, y as u32)?;
+            if !matches!(ch, CfaChannel::GreenOnRedRow | CfaChannel::GreenOnBlueRow) {
+                continue;
+            }
+            let idx = y * w + x;
+            let in_idx = mirror_bayer(y as isize - 1, h) * w + x;
+            let is_idx = mirror_bayer(y as isize + 1, h) * w + x;
+            let iw_idx = y * w + mirror_bayer(x as isize - 1, w);
+            let ie_idx = y * w + mirror_bayer(x as isize + 1, w);
+
+            let g_c = f64::from(out[idx][1]);
+            let g_n = f64::from(out[in_idx][1]);
+            let g_s = f64::from(out[is_idx][1]);
+            let g_w = f64::from(out[iw_idx][1]);
+            let g_e = f64::from(out[ie_idx][1]);
+
+            let ns_g = (g_n - g_s).abs();
+            let we_g = (g_w - g_e).abs();
+            let n_grad = EPS + (g_c - g_n).abs() + 0.5 * ns_g;
+            let s_grad = EPS + (g_c - g_s).abs() + 0.5 * ns_g;
+            let w_grad = EPS + (g_c - g_w).abs() + 0.5 * we_g;
+            let e_grad = EPS + (g_c - g_e).abs() + 0.5 * we_g;
+            let v_t = safe_disc(n_grad, s_grad);
+            let h_t = safe_disc(w_grad, e_grad);
+            let v_g_diff = ns_g + (2.0 * g_c - g_n - g_s).abs();
+            let h_g_diff = we_g + (2.0 * g_c - g_w - g_e).abs();
+
+            for target in [0usize, 2usize] {
+                let c_n = f64::from(out[in_idx][target]);
+                let c_s = f64::from(out[is_idx][target]);
+                let c_w = f64::from(out[iw_idx][target]);
+                let c_e = f64::from(out[ie_idx][target]);
+                let v_diff = v_g_diff + (c_n - c_s).abs();
+                let h_diff = h_g_diff + (c_w - c_e).abs();
+                let vh = safe_disc(v_diff * v_diff, h_diff * h_diff);
+                let v_est = lerp_exact(
+                    rcd_chroma_est(c_n, g_n, g_c),
+                    rcd_chroma_est(c_s, g_s, g_c),
+                    v_t,
+                );
+                let h_est = lerp_exact(
+                    rcd_chroma_est(c_w, g_w, g_c),
+                    rcd_chroma_est(c_e, g_e, g_c),
+                    h_t,
+                );
+                out[idx][target] = clamp_finite_f32(lerp_exact(v_est, h_est, vh));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Flat-preserving weighted accumulator (`base + sum(w * (v - base)) / sum(w)`).
+#[derive(Default)]
+struct WeightedAcc {
+    base: Option<f64>,
+    diff_sum: f64,
+    w_sum: f64,
+}
+
+impl WeightedAcc {
+    #[inline]
+    fn push(&mut self, val: f64, weight: f64) {
+        if !val.is_finite() || !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let base = *self.base.get_or_insert(val);
+        self.diff_sum += weight * (val - base);
+        self.w_sum += weight;
+    }
+
+    #[inline]
+    fn finish(&self) -> Option<f32> {
+        let base = self.base?;
+        if self.w_sum <= 0.0 || !self.w_sum.is_finite() {
+            return Some(clamp_finite_f32(base));
+        }
+        Some(clamp_finite_f32(base + self.diff_sum / self.w_sum))
+    }
+}
+
+fn xtrans_idw_sample(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    xtrans: &XTransPattern,
+    x: usize,
+    y: usize,
+    ch: usize,
+) -> f32 {
+    for radius in [2usize, 5usize] {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(h);
+        let x0 = x.saturating_sub(radius);
+        let x1 = (x + radius + 1).min(w);
+        let mut acc = WeightedAcc::default();
+        for ny in y0..y1 {
+            let dy = ny.abs_diff(y);
+            for nx in x0..x1 {
+                if xtrans.rgb_index_at(nx, ny) != ch {
+                    continue;
+                }
+                let dx = nx.abs_diff(x);
+                let d2 = dx * dx + dy * dy;
+                if d2 == 0 {
+                    return plane[ny * w + nx];
+                }
+                acc.push(f64::from(plane[ny * w + nx]), 1.0 / (d2 as f64));
+            }
+        }
+        if let Some(v) = acc.finish() {
+            return v;
+        }
+    }
+    plane[y * w + x]
+}
+
+fn demosaic_xtrans_bilinear(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    xtrans: &XTransPattern,
+    out: &mut [[f32; 4]],
+) {
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let native = xtrans.rgb_index_at(x, y);
+            let mut rgb = [0.0f32; 3];
+            for (ch, dst) in rgb.iter_mut().enumerate() {
+                *dst = if ch == native {
+                    plane[idx]
+                } else {
+                    xtrans_idw_sample(plane, w, h, xtrans, x, y, ch)
+                };
+            }
+            out[idx] = [rgb[0], rgb[1], rgb[2], 1.0];
+        }
+    }
+}
+
+fn demosaic_xtrans_directional(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    xtrans: &XTransPattern,
+    out: &mut [[f32; 4]],
+) {
+    const EPS_SQ: f64 = 1e-8;
+    const CHROMA_EPS_SQ: f64 = 1e-6;
+    const DIRS: [(isize, isize, f64); 4] = [
+        (1, 0, 1.0),
+        (0, 1, 1.0),
+        (1, 1, std::f64::consts::SQRT_2),
+        (1, -1, std::f64::consts::SQRT_2),
+    ];
+
+    let find_along = |x: usize, y: usize, dx: isize, dy: isize, ch: usize, max_step: isize| {
+        for step in 1..=max_step {
+            let nx = x as isize + dx * step;
+            let ny = y as isize + dy * step;
+            if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                break;
+            }
+            let (ux, uy) = (nx as usize, ny as usize);
+            if xtrans.rgb_index_at(ux, uy) == ch {
+                return Some((step as f64, f64::from(plane[uy * w + ux])));
+            }
+        }
+        None
+    };
+
+    // Pass 1: directional green reconstruction into `out[*][1]`.
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let native = xtrans.rgb_index_at(x, y);
+            let raw = plane[idx];
+            if native == 1 {
+                out[idx] = [0.0, raw, 0.0, 1.0];
+                continue;
+            }
+            let c = f64::from(raw);
+            let mut acc = WeightedAcc::default();
+            for &(dx, dy, step_len) in &DIRS {
+                let (Some((s_neg, g_neg)), Some((s_pos, g_pos))) = (
+                    find_along(x, y, -dx, -dy, 1, 2),
+                    find_along(x, y, dx, dy, 1, 2),
+                ) else {
+                    continue;
+                };
+                let span = s_neg + s_pos;
+                let g_est = lerp_exact(g_neg, g_pos, s_neg / span);
+                let mut grad = (g_pos - g_neg).abs() / (span * step_len);
+                if let Some((sc, cn)) = find_along(x, y, -dx, -dy, native, 3) {
+                    grad += 0.5 * (c - cn).abs() / (sc * step_len);
+                }
+                if let Some((sc, cp)) = find_along(x, y, dx, dy, native, 3) {
+                    grad += 0.5 * (c - cp).abs() / (sc * step_len);
+                }
+                let dist_penalty = 0.5 * span * step_len;
+                let weight = 1.0 / (dist_penalty * (grad * grad + EPS_SQ));
+                acc.push(g_est, weight);
+            }
+            let g = acc
+                .finish()
+                .unwrap_or_else(|| xtrans_idw_sample(plane, w, h, xtrans, x, y, 1));
+            out[idx] = if native == 0 {
+                [raw, g, 0.0, 1.0]
+            } else {
+                [0.0, g, raw, 1.0]
+            };
+        }
+    }
+
+    // Pass 2: edge-aware ratio-corrected R and B using the complete green plane.
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let native = xtrans.rgb_index_at(x, y);
+            let g_c = f64::from(out[idx][1]);
+            for ch in [0usize, 2usize] {
+                if ch == native {
+                    continue;
+                }
+                let mut resolved = None;
+                for radius in [2usize, 5usize] {
+                    let y0 = y.saturating_sub(radius);
+                    let y1 = (y + radius + 1).min(h);
+                    let x0 = x.saturating_sub(radius);
+                    let x1 = (x + radius + 1).min(w);
+                    let mut acc = WeightedAcc::default();
+                    for ny in y0..y1 {
+                        let dy = ny.abs_diff(y);
+                        for nx in x0..x1 {
+                            if xtrans.rgb_index_at(nx, ny) != ch {
+                                continue;
+                            }
+                            let dx = nx.abs_diff(x);
+                            let d2 = (dx * dx + dy * dy) as f64;
+                            let n_idx = ny * w + nx;
+                            let c_n = f64::from(plane[n_idx]);
+                            let g_n = f64::from(out[n_idx][1]);
+                            let g_diff = (g_c - g_n).abs();
+                            let est = rcd_chroma_est(c_n, g_n, g_c);
+                            let weight = 1.0 / (d2 * (g_diff * g_diff + CHROMA_EPS_SQ));
+                            acc.push(est, weight);
+                        }
+                    }
+                    if let Some(v) = acc.finish() {
+                        resolved = Some(v);
+                        break;
+                    }
+                }
+                out[idx][ch] = resolved.unwrap_or(out[idx][1]);
+            }
+        }
+    }
 }
 
 /// Derive linear `WB-camera -> linear sRGB (D65)` 3x3 matrix from DNG `ColorMatrix1` and `AsShotNeutral`

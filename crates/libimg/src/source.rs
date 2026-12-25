@@ -8,7 +8,7 @@
     feature = "tiff"
 ))]
 use libimg_codec::stream::RowDecoder;
-#[cfg(all(feature = "tiff", feature = "dng"))]
+#[cfg(all(feature = "tiff", any(feature = "dng", feature = "raw")))]
 use libimg_codec::stream::SeekableStreamRowDecoder;
 #[cfg(feature = "tiff")]
 use libimg_codec::stream::open_seekable_stream_decoder;
@@ -130,6 +130,13 @@ impl ImgContext {
                 {
                     return Ok(None);
                 }
+                #[cfg(feature = "raw")]
+                if let SeekableStreamRowDecoder::Tiff(ref tiff_dec) = decoder
+                    && tiff_dec.has_camera_raw_hint()
+                    && self.codec_can_decode("raw")
+                {
+                    return Ok(None);
+                }
                 collect_row_decoder(&mut decoder, CodecFormat::Tiff, metered.len(), &self.budget)
                     .map(Some)
             })();
@@ -189,7 +196,11 @@ impl ImgContext {
         if self.codec_can_decode("dng") && libimg_raw::looks_like_dng(head) {
             return false;
         }
-        #[cfg(not(feature = "dng"))]
+        #[cfg(feature = "raw")]
+        if self.codec_can_decode("raw") && libimg_raw::may_be_camera_raw_prefix(head) {
+            return false;
+        }
+        #[cfg(not(any(feature = "dng", feature = "raw")))]
         let _ = head;
         self.codec_can_decode("tiff")
     }

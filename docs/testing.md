@@ -54,7 +54,7 @@ test profiles:
 | `core` | `libimg-core`, `libimg-io`, `libimg-store`, `libimg-ir`, `libimg-test`, `libimg` | Core types, budgets, I/O, store, IR, fixtures, and top-level facade (default features). |
 | `ops` | `libimg-ops`, `libimg-simd`, `libimg-hal` | Point/color/spatial/compose ops, isolated SIMD kernels, and CPU HAL. Pass `--features libimg-hal/parallel,libimg-hal/simd` for optional HAL features. |
 | `codecs` | `libimg-codec` | All 18 built-in codec features (17 integration test targets), streaming codecs, and `B1–B10` preflight guards. |
-| `raw` | `libimg-raw` | Clean-room DNG decoding, demosaicing, and camera TOML profiles. (Packed RAW Bayer in `libimg-codec` lives in `scripts/test-subset codecs --test raw_bayer`.) |
+| `raw` | `libimg-raw` | Clean-room DNG and vendor camera RAW (`CR2`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`) decoding, demosaicing (incl. RCD and X-Trans 6×6), and camera TOML profiles. (Packed RAW Bayer in `libimg-codec` lives in `scripts/test-subset codecs --test raw_bayer`; end-to-end vendor RAW dispatch/adversarial tests live in `crates/libimg/tests/m6_raw_formats.rs`.) |
 | `gpu` | `libimg-wgpu` | `naga` WGSL validation and `wgpu` compute/timing tests. Requires a Vulkan (e.g. Mesa Lavapipe), Metal, or DX12 adapter. |
 | `bindings` | `libimg-ffi`, `libimg-py`, `libimg-wasm`, `libimg-agent` | C99 ABI, PyO3/PEP 3118, host-side WASM API, and agent CLI/MCP tests. |
 | `bench` | `libimg-bench-schema`, `libimg-bench` | JSON schema/SQLite views, CLI, dashboard, E2E transports, and backend/SIMD/H1–H11 gates. |
@@ -122,9 +122,9 @@ All five targets run under strict `ResourceBudget` caps (`fuzz_budget`:
 | Target | Entrypoints & Invariants |
 |---|---|
 | `fuzz_probe` | `sniff_container`, `is_avif_brand`, `check_container_preflight`, `check_container_prefix_preflight`, `check_source_preflight`, `ImgContext::{probe,probe_source}`, and `libimg_agent::probe_bytes`; asserts slice/probe parity, budget bounds on every `Ok(PreflightReport)`, and `<= PREFLIGHT_HEADER_WINDOW` (64 KiB) bytes read. |
-| `fuzz_decode` | `decode_auto`, `ImgContext::{decode_bytes,decode_bytes_as}` across all 17 self-describing container formats, plus multi-frame/page/entry decoders (GIF, TIFF, WebP, ICO); asserts `decode_auto` vs `decode_bytes` parity and `spec`/`data`/budget consistency. |
+| `fuzz_decode` | `decode_auto`, `ImgContext::{decode_bytes,decode_bytes_as}` across all 18 container-capable codec formats (incl. `CodecFormat::Raw` for `CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`), plus multi-frame/page/entry decoders (GIF, TIFF, WebP, ICO); asserts `decode_auto` vs `decode_bytes` parity and `spec`/`data`/budget consistency. |
 | `fuzz_decode_source` | Chunked/interrupted non-seekable `StreamSource` (unknown, exact, and forged lengths), chunked seekable `ByteSource`, `ImgContext::decode_source`, `open_stream_decoder`, and `open_seekable_stream_decoder` parity against slice decode. |
-| `fuzz_dng_parse` | `looks_like_dng`, `preflight_dng_source`, `decode_dng_source`, `decode_dng_roi_source`, `develop_raw` (metadata, neutral, and extreme/fuzzed `DevelopParams`), `libimg_codec::decode_dng`, `unpack_raw_bayer`, and `CameraProfile::from_toml_str`. |
+| `fuzz_dng_parse` | `looks_like_dng`, `preflight_dng_source`, `decode_dng_source`, `decode_dng_roi_source`, `looks_like_camera_raw`, `preflight_camera_raw_source`, `decode_camera_raw_source`, `develop_raw` (metadata, neutral, and extreme/fuzzed `DevelopParams`), `libimg_codec::{decode_dng,decode_camera_raw}`, `unpack_raw_bayer`, and `CameraProfile::from_toml_str`. |
 | `fuzz_pipeline_and_agent` | Structured `Arbitrary` `Pipeline` op chains (point, color, spatial, mask, compose), raw & structured `DagDocument` (JSON/TOML) validation/canonicalization/dry-run, and `libimg_agent::run_mcp_stdio` (with all file-path arguments for path-taking MCP tools rewritten into a per-call `tempfile::TempDir` sandbox so fuzzing never reads or writes arbitrary host paths). |
 
 ### Running `fuzz/` Offline

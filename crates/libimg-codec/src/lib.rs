@@ -38,6 +38,8 @@ pub mod psd;
 #[cfg(feature = "qoi")]
 pub mod qoi;
 #[cfg(feature = "raw")]
+pub mod raw_codec;
+#[cfg(feature = "raw")]
 pub mod raw_unpack;
 pub mod sequence;
 pub mod stream;
@@ -128,6 +130,8 @@ pub use preflight::{
 pub use psd::decode_psd;
 #[cfg(feature = "qoi")]
 pub use qoi::{decode_qoi, encode_qoi};
+#[cfg(feature = "raw")]
+pub use raw_codec::{decode_camera_raw, decode_camera_raw_with_registry, develop_camera_raw};
 #[cfg(feature = "raw")]
 pub use raw_unpack::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
 pub use sequence::{
@@ -229,6 +233,7 @@ impl CodecFormat {
             "ff" => Some(Self::Farbfeld),
             "dds" => Some(Self::Dds),
             "psd" | "psb" => Some(Self::Psd),
+            "cr2" | "nef" | "arw" | "orf" | "rw2" | "raf" => Some(Self::Raw),
             _ => None,
         }
     }
@@ -858,11 +863,21 @@ pub fn register_builtin_codecs(registry: &mut CodecRegistry) -> ImgResult<()> {
     #[cfg(feature = "raw")]
     registry.register_or_replace(CodecInfo {
         id: "raw".to_owned(),
-        display_name: "Bayer RAW Unpack (12/14/16-bit)".to_owned(),
+        display_name: "Camera RAW (CR2/NEF/ARW/ORF/RW2/RAF) & Bayer Unpack".to_owned(),
         probe: FormatProbe::new(
             "raw",
             "image/x-raw",
-            vec!["raw".to_owned(), "cfa".to_owned(), "dng".to_owned()],
+            vec![
+                "raw".to_owned(),
+                "cfa".to_owned(),
+                "dng".to_owned(),
+                "cr2".to_owned(),
+                "nef".to_owned(),
+                "arw".to_owned(),
+                "orf".to_owned(),
+                "rw2".to_owned(),
+                "raf".to_owned(),
+            ],
             0,
             b"II\x2A\x00".to_vec(),
             None,
@@ -1113,8 +1128,15 @@ pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecForma
         ContainerKind::Qoi => Ok((CodecFormat::Qoi, decode_qoi(src, budget)?)),
         #[cfg(feature = "pnm")]
         ContainerKind::Pnm => Ok((CodecFormat::Pnm, decode_pnm(src, budget)?)),
-        #[cfg(any(feature = "tiff", feature = "dng"))]
+        #[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
         ContainerKind::Tiff => {
+            // Check vendor RAW before `looks_like_dng`: `looks_like_camera_raw` already yields
+            // `false` when `DNGVersion` (50706) is present, whereas `looks_like_dng` also matches
+            // generic `PhotometricInterpretation == 32803` (CFA) TIFFs without `DNGVersion`.
+            #[cfg(feature = "raw")]
+            if libimg_raw::looks_like_camera_raw(src) {
+                return Ok((CodecFormat::Raw, decode_camera_raw(src, budget)?));
+            }
             #[cfg(feature = "dng")]
             if libimg_raw::looks_like_dng(src) {
                 return Ok((CodecFormat::Dng, decode_dng(src, budget)?));
@@ -1125,7 +1147,7 @@ pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecForma
             }
             #[cfg(not(feature = "tiff"))]
             Err(ImgError::unsupported(
-                "TIFF input is not a Bayer CFA DNG and the `tiff` codec feature is disabled",
+                "TIFF input is not a supported DNG/camera RAW container and the `tiff` codec feature is disabled",
                 Some(0),
             ))
         }
@@ -1153,6 +1175,8 @@ pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecForma
         ContainerKind::Dds => Ok((CodecFormat::Dds, decode_dds(src, budget)?)),
         #[cfg(feature = "psd")]
         ContainerKind::Psd => Ok((CodecFormat::Psd, decode_psd(src, budget)?)),
+        #[cfg(feature = "raw")]
+        ContainerKind::Raw => Ok((CodecFormat::Raw, decode_camera_raw(src, budget)?)),
         other => Err(ImgError::unsupported(
             format!("no built-in enabled decoder for detected container {other:?}"),
             Some(0),

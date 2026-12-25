@@ -5,7 +5,7 @@ use std::io::Cursor;
 
 use arbitrary::Unstructured;
 use libfuzzer_sys::{Corpus, fuzz_target};
-use libimg_codec::decode_dng as codec_decode_dng;
+use libimg_codec::{decode_camera_raw as codec_decode_camera_raw, decode_dng as codec_decode_dng};
 use libimg_core::{CfaPattern, ImageSpec, ResourceBudget};
 use libimg_fuzz::{
     ChunkedByteSource, MAX_FUZZ_INPUT_BYTES, assert_decoded_within_budget, fuzz_budget,
@@ -13,9 +13,10 @@ use libimg_fuzz::{
 };
 use libimg_io::{SliceSource, StreamSource};
 use libimg_raw::{
-    CameraProfile, DemosaicAlgorithm, DevelopParams, RawPackFormat, RawUnpackParams,
-    decode_dng_roi_source, decode_dng_source, develop_raw, looks_like_dng, preflight_dng_source,
-    unpack_raw_bayer,
+    CameraProfile, DemosaicAlgorithm, DevelopParams, RawPackFormat, RawUnpackParams, XTransPattern,
+    decode_camera_raw_source, decode_dng_roi_source, decode_dng_source, develop_raw,
+    looks_like_camera_raw, looks_like_dng, may_be_camera_raw_prefix, preflight_camera_raw_prefix,
+    preflight_camera_raw_source, preflight_dng_source, unpack_raw_bayer, unpack_raw_xtrans,
 };
 
 fn assert_raw_spec_within_budget(spec: &ImageSpec, byte_len: usize, budget: &ResourceBudget) {
@@ -62,10 +63,12 @@ fn fuzzed_roi(data: &[u8]) -> (u32, u32, u32, u32) {
 
 fn fuzzed_develop_params(data: &[u8]) -> DevelopParams {
     let mut u = Unstructured::new(data);
-    let algorithm = if u.arbitrary::<bool>().unwrap_or(false) {
-        DemosaicAlgorithm::Bilinear
-    } else {
-        DemosaicAlgorithm::MalvarHeCutler
+    let algorithm = match u.arbitrary::<u8>().unwrap_or(0) % 5 {
+        0 => DemosaicAlgorithm::Bilinear,
+        1 => DemosaicAlgorithm::MalvarHeCutler,
+        2 => DemosaicAlgorithm::Rcd,
+        3 => DemosaicAlgorithm::XTransBilinear,
+        _ => DemosaicAlgorithm::XTransDirectional,
     };
     let next_f32 = |u: &mut Unstructured<'_>| f32::from_bits(u.arbitrary::<u32>().unwrap_or(0));
     DevelopParams {
@@ -129,10 +132,10 @@ fuzz_target!(|data: &[u8]| -> Corpus {
 
         let flags = data.last().copied().unwrap_or(0);
         if let Ok(mut params) = DevelopParams::from_dng_metadata(&dng.metadata, None) {
-            params.algorithm = if flags & 1 == 0 {
-                DemosaicAlgorithm::MalvarHeCutler
-            } else {
-                DemosaicAlgorithm::Bilinear
+            params.algorithm = match flags % 3 {
+                0 => DemosaicAlgorithm::MalvarHeCutler,
+                1 => DemosaicAlgorithm::Bilinear,
+                _ => DemosaicAlgorithm::Rcd,
             };
             params.clamp_output = flags & 2 == 0;
             if let Ok((spec, _caps, bytes)) = develop_raw(&dng.mosaic, &params, &budget) {
@@ -178,6 +181,58 @@ fuzz_target!(|data: &[u8]| -> Corpus {
         assert_decoded_within_budget(&img, &budget);
     }
 
+    // Vendor camera RAW (CR2/NEF/ARW/ORF/RW2/RAF) preflight, decode, and develop.
+    let _ = looks_like_camera_raw(data);
+    let _ = may_be_camera_raw_prefix(data);
+    for b in [&budget, &tight] {
+        if let Ok(meta) = preflight_camera_raw_source(&slice_src, b) {
+            assert!(meta.width > 0 && meta.width <= b.max_width);
+            assert!(meta.height > 0 && meta.height <= b.max_height);
+            assert!(u64::from(meta.width) * u64::from(meta.height) <= b.max_pixels);
+            assert!(meta.estimated_live_bytes <= b.max_live_bytes);
+            assert!(meta.metadata_bytes <= b.max_metadata_bytes);
+            assert!(meta.frames <= b.max_frames);
+        }
+        if let Ok(pre) = preflight_camera_raw_prefix(data, false, b) {
+            if let (Some(w), Some(h)) = (pre.width, pre.height) {
+                assert!(w > 0 && w <= b.max_width);
+                assert!(h > 0 && h <= b.max_height);
+                assert!(u64::from(w) * u64::from(h) <= b.max_pixels);
+            }
+            assert!(pre.estimated_live_bytes <= b.max_live_bytes);
+            assert!(pre.metadata_bytes <= b.max_metadata_bytes);
+        }
+    }
+    let _ = preflight_camera_raw_source(&chunked, &budget);
+    let raw_stream = StreamSource::new(Cursor::new(data));
+    let _ = preflight_camera_raw_source(&raw_stream, &budget);
+    if let Ok(raw) = decode_camera_raw_source(&slice_src, &budget) {
+        assert_raw_spec_within_budget(&raw.mosaic.spec, raw.mosaic.samples.len() * 2, &budget);
+        let flags = data.last().copied().unwrap_or(0);
+        if let Ok(mut params) = DevelopParams::from_camera_raw_metadata(&raw.metadata, None) {
+            params.algorithm = if raw.metadata.cfa_pattern == CfaPattern::XTrans6x6 {
+                if flags & 1 == 0 {
+                    DemosaicAlgorithm::XTransDirectional
+                } else {
+                    DemosaicAlgorithm::XTransBilinear
+                }
+            } else {
+                match flags % 3 {
+                    0 => DemosaicAlgorithm::Rcd,
+                    1 => DemosaicAlgorithm::MalvarHeCutler,
+                    _ => DemosaicAlgorithm::Bilinear,
+                }
+            };
+            params.clamp_output = flags & 2 == 0;
+            if let Ok((spec, _caps, bytes)) = develop_raw(&raw.mosaic, &params, &budget) {
+                assert_raw_spec_within_budget(&spec, bytes.len(), &budget);
+            }
+        }
+    }
+    if let Ok(img) = codec_decode_camera_raw(data, &budget) {
+        assert_decoded_within_budget(&img, &budget);
+    }
+
     // Secondary modes: packed RAW Bayer unpacker and CameraProfile TOML parser.
     if let Some((&0x7E, rest)) = data.split_first() {
         let mut u = Unstructured::new(rest);
@@ -203,7 +258,15 @@ fuzz_target!(|data: &[u8]| -> Corpus {
                 pack: pack_from_bytes(pk, depth),
                 row_stride_bytes: has_stride.then_some(stride as usize),
             };
-            if let Ok(mosaic) = unpack_raw_bayer(u.take_rest(), params, &budget) {
+            let payload = u.take_rest();
+            if params.pattern == CfaPattern::XTrans6x6 {
+                let phase = XTransPattern::STANDARD.shifted(u32::from(mode >> 1), u32::from(cfa));
+                if let Ok(mosaic) =
+                    unpack_raw_xtrans(payload, width, height, phase, params.pack, &budget)
+                {
+                    assert_raw_spec_within_budget(&mosaic.spec, mosaic.samples.len() * 2, &budget);
+                }
+            } else if let Ok(mosaic) = unpack_raw_bayer(payload, params, &budget) {
                 assert_raw_spec_within_budget(&mosaic.spec, mosaic.samples.len() * 2, &budget);
             }
         }

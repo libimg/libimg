@@ -91,7 +91,7 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
 | farbfeld | `farbfeld` | `ff` | Yes (RGBA16) | Yes (RGBA16) | Yes |
 | DDS | `dds` | `dds` | Yes (DX9/DX10, BC1–BC5, BC7) | Yes (RGBA8/16F/32F) | Bounded buffer |
 | PSD / PSB | `psd` | `psd`, `psb` | Yes (flattened composite) | No | Bounded buffer |
-| Packed RAW Bayer | `raw` | *(explicit API)* | `unpack_raw_bayer` | `pack_raw_bayer` | — |
+| Camera RAW & Packed Bayer | `raw` | `cr2`, `nef`, `arw`, `orf`, `rw2`, `raf` | Yes (CR2/NEF/ARW/ORF/RW2/RAF + `unpack_raw_bayer`) | `pack_raw_bayer` | Bounded buffer |
 
 ### Cargo Features
 

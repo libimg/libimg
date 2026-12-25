@@ -133,8 +133,8 @@
 //!
 //! - [`core`] (`libimg-core`): [`ImageSpec`], [`PixelFormat`], [`ColorInfo`], [`ResourceBudget`], [`ImgError`], [`CodecRegistry`], [`OpRegistry`]
 //! - [`io`] (`libimg-io`): [`ByteSource`], [`SliceSource`], [`MemorySource`], [`StreamSource`], `FileSource` (non-`wasm32`), [`MeteredSource`], [`IoMeter`], [`RangeCoalescer`], [`SafeCursor`], [`CycleGuard`]
-//! - [`codec`] (`libimg-codec`): `B1–B10` preflight, 15 built-in codec families (`PNG`, `JPEG` decode-only, `PNM`/`PAM`, `QOI`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `DNG`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`, packed `RAW` Bayer), [`RowDecoder`], [`StreamSink`]
-//! - [`raw`] (`libimg-raw`): Bayer RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, and demosaicing
+//! - [`codec`] (`libimg-codec`): `B1–B10` preflight, 18 built-in codec families (`PNG`, `JPEG` decode-only, `PNM`/`PAM`, `QOI`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `DNG`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`, `farbfeld`, `DDS`, `PSD`/`PSB` decode-only, camera `RAW` & packed Bayer), [`RowDecoder`], [`StreamSink`]
+//! - [`raw`] (`libimg-raw`): Bayer/X-Trans RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, vendor camera RAW (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decoding, and demosaicing (incl. RCD and X-Trans 6×6)
 //! - [`ops`] (`libimg-ops`): [`Op`], [`SpatialOp`], [`BorderMode`], [`Lut1D`], [`PorterDuff`], [`OpKind`]
 //! - [`ir`] (`libimg-ir`): 4-state `64×64` sparse [`Mask`], mask algebra, [`OpChain`], [`CompiledOpChain`], [`DagGraph`], [`DagPlan`]
 //! - [`store`] (`libimg-store`): 64-bit tile-epoch [`ImageStore`], 4-tier [`StorePool`], [`IdleSyncPolicy`], [`RepKind`]
@@ -214,7 +214,10 @@ pub use libimg_codec::{
 #[cfg(feature = "pnm")]
 pub use libimg_codec::{PnmKind, decode_pnm, encode_pam, encode_pnm};
 #[cfg(feature = "raw")]
-pub use libimg_codec::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
+pub use libimg_codec::{
+    RawPackFormat, RawUnpackParams, decode_camera_raw, decode_camera_raw_with_registry,
+    develop_camera_raw, pack_raw_bayer, unpack_raw_bayer,
+};
 #[cfg(feature = "bmp")]
 pub use libimg_codec::{decode_bmp, encode_bmp};
 #[cfg(feature = "dds")]

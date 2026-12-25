@@ -8,6 +8,8 @@ use std::sync::Arc;
 use libimg_codec::decode_avif;
 #[cfg(feature = "bmp")]
 use libimg_codec::decode_bmp;
+#[cfg(feature = "raw")]
+use libimg_codec::decode_camera_raw;
 #[cfg(feature = "dds")]
 use libimg_codec::decode_dds;
 #[cfg(feature = "dng")]
@@ -456,6 +458,12 @@ impl ImgContext {
     pub fn decode_bytes(&self, src: &[u8]) -> ImgResult<DecodedImage> {
         let report = check_container_preflight(src, &self.budget)?;
         if report.container == ContainerKind::Tiff {
+            // Check vendor RAW before `looks_like_dng`: `looks_like_camera_raw` yields `false`
+            // whenever `DNGVersion` (50706) is present, while `looks_like_dng` matches any CFA TIFF.
+            #[cfg(feature = "raw")]
+            if libimg_raw::looks_like_camera_raw(src) && self.codec_can_decode("raw") {
+                return self.decode_bytes_as(src, CodecFormat::Raw);
+            }
             #[cfg(feature = "dng")]
             if libimg_raw::looks_like_dng(src) && self.codec_can_decode("dng") {
                 return self.decode_bytes_as(src, CodecFormat::Dng);
@@ -464,12 +472,15 @@ impl ImgContext {
                 return self.decode_bytes_as(src, CodecFormat::Tiff);
             }
         }
-        // Route footer-sniffed TGA 2.0, multi-magic HDR (`#?RADIANCE`/`#?RGBE`), and
-        // multi-brand AVIF (`avif`/`avis`/`mif1`) directly when registered & enabled.
+        // Route footer-sniffed TGA 2.0, multi-magic HDR (`#?RADIANCE`/`#?RGBE`),
+        // multi-brand AVIF (`avif`/`avis`/`mif1`), and non-TIFF camera RAW
+        // (`ORF`/`RW2`/`RAF`) directly when registered & enabled.
         let direct_fmt = match report.container {
             ContainerKind::Tga => Some(CodecFormat::Tga),
             ContainerKind::Hdr => Some(CodecFormat::Hdr),
             ContainerKind::Isobmff if is_avif_brand(src) => Some(CodecFormat::Avif),
+            #[cfg(feature = "raw")]
+            ContainerKind::Raw => Some(CodecFormat::Raw),
             _ => None,
         };
         if let Some(fmt) = direct_fmt
@@ -541,6 +552,20 @@ impl ImgContext {
             CodecFormat::Dds => decode_dds(src, &self.budget),
             #[cfg(feature = "psd")]
             CodecFormat::Psd => decode_psd(src, &self.budget),
+            #[cfg(feature = "raw")]
+            CodecFormat::Raw => {
+                if libimg_raw::has_non_tiff_camera_raw_magic(src)
+                    || libimg_raw::looks_like_camera_raw(src)
+                {
+                    decode_camera_raw(src, &self.budget)
+                } else {
+                    Err(ImgError::unsupported(
+                        "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/NEF/ARW/ORF/RW2/RAF container)",
+                        None,
+                    ))
+                }
+            }
+            #[cfg(not(feature = "raw"))]
             CodecFormat::Raw => Err(ImgError::unsupported(
                 "RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer",
                 None,

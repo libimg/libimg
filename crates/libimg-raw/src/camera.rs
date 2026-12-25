@@ -6,12 +6,21 @@ use libimg_core::{CfaPattern, ImgError, ImgResult};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::unpack::validate_bayer_pattern;
+use crate::formats::CameraRawMetadata;
+use crate::unpack::{XTransPattern, validate_cfa_pattern};
 
-const EMBEDDED_DNG_GENERIC_BAYER: &str =
-    include_str!("../../../configs/cameras/dng_generic_bayer.toml");
-const EMBEDDED_SYNTHETIC_APSC_14BIT: &str =
-    include_str!("../../../configs/cameras/synthetic_apsc_14bit.toml");
+const EMBEDDED_PROFILES: &[&str] = &[
+    include_str!("../../../configs/cameras/dng_generic_bayer.toml"),
+    include_str!("../../../configs/cameras/synthetic_apsc_14bit.toml"),
+    include_str!("../../../configs/cameras/cr2_generic_bayer.toml"),
+    include_str!("../../../configs/cameras/nef_generic_bayer.toml"),
+    include_str!("../../../configs/cameras/arw_generic_bayer.toml"),
+    include_str!("../../../configs/cameras/orf_generic_bayer.toml"),
+    include_str!("../../../configs/cameras/rw2_generic_bayer.toml"),
+    include_str!("../../../configs/cameras/raf_generic_bayer.toml"),
+    include_str!("../../../configs/cameras/raf_generic_xtrans.toml"),
+    include_str!("../../../configs/cameras/synthetic_xtrans_14bit.toml"),
+];
 
 #[derive(Debug, Error)]
 enum CameraConfigError {
@@ -54,6 +63,8 @@ pub struct CameraProfile {
     #[serde(default)]
     pub unique_camera_model: Option<String>,
     pub cfa_pattern: CfaPattern,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xtrans_pattern: Option<XTransPattern>,
     pub bit_depth: u8,
     #[serde(deserialize_with = "deserialize_scalar_or_quad")]
     pub black_level: [f32; 4],
@@ -95,7 +106,14 @@ impl CameraProfile {
             .map_err(ImgError::from)
     }
 
-    /// Validate metadata, Bayer layout, bit depth, black/white bounds, WB, and ColorMatrix1 invertibility.
+    /// Return the effective 6×6 [`XTransPattern`] when `cfa_pattern` is [`CfaPattern::XTrans6x6`].
+    #[inline]
+    pub fn effective_xtrans_pattern(&self) -> Option<XTransPattern> {
+        (self.cfa_pattern == CfaPattern::XTrans6x6)
+            .then(|| self.xtrans_pattern.unwrap_or(XTransPattern::STANDARD))
+    }
+
+    /// Validate metadata, CFA layout, bit depth, black/white bounds, WB, and ColorMatrix1 invertibility.
     pub fn validate(&self) -> ImgResult<()> {
         if self.id.trim().is_empty() {
             return Err(ImgError::malformed(
@@ -109,7 +127,16 @@ impl CameraProfile {
                 None,
             ));
         }
-        validate_bayer_pattern(self.cfa_pattern)?;
+        validate_cfa_pattern(self.cfa_pattern)?;
+        if let Some(xp) = &self.xtrans_pattern {
+            if self.cfa_pattern != CfaPattern::XTrans6x6 {
+                return Err(ImgError::malformed(
+                    "camera profile xtrans_pattern requires cfa_pattern = \"x_trans6x6\"",
+                    None,
+                ));
+            }
+            xp.validate()?;
+        }
         if !(8..=16).contains(&self.bit_depth) {
             return Err(ImgError::malformed_bounds(
                 "camera profile bit_depth must be in 8..=16",
@@ -195,8 +222,9 @@ impl CameraRegistry {
     /// Construct a registry seeded with built-in clean-room camera TOML profiles.
     pub fn with_builtin_defaults() -> ImgResult<Self> {
         let mut reg = Self::new();
-        reg.load_toml_str(EMBEDDED_DNG_GENERIC_BAYER)?;
-        reg.load_toml_str(EMBEDDED_SYNTHETIC_APSC_14BIT)?;
+        for src in EMBEDDED_PROFILES {
+            reg.load_toml_str(src)?;
+        }
         Ok(reg)
     }
 
@@ -268,6 +296,28 @@ impl CameraRegistry {
                 .as_deref()
                 .is_some_and(|u| u.trim().to_ascii_lowercase() == target)
         })
+    }
+
+    /// Look up an exact profile match for `meta` by `UniqueCameraModel`, then `(make, model)`.
+    pub fn lookup_exact_for_raw(&self, meta: &CameraRawMetadata) -> Option<&CameraProfile> {
+        if let Some(unique) = meta.unique_camera_model.as_deref()
+            && let Some(profile) = self.lookup_unique_model(unique)
+        {
+            return Some(profile);
+        }
+        if let (Some(make), Some(model)) = (meta.make.as_deref(), meta.model.as_deref())
+            && let Some(profile) = self.lookup_make_model(make, model)
+        {
+            return Some(profile);
+        }
+        None
+    }
+
+    /// Look up a profile for `meta` by `UniqueCameraModel`, then `(make, model)`, falling back
+    /// to the format's generic clean-room profile (`cr2_generic_bayer`, `raf_generic_xtrans`, etc.).
+    pub fn lookup_for_raw(&self, meta: &CameraRawMetadata) -> Option<&CameraProfile> {
+        self.lookup_exact_for_raw(meta)
+            .or_else(|| self.get(meta.format.default_profile_id(meta.cfa_pattern)))
     }
 
     /// List all registered profiles sorted by `id`.

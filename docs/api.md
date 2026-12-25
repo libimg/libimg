@@ -39,7 +39,7 @@ This document maps the full public Rust API of the `libimg` facade crate (`crate
 
 Returned by `probe`, `probe_source`, `check_container_preflight`, `check_container_prefix_preflight`, and `check_source_preflight` without allocating pixel buffers:
 
-- `container: ContainerKind` (`Png`, `Jpeg`, `Tiff`, `Gif`, `Webp`, `Isobmff`, `OpenExr`, `Jxl`, `Pnm`, `Qoi`, `Bmp`, `Tga`, `Hdr`, `Ico`, `Unknown`)
+- `container: ContainerKind` (`Png`, `Jpeg`, `Tiff`, `Gif`, `Webp`, `Isobmff`, `OpenExr`, `Jxl`, `Pnm`, `Qoi`, `Bmp`, `Tga`, `Hdr`, `Ico`, `Farbfeld`, `Dds`, `Psd`, `Raw`, `Unknown`)
 - `width: Option<u32>`, `height: Option<u32>`
 - `estimated_live_bytes: u64`
 - `frames: u32`
@@ -75,11 +75,11 @@ Note: TGA 2.0 detection relies on its trailing 26-byte footer (`TRUEVISION-XFILE
 | `Farbfeld` | `farbfeld` | `ff` | Yes (RGBA16) | Yes (RGBA16) | Yes | No | `TierBStrip1D` | 16 |
 | `Dds` | `dds` | `dds` | Yes (DX9/DX10, BC1–BC5, BC7) | Yes (RGBA8/16F/32F) | Bounded buffer | No | `TierATile2D` | 32 |
 | `Psd` | `psd` | `psd`, `psb` | Yes (flattened composite) | No | Bounded buffer | No | `TierCMinusMultiPass` | 32 |
-| `Raw` | `raw` | *(none)* | `unpack_raw_bayer` | `pack_raw_bayer` | — | No | `TierBStrip1D` | 16 |
+| `Raw` | `raw` | `cr2`, `nef`, `arw`, `orf`, `rw2`, `raf` | Yes (CR2/NEF/ARW/ORF/RW2/RAF + `unpack_raw_bayer`) | `pack_raw_bayer` | Bounded buffer | No | `TierBStrip1D` | 16 |
 
 Notes:
 - `save` on `.pbm` maps to `CodecFormat::Pnm` and encodes via `encode_pnm` (`P5` for integer `Gray`, `P6` for integer `Rgb`, `P7` PAM otherwise). Use `encode_pam` to force `P7`.
-- `save` on `.jpg`/`.jpeg` maps to `CodecFormat::Jpeg` and `save` on `.psd`/`.psb` maps to `CodecFormat::Psd`; both return `ImgError::UnsupportedFeature` because those built-in codecs are decode-only.
+- `save` on `.jpg`/`.jpeg` maps to `CodecFormat::Jpeg`, `save` on `.psd`/`.psb` maps to `CodecFormat::Psd`, and `save` on `.cr2`/`.nef`/`.arw`/`.orf`/`.rw2`/`.raf` maps to `CodecFormat::Raw`; all return `ImgError::UnsupportedFeature` because those built-in container codecs are decode-only.
 - Resident `ByteSource`s (`as_slice() == Some(_)`) always decode zero-copy in `decode_source`.
 
 ### `DecodedImage`
@@ -275,7 +275,7 @@ For images larger than you want to materialize in memory, `StreamPipeline` execu
 | `libimg::core` | `libimg-core` | `ImageSpec`, `PixelFormat` (`GRAY8`, `GRAY16`, `RGB8`, `RGBA8`, `RGBA16`, `RGBA_F16`, `RGBA_F32`), `ColorInfo`, `Cicp`, `Primaries`, `TransferFn`, `AlphaMode`, `ResourceBudget`, `BudgetTracker`, `ImgError`, `CodecRegistry`, `OpRegistry`, `DecodeCapabilities`, `SeekTier` |
 | `libimg::io` | `libimg-io` | `ByteSource`, `SliceSource`, `MemorySource`, `StreamSource`, `FileSource` *(non-`wasm32`)*, `MeteredSource`, `IoMeter`, `IoSnapshot`, `ByteRange`, `RangeCoalescer`, `CoalescedSpan`, `SafeCursor`, `CycleGuard` |
 | `libimg::codec` | `libimg-codec` | `CodecFormat`, `DecodedImage`, `B1–B10` preflight, per-format `decode_*`/`encode_*`, `decode_auto`, `encode_format`, `stream::{RowDecoder, StreamSink, StreamEncoderSink, ...}` |
-| `libimg::raw` | `libimg-raw` | `CameraProfile`, `CameraRegistry`, `DngImage`, `DngMetadata`, `decode_dng_roi_source`, `demosaic_bayer`, `develop_raw`, `DemosaicAlgorithm`, `DevelopParams`, packed Bayer unpack/pack |
+| `libimg::raw` | `libimg-raw` | `CameraProfile`, `CameraRegistry`, `CameraRawFormat`, `CameraRawImage`, `CameraRawMetadata`, `decode_camera_raw`, `preflight_camera_raw_source`, `DngImage`, `DngMetadata`, `decode_dng_roi_source`, `demosaic_bayer`, `demosaic_xtrans`, `develop_raw`, `DemosaicAlgorithm` (incl. `Rcd`, `XTransBilinear`, `XTransDirectional`), `DevelopParams`, `XTransPattern`, packed Bayer/X-Trans unpack/pack |
 | `libimg::ops` | `libimg-ops` | `Op`, `OpKind`, `SpatialOp`, `BorderMode`, `Lut1D`, `PorterDuff` (`Over`, `In`, `Out`, `Screen`, `Multiply`), `gaussian_kernel_1d` |
 | `libimg::ir` | `libimg-ir` | `Mask`, `MaskBuilder`, mask algebra/morphology/topology (`union`, `intersect`, `dilate`, `erode`, `feather_gaussian`, `connected_components`, `signed_distance`, etc.), `OpChain`, `CompiledOpChain`, `DagGraph`, `CompiledDag`, `DagPlan`, `TileByteMap` |
 | `libimg::store` | `libimg-store` | 64-bit tile-epoch `ImageStore`, 4-tier LRU `StorePool`, `EvictionTier`, `RepKind`, `RepMask`, `TileCoord`, `TileData`, `TileSource`, `FnTileSource`, `IdleSyncPolicy`, `IdleStepReport`, `MipDamage`, `StoreTelemetry` |

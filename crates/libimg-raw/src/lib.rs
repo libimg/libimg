@@ -1,25 +1,34 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room Bayer RAW unpacking, hot-loadable camera TOML profiles, DNG 1.4/1.7 read/write,
-//! and Malvar-He-Cutler / bilinear demosaicing for `libimg`.
+//! Clean-room Bayer and 6×6 X-Trans RAW unpacking, hot-loadable camera TOML profiles,
+//! DNG 1.4/1.7 read/write, vendor camera RAW container decoders (`CR2`, `NEF`, `ARW`,
+//! `ORF`, `RW2`, `RAF`), and bilinear / Malvar-He-Cutler / RCD / X-Trans demosaicing
+//! for `libimg`.
 
 pub mod camera;
 pub mod demosaic;
 pub mod dng;
+pub mod formats;
 pub mod unpack;
 
 pub use camera::{CameraProfile, CameraRegistry};
 pub use demosaic::{
-    DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer, develop_raw,
-    develop_raw_pixels,
+    DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer, demosaic_cfa,
+    demosaic_xtrans, develop_raw, develop_raw_pixels,
 };
 pub use dng::{
     DngCompression, DngEndianness, DngImage, DngMetadata, DngWriteOptions, decode_dng,
     decode_dng_roi_source, decode_dng_source, encode_dng, encode_dng_simple, looks_like_dng,
     preflight_dng_source,
 };
+pub use formats::{
+    CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, decode_camera_raw,
+    decode_camera_raw_source, has_non_tiff_camera_raw_magic, looks_like_camera_raw,
+    may_be_camera_raw_prefix, preflight_camera_raw_prefix, preflight_camera_raw_source,
+    sniff_camera_raw,
+};
 pub use unpack::{
-    CfaChannel, RawMosaicBuffer, RawPackFormat, RawUnpackParams, bayer_channel_at,
-    bayer_phase_index, pack_raw_bayer, shift_bayer_pattern, unpack_raw_bayer,
-    validate_bayer_pattern,
+    CfaChannel, RawMosaicBuffer, RawPackFormat, RawUnpackParams, XTransPattern, bayer_channel_at,
+    bayer_phase_index, pack_raw_bayer, shift_bayer_pattern, unpack_raw_bayer, unpack_raw_xtrans,
+    validate_bayer_pattern, validate_cfa_pattern,
 };

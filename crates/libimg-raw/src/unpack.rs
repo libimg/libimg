@@ -2,9 +2,9 @@ use libimg_core::{
     AlphaMode, BitDepth, CfaPattern, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec,
     ImgError, ImgResult, PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier, TransferFn,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Primary Bayer color filter array channel at a sensor coordinate.
+/// Primary color filter array channel at a sensor coordinate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CfaChannel {
     Red,
@@ -23,6 +23,198 @@ impl CfaChannel {
             Self::Blue => 2,
         }
     }
+
+    /// Map a TIFF/EP / DNG / RAF RGB CFA byte (`0 = R, 1 = G, 2 = B`) to [`CfaChannel`].
+    #[inline]
+    pub fn from_rgb_byte(byte: u8) -> ImgResult<Self> {
+        match byte {
+            0 => Ok(Self::Red),
+            1 => Ok(Self::GreenOnRedRow),
+            2 => Ok(Self::Blue),
+            other => Err(ImgError::malformed(
+                format!("invalid CFA RGB channel byte {other} (expected 0=R, 1=G, 2=B)"),
+                None,
+            )),
+        }
+    }
+}
+
+/// Validated 6×6 RGB color filter array tile for Fujifilm X-Trans mosaics (row-major).
+///
+/// Serializes as a 36-character uppercase ASCII string of `R`, `G`, and `B` for
+/// compact, human-readable `configs/cameras/*.toml` profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct XTransPattern([CfaChannel; 36]);
+
+impl XTransPattern {
+    /// Standard Fujifilm X-Trans 6×6 CFA layout (20 G, 8 R, 8 B; every row and column
+    /// contains all three primaries):
+    ///
+    /// ```text
+    /// G B G G R G
+    /// R G R B G B
+    /// G B G G R G
+    /// G R G G B G
+    /// B G B R G R
+    /// G R G G B G
+    /// ```
+    pub const STANDARD: Self = {
+        use CfaChannel::{Blue as B, GreenOnRedRow as G, Red as R};
+        Self([
+            G, B, G, G, R, G, // row 0
+            R, G, R, B, G, B, // row 1
+            G, B, G, G, R, G, // row 2
+            G, R, G, G, B, G, // row 3
+            B, G, B, R, G, R, // row 4
+            G, R, G, G, B, G, // row 5
+        ])
+    };
+
+    /// Construct a validated 6×6 X-Trans pattern from 36 row-major [`CfaChannel`] cells.
+    ///
+    /// Green variants are normalized to [`CfaChannel::GreenOnRedRow`], and the tile must
+    /// contain at least one red, one green, and one blue photosite.
+    pub fn new(mut cells: [CfaChannel; 36]) -> ImgResult<Self> {
+        for cell in &mut cells {
+            if *cell == CfaChannel::GreenOnBlueRow {
+                *cell = CfaChannel::GreenOnRedRow;
+            }
+        }
+        let pat = Self(cells);
+        pat.validate()?;
+        Ok(pat)
+    }
+
+    /// Construct a validated 6×6 pattern from 36 row-major RGB bytes (`0 = R, 1 = G, 2 = B`).
+    pub fn from_rgb_bytes(bytes: &[u8]) -> ImgResult<Self> {
+        if bytes.len() != 36 {
+            return Err(ImgError::malformed_bounds(
+                "X-Trans 6x6 CFA pattern must contain exactly 36 bytes",
+                None,
+                36,
+                bytes.len() as u64,
+            ));
+        }
+        let mut cells = [CfaChannel::GreenOnRedRow; 36];
+        for (dst, &b) in cells.iter_mut().zip(bytes) {
+            *dst = CfaChannel::from_rgb_byte(b)?;
+        }
+        Self::new(cells)
+    }
+
+    /// Parse a 36-character ASCII `R`/`G`/`B` row-major pattern string (case-insensitive).
+    pub fn from_pattern_str(s: &str) -> ImgResult<Self> {
+        let trimmed = s.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() != 36 {
+            return Err(ImgError::malformed_bounds(
+                "X-Trans 6x6 pattern string must be exactly 36 ASCII R/G/B characters",
+                None,
+                36,
+                bytes.len() as u64,
+            ));
+        }
+        let mut cells = [CfaChannel::GreenOnRedRow; 36];
+        for (idx, &b) in bytes.iter().enumerate() {
+            cells[idx] = match b {
+                b'R' | b'r' => CfaChannel::Red,
+                b'G' | b'g' => CfaChannel::GreenOnRedRow,
+                b'B' | b'b' => CfaChannel::Blue,
+                _ => {
+                    return Err(ImgError::malformed(
+                        format!(
+                            "invalid X-Trans pattern character at index {idx} (expected R, G, or B)"
+                        ),
+                        Some(idx as u64),
+                    ));
+                }
+            };
+        }
+        Self::new(cells)
+    }
+
+    /// Format this 6×6 tile as a 36-character uppercase `R`/`G`/`B` string.
+    pub fn to_pattern_string(&self) -> String {
+        let mut out = String::with_capacity(36);
+        for cell in &self.0 {
+            out.push(match cell.rgb_index() {
+                0 => 'R',
+                1 => 'G',
+                _ => 'B',
+            });
+        }
+        out
+    }
+
+    /// Validate that the 6×6 tile contains at least one sample of each RGB primary.
+    pub fn validate(&self) -> ImgResult<()> {
+        let mut seen = [false; 3];
+        for cell in &self.0 {
+            seen[cell.rgb_index()] = true;
+        }
+        if !(seen[0] && seen[1] && seen[2]) {
+            return Err(ImgError::malformed(
+                "X-Trans 6x6 CFA pattern must contain at least one R, G, and B cell",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Borrow the underlying 36 row-major cells.
+    #[inline]
+    pub const fn cells(&self) -> &[CfaChannel; 36] {
+        &self.0
+    }
+
+    /// Resolve the [`CfaChannel`] at sensor coordinate `(x, y)`.
+    #[inline]
+    pub const fn channel_at(&self, x: u32, y: u32) -> CfaChannel {
+        self.0[((y % 6) * 6 + (x % 6)) as usize]
+    }
+
+    /// Resolve the coarse RGB index (`0 = R, 1 = G, 2 = B`) at `(x, y)`.
+    #[inline]
+    pub const fn rgb_index_at(&self, x: usize, y: usize) -> usize {
+        self.0[(y % 6) * 6 + (x % 6)].rgb_index()
+    }
+
+    /// Return this 6×6 pattern cyclically shifted by crop origin `(origin_x, origin_y)`.
+    #[must_use]
+    pub const fn shifted(&self, origin_x: u32, origin_y: u32) -> Self {
+        let ox = (origin_x % 6) as usize;
+        let oy = (origin_y % 6) as usize;
+        let mut out = [CfaChannel::GreenOnRedRow; 36];
+        let mut y = 0usize;
+        while y < 6 {
+            let mut x = 0usize;
+            while x < 6 {
+                out[y * 6 + x] = self.0[((y + oy) % 6) * 6 + ((x + ox) % 6)];
+                x += 1;
+            }
+            y += 1;
+        }
+        Self(out)
+    }
+}
+
+impl Default for XTransPattern {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+impl Serialize for XTransPattern {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_pattern_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for XTransPattern {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_pattern_str(&s).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Validate that `pattern` is one of the four 2x2 Bayer CFA layouts.
@@ -32,6 +224,22 @@ pub fn validate_bayer_pattern(pattern: CfaPattern) -> ImgResult<()> {
         CfaPattern::Rggb | CfaPattern::Bggr | CfaPattern::Grbg | CfaPattern::Gbrg => Ok(()),
         CfaPattern::XTrans6x6 | CfaPattern::FourColor => Err(ImgError::unsupported(
             format!("2x2 Bayer pattern required, got {pattern:?}"),
+            None,
+        )),
+    }
+}
+
+/// Validate that `pattern` is a supported 2x2 Bayer or 6x6 X-Trans CFA layout.
+#[inline]
+pub fn validate_cfa_pattern(pattern: CfaPattern) -> ImgResult<()> {
+    match pattern {
+        CfaPattern::Rggb
+        | CfaPattern::Bggr
+        | CfaPattern::Grbg
+        | CfaPattern::Gbrg
+        | CfaPattern::XTrans6x6 => Ok(()),
+        CfaPattern::FourColor => Err(ImgError::unsupported(
+            format!("unsupported CFA pattern {pattern:?}"),
             None,
         )),
     }
@@ -165,16 +373,20 @@ pub struct RawUnpackParams {
     pub row_stride_bytes: Option<usize>,
 }
 
-/// Validated native 16-bit single-channel Bayer CFA mosaic raster.
+/// Validated native 16-bit single-channel CFA mosaic raster (2×2 Bayer or 6×6 X-Trans).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawMosaicBuffer {
     pub spec: ImageSpec,
     pub samples: Vec<u16>,
     pub capabilities: DecodeCapabilities,
+    xtrans_pattern: Option<XTransPattern>,
 }
 
 impl RawMosaicBuffer {
     /// Construct a validated [`RawMosaicBuffer`] from native `u16` CFA samples.
+    ///
+    /// When `pattern` is [`CfaPattern::XTrans6x6`], [`XTransPattern::STANDARD`] is attached;
+    /// use [`Self::new_xtrans`] to supply an explicit 6×6 tile phase.
     pub fn new(
         width: u32,
         height: u32,
@@ -182,7 +394,38 @@ impl RawMosaicBuffer {
         bit_depth: BitDepth,
         samples: Vec<u16>,
     ) -> ImgResult<Self> {
-        validate_bayer_pattern(pattern)?;
+        validate_cfa_pattern(pattern)?;
+        let xtrans_pattern = (pattern == CfaPattern::XTrans6x6).then_some(XTransPattern::STANDARD);
+        Self::new_inner(width, height, pattern, xtrans_pattern, bit_depth, samples)
+    }
+
+    /// Construct a validated 6×6 X-Trans [`RawMosaicBuffer`] with an explicit [`XTransPattern`].
+    pub fn new_xtrans(
+        width: u32,
+        height: u32,
+        xtrans_pattern: XTransPattern,
+        bit_depth: BitDepth,
+        samples: Vec<u16>,
+    ) -> ImgResult<Self> {
+        xtrans_pattern.validate()?;
+        Self::new_inner(
+            width,
+            height,
+            CfaPattern::XTrans6x6,
+            Some(xtrans_pattern),
+            bit_depth,
+            samples,
+        )
+    }
+
+    fn new_inner(
+        width: u32,
+        height: u32,
+        pattern: CfaPattern,
+        xtrans_pattern: Option<XTransPattern>,
+        bit_depth: BitDepth,
+        samples: Vec<u16>,
+    ) -> ImgResult<Self> {
         if !(8..=16).contains(&bit_depth.bits()) {
             return Err(ImgError::malformed_bounds(
                 "RAW mosaic bit depth must be in 8..=16",
@@ -226,6 +469,7 @@ impl RawMosaicBuffer {
             spec,
             samples,
             capabilities,
+            xtrans_pattern,
         })
     }
 
@@ -262,7 +506,7 @@ impl RawMosaicBuffer {
                 ));
             }
         };
-        validate_bayer_pattern(pattern)?;
+        validate_cfa_pattern(pattern)?;
         let expected_bytes = spec.buffer_bytes()?;
         if data.len() != expected_bytes {
             return Err(ImgError::malformed_bounds(
@@ -273,13 +517,16 @@ impl RawMosaicBuffer {
             ));
         }
         let mut samples = Vec::with_capacity(data.len() / 2);
-        for pair in data.chunks_exact(2) {
-            samples.push(u16::from_ne_bytes([pair[0], pair[1]]));
+        let (pairs, _) = data.as_chunks::<2>();
+        for pair in pairs {
+            samples.push(u16::from_ne_bytes(*pair));
         }
+        let xtrans_pattern = (pattern == CfaPattern::XTrans6x6).then_some(XTransPattern::STANDARD);
         Ok(Self {
             spec,
             samples,
             capabilities,
+            xtrans_pattern,
         })
     }
 
@@ -314,6 +561,43 @@ impl RawMosaicBuffer {
                 format!("expected CFA layout, got {other:?}"),
                 None,
             )),
+        }
+    }
+
+    /// Return the 6×6 [`XTransPattern`] when this mosaic uses [`CfaPattern::XTrans6x6`].
+    #[inline]
+    pub fn xtrans_pattern(&self) -> Option<XTransPattern> {
+        match self.spec.format.layout {
+            ChannelLayout::Cfa {
+                pattern: CfaPattern::XTrans6x6,
+            } => Some(self.xtrans_pattern.unwrap_or(XTransPattern::STANDARD)),
+            _ => None,
+        }
+    }
+
+    /// Attach an explicit 6×6 [`XTransPattern`] to an X-Trans mosaic buffer.
+    pub fn with_xtrans_pattern(mut self, xtrans_pattern: XTransPattern) -> ImgResult<Self> {
+        let pattern = self.pattern()?;
+        if pattern != CfaPattern::XTrans6x6 {
+            return Err(ImgError::unsupported(
+                format!("X-Trans pattern requires CfaPattern::XTrans6x6, got {pattern:?}"),
+                None,
+            ));
+        }
+        xtrans_pattern.validate()?;
+        self.xtrans_pattern = Some(xtrans_pattern);
+        Ok(self)
+    }
+
+    /// Resolve the [`CfaChannel`] at sensor coordinate `(x, y)`.
+    #[inline]
+    pub fn channel_at(&self, x: u32, y: u32) -> ImgResult<CfaChannel> {
+        let pattern = self.pattern()?;
+        if pattern == CfaPattern::XTrans6x6 {
+            let xp = self.xtrans_pattern.unwrap_or(XTransPattern::STANDARD);
+            Ok(xp.channel_at(x, y))
+        } else {
+            bayer_channel_at(pattern, x, y)
         }
     }
 
@@ -388,31 +672,14 @@ pub fn unpack_raw_bayer(
     let px_count = usize::try_from(spec.pixel_count()?)
         .map_err(|_| ImgError::overflow("raw_unpack_pixels", None, None))?;
     let mut samples = Vec::with_capacity(px_count);
-    let w = params.width as usize;
-    let h = params.height as usize;
-
-    for y in 0..h {
-        let row_start = y * row_stride;
-        let row = &src[row_start..row_start + min_row_bytes];
-        match params.pack {
-            RawPackFormat::Packed12Be => unpack_row_12_be(row, w, &mut samples)?,
-            RawPackFormat::Packed12Le => unpack_row_12_le(row, w, &mut samples)?,
-            RawPackFormat::Packed14Be => unpack_row_14_be(row, w, &mut samples)?,
-            RawPackFormat::Packed14Le => unpack_row_14_le(row, w, &mut samples)?,
-            RawPackFormat::Unpacked16Le { bit_depth: bits } => {
-                let mask = u16::MAX >> (16 - bits);
-                for pair in row.chunks_exact(2) {
-                    samples.push(u16::from_le_bytes([pair[0], pair[1]]) & mask);
-                }
-            }
-            RawPackFormat::Unpacked16Be { bit_depth: bits } => {
-                let mask = u16::MAX >> (16 - bits);
-                for pair in row.chunks_exact(2) {
-                    samples.push(u16::from_be_bytes([pair[0], pair[1]]) & mask);
-                }
-            }
-        }
-    }
+    unpack_packed_rows(
+        src,
+        params.width as usize,
+        params.height as usize,
+        params.pack,
+        row_stride,
+        &mut samples,
+    )?;
 
     let capabilities = DecodeCapabilities {
         seek_tier: SeekTier::TierBStrip1D,
@@ -427,7 +694,128 @@ pub fn unpack_raw_bayer(
         spec,
         samples,
         capabilities,
+        xtrans_pattern: None,
     })
+}
+
+/// Unpack packed 12-bit/14-bit/16-bit 6×6 X-Trans CFA bytes into a validated
+/// [`RawMosaicBuffer`], enforcing `budget` before allocation.
+pub fn unpack_raw_xtrans(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    xtrans_pattern: XTransPattern,
+    pack: RawPackFormat,
+    budget: &ResourceBudget,
+) -> ImgResult<RawMosaicBuffer> {
+    budget.validate()?;
+    budget.check_bytes_read(src.len() as u64)?;
+    budget.check_dimensions(width, height)?;
+    xtrans_pattern.validate()?;
+
+    let bit_depth = pack.bit_depth()?;
+    let format = PixelFormat::new(
+        ChannelLayout::Cfa {
+            pattern: CfaPattern::XTrans6x6,
+        },
+        SampleType::U16,
+        bit_depth,
+        false,
+    )?;
+    let spec = ImageSpec::new(width, height, format)?;
+    budget.check_spec(&spec)?;
+
+    let min_row_bytes = pack.min_row_bytes(width)?;
+    let required_src_bytes = u64::from(height)
+        .checked_mul(min_row_bytes as u64)
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "raw_xtrans_src_bytes",
+                Some(u64::from(height)),
+                Some(min_row_bytes as u64),
+            )
+        })?;
+    if (src.len() as u64) < required_src_bytes {
+        return Err(ImgError::malformed_bounds(
+            "truncated packed RAW X-Trans buffer",
+            Some(src.len() as u64),
+            required_src_bytes,
+            src.len() as u64,
+        ));
+    }
+
+    let px_count = usize::try_from(spec.pixel_count()?)
+        .map_err(|_| ImgError::overflow("raw_xtrans_pixels", None, None))?;
+    let mut samples = Vec::with_capacity(px_count);
+    unpack_packed_rows(
+        src,
+        width as usize,
+        height as usize,
+        pack,
+        min_row_bytes,
+        &mut samples,
+    )?;
+    let mut mosaic =
+        RawMosaicBuffer::new_xtrans(width, height, xtrans_pattern, bit_depth, samples)?;
+    mosaic.capabilities.min_working_set_bytes = min_row_bytes as u64;
+    Ok(mosaic)
+}
+
+pub(crate) fn unpack_packed_rows(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    pack: RawPackFormat,
+    row_stride: usize,
+    out: &mut Vec<u16>,
+) -> ImgResult<()> {
+    let w_u32 = u32::try_from(width)
+        .map_err(|_| ImgError::overflow("raw_unpack_width", Some(width as u64), None))?;
+    let min_row_bytes = pack.min_row_bytes(w_u32)?;
+    if row_stride < min_row_bytes {
+        return Err(ImgError::malformed_bounds(
+            "RAW row_stride_bytes smaller than minimum packed row",
+            None,
+            min_row_bytes as u64,
+            row_stride as u64,
+        ));
+    }
+    let required = height
+        .checked_mul(row_stride)
+        .ok_or_else(|| ImgError::overflow("raw_unpack_required", None, None))?;
+    if src.len() < required {
+        return Err(ImgError::malformed_bounds(
+            "truncated packed RAW row buffer",
+            Some(src.len() as u64),
+            required as u64,
+            src.len() as u64,
+        ));
+    }
+    for y in 0..height {
+        let row_start = y * row_stride;
+        let row = &src[row_start..row_start + min_row_bytes];
+        match pack {
+            RawPackFormat::Packed12Be => unpack_row_12_be(row, width, out)?,
+            RawPackFormat::Packed12Le => unpack_row_12_le(row, width, out)?,
+            RawPackFormat::Packed14Be => unpack_row_14_be(row, width, out)?,
+            RawPackFormat::Packed14Le => unpack_row_14_le(row, width, out)?,
+            RawPackFormat::Unpacked16Le { bit_depth: bits } => {
+                let mask = u16::MAX >> (16 - bits);
+                let (pairs, _) = row.as_chunks::<2>();
+                for pair in pairs {
+                    out.push(u16::from_le_bytes(*pair) & mask);
+                }
+            }
+            RawPackFormat::Unpacked16Be { bit_depth: bits } => {
+                let mask = u16::MAX >> (16 - bits);
+                let (pairs, _) = row.as_chunks::<2>();
+                for pair in pairs {
+                    out.push(u16::from_be_bytes(*pair) & mask);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pack a [`RawMosaicBuffer`] into tight packed RAW bytes using `pack`.

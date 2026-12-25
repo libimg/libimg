@@ -26,6 +26,7 @@ pub enum ContainerKind {
     Farbfeld,
     Dds,
     Psd,
+    Raw,
     Unknown,
 }
 
@@ -87,7 +88,15 @@ pub fn check_container_prefix_preflight(
     match container {
         ContainerKind::Png => preflight_png(src, is_complete, budget),
         ContainerKind::Jpeg => preflight_jpeg(src, is_complete, budget),
-        ContainerKind::Tiff => preflight_tiff(src, is_complete, budget),
+        ContainerKind::Tiff => {
+            let report = preflight_tiff(src, is_complete, budget)?;
+            #[cfg(feature = "raw")]
+            if libimg_raw::looks_like_camera_raw(src) {
+                let raw = libimg_raw::preflight_camera_raw_prefix(src, is_complete, budget)?;
+                return merge_tiff_raw_preflight(report, raw, budget);
+            }
+            Ok(report)
+        }
         ContainerKind::Gif => preflight_gif(src, is_complete, budget),
         ContainerKind::Webp => preflight_webp(src, is_complete, budget),
         ContainerKind::Isobmff => preflight_isobmff(src, is_complete, budget),
@@ -102,19 +111,79 @@ pub fn check_container_prefix_preflight(
         ContainerKind::Farbfeld => preflight_farbfeld(src, is_complete, budget),
         ContainerKind::Dds => preflight_dds(src, is_complete, budget),
         ContainerKind::Psd => preflight_psd(src, is_complete, budget),
-        ContainerKind::Unknown => Ok(PreflightReport {
-            container: ContainerKind::Unknown,
-            width: None,
-            height: None,
-            estimated_live_bytes: 0,
-            frames: 1,
-            progressive_scans: 0,
-            metadata_bytes: 0,
-            chunks_or_boxes_inspected: 0,
-            orientation: None,
-            has_gain_map: false,
-        }),
+        #[cfg(feature = "raw")]
+        ContainerKind::Raw => preflight_raw(src, is_complete, budget),
+        #[cfg(not(feature = "raw"))]
+        ContainerKind::Raw => Ok(unknown_preflight_report()),
+        ContainerKind::Unknown => Ok(unknown_preflight_report()),
     }
+}
+
+#[inline]
+const fn unknown_preflight_report() -> PreflightReport {
+    PreflightReport {
+        container: ContainerKind::Unknown,
+        width: None,
+        height: None,
+        estimated_live_bytes: 0,
+        frames: 1,
+        progressive_scans: 0,
+        metadata_bytes: 0,
+        chunks_or_boxes_inspected: 0,
+        orientation: None,
+        has_gain_map: false,
+    }
+}
+
+#[cfg(feature = "raw")]
+fn preflight_raw(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    let raw = libimg_raw::preflight_camera_raw_prefix(src, is_complete, budget)?;
+    if let (Some(w), Some(h)) = (raw.width, raw.height) {
+        budget.check_dimensions(w, h)?;
+    }
+    budget.check_alloc_bytes(raw.estimated_live_bytes)?;
+    budget.check_metadata_bytes(raw.metadata_bytes)?;
+    budget.check_frames(raw.frames)?;
+    Ok(PreflightReport {
+        container: ContainerKind::Raw,
+        width: raw.width,
+        height: raw.height,
+        estimated_live_bytes: raw.estimated_live_bytes,
+        frames: raw.frames,
+        progressive_scans: 0,
+        metadata_bytes: raw.metadata_bytes,
+        chunks_or_boxes_inspected: u64::from(raw.chunks_inspected),
+        orientation: raw.orientation.and_then(Orientation::from_exif),
+        has_gain_map: false,
+    })
+}
+
+#[cfg(feature = "raw")]
+fn merge_tiff_raw_preflight(
+    mut report: PreflightReport,
+    raw: libimg_raw::CameraRawPreflight,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    if let (Some(w), Some(h)) = (raw.width, raw.height) {
+        budget.check_dimensions(w, h)?;
+        report.width = Some(w);
+        report.height = Some(h);
+    }
+    report.estimated_live_bytes = report.estimated_live_bytes.max(raw.estimated_live_bytes);
+    report.metadata_bytes = report.metadata_bytes.max(raw.metadata_bytes);
+    report.chunks_or_boxes_inspected = report
+        .chunks_or_boxes_inspected
+        .max(u64::from(raw.chunks_inspected));
+    if report.orientation.is_none() {
+        report.orientation = raw.orientation.and_then(Orientation::from_exif);
+    }
+    budget.check_alloc_bytes(report.estimated_live_bytes)?;
+    budget.check_metadata_bytes(report.metadata_bytes)?;
+    Ok(report)
 }
 
 /// Bounded preflight over an arbitrary [`ByteSource`].
@@ -199,10 +268,25 @@ pub fn sniff_container(head: &[u8]) -> ContainerKind {
         ContainerKind::Dds
     } else if head.starts_with(b"8BPS") {
         ContainerKind::Psd
+    } else if is_non_tiff_raw_magic(head) {
+        ContainerKind::Raw
     } else if head.len() >= 44 && head.ends_with(b"TRUEVISION-XFILE.\0") {
         ContainerKind::Tga
     } else {
         ContainerKind::Unknown
+    }
+}
+
+#[inline]
+fn is_non_tiff_raw_magic(head: &[u8]) -> bool {
+    #[cfg(feature = "raw")]
+    {
+        libimg_raw::has_non_tiff_camera_raw_magic(head)
+    }
+    #[cfg(not(feature = "raw"))]
+    {
+        let _ = head;
+        false
     }
 }
 

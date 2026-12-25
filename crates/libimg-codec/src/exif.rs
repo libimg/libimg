@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use libimg_core::{ImgError, ImgResult, Orientation, ResourceBudget};
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 use libimg_io::CycleGuard;
 
 /// JPEG APP1 EXIF preamble (`"Exif\0\0"`).
@@ -25,33 +25,33 @@ pub const TAG_GPS_IFD: u16 = 0x8825;
 
 const TIFF_TYPE_SHORT: u16 = 3;
 const TIFF_TYPE_LONG: u16 = 4;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_BYTE: u16 = 1;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_ASCII: u16 = 2;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_RATIONAL: u16 = 5;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_SBYTE: u16 = 6;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_UNDEFINED: u16 = 7;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_SSHORT: u16 = 8;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_SLONG: u16 = 9;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_SRATIONAL: u16 = 10;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_FLOAT: u16 = 11;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_DOUBLE: u16 = 12;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_IFD: u16 = 13;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_LONG8: u16 = 16;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_SLONG8: u16 = 17;
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_IFD8: u16 = 18;
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +235,7 @@ pub(crate) fn prepare_exif_for_encode_with_budget<'a>(
     feature = "avif",
     feature = "tiff",
     feature = "dng",
+    feature = "raw",
     feature = "psd"
 ))]
 pub(crate) type ParsedExif = (Option<Orientation>, Option<Arc<[u8]>>);
@@ -519,7 +520,7 @@ fn relocate_classic_ifd0_with_orientation(
     Ok(Some(out))
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn is_preserved_ifd0_exif_tag(tag: u16) -> bool {
     matches!(
         tag,
@@ -534,7 +535,7 @@ fn is_preserved_ifd0_exif_tag(tag: u16) -> bool {
     )
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn tiff_type_unit_size(field_type: u16) -> Option<usize> {
     match field_type {
         TIFF_TYPE_BYTE | TIFF_TYPE_ASCII | TIFF_TYPE_SBYTE | TIFF_TYPE_UNDEFINED => Some(1),
@@ -546,13 +547,13 @@ fn tiff_type_unit_size(field_type: u16) -> Option<usize> {
     }
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn is_classic_value_type(field_type: u16) -> bool {
     matches!(field_type, TIFF_TYPE_BYTE..=TIFF_TYPE_DOUBLE)
 }
 
 /// Convert raw TIFF value bytes between `src_be` and `dst_be` endianness.
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn swap_value_endianness_in_place(field_type: u16, buf: &mut [u8], src_be: bool, dst_be: bool) {
     if src_be == dst_be {
         return;
@@ -594,7 +595,7 @@ pub(crate) struct ParsedExifTags {
     pub gps_ifd: Vec<RawTiffTag>,
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 #[derive(Clone, Copy)]
 struct BorrowedTag<'a> {
     tag: u16,
@@ -603,10 +604,10 @@ struct BorrowedTag<'a> {
     bytes: &'a [u8],
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 type RawIfdEntry<'a> = (u16, u16, u64, &'a [u8]);
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn read_ifd_entry_slice<'a>(
     src: &'a [u8],
     hdr: TiffHeader,
@@ -656,7 +657,7 @@ fn read_ifd_entry_slice<'a>(
     )))
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn read_ifd_bounds(
     src: &[u8],
     hdr: TiffHeader,
@@ -742,7 +743,7 @@ fn read_ifd_bounds(
     Ok((count, entries_start, entry_len, next_ifd))
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn read_ifd_pointer(field_type: u16, count: u64, bytes: &[u8], big_endian: bool) -> Option<u64> {
     if count != 1 {
         return None;
@@ -760,7 +761,7 @@ fn read_ifd_pointer(field_type: u16, count: u64, bytes: &[u8], big_endian: bool)
     }
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn collect_sub_ifd<'a>(
     src: &'a [u8],
     hdr: TiffHeader,
@@ -807,7 +808,7 @@ fn collect_sub_ifd<'a>(
     res
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn classic_ifd_serialized_size(
     tags: &[BorrowedTag<'_>],
     extra_ptr_entries: usize,
@@ -836,7 +837,7 @@ fn classic_ifd_serialized_size(
     Ok(size)
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn write_classic_ifd_le(
     out: &mut Vec<u8>,
     tags: &[BorrowedTag<'_>],
@@ -900,7 +901,7 @@ fn write_classic_ifd_le(
     }
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 struct BorrowedExif<'a> {
     hdr: TiffHeader,
     orientation: Option<Orientation>,
@@ -909,7 +910,7 @@ struct BorrowedExif<'a> {
     gps_ifd: Vec<BorrowedTag<'a>>,
 }
 
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn scan_tiff_page_exif<'a>(
     src: &'a [u8],
     page_index: usize,
@@ -1013,7 +1014,7 @@ fn scan_tiff_page_exif<'a>(
 ///
 /// Returns `(None, None)` when the page carries no EXIF/orientation tags. Checks cumulative
 /// `budget.check_metadata_bytes` and `budget.check_alloc_bytes` before allocating the blob.
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 pub(crate) fn extract_tiff_exif_and_orientation(
     src: &[u8],
     page_index: usize,
@@ -1066,7 +1067,7 @@ pub(crate) fn extract_tiff_exif_and_orientation(
 
 /// Compute `(ifd0_size, exif_size, total_size, extra_ptrs_count)` for a scanned EXIF tree
 /// without copying any tag values (catching overlapping-tag amplification before allocation).
-#[cfg(any(feature = "tiff", feature = "dng"))]
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 fn borrowed_exif_serialized_size(
     scanned: &BorrowedExif<'_>,
     budget: &ResourceBudget,

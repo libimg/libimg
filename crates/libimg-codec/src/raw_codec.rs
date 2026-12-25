@@ -1,0 +1,95 @@
+use std::sync::OnceLock;
+
+use libimg_core::{ImageSpec, ImgError, ImgResult, Orientation, ResourceBudget};
+use libimg_raw::{CameraRawMetadata, CameraRegistry, DevelopParams};
+
+use crate::{ContainerKind, DecodedImage, preflight};
+
+fn builtin_camera_registry() -> ImgResult<&'static CameraRegistry> {
+    static REGISTRY: OnceLock<CameraRegistry> = OnceLock::new();
+    if let Some(reg) = REGISTRY.get() {
+        return Ok(reg);
+    }
+    let reg = CameraRegistry::with_builtin_defaults()?;
+    Ok(REGISTRY.get_or_init(|| reg))
+}
+
+/// Decode and develop a vendor camera RAW container (`CR2`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`)
+/// into linear sRGB RGBA `f32` pixels under `budget`, resolving missing calibration tags from
+/// the built-in clean-room [`CameraRegistry`].
+pub fn decode_camera_raw(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
+    let registry = builtin_camera_registry()?;
+    decode_camera_raw_with_registry(src, registry, budget)
+}
+
+/// Decode and develop a vendor camera RAW container using `registry` to fill missing
+/// `ColorMatrix1`, `AsShotNeutral`, and matching-bit-depth black/white level tags.
+pub fn decode_camera_raw_with_registry(
+    src: &[u8],
+    registry: &CameraRegistry,
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
+    let report = preflight::check_container_preflight(src, budget)?;
+    if !matches!(report.container, ContainerKind::Raw | ContainerKind::Tiff) {
+        return Err(ImgError::malformed(
+            format!(
+                "expected camera RAW or TIFF-based RAW container, got {:?}",
+                report.container
+            ),
+            Some(0),
+        ));
+    }
+    let raw = libimg_raw::decode_camera_raw(src, budget)?;
+    let fallback = registry.lookup_for_raw(&raw.metadata);
+    let params = DevelopParams::from_camera_raw_metadata(&raw.metadata, fallback)?;
+    let (mut spec, caps, data) = libimg_raw::develop_raw(&raw.mosaic, &params, budget)?;
+    attach_raw_exif(src, report.container, &raw.metadata, &mut spec, budget)?;
+    DecodedImage::new(spec, caps, data)
+}
+
+/// Decode a vendor camera RAW container and develop it using explicit [`DevelopParams`]
+/// under `budget`.
+pub fn develop_camera_raw(
+    src: &[u8],
+    params: &DevelopParams,
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
+    let report = preflight::check_container_preflight(src, budget)?;
+    if !matches!(report.container, ContainerKind::Raw | ContainerKind::Tiff) {
+        return Err(ImgError::malformed(
+            format!(
+                "expected camera RAW or TIFF-based RAW container, got {:?}",
+                report.container
+            ),
+            Some(0),
+        ));
+    }
+    let raw = libimg_raw::decode_camera_raw(src, budget)?;
+    let (mut spec, caps, data) = libimg_raw::develop_raw(&raw.mosaic, params, budget)?;
+    attach_raw_exif(src, report.container, &raw.metadata, &mut spec, budget)?;
+    DecodedImage::new(spec, caps, data)
+}
+
+fn attach_raw_exif(
+    src: &[u8],
+    container: ContainerKind,
+    meta: &CameraRawMetadata,
+    spec: &mut ImageSpec,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    if container == ContainerKind::Tiff {
+        let prior_meta = spec
+            .color
+            .icc_profile
+            .as_ref()
+            .map_or(0u64, |b| b.len() as u64);
+        let (orientation, exif) =
+            crate::exif::extract_tiff_exif_and_orientation(src, 0, prior_meta, budget)?;
+        spec.orientation =
+            orientation.or_else(|| meta.orientation.and_then(Orientation::from_exif));
+        spec.exif = exif;
+    } else {
+        spec.orientation = meta.orientation.and_then(Orientation::from_exif);
+    }
+    Ok(())
+}

@@ -407,18 +407,21 @@ fn replay_fuzz_decode_source_corpus() {
             &budget,
         ) {
             #[cfg(feature = "tiff")]
-            let has_dng_tag = matches!(
+            let has_dng_or_raw_tag = matches!(
                 &dec,
-                SeekableStreamRowDecoder::Tiff(t) if t.has_dng_version()
+                SeekableStreamRowDecoder::Tiff(t)
+                    if t.has_dng_version() || t.has_camera_raw_hint()
             );
             #[cfg(not(feature = "tiff"))]
-            let has_dng_tag = {
+            let has_dng_or_raw_tag = {
                 let _ = &dec;
                 false
             };
-            let is_dng = libimg::raw::looks_like_dng(payload) || has_dng_tag;
+            let is_dng_or_raw = libimg::raw::looks_like_dng(payload)
+                || libimg::raw::looks_like_camera_raw(payload)
+                || has_dng_or_raw_tag;
             if let Ok((spec, pixels)) = drain_rows(&mut dec, strip_rows, &budget)
-                && !is_dng
+                && !is_dng_or_raw
                 && let Ok(ref exp) = slice_res
             {
                 assert_eq!(spec, exp.spec, "{name}: open_seekable_stream_decoder spec");

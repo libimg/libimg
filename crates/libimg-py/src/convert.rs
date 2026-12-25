@@ -134,6 +134,7 @@ pub(crate) const fn container_kind_str(kind: ContainerKind) -> &'static str {
         ContainerKind::Farbfeld => "farbfeld",
         ContainerKind::Dds => "dds",
         ContainerKind::Psd => "psd",
+        ContainerKind::Raw => "raw",
         ContainerKind::Unknown => "unknown",
     }
 }

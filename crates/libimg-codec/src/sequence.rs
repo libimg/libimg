@@ -213,6 +213,13 @@ pub fn decode_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequ
         ContainerKind::Webp => crate::webp_codec::decode_webp_sequence(src, budget),
         #[cfg(feature = "tiff")]
         ContainerKind::Tiff => {
+            #[cfg(feature = "raw")]
+            if libimg_raw::looks_like_camera_raw(src) {
+                return Err(ImgError::unsupported(
+                    "multi-frame decode_frames does not support camera RAW containers; use decode_camera_raw",
+                    Some(0),
+                ));
+            }
             #[cfg(feature = "dng")]
             if libimg_raw::looks_like_dng(src) {
                 return Err(ImgError::unsupported(

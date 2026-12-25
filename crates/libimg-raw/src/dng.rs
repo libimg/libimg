@@ -17,7 +17,7 @@ use crate::unpack::{
     validate_bayer_pattern,
 };
 
-struct RefByteSource<'a, S: ByteSource + ?Sized>(&'a S);
+pub(crate) struct RefByteSource<'a, S: ByteSource + ?Sized>(pub(crate) &'a S);
 
 impl<S: ByteSource + ?Sized> ByteSource for RefByteSource<'_, S> {
     fn len(&self) -> Option<u64> {
@@ -1082,16 +1082,16 @@ struct DngInspectionPlan {
     chunks: Vec<ChunkDescriptor>,
 }
 
-struct ParsedIfd {
-    raw_tags: BTreeMap<u16, RawTagEntry>,
-    next_ifd: u64,
+pub(crate) struct ParsedIfd {
+    pub(crate) raw_tags: BTreeMap<u16, RawTagEntry>,
+    pub(crate) next_ifd: u64,
 }
 
 #[derive(Clone)]
-struct RawTagEntry {
-    field_type: u16,
-    count: u64,
-    payload_bytes: u64,
+pub(crate) struct RawTagEntry {
+    pub(crate) field_type: u16,
+    pub(crate) count: u64,
+    pub(crate) payload_bytes: u64,
     inline_bytes: [u8; 8],
     out_of_line_offset: u64,
 }
@@ -1652,13 +1652,13 @@ fn inspect_dng_source<S: ByteSource + ?Sized>(
     })
 }
 
-struct TiffReaderCtx<'a, S: ?Sized> {
-    source: &'a S,
-    header_bytes: u64,
-    source_len: Option<u64>,
-    big_endian: bool,
-    is_bigtiff: bool,
-    budget: &'a ResourceBudget,
+pub(crate) struct TiffReaderCtx<'a, S: ?Sized> {
+    pub(crate) source: &'a S,
+    pub(crate) header_bytes: u64,
+    pub(crate) source_len: Option<u64>,
+    pub(crate) big_endian: bool,
+    pub(crate) is_bigtiff: bool,
+    pub(crate) budget: &'a ResourceBudget,
 }
 
 impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
@@ -1726,7 +1726,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         Ok(())
     }
 
-    fn check_ifd_dimensions(&self, ifd: &ParsedIfd) -> ImgResult<()> {
+    pub(crate) fn check_ifd_dimensions(&self, ifd: &ParsedIfd) -> ImgResult<()> {
         if let (Some(w_tag), Some(h_tag)) = (
             ifd.raw_tags.get(&TAG_IMAGE_WIDTH),
             ifd.raw_tags.get(&TAG_IMAGE_LENGTH),
@@ -1823,7 +1823,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         Ok(())
     }
 
-    fn read_ifd(
+    pub(crate) fn read_ifd(
         &self,
         ifd_offset: u64,
         total_entries: &mut u32,
@@ -2015,7 +2015,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         Ok(ParsedIfd { raw_tags, next_ifd })
     }
 
-    fn read_tag_bytes(&self, entry: &RawTagEntry) -> ImgResult<Vec<u8>> {
+    pub(crate) fn read_tag_bytes(&self, entry: &RawTagEntry) -> ImgResult<Vec<u8>> {
         let inline_cap = if self.is_bigtiff { 8u64 } else { 4u64 };
         if entry.payload_bytes <= inline_cap {
             Ok(entry.inline_bytes[..entry.payload_bytes as usize].to_vec())
@@ -2050,7 +2050,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         read_chunk_bytes(self.source, offset, byte_count, self.budget)
     }
 
-    fn read_tag_u64_vec(&self, entry: &RawTagEntry) -> ImgResult<Vec<u64>> {
+    pub(crate) fn read_tag_u64_vec(&self, entry: &RawTagEntry) -> ImgResult<Vec<u64>> {
         if !matches!(
             entry.field_type,
             TYPE_BYTE | TYPE_UNDEFINED | TYPE_SHORT | TYPE_LONG | TYPE_IFD | TYPE_LONG8 | TYPE_IFD8
@@ -2088,7 +2088,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         Ok(out)
     }
 
-    fn read_tag_f32_vec(&self, entry: &RawTagEntry) -> ImgResult<Vec<f32>> {
+    pub(crate) fn read_tag_f32_vec(&self, entry: &RawTagEntry) -> ImgResult<Vec<f32>> {
         if !matches!(
             entry.field_type,
             TYPE_BYTE | TYPE_SHORT | TYPE_LONG | TYPE_RATIONAL | TYPE_SRATIONAL | 11 | 12
@@ -2170,7 +2170,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
             .map_err(|_| ImgError::malformed(format!("DNG {name} value {val} exceeds u32"), None))
     }
 
-    fn optional_tag_u64(&self, ifd: &ParsedIfd, tag: u16) -> ImgResult<Option<u64>> {
+    pub(crate) fn optional_tag_u64(&self, ifd: &ParsedIfd, tag: u16) -> ImgResult<Option<u64>> {
         let Some(entry) = ifd.raw_tags.get(&tag) else {
             return Ok(None);
         };
@@ -2178,7 +2178,11 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         Ok(vals.first().copied())
     }
 
-    fn read_optional_ascii(&self, ifd: &ParsedIfd, tag: u16) -> ImgResult<Option<String>> {
+    pub(crate) fn read_optional_ascii(
+        &self,
+        ifd: &ParsedIfd,
+        tag: u16,
+    ) -> ImgResult<Option<String>> {
         let Some(entry) = ifd.raw_tags.get(&tag) else {
             return Ok(None);
         };
@@ -2191,7 +2195,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         if s.is_empty() { Ok(None) } else { Ok(Some(s)) }
     }
 
-    fn read_optional_quad_f32(
+    pub(crate) fn read_optional_quad_f32(
         &self,
         primary: &ParsedIfd,
         secondary: &ParsedIfd,
@@ -2212,7 +2216,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         }
     }
 
-    fn read_optional_triple_f32(
+    pub(crate) fn read_optional_triple_f32(
         &self,
         primary: &ParsedIfd,
         secondary: &ParsedIfd,
@@ -2233,7 +2237,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
         }
     }
 
-    fn read_optional_matrix_3x3(
+    pub(crate) fn read_optional_matrix_3x3(
         &self,
         primary: &ParsedIfd,
         secondary: &ParsedIfd,
@@ -2259,7 +2263,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
     }
 }
 
-fn read_chunk_bytes<S: ByteSource + ?Sized>(
+pub(crate) fn read_chunk_bytes<S: ByteSource + ?Sized>(
     source: &S,
     offset: u64,
     byte_count: u64,
@@ -2282,7 +2286,7 @@ fn read_chunk_bytes<S: ByteSource + ?Sized>(
     Ok(buf)
 }
 
-fn cfa_bytes_to_pattern(bytes: &[u8]) -> ImgResult<CfaPattern> {
+pub(crate) fn cfa_bytes_to_pattern(bytes: &[u8]) -> ImgResult<CfaPattern> {
     if bytes.len() != 4 {
         return Err(ImgError::malformed_bounds(
             "DNG CFAPattern must contain exactly 4 bytes",
@@ -2876,7 +2880,7 @@ fn tiff_type_size(field_type: u16) -> u64 {
     }
 }
 
-fn read_u16_from(b: &[u8], big_endian: bool) -> u16 {
+pub(crate) fn read_u16_from(b: &[u8], big_endian: bool) -> u16 {
     if big_endian {
         u16::from_be_bytes([b[0], b[1]])
     } else {
@@ -2884,7 +2888,7 @@ fn read_u16_from(b: &[u8], big_endian: bool) -> u16 {
     }
 }
 
-fn read_u32_from(b: &[u8], big_endian: bool) -> u32 {
+pub(crate) fn read_u32_from(b: &[u8], big_endian: bool) -> u32 {
     if big_endian {
         u32::from_be_bytes([b[0], b[1], b[2], b[3]])
     } else {
@@ -2917,7 +2921,7 @@ fn write_u32(out: &mut Vec<u8>, v: u32, big_endian: bool) {
     }
 }
 
-fn tiff_cur_u16(cur: &mut SafeCursor<'_>, big_endian: bool) -> ImgResult<u16> {
+pub(crate) fn tiff_cur_u16(cur: &mut SafeCursor<'_>, big_endian: bool) -> ImgResult<u16> {
     if big_endian {
         cur.read_u16_be()
     } else {
@@ -2957,7 +2961,7 @@ pub(crate) mod ljpeg {
     use super::*;
 
     #[derive(Debug, Clone)]
-    struct HuffTable {
+    pub(crate) struct HuffTable {
         mincode: [i32; 17],
         maxcode: [i32; 17],
         valptr: [usize; 17],
@@ -2965,6 +2969,24 @@ pub(crate) mod ljpeg {
     }
 
     impl HuffTable {
+        pub(crate) fn decode_with<F>(&self, mut read_bit: F) -> ImgResult<u8>
+        where
+            F: FnMut() -> ImgResult<u8>,
+        {
+            let mut code: i32 = 0;
+            for len in 1..=16usize {
+                code = (code << 1) | i32::from(read_bit()?);
+                if self.maxcode[len] >= 0 && code <= self.maxcode[len] {
+                    let idx = self.valptr[len] + (code - self.mincode[len]) as usize;
+                    return self.huffval.get(idx).copied().ok_or_else(|| {
+                        LjpegError::Malformed("LJPEG Huffman symbol index out of range".to_owned())
+                            .into()
+                    });
+                }
+            }
+            Err(LjpegError::Malformed("invalid LJPEG Huffman code (>16 bits)".to_owned()).into())
+        }
+
         fn build(bits: &[u8; 16], huffval: Vec<u8>) -> ImgResult<Self> {
             let total: usize = bits.iter().map(|&b| usize::from(b)).sum();
             if total > 256 || total != huffval.len() {
@@ -3118,6 +3140,154 @@ pub(crate) mod ljpeg {
             self.pos += 2;
             Ok(())
         }
+    }
+
+    /// Parsed ITU-T T.81 SOF3 frame header metadata (for header-only RAW IFD inspection).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Sof3Header {
+        pub(crate) precision: u8,
+        pub(crate) width: u32,
+        pub(crate) height: u32,
+        pub(crate) components: u8,
+    }
+
+    /// Inspect an LJPEG-92 prefix up to `SOF3` (`0xFFC3`) without decoding entropy data.
+    pub(crate) fn peek_sof3(src: &[u8]) -> ImgResult<Sof3Header> {
+        let mut cur = SafeCursor::new(src);
+        let soi = cur.read_array::<2>()?;
+        if soi != [0xFF, 0xD8] {
+            return Err(ImgError::malformed(
+                "LJPEG stream missing SOI (0xFFD8)",
+                Some(0),
+            ));
+        }
+        loop {
+            let mut b = cur.read_u8()?;
+            while b != 0xFF {
+                b = cur.read_u8()?;
+            }
+            let mut marker = cur.read_u8()?;
+            while marker == 0xFF {
+                marker = cur.read_u8()?;
+            }
+            if marker == 0xD9 || marker == 0xDA {
+                return Err(ImgError::malformed(
+                    "LJPEG stream missing SOF3 marker before SOS/EOI",
+                    Some(cur.stream_offset()),
+                ));
+            }
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) || marker == 0xD8
+            {
+                continue;
+            }
+            let seg_len = cur.read_u16_be()?;
+            if seg_len < 2 {
+                return Err(ImgError::malformed(
+                    "invalid JPEG segment length < 2",
+                    Some(cur.stream_offset()),
+                ));
+            }
+            let mut seg = cur.sub_cursor(usize::from(seg_len - 2))?;
+            if marker == 0xC3 {
+                let precision = seg.read_u8()?;
+                if !(8..=16).contains(&precision) {
+                    return Err(ImgError::malformed_bounds(
+                        "LJPEG SOF3 precision must be in 8..=16",
+                        None,
+                        16,
+                        u64::from(precision),
+                    ));
+                }
+                let height = u32::from(seg.read_u16_be()?);
+                let width = u32::from(seg.read_u16_be()?);
+                let nf = seg.read_u8()?;
+                if !matches!(nf, 1 | 2 | 4) {
+                    return Err(ImgError::unsupported(
+                        format!("LJPEG SOF3 supports 1, 2, or 4 components, got {nf}"),
+                        None,
+                    ));
+                }
+                if seg.remaining() != usize::from(nf) * 3 {
+                    return Err(ImgError::malformed(
+                        "LJPEG SOF3 component length mismatch",
+                        None,
+                    ));
+                }
+                for _ in 0..nf {
+                    let _cid = seg.read_u8()?;
+                    let hv = seg.read_u8()?;
+                    let _qt = seg.read_u8()?;
+                    if (hv >> 4) != 1 || (hv & 0x0F) != 1 {
+                        return Err(ImgError::unsupported(
+                            "LJPEG SOF3 subsampling other than 1x1 is unsupported",
+                            None,
+                        ));
+                    }
+                }
+                return Ok(Sof3Header {
+                    precision,
+                    width,
+                    height,
+                    components: nf,
+                });
+            }
+        }
+    }
+
+    /// Parse the first ITU-T T.81 lossless (`Tc == 0`) `DHT` (`0xFFC4`) table from a
+    /// TIFF `JPEGTables` (tag 347) abbreviated JPEG stream.
+    pub(crate) fn parse_first_dht(src: &[u8]) -> ImgResult<HuffTable> {
+        let mut cur = SafeCursor::new(src);
+        while !cur.is_empty() {
+            let b = cur.read_u8()?;
+            if b != 0xFF {
+                continue;
+            }
+            let mut marker = cur.read_u8()?;
+            while marker == 0xFF {
+                marker = cur.read_u8()?;
+            }
+            if marker == 0xD9 {
+                break;
+            }
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) || marker == 0xD8
+            {
+                continue;
+            }
+            let seg_len = cur.read_u16_be()?;
+            if seg_len < 2 {
+                return Err(ImgError::malformed(
+                    "invalid JPEGTables segment length < 2",
+                    Some(cur.stream_offset()),
+                ));
+            }
+            let mut seg = cur.sub_cursor(usize::from(seg_len - 2))?;
+            if marker == 0xC4 {
+                let info = seg.read_u8()?;
+                let tc = info >> 4;
+                let th = info & 0x0F;
+                if tc != 0 || th > 3 {
+                    return Err(ImgError::malformed(
+                        format!("invalid JPEGTables DHT class/id tc={tc} th={th}"),
+                        None,
+                    ));
+                }
+                let bits = seg.read_array::<16>()?;
+                let count: usize = bits.iter().map(|&v| usize::from(v)).sum();
+                if count > 256 {
+                    return Err(ImgError::malformed(
+                        "JPEGTables DHT symbol count > 256",
+                        None,
+                    ));
+                }
+                let vals = seg.read_bytes(count)?.to_vec();
+                return HuffTable::build(&bits, vals);
+            }
+        }
+        Err(ImgError::malformed(
+            "JPEGTables tag does not contain a DHT (0xFFC4) segment",
+            None,
+        ))
     }
 
     pub(crate) fn decode_ljpeg(

@@ -1589,6 +1589,7 @@ pub struct TiffStripDecoder<R: Read + Seek> {
     is_l1: bool,
     is_cmyk: bool,
     has_dng_version: bool,
+    has_camera_raw_hint: bool,
     strip_count: u32,
     next_strip: u32,
     strip_rows: u32,
@@ -1652,12 +1653,29 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
         let mut tag_count = 0u32;
         let mut metadata_bytes = 0u64;
         let mut has_dng_version = false;
+        let mut has_camera_raw_hint = false;
         for (tag, entry) in decoder.image_ifd().directory().iter() {
             tag_count = tag_count.saturating_add(1);
             budget.check_ifd_entries(tag_count)?;
             let tag_id = tag.to_u16();
             if tag_id == TAG_DNG_VERSION {
                 has_dng_version = true;
+            }
+            if matches!(
+                tag_id,
+                330 | 0x0093
+                    | 0x0096
+                    | 0x7000
+                    | 0x7010
+                    | 0x7038
+                    | 0x7310
+                    | 0x7313
+                    | 0x74C7
+                    | 0x74C8
+                    | 0x787F
+                    | 0xC640
+            ) {
+                has_camera_raw_hint = true;
             }
             let count = entry.count();
             let is_strip_or_tile_array = preflight::tiff_is_strip_or_tile_array(tag_id);
@@ -1768,6 +1786,7 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             is_l1,
             is_cmyk,
             has_dng_version,
+            has_camera_raw_hint,
             strip_count,
             next_strip: 0,
             strip_rows: 0,
@@ -1782,6 +1801,13 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
     #[inline]
     pub fn has_dng_version(&self) -> bool {
         self.has_dng_version
+    }
+
+    /// Returns `true` when IFD0 carries a `SubIFDs` pointer (`330`) or a vendor
+    /// camera RAW tag that requires full-buffer RAW dispatch.
+    #[inline]
+    pub fn has_camera_raw_hint(&self) -> bool {
+        self.has_camera_raw_hint
     }
 
     fn bytes_read(&self) -> u64 {
