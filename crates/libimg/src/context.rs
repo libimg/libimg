@@ -561,6 +561,30 @@ impl ImgContext {
         encode_format(image, format)
     }
 
+    /// Decode all frames or pages (`GIF`, `APNG`/`PNG`, `WebP`, multi-page `TIFF`) from `src`
+    /// under `self.budget`.
+    pub fn decode_frames(&self, src: &[u8]) -> ImgResult<libimg_codec::ImageSequence> {
+        libimg_codec::decode_frames(src, &self.budget)
+    }
+
+    /// Decode all frames or pages from any [`libimg_io::ByteSource`] under `self.budget`.
+    pub fn decode_frames_source<S: libimg_io::ByteSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> ImgResult<(libimg_codec::ImageSequence, libimg_io::IoSnapshot)> {
+        libimg_codec::decode_frames_source(source, &self.budget)
+    }
+
+    /// Encode a multi-frame or multi-page [`libimg_codec::ImageSequence`] into `format` under
+    /// `self.budget`.
+    pub fn encode_frames(
+        &self,
+        sequence: &libimg_codec::ImageSequence,
+        format: CodecFormat,
+    ) -> ImgResult<Vec<u8>> {
+        libimg_codec::encode_frames_with_budget(sequence, format, &self.budget)
+    }
+
     /// Encode `image` and write it to `path`, inferring the format from `path`'s extension via
     /// [`CodecFormat::from_path`].
     ///
@@ -696,7 +720,8 @@ impl ImgContext {
         let stats = self
             .backend
             .execute_opchain_f32(&mut view, mask, &compiled, executor)?;
-        let out = self.image_from_rgba_f32(image.spec.clone(), image.capabilities, &rgba)?;
+        let mut out = self.image_from_rgba_f32(image.spec.clone(), image.capabilities, &rgba)?;
+        out.gain_map = image.gain_map.clone();
         Ok((out, stats))
     }
 
@@ -827,6 +852,7 @@ impl ImgContext {
         let mut out_spec = image.spec.clone();
         out_spec.width = out_w;
         out_spec.height = out_h;
+        out_spec.has_gain_map = false;
         self.budget.check_spec(&out_spec)?;
         let src_f32_bytes = image
             .spec

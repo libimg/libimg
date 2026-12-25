@@ -698,6 +698,13 @@ impl<R: Read> PngRowDecoder<R> {
         };
 
         let icc = crate::png_codec::extract_png_iccp_bounded_prefix(&head, is_complete, budget)?;
+        let head_exif_prior = icc.as_ref().map_or(0u64, |b| b.len() as u64);
+        let (head_orientation, head_exif) = crate::png_codec::extract_png_exif_bounded_prefix(
+            &head,
+            is_complete,
+            head_exif_prior,
+            budget,
+        )?;
 
         let max_scanline_bytes = u64::from(report.width.unwrap_or(budget.max_width))
             .saturating_mul(8)
@@ -806,7 +813,16 @@ impl<R: Read> PngRowDecoder<R> {
             budget.check_alloc_bytes(icc_bytes.len() as u64)?;
             color.icc_profile = Some(Arc::from(icc_bytes.as_ref()));
         }
+        let icc_len = color.icc_profile.as_ref().map_or(0u64, |b| b.len() as u64);
         spec.color = color;
+        if head_exif.is_some() {
+            spec.orientation = head_orientation;
+            spec.exif = head_exif;
+        } else if let Some(ref exif_bytes) = info.exif_metadata {
+            let (orientation, exif) = crate::exif::copy_exif_bounded(exif_bytes, icc_len, budget)?;
+            spec.orientation = orientation;
+            spec.exif = exif;
+        }
 
         budget.check_dimensions(width, height)?;
         budget.check_frames(spec.frame_count)?;

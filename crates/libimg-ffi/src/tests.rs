@@ -720,6 +720,7 @@ fn u16_image_sample_type_and_bit_depth_reported() {
             spec: ImageSpec::new(1, 1, PixelFormat::RGBA8).expect("spec"),
             capabilities: DecodeCapabilities::default(),
             data: Vec::new(),
+            gain_map: None,
         },
     };
     // SAFETY: `&empty_handle` is a live stack-allocated `LibimgImage`.

@@ -9,7 +9,7 @@ description = "Clean-room decoders/encoders (PNM/PAM, QOI, PNG, JPEG, RAW Bayer,
 
 [features]
 default = ["png", "jpeg", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif"]
-png = ["dep:png", "dep:flate2"]
+png = ["dep:png", "dep:fdeflate"]
 jpeg = ["dep:zune-core", "dep:zune-jpeg"]
 pnm = []
 qoi = []
@@ -28,7 +28,7 @@ avif = ["dep:fabric_av1", "dep:ravif"]
 [dependencies]
 exr = { workspace = true, optional = true }
 fabric_av1 = { workspace = true, optional = true }
-flate2 = { workspace = true, optional = true }
+fdeflate = { workspace = true, optional = true }
 gif = { workspace = true, optional = true }
 image-webp = { workspace = true, optional = true }
 libimg-core.workspace = true
@@ -43,6 +43,7 @@ zune-core = { workspace = true, optional = true }
 zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
+flate2.workspace = true
 image.workspace = true
 libimg-test.workspace = true
 zune-jpeg.workspace = true

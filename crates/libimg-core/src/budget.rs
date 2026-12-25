@@ -222,6 +222,18 @@ impl ResourceBudget {
             self.check_tile_count(tiles)?;
         }
         self.check_frames(spec.frame_count)?;
+        let icc_bytes = spec
+            .color
+            .icc_profile
+            .as_ref()
+            .map_or(0u64, |b| b.len() as u64);
+        let exif_bytes = spec.exif.as_ref().map_or(0u64, |b| b.len() as u64);
+        let meta_bytes = icc_bytes.checked_add(exif_bytes).ok_or_else(|| {
+            ImgError::overflow("spec_metadata_bytes", Some(icc_bytes), Some(exif_bytes))
+        })?;
+        if meta_bytes > 0 {
+            self.check_metadata_bytes(meta_bytes)?;
+        }
         let bytes = spec.buffer_bytes_u64()?;
         self.check_alloc_bytes(bytes)?;
         Ok(pixels)

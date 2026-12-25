@@ -9,11 +9,16 @@
 
 pub mod color;
 pub mod compose;
+pub mod icc;
 pub mod point;
 pub mod registry;
 pub mod spatial;
 
 pub use compose::PorterDuff;
+pub use icc::{
+    ColorOp, ColorProfile, ColorTransform, ProfileColorSpace, apply_color_op_rgba_f32,
+    estimate_color_transform_scratch_bytes,
+};
 pub use point::Lut1D;
 pub use registry::register_builtin_ops;
 pub use spatial::{

@@ -1052,6 +1052,7 @@ dependencies = [
  "libimg-store",
  "libimg-test",
  "libimg-wgpu",
+ "moxcms",
  "proptest",
  "tempfile",
 ]
@@ -1132,6 +1133,7 @@ version = "0.1.0"
 dependencies = [
  "exr",
  "fabric_av1",
+ "fdeflate",
  "flate2",
  "gif",
  "image",
@@ -1207,6 +1209,7 @@ dependencies = [
  "half",
  "libimg-core",
  "libimg-test",
+ "moxcms",
  "proptest",
  "serde",
 ]

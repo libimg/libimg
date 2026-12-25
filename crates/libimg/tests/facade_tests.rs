@@ -947,6 +947,7 @@ fn facade_simd_toggle_keeps_safe_and_simd_pipelines_equivalent() {
         spec: strip_spec,
         data: vec![120u8; 65_536 * 3],
         capabilities: DecodeCapabilities::default(),
+        gain_map: None,
     };
     let big_box = libimg::SpatialOp::BoxBlur {
         radius: 512,
@@ -978,6 +979,7 @@ fn facade_simd_toggle_keeps_safe_and_simd_pipelines_equivalent() {
         spec: mid_spec,
         data: vec![90u8; 1024 * 512 * 3],
         capabilities: DecodeCapabilities::default(),
+        gain_map: None,
     };
     // `src_f32` = 8 MiB, `dst_f32` = 8 MiB (each < 12 MiB), but `src + dst + ring` > 16 MiB.
     let tight_budget = ResourceBudget {
@@ -1070,6 +1072,7 @@ fn facade_wgpu_opchain_matches_cpu_and_records_zero_silent_readbacks() {
         spec: ImageSpec::new(w, h, PixelFormat::RGBA8).unwrap(),
         data: rgba,
         capabilities: DecodeCapabilities::default(),
+        gain_map: None,
     };
 
     let chain = libimg::OpChain::new()
@@ -1161,6 +1164,7 @@ fn facade_wgpu_opchain_matches_cpu_and_records_zero_silent_readbacks() {
         spec: ImageSpec::new(w, h, PixelFormat::RGBA16).unwrap(),
         data: vec![128u8; (w * h * 8) as usize],
         capabilities: DecodeCapabilities::default(),
+        gain_map: None,
     };
     let tight16_ctx = ImgContext::new(ResourceBudget {
         // Single `f32` buffer is 85*69*16 = 93_840 B (< 120 KiB), but `src + dst` = 187_680 B (> 120 KiB).

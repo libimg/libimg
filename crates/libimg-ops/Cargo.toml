@@ -9,6 +9,7 @@ description = "Modular, zero-unsafe pointwise, color, spatial, and compositing i
 
 [dependencies]
 libimg-core.workspace = true
+moxcms.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

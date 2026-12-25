@@ -1051,11 +1051,13 @@ fn edge_webp_vp8_vp8l_alph_and_anmf() {
         (b"ANMF", &a3),
     ]);
     let frames = decode_webp_frames(&anim_webp, &budget).unwrap();
-    let ref_frames = image::codecs::webp::WebPDecoder::new(Cursor::new(&anim_webp))
-        .unwrap()
-        .into_frames()
-        .collect_frames()
+    let mut ref_dec = image::codecs::webp::WebPDecoder::new(Cursor::new(&anim_webp)).unwrap();
+    // Match RFC 9649 §2.7.1.3 ANIM background color (BGRA [50, 60, 70, 200] -> RGBA) so
+    // `image-webp` executes `dispose=bg` clearing on `a1` and `a2`.
+    ref_dec
+        .set_background_color(image::Rgba([70, 60, 50, 200]))
         .unwrap();
+    let ref_frames = ref_dec.into_frames().collect_frames().unwrap();
     assert_eq!(frames.len(), 4);
     assert_eq!(ref_frames.len(), 4);
     for (i, (o, r)) in frames.iter().zip(ref_frames.iter()).enumerate() {

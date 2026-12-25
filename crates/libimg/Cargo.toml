@@ -42,6 +42,7 @@ libimg-wgpu = { workspace = true, optional = true }
 [dev-dependencies]
 image.workspace = true
 libimg-test.workspace = true
+moxcms.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

@@ -181,16 +181,19 @@ pub use stream::{
     execute_stream_pipeline, execute_stream_to_format,
 };
 
-#[cfg(feature = "jpeg")]
-pub use libimg_codec::decode_jpeg;
 #[cfg(feature = "avif")]
 pub use libimg_codec::{
-    AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_options,
+    AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_gain_map,
+    encode_avif_with_options,
 };
 pub use libimg_codec::{
-    CodecFormat, ContainerKind, DecodedImage, PreflightReport, check_container_prefix_preflight,
-    check_container_preflight, check_source_preflight, decode_auto, encode_format, is_avif_brand,
-    register_builtin_codecs, sniff_container,
+    CodecFormat, ContainerKind, DecodedImage, FrameBlend, FrameDisposal, GainMap,
+    GainMapImageFormat, GainMapKind, ImageFrame, ImageSequence, Iso21496Channel, Iso21496Metadata,
+    LoopCount, PreflightReport, build_minimal_exif_orientation, check_container_prefix_preflight,
+    check_container_preflight, check_source_preflight, decode_auto, decode_frames,
+    decode_frames_source, encode_format, encode_frames, encode_frames_with_budget, is_avif_brand,
+    parse_exif_orientation, parse_iso_21496_1, register_builtin_codecs, set_exif_orientation,
+    sniff_container, strip_exif_prefix, unwrap_heif_exif,
 };
 #[cfg(feature = "gif")]
 pub use libimg_codec::{
@@ -200,6 +203,11 @@ pub use libimg_codec::{
 #[cfg(feature = "ico")]
 pub use libimg_codec::{
     IcoEntryInput, IcoPayloadFormat, decode_ico, decode_ico_entries, encode_ico, encode_ico_entries,
+};
+#[cfg(feature = "jpeg")]
+pub use libimg_codec::{
+    JPEG_ICC_MAX_CHUNK_BYTES, JPEG_ICC_MAX_TOTAL_BYTES, JpegMetadata, decode_jpeg, embed_jpeg_icc,
+    embed_jpeg_metadata,
 };
 #[cfg(feature = "pnm")]
 pub use libimg_codec::{PnmKind, decode_pnm, encode_pam, encode_pnm};
@@ -214,19 +222,19 @@ pub use libimg_codec::{decode_exr, encode_exr};
 #[cfg(feature = "hdr")]
 pub use libimg_codec::{decode_hdr, encode_hdr};
 #[cfg(feature = "png")]
-pub use libimg_codec::{decode_png, encode_png};
+pub use libimg_codec::{decode_png, decode_png_frames, encode_png, encode_png_frames};
 #[cfg(feature = "qoi")]
 pub use libimg_codec::{decode_qoi, encode_qoi};
 #[cfg(feature = "tga")]
 pub use libimg_codec::{decode_tga, encode_tga};
 #[cfg(feature = "tiff")]
-pub use libimg_codec::{decode_tiff, decode_tiff_pages, encode_tiff};
+pub use libimg_codec::{decode_tiff, decode_tiff_pages, encode_tiff, encode_tiff_pages};
 #[cfg(feature = "webp")]
-pub use libimg_codec::{decode_webp, decode_webp_frames, encode_webp};
+pub use libimg_codec::{decode_webp, decode_webp_frames, encode_webp, encode_webp_frames};
 pub use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, BudgetTracker, CANONICAL_TILE_EDGE, CfaPattern, ChannelLayout,
     Cicp, CodecInfo, CodecOrigin, CodecRegistry, ColorInfo, DecodeCapabilities, FormatProbe,
-    ImageSpec, ImgError, ImgResult, OpDescriptor, OpRegistry, PixelFormat, Primaries,
+    ImageSpec, ImgError, ImgResult, OpDescriptor, OpRegistry, Orientation, PixelFormat, Primaries,
     ResourceBudget, SampleType, SeekTier, TileGridSpec, TransferFn,
 };
 #[cfg(feature = "parallel")]
@@ -247,7 +255,9 @@ pub use libimg_ir::{
     register_builtin_ops,
 };
 pub use libimg_ops::{
-    BorderMode, Lut1D, OpKind, PorterDuff, ResampleFilter, ResampleTable, SpatialOp,
+    BorderMode, ColorOp, ColorProfile, ColorTransform, Lut1D, OpKind, PorterDuff,
+    ProfileColorSpace, ResampleFilter, ResampleTable, SpatialOp, apply_color_op_rgba_f32,
+    estimate_color_transform_scratch_bytes,
 };
 pub use libimg_store::{
     EvictionTier, FnTileSource, IdleStepReport, IdleSyncPolicy, ImageStore, MipDamage, RepKind,

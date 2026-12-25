@@ -3,13 +3,18 @@ use std::sync::Arc;
 
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec,
-    ImgError, ImgResult, PixelFormat, ResourceBudget, SampleType, SeekTier,
+    ImgError, ImgResult, Orientation, PixelFormat, ResourceBudget, SampleType, SeekTier,
 };
+use tiff::Directory;
 use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
-use tiff::encoder::TiffEncoder;
 use tiff::encoder::colortype;
-use tiff::tags::{ExtraSamples, SampleFormat, Tag};
+use tiff::encoder::{DirectoryEncoder, TiffEncoder, TiffKindStandard};
+use tiff::tags::{ExtraSamples, SampleFormat, Tag, Type};
 
+use crate::exif::{
+    RawTiffTag, TAG_ORIENTATION, extract_tiff_exif_and_orientation, parse_exif_for_tiff_encode,
+};
+use crate::sequence::{ImageFrame, ImageSequence, LoopCount};
 use crate::{ContainerKind, DecodedImage, preflight};
 
 /// Decode the primary IFD (page 0) of a TIFF or BigTIFF image gated by
@@ -24,7 +29,7 @@ pub fn decode_tiff(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
     }
 
     let mut decoder = open_tiff_decoder(src, budget)?;
-    decode_current_page(&mut decoder, report.frames.max(1), 0, budget)
+    decode_current_page(&mut decoder, src, 0, report.frames.max(1), 0, budget)
 }
 
 /// Decode every IFD page in a multi-page TIFF under cumulative `budget.max_frames` and
@@ -50,7 +55,15 @@ pub fn decode_tiff_pages(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<D
             .map_err(|_| ImgError::overflow("tiff_page_index", Some(pages.len() as u64), None))?;
         budget.check_frames(next_idx)?;
 
-        let page = decode_current_page(&mut decoder, total_pages, cumulative_bytes, budget)?;
+        let page_idx = pages.len();
+        let page = decode_current_page(
+            &mut decoder,
+            src,
+            page_idx,
+            total_pages,
+            cumulative_bytes,
+            budget,
+        )?;
         cumulative_bytes = cumulative_bytes
             .checked_add(page.data.len() as u64)
             .ok_or_else(|| {
@@ -74,11 +87,111 @@ pub fn decode_tiff_pages(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<D
     Ok(pages)
 }
 
+/// Decode every IFD page of a TIFF into a unified [`ImageSequence`].
+///
+/// Sequence `(width, height)` records page 0's dimensions (matching [`ImageSequence::from_frames`]);
+/// individual pages may carry heterogeneous dimensions and pixel formats.
+pub(crate) fn decode_tiff_sequence(
+    src: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<ImageSequence> {
+    let pages = decode_tiff_pages(src, budget)?;
+    let frames = pages.into_iter().map(ImageFrame::new).collect();
+    Ok(ImageSequence::from_frames(frames)?.with_loop_count(LoopCount::ONCE))
+}
+
+/// Encode one or more [`DecodedImage`] pages into a multi-page uncompressed TIFF container
+/// under [`ResourceBudget::default()`] without cloning input pixel buffers.
+pub fn encode_tiff_pages(pages: &[DecodedImage]) -> ImgResult<Vec<u8>> {
+    if pages.is_empty() {
+        return Err(ImgError::malformed(
+            "multi-page TIFF requires at least one page",
+            None,
+        ));
+    }
+    let budget = ResourceBudget::default();
+    let count = u32::try_from(pages.len())
+        .map_err(|_| ImgError::overflow("tiff_page_count", Some(pages.len() as u64), None))?;
+    budget.check_frames(count)?;
+    encode_tiff_images_with_budget(pages.iter(), &budget)
+}
+
+/// Encode a unified [`ImageSequence`] as a multi-page uncompressed TIFF container under `budget`.
+pub(crate) fn encode_tiff_sequence_with_budget(
+    sequence: &ImageSequence,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    for f in &sequence.frames {
+        if f.x_offset != 0 || f.y_offset != 0 {
+            return Err(ImgError::unsupported(
+                format!(
+                    "multi-page TIFF encoder does not support non-zero frame offsets ({}, {})",
+                    f.x_offset, f.y_offset
+                ),
+                None,
+            ));
+        }
+    }
+    encode_tiff_images_with_budget(sequence.frames.iter().map(|f| &f.image), budget)
+}
+
+fn encode_tiff_images_with_budget<'a, I>(images: I, budget: &ResourceBudget) -> ImgResult<Vec<u8>>
+where
+    I: Iterator<Item = &'a DecodedImage> + Clone,
+{
+    let mut cumulative_out = 0u64;
+    let mut max_scratch = 0u64;
+    for image in images.clone() {
+        let spec = &image.spec;
+        budget.check_spec(spec)?;
+        validate_tiff_encode_input(spec, &image.data)?;
+        let page_bytes = image.data.len() as u64;
+        let meta_bytes = (spec.color.icc_profile.as_ref().map_or(0, |b| b.len()) as u64)
+            .checked_add(spec.exif.as_ref().map_or(0, |b| b.len()) as u64)
+            .ok_or_else(|| ImgError::overflow("tiff_page_meta_bytes", None, None))?;
+        if meta_bytes > 0 {
+            budget.check_metadata_bytes(meta_bytes)?;
+        }
+        cumulative_out = cumulative_out
+            .checked_add(page_bytes)
+            .and_then(|v| v.checked_add(meta_bytes))
+            .ok_or_else(|| ImgError::overflow("tiff_encode_total_bytes", None, None))?;
+        if spec.format.sample_type != SampleType::U8 {
+            max_scratch = max_scratch.max(page_bytes);
+        }
+    }
+    let peak = cumulative_out
+        .checked_add(max_scratch)
+        .ok_or_else(|| ImgError::overflow("tiff_encode_peak_bytes", None, None))?;
+    budget.check_alloc_bytes(peak)?;
+
+    let mut out = Vec::new();
+    {
+        let mut cur = Cursor::new(&mut out);
+        let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
+        for image in images {
+            encode_tiff_page(&mut encoder, &image.spec, &image.data)?;
+        }
+    }
+    Ok(out)
+}
+
 /// Encode an interleaved [`ImageSpec`] + pixel buffer into an uncompressed TIFF container.
 ///
 /// Supports `Gray8`, `Gray16`, `GrayAlpha8`, `GrayAlpha16`, `Rgb8`, `Rgb16`, `Rgba8`, `Rgba16`,
 /// `Gray32F`, `Rgb32F`, and `Rgba32F`.
 pub fn encode_tiff(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
+    validate_tiff_encode_input(spec, data)?;
+    let mut out = Vec::new();
+    {
+        let mut cur = Cursor::new(&mut out);
+        let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
+        encode_tiff_page(&mut encoder, spec, data)?;
+    }
+    Ok(out)
+}
+
+fn validate_tiff_encode_input(spec: &ImageSpec, data: &[u8]) -> ImgResult<()> {
     spec.format.validate()?;
     if spec.width == 0 || spec.height == 0 {
         return Err(ImgError::malformed(
@@ -101,144 +214,192 @@ pub fn encode_tiff(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
             data.len() as u64,
         ));
     }
+    Ok(())
+}
 
-    let mut out = Vec::new();
-    {
-        let mut cur = Cursor::new(&mut out);
-        let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
-        let icc = spec.color.icc_profile.as_deref();
+struct TiffPageMeta<'a> {
+    icc: Option<&'a [u8]>,
+    alpha: Option<AlphaMode>,
+    orientation: Option<Orientation>,
+    ifd0_tags: &'a [RawTiffTag],
+    exif_ifd_offset: Option<u32>,
+    gps_ifd_offset: Option<u32>,
+}
 
-        match (
-            spec.format.sample_type,
-            spec.format.bit_depth,
-            spec.format.layout,
-        ) {
-            (SampleType::U8, BitDepth::B8, ChannelLayout::Gray) => {
-                encode_with_colortype::<colortype::Gray8, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    data,
-                    icc,
-                    None,
-                )?;
-            }
-            (SampleType::U8, BitDepth::B8, ChannelLayout::GrayAlpha) => {
-                encode_with_colortype::<GrayA8, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    data,
-                    icc,
-                    Some(spec.color.alpha),
-                )?;
-            }
-            (SampleType::U8, BitDepth::B8, ChannelLayout::Rgb) => {
-                encode_with_colortype::<colortype::RGB8, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    data,
-                    icc,
-                    None,
-                )?;
-            }
-            (SampleType::U8, BitDepth::B8, ChannelLayout::Rgba) => {
-                encode_with_colortype::<colortype::RGBA8, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    data,
-                    icc,
-                    Some(spec.color.alpha),
-                )?;
-            }
-            (SampleType::U16, BitDepth::B16, ChannelLayout::Gray) => {
-                let samples = bytes_to_u16_vec(data);
-                encode_with_colortype::<colortype::Gray16, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    &samples,
-                    icc,
-                    None,
-                )?;
-            }
-            (SampleType::U16, BitDepth::B16, ChannelLayout::GrayAlpha) => {
-                let samples = bytes_to_u16_vec(data);
-                encode_with_colortype::<GrayA16, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    &samples,
-                    icc,
-                    Some(spec.color.alpha),
-                )?;
-            }
-            (SampleType::U16, BitDepth::B16, ChannelLayout::Rgb) => {
-                let samples = bytes_to_u16_vec(data);
-                encode_with_colortype::<colortype::RGB16, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    &samples,
-                    icc,
-                    None,
-                )?;
-            }
-            (SampleType::U16, BitDepth::B16, ChannelLayout::Rgba) => {
-                let samples = bytes_to_u16_vec(data);
-                encode_with_colortype::<colortype::RGBA16, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    &samples,
-                    icc,
-                    Some(spec.color.alpha),
-                )?;
-            }
-            (SampleType::F32, BitDepth::B32, ChannelLayout::Gray) => {
-                let samples = bytes_to_f32_vec(data);
-                encode_with_colortype::<colortype::Gray32Float, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    &samples,
-                    icc,
-                    None,
-                )?;
-            }
-            (SampleType::F32, BitDepth::B32, ChannelLayout::Rgb) => {
-                let samples = bytes_to_f32_vec(data);
-                encode_with_colortype::<colortype::RGB32Float, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    &samples,
-                    icc,
-                    None,
-                )?;
-            }
-            (SampleType::F32, BitDepth::B32, ChannelLayout::Rgba) => {
-                let samples = bytes_to_f32_vec(data);
-                encode_with_colortype::<colortype::RGBA32Float, _>(
-                    &mut encoder,
-                    spec.width,
-                    spec.height,
-                    &samples,
-                    icc,
-                    Some(spec.color.alpha),
-                )?;
-            }
-            (st, bd, layout) => {
-                return Err(ImgError::unsupported(
-                    format!("TIFF encoder does not support {st:?} {bd:?}-bit {layout:?}"),
-                    None,
-                ));
-            }
-        }
+fn write_raw_tags_to_dir<W: std::io::Write + std::io::Seek>(
+    dir_enc: &mut DirectoryEncoder<'_, W, TiffKindStandard>,
+    tags: &[RawTiffTag],
+    skip_orientation: bool,
+) -> ImgResult<()> {
+    if tags.is_empty() {
+        return Ok(());
     }
-    Ok(out)
+    let mut dir = Directory::empty();
+    for raw in tags {
+        if skip_orientation && raw.tag == TAG_ORIENTATION {
+            continue;
+        }
+        let Some(ty) = Type::from_u16(raw.field_type) else {
+            continue;
+        };
+        let unit = preflight::tiff_field_type_size(raw.field_type) as usize;
+        if unit == 0 || !raw.bytes.len().is_multiple_of(unit) {
+            continue;
+        }
+        let entry = dir_enc
+            .write_entry_bytes(ty, &raw.bytes)
+            .map_err(map_tiff_encode_error)?;
+        dir.extend([(Tag::from_u16_exhaustive(raw.tag), entry)]);
+    }
+    dir_enc.extend_from(&dir);
+    Ok(())
+}
+
+fn write_extra_exif_ifd<W: std::io::Write + std::io::Seek>(
+    encoder: &mut TiffEncoder<W>,
+    tags: &[RawTiffTag],
+) -> ImgResult<Option<u32>> {
+    if tags.is_empty() {
+        return Ok(None);
+    }
+    let mut sub = encoder.extra_directory().map_err(map_tiff_encode_error)?;
+    write_raw_tags_to_dir(&mut sub, tags, false)?;
+    let off = sub.finish_with_offsets().map_err(map_tiff_encode_error)?;
+    Ok(Some(off.offset))
+}
+
+fn encode_tiff_page<W: std::io::Write + std::io::Seek>(
+    encoder: &mut TiffEncoder<W>,
+    spec: &ImageSpec,
+    data: &[u8],
+) -> ImgResult<()> {
+    let parsed_exif = match spec.exif.as_deref() {
+        Some(exif) => parse_exif_for_tiff_encode(exif)?,
+        None => None,
+    };
+    let exif_ifd_offset = match parsed_exif.as_ref() {
+        Some(p) => write_extra_exif_ifd(encoder, &p.exif_ifd)?,
+        None => None,
+    };
+    let gps_ifd_offset = match parsed_exif.as_ref() {
+        Some(p) => write_extra_exif_ifd(encoder, &p.gps_ifd)?,
+        None => None,
+    };
+    let ifd0_tags = parsed_exif.as_ref().map_or(&[][..], |p| p.ifd0.as_slice());
+    let has_alpha = spec.format.layout.has_alpha();
+    let meta = TiffPageMeta {
+        icc: spec.color.icc_profile.as_deref(),
+        alpha: has_alpha.then_some(spec.color.alpha),
+        orientation: spec.orientation,
+        ifd0_tags,
+        exif_ifd_offset,
+        gps_ifd_offset,
+    };
+
+    match (
+        spec.format.sample_type,
+        spec.format.bit_depth,
+        spec.format.layout,
+    ) {
+        (SampleType::U8, BitDepth::B8, ChannelLayout::Gray) => {
+            encode_with_colortype::<colortype::Gray8, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                data,
+                &meta,
+            )
+        }
+        (SampleType::U8, BitDepth::B8, ChannelLayout::GrayAlpha) => {
+            encode_with_colortype::<GrayA8, _>(encoder, spec.width, spec.height, data, &meta)
+        }
+        (SampleType::U8, BitDepth::B8, ChannelLayout::Rgb) => {
+            encode_with_colortype::<colortype::RGB8, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                data,
+                &meta,
+            )
+        }
+        (SampleType::U8, BitDepth::B8, ChannelLayout::Rgba) => {
+            encode_with_colortype::<colortype::RGBA8, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                data,
+                &meta,
+            )
+        }
+        (SampleType::U16, BitDepth::B16, ChannelLayout::Gray) => {
+            let samples = bytes_to_u16_vec(data);
+            encode_with_colortype::<colortype::Gray16, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                &samples,
+                &meta,
+            )
+        }
+        (SampleType::U16, BitDepth::B16, ChannelLayout::GrayAlpha) => {
+            let samples = bytes_to_u16_vec(data);
+            encode_with_colortype::<GrayA16, _>(encoder, spec.width, spec.height, &samples, &meta)
+        }
+        (SampleType::U16, BitDepth::B16, ChannelLayout::Rgb) => {
+            let samples = bytes_to_u16_vec(data);
+            encode_with_colortype::<colortype::RGB16, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                &samples,
+                &meta,
+            )
+        }
+        (SampleType::U16, BitDepth::B16, ChannelLayout::Rgba) => {
+            let samples = bytes_to_u16_vec(data);
+            encode_with_colortype::<colortype::RGBA16, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                &samples,
+                &meta,
+            )
+        }
+        (SampleType::F32, BitDepth::B32, ChannelLayout::Gray) => {
+            let samples = bytes_to_f32_vec(data);
+            encode_with_colortype::<colortype::Gray32Float, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                &samples,
+                &meta,
+            )
+        }
+        (SampleType::F32, BitDepth::B32, ChannelLayout::Rgb) => {
+            let samples = bytes_to_f32_vec(data);
+            encode_with_colortype::<colortype::RGB32Float, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                &samples,
+                &meta,
+            )
+        }
+        (SampleType::F32, BitDepth::B32, ChannelLayout::Rgba) => {
+            let samples = bytes_to_f32_vec(data);
+            encode_with_colortype::<colortype::RGBA32Float, _>(
+                encoder,
+                spec.width,
+                spec.height,
+                &samples,
+                &meta,
+            )
+        }
+        (st, bd, layout) => Err(ImgError::unsupported(
+            format!("TIFF encoder does not support {st:?} {bd:?}-bit {layout:?}"),
+            None,
+        )),
+    }
 }
 
 struct GrayA8;
@@ -284,8 +445,7 @@ fn encode_with_colortype<C, W>(
     width: u32,
     height: u32,
     samples: &[C::Inner],
-    icc: Option<&[u8]>,
-    alpha: Option<AlphaMode>,
+    meta: &TiffPageMeta<'_>,
 ) -> ImgResult<()>
 where
     C: colortype::ColorType,
@@ -295,7 +455,7 @@ where
     let mut img = encoder
         .new_image::<C>(width, height)
         .map_err(map_tiff_encode_error)?;
-    if let Some(alpha_mode) = alpha {
+    if let Some(alpha_mode) = meta.alpha {
         let extra = match alpha_mode {
             AlphaMode::Premultiplied => ExtraSamples::AssociatedAlpha.to_u16(),
             AlphaMode::Straight | AlphaMode::Opaque => ExtraSamples::UnassociatedAlpha.to_u16(),
@@ -304,9 +464,25 @@ where
             .write_tag(Tag::ExtraSamples, &[extra][..])
             .map_err(map_tiff_encode_error)?;
     }
-    if let Some(icc_bytes) = icc {
+    if let Some(icc_bytes) = meta.icc {
         img.encoder()
             .write_tag(Tag::IccProfile, icc_bytes)
+            .map_err(map_tiff_encode_error)?;
+    }
+    write_raw_tags_to_dir(img.encoder(), meta.ifd0_tags, meta.orientation.is_some())?;
+    if let Some(orientation) = meta.orientation {
+        img.encoder()
+            .write_tag(Tag::Orientation, orientation.to_exif())
+            .map_err(map_tiff_encode_error)?;
+    }
+    if let Some(off) = meta.exif_ifd_offset {
+        img.encoder()
+            .write_tag(Tag::ExifDirectory, off)
+            .map_err(map_tiff_encode_error)?;
+    }
+    if let Some(off) = meta.gps_ifd_offset {
+        img.encoder()
+            .write_tag(Tag::GpsDirectory, off)
             .map_err(map_tiff_encode_error)?;
     }
     img.write_data(samples).map_err(map_tiff_encode_error)
@@ -395,16 +571,32 @@ pub(crate) fn inspect_tiff_page_spec<R: std::io::Read + std::io::Seek>(
         color.icc_profile = Some(Arc::from(icc));
     }
     spec.color = color;
+    if let Ok(Some(raw_orient)) = decoder.find_tag_unsigned::<u16>(Tag::Orientation) {
+        spec.orientation = Orientation::from_exif(raw_orient);
+    }
     Ok((spec, is_l1, is_cmyk))
 }
 
 fn decode_current_page(
     decoder: &mut Decoder<Cursor<&[u8]>>,
+    src: &[u8],
+    page_index: usize,
     frame_count: u32,
     prior_bytes: u64,
     budget: &ResourceBudget,
 ) -> ImgResult<DecodedImage> {
-    let (spec, is_l1, is_cmyk) = inspect_tiff_page_spec(decoder, frame_count, budget)?;
+    let (mut spec, is_l1, is_cmyk) = inspect_tiff_page_spec(decoder, frame_count, budget)?;
+    let icc_bytes = spec
+        .color
+        .icc_profile
+        .as_ref()
+        .map_or(0u64, |b| b.len() as u64);
+    let (exif_orient, exif_blob) =
+        extract_tiff_exif_and_orientation(src, page_index, icc_bytes, budget)?;
+    if spec.orientation.is_none() {
+        spec.orientation = exif_orient;
+    }
+    spec.exif = exif_blob;
     let width = spec.width;
     let height = spec.height;
     let target_format = spec.format;

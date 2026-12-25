@@ -26,6 +26,11 @@ use ravif::{
     PixelRange, RGB8, RGBA8,
 };
 
+use crate::exif::{copy_exif_bounded, prepare_exif_for_encode, unwrap_heif_exif};
+use crate::gainmap::{
+    AVIF_GAIN_MAP_AUX_URN, GainMap, GainMapImageFormat, GainMapKind, parse_iso_21496_1,
+    xmp_indicates_gain_map,
+};
 use crate::preflight::{self, is_avif_brand};
 use crate::{ContainerKind, DecodedImage};
 
@@ -117,6 +122,7 @@ struct AvifMeta<'a> {
     associations: BTreeMap<u32, Vec<PropAssoc>>,
     dimg: BTreeMap<u32, Vec<u32>>,
     auxl: Vec<(u32, u32)>,
+    cdsc: Vec<(u32, u32)>,
     prem: HashSet<(u32, u32)>,
     metadata_bytes: u64,
     saw_iinf: bool,
@@ -245,9 +251,25 @@ pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
     }
 
     let meta = parse_avif_container(src, budget)?;
-    let primary_id = meta
+    let pitm_id = meta
         .primary_item_id
         .ok_or_else(|| ImgError::malformed("AVIF meta box missing pitm primary item", None))?;
+    // When `pitm` is an ISO 21496-1 `tmap` derived item, decode its base SDR/HDR item (`dimg[0]`)
+    // and attach the `tmap` + gain-map item (`dimg[1]`) as `DecodedImage::gain_map`.
+    let (primary_id, explicit_tmap_id) = if meta.item_types.get(&pitm_id) == Some(b"tmap") {
+        let refs = meta.dimg.get(&pitm_id).ok_or_else(|| {
+            ImgError::malformed("AVIF tmap primary item missing dimg references", None)
+        })?;
+        if refs.len() < 2 || refs[0] == pitm_id || refs[1] == pitm_id || refs[0] == refs[1] {
+            return Err(ImgError::malformed(
+                "AVIF tmap item requires two distinct dimg references (base, gain map)",
+                None,
+            ));
+        }
+        (refs[0], Some(pitm_id))
+    } else {
+        (pitm_id, None)
+    };
 
     let mut ctx = DecodeCtx {
         src,
@@ -315,6 +337,16 @@ pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
         AlphaMode::Straight
     };
     spec.color = build_color_info(color.nclx, color.icc, alpha_mode);
+    let icc_bytes = spec
+        .color
+        .icc_profile
+        .as_ref()
+        .map_or(0u64, |b| b.len() as u64);
+    let (orientation, exif) =
+        extract_avif_exif(src, &meta, primary_id, pitm_id, icc_bytes, budget)?;
+    let exif_bytes = exif.as_ref().map_or(0u64, |b| b.len() as u64);
+    spec.orientation = orientation;
+    spec.exif = exif;
     budget.check_spec(&spec)?;
     let out_len = spec.buffer_bytes()?;
     let out_bytes = out_len as u64;
@@ -411,7 +443,20 @@ pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
     if let Some((cols, rows)) = color.tile_grid {
         caps = caps.with_normalized_tile_grid(cols, rows);
     }
-    DecodedImage::new(spec, caps, data)
+    let prior_meta = icc_bytes.saturating_add(exif_bytes);
+    let gain_map = extract_avif_gain_map(
+        src,
+        &meta,
+        primary_id,
+        explicit_tmap_id,
+        prior_meta,
+        out_bytes,
+        budget,
+    )?;
+    spec.has_gain_map = gain_map.is_some();
+    let mut decoded = DecodedImage::new(spec, caps, data)?;
+    decoded.gain_map = gain_map;
+    Ok(decoded)
 }
 
 fn build_color_info(
@@ -944,6 +989,7 @@ fn parse_iref(
                 match &bx.fourcc {
                     b"dimg" => meta.dimg.entry(from_id).or_default().push(to_id),
                     b"auxl" => meta.auxl.push((from_id, to_id)),
+                    b"cdsc" => meta.cdsc.push((from_id, to_id)),
                     b"prem" => {
                         meta.prem.insert((from_id, to_id));
                     }
@@ -2156,6 +2202,18 @@ pub fn encode_avif_with_options(
     data: &[u8],
     opts: AvifEncodeOptions,
 ) -> ImgResult<Vec<u8>> {
+    encode_avif_with_gain_map(spec, data, opts, None)
+}
+
+/// Encode an AVIF image while preserving an optional unmodified AV1 [`GainMap`] (`tmap` and/or
+/// `urn:com:photo:aux:hdrgainmap` auxiliary item), `spec.color.icc_profile` (`colr prof`), and
+/// `spec.exif` / `spec.orientation` (`Exif` item).
+pub fn encode_avif_with_gain_map(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: AvifEncodeOptions,
+    gain_map: Option<&GainMap>,
+) -> ImgResult<Vec<u8>> {
     if spec.width == 0 || spec.height == 0 {
         return Err(ImgError::malformed(
             "AVIF encoder requires non-zero dimensions",
@@ -2210,7 +2268,8 @@ pub fn encode_avif_with_options(
         AvifBitDepth::Eight => RavifBitDepth::Eight,
         AvifBitDepth::Ten => RavifBitDepth::Ten,
     };
-    let enc = Encoder::new()
+    let exif = prepare_exif_for_encode(spec.exif.as_deref(), spec.orientation)?;
+    let mut enc = Encoder::new()
         .with_quality(opts.quality)
         .with_alpha_quality(opts.alpha_quality)
         .with_speed(opts.speed)
@@ -2218,10 +2277,13 @@ pub fn encode_avif_with_options(
         .with_internal_color_model(ColorModel::YCbCr)
         .with_alpha_color_mode(AlphaColorMode::UnassociatedClean)
         .with_num_threads(Some(1));
+    if let Some(exif_bytes) = exif {
+        enc = enc.with_exif(exif_bytes);
+    }
 
     let map_err = |e: ravif::Error| ImgError::malformed(format!("AVIF encode failed: {e}"), None);
 
-    match (spec.format.sample_type, spec.format.layout) {
+    let avif_file = match (spec.format.sample_type, spec.format.layout) {
         (SampleType::U8, ChannelLayout::Gray) => {
             let px: Vec<RGB8> = data.iter().map(|&g| RGB8::new(g, g, g)).collect();
             Ok(enc
@@ -2283,8 +2345,11 @@ pub fn encode_avif_with_options(
                     })
                     .collect();
                 let u8_fmt = PixelFormat::new(layout, SampleType::U8, BitDepth::B8, false)?;
-                let u8_spec = ImageSpec::new(spec.width, spec.height, u8_fmt)?;
-                return encode_avif_with_options(&u8_spec, &u8_data, opts);
+                let mut u8_spec = ImageSpec::new(spec.width, spec.height, u8_fmt)?;
+                u8_spec.color = spec.color.clone();
+                u8_spec.orientation = spec.orientation;
+                u8_spec.exif = spec.exif.clone();
+                return encode_avif_with_gain_map(&u8_spec, &u8_data, opts, gain_map);
             }
             let to10 = |b: &[u8]| -> u16 {
                 let v = u32::from(u16::from_ne_bytes([b[0], b[1]])).min(src_max);
@@ -2354,7 +2419,709 @@ pub fn encode_avif_with_options(
             format!("AVIF encoder does not support {st:?} {layout:?}"),
             None,
         )),
+    }?;
+
+    let icc = spec.color.icc_profile.as_deref().filter(|b| !b.is_empty());
+    let av1_gm = gain_map.filter(|gm| gm.image_format == GainMapImageFormat::Av1);
+    if icc.is_none() && av1_gm.is_none() {
+        return Ok(avif_file);
     }
+    remux_avif_extras(&avif_file, icc, av1_gm, spec.width, spec.height)
+}
+
+/// Compute the total byte length of an AVIF item's `iloc` extents without allocating.
+fn avif_item_byte_len(src: &[u8], meta: &AvifMeta<'_>, item_id: u32) -> ImgResult<u64> {
+    let loc = meta.locations.get(&item_id).ok_or_else(|| {
+        ImgError::malformed(format!("AVIF item {item_id} missing iloc entry"), None)
+    })?;
+    let backing_len = match loc.construction_method {
+        0 => src.len() as u64,
+        1 => meta
+            .idat
+            .ok_or_else(|| {
+                ImgError::malformed(
+                    format!("AVIF item {item_id} uses idat construction without idat box"),
+                    None,
+                )
+            })?
+            .len() as u64,
+        other => {
+            return Err(ImgError::unsupported(
+                format!("AVIF iloc construction_method {other} is unsupported"),
+                None,
+            ));
+        }
+    };
+    if loc.extents.is_empty() {
+        return Err(ImgError::malformed(
+            format!("AVIF item {item_id} has zero iloc extents"),
+            None,
+        ));
+    }
+    let mut total = 0u64;
+    for ext in &loc.extents {
+        if ext.offset > backing_len {
+            return Err(ImgError::malformed_bounds(
+                "AVIF iloc extent offset exceeds container length",
+                Some(ext.offset),
+                backing_len,
+                ext.offset,
+            ));
+        }
+        let len = if ext.length == 0 {
+            backing_len - ext.offset
+        } else {
+            ext.length
+        };
+        let end = ext
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| ImgError::overflow("avif_extent_end", Some(ext.offset), Some(len)))?;
+        if end > backing_len {
+            return Err(ImgError::malformed_bounds(
+                "AVIF iloc extent extends past container length",
+                Some(ext.offset),
+                end,
+                backing_len,
+            ));
+        }
+        total = total
+            .checked_add(len)
+            .ok_or_else(|| ImgError::overflow("avif_item_len", Some(total), Some(len)))?;
+    }
+    Ok(total)
+}
+
+fn extract_avif_exif(
+    src: &[u8],
+    meta: &AvifMeta<'_>,
+    primary_id: u32,
+    pitm_id: u32,
+    prior_meta_bytes: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<crate::exif::ParsedExif> {
+    let exif_id = meta
+        .cdsc
+        .iter()
+        .find_map(|&(from_id, to_id)| {
+            ((to_id == primary_id || to_id == pitm_id)
+                && meta.item_types.get(&from_id) == Some(b"Exif"))
+            .then_some(from_id)
+        })
+        .or_else(|| {
+            meta.item_types.iter().find_map(|(&id, ty)| {
+                (ty == b"Exif" && !meta.cdsc.iter().any(|&(f, _)| f == id)).then_some(id)
+            })
+        });
+    let Some(id) = exif_id else {
+        return Ok((None, None));
+    };
+    let raw_len = avif_item_byte_len(src, meta, id)?;
+    let total_meta = prior_meta_bytes
+        .checked_add(raw_len)
+        .ok_or_else(|| ImgError::overflow("avif_exif_meta_bytes", None, None))?;
+    budget.check_metadata_bytes(total_meta)?;
+    budget.check_alloc_bytes(raw_len)?;
+    let raw = read_item_data(src, meta, id, budget)?;
+    let tiff = unwrap_heif_exif(&raw)?;
+    copy_exif_bounded(tiff, prior_meta_bytes, budget)
+}
+
+fn extract_avif_gain_map(
+    src: &[u8],
+    meta: &AvifMeta<'_>,
+    primary_id: u32,
+    explicit_tmap_id: Option<u32>,
+    prior_meta_bytes: u64,
+    primary_live_bytes: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<GainMap>> {
+    // 1. Prefer an ISO 21496-1 `tmap` item referencing `(primary_id, gm_id)`.
+    let tmap_pair = if let Some(tid) = explicit_tmap_id {
+        let refs = meta
+            .dimg
+            .get(&tid)
+            .ok_or_else(|| ImgError::malformed("AVIF tmap item missing dimg references", None))?;
+        Some((tid, refs[1]))
+    } else {
+        meta.item_types.iter().find_map(|(&id, ty)| {
+            if ty != b"tmap" {
+                return None;
+            }
+            let refs = meta.dimg.get(&id)?;
+            if refs.len() >= 2 && refs[0] == primary_id && refs[1] != primary_id && refs[1] != id {
+                Some((id, refs[1]))
+            } else {
+                None
+            }
+        })
+    };
+
+    let (tmap_id, gm_id) = if let Some((tid, gid)) = tmap_pair {
+        (Some(tid), gid)
+    } else {
+        // 2. Fall back to `auxl` item with `urn:com:photo:aux:hdrgainmap`.
+        let mut found = None;
+        for &(from_id, to_id) in &meta.auxl {
+            if to_id != primary_id || from_id == primary_id {
+                continue;
+            }
+            if item_aux_type(meta, from_id)? == Some(AVIF_GAIN_MAP_AUX_URN) {
+                found = Some(from_id);
+                break;
+            }
+        }
+        let Some(gid) = found else {
+            return Ok(None);
+        };
+        (None, gid)
+    };
+
+    if meta.item_types.get(&gm_id) != Some(b"av01") {
+        return Ok(None);
+    }
+
+    // Inspect `ispe` and `av1C` without failing on unrelated unknown properties.
+    let mut dims: Option<(u32, u32)> = None;
+    let mut av1c_slice: Option<&[u8]> = None;
+    if let Some(assocs) = meta.associations.get(&gm_id) {
+        for a in assocs {
+            if a.index == 0 {
+                continue;
+            }
+            if let Some(prop) = meta.properties.get(usize::from(a.index) - 1) {
+                match prop {
+                    ItemProperty::Ispe { width, height } => {
+                        budget.check_dimensions(*width, *height)?;
+                        dims = Some((*width, *height));
+                    }
+                    ItemProperty::Av1C(bytes) => av1c_slice = Some(bytes),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut meta_acc = prior_meta_bytes;
+    if let Some(av1c) = av1c_slice {
+        meta_acc = meta_acc
+            .checked_add(av1c.len() as u64)
+            .ok_or_else(|| ImgError::overflow("avif_gm_meta_bytes", None, None))?;
+        budget.check_metadata_bytes(meta_acc)?;
+    }
+
+    let iso_21496 = if let Some(tid) = tmap_id {
+        let tlen = avif_item_byte_len(src, meta, tid)?;
+        meta_acc = meta_acc
+            .checked_add(tlen)
+            .ok_or_else(|| ImgError::overflow("avif_tmap_meta_bytes", None, None))?;
+        budget.check_metadata_bytes(meta_acc)?;
+        let live_with_tmap = primary_live_bytes
+            .checked_add(meta_acc.saturating_sub(prior_meta_bytes))
+            .ok_or_else(|| ImgError::overflow("avif_tmap_live_bytes", None, None))?;
+        budget.check_alloc_bytes(live_with_tmap)?;
+        let raw = read_item_data(src, meta, tid, budget)?;
+        if raw.is_empty() {
+            return Err(ImgError::malformed("empty AVIF tmap item payload", None));
+        }
+        if raw[0] != 0 {
+            return Err(ImgError::unsupported(
+                format!("unsupported AVIF tmap version {}", raw[0]),
+                None,
+            ));
+        }
+        let body = &raw[1..];
+        let _ = parse_iso_21496_1(body)?;
+        Some(Arc::<[u8]>::from(body))
+    } else {
+        None
+    };
+
+    // Optional XMP `mime` item attached to `gm_id` (or `tmap_id`) via `cdsc`.
+    let mut xmp: Option<Arc<[u8]>> = None;
+    for &(from_id, to_id) in &meta.cdsc {
+        if (to_id == gm_id || Some(to_id) == tmap_id)
+            && meta.item_types.get(&from_id) == Some(b"mime")
+        {
+            let xlen = avif_item_byte_len(src, meta, from_id)?;
+            let next_meta = meta_acc
+                .checked_add(xlen)
+                .ok_or_else(|| ImgError::overflow("avif_gm_xmp_meta_bytes", None, None))?;
+            budget.check_metadata_bytes(next_meta)?;
+            let live_with_xmp = primary_live_bytes
+                .checked_add(next_meta.saturating_sub(prior_meta_bytes))
+                .ok_or_else(|| ImgError::overflow("avif_gm_xmp_live_bytes", None, None))?;
+            budget.check_alloc_bytes(live_with_xmp)?;
+            let raw = read_item_data(src, meta, from_id, budget)?;
+            if xmp_indicates_gain_map(&raw) {
+                meta_acc = next_meta;
+                xmp = Some(Arc::from(raw.as_ref()));
+                break;
+            }
+        }
+    }
+
+    let gm_len = avif_item_byte_len(src, meta, gm_id)?;
+    budget.check_chunk_bytes(gm_len)?;
+    let gm_meta_only = meta_acc.saturating_sub(prior_meta_bytes);
+    let total_live = primary_live_bytes
+        .checked_add(gm_len)
+        .and_then(|v| v.checked_add(gm_meta_only))
+        .ok_or_else(|| ImgError::overflow("avif_gm_live_bytes", None, None))?;
+    budget.check_alloc_bytes(total_live)?;
+    let gm_raw = read_item_data(src, meta, gm_id, budget)?;
+
+    let kind = if iso_21496.is_some() {
+        GainMapKind::Iso21496
+    } else if xmp.is_some() {
+        GainMapKind::UltraHdrXmp
+    } else {
+        GainMapKind::Auxiliary
+    };
+    Ok(Some(GainMap {
+        kind,
+        image_format: GainMapImageFormat::Av1,
+        image_data: Arc::from(gm_raw.as_ref()),
+        width: dims.map(|(w, _)| w),
+        height: dims.map(|(_, h)| h),
+        iso_21496,
+        xmp,
+        primary_xmp: None,
+        av1c: av1c_slice.map(Arc::from),
+    }))
+}
+
+fn push_bmff_box(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) -> ImgResult<()> {
+    let size = u32::try_from(payload.len().saturating_add(8))
+        .map_err(|_| ImgError::overflow("avif_box_size", Some(payload.len() as u64), None))?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn build_bmff_box(fourcc: &[u8; 4], payload: &[u8]) -> ImgResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    push_bmff_box(&mut out, fourcc, payload)?;
+    Ok(out)
+}
+
+fn build_infe_v2(
+    item_id: u16,
+    flags: [u8; 3],
+    item_type: &[u8; 4],
+    content_type: Option<&[u8]>,
+) -> ImgResult<Vec<u8>> {
+    let mut body = Vec::with_capacity(16 + content_type.map_or(0, <[u8]>::len));
+    body.push(2); // version 2
+    body.extend_from_slice(&flags);
+    body.extend_from_slice(&item_id.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes()); // protection index
+    body.extend_from_slice(item_type);
+    body.push(0); // empty item_name
+    if let Some(ct) = content_type {
+        body.extend_from_slice(ct);
+        body.push(0);
+    }
+    build_bmff_box(b"infe", &body)
+}
+
+fn build_iref_entry_v0(typ: &[u8; 4], from_id: u16, to_ids: &[u16]) -> ImgResult<Vec<u8>> {
+    let mut body = Vec::with_capacity(4 + to_ids.len() * 2);
+    body.extend_from_slice(&from_id.to_be_bytes());
+    body.extend_from_slice(&(to_ids.len() as u16).to_be_bytes());
+    for &to in to_ids {
+        body.extend_from_slice(&to.to_be_bytes());
+    }
+    build_bmff_box(typ, &body)
+}
+
+fn split_simple_boxes(buf: &[u8]) -> ImgResult<Vec<([u8; 4], usize, usize)>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        if buf.len() - pos < 8 {
+            return Err(ImgError::malformed(
+                "truncated ISOBMFF box header during AVIF remux",
+                Some(pos as u64),
+            ));
+        }
+        let size =
+            u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let fourcc = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+        if size < 8 || size > buf.len() - pos {
+            return Err(ImgError::malformed(
+                "invalid ISOBMFF box size during AVIF remux",
+                Some(pos as u64),
+            ));
+        }
+        out.push((fourcc, pos, pos + size));
+        pos += size;
+    }
+    Ok(out)
+}
+
+/// Losslessly inject `colr prof` ICC and/or an unmodified AV1 [`GainMap`] (`auxl` + optional
+/// `tmap` + optional XMP `mime`) into a freshly serialized `ravif` (`avif-serialize`) ISOBMFF
+/// container, rewriting `iloc` v0 file offsets to match the new `mdat` start.
+fn remux_avif_extras(
+    src: &[u8],
+    icc: Option<&[u8]>,
+    gain_map: Option<&GainMap>,
+    primary_w: u32,
+    primary_h: u32,
+) -> ImgResult<Vec<u8>> {
+    let top = split_simple_boxes(src)?;
+    let find = |list: &[([u8; 4], usize, usize)], tag: &[u8; 4]| {
+        list.iter()
+            .find(|(f, _, _)| f == tag)
+            .map(|&(_, s, e)| (s, e))
+    };
+    let (ftyp_s, ftyp_e) =
+        find(&top, b"ftyp").ok_or_else(|| ImgError::malformed("AVIF remux missing ftyp", None))?;
+    let (meta_s, meta_e) =
+        find(&top, b"meta").ok_or_else(|| ImgError::malformed("AVIF remux missing meta", None))?;
+    let (mdat_s, mdat_e) =
+        find(&top, b"mdat").ok_or_else(|| ImgError::malformed("AVIF remux missing mdat", None))?;
+    if meta_e - meta_s < 12 {
+        return Err(ImgError::malformed("AVIF remux truncated meta", None));
+    }
+    let meta_children_buf = &src[meta_s + 12..meta_e];
+    let mboxes = split_simple_boxes(meta_children_buf)?;
+
+    let (hdlr_s, hdlr_e) = find(&mboxes, b"hdlr")
+        .ok_or_else(|| ImgError::malformed("AVIF remux missing hdlr", None))?;
+    let (iinf_s, iinf_e) = find(&mboxes, b"iinf")
+        .ok_or_else(|| ImgError::malformed("AVIF remux missing iinf", None))?;
+    let (pitm_s, pitm_e) = find(&mboxes, b"pitm")
+        .ok_or_else(|| ImgError::malformed("AVIF remux missing pitm", None))?;
+    let (iloc_s, iloc_e) = find(&mboxes, b"iloc")
+        .ok_or_else(|| ImgError::malformed("AVIF remux missing iloc", None))?;
+    let (iprp_s, iprp_e) = find(&mboxes, b"iprp")
+        .ok_or_else(|| ImgError::malformed("AVIF remux missing iprp", None))?;
+    let iref_span = find(&mboxes, b"iref");
+
+    let pitm_box = &meta_children_buf[pitm_s..pitm_e];
+    if pitm_box.len() < 14 || pitm_box[8] != 0 {
+        return Err(ImgError::malformed("AVIF remux expects pitm v0", None));
+    }
+    let primary_id = u16::from_be_bytes([pitm_box[12], pitm_box[13]]);
+
+    // Parse iinf v0.
+    let iinf_box = &meta_children_buf[iinf_s..iinf_e];
+    if iinf_box.len() < 14 || iinf_box[8] != 0 {
+        return Err(ImgError::malformed("AVIF remux expects iinf v0", None));
+    }
+    let mut iinf_count = u16::from_be_bytes([iinf_box[12], iinf_box[13]]);
+    let mut iinf_entries = iinf_box[14..].to_vec();
+
+    // Parse iloc v0 (offset_size=4, length_size=4, base_offset_size=0).
+    let iloc_box = &meta_children_buf[iloc_s..iloc_e];
+    if iloc_box.len() < 16 || iloc_box[8] != 0 || iloc_box[12] != 0x44 || iloc_box[13] != 0 {
+        return Err(ImgError::malformed(
+            "AVIF remux expects iloc v0 (4/4/0)",
+            None,
+        ));
+    }
+    let mut ic = SafeCursor::new(&iloc_box[14..]);
+    let iloc_count = ic.read_u16_be()?;
+    type IlocEntry = (u16, u16, Vec<(u32, u32)>);
+    let mut existing_iloc: Vec<IlocEntry> = Vec::with_capacity(iloc_count as usize);
+    let mut max_item_id = primary_id;
+    for _ in 0..iloc_count {
+        let id = ic.read_u16_be()?;
+        max_item_id = max_item_id.max(id);
+        let dref = ic.read_u16_be()?;
+        let ext_count = ic.read_u16_be()?;
+        let mut exts = Vec::with_capacity(ext_count as usize);
+        for _ in 0..ext_count {
+            exts.push((ic.read_u32_be()?, ic.read_u32_be()?));
+        }
+        existing_iloc.push((id, dref, exts));
+    }
+
+    // Parse iprp -> ipco + ipma v0 (flags=0).
+    let iprp_body = &meta_children_buf[iprp_s + 8..iprp_e];
+    let pboxes = split_simple_boxes(iprp_body)?;
+    let (ipco_s, ipco_e) = find(&pboxes, b"ipco")
+        .ok_or_else(|| ImgError::malformed("AVIF remux missing ipco", None))?;
+    let (ipma_s, ipma_e) = find(&pboxes, b"ipma")
+        .ok_or_else(|| ImgError::malformed("AVIF remux missing ipma", None))?;
+    let mut ipco_body = iprp_body[ipco_s + 8..ipco_e].to_vec();
+    let mut prop_count = split_simple_boxes(&ipco_body)?.len();
+
+    let ipma_box = &iprp_body[ipma_s..ipma_e];
+    if ipma_box.len() < 16 || ipma_box[8..12] != [0, 0, 0, 0] {
+        return Err(ImgError::malformed(
+            "AVIF remux expects ipma v0 flags 0",
+            None,
+        ));
+    }
+    let mut pc = SafeCursor::new(&ipma_box[12..]);
+    let ipma_count = pc.read_u32_be()?;
+    let mut ipma_entries: Vec<(u16, Vec<u8>)> = Vec::with_capacity(ipma_count as usize + 2);
+    for _ in 0..ipma_count {
+        let id = pc.read_u16_be()?;
+        let ac = pc.read_u8()? as usize;
+        ipma_entries.push((id, pc.read_bytes(ac)?.to_vec()));
+    }
+
+    let mut iref_entries = match iref_span {
+        Some((s, e)) => {
+            let b = &meta_children_buf[s..e];
+            if b.len() < 12 || b[8] != 0 {
+                return Err(ImgError::malformed("AVIF remux expects iref v0", None));
+            }
+            b[12..].to_vec()
+        }
+        None => Vec::new(),
+    };
+
+    let push_prop = |ipco: &mut Vec<u8>,
+                     count: &mut usize,
+                     fourcc: &[u8; 4],
+                     payload: &[u8]|
+     -> ImgResult<u8> {
+        push_bmff_box(ipco, fourcc, payload)?;
+        *count += 1;
+        if *count > 127 {
+            return Err(ImgError::overflow(
+                "avif_ipma_prop_index",
+                Some(*count as u64),
+                None,
+            ));
+        }
+        Ok(*count as u8)
+    };
+
+    if let Some(icc_bytes) = icc {
+        let mut colr = Vec::with_capacity(4 + icc_bytes.len());
+        colr.extend_from_slice(b"prof");
+        colr.extend_from_slice(icc_bytes);
+        let idx = push_prop(&mut ipco_body, &mut prop_count, b"colr", &colr)?;
+        if let Some((_, props)) = ipma_entries.iter_mut().find(|(id, _)| *id == primary_id) {
+            props.push(idx);
+        } else {
+            ipma_entries.push((primary_id, vec![idx]));
+        }
+    }
+
+    let mut extra_mdat = Vec::new();
+    let mut new_iloc: Vec<(u16, u32, u32)> = Vec::new();
+    let mut next_id = max_item_id;
+
+    if let Some(gm) = gain_map {
+        if gm.image_data.is_empty() {
+            return Err(ImgError::malformed(
+                "AVIF gain-map image_data must be non-empty",
+                None,
+            ));
+        }
+        next_id = next_id
+            .checked_add(1)
+            .ok_or_else(|| ImgError::overflow("avif_item_id", None, None))?;
+        let gm_id = next_id;
+        iinf_entries.extend_from_slice(&build_infe_v2(gm_id, [0, 0, 1], b"av01", None)?);
+        iinf_count = iinf_count
+            .checked_add(1)
+            .ok_or_else(|| ImgError::overflow("avif_iinf_count", None, None))?;
+
+        let mut gm_props = Vec::with_capacity(3);
+        if let (Some(gw), Some(gh)) = (gm.width, gm.height)
+            && gw > 0
+            && gh > 0
+        {
+            let mut ispe = Vec::with_capacity(12);
+            ispe.extend_from_slice(&[0, 0, 0, 0]);
+            ispe.extend_from_slice(&gw.to_be_bytes());
+            ispe.extend_from_slice(&gh.to_be_bytes());
+            gm_props.push(push_prop(&mut ipco_body, &mut prop_count, b"ispe", &ispe)?);
+        }
+        if let Some(ref av1c) = gm.av1c
+            && av1c.len() >= 4
+        {
+            let idx = push_prop(&mut ipco_body, &mut prop_count, b"av1C", av1c)?;
+            gm_props.push(idx | 0x80);
+        }
+        let mut auxc = Vec::with_capacity(5 + AVIF_GAIN_MAP_AUX_URN.len());
+        auxc.extend_from_slice(&[0, 0, 0, 0]);
+        auxc.extend_from_slice(AVIF_GAIN_MAP_AUX_URN.as_bytes());
+        auxc.push(0);
+        gm_props.push(push_prop(&mut ipco_body, &mut prop_count, b"auxC", &auxc)?);
+        ipma_entries.push((gm_id, gm_props));
+        iref_entries.extend_from_slice(&build_iref_entry_v0(b"auxl", gm_id, &[primary_id])?);
+
+        let gm_rel = u32::try_from(extra_mdat.len())
+            .map_err(|_| ImgError::overflow("avif_gm_offset", None, None))?;
+        let gm_len = u32::try_from(gm.image_data.len())
+            .map_err(|_| ImgError::overflow("avif_gm_len", None, None))?;
+        extra_mdat.extend_from_slice(&gm.image_data);
+        new_iloc.push((gm_id, gm_rel, gm_len));
+
+        if let Some(ref iso) = gm.iso_21496 {
+            next_id = next_id
+                .checked_add(1)
+                .ok_or_else(|| ImgError::overflow("avif_item_id", None, None))?;
+            let tmap_id = next_id;
+            iinf_entries.extend_from_slice(&build_infe_v2(tmap_id, [0, 0, 0], b"tmap", None)?);
+            iinf_count = iinf_count
+                .checked_add(1)
+                .ok_or_else(|| ImgError::overflow("avif_iinf_count", None, None))?;
+            let mut ispe = Vec::with_capacity(12);
+            ispe.extend_from_slice(&[0, 0, 0, 0]);
+            ispe.extend_from_slice(&primary_w.to_be_bytes());
+            ispe.extend_from_slice(&primary_h.to_be_bytes());
+            let ispe_idx = push_prop(&mut ipco_body, &mut prop_count, b"ispe", &ispe)?;
+            ipma_entries.push((tmap_id, vec![ispe_idx]));
+            iref_entries.extend_from_slice(&build_iref_entry_v0(
+                b"dimg",
+                tmap_id,
+                &[primary_id, gm_id],
+            )?);
+            let t_rel = u32::try_from(extra_mdat.len())
+                .map_err(|_| ImgError::overflow("avif_tmap_offset", None, None))?;
+            let t_len = u32::try_from(iso.len().saturating_add(1))
+                .map_err(|_| ImgError::overflow("avif_tmap_len", None, None))?;
+            extra_mdat.push(0); // tmap version 0
+            extra_mdat.extend_from_slice(iso);
+            new_iloc.push((tmap_id, t_rel, t_len));
+        }
+
+        if let Some(ref xmp) = gm.xmp
+            && !xmp.is_empty()
+        {
+            next_id = next_id
+                .checked_add(1)
+                .ok_or_else(|| ImgError::overflow("avif_item_id", None, None))?;
+            let xmp_id = next_id;
+            iinf_entries.extend_from_slice(&build_infe_v2(
+                xmp_id,
+                [0, 0, 0],
+                b"mime",
+                Some(b"application/rdf+xml"),
+            )?);
+            iinf_count = iinf_count
+                .checked_add(1)
+                .ok_or_else(|| ImgError::overflow("avif_iinf_count", None, None))?;
+            iref_entries.extend_from_slice(&build_iref_entry_v0(b"cdsc", xmp_id, &[gm_id])?);
+            let x_rel = u32::try_from(extra_mdat.len())
+                .map_err(|_| ImgError::overflow("avif_xmp_offset", None, None))?;
+            let x_len = u32::try_from(xmp.len())
+                .map_err(|_| ImgError::overflow("avif_xmp_len", None, None))?;
+            extra_mdat.extend_from_slice(xmp);
+            new_iloc.push((xmp_id, x_rel, x_len));
+        }
+    }
+
+    // Serialize updated iinf, iprp, iref.
+    let mut iinf_payload = Vec::with_capacity(6 + iinf_entries.len());
+    iinf_payload.extend_from_slice(&[0, 0, 0, 0]);
+    iinf_payload.extend_from_slice(&iinf_count.to_be_bytes());
+    iinf_payload.extend_from_slice(&iinf_entries);
+    let new_iinf = build_bmff_box(b"iinf", &iinf_payload)?;
+
+    let mut ipma_payload = Vec::with_capacity(32);
+    ipma_payload.extend_from_slice(&[0, 0, 0, 0]);
+    ipma_payload.extend_from_slice(&(ipma_entries.len() as u32).to_be_bytes());
+    for (id, props) in &ipma_entries {
+        ipma_payload.extend_from_slice(&id.to_be_bytes());
+        ipma_payload.push(props.len() as u8);
+        ipma_payload.extend_from_slice(props);
+    }
+    let mut iprp_payload = Vec::with_capacity(16 + ipco_body.len() + ipma_payload.len());
+    push_bmff_box(&mut iprp_payload, b"ipco", &ipco_body)?;
+    push_bmff_box(&mut iprp_payload, b"ipma", &ipma_payload)?;
+    let new_iprp = build_bmff_box(b"iprp", &iprp_payload)?;
+
+    let new_iref = if !iref_entries.is_empty() || iref_span.is_some() {
+        let mut p = Vec::with_capacity(4 + iref_entries.len());
+        p.extend_from_slice(&[0, 0, 0, 0]);
+        p.extend_from_slice(&iref_entries);
+        build_bmff_box(b"iref", &p)?
+    } else {
+        Vec::new()
+    };
+
+    let total_iloc_items = u16::try_from(existing_iloc.len() + new_iloc.len())
+        .map_err(|_| ImgError::overflow("avif_iloc_count", None, None))?;
+    let existing_iloc_bytes: usize = existing_iloc
+        .iter()
+        .map(|(_, _, exts)| 6 + exts.len() * 8)
+        .sum();
+    let new_iloc_box_len = 16 + existing_iloc_bytes + new_iloc.len() * 14;
+
+    let ftyp_box = &src[ftyp_s..ftyp_e];
+    let hdlr_box = &meta_children_buf[hdlr_s..hdlr_e];
+    let new_meta_len = 12
+        + hdlr_box.len()
+        + new_iinf.len()
+        + pitm_box.len()
+        + new_iloc_box_len
+        + new_iprp.len()
+        + new_iref.len();
+
+    let old_mdat_start = (mdat_s + 8) as u64;
+    let old_mdat_payload = &src[mdat_s + 8..mdat_e];
+    let new_mdat_start = (ftyp_box.len() as u64)
+        .checked_add(new_meta_len as u64)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| ImgError::overflow("avif_mdat_start", None, None))?;
+    let extra_base = new_mdat_start
+        .checked_add(old_mdat_payload.len() as u64)
+        .ok_or_else(|| ImgError::overflow("avif_extra_mdat_base", None, None))?;
+    let new_mdat_box_len = u32::try_from(
+        8u64.saturating_add(old_mdat_payload.len() as u64)
+            .saturating_add(extra_mdat.len() as u64),
+    )
+    .map_err(|_| ImgError::overflow("avif_mdat_size", None, None))?;
+
+    let mut iloc_payload = Vec::with_capacity(new_iloc_box_len - 8);
+    iloc_payload.extend_from_slice(&[0, 0, 0, 0, 0x44, 0x00]);
+    iloc_payload.extend_from_slice(&total_iloc_items.to_be_bytes());
+    for (id, dref, exts) in &existing_iloc {
+        iloc_payload.extend_from_slice(&id.to_be_bytes());
+        iloc_payload.extend_from_slice(&dref.to_be_bytes());
+        iloc_payload.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        for &(off, len) in exts {
+            let rel = u64::from(off).checked_sub(old_mdat_start).ok_or_else(|| {
+                ImgError::malformed("AVIF remux iloc extent precedes mdat", Some(u64::from(off)))
+            })?;
+            let shifted = u32::try_from(new_mdat_start + rel)
+                .map_err(|_| ImgError::overflow("avif_iloc_offset", None, None))?;
+            iloc_payload.extend_from_slice(&shifted.to_be_bytes());
+            iloc_payload.extend_from_slice(&len.to_be_bytes());
+        }
+    }
+    for &(id, rel, len) in &new_iloc {
+        iloc_payload.extend_from_slice(&id.to_be_bytes());
+        iloc_payload.extend_from_slice(&0u16.to_be_bytes());
+        iloc_payload.extend_from_slice(&1u16.to_be_bytes());
+        let off = u32::try_from(extra_base + u64::from(rel))
+            .map_err(|_| ImgError::overflow("avif_iloc_offset", None, None))?;
+        iloc_payload.extend_from_slice(&off.to_be_bytes());
+        iloc_payload.extend_from_slice(&len.to_be_bytes());
+    }
+    let new_iloc_box = build_bmff_box(b"iloc", &iloc_payload)?;
+
+    let new_meta_size = u32::try_from(new_meta_len)
+        .map_err(|_| ImgError::overflow("avif_meta_size", None, None))?;
+    let total_len = ftyp_box.len() + new_meta_len + new_mdat_box_len as usize;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(ftyp_box);
+    out.extend_from_slice(&new_meta_size.to_be_bytes());
+    out.extend_from_slice(b"meta");
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(hdlr_box);
+    out.extend_from_slice(&new_iinf);
+    out.extend_from_slice(pitm_box);
+    out.extend_from_slice(&new_iloc_box);
+    out.extend_from_slice(&new_iprp);
+    out.extend_from_slice(&new_iref);
+    out.extend_from_slice(&new_mdat_box_len.to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(old_mdat_payload);
+    out.extend_from_slice(&extra_mdat);
+    Ok(out)
 }
 
 #[cfg(test)]

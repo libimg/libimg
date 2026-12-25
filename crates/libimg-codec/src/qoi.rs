@@ -159,6 +159,7 @@ pub fn decode_qoi(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
         spec,
         capabilities,
         data: out,
+        gain_map: None,
     })
 }
 

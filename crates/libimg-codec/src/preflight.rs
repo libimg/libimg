@@ -1,4 +1,4 @@
-use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
+use libimg_core::{BudgetKind, ImgError, ImgResult, Orientation, ResourceBudget};
 use libimg_io::{ByteSource, CycleGuard, SafeCursor};
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,12 @@ pub struct PreflightReport {
     pub progressive_scans: u32,
     pub metadata_bytes: u64,
     pub chunks_or_boxes_inspected: u64,
+    /// Optional EXIF/TIFF IFD0 display orientation (`1..=8`) detected during header preflight.
+    #[serde(default)]
+    pub orientation: Option<Orientation>,
+    /// `true` when the container signals an ISO/TS 21496-1 or UltraHDR gain map.
+    #[serde(default)]
+    pub has_gain_map: bool,
 }
 
 /// Inspect a container byte slice using [`SafeCursor`], [`CycleGuard`], and [`ResourceBudget`]
@@ -99,6 +105,8 @@ pub fn check_container_prefix_preflight(
             progressive_scans: 0,
             metadata_bytes: 0,
             chunks_or_boxes_inspected: 0,
+            orientation: None,
+            has_gain_map: false,
         }),
     }
 }
@@ -347,6 +355,7 @@ fn preflight_png(
     let mut declared_frames: Option<u32> = None;
     let mut fctl_frames = 0u32;
     let mut saw_iend = false;
+    let mut orientation: Option<Orientation> = None;
 
     while !cur.is_empty() {
         if !is_complete && cur.remaining() < 8 {
@@ -472,6 +481,11 @@ fn preflight_png(
                     )
                 })?;
                 budget.check_metadata_bytes(metadata_bytes)?;
+                if other == b"eXIf" && orientation.is_none() {
+                    let exif_bytes = payload.peek_bytes(payload.remaining())?;
+                    orientation =
+                        crate::exif::parse_exif_orientation(exif_bytes, budget.max_ifd_entries);
+                }
             }
         }
     }
@@ -534,6 +548,8 @@ fn preflight_png(
         progressive_scans: 0,
         metadata_bytes,
         chunks_or_boxes_inspected: chunk_steps,
+        orientation,
+        has_gain_map: false,
     })
 }
 
@@ -572,16 +588,21 @@ fn validate_png_iccp_header(
     let zslice = payload.remaining_slice();
     #[cfg(feature = "png")]
     if !zslice.is_empty() {
-        use std::io::Read;
         // ICC.1 / ISO 15076-1 headers are 128 bytes; shorter test payloads are not ICC headers.
-        let mut dec = flate2::read::ZlibDecoder::new(zslice).take(128);
+        // Reuse `fdeflate` (already linked by `png`) to avoid pulling `miniz_oxide::inflate`.
+        let mut dec = fdeflate::Decompressor::new();
         let mut hdr = [0u8; 128];
+        let mut in_pos = 0usize;
         let mut read_len = 0usize;
-        while read_len < hdr.len() {
-            match dec.read(&mut hdr[read_len..]) {
-                Ok(0) => break,
-                Ok(n) => read_len += n,
-                Err(_) => break,
+        let mut eof = false;
+        while read_len < hdr.len() && !dec.is_done() {
+            match dec.read(&zslice[in_pos..], &mut hdr, read_len, eof) {
+                Ok((0, 0)) if !eof => eof = true,
+                Ok((0, 0)) | Err(_) => break,
+                Ok((consumed, produced)) => {
+                    in_pos += consumed;
+                    read_len += produced;
+                }
             }
         }
         if read_len > 0 {
@@ -618,6 +639,9 @@ fn preflight_jpeg(
     let mut scans = 0u32;
     let mut metadata_bytes = 0u64;
     let mut saw_eoi = false;
+    let mut orientation: Option<Orientation> = None;
+    let mut has_gain_map = false;
+    let mut mpf_span: Option<(usize, usize)> = None;
 
     while !cur.is_empty() {
         let marker_offset = cur.stream_offset();
@@ -756,6 +780,27 @@ fn preflight_jpeg(
                     )
                 })?;
             budget.check_metadata_bytes(metadata_bytes)?;
+            if marker == 0xE1 {
+                let bytes = seg.peek_bytes(payload_len)?;
+                if orientation.is_none()
+                    && let Some(exif) = bytes.strip_prefix(crate::exif::JPEG_EXIF_PREFIX)
+                {
+                    orientation = crate::exif::parse_exif_orientation(exif, budget.max_ifd_entries);
+                } else if !has_gain_map
+                    && let Some(xmp) = bytes.strip_prefix(crate::gainmap::JPEG_XMP_PREFIX)
+                    && crate::gainmap::xmp_indicates_gain_map(xmp)
+                {
+                    has_gain_map = true;
+                }
+            } else if marker == 0xE2 {
+                let bytes = seg.peek_bytes(payload_len)?;
+                if bytes.starts_with(crate::gainmap::ISO_21496_1_URN) {
+                    has_gain_map = true;
+                } else if mpf_span.is_none() && bytes.starts_with(crate::gainmap::JPEG_MPF_PREFIX) {
+                    let start = seg.stream_offset() as usize;
+                    mpf_span = Some((start, start + payload_len));
+                }
+            }
         } else if marker == 0xDA {
             // SOS: validate scan count against max_scans (B3).
             if payload_len < 4 {
@@ -826,6 +871,8 @@ fn preflight_jpeg(
             progressive_scans: scans,
             metadata_bytes,
             chunks_or_boxes_inspected: marker_steps,
+            orientation,
+            has_gain_map,
         });
     }
 
@@ -890,6 +937,33 @@ fn preflight_jpeg(
     }
     budget.check_alloc_bytes(estimated_live)?;
 
+    if !has_gain_map
+        && saw_eoi
+        && let Some((mpf_start, mpf_end)) = mpf_span
+        && let Ok(entries) = crate::gainmap::parse_mpf_entries(
+            &src[mpf_start..mpf_end],
+            mpf_start as u64,
+            budget.max_ifd_entries,
+        )
+    {
+        let eoi_end = cur.stream_offset();
+        for entry in entries.iter().skip(1) {
+            if entry.size == 0 || entry.abs_offset < eoi_end {
+                continue;
+            }
+            if let Some(end) = entry.abs_offset.checked_add(u64::from(entry.size))
+                && end <= src.len() as u64
+                && crate::gainmap::jpeg_header_signals_gain_map(
+                    &src[entry.abs_offset as usize..end as usize],
+                    budget.max_ifd_entries,
+                )
+            {
+                has_gain_map = true;
+                break;
+            }
+        }
+    }
+
     Ok(PreflightReport {
         container: ContainerKind::Jpeg,
         width: Some(w),
@@ -899,6 +973,8 @@ fn preflight_jpeg(
         progressive_scans: scans,
         metadata_bytes,
         chunks_or_boxes_inspected: marker_steps,
+        orientation,
+        has_gain_map,
     })
 }
 
@@ -953,6 +1029,8 @@ fn preflight_tiff(
             progressive_scans: 0,
             metadata_bytes: 0,
             chunks_or_boxes_inspected: 0,
+            orientation: None,
+            has_gain_map: false,
         });
     }
 
@@ -973,6 +1051,8 @@ fn preflight_tiff(
 
     scan_tiff_ifd_chain(&mut state, first_ifd, false)?;
 
+    let orientation = crate::exif::parse_exif_orientation(src, budget.max_ifd_entries);
+
     Ok(PreflightReport {
         container: ContainerKind::Tiff,
         width: state.best_w,
@@ -982,6 +1062,8 @@ fn preflight_tiff(
         progressive_scans: 0,
         metadata_bytes: state.metadata_bytes,
         chunks_or_boxes_inspected: state.guard.steps(),
+        orientation,
+        has_gain_map: false,
     })
 }
 
@@ -1571,6 +1653,8 @@ fn preflight_gif(
             progressive_scans: 0,
             metadata_bytes: 0,
             chunks_or_boxes_inspected: gif_steps,
+            orientation: None,
+            has_gain_map: false,
         });
     }
 
@@ -1590,6 +1674,8 @@ fn preflight_gif(
         progressive_scans: 0,
         metadata_bytes: 0,
         chunks_or_boxes_inspected: gif_steps,
+        orientation: None,
+        has_gain_map: false,
     })
 }
 
@@ -1655,6 +1741,14 @@ fn preflight_isobmff(
         state.iref_offset,
         guard.steps(),
     )?;
+    let orientation = if let (Some(exif_id), Some((iloc_start, iloc_end))) =
+        (state.exif_item_id, state.iloc_span)
+    {
+        let idat = state.idat_span.map(|(s, e)| &src[s..e]);
+        probe_isobmff_exif_orientation(src, idat, &src[iloc_start..iloc_end], exif_id, budget)
+    } else {
+        None
+    };
     Ok(PreflightReport {
         container: ContainerKind::Isobmff,
         width: state.width,
@@ -1664,6 +1758,8 @@ fn preflight_isobmff(
         progressive_scans: 0,
         metadata_bytes: state.metadata_bytes,
         chunks_or_boxes_inspected: guard.steps(),
+        orientation,
+        has_gain_map: state.has_gain_map,
     })
 }
 
@@ -1672,6 +1768,10 @@ struct IsobmffScanState {
     saw_ftyp: bool,
     in_meta: bool,
     has_high_bitdepth: bool,
+    has_gain_map: bool,
+    exif_item_id: Option<u32>,
+    iloc_span: Option<(usize, usize)>,
+    idat_span: Option<(usize, usize)>,
     width: Option<u32>,
     height: Option<u32>,
     estimated_live_bytes: u64,
@@ -1815,7 +1915,21 @@ fn scan_isobmff_boxes(
                 state.estimated_live_bytes = state.estimated_live_bytes.max(live);
             }
             b"iloc" => {
+                if state.iloc_span.is_none() {
+                    let start = payload.stream_offset() as usize;
+                    state.iloc_span = Some((start, start + payload_len));
+                }
                 check_isobmff_iloc(&mut payload, budget, state)?;
+            }
+            b"idat" => {
+                if state.idat_span.is_none() {
+                    let start = payload.stream_offset() as usize;
+                    state.idat_span = Some((start, start + payload_len));
+                }
+            }
+            b"iinf" => {
+                let bytes = payload.peek_bytes(payload_len)?;
+                scan_isobmff_iinf_flags(bytes, budget.max_ifd_entries, state);
             }
             b"stsz" => {
                 if payload_len >= 12 {
@@ -1872,6 +1986,17 @@ fn scan_isobmff_boxes(
                     .metadata_bytes
                     .saturating_add(payload_u64.saturating_sub(4));
                 budget.check_metadata_bytes(state.metadata_bytes)?;
+                if payload_len > 4 {
+                    let raw = payload.peek_bytes(payload_len)?;
+                    let urn_bytes = &raw[4..];
+                    let end = urn_bytes
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(urn_bytes.len());
+                    if &urn_bytes[..end] == crate::gainmap::AVIF_GAIN_MAP_AUX_URN.as_bytes() {
+                        state.has_gain_map = true;
+                    }
+                }
             }
             b"Exif" | b"xml " => {
                 state.metadata_bytes = state.metadata_bytes.saturating_add(payload_u64);
@@ -1913,6 +2038,186 @@ fn scan_isobmff_boxes(
         }
     }
     Ok(())
+}
+
+fn scan_isobmff_iinf_flags(body: &[u8], max_entries: u32, state: &mut IsobmffScanState) {
+    if body.len() < 6 {
+        return;
+    }
+    let version = body[0];
+    let (count, mut pos) = if version == 0 {
+        (u32::from(u16::from_be_bytes([body[4], body[5]])), 6usize)
+    } else if version == 1 && body.len() >= 8 {
+        (
+            u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+            8usize,
+        )
+    } else {
+        return;
+    };
+    let limit = count.min(max_entries);
+    for _ in 0..limit {
+        if pos + 8 > body.len() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
+        let fourcc = &body[pos + 4..pos + 8];
+        let (box_len, hdr_len) = if size32 == 1 {
+            if pos + 16 > body.len() {
+                break;
+            }
+            let Ok(sz) = usize::try_from(u64::from_be_bytes([
+                body[pos + 8],
+                body[pos + 9],
+                body[pos + 10],
+                body[pos + 11],
+                body[pos + 12],
+                body[pos + 13],
+                body[pos + 14],
+                body[pos + 15],
+            ])) else {
+                break;
+            };
+            (sz, 16usize)
+        } else if size32 == 0 {
+            (body.len() - pos, 8usize)
+        } else {
+            (size32 as usize, 8usize)
+        };
+        if box_len < hdr_len {
+            break;
+        }
+        let Some(end) = pos.checked_add(box_len) else {
+            break;
+        };
+        if end > body.len() {
+            break;
+        }
+        if fourcc == b"infe" {
+            let infe = &body[pos + hdr_len..end];
+            if infe.len() >= 4 {
+                let iv = infe[0];
+                let parsed = if iv == 2 && infe.len() >= 12 {
+                    Some((
+                        u32::from(u16::from_be_bytes([infe[4], infe[5]])),
+                        &infe[8..12],
+                    ))
+                } else if iv == 3 && infe.len() >= 14 {
+                    Some((
+                        u32::from_be_bytes([infe[4], infe[5], infe[6], infe[7]]),
+                        &infe[10..14],
+                    ))
+                } else {
+                    None
+                };
+                if let Some((item_id, item_type)) = parsed {
+                    if item_type == b"tmap" {
+                        state.has_gain_map = true;
+                    } else if item_type == b"Exif" && state.exif_item_id.is_none() {
+                        state.exif_item_id = Some(item_id);
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+}
+
+fn probe_isobmff_exif_orientation(
+    src: &[u8],
+    idat: Option<&[u8]>,
+    iloc: &[u8],
+    exif_id: u32,
+    budget: &ResourceBudget,
+) -> Option<Orientation> {
+    let mut cur = SafeCursor::new(iloc);
+    let version = cur.read_u8().ok()?;
+    let _flags = cur.read_array::<3>().ok()?;
+    let sizes1 = cur.read_u8().ok()?;
+    let sizes2 = cur.read_u8().ok()?;
+    let offset_size = sizes1 >> 4;
+    let length_size = sizes1 & 0x0F;
+    let base_offset_size = sizes2 >> 4;
+    let index_size = if version == 1 || version == 2 {
+        sizes2 & 0x0F
+    } else {
+        0
+    };
+    let read_sz = |c: &mut SafeCursor<'_>, sz: u8| -> Option<u64> {
+        match sz {
+            0 => Some(0),
+            4 => c.read_u32_be().ok().map(u64::from),
+            8 => c.read_u64_be().ok(),
+            _ => None,
+        }
+    };
+    let item_count = if version < 2 {
+        u32::from(cur.read_u16_be().ok()?)
+    } else if version == 2 {
+        cur.read_u32_be().ok()?
+    } else {
+        return None;
+    };
+    for _ in 0..item_count.min(budget.max_ifd_entries) {
+        let item_id = if version < 2 {
+            u32::from(cur.read_u16_be().ok()?)
+        } else {
+            cur.read_u32_be().ok()?
+        };
+        let construction_method = if version == 1 || version == 2 {
+            cur.read_u16_be().ok()? & 0x000F
+        } else {
+            0
+        };
+        let _data_ref_idx = cur.read_u16_be().ok()?;
+        let base_off = read_sz(&mut cur, base_offset_size)?;
+        let extent_count = cur.read_u16_be().ok()?;
+        if item_id != exif_id {
+            let stride =
+                usize::from(index_size) + usize::from(offset_size) + usize::from(length_size);
+            cur.skip(usize::from(extent_count).checked_mul(stride)?)
+                .ok()?;
+            continue;
+        }
+        let backing = match construction_method {
+            0 => src,
+            1 => idat?,
+            _ => return None,
+        };
+        if extent_count == 1 {
+            let _idx = read_sz(&mut cur, index_size)?;
+            let off = base_off.checked_add(read_sz(&mut cur, offset_size)?)?;
+            let len = read_sz(&mut cur, length_size)?;
+            if len > budget.max_metadata_bytes {
+                return None;
+            }
+            let end = off.checked_add(len)?;
+            let slice = backing.get(usize::try_from(off).ok()?..usize::try_from(end).ok()?)?;
+            let tiff = crate::exif::unwrap_heif_exif(slice).ok()?;
+            return crate::exif::parse_exif_orientation(tiff, budget.max_ifd_entries);
+        }
+        // `avif-serialize` writes a 2-extent Exif item: 4-byte `[0, 0, 0, 0]` offset + TIFF body.
+        if extent_count == 2 {
+            let _i0 = read_sz(&mut cur, index_size)?;
+            let o0 = base_off.checked_add(read_sz(&mut cur, offset_size)?)?;
+            let l0 = read_sz(&mut cur, length_size)?;
+            let _i1 = read_sz(&mut cur, index_size)?;
+            let o1 = base_off.checked_add(read_sz(&mut cur, offset_size)?)?;
+            let l1 = read_sz(&mut cur, length_size)?;
+            if l0 != 4 || l0.checked_add(l1)? > budget.max_metadata_bytes {
+                return None;
+            }
+            let hdr = backing
+                .get(usize::try_from(o0).ok()?..usize::try_from(o0.checked_add(l0)?).ok()?)?;
+            let body = backing
+                .get(usize::try_from(o1).ok()?..usize::try_from(o1.checked_add(l1)?).ok()?)?;
+            let skip = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let tiff = body.get(skip..)?;
+            return crate::exif::parse_exif_orientation(tiff, budget.max_ifd_entries);
+        }
+        return None;
+    }
+    None
 }
 
 fn check_isobmff_iloc(
@@ -2067,6 +2372,8 @@ fn preflight_openexr(
                 progressive_scans: 0,
                 metadata_bytes,
                 chunks_or_boxes_inspected: guard.steps(),
+                orientation: None,
+                has_gain_map: false,
             });
         }
         guard.visit_offset(cur.stream_offset())?;
@@ -2082,6 +2389,8 @@ fn preflight_openexr(
                     progressive_scans: 0,
                     metadata_bytes,
                     chunks_or_boxes_inspected: guard.steps(),
+                    orientation: None,
+                    has_gain_map: false,
                 });
             }
             Err(e) => return Err(e),
@@ -2100,6 +2409,8 @@ fn preflight_openexr(
                 progressive_scans: 0,
                 metadata_bytes,
                 chunks_or_boxes_inspected: guard.steps(),
+                orientation: None,
+                has_gain_map: false,
             });
         }
         let attr_type = read_c_string_bounded(&mut cur, 255)?;
@@ -2238,6 +2549,8 @@ fn preflight_openexr(
             progressive_scans: 0,
             metadata_bytes,
             chunks_or_boxes_inspected: guard.steps(),
+            orientation: None,
+            has_gain_map: false,
         });
     }
 
@@ -2326,6 +2639,8 @@ fn preflight_openexr(
                     progressive_scans: 0,
                     metadata_bytes,
                     chunks_or_boxes_inspected: guard.steps(),
+                    orientation: None,
+                    has_gain_map: false,
                 });
             }
             return Err(ImgError::malformed(
@@ -2361,6 +2676,8 @@ fn preflight_openexr(
             progressive_scans: 0,
             metadata_bytes,
             chunks_or_boxes_inspected: guard.steps(),
+            orientation: None,
+            has_gain_map: false,
         });
     }
     if (cur.remaining() as u64) < table_bytes {
@@ -2397,6 +2714,8 @@ fn preflight_openexr(
         progressive_scans: 0,
         metadata_bytes,
         chunks_or_boxes_inspected: guard.steps(),
+        orientation: None,
+        has_gain_map: false,
     })
 }
 
@@ -2439,6 +2758,8 @@ fn preflight_jxl(
             progressive_scans: 0,
             metadata_bytes: state.metadata_bytes,
             chunks_or_boxes_inspected: guard.steps(),
+            orientation: None,
+            has_gain_map: false,
         });
     }
     preflight_jxl_codestream(src, budget)
@@ -2499,6 +2820,8 @@ fn preflight_jxl_codestream(src: &[u8], budget: &ResourceBudget) -> ImgResult<Pr
         progressive_scans: 0,
         metadata_bytes: 0,
         chunks_or_boxes_inspected: 1,
+        orientation: None,
+        has_gain_map: false,
     })
 }
 
@@ -2614,6 +2937,8 @@ fn preflight_pnm(
         progressive_scans: 0,
         metadata_bytes: info.data_offset as u64,
         chunks_or_boxes_inspected: 1,
+        orientation: None,
+        has_gain_map: false,
     })
 }
 
@@ -2673,6 +2998,8 @@ fn preflight_qoi(
         progressive_scans: 0,
         metadata_bytes: 14,
         chunks_or_boxes_inspected: 1,
+        orientation: None,
+        has_gain_map: false,
     })
 }
 
@@ -2819,6 +3146,8 @@ fn preflight_webp(
             progressive_scans: 0,
             metadata_bytes: 0,
             chunks_or_boxes_inspected: 0,
+            orientation: None,
+            has_gain_map: false,
         });
     }
 
@@ -2856,6 +3185,8 @@ fn preflight_webp(
                     progressive_scans: 0,
                     metadata_bytes: 0,
                     chunks_or_boxes_inspected: guard.steps(),
+                    orientation: None,
+                    has_gain_map: false,
                 });
             }
             let header = cur.read_array::<10>()?;
@@ -2881,6 +3212,8 @@ fn preflight_webp(
                 progressive_scans: 0,
                 metadata_bytes: 0,
                 chunks_or_boxes_inspected: guard.steps(),
+                orientation: None,
+                has_gain_map: false,
             })
         }
         b"VP8L" => {
@@ -2910,6 +3243,8 @@ fn preflight_webp(
                     progressive_scans: 0,
                     metadata_bytes: 0,
                     chunks_or_boxes_inspected: guard.steps(),
+                    orientation: None,
+                    has_gain_map: false,
                 });
             }
             let header = cur.read_array::<5>()?;
@@ -2936,6 +3271,8 @@ fn preflight_webp(
                 progressive_scans: 0,
                 metadata_bytes: 0,
                 chunks_or_boxes_inspected: guard.steps(),
+                orientation: None,
+                has_gain_map: false,
             })
         }
         b"VP8X" => {
@@ -2957,6 +3294,8 @@ fn preflight_webp(
                     progressive_scans: 0,
                     metadata_bytes: 0,
                     chunks_or_boxes_inspected: guard.steps(),
+                    orientation: None,
+                    has_gain_map: false,
                 });
             }
             let flags = cur.read_u32_le()?;
@@ -2989,6 +3328,7 @@ fn preflight_webp(
             let mut metadata_bytes = 0u64;
             let mut frames = 0u32;
             let mut saw_image_data = false;
+            let mut orientation: Option<Orientation> = None;
 
             // `image-webp` scans up to `30 + riff_size.saturating_sub(12)` (= `riff_size + 18`),
             // which can extend up to 10 bytes past `riff_size + 8` if trailing bytes exist.
@@ -3043,6 +3383,10 @@ fn preflight_webp(
                 let padded = size_u64 + (size_u64 & 1);
                 let payload_off = cur.stream_offset() as usize;
                 let payload_slice = &src[payload_off..payload_off + size_u64 as usize];
+                if &fourcc == b"EXIF" && orientation.is_none() {
+                    orientation =
+                        crate::exif::parse_exif_orientation(payload_slice, budget.max_ifd_entries);
+                }
                 match &fourcc {
                     b"ANMF" => {
                         if size < 16 {
@@ -3209,6 +3553,8 @@ fn preflight_webp(
                 progressive_scans: 0,
                 metadata_bytes,
                 chunks_or_boxes_inspected: guard.steps(),
+                orientation,
+                has_gain_map: false,
             })
         }
         other => Err(ImgError::malformed(
@@ -3818,6 +4164,8 @@ fn preflight_bmp(
                 progressive_scans: 0,
                 metadata_bytes: 0,
                 chunks_or_boxes_inspected: 0,
+                orientation: None,
+                has_gain_map: false,
             });
         }
         return Err(ImgError::malformed_bounds(
@@ -3850,6 +4198,8 @@ fn preflight_bmp(
                 progressive_scans: 0,
                 metadata_bytes: 0,
                 chunks_or_boxes_inspected: 1,
+                orientation: None,
+                has_gain_map: false,
             });
         }
     }
@@ -3926,6 +4276,8 @@ fn preflight_bmp(
         progressive_scans: 0,
         metadata_bytes: hdr.metadata_bytes,
         chunks_or_boxes_inspected: 2,
+        orientation: None,
+        has_gain_map: false,
     })
 }
 
@@ -4149,6 +4501,8 @@ pub(crate) fn preflight_tga(
             progressive_scans: 0,
             metadata_bytes: 0,
             chunks_or_boxes_inspected: 0,
+            orientation: None,
+            has_gain_map: false,
         });
     }
     let hdr = parse_tga_header(src, budget)?;
@@ -4199,6 +4553,8 @@ pub(crate) fn preflight_tga(
         progressive_scans: 0,
         metadata_bytes: hdr.metadata_bytes,
         chunks_or_boxes_inspected: 1,
+        orientation: None,
+        has_gain_map: false,
     })
 }
 
@@ -4422,6 +4778,8 @@ fn preflight_hdr(
             progressive_scans: 0,
             metadata_bytes,
             chunks_or_boxes_inspected: 0,
+            orientation: None,
+            has_gain_map: false,
         });
     };
     let live_bytes = u64::from(hdr.width) * u64::from(hdr.height) * 12;
@@ -4438,6 +4796,8 @@ fn preflight_hdr(
         progressive_scans: 0,
         metadata_bytes: hdr.metadata_bytes,
         chunks_or_boxes_inspected: hdr.lines_inspected,
+        orientation: None,
+        has_gain_map: false,
     })
 }
 
@@ -4533,6 +4893,8 @@ fn preflight_ico(
                 progressive_scans: 0,
                 metadata_bytes: 0,
                 chunks_or_boxes_inspected: 0,
+                orientation: None,
+                has_gain_map: false,
             });
         }
         return Err(ImgError::malformed_bounds(
@@ -4697,5 +5059,7 @@ fn preflight_ico(
         progressive_scans: 0,
         metadata_bytes,
         chunks_or_boxes_inspected: guard.steps().saturating_add(nested_chunks),
+        orientation: None,
+        has_gain_map: false,
     })
 }

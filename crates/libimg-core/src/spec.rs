@@ -505,6 +505,90 @@ impl TileGridSpec {
     }
 }
 
+/// EXIF / TIFF `Orientation` tag (`0x0112`, values `1..=8`) representing the D4 dihedral
+/// transform required to display a coded raster upright (top-left origin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum Orientation {
+    /// Tag `1`: row 0 is top, column 0 is left (identity).
+    #[default]
+    Normal = 1,
+    /// Tag `2`: row 0 is top, column 0 is right (flip horizontally).
+    FlipHorizontal = 2,
+    /// Tag `3`: row 0 is bottom, column 0 is right (rotate 180°).
+    Rotate180 = 3,
+    /// Tag `4`: row 0 is bottom, column 0 is left (flip vertically).
+    FlipVertical = 4,
+    /// Tag `5`: row 0 is left, column 0 is top (transpose across the main diagonal).
+    Transpose = 5,
+    /// Tag `6`: row 0 is right, column 0 is top (rotate 90° clockwise to display upright).
+    Rotate90 = 6,
+    /// Tag `7`: row 0 is right, column 0 is bottom (transverse across the anti-diagonal).
+    Transverse = 7,
+    /// Tag `8`: row 0 is left, column 0 is bottom (rotate 270° clockwise to display upright).
+    Rotate270 = 8,
+}
+
+impl Orientation {
+    /// Parse a raw EXIF/TIFF orientation tag value (`1..=8`), returning `None` for `0` or `> 8`.
+    #[inline]
+    pub const fn from_exif(value: u16) -> Option<Self> {
+        match value {
+            1 => Some(Self::Normal),
+            2 => Some(Self::FlipHorizontal),
+            3 => Some(Self::Rotate180),
+            4 => Some(Self::FlipVertical),
+            5 => Some(Self::Transpose),
+            6 => Some(Self::Rotate90),
+            7 => Some(Self::Transverse),
+            8 => Some(Self::Rotate270),
+            _ => None,
+        }
+    }
+
+    /// Return the numeric EXIF/TIFF tag value in `1..=8`.
+    #[inline]
+    pub const fn to_exif(self) -> u16 {
+        self as u16
+    }
+
+    /// Returns `true` when this orientation is [`Self::Normal`] (no pixel transform needed).
+    #[inline]
+    pub const fn is_identity(self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    /// Returns `true` when applying this orientation swaps image width and height (`5..=8`).
+    #[inline]
+    pub const fn swaps_dimensions(self) -> bool {
+        matches!(
+            self,
+            Self::Transpose | Self::Rotate90 | Self::Transverse | Self::Rotate270
+        )
+    }
+
+    /// Return `(width, height)` after applying this orientation to a coded raster.
+    #[inline]
+    pub const fn oriented_dims(self, width: u32, height: u32) -> (u32, u32) {
+        if self.swaps_dimensions() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// Return the D4 group inverse such that applying `self` then `self.inverse()` is identity.
+    #[inline]
+    pub const fn inverse(self) -> Self {
+        match self {
+            Self::Rotate90 => Self::Rotate270,
+            Self::Rotate270 => Self::Rotate90,
+            other => other,
+        }
+    }
+}
+
 /// Complete specification of an image or raster plane group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageSpec {
@@ -515,6 +599,13 @@ pub struct ImageSpec {
     pub tile_grid: Option<TileGridSpec>,
     pub frame_count: u32,
     pub has_gain_map: bool,
+    /// Optional EXIF/TIFF display orientation (`1..=8`) for the coded raster.
+    #[serde(default)]
+    pub orientation: Option<Orientation>,
+    /// Optional raw TIFF-header EXIF metadata payload (without JPEG `Exif\0\0` or HEIF 4-byte
+    /// offset preamble).
+    #[serde(with = "serde_opt_arc_bytes", default)]
+    pub exif: Option<Arc<[u8]>>,
 }
 
 impl ImageSpec {
@@ -535,6 +626,8 @@ impl ImageSpec {
             tile_grid: None,
             frame_count: 1,
             has_gain_map: false,
+            orientation: None,
+            exif: None,
         })
     }
 

@@ -179,6 +179,7 @@ pub fn unpack_raw_bayer(
         spec,
         capabilities,
         data: out,
+        gain_map: None,
     })
 }
 

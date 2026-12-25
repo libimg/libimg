@@ -7,6 +7,9 @@ use libimg_core::{
     ImgResult, PixelFormat, ResourceBudget, SampleType, SeekTier,
 };
 
+use crate::sequence::{
+    FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount, check_frame_rect,
+};
 use crate::{ContainerKind, DecodedImage, preflight};
 
 /// GIF frame disposal behavior after rendering a frame onto the logical screen canvas.
@@ -271,6 +274,189 @@ pub fn encode_gif_frames(
             let mut frame = Frame::from_rgba(width, height, &mut scratch);
             frame.delay = input.delay_cs;
             frame.dispose = DisposalMethod::from(input.disposal);
+            encoder.write_frame(&frame).map_err(map_gif_encode_error)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Decode all frames of a GIF into a unified [`ImageSequence`], enforcing `budget.check_frames`
+/// and cumulative live-byte caps (including the compositing canvas) before allocation.
+pub(crate) fn decode_gif_sequence(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequence> {
+    let report = preflight::check_container_preflight(src, budget)?;
+    if report.container != ContainerKind::Gif {
+        return Err(ImgError::malformed(
+            format!("expected GIF container, got {:?}", report.container),
+            Some(0),
+        ));
+    }
+
+    let frame_count = report.frames.max(1);
+    budget.check_frames(frame_count)?;
+
+    let mut decoder = open_gif_decoder(src, budget)?;
+    let width = u32::from(decoder.width());
+    let height = u32::from(decoder.height());
+    budget.check_dimensions(width, height)?;
+
+    let mut base_spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;
+    base_spec.frame_count = frame_count;
+    base_spec.color = ColorInfo::srgb();
+    base_spec.color.alpha = AlphaMode::Straight;
+    budget.check_spec(&base_spec)?;
+
+    let canvas_bytes = base_spec.buffer_bytes()?;
+    let peak_alloc = (canvas_bytes as u64)
+        .checked_mul(u64::from(frame_count).saturating_add(1))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "gif_sequence_peak_bytes",
+                Some(canvas_bytes as u64),
+                Some(u64::from(frame_count)),
+            )
+        })?;
+    budget.check_alloc_bytes(peak_alloc)?;
+
+    let capabilities = DecodeCapabilities {
+        seek_tier: SeekTier::TierCSequential,
+        supports_roi: false,
+        supports_streaming: true,
+        max_bit_depth: 8,
+        min_working_set_bytes: canvas_bytes as u64,
+        ..DecodeCapabilities::default()
+    };
+
+    let mut non_disposed = vec![0u8; canvas_bytes];
+    let mut frames = Vec::with_capacity(frame_count as usize);
+
+    while let Some(frame) = decoder
+        .read_next_frame()
+        .map_err(|e| map_gif_decode_error(e, budget))?
+    {
+        let next_idx = u32::try_from(frames.len() + 1)
+            .map_err(|_| ImgError::overflow("gif_frame_idx", Some(frames.len() as u64), None))?;
+        budget.check_frames(next_idx)?;
+        let needed = (canvas_bytes as u64)
+            .checked_mul(u64::from(next_idx).saturating_add(1))
+            .ok_or_else(|| ImgError::overflow("gif_sequence_live_bytes", None, None))?;
+        budget.check_alloc_bytes(needed)?;
+
+        let delay_ms = u32::from(frame.delay).saturating_mul(10);
+        let disposal = match frame.dispose {
+            DisposalMethod::Any | DisposalMethod::Keep => FrameDisposal::None,
+            DisposalMethod::Background => FrameDisposal::Background,
+            DisposalMethod::Previous => FrameDisposal::Previous,
+        };
+        let mut canvas = non_disposed.clone();
+        composite_gif_frame(width, height, frame, &mut non_disposed, &mut canvas)?;
+        let image = DecodedImage::new(base_spec.clone(), capabilities, canvas)?;
+        frames.push(ImageFrame {
+            image,
+            delay_ms,
+            disposal,
+            blend: FrameBlend::Over,
+            x_offset: 0,
+            y_offset: 0,
+        });
+    }
+
+    if frames.is_empty() {
+        return Err(ImgError::malformed(
+            "GIF stream contains no image frames",
+            None,
+        ));
+    }
+
+    let loop_count = match decoder.repeat() {
+        Repeat::Infinite => LoopCount::Infinite,
+        Repeat::Finite(n) => LoopCount::Finite(u32::from(n) + 1),
+    };
+    Ok(ImageSequence::new(width, height, frames)?.with_loop_count(loop_count))
+}
+
+/// Encode a unified [`ImageSequence`] into a GIF89a byte stream under `budget`.
+pub(crate) fn encode_gif_sequence(
+    sequence: &ImageSequence,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    let w16 = u16::try_from(sequence.width).map_err(|_| {
+        ImgError::malformed_bounds(
+            "GIF width exceeds 16-bit logical screen limit (65535)",
+            None,
+            u64::from(u16::MAX),
+            u64::from(sequence.width),
+        )
+    })?;
+    let h16 = u16::try_from(sequence.height).map_err(|_| {
+        ImgError::malformed_bounds(
+            "GIF height exceeds 16-bit logical screen limit (65535)",
+            None,
+            u64::from(u16::MAX),
+            u64::from(sequence.height),
+        )
+    })?;
+
+    let repeat = match sequence.loop_count {
+        LoopCount::Infinite => Some(Repeat::Infinite),
+        LoopCount::Finite(1) => None,
+        LoopCount::Finite(n) => {
+            let extra = n
+                .checked_sub(1)
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or_else(|| {
+                    ImgError::malformed_bounds(
+                        "GIF finite loop count must be in 1..=65536",
+                        None,
+                        65_536,
+                        u64::from(n),
+                    )
+                })?;
+            Some(Repeat::Finite(extra))
+        }
+    };
+
+    for input in &sequence.frames {
+        let spec = &input.image.spec;
+        if spec.format.is_planar || spec.format.sample_type != SampleType::U8 {
+            return Err(ImgError::unsupported(
+                "GIF encoder supports interleaved U8 pixels only",
+                None,
+            ));
+        }
+        check_frame_rect(
+            sequence.width,
+            sequence.height,
+            input.x_offset,
+            input.y_offset,
+            spec.width,
+            spec.height,
+            "GIF",
+        )?;
+        let rgba_bytes = u64::from(spec.width)
+            .checked_mul(u64::from(spec.height))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| ImgError::overflow("gif_frame_rgba_bytes", None, None))?;
+        budget.check_alloc_bytes(rgba_bytes)?;
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut out, w16, h16, &[]).map_err(map_gif_encode_error)?;
+        if let Some(rep) = repeat {
+            encoder.set_repeat(rep).map_err(map_gif_encode_error)?;
+        }
+        for input in &sequence.frames {
+            let spec = &input.image.spec;
+            let mut rgba = to_rgba8_owned(spec.format.layout, &input.image.data)?;
+            let mut frame = Frame::from_rgba(spec.width as u16, spec.height as u16, &mut rgba);
+            frame.left = input.x_offset as u16;
+            frame.top = input.y_offset as u16;
+            frame.delay = u16::try_from(input.delay_ms.saturating_add(5) / 10).unwrap_or(u16::MAX);
+            frame.dispose = match input.disposal {
+                FrameDisposal::None => DisposalMethod::Keep,
+                FrameDisposal::Background => DisposalMethod::Background,
+                FrameDisposal::Previous => DisposalMethod::Previous,
+            };
             encoder.write_frame(&frame).map_err(map_gif_encode_error)?;
         }
     }

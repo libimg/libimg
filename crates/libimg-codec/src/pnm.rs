@@ -405,6 +405,7 @@ mod codec_impl {
             spec,
             capabilities,
             data,
+            gain_map: None,
         })
     }
 

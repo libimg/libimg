@@ -16,5 +16,5 @@ pub use registry::{
 };
 pub use spec::{
     AlphaMode, BitDepth, CANONICAL_TILE_EDGE, CfaPattern, ChannelLayout, Cicp, ColorInfo,
-    ImageSpec, PixelFormat, Primaries, SampleType, TileGridSpec, TransferFn,
+    ImageSpec, Orientation, PixelFormat, Primaries, SampleType, TileGridSpec, TransferFn,
 };

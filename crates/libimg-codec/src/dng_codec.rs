@@ -14,7 +14,8 @@ pub fn decode_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
     }
     let dng = libimg_raw::decode_dng(src, budget)?;
     let params = DevelopParams::from_dng_metadata(&dng.metadata, None)?;
-    let (spec, caps, data) = libimg_raw::develop_raw(&dng.mosaic, &params, budget)?;
+    let (mut spec, caps, data) = libimg_raw::develop_raw(&dng.mosaic, &params, budget)?;
+    attach_dng_exif(src, &mut spec, budget)?;
     DecodedImage::new(spec, caps, data)
 }
 
@@ -32,8 +33,22 @@ pub fn develop_dng(
         ));
     }
     let dng = libimg_raw::decode_dng(src, budget)?;
-    let (spec, caps, data) = libimg_raw::develop_raw(&dng.mosaic, params, budget)?;
+    let (mut spec, caps, data) = libimg_raw::develop_raw(&dng.mosaic, params, budget)?;
+    attach_dng_exif(src, &mut spec, budget)?;
     DecodedImage::new(spec, caps, data)
+}
+
+fn attach_dng_exif(src: &[u8], spec: &mut ImageSpec, budget: &ResourceBudget) -> ImgResult<()> {
+    let prior_meta = spec
+        .color
+        .icc_profile
+        .as_ref()
+        .map_or(0u64, |b| b.len() as u64);
+    let (orientation, exif) =
+        crate::exif::extract_tiff_exif_and_orientation(src, 0, prior_meta, budget)?;
+    spec.orientation = orientation;
+    spec.exif = exif;
+    Ok(())
 }
 
 /// Encode a `ChannelLayout::Cfa` `U16` [`DecodedImage`] as a standard DNG container.

@@ -10,8 +10,10 @@ pub mod avif_codec;
 pub mod bmp_codec;
 #[cfg(feature = "dng")]
 pub mod dng_codec;
+pub mod exif;
 #[cfg(feature = "exr")]
 pub mod exr_codec;
+pub mod gainmap;
 #[cfg(feature = "gif")]
 pub mod gif_codec;
 #[cfg(feature = "hdr")]
@@ -31,6 +33,7 @@ pub mod preflight;
 pub mod qoi;
 #[cfg(feature = "raw")]
 pub mod raw_unpack;
+pub mod sequence;
 pub mod stream;
 #[cfg(feature = "tga")]
 pub mod tga_codec;
@@ -43,7 +46,7 @@ use std::path::Path;
 
 use libimg_core::{
     BitDepth, ChannelLayout, CodecRegistry, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
-    PixelFormat, ResourceBudget, SampleType,
+    Orientation, PixelFormat, ResourceBudget, SampleType,
 };
 #[cfg(any(
     feature = "png",
@@ -67,15 +70,23 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "avif")]
 pub use avif_codec::{
-    AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_options,
+    AvifBitDepth, AvifEncodeOptions, decode_avif, encode_avif, encode_avif_with_gain_map,
+    encode_avif_with_options,
 };
 #[cfg(feature = "bmp")]
 pub use bmp_codec::{decode_bmp, encode_bmp};
 #[cfg(feature = "dng")]
 pub use dng_codec::{decode_dng, develop_dng, encode_dng};
+pub use exif::{
+    build_minimal_exif_orientation, parse_exif_orientation, set_exif_orientation,
+    strip_exif_prefix, unwrap_heif_exif,
+};
 
 #[cfg(feature = "exr")]
 pub use exr_codec::{decode_exr, encode_exr};
+pub use gainmap::{
+    GainMap, GainMapImageFormat, GainMapKind, Iso21496Channel, Iso21496Metadata, parse_iso_21496_1,
+};
 #[cfg(feature = "gif")]
 pub use gif_codec::{
     GifDecodedFrame, GifDisposal, GifFrameInput, decode_gif, decode_gif_frames, encode_gif,
@@ -88,9 +99,12 @@ pub use ico_codec::{
     IcoEntryInput, IcoPayloadFormat, decode_ico, decode_ico_entries, encode_ico, encode_ico_entries,
 };
 #[cfg(feature = "jpeg")]
-pub use jpeg_codec::decode_jpeg;
+pub use jpeg_codec::{
+    JPEG_ICC_MAX_CHUNK_BYTES, JPEG_ICC_MAX_TOTAL_BYTES, JpegMetadata, decode_jpeg, embed_jpeg_icc,
+    embed_jpeg_metadata,
+};
 #[cfg(feature = "png")]
-pub use png_codec::{decode_png, encode_png};
+pub use png_codec::{decode_png, decode_png_frames, encode_png, encode_png_frames};
 #[cfg(feature = "pnm")]
 pub use pnm::{PnmKind, decode_pnm, encode_pam, encode_pnm};
 pub use preflight::{
@@ -101,12 +115,16 @@ pub use preflight::{
 pub use qoi::{decode_qoi, encode_qoi};
 #[cfg(feature = "raw")]
 pub use raw_unpack::{RawPackFormat, RawUnpackParams, pack_raw_bayer, unpack_raw_bayer};
+pub use sequence::{
+    FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount, decode_frames,
+    decode_frames_source, encode_frames, encode_frames_with_budget,
+};
 #[cfg(feature = "tga")]
 pub use tga_codec::{decode_tga, encode_tga};
 #[cfg(feature = "tiff")]
-pub use tiff_codec::{decode_tiff, decode_tiff_pages, encode_tiff};
+pub use tiff_codec::{decode_tiff, decode_tiff_pages, encode_tiff, encode_tiff_pages};
 #[cfg(feature = "webp")]
-pub use webp_codec::{decode_webp, decode_webp_frames, encode_webp};
+pub use webp_codec::{decode_webp, decode_webp_frames, encode_webp, encode_webp_frames};
 
 /// Built-in image codec family supported by `libimg-codec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -223,6 +241,8 @@ pub struct DecodedImage {
     pub spec: ImageSpec,
     pub capabilities: DecodeCapabilities,
     pub data: Vec<u8>,
+    /// Optional preserved ISO 21496-1 / UltraHDR gain-map payload (JPEG MPF or AVIF `tmap`/`auxl`).
+    pub gain_map: Option<GainMap>,
 }
 
 impl DecodedImage {
@@ -245,7 +265,16 @@ impl DecodedImage {
             spec,
             capabilities,
             data,
+            gain_map: None,
         })
+    }
+
+    /// Attach or replace the preserved [`GainMap`] payload, updating [`ImageSpec::has_gain_map`].
+    #[inline]
+    pub fn with_gain_map(mut self, gain_map: Option<GainMap>) -> Self {
+        self.spec.has_gain_map = gain_map.is_some();
+        self.gain_map = gain_map;
+        self
     }
 
     /// Image width in pixels.
@@ -318,6 +347,24 @@ impl DecodedImage {
     #[inline]
     pub const fn capabilities(&self) -> &DecodeCapabilities {
         &self.capabilities
+    }
+
+    /// Borrow the raw TIFF-headered EXIF metadata blob, if present.
+    #[inline]
+    pub fn exif(&self) -> Option<&[u8]> {
+        self.spec.exif.as_deref()
+    }
+
+    /// Return the parsed EXIF [`Orientation`] (`1..=8`), if present and valid.
+    #[inline]
+    pub const fn orientation(&self) -> Option<Orientation> {
+        self.spec.orientation
+    }
+
+    /// Borrow the preserved ISO 21496-1 / UltraHDR [`GainMap`] payload, if present.
+    #[inline]
+    pub const fn gain_map(&self) -> Option<&GainMap> {
+        self.gain_map.as_ref()
     }
 
     /// Decode native-endian `u16` sample vector when `spec.format.sample_type == SampleType::U16`.
@@ -1039,7 +1086,13 @@ pub fn encode_format(image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec
         #[cfg(feature = "ico")]
         CodecFormat::Ico => encode_ico(&image.spec, &image.data),
         #[cfg(feature = "avif")]
-        CodecFormat::Avif => encode_avif(&image.spec, &image.data),
+        CodecFormat::Avif => {
+            let mut opts = AvifEncodeOptions::default();
+            if image.spec.format.sample_type == SampleType::U16 {
+                opts.bit_depth = AvifBitDepth::Ten;
+            }
+            encode_avif_with_gain_map(&image.spec, &image.data, opts, image.gain_map.as_ref())
+        }
         CodecFormat::Jpeg => Err(ImgError::unsupported(
             "JPEG encoding is not enabled in built-in clean-room codecs",
             None,

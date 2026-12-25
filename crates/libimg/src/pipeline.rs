@@ -2,16 +2,20 @@
 //! [`SpatialOp`] stages under a [`ResourceBudget`].
 
 use std::fmt;
+use std::sync::Arc;
 
-use libimg_codec::DecodedImage;
-use libimg_core::{ImageSpec, ImgError, ImgResult, ResourceBudget};
+use libimg_codec::{DecodedImage, parse_exif_orientation, set_exif_orientation};
+use libimg_core::{AlphaMode, ImageSpec, ImgError, ImgResult, Orientation, ResourceBudget};
 use libimg_hal::{CpuBackend, ExecutionStats, SequentialExecutor, TileExecutor};
 use libimg_ir::{
     AlphaPrecision, CompiledOpChain, ImageViewF32, ImageViewF32Mut, Mask, Op, OpChain, SpanCtx,
 };
 #[cfg(feature = "wgpu")]
 use libimg_ops::gaussian_kernel_1d;
-use libimg_ops::{BorderMode, SpatialOp};
+use libimg_ops::{
+    BorderMode, ColorOp, ColorProfile, ColorTransform, SpatialOp,
+    estimate_color_transform_scratch_bytes,
+};
 #[cfg(feature = "wgpu")]
 use libimg_wgpu::{GpuStage, GpuTransferStats, WgpuBackend, lower_compiled_opchain};
 
@@ -67,17 +71,27 @@ pub struct PipelineStats {
 enum PipelineStage {
     Pointwise(OpChain),
     Spatial { op: SpatialOp, inherit_border: bool },
+    AutoOrient,
+    Color(ColorOp),
+    OversizedIcc(u64),
 }
 
 enum CompiledPipelineStage {
     Pointwise(CompiledOpChain),
     Spatial(SpatialOp),
+    Color {
+        src: ColorProfile,
+        dst: ColorProfile,
+        alpha_mode: AlphaMode,
+        scratch_bytes: u64,
+    },
 }
 
 struct CompiledPlan {
     stages: Vec<CompiledPipelineStage>,
     out_spec: ImageSpec,
     has_spatial: bool,
+    has_color: bool,
     raw_pointwise_ops: usize,
     fused_pointwise_stages: usize,
 }
@@ -511,6 +525,66 @@ impl<'a> Pipeline<'a> {
         self.spatial(SpatialOp::Rotate90 { quarter_turns })
     }
 
+    /// Apply the image's EXIF [`Orientation`] (`1..=8`) so pixels are stored upright, normalize
+    /// `spec.orientation` to `Some(Orientation::Normal)`, and update IFD0 tag `0x0112` inside
+    /// `spec.exif` when present.
+    ///
+    /// Non-identity orientations execute as lossless D4 `Rotate90`/`Flip` spatial stages and drop
+    /// any attached [`GainMap`](libimg_codec::GainMap) (matching all other spatial transforms).
+    /// Calling `auto_orient()` multiple times is idempotent.
+    #[must_use]
+    pub fn auto_orient(mut self) -> Self {
+        self.stages.push(PipelineStage::AutoOrient);
+        self
+    }
+
+    // ---- ICC color management ----
+
+    /// Convert pixels from the current image's ICC/CICP color profile to canonical sRGB,
+    /// preserving alpha and updating `spec.color`.
+    #[must_use]
+    pub fn convert_to_srgb(self) -> Self {
+        self.color_op(ColorOp::ConvertToSrgb)
+    }
+
+    /// Convert pixels from the current image's ICC/CICP color profile to the supplied raw ICC
+    /// v2/v4 profile bytes, validated against [`ResourceBudget::check_metadata_bytes`] and
+    /// [`ResourceBudget::check_alloc_bytes`] before compiling LUT tables.
+    ///
+    /// Preserves alpha and updates `spec.color` (including embedding `icc` on completion).
+    /// Slices exceeding the pipeline budget's `max_metadata_bytes` or allocation cap are rejected
+    /// during [`Self::run`] without copying the slice.
+    #[must_use]
+    pub fn convert_icc(mut self, icc: &[u8]) -> Self {
+        let len = icc.len() as u64;
+        let max_copy = self.ctx.map_or_else(
+            || {
+                let b = ResourceBudget::default();
+                b.max_metadata_bytes
+                    .min(b.max_live_bytes)
+                    .min(b.max_total_bytes)
+            },
+            |c| {
+                let b = c.budget();
+                b.max_metadata_bytes
+                    .min(b.max_live_bytes)
+                    .min(b.max_total_bytes)
+            },
+        );
+        if len > max_copy {
+            self.stages.push(PipelineStage::OversizedIcc(len));
+            return self;
+        }
+        self.color_op(ColorOp::ConvertIcc(Arc::from(icc)))
+    }
+
+    /// Append a typed ICC [`ColorOp`] stage.
+    #[must_use]
+    pub fn color_op(mut self, op: ColorOp) -> Self {
+        self.stages.push(PipelineStage::Color(op));
+        self
+    }
+
     // ---- Execution configuration ----
 
     /// Set the [`BorderMode`] applied to all border-aware spatial stages added through the
@@ -622,6 +696,7 @@ impl<'a> Pipeline<'a> {
         let mut cur_spec = self.image.spec.clone();
         let mut compiled_stages = Vec::with_capacity(self.stages.len());
         let mut has_spatial = false;
+        let mut has_color = false;
         let mut raw_pointwise_ops = 0usize;
         let mut fused_pointwise_stages = 0usize;
 
@@ -635,27 +710,74 @@ impl<'a> Pipeline<'a> {
                 }
                 PipelineStage::Spatial { op, inherit_border } => {
                     let resolved = resolve_spatial_border(op, *inherit_border, self.border);
-                    let (next_w, next_h) = resolved.output_dims(cur_spec.width, cur_spec.height)?;
-                    if let Some(mask) = self.mask
-                        && (next_w, next_h) != (cur_spec.width, cur_spec.height)
-                    {
-                        return Err(ImgError::malformed(
-                            format!(
-                                "pipeline mask ({}x{}) cannot be combined with dimension-changing spatial op `{}` ({}x{} -> {next_w}x{next_h}); omit the mask or run a second pipeline with a post-op mask",
-                                mask.width(),
-                                mask.height(),
-                                resolved.id(),
-                                cur_spec.width,
-                                cur_spec.height,
-                            ),
-                            None,
-                        ));
-                    }
-                    cur_spec.width = next_w;
-                    cur_spec.height = next_h;
-                    budget.check_spec(&cur_spec)?;
+                    push_compiled_spatial(
+                        resolved,
+                        self.mask,
+                        budget,
+                        &mut cur_spec,
+                        &mut compiled_stages,
+                    )?;
                     has_spatial = true;
-                    compiled_stages.push(CompiledPipelineStage::Spatial(resolved));
+                }
+                PipelineStage::AutoOrient => {
+                    let exif_orient = cur_spec
+                        .exif
+                        .as_deref()
+                        .and_then(|e| parse_exif_orientation(e, budget.max_ifd_entries));
+                    let orient = cur_spec.orientation.or(exif_orient);
+                    if let Some(o) = orient
+                        && !o.is_identity()
+                    {
+                        for op in orientation_spatial_ops(o) {
+                            push_compiled_spatial(
+                                op,
+                                self.mask,
+                                budget,
+                                &mut cur_spec,
+                                &mut compiled_stages,
+                            )?;
+                        }
+                        has_spatial = true;
+                    }
+                    cur_spec.orientation = Some(Orientation::Normal);
+                    if let Some(ref exif) = cur_spec.exif
+                        && (exif_orient.is_some_and(|eo| !eo.is_identity())
+                            || orient.is_some_and(|o| !o.is_identity()))
+                    {
+                        cur_spec.exif =
+                            Some(set_exif_orientation(exif, Orientation::Normal, budget)?);
+                        budget.check_spec(&cur_spec)?;
+                    }
+                }
+                PipelineStage::OversizedIcc(len) => {
+                    budget.check_metadata_bytes(*len)?;
+                    budget.check_alloc_bytes(*len)?;
+                    return Err(ImgError::budget_exceeded(
+                        libimg_core::BudgetKind::MetadataBytes,
+                        budget.max_metadata_bytes,
+                        *len,
+                    ));
+                }
+                PipelineStage::Color(op) => {
+                    let src = ColorProfile::from_color_info(&cur_spec.color, budget)?;
+                    let dst = op.resolve_destination(budget)?;
+                    let alpha_mode = if cur_spec.format.layout.has_alpha() {
+                        cur_spec.color.alpha
+                    } else {
+                        AlphaMode::Opaque
+                    };
+                    let next_spec =
+                        ColorTransform::plan_output_spec(&cur_spec, &src, &dst, budget)?;
+                    budget.check_spec(&next_spec)?;
+                    let scratch_bytes = estimate_color_transform_scratch_bytes(&src, &dst)?;
+                    cur_spec = next_spec;
+                    has_color = true;
+                    compiled_stages.push(CompiledPipelineStage::Color {
+                        src,
+                        dst,
+                        alpha_mode,
+                        scratch_bytes,
+                    });
                 }
             }
         }
@@ -664,6 +786,7 @@ impl<'a> Pipeline<'a> {
             stages: compiled_stages,
             out_spec: cur_spec,
             has_spatial,
+            has_color,
             raw_pointwise_ops,
             fused_pointwise_stages,
         })
@@ -681,7 +804,9 @@ impl<'a> Pipeline<'a> {
             ..PipelineStats::default()
         };
         if plan.stages.is_empty() {
-            return Ok((self.image.clone(), stats));
+            let mut out = self.image.clone();
+            out.spec = plan.out_spec;
+            return Ok((out, stats));
         }
         if let Some(mask) = self.mask
             && mask.is_empty()
@@ -721,7 +846,8 @@ impl<'a> Pipeline<'a> {
                 executor.execute_opchain(backend, &mut view, active_mask, compiled)?
             };
             stats.pointwise_passes = 1;
-            let out = ctx.image_from_rgba_f32(plan.out_spec, self.image.capabilities, &rgba)?;
+            let mut out = ctx.image_from_rgba_f32(plan.out_spec, self.image.capabilities, &rgba)?;
+            out.gain_map = self.image.gain_map.clone();
             return Ok((out, stats));
         }
 
@@ -817,6 +943,15 @@ impl<'a> Pipeline<'a> {
                     cur_h = out_h;
                     stats.spatial_passes += 1;
                 }
+                CompiledPipelineStage::Color {
+                    src,
+                    dst,
+                    alpha_mode,
+                    ..
+                } => {
+                    let xform = ColorTransform::new(src, dst, budget)?;
+                    xform.apply_rgba_f32_in_place(&mut cur, *alpha_mode)?;
+                }
             }
         }
         drop(cached_full_mask);
@@ -832,7 +967,10 @@ impl<'a> Pipeline<'a> {
             merge_execution_stats(&mut stats.cpu, &blend_stats);
         }
 
-        let out = ctx.image_from_rgba_f32(plan.out_spec, self.image.capabilities, &cur)?;
+        let mut out = ctx.image_from_rgba_f32(plan.out_spec, self.image.capabilities, &cur)?;
+        if !plan.has_spatial {
+            out.gain_map = self.image.gain_map.clone();
+        }
         Ok((out, stats))
     }
 
@@ -848,11 +986,17 @@ impl<'a> Pipeline<'a> {
         let mut cur_f32 = rgba_f32_bytes(cur_w, cur_h)?;
         let mut peak = cur_f32;
         let mut cached_mask_bytes = 0u64;
+        let uses_general_loop = plan.has_spatial
+            || plan.has_color
+            || !matches!(
+                plan.stages.as_slice(),
+                [CompiledPipelineStage::Pointwise(_)]
+            );
 
         for stage in &plan.stages {
             match stage {
                 CompiledPipelineStage::Pointwise(_) => {
-                    let needs_full_mask = plan.has_spatial || self.mask.is_none();
+                    let needs_full_mask = uses_general_loop || self.mask.is_none();
                     if needs_full_mask {
                         let (cols, rows) = Mask::validate_dims((cur_w, cur_h), budget)?;
                         cached_mask_bytes = full_mask_tag_bytes(cols, rows)?;
@@ -882,10 +1026,19 @@ impl<'a> Pipeline<'a> {
                     cur_h = nh;
                     cur_f32 = dst_f32;
                 }
+                CompiledPipelineStage::Color { scratch_bytes, .. } => {
+                    let live = cur_f32
+                        .checked_add(*scratch_bytes)
+                        .and_then(|v| v.checked_add(cached_mask_bytes))
+                        .ok_or_else(|| {
+                            ImgError::overflow("pipeline_color_live_bytes", None, None)
+                        })?;
+                    peak = peak.max(live);
+                }
             }
         }
 
-        if plan.has_spatial && has_partial_mask {
+        if uses_general_loop && has_partial_mask {
             let blend_live = cur_f32
                 .checked_mul(2)
                 .ok_or_else(|| ImgError::overflow("pipeline_blend_live_bytes", None, None))?;
@@ -941,6 +1094,12 @@ impl<'a> Pipeline<'a> {
                     }
                     spatial_passes += 1;
                 }
+                CompiledPipelineStage::Color { .. } => {
+                    return Err(ImgError::unsupported(
+                        "ICC color conversion is not supported by the wgpu backend",
+                        None,
+                    ));
+                }
             }
         }
 
@@ -949,7 +1108,13 @@ impl<'a> Pipeline<'a> {
             fused_pointwise_stages: plan.fused_pointwise_stages,
             ..PipelineStats::default()
         };
-        if plan.stages.is_empty() || self.mask.is_some_and(Mask::is_empty) {
+        if plan.stages.is_empty() {
+            stats.gpu = Some(GpuTransferStats::default());
+            let mut out = self.image.clone();
+            out.spec = plan.out_spec;
+            return Ok((out, stats));
+        }
+        if self.mask.is_some_and(Mask::is_empty) {
             stats.gpu = Some(GpuTransferStats::default());
             return Ok((self.image.clone(), stats));
         }
@@ -961,11 +1126,78 @@ impl<'a> Pipeline<'a> {
             gpu_stages.push(GpuStage::MaskedLerp { mask: mask.clone() });
         }
 
-        let (out, gpu_stats) = ctx.execute_wgpu_stages(gpu, self.image, &gpu_stages)?;
+        let (mut out, gpu_stats) = ctx.execute_wgpu_stages(gpu, self.image, &gpu_stages)?;
+        out.spec = plan.out_spec;
+        if !plan.has_spatial {
+            out.gain_map = self.image.gain_map.clone();
+        }
         stats.pointwise_passes = pointwise_passes;
         stats.spatial_passes = spatial_passes;
         stats.gpu = Some(gpu_stats);
         Ok((out, stats))
+    }
+}
+
+fn push_compiled_spatial(
+    resolved: SpatialOp,
+    mask: Option<&Mask>,
+    budget: &ResourceBudget,
+    cur_spec: &mut ImageSpec,
+    compiled_stages: &mut Vec<CompiledPipelineStage>,
+) -> ImgResult<()> {
+    let (next_w, next_h) = resolved.output_dims(cur_spec.width, cur_spec.height)?;
+    if let Some(mask) = mask
+        && (next_w, next_h) != (cur_spec.width, cur_spec.height)
+    {
+        return Err(ImgError::malformed(
+            format!(
+                "pipeline mask ({}x{}) cannot be combined with dimension-changing spatial op `{}` ({}x{} -> {next_w}x{next_h}); omit the mask or run a second pipeline with a post-op mask",
+                mask.width(),
+                mask.height(),
+                resolved.id(),
+                cur_spec.width,
+                cur_spec.height,
+            ),
+            None,
+        ));
+    }
+    cur_spec.width = next_w;
+    cur_spec.height = next_h;
+    // Spatial transforms invalidate any unmodified secondary gain map.
+    cur_spec.has_gain_map = false;
+    budget.check_spec(cur_spec)?;
+    compiled_stages.push(CompiledPipelineStage::Spatial(resolved));
+    Ok(())
+}
+
+fn orientation_spatial_ops(orientation: Orientation) -> Vec<SpatialOp> {
+    match orientation {
+        Orientation::Normal => Vec::new(),
+        Orientation::FlipHorizontal => vec![SpatialOp::Flip {
+            horizontal: true,
+            vertical: false,
+        }],
+        Orientation::Rotate180 => vec![SpatialOp::Rotate90 { quarter_turns: 2 }],
+        Orientation::FlipVertical => vec![SpatialOp::Flip {
+            horizontal: false,
+            vertical: true,
+        }],
+        Orientation::Transpose => vec![
+            SpatialOp::Rotate90 { quarter_turns: 1 },
+            SpatialOp::Flip {
+                horizontal: true,
+                vertical: false,
+            },
+        ],
+        Orientation::Rotate90 => vec![SpatialOp::Rotate90 { quarter_turns: 1 }],
+        Orientation::Transverse => vec![
+            SpatialOp::Rotate90 { quarter_turns: 1 },
+            SpatialOp::Flip {
+                horizontal: false,
+                vertical: true,
+            },
+        ],
+        Orientation::Rotate270 => vec![SpatialOp::Rotate90 { quarter_turns: 3 }],
     }
 }
 
