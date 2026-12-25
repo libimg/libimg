@@ -622,7 +622,11 @@ fn compute_stratum_rates(db: &TelemetryDb, rows: &[LeaderboardRow]) -> Result<Ve
                 geomean_src_mp_s: geomean,
                 geomean_ratio_vs_baseline: geomean_ratio,
                 avg_vm_hwm_bytes: acc.sum_hwm / (acc.n.max(1) as f64),
-                avg_read_amplification: (acc.n_ra > 0).then(|| acc.sum_ra / (acc.n_ra as f64)),
+                avg_read_amplification: if acc.n_ra > 0 {
+                    Some(acc.sum_ra / (acc.n_ra as f64))
+                } else {
+                    None
+                },
             }
         })
         .collect();
@@ -713,7 +717,11 @@ fn query_sql_corpus_rates(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<
                     min_src_mp_s: a.min_mp_s,
                     max_src_mp_s: a.max_mp_s,
                     avg_vm_hwm_bytes: a.sum_hwm / (a.n.max(1) as f64),
-                    avg_read_amplification: (a.n_ra > 0).then(|| a.sum_ra / (a.n_ra as f64)),
+                    avg_read_amplification: if a.n_ra > 0 {
+                        Some(a.sum_ra / (a.n_ra as f64))
+                    } else {
+                        None
+                    },
                     geomean_src_mp_s: gm,
                 }
             })

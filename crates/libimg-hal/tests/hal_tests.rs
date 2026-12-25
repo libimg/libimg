@@ -17,8 +17,8 @@ fn cpu_four_path_sparse_kernel_and_binary_crossover_parity() {
 
     let mut bin_tile = BinaryTile::EMPTY;
     // Coherent rows 0..4 (1 contiguous run of 4 px within valid_w = 9 -> <= 8 transitions)
-    for y in 0..4 {
-        bin_tile.rows[y] = 0x000F;
+    for row in bin_tile.rows.iter_mut().take(4) {
+        *row = 0x000F;
     }
     // Dithered checkerboard row 5 (0x5555... & 0x1FF = 0b1_0101_0101 -> 8 transitions;
     // let's make PartialBinary tile at (1, 0) or use transition_cutoff = 4 so 0x155 triggers branchless!)

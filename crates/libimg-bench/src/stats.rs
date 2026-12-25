@@ -122,7 +122,11 @@ pub fn read_cpu_freq_mhz() -> Option<f64> {
             count += 1;
         }
     }
-    (count > 0).then(|| sum / count as f64)
+    if count > 0 {
+        Some(sum / count as f64)
+    } else {
+        None
+    }
 }
 
 /// Read cumulative CPU time (in nanoseconds) for the current process on Linux.

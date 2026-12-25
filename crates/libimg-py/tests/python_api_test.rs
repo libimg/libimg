@@ -28,8 +28,19 @@ fn ensure_built_extension() -> &'static PathBuf {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT.get_or_init(|| {
         let exe = std::env::current_exe().expect("current_exe");
-        let deps_dir = exe.parent().expect("exe in deps/");
-        let profile_dir = deps_dir.parent().expect("deps/ in profile dir");
+        // Support both classic `<profile>/deps/<exe>` and Cargo 1.101+
+        // `<profile>/build/<pkg>/<hash>/out/<exe>` test-binary layouts.
+        let profile_dir = exe
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                matches!(
+                    dir.file_name().and_then(|s| s.to_str()),
+                    Some("deps" | "build")
+                )
+            })
+            .and_then(|dir| dir.parent())
+            .unwrap_or_else(|| panic!("cannot locate Cargo profile dir from {}", exe.display()));
         let profile_name = profile_dir
             .file_name()
             .and_then(|s| s.to_str())

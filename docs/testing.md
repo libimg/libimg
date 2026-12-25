@@ -9,16 +9,24 @@ full workspace.
 ## Subset Runner (`scripts/test-subset`)
 
 ```bash
-# List available subsets
+# List available subsets and verify the workspace partition
 scripts/test-subset --list
+scripts/test-subset --check
 
-# Run a single subset
+# Run a single domain subset or cross-crate profile
 scripts/test-subset core
 scripts/test-subset ops
+scripts/test-subset diff
+scripts/test-subset prop
+scripts/test-subset fuzz-replay
 
 # Forward libtest filters or flags after `--`
 scripts/test-subset ops -- spatial_ops
 scripts/test-subset gpu -- --nocapture
+scripts/test-subset diff -- --nocapture
+
+# Scale proptest iterations on the property-based profile
+PROPTEST_CASES=256 scripts/test-subset prop
 
 # Forward cargo-test flags (such as --test or --features) before `--`
 scripts/test-subset codecs --test avif_isobmff -- avif_brand
@@ -29,22 +37,31 @@ scripts/test-subset bench --test sqlite_and_dashboard
 
 The script resolves the repository root automatically (so it can be invoked from
 any subdirectory) and executes `cargo test --offline --locked <packages> ...`.
+`scripts/test-subset --check` parses `Cargo.toml` to verify that the seven
+domain subsets strictly partition every workspace member (no missing, extra, or
+duplicate crates) and that every integration test target referenced by `diff`,
+`prop`, and `fuzz-replay` exists unambiguously on disk.
 
 ### Subsets
 
 The seven domain subsets partition all 18 workspace crates; `fast` and `all`
-compose them for inner-loop and full-workspace runs:
+compose them from shared crate arrays for inner-loop and full-workspace runs,
+and `diff`, `prop`, and `fuzz-replay` select focused cross-crate integration
+test profiles:
 
 | Subset | Crates / Scope | Notes |
 |---|---|---|
 | `core` | `libimg-core`, `libimg-io`, `libimg-store`, `libimg-ir`, `libimg-test`, `libimg` | Core types, budgets, I/O, store, IR, fixtures, and top-level facade (default features). |
 | `ops` | `libimg-ops`, `libimg-simd`, `libimg-hal` | Point/color/spatial/compose ops, isolated SIMD kernels, and CPU HAL. Pass `--features libimg-hal/parallel,libimg-hal/simd` for optional HAL features. |
-| `codecs` | `libimg-codec` | All 15 built-in codec targets, streaming codecs, and `B1–B10` preflight guards. |
+| `codecs` | `libimg-codec` | All 15 built-in codec features (16 integration test targets), streaming codecs, and `B1–B10` preflight guards. |
 | `raw` | `libimg-raw` | Clean-room DNG decoding, demosaicing, and camera TOML profiles. (Packed RAW Bayer in `libimg-codec` lives in `scripts/test-subset codecs --test raw_bayer`.) |
 | `gpu` | `libimg-wgpu` | `naga` WGSL validation and `wgpu` compute/timing tests. Requires a Vulkan (e.g. Mesa Lavapipe), Metal, or DX12 adapter. |
 | `bindings` | `libimg-ffi`, `libimg-py`, `libimg-wasm`, `libimg-agent` | C99 ABI, PyO3/PEP 3118, host-side WASM API, and agent CLI/MCP tests. |
 | `bench` | `libimg-bench-schema`, `libimg-bench` | JSON schema/SQLite views, CLI, dashboard, E2E transports, and backend/SIMD/H1–H11 gates. |
-| `fast` | `core` + `ops` + `codecs` + `raw` + `libimg-bench-schema` | Pure-Rust inner loop excluding `gpu`, `bindings`, and `libimg-bench`. |
+| `fast` | `core` + `ops` + `codecs` + `raw` + `libimg-bench-schema` | Pure-Rust inner loop (12 crates) excluding `gpu`, `bindings`, and `libimg-bench`. |
+| `diff` | `libimg-codec:{diff_oracles,format_edge_matrix}`, `libimg-raw:raw_edge_and_diff` | Differential oracles (`image`, `zune-jpeg`, plus optional runtime-probed `magick`/`ffmpeg`) and 14-format + RAW/DNG edge suites. |
+| `prop` | `libimg-ops:op_matrix_and_proptest`, `libimg-simd:simd_parity`, `libimg:pipeline_proptest`, `libimg-store:proxy_roi_invariants`, `libimg-agent:tool_call_boundary` | `proptest` invariants, 30-op matrix, SIMD parity, store proxy/ROI, and agent tool-call boundary suites. |
+| `fuzz-replay` | `libimg-codec:fuzz_regressions`, `libimg:fuzz_source_and_ops`, `libimg-agent:fuzz_mcp_regressions` | Fast deterministic replay of all `fuzz/corpus/` seeds and crash regressions. (Standalone `adversarial_fuzz`, `fuzz_coalesce`, and `fuzz_store` run in `codecs`/`core`.) |
 | `all` | `--workspace` | Full workspace; Cargo feature unification also enables `libimg/{parallel,simd,wgpu}` and `libimg-hal/{parallel,simd}` via `libimg-bench`. |
 
 ## Modular Integration Test Targets
@@ -60,6 +77,8 @@ Each format family is isolated in its own feature-gated integration test binary:
   features)
 - `avif_isobmff.rs` — AVIF brand sniffing, 8/10-bit/alpha/mono round-trips,
   ISOBMFF grid/metadata/CICP, and `B7` bomb guards (`avif` feature)
+- `diff_oracles.rs`, `format_edge_matrix.rs` (plus shared `common/mod.rs`) —
+  differential pixel oracles and 14-format edge-case matrix
 - `codec_tests.rs`, `streaming_codec.rs`, `adversarial_fuzz.rs`,
   `fuzz_regressions.rs` — cross-codec, streaming, adversarial preflight, and
   deterministic fuzz-seed/corpus replay suites
@@ -161,18 +180,62 @@ When a fuzz run finds a bug, minimize the input, commit it as
 `fuzz/corpus/<target>/reg_<short_name>.<ext>`, and add a targeted assertion to
 the matching replay suite before landing the fix.
 
-## Full Local Verification Checks
+## Clean-Room Guard (`scripts/check-cleanroom`)
+
+[`scripts/check-cleanroom`](../scripts/check-cleanroom) is a zero-dependency
+Python 3 (3.11+) guard enforcing `libimg`'s `MIT OR Apache-2.0` clean-room and
+public-repository boundaries without embedding any third-party copyleft
+constants or camera model names:
+
+- **Color-matrix SHA-256 blocklist:** Stores only sorted 64-hex SHA-256 digests
+  of normalized comma-joined signed 9-integer sequences (computed from upstream
+  LibRaw `0.22.2` `src/tables/colordata.cpp`, commit `b93f6e45`). Scans flat and
+  nested 3×3 integer literals, rational pairs (`(num, den)` and `num / den`
+  scaled to `10000`), and floating-point literals (scaled `× 10000`, plus
+  unscaled exact-integer floats).
+- **License & dependency boundaries:** Flags copyleft SPDX headers, GPL/LGPL/
+  AGPL/CDDL license boilerplate, copyleft `license =` declarations (exempting
+  external comparator metadata in `configs/bench/baselines/*.toml` and policy
+  prose in `docs/`, `specs/`, and `README.md`), copyleft source/table filenames
+  (such as `colordata.cpp`, `dcraw.c`, `cameras.xml`, `camconst.json`), and
+  known copyleft RAW/image crate dependencies in `Cargo.toml`.
+- **Internal paths & secrets:** Flags hardcoded developer home paths, internal
+  depot paths and corporate hostnames (including a hashed lowercase token set),
+  private-key headers, and common API/VCS token prefixes.
 
 ```bash
+scripts/check-cleanroom --self-test
+scripts/check-cleanroom
+```
+
+## Full Local Verification Checks & CI
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs these gates on
+`ubuntu-latest` (installing `gcc`, `g++`, `python3-dev`,
+`libvulkan1` + `mesa-vulkan-drivers` for headless Lavapipe Vulkan tests, and the
+`wasm32-unknown-unknown` target plus SHA-256-pinned `wasm-bindgen` CLI matching
+`Cargo.lock` for the `libimg-bench` `H7` headless Chrome WASM test) on every
+push to `main` and pull request:
+
+```bash
+scripts/check-cleanroom --self-test
+scripts/check-cleanroom
+scripts/test-subset --check
 cargo fmt --all -- --check
 cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 cargo test --offline --locked --workspace
+cargo check --offline --locked -p libimg-py --features extension-module
 cargo check --offline --locked -p libimg-wasm --target wasm32-unknown-unknown
 cargo check --offline --locked --manifest-path fuzz/Cargo.toml --all-targets
 cargo clippy --offline --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg
+RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
 ```
+
+On newer stable Rust toolchains that enable `clippy::chunks_exact_to_as_chunks`
+(such as Rust 1.101), CI temporarily appends
+`-A clippy::chunks_exact_to_as_chunks` to the workspace clippy invocation
+pending a follow-up mechanical `as_chunks` sweep across 180 existing sites.
 
 ## Concurrency & Timing Notes
 

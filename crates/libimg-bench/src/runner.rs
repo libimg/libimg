@@ -245,15 +245,11 @@ fn expand_binary_for_suite_backends(
                     out.push((bin_spec.clone(), None));
                 }
             }
-            "cpu" => {
-                if !is_gpu_native {
-                    out.push((bin_spec.clone(), (multi && can_route_gpu).then_some("cpu")));
-                }
+            "cpu" if !is_gpu_native => {
+                out.push((bin_spec.clone(), (multi && can_route_gpu).then_some("cpu")));
             }
-            "wasm" => {
-                if !is_gpu_native {
-                    out.push((bin_spec.clone(), multi.then_some("wasm")));
-                }
+            "wasm" if !is_gpu_native => {
+                out.push((bin_spec.clone(), multi.then_some("wasm")));
             }
             _ => {}
         }

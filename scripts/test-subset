@@ -4,25 +4,112 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Seven disjoint domain subsets partitioning all Cargo.toml workspace members.
+CORE_CRATES=(libimg-core libimg-io libimg-store libimg-ir libimg-test libimg)
+OPS_CRATES=(libimg-ops libimg-simd libimg-hal)
+CODECS_CRATES=(libimg-codec)
+RAW_CRATES=(libimg-raw)
+GPU_CRATES=(libimg-wgpu)
+BINDINGS_CRATES=(libimg-ffi libimg-py libimg-wasm libimg-agent)
+BENCH_CRATES=(libimg-bench-schema libimg-bench)
+
+# Composite inner-loop subset (excludes gpu, bindings, and libimg-bench).
+FAST_CRATES=(
+  "${CORE_CRATES[@]}"
+  "${OPS_CRATES[@]}"
+  "${CODECS_CRATES[@]}"
+  "${RAW_CRATES[@]}"
+  libimg-bench-schema
+)
+
+# Cross-crate targeted integration test profiles (<package>:<test-target>).
+DIFF_TARGETS=(
+  libimg-codec:diff_oracles
+  libimg-codec:format_edge_matrix
+  libimg-raw:raw_edge_and_diff
+)
+PROP_TARGETS=(
+  libimg-ops:op_matrix_and_proptest
+  libimg-simd:simd_parity
+  libimg:pipeline_proptest
+  libimg-store:proxy_roi_invariants
+  libimg-agent:tool_call_boundary
+)
+FUZZ_REPLAY_TARGETS=(
+  libimg-codec:fuzz_regressions
+  libimg:fuzz_source_and_ops
+  libimg-agent:fuzz_mcp_regressions
+)
+
+join_csv() {
+  local out=""
+  local item
+  for item in "$@"; do
+    if [[ -n "${out}" ]]; then
+      out+=", "
+    fi
+    out+="${item}"
+  done
+  printf '%s' "${out}"
+}
+
+build_pkg_args() {
+  pkg_args=()
+  local crate
+  for crate in "$@"; do
+    pkg_args+=(-p "${crate}")
+  done
+}
+
+build_target_args() {
+  pkg_args=()
+  local seen_pkgs=()
+  local tests=()
+  local entry pkg target existing found
+  for entry in "$@"; do
+    pkg="${entry%%:*}"
+    target="${entry#*:}"
+    found=0
+    for existing in ${seen_pkgs[@]+"${seen_pkgs[@]}"}; do
+      if [[ "${existing}" == "${pkg}" ]]; then
+        found=1
+        break
+      fi
+    done
+    if [[ "${found}" -eq 0 ]]; then
+      seen_pkgs+=("${pkg}")
+      pkg_args+=(-p "${pkg}")
+    fi
+    tests+=(--test "${target}")
+  done
+  pkg_args+=("${tests[@]}")
+}
+
 print_list() {
-  cat <<'EOF'
-core      Core types, I/O, store, IR, test helpers, and top-level facade
-          (libimg-core, libimg-io, libimg-store, libimg-ir, libimg-test, libimg)
-ops       Image operations, isolated SIMD kernels, and CPU HAL
-          (libimg-ops, libimg-simd, libimg-hal)
-codecs    Built-in image codecs, streaming codecs, and B1-B10 preflight guards
-          (libimg-codec)
-raw       Clean-room RAW/DNG decoding, demosaicing, and camera profiles
-          (libimg-raw)
-gpu       Portable wgpu compute backend and naga-validated WGSL shaders
-          (libimg-wgpu)
-bindings  C ABI, Python (PyO3), WebAssembly, and agent CLI/MCP crates
-          (libimg-ffi, libimg-py, libimg-wasm, libimg-agent)
-bench     Benchmark schema/SQLite and declarative benchmark harness CLI
-          (libimg-bench-schema, libimg-bench)
-fast      Pure-Rust inner loop (excludes gpu, bindings, and libimg-bench)
-          (core + ops + codecs + raw + libimg-bench-schema)
-all       Full workspace (--workspace)
+  cat <<EOF
+core         Core types, I/O, store, IR, test helpers, and top-level facade
+             ($(join_csv "${CORE_CRATES[@]}"))
+ops          Image operations, isolated SIMD kernels, and CPU HAL
+             ($(join_csv "${OPS_CRATES[@]}"))
+codecs       Built-in image codecs, streaming codecs, and B1-B10 preflight guards
+             ($(join_csv "${CODECS_CRATES[@]}"))
+raw          Clean-room RAW/DNG decoding, demosaicing, and camera profiles
+             ($(join_csv "${RAW_CRATES[@]}"))
+gpu          Portable wgpu compute backend and naga-validated WGSL shaders
+             ($(join_csv "${GPU_CRATES[@]}"))
+bindings     C ABI, Python (PyO3), WebAssembly, and agent CLI/MCP crates
+             ($(join_csv "${BINDINGS_CRATES[@]}"))
+bench        Benchmark schema/SQLite and declarative benchmark harness CLI
+             ($(join_csv "${BENCH_CRATES[@]}"))
+fast         Pure-Rust inner loop (excludes gpu, bindings, and libimg-bench)
+             (core + ops + codecs + raw + libimg-bench-schema)
+diff         Differential oracle and 14-format + RAW/DNG edge suites
+             ($(join_csv "${DIFF_TARGETS[@]}"))
+prop         Property-based (proptest), op-matrix, SIMD, store, and tool-call suites
+             ($(join_csv "${PROP_TARGETS[@]}"))
+fuzz-replay  Deterministic fuzz/corpus seed and crash-regression replay suites
+             ($(join_csv "${FUZZ_REPLAY_TARGETS[@]}"))
+all          Full workspace (--workspace)
 EOF
 }
 
@@ -30,11 +117,17 @@ print_usage() {
   cat <<'EOF'
 Usage:
   scripts/test-subset --list
+  scripts/test-subset --check
   scripts/test-subset <subset> [cargo-test-args...] [-- <libtest-args...>]
 
 Runs `cargo test --offline --locked` for the selected workspace subset from the
 repository root at default test parallelism. All arguments after <subset> are
 forwarded verbatim to `cargo test`.
+
+Options:
+  --list   Print all named subsets and their crates or integration test targets.
+  --check  Verify the 7 domain subsets strictly partition Cargo.toml workspace
+           members and that every targeted profile test binary exists on disk.
 
 Subsets:
 EOF
@@ -43,12 +136,130 @@ EOF
 
 Examples:
   scripts/test-subset --list
+  scripts/test-subset --check
   scripts/test-subset core
   scripts/test-subset ops -- spatial_ops
   scripts/test-subset codecs --test avif_isobmff -- avif_brand
+  scripts/test-subset diff -- --nocapture
+  PROPTEST_CASES=256 scripts/test-subset prop
+  scripts/test-subset fuzz-replay
   scripts/test-subset bench --test sqlite_and_dashboard -- --nocapture
   scripts/test-subset all
 EOF
+}
+
+check_subsets() {
+  python3 - "${REPO_ROOT}" \
+    "core=${CORE_CRATES[*]}" \
+    "ops=${OPS_CRATES[*]}" \
+    "codecs=${CODECS_CRATES[*]}" \
+    "raw=${RAW_CRATES[*]}" \
+    "gpu=${GPU_CRATES[*]}" \
+    "bindings=${BINDINGS_CRATES[*]}" \
+    "bench=${BENCH_CRATES[*]}" \
+    "fast=${FAST_CRATES[*]}" \
+    "diff=${DIFF_TARGETS[*]}" \
+    "prop=${PROP_TARGETS[*]}" \
+    "fuzz-replay=${FUZZ_REPLAY_TARGETS[*]}" <<'PY'
+import pathlib
+import sys
+import tomllib
+
+root = pathlib.Path(sys.argv[1])
+groups = {}
+for arg in sys.argv[2:]:
+    name, raw = arg.split("=", 1)
+    groups[name] = raw.split()
+
+with (root / "Cargo.toml").open("rb") as fh:
+    ws = tomllib.load(fh)
+
+member_dirs = {}
+for rel in ws["workspace"]["members"]:
+    mdir = root / rel
+    with (mdir / "Cargo.toml").open("rb") as fh:
+        pkg_name = tomllib.load(fh)["package"]["name"]
+    member_dirs[pkg_name] = mdir
+
+members = set(member_dirs)
+errors = []
+
+domain_names = ("core", "ops", "codecs", "raw", "gpu", "bindings", "bench")
+owner = {}
+for dname in domain_names:
+    crates = groups[dname]
+    if not crates:
+        errors.append(f"domain subset '{dname}' is empty")
+    for crate in crates:
+        if crate in owner:
+            errors.append(
+                f"duplicate crate '{crate}' in domain subsets '{owner[crate]}' and '{dname}'"
+            )
+        else:
+            owner[crate] = dname
+
+missing = sorted(members - set(owner))
+extra = sorted(set(owner) - members)
+if missing:
+    errors.append(f"workspace members missing from domain subsets: {', '.join(missing)}")
+if extra:
+    errors.append(f"unknown crates in domain subsets: {', '.join(extra)}")
+
+fast = groups["fast"]
+if len(fast) != len(set(fast)):
+    errors.append("duplicate crate in 'fast' subset")
+fast_extra = sorted(set(fast) - members)
+if fast_extra:
+    errors.append(f"unknown crates in 'fast' subset: {', '.join(fast_extra)}")
+
+profile_names = ("diff", "prop", "fuzz-replay")
+for pname in profile_names:
+    entries = groups[pname]
+    if not entries:
+        errors.append(f"profile subset '{pname}' is empty")
+    selected_pkgs = set()
+    seen_targets = {}
+    for entry in entries:
+        pkg, sep, target = entry.partition(":")
+        if not sep or not pkg or not target:
+            errors.append(f"malformed entry '{entry}' in profile '{pname}'")
+            continue
+        if pkg not in member_dirs:
+            errors.append(f"unknown crate '{pkg}' in profile '{pname}' ({entry})")
+            continue
+        selected_pkgs.add(pkg)
+        if target in seen_targets:
+            errors.append(
+                f"duplicate target '{target}' in profile '{pname}' "
+                f"({seen_targets[target]} and {pkg})"
+            )
+        seen_targets[target] = pkg
+        tdir = member_dirs[pkg] / "tests"
+        if not ((tdir / f"{target}.rs").is_file() or (tdir / target / "main.rs").is_file()):
+            errors.append(f"missing test target '{entry}' in profile '{pname}'")
+    for target, expected_pkg in seen_targets.items():
+        for pkg in sorted(selected_pkgs):
+            if pkg == expected_pkg:
+                continue
+            tdir = member_dirs[pkg] / "tests"
+            if (tdir / f"{target}.rs").is_file() or (tdir / target / "main.rs").is_file():
+                errors.append(
+                    f"ambiguous target '{target}' in profile '{pname}': "
+                    f"exists in both '{expected_pkg}' and '{pkg}'"
+                )
+
+if errors:
+    for err in errors:
+        print(f"error: {err}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"ok: {len(domain_names)} domain subsets partition {len(members)} workspace crates; "
+    f"fast={len(fast)}; "
+    + ", ".join(f"{p}={len(groups[p])}" for p in profile_names)
+    + " targets verified"
+)
+PY
 }
 
 if [[ $# -eq 0 ]]; then
@@ -69,65 +280,50 @@ case "${subset}" in
     print_list
     exit 0
     ;;
+  --check)
+    if [[ $# -ne 0 ]]; then
+      echo "error: --check does not accept extra arguments: $*" >&2
+      exit 2
+    fi
+    check_subsets
+    exit 0
+    ;;
   -h|--help)
     print_usage
     exit 0
     ;;
   core)
-    pkg_args=(
-      -p libimg-core
-      -p libimg-io
-      -p libimg-store
-      -p libimg-ir
-      -p libimg-test
-      -p libimg
-    )
+    build_pkg_args "${CORE_CRATES[@]}"
     ;;
   ops)
-    pkg_args=(
-      -p libimg-ops
-      -p libimg-simd
-      -p libimg-hal
-    )
+    build_pkg_args "${OPS_CRATES[@]}"
     ;;
   codecs)
-    pkg_args=(-p libimg-codec)
+    build_pkg_args "${CODECS_CRATES[@]}"
     ;;
   raw)
-    pkg_args=(-p libimg-raw)
+    build_pkg_args "${RAW_CRATES[@]}"
     ;;
   gpu)
-    pkg_args=(-p libimg-wgpu)
+    build_pkg_args "${GPU_CRATES[@]}"
     ;;
   bindings)
-    pkg_args=(
-      -p libimg-ffi
-      -p libimg-py
-      -p libimg-wasm
-      -p libimg-agent
-    )
+    build_pkg_args "${BINDINGS_CRATES[@]}"
     ;;
   bench)
-    pkg_args=(
-      -p libimg-bench-schema
-      -p libimg-bench
-    )
+    build_pkg_args "${BENCH_CRATES[@]}"
     ;;
   fast)
-    pkg_args=(
-      -p libimg-core
-      -p libimg-io
-      -p libimg-store
-      -p libimg-ir
-      -p libimg-test
-      -p libimg-ops
-      -p libimg-simd
-      -p libimg-hal
-      -p libimg-codec
-      -p libimg-raw
-      -p libimg
-      -p libimg-bench-schema
-    )
+    build_pkg_args "${FAST_CRATES[@]}"
+    ;;
+  diff)
+    build_target_args "${DIFF_TARGETS[@]}"
+    ;;
+  prop)
+    build_target_args "${PROP_TARGETS[@]}"
+    ;;
+  fuzz-replay)
+    build_target_args "${FUZZ_REPLAY_TARGETS[@]}"
     ;;
   all)
     pkg_args=(--workspace)

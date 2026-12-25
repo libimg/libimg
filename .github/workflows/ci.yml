@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PYO3_PYTHON: /usr/bin/python3
+
+jobs:
+  hygiene:
+    name: Clean-room, subsets & formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Run clean-room guard
+        run: |
+          ./scripts/check-cleanroom --self-test
+          ./scripts/check-cleanroom
+
+      - name: Verify test-subset partition and targets
+        run: |
+          ./scripts/test-subset --list
+          ./scripts/test-subset --check
+
+      - name: Check formatting (workspace and fuzz)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+
+  check:
+    name: Clippy, docs, WASM, PyO3 & fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ python3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt, rust-docs
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-check
+          workspaces: |
+            .
+            fuzz
+
+      - name: Run workspace clippy
+        run: |
+          # Temporary allow pending a follow-up mechanical sweep of 180 chunks_exact -> as_chunks sites.
+          cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
+
+      - name: Check libimg-py extension-module feature
+        run: cargo check --locked -p libimg-py --features extension-module
+
+      - name: Check libimg-wasm (wasm32-unknown-unknown)
+        run: cargo check --locked -p libimg-wasm --target wasm32-unknown-unknown
+
+      - name: Build rustdoc (libimg, libimg-ffi, libimg-py)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
+
+      - name: Check and clippy standalone fuzz workspace
+        run: |
+          cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
+          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+
+  test:
+    name: Workspace tests (Lavapipe & headless Chrome WASM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ python3-dev libvulkan1 mesa-vulkan-drivers
+          gcc --version
+          g++ --version
+          "$PYO3_PYTHON" --version
+          google-chrome --version
+          ls -la /usr/share/vulkan/icd.d
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen CLI (matching Cargo.lock)
+        run: |
+          wb_ver="0.2.130"
+          wb_sha256="9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"
+          lock_ver="$("$PYO3_PYTHON" -c 'import tomllib; d = tomllib.load(open("Cargo.lock", "rb")); print(next(p["version"] for p in d["package"] if p["name"] == "wasm-bindgen"))')"
+          if [[ "$lock_ver" != "$wb_ver" ]]; then
+            echo "error: Cargo.lock wasm-bindgen ($lock_ver) != pinned CI wasm-bindgen CLI ($wb_ver)" >&2
+            exit 1
+          fi
+          archive="wasm-bindgen-${wb_ver}-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/${archive}.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wb_ver}/${archive}.tar.gz"
+          printf '%s  %s\n' "$wb_sha256" "${RUNNER_TEMP}/${archive}.tar.gz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/wasm-bindgen-bin"
+          tar -xzf "${RUNNER_TEMP}/${archive}.tar.gz" -C "${RUNNER_TEMP}/wasm-bindgen-bin" --strip-components=1 "${archive}/wasm-bindgen"
+          echo "${RUNNER_TEMP}/wasm-bindgen-bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/wasm-bindgen-bin/wasm-bindgen" --version
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+
+      - name: Verify test-subset partition
+        run: ./scripts/test-subset --check
+
+      - name: Prefetch host and WASM dependencies for offline sub-builds
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown
+
+      - name: Run full workspace test suite
+        run: cargo test --locked --workspace

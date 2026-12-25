@@ -559,9 +559,9 @@ impl CpuBackend {
                 let bin = &mask.binary_slab()[tag.slab_index()];
                 let row_mask = row_valid_mask(vw);
 
-                for ly in 0..vh_us {
+                for (ly, &bin_row) in bin.rows.iter().enumerate().take(vh_us) {
                     let gy = y0 + ly as u32;
-                    let word = bin.rows[ly] & row_mask;
+                    let word = bin_row & row_mask;
                     if word == 0 {
                         continue;
                     }
@@ -760,9 +760,9 @@ impl CpuBackend {
                         stats.tiles_partial_binary += 1;
                         let bin = &mask.binary_slab()[tag.slab_index()];
                         let row_mask = row_valid_mask(vw);
-                        for ly in 0..vh_us {
+                        for (ly, &bin_row) in bin.rows.iter().enumerate().take(vh_us) {
                             let gy = y0 + ly as u32;
-                            let mut rem = bin.rows[ly] & row_mask;
+                            let mut rem = bin_row & row_mask;
                             if rem == 0 {
                                 continue;
                             }

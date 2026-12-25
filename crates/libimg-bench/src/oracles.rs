@@ -1102,11 +1102,62 @@ fn inspect_tiff_or_dng_bomb(
             } else if tag == 257 {
                 height = val;
             } else if tag == 51008 || tag == 51009 || tag == 51022 {
-                // DNG OpcodeList1/2/3: check declared byte count against file length and budget
-                if val_count > (full_len as u64) || val_count > budget.max_live_bytes {
+                // DNG OpcodeList1/2/3: match `libimg-codec` preflight bounds (field-type
+                // payload bytes, file/budget bounds, 4-byte header minimum, and big-endian
+                // `opcode_count` requiring `4 + 16 * opcode_count <= payload_bytes`).
+                let field_type = read_u16(e + 2)?;
+                let type_size = match field_type {
+                    3 | 8 => 2u64,
+                    4 | 9 | 11 | 13 => 4u64,
+                    5 | 10 | 12 | 16 | 17 | 18 => 8u64,
+                    _ => 1u64,
+                };
+                let Some(payload_bytes) = val_count.checked_mul(type_size) else {
                     return Some(format!(
-                        "DNG OpcodeList tag {tag} count {val_count} exceeds file/budget bounds"
+                        "DNG OpcodeList tag {tag} payload byte count overflows"
                     ));
+                };
+                if payload_bytes > (full_len as u64) || payload_bytes > budget.max_live_bytes {
+                    return Some(format!(
+                        "DNG OpcodeList tag {tag} count {payload_bytes} exceeds file/budget bounds"
+                    ));
+                }
+                if payload_bytes < 4 {
+                    return Some(format!(
+                        "DNG OpcodeList tag {tag} payload {payload_bytes} is shorter than 4-byte opcode_count header"
+                    ));
+                }
+                let opcode_count = if payload_bytes == 4 {
+                    let b = head.get(e + 8..e + 12)?;
+                    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                } else {
+                    if val < 8 {
+                        return Some(format!(
+                            "DNG OpcodeList tag {tag} offset {val} overlaps TIFF header"
+                        ));
+                    }
+                    let Some(end) = val.checked_add(payload_bytes) else {
+                        return Some(format!(
+                            "DNG OpcodeList tag {tag} payload offset/length overflows"
+                        ));
+                    };
+                    if end > full_len as u64 {
+                        return Some(format!(
+                            "DNG OpcodeList tag {tag} payload end {end} exceeds file length {full_len}"
+                        ));
+                    }
+                    usize::try_from(val)
+                        .ok()
+                        .and_then(|off| off.checked_add(4).and_then(|hi| head.get(off..hi)))
+                        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                };
+                if let Some(opcode_count) = opcode_count {
+                    let min_needed = u64::from(opcode_count).saturating_mul(16).saturating_add(4);
+                    if min_needed > payload_bytes {
+                        return Some(format!(
+                            "DNG OpcodeList tag {tag} opcode_count {opcode_count} requires {min_needed} bytes, exceeding payload {payload_bytes}"
+                        ));
+                    }
                 }
             }
         }
@@ -1628,5 +1679,99 @@ mod tests {
             "B7 ISOBMFF bomb must be rejected: {b7_res:?}"
         );
         assert!(b7_res.abort_peak_bytes < 65_536);
+    }
+
+    #[test]
+    fn check_adversarial_budget_enforces_dng_opcode_list_bounds() {
+        let budget = ResourceBudget {
+            max_live_bytes: 134_217_728,
+            max_total_bytes: 536_870_912,
+            max_bytes_read: None,
+            max_wall_ms: 1000,
+            max_scans: None,
+            max_frames: None,
+        };
+
+        let make_dng = |le: bool,
+                        tag: u16,
+                        field_type: u16,
+                        count: u32,
+                        raw_val: [u8; 4],
+                        tail: &[u8]|
+         -> Vec<u8> {
+            let mut buf = Vec::new();
+            let put_u16 = |b: &mut Vec<u8>, v: u16| {
+                b.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+            };
+            let put_u32 = |b: &mut Vec<u8>, v: u32| {
+                b.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+            };
+            buf.extend_from_slice(if le { b"II" } else { b"MM" });
+            put_u16(&mut buf, 42);
+            put_u32(&mut buf, 8); // IFD0 offset
+            put_u16(&mut buf, 1); // 1 entry
+            put_u16(&mut buf, tag);
+            put_u16(&mut buf, field_type);
+            put_u32(&mut buf, count);
+            buf.extend_from_slice(&raw_val);
+            put_u32(&mut buf, 0); // next IFD
+            buf.extend_from_slice(tail); // starts at offset 26
+            buf
+        };
+
+        for (le, tag) in [(true, 51008u16), (false, 51009u16), (true, 51022u16)] {
+            // 0..=3 byte truncated OpcodeList must be rejected.
+            for short_len in 0..=3u32 {
+                let dng = make_dng(le, tag, 7, short_len, [0; 4], &[]);
+                let res = check_adversarial_budget(&dng, "dng", &budget);
+                assert!(
+                    res.rejected,
+                    "tag {tag} len {short_len} must be rejected: {res:?}"
+                );
+            }
+
+            // Inline 4-byte OpcodeList with BE opcode_count == 0 is valid.
+            let empty_inline = make_dng(le, tag, 7, 4, 0u32.to_be_bytes(), &[]);
+            let res = check_adversarial_budget(&empty_inline, "dng", &budget);
+            assert!(!res.rejected, "empty inline tag {tag} must pass: {res:?}");
+
+            // Inline 4-byte OpcodeList with BE opcode_count == 1 needs 20 bytes -> reject.
+            let bad_inline = make_dng(le, tag, 7, 4, 1u32.to_be_bytes(), &[]);
+            let res = check_adversarial_budget(&bad_inline, "dng", &budget);
+            assert!(
+                res.rejected,
+                "inline tag {tag} count=1 must be rejected: {res:?}"
+            );
+
+            // Out-of-line offset encoding helper (tail starts at offset 26).
+            let enc_off = |off: u32| {
+                if le {
+                    off.to_le_bytes()
+                } else {
+                    off.to_be_bytes()
+                }
+            };
+
+            // Out-of-line offset overlapping TIFF header (< 8) or past EOF -> reject.
+            let hdr_overlap = make_dng(le, tag, 7, 8, enc_off(4), &[0u8; 8]);
+            assert!(check_adversarial_budget(&hdr_overlap, "dng", &budget).rejected);
+            let oob = make_dng(le, tag, 7, 20, enc_off(26), &[0u8; 19]);
+            assert!(check_adversarial_budget(&oob, "dng", &budget).rejected);
+
+            // Field-type width scaling (SHORT = 2 bytes, count 10 -> 20 bytes > 10-byte tail).
+            let typed_oob = make_dng(le, tag, 3, 10, enc_off(26), &[0u8; 10]);
+            assert!(check_adversarial_budget(&typed_oob, "dng", &budget).rejected);
+
+            // Out-of-line 20-byte payload: opcode_count == 1 passes (4 + 16), 2 rejects (4 + 32).
+            let mut ok_tail = [0u8; 20];
+            ok_tail[..4].copy_from_slice(&1u32.to_be_bytes());
+            let ok_ool = make_dng(le, tag, 7, 20, enc_off(26), &ok_tail);
+            assert!(!check_adversarial_budget(&ok_ool, "dng", &budget).rejected);
+
+            let mut bad_tail = [0u8; 20];
+            bad_tail[..4].copy_from_slice(&2u32.to_be_bytes());
+            let bad_ool = make_dng(le, tag, 7, 20, enc_off(26), &bad_tail);
+            assert!(check_adversarial_budget(&bad_ool, "dng", &budget).rejected);
+        }
     }
 }

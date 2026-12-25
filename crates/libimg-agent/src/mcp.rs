@@ -246,6 +246,7 @@ pub fn run_mcp_stdio(
             write_line(&mut writer, &resp)?;
             continue;
         }
+        drop(raw_val);
 
         // Re-parse `trimmed` (not `raw_val`) to preserve duplicate-key
         // rejection on `JsonRpcRequest`'s top-level fields.

@@ -721,8 +721,8 @@ pub fn invert(mask: &Mask, budget: &ResourceBudget) -> ImgResult<Mask> {
             if matches!(tag.state(), TileState::PartialBinary) {
                 let row_mask = row_valid_mask(vw);
                 let tile = &mut binary_slab[tag.slab_index()];
-                for ly in 0..(vh as usize) {
-                    tile.rows[ly] = (!tile.rows[ly]) & row_mask;
+                for row in tile.rows.iter_mut().take(vh as usize) {
+                    *row = (!*row) & row_mask;
                 }
             }
         }

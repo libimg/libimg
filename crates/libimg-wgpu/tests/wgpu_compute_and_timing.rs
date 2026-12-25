@@ -439,8 +439,8 @@ fn sparse_masked_lerp_skips_empty_tiles_and_matches_cpu_across_all_tile_tags() {
     let mut b8 = MaskBuilder::new((w, h), AlphaPrecision::U8, &budget).unwrap();
     b8.set_full(1, 0);
     let mut bits = BinaryTile::EMPTY;
-    for k in 0..64usize {
-        bits.rows[k] = 0xA5A5_5A5A_F0F0_0F0Fu64.rotate_left((k % 13) as u32);
+    for (k, row) in bits.rows.iter_mut().enumerate() {
+        *row = 0xA5A5_5A5A_F0F0_0F0Fu64.rotate_left((k % 13) as u32);
     }
     b8.set_binary(0, 1, bits).unwrap();
     b8.set_binary(3, 1, bits).unwrap();
