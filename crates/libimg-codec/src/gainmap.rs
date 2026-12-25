@@ -1,11 +1,10 @@
 //! Bounded, zero-`unsafe` ISO/TS 21496-1 and UltraHDR gain-map types, parsers, and
 //! JPEG APP1/APP2/MPF inspection helpers.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-#[cfg(feature = "jpeg")]
-use libimg_core::ResourceBudget;
-use libimg_core::{ImgError, ImgResult};
+use libimg_core::{ImgError, ImgResult, ResourceBudget};
 use libimg_io::SafeCursor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -161,6 +160,15 @@ pub struct Iso21496Metadata {
 /// zero denominators, or zero `gamma_n` with [`ImgError::MalformedContainer`].
 pub fn parse_iso_21496_1(bytes: &[u8]) -> ImgResult<Iso21496Metadata> {
     let mut cur = SafeCursor::new(bytes);
+    if bytes.len() >= 2 {
+        let minimum_version = u16::from_be_bytes([bytes[0], bytes[1]]);
+        if minimum_version != 0 {
+            return Err(ImgError::unsupported(
+                format!("unsupported ISO 21496-1 minimum_version {minimum_version}"),
+                Some(0),
+            ));
+        }
+    }
     if bytes.len() < 21 {
         return Err(ImgError::malformed_bounds(
             "ISO 21496-1 gain-map metadata shorter than 21-byte header",
@@ -171,12 +179,6 @@ pub fn parse_iso_21496_1(bytes: &[u8]) -> ImgResult<Iso21496Metadata> {
     }
     let minimum_version = cur.read_u16_be()?;
     let writer_version = cur.read_u16_be()?;
-    if minimum_version != 0 {
-        return Err(ImgError::unsupported(
-            format!("unsupported ISO 21496-1 minimum_version {minimum_version}"),
-            Some(0),
-        ));
-    }
     let flags = cur.read_u8()?;
     let is_multichannel = (flags & 0x80) != 0;
     let use_base_color_space = (flags & 0x40) != 0;
@@ -464,35 +466,45 @@ pub(crate) fn build_mpf_app2_segment(
     buf
 }
 
-/// Zero-allocation check for whether a secondary JPEG's leading APP markers signal a gain map.
-pub(crate) fn jpeg_header_signals_gain_map(jpeg: &[u8], max_markers: u32) -> bool {
+/// Zero-allocation check for whether a secondary JPEG's leading APP markers signal a gain map,
+/// charging every inspected marker and byte against shared caller-supplied budgets.
+fn jpeg_header_signals_gain_map(
+    jpeg: &[u8],
+    remaining_markers: &mut u32,
+    remaining_bytes: &mut u64,
+) -> bool {
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return false;
     }
     let mut pos = 2usize;
-    let mut seen = 0u32;
-    while pos + 1 < jpeg.len() && seen < max_markers {
+    while pos + 1 < jpeg.len() && *remaining_markers > 0 && *remaining_bytes > 0 {
         if jpeg[pos] != 0xFF {
             return false;
         }
         while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            if *remaining_bytes == 0 {
+                return false;
+            }
+            *remaining_bytes -= 1;
             pos += 1;
         }
-        if pos >= jpeg.len() {
+        if pos >= jpeg.len() || *remaining_bytes == 0 {
             return false;
         }
         let marker = jpeg[pos];
+        *remaining_bytes -= 1;
         pos += 1;
+        *remaining_markers -= 1;
         if marker == 0xDA || marker == 0xD9 {
             return false;
         }
         if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
             continue;
         }
-        seen += 1;
-        if pos + 2 > jpeg.len() {
+        if pos + 2 > jpeg.len() || *remaining_bytes < 2 {
             return false;
         }
+        *remaining_bytes -= 2;
         let seg_len = usize::from(u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]));
         if seg_len < 2 {
             return false;
@@ -505,18 +517,108 @@ pub(crate) fn jpeg_header_signals_gain_map(jpeg: &[u8], max_markers: u32) -> boo
             return false;
         }
         let payload = &jpeg[payload_start..payload_end];
-        if marker == 0xE2 && payload.starts_with(ISO_21496_1_URN) {
-            return true;
-        }
-        if marker == 0xE1
-            && let Some(xmp) = payload.strip_prefix(JPEG_XMP_PREFIX)
-            && xmp_indicates_gain_map(xmp)
-        {
-            return true;
+        if marker == 0xE2 {
+            let prefix_len = payload.len().min(ISO_21496_1_URN.len()) as u64;
+            if *remaining_bytes < prefix_len {
+                return false;
+            }
+            *remaining_bytes -= prefix_len;
+            if payload.starts_with(ISO_21496_1_URN) {
+                return true;
+            }
+        } else if marker == 0xE1 {
+            let prefix_len = payload.len().min(JPEG_XMP_PREFIX.len()) as u64;
+            if *remaining_bytes < prefix_len {
+                return false;
+            }
+            *remaining_bytes -= prefix_len;
+            if let Some(xmp) = payload.strip_prefix(JPEG_XMP_PREFIX) {
+                let xmp_len = xmp.len() as u64;
+                if xmp_len <= *remaining_bytes {
+                    *remaining_bytes -= xmp_len;
+                    if xmp_indicates_gain_map(xmp) {
+                        return true;
+                    }
+                }
+            }
         }
         pos = payload_end;
     }
     false
+}
+
+/// Candidate result from scanning MPF secondary entries (`entries[1..]`).
+pub(crate) struct MpfSecondaryScan<'a> {
+    pub signaled: Option<(u64, &'a [u8])>,
+    #[cfg(feature = "jpeg")]
+    pub first_unsignaled: Option<(u64, &'a [u8])>,
+    #[cfg(feature = "jpeg")]
+    pub first_oob_err: Option<ImgError>,
+}
+
+/// Scan `entries[1..]` for the first in-bounds secondary JPEG whose leading APP markers signal a
+/// gain map. Deduplicates repeated `(abs_offset, size)` spans and bounds cumulative inspected
+/// markers (`budget.max_ifd_entries`) and bytes (`min(src.len(), max(max_metadata_bytes, 64 KiB))`)
+/// so repeated/overlapping MPF entries cannot trigger `O(N^2)` scanning.
+pub(crate) fn find_mpf_gain_map_secondary<'a>(
+    src: &'a [u8],
+    eoi_end: u64,
+    entries: &[MpfEntry],
+    budget: &ResourceBudget,
+) -> MpfSecondaryScan<'a> {
+    let mut rem_markers = budget.max_ifd_entries;
+    let mut rem_bytes = (src.len() as u64).min(budget.max_metadata_bytes.max(65_536));
+    let dedup = entries.len() > 2;
+    let mut seen_spans: BTreeSet<(u64, u32)> = BTreeSet::new();
+    let mut out = MpfSecondaryScan {
+        signaled: None,
+        #[cfg(feature = "jpeg")]
+        first_unsignaled: None,
+        #[cfg(feature = "jpeg")]
+        first_oob_err: None,
+    };
+
+    for entry in entries.iter().skip(1) {
+        if entry.size == 0 {
+            continue;
+        }
+        let Some(end) = entry.abs_offset.checked_add(u64::from(entry.size)) else {
+            #[cfg(feature = "jpeg")]
+            if out.first_oob_err.is_none() {
+                out.first_oob_err = Some(ImgError::overflow(
+                    "mpf_secondary_end",
+                    Some(entry.abs_offset),
+                    Some(u64::from(entry.size)),
+                ));
+            }
+            continue;
+        };
+        if entry.abs_offset < eoi_end || end > src.len() as u64 {
+            #[cfg(feature = "jpeg")]
+            if out.first_oob_err.is_none() {
+                out.first_oob_err = Some(ImgError::malformed_bounds(
+                    "JPEG MPF gain-map secondary image overlaps primary or exceeds file bounds",
+                    Some(entry.abs_offset),
+                    src.len() as u64,
+                    end,
+                ));
+            }
+            continue;
+        }
+        if dedup && !seen_spans.insert((entry.abs_offset, entry.size)) {
+            continue;
+        }
+        let sec_slice = &src[entry.abs_offset as usize..end as usize];
+        if jpeg_header_signals_gain_map(sec_slice, &mut rem_markers, &mut rem_bytes) {
+            out.signaled = Some((entry.abs_offset, sec_slice));
+            break;
+        }
+        #[cfg(feature = "jpeg")]
+        if out.first_unsignaled.is_none() {
+            out.first_unsignaled = Some((entry.abs_offset, sec_slice));
+        }
+    }
+    out
 }
 
 /// Borrowed metadata segments discovered in a single JPEG bitstream (up to its `EOI`).
@@ -681,110 +783,96 @@ pub(crate) fn extract_jpeg_gain_map(
         return Ok(None);
     }
 
-    for entry in entries.iter().skip(1) {
-        if entry.size == 0 {
-            continue;
+    // Prefer the first in-bounds secondary entry that explicitly signals a gain map (so 3+ entry
+    // MPF JPEGs with a leading thumbnail/depth map do not pick the wrong entry). Only when
+    // `primary_signals` is true and no entry signaled do we surface an OOB error or fall back to
+    // the first unsignaled secondary entry.
+    let mpf_scan = find_mpf_gain_map_secondary(src, primary.eoi_end as u64, &entries, budget);
+    let (sec_offset, sec_slice) = if let Some(hit) = mpf_scan.signaled {
+        hit
+    } else if primary_signals {
+        if let Some(err) = mpf_scan.first_oob_err {
+            return Err(err);
         }
-        let end = entry
-            .abs_offset
-            .checked_add(u64::from(entry.size))
-            .ok_or_else(|| {
-                ImgError::overflow(
-                    "mpf_secondary_end",
-                    Some(entry.abs_offset),
-                    Some(u64::from(entry.size)),
-                )
-            })?;
-        if entry.abs_offset < primary.eoi_end as u64 || end > src.len() as u64 {
-            if primary_signals {
-                return Err(ImgError::malformed_bounds(
-                    "JPEG MPF gain-map secondary image overlaps primary or exceeds file bounds",
-                    Some(entry.abs_offset),
-                    src.len() as u64,
-                    end,
-                ));
-            }
-            continue;
-        }
-        let sec_slice = &src[entry.abs_offset as usize..end as usize];
-        let sec_signals = jpeg_header_signals_gain_map(sec_slice, budget.max_ifd_entries);
-        if !sec_signals && !primary_signals {
-            continue;
-        }
+        let Some(fallback) = mpf_scan.first_unsignaled else {
+            return Ok(None);
+        };
+        fallback
+    } else {
+        return Ok(None);
+    };
 
-        // Enforce chunk, container preflight (dimensions/live bytes/metadata), and cumulative
-        // live-byte + metadata budgets BEFORE copying the secondary gain-map image.
-        let sec_len = sec_slice.len() as u64;
-        budget.check_chunk_bytes(sec_len)?;
-        let sec_report = crate::preflight::check_container_preflight(sec_slice, budget)?;
-        if sec_report.container != crate::ContainerKind::Jpeg {
-            return Err(ImgError::malformed(
-                "JPEG MPF gain-map secondary image is not a JPEG container",
-                Some(entry.abs_offset),
+    // Enforce chunk, container preflight (dimensions/live bytes/metadata), and cumulative
+    // live-byte + metadata budgets BEFORE copying the secondary gain-map image.
+    let sec_len = sec_slice.len() as u64;
+    budget.check_chunk_bytes(sec_len)?;
+    let sec_report = crate::preflight::check_container_preflight(sec_slice, budget)?;
+    if sec_report.container != crate::ContainerKind::Jpeg {
+        return Err(ImgError::malformed(
+            "JPEG MPF gain-map secondary image is not a JPEG container",
+            Some(sec_offset),
+        ));
+    }
+    let sec_scan = scan_jpeg_metadata(sec_slice, budget)?;
+
+    // Prefer full ISO 21496-1 metadata from the secondary JPEG; fall back to primary if it
+    // carries a full payload (not merely the 4-byte version-only primary stub).
+    let iso_bytes = sec_scan
+        .iso_21496
+        .or_else(|| primary.iso_21496.filter(|b| b.len() > 4));
+    if let Some(iso) = iso_bytes {
+        let _ = parse_iso_21496_1(iso)?;
+    } else if let Some(stub) = primary.iso_21496 {
+        if stub.len() < 4 {
+            return Err(ImgError::malformed_bounds(
+                "JPEG primary ISO 21496-1 APP2 version header shorter than 4 bytes",
+                None,
+                4,
+                stub.len() as u64,
             ));
         }
-        let sec_scan = scan_jpeg_metadata(sec_slice, budget)?;
-
-        // Prefer full ISO 21496-1 metadata from the secondary JPEG; fall back to primary if it
-        // carries a full payload (not merely the 4-byte version-only primary stub).
-        let iso_bytes = sec_scan
-            .iso_21496
-            .or_else(|| primary.iso_21496.filter(|b| b.len() > 4));
-        if let Some(iso) = iso_bytes {
-            let _ = parse_iso_21496_1(iso)?;
-        } else if let Some(stub) = primary.iso_21496 {
-            if stub.len() < 4 {
-                return Err(ImgError::malformed_bounds(
-                    "JPEG primary ISO 21496-1 APP2 version header shorter than 4 bytes",
-                    None,
-                    4,
-                    stub.len() as u64,
-                ));
-            }
-            let min_ver = u16::from_be_bytes([stub[0], stub[1]]);
-            if min_ver != 0 {
-                return Err(ImgError::unsupported(
-                    format!("unsupported ISO 21496-1 minimum_version {min_ver}"),
-                    None,
-                ));
-            }
+        let min_ver = u16::from_be_bytes([stub[0], stub[1]]);
+        if min_ver != 0 {
+            return Err(ImgError::unsupported(
+                format!("unsupported ISO 21496-1 minimum_version {min_ver}"),
+                None,
+            ));
         }
-        let xmp_bytes = sec_scan.gain_map_xmp;
-        let primary_xmp_bytes = primary.gain_map_xmp;
-        let kind = if iso_bytes.is_some() || primary.iso_21496.is_some() {
-            GainMapKind::Iso21496
-        } else if xmp_bytes.is_some() || primary_xmp_bytes.is_some() {
-            GainMapKind::UltraHdrXmp
-        } else {
-            continue;
-        };
-
-        let gm_meta_bytes = (iso_bytes.map_or(0, <[u8]>::len) as u64)
-            .checked_add(xmp_bytes.map_or(0, <[u8]>::len) as u64)
-            .and_then(|v| v.checked_add(primary_xmp_bytes.map_or(0, <[u8]>::len) as u64))
-            .ok_or_else(|| ImgError::overflow("jpeg_gainmap_meta_bytes", None, None))?;
-        let total_meta = prior_meta_bytes
-            .checked_add(gm_meta_bytes)
-            .ok_or_else(|| ImgError::overflow("jpeg_total_meta_bytes", None, None))?;
-        budget.check_metadata_bytes(total_meta)?;
-
-        let total_live = held_live_bytes
-            .checked_add(sec_len)
-            .and_then(|v| v.checked_add(gm_meta_bytes))
-            .ok_or_else(|| ImgError::overflow("jpeg_gainmap_live_bytes", None, None))?;
-        budget.check_alloc_bytes(total_live)?;
-
-        return Ok(Some(GainMap {
-            kind,
-            image_format: GainMapImageFormat::Jpeg,
-            image_data: Arc::from(sec_slice),
-            width: sec_report.width,
-            height: sec_report.height,
-            iso_21496: iso_bytes.map(Arc::from),
-            xmp: xmp_bytes.map(Arc::from),
-            primary_xmp: primary_xmp_bytes.map(Arc::from),
-            av1c: None,
-        }));
     }
-    Ok(None)
+    let xmp_bytes = sec_scan.gain_map_xmp;
+    let primary_xmp_bytes = primary.gain_map_xmp;
+    let kind = if iso_bytes.is_some() || primary.iso_21496.is_some() {
+        GainMapKind::Iso21496
+    } else if xmp_bytes.is_some() || primary_xmp_bytes.is_some() {
+        GainMapKind::UltraHdrXmp
+    } else {
+        return Ok(None);
+    };
+
+    let gm_meta_bytes = (iso_bytes.map_or(0, <[u8]>::len) as u64)
+        .checked_add(xmp_bytes.map_or(0, <[u8]>::len) as u64)
+        .and_then(|v| v.checked_add(primary_xmp_bytes.map_or(0, <[u8]>::len) as u64))
+        .ok_or_else(|| ImgError::overflow("jpeg_gainmap_meta_bytes", None, None))?;
+    let total_meta = prior_meta_bytes
+        .checked_add(gm_meta_bytes)
+        .ok_or_else(|| ImgError::overflow("jpeg_total_meta_bytes", None, None))?;
+    budget.check_metadata_bytes(total_meta)?;
+
+    let total_live = held_live_bytes
+        .checked_add(sec_len)
+        .and_then(|v| v.checked_add(gm_meta_bytes))
+        .ok_or_else(|| ImgError::overflow("jpeg_gainmap_live_bytes", None, None))?;
+    budget.check_alloc_bytes(total_live)?;
+
+    Ok(Some(GainMap {
+        kind,
+        image_format: GainMapImageFormat::Jpeg,
+        image_data: Arc::from(sec_slice),
+        width: sec_report.width,
+        height: sec_report.height,
+        iso_21496: iso_bytes.map(Arc::from),
+        xmp: xmp_bytes.map(Arc::from),
+        primary_xmp: primary_xmp_bytes.map(Arc::from),
+        av1c: None,
+    }))
 }

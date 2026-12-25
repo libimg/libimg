@@ -195,6 +195,9 @@ fn is_sequence_container(kind: ContainerKind) -> bool {
 /// Decode all frames or pages of a `GIF`, `PNG`/`APNG`, `WebP`, or `TIFF` container under
 /// `budget`, enforcing `budget.check_frames` and cumulative live-byte caps before allocating
 /// frame buffers.
+///
+/// DNG containers (when the `dng` feature is enabled) are rejected with
+/// [`ImgError::UnsupportedFeature`]; use `decode_dng` instead.
 pub fn decode_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequence> {
     budget.validate()?;
     if src.is_empty() {
@@ -209,7 +212,16 @@ pub fn decode_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequ
         #[cfg(feature = "webp")]
         ContainerKind::Webp => crate::webp_codec::decode_webp_sequence(src, budget),
         #[cfg(feature = "tiff")]
-        ContainerKind::Tiff => crate::tiff_codec::decode_tiff_sequence(src, budget),
+        ContainerKind::Tiff => {
+            #[cfg(feature = "dng")]
+            if libimg_raw::looks_like_dng(src) {
+                return Err(ImgError::unsupported(
+                    "multi-frame decode_frames does not support DNG containers; use decode_dng",
+                    Some(0),
+                ));
+            }
+            crate::tiff_codec::decode_tiff_sequence(src, budget)
+        }
         other => Err(ImgError::unsupported(
             format!(
                 "multi-frame decode_frames does not support container {other:?} (or its codec feature is disabled)"
@@ -323,10 +335,20 @@ pub fn decode_frames_source<S: ByteSource + ?Sized>(
             loop {
                 let cur_len = buf.len() as u64;
                 if cur_len >= max_buf {
+                    // Probe the underlying source directly (matching `stream.rs`) because
+                    // `MeteredSource::read_at` rejects non-empty reads when `remaining == 0`
+                    // before checking for EOF, which would reject exact-budget streams.
+                    let next_req = metered.meter().range_requests().saturating_add(1);
+                    budget.check_range_requests(next_req)?;
                     let mut probe = [0u8; 1];
-                    let got = metered.read_at(cur_len, &mut probe)?;
+                    let got = source.read_at(cur_len, &mut probe)?;
+                    metered.meter().record_read(cur_len, got as u64);
                     if got > 0 {
-                        return Err(ImgError::budget_exceeded(cap_kind, max_buf, cur_len + 1));
+                        return Err(ImgError::budget_exceeded(
+                            cap_kind,
+                            max_buf,
+                            cur_len.saturating_add(1),
+                        ));
                     }
                     break;
                 }

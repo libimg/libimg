@@ -10,7 +10,9 @@ use png::{
     Limits, Transformations,
 };
 
-use crate::exif::{copy_exif_bounded, prepare_exif_for_encode};
+use crate::exif::{
+    copy_exif_bounded, prepare_exif_for_encode, prepare_exif_for_encode_with_budget,
+};
 use crate::sequence::{
     FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount, check_frame_rect,
 };
@@ -633,7 +635,11 @@ pub(crate) fn encode_png_frames_with_budget(
         budget.check_alloc_bytes(canvas_bytes)?;
     }
 
-    let exif = prepare_exif_for_encode(first_spec.exif.as_deref(), first_spec.orientation)?;
+    let exif = prepare_exif_for_encode_with_budget(
+        first_spec.exif.as_deref(),
+        first_spec.orientation,
+        budget,
+    )?;
     let meta_total = (first_spec.color.icc_profile.as_ref().map_or(0, |b| b.len()) as u64)
         .checked_add(exif.as_ref().map_or(0, |b| b.len()) as u64)
         .ok_or_else(|| ImgError::overflow("apng_encode_meta_bytes", None, None))?;

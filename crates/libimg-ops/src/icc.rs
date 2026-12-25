@@ -299,6 +299,17 @@ impl ColorProfile {
             matrix_coefficients: mc,
             full_range: cicp.full_range,
         });
+        // `moxcms::ColorProfile::new_from_cicp` silently returns an empty `basic_rgb_profile()`
+        // (with `red_trc: None`) for reserved/unspecified/unsupported CICP codes.
+        if !profile.is_matrix_shaper() {
+            return Err(ImgError::unsupported(
+                format!(
+                    "unsupported CICP colorimetry (primaries={}, transfer={})",
+                    cicp.color_primaries, cicp.transfer_characteristics
+                ),
+                None,
+            ));
+        }
         Ok(Self {
             origin: ProfileOrigin::Parametric {
                 primaries: cicp.to_primaries(),
@@ -544,8 +555,9 @@ impl ColorProfile {
         if self.space != other.space {
             return false;
         }
-        self.inner.is_matrix_shaper()
-            && other.inner.is_matrix_shaper()
+        self.is_pure_matrix_shaper()
+            && other.is_pure_matrix_shaper()
+            && self.effective_cicp_transfer() == other.effective_cicp_transfer()
             && self.inner.pcs == other.inner.pcs
             && self.inner.red_colorant == other.inner.red_colorant
             && self.inner.green_colorant == other.inner.green_colorant
@@ -558,9 +570,36 @@ impl ColorProfile {
             && self.inner.media_white_point == other.inner.media_white_point
     }
 
+    fn has_lut(&self) -> bool {
+        self.inner.lut_a_to_b_perceptual.is_some()
+            || self.inner.lut_a_to_b_colorimetric.is_some()
+            || self.inner.lut_a_to_b_saturation.is_some()
+            || self.inner.lut_b_to_a_perceptual.is_some()
+            || self.inner.lut_b_to_a_colorimetric.is_some()
+            || self.inner.lut_b_to_a_saturation.is_some()
+    }
+
+    /// Returns `true` only when `moxcms` will take the matrix-shaper path rather than routing a
+    /// hybrid profile through `A2B`/`B2A` LUTs.
+    fn is_pure_matrix_shaper(&self) -> bool {
+        self.inner.is_matrix_shaper() && !self.has_lut()
+    }
+
+    /// Effective CICP transfer characteristic overriding TRC tags under `moxcms`'s default
+    /// `allow_use_cicp_transfer = true` (mirrors `pub(crate)` `has_transfer_curve`).
+    fn effective_cicp_transfer(&self) -> Option<TransferCharacteristics> {
+        self.inner
+            .cicp
+            .map(|c| c.transfer_characteristics)
+            .filter(|&tc| {
+                tc != TransferCharacteristics::Reserved
+                    && tc != TransferCharacteristics::Unspecified
+            })
+    }
+
     fn is_symmetric_matrix_shaper(&self) -> bool {
         self.space == ProfileColorSpace::Rgb
-            && self.inner.is_matrix_shaper()
+            && self.is_pure_matrix_shaper()
             && self.inner.red_trc == self.inner.green_trc
             && self.inner.green_trc == self.inner.blue_trc
     }
@@ -608,12 +647,12 @@ pub fn estimate_color_transform_scratch_bytes(
     } else {
         ICC_GENERAL_TRANSFORM_BYTES
     };
-    let src_extra = if src.inner.is_matrix_shaper() {
+    let src_extra = if src.is_pure_matrix_shaper() {
         0
     } else {
         src.raw_icc_bytes().map_or(0, |b| b.len() as u64)
     };
-    let dst_extra = if dst.inner.is_matrix_shaper() {
+    let dst_extra = if dst.is_pure_matrix_shaper() {
         0
     } else {
         dst.raw_icc_bytes().map_or(0, |b| b.len() as u64)
@@ -999,8 +1038,7 @@ fn unpremul_rgb(px: [f32; 4], premul: bool) -> (f32, f32, f32) {
     }
     let a = sanitize_unit(px[3]);
     if a > 0.0 {
-        let inv = 1.0 / a;
-        (px[0] * inv, px[1] * inv, px[2] * inv)
+        (px[0] / a, px[1] / a, px[2] / a)
     } else {
         (0.0, 0.0, 0.0)
     }

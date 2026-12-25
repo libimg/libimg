@@ -9,7 +9,9 @@ use libimg_core::{
     ImgResult, PixelFormat, ResourceBudget, SampleType, SeekTier,
 };
 
-use crate::exif::{copy_exif_bounded, prepare_exif_for_encode};
+use crate::exif::{
+    copy_exif_bounded, prepare_exif_for_encode, prepare_exif_for_encode_with_budget,
+};
 use crate::sequence::{
     FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount, check_frame_rect,
 };
@@ -425,7 +427,11 @@ pub(crate) fn encode_webp_frames_with_budget(
 
     let first_spec = &sequence.frames[0].image.spec;
     let icc = first_spec.color.icc_profile.as_deref();
-    let exif = prepare_exif_for_encode(first_spec.exif.as_deref(), first_spec.orientation)?;
+    let exif = prepare_exif_for_encode_with_budget(
+        first_spec.exif.as_deref(),
+        first_spec.orientation,
+        budget,
+    )?;
     let meta_total = (icc.map_or(0, <[u8]>::len) as u64)
         .checked_add(exif.as_ref().map_or(0, |e| e.len()) as u64)
         .ok_or_else(|| ImgError::overflow("webp_anim_meta_bytes", None, None))?;

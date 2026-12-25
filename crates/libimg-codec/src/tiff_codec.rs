@@ -12,7 +12,8 @@ use tiff::encoder::{DirectoryEncoder, TiffEncoder, TiffKindStandard};
 use tiff::tags::{ExtraSamples, SampleFormat, Tag, Type};
 
 use crate::exif::{
-    RawTiffTag, TAG_ORIENTATION, extract_tiff_exif_and_orientation, parse_exif_for_tiff_encode,
+    RawTiffTag, TAG_ORIENTATION, estimate_exif_tiff_encode_bytes,
+    extract_tiff_exif_and_orientation, parse_exif_for_tiff_encode,
 };
 use crate::sequence::{ImageFrame, ImageSequence, LoopCount};
 use crate::{ContainerKind, DecodedImage, preflight};
@@ -64,8 +65,10 @@ pub fn decode_tiff_pages(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<D
             cumulative_bytes,
             budget,
         )?;
+        let page_exif_bytes = page.spec.exif.as_ref().map_or(0u64, |b| b.len() as u64);
         cumulative_bytes = cumulative_bytes
             .checked_add(page.data.len() as u64)
+            .and_then(|v| v.checked_add(page_exif_bytes))
             .ok_or_else(|| {
                 ImgError::overflow(
                     "tiff_cumulative_bytes",
@@ -140,25 +143,39 @@ where
     I: Iterator<Item = &'a DecodedImage> + Clone,
 {
     let mut cumulative_out = 0u64;
+    let mut cumulative_meta = 0u64;
     let mut max_scratch = 0u64;
     for image in images.clone() {
         let spec = &image.spec;
         budget.check_spec(spec)?;
         validate_tiff_encode_input(spec, &image.data)?;
         let page_bytes = image.data.len() as u64;
+        let exif_expanded = match spec.exif.as_deref() {
+            Some(exif) => estimate_exif_tiff_encode_bytes(exif, budget)?,
+            None => 0,
+        };
         let meta_bytes = (spec.color.icc_profile.as_ref().map_or(0, |b| b.len()) as u64)
-            .checked_add(spec.exif.as_ref().map_or(0, |b| b.len()) as u64)
+            .checked_add(exif_expanded)
             .ok_or_else(|| ImgError::overflow("tiff_page_meta_bytes", None, None))?;
-        if meta_bytes > 0 {
-            budget.check_metadata_bytes(meta_bytes)?;
+        cumulative_meta = cumulative_meta
+            .checked_add(meta_bytes)
+            .ok_or_else(|| ImgError::overflow("tiff_cumulative_meta_bytes", None, None))?;
+        if cumulative_meta > 0 {
+            budget.check_metadata_bytes(cumulative_meta)?;
         }
         cumulative_out = cumulative_out
             .checked_add(page_bytes)
             .and_then(|v| v.checked_add(meta_bytes))
             .ok_or_else(|| ImgError::overflow("tiff_encode_total_bytes", None, None))?;
-        if spec.format.sample_type != SampleType::U8 {
-            max_scratch = max_scratch.max(page_bytes);
-        }
+        let pixel_scratch = if spec.format.sample_type != SampleType::U8 {
+            page_bytes
+        } else {
+            0
+        };
+        let page_scratch = pixel_scratch
+            .checked_add(exif_expanded)
+            .ok_or_else(|| ImgError::overflow("tiff_encode_scratch_bytes", None, None))?;
+        max_scratch = max_scratch.max(page_scratch);
     }
     let peak = cumulative_out
         .checked_add(max_scratch)
@@ -170,7 +187,7 @@ where
         let mut cur = Cursor::new(&mut out);
         let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
         for image in images {
-            encode_tiff_page(&mut encoder, &image.spec, &image.data)?;
+            encode_tiff_page(&mut encoder, &image.spec, &image.data, budget)?;
         }
     }
     Ok(out)
@@ -182,11 +199,12 @@ where
 /// `Gray32F`, `Rgb32F`, and `Rgba32F`.
 pub fn encode_tiff(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     validate_tiff_encode_input(spec, data)?;
+    let budget = ResourceBudget::default();
     let mut out = Vec::new();
     {
         let mut cur = Cursor::new(&mut out);
         let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
-        encode_tiff_page(&mut encoder, spec, data)?;
+        encode_tiff_page(&mut encoder, spec, data, &budget)?;
     }
     Ok(out)
 }
@@ -272,9 +290,10 @@ fn encode_tiff_page<W: std::io::Write + std::io::Seek>(
     encoder: &mut TiffEncoder<W>,
     spec: &ImageSpec,
     data: &[u8],
+    budget: &ResourceBudget,
 ) -> ImgResult<()> {
     let parsed_exif = match spec.exif.as_deref() {
-        Some(exif) => parse_exif_for_tiff_encode(exif)?,
+        Some(exif) => parse_exif_for_tiff_encode(exif, budget)?,
         None => None,
     };
     let exif_ifd_offset = match parsed_exif.as_ref() {
@@ -591,8 +610,11 @@ fn decode_current_page(
         .icc_profile
         .as_ref()
         .map_or(0u64, |b| b.len() as u64);
+    let mut exif_budget = budget.clone();
+    exif_budget.max_live_bytes = budget.max_live_bytes.saturating_sub(prior_bytes);
     let (exif_orient, exif_blob) =
-        extract_tiff_exif_and_orientation(src, page_index, icc_bytes, budget)?;
+        extract_tiff_exif_and_orientation(src, page_index, icc_bytes, &exif_budget)?;
+    let exif_bytes = exif_blob.as_ref().map_or(0u64, |b| b.len() as u64);
     if spec.orientation.is_none() {
         spec.orientation = exif_orient;
     }
@@ -619,13 +641,16 @@ fn decode_current_page(
         out_bytes
     };
     let page_peak_bytes = out_bytes.max(raw_tiff_bytes);
-    let total_need = prior_bytes.checked_add(page_peak_bytes).ok_or_else(|| {
-        ImgError::overflow(
-            "tiff_cumulative_page_bytes",
-            Some(prior_bytes),
-            Some(page_peak_bytes),
-        )
-    })?;
+    let total_need = prior_bytes
+        .checked_add(exif_bytes)
+        .and_then(|v| v.checked_add(page_peak_bytes))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "tiff_cumulative_page_bytes",
+                Some(prior_bytes),
+                Some(page_peak_bytes),
+            )
+        })?;
     budget.check_alloc_bytes(total_need)?;
 
     let chunk_type = decoder.get_chunk_type();

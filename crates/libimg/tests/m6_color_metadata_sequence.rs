@@ -8,16 +8,17 @@ use std::sync::Arc;
 use libimg::ir::from_rect;
 use libimg::{
     AlphaMode, AlphaPrecision, AvifBitDepth, AvifEncodeOptions, BitDepth, BudgetKind, CfaPattern,
-    ChannelLayout, CodecFormat, ColorInfo, ColorOp, ColorProfile, DecodeCapabilities, DecodedImage,
-    FrameBlend, FrameDisposal, GainMap, GainMapImageFormat, GainMapKind, ImageFrame,
-    ImagePipelineExt, ImageSequence, ImageSpec, ImgContext, ImgError, JPEG_ICC_MAX_CHUNK_BYTES,
-    JpegMetadata, LoopCount, Mask, Orientation, PixelFormat, Primaries, RectU32, ResourceBudget,
-    SampleType, SliceSource, SpatialOp, StreamSource, TransferFn, apply_color_op_rgba_f32,
-    build_minimal_exif_orientation, decode_bytes, decode_dng, decode_frames, decode_frames_source,
-    decode_jpeg, decode_source, develop_dng, embed_jpeg_icc, embed_jpeg_metadata,
-    encode_avif_with_gain_map, encode_avif_with_options, encode_bytes, encode_dng, encode_frames,
-    encode_frames_with_budget, encode_tiff_pages, estimate_color_transform_scratch_bytes,
-    parse_exif_orientation, parse_iso_21496_1, probe, set_exif_orientation, unwrap_heif_exif,
+    ChannelLayout, Cicp, CodecFormat, ColorInfo, ColorOp, ColorProfile, ColorTransform,
+    DecodeCapabilities, DecodedImage, FrameBlend, FrameDisposal, GainMap, GainMapImageFormat,
+    GainMapKind, ImageFrame, ImagePipelineExt, ImageSequence, ImageSpec, ImgContext, ImgError,
+    JPEG_ICC_MAX_CHUNK_BYTES, JpegMetadata, LoopCount, Mask, Orientation, PixelFormat, Primaries,
+    RectU32, ResourceBudget, SampleType, SliceSource, SpatialOp, StreamSource, TransferFn,
+    apply_color_op_rgba_f32, build_minimal_exif_orientation, decode_bytes, decode_dng,
+    decode_frames, decode_frames_source, decode_jpeg, decode_source, develop_dng, embed_jpeg_icc,
+    embed_jpeg_metadata, encode_avif_with_gain_map, encode_avif_with_options, encode_bytes,
+    encode_dng, encode_frames, encode_frames_with_budget, encode_tiff_pages,
+    estimate_color_transform_scratch_bytes, parse_exif_orientation, parse_iso_21496_1, probe,
+    set_exif_orientation, unwrap_heif_exif,
 };
 
 fn encode_baseline_jpeg(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
@@ -1849,4 +1850,541 @@ fn sequence_budget_enforcement_and_unsupported_formats() {
         encode_frames(&seq, CodecFormat::Jpeg),
         Err(ImgError::UnsupportedFeature { .. })
     ));
+}
+
+/// Build a little-endian classic TIFF EXIF blob whose `IFD0` points to an `ExifIFD` (`0x8769`)
+/// holding `tag_count` distinct `BYTE` tags all aliasing `[0..val_len]` (overlapping-tag bomb).
+fn build_overlapping_exif_bomb(tag_count: u16, val_len: u32) -> Vec<u8> {
+    let ifd0_end = 8 + 2 + 12 + 4; // 26
+    let exif_ifd_end = ifd0_end + 2 + usize::from(tag_count) * 12 + 4;
+    let total = exif_ifd_end.max(val_len as usize);
+    let mut out = vec![0u8; total];
+    out[0..2].copy_from_slice(b"II");
+    out[2..4].copy_from_slice(&42u16.to_le_bytes());
+    out[4..8].copy_from_slice(&8u32.to_le_bytes());
+    // IFD0: 1 entry (0x8769 ExifIFD -> offset 26)
+    out[8..10].copy_from_slice(&1u16.to_le_bytes());
+    out[10..12].copy_from_slice(&0x8769u16.to_le_bytes());
+    out[12..14].copy_from_slice(&4u16.to_le_bytes()); // LONG
+    out[14..18].copy_from_slice(&1u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(ifd0_end as u32).to_le_bytes());
+    // ExifIFD: `tag_count` distinct tags (skipping sub-IFD pointer tag 0x014A = 330)
+    out[ifd0_end..ifd0_end + 2].copy_from_slice(&tag_count.to_le_bytes());
+    for (i, next_tag) in (0..usize::from(tag_count)).zip(0x0200u16..) {
+        let off = ifd0_end + 2 + i * 12;
+        out[off..off + 2].copy_from_slice(&next_tag.to_le_bytes());
+        out[off + 2..off + 4].copy_from_slice(&1u16.to_le_bytes()); // BYTE
+        out[off + 4..off + 8].copy_from_slice(&val_len.to_le_bytes());
+        out[off + 8..off + 12].copy_from_slice(&0u32.to_le_bytes()); // all alias offset 0
+    }
+    out
+}
+
+/// Build a big-endian JPEG APP2 `MPF\0` segment for a primary image plus arbitrary
+/// `(size, rel_offset_from_mpf_tiff)` secondary entries.
+fn build_multi_mpf_app2(primary_size: u32, secondaries: &[(u32, u32)]) -> Vec<u8> {
+    let num_images = 1 + secondaries.len();
+    let entries_len = num_images * 16;
+    let total_len = 58 + entries_len;
+    let mut buf = vec![0u8; total_len];
+    buf[0..2].copy_from_slice(&[0xFF, 0xE2]);
+    buf[2..4].copy_from_slice(&((total_len - 2) as u16).to_be_bytes());
+    buf[4..8].copy_from_slice(b"MPF\0");
+    buf[8..10].copy_from_slice(b"MM");
+    buf[10..12].copy_from_slice(&42u16.to_be_bytes());
+    buf[12..16].copy_from_slice(&8u32.to_be_bytes());
+    buf[16..18].copy_from_slice(&3u16.to_be_bytes());
+    // 0xB000 MPFVersion
+    buf[18..20].copy_from_slice(&0xB000u16.to_be_bytes());
+    buf[20..22].copy_from_slice(&7u16.to_be_bytes());
+    buf[22..26].copy_from_slice(&4u32.to_be_bytes());
+    buf[26..30].copy_from_slice(b"0100");
+    // 0xB001 NumberOfImages
+    buf[30..32].copy_from_slice(&0xB001u16.to_be_bytes());
+    buf[32..34].copy_from_slice(&4u16.to_be_bytes());
+    buf[34..38].copy_from_slice(&1u32.to_be_bytes());
+    buf[38..42].copy_from_slice(&(num_images as u32).to_be_bytes());
+    // 0xB002 MPEntry
+    buf[42..44].copy_from_slice(&0xB002u16.to_be_bytes());
+    buf[44..46].copy_from_slice(&7u16.to_be_bytes());
+    buf[46..50].copy_from_slice(&(entries_len as u32).to_be_bytes());
+    buf[50..54].copy_from_slice(&50u32.to_be_bytes());
+    // Entry 0 (primary)
+    buf[58..62].copy_from_slice(&0x2003_0000u32.to_be_bytes());
+    buf[62..66].copy_from_slice(&primary_size.to_be_bytes());
+    for (idx, &(size, rel_off)) in secondaries.iter().enumerate() {
+        let base = 58 + (idx + 1) * 16;
+        buf[base + 4..base + 8].copy_from_slice(&size.to_be_bytes());
+        buf[base + 8..base + 12].copy_from_slice(&rel_off.to_be_bytes());
+    }
+    buf
+}
+
+fn inject_jpeg_app(jpeg: &[u8], marker: u8, prefix: &[u8], body: &[u8]) -> Vec<u8> {
+    let seg_len = (2 + prefix.len() + body.len()) as u16;
+    let mut out = Vec::with_capacity(jpeg.len() + 2 + usize::from(seg_len));
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&[0xFF, marker]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(body);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn exif_overlapping_tag_bomb_subifd_strip_and_malformed_orientation_replace() {
+    let strict = ResourceBudget::strict();
+
+    // (a) 1x1 PNG with a 4 MiB overlapping-tag eXIf (2,047 * 4_000_000 ~= 8 GiB > u32::MAX)
+    //     decodes under strict budget, then fails closed with BudgetExceeded(MetadataBytes)
+    //     on unbudgeted encode_tiff (and 1,000 * 65_000 ~= 65 MiB fails under strict too).
+    let mut img = make_solid_rgba8(1, 1, [10, 20, 30, 255]);
+    img.spec.exif = Some(Arc::from(build_overlapping_exif_bomb(2_047, 4_000_000)));
+    let png = encode_bytes(&img, CodecFormat::Png).unwrap();
+    let decoded = ImgContext::new(strict.clone())
+        .unwrap()
+        .decode_bytes(&png)
+        .expect("PNG decode only copies raw 4 MiB eXIf");
+    assert!(matches!(
+        encode_bytes(&decoded, CodecFormat::Tiff),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+
+    let mut img_64k = make_solid_rgba8(1, 1, [10, 20, 30, 255]);
+    img_64k.spec.exif = Some(Arc::from(build_overlapping_exif_bomb(1_000, 65_000)));
+    let seq_64k = ImageSequence::from_frames(vec![ImageFrame::new(img_64k)]).unwrap();
+    assert!(matches!(
+        encode_frames_with_budget(&seq_64k, CodecFormat::Tiff, &strict),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+
+    // (b) Caller's tight budget (not ResourceBudget::default()) is enforced on expanded EXIF
+    //     and cumulatively across multi-page TIFF encodes.
+    let mut small_bomb = make_solid_rgba8(1, 1, [1, 2, 3, 255]);
+    small_bomb.spec.exif = Some(Arc::from(build_overlapping_exif_bomb(10, 4_000))); // ~40 KiB
+    let tight = ResourceBudget {
+        max_metadata_bytes: 16_384,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        encode_frames_with_budget(
+            &ImageSequence::from_frames(vec![ImageFrame::new(small_bomb)]).unwrap(),
+            CodecFormat::Tiff,
+            &tight,
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+
+    let mut page_a = make_solid_rgba8(1, 1, [1, 2, 3, 255]);
+    page_a.spec.exif = Some(Arc::from(build_rich_exif(Some(1), &vec![b'A'; 10_000])));
+    let page_b = page_a.clone();
+    assert!(matches!(
+        encode_frames_with_budget(
+            &ImageSequence::from_frames(vec![ImageFrame::new(page_a), ImageFrame::new(page_b)])
+                .unwrap(),
+            CodecFormat::Tiff,
+            &tight,
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+
+    // (c) Dangling nested sub-IFD pointers (0x014A, 0x8769, 0x8825, 0xA005) inside ExifIFD are
+    //     stripped when repacked into TIFF so preflight + decode succeed cleanly.
+    let ptr_tags: [u16; 4] = [0x014A, 0x8769, 0x8825, 0xA005];
+    let mut exif_dangling = Vec::new();
+    exif_dangling.extend_from_slice(b"II");
+    exif_dangling.extend_from_slice(&42u16.to_le_bytes());
+    exif_dangling.extend_from_slice(&8u32.to_le_bytes());
+    exif_dangling.extend_from_slice(&1u16.to_le_bytes());
+    exif_dangling.extend_from_slice(&0x8769u16.to_le_bytes());
+    exif_dangling.extend_from_slice(&4u16.to_le_bytes());
+    exif_dangling.extend_from_slice(&1u32.to_le_bytes());
+    exif_dangling.extend_from_slice(&26u32.to_le_bytes());
+    exif_dangling.extend_from_slice(&0u32.to_le_bytes());
+    // ExifIFD: 4 dangling sub-IFD pointers + 1 benign ColorSpace (0xA001 = 1)
+    exif_dangling.extend_from_slice(&5u16.to_le_bytes());
+    for tag in [0x014Au16, 0x8769, 0x8825, 0xA001, 0xA005] {
+        exif_dangling.extend_from_slice(&tag.to_le_bytes());
+        if ptr_tags.contains(&tag) {
+            exif_dangling.extend_from_slice(&4u16.to_le_bytes()); // LONG
+            exif_dangling.extend_from_slice(&1u32.to_le_bytes());
+            exif_dangling.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        } else {
+            exif_dangling.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+            exif_dangling.extend_from_slice(&1u32.to_le_bytes());
+            exif_dangling.extend_from_slice(&1u16.to_le_bytes());
+            exif_dangling.extend_from_slice(&[0, 0]);
+        }
+    }
+    exif_dangling.extend_from_slice(&0u32.to_le_bytes());
+    let mut img_dangling = make_solid_rgba8(2, 2, [4, 5, 6, 255]);
+    img_dangling.spec.exif = Some(Arc::from(exif_dangling));
+    let tiff = encode_bytes(&img_dangling, CodecFormat::Tiff).expect("encode TIFF");
+    let dec_tiff = decode_bytes(&tiff).expect("preflight + decode TIFF without dangling sub-IFDs");
+    let repacked = dec_tiff.exif().expect("benign ExifIFD preserved");
+    assert!(!contains_subslice(repacked, &0xDEAD_BEEFu32.to_le_bytes()));
+
+    // (d) set_exif_orientation replaces a malformed existing 0x0112 (count = 2) instead of
+    //     inserting a duplicate behind it.
+    let mut malformed = build_exif_with_orientation(6, false, false);
+    malformed[14..18].copy_from_slice(&2u32.to_le_bytes()); // count = 2 (invalid)
+    assert_eq!(parse_exif_orientation(&malformed, 64), None);
+    let fixed = set_exif_orientation(
+        &malformed,
+        Orientation::Rotate270,
+        &ResourceBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        parse_exif_orientation(&fixed, 64),
+        Some(Orientation::Rotate270)
+    );
+}
+
+#[test]
+fn jpeg_gainmap_multi_entry_mpf_dedup_strip_and_iso_version_order() {
+    const ISO_URN: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+    const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    let budget = ResourceBudget::default();
+
+    let base_primary = encode_baseline_jpeg(8, 8, &[128u8; 8 * 8 * 3]);
+    let thumb_jpeg = encode_baseline_jpeg(4, 4, &[20u8; 4 * 4 * 3]);
+    let iso_full = build_iso_21496_payload(false, true);
+    let gm_base = encode_baseline_jpeg(6, 6, &[220u8; 6 * 6 * 3]);
+    let gm_iso_jpeg = inject_jpeg_app(&gm_base, 0xE2, ISO_URN, &iso_full);
+
+    let assemble_mpf = |primary_with_sig: &[u8], blobs: &[&[u8]]| -> Vec<u8> {
+        let mpf_len = 58 + (1 + blobs.len()) * 16;
+        let primary_size = primary_with_sig.len() + mpf_len;
+        let mpf_tiff_base = 2 + 8; // MPF inserted immediately after SOI
+        let mut cursor = primary_size;
+        let mut secs = Vec::with_capacity(blobs.len());
+        for b in blobs {
+            secs.push((b.len() as u32, (cursor - mpf_tiff_base) as u32));
+            cursor += b.len();
+        }
+        let mpf = build_multi_mpf_app2(primary_size as u32, &secs);
+        let mut out = Vec::with_capacity(cursor);
+        out.extend_from_slice(&primary_with_sig[..2]);
+        out.extend_from_slice(&mpf);
+        out.extend_from_slice(&primary_with_sig[2..]);
+        for b in blobs {
+            out.extend_from_slice(b);
+        }
+        out
+    };
+
+    // (a) 3-entry MPF: [primary w/ 4-byte ISO stub, unsignaled thumbnail JPEG, ISO gain-map JPEG]
+    let primary_stub = inject_jpeg_app(&base_primary, 0xE2, ISO_URN, &[0, 0, 0, 0]);
+    let mpf3_iso = assemble_mpf(&primary_stub, &[&thumb_jpeg, &gm_iso_jpeg]);
+    let dec = decode_jpeg(&mpf3_iso, &budget).expect("decode 3-entry ISO MPF");
+    let gm = dec.gain_map().expect("gain map present");
+    assert_eq!(gm.kind, GainMapKind::Iso21496);
+    assert_eq!((gm.width, gm.height), (Some(6), Some(6)));
+    assert_eq!(gm.image_data.as_ref(), gm_iso_jpeg.as_slice());
+    assert_eq!(gm.iso_21496.as_deref(), Some(iso_full.as_slice()));
+
+    // (b) 3-entry MPF: [primary w/ hdrgm XMP, non-JPEG depth blob, hdrgm XMP gain-map JPEG]
+    let hdrgm_xmp =
+        b"<x:xmpmeta xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\"/>";
+    let primary_xmp = inject_jpeg_app(&base_primary, 0xE1, XMP_PREFIX, hdrgm_xmp);
+    let gm_xmp_jpeg = inject_jpeg_app(&gm_base, 0xE1, XMP_PREFIX, hdrgm_xmp);
+    let depth_blob = b"NOT_A_JPEG_DEPTH_MAP_PAYLOAD";
+    let mpf3_xmp = assemble_mpf(&primary_xmp, &[depth_blob, &gm_xmp_jpeg]);
+    let dec_xmp = decode_jpeg(&mpf3_xmp, &budget).expect("decode 3-entry XMP MPF");
+    let gm_xmp = dec_xmp.gain_map().expect("XMP gain map present");
+    assert_eq!(gm_xmp.kind, GainMapKind::UltraHdrXmp);
+    assert_eq!(gm_xmp.image_data.as_ref(), gm_xmp_jpeg.as_slice());
+
+    // (c) 3-entry MPF with primary stub, unsignaled thumbnail, and truncated/OOB entry 2 fails closed.
+    let truncated = &mpf3_iso[..mpf3_iso.len() - 10];
+    assert!(matches!(
+        decode_jpeg(truncated, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // (d) 2,000 duplicate MPF entries aliasing a 60 KiB non-gain-map XMP JPEG followed by a real
+    //     signaled gain-map JPEG are deduplicated/bounded and still locate the gain map.
+    let decoy_xmp = vec![b' '; 60_000];
+    let decoy_jpeg = inject_jpeg_app(&thumb_jpeg, 0xE1, XMP_PREFIX, &decoy_xmp);
+    let dup_count = 2_000usize;
+    let mpf_len = 58 + (1 + dup_count + 1) * 16;
+    let primary_size = base_primary.len() + mpf_len;
+    let mpf_tiff_base = 2 + 8;
+    let decoy_off = (primary_size - mpf_tiff_base) as u32;
+    let gm_off = (primary_size + decoy_jpeg.len() - mpf_tiff_base) as u32;
+    let mut secs = vec![(decoy_jpeg.len() as u32, decoy_off); dup_count];
+    secs.push((gm_iso_jpeg.len() as u32, gm_off));
+    let mpf = build_multi_mpf_app2(primary_size as u32, &secs);
+    let mut mpf_dup = Vec::with_capacity(primary_size + decoy_jpeg.len() + gm_iso_jpeg.len());
+    mpf_dup.extend_from_slice(&base_primary[..2]);
+    mpf_dup.extend_from_slice(&mpf);
+    mpf_dup.extend_from_slice(&base_primary[2..]);
+    mpf_dup.extend_from_slice(&decoy_jpeg);
+    mpf_dup.extend_from_slice(&gm_iso_jpeg);
+    assert!(probe(&mpf_dup).unwrap().has_gain_map);
+    let dec_dup = decode_jpeg(&mpf_dup, &budget).unwrap();
+    assert_eq!(
+        dec_dup.gain_map().unwrap().image_data.as_ref(),
+        gm_iso_jpeg.as_slice()
+    );
+
+    // (e) embed_jpeg_metadata with gain_map: None strips stale ISO 21496-1 APP2 and hdrgm XMP.
+    for container in [&mpf3_iso, &mpf3_xmp] {
+        let stripped = embed_jpeg_metadata(container, &JpegMetadata::default(), &budget).unwrap();
+        assert!(!probe(&stripped).unwrap().has_gain_map);
+        assert!(
+            decode_jpeg(&stripped, &budget)
+                .unwrap()
+                .gain_map()
+                .is_none()
+        );
+    }
+
+    // (f) parse_iso_21496_1 reports UnsupportedFeature for minimum_version != 0 even when < 21 B.
+    assert!(matches!(
+        parse_iso_21496_1(&[0x00, 0x01, 0x00, 0x01]),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+    assert!(matches!(
+        parse_iso_21496_1(&[0x00, 0x00, 0x00, 0x00]),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+}
+
+#[test]
+fn icc_hybrid_lut_cicp_transfer_equivalence_reserved_cicp_and_subnormal_alpha() {
+    let budget = ResourceBudget::default();
+
+    // (a) Identical fallback matrix/TRC/white-point, differing only in CICP transfer (Linear vs Srgb).
+    let mut mox_srgb = moxcms::ColorProfile::new_srgb();
+    mox_srgb.cicp = Some(moxcms::CicpProfile {
+        color_primaries: moxcms::CicpColorPrimaries::Bt709,
+        transfer_characteristics: moxcms::TransferCharacteristics::Srgb,
+        matrix_coefficients: moxcms::MatrixCoefficients::Identity,
+        full_range: true,
+    });
+    let mut mox_linear_cicp = mox_srgb.clone();
+    mox_linear_cicp.cicp = Some(moxcms::CicpProfile {
+        color_primaries: moxcms::CicpColorPrimaries::Bt709,
+        transfer_characteristics: moxcms::TransferCharacteristics::Linear,
+        matrix_coefficients: moxcms::MatrixCoefficients::Identity,
+        full_range: true,
+    });
+    let srgb_bytes = mox_srgb.encode().unwrap();
+    let lin_bytes = mox_linear_cicp.encode().unwrap();
+    let p_srgb = ColorProfile::from_icc(&srgb_bytes, &budget).unwrap();
+    let p_lin = ColorProfile::from_icc(&lin_bytes, &budget).unwrap();
+    assert!(!p_lin.is_equivalent_to(&p_srgb));
+    let xform_cicp = ColorTransform::new(&p_lin, &p_srgb, &budget).unwrap();
+    assert!(!xform_cicp.is_identity());
+
+    let mut lin_img = make_rgba_f32(1, 1, &[[0.5, 0.5, 0.5, 1.0]]);
+    lin_img.spec.color.icc_profile = Some(Arc::from(lin_bytes.as_slice()));
+    let mut px = vec![[0.5f32, 0.5, 0.5, 1.0]];
+    apply_color_op_rgba_f32(
+        &lin_img.spec,
+        &mut px,
+        &ColorOp::ConvertIcc(Arc::from(srgb_bytes.as_slice())),
+        &budget,
+    )
+    .unwrap();
+    // Linear 0.5 encoded to sRGB is ~0.735 (not 0.5 identity).
+    assert!((px[0][0] - 0.735).abs() < 0.01, "got {:?}", px[0]);
+
+    // (b) Hybrid ICC profile sharing identical matrix/TRC/white-point/CICP with sRGB, plus an
+    //     A2B0 (or B2A0) Lut16 CLUT mapping every input to black.
+    let black_lut = moxcms::LutWarehouse::Lut(moxcms::LutDataType {
+        num_input_channels: 3,
+        num_output_channels: 3,
+        num_clut_grid_points: 2,
+        matrix: moxcms::Matrix3d::IDENTITY,
+        num_input_table_entries: 2,
+        num_output_table_entries: 2,
+        input_table: moxcms::LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]),
+        clut_table: moxcms::LutStore::Store16(vec![0u16; 2 * 2 * 2 * 3]),
+        output_table: moxcms::LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]),
+        lut_type: moxcms::LutType::Lut16,
+    });
+    let mut mox_hybrid = mox_srgb.clone();
+    mox_hybrid.lut_a_to_b_perceptual = Some(black_lut.clone());
+    let hybrid_bytes = mox_hybrid.encode().unwrap();
+    let p_hybrid = ColorProfile::from_icc(&hybrid_bytes, &budget).unwrap();
+    assert!(!p_hybrid.is_equivalent_to(&p_srgb));
+    assert!(!p_srgb.is_equivalent_to(&p_hybrid));
+    let scratch = estimate_color_transform_scratch_bytes(&p_hybrid, &p_srgb).unwrap();
+    assert!(
+        scratch >= 2 * 1024 * 1024 + hybrid_bytes.len() as u64,
+        "hybrid scratch {scratch} missing general LUT + raw ICC allowance"
+    );
+    let xform_lut = ColorTransform::new(&p_hybrid, &p_srgb, &budget).unwrap();
+    assert!(!xform_lut.is_identity());
+    let mut hyb_img = make_rgba_f32(1, 1, &[[0.5, 0.5, 0.5, 0.75]]);
+    hyb_img.spec.color.icc_profile = Some(Arc::from(hybrid_bytes.as_slice()));
+    let mut hyb_px = vec![[0.5f32, 0.5, 0.5, 0.75]];
+    apply_color_op_rgba_f32(
+        &hyb_img.spec,
+        &mut hyb_px,
+        &ColorOp::ConvertIcc(Arc::from(srgb_bytes.as_slice())),
+        &budget,
+    )
+    .unwrap();
+    assert!(
+        hyb_px[0][0] < 0.05 && hyb_px[0][1] < 0.05 && hyb_px[0][2] < 0.05,
+        "got {:?}",
+        hyb_px[0]
+    );
+    assert_eq!(hyb_px[0][3], 0.75);
+
+    let mut mox_hybrid_b2a = mox_srgb.clone();
+    mox_hybrid_b2a.lut_b_to_a_perceptual = Some(black_lut);
+    let b2a_bytes = mox_hybrid_b2a.encode().unwrap();
+    let p_b2a = ColorProfile::from_icc(&b2a_bytes, &budget).unwrap();
+    assert!(!p_srgb.is_equivalent_to(&p_b2a));
+    assert!(
+        estimate_color_transform_scratch_bytes(&p_srgb, &p_b2a).unwrap()
+            >= 2 * 1024 * 1024 + b2a_bytes.len() as u64
+    );
+
+    // (c) Reserved/unspecified/unsupported CICP codes are rejected (not empty basic_rgb_profile).
+    for (cp, tc) in [(0, 13), (2, 13), (3, 13), (1, 0), (1, 2), (1, 3)] {
+        let res = ColorProfile::from_cicp(Cicp {
+            color_primaries: cp,
+            transfer_characteristics: tc,
+            matrix_coefficients: 0,
+            full_range: true,
+        });
+        assert!(
+            matches!(res, Err(ImgError::UnsupportedFeature { .. })),
+            "expected UnsupportedFeature for CICP ({cp}, {tc}), got {res:?}"
+        );
+    }
+
+    // (d) Premultiplied subnormal alpha divides directly (`px[i] / a`) without `1.0 / a` overflow.
+    let a = 1.0e-40_f32;
+    assert!(a.is_subnormal() && (1.0 / a).is_infinite());
+    let mut sub_img = make_rgba_f32(1, 1, &[[0.5 * a, 0.5 * a, 0.5 * a, a]]);
+    sub_img.spec.color.alpha = AlphaMode::Premultiplied;
+    sub_img.spec.color.icc_profile = Some(Arc::from(lin_bytes.as_slice()));
+    let mut sub_px = vec![[0.5 * a, 0.5 * a, 0.5 * a, a]];
+    apply_color_op_rgba_f32(
+        &sub_img.spec,
+        &mut sub_px,
+        &ColorOp::ConvertIcc(Arc::from(srgb_bytes.as_slice())),
+        &budget,
+    )
+    .unwrap();
+    assert!(
+        sub_px[0][0].is_finite() && sub_px[0][0] < 0.9 * a,
+        "got {:?}",
+        sub_px[0]
+    );
+    assert_eq!(sub_px[0][3], a);
+}
+
+#[test]
+fn sequence_exact_budget_unknown_len_dng_reject_and_avif_guards() {
+    // (a) Unknown-length StreamSource whose exact size equals max_bytes_read succeeds.
+    let seq = ImageSequence::from_frames(vec![
+        ImageFrame::new(make_solid_rgba8(4, 4, [255, 0, 0, 255])),
+        ImageFrame::new(make_solid_rgba8(4, 4, [0, 255, 0, 255])),
+    ])
+    .unwrap();
+    let gif = encode_frames(&seq, CodecFormat::Gif).unwrap();
+    let exact = ResourceBudget {
+        max_bytes_read: gif.len() as u64,
+        ..ResourceBudget::default()
+    };
+    let (dec, snap) = decode_frames_source(&StreamSource::new(Cursor::new(gif.clone())), &exact)
+        .expect("exact-budget unknown-length stream should succeed");
+    assert_eq!(dec.frames.len(), 2);
+    assert_eq!(snap.bytes_read, gif.len() as u64);
+
+    let one_short = ResourceBudget {
+        max_bytes_read: (gif.len() - 1) as u64,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        decode_frames_source(&StreamSource::new(Cursor::new(gif)), &one_short),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::BytesRead,
+            ..
+        })
+    ));
+
+    // (b) decode_frames rejects DNG containers with UnsupportedFeature.
+    let cfa_fmt = PixelFormat::new(
+        ChannelLayout::Cfa {
+            pattern: CfaPattern::Rggb,
+        },
+        SampleType::U16,
+        BitDepth::B16,
+        false,
+    )
+    .unwrap();
+    let dng = encode_dng(
+        &ImageSpec::new(8, 8, cfa_fmt).unwrap(),
+        &[0x20u8; 8 * 8 * 2],
+    )
+    .unwrap();
+    assert!(matches!(
+        decode_frames(&dng, &ResourceBudget::default()),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+
+    // (c) encode_avif_with_gain_map validates gm.iso_21496 via parse_iso_21496_1.
+    let img = make_solid_rgba8(8, 4, [40, 80, 120, 255]);
+    let bad_gm = GainMap {
+        kind: GainMapKind::Iso21496,
+        image_format: GainMapImageFormat::Av1,
+        image_data: Arc::from([0x12u8, 0x00, 0x0A, 0x00]),
+        width: Some(8),
+        height: Some(4),
+        iso_21496: Some(Arc::from([0x00u8, 0x01, 0x00, 0x01])),
+        xmp: None,
+        primary_xmp: None,
+        av1c: None,
+    };
+    let opts = AvifEncodeOptions {
+        speed: 10,
+        ..AvifEncodeOptions::default()
+    };
+    assert!(matches!(
+        encode_avif_with_gain_map(&img.spec, &img.data, opts, Some(&bad_gm)),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+
+    // (d) AVIF with `irot` + stale non-1 EXIF Orientation normalizes spec.orientation to Normal
+    //     while preserving raw spec.exif (preventing double-rotation in auto_orient).
+    let mut orient_img = make_solid_rgba8(8, 4, [40, 80, 120, 255]);
+    orient_img.spec.orientation = Some(Orientation::Rotate90);
+    let mut avif = encode_avif_with_options(&orient_img.spec, &orient_img.data, opts).unwrap();
+    let dec_plain = decode_bytes(&avif).unwrap();
+    assert_eq!(dec_plain.orientation(), Some(Orientation::Rotate90));
+    let pixi_pos = avif
+        .windows(4)
+        .position(|w| w == b"pixi")
+        .expect("ravif emits pixi property box");
+    avif[pixi_pos..pixi_pos + 4].copy_from_slice(b"irot");
+    avif[pixi_pos + 4] = 1; // 90 deg CCW
+    let dec_irot = decode_bytes(&avif).expect("decode AVIF with irot + EXIF");
+    assert_eq!((dec_irot.spec.width, dec_irot.spec.height), (4, 8));
+    assert_eq!(dec_irot.orientation(), Some(Orientation::Normal));
+    assert_eq!(
+        parse_exif_orientation(dec_irot.exif().expect("raw EXIF preserved"), 64),
+        Some(Orientation::Rotate90)
+    );
 }

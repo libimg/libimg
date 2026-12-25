@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use libimg_core::{
@@ -11,7 +10,7 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::errors::DecodeErrors;
 
-use crate::exif::{JPEG_EXIF_PREFIX, copy_exif_bounded, prepare_exif_for_encode};
+use crate::exif::{JPEG_EXIF_PREFIX, copy_exif_bounded, prepare_exif_for_encode_with_budget};
 use crate::gainmap::{
     GainMap, GainMapImageFormat, ISO_21496_1_URN, JPEG_ICC_PREFIX, JPEG_MPF_PREFIX,
     JPEG_XMP_PREFIX, MPF_APP2_SEGMENT_LEN, build_mpf_app2_segment, extract_jpeg_gain_map,
@@ -171,8 +170,9 @@ pub fn embed_jpeg_icc(jpeg: &[u8], icc: &[u8], budget: &ResourceBudget) -> ImgRe
 /// into an existing JPEG bitstream without re-encoding pixels.
 ///
 /// `encode_format(_, CodecFormat::Jpeg)` intentionally remains decode-only. Any existing
-/// trailing bytes past the primary `EOI` (and any stale `MPF\0` segment) are stripped unless
-/// `metadata.gain_map` is supplied, so emitted MPF offsets are always exact.
+/// trailing bytes past the primary `EOI` (and any stale `MPF\0`, ISO 21496-1 APP2, or gain-map
+/// XMP segments) are stripped and only re-emitted when `metadata.gain_map` is supplied, so
+/// emitted MPF offsets and `has_gain_map` preflight detection always stay consistent.
 pub fn embed_jpeg_metadata(
     jpeg: &[u8],
     metadata: &JpegMetadata<'_>,
@@ -221,7 +221,8 @@ pub fn embed_jpeg_metadata(
         if let Some(raw) = base_exif {
             budget.check_metadata_bytes(raw.len() as u64)?;
         }
-        let exif_opt = prepare_exif_for_encode(base_exif, metadata.orientation)?;
+        let exif_opt =
+            prepare_exif_for_encode_with_budget(base_exif, metadata.orientation, budget)?;
         if let Some(ref e) = exif_opt {
             let max_exif = JPEG_MAX_SEGMENT_PAYLOAD - JPEG_EXIF_PREFIX.len();
             if e.len() > max_exif {
@@ -243,7 +244,7 @@ pub fn embed_jpeg_metadata(
 
     let mut primary_iso: Option<&[u8]> = None;
     let mut primary_xmp: Option<&[u8]> = None;
-    let mut secondary_jpeg: Option<Cow<'_, [u8]>> = None;
+    let mut secondary_jpeg: Option<(&[u8], Option<&[u8]>)> = None;
     if let Some(gm) = metadata.gain_map {
         if gm.image_format != GainMapImageFormat::Jpeg {
             return Err(ImgError::unsupported(
@@ -303,7 +304,7 @@ pub fn embed_jpeg_metadata(
             primary_xmp = Some(pxmp.as_ref());
         }
 
-        let sec_cow = if let Some(ref xmp) = gm.xmp
+        let inject_xmp = if let Some(ref xmp) = gm.xmp
             && sec_scan.gain_map_xmp.is_none()
         {
             let max_xmp = JPEG_MAX_SEGMENT_PAYLOAD - JPEG_XMP_PREFIX.len();
@@ -315,27 +316,17 @@ pub fn embed_jpeg_metadata(
                     xmp.len() as u64,
                 ));
             }
-            let seg_len = 2 + JPEG_XMP_PREFIX.len() + xmp.len();
-            let total = (sec_raw.len() as u64)
-                .checked_add((2 + seg_len) as u64)
-                .ok_or_else(|| ImgError::overflow("jpeg_sec_xmp_len", None, None))?;
-            budget.check_metadata_bytes((JPEG_XMP_PREFIX.len() + xmp.len()) as u64)?;
-            budget.check_alloc_bytes(total)?;
-            let mut buf = Vec::with_capacity(total as usize);
-            buf.extend_from_slice(&sec_raw[..2]); // SOI
-            buf.extend_from_slice(&[0xFF, 0xE1]);
-            buf.extend_from_slice(&(seg_len as u16).to_be_bytes());
-            buf.extend_from_slice(JPEG_XMP_PREFIX);
-            buf.extend_from_slice(xmp);
-            buf.extend_from_slice(&sec_raw[2..]);
-            Cow::Owned(buf)
+            new_meta_bytes = new_meta_bytes
+                .checked_add((JPEG_XMP_PREFIX.len() + xmp.len()) as u64)
+                .ok_or_else(|| ImgError::overflow("jpeg_sec_xmp_meta_bytes", None, None))?;
+            Some(xmp.as_ref())
         } else {
-            Cow::Borrowed(sec_raw)
+            None
         };
         new_meta_bytes = new_meta_bytes
             .checked_add((MPF_APP2_SEGMENT_LEN - 4) as u64)
             .ok_or_else(|| ImgError::overflow("jpeg_embed_mpf_bytes", None, None))?;
-        secondary_jpeg = Some(sec_cow);
+        secondary_jpeg = Some((sec_raw, inject_xmp));
     }
 
     budget.check_metadata_bytes(new_meta_bytes)?;
@@ -343,7 +334,6 @@ pub fn embed_jpeg_metadata(
     // Partition pre-SOS primary segments into leading APP0 (preserved right after SOI) and
     // remaining kept segments, plus the verbatim tail from the first SOS through EOI.
     let replace_icc = metadata.icc_profile.is_some();
-    let replace_gm = metadata.gain_map.is_some();
     let mut leading_app0: Vec<&[u8]> = Vec::new();
     let mut kept_segments: Vec<&[u8]> = Vec::new();
     let mut pos = 2usize;
@@ -373,15 +363,14 @@ pub fn embed_jpeg_metadata(
         let drop_seg = match marker {
             0xE1 => {
                 (replace_exif && payload.starts_with(JPEG_EXIF_PREFIX))
-                    || (replace_gm
-                        && payload
-                            .strip_prefix(JPEG_XMP_PREFIX)
-                            .is_some_and(xmp_indicates_gain_map))
+                    || payload
+                        .strip_prefix(JPEG_XMP_PREFIX)
+                        .is_some_and(xmp_indicates_gain_map)
             }
             0xE2 => {
                 (replace_icc && payload.starts_with(JPEG_ICC_PREFIX))
                     || payload.starts_with(JPEG_MPF_PREFIX)
-                    || (replace_gm && payload.starts_with(ISO_21496_1_URN))
+                    || payload.starts_with(ISO_21496_1_URN)
             }
             _ => false,
         };
@@ -425,7 +414,13 @@ pub fn embed_jpeg_metadata(
         .and_then(|v| v.checked_add(kept_len as u64))
         .and_then(|v| v.checked_add(tail.len() as u64))
         .ok_or_else(|| ImgError::overflow("jpeg_embed_primary_len", None, None))?;
-    let sec_len = secondary_jpeg.as_ref().map_or(0u64, |s| s.len() as u64);
+    let sec_len = match secondary_jpeg {
+        Some((sec_raw, Some(xmp))) => (sec_raw.len() as u64)
+            .checked_add((4 + JPEG_XMP_PREFIX.len() + xmp.len()) as u64)
+            .ok_or_else(|| ImgError::overflow("jpeg_sec_xmp_len", None, None))?,
+        Some((sec_raw, None)) => sec_raw.len() as u64,
+        None => 0,
+    };
     let total_out_len = primary_out_len
         .checked_add(sec_len)
         .ok_or_else(|| ImgError::overflow("jpeg_embed_total_len", None, None))?;
@@ -483,8 +478,14 @@ pub fn embed_jpeg_metadata(
         out.extend_from_slice(seg);
     }
     out.extend_from_slice(tail);
-    if let Some(ref sec) = secondary_jpeg {
-        out.extend_from_slice(sec);
+    if let Some((sec_raw, inject_xmp)) = secondary_jpeg {
+        if let Some(xmp) = inject_xmp {
+            out.extend_from_slice(&sec_raw[..2]); // SOI
+            write_app_segment(&mut out, 0xE1, JPEG_XMP_PREFIX, xmp);
+            out.extend_from_slice(&sec_raw[2..]);
+        } else {
+            out.extend_from_slice(sec_raw);
+        }
     }
     Ok(out)
 }

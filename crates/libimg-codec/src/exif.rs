@@ -54,10 +54,6 @@ const TIFF_TYPE_SLONG8: u16 = 17;
 #[cfg(any(feature = "tiff", feature = "dng"))]
 const TIFF_TYPE_IFD8: u16 = 18;
 
-/// Default IFD entry bound used by encode-side EXIF normalization when no explicit budget is passed.
-#[cfg(any(feature = "png", feature = "webp", feature = "avif", feature = "jpeg"))]
-pub(crate) const DEFAULT_EXIF_MAX_IFD_ENTRIES: u32 = 4096;
-
 #[derive(Debug, Clone, Copy)]
 struct TiffHeader {
     big_endian: bool,
@@ -179,39 +175,53 @@ pub fn set_exif_orientation(
 ///
 /// Synthesizes a minimal 26-byte EXIF blob only when `exif` is `None` and `orientation` is a
 /// non-identity value (`2..=8`), and updates `0x0112` when `exif` and `orientation` disagree.
-#[cfg(any(feature = "png", feature = "webp", feature = "avif", feature = "jpeg"))]
+#[cfg(any(feature = "png", feature = "webp", feature = "avif"))]
 pub(crate) fn prepare_exif_for_encode(
     exif: Option<&[u8]>,
     orientation: Option<Orientation>,
 ) -> ImgResult<Option<Cow<'_, [u8]>>> {
+    prepare_exif_for_encode_with_budget(exif, orientation, &ResourceBudget::default())
+}
+
+/// Budget-checked variant of [`prepare_exif_for_encode`] enforcing the caller's
+/// `max_metadata_bytes`, `max_live_bytes`, and `max_ifd_entries` before allocating.
+#[cfg(any(feature = "png", feature = "webp", feature = "avif", feature = "jpeg"))]
+pub(crate) fn prepare_exif_for_encode_with_budget<'a>(
+    exif: Option<&'a [u8]>,
+    orientation: Option<Orientation>,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<Cow<'a, [u8]>>> {
+    let synth = |o: Orientation| -> ImgResult<Option<Cow<'a, [u8]>>> {
+        if o.is_identity() {
+            return Ok(None);
+        }
+        budget.check_metadata_bytes(26)?;
+        budget.check_alloc_bytes(26)?;
+        Ok(Some(Cow::Owned(build_minimal_exif_orientation(o))))
+    };
     match (exif, orientation) {
-        (None, None | Some(Orientation::Normal)) => Ok(None),
-        (None, Some(o)) => Ok(Some(Cow::Owned(build_minimal_exif_orientation(o)))),
+        (None, None) => Ok(None),
+        (None, Some(o)) => synth(o),
         (Some(raw), None) => {
             let stripped = strip_exif_prefix(raw);
             if stripped.is_empty() {
                 Ok(None)
             } else {
+                budget.check_metadata_bytes(stripped.len() as u64)?;
                 Ok(Some(Cow::Borrowed(stripped)))
             }
         }
         (Some(raw), Some(o)) => {
             let stripped = strip_exif_prefix(raw);
             if stripped.is_empty() {
-                return Ok(
-                    (!o.is_identity()).then(|| Cow::Owned(build_minimal_exif_orientation(o)))
-                );
+                return synth(o);
             }
-            let current = parse_exif_orientation(stripped, DEFAULT_EXIF_MAX_IFD_ENTRIES);
+            budget.check_metadata_bytes(stripped.len() as u64)?;
+            let current = parse_exif_orientation(stripped, budget.max_ifd_entries);
             if current == Some(o) || (current.is_none() && o.is_identity()) {
                 return Ok(Some(Cow::Borrowed(stripped)));
             }
-            let mut budget = ResourceBudget::default();
-            let headroom = (stripped.len() as u64).saturating_mul(2).saturating_add(64);
-            budget.max_metadata_bytes = budget.max_metadata_bytes.max(headroom);
-            budget.max_live_bytes = budget.max_live_bytes.max(headroom);
-            budget.max_total_bytes = budget.max_total_bytes.max(headroom);
-            let updated = set_exif_orientation(stripped, o, &budget)?;
+            let updated = set_exif_orientation(stripped, o, budget)?;
             Ok(Some(Cow::Owned(updated.to_vec())))
         }
     }
@@ -407,7 +417,7 @@ fn relocate_classic_ifd0_with_orientation(
         return Ok(None);
     }
     let count = read_u16(&tiff[ifd_off..count_end], hdr.big_endian);
-    if u32::from(count) > budget.max_ifd_entries || count == u16::MAX {
+    if u32::from(count) > budget.max_ifd_entries {
         return Ok(None);
     }
     let Some(entries_end) = count_end.checked_add(usize::from(count) * 12) else {
@@ -419,6 +429,18 @@ fn relocate_classic_ifd0_with_orientation(
     if ifd_end > tiff.len() {
         return Ok(None);
     }
+    // Count any existing (malformed) `0x0112` entries so we replace them rather than inserting
+    // a duplicate after them that `find_orientation_slot` would never reach.
+    let mut existing_orient = 0u16;
+    for i in 0..usize::from(count) {
+        let e = &tiff[count_end + i * 12..count_end + i * 12 + 2];
+        if read_u16(e, hdr.big_endian) == TAG_ORIENTATION {
+            existing_orient += 1;
+        }
+    }
+    let Some(new_count) = (count - existing_orient).checked_add(1) else {
+        return Ok(None);
+    };
     let next_ifd = &tiff[entries_end..ifd_end];
     let pad = tiff.len() & 1;
     let new_ifd_off = tiff
@@ -428,7 +450,6 @@ fn relocate_classic_ifd0_with_orientation(
     let Ok(new_ifd_off_u32) = u32::try_from(new_ifd_off) else {
         return Ok(None);
     };
-    let new_count = count + 1;
     let new_ifd_len = 2usize + usize::from(new_count) * 12 + 4;
     let total_len = new_ifd_off
         .checked_add(new_ifd_len)
@@ -471,6 +492,13 @@ fn relocate_classic_ifd0_with_orientation(
     for i in 0..usize::from(count) {
         let e = &tiff[count_end + i * 12..count_end + (i + 1) * 12];
         let tag = read_u16(&e[0..2], hdr.big_endian);
+        if tag == TAG_ORIENTATION {
+            if !inserted {
+                out.extend_from_slice(&new_entry);
+                inserted = true;
+            }
+            continue;
+        }
         if !inserted && tag > TAG_ORIENTATION {
             out.extend_from_slice(&new_entry);
             inserted = true;
@@ -518,10 +546,9 @@ fn is_classic_value_type(field_type: u16) -> bool {
 
 /// Convert raw TIFF value bytes between `src_be` and `dst_be` endianness.
 #[cfg(any(feature = "tiff", feature = "dng"))]
-fn convert_value_endianness(field_type: u16, src: &[u8], src_be: bool, dst_be: bool) -> Vec<u8> {
-    let mut out = src.to_vec();
+fn swap_value_endianness_in_place(field_type: u16, buf: &mut [u8], src_be: bool, dst_be: bool) {
     if src_be == dst_be {
-        return out;
+        return;
     }
     let swap_width = match field_type {
         TIFF_TYPE_SHORT | TIFF_TYPE_SSHORT => 2,
@@ -531,10 +558,16 @@ fn convert_value_endianness(field_type: u16, src: &[u8], src_be: bool, dst_be: b
         _ => 1,
     };
     if swap_width > 1 {
-        for chunk in out.chunks_exact_mut(swap_width) {
+        for chunk in buf.chunks_exact_mut(swap_width) {
             chunk.reverse();
         }
     }
+}
+
+#[cfg(feature = "tiff")]
+fn convert_value_endianness(field_type: u16, src: &[u8], src_be: bool, dst_be: bool) -> Vec<u8> {
+    let mut out = src.to_vec();
+    swap_value_endianness_in_place(field_type, &mut out, src_be, dst_be);
     out
 }
 
@@ -742,9 +775,10 @@ fn collect_sub_ifd<'a>(
             else {
                 continue;
             };
-            // Skip nested pointer tags (e.g. InteropIFD 0xA005) whose offsets would dangle when
-            // repacked into a standalone EXIF block, and keep classic TIFF value types only.
-            if tag == 0xA005 || !is_classic_value_type(field_type) {
+            // Skip nested sub-IFD pointer tags (SubIFDs/ExifIFD/GPSIFD/InteropIFD) whose offsets
+            // would dangle when repacked into a standalone EXIF block, and keep classic TIFF
+            // value types only.
+            if crate::preflight::tiff_is_subifd_ptr(tag) || !is_classic_value_type(field_type) {
                 continue;
             }
             let Ok(count32) = u32::try_from(val_count) else {
@@ -802,46 +836,61 @@ fn write_classic_ifd_le(
     extra_ptrs: &[(u16, u32)],
     src_be: bool,
 ) {
-    let mut merged: Vec<(u16, u16, u32, Vec<u8>)> =
+    enum EntryVal<'a> {
+        Borrowed(&'a [u8]),
+        PtrLe([u8; 4]),
+    }
+    let mut merged: Vec<(u16, u16, u32, EntryVal<'_>)> =
         Vec::with_capacity(tags.len() + extra_ptrs.len());
     for t in tags {
-        merged.push((
-            t.tag,
-            t.field_type,
-            t.count,
-            convert_value_endianness(t.field_type, t.bytes, src_be, false),
-        ));
+        merged.push((t.tag, t.field_type, t.count, EntryVal::Borrowed(t.bytes)));
     }
     for &(tag, off) in extra_ptrs {
-        merged.push((tag, TIFF_TYPE_LONG, 1, off.to_le_bytes().to_vec()));
+        merged.push((tag, TIFF_TYPE_LONG, 1, EntryVal::PtrLe(off.to_le_bytes())));
     }
     merged.sort_by_key(|e| e.0);
 
+    // Two-pass write directly into `out` so peak value memory stays 1x `total_size`.
     let ifd_start = out.len();
     let count = merged.len() as u16;
     out.extend_from_slice(&count.to_le_bytes());
     let mut data_cursor = ifd_start + 2 + merged.len() * 12 + 4;
-    let mut trailing = Vec::new();
-    for (tag, field_type, val_count, bytes) in merged {
+    for &(tag, field_type, val_count, ref val) in &merged {
         out.extend_from_slice(&tag.to_le_bytes());
         out.extend_from_slice(&field_type.to_le_bytes());
         out.extend_from_slice(&val_count.to_le_bytes());
-        if bytes.len() <= 4 {
-            let mut inline = [0u8; 4];
-            inline[..bytes.len()].copy_from_slice(&bytes);
-            out.extend_from_slice(&inline);
-        } else {
-            out.extend_from_slice(&(data_cursor as u32).to_le_bytes());
-            let pad = bytes.len() & 1;
-            data_cursor += bytes.len() + pad;
-            trailing.extend_from_slice(&bytes);
-            if pad == 1 {
-                trailing.push(0);
+        match val {
+            EntryVal::PtrLe(bytes) => out.extend_from_slice(bytes),
+            EntryVal::Borrowed(bytes) if bytes.len() <= 4 => {
+                let mut inline = [0u8; 4];
+                inline[..bytes.len()].copy_from_slice(bytes);
+                swap_value_endianness_in_place(
+                    field_type,
+                    &mut inline[..bytes.len()],
+                    src_be,
+                    false,
+                );
+                out.extend_from_slice(&inline);
+            }
+            EntryVal::Borrowed(bytes) => {
+                out.extend_from_slice(&(data_cursor as u32).to_le_bytes());
+                data_cursor += bytes.len() + (bytes.len() & 1);
             }
         }
     }
     out.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
-    out.extend_from_slice(&trailing);
+    for &(_, field_type, _, ref val) in &merged {
+        if let EntryVal::Borrowed(bytes) = val
+            && bytes.len() > 4
+        {
+            let start = out.len();
+            out.extend_from_slice(bytes);
+            swap_value_endianness_in_place(field_type, &mut out[start..], src_be, false);
+            if (bytes.len() & 1) == 1 {
+                out.push(0);
+            }
+        }
+    }
 }
 
 #[cfg(any(feature = "tiff", feature = "dng"))]
@@ -971,30 +1020,8 @@ pub(crate) fn extract_tiff_exif_and_orientation(
         return Ok((scanned.orientation, None));
     }
 
-    let extra_ptrs_count =
-        usize::from(!scanned.exif_ifd.is_empty()) + usize::from(!scanned.gps_ifd.is_empty());
-    let ifd0_size = classic_ifd_serialized_size(&scanned.ifd0, extra_ptrs_count)?;
-    let exif_size = if scanned.exif_ifd.is_empty() {
-        0
-    } else {
-        classic_ifd_serialized_size(&scanned.exif_ifd, 0)?
-    };
-    let gps_size = if scanned.gps_ifd.is_empty() {
-        0
-    } else {
-        classic_ifd_serialized_size(&scanned.gps_ifd, 0)?
-    };
-    let total_size = 8u64
-        .checked_add(ifd0_size)
-        .and_then(|v| v.checked_add(exif_size))
-        .and_then(|v| v.checked_add(gps_size))
-        .ok_or_else(|| ImgError::overflow("tiff_exif_total_size", None, None))?;
-    if total_size > u64::from(u32::MAX) {
-        return Err(ImgError::malformed(
-            "extracted TIFF EXIF payload exceeds 4 GiB classic TIFF limit",
-            None,
-        ));
-    }
+    let (ifd0_size, exif_size, total_size, extra_ptrs_count) =
+        borrowed_exif_serialized_size(&scanned, budget)?;
 
     let total_meta = prior_meta_bytes.checked_add(total_size).ok_or_else(|| {
         ImgError::overflow(
@@ -1030,18 +1057,79 @@ pub(crate) fn extract_tiff_exif_and_orientation(
     Ok((scanned.orientation, Some(Arc::from(out))))
 }
 
-/// Parse a raw EXIF blob into native-endian IFD0 / `ExifIFD` / `GPSIFD` tags for `encode_tiff`.
+/// Compute `(ifd0_size, exif_size, total_size, extra_ptrs_count)` for a scanned EXIF tree
+/// without copying any tag values (catching overlapping-tag amplification before allocation).
+#[cfg(any(feature = "tiff", feature = "dng"))]
+fn borrowed_exif_serialized_size(
+    scanned: &BorrowedExif<'_>,
+    budget: &ResourceBudget,
+) -> ImgResult<(u64, u64, u64, usize)> {
+    let extra_ptrs_count =
+        usize::from(!scanned.exif_ifd.is_empty()) + usize::from(!scanned.gps_ifd.is_empty());
+    let ifd0_size = classic_ifd_serialized_size(&scanned.ifd0, extra_ptrs_count)?;
+    let exif_size = if scanned.exif_ifd.is_empty() {
+        0
+    } else {
+        classic_ifd_serialized_size(&scanned.exif_ifd, 0)?
+    };
+    let gps_size = if scanned.gps_ifd.is_empty() {
+        0
+    } else {
+        classic_ifd_serialized_size(&scanned.gps_ifd, 0)?
+    };
+    let total_size = 8u64
+        .checked_add(ifd0_size)
+        .and_then(|v| v.checked_add(exif_size))
+        .and_then(|v| v.checked_add(gps_size))
+        .ok_or_else(|| ImgError::overflow("tiff_exif_total_size", None, None))?;
+    budget.check_metadata_bytes(total_size)?;
+    budget.check_alloc_bytes(total_size)?;
+    if total_size > u64::from(u32::MAX) {
+        return Err(ImgError::malformed(
+            "extracted TIFF EXIF payload exceeds 4 GiB classic TIFF limit",
+            None,
+        ));
+    }
+    Ok((ifd0_size, exif_size, total_size, extra_ptrs_count))
+}
+
+/// Validate and compute the expanded serialized byte size of a raw EXIF blob for TIFF encoding
+/// without copying tag values, enforcing `budget.check_metadata_bytes` and
+/// `budget.check_alloc_bytes` against overlapping-tag amplification.
 #[cfg(feature = "tiff")]
-pub(crate) fn parse_exif_for_tiff_encode(exif: &[u8]) -> ImgResult<Option<ParsedExifTags>> {
+pub(crate) fn estimate_exif_tiff_encode_bytes(
+    exif: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<u64> {
     let tiff = strip_exif_prefix(exif);
-    let mut budget = ResourceBudget::default();
-    let len_u64 = tiff.len() as u64;
-    budget.max_metadata_bytes = budget.max_metadata_bytes.max(len_u64);
-    budget.max_live_bytes = budget.max_live_bytes.max(len_u64);
-    budget.max_total_bytes = budget.max_total_bytes.max(len_u64);
-    let Some(scanned) = scan_tiff_page_exif(tiff, 0, &budget)? else {
+    budget.check_metadata_bytes(tiff.len() as u64)?;
+    let Some(scanned) = scan_tiff_page_exif(tiff, 0, budget)? else {
+        return Ok(0);
+    };
+    if scanned.ifd0.is_empty() && scanned.exif_ifd.is_empty() && scanned.gps_ifd.is_empty() {
+        return Ok(0);
+    }
+    let (_, _, total_size, _) = borrowed_exif_serialized_size(&scanned, budget)?;
+    Ok(total_size)
+}
+
+/// Parse a raw EXIF blob into native-endian IFD0 / `ExifIFD` / `GPSIFD` tags for `encode_tiff`,
+/// enforcing `budget.check_metadata_bytes` and `budget.check_alloc_bytes` on the cumulative
+/// expanded size before copying any tag values.
+#[cfg(feature = "tiff")]
+pub(crate) fn parse_exif_for_tiff_encode(
+    exif: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<Option<ParsedExifTags>> {
+    let tiff = strip_exif_prefix(exif);
+    budget.check_metadata_bytes(tiff.len() as u64)?;
+    let Some(scanned) = scan_tiff_page_exif(tiff, 0, budget)? else {
         return Ok(None);
     };
+    if scanned.ifd0.is_empty() && scanned.exif_ifd.is_empty() && scanned.gps_ifd.is_empty() {
+        return Ok(None);
+    }
+    let _ = borrowed_exif_serialized_size(&scanned, budget)?;
     let dst_be = cfg!(target_endian = "big");
     let convert = |list: Vec<BorrowedTag<'_>>| -> Vec<RawTiffTag> {
         list.into_iter()

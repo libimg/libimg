@@ -946,22 +946,10 @@ fn preflight_jpeg(
             budget.max_ifd_entries,
         )
     {
-        let eoi_end = cur.stream_offset();
-        for entry in entries.iter().skip(1) {
-            if entry.size == 0 || entry.abs_offset < eoi_end {
-                continue;
-            }
-            if let Some(end) = entry.abs_offset.checked_add(u64::from(entry.size))
-                && end <= src.len() as u64
-                && crate::gainmap::jpeg_header_signals_gain_map(
-                    &src[entry.abs_offset as usize..end as usize],
-                    budget.max_ifd_entries,
-                )
-            {
-                has_gain_map = true;
-                break;
-            }
-        }
+        has_gain_map =
+            crate::gainmap::find_mpf_gain_map_secondary(src, cur.stream_offset(), &entries, budget)
+                .signaled
+                .is_some();
     }
 
     Ok(PreflightReport {
@@ -2169,7 +2157,7 @@ fn probe_isobmff_exif_orientation(
         } else {
             0
         };
-        let _data_ref_idx = cur.read_u16_be().ok()?;
+        let data_ref_idx = cur.read_u16_be().ok()?;
         let base_off = read_sz(&mut cur, base_offset_size)?;
         let extent_count = cur.read_u16_be().ok()?;
         if item_id != exif_id {
@@ -2178,6 +2166,9 @@ fn probe_isobmff_exif_orientation(
             cur.skip(usize::from(extent_count).checked_mul(stride)?)
                 .ok()?;
             continue;
+        }
+        if data_ref_idx != 0 {
+            return None;
         }
         let backing = match construction_method {
             0 => src,

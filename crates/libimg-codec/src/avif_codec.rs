@@ -18,7 +18,8 @@ use std::sync::Arc;
 use fabric_av1::{Av1Error, Decoder, Picture, read_av1c};
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, Cicp, ColorInfo, DecodeCapabilities, ImageSpec,
-    ImgError, ImgResult, PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier, TransferFn,
+    ImgError, ImgResult, Orientation, PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier,
+    TransferFn,
 };
 use libimg_io::{CycleGuard, SafeCursor};
 use ravif::{
@@ -345,7 +346,23 @@ pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
     let (orientation, exif) =
         extract_avif_exif(src, &meta, primary_id, pitm_id, icc_bytes, budget)?;
     let exif_bytes = exif.as_ref().map_or(0u64, |b| b.len() as u64);
-    spec.orientation = orientation;
+    // `decode_color_item` already applies `irot`/`imir` to pixels; normalize `spec.orientation`
+    // to `Normal` (preserving raw `spec.exif`) so `auto_orient()` cannot double-rotate an AVIF
+    // that also carries a stale non-1 EXIF Orientation tag.
+    let has_item_transform = meta.associations.get(&primary_id).is_some_and(|assocs| {
+        assocs.iter().any(|a| {
+            a.index > 0
+                && matches!(
+                    meta.properties.get(usize::from(a.index) - 1),
+                    Some(ItemProperty::Irot(_) | ItemProperty::Imir(_))
+                )
+        })
+    });
+    spec.orientation = if has_item_transform {
+        Some(Orientation::Normal)
+    } else {
+        orientation
+    };
     spec.exif = exif;
     budget.check_spec(&spec)?;
     let out_len = spec.buffer_bytes()?;
@@ -2262,6 +2279,13 @@ pub fn encode_avif_with_gain_map(
         ));
     }
 
+    if let Some(gm) = gain_map
+        && gm.image_format == GainMapImageFormat::Av1
+        && let Some(ref iso) = gm.iso_21496
+    {
+        let _ = parse_iso_21496_1(iso)?;
+    }
+
     let w = spec.width as usize;
     let h = spec.height as usize;
     let ravif_bd = match opts.bit_depth {
@@ -2638,16 +2662,25 @@ fn extract_avif_gain_map(
     };
 
     // Optional XMP `mime` item attached to `gm_id` (or `tmap_id`) via `cdsc`.
+    // Deduplicate `from_id` and accumulate scanned bytes across non-matching `mime` items so
+    // repeated `cdsc` references cannot amplify reads/scans past `max_metadata_bytes`.
     let mut xmp: Option<Arc<[u8]>> = None;
+    let mut scanned_meta = meta_acc;
+    let mut seen_mime = HashSet::new();
     for &(from_id, to_id) in &meta.cdsc {
         if (to_id == gm_id || Some(to_id) == tmap_id)
             && meta.item_types.get(&from_id) == Some(b"mime")
+            && seen_mime.insert(from_id)
         {
             let xlen = avif_item_byte_len(src, meta, from_id)?;
+            let next_scanned = scanned_meta
+                .checked_add(xlen)
+                .ok_or_else(|| ImgError::overflow("avif_gm_xmp_meta_bytes", None, None))?;
+            budget.check_metadata_bytes(next_scanned)?;
+            scanned_meta = next_scanned;
             let next_meta = meta_acc
                 .checked_add(xlen)
                 .ok_or_else(|| ImgError::overflow("avif_gm_xmp_meta_bytes", None, None))?;
-            budget.check_metadata_bytes(next_meta)?;
             let live_with_xmp = primary_live_bytes
                 .checked_add(next_meta.saturating_sub(prior_meta_bytes))
                 .ok_or_else(|| ImgError::overflow("avif_gm_xmp_live_bytes", None, None))?;
