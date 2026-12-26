@@ -3,9 +3,13 @@ name = "libimg-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-ffi"
 rust-version.workspace = true
 description = "Panic-free C99 ABI shared/static library bindings over the Layer-1 libimg API"
+keywords = ["image", "ffi", "c-api", "bindings", "codec"]
+categories = ["multimedia::images", "api-bindings", "development-tools::ffi"]
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]

@@ -3,9 +3,13 @@ name = "libimg-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-core"
 rust-version.workspace = true
 description = "Core image specifications, checked resource budgets, structured errors, and runtime codec/op registries for libimg"
+keywords = ["image", "imaging", "pixel", "metadata", "budget"]
+categories = ["multimedia::images", "data-structures"]
 
 [dependencies]
 serde.workspace = true

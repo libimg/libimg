@@ -3,9 +3,13 @@ name = "libimg-raw"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-raw"
 rust-version.workspace = true
 description = "Clean-room Bayer RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, and Malvar-He-Cutler demosaicing for libimg"
+keywords = ["image", "raw", "dng", "bayer", "demosaic"]
+categories = ["multimedia::images", "multimedia::encoding"]
 
 [dependencies]
 flate2.workspace = true

@@ -3,9 +3,13 @@ name = "libimg-bench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-bench"
 rust-version.workspace = true
 description = "Declarative benchmark harness CLI (doctor, procure, sync, ingest, report) for libimg"
+keywords = ["image", "benchmark", "cli", "profiling", "telemetry"]
+categories = ["multimedia::images", "development-tools::profiling", "command-line-utilities"]
 
 [[bin]]
 name = "libimg-bench"

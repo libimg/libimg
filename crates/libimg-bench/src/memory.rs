@@ -113,7 +113,7 @@ pub fn tls_record_free(bytes: u64) {
     });
     with_test_shared_alloc(|| {
         // Saturated atomic decrement via CAS loop to guard against underflow across threads
-        // (avoids `fetch_update`, deprecated in Rust 1.101, while keeping MSRV 1.89).
+        // (avoids `fetch_update`, deprecated in Rust 1.101, while keeping MSRV 1.90).
         let mut cur = GLOBAL_LIVE_BYTES.load(Ordering::Relaxed);
         while let Err(actual) = GLOBAL_LIVE_BYTES.compare_exchange_weak(
             cur,

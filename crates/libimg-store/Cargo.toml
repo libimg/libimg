@@ -3,9 +3,13 @@ name = "libimg-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-store"
 rust-version.workspace = true
 description = "64-bit tile-epoch multi-representation store, clean-first 4-tier LRU eviction pool, and cancellable CAS passive idle sync for libimg"
+keywords = ["image", "cache", "tiles", "lru", "memory"]
+categories = ["multimedia::images", "caching", "memory-management"]
 
 [dependencies]
 half.workspace = true

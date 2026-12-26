@@ -1,4 +1,4 @@
-pub const SQLITE_V1_DDL: &str = include_str!("../../../specs/bench/schema/sqlite_v1.sql");
+pub const SQLITE_V1_DDL: &str = include_str!("../schema/sqlite_v1.sql");
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {

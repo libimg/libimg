@@ -59,14 +59,14 @@ struct SliceZReader<'a> {
 }
 
 impl<'a> SliceZReader<'a> {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 }
 
 impl ZByteReaderTrait for SliceZReader<'_> {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_byte_no_error(&mut self) -> u8 {
         if let Some(&b) = self.bytes.get(self.pos) {
             self.pos += 1;
@@ -76,21 +76,21 @@ impl ZByteReaderTrait for SliceZReader<'_> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
         self.peek_exact_bytes(buf)?;
         self.pos += buf.len();
         Ok(())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
         let n = self.peek_bytes(buf)?;
         self.pos += n;
         Ok(n)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn peek_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
         let rem = self.bytes.get(self.pos..).unwrap_or(&[]);
         let len = buf.len();
@@ -104,21 +104,19 @@ impl ZByteReaderTrait for SliceZReader<'_> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
+        let rem = self.bytes.get(self.pos..).unwrap_or(&[]);
         let len = buf.len();
-        if let Some(rem) = self.bytes.get(self.pos..)
-            && let Some(src) = rem.get(..len)
-        {
+        if let Some(src) = rem.get(..len) {
             buf.copy_from_slice(src);
             Ok(())
         } else {
-            let avail = self.bytes.len().saturating_sub(self.pos);
-            Err(ZByteIoError::NotEnoughBytes(avail, len))
+            Err(ZByteIoError::NotEnoughBytes(rem.len(), len))
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
         let (base, offset) = match from {
             ZSeekFrom::Start(n) => {
@@ -140,12 +138,12 @@ impl ZByteReaderTrait for SliceZReader<'_> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn is_eof(&mut self) -> Result<bool, ZByteIoError> {
         Ok(self.pos >= self.bytes.len())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn z_position(&mut self) -> Result<u64, ZByteIoError> {
         Ok(self.pos as u64)
     }
@@ -1807,7 +1805,19 @@ mod slice_zreader_tests {
         );
         assert_eq!(sr, zr);
 
-        // Past-EOF (including usize::MAX) must not overflow on reads/peeks/seeks.
+        // Past-EOF (including usize::MAX) must not overflow on reads/peeks/seeks,
+        // and empty exact reads/peeks match ZCursor by returning Ok(()).
+        let past_eof = (data.len() + 1) as u64;
+        assert_eq!(
+            s.z_seek(ZSeekFrom::Start(past_eof)).unwrap(),
+            z.z_seek(ZSeekFrom::Start(past_eof)).unwrap()
+        );
+        s.peek_exact_bytes(&mut []).unwrap();
+        z.peek_exact_bytes(&mut []).unwrap();
+        s.read_exact_bytes(&mut []).unwrap();
+        z.read_exact_bytes(&mut []).unwrap();
+        assert_eq!(s.z_position().unwrap(), past_eof);
+
         assert_eq!(
             s.z_seek(ZSeekFrom::Start(usize::MAX as u64)).unwrap(),
             usize::MAX as u64
@@ -1815,6 +1825,9 @@ mod slice_zreader_tests {
         assert!(s.is_eof().unwrap());
         assert_eq!(s.read_byte_no_error(), 0);
         assert_eq!(s.read_bytes(&mut sp).unwrap(), 0);
+        s.peek_exact_bytes(&mut []).unwrap();
+        s.read_exact_bytes(&mut []).unwrap();
+        assert_eq!(s.z_position().unwrap(), usize::MAX as u64);
         assert!(matches!(
             s.read_exact_bytes(&mut sp),
             Err(ZByteIoError::NotEnoughBytes(0, 4))

@@ -3,9 +3,13 @@ name = "libimg-hal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-hal"
 rust-version.workspace = true
 description = "Portable CPU capability dispatch, 4-path sparse tile kernel executor, and sequential/rayon TileExecutor for libimg"
+keywords = ["image", "simd", "parallel", "tiles", "dispatch"]
+categories = ["multimedia::images", "concurrency"]
 
 [features]
 default = []

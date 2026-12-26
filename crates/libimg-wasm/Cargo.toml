@@ -3,9 +3,13 @@ name = "libimg-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-wasm"
 rust-version.workspace = true
 description = "Tier-1 WebAssembly (wasm32-unknown-unknown) bindings and tree-shaken feature profiles for libimg"
+keywords = ["image", "wasm", "webassembly", "codec", "browser"]
+categories = ["multimedia::images", "multimedia::encoding", "wasm"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -38,7 +42,7 @@ dds = ["libimg/dds", "libimg-codec/dds"]
 psd = ["libimg/psd", "libimg-codec/psd"]
 
 [dependencies]
-libimg = { path = "../libimg", default-features = false }
+libimg = { version = "0.1.0", path = "../libimg", default-features = false }
 libimg-codec.workspace = true
 libimg-core.workspace = true
 libimg-ir.workspace = true

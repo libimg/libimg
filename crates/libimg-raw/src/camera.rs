@@ -10,16 +10,16 @@ use crate::formats::CameraRawMetadata;
 use crate::unpack::{XTransPattern, validate_cfa_pattern};
 
 const EMBEDDED_PROFILES: &[&str] = &[
-    include_str!("../../../configs/cameras/dng_generic_bayer.toml"),
-    include_str!("../../../configs/cameras/synthetic_apsc_14bit.toml"),
-    include_str!("../../../configs/cameras/cr2_generic_bayer.toml"),
-    include_str!("../../../configs/cameras/nef_generic_bayer.toml"),
-    include_str!("../../../configs/cameras/arw_generic_bayer.toml"),
-    include_str!("../../../configs/cameras/orf_generic_bayer.toml"),
-    include_str!("../../../configs/cameras/rw2_generic_bayer.toml"),
-    include_str!("../../../configs/cameras/raf_generic_bayer.toml"),
-    include_str!("../../../configs/cameras/raf_generic_xtrans.toml"),
-    include_str!("../../../configs/cameras/synthetic_xtrans_14bit.toml"),
+    include_str!("../assets/cameras/dng_generic_bayer.toml"),
+    include_str!("../assets/cameras/synthetic_apsc_14bit.toml"),
+    include_str!("../assets/cameras/cr2_generic_bayer.toml"),
+    include_str!("../assets/cameras/nef_generic_bayer.toml"),
+    include_str!("../assets/cameras/arw_generic_bayer.toml"),
+    include_str!("../assets/cameras/orf_generic_bayer.toml"),
+    include_str!("../assets/cameras/rw2_generic_bayer.toml"),
+    include_str!("../assets/cameras/raf_generic_bayer.toml"),
+    include_str!("../assets/cameras/raf_generic_xtrans.toml"),
+    include_str!("../assets/cameras/synthetic_xtrans_14bit.toml"),
 ];
 
 #[derive(Debug, Error)]

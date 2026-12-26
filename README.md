@@ -1,6 +1,6 @@
 # libimg
 
-Safe, portable, budget-enforced Rust image **read / write / manipulate** library and declarative benchmark suite (`MIT OR Apache-2.0`, Rust 2024, MSRV `1.89`).
+Safe, portable, budget-enforced Rust image **read / write / manipulate** library and declarative benchmark suite (`MIT OR Apache-2.0`, Rust 2024, MSRV `1.90`).
 
 - **Rustdoc API Reference:** <https://libimg.github.io/libimg/api/libimg/>
 - **Full API & Budget Guide:** [`docs/api.md`](docs/api.md)

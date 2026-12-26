@@ -3,9 +3,13 @@ name = "libimg-bench-schema"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-bench-schema"
 rust-version.workspace = true
 description = "Canonical TrialSpec/ResultsSpec schemas, RFC 8785 digests, and SQLite telemetry store for libimg"
+keywords = ["image", "benchmark", "schema", "sqlite", "telemetry"]
+categories = ["development-tools::profiling", "database", "encoding"]
 
 [dependencies]
 hex.workspace = true

@@ -3,9 +3,13 @@ name = "libimg-py"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-py"
 rust-version.workspace = true
 description = "Python bindings (PyO3 + PEP 3118 buffer protocol) over the Layer-1 libimg API"
+keywords = ["image", "python", "pyo3", "bindings", "codec"]
+categories = ["multimedia::images", "api-bindings", "development-tools::ffi"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

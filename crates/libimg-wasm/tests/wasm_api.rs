@@ -896,7 +896,8 @@ fn minimal_profile_excludes_frames_feature() {
         .split_once(']')
         .expect("`minimal` feature array must be closed");
     assert!(
-        !minimal_list.contains("\"frames\"")
+        !minimal_list.contains("\"default\"")
+            && !minimal_list.contains("\"frames\"")
             && !minimal_list.contains("\"web_default\"")
             && !minimal_list.contains("\"full_raw_hdr\""),
         "minimal feature must not enable frames: [{minimal_list}]"

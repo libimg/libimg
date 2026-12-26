@@ -1,0 +1,16 @@
+id = "synthetic_apsc_14bit"
+make = "LibImg Labs"
+model = "Synthetic APS-C 14-bit"
+unique_camera_model = "LibImg Labs Synthetic APS-C 14-bit"
+cfa_pattern = "rggb"
+bit_depth = 14
+black_level = [512.0, 512.0, 512.0, 512.0]
+white_level = [16383.0, 16383.0, 16383.0, 16383.0]
+as_shot_neutral = [0.5, 1.0, 0.625]
+calibration_illuminant1 = 21
+# Synthetic invertible CIE XYZ -> camera matrix (invented clean-room coefficients; row sums = 1.0)
+color_matrix_1 = [
+    [ 1.25, -0.15, -0.10],
+    [-0.20,  1.35, -0.15],
+    [-0.05, -0.25,  1.30],
+]

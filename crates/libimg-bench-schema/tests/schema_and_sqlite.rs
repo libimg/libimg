@@ -678,6 +678,33 @@ fn checked_in_json_schemas_match_code_exactly() {
 }
 
 #[test]
+fn packaged_sqlite_v1_ddl_matches_repo_spec_byte_for_byte() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let packaged_path = manifest_dir.join("schema/sqlite_v1.sql");
+    let spec_path = manifest_dir.join("../../specs/bench/schema/sqlite_v1.sql");
+
+    assert!(
+        std::fs::symlink_metadata(&packaged_path)
+            .unwrap()
+            .file_type()
+            .is_file(),
+        "{} must be a regular file",
+        packaged_path.display()
+    );
+    let packaged_bytes = std::fs::read(&packaged_path).unwrap();
+    let spec_bytes = std::fs::read(&spec_path).unwrap();
+    assert_eq!(
+        packaged_bytes, spec_bytes,
+        "crates/libimg-bench-schema/schema/sqlite_v1.sql drifted from specs/bench/schema/sqlite_v1.sql"
+    );
+    assert_eq!(
+        libimg_bench_schema::SQLITE_V1_DDL.as_bytes(),
+        spec_bytes.as_slice(),
+        "embedded SQLITE_V1_DDL drifted from specs/bench/schema/sqlite_v1.sql"
+    );
+}
+
+#[test]
 fn host_env_float_roundtrip_preserves_canonical_sha256() {
     let mut host = sample_host_env(false);
     for bits in [

@@ -3,9 +3,13 @@ name = "libimg-ops"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-ops"
 rust-version.workspace = true
 description = "Modular, zero-unsafe pointwise, color, spatial, and compositing image operators for libimg"
+keywords = ["image", "filter", "resize", "color", "compositing"]
+categories = ["multimedia::images", "algorithms", "graphics"]
 
 [dependencies]
 libimg-core.workspace = true

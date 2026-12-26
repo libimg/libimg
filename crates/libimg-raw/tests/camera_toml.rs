@@ -147,3 +147,67 @@ white_level = 4095.0
         "load_dir must not partially mutate registry on error"
     );
 }
+
+#[test]
+fn packaged_camera_profiles_match_repo_configs_byte_for_byte() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let packaged_dir = manifest_dir.join("assets/cameras");
+    let repo_dir = manifest_dir.join("../../configs/cameras");
+
+    let list_entries = |dir: &std::path::Path, skip_gitkeep: bool| -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("failed reading {}: {e}", dir.display()))
+        {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().expect("UTF-8 filename");
+            if skip_gitkeep && name == ".gitkeep" {
+                continue;
+            }
+            assert!(
+                entry.file_type().unwrap().is_file(),
+                "{} must be a regular file (not a symlink or directory)",
+                entry.path().display()
+            );
+            assert!(
+                name.ends_with(".toml"),
+                "unexpected non-TOML entry in {}: {name}",
+                dir.display()
+            );
+            names.push(name);
+        }
+        names.sort();
+        names
+    };
+
+    let packaged_names = list_entries(&packaged_dir, false);
+    let repo_names = list_entries(&repo_dir, true);
+    assert!(!repo_names.is_empty(), "configs/cameras must not be empty");
+    assert_eq!(
+        packaged_names, repo_names,
+        "crates/libimg-raw/assets/cameras and configs/cameras filename sets drifted"
+    );
+
+    let builtin = CameraRegistry::with_builtin_defaults().unwrap();
+    assert_eq!(
+        builtin.len(),
+        repo_names.len(),
+        "EMBEDDED_PROFILES count must match configs/cameras/*.toml"
+    );
+
+    for name in &repo_names {
+        let packaged_bytes = std::fs::read(packaged_dir.join(name)).unwrap();
+        let repo_bytes = std::fs::read(repo_dir.join(name)).unwrap();
+        assert_eq!(
+            packaged_bytes, repo_bytes,
+            "crates/libimg-raw/assets/cameras/{name} drifted from configs/cameras/{name}"
+        );
+        let parsed =
+            CameraProfile::from_toml_str(std::str::from_utf8(&packaged_bytes).unwrap()).unwrap();
+        assert_eq!(
+            builtin.get(&parsed.id),
+            Some(&parsed),
+            "builtin CameraRegistry missing or drifted from {name}"
+        );
+    }
+}

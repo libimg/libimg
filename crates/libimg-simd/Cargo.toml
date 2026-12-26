@@ -3,15 +3,22 @@ name = "libimg-simd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-simd"
 rust-version.workspace = true
 description = "Isolated, zero-allocation, zero-I/O SIMD pixel, mask, and horizontal/vertical stencil kernels for libimg"
+keywords = ["image", "simd", "avx2", "neon", "kernels"]
+categories = ["multimedia::images", "algorithms", "hardware-support"]
 
-# Intentionally does NOT inherit `[workspace.lints.rust] unsafe_code = "forbid"`:
-# this crate is the sole audited SIMD intrinsic boundary in the workspace, enforcing
-# `#![deny(unsafe_op_in_unsafe_fn)]` and `#![forbid(clippy::undocumented_unsafe_blocks)]`
-# with zero external dependencies, zero parsing, zero I/O, and zero heap allocation.
 [dependencies]
 
 [dev-dependencies]
 proptest.workspace = true
+
+# Intentionally overrides `[workspace.lints.rust] unsafe_code = "forbid"` solely
+# for this audited SIMD intrinsic boundary crate. `src/lib.rs` enforces
+# `#![deny(unsafe_op_in_unsafe_fn)]` and `#![forbid(clippy::undocumented_unsafe_blocks)]`
+# with zero external dependencies, zero parsing, zero I/O, and zero heap allocation.
+[lints.rust]
+unsafe_code = "allow"

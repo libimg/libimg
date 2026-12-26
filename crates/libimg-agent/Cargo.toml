@@ -3,9 +3,13 @@ name = "libimg-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-agent"
 rust-version.workspace = true
 description = "Agent-first CLI, Draft 2020-12 JSON schemas, content-addressed libimg.dag@v1 dry-run planner, and stdio MCP server for libimg"
+keywords = ["image", "cli", "mcp", "pipeline", "json-schema"]
+categories = ["multimedia::images", "command-line-utilities"]
 
 [[bin]]
 name = "libimg"

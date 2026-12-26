@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/libimg",
     "crates/libimg-agent",
@@ -25,8 +25,9 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+readme = "README.md"
 repository = "https://github.com/libimg/libimg"
-rust-version = "1.89"
+rust-version = "1.90"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -44,23 +45,20 @@ half = "2.7"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff", "exr", "qoi", "pnm", "hdr", "gif", "bmp", "tga", "ico", "rayon"] }
 image-webp = "0.2"
-libimg = { path = "crates/libimg" }
-libimg-agent = { path = "crates/libimg-agent" }
-libimg-bench-schema = { path = "crates/libimg-bench-schema" }
-libimg-codec = { path = "crates/libimg-codec", default-features = false }
-libimg-core = { path = "crates/libimg-core" }
-libimg-ffi = { path = "crates/libimg-ffi" }
-libimg-hal = { path = "crates/libimg-hal" }
-libimg-io = { path = "crates/libimg-io" }
-libimg-ops = { path = "crates/libimg-ops" }
-libimg-py = { path = "crates/libimg-py" }
-libimg-store = { path = "crates/libimg-store" }
+libimg = { version = "0.1.0", path = "crates/libimg" }
+libimg-agent = { version = "0.1.0", path = "crates/libimg-agent" }
+libimg-bench-schema = { version = "0.1.0", path = "crates/libimg-bench-schema" }
+libimg-codec = { version = "0.1.0", path = "crates/libimg-codec", default-features = false }
+libimg-core = { version = "0.1.0", path = "crates/libimg-core" }
+libimg-hal = { version = "0.1.0", path = "crates/libimg-hal" }
+libimg-io = { version = "0.1.0", path = "crates/libimg-io" }
+libimg-ops = { version = "0.1.0", path = "crates/libimg-ops" }
+libimg-store = { version = "0.1.0", path = "crates/libimg-store" }
 libimg-test = { path = "crates/libimg-test" }
-libimg-ir = { path = "crates/libimg-ir" }
-libimg-raw = { path = "crates/libimg-raw" }
-libimg-simd = { path = "crates/libimg-simd" }
-libimg-wasm = { path = "crates/libimg-wasm" }
-libimg-wgpu = { path = "crates/libimg-wgpu" }
+libimg-ir = { version = "0.1.0", path = "crates/libimg-ir" }
+libimg-raw = { version = "0.1.0", path = "crates/libimg-raw" }
+libimg-simd = { version = "0.1.0", path = "crates/libimg-simd" }
+libimg-wgpu = { version = "0.1.0", path = "crates/libimg-wgpu" }
 moxcms = { version = "0.8.1", default-features = false, features = ["lut"] }
 naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 png = "0.18"

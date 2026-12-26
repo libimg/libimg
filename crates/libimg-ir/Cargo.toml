@@ -3,9 +3,13 @@ name = "libimg-ir"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-ir"
 rust-version.workspace = true
 description = "4-state 64x64 typed-slab sparse Mask, P1-P9 mask algebra, zero-JIT fused OpChain, and backward stencil-halo DAG for libimg"
+keywords = ["image", "pipeline", "dag", "mask", "fusion"]
+categories = ["multimedia::images", "data-structures", "algorithms"]
 
 [dependencies]
 libimg-core.workspace = true

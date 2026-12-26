@@ -3,9 +3,13 @@ name = "libimg-io"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libimg-io"
 rust-version.workspace = true
 description = "Positional range-read transport, range coalescing, I/O metering, SafeCursor, and CycleGuard for libimg"
+keywords = ["image", "io", "range-read", "streaming", "cursor"]
+categories = ["multimedia::images", "filesystem", "parsing"]
 
 [dependencies]
 libimg-core.workspace = true
