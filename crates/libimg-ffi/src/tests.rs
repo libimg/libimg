@@ -68,6 +68,7 @@ fn opaque_handles_are_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<LibimgContext>();
     assert_send_sync::<LibimgImage>();
+    assert_send_sync::<LibimgSequence>();
 }
 
 #[test]
@@ -841,4 +842,166 @@ fn m6_color_space_layout_and_empty_metadata_pointers() {
     );
     assert_eq!(cs.has_icc_profile, 0);
     assert_eq!(cs.reserved, [0, 0]);
+}
+
+#[test]
+fn m9_sequence_layout_misaligned_and_boundary_guards() {
+    assert_eq!(size_of::<LibimgSequenceInfo>(), 12);
+    assert_eq!(align_of::<LibimgSequenceInfo>(), 4);
+    assert_eq!(
+        size_of::<LibimgFrame>(),
+        size_of::<*const LibimgImage>() + 6 * size_of::<u32>()
+    );
+    assert_eq!(size_of::<LibimgImage>(), size_of::<DecodedImage>());
+    assert_eq!(align_of::<LibimgImage>(), align_of::<DecodedImage>());
+
+    let mut ctx: *mut LibimgContext = ptr::null_mut();
+    let mut err: *mut c_char = ptr::null_mut();
+    // SAFETY: `&mut ctx` and `&mut err` are valid writable stack pointers.
+    let init_status = unsafe { libimg_context_default(&mut ctx, &mut err) };
+    assert_eq!(init_status, LibimgStatus::Ok);
+    assert!(err.is_null());
+
+    let buf = [0u64; 32];
+    let mut mut_buf = [0u64; 32];
+    let bad_seq = misaligned_const::<LibimgSequence>(&buf);
+    let bad_info = misaligned_const::<LibimgSequenceInfo>(&buf);
+    let bad_frames = misaligned_const::<LibimgFrame>(&buf);
+    let bad_img = misaligned_const::<LibimgImage>(&buf);
+    let info = LibimgSequenceInfo {
+        width: 4,
+        height: 4,
+        loop_count: LIBIMG_LOOP_INFINITE,
+    };
+    let good_img = LibimgImage {
+        inner: sample_rgba_image(4, 4),
+    };
+    let mut short_inner = sample_rgba_image(4, 4);
+    short_inner.data.pop();
+    let short_img = LibimgImage { inner: short_inner };
+    let good_frame = LibimgFrame {
+        image: &good_img,
+        delay_ms: 50,
+        disposal: LibimgFrameDisposal::Previous as u32,
+        blend: LibimgFrameBlend::Source as u32,
+        x_offset: 0,
+        y_offset: 0,
+        reserved: 0,
+    };
+    let mut out_seq: *mut LibimgSequence = ptr::null_mut();
+    let mut out_frame = LibimgFrame::default();
+    let mut out_data: *mut u8 = ptr::null_mut();
+    let mut out_len = 0usize;
+    let dummy = [0u8; 4];
+
+    // SAFETY: Misaligned pointers are never dereferenced by the FFI boundary;
+    // all other pointers refer to live stack variables or the owned `ctx`.
+    unsafe {
+        assert_eq!(libimg_sequence_width(bad_seq), 0);
+        assert_eq!(libimg_sequence_height(bad_seq), 0);
+        assert_eq!(libimg_sequence_loop_count(bad_seq), 0);
+        assert_eq!(libimg_sequence_len(bad_seq), 0);
+        libimg_sequence_free(misaligned_mut::<LibimgSequence>(&mut mut_buf));
+
+        assert_eq!(
+            libimg_sequence_new(ctx, bad_info, &good_frame, 1, &mut out_seq, &mut err),
+            LibimgStatus::InvalidArg
+        );
+        let _ = take_c_string(err);
+        assert_eq!(
+            libimg_sequence_new(ctx, &info, bad_frames, 1, &mut out_seq, &mut err),
+            LibimgStatus::InvalidArg
+        );
+        let _ = take_c_string(err);
+        assert_eq!(
+            libimg_sequence_new(
+                ctx,
+                &info,
+                &good_frame,
+                1,
+                misaligned_mut::<*mut LibimgSequence>(&mut mut_buf),
+                &mut err
+            ),
+            LibimgStatus::InvalidArg
+        );
+        let _ = take_c_string(err);
+
+        // Misaligned image pointer on frame 1 (mid-sequence).
+        let mixed = [
+            good_frame,
+            LibimgFrame {
+                image: bad_img,
+                ..good_frame
+            },
+        ];
+        assert_eq!(
+            libimg_sequence_new(ctx, &info, mixed.as_ptr(), 2, &mut out_seq, &mut err),
+            LibimgStatus::InvalidArg
+        );
+        assert!(out_seq.is_null());
+        let _ = take_c_string(err);
+
+        // Truncated pixel buffer on frame 1 (mid-sequence).
+        let mixed_short = [
+            good_frame,
+            LibimgFrame {
+                image: &short_img,
+                ..good_frame
+            },
+        ];
+        assert_eq!(
+            libimg_sequence_new(ctx, &info, mixed_short.as_ptr(), 2, &mut out_seq, &mut err),
+            LibimgStatus::MalformedContainer
+        );
+        assert!(out_seq.is_null());
+        let _ = take_c_string(err);
+
+        // frames_len > u32::MAX (on 64-bit) still bounded before slice creation.
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                libimg_sequence_new(
+                    ctx,
+                    &info,
+                    &good_frame,
+                    (u32::MAX as usize) + 1,
+                    &mut out_seq,
+                    &mut err
+                ),
+                LibimgStatus::BudgetExceeded
+            );
+            let _ = take_c_string(err);
+        }
+
+        assert_eq!(
+            libimg_decode_frames(
+                ctx,
+                dummy.as_ptr(),
+                dummy.len(),
+                misaligned_mut::<*mut LibimgSequence>(&mut mut_buf),
+                &mut err
+            ),
+            LibimgStatus::InvalidArg
+        );
+        let _ = take_c_string(err);
+        assert_eq!(
+            libimg_sequence_frame(bad_seq, 0, &mut out_frame, &mut err),
+            LibimgStatus::InvalidArg
+        );
+        let _ = take_c_string(err);
+        assert_eq!(
+            libimg_encode_frames(
+                ctx,
+                bad_seq,
+                c"png".as_ptr(),
+                &mut out_data,
+                &mut out_len,
+                &mut err
+            ),
+            LibimgStatus::InvalidArg
+        );
+        let _ = take_c_string(err);
+
+        libimg_context_free(ctx);
+    }
 }

@@ -23,22 +23,29 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
 
-use libimg::{CodecFormat, CodecRegistry, ImgContext, ResourceBudget, register_builtin_codecs};
+use libimg::{
+    BudgetKind, CodecFormat, CodecRegistry, FrameBlend, FrameDisposal, ImageFrame, ImageSequence,
+    ImgContext, ImgError, ResourceBudget, register_builtin_codecs,
+};
 
 #[cfg(test)]
 mod tests;
 mod types;
 
-use types::{FfiError, append_op};
+use types::{FfiError, append_op, loop_count_from_u32, loop_count_to_u32};
 pub use types::{
     LibimgAlphaMode, LibimgBorderMode, LibimgBudget, LibimgColorSpace, LibimgContainerKind,
-    LibimgContext, LibimgImage, LibimgOp, LibimgOpClamp, LibimgOpCrop, LibimgOpFlip, LibimgOpKind,
-    LibimgOpLevels, LibimgOpParams, LibimgOpResize, LibimgPreflight, LibimgPrimaries,
-    LibimgSampleType, LibimgStatus, LibimgTransferFn,
+    LibimgContext, LibimgFrame, LibimgFrameBlend, LibimgFrameDisposal, LibimgImage, LibimgOp,
+    LibimgOpClamp, LibimgOpCrop, LibimgOpFlip, LibimgOpKind, LibimgOpLevels, LibimgOpParams,
+    LibimgOpResize, LibimgPreflight, LibimgPrimaries, LibimgSampleType, LibimgSequence,
+    LibimgSequenceInfo, LibimgStatus, LibimgTransferFn,
 };
 
 /// Monotonic C-ABI version matching `LIBIMG_FFI_ABI_VERSION` in `include/libimg.h`.
 pub const LIBIMG_FFI_ABI_VERSION: u32 = 1;
+
+/// Sentinel `loop_count` value meaning repeat indefinitely (`LoopCount::Infinite`).
+pub const LIBIMG_LOOP_INFINITE: u32 = 0;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -298,6 +305,79 @@ unsafe fn borrow_metadata_bytes<'a>(
     // SAFETY: `data` is non-null, `u8` has alignment 1, `0 < len <= isize::MAX`,
     // and caller guarantees `[data, data + len)` is initialized and live for `'a`.
     Ok(unsafe { slice::from_raw_parts(data, len) })
+}
+
+/// Transfer an owned `Vec<u8>` into caller-owned `(*out_data, *out_len)` for
+/// release via [`libimg_bytes_free`].
+///
+/// # Safety
+/// `out_data` and `out_len` must be non-null, properly aligned, and writable.
+unsafe fn write_owned_bytes(bytes: Vec<u8>, out_data: *mut *mut u8, out_len: *mut usize) {
+    let boxed = bytes.into_boxed_slice();
+    let (raw, len) = if boxed.is_empty() {
+        (ptr::null_mut(), 0)
+    } else {
+        let len = boxed.len();
+        (Box::into_raw(boxed).cast::<u8>(), len)
+    };
+    // SAFETY: Caller guarantees `out_data` and `out_len` are non-null, aligned, and writable.
+    unsafe {
+        ptr::write(out_data, raw);
+        ptr::write(out_len, len);
+    }
+}
+
+/// Validate a non-empty [`LibimgFrame`] array against nullability, alignment,
+/// `isize::MAX` byte size, and `budget.max_frames` before forming a Rust slice.
+///
+/// # Safety
+/// If `frames` is non-null, aligned, `0 < frames_len <= budget.max_frames`, and
+/// `frames_len * size_of::<LibimgFrame>() <= isize::MAX`,
+/// `[frames, frames + frames_len)` must point to initialized [`LibimgFrame`]
+/// values within a single allocated object and remain unmutated for `'a`.
+unsafe fn borrow_frames_slice<'a>(
+    frames: *const LibimgFrame,
+    frames_len: usize,
+    budget: &ResourceBudget,
+) -> Result<&'a [LibimgFrame], FfiError> {
+    if frames.is_null() {
+        return Err(FfiError::null_arg("frames"));
+    }
+    if frames_len == 0 {
+        return Err(FfiError::invalid_arg(
+            "argument `frames_len` must be greater than 0",
+        ));
+    }
+    if !frames.is_aligned() {
+        return Err(FfiError::invalid_arg(
+            "argument `frames` is not properly aligned",
+        ));
+    }
+    let total_bytes = frames_len
+        .checked_mul(size_of::<LibimgFrame>())
+        .ok_or_else(|| FfiError::invalid_arg("argument `frames` byte length overflows usize"))?;
+    if total_bytes > isize::MAX as usize {
+        return Err(FfiError::invalid_arg(format!(
+            "argument `frames` byte length {total_bytes} exceeds maximum slice size ({})",
+            isize::MAX
+        )));
+    }
+    let count = match u32::try_from(frames_len) {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::Frames,
+                u64::from(budget.max_frames),
+                frames_len as u64,
+            )
+            .into());
+        }
+    };
+    budget.check_frames(count)?;
+    // SAFETY: `frames` is non-null, aligned, `0 < frames_len <= budget.max_frames`,
+    // `frames_len * size_of::<LibimgFrame>() <= isize::MAX`, and caller guarantees
+    // `[frames, frames + frames_len)` is initialized and live for `'a`.
+    Ok(unsafe { slice::from_raw_parts(frames, frames_len) })
 }
 
 // ---- Version & capability queries ----
@@ -651,21 +731,9 @@ pub unsafe extern "C" fn libimg_encode_bytes(
         let format_str = unsafe { borrow_utf8_cstr(format, "format") }?;
         let out_data = require_out_ptr(out_data, "out_data")?;
         let out_len = require_out_ptr(out_len, "out_len")?;
-        let boxed = ctx
-            .inner
-            .encode_bytes_as_id(&image.inner, format_str)?
-            .into_boxed_slice();
-        let (raw, len) = if boxed.is_empty() {
-            (ptr::null_mut(), 0)
-        } else {
-            let len = boxed.len();
-            (Box::into_raw(boxed).cast::<u8>(), len)
-        };
+        let encoded = ctx.inner.encode_bytes_as_id(&image.inner, format_str)?;
         // SAFETY: `out_data` and `out_len` are validated non-null, aligned, and writable.
-        unsafe {
-            ptr::write(out_data, raw);
-            ptr::write(out_len, len);
-        }
+        unsafe { write_owned_bytes(encoded, out_data, out_len) };
         Ok(())
     };
     // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
@@ -711,6 +779,307 @@ pub unsafe extern "C" fn libimg_save(
                 "libimg_save is not supported on wasm32",
             ))
         }
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+// ---- Multi-frame / multi-page sequences ----
+
+/// Decode all frames or pages (`GIF`, `PNG`/`APNG`, `WebP`, `AVIF`/`avis`, or
+/// multi-page `TIFF`) from `[data, data + len)` under `ctx`'s budget.
+///
+/// Free `*out_seq` with [`libimg_sequence_free`].
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` must be a live [`LibimgContext`] handle.
+/// - If `data` is non-null and `0 < len <= min(isize::MAX, ctx.budget.max_bytes_read)`,
+///   `[data, data + len)` must point to initialized readable bytes for this call.
+/// - If non-null and aligned, `out_seq` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_decode_frames(
+    ctx: *const LibimgContext,
+    data: *const u8,
+    len: usize,
+    out_seq: *mut *mut LibimgSequence,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_seq` is writable when non-null and aligned.
+    unsafe { clear_out(out_seq, ptr::null_mut()) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        let out_seq = require_out_ptr(out_seq, "out_seq")?;
+        // SAFETY: Caller guarantees `[data, data + len)` is readable when in bounds.
+        let src = unsafe { borrow_input_bytes(data, len, ctx.inner.budget(), "data") }?;
+        let inner = ctx.inner.decode_frames(src)?;
+        let handle = Box::into_raw(Box::new(LibimgSequence { inner }));
+        // SAFETY: `out_seq` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_seq, handle) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Construct a new owned [`LibimgSequence`] by validating and cloning
+/// `frames[0..frames_len)` under `ctx`'s [`ResourceBudget`].
+///
+/// Every frame pointer, enum tag, `reserved == 0`, specification, and
+/// cumulative pixel byte count is validated before cloning any pixel buffer,
+/// so mid-sequence errors perform no partial pixel clones and leak nothing.
+/// Free `*out_seq` with [`libimg_sequence_free`].
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` must be a live [`LibimgContext`] handle.
+/// - If non-null and aligned, `info` must point to an initialized [`LibimgSequenceInfo`].
+/// - If `frames` is non-null, aligned, `0 < frames_len <= ctx.budget.max_frames`,
+///   and `frames_len * size_of::<LibimgFrame>() <= isize::MAX`,
+///   `[frames, frames + frames_len)` must point to initialized [`LibimgFrame`]
+///   values whose non-null, aligned `image` pointers are live [`LibimgImage`]
+///   handles for the duration of this call.
+/// - If non-null and aligned, `out_seq` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_sequence_new(
+    ctx: *const LibimgContext,
+    info: *const LibimgSequenceInfo,
+    frames: *const LibimgFrame,
+    frames_len: usize,
+    out_seq: *mut *mut LibimgSequence,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_seq` is writable when non-null and aligned.
+    unsafe { clear_out(out_seq, ptr::null_mut()) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        // SAFETY: Caller guarantees `info` is initialized when non-null and aligned.
+        let info = unsafe { borrow_ref(info, "info") }?;
+        let out_seq = require_out_ptr(out_seq, "out_seq")?;
+        let budget = ctx.inner.budget();
+        // SAFETY: Caller guarantees `[frames, frames + frames_len)` is readable when in bounds.
+        let raw_frames = unsafe { borrow_frames_slice(frames, frames_len, budget) }?;
+        if info.width == 0 || info.height == 0 {
+            return Err(FfiError::invalid_arg(
+                "sequence canvas `width` and `height` must be greater than 0",
+            ));
+        }
+        budget.check_dimensions(info.width, info.height)?;
+
+        let mut cumulative = 0u64;
+        for (idx, raw) in raw_frames.iter().enumerate() {
+            // SAFETY: Caller guarantees each non-null, aligned `raw.image` is live for this call.
+            let img = unsafe { borrow_ref(raw.image, "frames[i].image") }?;
+            if raw.reserved != 0 {
+                return Err(FfiError::invalid_arg(format!(
+                    "frames[{idx}].reserved must be 0 (got {})",
+                    raw.reserved
+                )));
+            }
+            LibimgFrameDisposal::try_from(raw.disposal).map_err(|bad| {
+                FfiError::invalid_arg(format!("frames[{idx}].disposal has invalid tag {bad}"))
+            })?;
+            LibimgFrameBlend::try_from(raw.blend).map_err(|bad| {
+                FfiError::invalid_arg(format!("frames[{idx}].blend has invalid tag {bad}"))
+            })?;
+            budget.check_spec(&img.inner.spec)?;
+            let expected = img.inner.spec.buffer_bytes()?;
+            if img.inner.data.len() != expected {
+                return Err(ImgError::malformed_bounds(
+                    "sequence frame pixel buffer byte length mismatch",
+                    None,
+                    expected as u64,
+                    img.inner.data.len() as u64,
+                )
+                .into());
+            }
+            cumulative = cumulative.checked_add(expected as u64).ok_or_else(|| {
+                ImgError::overflow(
+                    "sequence_new_cumulative_bytes",
+                    Some(cumulative),
+                    Some(expected as u64),
+                )
+            })?;
+            budget.check_alloc_bytes(cumulative)?;
+        }
+
+        let mut owned = Vec::with_capacity(raw_frames.len());
+        for (idx, raw) in raw_frames.iter().enumerate() {
+            // SAFETY: Validated non-null and aligned above; live and unmutated for this call.
+            let img = unsafe { borrow_ref(raw.image, "frames[i].image") }?;
+            let disposal = LibimgFrameDisposal::try_from(raw.disposal).map_err(|bad| {
+                FfiError::invalid_arg(format!("frames[{idx}].disposal has invalid tag {bad}"))
+            })?;
+            let blend = LibimgFrameBlend::try_from(raw.blend).map_err(|bad| {
+                FfiError::invalid_arg(format!("frames[{idx}].blend has invalid tag {bad}"))
+            })?;
+            owned.push(
+                ImageFrame::new(img.inner.clone())
+                    .with_delay_ms(raw.delay_ms)
+                    .with_disposal(FrameDisposal::from(disposal))
+                    .with_blend(FrameBlend::from(blend))
+                    .with_offset(raw.x_offset, raw.y_offset),
+            );
+        }
+
+        let inner = ImageSequence::new(info.width, info.height, owned)?
+            .with_loop_count(loop_count_from_u32(info.loop_count));
+        let handle = Box::into_raw(Box::new(LibimgSequence { inner }));
+        // SAFETY: `out_seq` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_seq, handle) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Encode a [`LibimgSequence`] into `format` (`"gif"`, `"png"`/`"apng"`,
+/// `"webp"`, `"avif"`, or `"tiff"`/`"tif"`) under `ctx`'s [`ResourceBudget`],
+/// returning an owned byte buffer via `*out_data` and `*out_len` (free with
+/// [`libimg_bytes_free`]).
+///
+/// # Safety
+/// - If non-null and aligned, `ctx` and `seq` must be live handles.
+/// - If non-null, `format` must point to a valid NUL-terminated C string.
+/// - If non-null and aligned, `out_data`, `out_len`, and `out_err` must be valid
+///   for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_encode_frames(
+    ctx: *const LibimgContext,
+    seq: *const LibimgSequence,
+    format: *const c_char,
+    out_data: *mut *mut u8,
+    out_len: *mut usize,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_data` is writable when non-null and aligned.
+    unsafe { clear_out(out_data, ptr::null_mut()) };
+    // SAFETY: Caller guarantees `out_len` is writable when non-null and aligned.
+    unsafe { clear_out(out_len, 0) };
+    let body = || {
+        // SAFETY: Caller guarantees `ctx` is live when non-null and aligned.
+        let ctx = unsafe { borrow_ref(ctx, "ctx") }?;
+        // SAFETY: Caller guarantees `seq` is live when non-null and aligned.
+        let seq = unsafe { borrow_ref(seq, "seq") }?;
+        // SAFETY: Caller guarantees `format` is a valid NUL-terminated C string when non-null.
+        let format_str = unsafe { borrow_utf8_cstr(format, "format") }?;
+        let out_data = require_out_ptr(out_data, "out_data")?;
+        let out_len = require_out_ptr(out_len, "out_len")?;
+        let fmt = CodecFormat::from_id(format_str).ok_or_else(|| {
+            ImgError::unsupported(format!("unsupported image format `{format_str}`"), None)
+        })?;
+        let encoded = ctx.inner.encode_frames(&seq.inner, fmt)?;
+        // SAFETY: `out_data` and `out_len` are validated non-null, aligned, and writable.
+        unsafe { write_owned_bytes(encoded, out_data, out_len) };
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
+    unsafe { ffi_guard(out_err, body) }
+}
+
+/// Read a field from a live `LibimgSequence` inside `catch_unwind`, returning
+/// `fallback` if `seq` is null, misaligned, or on panic.
+///
+/// # Safety
+/// If `seq` is non-null and aligned, it must be a live [`LibimgSequence`] handle.
+unsafe fn with_sequence<T: Copy, F>(seq: *const LibimgSequence, fallback: T, f: F) -> T
+where
+    F: FnOnce(&ImageSequence) -> T,
+{
+    ffi_guard_value(fallback, || {
+        if seq.is_null() || !seq.is_aligned() {
+            return fallback;
+        }
+        // SAFETY: `seq` is non-null and aligned; caller guarantees it is a live handle.
+        let s = unsafe { &*seq };
+        f(&s.inner)
+    })
+}
+
+/// Return logical canvas width in pixels, or `0` if `seq` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `seq` must be a live [`LibimgSequence`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_sequence_width(seq: *const LibimgSequence) -> u32 {
+    // SAFETY: Caller guarantees `seq` is live when non-null and aligned.
+    unsafe { with_sequence(seq, 0, |s| s.width) }
+}
+
+/// Return logical canvas height in pixels, or `0` if `seq` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `seq` must be a live [`LibimgSequence`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_sequence_height(seq: *const LibimgSequence) -> u32 {
+    // SAFETY: Caller guarantees `seq` is live when non-null and aligned.
+    unsafe { with_sequence(seq, 0, |s| s.height) }
+}
+
+/// Return playback loop count (`0` / [`LIBIMG_LOOP_INFINITE`] for infinite,
+/// `>= 1` for finite play count), or `0` if `seq` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `seq` must be a live [`LibimgSequence`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_sequence_loop_count(seq: *const LibimgSequence) -> u32 {
+    // SAFETY: Caller guarantees `seq` is live when non-null and aligned.
+    unsafe { with_sequence(seq, 0, |s| loop_count_to_u32(s.loop_count)) }
+}
+
+/// Return the number of frames or pages in `seq`, or `0` if `seq` is null or misaligned.
+///
+/// # Safety
+/// If non-null and aligned, `seq` must be a live [`LibimgSequence`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_sequence_len(seq: *const LibimgSequence) -> usize {
+    // SAFETY: Caller guarantees `seq` is live when non-null and aligned.
+    unsafe { with_sequence(seq, 0, ImageSequence::len) }
+}
+
+/// Populate `*out_frame` with frame `index` of `seq`.
+///
+/// `out_frame->image` is a borrowed pointer valid until
+/// [`libimg_sequence_free`] is called on `seq`; do **not** pass it to
+/// [`libimg_image_free`]. Returns [`LibimgStatus::InvalidArg`] if
+/// `index >= libimg_sequence_len(seq)`.
+///
+/// # Safety
+/// - If non-null and aligned, `seq` must be a live [`LibimgSequence`] handle.
+/// - If non-null and aligned, `out_frame` and `out_err` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_sequence_frame(
+    seq: *const LibimgSequence,
+    index: usize,
+    out_frame: *mut LibimgFrame,
+    out_err: *mut *mut c_char,
+) -> LibimgStatus {
+    // SAFETY: Caller guarantees `out_frame` is writable when non-null and aligned.
+    unsafe { clear_out(out_frame, LibimgFrame::default()) };
+    let body = || {
+        // SAFETY: Caller guarantees `seq` is live when non-null and aligned.
+        let seq = unsafe { borrow_ref(seq, "seq") }?;
+        let out_frame = require_out_ptr(out_frame, "out_frame")?;
+        let frame = seq.inner.frames.get(index).ok_or_else(|| {
+            FfiError::invalid_arg(format!(
+                "frame index {index} out of bounds (len {})",
+                seq.inner.frames.len()
+            ))
+        })?;
+        // `LibimgImage` is `#[repr(transparent)]` over `DecodedImage`, so this
+        // borrowed pointer shares exact layout, alignment, and lifetime with `seq`.
+        let desc = LibimgFrame {
+            image: ptr::from_ref(&frame.image).cast::<LibimgImage>(),
+            delay_ms: frame.delay_ms,
+            disposal: LibimgFrameDisposal::from(frame.disposal) as u32,
+            blend: LibimgFrameBlend::from(frame.blend) as u32,
+            x_offset: frame.x_offset,
+            y_offset: frame.y_offset,
+            reserved: 0,
+        };
+        // SAFETY: `out_frame` is validated non-null and aligned, and writable per caller.
+        unsafe { ptr::write(out_frame, desc) };
+        Ok(())
     };
     // SAFETY: Caller guarantees `out_err` is writable when non-null and aligned.
     unsafe { ffi_guard(out_err, body) }
@@ -1129,13 +1498,15 @@ pub unsafe extern "C" fn libimg_string_free(s: *mut c_char) {
     });
 }
 
-/// Free a byte buffer returned by [`libimg_encode_bytes`].
+/// Free a byte buffer returned by [`libimg_encode_bytes`] or
+/// [`libimg_encode_frames`].
 ///
 /// Passing null is a safe no-op.
 ///
 /// # Safety
-/// If non-null, `data` must have been returned by [`libimg_encode_bytes`] with
-/// the exact matching `len`, and must not have been freed previously.
+/// If non-null, `data` must have been returned by [`libimg_encode_bytes`] or
+/// [`libimg_encode_frames`] with the exact matching `len`, and must not have
+/// been freed previously.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn libimg_bytes_free(data: *mut u8, len: usize) {
     ffi_guard_value((), || {
@@ -1163,6 +1534,26 @@ pub unsafe extern "C" fn libimg_image_free(image: *mut LibimgImage) {
         if !image.is_null() && image.is_aligned() {
             // SAFETY: `image` is non-null, aligned, and uniquely owned from `Box::into_raw`.
             drop(unsafe { Box::from_raw(image) });
+        }
+    });
+}
+
+/// Free a sequence handle returned by [`libimg_decode_frames`] or
+/// [`libimg_sequence_new`].
+///
+/// Passing null is a safe no-op. Invalidates all borrowed
+/// [`LibimgFrame::image`] pointers previously returned by
+/// [`libimg_sequence_frame`] for `seq`.
+///
+/// # Safety
+/// If non-null, `seq` must be a uniquely owned handle returned by this library
+/// that has not been freed previously and is not concurrently accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libimg_sequence_free(seq: *mut LibimgSequence) {
+    ffi_guard_value((), || {
+        if !seq.is_null() && seq.is_aligned() {
+            // SAFETY: `seq` is non-null, aligned, and uniquely owned from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(seq) });
         }
     });
 }

@@ -872,3 +872,238 @@ fn develop_camera_raw_to_rgba8_decodes_and_enforces_budget() {
         "BUDGET_EXCEEDED"
     );
 }
+
+#[test]
+fn minimal_profile_excludes_frames_feature() {
+    #[cfg(all(feature = "minimal", not(feature = "web_default")))]
+    {
+        assert_eq!(active_profile_name(), "minimal");
+        const { assert!(!cfg!(feature = "frames")) };
+    }
+    #[cfg(feature = "web_default")]
+    const {
+        assert!(cfg!(feature = "frames"));
+    }
+}
+
+#[cfg(all(feature = "frames", feature = "png"))]
+#[test]
+fn frames_apng_roundtrip_validation_and_budgets() {
+    use libimg_wasm::{WasmImageFrame, WasmImageSequence, decode_frames_raw, encode_frames_raw};
+
+    let strict = ResourceBudget::strict();
+    let engine = WasmEngine::with_budget(WasmResourceBudget::strict()).unwrap();
+    let px0 = sample_rgba8(8, 6);
+    let px1 = sample_opaque_rgba8(8, 6);
+
+    // Validation errors on frame and sequence builders.
+    assert_eq!(
+        WasmImageFrame::new_raw(8, 6, &px0[..px0.len() - 1], 10)
+            .unwrap_err()
+            .code,
+        "MALFORMED_CONTAINER"
+    );
+    assert_eq!(
+        WasmImageSequence::new_raw(0, 6, None).unwrap_err().code,
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        WasmImageSequence::new_raw(8, 6, Some(0)).unwrap_err().code,
+        "INVALID_ARGUMENT"
+    );
+    let empty_seq = WasmImageSequence::new_raw(8, 6, None).unwrap();
+    assert!(empty_seq.is_empty());
+    assert_eq!(
+        engine
+            .encode_frames_raw(&empty_seq, "apng")
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        engine.decode_frames_raw(&[]).unwrap_err().code,
+        "MALFORMED_CONTAINER"
+    );
+
+    let f0 = WasmImageFrame::from_rgba8_raw(8, 6, &px0, 40, &strict).unwrap();
+    let mut f1 = WasmImageFrame::from_rgba8_raw(8, 6, &px1, 80, &strict).unwrap();
+    assert_eq!(
+        f1.set_disposal_raw("bogus").unwrap_err().code,
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        f1.set_blend_raw("bogus").unwrap_err().code,
+        "INVALID_ARGUMENT"
+    );
+    f1.set_disposal_raw("BACKGROUND").unwrap();
+    f1.set_blend_raw("Over").unwrap();
+
+    // Cumulative max_frames and max_live_bytes checks on push_frame_raw.
+    let mut one_frame = strict.clone();
+    one_frame.max_frames = 1;
+    let mut seq_cap = WasmImageSequence::new_raw(8, 6, Some(3)).unwrap();
+    seq_cap.push_frame_raw(f0.clone(), &one_frame).unwrap();
+    assert_eq!(
+        seq_cap
+            .push_frame_raw(f1.clone(), &one_frame)
+            .unwrap_err()
+            .kind,
+        Some(BudgetKind::Frames)
+    );
+    let mut tight_live = strict.clone();
+    tight_live.max_live_bytes = (px0.len() + 8) as u64;
+    assert_eq!(
+        seq_cap
+            .push_frame_raw(f1.clone(), &tight_live)
+            .unwrap_err()
+            .kind,
+        Some(BudgetKind::LiveBytes)
+    );
+    assert_eq!(seq_cap.len(), 1);
+    assert_eq!(seq_cap.total_rgba_bytes(), px0.len() as u64);
+
+    // Full 2-frame APNG round-trip (engine + top-level helpers).
+    let mut seq = WasmImageSequence::new_raw(8, 6, Some(3)).unwrap();
+    seq.push_frame_raw(f0, &strict).unwrap();
+    seq.push_frame_raw(f1, &strict).unwrap();
+    assert_eq!(seq.len(), 2);
+    assert_eq!(seq.total_rgba_bytes(), (px0.len() + px1.len()) as u64);
+    assert!(seq.frame(2).is_none());
+
+    let strict_json = serde_json::to_string(&strict).unwrap();
+    let apng = engine.encode_frames_raw(&seq, "apng").unwrap();
+    assert_eq!(
+        apng,
+        encode_frames_raw(&seq, "apng", Some(&strict_json)).unwrap()
+    );
+
+    let rt = decode_frames_raw(&apng, Some(&strict_json)).unwrap();
+    assert_eq!(
+        (rt.width(), rt.height(), rt.loop_count(), rt.len()),
+        (8, 6, Some(3), 2)
+    );
+    assert_eq!(rt.frames_slice()[0].delay_ms(), 40);
+    assert_eq!(rt.frames_slice()[0].disposal(), "none");
+    assert_eq!(rt.frames_slice()[0].blend(), "source");
+    assert_eq!(rt.frames_slice()[0].rgba_slice(), px0.as_slice());
+    let rt1 = rt.frame(1).unwrap();
+    assert_eq!(rt1.delay_ms(), 80);
+    assert_eq!(rt1.disposal(), "background");
+    assert_eq!(rt1.blend(), "over");
+    assert_eq!(rt1.take_rgba(), px1);
+
+    // Budget enforcement on encode_frames_raw and decode_frames_raw.
+    let one_frame_json = serde_json::to_string(&one_frame).unwrap();
+    assert_eq!(
+        encode_frames_raw(&seq, "apng", Some(&one_frame_json))
+            .unwrap_err()
+            .kind,
+        Some(BudgetKind::Frames)
+    );
+    assert_eq!(
+        decode_frames_raw(&apng, Some(&one_frame_json))
+            .unwrap_err()
+            .code,
+        "BUDGET_EXCEEDED"
+    );
+    let tight_live_json = serde_json::to_string(&tight_live).unwrap();
+    assert_eq!(
+        encode_frames_raw(&seq, "apng", Some(&tight_live_json))
+            .unwrap_err()
+            .kind,
+        Some(BudgetKind::LiveBytes)
+    );
+    assert_eq!(
+        engine.encode_frames_raw(&seq, "jpeg").unwrap_err().code,
+        "UNSUPPORTED_FEATURE"
+    );
+    assert_eq!(
+        engine.encode_frames_raw(&seq, "   ").unwrap_err().code,
+        "INVALID_ARGUMENT"
+    );
+
+    // Profile gating against Cargo workspace feature unification.
+    #[cfg(not(feature = "tiff"))]
+    {
+        assert_eq!(
+            engine.encode_frames_raw(&seq, "tiff").unwrap_err().code,
+            "UNSUPPORTED_FEATURE"
+        );
+        let tiff_magic = [b'I', b'I', 42, 0, 8, 0, 0, 0];
+        assert_eq!(
+            engine.decode_frames_raw(&tiff_magic).unwrap_err().code,
+            "UNSUPPORTED_FEATURE"
+        );
+    }
+    #[cfg(not(feature = "avif"))]
+    {
+        assert_eq!(
+            engine.encode_frames_raw(&seq, "avif").unwrap_err().code,
+            "UNSUPPORTED_FEATURE"
+        );
+        let avif_magic = b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00";
+        assert_eq!(
+            engine.decode_frames_raw(avif_magic).unwrap_err().code,
+            "UNSUPPORTED_FEATURE"
+        );
+    }
+}
+
+#[cfg(all(feature = "frames", feature = "gif", feature = "webp"))]
+#[test]
+fn frames_gif_and_webp_infinite_loop_roundtrip() {
+    use libimg_wasm::{WasmImageFrame, WasmImageSequence};
+
+    let strict = ResourceBudget::strict();
+    let engine = WasmEngine::with_budget(WasmResourceBudget::strict()).unwrap();
+    let mut seq = WasmImageSequence::new_raw(8, 6, None).unwrap();
+    seq.push_frame_raw(
+        WasmImageFrame::from_rgba8_raw(8, 6, &sample_opaque_rgba8(8, 6), 50, &strict).unwrap(),
+        &strict,
+    )
+    .unwrap();
+    seq.push_frame_raw(
+        WasmImageFrame::from_rgba8_raw(8, 6, &sample_rgba8(8, 6), 60, &strict).unwrap(),
+        &strict,
+    )
+    .unwrap();
+
+    for fmt in ["gif", "webp"] {
+        let encoded = engine.encode_frames_raw(&seq, fmt).unwrap();
+        let rt = engine.decode_frames_raw(&encoded).unwrap();
+        assert_eq!(rt.len(), 2, "{fmt}");
+        assert_eq!(rt.loop_count(), None, "{fmt}");
+    }
+}
+
+#[cfg(all(feature = "frames", feature = "tiff"))]
+#[test]
+fn frames_tiff_multipage_roundtrip() {
+    use libimg_wasm::{WasmImageFrame, WasmImageSequence};
+
+    let strict = ResourceBudget::strict();
+    let engine = WasmEngine::with_budget(WasmResourceBudget::strict()).unwrap();
+    let p0 = sample_rgba8(8, 6);
+    let p1 = sample_opaque_rgba8(4, 3);
+    let mut seq = WasmImageSequence::new_raw(8, 6, Some(1)).unwrap();
+    seq.push_frame_raw(
+        WasmImageFrame::from_rgba8_raw(8, 6, &p0, 0, &strict).unwrap(),
+        &strict,
+    )
+    .unwrap();
+    seq.push_frame_raw(
+        WasmImageFrame::from_rgba8_raw(4, 3, &p1, 0, &strict).unwrap(),
+        &strict,
+    )
+    .unwrap();
+
+    let tiff = engine.encode_frames_raw(&seq, "tiff").unwrap();
+    let rt = engine.decode_frames_raw(&tiff).unwrap();
+    assert_eq!(rt.len(), 2);
+    assert_eq!(rt.frames_slice()[0].rgba_slice(), p0.as_slice());
+    assert_eq!(
+        (rt.frames_slice()[1].width(), rt.frames_slice()[1].height()),
+        (4, 3)
+    );
+    assert_eq!(rt.frames_slice()[1].rgba_slice(), p1.as_slice());
+}

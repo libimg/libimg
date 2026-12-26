@@ -17,9 +17,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ::libimg::{
-    CodecFormat, CodecRegistry, DecodedImage, GainMap, ImgContext, PreflightReport, ResourceBudget,
+    BudgetKind, CodecFormat, CodecRegistry, DecodedImage, FrameBlend, FrameDisposal, GainMap,
+    ImageFrame, ImageSequence, ImgContext, ImgError, LoopCount, PreflightReport, ResourceBudget,
     register_builtin_codecs,
 };
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -35,8 +37,9 @@ pub use pipeline::PyPipeline;
 use crate::buffer::{fill_image_buffer, release_image_buffer};
 use crate::convert::{
     apply_budget_kwargs, channel_layout_str, container_kind_str, extract_input_bytes,
-    gain_map_image_format_str, gain_map_kind_str, img_err_to_py, parse_format, primaries_str,
-    sample_type_str, transfer_fn_str, validate_non_empty_path,
+    frame_blend_str, frame_disposal_str, gain_map_image_format_str, gain_map_kind_str,
+    img_err_to_py, loop_count_to_py, parse_format, parse_frame_blend, parse_frame_disposal,
+    parse_loop_count, primaries_str, sample_type_str, transfer_fn_str, validate_non_empty_path,
 };
 
 fn resolve_budget(budget: Option<&PyResourceBudget>) -> ResourceBudget {
@@ -683,6 +686,344 @@ impl PyImage {
     }
 }
 
+fn encode_sequence<'py>(
+    py: Python<'py>,
+    sequence: &PyImageSequence,
+    format: &str,
+    budget: Option<&PyResourceBudget>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let fmt = parse_format(format)?;
+    let budget = resolve_budget(budget);
+    let width = sequence.width;
+    let height = sequence.height;
+    let loop_count = sequence.loop_count;
+    let frames = Arc::clone(&sequence.frames);
+    let encoded = py
+        .detach(move || {
+            let ctx = ImgContext::new(budget)?;
+            let b = ctx.budget();
+            b.check_dimensions(width, height)?;
+            let count = u32::try_from(frames.len()).map_err(|_| {
+                ImgError::budget_exceeded(
+                    BudgetKind::Frames,
+                    u64::from(b.max_frames),
+                    frames.len() as u64,
+                )
+            })?;
+            b.check_frames(count)?;
+
+            // Validate every frame and cumulative pixel bytes before cloning any raster.
+            let mut cumulative = 0u64;
+            for f in frames.iter() {
+                b.check_spec(&f.image.spec)?;
+                let expected = f.image.spec.buffer_bytes()?;
+                if f.image.data.len() != expected {
+                    return Err(ImgError::malformed_bounds(
+                        "sequence frame pixel buffer byte length mismatch",
+                        None,
+                        expected as u64,
+                        f.image.data.len() as u64,
+                    ));
+                }
+                cumulative = cumulative.checked_add(expected as u64).ok_or_else(|| {
+                    ImgError::overflow(
+                        "encode_frames_cumulative_bytes",
+                        Some(cumulative),
+                        Some(expected as u64),
+                    )
+                })?;
+                b.check_alloc_bytes(cumulative)?;
+            }
+
+            let mut owned = Vec::with_capacity(frames.len());
+            for f in frames.iter() {
+                owned.push(
+                    ImageFrame::new((*f.image).clone())
+                        .with_delay_ms(f.delay_ms)
+                        .with_disposal(f.disposal)
+                        .with_blend(f.blend)
+                        .with_offset(f.x_offset, f.y_offset),
+                );
+            }
+            let seq = ImageSequence::new(width, height, owned)?.with_loop_count(loop_count);
+            ctx.encode_frames(&seq, fmt)
+        })
+        .map_err(img_err_to_py)?;
+    Ok(PyBytes::new(py, &encoded))
+}
+
+/// Immutable single frame or page pairing a shared `Image` with timing and
+/// compositing metadata.
+#[pyclass(name = "ImageFrame", module = "libimg", frozen)]
+#[derive(Debug, Clone)]
+pub struct PyImageFrame {
+    image: Arc<DecodedImage>,
+    delay_ms: u32,
+    disposal: FrameDisposal,
+    blend: FrameBlend,
+    x_offset: u32,
+    y_offset: u32,
+}
+
+impl PyImageFrame {
+    fn from_frame(mut frame: ImageFrame) -> Self {
+        // Each `ImageFrame` owns a single `(H, W, C)` raster (`len(seq)` holds
+        // the sequence length); normalize `frame_count` to 1 so PEP 3118
+        // `memoryview` / NumPy export works directly on decoded frames.
+        frame.image.spec.frame_count = 1;
+        Self {
+            image: Arc::new(frame.image),
+            delay_ms: frame.delay_ms,
+            disposal: frame.disposal,
+            blend: frame.blend,
+            x_offset: frame.x_offset,
+            y_offset: frame.y_offset,
+        }
+    }
+}
+
+#[pymethods]
+impl PyImageFrame {
+    /// Construct an immutable `ImageFrame` sharing `image`'s pixel buffer.
+    #[new]
+    #[pyo3(signature = (image, delay_ms=0, disposal="none", blend="source", x_offset=0, y_offset=0))]
+    fn new(
+        image: &PyImage,
+        delay_ms: u32,
+        disposal: &str,
+        blend: &str,
+        x_offset: u32,
+        y_offset: u32,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            image: Arc::clone(&image.inner),
+            delay_ms,
+            disposal: parse_frame_disposal(disposal)?,
+            blend: parse_frame_blend(blend)?,
+            x_offset,
+            y_offset,
+        })
+    }
+
+    /// Decoded frame or page raster (shares the underlying `Arc<DecodedImage>`).
+    #[getter]
+    fn image(&self) -> PyImage {
+        PyImage {
+            inner: Arc::clone(&self.image),
+        }
+    }
+
+    /// Display duration in milliseconds (`0` for static images and TIFF pages).
+    #[getter]
+    fn delay_ms(&self) -> u32 {
+        self.delay_ms
+    }
+
+    /// Disposal method (`'none'`, `'background'`, or `'previous'`).
+    #[getter]
+    fn disposal(&self) -> &'static str {
+        frame_disposal_str(self.disposal)
+    }
+
+    /// Blending mode (`'source'` or `'over'`).
+    #[getter]
+    fn blend(&self) -> &'static str {
+        frame_blend_str(self.blend)
+    }
+
+    /// Horizontal offset of the frame rectangle within the canvas in pixels.
+    #[getter]
+    fn x_offset(&self) -> u32 {
+        self.x_offset
+    }
+
+    /// Vertical offset of the frame rectangle within the canvas in pixels.
+    #[getter]
+    fn y_offset(&self) -> u32 {
+        self.y_offset
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ImageFrame(width={}, height={}, delay_ms={}, disposal='{}', blend='{}', \
+             x_offset={}, y_offset={})",
+            self.image.width(),
+            self.image.height(),
+            self.delay_ms,
+            self.disposal(),
+            self.blend(),
+            self.x_offset,
+            self.y_offset,
+        )
+    }
+}
+
+/// Immutable multi-frame animation or multi-page image sequence.
+#[pyclass(name = "ImageSequence", module = "libimg", frozen, sequence)]
+#[derive(Debug, Clone)]
+pub struct PyImageSequence {
+    width: u32,
+    height: u32,
+    loop_count: LoopCount,
+    frames: Arc<[PyImageFrame]>,
+}
+
+impl PyImageSequence {
+    fn from_sequence(seq: ImageSequence) -> Self {
+        let frames: Vec<PyImageFrame> = seq
+            .frames
+            .into_iter()
+            .map(PyImageFrame::from_frame)
+            .collect();
+        Self {
+            width: seq.width,
+            height: seq.height,
+            loop_count: seq.loop_count,
+            frames: Arc::from(frames),
+        }
+    }
+}
+
+#[pymethods]
+impl PyImageSequence {
+    /// Construct an immutable `ImageSequence` from a non-empty sequence of
+    /// `ImageFrame` objects.
+    ///
+    /// When `width` or `height` is `None`, it defaults to the bounding extent
+    /// (`max(x_offset + frame.width)` / `max(y_offset + frame.height)`).
+    /// `loop_count=None` means infinite looping; an integer `>= 1` sets a
+    /// finite play count (`0` raises `ValueError`).
+    #[new]
+    #[pyo3(signature = (frames, width=None, height=None, loop_count=None))]
+    fn new(
+        frames: Vec<PyRef<'_, PyImageFrame>>,
+        width: Option<u32>,
+        height: Option<u32>,
+        loop_count: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        if frames.is_empty() {
+            return Err(PyValueError::new_err(
+                "ImageSequence must contain at least one frame",
+            ));
+        }
+        let loop_count = parse_loop_count(loop_count)?;
+        let mut max_w = 0u32;
+        let mut max_h = 0u32;
+        if width.is_none() || height.is_none() {
+            for f in &frames {
+                if width.is_none() {
+                    let right = f.x_offset.checked_add(f.image.width()).ok_or_else(|| {
+                        img_err_to_py(ImgError::overflow(
+                            "sequence_canvas_width",
+                            Some(u64::from(f.x_offset)),
+                            Some(u64::from(f.image.width())),
+                        ))
+                    })?;
+                    max_w = max_w.max(right);
+                }
+                if height.is_none() {
+                    let bottom = f.y_offset.checked_add(f.image.height()).ok_or_else(|| {
+                        img_err_to_py(ImgError::overflow(
+                            "sequence_canvas_height",
+                            Some(u64::from(f.y_offset)),
+                            Some(u64::from(f.image.height())),
+                        ))
+                    })?;
+                    max_h = max_h.max(bottom);
+                }
+            }
+        }
+        let width = width.unwrap_or(max_w);
+        let height = height.unwrap_or(max_h);
+        if width == 0 || height == 0 {
+            return Err(PyValueError::new_err(
+                "ImageSequence canvas width and height must be greater than 0",
+            ));
+        }
+        let owned: Vec<PyImageFrame> = frames.into_iter().map(|f| (*f).clone()).collect();
+        Ok(Self {
+            width,
+            height,
+            loop_count,
+            frames: Arc::from(owned),
+        })
+    }
+
+    /// Logical canvas width in pixels.
+    #[getter]
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Logical canvas height in pixels.
+    #[getter]
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Logical canvas dimensions as `(width, height)`.
+    #[getter]
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Playback loop count (`None` for infinite, `>= 1` for finite play count).
+    #[getter]
+    fn loop_count(&self) -> Option<u32> {
+        loop_count_to_py(self.loop_count)
+    }
+
+    /// Return a list of `ImageFrame` items sharing the underlying pixel buffers.
+    #[getter]
+    fn frames(&self) -> Vec<PyImageFrame> {
+        self.frames.to_vec()
+    }
+
+    /// Encode this sequence into `format` (`'gif'`, `'png'`/`'apng'`, `'webp'`,
+    /// `'avif'`, or `'tiff'`/`'tif'`) under `budget` and return encoded `bytes`.
+    #[pyo3(signature = (format, budget=None))]
+    fn encode<'py>(
+        &self,
+        py: Python<'py>,
+        format: &str,
+        budget: Option<&PyResourceBudget>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        encode_sequence(py, self, format, budget)
+    }
+
+    fn __len__(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn __getitem__(&self, index: isize) -> PyResult<PyImageFrame> {
+        let len = self.frames.len();
+        let resolved = if index < 0 {
+            let len_i = isize::try_from(len).unwrap_or(isize::MAX);
+            len_i
+                .checked_add(index)
+                .and_then(|i| usize::try_from(i).ok())
+        } else {
+            usize::try_from(index).ok()
+        };
+        resolved
+            .and_then(|i| self.frames.get(i))
+            .cloned()
+            .ok_or_else(|| PyIndexError::new_err("ImageSequence index out of range"))
+    }
+
+    fn __repr__(&self) -> String {
+        let lc = self
+            .loop_count()
+            .map_or_else(|| "None".to_owned(), |n| n.to_string());
+        format!(
+            "ImageSequence(width={}, height={}, frames={}, loop_count={lc})",
+            self.width,
+            self.height,
+            self.frames.len(),
+        )
+    }
+}
+
 /// Return a sorted list of built-in codec IDs usable with `decode_as()`.
 ///
 /// Note that `'psd'` is decode-only (`'jpeg'` encodes baseline 8-bit JPEG,
@@ -790,6 +1131,40 @@ fn encode<'py>(py: Python<'py>, image: &PyImage, format: &str) -> PyResult<Bound
     encode_image(py, &image.inner, format)
 }
 
+/// Decode all frames or pages (`GIF`, `PNG`/`APNG`, `WebP`, `AVIF`/`avis`, or
+/// multi-page `TIFF`) from bytes-like `data` under `budget`.
+///
+/// Each returned `ImageFrame.image` has `frame_count` normalized to `1` so
+/// interleaved frames can be exported directly via `memoryview` / NumPy.
+#[pyfunction]
+#[pyo3(signature = (data, budget=None))]
+fn decode_frames(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    budget: Option<&PyResourceBudget>,
+) -> PyResult<PyImageSequence> {
+    let budget = resolve_budget(budget);
+    let input = extract_input_bytes(data, &budget)?;
+    let slice = input.as_slice();
+    let seq = py
+        .detach(|| ImgContext::new(budget)?.decode_frames(slice))
+        .map_err(img_err_to_py)?;
+    Ok(PyImageSequence::from_sequence(seq))
+}
+
+/// Encode an `ImageSequence` into `format` (`'gif'`, `'png'`/`'apng'`, `'webp'`,
+/// `'avif'`, or `'tiff'`/`'tif'`) under `budget` and return the encoded `bytes`.
+#[pyfunction]
+#[pyo3(signature = (sequence, format, budget=None))]
+fn encode_frames<'py>(
+    py: Python<'py>,
+    sequence: &PyImageSequence,
+    format: &str,
+    budget: Option<&PyResourceBudget>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    encode_sequence(py, sequence, format, budget)
+}
+
 /// Encode and write `image` to `path`, inferring the format from its extension.
 #[pyfunction]
 fn save(py: Python<'_>, image: &PyImage, path: PathBuf) -> PyResult<()> {
@@ -804,13 +1179,17 @@ fn libimg(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPreflightReport>()?;
     m.add_class::<PyGainMap>()?;
     m.add_class::<PyImage>()?;
+    m.add_class::<PyImageFrame>()?;
+    m.add_class::<PyImageSequence>()?;
     m.add_class::<PyPipeline>()?;
     m.add_function(wrap_pyfunction!(supported_formats, m)?)?;
     m.add_function(wrap_pyfunction!(probe, m)?)?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(decode_as, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_frames, m)?)?;
     m.add_function(wrap_pyfunction!(encode, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_frames, m)?)?;
     m.add_function(wrap_pyfunction!(save, m)?)?;
     Ok(())
 }

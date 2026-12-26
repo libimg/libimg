@@ -67,6 +67,8 @@ def test_module_and_pyproject(staged_so: Path, pyproject: Path, version: str) ->
         libimg.PreflightReport,
         libimg.GainMap,
         libimg.Image,
+        libimg.ImageFrame,
+        libimg.ImageSequence,
         libimg.Pipeline,
     ):
         assert cls.__module__ == "libimg"
@@ -727,6 +729,136 @@ def test_m6_metadata_color_and_codecs(fixtures: Path) -> None:
     assert raw_auto.width > 0 and raw_auto.height > 0
 
 
+def test_m9_sequences(fixtures: Path) -> None:
+    strict = libimg.ResourceBudget.strict()
+    img0 = libimg.open(fixtures / "sample_rgba8.png", strict)
+    img1 = img0.pipeline(strict).flip(True, False).run()
+    assert img0.to_bytes() != img1.to_bytes()
+
+    # Decode existing 2-frame GIF fixture (bytes, bytearray, memoryview).
+    gif_bytes = (fixtures / "sample_anim_2f.gif").read_bytes()
+    gif_seq = libimg.decode_frames(gif_bytes, strict)
+    assert isinstance(gif_seq, libimg.ImageSequence)
+    assert len(gif_seq) == 2
+    assert len(libimg.decode_frames(bytearray(gif_bytes), strict)) == 2
+    assert len(libimg.decode_frames(memoryview(gif_bytes), strict)) == 2
+
+    # ImageFrame construction, defaults, case-insensitive enums, and frozenness.
+    f0 = libimg.ImageFrame(img0, delay_ms=40)
+    assert f0.delay_ms == 40
+    assert f0.disposal == "none" and f0.blend == "source"
+    assert f0.x_offset == 0 and f0.y_offset == 0
+    assert "ImageFrame(" in repr(f0)
+    f1 = libimg.ImageFrame(img1, delay_ms=80, disposal="BACKGROUND", blend="Over")
+    assert f1.disposal == "background" and f1.blend == "over"
+    assert libimg.ImageFrame(img0, disposal="previous").disposal == "previous"
+    assert_raises(ValueError, libimg.ImageFrame, img0, 0, "bogus")
+    assert_raises(ValueError, libimg.ImageFrame, img0, 0, "none", "bogus")
+    assert_raises(AttributeError, setattr, f0, "delay_ms", 10)
+
+    # ImageSequence validation (empty, loop_count=0/bool/neg, zero dims, overflow).
+    assert_raises(ValueError, libimg.ImageSequence, [])
+    assert_raises(ValueError, lambda: libimg.ImageSequence([f0], loop_count=0))
+    assert_raises(TypeError, lambda: libimg.ImageSequence([f0], loop_count=True))
+    assert_raises(TypeError, lambda: libimg.ImageSequence([f0], loop_count=False))
+    assert_raises(OverflowError, lambda: libimg.ImageSequence([f0], loop_count=-1))
+    assert_raises(ValueError, lambda: libimg.ImageSequence([f0], width=0))
+    assert_raises(ValueError, lambda: libimg.ImageSequence([f0], height=0))
+    f_ovf = libimg.ImageFrame(img0, x_offset=0xFFFF_FFFF)
+    assert_raises(OverflowError, libimg.ImageSequence, [f_ovf])
+
+    seq = libimg.ImageSequence([f0, f1], loop_count=3)
+    assert seq.width == img0.width and seq.height == img0.height
+    assert seq.dimensions == (img0.width, img0.height)
+    assert seq.loop_count == 3
+    assert len(seq) == 2
+    assert len(seq.frames) == 2
+    assert seq[0].delay_ms == 40 and seq[1].delay_ms == 80
+    assert seq[-1].delay_ms == 80 and seq[-2].delay_ms == 40
+    assert [f.delay_ms for f in seq] == [40, 80]
+    assert_raises(IndexError, lambda: seq[2])
+    assert_raises(IndexError, lambda: seq[-3])
+    assert_raises(AttributeError, setattr, seq, "width", 1)
+    assert "ImageSequence(" in repr(seq)
+
+    # APNG round-trip via encode_frames() and seq.encode() (decode_frames
+    # composites onto the full canvas, so disposal="background" on frame 0
+    # clears before blending semi-transparent frame 1 with blend="over").
+    apng_seq = libimg.ImageSequence(
+        [libimg.ImageFrame(img0, delay_ms=40, disposal="background"), f1],
+        loop_count=3,
+    )
+    apng = libimg.encode_frames(apng_seq, "apng", strict)
+    assert apng == apng_seq.encode("apng", strict)
+    apng_rt = libimg.decode_frames(apng, strict)
+    assert apng_rt.dimensions == seq.dimensions
+    assert apng_rt.loop_count == 3
+    assert len(apng_rt) == 2
+    assert apng_rt[0].delay_ms == 40 and apng_rt[0].disposal == "background"
+    assert apng_rt[0].blend == "source"
+    assert apng_rt[0].image.to_bytes() == img0.to_bytes()
+    assert apng_rt[1].delay_ms == 80 and apng_rt[1].disposal == "background"
+    assert apng_rt[1].blend == "over"
+    # Porter-Duff `over` on transparent black leaves alpha==0 pixels as (0,0,0,0).
+    img1_raw = img1.to_bytes()
+    expected_over = bytearray(img1_raw)
+    for i in range(0, len(expected_over), 4):
+        if expected_over[i + 3] == 0:
+            expected_over[i : i + 4] = b"\x00\x00\x00\x00"
+    assert apng_rt[1].image.to_bytes() == bytes(expected_over)
+    # `blend="source"` preserves straight RGB even where alpha == 0.
+    src_seq = libimg.ImageSequence(
+        [f0, libimg.ImageFrame(img1, delay_ms=80, disposal="none", blend="source")],
+        loop_count=2,
+    )
+    src_rt = libimg.decode_frames(src_seq.encode("apng", strict), strict)
+    assert src_rt[0].disposal == "none" and src_rt[1].blend == "source"
+    assert src_rt[1].image.to_bytes() == img1_raw
+    # Decoded frame images normalize frame_count=1 for PEP 3118 zero-copy views.
+    assert apng_rt[0].image.frame_count == 1
+    with memoryview(apng_rt[0].image) as mv:
+        assert mv.shape == (img0.height, img0.width, 4)
+        assert mv.readonly
+    with memoryview(gif_seq[0].image) as gmv:
+        assert gmv.shape == (gif_seq.height, gif_seq.width, 4)
+
+    # Multi-page TIFF round-trip (including mixed-size pages via bounding canvas).
+    tiny = libimg.open(fixtures / "sample_1x1.png", strict)
+    tiff_seq = libimg.ImageSequence([libimg.ImageFrame(img0), libimg.ImageFrame(tiny)])
+    assert tiff_seq.dimensions == (img0.width, img0.height)
+    tiff_bytes = libimg.encode_frames(tiff_seq, "tiff", strict)
+    tiff_rt = libimg.decode_frames(tiff_bytes, strict)
+    assert len(tiff_rt) == 2
+    assert tiff_rt[0].image.to_bytes() == img0.to_bytes()
+    assert tiff_rt[1].image.dimensions == (1, 1)
+    assert tiff_rt[1].image.to_bytes() == tiny.to_bytes()
+
+    # Infinite loop_count=None round-trip via GIF and WebP.
+    inf_seq = libimg.ImageSequence(
+        [libimg.ImageFrame(img0, delay_ms=50), libimg.ImageFrame(img1, delay_ms=50)],
+        loop_count=None,
+    )
+    assert inf_seq.loop_count is None
+    for fmt in ("gif", "webp"):
+        enc = libimg.encode_frames(inf_seq, fmt, strict)
+        rt = libimg.decode_frames(enc, strict)
+        assert len(rt) == 2
+        assert rt.loop_count is None
+
+    # Budget and error paths.
+    one_frame = strict.replace(max_frames=1)
+    assert_raises(MemoryError, libimg.encode_frames, seq, "apng", one_frame)
+    assert_raises(MemoryError, libimg.decode_frames, apng, one_frame)
+    tight_live = strict.replace(max_live_bytes=len(img0.to_bytes()) + 16)
+    assert_raises(MemoryError, libimg.encode_frames, seq, "apng", tight_live)
+    bomb_bytes = (fixtures / "b1_bomb.png").read_bytes()
+    assert_raises(MemoryError, libimg.decode_frames, bomb_bytes, strict)
+    assert_raises(ValueError, libimg.decode_frames, b"", strict)
+    assert_raises(NotImplementedError, libimg.encode_frames, seq, "jpeg", strict)
+    assert_raises(NotImplementedError, libimg.encode_frames, seq, "nope", strict)
+    assert_raises(TypeError, libimg.decode_frames, "not-bytes", strict)
+
+
 def main() -> None:
     fixtures = Path(sys.argv[1])
     staged_so = Path(sys.argv[2])
@@ -740,6 +872,7 @@ def main() -> None:
     test_codecs_and_io(fixtures)
     test_pipeline_parity(fixtures)
     test_m6_metadata_color_and_codecs(fixtures)
+    test_m9_sequences(fixtures)
     test_multithreaded_gil_released_execution(fixtures)
     print("PYTHON_API_SMOKE_OK")
 

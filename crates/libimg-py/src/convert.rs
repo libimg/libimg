@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use ::libimg::core::IoErrorKind;
 use ::libimg::{
-    BorderMode, ChannelLayout, CodecFormat, ContainerKind, GainMapImageFormat, GainMapKind,
-    ImgError, Primaries, ResourceBudget, SampleType, TransferFn,
+    BorderMode, ChannelLayout, CodecFormat, ContainerKind, FrameBlend, FrameDisposal,
+    GainMapImageFormat, GainMapKind, ImgError, LoopCount, Primaries, ResourceBudget, SampleType,
+    TransferFn,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
@@ -187,6 +188,84 @@ pub(crate) const fn gain_map_image_format_str(format: GainMapImageFormat) -> &'s
     match format {
         GainMapImageFormat::Jpeg => "jpeg",
         GainMapImageFormat::Av1 => "av1",
+    }
+}
+
+/// Parse a [`FrameDisposal`] string (`"none"`, `"background"`, or `"previous"`),
+/// case-insensitively in ASCII.
+pub(crate) fn parse_frame_disposal(disposal: &str) -> PyResult<FrameDisposal> {
+    if disposal.eq_ignore_ascii_case("none") {
+        Ok(FrameDisposal::None)
+    } else if disposal.eq_ignore_ascii_case("background") {
+        Ok(FrameDisposal::Background)
+    } else if disposal.eq_ignore_ascii_case("previous") {
+        Ok(FrameDisposal::Previous)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "invalid frame disposal `{disposal}`; expected 'none', 'background', or 'previous'"
+        )))
+    }
+}
+
+/// Canonical lowercase label for a [`FrameDisposal`].
+#[inline]
+pub(crate) const fn frame_disposal_str(disposal: FrameDisposal) -> &'static str {
+    match disposal {
+        FrameDisposal::None => "none",
+        FrameDisposal::Background => "background",
+        FrameDisposal::Previous => "previous",
+    }
+}
+
+/// Parse a [`FrameBlend`] string (`"source"` or `"over"`), case-insensitively
+/// in ASCII.
+pub(crate) fn parse_frame_blend(blend: &str) -> PyResult<FrameBlend> {
+    if blend.eq_ignore_ascii_case("source") {
+        Ok(FrameBlend::Source)
+    } else if blend.eq_ignore_ascii_case("over") {
+        Ok(FrameBlend::Over)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "invalid frame blend `{blend}`; expected 'source' or 'over'"
+        )))
+    }
+}
+
+/// Canonical lowercase label for a [`FrameBlend`].
+#[inline]
+pub(crate) const fn frame_blend_str(blend: FrameBlend) -> &'static str {
+    match blend {
+        FrameBlend::Source => "source",
+        FrameBlend::Over => "over",
+    }
+}
+
+/// Parse an optional Python `loop_count` (`None` = infinite, integer `>= 1` =
+/// finite play count; `0` raises `ValueError`, `bool` raises `TypeError`).
+pub(crate) fn parse_loop_count(value: Option<&Bound<'_, PyAny>>) -> PyResult<LoopCount> {
+    let Some(obj) = value else {
+        return Ok(LoopCount::Infinite);
+    };
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "loop_count must be a positive int or None, not bool",
+        ));
+    }
+    let count: u32 = obj.extract()?;
+    if count == 0 {
+        return Err(PyValueError::new_err(
+            "loop_count must be >= 1 (use None for infinite looping)",
+        ));
+    }
+    Ok(LoopCount::Finite(count))
+}
+
+/// Convert a [`LoopCount`] to Python (`None` for infinite, `Some(n)` for finite).
+#[inline]
+pub(crate) const fn loop_count_to_py(loop_count: LoopCount) -> Option<u32> {
+    match loop_count {
+        LoopCount::Infinite => None,
+        LoopCount::Finite(n) => Some(n),
     }
 }
 

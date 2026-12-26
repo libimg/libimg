@@ -3,8 +3,10 @@
 //! Tier-1 WebAssembly (`wasm32-unknown-unknown`) bindings and pure-Rust wrappers for `libimg`.
 //!
 //! Feature profiles:
-//! - `minimal`: `png` + `jpeg` (JPEG decode-only; keeps `minimal` within the `H7` Brotli budget)
-//! - `web_default` (default): `png` + `jpeg` + `jpeg_encode` + `webp` + `gif` + `qoi` + `pnm`
+//! - `minimal`: `png` + `jpeg` (JPEG decode-only, no multi-frame API; keeps `minimal` within the
+//!   `H7` Brotli budget)
+//! - `web_default` (default): `png` + `jpeg` + `jpeg_encode` + `frames` + `webp` + `gif` + `qoi`
+//!   + `pnm`
 //! - `full_raw_hdr`: all web codecs + `exr` + `tiff` + `dng` + `raw` + `bmp` + `tga` + `hdr` +
 //!   `ico` + `avif` + `farbfeld` + `dds` + `psd`
 
@@ -32,6 +34,14 @@ use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wasm_bindgen::prelude::*;
+
+#[cfg(feature = "frames")]
+mod frames;
+#[cfg(feature = "frames")]
+pub use frames::{
+    WasmImageFrame, WasmImageSequence, decode_frames, decode_frames_raw, encode_frames,
+    encode_frames_raw,
+};
 
 /// Detailed fields carried inside [`WasmError`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -657,7 +667,8 @@ pub fn active_profile_name() -> String {
         feature = "pnm",
         feature = "png",
         feature = "jpeg",
-        feature = "jpeg_encode"
+        feature = "jpeg_encode",
+        feature = "frames"
     )) {
         "full_raw_hdr".to_owned()
     } else if cfg!(all(
@@ -667,7 +678,8 @@ pub fn active_profile_name() -> String {
         feature = "pnm",
         feature = "png",
         feature = "jpeg",
-        feature = "jpeg_encode"
+        feature = "jpeg_encode",
+        feature = "frames"
     )) {
         "web_default".to_owned()
     } else {

@@ -13,15 +13,18 @@
  *   `libimg_string_free`. There is no shared global error state, so concurrent
  *   calls from multiple threads never race on error reporting.
  * - All non-NULL, properly aligned output pointers (`out_ctx`, `out_image`,
- *   `out_data`, `out_len`, `out_preflight`, `out_formats`) are cleared to
- *   NULL / 0 on entry before validation or execution.
- * - `const LibimgContext *` and `const LibimgImage *` handles may be shared
- *   concurrently across threads for read-only calls, provided no thread calls
- *   `libimg_context_free` / `libimg_image_free` on the handle until all other
- *   calls using it have returned.
+ *   `out_seq`, `out_frame`, `out_data`, `out_len`, `out_preflight`,
+ *   `out_formats`, `out_color`, `out_has_gain_map`) are cleared to NULL / 0 on
+ *   entry before validation or execution.
+ * - `const LibimgContext *`, `const LibimgImage *`, and `const LibimgSequence *`
+ *   handles may be shared concurrently across threads for read-only calls,
+ *   provided no thread calls `libimg_context_free` / `libimg_image_free` /
+ *   `libimg_sequence_free` on the handle until all other calls using it have
+ *   returned.
  * - Free functions accept NULL as a safe no-op. Never free pointers returned by
- *   `libimg_version_string` or `libimg_image_data`, and never pass
- *   libimg-allocated pointers to libc `free()`.
+ *   `libimg_version_string`, `libimg_image_data`, or borrowed
+ *   `LibimgFrame.image` handles returned by `libimg_sequence_frame`, and never
+ *   pass libimg-allocated pointers to libc `free()`.
  * - Do not compile with `-fshort-enums`; enum types match Rust's default
  *   platform `#[repr(C)]` enum ABI.
  */
@@ -130,6 +133,9 @@ typedef struct LibimgContext LibimgContext;
 /** Opaque owned decoded image buffer and validated metadata. */
 typedef struct LibimgImage LibimgImage;
 
+/** Opaque owned multi-frame animation or multi-page image sequence. */
+typedef struct LibimgSequence LibimgSequence;
+
 /**
  * Context-scoped resource and adversarial-bomb limits (mirrors `ResourceBudget`).
  *
@@ -219,6 +225,55 @@ typedef struct LibimgColorSpace {
     uint8_t has_icc_profile;  /* 1 if non-empty ICC profile is attached, else 0 */
     uint8_t reserved[2];      /* always 0 */
 } LibimgColorSpace;
+
+/** Sentinel `loop_count` value meaning repeat indefinitely (`LoopCount::Infinite`). */
+#define LIBIMG_LOOP_INFINITE 0u
+
+/** Frame disposal method discriminant stored in `LibimgFrame.disposal`. */
+typedef enum LibimgFrameDisposal {
+    LIBIMG_DISPOSAL_NONE = 0,
+    LIBIMG_DISPOSAL_BACKGROUND = 1,
+    LIBIMG_DISPOSAL_PREVIOUS = 2
+} LibimgFrameDisposal;
+
+/** Frame blending mode discriminant stored in `LibimgFrame.blend`. */
+typedef enum LibimgFrameBlend {
+    LIBIMG_BLEND_SOURCE = 0,
+    LIBIMG_BLEND_OVER = 1
+} LibimgFrameBlend;
+
+/**
+ * Additive canvas and loop-count descriptor passed to `libimg_sequence_new`
+ * (12 bytes, 4-byte aligned, no implicit padding).
+ * `loop_count == LIBIMG_LOOP_INFINITE` (0) means infinite; `>= 1` means a
+ * finite play count (`1` = play once).
+ */
+typedef struct LibimgSequenceInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t loop_count;
+} LibimgSequenceInfo;
+
+/**
+ * Additive frame descriptor pairing a borrowed `LibimgImage` handle with
+ * timing and compositing metadata (no implicit padding on 32-bit or 64-bit
+ * targets; `reserved` must be 0 on input and is always 0 on output).
+ *
+ * `disposal` and `blend` are fixed-width `uint32_t` fields so out-of-range tags
+ * fail with `LIBIMG_STATUS_INVALID_ARG` without undefined behavior.
+ * When returned by `libimg_sequence_frame`, `image` is borrowed from the
+ * parent `LibimgSequence` and valid until `libimg_sequence_free`; do NOT pass
+ * it to `libimg_image_free`.
+ */
+typedef struct LibimgFrame {
+    const LibimgImage *image;
+    uint32_t delay_ms;
+    uint32_t disposal;        /* LibimgFrameDisposal */
+    uint32_t blend;           /* LibimgFrameBlend */
+    uint32_t x_offset;
+    uint32_t y_offset;
+    uint32_t reserved;        /* must be 0 */
+} LibimgFrame;
 
 /** Parameters for `LIBIMG_OP_LEVELS` (RGB remapped; alpha mapped/clamped over [0.0, 1.0]). */
 typedef struct LibimgOpLevels {
@@ -437,6 +492,85 @@ LibimgStatus libimg_save(
     char **out_err
 );
 
+/* ---- Multi-frame / multi-page sequences ---- */
+
+/**
+ * Decode all frames or pages (GIF, PNG/APNG, WebP, AVIF/avis, or multi-page
+ * TIFF) from `[data, data + len)` under `ctx`'s `ResourceBudget`.
+ * `data` must be non-NULL and `0 < len <= PTRDIFF_MAX`, and `len` is checked
+ * against `ctx.budget.max_bytes_read` before reading.
+ * Free `*out_seq` with `libimg_sequence_free`.
+ */
+LibimgStatus libimg_decode_frames(
+    const LibimgContext *ctx,
+    const uint8_t *data,
+    size_t len,
+    LibimgSequence **out_seq,
+    char **out_err
+);
+
+/**
+ * Construct a new owned `LibimgSequence` by validating and cloning
+ * `frames[0..frames_len)` under `ctx`'s `ResourceBudget` (`max_frames`,
+ * canvas and per-frame dimensions/specs, and cumulative `max_live_bytes` /
+ * `max_total_bytes`). `frames` must be non-NULL, aligned,
+ * `0 < frames_len <= ctx.budget.max_frames`, and
+ * `frames_len * sizeof(LibimgFrame) <= PTRDIFF_MAX`.
+ * Every frame descriptor is validated before cloning any pixel buffer, so
+ * mid-sequence errors leak nothing and leave `*out_seq == NULL`.
+ * Free `*out_seq` with `libimg_sequence_free`.
+ */
+LibimgStatus libimg_sequence_new(
+    const LibimgContext *ctx,
+    const LibimgSequenceInfo *info,
+    const LibimgFrame *frames,
+    size_t frames_len,
+    LibimgSequence **out_seq,
+    char **out_err
+);
+
+/**
+ * Encode `seq` into `format` (e.g. `"gif"`, `"png"`/`"apng"`, `"webp"`,
+ * `"avif"`, or `"tiff"`/`"tif"`) under `ctx`'s `ResourceBudget`.
+ * Free `*out_data` with `libimg_bytes_free(*out_data, *out_len)`.
+ */
+LibimgStatus libimg_encode_frames(
+    const LibimgContext *ctx,
+    const LibimgSequence *seq,
+    const char *format,
+    uint8_t **out_data,
+    size_t *out_len,
+    char **out_err
+);
+
+/** Return logical canvas width in pixels, or 0 if `seq` is NULL/misaligned. */
+uint32_t libimg_sequence_width(const LibimgSequence *seq);
+
+/** Return logical canvas height in pixels, or 0 if `seq` is NULL/misaligned. */
+uint32_t libimg_sequence_height(const LibimgSequence *seq);
+
+/**
+ * Return playback loop count (`LIBIMG_LOOP_INFINITE` = 0 for infinite, `>= 1`
+ * for finite play count), or 0 if `seq` is NULL/misaligned.
+ */
+uint32_t libimg_sequence_loop_count(const LibimgSequence *seq);
+
+/** Return the number of frames or pages in `seq`, or 0 if `seq` is NULL/misaligned. */
+size_t libimg_sequence_len(const LibimgSequence *seq);
+
+/**
+ * Populate `*out_frame` with frame `index` of `seq`.
+ * `out_frame->image` is borrowed from `seq` and valid until
+ * `libimg_sequence_free(seq)`; do NOT pass it to `libimg_image_free`.
+ * Returns `LIBIMG_STATUS_INVALID_ARG` if `index >= libimg_sequence_len(seq)`.
+ */
+LibimgStatus libimg_sequence_frame(
+    const LibimgSequence *seq,
+    size_t index,
+    LibimgFrame *out_frame,
+    char **out_err
+);
+
 /* ---- Image inspection (borrowed; valid until `libimg_image_free`) ---- */
 
 /** Return image width in pixels, or 0 if `image` is NULL/misaligned. */
@@ -565,14 +699,21 @@ LibimgStatus libimg_image_auto_orient(
 void libimg_string_free(char *s);
 
 /**
- * Free a byte buffer returned by `libimg_encode_bytes`.
- * When `data` is non-NULL, `len` must match the exact `*out_len` produced by
- * `libimg_encode_bytes`.
+ * Free a byte buffer returned by `libimg_encode_bytes` or
+ * `libimg_encode_frames`. When `data` is non-NULL, `len` must match the exact
+ * `*out_len` produced by that call.
  */
 void libimg_bytes_free(uint8_t *data, size_t len);
 
 /** Free an image handle returned by `libimg_open`, `libimg_decode_bytes*`, or `libimg_apply_ops`. */
 void libimg_image_free(LibimgImage *image);
+
+/**
+ * Free a sequence handle returned by `libimg_decode_frames` or
+ * `libimg_sequence_new`. Invalidates all borrowed `LibimgFrame.image` pointers
+ * previously returned by `libimg_sequence_frame` for `seq`.
+ */
+void libimg_sequence_free(LibimgSequence *seq);
 
 /** Free a context handle returned by `libimg_context_new` or `libimg_context_default`. */
 void libimg_context_free(LibimgContext *ctx);

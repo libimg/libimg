@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use libimg_core::{
@@ -8,7 +8,8 @@ use libimg_core::{
 use tiff::Directory;
 use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
 use tiff::encoder::colortype;
-use tiff::encoder::{DirectoryEncoder, TiffEncoder, TiffKindStandard};
+use tiff::encoder::compression::DeflateLevel;
+use tiff::encoder::{Compression, DirectoryEncoder, TiffEncoder, TiffKindStandard};
 use tiff::tags::{ExtraSamples, SampleFormat, Tag, Type};
 
 use crate::exif::{
@@ -19,6 +20,107 @@ use crate::sequence::{ImageFrame, ImageSequence, LoopCount};
 use crate::{ContainerKind, DecodedImage, PreflightReport, preflight};
 
 const TAG_PAGE_NUMBER: Tag = Tag::Unknown(297);
+const TIFF_DEFAULT_STRIP_TARGET_BYTES: u64 = 1_000_000;
+
+/// Lossless strip compression method for TIFF encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TiffCompression {
+    /// Uncompressed strip data (TIFF `Compression` tag `1`).
+    #[default]
+    Uncompressed,
+    /// Lempel-Ziv-Welch lossless compression (TIFF `Compression` tag `5`).
+    Lzw,
+    /// Zlib/Deflate lossless compression at balanced level (TIFF `Compression` tag `8`).
+    Deflate,
+    /// Byte-oriented PackBits run-length encoding, one row per strip (TIFF `Compression` tag
+    /// `32773`).
+    PackBits,
+}
+
+impl TiffCompression {
+    fn to_tiff(self) -> Compression {
+        match self {
+            Self::Uncompressed => Compression::Uncompressed,
+            Self::Lzw => Compression::Lzw,
+            Self::Deflate => Compression::Deflate(DeflateLevel::Balanced),
+            Self::PackBits => Compression::Packbits,
+        }
+    }
+}
+
+/// Options controlling [`encode_tiff_with_options`], [`encode_tiff_pages_with_options`], and
+/// [`encode_tiff_frames_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TiffEncodeOptions {
+    /// Strip compression method (default [`TiffCompression::Uncompressed`]).
+    pub compression: TiffCompression,
+}
+
+/// In-memory `Write + Seek` buffer capping output length and capacity so
+/// `output + reserved_scratch <= max_live_bytes` even when compression expands incompressible data.
+struct BudgetedCursor {
+    inner: Cursor<Vec<u8>>,
+    out_limit: u64,
+    reserved_scratch: u64,
+    exceeded: Option<u64>,
+}
+
+impl BudgetedCursor {
+    fn new(max_live_bytes: u64, reserved_scratch: u64) -> Self {
+        Self {
+            inner: Cursor::new(Vec::new()),
+            out_limit: max_live_bytes.saturating_sub(reserved_scratch),
+            reserved_scratch,
+            exceeded: None,
+        }
+    }
+
+    fn record_exceeded(&mut self, end: u64) -> io::Error {
+        let observed = end.saturating_add(self.reserved_scratch);
+        self.exceeded.get_or_insert(observed);
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "TIFF encoded output exceeds ResourceBudget::max_live_bytes",
+        )
+    }
+}
+
+impl Write for BudgetedCursor {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(observed) = self.exceeded {
+            return Err(self.record_exceeded(observed.saturating_sub(self.reserved_scratch)));
+        }
+        let end = match self.inner.position().checked_add(buf.len() as u64) {
+            Some(end) if end <= self.out_limit => end,
+            Some(end) => return Err(self.record_exceeded(end)),
+            None => return Err(self.record_exceeded(u64::MAX)),
+        };
+        let end_usize = usize::try_from(end).map_err(|_| self.record_exceeded(end))?;
+        let vec = self.inner.get_mut();
+        if end_usize > vec.capacity() {
+            let cap_limit = usize::try_from(self.out_limit).unwrap_or(usize::MAX);
+            let target = vec
+                .capacity()
+                .saturating_mul(2)
+                .max(end_usize)
+                .min(cap_limit);
+            if vec.try_reserve_exact(target - vec.len()).is_err() {
+                return Err(self.record_exceeded(end));
+            }
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for BudgetedCursor {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
 
 /// Decode the primary IFD (page 0) of a TIFF or BigTIFF image gated by
 /// [`preflight::check_container_preflight`] (`B1–B10`, IFD cycles) and [`ResourceBudget`].
@@ -149,25 +251,72 @@ pub fn encode_tiff_frames(sequence: &ImageSequence) -> ImgResult<Vec<u8>> {
     )
 }
 
+/// Encode a unified [`ImageSequence`] as a multi-page TIFF container using `opts` under
+/// [`ResourceBudget::default()`].
+pub fn encode_tiff_frames_with_options(
+    sequence: &ImageSequence,
+    opts: TiffEncodeOptions,
+) -> ImgResult<Vec<u8>> {
+    encode_tiff_frames_with_budget(sequence, opts, &ResourceBudget::default())
+}
+
+fn encode_tiff_frames_with_budget(
+    sequence: &ImageSequence,
+    opts: TiffEncodeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    crate::sequence::validate_encode_sequence(sequence, budget)?;
+    encode_tiff_sequence_with_options_and_budget(sequence, opts, budget)
+}
+
 /// Encode one or more [`DecodedImage`] pages into a multi-page uncompressed TIFF container
 /// under [`ResourceBudget::default()`] without cloning input pixel buffers.
 pub fn encode_tiff_pages(pages: &[DecodedImage]) -> ImgResult<Vec<u8>> {
+    encode_tiff_pages_with_options(pages, TiffEncodeOptions::default())
+}
+
+/// Encode one or more [`DecodedImage`] pages into a multi-page TIFF container using `opts`
+/// under [`ResourceBudget::default()`] without cloning input pixel buffers.
+pub fn encode_tiff_pages_with_options(
+    pages: &[DecodedImage],
+    opts: TiffEncodeOptions,
+) -> ImgResult<Vec<u8>> {
+    encode_tiff_pages_with_budget(pages, opts, &ResourceBudget::default())
+}
+
+fn encode_tiff_pages_with_budget(
+    pages: &[DecodedImage],
+    opts: TiffEncodeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    budget.validate()?;
     if pages.is_empty() {
         return Err(ImgError::malformed(
             "multi-page TIFF requires at least one page",
             None,
         ));
     }
-    let budget = ResourceBudget::default();
     let count = u32::try_from(pages.len())
         .map_err(|_| ImgError::overflow("tiff_page_count", Some(pages.len() as u64), None))?;
     budget.check_frames(count)?;
-    encode_tiff_images_with_budget(pages.iter(), &budget)
+    encode_tiff_slices_with_budget(
+        pages.iter().map(|img| (&img.spec, img.data.as_slice())),
+        opts,
+        budget,
+    )
 }
 
 /// Encode a unified [`ImageSequence`] as a multi-page uncompressed TIFF container under `budget`.
 pub(crate) fn encode_tiff_sequence_with_budget(
     sequence: &ImageSequence,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    encode_tiff_sequence_with_options_and_budget(sequence, TiffEncodeOptions::default(), budget)
+}
+
+fn encode_tiff_sequence_with_options_and_budget(
+    sequence: &ImageSequence,
+    opts: TiffEncodeOptions,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
     for f in &sequence.frames {
@@ -181,23 +330,53 @@ pub(crate) fn encode_tiff_sequence_with_budget(
             ));
         }
     }
-    encode_tiff_images_with_budget(sequence.frames.iter().map(|f| &f.image), budget)
+    encode_tiff_slices_with_budget(
+        sequence
+            .frames
+            .iter()
+            .map(|f| (&f.image.spec, f.image.data.as_slice())),
+        opts,
+        budget,
+    )
 }
 
-fn encode_tiff_images_with_budget<'a, I>(images: I, budget: &ResourceBudget) -> ImgResult<Vec<u8>>
+fn encode_tiff_slices_with_budget<'a, I>(
+    images: I,
+    opts: TiffEncodeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>>
 where
-    I: Iterator<Item = &'a DecodedImage> + Clone,
+    I: Iterator<Item = (&'a ImageSpec, &'a [u8])> + Clone,
 {
+    budget.validate()?;
     let mut cumulative_out = 0u64;
     let mut cumulative_meta = 0u64;
     let mut max_scratch = 0u64;
     let mut page_count = 0usize;
-    for image in images.clone() {
+    for (spec, data) in images.clone() {
         page_count += 1;
-        let spec = &image.spec;
         budget.check_spec(spec)?;
-        validate_tiff_encode_input(spec, &image.data)?;
-        let page_bytes = image.data.len() as u64;
+        validate_tiff_encode_input(spec, data)?;
+        let page_bytes = data.len() as u64;
+        let row_bytes = u64::from(spec.width)
+            .checked_mul(u64::from(spec.format.channel_count()))
+            .and_then(|s| s.checked_mul(spec.format.bytes_per_sample() as u64))
+            .ok_or_else(|| ImgError::overflow("tiff_encode_row_bytes", None, None))?;
+        let rows_per_strip = match opts.compression {
+            TiffCompression::PackBits => 1,
+            TiffCompression::Uncompressed | TiffCompression::Lzw | TiffCompression::Deflate => {
+                TIFF_DEFAULT_STRIP_TARGET_BYTES.div_ceil(row_bytes)
+            }
+        };
+        let strip_count = u64::from(spec.height).div_ceil(rows_per_strip);
+        budget.check_tile_count(strip_count)?;
+        let strip_table_bytes = if strip_count > 1 {
+            strip_count
+                .checked_mul(8)
+                .ok_or_else(|| ImgError::overflow("tiff_strip_table_bytes", None, None))?
+        } else {
+            0
+        };
         let exif_expanded = match spec.exif.as_deref() {
             Some(exif) => estimate_exif_tiff_encode_bytes(exif, budget)?,
             None => 0,
@@ -214,6 +393,7 @@ where
         cumulative_out = cumulative_out
             .checked_add(page_bytes)
             .and_then(|v| v.checked_add(meta_bytes))
+            .and_then(|v| v.checked_add(strip_table_bytes))
             .ok_or_else(|| ImgError::overflow("tiff_encode_total_bytes", None, None))?;
         let pixel_scratch = if spec.format.sample_type != SampleType::U8 {
             page_bytes
@@ -231,36 +411,56 @@ where
     budget.check_alloc_bytes(peak)?;
 
     let total_pages_u16 = u16::try_from(page_count).unwrap_or(0);
-    let mut out = Vec::new();
-    {
-        let mut cur = Cursor::new(&mut out);
-        let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
-        for (idx, image) in images.enumerate() {
+    let mut cur = BudgetedCursor::new(budget.max_live_bytes, max_scratch);
+    let encode_res = (|| -> ImgResult<()> {
+        let mut encoder = TiffEncoder::new(&mut cur)
+            .map_err(map_tiff_encode_error)?
+            .with_compression(opts.compression.to_tiff());
+        for (idx, (spec, data)) in images.enumerate() {
             let page_number = if page_count > 1 {
                 u16::try_from(idx).ok().map(|p| [p, total_pages_u16])
             } else {
                 None
             };
-            encode_tiff_page(&mut encoder, &image.spec, &image.data, page_number, budget)?;
+            encode_tiff_page(&mut encoder, spec, data, page_number, budget)?;
         }
+        Ok(())
+    })();
+    if let Some(observed) = cur.exceeded {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            observed,
+        ));
     }
-    Ok(out)
+    encode_res?;
+    Ok(cur.inner.into_inner())
 }
 
-/// Encode an interleaved [`ImageSpec`] + pixel buffer into an uncompressed TIFF container.
+/// Encode an interleaved [`ImageSpec`] + pixel buffer into an uncompressed TIFF container under
+/// [`ResourceBudget::default()`].
 ///
 /// Supports `Gray8`, `Gray16`, `GrayAlpha8`, `GrayAlpha16`, `Rgb8`, `Rgb16`, `Rgba8`, `Rgba16`,
 /// `Gray32F`, `Rgb32F`, and `Rgba32F`.
 pub fn encode_tiff(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
-    validate_tiff_encode_input(spec, data)?;
-    let budget = ResourceBudget::default();
-    let mut out = Vec::new();
-    {
-        let mut cur = Cursor::new(&mut out);
-        let mut encoder = TiffEncoder::new(&mut cur).map_err(map_tiff_encode_error)?;
-        encode_tiff_page(&mut encoder, spec, data, None, &budget)?;
-    }
-    Ok(out)
+    encode_tiff_with_options(spec, data, TiffEncodeOptions::default())
+}
+
+/// Encode an interleaved [`ImageSpec`] + pixel buffer into a TIFF container using `opts` under
+/// [`ResourceBudget::default()`].
+///
+/// Supports `Gray8`, `Gray16`, `GrayAlpha8`, `GrayAlpha16`, `Rgb8`, `Rgb16`, `Rgba8`, `Rgba16`,
+/// `Gray32F`, `Rgb32F`, and `Rgba32F`.
+pub fn encode_tiff_with_options(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: TiffEncodeOptions,
+) -> ImgResult<Vec<u8>> {
+    encode_tiff_slices_with_budget(
+        std::iter::once((spec, data)),
+        opts,
+        &ResourceBudget::default(),
+    )
 }
 
 fn validate_tiff_encode_input(spec: &ImageSpec, data: &[u8]) -> ImgResult<()> {
@@ -1090,5 +1290,164 @@ fn map_tiff_encode_error(err: tiff::TiffError) -> ImgError {
         tiff::TiffError::IoError(io_err) => io_err.into(),
         tiff::TiffError::UnsupportedError(u) => ImgError::unsupported(u.to_string(), None),
         other => ImgError::malformed(other.to_string(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_encode_enforces_tight_budgets_and_expansion_cap() {
+        let all = [
+            TiffCompression::Uncompressed,
+            TiffCompression::Lzw,
+            TiffCompression::Deflate,
+            TiffCompression::PackBits,
+        ];
+
+        // PackBits emits 1 row per strip, so height=16 hits max_tile_count=8 while single-strip
+        // Uncompressed/Lzw/Deflate succeed.
+        let spec = ImageSpec::new(32, 16, PixelFormat::GRAY8).unwrap();
+        let data = vec![0x5Au8; 32 * 16];
+        let tight_tiles = ResourceBudget {
+            max_tile_count: 8,
+            ..ResourceBudget::default()
+        };
+        for comp in all {
+            let opts = TiffEncodeOptions { compression: comp };
+            let res = encode_tiff_slices_with_budget(
+                std::iter::once((&spec, data.as_slice())),
+                opts,
+                &tight_tiles,
+            );
+            if comp == TiffCompression::PackBits {
+                assert!(
+                    matches!(
+                        res,
+                        Err(ImgError::BudgetExceeded {
+                            kind: BudgetKind::TileCount,
+                            ..
+                        })
+                    ),
+                    "expected TileCount for PackBits, got {res:?}"
+                );
+            } else {
+                assert!(res.is_ok(), "expected Ok for {comp:?}, got {res:?}");
+            }
+        }
+
+        // Incompressible pseudo-random input expands under LZW/Deflate/PackBits (plus IFD header);
+        // BudgetedCursor rejects output exceeding max_live_bytes with BudgetKind::LiveBytes even
+        // when the pre-check (raw page_bytes) passes.
+        let noise_spec = ImageSpec::new(64, 64, PixelFormat::GRAY8).unwrap();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let noise: Vec<u8> = (0..64 * 64)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        for comp in all {
+            let opts = TiffEncodeOptions { compression: comp };
+            let full = encode_tiff_with_options(&noise_spec, &noise, opts).unwrap();
+            assert!(
+                full.len() > noise.len(),
+                "{comp:?} should exceed raw len on noise"
+            );
+            let one_short = ResourceBudget {
+                max_live_bytes: (full.len() - 1) as u64,
+                ..ResourceBudget::default()
+            };
+            let err = encode_tiff_slices_with_budget(
+                std::iter::once((&noise_spec, noise.as_slice())),
+                opts,
+                &one_short,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ImgError::BudgetExceeded {
+                        kind: BudgetKind::LiveBytes,
+                        ..
+                    }
+                ),
+                "expected LiveBytes for {comp:?}, got {err:?}"
+            );
+            let exact = ResourceBudget {
+                max_live_bytes: full.len() as u64,
+                ..ResourceBudget::default()
+            };
+            let ok = encode_tiff_slices_with_budget(
+                std::iter::once((&noise_spec, noise.as_slice())),
+                opts,
+                &exact,
+            )
+            .unwrap();
+            assert_eq!(ok, full);
+        }
+
+        // U16/F32 scratch accounting, max_frames, and max_metadata_bytes on pages & frames.
+        let u16_spec = ImageSpec::new(16, 16, PixelFormat::GRAY16).unwrap();
+        let u16_data = vec![0x11u8; 16 * 16 * 2]; // 512 B raw + 512 B scratch = 1024 B peak
+        let tight_scratch = ResourceBudget {
+            max_live_bytes: 900,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            encode_tiff_slices_with_budget(
+                std::iter::once((&u16_spec, u16_data.as_slice())),
+                TiffEncodeOptions {
+                    compression: TiffCompression::Deflate,
+                },
+                &tight_scratch,
+            ),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+
+        let mut icc_spec = ImageSpec::new(8, 8, PixelFormat::GRAY8).unwrap();
+        icc_spec.color.icc_profile = Some(Arc::from(vec![0u8; 64]));
+        let p = DecodedImage::new(icc_spec, DecodeCapabilities::default(), vec![7u8; 64]).unwrap();
+        let pages = [p.clone(), p.clone()];
+        let seq = ImageSequence::from_frames(pages.iter().cloned().map(ImageFrame::new).collect())
+            .unwrap();
+        let tight_frames = ResourceBudget {
+            max_frames: 1,
+            ..ResourceBudget::default()
+        };
+        let tight_meta = ResourceBudget {
+            max_metadata_bytes: 100,
+            ..ResourceBudget::default()
+        };
+        for comp in all {
+            let opts = TiffEncodeOptions { compression: comp };
+            assert!(matches!(
+                encode_tiff_pages_with_budget(&pages, opts, &tight_frames),
+                Err(ImgError::BudgetExceeded {
+                    kind: BudgetKind::Frames,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                encode_tiff_frames_with_budget(&seq, opts, &tight_frames),
+                Err(ImgError::BudgetExceeded {
+                    kind: BudgetKind::Frames,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                encode_tiff_pages_with_budget(&pages, opts, &tight_meta),
+                Err(ImgError::BudgetExceeded {
+                    kind: BudgetKind::MetadataBytes,
+                    ..
+                })
+            ));
+        }
     }
 }

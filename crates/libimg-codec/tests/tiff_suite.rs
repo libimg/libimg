@@ -8,9 +8,11 @@ use image::ImageDecoder as _;
 use image::ImageEncoder as _;
 use libimg_codec::preflight::check_container_preflight;
 use libimg_codec::{
-    CodecFormat, ContainerKind, DecodedImage, ImageFrame, ImageSequence, LoopCount, decode_auto,
-    decode_frames, decode_frames_source, decode_tiff, decode_tiff_frames, decode_tiff_pages,
-    encode_format, encode_frames, encode_tiff, encode_tiff_frames, encode_tiff_pages,
+    CodecFormat, ContainerKind, DecodedImage, ImageFrame, ImageSequence, LoopCount,
+    TiffCompression, TiffEncodeOptions, decode_auto, decode_frames, decode_frames_source,
+    decode_tiff, decode_tiff_frames, decode_tiff_pages, encode_format, encode_frames, encode_tiff,
+    encode_tiff_frames, encode_tiff_frames_with_options, encode_tiff_pages,
+    encode_tiff_pages_with_options, encode_tiff_with_options,
 };
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec,
@@ -689,5 +691,329 @@ fn tiff_bigtiff_multipage_le_be_and_subifd_budget_safety() {
             kind: BudgetKind::LiveBytes,
             ..
         })
+    ));
+}
+
+#[test]
+fn tiff_compressed_encode_roundtrip_single_multipage_and_budgets() {
+    let budget = ResourceBudget::default();
+    let modes = [
+        (TiffCompression::Uncompressed, 1u16),
+        (TiffCompression::Lzw, 5u16),
+        (TiffCompression::Deflate, 8u16),
+        (TiffCompression::PackBits, 32773u16),
+    ];
+    assert_eq!(
+        TiffEncodeOptions::default().compression,
+        TiffCompression::Uncompressed
+    );
+
+    // 1. Exact round-trip across all 11 supported U8/U16/F32 layouts (non-trivial pixel data)
+    //    and ICC + premultiplied alpha + orientation metadata preservation.
+    let mut patterned = vec![
+        make_u8_image(17, 9, ChannelLayout::Gray, AlphaMode::Opaque),
+        make_u8_image(13, 7, ChannelLayout::GrayAlpha, AlphaMode::Straight),
+        make_u8_image(15, 11, ChannelLayout::Rgb, AlphaMode::Opaque),
+        make_u8_image(12, 8, ChannelLayout::Rgba, AlphaMode::Premultiplied),
+        make_u16_image(11, 6, ChannelLayout::Gray, AlphaMode::Opaque),
+        make_u16_image(9, 5, ChannelLayout::GrayAlpha, AlphaMode::Straight),
+        make_u16_image(10, 7, ChannelLayout::Rgb, AlphaMode::Opaque),
+        make_u16_image(8, 6, ChannelLayout::Rgba, AlphaMode::Premultiplied),
+        make_f32_image(9, 5, ChannelLayout::Gray, AlphaMode::Opaque),
+        make_f32_image(7, 6, ChannelLayout::Rgb, AlphaMode::Opaque),
+        make_f32_image(6, 5, ChannelLayout::Rgba, AlphaMode::Straight),
+    ];
+    let icc: Arc<[u8]> = Arc::from(vec![0x42u8; 128]);
+    patterned[3].spec.color.icc_profile = Some(Arc::clone(&icc));
+    patterned[3].spec.orientation = Some(libimg_core::Orientation::Rotate90);
+
+    for img in &patterned {
+        let default_bytes = encode_tiff(&img.spec, &img.data).unwrap();
+        let uncomp_bytes =
+            encode_tiff_with_options(&img.spec, &img.data, TiffEncodeOptions::default()).unwrap();
+        assert_eq!(uncomp_bytes, default_bytes);
+
+        for (comp, expected_tag) in modes {
+            let opts = TiffEncodeOptions { compression: comp };
+            let encoded = encode_tiff_with_options(&img.spec, &img.data, opts).unwrap();
+            let mut raw_dec = tiff::decoder::Decoder::new(Cursor::new(&encoded)).unwrap();
+            assert_eq!(
+                raw_dec
+                    .find_tag_unsigned::<u16>(tiff::tags::Tag::Compression)
+                    .unwrap(),
+                Some(expected_tag),
+                "tag mismatch for {comp:?} {:?}",
+                img.spec.format
+            );
+            assert_eq!(
+                raw_dec
+                    .find_tag_unsigned_vec::<u16>(tiff::tags::Tag::Unknown(297))
+                    .unwrap(),
+                None
+            );
+            let decoded = decode_tiff(&encoded, &budget).unwrap();
+            assert_eq!(decoded.spec.width, img.spec.width);
+            assert_eq!(decoded.spec.height, img.spec.height);
+            assert_eq!(decoded.spec.format, img.spec.format);
+            assert_eq!(decoded.spec.color.alpha, img.spec.color.alpha);
+            assert_eq!(decoded.spec.color.icc_profile, img.spec.color.icc_profile);
+            assert_eq!(decoded.spec.orientation, img.spec.orientation);
+            assert_eq!(
+                decoded.data, img.data,
+                "round-trip mismatch for {comp:?} {:?}",
+                img.spec.format
+            );
+        }
+    }
+
+    // 2. Compressible U8, U16, and F32 inputs: verify compressed.len() < uncompressed.len()
+    //    for single-page AND heterogeneous multi-page TIFFs across Lzw, Deflate, and PackBits.
+    //    (Horizontal uniform-byte bands ensure byte-oriented PackBits also compresses U16/F32;
+    //    0x3F3F_3F3F is finite f32 ~= 0.7470588.)
+    let (w, h) = (64u32, 32u32);
+    let make_banded = |format: PixelFormat, bands: &[u8]| -> DecodedImage {
+        let spec = ImageSpec::new(w, h, format).unwrap();
+        let row_bytes = spec.buffer_bytes().unwrap() / (h as usize);
+        let mut data = Vec::with_capacity(row_bytes * (h as usize));
+        for y in 0..h as usize {
+            let b = bands[(y / 8) % bands.len()];
+            data.resize(data.len() + row_bytes, b);
+        }
+        DecodedImage::new(spec, DecodeCapabilities::default(), data).unwrap()
+    };
+    let compressible = vec![
+        make_banded(PixelFormat::RGBA8, &[0x00, 0x55, 0xAA, 0xFF]),
+        make_banded(PixelFormat::RGBA16, &[0x00, 0x33, 0x77, 0xCC]),
+        make_banded(PixelFormat::RGBA_F32, &[0x00, 0x3E, 0x3F, 0x00]),
+    ];
+    for img in &compressible {
+        let uncomp = encode_tiff_with_options(
+            &img.spec,
+            &img.data,
+            TiffEncodeOptions {
+                compression: TiffCompression::Uncompressed,
+            },
+        )
+        .unwrap();
+        for (comp, _) in &modes[1..] {
+            let enc = encode_tiff_with_options(
+                &img.spec,
+                &img.data,
+                TiffEncodeOptions { compression: *comp },
+            )
+            .unwrap();
+            assert!(
+                enc.len() < uncomp.len(),
+                "expected {comp:?} ({} B) < uncompressed ({} B) for {:?}",
+                enc.len(),
+                uncomp.len(),
+                img.spec.format
+            );
+            let dec = decode_tiff(&enc, &budget).unwrap();
+            assert_eq!(dec.data, img.data);
+        }
+    }
+
+    let seq =
+        ImageSequence::from_frames(compressible.iter().cloned().map(ImageFrame::new).collect())
+            .unwrap()
+            .with_loop_count(LoopCount::ONCE);
+    let multi_uncomp = encode_tiff_pages(&compressible).unwrap();
+    assert_eq!(
+        multi_uncomp,
+        encode_tiff_pages_with_options(&compressible, TiffEncodeOptions::default()).unwrap()
+    );
+    assert_eq!(
+        multi_uncomp,
+        encode_tiff_frames_with_options(&seq, TiffEncodeOptions::default()).unwrap()
+    );
+
+    let max_2_frames = ResourceBudget {
+        max_frames: 2,
+        ..ResourceBudget::default()
+    };
+    let fits_page0_only = ResourceBudget {
+        max_live_bytes: 12 * 1024, // page 0 is 8 KiB, page 0 + page 1 is 24 KiB
+        ..ResourceBudget::default()
+    };
+    for (comp, expected_tag) in modes {
+        let opts = TiffEncodeOptions { compression: comp };
+        let by_pages = encode_tiff_pages_with_options(&compressible, opts).unwrap();
+        let by_frames = encode_tiff_frames_with_options(&seq, opts).unwrap();
+        assert_eq!(by_pages, by_frames);
+        if comp != TiffCompression::Uncompressed {
+            assert!(
+                by_pages.len() < multi_uncomp.len(),
+                "expected multi-page {comp:?} ({} B) < uncompressed ({} B)",
+                by_pages.len(),
+                multi_uncomp.len()
+            );
+        }
+        let mut raw_dec = tiff::decoder::Decoder::new(Cursor::new(&by_pages)).unwrap();
+        for i in 0..3u16 {
+            assert_eq!(
+                raw_dec
+                    .find_tag_unsigned::<u16>(tiff::tags::Tag::Compression)
+                    .unwrap(),
+                Some(expected_tag)
+            );
+            assert_eq!(
+                raw_dec
+                    .find_tag_unsigned_vec::<u16>(tiff::tags::Tag::Unknown(297))
+                    .unwrap(),
+                Some(vec![i, 3])
+            );
+            if i + 1 < 3 {
+                raw_dec.next_image().unwrap();
+            }
+        }
+
+        let dec_seq = decode_tiff_frames(&by_pages, &budget).unwrap();
+        assert_eq!(dec_seq.loop_count, LoopCount::ONCE);
+        assert_eq!(dec_seq.frames.len(), 3);
+        for (f, orig) in dec_seq.frames.iter().zip(&compressible) {
+            assert_eq!(f.image.spec.format, orig.spec.format);
+            assert_eq!(f.image.data, orig.data);
+        }
+
+        // Decode-side ResourceBudget enforcement on compressed multi-page output.
+        assert!(matches!(
+            decode_tiff_frames(&by_pages, &max_2_frames),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::Frames,
+                ..
+            })
+        ));
+        assert!(matches!(
+            decode_tiff_frames(&by_pages, &fits_page0_only),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+        let tiny_read = ResourceBudget {
+            max_bytes_read: (by_pages.len() - 1) as u64,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            decode_tiff_frames(&by_pages, &tiny_read),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::BytesRead,
+                ..
+            })
+        ));
+        if comp == TiffCompression::PackBits {
+            let tight_tiles = ResourceBudget {
+                max_tile_count: 16, // PackBits writes h = 32 strips
+                ..ResourceBudget::default()
+            };
+            assert!(matches!(
+                decode_tiff_frames(&by_pages, &tight_tiles),
+                Err(ImgError::BudgetExceeded {
+                    kind: BudgetKind::TileCount,
+                    ..
+                })
+            ));
+        }
+
+        // Validation errors on empty pages, LoopCount::Finite(0), and non-zero frame offsets.
+        assert!(matches!(
+            encode_tiff_pages_with_options(&[], opts),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+        assert!(matches!(
+            encode_tiff_frames_with_options(
+                &seq.clone().with_loop_count(LoopCount::Finite(0)),
+                opts
+            ),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+        let offset_seq = ImageSequence::new(
+            64,
+            32,
+            vec![ImageFrame::new(compressible[0].clone()).with_offset(1, 0)],
+        )
+        .unwrap();
+        assert!(matches!(
+            encode_tiff_frames_with_options(&offset_seq, opts),
+            Err(ImgError::UnsupportedFeature { .. })
+        ));
+    }
+
+    // 3. Multi-strip (> 1,000,000 B) LZW and Deflate round-trip.
+    let big_spec = ImageSpec::new(512, 512, PixelFormat::RGBA8).unwrap();
+    let big_data: Vec<u8> = (0..512 * 512 * 4)
+        .map(|i| ((i / 1024) & 0xFF) as u8)
+        .collect();
+    for comp in [TiffCompression::Lzw, TiffCompression::Deflate] {
+        let enc = encode_tiff_with_options(
+            &big_spec,
+            &big_data,
+            TiffEncodeOptions { compression: comp },
+        )
+        .unwrap();
+        assert!(enc.len() < big_data.len());
+        let mut raw_dec = tiff::decoder::Decoder::new(Cursor::new(&enc)).unwrap();
+        assert!(raw_dec.strip_count().unwrap() >= 2);
+        let dec = decode_tiff(&enc, &budget).unwrap();
+        assert_eq!(dec.data, big_data);
+    }
+
+    // 4. Encode-side ResourceBudget::default() enforcement (max_width, max_metadata_bytes,
+    //    max_frames) and mismatched/planar input rejection.
+    let deflate = TiffEncodeOptions {
+        compression: TiffCompression::Deflate,
+    };
+    let too_wide = ImageSpec::new(budget.max_width + 1, 1, PixelFormat::GRAY8).unwrap();
+    assert!(matches!(
+        encode_tiff_with_options(
+            &too_wide,
+            &vec![0u8; (budget.max_width + 1) as usize],
+            deflate
+        ),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::Width,
+            ..
+        })
+    ));
+    let mut big_icc = ImageSpec::new(1, 1, PixelFormat::GRAY8).unwrap();
+    big_icc.color.icc_profile = Some(Arc::from(vec![
+        0u8;
+        (budget.max_metadata_bytes + 1) as usize
+    ]));
+    assert!(matches!(
+        encode_tiff_with_options(&big_icc, &[0u8], deflate),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+    let tiny_page = DecodedImage::new(
+        ImageSpec::new(1, 1, PixelFormat::GRAY8).unwrap(),
+        DecodeCapabilities::default(),
+        vec![0u8],
+    )
+    .unwrap();
+    let too_many_pages = vec![tiny_page; (budget.max_frames + 1) as usize];
+    assert!(matches!(
+        encode_tiff_pages_with_options(&too_many_pages, deflate),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::Frames,
+            ..
+        })
+    ));
+    let planar_spec = ImageSpec::new(
+        2,
+        2,
+        PixelFormat::new(ChannelLayout::Rgb, SampleType::U8, BitDepth::B8, true).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        encode_tiff_with_options(&planar_spec, &[0u8; 12], deflate),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+    assert!(matches!(
+        encode_tiff_with_options(&compressible[0].spec, &[0u8; 4], deflate),
+        Err(ImgError::MalformedContainer { .. })
     ));
 }

@@ -239,6 +239,12 @@ pub use libimg_codec::{
     RawPackFormat, RawUnpackParams, decode_camera_raw, decode_camera_raw_with_profile,
     decode_camera_raw_with_registry, develop_camera_raw, pack_raw_bayer, unpack_raw_bayer,
 };
+#[cfg(feature = "tiff")]
+pub use libimg_codec::{
+    TiffCompression, TiffEncodeOptions, decode_tiff, decode_tiff_frames, decode_tiff_pages,
+    encode_tiff, encode_tiff_frames, encode_tiff_frames_with_options, encode_tiff_pages,
+    encode_tiff_pages_with_options, encode_tiff_with_options,
+};
 #[cfg(feature = "bmp")]
 pub use libimg_codec::{decode_bmp, encode_bmp};
 #[cfg(feature = "dds")]
@@ -257,11 +263,6 @@ pub use libimg_codec::{decode_png, decode_png_frames, encode_png, encode_png_fra
 pub use libimg_codec::{decode_qoi, encode_qoi};
 #[cfg(feature = "tga")]
 pub use libimg_codec::{decode_tga, encode_tga};
-#[cfg(feature = "tiff")]
-pub use libimg_codec::{
-    decode_tiff, decode_tiff_frames, decode_tiff_pages, encode_tiff, encode_tiff_frames,
-    encode_tiff_pages,
-};
 #[cfg(feature = "webp")]
 pub use libimg_codec::{decode_webp, decode_webp_frames, encode_webp, encode_webp_frames};
 pub use libimg_core::{

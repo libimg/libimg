@@ -45,6 +45,10 @@ DEFINE_ALIGN_PROBE(LibimgPrimaries);
 DEFINE_ALIGN_PROBE(LibimgTransferFn);
 DEFINE_ALIGN_PROBE(LibimgAlphaMode);
 DEFINE_ALIGN_PROBE(LibimgColorSpace);
+DEFINE_ALIGN_PROBE(LibimgFrameDisposal);
+DEFINE_ALIGN_PROBE(LibimgFrameBlend);
+DEFINE_ALIGN_PROBE(LibimgSequenceInfo);
+DEFINE_ALIGN_PROBE(LibimgFrame);
 
 #define PRINT_TYPE(T)                                                         \
     do {                                                                      \
@@ -231,6 +235,33 @@ static void print_layout(void) {
     PRINT_ENUM(LIBIMG_ALPHA_STRAIGHT);
     PRINT_ENUM(LIBIMG_ALPHA_PREMULTIPLIED);
     PRINT_ENUM(LIBIMG_ALPHA_OPAQUE);
+
+    /* Additive M9 multi-frame / multi-page sequence types. */
+    printf("LAYOUT const.LIBIMG_LOOP_INFINITE=%zu\n",
+           (size_t)LIBIMG_LOOP_INFINITE);
+    PRINT_TYPE(LibimgFrameDisposal);
+    PRINT_TYPE(LibimgFrameBlend);
+    PRINT_TYPE(LibimgSequenceInfo);
+    PRINT_TYPE(LibimgFrame);
+
+    PRINT_FIELD(LibimgSequenceInfo, width);
+    PRINT_FIELD(LibimgSequenceInfo, height);
+    PRINT_FIELD(LibimgSequenceInfo, loop_count);
+
+    PRINT_FIELD(LibimgFrame, image);
+    PRINT_FIELD(LibimgFrame, delay_ms);
+    PRINT_FIELD(LibimgFrame, disposal);
+    PRINT_FIELD(LibimgFrame, blend);
+    PRINT_FIELD(LibimgFrame, x_offset);
+    PRINT_FIELD(LibimgFrame, y_offset);
+    PRINT_FIELD(LibimgFrame, reserved);
+
+    PRINT_ENUM(LIBIMG_DISPOSAL_NONE);
+    PRINT_ENUM(LIBIMG_DISPOSAL_BACKGROUND);
+    PRINT_ENUM(LIBIMG_DISPOSAL_PREVIOUS);
+
+    PRINT_ENUM(LIBIMG_BLEND_SOURCE);
+    PRINT_ENUM(LIBIMG_BLEND_OVER);
 }
 
 static uint8_t *read_file(const char *path, size_t *out_len) {
@@ -877,6 +908,239 @@ int main(int argc, char **argv) {
         free(srgb_icc);
         free(p3_icc);
         free(p3_png);
+    }
+
+    /* 8b. Additive M9 multi-frame / multi-page sequence API. */
+    {
+        LibimgSequence *seq = NULL;
+        LibimgSequence *seq_rt = NULL;
+        LibimgSequence *seq_tmp = NULL;
+        LibimgImage *img_flip = NULL;
+        LibimgOp flip_op;
+        LibimgSequenceInfo info;
+        LibimgFrame in_frames[2];
+        LibimgFrame out_frame;
+        uint8_t *seq_bytes = NULL;
+        size_t seq_len = 0;
+        LibimgBudget tight_budget;
+        LibimgContext *tight_ctx = NULL;
+
+        /* NULL-safe accessors and free. */
+        libimg_sequence_free(NULL);
+        CHECK(libimg_sequence_width(NULL) == 0u);
+        CHECK(libimg_sequence_height(NULL) == 0u);
+        CHECK(libimg_sequence_loop_count(NULL) == 0u);
+        CHECK(libimg_sequence_len(NULL) == 0u);
+
+        memset(&flip_op, 0, sizeof(flip_op));
+        flip_op.kind = LIBIMG_OP_FLIP;
+        flip_op.params.flip.horizontal = 1u;
+        CHECK(libimg_apply_ops(strict_ctx, img, &flip_op, 1u, &img_flip, &err) == LIBIMG_STATUS_OK);
+
+        info.width = 16u;
+        info.height = 12u;
+        info.loop_count = 3u;
+
+        memset(in_frames, 0, sizeof(in_frames));
+        in_frames[0].image = img;
+        in_frames[0].delay_ms = 40u;
+        in_frames[0].disposal = LIBIMG_DISPOSAL_NONE;
+        in_frames[0].blend = LIBIMG_BLEND_SOURCE;
+        in_frames[1].image = img_flip;
+        in_frames[1].delay_ms = 80u;
+        in_frames[1].disposal = LIBIMG_DISPOSAL_BACKGROUND;
+        in_frames[1].blend = LIBIMG_BLEND_OVER;
+
+        /* libimg_sequence_new validation + mid-sequence error paths + stale out reset. */
+        EXPECT_ERR(libimg_sequence_new(NULL, &info, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, NULL, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, NULL, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, 2u, NULL, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, 0u, &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, SIZE_MAX, &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames,
+                                       (size_t)PTRDIFF_MAX / sizeof(LibimgFrame) + 1u,
+                                       &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+
+        info.width = 0u;
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        info.width = 16u;
+
+        in_frames[1].image = NULL;
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(seq_tmp == NULL);
+        in_frames[1].image = img_flip;
+
+        in_frames[1].disposal = 99u;
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        CHECK(seq_tmp == NULL);
+        in_frames[1].disposal = LIBIMG_DISPOSAL_BACKGROUND;
+
+        in_frames[1].blend = 77u;
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        CHECK(seq_tmp == NULL);
+        in_frames[1].blend = LIBIMG_BLEND_OVER;
+
+        in_frames[1].reserved = 1u;
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        CHECK(seq_tmp == NULL);
+        in_frames[1].reserved = 0u;
+
+        /* max_frames and cumulative max_live_bytes enforcement. */
+        tight_budget = libimg_budget_strict();
+        tight_budget.max_frames = 1u;
+        CHECK(libimg_context_new(&tight_budget, &tight_ctx, &err) == LIBIMG_STATUS_OK);
+        EXPECT_ERR(libimg_sequence_new(tight_ctx, &info, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_BUDGET_EXCEEDED, &err);
+        CHECK(seq_tmp == NULL);
+        /* Also verified before dereferencing past frames[0..2). */
+        EXPECT_ERR(libimg_sequence_new(tight_ctx, &info, in_frames, 1000u, &seq_tmp, &err),
+                   LIBIMG_STATUS_BUDGET_EXCEEDED, &err);
+        libimg_context_free(tight_ctx);
+
+        tight_budget = libimg_budget_strict();
+        tight_budget.max_live_bytes = 16u * 12u * 4u + 16u; /* fits 1 frame, not 2 */
+        CHECK(libimg_context_new(&tight_budget, &tight_ctx, &err) == LIBIMG_STATUS_OK);
+        EXPECT_ERR(libimg_sequence_new(tight_ctx, &info, in_frames, 2u, &seq_tmp, &err),
+                   LIBIMG_STATUS_BUDGET_EXCEEDED, &err);
+        CHECK(seq_tmp == NULL);
+        libimg_context_free(tight_ctx);
+
+        /* Construct sequence and verify APNG round-trip (finite loop_count = 3). */
+        CHECK(libimg_sequence_new(strict_ctx, &info, in_frames, 2u, &seq, &err) == LIBIMG_STATUS_OK);
+        CHECK(seq != NULL && err == NULL);
+        CHECK(libimg_sequence_width(seq) == 16u);
+        CHECK(libimg_sequence_height(seq) == 12u);
+        CHECK(libimg_sequence_loop_count(seq) == 3u);
+        CHECK(libimg_sequence_len(seq) == 2u);
+
+        /* Stale out_seq reset on error. */
+        seq_tmp = seq;
+        EXPECT_ERR(libimg_sequence_new(strict_ctx, &info, in_frames, 0u, &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        CHECK(seq_tmp == NULL);
+
+        /* libimg_sequence_frame validation + borrowed inspection. */
+        out_frame.image = img;
+        out_frame.delay_ms = 999u;
+        EXPECT_ERR(libimg_sequence_frame(NULL, 0u, &out_frame, &err), LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(out_frame.image == NULL && out_frame.delay_ms == 0u);
+        EXPECT_ERR(libimg_sequence_frame(seq, 0u, NULL, &err), LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_sequence_frame(seq, 2u, &out_frame, &err), LIBIMG_STATUS_INVALID_ARG, &err);
+        CHECK(out_frame.image == NULL);
+
+        /* libimg_encode_frames validation. */
+        seq_bytes = sample;
+        seq_len = 555u;
+        EXPECT_ERR(libimg_encode_frames(NULL, seq, "apng", &seq_bytes, &seq_len, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(seq_bytes == NULL && seq_len == 0u);
+        EXPECT_ERR(libimg_encode_frames(strict_ctx, NULL, "apng", &seq_bytes, &seq_len, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_encode_frames(strict_ctx, seq, NULL, &seq_bytes, &seq_len, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_encode_frames(strict_ctx, seq, "apng", NULL, &seq_len, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_encode_frames(strict_ctx, seq, "apng", &seq_bytes, NULL, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_encode_frames(strict_ctx, seq, bad_utf8, &seq_bytes, &seq_len, &err),
+                   LIBIMG_STATUS_INVALID_UTF8, &err);
+        EXPECT_ERR(libimg_encode_frames(strict_ctx, seq, "jpeg", &seq_bytes, &seq_len, &err),
+                   LIBIMG_STATUS_UNSUPPORTED_FEATURE, &err);
+        EXPECT_ERR(libimg_encode_frames(strict_ctx, seq, "nope", &seq_bytes, &seq_len, &err),
+                   LIBIMG_STATUS_UNSUPPORTED_FEATURE, &err);
+
+        /* APNG encode + decode_frames round-trip. */
+        CHECK(libimg_encode_frames(strict_ctx, seq, "apng", &seq_bytes, &seq_len, &err) ==
+              LIBIMG_STATUS_OK);
+        CHECK(seq_bytes != NULL && seq_len > 0u && err == NULL);
+
+        /* libimg_decode_frames validation. */
+        seq_tmp = seq;
+        EXPECT_ERR(libimg_decode_frames(NULL, seq_bytes, seq_len, &seq_tmp, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        CHECK(seq_tmp == NULL);
+        EXPECT_ERR(libimg_decode_frames(strict_ctx, NULL, seq_len, &seq_tmp, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_decode_frames(strict_ctx, seq_bytes, 0u, &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        EXPECT_ERR(libimg_decode_frames(strict_ctx, seq_bytes, (size_t)PTRDIFF_MAX + 1u,
+                                        &seq_tmp, &err),
+                   LIBIMG_STATUS_INVALID_ARG, &err);
+        EXPECT_ERR(libimg_decode_frames(strict_ctx, seq_bytes, seq_len, NULL, &err),
+                   LIBIMG_STATUS_NULL_ARG, &err);
+        EXPECT_ERR(libimg_decode_frames(strict_ctx, bomb, bomb_len, &seq_tmp, &err),
+                   LIBIMG_STATUS_BUDGET_EXCEEDED, &err);
+
+        CHECK(libimg_decode_frames(strict_ctx, seq_bytes, seq_len, &seq_rt, &err) ==
+              LIBIMG_STATUS_OK);
+        CHECK(libimg_sequence_width(seq_rt) == 16u);
+        CHECK(libimg_sequence_height(seq_rt) == 12u);
+        CHECK(libimg_sequence_loop_count(seq_rt) == 3u);
+        CHECK(libimg_sequence_len(seq_rt) == 2u);
+        CHECK(libimg_sequence_frame(seq_rt, 0u, &out_frame, &err) == LIBIMG_STATUS_OK);
+        CHECK(out_frame.image != NULL && out_frame.delay_ms == 40u && out_frame.reserved == 0u);
+        CHECK(out_frame.disposal == LIBIMG_DISPOSAL_NONE && out_frame.blend == LIBIMG_BLEND_SOURCE);
+        CHECK(libimg_image_len(out_frame.image) == libimg_image_len(img));
+        CHECK(memcmp(libimg_image_data(out_frame.image), libimg_image_data(img),
+                     libimg_image_len(img)) == 0);
+        CHECK(libimg_sequence_frame(seq_rt, 1u, &out_frame, &err) == LIBIMG_STATUS_OK);
+        CHECK(out_frame.delay_ms == 80u);
+        CHECK(out_frame.disposal == LIBIMG_DISPOSAL_BACKGROUND &&
+              out_frame.blend == LIBIMG_BLEND_OVER);
+        CHECK(memcmp(libimg_image_data(out_frame.image), libimg_image_data(img_flip),
+                     libimg_image_len(img_flip)) == 0);
+        libimg_sequence_free(seq_rt);
+
+        /* max_frames enforced on decode_frames as well. */
+        tight_budget = libimg_budget_strict();
+        tight_budget.max_frames = 1u;
+        CHECK(libimg_context_new(&tight_budget, &tight_ctx, &err) == LIBIMG_STATUS_OK);
+        EXPECT_ERR(libimg_decode_frames(tight_ctx, seq_bytes, seq_len, &seq_tmp, &err),
+                   LIBIMG_STATUS_BUDGET_EXCEEDED, &err);
+        libimg_context_free(tight_ctx);
+        libimg_bytes_free(seq_bytes, seq_len);
+
+        /* Multi-page TIFF encode + decode_frames round-trip. */
+        CHECK(libimg_encode_frames(strict_ctx, seq, "tiff", &seq_bytes, &seq_len, &err) ==
+              LIBIMG_STATUS_OK);
+        CHECK(libimg_decode_frames(strict_ctx, seq_bytes, seq_len, &seq_rt, &err) ==
+              LIBIMG_STATUS_OK);
+        CHECK(libimg_sequence_len(seq_rt) == 2u);
+        CHECK(libimg_sequence_frame(seq_rt, 1u, &out_frame, &err) == LIBIMG_STATUS_OK);
+        CHECK(memcmp(libimg_image_data(out_frame.image), libimg_image_data(img_flip),
+                     libimg_image_len(img_flip)) == 0);
+        libimg_sequence_free(seq_rt);
+        libimg_bytes_free(seq_bytes, seq_len);
+        libimg_sequence_free(seq);
+
+        /* Infinite loop_count sentinel (0) round-trip via GIF. */
+        info.loop_count = LIBIMG_LOOP_INFINITE;
+        in_frames[1].blend = LIBIMG_BLEND_SOURCE;
+        CHECK(libimg_sequence_new(strict_ctx, &info, in_frames, 2u, &seq, &err) == LIBIMG_STATUS_OK);
+        CHECK(libimg_sequence_loop_count(seq) == LIBIMG_LOOP_INFINITE);
+        CHECK(libimg_encode_frames(strict_ctx, seq, "gif", &seq_bytes, &seq_len, &err) ==
+              LIBIMG_STATUS_OK);
+        CHECK(libimg_decode_frames(strict_ctx, seq_bytes, seq_len, &seq_rt, &err) ==
+              LIBIMG_STATUS_OK);
+        CHECK(libimg_sequence_len(seq_rt) == 2u);
+        CHECK(libimg_sequence_loop_count(seq_rt) == LIBIMG_LOOP_INFINITE);
+        libimg_sequence_free(seq_rt);
+        libimg_bytes_free(seq_bytes, seq_len);
+        libimg_sequence_free(seq);
+        libimg_image_free(img_flip);
     }
 
     /* 9. Clean up all owned resources. */

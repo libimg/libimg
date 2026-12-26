@@ -2496,4 +2496,25 @@ fn m8_facade_avis_unci_and_tiff_frames_smoke() {
     let tiff_seq = libimg::decode_tiff_frames(&tiff_bytes, &ResourceBudget::default()).unwrap();
     assert_eq!(tiff_seq.frames.len(), 2);
     assert_eq!(tiff_seq.loop_count, LoopCount::ONCE);
+
+    // Compressed TIFF facade re-exports (M9 2/3).
+    let pages = [seq.frames[0].image.clone(), seq.frames[1].image.clone()];
+    for compression in [
+        libimg::TiffCompression::Uncompressed,
+        libimg::TiffCompression::Lzw,
+        libimg::TiffCompression::Deflate,
+        libimg::TiffCompression::PackBits,
+    ] {
+        let tiff_opts = libimg::TiffEncodeOptions { compression };
+        let single =
+            libimg::encode_tiff_with_options(&pages[0].spec, &pages[0].data, tiff_opts).unwrap();
+        assert_eq!(decode_bytes(&single).unwrap().data, pages[0].data);
+        let by_pages = libimg::encode_tiff_pages_with_options(&pages, tiff_opts).unwrap();
+        let by_frames = libimg::encode_tiff_frames_with_options(&seq, tiff_opts).unwrap();
+        assert_eq!(by_pages, by_frames);
+        let rt = ctx.decode_frames(&by_frames).unwrap();
+        assert_eq!(rt.frames.len(), 2);
+        assert_eq!(rt.frames[0].image.data, pages[0].data);
+        assert_eq!(rt.frames[1].image.data, pages[1].data);
+    }
 }

@@ -22,10 +22,11 @@ use libimg::{
     build_minimal_exif_orientation, encode_avif_with_gain_map,
 };
 use libimg_ffi::{
-    LIBIMG_FFI_ABI_VERSION, LibimgAlphaMode, LibimgBorderMode, LibimgBudget, LibimgColorSpace,
-    LibimgContainerKind, LibimgOp, LibimgOpClamp, LibimgOpCrop, LibimgOpFlip, LibimgOpKind,
-    LibimgOpLevels, LibimgOpParams, LibimgOpResize, LibimgPreflight, LibimgPrimaries,
-    LibimgSampleType, LibimgStatus, LibimgTransferFn,
+    LIBIMG_FFI_ABI_VERSION, LIBIMG_LOOP_INFINITE, LibimgAlphaMode, LibimgBorderMode, LibimgBudget,
+    LibimgColorSpace, LibimgContainerKind, LibimgFrame, LibimgFrameBlend, LibimgFrameDisposal,
+    LibimgOp, LibimgOpClamp, LibimgOpCrop, LibimgOpFlip, LibimgOpKind, LibimgOpLevels,
+    LibimgOpParams, LibimgOpResize, LibimgPreflight, LibimgPrimaries, LibimgSampleType,
+    LibimgSequenceInfo, LibimgStatus, LibimgTransferFn,
 };
 use libimg_test::fuzz::build_png_header_bomb;
 
@@ -353,6 +354,38 @@ fn expected_rust_layout() -> BTreeMap<String, usize> {
     rec_enum!("LIBIMG_ALPHA_PREMULTIPLIED", LibimgAlphaMode::Premultiplied);
     rec_enum!("LIBIMG_ALPHA_OPAQUE", LibimgAlphaMode::Opaque);
 
+    // Additive M9 multi-frame / multi-page sequence types.
+    m.insert(
+        "const.LIBIMG_LOOP_INFINITE".to_owned(),
+        LIBIMG_LOOP_INFINITE as usize,
+    );
+    rec_type!(LibimgFrameDisposal);
+    rec_type!(LibimgFrameBlend);
+    rec_type!(LibimgSequenceInfo);
+    rec_type!(LibimgFrame);
+
+    rec_field!(LibimgSequenceInfo, width);
+    rec_field!(LibimgSequenceInfo, height);
+    rec_field!(LibimgSequenceInfo, loop_count);
+
+    rec_field!(LibimgFrame, image);
+    rec_field!(LibimgFrame, delay_ms);
+    rec_field!(LibimgFrame, disposal);
+    rec_field!(LibimgFrame, blend);
+    rec_field!(LibimgFrame, x_offset);
+    rec_field!(LibimgFrame, y_offset);
+    rec_field!(LibimgFrame, reserved);
+
+    rec_enum!("LIBIMG_DISPOSAL_NONE", LibimgFrameDisposal::None);
+    rec_enum!(
+        "LIBIMG_DISPOSAL_BACKGROUND",
+        LibimgFrameDisposal::Background
+    );
+    rec_enum!("LIBIMG_DISPOSAL_PREVIOUS", LibimgFrameDisposal::Previous);
+
+    rec_enum!("LIBIMG_BLEND_SOURCE", LibimgFrameBlend::Source);
+    rec_enum!("LIBIMG_BLEND_OVER", LibimgFrameBlend::Over);
+
     m
 }
 
@@ -611,7 +644,13 @@ int main() {
     op.kind = LIBIMG_OP_EXPOSURE;
     op.border = LIBIMG_BORDER_CLAMP;
     op.params.ev = 0.5f;
-    return (op.kind == LIBIMG_OP_EXPOSURE && libimg_abi_version() == LIBIMG_FFI_ABI_VERSION)
+    LibimgSequenceInfo info = {1u, 1u, LIBIMG_LOOP_INFINITE};
+    LibimgFrame frame = {};
+    frame.disposal = LIBIMG_DISPOSAL_NONE;
+    frame.blend = LIBIMG_BLEND_SOURCE;
+    libimg_sequence_free(nullptr);
+    return (op.kind == LIBIMG_OP_EXPOSURE && info.loop_count == 0u &&
+            frame.reserved == 0u && libimg_abi_version() == LIBIMG_FFI_ABI_VERSION)
         ? 0
         : 1;
 }

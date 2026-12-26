@@ -2,10 +2,12 @@
 //! `include/libimg.h` 1:1.
 
 use std::fmt;
+use std::ptr;
 
 use libimg::{
-    AlphaMode, BorderMode, ColorInfo, ContainerKind, DecodedImage, ImgContext, ImgError, Pipeline,
-    PreflightReport, Primaries, ResourceBudget, SampleType, SpatialOp, TransferFn,
+    AlphaMode, BorderMode, ColorInfo, ContainerKind, DecodedImage, FrameBlend, FrameDisposal,
+    ImageSequence, ImgContext, ImgError, LoopCount, Pipeline, PreflightReport, Primaries,
+    ResourceBudget, SampleType, SpatialOp, TransferFn,
 };
 
 /// Internal error pair carrying a [`LibimgStatus`] and UTF-8 diagnostic message.
@@ -303,8 +305,19 @@ pub struct LibimgContext {
 }
 
 /// Opaque decoded image handle wrapping [`DecodedImage`].
+///
+/// Marked `#[repr(transparent)]` so [`crate::libimg_sequence_frame`] can return
+/// a borrowed `*const LibimgImage` directly into an owned [`ImageSequence`]
+/// frame without cloning pixel buffers.
+#[repr(transparent)]
 pub struct LibimgImage {
     pub(crate) inner: DecodedImage,
+}
+
+/// Opaque multi-frame animation or multi-page image sequence handle wrapping
+/// [`ImageSequence`].
+pub struct LibimgSequence {
+    pub(crate) inner: ImageSequence,
 }
 
 /// Context-scoped resource and adversarial-bomb limits mirroring [`ResourceBudget`].
@@ -590,6 +603,166 @@ impl From<&ColorInfo> for LibimgColorSpace {
             has_icc_profile: u8::from(color.icc_profile.as_ref().is_some_and(|b| !b.is_empty())),
             reserved: [0; 2],
         }
+    }
+}
+
+/// Frame disposal method discriminant stored in [`LibimgFrame::disposal`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LibimgFrameDisposal {
+    /// Leave the rendered frame contents on the canvas for the next frame.
+    #[default]
+    None = 0,
+    /// Clear the frame rectangle to transparent black / background before the next frame.
+    Background = 1,
+    /// Restore the frame rectangle to the canvas contents prior to rendering this frame.
+    Previous = 2,
+}
+
+impl From<FrameDisposal> for LibimgFrameDisposal {
+    fn from(disposal: FrameDisposal) -> Self {
+        match disposal {
+            FrameDisposal::None => Self::None,
+            FrameDisposal::Background => Self::Background,
+            FrameDisposal::Previous => Self::Previous,
+        }
+    }
+}
+
+impl From<LibimgFrameDisposal> for FrameDisposal {
+    fn from(disposal: LibimgFrameDisposal) -> Self {
+        match disposal {
+            LibimgFrameDisposal::None => Self::None,
+            LibimgFrameDisposal::Background => Self::Background,
+            LibimgFrameDisposal::Previous => Self::Previous,
+        }
+    }
+}
+
+impl TryFrom<u32> for LibimgFrameDisposal {
+    type Error = u32;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Background),
+            2 => Ok(Self::Previous),
+            other => Err(other),
+        }
+    }
+}
+
+/// Frame blending mode discriminant stored in [`LibimgFrame::blend`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LibimgFrameBlend {
+    /// Overwrite the destination rectangle (including alpha).
+    #[default]
+    Source = 0,
+    /// Alpha-composite the frame over the existing canvas contents (Porter-Duff `Over`).
+    Over = 1,
+}
+
+impl From<FrameBlend> for LibimgFrameBlend {
+    fn from(blend: FrameBlend) -> Self {
+        match blend {
+            FrameBlend::Source => Self::Source,
+            FrameBlend::Over => Self::Over,
+        }
+    }
+}
+
+impl From<LibimgFrameBlend> for FrameBlend {
+    fn from(blend: LibimgFrameBlend) -> Self {
+        match blend {
+            LibimgFrameBlend::Source => Self::Source,
+            LibimgFrameBlend::Over => Self::Over,
+        }
+    }
+}
+
+impl TryFrom<u32> for LibimgFrameBlend {
+    type Error = u32;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::Source),
+            1 => Ok(Self::Over),
+            other => Err(other),
+        }
+    }
+}
+
+/// Additive canvas and loop-count descriptor passed to
+/// [`crate::libimg_sequence_new`] (12 bytes, 4-byte aligned, no implicit padding).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibimgSequenceInfo {
+    /// Logical canvas width in pixels (must be `> 0`).
+    pub width: u32,
+    /// Logical canvas height in pixels (must be `> 0`).
+    pub height: u32,
+    /// Playback loop count (`0` / [`crate::LIBIMG_LOOP_INFINITE`] = infinite,
+    /// `>= 1` = finite play count, `1` = play once).
+    pub loop_count: u32,
+}
+
+/// Additive frame descriptor pairing a borrowed [`LibimgImage`] handle with
+/// timing and compositing metadata (no implicit padding on 32-bit or 64-bit
+/// targets; `reserved` must be `0`).
+///
+/// `disposal` and `blend` are fixed-width `u32` fields so out-of-range tags are
+/// rejected cleanly with [`LibimgStatus::InvalidArg`] instead of causing UB.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LibimgFrame {
+    /// Borrowed image handle (must be non-null and live for
+    /// [`crate::libimg_sequence_new`]; when returned by
+    /// [`crate::libimg_sequence_frame`], valid until
+    /// [`crate::libimg_sequence_free`] — do **not** free it).
+    pub image: *const LibimgImage,
+    /// Display duration in milliseconds (`0` for static images and TIFF pages).
+    pub delay_ms: u32,
+    /// [`LibimgFrameDisposal`] discriminant.
+    pub disposal: u32,
+    /// [`LibimgFrameBlend`] discriminant.
+    pub blend: u32,
+    /// Horizontal offset of the frame rectangle within the canvas (pixels).
+    pub x_offset: u32,
+    /// Vertical offset of the frame rectangle within the canvas (pixels).
+    pub y_offset: u32,
+    /// Reserved padding field (must be `0` on input; always `0` on output).
+    pub reserved: u32,
+}
+
+impl Default for LibimgFrame {
+    fn default() -> Self {
+        Self {
+            image: ptr::null(),
+            delay_ms: 0,
+            disposal: 0,
+            blend: 0,
+            x_offset: 0,
+            y_offset: 0,
+            reserved: 0,
+        }
+    }
+}
+
+#[inline]
+pub(crate) const fn loop_count_to_u32(loop_count: LoopCount) -> u32 {
+    match loop_count {
+        LoopCount::Infinite => crate::LIBIMG_LOOP_INFINITE,
+        LoopCount::Finite(n) => n,
+    }
+}
+
+#[inline]
+pub(crate) const fn loop_count_from_u32(raw: u32) -> LoopCount {
+    if raw == crate::LIBIMG_LOOP_INFINITE {
+        LoopCount::Infinite
+    } else {
+        LoopCount::Finite(raw)
     }
 }
 
