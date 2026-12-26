@@ -961,17 +961,44 @@ fn diff_tiff_vs_image_formats_compressions_and_stream() {
     );
 }
 
+fn assert_rgba_rgb_close_alpha_exact(actual: &[u8], expected: &[u8], max_rgb: u8, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: rgba len mismatch");
+    for (i, (a, e)) in actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0)
+        .enumerate()
+    {
+        for c in 0..3 {
+            assert!(
+                a[c].abs_diff(e[c]) <= max_rgb,
+                "{label} px{i} ch{c}: got {}, expected {} (tol {max_rgb})",
+                a[c],
+                e[c]
+            );
+        }
+        assert_eq!(a[3], e[3], "{label} px{i}: alpha mismatch");
+    }
+}
+
 #[test]
 fn diff_webp_vs_image_vp8_vp8l_alpha_and_animated() {
     let budget = ResourceBudget::default();
 
     // Offline lossy VP8 (17x13, odd non-macroblock dims).
+    // Full-precision 14-bit ITU-R BT.601 YUV->RGB agrees with `image-webp`'s
+    // 8-bit-shifted `mulhi` rounding within <= 1 LSB (mean < 0.05 LSB).
     let dec_vp8 = decode_webp(VP8_LOSSY_17X13, &budget).unwrap();
     assert_eq!(dec_vp8.dimensions(), (17, 13));
     assert_eq!(dec_vp8.pixel_format(), PixelFormat::RGB8);
-    assert_decoded_matches_dynamic(
-        &dec_vp8,
-        &load_image(VP8_LOSSY_17X13, ImageFormat::WebP, "webp vp8"),
+    let ref_vp8 = load_image(VP8_LOSSY_17X13, ImageFormat::WebP, "webp vp8");
+    assert_eq!(dec_vp8.dimensions(), (ref_vp8.width(), ref_vp8.height()));
+    assert_u8_close(
+        &dec_vp8.data,
+        &ref_vp8.to_rgb8().into_raw(),
+        1,
+        0.05,
         "webp vp8",
     );
     assert_chunked_source_parity(
@@ -983,13 +1010,16 @@ fn diff_webp_vs_image_vp8_vp8l_alpha_and_animated() {
         "webp vp8",
     );
 
-    // Offline lossy VP8X + ALPH (13x11, odd-length ALPH chunk).
+    // Offline lossy VP8X + ALPH (13x11, odd-length ALPH chunk): <= 1 LSB RGB, exact alpha.
     let dec_alph = decode_webp(VP8X_ALPH_13X11, &budget).unwrap();
     assert_eq!(dec_alph.dimensions(), (13, 11));
     assert_eq!(dec_alph.pixel_format(), PixelFormat::RGBA8);
-    assert_decoded_matches_dynamic(
-        &dec_alph,
-        &load_image(VP8X_ALPH_13X11, ImageFormat::WebP, "webp vp8+alph"),
+    let ref_alph = load_image(VP8X_ALPH_13X11, ImageFormat::WebP, "webp vp8+alph");
+    assert_eq!(dec_alph.dimensions(), (ref_alph.width(), ref_alph.height()));
+    assert_rgba_rgb_close_alpha_exact(
+        &dec_alph.data,
+        &ref_alph.to_rgba8().into_raw(),
+        1,
         "webp vp8+alph",
     );
     // Verify alpha channel actually carries varying transparency.
@@ -1089,13 +1119,20 @@ fn diff_webp_vs_image_vp8_vp8l_alpha_and_animated() {
         .collect_frames()
         .unwrap();
     assert_eq!(frames.len(), ref_frames.len());
-    for (i, (ours, theirs)) in frames.iter().zip(ref_frames.iter()).enumerate() {
-        assert_eq!(
-            ours.data,
-            theirs.buffer().as_raw().as_slice(),
-            "webp anim frame {i}"
-        );
-    }
+    // Frame 0 is a lossless VP8L overwrite (bit-exact); frame 1 alpha-blends a
+    // lossy ALPH+VP8 subframe (<= 2 LSB vs `image-webp` fixed-point blend + mulhi YUV).
+    assert_eq!(
+        frames[0].data,
+        ref_frames[0].buffer().as_raw().as_slice(),
+        "webp anim frame 0"
+    );
+    assert_u8_close(
+        &frames[1].data,
+        ref_frames[1].buffer().as_raw().as_slice(),
+        2,
+        0.5,
+        "webp anim frame 1",
+    );
 }
 
 #[test]
@@ -2070,9 +2107,13 @@ fn diff_optional_host_magick_oracle() {
             );
             let bytes = fs::read(&lossy_p).unwrap();
             let dec = decode_webp(&bytes, &budget).unwrap();
-            assert_decoded_matches_dynamic(
-                &dec,
-                &load_image(&bytes, ImageFormat::WebP, "magick webp lossy+alpha"),
+            let ref_img = load_image(&bytes, ImageFormat::WebP, "magick webp lossy+alpha");
+            assert_eq!(dec.dimensions(), (ref_img.width(), ref_img.height()));
+            assert_eq!(dec.pixel_format(), PixelFormat::RGBA8);
+            assert_rgba_rgb_close_alpha_exact(
+                &dec.data,
+                &ref_img.to_rgba8().into_raw(),
+                1,
                 "magick webp lossy+alpha vs image",
             );
             let m_rgba = magick_decode_raw(&dir, &lossy_p, &[], 8, "rgba", "magick webp lossy dec");
@@ -2649,9 +2690,14 @@ fn diff_optional_host_ffmpeg_oracle() {
         );
         let bytes = fs::read(&wp).unwrap();
         let dec = decode_webp(&bytes, &budget).unwrap();
-        assert_decoded_matches_dynamic(
-            &dec,
-            &load_image(&bytes, ImageFormat::WebP, "ffmpeg libwebp"),
+        let ref_img = load_image(&bytes, ImageFormat::WebP, "ffmpeg libwebp");
+        assert_eq!(dec.dimensions(), (ref_img.width(), ref_img.height()));
+        assert_eq!(dec.pixel_format(), PixelFormat::RGB8);
+        assert_u8_close(
+            &dec.data,
+            &ref_img.to_rgb8().into_raw(),
+            1,
+            0.05,
             "ffmpeg libwebp",
         );
         checked.push("LIBWEBP");

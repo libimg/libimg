@@ -976,7 +976,34 @@ fn edge_webp_vp8_vp8l_alph_and_anmf() {
     let budget = ResourceBudget::default();
     let vp8_17x13 = extract_webp_chunk(VP8_LOSSY_17X13, b"VP8 ");
 
+    let assert_rgba_tol = |actual: &[u8], expected: &[u8], rgb_tol: u8, a_tol: u8, lbl: &str| {
+        assert_eq!(actual.len(), expected.len(), "{lbl}: len");
+        for (i, (a, e)) in actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .enumerate()
+        {
+            for c in 0..3 {
+                assert!(
+                    a[c].abs_diff(e[c]) <= rgb_tol,
+                    "{lbl} px{i} ch{c}: got {}, expected {} (tol {rgb_tol})",
+                    a[c],
+                    e[c]
+                );
+            }
+            assert!(
+                a[3].abs_diff(e[3]) <= a_tol,
+                "{lbl} px{i} alpha: got {}, expected {} (tol {a_tol})",
+                a[3],
+                e[3]
+            );
+        }
+    };
+
     // VP8X + uncompressed ALPH (compression=0) across all 4 filtering modes (0..=3).
+    // 14-bit ITU-R BT.601 YUV->RGB is within <= 1 LSB of `image-webp`; alpha is exact.
     let (w, h) = (17usize, 13usize);
     let mut rng = SplitMix64::new(0xE300);
     let alpha_deltas: Vec<u8> = (0..w * h).map(|_| rng.next_u8()).collect();
@@ -991,7 +1018,12 @@ fn edge_webp_vp8_vp8l_alph_and_anmf() {
         let lbl = format!("webp raw ALPH filter={filter_mode}");
         let dec = decode_webp(&webp, &budget).unwrap_or_else(|e| panic!("{lbl}: {e}"));
         assert_eq!(dec.pixel_format(), PixelFormat::RGBA8);
-        assert_matches_image(&dec, &load_image(&webp, ImageFormat::WebP, &lbl), &lbl);
+        let ref_img = load_image(&webp, ImageFormat::WebP, &lbl);
+        assert_eq!(
+            (dec.width(), dec.height()),
+            (ref_img.width(), ref_img.height())
+        );
+        assert_rgba_tol(&dec.data, &ref_img.to_rgba8().into_raw(), 1, 0, &lbl);
     }
 
     // VP8X + ICCP + compressed ALPH + VP8.
@@ -1007,9 +1039,16 @@ fn edge_webp_vp8_vp8l_alph_and_anmf() {
     ]);
     let dec_icc = decode_webp(&webp_icc, &budget).unwrap();
     assert_eq!(dec_icc.spec.color.icc_profile.as_deref(), Some(&icc[..]));
-    assert_matches_image(
-        &dec_icc,
-        &load_image(&webp_icc, ImageFormat::WebP, "webp icc+alph"),
+    let ref_icc = load_image(&webp_icc, ImageFormat::WebP, "webp icc+alph");
+    assert_eq!(
+        (dec_icc.width(), dec_icc.height()),
+        (ref_icc.width(), ref_icc.height())
+    );
+    assert_rgba_tol(
+        &dec_icc.data,
+        &ref_icc.to_rgba8().into_raw(),
+        1,
+        0,
         "webp icc+alph",
     );
 
@@ -1065,8 +1104,18 @@ fn edge_webp_vp8_vp8l_alph_and_anmf() {
     let ref_frames = ref_dec.into_frames().collect_frames().unwrap();
     assert_eq!(frames.len(), 4);
     assert_eq!(ref_frames.len(), 4);
-    for (i, (o, r)) in frames.iter().zip(ref_frames.iter()).enumerate() {
-        assert_eq!(o.data, r.buffer().as_raw().as_slice(), "anmf frame {i}");
+    // f0: lossless overwrite (exact); f1/f3: RFC 9649 rounded Blend::Over vs
+    // `image-webp` truncating fixed-point (<= 1 LSB); f2: lossy ALPH+VP8
+    // overwrite (<= 1 LSB RGB, exact alpha & disposed background).
+    let tols = [(0u8, 0u8), (1, 1), (1, 0), (1, 1)];
+    for (i, ((o, r), &(rt, at))) in frames.iter().zip(ref_frames.iter()).zip(&tols).enumerate() {
+        assert_rgba_tol(
+            &o.data,
+            r.buffer().as_raw().as_slice(),
+            rt,
+            at,
+            &format!("anmf frame {i}"),
+        );
     }
 }
 

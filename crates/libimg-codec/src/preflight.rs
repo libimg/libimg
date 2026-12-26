@@ -3907,20 +3907,11 @@ fn preflight_webp(
             let mut saw_image_data = false;
             let mut orientation: Option<Orientation> = None;
 
-            // `image-webp` scans up to `30 + riff_size.saturating_sub(12)` (= `riff_size + 18`),
-            // which can extend up to 10 bytes past `riff_size + 8` if trailing bytes exist.
-            let max_end = u64::from(riff_size)
-                .saturating_add(18)
-                .min(src.len() as u64);
+            let max_end = u64::from(riff_size).saturating_add(8).min(src.len() as u64);
             while cur.stream_offset() < max_end {
                 let avail_in_riff = max_end.saturating_sub(cur.stream_offset());
                 if avail_in_riff < 8 {
                     if !is_complete {
-                        break;
-                    }
-                    // Trailing padding/bytes past `riff_size + 8` without a full chunk header:
-                    // stop scanning once past the RIFF boundary (`riff_size + 8`).
-                    if cur.stream_offset() >= u64::from(riff_size).saturating_add(8) {
                         break;
                     }
                     return Err(ImgError::malformed_bounds(

@@ -886,14 +886,22 @@ fn gen_webp(
     pattern: SyntheticPattern,
     seed: u64,
 ) -> Result<Vec<u8>> {
-    let fmt = match channels {
-        3 => libimg::PixelFormat::RGB8,
-        4 => libimg::PixelFormat::RGBA8,
+    use image::ImageEncoder;
+    use image::codecs::webp::WebPEncoder;
+    let color = match channels {
+        3 => image::ExtendedColorType::Rgb8,
+        4 => image::ExtendedColorType::Rgba8,
         _ => bail!("unsupported synthetic WebP channel count {channels}"),
     };
-    let spec = libimg::ImageSpec::new(width, height, fmt)?;
     let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
-    Ok(libimg::encode_webp(&spec, &px)?)
+    // Pin synthetic WebP generation via the `image` oracle encoder (matching `gen_tiff`/`gen_gif`)
+    // so the locked `corpus.lock.toml` / `benchmarks.sqlite` SHA-256 stays invariant across
+    // `libimg` encoder changes.
+    let mut out = Vec::new();
+    WebPEncoder::new_lossless(std::io::Cursor::new(&mut out))
+        .write_image(&px, width, height, color)
+        .context("encoding deterministic synthetic WebP")?;
+    Ok(out)
 }
 
 fn gen_exr(width: u32, height: u32, pattern: SyntheticPattern, seed: u64) -> Result<Vec<u8>> {

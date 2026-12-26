@@ -1612,15 +1612,11 @@ fn sequence_webp_animated_lossless_roundtrip_and_validation() {
             &[200, 100, 50, 255]
         );
         assert_eq!(&dec.frames[2].image.data[o22..o22 + 4], &[0, 0, 0, 0]);
-        // `image-webp` 0.2.4 uses fixed-point `scale = (1 << 24) / blend_a` for `Blend::Over`,
-        // truncating `255` to `254` (within 1 LSB); verify exact parity against the `image`
-        // crate WebP animation oracle across all 3 frames (including `Blend::Source` bit-exact).
-        for (got, want) in dec.frames[2].image.data[0..4]
-            .iter()
-            .zip([0u8, 255, 0, 255])
-        {
-            assert!(got.abs_diff(want) <= 1, "got {got}, want {want}");
-        }
+        // Exact RFC 9649 §2.7.1.1 `Blend::Over` preserves opaque `[0, 255, 0, 255]`,
+        // whereas `image-webp` 0.2.4 uses fixed-point `scale = (1 << 24) / blend_a`
+        // (truncating `255` to `254`, within 1 LSB). Verify `Blend::Source` frames
+        // bit-exact and the `Blend::Over` frame within <= 1 LSB vs the `image` oracle.
+        assert_eq!(&dec.frames[2].image.data[0..4], &[0, 255, 0, 255]);
         {
             use image::AnimationDecoder;
             let mut ref_dec = image::codecs::webp::WebPDecoder::new(Cursor::new(&webp)).unwrap();
@@ -1630,11 +1626,21 @@ fn sequence_webp_animated_lossless_roundtrip_and_validation() {
             let ref_frames = ref_dec.into_frames().collect_frames().unwrap();
             assert_eq!(ref_frames.len(), 3);
             for (i, (ours, theirs)) in dec.frames.iter().zip(ref_frames.iter()).enumerate() {
-                assert_eq!(
-                    ours.image.data,
-                    theirs.buffer().as_raw().as_slice(),
-                    "webp frame {i} mismatch vs image oracle"
-                );
+                let ref_raw = theirs.buffer().as_raw().as_slice();
+                if i < 2 {
+                    assert_eq!(
+                        ours.image.data, ref_raw,
+                        "webp frame {i} mismatch vs image oracle"
+                    );
+                } else {
+                    assert_eq!(ours.image.data.len(), ref_raw.len());
+                    for (b, (&g, &r)) in ours.image.data.iter().zip(ref_raw).enumerate() {
+                        assert!(
+                            g.abs_diff(r) <= 1,
+                            "webp frame {i} byte {b}: got {g}, oracle {r}"
+                        );
+                    }
+                }
             }
         }
 
