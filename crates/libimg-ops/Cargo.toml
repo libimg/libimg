@@ -14,12 +14,12 @@ exclude = ["tests/"]
 
 [dependencies]
 libimg-core.workspace = true
-moxcms.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
 half.workspace = true
 libimg-test.workspace = true
+moxcms.workspace = true
 proptest.workspace = true
 
 [lints]

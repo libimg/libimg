@@ -226,6 +226,9 @@ fn icc_display_p3_and_adobe_rgb_to_srgb_matches_moxcms_oracle_and_preserves_alph
         [0.35, 0.75, 0.65, 0.99],
     ];
     let srgb_mox = moxcms::ColorProfile::new_srgb();
+    let srgb_libimg_icc = ColorProfile::srgb().to_icc_bytes().expect("srgb ICC");
+    let srgb_mox_same_dst =
+        moxcms::ColorProfile::new_from_slice(&srgb_libimg_icc).expect("parse libimg sRGB ICC");
     let budget = ResourceBudget::default();
 
     for (label, prof) in [
@@ -242,6 +245,17 @@ fn icc_display_p3_and_adobe_rgb_to_srgb_matches_moxcms_oracle_and_preserves_alph
                 moxcms::TransformOptions::default(),
             )
             .expect("oracle transform");
+        let same_dst_xform = parsed
+            .create_transform_f32(
+                moxcms::Layout::Rgb,
+                &srgb_mox_same_dst,
+                moxcms::Layout::Rgb,
+                moxcms::TransformOptions {
+                    prefer_fixed_point: false,
+                    ..moxcms::TransformOptions::default()
+                },
+            )
+            .expect("same-dst oracle transform");
 
         let mut oracle_in = Vec::with_capacity(samples.len() * 3);
         for px in &samples {
@@ -251,6 +265,10 @@ fn icc_display_p3_and_adobe_rgb_to_srgb_matches_moxcms_oracle_and_preserves_alph
         oracle_xform
             .transform(&oracle_in, &mut oracle_out)
             .expect("oracle run");
+        let mut same_dst_out = vec![0.0f32; oracle_in.len()];
+        same_dst_xform
+            .transform(&oracle_in, &mut same_dst_out)
+            .expect("same-dst oracle run");
 
         // f32 Pipeline::convert_to_srgb()
         let mut img = make_rgba_f32(4, 2, &samples);
@@ -269,10 +287,20 @@ fn icc_display_p3_and_adobe_rgb_to_srgb_matches_moxcms_oracle_and_preserves_alph
             for c in 0..3 {
                 let expected = oracle_out[i * 3 + c];
                 let err = (g[c] - expected).abs();
+                // libimg uses exact IEC 61966-2-1 D65 (0.3127, 0.3290) + ICC.1 §7.2.16 D50
+                // (0.9642, 1.0, 0.8249), whereas moxcms::new_srgb() uses (0.964212, 1.0, 0.825188)
+                // and default fixed-point LUT quantization (~1.6e-3 near the steep sRGB toe).
                 assert!(
-                    err <= 1e-4,
+                    err <= 2e-3,
                     "{label} px {i} ch {c}: got {}, oracle {expected}, err {err}",
                     g[c]
+                );
+                let same_dst_err = (g[c] - same_dst_out[i * 3 + c]).abs();
+                assert!(
+                    same_dst_err <= 5e-4,
+                    "{label} px {i} ch {c} same-dst: got {}, oracle {}, err {same_dst_err}",
+                    g[c],
+                    same_dst_out[i * 3 + c]
                 );
                 max_delta_vs_input = max_delta_vs_input.max((g[c] - orig[c]).abs());
             }

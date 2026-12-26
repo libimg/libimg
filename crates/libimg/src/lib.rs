@@ -291,9 +291,9 @@ pub use libimg_ir::{
     register_builtin_ops,
 };
 pub use libimg_ops::{
-    BorderMode, ColorOp, ColorProfile, ColorTransform, Lut1D, OpKind, PorterDuff,
-    ProfileColorSpace, ResampleFilter, ResampleTable, SpatialOp, apply_color_op_rgba_f32,
-    estimate_color_transform_scratch_bytes,
+    BorderMode, ClutInterpolation, ColorOp, ColorProfile, ColorTransform, ColorTransformOptions,
+    Lut1D, OpKind, PorterDuff, ProfileColorSpace, RenderingIntent, ResampleFilter, ResampleTable,
+    SpatialOp, apply_color_op_rgba_f32, estimate_color_transform_scratch_bytes,
 };
 pub use libimg_store::{
     EvictionTier, FnTileSource, IdleStepReport, IdleSyncPolicy, ImageStore, MipDamage, RepKind,

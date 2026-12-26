@@ -16,7 +16,8 @@ pub mod spatial;
 
 pub use compose::PorterDuff;
 pub use icc::{
-    ColorOp, ColorProfile, ColorTransform, ProfileColorSpace, apply_color_op_rgba_f32,
+    ClutInterpolation, ColorOp, ColorProfile, ColorTransform, ColorTransformOptions,
+    ProfileColorSpace, RenderingIntent, apply_color_op_rgba_f32,
     estimate_color_transform_scratch_bytes,
 };
 pub use point::Lut1D;
