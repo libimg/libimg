@@ -15,7 +15,7 @@ exclude = ["tests/"]
 [features]
 default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
 png = []
-jpeg = ["dep:zune-core", "dep:zune-jpeg"]
+jpeg = []
 jpeg_encode = ["jpeg"]
 pnm = []
 qoi = []
@@ -44,8 +44,6 @@ libimg-raw = { workspace = true, optional = true }
 ravif = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
-zune-core = { workspace = true, optional = true }
-zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
 fdeflate.workspace = true
@@ -55,6 +53,7 @@ image.workspace = true
 libimg-test.workspace = true
 png.workspace = true
 tiff.workspace = true
+zune-core.workspace = true
 zune-jpeg.workspace = true
 
 [lints]

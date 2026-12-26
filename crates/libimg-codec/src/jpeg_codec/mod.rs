@@ -1,14 +1,20 @@
+//! Clean-room ITU-T T.81 JPEG decoder, lossless APP1/APP2/MPF metadata remuxer,
+//! and baseline sequential (`SOF0`) encoder (gated on `jpeg_encode`).
+
+mod color;
+mod decode;
+mod huffman;
+mod idct;
+
 use std::sync::Arc;
 
 use libimg_core::{
     AlphaMode, BudgetKind, ColorInfo, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
     Orientation, PixelFormat, ResourceBudget, SeekTier,
 };
-use zune_core::bytestream::{ZByteIoError, ZByteReaderTrait, ZSeekFrom};
-use zune_core::colorspace::ColorSpace;
-use zune_core::options::DecoderOptions;
-use zune_jpeg::JpegDecoder;
-use zune_jpeg::errors::DecodeErrors;
+
+use self::color::ColorModel;
+use self::decode::JpegDecoder;
 
 use crate::exif::{JPEG_EXIF_PREFIX, copy_exif_bounded, prepare_exif_for_encode_with_budget};
 use crate::gainmap::{
@@ -45,119 +51,22 @@ pub struct JpegMetadata<'a> {
     pub gain_map: Option<&'a GainMap>,
 }
 
-/// Direct in-memory [`ZByteReaderTrait`] adapter that intentionally omits `std::io::BufRead` and
-/// `std::io::Seek`.
-///
-/// Under `zune-core 0.5`'s `std` feature, `ZCursor` implements `BufRead + Seek` and therefore
-/// hits the blanket `ZByteReaderTrait` impl (a `while` loop around `io::Read::read`, dynamic-size
-/// `memcpy`, `io::Seek` rewind on short reads, and `io::Error` conversion on every Huffman refill).
-/// Implementing `ZByteReaderTrait` directly lets fixed-size reads fold to a single bounds-checked
-/// load and avoids `pos + len` overflow or 32-bit `u64 as usize` truncation on seeks.
-struct SliceZReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
+/// ITU-T T.81 Figure A.6 zigzag sequence of quantized DCT coefficients (natural-order index).
+#[rustfmt::skip]
+const ZIGZAG: [usize; 64] = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+];
 
-impl<'a> SliceZReader<'a> {
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-}
-
-impl ZByteReaderTrait for SliceZReader<'_> {
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn read_byte_no_error(&mut self) -> u8 {
-        if let Some(&b) = self.bytes.get(self.pos) {
-            self.pos += 1;
-            b
-        } else {
-            0
-        }
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
-        self.peek_exact_bytes(buf)?;
-        self.pos += buf.len();
-        Ok(())
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
-        let n = self.peek_bytes(buf)?;
-        self.pos += n;
-        Ok(n)
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn peek_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
-        let rem = self.bytes.get(self.pos..).unwrap_or(&[]);
-        let len = buf.len();
-        if let Some(src) = rem.get(..len) {
-            buf.copy_from_slice(src);
-            Ok(len)
-        } else {
-            let n = rem.len();
-            buf[..n].copy_from_slice(rem);
-            Ok(n)
-        }
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
-        let rem = self.bytes.get(self.pos..).unwrap_or(&[]);
-        let len = buf.len();
-        if let Some(src) = rem.get(..len) {
-            buf.copy_from_slice(src);
-            Ok(())
-        } else {
-            Err(ZByteIoError::NotEnoughBytes(rem.len(), len))
-        }
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
-        let (base, offset) = match from {
-            ZSeekFrom::Start(n) => {
-                let pos =
-                    usize::try_from(n).map_err(|_| ZByteIoError::SeekError("Seek overflow"))?;
-                self.pos = pos;
-                return Ok(n);
-            }
-            ZSeekFrom::End(n) => (self.bytes.len(), n),
-            ZSeekFrom::Current(n) => (self.pos, n),
-        };
-        let off = isize::try_from(offset).map_err(|_| ZByteIoError::SeekError("Seek overflow"))?;
-        match base.checked_add_signed(off) {
-            Some(n) => {
-                self.pos = n;
-                Ok(n as u64)
-            }
-            None => Err(ZByteIoError::SeekError("Seek out of bounds")),
-        }
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn is_eof(&mut self) -> Result<bool, ZByteIoError> {
-        Ok(self.pos >= self.bytes.len())
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn z_position(&mut self) -> Result<u64, ZByteIoError> {
-        Ok(self.pos as u64)
-    }
-
-    fn read_remaining(&mut self, sink: &mut Vec<u8>) -> Result<usize, ZByteIoError> {
-        let rem = self.bytes.get(self.pos..).unwrap_or(&[]);
-        sink.extend_from_slice(rem);
-        self.pos += rem.len();
-        Ok(rem.len())
-    }
-}
-
-/// Decode a JPEG image using `zune-jpeg 0.5` gated by [`preflight::check_container_preflight`]
-/// (`B2`, `B3`, `B5`, `B10`) and exact [`ResourceBudget`] memory verification before pixel alloc.
+/// Decode a JPEG image using the in-house clean-room ITU-T T.81 decoder, gated by
+/// [`preflight::check_container_preflight`] (`B2`, `B3`, `B5`, `B10`) and exact
+/// [`ResourceBudget`] memory verification before pixel and coefficient allocation.
 pub fn decode_jpeg(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let (report, hints) = preflight::check_container_preflight_with_hints(src, budget)?;
     decode_jpeg_preflighted(src, budget, &report, hints.jpeg)
@@ -176,40 +85,24 @@ pub(crate) fn decode_jpeg_preflighted(
     };
     let primary_src = &src[..meta_scan.eoi_end];
 
-    let options = DecoderOptions::new_safe()
-        .set_max_width(budget.max_width as usize)
-        .set_max_height(budget.max_height as usize)
-        .jpeg_set_max_scans(budget.max_scans as usize);
-
-    let mut decoder = JpegDecoder::new_with_options(SliceZReader::new(primary_src), options);
-    decoder
-        .decode_headers()
-        .map_err(|e| map_jpeg_error(e, budget))?;
-
-    let (raw_w, raw_h) = decoder.dimensions().ok_or_else(|| {
-        ImgError::malformed("JPEG headers unavailable after decode_headers", None)
-    })?;
-    let width = u32::try_from(raw_w)
-        .map_err(|_| ImgError::overflow("jpeg_width", Some(raw_w as u64), None))?;
-    let height = u32::try_from(raw_h)
-        .map_err(|_| ImgError::overflow("jpeg_height", Some(raw_h as u64), None))?;
+    let mut decoder = JpegDecoder::new(primary_src);
+    let header = decoder.decode_headers(budget)?;
+    let width = header.width;
+    let height = header.height;
     budget.check_dimensions(width, height)?;
 
-    let input_cs = decoder.input_colorspace().unwrap_or(ColorSpace::YCbCr);
-    let (out_cs, pixel_format) = match input_cs {
-        ColorSpace::Luma => (ColorSpace::Luma, PixelFormat::GRAY8),
-        _ => (ColorSpace::RGB, PixelFormat::RGB8),
+    let pixel_format = match header.color_model {
+        ColorModel::Gray => PixelFormat::GRAY8,
+        ColorModel::YCbCr | ColorModel::Rgb | ColorModel::Cmyk | ColorModel::Ycck => {
+            PixelFormat::RGB8
+        }
     };
-
-    let updated_opts = decoder.options().jpeg_set_out_colorspace(out_cs);
-    decoder.set_options(updated_opts);
 
     let mut spec = ImageSpec::new(width, height, pixel_format)?;
     let mut color = ColorInfo::srgb();
     color.alpha = AlphaMode::Opaque;
     let mut meta_bytes = 0u64;
-    if let Some(icc) = decoder.icc_profile() {
-        budget.check_metadata_bytes(icc.len() as u64)?;
+    if let Some(icc) = decoder.icc_profile(budget)? {
         meta_bytes = icc.len() as u64;
         color.icc_profile = Some(Arc::from(icc));
     }
@@ -224,13 +117,7 @@ pub(crate) fn decode_jpeg_preflighted(
     }
     budget.check_spec(&spec)?;
 
-    let out_bytes = decoder.output_buffer_size().ok_or_else(|| {
-        ImgError::overflow(
-            "jpeg_output_buffer_size",
-            Some(u64::from(width)),
-            Some(u64::from(height)),
-        )
-    })?;
+    let out_bytes = spec.buffer_bytes()?;
     budget.check_alloc_bytes(out_bytes as u64)?;
 
     // Ensure combined preflight estimate (including progressive JCOEF exposure) stays inside budget.
@@ -242,10 +129,7 @@ pub(crate) fn decode_jpeg_preflighted(
         ));
     }
 
-    let mut out = vec![0u8; out_bytes];
-    decoder
-        .decode_into(&mut out)
-        .map_err(|e| map_jpeg_error(e, budget))?;
+    let out = decoder.decode_pixels(out_bytes, meta_bytes, budget)?;
 
     let expected = spec.buffer_bytes()?;
     if out.len() != expected {
@@ -628,19 +512,6 @@ fn write_app_segment(out: &mut Vec<u8>, marker: u8, prefix: &[u8], body: &[u8]) 
     out.extend_from_slice(body);
 }
 
-fn map_jpeg_error(err: DecodeErrors, budget: &ResourceBudget) -> ImgError {
-    match err {
-        DecodeErrors::LargeDimensions(observed) => ImgError::budget_exceeded(
-            BudgetKind::Width,
-            u64::from(budget.max_width),
-            observed as u64,
-        ),
-        DecodeErrors::ExhaustedData => ImgError::malformed("truncated JPEG bitstream", None),
-        DecodeErrors::Unsupported(u) => ImgError::unsupported(format!("{u:?}"), None),
-        other => ImgError::malformed(other.to_string(), None),
-    }
-}
-
 #[cfg(feature = "jpeg_encode")]
 pub use encoder::{
     JpegEncodeOptions, JpegSubsampling, encode_jpeg, encode_jpeg_with_budget,
@@ -658,7 +529,7 @@ mod encoder {
 
     use super::{
         JPEG_ICC_MAX_CHUNK_BYTES, JPEG_ICC_MAX_TOTAL_BYTES, JPEG_MAX_SEGMENT_PAYLOAD, JpegMetadata,
-        embed_jpeg_metadata, write_app_segment,
+        ZIGZAG, embed_jpeg_metadata, write_app_segment,
     };
     use crate::exif::{JPEG_EXIF_PREFIX, strip_exif_prefix};
     use crate::gainmap::{GainMap, GainMapImageFormat, parse_iso_21496_1};
@@ -1506,19 +1377,6 @@ mod encoder {
         }
     }
 
-    // ITU-T T.81 Figure A.6 zigzag sequence of quantized DCT coefficients (natural-order index).
-    #[rustfmt::skip]
-    const ZIGZAG: [usize; 64] = [
-         0,  1,  8, 16,  9,  2,  3, 10,
-        17, 24, 32, 25, 18, 11,  4,  5,
-        12, 19, 26, 33, 40, 48, 41, 34,
-        27, 20, 13,  6,  7, 14, 21, 28,
-        35, 42, 49, 56, 57, 50, 43, 36,
-        29, 22, 15, 23, 30, 37, 44, 51,
-        58, 59, 52, 45, 38, 31, 39, 46,
-        53, 60, 61, 54, 47, 55, 62, 63,
-    ];
-
     // ITU-T T.81 Table K.1: luminance quantization table (natural order).
     #[rustfmt::skip]
     const ANNEX_K_LUMA_QTABLE: [u8; 64] = [
@@ -1730,109 +1588,5 @@ mod encoder {
             assert_eq!(coeff_bits(1023), (10, 1023));
             assert_eq!(coeff_bits(-1023), (10, 0));
         }
-    }
-}
-
-#[cfg(test)]
-mod slice_zreader_tests {
-    use super::*;
-    use zune_core::bytestream::ZCursor;
-
-    #[test]
-    fn slice_zreader_matches_zcursor_and_handles_boundaries() {
-        let data = b"\xFF\xD8\x11\x22\x33\x44\xFF\xD9";
-        let mut s = SliceZReader::new(data);
-        let mut z = ZCursor::new(data.as_slice());
-
-        assert_eq!(s.is_eof().unwrap(), z.is_eof().unwrap());
-        assert_eq!(s.read_byte_no_error(), z.read_byte_no_error());
-        assert_eq!(s.z_position().unwrap(), z.z_position().unwrap());
-
-        let (mut sb, mut zb) = ([0u8; 4], [0u8; 4]);
-        s.peek_exact_bytes(&mut sb).unwrap();
-        z.peek_exact_bytes(&mut zb).unwrap();
-        assert_eq!(sb, zb);
-        assert_eq!(s.z_position().unwrap(), 1);
-
-        s.read_exact_bytes(&mut sb).unwrap();
-        z.read_exact_bytes(&mut zb).unwrap();
-        assert_eq!(sb, zb);
-        assert_eq!(s.z_position().unwrap(), 5);
-
-        // Short exact read/peek must leave position unchanged and report (avail, requested).
-        assert!(matches!(
-            s.peek_exact_bytes(&mut sb),
-            Err(ZByteIoError::NotEnoughBytes(3, 4))
-        ));
-        assert!(matches!(
-            s.read_exact_bytes(&mut sb),
-            Err(ZByteIoError::NotEnoughBytes(3, 4))
-        ));
-        assert!(matches!(
-            z.read_exact_bytes(&mut zb),
-            Err(ZByteIoError::NotEnoughBytes(3, 4))
-        ));
-        assert_eq!(s.z_position().unwrap(), z.z_position().unwrap());
-
-        // Short peek_bytes / read_bytes and EOF read_byte_no_error.
-        let (mut sp, mut zp) = ([0xAAu8; 4], [0xAAu8; 4]);
-        assert_eq!(s.peek_bytes(&mut sp).unwrap(), 3);
-        assert_eq!(z.peek_bytes(&mut zp).unwrap(), 3);
-        assert_eq!(sp, zp);
-        assert_eq!(s.read_bytes(&mut sp).unwrap(), 3);
-        assert_eq!(z.read_bytes(&mut zp).unwrap(), 3);
-        assert!(s.is_eof().unwrap());
-        assert_eq!(s.read_byte_no_error(), z.read_byte_no_error());
-        assert_eq!(s.z_position().unwrap(), z.z_position().unwrap());
-
-        // Seek Start / Current / End / negative / past-EOF + read_remaining.
-        assert_eq!(
-            s.z_seek(ZSeekFrom::End(-2)).unwrap(),
-            z.z_seek(ZSeekFrom::End(-2)).unwrap()
-        );
-        assert_eq!(
-            s.z_seek(ZSeekFrom::Current(-1)).unwrap(),
-            z.z_seek(ZSeekFrom::Current(-1)).unwrap()
-        );
-        assert!(s.z_seek(ZSeekFrom::Current(-100)).is_err());
-        assert!(z.z_seek(ZSeekFrom::Current(-100)).is_err());
-        assert_eq!(s.z_position().unwrap(), z.z_position().unwrap());
-
-        let (mut sr, mut zr) = (Vec::new(), Vec::new());
-        assert_eq!(
-            s.read_remaining(&mut sr).unwrap(),
-            z.read_remaining(&mut zr).unwrap()
-        );
-        assert_eq!(sr, zr);
-
-        // Past-EOF (including usize::MAX) must not overflow on reads/peeks/seeks,
-        // and empty exact reads/peeks match ZCursor by returning Ok(()).
-        let past_eof = (data.len() + 1) as u64;
-        assert_eq!(
-            s.z_seek(ZSeekFrom::Start(past_eof)).unwrap(),
-            z.z_seek(ZSeekFrom::Start(past_eof)).unwrap()
-        );
-        s.peek_exact_bytes(&mut []).unwrap();
-        z.peek_exact_bytes(&mut []).unwrap();
-        s.read_exact_bytes(&mut []).unwrap();
-        z.read_exact_bytes(&mut []).unwrap();
-        assert_eq!(s.z_position().unwrap(), past_eof);
-
-        assert_eq!(
-            s.z_seek(ZSeekFrom::Start(usize::MAX as u64)).unwrap(),
-            usize::MAX as u64
-        );
-        assert!(s.is_eof().unwrap());
-        assert_eq!(s.read_byte_no_error(), 0);
-        assert_eq!(s.read_bytes(&mut sp).unwrap(), 0);
-        s.peek_exact_bytes(&mut []).unwrap();
-        s.read_exact_bytes(&mut []).unwrap();
-        assert_eq!(s.z_position().unwrap(), usize::MAX as u64);
-        assert!(matches!(
-            s.read_exact_bytes(&mut sp),
-            Err(ZByteIoError::NotEnoughBytes(0, 4))
-        ));
-        assert_eq!(s.read_remaining(&mut sr).unwrap(), 0);
-        assert!(s.z_seek(ZSeekFrom::Current(1)).is_err());
     }
 }

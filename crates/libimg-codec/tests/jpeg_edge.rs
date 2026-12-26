@@ -24,13 +24,31 @@ fn smooth_rgb_and_luma(width: u16, height: u16) -> (Vec<u8>, Vec<u8>) {
     (rgb, luma)
 }
 
+fn assert_u8_close(a: &[u8], b: &[u8], max_tol: u8, mean_tol: f64, label: &str) {
+    assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+    let mut max_d = 0u8;
+    let mut sum = 0u64;
+    for (&x, &y) in a.iter().zip(b) {
+        let d = x.abs_diff(y);
+        max_d = max_d.max(d);
+        sum += u64::from(d);
+    }
+    let mean = sum as f64 / a.len().max(1) as f64;
+    assert!(
+        max_d <= max_tol && mean <= mean_tol,
+        "{label}: max_abs={max_d} (tol {max_tol}), mean_abs={mean:.4} (tol {mean_tol:.4})"
+    );
+}
+
 /// Documented IDCT + chroma-subsampling RMSE tolerances against uncompressed RGB/Luma ground truth:
 /// - `4:4:4` / `Y8`: IDCT RMSE <= 0.030 across all dims (`1x1`..`64x48`).
 /// - `4:2:2` / `4:2:0`: IDCT + 2x2 chroma-subsampling RMSE <= 0.030 on `>= 17x13`,
 ///   and <= 0.100 on tiny `< 16px` full-range ramps (`7x9` has step `1/6 ≈ 0.167` per pixel,
 ///   so 2x2 chroma averaging alone has ~0.083 Nyquist error).
 ///
-/// Differential oracle (`decode_jpeg` vs `zune_decode_jpeg_rgb` / `image`): exact (`0` mismatches).
+/// Cross-decoder differential oracle (`decode_jpeg` vs `zune_decode_jpeg_rgb` / `image`):
+/// `<= 1` LSB on `Y8`, `<= 3` LSB on `4:4:4` RGB, `<= 4` LSB on subsampled `4:2:2` / `4:2:0` RGB
+/// (independent 13-bit integer IDCT, YCbCr->RGB, and triangle chroma-upsampling rounding).
 #[test]
 fn jpeg_edge_subsampling_progressive_dri_and_odd_mcu_differential() {
     let dims = [(1u16, 1u16), (7, 9), (17, 13), (33, 19), (64, 48)];
@@ -105,7 +123,14 @@ fn jpeg_edge_subsampling_progressive_dri_and_odd_mcu_differential() {
                 assert_eq!(decoded.spec.format.layout, ChannelLayout::Rgb);
             }
 
-            // 1. Differential match against `zune_decode_jpeg_rgb` (bit-exact in RGB8).
+            // 1. Cross-decoder differential match against `zune_decode_jpeg_rgb`.
+            let (max_lsb, mean_lsb) = if subsamp == JpegSubsampling::Y8 {
+                (1u8, 0.5)
+            } else if is_subsampled {
+                (4u8, 1.0)
+            } else {
+                (3u8, 0.5)
+            };
             let (zw, zh, zrgb) = zune_decode_jpeg_rgb(&jpg).unwrap();
             assert_eq!((zw, zh), (u32::from(w), u32::from(h)));
             let dec_rgba = decoded.to_rgba_f32().unwrap();
@@ -122,18 +147,32 @@ fn jpeg_edge_subsampling_progressive_dri_and_odd_mcu_differential() {
                     ]
                 })
                 .collect();
-            let diff_zune = compute_rgba_f32_metrics(&dec_rgba, &zune_rgba, 1e-6);
+            let diff_zune =
+                compute_rgba_f32_metrics(&dec_rgba, &zune_rgba, f64::from(max_lsb) / 255.0 + 1e-6);
             assert_eq!(
                 diff_zune.mismatches, 0,
-                "libimg vs zune-jpeg mismatch on {w}x{h} {subsamp:?} {mode:?} dri={dri}"
+                "libimg vs zune-jpeg exceeded {max_lsb} LSB on {w}x{h} {subsamp:?} {mode:?} dri={dri}"
             );
 
-            // 2. Differential match against `image` crate JPEG decoder.
+            // 2. Cross-decoder differential match against `image` crate JPEG decoder.
             let img_ext = image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg).unwrap();
+            let lbl = format!("{w}x{h} {subsamp:?} {mode:?} dri={dri}");
             if subsamp == JpegSubsampling::Y8 {
-                assert_eq!(decoded.data, img_ext.to_luma8().into_raw());
+                assert_u8_close(
+                    &decoded.data,
+                    &img_ext.to_luma8().into_raw(),
+                    max_lsb,
+                    mean_lsb,
+                    &lbl,
+                );
             } else {
-                assert_eq!(decoded.data, img_ext.to_rgb8().into_raw());
+                assert_u8_close(
+                    &decoded.data,
+                    &img_ext.to_rgb8().into_raw(),
+                    max_lsb,
+                    mean_lsb,
+                    &lbl,
+                );
             }
 
             // 3. Quantitative IDCT RMSE / PSNR check against original uncompressed pixels.
@@ -366,7 +405,13 @@ mod encode_tests {
             assert_eq!(g_dec.spec.format, PixelFormat::GRAY8);
             assert_eq!(g_dec.dimensions(), (u32::from(w), u32::from(h)));
             let g_img = image::load_from_memory_with_format(&g_jpg, ImageFormat::Jpeg).unwrap();
-            assert_eq!(g_dec.data, g_img.to_luma8().into_raw());
+            assert_u8_close(
+                &g_dec.data,
+                &g_img.to_luma8().into_raw(),
+                1,
+                0.5,
+                &format!("gray {w}x{h}"),
+            );
             assert!(
                 rmse_u8(&g_dec.data, &luma) <= 8.0,
                 "gray {w}x{h} rmse={}",
@@ -408,12 +453,29 @@ mod encode_tests {
                 assert_eq!(dec.spec.format, PixelFormat::RGB8);
                 assert_eq!(dec.dimensions(), (u32::from(w), u32::from(h)));
 
+                let (max_lsb, mean_lsb) = if sub == EncSub::S444 {
+                    (3, 0.5)
+                } else {
+                    (4, 1.0)
+                };
                 let (zw, zh, zrgb) = zune_decode_jpeg_rgb(&jpg).unwrap();
                 assert_eq!((zw, zh), (u32::from(w), u32::from(h)));
-                assert_eq!(dec.data, zrgb, "zune mismatch {w}x{h} {sub:?}");
+                assert_u8_close(
+                    &dec.data,
+                    &zrgb,
+                    max_lsb,
+                    mean_lsb,
+                    &format!("zune {w}x{h} {sub:?}"),
+                );
 
                 let img_ext = image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg).unwrap();
-                assert_eq!(dec.data, img_ext.to_rgb8().into_raw());
+                assert_u8_close(
+                    &dec.data,
+                    &img_ext.to_rgb8().into_raw(),
+                    max_lsb,
+                    mean_lsb,
+                    &format!("image {w}x{h} {sub:?}"),
+                );
 
                 let tol = if sub == EncSub::S420 && (w < 16 || h < 16) {
                     26.0

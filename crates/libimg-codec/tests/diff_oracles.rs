@@ -542,20 +542,30 @@ fn diff_jpeg_vs_image_and_zune_subsampling_modes_and_odd_dims() {
                     assert_eq!(fmt, CodecFormat::Jpeg);
                     assert_eq!(dec, auto_dec, "{lbl}: decode_auto mismatch");
 
-                    // Exact parity against standalone safe zune-jpeg.
-                    let out_cs = if sub == JpegSubsampling::Y8 {
-                        ColorSpace::Luma
-                    } else {
-                        ColorSpace::RGB
+                    // Cross-decoder parity against standalone safe zune-jpeg and image 0.25.
+                    // Independent 13-bit integer IDCT rounding is <= 1 LSB on Y8; +-1 LSB in
+                    // Y and Cb/Cr (1 + 1.772) plus chroma upsampling rounding stays within
+                    // <= 3 LSB (4:4:4) or <= 4 LSB (subsampled).
+                    let (out_cs, max_tol, mean_tol) = match sub {
+                        JpegSubsampling::Y8 => (ColorSpace::Luma, 1u8, 0.5),
+                        JpegSubsampling::S444 => (ColorSpace::RGB, 3u8, 0.5),
+                        JpegSubsampling::S422 | JpegSubsampling::S420 => {
+                            (ColorSpace::RGB, 4u8, 1.0)
+                        }
                     };
                     let opts = DecoderOptions::new_safe().jpeg_set_out_colorspace(out_cs);
                     let mut zdec = ZuneJpegDecoder::new_with_options(ZCursor::new(&jpg), opts);
                     let zbytes = zdec
                         .decode()
                         .unwrap_or_else(|e| panic!("{lbl}: zune failed: {e}"));
-                    assert_eq!(dec.data, zbytes, "{lbl}: vs zune-jpeg safe");
+                    assert_u8_close(
+                        &dec.data,
+                        &zbytes,
+                        max_tol,
+                        mean_tol,
+                        &format!("{lbl}: vs zune-jpeg safe"),
+                    );
 
-                    // Parity against image 0.25 (allow <= 1 LSB if image enables SIMD IDCT).
                     let ref_img = load_image(&jpg, ImageFormat::Jpeg, &lbl);
                     assert_eq!(
                         (dec.width(), dec.height()),
@@ -563,10 +573,22 @@ fn diff_jpeg_vs_image_and_zune_subsampling_modes_and_odd_dims() {
                     );
                     if sub == JpegSubsampling::Y8 {
                         assert_eq!(dec.pixel_format(), PixelFormat::GRAY8);
-                        assert_u8_close(&dec.data, ref_img.to_luma8().as_raw(), 1, 0.5, &lbl);
+                        assert_u8_close(
+                            &dec.data,
+                            ref_img.to_luma8().as_raw(),
+                            max_tol,
+                            mean_tol,
+                            &lbl,
+                        );
                     } else {
                         assert_eq!(dec.pixel_format(), PixelFormat::RGB8);
-                        assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 1, 0.5, &lbl);
+                        assert_u8_close(
+                            &dec.data,
+                            ref_img.to_rgb8().as_raw(),
+                            max_tol,
+                            mean_tol,
+                            &lbl,
+                        );
                     }
 
                     if (w, h) == (31, 29) && dri == 3 {
@@ -603,7 +625,7 @@ fn diff_jpeg_vs_image_and_zune_subsampling_modes_and_odd_dims() {
                 if is_gray {
                     assert_u8_close(&dec.data, ref_img.to_luma8().as_raw(), 1, 0.5, &lbl);
                 } else {
-                    assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 1, 0.5, &lbl);
+                    assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 3, 0.5, &lbl);
                 }
             }
         }
@@ -624,16 +646,36 @@ fn diff_jpeg_vs_image_and_zune_subsampling_modes_and_odd_dims() {
 
         let sample_jpg = encode_format(&sample, CodecFormat::Jpeg).unwrap();
         let sample_dec = decode_jpeg(&sample_jpg, &budget).unwrap();
-        let sample_ref = load_image(&sample_jpg, ImageFormat::Jpeg, "libimg-jpeg sample");
+        let sample_ref = load_image(&sample_jpg, ImageFormat::Jpeg, "libimg-jpeg sample").to_rgb8();
+        assert_eq!(sample_dec.dimensions(), (4, 4));
+        assert_eq!(sample_dec.pixel_format(), PixelFormat::RGB8);
+        // On a partial-MCU 4x4 4:2:0 high-frequency image, libimg clamps chroma upsampling
+        // to the valid ITU-T T.81 A.1.1 sample extent (2x2), whereas image/zune-jpeg blends
+        // column 3 and row 3 with out-of-frame 8x8 DCT padding samples. Check the 3x3
+        // non-edge region strictly, plus a full MCU-aligned 16x16 high-frequency image.
+        for y in 0..3usize {
+            let s = y * 4 * 3;
+            assert_u8_close(
+                &sample_dec.data[s..s + 9],
+                &sample_ref.as_raw()[s..s + 9],
+                3,
+                1.0,
+                "libimg-jpeg sample 4x4 interior",
+            );
+        }
+        let sample16 = synth_u8(16, 16, ChannelLayout::Rgb, 1);
+        let sample16_jpg = encode_format(&sample16, CodecFormat::Jpeg).unwrap();
+        let sample16_dec = decode_jpeg(&sample16_jpg, &budget).unwrap();
+        let sample16_ref = load_image(&sample16_jpg, ImageFormat::Jpeg, "libimg-jpeg sample16");
         assert_u8_close(
-            &sample_dec.data,
-            sample_ref.to_rgb8().as_raw(),
-            1,
-            0.5,
-            "libimg-jpeg sample",
+            &sample16_dec.data,
+            sample16_ref.to_rgb8().as_raw(),
+            4,
+            1.0,
+            "libimg-jpeg sample16",
         );
 
-        // libimg-encoded JPEG -> zune-jpeg (exact) & image (<= 1 LSB) across qualities & odd dims.
+        // libimg-encoded JPEG -> zune-jpeg & image cross-decoder parity across qualities & odd dims.
         for (w, h) in [(1u32, 1), (15, 17), (31, 29)] {
             let rgb = synth_smooth_rgb(w, h);
             let gray = synth_smooth_gray(w, h);
@@ -664,7 +706,7 @@ fn diff_jpeg_vs_image_and_zune_subsampling_modes_and_odd_dims() {
                 let g_zune = ZuneJpegDecoder::new_with_options(ZCursor::new(&g_jpg), g_opts)
                     .decode()
                     .unwrap();
-                assert_eq!(g_dec.data, g_zune, "{g_lbl}: zune-jpeg mismatch");
+                assert_u8_close(&g_dec.data, &g_zune, 1, 0.5, &format!("{g_lbl}: zune-jpeg"));
                 let g_ref = load_image(&g_jpg, ImageFormat::Jpeg, &g_lbl);
                 assert_u8_close(&g_dec.data, g_ref.to_luma8().as_raw(), 1, 0.5, &g_lbl);
 
@@ -687,9 +729,26 @@ fn diff_jpeg_vs_image_and_zune_subsampling_modes_and_odd_dims() {
                     let zbytes = ZuneJpegDecoder::new_with_options(ZCursor::new(&jpg), zopts)
                         .decode()
                         .unwrap();
-                    assert_eq!(dec.data, zbytes, "{lbl}: zune-jpeg mismatch");
+                    let (max_tol, mean_tol) = if sub == EncSub::S444 {
+                        (3, 0.5)
+                    } else {
+                        (4, 1.0)
+                    };
+                    assert_u8_close(
+                        &dec.data,
+                        &zbytes,
+                        max_tol,
+                        mean_tol,
+                        &format!("{lbl}: zune-jpeg"),
+                    );
                     let ref_img = load_image(&jpg, ImageFormat::Jpeg, &lbl);
-                    assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 1, 0.5, &lbl);
+                    assert_u8_close(
+                        &dec.data,
+                        ref_img.to_rgb8().as_raw(),
+                        max_tol,
+                        mean_tol,
+                        &lbl,
+                    );
                     if q == 100 && sub == EncSub::S444 {
                         assert_u8_close(&dec.data, &rgb, 3, 1.0, &lbl);
                     }
@@ -1857,10 +1916,10 @@ fn diff_optional_host_magick_oracle() {
             let (fmt, dec) = decode_auto(&bytes, &budget).unwrap();
             assert_eq!(fmt, CodecFormat::Jpeg);
             let m_rgb = magick_decode_raw(&dir, &jp, &[], 8, "rgb", &lbl);
-            // Smooth gradient: zune-jpeg vs libjpeg-turbo IDCT/upsampling stays within a few LSBs.
+            // Smooth gradient: clean-room IDCT/upsampling vs libjpeg-turbo & image stays within a few LSBs.
             assert_u8_close(&dec.data, &m_rgb, 4, 1.0, &lbl);
             let ref_img = load_image(&bytes, ImageFormat::Jpeg, &lbl);
-            assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 1, 0.5, &lbl);
+            assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 4, 1.0, &lbl);
         }
 
         let gray = synth_smooth_gray(17, 13);
@@ -2507,7 +2566,7 @@ fn diff_optional_host_ffmpeg_oracle() {
         let bytes = fs::read(&jp).unwrap();
         let dec = decode_jpeg(&bytes, &budget).unwrap();
         let ref_img = load_image(&bytes, ImageFormat::Jpeg, &lbl);
-        assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 1, 0.5, &lbl);
+        assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 4, 1.0, &lbl);
         let ff_rgb = ffmpeg_decode_raw(&dir, &jp, "rgb24", Some(1), &lbl);
         assert_u8_close(&dec.data, &ff_rgb, 12, 3.0, &lbl);
     }
@@ -2534,7 +2593,7 @@ fn diff_optional_host_ffmpeg_oracle() {
             let jp = dir.write(&format!("libimg_{tag}.jpg"), &bytes);
             let dec = decode_jpeg(&bytes, &budget).unwrap();
             let ref_img = load_image(&bytes, ImageFormat::Jpeg, &lbl);
-            assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 1, 0.5, &lbl);
+            assert_u8_close(&dec.data, ref_img.to_rgb8().as_raw(), 4, 1.0, &lbl);
             let ff_rgb = ffmpeg_decode_raw(&dir, &jp, "rgb24", Some(1), &lbl);
             assert_u8_close(&dec.data, &ff_rgb, 12, 3.0, &lbl);
         }
