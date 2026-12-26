@@ -1,12 +1,17 @@
-use std::io::Cursor;
-use std::num::NonZeroU64;
+//! Clean-room GIF87a / GIF89a decoder and encoder (`#![forbid(unsafe_code)]`).
 
-use gif::{ColorOutput, DecodeOptions, DisposalMethod, Encoder, Frame, MemoryLimit, Repeat};
+mod decode;
+mod encode;
+
+use std::borrow::Cow;
+
 use libimg_core::{
     AlphaMode, BudgetKind, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec, ImgError,
     ImgResult, PixelFormat, ResourceBudget, SampleType, SeekTier,
 };
 
+use self::decode::{GifFrameHeader, GifReader, GifRepeat, INTERLACE_PASSES};
+use self::encode::{EncodedGifFrame, GifWriter};
 use crate::sequence::{
     FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount, check_frame_rect,
 };
@@ -19,28 +24,6 @@ pub enum GifDisposal {
     Keep,
     Background,
     Previous,
-}
-
-impl From<DisposalMethod> for GifDisposal {
-    fn from(value: DisposalMethod) -> Self {
-        match value {
-            DisposalMethod::Any => Self::Any,
-            DisposalMethod::Keep => Self::Keep,
-            DisposalMethod::Background => Self::Background,
-            DisposalMethod::Previous => Self::Previous,
-        }
-    }
-}
-
-impl From<GifDisposal> for DisposalMethod {
-    fn from(value: GifDisposal) -> Self {
-        match value {
-            GifDisposal::Any => Self::Any,
-            GifDisposal::Keep => Self::Keep,
-            GifDisposal::Background => Self::Background,
-            GifDisposal::Previous => Self::Previous,
-        }
-    }
 }
 
 /// A composited RGBA8 animation frame extracted from a GIF container.
@@ -80,11 +63,11 @@ pub(crate) fn decode_gif_preflighted(
     }
 
     // Decode frame 0 as indexed bytes and expand directly through a 256-entry RGBA LUT onto the
-    // zero-initialized logical screen canvas, avoiding `gif`'s intermediate RGBA frame buffer,
-    // a throwaway `non_disposed` canvas, and per-pixel disposal/bounds checks.
-    let mut decoder = open_gif_decoder_with_output(src, budget, ColorOutput::Indexed)?;
-    let width = u32::from(decoder.width());
-    let height = u32::from(decoder.height());
+    // zero-initialized logical screen canvas, avoiding an intermediate RGBA frame buffer, a
+    // second de-interlace buffer, and a throwaway `non_disposed` canvas.
+    let mut reader = GifReader::new(src, budget)?;
+    let width = u32::from(reader.width());
+    let height = u32::from(reader.height());
     budget.check_dimensions(width, height)?;
 
     let mut spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;
@@ -95,78 +78,45 @@ pub(crate) fn decode_gif_preflighted(
     let canvas_bytes = spec.buffer_bytes()?;
     budget.check_alloc_bytes(canvas_bytes as u64)?;
 
-    let (left, top, fw, fh, transparent, local_lut) = {
-        let info = decoder
-            .next_frame_info()
-            .map_err(|e| map_gif_decode_error(e, budget))?
-            .ok_or_else(|| ImgError::malformed("GIF stream contains no image frames", None))?;
-        let left = u32::from(info.left);
-        let top = u32::from(info.top);
-        let fw = u32::from(info.width);
-        let fh = u32::from(info.height);
-        if fw == 0
-            || fh == 0
-            || left.checked_add(fw).is_none_or(|x| x > width)
-            || top.checked_add(fh).is_none_or(|y| y > height)
-        {
-            return Err(ImgError::malformed(
-                "GIF frame rectangle out of logical screen bounds",
-                None,
-            ));
-        }
-        let local_lut = info
-            .palette
-            .as_deref()
-            .map(|pal| build_gif_rgba_lut(pal, info.transparent));
-        (left, top, fw, fh, info.transparent, local_lut)
-    };
-    let lut = match local_lut {
-        Some(lut) => lut,
-        None => {
-            let pal = decoder.global_palette().ok_or_else(|| {
-                ImgError::malformed("no color table available for current frame", None)
-            })?;
-            build_gif_rgba_lut(pal, transparent)
-        }
-    };
+    let header = reader
+        .next_frame_header()?
+        .ok_or_else(|| ImgError::malformed("GIF stream contains no image frames", None))?;
+    let lut = resolve_frame_lut(&header, reader.global_palette())?;
 
-    let fw_usize = fw as usize;
-    let frame_px = fw_usize * (fh as usize);
-    let mut indices = vec![0u8; frame_px];
-    decoder
-        .read_into_buffer(&mut indices)
-        .map_err(|e| map_gif_decode_error(e, budget))?;
+    let fw = usize::from(header.width);
+    let fh = usize::from(header.height);
+    let frame_px = fw * fh;
+    let mut indices = alloc_zeroed(frame_px, budget)?;
+    reader.read_frame_indices(&mut indices)?;
 
-    let mut canvas = vec![0u8; canvas_bytes];
-    if left == 0 && top == 0 && fw == width && fh == height {
+    let mut canvas = alloc_zeroed(canvas_bytes, budget)?;
+    if !header.interlaced
+        && header.left == 0
+        && header.top == 0
+        && u32::from(header.width) == width
+        && u32::from(header.height) == height
+    {
         for (dst, &idx) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(&indices) {
-            *dst = lut[idx as usize];
+            *dst = lut[usize::from(idx)];
         }
     } else {
         let cw = width as usize;
-        let left_usize = left as usize;
-        let top_usize = top as usize;
-        let row_bytes = fw_usize * 4;
-        for (fy, src_row) in indices.chunks_exact(fw_usize).enumerate() {
-            let dst_start = ((top_usize + fy) * cw + left_usize) * 4;
+        let left = usize::from(header.left);
+        let top = usize::from(header.top);
+        let row_bytes = fw * 4;
+        for_each_frame_row(fh, header.interlaced, |src_y, fy| {
+            let src_row = &indices[src_y * fw..(src_y + 1) * fw];
+            let dst_start = ((top + fy) * cw + left) * 4;
             let dst_row = canvas[dst_start..dst_start + row_bytes]
                 .as_chunks_mut::<4>()
                 .0;
             for (dst, &idx) in dst_row.iter_mut().zip(src_row) {
-                *dst = lut[idx as usize];
+                *dst = lut[usize::from(idx)];
             }
-        }
+        });
     }
 
-    let capabilities = DecodeCapabilities {
-        seek_tier: SeekTier::TierCSequential,
-        supports_roi: false,
-        supports_streaming: true,
-        max_bit_depth: 8,
-        min_working_set_bytes: canvas_bytes as u64,
-        ..DecodeCapabilities::default()
-    };
-
+    let capabilities = gif_capabilities(canvas_bytes);
     DecodedImage::new(spec, capabilities, canvas)
 }
 
@@ -184,9 +134,9 @@ pub fn decode_gif_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<G
     let frame_count = report.frames.max(1);
     budget.check_frames(frame_count)?;
 
-    let mut decoder = open_gif_decoder(src, budget)?;
-    let width = u32::from(decoder.width());
-    let height = u32::from(decoder.height());
+    let mut reader = GifReader::new(src, budget)?;
+    let width = u32::from(reader.width());
+    let height = u32::from(reader.height());
     budget.check_dimensions(width, height)?;
 
     let mut base_spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;
@@ -207,35 +157,39 @@ pub fn decode_gif_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<G
         })?;
     budget.check_alloc_bytes(total_alloc)?;
 
-    let capabilities = DecodeCapabilities {
-        seek_tier: SeekTier::TierCSequential,
-        supports_roi: false,
-        supports_streaming: true,
-        max_bit_depth: 8,
-        min_working_set_bytes: canvas_bytes as u64,
-        ..DecodeCapabilities::default()
-    };
-
-    let mut non_disposed = vec![0u8; canvas_bytes];
+    let capabilities = gif_capabilities(canvas_bytes);
+    let mut non_disposed = alloc_zeroed(canvas_bytes, budget)?;
+    let mut indices = Vec::new();
     let mut frames = Vec::with_capacity(frame_count as usize);
 
-    while let Some(frame) = decoder
-        .read_next_frame()
-        .map_err(|e| map_gif_decode_error(e, budget))?
-    {
+    while let Some(header) = reader.next_frame_header()? {
         let next_idx = u32::try_from(frames.len() + 1)
             .map_err(|_| ImgError::overflow("gif_frame_idx", Some(frames.len() as u64), None))?;
         budget.check_frames(next_idx)?;
+        let needed = (canvas_bytes as u64)
+            .checked_mul(u64::from(next_idx))
+            .ok_or_else(|| ImgError::overflow("gif_all_frames_bytes", None, None))?;
+        budget.check_alloc_bytes(needed)?;
 
-        let delay_cs = frame.delay;
-        let disposal = GifDisposal::from(frame.dispose);
-        let mut canvas = non_disposed.clone();
-        composite_gif_frame(width, height, frame, &mut non_disposed, &mut canvas)?;
+        let lut = resolve_frame_lut(&header, reader.global_palette())?;
+        let frame_px = usize::from(header.width) * usize::from(header.height);
+        resize_scratch(&mut indices, frame_px, budget)?;
+        reader.read_frame_indices(&mut indices[..frame_px])?;
+
+        let mut canvas = clone_budgeted(&non_disposed, budget)?;
+        composite_indexed_frame(
+            width as usize,
+            &header,
+            &indices[..frame_px],
+            &lut,
+            &mut non_disposed,
+            &mut canvas,
+        );
         let image = DecodedImage::new(base_spec.clone(), capabilities, canvas)?;
         frames.push(GifDecodedFrame {
             image,
-            delay_cs,
-            disposal,
+            delay_cs: header.delay_cs,
+            disposal: header.disposal,
         });
     }
 
@@ -290,7 +244,7 @@ pub fn encode_gif(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
         )
     })?;
 
-    let rgba = to_rgba8_owned(spec.format.layout, data)?;
+    let rgba = to_rgba8(spec.format.layout, data)?;
     let frame = GifFrameInput {
         rgba8: &rgba,
         delay_cs: 0,
@@ -317,32 +271,28 @@ pub fn encode_gif_frames(
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| ImgError::overflow("gif_encode_bytes", None, None))?;
 
-    let mut out = Vec::new();
-    {
-        let mut encoder =
-            Encoder::new(&mut out, width, height, &[]).map_err(map_gif_encode_error)?;
-        if repeat_forever {
-            encoder
-                .set_repeat(Repeat::Infinite)
-                .map_err(map_gif_encode_error)?;
+    let repeat = repeat_forever.then_some(GifRepeat::Infinite);
+    let mut writer = GifWriter::new(width, height, repeat, None)?;
+    for input in frames {
+        if input.rgba8.len() != expected {
+            return Err(ImgError::malformed_bounds(
+                "GIF frame RGBA8 buffer length mismatch",
+                None,
+                expected as u64,
+                input.rgba8.len() as u64,
+            ));
         }
-        for input in frames {
-            if input.rgba8.len() != expected {
-                return Err(ImgError::malformed_bounds(
-                    "GIF frame RGBA8 buffer length mismatch",
-                    None,
-                    expected as u64,
-                    input.rgba8.len() as u64,
-                ));
-            }
-            let mut scratch = input.rgba8.to_vec();
-            let mut frame = Frame::from_rgba(width, height, &mut scratch);
-            frame.delay = input.delay_cs;
-            frame.dispose = DisposalMethod::from(input.disposal);
-            encoder.write_frame(&frame).map_err(map_gif_encode_error)?;
-        }
+        writer.write_frame(&EncodedGifFrame {
+            left: 0,
+            top: 0,
+            width,
+            height,
+            delay_cs: input.delay_cs,
+            disposal: input.disposal,
+            rgba8: input.rgba8,
+        })?;
     }
-    Ok(out)
+    writer.finish()
 }
 
 /// Decode all frames of a GIF into a unified [`ImageSequence`], enforcing `budget.check_frames`
@@ -359,9 +309,9 @@ pub(crate) fn decode_gif_sequence(src: &[u8], budget: &ResourceBudget) -> ImgRes
     let frame_count = report.frames.max(1);
     budget.check_frames(frame_count)?;
 
-    let mut decoder = open_gif_decoder(src, budget)?;
-    let width = u32::from(decoder.width());
-    let height = u32::from(decoder.height());
+    let mut reader = GifReader::new(src, budget)?;
+    let width = u32::from(reader.width());
+    let height = u32::from(reader.height());
     budget.check_dimensions(width, height)?;
 
     let mut base_spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;
@@ -382,22 +332,12 @@ pub(crate) fn decode_gif_sequence(src: &[u8], budget: &ResourceBudget) -> ImgRes
         })?;
     budget.check_alloc_bytes(peak_alloc)?;
 
-    let capabilities = DecodeCapabilities {
-        seek_tier: SeekTier::TierCSequential,
-        supports_roi: false,
-        supports_streaming: true,
-        max_bit_depth: 8,
-        min_working_set_bytes: canvas_bytes as u64,
-        ..DecodeCapabilities::default()
-    };
-
-    let mut non_disposed = vec![0u8; canvas_bytes];
+    let capabilities = gif_capabilities(canvas_bytes);
+    let mut non_disposed = alloc_zeroed(canvas_bytes, budget)?;
+    let mut indices = Vec::new();
     let mut frames = Vec::with_capacity(frame_count as usize);
 
-    while let Some(frame) = decoder
-        .read_next_frame()
-        .map_err(|e| map_gif_decode_error(e, budget))?
-    {
+    while let Some(header) = reader.next_frame_header()? {
         let next_idx = u32::try_from(frames.len() + 1)
             .map_err(|_| ImgError::overflow("gif_frame_idx", Some(frames.len() as u64), None))?;
         budget.check_frames(next_idx)?;
@@ -406,14 +346,26 @@ pub(crate) fn decode_gif_sequence(src: &[u8], budget: &ResourceBudget) -> ImgRes
             .ok_or_else(|| ImgError::overflow("gif_sequence_live_bytes", None, None))?;
         budget.check_alloc_bytes(needed)?;
 
-        let delay_ms = u32::from(frame.delay).saturating_mul(10);
-        let disposal = match frame.dispose {
-            DisposalMethod::Any | DisposalMethod::Keep => FrameDisposal::None,
-            DisposalMethod::Background => FrameDisposal::Background,
-            DisposalMethod::Previous => FrameDisposal::Previous,
+        let lut = resolve_frame_lut(&header, reader.global_palette())?;
+        let frame_px = usize::from(header.width) * usize::from(header.height);
+        resize_scratch(&mut indices, frame_px, budget)?;
+        reader.read_frame_indices(&mut indices[..frame_px])?;
+
+        let delay_ms = u32::from(header.delay_cs).saturating_mul(10);
+        let disposal = match header.disposal {
+            GifDisposal::Any | GifDisposal::Keep => FrameDisposal::None,
+            GifDisposal::Background => FrameDisposal::Background,
+            GifDisposal::Previous => FrameDisposal::Previous,
         };
-        let mut canvas = non_disposed.clone();
-        composite_gif_frame(width, height, frame, &mut non_disposed, &mut canvas)?;
+        let mut canvas = clone_budgeted(&non_disposed, budget)?;
+        composite_indexed_frame(
+            width as usize,
+            &header,
+            &indices[..frame_px],
+            &lut,
+            &mut non_disposed,
+            &mut canvas,
+        );
         let image = DecodedImage::new(base_spec.clone(), capabilities, canvas)?;
         frames.push(ImageFrame {
             image,
@@ -432,9 +384,9 @@ pub(crate) fn decode_gif_sequence(src: &[u8], budget: &ResourceBudget) -> ImgRes
         ));
     }
 
-    let loop_count = match decoder.repeat() {
-        Repeat::Infinite => LoopCount::Infinite,
-        Repeat::Finite(n) => LoopCount::Finite(u32::from(n) + 1),
+    let loop_count = match reader.repeat() {
+        GifRepeat::Infinite => LoopCount::Infinite,
+        GifRepeat::Finite(n) => LoopCount::Finite(u32::from(n) + 1),
     };
     Ok(ImageSequence::new(width, height, frames)?.with_loop_count(loop_count))
 }
@@ -462,7 +414,7 @@ pub(crate) fn encode_gif_sequence(
     })?;
 
     let repeat = match sequence.loop_count {
-        LoopCount::Infinite => Some(Repeat::Infinite),
+        LoopCount::Infinite => Some(GifRepeat::Infinite),
         LoopCount::Finite(1) => None,
         LoopCount::Finite(n) => {
             let extra = n
@@ -476,7 +428,7 @@ pub(crate) fn encode_gif_sequence(
                         u64::from(n),
                     )
                 })?;
-            Some(Repeat::Finite(extra))
+            Some(GifRepeat::Finite(extra))
         }
     };
 
@@ -504,53 +456,98 @@ pub(crate) fn encode_gif_sequence(
         budget.check_alloc_bytes(rgba_bytes)?;
     }
 
-    let mut out = Vec::new();
-    {
-        let mut encoder = Encoder::new(&mut out, w16, h16, &[]).map_err(map_gif_encode_error)?;
-        if let Some(rep) = repeat {
-            encoder.set_repeat(rep).map_err(map_gif_encode_error)?;
-        }
-        for input in &sequence.frames {
-            let spec = &input.image.spec;
-            let mut rgba = to_rgba8_owned(spec.format.layout, &input.image.data)?;
-            let mut frame = Frame::from_rgba(spec.width as u16, spec.height as u16, &mut rgba);
-            frame.left = input.x_offset as u16;
-            frame.top = input.y_offset as u16;
-            frame.delay = u16::try_from(input.delay_ms.saturating_add(5) / 10).unwrap_or(u16::MAX);
-            frame.dispose = match input.disposal {
-                FrameDisposal::None => DisposalMethod::Keep,
-                FrameDisposal::Background => DisposalMethod::Background,
-                FrameDisposal::Previous => DisposalMethod::Previous,
-            };
-            encoder.write_frame(&frame).map_err(map_gif_encode_error)?;
-        }
+    let mut writer = GifWriter::new(w16, h16, repeat, Some(budget))?;
+    for input in &sequence.frames {
+        let spec = &input.image.spec;
+        let rgba = to_rgba8(spec.format.layout, &input.image.data)?;
+        let delay_cs = u16::try_from(input.delay_ms.saturating_add(5) / 10).unwrap_or(u16::MAX);
+        let disposal = match input.disposal {
+            FrameDisposal::None => GifDisposal::Keep,
+            FrameDisposal::Background => GifDisposal::Background,
+            FrameDisposal::Previous => GifDisposal::Previous,
+        };
+        writer.write_frame(&EncodedGifFrame {
+            left: input.x_offset as u16,
+            top: input.y_offset as u16,
+            width: spec.width as u16,
+            height: spec.height as u16,
+            delay_cs,
+            disposal,
+            rgba8: &rgba,
+        })?;
     }
-    Ok(out)
+    writer.finish()
 }
 
-fn open_gif_decoder<'a>(
-    src: &'a [u8],
-    budget: &ResourceBudget,
-) -> ImgResult<gif::Decoder<Cursor<&'a [u8]>>> {
-    open_gif_decoder_with_output(src, budget, ColorOutput::RGBA)
+#[inline]
+fn gif_capabilities(canvas_bytes: usize) -> DecodeCapabilities {
+    DecodeCapabilities {
+        seek_tier: SeekTier::TierCSequential,
+        supports_roi: false,
+        supports_streaming: true,
+        max_bit_depth: 8,
+        min_working_set_bytes: canvas_bytes as u64,
+        ..DecodeCapabilities::default()
+    }
 }
 
-fn open_gif_decoder_with_output<'a>(
-    src: &'a [u8],
-    budget: &ResourceBudget,
-    color_output: ColorOutput,
-) -> ImgResult<gif::Decoder<Cursor<&'a [u8]>>> {
-    let mut opts = DecodeOptions::new();
-    opts.set_color_output(color_output);
-    let mem_limit = NonZeroU64::new(budget.max_live_bytes.max(1)).expect("max(1) is non-zero");
-    opts.set_memory_limit(MemoryLimit::Bytes(mem_limit));
-    opts.read_info(Cursor::new(src))
-        .map_err(|e| map_gif_decode_error(e, budget))
+fn alloc_zeroed(len: usize, budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            len as u64,
+        ));
+    }
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
-/// Build a 256-entry RGBA8 lookup table for frame-0 compositing onto a transparent-black canvas.
+fn resize_scratch(buf: &mut Vec<u8>, len: usize, budget: &ResourceBudget) -> ImgResult<()> {
+    if len > buf.len() {
+        let extra = len - buf.len();
+        if len > buf.capacity() && buf.try_reserve_exact(extra).is_err() {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                len as u64,
+            ));
+        }
+        buf.resize(len, 0);
+    }
+    Ok(())
+}
+
+fn clone_budgeted(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(src.len()).is_err() {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            src.len() as u64,
+        ));
+    }
+    buf.extend_from_slice(src);
+    Ok(buf)
+}
+
+#[inline]
+fn resolve_frame_lut(
+    header: &GifFrameHeader<'_>,
+    global_palette: Option<&[u8]>,
+) -> ImgResult<[[u8; 4]; 256]> {
+    let pal = header
+        .local_palette
+        .or(global_palette)
+        .ok_or_else(|| ImgError::malformed("no color table available for current frame", None))?;
+    Ok(build_gif_rgba_lut(pal, header.transparent))
+}
+
+/// Build a 256-entry RGBA8 lookup table for GIF compositing.
+///
 /// Out-of-palette indices and the optional transparent index both map to `[0, 0, 0, 0]`,
-/// matching [`composite_gif_frame`] over a zeroed `non_disposed` buffer.
+/// leaving the underlying `non_disposed` canvas pixel visible (or transparent black on frame 0).
 #[inline]
 fn build_gif_rgba_lut(palette: &[u8], transparent: Option<u8>) -> [[u8; 4]; 256] {
     let mut lut = [[0u8; 4]; 256];
@@ -558,127 +555,119 @@ fn build_gif_rgba_lut(palette: &[u8], transparent: Option<u8>) -> [[u8; 4]; 256]
         *slot = [rgb[0], rgb[1], rgb[2], 0xFF];
     }
     if let Some(t) = transparent {
-        lut[t as usize] = [0, 0, 0, 0];
+        lut[usize::from(t)] = [0, 0, 0, 0];
     }
     lut
 }
 
-fn composite_gif_frame(
-    canvas_w: u32,
-    canvas_h: u32,
-    frame: &Frame<'_>,
-    non_disposed: &mut [u8],
-    canvas: &mut [u8],
-) -> ImgResult<()> {
-    let left = u32::from(frame.left);
-    let top = u32::from(frame.top);
-    let fw = u32::from(frame.width);
-    let fh = u32::from(frame.height);
-    if fw == 0
-        || fh == 0
-        || left.checked_add(fw).is_none_or(|x| x > canvas_w)
-        || top.checked_add(fh).is_none_or(|y| y > canvas_h)
-    {
-        return Err(ImgError::malformed(
-            "GIF frame rectangle out of logical screen bounds",
-            None,
-        ));
+#[inline]
+fn for_each_frame_row(height: usize, interlaced: bool, mut visit: impl FnMut(usize, usize)) {
+    if !interlaced {
+        for y in 0..height {
+            visit(y, y);
+        }
+        return;
     }
-    let expected_frame_bytes = (fw as usize) * (fh as usize) * 4;
-    if frame.buffer.len() < expected_frame_bytes {
-        return Err(ImgError::malformed_bounds(
-            "GIF decoded frame shorter than frame bounds",
-            None,
-            expected_frame_bytes as u64,
-            frame.buffer.len() as u64,
-        ));
-    }
-
-    let cw = canvas_w as usize;
-    let dispose = frame.dispose;
-    for fy in 0..fh as usize {
-        for fx in 0..fw as usize {
-            let src_idx = (fy * (fw as usize) + fx) * 4;
-            let dst_idx = ((top as usize + fy) * cw + (left as usize + fx)) * 4;
-            let mut px = [
-                frame.buffer[src_idx],
-                frame.buffer[src_idx + 1],
-                frame.buffer[src_idx + 2],
-                frame.buffer[src_idx + 3],
-            ];
-            if px[3] == 0 {
-                px = [
-                    non_disposed[dst_idx],
-                    non_disposed[dst_idx + 1],
-                    non_disposed[dst_idx + 2],
-                    non_disposed[dst_idx + 3],
-                ];
-            }
-            canvas[dst_idx..dst_idx + 4].copy_from_slice(&px);
-
-            match dispose {
-                DisposalMethod::Any | DisposalMethod::Keep => {
-                    non_disposed[dst_idx..dst_idx + 4].copy_from_slice(&px);
-                }
-                DisposalMethod::Background => {
-                    non_disposed[dst_idx..dst_idx + 4].copy_from_slice(&[0, 0, 0, 0]);
-                }
-                DisposalMethod::Previous => {}
-            }
+    let mut src_y = 0usize;
+    for (start, step) in INTERLACE_PASSES {
+        let mut fy = start;
+        while fy < height {
+            visit(src_y, fy);
+            src_y += 1;
+            fy += step;
         }
     }
-    Ok(())
 }
 
-fn to_rgba8_owned(layout: ChannelLayout, data: &[u8]) -> ImgResult<Vec<u8>> {
+fn composite_indexed_frame(
+    canvas_w: usize,
+    header: &GifFrameHeader<'_>,
+    indices: &[u8],
+    lut: &[[u8; 4]; 256],
+    non_disposed: &mut [u8],
+    canvas: &mut [u8],
+) {
+    let left = usize::from(header.left);
+    let top = usize::from(header.top);
+    let fw = usize::from(header.width);
+    let fh = usize::from(header.height);
+    let row_bytes = fw * 4;
+    let disposal = header.disposal;
+
+    for_each_frame_row(fh, header.interlaced, |src_y, fy| {
+        let src_row = &indices[src_y * fw..(src_y + 1) * fw];
+        let dst_start = ((top + fy) * canvas_w + left) * 4;
+        let dst_end = dst_start + row_bytes;
+        let can_row = canvas[dst_start..dst_end].as_chunks_mut::<4>().0;
+        let nd_row = non_disposed[dst_start..dst_end].as_chunks_mut::<4>().0;
+
+        match disposal {
+            GifDisposal::Any | GifDisposal::Keep => {
+                for ((c, nd), &idx) in can_row.iter_mut().zip(nd_row.iter_mut()).zip(src_row) {
+                    let px = lut[usize::from(idx)];
+                    if px[3] != 0 {
+                        *c = px;
+                        *nd = px;
+                    }
+                }
+            }
+            GifDisposal::Background => {
+                for ((c, nd), &idx) in can_row.iter_mut().zip(nd_row.iter_mut()).zip(src_row) {
+                    let px = lut[usize::from(idx)];
+                    if px[3] != 0 {
+                        *c = px;
+                    }
+                    *nd = [0, 0, 0, 0];
+                }
+            }
+            GifDisposal::Previous => {
+                for (c, &idx) in can_row.iter_mut().zip(src_row) {
+                    let px = lut[usize::from(idx)];
+                    if px[3] != 0 {
+                        *c = px;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn to_rgba8(layout: ChannelLayout, data: &[u8]) -> ImgResult<Cow<'_, [u8]>> {
+    let alloc_rgba = |pixels: usize| -> ImgResult<Vec<u8>> {
+        let len = pixels
+            .checked_mul(4)
+            .ok_or_else(|| ImgError::overflow("gif_encode_rgba_bytes", None, None))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| ImgError::overflow("gif_encode_rgba_alloc", Some(len as u64), None))?;
+        Ok(out)
+    };
     match layout {
         ChannelLayout::Gray => {
-            let mut out = Vec::with_capacity(data.len() * 4);
+            let mut out = alloc_rgba(data.len())?;
             for &g in data {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
         ChannelLayout::GrayAlpha => {
-            let mut out = Vec::with_capacity(data.len() * 2);
+            let mut out = alloc_rgba(data.len() / 2)?;
             for px in data.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
         ChannelLayout::Rgb => {
-            let mut out = Vec::with_capacity((data.len() / 3) * 4);
+            let mut out = alloc_rgba(data.len() / 3)?;
             for px in data.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
-        ChannelLayout::Rgba => Ok(data.to_vec()),
+        ChannelLayout::Rgba => Ok(Cow::Borrowed(data)),
         other => Err(ImgError::unsupported(
             format!("GIF encoder does not support channel layout {other:?}"),
             None,
         )),
-    }
-}
-
-fn map_gif_decode_error(err: gif::DecodingError, budget: &ResourceBudget) -> ImgError {
-    match err {
-        gif::DecodingError::Io(io_err) => io_err.into(),
-        gif::DecodingError::MemoryLimit | gif::DecodingError::OutOfMemory => {
-            ImgError::budget_exceeded(
-                BudgetKind::LiveBytes,
-                budget.max_live_bytes,
-                budget.max_live_bytes.saturating_add(1),
-            )
-        }
-        gif::DecodingError::Format(fmt_err) => ImgError::malformed(fmt_err.to_string(), None),
-        other => ImgError::malformed(other.to_string(), None),
-    }
-}
-
-fn map_gif_encode_error(err: gif::EncodingError) -> ImgError {
-    match err {
-        gif::EncodingError::Io(io_err) => io_err.into(),
-        other => ImgError::malformed(other.to_string(), None),
     }
 }

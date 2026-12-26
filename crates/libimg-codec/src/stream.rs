@@ -764,12 +764,8 @@ pub fn open_seekable_stream_decoder<R: Read + Seek>(
     if report.container == preflight::ContainerKind::Tiff {
         #[cfg(feature = "tiff")]
         {
-            let is_bigtiff = matches!(
-                head.get(..4),
-                Some([b'I', b'I', 43, 0] | [b'M', b'M', 0, 43])
-            );
             reader.seek(SeekFrom::Start(start_pos))?;
-            let dec = TiffStripDecoder::new(reader, report.frames, is_bigtiff, budget)?;
+            let dec = TiffStripDecoder::new(reader, report.frames, budget)?;
             return Ok(SeekableStreamRowDecoder::Tiff(Box::new(dec)));
         }
         #[cfg(not(feature = "tiff"))]
@@ -1533,13 +1529,14 @@ impl<R: Read> QoiRowDecoder<R> {
 
 #[cfg(feature = "tiff")]
 pub struct TiffStripDecoder<R: Read + Seek> {
-    decoder: tiff::decoder::Decoder<BudgetedRead<R>>,
+    reader: crate::tiff_codec::TiffReader<BudgetedRead<R>>,
+    page_info: crate::tiff_codec::TiffPageInfo,
+    chunk_table: Option<crate::tiff_codec::TiffChunkTable>,
+    row_scratch: Vec<u8>,
     counter: ReadCounter,
     budget: ResourceBudget,
     spec: ImageSpec,
     capabilities: DecodeCapabilities,
-    is_l1: bool,
-    is_cmyk: bool,
     has_dng_version: bool,
     has_camera_raw_hint: bool,
     has_more_images: bool,
@@ -1554,8 +1551,8 @@ pub struct TiffStripDecoder<R: Read + Seek> {
 
 #[cfg(feature = "tiff")]
 impl<R: Read + Seek> TiffStripDecoder<R> {
-    fn map_tiff_or_budget(
-        err: tiff::TiffError,
+    fn map_err_or_budget(
+        err: ImgError,
         counter: &ReadCounter,
         budget: &ResourceBudget,
     ) -> ImgError {
@@ -1566,51 +1563,31 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
                 counter.get(),
             );
         }
-        crate::tiff_codec::map_tiff_error(err, budget)
+        err
     }
 
-    fn new(
-        reader: R,
-        report_frames: u32,
-        is_bigtiff: bool,
-        budget: &ResourceBudget,
-    ) -> ImgResult<Self> {
-        use tiff::decoder::{ChunkType, Decoder, Limits};
-        use tiff::tags::Tag;
+    fn new(reader: R, report_frames: u32, budget: &ResourceBudget) -> ImgResult<Self> {
+        use crate::tiff_codec::{TiffChunkKind, TiffReader};
 
         let budgeted = BudgetedRead::new(reader, budget.max_bytes_read);
         let counter = budgeted.counter();
-        let mut limits = Limits::default();
-        limits.decoding_buffer_size =
-            usize::try_from(budget.max_live_bytes.min(budget.max_chunk_bytes))
-                .unwrap_or(usize::MAX);
-        limits.ifd_value_size =
-            usize::try_from(budget.max_metadata_bytes.min(budget.max_live_bytes))
-                .unwrap_or(usize::MAX);
-        limits.intermediate_buffer_size =
-            usize::try_from(budget.max_chunk_bytes.min(budget.max_live_bytes))
-                .unwrap_or(usize::MAX);
+        let mut tiff_reader = TiffReader::open(budgeted, budget)
+            .map_err(|e| Self::map_err_or_budget(e, &counter, budget))?;
 
-        let mut decoder = Decoder::new(budgeted)
-            .map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?
-            .with_limits(limits);
-
-        // Inspect raw directory entries instead of `tag_iter()`: `tiff-0.11` ignores
-        // `Limits::ifd_value_size` and eagerly reads/boxes every tag value (32 B/byte
-        // `Vec<Value>` for BYTE/UNDEFINED, strict ASCII validation, and duplicate reads
-        // against `BudgetedRead`). Enforce IFD entry, tile-count, and out-of-line
-        // metadata budgets here (matching `preflight::scan_single_tiff_ifd`) before
-        // `inspect_tiff_page_spec` reads `IccProfile`.
+        // Inspect raw, un-dereferenced directory entries first (matching
+        // `preflight::scan_single_tiff_ifd`) so IFD entry, tile-count, and out-of-line
+        // metadata budgets are enforced before `inspect_page` reads any tag payload,
+        // without eagerly reading ancillary tags or duplicating reads against `BudgetedRead`.
         const TAG_DNG_VERSION: u16 = 50706;
-        let inline_cap: u64 = if is_bigtiff { 8 } else { 4 };
+        let inline_cap: u64 = if tiff_reader.is_bigtiff() { 8 } else { 4 };
         let mut tag_count = 0u32;
         let mut metadata_bytes = 0u64;
         let mut has_dng_version = false;
         let mut has_camera_raw_hint = false;
-        for (tag, entry) in decoder.image_ifd().directory().iter() {
+        for entry in tiff_reader.entries() {
             tag_count = tag_count.saturating_add(1);
             budget.check_ifd_entries(tag_count)?;
-            let tag_id = tag.to_u16();
+            let tag_id = entry.tag;
             if tag_id == TAG_DNG_VERSION {
                 has_dng_version = true;
             }
@@ -1630,12 +1607,12 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             ) {
                 has_camera_raw_hint = true;
             }
-            let count = entry.count();
+            let count = entry.count;
             let is_strip_or_tile_array = preflight::tiff_is_strip_or_tile_array(tag_id);
             if is_strip_or_tile_array {
                 budget.check_tile_count(count)?;
             }
-            let type_size = preflight::tiff_field_type_size(entry.field_type().to_u16());
+            let type_size = preflight::tiff_field_type_size(entry.field_type);
             let payload_bytes = count.checked_mul(type_size).ok_or_else(|| {
                 ImgError::overflow("tiff_tag_payload_bytes", Some(count), Some(type_size))
             })?;
@@ -1655,36 +1632,18 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             }
         }
 
-        let (spec, is_l1, is_cmyk) =
-            crate::tiff_codec::inspect_tiff_page_spec(&mut decoder, report_frames, budget)
-                .map_err(|e| {
-                    if counter.is_exceeded() {
-                        ImgError::budget_exceeded(
-                            BudgetKind::BytesRead,
-                            budget.max_bytes_read,
-                            counter.get(),
-                        )
-                    } else {
-                        e
-                    }
-                })?;
-        let has_more_images = decoder.more_images();
+        let (spec, page_info) = tiff_reader
+            .inspect_page(report_frames, budget)
+            .map_err(|e| Self::map_err_or_budget(e, &counter, budget))?;
+        let has_more_images = tiff_reader.more_images();
         if budget.max_frames < 2 && has_more_images {
             budget.check_frames(2)?;
         }
-        if !has_camera_raw_hint
-            && let Some(comp) = decoder
-                .find_tag_unsigned::<u32>(Tag::Compression)
-                .map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?
-            && matches!(comp, 34713 | 32767 | 32766)
-        {
+        if !has_camera_raw_hint && matches!(page_info.compression_tag, 34713 | 32767 | 32766) {
             has_camera_raw_hint = true;
         }
 
-        let planar_cfg = decoder
-            .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)
-            .map_err(|e| Self::map_tiff_or_budget(e, &counter, budget))?;
-        match planar_cfg {
+        match page_info.planar_config_tag {
             None | Some(1) => {}
             Some(2) => {
                 return Err(ImgError::unsupported(
@@ -1700,23 +1659,20 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             }
         }
 
-        if decoder.get_chunk_type() != ChunkType::Strip {
+        let TiffChunkKind::Strip {
+            rows_per_strip: eff_rps,
+            strips_per_plane: strip_count,
+        } = page_info.chunk_kind
+        else {
             return Err(ImgError::unsupported(
                 "TIFF strip streaming requires ChunkType::Strip",
                 None,
             ));
-        }
-
-        let (_cw, ch_dim) = decoder.chunk_dimensions();
-        if ch_dim == 0 {
-            return Err(ImgError::malformed("TIFF RowsPerStrip must be >= 1", None));
-        }
-        let eff_rps = ch_dim.min(spec.height.max(1));
-        let strip_count = spec.height.div_ceil(eff_rps);
+        };
         budget.check_tile_count(u64::from(strip_count))?;
 
         let row_bytes = spec.row_bytes()?;
-        let raw_channels = if is_cmyk {
+        let raw_channels = if page_info.is_cmyk {
             4u64
         } else {
             u64::from(spec.format.channel_count())
@@ -1732,7 +1688,7 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
 
         let capabilities = DecodeCapabilities {
             seek_tier: SeekTier::TierBStrip1D,
-            supports_roi: !(is_l1 || is_cmyk),
+            supports_roi: !(page_info.is_l1 || page_info.is_cmyk),
             supports_streaming: true,
             max_bit_depth: spec.format.bit_depth.bits(),
             min_working_set_bytes: est_strip_bytes.max(row_bytes as u64),
@@ -1740,13 +1696,14 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
         };
 
         Ok(Self {
-            decoder,
+            reader: tiff_reader,
+            page_info,
+            chunk_table: None,
+            row_scratch: Vec::new(),
             counter,
             budget: budget.clone(),
             spec,
             capabilities,
-            is_l1,
-            is_cmyk,
             has_dng_version,
             has_camera_raw_hint,
             has_more_images,
@@ -1792,19 +1749,28 @@ impl<R: Read + Seek> TiffStripDecoder<R> {
             ));
         }
         self.strip_data = Vec::new();
+        let table = match self.chunk_table.as_ref() {
+            Some(table) => table,
+            None => {
+                let loaded = self
+                    .reader
+                    .load_chunk_table(&self.page_info, self.strip_count as usize, &self.budget)
+                    .map_err(|e| Self::map_err_or_budget(e, &self.counter, &self.budget))?;
+                self.chunk_table.insert(loaded)
+            }
+        };
         let strip_idx = self.next_strip;
-        let (sw, sh) = self.decoder.chunk_data_dimensions(strip_idx);
-        let buf = self
-            .decoder
-            .read_chunk(strip_idx)
-            .map_err(|e| Self::map_tiff_or_budget(e, &self.counter, &self.budget))?;
-        self.strip_data = crate::tiff_codec::decode_single_plane_result(
-            buf,
-            sw.max(self.spec.width),
-            sh,
-            self.is_l1,
-            self.is_cmyk,
-        )?;
+        let (sh, decoded) = self
+            .reader
+            .read_strip_decoded(
+                &self.page_info,
+                table,
+                strip_idx,
+                &mut self.row_scratch,
+                &self.budget,
+            )
+            .map_err(|e| Self::map_err_or_budget(e, &self.counter, &self.budget))?;
+        self.strip_data = decoded;
         self.strip_rows = sh;
         self.strip_row_idx = 0;
         self.next_strip += 1;

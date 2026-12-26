@@ -861,14 +861,22 @@ fn gen_tiff(
     pattern: SyntheticPattern,
     seed: u64,
 ) -> Result<Vec<u8>> {
-    let fmt = match channels {
-        3 => libimg::PixelFormat::RGB8,
-        4 => libimg::PixelFormat::RGBA8,
+    use image::ImageEncoder;
+    use image::codecs::tiff::TiffEncoder;
+    let color = match channels {
+        3 => image::ExtendedColorType::Rgb8,
+        4 => image::ExtendedColorType::Rgba8,
         _ => bail!("unsupported synthetic TIFF channel count {channels}"),
     };
-    let spec = libimg::ImageSpec::new(width, height, fmt)?;
     let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
-    Ok(libimg::encode_tiff(&spec, &px)?)
+    // Pin synthetic TIFF generation via the `image` oracle encoder (matching `gen_gif`/`gen_ico`)
+    // so the locked `corpus.lock.toml` / `benchmarks.sqlite` SHA-256 stays invariant across
+    // `libimg` encoder changes.
+    let mut out = Vec::new();
+    TiffEncoder::new(std::io::Cursor::new(&mut out))
+        .write_image(&px, width, height, color)
+        .context("encoding deterministic synthetic TIFF")?;
+    Ok(out)
 }
 
 fn gen_webp(

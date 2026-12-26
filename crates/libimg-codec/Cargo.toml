@@ -20,10 +20,10 @@ jpeg_encode = ["jpeg"]
 pnm = []
 qoi = []
 raw = ["dep:libimg-raw"]
-tiff = ["dep:tiff"]
+tiff = []
 webp = ["dep:image-webp"]
 exr = ["dep:exr"]
-gif = ["dep:gif"]
+gif = []
 dng = ["dep:libimg-raw"]
 bmp = []
 tga = []
@@ -37,7 +37,6 @@ psd = []
 [dependencies]
 exr = { workspace = true, optional = true }
 fabric_av1 = { workspace = true, optional = true }
-gif = { workspace = true, optional = true }
 image-webp = { workspace = true, optional = true }
 libimg-core.workspace = true
 libimg-io.workspace = true
@@ -45,16 +44,17 @@ libimg-raw = { workspace = true, optional = true }
 ravif = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
-tiff = { workspace = true, optional = true }
 zune-core = { workspace = true, optional = true }
 zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
 fdeflate.workspace = true
 flate2.workspace = true
+gif.workspace = true
 image.workspace = true
 libimg-test.workspace = true
 png.workspace = true
+tiff.workspace = true
 zune-jpeg.workspace = true
 
 [lints]

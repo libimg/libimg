@@ -680,18 +680,31 @@ fn tiff_bigtiff_multipage_le_be_and_subifd_budget_safety() {
         ),
         "expected LiveBytes BudgetExceeded, got {live_res:?}"
     );
-    // Also verify tiff's LimitsExceeded while reading ICC is not silently dropped.
+    // Also verify LiveBytes exhaustion while reading ICC (48 B pixels + 128 B raw ICC = 176 B)
+    // is never silently dropped, and exact-fit budgets succeed without per-byte Value boxing.
     let mut small = make_u8_image(4, 4, ChannelLayout::Rgb, AlphaMode::Opaque);
-    small.spec.color.icc_profile = Some(icc);
+    small.spec.color.icc_profile = Some(icc.clone());
     let small_icc = encode_tiff(&small.spec, &small.data).unwrap();
-    tight_live.max_live_bytes = 250; // fits 48+128=176, below tiff's Vec<Value> tag limit
-    assert!(matches!(
-        decode_tiff(&small_icc, &tight_live),
-        Err(ImgError::BudgetExceeded {
-            kind: BudgetKind::LiveBytes,
-            ..
-        })
-    ));
+    for cap in [100u64, 175] {
+        tight_live.max_live_bytes = cap;
+        assert!(
+            matches!(
+                decode_tiff(&small_icc, &tight_live),
+                Err(ImgError::BudgetExceeded {
+                    kind: BudgetKind::LiveBytes,
+                    ..
+                })
+            ),
+            "expected LiveBytes BudgetExceeded at max_live_bytes={cap}"
+        );
+    }
+    tight_live.max_live_bytes = 176;
+    let exact_small = decode_tiff(&small_icc, &tight_live).unwrap();
+    assert_eq!(
+        exact_small.spec.color.icc_profile.as_deref(),
+        Some(&icc[..])
+    );
+    assert_eq!(exact_small.data, small.data);
 }
 
 #[test]
