@@ -11,7 +11,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-#[cfg(any(feature = "png", feature = "pnm"))]
+#[cfg(feature = "png")]
+use libimg_core::AlphaMode;
+#[cfg(feature = "pnm")]
 use libimg_core::BitDepth;
 #[cfg(any(feature = "png", feature = "pnm", feature = "qoi"))]
 use libimg_core::ColorInfo;
@@ -19,8 +21,6 @@ use libimg_core::ColorInfo;
 use libimg_core::PixelFormat;
 #[cfg(any(feature = "png", feature = "pnm", feature = "qoi", feature = "tiff"))]
 use libimg_core::SeekTier;
-#[cfg(feature = "png")]
-use libimg_core::{AlphaMode, Cicp};
 use libimg_core::{
     BudgetKind, ChannelLayout, DecodeCapabilities, ImageSpec, ImgError, ImgResult, ResourceBudget,
     SampleType,
@@ -787,7 +787,7 @@ pub fn open_seekable_stream_decoder<R: Read + Seek>(
 
 #[cfg(feature = "png")]
 pub struct PngRowDecoder<R: Read> {
-    reader: png::Reader<BudgetedBufRead<R>>,
+    reader: crate::png_codec::PngReader<BudgetedBufRead<R>>,
     counter: ReadCounter,
     budget: ResourceBudget,
     spec: ImageSpec,
@@ -806,9 +806,7 @@ impl<R: Read> PngRowDecoder<R> {
         rest: R,
         budget: &ResourceBudget,
     ) -> ImgResult<Self> {
-        use png::{
-            BitDepth as PngBitDepth, ColorType as PngColorType, Decoder, Limits, Transformations,
-        };
+        use crate::png_codec::{PngReader, PngReaderOptions, STREAM_ZBUF_CAP};
 
         let icc = crate::png_codec::extract_png_iccp_bounded_prefix(&head, is_complete, budget)?;
         let head_exif_prior = icc.as_ref().map_or(0u64, |b| b.len() as u64);
@@ -819,35 +817,24 @@ impl<R: Read> PngRowDecoder<R> {
             budget,
         )?;
 
-        let max_scanline_bytes = u64::from(report.width.unwrap_or(budget.max_width))
-            .saturating_mul(8)
-            .saturating_add(64);
-        let internal_limit_u64 = report
-            .metadata_bytes
-            .saturating_add(budget.max_metadata_bytes)
-            .saturating_add(max_scanline_bytes)
-            .min(budget.max_live_bytes)
-            .max(1);
-        let internal_limit_bytes = usize::try_from(internal_limit_u64).unwrap_or(usize::MAX);
-
         let buf_cap = stream_buf_cap_for_budget(budget);
         let prefix_stream = PrefixAndRest::new(head, 0, rest);
         let budgeted = BudgetedRead::with_initial(prefix_stream, 0, budget.max_bytes_read);
         let buf_read = BudgetedBufRead::new(budgeted, buf_cap);
         let counter = buf_read.counter();
 
-        let mut decoder = Decoder::new_with_limits(
+        // Only capture iCCP/eXIf during streaming header parse when not already extracted from
+        // the leading prefix (avoiding double inflation/copy).
+        let mut reader = PngReader::read_info(
             buf_read,
-            Limits {
-                bytes: internal_limit_bytes,
+            budget,
+            PngReaderOptions {
+                capture_iccp: icc.is_none() && !is_complete,
+                capture_exif: head_exif.is_none() && !is_complete,
+                zbuf_cap: STREAM_ZBUF_CAP,
             },
-        );
-        decoder.set_transformations(Transformations::EXPAND);
-        decoder.set_ignore_text_chunk(true);
-        // Only ignore iCCP when already extracted from the leading prefix (avoid double inflation).
-        decoder.set_ignore_iccp_chunk(icc.is_some() || is_complete);
-
-        let reader = decoder.read_info().map_err(|err| {
+        )
+        .map_err(|err| {
             if counter.is_exceeded() {
                 return ImgError::budget_exceeded(
                     BudgetKind::BytesRead,
@@ -855,46 +842,23 @@ impl<R: Read> PngRowDecoder<R> {
                     counter.get(),
                 );
             }
-            match err {
-                png::DecodingError::LimitsExceeded => ImgError::budget_exceeded(
-                    BudgetKind::MetadataBytes,
-                    budget.max_metadata_bytes,
-                    budget.max_metadata_bytes.saturating_add(1),
-                ),
-                other => crate::png_codec::map_png_error(other, budget.max_live_bytes),
-            }
+            err
         })?;
 
-        let (out_color, out_depth) = reader.output_color_type();
-        let info = reader.info();
-        let width = info.width;
-        let height = info.height;
-        let interlaced = info.interlaced;
-        let frame_count = info
-            .animation_control()
-            .map_or(1, |ac| ac.num_frames.max(1));
-
-        let layout = match out_color {
-            PngColorType::Grayscale => ChannelLayout::Gray,
-            PngColorType::GrayscaleAlpha => ChannelLayout::GrayAlpha,
-            PngColorType::Rgb => ChannelLayout::Rgb,
-            PngColorType::Rgba => ChannelLayout::Rgba,
-            PngColorType::Indexed => {
-                return Err(ImgError::malformed(
-                    "PNG indexed color remained unexpanded",
-                    None,
-                ));
-            }
-        };
-        let (sample_type, bit_depth) = match out_depth {
-            PngBitDepth::Eight => (SampleType::U8, BitDepth::B8),
-            PngBitDepth::Sixteen => (SampleType::U16, BitDepth::B16),
-            other => {
-                return Err(ImgError::unsupported(
-                    format!("unexpected expanded PNG bit depth {other:?}"),
-                    None,
-                ));
-            }
+        let (width, height, interlaced, frame_count, layout, sample_type, bit_depth, cicp) = {
+            let info = reader.info();
+            let (layout, sample_type, bit_depth) = info.output_format();
+            let frame_count = info.animation.map_or(1, |ac| ac.num_frames.max(1));
+            (
+                info.width,
+                info.height,
+                info.interlaced,
+                frame_count,
+                layout,
+                sample_type,
+                bit_depth,
+                info.cicp,
+            )
         };
 
         let format = PixelFormat::new(layout, sample_type, bit_depth, false)?;
@@ -906,14 +870,8 @@ impl<R: Read> PngRowDecoder<R> {
         } else {
             AlphaMode::Opaque
         };
-        let mut color = if let Some(cicp) = info.coding_independent_code_points {
-            let mapped = Cicp {
-                color_primaries: cicp.color_primaries,
-                transfer_characteristics: cicp.transfer_function,
-                matrix_coefficients: cicp.matrix_coefficients,
-                full_range: cicp.is_video_full_range_image,
-            };
-            ColorInfo::from_cicp(mapped, alpha)
+        let mut color = if let Some(c) = cicp {
+            ColorInfo::from_cicp(c, alpha)
         } else {
             let mut c = ColorInfo::srgb();
             c.alpha = alpha;
@@ -921,18 +879,18 @@ impl<R: Read> PngRowDecoder<R> {
         };
         if let Some(icc_bytes) = icc {
             color.icc_profile = Some(Arc::from(icc_bytes));
-        } else if let Some(ref icc_bytes) = info.icc_profile {
+        } else if let Some(icc_bytes) = reader.take_icc_profile() {
             budget.check_metadata_bytes(icc_bytes.len() as u64)?;
             budget.check_alloc_bytes(icc_bytes.len() as u64)?;
-            color.icc_profile = Some(Arc::from(icc_bytes.as_ref()));
+            color.icc_profile = Some(Arc::from(icc_bytes));
         }
         let icc_len = color.icc_profile.as_ref().map_or(0u64, |b| b.len() as u64);
         spec.color = color;
         if head_exif.is_some() {
             spec.orientation = head_orientation;
             spec.exif = head_exif;
-        } else if let Some(ref exif_bytes) = info.exif_metadata {
-            let (orientation, exif) = crate::exif::copy_exif_bounded(exif_bytes, icc_len, budget)?;
+        } else if let Some(exif_bytes) = reader.take_exif() {
+            let (orientation, exif) = crate::exif::copy_exif_bounded(&exif_bytes, icc_len, budget)?;
             spec.orientation = orientation;
             spec.exif = exif;
         }
@@ -975,7 +933,7 @@ impl<R: Read> PngRowDecoder<R> {
         self.counter.get()
     }
 
-    fn map_err(&self, err: png::DecodingError) -> ImgError {
+    fn map_err(&self, err: ImgError) -> ImgError {
         if self.counter.is_exceeded() {
             return ImgError::budget_exceeded(
                 BudgetKind::BytesRead,
@@ -983,7 +941,7 @@ impl<R: Read> PngRowDecoder<R> {
                 self.counter.get(),
             );
         }
-        crate::png_codec::map_png_error(err, self.budget.max_live_bytes)
+        err
     }
 
     fn read_next_row(&mut self, dst: &mut [u8]) -> ImgResult<bool> {
@@ -1000,13 +958,7 @@ impl<R: Read> PngRowDecoder<R> {
             return Ok(false);
         }
         match self.reader.read_row(dst) {
-            Ok(Some(_)) => {
-                if self.spec.format.sample_type == SampleType::U16 {
-                    for pair in dst.as_chunks_mut::<2>().0 {
-                        let val = u16::from_be_bytes([pair[0], pair[1]]);
-                        pair.copy_from_slice(&val.to_ne_bytes());
-                    }
-                }
+            Ok(true) => {
                 self.rows_read += 1;
                 let decoded_bytes = u64::from(self.rows_read).saturating_mul(self.row_bytes as u64);
                 if decoded_bytes > 64 * 1024 {
@@ -1015,7 +967,7 @@ impl<R: Read> PngRowDecoder<R> {
                 }
                 Ok(true)
             }
-            Ok(None) => {
+            Ok(false) => {
                 if self.rows_read < self.spec.height {
                     self.finished = true;
                     return Err(ImgError::malformed_bounds(
@@ -1044,8 +996,8 @@ impl<R: Read> PngRowDecoder<R> {
         if !self.finished {
             let mut empty = [];
             match self.reader.read_row(&mut empty) {
-                Ok(None) => {}
-                Ok(Some(_)) => {
+                Ok(false) => {}
+                Ok(true) => {
                     return Err(ImgError::malformed(
                         "unexpected trailing PNG scanline after height",
                         Some(self.bytes_read()),
@@ -1053,7 +1005,7 @@ impl<R: Read> PngRowDecoder<R> {
                 }
                 Err(err) => return Err(self.map_err(err)),
             }
-            self.reader.finish().map_err(|err| self.map_err(err))?;
+            self.reader.finish(false).map_err(|err| self.map_err(err))?;
             self.finished = true;
         }
         let decoded_bytes = u64::from(self.rows_read).saturating_mul(self.row_bytes as u64);
@@ -2052,55 +2004,38 @@ impl Write for SharedBuffer {
     }
 }
 
-/// Error-capturing [`Write`] wrapper so [`png::StreamWriter`] drop-time `IEND` / `BufWriter`
-/// flush failures are never swallowed.
+/// Error-capturing buffered [`Write`] wrapper so `IDAT` / `IEND` / `BufWriter` write and flush
+/// failures are never swallowed (even if a caller ignores an earlier `write_row` error).
 #[cfg(feature = "png")]
-struct CheckedPngWriter<W: Write + 'static> {
-    inner: Arc<std::sync::Mutex<BufWriter<W>>>,
-    io_err: Arc<std::sync::Mutex<Option<io::Error>>>,
+struct CheckedPngWriter<W: Write> {
+    inner: BufWriter<W>,
+    io_err: Option<io::Error>,
 }
 
 #[cfg(feature = "png")]
-impl<W: Write + 'static> CheckedPngWriter<W> {
+impl<W: Write> CheckedPngWriter<W> {
     fn new(writer: W) -> Self {
         Self {
-            inner: Arc::new(std::sync::Mutex::new(BufWriter::with_capacity(
-                STREAM_BUF_CAP,
-                writer,
-            ))),
-            io_err: Arc::new(std::sync::Mutex::new(None)),
+            inner: BufWriter::with_capacity(STREAM_BUF_CAP, writer),
+            io_err: None,
         }
     }
 
-    fn record_err(&self, err: &io::Error) {
-        let mut slot = match self.io_err.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if slot.is_none() {
-            *slot = Some(io::Error::new(err.kind(), err.to_string()));
+    fn record_err(&mut self, err: &io::Error) {
+        if self.io_err.is_none() {
+            self.io_err = Some(io::Error::new(err.kind(), err.to_string()));
         }
+    }
+
+    fn take_err(&mut self) -> Option<io::Error> {
+        self.io_err.take()
     }
 }
 
 #[cfg(feature = "png")]
-impl<W: Write + 'static> Clone for CheckedPngWriter<W> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-            io_err: Arc::clone(&self.io_err),
-        }
-    }
-}
-
-#[cfg(feature = "png")]
-impl<W: Write + 'static> Write for CheckedPngWriter<W> {
+impl<W: Write> Write for CheckedPngWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| io::Error::other("CheckedPngWriter lock poisoned"))?;
-        match guard.write(buf) {
+        match self.inner.write(buf) {
             Ok(n) => Ok(n),
             Err(err) => {
                 if err.kind() != io::ErrorKind::Interrupted {
@@ -2112,11 +2047,7 @@ impl<W: Write + 'static> Write for CheckedPngWriter<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| io::Error::other("CheckedPngWriter lock poisoned"))?;
-        match guard.flush() {
+        match self.inner.flush() {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.record_err(&err);
@@ -2126,14 +2057,12 @@ impl<W: Write + 'static> Write for CheckedPngWriter<W> {
     }
 }
 
-/// Streaming PNG row encoder backed by `png::StreamWriter`.
+/// Streaming PNG row encoder backed by [`crate::png_codec::PngStreamWriter`].
 #[cfg(feature = "png")]
 struct PngStreamEncoderState<W: Write + 'static> {
-    writer: png::StreamWriter<'static, CheckedPngWriter<W>>,
-    checked: CheckedPngWriter<W>,
-    spec: ImageSpec,
+    writer: crate::png_codec::PngStreamWriter<CheckedPngWriter<W>>,
+    height: u32,
     row_bytes: usize,
-    be_scratch: Vec<u8>,
     rows_written: u32,
 }
 
@@ -2161,30 +2090,10 @@ impl<W: Write + 'static> PngStreamSink<W> {
 #[cfg(feature = "png")]
 impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
     fn begin(&mut self, spec: &ImageSpec, budget: &ResourceBudget) -> ImgResult<()> {
+        use crate::png_codec::{PngEncodeHeader, PngStreamWriter, encode_format_for_png};
+
         spec.format.validate()?;
-        if spec.format.is_planar || spec.format.sample_type.is_float() {
-            return Err(ImgError::unsupported(
-                "PNG streaming encoder requires interleaved U8 or U16 pixels",
-                None,
-            ));
-        }
-        let color_type = match spec.format.layout {
-            ChannelLayout::Gray => png::ColorType::Grayscale,
-            ChannelLayout::GrayAlpha => png::ColorType::GrayscaleAlpha,
-            ChannelLayout::Rgb => png::ColorType::Rgb,
-            ChannelLayout::Rgba => png::ColorType::Rgba,
-            other => {
-                return Err(ImgError::unsupported(
-                    format!("PNG streaming encoder does not support layout {other:?}"),
-                    None,
-                ));
-            }
-        };
-        let bit_depth = match spec.format.sample_type {
-            SampleType::U8 => png::BitDepth::Eight,
-            SampleType::U16 => png::BitDepth::Sixteen,
-            _ => unreachable!(),
-        };
+        let (color_type, bit_depth) = encode_format_for_png(spec.format, "PNG streaming encoder")?;
 
         let raw_w = match &mut self.state {
             PngWriterLifecycle::Pending(slot) => slot.take().ok_or_else(|| {
@@ -2199,49 +2108,32 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
         };
 
         let row_bytes = spec.row_bytes()?;
-        if spec.format.sample_type == SampleType::U16 {
-            budget.check_alloc_bytes(row_bytes as u64)?;
-        }
+        budget.check_alloc_bytes(row_bytes as u64)?;
+        let exif = crate::exif::prepare_exif_for_encode_with_budget(
+            spec.exif.as_deref(),
+            spec.orientation,
+            budget,
+        )?;
 
         let checked = CheckedPngWriter::new(raw_w);
-        let mut info = png::Info::with_size(spec.width, spec.height);
-        info.color_type = color_type;
-        info.bit_depth = bit_depth;
-        if let Some(ref icc) = spec.color.icc_profile {
-            info.icc_profile = Some(std::borrow::Cow::Borrowed(icc.as_ref()));
-        }
-        let encoder = png::Encoder::with_info(checked.clone(), info)
-            .map_err(crate::png_codec::map_png_encode_error)?;
-        let mut header_writer = encoder
-            .write_header()
-            .map_err(crate::png_codec::map_png_encode_error)?;
-        if let Some(cicp) = spec.color.cicp {
-            header_writer
-                .write_chunk(
-                    png::chunk::cICP,
-                    &[
-                        cicp.color_primaries,
-                        cicp.transfer_characteristics,
-                        cicp.matrix_coefficients,
-                        u8::from(cicp.full_range),
-                    ],
-                )
-                .map_err(crate::png_codec::map_png_encode_error)?;
-        }
-        let stream_writer = header_writer
-            .into_stream_writer_with_size(STREAM_BUF_CAP)
-            .map_err(crate::png_codec::map_png_encode_error)?;
-        let be_scratch = if spec.format.sample_type == SampleType::U16 {
-            vec![0u8; row_bytes]
-        } else {
-            Vec::new()
-        };
-        self.state = PngWriterLifecycle::Active(Box::new(PngStreamEncoderState {
-            writer: stream_writer,
+        let writer = PngStreamWriter::new(
             checked,
-            spec: spec.clone(),
+            &PngEncodeHeader {
+                width: spec.width,
+                height: spec.height,
+                color_type,
+                bit_depth,
+                animation: None,
+                icc_profile: spec.color.icc_profile.as_deref(),
+                cicp: spec.color.cicp,
+                exif: exif.as_deref(),
+            },
+            STREAM_BUF_CAP,
+        )?;
+        self.state = PngWriterLifecycle::Active(Box::new(PngStreamEncoderState {
+            writer,
+            height: spec.height,
             row_bytes,
-            be_scratch,
             rows_written: 0,
         }));
         Ok(())
@@ -2257,7 +2149,7 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
                 ));
             }
         };
-        if y != state.rows_written || y >= state.spec.height || row_bytes.len() != state.row_bytes {
+        if y != state.rows_written || y >= state.height || row_bytes.len() != state.row_bytes {
             return Err(ImgError::malformed_bounds(
                 "PngStreamSink row index or byte length mismatch",
                 None,
@@ -2265,24 +2157,7 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
                 row_bytes.len() as u64,
             ));
         }
-        if state.spec.format.sample_type == SampleType::U16 {
-            for (dst_pair, src_pair) in state
-                .be_scratch
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(row_bytes.as_chunks::<2>().0)
-            {
-                let v = u16::from_ne_bytes([src_pair[0], src_pair[1]]);
-                dst_pair.copy_from_slice(&v.to_be_bytes());
-            }
-            state
-                .writer
-                .write_all(&state.be_scratch)
-                .map_err(ImgError::from)?;
-        } else {
-            state.writer.write_all(row_bytes).map_err(ImgError::from)?;
-        }
+        state.writer.write_row(row_bytes)?;
         state.rows_written += 1;
         Ok(())
     }
@@ -2291,24 +2166,18 @@ impl<W: Write + 'static> StreamSink for PngStreamSink<W> {
         let prev = std::mem::replace(&mut self.state, PngWriterLifecycle::Finished);
         match prev {
             PngWriterLifecycle::Active(st) => {
-                if st.rows_written != st.spec.height {
+                if st.rows_written != st.height {
                     return Err(ImgError::malformed_bounds(
                         "PngStreamSink finished before writing all rows",
                         None,
-                        u64::from(st.spec.height),
+                        u64::from(st.height),
                         u64::from(st.rows_written),
                     ));
                 }
-                let mut checked = st.checked;
-                let finish_res = st.writer.finish();
-                let flush_res = checked.flush();
-                if let Ok(mut slot) = checked.io_err.lock()
-                    && let Some(err) = slot.take()
-                {
+                let mut checked = st.writer.finish()?;
+                if let Some(err) = checked.take_err() {
                     return Err(err.into());
                 }
-                flush_res?;
-                finish_res.map_err(crate::png_codec::map_png_encode_error)?;
                 Ok(())
             }
             PngWriterLifecycle::Finished => Ok(()),

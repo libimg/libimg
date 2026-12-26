@@ -972,6 +972,65 @@ fn bounded_into_budget_and_api_contracts() {
     assert!(!dec.has_pending_output());
     assert_eq!(c0 + c1 + c2, z_small.len());
     assert_eq!(&out, b"aaaaaaaaaa");
+    assert!(!dec.needs_output());
+
+    // Stored-block output stall sets needs_output() even though whole unused bytes are pushed back.
+    let z_stored = compress_zlib(b"stored-payload", CompressionLevel::None);
+    let mut sdec = Decompressor::new_zlib();
+    let mut sout = [0u8; 14];
+    let (sc0, sp0) = sdec.read(&z_stored, &mut sout[..6], 0, false).unwrap();
+    assert_eq!(sp0, 6);
+    assert!(sdec.needs_output());
+    assert!(!sdec.has_pending_output());
+    let (sc1, sp1) = sdec.read(&z_stored[sc0..], &mut sout, 6, true).unwrap();
+    assert_eq!(sp1, 8);
+    assert!(sdec.is_done());
+    assert!(!sdec.needs_output());
+    assert_eq!(sc0 + sc1, z_stored.len());
+    assert_eq!(&sout, b"stored-payload");
+
+    // Back-reference distance must be clamped against `total_out + (op - output_pos)`, never
+    // trusting pre-existing bytes in `output[..output_pos]` (both slow and fast-path headroom).
+    let mut b_dist1 = Bits::default();
+    b_dist1.put(0b011, 3); // BFINAL=1, BTYPE=fixed
+    b_dist1.put_fixed_litlen(257); // len=3
+    b_dist1.put_fixed_dist(0); // dist=1
+    b_dist1.put_fixed_litlen(256); // EOB
+    let dist1_short = b_dist1.finish();
+    let mut dist1_padded = dist1_short.clone();
+    dist1_padded.extend_from_slice(&[0u8; 32]);
+    let mut small_buf = [0xAAu8; 32];
+    assert_eq!(
+        Decompressor::new_deflate().read(&dist1_short, &mut small_buf, 16, true),
+        Err(DeflateError::DistanceTooFarBack)
+    );
+    let mut big_buf = [0xAAu8; 512];
+    assert_eq!(
+        Decompressor::new_deflate().read(&dist1_padded, &mut big_buf, 16, true),
+        Err(DeflateError::DistanceTooFarBack)
+    );
+    // After emitting 1 literal at output_pos=16, dist=1 succeeds while dist=2 fails.
+    for (dist_code, expect_ok) in [(0u8, true), (1u8, false)] {
+        let mut b = Bits::default();
+        b.put(0b011, 3);
+        b.put_fixed_litlen(u16::from(b'Z'));
+        b.put_fixed_litlen(257); // len=3
+        b.put_fixed_dist(dist_code);
+        b.put_fixed_litlen(256);
+        let mut stream = b.finish();
+        for pad in [0usize, 32] {
+            stream.resize(stream.len() + pad, 0);
+            let mut buf = vec![0xBBu8; if pad == 0 { 32 } else { 512 }];
+            let res = Decompressor::new_deflate().read(&stream, &mut buf, 16, true);
+            if expect_ok {
+                let (_, produced) = res.unwrap();
+                assert_eq!(produced, 4);
+                assert_eq!(&buf[16..20], b"ZZZZ");
+            } else {
+                assert_eq!(res, Err(DeflateError::DistanceTooFarBack));
+            }
+        }
+    }
 
     // ResourceBudget enforcement.
     let zeros_128k = vec![0u8; 128 * 1024];

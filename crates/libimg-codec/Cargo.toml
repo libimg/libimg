@@ -14,7 +14,7 @@ exclude = ["tests/"]
 
 [features]
 default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
-png = ["dep:png"]
+png = []
 jpeg = ["dep:zune-core", "dep:zune-jpeg"]
 jpeg_encode = ["jpeg"]
 pnm = []
@@ -42,7 +42,6 @@ image-webp = { workspace = true, optional = true }
 libimg-core.workspace = true
 libimg-io.workspace = true
 libimg-raw = { workspace = true, optional = true }
-png = { workspace = true, optional = true }
 ravif = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
@@ -55,6 +54,7 @@ fdeflate.workspace = true
 flate2.workspace = true
 image.workspace = true
 libimg-test.workspace = true
+png.workspace = true
 zune-jpeg.workspace = true
 
 [lints]

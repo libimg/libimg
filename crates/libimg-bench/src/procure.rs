@@ -1006,14 +1006,52 @@ fn gen_ico(
     pattern: SyntheticPattern,
     seed: u64,
 ) -> Result<Vec<u8>> {
-    let fmt = match channels {
-        3 => libimg::PixelFormat::RGB8,
-        4 => libimg::PixelFormat::RGBA8,
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
+        bail!("unsupported synthetic ICO dimensions {width}x{height} (expected 1..=256)");
+    }
+    let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
+    let rgba = match channels {
+        3 => px
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
+            .collect(),
+        4 => px,
         _ => bail!("unsupported synthetic ICO channel count {channels}"),
     };
-    let spec = libimg::ImageSpec::new(width, height, fmt)?;
-    let px = gen_u8_pixels(width, height, channels, pattern, seed)?;
-    Ok(libimg::encode_ico(&spec, &px)?)
+    // Pin the embedded PNG payload via the `image` oracle encoder (matching `gen_jpeg`/`gen_gif`)
+    // plus the sRGB `cICP` chunk (`[1, 13, 0, 1]`) immediately after `IHDR` so the locked
+    // `corpus.lock.toml` / `benchmarks.sqlite` SHA-256 stays invariant across `libimg` encoder
+    // changes.
+    let mut raw_png = Vec::new();
+    PngEncoder::new_with_quality(&mut raw_png, CompressionType::Default, FilterType::Adaptive)
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+        .context("encoding deterministic synthetic ICO PNG payload")?;
+    let (head, tail) = raw_png
+        .split_at_checked(33)
+        .context("synthetic ICO PNG payload shorter than signature + IHDR")?;
+    let mut payload = Vec::with_capacity(raw_png.len() + 16);
+    payload.extend_from_slice(head);
+    push_png_chunk(&mut payload, b"cICP", &[1, 13, 0, 1]);
+    payload.extend_from_slice(tail);
+    let len = u32::try_from(payload.len()).context("synthetic ICO PNG payload exceeds u32")?;
+    let mut out = Vec::with_capacity(22 + payload.len());
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = ICO
+    out.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+    out.push(if width == 256 { 0 } else { width as u8 });
+    out.push(if height == 256 { 0 } else { height as u8 });
+    out.push(0); // color_count
+    out.push(0); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes()); // offset
+    out.extend_from_slice(&payload);
+    Ok(out)
 }
 
 fn gen_avif(

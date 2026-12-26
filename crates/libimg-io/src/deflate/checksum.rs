@@ -36,29 +36,49 @@ impl Adler32 {
         let mut s1 = self.s1;
         let mut s2 = self.s2;
         for chunk in data.chunks(ADLER_NMAX) {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(target_feature = "avx2")]
             {
-                let (blocks, tail) = chunk.as_chunks::<16>();
-                for block in blocks {
-                    let mut sum1 = 0u32;
-                    let mut sum2 = 0u32;
-                    for (i, &b) in block.iter().enumerate() {
-                        let v = u32::from(b);
-                        sum1 += v;
-                        sum2 += v * (16 - i as u32);
+                let n = chunk.len() as u32;
+                let mut sum1 = 0u32;
+                let mut sum2 = 0u32;
+                for (i, &b) in chunk.iter().enumerate() {
+                    let v = u32::from(b);
+                    sum1 += v;
+                    sum2 += v * (n - i as u32);
+                }
+                s2 += s1 * n + sum2;
+                s1 += sum1;
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                // 8-byte SWAR in 16-bit lanes, batched by 256 blocks (2 KiB) so each lane stays
+                // `<= 255 * 256 = 65,280 <= u16::MAX` and `e + o` sums to `<= 2,040 <= u16::MAX`.
+                let (blocks, tail) = chunk.as_chunks::<8>();
+                for batch in blocks.chunks(256) {
+                    let mut even = 0u64;
+                    let mut odd = 0u64;
+                    let mut s1_acc = 0u32;
+                    for b in batch {
+                        s1_acc += s1;
+                        let w = u64::from_le_bytes(*b);
+                        let e = w & 0x00FF_00FF_00FF_00FF;
+                        let o = (w >> 8) & 0x00FF_00FF_00FF_00FF;
+                        even += e;
+                        odd += o;
+                        let sum = (e + o).wrapping_mul(0x0001_0001_0001_0001) >> 48;
+                        s1 += sum as u32;
                     }
-                    s2 += s1 * 16 + sum2;
-                    s1 += sum1;
+                    s2 += s1_acc * 8;
+                    for k in 0..4 {
+                        let ev = ((even >> (k * 16)) & 0xFFFF) as u32;
+                        let od = ((odd >> (k * 16)) & 0xFFFF) as u32;
+                        s2 += ev * (8 - 2 * k as u32) + od * (7 - 2 * k as u32);
+                    }
                 }
                 for &b in tail {
                     s1 += u32::from(b);
                     s2 += s1;
                 }
-            }
-            #[cfg(target_arch = "wasm32")]
-            for &b in chunk {
-                s1 += u32::from(b);
-                s2 += s1;
             }
             s1 %= ADLER_MOD;
             s2 %= ADLER_MOD;
@@ -100,12 +120,11 @@ const fn make_crc32_base_table() -> [u32; 256] {
     table
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-const fn make_crc32_slice4_tables() -> [[u32; 256]; 4] {
-    let mut tables = [[0u32; 256]; 4];
+const fn make_crc32_slice16_tables() -> [[u32; 256]; 16] {
+    let mut tables = [[0u32; 256]; 16];
     tables[0] = make_crc32_base_table();
     let mut slice = 1usize;
-    while slice < 4 {
+    while slice < 16 {
         let mut i = 0usize;
         while i < 256 {
             let prev = tables[slice - 1][i];
@@ -117,11 +136,7 @@ const fn make_crc32_slice4_tables() -> [[u32; 256]; 4] {
     tables
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-static CRC32_TABLES: [[u32; 256]; 4] = make_crc32_slice4_tables();
-
-#[cfg(target_arch = "wasm32")]
-static CRC32_TABLE: [u32; 256] = make_crc32_base_table();
+static CRC32_TABLES: [[u32; 256]; 16] = make_crc32_slice16_tables();
 
 /// Streaming RFC 1952 / ISO 3309 (IEEE 802.3) CRC-32 checksum accumulator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,23 +168,30 @@ impl Crc32 {
     /// Feed `data` into the running CRC-32 checksum.
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.state;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (blocks, tail) = data.as_chunks::<4>();
-            for block in blocks {
-                let c = crc ^ u32::from_le_bytes(*block);
-                crc = CRC32_TABLES[3][(c & 0xFF) as usize]
-                    ^ CRC32_TABLES[2][((c >> 8) & 0xFF) as usize]
-                    ^ CRC32_TABLES[1][((c >> 16) & 0xFF) as usize]
-                    ^ CRC32_TABLES[0][(c >> 24) as usize];
-            }
-            for &b in tail {
-                crc = (crc >> 8) ^ CRC32_TABLES[0][((crc as u8) ^ b) as usize];
-            }
+        let (blocks, tail) = data.as_chunks::<16>();
+        for b in blocks {
+            let c0 = crc ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let t = &CRC32_TABLES;
+            let a = t[15][(c0 & 0xFF) as usize]
+                ^ t[14][((c0 >> 8) & 0xFF) as usize]
+                ^ t[13][((c0 >> 16) & 0xFF) as usize]
+                ^ t[12][(c0 >> 24) as usize];
+            let d = t[11][b[4] as usize]
+                ^ t[10][b[5] as usize]
+                ^ t[9][b[6] as usize]
+                ^ t[8][b[7] as usize];
+            let e = t[7][b[8] as usize]
+                ^ t[6][b[9] as usize]
+                ^ t[5][b[10] as usize]
+                ^ t[4][b[11] as usize];
+            let f = t[3][b[12] as usize]
+                ^ t[2][b[13] as usize]
+                ^ t[1][b[14] as usize]
+                ^ t[0][b[15] as usize];
+            crc = (a ^ d) ^ (e ^ f);
         }
-        #[cfg(target_arch = "wasm32")]
-        for &b in data {
-            crc = (crc >> 8) ^ CRC32_TABLE[((crc as u8) ^ b) as usize];
+        for &b in tail {
+            crc = (crc >> 8) ^ CRC32_TABLES[0][((crc as u8) ^ b) as usize];
         }
         self.state = crc;
         self.amount = self.amount.wrapping_add(data.len() as u64);
