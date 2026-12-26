@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Python bindings (PyO3 + PEP 3118 buffer protocol) over the Layer-1 libimg API"
 keywords = ["image", "python", "pyo3", "bindings", "codec"]
 categories = ["multimedia::images", "api-bindings", "development-tools::ffi"]
+exclude = ["tests/"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -74,8 +74,8 @@ pub fn build_ops_catalog(ctx: &AgentContext, category_filter: Option<&str>) -> O
     }
 }
 
-/// Derive a single Draft 2020-12 JSON Schema bundle from [`OpRegistry::to_json_schema`],
-/// [`CodecRegistry`], [`DagDocument`], and [`AgentError`], hoisting all `$defs` to the root
+/// Derive a single Draft 2020-12 JSON Schema bundle from [`libimg_core::OpRegistry::to_json_schema`],
+/// [`libimg_core::CodecRegistry`], [`DagDocument`], and [`AgentError`], hoisting all `$defs` to the root
 /// and stripping nested `$schema` declarations so every `#/$defs/...` reference resolves cleanly.
 pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
     let mut root_defs = serde_json::Map::new();
@@ -131,7 +131,7 @@ fn hoist_defs_and_strip_schema(val: &mut Value, root_defs: &mut serde_json::Map<
     }
 }
 
-/// Derive a Draft 2020-12 JSON Schema describing every registered codec in [`CodecRegistry`].
+/// Derive a Draft 2020-12 JSON Schema describing every registered codec in [`libimg_core::CodecRegistry`].
 pub fn codec_registry_to_json_schema(ctx: &AgentContext) -> Value {
     let mut codec_props = serde_json::Map::new();
     for codec in ctx.codecs().list() {

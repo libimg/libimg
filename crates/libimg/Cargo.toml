@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Safe, portable, zero-unsafe top-level facade composing libimg-core, libimg-ops, libimg-io, libimg-codec, libimg-store, libimg-ir, and libimg-hal"
 keywords = ["image", "imaging", "codec", "graphics", "pipeline"]
 categories = ["multimedia::images", "multimedia::encoding"]
+exclude = ["tests/"]
 
 [features]
 default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]

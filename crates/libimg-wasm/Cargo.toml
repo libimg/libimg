@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Tier-1 WebAssembly (wasm32-unknown-unknown) bindings and tree-shaken feature profiles for libimg"
 keywords = ["image", "wasm", "webassembly", "codec", "browser"]
 categories = ["multimedia::images", "multimedia::encoding", "wasm"]
+exclude = ["tests/"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

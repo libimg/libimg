@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Clean-room Bayer RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, and Malvar-He-Cutler demosaicing for libimg"
 keywords = ["image", "raw", "dng", "bayer", "demosaic"]
 categories = ["multimedia::images", "multimedia::encoding"]
+exclude = ["tests/"]
 
 [dependencies]
 flate2.workspace = true

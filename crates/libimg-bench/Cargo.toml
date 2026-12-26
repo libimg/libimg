@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Declarative benchmark harness CLI (doctor, procure, sync, ingest, report) for libimg"
 keywords = ["image", "benchmark", "cli", "profiling", "telemetry"]
 categories = ["multimedia::images", "development-tools::profiling", "command-line-utilities"]
+exclude = ["tests/"]
 
 [[bin]]
 name = "libimg-bench"

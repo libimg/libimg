@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Modular, zero-unsafe pointwise, color, spatial, and compositing image operators for libimg"
 keywords = ["image", "filter", "resize", "color", "compositing"]
 categories = ["multimedia::images", "algorithms", "graphics"]
+exclude = ["tests/"]
 
 [dependencies]
 libimg-core.workspace = true
