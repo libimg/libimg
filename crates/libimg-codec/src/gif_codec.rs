@@ -10,7 +10,7 @@ use libimg_core::{
 use crate::sequence::{
     FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount, check_frame_rect,
 };
-use crate::{ContainerKind, DecodedImage, preflight};
+use crate::{ContainerKind, DecodedImage, PreflightReport, preflight};
 
 /// GIF frame disposal behavior after rendering a frame onto the logical screen canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,14 @@ pub struct GifFrameInput<'a> {
 /// [`ResourceBudget`].
 pub fn decode_gif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_gif_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_gif_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Gif {
         return Err(ImgError::malformed(
             format!("expected GIF container, got {:?}", report.container),
@@ -71,7 +79,10 @@ pub fn decode_gif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
         ));
     }
 
-    let mut decoder = open_gif_decoder(src, budget)?;
+    // Decode frame 0 as indexed bytes and expand directly through a 256-entry RGBA LUT onto the
+    // zero-initialized logical screen canvas, avoiding `gif`'s intermediate RGBA frame buffer,
+    // a throwaway `non_disposed` canvas, and per-pixel disposal/bounds checks.
+    let mut decoder = open_gif_decoder_with_output(src, budget, ColorOutput::Indexed)?;
     let width = u32::from(decoder.width());
     let height = u32::from(decoder.height());
     budget.check_dimensions(width, height)?;
@@ -84,14 +95,68 @@ pub fn decode_gif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
     let canvas_bytes = spec.buffer_bytes()?;
     budget.check_alloc_bytes(canvas_bytes as u64)?;
 
-    let frame = decoder
-        .read_next_frame()
-        .map_err(|e| map_gif_decode_error(e, budget))?
-        .ok_or_else(|| ImgError::malformed("GIF stream contains no image frames", None))?;
+    let (left, top, fw, fh, transparent, local_lut) = {
+        let info = decoder
+            .next_frame_info()
+            .map_err(|e| map_gif_decode_error(e, budget))?
+            .ok_or_else(|| ImgError::malformed("GIF stream contains no image frames", None))?;
+        let left = u32::from(info.left);
+        let top = u32::from(info.top);
+        let fw = u32::from(info.width);
+        let fh = u32::from(info.height);
+        if fw == 0
+            || fh == 0
+            || left.checked_add(fw).is_none_or(|x| x > width)
+            || top.checked_add(fh).is_none_or(|y| y > height)
+        {
+            return Err(ImgError::malformed(
+                "GIF frame rectangle out of logical screen bounds",
+                None,
+            ));
+        }
+        let local_lut = info
+            .palette
+            .as_deref()
+            .map(|pal| build_gif_rgba_lut(pal, info.transparent));
+        (left, top, fw, fh, info.transparent, local_lut)
+    };
+    let lut = match local_lut {
+        Some(lut) => lut,
+        None => {
+            let pal = decoder.global_palette().ok_or_else(|| {
+                ImgError::malformed("no color table available for current frame", None)
+            })?;
+            build_gif_rgba_lut(pal, transparent)
+        }
+    };
+
+    let fw_usize = fw as usize;
+    let frame_px = fw_usize * (fh as usize);
+    let mut indices = vec![0u8; frame_px];
+    decoder
+        .read_into_buffer(&mut indices)
+        .map_err(|e| map_gif_decode_error(e, budget))?;
 
     let mut canvas = vec![0u8; canvas_bytes];
-    let mut non_disposed = vec![0u8; canvas_bytes];
-    composite_gif_frame(width, height, frame, &mut non_disposed, &mut canvas)?;
+    if left == 0 && top == 0 && fw == width && fh == height {
+        for (dst, &idx) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(&indices) {
+            *dst = lut[idx as usize];
+        }
+    } else {
+        let cw = width as usize;
+        let left_usize = left as usize;
+        let top_usize = top as usize;
+        let row_bytes = fw_usize * 4;
+        for (fy, src_row) in indices.chunks_exact(fw_usize).enumerate() {
+            let dst_start = ((top_usize + fy) * cw + left_usize) * 4;
+            let dst_row = canvas[dst_start..dst_start + row_bytes]
+                .as_chunks_mut::<4>()
+                .0;
+            for (dst, &idx) in dst_row.iter_mut().zip(src_row) {
+                *dst = lut[idx as usize];
+            }
+        }
+    }
 
     let capabilities = DecodeCapabilities {
         seek_tier: SeekTier::TierCSequential,
@@ -467,12 +532,35 @@ fn open_gif_decoder<'a>(
     src: &'a [u8],
     budget: &ResourceBudget,
 ) -> ImgResult<gif::Decoder<Cursor<&'a [u8]>>> {
+    open_gif_decoder_with_output(src, budget, ColorOutput::RGBA)
+}
+
+fn open_gif_decoder_with_output<'a>(
+    src: &'a [u8],
+    budget: &ResourceBudget,
+    color_output: ColorOutput,
+) -> ImgResult<gif::Decoder<Cursor<&'a [u8]>>> {
     let mut opts = DecodeOptions::new();
-    opts.set_color_output(ColorOutput::RGBA);
+    opts.set_color_output(color_output);
     let mem_limit = NonZeroU64::new(budget.max_live_bytes.max(1)).expect("max(1) is non-zero");
     opts.set_memory_limit(MemoryLimit::Bytes(mem_limit));
     opts.read_info(Cursor::new(src))
         .map_err(|e| map_gif_decode_error(e, budget))
+}
+
+/// Build a 256-entry RGBA8 lookup table for frame-0 compositing onto a transparent-black canvas.
+/// Out-of-palette indices and the optional transparent index both map to `[0, 0, 0, 0]`,
+/// matching [`composite_gif_frame`] over a zeroed `non_disposed` buffer.
+#[inline]
+fn build_gif_rgba_lut(palette: &[u8], transparent: Option<u8>) -> [[u8; 4]; 256] {
+    let mut lut = [[0u8; 4]; 256];
+    for (slot, rgb) in lut.iter_mut().zip(palette.as_chunks::<3>().0) {
+        *slot = [rgb[0], rgb[1], rgb[2], 0xFF];
+    }
+    if let Some(t) = transparent {
+        lut[t as usize] = [0, 0, 0, 0];
+    }
+    lut
 }
 
 fn composite_gif_frame(

@@ -22,6 +22,17 @@ pub fn decode_camera_raw(src: &[u8], budget: &ResourceBudget) -> ImgResult<Decod
     decode_camera_raw_with_registry(src, registry, budget)
 }
 
+pub(crate) fn decode_camera_raw_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
+    let registry = builtin_camera_registry()?;
+    decode_camera_raw_with_resolver_preflighted(src, budget, report, |meta| {
+        registry.lookup_for_raw(meta)
+    })
+}
+
 /// Decode and develop a vendor camera RAW container using `registry` to fill missing
 /// `ColorMatrix1`, `AsShotNeutral`, and matching-bit-depth black/white level tags.
 pub fn decode_camera_raw_with_registry(
@@ -52,6 +63,15 @@ fn decode_camera_raw_with_resolver<'a>(
     resolve: impl FnOnce(&CameraRawMetadata) -> Option<&'a CameraProfile>,
 ) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_camera_raw_with_resolver_preflighted(src, budget, &report, resolve)
+}
+
+fn decode_camera_raw_with_resolver_preflighted<'a>(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+    resolve: impl FnOnce(&CameraRawMetadata) -> Option<&'a CameraProfile>,
+) -> ImgResult<DecodedImage> {
     if !matches!(report.container, ContainerKind::Raw | ContainerKind::Tiff) {
         return Err(ImgError::malformed(
             format!(

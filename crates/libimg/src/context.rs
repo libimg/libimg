@@ -3,11 +3,11 @@
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use libimg_codec::stream::row_bytes_to_rgba_f32;
 use libimg_codec::{
-    CodecFormat, CodecPlugin, ContainerKind, DecodedImage, PreflightReport,
+    CodecFormat, CodecPlugin, ContainerKind, DecodedImage, PreflightReport, PreflightedBytes,
     check_container_preflight, decode_format, encode_format, is_avif_brand,
     register_builtin_codecs, validate_plugin_image, validate_plugin_preflight,
 };
@@ -65,32 +65,50 @@ fn ranks_before(a_priority: i32, a_id: &str, b_priority: i32, b_id: &str) -> boo
     a_priority > b_priority || (a_priority == b_priority && a_id < b_id)
 }
 
+fn builtin_codecs() -> &'static CodecRegistry {
+    static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        register_builtin_codecs(&mut registry).expect("built-in codec descriptors are valid");
+        registry
+    })
+}
+
+fn builtin_ops() -> &'static OpRegistry {
+    static OPS: OnceLock<OpRegistry> = OnceLock::new();
+    OPS.get_or_init(|| {
+        let mut registry = OpRegistry::new();
+        register_builtin_ops(&mut registry).expect("built-in operator descriptors are valid");
+        registry
+    })
+}
+
 /// Top-level execution context owning a shared [`ResourceBudget`], [`CodecRegistry`],
 /// [`OpRegistry`], [`StorePool`], and [`CpuBackend`].
+///
+/// Built-in codec and operator registries are shared lazily and cloned only on mutation
+/// ([`Self::codecs_mut`], [`Self::ops_mut`], [`Self::register_codec_plugin`],
+/// [`Self::unregister_codec`]) so constructing a short-lived context for a single decode
+/// avoids rebuilding dozens of registry descriptors.
 #[derive(Debug, Clone)]
 pub struct ImgContext {
     pub(crate) budget: ResourceBudget,
-    codecs: CodecRegistry,
+    codecs: Option<Box<CodecRegistry>>,
     plugins: Vec<RegisteredPlugin>,
-    ops: OpRegistry,
+    ops: Option<Box<OpRegistry>>,
     pool: Arc<StorePool>,
     backend: CpuBackend,
 }
 
 impl ImgContext {
-    /// Create a new [`ImgContext`] with `budget`, registering all built-in codecs and operators.
+    /// Create a new [`ImgContext`] with `budget`, exposing all built-in codecs and operators.
     pub fn new(budget: ResourceBudget) -> ImgResult<Self> {
-        budget.validate()?;
-        let mut codecs = CodecRegistry::new();
-        register_builtin_codecs(&mut codecs)?;
-        let mut ops = OpRegistry::new();
-        register_builtin_ops(&mut ops)?;
         let pool = StorePool::from_budget(budget.clone())?;
         Ok(Self {
             budget,
-            codecs,
+            codecs: None,
             plugins: Vec::new(),
-            ops,
+            ops: None,
             pool,
             backend: CpuBackend::new(),
         })
@@ -108,12 +126,16 @@ impl ImgContext {
 
     #[inline]
     pub fn codecs(&self) -> &CodecRegistry {
-        &self.codecs
+        match &self.codecs {
+            Some(codecs) => codecs,
+            None => builtin_codecs(),
+        }
     }
 
     #[inline]
     pub fn codecs_mut(&mut self) -> &mut CodecRegistry {
-        &mut self.codecs
+        self.codecs
+            .get_or_insert_with(|| Box::new(builtin_codecs().clone()))
     }
 
     /// Register an executable [`CodecPlugin`] alongside its [`CodecInfo`] metadata descriptor.
@@ -141,7 +163,7 @@ impl ImgContext {
             ));
         }
         let id = info.id.clone();
-        self.codecs.register(info)?;
+        self.codecs_mut().register(info)?;
         // Drop any stale plugin entry left behind if the caller previously removed `id` via
         // `codecs_mut().unregister(...)` directly.
         self.plugins.retain(|entry| entry.id != id);
@@ -153,17 +175,21 @@ impl ImgContext {
     /// metadata entry and any attached executable [`CodecPlugin`].
     pub fn unregister_codec(&mut self, id: &str) -> Option<CodecInfo> {
         self.plugins.retain(|entry| entry.id != id);
-        self.codecs.unregister(id)
+        self.codecs_mut().unregister(id)
     }
 
     #[inline]
     pub fn ops(&self) -> &OpRegistry {
-        &self.ops
+        match &self.ops {
+            Some(ops) => ops,
+            None => builtin_ops(),
+        }
     }
 
     #[inline]
     pub fn ops_mut(&mut self) -> &mut OpRegistry {
-        &mut self.ops
+        self.ops
+            .get_or_insert_with(|| Box::new(builtin_ops().clone()))
     }
 
     #[inline]
@@ -514,15 +540,24 @@ impl ImgContext {
     /// [`CodecPlugin`]s in descending priority order, then lexicographically by `id`), run
     /// `B1–B10` preflight, and decode bytes under `self.budget`.
     pub fn decode_bytes(&self, src: &[u8]) -> ImgResult<DecodedImage> {
-        let report = check_container_preflight(src, &self.budget)?;
-        let builtin = self.resolve_builtin_decoder(report.container, src);
+        let checked = PreflightedBytes::check(src, &self.budget)?;
+        if self.codecs.is_none() && self.plugins.is_empty() {
+            if let Some(fmt) = self.resolve_default_builtin_format(&checked, src) {
+                return checked.decode_format(fmt);
+            }
+            return Err(ImgError::unsupported(
+                "no registered enabled decoder matched input bytes",
+                None,
+            ));
+        }
+        let builtin = self.resolve_builtin_decoder(checked.report().container, src);
         if !self.plugins.is_empty()
             && let Some(plugin) = self.select_winning_plugin(builtin, src)
         {
             return self.decode_with_plugin(plugin, src);
         }
         if let Some((fmt, _)) = builtin {
-            return self.decode_bytes_as(src, fmt);
+            return checked.decode_format(fmt);
         }
         Err(ImgError::unsupported(
             "no registered enabled decoder matched input bytes",
@@ -543,7 +578,7 @@ impl ImgContext {
             if let Some((info, plugin)) = self.active_plugin(fmt.id()) {
                 return self.decode_with_named_plugin(id, info, plugin, src);
             }
-            return match self.codecs.get(fmt.id()) {
+            return match self.codecs().get(fmt.id()) {
                 Some(info) if info.can_decode => self.decode_bytes_as(src, fmt),
                 Some(_) => Err(ImgError::unsupported(
                     format!("codec `{id}` does not support decoding"),
@@ -575,7 +610,7 @@ impl ImgContext {
             if let Some((info, plugin)) = self.active_plugin(fmt.id()) {
                 return self.encode_with_named_plugin(id, info, plugin, image);
             }
-            return match self.codecs.get(fmt.id()) {
+            return match self.codecs().get(fmt.id()) {
                 Some(info) if info.can_encode => self.encode_bytes(image, fmt),
                 Some(_) => Err(ImgError::unsupported(
                     format!("codec `{id}` does not support encoding"),
@@ -603,7 +638,7 @@ impl ImgContext {
             return None;
         }
         let entry = self.plugins.iter().find(|entry| entry.id == id)?;
-        let info = self.codecs.get(id)?;
+        let info = self.codecs().get(id)?;
         (info.origin != CodecOrigin::Builtin).then_some((info, entry.plugin.as_ref()))
     }
 
@@ -614,7 +649,7 @@ impl ImgContext {
 
     #[inline]
     fn builtin_decoder_info(&self, id: &str) -> Option<&CodecInfo> {
-        self.codecs
+        self.codecs()
             .get(id)
             .filter(|info| info.can_decode && !self.has_active_plugin(id))
     }
@@ -622,13 +657,77 @@ impl ImgContext {
     #[cfg(all(feature = "tiff", any(feature = "dng", feature = "raw")))]
     #[inline]
     pub(crate) fn codec_can_decode(&self, id: &str) -> bool {
-        self.codecs.get(id).is_some_and(|info| info.can_decode)
+        self.codecs().get(id).is_some_and(|info| info.can_decode)
     }
 
     #[cfg(feature = "tiff")]
     #[inline]
     pub(crate) fn builtin_can_decode(&self, id: &str) -> bool {
         self.builtin_decoder_info(id).is_some()
+    }
+
+    /// Zero-allocation fast path for [`Self::resolve_builtin_decoder`] when neither the built-in
+    /// [`CodecRegistry`] nor the plugin list has been modified.
+    fn resolve_default_builtin_format(
+        &self,
+        checked: &PreflightedBytes<'_>,
+        src: &[u8],
+    ) -> Option<CodecFormat> {
+        match checked.report().container {
+            #[cfg(feature = "png")]
+            ContainerKind::Png => Some(CodecFormat::Png),
+            #[cfg(feature = "jpeg")]
+            ContainerKind::Jpeg => Some(CodecFormat::Jpeg),
+            #[cfg(feature = "qoi")]
+            ContainerKind::Qoi => Some(CodecFormat::Qoi),
+            #[cfg(feature = "pnm")]
+            ContainerKind::Pnm => Some(CodecFormat::Pnm),
+            #[cfg(feature = "webp")]
+            ContainerKind::Webp => Some(CodecFormat::Webp),
+            #[cfg(feature = "exr")]
+            ContainerKind::OpenExr => Some(CodecFormat::Exr),
+            #[cfg(feature = "gif")]
+            ContainerKind::Gif => Some(CodecFormat::Gif),
+            #[cfg(feature = "bmp")]
+            ContainerKind::Bmp => Some(CodecFormat::Bmp),
+            #[cfg(feature = "tga")]
+            ContainerKind::Tga => Some(CodecFormat::Tga),
+            #[cfg(feature = "hdr")]
+            ContainerKind::Hdr => Some(CodecFormat::Hdr),
+            #[cfg(feature = "ico")]
+            ContainerKind::Ico => Some(CodecFormat::Ico),
+            #[cfg(feature = "avif")]
+            ContainerKind::Isobmff if is_avif_brand(src) => Some(CodecFormat::Avif),
+            #[cfg(feature = "farbfeld")]
+            ContainerKind::Farbfeld => Some(CodecFormat::Farbfeld),
+            #[cfg(feature = "dds")]
+            ContainerKind::Dds => Some(CodecFormat::Dds),
+            #[cfg(feature = "psd")]
+            ContainerKind::Psd => Some(CodecFormat::Psd),
+            #[cfg(feature = "raw")]
+            ContainerKind::Raw => Some(CodecFormat::Raw),
+            #[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
+            ContainerKind::Tiff => {
+                #[cfg(feature = "raw")]
+                if checked.is_tiff_camera_raw() {
+                    return Some(CodecFormat::Raw);
+                }
+                #[cfg(feature = "dng")]
+                if libimg_raw::looks_like_dng(src) {
+                    return Some(CodecFormat::Dng);
+                }
+                #[cfg(feature = "tiff")]
+                {
+                    Some(CodecFormat::Tiff)
+                }
+                #[cfg(not(feature = "tiff"))]
+                {
+                    self.resolve_builtin_decoder(ContainerKind::Tiff, src)
+                        .map(|(fmt, _)| fmt)
+                }
+            }
+            other => self.resolve_builtin_decoder(other, src).map(|(fmt, _)| fmt),
+        }
     }
 
     fn resolve_builtin_decoder(
@@ -675,7 +774,7 @@ impl ImgContext {
     }
 
     fn resolve_probed_builtin(&self, src: &[u8]) -> Option<(CodecFormat, &CodecInfo)> {
-        for info in self.codecs.probe_bytes(src) {
+        for info in self.codecs().probe_bytes(src) {
             if info.can_decode
                 && !self.has_active_plugin(&info.id)
                 && let Some(fmt) = CodecFormat::from_id(&info.id)
@@ -718,7 +817,7 @@ impl ImgContext {
             .plugins
             .iter()
             .filter_map(|entry| {
-                let info = self.codecs.get(&entry.id)?;
+                let info = self.codecs().get(&entry.id)?;
                 if info.origin == CodecOrigin::Builtin || !info.can_decode {
                     return None;
                 }
@@ -758,7 +857,7 @@ impl ImgContext {
         };
         let head_len = head.len() as u64;
         self.plugins.iter().any(|entry| {
-            let Some(info) = self.codecs.get(&entry.id) else {
+            let Some(info) = self.codecs().get(&entry.id) else {
                 return false;
             };
             if info.origin == CodecOrigin::Builtin

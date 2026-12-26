@@ -392,6 +392,14 @@ fn psd_pixel_format(hdr: &PsdHeader) -> ImgResult<PixelFormat> {
 /// Decode the flattened composite image of a PSD (v1) or PSB (v2) file under [`ResourceBudget`].
 pub fn decode_psd(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_psd_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_psd_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Psd {
         return Err(ImgError::malformed(
             format!("expected PSD/PSB container, got {:?}", report.container),

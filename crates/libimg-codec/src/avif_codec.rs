@@ -240,11 +240,7 @@ struct DecodedAlpha {
     samples: RasterSamples,
 }
 
-fn preflight_avif_input(
-    src: &[u8],
-    budget: &ResourceBudget,
-) -> ImgResult<preflight::PreflightReport> {
-    let report = preflight::check_container_preflight(src, budget)?;
+fn validate_avif_preflight(src: &[u8], report: &preflight::PreflightReport) -> ImgResult<()> {
     if report.container != ContainerKind::Isobmff {
         return Err(ImgError::malformed(
             format!(
@@ -260,6 +256,15 @@ fn preflight_avif_input(
             Some(0),
         ));
     }
+    Ok(())
+}
+
+fn preflight_avif_input(
+    src: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<preflight::PreflightReport> {
+    let report = preflight::check_container_preflight(src, budget)?;
+    validate_avif_preflight(src, &report)?;
     Ok(report)
 }
 
@@ -272,7 +277,16 @@ fn preflight_avif_input(
 /// `Gray`/`GrayAlpha`/`Rgb`/`Rgba` for `unci` items. When an `avis` container has no `meta`/`pitm`
 /// primary item, frame 0 of its `moov`/`trak` sequence is decoded.
 pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
-    let report = preflight_avif_input(src, budget)?;
+    let report = preflight::check_container_preflight(src, budget)?;
+    decode_avif_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_avif_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
+    validate_avif_preflight(src, report)?;
     let container = parse_avif_container_parts(src, budget)?;
     if let Some(ref meta) = container.meta
         && let Some(pitm_id) = meta.primary_item_id

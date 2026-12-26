@@ -16,7 +16,7 @@ use crate::exif::{
     extract_tiff_exif_and_orientation, parse_exif_for_tiff_encode,
 };
 use crate::sequence::{ImageFrame, ImageSequence, LoopCount};
-use crate::{ContainerKind, DecodedImage, preflight};
+use crate::{ContainerKind, DecodedImage, PreflightReport, preflight};
 
 const TAG_PAGE_NUMBER: Tag = Tag::Unknown(297);
 
@@ -24,6 +24,14 @@ const TAG_PAGE_NUMBER: Tag = Tag::Unknown(297);
 /// [`preflight::check_container_preflight`] (`B1–B10`, IFD cycles) and [`ResourceBudget`].
 pub fn decode_tiff(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_tiff_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_tiff_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Tiff {
         return Err(ImgError::malformed(
             format!("expected TIFF container, got {:?}", report.container),
@@ -982,19 +990,8 @@ pub(crate) fn decode_single_plane_result(
             Ok(out)
         }
         DecodingResult::U8(v) => Ok(v),
-        DecodingResult::U16(v) => {
-            let mut out = Vec::with_capacity(v.len() * 2);
-            for s in v {
-                out.extend_from_slice(&s.to_ne_bytes());
-            }
-            Ok(out)
-        }
-        DecodingResult::F32(v) => {
-            let mut out = Vec::with_capacity(v.len() * 4);
-            for s in v {
-                out.extend_from_slice(&s.to_ne_bytes());
-            }
-            Ok(out)
+        mut res @ (DecodingResult::U16(_) | DecodingResult::F32(_)) => {
+            Ok(res.as_buffer(0).as_bytes().to_vec())
         }
         other => {
             let kind = match other {

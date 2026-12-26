@@ -6,6 +6,14 @@ use crate::{ContainerKind, DecodedImage, preflight};
 /// Decode and develop a DNG Bayer CFA container into linear sRGB RGBA `f32` pixels under `budget`.
 pub fn decode_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_dng_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_dng_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Tiff {
         return Err(ImgError::malformed(
             format!("expected TIFF/DNG container, got {:?}", report.container),

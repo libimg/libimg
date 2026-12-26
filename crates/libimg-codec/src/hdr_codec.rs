@@ -75,6 +75,14 @@ fn f32_to_rgbe(r: f32, g: f32, b: f32) -> [u8; 4] {
 /// Decode a Radiance HDR image into interleaved linear `F32` RGB under [`ResourceBudget`].
 pub fn decode_hdr(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_hdr_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_hdr_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Hdr {
         return Err(ImgError::malformed(
             format!(

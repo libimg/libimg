@@ -10,7 +10,7 @@ use libimg_io::{CycleGuard, SafeCursor};
 use crate::bmp_codec::{decode_bmp_dib_for_ico, encode_bmp_dib_for_ico};
 use crate::png_codec::{decode_png, encode_png};
 use crate::preflight::{self, IcoDirEntry, parse_ico_entry};
-use crate::{ContainerKind, DecodedImage};
+use crate::{ContainerKind, DecodedImage, PreflightReport};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -32,8 +32,11 @@ pub struct IcoEntryInput<'a> {
     pub payload: IcoPayloadFormat,
 }
 
-fn read_ico_directory(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<IcoDirEntry>> {
-    let report = preflight::check_container_preflight(src, budget)?;
+fn parse_ico_header<'a>(
+    src: &'a [u8],
+    budget: &ResourceBudget,
+    report: &PreflightReport,
+) -> ImgResult<(SafeCursor<'a>, u16, u64)> {
     if report.container != ContainerKind::Ico {
         return Err(ImgError::malformed(
             format!("expected ICO container, got {:?}", report.container),
@@ -50,6 +53,12 @@ fn read_ico_directory(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<IcoD
     budget.check_frames(u32::from(count))?;
     budget.check_ifd_entries(u32::from(count))?;
     let dir_end = 6u64 + u64::from(count) * 16;
+    Ok((cur, count, dir_end))
+}
+
+fn read_ico_directory(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<IcoDirEntry>> {
+    let report = preflight::check_container_preflight(src, budget)?;
+    let (mut cur, count, dir_end) = parse_ico_header(src, budget, &report)?;
     let mut guard = CycleGuard::from_budget(budget);
     let mut entries = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
@@ -205,15 +214,24 @@ fn normalize_to_rgba8(img: DecodedImage, budget: &ResourceBudget) -> ImgResult<D
 /// Ranks entries by `(bits_per_pixel, width * height)` (matching `image` 0.25). Use
 /// [`decode_ico_entries`] to decode every entry in directory order.
 pub fn decode_ico(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
-    let mut iter = read_ico_directory(src, budget)?.into_iter();
-    let mut best = iter
-        .next()
-        .ok_or_else(|| ImgError::malformed("ICO container has no entries", Some(4)))?;
+    let report = preflight::check_container_preflight(src, budget)?;
+    decode_ico_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_ico_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &PreflightReport,
+) -> ImgResult<DecodedImage> {
+    let (mut cur, count, dir_end) = parse_ico_header(src, budget, report)?;
+    let src_len = src.len() as u64;
+    let mut best = parse_ico_entry(&mut cur, dir_end, src_len, true, budget)?;
     let mut best_score = (
         best.bits_per_pixel,
         u64::from(best.width) * u64::from(best.height),
     );
-    for entry in iter {
+    for _ in 1..count {
+        let entry = parse_ico_entry(&mut cur, dir_end, src_len, true, budget)?;
         let score = (
             entry.bits_per_pixel,
             u64::from(entry.width) * u64::from(entry.height),

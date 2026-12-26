@@ -403,3 +403,46 @@ fn metered_source_enforces_budget_across_streams_probes_and_vectored() {
     eintr_src.read_exact_at(20, &mut out_eintr).unwrap();
     assert_eq!(&out_eintr, &eintr_payload[20..100]);
 }
+
+#[test]
+fn cycle_guard_inline_to_overflow_preserves_cycles_and_counts() {
+    let mut guard = CycleGuard::new(20, 4);
+    assert_eq!(guard.visited_count(), 0);
+
+    // Fill all 8 inline slots (including offset 0, which matches the zeroed backing array).
+    for i in 0u64..8 {
+        guard.visit_offset(i * 16).unwrap();
+        assert_eq!(guard.visited_count(), (i + 1) as usize);
+    }
+    assert!(matches!(
+        guard.visit_offset(0),
+        Err(ImgError::CycleDetected { offset: 0, .. })
+    ));
+    assert!(matches!(
+        guard.visit_offset(7 * 16),
+        Err(ImgError::CycleDetected { offset: 112, .. })
+    ));
+    assert_eq!(guard.visited_count(), 8);
+
+    // Spill past the inline capacity into the HashSet overflow up to max_steps = 20.
+    for i in 8u64..20 {
+        guard.visit_offset(i * 16).unwrap();
+        assert_eq!(guard.visited_count(), (i + 1) as usize);
+    }
+    // Both inline-era and overflow-era offsets must still trigger CycleDetected.
+    for dup in [0u64, 7 * 16, 8 * 16, 15 * 16, 19 * 16] {
+        assert!(
+            matches!(
+                guard.visit_offset(dup),
+                Err(ImgError::CycleDetected { offset, .. }) if offset == dup
+            ),
+            "expected CycleDetected for offset {dup}"
+        );
+    }
+    // A fresh 21st offset exceeds max_steps.
+    assert_eq!(
+        guard.visit_offset(20 * 16).unwrap_err().kind(),
+        Some(BudgetKind::IfdEntries)
+    );
+    assert_eq!(guard.visited_count(), 20);
+}

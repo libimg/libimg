@@ -435,3 +435,132 @@ fn png_suite_rejects_bad_crc_missing_iend_corrupt_zlib_and_handles_trailing_garb
 
     let _unused = DecodedImage::new(spec, DecodeCapabilities::default(), data).unwrap();
 }
+
+#[test]
+fn png_preflight_iccp_and_exif_hints_cover_eager_fallback_and_ordering() {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use libimg_codec::{CodecFormat, PreflightedBytes, decode_auto};
+    use libimg_core::{BudgetKind, ImgError};
+    use libimg_test::containers::{inject_png_chunk_before_iend, png_chunk_crc};
+
+    let spec = ImageSpec::new(2, 2, PixelFormat::RGBA8).unwrap();
+    let px = vec![
+        12u8, 34, 56, 255, 78, 90, 12, 255, 34, 56, 78, 255, 90, 12, 34, 255,
+    ];
+    let base = encode_png(&spec, &px).unwrap();
+    let budget = ResourceBudget::default();
+
+    let inject_after_ihdr = |png: &[u8], ctype: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let chunk = png_chunk_crc(ctype, payload);
+        let mut out = Vec::with_capacity(png.len() + chunk.len());
+        out.extend_from_slice(&png[..33]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&png[33..]);
+        out
+    };
+    let make_iccp = |raw: &[u8]| -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw).unwrap();
+        let z = enc.finish().unwrap();
+        let mut payload = b"test\0\0".to_vec();
+        payload.extend_from_slice(&z);
+        payload
+    };
+
+    // Short (<128 B), exact 128 B, eager 512 B, under-declared (128 vs 300 B fallback),
+    // and >64 KiB (70,000 B fallback).
+    for (len, declared) in [
+        (32usize, None),
+        (128, Some(128u32)),
+        (512, Some(512)),
+        (300, Some(128)),
+        (70_000, Some(70_000)),
+    ] {
+        let mut raw: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        if let Some(d) = declared {
+            raw[..4].copy_from_slice(&d.to_be_bytes());
+        }
+        let png = inject_after_ihdr(&base, b"iCCP", &make_iccp(&raw));
+        let d1 = decode_png(&png, &budget).unwrap();
+        let (fmt, d2) = decode_auto(&png, &budget).unwrap();
+        let d3 = PreflightedBytes::check(&png, &budget)
+            .unwrap()
+            .decode_format(CodecFormat::Png)
+            .unwrap();
+        assert_eq!(fmt, CodecFormat::Png);
+        for d in [&d1, &d2, &d3] {
+            assert_eq!(
+                d.spec.color.icc_profile.as_deref(),
+                Some(raw.as_slice()),
+                "iCCP mismatch for len={len}, declared={declared:?}"
+            );
+            assert_eq!(d.data, px);
+        }
+    }
+
+    // Under-declared iCCP exceeding tight max_metadata_bytes is still rejected.
+    let mut sneaky = vec![0xABu8; 300];
+    sneaky[..4].copy_from_slice(&128u32.to_be_bytes());
+    let sneaky_png = inject_after_ihdr(&base, b"iCCP", &make_iccp(&sneaky));
+    let tight_meta = ResourceBudget {
+        max_metadata_bytes: 200,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        decode_png(&sneaky_png, &tight_meta),
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::MetadataBytes,
+            ..
+        })
+    ));
+
+    // Corrupt trailing Adler-32 checksum in an eager-sized iCCP is rejected.
+    let mut good_icc = vec![0x55u8; 256];
+    good_icc[..4].copy_from_slice(&256u32.to_be_bytes());
+    let mut bad_iccp = make_iccp(&good_icc);
+    *bad_iccp.last_mut().unwrap() ^= 0xFF;
+    let bad_png = inject_after_ihdr(&base, b"iCCP", &bad_iccp);
+    assert!(matches!(
+        decode_png(&bad_png, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // iCCP appearing after IDAT is ignored (matching extract_png_iccp_bounded_prefix).
+    let post_idat_iccp = inject_png_chunk_before_iend(&base, b"iCCP", &make_iccp(&good_icc));
+    let post_idat_dec = decode_png(&post_idat_iccp, &budget).unwrap();
+    assert!(post_idat_dec.spec.color.icc_profile.is_none());
+
+    // eXIf: post-IDAT captured, first wins when both pre- and post-IDAT exist, post-IEND ignored.
+    let exif_a = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+    let exif_b = b"MM\0*\0\0\0\x08\0\0\0\0\0\0";
+    let post_exif = inject_png_chunk_before_iend(&base, b"eXIf", exif_b);
+    assert_eq!(
+        decode_png(&post_exif, &budget)
+            .unwrap()
+            .spec
+            .exif
+            .as_deref(),
+        Some(exif_b.as_slice())
+    );
+    let both_exif = inject_after_ihdr(&post_exif, b"eXIf", exif_a);
+    assert_eq!(
+        decode_png(&both_exif, &budget)
+            .unwrap()
+            .spec
+            .exif
+            .as_deref(),
+        Some(exif_a.as_slice())
+    );
+    let mut after_iend = base.clone();
+    after_iend.extend_from_slice(&png_chunk_crc(b"eXIf", exif_a));
+    assert!(
+        decode_png(&after_iend, &budget)
+            .unwrap()
+            .spec
+            .exif
+            .is_none()
+    );
+}

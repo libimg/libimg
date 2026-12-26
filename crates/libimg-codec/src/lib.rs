@@ -1130,69 +1130,203 @@ pub fn register_builtin_codecs(registry: &mut CodecRegistry) -> ImgResult<()> {
     Ok(())
 }
 
+/// Unforgeable proof that [`check_container_preflight`] succeeded on `(src, budget)`.
+///
+/// Both `src` and `budget` are stored as private shared borrows so callers (such as
+/// `ImgContext::decode_bytes` and [`decode_auto`]) can inspect [`Self::report`] and then decode
+/// via [`Self::decode_format`] without executing `B1–B10` preflight twice, while making it
+/// impossible to substitute a different buffer or tighten the budget between preflight and decode.
+#[derive(Debug)]
+pub struct PreflightedBytes<'a> {
+    src: &'a [u8],
+    budget: &'a ResourceBudget,
+    report: PreflightReport,
+    hints: preflight::PreflightHints,
+}
+
+impl<'a> PreflightedBytes<'a> {
+    /// Run complete `B1–B10` container preflight on `src` under `budget` and return a bound token.
+    pub fn check(src: &'a [u8], budget: &'a ResourceBudget) -> ImgResult<Self> {
+        let (report, hints) = preflight::check_container_preflight_with_hints(src, budget)?;
+        Ok(Self {
+            src,
+            budget,
+            report,
+            hints,
+        })
+    }
+
+    /// Return the validated [`PreflightReport`] produced for this input and budget.
+    #[inline]
+    pub fn report(&self) -> &PreflightReport {
+        &self.report
+    }
+
+    /// Return `true` when `src` was identified during preflight as a TIFF-based vendor camera RAW.
+    #[cfg(feature = "raw")]
+    #[inline]
+    pub fn is_tiff_camera_raw(&self) -> bool {
+        self.hints.tiff_is_camera_raw
+    }
+
+    /// Decode the already-preflighted bytes using `format` without re-running
+    /// [`check_container_preflight`].
+    pub fn decode_format(self, format: CodecFormat) -> ImgResult<DecodedImage> {
+        let Self {
+            src,
+            budget,
+            report,
+            hints,
+        } = self;
+        let _ = (src, budget, &report, &hints);
+        match format {
+            #[cfg(feature = "png")]
+            CodecFormat::Png => png_codec::decode_png_preflighted(src, budget, &report, hints.png),
+            #[cfg(feature = "jpeg")]
+            CodecFormat::Jpeg => jpeg_codec::decode_jpeg_preflighted(src, budget, &report),
+            #[cfg(feature = "qoi")]
+            CodecFormat::Qoi => qoi::decode_qoi_preflighted(src, budget),
+            #[cfg(feature = "pnm")]
+            CodecFormat::Pnm => pnm::decode_pnm_preflighted(src, budget),
+            #[cfg(feature = "tiff")]
+            CodecFormat::Tiff => tiff_codec::decode_tiff_preflighted(src, budget, &report),
+            #[cfg(feature = "webp")]
+            CodecFormat::Webp => webp_codec::decode_webp_preflighted(src, budget, &report),
+            #[cfg(feature = "exr")]
+            CodecFormat::Exr => exr_codec::decode_exr_preflighted(src, budget, &report),
+            #[cfg(feature = "gif")]
+            CodecFormat::Gif => gif_codec::decode_gif_preflighted(src, budget, &report),
+            #[cfg(feature = "dng")]
+            CodecFormat::Dng => dng_codec::decode_dng_preflighted(src, budget, &report),
+            #[cfg(feature = "bmp")]
+            CodecFormat::Bmp => bmp_codec::decode_bmp_preflighted(src, budget, &report),
+            #[cfg(feature = "tga")]
+            CodecFormat::Tga => tga_codec::decode_tga_preflighted(src, budget, &report),
+            #[cfg(feature = "hdr")]
+            CodecFormat::Hdr => hdr_codec::decode_hdr_preflighted(src, budget, &report),
+            #[cfg(feature = "ico")]
+            CodecFormat::Ico => ico_codec::decode_ico_preflighted(src, budget, &report),
+            #[cfg(feature = "avif")]
+            CodecFormat::Avif => avif_codec::decode_avif_preflighted(src, budget, &report),
+            #[cfg(feature = "farbfeld")]
+            CodecFormat::Farbfeld => farbfeld::decode_farbfeld_preflighted(src, budget, &report),
+            #[cfg(feature = "dds")]
+            CodecFormat::Dds => dds::decode_dds_preflighted(src, budget, &report),
+            #[cfg(feature = "psd")]
+            CodecFormat::Psd => psd::decode_psd_preflighted(src, budget, &report),
+            #[cfg(feature = "raw")]
+            CodecFormat::Raw => {
+                if hints.tiff_is_camera_raw
+                    || libimg_raw::has_non_tiff_camera_raw_magic(src)
+                    || (report.container != ContainerKind::Tiff
+                        && libimg_raw::looks_like_camera_raw(src))
+                {
+                    raw_codec::decode_camera_raw_preflighted(src, budget, &report)
+                } else {
+                    Err(ImgError::unsupported(
+                        "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/NEF/ARW/ORF/RW2/RAF container)",
+                        None,
+                    ))
+                }
+            }
+            #[cfg(not(feature = "raw"))]
+            CodecFormat::Raw => Err(ImgError::unsupported(
+                "RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer",
+                None,
+            )),
+            #[cfg(not(all(
+                feature = "png",
+                feature = "jpeg",
+                feature = "qoi",
+                feature = "pnm",
+                feature = "tiff",
+                feature = "webp",
+                feature = "exr",
+                feature = "gif",
+                feature = "dng",
+                feature = "bmp",
+                feature = "tga",
+                feature = "hdr",
+                feature = "ico",
+                feature = "avif",
+                feature = "farbfeld",
+                feature = "dds",
+                feature = "psd",
+            )))]
+            other => Err(ImgError::unsupported(
+                format!("codec feature `{}` is not enabled", other.id()),
+                None,
+            )),
+        }
+    }
+}
+
 /// Decode bytes by probing container magic and enforcing `budget` before allocation.
 pub fn decode_auto(src: &[u8], budget: &ResourceBudget) -> ImgResult<(CodecFormat, DecodedImage)> {
-    let report = check_container_preflight(src, budget)?;
-    match report.container {
+    let checked = PreflightedBytes::check(src, budget)?;
+    let container = checked.report.container;
+    let fmt = match container {
         #[cfg(feature = "png")]
-        ContainerKind::Png => Ok((CodecFormat::Png, decode_png(src, budget)?)),
+        ContainerKind::Png => Some(CodecFormat::Png),
         #[cfg(feature = "jpeg")]
-        ContainerKind::Jpeg => Ok((CodecFormat::Jpeg, decode_jpeg(src, budget)?)),
+        ContainerKind::Jpeg => Some(CodecFormat::Jpeg),
         #[cfg(feature = "qoi")]
-        ContainerKind::Qoi => Ok((CodecFormat::Qoi, decode_qoi(src, budget)?)),
+        ContainerKind::Qoi => Some(CodecFormat::Qoi),
         #[cfg(feature = "pnm")]
-        ContainerKind::Pnm => Ok((CodecFormat::Pnm, decode_pnm(src, budget)?)),
+        ContainerKind::Pnm => Some(CodecFormat::Pnm),
         #[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
         ContainerKind::Tiff => {
             // Check vendor RAW before `looks_like_dng`: `looks_like_camera_raw` already yields
             // `false` when `DNGVersion` (50706) is present, whereas `looks_like_dng` also matches
             // generic `PhotometricInterpretation == 32803` (CFA) TIFFs without `DNGVersion`.
             #[cfg(feature = "raw")]
-            if libimg_raw::looks_like_camera_raw(src) {
-                return Ok((CodecFormat::Raw, decode_camera_raw(src, budget)?));
+            if checked.hints.tiff_is_camera_raw {
+                return Ok((CodecFormat::Raw, checked.decode_format(CodecFormat::Raw)?));
             }
             #[cfg(feature = "dng")]
             if libimg_raw::looks_like_dng(src) {
-                return Ok((CodecFormat::Dng, decode_dng(src, budget)?));
+                return Ok((CodecFormat::Dng, checked.decode_format(CodecFormat::Dng)?));
             }
             #[cfg(feature = "tiff")]
             {
-                Ok((CodecFormat::Tiff, decode_tiff(src, budget)?))
+                Some(CodecFormat::Tiff)
             }
             #[cfg(not(feature = "tiff"))]
-            Err(ImgError::unsupported(
+            return Err(ImgError::unsupported(
                 "TIFF input is not a supported DNG/camera RAW container and the `tiff` codec feature is disabled",
                 Some(0),
-            ))
+            ));
         }
         #[cfg(feature = "webp")]
-        ContainerKind::Webp => Ok((CodecFormat::Webp, decode_webp(src, budget)?)),
+        ContainerKind::Webp => Some(CodecFormat::Webp),
         #[cfg(feature = "exr")]
-        ContainerKind::OpenExr => Ok((CodecFormat::Exr, decode_exr(src, budget)?)),
+        ContainerKind::OpenExr => Some(CodecFormat::Exr),
         #[cfg(feature = "gif")]
-        ContainerKind::Gif => Ok((CodecFormat::Gif, decode_gif(src, budget)?)),
+        ContainerKind::Gif => Some(CodecFormat::Gif),
         #[cfg(feature = "bmp")]
-        ContainerKind::Bmp => Ok((CodecFormat::Bmp, decode_bmp(src, budget)?)),
+        ContainerKind::Bmp => Some(CodecFormat::Bmp),
         #[cfg(feature = "tga")]
-        ContainerKind::Tga => Ok((CodecFormat::Tga, decode_tga(src, budget)?)),
+        ContainerKind::Tga => Some(CodecFormat::Tga),
         #[cfg(feature = "hdr")]
-        ContainerKind::Hdr => Ok((CodecFormat::Hdr, decode_hdr(src, budget)?)),
+        ContainerKind::Hdr => Some(CodecFormat::Hdr),
         #[cfg(feature = "ico")]
-        ContainerKind::Ico => Ok((CodecFormat::Ico, decode_ico(src, budget)?)),
+        ContainerKind::Ico => Some(CodecFormat::Ico),
         #[cfg(feature = "avif")]
-        ContainerKind::Isobmff if is_avif_brand(src) => {
-            Ok((CodecFormat::Avif, decode_avif(src, budget)?))
-        }
+        ContainerKind::Isobmff if is_avif_brand(src) => Some(CodecFormat::Avif),
         #[cfg(feature = "farbfeld")]
-        ContainerKind::Farbfeld => Ok((CodecFormat::Farbfeld, decode_farbfeld(src, budget)?)),
+        ContainerKind::Farbfeld => Some(CodecFormat::Farbfeld),
         #[cfg(feature = "dds")]
-        ContainerKind::Dds => Ok((CodecFormat::Dds, decode_dds(src, budget)?)),
+        ContainerKind::Dds => Some(CodecFormat::Dds),
         #[cfg(feature = "psd")]
-        ContainerKind::Psd => Ok((CodecFormat::Psd, decode_psd(src, budget)?)),
+        ContainerKind::Psd => Some(CodecFormat::Psd),
         #[cfg(feature = "raw")]
-        ContainerKind::Raw => Ok((CodecFormat::Raw, decode_camera_raw(src, budget)?)),
-        other => Err(ImgError::unsupported(
-            format!("no built-in enabled decoder for detected container {other:?}"),
+        ContainerKind::Raw => Some(CodecFormat::Raw),
+        _ => None,
+    };
+    match fmt {
+        Some(fmt) => Ok((fmt, checked.decode_format(fmt)?)),
+        None => Err(ImgError::unsupported(
+            format!("no built-in enabled decoder for detected container {container:?}"),
             Some(0),
         )),
     }

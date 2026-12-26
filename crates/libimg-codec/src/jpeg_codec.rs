@@ -48,6 +48,14 @@ pub struct JpegMetadata<'a> {
 /// (`B2`, `B3`, `B5`, `B10`) and exact [`ResourceBudget`] memory verification before pixel alloc.
 pub fn decode_jpeg(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_jpeg_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_jpeg_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
     let meta_scan = scan_jpeg_metadata(src, budget)?;
     let primary_src = &src[..meta_scan.eoi_end];
 

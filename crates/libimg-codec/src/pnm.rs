@@ -348,6 +348,13 @@ mod codec_impl {
     /// Decode a `PNM` (`P1`..=`P6`) or `PAM` (`P7`) byte slice under `budget`.
     pub fn decode_pnm(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
         let _report = preflight::check_container_preflight(src, budget)?;
+        decode_pnm_preflighted(src, budget)
+    }
+
+    pub(crate) fn decode_pnm_preflighted(
+        src: &[u8],
+        budget: &ResourceBudget,
+    ) -> ImgResult<DecodedImage> {
         let info = parse_pnm_header(src, budget)?;
         let is_u16 = info.maxval > 255;
         let sample_type = if is_u16 {
@@ -646,4 +653,4 @@ mod codec_impl {
 #[cfg(feature = "pnm")]
 pub use codec_impl::{decode_pnm, encode_pam, encode_pnm};
 #[cfg(feature = "pnm")]
-pub(crate) use codec_impl::{scale_pnm_u8, scale_pnm_u16};
+pub(crate) use codec_impl::{decode_pnm_preflighted, scale_pnm_u8, scale_pnm_u16};

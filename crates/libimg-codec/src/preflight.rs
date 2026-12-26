@@ -49,6 +49,32 @@ pub struct PreflightReport {
     pub has_gain_map: bool,
 }
 
+/// Maximum declared PNG `iCCP` size eagerly inflated in-place during a decode-bound preflight
+/// pass (reusing the `fdeflate::Decompressor` already created for the 128-byte header check).
+#[cfg(feature = "png")]
+const MAX_EAGER_ICCP_BYTES: u64 = 64 * 1024;
+
+/// PNG ancillary metadata spans and optional eagerly inflated `iCCP` captured during a
+/// decode-bound preflight pass so `decode_png` avoids re-walking chunks or re-inflating `iCCP`.
+#[cfg(feature = "png")]
+#[derive(Debug, Default)]
+pub(crate) struct PngPreflightHints {
+    pub(crate) scanned: bool,
+    pub(crate) iccp_span: Option<(usize, usize)>,
+    pub(crate) iccp_inflated: Option<Vec<u8>>,
+    pub(crate) exif_span: Option<(usize, usize)>,
+}
+
+/// Internal side-channel captured only by decode-bound preflight (`check_container_preflight_with_hints`).
+/// Standalone [`check_container_preflight`] / `probe` passes `None` and stays zero-allocation.
+#[derive(Debug, Default)]
+pub(crate) struct PreflightHints {
+    #[cfg(feature = "png")]
+    pub(crate) png: PngPreflightHints,
+    #[cfg(feature = "raw")]
+    pub(crate) tiff_is_camera_raw: bool,
+}
+
 /// Inspect a container byte slice using [`SafeCursor`], [`CycleGuard`], and [`ResourceBudget`]
 /// before any decoder allocates pixel, coefficient, or metadata buffers.
 ///
@@ -58,6 +84,17 @@ pub fn check_container_preflight(
     budget: &ResourceBudget,
 ) -> ImgResult<PreflightReport> {
     check_container_prefix_preflight(src, true, budget)
+}
+
+/// Run complete [`check_container_preflight`] while capturing [`PreflightHints`] for an immediate
+/// decode of the same `(src, budget)`.
+pub(crate) fn check_container_preflight_with_hints(
+    src: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<(PreflightReport, PreflightHints)> {
+    let mut hints = PreflightHints::default();
+    let report = check_container_prefix_preflight_inner(src, true, budget, Some(&mut hints))?;
+    Ok((report, hints))
 }
 
 /// Inspect either a complete container (`is_complete = true`) or a leading header window
@@ -71,6 +108,24 @@ pub fn check_container_prefix_preflight(
     is_complete: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<PreflightReport> {
+    check_container_prefix_preflight_inner(src, is_complete, budget, None)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREFLIGHT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_container_prefix_preflight_inner(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+    hints: Option<&mut PreflightHints>,
+) -> ImgResult<PreflightReport> {
+    #[cfg(test)]
+    PREFLIGHT_CALLS.with(|c| c.set(c.get() + 1));
+    #[cfg(not(any(feature = "png", feature = "raw")))]
+    let _ = hints;
     budget.validate()?;
     if src.is_empty() {
         return Err(ImgError::malformed("empty input buffer", Some(0)));
@@ -86,12 +141,20 @@ pub fn check_container_prefix_preflight(
         sniffed
     };
     match container {
+        #[cfg(feature = "png")]
+        ContainerKind::Png => {
+            preflight_png_inner(src, is_complete, budget, hints.map(|h| &mut h.png))
+        }
+        #[cfg(not(feature = "png"))]
         ContainerKind::Png => preflight_png(src, is_complete, budget),
         ContainerKind::Jpeg => preflight_jpeg(src, is_complete, budget),
         ContainerKind::Tiff => {
             let report = preflight_tiff(src, is_complete, budget)?;
             #[cfg(feature = "raw")]
             if libimg_raw::looks_like_camera_raw(src) {
+                if let Some(h) = hints {
+                    h.tiff_is_camera_raw = true;
+                }
                 let raw = libimg_raw::preflight_camera_raw_prefix(src, is_complete, budget)?;
                 return merge_tiff_raw_preflight(report, raw, budget);
             }
@@ -373,6 +436,21 @@ fn preflight_png(
     is_complete: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<PreflightReport> {
+    preflight_png_inner(
+        src,
+        is_complete,
+        budget,
+        #[cfg(feature = "png")]
+        None,
+    )
+}
+
+fn preflight_png_inner(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+    #[cfg(feature = "png")] mut hints: Option<&mut PngPreflightHints>,
+) -> ImgResult<PreflightReport> {
     let mut cur = SafeCursor::new(src);
     let sig = cur.read_array::<8>()?;
     if sig != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
@@ -480,6 +558,8 @@ fn preflight_png(
     let mut declared_frames: Option<u32> = None;
     let mut fctl_frames = 0u32;
     let mut saw_iend = false;
+    #[cfg(feature = "png")]
+    let mut saw_idat = false;
     let mut orientation: Option<Orientation> = None;
 
     while !cur.is_empty() {
@@ -516,11 +596,17 @@ fn preflight_png(
             ));
         }
 
+        #[cfg(feature = "png")]
+        let payload_start = cur.stream_offset() as usize;
         let mut payload = cur.sub_cursor(chunk_len_usize)?;
         let _crc = cur.read_u32_be()?;
 
         match &chunk_type {
             b"IDAT" => {
+                #[cfg(feature = "png")]
+                {
+                    saw_idat = true;
+                }
                 idat_bytes = idat_bytes.checked_add(chunk_len_u64).ok_or_else(|| {
                     ImgError::overflow("png_idat_bytes", Some(idat_bytes), Some(chunk_len_u64))
                 })?;
@@ -596,7 +682,23 @@ fn preflight_png(
             }
             other => {
                 if other == b"iCCP" {
-                    validate_png_iccp_header(&mut payload, chunk_offset, budget)?;
+                    #[cfg(feature = "png")]
+                    let capture = if !saw_idat
+                        && let Some(h) = hints.as_deref_mut()
+                        && h.iccp_span.is_none()
+                    {
+                        h.iccp_span = Some((payload_start, payload_start + chunk_len_usize));
+                        Some(&mut h.iccp_inflated)
+                    } else {
+                        None
+                    };
+                    validate_png_iccp_header(
+                        &mut payload,
+                        chunk_offset,
+                        budget,
+                        #[cfg(feature = "png")]
+                        capture,
+                    )?;
                 }
                 metadata_bytes = metadata_bytes.checked_add(chunk_len_u64).ok_or_else(|| {
                     ImgError::overflow(
@@ -606,13 +708,25 @@ fn preflight_png(
                     )
                 })?;
                 budget.check_metadata_bytes(metadata_bytes)?;
-                if other == b"eXIf" && orientation.is_none() {
-                    let exif_bytes = payload.peek_bytes(payload.remaining())?;
-                    orientation =
-                        crate::exif::parse_exif_orientation(exif_bytes, budget.max_ifd_entries);
+                if other == b"eXIf" {
+                    #[cfg(feature = "png")]
+                    if let Some(h) = hints.as_deref_mut() {
+                        h.exif_span
+                            .get_or_insert((payload_start, payload_start + chunk_len_usize));
+                    }
+                    if orientation.is_none() {
+                        let exif_bytes = payload.peek_bytes(payload.remaining())?;
+                        orientation =
+                            crate::exif::parse_exif_orientation(exif_bytes, budget.max_ifd_entries);
+                    }
                 }
             }
         }
+    }
+
+    #[cfg(feature = "png")]
+    if let Some(h) = hints {
+        h.scanned = is_complete;
     }
 
     let frames = declared_frames.unwrap_or(0).max(fctl_frames).max(1);
@@ -682,6 +796,7 @@ fn validate_png_iccp_header(
     payload: &mut SafeCursor<'_>,
     chunk_offset: u64,
     budget: &ResourceBudget,
+    #[cfg(feature = "png")] capture: Option<&mut Option<Vec<u8>>>,
 ) -> ImgResult<()> {
     // PNG iCCP: 1..=79 byte Latin-1 profile name + NUL + 1-byte compression method (0 = zlib) + stream.
     let mut name_len = 0usize;
@@ -720,10 +835,15 @@ fn validate_png_iccp_header(
         let mut in_pos = 0usize;
         let mut read_len = 0usize;
         let mut eof = false;
+        let mut stream_ok = true;
         while read_len < hdr.len() && !dec.is_done() {
             match dec.read(&zslice[in_pos..], &mut hdr, read_len, eof) {
                 Ok((0, 0)) if !eof => eof = true,
-                Ok((0, 0)) | Err(_) => break,
+                Ok((0, 0)) => break,
+                Err(_) => {
+                    stream_ok = false;
+                    break;
+                }
                 Ok((consumed, produced)) => {
                     in_pos += consumed;
                     read_len += produced;
@@ -733,10 +853,51 @@ fn validate_png_iccp_header(
         if read_len > 0 {
             budget.check_metadata_bytes(read_len as u64)?;
         }
-        if read_len >= 128 {
-            let declared_icc_bytes =
-                u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
-            budget.check_metadata_bytes(declared_icc_bytes)?;
+        let declared_icc_bytes = if read_len >= 128 {
+            let declared = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+            budget.check_metadata_bytes(declared)?;
+            Some(declared)
+        } else {
+            None
+        };
+        if stream_ok
+            && budget.max_metadata_bytes > 0
+            && let Some(slot) = capture
+        {
+            let max_meta = budget.max_metadata_bytes.min(budget.max_live_bytes);
+            if dec.is_done() {
+                if (read_len as u64) <= max_meta {
+                    *slot = Some(hdr[..read_len].to_vec());
+                }
+            } else if let Some(declared) = declared_icc_bytes
+                && declared >= read_len as u64
+                && declared <= max_meta.min(MAX_EAGER_ICCP_BYTES)
+            {
+                // `+ 1` leaves room for `fdeflate` to verify the trailing Adler-32 checksum
+                // before reporting `is_done()`.
+                let cap = (declared as usize) + 1;
+                let mut out = vec![0u8; cap];
+                out[..read_len].copy_from_slice(&hdr[..read_len]);
+                let mut out_len = read_len;
+                let mut tail_ok = true;
+                while out_len < cap && !dec.is_done() {
+                    match dec.read(&zslice[in_pos..], &mut out, out_len, true) {
+                        Ok((0, 0)) => break,
+                        Err(_) => {
+                            tail_ok = false;
+                            break;
+                        }
+                        Ok((consumed, produced)) => {
+                            in_pos += consumed;
+                            out_len += produced;
+                        }
+                    }
+                }
+                if tail_ok && dec.is_done() && (out_len as u64) <= max_meta {
+                    out.truncate(out_len);
+                    *slot = Some(out);
+                }
+            }
         }
     }
     #[cfg(not(feature = "png"))]
@@ -5272,7 +5433,7 @@ fn preflight_ico(
                     Some(u64::from(entry.image_len)),
                 )
             })?;
-        if range_end > range_start {
+        if count > 1 && range_end > range_start {
             let pos = payload_ranges.partition_point(|&(s, _)| s < range_start);
             let overlaps_prev = pos > 0 && payload_ranges[pos - 1].1 > range_start;
             let overlaps_next = pos < payload_ranges.len() && payload_ranges[pos].0 < range_end;
@@ -6723,4 +6884,76 @@ fn preflight_psd(
         orientation: hdr.orientation,
         has_gain_map: false,
     })
+}
+
+#[cfg(all(
+    test,
+    feature = "png",
+    feature = "qoi",
+    feature = "pnm",
+    feature = "tiff",
+    feature = "webp",
+    feature = "gif",
+    feature = "exr",
+))]
+mod preflight_count_tests {
+    use super::PREFLIGHT_CALLS;
+    use crate::{CodecFormat, PreflightedBytes, decode_auto, decode_format};
+    use libimg_core::{ImageSpec, PixelFormat, ResourceBudget};
+
+    fn count_preflights<T>(f: impl FnOnce() -> T) -> (usize, T) {
+        PREFLIGHT_CALLS.with(|c| c.set(0));
+        let out = f();
+        (PREFLIGHT_CALLS.with(std::cell::Cell::get), out)
+    }
+
+    #[test]
+    fn decode_auto_and_preflighted_bytes_run_preflight_once() {
+        let budget = ResourceBudget::default();
+        let spec = ImageSpec::new(2, 2, PixelFormat::RGBA8).unwrap();
+        let px = vec![
+            10u8, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        let f32_spec = ImageSpec::new(2, 2, PixelFormat::RGBA_F32).unwrap();
+        let f32_px: Vec<u8> = [0.25_f32, 0.5, 0.75, 1.0]
+            .into_iter()
+            .cycle()
+            .take(16)
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+
+        let cases = [
+            (CodecFormat::Png, crate::encode_png(&spec, &px).unwrap()),
+            (CodecFormat::Qoi, crate::encode_qoi(&spec, &px).unwrap()),
+            (CodecFormat::Pnm, crate::encode_pnm(&spec, &px).unwrap()),
+            (CodecFormat::Tiff, crate::encode_tiff(&spec, &px).unwrap()),
+            (CodecFormat::Webp, crate::encode_webp(&spec, &px).unwrap()),
+            (CodecFormat::Gif, crate::encode_gif(&spec, &px).unwrap()),
+            (
+                CodecFormat::Exr,
+                crate::encode_exr(&f32_spec, &f32_px).unwrap(),
+            ),
+        ];
+
+        for (fmt, bytes) in cases {
+            let (n_standalone, standalone) =
+                count_preflights(|| decode_format(&bytes, fmt, &budget).unwrap());
+            assert_eq!(n_standalone, 1, "standalone {fmt:?} must preflight once");
+
+            let (n_auto, (got_fmt, auto_img)) =
+                count_preflights(|| decode_auto(&bytes, &budget).unwrap());
+            assert_eq!(n_auto, 1, "decode_auto {fmt:?} must preflight once");
+            assert_eq!(got_fmt, fmt);
+            assert_eq!(auto_img.data, standalone.data);
+
+            let (n_tok, tok_img) = count_preflights(|| {
+                PreflightedBytes::check(&bytes, &budget)
+                    .unwrap()
+                    .decode_format(fmt)
+                    .unwrap()
+            });
+            assert_eq!(n_tok, 1, "PreflightedBytes {fmt:?} must preflight once");
+            assert_eq!(tok_img.data, standalone.data);
+        }
+    }
 }

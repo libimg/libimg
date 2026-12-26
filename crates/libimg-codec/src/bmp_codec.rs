@@ -57,6 +57,14 @@ impl MaskField {
 /// `PixelFormat::RGB8` otherwise.
 pub fn decode_bmp(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_bmp_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_bmp_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Bmp {
         return Err(ImgError::malformed(
             format!("expected BMP container, got {:?}", report.container),

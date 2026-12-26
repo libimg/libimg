@@ -13,16 +13,25 @@ use png::{
 use crate::exif::{
     copy_exif_bounded, prepare_exif_for_encode, prepare_exif_for_encode_with_budget,
 };
+use crate::preflight::{self, PngPreflightHints};
 use crate::sequence::{
     FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount, check_frame_rect,
 };
-use crate::{DecodedImage, preflight};
+use crate::{DecodedImage, PreflightReport};
 
 /// Decode a PNG image using `png 0.18` gated by [`preflight::check_container_preflight`]
 /// and [`ResourceBudget`] (`B1`, `B2`, `B5`, `B6`, `B10`).
 pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
-    let report = preflight::check_container_preflight(src, budget)?;
+    let (report, hints) = preflight::check_container_preflight_with_hints(src, budget)?;
+    decode_png_preflighted(src, budget, &report, hints.png)
+}
 
+pub(crate) fn decode_png_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &PreflightReport,
+    hints: PngPreflightHints,
+) -> ImgResult<DecodedImage> {
     // `png 0.18` inflates `iCCP` up to `Limits::bytes` inside `read_info()` (and otherwise only
     // charges ancillary chunks + 1 scanline row). Ignore text chunks unconditionally and cap
     // `Limits::bytes` to preflight metadata + budget headroom + 1 scanline, clamped to `max_live_bytes`.
@@ -108,12 +117,38 @@ pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
         c
     };
     let mut icc_bytes = 0u64;
-    if let Some(icc) = extract_png_iccp_bounded(src, budget)? {
+    let icc_opt = if hints.scanned {
+        if let Some(icc) = hints.iccp_inflated {
+            Some(icc)
+        } else if let Some((start, end)) = hints.iccp_span {
+            if budget.max_metadata_bytes == 0 {
+                None
+            } else {
+                Some(inflate_png_iccp_payload(
+                    &src[start..end],
+                    (end as u64).saturating_add(4),
+                    budget,
+                )?)
+            }
+        } else {
+            None
+        }
+    } else {
+        extract_png_iccp_bounded(src, budget)?
+    };
+    if let Some(icc) = icc_opt {
         icc_bytes = icc.len() as u64;
         color.icc_profile = Some(Arc::from(icc));
     }
     spec.color = color;
-    let (orientation, exif) = extract_png_exif_bounded_prefix(src, true, icc_bytes, budget)?;
+    let (orientation, exif) = if hints.scanned {
+        match hints.exif_span {
+            Some((start, end)) => copy_exif_bounded(&src[start..end], icc_bytes, budget)?,
+            None => (None, None),
+        }
+    } else {
+        extract_png_exif_bounded_prefix(src, true, icc_bytes, budget)?
+    };
     spec.orientation = orientation;
     spec.exif = exif;
     budget.check_spec(&spec)?;
@@ -1127,8 +1162,6 @@ pub(crate) fn extract_png_iccp_bounded_prefix(
     if budget.max_metadata_bytes == 0 || src.len() < 8 {
         return Ok(None);
     }
-    let effective_cap = budget.max_metadata_bytes.min(budget.max_live_bytes);
-    let max_meta = usize::try_from(effective_cap).unwrap_or(usize::MAX);
     let mut cur = libimg_io::SafeCursor::new(src);
     cur.skip(8)?;
     while !cur.is_empty() {
@@ -1146,55 +1179,64 @@ pub(crate) fn extract_png_iccp_bounded_prefix(
         let payload = cur.read_bytes(len)?;
         let _crc = cur.read_u32_be()?;
         if &ctype == b"iCCP" {
-            let Some(nul) = payload.iter().position(|&b| b == 0) else {
-                return Err(ImgError::malformed(
-                    "invalid PNG iCCP profile name",
-                    Some(cur.stream_offset()),
-                ));
-            };
-            let comp_idx = nul + 1;
-            if comp_idx >= payload.len() || payload[comp_idx] != 0 {
-                return Err(ImgError::malformed(
-                    "invalid PNG iCCP compression method",
-                    Some(cur.stream_offset()),
-                ));
-            }
-            let zstream = &payload[comp_idx + 1..];
-            // Reuse `fdeflate` (already pulled in by `png`) rather than linking a second
-            // zlib inflater (`miniz_oxide::inflate`) into `wasm32` minimal bundles.
-            // Pass `max_meta + 1` so an exact-`max_meta` stream finishes verifying its
-            // trailing Adler-32 checksum before `is_done()` is checked.
-            let out = match fdeflate::decompress_to_vec_bounded(zstream, max_meta.saturating_add(1))
-            {
-                Ok(v) => v,
-                Err(fdeflate::BoundedDecompressionError::OutputTooLarge { partial_output }) => {
-                    partial_output
-                }
-                Err(fdeflate::BoundedDecompressionError::DecompressionError { inner }) => {
-                    return Err(ImgError::malformed(
-                        format!("invalid PNG iCCP zlib stream: {inner:?}"),
-                        Some(cur.stream_offset()),
-                    ));
-                }
-            };
-            if out.len() > max_meta {
-                if (out.len() as u64) > budget.max_live_bytes {
-                    return Err(ImgError::budget_exceeded(
-                        BudgetKind::LiveBytes,
-                        budget.max_live_bytes,
-                        out.len() as u64,
-                    ));
-                }
-                return Err(ImgError::budget_exceeded(
-                    BudgetKind::MetadataBytes,
-                    budget.max_metadata_bytes,
-                    out.len() as u64,
-                ));
-            }
-            return Ok(Some(out));
+            return inflate_png_iccp_payload(payload, cur.stream_offset(), budget).map(Some);
         }
     }
     Ok(None)
+}
+
+fn inflate_png_iccp_payload(
+    payload: &[u8],
+    err_offset: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    let effective_cap = budget.max_metadata_bytes.min(budget.max_live_bytes);
+    let max_meta = usize::try_from(effective_cap).unwrap_or(usize::MAX);
+    let Some(nul) = payload.iter().position(|&b| b == 0) else {
+        return Err(ImgError::malformed(
+            "invalid PNG iCCP profile name",
+            Some(err_offset),
+        ));
+    };
+    let comp_idx = nul + 1;
+    if comp_idx >= payload.len() || payload[comp_idx] != 0 {
+        return Err(ImgError::malformed(
+            "invalid PNG iCCP compression method",
+            Some(err_offset),
+        ));
+    }
+    let zstream = &payload[comp_idx + 1..];
+    // Reuse `fdeflate` (already pulled in by `png`) rather than linking a second
+    // zlib inflater (`miniz_oxide::inflate`) into `wasm32` minimal bundles.
+    // Pass `max_meta + 1` so an exact-`max_meta` stream finishes verifying its
+    // trailing Adler-32 checksum before `is_done()` is checked.
+    let out = match fdeflate::decompress_to_vec_bounded(zstream, max_meta.saturating_add(1)) {
+        Ok(v) => v,
+        Err(fdeflate::BoundedDecompressionError::OutputTooLarge { partial_output }) => {
+            partial_output
+        }
+        Err(fdeflate::BoundedDecompressionError::DecompressionError { inner }) => {
+            return Err(ImgError::malformed(
+                format!("invalid PNG iCCP zlib stream: {inner:?}"),
+                Some(err_offset),
+            ));
+        }
+    };
+    if out.len() > max_meta {
+        if (out.len() as u64) > budget.max_live_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                out.len() as u64,
+            ));
+        }
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::MetadataBytes,
+            budget.max_metadata_bytes,
+            out.len() as u64,
+        ));
+    }
+    Ok(out)
 }
 
 pub(crate) fn map_png_encode_error(err: png::EncodingError) -> ImgError {

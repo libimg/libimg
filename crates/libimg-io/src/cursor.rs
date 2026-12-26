@@ -216,6 +216,9 @@ impl<'a> SafeCursor<'a> {
     }
 }
 
+/// Inline offset slots checked before spilling to a heap-allocated [`HashSet`].
+const INLINE_VISITED_CAP: usize = 8;
+
 /// Hard cap on initial hash-set preallocation so untrusted configs never cause OOM on construction.
 const INITIAL_VISITED_CAP: usize = 64;
 
@@ -226,7 +229,9 @@ const INITIAL_VISITED_CAP: usize = 64;
 /// node chains in microseconds and bounded memory (`< 64 KiB` under default [`ResourceBudget`]).
 #[derive(Debug, Clone)]
 pub struct CycleGuard {
-    visited: HashSet<u64>,
+    inline: [u64; INLINE_VISITED_CAP],
+    inline_len: usize,
+    overflow: Option<HashSet<u64>>,
     steps: u64,
     max_steps: u64,
     depth: u32,
@@ -236,9 +241,10 @@ pub struct CycleGuard {
 impl CycleGuard {
     /// Construct a [`CycleGuard`] with explicit `max_steps` and `max_depth` limits.
     pub fn new(max_steps: u32, max_depth: u32) -> Self {
-        let initial_cap = (max_steps as usize).min(INITIAL_VISITED_CAP);
         Self {
-            visited: HashSet::with_capacity(initial_cap),
+            inline: [0; INLINE_VISITED_CAP],
+            inline_len: 0,
+            overflow: None,
             steps: 0,
             max_steps: u64::from(max_steps),
             depth: 0,
@@ -299,7 +305,11 @@ impl CycleGuard {
     }
 
     fn record_visit(&mut self, offset: u64, effective_depth: u32) -> ImgResult<()> {
-        if self.visited.contains(&offset) {
+        let seen = match &self.overflow {
+            Some(set) => set.contains(&offset),
+            None => self.inline[..self.inline_len].contains(&offset),
+        };
+        if seen {
             return Err(ImgError::CycleDetected {
                 offset,
                 step: self.steps,
@@ -317,7 +327,20 @@ impl CycleGuard {
                 "container entry/step limit exceeded",
             ));
         }
-        self.visited.insert(offset);
+        if let Some(set) = &mut self.overflow {
+            set.insert(offset);
+        } else if self.inline_len < INLINE_VISITED_CAP {
+            self.inline[self.inline_len] = offset;
+            self.inline_len += 1;
+        } else {
+            let cap = usize::try_from(self.max_steps)
+                .unwrap_or(INITIAL_VISITED_CAP)
+                .clamp(INLINE_VISITED_CAP + 1, INITIAL_VISITED_CAP);
+            let mut set = HashSet::with_capacity(cap);
+            set.extend(self.inline);
+            set.insert(offset);
+            self.overflow = Some(set);
+        }
         self.steps = next_step;
         Ok(())
     }
@@ -334,6 +357,6 @@ impl CycleGuard {
 
     #[inline]
     pub fn visited_count(&self) -> usize {
-        self.visited.len()
+        self.overflow.as_ref().map_or(self.inline_len, HashSet::len)
     }
 }

@@ -234,3 +234,140 @@ fn gif_adversarial_bombs_and_truncation() {
         ImgError::MalformedContainer { .. } | ImgError::IoError { .. }
     ));
 }
+
+#[test]
+fn gif_frame0_fast_path_matches_frames_for_subframe_interlaced_oop_and_missing_palette() {
+    use std::borrow::Cow;
+
+    let budget = ResourceBudget::default();
+
+    // 1. Offset sub-frame (left=1, top=1, 2x2 on 4x3) with local palette + transparent index 1
+    // whose RGB entry is non-zero (must composite to [0, 0, 0, 0], not [200, 100, 50, 0]).
+    let mut sub_buf = Vec::new();
+    {
+        let mut enc = Encoder::new(&mut sub_buf, 4, 3, &[9, 9, 9, 8, 8, 8]).unwrap();
+        let frame = Frame {
+            left: 1,
+            top: 1,
+            width: 2,
+            height: 2,
+            transparent: Some(1),
+            palette: Some(vec![10, 20, 30, 200, 100, 50]),
+            buffer: Cow::Borrowed(&[0, 1, 1, 0]),
+            ..Frame::default()
+        };
+        enc.write_frame(&frame).unwrap();
+    }
+    let sub_img = decode_gif(&sub_buf, &budget).unwrap();
+    let sub_frames = decode_gif_frames(&sub_buf, &budget).unwrap();
+    assert_eq!(sub_img.data, sub_frames[0].image.data);
+    // (0,0) outside sub-frame, (1,1) opaque idx 0, (2,1) transparent idx 1 -> [0,0,0,0].
+    assert_eq!(&sub_img.data[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&sub_img.data[(4 + 1) * 4..(4 + 2) * 4], &[10, 20, 30, 255]);
+    assert_eq!(&sub_img.data[(4 + 2) * 4..(4 + 3) * 4], &[0, 0, 0, 0]);
+    assert_eq!(
+        &sub_img.data[(2 * 4 + 2) * 4..(2 * 4 + 3) * 4],
+        &[10, 20, 30, 255]
+    );
+
+    // 2. Interlaced 4x9 frame 0 with global palette + transparent index 2.
+    let mut inter_buf = Vec::new();
+    {
+        let gpal = [255, 0, 0, 0, 255, 0, 0, 0, 255, 40, 50, 60];
+        let mut enc = Encoder::new(&mut inter_buf, 4, 9, &gpal).unwrap();
+        let indices: Vec<u8> = (0u8..36).map(|i| (i + i / 4) % 4).collect();
+        let frame = Frame {
+            width: 4,
+            height: 9,
+            interlaced: true,
+            transparent: Some(2),
+            buffer: Cow::Owned(indices),
+            ..Frame::default()
+        };
+        enc.write_frame(&frame).unwrap();
+    }
+    let inter_img = decode_gif(&inter_buf, &budget).unwrap();
+    let inter_frames = decode_gif_frames(&inter_buf, &budget).unwrap();
+    assert_eq!(inter_img.data, inter_frames[0].image.data);
+
+    // 3. Out-of-palette index (2-color palette, pixel index 3) -> [0, 0, 0, 0], matching frames.
+    // Raw LZW (min_code_size = 2): clear=4, idx=0, idx=3, eoi=5 (3-bit codes: 100 000 011 101).
+    let oop_gif: Vec<u8> = vec![
+        b'G',
+        b'I',
+        b'F',
+        b'8',
+        b'9',
+        b'a',
+        2,
+        0,
+        1,
+        0, // 2x1
+        0x80,
+        0,
+        0, // GCT flag, 2 entries (size field 0)
+        11,
+        22,
+        33,
+        44,
+        55,
+        66, // 2 RGB entries
+        0x2C,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        1,
+        0,
+        0x00, // image descriptor
+        0x02, // LZW min code size = 2
+        0x02,
+        0b1100_0100,
+        0b0000_1010, // 4, 0, 3, 5 packed LSB-first
+        0x00,
+        0x3B,
+    ];
+    let oop_img = decode_gif(&oop_gif, &budget).unwrap();
+    let oop_frames = decode_gif_frames(&oop_gif, &budget).unwrap();
+    assert_eq!(oop_img.data, oop_frames[0].image.data);
+    assert_eq!(oop_img.data, vec![11, 22, 33, 255, 0, 0, 0, 0]);
+
+    // 4. Missing both global and local color tables -> MalformedContainer.
+    let no_pal_gif: Vec<u8> = vec![
+        b'G',
+        b'I',
+        b'F',
+        b'8',
+        b'9',
+        b'a',
+        2,
+        0,
+        1,
+        0,
+        0x00,
+        0,
+        0, // no GCT
+        0x2C,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        1,
+        0,
+        0x00, // no LCT
+        0x02,
+        0x02,
+        0b1100_0100,
+        0b0000_1010,
+        0x00,
+        0x3B,
+    ];
+    assert!(matches!(
+        decode_gif(&no_pal_gif, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+}

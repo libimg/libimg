@@ -43,6 +43,22 @@ pub fn decode_tga(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage
     }
     budget.check_bytes_read(src.len() as u64)?;
     let _report = preflight_tga(src, true, budget)?;
+    decode_tga_after_preflight(src, budget)
+}
+
+pub(crate) fn decode_tga_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &crate::PreflightReport,
+) -> ImgResult<DecodedImage> {
+    if report.container != crate::ContainerKind::Tga {
+        // Headerless TGA 1.0 was not validated by `preflight_tga` during container sniffing.
+        let _report = preflight_tga(src, true, budget)?;
+    }
+    decode_tga_after_preflight(src, budget)
+}
+
+fn decode_tga_after_preflight(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let hdr = parse_tga_header(src, budget)?;
 
     let format = match hdr.out_channels {

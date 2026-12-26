@@ -588,6 +588,14 @@ fn split_16(block: [u8; 16]) -> ([u8; 8], [u8; 8]) {
 /// before allocating the output pixel buffer.
 pub fn decode_dds(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_dds_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_dds_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Dds {
         return Err(ImgError::malformed(
             format!("expected DDS container, got {:?}", report.container),

@@ -15,12 +15,20 @@ use crate::exif::{
 use crate::sequence::{
     FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount, check_frame_rect,
 };
-use crate::{ContainerKind, DecodedImage, preflight};
+use crate::{ContainerKind, DecodedImage, PreflightReport, preflight};
 
 /// Decode a WebP image (`VP8` lossy, `VP8L` lossless, `VP8X` extended/animated frame 0)
 /// gated by [`preflight::check_container_preflight`] (`B1–B10`) and [`ResourceBudget`].
 pub fn decode_webp(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_webp_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_webp_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Webp {
         return Err(ImgError::malformed(
             format!("expected WebP container, got {:?}", report.container),
@@ -28,8 +36,16 @@ pub fn decode_webp(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
         ));
     }
 
-    let mut decoder =
+    let decoder =
         WebPDecoder::new(Cursor::new(src)).map_err(|e| map_webp_decode_error(e, budget))?;
+    decode_webp_from_decoder(src, decoder, budget)
+}
+
+fn decode_webp_from_decoder(
+    src: &[u8],
+    mut decoder: WebPDecoder<Cursor<&[u8]>>,
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
     decoder.set_memory_limit(usize::try_from(budget.max_live_bytes).unwrap_or(usize::MAX));
 
     let (width, height) = decoder.dimensions();
@@ -55,24 +71,27 @@ pub fn decode_webp(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
     } else {
         AlphaMode::Opaque
     };
-    let mut icc_bytes = 0u64;
-    if let Some(icc) = decoder
-        .icc_profile()
-        .map_err(|e| map_webp_decode_error(e, budget))?
-    {
-        budget.check_metadata_bytes(icc.len() as u64)?;
-        icc_bytes = icc.len() as u64;
-        color.icc_profile = Some(Arc::from(icc));
+    // Only extended `VP8X` containers can carry `ICCP` or `EXIF` chunks in `image-webp`.
+    if src.get(12..16) == Some(b"VP8X") {
+        let mut icc_bytes = 0u64;
+        if let Some(icc) = decoder
+            .icc_profile()
+            .map_err(|e| map_webp_decode_error(e, budget))?
+        {
+            budget.check_metadata_bytes(icc.len() as u64)?;
+            icc_bytes = icc.len() as u64;
+            color.icc_profile = Some(Arc::from(icc));
+        }
+        if let Some(exif) = decoder
+            .exif_metadata()
+            .map_err(|e| map_webp_decode_error(e, budget))?
+        {
+            let (orientation, exif_arc) = copy_exif_bounded(&exif, icc_bytes, budget)?;
+            spec.orientation = orientation;
+            spec.exif = exif_arc;
+        }
     }
     spec.color = color;
-    if let Some(exif) = decoder
-        .exif_metadata()
-        .map_err(|e| map_webp_decode_error(e, budget))?
-    {
-        let (orientation, exif_arc) = copy_exif_bounded(&exif, icc_bytes, budget)?;
-        spec.orientation = orientation;
-        spec.exif = exif_arc;
-    }
     budget.check_spec(&spec)?;
 
     let out_bytes = decoder.output_buffer_size().ok_or_else(|| {
@@ -91,7 +110,8 @@ pub fn decode_webp(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
             out_bytes as u64,
         ));
     }
-    budget.check_alloc_bytes(out_bytes as u64)?;
+    let out_bytes_u64 = out_bytes as u64;
+    budget.check_alloc_bytes(out_bytes_u64)?;
 
     let mut data = vec![0u8; out_bytes];
     decoder
@@ -103,7 +123,7 @@ pub fn decode_webp(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImag
         supports_roi: false,
         supports_streaming: false,
         max_bit_depth: 8,
-        min_working_set_bytes: spec.buffer_bytes_u64()?,
+        min_working_set_bytes: out_bytes_u64,
         ..DecodeCapabilities::default()
     };
 
@@ -137,7 +157,7 @@ pub(crate) fn decode_webp_sequence(
     let mut decoder =
         WebPDecoder::new(Cursor::new(src)).map_err(|e| map_webp_decode_error(e, budget))?;
     if !decoder.is_animated() {
-        let img = decode_webp(src, budget)?;
+        let img = decode_webp_from_decoder(src, decoder, budget)?;
         return Ok(ImageSequence::from_frames(vec![ImageFrame::new(img)])?
             .with_loop_count(LoopCount::ONCE));
     }

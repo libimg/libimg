@@ -51,6 +51,14 @@ pub(crate) fn be_u16_to_ne_in_place(bytes: &mut [u8]) {
 /// any trailing bytes past `16 + width * height * 8` before allocating the pixel buffer.
 pub fn decode_farbfeld(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
+    decode_farbfeld_preflighted(src, budget, &report)
+}
+
+pub(crate) fn decode_farbfeld_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &preflight::PreflightReport,
+) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Farbfeld {
         return Err(ImgError::malformed(
             format!("expected farbfeld container, got {:?}", report.container),

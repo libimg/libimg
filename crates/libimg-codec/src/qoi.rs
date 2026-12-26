@@ -24,7 +24,13 @@ pub(crate) const fn qoi_hash(px: [u8; 4]) -> usize {
 /// Decode a `QOI` (`qoif`) image under `budget`.
 pub fn decode_qoi(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let _report = preflight::check_container_preflight(src, budget)?;
+    decode_qoi_preflighted(src, budget)
+}
 
+pub(crate) fn decode_qoi_preflighted(
+    src: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
     let mut cur = SafeCursor::new(src);
     let magic = cur.read_array::<4>()?;
     if &magic != b"qoif" {

@@ -1220,3 +1220,68 @@ fn facade_wgpu_opchain_matches_cpu_and_records_zero_silent_readbacks() {
         "expected TotalBytes, got {total_err:?}"
     );
 }
+
+#[test]
+fn img_context_lazy_cow_registries_isolate_mutations_and_bypass_fast_path() {
+    let spec = ImageSpec::new(2, 2, PixelFormat::RGBA8).unwrap();
+    let pixels = vec![
+        10u8, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255,
+    ];
+    let png = libimg::codec::encode_png(&spec, &pixels).unwrap();
+
+    let ctx_before = libimg::ImgContext::default_context().unwrap();
+    let mut ctx_mut = libimg::ImgContext::default_context().unwrap();
+    let ctx_cloned_before = ctx_mut.clone();
+
+    let initial_codecs = ctx_before.codecs().list().len();
+    let initial_ops = ctx_before.ops().list().len();
+    assert!(initial_codecs > 0 && initial_ops > 0);
+    let first_op_id = ctx_before.ops().list()[0].id.clone();
+
+    // Unregistering a built-in codec and op on `ctx_mut` clones only `ctx_mut`'s registries.
+    assert!(ctx_mut.unregister_codec("png").is_some());
+    assert!(ctx_mut.ops_mut().unregister(&first_op_id).is_some());
+    assert_eq!(ctx_mut.codecs().list().len(), initial_codecs - 1);
+    assert_eq!(ctx_mut.ops().list().len(), initial_ops - 1);
+
+    // `ctx_mut.decode_bytes` must bypass the unmodified default fast path and reject PNG.
+    assert!(matches!(
+        ctx_mut.decode_bytes(&png),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+    assert!(matches!(
+        ctx_mut.decode_bytes_as_id(&png, "png"),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+
+    // Direct `codecs_mut().unregister(...)` also disables the default fast path.
+    let mut ctx_direct = libimg::ImgContext::default_context().unwrap();
+    assert!(ctx_direct.codecs_mut().unregister("png").is_some());
+    assert!(matches!(
+        ctx_direct.decode_bytes(&png),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+
+    // Cloning after mutation preserves the mutation independently of later changes.
+    let ctx_cloned_after = ctx_mut.clone();
+    assert!(ctx_mut.unregister_codec("qoi").is_some());
+    assert!(ctx_cloned_after.codecs().get("png").is_none());
+    assert!(ctx_cloned_after.codecs().get("qoi").is_some());
+
+    // Pre-existing, pre-mutation-cloned, and freshly created contexts remain untouched.
+    let ctx_after = libimg::ImgContext::default_context().unwrap();
+    for other in [&ctx_before, &ctx_cloned_before, &ctx_after] {
+        assert_eq!(other.codecs().list().len(), initial_codecs);
+        assert_eq!(other.ops().list().len(), initial_ops);
+        assert!(other.ops().get(&first_op_id).is_some());
+        let decoded = other.decode_bytes(&png).unwrap();
+        assert_eq!(decoded.data, pixels);
+    }
+
+    // Invalid budget is still rejected eagerly by `ImgContext::new`.
+    let bad_budget = ResourceBudget {
+        max_width: 0,
+        ..ResourceBudget::default()
+    };
+    assert!(libimg::ImgContext::new(bad_budget).is_err());
+}
