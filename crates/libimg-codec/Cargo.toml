@@ -14,7 +14,7 @@ exclude = ["tests/"]
 
 [features]
 default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
-png = ["dep:png", "dep:fdeflate"]
+png = ["dep:png"]
 jpeg = ["dep:zune-core", "dep:zune-jpeg"]
 jpeg_encode = ["jpeg"]
 pnm = []
@@ -32,12 +32,11 @@ ico = ["bmp", "png"]
 avif = ["dep:fabric_av1", "dep:ravif"]
 farbfeld = []
 dds = []
-psd = ["dep:fdeflate"]
+psd = []
 
 [dependencies]
 exr = { workspace = true, optional = true }
 fabric_av1 = { workspace = true, optional = true }
-fdeflate = { workspace = true, optional = true }
 gif = { workspace = true, optional = true }
 image-webp = { workspace = true, optional = true }
 libimg-core.workspace = true
@@ -52,6 +51,7 @@ zune-core = { workspace = true, optional = true }
 zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
+fdeflate.workspace = true
 flate2.workspace = true
 image.workspace = true
 libimg-test.workspace = true

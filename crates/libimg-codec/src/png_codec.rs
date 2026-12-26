@@ -1129,8 +1129,20 @@ pub(crate) fn extract_png_exif_bounded_prefix(
     prior_meta_bytes: u64,
     budget: &ResourceBudget,
 ) -> ImgResult<crate::exif::ParsedExif> {
+    match find_png_chunk_prefix(src, is_complete, b"eXIf", false)? {
+        Some((payload, _)) => copy_exif_bounded(payload, prior_meta_bytes, budget),
+        None => Ok((None, None)),
+    }
+}
+
+fn find_png_chunk_prefix<'a>(
+    src: &'a [u8],
+    is_complete: bool,
+    target: &[u8; 4],
+    stop_at_idat: bool,
+) -> ImgResult<Option<(&'a [u8], u64)>> {
     if src.len() < 8 {
-        return Ok((None, None));
+        return Ok(None);
     }
     let mut cur = libimg_io::SafeCursor::new(src);
     cur.skip(8)?;
@@ -1140,23 +1152,19 @@ pub(crate) fn extract_png_exif_bounded_prefix(
         }
         let len = cur.read_u32_be()? as usize;
         let ctype = cur.read_array::<4>()?;
-        if &ctype == b"IEND" {
+        if &ctype == b"IEND" || (stop_at_idat && &ctype == b"IDAT") {
             break;
         }
         if !is_complete && (cur.remaining() as u64) < (len as u64).saturating_add(4) {
             break;
         }
-        if &ctype == b"eXIf" {
-            let payload = cur.read_bytes(len)?;
-            let _crc = cur.read_u32_be()?;
-            return copy_exif_bounded(payload, prior_meta_bytes, budget);
+        let payload = cur.read_bytes(len)?;
+        let _crc = cur.read_u32_be()?;
+        if &ctype == target {
+            return Ok(Some((payload, cur.stream_offset())));
         }
-        let skip = len
-            .checked_add(4)
-            .ok_or_else(|| ImgError::overflow("png_chunk_skip", Some(len as u64), None))?;
-        cur.skip(skip)?;
     }
-    Ok((None, None))
+    Ok(None)
 }
 
 pub(crate) fn map_png_error(err: png::DecodingError, max_live_bytes: u64) -> ImgError {
@@ -1188,30 +1196,15 @@ pub(crate) fn extract_png_iccp_bounded_prefix(
     is_complete: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<Option<Vec<u8>>> {
-    if budget.max_metadata_bytes == 0 || src.len() < 8 {
+    if budget.max_metadata_bytes == 0 {
         return Ok(None);
     }
-    let mut cur = libimg_io::SafeCursor::new(src);
-    cur.skip(8)?;
-    while !cur.is_empty() {
-        if !is_complete && cur.remaining() < 8 {
-            break;
+    match find_png_chunk_prefix(src, is_complete, b"iCCP", true)? {
+        Some((payload, err_offset)) => {
+            inflate_png_iccp_payload(payload, err_offset, budget).map(Some)
         }
-        let len = cur.read_u32_be()? as usize;
-        let ctype = cur.read_array::<4>()?;
-        if &ctype == b"IEND" || &ctype == b"IDAT" {
-            break;
-        }
-        if !is_complete && (cur.remaining() as u64) < (len as u64).saturating_add(4) {
-            break;
-        }
-        let payload = cur.read_bytes(len)?;
-        let _crc = cur.read_u32_be()?;
-        if &ctype == b"iCCP" {
-            return inflate_png_iccp_payload(payload, cur.stream_offset(), budget).map(Some);
-        }
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 fn inflate_png_iccp_payload(
@@ -1235,37 +1228,30 @@ fn inflate_png_iccp_payload(
         ));
     }
     let zstream = &payload[comp_idx + 1..];
-    // Reuse `fdeflate` (already pulled in by `png`) rather than linking a second
-    // zlib inflater (`miniz_oxide::inflate`) into `wasm32` minimal bundles.
-    // Pass `max_meta + 1` so an exact-`max_meta` stream finishes verifying its
-    // trailing Adler-32 checksum before `is_done()` is checked.
-    let out = match fdeflate::decompress_to_vec_bounded(zstream, max_meta.saturating_add(1)) {
-        Ok(v) => v,
-        Err(fdeflate::BoundedDecompressionError::OutputTooLarge { partial_output }) => {
-            partial_output
+    // Exact-`max_meta` streams still have their trailing Adler-32 checksum verified
+    // without allocating beyond `max_meta` bytes.
+    match libimg_io::deflate::decompress_zlib_bounded(zstream, max_meta) {
+        Ok(out) => Ok(out),
+        Err(libimg_io::deflate::DeflateError::OutputTooLarge) => {
+            let observed = (max_meta as u64).saturating_add(1);
+            if observed > budget.max_live_bytes {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    budget.max_live_bytes,
+                    observed,
+                ));
+            }
+            Err(ImgError::budget_exceeded(
+                BudgetKind::MetadataBytes,
+                budget.max_metadata_bytes,
+                observed,
+            ))
         }
-        Err(fdeflate::BoundedDecompressionError::DecompressionError { inner }) => {
-            return Err(ImgError::malformed(
-                format!("invalid PNG iCCP zlib stream: {inner:?}"),
-                Some(err_offset),
-            ));
-        }
-    };
-    if out.len() > max_meta {
-        if (out.len() as u64) > budget.max_live_bytes {
-            return Err(ImgError::budget_exceeded(
-                BudgetKind::LiveBytes,
-                budget.max_live_bytes,
-                out.len() as u64,
-            ));
-        }
-        return Err(ImgError::budget_exceeded(
-            BudgetKind::MetadataBytes,
-            budget.max_metadata_bytes,
-            out.len() as u64,
-        ));
+        Err(err) => Err(ImgError::malformed(
+            format!("invalid PNG iCCP zlib stream: {}", err.as_str()),
+            Some(err_offset),
+        )),
     }
-    Ok(out)
 }
 
 /// Convert big-endian `u16` sample pairs in `buf` to native endianness in place using 8-byte SWAR.
@@ -1359,20 +1345,16 @@ mod u16_decode_tests {
 
     #[test]
     fn decode_png_u16_interlaced_adam7_fallback_roundtrip() {
-        // Build a minimal 3x3 RGB16 Adam7-interlaced PNG using `flate2` to exercise the
-        // non-streaming `next_frame` + `swap_u16_be_to_ne` path.
-        use flate2::Compression;
-        use flate2::write::ZlibEncoder;
-        use std::io::Write;
+        // Build a minimal 3x3 RGB16 Adam7-interlaced PNG using `libimg_io::deflate` to exercise
+        // the non-streaming `next_frame` + `swap_u16_be_to_ne` path.
+        use libimg_io::deflate::{CompressionLevel, compress_zlib, crc32};
 
         fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
             out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
             let start = out.len();
             out.extend_from_slice(kind);
             out.extend_from_slice(payload);
-            let mut crc = flate2::Crc::new();
-            crc.update(&out[start..]);
-            out.extend_from_slice(&crc.sum().to_be_bytes());
+            out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
         }
 
         let (w, h) = (3usize, 3usize);
@@ -1407,9 +1389,7 @@ mod u16_decode_tests {
                 }
             }
         }
-        let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
-        z.write_all(&raw_stream).unwrap();
-        let idat = z.finish().unwrap();
+        let idat = compress_zlib(&raw_stream, CompressionLevel::Fast);
 
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&(w as u32).to_be_bytes());

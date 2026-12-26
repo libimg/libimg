@@ -50,7 +50,7 @@ pub struct PreflightReport {
 }
 
 /// Maximum declared PNG `iCCP` size eagerly inflated in-place during a decode-bound preflight
-/// pass (reusing the `fdeflate::Decompressor` already created for the 128-byte header check).
+/// pass (reusing the `libimg_io::deflate::Decompressor` already created for the 128-byte header check).
 #[cfg(feature = "png")]
 const MAX_EAGER_ICCP_BYTES: u64 = 64 * 1024;
 
@@ -861,27 +861,30 @@ fn validate_png_iccp_header(
     #[cfg(feature = "png")]
     if !zslice.is_empty() {
         // ICC.1 / ISO 15076-1 headers are 128 bytes; shorter test payloads are not ICC headers.
-        // Reuse `fdeflate` (already linked by `png`) to avoid pulling `miniz_oxide::inflate`.
-        let mut dec = fdeflate::Decompressor::new();
+        fn pump_iccp(
+            dec: &mut libimg_io::deflate::Decompressor,
+            zslice: &[u8],
+            in_pos: &mut usize,
+            out: &mut [u8],
+            out_len: &mut usize,
+        ) -> bool {
+            while *out_len < out.len() && !dec.is_done() {
+                match dec.read(&zslice[*in_pos..], out, *out_len, false) {
+                    Ok((0, 0)) => break,
+                    Err(_) => return false,
+                    Ok((consumed, produced)) => {
+                        *in_pos += consumed;
+                        *out_len += produced;
+                    }
+                }
+            }
+            true
+        }
+        let mut dec = libimg_io::deflate::Decompressor::new_zlib();
         let mut hdr = [0u8; 128];
         let mut in_pos = 0usize;
         let mut read_len = 0usize;
-        let mut eof = false;
-        let mut stream_ok = true;
-        while read_len < hdr.len() && !dec.is_done() {
-            match dec.read(&zslice[in_pos..], &mut hdr, read_len, eof) {
-                Ok((0, 0)) if !eof => eof = true,
-                Ok((0, 0)) => break,
-                Err(_) => {
-                    stream_ok = false;
-                    break;
-                }
-                Ok((consumed, produced)) => {
-                    in_pos += consumed;
-                    read_len += produced;
-                }
-            }
-        }
+        let stream_ok = pump_iccp(&mut dec, zslice, &mut in_pos, &mut hdr, &mut read_len);
         if read_len > 0 {
             budget.check_metadata_bytes(read_len as u64)?;
         }
@@ -905,26 +908,13 @@ fn validate_png_iccp_header(
                 && declared >= read_len as u64
                 && declared <= max_meta.min(MAX_EAGER_ICCP_BYTES)
             {
-                // `+ 1` leaves room for `fdeflate` to verify the trailing Adler-32 checksum
-                // before reporting `is_done()`.
+                // `+ 1` lets the loop detect under-declared streams exceeding `declared`
+                // while keeping eager inflation capped at `<= max_meta + 1`.
                 let cap = (declared as usize) + 1;
                 let mut out = vec![0u8; cap];
                 out[..read_len].copy_from_slice(&hdr[..read_len]);
                 let mut out_len = read_len;
-                let mut tail_ok = true;
-                while out_len < cap && !dec.is_done() {
-                    match dec.read(&zslice[in_pos..], &mut out, out_len, true) {
-                        Ok((0, 0)) => break,
-                        Err(_) => {
-                            tail_ok = false;
-                            break;
-                        }
-                        Ok((consumed, produced)) => {
-                            in_pos += consumed;
-                            out_len += produced;
-                        }
-                    }
-                }
+                let tail_ok = pump_iccp(&mut dec, zslice, &mut in_pos, &mut out, &mut out_len);
                 if tail_ok && dec.is_done() && (out_len as u64) <= max_meta {
                     out.truncate(out_len);
                     *slot = Some(out);

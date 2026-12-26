@@ -9,7 +9,7 @@
 //! - Sample depths: 8-bit (`U8`), 16-bit (`U16`), and 32-bit IEEE-754 float (`F32`).
 //!   1-bit and unsupported color modes return `ImgError::UnsupportedFeature`.
 //! - Compression: Raw (`0`), PackBits RLE (`1`), ZIP without prediction (`2`), and ZIP
-//!   with horizontal prediction (`3`) via a bounded sliding-window `fdeflate` reader.
+//!   with horizontal prediction (`3`) via a bounded sliding-window `libimg_io::deflate` reader.
 //! - Metadata: extracts embedded ICC profile (`8BIM` `1039`) and EXIF (`8BIM` `1058`,
 //!   falling back to `1059`) under `ResourceBudget`.
 
@@ -26,16 +26,16 @@ use crate::preflight::{
 };
 use crate::{ContainerKind, DecodedImage};
 
-/// Bounded sliding-window zlib reader backed by `fdeflate::Decompressor`.
+/// Bounded sliding-window zlib reader backed by [`libimg_io::deflate::Decompressor`].
 ///
 /// Retains the trailing 32 KiB DEFLATE history window whenever `buf` slides so
-/// `fdeflate` back-references remain valid while capping live scratch at `<= 64 KiB`
+/// DEFLATE back-references remain valid while capping live scratch at `<= 64 KiB`
 /// and rejecting streams whose decompressed length differs from `expected_total`.
 struct PsdZipReader<'a> {
     input: &'a [u8],
     in_pos: usize,
     base_offset: u64,
-    dec: fdeflate::Decompressor,
+    dec: libimg_io::deflate::Decompressor,
     buf: Vec<u8>,
     consumed: usize,
     filled: usize,
@@ -49,7 +49,7 @@ impl<'a> PsdZipReader<'a> {
             input,
             in_pos: 0,
             base_offset,
-            dec: fdeflate::Decompressor::new(),
+            dec: libimg_io::deflate::Decompressor::new_zlib(),
             buf: vec![0u8; buf_cap],
             consumed: 0,
             filled: 0,
@@ -83,7 +83,7 @@ impl<'a> PsdZipReader<'a> {
             .read(&self.input[self.in_pos..], &mut self.buf, self.filled, true)
             .map_err(|err| {
                 ImgError::malformed(
-                    format!("invalid PSD ZIP stream: {err:?}"),
+                    format!("invalid PSD ZIP stream: {err}"),
                     Some(self.base_offset + self.in_pos as u64),
                 )
             })?;

@@ -13,7 +13,6 @@ categories = ["multimedia::images", "multimedia::encoding"]
 exclude = ["tests/"]
 
 [dependencies]
-flate2.workspace = true
 libimg-core.workspace = true
 libimg-io.workspace = true
 libimg-ops.workspace = true
@@ -22,6 +21,7 @@ thiserror.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 libimg-test.workspace = true
 tempfile.workspace = true
 

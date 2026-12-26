@@ -1,13 +1,10 @@
 use std::collections::BTreeMap;
-use std::io::Read;
 
-use flate2::Compression as FlateCompression;
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
 use libimg_core::{
     BitDepth, BudgetKind, CfaPattern, DecodeCapabilities, ImgError, ImgResult, IoErrorKind,
     ResourceBudget, SeekTier,
 };
+use libimg_io::deflate::{CompressionLevel, DeflateError, compress_zlib, decompress_zlib_into};
 use libimg_io::{ByteSource, CycleGuard, MeteredSource, SafeCursor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -2451,17 +2448,30 @@ fn decode_chunk_samples(
                     .saturating_add(expected_raw_u64)
                     .saturating_add(out_bytes),
             )?;
-            let mut decoder = ZlibDecoder::new(compressed).take(expected_raw_u64.saturating_add(1));
-            let mut raw = Vec::with_capacity(expected_raw_bytes);
-            decoder
-                .read_to_end(&mut raw)
-                .map_err(|e| ImgError::malformed(format!("DNG Deflate stream error: {e}"), None))?;
-            if raw.len() != expected_raw_bytes {
+            let mut raw = vec![0u8; expected_raw_bytes];
+            let written = match decompress_zlib_into(compressed, &mut raw) {
+                Ok(n) => n,
+                Err(DeflateError::OutputTooLarge) => {
+                    return Err(ImgError::malformed_bounds(
+                        "DNG Deflate stream decompressed size mismatch",
+                        None,
+                        expected_raw_bytes as u64,
+                        expected_raw_u64.saturating_add(1),
+                    ));
+                }
+                Err(e) => {
+                    return Err(ImgError::malformed(
+                        format!("DNG Deflate stream error: {e}"),
+                        None,
+                    ));
+                }
+            };
+            if written != expected_raw_bytes {
                 return Err(ImgError::malformed_bounds(
                     "DNG Deflate stream decompressed size mismatch",
                     None,
                     expected_raw_bytes as u64,
-                    raw.len() as u64,
+                    written as u64,
                 ));
             }
             let mut samples = decode_uncompressed_chunk(&raw, w, h, spec.bits, spec.big_endian)?;
@@ -2654,9 +2664,7 @@ fn encode_chunk_samples(
                 }
             }
             let raw = encode_uncompressed_chunk(&work, w as usize, h as usize, bits, big_endian)?;
-            let mut enc = ZlibEncoder::new(Vec::new(), FlateCompression::default());
-            std::io::Write::write_all(&mut enc, &raw)?;
-            Ok(enc.finish()?)
+            Ok(compress_zlib(&raw, CompressionLevel::Default))
         }
         DngCompression::LosslessJpeg => ljpeg::encode_ljpeg(
             samples,

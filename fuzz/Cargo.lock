@@ -661,7 +661,6 @@ version = "0.1.0"
 dependencies = [
  "exr",
  "fabric_av1",
- "fdeflate",
  "gif",
  "image-webp",
  "libimg-core",
@@ -745,7 +744,6 @@ dependencies = [
 name = "libimg-raw"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "libimg-core",
  "libimg-io",
  "libimg-ops",
