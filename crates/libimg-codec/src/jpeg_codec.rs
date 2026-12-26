@@ -4,7 +4,7 @@ use libimg_core::{
     AlphaMode, BudgetKind, ColorInfo, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
     Orientation, PixelFormat, ResourceBudget, SeekTier,
 };
-use zune_core::bytestream::ZCursor;
+use zune_core::bytestream::{ZByteIoError, ZByteReaderTrait, ZSeekFrom};
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
@@ -16,7 +16,8 @@ use crate::gainmap::{
     JPEG_XMP_PREFIX, MPF_APP2_SEGMENT_LEN, build_mpf_app2_segment, extract_jpeg_gain_map,
     parse_iso_21496_1, scan_jpeg_metadata, xmp_indicates_gain_map,
 };
-use crate::{ContainerKind, DecodedImage, preflight};
+use crate::preflight::{self, JpegPreflightHints};
+use crate::{ContainerKind, DecodedImage};
 
 /// Maximum JPEG marker segment payload length (excluding the 2-byte marker and 2-byte length).
 const JPEG_MAX_SEGMENT_PAYLOAD: usize = 65_533;
@@ -44,19 +45,137 @@ pub struct JpegMetadata<'a> {
     pub gain_map: Option<&'a GainMap>,
 }
 
+/// Direct in-memory [`ZByteReaderTrait`] adapter that intentionally omits `std::io::BufRead` and
+/// `std::io::Seek`.
+///
+/// Under `zune-core 0.5`'s `std` feature, `ZCursor` implements `BufRead + Seek` and therefore
+/// hits the blanket `ZByteReaderTrait` impl (a `while` loop around `io::Read::read`, dynamic-size
+/// `memcpy`, `io::Seek` rewind on short reads, and `io::Error` conversion on every Huffman refill).
+/// Implementing `ZByteReaderTrait` directly lets fixed-size reads fold to a single bounds-checked
+/// load and avoids `pos + len` overflow or 32-bit `u64 as usize` truncation on seeks.
+struct SliceZReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SliceZReader<'a> {
+    #[inline(always)]
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+impl ZByteReaderTrait for SliceZReader<'_> {
+    #[inline(always)]
+    fn read_byte_no_error(&mut self) -> u8 {
+        if let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            b
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
+        self.peek_exact_bytes(buf)?;
+        self.pos += buf.len();
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
+        let n = self.peek_bytes(buf)?;
+        self.pos += n;
+        Ok(n)
+    }
+
+    #[inline(always)]
+    fn peek_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
+        let rem = self.bytes.get(self.pos..).unwrap_or(&[]);
+        let len = buf.len();
+        if let Some(src) = rem.get(..len) {
+            buf.copy_from_slice(src);
+            Ok(len)
+        } else {
+            let n = rem.len();
+            buf[..n].copy_from_slice(rem);
+            Ok(n)
+        }
+    }
+
+    #[inline(always)]
+    fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
+        let len = buf.len();
+        if let Some(rem) = self.bytes.get(self.pos..)
+            && let Some(src) = rem.get(..len)
+        {
+            buf.copy_from_slice(src);
+            Ok(())
+        } else {
+            let avail = self.bytes.len().saturating_sub(self.pos);
+            Err(ZByteIoError::NotEnoughBytes(avail, len))
+        }
+    }
+
+    #[inline(always)]
+    fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
+        let (base, offset) = match from {
+            ZSeekFrom::Start(n) => {
+                let pos =
+                    usize::try_from(n).map_err(|_| ZByteIoError::SeekError("Seek overflow"))?;
+                self.pos = pos;
+                return Ok(n);
+            }
+            ZSeekFrom::End(n) => (self.bytes.len(), n),
+            ZSeekFrom::Current(n) => (self.pos, n),
+        };
+        let off = isize::try_from(offset).map_err(|_| ZByteIoError::SeekError("Seek overflow"))?;
+        match base.checked_add_signed(off) {
+            Some(n) => {
+                self.pos = n;
+                Ok(n as u64)
+            }
+            None => Err(ZByteIoError::SeekError("Seek out of bounds")),
+        }
+    }
+
+    #[inline(always)]
+    fn is_eof(&mut self) -> Result<bool, ZByteIoError> {
+        Ok(self.pos >= self.bytes.len())
+    }
+
+    #[inline(always)]
+    fn z_position(&mut self) -> Result<u64, ZByteIoError> {
+        Ok(self.pos as u64)
+    }
+
+    fn read_remaining(&mut self, sink: &mut Vec<u8>) -> Result<usize, ZByteIoError> {
+        let rem = self.bytes.get(self.pos..).unwrap_or(&[]);
+        sink.extend_from_slice(rem);
+        self.pos += rem.len();
+        Ok(rem.len())
+    }
+}
+
 /// Decode a JPEG image using `zune-jpeg 0.5` gated by [`preflight::check_container_preflight`]
 /// (`B2`, `B3`, `B5`, `B10`) and exact [`ResourceBudget`] memory verification before pixel alloc.
 pub fn decode_jpeg(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
-    let report = preflight::check_container_preflight(src, budget)?;
-    decode_jpeg_preflighted(src, budget, &report)
+    let (report, hints) = preflight::check_container_preflight_with_hints(src, budget)?;
+    decode_jpeg_preflighted(src, budget, &report, hints.jpeg)
 }
 
 pub(crate) fn decode_jpeg_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &preflight::PreflightReport,
+    hints: JpegPreflightHints,
 ) -> ImgResult<DecodedImage> {
-    let meta_scan = scan_jpeg_metadata(src, budget)?;
+    let meta_scan = if hints.scanned {
+        hints.to_meta_scan(src)
+    } else {
+        scan_jpeg_metadata(src, budget)?
+    };
     let primary_src = &src[..meta_scan.eoi_end];
 
     let options = DecoderOptions::new_safe()
@@ -64,16 +183,18 @@ pub(crate) fn decode_jpeg_preflighted(
         .set_max_height(budget.max_height as usize)
         .jpeg_set_max_scans(budget.max_scans as usize);
 
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(primary_src), options);
+    let mut decoder = JpegDecoder::new_with_options(SliceZReader::new(primary_src), options);
     decoder
         .decode_headers()
         .map_err(|e| map_jpeg_error(e, budget))?;
 
-    let info = decoder.info().ok_or_else(|| {
+    let (raw_w, raw_h) = decoder.dimensions().ok_or_else(|| {
         ImgError::malformed("JPEG headers unavailable after decode_headers", None)
     })?;
-    let width = u32::from(info.width);
-    let height = u32::from(info.height);
+    let width = u32::try_from(raw_w)
+        .map_err(|_| ImgError::overflow("jpeg_width", Some(raw_w as u64), None))?;
+    let height = u32::try_from(raw_h)
+        .map_err(|_| ImgError::overflow("jpeg_height", Some(raw_h as u64), None))?;
     budget.check_dimensions(width, height)?;
 
     let input_cs = decoder.input_colorspace().unwrap_or(ColorSpace::YCbCr);
@@ -186,14 +307,18 @@ pub fn embed_jpeg_metadata(
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
     budget.validate()?;
-    let report = preflight::check_container_preflight(jpeg, budget)?;
+    let (report, hints) = preflight::check_container_preflight_with_hints(jpeg, budget)?;
     if report.container != ContainerKind::Jpeg {
         return Err(ImgError::malformed(
             format!("expected JPEG container, got {:?}", report.container),
             Some(0),
         ));
     }
-    let scan = scan_jpeg_metadata(jpeg, budget)?;
+    let scan = if hints.jpeg.scanned {
+        hints.jpeg.to_meta_scan(jpeg)
+    } else {
+        scan_jpeg_metadata(jpeg, budget)?
+    };
     let primary = &jpeg[..scan.eoi_end];
 
     let mut new_meta_bytes = 0u64;
@@ -1607,5 +1732,94 @@ mod encoder {
             assert_eq!(coeff_bits(1023), (10, 1023));
             assert_eq!(coeff_bits(-1023), (10, 0));
         }
+    }
+}
+
+#[cfg(test)]
+mod slice_zreader_tests {
+    use super::*;
+    use zune_core::bytestream::ZCursor;
+
+    #[test]
+    fn slice_zreader_matches_zcursor_and_handles_boundaries() {
+        let data = b"\xFF\xD8\x11\x22\x33\x44\xFF\xD9";
+        let mut s = SliceZReader::new(data);
+        let mut z = ZCursor::new(data.as_slice());
+
+        assert_eq!(s.is_eof().unwrap(), z.is_eof().unwrap());
+        assert_eq!(s.read_byte_no_error(), z.read_byte_no_error());
+        assert_eq!(s.z_position().unwrap(), z.z_position().unwrap());
+
+        let (mut sb, mut zb) = ([0u8; 4], [0u8; 4]);
+        s.peek_exact_bytes(&mut sb).unwrap();
+        z.peek_exact_bytes(&mut zb).unwrap();
+        assert_eq!(sb, zb);
+        assert_eq!(s.z_position().unwrap(), 1);
+
+        s.read_exact_bytes(&mut sb).unwrap();
+        z.read_exact_bytes(&mut zb).unwrap();
+        assert_eq!(sb, zb);
+        assert_eq!(s.z_position().unwrap(), 5);
+
+        // Short exact read/peek must leave position unchanged and report (avail, requested).
+        assert!(matches!(
+            s.peek_exact_bytes(&mut sb),
+            Err(ZByteIoError::NotEnoughBytes(3, 4))
+        ));
+        assert!(matches!(
+            s.read_exact_bytes(&mut sb),
+            Err(ZByteIoError::NotEnoughBytes(3, 4))
+        ));
+        assert!(matches!(
+            z.read_exact_bytes(&mut zb),
+            Err(ZByteIoError::NotEnoughBytes(3, 4))
+        ));
+        assert_eq!(s.z_position().unwrap(), z.z_position().unwrap());
+
+        // Short peek_bytes / read_bytes and EOF read_byte_no_error.
+        let (mut sp, mut zp) = ([0xAAu8; 4], [0xAAu8; 4]);
+        assert_eq!(s.peek_bytes(&mut sp).unwrap(), 3);
+        assert_eq!(z.peek_bytes(&mut zp).unwrap(), 3);
+        assert_eq!(sp, zp);
+        assert_eq!(s.read_bytes(&mut sp).unwrap(), 3);
+        assert_eq!(z.read_bytes(&mut zp).unwrap(), 3);
+        assert!(s.is_eof().unwrap());
+        assert_eq!(s.read_byte_no_error(), z.read_byte_no_error());
+        assert_eq!(s.z_position().unwrap(), z.z_position().unwrap());
+
+        // Seek Start / Current / End / negative / past-EOF + read_remaining.
+        assert_eq!(
+            s.z_seek(ZSeekFrom::End(-2)).unwrap(),
+            z.z_seek(ZSeekFrom::End(-2)).unwrap()
+        );
+        assert_eq!(
+            s.z_seek(ZSeekFrom::Current(-1)).unwrap(),
+            z.z_seek(ZSeekFrom::Current(-1)).unwrap()
+        );
+        assert!(s.z_seek(ZSeekFrom::Current(-100)).is_err());
+        assert!(z.z_seek(ZSeekFrom::Current(-100)).is_err());
+        assert_eq!(s.z_position().unwrap(), z.z_position().unwrap());
+
+        let (mut sr, mut zr) = (Vec::new(), Vec::new());
+        assert_eq!(
+            s.read_remaining(&mut sr).unwrap(),
+            z.read_remaining(&mut zr).unwrap()
+        );
+        assert_eq!(sr, zr);
+
+        // Past-EOF (including usize::MAX) must not overflow on reads/peeks/seeks.
+        assert_eq!(
+            s.z_seek(ZSeekFrom::Start(usize::MAX as u64)).unwrap(),
+            usize::MAX as u64
+        );
+        assert!(s.is_eof().unwrap());
+        assert_eq!(s.read_byte_no_error(), 0);
+        assert_eq!(s.read_bytes(&mut sp).unwrap(), 0);
+        assert!(matches!(
+            s.read_exact_bytes(&mut sp),
+            Err(ZByteIoError::NotEnoughBytes(0, 4))
+        ));
+        assert_eq!(s.read_remaining(&mut sr).unwrap(), 0);
+        assert!(s.z_seek(ZSeekFrom::Current(1)).is_err());
     }
 }

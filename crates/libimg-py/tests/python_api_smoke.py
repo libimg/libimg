@@ -44,6 +44,14 @@ _RELEASE_BUFFER = ctypes.pythonapi.PyBuffer_Release
 _RELEASE_BUFFER.argtypes = [ctypes.POINTER(PyBuffer)]
 _RELEASE_BUFFER.restype = None
 
+_SEQ_CHECK = ctypes.pythonapi.PySequence_Check
+_SEQ_CHECK.argtypes = [ctypes.py_object]
+_SEQ_CHECK.restype = ctypes.c_int
+
+_SEQ_GET_ITEM = ctypes.pythonapi.PySequence_GetItem
+_SEQ_GET_ITEM.argtypes = [ctypes.py_object, ctypes.c_ssize_t]
+_SEQ_GET_ITEM.restype = ctypes.py_object
+
 
 def assert_raises(exc_type, fn, *args, **kwargs):
     try:
@@ -776,8 +784,19 @@ def test_m9_sequences(fixtures: Path) -> None:
     assert seq[0].delay_ms == 40 and seq[1].delay_ms == 80
     assert seq[-1].delay_ms == 80 and seq[-2].delay_ms == 40
     assert [f.delay_ms for f in seq] == [40, 80]
+    assert [f.delay_ms for f in reversed(seq)] == [80, 40]
+    assert [f.delay_ms for f in libimg.ImageSequence(seq)] == [40, 80]
     assert_raises(IndexError, lambda: seq[2])
     assert_raises(IndexError, lambda: seq[-3])
+    # Direct C-API `PySequence_GetItem` must not double-add `len` on negative indices.
+    assert _SEQ_CHECK(seq) == 1
+    assert _SEQ_GET_ITEM(seq, 0).delay_ms == 40
+    assert _SEQ_GET_ITEM(seq, 1).delay_ms == 80
+    assert _SEQ_GET_ITEM(seq, -1).delay_ms == 80
+    assert _SEQ_GET_ITEM(seq, -2).delay_ms == 40
+    assert_raises(IndexError, _SEQ_GET_ITEM, seq, 2)
+    assert_raises(IndexError, _SEQ_GET_ITEM, seq, -3)
+    assert_raises(IndexError, _SEQ_GET_ITEM, seq, -4)
     assert_raises(AttributeError, setattr, seq, "width", 1)
     assert "ImageSequence(" in repr(seq)
 

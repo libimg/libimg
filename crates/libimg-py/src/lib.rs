@@ -24,7 +24,7 @@ use ::libimg::{
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBytes, PyDict, PyIterator, PyList};
 
 mod buffer;
 mod convert;
@@ -859,7 +859,12 @@ impl PyImageFrame {
 }
 
 /// Immutable multi-frame animation or multi-page image sequence.
-#[pyclass(name = "ImageSequence", module = "libimg", frozen, sequence)]
+// Intentionally omit PyO3's `sequence` option: PyO3 still populates `Py_sq_item` (via
+// `get_sequence_item_from_mapping`, so `PySequence_Check` and iteration work), while keeping
+// `Py_mp_length` instead of `Py_sq_length` so CPython's `PySequence_GetItem` does not add `len`
+// to negative indices a first time before `__getitem__` normalizes them. `__reversed__` below
+// preserves `reversed(seq)` without requiring `Py_sq_length`.
+#[pyclass(name = "ImageSequence", module = "libimg", frozen)]
 #[derive(Debug, Clone)]
 pub struct PyImageSequence {
     width: u32,
@@ -1009,6 +1014,10 @@ impl PyImageSequence {
             .and_then(|i| self.frames.get(i))
             .cloned()
             .ok_or_else(|| PyIndexError::new_err("ImageSequence index out of range"))
+    }
+
+    fn __reversed__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        PyList::new(py, self.frames.iter().rev().cloned())?.try_iter()
     }
 
     fn __repr__(&self) -> String {

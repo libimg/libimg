@@ -56,7 +56,15 @@ fn profile_metadata_matches_enabled_features() {
         feature = "avif",
         feature = "farbfeld",
         feature = "dds",
-        feature = "psd"
+        feature = "psd",
+        feature = "webp",
+        feature = "gif",
+        feature = "qoi",
+        feature = "pnm",
+        feature = "png",
+        feature = "jpeg",
+        feature = "jpeg_encode",
+        feature = "frames"
     )) {
         assert_eq!(profile, "full_raw_hdr");
         assert!(codecs.contains(&"exr"));
@@ -68,11 +76,14 @@ fn profile_metadata_matches_enabled_features() {
             assert!(codecs.contains(&id), "missing {id} in full_raw_hdr");
         }
     } else if cfg!(all(
-        feature = "jpeg_encode",
         feature = "webp",
         feature = "gif",
         feature = "qoi",
-        feature = "pnm"
+        feature = "pnm",
+        feature = "png",
+        feature = "jpeg",
+        feature = "jpeg_encode",
+        feature = "frames"
     )) {
         assert_eq!(profile, "web_default");
         assert!(codecs.contains(&"png"));
@@ -875,11 +886,33 @@ fn develop_camera_raw_to_rgba8_decodes_and_enforces_budget() {
 
 #[test]
 fn minimal_profile_excludes_frames_feature() {
-    #[cfg(all(feature = "minimal", not(feature = "web_default")))]
-    {
-        assert_eq!(active_profile_name(), "minimal");
-        const { assert!(!cfg!(feature = "frames")) };
-    }
+    // Verify the `minimal` feature definition itself stays isolated from `frames` while still
+    // allowing callers to compile `--no-default-features --features minimal,frames`.
+    let manifest = include_str!("../Cargo.toml");
+    let (_, after_key) = manifest
+        .split_once("\nminimal = [")
+        .expect("libimg-wasm Cargo.toml must define `minimal` feature");
+    let (minimal_list, _) = after_key
+        .split_once(']')
+        .expect("`minimal` feature array must be closed");
+    assert!(
+        !minimal_list.contains("\"frames\"")
+            && !minimal_list.contains("\"web_default\"")
+            && !minimal_list.contains("\"full_raw_hdr\""),
+        "minimal feature must not enable frames: [{minimal_list}]"
+    );
+    #[cfg(all(
+        feature = "minimal",
+        not(all(
+            feature = "webp",
+            feature = "gif",
+            feature = "qoi",
+            feature = "pnm",
+            feature = "jpeg_encode",
+            feature = "frames"
+        ))
+    ))]
+    assert_eq!(active_profile_name(), "minimal");
     #[cfg(feature = "web_default")]
     const {
         assert!(cfg!(feature = "frames"));
@@ -1106,4 +1139,122 @@ fn frames_tiff_multipage_roundtrip() {
         (4, 3)
     );
     assert_eq!(rt.frames_slice()[1].rgba_slice(), p1.as_slice());
+}
+
+#[cfg(all(feature = "frames", feature = "png"))]
+#[test]
+fn frames_decode_non_rgba8_rgb8_and_rgba16_enforces_step_budget() {
+    use libimg_codec::{
+        CodecFormat, DecodedImage, FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount,
+        decode_frames, encode_frames,
+    };
+    use libimg_core::{DecodeCapabilities, ImageSpec, PixelFormat};
+    use libimg_wasm::decode_frames_raw;
+
+    let (w, h) = (16u32, 16u32);
+    let px = (w * h) as usize;
+    let strict = ResourceBudget::strict();
+
+    // 1. 2-frame RGB8 APNG: exercises non-inplace conversion and `held + rgba_len` peak check.
+    //    Frame 0: held = 2*768 = 1536, peak = 2560.
+    //    Frame 1: held = 1024 + 768 = 1792, peak = 2816 (decode_frames needs 2496).
+    let rgb0: Vec<u8> = (0..px)
+        .flat_map(|i| [(i * 3) as u8, (i * 5 + 1) as u8, (i * 7 + 2) as u8])
+        .collect();
+    let rgb1: Vec<u8> = (0..px)
+        .flat_map(|i| [(255 - i) as u8, (i * 11) as u8, (i * 13) as u8])
+        .collect();
+    let make_frame = |fmt: PixelFormat, data: Vec<u8>, delay_ms: u32| {
+        let spec = ImageSpec::new(w, h, fmt).unwrap();
+        let img = DecodedImage::new(spec, DecodeCapabilities::default(), data).unwrap();
+        ImageFrame::new(img)
+            .with_delay_ms(delay_ms)
+            .with_disposal(FrameDisposal::None)
+            .with_blend(FrameBlend::Source)
+    };
+    let rgb_seq = ImageSequence::new(
+        w,
+        h,
+        vec![
+            make_frame(PixelFormat::RGB8, rgb0.clone(), 30),
+            make_frame(PixelFormat::RGB8, rgb1.clone(), 60),
+        ],
+    )
+    .unwrap()
+    .with_loop_count(LoopCount::Finite(2));
+    let rgb_apng = encode_frames(&rgb_seq, CodecFormat::Png).unwrap();
+
+    let rgb_peak = (px * 4 + px * 3 + px * 4) as u64; // 2816
+    let mut rgb_tight = strict.clone();
+    rgb_tight.max_live_bytes = rgb_peak - 1;
+    let raw_rgb = decode_frames(&rgb_apng, &rgb_tight).expect("codec decode fits below peak");
+    assert_eq!(raw_rgb.frames[0].image.spec.format, PixelFormat::RGB8);
+    assert_eq!(raw_rgb.frames[1].image.spec.format, PixelFormat::RGB8);
+    let rgb_tight_json = serde_json::to_string(&rgb_tight).unwrap();
+    let err = decode_frames_raw(&rgb_apng, Some(&rgb_tight_json)).unwrap_err();
+    assert_eq!(err.code, "BUDGET_EXCEEDED");
+    assert_eq!(err.kind, Some(BudgetKind::LiveBytes));
+
+    rgb_tight.max_live_bytes = rgb_peak;
+    let rgb_ok_json = serde_json::to_string(&rgb_tight).unwrap();
+    let rt_rgb = decode_frames_raw(&rgb_apng, Some(&rgb_ok_json)).unwrap();
+    assert_eq!(rt_rgb.len(), 2);
+    assert_eq!(rt_rgb.loop_count(), Some(2));
+    let exp_rgb0: Vec<u8> = rgb0
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b]| [r, g, b, 255])
+        .collect();
+    let exp_rgb1: Vec<u8> = rgb1
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b]| [r, g, b, 255])
+        .collect();
+    assert_eq!(rt_rgb.frames_slice()[0].rgba_slice(), exp_rgb0.as_slice());
+    assert_eq!(rt_rgb.frames_slice()[1].rgba_slice(), exp_rgb1.as_slice());
+
+    // 2. 2-frame RGBA16 APNG: exercises `step_budget.max_live_bytes = max_live_bytes - held`
+    //    inside `decoded_to_rgba8_bytes` (which checks `rgba_f32_bytes = px * 16 = 4096`).
+    //    Frame 0: held = 2*2048 = 4096, peak = 5120, held + rgba_f32 = 8192
+    //    (decode_frames needs 6656; passing un-subtracted `budget` would wrongly allow 8191).
+    let u8_f0: Vec<u8> = (0..px * 4).map(|i| (i * 17) as u8).collect();
+    let u8_f1: Vec<u8> = (0..px * 4).map(|i| (i * 29 + 3) as u8).collect();
+    let to_u16_ne = |src: &[u8]| -> Vec<u8> {
+        src.iter()
+            .flat_map(|&v| (u16::from(v) * 257).to_ne_bytes())
+            .collect()
+    };
+    let rgba16_seq = ImageSequence::new(
+        w,
+        h,
+        vec![
+            make_frame(PixelFormat::RGBA16, to_u16_ne(&u8_f0), 25),
+            make_frame(PixelFormat::RGBA16, to_u16_ne(&u8_f1), 50),
+        ],
+    )
+    .unwrap()
+    .with_loop_count(LoopCount::Infinite);
+    let rgba16_apng = encode_frames(&rgba16_seq, CodecFormat::Png).unwrap();
+
+    let rgba16_step_peak = (2 * px * 8 + px * 16) as u64; // 8192
+    let mut rgba16_tight = strict.clone();
+    rgba16_tight.max_live_bytes = rgba16_step_peak - 1;
+    let raw_16 = decode_frames(&rgba16_apng, &rgba16_tight)
+        .expect("codec decode fits below held + rgba_f32_bytes");
+    assert_eq!(raw_16.frames[0].image.spec.format, PixelFormat::RGBA16);
+    assert_eq!(raw_16.frames[1].image.spec.format, PixelFormat::RGBA16);
+    let rgba16_tight_json = serde_json::to_string(&rgba16_tight).unwrap();
+    let err = decode_frames_raw(&rgba16_apng, Some(&rgba16_tight_json)).unwrap_err();
+    assert_eq!(err.code, "BUDGET_EXCEEDED");
+    assert_eq!(err.kind, Some(BudgetKind::LiveBytes));
+
+    rgba16_tight.max_live_bytes = rgba16_step_peak;
+    let rgba16_ok_json = serde_json::to_string(&rgba16_tight).unwrap();
+    let rt_16 = decode_frames_raw(&rgba16_apng, Some(&rgba16_ok_json)).unwrap();
+    assert_eq!(rt_16.len(), 2);
+    assert_eq!(rt_16.loop_count(), None);
+    assert_eq!(rt_16.frames_slice()[0].rgba_slice(), u8_f0.as_slice());
+    assert_eq!(rt_16.frames_slice()[1].rgba_slice(), u8_f1.as_slice());
 }

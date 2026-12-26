@@ -175,32 +175,64 @@ pub(crate) fn decode_png_preflighted(
         .ok_or_else(|| ImgError::overflow("png_peak_bytes", Some(out_buf_bytes as u64), None))?;
     budget.check_alloc_bytes(peak_with_scratch)?;
 
-    let mut raw = vec![0u8; out_buf_bytes];
-    let out_info = reader
-        .next_frame(&mut raw)
-        .map_err(|err| map_png_error(err, budget.max_live_bytes))?;
-    let frame_bytes = out_info.buffer_size();
-    raw.truncate(frame_bytes);
-
     let expected = spec.buffer_bytes()?;
-    if raw.len() != expected {
-        return Err(ImgError::malformed_bounds(
-            "decoded PNG frame byte length mismatch",
-            None,
-            expected as u64,
-            raw.len() as u64,
-        ));
-    }
-
-    // PNG stores 16-bit samples big-endian; normalize in-place to native-endian `u16`
-    // matching `TileData::U16` without allocating a second full-frame buffer.
-    if sample_type == SampleType::U16 {
-        for pair in raw.as_chunks_mut::<2>().0 {
-            let val = u16::from_be_bytes([pair[0], pair[1]]);
-            pair.copy_from_slice(&val.to_ne_bytes());
+    let interlaced = reader.info().interlaced;
+    // PNG stores 16-bit samples big-endian; normalize to native-endian `u16` matching
+    // `TileData::U16`. For non-interlaced 16-bit frames, stream rows into an unzeroed
+    // `Vec::with_capacity(expected)` and byte-swap each row while hot in L1 cache (avoiding both
+    // a full-frame zero-fill and a second cold-cache pass); `next_row()` returning `Ok(None)`
+    // still invokes `finish_decoding()` to flush and validate the remaining IDAT stream/CRC.
+    let data = if sample_type == SampleType::U16 && !interlaced && out_buf_bytes == expected {
+        let mut raw = Vec::with_capacity(expected);
+        while let Some(row) = reader
+            .next_row()
+            .map_err(|err| map_png_error(err, budget.max_live_bytes))?
+        {
+            let row_data = row.data();
+            let start = raw.len();
+            let next_len = start.saturating_add(row_data.len());
+            if next_len > expected {
+                return Err(ImgError::malformed_bounds(
+                    "decoded PNG frame byte length mismatch",
+                    None,
+                    expected as u64,
+                    next_len as u64,
+                ));
+            }
+            raw.extend_from_slice(row_data);
+            swap_u16_be_to_ne(&mut raw[start..]);
         }
-    }
-    let data = raw;
+        if raw.len() != expected {
+            return Err(ImgError::malformed_bounds(
+                "decoded PNG frame byte length mismatch",
+                None,
+                expected as u64,
+                raw.len() as u64,
+            ));
+        }
+        raw
+    } else {
+        let mut raw = vec![0u8; out_buf_bytes];
+        let out_info = reader
+            .next_frame(&mut raw)
+            .map_err(|err| map_png_error(err, budget.max_live_bytes))?;
+        let frame_bytes = out_info.buffer_size();
+        raw.truncate(frame_bytes);
+
+        if raw.len() != expected {
+            return Err(ImgError::malformed_bounds(
+                "decoded PNG frame byte length mismatch",
+                None,
+                expected as u64,
+                raw.len() as u64,
+            ));
+        }
+
+        if sample_type == SampleType::U16 {
+            swap_u16_be_to_ne(&mut raw);
+        }
+        raw
+    };
 
     let capabilities = DecodeCapabilities {
         seek_tier: SeekTier::TierCSequential,
@@ -511,10 +543,7 @@ pub fn decode_png_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<Image
         }
         let frame_src = &mut scratch[..got];
         if sample_type == SampleType::U16 {
-            for pair in frame_src.as_chunks_mut::<2>().0 {
-                let val = u16::from_be_bytes([pair[0], pair[1]]);
-                pair.copy_from_slice(&val.to_ne_bytes());
-            }
+            swap_u16_be_to_ne(frame_src);
         }
 
         let is_last = idx + 1 == apng.frames.len();
@@ -1239,9 +1268,171 @@ fn inflate_png_iccp_payload(
     Ok(out)
 }
 
+/// Convert big-endian `u16` sample pairs in `buf` to native endianness in place using 8-byte SWAR.
+#[inline]
+fn swap_u16_be_to_ne(buf: &mut [u8]) {
+    #[cfg(target_endian = "little")]
+    {
+        let (chunks, rem) = buf.as_chunks_mut::<8>();
+        for chunk in chunks {
+            let v = u64::from_ne_bytes(*chunk);
+            let swapped = ((v & 0x00FF_00FF_00FF_00FF) << 8) | ((v & 0xFF00_FF00_FF00_FF00) >> 8);
+            *chunk = swapped.to_ne_bytes();
+        }
+        for pair in rem.as_chunks_mut::<2>().0 {
+            pair.swap(0, 1);
+        }
+    }
+    #[cfg(target_endian = "big")]
+    let _ = buf;
+}
+
 pub(crate) fn map_png_encode_error(err: png::EncodingError) -> ImgError {
     match err {
         png::EncodingError::IoError(io_err) => io_err.into(),
         other => ImgError::malformed(other.to_string(), None),
+    }
+}
+
+#[cfg(test)]
+mod u16_decode_tests {
+    use super::*;
+
+    #[test]
+    fn swap_u16_be_to_ne_matches_scalar_for_all_tail_lengths() {
+        for len in [0usize, 2, 4, 6, 8, 10, 12, 14, 16, 18, 30] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 37 + 0x13) as u8).collect();
+            let mut expected = src.clone();
+            for pair in expected.as_chunks_mut::<2>().0 {
+                let val = u16::from_be_bytes(*pair);
+                *pair = val.to_ne_bytes();
+            }
+            let mut actual = src;
+            swap_u16_be_to_ne(&mut actual);
+            assert_eq!(actual, expected, "len={len}");
+        }
+    }
+
+    #[test]
+    fn decode_png_u16_streaming_odd_widths_and_corrupt_idat_crc() {
+        let budget = ResourceBudget::default();
+        let rgb16 =
+            PixelFormat::new(ChannelLayout::Rgb, SampleType::U16, BitDepth::B16, false).unwrap();
+        for (w, h, fmt) in [
+            (1, 1, PixelFormat::GRAY16),
+            (3, 5, PixelFormat::GRAY16),
+            (1, 3, rgb16),
+            (3, 4, rgb16),
+            (5, 3, PixelFormat::RGBA16),
+            (9, 7, rgb16),
+        ] {
+            let spec = ImageSpec::new(w, h, fmt).unwrap();
+            let n_samples = spec.buffer_bytes().unwrap() / 2;
+            let data: Vec<u8> = (0..n_samples)
+                .flat_map(|i| ((i as u16).wrapping_mul(0x0107).wrapping_add(0x00A5)).to_ne_bytes())
+                .collect();
+            let encoded = encode_png(&spec, &data).unwrap();
+            let decoded = decode_png(&encoded, &budget).unwrap();
+            assert_eq!(decoded.spec.format, fmt);
+            assert_eq!(decoded.data, data, "{w}x{h} {fmt:?}");
+            assert_eq!(decoded.data.capacity(), data.len());
+
+            // Flip the final IDAT chunk's CRC byte and ensure `next_row()` flushing still rejects.
+            let mut corrupt = encoded.clone();
+            let mut pos = 8usize;
+            let mut last_idat_crc = None;
+            while pos + 12 <= corrupt.len() {
+                let len = u32::from_be_bytes(corrupt[pos..pos + 4].try_into().unwrap()) as usize;
+                if &corrupt[pos + 4..pos + 8] == b"IDAT" {
+                    last_idat_crc = Some(pos + 8 + len);
+                }
+                pos += 12 + len;
+            }
+            let crc_off = last_idat_crc.expect("encoded PNG must contain IDAT");
+            corrupt[crc_off] ^= 0x01;
+            assert!(
+                decode_png(&corrupt, &budget).is_err(),
+                "corrupt IDAT CRC must fail for {w}x{h} {fmt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_png_u16_interlaced_adam7_fallback_roundtrip() {
+        // Build a minimal 3x3 RGB16 Adam7-interlaced PNG using `flate2` to exercise the
+        // non-streaming `next_frame` + `swap_u16_be_to_ne` path.
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            let mut crc = flate2::Crc::new();
+            crc.update(&out[start..]);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+
+        let (w, h) = (3usize, 3usize);
+        let px = |x: usize, y: usize| -> [u16; 3] {
+            let base = ((y * w + x) as u16) * 0x1111;
+            [
+                base.wrapping_add(0x0102),
+                base.wrapping_add(0x0304),
+                base.wrapping_add(0x0506),
+            ]
+        };
+        let passes = [
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ];
+        let mut raw_stream = Vec::new();
+        for (x0, y0, dx, dy) in passes {
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            for y in (y0..h).step_by(dy) {
+                raw_stream.push(0); // filter None
+                for x in (x0..w).step_by(dx) {
+                    for s in px(x, y) {
+                        raw_stream.extend_from_slice(&s.to_be_bytes());
+                    }
+                }
+            }
+        }
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+        z.write_all(&raw_stream).unwrap();
+        let idat = z.finish().unwrap();
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[16, 2, 0, 0, 1]); // 16-bit RGB, Adam7
+
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        push_chunk(&mut png_bytes, b"IHDR", &ihdr);
+        push_chunk(&mut png_bytes, b"IDAT", &idat);
+        push_chunk(&mut png_bytes, b"IEND", &[]);
+
+        let decoded = decode_png(&png_bytes, &ResourceBudget::default()).unwrap();
+        let mut expected = Vec::with_capacity(w * h * 6);
+        for y in 0..h {
+            for x in 0..w {
+                for s in px(x, y) {
+                    expected.extend_from_slice(&s.to_ne_bytes());
+                }
+            }
+        }
+        let rgb16 =
+            PixelFormat::new(ChannelLayout::Rgb, SampleType::U16, BitDepth::B16, false).unwrap();
+        assert_eq!(decoded.spec.format, rgb16);
+        assert_eq!(decoded.data, expected);
     }
 }

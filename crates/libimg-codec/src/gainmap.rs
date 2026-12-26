@@ -623,13 +623,19 @@ pub(crate) fn find_mpf_gain_map_secondary<'a>(
 
 /// Borrowed metadata segments discovered in a single JPEG bitstream (up to its `EOI`).
 #[cfg(feature = "jpeg")]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct JpegMetaScan<'a> {
     pub exif: Option<&'a [u8]>,
     pub iso_21496: Option<&'a [u8]>,
     pub gain_map_xmp: Option<&'a [u8]>,
     pub mpf: Option<(&'a [u8], u64)>,
     pub eoi_end: usize,
+}
+
+#[cfg(all(test, feature = "jpeg"))]
+thread_local! {
+    pub(crate) static JPEG_META_SCAN_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Scan a JPEG bitstream's markers up to its primary `EOI`, recording borrowed APP1/APP2
@@ -639,6 +645,8 @@ pub(crate) fn scan_jpeg_metadata<'a>(
     src: &'a [u8],
     budget: &ResourceBudget,
 ) -> ImgResult<JpegMetaScan<'a>> {
+    #[cfg(test)]
+    JPEG_META_SCAN_CALLS.with(|c| c.set(c.get() + 1));
     if src.len() < 4 || src[0] != 0xFF || src[1] != 0xD8 {
         return Err(ImgError::malformed("JPEG missing SOI marker", Some(0)));
     }
@@ -723,35 +731,14 @@ pub(crate) fn scan_jpeg_metadata<'a>(
         pos = payload_end;
         if marker == 0xDA {
             // Skip entropy-coded scan data until the next non-stuffed, non-RST marker.
-            let mut found = false;
-            while pos + 1 < src.len() {
-                if src[pos] != 0xFF {
-                    pos += 1;
-                    continue;
-                }
-                let ff_start = pos;
-                let mut k = pos + 1;
-                while k < src.len() && src[k] == 0xFF {
-                    k += 1;
-                }
-                if k >= src.len() {
-                    break;
-                }
-                let next = src[k];
-                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
-                    pos = k + 1;
-                    continue;
-                }
-                pos = ff_start;
-                found = true;
-                break;
-            }
-            if !found {
+            let Some((rel, true)) = crate::preflight::skip_jpeg_entropy_to_marker(&src[pos..])
+            else {
                 return Err(ImgError::malformed(
                     "truncated JPEG entropy scan missing EOI",
                     Some(src.len() as u64),
                 ));
-            }
+            };
+            pos += rel;
         }
     }
     Err(ImgError::malformed(

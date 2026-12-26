@@ -65,12 +65,41 @@ pub(crate) struct PngPreflightHints {
     pub(crate) exif_span: Option<(usize, usize)>,
 }
 
+/// JPEG APP1/APP2 metadata spans and primary `EOI` offset captured during a decode-bound
+/// preflight pass so `decode_jpeg` and `embed_jpeg_metadata` avoid re-scanning entropy data.
+#[cfg(feature = "jpeg")]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct JpegPreflightHints {
+    pub(crate) scanned: bool,
+    pub(crate) exif_span: Option<(usize, usize)>,
+    pub(crate) iso_21496_span: Option<(usize, usize)>,
+    pub(crate) gain_map_xmp_span: Option<(usize, usize)>,
+    pub(crate) mpf_span: Option<(usize, usize)>,
+    pub(crate) eoi_end: usize,
+}
+
+#[cfg(feature = "jpeg")]
+impl JpegPreflightHints {
+    #[inline]
+    pub(crate) fn to_meta_scan(self, src: &[u8]) -> crate::gainmap::JpegMetaScan<'_> {
+        crate::gainmap::JpegMetaScan {
+            exif: self.exif_span.map(|(s, e)| &src[s..e]),
+            iso_21496: self.iso_21496_span.map(|(s, e)| &src[s..e]),
+            gain_map_xmp: self.gain_map_xmp_span.map(|(s, e)| &src[s..e]),
+            mpf: self.mpf_span.map(|(s, e)| (&src[s..e], s as u64)),
+            eoi_end: self.eoi_end,
+        }
+    }
+}
+
 /// Internal side-channel captured only by decode-bound preflight (`check_container_preflight_with_hints`).
 /// Standalone [`check_container_preflight`] / `probe` passes `None` and stays zero-allocation.
 #[derive(Debug, Default)]
 pub(crate) struct PreflightHints {
     #[cfg(feature = "png")]
     pub(crate) png: PngPreflightHints,
+    #[cfg(feature = "jpeg")]
+    pub(crate) jpeg: JpegPreflightHints,
     #[cfg(feature = "raw")]
     pub(crate) tiff_is_camera_raw: bool,
 }
@@ -124,7 +153,7 @@ fn check_container_prefix_preflight_inner(
 ) -> ImgResult<PreflightReport> {
     #[cfg(test)]
     PREFLIGHT_CALLS.with(|c| c.set(c.get() + 1));
-    #[cfg(not(any(feature = "png", feature = "raw")))]
+    #[cfg(not(any(feature = "png", feature = "jpeg", feature = "raw")))]
     let _ = hints;
     budget.validate()?;
     if src.is_empty() {
@@ -147,6 +176,9 @@ fn check_container_prefix_preflight_inner(
         }
         #[cfg(not(feature = "png"))]
         ContainerKind::Png => preflight_png(src, is_complete, budget),
+        #[cfg(feature = "jpeg")]
+        ContainerKind::Jpeg => preflight_jpeg(src, is_complete, budget, hints.map(|h| &mut h.jpeg)),
+        #[cfg(not(feature = "jpeg"))]
         ContainerKind::Jpeg => preflight_jpeg(src, is_complete, budget),
         ContainerKind::Tiff => {
             let report = preflight_tiff(src, is_complete, budget)?;
@@ -905,10 +937,69 @@ fn validate_png_iccp_header(
     Ok(())
 }
 
+/// Return the index of the first `0xFF` byte in `bytes` using 16-byte SWAR (two `u64` lanes).
+#[inline]
+fn find_byte_ff(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let w0 = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        // `(!w).wrapping_sub(LO) & w & HI` sets bit 7 of the lowest `0xFF` byte and is zero when
+        // no byte is `0xFF`; `trailing_zeros() >> 3` returns its index on little-endian words.
+        let m0 = (!w0).wrapping_sub(LO) & w0 & HI;
+        let m1 = (!w1).wrapping_sub(LO) & w1 & HI;
+        if (m0 | m1) != 0 {
+            let off = if m0 != 0 {
+                (m0.trailing_zeros() >> 3) as usize
+            } else {
+                8 + (m1.trailing_zeros() >> 3) as usize
+            };
+            return Some(i * 16 + off);
+        }
+    }
+    let base = chunks.len() * 16;
+    tail.iter().position(|&b| b == 0xFF).map(|rel| base + rel)
+}
+
+/// Scan a JPEG byte-stuffed entropy slice for the next non-stuffed (`0x00`), non-RST
+/// (`0xD0..=0xD7`) marker prefix.
+///
+/// Returns `Some((ff_pos, true))` when a marker byte follows the `0xFF` fill run starting at
+/// `ff_pos`, `Some((ff_pos, false))` when a trailing run of `0xFF` bytes reaches EOF, or `None`
+/// if no marker prefix remains.
+pub(crate) fn skip_jpeg_entropy_to_marker(rem: &[u8]) -> Option<(usize, bool)> {
+    let mut idx = 0usize;
+    while idx < rem.len() {
+        let rel = find_byte_ff(&rem[idx..])?;
+        let ff_pos = idx + rel;
+        let mut after = ff_pos + 1;
+        while after < rem.len() && rem[after] == 0xFF {
+            after += 1;
+        }
+        if after >= rem.len() {
+            return Some((ff_pos, false));
+        }
+        let next_byte = rem[after];
+        if next_byte == 0x00 || (0xD0..=0xD7).contains(&next_byte) {
+            idx = after + 1;
+            continue;
+        }
+        return Some((ff_pos, true));
+    }
+    None
+}
+
 fn preflight_jpeg(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
+    #[cfg(feature = "jpeg")] mut hints: Option<&mut JpegPreflightHints>,
 ) -> ImgResult<PreflightReport> {
     let mut cur = SafeCursor::new(src);
     if cur.read_u8()? != 0xFF || cur.read_u8()? != 0xD8 {
@@ -1068,20 +1159,49 @@ fn preflight_jpeg(
             budget.check_metadata_bytes(metadata_bytes)?;
             if marker == 0xE1 {
                 let bytes = seg.peek_bytes(payload_len)?;
-                if orientation.is_none()
-                    && let Some(exif) = bytes.strip_prefix(crate::exif::JPEG_EXIF_PREFIX)
-                {
-                    orientation = crate::exif::parse_exif_orientation(exif, budget.max_ifd_entries);
-                } else if !has_gain_map
-                    && let Some(xmp) = bytes.strip_prefix(crate::gainmap::JPEG_XMP_PREFIX)
-                    && crate::gainmap::xmp_indicates_gain_map(xmp)
-                {
-                    has_gain_map = true;
+                if let Some(exif) = bytes.strip_prefix(crate::exif::JPEG_EXIF_PREFIX) {
+                    #[cfg(feature = "jpeg")]
+                    if let Some(h) = hints.as_deref_mut() {
+                        let start =
+                            seg.stream_offset() as usize + crate::exif::JPEG_EXIF_PREFIX.len();
+                        h.exif_span.get_or_insert((start, start + exif.len()));
+                    }
+                    if orientation.is_none() {
+                        orientation =
+                            crate::exif::parse_exif_orientation(exif, budget.max_ifd_entries);
+                    }
+                } else if let Some(xmp) = bytes.strip_prefix(crate::gainmap::JPEG_XMP_PREFIX) {
+                    #[cfg(feature = "jpeg")]
+                    let need_xmp_hint = hints
+                        .as_ref()
+                        .is_some_and(|h| h.gain_map_xmp_span.is_none());
+                    #[cfg(not(feature = "jpeg"))]
+                    let need_xmp_hint = false;
+                    if (!has_gain_map || need_xmp_hint)
+                        && crate::gainmap::xmp_indicates_gain_map(xmp)
+                    {
+                        has_gain_map = true;
+                        #[cfg(feature = "jpeg")]
+                        if let Some(h) = hints.as_deref_mut() {
+                            let start = seg.stream_offset() as usize
+                                + crate::gainmap::JPEG_XMP_PREFIX.len();
+                            h.gain_map_xmp_span
+                                .get_or_insert((start, start + xmp.len()));
+                        }
+                    }
                 }
             } else if marker == 0xE2 {
                 let bytes = seg.peek_bytes(payload_len)?;
-                if bytes.starts_with(crate::gainmap::ISO_21496_1_URN) {
+                if let Some(iso) = bytes.strip_prefix(crate::gainmap::ISO_21496_1_URN) {
                     has_gain_map = true;
+                    #[cfg(feature = "jpeg")]
+                    if let Some(h) = hints.as_deref_mut() {
+                        let start =
+                            seg.stream_offset() as usize + crate::gainmap::ISO_21496_1_URN.len();
+                        h.iso_21496_span.get_or_insert((start, start + iso.len()));
+                    }
+                    #[cfg(not(feature = "jpeg"))]
+                    let _ = iso;
                 } else if mpf_span.is_none() && bytes.starts_with(crate::gainmap::JPEG_MPF_PREFIX) {
                     let start = seg.stream_offset() as usize;
                     mpf_span = Some((start, start + payload_len));
@@ -1107,38 +1227,14 @@ fn preflight_jpeg(
             budget.check_scans(scans)?;
 
             // Advance through byte-stuffed entropy stream until next non-stuffed, non-RST marker.
-            let rem = cur.remaining_slice();
-            let mut idx = 0usize;
-            let mut found_next_marker = false;
-            while idx < rem.len() {
-                if let Some(rel) = rem[idx..].iter().position(|&byte| byte == 0xFF) {
-                    let ff_pos = idx + rel;
-                    let mut after = ff_pos + 1;
-                    while after < rem.len() && rem[after] == 0xFF {
-                        after += 1;
-                    }
-                    if after >= rem.len() {
-                        // Trailing 0xFF at EOF: leave cursor at ff_pos so loop detects truncation/EOF.
-                        cur.skip(ff_pos)?;
-                        found_next_marker = true;
-                        break;
-                    }
-                    let next_byte = rem[after];
-                    if next_byte == 0x00 || (0xD0..=0xD7).contains(&next_byte) {
-                        idx = after + 1;
-                        continue;
-                    }
-                    cur.skip(ff_pos)?;
-                    found_next_marker = true;
-                    break;
-                } else {
-                    break;
-                }
-            }
-            if !found_next_marker {
-                if !is_complete {
-                    break;
-                }
+            // A trailing 0xFF run at EOF also leaves the cursor at `ff_pos` so the outer loop
+            // reports truncation (when `is_complete`) or exits cleanly (on a prefix).
+            if let Some((ff_pos, _has_marker)) = skip_jpeg_entropy_to_marker(cur.remaining_slice())
+            {
+                cur.skip(ff_pos)?;
+            } else if !is_complete {
+                break;
+            } else {
                 return Err(ImgError::malformed(
                     "truncated JPEG entropy scan missing EOI",
                     Some(src.len() as u64),
@@ -1236,6 +1332,16 @@ fn preflight_jpeg(
             crate::gainmap::find_mpf_gain_map_secondary(src, cur.stream_offset(), &entries, budget)
                 .signaled
                 .is_some();
+    }
+
+    #[cfg(feature = "jpeg")]
+    if is_complete
+        && saw_eoi
+        && let Some(h) = hints
+    {
+        h.mpf_span = mpf_span;
+        h.eoi_end = cur.stream_offset() as usize;
+        h.scanned = true;
     }
 
     Ok(PreflightReport {
@@ -6955,5 +7061,214 @@ mod preflight_count_tests {
             assert_eq!(n_tok, 1, "PreflightedBytes {fmt:?} must preflight once");
             assert_eq!(tok_img.data, standalone.data);
         }
+    }
+}
+
+#[cfg(test)]
+mod jpeg_scan_tests {
+    use super::{find_byte_ff, skip_jpeg_entropy_to_marker};
+
+    #[test]
+    fn find_byte_ff_matches_linear_scan_across_boundaries() {
+        for fill in [0x00u8, 0x01, 0x7F, 0x80, 0xFE] {
+            for len in 0..=35 {
+                let mut buf = vec![fill; len];
+                assert_eq!(find_byte_ff(&buf), None, "fill=0x{fill:02X} len={len}");
+                for pos in 0..len {
+                    buf[pos] = 0xFF;
+                    assert_eq!(
+                        find_byte_ff(&buf),
+                        Some(pos),
+                        "fill=0x{fill:02X} len={len} pos={pos}"
+                    );
+                    if pos + 1 < len {
+                        // Borrow from `0xFF` into adjacent `0xFE` must still report `pos`.
+                        buf[pos + 1] = 0xFE;
+                        assert_eq!(find_byte_ff(&buf), Some(pos));
+                        buf[pos + 1] = 0xFF;
+                        assert_eq!(find_byte_ff(&buf), Some(pos));
+                        buf[pos + 1] = fill;
+                    }
+                    buf[pos] = fill;
+                }
+            }
+        }
+        let all_ff = [0xFFu8; 33];
+        assert_eq!(find_byte_ff(&all_ff), Some(0));
+        // Exhaustive check that no byte in `0x00..=0xFE` triggers a false positive.
+        let non_ff: Vec<u8> = (0u8..=0xFE).collect();
+        assert_eq!(find_byte_ff(&non_ff), None);
+    }
+
+    #[test]
+    fn skip_jpeg_entropy_handles_stuffing_rst_fill_and_eof() {
+        assert_eq!(skip_jpeg_entropy_to_marker(&[]), None);
+        assert_eq!(skip_jpeg_entropy_to_marker(&[0xFE; 40]), None);
+        assert_eq!(skip_jpeg_entropy_to_marker(&[0x11, 0xFF]), Some((1, false)));
+        assert_eq!(
+            skip_jpeg_entropy_to_marker(&[0x11, 0xFF, 0xFF, 0xFF]),
+            Some((1, false))
+        );
+
+        let mut stream = vec![0xFE; 15];
+        // Stuffed byte crossing a 16-byte chunk boundary + multi-fill stuffed byte.
+        stream.extend_from_slice(&[0xFF, 0x00, 0x80, 0xFF, 0xFF, 0x00]);
+        for rst in 0xD0u8..=0xD7 {
+            stream.extend_from_slice(&[0x7F, 0xFF, rst]);
+        }
+        assert_eq!(skip_jpeg_entropy_to_marker(&stream), None);
+
+        let marker_pos = stream.len();
+        stream.extend_from_slice(&[0xFF, 0xFF, 0xD9, 0x00]);
+        assert_eq!(
+            skip_jpeg_entropy_to_marker(&stream),
+            Some((marker_pos, true))
+        );
+    }
+
+    #[cfg(feature = "jpeg")]
+    #[test]
+    fn jpeg_preflight_hints_match_scan_jpeg_metadata_edge_cases() {
+        use super::check_container_preflight_with_hints;
+        use crate::exif::JPEG_EXIF_PREFIX;
+        use crate::gainmap::{
+            ISO_21496_1_URN, JPEG_MPF_PREFIX, JPEG_XMP_PREFIX, scan_jpeg_metadata,
+        };
+        use libimg_core::{Orientation, ResourceBudget};
+
+        fn push_seg(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+            out.extend_from_slice(&[0xFF, marker]);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+
+        // First EXIF has no orientation; second EXIF carries orientation=6 (Rotate90).
+        // `hints.exif_span` must keep the FIRST EXIF (matching `scan_jpeg_metadata`), while
+        // `report.orientation` keeps the first parsed orientation (6).
+        let mut exif1 = JPEG_EXIF_PREFIX.to_vec();
+        exif1.extend_from_slice(b"no-tiff");
+        let mut exif2 = JPEG_EXIF_PREFIX.to_vec();
+        exif2.extend_from_slice(&[
+            b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // LE TIFF header
+            0x01, 0x00, // 1 IFD entry
+            0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00,
+            0x00, // orient=6
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ]);
+        // Place ISO 21496-1 BEFORE XMP hdrgm so `has_gain_map` is already true when XMP arrives.
+        let mut iso = ISO_21496_1_URN.to_vec();
+        iso.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        let mut xmp = JPEG_XMP_PREFIX.to_vec();
+        xmp.extend_from_slice(b"<x hdrgm:Version=\"1.0\"/>");
+        let mut mpf = JPEG_MPF_PREFIX.to_vec();
+        mpf.extend_from_slice(b"II*\0");
+
+        let mut jpg = vec![0xFF, 0xD8];
+        push_seg(&mut jpg, 0xE1, &exif1);
+        push_seg(&mut jpg, 0xE1, &exif2);
+        push_seg(&mut jpg, 0xE2, &iso);
+        push_seg(&mut jpg, 0xE1, &xmp);
+        push_seg(&mut jpg, 0xE2, &mpf);
+        // Duplicate ISO/XMP/MPF segments must not overwrite the first.
+        let mut iso2 = ISO_21496_1_URN.to_vec();
+        iso2.extend_from_slice(&[0x99]);
+        push_seg(&mut jpg, 0xE2, &iso2);
+        let mut xmp2 = JPEG_XMP_PREFIX.to_vec();
+        xmp2.extend_from_slice(b"<x hdrgm:Version=\"2.0\"/>");
+        push_seg(&mut jpg, 0xE1, &xmp2);
+        let mut mpf2 = JPEG_MPF_PREFIX.to_vec();
+        mpf2.extend_from_slice(b"MM\0*");
+        push_seg(&mut jpg, 0xE2, &mpf2);
+        // SOF2 (progressive) 1x1, 1 component, 8-bit.
+        push_seg(&mut jpg, 0xC2, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        // Two SOS scans with stuffed 0xFF 0x00 and RST0/RST7 across 16-byte boundaries.
+        push_seg(&mut jpg, 0xDA, &[1, 1, 0, 0, 0, 0]);
+        jpg.extend_from_slice(&[0xFE; 19]);
+        jpg.extend_from_slice(&[0xFF, 0x00, 0xFF, 0xD0, 0x12, 0xFF, 0xFF, 0xD7]);
+        push_seg(&mut jpg, 0xDA, &[1, 1, 0, 1, 63, 0]);
+        jpg.extend_from_slice(&[0x80; 23]);
+        jpg.extend_from_slice(&[0xFF, 0xFF, 0xD9]);
+        let expected_eoi = jpg.len();
+        jpg.extend_from_slice(b"TRAILING_SECONDARY");
+
+        let budget = ResourceBudget::default();
+        let (report, hints) = check_container_preflight_with_hints(&jpg, &budget).unwrap();
+        assert!(hints.jpeg.scanned);
+        assert!(report.has_gain_map);
+        assert_eq!(report.progressive_scans, 2);
+        assert_eq!(report.orientation, Some(Orientation::Rotate90));
+        let from_hints = hints.jpeg.to_meta_scan(&jpg);
+        let from_scan = scan_jpeg_metadata(&jpg, &budget).unwrap();
+        assert_eq!(from_hints, from_scan);
+        assert_eq!(from_hints.exif, Some(b"no-tiff".as_slice()));
+        assert_eq!(from_hints.iso_21496, Some([0u8; 4].as_slice()));
+        assert_eq!(
+            from_hints.gain_map_xmp,
+            Some(b"<x hdrgm:Version=\"1.0\"/>".as_slice())
+        );
+        assert_eq!(from_hints.mpf.map(|(b, _)| b), Some(mpf.as_slice()));
+        assert_eq!(from_hints.eoi_end, expected_eoi);
+    }
+
+    #[cfg(feature = "jpeg_encode")]
+    #[test]
+    fn jpeg_decode_and_embed_skip_redundant_metadata_scan() {
+        use super::PREFLIGHT_CALLS;
+        use crate::gainmap::JPEG_META_SCAN_CALLS;
+        use crate::{
+            CodecFormat, JpegMetadata, PreflightedBytes, decode_auto, decode_jpeg,
+            embed_jpeg_metadata, encode_jpeg,
+        };
+        use libimg_core::{ImageSpec, Orientation, PixelFormat, ResourceBudget};
+
+        fn count_both<T>(f: impl FnOnce() -> T) -> (usize, usize, T) {
+            PREFLIGHT_CALLS.with(|c| c.set(0));
+            JPEG_META_SCAN_CALLS.with(|c| c.set(0));
+            let out = f();
+            (
+                PREFLIGHT_CALLS.with(std::cell::Cell::get),
+                JPEG_META_SCAN_CALLS.with(std::cell::Cell::get),
+                out,
+            )
+        }
+
+        let budget = ResourceBudget::default();
+        let spec = ImageSpec::new(8, 8, PixelFormat::RGB8).unwrap();
+        let px: Vec<u8> = (0..8 * 8 * 3).map(|i| (i * 13) as u8).collect();
+        let jpg = encode_jpeg(&spec, &px).unwrap();
+
+        let (pf, ms, d1) = count_both(|| decode_jpeg(&jpg, &budget).unwrap());
+        assert_eq!((pf, ms), (1, 0));
+
+        let (pf, ms, (fmt, d2)) = count_both(|| decode_auto(&jpg, &budget).unwrap());
+        assert_eq!((pf, ms), (1, 0));
+        assert_eq!(fmt, CodecFormat::Jpeg);
+        assert_eq!(d2.data, d1.data);
+
+        let (pf, ms, d3) = count_both(|| {
+            PreflightedBytes::check(&jpg, &budget)
+                .unwrap()
+                .decode_format(CodecFormat::Jpeg)
+                .unwrap()
+        });
+        assert_eq!((pf, ms), (1, 0));
+        assert_eq!(d3.data, d1.data);
+
+        let (pf, ms, remuxed) = count_both(|| {
+            embed_jpeg_metadata(
+                &jpg,
+                &JpegMetadata {
+                    orientation: Some(Orientation::Rotate180),
+                    ..JpegMetadata::default()
+                },
+                &budget,
+            )
+            .unwrap()
+        });
+        assert_eq!((pf, ms), (1, 0));
+        let (pf, ms, d4) = count_both(|| decode_jpeg(&remuxed, &budget).unwrap());
+        assert_eq!((pf, ms), (1, 0));
+        assert_eq!(d4.spec.orientation, Some(Orientation::Rotate180));
+        assert_eq!(d4.data, d1.data);
     }
 }

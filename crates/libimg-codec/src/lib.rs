@@ -1184,7 +1184,9 @@ impl<'a> PreflightedBytes<'a> {
             #[cfg(feature = "png")]
             CodecFormat::Png => png_codec::decode_png_preflighted(src, budget, &report, hints.png),
             #[cfg(feature = "jpeg")]
-            CodecFormat::Jpeg => jpeg_codec::decode_jpeg_preflighted(src, budget, &report),
+            CodecFormat::Jpeg => {
+                jpeg_codec::decode_jpeg_preflighted(src, budget, &report, hints.jpeg)
+            }
             #[cfg(feature = "qoi")]
             CodecFormat::Qoi => qoi::decode_qoi_preflighted(src, budget),
             #[cfg(feature = "pnm")]
