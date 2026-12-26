@@ -473,7 +473,7 @@ fn exr_direct_reader_handles_windows_mixed_types_gray_multilayer_and_subsampling
     assert_eq!(px_at(&nyz_dec, 0, 0), [1.5, 1.5, 1.5, 1.0]);
     assert_eq!(px_at(&nyz_dec, 1, 0), [4.5, 4.5, 4.5, 1.0]);
 
-    // Multipart EXR remains rejected by standalone `decode_exr` preflight.
+    // Multipart EXR skips non-RGB/non-Y [N, Z] part and selects the [Y] layer.
     let skip_layer = Layer::new(
         (2, 1),
         LayerAttributes::named("aux"),
@@ -499,10 +499,9 @@ fn exr_direct_reader_handles_windows_mixed_types_gray_multilayer_and_subsampling
         .write()
         .to_buffered(Cursor::new(&mut multi_buf))
         .unwrap();
-    assert!(matches!(
-        decode_exr(&multi_buf, &budget),
-        Err(ImgError::UnsupportedFeature { .. })
-    ));
+    let multi_dec = decode_exr(&multi_buf, &budget).unwrap();
+    assert_eq!(px_at(&multi_dec, 0, 0), [1.5, 1.5, 1.5, 1.0]);
+    assert_eq!(px_at(&multi_dec, 1, 0), [4.5, 4.5, 4.5, 1.0]);
 
     // 5. Subsampled channel header (sampling = (2, 2), patched in raw chlist) is rejected cleanly.
     let mut sub_buf = Vec::new();

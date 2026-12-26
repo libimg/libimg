@@ -1,0 +1,1086 @@
+//! OpenEXR `DWAA` (32-line) and `DWAB` (256-line) lossy DCT block decoder
+//! (format versions 0, 1, and 2).
+//!
+//! Supports:
+//! - Legacy channel classification rules (v0/v1) and inline per-chunk rules (v2).
+//! - `LOSSY_DCT` channels (both 3-channel BT.709 Y'CbCr CSC groups and standalone
+//!   channels, `HALF` and `FLOAT`), with `STATIC_HUFFMAN` or `DEFLATE` AC streams
+//!   (RLE `0xff00` EOB / `0xffNN` zero-run), zlib + predictor/reorder DC streams,
+//!   DC-only fast path, row-pruned 8x8 inverse DCT, and `toLinear` transfer curve.
+//! - `RLE` channels (zlib + raw OpenEXR RLE + byte-plane interleaving).
+//! - `UNKNOWN` channels (zlib-compressed channel-planar raw bytes).
+
+use libimg_core::{ImgError, ImgResult};
+
+use super::compress::{decompress_zlib_exact, rle_decompress_raw, unpredict_and_reorder};
+use super::huf::{HufDecodeScratch, huf_decompress};
+use super::{ExrChannel, ExrSampleType, LiveBudget, f16_to_f32, f16_to_f32_bits, f32_to_f16_bits};
+
+const DWA_HEADER_FIELDS: usize = 11;
+const DWA_HEADER_BYTES: usize = DWA_HEADER_FIELDS * 8;
+const DWA_MAX_VERSION: u64 = 2;
+const DWA_MAX_SUFFIX_LEN: usize = 128;
+const DWA_LUT_LEN: usize = 65_536;
+const DWA_LUT_PIXEL_THRESHOLD: usize = 4_096;
+
+const AC_STATIC_HUFFMAN: u64 = 0;
+const AC_DEFLATE: u64 = 1;
+
+/// OpenEXR DWA 8x8 IDCT cosine constants (`0.5 * cos(k * 3.14159 / 16)` in `f32`,
+/// matching ASWF OpenEXR's `dctInverse8x8` and `dctInverse8x8DcOnly`).
+const IDCT_A: f32 = f32::from_bits(0x3eb5_04fb);
+const IDCT_B: f32 = f32::from_bits(0x3efb_14bf);
+const IDCT_C: f32 = f32::from_bits(0x3eec_8361);
+const IDCT_D: f32 = f32::from_bits(0x3ed4_db36);
+const IDCT_E: f32 = f32::from_bits(0x3e8e_39e5);
+const IDCT_F: f32 = f32::from_bits(0x3e43_ef34);
+const IDCT_G: f32 = f32::from_bits(0x3dc7_c60e);
+const IDCT_DC_SCALE: f32 = 3.535_536e-01 * 3.535_536e-01;
+
+/// `pow(2.7182818, 2.2)` as `f32` (OpenEXR DWA `toLinear` base above `1.0`).
+const DWA_EXP_2_2: f32 = 9.025_013;
+
+/// Mapping from zigzag index `0..64` to row-major 8x8 position `row * 8 + col`.
+const ZIGZAG_TO_RASTER: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Unknown,
+    LossyDct,
+    Rle,
+}
+
+#[derive(Clone, Copy)]
+struct Rule<'a> {
+    suffix: &'a [u8],
+    scheme: Scheme,
+    sample_type: ExrSampleType,
+    csc_idx: i8, // -1 (none), 0 (R), 1 (G), 2 (B)
+    case_insensitive: bool,
+}
+
+impl Rule<'_> {
+    #[inline]
+    fn matches(self, suffix: &[u8], sample_type: ExrSampleType) -> bool {
+        if self.sample_type != sample_type {
+            return false;
+        }
+        if self.case_insensitive {
+            self.suffix.eq_ignore_ascii_case(suffix)
+        } else {
+            self.suffix == suffix
+        }
+    }
+}
+
+const fn legacy_rule(
+    suffix: &'static [u8],
+    scheme: Scheme,
+    sample_type: ExrSampleType,
+    csc_idx: i8,
+) -> Rule<'static> {
+    Rule {
+        suffix,
+        scheme,
+        sample_type,
+        csc_idx,
+        case_insensitive: true,
+    }
+}
+
+const LEGACY_RULES: [Rule<'static>; 25] = [
+    legacy_rule(b"r", Scheme::LossyDct, ExrSampleType::Half, 0),
+    legacy_rule(b"r", Scheme::LossyDct, ExrSampleType::Float, 0),
+    legacy_rule(b"red", Scheme::LossyDct, ExrSampleType::Half, 0),
+    legacy_rule(b"red", Scheme::LossyDct, ExrSampleType::Float, 0),
+    legacy_rule(b"g", Scheme::LossyDct, ExrSampleType::Half, 1),
+    legacy_rule(b"g", Scheme::LossyDct, ExrSampleType::Float, 1),
+    legacy_rule(b"grn", Scheme::LossyDct, ExrSampleType::Half, 1),
+    legacy_rule(b"grn", Scheme::LossyDct, ExrSampleType::Float, 1),
+    legacy_rule(b"green", Scheme::LossyDct, ExrSampleType::Half, 1),
+    legacy_rule(b"green", Scheme::LossyDct, ExrSampleType::Float, 1),
+    legacy_rule(b"b", Scheme::LossyDct, ExrSampleType::Half, 2),
+    legacy_rule(b"b", Scheme::LossyDct, ExrSampleType::Float, 2),
+    legacy_rule(b"blu", Scheme::LossyDct, ExrSampleType::Half, 2),
+    legacy_rule(b"blu", Scheme::LossyDct, ExrSampleType::Float, 2),
+    legacy_rule(b"blue", Scheme::LossyDct, ExrSampleType::Half, 2),
+    legacy_rule(b"blue", Scheme::LossyDct, ExrSampleType::Float, 2),
+    legacy_rule(b"y", Scheme::LossyDct, ExrSampleType::Half, -1),
+    legacy_rule(b"y", Scheme::LossyDct, ExrSampleType::Float, -1),
+    legacy_rule(b"by", Scheme::LossyDct, ExrSampleType::Half, -1),
+    legacy_rule(b"by", Scheme::LossyDct, ExrSampleType::Float, -1),
+    legacy_rule(b"ry", Scheme::LossyDct, ExrSampleType::Half, -1),
+    legacy_rule(b"ry", Scheme::LossyDct, ExrSampleType::Float, -1),
+    legacy_rule(b"a", Scheme::Rle, ExrSampleType::Uint, -1),
+    legacy_rule(b"a", Scheme::Rle, ExrSampleType::Half, -1),
+    legacy_rule(b"a", Scheme::Rle, ExrSampleType::Float, -1),
+];
+
+/// Reusable, [`LiveBudget`]-accounted scratch buffers for `DWAA`/`DWAB` decoding.
+#[derive(Default)]
+pub(super) struct DwaScratch {
+    ac: Vec<u16>,
+    dc: Vec<u8>,
+    tmp: Vec<u8>,
+    rle_raw: Vec<u8>,
+    unknown: Vec<u8>,
+    to_linear: Vec<u16>,
+    huf: HufDecodeScratch,
+    schemes: Vec<Scheme>,
+    processed: Vec<bool>,
+    csc_sets: Vec<[usize; 3]>,
+}
+
+#[derive(Clone, Copy)]
+struct PrefixEntry<'a> {
+    prefix: &'a [u8],
+    idx: [Option<usize>; 3],
+}
+
+#[inline]
+fn dwa_to_linear_half(x: u16) -> u16 {
+    if x == 0 || x == 0x8000 || (x & 0x7c00) == 0x7c00 {
+        return 0;
+    }
+    let sign = x & 0x8000;
+    let abs_h = x & 0x7fff;
+    // Below 2^-12 (0x0c00), f^2.2 < 2^-26.4 < 2^-25, which rounds to ±0 in f16.
+    if abs_h < 0x0c00 {
+        return sign;
+    }
+    // At or above 6.5 (0x4680), e^(2.2 * 5.5) > 65520, which overflows to ±Inf in f16.
+    if abs_h >= 0x4680 {
+        return sign | 0x7c00;
+    }
+    let f = f16_to_f32(abs_h);
+    let lin = if f <= 1.0 {
+        f.powf(2.2)
+    } else {
+        DWA_EXP_2_2.powf(f - 1.0)
+    };
+    sign | f32_to_f16_bits(lin)
+}
+
+fn fill_to_linear_lut(lut: &mut [u16]) {
+    debug_assert_eq!(lut.len(), DWA_LUT_LEN);
+    lut[0] = 0;
+    lut[0x8000] = 0;
+    for i in 1..0x0c00usize {
+        lut[i] = 0;
+        lut[0x8000 | i] = 0x8000;
+    }
+    for i in 0x0c00..0x4680usize {
+        let v = dwa_to_linear_half(i as u16);
+        lut[i] = v;
+        lut[0x8000 | i] = 0x8000 | v;
+    }
+    for i in 0x4680..0x7c00usize {
+        lut[i] = 0x7c00;
+        lut[0x8000 | i] = 0xfc00;
+    }
+    for i in 0x7c00..0x8000usize {
+        lut[i] = 0;
+        lut[0x8000 | i] = 0;
+    }
+}
+
+#[inline]
+fn apply_to_linear(h: u16, lut: Option<&[u16]>, enabled: bool) -> u16 {
+    if !enabled {
+        return h;
+    }
+    match lut {
+        Some(t) => t[h as usize],
+        None => dwa_to_linear_half(h),
+    }
+}
+
+fn parse_one_rule<'a>(buf: &'a [u8], pos: &mut usize) -> ImgResult<Rule<'a>> {
+    let rem = &buf[*pos..];
+    if rem.len() <= 3 {
+        return Err(ImgError::malformed(
+            "truncated OpenEXR DWA channel classifier rule",
+            None,
+        ));
+    }
+    let search_end = (rem.len() - 2).min(DWA_MAX_SUFFIX_LEN + 1);
+    let Some(nul) = rem[..search_end].iter().position(|&b| b == 0) else {
+        return Err(ImgError::malformed(
+            "unterminated or overlong OpenEXR DWA classifier suffix",
+            None,
+        ));
+    };
+    let suffix = &rem[..nul];
+    let value = rem[nul + 1];
+    let ty = rem[nul + 2];
+    *pos += nul + 3;
+
+    let csc_idx = i8::try_from(value >> 4).unwrap_or(15) - 1;
+    if !(-1..3).contains(&csc_idx) {
+        return Err(ImgError::malformed(
+            "invalid OpenEXR DWA classifier CSC index",
+            None,
+        ));
+    }
+    let scheme = match (value >> 2) & 3 {
+        0 => Scheme::Unknown,
+        1 => Scheme::LossyDct,
+        2 => Scheme::Rle,
+        _ => {
+            return Err(ImgError::malformed(
+                "invalid OpenEXR DWA classifier scheme",
+                None,
+            ));
+        }
+    };
+    let sample_type = match ty {
+        0 => ExrSampleType::Uint,
+        1 => ExrSampleType::Half,
+        2 => ExrSampleType::Float,
+        _ => {
+            return Err(ImgError::malformed(
+                "invalid OpenEXR DWA classifier pixel type",
+                None,
+            ));
+        }
+    };
+    Ok(Rule {
+        suffix,
+        scheme,
+        sample_type,
+        csc_idx,
+        case_insensitive: (value & 1) != 0,
+    })
+}
+
+fn read_v2_rules<'a>(
+    data: &'a [u8],
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<(Vec<Rule<'a>>, usize)> {
+    if data.len() <= 2 {
+        return Err(ImgError::malformed(
+            "truncated OpenEXR DWA v2 channel rules header",
+            None,
+        ));
+    }
+    let rule_size = usize::from(u16::from_le_bytes([data[0], data[1]]));
+    if rule_size < 2 || rule_size > data.len() {
+        return Err(ImgError::malformed(
+            "invalid OpenEXR DWA v2 channel rules size",
+            None,
+        ));
+    }
+    let body = &data[2..rule_size];
+    // Each rule is at least 3 bytes (empty suffix NUL + value + type).
+    let max_rules = body.len() / 3;
+    let mut rules = live.alloc_cap::<Rule<'a>>(max_rules)?;
+    let mut pos = 0usize;
+    while pos < body.len() {
+        rules.push(parse_one_rule(body, &mut pos)?);
+    }
+    Ok((rules, rule_size))
+}
+
+#[inline]
+fn split_channel_prefix(name: &[u8]) -> (&[u8], &[u8]) {
+    match name.iter().rposition(|&b| b == b'.') {
+        Some(dot) => (&name[..=dot], &name[dot + 1..]),
+        None => (&[], name),
+    }
+}
+
+fn classify_channels(
+    channels: &[ExrChannel<'_>],
+    rules: &[Rule<'_>],
+    schemes: &mut [Scheme],
+    csc_sets: &mut Vec<[usize; 3]>,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    schemes.fill(Scheme::Unknown);
+    csc_sets.clear();
+
+    let mark = live.mark();
+    let mut prefixes = live.alloc_cap::<PrefixEntry<'_>>(channels.len())?;
+
+    for (c, ch) in channels.iter().enumerate() {
+        let (prefix, suffix) = split_channel_prefix(ch.name);
+        let p_idx = match prefixes.iter().position(|p| p.prefix == prefix) {
+            Some(i) => i,
+            None => {
+                let i = prefixes.len();
+                prefixes.push(PrefixEntry {
+                    prefix,
+                    idx: [None; 3],
+                });
+                i
+            }
+        };
+        for &rule in rules {
+            if rule.matches(suffix, ch.sample_type) {
+                schemes[c] = rule.scheme;
+                if rule.csc_idx >= 0 {
+                    prefixes[p_idx].idx[rule.csc_idx as usize] = Some(c);
+                }
+            }
+        }
+    }
+
+    for entry in &prefixes {
+        if let [Some(r), Some(g), Some(b)] = entry.idx {
+            if r == g || r == b || g == b {
+                live.restore(mark);
+                return Err(ImgError::malformed(
+                    "duplicate channel in OpenEXR DWA CSC triplet",
+                    None,
+                ));
+            }
+            if schemes[r] != Scheme::LossyDct
+                || schemes[g] != Scheme::LossyDct
+                || schemes[b] != Scheme::LossyDct
+            {
+                live.restore(mark);
+                return Err(ImgError::malformed(
+                    "non-DCT channel in OpenEXR DWA CSC triplet",
+                    None,
+                ));
+            }
+            csc_sets.push([r, g, b]);
+        }
+    }
+
+    drop(prefixes);
+    live.restore(mark);
+    Ok(())
+}
+
+/// Un-RLE one 8x8 block's AC coefficients straight into row-major `dct` (already
+/// zeroed except `dct[0]`), returning the last non-zero zigzag index (`0` = DC-only).
+#[inline]
+fn un_rle_ac_into_raster(ac: &[u16], ac_pos: &mut usize, dct: &mut [f32; 64]) -> ImgResult<usize> {
+    let mut zi = 1usize;
+    let mut pos = *ac_pos;
+    let mut last_nz = 0usize;
+    let ac_len = ac.len();
+
+    while zi < 64 {
+        if pos >= ac_len {
+            return Err(ImgError::malformed(
+                "truncated OpenEXR DWA AC coefficient stream",
+                None,
+            ));
+        }
+        let val = ac[pos];
+        pos += 1;
+        if (val & 0xff00) == 0xff00 {
+            let run = (val & 0xff) as usize;
+            if run == 0 {
+                break;
+            }
+            zi += run;
+        } else {
+            last_nz = zi;
+            dct[ZIGZAG_TO_RASTER[zi] as usize] = f16_to_f32(val);
+            zi += 1;
+        }
+    }
+
+    *ac_pos = pos;
+    Ok(last_nz)
+}
+
+#[inline]
+fn idct_8x8(data: &mut [f32; 64], active_rows: usize) {
+    // Pass 1: inverse 1D DCT on each non-zero row.
+    for row in 0..active_rows {
+        let r = &mut data[row * 8..row * 8 + 8];
+        let (y0, y1, y2, y3, y4, y5, y6, y7) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+
+        let t0 = IDCT_A * (y0 + y4);
+        let t3 = IDCT_A * (y0 - y4);
+        let t1 = IDCT_C * y2 + IDCT_F * y6;
+        let t2 = IDCT_F * y2 - IDCT_C * y6;
+
+        let g0 = t0 + t1;
+        let g1 = t3 + t2;
+        let g2 = t3 - t2;
+        let g3 = t0 - t1;
+
+        let b0 = IDCT_B * y1 + IDCT_D * y3 + IDCT_E * y5 + IDCT_G * y7;
+        let b1 = IDCT_D * y1 - IDCT_G * y3 - IDCT_B * y5 - IDCT_E * y7;
+        let b2 = IDCT_E * y1 - IDCT_B * y3 + IDCT_G * y5 + IDCT_D * y7;
+        let b3 = IDCT_G * y1 - IDCT_E * y3 + IDCT_D * y5 - IDCT_B * y7;
+
+        r[0] = g0 + b0;
+        r[1] = g1 + b1;
+        r[2] = g2 + b2;
+        r[3] = g3 + b3;
+        r[4] = g3 - b3;
+        r[5] = g2 - b2;
+        r[6] = g1 - b1;
+        r[7] = g0 - b0;
+    }
+
+    // Pass 2: inverse 1D DCT across all 8 columns (structured for auto-vectorization).
+    let mut r0 = [0.0f32; 8];
+    let mut r1 = [0.0f32; 8];
+    let mut r2 = [0.0f32; 8];
+    let mut r3 = [0.0f32; 8];
+    let mut r4 = [0.0f32; 8];
+    let mut r5 = [0.0f32; 8];
+    let mut r6 = [0.0f32; 8];
+    let mut r7 = [0.0f32; 8];
+    r0.copy_from_slice(&data[0..8]);
+    r1.copy_from_slice(&data[8..16]);
+    r2.copy_from_slice(&data[16..24]);
+    r3.copy_from_slice(&data[24..32]);
+    r4.copy_from_slice(&data[32..40]);
+    r5.copy_from_slice(&data[40..48]);
+    r6.copy_from_slice(&data[48..56]);
+    r7.copy_from_slice(&data[56..64]);
+
+    for col in 0..8 {
+        let y0 = r0[col];
+        let y1 = r1[col];
+        let y2 = r2[col];
+        let y3 = r3[col];
+        let y4 = r4[col];
+        let y5 = r5[col];
+        let y6 = r6[col];
+        let y7 = r7[col];
+
+        let t0 = IDCT_A * (y0 + y4);
+        let t3 = IDCT_A * (y0 - y4);
+        let t1 = IDCT_C * y2 + IDCT_F * y6;
+        let t2 = IDCT_F * y2 - IDCT_C * y6;
+
+        let g0 = t0 + t1;
+        let g1 = t3 + t2;
+        let g2 = t3 - t2;
+        let g3 = t0 - t1;
+
+        let b0 = IDCT_B * y1 + IDCT_D * y3 + IDCT_E * y5 + IDCT_G * y7;
+        let b1 = IDCT_D * y1 - IDCT_G * y3 - IDCT_B * y5 - IDCT_E * y7;
+        let b2 = IDCT_E * y1 - IDCT_B * y3 + IDCT_G * y5 + IDCT_D * y7;
+        let b3 = IDCT_G * y1 - IDCT_E * y3 + IDCT_D * y5 - IDCT_B * y7;
+
+        r0[col] = g0 + b0;
+        r1[col] = g1 + b1;
+        r2[col] = g2 + b2;
+        r3[col] = g3 + b3;
+        r4[col] = g3 - b3;
+        r5[col] = g2 - b2;
+        r6[col] = g1 - b1;
+        r7[col] = g0 - b0;
+    }
+
+    data[0..8].copy_from_slice(&r0);
+    data[8..16].copy_from_slice(&r1);
+    data[16..24].copy_from_slice(&r2);
+    data[24..32].copy_from_slice(&r3);
+    data[32..40].copy_from_slice(&r4);
+    data[40..48].copy_from_slice(&r5);
+    data[48..56].copy_from_slice(&r6);
+    data[56..64].copy_from_slice(&r7);
+}
+
+#[inline]
+fn active_rows_for_lnz(last_nz: usize) -> usize {
+    if last_nz < 2 {
+        1
+    } else if last_nz < 3 {
+        2
+    } else if last_nz < 9 {
+        3
+    } else if last_nz < 10 {
+        4
+    } else if last_nz < 20 {
+        5
+    } else if last_nz < 21 {
+        6
+    } else if last_nz < 35 {
+        7
+    } else {
+        8
+    }
+}
+
+#[inline]
+fn csc709_inverse(y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
+    (
+        y + 1.5747 * cr,
+        y - 0.1873 * cb - 0.4682 * cr,
+        y + 1.8556 * cb,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct DctTarget {
+    ch_row_off: usize,
+    is_float: bool,
+}
+
+struct DctStreams<'a> {
+    ac: &'a [u16],
+    ac_pos: usize,
+    dc: &'a [u8],
+    dc_pos: usize,
+    lut: Option<&'a [u16]>,
+}
+
+struct BlockGeom {
+    width: usize,
+    height: usize,
+    row_stride: usize,
+}
+
+#[inline]
+fn write_dct_block_const(
+    dst: &mut [u8],
+    row_stride: usize,
+    target: DctTarget,
+    rect: (usize, usize, usize, usize),
+    half_val: u16,
+) {
+    let (x0, y0, max_x, max_y) = rect;
+    if target.is_float {
+        let le = f16_to_f32_bits(half_val).to_le_bytes();
+        for dy in 0..max_y {
+            let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 4;
+            for slot in dst[off..off + max_x * 4].as_chunks_mut::<4>().0 {
+                *slot = le;
+            }
+        }
+    } else {
+        let le = half_val.to_le_bytes();
+        for dy in 0..max_y {
+            let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 2;
+            for slot in dst[off..off + max_x * 2].as_chunks_mut::<2>().0 {
+                *slot = le;
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_dct_block(
+    dst: &mut [u8],
+    row_stride: usize,
+    target: DctTarget,
+    rect: (usize, usize, usize, usize),
+    block: &[f32; 64],
+    lut: Option<&[u16]>,
+    linearize: bool,
+) {
+    let (x0, y0, max_x, max_y) = rect;
+    if !target.is_float {
+        if let (true, Some(t)) = (linearize, lut) {
+            for dy in 0..max_y {
+                let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 2;
+                let row = dst[off..off + max_x * 2].as_chunks_mut::<2>().0;
+                let src = &block[dy * 8..dy * 8 + max_x];
+                for (slot, &v) in row.iter_mut().zip(src) {
+                    *slot = t[f32_to_f16_bits(v) as usize].to_le_bytes();
+                }
+            }
+        } else {
+            for dy in 0..max_y {
+                let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 2;
+                let row = dst[off..off + max_x * 2].as_chunks_mut::<2>().0;
+                let src = &block[dy * 8..dy * 8 + max_x];
+                for (slot, &v) in row.iter_mut().zip(src) {
+                    let h = apply_to_linear(f32_to_f16_bits(v), lut, linearize);
+                    *slot = h.to_le_bytes();
+                }
+            }
+        }
+    } else {
+        for dy in 0..max_y {
+            let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 4;
+            let row = dst[off..off + max_x * 4].as_chunks_mut::<4>().0;
+            let src = &block[dy * 8..dy * 8 + max_x];
+            for (slot, &v) in row.iter_mut().zip(src) {
+                let h = apply_to_linear(f32_to_f16_bits(v), lut, linearize);
+                *slot = f16_to_f32_bits(h).to_le_bytes();
+            }
+        }
+    }
+}
+
+fn decode_dct_group<const N: usize>(
+    targets: [DctTarget; N],
+    geom: &BlockGeom,
+    linearize: bool,
+    streams: &mut DctStreams<'_>,
+    dst: &mut [u8],
+) -> ImgResult<()> {
+    let blocks_x = geom.width.div_ceil(8);
+    let blocks_y = geom.height.div_ceil(8);
+    let plane_blocks = blocks_x * blocks_y;
+    let needed_dc = plane_blocks * N;
+    let total_dc = streams.dc.len() / 2;
+    if total_dc - streams.dc_pos < needed_dc {
+        return Err(ImgError::malformed(
+            "truncated OpenEXR DWA DC coefficient stream",
+            None,
+        ));
+    }
+    let dc_base = streams.dc_pos;
+    streams.dc_pos += needed_dc;
+    let dc_pairs = streams.dc.as_chunks::<2>().0;
+
+    let mut blocks = [[0.0f32; 64]; N];
+    for by in 0..blocks_y {
+        let y0 = by * 8;
+        let max_y = (geom.height - y0).min(8);
+        for bx in 0..blocks_x {
+            let x0 = bx * 8;
+            let max_x = (geom.width - x0).min(8);
+            let b_idx = by * blocks_x + bx;
+            let mut is_const = true;
+
+            for (comp, block) in blocks.iter_mut().enumerate() {
+                let dc_h = u16::from_le_bytes(dc_pairs[dc_base + comp * plane_blocks + b_idx]);
+                block.fill(0.0);
+                let lnz = un_rle_ac_into_raster(streams.ac, &mut streams.ac_pos, block)?;
+                let dc_f = f16_to_f32(dc_h);
+                if lnz == 0 {
+                    block.fill(dc_f * IDCT_DC_SCALE);
+                } else {
+                    is_const = false;
+                    block[0] = dc_f;
+                    idct_8x8(block, active_rows_for_lnz(lnz));
+                }
+            }
+
+            let rect = (x0, y0, max_x, max_y);
+            if is_const {
+                if let [b0, b1, b2] = blocks.as_mut_slice() {
+                    let (r, g, b) = csc709_inverse(b0[0], b1[0], b2[0]);
+                    b0[0] = r;
+                    b1[0] = g;
+                    b2[0] = b;
+                }
+                for (comp, block) in blocks.iter().enumerate() {
+                    let h = apply_to_linear(f32_to_f16_bits(block[0]), streams.lut, linearize);
+                    write_dct_block_const(dst, geom.row_stride, targets[comp], rect, h);
+                }
+            } else {
+                if let [b0, b1, b2] = blocks.as_mut_slice() {
+                    for ((c0, c1), c2) in b0.iter_mut().zip(b1.iter_mut()).zip(b2.iter_mut()) {
+                        let (r, g, b) = csc709_inverse(*c0, *c1, *c2);
+                        *c0 = r;
+                        *c1 = g;
+                        *c2 = b;
+                    }
+                }
+                for (comp, block) in blocks.iter().enumerate() {
+                    write_dct_block(
+                        dst,
+                        geom.row_stride,
+                        targets[comp],
+                        rect,
+                        block,
+                        streams.lut,
+                        linearize,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decompress a `DWAA` or `DWAB` block into little-endian scanline-interleaved
+/// `dst` (`height * row_stride` bytes).
+pub(super) fn decompress_dwa(
+    src: &[u8],
+    channels: &[ExrChannel<'_>],
+    width: usize,
+    height: usize,
+    row_stride: usize,
+    dst: &mut [u8],
+    scratch: (&mut DwaScratch, &mut LiveBudget<'_>),
+) -> ImgResult<()> {
+    let (sc, live) = scratch;
+    debug_assert_eq!(dst.len(), height * row_stride);
+
+    if src.len() < DWA_HEADER_BYTES {
+        return Err(ImgError::malformed(
+            "truncated OpenEXR DWA chunk header",
+            Some(src.len() as u64),
+        ));
+    }
+    let mut hdr = [0u64; DWA_HEADER_FIELDS];
+    for (slot, chunk) in hdr
+        .iter_mut()
+        .zip(src[..DWA_HEADER_BYTES].as_chunks::<8>().0)
+    {
+        *slot = u64::from_le_bytes(*chunk);
+    }
+
+    let version = hdr[0];
+    let unknown_unc = hdr[1];
+    let unknown_comp = hdr[2];
+    let ac_comp = hdr[3];
+    let dc_comp = hdr[4];
+    let rle_comp = hdr[5];
+    let rle_unc = hdr[6];
+    let rle_raw = hdr[7];
+    let ac_count = hdr[8];
+    let dc_count = hdr[9];
+    let ac_compression = hdr[10];
+
+    if version > DWA_MAX_VERSION {
+        return Err(ImgError::unsupported(
+            format!("unsupported OpenEXR DWA chunk version {version}"),
+            Some(0),
+        ));
+    }
+
+    // All size/count fields must be non-negative as signed 64-bit integers.
+    for &field in &hdr[1..10] {
+        if field > i64::MAX as u64 {
+            return Err(ImgError::malformed(
+                "negative OpenEXR DWA header size field",
+                None,
+            ));
+        }
+    }
+
+    let uncomp_len = dst.len() as u64;
+    if unknown_unc
+        .checked_add(rle_raw)
+        .is_none_or(|sum| sum > uncomp_len)
+    {
+        return Err(ImgError::malformed(
+            "OpenEXR DWA uncompressed sizes exceed block size",
+            None,
+        ));
+    }
+
+    let total_comp = unknown_comp
+        .checked_add(ac_comp)
+        .and_then(|s| s.checked_add(dc_comp))
+        .and_then(|s| s.checked_add(rle_comp))
+        .ok_or_else(|| ImgError::malformed("OpenEXR DWA compressed size overflow", None))?;
+
+    live.ensure_len(&mut sc.schemes, channels.len(), Scheme::Unknown)?;
+    live.ensure_len(&mut sc.processed, channels.len(), false)?;
+    live.ensure_cap(&mut sc.csc_sets, channels.len())?;
+
+    let after_hdr = &src[DWA_HEADER_BYTES..];
+    let rules_len = if version < 2 {
+        classify_channels(
+            channels,
+            &LEGACY_RULES,
+            &mut sc.schemes[..channels.len()],
+            &mut sc.csc_sets,
+            live,
+        )?;
+        0usize
+    } else {
+        let mark = live.mark();
+        let (rules, rlen) = read_v2_rules(after_hdr, live)?;
+        let res = classify_channels(
+            channels,
+            &rules,
+            &mut sc.schemes[..channels.len()],
+            &mut sc.csc_sets,
+            live,
+        );
+        drop(rules);
+        live.restore(mark);
+        res?;
+        rlen
+    };
+
+    let payload = &after_hdr[rules_len..];
+    if total_comp > payload.len() as u64 {
+        return Err(ImgError::malformed_bounds(
+            "truncated OpenEXR DWA compressed payload",
+            Some((DWA_HEADER_BYTES + rules_len) as u64),
+            total_comp,
+            payload.len() as u64,
+        ));
+    }
+
+    // Slice compressed sub-streams: UNKNOWN, AC, DC, RLE.
+    let u_end = unknown_comp as usize;
+    let a_end = u_end + (ac_comp as usize);
+    let d_end = a_end + (dc_comp as usize);
+    let r_end = d_end + (rle_comp as usize);
+    let comp_unknown = &payload[..u_end];
+    let comp_ac = &payload[u_end..a_end];
+    let comp_dc = &payload[a_end..d_end];
+    let comp_rle = &payload[d_end..r_end];
+
+    // Compute exact per-scheme byte/block requirements before allocating.
+    let pixels = width * height;
+    let mut req_unknown = 0u64;
+    let mut req_rle = 0u64;
+    let mut num_dct = 0u64;
+    let mut needs_linear = !sc.csc_sets.is_empty();
+    let schemes = &sc.schemes[..channels.len()];
+    for (ch, &scheme) in channels.iter().zip(schemes) {
+        let ch_bytes = (pixels as u64) * (ch.sample_type.bytes_per_sample() as u64);
+        match scheme {
+            Scheme::Unknown => req_unknown += ch_bytes,
+            Scheme::Rle => req_rle += ch_bytes,
+            Scheme::LossyDct => {
+                if ch.sample_type == ExrSampleType::Uint {
+                    return Err(ImgError::malformed(
+                        "OpenEXR DWA LOSSY_DCT is invalid for UINT channels",
+                        None,
+                    ));
+                }
+                num_dct += 1;
+                if !ch.p_linear {
+                    needs_linear = true;
+                }
+            }
+        }
+    }
+
+    if req_unknown > 0 {
+        if unknown_unc != req_unknown || unknown_comp == 0 {
+            return Err(ImgError::malformed(
+                "OpenEXR DWA UNKNOWN stream size mismatch",
+                None,
+            ));
+        }
+    } else if unknown_unc != 0 || unknown_comp != 0 {
+        return Err(ImgError::malformed(
+            "unexpected OpenEXR DWA UNKNOWN stream data",
+            None,
+        ));
+    }
+
+    if req_rle > 0 {
+        let max_rle_unc = req_rle
+            .checked_mul(2)
+            .ok_or_else(|| ImgError::overflow("exr_dwa_rle_max", Some(req_rle), Some(2)))?;
+        if rle_raw != req_rle || rle_comp == 0 || rle_unc > max_rle_unc {
+            return Err(ImgError::malformed(
+                "OpenEXR DWA RLE stream size mismatch",
+                None,
+            ));
+        }
+    } else if rle_raw != 0 || rle_comp != 0 || rle_unc != 0 {
+        return Err(ImgError::malformed(
+            "unexpected OpenEXR DWA RLE stream data",
+            None,
+        ));
+    }
+
+    let blocks_per_chan = (width.div_ceil(8) as u64)
+        .checked_mul(height.div_ceil(8) as u64)
+        .ok_or_else(|| {
+            ImgError::overflow("exr_dwa_blocks", Some(width as u64), Some(height as u64))
+        })?;
+    let max_dc = blocks_per_chan
+        .checked_mul(num_dct)
+        .ok_or_else(|| ImgError::overflow("exr_dwa_dc", Some(blocks_per_chan), Some(num_dct)))?;
+    let max_ac = max_dc
+        .checked_mul(63)
+        .ok_or_else(|| ImgError::overflow("exr_dwa_ac", Some(max_dc), Some(63)))?;
+
+    if dc_count > max_dc || ac_count > max_ac {
+        return Err(ImgError::malformed(
+            "OpenEXR DWA DCT coefficient count exceeds block capacity",
+            None,
+        ));
+    }
+    if (dc_comp == 0 && dc_count != 0) || (ac_comp == 0 && ac_count != 0) {
+        return Err(ImgError::malformed(
+            "OpenEXR DWA missing compressed DCT stream for non-zero count",
+            None,
+        ));
+    }
+
+    // 1. Decompress UNKNOWN stream (zlib).
+    let unknown_len = usize::try_from(unknown_unc)
+        .map_err(|_| ImgError::overflow("exr_dwa_unknown_usize", Some(unknown_unc), None))?;
+    if unknown_len > 0 {
+        live.ensure_len(&mut sc.unknown, unknown_len, 0)?;
+        decompress_zlib_exact(
+            comp_unknown,
+            &mut sc.unknown[..unknown_len],
+            "OpenEXR DWA UNKNOWN",
+        )?;
+    }
+
+    // 2. Decompress AC stream (OpenEXR Huffman or zlib).
+    let ac_len = usize::try_from(ac_count)
+        .map_err(|_| ImgError::overflow("exr_dwa_ac_usize", Some(ac_count), None))?;
+    if ac_comp > 0 {
+        live.ensure_len(&mut sc.ac, ac_len, 0)?;
+        match ac_compression {
+            AC_STATIC_HUFFMAN => {
+                huf_decompress(comp_ac, &mut sc.ac[..ac_len], &mut sc.huf, live)?;
+            }
+            AC_DEFLATE => {
+                let ac_bytes = ac_len
+                    .checked_mul(2)
+                    .ok_or_else(|| ImgError::overflow("exr_dwa_ac_bytes", Some(ac_count), None))?;
+                live.ensure_len(&mut sc.tmp, ac_bytes, 0)?;
+                decompress_zlib_exact(comp_ac, &mut sc.tmp[..ac_bytes], "OpenEXR DWA AC")?;
+                for (slot, &pair) in sc.ac[..ac_len]
+                    .iter_mut()
+                    .zip(sc.tmp[..ac_bytes].as_chunks::<2>().0)
+                {
+                    *slot = u16::from_le_bytes(pair);
+                }
+            }
+            _ => {
+                return Err(ImgError::malformed(
+                    format!("invalid OpenEXR DWA AC compression mode {ac_compression}"),
+                    None,
+                ));
+            }
+        }
+    }
+
+    // 3. Decompress DC stream (zlib + OpenEXR predictor/reorder).
+    let dc_bytes_u64 = dc_count
+        .checked_mul(2)
+        .ok_or_else(|| ImgError::overflow("exr_dwa_dc_bytes", Some(dc_count), Some(2)))?;
+    let dc_bytes = usize::try_from(dc_bytes_u64)
+        .map_err(|_| ImgError::overflow("exr_dwa_dc_usize", Some(dc_bytes_u64), None))?;
+    if dc_comp > 0 {
+        live.ensure_len(&mut sc.dc, dc_bytes, 0)?;
+        live.ensure_len(&mut sc.tmp, dc_bytes, 0)?;
+        decompress_zlib_exact(comp_dc, &mut sc.tmp[..dc_bytes], "OpenEXR DWA DC")?;
+        unpredict_and_reorder(&mut sc.tmp[..dc_bytes], &mut sc.dc[..dc_bytes]);
+    }
+
+    // 4. Decompress RLE stream (zlib + raw OpenEXR RLE).
+    let rle_raw_len = usize::try_from(rle_raw)
+        .map_err(|_| ImgError::overflow("exr_dwa_rle_raw_usize", Some(rle_raw), None))?;
+    if rle_raw_len > 0 {
+        let rle_unc_len = usize::try_from(rle_unc)
+            .map_err(|_| ImgError::overflow("exr_dwa_rle_unc_usize", Some(rle_unc), None))?;
+        live.ensure_len(&mut sc.tmp, rle_unc_len, 0)?;
+        live.ensure_len(&mut sc.rle_raw, rle_raw_len, 0)?;
+        decompress_zlib_exact(comp_rle, &mut sc.tmp[..rle_unc_len], "OpenEXR DWA RLE")?;
+        rle_decompress_raw(&sc.tmp[..rle_unc_len], &mut sc.rle_raw[..rle_raw_len])?;
+    }
+
+    // Lazily populate the `toLinear` half->half LUT after required buffers are
+    // allocated, so a tight budget falls back to inline evaluation cleanly.
+    if needs_linear
+        && sc.to_linear.is_empty()
+        && pixels >= DWA_LUT_PIXEL_THRESHOLD
+        && live.can_reserve((DWA_LUT_LEN * 2) as u64)
+    {
+        live.ensure_len(&mut sc.to_linear, DWA_LUT_LEN, 0)?;
+        fill_to_linear_lut(&mut sc.to_linear);
+    }
+    let lut = if sc.to_linear.len() == DWA_LUT_LEN {
+        Some(sc.to_linear.as_slice())
+    } else {
+        None
+    };
+
+    let geom = BlockGeom {
+        width,
+        height,
+        row_stride,
+    };
+    let mut streams = DctStreams {
+        ac: &sc.ac[..ac_len],
+        ac_pos: 0,
+        dc: &sc.dc[..dc_bytes],
+        dc_pos: 0,
+        lut,
+    };
+
+    let processed = &mut sc.processed[..channels.len()];
+    processed.fill(false);
+
+    // 5. Decode 3-channel CSC (Y'CbCr -> R'G'B') LOSSY_DCT sets first.
+    for &[r, g, b] in &sc.csc_sets {
+        let mk = |idx: usize| DctTarget {
+            ch_row_off: channels[idx].byte_offset * width,
+            is_float: channels[idx].sample_type == ExrSampleType::Float,
+        };
+        decode_dct_group([mk(r), mk(g), mk(b)], &geom, true, &mut streams, dst)?;
+        processed[r] = true;
+        processed[g] = true;
+        processed[b] = true;
+    }
+
+    // 6. Decode remaining channels in header order.
+    let mut rle_off = 0usize;
+    let mut unk_off = 0usize;
+    for (c, ch) in channels.iter().enumerate() {
+        let bps = ch.sample_type.bytes_per_sample();
+        let ch_bytes = pixels * bps;
+        if processed[c] {
+            continue;
+        }
+        let ch_row_off = ch.byte_offset * width;
+        match sc.schemes[c] {
+            Scheme::LossyDct => {
+                let target = DctTarget {
+                    ch_row_off,
+                    is_float: ch.sample_type == ExrSampleType::Float,
+                };
+                decode_dct_group([target], &geom, !ch.p_linear, &mut streams, dst)?;
+            }
+            Scheme::Rle => {
+                let src_ch = &sc.rle_raw[rle_off..rle_off + ch_bytes];
+                rle_off += ch_bytes;
+                if bps == 2 {
+                    let (p0, p1) = src_ch.split_at(pixels);
+                    for y in 0..height {
+                        let s = y * width;
+                        let d = y * row_stride + ch_row_off;
+                        let out_row = dst[d..d + width * 2].as_chunks_mut::<2>().0;
+                        for ((slot, &b0), &b1) in out_row
+                            .iter_mut()
+                            .zip(&p0[s..s + width])
+                            .zip(&p1[s..s + width])
+                        {
+                            *slot = [b0, b1];
+                        }
+                    }
+                } else {
+                    let p0 = &src_ch[..pixels];
+                    let p1 = &src_ch[pixels..pixels * 2];
+                    let p2 = &src_ch[pixels * 2..pixels * 3];
+                    let p3 = &src_ch[pixels * 3..pixels * 4];
+                    for y in 0..height {
+                        let s = y * width;
+                        let d = y * row_stride + ch_row_off;
+                        let out_row = dst[d..d + width * 4].as_chunks_mut::<4>().0;
+                        for ((((slot, &b0), &b1), &b2), &b3) in out_row
+                            .iter_mut()
+                            .zip(&p0[s..s + width])
+                            .zip(&p1[s..s + width])
+                            .zip(&p2[s..s + width])
+                            .zip(&p3[s..s + width])
+                        {
+                            *slot = [b0, b1, b2, b3];
+                        }
+                    }
+                }
+            }
+            Scheme::Unknown => {
+                let src_ch = &sc.unknown[unk_off..unk_off + ch_bytes];
+                unk_off += ch_bytes;
+                let ch_row_bytes = width * bps;
+                for y in 0..height {
+                    let s = y * ch_row_bytes;
+                    let d = y * row_stride + ch_row_off;
+                    dst[d..d + ch_row_bytes].copy_from_slice(&src_ch[s..s + ch_row_bytes]);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

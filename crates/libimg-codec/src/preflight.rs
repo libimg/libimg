@@ -2901,75 +2901,184 @@ fn read_sized_uint(cur: &mut SafeCursor<'_>, size_bytes: u8) -> ImgResult<u64> {
     }
 }
 
-fn preflight_openexr(
-    src: &[u8],
-    is_complete: bool,
-    budget: &ResourceBudget,
-) -> ImgResult<PreflightReport> {
-    let mut cur = SafeCursor::new(src);
-    let magic = cur.read_array::<4>()?;
-    if magic != [0x76, 0x2F, 0x31, 0x01] {
-        return Err(ImgError::malformed("invalid OpenEXR magic", Some(0)));
+/// Scanlines per OpenEXR scanline block for a given `compression` byte code.
+pub(crate) const fn openexr_lines_per_chunk(compression: u8) -> u32 {
+    match compression {
+        0..=2 => 1,
+        3 | 5 => 16,
+        4 | 6 | 7 | 8 | 11 => 32,
+        9 | 10 | 12 => 256,
+        _ => 1,
     }
-    let version_field = cur.read_u32_le()?;
-    let version = version_field & 0xFF;
-    if version != 2 {
-        return Err(ImgError::malformed(
-            format!("unsupported OpenEXR version {version}"),
-            Some(4),
-        ));
-    }
-    let is_tiled = (version_field & 0x200) != 0;
-    let is_multipart = (version_field & 0x1000) != 0;
-    if is_multipart {
-        return Err(ImgError::unsupported(
-            "OpenEXR multipart header preflight requires part table",
-            Some(4),
-        ));
-    }
+}
 
-    let mut guard = CycleGuard::from_budget(budget);
-    let mut metadata_bytes = 0u64;
+fn openexr_num_levels(dim: u32, round_up: bool) -> u32 {
+    let mut x = dim;
+    let mut y = 0u32;
+    let mut rem = 0u32;
+    while x > 1 {
+        if (x & 1) != 0 {
+            rem = 1;
+        }
+        y += 1;
+        x >>= 1;
+    }
+    if round_up { y + rem + 1 } else { y + 1 }
+}
+
+fn openexr_level_size(dim: u32, level: u32, round_up: bool) -> u64 {
+    let d = u64::from(dim);
+    let b = 1u64 << level;
+    let mut s = d / b;
+    if round_up && s * b < d {
+        s += 1;
+    }
+    s.max(1)
+}
+
+/// Compute the total tile chunk count across all resolution levels for an
+/// OpenEXR `tiledesc` (`ONE_LEVEL = 0`, `MIPMAP_LEVELS = 1`, `RIPMAP_LEVELS = 2`;
+/// `ROUND_DOWN = 0`, `ROUND_UP = 1`).
+pub(crate) fn openexr_tile_chunk_count(
+    width: u32,
+    height: u32,
+    tx: u32,
+    ty: u32,
+    mode: u8,
+) -> ImgResult<u64> {
+    if tx == 0 || ty == 0 {
+        return Err(ImgError::malformed(
+            "OpenEXR tile size must be non-zero",
+            None,
+        ));
+    }
+    let level_mode = mode & 0x0F;
+    let round_mode = (mode >> 4) & 0x0F;
+    let round_up = match round_mode {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(ImgError::malformed(
+                format!("invalid OpenEXR tile rounding mode {round_mode}"),
+                None,
+            ));
+        }
+    };
+    let tx64 = u64::from(tx);
+    let ty64 = u64::from(ty);
+    match level_mode {
+        0 => {
+            let cols = u64::from(width.div_ceil(tx));
+            let rows = u64::from(height.div_ceil(ty));
+            cols.checked_mul(rows)
+                .ok_or_else(|| ImgError::overflow("exr_tile_chunk_count", Some(cols), Some(rows)))
+        }
+        1 => {
+            let levels = openexr_num_levels(width.max(height), round_up);
+            let mut total = 0u64;
+            for lvl in 0..levels {
+                let cols = openexr_level_size(width, lvl, round_up).div_ceil(tx64);
+                let rows = openexr_level_size(height, lvl, round_up).div_ceil(ty64);
+                let count = cols.checked_mul(rows).ok_or_else(|| {
+                    ImgError::overflow("exr_tile_chunk_count", Some(cols), Some(rows))
+                })?;
+                total = total.checked_add(count).ok_or_else(|| {
+                    ImgError::overflow("exr_tile_chunk_count", Some(total), Some(count))
+                })?;
+            }
+            Ok(total)
+        }
+        2 => {
+            let nx = openexr_num_levels(width, round_up);
+            let ny = openexr_num_levels(height, round_up);
+            let mut sum_x = 0u64;
+            for lx in 0..nx {
+                let cols = openexr_level_size(width, lx, round_up).div_ceil(tx64);
+                sum_x = sum_x.checked_add(cols).ok_or_else(|| {
+                    ImgError::overflow("exr_tile_chunk_count", Some(sum_x), Some(cols))
+                })?;
+            }
+            let mut sum_y = 0u64;
+            for ly in 0..ny {
+                let rows = openexr_level_size(height, ly, round_up).div_ceil(ty64);
+                sum_y = sum_y.checked_add(rows).ok_or_else(|| {
+                    ImgError::overflow("exr_tile_chunk_count", Some(sum_y), Some(rows))
+                })?;
+            }
+            sum_x
+                .checked_mul(sum_y)
+                .ok_or_else(|| ImgError::overflow("exr_tile_chunk_count", Some(sum_x), Some(sum_y)))
+        }
+        _ => Err(ImgError::malformed(
+            format!("invalid OpenEXR tile level mode {level_mode}"),
+            None,
+        )),
+    }
+}
+
+struct ExrPreflightPart {
+    width: u32,
+    height: u32,
+    live_bytes: u64,
+    chunk_count: u64,
+    increasing_y: bool,
+}
+
+enum ExrPreflightPartOutcome {
+    Part(ExrPreflightPart),
+    Incomplete(Option<(u32, u32, u64)>),
+}
+
+fn preflight_openexr_report(
+    dims: Option<(u32, u32, u64)>,
+    metadata_bytes: u64,
+    steps: u64,
+) -> PreflightReport {
+    let (width, height, estimated_live_bytes) = match dims {
+        Some((w, h, bytes)) => (Some(w), Some(h), bytes),
+        None => (None, None, 0),
+    };
+    PreflightReport {
+        container: ContainerKind::OpenExr,
+        width,
+        height,
+        estimated_live_bytes,
+        frames: 1,
+        progressive_scans: 0,
+        metadata_bytes,
+        chunks_or_boxes_inspected: steps,
+        orientation: None,
+        has_gain_map: false,
+    }
+}
+
+fn preflight_openexr_part(
+    cur: &mut SafeCursor<'_>,
+    is_complete: bool,
+    flags: (bool, bool, bool),
+    budget: &ResourceBudget,
+    guard: &mut CycleGuard,
+    metadata_bytes: &mut u64,
+) -> ImgResult<ExrPreflightPartOutcome> {
+    let (single_tile, is_non_image, is_multipart) = flags;
     let mut data_window: Option<(i32, i32, i32, i32)> = None;
     let mut display_window: Option<(i32, i32, i32, i32)> = None;
     let mut bpp: u64 = 0;
     let mut compression: Option<u8> = None;
     let mut line_order: Option<u8> = None;
     let mut tile_desc: Option<(u32, u32, u8)> = None;
+    let mut part_type: Option<(bool, bool)> = None; // (is_tiled, is_deep)
+    let mut declared_chunks: Option<u64> = None;
     let mut saw_header_end = false;
 
     loop {
         if !is_complete && cur.is_empty() {
-            return Ok(PreflightReport {
-                container: ContainerKind::OpenExr,
-                width: None,
-                height: None,
-                estimated_live_bytes: 0,
-                frames: 1,
-                progressive_scans: 0,
-                metadata_bytes,
-                chunks_or_boxes_inspected: guard.steps(),
-                orientation: None,
-                has_gain_map: false,
-            });
+            return Ok(ExrPreflightPartOutcome::Incomplete(None));
         }
         guard.visit_offset(cur.stream_offset())?;
-        let name = match read_c_string_bounded(&mut cur, 255) {
+        let name = match read_c_string_bounded(cur, 255) {
             Ok(n) => n,
-            Err(_) if !is_complete => {
-                return Ok(PreflightReport {
-                    container: ContainerKind::OpenExr,
-                    width: None,
-                    height: None,
-                    estimated_live_bytes: 0,
-                    frames: 1,
-                    progressive_scans: 0,
-                    metadata_bytes,
-                    chunks_or_boxes_inspected: guard.steps(),
-                    orientation: None,
-                    has_gain_map: false,
-                });
-            }
+            Err(_) if !is_complete => return Ok(ExrPreflightPartOutcome::Incomplete(None)),
             Err(e) => return Err(e),
         };
         if name.is_empty() {
@@ -2977,34 +3086,27 @@ fn preflight_openexr(
             break;
         }
         if !is_complete && cur.is_empty() {
-            return Ok(PreflightReport {
-                container: ContainerKind::OpenExr,
-                width: None,
-                height: None,
-                estimated_live_bytes: 0,
-                frames: 1,
-                progressive_scans: 0,
-                metadata_bytes,
-                chunks_or_boxes_inspected: guard.steps(),
-                orientation: None,
-                has_gain_map: false,
-            });
+            return Ok(ExrPreflightPartOutcome::Incomplete(None));
         }
-        let attr_type = read_c_string_bounded(&mut cur, 255)?;
+        let attr_type = match read_c_string_bounded(cur, 255) {
+            Ok(t) => t,
+            Err(_) if !is_complete => break,
+            Err(e) => return Err(e),
+        };
         if !is_complete && cur.remaining() < 4 {
             break;
         }
         let attr_size = cur.read_u32_le()?;
         let attr_size_u64 = u64::from(attr_size);
         budget.check_chunk_bytes(attr_size_u64)?;
-        metadata_bytes = metadata_bytes.checked_add(attr_size_u64).ok_or_else(|| {
+        *metadata_bytes = metadata_bytes.checked_add(attr_size_u64).ok_or_else(|| {
             ImgError::overflow(
                 "exr_metadata_bytes",
-                Some(metadata_bytes),
+                Some(*metadata_bytes),
                 Some(attr_size_u64),
             )
         })?;
-        budget.check_metadata_bytes(metadata_bytes)?;
+        budget.check_metadata_bytes(*metadata_bytes)?;
 
         if (cur.remaining() as u64) < attr_size_u64 {
             if !is_complete {
@@ -3112,23 +3214,43 @@ fn preflight_openexr(
                 }
                 tile_desc = Some((x_size, y_size, mode));
             }
+            (b"type", b"string") => {
+                let ty_bytes = attr_cur.read_slice_at(0, attr_len)?;
+                part_type = Some(match ty_bytes {
+                    b"scanlineimage" => (false, false),
+                    b"tiledimage" => (true, false),
+                    b"deepscanline" => (false, true),
+                    b"deeptile" => (true, true),
+                    _ => {
+                        return Err(ImgError::unsupported(
+                            "unsupported OpenEXR part type attribute",
+                            Some(attr_cur.stream_offset()),
+                        ));
+                    }
+                });
+            }
+            (b"chunkCount", b"int") => {
+                if attr_len != 4 {
+                    return Err(ImgError::malformed(
+                        "invalid OpenEXR chunkCount attribute",
+                        None,
+                    ));
+                }
+                let cc = attr_cur.read_i32_le()?;
+                if cc < 0 {
+                    return Err(ImgError::malformed(
+                        "negative OpenEXR chunkCount attribute",
+                        None,
+                    ));
+                }
+                declared_chunks = Some(cc as u64);
+            }
             _ => {}
         }
     }
 
     if !is_complete && data_window.is_none() {
-        return Ok(PreflightReport {
-            container: ContainerKind::OpenExr,
-            width: None,
-            height: None,
-            estimated_live_bytes: 0,
-            frames: 1,
-            progressive_scans: 0,
-            metadata_bytes,
-            chunks_or_boxes_inspected: guard.steps(),
-            orientation: None,
-            has_gain_map: false,
-        });
+        return Ok(ExrPreflightPartOutcome::Incomplete(None));
     }
 
     let Some((x_min, y_min, x_max, y_max)) = data_window else {
@@ -3203,59 +3325,215 @@ fn preflight_openexr(
         })?;
     budget.check_alloc_bytes(live_bytes)?;
 
-    // Validate chunk offset table bounds & monotonicity (B8/B9).
-    let chunk_count: u64 = if is_tiled {
-        let Some((tx, ty, _mode)) = tile_desc else {
-            if !is_complete && !saw_header_end {
-                return Ok(PreflightReport {
-                    container: ContainerKind::OpenExr,
-                    width: Some(width),
-                    height: Some(height),
-                    estimated_live_bytes: live_bytes,
-                    frames: 1,
-                    progressive_scans: 0,
-                    metadata_bytes,
-                    chunks_or_boxes_inspected: guard.steps(),
-                    orientation: None,
-                    has_gain_map: false,
-                });
+    if !is_complete && !saw_header_end {
+        return Ok(ExrPreflightPartOutcome::Incomplete(Some((
+            width, height, live_bytes,
+        ))));
+    }
+
+    let (is_tiled, is_deep) = match part_type {
+        Some(pt) => pt,
+        None => {
+            if is_multipart || is_non_image {
+                return Err(ImgError::malformed(
+                    "OpenEXR multipart/deep header missing type attribute",
+                    None,
+                ));
             }
+            (single_tile, false)
+        }
+    };
+
+    let computed_chunks: u64 = if is_tiled {
+        let Some((tx, ty, mode)) = tile_desc else {
             return Err(ImgError::malformed(
                 "tiled OpenEXR missing tiles attribute",
                 None,
             ));
         };
-        let cols = u64::from(width.div_ceil(tx));
-        let rows = u64::from(height.div_ceil(ty));
-        cols.checked_mul(rows)
-            .ok_or_else(|| ImgError::overflow("exr_tile_chunk_count", Some(cols), Some(rows)))?
+        openexr_tile_chunk_count(width, height, tx, ty, mode)?
     } else {
-        let lines_per_chunk: u32 = match compression.unwrap_or(0) {
-            0..=2 => 1,
-            3 | 5 => 16,
-            4 | 6 | 7 | 8 | 11 => 32,
-            9 | 10 | 12 => 256,
-            _ => 1,
-        };
+        let lines_per_chunk = openexr_lines_per_chunk(compression.unwrap_or(0));
         u64::from(height.div_ceil(lines_per_chunk))
     };
-    budget.check_tile_count(chunk_count)?;
-    let table_bytes = chunk_count
+
+    let chunk_count = match declared_chunks {
+        Some(cc) => {
+            if cc != computed_chunks {
+                return Err(ImgError::malformed_bounds(
+                    "OpenEXR chunkCount does not match header geometry",
+                    None,
+                    computed_chunks,
+                    cc,
+                ));
+            }
+            cc
+        }
+        None => {
+            if is_multipart || is_deep {
+                return Err(ImgError::malformed(
+                    "OpenEXR multipart/deep header missing chunkCount attribute",
+                    None,
+                ));
+            }
+            computed_chunks
+        }
+    };
+
+    Ok(ExrPreflightPartOutcome::Part(ExrPreflightPart {
+        width,
+        height,
+        live_bytes,
+        chunk_count,
+        increasing_y: line_order.unwrap_or(0) == 0,
+    }))
+}
+
+fn preflight_openexr(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<PreflightReport> {
+    let mut cur = SafeCursor::new(src);
+    let magic = cur.read_array::<4>()?;
+    if magic != [0x76, 0x2F, 0x31, 0x01] {
+        return Err(ImgError::malformed("invalid OpenEXR magic", Some(0)));
+    }
+    let version_field = cur.read_u32_le()?;
+    let version = version_field & 0xFF;
+    if version != 2 {
+        return Err(ImgError::malformed(
+            format!("unsupported OpenEXR version {version}"),
+            Some(4),
+        ));
+    }
+    let single_tile = (version_field & 0x200) != 0;
+    let is_non_image = (version_field & 0x800) != 0;
+    let is_multipart = (version_field & 0x1000) != 0;
+    if single_tile && (is_non_image || is_multipart) {
+        return Err(ImgError::malformed(
+            "OpenEXR single-tile flag cannot combine with deep or multipart flags",
+            Some(4),
+        ));
+    }
+
+    let mut guard = CycleGuard::from_budget(budget);
+    let mut metadata_bytes = 0u64;
+    let flags = (single_tile, is_non_image, is_multipart);
+
+    let mut first_dims: Option<(u32, u32, u64)> = None;
+    let mut total_chunks = 0u64;
+    let mut parts: Vec<(u64, bool)> = Vec::new();
+
+    if is_multipart {
+        loop {
+            if cur.is_empty() {
+                if !is_complete {
+                    return Ok(preflight_openexr_report(
+                        first_dims,
+                        metadata_bytes,
+                        guard.steps(),
+                    ));
+                }
+                return Err(ImgError::malformed(
+                    "truncated OpenEXR multipart header list",
+                    Some(cur.stream_offset()),
+                ));
+            }
+            if src[cur.stream_offset() as usize] == 0 {
+                let _ = cur.read_u8()?;
+                break;
+            }
+            let next_count = u32::try_from(parts.len() + 1).map_err(|_| {
+                ImgError::budget_exceeded(
+                    BudgetKind::Frames,
+                    u64::from(budget.max_frames),
+                    (parts.len() as u64) + 1,
+                )
+            })?;
+            budget.check_frames(next_count)?;
+            match preflight_openexr_part(
+                &mut cur,
+                is_complete,
+                flags,
+                budget,
+                &mut guard,
+                &mut metadata_bytes,
+            )? {
+                ExrPreflightPartOutcome::Incomplete(dims) => {
+                    return Ok(preflight_openexr_report(
+                        first_dims.or(dims),
+                        metadata_bytes,
+                        guard.steps(),
+                    ));
+                }
+                ExrPreflightPartOutcome::Part(part) => {
+                    first_dims.get_or_insert((part.width, part.height, part.live_bytes));
+                    total_chunks = total_chunks.checked_add(part.chunk_count).ok_or_else(|| {
+                        ImgError::overflow(
+                            "exr_total_chunks",
+                            Some(total_chunks),
+                            Some(part.chunk_count),
+                        )
+                    })?;
+                    budget.check_tile_count(total_chunks)?;
+                    let parts_bytes = ((parts.len() + 1) as u64) * 16;
+                    budget.check_alloc_bytes(parts_bytes)?;
+                    parts.try_reserve(1).map_err(|_| {
+                        ImgError::budget_exceeded(
+                            BudgetKind::LiveBytes,
+                            budget.max_live_bytes,
+                            parts_bytes,
+                        )
+                    })?;
+                    parts.push((part.chunk_count, part.increasing_y));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(ImgError::malformed(
+                "OpenEXR multipart file contains zero parts",
+                Some(cur.stream_offset()),
+            ));
+        }
+    } else {
+        match preflight_openexr_part(
+            &mut cur,
+            is_complete,
+            flags,
+            budget,
+            &mut guard,
+            &mut metadata_bytes,
+        )? {
+            ExrPreflightPartOutcome::Incomplete(dims) => {
+                return Ok(preflight_openexr_report(
+                    dims,
+                    metadata_bytes,
+                    guard.steps(),
+                ));
+            }
+            ExrPreflightPartOutcome::Part(part) => {
+                first_dims = Some((part.width, part.height, part.live_bytes));
+                total_chunks = part.chunk_count;
+                budget.check_tile_count(total_chunks)?;
+                parts.try_reserve_exact(1).map_err(|_| {
+                    ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, 16)
+                })?;
+                parts.push((part.chunk_count, part.increasing_y));
+            }
+        }
+    }
+
+    // Validate chunk offset table bounds & per-part monotonicity (B8/B9).
+    let table_bytes = total_chunks
         .checked_mul(8)
-        .ok_or_else(|| ImgError::overflow("exr_chunk_table_bytes", Some(chunk_count), Some(8)))?;
+        .ok_or_else(|| ImgError::overflow("exr_chunk_table_bytes", Some(total_chunks), Some(8)))?;
     if !is_complete {
-        return Ok(PreflightReport {
-            container: ContainerKind::OpenExr,
-            width: Some(width),
-            height: Some(height),
-            estimated_live_bytes: live_bytes,
-            frames: 1,
-            progressive_scans: 0,
+        return Ok(preflight_openexr_report(
+            first_dims,
             metadata_bytes,
-            chunks_or_boxes_inspected: guard.steps(),
-            orientation: None,
-            has_gain_map: false,
-        });
+            guard.steps(),
+        ));
     }
     if (cur.remaining() as u64) < table_bytes {
         return Err(ImgError::malformed_bounds(
@@ -3266,34 +3544,28 @@ fn preflight_openexr(
         ));
     }
     let table_end = cur.stream_offset().saturating_add(table_bytes);
-    let increasing_y = line_order.unwrap_or(0) == 0;
-    let mut prev_chunk_off = 0u64;
-    for idx in 0..chunk_count {
-        let off = cur.read_u64_le()?;
-        if off < table_end
-            || off >= src.len() as u64
-            || (increasing_y && idx > 0 && off <= prev_chunk_off)
-        {
-            return Err(ImgError::malformed(
-                format!("corrupt OpenEXR chunk offset {off} at chunk {idx}"),
-                Some(cur.stream_offset()),
-            ));
+    for (chunk_count, increasing_y) in parts {
+        let mut prev_chunk_off = 0u64;
+        for idx in 0..chunk_count {
+            let off = cur.read_u64_le()?;
+            if off < table_end
+                || off >= src.len() as u64
+                || (increasing_y && idx > 0 && off <= prev_chunk_off)
+            {
+                return Err(ImgError::malformed(
+                    format!("corrupt OpenEXR chunk offset {off} at chunk {idx}"),
+                    Some(cur.stream_offset()),
+                ));
+            }
+            prev_chunk_off = off;
         }
-        prev_chunk_off = off;
     }
 
-    Ok(PreflightReport {
-        container: ContainerKind::OpenExr,
-        width: Some(width),
-        height: Some(height),
-        estimated_live_bytes: live_bytes,
-        frames: 1,
-        progressive_scans: 0,
+    Ok(preflight_openexr_report(
+        first_dims,
         metadata_bytes,
-        chunks_or_boxes_inspected: guard.steps(),
-        orientation: None,
-        has_gain_map: false,
-    })
+        guard.steps(),
+    ))
 }
 
 fn read_c_string_bounded(cur: &mut SafeCursor<'_>, max_len: usize) -> ImgResult<Vec<u8>> {

@@ -22,7 +22,7 @@ qoi = []
 raw = ["dep:libimg-raw"]
 tiff = []
 webp = []
-exr = ["dep:exr"]
+exr = []
 gif = []
 dng = ["dep:libimg-raw"]
 bmp = []
@@ -35,7 +35,6 @@ dds = []
 psd = []
 
 [dependencies]
-exr = { workspace = true, optional = true }
 fabric_av1 = { workspace = true, optional = true }
 libimg-core.workspace = true
 libimg-io.workspace = true
@@ -45,6 +44,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+exr.workspace = true
 fdeflate.workspace = true
 flate2.workspace = true
 gif.workspace = true

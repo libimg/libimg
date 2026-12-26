@@ -98,7 +98,9 @@ pub use exif::{
 };
 
 #[cfg(feature = "exr")]
-pub use exr_codec::{decode_exr, encode_exr};
+pub use exr_codec::{
+    ExrCompression, ExrEncodeOptions, decode_exr, encode_exr, encode_exr_with_options,
+};
 #[cfg(feature = "farbfeld")]
 pub use farbfeld::{decode_farbfeld, encode_farbfeld};
 pub use gainmap::{

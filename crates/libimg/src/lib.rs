@@ -213,6 +213,10 @@ pub use libimg_codec::{
     sniff_container, strip_exif_prefix, unwrap_heif_exif, validate_plugin_image,
     validate_plugin_preflight,
 };
+#[cfg(feature = "exr")]
+pub use libimg_codec::{
+    ExrCompression, ExrEncodeOptions, decode_exr, encode_exr, encode_exr_with_options,
+};
 #[cfg(feature = "gif")]
 pub use libimg_codec::{
     GifDecodedFrame, GifDisposal, GifFrameInput, decode_gif, decode_gif_frames, encode_gif,
@@ -251,8 +255,6 @@ pub use libimg_codec::{decode_bmp, encode_bmp};
 pub use libimg_codec::{decode_dds, encode_dds};
 #[cfg(feature = "dng")]
 pub use libimg_codec::{decode_dng, develop_dng, encode_dng};
-#[cfg(feature = "exr")]
-pub use libimg_codec::{decode_exr, encode_exr};
 #[cfg(feature = "farbfeld")]
 pub use libimg_codec::{decode_farbfeld, encode_farbfeld};
 #[cfg(feature = "hdr")]
