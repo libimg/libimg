@@ -953,6 +953,20 @@ impl ImgContext {
                 &self.budget,
             );
         }
+        #[cfg(feature = "avif")]
+        if format == CodecFormat::Avif {
+            let mut opts = libimg_codec::AvifEncodeOptions::default();
+            if image.spec.format.sample_type == libimg_core::SampleType::U16 {
+                opts.bit_depth = libimg_codec::AvifBitDepth::Ten;
+            }
+            return libimg_codec::encode_avif_with_budget(
+                &image.spec,
+                &image.data,
+                opts,
+                image.gain_map.as_ref(),
+                &self.budget,
+            );
+        }
         encode_format(image, format)
     }
 

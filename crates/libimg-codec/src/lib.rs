@@ -83,8 +83,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "avif")]
 pub use avif_codec::{
     AvifBitDepth, AvifEncodeOptions, decode_avif, decode_avif_frames, encode_avif,
-    encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_gain_map,
-    encode_avif_with_options,
+    encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_budget,
+    encode_avif_with_gain_map, encode_avif_with_options,
 };
 #[cfg(feature = "bmp")]
 pub use bmp_codec::{decode_bmp, encode_bmp};

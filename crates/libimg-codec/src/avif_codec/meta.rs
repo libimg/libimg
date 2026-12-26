@@ -60,6 +60,7 @@ pub(super) struct AvifContainer<'a> {
     pub(super) moov: Option<(&'a [u8], u64)>,
 }
 
+#[cfg(test)]
 pub(super) fn parse_avif_container<'a>(
     src: &'a [u8],
     budget: &ResourceBudget,

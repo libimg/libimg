@@ -72,6 +72,3 @@ unsafe_code = "forbid"
 
 [profile.dev.package.fabric_av1]
 opt-level = 2
-
-[profile.dev.package.rav1e]
-opt-level = 2

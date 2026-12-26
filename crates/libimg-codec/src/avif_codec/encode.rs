@@ -1,5 +1,11 @@
-//! Still AVIF and animated all-intra `avis` ISOBMFF encoding and box remuxing.
+//! Clean-room still AVIF (AVIF v1.1.0 / MIAF / ISO/IEC 23008-12) and animated
+//! all-intra `avis` ISOBMFF encoding and direct single-pass muxing backed by
+//! [`super::av1_enc`].
 
+use super::av1_enc::{
+    AV1_MAX_DIMENSION, Av1ColorConfig, Av1FrameInput, ChromaFormat, EncodedAv1, LiveBudget,
+    PlaneView, encode_av1_frame, quality_to_qindex,
+};
 use super::*;
 
 /// Encode an interleaved `U8` or `U16` image (`Gray`, `GrayAlpha`, `Rgb`, `Rgba`) as AVIF using
@@ -23,13 +29,29 @@ pub fn encode_avif_with_options(
 }
 
 /// Encode an AVIF image while preserving an optional unmodified AV1 [`GainMap`] (`tmap` and/or
-/// `urn:com:photo:aux:hdrgainmap` auxiliary item), `spec.color.icc_profile` (`colr prof`), and
-/// `spec.exif` / `spec.orientation` (`Exif` item).
+/// `urn:com:photo:aux:hdrgainmap` auxiliary item), `spec.color.icc_profile` (`colr prof`), CICP
+/// (`colr nclx`), `spec.color.alpha` (`prem` when premultiplied), and `spec.exif` /
+/// `spec.orientation` (`Exif` item), under [`ResourceBudget::default()`].
 pub fn encode_avif_with_gain_map(
     spec: &ImageSpec,
     data: &[u8],
     opts: AvifEncodeOptions,
     gain_map: Option<&GainMap>,
+) -> ImgResult<Vec<u8>> {
+    encode_avif_with_budget(spec, data, opts, gain_map, &ResourceBudget::default())
+}
+
+/// Encode an interleaved `U8` or `U16` image (`Gray`, `GrayAlpha`, `Rgb`, `Rgba`) as a still AVIF
+/// container under an explicit [`ResourceBudget`], mirroring `encode_jpeg_with_budget`.
+///
+/// Every plane, AV1 OBU, and ISOBMFF allocation is gated through
+/// [`ResourceBudget::check_alloc_bytes`] and `max_total_bytes` prior to `try_reserve_exact`.
+pub fn encode_avif_with_budget(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: AvifEncodeOptions,
+    gain_map: Option<&GainMap>,
+    budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
     if spec.width == 0 || spec.height == 0 {
         return Err(ImgError::malformed(
@@ -38,6 +60,17 @@ pub fn encode_avif_with_gain_map(
         ));
     }
     validate_avif_encode_options(opts)?;
+    budget.validate()?;
+    let _ = budget.check_dimensions(spec.width, spec.height)?;
+    if spec.width > AV1_MAX_DIMENSION || spec.height > AV1_MAX_DIMENSION {
+        return Err(ImgError::unsupported(
+            format!(
+                "AVIF dimensions {}x{} exceed AV1 maximum {AV1_MAX_DIMENSION}",
+                spec.width, spec.height
+            ),
+            None,
+        ));
+    }
     if spec.format.is_planar {
         return Err(ImgError::unsupported(
             "AVIF encoder requires interleaved pixels",
@@ -53,637 +86,102 @@ pub fn encode_avif_with_gain_map(
             data.len() as u64,
         ));
     }
+    validate_avif_pixel_format(spec.format)?;
 
-    if let Some(gm) = gain_map
-        && gm.image_format == GainMapImageFormat::Av1
-        && let Some(ref iso) = gm.iso_21496
-    {
-        let _ = parse_iso_21496_1(iso)?;
-    }
-
-    let w = spec.width as usize;
-    let h = spec.height as usize;
-    let ravif_bd = match opts.bit_depth {
-        AvifBitDepth::Eight => RavifBitDepth::Eight,
-        AvifBitDepth::Ten => RavifBitDepth::Ten,
-    };
-    let exif = prepare_exif_for_encode(spec.exif.as_deref(), spec.orientation)?;
-    let mut enc = Encoder::new()
-        .with_quality(opts.quality)
-        .with_alpha_quality(opts.alpha_quality)
-        .with_speed(opts.speed)
-        .with_bit_depth(ravif_bd)
-        .with_internal_color_model(ColorModel::YCbCr)
-        .with_alpha_color_mode(AlphaColorMode::UnassociatedClean)
-        .with_num_threads(Some(1));
-    if let Some(exif_bytes) = exif {
-        enc = enc.with_exif(exif_bytes);
-    }
-
-    let map_err = |e: ravif::Error| ImgError::malformed(format!("AVIF encode failed: {e}"), None);
-
-    let avif_file = match (spec.format.sample_type, spec.format.layout) {
-        (SampleType::U8, ChannelLayout::Gray) => {
-            let px: Vec<RGB8> = data.iter().map(|&g| RGB8::new(g, g, g)).collect();
-            Ok(enc
-                .encode_rgb(Img::new(&px, w, h))
-                .map_err(map_err)?
-                .avif_file)
-        }
-        (SampleType::U8, ChannelLayout::Rgb) => {
-            let px: Vec<RGB8> = data
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|p| RGB8::new(p[0], p[1], p[2]))
-                .collect();
-            Ok(enc
-                .encode_rgb(Img::new(&px, w, h))
-                .map_err(map_err)?
-                .avif_file)
-        }
-        (SampleType::U8, ChannelLayout::GrayAlpha) => {
-            let px: Vec<RGBA8> = data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|p| RGBA8::new(p[0], p[0], p[0], p[1]))
-                .collect();
-            Ok(enc
-                .encode_rgba(Img::new(&px, w, h))
-                .map_err(map_err)?
-                .avif_file)
-        }
-        (SampleType::U8, ChannelLayout::Rgba) => {
-            let px: Vec<RGBA8> = data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|p| RGBA8::new(p[0], p[1], p[2], p[3]))
-                .collect();
-            Ok(enc
-                .encode_rgba(Img::new(&px, w, h))
-                .map_err(map_err)?
-                .avif_file)
-        }
-        (SampleType::U16, layout) => {
-            if !matches!(
-                layout,
-                ChannelLayout::Gray
-                    | ChannelLayout::GrayAlpha
-                    | ChannelLayout::Rgb
-                    | ChannelLayout::Rgba
-            ) {
-                return Err(ImgError::unsupported(
-                    format!("AVIF encoder does not support U16 layout {layout:?}"),
-                    None,
-                ));
-            }
-            let bits = u32::from(spec.format.bit_depth.bits().clamp(1, 16));
-            let src_max = (1u32 << bits) - 1;
-            if opts.bit_depth == AvifBitDepth::Eight {
-                let u8_data: Vec<u8> = data
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| {
-                        let v = u32::from(u16::from_ne_bytes([b[0], b[1]])).min(src_max);
-                        ((v * 255 + src_max / 2) / src_max) as u8
-                    })
-                    .collect();
-                let u8_fmt = PixelFormat::new(layout, SampleType::U8, BitDepth::B8, false)?;
-                let mut u8_spec = ImageSpec::new(spec.width, spec.height, u8_fmt)?;
-                u8_spec.color = spec.color.clone();
-                u8_spec.orientation = spec.orientation;
-                u8_spec.exif = spec.exif.clone();
-                return encode_avif_with_gain_map(&u8_spec, &u8_data, opts, gain_map);
-            }
-            let to10 = |b: &[u8]| -> u16 {
-                let v = u32::from(u16::from_ne_bytes([b[0], b[1]])).min(src_max);
-                if src_max == 1023 {
-                    v as u16
-                } else {
-                    ((v * 1023 + src_max / 2) / src_max) as u16
-                }
-            };
-            let px_count = w * h;
-            let mut planes = Vec::with_capacity(px_count);
-            // Encode 10-bit RGB directly in full-range GBR (`MatrixCoefficients::Identity`)
-            // to preserve full 10-bit precision without YCbCr rounding loss.
-            let alpha = match layout {
-                ChannelLayout::Gray => {
-                    for p in data.as_chunks::<2>().0 {
-                        let g = to10(p);
-                        planes.push([g, g, g]);
-                    }
-                    None
-                }
-                ChannelLayout::GrayAlpha => {
-                    let mut a_vec = Vec::with_capacity(px_count);
-                    for p in data.as_chunks::<4>().0 {
-                        let g = to10(&p[0..2]);
-                        planes.push([g, g, g]);
-                        a_vec.push(to10(&p[2..4]));
-                    }
-                    Some(a_vec)
-                }
-                ChannelLayout::Rgb => {
-                    for p in data.as_chunks::<6>().0 {
-                        let (r, g, b) = (to10(&p[0..2]), to10(&p[2..4]), to10(&p[4..6]));
-                        planes.push([g, b, r]);
-                    }
-                    None
-                }
-                ChannelLayout::Rgba => {
-                    let mut a_vec = Vec::with_capacity(px_count);
-                    for p in data.as_chunks::<8>().0 {
-                        let (r, g, b) = (to10(&p[0..2]), to10(&p[2..4]), to10(&p[4..6]));
-                        planes.push([g, b, r]);
-                        a_vec.push(to10(&p[6..8]));
-                    }
-                    Some(a_vec)
-                }
-                other => {
-                    return Err(ImgError::unsupported(
-                        format!("AVIF encoder does not support U16 layout {other:?}"),
-                        None,
-                    ));
-                }
-            };
-            let encoded = enc
-                .encode_raw_planes_10_bit(
-                    w,
-                    h,
-                    planes,
-                    alpha,
-                    PixelRange::Full,
-                    MatrixCoefficients::Identity,
-                )
-                .map_err(map_err)?;
-            Ok(encoded.avif_file)
-        }
-        (st, layout) => Err(ImgError::unsupported(
-            format!("AVIF encoder does not support {st:?} {layout:?}"),
-            None,
-        )),
-    }?;
-
-    let icc = spec.color.icc_profile.as_deref().filter(|b| !b.is_empty());
     let av1_gm = gain_map.filter(|gm| gm.image_format == GainMapImageFormat::Av1);
-    if icc.is_none() && av1_gm.is_none() {
-        return Ok(avif_file);
-    }
-    remux_avif_extras(&avif_file, icc, av1_gm, spec.width, spec.height)
-}
-
-fn push_bmff_box(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) -> ImgResult<()> {
-    let size = u32::try_from(payload.len().saturating_add(8))
-        .map_err(|_| ImgError::overflow("avif_box_size", Some(payload.len() as u64), None))?;
-    out.extend_from_slice(&size.to_be_bytes());
-    out.extend_from_slice(fourcc);
-    out.extend_from_slice(payload);
-    Ok(())
-}
-
-fn build_bmff_box(fourcc: &[u8; 4], payload: &[u8]) -> ImgResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(8 + payload.len());
-    push_bmff_box(&mut out, fourcc, payload)?;
-    Ok(out)
-}
-
-fn build_full_box(
-    fourcc: &[u8; 4],
-    version: u8,
-    flags: [u8; 3],
-    payload: &[u8],
-) -> ImgResult<Vec<u8>> {
-    let size = u32::try_from(payload.len().saturating_add(12))
-        .map_err(|_| ImgError::overflow("avif_box_size", Some(payload.len() as u64), None))?;
-    let mut out = Vec::with_capacity(12 + payload.len());
-    out.extend_from_slice(&size.to_be_bytes());
-    out.extend_from_slice(fourcc);
-    out.push(version);
-    out.extend_from_slice(&flags);
-    out.extend_from_slice(payload);
-    Ok(out)
-}
-
-fn build_infe_v2(
-    item_id: u16,
-    flags: [u8; 3],
-    item_type: &[u8; 4],
-    content_type: Option<&[u8]>,
-) -> ImgResult<Vec<u8>> {
-    let mut body = Vec::with_capacity(16 + content_type.map_or(0, <[u8]>::len));
-    body.push(2); // version 2
-    body.extend_from_slice(&flags);
-    body.extend_from_slice(&item_id.to_be_bytes());
-    body.extend_from_slice(&0u16.to_be_bytes()); // protection index
-    body.extend_from_slice(item_type);
-    body.push(0); // empty item_name
-    if let Some(ct) = content_type {
-        body.extend_from_slice(ct);
-        body.push(0);
-    }
-    build_bmff_box(b"infe", &body)
-}
-
-fn build_iref_entry_v0(typ: &[u8; 4], from_id: u16, to_ids: &[u16]) -> ImgResult<Vec<u8>> {
-    let mut body = Vec::with_capacity(4 + to_ids.len() * 2);
-    body.extend_from_slice(&from_id.to_be_bytes());
-    body.extend_from_slice(&(to_ids.len() as u16).to_be_bytes());
-    for &to in to_ids {
-        body.extend_from_slice(&to.to_be_bytes());
-    }
-    build_bmff_box(typ, &body)
-}
-
-fn split_simple_boxes(buf: &[u8]) -> ImgResult<Vec<([u8; 4], usize, usize)>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        if buf.len() - pos < 8 {
-            return Err(ImgError::malformed(
-                "truncated ISOBMFF box header during AVIF remux",
-                Some(pos as u64),
-            ));
+    if let Some(gm) = av1_gm {
+        if let Some(ref iso) = gm.iso_21496 {
+            let _ = parse_iso_21496_1(iso)?;
         }
-        let size =
-            u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-        let fourcc = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
-        if size < 8 || size > buf.len() - pos {
-            return Err(ImgError::malformed(
-                "invalid ISOBMFF box size during AVIF remux",
-                Some(pos as u64),
-            ));
-        }
-        out.push((fourcc, pos, pos + size));
-        pos += size;
-    }
-    Ok(out)
-}
-
-/// Losslessly inject `colr prof` ICC and/or an unmodified AV1 [`GainMap`] (`auxl` + optional
-/// `tmap` + optional XMP `mime`) into a freshly serialized `ravif` (`avif-serialize`) ISOBMFF
-/// container, rewriting `iloc` v0 file offsets to match the new `mdat` start.
-fn remux_avif_extras(
-    src: &[u8],
-    icc: Option<&[u8]>,
-    gain_map: Option<&GainMap>,
-    primary_w: u32,
-    primary_h: u32,
-) -> ImgResult<Vec<u8>> {
-    let top = split_simple_boxes(src)?;
-    let find = |list: &[([u8; 4], usize, usize)], tag: &[u8; 4]| {
-        list.iter()
-            .find(|(f, _, _)| f == tag)
-            .map(|&(_, s, e)| (s, e))
-    };
-    let (ftyp_s, ftyp_e) =
-        find(&top, b"ftyp").ok_or_else(|| ImgError::malformed("AVIF remux missing ftyp", None))?;
-    let (meta_s, meta_e) =
-        find(&top, b"meta").ok_or_else(|| ImgError::malformed("AVIF remux missing meta", None))?;
-    let (mdat_s, mdat_e) =
-        find(&top, b"mdat").ok_or_else(|| ImgError::malformed("AVIF remux missing mdat", None))?;
-    if meta_e - meta_s < 12 {
-        return Err(ImgError::malformed("AVIF remux truncated meta", None));
-    }
-    let meta_children_buf = &src[meta_s + 12..meta_e];
-    let mboxes = split_simple_boxes(meta_children_buf)?;
-
-    let (hdlr_s, hdlr_e) = find(&mboxes, b"hdlr")
-        .ok_or_else(|| ImgError::malformed("AVIF remux missing hdlr", None))?;
-    let (iinf_s, iinf_e) = find(&mboxes, b"iinf")
-        .ok_or_else(|| ImgError::malformed("AVIF remux missing iinf", None))?;
-    let (pitm_s, pitm_e) = find(&mboxes, b"pitm")
-        .ok_or_else(|| ImgError::malformed("AVIF remux missing pitm", None))?;
-    let (iloc_s, iloc_e) = find(&mboxes, b"iloc")
-        .ok_or_else(|| ImgError::malformed("AVIF remux missing iloc", None))?;
-    let (iprp_s, iprp_e) = find(&mboxes, b"iprp")
-        .ok_or_else(|| ImgError::malformed("AVIF remux missing iprp", None))?;
-    let iref_span = find(&mboxes, b"iref");
-
-    let pitm_box = &meta_children_buf[pitm_s..pitm_e];
-    if pitm_box.len() < 14 || pitm_box[8] != 0 {
-        return Err(ImgError::malformed("AVIF remux expects pitm v0", None));
-    }
-    let primary_id = u16::from_be_bytes([pitm_box[12], pitm_box[13]]);
-
-    // Parse iinf v0.
-    let iinf_box = &meta_children_buf[iinf_s..iinf_e];
-    if iinf_box.len() < 14 || iinf_box[8] != 0 {
-        return Err(ImgError::malformed("AVIF remux expects iinf v0", None));
-    }
-    let mut iinf_count = u16::from_be_bytes([iinf_box[12], iinf_box[13]]);
-    let mut iinf_entries = iinf_box[14..].to_vec();
-
-    // Parse iloc v0 (offset_size=4, length_size=4, base_offset_size=0).
-    let iloc_box = &meta_children_buf[iloc_s..iloc_e];
-    if iloc_box.len() < 16 || iloc_box[8] != 0 || iloc_box[12] != 0x44 || iloc_box[13] != 0 {
-        return Err(ImgError::malformed(
-            "AVIF remux expects iloc v0 (4/4/0)",
-            None,
-        ));
-    }
-    let mut ic = SafeCursor::new(&iloc_box[14..]);
-    let iloc_count = ic.read_u16_be()?;
-    type IlocEntry = (u16, u16, Vec<(u32, u32)>);
-    let mut existing_iloc: Vec<IlocEntry> = Vec::with_capacity(iloc_count as usize);
-    let mut max_item_id = primary_id;
-    for _ in 0..iloc_count {
-        let id = ic.read_u16_be()?;
-        max_item_id = max_item_id.max(id);
-        let dref = ic.read_u16_be()?;
-        let ext_count = ic.read_u16_be()?;
-        let mut exts = Vec::with_capacity(ext_count as usize);
-        for _ in 0..ext_count {
-            exts.push((ic.read_u32_be()?, ic.read_u32_be()?));
-        }
-        existing_iloc.push((id, dref, exts));
-    }
-
-    // Parse iprp -> ipco + ipma v0 (flags=0).
-    let iprp_body = &meta_children_buf[iprp_s + 8..iprp_e];
-    let pboxes = split_simple_boxes(iprp_body)?;
-    let (ipco_s, ipco_e) = find(&pboxes, b"ipco")
-        .ok_or_else(|| ImgError::malformed("AVIF remux missing ipco", None))?;
-    let (ipma_s, ipma_e) = find(&pboxes, b"ipma")
-        .ok_or_else(|| ImgError::malformed("AVIF remux missing ipma", None))?;
-    let mut ipco_body = iprp_body[ipco_s + 8..ipco_e].to_vec();
-    let mut prop_count = split_simple_boxes(&ipco_body)?.len();
-
-    let ipma_box = &iprp_body[ipma_s..ipma_e];
-    if ipma_box.len() < 16 || ipma_box[8..12] != [0, 0, 0, 0] {
-        return Err(ImgError::malformed(
-            "AVIF remux expects ipma v0 flags 0",
-            None,
-        ));
-    }
-    let mut pc = SafeCursor::new(&ipma_box[12..]);
-    let ipma_count = pc.read_u32_be()?;
-    let mut ipma_entries: Vec<(u16, Vec<u8>)> = Vec::with_capacity(ipma_count as usize + 2);
-    for _ in 0..ipma_count {
-        let id = pc.read_u16_be()?;
-        let ac = pc.read_u8()? as usize;
-        ipma_entries.push((id, pc.read_bytes(ac)?.to_vec()));
-    }
-
-    let mut iref_entries = match iref_span {
-        Some((s, e)) => {
-            let b = &meta_children_buf[s..e];
-            if b.len() < 12 || b[8] != 0 {
-                return Err(ImgError::malformed("AVIF remux expects iref v0", None));
-            }
-            b[12..].to_vec()
-        }
-        None => Vec::new(),
-    };
-
-    let push_prop = |ipco: &mut Vec<u8>,
-                     count: &mut usize,
-                     fourcc: &[u8; 4],
-                     payload: &[u8]|
-     -> ImgResult<u8> {
-        push_bmff_box(ipco, fourcc, payload)?;
-        *count += 1;
-        if *count > 127 {
-            return Err(ImgError::overflow(
-                "avif_ipma_prop_index",
-                Some(*count as u64),
-                None,
-            ));
-        }
-        Ok(*count as u8)
-    };
-
-    if let Some(icc_bytes) = icc {
-        let mut colr = Vec::with_capacity(4 + icc_bytes.len());
-        colr.extend_from_slice(b"prof");
-        colr.extend_from_slice(icc_bytes);
-        let idx = push_prop(&mut ipco_body, &mut prop_count, b"colr", &colr)?;
-        if let Some((_, props)) = ipma_entries.iter_mut().find(|(id, _)| *id == primary_id) {
-            props.push(idx);
-        } else {
-            ipma_entries.push((primary_id, vec![idx]));
-        }
-    }
-
-    let mut extra_mdat = Vec::new();
-    let mut new_iloc: Vec<(u16, u32, u32)> = Vec::new();
-    let mut next_id = max_item_id;
-
-    if let Some(gm) = gain_map {
         if gm.image_data.is_empty() {
             return Err(ImgError::malformed(
                 "AVIF gain-map image_data must be non-empty",
                 None,
             ));
         }
-        next_id = next_id
-            .checked_add(1)
-            .ok_or_else(|| ImgError::overflow("avif_item_id", None, None))?;
-        let gm_id = next_id;
-        iinf_entries.extend_from_slice(&build_infe_v2(gm_id, [0, 0, 1], b"av01", None)?);
-        iinf_count = iinf_count
-            .checked_add(1)
-            .ok_or_else(|| ImgError::overflow("avif_iinf_count", None, None))?;
+    }
 
-        let mut gm_props = Vec::with_capacity(3);
-        if let (Some(gw), Some(gh)) = (gm.width, gm.height)
-            && gw > 0
-            && gh > 0
-        {
-            let mut ispe = Vec::with_capacity(12);
-            ispe.extend_from_slice(&[0, 0, 0, 0]);
-            ispe.extend_from_slice(&gw.to_be_bytes());
-            ispe.extend_from_slice(&gh.to_be_bytes());
-            gm_props.push(push_prop(&mut ipco_body, &mut prop_count, b"ispe", &ispe)?);
-        }
-        if let Some(ref av1c) = gm.av1c
-            && av1c.len() >= 4
-        {
-            let idx = push_prop(&mut ipco_body, &mut prop_count, b"av1C", av1c)?;
-            gm_props.push(idx | 0x80);
-        }
-        let mut auxc = Vec::with_capacity(5 + AVIF_GAIN_MAP_AUX_URN.len());
-        auxc.extend_from_slice(&[0, 0, 0, 0]);
-        auxc.extend_from_slice(AVIF_GAIN_MAP_AUX_URN.as_bytes());
-        auxc.push(0);
-        gm_props.push(push_prop(&mut ipco_body, &mut prop_count, b"auxC", &auxc)?);
-        ipma_entries.push((gm_id, gm_props));
-        iref_entries.extend_from_slice(&build_iref_entry_v0(b"auxl", gm_id, &[primary_id])?);
+    let icc = spec.color.icc_profile.as_deref().filter(|b| !b.is_empty());
+    let pre_meta = icc
+        .map_or(0u64, |b| b.len() as u64)
+        .saturating_add(spec.exif.as_deref().map_or(0u64, |b| b.len() as u64))
+        .saturating_add(av1_gm.map_or(0u64, |gm| {
+            gm.iso_21496
+                .as_deref()
+                .map_or(0u64, |b| (b.len() as u64).saturating_add(1))
+                .saturating_add(gm.xmp.as_deref().map_or(0u64, |b| b.len() as u64))
+        }));
+    if pre_meta > 0 {
+        budget.check_metadata_bytes(pre_meta)?;
+    }
 
-        let gm_rel = u32::try_from(extra_mdat.len())
-            .map_err(|_| ImgError::overflow("avif_gm_offset", None, None))?;
-        let gm_len = u32::try_from(gm.image_data.len())
-            .map_err(|_| ImgError::overflow("avif_gm_len", None, None))?;
-        extra_mdat.extend_from_slice(&gm.image_data);
-        new_iloc.push((gm_id, gm_rel, gm_len));
-
-        if let Some(ref iso) = gm.iso_21496 {
-            next_id = next_id
-                .checked_add(1)
-                .ok_or_else(|| ImgError::overflow("avif_item_id", None, None))?;
-            let tmap_id = next_id;
-            iinf_entries.extend_from_slice(&build_infe_v2(tmap_id, [0, 0, 0], b"tmap", None)?);
-            iinf_count = iinf_count
-                .checked_add(1)
-                .ok_or_else(|| ImgError::overflow("avif_iinf_count", None, None))?;
-            let mut ispe = Vec::with_capacity(12);
-            ispe.extend_from_slice(&[0, 0, 0, 0]);
-            ispe.extend_from_slice(&primary_w.to_be_bytes());
-            ispe.extend_from_slice(&primary_h.to_be_bytes());
-            let ispe_idx = push_prop(&mut ipco_body, &mut prop_count, b"ispe", &ispe)?;
-            ipma_entries.push((tmap_id, vec![ispe_idx]));
-            iref_entries.extend_from_slice(&build_iref_entry_v0(
-                b"dimg",
-                tmap_id,
-                &[primary_id, gm_id],
-            )?);
-            let t_rel = u32::try_from(extra_mdat.len())
-                .map_err(|_| ImgError::overflow("avif_tmap_offset", None, None))?;
-            let t_len = u32::try_from(iso.len().saturating_add(1))
-                .map_err(|_| ImgError::overflow("avif_tmap_len", None, None))?;
-            extra_mdat.push(0); // tmap version 0
-            extra_mdat.extend_from_slice(iso);
-            new_iloc.push((tmap_id, t_rel, t_len));
-        }
-
-        if let Some(ref xmp) = gm.xmp
-            && !xmp.is_empty()
-        {
-            next_id = next_id
-                .checked_add(1)
-                .ok_or_else(|| ImgError::overflow("avif_item_id", None, None))?;
-            let xmp_id = next_id;
-            iinf_entries.extend_from_slice(&build_infe_v2(
-                xmp_id,
-                [0, 0, 0],
-                b"mime",
-                Some(b"application/rdf+xml"),
-            )?);
-            iinf_count = iinf_count
-                .checked_add(1)
-                .ok_or_else(|| ImgError::overflow("avif_iinf_count", None, None))?;
-            iref_entries.extend_from_slice(&build_iref_entry_v0(b"cdsc", xmp_id, &[gm_id])?);
-            let x_rel = u32::try_from(extra_mdat.len())
-                .map_err(|_| ImgError::overflow("avif_xmp_offset", None, None))?;
-            let x_len = u32::try_from(xmp.len())
-                .map_err(|_| ImgError::overflow("avif_xmp_len", None, None))?;
-            extra_mdat.extend_from_slice(xmp);
-            new_iloc.push((xmp_id, x_rel, x_len));
+    if let Some(ref raw_exif) = spec.exif {
+        budget.check_alloc_bytes(raw_exif.len() as u64)?;
+    }
+    let mut live = LiveBudget::new(budget);
+    let exif = prepare_exif_for_encode(spec.exif.as_deref(), spec.orientation)?;
+    if let Some(ref ex) = exif {
+        let total_meta = icc
+            .map_or(0u64, |b| b.len() as u64)
+            .saturating_add((ex.len() as u64).saturating_add(4))
+            .saturating_add(av1_gm.map_or(0u64, |gm| {
+                gm.iso_21496
+                    .as_deref()
+                    .map_or(0u64, |b| (b.len() as u64).saturating_add(1))
+                    .saturating_add(gm.xmp.as_deref().map_or(0u64, |b| b.len() as u64))
+            }));
+        budget.check_metadata_bytes(total_meta)?;
+        if let Cow::Owned(v) = ex {
+            live.reserve(v.capacity() as u64)?;
         }
     }
 
-    // Serialize updated iinf, iprp, iref.
-    let mut iinf_payload = Vec::with_capacity(6 + iinf_entries.len());
-    iinf_payload.extend_from_slice(&[0, 0, 0, 0]);
-    iinf_payload.extend_from_slice(&iinf_count.to_be_bytes());
-    iinf_payload.extend_from_slice(&iinf_entries);
-    let new_iinf = build_bmff_box(b"iinf", &iinf_payload)?;
-
-    let mut ipma_payload = Vec::with_capacity(32);
-    ipma_payload.extend_from_slice(&[0, 0, 0, 0]);
-    ipma_payload.extend_from_slice(&(ipma_entries.len() as u32).to_be_bytes());
-    for (id, props) in &ipma_entries {
-        ipma_payload.extend_from_slice(&id.to_be_bytes());
-        ipma_payload.push(props.len() as u8);
-        ipma_payload.extend_from_slice(props);
+    let parts = encode_frame_parts(spec, data, opts, true, 0, &mut live)?;
+    let premultiplied = parts.alpha.is_some() && spec.color.alpha == AlphaMode::Premultiplied;
+    let bit_depth = bit_depth_u8(opts.bit_depth);
+    let out = mux_still_avif(
+        &StillMuxInput {
+            width: spec.width,
+            height: spec.height,
+            bit_depth,
+            parts: &parts,
+            premultiplied,
+            icc,
+            exif: exif.as_deref(),
+            gain_map: av1_gm,
+        },
+        &mut live,
+    )?;
+    if let Some(Cow::Owned(ex)) = exif {
+        live.release_vec(ex);
     }
-    let mut iprp_payload = Vec::with_capacity(16 + ipco_body.len() + ipma_payload.len());
-    push_bmff_box(&mut iprp_payload, b"ipco", &ipco_body)?;
-    push_bmff_box(&mut iprp_payload, b"ipma", &ipma_payload)?;
-    let new_iprp = build_bmff_box(b"iprp", &iprp_payload)?;
-
-    let new_iref = if !iref_entries.is_empty() || iref_span.is_some() {
-        let mut p = Vec::with_capacity(4 + iref_entries.len());
-        p.extend_from_slice(&[0, 0, 0, 0]);
-        p.extend_from_slice(&iref_entries);
-        build_bmff_box(b"iref", &p)?
-    } else {
-        Vec::new()
-    };
-
-    let total_iloc_items = u16::try_from(existing_iloc.len() + new_iloc.len())
-        .map_err(|_| ImgError::overflow("avif_iloc_count", None, None))?;
-    let existing_iloc_bytes: usize = existing_iloc
-        .iter()
-        .map(|(_, _, exts)| 6 + exts.len() * 8)
-        .sum();
-    let new_iloc_box_len = 16 + existing_iloc_bytes + new_iloc.len() * 14;
-
-    let ftyp_box = &src[ftyp_s..ftyp_e];
-    let hdlr_box = &meta_children_buf[hdlr_s..hdlr_e];
-    let new_meta_len = 12
-        + hdlr_box.len()
-        + new_iinf.len()
-        + pitm_box.len()
-        + new_iloc_box_len
-        + new_iprp.len()
-        + new_iref.len();
-
-    let old_mdat_start = (mdat_s + 8) as u64;
-    let old_mdat_payload = &src[mdat_s + 8..mdat_e];
-    let new_mdat_start = (ftyp_box.len() as u64)
-        .checked_add(new_meta_len as u64)
-        .and_then(|v| v.checked_add(8))
-        .ok_or_else(|| ImgError::overflow("avif_mdat_start", None, None))?;
-    let extra_base = new_mdat_start
-        .checked_add(old_mdat_payload.len() as u64)
-        .ok_or_else(|| ImgError::overflow("avif_extra_mdat_base", None, None))?;
-    let new_mdat_box_len = u32::try_from(
-        8u64.saturating_add(old_mdat_payload.len() as u64)
-            .saturating_add(extra_mdat.len() as u64),
-    )
-    .map_err(|_| ImgError::overflow("avif_mdat_size", None, None))?;
-
-    let mut iloc_payload = Vec::with_capacity(new_iloc_box_len - 8);
-    iloc_payload.extend_from_slice(&[0, 0, 0, 0, 0x44, 0x00]);
-    iloc_payload.extend_from_slice(&total_iloc_items.to_be_bytes());
-    for (id, dref, exts) in &existing_iloc {
-        iloc_payload.extend_from_slice(&id.to_be_bytes());
-        iloc_payload.extend_from_slice(&dref.to_be_bytes());
-        iloc_payload.extend_from_slice(&(exts.len() as u16).to_be_bytes());
-        for &(off, len) in exts {
-            let rel = u64::from(off).checked_sub(old_mdat_start).ok_or_else(|| {
-                ImgError::malformed("AVIF remux iloc extent precedes mdat", Some(u64::from(off)))
-            })?;
-            let shifted = u32::try_from(new_mdat_start + rel)
-                .map_err(|_| ImgError::overflow("avif_iloc_offset", None, None))?;
-            iloc_payload.extend_from_slice(&shifted.to_be_bytes());
-            iloc_payload.extend_from_slice(&len.to_be_bytes());
-        }
-    }
-    for &(id, rel, len) in &new_iloc {
-        iloc_payload.extend_from_slice(&id.to_be_bytes());
-        iloc_payload.extend_from_slice(&0u16.to_be_bytes());
-        iloc_payload.extend_from_slice(&1u16.to_be_bytes());
-        let off = u32::try_from(extra_base + u64::from(rel))
-            .map_err(|_| ImgError::overflow("avif_iloc_offset", None, None))?;
-        iloc_payload.extend_from_slice(&off.to_be_bytes());
-        iloc_payload.extend_from_slice(&len.to_be_bytes());
-    }
-    let new_iloc_box = build_bmff_box(b"iloc", &iloc_payload)?;
-
-    let new_meta_size = u32::try_from(new_meta_len)
-        .map_err(|_| ImgError::overflow("avif_meta_size", None, None))?;
-    let total_len = ftyp_box.len() + new_meta_len + new_mdat_box_len as usize;
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(ftyp_box);
-    out.extend_from_slice(&new_meta_size.to_be_bytes());
-    out.extend_from_slice(b"meta");
-    out.extend_from_slice(&[0, 0, 0, 0]);
-    out.extend_from_slice(hdlr_box);
-    out.extend_from_slice(&new_iinf);
-    out.extend_from_slice(pitm_box);
-    out.extend_from_slice(&new_iloc_box);
-    out.extend_from_slice(&new_iprp);
-    out.extend_from_slice(&new_iref);
-    out.extend_from_slice(&new_mdat_box_len.to_be_bytes());
-    out.extend_from_slice(b"mdat");
-    out.extend_from_slice(old_mdat_payload);
-    out.extend_from_slice(&extra_mdat);
     Ok(out)
+}
+
+#[inline]
+const fn bit_depth_u8(bd: AvifBitDepth) -> u8 {
+    match bd {
+        AvifBitDepth::Eight => 8,
+        AvifBitDepth::Ten => 10,
+    }
+}
+
+fn validate_avif_pixel_format(fmt: PixelFormat) -> ImgResult<()> {
+    let ok_layout = matches!(
+        fmt.layout,
+        ChannelLayout::Gray | ChannelLayout::GrayAlpha | ChannelLayout::Rgb | ChannelLayout::Rgba
+    );
+    match (fmt.sample_type, ok_layout) {
+        (SampleType::U8 | SampleType::U16, true) => Ok(()),
+        (SampleType::U16, false) => Err(ImgError::unsupported(
+            format!("AVIF encoder does not support U16 layout {:?}", fmt.layout),
+            None,
+        )),
+        (st, _) => Err(ImgError::unsupported(
+            format!("AVIF encoder does not support {st:?} {:?}", fmt.layout),
+            None,
+        )),
+    }
 }
 
 fn validate_avif_encode_options(opts: AvifEncodeOptions) -> ImgResult<()> {
@@ -716,10 +214,507 @@ fn validate_avif_encode_options(opts: AvifEncodeOptions) -> ImgResult<()> {
     Ok(())
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// Resolve ITU-T H.273 `(color_primaries, transfer_characteristics)` from [`ColorInfo`].
+fn resolve_primaries_transfer(color: &ColorInfo) -> (u8, u8) {
+    if let Some(c) = color.cicp {
+        return (c.color_primaries, c.transfer_characteristics);
+    }
+    let cp = match color.primaries {
+        Primaries::Srgb => 1,
+        Primaries::Rec2020 => 9,
+        Primaries::Xyz => 10,
+        Primaries::DisplayP3 => 12,
+        Primaries::AdobeRgb | Primaries::ProPhotoRgb | Primaries::Unspecified => 2,
+        Primaries::Custom(v) => v,
+    };
+    let tc = match color.transfer {
+        TransferFn::Srgb => 13,
+        TransferFn::Linear => 8,
+        TransferFn::Pq => 16,
+        TransferFn::Hlg => 18,
+        TransferFn::Gamma22 => 4,
+        TransferFn::Gamma24 | TransferFn::Unspecified => 2,
+        TransferFn::Custom(v) => v,
+    };
+    (cp, tc)
+}
+
+fn default_ycbcr_matrix(cp: u8, cicp: Option<Cicp>) -> u8 {
+    if let Some(c) = cicp
+        && matches!(c.matrix_coefficients, 1 | 4 | 5 | 6 | 7 | 8 | 9)
+    {
+        return c.matrix_coefficients;
+    }
+    match cp {
+        9 => 9,      // BT.2020 NCL
+        1 | 12 => 1, // BT.709
+        _ => 6,      // BT.601
+    }
+}
+
+/// Choose AV1 chroma format and CICP `color_config` for the primary image.
+fn resolve_color_config(spec: &ImageSpec, opts: AvifEncodeOptions) -> Av1ColorConfig {
+    let bit_depth = bit_depth_u8(opts.bit_depth);
+    let (cp, tc) = resolve_primaries_transfer(&spec.color);
+    let is_gray = matches!(
+        spec.format.layout,
+        ChannelLayout::Gray | ChannelLayout::GrayAlpha
+    );
+    let (chroma, mc) = if is_gray {
+        // AV1 §6.4.2 forbids MC_IDENTITY when subsampling_x/y == 1 (4:0:0).
+        (
+            ChromaFormat::Mono400,
+            default_ycbcr_matrix(cp, spec.color.cicp),
+        )
+    } else if quality_to_qindex(opts.quality) == 0
+        || (spec.format.sample_type == SampleType::U16 && opts.bit_depth == AvifBitDepth::Ten)
+    {
+        // Full-range Identity (GBR) 4:4:4 for bit-exact lossless (quality = 100)
+        // and native 10-bit U16 precision without YCbCr rounding loss.
+        (ChromaFormat::Yuv444, 0)
+    } else {
+        let mc = default_ycbcr_matrix(cp, spec.color.cicp);
+        let chroma = if opts.quality >= 90.0 {
+            ChromaFormat::Yuv444
+        } else {
+            ChromaFormat::Yuv420
+        };
+        (chroma, mc)
+    };
+    Av1ColorConfig {
+        bit_depth,
+        chroma,
+        color_primaries: cp,
+        transfer_characteristics: tc,
+        matrix_coefficients: mc,
+        full_range: true,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SampleReader<'a> {
+    data: &'a [u8],
+    is_u16: bool,
+    src_max: u32,
+    dst_max: u32,
+    channels: usize,
+}
+
+impl<'a> SampleReader<'a> {
+    fn new(spec: &ImageSpec, data: &'a [u8], dst_bd: u8) -> Self {
+        let is_u16 = spec.format.sample_type == SampleType::U16;
+        let src_max = if is_u16 {
+            let bits = u32::from(spec.format.bit_depth.bits().clamp(1, 16));
+            (1u32 << bits) - 1
+        } else {
+            255
+        };
+        let dst_max = (1u32 << u32::from(dst_bd)) - 1;
+        let channels = match spec.format.layout {
+            ChannelLayout::Gray => 1,
+            ChannelLayout::GrayAlpha => 2,
+            ChannelLayout::Rgb => 3,
+            _ => 4,
+        };
+        Self {
+            data,
+            is_u16,
+            src_max,
+            dst_max,
+            channels,
+        }
+    }
+
+    #[inline]
+    fn read_sample(&self, px_idx: usize, ch: usize) -> u16 {
+        let si = px_idx * self.channels + ch;
+        let raw = if self.is_u16 {
+            let bi = si * 2;
+            u32::from(u16::from_ne_bytes([self.data[bi], self.data[bi + 1]])).min(self.src_max)
+        } else {
+            u32::from(self.data[si])
+        };
+        if self.src_max == self.dst_max {
+            raw as u16
+        } else {
+            ((raw * self.dst_max + self.src_max / 2) / self.src_max) as u16
+        }
+    }
+
+    #[inline]
+    fn read_rgb(&self, px_idx: usize) -> (u16, u16, u16) {
+        (
+            self.read_sample(px_idx, 0),
+            self.read_sample(px_idx, 1),
+            self.read_sample(px_idx, 2),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct YuvConverter {
+    matrix: YuvMatrix,
+    c_mid: f32,
+    max_f: f32,
+}
+
+impl YuvConverter {
+    fn new(mc: u8, bit_depth: u8) -> Self {
+        let shift = u32::from(bit_depth - 8);
+        Self {
+            matrix: select_yuv_matrix(mc),
+            c_mid: (128u32 << shift) as f32,
+            max_f: ((1u32 << u32::from(bit_depth)) - 1) as f32,
+        }
+    }
+
+    #[inline]
+    fn rgb_to_yuv(self, r: f32, g: f32, b: f32) -> (u16, u16, u16) {
+        match self.matrix {
+            YuvMatrix::Identity => (
+                g.clamp(0.0, self.max_f).round() as u16,
+                b.clamp(0.0, self.max_f).round() as u16,
+                r.clamp(0.0, self.max_f).round() as u16,
+            ),
+            YuvMatrix::YCgCo => {
+                let y = 0.25 * r + 0.5 * g + 0.25 * b;
+                let cg = -0.25 * r + 0.5 * g - 0.25 * b + self.c_mid;
+                let co = 0.5 * r - 0.5 * b + self.c_mid;
+                (
+                    y.clamp(0.0, self.max_f).round() as u16,
+                    cg.clamp(0.0, self.max_f).round() as u16,
+                    co.clamp(0.0, self.max_f).round() as u16,
+                )
+            }
+            YuvMatrix::KrKb { kr, kb } => {
+                let kg = 1.0 - kr - kb;
+                let y = kr * r + kg * g + kb * b;
+                let cb = (b - y) / (2.0 * (1.0 - kb)) + self.c_mid;
+                let cr = (r - y) / (2.0 * (1.0 - kr)) + self.c_mid;
+                (
+                    y.clamp(0.0, self.max_f).round() as u16,
+                    cb.clamp(0.0, self.max_f).round() as u16,
+                    cr.clamp(0.0, self.max_f).round() as u16,
+                )
+            }
+        }
+    }
+
+    #[inline]
+    fn rgb_to_y(self, r: f32, g: f32, b: f32) -> u16 {
+        let y = match self.matrix {
+            YuvMatrix::Identity => g,
+            YuvMatrix::YCgCo => 0.25 * r + 0.5 * g + 0.25 * b,
+            YuvMatrix::KrKb { kr, kb } => kr * r + (1.0 - kr - kb) * g + kb * b,
+        };
+        y.clamp(0.0, self.max_f).round() as u16
+    }
+}
+
+enum OwnedPlane {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    Empty,
+}
+
+impl OwnedPlane {
+    fn alloc(len: usize, high_bd: bool, live: &mut LiveBudget<'_>) -> ImgResult<Self> {
+        if high_bd {
+            Ok(Self::U16(live.alloc_vec(len)?))
+        } else {
+            Ok(Self::U8(live.alloc_vec(len)?))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: u16) {
+        match self {
+            Self::U8(b) => b.push(v as u8),
+            Self::U16(b) => b.push(v),
+            Self::Empty => {}
+        }
+    }
+
+    fn view(&self, width: usize, height: usize) -> PlaneView<'_> {
+        match self {
+            Self::U8(data) => PlaneView::U8 {
+                data,
+                width,
+                height,
+            },
+            Self::U16(data) => PlaneView::U16 {
+                data,
+                width,
+                height,
+            },
+            Self::Empty => PlaneView::Constant(0),
+        }
+    }
+
+    fn release(self, live: &mut LiveBudget<'_>) {
+        match self {
+            Self::U8(v) => live.release_vec(v),
+            Self::U16(v) => live.release_vec(v),
+            Self::Empty => {}
+        }
+    }
+}
+
+fn encode_color_obu(
+    spec: &ImageSpec,
+    reader: SampleReader<'_>,
+    color: Av1ColorConfig,
+    opts: AvifEncodeOptions,
+    still_picture: bool,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<EncodedAv1> {
+    let w = spec.width as usize;
+    let h = spec.height as usize;
+    let px_count = w
+        .checked_mul(h)
+        .ok_or_else(|| ImgError::overflow("avif_enc_pixels", Some(w as u64), Some(h as u64)))?;
+    let high_bd = color.bit_depth > 8;
+
+    // Zero-copy fast path for 8-bit Gray -> 8-bit 4:0:0.
+    if color.chroma == ChromaFormat::Mono400 && !high_bd && !reader.is_u16 && reader.channels == 1 {
+        return encode_av1_frame(
+            &Av1FrameInput {
+                width: spec.width,
+                height: spec.height,
+                color,
+                planes: [
+                    PlaneView::U8 {
+                        data: reader.data,
+                        width: w,
+                        height: h,
+                    },
+                    PlaneView::Constant(0),
+                    PlaneView::Constant(0),
+                ],
+                quality: opts.quality,
+                speed: opts.speed,
+                still_picture,
+            },
+            live,
+        );
+    }
+
+    let (uv_w, uv_h) = match color.chroma {
+        ChromaFormat::Mono400 => (0, 0),
+        ChromaFormat::Yuv420 => (w.div_ceil(2), h.div_ceil(2)),
+        ChromaFormat::Yuv444 => (w, h),
+    };
+
+    let mut y_plane = OwnedPlane::alloc(px_count, high_bd, live)?;
+    let (mut u_plane, mut v_plane) = if color.chroma.is_mono() {
+        (OwnedPlane::Empty, OwnedPlane::Empty)
+    } else {
+        let uv_len = uv_w * uv_h;
+        (
+            OwnedPlane::alloc(uv_len, high_bd, live)?,
+            OwnedPlane::alloc(uv_len, high_bd, live)?,
+        )
+    };
+
+    match color.chroma {
+        ChromaFormat::Mono400 => {
+            for i in 0..px_count {
+                y_plane.push(reader.read_sample(i, 0));
+            }
+        }
+        ChromaFormat::Yuv444 if color.matrix_coefficients == 0 => {
+            // Exact integer GBR (AV1 §6.4.2 / H.273 MC=0).
+            for i in 0..px_count {
+                let (r, g, b) = reader.read_rgb(i);
+                y_plane.push(g);
+                u_plane.push(b);
+                v_plane.push(r);
+            }
+        }
+        ChromaFormat::Yuv444 => {
+            let conv = YuvConverter::new(color.matrix_coefficients, color.bit_depth);
+            for i in 0..px_count {
+                let (r, g, b) = reader.read_rgb(i);
+                let (y, u, v) = conv.rgb_to_yuv(f32::from(r), f32::from(g), f32::from(b));
+                y_plane.push(y);
+                u_plane.push(u);
+                v_plane.push(v);
+            }
+        }
+        ChromaFormat::Yuv420 => {
+            let conv = YuvConverter::new(color.matrix_coefficients, color.bit_depth);
+            let weight_alpha = reader.channels == 4 && spec.color.alpha != AlphaMode::Premultiplied;
+            for i in 0..px_count {
+                let (r, g, b) = reader.read_rgb(i);
+                y_plane.push(conv.rgb_to_y(f32::from(r), f32::from(g), f32::from(b)));
+            }
+            for cy in 0..uv_h {
+                let y0 = cy * 2;
+                let y_end = (y0 + 2).min(h);
+                for cx in 0..uv_w {
+                    let x0 = cx * 2;
+                    let x_end = (x0 + 2).min(w);
+                    let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+                    let (mut ar, mut ag, mut ab, mut acnt) = (0u32, 0u32, 0u32, 0u32);
+                    for py in y0..y_end {
+                        for px in x0..x_end {
+                            let idx = py * w + px;
+                            let (r, g, b) = reader.read_rgb(idx);
+                            ar += u32::from(r);
+                            ag += u32::from(g);
+                            ab += u32::from(b);
+                            acnt += 1;
+                            if !weight_alpha || reader.read_sample(idx, 3) > 0 {
+                                sr += u32::from(r);
+                                sg += u32::from(g);
+                                sb += u32::from(b);
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let (tr, tg, tb, n) = if cnt > 0 {
+                        (sr, sg, sb, cnt)
+                    } else {
+                        (ar, ag, ab, acnt)
+                    };
+                    let inv = 1.0 / (n as f32);
+                    let (_, u, v) =
+                        conv.rgb_to_yuv((tr as f32) * inv, (tg as f32) * inv, (tb as f32) * inv);
+                    u_plane.push(u);
+                    v_plane.push(v);
+                }
+            }
+        }
+    }
+
+    let encoded = encode_av1_frame(
+        &Av1FrameInput {
+            width: spec.width,
+            height: spec.height,
+            color,
+            planes: [
+                y_plane.view(w, h),
+                u_plane.view(uv_w, uv_h),
+                v_plane.view(uv_w, uv_h),
+            ],
+            quality: opts.quality,
+            speed: opts.speed,
+            still_picture,
+        },
+        live,
+    );
+    y_plane.release(live);
+    u_plane.release(live);
+    v_plane.release(live);
+    encoded
+}
+
+fn alpha_color_config(bit_depth: u8) -> Av1ColorConfig {
+    // AVIF v1.1.0 §4: mono_chrome = 1, color_range = 1 (full range).
+    Av1ColorConfig {
+        bit_depth,
+        chroma: ChromaFormat::Mono400,
+        color_primaries: 1,
+        transfer_characteristics: 13,
+        matrix_coefficients: 6,
+        full_range: true,
+    }
+}
+
+fn encode_optional_alpha_obu(
+    spec: &ImageSpec,
+    reader: SampleReader<'_>,
+    opts: AvifEncodeOptions,
+    still_picture: bool,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<Option<EncodedAv1>> {
+    let alpha_ch = match spec.format.layout {
+        ChannelLayout::GrayAlpha => 1,
+        ChannelLayout::Rgba => 3,
+        _ => return Ok(None),
+    };
+    let w = spec.width as usize;
+    let h = spec.height as usize;
+    let px_count = w * h;
+    let max_a = reader.dst_max as u16;
+
+    // Scan first so fully opaque frames avoid allocating or encoding an alpha plane.
+    let first_a = reader.read_sample(0, alpha_ch);
+    let mut all_same = true;
+    let mut any_non_opaque = first_a < max_a;
+    for i in 1..px_count {
+        let a = reader.read_sample(i, alpha_ch);
+        if a != first_a {
+            all_same = false;
+        }
+        if a < max_a {
+            any_non_opaque = true;
+        }
+        if !all_same && any_non_opaque {
+            break;
+        }
+    }
+    if !any_non_opaque {
+        return Ok(None);
+    }
+
+    let bd = bit_depth_u8(opts.bit_depth);
+    let color = alpha_color_config(bd);
+    if all_same {
+        return encode_av1_frame(
+            &Av1FrameInput {
+                width: spec.width,
+                height: spec.height,
+                color,
+                planes: [
+                    PlaneView::Constant(first_a),
+                    PlaneView::Constant(0),
+                    PlaneView::Constant(0),
+                ],
+                quality: opts.alpha_quality,
+                speed: opts.speed,
+                still_picture,
+            },
+            live,
+        )
+        .map(Some);
+    }
+
+    let mut a_plane = OwnedPlane::alloc(px_count, bd > 8, live)?;
+    for i in 0..px_count {
+        a_plane.push(reader.read_sample(i, alpha_ch));
+    }
+    let encoded = encode_av1_frame(
+        &Av1FrameInput {
+            width: spec.width,
+            height: spec.height,
+            color,
+            planes: [
+                a_plane.view(w, h),
+                PlaneView::Constant(0),
+                PlaneView::Constant(0),
+            ],
+            quality: opts.alpha_quality,
+            speed: opts.speed,
+            still_picture,
+        },
+        live,
+    );
+    a_plane.release(live);
+    encoded.map(Some)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct EncodedSampleDesc {
-    av1c: Vec<u8>,
+    av1c: [u8; 4],
     nclx: Option<NclxColor>,
+}
+
+impl EncodedSampleDesc {
+    #[inline]
+    const fn is_mono(self) -> bool {
+        (self.av1c[2] & 0x10) != 0
+    }
 }
 
 struct EncodedFrameParts {
@@ -729,11 +724,694 @@ struct EncodedFrameParts {
     delay_ms: u32,
 }
 
+fn encode_frame_parts(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: AvifEncodeOptions,
+    still_picture: bool,
+    delay_ms: u32,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<EncodedFrameParts> {
+    let color = resolve_color_config(spec, opts);
+    let reader = SampleReader::new(spec, data, color.bit_depth);
+    let c_enc = encode_color_obu(spec, reader, color, opts, still_picture, live)?;
+    let a_enc = encode_optional_alpha_obu(spec, reader, opts, still_picture, live)?;
+    let nclx = NclxColor {
+        primaries: u16::from(color.color_primaries),
+        transfer: u16::from(color.transfer_characteristics),
+        matrix: u16::from(color.matrix_coefficients),
+        full_range: color.full_range,
+    };
+    Ok(EncodedFrameParts {
+        color_obu: c_enc.obu,
+        color_desc: EncodedSampleDesc {
+            av1c: c_enc.av1c,
+            nclx: Some(nclx),
+        },
+        alpha: a_enc.map(|a| {
+            (
+                a.obu,
+                EncodedSampleDesc {
+                    av1c: a.av1c,
+                    // AVIF v1.1.0 §4: omit `colr` on alpha items (color_range=1 is in seq header).
+                    nclx: None,
+                },
+            )
+        }),
+        delay_ms,
+    })
+}
+
+fn encode_opaque_alpha_sample(
+    width: u32,
+    height: u32,
+    bit_depth: AvifBitDepth,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<(Vec<u8>, EncodedSampleDesc)> {
+    let bd = bit_depth_u8(bit_depth);
+    let max_a = (1u16 << bd) - 1;
+    let enc = encode_av1_frame(
+        &Av1FrameInput {
+            width,
+            height,
+            color: alpha_color_config(bd),
+            planes: [
+                PlaneView::Constant(max_a),
+                PlaneView::Constant(0),
+                PlaneView::Constant(0),
+            ],
+            quality: 100.0,
+            speed: 10,
+            still_picture: false,
+        },
+        live,
+    )?;
+    Ok((
+        enc.obu,
+        EncodedSampleDesc {
+            av1c: enc.av1c,
+            nclx: None,
+        },
+    ))
+}
+
+// ============================================================================
+// Budget-checked ISOBMFF box helpers
+// ============================================================================
+
+fn push_bmff_box(
+    out: &mut Vec<u8>,
+    fourcc: &[u8; 4],
+    payload: &[u8],
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    let size = u32::try_from(payload.len().saturating_add(8))
+        .map_err(|_| ImgError::overflow("avif_box_size", Some(payload.len() as u64), None))?;
+    live.ensure_capacity(out, size as usize)?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn push_full_box(
+    out: &mut Vec<u8>,
+    fourcc: &[u8; 4],
+    version: u8,
+    flags: [u8; 3],
+    payload: &[u8],
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    let size = u32::try_from(payload.len().saturating_add(12))
+        .map_err(|_| ImgError::overflow("avif_box_size", Some(payload.len() as u64), None))?;
+    live.ensure_capacity(out, size as usize)?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.push(version);
+    out.extend_from_slice(&flags);
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn build_bmff_box(
+    fourcc: &[u8; 4],
+    payload: &[u8],
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<Vec<u8>> {
+    let size = payload
+        .len()
+        .checked_add(8)
+        .ok_or_else(|| ImgError::overflow("avif_box_size", Some(payload.len() as u64), None))?;
+    let mut out = live.alloc_vec(size)?;
+    push_bmff_box(&mut out, fourcc, payload, live)?;
+    Ok(out)
+}
+
+fn build_full_box(
+    fourcc: &[u8; 4],
+    version: u8,
+    flags: [u8; 3],
+    payload: &[u8],
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<Vec<u8>> {
+    let size = payload
+        .len()
+        .checked_add(12)
+        .ok_or_else(|| ImgError::overflow("avif_box_size", Some(payload.len() as u64), None))?;
+    let mut out = live.alloc_vec(size)?;
+    push_full_box(&mut out, fourcc, version, flags, payload, live)?;
+    Ok(out)
+}
+
+fn push_infe_v2(
+    out: &mut Vec<u8>,
+    item_id: u16,
+    flags: [u8; 3],
+    item_type: &[u8; 4],
+    content_type: Option<&[u8]>,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    let ct_len = content_type.map_or(0, |c| c.len() + 1);
+    let body_len = 13 + ct_len;
+    let size = u32::try_from(8 + body_len)
+        .map_err(|_| ImgError::overflow("avif_infe_size", None, None))?;
+    live.ensure_capacity(out, size as usize)?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(b"infe");
+    out.push(2);
+    out.extend_from_slice(&flags);
+    out.extend_from_slice(&item_id.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(item_type);
+    out.push(0); // empty item_name
+    if let Some(ct) = content_type {
+        out.extend_from_slice(ct);
+        out.push(0);
+    }
+    Ok(())
+}
+
+fn push_iref_entry_v0(
+    out: &mut Vec<u8>,
+    typ: &[u8; 4],
+    from_id: u16,
+    to_ids: &[u16],
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    let size = u32::try_from(12 + to_ids.len() * 2)
+        .map_err(|_| ImgError::overflow("avif_iref_size", None, None))?;
+    live.ensure_capacity(out, size as usize)?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(typ);
+    out.extend_from_slice(&from_id.to_be_bytes());
+    out.extend_from_slice(&(to_ids.len() as u16).to_be_bytes());
+    for &to in to_ids {
+        out.extend_from_slice(&to.to_be_bytes());
+    }
+    Ok(())
+}
+
+fn push_colr_nclx(out: &mut Vec<u8>, n: NclxColor, live: &mut LiveBudget<'_>) -> ImgResult<()> {
+    let mut body = [0u8; 11];
+    body[0..4].copy_from_slice(b"nclx");
+    body[4..6].copy_from_slice(&n.primaries.to_be_bytes());
+    body[6..8].copy_from_slice(&n.transfer.to_be_bytes());
+    body[8..10].copy_from_slice(&n.matrix.to_be_bytes());
+    body[10] = if n.full_range { 0x80 } else { 0x00 };
+    push_bmff_box(out, b"colr", &body, live)
+}
+
+fn push_colr_prof(out: &mut Vec<u8>, icc: &[u8], live: &mut LiveBudget<'_>) -> ImgResult<()> {
+    let size = u32::try_from(icc.len().saturating_add(12))
+        .map_err(|_| ImgError::overflow("avif_colr_prof_size", Some(icc.len() as u64), None))?;
+    live.ensure_capacity(out, size as usize)?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(b"colr");
+    out.extend_from_slice(b"prof");
+    out.extend_from_slice(icc);
+    Ok(())
+}
+
+fn push_hdlr(out: &mut Vec<u8>, handler: &[u8; 4], live: &mut LiveBudget<'_>) -> ImgResult<()> {
+    let mut body = [0u8; 21];
+    body[4..8].copy_from_slice(handler);
+    push_full_box(out, b"hdlr", 0, [0, 0, 0], &body, live)
+}
+
+fn push_urn_full_box(
+    out: &mut Vec<u8>,
+    fourcc: &[u8; 4],
+    urn: &str,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    let size = u32::try_from(urn.len().saturating_add(13))
+        .map_err(|_| ImgError::overflow("avif_urn_size", None, None))?;
+    live.ensure_capacity(out, size as usize)?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(urn.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+fn push_ispe(out: &mut Vec<u8>, w: u32, h: u32, live: &mut LiveBudget<'_>) -> ImgResult<()> {
+    let mut body = [0u8; 8];
+    body[0..4].copy_from_slice(&w.to_be_bytes());
+    body[4..8].copy_from_slice(&h.to_be_bytes());
+    push_full_box(out, b"ispe", 0, [0, 0, 0], &body, live)
+}
+
+fn push_pixi(
+    out: &mut Vec<u8>,
+    mono: bool,
+    bit_depth: u8,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    if mono {
+        push_full_box(out, b"pixi", 0, [0, 0, 0], &[1, bit_depth], live)
+    } else {
+        push_full_box(
+            out,
+            b"pixi",
+            0,
+            [0, 0, 0],
+            &[3, bit_depth, bit_depth, bit_depth],
+            live,
+        )
+    }
+}
+
+/// Select the AVIF v1.1.0 §7 profile brand (`MA1B` / `MA1A`), or `None` when
+/// any item exceeds High profile level 6.0 (`seq_level_idx > 16`).
+fn select_profile_brand<'a>(
+    bit_depth: u8,
+    descs: impl Iterator<Item = &'a EncodedSampleDesc>,
+) -> Option<&'static [u8; 4]> {
+    let mut all_ma1b = bit_depth == 8;
+    let mut all_ma1a = true;
+    for d in descs {
+        let profile = d.av1c[1] >> 5;
+        let level = d.av1c[1] & 0x1F;
+        let tier = d.av1c[2] >> 7;
+        if !(profile == 0 && level <= 13 && tier == 0) {
+            all_ma1b = false;
+        }
+        if !(profile <= 1 && level <= 16) {
+            all_ma1a = false;
+        }
+    }
+    if all_ma1b {
+        Some(b"MA1B")
+    } else if all_ma1a {
+        Some(b"MA1A")
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Direct single-pass still AVIF ISOBMFF muxer
+// ============================================================================
+
+struct StillMuxInput<'a> {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    parts: &'a EncodedFrameParts,
+    premultiplied: bool,
+    icc: Option<&'a [u8]>,
+    exif: Option<&'a [u8]>,
+    gain_map: Option<&'a GainMap>,
+}
+
+#[derive(Clone, Copy)]
+struct MdatItem<'a> {
+    id: u16,
+    prefix: &'a [u8],
+    body: &'a [u8],
+}
+
+fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResult<Vec<u8>> {
+    let profile_brand = select_profile_brand(
+        inp.bit_depth,
+        std::iter::once(&inp.parts.color_desc).chain(inp.parts.alpha.as_ref().map(|(_, d)| d)),
+    );
+    let mut ftyp_buf = [0u8; 32];
+    let ftyp_len = if profile_brand.is_some() { 32 } else { 28 };
+    ftyp_buf[0..4].copy_from_slice(&(ftyp_len as u32).to_be_bytes());
+    ftyp_buf[4..8].copy_from_slice(b"ftyp");
+    ftyp_buf[8..12].copy_from_slice(b"avif");
+    ftyp_buf[12..16].copy_from_slice(&0u32.to_be_bytes());
+    ftyp_buf[16..20].copy_from_slice(b"avif");
+    ftyp_buf[20..24].copy_from_slice(b"mif1");
+    ftyp_buf[24..28].copy_from_slice(b"miaf");
+    if let Some(brand) = profile_brand {
+        ftyp_buf[28..32].copy_from_slice(brand);
+    }
+
+    let mut iinf_entries = Vec::new();
+    let mut iref_entries = Vec::new();
+    let mut ipco_body = Vec::new();
+    let mut ipma_entries = Vec::new();
+    let mut ipma_count = 0u32;
+    let mut prop_count = 0u8;
+    let mut items = [MdatItem {
+        id: 0,
+        prefix: &[],
+        body: &[],
+    }; 6];
+    let mut item_count = 0usize;
+
+    let push_ipma = |entries: &mut Vec<u8>,
+                     count: &mut u32,
+                     id: u16,
+                     assocs: &[u8],
+                     live: &mut LiveBudget<'_>|
+     -> ImgResult<()> {
+        live.ensure_capacity(entries, 3 + assocs.len())?;
+        entries.extend_from_slice(&id.to_be_bytes());
+        entries.push(assocs.len() as u8);
+        entries.extend_from_slice(assocs);
+        *count += 1;
+        Ok(())
+    };
+
+    // Item 1: primary color av01.
+    let primary_id = 1u16;
+    push_infe_v2(
+        &mut iinf_entries,
+        primary_id,
+        [0, 0, 0],
+        b"av01",
+        None,
+        live,
+    )?;
+    items[item_count] = MdatItem {
+        id: primary_id,
+        prefix: &[],
+        body: &inp.parts.color_obu,
+    };
+    item_count += 1;
+
+    push_ispe(&mut ipco_body, inp.width, inp.height, live)?;
+    prop_count += 1;
+    let ispe_idx = prop_count;
+
+    push_pixi(
+        &mut ipco_body,
+        inp.parts.color_desc.is_mono(),
+        inp.bit_depth,
+        live,
+    )?;
+    prop_count += 1;
+    let c_pixi_idx = prop_count;
+
+    push_bmff_box(&mut ipco_body, b"av1C", &inp.parts.color_desc.av1c, live)?;
+    prop_count += 1;
+    let c_av1c_idx = prop_count;
+
+    let mut c_assocs = [0u8; 5];
+    c_assocs[0] = ispe_idx;
+    c_assocs[1] = c_pixi_idx;
+    c_assocs[2] = 0x80 | c_av1c_idx;
+    let mut c_assoc_len = 3usize;
+    if let Some(nclx) = inp.parts.color_desc.nclx {
+        push_colr_nclx(&mut ipco_body, nclx, live)?;
+        prop_count += 1;
+        c_assocs[c_assoc_len] = prop_count;
+        c_assoc_len += 1;
+    }
+    if let Some(icc) = inp.icc {
+        push_colr_prof(&mut ipco_body, icc, live)?;
+        prop_count += 1;
+        c_assocs[c_assoc_len] = prop_count;
+        c_assoc_len += 1;
+    }
+    push_ipma(
+        &mut ipma_entries,
+        &mut ipma_count,
+        primary_id,
+        &c_assocs[..c_assoc_len],
+        live,
+    )?;
+
+    let mut next_id = 2u16;
+
+    // Optional alpha auxiliary av01 item (4:0:0, full range in sequence header).
+    if let Some((ref a_obu, ref a_desc)) = inp.parts.alpha {
+        let alpha_id = next_id;
+        next_id += 1;
+        push_infe_v2(&mut iinf_entries, alpha_id, [0, 0, 1], b"av01", None, live)?;
+        push_iref_entry_v0(&mut iref_entries, b"auxl", alpha_id, &[primary_id], live)?;
+        if inp.premultiplied {
+            push_iref_entry_v0(&mut iref_entries, b"prem", primary_id, &[alpha_id], live)?;
+        }
+        push_pixi(&mut ipco_body, true, inp.bit_depth, live)?;
+        prop_count += 1;
+        let a_pixi_idx = prop_count;
+        push_bmff_box(&mut ipco_body, b"av1C", &a_desc.av1c, live)?;
+        prop_count += 1;
+        let a_av1c_idx = prop_count;
+        push_urn_full_box(&mut ipco_body, b"auxC", ALPHA_URN_CICP, live)?;
+        prop_count += 1;
+        let auxc_idx = prop_count;
+        push_ipma(
+            &mut ipma_entries,
+            &mut ipma_count,
+            alpha_id,
+            &[ispe_idx, a_pixi_idx, 0x80 | a_av1c_idx, 0x80 | auxc_idx],
+            live,
+        )?;
+        items[item_count] = MdatItem {
+            id: alpha_id,
+            prefix: &[],
+            body: a_obu,
+        };
+        item_count += 1;
+    }
+
+    // Optional Exif metadata item (ISO/IEC 23008-12 Annex A.2.1: 4-byte TIFF offset + TIFF).
+    if let Some(exif) = inp.exif {
+        let exif_id = next_id;
+        next_id += 1;
+        push_infe_v2(&mut iinf_entries, exif_id, [0, 0, 1], b"Exif", None, live)?;
+        push_iref_entry_v0(&mut iref_entries, b"cdsc", exif_id, &[primary_id], live)?;
+        items[item_count] = MdatItem {
+            id: exif_id,
+            prefix: &[0, 0, 0, 0],
+            body: exif,
+        };
+        item_count += 1;
+    }
+
+    // Optional unmodified AV1 HDR gain map (+ ISO 21496-1 `tmap` + XMP `mime`).
+    if let Some(gm) = inp.gain_map {
+        let gm_id = next_id;
+        next_id += 1;
+        push_infe_v2(&mut iinf_entries, gm_id, [0, 0, 1], b"av01", None, live)?;
+        let mut gm_assocs = [0u8; 3];
+        let mut gm_len = 0usize;
+        if let (Some(gw), Some(gh)) = (gm.width, gm.height)
+            && gw > 0
+            && gh > 0
+        {
+            push_ispe(&mut ipco_body, gw, gh, live)?;
+            prop_count += 1;
+            gm_assocs[gm_len] = prop_count;
+            gm_len += 1;
+        }
+        if let Some(ref av1c) = gm.av1c
+            && av1c.len() >= 4
+        {
+            push_bmff_box(&mut ipco_body, b"av1C", av1c, live)?;
+            prop_count += 1;
+            gm_assocs[gm_len] = 0x80 | prop_count;
+            gm_len += 1;
+        }
+        push_urn_full_box(&mut ipco_body, b"auxC", AVIF_GAIN_MAP_AUX_URN, live)?;
+        prop_count += 1;
+        gm_assocs[gm_len] = prop_count;
+        gm_len += 1;
+        push_ipma(
+            &mut ipma_entries,
+            &mut ipma_count,
+            gm_id,
+            &gm_assocs[..gm_len],
+            live,
+        )?;
+        push_iref_entry_v0(&mut iref_entries, b"auxl", gm_id, &[primary_id], live)?;
+        items[item_count] = MdatItem {
+            id: gm_id,
+            prefix: &[],
+            body: &gm.image_data,
+        };
+        item_count += 1;
+
+        if let Some(ref iso) = gm.iso_21496 {
+            let tmap_id = next_id;
+            next_id += 1;
+            push_infe_v2(&mut iinf_entries, tmap_id, [0, 0, 0], b"tmap", None, live)?;
+            push_ipma(
+                &mut ipma_entries,
+                &mut ipma_count,
+                tmap_id,
+                &[ispe_idx],
+                live,
+            )?;
+            push_iref_entry_v0(
+                &mut iref_entries,
+                b"dimg",
+                tmap_id,
+                &[primary_id, gm_id],
+                live,
+            )?;
+            items[item_count] = MdatItem {
+                id: tmap_id,
+                prefix: &[0], // tmap version 0
+                body: iso,
+            };
+            item_count += 1;
+        }
+
+        if let Some(ref xmp) = gm.xmp
+            && !xmp.is_empty()
+        {
+            let xmp_id = next_id;
+            push_infe_v2(
+                &mut iinf_entries,
+                xmp_id,
+                [0, 0, 0],
+                b"mime",
+                Some(b"application/rdf+xml"),
+                live,
+            )?;
+            push_iref_entry_v0(&mut iref_entries, b"cdsc", xmp_id, &[gm_id], live)?;
+            items[item_count] = MdatItem {
+                id: xmp_id,
+                prefix: &[],
+                body: xmp,
+            };
+            item_count += 1;
+        }
+    }
+
+    // Compute exact single-pass box lengths.
+    let hdlr_len = 33usize; // 12 + 21
+    let pitm_len = 14usize; // 12 + 2
+    let iinf_len = 14usize
+        .checked_add(iinf_entries.len())
+        .ok_or_else(|| ImgError::overflow("avif_iinf_size", None, None))?;
+    let iref_len = if iref_entries.is_empty() {
+        0usize
+    } else {
+        12usize
+            .checked_add(iref_entries.len())
+            .ok_or_else(|| ImgError::overflow("avif_iref_size", None, None))?
+    };
+    let ipco_len = 8usize
+        .checked_add(ipco_body.len())
+        .ok_or_else(|| ImgError::overflow("avif_ipco_size", None, None))?;
+    let ipma_len = 16usize
+        .checked_add(ipma_entries.len())
+        .ok_or_else(|| ImgError::overflow("avif_ipma_size", None, None))?;
+    let iprp_len = 8usize
+        .checked_add(ipco_len)
+        .and_then(|v| v.checked_add(ipma_len))
+        .ok_or_else(|| ImgError::overflow("avif_iprp_size", None, None))?;
+    let iloc_len = 16usize + item_count * 14;
+    let meta_len = 12usize
+        .checked_add(hdlr_len + pitm_len + iloc_len)
+        .and_then(|v| v.checked_add(iinf_len))
+        .and_then(|v| v.checked_add(iref_len))
+        .and_then(|v| v.checked_add(iprp_len))
+        .ok_or_else(|| ImgError::overflow("avif_meta_size", None, None))?;
+
+    let mut mdat_payload_len = 0u64;
+    for it in &items[..item_count] {
+        let len = (it.prefix.len() as u64)
+            .checked_add(it.body.len() as u64)
+            .ok_or_else(|| ImgError::overflow("avif_item_len", None, None))?;
+        mdat_payload_len = mdat_payload_len
+            .checked_add(len)
+            .ok_or_else(|| ImgError::overflow("avif_mdat_len", None, None))?;
+    }
+    let mdat_start = (ftyp_len as u64)
+        .checked_add(meta_len as u64)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| ImgError::overflow("avif_mdat_start", None, None))?;
+    let total_len_u64 = mdat_start
+        .checked_add(mdat_payload_len)
+        .ok_or_else(|| ImgError::overflow("avif_total_size", None, None))?;
+    let total_len_u32 = u32::try_from(total_len_u64)
+        .map_err(|_| ImgError::overflow("avif_total_size_u32", Some(total_len_u64), None))?;
+    let mdat_box_len = (mdat_payload_len + 8) as u32;
+
+    let mut out = live.alloc_vec(total_len_u32 as usize)?;
+    out.extend_from_slice(&ftyp_buf[..ftyp_len]);
+
+    // meta
+    out.extend_from_slice(&(meta_len as u32).to_be_bytes());
+    out.extend_from_slice(b"meta");
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    push_hdlr(&mut out, b"pict", live)?;
+    push_full_box(
+        &mut out,
+        b"pitm",
+        0,
+        [0, 0, 0],
+        &primary_id.to_be_bytes(),
+        live,
+    )?;
+
+    // iinf
+    out.extend_from_slice(&(iinf_len as u32).to_be_bytes());
+    out.extend_from_slice(b"iinf");
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&(item_count as u16).to_be_bytes());
+    out.extend_from_slice(&iinf_entries);
+    live.release_vec(iinf_entries);
+
+    // iref
+    if iref_len > 0 {
+        out.extend_from_slice(&(iref_len as u32).to_be_bytes());
+        out.extend_from_slice(b"iref");
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&iref_entries);
+    }
+    live.release_vec(iref_entries);
+
+    // iprp (ipco + ipma)
+    out.extend_from_slice(&(iprp_len as u32).to_be_bytes());
+    out.extend_from_slice(b"iprp");
+    out.extend_from_slice(&(ipco_len as u32).to_be_bytes());
+    out.extend_from_slice(b"ipco");
+    out.extend_from_slice(&ipco_body);
+    live.release_vec(ipco_body);
+    out.extend_from_slice(&(ipma_len as u32).to_be_bytes());
+    out.extend_from_slice(b"ipma");
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&ipma_count.to_be_bytes());
+    out.extend_from_slice(&ipma_entries);
+    live.release_vec(ipma_entries);
+
+    // iloc v0 (offset_size = 4, length_size = 4, base_offset_size = 0)
+    out.extend_from_slice(&(iloc_len as u32).to_be_bytes());
+    out.extend_from_slice(b"iloc");
+    out.extend_from_slice(&[0, 0, 0, 0, 0x44, 0x00]);
+    out.extend_from_slice(&(item_count as u16).to_be_bytes());
+    let mut cur_off = mdat_start as u32;
+    for it in &items[..item_count] {
+        let len = (it.prefix.len() + it.body.len()) as u32;
+        out.extend_from_slice(&it.id.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index
+        out.extend_from_slice(&1u16.to_be_bytes()); // extent_count
+        out.extend_from_slice(&cur_off.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        cur_off += len;
+    }
+
+    // mdat
+    out.extend_from_slice(&mdat_box_len.to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    for it in &items[..item_count] {
+        out.extend_from_slice(it.prefix);
+        out.extend_from_slice(it.body);
+    }
+    debug_assert_eq!(out.len(), total_len_u32 as usize);
+    Ok(out)
+}
+
+// ============================================================================
+// Animated all-intra `avis` ISOBMFF encoder
+// ============================================================================
+
 struct EncodedTrackPlan<'a> {
     track_id: u32,
     width: u16,
     height: u16,
     is_alpha: bool,
+    prem_alpha_track: Option<u32>,
     descs: &'a [EncodedSampleDesc],
     icc: Option<&'a [u8]>,
     sample_sizes: &'a [u32],
@@ -784,123 +1462,11 @@ pub(crate) fn encode_avif_frames_with_budget(
     encode_avif_frames_inner(sequence, default_avif_sequence_options(sequence), budget)
 }
 
-fn extract_still_av1_parts(
-    still: &[u8],
-    delay_ms: u32,
-    budget: &ResourceBudget,
-) -> ImgResult<EncodedFrameParts> {
-    let meta = parse_avif_container(still, budget)?;
-    let pitm = meta
-        .primary_item_id
-        .ok_or_else(|| ImgError::malformed("encoded AVIF frame missing pitm", None))?;
-    let c_props = resolve_item_props(&meta, pitm)?;
-    let c_av1c = c_props
-        .av1c
-        .ok_or_else(|| ImgError::malformed("encoded AVIF frame missing av1C", None))?
-        .to_vec();
-    let color_obu = read_item_data(still, &meta, pitm, budget)?.into_owned();
-    let alpha = if let Some(aid) = find_alpha_item(&meta, pitm)? {
-        let a_props = resolve_item_props(&meta, aid)?;
-        let a_av1c = a_props
-            .av1c
-            .ok_or_else(|| ImgError::malformed("encoded AVIF alpha frame missing av1C", None))?
-            .to_vec();
-        let a_obu = read_item_data(still, &meta, aid, budget)?.into_owned();
-        Some((
-            a_obu,
-            EncodedSampleDesc {
-                av1c: a_av1c,
-                nclx: a_props.nclx,
-            },
-        ))
-    } else {
-        None
-    };
-    Ok(EncodedFrameParts {
-        color_obu,
-        color_desc: EncodedSampleDesc {
-            av1c: c_av1c,
-            nclx: c_props.nclx,
-        },
-        alpha,
-        delay_ms,
-    })
-}
-
-fn encode_opaque_alpha_sample(
-    width: usize,
-    height: usize,
-    bit_depth: AvifBitDepth,
-    budget: &ResourceBudget,
-) -> ImgResult<(Vec<u8>, EncodedSampleDesc)> {
-    let px_count = width * height;
-    let map_err = |e: ravif::Error| ImgError::malformed(format!("AVIF encode failed: {e}"), None);
-    let enc = Encoder::new()
-        .with_quality(50.0)
-        .with_alpha_quality(100.0)
-        .with_speed(10)
-        .with_num_threads(Some(1));
-    let still = match bit_depth {
-        AvifBitDepth::Eight => {
-            enc.with_bit_depth(RavifBitDepth::Eight)
-                .encode_raw_planes_8_bit(
-                    width,
-                    height,
-                    std::iter::repeat_n([0u8, 0, 0], px_count),
-                    Some(std::iter::repeat_n(255u8, px_count)),
-                    PixelRange::Full,
-                    MatrixCoefficients::Identity,
-                )
-                .map_err(map_err)?
-                .avif_file
-        }
-        AvifBitDepth::Ten => {
-            enc.with_bit_depth(RavifBitDepth::Ten)
-                .encode_raw_planes_10_bit(
-                    width,
-                    height,
-                    std::iter::repeat_n([0u16, 0, 0], px_count),
-                    Some(std::iter::repeat_n(1023u16, px_count)),
-                    PixelRange::Full,
-                    MatrixCoefficients::Identity,
-                )
-                .map_err(map_err)?
-                .avif_file
-        }
-    };
-    let parts = extract_still_av1_parts(&still, 0, budget)?;
-    parts
-        .alpha
-        .ok_or_else(|| ImgError::malformed("encoded opaque AVIF alpha item missing", None))
-}
-
-fn build_colr_nclx(n: NclxColor) -> ImgResult<Vec<u8>> {
-    let mut body = Vec::with_capacity(11);
-    body.extend_from_slice(b"nclx");
-    body.extend_from_slice(&n.primaries.to_be_bytes());
-    body.extend_from_slice(&n.transfer.to_be_bytes());
-    body.extend_from_slice(&n.matrix.to_be_bytes());
-    body.push(if n.full_range { 0x80 } else { 0x00 });
-    build_bmff_box(b"colr", &body)
-}
-
-fn build_colr_prof(icc: &[u8]) -> ImgResult<Vec<u8>> {
-    let mut body = Vec::with_capacity(4 + icc.len());
-    body.extend_from_slice(b"prof");
-    body.extend_from_slice(icc);
-    build_bmff_box(b"colr", &body)
-}
-
-fn build_hdlr(handler: &[u8; 4]) -> ImgResult<Vec<u8>> {
-    let mut body = [0u8; 21];
-    body[4..8].copy_from_slice(handler);
-    build_full_box(b"hdlr", 0, [0, 0, 0], &body)
-}
-
 fn build_elst_and_duration(
     loop_count: LoopCount,
     media_duration: u64,
     budget: &ResourceBudget,
+    live: &mut LiveBudget<'_>,
 ) -> ImgResult<(Option<Vec<u8>>, u64)> {
     let (repeat_flag, entry_count, seg_dur, movie_dur) = match loop_count {
         // ISO/IEC 14496-12 §§8.2.2.3/8.3.2.3/8.6.6.3: repeat a single-pass
@@ -934,7 +1500,7 @@ fn build_elst_and_duration(
             ));
         }
     };
-    let mut body = Vec::with_capacity(4 + (entry_count as usize) * 20);
+    let mut body = live.alloc_vec(4 + (entry_count as usize) * 20)?;
     body.extend_from_slice(&entry_count.to_be_bytes());
     for _ in 0..entry_count {
         body.extend_from_slice(&seg_dur.to_be_bytes());
@@ -942,10 +1508,9 @@ fn build_elst_and_duration(
         body.extend_from_slice(&1i16.to_be_bytes());
         body.extend_from_slice(&0i16.to_be_bytes());
     }
-    Ok((
-        Some(build_full_box(b"elst", 1, [0, 0, repeat_flag], &body)?),
-        movie_dur,
-    ))
+    let bx = build_full_box(b"elst", 1, [0, 0, repeat_flag], &body, live)?;
+    live.release_vec(body);
+    Ok((Some(bx), movie_dur))
 }
 
 struct AvisPrimaryMeta<'a> {
@@ -955,133 +1520,150 @@ struct AvisPrimaryMeta<'a> {
     color_desc: &'a EncodedSampleDesc,
     color_extent: (u32, u32),
     alpha: Option<(&'a EncodedSampleDesc, (u32, u32))>,
+    premultiplied: bool,
     icc: Option<&'a [u8]>,
 }
 
-fn build_avis_meta(p: &AvisPrimaryMeta<'_>) -> ImgResult<Vec<u8>> {
+fn build_avis_meta(p: &AvisPrimaryMeta<'_>, live: &mut LiveBudget<'_>) -> ImgResult<Vec<u8>> {
     let mut meta = Vec::new();
-    meta.extend_from_slice(&build_hdlr(b"pict")?);
-    meta.extend_from_slice(&build_full_box(b"pitm", 0, [0, 0, 0], &1u16.to_be_bytes())?);
+    push_hdlr(&mut meta, b"pict", live)?;
+    push_full_box(&mut meta, b"pitm", 0, [0, 0, 0], &1u16.to_be_bytes(), live)?;
 
     let item_count: u16 = if p.alpha.is_some() { 2 } else { 1 };
     let mut iinf = Vec::new();
-    iinf.extend_from_slice(&item_count.to_be_bytes());
-    iinf.extend_from_slice(&build_infe_v2(1, [0, 0, 0], b"av01", None)?);
+    live.push_slice(&mut iinf, &item_count.to_be_bytes())?;
+    push_infe_v2(&mut iinf, 1, [0, 0, 0], b"av01", None, live)?;
     if p.alpha.is_some() {
-        iinf.extend_from_slice(&build_infe_v2(2, [0, 0, 1], b"av01", None)?);
+        push_infe_v2(&mut iinf, 2, [0, 0, 1], b"av01", None, live)?;
     }
-    meta.extend_from_slice(&build_full_box(b"iinf", 0, [0, 0, 0], &iinf)?);
+    push_full_box(&mut meta, b"iinf", 0, [0, 0, 0], &iinf, live)?;
+    live.release_vec(iinf);
 
     if p.alpha.is_some() {
-        let auxl = build_iref_entry_v0(b"auxl", 2, &[1])?;
-        meta.extend_from_slice(&build_full_box(b"iref", 0, [0, 0, 0], &auxl)?);
+        let mut iref = Vec::new();
+        push_iref_entry_v0(&mut iref, b"auxl", 2, &[1], live)?;
+        if p.premultiplied {
+            push_iref_entry_v0(&mut iref, b"prem", 1, &[2], live)?;
+        }
+        push_full_box(&mut meta, b"iref", 0, [0, 0, 0], &iref, live)?;
+        live.release_vec(iref);
     }
 
     let mut ipco = Vec::new();
-    let mut next_idx = 1u8;
-    let mut push_prop = |bx: Vec<u8>| -> u8 {
-        let idx = next_idx;
-        next_idx += 1;
-        ipco.extend_from_slice(&bx);
-        idx
-    };
-    let mut ispe_body = [0u8; 8];
-    ispe_body[0..4].copy_from_slice(&p.width.to_be_bytes());
-    ispe_body[4..8].copy_from_slice(&p.height.to_be_bytes());
-    let ispe_idx = push_prop(build_full_box(b"ispe", 0, [0, 0, 0], &ispe_body)?);
-    let c_pixi_idx = push_prop(build_full_box(
-        b"pixi",
-        0,
-        [0, 0, 0],
-        &[3, p.bit_depth, p.bit_depth, p.bit_depth],
-    )?);
-    let c_av1c_idx = push_prop(build_bmff_box(b"av1C", &p.color_desc.av1c)?);
-    let mut c_assocs = vec![ispe_idx, c_pixi_idx, 0x80 | c_av1c_idx];
+    let mut prop_count = 0u8;
+    push_ispe(&mut ipco, p.width, p.height, live)?;
+    prop_count += 1;
+    let ispe_idx = prop_count;
+    push_pixi(&mut ipco, p.color_desc.is_mono(), p.bit_depth, live)?;
+    prop_count += 1;
+    let c_pixi_idx = prop_count;
+    push_bmff_box(&mut ipco, b"av1C", &p.color_desc.av1c, live)?;
+    prop_count += 1;
+    let c_av1c_idx = prop_count;
+    let mut c_assocs = [ispe_idx, c_pixi_idx, 0x80 | c_av1c_idx, 0, 0];
+    let mut c_len = 3usize;
     if let Some(nclx) = p.color_desc.nclx {
-        c_assocs.push(push_prop(build_colr_nclx(nclx)?));
+        push_colr_nclx(&mut ipco, nclx, live)?;
+        prop_count += 1;
+        c_assocs[c_len] = prop_count;
+        c_len += 1;
     }
     if let Some(icc) = p.icc {
-        c_assocs.push(push_prop(build_colr_prof(icc)?));
+        push_colr_prof(&mut ipco, icc, live)?;
+        prop_count += 1;
+        c_assocs[c_len] = prop_count;
+        c_len += 1;
     }
     let a_assocs = if let Some((a_desc, _)) = p.alpha {
-        let a_pixi_idx = push_prop(build_full_box(b"pixi", 0, [0, 0, 0], &[1, p.bit_depth])?);
-        let a_av1c_idx = push_prop(build_bmff_box(b"av1C", &a_desc.av1c)?);
-        let mut auxc = Vec::with_capacity(ALPHA_URN_CICP.len() + 1);
-        auxc.extend_from_slice(ALPHA_URN_CICP.as_bytes());
-        auxc.push(0);
-        let auxc_idx = push_prop(build_full_box(b"auxC", 0, [0, 0, 0], &auxc)?);
-        Some(vec![
-            ispe_idx,
-            a_pixi_idx,
-            0x80 | a_av1c_idx,
-            0x80 | auxc_idx,
-        ])
+        push_pixi(&mut ipco, true, p.bit_depth, live)?;
+        prop_count += 1;
+        let a_pixi_idx = prop_count;
+        push_bmff_box(&mut ipco, b"av1C", &a_desc.av1c, live)?;
+        prop_count += 1;
+        let a_av1c_idx = prop_count;
+        push_urn_full_box(&mut ipco, b"auxC", ALPHA_URN_CICP, live)?;
+        prop_count += 1;
+        let auxc_idx = prop_count;
+        Some([ispe_idx, a_pixi_idx, 0x80 | a_av1c_idx, 0x80 | auxc_idx])
     } else {
         None
     };
 
-    let mut ipma = Vec::new();
-    ipma.extend_from_slice(&u32::from(item_count).to_be_bytes());
-    ipma.extend_from_slice(&1u16.to_be_bytes());
-    ipma.push(c_assocs.len() as u8);
-    ipma.extend_from_slice(&c_assocs);
+    let mut ipma = [0u8; 24];
+    ipma[0..4].copy_from_slice(&u32::from(item_count).to_be_bytes());
+    ipma[4..6].copy_from_slice(&1u16.to_be_bytes());
+    ipma[6] = c_len as u8;
+    ipma[7..7 + c_len].copy_from_slice(&c_assocs[..c_len]);
+    let mut ipma_len = 7 + c_len;
     if let Some(aa) = a_assocs {
-        ipma.extend_from_slice(&2u16.to_be_bytes());
-        ipma.push(aa.len() as u8);
-        ipma.extend_from_slice(&aa);
+        ipma[ipma_len..ipma_len + 2].copy_from_slice(&2u16.to_be_bytes());
+        ipma[ipma_len + 2] = aa.len() as u8;
+        ipma[ipma_len + 3..ipma_len + 7].copy_from_slice(&aa);
+        ipma_len += 7;
     }
-    let mut iprp = build_bmff_box(b"ipco", &ipco)?;
-    iprp.extend_from_slice(&build_full_box(b"ipma", 0, [0, 0, 0], &ipma)?);
-    meta.extend_from_slice(&build_bmff_box(b"iprp", &iprp)?);
+    let mut iprp = live.alloc_vec(8 + ipco.len() + 12 + ipma_len)?;
+    push_bmff_box(&mut iprp, b"ipco", &ipco, live)?;
+    live.release_vec(ipco);
+    push_full_box(&mut iprp, b"ipma", 0, [0, 0, 0], &ipma[..ipma_len], live)?;
+    push_bmff_box(&mut meta, b"iprp", &iprp, live)?;
+    live.release_vec(iprp);
 
-    let mut iloc = Vec::with_capacity(4 + usize::from(item_count) * 14);
-    iloc.extend_from_slice(&[0x44, 0x00]);
-    iloc.extend_from_slice(&item_count.to_be_bytes());
+    let mut iloc = [0u8; 32];
+    iloc[0..2].copy_from_slice(&[0x44, 0x00]);
+    iloc[2..4].copy_from_slice(&item_count.to_be_bytes());
+    let mut pos = 4usize;
     for (id, (off, len)) in
         std::iter::once((1u16, p.color_extent)).chain(p.alpha.map(|(_, ext)| (2u16, ext)))
     {
-        iloc.extend_from_slice(&id.to_be_bytes());
-        iloc.extend_from_slice(&0u16.to_be_bytes());
-        iloc.extend_from_slice(&1u16.to_be_bytes());
-        iloc.extend_from_slice(&off.to_be_bytes());
-        iloc.extend_from_slice(&len.to_be_bytes());
+        iloc[pos..pos + 2].copy_from_slice(&id.to_be_bytes());
+        iloc[pos + 2..pos + 4].copy_from_slice(&0u16.to_be_bytes());
+        iloc[pos + 4..pos + 6].copy_from_slice(&1u16.to_be_bytes());
+        iloc[pos + 6..pos + 10].copy_from_slice(&off.to_be_bytes());
+        iloc[pos + 10..pos + 14].copy_from_slice(&len.to_be_bytes());
+        pos += 14;
     }
-    meta.extend_from_slice(&build_full_box(b"iloc", 0, [0, 0, 0], &iloc)?);
-    build_full_box(b"meta", 0, [0, 0, 0], &meta)
+    push_full_box(&mut meta, b"iloc", 0, [0, 0, 0], &iloc[..pos], live)?;
+    let out = build_full_box(b"meta", 0, [0, 0, 0], &meta, live)?;
+    live.release_vec(meta);
+    Ok(out)
 }
 
-fn build_avis_trak(plan: &EncodedTrackPlan<'_>) -> ImgResult<Vec<u8>> {
-    let mut tkhd = Vec::with_capacity(92);
-    tkhd.extend_from_slice(&[0u8; 16]);
-    tkhd.extend_from_slice(&plan.track_id.to_be_bytes());
-    tkhd.extend_from_slice(&0u32.to_be_bytes());
-    tkhd.extend_from_slice(&plan.movie_duration.to_be_bytes());
-    tkhd.extend_from_slice(&[0u8; 16]);
-    tkhd.extend_from_slice(&ISOBMFF_IDENTITY_MATRIX);
-    tkhd.extend_from_slice(&(u32::from(plan.width) << 16).to_be_bytes());
-    tkhd.extend_from_slice(&(u32::from(plan.height) << 16).to_be_bytes());
+fn build_avis_trak(plan: &EncodedTrackPlan<'_>, live: &mut LiveBudget<'_>) -> ImgResult<Vec<u8>> {
+    let mut tkhd = [0u8; 92];
+    tkhd[16..20].copy_from_slice(&plan.track_id.to_be_bytes());
+    tkhd[24..32].copy_from_slice(&plan.movie_duration.to_be_bytes());
+    tkhd[48..84].copy_from_slice(&ISOBMFF_IDENTITY_MATRIX);
+    tkhd[84..88].copy_from_slice(&(u32::from(plan.width) << 16).to_be_bytes());
+    tkhd[88..92].copy_from_slice(&(u32::from(plan.height) << 16).to_be_bytes());
 
-    let mut trak = build_full_box(b"tkhd", 1, [0, 0, 1], &tkhd)?;
+    let mut trak = Vec::new();
+    push_full_box(&mut trak, b"tkhd", 1, [0, 0, 1], &tkhd, live)?;
     if plan.is_alpha {
-        let auxl = build_bmff_box(b"auxl", &1u32.to_be_bytes())?;
-        trak.extend_from_slice(&build_bmff_box(b"tref", &auxl)?);
+        let mut auxl = [0u8; 12];
+        auxl[0..4].copy_from_slice(&12u32.to_be_bytes());
+        auxl[4..8].copy_from_slice(b"auxl");
+        auxl[8..12].copy_from_slice(&1u32.to_be_bytes());
+        push_bmff_box(&mut trak, b"tref", &auxl, live)?;
+    } else if let Some(aid) = plan.prem_alpha_track {
+        let mut prem = [0u8; 12];
+        prem[0..4].copy_from_slice(&12u32.to_be_bytes());
+        prem[4..8].copy_from_slice(b"prem");
+        prem[8..12].copy_from_slice(&aid.to_be_bytes());
+        push_bmff_box(&mut trak, b"tref", &prem, live)?;
     }
     if let Some(elst) = plan.elst_box {
-        trak.extend_from_slice(&build_bmff_box(b"edts", elst)?);
+        push_bmff_box(&mut trak, b"edts", elst, live)?;
     }
 
-    let mut mdhd = Vec::with_capacity(32);
-    mdhd.extend_from_slice(&[0u8; 16]);
-    mdhd.extend_from_slice(&AVIS_TIMESCALE_MS.to_be_bytes());
-    mdhd.extend_from_slice(&plan.media_duration.to_be_bytes());
-    mdhd.extend_from_slice(&0x55c4u16.to_be_bytes()); // `und`
-    mdhd.extend_from_slice(&0u16.to_be_bytes());
+    let mut mdhd = [0u8; 32];
+    mdhd[16..20].copy_from_slice(&AVIS_TIMESCALE_MS.to_be_bytes());
+    mdhd[20..28].copy_from_slice(&plan.media_duration.to_be_bytes());
+    mdhd[28..30].copy_from_slice(&0x55c4u16.to_be_bytes()); // `und`
 
-    let ccst = build_full_box(b"ccst", 0, [0, 0, 0], &[0xC0, 0, 0, 0])?;
     let mut stsd = Vec::new();
-    stsd.extend_from_slice(&(plan.descs.len() as u32).to_be_bytes());
+    live.push_slice(&mut stsd, &(plan.descs.len() as u32).to_be_bytes())?;
     for desc in plan.descs {
-        let mut vse = vec![0u8; 78];
+        let mut vse = live.alloc_filled(78, 0u8)?;
         vse[6..8].copy_from_slice(&1u16.to_be_bytes());
         vse[24..26].copy_from_slice(&plan.width.to_be_bytes());
         vse[26..28].copy_from_slice(&plan.height.to_be_bytes());
@@ -1090,21 +1672,19 @@ fn build_avis_trak(plan: &EncodedTrackPlan<'_>) -> ImgResult<Vec<u8>> {
         vse[40..42].copy_from_slice(&1u16.to_be_bytes());
         vse[74..76].copy_from_slice(&0x0018u16.to_be_bytes());
         vse[76..78].copy_from_slice(&0xffffu16.to_be_bytes());
-        push_bmff_box(&mut vse, b"av1C", &desc.av1c)?;
+        push_bmff_box(&mut vse, b"av1C", &desc.av1c, live)?;
         if let Some(nclx) = desc.nclx {
-            vse.extend_from_slice(&build_colr_nclx(nclx)?);
+            push_colr_nclx(&mut vse, nclx, live)?;
         }
         if let Some(icc) = plan.icc {
-            vse.extend_from_slice(&build_colr_prof(icc)?);
+            push_colr_prof(&mut vse, icc, live)?;
         }
         if plan.is_alpha {
-            let mut auxi = Vec::with_capacity(ALPHA_URN_CICP.len() + 1);
-            auxi.extend_from_slice(ALPHA_URN_CICP.as_bytes());
-            auxi.push(0);
-            vse.extend_from_slice(&build_full_box(b"auxi", 0, [0, 0, 0], &auxi)?);
+            push_urn_full_box(&mut vse, b"auxi", ALPHA_URN_CICP, live)?;
         }
-        vse.extend_from_slice(&ccst);
-        push_bmff_box(&mut stsd, b"av01", &vse)?;
+        push_full_box(&mut vse, b"ccst", 0, [0, 0, 0], &[0xC0, 0, 0, 0], live)?;
+        push_bmff_box(&mut stsd, b"av01", &vse, live)?;
+        live.release_vec(vse);
     }
 
     let mut stts_runs: Vec<(u32, u32)> = Vec::new();
@@ -1114,15 +1694,16 @@ fn build_avis_trak(plan: &EncodedTrackPlan<'_>) -> ImgResult<Vec<u8>> {
         {
             last.0 += 1;
         } else {
-            stts_runs.push((1, d));
+            live.push_item(&mut stts_runs, (1, d))?;
         }
     }
-    let mut stts = Vec::with_capacity(4 + stts_runs.len() * 8);
+    let mut stts = live.alloc_vec(4 + stts_runs.len() * 8)?;
     stts.extend_from_slice(&(stts_runs.len() as u32).to_be_bytes());
-    for (cnt, delta) in stts_runs {
+    for &(cnt, delta) in &stts_runs {
         stts.extend_from_slice(&cnt.to_be_bytes());
         stts.extend_from_slice(&delta.to_be_bytes());
     }
+    live.release_vec(stts_runs);
 
     // Group contiguous samples sharing a sample description into one chunk each.
     let mut stsc_runs: Vec<(u32, u32, u32)> = Vec::new();
@@ -1142,8 +1723,8 @@ fn build_avis_trak(plan: &EncodedTrackPlan<'_>) -> ImgResult<Vec<u8>> {
                     Some(u64::from(rel_off)),
                 )
             })?;
-            chunk_offsets.push(abs_off);
-            stsc_runs.push((chunk_num, 1, desc_idx));
+            live.push_item(&mut chunk_offsets, abs_off)?;
+            live.push_item(&mut stsc_runs, (chunk_num, 1, desc_idx))?;
         }
         rel_off = rel_off.checked_add(sz).ok_or_else(|| {
             ImgError::overflow(
@@ -1153,84 +1734,112 @@ fn build_avis_trak(plan: &EncodedTrackPlan<'_>) -> ImgResult<Vec<u8>> {
             )
         })?;
     }
-    let mut stsc = Vec::with_capacity(4 + stsc_runs.len() * 12);
+    let mut stsc = live.alloc_vec(4 + stsc_runs.len() * 12)?;
     stsc.extend_from_slice(&(stsc_runs.len() as u32).to_be_bytes());
-    for (fc, spc, sdi) in stsc_runs {
+    for &(fc, spc, sdi) in &stsc_runs {
         stsc.extend_from_slice(&fc.to_be_bytes());
         stsc.extend_from_slice(&spc.to_be_bytes());
         stsc.extend_from_slice(&sdi.to_be_bytes());
     }
+    live.release_vec(stsc_runs);
 
-    let mut stsz = Vec::with_capacity(8 + plan.sample_sizes.len() * 4);
+    let mut stsz = live.alloc_vec(8 + plan.sample_sizes.len() * 4)?;
     stsz.extend_from_slice(&0u32.to_be_bytes());
     stsz.extend_from_slice(&(plan.sample_sizes.len() as u32).to_be_bytes());
     for &sz in plan.sample_sizes {
         stsz.extend_from_slice(&sz.to_be_bytes());
     }
 
-    let mut stco = Vec::with_capacity(4 + chunk_offsets.len() * 4);
+    let mut stco = live.alloc_vec(4 + chunk_offsets.len() * 4)?;
     stco.extend_from_slice(&(chunk_offsets.len() as u32).to_be_bytes());
-    for off in chunk_offsets {
+    for &off in &chunk_offsets {
         stco.extend_from_slice(&off.to_be_bytes());
     }
+    live.release_vec(chunk_offsets);
 
-    let mut stbl = build_full_box(b"stsd", 0, [0, 0, 0], &stsd)?;
-    stbl.extend_from_slice(&build_full_box(b"stts", 0, [0, 0, 0], &stts)?);
-    stbl.extend_from_slice(&build_full_box(b"stsc", 0, [0, 0, 0], &stsc)?);
-    stbl.extend_from_slice(&build_full_box(b"stsz", 0, [0, 0, 0], &stsz)?);
-    stbl.extend_from_slice(&build_full_box(b"stco", 0, [0, 0, 0], &stco)?);
+    let mut stbl = Vec::new();
+    push_full_box(&mut stbl, b"stsd", 0, [0, 0, 0], &stsd, live)?;
+    live.release_vec(stsd);
+    push_full_box(&mut stbl, b"stts", 0, [0, 0, 0], &stts, live)?;
+    live.release_vec(stts);
+    push_full_box(&mut stbl, b"stsc", 0, [0, 0, 0], &stsc, live)?;
+    live.release_vec(stsc);
+    push_full_box(&mut stbl, b"stsz", 0, [0, 0, 0], &stsz, live)?;
+    live.release_vec(stsz);
+    push_full_box(&mut stbl, b"stco", 0, [0, 0, 0], &stco, live)?;
+    live.release_vec(stco);
 
-    let url = build_full_box(b"url ", 0, [0, 0, 1], &[])?;
-    let mut dref_body = Vec::with_capacity(4 + url.len());
-    dref_body.extend_from_slice(&1u32.to_be_bytes());
-    dref_body.extend_from_slice(&url);
-    let dinf = build_bmff_box(b"dinf", &build_full_box(b"dref", 0, [0, 0, 0], &dref_body)?)?;
-
-    let mut minf = if plan.is_alpha {
-        build_full_box(b"nmhd", 0, [0, 0, 0], &[])?
+    // dinf -> dref(v0, count=1) -> url (v0, flags=1, empty).
+    let dref_box: [u8; 28] = [
+        0, 0, 0, 28, b'd', b'r', b'e', b'f', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 12, b'u', b'r', b'l',
+        b' ', 0, 0, 0, 1,
+    ];
+    let mut minf = Vec::new();
+    if plan.is_alpha {
+        push_full_box(&mut minf, b"nmhd", 0, [0, 0, 0], &[], live)?;
     } else {
-        build_full_box(b"vmhd", 0, [0, 0, 1], &[0u8; 8])?
-    };
-    minf.extend_from_slice(&dinf);
-    minf.extend_from_slice(&build_bmff_box(b"stbl", &stbl)?);
+        push_full_box(&mut minf, b"vmhd", 0, [0, 0, 1], &[0u8; 8], live)?;
+    }
+    push_bmff_box(&mut minf, b"dinf", &dref_box, live)?;
+    push_bmff_box(&mut minf, b"stbl", &stbl, live)?;
+    live.release_vec(stbl);
 
-    let mut mdia = build_full_box(b"mdhd", 1, [0, 0, 0], &mdhd)?;
-    mdia.extend_from_slice(&build_hdlr(if plan.is_alpha { b"auxv" } else { b"pict" })?);
-    mdia.extend_from_slice(&build_bmff_box(b"minf", &minf)?);
-    trak.extend_from_slice(&build_bmff_box(b"mdia", &mdia)?);
-    build_bmff_box(b"trak", &trak)
+    let mut mdia = Vec::new();
+    push_full_box(&mut mdia, b"mdhd", 1, [0, 0, 0], &mdhd, live)?;
+    push_hdlr(
+        &mut mdia,
+        if plan.is_alpha { b"auxv" } else { b"pict" },
+        live,
+    )?;
+    push_bmff_box(&mut mdia, b"minf", &minf, live)?;
+    live.release_vec(minf);
+    push_bmff_box(&mut trak, b"mdia", &mdia, live)?;
+    live.release_vec(mdia);
+
+    let out = build_bmff_box(b"trak", &trak, live)?;
+    live.release_vec(trak);
+    Ok(out)
 }
 
 fn build_avis_moov(
     movie_duration: u64,
     color_plan: &EncodedTrackPlan<'_>,
     alpha_plan: Option<&EncodedTrackPlan<'_>>,
+    live: &mut LiveBudget<'_>,
 ) -> ImgResult<Vec<u8>> {
-    let mut mvhd = Vec::with_capacity(108);
-    mvhd.extend_from_slice(&[0u8; 16]);
-    mvhd.extend_from_slice(&AVIS_TIMESCALE_MS.to_be_bytes());
-    mvhd.extend_from_slice(&movie_duration.to_be_bytes());
-    mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-    mvhd.extend_from_slice(&[0u8; 12]);
-    mvhd.extend_from_slice(&ISOBMFF_IDENTITY_MATRIX);
-    mvhd.extend_from_slice(&[0u8; 24]);
+    let mut mvhd = [0u8; 108];
+    mvhd[16..20].copy_from_slice(&AVIS_TIMESCALE_MS.to_be_bytes());
+    mvhd[20..28].copy_from_slice(&movie_duration.to_be_bytes());
+    mvhd[28..32].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[44..80].copy_from_slice(&ISOBMFF_IDENTITY_MATRIX);
     let next_id: u32 = if alpha_plan.is_some() { 3 } else { 2 };
-    mvhd.extend_from_slice(&next_id.to_be_bytes());
+    mvhd[104..108].copy_from_slice(&next_id.to_be_bytes());
 
-    let mut moov = build_full_box(b"mvhd", 1, [0, 0, 0], &mvhd)?;
-    moov.extend_from_slice(&build_avis_trak(color_plan)?);
+    let mut moov = Vec::new();
+    push_full_box(&mut moov, b"mvhd", 1, [0, 0, 0], &mvhd, live)?;
+    let c_trak = build_avis_trak(color_plan, live)?;
+    live.push_slice(&mut moov, &c_trak)?;
+    live.release_vec(c_trak);
     if let Some(ap) = alpha_plan {
-        moov.extend_from_slice(&build_avis_trak(ap)?);
+        let a_trak = build_avis_trak(ap, live)?;
+        live.push_slice(&mut moov, &a_trak)?;
+        live.release_vec(a_trak);
     }
-    build_bmff_box(b"moov", &moov)
+    let out = build_bmff_box(b"moov", &moov, live)?;
+    live.release_vec(moov);
+    Ok(out)
 }
 
-fn intern_sample_desc(descs: &mut Vec<EncodedSampleDesc>, desc: &EncodedSampleDesc) -> u32 {
-    if let Some(pos) = descs.iter().position(|d| d == desc) {
-        (pos + 1) as u32
+fn intern_sample_desc(
+    descs: &mut Vec<EncodedSampleDesc>,
+    desc: EncodedSampleDesc,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<u32> {
+    if let Some(pos) = descs.iter().position(|&d| d == desc) {
+        Ok((pos + 1) as u32)
     } else {
-        descs.push(desc.clone());
-        descs.len() as u32
+        live.push_item(descs, desc)?;
+        Ok(descs.len() as u32)
     }
 }
 
@@ -1298,8 +1907,9 @@ fn encode_avif_frames_inner(
             })?;
     }
 
+    let mut live = LiveBudget::new(budget);
     let (elst_box, movie_duration) =
-        build_elst_and_duration(sequence.loop_count, media_duration, budget)?;
+        build_elst_and_duration(sequence.loop_count, media_duration, budget, &mut live)?;
     let icc = sequence.frames[0]
         .image
         .spec
@@ -1311,16 +1921,17 @@ fn encode_avif_frames_inner(
         budget.check_metadata_bytes(icc_bytes.len() as u64)?;
     }
 
-    let mut encoded = Vec::with_capacity(sequence.frames.len());
+    let mut encoded = live.alloc_vec(sequence.frames.len())?;
     let mut mdat_bytes = 0u64;
     for frame in &sequence.frames {
-        let bare_spec = ImageSpec::new(
-            frame.image.spec.width,
-            frame.image.spec.height,
-            frame.image.spec.format,
+        let parts = encode_frame_parts(
+            &frame.image.spec,
+            &frame.image.data,
+            opts,
+            false,
+            frame.delay_ms,
+            &mut live,
         )?;
-        let still = encode_avif_with_options(&bare_spec, &frame.image.data, opts)?;
-        let parts = extract_still_av1_parts(&still, frame.delay_ms, budget)?;
         let frame_bytes = (parts.color_obu.len() as u64)
             .saturating_add(parts.alpha.as_ref().map_or(0, |(a, _)| a.len() as u64));
         mdat_bytes = mdat_bytes.checked_add(frame_bytes).ok_or_else(|| {
@@ -1331,42 +1942,47 @@ fn encode_avif_frames_inner(
     }
 
     let has_alpha = encoded.iter().any(|f| f.alpha.is_some());
+    let premultiplied = has_alpha
+        && sequence
+            .frames
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.image.spec.format.layout,
+                    ChannelLayout::GrayAlpha | ChannelLayout::Rgba
+                )
+            })
+            .all(|f| f.image.spec.color.alpha == AlphaMode::Premultiplied);
     if has_alpha && encoded.iter().any(|f| f.alpha.is_none()) {
-        let opaque = encode_opaque_alpha_sample(
-            sequence.width as usize,
-            sequence.height as usize,
-            opts.bit_depth,
-            budget,
-        )?;
+        let (opaque_obu, opaque_desc) =
+            encode_opaque_alpha_sample(sequence.width, sequence.height, opts.bit_depth, &mut live)?;
         for f in &mut encoded {
             if f.alpha.is_none() {
                 mdat_bytes = mdat_bytes
-                    .checked_add(opaque.0.len() as u64)
+                    .checked_add(opaque_obu.len() as u64)
                     .ok_or_else(|| {
                         ImgError::overflow(
                             "avis_mdat_bytes",
                             Some(mdat_bytes),
-                            Some(opaque.0.len() as u64),
+                            Some(opaque_obu.len() as u64),
                         )
                     })?;
                 budget.check_alloc_bytes(mdat_bytes)?;
-                f.alpha = Some(opaque.clone());
+                let copy = live.clone_bytes(&opaque_obu)?;
+                f.alpha = Some((copy, opaque_desc));
             }
         }
+        live.release_vec(opaque_obu);
     }
 
     let mut color_descs = Vec::new();
-    let mut color_sizes = Vec::with_capacity(encoded.len());
-    let mut color_desc_ids = Vec::with_capacity(encoded.len());
-    let mut delays = Vec::with_capacity(encoded.len());
+    let mut color_sizes = live.alloc_vec(encoded.len())?;
+    let mut color_desc_ids = live.alloc_vec(encoded.len())?;
+    let mut delays = live.alloc_vec(encoded.len())?;
     let mut color_total = 0u32;
     let mut alpha_descs = Vec::new();
-    let mut alpha_sizes = Vec::new();
-    let mut alpha_desc_ids = Vec::new();
-    if has_alpha {
-        alpha_sizes.reserve(encoded.len());
-        alpha_desc_ids.reserve(encoded.len());
-    }
+    let mut alpha_sizes = live.alloc_vec(if has_alpha { encoded.len() } else { 0 })?;
+    let mut alpha_desc_ids = live.alloc_vec(if has_alpha { encoded.len() } else { 0 })?;
     for f in &encoded {
         let csz = u32::try_from(f.color_obu.len()).map_err(|_| {
             ImgError::overflow("avis_sample_size", Some(f.color_obu.len() as u64), None)
@@ -1379,14 +1995,18 @@ fn encode_avif_frames_inner(
             )
         })?;
         color_sizes.push(csz);
-        color_desc_ids.push(intern_sample_desc(&mut color_descs, &f.color_desc));
+        color_desc_ids.push(intern_sample_desc(
+            &mut color_descs,
+            f.color_desc,
+            &mut live,
+        )?);
         delays.push(f.delay_ms);
-        if let Some((ref a_obu, ref a_desc)) = f.alpha {
+        if let Some((ref a_obu, a_desc)) = f.alpha {
             let asz = u32::try_from(a_obu.len()).map_err(|_| {
                 ImgError::overflow("avis_alpha_size", Some(a_obu.len() as u64), None)
             })?;
             alpha_sizes.push(asz);
-            alpha_desc_ids.push(intern_sample_desc(&mut alpha_descs, a_desc));
+            alpha_desc_ids.push(intern_sample_desc(&mut alpha_descs, a_desc, &mut live)?);
         }
     }
     let total_meta = icc
@@ -1402,34 +2022,29 @@ fn encode_avif_frames_inner(
         budget.check_metadata_bytes(total_meta)?;
     }
 
-    let bit_depth = match opts.bit_depth {
-        AvifBitDepth::Eight => 8u8,
-        AvifBitDepth::Ten => 10u8,
-    };
-    // AVIF Baseline Profile (MA1B): 8-bit, Main profile (0), level <= 5.1 (13), Main tier (0).
-    let is_ma1b = bit_depth == 8
-        && color_descs.iter().chain(alpha_descs.iter()).all(|d| {
-            matches!(
-                (d.av1c.get(1), d.av1c.get(2)),
-                (Some(&b1), Some(&b2)) if (b1 >> 5) == 0 && (b1 & 0x1F) <= 13 && (b2 & 0x80) == 0
-            )
-        });
-    let mut ftyp_body = Vec::with_capacity(32);
-    ftyp_body.extend_from_slice(b"avis");
-    ftyp_body.extend_from_slice(&0u32.to_be_bytes());
-    for brand in [
-        b"avis",
-        b"msf1",
-        b"avif",
-        b"mif1",
-        b"miaf",
-        if is_ma1b { b"MA1B" } else { b"MA1A" },
-    ] {
-        ftyp_body.extend_from_slice(brand);
+    let bit_depth = bit_depth_u8(opts.bit_depth);
+    let profile_brand =
+        select_profile_brand(bit_depth, color_descs.iter().chain(alpha_descs.iter()));
+    let mut ftyp_buf = [0u8; 40];
+    let ftyp_len = if profile_brand.is_some() { 40 } else { 36 };
+    ftyp_buf[0..4].copy_from_slice(&(ftyp_len as u32).to_be_bytes());
+    ftyp_buf[4..8].copy_from_slice(b"ftyp");
+    ftyp_buf[8..12].copy_from_slice(b"avis");
+    ftyp_buf[12..16].copy_from_slice(&0u32.to_be_bytes());
+    for (i, brand) in [b"avis", b"msf1", b"avif", b"mif1", b"miaf"]
+        .iter()
+        .enumerate()
+    {
+        ftyp_buf[16 + i * 4..20 + i * 4].copy_from_slice(*brand);
     }
-    let ftyp = build_bmff_box(b"ftyp", &ftyp_body)?;
+    if let Some(brand) = profile_brand {
+        ftyp_buf[36..40].copy_from_slice(brand);
+    }
 
-    let assemble_headers = |color_off: u32, alpha_off: u32| -> ImgResult<(Vec<u8>, Vec<u8>)> {
+    let assemble_headers = |color_off: u32,
+                            alpha_off: u32,
+                            live: &mut LiveBudget<'_>|
+     -> ImgResult<(Vec<u8>, Vec<u8>)> {
         let primary = AvisPrimaryMeta {
             width: sequence.width,
             height: sequence.height,
@@ -1440,14 +2055,16 @@ fn encode_avif_frames_inner(
                 .alpha
                 .as_ref()
                 .map(|(_, d)| (d, (alpha_off, alpha_sizes[0]))),
+            premultiplied,
             icc,
         };
-        let meta = build_avis_meta(&primary)?;
+        let meta = build_avis_meta(&primary, live)?;
         let color_plan = EncodedTrackPlan {
             track_id: 1,
             width: w16,
             height: h16,
             is_alpha: false,
+            prem_alpha_track: premultiplied.then_some(2),
             descs: &color_descs,
             icc,
             sample_sizes: &color_sizes,
@@ -1463,6 +2080,7 @@ fn encode_avif_frames_inner(
             width: w16,
             height: h16,
             is_alpha: true,
+            prem_alpha_track: None,
             descs: &alpha_descs,
             icc: None,
             sample_sizes: &alpha_sizes,
@@ -1473,15 +2091,18 @@ fn encode_avif_frames_inner(
             elst_box: elst_box.as_deref(),
             data_offset: alpha_off,
         });
-        let moov = build_avis_moov(movie_duration, &color_plan, alpha_plan.as_ref())?;
+        let moov = build_avis_moov(movie_duration, &color_plan, alpha_plan.as_ref(), live)?;
         Ok((meta, moov))
     };
 
     let (draft_meta_len, draft_moov_len) = {
-        let (draft_meta, draft_moov) = assemble_headers(0, 0)?;
-        (draft_meta.len(), draft_moov.len())
+        let (draft_meta, draft_moov) = assemble_headers(0, 0, &mut live)?;
+        let lens = (draft_meta.len(), draft_moov.len());
+        live.release_vec(draft_meta);
+        live.release_vec(draft_moov);
+        lens
     };
-    let mdat_data_off_u64 = (ftyp.len() as u64)
+    let mdat_data_off_u64 = (ftyp_len as u64)
         .checked_add(draft_meta_len as u64)
         .and_then(|v| v.checked_add(draft_moov_len as u64))
         .and_then(|v| v.checked_add(8))
@@ -1502,15 +2123,17 @@ fn encode_avif_frames_inner(
 
     let color_off = mdat_data_off_u64 as u32;
     let alpha_off = color_off + color_total;
-    let (meta, moov) = assemble_headers(color_off, alpha_off)?;
+    let (meta, moov) = assemble_headers(color_off, alpha_off, &mut live)?;
     debug_assert_eq!(meta.len(), draft_meta_len);
     debug_assert_eq!(moov.len(), draft_moov_len);
 
     let mdat_box_len = (mdat_bytes + 8) as u32;
-    let mut out = Vec::with_capacity(total_len_u64 as usize);
-    out.extend_from_slice(&ftyp);
+    let mut out = live.alloc_vec(total_len_u64 as usize)?;
+    out.extend_from_slice(&ftyp_buf[..ftyp_len]);
     out.extend_from_slice(&meta);
+    live.release_vec(meta);
     out.extend_from_slice(&moov);
+    live.release_vec(moov);
     out.extend_from_slice(&mdat_box_len.to_be_bytes());
     out.extend_from_slice(b"mdat");
     for f in &encoded {

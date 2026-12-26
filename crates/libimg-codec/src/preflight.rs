@@ -2773,7 +2773,7 @@ fn probe_isobmff_exif_orientation(
             let tiff = crate::exif::unwrap_heif_exif(slice).ok()?;
             return crate::exif::parse_exif_orientation(tiff, budget.max_ifd_entries);
         }
-        // `avif-serialize` writes a 2-extent Exif item: 4-byte `[0, 0, 0, 0]` offset + TIFF body.
+        // Some AVIF muxers write a 2-extent Exif item: 4-byte `[0, 0, 0, 0]` offset + TIFF body.
         if extent_count == 2 {
             let _i0 = read_sz(&mut cur, index_size)?;
             let o0 = base_off.checked_add(read_sz(&mut cur, offset_size)?)?;

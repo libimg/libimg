@@ -2425,7 +2425,7 @@ fn sequence_exact_budget_unknown_len_dng_reject_and_avif_guards() {
     let pixi_pos = avif
         .windows(4)
         .position(|w| w == b"pixi")
-        .expect("ravif emits pixi property box");
+        .expect("AVIF encoder emits pixi property box");
     avif[pixi_pos..pixi_pos + 4].copy_from_slice(b"irot");
     avif[pixi_pos + 4] = 1; // 90 deg CCW
     let dec_irot = decode_bytes(&avif).expect("decode AVIF with irot + EXIF");

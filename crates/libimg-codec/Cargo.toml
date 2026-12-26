@@ -29,7 +29,7 @@ bmp = []
 tga = []
 hdr = []
 ico = ["bmp", "png"]
-avif = ["dep:fabric_av1", "dep:ravif"]
+avif = ["dep:fabric_av1"]
 farbfeld = []
 dds = []
 psd = []
@@ -39,7 +39,6 @@ fabric_av1 = { workspace = true, optional = true }
 libimg-core.workspace = true
 libimg-io.workspace = true
 libimg-raw = { workspace = true, optional = true }
-ravif = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 
@@ -52,6 +51,7 @@ image.workspace = true
 image-webp.workspace = true
 libimg-test.workspace = true
 png.workspace = true
+ravif.workspace = true
 tiff.workspace = true
 zune-core.workspace = true
 zune-jpeg.workspace = true

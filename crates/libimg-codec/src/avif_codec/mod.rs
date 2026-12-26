@@ -12,9 +12,10 @@
 //!   (Identity/GBR, BT.709, BT.601, BT.2020 NCL, FCC, SMPTE 240M, YCgCo; full & limited range)
 //!   and composing `auxl` alpha items/tracks (straight or premultiplied via `prem`), plus
 //!   uncompressed ISO/IEC 23001-17 `unci` items (8/16-bit `Gray`/`GrayAlpha`/`Rgb`/`Rgba`).
-//! - **Encode**: `ravif` (`default-features = false`, pure Rust `rav1e` + `avif-serialize`,
-//!   no `nasm`/`cc`/threading, `wasm32`-clean) for still AVIF and all-intra `avis`/`msf1`
-//!   sequences with optional alpha track and shared-offset `meta`/`pitm` primary item.
+//! - **Encode**: clean-room, pure-Rust, zero-dependency in-house AV1 all-intra OBU encoder
+//!   (`av1_enc`, AV1 v1.0.0-errata1) and direct ISOBMFF muxer (AVIF v1.1.0, `wasm32`-clean)
+//!   for still AVIF and all-intra `avis`/`msf1` sequences with optional alpha track and
+//!   shared-offset `meta`/`pitm` primary item.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -27,10 +28,6 @@ use libimg_core::{
     TransferFn,
 };
 use libimg_io::{CycleGuard, SafeCursor};
-use ravif::{
-    AlphaColorMode, BitDepth as RavifBitDepth, ColorModel, Encoder, Img, MatrixCoefficients,
-    PixelRange, RGB8, RGBA8,
-};
 
 use crate::exif::{copy_exif_bounded, prepare_exif_for_encode, unwrap_heif_exif};
 use crate::gainmap::{
@@ -41,6 +38,7 @@ use crate::preflight::{self, has_avis_brand, is_avif_brand};
 use crate::sequence::{ImageFrame, ImageSequence, LoopCount, validate_encode_sequence};
 use crate::{ContainerKind, DecodedImage};
 
+mod av1_enc;
 mod avis;
 mod encode;
 mod meta;
@@ -52,12 +50,14 @@ use avis::{
 };
 pub(crate) use encode::encode_avif_frames_with_budget;
 pub use encode::{
-    encode_avif, encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_gain_map,
-    encode_avif_with_options,
+    encode_avif, encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_budget,
+    encode_avif_with_gain_map, encode_avif_with_options,
 };
+#[cfg(test)]
+use meta::parse_avif_container;
 use meta::{
     avif_item_byte_len, extract_avif_exif, extract_avif_gain_map, find_alpha_item, next_box,
-    parse_avif_container, parse_avif_container_parts, read_item_data, resolve_item_props,
+    parse_avif_container_parts, read_item_data, resolve_item_props,
 };
 use unci::{
     check_table_remaining, compose_raster_with_alpha, decode_unci_alpha, decode_unci_primary,

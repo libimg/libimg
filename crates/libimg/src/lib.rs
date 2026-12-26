@@ -200,8 +200,8 @@ pub use libimg_codec::decode_psd;
 #[cfg(feature = "avif")]
 pub use libimg_codec::{
     AvifBitDepth, AvifEncodeOptions, decode_avif, decode_avif_frames, encode_avif,
-    encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_gain_map,
-    encode_avif_with_options,
+    encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_budget,
+    encode_avif_with_gain_map, encode_avif_with_options,
 };
 pub use libimg_codec::{
     CodecFormat, CodecPlugin, ContainerKind, DecodedImage, FrameBlend, FrameDisposal, GainMap,
