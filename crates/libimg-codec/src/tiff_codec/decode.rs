@@ -10,6 +10,10 @@ use libimg_core::{
     Orientation, PixelFormat, Primaries, ResourceBudget, SampleType, TransferFn,
 };
 use libimg_io::CycleGuard;
+use libimg_io::container::{
+    TiffHeaderPrefix, parse_tiff_header_prefix, read_u16_endian as decode_u16,
+    read_u32_endian as decode_u32, read_u64_endian as decode_u64,
+};
 
 use super::compress::{
     ChunkLayout, DecodeCompression, TiffPredictor, decompress_chunk, invert_white_is_zero,
@@ -109,29 +113,12 @@ impl<R: Read + Seek> TiffReader<R> {
 
         let mut head = [0u8; 8];
         this.read_at(0, &mut head)?;
-        let big_endian = match &head[..2] {
-            b"II" => false,
-            b"MM" => true,
-            _ => return Err(ImgError::malformed("invalid TIFF byte order", Some(0))),
-        };
-        let version = decode_u16(&head[2..4], big_endian);
-        let (is_bigtiff, first_ifd) = match version {
-            42 => (false, u64::from(decode_u32(&head[4..8], big_endian))),
-            43 => {
-                let offset_size = decode_u16(&head[4..6], big_endian);
-                let reserved = decode_u16(&head[6..8], big_endian);
-                if offset_size != 8 || reserved != 0 {
-                    return Err(ImgError::malformed("invalid BigTIFF header", Some(4)));
-                }
+        let (big_endian, is_bigtiff, first_ifd) = match parse_tiff_header_prefix(&head)? {
+            TiffHeaderPrefix::Classic(hdr) => (hdr.big_endian, false, hdr.first_ifd),
+            TiffHeaderPrefix::BigTiff { big_endian } => {
                 let mut off_buf = [0u8; 8];
                 this.read_at(8, &mut off_buf)?;
-                (true, decode_u64(&off_buf, big_endian))
-            }
-            other => {
-                return Err(ImgError::malformed(
-                    format!("unsupported TIFF version {other}"),
-                    Some(2),
-                ));
+                (big_endian, true, decode_u64(&off_buf, big_endian))
             }
         };
         this.big_endian = big_endian;
@@ -1450,34 +1437,6 @@ fn alloc_zeroed(len: usize, budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
     let mut buf = alloc_uninit_cap(len, budget)?;
     buf.resize(len, 0);
     Ok(buf)
-}
-
-#[inline]
-fn decode_u16(b: &[u8], big_endian: bool) -> u16 {
-    if big_endian {
-        u16::from_be_bytes([b[0], b[1]])
-    } else {
-        u16::from_le_bytes([b[0], b[1]])
-    }
-}
-
-#[inline]
-fn decode_u32(b: &[u8], big_endian: bool) -> u32 {
-    if big_endian {
-        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-    } else {
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-    }
-}
-
-#[inline]
-fn decode_u64(b: &[u8], big_endian: bool) -> u64 {
-    let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
-    if big_endian {
-        u64::from_be_bytes(arr)
-    } else {
-        u64::from_le_bytes(arr)
-    }
 }
 
 #[inline]

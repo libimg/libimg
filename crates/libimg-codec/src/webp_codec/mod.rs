@@ -17,6 +17,7 @@ use libimg_core::{
     AlphaMode, BudgetKind, ColorInfo, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
     PixelFormat, ResourceBudget, SampleType, SeekTier,
 };
+use libimg_io::container::{is_riff_form, next_riff_chunk, parse_riff_header};
 
 use crate::exif::{
     copy_exif_bounded, prepare_exif_for_encode, prepare_exif_for_encode_with_budget,
@@ -166,11 +167,6 @@ fn read_u24_le(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], 0])
 }
 
-#[inline]
-fn read_u32_le(b: &[u8]) -> u32 {
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
 fn parse_anmf<'a>(
     payload: &'a [u8],
     payload_off: u64,
@@ -208,32 +204,10 @@ fn parse_anmf<'a>(
     let mut alph: Option<AlphaChunk<'a>> = None;
     let mut image: Option<FrameBitstream<'a>> = None;
     while pos < payload.len() {
-        let avail = payload.len() - pos;
-        if avail < 8 {
-            return Err(ImgError::malformed_bounds(
-                "truncated WebP ANMF nested chunk header",
-                Some(payload_off + pos as u64),
-                8,
-                avail as u64,
-            ));
-        }
-        let tag = &payload[pos..pos + 4];
-        let size = read_u32_le(&payload[pos + 4..pos + 8]);
-        let size_u64 = u64::from(size);
-        budget.check_chunk_bytes(size_u64)?;
-        let sub_start = pos + 8;
-        let sub_avail = payload.len() - sub_start;
-        if size_u64 > sub_avail as u64 {
-            return Err(ImgError::malformed_bounds(
-                "truncated WebP ANMF nested frame chunk",
-                Some(payload_off + sub_start as u64),
-                size_u64,
-                sub_avail as u64,
-            ));
-        }
-        let size_usize = size as usize;
-        let sub = &payload[sub_start..sub_start + size_usize];
-        let sub_off = payload_off + sub_start as u64;
+        let chunk = next_riff_chunk(payload, pos, payload.len(), payload_off, budget)?;
+        let tag = &chunk.fourcc;
+        let sub = chunk.payload;
+        let sub_off = chunk.payload_offset;
 
         if image.is_none() {
             match tag {
@@ -302,8 +276,7 @@ fn parse_anmf<'a>(
             }
         }
         // RFC 9649 §2.7.1.6: unknown chunks after the frame bitstream are ignored.
-        let padded = size_usize.saturating_add(size_usize & 1);
-        pos = sub_start + padded.min(sub_avail);
+        pos = chunk.next_offset;
     }
 
     let Some(image) = image else {
@@ -329,45 +302,26 @@ fn parse_anmf<'a>(
 }
 
 fn parse_container<'a>(src: &'a [u8], budget: &ResourceBudget) -> ImgResult<ParsedWebp<'a>> {
-    if src.len() < 20 || &src[0..4] != b"RIFF" || &src[8..12] != b"WEBP" {
+    if src.len() < 20 || !is_riff_form(src, b"WEBP") {
         return Err(ImgError::malformed(
             "invalid WebP RIFF/WEBP header",
             Some(0),
         ));
     }
-    let riff_size = read_u32_le(&src[4..8]);
-    if riff_size < 12 {
+    let riff = parse_riff_header(src, Some(b"WEBP"), true)?;
+    if riff.payload_size < 12 {
         return Err(ImgError::malformed_bounds(
             "WebP RIFF payload smaller than header and first chunk",
             Some(4),
             12,
-            u64::from(riff_size),
+            u64::from(riff.payload_size),
         ));
     }
-    let riff_end_u64 = u64::from(riff_size) + 8;
-    if riff_end_u64 > src.len() as u64 {
-        return Err(ImgError::malformed_bounds(
-            "truncated WebP RIFF payload",
-            Some(4),
-            riff_end_u64,
-            src.len() as u64,
-        ));
-    }
-    let riff_end = riff_end_u64 as usize;
+    let riff_end = riff.end_offset as usize;
 
-    let first_tag = &src[12..16];
-    let first_size = read_u32_le(&src[16..20]);
-    let first_size_u64 = u64::from(first_size);
-    budget.check_chunk_bytes(first_size_u64)?;
-    if first_size_u64 > (riff_end - 20) as u64 {
-        return Err(ImgError::malformed_bounds(
-            "WebP first chunk exceeds RIFF boundary",
-            Some(20),
-            first_size_u64,
-            (riff_end - 20) as u64,
-        ));
-    }
-    let first_payload = &src[20..20 + first_size as usize];
+    let first = next_riff_chunk(src, 12, riff_end, 0, budget)?;
+    let first_tag = &first.fourcc;
+    let first_payload = first.payload;
 
     match first_tag {
         b"VP8 " => {
@@ -452,32 +406,12 @@ fn parse_vp8x_container<'a>(
 
     let mut pos = 30usize;
     while pos < riff_end {
-        let avail = riff_end - pos;
-        if avail < 8 {
-            return Err(ImgError::malformed_bounds(
-                "truncated WebP subchunk header",
-                Some(pos as u64),
-                8,
-                avail as u64,
-            ));
-        }
-        let tag = &src[pos..pos + 4];
-        let size = read_u32_le(&src[pos + 4..pos + 8]);
-        let size_u64 = u64::from(size);
-        budget.check_chunk_bytes(size_u64)?;
-        let payload_start = pos + 8;
-        let payload_avail = riff_end - payload_start;
-        if size_u64 > payload_avail as u64 {
-            return Err(ImgError::malformed_bounds(
-                "truncated WebP subchunk",
-                Some(payload_start as u64),
-                size_u64,
-                payload_avail as u64,
-            ));
-        }
-        let size_usize = size as usize;
-        let payload = &src[payload_start..payload_start + size_usize];
-        let payload_off = payload_start as u64;
+        let chunk = next_riff_chunk(src, pos, riff_end, 0, budget)?;
+        let tag = &chunk.fourcc;
+        let payload = chunk.payload;
+        let size = payload.len();
+        let size_u64 = size as u64;
+        let payload_off = chunk.payload_offset;
 
         match tag {
             b"ICCP" | b"EXIF" | b"XMP " => {
@@ -567,8 +501,7 @@ fn parse_vp8x_container<'a>(
             _ => {}
         }
 
-        let padded = size_usize.saturating_add(size_usize & 1);
-        pos = payload_start + padded.min(payload_avail);
+        pos = chunk.next_offset;
     }
 
     if flag_anim {

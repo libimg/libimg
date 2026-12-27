@@ -136,7 +136,7 @@ pub(super) fn parse_moov_box<'a>(
     src_len: u64,
     budget: &ResourceBudget,
 ) -> ImgResult<AvisMoov<'a>> {
-    let mut guard = CycleGuard::from_budget(budget);
+    let mut guard = isobmff::guard_from_budget(budget);
     let moov_start = base_offset.saturating_sub(8);
     let moov_size = (body.len() as u64)
         .checked_add(8)
@@ -431,10 +431,7 @@ fn parse_mdia<'a>(
                 track.media_duration = dur;
             }),
             b"hdlr" => {
-                let mut hc = SafeCursor::with_base_offset(bx.body, bx.body_offset);
-                hc.skip(8)
-                    .and_then(|()| hc.read_array::<4>())
-                    .map(|ht| track.handler_type = Some(ht))
+                isobmff::parse_hdlr(bx.body, bx.body_offset).map(|ht| track.handler_type = Some(ht))
             }
             b"minf" => parse_minf(bx.body, bx.body_offset, pctx, guard, track),
             _ => Ok(()),
@@ -609,45 +606,25 @@ fn parse_av01_sample_entry<'a>(
                     entry.av1c = Some(bx.body);
                 }
                 b"colr" => {
-                    let mut pc = SafeCursor::with_base_offset(bx.body, bx.body_offset);
-                    match &pc.read_array::<4>()? {
-                        b"nclx" => {
-                            let primaries = pc.read_u16_be()?;
-                            let transfer = pc.read_u16_be()?;
-                            let matrix = pc.read_u16_be()?;
-                            let flags = pc.read_u8()?;
-                            entry.nclx = Some(NclxColor {
-                                primaries,
-                                transfer,
-                                matrix,
-                                full_range: (flags & 0x80) != 0,
-                            });
-                        }
-                        b"prof" | b"rICC" => {
-                            let icc = &bx.body[4..];
-                            pctx.metadata_bytes =
-                                pctx.metadata_bytes.saturating_add(icc.len() as u64);
-                            pctx.budget.check_metadata_bytes(pctx.metadata_bytes)?;
-                            entry.icc = Some(icc);
-                        }
-                        _ => {}
+                    match isobmff::parse_colr(
+                        bx.body,
+                        bx.body_offset,
+                        &mut pctx.metadata_bytes,
+                        pctx.budget,
+                    )? {
+                        ColrBox::Nclx(n) => entry.nclx = Some(n),
+                        ColrBox::Icc(icc) => entry.icc = Some(icc),
+                        ColrBox::Other(_) => {}
                     }
                 }
                 b"auxi" => {
-                    if bx.body.len() < 4 {
-                        return Err(ImgError::malformed(
-                            "truncated AVIF auxi box",
-                            Some(bx.offset),
-                        ));
-                    }
-                    let rest = &bx.body[4..];
-                    pctx.metadata_bytes = pctx.metadata_bytes.saturating_add(rest.len() as u64);
-                    pctx.budget.check_metadata_bytes(pctx.metadata_bytes)?;
-                    let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-                    let urn = std::str::from_utf8(&rest[..nul]).map_err(|_| {
-                        ImgError::malformed("invalid UTF-8 in AVIF auxi URN", Some(bx.offset))
-                    })?;
-                    entry.aux_urn = Some(urn);
+                    entry.aux_urn = Some(isobmff::parse_urn_full_box(
+                        bx.body,
+                        bx.offset,
+                        "auxi",
+                        &mut pctx.metadata_bytes,
+                        pctx.budget,
+                    )?);
                 }
                 _ => {}
             }

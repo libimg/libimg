@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CodecFormat, ContainerKind, DecodedImage, PREFLIGHT_HEADER_WINDOW,
-    check_container_prefix_preflight, is_avif_brand, sniff_container,
+    check_container_prefix_preflight, resolve_container_format, sequence_format_for_container,
+    sniff_container,
 };
 
 /// Frame disposal method applied to the frame rectangle after displaying a frame.
@@ -185,17 +186,6 @@ impl ImageSequence {
     }
 }
 
-fn is_sequence_container(kind: ContainerKind) -> bool {
-    matches!(
-        kind,
-        ContainerKind::Gif
-            | ContainerKind::Png
-            | ContainerKind::Webp
-            | ContainerKind::Tiff
-            | ContainerKind::Isobmff
-    )
-}
-
 /// Decode all frames or pages of a `GIF`, `PNG`/`APNG`, `WebP`, `AVIF` (`avis`/still/`unci`), or
 /// `TIFF` container under `budget`, enforcing `budget.check_frames` and cumulative live-byte caps
 /// before allocating frame buffers.
@@ -220,46 +210,18 @@ pub fn decode_frames_with_simd(
         return Err(ImgError::malformed("empty input buffer", Some(0)));
     }
     budget.check_bytes_read(src.len() as u64)?;
-    match sniff_container(src) {
-        #[cfg(feature = "gif")]
-        ContainerKind::Gif => crate::gif_codec::decode_gif_sequence(src, budget),
-        #[cfg(feature = "png")]
-        ContainerKind::Png => {
-            crate::png_codec::decode_png_frames_with_simd(src, budget, simd_enabled)
-        }
-        #[cfg(feature = "webp")]
-        ContainerKind::Webp => {
-            crate::webp_codec::decode_webp_sequence_with_simd(src, budget, simd_enabled)
-        }
-        #[cfg(feature = "avif")]
-        ContainerKind::Isobmff if is_avif_brand(src) => {
-            crate::avif_codec::decode_avif_frames_with_simd(src, budget, simd_enabled)
-        }
-        #[cfg(feature = "tiff")]
-        ContainerKind::Tiff => {
-            #[cfg(feature = "raw")]
-            if libimg_raw::looks_like_camera_raw(src) {
-                return Err(ImgError::unsupported(
-                    "multi-frame decode_frames does not support camera RAW containers; use decode_camera_raw",
-                    Some(0),
-                ));
-            }
-            #[cfg(feature = "dng")]
-            if libimg_raw::looks_like_dng(src) {
-                return Err(ImgError::unsupported(
-                    "multi-frame decode_frames does not support DNG containers; use decode_dng",
-                    Some(0),
-                ));
-            }
-            crate::tiff_codec::decode_tiff_frames(src, budget)
-        }
-        other => Err(ImgError::unsupported(
-            format!(
-                "multi-frame decode_frames does not support container {other:?} (or its codec feature is disabled)"
-            ),
-            Some(0),
-        )),
+    let container = sniff_container(src);
+    if let Some(fmt) = resolve_container_format(container, src) {
+        return fmt
+            .as_descriptor()
+            .decode_sequence(src, budget, simd_enabled);
     }
+    Err(ImgError::unsupported(
+        format!(
+            "multi-frame decode_frames does not support container {container:?} (or its codec feature is disabled)"
+        ),
+        Some(0),
+    ))
 }
 
 /// Decode all frames or pages from any [`ByteSource`] under `budget`, running bounded prefix
@@ -342,10 +304,12 @@ pub fn decode_frames_source_with_simd<S: ByteSource + ?Sized>(
         }
         Err(err) => return Err(err),
     };
-    if !is_sequence_container(report.container)
-        || (report.container == ContainerKind::Isobmff
-            && (!cfg!(feature = "avif") || !is_avif_brand(&buf)))
-    {
+    let seq_supported = sequence_format_for_container(report.container).is_some_and(|fmt| {
+        let desc = fmt.as_descriptor();
+        desc.matches_container(report.container, &buf)
+            && (report.container != ContainerKind::Isobmff || desc.is_enabled())
+    });
+    if !seq_supported {
         return Err(ImgError::unsupported(
             format!(
                 "multi-frame decode_frames_source does not support container {:?}",
@@ -504,26 +468,9 @@ pub fn encode_frames_with_budget(
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
     validate_encode_sequence(sequence, budget)?;
-
-    match format {
-        #[cfg(feature = "gif")]
-        CodecFormat::Gif => crate::gif_codec::encode_gif_sequence(sequence, budget),
-        #[cfg(feature = "png")]
-        CodecFormat::Png => crate::png_codec::encode_png_frames_with_budget(sequence, budget),
-        #[cfg(feature = "webp")]
-        CodecFormat::Webp => crate::webp_codec::encode_webp_frames_with_budget(sequence, budget),
-        #[cfg(feature = "avif")]
-        CodecFormat::Avif => crate::avif_codec::encode_avif_frames_with_budget(sequence, budget),
-        #[cfg(feature = "tiff")]
-        CodecFormat::Tiff => crate::tiff_codec::encode_tiff_sequence_with_budget(sequence, budget),
-        other => Err(ImgError::unsupported(
-            format!(
-                "multi-frame encode_frames does not support format `{}` (or its codec feature is disabled)",
-                other.id()
-            ),
-            None,
-        )),
-    }
+    format
+        .as_descriptor()
+        .encode_sequence_validated(sequence, budget)
 }
 
 /// Validate that a frame rectangle `(x_offset, y_offset, fw, fh)` is non-empty and fits inside

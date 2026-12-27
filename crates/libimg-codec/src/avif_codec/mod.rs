@@ -19,13 +19,17 @@
 //!   shared-offset `meta`/`pitm` primary item.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, Cicp, ColorInfo, DecodeCapabilities, ImageSpec,
     ImgError, ImgResult, Orientation, PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier,
     TransferFn,
+};
+use libimg_io::isobmff::{
+    self, ColrBox, IsobmffMeta as AvifMeta, ItemProperty, NclxColor,
+    add_entry_count as add_ifd_entries, next_box,
 };
 use libimg_io::{CycleGuard, SafeCursor};
 
@@ -61,7 +65,7 @@ pub use encode::{
 #[cfg(test)]
 use meta::parse_avif_container;
 use meta::{
-    avif_item_byte_len, extract_avif_exif, extract_avif_gain_map, find_alpha_item, next_box,
+    avif_item_byte_len, extract_avif_exif, extract_avif_gain_map, find_alpha_item,
     parse_avif_container_parts, read_item_data, resolve_item_props,
 };
 use unci::{
@@ -107,73 +111,6 @@ impl Default for AvifEncodeOptions {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ItemExtent {
-    offset: u64,
-    length: u64,
-}
-
-#[derive(Clone)]
-struct ItemLocation {
-    construction_method: u8,
-    extents: Vec<ItemExtent>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NclxColor {
-    primaries: u16,
-    transfer: u16,
-    matrix: u16,
-    full_range: bool,
-}
-
-#[derive(Clone)]
-enum ItemProperty<'a> {
-    Ispe { width: u32, height: u32 },
-    Av1C(&'a [u8]),
-    ColrNclx(NclxColor),
-    ColrIcc(&'a [u8]),
-    AuxC(&'a str),
-    Pixi(u8),
-    Irot(u8),
-    Imir(u8),
-    Cmpd(&'a [u8]),
-    UncC(&'a [u8]),
-    CmpC,
-    KnownDescriptive,
-    Unknown([u8; 4]),
-}
-
-#[derive(Clone, Copy)]
-struct PropAssoc {
-    essential: bool,
-    index: u16,
-}
-
-#[derive(Default)]
-struct AvifMeta<'a> {
-    primary_item_id: Option<u32>,
-    idat: Option<&'a [u8]>,
-    item_types: BTreeMap<u32, [u8; 4]>,
-    locations: BTreeMap<u32, ItemLocation>,
-    properties: Vec<ItemProperty<'a>>,
-    associations: BTreeMap<u32, Vec<PropAssoc>>,
-    dimg: BTreeMap<u32, Vec<u32>>,
-    auxl: Vec<(u32, u32)>,
-    cdsc: Vec<(u32, u32)>,
-    prem: HashSet<(u32, u32)>,
-    metadata_bytes: u64,
-    saw_iinf: bool,
-    saw_iloc: bool,
-    saw_iref: bool,
-    total_iinf_items: u32,
-    total_iloc_items: u32,
-    total_iloc_extents: u32,
-    total_ipma_entries: u32,
-    total_ipma_assocs: u32,
-    total_iref_refs: u32,
-}
-
 #[derive(Default)]
 struct ResolvedProps<'a> {
     ispe: Option<(u32, u32)>,
@@ -216,17 +153,6 @@ fn remaining_budget(budget: &ResourceBudget, held_bytes: u64) -> ImgResult<Resou
     let mut child = budget.clone();
     child.max_live_bytes = remaining;
     Ok(child)
-}
-
-fn add_ifd_entries(total: &mut u32, delta: u32, budget: &ResourceBudget) -> ImgResult<()> {
-    *total = total.checked_add(delta).ok_or_else(|| {
-        ImgError::budget_exceeded(
-            BudgetKind::IfdEntries,
-            u64::from(budget.max_ifd_entries),
-            u64::from(u32::MAX),
-        )
-    })?;
-    budget.check_ifd_entries(*total)
 }
 
 enum RasterSamples {

@@ -2540,24 +2540,7 @@ pub enum StreamEncoderSink<W: Write + 'static> {
 
 impl<W: Write + 'static> StreamEncoderSink<W> {
     pub fn new(writer: W, format: CodecFormat) -> ImgResult<Self> {
-        #[cfg(not(any(feature = "png", feature = "pnm", feature = "qoi")))]
-        let _ = writer;
-
-        match format {
-            #[cfg(feature = "png")]
-            CodecFormat::Png => Ok(Self::Png(PngStreamSink::new(writer))),
-            #[cfg(feature = "pnm")]
-            CodecFormat::Pnm => Ok(Self::Pnm(PnmStreamSink::new(writer, false))),
-            #[cfg(feature = "qoi")]
-            CodecFormat::Qoi => Ok(Self::Qoi(Box::new(QoiStreamSink::new(writer)))),
-            other => Err(ImgError::unsupported(
-                format!(
-                    "streaming encode is not supported for format `{}`",
-                    other.id()
-                ),
-                None,
-            )),
-        }
+        crate::registry::open_stream_encoder(writer, format)
     }
 }
 

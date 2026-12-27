@@ -729,6 +729,14 @@ impl SubprocessCodecPlugin {
 }
 
 impl CodecPlugin for SubprocessCodecPlugin {
+    fn capabilities(&self) -> libimg_codec::CodecCapabilities {
+        libimg_codec::CodecCapabilities::from_decode_caps(
+            self.manifest.can_decode,
+            self.manifest.can_encode,
+            &self.manifest.capabilities,
+        )
+    }
+
     fn probe(&self, head: &[u8]) -> bool {
         self.manifest.probe.matches(head) || self.extra_probes.iter().any(|p| p.matches(head))
     }

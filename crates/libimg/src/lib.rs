@@ -204,14 +204,17 @@ pub use libimg_codec::{
     encode_avif_with_gain_map, encode_avif_with_options,
 };
 pub use libimg_codec::{
-    CodecFormat, CodecPlugin, ContainerKind, DecodedImage, FrameBlend, FrameDisposal, GainMap,
-    GainMapImageFormat, GainMapKind, ImageFrame, ImageSequence, Iso21496Channel, Iso21496Metadata,
-    LoopCount, PreflightReport, build_minimal_exif_orientation, check_container_prefix_preflight,
-    check_container_preflight, check_source_preflight, decode_auto, decode_frames,
-    decode_frames_source, encode_format, encode_frames, encode_frames_with_budget, is_avif_brand,
-    parse_exif_orientation, parse_iso_21496_1, register_builtin_codecs, set_exif_orientation,
-    sniff_container, strip_exif_prefix, unwrap_heif_exif, validate_plugin_image,
-    validate_plugin_preflight,
+    CodecCapabilities, CodecDescriptor, CodecFormat, CodecPlugin, ContainerKind, DecodedImage,
+    EncodePixelPolicy, FORMAT_DESCRIPTORS, FrameBlend, FrameDisposal, GainMap, GainMapImageFormat,
+    GainMapKind, ImageBufferSink, ImageFrame, ImageSequence, Iso21496Channel, Iso21496Metadata,
+    LoopCount, PreflightReport, RowSink, StreamSinkAdapter, TileRect, TileSink,
+    build_minimal_exif_orientation, check_container_prefix_preflight, check_container_preflight,
+    check_source_preflight, decode_auto, decode_frames, decode_frames_source, decode_rows_into,
+    encode_format, encode_format_with_budget, encode_frames, encode_frames_with_budget,
+    encode_slice_with_budget, is_avif_brand, parse_exif_orientation, parse_iso_21496_1,
+    register_builtin_codecs, resolve_container_format, sequence_format_for_container,
+    set_exif_orientation, sniff_container, strip_exif_prefix, unwrap_heif_exif,
+    validate_plugin_image, validate_plugin_preflight,
 };
 #[cfg(feature = "exr")]
 pub use libimg_codec::{

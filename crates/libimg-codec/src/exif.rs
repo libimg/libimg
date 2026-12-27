@@ -12,6 +12,7 @@ use std::sync::Arc;
 use libimg_core::{ImgError, ImgResult, Orientation, ResourceBudget};
 #[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 use libimg_io::CycleGuard;
+use libimg_io::container::TiffHeader;
 
 /// JPEG APP1 EXIF preamble (`"Exif\0\0"`).
 pub const JPEG_EXIF_PREFIX: &[u8] = b"Exif\0\0";
@@ -53,14 +54,6 @@ const TIFF_TYPE_LONG8: u16 = 16;
 const TIFF_TYPE_SLONG8: u16 = 17;
 #[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
 const TIFF_TYPE_IFD8: u16 = 18;
-
-#[derive(Debug, Clone, Copy)]
-struct TiffHeader {
-    big_endian: bool,
-    is_bigtiff: bool,
-    header_len: usize,
-    first_ifd: u64,
-}
 
 /// Strip an optional leading JPEG `Exif\0\0` preamble from an EXIF payload.
 #[inline]
@@ -275,50 +268,8 @@ struct OrientationSlot {
 }
 
 fn parse_tiff_header(tiff: &[u8]) -> Option<TiffHeader> {
-    if tiff.len() < 8 {
-        return None;
-    }
-    let big_endian = match &tiff[0..2] {
-        b"II" => false,
-        b"MM" => true,
-        _ => return None,
-    };
-    let magic = read_u16(&tiff[2..4], big_endian);
-    match magic {
-        42 => {
-            let first_ifd = u64::from(read_u32(&tiff[4..8], big_endian));
-            if first_ifd < 8 {
-                return None;
-            }
-            Some(TiffHeader {
-                big_endian,
-                is_bigtiff: false,
-                header_len: 8,
-                first_ifd,
-            })
-        }
-        43 => {
-            if tiff.len() < 16 {
-                return None;
-            }
-            let off_size = read_u16(&tiff[4..6], big_endian);
-            let reserved = read_u16(&tiff[6..8], big_endian);
-            if off_size != 8 || reserved != 0 {
-                return None;
-            }
-            let first_ifd = read_u64(&tiff[8..16], big_endian);
-            if first_ifd < 16 {
-                return None;
-            }
-            Some(TiffHeader {
-                big_endian,
-                is_bigtiff: true,
-                header_len: 16,
-                first_ifd,
-            })
-        }
-        _ => None,
-    }
+    let hdr = libimg_io::container::parse_tiff_header(tiff).ok()?;
+    (hdr.first_ifd >= hdr.header_len() as u64).then_some(hdr)
 }
 
 fn find_orientation_slot(
@@ -327,7 +278,7 @@ fn find_orientation_slot(
     max_ifd_entries: u32,
 ) -> Option<OrientationSlot> {
     let ifd_off = usize::try_from(hdr.first_ifd).ok()?;
-    if ifd_off < hdr.header_len {
+    if ifd_off < hdr.header_len() {
         return None;
     }
     let (count, entries_start, entry_len) = if hdr.is_bigtiff {

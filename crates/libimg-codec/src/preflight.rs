@@ -1,4 +1,9 @@
 use libimg_core::{BudgetKind, ImgError, ImgResult, Orientation, ResourceBudget};
+pub(crate) use libimg_io::container::tiff_field_type_size;
+use libimg_io::container::{is_riff_form, parse_riff_header, parse_tiff_header};
+use libimg_io::isobmff::{
+    MAX_ISOBMFF_DEPTH, check_iref_acyclic, ftyp_brand_slice, guard_from_budget,
+};
 use libimg_io::{ByteSource, CycleGuard, SafeCursor};
 use serde::{Deserialize, Serialize};
 
@@ -153,8 +158,6 @@ fn check_container_prefix_preflight_inner(
 ) -> ImgResult<PreflightReport> {
     #[cfg(test)]
     PREFLIGHT_CALLS.with(|c| c.set(c.get() + 1));
-    #[cfg(not(any(feature = "png", feature = "jpeg", feature = "raw")))]
-    let _ = hints;
     budget.validate()?;
     if src.is_empty() {
         return Err(ImgError::malformed("empty input buffer", Some(0)));
@@ -169,48 +172,85 @@ fn check_container_prefix_preflight_inner(
     } else {
         sniffed
     };
+    if let Some(res) =
+        crate::registry::preflight_for_container(container, src, is_complete, budget, hints)
+    {
+        return res;
+    }
     match container {
-        #[cfg(feature = "png")]
-        ContainerKind::Png => {
-            preflight_png_inner(src, is_complete, budget, hints.map(|h| &mut h.png))
-        }
-        #[cfg(not(feature = "png"))]
-        ContainerKind::Png => preflight_png(src, is_complete, budget),
-        #[cfg(feature = "jpeg")]
-        ContainerKind::Jpeg => preflight_jpeg(src, is_complete, budget, hints.map(|h| &mut h.jpeg)),
-        #[cfg(not(feature = "jpeg"))]
-        ContainerKind::Jpeg => preflight_jpeg(src, is_complete, budget),
-        ContainerKind::Tiff => {
-            let report = preflight_tiff(src, is_complete, budget)?;
-            #[cfg(feature = "raw")]
-            if libimg_raw::looks_like_camera_raw(src) {
-                if let Some(h) = hints {
-                    h.tiff_is_camera_raw = true;
-                }
-                let raw = libimg_raw::preflight_camera_raw_prefix(src, is_complete, budget)?;
-                return merge_tiff_raw_preflight(report, raw, budget);
-            }
-            Ok(report)
-        }
-        ContainerKind::Gif => preflight_gif(src, is_complete, budget),
-        ContainerKind::Webp => preflight_webp(src, is_complete, budget),
-        ContainerKind::Isobmff => preflight_isobmff(src, is_complete, budget),
-        ContainerKind::OpenExr => preflight_openexr(src, is_complete, budget),
         ContainerKind::Jxl => preflight_jxl(src, is_complete, budget),
-        ContainerKind::Pnm => preflight_pnm(src, is_complete, budget),
-        ContainerKind::Qoi => preflight_qoi(src, is_complete, budget),
-        ContainerKind::Bmp => preflight_bmp(src, is_complete, budget),
-        ContainerKind::Tga => preflight_tga(src, is_complete, budget),
-        ContainerKind::Hdr => preflight_hdr(src, is_complete, budget),
-        ContainerKind::Ico => preflight_ico(src, is_complete, budget),
-        ContainerKind::Farbfeld => preflight_farbfeld(src, is_complete, budget),
-        ContainerKind::Dds => preflight_dds(src, is_complete, budget),
-        ContainerKind::Psd => preflight_psd(src, is_complete, budget),
-        #[cfg(feature = "raw")]
-        ContainerKind::Raw => preflight_raw(src, is_complete, budget),
-        #[cfg(not(feature = "raw"))]
-        ContainerKind::Raw => Ok(unknown_preflight_report()),
-        ContainerKind::Unknown => Ok(unknown_preflight_report()),
+        _ => Ok(unknown_preflight_report()),
+    }
+}
+
+pub(crate) fn preflight_png_dispatch(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+    hints: Option<&mut PreflightHints>,
+) -> ImgResult<PreflightReport> {
+    #[cfg(feature = "png")]
+    {
+        preflight_png_inner(src, is_complete, budget, hints.map(|h| &mut h.png))
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        let _ = hints;
+        preflight_png(src, is_complete, budget)
+    }
+}
+
+pub(crate) fn preflight_jpeg_dispatch(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+    hints: Option<&mut PreflightHints>,
+) -> ImgResult<PreflightReport> {
+    #[cfg(feature = "jpeg")]
+    {
+        preflight_jpeg(src, is_complete, budget, hints.map(|h| &mut h.jpeg))
+    }
+    #[cfg(not(feature = "jpeg"))]
+    {
+        let _ = hints;
+        preflight_jpeg(src, is_complete, budget)
+    }
+}
+
+pub(crate) fn preflight_tiff_dispatch(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+    hints: Option<&mut PreflightHints>,
+) -> ImgResult<PreflightReport> {
+    let report = preflight_tiff(src, is_complete, budget)?;
+    #[cfg(feature = "raw")]
+    if libimg_raw::looks_like_camera_raw(src) {
+        if let Some(h) = hints {
+            h.tiff_is_camera_raw = true;
+        }
+        let raw = libimg_raw::preflight_camera_raw_prefix(src, is_complete, budget)?;
+        return merge_tiff_raw_preflight(report, raw, budget);
+    }
+    #[cfg(not(feature = "raw"))]
+    let _ = hints;
+    Ok(report)
+}
+
+pub(crate) fn preflight_raw_dispatch(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+    _hints: Option<&mut PreflightHints>,
+) -> ImgResult<PreflightReport> {
+    #[cfg(feature = "raw")]
+    {
+        preflight_raw(src, is_complete, budget)
+    }
+    #[cfg(not(feature = "raw"))]
+    {
+        let _ = (src, is_complete, budget);
+        Ok(unknown_preflight_report())
     }
 }
 
@@ -333,7 +373,7 @@ pub fn sniff_container(head: &[u8]) -> ContainerKind {
         ContainerKind::Tiff
     } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
         ContainerKind::Gif
-    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+    } else if is_riff_form(head, b"WEBP") {
         ContainerKind::Webp
     } else if head.starts_with(&[0xFF, 0x0A])
         || head.starts_with(&[
@@ -383,35 +423,6 @@ fn is_non_tiff_raw_magic(head: &[u8]) -> bool {
         let _ = head;
         false
     }
-}
-
-fn ftyp_brand_slice(head: &[u8]) -> Option<(&[u8], &[u8])> {
-    if head.len() < 12 || &head[4..8] != b"ftyp" {
-        return None;
-    }
-    let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-    let (brand_off, ftyp_end) = if size32 == 1 {
-        if head.len() < 20 {
-            return None;
-        }
-        let large = u64::from_be_bytes([
-            head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
-        ]);
-        if large < 20 {
-            return None;
-        }
-        (16usize, usize::try_from(large).unwrap_or(head.len()))
-    } else if size32 == 0 {
-        (8usize, head.len())
-    } else if size32 < 12 {
-        return None;
-    } else {
-        (8usize, size32 as usize)
-    };
-    let end = ftyp_end.min(head.len()).min(brand_off.saturating_add(512));
-    let major = head.get(brand_off..brand_off + 4)?;
-    let compat = head.get(brand_off + 8..end).unwrap_or(&[]);
-    Some((major, compat))
 }
 
 #[inline]
@@ -1353,36 +1364,10 @@ fn preflight_tiff(
     is_complete: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<PreflightReport> {
-    let mut cur = SafeCursor::new(src);
-    let endian = cur.read_array::<2>()?;
-    let big_endian = match &endian {
-        b"II" => false,
-        b"MM" => true,
-        _ => return Err(ImgError::malformed("invalid TIFF byte order", Some(0))),
-    };
-
-    let version = tiff_read_u16(&mut cur, big_endian)?;
-    let is_bigtiff = match version {
-        42 => false,
-        43 => true,
-        _ => {
-            return Err(ImgError::malformed(
-                format!("unsupported TIFF version {version}"),
-                Some(2),
-            ));
-        }
-    };
-
-    let first_ifd = if is_bigtiff {
-        let offset_size = tiff_read_u16(&mut cur, big_endian)?;
-        let reserved = tiff_read_u16(&mut cur, big_endian)?;
-        if offset_size != 8 || reserved != 0 {
-            return Err(ImgError::malformed("invalid BigTIFF header", Some(4)));
-        }
-        tiff_read_u64(&mut cur, big_endian)?
-    } else {
-        u64::from(tiff_read_u32(&mut cur, big_endian)?)
-    };
+    let hdr = parse_tiff_header(src)?;
+    let big_endian = hdr.big_endian;
+    let is_bigtiff = hdr.is_bigtiff;
+    let first_ifd = hdr.first_ifd;
     if first_ifd == 0 {
         return Err(ImgError::malformed(
             "TIFF has null root IFD offset",
@@ -1499,17 +1484,6 @@ fn scan_tiff_ifd_chain(
         ifd_offset = res?;
     }
     Ok(())
-}
-
-#[inline]
-pub(crate) fn tiff_field_type_size(field_type: u16) -> u64 {
-    match field_type {
-        1 | 2 | 6 | 7 => 1,
-        3 | 8 => 2,
-        4 | 9 | 11 | 13 => 4,
-        5 | 10 | 12 | 16 | 17 | 18 => 8,
-        _ => 1,
-    }
 }
 
 #[inline]
@@ -1923,7 +1897,7 @@ fn scan_single_tiff_ifd(
     Ok(next_ifd)
 }
 
-fn preflight_gif(
+pub(crate) fn preflight_gif(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -2096,13 +2070,13 @@ fn skip_gif_sub_blocks(
     }
 }
 
-fn preflight_isobmff(
+pub(crate) fn preflight_isobmff(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<PreflightReport> {
     let mut cur = SafeCursor::new(src);
-    let mut guard = CycleGuard::from_budget(budget);
+    let mut guard = guard_from_budget(budget);
     let mut state = IsobmffScanState::default();
     scan_isobmff_boxes(&mut cur, budget, &mut guard, &mut state, is_complete)?;
     if !state.saw_ftyp {
@@ -2125,15 +2099,16 @@ fn preflight_isobmff(
     if is_complete && state.estimated_live_bytes > 64 * 1024 {
         budget.check_decompressed_ratio(src.len() as u64, state.estimated_live_bytes)?;
     }
+    let max_iref_depth = budget.max_recursion_depth.min(MAX_ISOBMFF_DEPTH);
     check_iref_acyclic(
         &mut state.dimg_edges,
-        budget.max_recursion_depth,
+        max_iref_depth,
         state.iref_offset,
         guard.steps(),
     )?;
     check_iref_acyclic(
         &mut state.auxl_edges,
-        budget.max_recursion_depth,
+        max_iref_depth,
         state.iref_offset,
         guard.steps(),
     )?;
@@ -3389,7 +3364,7 @@ fn preflight_openexr_part(
     }))
 }
 
-fn preflight_openexr(
+pub(crate) fn preflight_openexr(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -3722,7 +3697,7 @@ impl<'a> LsbBitReader<'a> {
     }
 }
 
-fn preflight_pnm(
+pub(crate) fn preflight_pnm(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -3791,7 +3766,7 @@ fn preflight_pnm(
     })
 }
 
-fn preflight_qoi(
+pub(crate) fn preflight_qoi(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -3952,37 +3927,15 @@ fn validate_webp_inner_bitstream(
     Ok(())
 }
 
-fn preflight_webp(
+pub(crate) fn preflight_webp(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
 ) -> ImgResult<PreflightReport> {
+    let riff = parse_riff_header(src, Some(b"WEBP"), is_complete)?;
+    let riff_size = riff.payload_size;
     let mut cur = SafeCursor::new(src);
-    let riff = cur.read_array::<4>()?;
-    let riff_size = cur.read_u32_le()?;
-    let webp = cur.read_array::<4>()?;
-    if &riff != b"RIFF" || &webp != b"WEBP" {
-        return Err(ImgError::malformed(
-            "invalid WebP RIFF/WEBP header",
-            Some(0),
-        ));
-    }
-    if riff_size < 4 {
-        return Err(ImgError::malformed_bounds(
-            "WebP RIFF chunk size smaller than 4-byte WEBP form type",
-            Some(4),
-            4,
-            u64::from(riff_size),
-        ));
-    }
-    if is_complete && (u64::from(riff_size) + 8) > src.len() as u64 {
-        return Err(ImgError::malformed_bounds(
-            "truncated WebP RIFF payload",
-            Some(4),
-            u64::from(riff_size) + 8,
-            src.len() as u64,
-        ));
-    }
+    cur.skip(12)?;
 
     let mut guard = CycleGuard::from_budget(budget);
     if !is_complete && cur.remaining() < 8 {
@@ -4526,117 +4479,6 @@ fn check_isobmff_iref(
     Ok(())
 }
 
-/// Iterative 3-color DFS over a bounded directed edge list to reject `iref` cycles and
-/// chains deeper than `max_depth` without recursive stack growth.
-fn check_iref_acyclic(
-    edges: &mut Vec<(u32, u32)>,
-    max_depth: u32,
-    offset: u64,
-    base_step: u64,
-) -> ImgResult<()> {
-    if edges.is_empty() {
-        return Ok(());
-    }
-    libimg_core::sort_unstable_compact(edges);
-    edges.dedup();
-
-    // Compact table of unique source nodes with their `(start, end)` slice in `edges`
-    // (`edges.len() <= MAX_PREFLIGHT_IREF_EDGES <= u16::MAX`).
-    let mut sources: Vec<(u32, u16, u16)> = Vec::new();
-    let mut i = 0usize;
-    while i < edges.len() {
-        let from = edges[i].0;
-        let start = i;
-        while i < edges.len() && edges[i].0 == from {
-            i += 1;
-        }
-        sources.push((from, start as u16, i as u16));
-    }
-
-    // 0 = unvisited, 1 = on active stack, 2 = finished.
-    let mut color = vec![0u8; sources.len()];
-    // Longest source-node chain starting at each node (1 = points only to leaves),
-    // memoized so decreasing-ID chains cannot bypass `max_depth` via `color == 2`.
-    let mut height = vec![1u16; sources.len()];
-    let mut stack: Vec<(usize, u16)> = Vec::new();
-    let mut step = base_step;
-
-    for root in 0..sources.len() {
-        if color[root] != 0 {
-            continue;
-        }
-        color[root] = 1;
-        stack.push((root, sources[root].1));
-        while let Some((node_idx, edge_idx)) = stack.last_mut() {
-            let cur_node = *node_idx;
-            let end = sources[cur_node].2;
-            if *edge_idx >= end {
-                color[cur_node] = 2;
-                let child_h = height[cur_node];
-                stack.pop();
-                if let Some(&(parent_idx, _)) = stack.last() {
-                    let cand = child_h.saturating_add(1);
-                    if u32::from(cand) > max_depth {
-                        return Err(ImgError::budget_exceeded_at(
-                            BudgetKind::RecursionDepth,
-                            u64::from(max_depth),
-                            u64::from(cand),
-                            offset,
-                            "ISOBMFF iref reference chain exceeds max_recursion_depth",
-                        ));
-                    }
-                    height[parent_idx] = height[parent_idx].max(cand);
-                }
-                continue;
-            }
-            let to_id = edges[*edge_idx as usize].1;
-            *edge_idx += 1;
-            step = step.saturating_add(1);
-            if let Ok(next_idx) = sources.binary_search_by_key(&to_id, |&(id, _, _)| id) {
-                match color[next_idx] {
-                    1 => {
-                        return Err(ImgError::CycleDetected {
-                            offset,
-                            step,
-                            depth: stack.len() as u32,
-                            limit: Some(u64::from(max_depth)),
-                        });
-                    }
-                    0 => {
-                        let next_depth = (stack.len() as u32).saturating_add(1);
-                        if next_depth > max_depth {
-                            return Err(ImgError::budget_exceeded_at(
-                                BudgetKind::RecursionDepth,
-                                u64::from(max_depth),
-                                u64::from(next_depth),
-                                offset,
-                                "ISOBMFF iref reference chain exceeds max_recursion_depth",
-                            ));
-                        }
-                        color[next_idx] = 1;
-                        stack.push((next_idx, sources[next_idx].1));
-                    }
-                    _ => {
-                        let child_h = height[next_idx];
-                        let chain_depth = (stack.len() as u32).saturating_add(u32::from(child_h));
-                        if chain_depth > max_depth {
-                            return Err(ImgError::budget_exceeded_at(
-                                BudgetKind::RecursionDepth,
-                                u64::from(max_depth),
-                                u64::from(chain_depth),
-                                offset,
-                                "ISOBMFF iref reference chain exceeds max_recursion_depth",
-                            ));
-                        }
-                        height[cur_node] = height[cur_node].max(child_h.saturating_add(1));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 // ============================================================================
 // BMP, TGA, Radiance HDR, and ICO header parsers & preflight guards
 // ============================================================================
@@ -4988,7 +4830,7 @@ pub(crate) fn parse_bmp_dib_header(
     })
 }
 
-fn preflight_bmp(
+pub(crate) fn preflight_bmp(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -5601,7 +5443,7 @@ pub(crate) fn parse_hdr_header(
     }))
 }
 
-fn preflight_hdr(
+pub(crate) fn preflight_hdr(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -5717,7 +5559,7 @@ pub(crate) fn parse_ico_entry(
     })
 }
 
-fn preflight_ico(
+pub(crate) fn preflight_ico(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -5929,7 +5771,7 @@ fn incomplete_header_report(
 pub(crate) const FARBFELD_HEADER_BYTES: usize = 16;
 
 #[inline(never)]
-fn preflight_farbfeld(
+pub(crate) fn preflight_farbfeld(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -6576,7 +6418,7 @@ pub(crate) fn parse_dds_header(
 }
 
 #[inline(never)]
-fn preflight_dds(
+pub(crate) fn preflight_dds(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,
@@ -7223,7 +7065,7 @@ pub(crate) fn parse_psd_header(
 }
 
 #[inline(never)]
-fn preflight_psd(
+pub(crate) fn preflight_psd(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,

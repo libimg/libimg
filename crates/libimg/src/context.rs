@@ -8,8 +8,9 @@ use std::sync::{Arc, OnceLock};
 use libimg_codec::stream::row_bytes_to_rgba_f32;
 use libimg_codec::{
     CodecFormat, CodecPlugin, ContainerKind, DecodedImage, PreflightReport, PreflightedBytes,
-    check_container_preflight, decode_format, encode_format, is_avif_brand,
-    register_builtin_codecs, validate_plugin_image, validate_plugin_preflight,
+    check_container_preflight, decode_format, direct_container_candidates,
+    encode_format_with_budget, register_builtin_codecs, validate_plugin_image,
+    validate_plugin_preflight,
 };
 use libimg_core::{
     ChannelLayout, CodecInfo, CodecOrigin, CodecRegistry, DecodeCapabilities, ImageSpec, ImgError,
@@ -711,61 +712,10 @@ impl ImgContext {
         checked: &PreflightedBytes<'_>,
         src: &[u8],
     ) -> Option<CodecFormat> {
-        match checked.report().container {
-            #[cfg(feature = "png")]
-            ContainerKind::Png => Some(CodecFormat::Png),
-            #[cfg(feature = "jpeg")]
-            ContainerKind::Jpeg => Some(CodecFormat::Jpeg),
-            #[cfg(feature = "qoi")]
-            ContainerKind::Qoi => Some(CodecFormat::Qoi),
-            #[cfg(feature = "pnm")]
-            ContainerKind::Pnm => Some(CodecFormat::Pnm),
-            #[cfg(feature = "webp")]
-            ContainerKind::Webp => Some(CodecFormat::Webp),
-            #[cfg(feature = "exr")]
-            ContainerKind::OpenExr => Some(CodecFormat::Exr),
-            #[cfg(feature = "gif")]
-            ContainerKind::Gif => Some(CodecFormat::Gif),
-            #[cfg(feature = "bmp")]
-            ContainerKind::Bmp => Some(CodecFormat::Bmp),
-            #[cfg(feature = "tga")]
-            ContainerKind::Tga => Some(CodecFormat::Tga),
-            #[cfg(feature = "hdr")]
-            ContainerKind::Hdr => Some(CodecFormat::Hdr),
-            #[cfg(feature = "ico")]
-            ContainerKind::Ico => Some(CodecFormat::Ico),
-            #[cfg(feature = "avif")]
-            ContainerKind::Isobmff if is_avif_brand(src) => Some(CodecFormat::Avif),
-            #[cfg(feature = "farbfeld")]
-            ContainerKind::Farbfeld => Some(CodecFormat::Farbfeld),
-            #[cfg(feature = "dds")]
-            ContainerKind::Dds => Some(CodecFormat::Dds),
-            #[cfg(feature = "psd")]
-            ContainerKind::Psd => Some(CodecFormat::Psd),
-            #[cfg(feature = "raw")]
-            ContainerKind::Raw => Some(CodecFormat::Raw),
-            #[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
-            ContainerKind::Tiff => {
-                #[cfg(feature = "raw")]
-                if checked.is_tiff_camera_raw() {
-                    return Some(CodecFormat::Raw);
-                }
-                #[cfg(feature = "dng")]
-                if libimg_raw::looks_like_dng(src) {
-                    return Some(CodecFormat::Dng);
-                }
-                #[cfg(feature = "tiff")]
-                {
-                    Some(CodecFormat::Tiff)
-                }
-                #[cfg(not(feature = "tiff"))]
-                {
-                    self.resolve_builtin_decoder(ContainerKind::Tiff, src)
-                        .map(|(fmt, _)| fmt)
-                }
-            }
-            other => self.resolve_builtin_decoder(other, src).map(|(fmt, _)| fmt),
-        }
+        checked.resolve_format().or_else(|| {
+            self.resolve_builtin_decoder(checked.report().container, src)
+                .map(|(fmt, _)| fmt)
+        })
     }
 
     fn resolve_builtin_decoder(
@@ -773,40 +723,13 @@ impl ImgContext {
         container: ContainerKind,
         src: &[u8],
     ) -> Option<(CodecFormat, &CodecInfo)> {
-        if container == ContainerKind::Tiff {
-            // Check vendor RAW before `looks_like_dng`: `looks_like_camera_raw` yields `false`
-            // whenever `DNGVersion` (50706) is present, while `looks_like_dng` matches any CFA TIFF.
-            #[cfg(feature = "raw")]
-            if libimg_raw::looks_like_camera_raw(src)
-                && let Some(info) = self.builtin_decoder_info("raw")
-            {
-                return Some((CodecFormat::Raw, info));
+        // Route shared TIFF (vendor RAW -> DNG -> TIFF), footer-sniffed TGA 2.0,
+        // multi-magic HDR, multi-brand ISOBMFF/AVIF, and non-TIFF camera RAW via
+        // the static descriptor registry before generic magic-byte fallback.
+        for desc in direct_container_candidates(container, src) {
+            if let Some(info) = self.builtin_decoder_info(desc.id) {
+                return Some((desc.format, info));
             }
-            #[cfg(feature = "dng")]
-            if libimg_raw::looks_like_dng(src)
-                && let Some(info) = self.builtin_decoder_info("dng")
-            {
-                return Some((CodecFormat::Dng, info));
-            }
-            if let Some(info) = self.builtin_decoder_info("tiff") {
-                return Some((CodecFormat::Tiff, info));
-            }
-        }
-        // Route footer-sniffed TGA 2.0, multi-magic HDR (`#?RADIANCE`/`#?RGBE`),
-        // multi-brand AVIF/unci (`avif`/`avis`/`mif1`/`msf1`/`unif`), and non-TIFF camera RAW
-        // (`ORF`/`RW2`/`RAF`) directly when registered & enabled.
-        let direct_fmt = match container {
-            ContainerKind::Tga => Some(CodecFormat::Tga),
-            ContainerKind::Hdr => Some(CodecFormat::Hdr),
-            ContainerKind::Isobmff if is_avif_brand(src) => Some(CodecFormat::Avif),
-            #[cfg(feature = "raw")]
-            ContainerKind::Raw => Some(CodecFormat::Raw),
-            _ => None,
-        };
-        if let Some(fmt) = direct_fmt
-            && let Some(info) = self.builtin_decoder_info(fmt.id())
-        {
-            return Some((fmt, info));
         }
         self.resolve_probed_builtin(src)
     }
@@ -816,7 +739,7 @@ impl ImgContext {
             if info.can_decode
                 && !self.has_active_plugin(&info.id)
                 && let Some(fmt) = CodecFormat::from_id(&info.id)
-                && fmt != CodecFormat::Raw
+                && fmt.as_descriptor().allow_magic_probe_fallback
             {
                 return Some((fmt, info));
             }
@@ -973,32 +896,8 @@ impl ImgContext {
 
     /// Decode bytes explicitly using `format` under `self.budget`.
     pub fn decode_bytes_as(&self, src: &[u8], format: CodecFormat) -> ImgResult<DecodedImage> {
-        #[cfg(all(
-            feature = "simd",
-            any(
-                feature = "dng",
-                feature = "raw",
-                feature = "png",
-                feature = "ico",
-                feature = "jpeg",
-                feature = "webp",
-                feature = "exr",
-                feature = "avif",
-            )
-        ))]
-        if self.simd_enabled()
-            && matches!(
-                format,
-                CodecFormat::Dng
-                    | CodecFormat::Raw
-                    | CodecFormat::Png
-                    | CodecFormat::Ico
-                    | CodecFormat::Jpeg
-                    | CodecFormat::Webp
-                    | CodecFormat::Exr
-                    | CodecFormat::Avif
-            )
-        {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled() && format.as_descriptor().supports_simd_decode() {
             return PreflightedBytes::check(src, &self.budget)?
                 .decode_format_with_simd(format, true);
         }
@@ -1007,34 +906,7 @@ impl ImgContext {
 
     /// Encode a [`DecodedImage`] using `format`.
     pub fn encode_bytes(&self, image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec<u8>> {
-        #[cfg(feature = "jpeg_encode")]
-        if format == CodecFormat::Jpeg {
-            return libimg_codec::encode_jpeg_with_budget(
-                &image.spec,
-                &image.data,
-                libimg_codec::JpegEncodeOptions::default(),
-                image
-                    .gain_map
-                    .as_ref()
-                    .filter(|gm| gm.image_format == libimg_codec::GainMapImageFormat::Jpeg),
-                &self.budget,
-            );
-        }
-        #[cfg(feature = "avif")]
-        if format == CodecFormat::Avif {
-            let mut opts = libimg_codec::AvifEncodeOptions::default();
-            if image.spec.format.sample_type == libimg_core::SampleType::U16 {
-                opts.bit_depth = libimg_codec::AvifBitDepth::Ten;
-            }
-            return libimg_codec::encode_avif_with_budget(
-                &image.spec,
-                &image.data,
-                opts,
-                image.gain_map.as_ref(),
-                &self.budget,
-            );
-        }
-        encode_format(image, format)
+        encode_format_with_budget(image, format, &self.budget)
     }
 
     /// Decode all frames or pages (`GIF`, `APNG`/`PNG`, `WebP`, `AVIF`/`avis`, multi-page `TIFF`)

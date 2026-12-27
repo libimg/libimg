@@ -3,9 +3,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use libimg_codec::{CodecFormat, DecodedImage};
+#[cfg(test)]
+use libimg_core::ChannelLayout;
 use libimg_core::{
-    AlphaMode, BitDepth, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec, ImgError,
-    PixelFormat, ResourceBudget, SampleType,
+    AlphaMode, BitDepth, ColorInfo, DecodeCapabilities, ImageSpec, ImgError, PixelFormat,
+    ResourceBudget, SampleType,
 };
 use libimg_hal::{CpuBackend, ExecutionStats};
 use libimg_io::{FileSource, IoSnapshot};
@@ -716,112 +718,14 @@ fn adapt_for_encode(
     target: CodecFormat,
     budget: &ResourceBudget,
 ) -> AgentResult<DecodedImage> {
-    let needs_convert = match target {
-        CodecFormat::Gif => {
-            img.spec.format.sample_type != SampleType::U8
-                || img.spec.format.layout != ChannelLayout::Rgba
-                || img.spec.format.is_planar
-        }
-        CodecFormat::Qoi => {
-            img.spec.format.sample_type != SampleType::U8
-                || !matches!(
-                    img.spec.format.layout,
-                    ChannelLayout::Rgb | ChannelLayout::Rgba
-                )
-                || img.spec.format.is_planar
-        }
-        CodecFormat::Webp | CodecFormat::Bmp | CodecFormat::Tga | CodecFormat::Ico => {
-            img.spec.format.sample_type != SampleType::U8
-                || img.spec.format.is_planar
-                || !matches!(
-                    img.spec.format.layout,
-                    ChannelLayout::Gray
-                        | ChannelLayout::GrayAlpha
-                        | ChannelLayout::Rgb
-                        | ChannelLayout::Rgba
-                )
-        }
-        CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Avif => {
-            !matches!(
-                img.spec.format.sample_type,
-                SampleType::U8 | SampleType::U16
-            ) || img.spec.format.is_planar
-                || !matches!(
-                    img.spec.format.layout,
-                    ChannelLayout::Gray
-                        | ChannelLayout::GrayAlpha
-                        | ChannelLayout::Rgb
-                        | ChannelLayout::Rgba
-                )
-        }
-        CodecFormat::Tiff => {
-            img.spec.format.is_planar
-                || match img.spec.format.sample_type {
-                    SampleType::U8 | SampleType::U16 => !matches!(
-                        img.spec.format.layout,
-                        ChannelLayout::Gray
-                            | ChannelLayout::GrayAlpha
-                            | ChannelLayout::Rgb
-                            | ChannelLayout::Rgba
-                    ),
-                    SampleType::F32 => !matches!(
-                        img.spec.format.layout,
-                        ChannelLayout::Gray | ChannelLayout::Rgb | ChannelLayout::Rgba
-                    ),
-                    SampleType::F16 => true,
-                }
-        }
-        CodecFormat::Exr => {
-            !matches!(
-                img.spec.format.sample_type,
-                SampleType::F16 | SampleType::F32
-            ) || !matches!(
-                img.spec.format.layout,
-                ChannelLayout::Rgb | ChannelLayout::Rgba
-            ) || img.spec.format.is_planar
-        }
-        CodecFormat::Hdr => {
-            img.spec.format.sample_type != SampleType::F32
-                || !matches!(
-                    img.spec.format.layout,
-                    ChannelLayout::Rgb | ChannelLayout::Rgba
-                )
-                || img.spec.format.is_planar
-        }
-        CodecFormat::Farbfeld => {
-            img.spec.format.sample_type != SampleType::U16
-                || img.spec.format.layout != ChannelLayout::Rgba
-                || img.spec.format.is_planar
-        }
-        CodecFormat::Dds => {
-            img.spec.format.is_planar
-                || img.spec.format.layout != ChannelLayout::Rgba
-                || !matches!(
-                    (img.spec.format.sample_type, img.spec.format.bit_depth),
-                    (SampleType::U8, BitDepth::B8)
-                        | (SampleType::F16, BitDepth::B16)
-                        | (SampleType::F32, BitDepth::B32)
-                )
-        }
-        CodecFormat::Jpeg => {
-            img.spec.format.sample_type != SampleType::U8
-                || img.spec.format.bit_depth != BitDepth::B8
-                || img.spec.format.is_planar
-                || !matches!(
-                    img.spec.format.layout,
-                    ChannelLayout::Gray | ChannelLayout::Rgb | ChannelLayout::Rgba
-                )
-        }
-        CodecFormat::Dng | CodecFormat::Raw | CodecFormat::Psd => false,
-    };
+    let policy = target.as_descriptor().encode_policy;
+    let needs_convert = !policy.accepts(img.spec.format);
 
     if !needs_convert {
         // Sub-16-bit `U16` samples (e.g. 10-bit AVIF in `0..=1023`) must be scaled to
         // full-range `BitDepth::B16` for PNG/PNM/TIFF/farbfeld encoders, which expect `0..=65535`.
-        if matches!(
-            target,
-            CodecFormat::Png | CodecFormat::Pnm | CodecFormat::Tiff | CodecFormat::Farbfeld
-        ) && img.spec.format.sample_type == SampleType::U16
+        if policy.requires_full_range_u16()
+            && img.spec.format.sample_type == SampleType::U16
             && img.spec.format.bit_depth != BitDepth::B16
         {
             let target_fmt = PixelFormat::new(
@@ -861,21 +765,7 @@ fn adapt_for_encode(
         .checked_mul(16)
         .ok_or_else(|| AgentError::from(ImgError::overflow("adapt_f32_bytes", None, None)))?;
 
-    let target_fmt = match target {
-        CodecFormat::Exr | CodecFormat::Hdr => PixelFormat::RGBA_F32,
-        CodecFormat::Farbfeld => PixelFormat::RGBA16,
-        CodecFormat::Dds if img.spec.format.sample_type == SampleType::F32 => PixelFormat::RGBA_F32,
-        CodecFormat::Jpeg
-            if matches!(
-                img.spec.format.layout,
-                ChannelLayout::Gray | ChannelLayout::GrayAlpha
-            ) =>
-        {
-            PixelFormat::GRAY8
-        }
-        CodecFormat::Jpeg => PixelFormat::RGB8,
-        _ => PixelFormat::RGBA8,
-    };
+    let target_fmt = policy.fallback_format(img.spec.format);
     let mut target_spec =
         ImageSpec::new(img.spec.width, img.spec.height, target_fmt).map_err(AgentError::from)?;
     target_spec.color = ColorInfo {

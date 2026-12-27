@@ -9,7 +9,7 @@
 
 use libimg_core::{ImgError, ImgResult, ResourceBudget};
 
-use crate::{DecodedImage, PreflightReport};
+use crate::{CodecCapabilities, DecodedImage, PreflightReport};
 
 /// Runtime-registered, thread-safe image codec plugin.
 ///
@@ -18,6 +18,15 @@ use crate::{DecodedImage, PreflightReport};
 /// returned [`DecodedImage`] values with [`validate_plugin_image`] (plus decompression-ratio
 /// and encoded-output allocation checks) before handing outputs back to callers.
 pub trait CodecPlugin: Send + Sync {
+    /// Capability flags advertised by this plugin, unified with built-in
+    /// [`crate::CodecDescriptor::capabilities`].
+    ///
+    /// Defaults to [`CodecCapabilities::DECODE`] for backwards compatibility with
+    /// decode-only plugin implementations.
+    fn capabilities(&self) -> CodecCapabilities {
+        CodecCapabilities::DECODE
+    }
+
     /// Fast, side-effect-free header/container probe returning `true` when this plugin can
     /// inspect or decode `head`.
     ///

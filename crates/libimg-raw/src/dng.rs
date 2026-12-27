@@ -3336,40 +3336,12 @@ fn f32_to_srational(v: f32) -> ImgResult<(i32, i32)> {
     Ok((scaled.round() as i32, den))
 }
 
-fn tiff_type_size(field_type: u16) -> u64 {
-    match field_type {
-        TYPE_BYTE | TYPE_ASCII | 6 | TYPE_UNDEFINED => 1,
-        TYPE_SHORT | 8 => 2,
-        TYPE_LONG | 9 | 11 | TYPE_IFD => 4,
-        TYPE_RATIONAL | TYPE_SRATIONAL | 12 | 16 | 17 | 18 => 8,
-        _ => 1,
-    }
-}
-
-pub(crate) fn read_u16_from(b: &[u8], big_endian: bool) -> u16 {
-    if big_endian {
-        u16::from_be_bytes([b[0], b[1]])
-    } else {
-        u16::from_le_bytes([b[0], b[1]])
-    }
-}
-
-pub(crate) fn read_u32_from(b: &[u8], big_endian: bool) -> u32 {
-    if big_endian {
-        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-    } else {
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-    }
-}
-
-fn read_u64_from(b: &[u8], big_endian: bool) -> u64 {
-    let arr: [u8; 8] = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
-    if big_endian {
-        u64::from_be_bytes(arr)
-    } else {
-        u64::from_le_bytes(arr)
-    }
-}
+pub(crate) use libimg_io::container::{
+    read_u16_endian as read_u16_from, read_u32_endian as read_u32_from,
+};
+use libimg_io::container::{
+    read_u64_endian as read_u64_from, tiff_field_type_size as tiff_type_size,
+};
 
 fn write_u16(out: &mut Vec<u8>, v: u16, big_endian: bool) {
     if big_endian {

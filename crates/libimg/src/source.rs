@@ -26,7 +26,7 @@ use libimg_codec::stream::open_stream_decoder;
     feature = "farbfeld",
     feature = "tiff"
 ))]
-use libimg_codec::{CodecFormat, ContainerKind};
+use libimg_codec::{CodecFormat, ContainerKind, ImageBufferSink, decode_rows_into};
 use libimg_codec::{
     DecodedImage, PREFLIGHT_HEADER_WINDOW, PreflightReport, check_container_prefix_preflight,
     check_container_preflight,
@@ -191,21 +191,7 @@ impl ImgContext {
         container: ContainerKind,
         head: &[u8],
     ) -> Option<CodecFormat> {
-        let candidate = match container {
-            // Adam7 interlaced PNGs require multi-pass full-frame buffering;
-            // preflight_png already validated the 8-byte signature and 13-byte IHDR.
-            #[cfg(feature = "png")]
-            ContainerKind::Png if head.get(PNG_IHDR_INTERLACE_OFFSET) != Some(&1) => {
-                CodecFormat::Png
-            }
-            #[cfg(feature = "pnm")]
-            ContainerKind::Pnm => CodecFormat::Pnm,
-            #[cfg(feature = "qoi")]
-            ContainerKind::Qoi => CodecFormat::Qoi,
-            #[cfg(feature = "farbfeld")]
-            ContainerKind::Farbfeld => CodecFormat::Farbfeld,
-            _ => return None,
-        };
+        let candidate = libimg_codec::sequential_stream_format_for(container, head)?;
         (self.resolve_probed_format(head) == Some(candidate)
             && !self.plugin_may_override_builtin(candidate.id(), head))
         .then_some(candidate)
@@ -234,15 +220,14 @@ impl ImgContext {
 /// and only fall back to full-buffer decode if `IFD0` exposes a RAW hint or `next_ifd != 0`.
 #[cfg(all(feature = "tiff", feature = "raw"))]
 fn is_classic_tiff_first_ifd_past_prefix(head: &[u8]) -> bool {
-    if head.len() < 8 {
+    let Some(prefix) = head.first_chunk::<8>() else {
         return false;
-    }
-    let first_ifd = match &head[0..4] {
-        [b'I', b'I', 42, 0] => u32::from_le_bytes([head[4], head[5], head[6], head[7]]),
-        [b'M', b'M', 0, 42] => u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
-        _ => return false,
     };
-    u64::from(first_ifd) >= head.len() as u64
+    matches!(
+        libimg_io::container::parse_tiff_header_prefix(prefix),
+        Ok(libimg_io::container::TiffHeaderPrefix::Classic(hdr))
+            if hdr.first_ifd >= head.len() as u64
+    )
 }
 
 pub(crate) fn probe_source_with_budget<S: ByteSource + ?Sized>(
@@ -323,10 +308,6 @@ impl<S: ByteSource + ?Sized> ByteSource for BorrowSource<'_, S> {
 }
 
 const SOURCE_READ_WINDOW: usize = 64 * 1024;
-/// Byte offset of the `interlace` field inside a validated PNG header
-/// (`8` sig + `4` len + `4` `"IHDR"` + `4` width + `4` height + `4` depth/color/comp/filter).
-#[cfg(feature = "png")]
-const PNG_IHDR_INTERLACE_OFFSET: usize = 28;
 
 fn read_at_retry_eintr<S: ByteSource + ?Sized>(
     source: &S,
@@ -717,91 +698,9 @@ fn check_known_len_lower_bound(
     preflight: &PreflightReport,
     total_len: u64,
 ) -> ImgResult<()> {
-    #[cfg(not(feature = "pnm"))]
-    let _ = magic;
-
-    #[cfg(feature = "pnm")]
-    if format == CodecFormat::Pnm {
-        let min_wire_bytes = match magic {
-            Some(b"P5" | b"P6" | b"P7") => Some(preflight.estimated_live_bytes),
-            Some(b"P4") => match (preflight.width, preflight.height) {
-                (Some(w), Some(h)) => Some(
-                    u64::from(w)
-                        .div_ceil(8)
-                        .checked_mul(u64::from(h))
-                        .ok_or_else(|| {
-                            ImgError::overflow(
-                                "p4_wire_bytes",
-                                Some(u64::from(w)),
-                                Some(u64::from(h)),
-                            )
-                        })?,
-                ),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(min_wire) = min_wire_bytes {
-            let data_offset = preflight.metadata_bytes;
-            let available = total_len.saturating_sub(data_offset);
-            if available < min_wire {
-                return Err(ImgError::malformed_bounds(
-                    "truncated PNM/PAM raster payload",
-                    Some(data_offset),
-                    min_wire,
-                    available,
-                ));
-            }
-        }
-    }
-    #[cfg(feature = "qoi")]
-    if format == CodecFormat::Qoi
-        && let (Some(w), Some(h)) = (preflight.width, preflight.height)
-    {
-        // QOI has a 14-byte header, 8-byte end marker, and QOI_OP_RUN encodes
-        // at most 62 pixels per byte.
-        const QOI_OVERHEAD_BYTES: u64 = 14 + 8;
-        const QOI_MAX_RUN_PIXELS: u64 = 62;
-        let pixels = u64::from(w).checked_mul(u64::from(h)).ok_or_else(|| {
-            ImgError::overflow(
-                "qoi_min_wire_pixels",
-                Some(u64::from(w)),
-                Some(u64::from(h)),
-            )
-        })?;
-        let min_wire = QOI_OVERHEAD_BYTES + pixels.div_ceil(QOI_MAX_RUN_PIXELS);
-        if total_len < min_wire {
-            return Err(ImgError::malformed_bounds(
-                "truncated QOI stream",
-                Some(total_len),
-                min_wire,
-                total_len,
-            ));
-        }
-    }
-    #[cfg(feature = "farbfeld")]
-    if format == CodecFormat::Farbfeld && preflight.width.is_some() {
-        const FARBFELD_HEADER_BYTES: u64 = 16;
-        let expected = preflight.estimated_live_bytes;
-        let available = total_len.saturating_sub(FARBFELD_HEADER_BYTES);
-        if total_len < FARBFELD_HEADER_BYTES || available < expected {
-            return Err(ImgError::malformed_bounds(
-                "truncated farbfeld pixel payload",
-                Some(FARBFELD_HEADER_BYTES),
-                expected,
-                available,
-            ));
-        }
-        if available > expected {
-            return Err(ImgError::malformed_bounds(
-                "trailing bytes after farbfeld pixel payload",
-                Some(FARBFELD_HEADER_BYTES.saturating_add(expected)),
-                expected,
-                available,
-            ));
-        }
-    }
-    Ok(())
+    format
+        .as_descriptor()
+        .check_stream_wire_len(magic, preflight, total_len)
 }
 
 #[cfg(any(
@@ -817,71 +716,20 @@ fn collect_row_decoder<D: RowDecoder>(
     known_len: Option<u64>,
     budget: &ResourceBudget,
 ) -> ImgResult<DecodedImage> {
-    let spec = decoder.spec().clone();
-    let capabilities = *decoder.capabilities();
     // Stream decoders open with a header-only live-byte budget (and trailing-IFD TIFFs
-    // defer dimensions past the prefix window), so enforce full-frame bounds before alloc.
-    budget.check_spec(&spec)?;
+    // defer dimensions past the prefix window), so enforce full-frame and format-specific
+    // scratch/ratio bounds before allocating the output buffer.
+    budget.check_spec(decoder.spec())?;
+    format.as_descriptor().check_stream_collect_budget(
+        decoder.spec(),
+        decoder.capabilities(),
+        known_len,
+        budget,
+    )?;
 
-    let out_bytes = spec.buffer_bytes()?;
-    let out_bytes_u64 = out_bytes as u64;
-    let row_bytes = spec.row_bytes()?;
-
-    match format {
-        CodecFormat::Png => {
-            let total_frame_bytes = out_bytes_u64
-                .checked_mul(u64::from(spec.frame_count.max(1)))
-                .ok_or_else(|| {
-                    ImgError::overflow(
-                        "png_total_frame_bytes",
-                        Some(out_bytes_u64),
-                        Some(u64::from(spec.frame_count)),
-                    )
-                })?;
-            budget.check_alloc_bytes(total_frame_bytes)?;
-            let peak_with_scratch = out_bytes_u64
-                .checked_add((row_bytes as u64).saturating_mul(4))
-                .ok_or_else(|| ImgError::overflow("png_peak_bytes", Some(out_bytes_u64), None))?;
-            budget.check_alloc_bytes(peak_with_scratch)?;
-            if out_bytes_u64 > 64 * 1024 {
-                let upper_compressed = known_len
-                    .unwrap_or(budget.max_bytes_read)
-                    .min(budget.max_bytes_read)
-                    .max(1);
-                budget.check_decompressed_ratio(upper_compressed, out_bytes_u64)?;
-            }
-        }
-        CodecFormat::Tiff => {
-            // TiffStripDecoder retains one decoded strip buffer while filling `out`.
-            let peak_with_strip = out_bytes_u64
-                .checked_add(capabilities.min_working_set_bytes)
-                .ok_or_else(|| {
-                    ImgError::overflow(
-                        "tiff_stream_peak_bytes",
-                        Some(out_bytes_u64),
-                        Some(capabilities.min_working_set_bytes),
-                    )
-                })?;
-            budget.check_alloc_bytes(peak_with_strip)?;
-        }
-        _ => {}
-    }
-
-    let mut out = vec![0u8; out_bytes];
-    for y in 0..spec.height {
-        let start = (y as usize) * row_bytes;
-        let end = start + row_bytes;
-        if !decoder.read_next_row(&mut out[start..end])? {
-            return Err(ImgError::malformed_bounds(
-                "streaming decoder ended before expected image height",
-                Some(decoder.bytes_read()),
-                u64::from(spec.height),
-                u64::from(y),
-            ));
-        }
-    }
-    decoder.finish()?;
-    DecodedImage::new(spec, capabilities, out)
+    let mut sink = ImageBufferSink::new();
+    decode_rows_into(decoder, &mut sink, budget)?;
+    sink.into_image()
 }
 
 fn read_source_bounded_from<S: ByteSource + ?Sized>(

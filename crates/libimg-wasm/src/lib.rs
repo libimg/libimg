@@ -16,11 +16,13 @@ use std::ops::Deref;
 use libimg::{CpuBackend, SequentialExecutor};
 use libimg_codec::{
     CodecFormat, ContainerKind, DecodedImage, PreflightReport, check_container_preflight,
-    decode_auto, decode_format, encode_format,
+    decode_auto, decode_format,
 };
+#[cfg(test)]
+use libimg_core::DecodeCapabilities;
 use libimg_core::{
-    BudgetKind, DecodeCapabilities, ErrorContext, ImageSpec, ImgError, PixelFormat, Primaries,
-    ResourceBudget, SampleType, TransferFn,
+    BudgetKind, ErrorContext, ImageSpec, ImgError, PixelFormat, Primaries, ResourceBudget,
+    SampleType, TransferFn,
 };
 use libimg_ir::{AlphaPrecision, ImageViewF32Mut, Mask, Op, OpChain, RectU32, from_rect};
 use libimg_ops::color::eval_linear_to_srgb;
@@ -689,27 +691,9 @@ pub fn active_profile_name() -> String {
 
 /// Return the list of enabled codec IDs in the current feature profile.
 pub fn enabled_codec_ids() -> Vec<&'static str> {
-    let all = [
-        CodecFormat::Png,
-        CodecFormat::Jpeg,
-        CodecFormat::Webp,
-        CodecFormat::Gif,
-        CodecFormat::Qoi,
-        CodecFormat::Pnm,
-        CodecFormat::Tiff,
-        CodecFormat::Exr,
-        CodecFormat::Dng,
-        CodecFormat::Raw,
-        CodecFormat::Bmp,
-        CodecFormat::Tga,
-        CodecFormat::Hdr,
-        CodecFormat::Ico,
-        CodecFormat::Avif,
-        CodecFormat::Farbfeld,
-        CodecFormat::Dds,
-        CodecFormat::Psd,
-    ];
-    all.into_iter()
+    CodecFormat::all()
+        .iter()
+        .copied()
         .filter(|&fmt| is_format_enabled(fmt))
         .map(CodecFormat::id)
         .collect()
@@ -731,26 +715,7 @@ pub fn supported_codecs_json() -> String {
 /// Return `true` when `format` is enabled by the crate's active Cargo feature flags.
 #[inline]
 pub const fn is_format_enabled(format: CodecFormat) -> bool {
-    match format {
-        CodecFormat::Png => cfg!(feature = "png"),
-        CodecFormat::Jpeg => cfg!(feature = "jpeg"),
-        CodecFormat::Webp => cfg!(feature = "webp"),
-        CodecFormat::Gif => cfg!(feature = "gif"),
-        CodecFormat::Qoi => cfg!(feature = "qoi"),
-        CodecFormat::Pnm => cfg!(feature = "pnm"),
-        CodecFormat::Tiff => cfg!(feature = "tiff"),
-        CodecFormat::Exr => cfg!(feature = "exr"),
-        CodecFormat::Dng => cfg!(feature = "dng"),
-        CodecFormat::Raw => cfg!(feature = "raw"),
-        CodecFormat::Bmp => cfg!(feature = "bmp"),
-        CodecFormat::Tga => cfg!(feature = "tga"),
-        CodecFormat::Hdr => cfg!(feature = "hdr"),
-        CodecFormat::Ico => cfg!(feature = "ico"),
-        CodecFormat::Avif => cfg!(feature = "avif"),
-        CodecFormat::Farbfeld => cfg!(feature = "farbfeld"),
-        CodecFormat::Dds => cfg!(feature = "dds"),
-        CodecFormat::Psd => cfg!(feature = "psd"),
-    }
+    libimg_codec::codec_feature_enabled!(format)
 }
 
 /// Pure-Rust `probe_bytes` entry point returning [`WasmError`] on invalid input or budget violation.
@@ -1072,9 +1037,13 @@ fn encode_from_rgba8_with_budget(
 ) -> Result<Vec<u8>, WasmError> {
     let _ = validate_rgba8_slice(width, height, rgba, budget)?;
     let fmt = parse_format_str(format)?;
+    #[cfg(any(feature = "exr", feature = "hdr", feature = "farbfeld"))]
+    let desc = fmt.as_descriptor();
 
     #[cfg(any(feature = "exr", feature = "hdr"))]
-    if matches!(fmt, CodecFormat::Exr | CodecFormat::Hdr) {
+    if !desc.encode_policy.accepts(PixelFormat::RGBA8)
+        && desc.encode_policy.fallback_format(PixelFormat::RGBA8) == PixelFormat::RGBA_F32
+    {
         let pixels = budget.check_dimensions(width, height)?;
         let f32_bytes = pixels
             .checked_mul(16)
@@ -1094,12 +1063,13 @@ fn encode_from_rgba8_with_budget(
         }
         let mut spec = ImageSpec::new(width, height, PixelFormat::RGBA_F32)?;
         spec.color.transfer = TransferFn::Linear;
-        let img = DecodedImage::new(spec, DecodeCapabilities::default(), linear_bytes)?;
-        return Ok(encode_format(&img, fmt)?);
+        return Ok(desc.encode_slice_with_budget(&spec, &linear_bytes, None, budget)?);
     }
 
     #[cfg(feature = "farbfeld")]
-    if fmt == CodecFormat::Farbfeld {
+    if !desc.encode_policy.accepts(PixelFormat::RGBA8)
+        && desc.encode_policy.fallback_format(PixelFormat::RGBA8) == PixelFormat::RGBA16
+    {
         let pixels = budget.check_dimensions(width, height)?;
         let u16_bytes = pixels.checked_mul(8).ok_or_else(|| {
             ImgError::overflow("encode_farbfeld_u16_bytes", Some(pixels), Some(8))
@@ -1112,29 +1082,13 @@ fn encode_from_rgba8_with_budget(
             expanded.extend_from_slice(&(u16::from(b) * 257).to_ne_bytes());
         }
         let spec = ImageSpec::new(width, height, PixelFormat::RGBA16)?;
-        let img = DecodedImage::new(spec, DecodeCapabilities::default(), expanded)?;
-        return Ok(encode_format(&img, fmt)?);
-    }
-
-    #[cfg(feature = "jpeg_encode")]
-    if fmt == CodecFormat::Jpeg {
-        let spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;
-        return Ok(libimg_codec::encode_jpeg_with_budget(
-            &spec,
-            rgba,
-            libimg_codec::JpegEncodeOptions::default(),
-            None,
-            budget,
-        )?);
+        return Ok(desc.encode_slice_with_budget(&spec, &expanded, None, budget)?);
     }
 
     let spec = ImageSpec::new(width, height, PixelFormat::RGBA8)?;
-    #[cfg(feature = "png")]
-    if fmt == CodecFormat::Png {
-        return Ok(libimg_codec::encode_png(&spec, rgba)?);
-    }
-    let img = DecodedImage::new(spec, DecodeCapabilities::default(), rgba.to_vec())?;
-    Ok(encode_format(&img, fmt)?)
+    Ok(libimg_codec::encode_slice_with_budget(
+        &spec, rgba, None, fmt, budget,
+    )?)
 }
 
 /// Compact `Vec`-backed JSON value parsed via `serde_json`'s `deserialize_any`.

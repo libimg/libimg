@@ -5,8 +5,8 @@
 //! `png` + `jpeg` bundle stays within its Brotli q9 size budget).
 
 use libimg_codec::{
-    CodecFormat, ContainerKind, DecodedImage, FrameBlend, FrameDisposal, ImageFrame, ImageSequence,
-    LoopCount, sniff_container,
+    DecodedImage, FrameBlend, FrameDisposal, ImageFrame, ImageSequence, LoopCount,
+    sequence_format_for_container, sniff_container,
 };
 use libimg_core::{
     BudgetKind, DecodeCapabilities, ImageSpec, ImgError, PixelFormat, ResourceBudget, TransferFn,
@@ -91,17 +91,6 @@ fn check_frame_count(len: usize, budget: &ResourceBudget) -> Result<(), WasmErro
 fn checked_add_bytes(acc: u64, add: u64, op: &'static str) -> Result<u64, WasmError> {
     acc.checked_add(add)
         .ok_or_else(|| WasmError::from(ImgError::overflow(op, Some(acc), Some(add))))
-}
-
-fn sequence_container_format(kind: ContainerKind) -> Option<CodecFormat> {
-    match kind {
-        ContainerKind::Gif => Some(CodecFormat::Gif),
-        ContainerKind::Png => Some(CodecFormat::Png),
-        ContainerKind::Webp => Some(CodecFormat::Webp),
-        ContainerKind::Isobmff => Some(CodecFormat::Avif),
-        ContainerKind::Tiff => Some(CodecFormat::Tiff),
-        _ => None,
-    }
 }
 
 /// Single RGBA8 animation frame or document page with timing and compositing metadata.
@@ -467,7 +456,7 @@ fn decode_frames_with_budget(
     budget.check_bytes_read(bytes.len() as u64)?;
     // Guard against Cargo workspace feature unification on `libimg-codec` so
     // `web_default` never exposes `tiff` or `avif` when those WASM features are off.
-    if let Some(fmt) = sequence_container_format(sniff_container(bytes))
+    if let Some(fmt) = sequence_format_for_container(sniff_container(bytes))
         && !is_format_enabled(fmt)
     {
         return Err(WasmError::unsupported(format!(
