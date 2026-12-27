@@ -17,6 +17,7 @@ use libimg_ops::{
 use serde::{Deserialize, Serialize};
 
 use crate::exec::TileExecutor;
+use crate::profile::{TargetCapabilities, TuningProfile};
 
 /// Portable SIMD ISA capability level detected safely at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -158,6 +159,22 @@ impl Default for TileKernelConfig {
     }
 }
 
+impl TileKernelConfig {
+    /// Derive a [`TileKernelConfig`] from a [`TuningProfile`].
+    ///
+    /// Wider-tile / larger-L1 profiles switch slightly earlier to branchless vector
+    /// select on dithered `PartialBinary` rows while keeping standard `64`-edge
+    /// profiles at the default cutoff of `8`.
+    #[inline]
+    pub const fn from_profile(profile: &TuningProfile) -> Self {
+        let transition_cutoff = if profile.tile_edge >= 128 { 6 } else { 8 };
+        Self {
+            transition_cutoff,
+            binary_dispatch: PartialBinaryDispatchMode::Auto,
+        }
+    }
+}
+
 /// Execution telemetry emitted by [`CpuBackend`] across the 4 mask tile paths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionStats {
@@ -198,6 +215,7 @@ impl ExecutionStats {
 pub struct CpuBackend {
     pub capabilities: CpuCapabilities,
     pub config: TileKernelConfig,
+    profile: TuningProfile,
     simd_enabled: bool,
 }
 
@@ -219,6 +237,7 @@ impl CpuBackend {
         Self {
             capabilities: CpuCapabilities::detect(),
             config: TileKernelConfig::default(),
+            profile: TuningProfile::portable_default(),
             simd_enabled: false,
         }
     }
@@ -230,6 +249,7 @@ impl CpuBackend {
         Self {
             capabilities: CpuCapabilities::detect(),
             config: TileKernelConfig::default(),
+            profile: TuningProfile::portable_default(),
             simd_enabled: Self::simd_compiled(),
         }
     }
@@ -238,8 +258,42 @@ impl CpuBackend {
         Self {
             capabilities,
             config,
+            profile: TuningProfile::portable_default(),
             simd_enabled: false,
         }
+    }
+
+    /// Construct a safe [`CpuBackend`] configured from probed [`TargetCapabilities`]
+    /// (call [`Self::with_simd_enabled`] to opt into `libimg-simd` kernels).
+    pub fn from_capabilities(caps: &TargetCapabilities) -> Self {
+        let profile = TuningProfile::for_capabilities(caps);
+        Self {
+            capabilities: caps.cpu,
+            config: TileKernelConfig::from_profile(&profile),
+            profile,
+            simd_enabled: false,
+        }
+    }
+
+    /// Return the active [`TuningProfile`].
+    #[inline]
+    pub const fn tuning_profile(&self) -> &TuningProfile {
+        &self.profile
+    }
+
+    /// Return `self` with a validated [`TuningProfile`] (and derived `l1_block_elems`
+    /// chunking), leaving `self.config` and `self.simd_enabled` unchanged.
+    pub fn with_tuning_profile(mut self, profile: TuningProfile) -> ImgResult<Self> {
+        profile.validate()?;
+        self.profile = profile;
+        Ok(self)
+    }
+
+    /// Replace the active [`TuningProfile`] in place after validation.
+    pub fn set_tuning_profile(&mut self, profile: TuningProfile) -> ImgResult<()> {
+        profile.validate()?;
+        self.profile = profile;
+        Ok(())
     }
 
     /// Return `self` with isolated `libimg-simd` dispatch enabled or disabled (clamped to `false`
@@ -365,7 +419,7 @@ impl CpuBackend {
     ) {
         #[cfg(feature = "simd")]
         if self.simd_enabled {
-            eval_opchain_span_simd(chain, y, x_start, row);
+            eval_opchain_span_simd(chain, y, x_start, row, self.profile.l1_block_elems);
             return;
         }
         chain.eval_span_inplace(y, x_start, row);
@@ -768,7 +822,13 @@ impl CpuBackend {
                         if self.simd_enabled {
                             if !chain.is_identity() {
                                 fringe_scratch[..vw_us].copy_from_slice(row);
-                                eval_opchain_span_simd(chain, gy, x0, &mut fringe_scratch[..vw_us]);
+                                eval_opchain_span_simd(
+                                    chain,
+                                    gy,
+                                    x0,
+                                    &mut fringe_scratch[..vw_us],
+                                    self.profile.l1_block_elems,
+                                );
                                 libimg_simd::masked_lerp_rgba_f32(
                                     row,
                                     &fringe_scratch[..vw_us],
@@ -1063,6 +1123,7 @@ impl CpuBackend {
                     y,
                     x_start.saturating_add(off as u32),
                     &mut scratch[..len],
+                    self.profile.l1_block_elems,
                 );
                 libimg_simd::masked_lerp_rgba_f32(
                     &mut row[off..off + len],
@@ -1416,14 +1477,15 @@ fn pure_rgb_3x3(matrix: &[[f32; 4]; 4], bias: &[f32; 4]) -> Option<[[f32; 3]; 3]
     }
 }
 
-/// L1-resident chunk size (`1024` RGBA `f32` pixels = `16 KiB`) for multi-stage SIMD opchain
-/// evaluation so intermediate stages stay in L1D on wide bands (e.g. `64 * width` streaming rows).
-#[cfg(feature = "simd")]
-const SIMD_OPCHAIN_CHUNK_PX: usize = 1024;
-
 #[cfg(feature = "simd")]
 #[inline]
-fn eval_opchain_span_simd(chain: &CompiledOpChain, y: u32, x_start: u32, row: &mut [[f32; 4]]) {
+fn eval_opchain_span_simd(
+    chain: &CompiledOpChain,
+    y: u32,
+    x_start: u32,
+    row: &mut [[f32; 4]],
+    chunk_px: usize,
+) {
     let stages = chain.stages();
     if row.is_empty() || stages.is_empty() {
         return;
@@ -1447,9 +1509,10 @@ fn eval_opchain_span_simd(chain: &CompiledOpChain, y: u32, x_start: u32, row: &m
             }
         }
     };
-    if stages.len() > 1 && row.len() > SIMD_OPCHAIN_CHUNK_PX {
-        for (ci, chunk) in row.chunks_mut(SIMD_OPCHAIN_CHUNK_PX).enumerate() {
-            let off = u32::try_from(ci * SIMD_OPCHAIN_CHUNK_PX).unwrap_or(u32::MAX);
+    let chunk_px = chunk_px.max(1);
+    if stages.len() > 1 && row.len() > chunk_px {
+        for (ci, chunk) in row.chunks_mut(chunk_px).enumerate() {
+            let off = u32::try_from(ci * chunk_px).unwrap_or(u32::MAX);
             eval_chunk(x_start.saturating_add(off), chunk);
         }
     } else {

@@ -45,10 +45,16 @@ fn parse_wgpu_config(binary: &BinarySpec) -> Result<libimg::WgpuConfig> {
         .get("enable_timestamp_query")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let enable_mappable_primary_buffers = binary
+        .runtime_tuning
+        .get("enable_mappable_primary_buffers")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     Ok(libimg::WgpuConfig {
         backends,
         allow_fallback_adapter,
         enable_timestamp_query,
+        enable_mappable_primary_buffers,
     })
 }
 

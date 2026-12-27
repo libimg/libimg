@@ -94,6 +94,12 @@ impl RayonExecutor {
             })?;
         Ok(Self { pool, threads })
     }
+
+    /// Construct a bounded `RayonExecutor` sized to `profile.preferred_cpu_threads`.
+    pub fn from_profile(profile: &crate::profile::TuningProfile) -> ImgResult<Self> {
+        profile.validate()?;
+        Self::new(profile.preferred_cpu_threads)
+    }
 }
 
 #[cfg(feature = "parallel")]

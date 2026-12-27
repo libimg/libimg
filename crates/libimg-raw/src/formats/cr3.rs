@@ -42,8 +42,9 @@
 //!     padding bits), and reversible 2D LeGall 5/3 integer lifting wavelet synthesis
 //!     for `image_levels` `1..=3`. Lossy/quantized (`quant_value > 1`, `enc_type == 3`)
 //!     and unknown versions/flags return [`ImgError::UnsupportedFeature`]; like the
-//!     clean-room ORF profile, this profile has not been verified bit-for-bit against
-//!     every proprietary camera firmware revision.
+//!     clean-room ORF profile, no real camera `.cr3` asset is currently included in
+//!     `corpus.lock.toml`, and interoperability against real proprietary Canon CRX
+//!     camera firmware bitstreams has not yet been verified.
 //! - Seekable ROI decoding ([`decode_roi`]): scans only 12-byte `0xFF01` tile headers,
 //!   skips non-intersecting tile payloads without reading them, stops after the last
 //!   intersecting tile row, and shifts the Bayer CFA phase for odd `(x, y)`.
@@ -107,7 +108,6 @@ pub(super) fn is_cr3_magic(head: &[u8]) -> bool {
 
 #[derive(Debug, Clone, Copy)]
 struct Cmp1Header {
-    version: u16,
     f_width: u32,
     f_height: u32,
     tile_width: u32,
@@ -460,7 +460,6 @@ pub(super) fn inspect(
         .saturating_add(u32::try_from(guard.steps()).unwrap_or(u32::MAX))
         .saturating_add(u32::try_from(tile_count).unwrap_or(u32::MAX));
 
-    let _ = cmp1.version;
     let metadata = CameraRawMetadata {
         format: CameraRawFormat::Cr3,
         width: out_w,
@@ -676,8 +675,12 @@ fn parse_cmt_ifd(
         // GPS IFD: structurally validated above; no sensor/colorimetric tags live here.
         return Ok(());
     }
-    let common = read_common_meta(&ctx, &ifd, &ifd)?;
-    meta.merge_missing(common);
+    // CMT3 uses Canon's MakerNote tag namespace, which can collide with standard TIFF
+    // tag IDs (e.g. 0x010F/0x0110/0x0112), so only extract common TIFF metadata from CMT1/CMT2.
+    if &bx.fourcc != b"CMT3" {
+        let common = read_common_meta(&ctx, &ifd, &ifd)?;
+        meta.merge_missing(common);
+    }
     if &bx.fourcc == b"CMT3"
         && let Some(entry) = ifd.raw_tags.get(&TAG_CANON_SENSOR_INFO)
     {
@@ -1052,7 +1055,6 @@ fn parse_cmp1(
     let tile_cols = f_width.div_ceil(tile_width);
     let tile_rows = f_height.div_ceil(tile_height);
     Ok(Some(Cmp1Header {
-        version,
         f_width,
         f_height,
         tile_width,
@@ -1173,13 +1175,8 @@ fn decode_region(
 
     let out_bytes = check_mosaic_bytes(rw, rh, budget)?;
     let cmp1 = plan.cmp1;
-    let max_tile_px = u64::from(cmp1.tile_width)
-        .checked_mul(u64::from(cmp1.tile_height))
-        .ok_or_else(|| ImgError::overflow("cr3_tile_pixels", None, None))?;
-    // Peak per-tile scratch: decoded `i32` planes (4 B/px) + wavelet work (8 B/px) + `u16` tile (2 B/px).
-    let tile_scratch = max_tile_px
-        .checked_mul(if cmp1.image_levels > 0 { 14 } else { 6 })
-        .ok_or_else(|| ImgError::overflow("cr3_tile_scratch", None, None))?;
+    let tile_scratch =
+        crx_tile_scratch_bytes(cmp1.tile_width, cmp1.tile_height, cmp1.image_levels)?;
     let peak = out_bytes
         .checked_add(tile_scratch)
         .ok_or_else(|| ImgError::overflow("cr3_decode_peak", None, None))?;
@@ -1241,9 +1238,19 @@ fn decode_region(
             let ix1 = tx1.min(sx1);
             let iy1 = ty1.min(sy1);
             if ix0 < ix1 && iy0 < iy1 {
-                let tile_bytes =
-                    read_chunk_bytes(source, hdr_end, u64::from(tile_size), &tile_budget)?;
-                let tile_samples = decode_tile(&tile_bytes, hdr_end, cmp1, tw, th, &tile_budget)?;
+                let tile_size_u64 = u64::from(tile_size);
+                let cur_scratch = crx_tile_scratch_bytes(tw, th, cmp1.image_levels)?;
+                let tile_live = out_bytes
+                    .checked_add(tile_size_u64)
+                    .and_then(|v| v.checked_add(cur_scratch))
+                    .ok_or_else(|| ImgError::overflow("cr3_tile_live_peak", None, None))?;
+                budget.check_alloc_bytes(tile_live)?;
+                let tile_bytes = read_chunk_bytes(source, hdr_end, tile_size_u64, &tile_budget)?;
+                let decode_budget = ResourceBudget {
+                    max_live_bytes: tile_budget.max_live_bytes.saturating_sub(tile_size_u64),
+                    ..tile_budget.clone()
+                };
+                let tile_samples = decode_tile(&tile_bytes, hdr_end, cmp1, tw, th, &decode_budget)?;
                 let copy_w = (ix1 - ix0) as usize;
                 for y in iy0..iy1 {
                     let src_off = ((y - ty0) as usize) * (tw as usize) + (ix0 - tx0) as usize;
@@ -1286,6 +1293,26 @@ fn decode_region(
     mosaic.capabilities.supports_roi = true;
     mosaic.capabilities.min_working_set_bytes = tile_scratch;
     Ok(mosaic)
+}
+
+fn crx_tile_scratch_bytes(tw: u32, th: u32, image_levels: u8) -> ImgResult<u64> {
+    let tile_px = u64::from(tw)
+        .checked_mul(u64::from(th))
+        .ok_or_else(|| ImgError::overflow("cr3_tile_pixels", None, None))?;
+    // Peak per-tile scratch: decoded `i32` planes (4 B/px) + wavelet work (8 B/px + 8 B/row for
+    // `col_lo`/`col_hi`/`col_out` column buffers) + `u16` tile (2 B/px).
+    let base = tile_px
+        .checked_mul(if image_levels > 0 { 14 } else { 6 })
+        .ok_or_else(|| ImgError::overflow("cr3_tile_scratch", None, None))?;
+    if image_levels > 0 {
+        let col_bytes = u64::from(th)
+            .checked_mul(8)
+            .ok_or_else(|| ImgError::overflow("cr3_tile_col_scratch", None, None))?;
+        base.checked_add(col_bytes)
+            .ok_or_else(|| ImgError::overflow("cr3_tile_scratch", None, None))
+    } else {
+        Ok(base)
+    }
 }
 
 fn parse_tile_header(hdr: &[u8; CRX_HDR_LEN], expected_idx: u16, offset: u64) -> ImgResult<u32> {
@@ -1573,6 +1600,16 @@ fn decode_rice_band(
         }
         return Ok(Vec::new());
     }
+    // Every Golomb-Rice symbol consumes at least 1 bit (terminating unary bit).
+    let avail_bits = (payload.len() as u64).saturating_mul(8);
+    if avail_bits < n as u64 {
+        return Err(ImgError::malformed_bounds(
+            "CRX Golomb-Rice subband payload shorter than 1 bit per sample",
+            Some(offset),
+            n as u64,
+            avail_bits,
+        ));
+    }
     let mut out = try_alloc_vec_cap::<i32>(n, budget)?;
     let mut br = MsbBitReader::new(payload, "CRX Golomb-Rice");
     let mut cnt: u64 = 4;
@@ -1707,6 +1744,9 @@ fn idwt_53_2d(
         }
     }
 
+    drop(col_lo);
+    drop(col_hi);
+    drop(col_out);
     let mut out = try_alloc_vec_filled(out_w * out_h, 0i32, budget)?;
     for y in 0..out_h {
         idwt_53_1d(

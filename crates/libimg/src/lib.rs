@@ -279,8 +279,9 @@ pub use libimg_core::{
 #[cfg(feature = "parallel")]
 pub use libimg_hal::RayonExecutor;
 pub use libimg_hal::{
-    CpuBackend, CpuCapabilities, ExecutionStats, PartialBinaryDispatchMode, SequentialExecutor,
-    SimdLevel, TileExecutor, TileKernelConfig,
+    CpuBackend, CpuCapabilities, CpuIsaFeatures, CpuTopology, ExecutionStats, GpuCapabilities,
+    MemoryArchitecture, PartialBinaryDispatchMode, SequentialExecutor, SimdLevel,
+    TargetCapabilities, TileExecutor, TileKernelConfig, TuningOverrides, TuningProfile,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use libimg_io::FileSource;
@@ -289,9 +290,11 @@ pub use libimg_io::{
     MeteredSource, RangeCoalescer, SafeCursor, SliceSource, StreamSource,
 };
 pub use libimg_ir::{
-    AlphaPrecision, CompiledDag, CompiledOpChain, DagGraph, DagPlan, ImageViewF32, ImageViewF32Mut,
-    MASK_TILE_EDGE, Mask, MaskBuilder, Op, OpChain, RectU32, TileByteMap, TileState,
-    register_builtin_ops,
+    AlphaPrecision, CompiledDag, CompiledOpChain, DEFAULT_PYRAMID_TILE_EDGE, DagGraph, DagPlan,
+    ImageViewF32, ImageViewF32Mut, MASK_TILE_EDGE, MAX_PYRAMID_LEVELS, MAX_PYRAMID_TILE_EDGE, Mask,
+    MaskBuilder, MipDownsampleFilter, Op, OpChain, PyramidConfig, PyramidLevel, RectU32,
+    TileByteMap, TileCoord as PyramidTileCoord, TilePyramid, TileRange, TileRangeIter, TileState,
+    downsample_box2x2_rgba_f32, next_mip_dims, register_builtin_ops,
 };
 pub use libimg_ops::{
     BorderMode, ClutInterpolation, ColorOp, ColorProfile, ColorTransform, ColorTransformOptions,
@@ -306,10 +309,13 @@ pub use libimg_store::{
 };
 #[cfg(feature = "wgpu")]
 pub use libimg_wgpu::{
-    DEFAULT_GPU_FRAME_LAG, GpuAdapterInfo, GpuBackendSelection, GpuBenchmarkReport,
-    GpuBenchmarkRequest, GpuExecOutput, GpuOpChainParams, GpuSparseDispatchStats, GpuStage,
-    GpuTimingBreakdown, GpuTransferStats, PackedU8Input, PinnedStagingRing, WgpuBackend,
-    WgpuConfig, lower_compiled_opchain, lower_opchain_unfused, probe_default_adapter,
+    DEFAULT_GPU_FRAME_LAG, GpuAdapterInfo, GpuBackendSelection, GpuBayerAlgorithm,
+    GpuBayerDemosaicParams, GpuBenchmarkReport, GpuBenchmarkRequest, GpuExecOutput, GpuGraph,
+    GpuGraphOp, GpuGraphOutput, GpuGraphPlan, GpuHighlightRecoverParams, GpuHighlightRecoveryMode,
+    GpuImageFormat, GpuImageHandle, GpuMemoryArchitecture, GpuOpChainParams,
+    GpuSparseDispatchStats, GpuStage, GpuStageTelemetry, GpuStagingMode, GpuTimingBreakdown,
+    GpuTransferStats, MAX_CONVOLVE_RADIUS, MAX_GPU_GRAPH_OPS, PackedU8Input, PinnedStagingRing,
+    WgpuBackend, WgpuConfig, lower_compiled_opchain, lower_opchain_unfused, probe_default_adapter,
 };
 
 /// Open and decode an image file at `path` under [`ResourceBudget::default()`].

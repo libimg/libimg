@@ -325,4 +325,20 @@ fn tone_map_rejects_invalid_params_and_tight_budget() {
     assert_eq!(op.kind(), OpKind::Color);
     assert_eq!(op.halo_radius(), (0, 0));
     assert!(op.validate().is_ok());
+
+    // Unvalidated NaN chroma_preserve in PreparedToneMap::new sanitizes to 0.0 (never NaN output).
+    let prep_nan = PreparedToneMap::new(ToneMapParams {
+        curve: ToneMapCurve::AgX,
+        exposure_ev: 0.0,
+        white_point: 4.0,
+        chroma_preserve: f32::NAN,
+    });
+    assert_eq!(prep_nan.chroma_preserve(), 0.0);
+    assert_eq!(prep_nan.curve(), ToneMapCurve::AgX);
+    assert_eq!(prep_nan.exposure_gain(), 1.0);
+    assert!(prep_nan.inv_white_sq().is_finite());
+    assert!(prep_nan.filmic_white_scale().is_finite());
+    let out = prep_nan.eval_pixel([1.5, 0.3, 0.1, 0.75]);
+    assert!(out.iter().all(|v| v.is_finite()), "got {out:?}");
+    assert_eq!(out[3], 0.75);
 }

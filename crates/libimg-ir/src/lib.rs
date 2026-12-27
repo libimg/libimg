@@ -9,6 +9,7 @@ pub mod mask_filters;
 pub mod mask_ops;
 pub mod mask_topology;
 pub mod opchain;
+pub mod pyramid;
 
 pub use dag::{
     CompiledDag, CompiledDagStage, DagGraph, DagNode, DagPlan, StencilSpec, TileByteMap,
@@ -31,4 +32,9 @@ pub use mask_ops::{
 pub use opchain::{
     CompiledOpChain, CompiledStage, LocalToneMapParams, MAX_OPCHAIN_LEN, Op, OpChain,
     PreparedToneMap, ToneMapCurve, ToneMapParams, register_builtin_ops,
+};
+pub use pyramid::{
+    DEFAULT_PYRAMID_TILE_EDGE, MAX_PYRAMID_LEVELS, MAX_PYRAMID_TILE_EDGE, MipDownsampleFilter,
+    PyramidConfig, PyramidLevel, TileCoord, TilePyramid, TileRange, TileRangeIter,
+    downsample_box2x2_rgba_f32, next_mip_dims,
 };

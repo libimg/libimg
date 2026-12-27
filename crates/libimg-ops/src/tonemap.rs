@@ -190,13 +190,48 @@ impl PreparedToneMap {
         } else {
             1.0e12
         };
+        let chroma_preserve = if params.chroma_preserve.is_nan() {
+            0.0
+        } else {
+            params.chroma_preserve.clamp(0.0, 1.0)
+        };
         Self {
             curve: params.curve,
             exposure_gain: 2.0f32.powf(params.exposure_ev),
             inv_white_sq,
             filmic_white_scale,
-            chroma_preserve: params.chroma_preserve.clamp(0.0, 1.0),
+            chroma_preserve,
         }
+    }
+
+    /// Return the configured tone-mapping curve family.
+    #[inline]
+    pub const fn curve(&self) -> ToneMapCurve {
+        self.curve
+    }
+
+    /// Return the precomputed linear exposure multiplier (`2^exposure_ev`).
+    #[inline]
+    pub const fn exposure_gain(&self) -> f32 {
+        self.exposure_gain
+    }
+
+    /// Return the precomputed `1 / white_point^2` factor used by [`ToneMapCurve::Reinhard`].
+    #[inline]
+    pub const fn inv_white_sq(&self) -> f32 {
+        self.inv_white_sq
+    }
+
+    /// Return the precomputed `1 / hable(white_point)` scale used by [`ToneMapCurve::Filmic`].
+    #[inline]
+    pub const fn filmic_white_scale(&self) -> f32 {
+        self.filmic_white_scale
+    }
+
+    /// Return the sanitized chrominance-preservation blend factor in `[0.0, 1.0]`.
+    #[inline]
+    pub const fn chroma_preserve(&self) -> f32 {
+        self.chroma_preserve
     }
 
     /// Evaluate the prepared tone map on one linear sRGB `[R, G, B, A]` pixel.

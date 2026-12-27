@@ -315,33 +315,56 @@ impl DngOpcode {
     }
 
     /// Return `true` when this opcode is a verified mathematical identity on a
-    /// `(width, height, num_planes)` image (including bounds/plane validation).
+    /// `(width, height, num_planes)` image (including bounds/plane/AST validation).
     pub fn is_identity_for(&self, width: u32, height: u32, num_planes: u32) -> bool {
         match self {
-            Self::WarpRectilinear { coeffs, .. } => {
-                (coeffs.len() == 1 || coeffs.len() == num_planes as usize)
+            Self::WarpRectilinear { coeffs, cx, cy } => {
+                valid_optical_center(*cx, *cy)
+                    && (coeffs.len() == 1 || coeffs.len() == num_planes as usize)
                     && coeffs.iter().all(|c| *c == [1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             }
-            Self::FixVignetteRadial { coeffs, .. } => *coeffs == [0.0; 5],
-            Self::FixBadPixelsList { points, rects, .. } => points.is_empty() && rects.is_empty(),
+            Self::FixVignetteRadial { coeffs, cx, cy } => {
+                valid_optical_center(*cx, *cy) && *coeffs == [0.0; 5]
+            }
+            Self::FixBadPixelsList {
+                bayer_phase,
+                points,
+                rects,
+            } => *bayer_phase <= 3 && points.is_empty() && rects.is_empty(),
             Self::TrimBounds {
                 top,
                 left,
                 bottom,
                 right,
-            } => *top == 0 && *left == 0 && *bottom == height && *right == width,
-            Self::GainMap(gm) => {
-                gm.area
-                    .validate_for_image(width, height, num_planes)
-                    .is_ok()
-                    && gm.is_identity()
+            } => {
+                width > 0
+                    && height > 0
+                    && *top == 0
+                    && *left == 0
+                    && *bottom == height
+                    && *right == width
             }
-            Self::DeltaPerRow { area, deltas } | Self::DeltaPerColumn { area, deltas } => {
+            Self::GainMap(gm) => {
+                validate_gain_map_layout(gm, width, height, num_planes).is_ok() && gm.is_identity()
+            }
+            Self::DeltaPerRow { area, deltas } => {
                 area.validate_for_image(width, height, num_planes).is_ok()
+                    && deltas.len() == area.sampled_rows() as usize
                     && deltas.iter().all(|&d| d == 0.0)
             }
-            Self::ScalePerRow { area, scales } | Self::ScalePerColumn { area, scales } => {
+            Self::DeltaPerColumn { area, deltas } => {
                 area.validate_for_image(width, height, num_planes).is_ok()
+                    && deltas.len() == area.sampled_cols() as usize
+                    && deltas.iter().all(|&d| d == 0.0)
+            }
+            Self::ScalePerRow { area, scales } => {
+                area.validate_for_image(width, height, num_planes).is_ok()
+                    && scales.len() == area.sampled_rows() as usize
+                    && scales.iter().all(|&s| s == 1.0)
+            }
+            Self::ScalePerColumn { area, scales } => {
+                area.validate_for_image(width, height, num_planes).is_ok()
+                    && scales.len() == area.sampled_cols() as usize
                     && scales.iter().all(|&s| s == 1.0)
             }
             // WarpFisheye maps via atan(r)/r; MapPolynomial clamps to [0, 1];
@@ -1287,16 +1310,23 @@ pub fn apply_opcode_list_raw_u16(
     }
     let scale = 65535.0_f32;
     let inv_scale = 1.0_f32 / scale;
+    let caller_bytes = px_u64
+        .checked_mul(2)
+        .ok_or_else(|| ImgError::overflow("opcode_list1_caller_bytes", Some(px_u64), Some(2)))?;
     let live = px_u64
         .checked_mul(6)
         .ok_or_else(|| ImgError::overflow("opcode_list1_live_bytes", Some(px_u64), Some(6)))?;
     budget.check_alloc_bytes(live)?;
-    let mut fdata = try_alloc_vec_cap::<f32>(samples.len(), budget)?;
+    let inner_budget = ResourceBudget {
+        max_live_bytes: budget.max_live_bytes.saturating_sub(caller_bytes),
+        ..budget.clone()
+    };
+    let mut fdata = try_alloc_vec_cap::<f32>(samples.len(), &inner_budget)?;
     for &s in samples.iter() {
         fdata.push(f32::from(s) * inv_scale);
     }
     let mut img = OpcodeImage::new(width, height, 1, fdata)?;
-    apply_opcode_list_inner(&mut img, list, policy, scale, budget)?;
+    apply_opcode_list_inner(&mut img, list, policy, scale, &inner_budget)?;
     let max_f = f32::from(max_sample);
     samples.truncate(img.data.len());
     for (dst, &v) in samples.iter_mut().zip(&img.data) {
@@ -1336,18 +1366,25 @@ pub fn apply_opcode_list_rgba_f32(
     let rgb_len = px_u64
         .checked_mul(3)
         .ok_or_else(|| ImgError::overflow("opcode_list3_rgb_len", Some(px_u64), Some(3)))?;
+    let caller_bytes = px_u64
+        .checked_mul(16)
+        .ok_or_else(|| ImgError::overflow("opcode_list3_caller_bytes", Some(px_u64), Some(16)))?;
     let live = px_u64
         .checked_mul(28)
         .ok_or_else(|| ImgError::overflow("opcode_list3_live_bytes", Some(px_u64), Some(28)))?;
     budget.check_alloc_bytes(live)?;
-    let mut rgb = try_alloc_vec_cap::<f32>(rgb_len as usize, budget)?;
+    let inner_budget = ResourceBudget {
+        max_live_bytes: budget.max_live_bytes.saturating_sub(caller_bytes),
+        ..budget.clone()
+    };
+    let mut rgb = try_alloc_vec_cap::<f32>(rgb_len as usize, &inner_budget)?;
     for px in pixels.iter() {
         rgb.push(px[0]);
         rgb.push(px[1]);
         rgb.push(px[2]);
     }
     let mut img = OpcodeImage::new(width, height, 3, rgb)?;
-    apply_opcode_list_inner(&mut img, list, policy, 65535.0, budget)?;
+    apply_opcode_list_inner(&mut img, list, policy, 65535.0, &inner_budget)?;
     let out_px = (img.width as usize) * (img.height as usize);
     pixels.truncate(out_px);
     for (dst, c) in pixels.iter_mut().zip(img.data.as_chunks::<3>().0) {
@@ -1444,13 +1481,14 @@ struct RadialFrame {
     inv_m: f64,
 }
 
+#[inline]
+fn valid_optical_center(cx: f64, cy: f64) -> bool {
+    cx.is_finite() && cy.is_finite() && (0.0..=1.0).contains(&cx) && (0.0..=1.0).contains(&cy)
+}
+
 impl RadialFrame {
     fn new(width: u32, height: u32, cx: f64, cy: f64, label: &str) -> ImgResult<Self> {
-        if !cx.is_finite()
-            || !cy.is_finite()
-            || !(0.0..=1.0).contains(&cx)
-            || !(0.0..=1.0).contains(&cy)
-        {
+        if !valid_optical_center(cx, cy) {
             return Err(ImgError::malformed(
                 format!("DNG {label} optical center must be finite and in [0.0, 1.0]"),
                 None,
@@ -1737,6 +1775,10 @@ fn apply_fix_bad_pixels_list(
             any_bad = true;
         }
     }
+    let px = w * h;
+    let px_u64 = px as u64;
+    let mut total_rect_area = 0u64;
+    let mut covers_full_frame = false;
     for &[top, left, bottom, right] in rects {
         if top >= bottom || left >= right {
             return Err(ImgError::malformed(
@@ -1744,15 +1786,85 @@ fn apply_fix_bad_pixels_list(
                 None,
             ));
         }
-        let y0 = top.min(img.height) as usize;
-        let y1 = bottom.min(img.height) as usize;
-        let x0 = left.min(img.width) as usize;
-        let x1 = right.min(img.width) as usize;
+        let y0 = top.min(img.height);
+        let y1 = bottom.min(img.height);
+        let x0 = left.min(img.width);
+        let x1 = right.min(img.width);
         if x0 < x1 && y0 < y1 {
-            for y in y0..y1 {
-                mask[y * w + x0..y * w + x1].fill(1);
+            if x0 == 0 && y0 == 0 && x1 == img.width && y1 == img.height {
+                covers_full_frame = true;
             }
-            any_bad = true;
+            let area = u64::from(x1 - x0).saturating_mul(u64::from(y1 - y0));
+            total_rect_area = total_rect_area.saturating_add(area);
+        }
+    }
+    if covers_full_frame {
+        mask.fill(1);
+        any_bad = true;
+    } else if total_rect_area > px_u64 {
+        // O(R + W*H) 2D difference array prevents quadratic/cubic memset storms from
+        // heavily overlapping near-full-frame rectangles.
+        if rects.len() > i32::MAX as usize {
+            return Err(ImgError::overflow(
+                "dng_bad_pixel_rect_count",
+                Some(rects.len() as u64),
+                None,
+            ));
+        }
+        let diff_bytes = px_u64
+            .checked_mul(4)
+            .ok_or_else(|| ImgError::overflow("dng_bad_pixel_diff_bytes", Some(px_u64), Some(4)))?;
+        let diff_live = live
+            .checked_add(diff_bytes)
+            .ok_or_else(|| ImgError::overflow("dng_bad_pixel_diff_live", None, None))?;
+        budget.check_alloc_bytes(diff_live)?;
+        let mut diff = try_alloc_vec_filled(px, 0i32, budget)?;
+        for &[top, left, bottom, right] in rects {
+            let y0 = top.min(img.height) as usize;
+            let y1 = bottom.min(img.height) as usize;
+            let x0 = left.min(img.width) as usize;
+            let x1 = right.min(img.width) as usize;
+            if x0 < x1 && y0 < y1 {
+                diff[y0 * w + x0] += 1;
+                if x1 < w {
+                    diff[y0 * w + x1] -= 1;
+                }
+                if y1 < h {
+                    diff[y1 * w + x0] -= 1;
+                    if x1 < w {
+                        diff[y1 * w + x1] += 1;
+                    }
+                }
+            }
+        }
+        for y in 0..h {
+            let row = y * w;
+            let mut run = 0i32;
+            for x in 0..w {
+                let mut v = diff[row + x];
+                if y > 0 {
+                    v += diff[row - w + x];
+                }
+                diff[row + x] = v;
+                run += v;
+                if run > 0 {
+                    mask[row + x] = 1;
+                    any_bad = true;
+                }
+            }
+        }
+    } else if total_rect_area > 0 {
+        for &[top, left, bottom, right] in rects {
+            let y0 = top.min(img.height) as usize;
+            let y1 = bottom.min(img.height) as usize;
+            let x0 = left.min(img.width) as usize;
+            let x1 = right.min(img.width) as usize;
+            if x0 < x1 && y0 < y1 {
+                for y in y0..y1 {
+                    mask[y * w + x0..y * w + x1].fill(1);
+                }
+                any_bad = true;
+            }
         }
     }
     if !any_bad {
@@ -1951,9 +2063,13 @@ fn apply_map_polynomial(
     Ok(())
 }
 
-fn apply_gain_map(img: &mut OpcodeImage, gm: &GainMapOpcode) -> ImgResult<()> {
-    gm.area
-        .validate_for_image(img.width, img.height, img.planes)?;
+fn validate_gain_map_layout(
+    gm: &GainMapOpcode,
+    width: u32,
+    height: u32,
+    num_planes: u32,
+) -> ImgResult<()> {
+    gm.area.validate_for_image(width, height, num_planes)?;
     if gm.map_points_v == 0
         || gm.map_points_h == 0
         || (gm.map_planes != 1 && gm.map_planes != gm.area.planes)
@@ -1984,6 +2100,11 @@ fn apply_gain_map(img: &mut OpcodeImage, gm: &GainMapOpcode) -> ImgResult<()> {
             None,
         ));
     }
+    Ok(())
+}
+
+fn apply_gain_map(img: &mut OpcodeImage, gm: &GainMapOpcode) -> ImgResult<()> {
+    validate_gain_map_layout(gm, img.width, img.height, img.planes)?;
 
     if gm.gains.iter().any(|&g| !g.is_finite() || g < 0.0) {
         return Err(ImgError::malformed(

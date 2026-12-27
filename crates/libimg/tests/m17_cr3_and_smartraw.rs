@@ -1138,3 +1138,118 @@ fn cr3_malformed_and_unsupported_boundaries() {
         .is_err()
     );
 }
+
+#[test]
+fn cr3_wave2_hardening_tile_budget_cmt3_and_short_rice_band() {
+    // 1. decode_region subtracts compressed tile_size (and includes 8 * tile_h wavelet col scratch)
+    // from max_live_bytes.
+    let opts = Cr3Opts {
+        width: 16,
+        height: 16,
+        tile_w: 16,
+        tile_h: 16,
+        levels: 1,
+        ..Cr3Opts::default()
+    };
+    let samples: Vec<u16> = (0..256).map(|i| ((i * 37) & 0x3fff) as u16).collect();
+    let crx = encode_crx_payload(&samples, &opts);
+    let tile_size = u64::from(u32::from_be_bytes([crx[8], crx[9], crx[10], crx[11]]));
+    assert!(tile_size > 0);
+    let bytes = build_cr3(&samples, &opts);
+    let px = 16u64 * 16;
+    let out_plus_scratch = px * 2 + px * 14 + 8 * 16;
+    // Exact out + scratch (omitting live compressed tile_bytes) must be rejected.
+    let err = decode_camera_raw(
+        &bytes,
+        &ResourceBudget {
+            max_live_bytes: out_plus_scratch,
+            ..ResourceBudget::default()
+        },
+    )
+    .expect_err("must reject when max_live_bytes omits live compressed tile_size");
+    assert!(
+        matches!(err, ImgError::BudgetExceeded { .. }),
+        "got {err:?}"
+    );
+    // One byte short of out + scratch + tile_size must also fail; exact must succeed.
+    assert!(
+        decode_camera_raw(
+            &bytes,
+            &ResourceBudget {
+                max_live_bytes: out_plus_scratch + tile_size - 1,
+                ..ResourceBudget::default()
+            },
+        )
+        .is_err()
+    );
+    let ok = decode_camera_raw(
+        &bytes,
+        &ResourceBudget {
+            max_live_bytes: out_plus_scratch + tile_size,
+            ..ResourceBudget::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.mosaic.samples, samples);
+
+    // 2. CMT3 (Canon MakerNote namespace) must not populate TIFF Make/Model/Orientation tags.
+    let cmt3_collide = bmff_box(
+        b"CMT3",
+        &build_tiff_le(&[
+            (0x010F, 2, 10, b"FakeMaker\0".to_vec()),
+            (0x0110, 2, 10, b"FakeModel\0".to_vec()),
+            (0x0112, 3, 1, 6u16.to_le_bytes().to_vec()),
+        ]),
+    );
+    let bytes_cmt3 = build_cr3(
+        &samples,
+        &Cr3Opts {
+            cmt_boxes: vec![cmt3_collide],
+            ..opts
+        },
+    );
+    let dec_cmt3 = decode_camera_raw(&bytes_cmt3, &ResourceBudget::default()).unwrap();
+    assert_eq!(dec_cmt3.metadata.make, None);
+    assert_eq!(dec_cmt3.metadata.model, None);
+    assert_eq!(dec_cmt3.metadata.orientation, None);
+
+    // 3. decode_rice_band rejects payloads shorter than 1 bit per sample before allocating.
+    let mut band = Vec::new();
+    band.extend_from_slice(&0xFF03u16.to_be_bytes());
+    band.extend_from_slice(&8u16.to_be_bytes());
+    band.extend_from_slice(&[0, 0, 0, 1]); // band 0, k=0, quant=1
+    band.extend_from_slice(&1u32.to_be_bytes()); // 1 byte = 8 bits < 64 samples
+    band.push(0xFF);
+    let mut plane = Vec::new();
+    plane.extend_from_slice(&0xFF02u16.to_be_bytes());
+    plane.extend_from_slice(&8u16.to_be_bytes());
+    plane.extend_from_slice(&[0, 0, 0, 0]);
+    plane.extend_from_slice(&(band.len() as u32).to_be_bytes());
+    plane.extend_from_slice(&band);
+    let mut tile = Vec::new();
+    tile.extend_from_slice(&0xFF01u16.to_be_bytes());
+    tile.extend_from_slice(&8u16.to_be_bytes());
+    tile.extend_from_slice(&[0, 0, 0, 0]);
+    tile.extend_from_slice(&(plane.len() as u32).to_be_bytes());
+    tile.extend_from_slice(&plane);
+    let short_cr3 = build_cr3(
+        &[0u16; 64],
+        &Cr3Opts {
+            width: 8,
+            height: 8,
+            tile_w: 8,
+            tile_h: 8,
+            n_planes: 1,
+            enc_type: 0,
+            levels: 0,
+            sample_override: Some(tile),
+            ..Cr3Opts::default()
+        },
+    );
+    let short_err = decode_camera_raw(&short_cr3, &ResourceBudget::default())
+        .expect_err("1-byte subband for 64 samples must fail");
+    assert!(
+        short_err.to_string().contains("1 bit per sample"),
+        "got {short_err}"
+    );
+}

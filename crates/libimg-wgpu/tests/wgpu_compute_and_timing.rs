@@ -654,6 +654,7 @@ fn budget_enforcement_and_loud_no_adapter_failure() {
         backends: GpuBackendSelection::None,
         allow_fallback_adapter: true,
         enable_timestamp_query: false,
+        enable_mappable_primary_buffers: false,
     };
     assert!(matches!(
         probe_adapter(none_cfg).expect_err("GpuBackendSelection::None must fail loudly"),
@@ -669,6 +670,7 @@ fn budget_enforcement_and_loud_no_adapter_failure() {
             backends: GpuBackendSelection::Dx12,
             allow_fallback_adapter: false,
             enable_timestamp_query: false,
+            enable_mappable_primary_buffers: false,
         };
         let err = probe_adapter(cfg).expect_err("DX12 on Linux must fail loudly");
         assert!(

@@ -1297,3 +1297,457 @@ fn smartraw_highlight_recovery_denoise_and_full_develop() {
     assert!(dec.metadata.opcode_lists.is_empty());
     assert!(dec.metadata.camera_profile.is_none());
 }
+
+#[test]
+fn wave2_hardening_opcodes_dcp_and_smartraw_regressions() {
+    let budget = ResourceBudget::default();
+
+    // 1. FixBadPixelsList O(R + W*H) 2D diff array: 100_000 overlapping near-full-frame rects
+    // must match a single rect bit-for-bit and complete quickly without OOM/hang.
+    let (w, h) = (256u32, 256u32);
+    let mut base = vec![0.25f32; (w * h) as usize];
+    for y in 0..h as usize {
+        base[y * w as usize + (w as usize - 1)] = 0.75;
+        base[y * w as usize + (w as usize - 2)] = 0.1;
+    }
+    let single_list = OpcodeList {
+        entries: vec![entry(DngOpcode::FixBadPixelsList {
+            bayer_phase: 1,
+            points: vec![],
+            rects: vec![[0, 0, h, w - 1]],
+        })],
+    };
+    let burst_list = OpcodeList {
+        entries: vec![entry(DngOpcode::FixBadPixelsList {
+            bayer_phase: 1,
+            points: vec![],
+            rects: vec![[0, 0, h, w - 1]; 100_000],
+        })],
+    };
+    let mut img_single = OpcodeImage::new(w, h, 1, base.clone()).unwrap();
+    let mut img_burst = OpcodeImage::new(w, h, 1, base.clone()).unwrap();
+    apply_opcode_list(
+        &mut img_single,
+        &single_list,
+        OpcodePolicy::default(),
+        &budget,
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    apply_opcode_list(
+        &mut img_burst,
+        &burst_list,
+        OpcodePolicy::default(),
+        &budget,
+    )
+    .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(img_burst.data, img_single.data);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "100k overlapping rects took {elapsed:?}"
+    );
+    // Diff-array path must also reject inverted rects and enforce max_live_bytes (img + mask + diff = 9 B/px).
+    let tight_diff = ResourceBudget {
+        max_live_bytes: u64::from(w) * u64::from(h) * 6,
+        ..ResourceBudget::default()
+    };
+    let mut img_tight = OpcodeImage::new(w, h, 1, base).unwrap();
+    assert!(matches!(
+        apply_opcode_list(
+            &mut img_tight,
+            &burst_list,
+            OpcodePolicy::default(),
+            &tight_diff
+        ),
+        Err(ImgError::BudgetExceeded { .. })
+    ));
+    let mut mixed_rects = vec![[2, 2, 10, 10]; 8];
+    mixed_rects.push([0, 0, 16, 16]);
+    mixed_rects.push([5, 5, 5, 8]); // empty rect after full-frame rect must still fail
+    let bad_rect_list = OpcodeList {
+        entries: vec![entry(DngOpcode::FixBadPixelsList {
+            bayer_phase: 0,
+            points: vec![],
+            rects: mixed_rects,
+        })],
+    };
+    let mut img_bad = OpcodeImage::new(16, 16, 1, vec![0.5; 256]).unwrap();
+    assert!(
+        apply_opcode_list(
+            &mut img_bad,
+            &bad_rect_list,
+            OpcodePolicy::default(),
+            &budget
+        )
+        .is_err()
+    );
+    // Multi-rect non-trivial overlap parity (diff array vs single-pass union).
+    let overlap_rects = vec![[1, 1, 6, 6], [4, 4, 12, 12], [2, 8, 9, 15], [10, 0, 16, 5]];
+    let mut repeated_rects = Vec::new();
+    for _ in 0..10 {
+        repeated_rects.extend_from_slice(&overlap_rects);
+    }
+    let seed16: Vec<f32> = (0..256).map(|i| (i as f32) / 255.0).collect();
+    let mut img_a = OpcodeImage::new(16, 16, 1, seed16.clone()).unwrap();
+    let mut img_b = OpcodeImage::new(16, 16, 1, seed16).unwrap();
+    apply_opcode_list(
+        &mut img_a,
+        &OpcodeList {
+            entries: vec![entry(DngOpcode::FixBadPixelsList {
+                bayer_phase: 2,
+                points: vec![[14, 14]],
+                rects: overlap_rects,
+            })],
+        },
+        OpcodePolicy::default(),
+        &budget,
+    )
+    .unwrap();
+    apply_opcode_list(
+        &mut img_b,
+        &OpcodeList {
+            entries: vec![entry(DngOpcode::FixBadPixelsList {
+                bayer_phase: 2,
+                points: vec![[14, 14]],
+                rects: repeated_rects,
+            })],
+        },
+        OpcodePolicy::default(),
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(img_a.data, img_b.data);
+
+    // 2. Sub-allocation max_live_bytes subtraction in apply_opcode_list_rgba_f32 (40 B/px)
+    // and apply_opcode_list_raw_u16 (10 B/px).
+    let warp_list = OpcodeList {
+        entries: vec![entry(DngOpcode::WarpRectilinear {
+            coeffs: vec![[1.0, 0.05, 0.0, 0.0, 0.0, 0.0]],
+            cx: 0.5,
+            cy: 0.5,
+        })],
+    };
+    let (sw, sh) = (16u32, 16u32);
+    let spx = u64::from(sw) * u64::from(sh);
+    let mut rgba = vec![[0.2, 0.4, 0.6, 1.0]; spx as usize];
+    let err_rgba = apply_opcode_list_rgba_f32(
+        sw,
+        sh,
+        &mut rgba,
+        &warp_list,
+        OpcodePolicy::default(),
+        &ResourceBudget {
+            max_live_bytes: 30 * spx,
+            ..ResourceBudget::default()
+        },
+    )
+    .expect_err("30 B/px must reject 40 B/px live RGBA+RGB+warp scratch");
+    assert!(matches!(
+        err_rgba,
+        ImgError::BudgetExceeded {
+            kind: libimg_core::BudgetKind::LiveBytes,
+            ..
+        }
+    ));
+    apply_opcode_list_rgba_f32(
+        sw,
+        sh,
+        &mut rgba,
+        &warp_list,
+        OpcodePolicy::default(),
+        &ResourceBudget {
+            max_live_bytes: 40 * spx,
+            ..ResourceBudget::default()
+        },
+    )
+    .unwrap();
+
+    let mut raw16 = vec![1000u16; spx as usize];
+    let err_raw = apply_opcode_list_raw_u16(
+        sw,
+        sh,
+        65535,
+        &mut raw16,
+        &warp_list,
+        OpcodePolicy::default(),
+        &ResourceBudget {
+            max_live_bytes: 9 * spx,
+            ..ResourceBudget::default()
+        },
+    )
+    .expect_err("9 B/px must reject 10 B/px live u16+f32+warp scratch");
+    assert!(matches!(
+        err_raw,
+        ImgError::BudgetExceeded {
+            kind: libimg_core::BudgetKind::LiveBytes,
+            ..
+        }
+    ));
+    apply_opcode_list_raw_u16(
+        sw,
+        sh,
+        65535,
+        &mut raw16,
+        &warp_list,
+        OpcodePolicy::default(),
+        &ResourceBudget {
+            max_live_bytes: 10 * spx,
+            ..ResourceBudget::default()
+        },
+    )
+    .unwrap();
+
+    // 3. read_and_parse_opcode_tag enforces max_chunk_bytes and pre-alloc check_bytes_read.
+    let big_gm = OpcodeList {
+        entries: vec![entry(DngOpcode::GainMap(GainMapOpcode {
+            area: full_area(8, 8, 1),
+            map_points_v: 16,
+            map_points_h: 16,
+            map_spacing_v: 1.0 / 15.0,
+            map_spacing_h: 1.0 / 15.0,
+            map_origin_v: 0.0,
+            map_origin_h: 0.0,
+            map_planes: 1,
+            gains: vec![1.0; 256], // 1024 B of gains + header > 1 KiB
+        }))],
+    };
+    let op_bytes = encode_opcode_list(&big_gm).unwrap();
+    assert!(op_bytes.len() > 1024 && op_bytes.len() < 4096);
+    let dng_with_op = build_custom_dng(
+        8,
+        8,
+        &[500u16; 64],
+        &[(51009, 7, op_bytes.len() as u32, op_bytes)],
+    );
+    let chunk_err = decode_dng(
+        &dng_with_op,
+        &ResourceBudget {
+            max_chunk_bytes: 512,
+            max_metadata_bytes: 4096,
+            ..ResourceBudget::default()
+        },
+    )
+    .expect_err("OpcodeList > max_chunk_bytes must fail");
+    assert!(matches!(
+        chunk_err,
+        ImgError::BudgetExceeded {
+            kind: libimg_core::BudgetKind::ChunkBytes,
+            ..
+        }
+    ));
+    let read_err = decode_dng(
+        &dng_with_op,
+        &ResourceBudget {
+            max_bytes_read: 512,
+            max_metadata_bytes: 4096,
+            ..ResourceBudget::default()
+        },
+    )
+    .expect_err("OpcodeList > max_bytes_read must fail");
+    assert!(matches!(
+        read_err,
+        ImgError::BudgetExceeded {
+            kind: libimg_core::BudgetKind::BytesRead,
+            ..
+        }
+    ));
+
+    // 4. is_identity_for rejects malformed directly-constructed ASTs (P3-2).
+    let invalid_ids = [
+        DngOpcode::WarpRectilinear {
+            coeffs: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            cx: 1.5,
+            cy: 0.5,
+        },
+        DngOpcode::FixVignetteRadial {
+            coeffs: [0.0; 5],
+            cx: 0.5,
+            cy: f64::NAN,
+        },
+        DngOpcode::FixBadPixelsList {
+            bayer_phase: 4,
+            points: vec![],
+            rects: vec![],
+        },
+        DngOpcode::GainMap(GainMapOpcode {
+            area: full_area(8, 8, 1),
+            map_points_v: 2,
+            map_points_h: 2,
+            map_spacing_v: 0.0,
+            map_spacing_h: 1.0,
+            map_origin_v: 0.0,
+            map_origin_h: 0.0,
+            map_planes: 1,
+            gains: vec![1.0; 4],
+        }),
+        DngOpcode::GainMap(GainMapOpcode {
+            area: full_area(8, 8, 1),
+            map_points_v: 2,
+            map_points_h: 2,
+            map_spacing_v: 1.0,
+            map_spacing_h: 1.0,
+            map_origin_v: f64::INFINITY,
+            map_origin_h: 0.0,
+            map_planes: 1,
+            gains: vec![1.0; 4],
+        }),
+        DngOpcode::GainMap(GainMapOpcode {
+            area: full_area(8, 8, 1),
+            map_points_v: 2,
+            map_points_h: 2,
+            map_spacing_v: 1.0,
+            map_spacing_h: 1.0,
+            map_origin_v: 0.0,
+            map_origin_h: 0.0,
+            map_planes: 1,
+            gains: vec![1.0; 3],
+        }),
+        DngOpcode::DeltaPerRow {
+            area: full_area(8, 6, 1),
+            deltas: vec![0.0; 5],
+        },
+        DngOpcode::DeltaPerColumn {
+            area: full_area(8, 6, 1),
+            deltas: vec![0.0; 6],
+        },
+        DngOpcode::ScalePerRow {
+            area: full_area(8, 6, 1),
+            scales: vec![1.0; 8],
+        },
+        DngOpcode::ScalePerColumn {
+            area: full_area(8, 6, 1),
+            scales: vec![1.0; 7],
+        },
+    ];
+    for op in invalid_ids {
+        assert!(!op.is_identity_for(8, 8, 1), "must reject {op:?}");
+        let mut img = OpcodeImage::new(8, 8, 1, vec![0.5; 64]).unwrap();
+        assert!(
+            apply_opcode_list(
+                &mut img,
+                &OpcodeList {
+                    entries: vec![entry(op.clone())],
+                },
+                OpcodePolicy::default(),
+                &budget,
+            )
+            .is_err(),
+            "apply must reject {op:?}"
+        );
+    }
+
+    // 5. denoise_cfa_plane(..., XTrans6x6, None) defaults to XTransPattern::STANDARD.
+    let (xw, xh) = (12u32, 12u32);
+    let mut xt_plane = Vec::with_capacity((xw * xh) as usize);
+    for y in 0..xh {
+        for x in 0..xw {
+            let ch = XTransPattern::STANDARD.channel_at(x, y).rgb_index();
+            xt_plane.push([0.9, 0.2, 0.5][ch]);
+        }
+    }
+    let mut xt_none = xt_plane.clone();
+    let mut xt_std = xt_plane.clone();
+    let dn = RawDenoiseParams {
+        impulse_threshold: 0.1,
+        luma_strength: 0.8,
+        ..RawDenoiseParams::default()
+    };
+    denoise_cfa_plane(
+        xw,
+        xh,
+        CfaPattern::XTrans6x6,
+        None,
+        &mut xt_none,
+        dn,
+        &budget,
+    )
+    .unwrap();
+    denoise_cfa_plane(
+        xw,
+        xh,
+        CfaPattern::XTrans6x6,
+        Some(&XTransPattern::STANDARD),
+        &mut xt_std,
+        dn,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(xt_none, xt_std);
+    // Constant per-channel X-Trans plane stays uncorrupted (not collapsed to green 0.2).
+    for (a, b) in xt_none.iter().zip(&xt_plane) {
+        assert!((a - b).abs() < 1e-6, "got {a}, expected {b}");
+    }
+
+    // 6. HsvLutEncoding::Srgb is continuous across v = 1.0 for vs != 1.0.
+    for vs in [0.0f32, 0.5, 0.8, 1.0, 1.2] {
+        let lut = HsvLut {
+            hue_divs: 1,
+            sat_divs: 2,
+            val_divs: 1,
+            encoding: HsvLutEncoding::Srgb,
+            data: vec![[0.0, 1.0, vs]; 2],
+        };
+        let at_one = lut.apply_rgb([1.0, 0.5, 0.5]);
+        let above = lut.apply_rgb([1.0001, 0.50005, 0.50005]);
+        for c in 0..3 {
+            assert!(
+                (above[c] - at_one[c]).abs() < 5e-4,
+                "vs={vs} c={c}: at_one={at_one:?} above={above:?}"
+            );
+        }
+        let above_same_gb = lut.apply_rgb([1.0001, 0.5, 0.5]);
+        assert!(
+            (above_same_gb[0] - at_one[0]).abs() < 5e-4,
+            "vs={vs}: at_one={at_one:?} above_same_gb={above_same_gb:?}"
+        );
+    }
+
+    // 7. HighlightRecoveryMode::Clip +Inf stays finite (no Inf * 0.0 = NaN), and
+    // ColorRatio/Lch post-blend stays >= clip[c] on clipped channels (P3-3).
+    for strength in [0.5f32, 1.0] {
+        let mut px = [[f32::INFINITY, 0.5, f32::NAN, 1.0]];
+        recover_highlights_rgba_f32(
+            1,
+            1,
+            &mut px,
+            [2.0, 1.0, 1.5],
+            HighlightRecoveryParams {
+                mode: HighlightRecoveryMode::Clip,
+                threshold: 0.98,
+                strength,
+            },
+        )
+        .unwrap();
+        assert!(px[0].iter().all(|v| v.is_finite()), "got {:?}", px[0]);
+        assert_eq!(px[0][0], 0.98);
+    }
+    let clip_thr = 0.98f32;
+    let wb = [2.0f32, 1.0, 1.5];
+    for mode in [
+        HighlightRecoveryMode::ColorRatio,
+        HighlightRecoveryMode::Lch,
+    ] {
+        for strength in [0.1f32, 0.3, 0.7, 0.9, 1.0] {
+            let mut px = [[0.5, clip_thr, 0.5, 1.0]];
+            recover_highlights_rgba_f32(
+                1,
+                1,
+                &mut px,
+                wb,
+                HighlightRecoveryParams {
+                    mode,
+                    threshold: clip_thr,
+                    strength,
+                },
+            )
+            .unwrap();
+            assert!(
+                px[0][1] >= wb[1] * clip_thr,
+                "mode={mode:?} s={strength}: {} < {}",
+                px[0][1],
+                wb[1] * clip_thr
+            );
+        }
+    }
+}

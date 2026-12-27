@@ -23,6 +23,7 @@ wgpu.workspace = true
 
 [dev-dependencies]
 libimg-hal.workspace = true
+naga = { workspace = true, features = ["msl-out"] }
 
 [lints]
 workspace = true

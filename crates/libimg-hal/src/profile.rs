@@ -1,0 +1,1315 @@
+//! Modular, dynamically probed [`TargetCapabilities`] and capability-derived [`TuningProfile`].
+//!
+//! All tuning decisions are derived purely from runtime-probed hardware capabilities
+//! (ISA feature flags, cacheline and L1D/L2 sizes, performance vs. efficiency core
+//! topology, system memory, and optional GPU adapter metadata) rather than hardcoded
+//! processor-model lookup tables. Probing is `#![forbid(unsafe_code)]`, cached once per
+//! process via [`std::sync::OnceLock`], and falls back gracefully inside sandboxes,
+//! containers, and `wasm32`.
+
+use std::sync::OnceLock;
+
+use libimg_core::{ImgError, ImgResult};
+use serde::{Deserialize, Serialize};
+
+use crate::cpu::{CpuCapabilities, SimdLevel};
+
+/// Default L1D-resident RGBA `f32` chunk size (`1024` pixels = `16 KiB`).
+pub const DEFAULT_L1_BLOCK_ELEMS: usize = 1024;
+
+/// Maximum accepted [`TuningProfile::tile_edge`] and [`TuningProfile::strip_height`].
+pub const MAX_TUNING_TILE_EDGE: u32 = 4096;
+
+/// Maximum accepted [`TuningProfile::l1_block_elems`] (`1 Mi` RGBA `f32` pixels).
+pub const MAX_TUNING_L1_BLOCK_ELEMS: usize = 1 << 20;
+
+/// Maximum accepted 2D GPU workgroup invocation product (`x * y`).
+pub const MAX_TUNING_WORKGROUP_INVOCATIONS: u32 = 4096;
+
+/// Baseline WebGPU guaranteed compute workgroup shared-memory budget (`16 KiB`).
+pub const BASELINE_WORKGROUP_STORAGE_BYTES: u32 = 16_384;
+
+const RGBA_F32_BYTES: usize = 16;
+
+/// Fine-grained CPU ISA feature flags probed safely at runtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CpuIsaFeatures {
+    // x86_64
+    pub sse42: bool,
+    pub avx2: bool,
+    pub fma: bool,
+    pub f16c: bool,
+    pub avx512f: bool,
+    // aarch64
+    pub neon: bool,
+    pub fp16: bool,
+    pub dotprod: bool,
+    pub i8mm: bool,
+    pub sme: bool,
+    pub crc: bool,
+    pub sve2: bool,
+    // wasm32
+    pub wasm_simd128: bool,
+}
+
+impl CpuIsaFeatures {
+    /// Probe ISA features supported by the current target using stable `std::arch`
+    /// intrinsics (plus OS-reported `sme` on `aarch64` Linux/macOS via
+    /// [`TargetCapabilities::detect`]).
+    pub fn detect_std_arch() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self {
+                sse42: std::arch::is_x86_feature_detected!("sse4.2"),
+                avx2: std::arch::is_x86_feature_detected!("avx2"),
+                fma: std::arch::is_x86_feature_detected!("fma"),
+                f16c: std::arch::is_x86_feature_detected!("f16c"),
+                avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+                ..Self::default()
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self {
+                neon: std::arch::is_aarch64_feature_detected!("neon"),
+                fp16: std::arch::is_aarch64_feature_detected!("fp16"),
+                dotprod: std::arch::is_aarch64_feature_detected!("dotprod"),
+                i8mm: std::arch::is_aarch64_feature_detected!("i8mm"),
+                // `is_aarch64_feature_detected!("sme")` is unstable on stable Rust;
+                // populated from OS `sysctl` (macOS) or `/proc/cpuinfo` (Linux).
+                sme: false,
+                crc: std::arch::is_aarch64_feature_detected!("crc"),
+                sve2: std::arch::is_aarch64_feature_detected!("sve2"),
+                ..Self::default()
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                wasm_simd128: cfg!(target_feature = "simd128"),
+                ..Self::default()
+            }
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )))]
+        {
+            Self::default()
+        }
+    }
+
+    /// Map fine-grained ISA flags to the coarse [`CpuCapabilities`] summary token.
+    pub const fn to_cpu_capabilities(self) -> CpuCapabilities {
+        if self.avx512f {
+            CpuCapabilities {
+                level: SimdLevel::Avx512,
+                has_fma: self.fma,
+                vector_lanes_f32: 16,
+            }
+        } else if self.avx2 && self.fma {
+            CpuCapabilities {
+                level: SimdLevel::Avx2Fma,
+                has_fma: true,
+                vector_lanes_f32: 8,
+            }
+        } else if self.sse42 {
+            CpuCapabilities {
+                level: SimdLevel::Sse42,
+                has_fma: false,
+                vector_lanes_f32: 4,
+            }
+        } else if self.sve2 {
+            CpuCapabilities {
+                level: SimdLevel::Sve2,
+                has_fma: true,
+                vector_lanes_f32: 8,
+            }
+        } else if self.neon {
+            CpuCapabilities {
+                level: SimdLevel::Neon,
+                has_fma: true,
+                vector_lanes_f32: 4,
+            }
+        } else if self.wasm_simd128 {
+            CpuCapabilities {
+                level: SimdLevel::WasmSimd128,
+                has_fma: false,
+                vector_lanes_f32: 4,
+            }
+        } else {
+            CpuCapabilities::scalar()
+        }
+    }
+
+    /// Returns `true` when 8-bit integer dot-product or matrix-multiply SIMD is present.
+    #[inline]
+    pub const fn has_wide_int_dot(self) -> bool {
+        self.dotprod || self.i8mm
+    }
+}
+
+/// CPU core topology, cache hierarchy, and host memory capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuTopology {
+    /// Total logical hardware threads available (`>= 1`).
+    pub logical_cores: usize,
+    /// Total physical cores when known (falls back to `logical_cores`, `>= 1`).
+    pub physical_cores: usize,
+    /// Performance-tier (P-core) logical threads (`== logical_cores` on homogeneous CPUs).
+    pub performance_cores: usize,
+    /// Efficiency-tier (E-core) logical threads (`0` on homogeneous CPUs).
+    pub efficiency_cores: usize,
+    /// L1 data cache coherency line size in bytes (typically `64` or `128`).
+    pub cacheline_bytes: usize,
+    /// Performance-core L1 data cache size in bytes, if probed.
+    pub l1d_cache_bytes: Option<u64>,
+    /// Performance-core L2 cache size in bytes, if probed.
+    pub l2_cache_bytes: Option<u64>,
+    /// Total host physical memory in bytes, if probed.
+    pub system_memory_bytes: Option<u64>,
+}
+
+impl Default for CpuTopology {
+    fn default() -> Self {
+        Self::portable(1)
+    }
+}
+
+impl CpuTopology {
+    /// Construct a homogeneous fallback topology with architecture-default cacheline size.
+    pub const fn portable(logical_cores: usize) -> Self {
+        let cores = if logical_cores == 0 { 1 } else { logical_cores };
+        Self {
+            logical_cores: cores,
+            physical_cores: cores,
+            performance_cores: cores,
+            efficiency_cores: 0,
+            cacheline_bytes: default_cacheline_bytes(),
+            l1d_cache_bytes: None,
+            l2_cache_bytes: None,
+            system_memory_bytes: None,
+        }
+    }
+
+    /// Returns `true` when both performance and efficiency core tiers are present.
+    #[inline]
+    pub const fn is_hybrid(&self) -> bool {
+        self.performance_cores > 0 && self.efficiency_cores > 0
+    }
+}
+
+/// GPU host/device memory architecture classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryArchitecture {
+    /// Shared CPU/GPU physical memory (e.g. Apple Silicon Metal or integrated SoC GPU).
+    Unified,
+    /// Separate device VRAM connected over an interconnect (e.g. PCIe discrete GPU).
+    #[default]
+    Discrete,
+    /// CPU-executed software rasterizer/compute fallback (e.g. Mesa Lavapipe).
+    Software,
+}
+
+/// Optional GPU adapter capability metadata supplied to [`TargetCapabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuCapabilities {
+    pub memory_architecture: MemoryArchitecture,
+    /// True for Apple GPU / Metal adapters (32-wide SIMDgroup, tile-based unified memory).
+    pub is_apple_gpu: bool,
+    /// Hint indicating hardware dynamic register/threadgroup memory caching (e.g. Apple9+).
+    pub supports_dynamic_caching: bool,
+    /// True when the adapter supports directly host-mappable primary `STORAGE` buffers.
+    pub supports_mappable_primary_buffers: bool,
+    /// True when the adapter supports hardware GPU timestamp queries.
+    pub supports_timestamp_query: bool,
+    /// Maximum compute workgroup dimensions `[x, y, z]`.
+    pub max_workgroup_size: [u32; 3],
+    /// Maximum total invocations per compute workgroup.
+    pub max_workgroup_invocations: u32,
+    /// Maximum `var<workgroup>` / threadgroup shared-memory bytes per workgroup.
+    pub max_workgroup_storage_bytes: u32,
+    /// Optional GPU core / compute-unit count when reported by the platform.
+    pub core_count: Option<u32>,
+    /// Optional unified memory pool size in bytes (for [`MemoryArchitecture::Unified`]).
+    pub unified_memory_bytes: Option<u64>,
+    /// Optional maximum single GPU buffer allocation in bytes.
+    pub max_buffer_bytes: Option<u64>,
+}
+
+impl Default for GpuCapabilities {
+    fn default() -> Self {
+        Self {
+            memory_architecture: MemoryArchitecture::Discrete,
+            is_apple_gpu: false,
+            supports_dynamic_caching: false,
+            supports_mappable_primary_buffers: false,
+            supports_timestamp_query: false,
+            max_workgroup_size: [256, 256, 64],
+            max_workgroup_invocations: 256,
+            max_workgroup_storage_bytes: BASELINE_WORKGROUP_STORAGE_BYTES,
+            core_count: None,
+            unified_memory_bytes: None,
+            max_buffer_bytes: None,
+        }
+    }
+}
+
+/// Combined CPU ISA, topology, and optional GPU capability snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetCapabilities {
+    pub cpu: CpuCapabilities,
+    pub isa: CpuIsaFeatures,
+    pub topology: CpuTopology,
+    pub gpu: Option<GpuCapabilities>,
+}
+
+impl Default for TargetCapabilities {
+    fn default() -> Self {
+        Self::detect()
+    }
+}
+
+impl TargetCapabilities {
+    /// Return the process-cached runtime-probed host [`TargetCapabilities`] (`gpu: None`).
+    ///
+    /// Never fails or panics in restricted sandboxes or containers.
+    pub fn detect() -> Self {
+        static CACHED: OnceLock<TargetCapabilities> = OnceLock::new();
+        *CACHED.get_or_init(Self::probe_uncached)
+    }
+
+    /// Perform a fresh runtime probe of CPU ISA features and OS topology (`gpu: None`).
+    pub fn probe_uncached() -> Self {
+        let mut isa = CpuIsaFeatures::detect_std_arch();
+        let fallback_logical = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+
+        #[cfg(target_os = "macos")]
+        let topology = {
+            let (topo, hints) = probe_macos_sysctl(fallback_logical);
+            #[cfg(target_arch = "aarch64")]
+            {
+                isa.fp16 |= hints.fp16;
+                isa.dotprod |= hints.dotprod;
+                isa.i8mm |= hints.i8mm;
+                isa.sme |= hints.sme;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = (hints.fp16, hints.dotprod, hints.i8mm, hints.sme);
+            topo
+        };
+
+        #[cfg(target_os = "linux")]
+        let topology = {
+            #[cfg(target_arch = "aarch64")]
+            if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
+                isa.sme |= parse_linux_cpuinfo_has_feature(&cpuinfo, "sme");
+            }
+            probe_linux_topology(fallback_logical)
+        };
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let topology = CpuTopology::portable(fallback_logical);
+
+        // Keep `isa` mutable binding used cleanly on non-aarch64 targets.
+        let _ = &mut isa;
+        let cpu = isa.to_cpu_capabilities();
+        Self {
+            cpu,
+            isa,
+            topology,
+            gpu: None,
+        }
+    }
+
+    /// Zero-syscall deterministic scalar/single-thread baseline capability snapshot.
+    pub const fn portable_default() -> Self {
+        Self {
+            cpu: CpuCapabilities::scalar(),
+            isa: CpuIsaFeatures {
+                sse42: false,
+                avx2: false,
+                fma: false,
+                f16c: false,
+                avx512f: false,
+                neon: false,
+                fp16: false,
+                dotprod: false,
+                i8mm: false,
+                sme: false,
+                crc: false,
+                sve2: false,
+                wasm_simd128: false,
+            },
+            topology: CpuTopology::portable(1),
+            gpu: None,
+        }
+    }
+
+    /// Attach GPU adapter metadata to this capability snapshot.
+    #[must_use]
+    #[inline]
+    pub const fn with_gpu(mut self, gpu: GpuCapabilities) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
+    /// Clear any attached GPU adapter metadata.
+    #[must_use]
+    #[inline]
+    pub const fn without_gpu(mut self) -> Self {
+        self.gpu = None;
+        self
+    }
+}
+
+/// Modular CPU/GPU execution tuning parameters derived from [`TargetCapabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningProfile {
+    /// Preferred square tile edge in pixels (e.g. `64` or `128`).
+    pub tile_edge: u32,
+    /// Preferred streaming/parallel strip height in rows (e.g. `32`, `64`, or `128`).
+    pub strip_height: u32,
+    /// L1D-resident chunk length in RGBA `f32` pixels for multi-stage pointwise passes.
+    pub l1_block_elems: usize,
+    /// Preferred worker thread count (favors P-cores on hybrid topologies to avoid
+    /// E-core tail-latency stragglers on synchronous tile barriers).
+    pub preferred_cpu_threads: usize,
+    /// Preferred 2D GPU compute workgroup dimensions `[x, y]`, clamped to adapter limits.
+    pub gpu_workgroup_2d: [u32; 2],
+    /// Recommended per-workgroup shared/threadgroup memory budget in bytes.
+    pub gpu_workgroup_storage_budget_bytes: u32,
+    /// Minimum image pixel count above which GPU offload is preferred (`u64::MAX` disables).
+    pub gpu_crossover_pixels: u64,
+    /// True when unified-memory zero-copy (`MAPPABLE_PRIMARY_BUFFERS`) staging is preferred.
+    pub zero_copy_preferred: bool,
+    /// Optional recommended GPU working-set memory budget in bytes.
+    pub gpu_memory_budget_bytes: Option<u64>,
+}
+
+impl Default for TuningProfile {
+    fn default() -> Self {
+        Self::portable_default()
+    }
+}
+
+/// Explicit per-field overrides applied to a [`TuningProfile`] via
+/// [`TuningProfile::with_overrides`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningOverrides {
+    pub tile_edge: Option<u32>,
+    pub strip_height: Option<u32>,
+    pub l1_block_elems: Option<usize>,
+    pub preferred_cpu_threads: Option<usize>,
+    pub gpu_workgroup_2d: Option<[u32; 2]>,
+    pub gpu_workgroup_storage_budget_bytes: Option<u32>,
+    pub gpu_crossover_pixels: Option<u64>,
+    pub zero_copy_preferred: Option<bool>,
+    pub gpu_memory_budget_bytes: Option<Option<u64>>,
+}
+
+impl TuningProfile {
+    /// Zero-syscall default profile matching legacy [`crate::CpuBackend::new`] behavior
+    /// (`tile_edge = 64`, `strip_height = 64`, `l1_block_elems = 1024`).
+    pub const fn portable_default() -> Self {
+        Self {
+            tile_edge: 64,
+            strip_height: 64,
+            l1_block_elems: DEFAULT_L1_BLOCK_ELEMS,
+            preferred_cpu_threads: 1,
+            gpu_workgroup_2d: [16, 16],
+            gpu_workgroup_storage_budget_bytes: BASELINE_WORKGROUP_STORAGE_BYTES,
+            gpu_crossover_pixels: u64::MAX,
+            zero_copy_preferred: false,
+            gpu_memory_budget_bytes: None,
+        }
+    }
+
+    /// Derive a validated [`TuningProfile`] strictly from probed [`TargetCapabilities`].
+    pub fn for_capabilities(caps: &TargetCapabilities) -> Self {
+        let topo = &caps.topology;
+        let cacheline = sanitize_cacheline(topo.cacheline_bytes);
+        let is_wasm = caps.cpu.level == SimdLevel::WasmSimd128 || cfg!(target_arch = "wasm32");
+        let is_scalar = caps.cpu.level == SimdLevel::Scalar;
+        let wide_cache = cacheline >= 128
+            && (topo.l1d_cache_bytes.is_some_and(|b| b >= 128 * 1024)
+                || topo.l2_cache_bytes.is_some_and(|b| b >= 4 * 1024 * 1024));
+        let large_l1 = topo.l1d_cache_bytes.is_some_and(|b| b >= 128 * 1024);
+
+        let tile_edge = if is_wasm || is_scalar {
+            64
+        } else if wide_cache || (large_l1 && (caps.isa.sme || caps.isa.avx512f)) {
+            128
+        } else {
+            64
+        };
+
+        let strip_height = if is_wasm || is_scalar {
+            32
+        } else if wide_cache || large_l1 || caps.isa.sme || caps.isa.avx512f {
+            128
+        } else {
+            64
+        };
+
+        let align_elems = (cacheline / RGBA_F32_BYTES).max(4);
+        let raw_l1_elems = match topo.l1d_cache_bytes {
+            Some(l1d) if l1d > 0 => {
+                // Keep roughly half of L1D for the active RGBA f32 chunk, leaving room
+                // for LUTs, weights, and mask/alpha slabs.
+                let half_elems = (l1d / 2) / (RGBA_F32_BYTES as u64);
+                usize::try_from(half_elems).unwrap_or(4096).clamp(256, 4096)
+            }
+            _ if is_scalar => 512,
+            _ if cacheline >= 128 => 2048,
+            _ => DEFAULT_L1_BLOCK_ELEMS,
+        };
+        let l1_block_elems = ((raw_l1_elems / align_elems) * align_elems).max(64);
+
+        let logical = topo.logical_cores.max(1);
+        let preferred_cpu_threads = if cfg!(target_arch = "wasm32") {
+            1
+        } else if topo.is_hybrid() {
+            let p = topo.performance_cores.min(logical);
+            let e = topo.efficiency_cores.min(logical.saturating_sub(p));
+            if p >= 4 {
+                p
+            } else {
+                (p + e / 2).clamp(1, logical)
+            }
+        } else {
+            logical
+        };
+
+        let (
+            gpu_workgroup_2d,
+            gpu_workgroup_storage_budget_bytes,
+            gpu_crossover_pixels,
+            zero_copy_preferred,
+            gpu_memory_budget_bytes,
+        ) = match caps.gpu {
+            Some(gpu) => derive_gpu_tuning(&gpu, topo.system_memory_bytes),
+            None => (
+                [16, 16],
+                BASELINE_WORKGROUP_STORAGE_BYTES,
+                u64::MAX,
+                false,
+                None,
+            ),
+        };
+
+        Self {
+            tile_edge,
+            strip_height,
+            l1_block_elems,
+            preferred_cpu_threads,
+            gpu_workgroup_2d,
+            gpu_workgroup_storage_budget_bytes,
+            gpu_crossover_pixels,
+            zero_copy_preferred,
+            gpu_memory_budget_bytes,
+        }
+    }
+
+    /// Apply explicit [`TuningOverrides`] and validate the resulting profile.
+    pub fn with_overrides(mut self, overrides: TuningOverrides) -> ImgResult<Self> {
+        if let Some(v) = overrides.tile_edge {
+            self.tile_edge = v;
+        }
+        if let Some(v) = overrides.strip_height {
+            self.strip_height = v;
+        }
+        if let Some(v) = overrides.l1_block_elems {
+            self.l1_block_elems = v;
+        }
+        if let Some(v) = overrides.preferred_cpu_threads {
+            self.preferred_cpu_threads = v;
+        }
+        if let Some(v) = overrides.gpu_workgroup_2d {
+            self.gpu_workgroup_2d = v;
+        }
+        if let Some(v) = overrides.gpu_workgroup_storage_budget_bytes {
+            self.gpu_workgroup_storage_budget_bytes = v;
+        }
+        if let Some(v) = overrides.gpu_crossover_pixels {
+            self.gpu_crossover_pixels = v;
+        }
+        if let Some(v) = overrides.zero_copy_preferred {
+            self.zero_copy_preferred = v;
+        }
+        if let Some(v) = overrides.gpu_memory_budget_bytes {
+            self.gpu_memory_budget_bytes = v;
+        }
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validate that all tuning dimensions and counts are strictly positive and bounded.
+    pub fn validate(&self) -> ImgResult<()> {
+        if self.tile_edge == 0 || self.tile_edge > MAX_TUNING_TILE_EDGE {
+            return Err(ImgError::malformed(
+                format!(
+                    "TuningProfile.tile_edge must be in 1..={MAX_TUNING_TILE_EDGE}, got {}",
+                    self.tile_edge
+                ),
+                None,
+            ));
+        }
+        if self.strip_height == 0 || self.strip_height > MAX_TUNING_TILE_EDGE {
+            return Err(ImgError::malformed(
+                format!(
+                    "TuningProfile.strip_height must be in 1..={MAX_TUNING_TILE_EDGE}, got {}",
+                    self.strip_height
+                ),
+                None,
+            ));
+        }
+        if self.l1_block_elems == 0 || self.l1_block_elems > MAX_TUNING_L1_BLOCK_ELEMS {
+            return Err(ImgError::malformed(
+                format!(
+                    "TuningProfile.l1_block_elems must be in 1..={MAX_TUNING_L1_BLOCK_ELEMS}, got {}",
+                    self.l1_block_elems
+                ),
+                None,
+            ));
+        }
+        if self.preferred_cpu_threads == 0 {
+            return Err(ImgError::malformed(
+                "TuningProfile.preferred_cpu_threads must be >= 1",
+                None,
+            ));
+        }
+        let [wx, wy] = self.gpu_workgroup_2d;
+        let inv = wx.saturating_mul(wy);
+        if wx == 0 || wy == 0 || inv > MAX_TUNING_WORKGROUP_INVOCATIONS {
+            return Err(ImgError::malformed(
+                format!(
+                    "TuningProfile.gpu_workgroup_2d [{wx}, {wy}] must be non-zero with product <= {MAX_TUNING_WORKGROUP_INVOCATIONS}"
+                ),
+                None,
+            ));
+        }
+        if self.gpu_workgroup_storage_budget_bytes == 0 {
+            return Err(ImgError::malformed(
+                "TuningProfile.gpu_workgroup_storage_budget_bytes must be >= 1",
+                None,
+            ));
+        }
+        if let Some(0) = self.gpu_memory_budget_bytes {
+            return Err(ImgError::malformed(
+                "TuningProfile.gpu_memory_budget_bytes must be >= 1 when specified",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `pixels` meets or exceeds the GPU offload crossover threshold.
+    #[inline]
+    pub const fn should_prefer_gpu(&self, pixels: u64) -> bool {
+        self.gpu_crossover_pixels < u64::MAX && pixels >= self.gpu_crossover_pixels
+    }
+}
+
+fn derive_gpu_tuning(
+    gpu: &GpuCapabilities,
+    system_memory_bytes: Option<u64>,
+) -> ([u32; 2], u32, u64, bool, Option<u64>) {
+    let preferred_wg = match gpu.memory_architecture {
+        MemoryArchitecture::Software => [8, 8],
+        MemoryArchitecture::Unified if gpu.is_apple_gpu && gpu.supports_dynamic_caching => [32, 16],
+        MemoryArchitecture::Unified | MemoryArchitecture::Discrete => [16, 16],
+    };
+    let wg = clamp_workgroup_2d(
+        preferred_wg,
+        gpu.max_workgroup_size,
+        gpu.max_workgroup_invocations,
+    );
+
+    let storage_cap = if gpu.supports_dynamic_caching {
+        32_768
+    } else {
+        BASELINE_WORKGROUP_STORAGE_BYTES
+    };
+    let storage_budget = gpu.max_workgroup_storage_bytes.max(1).min(storage_cap);
+
+    let zero_copy = gpu.memory_architecture == MemoryArchitecture::Unified
+        && gpu.supports_mappable_primary_buffers;
+
+    let crossover = match gpu.memory_architecture {
+        MemoryArchitecture::Software => u64::MAX,
+        MemoryArchitecture::Unified => {
+            let mut base: u64 = if zero_copy { 262_144 } else { 524_288 };
+            if let Some(cores) = gpu.core_count {
+                if cores >= 32 {
+                    base /= 2;
+                } else if cores >= 16 {
+                    base = (base * 3) / 4;
+                } else if cores <= 8 {
+                    base = (base * 3) / 2;
+                }
+            }
+            if gpu.supports_dynamic_caching {
+                base = (base * 3) / 4;
+            }
+            base.clamp(65_536, 1_048_576)
+        }
+        MemoryArchitecture::Discrete => {
+            let mut base: u64 = 1_048_576;
+            if let Some(cores) = gpu.core_count {
+                if cores >= 64 {
+                    base = 524_288;
+                } else if cores >= 32 {
+                    base = 786_432;
+                }
+            }
+            base.clamp(524_288, 4_194_304)
+        }
+    };
+
+    let mem_budget = match gpu.memory_architecture {
+        MemoryArchitecture::Unified => {
+            let pool = gpu.unified_memory_bytes.or(system_memory_bytes);
+            match (pool.map(|m| m / 2), gpu.max_buffer_bytes) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
+        MemoryArchitecture::Discrete | MemoryArchitecture::Software => gpu.max_buffer_bytes,
+    }
+    .filter(|&b| b > 0);
+
+    (wg, storage_budget, crossover, zero_copy, mem_budget)
+}
+
+fn clamp_workgroup_2d(preferred: [u32; 2], max_size: [u32; 3], max_invocations: u32) -> [u32; 2] {
+    let max_x = max_size[0].max(1);
+    let max_y = max_size[1].max(1);
+    let max_inv = max_invocations.clamp(1, MAX_TUNING_WORKGROUP_INVOCATIONS);
+    let mut x = floor_pow2(preferred[0].min(max_x));
+    let mut y = floor_pow2(preferred[1].min(max_y));
+    while u64::from(x) * u64::from(y) > u64::from(max_inv) && (x > 1 || y > 1) {
+        if x >= y && x > 1 {
+            x /= 2;
+        } else {
+            y /= 2;
+        }
+    }
+    [x, y]
+}
+
+#[inline]
+const fn floor_pow2(v: u32) -> u32 {
+    if v <= 1 {
+        1
+    } else {
+        1u32 << (31 - v.leading_zeros())
+    }
+}
+
+#[inline]
+const fn default_cacheline_bytes() -> usize {
+    if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+        128
+    } else {
+        64
+    }
+}
+
+#[inline]
+const fn sanitize_cacheline(bytes: usize) -> usize {
+    if bytes >= 16 && bytes <= 512 && bytes.is_power_of_two() {
+        bytes
+    } else {
+        default_cacheline_bytes()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MacOsArmHints {
+    fp16: bool,
+    dotprod: bool,
+    i8mm: bool,
+    sme: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_sysctl(fallback_logical: usize) -> (CpuTopology, MacOsArmHints) {
+    const KEYS: &[&str] = &[
+        "hw.cachelinesize",
+        "hw.l1dcachesize",
+        "hw.l2cachesize",
+        "hw.memsize",
+        "hw.logicalcpu",
+        "hw.physicalcpu",
+        "hw.perflevel0.name",
+        "hw.perflevel0.logicalcpu",
+        "hw.perflevel0.l1dcachesize",
+        "hw.perflevel0.l2cachesize",
+        "hw.perflevel1.name",
+        "hw.perflevel1.logicalcpu",
+        "hw.perflevel2.name",
+        "hw.perflevel2.logicalcpu",
+        "hw.perflevel3.name",
+        "hw.perflevel3.logicalcpu",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_I8MM",
+        "hw.optional.arm.FEAT_SME",
+    ];
+    let Ok(output) = std::process::Command::new("/usr/sbin/sysctl")
+        .arg("-i")
+        .args(KEYS)
+        .output()
+    else {
+        return (
+            CpuTopology::portable(fallback_logical),
+            MacOsArmHints::default(),
+        );
+    };
+    if !output.status.success() {
+        return (
+            CpuTopology::portable(fallback_logical),
+            MacOsArmHints::default(),
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_macos_sysctl(&text, fallback_logical)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_sysctl(output: &str, fallback_logical: usize) -> (CpuTopology, MacOsArmHints) {
+    let mut logical: Option<usize> = None;
+    let mut physical: Option<usize> = None;
+    let mut cacheline: Option<usize> = None;
+    let mut l1d: Option<u64> = None;
+    let mut l2: Option<u64> = None;
+    let mut p0_l1d: Option<u64> = None;
+    let mut p0_l2: Option<u64> = None;
+    let mut memsize: Option<u64> = None;
+    let mut perf_counts = [0usize; 4];
+    let mut perf_is_eff: [Option<bool>; 4] = [None; 4];
+    let mut hints = MacOsArmHints::default();
+
+    for line in output.lines() {
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        match key {
+            "hw.logicalcpu" => logical = val.parse::<usize>().ok().filter(|&v| v > 0),
+            "hw.physicalcpu" => physical = val.parse::<usize>().ok().filter(|&v| v > 0),
+            "hw.cachelinesize" => cacheline = val.parse::<usize>().ok(),
+            "hw.l1dcachesize" => l1d = val.parse::<u64>().ok().filter(|&v| v > 0),
+            "hw.l2cachesize" => l2 = val.parse::<u64>().ok().filter(|&v| v > 0),
+            "hw.perflevel0.l1dcachesize" => p0_l1d = val.parse::<u64>().ok().filter(|&v| v > 0),
+            "hw.perflevel0.l2cachesize" => p0_l2 = val.parse::<u64>().ok().filter(|&v| v > 0),
+            "hw.memsize" => memsize = val.parse::<u64>().ok().filter(|&v| v > 0),
+            "hw.optional.arm.FEAT_FP16" => hints.fp16 = val == "1",
+            "hw.optional.arm.FEAT_DotProd" => hints.dotprod = val == "1",
+            "hw.optional.arm.FEAT_I8MM" => hints.i8mm = val == "1",
+            "hw.optional.arm.FEAT_SME" => hints.sme = val == "1",
+            _ => {
+                if let Some(rest) = key.strip_prefix("hw.perflevel")
+                    && let Some((idx_s, field)) = rest.split_once('.')
+                    && let Ok(idx) = idx_s.parse::<usize>()
+                    && idx < perf_counts.len()
+                {
+                    match field {
+                        "logicalcpu" => {
+                            if let Ok(n) = val.parse::<usize>() {
+                                perf_counts[idx] = n;
+                            }
+                        }
+                        "name" => {
+                            let lower = val.to_ascii_lowercase();
+                            if lower.contains("efficiency") {
+                                perf_is_eff[idx] = Some(true);
+                            } else if lower.contains("performance") || lower.contains("super") {
+                                perf_is_eff[idx] = Some(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut p_cores = 0usize;
+    let mut e_cores = 0usize;
+    for idx in 0..perf_counts.len() {
+        let count = perf_counts[idx];
+        if count == 0 {
+            continue;
+        }
+        let is_eff = perf_is_eff[idx].unwrap_or(idx > 0);
+        if is_eff {
+            e_cores = e_cores.saturating_add(count);
+        } else {
+            p_cores = p_cores.saturating_add(count);
+        }
+    }
+
+    let perf_sum = p_cores.saturating_add(e_cores);
+    let logical_cores = logical
+        .or_else(|| (perf_sum > 0).then_some(perf_sum))
+        .unwrap_or(fallback_logical)
+        .max(1);
+    let physical_cores = physical.unwrap_or(logical_cores).clamp(1, logical_cores);
+    let (performance_cores, efficiency_cores) = if p_cores > 0 && perf_sum == logical_cores {
+        (p_cores, e_cores)
+    } else if p_cores > 0 && p_cores <= logical_cores {
+        (p_cores, logical_cores - p_cores)
+    } else {
+        (logical_cores, 0)
+    };
+
+    let topo = CpuTopology {
+        logical_cores,
+        physical_cores,
+        performance_cores,
+        efficiency_cores,
+        cacheline_bytes: cacheline.map_or(default_cacheline_bytes(), sanitize_cacheline),
+        l1d_cache_bytes: p0_l1d.or(l1d),
+        l2_cache_bytes: p0_l2.or(l2),
+        system_memory_bytes: memsize,
+    };
+    (topo, hints)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_topology(fallback_logical: usize) -> CpuTopology {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    const MAX_PROBED_CPUS: usize = 1024;
+    let logical_cores = fallback_logical.max(1);
+    let cpu_root = Path::new("/sys/devices/system/cpu");
+
+    let mut cacheline: Option<usize> = None;
+    let mut l1d: Option<u64> = None;
+    let mut l2: Option<u64> = None;
+    for idx in 0..8 {
+        let dir = cpu_root.join(format!("cpu0/cache/index{idx}"));
+        let Ok(level_s) = fs::read_to_string(dir.join("level")) else {
+            continue;
+        };
+        let level = level_s.trim();
+        let kind = fs::read_to_string(dir.join("type")).ok();
+        let kind_trim = kind.as_deref().map(str::trim);
+        if level == "1" && matches!(kind_trim, Some("Data" | "Unified") | None) {
+            if cacheline.is_none()
+                && let Ok(cl) = fs::read_to_string(dir.join("coherency_line_size"))
+            {
+                cacheline = cl.trim().parse::<usize>().ok();
+            }
+            if l1d.is_none()
+                && let Ok(sz) = fs::read_to_string(dir.join("size"))
+            {
+                l1d = parse_linux_cache_size(&sz);
+            }
+        } else if level == "2"
+            && l2.is_none()
+            && let Ok(sz) = fs::read_to_string(dir.join("size"))
+        {
+            l2 = parse_linux_cache_size(&sz);
+        }
+    }
+
+    let mut capacities = Vec::new();
+    let mut max_freqs = Vec::new();
+    let mut phys_ids: BTreeSet<(i64, i64)> = BTreeSet::new();
+    let mut seen_cpus = 0usize;
+    if let Ok(entries) = fs::read_dir(cpu_root) {
+        for entry in entries.flatten() {
+            if seen_cpus >= MAX_PROBED_CPUS {
+                break;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(num_str) = name_str.strip_prefix("cpu") else {
+                continue;
+            };
+            if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            seen_cpus += 1;
+            let p = entry.path();
+            if let Ok(cap_s) = fs::read_to_string(p.join("cpu_capacity"))
+                && let Ok(cap) = cap_s.trim().parse::<u64>()
+                && cap > 0
+            {
+                capacities.push(cap);
+            }
+            if let Ok(freq_s) = fs::read_to_string(p.join("cpufreq/cpuinfo_max_freq"))
+                && let Ok(freq) = freq_s.trim().parse::<u64>()
+                && freq > 0
+            {
+                max_freqs.push(freq);
+            }
+            if let (Ok(pkg_s), Ok(core_s)) = (
+                fs::read_to_string(p.join("topology/physical_package_id")),
+                fs::read_to_string(p.join("topology/core_id")),
+            ) && let (Ok(pkg), Ok(core)) =
+                (pkg_s.trim().parse::<i64>(), core_s.trim().parse::<i64>())
+            {
+                phys_ids.insert((pkg, core));
+            }
+        }
+    }
+
+    let (performance_cores, efficiency_cores) = if capacities.len() >= 2 {
+        classify_core_capacities(&capacities, logical_cores)
+    } else if max_freqs.len() >= 2 {
+        classify_core_capacities(&max_freqs, logical_cores)
+    } else {
+        (logical_cores, 0)
+    };
+
+    let physical_cores = if phys_ids.is_empty() {
+        logical_cores
+    } else {
+        phys_ids.len().clamp(1, logical_cores)
+    };
+
+    let system_memory_bytes = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| parse_linux_memtotal_bytes(&s));
+
+    CpuTopology {
+        logical_cores,
+        physical_cores,
+        performance_cores,
+        efficiency_cores,
+        cacheline_bytes: cacheline.map_or(default_cacheline_bytes(), sanitize_cacheline),
+        l1d_cache_bytes: l1d,
+        l2_cache_bytes: l2,
+        system_memory_bytes,
+    }
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+fn parse_linux_cpuinfo_has_feature(cpuinfo: &str, feature: &str) -> bool {
+    for line in cpuinfo.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("features")
+            && val.split_ascii_whitespace().any(|tok| tok == feature)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_cache_size(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num_s, mult) = match s.as_bytes().last().copied() {
+        Some(b'K' | b'k') => (&s[..s.len() - 1], 1024u64),
+        Some(b'M' | b'm') => (&s[..s.len() - 1], 1024u64 * 1024),
+        Some(b'G' | b'g') => (&s[..s.len() - 1], 1024u64 * 1024 * 1024),
+        _ => (s, 1u64),
+    };
+    num_s
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .filter(|&b| b > 0)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_memtotal_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() != "MemTotal" {
+            continue;
+        }
+        let mut parts = val.split_ascii_whitespace();
+        let num = parts.next()?.parse::<u64>().ok()?;
+        let mult = match parts.next() {
+            Some("kB" | "KiB") => 1024u64,
+            Some("mB" | "MB" | "MiB") => 1024u64 * 1024,
+            None | Some("B") => 1u64,
+            _ => return None,
+        };
+        return num.checked_mul(mult).filter(|&b| b > 0);
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_core_capacities(capacities: &[u64], logical_cores: usize) -> (usize, usize) {
+    let logical = logical_cores.max(1);
+    let (Some(&min_c), Some(&max_c)) = (capacities.iter().min(), capacities.iter().max()) else {
+        return (logical, 0);
+    };
+    if max_c == 0 || u128::from(min_c) * 100 >= u128::from(max_c) * 90 {
+        return (logical, 0);
+    }
+    let threshold = u128::from(max_c) * 90;
+    let p_raw = capacities
+        .iter()
+        .filter(|&&c| u128::from(c) * 100 >= threshold)
+        .count();
+    if p_raw == 0 || p_raw >= capacities.len() {
+        return (logical, 0);
+    }
+    if capacities.len() == logical {
+        (p_raw, logical - p_raw)
+    } else {
+        // Container/cgroup quota may expose fewer logical threads than host sysfs CPUs.
+        let p = p_raw.clamp(1, logical);
+        (p, logical - p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_detect_produces_valid_profile() {
+        let caps = TargetCapabilities::detect();
+        assert_eq!(caps.cpu, CpuCapabilities::detect());
+        assert!(caps.topology.logical_cores >= 1);
+        assert!(caps.topology.physical_cores >= 1);
+        assert!(caps.topology.performance_cores >= 1);
+        assert_eq!(
+            caps.topology.performance_cores + caps.topology.efficiency_cores,
+            caps.topology.logical_cores
+        );
+        assert!(caps.topology.cacheline_bytes.is_power_of_two());
+        let profile = TuningProfile::for_capabilities(&caps);
+        profile.validate().unwrap();
+        assert_eq!(profile.gpu_crossover_pixels, u64::MAX);
+        assert!(!profile.should_prefer_gpu(u64::MAX));
+        assert!(!profile.zero_copy_preferred);
+    }
+
+    #[test]
+    fn macos_sysctl_parser_handles_hybrid_and_multi_tier_without_chip_tables() {
+        let sample = "\
+hw.cachelinesize: 128
+hw.l1dcachesize: 65536
+hw.l2cachesize: 4194304
+hw.memsize: 68719476736
+hw.logicalcpu: 18
+hw.physicalcpu: 18
+hw.perflevel0.name: Super
+hw.perflevel0.logicalcpu: 6
+hw.perflevel0.l1dcachesize: 131072
+hw.perflevel0.l2cachesize: 16777216
+hw.perflevel1.name: Performance
+hw.perflevel1.logicalcpu: 6
+hw.perflevel2.name: Efficiency
+hw.perflevel2.logicalcpu: 6
+hw.optional.arm.FEAT_FP16: 1
+hw.optional.arm.FEAT_DotProd: 1
+hw.optional.arm.FEAT_I8MM: 1
+hw.optional.arm.FEAT_SME: 1
+";
+        let (topo, hints) = parse_macos_sysctl(sample, 1);
+        assert_eq!(topo.logical_cores, 18);
+        assert_eq!(topo.performance_cores, 12);
+        assert_eq!(topo.efficiency_cores, 6);
+        assert!(topo.is_hybrid());
+        assert_eq!(topo.cacheline_bytes, 128);
+        assert_eq!(topo.l1d_cache_bytes, Some(131_072));
+        assert_eq!(topo.l2_cache_bytes, Some(16_777_216));
+        assert_eq!(topo.system_memory_bytes, Some(68_719_476_736));
+        assert!(hints.fp16 && hints.dotprod && hints.i8mm && hints.sme);
+
+        // Empty/malformed sysctl output falls back safely.
+        let (fb, fb_hints) = parse_macos_sysctl("garbage\nhw.cachelinesize: 99\n", 4);
+        assert_eq!(fb.logical_cores, 4);
+        assert_eq!(fb.performance_cores, 4);
+        assert_eq!(fb.efficiency_cores, 0);
+        assert_eq!(fb.cacheline_bytes, default_cacheline_bytes());
+        assert_eq!(fb_hints, MacOsArmHints::default());
+    }
+
+    #[test]
+    fn linux_parsers_handle_features_cache_mem_and_hybrid_capacities() {
+        let cpuinfo = "processor\t: 0\nFeatures\t: fp asimd asimdhp asimddp i8mm sme crc32\n";
+        assert!(parse_linux_cpuinfo_has_feature(cpuinfo, "sme"));
+        assert!(!parse_linux_cpuinfo_has_feature(cpuinfo, "sme2"));
+        assert_eq!(parse_linux_cache_size("128K\n"), Some(131_072));
+        assert_eq!(parse_linux_cache_size("16M"), Some(16 * 1024 * 1024));
+        assert_eq!(parse_linux_cache_size("0K"), None);
+        assert_eq!(parse_linux_cache_size("bad"), None);
+        assert_eq!(
+            parse_linux_memtotal_bytes("MemTotal:       33554432 kB\n"),
+            Some(32 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            classify_core_capacities(&[1024, 1024, 1024, 1024, 512, 512, 512, 512], 8),
+            (4, 4)
+        );
+        assert_eq!(
+            classify_core_capacities(&[1024, 1000, 1024, 1000], 4),
+            (4, 0)
+        );
+        assert_eq!(
+            classify_core_capacities(&[1024, 1024, 1024, 1024, 400, 400], 2),
+            (2, 0)
+        );
+    }
+
+    #[test]
+    fn tuning_profile_scales_across_unified_discrete_software_and_overrides() {
+        let arm_isa = CpuIsaFeatures {
+            neon: true,
+            fp16: true,
+            dotprod: true,
+            i8mm: true,
+            sme: true,
+            crc: true,
+            ..CpuIsaFeatures::default()
+        };
+        let base_caps = TargetCapabilities {
+            cpu: arm_isa.to_cpu_capabilities(),
+            isa: arm_isa,
+            topology: CpuTopology {
+                logical_cores: 14,
+                physical_cores: 14,
+                performance_cores: 10,
+                efficiency_cores: 4,
+                cacheline_bytes: 128,
+                l1d_cache_bytes: Some(128 * 1024),
+                l2_cache_bytes: Some(16 * 1024 * 1024),
+                system_memory_bytes: Some(32 * 1024 * 1024 * 1024),
+            },
+            gpu: None,
+        };
+
+        let dyn_gpu = GpuCapabilities {
+            memory_architecture: MemoryArchitecture::Unified,
+            is_apple_gpu: true,
+            supports_dynamic_caching: true,
+            supports_mappable_primary_buffers: true,
+            supports_timestamp_query: true,
+            max_workgroup_size: [1024, 1024, 1024],
+            max_workgroup_invocations: 1024,
+            max_workgroup_storage_bytes: 32_768,
+            core_count: Some(40),
+            unified_memory_bytes: Some(32 * 1024 * 1024 * 1024),
+            max_buffer_bytes: Some(24 * 1024 * 1024 * 1024),
+        };
+        let p_dyn = TuningProfile::for_capabilities(&base_caps.with_gpu(dyn_gpu));
+        p_dyn.validate().unwrap();
+        assert_eq!(p_dyn.tile_edge, 128);
+        assert_eq!(p_dyn.strip_height, 128);
+        assert_eq!(p_dyn.l1_block_elems, 4096);
+        assert_eq!(p_dyn.preferred_cpu_threads, 10);
+        assert_eq!(p_dyn.gpu_workgroup_2d, [32, 16]);
+        assert_eq!(p_dyn.gpu_workgroup_storage_budget_bytes, 32_768);
+        assert!(p_dyn.zero_copy_preferred);
+        assert_eq!(p_dyn.gpu_memory_budget_bytes, Some(16 * 1024 * 1024 * 1024));
+
+        // Older unified GPU without dynamic caching and fewer cores gets [16, 16] & higher crossover.
+        let entry_gpu = GpuCapabilities {
+            supports_dynamic_caching: false,
+            core_count: Some(8),
+            ..dyn_gpu
+        };
+        let p_entry = TuningProfile::for_capabilities(&base_caps.with_gpu(entry_gpu));
+        assert_eq!(p_entry.gpu_workgroup_2d, [16, 16]);
+        assert_eq!(p_entry.gpu_workgroup_storage_budget_bytes, 16_384);
+        assert!(p_dyn.gpu_crossover_pixels < p_entry.gpu_crossover_pixels);
+
+        // Discrete GPU disables zero-copy and has higher crossover than unified.
+        let p_disc = TuningProfile::for_capabilities(&base_caps.with_gpu(GpuCapabilities {
+            memory_architecture: MemoryArchitecture::Discrete,
+            supports_mappable_primary_buffers: true,
+            ..GpuCapabilities::default()
+        }));
+        assert!(!p_disc.zero_copy_preferred);
+        assert!(p_disc.gpu_crossover_pixels > p_entry.gpu_crossover_pixels);
+
+        // Software fallback disables GPU offload.
+        let p_sw = TuningProfile::for_capabilities(&base_caps.with_gpu(GpuCapabilities {
+            memory_architecture: MemoryArchitecture::Software,
+            max_workgroup_size: [16, 4, 1],
+            max_workgroup_invocations: 32,
+            ..GpuCapabilities::default()
+        }));
+        assert_eq!(p_sw.gpu_crossover_pixels, u64::MAX);
+        assert_eq!(p_sw.gpu_workgroup_2d, [8, 4]);
+
+        // Explicit overrides validate strictly.
+        let custom = p_dyn
+            .with_overrides(TuningOverrides {
+                tile_edge: Some(64),
+                l1_block_elems: Some(2048),
+                ..TuningOverrides::default()
+            })
+            .unwrap();
+        assert_eq!(custom.tile_edge, 64);
+        assert_eq!(custom.l1_block_elems, 2048);
+        assert!(
+            p_dyn
+                .with_overrides(TuningOverrides {
+                    gpu_workgroup_2d: Some([0, 16]),
+                    ..TuningOverrides::default()
+                })
+                .is_err()
+        );
+        assert!(
+            p_dyn
+                .with_overrides(TuningOverrides {
+                    preferred_cpu_threads: Some(0),
+                    ..TuningOverrides::default()
+                })
+                .is_err()
+        );
+
+        // CpuBackend & TileKernelConfig wiring preserves CpuBackend::new() defaults.
+        let default_be = crate::CpuBackend::new();
+        assert_eq!(
+            default_be.tuning_profile(),
+            &TuningProfile::portable_default()
+        );
+        assert_eq!(default_be.config, crate::TileKernelConfig::default());
+        let tuned_be = crate::CpuBackend::from_capabilities(&base_caps);
+        assert_eq!(tuned_be.tuning_profile().tile_edge, 128);
+        assert_eq!(tuned_be.config.transition_cutoff, 6);
+        let overridden_be = tuned_be.with_tuning_profile(custom).unwrap();
+        assert_eq!(overridden_be.tuning_profile().l1_block_elems, 2048);
+        assert_eq!(
+            crate::TileKernelConfig::from_profile(&custom).transition_cutoff,
+            8
+        );
+        #[cfg(feature = "parallel")]
+        {
+            use crate::TileExecutor;
+            let two = custom
+                .with_overrides(TuningOverrides {
+                    preferred_cpu_threads: Some(2),
+                    ..TuningOverrides::default()
+                })
+                .unwrap();
+            let exec = crate::RayonExecutor::from_profile(&two).unwrap();
+            assert_eq!(exec.max_workers(), 2);
+        }
+    }
+}

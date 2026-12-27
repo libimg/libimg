@@ -5,6 +5,7 @@
 
 pub mod cpu;
 pub mod exec;
+pub mod profile;
 
 pub use cpu::{
     CpuBackend, CpuCapabilities, ExecutionStats, PartialBinaryDispatchMode, SimdLevel,
@@ -13,3 +14,9 @@ pub use cpu::{
 #[cfg(feature = "parallel")]
 pub use exec::RayonExecutor;
 pub use exec::{SequentialExecutor, TileExecutor};
+pub use profile::{
+    BASELINE_WORKGROUP_STORAGE_BYTES, CpuIsaFeatures, CpuTopology, DEFAULT_L1_BLOCK_ELEMS,
+    GpuCapabilities, MAX_TUNING_L1_BLOCK_ELEMS, MAX_TUNING_TILE_EDGE,
+    MAX_TUNING_WORKGROUP_INVOCATIONS, MemoryArchitecture, TargetCapabilities, TuningOverrides,
+    TuningProfile,
+};

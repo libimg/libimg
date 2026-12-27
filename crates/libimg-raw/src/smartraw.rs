@@ -333,7 +333,11 @@ pub fn recover_highlights_rgba_f32(
             if orig[0] >= min_clip || orig[1] >= min_clip || orig[2] >= min_clip {
                 for (c, &o) in orig.iter().enumerate() {
                     let rec = o.min(min_clip);
-                    px[c] = o * inv_s + rec * strength;
+                    px[c] = if strength >= 1.0 || !o.is_finite() {
+                        rec
+                    } else {
+                        o * inv_s + rec * strength
+                    };
                 }
             }
         }
@@ -395,12 +399,11 @@ pub fn recover_highlights_rgba_f32(
                 HighlightRecoveryMode::None | HighlightRecoveryMode::Clip => orig,
             };
 
-            pixels[idx] = [
-                orig[0] * inv_s + rec[0] * strength,
-                orig[1] * inv_s + rec[1] * strength,
-                orig[2] * inv_s + rec[2] * strength,
-                raw[3],
-            ];
+            let blend = |c: usize| {
+                let v = orig[c] * inv_s + rec[c] * strength;
+                if is_clip[c] { v.max(clip[c]) } else { v }
+            };
+            pixels[idx] = [blend(0), blend(1), blend(2), raw[3]];
         }
     }
     Ok(())
@@ -526,8 +529,13 @@ pub fn denoise_cfa_plane(
     let w = width as usize;
     let h = height as usize;
 
+    let resolved_xtrans = if pattern == CfaPattern::XTrans6x6 {
+        Some(xtrans.unwrap_or(&XTransPattern::STANDARD))
+    } else {
+        xtrans
+    };
     let ch_at = |x: usize, y: usize| -> usize {
-        if let Some(xp) = xtrans {
+        if let Some(xp) = resolved_xtrans {
             xp.channel_at(x as u32, y as u32).rgb_index()
         } else {
             bayer_channel_at(pattern, x as u32, y as u32).map_or(1, |c| c.rgb_index())

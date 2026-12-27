@@ -256,10 +256,13 @@ where
     let v_out = match encoding {
         HsvLutEncoding::Linear => (v * vs).max(0.0),
         HsvLutEncoding::Srgb => {
+            let scaled = srgb_to_linear_channel((v_enc * vs).clamp(0.0, 1.0));
             if v <= 1.0 {
-                srgb_to_linear_channel((v_enc * vs).clamp(0.0, 1.0))
+                scaled
             } else {
-                (v * vs).max(0.0)
+                // `v_enc` is pinned at `linear_to_srgb_channel(1.0)` for `v >= 1.0`, so
+                // scaling linearly by `v` preserves C0 continuity across `v = 1.0`.
+                v * scaled
             }
         }
     };
@@ -514,7 +517,10 @@ impl DngCameraProfile {
         if let Some(u) = &self.unique_camera_model {
             let mut b = u.as_bytes().to_vec();
             b.push(0);
-            tags.push((TAG_UNIQUE_CAMERA_MODEL, 2, b.len() as u32, b));
+            let count = u32::try_from(b.len()).map_err(|_| {
+                ImgError::overflow("dcp_unique_camera_model_len", Some(b.len() as u64), None)
+            })?;
+            tags.push((TAG_UNIQUE_CAMERA_MODEL, 2, count, b));
         }
         tags.push((
             TAG_COLOR_MATRIX_1,
@@ -556,7 +562,10 @@ impl DngCameraProfile {
         if let Some(name) = &self.name {
             let mut b = name.as_bytes().to_vec();
             b.push(0);
-            tags.push((TAG_PROFILE_NAME, 2, b.len() as u32, b));
+            let count = u32::try_from(b.len()).map_err(|_| {
+                ImgError::overflow("dcp_profile_name_len", Some(b.len() as u64), None)
+            })?;
+            tags.push((TAG_PROFILE_NAME, 2, count, b));
         }
         if let Some(m1) = self.hue_sat_map_1.as_ref().or(self.hue_sat_map_2.as_ref()) {
             tags.push((TAG_PROFILE_HUE_SAT_MAP_DIMS, 4, 3, encode_lut_dims(m1)));
@@ -849,16 +858,20 @@ pub(crate) fn read_dcp_from_ifds<S: ByteSource + ?Sized>(
     let forward_matrix_2 =
         ctx.read_optional_matrix_3x3(primary, secondary, TAG_FORWARD_MATRIX_2)?;
 
+    let optional_u64_either = |tag: u16| -> ImgResult<Option<u64>> {
+        match ctx.optional_tag_u64(primary, tag)? {
+            Some(v) => Ok(Some(v)),
+            None => ctx.optional_tag_u64(secondary, tag),
+        }
+    };
     let calibration_illuminant1 = match seed.calibration_illuminant1 {
         Some(v) => v,
-        None => ctx
-            .optional_tag_u64(primary, TAG_CALIBRATION_ILLUMINANT_1)?
+        None => optional_u64_either(TAG_CALIBRATION_ILLUMINANT_1)?
             .and_then(|v| u16::try_from(v).ok())
             .unwrap_or(default_illuminant1()),
     };
-    let calibration_illuminant2 = ctx
-        .optional_tag_u64(primary, TAG_CALIBRATION_ILLUMINANT_2)?
-        .and_then(|v| u16::try_from(v).ok());
+    let calibration_illuminant2 =
+        optional_u64_either(TAG_CALIBRATION_ILLUMINANT_2)?.and_then(|v| u16::try_from(v).ok());
 
     let baseline_exposure = match primary
         .raw_tags
@@ -876,29 +889,46 @@ pub(crate) fn read_dcp_from_ifds<S: ByteSource + ?Sized>(
         None => 0.0,
     };
 
-    let hsm_enc = match ctx.optional_tag_u64(primary, TAG_PROFILE_HUE_SAT_MAP_ENCODING)? {
-        Some(code) => HsvLutEncoding::from_dng_code(code)?,
-        None => HsvLutEncoding::Linear,
+    let hsm_ifd = if primary.raw_tags.contains_key(&TAG_PROFILE_HUE_SAT_MAP_DIMS) {
+        Some(primary)
+    } else if secondary
+        .raw_tags
+        .contains_key(&TAG_PROFILE_HUE_SAT_MAP_DIMS)
+    {
+        Some(secondary)
+    } else {
+        None
     };
-    let (hue_sat_map_1, hue_sat_map_2) =
-        if let Some(dims_tag) = primary.raw_tags.get(&TAG_PROFILE_HUE_SAT_MAP_DIMS) {
-            let dims = read_lut_dims(ctx, dims_tag)?;
-            let m1 =
-                read_optional_hsv_lut(ctx, primary, TAG_PROFILE_HUE_SAT_MAP_DATA_1, dims, hsm_enc)?;
-            let m2 =
-                read_optional_hsv_lut(ctx, primary, TAG_PROFILE_HUE_SAT_MAP_DATA_2, dims, hsm_enc)?;
-            (m1, m2)
-        } else {
-            (None, None)
+    let (hue_sat_map_1, hue_sat_map_2) = if let Some(ifd) = hsm_ifd {
+        let hsm_enc = match ctx.optional_tag_u64(ifd, TAG_PROFILE_HUE_SAT_MAP_ENCODING)? {
+            Some(code) => HsvLutEncoding::from_dng_code(code)?,
+            None => HsvLutEncoding::Linear,
         };
-
-    let look_enc = match ctx.optional_tag_u64(primary, TAG_PROFILE_LOOK_TABLE_ENCODING)? {
-        Some(code) => HsvLutEncoding::from_dng_code(code)?,
-        None => HsvLutEncoding::Linear,
+        let dims = read_lut_dims(ctx, &ifd.raw_tags[&TAG_PROFILE_HUE_SAT_MAP_DIMS])?;
+        let m1 = read_optional_hsv_lut(ctx, ifd, TAG_PROFILE_HUE_SAT_MAP_DATA_1, dims, hsm_enc)?;
+        let m2 = read_optional_hsv_lut(ctx, ifd, TAG_PROFILE_HUE_SAT_MAP_DATA_2, dims, hsm_enc)?;
+        (m1, m2)
+    } else {
+        (None, None)
     };
-    let look_table = if let Some(dims_tag) = primary.raw_tags.get(&TAG_PROFILE_LOOK_TABLE_DIMS) {
-        let dims = read_lut_dims(ctx, dims_tag)?;
-        read_optional_hsv_lut(ctx, primary, TAG_PROFILE_LOOK_TABLE_DATA, dims, look_enc)?
+
+    let look_ifd = if primary.raw_tags.contains_key(&TAG_PROFILE_LOOK_TABLE_DIMS) {
+        Some(primary)
+    } else if secondary
+        .raw_tags
+        .contains_key(&TAG_PROFILE_LOOK_TABLE_DIMS)
+    {
+        Some(secondary)
+    } else {
+        None
+    };
+    let look_table = if let Some(ifd) = look_ifd {
+        let look_enc = match ctx.optional_tag_u64(ifd, TAG_PROFILE_LOOK_TABLE_ENCODING)? {
+            Some(code) => HsvLutEncoding::from_dng_code(code)?,
+            None => HsvLutEncoding::Linear,
+        };
+        let dims = read_lut_dims(ctx, &ifd.raw_tags[&TAG_PROFILE_LOOK_TABLE_DIMS])?;
+        read_optional_hsv_lut(ctx, ifd, TAG_PROFILE_LOOK_TABLE_DATA, dims, look_enc)?
     } else {
         None
     };
@@ -1667,5 +1697,68 @@ fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> [f32; 3] {
         3 => [p, q, v],
         4 => [t, p, v],
         _ => [v, p, q],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn read_dcp_from_ifds_reads_extended_tags_from_secondary_ifd() {
+        let lut = HsvLut {
+            hue_divs: 2,
+            sat_divs: 2,
+            val_divs: 1,
+            encoding: HsvLutEncoding::Srgb,
+            data: vec![[0.0, 1.0, 0.9]; 4],
+        };
+        let profile = DngCameraProfile {
+            calibration_illuminant1: 17,
+            calibration_illuminant2: Some(21),
+            color_matrix_1: default_identity_3x3(),
+            color_matrix_2: Some([[0.9, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.1]]),
+            hue_sat_map_1: Some(lut.clone()),
+            look_table: Some(lut.clone()),
+            ..DngCameraProfile::default()
+        };
+        let bytes = profile.to_dcp_bytes().unwrap();
+        let budget = ResourceBudget::default();
+        let src = SliceSource::new(&bytes);
+        let ctx = TiffReaderCtx {
+            source: &src,
+            header_bytes: 8,
+            source_len: Some(bytes.len() as u64),
+            big_endian: false,
+            is_bigtiff: false,
+            budget: &budget,
+        };
+        let first_ifd = u64::from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]));
+        let mut entries = 0u32;
+        let mut meta = 0u64;
+        let secondary = ctx.read_ifd(first_ifd, &mut entries, &mut meta).unwrap();
+        let empty_primary = ParsedIfd {
+            raw_tags: BTreeMap::new(),
+            next_ifd: 0,
+        };
+        let got = read_dcp_from_ifds(
+            &ctx,
+            &empty_primary,
+            &secondary,
+            false,
+            DcpSeed {
+                color_matrix_1: None,
+                calibration_illuminant1: None,
+                unique_camera_model: None,
+            },
+        )
+        .unwrap()
+        .expect("secondary IFD extended DCP tags must be extracted");
+        assert_eq!(got.calibration_illuminant1, 17);
+        assert_eq!(got.calibration_illuminant2, Some(21));
+        assert_eq!(got.hue_sat_map_1, Some(lut.clone()));
+        assert_eq!(got.look_table, Some(lut));
     }
 }

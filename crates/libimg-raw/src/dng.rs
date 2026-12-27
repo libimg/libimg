@@ -2137,6 +2137,16 @@ fn read_and_parse_opcode_tag<S: ByteSource + ?Sized>(
         ));
     }
     budget.check_metadata_bytes(t.payload_bytes)?;
+    if t.payload_bytes > budget.max_chunk_bytes {
+        return Err(ImgError::budget_exceeded_at(
+            BudgetKind::ChunkBytes,
+            budget.max_chunk_bytes,
+            t.payload_bytes,
+            t.out_of_line_offset,
+            "DNG OpcodeList exceeds max_chunk_bytes",
+        ));
+    }
+    budget.check_bytes_read(t.payload_bytes)?;
     budget.check_alloc_bytes(t.payload_bytes)?;
     let total_usize = usize::try_from(t.payload_bytes)
         .map_err(|_| ImgError::overflow("dng_opcode_list_usize", Some(t.payload_bytes), None))?;

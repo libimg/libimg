@@ -1319,19 +1319,68 @@ fn e2e_parametric_curves_0_to_4_and_curv_0_1_n() {
         perc,
     );
     assert!(asym_err <= 3e-4, "asym fwd vs mox err={asym_err}");
+    let asym_inv_samples = [
+        [0.0f32, 0.0, 0.0],
+        [0.1, 0.2, 0.3],
+        [0.5, 0.5, 0.5],
+        [1.0, 1.0, 1.0],
+    ];
+    // Verify exact ICC.1 analytic inverse [r^(1/1.5), g, b^(1/2.5)] on every architecture
+    // (including exact [0, 0, 0] -> [0, 0, 0]).
+    let asym_prof = ColorProfile::from_icc(&asym_icc, &budget).unwrap();
+    let asym_inv = ColorTransform::new(&lin_prof, &asym_prof, &budget).unwrap();
+    for s in asym_inv_samples {
+        let mut got = [0.0f32; 3];
+        asym_inv
+            .apply_f32(
+                &s,
+                ChannelLayout::Rgb,
+                &mut got,
+                ChannelLayout::Rgb,
+                AlphaMode::Opaque,
+            )
+            .unwrap();
+        if s == [0.0, 0.0, 0.0] {
+            assert_eq!(got, [0.0, 0.0, 0.0], "asym inv zero must stay exact zero");
+        } else {
+            let exp = [s[0].powf(1.0 / 1.5), s[1], s[2].powf(1.0 / 2.5)];
+            for c in 0..3 {
+                assert!(
+                    (got[c] - exp[c]).abs() <= 1e-5,
+                    "asym inv analytic s={s:?} c={c}: got {}, exp {}",
+                    got[c],
+                    exp[c]
+                );
+            }
+        }
+    }
     let asym_inv_err = max_diff_rgb_vs_mox(
         &lin_icc,
         &asym_icc,
-        &[
-            [0.0, 0.0, 0.0],
-            [0.1, 0.2, 0.3],
-            [0.5, 0.5, 0.5],
-            [1.0, 1.0, 1.0],
-        ],
+        &asym_inv_samples[1..],
         ClutInterpolation::Trilinear,
         perc,
     );
     assert!(asym_inv_err <= 2e-3, "asym inv vs mox err={asym_inv_err}");
+    // On aarch64, moxcms 0.8.1 shifts [0, 0, 0] by +1/32767 before the inverse TRC, returning
+    // [(1/32767)^(1/1.5), 1/32767, (1/32767)^(1/2.5)] = [0.00097658, 3.05185e-5, 0.01562519],
+    // while libimg returns exact [0, 0, 0] (verified above).
+    let asym_inv_zero_err = max_diff_rgb_vs_mox(
+        &lin_icc,
+        &asym_icc,
+        &asym_inv_samples[..1],
+        ClutInterpolation::Trilinear,
+        perc,
+    );
+    let asym_inv_zero_tol = if cfg!(target_arch = "aarch64") {
+        (1.0f32 / 32767.0).powf(1.0 / 2.5) + 1e-5
+    } else {
+        2e-3
+    };
+    assert!(
+        asym_inv_zero_err <= asym_inv_zero_tol,
+        "asym inv zero vs mox err={asym_inv_zero_err} (tol={asym_inv_zero_tol})"
+    );
 
     // curv 0, 1 (u8Fixed8), and N-entry (2, 3, 17, 256, 1024, descending, flat, non-monotonic).
     let curv_17: Vec<u16> = (0..17)
