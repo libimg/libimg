@@ -63,7 +63,7 @@ fn prop_config(default_cases: u32) -> ProptestConfig {
     cfg
 }
 
-/// Exhaustive compile-time tag for all 22 `Op` variants (no wildcard arm).
+/// Exhaustive compile-time tag for all 23 `Op` variants (no wildcard arm).
 fn op_variant_index(op: &Op) -> usize {
     match op {
         Op::Add { .. } => 0,
@@ -87,7 +87,8 @@ fn op_variant_index(op: &Op) -> usize {
         Op::Swizzle { .. } => 18,
         Op::DepthConvert { .. } => 19,
         Op::Dither { .. } => 20,
-        Op::MaskLerp { .. } => 21,
+        Op::ToneMap { .. } => 21,
+        Op::MaskLerp { .. } => 22,
     }
 }
 
@@ -119,7 +120,8 @@ fn preserves_finite_alpha(op: &Op) -> bool {
         | Op::LinearToSrgb
         | Op::RgbToLuma
         | Op::Premul
-        | Op::Unpremul => true,
+        | Op::Unpremul
+        | Op::ToneMap { .. } => true,
         Op::Threshold { preserve_alpha, .. } => *preserve_alpha,
         Op::Add { .. }
         | Op::Mul { .. }
@@ -149,6 +151,7 @@ fn preserves_exact_gray_rgb(op: &Op) -> bool {
             | Op::Unpremul
             | Op::DepthConvert { .. }
             | Op::Dither { .. }
+            | Op::ToneMap { .. }
     )
 }
 
@@ -230,6 +233,12 @@ fn all_point_ops(target_dtype: SampleType) -> Vec<Op> {
         Op::Dither {
             levels: 16,
             seed: 0x51A7_E001,
+        },
+        Op::ToneMap {
+            curve: libimg_ops::ToneMapCurve::AgX,
+            exposure_ev: 0.25,
+            white_point: 4.0,
+            chroma_preserve: 0.5,
         },
         Op::MaskLerp {
             target: [0.2, 0.6, 0.9, 0.5],
@@ -500,7 +509,7 @@ fn registry_covers_all_30_ops_and_5_porter_duff_modes() {
     let mut reg = OpRegistry::new();
     register_builtin_ops(&mut reg).expect("register_builtin_ops");
 
-    let mut seen_point = [false; 22];
+    let mut seen_point = [false; 23];
     for op in all_point_ops(SampleType::F32) {
         seen_point[op_variant_index(&op)] = true;
         assert_eq!(op.halo_radius(), (0, 0));
@@ -545,7 +554,7 @@ fn registry_covers_all_30_ops_and_5_porter_duff_modes() {
         assert_eq!(pd.halo_radius(), (0, 0));
         assert!(reg.get(pd.id()).is_some(), "missing `{}`", pd.id());
     }
-    assert_eq!(reg.list().len(), 37);
+    assert_eq!(reg.list().len(), 38);
 }
 
 #[test]
@@ -664,7 +673,7 @@ fn matrix_all_22_point_ops_x_dtypes_x_layouts_x_odd_dims() {
         }
     }
 
-    assert_eq!(executed, 4 * 11 * 6 * 23);
+    assert_eq!(executed, 4 * 11 * 6 * 24);
 }
 
 #[test]

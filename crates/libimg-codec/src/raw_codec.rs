@@ -14,7 +14,7 @@ fn builtin_camera_registry() -> ImgResult<&'static CameraRegistry> {
     Ok(REGISTRY.get_or_init(|| reg))
 }
 
-/// Decode and develop a vendor camera RAW container (`CR2`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`)
+/// Decode and develop a vendor camera RAW container (`CR2`, `CR3`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`)
 /// into linear sRGB RGBA `f32` pixels under `budget`, resolving missing calibration tags from
 /// the built-in clean-room [`CameraRegistry`].
 pub fn decode_camera_raw(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {

@@ -1038,7 +1038,7 @@ impl PyImageSequence {
 /// Note that `'psd'` is decode-only (`'jpeg'` encodes baseline 8-bit JPEG,
 /// dropping alpha on `rgba8`). `'raw'` is excluded because
 /// headerless Bayer buffers require explicit unpack parameters; vendor camera
-/// RAW containers (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decode via `decode()`
+/// RAW containers (`CR2`/`CR3`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decode via `decode()`
 /// or `decode_as(..., "raw")` (or their extension alias).
 #[pyfunction]
 fn supported_formats() -> PyResult<Vec<String>> {

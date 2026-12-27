@@ -547,7 +547,7 @@ impl WasmEngine {
         develop_dng_to_rgba8_with_budget(self.budget.as_budget(), bytes, profile_toml)
     }
 
-    /// Pure-Rust vendor camera RAW (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) development to sRGB
+    /// Pure-Rust vendor camera RAW (`CR2`/`CR3`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) development to sRGB
     /// RGBA8 under `self.budget`.
     #[cfg(feature = "raw")]
     pub fn develop_camera_raw_to_rgba8_raw(
@@ -634,7 +634,7 @@ impl WasmEngine {
 #[cfg(feature = "raw")]
 #[wasm_bindgen]
 impl WasmEngine {
-    /// Develop a vendor camera RAW container (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) into sRGB
+    /// Develop a vendor camera RAW container (`CR2`/`CR3`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) into sRGB
     /// RGBA8 pixels using an optional fallback camera profile TOML (defaults to the built-in
     /// clean-room camera registry).
     pub fn develop_camera_raw_to_rgba8(
@@ -689,7 +689,8 @@ pub fn active_profile_name() -> String {
     }
 }
 
-/// Return the list of enabled codec IDs in the current feature profile.
+/// Return the list of enabled codec IDs in the current feature profile,
+/// ordered by [`CodecFormat::all()`] discriminant order.
 pub fn enabled_codec_ids() -> Vec<&'static str> {
     CodecFormat::all()
         .iter()
@@ -843,7 +844,7 @@ pub fn develop_dng_to_rgba8(
         .map_err(WasmError::into_js_value)
 }
 
-/// Develop a vendor camera RAW container (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) into sRGB RGBA8
+/// Develop a vendor camera RAW container (`CR2`/`CR3`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) into sRGB RGBA8
 /// using an optional fallback camera profile TOML (defaults to the built-in clean-room camera
 /// registry).
 #[cfg(feature = "raw")]
@@ -1427,6 +1428,34 @@ fn parse_op_val(val: &JsonVal) -> Result<Op, String> {
                 .map_err(|_| "field `levels` out of u16 range".to_owned())?,
             seed: o.u64("seed")?,
         }),
+        "tone_map" => {
+            let curve = match o.get_opt("curve")? {
+                Some(v) => {
+                    let s = v.as_str()?;
+                    libimg_ops::ToneMapCurve::from_id(s)
+                        .ok_or_else(|| format!("unknown tone_map curve `{s}`"))?
+                }
+                None => libimg_ops::ToneMapCurve::default(),
+            };
+            let exposure_ev = match o.get_opt("exposure_ev")? {
+                Some(v) => v.as_f32()?,
+                None => 0.0,
+            };
+            let white_point = match o.get_opt("white_point")? {
+                Some(v) => v.as_f32()?,
+                None => libimg_ops::DEFAULT_TONE_MAP_WHITE_POINT,
+            };
+            let chroma_preserve = match o.get_opt("chroma_preserve")? {
+                Some(v) => v.as_f32()?,
+                None => libimg_ops::DEFAULT_TONE_MAP_CHROMA_PRESERVE,
+            };
+            Ok(Op::ToneMap {
+                curve,
+                exposure_ev,
+                white_point,
+                chroma_preserve,
+            })
+        }
         "mask_lerp" => Ok(Op::MaskLerp {
             target: o.f32x4("target")?,
             amount: o.f32("amount")?,
@@ -1686,6 +1715,12 @@ mod tests {
                 levels: 16,
                 seed: u64::MAX,
             },
+            Op::ToneMap {
+                curve: libimg_ops::ToneMapCurve::AgX,
+                exposure_ev: 0.25,
+                white_point: 6.0,
+                chroma_preserve: 0.75,
+            },
             Op::MaskLerp {
                 target: [0.2, 0.4, 0.6, 0.8],
                 amount: 0.5,
@@ -1697,7 +1732,7 @@ mod tests {
     fn parse_ops_json_roundtrips_every_op_and_sample_type_variant() {
         let ops = all_op_variants();
         // Exhaustive match forces a compile error here whenever a new `Op` variant is added.
-        let mut seen = [false; 22];
+        let mut seen = [false; 23];
         for op in &ops {
             let idx = match op {
                 Op::Add { .. } => 0,
@@ -1721,7 +1756,8 @@ mod tests {
                 Op::Swizzle { .. } => 18,
                 Op::DepthConvert { .. } => 19,
                 Op::Dither { .. } => 20,
-                Op::MaskLerp { .. } => 21,
+                Op::ToneMap { .. } => 21,
+                Op::MaskLerp { .. } => 22,
             };
             seen[idx] = true;
         }

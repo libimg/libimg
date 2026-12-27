@@ -142,7 +142,7 @@
 //! - [`core`] (`libimg-core`): [`ImageSpec`], [`PixelFormat`], [`ColorInfo`], [`ResourceBudget`], [`ImgError`], [`CodecRegistry`], [`OpRegistry`]
 //! - [`io`] (`libimg-io`): [`ByteSource`], [`SliceSource`], [`MemorySource`], [`StreamSource`], `FileSource` (non-`wasm32`), [`MeteredSource`], [`IoMeter`], [`RangeCoalescer`], [`SafeCursor`], [`CycleGuard`]
 //! - [`codec`] (`libimg-codec`): `B1–B10` preflight, 18 built-in codec families (`PNG`, `JPEG`, `PNM`/`PAM`, `QOI`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `DNG`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`, `farbfeld`, `DDS`, `PSD`/`PSB` decode-only, camera `RAW` & packed Bayer), [`RowDecoder`], [`StreamSink`]
-//! - [`raw`] (`libimg-raw`): Bayer/X-Trans RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, vendor camera RAW (`CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decoding, and demosaicing (incl. RCD and X-Trans 6×6)
+//! - [`raw`] (`libimg-raw`): Bayer/X-Trans RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, DNG `OpcodeList1/2/3`, dual-illuminant DCP/LCP, vendor camera RAW (`CR2`/`CR3`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decoding, demosaicing (incl. RCD and X-Trans 6×6), and SmartRAW ISP
 //! - [`ops`] (`libimg-ops`): [`Op`], [`SpatialOp`], [`BorderMode`], [`Lut1D`], [`PorterDuff`], [`OpKind`]
 //! - [`ir`] (`libimg-ir`): 4-state `64×64` sparse [`Mask`], mask algebra, [`OpChain`], [`CompiledOpChain`], [`DagGraph`], [`DagPlan`]
 //! - [`store`] (`libimg-store`): 64-bit tile-epoch [`ImageStore`], 4-tier [`StorePool`], [`IdleSyncPolicy`], [`RepKind`]
@@ -295,8 +295,10 @@ pub use libimg_ir::{
 };
 pub use libimg_ops::{
     BorderMode, ClutInterpolation, ColorOp, ColorProfile, ColorTransform, ColorTransformOptions,
-    Lut1D, OpKind, PorterDuff, ProfileColorSpace, RenderingIntent, ResampleFilter, ResampleTable,
-    SpatialOp, apply_color_op_rgba_f32, estimate_color_transform_scratch_bytes,
+    LocalToneMapParams, Lut1D, OpKind, PorterDuff, PreparedToneMap, ProfileColorSpace,
+    RenderingIntent, ResampleFilter, ResampleTable, SpatialOp, ToneMapCurve, ToneMapParams,
+    apply_color_op_rgba_f32, apply_local_tone_map_rgba_f32, apply_tone_map_rgba_f32,
+    estimate_color_transform_scratch_bytes,
 };
 pub use libimg_store::{
     EvictionTier, FnTileSource, IdleStepReport, IdleSyncPolicy, ImageStore, MipDamage, RepKind,

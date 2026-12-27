@@ -29,5 +29,6 @@ pub use mask_ops::{
     split_islands, sum, threshold, to_rle, to_tiles, translate, union, unsharp, xor,
 };
 pub use opchain::{
-    CompiledOpChain, CompiledStage, MAX_OPCHAIN_LEN, Op, OpChain, register_builtin_ops,
+    CompiledOpChain, CompiledStage, LocalToneMapParams, MAX_OPCHAIN_LEN, Op, OpChain,
+    PreparedToneMap, ToneMapCurve, ToneMapParams, register_builtin_ops,
 };

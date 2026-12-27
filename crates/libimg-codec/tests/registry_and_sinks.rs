@@ -345,3 +345,95 @@ fn decode_into_rows_non_streaming_fallback_bmp() {
     desc.decode_into_rows(&encoded, &budget, &mut sink).unwrap();
     assert_eq!(sink.into_image().unwrap().data, px);
 }
+
+#[cfg(any(feature = "pnm", feature = "farbfeld", feature = "qoi"))]
+#[test]
+fn decode_into_rows_rejects_truncated_stream_before_sink_begin() {
+    struct NoBeginSink {
+        began: bool,
+    }
+    impl RowSink for NoBeginSink {
+        fn begin(
+            &mut self,
+            _spec: &ImageSpec,
+            _capabilities: &DecodeCapabilities,
+            _budget: &ResourceBudget,
+        ) -> libimg_core::ImgResult<()> {
+            self.began = true;
+            Ok(())
+        }
+        fn write_row(&mut self, _y: u32, _row: &[u8]) -> libimg_core::ImgResult<()> {
+            Ok(())
+        }
+    }
+
+    let budget = ResourceBudget::default();
+
+    #[cfg(feature = "pnm")]
+    {
+        let mut sink = NoBeginSink { began: false };
+        let truncated = b"P6\n16 16\n255\n\x00\x01\x02";
+        assert!(
+            CodecFormat::Pnm
+                .as_descriptor()
+                .decode_into_rows(truncated, &budget, &mut sink)
+                .is_err()
+        );
+        assert!(!sink.began, "PNM wire-length guard must run before begin()");
+    }
+
+    #[cfg(feature = "farbfeld")]
+    {
+        let mut sink = NoBeginSink { began: false };
+        let mut truncated = Vec::from(*b"farbfeld");
+        truncated.extend_from_slice(&8u32.to_be_bytes());
+        truncated.extend_from_slice(&8u32.to_be_bytes());
+        truncated.extend_from_slice(&[0u8; 16]);
+        assert!(
+            CodecFormat::Farbfeld
+                .as_descriptor()
+                .decode_into_rows(&truncated, &budget, &mut sink)
+                .is_err()
+        );
+        assert!(
+            !sink.began,
+            "farbfeld wire-length guard must run before begin()"
+        );
+    }
+
+    #[cfg(feature = "qoi")]
+    {
+        let mut sink = NoBeginSink { began: false };
+        // 64x64 = 4096 pixels requires at least ceil(4096 / 62) = 67 payload bytes + 14 + 8.
+        let mut truncated = Vec::from(*b"qoif");
+        truncated.extend_from_slice(&64u32.to_be_bytes());
+        truncated.extend_from_slice(&64u32.to_be_bytes());
+        truncated.extend_from_slice(&[4, 0]);
+        truncated.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(
+            CodecFormat::Qoi
+                .as_descriptor()
+                .decode_into_rows(&truncated, &budget, &mut sink)
+                .is_err()
+        );
+        assert!(!sink.began, "QOI wire-length guard must run before begin()");
+    }
+}
+
+#[test]
+fn cr3_extension_and_ftyp_sniff_routing() {
+    use libimg_codec::sniff_container;
+
+    assert_eq!(CodecFormat::from_extension("cr3"), Some(CodecFormat::Raw));
+    assert_eq!(CodecFormat::from_extension(".CR3"), Some(CodecFormat::Raw));
+
+    let cr3_ftyp = b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x10crx isom";
+    #[cfg(feature = "raw")]
+    assert_eq!(sniff_container(cr3_ftyp), ContainerKind::Raw);
+    #[cfg(not(feature = "raw"))]
+    assert_eq!(sniff_container(cr3_ftyp), ContainerKind::Isobmff);
+
+    // AVIF ftyp must never be routed to RAW.
+    let avif_ftyp = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1";
+    assert_ne!(sniff_container(avif_ftyp), ContainerKind::Raw);
+}

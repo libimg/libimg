@@ -382,7 +382,11 @@ pub fn sniff_container(head: &[u8]) -> ContainerKind {
     {
         ContainerKind::Jxl
     } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
-        ContainerKind::Isobmff
+        if is_non_tiff_raw_magic(head) {
+            ContainerKind::Raw
+        } else {
+            ContainerKind::Isobmff
+        }
     } else if head.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
         ContainerKind::OpenExr
     } else if head.starts_with(b"qoif") {
@@ -442,7 +446,7 @@ pub fn is_avif_brand(head: &[u8]) -> bool {
     if major == b"avif" || major == b"avis" {
         return true;
     }
-    if is_hevc_brand(major) {
+    if is_hevc_brand(major) || major == b"crx " {
         return false;
     }
     let mut has_avif = false;

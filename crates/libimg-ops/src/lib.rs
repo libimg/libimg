@@ -5,6 +5,7 @@
 //! - [`color`]: sRGB/linear EOTF, Rec.709 luma, premul/unpremul, swizzle, depth convert, dither
 //! - [`spatial`]: box blur, separable Gaussian, Sobel, 3x3 convolution, flip, rotate90, crop, bilinear/bicubic/Lanczos-3 resize
 //! - [`compose`]: mask lerp and premultiplied Porter-Duff compositing (`Over`, `In`, `Out`, `Screen`, `Multiply`)
+//! - [`tonemap`]: scene-referred global (`Reinhard`, `Aces`, `AgX`, `Filmic`) and edge-aware local tone mapping
 //! - [`registry`]: built-in operator registration for [`OpRegistry`](libimg_core::OpRegistry)
 
 pub mod color;
@@ -13,6 +14,7 @@ pub mod icc;
 pub mod point;
 pub mod registry;
 pub mod spatial;
+pub mod tonemap;
 
 pub use compose::PorterDuff;
 pub use icc::{
@@ -25,6 +27,11 @@ pub use registry::register_builtin_ops;
 pub use spatial::{
     BorderMode, ResampleFilter, ResampleTable, SpatialOp, ZERO_TAP_INDEX, crop_rgba_f32_in_place,
     gaussian_kernel_1d,
+};
+pub use tonemap::{
+    DEFAULT_TONE_MAP_CHROMA_PRESERVE, DEFAULT_TONE_MAP_WHITE_POINT, LocalToneMapParams,
+    MAX_LOCAL_TONE_MAP_RADIUS, PreparedToneMap, ToneMapCurve, ToneMapParams,
+    apply_local_tone_map_rgba_f32, apply_tone_map_rgba_f32, eval_tone_map, validate_tone_map,
 };
 
 use libimg_core::{ImgError, ImgResult, SampleType};
@@ -107,6 +114,16 @@ pub enum Op {
         levels: u16,
         seed: u64,
     },
+    ToneMap {
+        #[serde(default)]
+        curve: ToneMapCurve,
+        #[serde(default)]
+        exposure_ev: f32,
+        #[serde(default = "tonemap::default_white_point")]
+        white_point: f32,
+        #[serde(default = "tonemap::default_chroma_preserve")]
+        chroma_preserve: f32,
+    },
     MaskLerp {
         target: [f32; 4],
         amount: f32,
@@ -121,6 +138,16 @@ impl Op {
             low: [0.0, 0.0, 0.0, 0.0],
             high: [1.0, 1.0, 1.0, 1.0],
             preserve_alpha: true,
+        }
+    }
+
+    /// Convenience constructor for a scene-referred [`Op::ToneMap`] from [`ToneMapParams`].
+    pub const fn tone_map(params: ToneMapParams) -> Self {
+        Self::ToneMap {
+            curve: params.curve,
+            exposure_ev: params.exposure_ev,
+            white_point: params.white_point,
+            chroma_preserve: params.chroma_preserve,
         }
     }
 
@@ -148,7 +175,8 @@ impl Op {
             | Self::Unpremul
             | Self::Swizzle { .. }
             | Self::DepthConvert { .. }
-            | Self::Dither { .. } => OpKind::Color,
+            | Self::Dither { .. }
+            | Self::ToneMap { .. } => OpKind::Color,
             Self::MaskLerp { .. } => OpKind::Compose,
         }
     }
@@ -178,6 +206,7 @@ impl Op {
             Self::Swizzle { .. } => "swizzle",
             Self::DepthConvert { .. } => "depth_convert",
             Self::Dither { .. } => "dither",
+            Self::ToneMap { .. } => "tone_map",
             Self::MaskLerp { .. } => "mask_lerp",
         }
     }
@@ -225,6 +254,17 @@ impl Op {
             | Self::DepthConvert { .. } => Ok(()),
             Self::Swizzle { order } => color::validate_swizzle(*order),
             Self::Dither { levels, .. } => color::validate_dither(*levels),
+            Self::ToneMap {
+                curve,
+                exposure_ev,
+                white_point,
+                chroma_preserve,
+            } => tonemap::validate_tone_map(ToneMapParams {
+                curve: *curve,
+                exposure_ev: *exposure_ev,
+                white_point: *white_point,
+                chroma_preserve: *chroma_preserve,
+            }),
             Self::MaskLerp { target, amount } => compose::validate_mask_lerp(*target, *amount),
         }
     }
@@ -265,6 +305,20 @@ impl Op {
             Self::Swizzle { order } => color::eval_swizzle(*order, px),
             Self::DepthConvert { from, to } => color::eval_depth_convert(*from, *to, px),
             Self::Dither { levels, seed } => color::eval_dither(x, y, *levels, *seed, px),
+            Self::ToneMap {
+                curve,
+                exposure_ev,
+                white_point,
+                chroma_preserve,
+            } => tonemap::eval_tone_map(
+                ToneMapParams {
+                    curve: *curve,
+                    exposure_ev: *exposure_ev,
+                    white_point: *white_point,
+                    chroma_preserve: *chroma_preserve,
+                },
+                px,
+            ),
             Self::MaskLerp { target, amount } => compose::eval_mask_lerp(px, *target, *amount),
         }
     }
@@ -308,6 +362,20 @@ impl Op {
                         *px,
                     );
                 }
+            }
+            Self::ToneMap {
+                curve,
+                exposure_ev,
+                white_point,
+                chroma_preserve,
+            } => {
+                PreparedToneMap::new(ToneMapParams {
+                    curve: *curve,
+                    exposure_ev: *exposure_ev,
+                    white_point: *white_point,
+                    chroma_preserve: *chroma_preserve,
+                })
+                .eval_span_inplace(rgba);
             }
             _ => {
                 for (i, px) in rgba.iter_mut().enumerate() {

@@ -398,6 +398,7 @@ fn streaming_and_simd_develop_parity_all_phases_algs_and_edge_dims() {
                             [-0.06, 0.16, 0.62],
                         ],
                         clamp_output,
+                        ..DevelopParams::default()
                     };
                     let ctx = format!("{w}x{h} {pattern:?} {algorithm:?} clamp={clamp_output}");
                     let px_safe = develop_raw_pixels(&mosaic, &params, &budget).unwrap();

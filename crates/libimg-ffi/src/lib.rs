@@ -403,7 +403,7 @@ pub extern "C" fn libimg_version_string() -> *const c_char {
 /// Note that `psd` is decode-only (`jpeg` encodes baseline 8-bit JPEG via
 /// `libimg`'s default `jpeg_encode` feature, dropping alpha on `RGBA8`), and
 /// `raw` is excluded because headerless Bayer RAW requires explicit unpack
-/// parameters (vendor camera RAW containers `CR2`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`
+/// parameters (vendor camera RAW containers `CR2`/`CR3`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`
 /// decode via [`libimg_decode_bytes`] or [`libimg_decode_bytes_as`] with
 /// `"raw"` or their extension). Free `*out_formats` with [`libimg_string_free`].
 ///

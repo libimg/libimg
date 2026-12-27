@@ -54,6 +54,8 @@ fn make_meta(w: u32, h: u32, bits: u8, endianness: DngEndianness) -> DngMetadata
         as_shot_neutral: Some([0.5, 1.0, 0.7]),
         calibration_illuminant1: Some(21),
         color_matrix_1: Some([[1.5, -0.3, -0.1], [-0.2, 1.2, 0.0], [0.05, -0.25, 1.3]]),
+        camera_profile: None,
+        opcode_lists: libimg_raw::DngOpcodeLists::default(),
         endianness,
         has_subifds: false,
         is_bigtiff: false,

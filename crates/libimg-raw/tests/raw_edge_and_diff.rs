@@ -1908,12 +1908,13 @@ mod m6_rcd_xtrans_and_cameras {
         let mut from_disk = CameraRegistry::new();
         let loaded = from_disk.load_dir(&dir).unwrap();
         assert_eq!(loaded, builtin.len());
-        assert_eq!(builtin.len(), 10);
+        assert_eq!(builtin.len(), 11);
 
         let expected_ids = [
             "dng_generic_bayer",
             "synthetic_apsc_14bit",
             "cr2_generic_bayer",
+            "cr3_generic_bayer",
             "nef_generic_bayer",
             "arw_generic_bayer",
             "orf_generic_bayer",
@@ -1975,6 +1976,7 @@ mod m6_rcd_xtrans_and_cameras {
 
         for (fmt, cfa, want_id) in [
             (CameraRawFormat::Cr2, CfaPattern::Rggb, "cr2_generic_bayer"),
+            (CameraRawFormat::Cr3, CfaPattern::Rggb, "cr3_generic_bayer"),
             (CameraRawFormat::Nef, CfaPattern::Rggb, "nef_generic_bayer"),
             (CameraRawFormat::Arw, CfaPattern::Rggb, "arw_generic_bayer"),
             (CameraRawFormat::Orf, CfaPattern::Rggb, "orf_generic_bayer"),

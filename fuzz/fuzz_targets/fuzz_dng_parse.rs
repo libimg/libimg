@@ -92,6 +92,7 @@ fn fuzzed_develop_params(data: &[u8]) -> DevelopParams {
             [next_f32(&mut u), next_f32(&mut u), next_f32(&mut u)],
         ],
         clamp_output: u.arbitrary::<bool>().unwrap_or(true),
+        ..DevelopParams::default()
     }
 }
 

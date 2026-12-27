@@ -13,6 +13,7 @@ const EMBEDDED_PROFILES: &[&str] = &[
     include_str!("../assets/cameras/dng_generic_bayer.toml"),
     include_str!("../assets/cameras/synthetic_apsc_14bit.toml"),
     include_str!("../assets/cameras/cr2_generic_bayer.toml"),
+    include_str!("../assets/cameras/cr3_generic_bayer.toml"),
     include_str!("../assets/cameras/nef_generic_bayer.toml"),
     include_str!("../assets/cameras/arw_generic_bayer.toml"),
     include_str!("../assets/cameras/orf_generic_bayer.toml"),

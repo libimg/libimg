@@ -208,6 +208,11 @@ fn all_37_op_fixtures() -> Vec<(&'static str, bool, Value)> {
         ("depth_convert", false, json!({ "from": "f32", "to": "u8" })),
         ("dither", false, json!({ "levels": 16, "seed": 7 })),
         (
+            "tone_map",
+            false,
+            json!({ "curve": "agx", "exposure_ev": 0.25, "white_point": 4.0, "chroma_preserve": 0.5 }),
+        ),
+        (
             "mask_lerp",
             false,
             json!({ "target": [0.5, 0.25, 0.75, 1.0], "amount": 0.3 }),
@@ -334,11 +339,11 @@ fn mcp_every_tool_and_every_registered_op_schema_and_execution() {
     let fixtures = all_37_op_fixtures();
     let fixture_ids: BTreeSet<String> =
         fixtures.iter().map(|(id, _, _)| (*id).to_owned()).collect();
-    assert_eq!(catalog_ids.len(), 37);
+    assert_eq!(catalog_ids.len(), 38);
     assert_eq!(catalog_ids, schema_ids);
     assert_eq!(catalog_ids, fixture_ids);
 
-    // 3. Exercise every single one of the 37 ops through MCP plan + run + unknown-param rejection.
+    // 3. Exercise every single one of the 38 ops through MCP plan + run + unknown-param rejection.
     for (op_id, binary, params) in &fixtures {
         let op_schema = &schema_ops[*op_id];
         assert_eq!(op_schema["type"], "object", "{op_id}");
@@ -626,6 +631,18 @@ fn mcp_rejects_invalid_llm_inputs_and_enforces_ev_schema_bounds() {
         ),
         ("dither levels 0", "dither", false, json!({ "levels": 0 })),
         ("dither levels 1", "dither", false, json!({ "levels": 1 })),
+        (
+            "tone_map bad curve",
+            "tone_map",
+            false,
+            json!({ "curve": "bogus" }),
+        ),
+        (
+            "tone_map zero white_point",
+            "tone_map",
+            false,
+            json!({ "curve": "reinhard", "white_point": 0.0 }),
+        ),
         (
             "mask_lerp product overflow",
             "mask_lerp",

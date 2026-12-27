@@ -634,3 +634,156 @@ fn tiff_and_riff_container_helpers() {
     };
     assert!(next_riff_chunk(&riff, 12, riff.len(), 0, &tight).is_err());
 }
+
+#[test]
+fn box_iter_reports_configured_limit_and_observed_count() {
+    let mut buf = bmff_box(b"free", b"a");
+    buf.extend_from_slice(&bmff_box(b"free", b"b"));
+    buf.extend_from_slice(&bmff_box(b"free", b"c"));
+
+    let mut it = BoxIter::with_limits(&buf, 100, 2, 8);
+    assert_eq!(it.next().unwrap().unwrap().offset, 100);
+    assert_eq!(it.next().unwrap().unwrap().offset, 109);
+    match it.next().unwrap().unwrap_err() {
+        ImgError::BudgetExceeded {
+            kind,
+            limit,
+            observed,
+            offset,
+            ..
+        } => {
+            assert_eq!(kind, BudgetKind::IfdEntries);
+            assert_eq!(limit, 2);
+            assert_eq!(observed, 3);
+            assert_eq!(offset, Some(118));
+        }
+        other => panic!("expected BudgetExceeded, got {other:?}"),
+    }
+
+    let mut zero = BoxIter::with_limits(&buf, 0, 0, 8);
+    match zero.next().unwrap().unwrap_err() {
+        ImgError::BudgetExceeded {
+            kind,
+            limit,
+            observed,
+            ..
+        } => {
+            assert_eq!(kind, BudgetKind::IfdEntries);
+            assert_eq!(limit, 0);
+            assert_eq!(observed, 1);
+        }
+        other => panic!("expected BudgetExceeded, got {other:?}"),
+    }
+}
+
+#[test]
+fn iref_other_refs_checked_acyclic_per_fourcc() {
+    let mk_ref = |fourcc: &[u8; 4], from: u16, to: u16| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&from.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&to.to_be_bytes());
+        bmff_box(fourcc, &b)
+    };
+    let mk_meta = |refs: &[Vec<u8>]| {
+        let mut iref_body = Vec::new();
+        for r in refs {
+            iref_body.extend_from_slice(r);
+        }
+        let iref = full_box(b"iref", 0, 0, &iref_body);
+        let mut meta_body = vec![0u8; 4]; // FullBox v0, flags 0
+        meta_body.extend_from_slice(&iref);
+        meta_body
+    };
+
+    let budget = ResourceBudget::default();
+    // Same-fourcc `thmb` cycle 1 -> 2 -> 1 must be rejected.
+    let cyclic = mk_meta(&[mk_ref(b"thmb", 1, 2), mk_ref(b"thmb", 2, 1)]);
+    let mut g = guard_from_budget(&budget);
+    assert!(matches!(
+        parse_meta_box(&cyclic, 0, &budget, &mut g),
+        Err(ImgError::CycleDetected { .. })
+    ));
+
+    // Distinct fourccs `thmb: 1 -> 2` and `cdsc: 2 -> 1` (or `foo1: 2 -> 1`) are independent.
+    let cross = mk_meta(&[mk_ref(b"thmb", 1, 2), mk_ref(b"foo1", 2, 1)]);
+    let mut g = guard_from_budget(&budget);
+    let parsed = parse_meta_box(&cross, 0, &budget, &mut g).unwrap();
+    assert_eq!(parsed.other_refs.len(), 2);
+
+    // Same-fourcc chain deeper than `max_recursion_depth` is rejected.
+    let shallow = ResourceBudget {
+        max_recursion_depth: 3,
+        ..ResourceBudget::default()
+    };
+    let deep = mk_meta(&[
+        mk_ref(b"thmb", 1, 2),
+        mk_ref(b"thmb", 2, 3),
+        mk_ref(b"thmb", 3, 4),
+        mk_ref(b"thmb", 4, 5),
+    ]);
+    let mut g = guard_from_budget(&shallow);
+    assert!(parse_meta_box(&deep, 0, &shallow, &mut g).is_err());
+}
+
+#[test]
+fn read_box_span_at_handles_standard_largesize_eof_and_malformed() {
+    use libimg_io::isobmff::read_box_span_at;
+    use libimg_io::{MeteredSource, SliceSource};
+
+    let mut buf = bmff_box(b"free", &[0xAA; 1024]);
+    // 64-bit largesize box (16-byte header + 2048-byte payload).
+    let large_off = buf.len() as u64;
+    buf.extend_from_slice(&1u32.to_be_bytes());
+    buf.extend_from_slice(b"uuid");
+    buf.extend_from_slice(&(16u64 + 2048).to_be_bytes());
+    buf.extend_from_slice(&[0xBB; 2048]);
+    // size == 0 to-EOF box (8-byte header + 512-byte payload).
+    let eof_off = buf.len() as u64;
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(b"mdat");
+    buf.extend_from_slice(&[0xCC; 512]);
+
+    let total = buf.len() as u64;
+    let src = MeteredSource::new(SliceSource::new(&buf));
+    let s1 = read_box_span_at(&src, 0, Some(total)).unwrap();
+    assert_eq!(&s1.fourcc, b"free");
+    assert_eq!(s1.header_bytes, 8);
+    assert_eq!(s1.body_offset, 8);
+    assert_eq!(s1.body_len, Some(1024));
+    assert_eq!(s1.end_offset(), Some(large_off));
+
+    let s2 = read_box_span_at(&src, large_off, Some(total)).unwrap();
+    assert_eq!(&s2.fourcc, b"uuid");
+    assert_eq!(s2.header_bytes, 16);
+    assert_eq!(s2.body_len, Some(2048));
+    assert_eq!(s2.end_offset(), Some(eof_off));
+
+    let s3 = read_box_span_at(&src, eof_off, Some(total)).unwrap();
+    assert_eq!(&s3.fourcc, b"mdat");
+    assert_eq!(s3.body_len, Some(512));
+    assert_eq!(s3.end_offset(), Some(total));
+    assert!(s3.extends_to_eof);
+    assert!(read_box_span_at(&src, total, Some(total)).is_err());
+    // Only the three headers (8 + 16 + 8 = 32 bytes) were read — zero payload bytes.
+    assert_eq!(src.meter().bytes_read(), 32);
+
+    // Unknown end_limit preserves unbounded `size == 0`.
+    let s3_open = read_box_span_at(&src, eof_off, None).unwrap();
+    assert_eq!(s3_open.body_len, None);
+    assert_eq!(s3_open.end_offset(), None);
+
+    // Malformed headers.
+    let bad_small = SliceSource::new(b"\x00\x00\x00\x07free");
+    assert!(read_box_span_at(&bad_small, 0, Some(8)).is_err());
+    let bad_large = SliceSource::new(b"\x00\x00\x00\x01free\x00\x00\x00\x00\x00\x00\x00\x0F");
+    assert!(read_box_span_at(&bad_large, 0, Some(16)).is_err());
+    let mut bad_ovf = vec![0u8; 24];
+    bad_ovf[8..16].copy_from_slice(b"\x00\x00\x00\x01free");
+    bad_ovf[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+    assert!(read_box_span_at(&SliceSource::new(&bad_ovf), 8, None).is_err());
+    let bad_past = SliceSource::new(b"\x00\x00\x00\x20free");
+    assert!(read_box_span_at(&bad_past, 0, Some(8)).is_err());
+    let bad_trunc = SliceSource::new(b"\x00\x00\x00\x10");
+    assert!(read_box_span_at(&bad_trunc, 0, Some(4)).is_err());
+}

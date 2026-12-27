@@ -196,6 +196,14 @@ pub fn register_builtin_ops(registry: &mut OpRegistry) -> ImgResult<()> {
             vec![],
         ),
         simple_op(
+            "tone_map",
+            "color",
+            "Scene-referred tone mapping (Reinhard, ACES, AgX, Filmic) with chroma preservation",
+            0,
+            true,
+            vec![],
+        ),
+        simple_op(
             "mask_lerp",
             "compose",
             "Linear interpolation toward a target RGBA color",

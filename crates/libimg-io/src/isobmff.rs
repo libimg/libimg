@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 
-use crate::{CycleGuard, SafeCursor};
+use crate::{ByteSource, CycleGuard, SafeCursor};
 
 /// Hard upper bound on ISOBMFF box nesting depth and `iref` reference-chain depth
 /// enforced by [`guard_from_budget`], [`BoxIter`], [`parse_container`], and
@@ -77,6 +77,142 @@ impl<'a> BoxHeader<'a> {
     pub fn cursor(&self) -> SafeCursor<'a> {
         SafeCursor::with_base_offset(self.body, self.body_offset)
     }
+}
+
+/// Positional ISOBMFF box header read from a [`ByteSource`] without reading its payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxSpan {
+    /// Absolute stream offset of the box header.
+    pub offset: u64,
+    /// 4-byte box type code.
+    pub fourcc: [u8; 4],
+    /// Absolute stream offset of the first payload byte.
+    pub body_offset: u64,
+    /// Header length in bytes (`8` for standard/to-EOF, `16` for 64-bit `largesize`).
+    pub header_bytes: u64,
+    /// Payload length in bytes (`None` only when `extends_to_eof` and `end_limit` is unknown).
+    pub body_len: Option<u64>,
+    /// `true` when the wire `size32` field was `0` (extends to end of container).
+    pub extends_to_eof: bool,
+}
+
+impl BoxSpan {
+    /// Exclusive end offset of this box when its length is known.
+    #[inline]
+    pub const fn end_offset(&self) -> Option<u64> {
+        match self.body_len {
+            Some(len) => self.body_offset.checked_add(len),
+            None => None,
+        }
+    }
+}
+
+/// Read an 8- or 16-byte ISOBMFF box header at `offset` from `source` without
+/// buffering the box payload, enabling seek-efficient scanning of large `mdat`
+/// or preview boxes.
+///
+/// When `end_limit` is `Some(limit)`, both the header and declared box end are
+/// strictly checked against `limit`. When `end_limit` is `None` (e.g. a
+/// possibly-incomplete prefix), `size32 == 0` yields `body_len = None`.
+pub fn read_box_span_at<S: ByteSource + ?Sized>(
+    source: &S,
+    offset: u64,
+    end_limit: Option<u64>,
+) -> ImgResult<BoxSpan> {
+    let hdr8_end = offset
+        .checked_add(8)
+        .ok_or_else(|| ImgError::overflow("isobmff_box_header_end", Some(offset), Some(8)))?;
+    if let Some(limit) = end_limit
+        && hdr8_end > limit
+    {
+        return Err(ImgError::malformed_bounds(
+            "truncated ISOBMFF box header",
+            Some(offset),
+            8,
+            limit.saturating_sub(offset),
+        ));
+    }
+    let mut hdr = [0u8; 8];
+    source.read_exact_at(offset, &mut hdr)?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+
+    let (header_bytes, body_len, extends_to_eof) = if size32 == 1 {
+        let hdr16_end = offset
+            .checked_add(16)
+            .ok_or_else(|| ImgError::overflow("isobmff_box_header_end", Some(offset), Some(16)))?;
+        if let Some(limit) = end_limit
+            && hdr16_end > limit
+        {
+            return Err(ImgError::malformed_bounds(
+                "truncated ISOBMFF 64-bit largesize header",
+                Some(offset),
+                16,
+                limit.saturating_sub(offset),
+            ));
+        }
+        let mut ext = [0u8; 8];
+        source.read_exact_at(hdr8_end, &mut ext)?;
+        let large = u64::from_be_bytes(ext);
+        if large < 16 {
+            return Err(ImgError::malformed_bounds(
+                "container box smaller than header",
+                Some(offset),
+                16,
+                large,
+            ));
+        }
+        let end = offset
+            .checked_add(large)
+            .ok_or_else(|| ImgError::overflow("box_end_offset", Some(offset), Some(large)))?;
+        if let Some(limit) = end_limit
+            && end > limit
+        {
+            return Err(ImgError::malformed_bounds(
+                "ISOBMFF box extends past enclosing bound",
+                Some(offset),
+                limit.saturating_sub(offset),
+                large,
+            ));
+        }
+        (16u64, Some(large - 16), false)
+    } else if size32 == 0 {
+        let len = end_limit.map(|limit| limit - hdr8_end);
+        (8u64, len, true)
+    } else {
+        let size = u64::from(size32);
+        if size < 8 {
+            return Err(ImgError::malformed_bounds(
+                "container box smaller than header",
+                Some(offset),
+                8,
+                size,
+            ));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| ImgError::overflow("box_end_offset", Some(offset), Some(size)))?;
+        if let Some(limit) = end_limit
+            && end > limit
+        {
+            return Err(ImgError::malformed_bounds(
+                "ISOBMFF box extends past enclosing bound",
+                Some(offset),
+                limit.saturating_sub(offset),
+                size,
+            ));
+        }
+        (8u64, Some(size - 8), false)
+    };
+
+    Ok(BoxSpan {
+        offset,
+        fourcc,
+        body_offset: offset + header_bytes,
+        header_bytes,
+        body_len,
+        extends_to_eof,
+    })
 }
 
 /// Parsed 4-byte ISOBMFF `FullBox` `version` (8-bit) and `flags` (24-bit).
@@ -195,6 +331,7 @@ pub struct BoxIter<'a> {
     cur: SafeCursor<'a>,
     depth: u32,
     max_depth: u32,
+    max_boxes: u32,
     remaining_boxes: u32,
     done: bool,
 }
@@ -215,6 +352,7 @@ impl<'a> BoxIter<'a> {
             cur: SafeCursor::with_base_offset(src, base_offset),
             depth: 1,
             max_depth: max_depth.min(MAX_ISOBMFF_DEPTH),
+            max_boxes,
             remaining_boxes: max_boxes,
             done: false,
         }
@@ -268,6 +406,7 @@ impl<'a> BoxIter<'a> {
             cur: SafeCursor::with_base_offset(sub, sub_offset),
             depth: next_depth,
             max_depth: self.max_depth,
+            max_boxes: self.max_boxes,
             remaining_boxes: self.remaining_boxes,
             done: false,
         })
@@ -285,10 +424,11 @@ impl<'a> BoxIter<'a> {
             ));
         }
         if self.remaining_boxes == 0 {
+            let limit = u64::from(self.max_boxes);
             return Err(ImgError::budget_exceeded_at(
                 BudgetKind::IfdEntries,
-                0,
-                1,
+                limit,
+                limit.saturating_add(1),
                 offset,
                 "ISOBMFF box count limit exceeded",
             ));
@@ -598,6 +738,9 @@ pub struct IsobmffMeta<'a> {
     pub auxl: Vec<(u32, u32)>,
     pub cdsc: Vec<(u32, u32)>,
     pub prem: HashSet<(u32, u32)>,
+    /// Additional `iref` edges `(fourcc, from_id, to_id)` (e.g. `thmb`), checked
+    /// independently per `fourcc` for cycles and reference-chain depth by
+    /// [`parse_meta_box`].
     pub other_refs: Vec<([u8; 4], u32, u32)>,
     pub metadata_bytes: u64,
     saw_iinf: bool,
@@ -1100,10 +1243,11 @@ fn parse_iref(
         Ok(())
     })?;
 
-    // Check `dimg`, `auxl`, `cdsc`, and `prem` independently so valid premultiplied
-    // containers (`auxl: alpha -> primary` + `prem: primary -> alpha`) are not
-    // flagged as cycles. Self-loops are already rejected above, so graphs with
-    // at most one edge cannot contain a cycle or exceed `max_depth >= 1`.
+    // Check `dimg`, `auxl`, `cdsc`, `prem`, and each distinct `other_refs` fourcc
+    // independently so valid cross-type pairs (`auxl: alpha -> primary` +
+    // `prem: primary -> alpha`) are not flagged as cycles. Self-loops are already
+    // rejected above, so graphs with at most one edge cannot contain a cycle or
+    // exceed `max_depth >= 1`.
     if dimg_edges_count > 1 || (dimg_edges_count == 1 && max_depth == 0) {
         let mut edges = Vec::with_capacity(dimg_edges_count);
         for (&from_id, targets) in &meta.dimg {
@@ -1124,6 +1268,29 @@ fn parse_iref(
     if meta.prem.len() > 1 || (meta.prem.len() == 1 && max_depth == 0) {
         let mut edges: Vec<(u32, u32)> = meta.prem.iter().copied().collect();
         check_iref_acyclic(&mut edges, max_depth, base_offset, guard.steps())?;
+    }
+    if meta.other_refs.len() > 1 || (meta.other_refs.len() == 1 && max_depth == 0) {
+        let mut sorted = meta.other_refs.clone();
+        libimg_core::sort_unstable_compact(&mut sorted);
+        let mut edges = Vec::new();
+        let mut start = 0usize;
+        while start < sorted.len() {
+            let tag = sorted[start].0;
+            let mut end = start + 1;
+            while end < sorted.len() && sorted[end].0 == tag {
+                end += 1;
+            }
+            let count = end - start;
+            if count > 1 || (count == 1 && max_depth == 0) {
+                edges.clear();
+                edges.reserve(count);
+                for &(_, from_id, to_id) in &sorted[start..end] {
+                    edges.push((from_id, to_id));
+                }
+                check_iref_acyclic(&mut edges, max_depth, base_offset, guard.steps())?;
+            }
+            start = end;
+        }
     }
     Ok(())
 }

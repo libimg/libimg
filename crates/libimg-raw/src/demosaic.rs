@@ -8,11 +8,19 @@ use libimg_ops::point::{
 use serde::{Deserialize, Serialize};
 
 use crate::camera::{CameraProfile, det_3x3};
+use crate::dcp::DngCameraProfile;
 use crate::dng::DngMetadata;
+use crate::dng_opcodes::{
+    DngOpcodeLists, OpcodeImage, apply_opcode_list, apply_opcode_list_rgba_f32,
+};
 use crate::formats::CameraRawMetadata;
+use crate::smartraw::{
+    SmartRawOptions, denoise_cfa_plane, denoise_chroma_rgba_f32, recover_highlights_rgba_f32,
+};
 use crate::unpack::{
     CfaChannel, RawMosaicBuffer, XTransPattern, bayer_channel_at, bayer_phase_index,
-    try_alloc_vec_cap, try_alloc_vec_filled, validate_bayer_pattern, validate_cfa_pattern,
+    shift_bayer_pattern, try_alloc_vec_cap, try_alloc_vec_filled, validate_bayer_pattern,
+    validate_cfa_pattern,
 };
 
 /// CFA demosaicing algorithm selection (2×2 Bayer and 6×6 X-Trans).
@@ -73,7 +81,8 @@ impl DemosaicAlgorithm {
     }
 }
 
-/// Parameters controlling sensor linearization, white balance, demosaicing, and color transform.
+/// Parameters controlling sensor linearization, white balance, demosaicing, color transform,
+/// and opt-in SmartRAW ISP stages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DevelopParams {
     pub algorithm: DemosaicAlgorithm,
@@ -82,6 +91,23 @@ pub struct DevelopParams {
     pub as_shot_neutral: [f32; 3],
     pub color_matrix_1: [[f32; 3]; 3],
     pub clamp_output: bool,
+    /// Opt-in SmartRAW ISP, DNG opcode, dual-illuminant DCP, LCP, and tone-mapping options.
+    #[serde(default, skip_serializing_if = "SmartRawOptions::is_default")]
+    pub smart_raw: SmartRawOptions,
+}
+
+impl Default for DevelopParams {
+    fn default() -> Self {
+        Self {
+            algorithm: DemosaicAlgorithm::MalvarHeCutler,
+            black_level: [0.0; 4],
+            white_level: [65535.0; 4],
+            as_shot_neutral: [1.0, 1.0, 1.0],
+            color_matrix_1: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            clamp_output: true,
+            smart_raw: SmartRawOptions::default(),
+        }
+    }
 }
 
 impl DevelopParams {
@@ -99,6 +125,7 @@ impl DevelopParams {
             as_shot_neutral: [1.0, 1.0, 1.0],
             color_matrix_1: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             clamp_output: true,
+            smart_raw: SmartRawOptions::default(),
         }
     }
 
@@ -112,6 +139,7 @@ impl DevelopParams {
             as_shot_neutral: profile.as_shot_neutral,
             color_matrix_1: profile.color_matrix_1,
             clamp_output: true,
+            smart_raw: SmartRawOptions::default(),
         })
     }
 
@@ -144,9 +172,30 @@ impl DevelopParams {
             as_shot_neutral,
             color_matrix_1,
             clamp_output: true,
+            smart_raw: SmartRawOptions::default(),
         };
         params.validate()?;
         Ok(params)
+    }
+
+    /// Same as [`Self::from_dng_metadata`], additionally enabling any embedded
+    /// dual-illuminant [`DngCameraProfile`] carried on `meta`.
+    pub fn from_dng_metadata_with_dcp(
+        meta: &DngMetadata,
+        fallback: Option<&CameraProfile>,
+    ) -> ImgResult<Self> {
+        let mut params = Self::from_dng_metadata(meta, fallback)?;
+        params.smart_raw.use_embedded_dcp = true;
+        params.smart_raw.dcp_profile = meta.camera_profile.clone();
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Replace the [`SmartRawOptions`] on this parameter set.
+    #[must_use]
+    pub fn with_smart_raw(mut self, smart_raw: SmartRawOptions) -> Self {
+        self.smart_raw = smart_raw;
+        self
     }
 
     /// Build develop parameters from decoded [`CameraRawMetadata`], filling missing tags from
@@ -182,6 +231,7 @@ impl DevelopParams {
             as_shot_neutral,
             color_matrix_1,
             clamp_output: true,
+            smart_raw: SmartRawOptions::default(),
         };
         params.validate()?;
         Ok(params)
@@ -233,6 +283,7 @@ impl DevelopParams {
                 None,
             ));
         }
+        self.smart_raw.validate()?;
         Ok(())
     }
 }
@@ -358,6 +409,11 @@ pub fn develop_raw_pixels_with_simd(
         .map_err(|_| ImgError::overflow("develop_raw_px_usize", Some(px_u64), None))?;
     let w_usize = w as usize;
     let h_usize = h as usize;
+
+    if !params.smart_raw.is_isp_noop() {
+        let (_ow, _oh, px) = develop_raw_pixels_extended(mosaic, params, None, None, budget)?;
+        return Ok(px);
+    }
 
     if can_stream_bayer(w_usize, h_usize, pattern, params.algorithm) {
         let stream_scratch = streaming_bayer_scratch_bytes(w, h, params.algorithm)?;
@@ -522,7 +578,9 @@ pub fn develop_raw_with_simd(
         .checked_mul(16)
         .ok_or_else(|| ImgError::overflow("develop_raw_rgba_bytes", Some(px_u64), Some(16)))?;
 
-    if can_stream_bayer(w_usize, h_usize, pattern, params.algorithm) {
+    if params.smart_raw.is_isp_noop()
+        && can_stream_bayer(w_usize, h_usize, pattern, params.algorithm)
+    {
         let stream_scratch = streaming_bayer_scratch_bytes(w, h, params.algorithm)?;
         if stream_scratch <= rgba_bytes {
             let peak_bytes = rgba_bytes.checked_add(stream_scratch).ok_or_else(|| {
@@ -568,6 +626,16 @@ pub fn develop_raw_with_simd(
     budget.check_alloc_bytes(peak_bytes)?;
 
     let pixels = develop_raw_pixels_with_simd(mosaic, params, budget, simd_enabled)?;
+    pack_developed_rgba(mosaic, w, h, &pixels, budget)
+}
+
+fn pack_developed_rgba(
+    mosaic: &RawMosaicBuffer,
+    w: u32,
+    h: u32,
+    pixels: &[[f32; 4]],
+    budget: &ResourceBudget,
+) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
     let spec = linear_srgb_rgba_f32_spec(w, h)?;
     let mut bytes = try_alloc_vec_cap::<u8>(pixels.len() * 16, budget)?;
     let mut tile = [0u8; 64 * 16];
@@ -581,6 +649,268 @@ pub fn develop_raw_with_simd(
     let mut caps = mosaic.capabilities;
     caps.max_bit_depth = 32;
     Ok((spec, caps, bytes))
+}
+
+/// Full SmartRAW + DNG `OpcodeList2`/`OpcodeList3` + optional embedded DCP
+/// development path (`OpcodeList1` is applied to raw `u16` samples prior to
+/// `ActiveArea` cropping in `dng.rs`).
+pub(crate) fn develop_raw_with_opcodes(
+    mosaic: &RawMosaicBuffer,
+    params: &DevelopParams,
+    opcodes: Option<&DngOpcodeLists>,
+    embedded_dcp: Option<&DngCameraProfile>,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
+    let w = mosaic.width();
+    let h = mosaic.height();
+    let policy = params.smart_raw.opcode_policy;
+    let active_dcp = params.smart_raw.dcp_profile.as_deref().or_else(|| {
+        params
+            .smart_raw
+            .use_embedded_dcp
+            .then_some(embedded_dcp)
+            .flatten()
+    });
+    let opcodes_noop = !params.smart_raw.apply_opcodes
+        || opcodes.is_none_or(|lists| {
+            lists.list2.is_identity_for(w, h, 1, policy)
+                && lists.list3.is_identity_for(w, h, 3, policy)
+        });
+    if params.smart_raw.is_isp_noop() && active_dcp.is_none() && opcodes_noop {
+        return develop_raw_with_simd(mosaic, params, budget, simd_enabled);
+    }
+    let (ow, oh, pixels) =
+        develop_raw_pixels_extended(mosaic, params, opcodes, embedded_dcp, budget)?;
+    let out_px = budget.check_dimensions(ow, oh)?;
+    let peak_bytes = out_px
+        .checked_mul(32)
+        .ok_or_else(|| ImgError::overflow("develop_raw_peak_bytes", Some(out_px), Some(32)))?;
+    budget.check_alloc_bytes(peak_bytes)?;
+    pack_developed_rgba(mosaic, ow, oh, &pixels, budget)
+}
+
+fn develop_raw_pixels_extended(
+    mosaic: &RawMosaicBuffer,
+    params: &DevelopParams,
+    opcodes: Option<&DngOpcodeLists>,
+    embedded_dcp: Option<&DngCameraProfile>,
+    budget: &ResourceBudget,
+) -> ImgResult<(u32, u32, Vec<[f32; 4]>)> {
+    budget.validate()?;
+    params.validate()?;
+    let mut pattern = mosaic.pattern()?;
+    params.algorithm.validate_for_pattern(pattern)?;
+
+    let mut w = mosaic.width();
+    let mut h = mosaic.height();
+    let px_u64 = budget.check_dimensions(w, h)?;
+    let expected_px = usize::try_from(px_u64)
+        .map_err(|_| ImgError::overflow("develop_raw_px_usize", Some(px_u64), None))?;
+    if mosaic.samples.len() != expected_px {
+        return Err(ImgError::malformed_bounds(
+            "mosaic sample length mismatch",
+            None,
+            expected_px as u64,
+            mosaic.samples.len() as u64,
+        ));
+    }
+
+    let rgba_bytes = px_u64
+        .checked_mul(16)
+        .ok_or_else(|| ImgError::overflow("develop_raw_rgba_bytes", Some(px_u64), Some(16)))?;
+    let scratch_bpp = 4u64 + params.algorithm.extra_scratch_bytes_per_pixel();
+    let scratch_bytes = px_u64.checked_mul(scratch_bpp).ok_or_else(|| {
+        ImgError::overflow("develop_raw_scratch_bytes", Some(px_u64), Some(scratch_bpp))
+    })?;
+    let total_live = rgba_bytes.checked_add(scratch_bytes).ok_or_else(|| {
+        ImgError::overflow(
+            "develop_raw_live_bytes",
+            Some(rgba_bytes),
+            Some(scratch_bytes),
+        )
+    })?;
+    budget.check_alloc_bytes(total_live)?;
+
+    let DevelopCoeffs {
+        wb_gains,
+        inv_span,
+        cam_wb_to_srgb,
+    } = compute_develop_coeffs(params)?;
+    let active_dcp = params.smart_raw.dcp_profile.as_deref().or_else(|| {
+        params
+            .smart_raw
+            .use_embedded_dcp
+            .then_some(embedded_dcp)
+            .flatten()
+    });
+    let resolved_dcp = match active_dcp {
+        Some(dcp) => Some(dcp.resolve_transform(params.as_shot_neutral)?),
+        None => None,
+    };
+
+    // 1. Black/white linearization into sensor-space `[0, 1+]` CFA plane.
+    let mut norm = try_alloc_vec_cap::<f32>(expected_px, budget)?;
+    let mut xtrans = mosaic.xtrans_pattern();
+    let w0 = w as usize;
+    for y in 0..h {
+        let row_off = (y as usize) * w0;
+        for x in 0..w {
+            let phase = if let Some(xp) = xtrans {
+                match xp.channel_at(x, y).rgb_index() {
+                    0 => 0,
+                    1 => 1 + (y & 1) as usize,
+                    _ => 3,
+                }
+            } else {
+                bayer_phase_index(x, y)
+            };
+            let raw = f32::from(mosaic.samples[row_off + (x as usize)]);
+            let lin = ((raw - params.black_level[phase]) * inv_span[phase]).max(0.0);
+            norm.push(if lin.is_finite() { lin } else { f32::MAX });
+        }
+    }
+
+    // 2. DNG OpcodeList2 (post-linearization, pre-WB/demosaic).
+    let policy = params.smart_raw.opcode_policy;
+    if params.smart_raw.apply_opcodes
+        && let Some(lists) = opcodes
+        && !lists.list2.is_identity_for(w, h, 1, policy)
+    {
+        let mut img = OpcodeImage::new(w, h, 1, norm)?;
+        apply_opcode_list(&mut img, &lists.list2, policy, budget)?;
+        let (trim_top, trim_left) = img.trim_origin;
+        if trim_top != 0 || trim_left != 0 {
+            if let Some(xp) = xtrans {
+                xtrans = Some(xp.shifted(trim_left, trim_top));
+            } else {
+                pattern = shift_bayer_pattern(pattern, trim_left, trim_top)?;
+            }
+        }
+        w = img.width;
+        h = img.height;
+        norm = img.data;
+    }
+
+    // 3. Pre-demosaic CFA-aware denoising (impulse, green equilibration, luma).
+    if params.smart_raw.denoise.has_cfa_stage() {
+        denoise_cfa_plane(
+            w,
+            h,
+            pattern,
+            xtrans.as_ref(),
+            &mut norm,
+            params.smart_raw.denoise,
+            budget,
+        )?;
+    }
+
+    // 4. White balance scaling.
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    for y in 0..h {
+        let row_off = (y as usize) * w_usize;
+        for x in 0..w {
+            let ch = if let Some(xp) = xtrans {
+                xp.channel_at(x, y)
+            } else {
+                bayer_channel_at(pattern, x, y)?
+            };
+            let lin = norm[row_off + (x as usize)];
+            let wb_px = eval_white_balance(wb_gains, [lin, lin, lin, 1.0]);
+            let val = wb_px[ch.rgb_index()];
+            norm[row_off + (x as usize)] = if val.is_finite() {
+                val.max(0.0)
+            } else {
+                f32::MAX
+            };
+        }
+    }
+
+    // 5. Demosaic into WB-linear camera RGBA f32 and release the CFA plane.
+    let mut out = try_alloc_vec_filled(w_usize * h_usize, [0.0f32, 0.0, 0.0, 1.0], budget)?;
+    demosaic_normalized_plane(
+        &norm,
+        w_usize,
+        h_usize,
+        pattern,
+        xtrans,
+        params.algorithm,
+        &mut out,
+    )?;
+    drop(norm);
+
+    // 6. Clipped-channel highlight reconstruction in WB-linear camera RGB.
+    if !params.smart_raw.highlight_recovery.is_off() {
+        recover_highlights_rgba_f32(
+            w,
+            h,
+            &mut out,
+            wb_gains,
+            params.smart_raw.highlight_recovery,
+        )?;
+    }
+
+    // 7. DNG OpcodeList3 (post-demosaic 3-plane linear RGB).
+    if params.smart_raw.apply_opcodes
+        && let Some(lists) = opcodes
+        && !lists.list3.is_identity_for(w, h, 3, policy)
+    {
+        let (nw, nh, _, _) =
+            apply_opcode_list_rgba_f32(w, h, &mut out, &lists.list3, policy, budget)?;
+        w = nw;
+        h = nh;
+    }
+
+    // 8. Optional LCP lens correction (distortion, R/B TCA, vignette).
+    if let Some(lcp) = &params.smart_raw.lens_profile {
+        lcp.apply_rgba_f32(w, h, &mut out, budget)?;
+    }
+
+    // 9. Color transform (dual-illuminant DCP or single-illuminant ColorMatrix1).
+    if let Some(ref xform) = resolved_dcp {
+        for px in &mut out {
+            *px = xform.apply_pixel(*px);
+        }
+    } else {
+        for px in &mut out {
+            let mut rgb = if px[0] == px[1] && px[1] == px[2] {
+                [px[0], px[0], px[0], 1.0]
+            } else {
+                eval_color_matrix_3x3(&cam_wb_to_srgb, *px)
+            };
+            rgb[3] = 1.0;
+            *px = rgb;
+        }
+    }
+
+    // 10. Optional post-demosaic luma-preserving chroma denoise.
+    if params.smart_raw.denoise.chroma_strength > 0.0 {
+        denoise_chroma_rgba_f32(
+            w,
+            h,
+            &mut out,
+            params.smart_raw.denoise.chroma_strength,
+            budget,
+        )?;
+    }
+
+    // 11. Optional scene-referred global or edge-aware local tone mapping.
+    if let Some(ref tm) = params.smart_raw.tone_map {
+        tm.apply_rgba_f32(w, h, &mut out, budget)?;
+    }
+
+    // 12. Final output clamp.
+    if params.clamp_output {
+        for px in &mut out {
+            px[0] = px[0].clamp(0.0, 1.0);
+            px[1] = px[1].clamp(0.0, 1.0);
+            px[2] = px[2].clamp(0.0, 1.0);
+            px[3] = 1.0;
+        }
+    }
+
+    Ok((w, h, out))
 }
 
 struct DevelopCoeffs {
@@ -2005,34 +2335,7 @@ pub fn camera_wb_to_linear_srgb(
     ];
     let xyz_n = mul_mat_vec(&cam_to_xyz, neutral);
 
-    // Bradford cone response matrix and its inverse.
-    const BRADFORD: [[f64; 3]; 3] = [
-        [0.8951, 0.2664, -0.1614],
-        [-0.7502, 1.7135, 0.0367],
-        [0.0389, -0.0685, 1.0296],
-    ];
-    let bradford_inv = invert_3x3_f64(&BRADFORD)?;
-
-    // Exact IEC 61966-2-1 D65 white point (x=0.3127, y=0.3290, Y=1.0).
-    const D65_XYZ: [f64; 3] = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290];
-    let cone_src = mul_mat_vec(&BRADFORD, xyz_n);
-    let cone_dst = mul_mat_vec(&BRADFORD, D65_XYZ);
-    for (i, &c) in cone_src.iter().enumerate() {
-        if !c.is_finite() || c.abs() < 1e-9 {
-            return Err(ImgError::malformed(
-                format!(
-                    "degenerate white point cone response[{i}] from ColorMatrix1 + AsShotNeutral"
-                ),
-                None,
-            ));
-        }
-    }
-    let scale = [
-        [cone_dst[0] / cone_src[0], 0.0, 0.0],
-        [0.0, cone_dst[1] / cone_src[1], 0.0],
-        [0.0, 0.0, cone_dst[2] / cone_src[2]],
-    ];
-    let cat = mul_mat_mat(&bradford_inv, &mul_mat_mat(&scale, &BRADFORD));
+    let cat = bradford_cat(xyz_n, D65_XYZ)?;
 
     // Exact IEC 61966-2-1 sRGB -> XYZ(D65) derived from primaries (0.64,0.33), (0.30,0.60), (0.15,0.06) and D65.
     let srgb_to_xyz = derive_srgb_to_xyz_d65()?;
@@ -2069,26 +2372,61 @@ pub fn camera_wb_to_linear_srgb(
     Ok(out)
 }
 
-fn derive_srgb_to_xyz_d65() -> ImgResult<[[f64; 3]; 3]> {
-    const XR: f64 = 0.64;
-    const YR: f64 = 0.33;
-    const XG: f64 = 0.30;
-    const YG: f64 = 0.60;
-    const XB: f64 = 0.15;
-    const YB: f64 = 0.06;
-    const D65: [f64; 3] = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290];
+/// Exact IEC 61966-2-1 D65 white point (`x=0.3127, y=0.3290, Y=1.0`).
+pub(crate) const D65_XYZ: [f64; 3] = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290];
 
+/// Compute the 3×3 Bradford chromatic adaptation matrix mapping `src_xyz` to `dst_xyz`.
+pub(crate) fn bradford_cat(src_xyz: [f64; 3], dst_xyz: [f64; 3]) -> ImgResult<[[f64; 3]; 3]> {
+    const BRADFORD: [[f64; 3]; 3] = [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ];
+    let bradford_inv = invert_3x3_f64(&BRADFORD)?;
+    let cone_src = mul_mat_vec(&BRADFORD, src_xyz);
+    let cone_dst = mul_mat_vec(&BRADFORD, dst_xyz);
+    for (i, &c) in cone_src.iter().enumerate() {
+        if !c.is_finite() || c.abs() < 1e-9 {
+            return Err(ImgError::malformed(
+                format!(
+                    "degenerate white point cone response[{i}] from ColorMatrix1 + AsShotNeutral"
+                ),
+                None,
+            ));
+        }
+    }
+    let scale = [
+        [cone_dst[0] / cone_src[0], 0.0, 0.0],
+        [0.0, cone_dst[1] / cone_src[1], 0.0],
+        [0.0, 0.0, cone_dst[2] / cone_src[2]],
+    ];
+    Ok(mul_mat_mat(&bradford_inv, &mul_mat_mat(&scale, &BRADFORD)))
+}
+
+pub(crate) fn derive_srgb_to_xyz_d65() -> ImgResult<[[f64; 3]; 3]> {
+    derive_rgb_to_xyz((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), D65_XYZ)
+}
+
+pub(crate) fn derive_rgb_to_xyz(
+    r: (f64, f64),
+    g: (f64, f64),
+    b: (f64, f64),
+    white_xyz: [f64; 3],
+) -> ImgResult<[[f64; 3]; 3]> {
+    let (xr, yr) = r;
+    let (xg, yg) = g;
+    let (xb, yb) = b;
     let primaries = [
-        [XR / YR, XG / YG, XB / YB],
+        [xr / yr, xg / yg, xb / yb],
         [1.0, 1.0, 1.0],
         [
-            (1.0 - XR - YR) / YR,
-            (1.0 - XG - YG) / YG,
-            (1.0 - XB - YB) / YB,
+            (1.0 - xr - yr) / yr,
+            (1.0 - xg - yg) / yg,
+            (1.0 - xb - yb) / yb,
         ],
     ];
     let inv_p = invert_3x3_f64(&primaries)?;
-    let s = mul_mat_vec(&inv_p, D65);
+    let s = mul_mat_vec(&inv_p, white_xyz);
     Ok([
         [
             primaries[0][0] * s[0],
@@ -2108,7 +2446,7 @@ fn derive_srgb_to_xyz_d65() -> ImgResult<[[f64; 3]; 3]> {
     ])
 }
 
-fn invert_3x3_f64(m: &[[f64; 3]; 3]) -> ImgResult<[[f64; 3]; 3]> {
+pub(crate) fn invert_3x3_f64(m: &[[f64; 3]; 3]) -> ImgResult<[[f64; 3]; 3]> {
     let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
     let c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
     let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
@@ -2136,7 +2474,7 @@ fn invert_3x3_f64(m: &[[f64; 3]; 3]) -> ImgResult<[[f64; 3]; 3]> {
     ])
 }
 
-fn mul_mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+pub(crate) fn mul_mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
@@ -2144,7 +2482,7 @@ fn mul_mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-fn mul_mat_mat(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn mul_mat_mat(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let mut out = [[0.0; 3]; 3];
     for r in 0..3 {
         for c in 0..3 {
@@ -2180,6 +2518,7 @@ mod tests {
                 as_shot_neutral: [0.5, 1.0, 0.7],
                 color_matrix_1: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 clamp_output: true,
+                smart_raw: SmartRawOptions::default(),
             };
             for w in [2usize, 3, 4, 5, 255, 256, 257, 511, 512, 513] {
                 let samples: Vec<u16> = (0..w * h)

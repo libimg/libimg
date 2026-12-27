@@ -2579,7 +2579,9 @@ fn raf_bayer_xtrans_crop_embedded_tiff_and_adversarial() {
 fn calibration_registry_override_extensions_and_over_64kib_parity() {
     let budget = ResourceBudget::default();
 
-    for ext in ["cr2", "CR2", ".nef", "arw", "orf", "rw2", "raf"] {
+    for ext in [
+        "cr2", "CR2", "cr3", "CR3", ".cr3", ".nef", "arw", "orf", "rw2", "raf",
+    ] {
         assert_eq!(
             CodecFormat::from_extension(ext),
             Some(CodecFormat::Raw),

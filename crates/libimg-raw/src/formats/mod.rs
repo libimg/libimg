@@ -1,14 +1,15 @@
 //! Clean-room vendor camera RAW container sniffing, preflight, and decoding
-//! (`CR2`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`).
+//! (`CR2`, `CR3`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`).
 //!
 //! All parsers are authored strictly from public container/tag specifications
-//! (TIFF 6.0, TIFF/EP, ITU-T T.81 lossless JPEG, and public vendor header/tag
-//! documentation) and reuse `libimg-raw`'s existing `TiffReaderCtx`, `SafeCursor`,
-//! `CycleGuard`, `MeteredSource`, and `ljpeg` decoder. Zero third-party color
-//! matrices or proprietary fixed Huffman tables are embedded.
+//! (TIFF 6.0, TIFF/EP, ISO/IEC 14496-12 ISOBMFF, ITU-T T.81 lossless JPEG, and
+//! public vendor header/tag documentation) and reuse `libimg-io::isobmff`,
+//! `TiffReaderCtx`, `SafeCursor`, `CycleGuard`, `MeteredSource`, and `ljpeg`.
+//! Zero third-party color matrices or proprietary fixed Huffman tables are embedded.
 
 mod arw;
 mod cr2;
+mod cr3;
 mod nef;
 mod orf;
 mod raf;
@@ -101,6 +102,8 @@ pub(super) const RAF_MAGIC: &[u8; 16] = b"FUJIFILMCCD-RAW ";
 pub enum CameraRawFormat {
     /// Canon CR2 (TIFF + `CR\x02\x00` header, `0xC640` SliceInfo, lossless LJPEG-92).
     Cr2,
+    /// Canon CR3 (ISOBMFF `ftyp 'crx '`, `CMT1..CMT4`/`CTBO`, `CRAW`/`CMP1` lossless CRX).
+    Cr3,
     /// Nikon NEF (TIFF/EP uncompressed, packed 12/14-bit, LJPEG-92 / DHT+curve).
     Nef,
     /// Sony ARW (ARW2 16B/16px delta-packed, TIFF/SR2 uncompressed/packed, LJPEG-92).
@@ -119,6 +122,7 @@ impl CameraRawFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cr2 => "cr2",
+            Self::Cr3 => "cr3",
             Self::Nef => "nef",
             Self::Arw => "arw",
             Self::Orf => "orf",
@@ -132,6 +136,7 @@ impl CameraRawFormat {
     pub const fn default_profile_id(self, cfa_pattern: CfaPattern) -> &'static str {
         match self {
             Self::Cr2 => "cr2_generic_bayer",
+            Self::Cr3 => "cr3_generic_bayer",
             Self::Nef => "nef_generic_bayer",
             Self::Arw => "arw_generic_bayer",
             Self::Orf => "orf_generic_bayer",
@@ -208,7 +213,8 @@ pub struct CameraRawImage {
 }
 
 /// Return `true` if `head` starts with a non-standard-TIFF camera RAW magic
-/// (Olympus ORF `IIRO`/`IIRS`/`MMOR`, Panasonic RW2 `0x0055`, or Fujifilm RAF).
+/// (Canon CR3 `ftyp 'crx '`, Olympus ORF `IIRO`/`IIRS`/`MMOR`, Panasonic RW2
+/// `0x0055`, or Fujifilm RAF).
 #[inline]
 pub fn has_non_tiff_camera_raw_magic(head: &[u8]) -> bool {
     sniff_non_tiff_magic(head).is_some()
@@ -228,6 +234,9 @@ fn sniff_non_tiff_magic(head: &[u8]) -> Option<CameraRawFormat> {
     if head.starts_with(RAF_MAGIC_PREFIX) {
         return Some(CameraRawFormat::Raf);
     }
+    if cr3::is_cr3_magic(head) {
+        return Some(CameraRawFormat::Cr3);
+    }
     None
 }
 
@@ -237,7 +246,7 @@ struct TiffSniffResult {
     may_be_raw_past_prefix: bool,
 }
 
-/// Sniff a byte slice for any of the six supported vendor camera RAW formats.
+/// Sniff a byte slice for any of the seven supported vendor camera RAW formats.
 ///
 /// Standard TIFF containers carrying `DNGVersion` (`50706`) return `None` so they
 /// continue routing to the DNG decoder.
@@ -249,7 +258,7 @@ pub fn sniff_camera_raw(src: &[u8]) -> Option<CameraRawFormat> {
 }
 
 /// Return `true` if `src` is recognized as a vendor camera RAW container
-/// (`CR2`, `NEF`, `ARW`, `ORF`, `RW2`, or `RAF`).
+/// (`CR2`, `CR3`, `NEF`, `ARW`, `ORF`, `RW2`, or `RAF`).
 #[inline]
 pub fn looks_like_camera_raw(src: &[u8]) -> bool {
     sniff_camera_raw(src).is_some()
@@ -552,6 +561,7 @@ pub fn decode_camera_raw_source<S: ByteSource + ?Sized>(
     let src: &dyn ByteSource = &metered;
     let mosaic = match plan.kind {
         RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Cr3(p) => cr3::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Arw(p) => arw::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
@@ -562,6 +572,86 @@ pub fn decode_camera_raw_source<S: ByteSource + ?Sized>(
         metadata: plan.metadata,
         mosaic,
     })
+}
+
+/// Decode a spatial ROI `rect = (x, y, width, height)` from a vendor camera RAW
+/// [`ByteSource`], shifting the CFA pattern for odd offsets.
+///
+/// For tiled Canon CR3 containers, only `0xFF01` tile headers up to the last
+/// intersecting tile and the payloads of tiles overlapping `rect` are read.
+/// Other vendor RAW formats decode under `budget` and crop to `rect`.
+pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
+    source: &S,
+    rect: (u32, u32, u32, u32),
+    budget: &ResourceBudget,
+) -> ImgResult<RawMosaicBuffer> {
+    budget.validate()?;
+    let (rx, ry, rw, rh) = rect;
+    if rw == 0 || rh == 0 {
+        return Err(ImgError::malformed(
+            "camera RAW ROI width and height must be strictly positive",
+            None,
+        ));
+    }
+    let metered = MeteredSource::with_budget(RefByteSource(source), budget.clone());
+    let plan = inspect_camera_raw_source(&metered, budget)?;
+    let rx_end = rx.checked_add(rw).ok_or_else(|| {
+        ImgError::overflow("raw_roi_x_end", Some(u64::from(rx)), Some(u64::from(rw)))
+    })?;
+    let ry_end = ry.checked_add(rh).ok_or_else(|| {
+        ImgError::overflow("raw_roi_y_end", Some(u64::from(ry)), Some(u64::from(rh)))
+    })?;
+    if rx_end > plan.metadata.width || ry_end > plan.metadata.height {
+        return Err(ImgError::malformed_bounds(
+            "camera RAW ROI exceeds decoded mosaic dimensions",
+            None,
+            u64::from(plan.metadata.width.max(plan.metadata.height)),
+            u64::from(rx_end.max(ry_end)),
+        ));
+    }
+    let src: &dyn ByteSource = &metered;
+    if let RawPlanKind::Cr3(ref p) = plan.kind {
+        return cr3::decode_roi(src, &plan.metadata, p, rect, budget);
+    }
+
+    let projected_reads = metered
+        .meter()
+        .bytes_read()
+        .saturating_add(plan.kind.remaining_payload_bytes());
+    budget.check_bytes_read(projected_reads)?;
+    let full = match plan.kind {
+        RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Cr3(p) => return cr3::decode_roi(src, &plan.metadata, &p, rect, budget),
+        RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Arw(p) => arw::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Raf(p) => raf::decode(src, &plan.metadata, p, budget)?,
+    };
+    let crop = CropRect {
+        left: rx,
+        top: ry,
+        width: rw,
+        height: rh,
+    };
+    let (cfa, xp) = shift_cfa_for_crop(
+        plan.metadata.cfa_pattern,
+        plan.metadata.xtrans_pattern,
+        crop,
+    )?;
+    let cropped = crop_samples(
+        full.samples,
+        plan.metadata.width,
+        plan.metadata.height,
+        Some(crop),
+        budget,
+    )?;
+    let mut roi_meta = plan.metadata;
+    roi_meta.width = rw;
+    roi_meta.height = rh;
+    roi_meta.cfa_pattern = cfa;
+    roi_meta.xtrans_pattern = xp;
+    build_mosaic(&roi_meta, cropped, full.capabilities.seek_tier, None)
 }
 
 /// Decode a vendor camera RAW container from an in-memory byte slice.
@@ -578,6 +668,7 @@ struct RawPlan {
 
 enum RawPlanKind {
     Cr2(cr2::Cr2Plan),
+    Cr3(cr3::Cr3Plan),
     Nef(nef::NefPlan),
     Arw(arw::ArwPlan),
     Orf(orf::OrfPlan),
@@ -589,6 +680,7 @@ impl RawPlanKind {
     fn remaining_payload_bytes(&self) -> u64 {
         match self {
             Self::Cr2(p) => p.remaining_payload_bytes(),
+            Self::Cr3(p) => p.payload_bytes(),
             Self::Nef(p) => p.payload_bytes(),
             Self::Arw(p) => p.payload_bytes(),
             Self::Orf(p) => p.payload_bytes(),
@@ -618,6 +710,9 @@ fn inspect_camera_raw_source(
 
     if &hdr[0..8] == b"FUJIFILM" {
         return raf::inspect(source, hdr, budget);
+    }
+    if &hdr[4..8] == b"ftyp" {
+        return cr3::inspect(source, hdr, budget);
     }
 
     let big_endian = match &hdr[0..2] {

@@ -908,6 +908,25 @@ fn parse_node_op(node: &DagNodeSpec) -> AgentResult<ParsedDagOp> {
             let seed = opt_u64(id, p, "seed")?.unwrap_or(0);
             ParsedDagOp::Point(Op::Dither { levels, seed })
         }
+        "tone_map" => {
+            reject_unknown_keys(
+                id,
+                p,
+                &["curve", "exposure_ev", "white_point", "chroma_preserve"],
+            )?;
+            let curve = opt_tone_map_curve(id, p, "curve")?;
+            let exposure_ev = opt_f32(id, p, "exposure_ev")?.unwrap_or(0.0);
+            let white_point =
+                opt_f32(id, p, "white_point")?.unwrap_or(libimg_ops::DEFAULT_TONE_MAP_WHITE_POINT);
+            let chroma_preserve = opt_f32(id, p, "chroma_preserve")?
+                .unwrap_or(libimg_ops::DEFAULT_TONE_MAP_CHROMA_PRESERVE);
+            ParsedDagOp::Point(Op::ToneMap {
+                curve,
+                exposure_ev,
+                white_point,
+                chroma_preserve,
+            })
+        }
         "mask_lerp" => {
             reject_unknown_keys(id, p, &["target", "amount"])?;
             let target = req_vec4_or_scalar(id, p, "target")?;
@@ -1516,6 +1535,30 @@ fn req_mat4(
         }
     }
     Ok(out)
+}
+
+fn opt_tone_map_curve(
+    node_id: &str,
+    params: &BTreeMap<String, Value>,
+    key: &str,
+) -> AgentResult<libimg_ops::ToneMapCurve> {
+    let Some(val) = params.get(key) else {
+        return Ok(libimg_ops::ToneMapCurve::default());
+    };
+    let s = val.as_str().ok_or_else(|| {
+        AgentError::schema_invalid(
+            format!("node `{node_id}` parameter `{key}` must be a tone_map curve string"),
+            Some(node_id.to_owned()),
+            None,
+        )
+    })?;
+    libimg_ops::ToneMapCurve::from_id(s).ok_or_else(|| {
+        AgentError::schema_invalid(
+            format!("node `{node_id}` unknown tone_map curve `{s}`"),
+            Some(node_id.to_owned()),
+            Some("Expected one of: reinhard, aces, agx, filmic.".to_owned()),
+        )
+    })
 }
 
 fn req_sample_type(

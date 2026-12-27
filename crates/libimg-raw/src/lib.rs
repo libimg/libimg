@@ -1,17 +1,26 @@
 #![forbid(unsafe_code)]
 
 //! Clean-room Bayer and 6×6 X-Trans RAW unpacking, hot-loadable camera TOML profiles,
-//! DNG 1.4/1.7 read/write, vendor camera RAW container decoders (`CR2`, `NEF`, `ARW`,
-//! `ORF`, `RW2`, `RAF`), and bilinear / Malvar-He-Cutler / RCD / X-Trans demosaicing
-//! for `libimg`.
+//! DNG 1.4/1.7 read/write, DNG 1.3–1.6 `OpcodeList1/2/3` execution, dual-illuminant
+//! DCP/LCP profiles, vendor camera RAW container decoders (`CR2`, `CR3`, `NEF`, `ARW`,
+//! `ORF`, `RW2`, `RAF`), bilinear / Malvar-He-Cutler / RCD / X-Trans demosaicing,
+//! and pure-image SmartRAW ISP stages for `libimg`.
 
 pub mod camera;
+pub mod dcp;
 pub mod demosaic;
 pub mod dng;
+pub mod dng_opcodes;
 pub mod formats;
+pub mod smartraw;
 pub mod unpack;
 
 pub use camera::{CameraProfile, CameraRegistry};
+pub use dcp::{
+    DCP_TIFF_MAGIC, DngCameraProfile, HsvLut, HsvLutEncoding, LensCorrectionProfile, MAX_DCP_BYTES,
+    MAX_HSV_LUT_ENTRIES, ResolvedDcpTransform, TcaModel, cct_interpolation_weight,
+    illuminant_cct_kelvin, xy_to_cct_kelvin,
+};
 pub use demosaic::{
     DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer, demosaic_cfa,
     demosaic_xtrans, develop_raw, develop_raw_pixels, develop_raw_pixels_with_simd,
@@ -22,11 +31,22 @@ pub use dng::{
     decode_dng, decode_dng_roi_source, decode_dng_source, encode_dng, encode_dng_simple,
     looks_like_dng, preflight_dng_source,
 };
+pub use dng_opcodes::{
+    DngOpcode, DngOpcodeLists, GainMapOpcode, MAX_GAIN_MAP_ENTRIES, MAX_MAP_POLY_DEGREE,
+    MAX_MAP_TABLE_ENTRIES, MAX_OPCODE_LIST_BYTES, MAX_OPCODES_PER_LIST,
+    MAX_SUPPORTED_OPCODE_VERSION, OpcodeAreaSpec, OpcodeEntry, OpcodeFlags, OpcodeImage,
+    OpcodeList, OpcodePolicy, apply_opcode_list, apply_opcode_list_raw_u16,
+    apply_opcode_list_rgba_f32, encode_opcode_list, parse_opcode_list, validate_opcode_list_header,
+};
 pub use formats::{
     CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, decode_camera_raw,
-    decode_camera_raw_source, has_non_tiff_camera_raw_magic, looks_like_camera_raw,
-    may_be_camera_raw_prefix, preflight_camera_raw_prefix, preflight_camera_raw_source,
-    sniff_camera_raw,
+    decode_camera_raw_roi_source, decode_camera_raw_source, has_non_tiff_camera_raw_magic,
+    looks_like_camera_raw, may_be_camera_raw_prefix, preflight_camera_raw_prefix,
+    preflight_camera_raw_source, sniff_camera_raw,
+};
+pub use smartraw::{
+    HighlightRecoveryMode, HighlightRecoveryParams, RawDenoiseParams, RawToneMap, SmartRawOptions,
+    denoise_cfa_plane, denoise_chroma_rgba_f32, recover_highlights_rgba_f32,
 };
 pub use unpack::{
     CfaChannel, RawMosaicBuffer, RawPackFormat, RawUnpackParams, XTransPattern, bayer_channel_at,

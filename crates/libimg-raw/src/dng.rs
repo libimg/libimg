@@ -9,9 +9,14 @@ use libimg_io::{ByteSource, CycleGuard, MeteredSource, SafeCursor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::dcp::{DcpSeed, DngCameraProfile, read_dcp_from_ifds};
 use crate::demosaic::{
     DevelopParams, PreparedBayerDevelop, StreamingBayerDeveloper, can_stream_bayer,
-    develop_raw_with_simd, linear_srgb_rgba_f32_spec, streaming_bayer_scratch_bytes,
+    develop_raw_with_opcodes, linear_srgb_rgba_f32_spec, streaming_bayer_scratch_bytes,
+};
+use crate::dng_opcodes::{
+    DngOpcodeLists, MAX_OPCODE_LIST_BYTES, OpcodeList, OpcodePolicy, apply_opcode_list_raw_u16,
+    parse_opcode_list, validate_opcode_list_header,
 };
 use crate::unpack::{
     RawMosaicBuffer, shift_bayer_pattern, try_alloc_vec_cap, try_alloc_vec_filled,
@@ -171,6 +176,14 @@ pub struct DngMetadata {
     pub as_shot_neutral: Option<[f32; 3]>,
     pub calibration_illuminant1: Option<u16>,
     pub color_matrix_1: Option<[[f32; 3]; 3]>,
+    /// Optional dual-illuminant / extended DNG camera profile parsed from IFD tags
+    /// (`ColorMatrix2`, `CameraCalibration1/2`, `ForwardMatrix1/2`, `BaselineExposure`,
+    /// `ProfileHueSatMap*`, `ProfileLookTable*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_profile: Option<Box<DngCameraProfile>>,
+    /// Parsed DNG `OpcodeList1`/`OpcodeList2`/`OpcodeList3` tags (`51008`/`51009`/`51022`).
+    #[serde(default, skip_serializing_if = "DngOpcodeLists::is_empty")]
+    pub opcode_lists: DngOpcodeLists,
     pub endianness: DngEndianness,
     pub has_subifds: bool,
     pub is_bigtiff: bool,
@@ -203,6 +216,8 @@ impl DngMetadata {
             as_shot_neutral: Some([1.0, 1.0, 1.0]),
             calibration_illuminant1: Some(21),
             color_matrix_1: Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            camera_profile: None,
+            opcode_lists: DngOpcodeLists::default(),
             endianness: DngEndianness::Little,
             has_subifds: false,
             is_bigtiff: false,
@@ -752,15 +767,14 @@ fn slice_chunk_bytes<'a>(
     Ok(&src[start..stop])
 }
 
-fn decode_dng_plan_from_slice(
+fn decode_dng_raw_samples_from_slice(
     src: &[u8],
-    plan: DngInspectionPlan,
+    plan: &DngInspectionPlan,
     mut bytes_read: u64,
     budget: &ResourceBudget,
-) -> ImgResult<DngImage> {
+) -> ImgResult<Vec<u16>> {
     let raw_w = plan.metadata.width;
     let raw_h = plan.metadata.height;
-    let pattern = plan.metadata.cfa_pattern;
     let bit_depth = plan.metadata.bit_depth;
 
     let raw_px = u64::from(raw_w)
@@ -797,13 +811,25 @@ fn decode_dng_plan_from_slice(
         decode_chunk_into_mosaic(
             compressed,
             chunk,
-            &plan,
+            plan,
             mask,
             &mut raw_samples,
             &chunk_budget,
         )?;
     }
 
+    Ok(raw_samples)
+}
+
+fn decode_dng_plan_from_slice(
+    src: &[u8],
+    plan: DngInspectionPlan,
+    bytes_read: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<DngImage> {
+    let pattern = plan.metadata.cfa_pattern;
+    let bit_depth = plan.metadata.bit_depth;
+    let raw_samples = decode_dng_raw_samples_from_slice(src, &plan, bytes_read, budget)?;
     finalize_dng_image(plan, pattern, bit_depth, raw_samples)
 }
 
@@ -887,7 +913,17 @@ pub fn decode_and_develop_dng(
         plan.metadata.compression,
         DngCompression::Uncompressed | DngCompression::LosslessJpeg
     );
-    if streamable_comp
+    let policy = params.smart_raw.opcode_policy;
+    let uses_embedded_dcp =
+        params.smart_raw.use_embedded_dcp && plan.metadata.camera_profile.is_some();
+    let opcodes_noop = !params.smart_raw.apply_opcodes
+        || plan
+            .metadata
+            .opcode_lists
+            .is_identity_for((raw_w, raw_h), (final_w, final_h), policy);
+    let can_fast_develop = params.smart_raw.is_isp_noop() && !uses_embedded_dcp && opcodes_noop;
+    if can_fast_develop
+        && streamable_comp
         && has_contiguous_full_width_strips(&plan)
         && can_stream_bayer(
             final_w as usize,
@@ -1025,8 +1061,66 @@ pub fn decode_and_develop_dng(
         }
     }
 
-    let dng = decode_dng_plan_from_slice(src, plan, header_bytes_read, budget)?;
-    develop_raw_with_simd(&dng.mosaic, params, budget, simd_enabled)
+    let mut raw_samples = decode_dng_raw_samples_from_slice(src, &plan, header_bytes_read, budget)?;
+    let mut plan = plan;
+    let mut dev_pattern = pattern;
+    let mut shifted_params;
+    let mut dev_params = params;
+    if params.smart_raw.apply_opcodes
+        && !plan
+            .metadata
+            .opcode_lists
+            .list1
+            .is_identity_for(raw_w, raw_h, 1, policy)
+    {
+        let (nw, nh, trim_top, trim_left) = apply_opcode_list_raw_u16(
+            raw_w,
+            raw_h,
+            mask,
+            &mut raw_samples,
+            &plan.metadata.opcode_lists.list1,
+            policy,
+            budget,
+        )?;
+        plan.metadata.width = nw;
+        plan.metadata.height = nh;
+        if let Some([aa_t, aa_l, aa_b, aa_r]) = plan.metadata.active_area {
+            if aa_b > nh || aa_r > nw {
+                return Err(ImgError::malformed(
+                    "DNG ActiveArea exceeds image dimensions after OpcodeList1 TrimBounds",
+                    None,
+                ));
+            }
+            plan.metadata.active_area = Some([aa_t, aa_l, aa_b, aa_r]);
+        } else if trim_top != 0 || trim_left != 0 {
+            dev_pattern = shift_bayer_pattern(dev_pattern, trim_left, trim_top)?;
+            shifted_params = params.clone();
+            shifted_params.black_level = shift_bayer_quad(params.black_level, trim_left, trim_top);
+            shifted_params.white_level = shift_bayer_quad(params.white_level, trim_left, trim_top);
+            dev_params = &shifted_params;
+        }
+    }
+    let dng = finalize_dng_image(plan, dev_pattern, bit_depth, raw_samples)?;
+    develop_raw_with_opcodes(
+        &dng.mosaic,
+        dev_params,
+        Some(&dng.metadata.opcode_lists),
+        dng.metadata.camera_profile.as_deref(),
+        budget,
+        simd_enabled,
+    )
+}
+
+#[inline]
+fn shift_bayer_quad(q: [f32; 4], dx: u32, dy: u32) -> [f32; 4] {
+    let sx = (dx & 1) as usize;
+    let sy = (dy & 1) as usize;
+    [
+        q[(sy << 1) | sx],
+        q[(sy << 1) | (sx ^ 1)],
+        q[((sy ^ 1) << 1) | sx],
+        q[((sy ^ 1) << 1) | (sx ^ 1)],
+    ]
 }
 
 /// Encode a [`RawMosaicBuffer`] using default [`DngMetadata`] and [`DngWriteOptions`].
@@ -1648,51 +1742,31 @@ fn inspect_dng_source(
         }
     })?;
 
-    // Check DNG OpcodeList bounds on both IFD0 and raw_ifd reading only the 4-byte count header.
+    // Validate and parse DNG OpcodeList1/2/3 on IFD0 and raw_ifd (preferring raw_ifd
+    // when distinct), reading the 4-byte count header first without double-reading.
     let inline_cap = if is_bigtiff { 8u64 } else { 4u64 };
-    for tag_id in [TAG_OPCODE_LIST_1, TAG_OPCODE_LIST_2, TAG_OPCODE_LIST_3] {
-        for ifd in [ifd0, raw_ifd] {
-            if let Some(t) = ifd.raw_tags.get(&tag_id) {
-                let err_offset = (t.payload_bytes > inline_cap).then_some(t.out_of_line_offset);
-                if t.payload_bytes < 4 {
-                    return Err(ImgError::malformed_bounds(
-                        "DNG OpcodeList tag shorter than 4-byte opcode_count header",
-                        err_offset,
-                        4,
-                        t.payload_bytes,
-                    ));
-                }
-                let hdr4 = if t.payload_bytes <= inline_cap {
-                    [
-                        t.inline_bytes[0],
-                        t.inline_bytes[1],
-                        t.inline_bytes[2],
-                        t.inline_bytes[3],
-                    ]
-                } else {
-                    let b = read_chunk_bytes(ctx.source, t.out_of_line_offset, 4, budget)?;
-                    [b[0], b[1], b[2], b[3]]
-                };
-                let opcode_count = u32::from_be_bytes(hdr4);
-                let min_needed = u64::from(opcode_count)
-                    .checked_mul(16)
-                    .and_then(|v| v.checked_add(4))
-                    .ok_or_else(|| {
-                        ImgError::overflow(
-                            "dng_opcode_count",
-                            Some(u64::from(opcode_count)),
-                            Some(16),
-                        )
-                    })?;
-                if min_needed > t.payload_bytes {
-                    return Err(ImgError::malformed_bounds(
-                        "DNG OpcodeList opcode_count exceeds tag payload size",
-                        err_offset,
-                        t.payload_bytes,
-                        min_needed,
-                    ));
-                }
-            }
+    let same_ifd = std::ptr::eq(ifd0, raw_ifd);
+    let mut opcode_lists = DngOpcodeLists::default();
+    for (tag_id, slot) in [
+        (TAG_OPCODE_LIST_1, &mut opcode_lists.list1),
+        (TAG_OPCODE_LIST_2, &mut opcode_lists.list2),
+        (TAG_OPCODE_LIST_3, &mut opcode_lists.list3),
+    ] {
+        let mut parsed_ifd0 = None;
+        if let Some(t) = ifd0.raw_tags.get(&tag_id) {
+            parsed_ifd0 = Some(read_and_parse_opcode_tag(
+                ctx.source, t, inline_cap, budget,
+            )?);
+        }
+        let parsed_raw = if !same_ifd && let Some(t) = raw_ifd.raw_tags.get(&tag_id) {
+            Some(read_and_parse_opcode_tag(
+                ctx.source, t, inline_cap, budget,
+            )?)
+        } else {
+            None
+        };
+        if let Some(list) = parsed_raw.or(parsed_ifd0) {
+            *slot = list;
         }
     }
 
@@ -1972,6 +2046,18 @@ fn inspect_dng_source(
         .optional_tag_u64(ifd0, TAG_CALIBRATION_ILLUMINANT_1)?
         .and_then(|v| u16::try_from(v).ok());
     let color_matrix_1 = ctx.read_optional_matrix_3x3(ifd0, raw_ifd, TAG_COLOR_MATRIX_1)?;
+    let camera_profile = read_dcp_from_ifds(
+        &ctx,
+        ifd0,
+        raw_ifd,
+        false,
+        DcpSeed {
+            color_matrix_1,
+            calibration_illuminant1,
+            unique_camera_model: unique_camera_model.as_deref(),
+        },
+    )?
+    .map(Box::new);
 
     Ok(DngInspectionPlan {
         metadata: DngMetadata {
@@ -1996,6 +2082,8 @@ fn inspect_dng_source(
             as_shot_neutral,
             calibration_illuminant1,
             color_matrix_1,
+            camera_profile,
+            opcode_lists,
             endianness: if big_endian {
                 DngEndianness::Big
             } else {
@@ -2008,6 +2096,58 @@ fn inspect_dng_source(
         total_image_raw_bytes,
         chunks,
     })
+}
+
+fn read_and_parse_opcode_tag<S: ByteSource + ?Sized>(
+    source: &S,
+    t: &RawTagEntry,
+    inline_cap: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<OpcodeList> {
+    let err_offset = (t.payload_bytes > inline_cap).then_some(t.out_of_line_offset);
+    if t.payload_bytes < 4 {
+        return Err(ImgError::malformed_bounds(
+            "DNG OpcodeList tag shorter than 4-byte opcode_count header",
+            err_offset,
+            4,
+            t.payload_bytes,
+        ));
+    }
+    if t.payload_bytes <= inline_cap {
+        let hdr4 = [
+            t.inline_bytes[0],
+            t.inline_bytes[1],
+            t.inline_bytes[2],
+            t.inline_bytes[3],
+        ];
+        let _ = validate_opcode_list_header(hdr4, t.payload_bytes, err_offset)?;
+        return Ok(OpcodeList::default());
+    }
+    let hdr_vec = read_chunk_bytes(source, t.out_of_line_offset, 4, budget)?;
+    let hdr4 = [hdr_vec[0], hdr_vec[1], hdr_vec[2], hdr_vec[3]];
+    let opcode_count = validate_opcode_list_header(hdr4, t.payload_bytes, err_offset)?;
+    if opcode_count == 0 {
+        return Ok(OpcodeList::default());
+    }
+    if t.payload_bytes > MAX_OPCODE_LIST_BYTES {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::MetadataBytes,
+            MAX_OPCODE_LIST_BYTES,
+            t.payload_bytes,
+        ));
+    }
+    budget.check_metadata_bytes(t.payload_bytes)?;
+    budget.check_alloc_bytes(t.payload_bytes)?;
+    let total_usize = usize::try_from(t.payload_bytes)
+        .map_err(|_| ImgError::overflow("dng_opcode_list_usize", Some(t.payload_bytes), None))?;
+    let mut raw = try_alloc_vec_filled(total_usize, 0u8, budget)?;
+    raw[..4].copy_from_slice(&hdr4);
+    let tail_off = t
+        .out_of_line_offset
+        .checked_add(4)
+        .ok_or_else(|| ImgError::overflow("dng_opcode_tail_offset", None, None))?;
+    source.read_exact_at(tail_off, &mut raw[4..])?;
+    parse_opcode_list(&raw, err_offset, OpcodePolicy::default(), budget)
 }
 
 pub(crate) struct TiffReaderCtx<'a, S: ?Sized> {

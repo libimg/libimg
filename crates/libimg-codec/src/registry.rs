@@ -603,7 +603,7 @@ fn decode_raw_entry(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedIma
         crate::raw_codec::decode_camera_raw(src, budget)
     } else {
         Err(ImgError::unsupported(
-            "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/NEF/ARW/ORF/RW2/RAF container)",
+            "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/CR3/NEF/ARW/ORF/RW2/RAF container)",
             None,
         ))
     }
@@ -624,7 +624,7 @@ fn decode_raw_preflighted_entry(
         crate::raw_codec::decode_camera_raw_preflighted(src, budget, report, simd_enabled)
     } else {
         Err(ImgError::unsupported(
-            "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/NEF/ARW/ORF/RW2/RAF container)",
+            "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/CR3/NEF/ARW/ORF/RW2/RAF container)",
             None,
         ))
     }
@@ -684,6 +684,9 @@ macro_rules! emit_feature_macro {
         /// Evaluate `cfg!(feature = "<format>")` for a [`CodecFormat`] in the
         /// **calling** crate (preserving Cargo feature-profile isolation under
         /// workspace feature unification, e.g. in `libimg-wasm`).
+        ///
+        /// Calling crates must declare all 18 format feature names in their own
+        /// `Cargo.toml` (`[features]`) to avoid `unexpected_cfgs` warnings.
         #[macro_export]
         macro_rules! codec_feature_enabled {
             ($d format:expr) => {
@@ -1069,11 +1072,11 @@ define_formats! {
         feature: "raw",
         encode_enabled: false,
         id: "raw",
-        display_name: "Camera RAW (CR2/NEF/ARW/ORF/RW2/RAF) & Bayer Unpack",
+        display_name: "Camera RAW (CR2/CR3/NEF/ARW/ORF/RW2/RAF) & Bayer Unpack",
         mime_type: "image/x-raw",
         container: ContainerKind::Raw,
-        extensions: &["cr2", "nef", "arw", "orf", "rw2", "raf"],
-        probe_extensions: &["raw", "cfa", "dng", "cr2", "nef", "arw", "orf", "rw2", "raf"],
+        extensions: &["cr2", "cr3", "nef", "arw", "orf", "rw2", "raf"],
+        probe_extensions: &["raw", "cfa", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf"],
         id_aliases: &["bayer"],
         magic_offset: 0,
         magic_bytes: b"II\x2A\x00",
@@ -1754,6 +1757,10 @@ impl CodecDescriptor {
         sink: &mut S,
     ) -> ImgResult<()> {
         if self.can_stream_sequential(src) && self.probe(src) {
+            if STREAM_WIRE_LEN_OPS[self.format as usize].is_some() {
+                let report = preflight::check_container_preflight(src, budget)?;
+                self.check_stream_wire_len(src.get(..2), &report, src.len() as u64)?;
+            }
             let mut decoder = crate::stream::open_stream_decoder(src, budget)?;
             return crate::sink::decode_rows_into(&mut decoder, sink, budget);
         }

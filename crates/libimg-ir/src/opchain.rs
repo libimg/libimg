@@ -1,5 +1,7 @@
 use libimg_core::{ImgError, ImgResult, ResourceBudget, SampleType};
-pub use libimg_ops::{Op, register_builtin_ops};
+pub use libimg_ops::{
+    LocalToneMapParams, Op, PreparedToneMap, ToneMapCurve, ToneMapParams, register_builtin_ops,
+};
 use libimg_ops::{color, point};
 use serde::{Deserialize, Serialize};
 
@@ -134,6 +136,8 @@ pub enum CompiledStage {
     DepthConvert { from: SampleType, to: SampleType },
     /// Deterministic ordered/hash dither.
     Dither { levels: u16, seed: u64 },
+    /// Precomputed scene-referred global tone map.
+    ToneMap(PreparedToneMap),
 }
 
 impl CompiledStage {
@@ -152,7 +156,8 @@ impl CompiledStage {
             | Self::LinearToSrgb
             | Self::Premul
             | Self::Unpremul
-            | Self::Dither { .. } => false,
+            | Self::Dither { .. }
+            | Self::ToneMap(_) => false,
         }
     }
 
@@ -333,6 +338,17 @@ fn op_to_stage(op: &Op, luts: &mut Vec<Vec<f32>>) -> CompiledStage {
             levels: *levels,
             seed: *seed,
         },
+        Op::ToneMap {
+            curve,
+            exposure_ev,
+            white_point,
+            chroma_preserve,
+        } => CompiledStage::ToneMap(PreparedToneMap::new(ToneMapParams {
+            curve: *curve,
+            exposure_ev: *exposure_ev,
+            white_point: *white_point,
+            chroma_preserve: *chroma_preserve,
+        })),
         Op::MaskLerp { target, amount } => {
             let a = *amount;
             let inv = 1.0 - a;
@@ -708,6 +724,7 @@ fn eval_stage_chunk8(
                 *px = color::eval_dither(base_x + k as u32, y, *levels, *seed, *px);
             }
         }
+        CompiledStage::ToneMap(prep) => prep.eval_span_inplace(chunk),
     }
 }
 
@@ -751,5 +768,6 @@ fn eval_stage(stage: &CompiledStage, luts: &[Vec<f32>], x: u32, y: u32, px: [f32
         CompiledStage::Swizzle { order } => color::eval_swizzle(*order, px),
         CompiledStage::DepthConvert { from, to } => color::eval_depth_convert(*from, *to, px),
         CompiledStage::Dither { levels, seed } => color::eval_dither(x, y, *levels, *seed, px),
+        CompiledStage::ToneMap(prep) => prep.eval_pixel(px),
     }
 }
