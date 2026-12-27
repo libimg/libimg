@@ -806,8 +806,14 @@ impl TilePyramid {
         Ok(chosen)
     }
 
-    /// Conservatively project a level-0 `base_roi` into `level`'s pixel coordinates so
-    /// every overlapping destination pixel is included (overflow-free `u64` math).
+    /// Project a level-0 `base_roi` into `level`'s pixel coordinates using proportional
+    /// `[0, bw) -> [0, lw)` and `[0, bh) -> [0, lh)` mapping (`floor` on start, `ceil` on
+    /// end, overflow-free `u64` math).
+    ///
+    /// Note that for `>= 2` chained odd-dimension [`MipDownsampleFilter::Box2x2`] levels,
+    /// proportional mapping can differ by 1 pixel from the exact right-biased `[2d, 2d + 2)`
+    /// (with 3-pixel trailing bucket) reduction footprint: for example, `15 -> 7 -> 3` maps
+    /// `base_roi = [4, 5)` to `[0, 1)` while level-2 `dx = 1` reads level-0 `[4, 8)`.
     pub fn project_roi(&self, base_roi: RectU32, level: usize) -> ImgResult<RectU32> {
         let lvl = self.require_level(level)?;
         let (bw, bh) = self.base_dims();
@@ -1011,7 +1017,11 @@ fn downsample_lanczos(
             } else {
                 src_row
             };
-            resample_h_row_safe(in_row, &mut mid[y * dw_us..(y + 1) * dw_us], &table_x);
+            let mid_row = &mut mid[y * dw_us..(y + 1) * dw_us];
+            resample_h_row_safe(in_row, mid_row, &table_x);
+            for px in mid_row.iter_mut() {
+                *px = sanitize_rgba(*px);
+            }
         }
         drop(clean_row);
 
@@ -1034,6 +1044,9 @@ fn downsample_lanczos(
             }
             let dst_row = &mut dst[dy * dw_us..(dy + 1) * dw_us];
             resample_v_row_safe(&row_ptrs[..active], dst_row, &row_wts[..active]);
+            for px in dst_row.iter_mut() {
+                *px = sanitize_rgba(*px);
+            }
         }
         Ok(())
     })();
@@ -1473,5 +1486,25 @@ mod tests {
         // Oversized dimensions rejected before allocation.
         assert!(TilePyramid::estimate_bytes(u32::MAX, u32::MAX, &cfg, &budget).is_err());
         assert!(TilePyramid::estimate_bytes(0, 16, &cfg, &budget).is_err());
+
+        // Finite f32::MAX / -f32::MAX Lanczos overshoot (negative lobes can push sum > f32::MAX)
+        // is sanitized to 0.0 just like Box2x2, leaving every generated mip level strictly finite.
+        let mut extreme = vec![[f32::MAX; 4]; 16 * 16];
+        for y in 0..16 {
+            for x in 0..16 {
+                if (x / 2 + y / 2) % 2 == 1 {
+                    extreme[y * 16 + x] = [-f32::MAX; 4];
+                }
+            }
+        }
+        let extreme_view = ImageViewF32::new(16, 16, &extreme).unwrap();
+        let extreme_pyr = TilePyramid::build(&extreme_view, cfg, &budget).unwrap();
+        for lvl_idx in 1..extreme_pyr.level_count() {
+            let lvl = extreme_pyr.level(lvl_idx).unwrap();
+            assert!(
+                lvl.pixels().iter().all(|p| p.iter().all(|v| v.is_finite())),
+                "Lanczos level {lvl_idx} contained non-finite sample after f32::MAX input"
+            );
+        }
     }
 }

@@ -8,6 +8,7 @@ pub mod oracles;
 pub mod procure;
 pub mod report;
 pub mod runner;
+pub mod simulate;
 pub mod stats;
 pub mod transport;
 pub mod wasm_runner;

@@ -570,6 +570,167 @@ fn convolve_v(
 }
 "#;
 
+/// Barrier-free direct global-memory variant of [`CONVOLVE_H_WGSL`] used exclusively on
+/// `GpuMemoryArchitecture::Software` adapters (e.g. CPU `llvmpipe`), where host RAM is
+/// already L1/L2-cached and `var<workgroup>` zero-init + `workgroupBarrier()` emulation
+/// incurs coroutine-lowering overhead. Identical bindings, uniform layout, and math.
+pub(crate) const CONVOLVE_H_DIRECT_WGSL: &str = r#"
+struct ConvolveParams {
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: ConvolveParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> weights: array<f32>;
+
+fn sanitize_f32(x: f32) -> f32 {
+    if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
+        return 0.0;
+    }
+    return x;
+}
+
+fn sanitize_vec4(v: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        sanitize_f32(v.x),
+        sanitize_f32(v.y),
+        sanitize_f32(v.z),
+        sanitize_f32(v.w),
+    );
+}
+
+fn resolve_border(coord: i32, len: i32, mode: u32) -> i32 {
+    if (coord >= 0 && coord < len) {
+        return coord;
+    }
+    if (mode == 1u) {
+        return -1;
+    }
+    if (mode == 2u) {
+        if (len <= 1) {
+            return 0;
+        }
+        let two_p = 2 * (len - 1);
+        var idx = coord % two_p;
+        if (idx < 0) {
+            idx = idx + two_p;
+        }
+        if (idx >= len) {
+            idx = two_p - idx;
+        }
+        return idx;
+    }
+    return clamp(coord, 0, len - 1);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn convolve_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    let width = params.dims.x;
+    let height = params.dims.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let radius_u = params.dims.z;
+    let radius = i32(radius_u);
+    let taps = radius_u * 2u + 1u;
+    let mode = params.dims.w;
+    let w_i32 = i32(width);
+    let x_i32 = i32(x);
+    let row_base = y * width;
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var k: u32 = 0u; k < taps; k = k + 1u) {
+        let sx = resolve_border(x_i32 + i32(k) - radius, w_i32, mode);
+        if (sx >= 0) {
+            acc = acc + sanitize_vec4(src_rgba[row_base + u32(sx)]) * sanitize_f32(weights[k]);
+        }
+    }
+    dst_rgba[row_base + x] = sanitize_vec4(acc);
+}
+"#;
+
+/// Barrier-free direct global-memory variant of [`CONVOLVE_V_WGSL`] used exclusively on
+/// `GpuMemoryArchitecture::Software` adapters. Identical bindings, uniform layout, and math.
+pub(crate) const CONVOLVE_V_DIRECT_WGSL: &str = r#"
+struct ConvolveParams {
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: ConvolveParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> weights: array<f32>;
+
+fn sanitize_f32(x: f32) -> f32 {
+    if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
+        return 0.0;
+    }
+    return x;
+}
+
+fn sanitize_vec4(v: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        sanitize_f32(v.x),
+        sanitize_f32(v.y),
+        sanitize_f32(v.z),
+        sanitize_f32(v.w),
+    );
+}
+
+fn resolve_border(coord: i32, len: i32, mode: u32) -> i32 {
+    if (coord >= 0 && coord < len) {
+        return coord;
+    }
+    if (mode == 1u) {
+        return -1;
+    }
+    if (mode == 2u) {
+        if (len <= 1) {
+            return 0;
+        }
+        let two_p = 2 * (len - 1);
+        var idx = coord % two_p;
+        if (idx < 0) {
+            idx = idx + two_p;
+        }
+        if (idx >= len) {
+            idx = two_p - idx;
+        }
+        return idx;
+    }
+    return clamp(coord, 0, len - 1);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn convolve_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    let width = params.dims.x;
+    let height = params.dims.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let radius_u = params.dims.z;
+    let radius = i32(radius_u);
+    let taps = radius_u * 2u + 1u;
+    let mode = params.dims.w;
+    let h_i32 = i32(height);
+    let y_i32 = i32(y);
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var k: u32 = 0u; k < taps; k = k + 1u) {
+        let sy = resolve_border(y_i32 + i32(k) - radius, h_i32, mode);
+        if (sy >= 0) {
+            acc = acc + sanitize_vec4(src_rgba[u32(sy) * width + x]) * sanitize_f32(weights[k]);
+        }
+    }
+    dst_rgba[y * width + x] = sanitize_vec4(acc);
+}
+"#;
+
 /// Normalized `[0.0, 1.0]` `vec4<f32>` -> packed `u8` (RGBA8 or tightly packed RGB8) compute kernel.
 ///
 /// Uses bit-exact IEEE-754 classification (`NaN` / negative / `-Inf` -> `0`, `>= 1.0` / `+Inf` ->
@@ -1796,6 +1957,52 @@ pub fn validate_all_shaders() -> ImgResult<Vec<ValidatedShader>> {
     Ok(out)
 }
 
+pub(crate) const SOFTWARE_DIRECT_SHADERS: &[ShaderDescriptor] = &[
+    ShaderDescriptor {
+        name: "convolve_h_direct",
+        entry_point: "convolve_h",
+        source: CONVOLVE_H_DIRECT_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "convolve_v_direct",
+        entry_point: "convolve_v",
+        source: CONVOLVE_V_DIRECT_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+];
+
+/// Validate the barrier-free direct convolution shaders used on `Software` GPU adapters.
+pub(crate) fn validate_software_shaders() -> ImgResult<()> {
+    for desc in SOFTWARE_DIRECT_SHADERS {
+        let validated = validate_wgsl(desc.name, desc.source)?;
+        if validated.entry_points != [desc.entry_point] {
+            return Err(ImgError::malformed(
+                format!(
+                    "shader '{}' expected entry point '{}', got {:?}",
+                    desc.name, desc.entry_point, validated.entry_points
+                ),
+                None,
+            ));
+        }
+        if validated.workgroup_sizes != [desc.workgroup_size]
+            || validated.workgroup_storage_bytes != 0
+        {
+            return Err(ImgError::malformed(
+                format!(
+                    "software shader '{}' expected {:?} with 0 workgroup bytes, got {:?} / {}",
+                    desc.name,
+                    desc.workgroup_size,
+                    validated.workgroup_sizes,
+                    validated.workgroup_storage_bytes
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1860,6 +2067,14 @@ mod tests {
                 "{name} workgroup memory"
             );
         }
+
+        validate_software_shaders().expect("validate_software_shaders must succeed");
+        for desc in SOFTWARE_DIRECT_SHADERS {
+            let s = validate_wgsl(desc.name, desc.source).expect("direct shader valid");
+            assert_eq!(s.global_binding_count, 4);
+            assert_eq!(s.workgroup_storage_bytes, 0);
+            assert!(!desc.source.contains("workgroupBarrier"));
+        }
     }
 
     #[test]
@@ -1870,7 +2085,7 @@ mod tests {
         };
 
         for lang_version in [(2, 3), (3, 0)] {
-            for desc in ALL_SHADERS {
+            for desc in ALL_SHADERS.iter().chain(SOFTWARE_DIRECT_SHADERS.iter()) {
                 let module = wgsl::parse_str(desc.source).unwrap_or_else(|e| {
                     panic!(
                         "{}: parse failed: {}",

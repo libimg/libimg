@@ -515,11 +515,7 @@ impl DngCameraProfile {
         self.validate()?;
         let mut tags: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
         if let Some(u) = &self.unique_camera_model {
-            let mut b = u.as_bytes().to_vec();
-            b.push(0);
-            let count = u32::try_from(b.len()).map_err(|_| {
-                ImgError::overflow("dcp_unique_camera_model_len", Some(b.len() as u64), None)
-            })?;
+            let (count, b) = encode_dcp_ascii(u, "dcp_unique_camera_model_len")?;
             tags.push((TAG_UNIQUE_CAMERA_MODEL, 2, count, b));
         }
         tags.push((
@@ -560,11 +556,7 @@ impl DngCameraProfile {
             ));
         }
         if let Some(name) = &self.name {
-            let mut b = name.as_bytes().to_vec();
-            b.push(0);
-            let count = u32::try_from(b.len()).map_err(|_| {
-                ImgError::overflow("dcp_profile_name_len", Some(b.len() as u64), None)
-            })?;
+            let (count, b) = encode_dcp_ascii(name, "dcp_profile_name_len")?;
             tags.push((TAG_PROFILE_NAME, 2, count, b));
         }
         if let Some(m1) = self.hue_sat_map_1.as_ref().or(self.hue_sat_map_2.as_ref()) {
@@ -1585,6 +1577,21 @@ fn encode_srational_le(v: f32) -> ImgResult<Vec<u8>> {
     Ok(out)
 }
 
+fn checked_dcp_ascii_count(len: usize, ctx: &'static str) -> ImgResult<u32> {
+    if len >= u32::MAX as usize {
+        return Err(ImgError::overflow(ctx, Some(len as u64), Some(1)));
+    }
+    Ok((len as u32) + 1)
+}
+
+fn encode_dcp_ascii(s: &str, ctx: &'static str) -> ImgResult<(u32, Vec<u8>)> {
+    let count = checked_dcp_ascii_count(s.len(), ctx)?;
+    let mut b = Vec::with_capacity(s.len() + 1);
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+    Ok((count, b))
+}
+
 fn encode_mat3_srational(m: &[[f32; 3]; 3]) -> ImgResult<Vec<u8>> {
     let mut out = Vec::with_capacity(72);
     for row in m {
@@ -1760,5 +1767,13 @@ mod tests {
         assert_eq!(got.calibration_illuminant2, Some(21));
         assert_eq!(got.hue_sat_map_1, Some(lut.clone()));
         assert_eq!(got.look_table, Some(lut));
+
+        // Pre-allocation ASCII tag length guard rejects `len >= u32::MAX`.
+        assert_eq!(checked_dcp_ascii_count(0, "dcp_test").unwrap(), 1);
+        assert_eq!(
+            checked_dcp_ascii_count((u32::MAX - 1) as usize, "dcp_test").unwrap(),
+            u32::MAX
+        );
+        assert!(checked_dcp_ascii_count(u32::MAX as usize, "dcp_test").is_err());
     }
 }

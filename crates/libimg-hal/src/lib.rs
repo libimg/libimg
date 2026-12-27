@@ -17,6 +17,6 @@ pub use exec::{SequentialExecutor, TileExecutor};
 pub use profile::{
     BASELINE_WORKGROUP_STORAGE_BYTES, CpuIsaFeatures, CpuTopology, DEFAULT_L1_BLOCK_ELEMS,
     GpuCapabilities, MAX_TUNING_L1_BLOCK_ELEMS, MAX_TUNING_TILE_EDGE,
-    MAX_TUNING_WORKGROUP_INVOCATIONS, MemoryArchitecture, TargetCapabilities, TuningOverrides,
-    TuningProfile,
+    MAX_TUNING_WORKGROUP_INVOCATIONS, MemoryArchitecture, SimulationSpec, SimulationTarget,
+    TargetCapabilities, TuningOverrides, TuningProfile,
 };

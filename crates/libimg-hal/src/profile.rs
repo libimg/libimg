@@ -615,6 +615,789 @@ impl TuningProfile {
     }
 }
 
+/// Explicit offline simulation fixture presets supplying parameterized
+/// [`TargetCapabilities`] and analytical roofline inputs (for example via
+/// `libimg-bench simulate`).
+///
+/// **Runtime separation:** these presets are strictly opt-in simulation fixtures and are
+/// **never** consulted by [`TargetCapabilities::detect`],
+/// [`TargetCapabilities::probe_uncached`], or [`TuningProfile::for_capabilities`].
+/// Calling [`SimulationTarget::tuning_profile`] simply feeds the preset's
+/// [`TargetCapabilities`] through the same dynamic [`TuningProfile::for_capabilities`]
+/// derivation used on real hardware.
+///
+/// Offline simulation presets span Apple M1 through M6 (Base / Pro / Max / Ultra where
+/// shipped, plus [`SimulationTarget::M6MaxPlaceholder`] as a speculative forward-looking
+/// fixture). Apple did not ship an M4 Ultra, and only base M6 has shipped in the M6
+/// generation. Full/unbinned SKU core counts are used except M2 Max, which exposes both
+/// 30-core and 38-core GPU variants (the current simulation optimization focus).
+///
+/// Consistent with macOS `hw.perflevel*` parsing in [`TargetCapabilities`], multi-tier
+/// M5/M6 `Super` and `Performance` cores are folded into `performance_cores` while
+/// `Efficiency` cores map to `efficiency_cores` (so M5 Pro/Max/Ultra `S+P` chips report
+/// `efficiency_cores = 0` and M6 `2S+4P+6E` reports `6P+6E`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SimulationTarget {
+    /// Apple M1 (4P+4E, 68.25 GB/s, Apple7 8-core GPU).
+    M1,
+    /// Apple M1 Pro (8P+2E, 200 GB/s, Apple7 16-core GPU).
+    M1Pro,
+    /// Apple M1 Max (8P+2E, 400 GB/s, Apple7 32-core GPU).
+    M1Max,
+    /// Apple M1 Ultra (16P+4E, 800 GB/s, Apple7 64-core GPU).
+    M1Ultra,
+    /// Apple M2 (4P+4E, 100 GB/s, Apple8 10-core GPU).
+    M2,
+    /// Apple M2 Pro (8P+4E, 200 GB/s, Apple8 19-core GPU).
+    M2Pro,
+    /// Apple M2 Max 30-core GPU (8P+4E, 400 GB/s, Apple8).
+    #[serde(rename = "m2-max-30c")]
+    M2Max30Core,
+    /// Apple M2 Max 38-core GPU (8P+4E, 400 GB/s, Apple8).
+    #[serde(rename = "m2-max-38c")]
+    M2Max38Core,
+    /// Apple M2 Ultra (16P+8E, 800 GB/s, Apple8 76-core GPU).
+    M2Ultra,
+    /// Apple M3 (4P+4E, 100 GB/s, Apple9 10-core GPU).
+    M3,
+    /// Apple M3 Pro (6P+6E, 150 GB/s, Apple9 18-core GPU).
+    M3Pro,
+    /// Apple M3 Max (12P+4E, 400 GB/s, Apple9 40-core GPU).
+    M3Max,
+    /// Apple M3 Ultra (24P+8E, 800 GB/s, Apple9 80-core GPU).
+    M3Ultra,
+    /// Apple M4 (4P+6E, 120 GB/s, Apple9 10-core GPU, SME).
+    M4,
+    /// Apple M4 Pro (10P+4E, 273 GB/s, Apple9 20-core GPU, SME).
+    M4Pro,
+    /// Apple M4 Max (12P+4E, 546 GB/s, Apple9 40-core GPU, SME).
+    M4Max,
+    /// Apple M5 (4S+6E, 153.6 GB/s, Apple10 10-core GPU, SME).
+    M5,
+    /// Apple M5 Pro (6S+12P folded as 18P+0E, 307.2 GB/s, Apple10 20-core GPU, SME).
+    M5Pro,
+    /// Apple M5 Max (6S+12P folded as 18P+0E, 614.4 GB/s, Apple10 40-core GPU, SME).
+    M5Max,
+    /// Apple M5 Ultra (12S+24P folded as 36P+0E, 1228.8 GB/s, Apple10 80-core GPU, SME).
+    M5Ultra,
+    /// Apple M6 (2S+4P+6E folded as 6P+6E, 170 GB/s, 12-core GPU, SME).
+    M6,
+    /// Speculative unannounced forward-looking placeholder fixture (`is_placeholder = true`);
+    /// not published hardware specifications.
+    M6MaxPlaceholder,
+}
+
+/// Parameterized analytical hardware specification for a [`SimulationTarget`].
+///
+/// Bandwidths are expressed in decimal `GB/s` (`10^9` bytes/s). Clock, sustained-bandwidth
+/// fraction, occupancy, and launch-overhead fields are explicit analytical model inputs for
+/// offline roofline and crossover estimation, not measured runtime telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SimulationSpec {
+    pub target: SimulationTarget,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub gpu_family: &'static str,
+    /// `true` for speculative/unannounced forward-looking fixtures
+    /// (e.g. [`SimulationTarget::M6MaxPlaceholder`]).
+    pub is_placeholder: bool,
+    /// `true` when nominal clock, cache, or GPU-family/SRAM parameters are estimated
+    /// analytical inputs rather than independently published specs (e.g. M5/M6 and
+    /// speculative placeholders).
+    pub microarch_estimated: bool,
+    pub capabilities: TargetCapabilities,
+    /// Peak unified memory bandwidth in decimal `GB/s` (`10^9 B/s`).
+    pub memory_bandwidth_gb_s: f64,
+    /// Number of 128-bit NEON FP/SIMD execution pipes per P-core.
+    pub p_core_neon_pipes: u32,
+    /// Number of 128-bit NEON FP/SIMD execution pipes per E-core.
+    pub e_core_neon_pipes: u32,
+    /// Nominal P-core clock frequency in GHz.
+    pub p_core_clock_ghz: f64,
+    /// Nominal E-core clock frequency in GHz.
+    pub e_core_clock_ghz: f64,
+    /// Modeled single-P-core sustained DRAM bandwidth ceiling in decimal `GB/s`.
+    pub cpu_single_core_bw_gb_s: f64,
+    /// Modeled fraction of `memory_bandwidth_gb_s` reachable across all CPU clusters.
+    pub cpu_all_core_bw_fraction: f64,
+    /// GPU SIMD-group (warp/wavefront) width in threads (`32` on Apple Metal GPUs).
+    pub gpu_simdgroup_width: u32,
+    /// FP32 ALUs per GPU core (`128` on Apple7–Apple9 GPUs).
+    pub gpu_fp32_alus_per_core: u32,
+    /// Nominal GPU clock frequency in GHz.
+    pub gpu_clock_ghz: f64,
+    /// Maximum resident threads per GPU core for occupancy modeling.
+    pub gpu_max_threads_per_core: u32,
+    /// Modeled per-core threadgroup SRAM pool in bytes for occupancy modeling.
+    pub gpu_threadgroup_mem_per_core_bytes: u32,
+    /// Modeled fraction of `memory_bandwidth_gb_s` sustained by GPU compute kernels.
+    pub gpu_bw_fraction: f64,
+    /// Modeled fixed Metal command-buffer submit + completion overhead in microseconds.
+    pub gpu_launch_overhead_us: f64,
+    /// Modeled extra fixed overhead in microseconds for staged upload/readback blits.
+    pub gpu_staged_extra_overhead_us: f64,
+}
+
+impl SimulationSpec {
+    /// Theoretical peak FP32 FMA throughput of one P-core in `GFLOP/s` (`pipes * 4 * 2 * GHz`).
+    #[inline]
+    pub fn p_core_fp32_gflops(&self) -> f64 {
+        f64::from(self.p_core_neon_pipes) * 4.0 * 2.0 * self.p_core_clock_ghz
+    }
+
+    /// Theoretical peak FP32 FMA throughput of one E-core in `GFLOP/s` (`pipes * 4 * 2 * GHz`).
+    #[inline]
+    pub fn e_core_fp32_gflops(&self) -> f64 {
+        f64::from(self.e_core_neon_pipes) * 4.0 * 2.0 * self.e_core_clock_ghz
+    }
+
+    /// Theoretical peak FP32 FMA throughput across all P-cores in `GFLOP/s`.
+    #[inline]
+    pub fn cpu_p_only_fp32_gflops(&self) -> f64 {
+        (self.capabilities.topology.performance_cores as f64) * self.p_core_fp32_gflops()
+    }
+
+    /// Theoretical peak FP32 FMA throughput across all P- and E-cores in `GFLOP/s`.
+    #[inline]
+    pub fn cpu_all_fp32_gflops(&self) -> f64 {
+        self.cpu_p_only_fp32_gflops()
+            + (self.capabilities.topology.efficiency_cores as f64) * self.e_core_fp32_gflops()
+    }
+
+    /// Theoretical peak GPU FP32 FMA throughput in `GFLOP/s` (`cores * ALUs * 2 * GHz`).
+    #[inline]
+    pub fn gpu_fp32_gflops(&self) -> f64 {
+        let cores = self
+            .capabilities
+            .gpu
+            .and_then(|g| g.core_count)
+            .unwrap_or(0);
+        f64::from(cores) * f64::from(self.gpu_fp32_alus_per_core) * 2.0 * self.gpu_clock_ghz
+    }
+
+    /// Modeled sustained CPU-cluster memory bandwidth ceiling in decimal `GB/s`.
+    #[inline]
+    pub fn cpu_sustained_bw_gb_s(&self) -> f64 {
+        self.memory_bandwidth_gb_s * self.cpu_all_core_bw_fraction
+    }
+
+    /// Modeled sustained GPU memory bandwidth ceiling in decimal `GB/s`.
+    #[inline]
+    pub fn gpu_sustained_bw_gb_s(&self) -> f64 {
+        self.memory_bandwidth_gb_s * self.gpu_bw_fraction
+    }
+}
+
+struct AppleSimCapsInput {
+    p_cores: usize,
+    e_cores: usize,
+    l2_mib: u64,
+    mem_gib: u64,
+    i8mm: bool,
+    sme: bool,
+    gpu_cores: u32,
+    dynamic_caching: bool,
+}
+
+const fn build_apple_sim_caps(cfg: AppleSimCapsInput) -> TargetCapabilities {
+    let isa = CpuIsaFeatures {
+        sse42: false,
+        avx2: false,
+        fma: false,
+        f16c: false,
+        avx512f: false,
+        neon: true,
+        fp16: true,
+        dotprod: true,
+        i8mm: cfg.i8mm,
+        sme: cfg.sme,
+        crc: true,
+        sve2: false,
+        wasm_simd128: false,
+    };
+    let total_cores = cfg.p_cores + cfg.e_cores;
+    let mem_bytes = cfg.mem_gib * 1024 * 1024 * 1024;
+    TargetCapabilities {
+        cpu: isa.to_cpu_capabilities(),
+        isa,
+        topology: CpuTopology {
+            logical_cores: total_cores,
+            physical_cores: total_cores,
+            performance_cores: cfg.p_cores,
+            efficiency_cores: cfg.e_cores,
+            cacheline_bytes: 128,
+            l1d_cache_bytes: Some(128 * 1024),
+            l2_cache_bytes: Some(cfg.l2_mib * 1024 * 1024),
+            system_memory_bytes: Some(mem_bytes),
+        },
+        gpu: Some(GpuCapabilities {
+            memory_architecture: MemoryArchitecture::Unified,
+            is_apple_gpu: true,
+            supports_dynamic_caching: cfg.dynamic_caching,
+            supports_mappable_primary_buffers: true,
+            supports_timestamp_query: true,
+            max_workgroup_size: [1024, 1024, 1024],
+            max_workgroup_invocations: 1024,
+            max_workgroup_storage_bytes: 32_768,
+            core_count: Some(cfg.gpu_cores),
+            unified_memory_bytes: Some(mem_bytes),
+            max_buffer_bytes: Some(mem_bytes / 2),
+        }),
+    }
+}
+
+struct AppleGenModel {
+    gpu_family: &'static str,
+    l2_mib: u64,
+    i8mm: bool,
+    sme: bool,
+    dynamic_caching: bool,
+    microarch_estimated: bool,
+    p_clock_ghz: f64,
+    e_clock_ghz: f64,
+    gpu_clock_ghz: f64,
+    gpu_tg_mem_bytes: u32,
+    gpu_bw_fraction: f64,
+    gpu_launch_us: f64,
+    gpu_staged_extra_us: f64,
+}
+
+struct AppleSkuInput {
+    target: SimulationTarget,
+    label: &'static str,
+    is_placeholder: bool,
+    p_cores: usize,
+    e_cores: usize,
+    gpu_cores: u32,
+    mem_gib: u64,
+    bw_gb_s: f64,
+    cpu_1c_bw_gb_s: f64,
+    cpu_bw_fraction: f64,
+    p_clock_ghz: Option<f64>,
+    e_clock_ghz: Option<f64>,
+    gpu_clock_ghz: Option<f64>,
+}
+
+const GEN_M1: AppleGenModel = AppleGenModel {
+    gpu_family: "Apple7",
+    l2_mib: 12,
+    i8mm: false,
+    sme: false,
+    dynamic_caching: false,
+    microarch_estimated: false,
+    p_clock_ghz: 3.23,
+    e_clock_ghz: 2.06,
+    gpu_clock_ghz: 1.296,
+    gpu_tg_mem_bytes: 65_536,
+    gpu_bw_fraction: 0.85,
+    gpu_launch_us: 65.0,
+    gpu_staged_extra_us: 35.0,
+};
+
+const GEN_M2: AppleGenModel = AppleGenModel {
+    gpu_family: "Apple8",
+    l2_mib: 16,
+    i8mm: true,
+    sme: false,
+    dynamic_caching: false,
+    microarch_estimated: false,
+    p_clock_ghz: 3.69,
+    e_clock_ghz: 2.42,
+    gpu_clock_ghz: 1.398,
+    gpu_tg_mem_bytes: 65_536,
+    gpu_bw_fraction: 0.85,
+    gpu_launch_us: 60.0,
+    gpu_staged_extra_us: 35.0,
+};
+
+const GEN_M3: AppleGenModel = AppleGenModel {
+    gpu_family: "Apple9",
+    l2_mib: 16,
+    i8mm: true,
+    sme: false,
+    dynamic_caching: true,
+    microarch_estimated: false,
+    p_clock_ghz: 4.05,
+    e_clock_ghz: 2.75,
+    gpu_clock_ghz: 1.38,
+    gpu_tg_mem_bytes: 98_304,
+    gpu_bw_fraction: 0.87,
+    gpu_launch_us: 55.0,
+    gpu_staged_extra_us: 30.0,
+};
+
+const GEN_M4: AppleGenModel = AppleGenModel {
+    gpu_family: "Apple9",
+    l2_mib: 16,
+    i8mm: true,
+    sme: true,
+    dynamic_caching: true,
+    microarch_estimated: false,
+    p_clock_ghz: 4.51,
+    e_clock_ghz: 2.59,
+    gpu_clock_ghz: 1.578,
+    gpu_tg_mem_bytes: 98_304,
+    gpu_bw_fraction: 0.88,
+    gpu_launch_us: 50.0,
+    gpu_staged_extra_us: 30.0,
+};
+
+const GEN_M5: AppleGenModel = AppleGenModel {
+    gpu_family: "Apple10",
+    l2_mib: 16,
+    i8mm: true,
+    sme: true,
+    dynamic_caching: true,
+    microarch_estimated: true,
+    p_clock_ghz: 4.61,
+    e_clock_ghz: 2.90,
+    gpu_clock_ghz: 1.62,
+    gpu_tg_mem_bytes: 98_304,
+    gpu_bw_fraction: 0.88,
+    gpu_launch_us: 48.0,
+    gpu_staged_extra_us: 28.0,
+};
+
+const GEN_M6: AppleGenModel = AppleGenModel {
+    gpu_family: "Apple10+ (modeled)",
+    l2_mib: 16,
+    i8mm: true,
+    sme: true,
+    dynamic_caching: true,
+    microarch_estimated: true,
+    p_clock_ghz: 4.50,
+    e_clock_ghz: 2.95,
+    gpu_clock_ghz: 1.70,
+    gpu_tg_mem_bytes: 131_072,
+    gpu_bw_fraction: 0.88,
+    gpu_launch_us: 45.0,
+    gpu_staged_extra_us: 25.0,
+};
+
+const GEN_M6_PLACEHOLDER: AppleGenModel = AppleGenModel {
+    gpu_family: "Apple10+ (placeholder)",
+    l2_mib: 24,
+    p_clock_ghz: 4.80,
+    e_clock_ghz: 2.90,
+    ..GEN_M6
+};
+
+const fn opt_f64(v: Option<f64>, fallback: f64) -> f64 {
+    match v {
+        Some(x) => x,
+        None => fallback,
+    }
+}
+
+const fn build_apple_sim_spec(family: &AppleGenModel, sku: AppleSkuInput) -> SimulationSpec {
+    SimulationSpec {
+        target: sku.target,
+        id: sku.target.id(),
+        label: sku.label,
+        gpu_family: family.gpu_family,
+        is_placeholder: sku.is_placeholder,
+        microarch_estimated: family.microarch_estimated || sku.is_placeholder,
+        capabilities: build_apple_sim_caps(AppleSimCapsInput {
+            p_cores: sku.p_cores,
+            e_cores: sku.e_cores,
+            l2_mib: family.l2_mib,
+            mem_gib: sku.mem_gib,
+            i8mm: family.i8mm,
+            sme: family.sme,
+            gpu_cores: sku.gpu_cores,
+            dynamic_caching: family.dynamic_caching,
+        }),
+        memory_bandwidth_gb_s: sku.bw_gb_s,
+        p_core_neon_pipes: 4,
+        e_core_neon_pipes: 2,
+        p_core_clock_ghz: opt_f64(sku.p_clock_ghz, family.p_clock_ghz),
+        e_core_clock_ghz: opt_f64(sku.e_clock_ghz, family.e_clock_ghz),
+        cpu_single_core_bw_gb_s: sku.cpu_1c_bw_gb_s,
+        cpu_all_core_bw_fraction: sku.cpu_bw_fraction,
+        gpu_simdgroup_width: 32,
+        gpu_fp32_alus_per_core: 128,
+        gpu_clock_ghz: opt_f64(sku.gpu_clock_ghz, family.gpu_clock_ghz),
+        gpu_max_threads_per_core: 3072,
+        gpu_threadgroup_mem_per_core_bytes: family.gpu_tg_mem_bytes,
+        gpu_bw_fraction: family.gpu_bw_fraction,
+        gpu_launch_overhead_us: family.gpu_launch_us,
+        gpu_staged_extra_overhead_us: family.gpu_staged_extra_us,
+    }
+}
+
+impl SimulationTarget {
+    /// All built-in offline simulation presets in generation and tier order
+    /// (21 shipped M1–M6 tiers plus 1 speculative `M6MaxPlaceholder`).
+    pub const ALL: [Self; 22] = [
+        Self::M1,
+        Self::M1Pro,
+        Self::M1Max,
+        Self::M1Ultra,
+        Self::M2,
+        Self::M2Pro,
+        Self::M2Max30Core,
+        Self::M2Max38Core,
+        Self::M2Ultra,
+        Self::M3,
+        Self::M3Pro,
+        Self::M3Max,
+        Self::M3Ultra,
+        Self::M4,
+        Self::M4Pro,
+        Self::M4Max,
+        Self::M5,
+        Self::M5Pro,
+        Self::M5Max,
+        Self::M5Ultra,
+        Self::M6,
+        Self::M6MaxPlaceholder,
+    ];
+
+    /// Canonical kebab-case CLI identifier for this preset.
+    #[inline]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::M1 => "m1",
+            Self::M1Pro => "m1-pro",
+            Self::M1Max => "m1-max",
+            Self::M1Ultra => "m1-ultra",
+            Self::M2 => "m2",
+            Self::M2Pro => "m2-pro",
+            Self::M2Max30Core => "m2-max-30c",
+            Self::M2Max38Core => "m2-max-38c",
+            Self::M2Ultra => "m2-ultra",
+            Self::M3 => "m3",
+            Self::M3Pro => "m3-pro",
+            Self::M3Max => "m3-max",
+            Self::M3Ultra => "m3-ultra",
+            Self::M4 => "m4",
+            Self::M4Pro => "m4-pro",
+            Self::M4Max => "m4-max",
+            Self::M5 => "m5",
+            Self::M5Pro => "m5-pro",
+            Self::M5Max => "m5-max",
+            Self::M5Ultra => "m5-ultra",
+            Self::M6 => "m6",
+            Self::M6MaxPlaceholder => "m6-max-placeholder",
+        }
+    }
+
+    /// Parse a canonical preset identifier (case-insensitive); `"m2-max"` is accepted as
+    /// a convenience alias for [`SimulationTarget::M2Max38Core`].
+    pub fn from_id(raw: &str) -> ImgResult<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm == "m2-max" {
+            return Ok(Self::M2Max38Core);
+        }
+        if let Some(found) = Self::ALL.into_iter().find(|t| t.id() == norm) {
+            return Ok(found);
+        }
+        let valid = Self::ALL.map(Self::id).join(", ");
+        Err(ImgError::malformed(
+            format!("unknown simulation target '{norm}' (expected one of: {valid})"),
+            None,
+        ))
+    }
+
+    /// Return the full parameterized [`SimulationSpec`] for this offline fixture.
+    pub const fn spec(self) -> SimulationSpec {
+        macro_rules! sku {
+            ($fam:expr, $label:expr, $p:expr, $e:expr, $gpu:expr, $mem:expr, $bw:expr, $bw1:expr, $bwf:expr $(, $k:ident = $v:expr)*) => {
+                build_apple_sim_spec(
+                    &$fam,
+                    AppleSkuInput {
+                        $( $k: $v, )*
+                        ..AppleSkuInput {
+                            target: self,
+                            label: $label,
+                            is_placeholder: false,
+                            p_cores: $p,
+                            e_cores: $e,
+                            gpu_cores: $gpu,
+                            mem_gib: $mem,
+                            bw_gb_s: $bw,
+                            cpu_1c_bw_gb_s: $bw1,
+                            cpu_bw_fraction: $bwf,
+                            p_clock_ghz: None,
+                            e_clock_ghz: None,
+                            gpu_clock_ghz: None,
+                        }
+                    },
+                )
+            };
+        }
+        match self {
+            Self::M1 => sku!(
+                GEN_M1,
+                "Apple M1 (4P+4E, 8-core GPU)",
+                4,
+                4,
+                8,
+                16,
+                68.25,
+                48.0,
+                0.80,
+                gpu_clock_ghz = Some(1.278)
+            ),
+            Self::M1Pro => sku!(
+                GEN_M1,
+                "Apple M1 Pro (8P+2E, 16-core GPU)",
+                8,
+                2,
+                16,
+                32,
+                200.0,
+                85.0,
+                0.75
+            ),
+            Self::M1Max => sku!(
+                GEN_M1,
+                "Apple M1 Max (8P+2E, 32-core GPU)",
+                8,
+                2,
+                32,
+                64,
+                400.0,
+                90.0,
+                0.62
+            ),
+            Self::M1Ultra => sku!(
+                GEN_M1,
+                "Apple M1 Ultra (16P+4E, 64-core GPU)",
+                16,
+                4,
+                64,
+                128,
+                800.0,
+                90.0,
+                0.60
+            ),
+            Self::M2 => sku!(
+                GEN_M2,
+                "Apple M2 (4P+4E, 10-core GPU)",
+                4,
+                4,
+                10,
+                24,
+                100.0,
+                65.0,
+                0.80,
+                p_clock_ghz = Some(3.50)
+            ),
+            Self::M2Pro => sku!(
+                GEN_M2,
+                "Apple M2 Pro (8P+4E, 19-core GPU)",
+                8,
+                4,
+                19,
+                32,
+                200.0,
+                95.0,
+                0.75
+            ),
+            Self::M2Max30Core => sku!(
+                GEN_M2,
+                "Apple M2 Max (8P+4E, 30-core GPU)",
+                8,
+                4,
+                30,
+                32,
+                400.0,
+                100.0,
+                0.65
+            ),
+            Self::M2Max38Core => sku!(
+                GEN_M2,
+                "Apple M2 Max (8P+4E, 38-core GPU)",
+                8,
+                4,
+                38,
+                64,
+                400.0,
+                100.0,
+                0.65
+            ),
+            Self::M2Ultra => sku!(
+                GEN_M2,
+                "Apple M2 Ultra (16P+8E, 76-core GPU)",
+                16,
+                8,
+                76,
+                192,
+                800.0,
+                100.0,
+                0.62
+            ),
+            Self::M3 => sku!(
+                GEN_M3,
+                "Apple M3 (4P+4E, 10-core GPU)",
+                4,
+                4,
+                10,
+                24,
+                100.0,
+                68.0,
+                0.80
+            ),
+            Self::M3Pro => sku!(
+                GEN_M3,
+                "Apple M3 Pro (6P+6E, 18-core GPU)",
+                6,
+                6,
+                18,
+                36,
+                150.0,
+                88.0,
+                0.78
+            ),
+            Self::M3Max => sku!(
+                GEN_M3,
+                "Apple M3 Max (12P+4E, 40-core GPU)",
+                12,
+                4,
+                40,
+                64,
+                400.0,
+                105.0,
+                0.68
+            ),
+            Self::M3Ultra => sku!(
+                GEN_M3,
+                "Apple M3 Ultra (24P+8E, 80-core GPU)",
+                24,
+                8,
+                80,
+                256,
+                800.0,
+                105.0,
+                0.65
+            ),
+            Self::M4 => sku!(
+                GEN_M4,
+                "Apple M4 (4P+6E, 10-core GPU)",
+                4,
+                6,
+                10,
+                24,
+                120.0,
+                78.0,
+                0.80,
+                p_clock_ghz = Some(4.41),
+                e_clock_ghz = Some(2.89),
+                gpu_clock_ghz = Some(1.47)
+            ),
+            Self::M4Pro => sku!(
+                GEN_M4,
+                "Apple M4 Pro (10P+4E, 20-core GPU)",
+                10,
+                4,
+                20,
+                48,
+                273.0,
+                115.0,
+                0.75
+            ),
+            Self::M4Max => sku!(
+                GEN_M4,
+                "Apple M4 Max (12P+4E, 40-core GPU)",
+                12,
+                4,
+                40,
+                64,
+                546.0,
+                125.0,
+                0.70
+            ),
+            Self::M5 => sku!(
+                GEN_M5,
+                "Apple M5 (4S+6E, 10-core GPU)",
+                4,
+                6,
+                10,
+                32,
+                153.6,
+                95.0,
+                0.80
+            ),
+            // M5 Pro/Max/Ultra combine Super + Performance cores (no E-cores);
+            // nominal p_clock_ghz is a blended analytical estimate across both tiers.
+            Self::M5Pro => sku!(
+                GEN_M5,
+                "Apple M5 Pro (6S+12P, 20-core GPU)",
+                18,
+                0,
+                20,
+                64,
+                307.2,
+                120.0,
+                0.78,
+                p_clock_ghz = Some(4.30)
+            ),
+            Self::M5Max => sku!(
+                GEN_M5,
+                "Apple M5 Max (6S+12P, 40-core GPU)",
+                18,
+                0,
+                40,
+                128,
+                614.4,
+                135.0,
+                0.72,
+                p_clock_ghz = Some(4.30)
+            ),
+            Self::M5Ultra => sku!(
+                GEN_M5,
+                "Apple M5 Ultra (12S+24P, 80-core GPU)",
+                36,
+                0,
+                80,
+                256,
+                1228.8,
+                135.0,
+                0.68,
+                p_clock_ghz = Some(4.30)
+            ),
+            // M6 combines 2 Super + 4 Performance + 6 Efficiency cores (folded as 6P+6E).
+            Self::M6 => sku!(
+                GEN_M6,
+                "Apple M6 (2S+4P+6E, 12-core GPU)",
+                6,
+                6,
+                12,
+                32,
+                170.0,
+                105.0,
+                0.80
+            ),
+            Self::M6MaxPlaceholder => sku!(
+                GEN_M6_PLACEHOLDER,
+                "Apple M6 Max Placeholder (speculative, 14P+4E, 48-core GPU)",
+                14,
+                4,
+                48,
+                128,
+                680.0,
+                150.0,
+                0.72,
+                is_placeholder = true
+            ),
+        }
+    }
+
+    /// Return the preset's parameterized [`TargetCapabilities`] input.
+    #[inline]
+    pub const fn capabilities(self) -> TargetCapabilities {
+        self.spec().capabilities
+    }
+
+    /// Derive a [`TuningProfile`] from this preset via [`TuningProfile::for_capabilities`].
+    #[inline]
+    pub fn tuning_profile(self) -> TuningProfile {
+        TuningProfile::for_capabilities(&self.capabilities())
+    }
+}
+
 fn derive_gpu_tuning(
     gpu: &GpuCapabilities,
     system_memory_bytes: Option<u64>,
@@ -888,19 +1671,25 @@ fn parse_macos_sysctl(output: &str, fallback_logical: usize) -> (CpuTopology, Ma
 
 #[cfg(target_os = "linux")]
 fn probe_linux_topology(fallback_logical: usize) -> CpuTopology {
-    use std::collections::BTreeSet;
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    probe_linux_topology_from(
+        std::path::Path::new("/sys/devices/system/cpu"),
+        meminfo.as_deref(),
+        fallback_logical,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn probe_linux_cpu_cache(
+    cpu_root: &std::path::Path,
+    cpu_id: u32,
+) -> (Option<usize>, Option<u64>, Option<u64>) {
     use std::fs;
-    use std::path::Path;
-
-    const MAX_PROBED_CPUS: usize = 1024;
-    let logical_cores = fallback_logical.max(1);
-    let cpu_root = Path::new("/sys/devices/system/cpu");
-
     let mut cacheline: Option<usize> = None;
     let mut l1d: Option<u64> = None;
     let mut l2: Option<u64> = None;
     for idx in 0..8 {
-        let dir = cpu_root.join(format!("cpu0/cache/index{idx}"));
+        let dir = cpu_root.join(format!("cpu{cpu_id}/cache/index{idx}"));
         let Ok(level_s) = fs::read_to_string(dir.join("level")) else {
             continue;
         };
@@ -925,9 +1714,34 @@ fn probe_linux_topology(fallback_logical: usize) -> CpuTopology {
             l2 = parse_linux_cache_size(&sz);
         }
     }
+    (cacheline, l1d, l2)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn update_best_cpu(best: &mut Option<(u64, u32)>, score: u64, cpu_id: u32) {
+    match *best {
+        Some((prev_score, prev_id))
+            if prev_score > score || (prev_score == score && prev_id <= cpu_id) => {}
+        _ => *best = Some((score, cpu_id)),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn probe_linux_topology_from(
+    cpu_root: &std::path::Path,
+    meminfo: Option<&str>,
+    fallback_logical: usize,
+) -> CpuTopology {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    const MAX_PROBED_CPUS: usize = 1024;
+    let logical_cores = fallback_logical.max(1);
 
     let mut capacities = Vec::new();
     let mut max_freqs = Vec::new();
+    let mut best_cap_cpu: Option<(u64, u32)> = None;
+    let mut best_freq_cpu: Option<(u64, u32)> = None;
     let mut phys_ids: BTreeSet<(i64, i64)> = BTreeSet::new();
     let mut seen_cpus = 0usize;
     if let Ok(entries) = fs::read_dir(cpu_root) {
@@ -945,6 +1759,9 @@ fn probe_linux_topology(fallback_logical: usize) -> CpuTopology {
             if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
+            let Ok(cpu_id) = num_str.parse::<u32>() else {
+                continue;
+            };
             seen_cpus += 1;
             let p = entry.path();
             if let Ok(cap_s) = fs::read_to_string(p.join("cpu_capacity"))
@@ -952,12 +1769,14 @@ fn probe_linux_topology(fallback_logical: usize) -> CpuTopology {
                 && cap > 0
             {
                 capacities.push(cap);
+                update_best_cpu(&mut best_cap_cpu, cap, cpu_id);
             }
             if let Ok(freq_s) = fs::read_to_string(p.join("cpufreq/cpuinfo_max_freq"))
                 && let Ok(freq) = freq_s.trim().parse::<u64>()
                 && freq > 0
             {
                 max_freqs.push(freq);
+                update_best_cpu(&mut best_freq_cpu, freq, cpu_id);
             }
             if let (Ok(pkg_s), Ok(core_s)) = (
                 fs::read_to_string(p.join("topology/physical_package_id")),
@@ -968,6 +1787,20 @@ fn probe_linux_topology(fallback_logical: usize) -> CpuTopology {
                 phys_ids.insert((pkg, core));
             }
         }
+    }
+
+    // Prefer the highest-capacity (else highest max-frequency) CPU so hybrid ARM
+    // big.LITTLE / Apple Silicon Linux hosts report P-core caches rather than an
+    // E-core `cpu0`; fall back to `cpu0` for any missing attribute.
+    let preferred_cpu = best_cap_cpu
+        .or(best_freq_cpu)
+        .map_or(0, |(_, cpu_id)| cpu_id);
+    let (mut cacheline, mut l1d, mut l2) = probe_linux_cpu_cache(cpu_root, preferred_cpu);
+    if preferred_cpu != 0 && (cacheline.is_none() || l1d.is_none() || l2.is_none()) {
+        let (fb_cl, fb_l1d, fb_l2) = probe_linux_cpu_cache(cpu_root, 0);
+        cacheline = cacheline.or(fb_cl);
+        l1d = l1d.or(fb_l1d);
+        l2 = l2.or(fb_l2);
     }
 
     let (performance_cores, efficiency_cores) = if capacities.len() >= 2 {
@@ -984,9 +1817,7 @@ fn probe_linux_topology(fallback_logical: usize) -> CpuTopology {
         phys_ids.len().clamp(1, logical_cores)
     };
 
-    let system_memory_bytes = fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| parse_linux_memtotal_bytes(&s));
+    let system_memory_bytes = meminfo.and_then(parse_linux_memtotal_bytes);
 
     CpuTopology {
         logical_cores,
@@ -1311,5 +2142,136 @@ hw.optional.arm.FEAT_SME: 1
             let exec = crate::RayonExecutor::from_profile(&two).unwrap();
             assert_eq!(exec.max_workers(), 2);
         }
+    }
+
+    #[test]
+    fn linux_cache_probe_prefers_highest_capacity_or_freq_p_core() {
+        use std::fs;
+        let root =
+            std::env::temp_dir().join(format!("libimg-hal-sysfs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write_cache = |cpu: u32, l1d: &str, l2: Option<&str>, cl: &str| {
+            let d0 = root.join(format!("cpu{cpu}/cache/index0"));
+            fs::create_dir_all(&d0).unwrap();
+            fs::write(d0.join("level"), "1\n").unwrap();
+            fs::write(d0.join("type"), "Data\n").unwrap();
+            fs::write(d0.join("size"), format!("{l1d}\n")).unwrap();
+            fs::write(d0.join("coherency_line_size"), format!("{cl}\n")).unwrap();
+            if let Some(l2_s) = l2 {
+                let d2 = root.join(format!("cpu{cpu}/cache/index2"));
+                fs::create_dir_all(&d2).unwrap();
+                fs::write(d2.join("level"), "2\n").unwrap();
+                fs::write(d2.join("type"), "Unified\n").unwrap();
+                fs::write(d2.join("size"), format!("{l2_s}\n")).unwrap();
+            }
+        };
+
+        // cpu0 is an E-core (64K L1D, 4M L2), cpu4 is a P-core (128K L1D, 16M L2).
+        write_cache(0, "64K", Some("4M"), "128");
+        write_cache(4, "128K", Some("16M"), "128");
+        fs::create_dir_all(root.join("cpu0/cpufreq")).unwrap();
+        fs::create_dir_all(root.join("cpu4/cpufreq")).unwrap();
+        fs::write(root.join("cpu0/cpufreq/cpuinfo_max_freq"), "2424000\n").unwrap();
+        fs::write(root.join("cpu4/cpufreq/cpuinfo_max_freq"), "3696000\n").unwrap();
+
+        // Max-freq selection when cpu_capacity is absent.
+        let by_freq = probe_linux_topology_from(&root, Some("MemTotal: 65536 kB\n"), 2);
+        assert_eq!(by_freq.l1d_cache_bytes, Some(128 * 1024));
+        assert_eq!(by_freq.l2_cache_bytes, Some(16 * 1024 * 1024));
+        assert_eq!(by_freq.cacheline_bytes, 128);
+        assert_eq!(by_freq.system_memory_bytes, Some(65536 * 1024));
+
+        // cpu_capacity takes precedence over max_freq, and missing L2 falls back to cpu0.
+        write_cache(5, "128K", None, "128");
+        fs::write(root.join("cpu0/cpu_capacity"), "384\n").unwrap();
+        fs::write(root.join("cpu4/cpu_capacity"), "900\n").unwrap();
+        fs::write(root.join("cpu5/cpu_capacity"), "1024\n").unwrap();
+        let by_cap = probe_linux_topology_from(&root, None, 3);
+        assert_eq!(by_cap.l1d_cache_bytes, Some(128 * 1024));
+        assert_eq!(by_cap.l2_cache_bytes, Some(4 * 1024 * 1024));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn simulation_targets_are_valid_and_separate_from_runtime_detect() {
+        for target in SimulationTarget::ALL {
+            assert_eq!(SimulationTarget::from_id(target.id()).unwrap(), target);
+            let spec = target.spec();
+            assert_eq!(spec.id, target.id());
+            assert_eq!(spec.target, target);
+            assert_eq!(
+                spec.is_placeholder,
+                target == SimulationTarget::M6MaxPlaceholder
+            );
+            assert_eq!(
+                spec.microarch_estimated,
+                matches!(
+                    target,
+                    SimulationTarget::M5
+                        | SimulationTarget::M5Pro
+                        | SimulationTarget::M5Max
+                        | SimulationTarget::M5Ultra
+                        | SimulationTarget::M6
+                        | SimulationTarget::M6MaxPlaceholder
+                )
+            );
+            assert!(spec.p_core_fp32_gflops() > spec.e_core_fp32_gflops());
+            if spec.capabilities.topology.efficiency_cores > 0 {
+                assert!(spec.cpu_all_fp32_gflops() > spec.cpu_p_only_fp32_gflops());
+            } else {
+                assert_eq!(spec.cpu_all_fp32_gflops(), spec.cpu_p_only_fp32_gflops());
+            }
+            assert!(spec.cpu_single_core_bw_gb_s < spec.cpu_sustained_bw_gb_s());
+            assert!(spec.gpu_fp32_gflops() > spec.cpu_all_fp32_gflops());
+            assert!(spec.gpu_sustained_bw_gb_s() > spec.cpu_sustained_bw_gb_s());
+            assert_eq!(spec.gpu_simdgroup_width, 32);
+            assert_eq!(spec.capabilities.topology.cacheline_bytes, 128);
+            assert_eq!(spec.capabilities.topology.l1d_cache_bytes, Some(128 * 1024));
+            let prof = target.tuning_profile();
+            prof.validate().unwrap();
+            assert_eq!(prof, TuningProfile::for_capabilities(&spec.capabilities));
+            assert!(prof.zero_copy_preferred);
+        }
+        assert_eq!(SimulationTarget::ALL.len(), 22);
+        assert_eq!(
+            SimulationTarget::from_id("m2-max").unwrap(),
+            SimulationTarget::M2Max38Core
+        );
+        assert_eq!(
+            SimulationTarget::M5Ultra.spec().memory_bandwidth_gb_s,
+            1228.8
+        );
+        assert_eq!(SimulationTarget::M6.spec().memory_bandwidth_gb_s, 170.0);
+        assert_eq!(
+            SimulationTarget::M6.capabilities().topology.logical_cores,
+            12
+        );
+        assert!(SimulationTarget::from_id("unknown-chip").is_err());
+
+        let m2_30 = SimulationTarget::M2Max30Core.spec();
+        let m2_38 = SimulationTarget::M2Max38Core.spec();
+        assert_eq!(m2_38.capabilities.topology.performance_cores, 8);
+        assert_eq!(m2_38.capabilities.topology.efficiency_cores, 4);
+        assert_eq!(m2_38.memory_bandwidth_gb_s, 400.0);
+        assert_eq!(m2_38.gpu_family, "Apple8");
+        assert_eq!(m2_30.capabilities.gpu.unwrap().core_count, Some(30));
+        assert_eq!(m2_38.capabilities.gpu.unwrap().core_count, Some(38));
+        assert!(m2_38.capabilities.isa.fp16 && m2_38.capabilities.isa.dotprod);
+        assert!(m2_38.capabilities.isa.i8mm && !m2_38.capabilities.isa.sme);
+        assert!(SimulationTarget::M4Max.capabilities().isa.sme);
+        assert!(
+            SimulationTarget::M2Max38Core
+                .tuning_profile()
+                .gpu_crossover_pixels
+                < SimulationTarget::M2Max30Core
+                    .tuning_profile()
+                    .gpu_crossover_pixels
+        );
+
+        // Runtime `detect()` never injects a simulated GPU preset.
+        let live = TargetCapabilities::detect();
+        assert!(live.gpu.is_none());
+        assert!(TargetCapabilities::probe_uncached().gpu.is_none());
     }
 }

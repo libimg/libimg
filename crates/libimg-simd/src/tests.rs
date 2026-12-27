@@ -2782,3 +2782,132 @@ fn convolve_v_row_tiled_edges_ragged_and_mismatched() {
         }
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_fp16_dotprod_and_neon_tiers_match_scalar_bit_exact() {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return;
+    }
+    let has_fp16 = std::arch::is_aarch64_feature_detected!("fp16");
+    let has_dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+
+    // Adler-32: worst-case all-0xFF at ADLER_NMAX boundary with max seed + patterned lengths.
+    let lens = [
+        0usize, 1, 15, 16, 17, 63, 64, 127, 128, 129, 143, 144, 145, 255, 256, 5504, 5551, 5552,
+        5553, 11_104, 12_345,
+    ];
+    let pat: Vec<u8> = (0..12_345).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+    let max_ff = vec![0xFFu8; 12_345];
+    for seed in [1u32, (65_520 << 16) | 65_520, 0xFFFF_FFFF] {
+        for buf in [&pat, &max_ff] {
+            for &len in &lens {
+                let slice = &buf[..len];
+                let exp = scalar::adler32_update(seed, slice);
+                // SAFETY: `neon` checked above.
+                let neon = unsafe { crate::aarch64::adler32_update(seed, slice) };
+                assert_eq!(neon, exp, "neon adler32 seed={seed:#x} len={len}");
+                if has_dotprod {
+                    // SAFETY: `neon` and `dotprod` checked above.
+                    let dot = unsafe { crate::aarch64::adler32_update_dotprod(seed, slice) };
+                    assert_eq!(dot, exp, "dotprod adler32 seed={seed:#x} len={len}");
+                }
+            }
+        }
+    }
+
+    // EXR f16 <-> f32: exhaustive 65,536 patterns (incl. sNaN/qNaN/±Inf/subnormals) + 32/8 tails.
+    let all_h: Vec<u16> = (0u32..=65_535).map(|v| v as u16).collect();
+    let mut exp_u = vec![0u32; 65_536];
+    let mut neon_u = vec![0u32; 65_536];
+    scalar::exr_f16_to_f32_bits(&all_h, &mut exp_u);
+    // SAFETY: `neon` checked above.
+    unsafe { crate::aarch64::exr_f16_to_f32_bits(&all_h, &mut neon_u) };
+    assert_eq!(neon_u, exp_u, "neon f16->f32 exhaustive");
+    if has_fp16 {
+        let mut fp16_u = vec![0u32; 65_536];
+        // SAFETY: `neon` and `fp16` checked above.
+        unsafe { crate::aarch64::exr_f16_to_f32_bits_fp16(&all_h, &mut fp16_u) };
+        assert_eq!(fp16_u, exp_u, "fp16 f16->f32 exhaustive");
+
+        // Ensure ±Inf without NaN hits the fast path, and every 32/8/scalar tail matches.
+        let mut inf_blk = [0x7c00u16; 45];
+        inf_blk[17] = 0xfc00;
+        inf_blk[31] = 0x0001;
+        inf_blk[39] = 0x8000;
+        let mut g_inf = [0u32; 45];
+        let mut e_inf = [0u32; 45];
+        scalar::exr_f16_to_f32_bits(&inf_blk, &mut e_inf);
+        // SAFETY: `neon` and `fp16` checked above.
+        unsafe { crate::aarch64::exr_f16_to_f32_bits_fp16(&inf_blk, &mut g_inf) };
+        assert_eq!(g_inf, e_inf);
+
+        for len in [0usize, 1, 7, 8, 9, 31, 32, 33, 39, 40, 41, 63, 64, 71] {
+            let mut g = vec![0xDEAD_BEEFu32; len + 1];
+            let mut e = vec![0xDEAD_BEEFu32; len + 1];
+            let s = &all_h[0x7be0..0x7be0 + len];
+            scalar::exr_f16_to_f32_bits(s, &mut e);
+            // SAFETY: `neon` and `fp16` checked above.
+            unsafe { crate::aarch64::exr_f16_to_f32_bits_fp16(s, &mut g) };
+            assert_eq!(g, e, "fp16 f16->f32 len={len}");
+        }
+
+        // f32 -> f16 round-trip across all 65,536 widened values + rounding/NaN edges + tails.
+        let mut f_vals: Vec<f32> = exp_u.iter().map(|&b| f32::from_bits(b)).collect();
+        for &b in &[
+            0x32ff_ffffu32,
+            0x3300_0000,
+            0x3300_0001,
+            0x3380_0000,
+            0x33c0_0000,
+            0x387f_efff,
+            0x387f_f000,
+            0x387f_ffff,
+            0x477f_dfff,
+            0x477f_e000,
+            0x477f_efff,
+            0x477f_f000,
+            0x7f80_0001,
+            0x7f80_2001,
+            0xff80_2001,
+            0x7fff_ffff,
+            0xffff_ffff,
+        ] {
+            f_vals.push(f32::from_bits(b));
+        }
+        let mut exp_h = vec![0u16; f_vals.len()];
+        let mut neon_h = vec![0u16; f_vals.len()];
+        let mut fp16_h = vec![0u16; f_vals.len()];
+        scalar::exr_f32_to_f16_bits(&f_vals, &mut exp_h);
+        // SAFETY: `neon` and `fp16` checked above.
+        unsafe {
+            crate::aarch64::exr_f32_to_f16_bits(&f_vals, &mut neon_h);
+            crate::aarch64::exr_f32_to_f16_bits_fp16(&f_vals, &mut fp16_h);
+        }
+        assert_eq!(neon_h, exp_h, "neon f32->f16");
+        assert_eq!(fp16_h, exp_h, "fp16 f32->f16");
+
+        // DWA 8x8 IDCT: finite block and sNaN-containing block match baseline NEON bit-for-bit.
+        let mut blk = [0u16; 64];
+        for (i, slot) in blk.iter_mut().enumerate() {
+            *slot = ((i * 257 + 0x2000) & 0x3fff) as u16;
+        }
+        for with_snan in [false, true] {
+            if with_snan {
+                blk[37] = 0x7c01;
+            }
+            let mut d_neon = [0.0f32; 64];
+            let mut d_fp16 = [0.0f32; 64];
+            // SAFETY: `neon` and `fp16` checked above.
+            unsafe {
+                crate::aarch64::exr_dwa_idct_8x8_f16(&blk, &mut d_neon);
+                crate::aarch64::exr_dwa_idct_8x8_f16_fp16(&blk, &mut d_fp16);
+            }
+            assert_eq!(
+                d_fp16.map(f32::to_bits),
+                d_neon.map(f32::to_bits),
+                "dwa idct fp16 vs neon snan={with_snan}"
+            );
+        }
+    }
+}

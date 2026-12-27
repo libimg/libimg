@@ -280,8 +280,9 @@ pub use libimg_core::{
 pub use libimg_hal::RayonExecutor;
 pub use libimg_hal::{
     CpuBackend, CpuCapabilities, CpuIsaFeatures, CpuTopology, ExecutionStats, GpuCapabilities,
-    MemoryArchitecture, PartialBinaryDispatchMode, SequentialExecutor, SimdLevel,
-    TargetCapabilities, TileExecutor, TileKernelConfig, TuningOverrides, TuningProfile,
+    MemoryArchitecture, PartialBinaryDispatchMode, SequentialExecutor, SimdLevel, SimulationSpec,
+    SimulationTarget, TargetCapabilities, TileExecutor, TileKernelConfig, TuningOverrides,
+    TuningProfile,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use libimg_io::FileSource;

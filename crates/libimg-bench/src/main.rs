@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use libimg::SimulationTarget;
 use libimg_bench::dashboard::{
     DashboardExportOptions, export_dashboard_bundle, serve_dashboard_blocking,
 };
@@ -13,6 +14,9 @@ use libimg_bench::report::{
     ReportFormat, ReportOptions, ReportView, generate_report, render_report_views,
 };
 use libimg_bench::runner::{RunOptions, execute_run};
+use libimg_bench::simulate::{
+    SimulateFormat, SimulateOptions, render_simulation, render_target_catalog, run_simulation,
+};
 use libimg_bench::worker::{exec_isolated_memory_trial_stdio, run_worker_stdio};
 use libimg_bench_schema::BenchTier;
 use std::fs;
@@ -51,6 +55,8 @@ enum TopCommand {
     Run(RunArgs),
     /// Export static dashboard bundle (`data.json`, `index.html`, `styles.css`, `app.js`) and optionally serve on 127.0.0.1
     Dashboard(DashboardArgs),
+    /// Run offline analytical roofline, crossover, thread-scaling, and workgroup simulation
+    Simulate(SimulateArgs),
     /// Headless stdio worker endpoint invoked over SSH
     Worker(WorkerArgs),
 }
@@ -64,6 +70,7 @@ enum BenchCommand {
     Report(ReportArgs),
     Run(RunArgs),
     Dashboard(DashboardArgs),
+    Simulate(SimulateArgs),
     Worker(WorkerArgs),
 }
 
@@ -270,6 +277,28 @@ struct DashboardArgs {
 }
 
 #[derive(Args, Debug)]
+struct SimulateArgs {
+    /// Explicit offline target preset (`m1`..`m6`, `m2-max-30c`, `m2-max-38c`, `m6-max-placeholder`, or `all`; see `--list-targets`)
+    #[arg(long, default_value = "m2-max-38c")]
+    target: String,
+    /// List all built-in offline `SimulationTarget` presets and exit
+    #[arg(long)]
+    list_targets: bool,
+    /// Reference frame width in pixels (1..=65536)
+    #[arg(long, default_value_t = 4096)]
+    width: u32,
+    /// Reference frame height in pixels (1..=65536)
+    #[arg(long, default_value_t = 2160)]
+    height: u32,
+    /// Output format (`text`, `json`, or `md`)
+    #[arg(long, default_value = "text")]
+    format: String,
+    /// Write output to a file instead of stdout
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
 struct WorkerArgs {
     /// Run newline-delimited JSONL WorkerRequest/WorkerEvent protocol over stdin/stdout
     #[arg(long)]
@@ -306,6 +335,7 @@ fn run() -> Result<ExitCode> {
         TopCommand::Report(a) => BenchCommand::Report(a),
         TopCommand::Run(a) => BenchCommand::Run(a),
         TopCommand::Dashboard(a) => BenchCommand::Dashboard(a),
+        TopCommand::Simulate(a) => BenchCommand::Simulate(a),
         TopCommand::Worker(a) => BenchCommand::Worker(a),
     };
 
@@ -495,6 +525,42 @@ fn run() -> Result<ExitCode> {
             if args.serve {
                 serve_dashboard_blocking(&args.out, args.port)?;
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        BenchCommand::Simulate(args) => {
+            let format = SimulateFormat::parse(&args.format)?;
+            let rendered = if args.list_targets {
+                render_target_catalog(format)?
+            } else if args.target.trim().eq_ignore_ascii_case("all") {
+                let reports: Vec<_> = SimulationTarget::ALL
+                    .into_iter()
+                    .map(|target| {
+                        run_simulation(SimulateOptions {
+                            target,
+                            width: args.width,
+                            height: args.height,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                if format == SimulateFormat::Json {
+                    serde_json::to_string_pretty(&reports)?
+                } else {
+                    let parts: Vec<_> = reports
+                        .iter()
+                        .map(|r| render_simulation(r, format))
+                        .collect::<Result<_>>()?;
+                    parts.join("\n\n")
+                }
+            } else {
+                let target = SimulationTarget::from_id(&args.target)?;
+                let report = run_simulation(SimulateOptions {
+                    target,
+                    width: args.width,
+                    height: args.height,
+                })?;
+                render_simulation(&report, format)?
+            };
+            emit_output(&rendered, args.out.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
         BenchCommand::Worker(args) => {

@@ -142,7 +142,15 @@ mod wgpu_smartraw {
             ),
         ];
 
-        for &(w, h) in &[(1u32, 1u32), (3, 3), (17, 19), (35, 27)] {
+        for &(w, h) in &[
+            (1u32, 1u32),
+            (1, 5),
+            (5, 1),
+            (2, 2),
+            (3, 3),
+            (17, 19),
+            (35, 27),
+        ] {
             let samples = make_cfa_u16(w, h, w * 17 + h);
             let plane: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 65_535.0).collect();
             for &pattern in &patterns {

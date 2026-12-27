@@ -9,7 +9,7 @@
 //! Every public entry point in this crate is completely safe and validates all memory accesses
 //! strictly against the provided Rust slice lengths before dispatching to:
 //! - `x86_64`: runtime-detected AVX2+FMA, then SSE4.2 (`std::arch::is_x86_feature_detected!`),
-//! - `aarch64`: runtime-detected NEON and ARMv8 CRC32 (`std::arch::is_aarch64_feature_detected!`),
+//! - `aarch64`: runtime-detected NEON, ARMv8.2 `fp16` / `dotprod`, and ARMv8 CRC32 (`std::arch::is_aarch64_feature_detected!`),
 //! - `wasm32`: compile-time `simd128` (`#[cfg(target_feature = "simd128")]`),
 //! - all other targets and sub-vector tails: `#![forbid(unsafe_code)]` [`scalar`] fallback.
 
@@ -952,9 +952,9 @@ pub fn has_hw_png_unfilter() -> bool {
 
 /// Update a running RFC 1950 Adler-32 digest `(s2 << 16) | s1` with `data`.
 ///
-/// Dispatches to AVX2 on `x86_64` or `simd128` on `wasm32` when available and falls back to
-/// [`scalar`] otherwise. Both incoming 16-bit halves are reduced modulo `65,521` before
-/// accumulation.
+/// Dispatches to AVX2 on `x86_64`, NEON+`dotprod` (then NEON) on `aarch64`, or `simd128` on
+/// `wasm32` when available and falls back to [`scalar`] otherwise. Both incoming 16-bit halves
+/// are reduced modulo `65,521` before accumulation.
 #[inline]
 pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
@@ -967,6 +967,10 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("neon") {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                // SAFETY: NEON and dotprod runtime availability checked immediately above.
+                return unsafe { aarch64::adler32_update_dotprod(adler, data) };
+            }
             // SAFETY: NEON runtime availability checked immediately above.
             return unsafe { aarch64::adler32_update(adler, data) };
         }
@@ -1518,6 +1522,11 @@ pub fn exr_f16_to_f32_bits(src: &[u16], dst: &mut [u32]) {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("neon") {
+            if std::arch::is_aarch64_feature_detected!("fp16") {
+                // SAFETY: NEON and fp16 runtime availability checked immediately above.
+                unsafe { aarch64::exr_f16_to_f32_bits_fp16(src, dst) };
+                return;
+            }
             // SAFETY: NEON runtime availability checked immediately above.
             unsafe { aarch64::exr_f16_to_f32_bits(src, dst) };
             return;
@@ -1543,6 +1552,11 @@ pub fn exr_f32_to_f16_bits(src: &[f32], dst: &mut [u16]) {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("neon") {
+            if std::arch::is_aarch64_feature_detected!("fp16") {
+                // SAFETY: NEON and fp16 runtime availability checked immediately above.
+                unsafe { aarch64::exr_f32_to_f16_bits_fp16(src, dst) };
+                return;
+            }
             // SAFETY: NEON runtime availability checked immediately above.
             unsafe { aarch64::exr_f32_to_f16_bits(src, dst) };
             return;
@@ -1568,6 +1582,11 @@ pub fn exr_dwa_idct_8x8_f16(src: &[u16; 64], dst: &mut [f32; 64]) {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("neon") {
+            if std::arch::is_aarch64_feature_detected!("fp16") {
+                // SAFETY: NEON and fp16 runtime availability checked immediately above.
+                unsafe { aarch64::exr_dwa_idct_8x8_f16_fp16(src, dst) };
+                return;
+            }
             // SAFETY: NEON runtime availability checked immediately above.
             unsafe { aarch64::exr_dwa_idct_8x8_f16(src, dst) };
             return;
