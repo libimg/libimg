@@ -12,6 +12,8 @@ Safe, portable, budget-enforced Rust image **read / write / manipulate** library
 
 Every workspace crate enforces `unsafe_code = "forbid"` (via `[workspace.lints.rust]`, and `#![forbid(unsafe_code)]` on the library crates) except the opt-in, isolated `libimg-simd` kernel crate (disabled at runtime by default even when the `simd` feature is compiled in), the isolated `libimg-ffi` C-ABI boundary crate (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![forbid(clippy::undocumented_unsafe_blocks)]`, `catch_unwind` at every `extern "C"` entrypoint), and the isolated `libimg-py` PyO3 / PEP 3118 buffer-protocol boundary crate (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![forbid(clippy::undocumented_unsafe_blocks)]`). Every probe, decode, and pipeline validates untrusted inputs against a `ResourceBudget`—covering adversarial container bomb classes `B1–B10`—before allocating pixel buffers.
 
+**Air-gapped runtime (M13):** All 18 built-in codec families—along with RFC 1950/1951 DEFLATE/zlib (`libimg_io::deflate`), ICC v2/v4 + H.273 CICP color management (`libimg_ops::icc`), and AV1/AVIF encode & decode—are implemented clean-room in-house with **zero** third-party runtime codec, compression, or color-management crates (`half` in `libimg-store` is an IEEE-754 `f16` scalar type). External codec crates remain strictly in `[dev-dependencies]`, `libimg-test`, and `libimg-bench` as black-box differential oracles and benchmark comparators; [`scripts/check-cleanroom`](scripts/check-cleanroom) (`--self-test` and `--check-cargo-tree`, wired into [`.github/workflows/ci.yml`](.github/workflows/ci.yml)) enforces a 77-crate blocklist across runtime `Cargo.toml` manifests, `crates/*/src/`, and 13 resolved `cargo tree --locked -e normal` profiles.
+
 ## 30-Second Quickstart
 
 Add `libimg` to your `Cargo.toml` (all 18 built-in codec families / 19 codec features are enabled by default):
@@ -81,7 +83,7 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
 | QOI | `qoi` | `qoi` | Yes | Yes | Yes |
 | TIFF / BigTIFF | `tiff` | `tiff`, `tif` | Yes *(incl. multi-page)* | Yes *(`TiffCompression`: `Uncompressed`, `Lzw`, `Deflate`, `PackBits`; multi-page)* | Yes (seekable non-DNG strip) |
 | WebP | `webp` | `webp` | Yes | Yes | Bounded buffer |
-| OpenEXR | `exr` | `exr` | Yes | Yes | Bounded buffer |
+| OpenEXR | `exr` | `exr` | Yes | Yes *(`ExrCompression`: `Uncompressed`, `Rle`, `Zips`, `Zip`, `Piz`)* | Bounded buffer |
 | GIF | `gif` | `gif` | Yes | Yes | Bounded buffer |
 | DNG | `dng` | `dng` | Yes | Yes | Bounded buffer |
 | BMP | `bmp` | `bmp`, `dib` | Yes | Yes | Bounded buffer |
@@ -164,66 +166,66 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p libimg
 cargo test --doc --locked -p libimg
 ```
 
-### Real-Corpus, Paired-SIMD & WASM Comparative Snapshot (M10)
+### Real-Corpus, Paired-SIMD & WASM Comparative Snapshot (M13)
 
-Recorded in `data/benchmarks.sqlite` at commit `e73beb99e825` on `AMD EPYC 7B13` (Linux `x86_64`, 64C/128T, `rustc 1.93.0`, `--release`, `threads = 1` and `warmup = 2` on the three timing tables below, `seed = 20261226`, unpinned `cpu_pinning = "none"` on a shared host with 1-min load average `81.5–125.7`; 15 suites re-recorded and appended — 13 with `inner_threads_n = [1]`, plus `ci_fast_libimg_opchain_pipeline` and `ci_fast_libimg_masks_ablation` at their declared `[1, 4]` — 219 new trials, 214 `valid_for_ranking`, 4 skipped, 69 total runs / 953 trials / 812 leaderboard rows). Values are **median ± MAD (ms)**; see the [live dashboard](https://libimg.github.io/libimg/bench/) for full distributions, RSS, and all 11/11 passing `H1–H11` gates (`--baseline image-rs-0.25`: isolated M10-only `11/11` `PASS` with `0 FAIL`, `0 INSUFFICIENT_DATA`, and no prior-run carryover, `H1` `n = 26` geomean `1.601×`, `forbid_unsafe` `1.405×` [`n = 22`], `isolated_simd_asm` `3.284×` [`n = 4`]; cumulative `11/11` `PASS`, `H1` `n = 112` geomean `1.370×`, `forbid_unsafe` `1.163×` [`n = 96`], `isolated_simd_asm` `3.656×` [`n = 16`]).
+Recorded in `data/benchmarks.sqlite` at commit `58e71e390867` on `AMD EPYC 7B13` (Linux `x86_64`, 64C/128T, `rustc 1.93.0`, `--release`, `threads = 1` and `warmup = 2` on the three timing tables below, `seed = 20261226`, unpinned `cpu_pinning = "none"` on a shared host with 1-min load average `30.2–46.4`; 15 suites re-recorded and appended — 13 with `inner_threads_n = [1]`, plus `ci_fast_libimg_opchain_pipeline` and `ci_fast_libimg_masks_ablation` at their declared `[1, 4]` — 219 new trials, 214 `valid_for_ranking`, 4 skipped, 84 total runs / 1,172 trials / 1,006 leaderboard rows). Values are **median ± MAD (ms)**; see the [live dashboard](https://libimg.github.io/libimg/bench/) for full distributions, RSS, and all 11/11 passing `H1–H11` gates (`--baseline image-rs-0.25`: isolated M13-only `11/11` `PASS` with `0 FAIL`, `0 INSUFFICIENT_DATA`, and no prior-run carryover, `H1` `n = 26` geomean `1.569×`, `forbid_unsafe` `1.316×` [`n = 22`], `isolated_simd_asm` `4.130×` [`n = 4`]; cumulative `11/11` `PASS`, `H1` `n = 138` geomean `1.405×`, `forbid_unsafe` `1.190×` [`n = 118`], `isolated_simd_asm` `3.746×` [`n = 20`]).
 
-- **Methodology (in-process vs. subprocess CLI):** `libimg-safe` (`forbid(unsafe_code)` scalar CPU, SIMD off), `libimg-native-simd` (opt-in `libimg-simd` AVX2+FMA, `isolated_simd_asm`, paired SIMD table below), `image-rs-0.25` (`image` 0.25.10), and `libimg-bench-ref` run **in-process** over a preloaded `T_mem` slice. `magick-system` (`ImageMagick 7.1.2-34 Q16`, non-HDRI, `MAGICK_THREAD_LIMIT=1`, `OMP_NUM_THREADS=1`, `MAGICK_OCL_DEVICE=OFF`) and `ffmpeg-system` (`ffmpeg 9.1-3`, `-threads 1`, `-filter_threads 1`) run **out-of-process** per invocation, so their wall times include CLI process startup (`magick --version` `11.58 ± 1.20 ms`, `ffmpeg -version` `103.48 ± 5.86 ms`, `warmup = 2`, `n = 15`), warm-cache file read, and writing an uncompressed PPM/PAM/PFM temp file (compare the 64×64 `real_s0_dji_16bit_png` floor below; `ffmpeg`'s `112.06 ms` overlaps its `86.15–161.34 ms` startup probe range). On small inputs, CLI latency is dominated by startup overhead rather than codec throughput.
+- **Methodology (in-process vs. subprocess CLI):** `libimg-safe` (`forbid(unsafe_code)` scalar CPU, SIMD off), `libimg-native-simd` (opt-in `libimg-simd` AVX2+FMA, `isolated_simd_asm`, paired SIMD table below), `image-rs-0.25` (`image` 0.25.10), and `libimg-bench-ref` run **in-process** over a preloaded `T_mem` slice. `magick-system` (`ImageMagick 7.1.2-34 Q16`, non-HDRI, `MAGICK_THREAD_LIMIT=1`, `OMP_NUM_THREADS=1`, `MAGICK_OCL_DEVICE=OFF`) and `ffmpeg-system` (`ffmpeg 9.1-3`, `-threads 1`, `-filter_threads 1`) run **out-of-process** per invocation, so their wall times include CLI process startup (`magick --version` `7.67 ± 0.40 ms`, `ffmpeg -version` `74.42 ± 1.85 ms`, `warmup = 2`, `n = 15`), warm-cache file read, and writing an uncompressed PPM/PAM/PFM temp file (compare the 64×64 `real_s0_dji_16bit_png` floor below; `ffmpeg`'s `80.68 ms` overlaps its `70.29–82.37 ms` startup probe range). On small inputs, CLI latency is dominated by startup overhead rather than codec throughput.
 - **Corpus slices:** [`configs/bench/corpus.lock.toml`](configs/bench/corpus.lock.toml) locks 52 assets: `ci_fast` (24) and `adversarial` (10) remain 100% offline/synthetic; `full` (18) holds 2 synthetic S3/S4 PNGs plus 16 SHA-256-pinned public `CC0-1.0`, `CC-BY-4.0`, `BSD-2-Clause`, and `BSD-3-Clause` URL assets. Two `CC0-1.0` JXL conformance assets (`real_s1_bicycles_jxl`, `real_s1_patches_jxl`) are verified by `procure --slice full` but omitted from the oracle-gated decode table because in-workspace `libimg` JXL is probe-only (decode/encode lives outside the workspace in `plugins/libimg-plugin-jxl`), `image-rs` 0.25 has no JXL decoder, and host `ImageMagick 7.1.2-34` lacks a JXL delegate (leaving no independent in-workspace reference oracle for `ffmpeg`'s `libjxl`).
 
-**Decode** ([`full_real_cc0_decode.toml`](configs/bench/suites/full_real_cc0_decode.toml), `run-20261226T055052Z`, `n = 15` interleaved timed runs, `comparison_mode = "task_equivalent"`, `Class2` oracle `max_abs_err <= 0.04`, `max_rmse <= 0.01`; 67 executed, 3 skipped, 62 `valid_for_ranking`):
+**Decode** ([`full_real_cc0_decode.toml`](configs/bench/suites/full_real_cc0_decode.toml), `run-20261227T013101Z`, `n = 15` interleaved timed runs, `comparison_mode = "task_equivalent"`, `Class2` oracle `max_abs_err <= 0.04`, `max_rmse <= 0.01`; 67 executed, 3 skipped, 62 `valid_for_ranking`):
 
 | Asset (format, dims) | `libimg-safe` | `image-rs-0.25` | `libimg-bench-ref` | `magick-system` (CLI) | `ffmpeg-system` (CLI) |
 |---|---:|---:|---:|---:|---:|
-| `real_s0_dji_16bit_png` (PNG RGB16, 64×64) | 0.14 ± 0.00 | 0.16 ± 0.01 | 0.15 ± 0.01 | 17.67 ± 1.53 | 112.06 ± 12.54 |
-| `real_s0_wesaturate_photo_png` (PNG RGB8, 500×500) | 2.26 ± 0.27 | 2.07 ± 0.06 | 2.27 ± 0.22 | 26.76 ± 1.66 | 121.17 ± 6.61 |
-| `real_s0_wesaturate_alpha_png` (PNG RGBA8, 500×500) | 3.82 ± 0.22 | 3.36 ± 0.14 | 4.20 ± 0.10 | 36.25 ± 2.13 | 112.66 ± 5.29 |
-| `real_s1_flower_png` (PNG RGB8, 2268×1512) | 38.35 ± 1.15 | 48.01 ± 4.52 | 46.78 ± 3.73 | 153.15 ± 6.97 | 269.68 ± 16.76 |
-| `real_s1_red_brick_16bit_png` (PNG RGB16, 1024×1024) | 24.72 ± 0.97 | 29.11 ± 1.09 | 31.18 ± 2.70 | 80.60 ± 2.71 | 194.62 ± 13.97 |
-| `real_s1_red_brick_jpg` (JPEG 4:2:0, 1024×1024) | 11.87 ± 0.76 | 13.45 ± 0.58 | 17.98 ± 1.95 | 54.46 ± 2.45 | 133.92 ± 6.30 |
-| `real_s1_flower_q85_420_jpg` (JPEG 4:2:0, 2268×1512) | 16.43 ± 1.18 | 16.16 ± 0.61 | 16.75 ± 0.83 | 228.38 ± 85.63 | 146.80 ± 10.05 |
-| `real_s1_goldengate_exr` (EXR PIZ f16, 1262×860) | 53.43 ± 2.73 | 50.68 ± 2.13 | 61.73 ± 5.05 | 112.32 ± 9.54\* | 189.70 ± 10.47 |
-| `real_s1_red_brick_exr` (EXR DWAA f16, 1024×1024) | 40.89 ± 2.84 | 44.53 ± 1.22 | 42.31 ± 3.73 | 92.13 ± 2.26 | 215.38 ± 10.83 |
-| `real_s0_libwebp_lossy_webp` (WebP VP8, 128×128) | 0.72 ± 0.04 | 0.79 ± 0.04 | 0.77 ± 0.03 | 22.29 ± 1.44 | 133.08 ± 17.28 |
-| `real_s1_libwebp_lossless_webp` (WebP VP8L, 2048×396) | 22.98 ± 1.35 | 22.81 ± 0.87 | 21.75 ± 0.83 | 56.21 ± 1.85 | 191.20 ± 10.95 |
-| `real_s0_paris_avif` (AVIF YUV444, 403×302) | 30.61 ± 0.84 | — | 23.88 ± 1.37 | 122.05 ± 56.03 | 128.48 ± 23.88 |
-| `real_s1_sigma_fp_dng` (DNG 12-bit, 1936×1090) | 78.65 ± 6.14 | — | 266.64 ± 30.90 | 501.50 ± 38.83\* | 204.99 ± 21.56\* |
-| `real_s1_canon_5d3_dng` (DNG 14-bit LJPEG, 1920×818) | 203.29 ± 11.19 | — | 253.62 ± 30.37 | 483.03 ± 54.22\* | 157.30 ± 12.40\* |
+| `real_s0_dji_16bit_png` (PNG RGB16, 64×64) | 0.14 ± 0.00 | 0.10 ± 0.00 | 0.10 ± 0.00 | 13.27 ± 0.86 | 80.68 ± 3.49 |
+| `real_s0_wesaturate_photo_png` (PNG RGB8, 500×500) | 2.46 ± 0.02 | 1.84 ± 0.01 | 1.93 ± 0.04 | 21.86 ± 0.17 | 93.84 ± 4.07 |
+| `real_s0_wesaturate_alpha_png` (PNG RGBA8, 500×500) | 3.67 ± 0.03 | 3.16 ± 0.08 | 3.01 ± 0.04 | 27.03 ± 0.73 | 98.50 ± 2.26 |
+| `real_s1_flower_png` (PNG RGB8, 2268×1512) | 47.25 ± 1.01 | 35.42 ± 0.95 | 35.90 ± 0.71 | 120.58 ± 1.12 | 212.70 ± 4.97 |
+| `real_s1_red_brick_16bit_png` (PNG RGB16, 1024×1024) | 32.57 ± 0.39 | 28.34 ± 0.68 | 28.81 ± 1.20 | 76.58 ± 2.72 | 167.41 ± 2.39 |
+| `real_s1_red_brick_jpg` (JPEG 4:2:0, 1024×1024) | 11.51 ± 0.36 | 10.69 ± 0.32 | 10.61 ± 0.20 | 40.69 ± 0.43 | 114.91 ± 4.14 |
+| `real_s1_flower_q85_420_jpg` (JPEG 4:2:0, 2268×1512) | 20.42 ± 0.68 | 15.47 ± 0.56 | 14.40 ± 0.32 | 79.45 ± 5.11 | 134.93 ± 2.48 |
+| `real_s1_goldengate_exr` (EXR PIZ f16, 1262×860) | 35.58 ± 1.84 | 40.32 ± 2.09 | 38.02 ± 2.20 | 92.68 ± 4.30\* | 173.66 ± 7.45 |
+| `real_s1_red_brick_exr` (EXR DWAA f16, 1024×1024) | 39.06 ± 0.87 | 36.45 ± 0.92 | 37.43 ± 1.93 | 86.44 ± 4.05 | 181.28 ± 4.30 |
+| `real_s0_libwebp_lossy_webp` (WebP VP8, 128×128) | 0.46 ± 0.01 | 0.53 ± 0.01 | 0.52 ± 0.01 | 14.14 ± 0.14 | 85.14 ± 2.38 |
+| `real_s1_libwebp_lossless_webp` (WebP VP8L, 2048×396) | 24.67 ± 0.29 | 21.13 ± 0.81 | 20.71 ± 0.55 | 48.89 ± 1.54 | 156.52 ± 2.09 |
+| `real_s0_paris_avif` (AVIF YUV444, 403×302) | 14.73 ± 0.28 | — | 14.90 ± 0.39 | 46.30 ± 1.96 | 98.67 ± 4.83 |
+| `real_s1_sigma_fp_dng` (DNG 12-bit, 1936×1090) | 50.19 ± 3.09 | — | 148.15 ± 6.53 | 393.29 ± 13.86\* | 123.27 ± 3.66\* |
+| `real_s1_canon_5d3_dng` (DNG 14-bit LJPEG, 1920×818) | 118.45 ± 2.39 | — | 181.00 ± 2.84 | 326.15 ± 6.13\* | 130.18 ± 3.69\* |
 
-Across the 11 paired `image-rs-0.25` assets, `libimg-safe` achieves `0.88–1.25×` `image-rs-0.25` throughput (`1.049×` geomean), with single-buffer OpenEXR decoding holding `real_s1_red_brick_exr` `VmHWM` at `52.9` vs. `66.0 MiB`. \*Recorded with `fidelity_passed = false` and `valid_for_ranking = false` (excluded from leaderboard ranking): non-HDRI `ImageMagick` Q16 clamps super-white `GoldenGate.exr` values (peak `685.5`) to `[0, 1]` (`max_abs_err = 684.5`, `rmse = 0.9611`; `ffmpeg` via `zscale`→PFM and `libimg-safe` are bit-exact), and `magick`/`ffmpeg` DNG outputs diverge from the `libimg-bench-ref` linear `f64` DNG develop pipeline (`max_abs_err = 0.386–0.736`, `rmse = 0.0099–0.0351`) due to differing demosaic/white-balance/color-matrix processing (`libimg-safe` matches within `3.28e-7`). `—` indicates unsupported format skipped by the runner.
+Across the 11 paired `image-rs-0.25` assets, the clean-room scalar `libimg-safe` decoders achieve `0.72–1.16×` `image-rs-0.25` throughput (`0.873×` geomean; faster on `real_s1_goldengate_exr` at `1.13×` and `real_s0_libwebp_lossy_webp` at `1.16×`, trailing on PNG `0.72–0.87×`, JPEG `0.76–0.93×`, VP8L `0.86×`, and DWAA EXR `0.93×`) with lower peak RSS on every paired S1 asset (e.g. `real_s1_goldengate_exr` `VmHWM` `29.2` vs. `79.5 MiB`, `real_s1_red_brick_exr` `26.5` vs. `65.6 MiB`, `real_s1_red_brick_16bit_png` `19.8` vs. `32.2 MiB`, `real_s1_flower_png` `22.8` vs. `31.8 MiB`, `real_s1_flower_q85_420_jpg` `19.1` vs. `28.8 MiB`). \*Recorded with `fidelity_passed = false` and `valid_for_ranking = false` (excluded from leaderboard ranking): non-HDRI `ImageMagick` Q16 clamps super-white `GoldenGate.exr` values (peak `685.5`) to `[0, 1]` (`max_abs_err = 684.5`, `rmse = 0.9611`; `ffmpeg` via `zscale`→PFM and `libimg-safe` are bit-exact), and `magick`/`ffmpeg` DNG outputs diverge from the `libimg-bench-ref` linear `f64` DNG develop pipeline (`max_abs_err = 0.386–0.736`, `rmse = 0.0099–0.0351`) due to differing demosaic/white-balance/color-matrix processing (`libimg-safe` matches within `3.28e-7`). `—` indicates unsupported format skipped by the runner.
 
-**Pipeline** ([`full_real_cc0_pipeline.toml`](configs/bench/suites/full_real_cc0_pipeline.toml), `run-20261226T055336Z`, `n = 15` interleaved timed runs, `comparison_mode = "task_equivalent"`, `decode → crop(16,16,1920,1280 clamped) → blur(σ=1.5) → resize(0.5× bilinear/triangle) → sink`, `Class4` oracle `min_ssim = 0.98`, `min_psnr = 32.0`, `max_rmse = 0.025`; 30/30 `valid_for_ranking`):
+**Pipeline** ([`full_real_cc0_pipeline.toml`](configs/bench/suites/full_real_cc0_pipeline.toml), `run-20261227T013253Z`, `n = 15` interleaved timed runs, `comparison_mode = "task_equivalent"`, `decode → crop(16,16,1920,1280 clamped) → blur(σ=1.5) → resize(0.5× bilinear/triangle) → sink`, `Class4` oracle `min_ssim = 0.98`, `min_psnr = 32.0`, `max_rmse = 0.025`; 30/30 `valid_for_ranking`):
 
 | Asset (output dims) | `libimg-safe` | `image-rs-0.25` | `libimg-bench-ref` | `magick-system` (CLI) | `ffmpeg-system` (CLI) |
 |---|---:|---:|---:|---:|---:|
-| `real_s0_wesaturate_alpha_png` (242×242) | 9.07 ± 0.40 | 16.61 ± 1.18 | 18.67 ± 0.32 | 144.09 ± 16.40 | 149.16 ± 11.10 |
-| `real_s1_red_brick_jpg` (504×504) | 33.19 ± 1.73 | 36.69 ± 1.03 | 38.72 ± 4.56 | 267.03 ± 24.35 | 138.73 ± 5.00 |
-| `real_s1_red_brick_16bit_png` (504×504) | 49.57 ± 1.13 | 68.72 ± 6.40 | 87.80 ± 6.44 | 292.78 ± 21.53 | 231.88 ± 10.40 |
-| `real_s1_libwebp_lossless_webp` (960×190) | 56.63 ± 3.13 | 57.72 ± 2.23 | 50.74 ± 4.19 | 211.16 ± 9.84 | 265.19 ± 17.02 |
-| `real_s1_flower_q85_420_jpg` (960×640) | 131.86 ± 10.76 | 123.00 ± 11.15 | 106.25 ± 10.51 | 773.34 ± 30.55 | 174.16 ± 11.33 |
-| `real_s1_flower_png` (960×640) | 158.64 ± 13.66 | 155.98 ± 17.66 | 169.69 ± 13.58 | 847.87 ± 59.90 | 330.21 ± 22.21 |
+| `real_s0_wesaturate_alpha_png` (242×242) | 8.76 ± 0.24 | 13.82 ± 0.78 | 11.72 ± 0.50 | 102.44 ± 4.26 | 115.40 ± 12.26 |
+| `real_s1_red_brick_jpg` (504×504) | 36.96 ± 1.66 | 37.35 ± 1.55 | 47.66 ± 2.74 | 226.01 ± 12.19 | 120.95 ± 3.66 |
+| `real_s1_red_brick_16bit_png` (504×504) | 55.34 ± 1.29 | 53.07 ± 2.52 | 51.79 ± 1.18 | 265.19 ± 7.41 | 196.19 ± 4.74 |
+| `real_s1_libwebp_lossless_webp` (960×190) | 41.14 ± 0.88 | 39.19 ± 2.17 | 36.29 ± 1.22 | 177.31 ± 2.77 | 169.45 ± 2.58 |
+| `real_s1_flower_q85_420_jpg` (960×640) | 78.19 ± 3.72 | 79.82 ± 0.69 | 80.21 ± 2.19 | 489.08 ± 16.61 | 159.39 ± 4.60 |
+| `real_s1_flower_png` (960×640) | 115.78 ± 10.64 | 202.29 ± 9.36 | 149.80 ± 21.80 | 553.29 ± 21.11 | 282.28 ± 6.04 |
 
-Note: `libimg-safe` executes scalar `forbid(unsafe_code)` `f32` stages via `ImgContext::pipeline` (leading-crop folding, owned in-place ring-buffered separable Gaussian blur, and separable bilinear resize), reaching `0.93–1.83×` `image-rs-0.25` throughput (`1.174×` geomean; `0.55–1.07×` latency) with lower peak RSS (`VmHWM` `15.7–71.1 MiB` vs. `18.3–112.7 MiB`, e.g. `71.1` vs. `112.7 MiB` on `real_s1_flower_png`); note that this sweep ran under elevated shared-host load (see the `± 17.66 ms` spread on `real_s1_flower_png` `image-rs-0.25`, `± 59.90 ms` on `real_s1_flower_png` `magick-system`, and `± 85.63 ms` on `real_s1_flower_q85_420_jpg` `magick-system` in decode), which inflates absolute wall times and widens inter-trial spread relative to quieter runs. `ffmpeg`'s `gblur=steps=3` runs in 8/16-bit planar RGB with native SIMD; subtracting its `103.48 ms` startup median leaves `70.68 ms` on `real_s1_flower_q85_420_jpg` (still including warm-cache file read and temp-file write), faster than scalar `libimg-safe` (`131.86 ms`).
+Note: `libimg-safe` executes scalar `forbid(unsafe_code)` `f32` stages via `ImgContext::pipeline` (leading-crop folding, owned in-place ring-buffered separable Gaussian blur, and separable bilinear resize), reaching `0.95–1.75×` `image-rs-0.25` throughput (`1.172×` geomean; `0.57–1.05×` latency) with lower peak RSS (`VmHWM` `14.6–71.1 MiB` vs. `17.8–112.9 MiB`, e.g. `71.1` vs. `112.9 MiB` on `real_s1_flower_png`); because this sweep ran unpinned on a shared host, larger trials still show scheduling spread (e.g. `± 10.64 ms` on `real_s1_flower_png` `libimg-safe`, `± 21.80 ms` on `real_s1_flower_png` `libimg-bench-ref`, `± 21.11 ms` on `real_s1_flower_png` `magick-system`, and `± 13.86 ms` on `real_s1_sigma_fp_dng` `magick-system` in decode). `ffmpeg`'s `gblur=steps=3` runs in 8/16-bit planar RGB with native SIMD; subtracting its `74.42 ms` startup median leaves `84.97 ms` on `real_s1_flower_q85_420_jpg` (still including warm-cache file read and temp-file write) vs. `78.19 ms` for in-process scalar `libimg-safe`.
 
-**Paired SIMD (`libimg-native-simd` vs. `libimg-safe`)** ([`ci_fast_libimg_simd_paired.toml`](configs/bench/suites/ci_fast_libimg_simd_paired.toml), `run-20261226T055532Z`, `n = 7` interleaved timed runs, `comparison_mode = "kernel_equivalent"`, `decode → opchain (6-op pointwise) → blur(σ=4.0) → sink`, `Class2` oracle `max_lsb = 1.01`, `max_rmse = 0.002`; 16/16 `valid_for_ranking`):
+**Paired SIMD (`libimg-native-simd` vs. `libimg-safe`)** ([`ci_fast_libimg_simd_paired.toml`](configs/bench/suites/ci_fast_libimg_simd_paired.toml), `run-20261227T013422Z`, `n = 7` interleaved timed runs, `comparison_mode = "kernel_equivalent"`, `decode → opchain (6-op pointwise) → blur(σ=4.0) → sink`, `Class2` oracle `max_lsb = 1.01`, `max_rmse = 0.002`; 16/16 `valid_for_ranking`):
 
 | Asset (format, dims) | `libimg-native-simd` | `libimg-safe` | `image-rs-0.25` | `libimg-bench-ref` | SIMD / safe | SIMD / `image-rs` |
 |---|---:|---:|---:|---:|---:|---:|
-| `syn_s0_gradient_ppm` (PPM RGB8, 256×256) | 2.65 ± 0.03 | 3.10 ± 0.06 | 4.99 ± 0.28 | 5.62 ± 0.13 | 1.17× | 1.88× |
-| `syn_s1_uialpha_png` (PNG RGBA8, 512×512) | 12.97 ± 0.02 | 14.58 ± 0.20 | 19.30 ± 0.42 | 20.15 ± 0.46 | 1.12× | 1.49× |
-| `syn_s2_noise_png` (PNG RGB8, 1920×1080) | 75.86 ± 1.47 | 155.94 ± 2.63 | 172.61 ± 10.41 | 149.24 ± 8.59 | 2.06× | 2.28× |
-| `syn_strip_65536x2_ppm` (PPM RGB8, 65536×2) | 1.48 ± 0.07 | 6.98 ± 0.42 | 27.10 ± 1.87 | 25.52 ± 0.78 | 4.70× | 18.25× |
+| `syn_s0_gradient_ppm` (PPM RGB8, 256×256) | 1.49 ± 0.06 | 3.33 ± 0.23 | 4.11 ± 0.05 | 4.09 ± 0.03 | 2.24× | 2.76× |
+| `syn_s1_uialpha_png` (PNG RGBA8, 512×512) | 7.49 ± 0.15 | 14.42 ± 0.24 | 20.74 ± 2.60 | 16.15 ± 0.14 | 1.92× | 2.77× |
+| `syn_s2_noise_png` (PNG RGB8, 1920×1080) | 74.58 ± 0.99 | 126.82 ± 2.61 | 158.68 ± 9.41 | 138.56 ± 2.22 | 1.70× | 2.13× |
+| `syn_strip_65536x2_ppm` (PPM RGB8, 65536×2) | 1.31 ± 0.02 | 5.99 ± 0.09 | 23.54 ± 1.41 | 23.56 ± 0.25 | 4.56× | 17.90× |
 
-Speedup columns are within-stratum `src_mp_s` ratios from `libimg-bench report` (computed from unrounded `median_ns`). Across the 4 assets, `libimg-native-simd` achieves `1.889×` geomean throughput vs. `libimg-safe` and `3.284×` vs. `image-rs-0.25` (`libimg-safe` is `1.739×` vs. `image-rs-0.25`); in-place ring-buffered blur holds `syn_s2_noise_png` `VmHWM` at `58.8 MiB` (SIMD) and `58.4 MiB` (safe) vs. `85.3 MiB` (`image-rs-0.25`).
+Speedup columns are within-stratum `src_mp_s` ratios from `libimg-bench report` (computed from unrounded `median_ns`). Across the 4 assets, `libimg-native-simd` achieves `2.404×` geomean throughput vs. `libimg-safe` and `4.130×` vs. `image-rs-0.25` (`libimg-safe` is `1.718×` vs. `image-rs-0.25`); in-place ring-buffered blur holds `syn_s2_noise_png` `VmHWM` at `59.5 MiB` (SIMD) and `59.1 MiB` (safe) vs. `84.5 MiB` (`image-rs-0.25`).
 
-**WASM Bundle Sizes (`H7`)** ([`ci_fast_libimg_wasm.toml`](configs/bench/suites/ci_fast_libimg_wasm.toml), `run-20261226T060029Z`, `warmup = 1`, `n = 8`, `Class1` oracle, `--profile wasm-release`, `wasm-bindgen 0.2.130`, `Google Chrome 159.0.8154.112`; 8/8 `valid_for_ranking`, `minimal` has `39,009 B` Brotli q9 headroom):
+**WASM Bundle Sizes (`H7`)** ([`ci_fast_libimg_wasm.toml`](configs/bench/suites/ci_fast_libimg_wasm.toml), `run-20261227T013909Z`, `warmup = 1`, `n = 8`, `Class1` oracle, `--profile wasm-release`, `wasm-bindgen 0.2.130`, `Google Chrome 159.0.8154.112`; 8/8 `valid_for_ranking`, `minimal` has `77,240 B` Brotli q9 headroom):
 
 | Binary | Profile | Tier | Raw (B) | Gzip (B) | Brotli q9 (B) | `H7` Cap |
 |---|---|---|---:|---:|---:|---:|
-| `libimg-wasm-minimal` | `minimal` | `wasm_simd128` | 609,689 | 237,335 | 216,991 | ≤ 256,000 B |
-| `libimg-wasm-web-default` | `web_default` | `wasm_simd128` | 935,526 | 350,622 | 315,326 | ≤ 614,400 B |
-| `libimg-wasm-scalar` | `web_default` | `wasm_scalar` | 942,426 | 352,478 | 316,727 | ≤ 614,400 B |
-| `libimg-wasm-full-raw-hdr` | `full_raw_hdr` | `wasm_simd128` | 4,163,444 | 1,338,979 | 1,141,132 | uncapped |
+| `libimg-wasm-minimal` | `minimal` | `wasm_simd128` | 491,455 | 193,024 | 178,760 | ≤ 256,000 B |
+| `libimg-wasm-web-default` | `web_default` | `wasm_simd128` | 745,306 | 285,234 | 260,895 | ≤ 614,400 B |
+| `libimg-wasm-scalar` | `web_default` | `wasm_scalar` | 751,138 | 286,775 | 262,104 | ≤ 614,400 B |
+| `libimg-wasm-full-raw-hdr` | `full_raw_hdr` | `wasm_simd128` | 2,314,200 | 828,789 | 739,930 | uncapped |
 
 Pushes to `main` automatically publish both the Rustdoc reference (`/api/libimg/`) and the benchmark dashboard (`/bench/`) to GitHub Pages via [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
 
