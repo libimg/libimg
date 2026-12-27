@@ -87,12 +87,69 @@ impl TileCoord {
     }
 }
 
+/// Convert IEEE-754 binary16 bits to `f32`, preserving `-0.0`, subnormals, `±Inf`, and `NaN`
+/// payloads.
+#[inline]
+pub const fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let abs = (h & 0x7fff) as u32;
+    // Fast path for normal binary16 values (`0x0400..0x7c00`).
+    let bits = if abs.wrapping_sub(0x0400) < 0x7800 {
+        sign | ((abs + (112 << 10)) << 13)
+    } else if abs == 0 {
+        sign
+    } else if abs < 0x0400 {
+        // Subnormal: `abs` in `1..=1023`, `leading_zeros` in `22..=31`.
+        let shift = abs.leading_zeros() - 21;
+        let mant = (abs << shift) & 0x03ff;
+        let exp = (113 - shift) << 23;
+        sign | exp | (mant << 13)
+    } else {
+        // Inf or NaN.
+        sign | 0x7f80_0000 | ((abs & 0x03ff) << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Convert `f32` to IEEE-754 binary16 bits using round-to-nearest-ties-to-even.
+#[inline]
+pub const fn f32_to_f16_bits(f: f32) -> u16 {
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7fff_ffff;
+    // Fast path for normal binary16 range (`[2^-14, 2^16)`); values >= 65520
+    // naturally round up to `0x7c00` (`Inf`).
+    if abs.wrapping_sub(0x3880_0000) < (0x4780_0000 - 0x3880_0000) {
+        let odd = (abs >> 13) & 1;
+        let rounded = abs + 0x0000_0fff + odd;
+        return sign | (((rounded - 0x3800_0000) >> 13) as u16);
+    }
+    if abs < 0x3880_0000 {
+        if abs < 0x3300_0000 {
+            return sign;
+        }
+        let exp = abs >> 23; // 102..=112
+        let mant = (abs & 0x007f_ffff) | 0x0080_0000;
+        let shift = (113 - exp) + 13; // 14..=24
+        let round_bit = 1u32 << (shift - 1);
+        let odd = (mant >> shift) & 1;
+        let rounded = (mant + round_bit - 1 + odd) >> shift;
+        sign | (rounded as u16)
+    } else if abs > 0x7f80_0000 {
+        let payload = ((abs >> 13) & 0x03ff) as u16;
+        sign | 0x7e00 | payload
+    } else {
+        sign | 0x7c00
+    }
+}
+
 /// Immutable copy-on-write (`Arc`-backed) typed sample buffer for a single tile representation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TileData {
     U8(Arc<[u8]>),
     U16(Arc<[u16]>),
-    /// IEEE-754 binary16 bit patterns (convertible cleanly with `half::f16`).
+    /// IEEE-754 binary16 bit patterns (convertible with [`f16_bits_to_f32`] and
+    /// [`f32_to_f16_bits`]).
     F16(Arc<[u16]>),
     F32(Arc<[f32]>),
 }
@@ -118,11 +175,6 @@ impl TileData {
 
     pub fn from_f16_bits(data: impl Into<Arc<[u16]>>) -> Self {
         Self::F16(data.into())
-    }
-
-    pub fn from_f16(vals: &[half::f16]) -> Self {
-        let bits: Vec<u16> = vals.iter().map(|v| v.to_bits()).collect();
-        Self::F16(Arc::from(bits))
     }
 
     pub fn from_f32(data: impl Into<Arc<[f32]>>) -> Self {

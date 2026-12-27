@@ -14,12 +14,13 @@ pub mod unpack;
 pub use camera::{CameraProfile, CameraRegistry};
 pub use demosaic::{
     DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer, demosaic_cfa,
-    demosaic_xtrans, develop_raw, develop_raw_pixels,
+    demosaic_xtrans, develop_raw, develop_raw_pixels, develop_raw_pixels_with_simd,
+    develop_raw_with_simd,
 };
 pub use dng::{
-    DngCompression, DngEndianness, DngImage, DngMetadata, DngWriteOptions, decode_dng,
-    decode_dng_roi_source, decode_dng_source, encode_dng, encode_dng_simple, looks_like_dng,
-    preflight_dng_source,
+    DngCompression, DngEndianness, DngImage, DngMetadata, DngWriteOptions, decode_and_develop_dng,
+    decode_dng, decode_dng_roi_source, decode_dng_source, encode_dng, encode_dng_simple,
+    looks_like_dng, preflight_dng_source,
 };
 pub use formats::{
     CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, decode_camera_raw,

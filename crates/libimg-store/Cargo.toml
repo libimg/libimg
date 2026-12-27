@@ -13,11 +13,11 @@ categories = ["multimedia::images", "caching", "memory-management"]
 exclude = ["tests/"]
 
 [dependencies]
-half.workspace = true
 libimg-core.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+half.workspace = true
 libimg-test.workspace = true
 proptest.workspace = true
 

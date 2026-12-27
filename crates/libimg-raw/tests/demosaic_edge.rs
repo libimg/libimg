@@ -285,3 +285,362 @@ fn demosaic_malvar_5x5_weights_differ_from_bilinear_on_non_flat_impulse() {
     assert!(g_bilin[4 * 9 + 5][0].abs() < 1e-5);
     assert!((g_malvar[4 * 9 + 5][0] - 0.625).abs() < 1e-4);
 }
+
+fn lcg_samples(count: usize, mask: u16, mut state: u64) -> Vec<u16> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push(((state >> 32) as u16) & mask);
+    }
+    out
+}
+
+fn bytes_to_rgba_f32(bytes: &[u8]) -> Vec<[f32; 4]> {
+    assert_eq!(bytes.len() % 16, 0);
+    bytes
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|c| {
+            [
+                f32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
+                f32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+                f32::from_ne_bytes([c[8], c[9], c[10], c[11]]),
+                f32::from_ne_bytes([c[12], c[13], c[14], c[15]]),
+            ]
+        })
+        .collect()
+}
+
+fn assert_rgba_bit_exact(got: &[[f32; 4]], exp: &[[f32; 4]], ctx: &str) {
+    assert_eq!(got.len(), exp.len(), "{ctx}: len mismatch");
+    for (i, (g, e)) in got.iter().zip(exp).enumerate() {
+        for c in 0..4 {
+            assert_eq!(
+                g[c].to_bits(),
+                e[c].to_bits(),
+                "{ctx}: px {i} ch {c}: got {} exp {}",
+                g[c],
+                e[c]
+            );
+        }
+    }
+}
+
+fn assert_rgba_close(got: &[[f32; 4]], exp: &[[f32; 4]], tol: f32, ctx: &str) {
+    assert_eq!(got.len(), exp.len(), "{ctx}: len mismatch");
+    for (i, (g, e)) in got.iter().zip(exp).enumerate() {
+        for c in 0..4 {
+            let diff = (g[c] - e[c]).abs();
+            assert!(
+                diff <= tol && g[c].is_finite() && e[c].is_finite(),
+                "{ctx}: px {i} ch {c}: got {} exp {} diff {diff}",
+                g[c],
+                e[c]
+            );
+        }
+    }
+}
+
+#[test]
+fn streaming_and_simd_develop_parity_all_phases_algs_and_edge_dims() {
+    use libimg_raw::{develop_raw, develop_raw_pixels_with_simd, develop_raw_with_simd};
+
+    let budget = ResourceBudget::default();
+    let dims = [
+        (1, 1),
+        (1, 5),
+        (5, 1),
+        (2, 2),
+        (2, 3),
+        (3, 2),
+        (3, 3),
+        (4, 4),
+        (5, 5),
+        (15, 7),
+        (16, 8),
+        (17, 9),
+        (31, 6),
+        (33, 11),
+        (64, 12),
+    ];
+    let patterns = [
+        CfaPattern::Rggb,
+        CfaPattern::Bggr,
+        CfaPattern::Grbg,
+        CfaPattern::Gbrg,
+    ];
+    for (w, h) in dims {
+        let mut samples = lcg_samples((w * h) as usize, 0x0FFF, u64::from(w) * 997 + u64::from(h));
+        // Include below-black (0) and above-white (4095) extremes.
+        samples[0] = 0;
+        if samples.len() > 1 {
+            samples[1] = 4095;
+        }
+        for pattern in patterns {
+            let mosaic =
+                RawMosaicBuffer::new(w, h, pattern, BitDepth::B12, samples.clone()).unwrap();
+            for algorithm in [
+                DemosaicAlgorithm::Bilinear,
+                DemosaicAlgorithm::MalvarHeCutler,
+            ] {
+                for clamp_output in [true, false] {
+                    let params = DevelopParams {
+                        algorithm,
+                        black_level: [120.0, 124.0, 122.0, 128.0],
+                        white_level: [3900.0, 3950.0, 3940.0, 3920.0],
+                        as_shot_neutral: [0.55, 1.0, 0.72],
+                        color_matrix_1: [
+                            [0.85, -0.25, -0.08],
+                            [-0.38, 1.18, 0.22],
+                            [-0.06, 0.16, 0.62],
+                        ],
+                        clamp_output,
+                    };
+                    let ctx = format!("{w}x{h} {pattern:?} {algorithm:?} clamp={clamp_output}");
+                    let px_safe = develop_raw_pixels(&mosaic, &params, &budget).unwrap();
+                    let (_s, _c, b_safe) = develop_raw(&mosaic, &params, &budget).unwrap();
+                    assert_rgba_bit_exact(&bytes_to_rgba_f32(&b_safe), &px_safe, &ctx);
+
+                    let px_simd =
+                        develop_raw_pixels_with_simd(&mosaic, &params, &budget, true).unwrap();
+                    let (_s2, _c2, b_simd) =
+                        develop_raw_with_simd(&mosaic, &params, &budget, true).unwrap();
+                    assert_rgba_bit_exact(&bytes_to_rgba_f32(&b_simd), &px_simd, &ctx);
+                    assert_rgba_close(&px_simd, &px_safe, 2e-6, &ctx);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_and_develop_dng_matches_two_step_across_formats_and_active_area() {
+    use libimg_raw::{
+        DngCompression, DngEndianness, DngMetadata, DngWriteOptions, decode_and_develop_dng,
+        decode_dng, develop_raw, encode_dng,
+    };
+
+    let budget = ResourceBudget::default();
+    let check_case = |dng_bytes: &[u8], ctx: &str| {
+        let dng = decode_dng(dng_bytes, &budget).unwrap_or_else(|e| panic!("{ctx}: decode {e}"));
+        let params = DevelopParams::from_dng_metadata(&dng.metadata, None).unwrap();
+        let (exp_spec, exp_caps, exp_bytes) = develop_raw(&dng.mosaic, &params, &budget).unwrap();
+        let (got_spec, got_caps, got_bytes) =
+            decode_and_develop_dng(dng_bytes, None, &budget, false)
+                .unwrap_or_else(|e| panic!("{ctx}: stream safe {e}"));
+        assert_eq!(got_spec, exp_spec, "{ctx}: spec");
+        assert_eq!(got_caps, exp_caps, "{ctx}: caps");
+        assert_eq!(got_bytes, exp_bytes, "{ctx}: safe bytes not bit-exact");
+
+        let (simd_spec, simd_caps, simd_bytes) =
+            decode_and_develop_dng(dng_bytes, None, &budget, true)
+                .unwrap_or_else(|e| panic!("{ctx}: stream simd {e}"));
+        assert_eq!(simd_spec, exp_spec, "{ctx}: simd spec");
+        assert_eq!(simd_caps, exp_caps, "{ctx}: simd caps");
+        assert_rgba_close(
+            &bytes_to_rgba_f32(&simd_bytes),
+            &bytes_to_rgba_f32(&exp_bytes),
+            2e-6,
+            ctx,
+        );
+
+        let mut bilin = params;
+        bilin.algorithm = DemosaicAlgorithm::Bilinear;
+        bilin.clamp_output = false;
+        let (_, _, exp_b) = develop_raw(&dng.mosaic, &bilin, &budget).unwrap();
+        let (_, _, got_b) =
+            decode_and_develop_dng(dng_bytes, Some(&bilin), &budget, false).unwrap();
+        assert_eq!(got_b, exp_b, "{ctx}: bilinear unclamped not bit-exact");
+    };
+
+    // Uncompressed across all depths, endianness, odd widths, multi-strip, tiled, and ActiveArea.
+    for (depth, mask) in [
+        (BitDepth::B8, 0x00FFu16),
+        (BitDepth::B10, 0x03FF),
+        (BitDepth::B12, 0x0FFF),
+        (BitDepth::B14, 0x3FFF),
+        (BitDepth::B16, 0xFFFF),
+    ] {
+        for endianness in [DngEndianness::Little, DngEndianness::Big] {
+            let (w, h) = (35, 13);
+            let samples = lcg_samples((w * h) as usize, mask, 0x1000 + u64::from(mask));
+            let mosaic = RawMosaicBuffer::new(w, h, CfaPattern::Grbg, depth, samples).unwrap();
+            let mut meta = DngMetadata::from_mosaic(&mosaic).unwrap();
+            meta.as_shot_neutral = Some([0.62, 1.0, 0.78]);
+            meta.color_matrix_1 = Some([[0.9, -0.2, -0.1], [-0.3, 1.15, 0.15], [-0.05, 0.15, 0.7]]);
+            meta.active_area = Some([1, 3, 12, 34]);
+            let opts = DngWriteOptions {
+                endianness,
+                compression: DngCompression::Uncompressed,
+                rows_per_strip: Some(4),
+                ..DngWriteOptions::default()
+            };
+            let bytes = encode_dng(&mosaic, &meta, &opts).unwrap();
+            check_case(&bytes, &format!("uncomp {depth:?} {endianness:?} strip+aa"));
+            // Truncated uncompressed payload must be rejected.
+            assert!(
+                decode_and_develop_dng(&bytes[..bytes.len() - 3], None, &budget, false).is_err()
+            );
+        }
+    }
+
+    // Tiled uncompressed & Deflate fallback paths.
+    let samples = lcg_samples(36 * 14, 0x3FFF, 0x2026);
+    let mosaic = RawMosaicBuffer::new(36, 14, CfaPattern::Bggr, BitDepth::B14, samples).unwrap();
+    let mut meta = DngMetadata::from_mosaic(&mosaic).unwrap();
+    meta.as_shot_neutral = Some([0.58, 1.0, 0.74]);
+    meta.active_area = Some([2, 1, 13, 35]);
+    for (compression, tile_size, label) in [
+        (DngCompression::Uncompressed, Some((16, 8)), "uncomp tiled"),
+        (DngCompression::Deflate, None, "deflate strip"),
+    ] {
+        let opts = DngWriteOptions {
+            compression,
+            tile_size,
+            ..DngWriteOptions::default()
+        };
+        let bytes = encode_dng(&mosaic, &meta, &opts).unwrap();
+        check_case(&bytes, label);
+    }
+
+    // LJPEG: 1-comp & 2-comp, all predictors 1..=7, Pt, DRI, multi-strip, ActiveArea, plus
+    // 16-bit extremes (including delta = 32768 -> ssss = 16 and 0xFFFF runs -> 0xFF00 stuffing).
+    let mut s16 = lcg_samples(36 * 12, 0xFFFF, 0x9999);
+    s16[0] = 0;
+    s16[1] = 32768;
+    s16[2] = 65535;
+    s16[3] = 32767;
+    s16[4] = 0;
+    s16[5] = 65535;
+    let m16 = RawMosaicBuffer::new(36, 12, CfaPattern::Gbrg, BitDepth::B16, s16).unwrap();
+    let mut meta16 = DngMetadata::from_mosaic(&m16).unwrap();
+    meta16.as_shot_neutral = Some([0.6, 1.0, 0.8]);
+    meta16.active_area = Some([1, 2, 11, 35]);
+    for pred in 1..=7u8 {
+        for two_comp in [false, true] {
+            let opts = DngWriteOptions {
+                compression: DngCompression::LosslessJpeg,
+                ljpeg_predictor: pred,
+                ljpeg_two_component: two_comp,
+                ljpeg_point_transform: if pred == 4 { 2 } else { 0 },
+                ljpeg_restart_interval: if pred == 7 { 4 } else { 0 },
+                rows_per_strip: Some(5),
+                ..DngWriteOptions::default()
+            };
+            let bytes = encode_dng(&m16, &meta16, &opts).unwrap();
+            check_case(&bytes, &format!("ljpeg ss={pred} two={two_comp}"));
+            if pred == 1 && !two_comp {
+                assert!(
+                    decode_and_develop_dng(&bytes[..bytes.len() - 4], None, &budget, false)
+                        .is_err()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_and_develop_dng_streams_under_sub_2x_budget() {
+    use libimg_raw::{
+        DngCompression, DngMetadata, DngWriteOptions, decode_and_develop_dng, encode_dng,
+    };
+
+    let (w, h) = (256u32, 256u32);
+    let rgba_bytes = u64::from(w) * u64::from(h) * 16; // 1 MiB
+    let samples = lcg_samples((w * h) as usize, 0x0FFF, 0x5eed);
+    let mosaic = RawMosaicBuffer::new(w, h, CfaPattern::Rggb, BitDepth::B12, samples).unwrap();
+    let meta = DngMetadata::from_mosaic(&mosaic).unwrap();
+
+    for compression in [DngCompression::Uncompressed, DngCompression::LosslessJpeg] {
+        let opts = DngWriteOptions {
+            compression,
+            ljpeg_two_component: true,
+            ..DngWriteOptions::default()
+        };
+        let bytes = encode_dng(&mosaic, &meta, &opts).unwrap();
+        let tight = ResourceBudget {
+            max_live_bytes: rgba_bytes + 64 * 1024,
+            ..ResourceBudget::default()
+        };
+        let (_, _, out) = decode_and_develop_dng(&bytes, None, &tight, true)
+            .unwrap_or_else(|e| panic!("{compression:?} should stream under tight budget: {e}"));
+        assert_eq!(out.len() as u64, rgba_bytes);
+
+        let too_small = ResourceBudget {
+            max_live_bytes: rgba_bytes - 1,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            decode_and_develop_dng(&bytes, None, &too_small, false),
+            Err(ImgError::BudgetExceeded { .. })
+        ));
+    }
+}
+
+#[test]
+fn packed_bayer_unpack_all_formats_and_tail_widths() {
+    let budget = ResourceBudget::default();
+    let formats = [
+        (RawPackFormat::Packed12Be, BitDepth::B12, 0x0FFFu16),
+        (RawPackFormat::Packed12Le, BitDepth::B12, 0x0FFF),
+        (RawPackFormat::Packed14Be, BitDepth::B14, 0x3FFF),
+        (RawPackFormat::Packed14Le, BitDepth::B14, 0x3FFF),
+        (
+            RawPackFormat::Unpacked16Le { bit_depth: 8 },
+            BitDepth::B8,
+            0x00FF,
+        ),
+        (
+            RawPackFormat::Unpacked16Le { bit_depth: 14 },
+            BitDepth::B14,
+            0x3FFF,
+        ),
+        (
+            RawPackFormat::Unpacked16Le { bit_depth: 16 },
+            BitDepth::B16,
+            0xFFFF,
+        ),
+        (
+            RawPackFormat::Unpacked16Be { bit_depth: 12 },
+            BitDepth::B12,
+            0x0FFF,
+        ),
+        (
+            RawPackFormat::Unpacked16Be { bit_depth: 16 },
+            BitDepth::B16,
+            0xFFFF,
+        ),
+    ];
+    for (pack, depth, mask) in formats {
+        for w in [1u32, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33] {
+            let h = 3u32;
+            let samples = lcg_samples((w * h) as usize, mask, 0x7700 + u64::from(w));
+            let mosaic =
+                RawMosaicBuffer::new(w, h, CfaPattern::Rggb, depth, samples.clone()).unwrap();
+            let tight = pack_raw_bayer(&mosaic, pack).unwrap();
+            let tight_row = tight.len() / (h as usize);
+            let stride = tight_row + 5;
+            let mut padded = vec![0xA5u8; stride * (h as usize)];
+            for y in 0..(h as usize) {
+                padded[y * stride..y * stride + tight_row]
+                    .copy_from_slice(&tight[y * tight_row..(y + 1) * tight_row]);
+            }
+            let got = unpack_raw_bayer(
+                &padded,
+                RawUnpackParams {
+                    width: w,
+                    height: h,
+                    pattern: CfaPattern::Rggb,
+                    pack,
+                    row_stride_bytes: Some(stride),
+                },
+                &budget,
+            )
+            .unwrap();
+            assert_eq!(got.samples, samples, "{pack:?} w={w}");
+        }
+    }
+}

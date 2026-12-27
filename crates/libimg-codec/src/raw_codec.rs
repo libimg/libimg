@@ -26,9 +26,10 @@ pub(crate) fn decode_camera_raw_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &preflight::PreflightReport,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     let registry = builtin_camera_registry()?;
-    decode_camera_raw_with_resolver_preflighted(src, budget, report, |meta| {
+    decode_camera_raw_with_resolver_preflighted(src, budget, report, simd_enabled, |meta| {
         registry.lookup_for_raw(meta)
     })
 }
@@ -63,13 +64,14 @@ fn decode_camera_raw_with_resolver<'a>(
     resolve: impl FnOnce(&CameraRawMetadata) -> Option<&'a CameraProfile>,
 ) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
-    decode_camera_raw_with_resolver_preflighted(src, budget, &report, resolve)
+    decode_camera_raw_with_resolver_preflighted(src, budget, &report, false, resolve)
 }
 
 fn decode_camera_raw_with_resolver_preflighted<'a>(
     src: &[u8],
     budget: &ResourceBudget,
     report: &preflight::PreflightReport,
+    simd_enabled: bool,
     resolve: impl FnOnce(&CameraRawMetadata) -> Option<&'a CameraProfile>,
 ) -> ImgResult<DecodedImage> {
     if !matches!(report.container, ContainerKind::Raw | ContainerKind::Tiff) {
@@ -84,7 +86,8 @@ fn decode_camera_raw_with_resolver_preflighted<'a>(
     let raw = libimg_raw::decode_camera_raw(src, budget)?;
     let fallback = resolve(&raw.metadata);
     let params = DevelopParams::from_camera_raw_metadata(&raw.metadata, fallback)?;
-    let (mut spec, caps, data) = libimg_raw::develop_raw(&raw.mosaic, &params, budget)?;
+    let (mut spec, caps, data) =
+        libimg_raw::develop_raw_with_simd(&raw.mosaic, &params, budget, simd_enabled)?;
     attach_raw_exif(src, report.container, &raw.metadata, &mut spec, budget)?;
     DecodedImage::new(spec, caps, data)
 }

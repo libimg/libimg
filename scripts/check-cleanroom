@@ -722,13 +722,13 @@ FORBIDDEN_COPYLEFT_CRATES: frozenset[str] = frozenset(
     }
 )
 
-# Normalized (lowercase, '-' instead of '_') third-party codec, compression, and
-# color-management crates barred from runtime library crates. Covers all 12
-# eliminated runtime crates (flate2, fdeflate, png, gif, tiff, zune-jpeg,
-# zune-core, image-webp, exr, moxcms, ravif, fabric_av1) plus their former
-# transitive codec/compression/color crates and common ecosystem equivalents.
-# Note: `half` (in `libimg-store`) is an IEEE-754 f16 scalar type, not a codec
-# crate, and is intentionally omitted.
+# Normalized (lowercase, '-' instead of '_') third-party codec, compression,
+# color-management, and pixel/numeric crates barred from runtime library crates.
+# Covers all 13 eliminated runtime crates (flate2, fdeflate, png, gif, tiff,
+# zune-jpeg, zune-core, image-webp, exr, moxcms, ravif, fabric_av1, half) plus
+# their former transitive codec/compression/color crates and common ecosystem
+# equivalents. (Under `libimg --all-features`, `naga` unconditionally depends on
+# `half` for WGSL `f16`; see `AIRGAP_ALLOWED_TRANSITIVE_PARENTS`.)
 FORBIDDEN_RUNTIME_CODEC_CRATES: frozenset[str] = frozenset(
     {
         # Compression & checksum helpers
@@ -766,6 +766,7 @@ FORBIDDEN_RUNTIME_CODEC_CRATES: frozenset[str] = frozenset(
         "fabric-av1",
         "fax",
         "gif",
+        "half",
         "image",
         "image-webp",
         "imgref",
@@ -833,6 +834,7 @@ _AIRGAP_GENERIC_WORDS: frozenset[str] = frozenset(
         "exr",
         "fax",
         "gif",
+        "half",
         "image",
         "lz4",
         "openexr",
@@ -893,9 +895,14 @@ AIRGAP_CARGO_TREE_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("libimg-codec (all-features)", ("-p", "libimg-codec", "--all-features", "--target", "all")),
     ("libimg-ops (all-features)", ("-p", "libimg-ops", "--all-features", "--target", "all")),
     ("libimg-raw (all-features)", ("-p", "libimg-raw", "--all-features", "--target", "all")),
+    ("libimg-store (all-features)", ("-p", "libimg-store", "--all-features", "--target", "all")),
     ("libimg-io (all-features)", ("-p", "libimg-io", "--all-features", "--target", "all")),
     ("libimg-core (all-features)", ("-p", "libimg-core", "--all-features", "--target", "all")),
     ("libimg (default)", ("-p", "libimg", "--target", "all")),
+    (
+        "libimg (default+parallel+simd)",
+        ("-p", "libimg", "--features", "parallel,simd", "--target", "all"),
+    ),
     ("libimg (all-features)", ("-p", "libimg", "--all-features", "--target", "all")),
     (
         "libimg-wasm (minimal, wasm32)",
@@ -937,7 +944,17 @@ AIRGAP_CARGO_TREE_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("libimg-ffi (all-features)", ("-p", "libimg-ffi", "--all-features", "--target", "all")),
     ("libimg-py (all-features)", ("-p", "libimg-py", "--all-features", "--target", "all")),
 )
+# Strictly scoped transitive-only exceptions for `--check-cargo-tree`. Direct
+# manifest dependencies and runtime `src/` references remain unconditionally
+# blocked; for each `(profile_label, normalized_crate)`, `scan_cargo_trees` runs
+# `cargo tree -i <crate> --depth 1` and fails closed unless every direct parent
+# belongs to the listed set. (`naga` 30 unconditionally depends on `half` for
+# WGSL `f16` under the optional `wgpu` GPU backend.)
+AIRGAP_ALLOWED_TRANSITIVE_PARENTS: dict[tuple[str, str], frozenset[str]] = {
+    ("libimg (all-features)", "half"): frozenset({"naga"}),
+}
 _CARGO_TREE_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s+v(\S+)(?:\s|$)")
+_CARGO_TREE_DEPTH_LINE_RE = re.compile(r"^([0-9]+)\s+([A-Za-z0-9_-]+)\s+v(\S+)(?:\s|$)")
 
 _DOC_PROSE_PREFIXES = ("docs/", "specs/")
 _DOC_PROSE_FILES = frozenset({"README.md", "LICENSE-APACHE", "LICENSE-MIT"})
@@ -1495,7 +1512,12 @@ def _scan_runtime_src_airgap(
 
 
 def _scan_cargo_tree_output(
-    label: str, stdout: str, findings: list[Finding]
+    label: str,
+    stdout: str,
+    findings: list[Finding],
+    *,
+    defer_crates: frozenset[str] = frozenset(),
+    deferred_out: set[str] | None = None,
 ) -> int:
     """Parse ``cargo tree --prefix none --format {p}`` output; return unique pkg count."""
     pkgs: set[str] = set()
@@ -1533,15 +1555,18 @@ def _scan_cargo_tree_output(
             )
         elif norm in FORBIDDEN_RUNTIME_CODEC_CRATES:
             flagged.add(norm)
-            findings.append(
-                Finding(
-                    "Cargo.lock",
-                    0,
-                    "airgap-cargo-tree",
-                    f"{label}: resolved normal dependency graph contains blocked "
-                    f"runtime codec/compression/color crate '{name} v{ver}'",
+            if norm in defer_crates and deferred_out is not None:
+                deferred_out.add(norm)
+            else:
+                findings.append(
+                    Finding(
+                        "Cargo.lock",
+                        0,
+                        "airgap-cargo-tree",
+                        f"{label}: resolved normal dependency graph contains blocked "
+                        f"runtime codec/compression/color crate '{name} v{ver}'",
+                    )
                 )
-            )
     if not pkgs:
         findings.append(
             Finding(
@@ -1552,6 +1577,83 @@ def _scan_cargo_tree_output(
             )
         )
     return len(pkgs)
+
+
+def _scan_transitive_parents_output(
+    label: str,
+    crate_norm: str,
+    allowed_parents: frozenset[str],
+    stdout: str,
+    findings: list[Finding],
+) -> None:
+    """Validate ``cargo tree --prefix depth --format ' {p}' --depth 1 -i <crate>`` output."""
+    saw_root = False
+    parents: set[str] = set()
+    for lineno, raw in enumerate(stdout.splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        m = _CARGO_TREE_DEPTH_LINE_RE.match(line)
+        if m is None:
+            findings.append(
+                Finding(
+                    "Cargo.lock",
+                    0,
+                    "airgap-cargo-tree-error",
+                    f"{label}: unparseable inverted cargo tree line {lineno} for "
+                    f"'{crate_norm}': {line!r}",
+                )
+            )
+            return
+        depth = int(m.group(1))
+        name, ver = m.group(2), m.group(3)
+        norm = _norm_crate_name(name)
+        if depth == 0:
+            if norm != crate_norm:
+                findings.append(
+                    Finding(
+                        "Cargo.lock",
+                        0,
+                        "airgap-cargo-tree-error",
+                        f"{label}: unexpected inverted cargo tree root '{name} v{ver}' "
+                        f"for '{crate_norm}'",
+                    )
+                )
+                return
+            saw_root = True
+        elif depth == 1:
+            parents.add(norm)
+            if norm not in allowed_parents:
+                findings.append(
+                    Finding(
+                        "Cargo.lock",
+                        0,
+                        "airgap-cargo-tree",
+                        f"{label}: blocked runtime crate '{crate_norm}' has disallowed "
+                        f"direct parent '{name} v{ver}' "
+                        f"(allowed: {sorted(allowed_parents)})",
+                    )
+                )
+        else:
+            findings.append(
+                Finding(
+                    "Cargo.lock",
+                    0,
+                    "airgap-cargo-tree-error",
+                    f"{label}: unexpected depth {depth} in inverted cargo tree for "
+                    f"'{crate_norm}': {line!r}",
+                )
+            )
+            return
+    if not saw_root or not parents:
+        findings.append(
+            Finding(
+                "Cargo.lock",
+                0,
+                "airgap-cargo-tree-error",
+                f"{label}: inverted cargo tree for '{crate_norm}' missing root or parents",
+            )
+        )
 
 
 def scan_cargo_trees(
@@ -1626,7 +1728,82 @@ def scan_cargo_trees(
                 )
             )
             continue
-        counts.append((label, _scan_cargo_tree_output(label, proc.stdout, findings)))
+        defer_crates = frozenset(
+            crate
+            for (prof, crate) in AIRGAP_ALLOWED_TRANSITIVE_PARENTS
+            if prof == label
+        )
+        deferred: set[str] = set()
+        counts.append(
+            (
+                label,
+                _scan_cargo_tree_output(
+                    label,
+                    proc.stdout,
+                    findings,
+                    defer_crates=defer_crates,
+                    deferred_out=deferred,
+                ),
+            )
+        )
+        for crate_norm in sorted(deferred):
+            allowed_parents = AIRGAP_ALLOWED_TRANSITIVE_PARENTS[(label, crate_norm)]
+            inv_cmd = [
+                cargo_bin,
+                "tree",
+                "--locked",
+                "--color",
+                "never",
+                "--manifest-path",
+                str(manifest),
+                "-e",
+                "normal",
+                "--prefix",
+                "depth",
+                "--format",
+                " {p}",
+                "--depth",
+                "1",
+                "-i",
+                crate_norm,
+                *extra_args,
+            ]
+            try:
+                inv_proc = subprocess.run(
+                    inv_cmd,
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError as exc:
+                findings.append(
+                    Finding(
+                        "Cargo.lock",
+                        0,
+                        "airgap-cargo-tree-error",
+                        f"{label}: failed to execute {cargo_bin!r} -i {crate_norm}: {exc}",
+                    )
+                )
+                continue
+            if inv_proc.returncode != 0:
+                err_tail = " | ".join(
+                    ln.strip() for ln in inv_proc.stderr.splitlines() if ln.strip()
+                )[-300:]
+                findings.append(
+                    Finding(
+                        "Cargo.lock",
+                        0,
+                        "airgap-cargo-tree-error",
+                        f"{label}: cargo tree -i {crate_norm} exited "
+                        f"{inv_proc.returncode}: {err_tail}",
+                    )
+                )
+                continue
+            _scan_transitive_parents_output(
+                label, crate_norm, allowed_parents, inv_proc.stdout, findings
+            )
     findings.sort()
     return counts, findings
 
@@ -1983,8 +2160,8 @@ def run_self_test() -> int:
     for name in FORBIDDEN_RUNTIME_CODEC_CRATES:
         if name != _norm_crate_name(name):
             raise AssertionError(f"unnormalized air-gap crate entry: {name!r}")
-    assert "half" not in FORBIDDEN_RUNTIME_CODEC_CRATES
-    eliminated_12 = (
+    assert "half" in FORBIDDEN_RUNTIME_CODEC_CRATES
+    eliminated_13 = (
         "flate2",
         "fdeflate",
         "png",
@@ -1997,13 +2174,19 @@ def run_self_test() -> int:
         "moxcms",
         "ravif",
         "fabric_av1",
+        "half",
     )
-    for crate in eliminated_12:
+    for crate in eliminated_13:
         expect_rule(
             "crates/libimg-codec/Cargo.toml",
             f'[package]\nname = "libimg-codec"\n[dependencies]\n{crate} = "0.1"\n',
             "airgap-dependency",
         )
+    expect_rule(
+        "crates/libimg-store/Cargo.toml",
+        '[package]\nname = "libimg-store"\n[dependencies]\nhalf = "2.7"\n',
+        "airgap-dependency",
+    )
     expect_rule(
         "crates/libimg-ops/Cargo.toml",
         '[package]\nname = "libimg-ops"\n'
@@ -2091,12 +2274,17 @@ def run_self_test() -> int:
         "use flate2::Compression;\n",
         "airgap-source",
     )
+    expect_rule(
+        "crates/libimg-store/src/bad_half.rs",
+        "use half::f16;\n",
+        "airgap-source",
+    )
 
     # Verify cargo tree parsing and fail-closed subprocess handling.
     tree_hits: list[Finding] = []
     assert _scan_cargo_tree_output(
         "clean",
-        "libimg v0.1.0 (/repo/crates/libimg)\nhalf v2.7.1\nserde v1.0.228 (*)\n",
+        "libimg v0.1.0 (/repo/crates/libimg)\nthiserror v2.0.18\nserde v1.0.228 (*)\n",
         tree_hits,
     ) == 3
     if tree_hits:
@@ -2104,6 +2292,7 @@ def run_self_test() -> int:
     for bad_out, expected_rule in (
         ("libimg-codec v0.1.0\nminiz_oxide v0.8.9\n", "airgap-cargo-tree"),
         ("libimg-codec v0.1.0\nfabric_av1 v0.1.3\n", "airgap-cargo-tree"),
+        ("libimg-store v0.1.0\nhalf v2.7.1\n", "airgap-cargo-tree"),
         ("libimg-raw v0.1.0\nrawler v0.8.0\n", "copyleft-dependency"),
         ("", "airgap-cargo-tree-error"),
         ("not-a-package-line\n", "airgap-cargo-tree-error"),
@@ -2113,6 +2302,31 @@ def run_self_test() -> int:
         if expected_rule not in {h.rule for h in th}:
             raise AssertionError(
                 f"expected {expected_rule!r} for cargo tree {bad_out!r}, got {th!r}"
+            )
+    inv_ok: list[Finding] = []
+    _scan_transitive_parents_output(
+        "libimg (all-features)",
+        "half",
+        frozenset({"naga"}),
+        "0 half v2.7.1\n1 naga v30.0.2\n",
+        inv_ok,
+    )
+    if inv_ok:
+        raise AssertionError(f"unexpected inverted cargo tree findings: {inv_ok!r}")
+    for bad_inv, expected_rule in (
+        ("0 half v2.7.1\n1 libimg-store v0.1.0 (/repo/crates/libimg-store)\n", "airgap-cargo-tree"),
+        ("0 half v2.7.1\n1 naga v30.0.2\n1 libimg-wgpu v0.1.0\n", "airgap-cargo-tree"),
+        ("0 half v2.7.1\n", "airgap-cargo-tree-error"),
+        ("", "airgap-cargo-tree-error"),
+        ("garbage\n", "airgap-cargo-tree-error"),
+    ):
+        ih: list[Finding] = []
+        _scan_transitive_parents_output(
+            "libimg (all-features)", "half", frozenset({"naga"}), bad_inv, ih
+        )
+        if expected_rule not in {h.rule for h in ih}:
+            raise AssertionError(
+                f"expected {expected_rule!r} for inverted cargo tree {bad_inv!r}, got {ih!r}"
             )
     with tempfile.TemporaryDirectory(prefix="libimg-cleanroom-tree-") as td:
         troot = Path(td)
@@ -2139,7 +2353,7 @@ def run_self_test() -> int:
             for h in rc_hits
         )
         fake_cargo.write_text(
-            "#!/bin/sh\nprintf 'libimg v0.1.0\\nhalf v2.7.1\\n'\n",
+            "#!/bin/sh\nprintf 'libimg v0.1.0\\nserde v1.0.228\\n'\n",
             encoding="utf-8",
         )
         ok_counts, ok_hits = scan_cargo_trees(
@@ -2148,6 +2362,49 @@ def run_self_test() -> int:
             profiles=(("synth", ("-p", "synth")),),
         )
         assert ok_counts == [("synth", 2)] and not ok_hits
+        all_feat_prof = (("libimg (all-features)", ("-p", "libimg", "--all-features")),)
+        fake_cargo.write_text(
+            "#!/bin/sh\n"
+            'case " $* " in\n'
+            '  *" -i half "*) printf "0 half v2.7.1\\n1 naga v30.0.2\\n" ;;\n'
+            '  *) printf "libimg v0.1.0\\nnaga v30.0.2\\nhalf v2.7.1\\n" ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        naga_counts, naga_hits = scan_cargo_trees(
+            troot, cargo_bin=str(fake_cargo), profiles=all_feat_prof
+        )
+        assert naga_counts == [("libimg (all-features)", 3)] and not naga_hits
+        fake_cargo.write_text(
+            "#!/bin/sh\n"
+            'case " $* " in\n'
+            '  *" -i half "*) printf "0 half v2.7.1\\n1 naga v30.0.2\\n1 libimg-store v0.1.0\\n" ;;\n'
+            '  *) printf "libimg v0.1.0\\nhalf v2.7.1\\n" ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        _, bad_parent_hits = scan_cargo_trees(
+            troot, cargo_bin=str(fake_cargo), profiles=all_feat_prof
+        )
+        assert any(
+            h.rule == "airgap-cargo-tree" and "libimg-store" in h.detail
+            for h in bad_parent_hits
+        )
+        fake_cargo.write_text(
+            "#!/bin/sh\n"
+            'case " $* " in\n'
+            '  *" -i half "*) echo "ambiguous" >&2; exit 101 ;;\n'
+            '  *) printf "libimg v0.1.0\\nhalf v2.7.1\\n" ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        _, inv_rc_hits = scan_cargo_trees(
+            troot, cargo_bin=str(fake_cargo), profiles=all_feat_prof
+        )
+        assert any(
+            h.rule == "airgap-cargo-tree-error" and "exited 101" in h.detail
+            for h in inv_rc_hits
+        )
         _, noexec_hits = scan_cargo_trees(
             troot,
             cargo_bin=str(troot / "does-not-exist"),
@@ -2188,8 +2445,10 @@ def run_self_test() -> int:
             ),
             "crates/libimg-store/Cargo.toml": (
                 '[package]\nname = "libimg-store"\nlicense = "MIT OR Apache-2.0"\n'
-                '[dependencies]\nhalf = "2.7"\n'
+                '[dependencies]\nserde = "1.0"\n'
+                '[dev-dependencies]\nhalf = "2.7"\n'
             ),
+            "crates/libimg-store/src/ok_half.rs": "pub fn split(n: usize) -> usize { let half = n / 2; half }\n",
             "crates/libimg-bench/Cargo.toml": (
                 '[package]\nname = "libimg-bench"\n[dependencies]\nimage = "0.25"\nflate2 = "1.0"\n'
             ),
@@ -2267,7 +2526,7 @@ def run_self_test() -> int:
             raise AssertionError(f"expected CLI exit 1 on synthetic hit, got {rc_bad}")
 
     print(
-        f"ok: self-test passed (51 positive + clean-tree + CLI exit checks; "
+        f"ok: self-test passed (62 positive + clean-tree + CLI exit checks; "
         f"{len(FORBIDDEN_MATRIX_SHA256)} matrix digests, "
         f"{len(FORBIDDEN_INTERNAL_TOKEN_SHA256)} internal-token digests, "
         f"{len(FORBIDDEN_RUNTIME_CODEC_CRATES)} blocked runtime codec crates validated)"

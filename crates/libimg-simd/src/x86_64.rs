@@ -1206,6 +1206,393 @@ pub(crate) mod avx2 {
             scalar::linear_to_srgb_rgba_f32(tail);
         }
     }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn bayer_unpack_12be_u16(src: &[u8], dst: &mut [u16]) {
+        let max_src_px = (src.len() / 3) * 2 + usize::from(src.len() % 3 >= 2);
+        let n = dst.len().min(max_src_px);
+        let shuf = _mm256_setr_epi8(
+            1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10, 1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7,
+            10, 9, 11, 10,
+        );
+        let mask12 = _mm256_set1_epi16(0x0FFF);
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        let mut i = 0usize;
+        let mut src_off = 0usize;
+
+        while i + 16 <= n && src_off + 28 <= src.len() {
+            // SAFETY: `src_off + 28 <= src.len()` guarantees `src[src_off..src_off + 16]` and
+            // `src[src_off + 12..src_off + 28]` are readable; `i + 16 <= n <= dst.len()` guarantees
+            // `dst[i..i + 16]` (32 bytes) is writable. All loads/stores are unaligned.
+            unsafe {
+                let lo = _mm_loadu_si128(src_ptr.add(src_off).cast::<__m128i>());
+                let hi = _mm_loadu_si128(src_ptr.add(src_off + 12).cast::<__m128i>());
+                let raw = _mm256_set_m128i(hi, lo);
+                let v = _mm256_shuffle_epi8(raw, shuf);
+                let even = _mm256_srli_epi16::<4>(v);
+                let odd = _mm256_and_si256(v, mask12);
+                let out = _mm256_blend_epi16::<0xAA>(even, odd);
+                _mm256_storeu_si256(dst_ptr.add(i).cast::<__m256i>(), out);
+            }
+            i += 16;
+            src_off += 24;
+        }
+
+        if i < n {
+            scalar::bayer_unpack_12be_u16(&src[src_off..], &mut dst[i..n]);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn bayer_normalize_row_u16_to_f32(
+        src: &[u16],
+        dst: &mut [f32],
+        black: [f32; 2],
+        inv_span: [f32; 2],
+        wb: [f32; 2],
+    ) {
+        if !(wb[0] >= 0.0 && wb[0].is_sign_positive() && wb[1] >= 0.0 && wb[1].is_sign_positive()) {
+            scalar::bayer_normalize_row_u16_to_f32(src, dst, black, inv_span, wb);
+            return;
+        }
+        let n = src.len().min(dst.len());
+        let vb = _mm256_setr_ps(
+            black[0], black[1], black[0], black[1], black[0], black[1], black[0], black[1],
+        );
+        let vi = _mm256_setr_ps(
+            inv_span[0],
+            inv_span[1],
+            inv_span[0],
+            inv_span[1],
+            inv_span[0],
+            inv_span[1],
+            inv_span[0],
+            inv_span[1],
+        );
+        let vw = _mm256_setr_ps(wb[0], wb[1], wb[0], wb[1], wb[0], wb[1], wb[0], wb[1]);
+        let zero = _mm256_setzero_ps();
+        let fmax = _mm256_set1_ps(f32::MAX);
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        let mut i = 0usize;
+
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n <= min(src.len(), dst.len())`, so `src` has 16 readable bytes at
+            // `i` and `dst` has 8 writable `f32`s (32 bytes) at `i`. Loads/stores are unaligned.
+            unsafe {
+                let s = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+                let raw = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(s));
+                // `maxps(x, 0.0)` maps `<= 0.0` (incl. `-0.0`) and `NaN` to `+0.0`.
+                let lin = _mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(raw, vb), vi), zero);
+                // With `lin >= 0.0` and `wb >= 0.0`, `val` is finite `>= 0.0`, `+Inf`, or `NaN`;
+                // `minps(val, f32::MAX)` returns `f32::MAX` for both `+Inf` and `NaN`.
+                let val = _mm256_min_ps(_mm256_mul_ps(lin, vw), fmax);
+                _mm256_storeu_ps(dst_ptr.add(i), val);
+            }
+            i += 8;
+        }
+
+        if i < n {
+            // `i` is a multiple of 8, so the even/odd phase alignment is preserved.
+            scalar::bayer_normalize_row_u16_to_f32(&src[i..n], &mut dst[i..n], black, inv_span, wb);
+        }
+    }
+
+    /// # Safety
+    /// - Caller must ensure AVX2 and FMA are enabled.
+    /// - `n_vec` must be a multiple of 8 with `rows[k].len() >= n_vec + 4` for all `k in 0..5`.
+    /// - `dst_bytes` must be valid for unaligned writes of `n_vec * 16` bytes and non-overlapping
+    ///   with every slice in `rows`.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn bayer_mhc_develop_row_core<
+        const ROW_IS_RED: bool,
+        const EVEN_IS_CHROMA: bool,
+        const CLAMP: bool,
+    >(
+        rows: [&[f32]; 5],
+        dst_bytes: *mut u8,
+        n_vec: usize,
+        matrix: [[f32; 3]; 3],
+    ) {
+        let pm2 = rows[0].as_ptr();
+        let pm1 = rows[1].as_ptr();
+        let p0 = rows[2].as_ptr();
+        let pp1 = rows[3].as_ptr();
+        let pp2 = rows[4].as_ptr();
+
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let half = _mm256_set1_ps(0.5);
+        let c_0125 = _mm256_set1_ps(0.125);
+        let c_01875 = _mm256_set1_ps(0.1875);
+
+        let m00 = _mm256_set1_ps(matrix[0][0]);
+        let m01 = _mm256_set1_ps(matrix[0][1]);
+        let m02 = _mm256_set1_ps(matrix[0][2]);
+        let m10 = _mm256_set1_ps(matrix[1][0]);
+        let m11 = _mm256_set1_ps(matrix[1][1]);
+        let m12 = _mm256_set1_ps(matrix[1][2]);
+        let m20 = _mm256_set1_ps(matrix[2][0]);
+        let m21 = _mm256_set1_ps(matrix[2][1]);
+        let m22 = _mm256_set1_ps(matrix[2][2]);
+
+        let mut x = 0usize;
+        while x < n_vec {
+            // SAFETY: `x + 8 <= n_vec` and `rows[k].len() >= n_vec + 4`, so offsets `x..x + 12`
+            // are in bounds for every row slice; all loads are unaligned.
+            let (hm2, hm1, c, hp1, hp2, vm2, vm1, vp1, vp2, d_ul, d_ur, d_dl, d_dr) = unsafe {
+                (
+                    _mm256_loadu_ps(p0.add(x)),
+                    _mm256_loadu_ps(p0.add(x + 1)),
+                    _mm256_loadu_ps(p0.add(x + 2)),
+                    _mm256_loadu_ps(p0.add(x + 3)),
+                    _mm256_loadu_ps(p0.add(x + 4)),
+                    _mm256_loadu_ps(pm2.add(x + 2)),
+                    _mm256_loadu_ps(pm1.add(x + 2)),
+                    _mm256_loadu_ps(pp1.add(x + 2)),
+                    _mm256_loadu_ps(pp2.add(x + 2)),
+                    _mm256_loadu_ps(pm1.add(x + 1)),
+                    _mm256_loadu_ps(pm1.add(x + 3)),
+                    _mm256_loadu_ps(pp1.add(x + 1)),
+                    _mm256_loadu_ps(pp1.add(x + 3)),
+                )
+            };
+
+            let h_avg = _mm256_mul_ps(half, _mm256_add_ps(hm1, hp1));
+            let v_avg = _mm256_mul_ps(half, _mm256_add_ps(vm1, vp1));
+            let h_diff = _mm256_add_ps(_mm256_sub_ps(c, hm2), _mm256_sub_ps(c, hp2));
+            let v_diff = _mm256_add_ps(_mm256_sub_ps(c, vm2), _mm256_sub_ps(c, vp2));
+            let lap = _mm256_add_ps(h_diff, v_diff);
+
+            let g_at_c = _mm256_fmadd_ps(
+                c_0125,
+                lap,
+                _mm256_mul_ps(half, _mm256_add_ps(h_avg, v_avg)),
+            );
+            let d_top = _mm256_mul_ps(half, _mm256_add_ps(d_ul, d_ur));
+            let d_bot = _mm256_mul_ps(half, _mm256_add_ps(d_dl, d_dr));
+            let opp_at_c = _mm256_fmadd_ps(
+                c_01875,
+                lap,
+                _mm256_mul_ps(half, _mm256_add_ps(d_top, d_bot)),
+            );
+
+            let diag_diff = _mm256_add_ps(
+                _mm256_add_ps(_mm256_sub_ps(c, d_ul), _mm256_sub_ps(c, d_ur)),
+                _mm256_add_ps(_mm256_sub_ps(c, d_dl), _mm256_sub_ps(c, d_dr)),
+            );
+            let same_at_g = _mm256_fmadd_ps(
+                c_0125,
+                _mm256_fnmadd_ps(half, v_diff, _mm256_add_ps(h_diff, diag_diff)),
+                h_avg,
+            );
+            let opp_at_g = _mm256_fmadd_ps(
+                c_0125,
+                _mm256_fnmadd_ps(half, h_diff, _mm256_add_ps(v_diff, diag_diff)),
+                v_avg,
+            );
+
+            let (same, g, opp) = if EVEN_IS_CHROMA {
+                (
+                    _mm256_blend_ps::<0xAA>(c, same_at_g),
+                    _mm256_blend_ps::<0xAA>(g_at_c, c),
+                    _mm256_blend_ps::<0xAA>(opp_at_c, opp_at_g),
+                )
+            } else {
+                (
+                    _mm256_blend_ps::<0xAA>(same_at_g, c),
+                    _mm256_blend_ps::<0xAA>(c, g_at_c),
+                    _mm256_blend_ps::<0xAA>(opp_at_g, opp_at_c),
+                )
+            };
+            let (r, b) = if ROW_IS_RED { (same, opp) } else { (opp, same) };
+
+            let mr = _mm256_fmadd_ps(m02, b, _mm256_fmadd_ps(m01, g, _mm256_mul_ps(m00, r)));
+            let mg = _mm256_fmadd_ps(m12, b, _mm256_fmadd_ps(m11, g, _mm256_mul_ps(m10, r)));
+            let mb = _mm256_fmadd_ps(m22, b, _mm256_fmadd_ps(m21, g, _mm256_mul_ps(m20, r)));
+
+            let is_neutral = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_EQ_OQ>(r, g),
+                _mm256_cmp_ps::<_CMP_EQ_OQ>(g, b),
+            );
+            let mut or = _mm256_blendv_ps(mr, r, is_neutral);
+            let mut og = _mm256_blendv_ps(mg, r, is_neutral);
+            let mut ob = _mm256_blendv_ps(mb, r, is_neutral);
+
+            if CLAMP {
+                // `minps(1.0, maxps(0.0, v))` preserves `-0.0` and `NaN`, matching `f32::clamp`.
+                or = _mm256_min_ps(one, _mm256_max_ps(zero, or));
+                og = _mm256_min_ps(one, _mm256_max_ps(zero, og));
+                ob = _mm256_min_ps(one, _mm256_max_ps(zero, ob));
+            }
+
+            // Transpose 8 SoA `(r, g, b, 1.0)` lanes into 8 interleaved AoS RGBA pixels.
+            let rg_lo = _mm256_unpacklo_ps(or, og);
+            let rg_hi = _mm256_unpackhi_ps(or, og);
+            let ba_lo = _mm256_unpacklo_ps(ob, one);
+            let ba_hi = _mm256_unpackhi_ps(ob, one);
+            let p0_4 = _mm256_castpd_ps(_mm256_unpacklo_pd(
+                _mm256_castps_pd(rg_lo),
+                _mm256_castps_pd(ba_lo),
+            ));
+            let p1_5 = _mm256_castpd_ps(_mm256_unpackhi_pd(
+                _mm256_castps_pd(rg_lo),
+                _mm256_castps_pd(ba_lo),
+            ));
+            let p2_6 = _mm256_castpd_ps(_mm256_unpacklo_pd(
+                _mm256_castps_pd(rg_hi),
+                _mm256_castps_pd(ba_hi),
+            ));
+            let p3_7 = _mm256_castpd_ps(_mm256_unpackhi_pd(
+                _mm256_castps_pd(rg_hi),
+                _mm256_castps_pd(ba_hi),
+            ));
+            let out01 = _mm256_permute2f128_ps::<0x20>(p0_4, p1_5);
+            let out23 = _mm256_permute2f128_ps::<0x20>(p2_6, p3_7);
+            let out45 = _mm256_permute2f128_ps::<0x31>(p0_4, p1_5);
+            let out67 = _mm256_permute2f128_ps::<0x31>(p2_6, p3_7);
+
+            // SAFETY: `x + 8 <= n_vec`, so `dst_bytes[x * 16 .. x * 16 + 128]` is valid for
+            // unaligned writes and disjoint from `rows`.
+            unsafe {
+                let out = dst_bytes.add(x * 16);
+                _mm256_storeu_si256(out.cast::<__m256i>(), _mm256_castps_si256(out01));
+                _mm256_storeu_si256(out.add(32).cast::<__m256i>(), _mm256_castps_si256(out23));
+                _mm256_storeu_si256(out.add(64).cast::<__m256i>(), _mm256_castps_si256(out45));
+                _mm256_storeu_si256(out.add(96).cast::<__m256i>(), _mm256_castps_si256(out67));
+            }
+            x += 8;
+        }
+    }
+
+    /// # Safety
+    /// Same preconditions as [`bayer_mhc_develop_row_core`].
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn bayer_mhc_develop_row_dispatch(
+        rows: [&[f32]; 5],
+        dst_bytes: *mut u8,
+        n_vec: usize,
+        phase: crate::BayerRowPhase,
+        matrix: [[f32; 3]; 3],
+        clamp_output: bool,
+    ) {
+        use crate::BayerRowPhase as P;
+        // SAFETY: All preconditions are forwarded directly from the caller.
+        unsafe {
+            match (phase, clamp_output) {
+                (P::Rg, true) => {
+                    bayer_mhc_develop_row_core::<true, true, true>(rows, dst_bytes, n_vec, matrix)
+                }
+                (P::Rg, false) => {
+                    bayer_mhc_develop_row_core::<true, true, false>(rows, dst_bytes, n_vec, matrix)
+                }
+                (P::Gr, true) => {
+                    bayer_mhc_develop_row_core::<true, false, true>(rows, dst_bytes, n_vec, matrix)
+                }
+                (P::Gr, false) => {
+                    bayer_mhc_develop_row_core::<true, false, false>(rows, dst_bytes, n_vec, matrix)
+                }
+                (P::Bg, true) => {
+                    bayer_mhc_develop_row_core::<false, true, true>(rows, dst_bytes, n_vec, matrix)
+                }
+                (P::Bg, false) => {
+                    bayer_mhc_develop_row_core::<false, true, false>(rows, dst_bytes, n_vec, matrix)
+                }
+                (P::Gb, true) => {
+                    bayer_mhc_develop_row_core::<false, false, true>(rows, dst_bytes, n_vec, matrix)
+                }
+                (P::Gb, false) => bayer_mhc_develop_row_core::<false, false, false>(
+                    rows, dst_bytes, n_vec, matrix,
+                ),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn bayer_mhc_develop_row_rgba_f32(
+        rows: [&[f32]; 5],
+        dst: &mut [[f32; 4]],
+        phase: crate::BayerRowPhase,
+        matrix: [[f32; 3]; 3],
+        clamp_output: bool,
+    ) {
+        let n = dst.len().min(scalar::bayer_mhc_min_width(rows));
+        let n_vec = n & !7;
+        if n_vec > 0 {
+            // SAFETY: `n_vec` is a multiple of 8, `n_vec <= n <= rows[k].len() - 4`, and `dst` is
+            // exclusively borrowed with `n_vec * size_of::<[f32; 4]>() == n_vec * 16` writable bytes.
+            unsafe {
+                bayer_mhc_develop_row_dispatch(
+                    rows,
+                    dst.as_mut_ptr().cast::<u8>(),
+                    n_vec,
+                    phase,
+                    matrix,
+                    clamp_output,
+                );
+            }
+        }
+        if n_vec < n {
+            // `n_vec` is a multiple of 8, so the Bayer row phase at `n_vec` equals `phase`.
+            let tail_rows = [
+                &rows[0][n_vec..],
+                &rows[1][n_vec..],
+                &rows[2][n_vec..],
+                &rows[3][n_vec..],
+                &rows[4][n_vec..],
+            ];
+            scalar::bayer_mhc_develop_row_rgba_f32(
+                tail_rows,
+                &mut dst[n_vec..n],
+                phase,
+                matrix,
+                clamp_output,
+            );
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn bayer_mhc_develop_row_rgba_f32_bytes(
+        rows: [&[f32]; 5],
+        dst: &mut [u8],
+        phase: crate::BayerRowPhase,
+        matrix: [[f32; 3]; 3],
+        clamp_output: bool,
+    ) {
+        let n = (dst.len() / 16).min(scalar::bayer_mhc_min_width(rows));
+        let n_vec = n & !7;
+        if n_vec > 0 {
+            // SAFETY: `n_vec` is a multiple of 8, `n_vec <= n <= rows[k].len() - 4`, and `dst` is
+            // exclusively borrowed with at least `n_vec * 16` writable bytes.
+            unsafe {
+                bayer_mhc_develop_row_dispatch(
+                    rows,
+                    dst.as_mut_ptr(),
+                    n_vec,
+                    phase,
+                    matrix,
+                    clamp_output,
+                );
+            }
+        }
+        if n_vec < n {
+            let tail_rows = [
+                &rows[0][n_vec..],
+                &rows[1][n_vec..],
+                &rows[2][n_vec..],
+                &rows[3][n_vec..],
+                &rows[4][n_vec..],
+            ];
+            scalar::bayer_mhc_develop_row_rgba_f32_bytes(
+                tail_rows,
+                &mut dst[n_vec * 16..n * 16],
+                phase,
+                matrix,
+                clamp_output,
+            );
+        }
+    }
 }
 
 /// `x86_64` SSE4.2 kernels (128-bit `xmm` registers, no FMA requirement).

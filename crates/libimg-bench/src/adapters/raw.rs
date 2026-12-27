@@ -77,10 +77,9 @@ pub(super) fn execute_raw_unpack_libimg(
     let variant_lc = asset.format_variant.to_ascii_lowercase();
     let is_u8_fixture = input_bytes.len() == (w as usize).saturating_mul(h as usize);
     let decoded = if is_u8_fixture {
-        let mut widened = Vec::with_capacity(input_bytes.len().saturating_mul(2));
-        for &b in input_bytes {
-            widened.push(b);
-            widened.push(0);
+        let mut widened = vec![0u8; input_bytes.len().saturating_mul(2)];
+        for (dst, &b) in widened.as_chunks_mut::<2>().0.iter_mut().zip(input_bytes) {
+            *dst = [b, 0];
         }
         libimg::unpack_raw_bayer(
             &widened,
@@ -180,8 +179,20 @@ pub(super) fn execute_raw_unpack_libimg(
 fn resolve_camera_profile_from_tuning(
     binary: &BinarySpec,
 ) -> Result<Option<libimg::raw::CameraProfile>> {
-    let mut reg = libimg::raw::CameraRegistry::with_builtin_defaults()?;
-    if let Some(dir_rel) = binary
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type DirSig = Vec<(OsString, u64, Option<SystemTime>)>;
+    struct CachedRegistry {
+        dir: Option<PathBuf>,
+        sig: DirSig,
+        reg: libimg::raw::CameraRegistry,
+    }
+    static CACHE: OnceLock<Mutex<Option<CachedRegistry>>> = OnceLock::new();
+
+    let (cam_dir, sig) = if let Some(dir_rel) = binary
         .runtime_tuning
         .get("cameras_config")
         .and_then(|v| v.as_str())
@@ -196,18 +207,52 @@ fn resolve_camera_profile_from_tuning(
                 cam_dir.display()
             );
         }
-        reg.load_dir(&cam_dir)
-            .with_context(|| format!("loading CameraRegistry from {}", cam_dir.display()))?;
-    }
+        let mut sig = Vec::new();
+        for entry in std::fs::read_dir(&cam_dir)
+            .with_context(|| format!("reading CameraRegistry dir {}", cam_dir.display()))?
+        {
+            let entry = entry
+                .with_context(|| format!("reading CameraRegistry dir {}", cam_dir.display()))?;
+            let meta = entry.metadata().with_context(|| {
+                format!("statting CameraRegistry entry {}", entry.path().display())
+            })?;
+            sig.push((entry.file_name(), meta.len(), meta.modified().ok()));
+        }
+        sig.sort_by(|a, b| a.0.cmp(&b.0));
+        (Some(cam_dir), sig)
+    } else {
+        (None, Vec::new())
+    };
 
-    let Some(raw) = binary
+    let raw_profile = binary
         .runtime_tuning
         .get("camera_profile")
-        .and_then(|v| v.as_str())
-    else {
+        .and_then(|v| v.as_str());
+
+    let mut slot = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cache_hit = slot
+        .as_ref()
+        .is_some_and(|c| c.dir == cam_dir && c.sig == sig);
+    if !cache_hit {
+        let mut reg = libimg::raw::CameraRegistry::with_builtin_defaults()?;
+        if let Some(ref dir) = cam_dir {
+            reg.load_dir(dir)
+                .with_context(|| format!("loading CameraRegistry from {}", dir.display()))?;
+        }
+        *slot = Some(CachedRegistry {
+            dir: cam_dir,
+            sig,
+            reg,
+        });
+    }
+
+    let Some(raw) = raw_profile else {
         return Ok(None);
     };
-    if let Some(found) = reg.get(raw) {
+    if let Some(found) = slot.as_ref().and_then(|c| c.reg.get(raw)) {
         return Ok(Some(found.clone()));
     }
     if raw.eq_ignore_ascii_case("srgb") || raw.eq_ignore_ascii_case("identity") {
@@ -241,10 +286,6 @@ pub(super) fn execute_libimg_raw(
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
 
     if asset.format_family == "dng" {
-        let dng = libimg::raw::decode_dng(input_bytes, &lib_budget)?;
-        let w = dng.mosaic.width();
-        let h = dng.mosaic.height();
-        let px = u64::from(w).saturating_mul(u64::from(h));
         let wants_unpack_only = test.operation.nodes.iter().any(|n| n.op == "raw_unpack")
             && !test
                 .operation
@@ -252,6 +293,10 @@ pub(super) fn execute_libimg_raw(
                 .iter()
                 .any(|n| matches!(n.op.as_str(), "raw_develop" | "demosaic"));
         if wants_unpack_only {
+            let dng = libimg::raw::decode_dng(input_bytes, &lib_budget)?;
+            let w = dng.mosaic.width();
+            let h = dng.mosaic.height();
+            let px = u64::from(w).saturating_mul(u64::from(h));
             let mut f32_samples = Vec::with_capacity(dng.mosaic.samples.len());
             let denom = f32::from(((1u32 << dng.mosaic.bit_depth().bits().min(16)) - 1) as u16);
             for &s in &dng.mosaic.samples {
@@ -290,31 +335,38 @@ pub(super) fn execute_libimg_raw(
             });
         }
         let fallback_profile = resolve_camera_profile_from_tuning(binary)?;
-        let mut params = libimg::raw::DevelopParams::from_dng_metadata(
-            &dng.metadata,
-            fallback_profile.as_ref(),
-        )?;
-        if test
+        let wants_bilinear = test
             .operation
             .nodes
             .iter()
-            .any(|n| n.params.get("algorithm").and_then(|v| v.as_str()) == Some("bilinear"))
-        {
-            params.algorithm = libimg::raw::DemosaicAlgorithm::Bilinear;
-        }
-        let pixels = libimg::raw::develop_raw_pixels(&dng.mosaic, &params, &lib_budget)?;
-        let mut f32_samples = Vec::with_capacity(pixels.len().saturating_mul(4));
-        for p in pixels {
-            f32_samples.extend_from_slice(&p);
-        }
-        let mut raw_bytes = Vec::with_capacity(f32_samples.len().saturating_mul(4));
-        for &v in &f32_samples {
-            raw_bytes.extend_from_slice(&v.to_le_bytes());
-        }
+            .any(|n| n.params.get("algorithm").and_then(|v| v.as_str()) == Some("bilinear"));
+        let (spec, _caps, raw_bytes) = if fallback_profile.is_none() && !wants_bilinear {
+            libimg::raw::decode_and_develop_dng(input_bytes, None, &lib_budget, false)?
+        } else {
+            let dng = libimg::raw::decode_dng(input_bytes, &lib_budget)?;
+            let mut params = libimg::raw::DevelopParams::from_dng_metadata(
+                &dng.metadata,
+                fallback_profile.as_ref(),
+            )?;
+            if wants_bilinear {
+                params.algorithm = libimg::raw::DemosaicAlgorithm::Bilinear;
+            }
+            libimg::raw::develop_raw(&dng.mosaic, &params, &lib_budget)?
+        };
+        let w = spec.width;
+        let h = spec.height;
+        let px = u64::from(w).saturating_mul(u64::from(h));
         let tracked = TrackedBuf::from_vec(raw_bytes);
         black_box(tracked.as_slice());
         let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
         let output_image = if produce_oracle_output {
+            let f32_samples: Vec<f32> = tracked
+                .as_slice()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_ne_bytes(*b))
+                .collect();
             Some(OracleImage::from_f32(w, h, 4, &f32_samples)?)
         } else {
             None

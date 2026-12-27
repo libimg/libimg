@@ -1,17 +1,22 @@
 use std::collections::BTreeMap;
 
 use libimg_core::{
-    BitDepth, BudgetKind, CfaPattern, DecodeCapabilities, ImgError, ImgResult, IoErrorKind,
-    ResourceBudget, SeekTier,
+    BitDepth, BudgetKind, CfaPattern, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
+    IoErrorKind, ResourceBudget, SeekTier,
 };
 use libimg_io::deflate::{CompressionLevel, DeflateError, compress_zlib, decompress_zlib_into};
 use libimg_io::{ByteSource, CycleGuard, MeteredSource, SafeCursor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::demosaic::{
+    DevelopParams, PreparedBayerDevelop, StreamingBayerDeveloper, can_stream_bayer,
+    develop_raw_with_simd, linear_srgb_rgba_f32_spec, streaming_bayer_scratch_bytes,
+};
 use crate::unpack::{
-    RawMosaicBuffer, shift_bayer_pattern, unpack_row_12_be, unpack_row_14_be,
-    validate_bayer_pattern,
+    RawMosaicBuffer, shift_bayer_pattern, try_alloc_vec_cap, try_alloc_vec_filled,
+    unpack_row_10_be_into, unpack_row_12_be_into_with_simd, unpack_row_14_be_into,
+    unpack_row_nbits_be_into, validate_bayer_pattern,
 };
 
 pub(crate) struct RefByteSource<'a, S: ByteSource + ?Sized>(pub(crate) &'a S);
@@ -455,10 +460,9 @@ pub fn decode_dng_source<S: ByteSource + ?Sized>(
 
     let raw_px_usize = usize::try_from(raw_px)
         .map_err(|_| ImgError::overflow("dng_raw_px_usize", Some(raw_px), None))?;
-    let mut raw_samples = vec![0u16; raw_px_usize];
+    let mut raw_samples = try_alloc_vec_filled(raw_px_usize, 0u16, budget)?;
 
     let mask = u16::MAX >> (16 - bit_depth.bits().min(16));
-    let raw_w_usize = raw_w as usize;
     let chunk_budget = ResourceBudget {
         max_live_bytes: budget.max_live_bytes.saturating_sub(raw_bytes),
         ..budget.clone()
@@ -466,62 +470,81 @@ pub fn decode_dng_source<S: ByteSource + ?Sized>(
 
     for chunk in &plan.chunks {
         let compressed = read_chunk_bytes(&metered, chunk.offset, chunk.byte_count, &chunk_budget)?;
-        let decoded = decode_chunk_samples(
+        decode_chunk_into_mosaic(
             &compressed,
-            ChunkDecodeSpec {
-                chunk_w: chunk.pixel_width,
-                chunk_h: chunk.pixel_height,
-                bits: bit_depth.bits(),
-                compression: plan.metadata.compression,
-                predictor: plan.metadata.predictor,
-                big_endian: plan.big_endian,
-                total_image_raw_bytes: plan.total_image_raw_bytes,
-            },
+            chunk,
+            &plan,
+            mask,
+            &mut raw_samples,
             &chunk_budget,
         )?;
+    }
 
-        let copy_w =
-            (chunk.valid_width as usize).min(raw_w_usize.saturating_sub(chunk.dst_x as usize));
-        let copy_h = (chunk.valid_height as usize)
-            .min((raw_h as usize).saturating_sub(chunk.dst_y as usize));
-        let chunk_w_usize = chunk.pixel_width as usize;
+    finalize_dng_image(plan, pattern, bit_depth, raw_samples)
+}
 
-        for cy in 0..copy_h {
-            let dst_row = (chunk.dst_y as usize + cy) * raw_w_usize + (chunk.dst_x as usize);
-            let src_row = cy * chunk_w_usize;
-            for cx in 0..copy_w {
-                raw_samples[dst_row + cx] = decoded[src_row + cx] & mask;
+fn decode_chunk_into_mosaic(
+    compressed: &[u8],
+    chunk: &ChunkDescriptor,
+    plan: &DngInspectionPlan,
+    mask: u16,
+    raw_samples: &mut [u16],
+    chunk_budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let raw_w = plan.metadata.width;
+    let raw_h = plan.metadata.height;
+    let raw_w_usize = raw_w as usize;
+    let spec = ChunkDecodeSpec {
+        chunk_w: chunk.pixel_width,
+        chunk_h: chunk.pixel_height,
+        bits: plan.metadata.bit_depth.bits(),
+        compression: plan.metadata.compression,
+        predictor: plan.metadata.predictor,
+        big_endian: plan.big_endian,
+        total_image_raw_bytes: plan.total_image_raw_bytes,
+    };
+    let is_full_strip = chunk.dst_x == 0
+        && chunk.pixel_width == raw_w
+        && chunk.valid_width == raw_w
+        && chunk.valid_height == chunk.pixel_height
+        && chunk.dst_y.saturating_add(chunk.pixel_height) <= raw_h;
+    if is_full_strip {
+        let start = (chunk.dst_y as usize) * raw_w_usize;
+        let len = (chunk.pixel_height as usize) * raw_w_usize;
+        let dst = &mut raw_samples[start..start + len];
+        return decode_chunk_samples_into(compressed, spec, mask, dst, chunk_budget);
+    }
+
+    let decoded = decode_chunk_samples(compressed, spec, chunk_budget)?;
+    let copy_w = (chunk.valid_width as usize).min(raw_w_usize.saturating_sub(chunk.dst_x as usize));
+    let copy_h =
+        (chunk.valid_height as usize).min((raw_h as usize).saturating_sub(chunk.dst_y as usize));
+    let chunk_w_usize = chunk.pixel_width as usize;
+
+    for cy in 0..copy_h {
+        let dst_row = (chunk.dst_y as usize + cy) * raw_w_usize + (chunk.dst_x as usize);
+        let src_row = cy * chunk_w_usize;
+        let dst = &mut raw_samples[dst_row..dst_row + copy_w];
+        let src = &decoded[src_row..src_row + copy_w];
+        if mask == u16::MAX {
+            dst.copy_from_slice(src);
+        } else {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s & mask;
             }
         }
     }
+    Ok(())
+}
 
-    // Per Adobe DNG 1.4/1.7 spec, CFAPattern and BlackLevel are anchored at ActiveArea's
-    // top-left corner `(0, 0)`, so cropping to ActiveArea keeps `pattern` unshifted.
-    let (final_w, final_h, final_samples) =
-        if let Some([top, left, bottom, right]) = plan.metadata.active_area {
-            if top == 0 && left == 0 && bottom == raw_h && right == raw_w {
-                (raw_w, raw_h, raw_samples)
-            } else {
-                let aw = right - left;
-                let ah = bottom - top;
-                let crop_bytes = u64::from(aw)
-                    .checked_mul(u64::from(ah))
-                    .and_then(|p| p.checked_mul(2))
-                    .ok_or_else(|| ImgError::overflow("dng_active_crop_bytes", None, None))?;
-                budget.check_alloc_bytes(raw_bytes.saturating_add(crop_bytes))?;
-                let mut cropped = Vec::with_capacity((aw as usize) * (ah as usize));
-                for y in top..bottom {
-                    let row_start = (y as usize) * raw_w_usize + (left as usize);
-                    cropped.extend_from_slice(&raw_samples[row_start..row_start + (aw as usize)]);
-                }
-                (aw, ah, cropped)
-            }
-        } else {
-            (raw_w, raw_h, raw_samples)
-        };
-
-    let mut mosaic = RawMosaicBuffer::new(final_w, final_h, pattern, bit_depth, final_samples)?;
-    mosaic.capabilities = DecodeCapabilities {
+fn dng_capabilities(
+    plan: &DngInspectionPlan,
+    final_w: u32,
+    final_h: u32,
+    bit_depth: BitDepth,
+) -> DecodeCapabilities {
+    let fallback_row_bytes = u64::from(final_w).saturating_mul(2);
+    let mut caps = DecodeCapabilities {
         seek_tier: if plan.metadata.is_tiled {
             SeekTier::TierATile2D
         } else {
@@ -530,19 +553,55 @@ pub fn decode_dng_source<S: ByteSource + ?Sized>(
         supports_roi: true,
         supports_streaming: true,
         max_bit_depth: bit_depth.bits(),
-        min_working_set_bytes: plan
-            .chunks
-            .first()
-            .map_or(mosaic.spec.row_bytes()? as u64, |c| {
-                u64::from(c.pixel_width) * u64::from(c.pixel_height) * 2
-            }),
+        min_working_set_bytes: plan.chunks.first().map_or(fallback_row_bytes, |c| {
+            u64::from(c.pixel_width) * u64::from(c.pixel_height) * 2
+        }),
         ..DecodeCapabilities::default()
     };
     if let (Some(tw), Some(th)) = (plan.metadata.tile_width, plan.metadata.tile_height) {
-        mosaic.capabilities = mosaic
-            .capabilities
+        caps = caps
             .with_normalized_tile_grid(final_w.div_ceil(tw.max(1)), final_h.div_ceil(th.max(1)));
     }
+    caps
+}
+
+fn finalize_dng_image(
+    plan: DngInspectionPlan,
+    pattern: CfaPattern,
+    bit_depth: BitDepth,
+    mut raw_samples: Vec<u16>,
+) -> ImgResult<DngImage> {
+    let raw_w = plan.metadata.width;
+    let raw_h = plan.metadata.height;
+    let raw_w_usize = raw_w as usize;
+
+    // Per Adobe DNG 1.4/1.7 spec, CFAPattern and BlackLevel are anchored at ActiveArea's
+    // top-left corner `(0, 0)`, so cropping to ActiveArea keeps `pattern` unshifted.
+    // Compact in place: for every row `y >= top`, `(y - top) * aw <= y * raw_w + left`.
+    let (final_w, final_h) = if let Some([top, left, bottom, right]) = plan.metadata.active_area {
+        if top == 0 && left == 0 && bottom == raw_h && right == raw_w {
+            (raw_w, raw_h)
+        } else {
+            let aw = right - left;
+            let ah = bottom - top;
+            let aw_usize = aw as usize;
+            for (dy, y) in (top..bottom).enumerate() {
+                let src_start = (y as usize) * raw_w_usize + (left as usize);
+                let dst_start = dy * aw_usize;
+                if src_start != dst_start {
+                    raw_samples.copy_within(src_start..src_start + aw_usize, dst_start);
+                }
+            }
+            raw_samples.truncate(aw_usize * (ah as usize));
+            (aw, ah)
+        }
+    } else {
+        (raw_w, raw_h)
+    };
+
+    let caps = dng_capabilities(&plan, final_w, final_h, bit_depth);
+    let mut mosaic = RawMosaicBuffer::new(final_w, final_h, pattern, bit_depth, raw_samples)?;
+    mosaic.capabilities = caps;
 
     Ok(DngImage {
         metadata: plan.metadata,
@@ -654,10 +713,320 @@ pub fn decode_dng_roi_source<S: ByteSource + ?Sized>(
     RawMosaicBuffer::new(rw, rh, pattern, plan.metadata.bit_depth, roi_samples)
 }
 
-/// Convenience slice wrapper for [`decode_dng_source`].
+fn slice_chunk_bytes<'a>(
+    src: &'a [u8],
+    offset: u64,
+    byte_count: u64,
+    bytes_read: &mut u64,
+    budget: &ResourceBudget,
+) -> ImgResult<&'a [u8]> {
+    if byte_count > budget.max_chunk_bytes {
+        return Err(ImgError::budget_exceeded_at(
+            BudgetKind::ChunkBytes,
+            budget.max_chunk_bytes,
+            byte_count,
+            offset,
+            "DNG read exceeds max_chunk_bytes",
+        ));
+    }
+    budget.check_bytes_read(byte_count)?;
+    budget.check_alloc_bytes(byte_count)?;
+    let end = offset
+        .checked_add(byte_count)
+        .ok_or_else(|| ImgError::overflow("dng_read_end", Some(offset), Some(byte_count)))?;
+    let total = src.len() as u64;
+    if end > total {
+        return Err(ImgError::IoError {
+            io_kind: IoErrorKind::UnexpectedEof,
+            message: format!("read [{offset}, {end}) exceeds source length {total}"),
+            offset: Some(offset),
+        });
+    }
+    let next_read = bytes_read.saturating_add(byte_count);
+    budget.check_bytes_read(next_read)?;
+    *bytes_read = next_read;
+    let start = usize::try_from(offset)
+        .map_err(|_| ImgError::overflow("dng_read_offset", Some(offset), None))?;
+    let stop =
+        usize::try_from(end).map_err(|_| ImgError::overflow("dng_read_usize", Some(end), None))?;
+    Ok(&src[start..stop])
+}
+
+fn decode_dng_plan_from_slice(
+    src: &[u8],
+    plan: DngInspectionPlan,
+    mut bytes_read: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<DngImage> {
+    let raw_w = plan.metadata.width;
+    let raw_h = plan.metadata.height;
+    let pattern = plan.metadata.cfa_pattern;
+    let bit_depth = plan.metadata.bit_depth;
+
+    let raw_px = u64::from(raw_w)
+        .checked_mul(u64::from(raw_h))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "dng_raw_pixels",
+                Some(u64::from(raw_w)),
+                Some(u64::from(raw_h)),
+            )
+        })?;
+    let raw_bytes = raw_px
+        .checked_mul(2)
+        .ok_or_else(|| ImgError::overflow("dng_raw_bytes", Some(raw_px), Some(2)))?;
+    budget.check_alloc_bytes(raw_bytes)?;
+
+    let raw_px_usize = usize::try_from(raw_px)
+        .map_err(|_| ImgError::overflow("dng_raw_px_usize", Some(raw_px), None))?;
+    let mask = u16::MAX >> (16 - bit_depth.bits().min(16));
+    let chunk_budget = ResourceBudget {
+        max_live_bytes: budget.max_live_bytes.saturating_sub(raw_bytes),
+        ..budget.clone()
+    };
+    let mut raw_samples = try_alloc_vec_filled(raw_px_usize, 0u16, budget)?;
+
+    for chunk in &plan.chunks {
+        let compressed = slice_chunk_bytes(
+            src,
+            chunk.offset,
+            chunk.byte_count,
+            &mut bytes_read,
+            &chunk_budget,
+        )?;
+        decode_chunk_into_mosaic(
+            compressed,
+            chunk,
+            &plan,
+            mask,
+            &mut raw_samples,
+            &chunk_budget,
+        )?;
+    }
+
+    finalize_dng_image(plan, pattern, bit_depth, raw_samples)
+}
+
+fn has_contiguous_full_width_strips(plan: &DngInspectionPlan) -> bool {
+    if plan.metadata.is_tiled {
+        return false;
+    }
+    let raw_w = plan.metadata.width;
+    let raw_h = plan.metadata.height;
+    let mut expected_y = 0u32;
+    for c in &plan.chunks {
+        if c.dst_x != 0
+            || c.dst_y != expected_y
+            || c.pixel_width != raw_w
+            || c.valid_width != raw_w
+            || c.valid_height != c.pixel_height
+        {
+            return false;
+        }
+        let Some(next_y) = expected_y.checked_add(c.pixel_height) else {
+            return false;
+        };
+        expected_y = next_y;
+    }
+    expected_y == raw_h
+}
+
+/// Decode a complete DNG CFA mosaic from an in-memory slice, borrowing strip/tile payloads
+/// without copying while enforcing the same [`ResourceBudget`] checks as [`decode_dng_source`].
 pub fn decode_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<DngImage> {
+    budget.validate()?;
     let source = libimg_io::SliceSource::new(src);
-    decode_dng_source(&source, budget)
+    let metered = MeteredSource::with_budget(RefByteSource(&source), budget.clone());
+    let plan = inspect_dng_source(&metered, budget)?;
+    let bytes_read = metered.meter().snapshot().bytes_read;
+    decode_dng_plan_from_slice(src, plan, bytes_read, budget)
+}
+
+/// Decode and develop a DNG container from an in-memory slice directly into linear `RGBA_F32`
+/// bytes, streaming contiguous uncompressed and Lossless JPEG strips through a row-buffered
+/// Bayer developer without materializing a full-frame `u16` mosaic or `f32` intermediate plane.
+///
+/// When `params` is `None`, parameters are derived via [`DevelopParams::from_dng_metadata`].
+/// When `simd_enabled` is `true` and `libimg-raw` is compiled with the `simd` feature, eligible
+/// unpack, normalization, and Malvar-He-Cutler + color-matrix rows dispatch to `libimg-simd`.
+pub fn decode_and_develop_dng(
+    src: &[u8],
+    params: Option<&DevelopParams>,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
+    budget.validate()?;
+    let source = libimg_io::SliceSource::new(src);
+    let metered = MeteredSource::with_budget(RefByteSource(&source), budget.clone());
+    let plan = inspect_dng_source(&metered, budget)?;
+    let header_bytes_read = metered.meter().snapshot().bytes_read;
+
+    let owned_params;
+    let params = match params {
+        Some(p) => {
+            p.validate()?;
+            p
+        }
+        None => {
+            owned_params = DevelopParams::from_dng_metadata(&plan.metadata, None)?;
+            &owned_params
+        }
+    };
+
+    let raw_w = plan.metadata.width;
+    let raw_h = plan.metadata.height;
+    let [top, left, bottom, right] = plan.metadata.active_area.unwrap_or([0, 0, raw_h, raw_w]);
+    let final_w = right - left;
+    let final_h = bottom - top;
+    let pattern = plan.metadata.cfa_pattern;
+    let bit_depth = plan.metadata.bit_depth;
+    let bits = bit_depth.bits();
+    let mask = u16::MAX >> (16 - bits.min(16));
+
+    let streamable_comp = matches!(
+        plan.metadata.compression,
+        DngCompression::Uncompressed | DngCompression::LosslessJpeg
+    );
+    if streamable_comp
+        && has_contiguous_full_width_strips(&plan)
+        && can_stream_bayer(
+            final_w as usize,
+            final_h as usize,
+            pattern,
+            params.algorithm,
+        )
+    {
+        let raw_w_usize = raw_w as usize;
+        let px_u64 = budget.check_dimensions(final_w, final_h)?;
+        let rgba_bytes = px_u64
+            .checked_mul(16)
+            .ok_or_else(|| ImgError::overflow("develop_raw_rgba_bytes", Some(px_u64), Some(16)))?;
+        let dev_scratch = streaming_bayer_scratch_bytes(final_w, final_h, params.algorithm)?;
+
+        // Validate every strip slice up front and check LJPEG row alignment before allocating.
+        let mut bytes_read = header_bytes_read;
+        let mut ljpeg_max_row_samples = 0u64;
+        let mut can_stream_chunks = dev_scratch <= rgba_bytes;
+        if can_stream_chunks {
+            for chunk in &plan.chunks {
+                let slice = slice_chunk_bytes(
+                    src,
+                    chunk.offset,
+                    chunk.byte_count,
+                    &mut bytes_read,
+                    budget,
+                )?;
+                if plan.metadata.compression == DngCompression::LosslessJpeg {
+                    match ljpeg::peek_sof3(slice) {
+                        Ok(sof) => {
+                            let row_samples = u64::from(sof.width) * u64::from(sof.components);
+                            if row_samples == 0 || !row_samples.is_multiple_of(u64::from(raw_w)) {
+                                can_stream_chunks = false;
+                                break;
+                            }
+                            ljpeg_max_row_samples = ljpeg_max_row_samples.max(row_samples);
+                        }
+                        Err(_) => {
+                            can_stream_chunks = false;
+                            break;
+                        }
+                    }
+                } else {
+                    validate_uncompressed_chunk_len(
+                        slice,
+                        raw_w_usize,
+                        chunk.pixel_height as usize,
+                        bits,
+                    )?;
+                }
+            }
+        }
+
+        if can_stream_chunks {
+            let decode_scratch = if plan.metadata.compression == DngCompression::Uncompressed {
+                u64::from(raw_w).saturating_mul(2)
+            } else {
+                // `prev` (u16) + `cur` (u16) + `out_row` (u16) = 6 B/sample.
+                ljpeg_max_row_samples.saturating_mul(6)
+            };
+            let peak_bytes = rgba_bytes
+                .checked_add(dev_scratch)
+                .and_then(|v| v.checked_add(decode_scratch))
+                .ok_or_else(|| ImgError::overflow("dng_stream_peak_bytes", None, None))?;
+            budget.check_alloc_bytes(peak_bytes)?;
+            let out_len = usize::try_from(rgba_bytes).map_err(|_| {
+                ImgError::overflow("develop_raw_bytes_usize", Some(rgba_bytes), None)
+            })?;
+            let prep = PreparedBayerDevelop::new(pattern, params, simd_enabled)?;
+            let mut dev =
+                StreamingBayerDeveloper::new(final_w as usize, final_h as usize, prep, budget)?;
+            let mut out = try_alloc_vec_cap::<u8>(out_len, budget)?;
+            let left_u = left as usize;
+            let right_u = right as usize;
+            let mut cur_y = 0u32;
+
+            if plan.metadata.compression == DngCompression::Uncompressed {
+                let mut row_u16 = try_alloc_vec_filled(raw_w_usize, 0u16, budget)?;
+                for chunk in &plan.chunks {
+                    let start = chunk.offset as usize;
+                    let slice = &src[start..start + chunk.byte_count as usize];
+                    let ch = chunk.pixel_height as usize;
+                    let row_bytes = validate_uncompressed_chunk_len(slice, raw_w_usize, ch, bits)?;
+                    for cy in 0..ch {
+                        let raw_row = &slice[cy * row_bytes..(cy + 1) * row_bytes];
+                        if cur_y >= top && cur_y < bottom {
+                            decode_uncompressed_row_into(
+                                raw_row,
+                                bits,
+                                plan.big_endian,
+                                simd_enabled,
+                                &mut row_u16,
+                            )?;
+                            dev.push_row(&row_u16[left_u..right_u], &mut out);
+                        }
+                        cur_y += 1;
+                    }
+                }
+            } else {
+                let scratch_budget = ResourceBudget {
+                    max_live_bytes: budget
+                        .max_live_bytes
+                        .saturating_sub(rgba_bytes.saturating_add(dev_scratch)),
+                    ..budget.clone()
+                };
+                for chunk in &plan.chunks {
+                    let start = chunk.offset as usize;
+                    let slice = &src[start..start + chunk.byte_count as usize];
+                    ljpeg::decode_ljpeg_stream_rows(
+                        slice,
+                        raw_w_usize,
+                        chunk.pixel_height as usize,
+                        mask,
+                        &scratch_budget,
+                        |ljpeg_row| {
+                            for raw_row in ljpeg_row.chunks_exact(raw_w_usize) {
+                                if cur_y >= top && cur_y < bottom {
+                                    dev.push_row(&raw_row[left_u..right_u], &mut out);
+                                }
+                                cur_y += 1;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+            }
+
+            debug_assert_eq!(cur_y, raw_h);
+            debug_assert_eq!(out.len(), out_len);
+            let spec = linear_srgb_rgba_f32_spec(final_w, final_h)?;
+            let mut caps = dng_capabilities(&plan, final_w, final_h, bit_depth);
+            caps.max_bit_depth = 32;
+            return Ok((spec, caps, out));
+        }
+    }
+
+    let dng = decode_dng_plan_from_slice(src, plan, header_bytes_read, budget)?;
+    develop_raw_with_simd(&dng.mosaic, params, budget, simd_enabled)
 }
 
 /// Encode a [`RawMosaicBuffer`] using default [`DngMetadata`] and [`DngWriteOptions`].
@@ -2429,17 +2798,20 @@ fn decode_chunk_samples(
         .checked_mul(u64::from(spec.chunk_h))
         .and_then(|p| p.checked_mul(2))
         .ok_or_else(|| ImgError::overflow("dng_chunk_out_bytes", None, None))?;
+    let total = w
+        .checked_mul(h)
+        .ok_or_else(|| ImgError::overflow("dng_chunk_samples", Some(w as u64), Some(h as u64)))?;
 
     match spec.compression {
         DngCompression::Uncompressed => {
             budget.check_alloc_bytes((compressed.len() as u64).saturating_add(out_bytes))?;
-            decode_uncompressed_chunk(compressed, w, h, spec.bits, spec.big_endian)
+            validate_uncompressed_chunk_len(compressed, w, h, spec.bits)?;
+            let mut out = try_alloc_vec_filled(total, 0u16, budget)?;
+            decode_uncompressed_chunk_into(compressed, w, h, spec.bits, spec.big_endian, &mut out)?;
+            Ok(out)
         }
         DngCompression::Deflate => {
             let expected_raw_u64 = expected_packed_bytes(spec.chunk_w, spec.chunk_h, spec.bits)?;
-            let expected_raw_bytes = usize::try_from(expected_raw_u64).map_err(|_| {
-                ImgError::overflow("dng_deflate_bytes_usize", Some(expected_raw_u64), None)
-            })?;
             if spec.total_image_raw_bytes.max(expected_raw_u64) > 64 * 1024 {
                 budget.check_decompressed_ratio(compressed.len() as u64, expected_raw_u64)?;
             }
@@ -2448,189 +2820,201 @@ fn decode_chunk_samples(
                     .saturating_add(expected_raw_u64)
                     .saturating_add(out_bytes),
             )?;
-            let mut raw = vec![0u8; expected_raw_bytes];
-            let written = match decompress_zlib_into(compressed, &mut raw) {
-                Ok(n) => n,
-                Err(DeflateError::OutputTooLarge) => {
-                    return Err(ImgError::malformed_bounds(
-                        "DNG Deflate stream decompressed size mismatch",
-                        None,
-                        expected_raw_bytes as u64,
-                        expected_raw_u64.saturating_add(1),
-                    ));
-                }
-                Err(e) => {
-                    return Err(ImgError::malformed(
-                        format!("DNG Deflate stream error: {e}"),
-                        None,
-                    ));
-                }
-            };
-            if written != expected_raw_bytes {
-                return Err(ImgError::malformed_bounds(
-                    "DNG Deflate stream decompressed size mismatch",
-                    None,
-                    expected_raw_bytes as u64,
-                    written as u64,
-                ));
-            }
-            let mut samples = decode_uncompressed_chunk(&raw, w, h, spec.bits, spec.big_endian)?;
-            if spec.predictor == 2 {
-                if spec.bits == 8 {
-                    for y in 0..h {
-                        let row = &mut samples[y * w..(y + 1) * w];
-                        for x in 1..w {
-                            row[x] = ((row[x] as u8).wrapping_add(row[x - 1] as u8)) as u16;
-                        }
-                    }
-                } else {
-                    for y in 0..h {
-                        let row = &mut samples[y * w..(y + 1) * w];
-                        for x in 1..w {
-                            row[x] = row[x].wrapping_add(row[x - 1]);
-                        }
-                    }
-                }
-            }
-            Ok(samples)
+            let mut out = try_alloc_vec_filled(total, 0u16, budget)?;
+            decode_deflate_chunk_into(compressed, spec, u16::MAX, &mut out, budget)?;
+            Ok(out)
         }
         DngCompression::LosslessJpeg => ljpeg::decode_ljpeg(compressed, w, h, budget),
     }
 }
 
-fn decode_uncompressed_chunk(
+fn decode_chunk_samples_into(
+    compressed: &[u8],
+    spec: ChunkDecodeSpec,
+    mask: u16,
+    dst: &mut [u16],
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let w = spec.chunk_w as usize;
+    let h = spec.chunk_h as usize;
+    match spec.compression {
+        DngCompression::Uncompressed => {
+            budget.check_alloc_bytes(compressed.len() as u64)?;
+            decode_uncompressed_chunk_into(compressed, w, h, spec.bits, spec.big_endian, dst)
+        }
+        DngCompression::Deflate => decode_deflate_chunk_into(compressed, spec, mask, dst, budget),
+        DngCompression::LosslessJpeg => {
+            ljpeg::decode_ljpeg_into(compressed, w, h, mask, dst, budget)
+        }
+    }
+}
+
+fn decode_deflate_chunk_into(
+    compressed: &[u8],
+    spec: ChunkDecodeSpec,
+    mask: u16,
+    dst: &mut [u16],
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let w = spec.chunk_w as usize;
+    let h = spec.chunk_h as usize;
+    let expected_raw_u64 = expected_packed_bytes(spec.chunk_w, spec.chunk_h, spec.bits)?;
+    let expected_raw_bytes = usize::try_from(expected_raw_u64)
+        .map_err(|_| ImgError::overflow("dng_deflate_bytes_usize", Some(expected_raw_u64), None))?;
+    if spec.total_image_raw_bytes.max(expected_raw_u64) > 64 * 1024 {
+        budget.check_decompressed_ratio(compressed.len() as u64, expected_raw_u64)?;
+    }
+    budget.check_alloc_bytes((compressed.len() as u64).saturating_add(expected_raw_u64))?;
+    let mut raw = try_alloc_vec_filled(expected_raw_bytes, 0u8, budget)?;
+    let written = match decompress_zlib_into(compressed, &mut raw) {
+        Ok(n) => n,
+        Err(DeflateError::OutputTooLarge) => {
+            return Err(ImgError::malformed_bounds(
+                "DNG Deflate stream decompressed size mismatch",
+                None,
+                expected_raw_bytes as u64,
+                expected_raw_u64.saturating_add(1),
+            ));
+        }
+        Err(e) => {
+            return Err(ImgError::malformed(
+                format!("DNG Deflate stream error: {e}"),
+                None,
+            ));
+        }
+    };
+    if written != expected_raw_bytes {
+        return Err(ImgError::malformed_bounds(
+            "DNG Deflate stream decompressed size mismatch",
+            None,
+            expected_raw_bytes as u64,
+            written as u64,
+        ));
+    }
+    decode_uncompressed_chunk_into(&raw, w, h, spec.bits, spec.big_endian, dst)?;
+    if spec.predictor == 2 {
+        if spec.bits == 8 {
+            for y in 0..h {
+                let row = &mut dst[y * w..(y + 1) * w];
+                for x in 1..w {
+                    row[x] = ((row[x] as u8).wrapping_add(row[x - 1] as u8)) as u16;
+                }
+            }
+        } else {
+            for y in 0..h {
+                let row = &mut dst[y * w..(y + 1) * w];
+                for x in 1..w {
+                    row[x] = row[x].wrapping_add(row[x - 1]);
+                }
+            }
+            if mask != u16::MAX {
+                for s in dst.iter_mut() {
+                    *s &= mask;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_uncompressed_chunk_len(raw: &[u8], w: usize, h: usize, bits: u8) -> ImgResult<usize> {
+    let (row_bytes, msg) = match bits {
+        8 => (w, "truncated 8-bit DNG chunk"),
+        16 => (
+            w.checked_mul(2).ok_or_else(|| {
+                ImgError::overflow("dng_uncomp_16_bytes", Some(w as u64), Some(2))
+            })?,
+            "truncated 16-bit DNG chunk",
+        ),
+        12 => (
+            w.checked_mul(12)
+                .ok_or_else(|| ImgError::overflow("dng_uncomp_12_bits", Some(w as u64), Some(12)))?
+                .div_ceil(8),
+            "truncated 12-bit DNG chunk",
+        ),
+        14 => (
+            w.checked_mul(14)
+                .ok_or_else(|| ImgError::overflow("dng_uncomp_14_bits", Some(w as u64), Some(14)))?
+                .div_ceil(8),
+            "truncated 14-bit DNG chunk",
+        ),
+        other => (
+            w.checked_mul(usize::from(other))
+                .ok_or_else(|| {
+                    ImgError::overflow("dng_uncomp_n_bits", Some(w as u64), Some(u64::from(other)))
+                })?
+                .div_ceil(8),
+            "truncated packed DNG chunk",
+        ),
+    };
+    let needed = row_bytes.checked_mul(h).ok_or_else(|| {
+        ImgError::overflow("dng_uncomp_bytes", Some(row_bytes as u64), Some(h as u64))
+    })?;
+    if raw.len() < needed {
+        return Err(ImgError::malformed_bounds(
+            msg,
+            None,
+            needed as u64,
+            raw.len() as u64,
+        ));
+    }
+    Ok(row_bytes)
+}
+
+#[inline]
+fn decode_uncompressed_row_into(
+    row: &[u8],
+    bits: u8,
+    big_endian: bool,
+    simd_enabled: bool,
+    dst: &mut [u16],
+) -> ImgResult<()> {
+    match bits {
+        8 => {
+            for (d, &b) in dst.iter_mut().zip(row.iter()) {
+                *d = u16::from(b);
+            }
+            Ok(())
+        }
+        10 => unpack_row_10_be_into(row, dst),
+        12 => unpack_row_12_be_into_with_simd(row, dst, simd_enabled),
+        14 => unpack_row_14_be_into(row, dst),
+        16 => {
+            let (pairs, _) = row.as_chunks::<2>();
+            if big_endian {
+                for (d, p) in dst.iter_mut().zip(pairs.iter()) {
+                    *d = u16::from_be_bytes(*p);
+                }
+            } else {
+                for (d, p) in dst.iter_mut().zip(pairs.iter()) {
+                    *d = u16::from_le_bytes(*p);
+                }
+            }
+            Ok(())
+        }
+        other => unpack_row_nbits_be_into(row, other, dst, "truncated packed DNG row"),
+    }
+}
+
+fn decode_uncompressed_chunk_into(
     raw: &[u8],
     w: usize,
     h: usize,
     bits: u8,
     big_endian: bool,
-) -> ImgResult<Vec<u16>> {
-    let total = w.checked_mul(h).ok_or_else(|| {
-        ImgError::overflow("dng_uncompressed_samples", Some(w as u64), Some(h as u64))
-    })?;
-    let mut out = Vec::with_capacity(total);
-    match bits {
-        8 => {
-            if raw.len() < total {
-                return Err(ImgError::malformed_bounds(
-                    "truncated 8-bit DNG chunk",
-                    None,
-                    total as u64,
-                    raw.len() as u64,
-                ));
-            }
-            for &b in &raw[..total] {
-                out.push(u16::from(b));
-            }
-        }
-        16 => {
-            let needed = total.checked_mul(2).ok_or_else(|| {
-                ImgError::overflow("dng_uncomp_16_bytes", Some(total as u64), Some(2))
-            })?;
-            if raw.len() < needed {
-                return Err(ImgError::malformed_bounds(
-                    "truncated 16-bit DNG chunk",
-                    None,
-                    needed as u64,
-                    raw.len() as u64,
-                ));
-            }
-            for pair in raw[..needed].as_chunks::<2>().0 {
-                let v = if big_endian {
-                    u16::from_be_bytes([pair[0], pair[1]])
-                } else {
-                    u16::from_le_bytes([pair[0], pair[1]])
-                };
-                out.push(v);
-            }
-        }
-        12 => {
-            let row_bits = w.checked_mul(12).ok_or_else(|| {
-                ImgError::overflow("dng_uncomp_12_bits", Some(w as u64), Some(12))
-            })?;
-            let row_bytes = row_bits.div_ceil(8);
-            let needed = row_bytes.checked_mul(h).ok_or_else(|| {
-                ImgError::overflow(
-                    "dng_uncomp_12_bytes",
-                    Some(row_bytes as u64),
-                    Some(h as u64),
-                )
-            })?;
-            if raw.len() < needed {
-                return Err(ImgError::malformed_bounds(
-                    "truncated 12-bit DNG chunk",
-                    None,
-                    needed as u64,
-                    raw.len() as u64,
-                ));
-            }
-            for y in 0..h {
-                unpack_row_12_be(&raw[y * row_bytes..(y + 1) * row_bytes], w, &mut out)?;
-            }
-        }
-        14 => {
-            let row_bits = w.checked_mul(14).ok_or_else(|| {
-                ImgError::overflow("dng_uncomp_14_bits", Some(w as u64), Some(14))
-            })?;
-            let row_bytes = row_bits.div_ceil(8);
-            let needed = row_bytes.checked_mul(h).ok_or_else(|| {
-                ImgError::overflow(
-                    "dng_uncomp_14_bytes",
-                    Some(row_bytes as u64),
-                    Some(h as u64),
-                )
-            })?;
-            if raw.len() < needed {
-                return Err(ImgError::malformed_bounds(
-                    "truncated 14-bit DNG chunk",
-                    None,
-                    needed as u64,
-                    raw.len() as u64,
-                ));
-            }
-            for y in 0..h {
-                unpack_row_14_be(&raw[y * row_bytes..(y + 1) * row_bytes], w, &mut out)?;
-            }
-        }
-        other => {
-            let row_bits = w.checked_mul(usize::from(other)).ok_or_else(|| {
-                ImgError::overflow("dng_uncomp_n_bits", Some(w as u64), Some(u64::from(other)))
-            })?;
-            let row_bytes = row_bits.div_ceil(8);
-            let needed = row_bytes.checked_mul(h).ok_or_else(|| {
-                ImgError::overflow("dng_uncomp_n_bytes", Some(row_bytes as u64), Some(h as u64))
-            })?;
-            if raw.len() < needed {
-                return Err(ImgError::malformed_bounds(
-                    "truncated packed DNG chunk",
-                    None,
-                    needed as u64,
-                    raw.len() as u64,
-                ));
-            }
-            let mask = (1u32 << other) - 1;
-            for y in 0..h {
-                let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-                let mut acc = 0u32;
-                let mut acc_bits = 0u8;
-                let mut idx = 0usize;
-                for _ in 0..w {
-                    while acc_bits < other {
-                        let b = *row
-                            .get(idx)
-                            .ok_or_else(|| ImgError::malformed("truncated packed DNG row", None))?;
-                        idx += 1;
-                        acc = (acc << 8) | u32::from(b);
-                        acc_bits += 8;
-                    }
-                    acc_bits -= other;
-                    out.push(((acc >> acc_bits) & mask) as u16);
-                    acc &= (1u32 << acc_bits) - 1;
-                }
-            }
-        }
+    dst: &mut [u16],
+) -> ImgResult<()> {
+    let row_bytes = validate_uncompressed_chunk_len(raw, w, h, bits)?;
+    for y in 0..h {
+        decode_uncompressed_row_into(
+            &raw[y * row_bytes..(y + 1) * row_bytes],
+            bits,
+            big_endian,
+            false,
+            &mut dst[y * w..(y + 1) * w],
+        )?;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn encode_chunk_samples(
@@ -3042,12 +3426,21 @@ fn tiff_cur_u64(cur: &mut SafeCursor<'_>, big_endian: bool) -> ImgResult<u64> {
 pub(crate) mod ljpeg {
     use super::*;
 
+    const FAST_BITS: usize = 11;
+    const FAST_SIZE: usize = 1 << FAST_BITS;
+    /// Maximum `code_len + ssss` for a fast-table entry (`11 + 15 = 26`); two entries fit in 56 bits.
+    const FAST_MAX_TOTAL: u32 = (FAST_BITS as u32) + 15;
+
     #[derive(Debug, Clone)]
     pub(crate) struct HuffTable {
         mincode: [i32; 17],
         maxcode: [i32; 17],
         valptr: [usize; 17],
         huffval: Vec<u8>,
+        /// Packed 11-bit lookup for `code_len <= 11` and `ssss <= 15`:
+        /// bits `0..4` = `code_len` (`0` = slow path), `4..8` = `ssss`, `8..13` = `code_len + ssss`,
+        /// `16..32` = signed `i16` ITU-T T.81 extend bias `(-1 << ssss) + 1`.
+        fast: Box<[u32; FAST_SIZE]>,
     }
 
     impl HuffTable {
@@ -3088,6 +3481,7 @@ pub(crate) mod ljpeg {
             let mut mincode = [0i32; 17];
             let mut maxcode = [-1i32; 17];
             let mut valptr = [0usize; 17];
+            let mut fast = Box::new([0u32; FAST_SIZE]);
 
             let mut code = 0u32;
             let mut ptr = 0usize;
@@ -3104,6 +3498,22 @@ pub(crate) mod ljpeg {
                     }
                     valptr[len] = ptr;
                     mincode[len] = code as i32;
+                    if len <= FAST_BITS {
+                        let fill_shift = FAST_BITS - len;
+                        let span = 1usize << fill_shift;
+                        for (i, &sym) in huffval[ptr..ptr + count].iter().enumerate() {
+                            if sym <= 15 {
+                                let bias = ((-1i32 << sym) + 1) as i16 as u16 as u32;
+                                let total_bits = (len as u32) + u32::from(sym);
+                                let entry = (len as u32)
+                                    | (u32::from(sym) << 4)
+                                    | (total_bits << 8)
+                                    | (bias << 16);
+                                let start = ((code as usize) + i) << fill_shift;
+                                fast[start..start + span].fill(entry);
+                            }
+                        }
+                    }
                     code += count as u32;
                     maxcode[len] = (code - 1) as i32;
                     ptr += count;
@@ -3116,15 +3526,27 @@ pub(crate) mod ljpeg {
                 maxcode,
                 valptr,
                 huffval,
+                fast,
             })
         }
     }
 
+    #[inline(always)]
+    const fn has_ff_byte_u64(w: u64) -> bool {
+        let inv = !w;
+        (inv.wrapping_sub(0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080) != 0
+    }
+
+    /// MSB-aligned 64-bit JPEG entropy bit reader.
+    ///
+    /// Invariant: `bits_left <= 63`, valid bits occupy the top `bits_left` bits of `buf`, and all
+    /// lower `64 - bits_left` bits of `buf` are zero. Refill stops before any non-stuffed `0xFF`
+    /// marker (or trailing `0xFF` at EOF) without advancing `pos`.
     struct BitReader<'a> {
         data: &'a [u8],
         pos: usize,
-        buf: u32,
-        bits_left: u8,
+        buf: u64,
+        bits_left: u32,
     }
 
     impl<'a> BitReader<'a> {
@@ -3137,64 +3559,179 @@ pub(crate) mod ljpeg {
             }
         }
 
-        fn next_stuffed_byte(&mut self) -> ImgResult<u8> {
-            let b = *self.data.get(self.pos).ok_or_else(|| {
-                LjpegError::Malformed("truncated LJPEG entropy stream".to_owned())
-            })?;
-            self.pos += 1;
+        #[inline(always)]
+        fn refill_56(&mut self) {
+            debug_assert!(self.bits_left <= 63);
+            if let Some(chunk) = self.data.get(self.pos..self.pos + 8) {
+                let raw = u64::from_be_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let take = (63 - self.bits_left) >> 3; // 0..=7
+                let added = take * 8; // 0..=56
+                let used = raw & !(u64::MAX >> added);
+                if !has_ff_byte_u64(used) {
+                    self.buf |= used >> self.bits_left;
+                    self.pos += take as usize;
+                    self.bits_left += added;
+                    return;
+                }
+            }
+            self.refill_slow();
+        }
+
+        #[cold]
+        fn refill_slow(&mut self) {
+            while self.bits_left < 56 {
+                let Some(&b) = self.data.get(self.pos) else {
+                    break;
+                };
+                if b == 0xFF {
+                    let Some(&next) = self.data.get(self.pos + 1) else {
+                        break;
+                    };
+                    if next != 0x00 {
+                        break;
+                    }
+                    self.pos += 2;
+                } else {
+                    self.pos += 1;
+                }
+                self.buf |= u64::from(b) << (56 - self.bits_left);
+                self.bits_left += 8;
+            }
+        }
+
+        #[cold]
+        fn eof_or_marker_error(&self) -> ImgError {
+            let Some(&b) = self.data.get(self.pos) else {
+                return LjpegError::Malformed("truncated LJPEG entropy stream".to_owned()).into();
+            };
             if b == 0xFF {
-                let next = *self.data.get(self.pos).ok_or_else(|| {
-                    LjpegError::Malformed(
+                let Some(&next) = self.data.get(self.pos + 1) else {
+                    return LjpegError::Malformed(
                         "truncated LJPEG 0xFF escape in entropy stream".to_owned(),
                     )
-                })?;
-                if next == 0x00 {
-                    self.pos += 1;
-                    return Ok(0xFF);
-                }
-                return Err(LjpegError::Malformed(format!(
+                    .into();
+                };
+                return LjpegError::Malformed(format!(
                     "unexpected JPEG marker 0xFF{next:02X} inside LJPEG entropy stream"
                 ))
-                .into());
+                .into();
             }
-            Ok(b)
+            LjpegError::Malformed("truncated LJPEG entropy stream".to_owned()).into()
+        }
+
+        #[inline(always)]
+        fn consume_fast_entry(&mut self, entry: u32, code_len: u32) -> i32 {
+            let ssss = (entry >> 4) & 0xF;
+            let total = (entry >> 8) & 0x1F;
+            let bias = (entry as i32) >> 16;
+            let shifted = self.buf << code_len;
+            self.buf <<= total;
+            self.bits_left -= total;
+            // Branchless for all `ssss in 0..=15`: when `ssss == 0`, `raw == 0` and `bias == 0`.
+            let raw = ((shifted >> 1) >> (63 - ssss)) as i32;
+            let neg_mask = !((shifted as i64) >> 63) as i32;
+            raw + (neg_mask & bias)
+        }
+
+        #[inline(always)]
+        fn decode_diff(&mut self, tbl: &HuffTable) -> ImgResult<i32> {
+            if self.bits_left < FAST_MAX_TOTAL {
+                self.refill_56();
+            }
+            let entry = tbl.fast[(self.buf >> (64 - FAST_BITS)) as usize];
+            let code_len = entry & 0xF;
+            if code_len != 0 && self.bits_left >= FAST_MAX_TOTAL {
+                return Ok(self.consume_fast_entry(entry, code_len));
+            }
+            self.decode_diff_slow(tbl)
+        }
+
+        #[inline(always)]
+        fn decode_diff_pair(
+            &mut self,
+            tbl0: &HuffTable,
+            tbl1: &HuffTable,
+        ) -> ImgResult<(i32, i32)> {
+            self.refill_56();
+            if self.bits_left >= 2 * FAST_MAX_TOTAL {
+                let e0 = tbl0.fast[(self.buf >> (64 - FAST_BITS)) as usize];
+                let cl0 = e0 & 0xF;
+                if cl0 != 0 {
+                    let d0 = self.consume_fast_entry(e0, cl0);
+                    let e1 = tbl1.fast[(self.buf >> (64 - FAST_BITS)) as usize];
+                    let cl1 = e1 & 0xF;
+                    if cl1 != 0 {
+                        return Ok((d0, self.consume_fast_entry(e1, cl1)));
+                    }
+                    return Ok((d0, self.decode_diff_slow(tbl1)?));
+                }
+            }
+            let d0 = self.decode_diff_slow(tbl0)?;
+            let d1 = self.decode_diff_slow(tbl1)?;
+            Ok((d0, d1))
         }
 
         #[inline]
         fn read_bit(&mut self) -> ImgResult<u8> {
             if self.bits_left == 0 {
-                let byte = self.next_stuffed_byte()?;
-                self.buf = u32::from(byte);
-                self.bits_left = 8;
-            }
-            self.bits_left -= 1;
-            Ok(((self.buf >> self.bits_left) & 1) as u8)
-        }
-
-        fn read_bits(&mut self, count: u8) -> ImgResult<u32> {
-            let mut val = 0u32;
-            for _ in 0..count {
-                val = (val << 1) | u32::from(self.read_bit()?);
-            }
-            Ok(val)
-        }
-
-        fn decode_symbol(&mut self, tbl: &HuffTable) -> ImgResult<u8> {
-            let mut code: i32 = 0;
-            for len in 1..=16usize {
-                code = (code << 1) | i32::from(self.read_bit()?);
-                if tbl.maxcode[len] >= 0 && code <= tbl.maxcode[len] {
-                    let idx = tbl.valptr[len] + (code - tbl.mincode[len]) as usize;
-                    return tbl.huffval.get(idx).copied().ok_or_else(|| {
-                        LjpegError::Malformed("LJPEG Huffman symbol index out of range".to_owned())
-                            .into()
-                    });
+                self.refill_slow();
+                if self.bits_left == 0 {
+                    return Err(self.eof_or_marker_error());
                 }
             }
-            Err(LjpegError::Malformed("invalid LJPEG Huffman code (>16 bits)".to_owned()).into())
+            let bit = (self.buf >> 63) as u8;
+            self.buf <<= 1;
+            self.bits_left -= 1;
+            Ok(bit)
+        }
+
+        #[cold]
+        fn decode_diff_slow(&mut self, tbl: &HuffTable) -> ImgResult<i32> {
+            let ssss = tbl.decode_with(|| self.read_bit())?;
+            if ssss == 0 {
+                return Ok(0);
+            }
+            if ssss == 16 {
+                return Ok(32768);
+            }
+            let count = u32::from(ssss);
+            if self.bits_left < count {
+                self.refill_slow();
+                if self.bits_left < count {
+                    return Err(self.eof_or_marker_error());
+                }
+            }
+            let bits_val = (self.buf >> (64 - count)) as u32;
+            self.buf <<= count;
+            self.bits_left -= count;
+            if bits_val < (1u32 << (ssss - 1)) {
+                Ok((bits_val as i32) - ((1i32 << ssss) - 1))
+            } else {
+                Ok(bits_val as i32)
+            }
         }
 
         fn consume_restart(&mut self, rst_idx: u8) -> ImgResult<()> {
+            let expected = 0xD0 + (rst_idx & 7);
+            // Any whole byte still buffered was non-marker entropy data (or stuffed `0xFF 0x00`),
+            // because refill halts before every non-stuffed `0xFF` marker.
+            if self.bits_left >= 8 {
+                let pad = self.bits_left & 7;
+                let b0 = ((self.buf << pad) >> 56) as u8;
+                let b1 = if b0 == 0xFF {
+                    0x00
+                } else if self.bits_left - pad >= 16 {
+                    ((self.buf << (pad + 8)) >> 56) as u8
+                } else {
+                    self.data.get(self.pos).copied().unwrap_or(0)
+                };
+                return Err(LjpegError::Malformed(format!(
+                    "expected LJPEG RST marker 0xFF{expected:02X}, got 0x{b0:02X}{b1:02X}"
+                ))
+                .into());
+            }
             self.bits_left = 0;
             self.buf = 0;
             while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
@@ -3212,7 +3749,6 @@ pub(crate) mod ljpeg {
                 .data
                 .get(self.pos + 1)
                 .ok_or_else(|| LjpegError::Malformed("truncated LJPEG RST marker".to_owned()))?;
-            let expected = 0xD0 + (rst_idx & 7);
             if ff != 0xFF || mk != expected {
                 return Err(LjpegError::Malformed(format!(
                     "expected LJPEG RST marker 0xFF{expected:02X}, got 0x{ff:02X}{mk:02X}"
@@ -3372,12 +3908,26 @@ pub(crate) mod ljpeg {
         ))
     }
 
-    pub(crate) fn decode_ljpeg(
+    struct ParsedLjpegScan {
+        tables: [Option<HuffTable>; 4],
+        sof_precision: u8,
+        sof_w: usize,
+        sof_h: usize,
+        ns: usize,
+        scan_tbls: Vec<usize>,
+        scan_comp_order: Vec<usize>,
+        ss: u8,
+        pt: u8,
+        restart_interval: u16,
+        entropy_pos: usize,
+        expected_total: usize,
+    }
+
+    fn parse_ljpeg_scan(
         src: &[u8],
         expected_w: usize,
         expected_h: usize,
-        budget: &ResourceBudget,
-    ) -> ImgResult<Vec<u16>> {
+    ) -> ImgResult<ParsedLjpegScan> {
         let mut cur = SafeCursor::new(src);
         let soi = cur.read_array::<2>()?;
         if soi != [0xFF, 0xD8] {
@@ -3572,111 +4122,425 @@ pub(crate) mod ljpeg {
                         ));
                     }
 
-                    let out_bytes = u64::try_from(expected_total)
-                        .ok()
-                        .and_then(|v| v.checked_mul(2))
-                        .ok_or_else(|| ImgError::overflow("ljpeg_out_bytes", None, None))?;
-                    let row_scratch_bytes = u64::try_from(sof_w)
-                        .ok()
-                        .and_then(|w| w.checked_mul(ns as u64))
-                        .and_then(|v| v.checked_mul(8))
-                        .ok_or_else(|| ImgError::overflow("ljpeg_row_scratch", None, None))?;
-                    budget.check_alloc_bytes(
-                        (src.len() as u64)
-                            .saturating_add(out_bytes)
-                            .saturating_add(row_scratch_bytes),
-                    )?;
-
-                    let mut reader = BitReader::new(src, cur.pos());
-                    let eff_bits = sof_precision - pt;
-                    let init_pred = if eff_bits > 0 {
-                        1i32 << (eff_bits - 1)
-                    } else {
-                        0
-                    };
-                    let val_mask = ((1u32 << sof_precision) - 1) as u16;
-                    let mut prev_rows = vec![vec![0i32; sof_w]; ns];
-                    let mut cur_rows = vec![vec![0i32; sof_w]; ns];
-                    let mut out = vec![0u16; expected_total];
-                    let interleaved = sof_w * ns == expected_w && sof_h == expected_h;
-                    let mut mcu_idx = 0usize;
-                    let mut rst_idx = 0u8;
-                    let mut restart_row_start = true;
-                    let mut line_start_after_restart = 0usize;
-
-                    for y in 0..sof_h {
-                        for x in 0..sof_w {
-                            if restart_interval > 0
-                                && mcu_idx > 0
-                                && mcu_idx.is_multiple_of(usize::from(restart_interval))
-                            {
-                                reader.consume_restart(rst_idx)?;
-                                rst_idx = rst_idx.wrapping_add(1);
-                                restart_row_start = true;
-                                line_start_after_restart = y;
-                            }
-
-                            for scan_c in 0..ns {
-                                let tbl = tables[scan_tbls[scan_c]].as_ref().ok_or_else(|| {
-                                    ImgError::malformed(
-                                        format!(
-                                            "LJPEG scan references undefined Huffman table {}",
-                                            scan_tbls[scan_c]
-                                        ),
-                                        None,
-                                    )
-                                })?;
-                                let ssss = reader.decode_symbol(tbl)?;
-                                let diff = if ssss == 0 {
-                                    0i32
-                                } else if ssss == 16 {
-                                    32768i32
-                                } else {
-                                    let bits_val = reader.read_bits(ssss)?;
-                                    if bits_val < (1u32 << (ssss - 1)) {
-                                        (bits_val as i32) - ((1i32 << ssss) - 1)
-                                    } else {
-                                        bits_val as i32
-                                    }
-                                };
-
-                                let c = scan_comp_order[scan_c];
-                                let pred = if restart_row_start {
-                                    init_pred
-                                } else if x == 0 {
-                                    prev_rows[c][0]
-                                } else if y == line_start_after_restart {
-                                    cur_rows[c][x - 1]
-                                } else {
-                                    let ra = cur_rows[c][x - 1];
-                                    let rb = prev_rows[c][x];
-                                    let rc = prev_rows[c][x - 1];
-                                    predict(ss, ra, rb, rc)
-                                };
-                                let val = (pred + diff) & 0xFFFF;
-                                cur_rows[c][x] = val;
-                                let sample = ((val as u16) << pt) & val_mask;
-                                if ns == 1 {
-                                    out[y * sof_w + x] = sample;
-                                } else if interleaved {
-                                    out[y * expected_w + x * ns + c] = sample;
-                                } else {
-                                    out[(y * sof_w + x) * ns + c] = sample;
-                                }
-                            }
-                            restart_row_start = false;
-                            mcu_idx += 1;
-                        }
-                        std::mem::swap(&mut prev_rows, &mut cur_rows);
-                    }
-
-                    return Ok(out);
+                    return Ok(ParsedLjpegScan {
+                        tables,
+                        sof_precision,
+                        sof_w,
+                        sof_h,
+                        ns,
+                        scan_tbls,
+                        scan_comp_order,
+                        ss,
+                        pt,
+                        restart_interval,
+                        entropy_pos: cur.pos(),
+                        expected_total,
+                    });
                 }
                 _ => {
                     // Skip APPn / COM / unknown metadata markers safely.
                 }
             }
         }
+    }
+
+    trait LjpegRowSink {
+        fn begin_row(&mut self, y: usize, row_len: usize) -> &mut [u16];
+        fn end_row(&mut self, row_len: usize) -> ImgResult<()>;
+    }
+
+    struct SliceRowSink<'a>(&'a mut [u16]);
+
+    impl LjpegRowSink for SliceRowSink<'_> {
+        #[inline(always)]
+        fn begin_row(&mut self, y: usize, row_len: usize) -> &mut [u16] {
+            &mut self.0[y * row_len..(y + 1) * row_len]
+        }
+
+        #[inline(always)]
+        fn end_row(&mut self, _row_len: usize) -> ImgResult<()> {
+            Ok(())
+        }
+    }
+
+    struct StreamRowSink<'a, F> {
+        buf: &'a mut [u16],
+        on_row: F,
+    }
+
+    impl<F: FnMut(&[u16]) -> ImgResult<()>> LjpegRowSink for StreamRowSink<'_, F> {
+        #[inline(always)]
+        fn begin_row(&mut self, _y: usize, row_len: usize) -> &mut [u16] {
+            &mut self.buf[..row_len]
+        }
+
+        #[inline(always)]
+        fn end_row(&mut self, row_len: usize) -> ImgResult<()> {
+            (self.on_row)(&self.buf[..row_len])
+        }
+    }
+
+    pub(crate) fn decode_ljpeg(
+        src: &[u8],
+        expected_w: usize,
+        expected_h: usize,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<u16>> {
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h)?;
+        let out_bytes = u64::try_from(scan.expected_total)
+            .ok()
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| ImgError::overflow("ljpeg_out_bytes", None, None))?;
+        let row_scratch_bytes = u64::try_from(scan.sof_w)
+            .ok()
+            .and_then(|w| w.checked_mul(scan.ns as u64))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| ImgError::overflow("ljpeg_row_scratch", None, None))?;
+        budget.check_alloc_bytes(
+            (src.len() as u64)
+                .saturating_add(out_bytes)
+                .saturating_add(row_scratch_bytes),
+        )?;
+        let mut out = try_alloc_vec_filled(scan.expected_total, 0u16, budget)?;
+        decode_ljpeg_scan(src, &scan, u16::MAX, budget, &mut SliceRowSink(&mut out))?;
+        Ok(out)
+    }
+
+    pub(crate) fn decode_ljpeg_into(
+        src: &[u8],
+        expected_w: usize,
+        expected_h: usize,
+        sample_mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h)?;
+        debug_assert_eq!(dst.len(), scan.expected_total);
+        let row_scratch_bytes = u64::try_from(scan.sof_w)
+            .ok()
+            .and_then(|w| w.checked_mul(scan.ns as u64))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| ImgError::overflow("ljpeg_row_scratch", None, None))?;
+        budget.check_alloc_bytes((src.len() as u64).saturating_add(row_scratch_bytes))?;
+        decode_ljpeg_scan(src, &scan, sample_mask, budget, &mut SliceRowSink(dst))
+    }
+
+    pub(crate) fn decode_ljpeg_stream_rows<F>(
+        src: &[u8],
+        expected_w: usize,
+        expected_h: usize,
+        sample_mask: u16,
+        scratch_budget: &ResourceBudget,
+        on_row: F,
+    ) -> ImgResult<()>
+    where
+        F: FnMut(&[u16]) -> ImgResult<()>,
+    {
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h)?;
+        let row_len = scan.sof_w * scan.ns;
+        let scratch_bytes = u64::try_from(row_len)
+            .ok()
+            .and_then(|v| v.checked_mul(6))
+            .ok_or_else(|| ImgError::overflow("ljpeg_row_scratch", None, None))?;
+        scratch_budget.check_alloc_bytes(scratch_bytes)?;
+        let mut row_buf = try_alloc_vec_filled(row_len, 0u16, scratch_budget)?;
+        let mut sink = StreamRowSink {
+            buf: &mut row_buf,
+            on_row,
+        };
+        decode_ljpeg_scan(src, &scan, sample_mask, scratch_budget, &mut sink)
+    }
+
+    #[inline(always)]
+    fn predict_const<const SS: u8>(ra: i32, rb: i32, rc: i32) -> i32 {
+        match SS {
+            1 => ra,
+            2 => rb,
+            3 => rc,
+            4 => ra + rb - rc,
+            5 => ra + ((rb - rc) >> 1),
+            6 => rb + ((ra - rc) >> 1),
+            7 => (ra + rb) >> 1,
+            _ => ra,
+        }
+    }
+
+    fn decode_ns1_no_rst<const SS: u8, S: LjpegRowSink>(
+        reader: &mut BitReader<'_>,
+        tbl: &HuffTable,
+        scan: &ParsedLjpegScan,
+        init_pred: i32,
+        out_mask: u16,
+        rows: (&mut [u16], &mut [u16]),
+        sink: &mut S,
+    ) -> ImgResult<()> {
+        let w = scan.sof_w;
+        let h = scan.sof_h;
+        let pt = scan.pt;
+        let (mut prev, mut cur) = rows;
+
+        // Row 0: x == 0 uses init_pred, x >= 1 uses left neighbor (predictor 1).
+        {
+            let out_row = sink.begin_row(0, w);
+            let mut ra = (init_pred + reader.decode_diff(tbl)?) & 0xFFFF;
+            cur[0] = ra as u16;
+            out_row[0] = ((ra as u16) << pt) & out_mask;
+            let (cur_pairs, cur_tail) = cur[1..].as_chunks_mut::<2>();
+            let (out_pairs, out_tail) = out_row[1..].as_chunks_mut::<2>();
+            for (cp, op) in cur_pairs.iter_mut().zip(out_pairs.iter_mut()) {
+                let (d0, d1) = reader.decode_diff_pair(tbl, tbl)?;
+                let v0 = (ra + d0) & 0xFFFF;
+                let v1 = (v0 + d1) & 0xFFFF;
+                ra = v1;
+                *cp = [v0 as u16, v1 as u16];
+                *op = [
+                    ((v0 as u16) << pt) & out_mask,
+                    ((v1 as u16) << pt) & out_mask,
+                ];
+            }
+            if let (Some(ct), Some(ot)) = (cur_tail.first_mut(), out_tail.first_mut()) {
+                let v = (ra + reader.decode_diff(tbl)?) & 0xFFFF;
+                *ct = v as u16;
+                *ot = ((v as u16) << pt) & out_mask;
+            }
+            sink.end_row(w)?;
+            std::mem::swap(&mut prev, &mut cur);
+        }
+
+        // Rows 1..h: x == 0 uses prev[0], interior runs branch-free in 2-pixel pairs.
+        for y in 1..h {
+            let out_row = sink.begin_row(y, w);
+            let mut rc = i32::from(prev[0]);
+            let mut ra = (rc + reader.decode_diff(tbl)?) & 0xFFFF;
+            cur[0] = ra as u16;
+            out_row[0] = ((ra as u16) << pt) & out_mask;
+            let (prev_pairs, prev_tail) = prev[1..].as_chunks::<2>();
+            let (cur_pairs, cur_tail) = cur[1..].as_chunks_mut::<2>();
+            let (out_pairs, out_tail) = out_row[1..].as_chunks_mut::<2>();
+            for ((pp, cp), op) in prev_pairs
+                .iter()
+                .zip(cur_pairs.iter_mut())
+                .zip(out_pairs.iter_mut())
+            {
+                let (d0, d1) = reader.decode_diff_pair(tbl, tbl)?;
+                let rb0 = i32::from(pp[0]);
+                let v0 = (predict_const::<SS>(ra, rb0, rc) + d0) & 0xFFFF;
+                let rb1 = i32::from(pp[1]);
+                let v1 = (predict_const::<SS>(v0, rb1, rb0) + d1) & 0xFFFF;
+                ra = v1;
+                rc = rb1;
+                *cp = [v0 as u16, v1 as u16];
+                *op = [
+                    ((v0 as u16) << pt) & out_mask,
+                    ((v1 as u16) << pt) & out_mask,
+                ];
+            }
+            if let (Some(&pt_v), Some(ct), Some(ot)) = (
+                prev_tail.first(),
+                cur_tail.first_mut(),
+                out_tail.first_mut(),
+            ) {
+                let rb = i32::from(pt_v);
+                let v = (predict_const::<SS>(ra, rb, rc) + reader.decode_diff(tbl)?) & 0xFFFF;
+                *ct = v as u16;
+                *ot = ((v as u16) << pt) & out_mask;
+            }
+            sink.end_row(w)?;
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        Ok(())
+    }
+
+    fn decode_ns2_no_rst<const SS: u8, S: LjpegRowSink>(
+        reader: &mut BitReader<'_>,
+        tbls: (&HuffTable, &HuffTable),
+        scan: &ParsedLjpegScan,
+        init_pred: i32,
+        out_mask: u16,
+        rows: (&mut [u16], &mut [u16]),
+        sink: &mut S,
+    ) -> ImgResult<()> {
+        let w = scan.sof_w;
+        let h = scan.sof_h;
+        let row_len = w * 2;
+        let pt = scan.pt;
+        let (t0, t1) = tbls;
+        let (mut prev, mut cur) = rows;
+
+        {
+            let out_row = sink.begin_row(0, row_len);
+            let (cur2, _) = cur.as_chunks_mut::<2>();
+            let (out2, _) = out_row.as_chunks_mut::<2>();
+            let (d0, d1) = reader.decode_diff_pair(t0, t1)?;
+            let mut ra0 = (init_pred + d0) & 0xFFFF;
+            let mut ra1 = (init_pred + d1) & 0xFFFF;
+            cur2[0] = [ra0 as u16, ra1 as u16];
+            out2[0] = [
+                ((ra0 as u16) << pt) & out_mask,
+                ((ra1 as u16) << pt) & out_mask,
+            ];
+            for (cp, op) in cur2[1..].iter_mut().zip(out2[1..].iter_mut()) {
+                let (d0, d1) = reader.decode_diff_pair(t0, t1)?;
+                ra0 = (ra0 + d0) & 0xFFFF;
+                ra1 = (ra1 + d1) & 0xFFFF;
+                *cp = [ra0 as u16, ra1 as u16];
+                *op = [
+                    ((ra0 as u16) << pt) & out_mask,
+                    ((ra1 as u16) << pt) & out_mask,
+                ];
+            }
+            sink.end_row(row_len)?;
+            std::mem::swap(&mut prev, &mut cur);
+        }
+
+        for y in 1..h {
+            let out_row = sink.begin_row(y, row_len);
+            let (prev2, _) = prev.as_chunks::<2>();
+            let (cur2, _) = cur.as_chunks_mut::<2>();
+            let (out2, _) = out_row.as_chunks_mut::<2>();
+            let mut rc0 = i32::from(prev2[0][0]);
+            let mut rc1 = i32::from(prev2[0][1]);
+            let (d0, d1) = reader.decode_diff_pair(t0, t1)?;
+            let mut ra0 = (rc0 + d0) & 0xFFFF;
+            let mut ra1 = (rc1 + d1) & 0xFFFF;
+            cur2[0] = [ra0 as u16, ra1 as u16];
+            out2[0] = [
+                ((ra0 as u16) << pt) & out_mask,
+                ((ra1 as u16) << pt) & out_mask,
+            ];
+            for ((pp, cp), op) in prev2[1..]
+                .iter()
+                .zip(cur2[1..].iter_mut())
+                .zip(out2[1..].iter_mut())
+            {
+                let (d0, d1) = reader.decode_diff_pair(t0, t1)?;
+                let rb0 = i32::from(pp[0]);
+                let rb1 = i32::from(pp[1]);
+                ra0 = (predict_const::<SS>(ra0, rb0, rc0) + d0) & 0xFFFF;
+                ra1 = (predict_const::<SS>(ra1, rb1, rc1) + d1) & 0xFFFF;
+                rc0 = rb0;
+                rc1 = rb1;
+                *cp = [ra0 as u16, ra1 as u16];
+                *op = [
+                    ((ra0 as u16) << pt) & out_mask,
+                    ((ra1 as u16) << pt) & out_mask,
+                ];
+            }
+            sink.end_row(row_len)?;
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        Ok(())
+    }
+
+    fn decode_ljpeg_scan<S: LjpegRowSink>(
+        src: &[u8],
+        scan: &ParsedLjpegScan,
+        sample_mask: u16,
+        budget: &ResourceBudget,
+        sink: &mut S,
+    ) -> ImgResult<()> {
+        let sof_w = scan.sof_w;
+        let sof_h = scan.sof_h;
+        let ns = scan.ns;
+        let pt = scan.pt;
+        if sof_w == 0 || sof_h == 0 {
+            return Ok(());
+        }
+
+        let mut scan_tbl_refs: Vec<&HuffTable> = Vec::with_capacity(ns);
+        for &td in &scan.scan_tbls {
+            let tbl = scan.tables[td].as_ref().ok_or_else(|| {
+                ImgError::malformed(
+                    format!("LJPEG scan references undefined Huffman table {td}"),
+                    None,
+                )
+            })?;
+            scan_tbl_refs.push(tbl);
+        }
+
+        let mut reader = BitReader::new(src, scan.entropy_pos);
+        let eff_bits = scan.sof_precision - pt;
+        let init_pred = if eff_bits > 0 {
+            1i32 << (eff_bits - 1)
+        } else {
+            0
+        };
+        let out_mask = (((1u32 << scan.sof_precision) - 1) as u16) & sample_mask;
+        let row_len = sof_w * ns;
+        let mut prev = try_alloc_vec_filled(row_len, 0u16, budget)?;
+        let mut cur = try_alloc_vec_filled(row_len, 0u16, budget)?;
+
+        if scan.restart_interval == 0 && ns == 1 {
+            let t = scan_tbl_refs[0];
+            let r = (prev.as_mut_slice(), cur.as_mut_slice());
+            return match scan.ss {
+                1 => decode_ns1_no_rst::<1, S>(&mut reader, t, scan, init_pred, out_mask, r, sink),
+                2 => decode_ns1_no_rst::<2, S>(&mut reader, t, scan, init_pred, out_mask, r, sink),
+                3 => decode_ns1_no_rst::<3, S>(&mut reader, t, scan, init_pred, out_mask, r, sink),
+                4 => decode_ns1_no_rst::<4, S>(&mut reader, t, scan, init_pred, out_mask, r, sink),
+                5 => decode_ns1_no_rst::<5, S>(&mut reader, t, scan, init_pred, out_mask, r, sink),
+                6 => decode_ns1_no_rst::<6, S>(&mut reader, t, scan, init_pred, out_mask, r, sink),
+                _ => decode_ns1_no_rst::<7, S>(&mut reader, t, scan, init_pred, out_mask, r, sink),
+            };
+        }
+
+        if scan.restart_interval == 0 && ns == 2 && scan.scan_comp_order == [0, 1] {
+            let ts = (scan_tbl_refs[0], scan_tbl_refs[1]);
+            let r = (prev.as_mut_slice(), cur.as_mut_slice());
+            return match scan.ss {
+                1 => decode_ns2_no_rst::<1, S>(&mut reader, ts, scan, init_pred, out_mask, r, sink),
+                2 => decode_ns2_no_rst::<2, S>(&mut reader, ts, scan, init_pred, out_mask, r, sink),
+                3 => decode_ns2_no_rst::<3, S>(&mut reader, ts, scan, init_pred, out_mask, r, sink),
+                4 => decode_ns2_no_rst::<4, S>(&mut reader, ts, scan, init_pred, out_mask, r, sink),
+                5 => decode_ns2_no_rst::<5, S>(&mut reader, ts, scan, init_pred, out_mask, r, sink),
+                6 => decode_ns2_no_rst::<6, S>(&mut reader, ts, scan, init_pred, out_mask, r, sink),
+                _ => decode_ns2_no_rst::<7, S>(&mut reader, ts, scan, init_pred, out_mask, r, sink),
+            };
+        }
+
+        let restart_interval = usize::from(scan.restart_interval);
+        let mut mcu_idx = 0usize;
+        let mut rst_idx = 0u8;
+        let mut restart_row_start = true;
+        let mut line_start_after_restart = 0usize;
+
+        for y in 0..sof_h {
+            let out_row = sink.begin_row(y, row_len);
+            for x in 0..sof_w {
+                if restart_interval > 0 && mcu_idx > 0 && mcu_idx.is_multiple_of(restart_interval) {
+                    reader.consume_restart(rst_idx)?;
+                    rst_idx = rst_idx.wrapping_add(1);
+                    restart_row_start = true;
+                    line_start_after_restart = y;
+                }
+
+                let base = x * ns;
+                for (&tbl, &c) in scan_tbl_refs.iter().zip(&scan.scan_comp_order) {
+                    let diff = reader.decode_diff(tbl)?;
+                    let pred = if restart_row_start {
+                        init_pred
+                    } else if x == 0 {
+                        i32::from(prev[c])
+                    } else if y == line_start_after_restart {
+                        i32::from(cur[base - ns + c])
+                    } else {
+                        let ra = i32::from(cur[base - ns + c]);
+                        let rb = i32::from(prev[base + c]);
+                        let rc = i32::from(prev[base - ns + c]);
+                        predict(scan.ss, ra, rb, rc)
+                    };
+                    let val = ((pred + diff) & 0xFFFF) as u16;
+                    cur[base + c] = val;
+                    out_row[base + c] = (val << pt) & out_mask;
+                }
+                restart_row_start = false;
+                mcu_idx += 1;
+            }
+            sink.end_row(row_len)?;
+            std::mem::swap(&mut prev, &mut cur);
+        }
+
+        Ok(())
     }
 
     #[inline]

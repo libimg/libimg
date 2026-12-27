@@ -20,7 +20,7 @@ use libimg_core::{
 };
 use libimg_store::{
     FnTileSource, IdleSyncPolicy, ImageStore, MipDamage, RepKind, StorePool, TileCoord, TileData,
-    expected_sample_count, pyramid_level_dims,
+    expected_sample_count, f16_bits_to_f32, f32_to_f16_bits, pyramid_level_dims,
 };
 use proptest::prelude::*;
 
@@ -247,7 +247,7 @@ fn proxy_pyramid_and_fullres_across_all_4_dtypes_and_cfa_odd_tiles() {
                 let data = match dtype {
                     SampleType::U8 => TileData::from_u8(vec![123u8; n]),
                     SampleType::U16 => TileData::from_u16(vec![40_000u16; n]),
-                    SampleType::F16 => TileData::from_f16(&vec![f16::from_f32(0.75); n]),
+                    SampleType::F16 => TileData::from_f16_bits(vec![f32_to_f16_bits(0.75); n]),
                     SampleType::F32 => TileData::from_f32(vec![1.5f32; n]),
                 };
                 let ep = store
@@ -777,5 +777,95 @@ proptest! {
         prop_assert!(pool.peak_live_bytes() <= pool.hard_budget());
         drop(store);
         prop_assert_eq!(pool.live_bytes(), 0);
+    }
+}
+
+#[test]
+fn binary16_helpers_match_half_oracle_exhaustively() {
+    // All 65,536 binary16 bit patterns: ±0, subnormals, normals, ±Inf, NaNs.
+    for h in 0u16..=u16::MAX {
+        let got = f16_bits_to_f32(h);
+        let exp = f16::from_bits(h).to_f32();
+        if (h & 0x7fff) > 0x7c00 {
+            assert!(got.is_nan() && exp.is_nan(), "NaN mismatch for {h:#06x}");
+            assert_eq!(got.is_sign_negative(), (h & 0x8000) != 0);
+            assert_eq!((got.to_bits() >> 13) & 0x03ff, u32::from(h & 0x03ff));
+            let rt = f32_to_f16_bits(got);
+            assert_eq!(rt, h | 0x0200, "quiet NaN roundtrip for {h:#06x}");
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                exp.to_bits(),
+                "f16->f32 mismatch for {h:#06x}"
+            );
+            assert_eq!(
+                f32_to_f16_bits(got),
+                h,
+                "f16 roundtrip mismatch for {h:#06x}"
+            );
+        }
+    }
+
+    // Exact rounding boundaries (underflow, subnormal ties-to-even, subnormal->normal,
+    // normal ties-to-even, max finite 65504, overflow 65520 -> Inf, ±Inf, and NaNs).
+    let edges: [u32; 24] = [
+        0x0000_0000,
+        0x0000_0001,
+        0x32ff_ffff,
+        0x3300_0000, // 2^-25 (tie to even -> 0)
+        0x3300_0001, // > 2^-25 (-> 1)
+        0x3380_0000, // 2^-24
+        0x33bf_ffff,
+        0x33c0_0000, // 1.5 * 2^-24 (tie to even -> 2)
+        0x33c0_0001,
+        0x387f_dfff,
+        0x387f_e000,
+        0x387f_efff,
+        0x387f_f000, // subnormal -> smallest normal
+        0x3880_0000, // 2^-14
+        0x3f80_0fff,
+        0x3f80_1000, // 1.0 + 0.5 ulp (tie to even -> 1.0)
+        0x3f80_1001,
+        0x3f80_3000, // (1.0 + 1 ulp) + 0.5 ulp (tie to even -> +2 ulp)
+        0x477f_e000, // 65504.0
+        0x477f_efff,
+        0x477f_f000, // 65520.0 -> Inf
+        0x4780_0000, // 65536.0 -> Inf
+        0x7f7f_ffff,
+        0x7f80_0000,
+    ];
+    for sign in [0u32, 0x8000_0000] {
+        for &abs in &edges {
+            let f = f32::from_bits(sign | abs);
+            assert_eq!(
+                f32_to_f16_bits(f),
+                f16::from_f32(f).to_bits(),
+                "f32->f16 edge mismatch for {:#010x}",
+                sign | abs
+            );
+        }
+        // Every binary16 midpoint and ±1 f32 ULP neighbor.
+        for h in 0u16..0x7bff {
+            let a = f16_bits_to_f32(h);
+            let b = f16_bits_to_f32(h + 1);
+            let mid = (0.5 * (a + b)).to_bits();
+            for cand in [mid.saturating_sub(1), mid, mid + 1] {
+                let f = f32::from_bits(sign | cand);
+                assert_eq!(
+                    f32_to_f16_bits(f),
+                    f16::from_f32(f).to_bits(),
+                    "f32->f16 midpoint mismatch for {:#010x}",
+                    sign | cand
+                );
+            }
+        }
+        for nan_abs in [0x7f80_0001u32, 0x7fc0_0000, 0x7fff_ffff] {
+            let got = f32_to_f16_bits(f32::from_bits(sign | nan_abs));
+            assert!(
+                (got & 0x7fff) >= 0x7e00,
+                "expected quiet NaN, got {got:#06x}"
+            );
+            assert_eq!(got & 0x8000, (sign >> 16) as u16);
+        }
     }
 }

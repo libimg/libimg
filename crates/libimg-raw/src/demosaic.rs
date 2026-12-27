@@ -12,7 +12,7 @@ use crate::dng::DngMetadata;
 use crate::formats::CameraRawMetadata;
 use crate::unpack::{
     CfaChannel, RawMosaicBuffer, XTransPattern, bayer_channel_at, bayer_phase_index,
-    validate_bayer_pattern, validate_cfa_pattern,
+    try_alloc_vec_cap, try_alloc_vec_filled, validate_bayer_pattern, validate_cfa_pattern,
 };
 
 /// CFA demosaicing algorithm selection (2×2 Bayer and 6×6 X-Trans).
@@ -331,6 +331,18 @@ pub fn develop_raw_pixels(
     params: &DevelopParams,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<[f32; 4]>> {
+    develop_raw_pixels_with_simd(mosaic, params, budget, false)
+}
+
+/// Same as [`develop_raw_pixels`], optionally dispatching Bayer normalization and fused
+/// Malvar-He-Cutler + 3×3 color-matrix rows to isolated `libimg-simd` kernels when
+/// `simd_enabled` is `true` and `libimg-raw` is compiled with the `simd` feature.
+pub fn develop_raw_pixels_with_simd(
+    mosaic: &RawMosaicBuffer,
+    params: &DevelopParams,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<Vec<[f32; 4]>> {
     budget.validate()?;
     params.validate()?;
     let pattern = mosaic.pattern()?;
@@ -342,6 +354,44 @@ pub fn develop_raw_pixels(
     let rgba_bytes = px_u64
         .checked_mul(16)
         .ok_or_else(|| ImgError::overflow("develop_raw_rgba_bytes", Some(px_u64), Some(16)))?;
+    let expected_px = usize::try_from(px_u64)
+        .map_err(|_| ImgError::overflow("develop_raw_px_usize", Some(px_u64), None))?;
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+
+    if can_stream_bayer(w_usize, h_usize, pattern, params.algorithm) {
+        let stream_scratch = streaming_bayer_scratch_bytes(w, h, params.algorithm)?;
+        let stream_live = rgba_bytes.checked_add(stream_scratch).ok_or_else(|| {
+            ImgError::overflow(
+                "develop_raw_live_bytes",
+                Some(rgba_bytes),
+                Some(stream_scratch),
+            )
+        })?;
+        let full_scratch = px_u64.saturating_mul(4);
+        if stream_scratch <= full_scratch || budget.check_alloc_bytes(stream_live).is_ok() {
+            budget.check_alloc_bytes(stream_live)?;
+            if mosaic.samples.len() != expected_px {
+                return Err(ImgError::malformed_bounds(
+                    "mosaic sample length mismatch",
+                    None,
+                    expected_px as u64,
+                    mosaic.samples.len() as u64,
+                ));
+            }
+            let prep = PreparedBayerDevelop::new(pattern, params, simd_enabled)?;
+            let mut ring = StreamingBayerRing::new(w_usize, h_usize, prep, budget)?;
+            let mut row_px = try_alloc_vec_filled(w_usize, [0.0f32; 4], budget)?;
+            let mut out = try_alloc_vec_cap::<[f32; 4]>(expected_px, budget)?;
+            for y in 0..h_usize {
+                let src_row = &mosaic.samples[y * w_usize..(y + 1) * w_usize];
+                ring.push_row_pixels(src_row, &mut row_px, &mut out);
+            }
+            debug_assert_eq!(out.len(), expected_px);
+            return Ok(out);
+        }
+    }
+
     // Account for normalized scratch plane (4 B/px) + algorithm scratch + output RGBA f32 (16 B/px).
     let scratch_bpp = 4u64 + params.algorithm.extra_scratch_bytes_per_pixel();
     let scratch_bytes = px_u64.checked_mul(scratch_bpp).ok_or_else(|| {
@@ -356,8 +406,6 @@ pub fn develop_raw_pixels(
     })?;
     budget.check_alloc_bytes(total_live)?;
 
-    let expected_px = usize::try_from(px_u64)
-        .map_err(|_| ImgError::overflow("develop_raw_px_usize", Some(px_u64), None))?;
     if mosaic.samples.len() != expected_px {
         return Err(ImgError::malformed_bounds(
             "mosaic sample length mismatch",
@@ -367,32 +415,13 @@ pub fn develop_raw_pixels(
         ));
     }
 
-    let wb_gains = [
-        params.as_shot_neutral[1] / params.as_shot_neutral[0],
-        1.0f32,
-        params.as_shot_neutral[1] / params.as_shot_neutral[2],
-    ];
-    validate_white_balance(wb_gains)?;
-    let inv_span = [
-        1.0f32 / (params.white_level[0] - params.black_level[0]),
-        1.0f32 / (params.white_level[1] - params.black_level[1]),
-        1.0f32 / (params.white_level[2] - params.black_level[2]),
-        1.0f32 / (params.white_level[3] - params.black_level[3]),
-    ];
-    for &s in &inv_span {
-        if !s.is_finite() {
-            return Err(ImgError::malformed(
-                "white_level - black_level inverse span is non-finite",
-                None,
-            ));
-        }
-    }
-    let cam_wb_to_srgb = camera_wb_to_linear_srgb(&params.color_matrix_1, params.as_shot_neutral)?;
+    let DevelopCoeffs {
+        wb_gains,
+        inv_span,
+        cam_wb_to_srgb,
+    } = compute_develop_coeffs(params)?;
 
-    let mut norm = Vec::with_capacity(expected_px);
-    let w_usize = w as usize;
-    let h_usize = h as usize;
-
+    let mut norm = try_alloc_vec_cap::<f32>(expected_px, budget)?;
     let xtrans = mosaic.xtrans_pattern();
     for y in 0..h {
         let row_off = (y as usize) * w_usize;
@@ -420,7 +449,7 @@ pub fn develop_raw_pixels(
         }
     }
 
-    let mut out = vec![[0.0f32, 0.0, 0.0, 1.0]; expected_px];
+    let mut out = try_alloc_vec_filled(expected_px, [0.0f32, 0.0, 0.0, 1.0], budget)?;
     demosaic_normalized_plane(
         &norm,
         w_usize,
@@ -451,20 +480,8 @@ pub fn develop_raw_pixels(
     Ok(out)
 }
 
-/// Develop a [`RawMosaicBuffer`] into linear `RGBA_F32` image bytes paired with [`ImageSpec`].
-pub fn develop_raw(
-    mosaic: &RawMosaicBuffer,
-    params: &DevelopParams,
-    budget: &ResourceBudget,
-) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
-    let px_u64 = budget.check_dimensions(mosaic.width(), mosaic.height())?;
-    let peak_bytes = px_u64
-        .checked_mul(32)
-        .ok_or_else(|| ImgError::overflow("develop_raw_peak_bytes", Some(px_u64), Some(32)))?;
-    budget.check_alloc_bytes(peak_bytes)?;
-
-    let pixels = develop_raw_pixels(mosaic, params, budget)?;
-    let mut spec = ImageSpec::new(mosaic.width(), mosaic.height(), PixelFormat::RGBA_F32)?;
+pub(crate) fn linear_srgb_rgba_f32_spec(width: u32, height: u32) -> ImgResult<ImageSpec> {
+    let mut spec = ImageSpec::new(width, height, PixelFormat::RGBA_F32)?;
     spec.color = ColorInfo {
         primaries: Primaries::Srgb,
         transfer: TransferFn::Linear,
@@ -472,15 +489,730 @@ pub fn develop_raw(
         cicp: None,
         icc_profile: None,
     };
-    let mut bytes = Vec::with_capacity(pixels.len() * 16);
-    for px in pixels {
-        for ch in px {
-            bytes.extend_from_slice(&ch.to_ne_bytes());
+    Ok(spec)
+}
+
+/// Develop a [`RawMosaicBuffer`] into linear `RGBA_F32` image bytes paired with [`ImageSpec`].
+pub fn develop_raw(
+    mosaic: &RawMosaicBuffer,
+    params: &DevelopParams,
+    budget: &ResourceBudget,
+) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
+    develop_raw_with_simd(mosaic, params, budget, false)
+}
+
+/// Same as [`develop_raw`], optionally dispatching Bayer normalization and fused
+/// Malvar-He-Cutler + 3×3 color-matrix rows to isolated `libimg-simd` kernels when
+/// `simd_enabled` is `true` and `libimg-raw` is compiled with the `simd` feature.
+pub fn develop_raw_with_simd(
+    mosaic: &RawMosaicBuffer,
+    params: &DevelopParams,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
+    budget.validate()?;
+    let w = mosaic.width();
+    let h = mosaic.height();
+    let px_u64 = budget.check_dimensions(w, h)?;
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let pattern = mosaic.pattern()?;
+    let rgba_bytes = px_u64
+        .checked_mul(16)
+        .ok_or_else(|| ImgError::overflow("develop_raw_rgba_bytes", Some(px_u64), Some(16)))?;
+
+    if can_stream_bayer(w_usize, h_usize, pattern, params.algorithm) {
+        let stream_scratch = streaming_bayer_scratch_bytes(w, h, params.algorithm)?;
+        if stream_scratch <= rgba_bytes {
+            let peak_bytes = rgba_bytes.checked_add(stream_scratch).ok_or_else(|| {
+                ImgError::overflow(
+                    "develop_raw_peak_bytes",
+                    Some(rgba_bytes),
+                    Some(stream_scratch),
+                )
+            })?;
+            budget.check_alloc_bytes(peak_bytes)?;
+            params.validate()?;
+            let expected_px = usize::try_from(px_u64)
+                .map_err(|_| ImgError::overflow("develop_raw_px_usize", Some(px_u64), None))?;
+            if mosaic.samples.len() != expected_px {
+                return Err(ImgError::malformed_bounds(
+                    "mosaic sample length mismatch",
+                    None,
+                    expected_px as u64,
+                    mosaic.samples.len() as u64,
+                ));
+            }
+            let out_len = usize::try_from(rgba_bytes).map_err(|_| {
+                ImgError::overflow("develop_raw_bytes_usize", Some(rgba_bytes), None)
+            })?;
+            let prep = PreparedBayerDevelop::new(pattern, params, simd_enabled)?;
+            let mut dev = StreamingBayerDeveloper::new(w_usize, h_usize, prep, budget)?;
+            let mut bytes = try_alloc_vec_cap::<u8>(out_len, budget)?;
+            for y in 0..h_usize {
+                let src_row = &mosaic.samples[y * w_usize..(y + 1) * w_usize];
+                dev.push_row(src_row, &mut bytes);
+            }
+            debug_assert_eq!(bytes.len(), out_len);
+            let spec = linear_srgb_rgba_f32_spec(w, h)?;
+            let mut caps = mosaic.capabilities;
+            caps.max_bit_depth = 32;
+            return Ok((spec, caps, bytes));
         }
+    }
+
+    let peak_bytes = px_u64
+        .checked_mul(32)
+        .ok_or_else(|| ImgError::overflow("develop_raw_peak_bytes", Some(px_u64), Some(32)))?;
+    budget.check_alloc_bytes(peak_bytes)?;
+
+    let pixels = develop_raw_pixels_with_simd(mosaic, params, budget, simd_enabled)?;
+    let spec = linear_srgb_rgba_f32_spec(w, h)?;
+    let mut bytes = try_alloc_vec_cap::<u8>(pixels.len() * 16, budget)?;
+    let mut tile = [0u8; 64 * 16];
+    for chunk in pixels.chunks(64) {
+        let dst = &mut tile[..chunk.len() * 16];
+        for (slot, px) in dst.as_chunks_mut::<16>().0.iter_mut().zip(chunk) {
+            write_rgba_ne(slot, *px);
+        }
+        bytes.extend_from_slice(dst);
     }
     let mut caps = mosaic.capabilities;
     caps.max_bit_depth = 32;
     Ok((spec, caps, bytes))
+}
+
+struct DevelopCoeffs {
+    wb_gains: [f32; 3],
+    inv_span: [f32; 4],
+    cam_wb_to_srgb: [[f32; 3]; 3],
+}
+
+fn compute_develop_coeffs(params: &DevelopParams) -> ImgResult<DevelopCoeffs> {
+    let wb_gains = [
+        params.as_shot_neutral[1] / params.as_shot_neutral[0],
+        1.0f32,
+        params.as_shot_neutral[1] / params.as_shot_neutral[2],
+    ];
+    validate_white_balance(wb_gains)?;
+    let inv_span = [
+        1.0f32 / (params.white_level[0] - params.black_level[0]),
+        1.0f32 / (params.white_level[1] - params.black_level[1]),
+        1.0f32 / (params.white_level[2] - params.black_level[2]),
+        1.0f32 / (params.white_level[3] - params.black_level[3]),
+    ];
+    for &s in &inv_span {
+        if !s.is_finite() {
+            return Err(ImgError::malformed(
+                "white_level - black_level inverse span is non-finite",
+                None,
+            ));
+        }
+    }
+    let cam_wb_to_srgb = camera_wb_to_linear_srgb(&params.color_matrix_1, params.as_shot_neutral)?;
+    Ok(DevelopCoeffs {
+        wb_gains,
+        inv_span,
+        cam_wb_to_srgb,
+    })
+}
+
+#[inline]
+pub(crate) const fn can_stream_bayer(
+    w: usize,
+    h: usize,
+    pattern: CfaPattern,
+    algorithm: DemosaicAlgorithm,
+) -> bool {
+    w >= 2
+        && h >= 2
+        && matches!(
+            pattern,
+            CfaPattern::Rggb | CfaPattern::Bggr | CfaPattern::Grbg | CfaPattern::Gbrg
+        )
+        && matches!(
+            algorithm,
+            DemosaicAlgorithm::Bilinear | DemosaicAlgorithm::MalvarHeCutler
+        )
+}
+
+#[inline]
+const fn streaming_ring_rows(h: usize, algorithm: DemosaicAlgorithm) -> usize {
+    let cap = match algorithm {
+        DemosaicAlgorithm::Bilinear => 3,
+        _ => 5,
+    };
+    if h < cap { h } else { cap }
+}
+
+/// Heap scratch bytes required by [`StreamingBayerDeveloper`] (padded `f32` ring + 1 output row).
+pub(crate) fn streaming_bayer_scratch_bytes(
+    w: u32,
+    h: u32,
+    algorithm: DemosaicAlgorithm,
+) -> ImgResult<u64> {
+    let rows = streaming_ring_rows(h as usize, algorithm) as u64;
+    let stride = u64::from(w) + 4;
+    let ring_bytes = rows
+        .checked_mul(stride)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| ImgError::overflow("develop_raw_ring_bytes", Some(rows), Some(stride)))?;
+    let row_out_bytes = u64::from(w)
+        .checked_mul(16)
+        .ok_or_else(|| ImgError::overflow("develop_raw_row_bytes", Some(u64::from(w)), Some(16)))?;
+    ring_bytes.checked_add(row_out_bytes).ok_or_else(|| {
+        ImgError::overflow(
+            "develop_raw_stream_scratch",
+            Some(ring_bytes),
+            Some(row_out_bytes),
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedBayerDevelop {
+    black: [[f32; 2]; 2],
+    inv_span: [[f32; 2]; 2],
+    wb: [[f32; 2]; 2],
+    all_finite: bool,
+    row_flags: [(bool, bool); 2],
+    matrix: [[f32; 3]; 3],
+    clamp_output: bool,
+    algorithm: DemosaicAlgorithm,
+    #[cfg(feature = "simd")]
+    simd_enabled: bool,
+}
+
+impl PreparedBayerDevelop {
+    pub(crate) fn new(
+        pattern: CfaPattern,
+        params: &DevelopParams,
+        simd_enabled: bool,
+    ) -> ImgResult<Self> {
+        let DevelopCoeffs {
+            wb_gains,
+            inv_span: inv_span_flat,
+            cam_wb_to_srgb: matrix,
+        } = compute_develop_coeffs(params)?;
+        let mut black = [[0.0f32; 2]; 2];
+        let mut inv_span = [[0.0f32; 2]; 2];
+        let mut wb = [[0.0f32; 2]; 2];
+        let mut row_flags = [(true, true); 2];
+        let mut all_finite = true;
+        for ry in 0..2usize {
+            let ch0 = bayer_channel_at(pattern, 0, ry as u32)?;
+            row_flags[ry] = match ch0 {
+                CfaChannel::Red => (true, true),
+                CfaChannel::GreenOnRedRow => (true, false),
+                CfaChannel::Blue => (false, true),
+                CfaChannel::GreenOnBlueRow => (false, false),
+            };
+            for rx in 0..2usize {
+                let phase = bayer_phase_index(rx as u32, ry as u32);
+                let ch = bayer_channel_at(pattern, rx as u32, ry as u32)?;
+                let b = params.black_level[phase];
+                let inv = inv_span_flat[phase];
+                let g = wb_gains[ch.rgb_index()];
+                black[ry][rx] = b;
+                inv_span[ry][rx] = inv;
+                wb[ry][rx] = g;
+                let max_val = ((f32::from(u16::MAX) - b) * inv).max(0.0) * g;
+                if !max_val.is_finite() {
+                    all_finite = false;
+                }
+            }
+        }
+        #[cfg(not(feature = "simd"))]
+        let _ = simd_enabled;
+        Ok(Self {
+            black,
+            inv_span,
+            wb,
+            all_finite,
+            row_flags,
+            matrix,
+            clamp_output: params.clamp_output,
+            algorithm: params.algorithm,
+            #[cfg(feature = "simd")]
+            simd_enabled,
+        })
+    }
+
+    #[inline]
+    fn normalize_row_padded(&self, y: usize, src: &[u16], dst_padded: &mut [f32]) {
+        let w = src.len();
+        debug_assert!(w >= 2 && dst_padded.len() == w + 4);
+        let ry = y & 1;
+        let black = self.black[ry];
+        let inv = self.inv_span[ry];
+        let wb = self.wb[ry];
+        let dst = &mut dst_padded[2..w + 2];
+
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            libimg_simd::bayer_normalize_row_u16_to_f32(src, dst, black, inv, wb);
+            dst_padded[0] = dst_padded[2];
+            dst_padded[1] = dst_padded[3];
+            dst_padded[w + 2] = dst_padded[w];
+            dst_padded[w + 3] = dst_padded[w + 1];
+            return;
+        }
+
+        let (src2, src_tail) = src.as_chunks::<2>();
+        let (dst2, dst_tail) = dst.as_chunks_mut::<2>();
+        if self.all_finite {
+            let [b0, b1] = black;
+            let [i0, i1] = inv;
+            let [g0, g1] = wb;
+            for (s, d) in src2.iter().zip(dst2.iter_mut()) {
+                d[0] = ((f32::from(s[0]) - b0) * i0).max(0.0) * g0;
+                d[1] = ((f32::from(s[1]) - b1) * i1).max(0.0) * g1;
+            }
+            if let (Some(&s), Some(d)) = (src_tail.first(), dst_tail.first_mut()) {
+                *d = ((f32::from(s) - b0) * i0).max(0.0) * g0;
+            }
+        } else {
+            for (s, d) in src2.iter().zip(dst2.iter_mut()) {
+                let v0 = ((f32::from(s[0]) - black[0]) * inv[0]).max(0.0) * wb[0];
+                let v1 = ((f32::from(s[1]) - black[1]) * inv[1]).max(0.0) * wb[1];
+                d[0] = if v0.is_finite() {
+                    v0.max(0.0)
+                } else {
+                    f32::MAX
+                };
+                d[1] = if v1.is_finite() {
+                    v1.max(0.0)
+                } else {
+                    f32::MAX
+                };
+            }
+            if let (Some(&s), Some(d)) = (src_tail.first(), dst_tail.first_mut()) {
+                let v0 = ((f32::from(s) - black[0]) * inv[0]).max(0.0) * wb[0];
+                *d = if v0.is_finite() {
+                    v0.max(0.0)
+                } else {
+                    f32::MAX
+                };
+            }
+        }
+        // `mirror2` horizontal padding: -2 -> 0, -1 -> 1, w -> w - 2, w + 1 -> w - 1.
+        dst_padded[0] = dst_padded[2];
+        dst_padded[1] = dst_padded[3];
+        dst_padded[w + 2] = dst_padded[w];
+        dst_padded[w + 3] = dst_padded[w + 1];
+    }
+}
+
+#[cfg(feature = "simd")]
+#[inline]
+const fn to_simd_row_phase(row_is_red: bool, even_is_chroma: bool) -> libimg_simd::BayerRowPhase {
+    match (row_is_red, even_is_chroma) {
+        (true, true) => libimg_simd::BayerRowPhase::Rg,
+        (true, false) => libimg_simd::BayerRowPhase::Gr,
+        (false, true) => libimg_simd::BayerRowPhase::Bg,
+        (false, false) => libimg_simd::BayerRowPhase::Gb,
+    }
+}
+
+struct StreamingBayerRing {
+    w: usize,
+    h: usize,
+    stride: usize,
+    ring_rows: usize,
+    radius: usize,
+    ring: Vec<f32>,
+    prep: PreparedBayerDevelop,
+    rows_pushed: usize,
+    rows_emitted: usize,
+}
+
+impl StreamingBayerRing {
+    fn new(
+        w: usize,
+        h: usize,
+        prep: PreparedBayerDevelop,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Self> {
+        let stride = w + 4;
+        let ring_rows = streaming_ring_rows(h, prep.algorithm);
+        let radius = if prep.algorithm == DemosaicAlgorithm::Bilinear {
+            1
+        } else {
+            2
+        };
+        let ring = try_alloc_vec_filled(ring_rows * stride, 0.0f32, budget)?;
+        Ok(Self {
+            w,
+            h,
+            stride,
+            ring_rows,
+            radius,
+            ring,
+            prep,
+            rows_pushed: 0,
+            rows_emitted: 0,
+        })
+    }
+
+    #[inline]
+    fn row_slice(&self, sy: usize) -> &[f32] {
+        let slot = sy % self.ring_rows;
+        let off = slot * self.stride;
+        &self.ring[off..off + self.stride]
+    }
+
+    #[inline]
+    fn ingest_row(&mut self, src_row: &[u16]) {
+        debug_assert_eq!(src_row.len(), self.w);
+        let y_in = self.rows_pushed;
+        self.rows_pushed += 1;
+        let slot = y_in % self.ring_rows;
+        let off = slot * self.stride;
+        self.prep
+            .normalize_row_padded(y_in, src_row, &mut self.ring[off..off + self.stride]);
+    }
+
+    fn push_row_pixels(
+        &mut self,
+        src_row: &[u16],
+        row_px: &mut [[f32; 4]],
+        out: &mut Vec<[f32; 4]>,
+    ) {
+        self.ingest_row(src_row);
+        while self.rows_emitted < self.h
+            && (self.rows_emitted + self.radius).min(self.h - 1) < self.rows_pushed
+        {
+            let y = self.rows_emitted;
+            self.rows_emitted += 1;
+            self.emit_row_pixels(y, row_px);
+            out.extend_from_slice(row_px);
+        }
+    }
+
+    fn push_row_bytes(&mut self, src_row: &[u16], row_bytes: &mut [u8], out: &mut Vec<u8>) {
+        self.ingest_row(src_row);
+        while self.rows_emitted < self.h
+            && (self.rows_emitted + self.radius).min(self.h - 1) < self.rows_pushed
+        {
+            let y = self.rows_emitted;
+            self.rows_emitted += 1;
+            self.emit_row_bytes(y, row_bytes);
+            out.extend_from_slice(row_bytes);
+        }
+    }
+
+    #[inline]
+    fn emit_row_pixels(&self, y: usize, dst: &mut [[f32; 4]]) {
+        let (row_is_red, even_is_chroma) = self.prep.row_flags[y & 1];
+        let yi = y as isize;
+        let rm1 = self.row_slice(mirror2(yi - 1, self.h));
+        let r0 = self.row_slice(y);
+        let rp1 = self.row_slice(mirror2(yi + 1, self.h));
+        if self.prep.algorithm == DemosaicAlgorithm::Bilinear {
+            bilinear_develop_row_pixels(
+                [rm1, r0, rp1],
+                dst,
+                row_is_red,
+                even_is_chroma,
+                &self.prep.matrix,
+                self.prep.clamp_output,
+            );
+            return;
+        }
+        let rm2 = self.row_slice(mirror2(yi - 2, self.h));
+        let rp2 = self.row_slice(mirror2(yi + 2, self.h));
+        let rows = [rm2, rm1, r0, rp1, rp2];
+        #[cfg(feature = "simd")]
+        if self.prep.simd_enabled {
+            libimg_simd::bayer_mhc_develop_row_rgba_f32(
+                rows,
+                dst,
+                to_simd_row_phase(row_is_red, even_is_chroma),
+                self.prep.matrix,
+                self.prep.clamp_output,
+            );
+            return;
+        }
+        mhc_develop_row_dispatch(
+            rows,
+            dst,
+            row_is_red,
+            even_is_chroma,
+            &self.prep.matrix,
+            self.prep.clamp_output,
+        );
+    }
+
+    #[inline]
+    fn emit_row_bytes(&self, y: usize, dst: &mut [u8]) {
+        let (row_is_red, even_is_chroma) = self.prep.row_flags[y & 1];
+        let yi = y as isize;
+        let rm1 = self.row_slice(mirror2(yi - 1, self.h));
+        let r0 = self.row_slice(y);
+        let rp1 = self.row_slice(mirror2(yi + 1, self.h));
+        if self.prep.algorithm == DemosaicAlgorithm::Bilinear {
+            let (chunks, _) = dst.as_chunks_mut::<16>();
+            bilinear_develop_row_pixels(
+                [rm1, r0, rp1],
+                chunks,
+                row_is_red,
+                even_is_chroma,
+                &self.prep.matrix,
+                self.prep.clamp_output,
+            );
+            return;
+        }
+        let rm2 = self.row_slice(mirror2(yi - 2, self.h));
+        let rp2 = self.row_slice(mirror2(yi + 2, self.h));
+        let rows = [rm2, rm1, r0, rp1, rp2];
+        #[cfg(feature = "simd")]
+        if self.prep.simd_enabled {
+            libimg_simd::bayer_mhc_develop_row_rgba_f32_bytes(
+                rows,
+                dst,
+                to_simd_row_phase(row_is_red, even_is_chroma),
+                self.prep.matrix,
+                self.prep.clamp_output,
+            );
+            return;
+        }
+        let (chunks, _) = dst.as_chunks_mut::<16>();
+        mhc_develop_row_dispatch(
+            rows,
+            chunks,
+            row_is_red,
+            even_is_chroma,
+            &self.prep.matrix,
+            self.prep.clamp_output,
+        );
+    }
+}
+
+/// Row-streaming Bayer developer emitting native-endian linear `RGBA_F32` bytes using only a
+/// 3- or 5-row padded `f32` ring buffer plus one reusable output row.
+pub(crate) struct StreamingBayerDeveloper {
+    ring: StreamingBayerRing,
+    row_bytes: Vec<u8>,
+}
+
+impl StreamingBayerDeveloper {
+    pub(crate) fn new(
+        w: usize,
+        h: usize,
+        prep: PreparedBayerDevelop,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Self> {
+        let ring = StreamingBayerRing::new(w, h, prep, budget)?;
+        let row_bytes = try_alloc_vec_filled(w * 16, 0u8, budget)?;
+        Ok(Self { ring, row_bytes })
+    }
+
+    #[inline]
+    pub(crate) fn push_row(&mut self, src_row: &[u16], out: &mut Vec<u8>) {
+        self.ring.push_row_bytes(src_row, &mut self.row_bytes, out);
+    }
+}
+
+#[inline(always)]
+fn write_rgba_ne(dst: &mut [u8; 16], px: [f32; 4]) {
+    dst[0..4].copy_from_slice(&px[0].to_ne_bytes());
+    dst[4..8].copy_from_slice(&px[1].to_ne_bytes());
+    dst[8..12].copy_from_slice(&px[2].to_ne_bytes());
+    dst[12..16].copy_from_slice(&px[3].to_ne_bytes());
+}
+
+trait RgbaSink {
+    fn store(&mut self, px: [f32; 4]);
+}
+
+impl RgbaSink for [f32; 4] {
+    #[inline(always)]
+    fn store(&mut self, px: [f32; 4]) {
+        *self = px;
+    }
+}
+
+impl RgbaSink for [u8; 16] {
+    #[inline(always)]
+    fn store(&mut self, px: [f32; 4]) {
+        write_rgba_ne(self, px);
+    }
+}
+
+#[inline(always)]
+fn apply_matrix_clamp<const CLAMP: bool>(r: f32, g: f32, b: f32, m: &[[f32; 3]; 3]) -> [f32; 4] {
+    let (mut or, mut og, mut ob) = if r == g && g == b {
+        (r, r, r)
+    } else {
+        (
+            m[0][0] * r + m[0][1] * g + m[0][2] * b,
+            m[1][0] * r + m[1][1] * g + m[1][2] * b,
+            m[2][0] * r + m[2][1] * g + m[2][2] * b,
+        )
+    };
+    if CLAMP {
+        or = or.clamp(0.0, 1.0);
+        og = og.clamp(0.0, 1.0);
+        ob = ob.clamp(0.0, 1.0);
+    }
+    [or, og, ob, 1.0]
+}
+
+#[inline(always)]
+fn mhc_pixel_scalar<const ROW_IS_RED: bool, const IS_CHROMA: bool, const CLAMP: bool>(
+    rm2: &[f32],
+    rm1: &[f32],
+    r0: &[f32],
+    rp1: &[f32],
+    rp2: &[f32],
+    x: usize,
+    m: &[[f32; 3]; 3],
+) -> [f32; 4] {
+    let c = r0[x + 2];
+    let hm2 = r0[x];
+    let hm1 = r0[x + 1];
+    let hp1 = r0[x + 3];
+    let hp2 = r0[x + 4];
+    let vm2 = rm2[x + 2];
+    let vm1 = rm1[x + 2];
+    let vp1 = rp1[x + 2];
+    let vp2 = rp2[x + 2];
+    let d_ul = rm1[x + 1];
+    let d_ur = rm1[x + 3];
+    let d_dl = rp1[x + 1];
+    let d_dr = rp1[x + 3];
+    let h_avg = 0.5 * (hm1 + hp1);
+    let v_avg = 0.5 * (vm1 + vp1);
+    let (r, g, b) = if IS_CHROMA {
+        let g_bilin = 0.5 * (h_avg + v_avg);
+        let lap = (c - hm2) + (c - hp2) + (c - vm2) + (c - vp2);
+        let g = g_bilin + 0.125 * lap;
+        let opp_bilin = 0.5 * (0.5 * (d_ul + d_ur) + 0.5 * (d_dl + d_dr));
+        let opp = opp_bilin + 0.1875 * lap;
+        if ROW_IS_RED { (c, g, opp) } else { (opp, g, c) }
+    } else {
+        let diag_diff = (c - d_ul) + (c - d_ur) + (c - d_dl) + (c - d_dr);
+        let h_diff = (c - hm2) + (c - hp2);
+        let v_diff = (c - vm2) + (c - vp2);
+        let same = h_avg + 0.125 * (h_diff + diag_diff - 0.5 * v_diff);
+        let opp = v_avg + 0.125 * (v_diff + diag_diff - 0.5 * h_diff);
+        if ROW_IS_RED {
+            (same, c, opp)
+        } else {
+            (opp, c, same)
+        }
+    };
+    apply_matrix_clamp::<CLAMP>(r, g, b, m)
+}
+
+fn mhc_develop_row_core<
+    S: RgbaSink,
+    const ROW_IS_RED: bool,
+    const EVEN_IS_CHROMA: bool,
+    const CLAMP: bool,
+>(
+    rows: [&[f32]; 5],
+    dst: &mut [S],
+    m: &[[f32; 3]; 3],
+) {
+    let w = dst.len();
+    let rm2 = &rows[0][..w + 4];
+    let rm1 = &rows[1][..w + 4];
+    let r0 = &rows[2][..w + 4];
+    let rp1 = &rows[3][..w + 4];
+    let rp2 = &rows[4][..w + 4];
+    let (pairs, tail) = dst.as_chunks_mut::<2>();
+    for (i, pair) in pairs.iter_mut().enumerate() {
+        let x = i * 2;
+        if EVEN_IS_CHROMA {
+            pair[0].store(mhc_pixel_scalar::<ROW_IS_RED, true, CLAMP>(
+                rm2, rm1, r0, rp1, rp2, x, m,
+            ));
+            pair[1].store(mhc_pixel_scalar::<ROW_IS_RED, false, CLAMP>(
+                rm2,
+                rm1,
+                r0,
+                rp1,
+                rp2,
+                x + 1,
+                m,
+            ));
+        } else {
+            pair[0].store(mhc_pixel_scalar::<ROW_IS_RED, false, CLAMP>(
+                rm2, rm1, r0, rp1, rp2, x, m,
+            ));
+            pair[1].store(mhc_pixel_scalar::<ROW_IS_RED, true, CLAMP>(
+                rm2,
+                rm1,
+                r0,
+                rp1,
+                rp2,
+                x + 1,
+                m,
+            ));
+        }
+    }
+    if let Some(last) = tail.first_mut() {
+        let x = pairs.len() * 2;
+        last.store(mhc_pixel_scalar::<ROW_IS_RED, EVEN_IS_CHROMA, CLAMP>(
+            rm2, rm1, r0, rp1, rp2, x, m,
+        ));
+    }
+}
+
+fn mhc_develop_row_dispatch<S: RgbaSink>(
+    rows: [&[f32]; 5],
+    dst: &mut [S],
+    row_is_red: bool,
+    even_is_chroma: bool,
+    m: &[[f32; 3]; 3],
+    clamp_output: bool,
+) {
+    match (row_is_red, even_is_chroma, clamp_output) {
+        (true, true, true) => mhc_develop_row_core::<S, true, true, true>(rows, dst, m),
+        (true, true, false) => mhc_develop_row_core::<S, true, true, false>(rows, dst, m),
+        (true, false, true) => mhc_develop_row_core::<S, true, false, true>(rows, dst, m),
+        (true, false, false) => mhc_develop_row_core::<S, true, false, false>(rows, dst, m),
+        (false, true, true) => mhc_develop_row_core::<S, false, true, true>(rows, dst, m),
+        (false, true, false) => mhc_develop_row_core::<S, false, true, false>(rows, dst, m),
+        (false, false, true) => mhc_develop_row_core::<S, false, false, true>(rows, dst, m),
+        (false, false, false) => mhc_develop_row_core::<S, false, false, false>(rows, dst, m),
+    }
+}
+
+fn bilinear_develop_row_pixels<S: RgbaSink>(
+    rows: [&[f32]; 3],
+    dst: &mut [S],
+    row_is_red: bool,
+    even_is_chroma: bool,
+    m: &[[f32; 3]; 3],
+    clamp_output: bool,
+) {
+    let w = dst.len();
+    let rm1 = &rows[0][..w + 4];
+    let r0 = &rows[1][..w + 4];
+    let rp1 = &rows[2][..w + 4];
+    for (x, slot) in dst.iter_mut().enumerate() {
+        let c = r0[x + 2];
+        let h_avg = 0.5 * (r0[x + 1] + r0[x + 3]);
+        let v_avg = 0.5 * (rm1[x + 2] + rp1[x + 2]);
+        let is_chroma = even_is_chroma ^ ((x & 1) != 0);
+        let (r, g, b) = if is_chroma {
+            let g = 0.5 * (h_avg + v_avg);
+            let opp = 0.5 * (0.5 * (rm1[x + 1] + rm1[x + 3]) + 0.5 * (rp1[x + 1] + rp1[x + 3]));
+            if row_is_red { (c, g, opp) } else { (opp, g, c) }
+        } else if row_is_red {
+            (h_avg, c, v_avg)
+        } else {
+            (v_avg, c, h_avg)
+        };
+        let px = if clamp_output {
+            apply_matrix_clamp::<true>(r, g, b, m)
+        } else {
+            apply_matrix_clamp::<false>(r, g, b, m)
+        };
+        slot.store(px);
+    }
 }
 
 #[inline]

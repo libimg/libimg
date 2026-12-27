@@ -1232,6 +1232,7 @@ dependencies = [
  "libimg-core",
  "libimg-io",
  "libimg-ops",
+ "libimg-simd",
  "libimg-test",
  "serde",
  "tempfile",

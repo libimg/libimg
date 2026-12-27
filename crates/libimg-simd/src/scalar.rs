@@ -564,3 +564,188 @@ pub fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
         px[2] = linear_to_srgb_channel_exact(px[2]);
     }
 }
+
+/// Scalar reference for [`crate::bayer_unpack_12be_u16`].
+#[inline]
+pub fn bayer_unpack_12be_u16(src: &[u8], dst: &mut [u16]) {
+    let max_src_px = (src.len() / 3) * 2 + usize::from(src.len() % 3 >= 2);
+    let n = dst.len().min(max_src_px);
+    let dst = &mut dst[..n];
+    let (dst8, dst_rem) = dst.as_chunks_mut::<8>();
+    let bytes8 = dst8.len() * 12;
+    let (src12, _) = src[..bytes8].as_chunks::<12>();
+    for (b, out) in src12.iter().zip(dst8.iter_mut()) {
+        let hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let lo = u64::from_be_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]);
+        *out = [
+            (hi >> 52) as u16,
+            ((hi >> 40) & 0x0FFF) as u16,
+            ((hi >> 28) & 0x0FFF) as u16,
+            ((hi >> 16) & 0x0FFF) as u16,
+            ((lo >> 36) & 0x0FFF) as u16,
+            ((lo >> 24) & 0x0FFF) as u16,
+            ((lo >> 12) & 0x0FFF) as u16,
+            (lo & 0x0FFF) as u16,
+        ];
+    }
+    let src_rem = &src[bytes8..];
+    let (dst2, dst_tail) = dst_rem.as_chunks_mut::<2>();
+    let bytes2 = dst2.len() * 3;
+    let (src3, _) = src_rem[..bytes2].as_chunks::<3>();
+    for (b, out) in src3.iter().zip(dst2.iter_mut()) {
+        let b0 = u16::from(b[0]);
+        let b1 = u16::from(b[1]);
+        let b2 = u16::from(b[2]);
+        *out = [(b0 << 4) | (b1 >> 4), ((b1 & 0x0F) << 8) | b2];
+    }
+    if let Some(last) = dst_tail.first_mut() {
+        let b0 = u16::from(src_rem[bytes2]);
+        let b1 = u16::from(src_rem[bytes2 + 1]);
+        *last = (b0 << 4) | (b1 >> 4);
+    }
+}
+
+/// Scalar reference for [`crate::bayer_normalize_row_u16_to_f32`].
+#[inline]
+pub fn bayer_normalize_row_u16_to_f32(
+    src: &[u16],
+    dst: &mut [f32],
+    black: [f32; 2],
+    inv_span: [f32; 2],
+    wb: [f32; 2],
+) {
+    let n = src.len().min(dst.len());
+    for (x, (&s, out)) in src[..n].iter().zip(dst[..n].iter_mut()).enumerate() {
+        let p = x & 1;
+        let lin = ((f32::from(s) - black[p]) * inv_span[p]).max(0.0);
+        let val = lin * wb[p];
+        *out = if val.is_finite() {
+            val.max(0.0)
+        } else {
+            f32::MAX
+        };
+    }
+}
+
+#[inline]
+pub(crate) fn bayer_mhc_min_width(rows: [&[f32]; 5]) -> usize {
+    rows[0]
+        .len()
+        .min(rows[1].len())
+        .min(rows[2].len())
+        .min(rows[3].len())
+        .min(rows[4].len())
+        .saturating_sub(4)
+}
+
+#[inline]
+fn bayer_mhc_pixel(
+    rows: [&[f32]; 5],
+    x: usize,
+    row_is_red: bool,
+    is_chroma: bool,
+    matrix: &[[f32; 3]; 3],
+    clamp_output: bool,
+) -> [f32; 4] {
+    let [rm2, rm1, r0, rp1, rp2] = rows;
+    let c = r0[x + 2];
+    let hm2 = r0[x];
+    let hm1 = r0[x + 1];
+    let hp1 = r0[x + 3];
+    let hp2 = r0[x + 4];
+    let vm2 = rm2[x + 2];
+    let vm1 = rm1[x + 2];
+    let vp1 = rp1[x + 2];
+    let vp2 = rp2[x + 2];
+    let d_ul = rm1[x + 1];
+    let d_ur = rm1[x + 3];
+    let d_dl = rp1[x + 1];
+    let d_dr = rp1[x + 3];
+
+    let h_avg = 0.5 * (hm1 + hp1);
+    let v_avg = 0.5 * (vm1 + vp1);
+    let (r, g, b) = if is_chroma {
+        let g_bilin = 0.5 * (h_avg + v_avg);
+        let lap = (c - hm2) + (c - hp2) + (c - vm2) + (c - vp2);
+        let g = g_bilin + 0.125 * lap;
+        let opp_bilin = 0.5 * (0.5 * (d_ul + d_ur) + 0.5 * (d_dl + d_dr));
+        let opp = opp_bilin + 0.1875 * lap;
+        if row_is_red { (c, g, opp) } else { (opp, g, c) }
+    } else {
+        let diag_diff = (c - d_ul) + (c - d_ur) + (c - d_dl) + (c - d_dr);
+        let h_diff = (c - hm2) + (c - hp2);
+        let v_diff = (c - vm2) + (c - vp2);
+        let same = h_avg + 0.125 * (h_diff + diag_diff - 0.5 * v_diff);
+        let opp = v_avg + 0.125 * (v_diff + diag_diff - 0.5 * h_diff);
+        if row_is_red {
+            (same, c, opp)
+        } else {
+            (opp, c, same)
+        }
+    };
+
+    let (mut or, mut og, mut ob) = if r == g && g == b {
+        (r, r, r)
+    } else {
+        (
+            matrix[0][0] * r + matrix[0][1] * g + matrix[0][2] * b,
+            matrix[1][0] * r + matrix[1][1] * g + matrix[1][2] * b,
+            matrix[2][0] * r + matrix[2][1] * g + matrix[2][2] * b,
+        )
+    };
+    if clamp_output {
+        or = or.clamp(0.0, 1.0);
+        og = og.clamp(0.0, 1.0);
+        ob = ob.clamp(0.0, 1.0);
+    }
+    [or, og, ob, 1.0]
+}
+
+#[inline]
+const fn bayer_phase_flags(phase: crate::BayerRowPhase) -> (bool, bool) {
+    match phase {
+        crate::BayerRowPhase::Rg => (true, true),
+        crate::BayerRowPhase::Gr => (true, false),
+        crate::BayerRowPhase::Bg => (false, true),
+        crate::BayerRowPhase::Gb => (false, false),
+    }
+}
+
+/// Scalar reference for [`crate::bayer_mhc_develop_row_rgba_f32`].
+#[inline]
+pub fn bayer_mhc_develop_row_rgba_f32(
+    rows: [&[f32]; 5],
+    dst: &mut [[f32; 4]],
+    phase: crate::BayerRowPhase,
+    matrix: [[f32; 3]; 3],
+    clamp_output: bool,
+) {
+    let n = dst.len().min(bayer_mhc_min_width(rows));
+    let (row_is_red, even_is_chroma) = bayer_phase_flags(phase);
+    for (x, out) in dst[..n].iter_mut().enumerate() {
+        let is_chroma = even_is_chroma ^ ((x & 1) != 0);
+        *out = bayer_mhc_pixel(rows, x, row_is_red, is_chroma, &matrix, clamp_output);
+    }
+}
+
+/// Scalar reference for [`crate::bayer_mhc_develop_row_rgba_f32_bytes`].
+#[inline]
+pub fn bayer_mhc_develop_row_rgba_f32_bytes(
+    rows: [&[f32]; 5],
+    dst: &mut [u8],
+    phase: crate::BayerRowPhase,
+    matrix: [[f32; 3]; 3],
+    clamp_output: bool,
+) {
+    let n = (dst.len() / 16).min(bayer_mhc_min_width(rows));
+    let (row_is_red, even_is_chroma) = bayer_phase_flags(phase);
+    let (chunks, _) = dst[..n * 16].as_chunks_mut::<16>();
+    for (x, out) in chunks.iter_mut().enumerate() {
+        let is_chroma = even_is_chroma ^ ((x & 1) != 0);
+        let px = bayer_mhc_pixel(rows, x, row_is_red, is_chroma, &matrix, clamp_output);
+        out[0..4].copy_from_slice(&px[0].to_ne_bytes());
+        out[4..8].copy_from_slice(&px[1].to_ne_bytes());
+        out[8..12].copy_from_slice(&px[2].to_ne_bytes());
+        out[12..16].copy_from_slice(&px[3].to_ne_bytes());
+    }
+}

@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use half::f16;
 use libimg_core::{
     BitDepth, BudgetKind, CfaPattern, ChannelLayout, ImageSpec, ImgError, PixelFormat,
     ResourceBudget, SampleType, TileGridSpec, WASM32_MAX_LIVE_BYTES,
@@ -95,9 +94,9 @@ fn rep_supports_u16_f16_f32_and_cfa_mosaic_constraints() {
             SampleType::U16 => {
                 TileData::from_u16((0..n).map(|i| (i * 1000) as u16).collect::<Vec<_>>())
             }
-            SampleType::F16 => TileData::from_f16(
-                &(0..n)
-                    .map(|i| f16::from_f32(i as f32 * 0.25))
+            SampleType::F16 => TileData::from_f16_bits(
+                (0..n)
+                    .map(|i| crate::f32_to_f16_bits(i as f32 * 0.25))
                     .collect::<Vec<_>>(),
             ),
             SampleType::F32 => {

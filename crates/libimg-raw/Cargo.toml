@@ -12,10 +12,15 @@ keywords = ["image", "raw", "dng", "bayer", "demosaic"]
 categories = ["multimedia::images", "multimedia::encoding"]
 exclude = ["tests/"]
 
+[features]
+default = []
+simd = ["dep:libimg-simd"]
+
 [dependencies]
 libimg-core.workspace = true
 libimg-io.workspace = true
 libimg-ops.workspace = true
+libimg-simd = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true

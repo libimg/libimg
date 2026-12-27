@@ -1,9 +1,11 @@
 use crate::{
-    SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, affine_4x4_rgba_f32, alpha_u8_to_f32_scan,
-    color_matrix_3x3_rgba_f32, convolve_h_border_rgba_f32, convolve_h_rgba_f32,
-    convolve_v_row_rgba_f32, gain_bias_rgba_f32, linear_to_srgb_rgba_f32, masked_lerp_rgba_f32,
-    resample_h_rgba_f32, resample_v_row_rgba_f32, rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8,
-    rgba_f32_to_u8, rgba_u8_to_f32, scalar, srgb_to_linear_rgba_f32,
+    BayerRowPhase, SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, affine_4x4_rgba_f32,
+    alpha_u8_to_f32_scan, bayer_mhc_develop_row_rgba_f32, bayer_mhc_develop_row_rgba_f32_bytes,
+    bayer_normalize_row_u16_to_f32, bayer_unpack_12be_u16, color_matrix_3x3_rgba_f32,
+    convolve_h_border_rgba_f32, convolve_h_rgba_f32, convolve_v_row_rgba_f32, gain_bias_rgba_f32,
+    linear_to_srgb_rgba_f32, masked_lerp_rgba_f32, resample_h_rgba_f32, resample_v_row_rgba_f32,
+    rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8, rgba_f32_to_u8, rgba_u8_to_f32, scalar,
+    srgb_to_linear_rgba_f32,
 };
 
 /// Deterministic SplitMix64 PRNG for reproducible fuzz-style differential tests without external deps.
@@ -1152,4 +1154,155 @@ fn resample_h_and_v_match_scalar_and_oob_taps() {
             }
         }
     }
+}
+
+#[test]
+fn bayer_unpack_12be_matches_scalar_all_lengths_and_tails() {
+    let mut rng = Rng::new(0x12be_2026_1227);
+    for src_len in [
+        0, 1, 2, 3, 4, 5, 11, 12, 15, 23, 24, 27, 28, 29, 47, 48, 51, 52, 99, 100,
+    ] {
+        let src: Vec<u8> = (0..src_len)
+            .map(|_| (rng.next_u64() & 0xFF) as u8)
+            .collect();
+        for dst_len in [0, 1, 7, 15, 16, 17, 18, 19, 32, 33, 80] {
+            let mut exp = vec![0xBEEFu16; dst_len];
+            let mut got = vec![0xBEEFu16; dst_len];
+            scalar::bayer_unpack_12be_u16(&src, &mut exp);
+            bayer_unpack_12be_u16(&src, &mut got);
+            assert_eq!(got, exp, "src_len={src_len} dst_len={dst_len}");
+        }
+    }
+}
+
+#[test]
+fn bayer_normalize_row_matches_scalar_bit_exact() {
+    let mut rng = Rng::new(0xba4e_2026_1227);
+    let param_sets = [
+        ([256.0, 260.5], [1.0 / 3839.0, 1.0 / 3834.5], [1.95, 1.0]),
+        ([0.0, 65535.0], [1.0 / 16383.0, 1.0], [0.0, 2.3]),
+        ([100.0, -f32::MAX], [1e38, 1e10], [1e10, 0.0]),
+        ([0.0, 0.0], [1.0, 1.0], [-0.0, 1.0]),
+        ([0.0, 0.0], [1.0, 1.0], [-1.0, f32::NAN]),
+        ([0.0, 0.0], [1.0, f32::INFINITY], [f32::INFINITY, 0.0]),
+    ];
+    for (black, inv_span, wb) in param_sets {
+        for len in [0, 1, 2, 7, 8, 9, 15, 16, 23, 35] {
+            let mut src: Vec<u16> = (0..len).map(|_| (rng.next_u64() & 0xFFFF) as u16).collect();
+            if len >= 2 {
+                src[0] = 0;
+                src[1] = 65535;
+            }
+            let mut exp = vec![-99.0f32; len + 3];
+            let mut got = vec![-99.0f32; len + 3];
+            scalar::bayer_normalize_row_u16_to_f32(&src, &mut exp, black, inv_span, wb);
+            bayer_normalize_row_u16_to_f32(&src, &mut got, black, inv_span, wb);
+            for i in 0..exp.len() {
+                assert_eq!(
+                    got[i].to_bits(),
+                    exp[i].to_bits(),
+                    "len={len} i={i} black={black:?} inv={inv_span:?} wb={wb:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bayer_mhc_develop_row_matches_scalar_all_phases_and_unaligned_bytes() {
+    let mut rng = Rng::new(0x004d_4843_2026);
+    let matrix = [
+        [1.85, -0.65, -0.20],
+        [-0.25, 1.45, -0.20],
+        [0.05, -0.45, 1.40],
+    ];
+    let phases = [
+        BayerRowPhase::Rg,
+        BayerRowPhase::Gr,
+        BayerRowPhase::Bg,
+        BayerRowPhase::Gb,
+    ];
+    for phase in phases {
+        for clamp_output in [true, false] {
+            for width in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 33] {
+                let rows_owned: [Vec<f32>; 5] = std::array::from_fn(|k| {
+                    (0..(width + 4 + (k % 2)))
+                        .map(|_| rng.next_f32(0.0, 2.5))
+                        .collect()
+                });
+                let rows = [
+                    rows_owned[0].as_slice(),
+                    rows_owned[1].as_slice(),
+                    rows_owned[2].as_slice(),
+                    rows_owned[3].as_slice(),
+                    rows_owned[4].as_slice(),
+                ];
+                let mut exp = vec![[77.0f32; 4]; width + 2];
+                let mut got = vec![[77.0f32; 4]; width + 2];
+                scalar::bayer_mhc_develop_row_rgba_f32(rows, &mut exp, phase, matrix, clamp_output);
+                bayer_mhc_develop_row_rgba_f32(rows, &mut got, phase, matrix, clamp_output);
+                assert_rgba_close(
+                    &got,
+                    &exp,
+                    1e-5,
+                    &format!("mhc {phase:?} clamp={clamp_output} w={width}"),
+                );
+
+                // Deliberately misalign `dst` by 1 byte and leave a 7-byte sentinel tail.
+                let mut raw_buf = vec![0xA5u8; 1 + width * 16 + 7];
+                bayer_mhc_develop_row_rgba_f32_bytes(
+                    rows,
+                    &mut raw_buf[1..],
+                    phase,
+                    matrix,
+                    clamp_output,
+                );
+                assert_eq!(raw_buf[0], 0xA5);
+                assert!(raw_buf[1 + width * 16..].iter().all(|&b| b == 0xA5));
+                for (x, px) in got[..width].iter().enumerate() {
+                    for (c, &v) in px.iter().enumerate() {
+                        let off = 1 + x * 16 + c * 4;
+                        assert_eq!(&raw_buf[off..off + 4], &v.to_ne_bytes());
+                    }
+                }
+            }
+
+            // Exact neutral preservation on a flat row (even with non-unit-sum rounding).
+            let flat = vec![0.37f32; 20 + 4];
+            let rows = [flat.as_slice(); 5];
+            let mut out = vec![[0.0f32; 4]; 20];
+            bayer_mhc_develop_row_rgba_f32(rows, &mut out, phase, matrix, clamp_output);
+            for px in &out {
+                assert_eq!(px[0].to_bits(), 0.37f32.to_bits());
+                assert_eq!(px[1].to_bits(), 0.37f32.to_bits());
+                assert_eq!(px[2].to_bits(), 0.37f32.to_bits());
+                assert_eq!(px[3].to_bits(), 1.0f32.to_bits());
+            }
+        }
+    }
+
+    // Short rows (< 4 elements) must leave dst untouched; NaN must survive clamp like f32::clamp.
+    let short = [1.0f32; 3];
+    let mut untouched = [[42.0f32; 4]; 8];
+    bayer_mhc_develop_row_rgba_f32(
+        [short.as_slice(); 5],
+        &mut untouched,
+        BayerRowPhase::Rg,
+        matrix,
+        true,
+    );
+    assert_eq!(untouched, [[42.0f32; 4]; 8]);
+
+    let mut nan_row = vec![0.5f32; 12];
+    nan_row[2] = f32::NAN;
+    let mut nan_out = [[0.0f32; 4]; 8];
+    bayer_mhc_develop_row_rgba_f32(
+        [nan_row.as_slice(); 5],
+        &mut nan_out,
+        BayerRowPhase::Rg,
+        matrix,
+        true,
+    );
+    assert!(nan_out[0][0].is_nan());
+    assert_eq!(nan_out[0][3], 1.0);
 }

@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use half::f16;
 use libimg_core::{ChannelLayout, ImageSpec, ImgError, ImgResult, SampleType};
 use serde::{Deserialize, Serialize};
 
-use crate::tile::TileData;
+use crate::tile::{TileData, f16_bits_to_f32, f32_to_f16_bits};
 
 /// Representation layouts co-cacheable under a single [`crate::ImageStore`] handle.
 #[repr(u8)]
@@ -544,11 +543,11 @@ where
                         for x in 0..lw {
                             let sx0 = (x * 2).min(pw - 1);
                             let sx1 = (x * 2 + 1).min(pw - 1);
-                            let sum = f16::from_bits(prev_plane[sy0 * pw + sx0]).to_f32()
-                                + f16::from_bits(prev_plane[sy0 * pw + sx1]).to_f32()
-                                + f16::from_bits(prev_plane[sy1 * pw + sx0]).to_f32()
-                                + f16::from_bits(prev_plane[sy1 * pw + sx1]).to_f32();
-                            next_plane[y * lw + x] = f16::from_f32(sum * 0.25).to_bits();
+                            let sum = f16_bits_to_f32(prev_plane[sy0 * pw + sx0])
+                                + f16_bits_to_f32(prev_plane[sy0 * pw + sx1])
+                                + f16_bits_to_f32(prev_plane[sy1 * pw + sx0])
+                                + f16_bits_to_f32(prev_plane[sy1 * pw + sx1]);
+                            next_plane[y * lw + x] = f32_to_f16_bits(sum * 0.25);
                         }
                     }
                 }

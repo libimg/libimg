@@ -1175,13 +1175,24 @@ impl<'a> PreflightedBytes<'a> {
     /// Decode the already-preflighted bytes using `format` without re-running
     /// [`check_container_preflight`].
     pub fn decode_format(self, format: CodecFormat) -> ImgResult<DecodedImage> {
+        self.decode_format_with_simd(format, false)
+    }
+
+    /// Same as [`Self::decode_format`], forwarding `simd_enabled` to codecs that support opt-in
+    /// isolated `libimg-simd` kernels (currently DNG and camera RAW when `libimg-raw/simd` is
+    /// enabled; falls back to the portable safe path otherwise).
+    pub fn decode_format_with_simd(
+        self,
+        format: CodecFormat,
+        simd_enabled: bool,
+    ) -> ImgResult<DecodedImage> {
         let Self {
             src,
             budget,
             report,
             hints,
         } = self;
-        let _ = (src, budget, &report, &hints);
+        let _ = (src, budget, &report, &hints, simd_enabled);
         match format {
             #[cfg(feature = "png")]
             CodecFormat::Png => png_codec::decode_png_preflighted(src, budget, &report, hints.png),
@@ -1202,7 +1213,9 @@ impl<'a> PreflightedBytes<'a> {
             #[cfg(feature = "gif")]
             CodecFormat::Gif => gif_codec::decode_gif_preflighted(src, budget, &report),
             #[cfg(feature = "dng")]
-            CodecFormat::Dng => dng_codec::decode_dng_preflighted(src, budget, &report),
+            CodecFormat::Dng => {
+                dng_codec::decode_dng_preflighted(src, budget, &report, simd_enabled)
+            }
             #[cfg(feature = "bmp")]
             CodecFormat::Bmp => bmp_codec::decode_bmp_preflighted(src, budget, &report),
             #[cfg(feature = "tga")]
@@ -1226,7 +1239,7 @@ impl<'a> PreflightedBytes<'a> {
                     || (report.container != ContainerKind::Tiff
                         && libimg_raw::looks_like_camera_raw(src))
                 {
-                    raw_codec::decode_camera_raw_preflighted(src, budget, &report)
+                    raw_codec::decode_camera_raw_preflighted(src, budget, &report, simd_enabled)
                 } else {
                     Err(ImgError::unsupported(
                         "headerless RAW Bayer decode requires explicit RawUnpackParams via unpack_raw_bayer (expected CR2/NEF/ARW/ORF/RW2/RAF container)",

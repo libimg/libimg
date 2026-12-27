@@ -6,13 +6,14 @@ use crate::{ContainerKind, DecodedImage, preflight};
 /// Decode and develop a DNG Bayer CFA container into linear sRGB RGBA `f32` pixels under `budget`.
 pub fn decode_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
-    decode_dng_preflighted(src, budget, &report)
+    decode_dng_preflighted(src, budget, &report, false)
 }
 
 pub(crate) fn decode_dng_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &preflight::PreflightReport,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Tiff {
         return Err(ImgError::malformed(
@@ -20,9 +21,8 @@ pub(crate) fn decode_dng_preflighted(
             Some(0),
         ));
     }
-    let dng = libimg_raw::decode_dng(src, budget)?;
-    let params = DevelopParams::from_dng_metadata(&dng.metadata, None)?;
-    let (mut spec, caps, data) = libimg_raw::develop_raw(&dng.mosaic, &params, budget)?;
+    let (mut spec, caps, data) =
+        libimg_raw::decode_and_develop_dng(src, None, budget, simd_enabled)?;
     attach_dng_exif(src, &mut spec, budget)?;
     DecodedImage::new(spec, caps, data)
 }
@@ -40,8 +40,8 @@ pub fn develop_dng(
             Some(0),
         ));
     }
-    let dng = libimg_raw::decode_dng(src, budget)?;
-    let (mut spec, caps, data) = libimg_raw::develop_raw(&dng.mosaic, params, budget)?;
+    let (mut spec, caps, data) =
+        libimg_raw::decode_and_develop_dng(src, Some(params), budget, false)?;
     attach_dng_exif(src, &mut spec, budget)?;
     DecodedImage::new(spec, caps, data)
 }

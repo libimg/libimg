@@ -543,7 +543,7 @@ impl ImgContext {
         let checked = PreflightedBytes::check(src, &self.budget)?;
         if self.codecs.is_none() && self.plugins.is_empty() {
             if let Some(fmt) = self.resolve_default_builtin_format(&checked, src) {
-                return checked.decode_format(fmt);
+                return self.decode_preflighted(checked, fmt);
             }
             return Err(ImgError::unsupported(
                 "no registered enabled decoder matched input bytes",
@@ -557,12 +557,25 @@ impl ImgContext {
             return self.decode_with_plugin(plugin, src);
         }
         if let Some((fmt, _)) = builtin {
-            return checked.decode_format(fmt);
+            return self.decode_preflighted(checked, fmt);
         }
         Err(ImgError::unsupported(
             "no registered enabled decoder matched input bytes",
             None,
         ))
+    }
+
+    #[inline]
+    fn decode_preflighted(
+        &self,
+        checked: PreflightedBytes<'_>,
+        fmt: CodecFormat,
+    ) -> ImgResult<DecodedImage> {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled() {
+            return checked.decode_format_with_simd(fmt, true);
+        }
+        checked.decode_format(fmt)
     }
 
     /// Decode bytes explicitly using a registered codec `id` (either a runtime [`CodecPlugin`]
@@ -935,6 +948,11 @@ impl ImgContext {
 
     /// Decode bytes explicitly using `format` under `self.budget`.
     pub fn decode_bytes_as(&self, src: &[u8], format: CodecFormat) -> ImgResult<DecodedImage> {
+        #[cfg(all(feature = "simd", any(feature = "dng", feature = "raw")))]
+        if self.simd_enabled() && matches!(format, CodecFormat::Dng | CodecFormat::Raw) {
+            return PreflightedBytes::check(src, &self.budget)?
+                .decode_format_with_simd(format, true);
+        }
         decode_format(src, format, &self.budget)
     }
 

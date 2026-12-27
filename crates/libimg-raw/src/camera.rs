@@ -221,11 +221,15 @@ impl CameraRegistry {
 
     /// Construct a registry seeded with built-in clean-room camera TOML profiles.
     pub fn with_builtin_defaults() -> ImgResult<Self> {
+        static BUILTIN: std::sync::OnceLock<CameraRegistry> = std::sync::OnceLock::new();
+        if let Some(reg) = BUILTIN.get() {
+            return Ok(reg.clone());
+        }
         let mut reg = Self::new();
         for src in EMBEDDED_PROFILES {
             reg.load_toml_str(src)?;
         }
-        Ok(reg)
+        Ok(BUILTIN.get_or_init(|| reg).clone())
     }
 
     /// Validate and insert/replace a [`CameraProfile`].

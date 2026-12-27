@@ -15,7 +15,7 @@ pub use pool::{EvictionTier, StorePool};
 pub use rep::{RepKind, RepMask, expected_sample_count, pyramid_level_dims};
 pub use store::{FnTileSource, ImageStore, TileSource};
 pub use telemetry::{AtomicStoreTelemetry, StoreTelemetry};
-pub use tile::{MipDamage, TileCoord, TileData};
+pub use tile::{MipDamage, TileCoord, TileData, f16_bits_to_f32, f32_to_f16_bits};
 
 #[cfg(test)]
 mod tests;

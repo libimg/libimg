@@ -699,3 +699,138 @@ pub fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::linear_to_srgb_rgba_f32(pixels);
 }
+
+/// Alternating two-channel phase of a single 2×2 Bayer CFA row starting at column `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BayerRowPhase {
+    /// Even columns are red (`R`), odd columns are green-on-red-row (`Gr`).
+    Rg,
+    /// Even columns are green-on-red-row (`Gr`), odd columns are red (`R`).
+    Gr,
+    /// Even columns are blue (`B`), odd columns are green-on-blue-row (`Gb`).
+    Bg,
+    /// Even columns are green-on-blue-row (`Gb`), odd columns are blue (`B`).
+    Gb,
+}
+
+/// Unpack tight MSB-first 12-bit packed Bayer samples (`3` bytes per `2` pixels) into `dst`,
+/// writing `n = dst.len().min((src.len() / 3) * 2 + usize::from(src.len() % 3 >= 2))` samples.
+///
+/// Dispatches to AVX2 on `x86_64` when AVX2+FMA are available and falls back to [`scalar`]
+/// otherwise.
+#[inline]
+pub fn bayer_unpack_12be_u16(src: &[u8], dst: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe { x86_64::avx2::bayer_unpack_12be_u16(src, dst) };
+            return;
+        }
+    }
+    scalar::bayer_unpack_12be_u16(src, dst);
+}
+
+/// Normalize and white-balance one alternating-phase Bayer row of `u16` sensor samples into `dst`,
+/// writing `n = src.len().min(dst.len())` values.
+///
+/// Even columns use index `0` and odd columns use index `1` of `black`, `inv_span`, and `wb`:
+/// `lin = ((f32::from(s) - black[p]) * inv_span[p]).max(0.0)`, `val = lin * wb[p]`, saturating
+/// non-finite results to [`f32::MAX`] and clamping finite results to `>= 0.0`.
+///
+/// Dispatches to AVX2+FMA on `x86_64` when available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn bayer_normalize_row_u16_to_f32(
+    src: &[u16],
+    dst: &mut [f32],
+    black: [f32; 2],
+    inv_span: [f32; 2],
+    wb: [f32; 2],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe {
+                x86_64::avx2::bayer_normalize_row_u16_to_f32(src, dst, black, inv_span, wb);
+            }
+            return;
+        }
+    }
+    scalar::bayer_normalize_row_u16_to_f32(src, dst, black, inv_span, wb);
+}
+
+/// Fused Malvar-He-Cutler (2004) 5×5 Bayer demosaic, 3×3 color matrix (with exact `R == G == B`
+/// neutral preservation), and optional `[0.0, 1.0]` clamp into opaque `[R, G, B, 1.0]` pixels.
+///
+/// Each slice in `rows` (`[y - 2, y - 1, y, y + 1, y + 2]`) must include 2 mirrored border samples
+/// on both ends so output pixel `x` is centered at `rows[k][x + 2]`. Writes
+/// `n = dst.len().min(min_k(rows[k].len().saturating_sub(4)))` pixels and leaves any trailing
+/// elements of `dst` untouched.
+///
+/// Dispatches to AVX2+FMA on `x86_64` when available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn bayer_mhc_develop_row_rgba_f32(
+    rows: [&[f32]; 5],
+    dst: &mut [[f32; 4]],
+    phase: BayerRowPhase,
+    matrix: [[f32; 3]; 3],
+    clamp_output: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe {
+                x86_64::avx2::bayer_mhc_develop_row_rgba_f32(
+                    rows,
+                    dst,
+                    phase,
+                    matrix,
+                    clamp_output,
+                );
+            }
+            return;
+        }
+    }
+    scalar::bayer_mhc_develop_row_rgba_f32(rows, dst, phase, matrix, clamp_output);
+}
+
+/// Fused Malvar-He-Cutler (2004) 5×5 Bayer demosaic, 3×3 color matrix (with exact `R == G == B`
+/// neutral preservation), and optional `[0.0, 1.0]` clamp written directly as native-endian
+/// `RGBA_F32` bytes (`16` bytes per pixel, no alignment required on `dst`).
+///
+/// Writes `n = (dst.len() / 16).min(min_k(rows[k].len().saturating_sub(4)))` pixels with the same
+/// 2-sample horizontal padding contract as [`bayer_mhc_develop_row_rgba_f32`].
+///
+/// Dispatches to AVX2+FMA on `x86_64` when available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn bayer_mhc_develop_row_rgba_f32_bytes(
+    rows: [&[f32]; 5],
+    dst: &mut [u8],
+    phase: BayerRowPhase,
+    matrix: [[f32; 3]; 3],
+    clamp_output: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA runtime availability checked immediately above.
+            unsafe {
+                x86_64::avx2::bayer_mhc_develop_row_rgba_f32_bytes(
+                    rows,
+                    dst,
+                    phase,
+                    matrix,
+                    clamp_output,
+                );
+            }
+            return;
+        }
+    }
+    scalar::bayer_mhc_develop_row_rgba_f32_bytes(rows, dst, phase, matrix, clamp_output);
+}

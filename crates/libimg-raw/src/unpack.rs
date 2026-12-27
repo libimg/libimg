@@ -1,6 +1,7 @@
 use libimg_core::{
-    AlphaMode, BitDepth, CfaPattern, ChannelLayout, ColorInfo, DecodeCapabilities, ImageSpec,
-    ImgError, ImgResult, PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier, TransferFn,
+    AlphaMode, BitDepth, BudgetKind, CfaPattern, ChannelLayout, ColorInfo, DecodeCapabilities,
+    ImageSpec, ImgError, ImgResult, PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier,
+    TransferFn,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -671,7 +672,7 @@ pub fn unpack_raw_bayer(
 
     let px_count = usize::try_from(spec.pixel_count()?)
         .map_err(|_| ImgError::overflow("raw_unpack_pixels", None, None))?;
-    let mut samples = Vec::with_capacity(px_count);
+    let mut samples = try_alloc_vec_cap::<u16>(px_count, budget)?;
     unpack_packed_rows(
         src,
         params.width as usize,
@@ -746,7 +747,7 @@ pub fn unpack_raw_xtrans(
 
     let px_count = usize::try_from(spec.pixel_count()?)
         .map_err(|_| ImgError::overflow("raw_xtrans_pixels", None, None))?;
-    let mut samples = Vec::with_capacity(px_count);
+    let mut samples = try_alloc_vec_cap::<u16>(px_count, budget)?;
     unpack_packed_rows(
         src,
         width as usize,
@@ -759,6 +760,31 @@ pub fn unpack_raw_xtrans(
         RawMosaicBuffer::new_xtrans(width, height, xtrans_pattern, bit_depth, samples)?;
     mosaic.capabilities.min_working_set_bytes = min_row_bytes as u64;
     Ok(mosaic)
+}
+
+#[inline]
+pub(crate) fn try_alloc_vec_cap<T>(cap: usize, budget: &ResourceBudget) -> ImgResult<Vec<T>> {
+    let mut v = Vec::new();
+    if v.try_reserve_exact(cap).is_err() {
+        let bytes = (cap as u64).saturating_mul(core::mem::size_of::<T>() as u64);
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            bytes,
+        ));
+    }
+    Ok(v)
+}
+
+#[inline]
+pub(crate) fn try_alloc_vec_filled<T: Copy>(
+    len: usize,
+    val: T,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<T>> {
+    let mut v = try_alloc_vec_cap(len, budget)?;
+    v.resize(len, val);
+    Ok(v)
 }
 
 pub(crate) fn unpack_packed_rows(
@@ -791,31 +817,219 @@ pub(crate) fn unpack_packed_rows(
             src.len() as u64,
         ));
     }
-    for y in 0..height {
-        let row_start = y * row_stride;
-        let row = &src[row_start..row_start + min_row_bytes];
-        match pack {
-            RawPackFormat::Packed12Be => unpack_row_12_be(row, width, out)?,
-            RawPackFormat::Packed12Le => unpack_row_12_le(row, width, out)?,
-            RawPackFormat::Packed14Be => unpack_row_14_be(row, width, out)?,
-            RawPackFormat::Packed14Le => unpack_row_14_le(row, width, out)?,
-            RawPackFormat::Unpacked16Le { bit_depth: bits } => {
-                let mask = u16::MAX >> (16 - bits);
+    let add = width
+        .checked_mul(height)
+        .ok_or_else(|| ImgError::overflow("raw_unpack_pixels", None, None))?;
+    if out.try_reserve_exact(add).is_err() {
+        let bytes = (out.len().saturating_add(add) as u64).saturating_mul(2);
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            (out.capacity() as u64).saturating_mul(2),
+            bytes,
+        ));
+    }
+    match pack {
+        RawPackFormat::Unpacked16Le { bit_depth: bits } => {
+            let mask = u16::MAX >> (16 - bits);
+            for y in 0..height {
+                let row_start = y * row_stride;
+                let row = &src[row_start..row_start + min_row_bytes];
                 let (pairs, _) = row.as_chunks::<2>();
-                for pair in pairs {
-                    out.push(u16::from_le_bytes(*pair) & mask);
-                }
+                out.extend(pairs.iter().map(|p| u16::from_le_bytes(*p) & mask));
             }
-            RawPackFormat::Unpacked16Be { bit_depth: bits } => {
-                let mask = u16::MAX >> (16 - bits);
+        }
+        RawPackFormat::Unpacked16Be { bit_depth: bits } => {
+            let mask = u16::MAX >> (16 - bits);
+            for y in 0..height {
+                let row_start = y * row_stride;
+                let row = &src[row_start..row_start + min_row_bytes];
                 let (pairs, _) = row.as_chunks::<2>();
-                for pair in pairs {
-                    out.push(u16::from_be_bytes(*pair) & mask);
+                out.extend(pairs.iter().map(|p| u16::from_be_bytes(*p) & mask));
+            }
+        }
+        RawPackFormat::Packed12Be
+        | RawPackFormat::Packed12Le
+        | RawPackFormat::Packed14Be
+        | RawPackFormat::Packed14Le => {
+            let base = out.len();
+            out.resize(base + add, 0);
+            let dst_all = &mut out[base..];
+            for y in 0..height {
+                let row_start = y * row_stride;
+                let row = &src[row_start..row_start + min_row_bytes];
+                let dst = &mut dst_all[y * width..(y + 1) * width];
+                match pack {
+                    RawPackFormat::Packed12Be => unpack_row_12_be_into(row, dst)?,
+                    RawPackFormat::Packed12Le => unpack_row_12_le_into(row, dst)?,
+                    RawPackFormat::Packed14Be => unpack_row_14_be_into(row, dst)?,
+                    RawPackFormat::Packed14Le => unpack_row_14_le_into(row, dst)?,
+                    RawPackFormat::Unpacked16Le { .. } | RawPackFormat::Unpacked16Be { .. } => {}
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Unpack `height` rows of `width` packed/unpacked CFA samples directly into native-endian `u16`
+/// bytes (`width * height * 2` bytes), enforcing `budget` before allocation.
+pub fn unpack_packed_rows_to_ne_bytes(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    pack: RawPackFormat,
+    row_stride: usize,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    budget.validate()?;
+    budget.check_bytes_read(src.len() as u64)?;
+    budget.check_dimensions(width, height)?;
+    let min_row_bytes = pack.min_row_bytes(width)?;
+    if row_stride < min_row_bytes {
+        return Err(ImgError::malformed_bounds(
+            "RAW row_stride_bytes smaller than minimum packed row",
+            None,
+            min_row_bytes as u64,
+            row_stride as u64,
+        ));
+    }
+    let required = u64::from(height)
+        .checked_mul(row_stride as u64)
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "raw_src_bytes",
+                Some(u64::from(height)),
+                Some(row_stride as u64),
+            )
+        })?;
+    if (src.len() as u64) < required {
+        return Err(ImgError::malformed_bounds(
+            "truncated packed RAW Bayer buffer",
+            Some(src.len() as u64),
+            required,
+            src.len() as u64,
+        ));
+    }
+    let out_bytes_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(2))
+        .ok_or_else(|| ImgError::overflow("raw_unpack_bytes", None, None))?;
+    budget.check_alloc_bytes(out_bytes_u64)?;
+    let out_bytes = usize::try_from(out_bytes_u64)
+        .map_err(|_| ImgError::overflow("raw_unpack_bytes_usize", Some(out_bytes_u64), None))?;
+    let w = width as usize;
+    let h = height as usize;
+
+    match pack {
+        RawPackFormat::Unpacked16Le { bit_depth: bits } => unpack_u16_rows_to_ne_bytes::<false>(
+            src,
+            min_row_bytes,
+            h,
+            row_stride,
+            u16::MAX >> (16 - bits),
+            out_bytes,
+            budget,
+        ),
+        RawPackFormat::Unpacked16Be { bit_depth: bits } => unpack_u16_rows_to_ne_bytes::<true>(
+            src,
+            min_row_bytes,
+            h,
+            row_stride,
+            u16::MAX >> (16 - bits),
+            out_bytes,
+            budget,
+        ),
+        RawPackFormat::Packed12Be
+        | RawPackFormat::Packed12Le
+        | RawPackFormat::Packed14Be
+        | RawPackFormat::Packed14Le => {
+            let mut out = try_alloc_vec_cap::<u8>(out_bytes, budget)?;
+            // Stack-resident 256-sample tile (512 B) avoids both a zeroing pass and heap scratch.
+            let mut tile_u16 = [0u16; 256];
+            let mut tile_u8 = [0u8; 512];
+            let bits = usize::from(pack.bit_depth()?.bits());
+            let tile_src_bytes = (256 * bits) / 8;
+            for y in 0..h {
+                let row_start = y * row_stride;
+                let row = &src[row_start..row_start + min_row_bytes];
+                let mut x = 0usize;
+                let mut src_off = 0usize;
+                while x < w {
+                    let count = (w - x).min(256);
+                    let dst_u16 = &mut tile_u16[..count];
+                    let slice = &row[src_off..];
+                    match pack {
+                        RawPackFormat::Packed12Be => unpack_row_12_be_into(slice, dst_u16)?,
+                        RawPackFormat::Packed12Le => unpack_row_12_le_into(slice, dst_u16)?,
+                        RawPackFormat::Packed14Be => unpack_row_14_be_into(slice, dst_u16)?,
+                        RawPackFormat::Packed14Le => unpack_row_14_le_into(slice, dst_u16)?,
+                        RawPackFormat::Unpacked16Le { .. } | RawPackFormat::Unpacked16Be { .. } => {
+                        }
+                    }
+                    let dst_bytes = &mut tile_u8[..count * 2];
+                    for (pair, &s) in dst_bytes
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(dst_u16.iter())
+                    {
+                        *pair = s.to_ne_bytes();
+                    }
+                    out.extend_from_slice(dst_bytes);
+                    x += count;
+                    src_off += tile_src_bytes;
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn unpack_u16_rows_to_ne_bytes<const SRC_BE: bool>(
+    src: &[u8],
+    min_row_bytes: usize,
+    h: usize,
+    row_stride: usize,
+    mask: u16,
+    out_bytes: usize,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    let mut out = try_alloc_vec_cap::<u8>(out_bytes, budget)?;
+    if row_stride == min_row_bytes {
+        out.extend_from_slice(&src[..out_bytes]);
+    } else {
+        for y in 0..h {
+            let row_start = y * row_stride;
+            out.extend_from_slice(&src[row_start..row_start + min_row_bytes]);
+        }
+    }
+    let needs_swap = SRC_BE != cfg!(target_endian = "big");
+    if !needs_swap && mask == u16::MAX {
+        return Ok(out);
+    }
+    let mask64 = u64::from(mask) * 0x0001_0001_0001_0001;
+    let (chunks8, rem) = out.as_chunks_mut::<8>();
+    if !needs_swap {
+        for c in chunks8 {
+            let v = u64::from_ne_bytes(*c) & mask64;
+            *c = v.to_ne_bytes();
+        }
+    } else {
+        for c in chunks8 {
+            let v = u64::from_ne_bytes(*c);
+            let swapped = ((v & 0x00FF_00FF_00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF_00FF_00FF);
+            *c = (swapped & mask64).to_ne_bytes();
+        }
+    }
+    for pair in rem.as_chunks_mut::<2>().0 {
+        let v = if SRC_BE {
+            u16::from_be_bytes(*pair)
+        } else {
+            u16::from_le_bytes(*pair)
+        };
+        *pair = (v & mask).to_ne_bytes();
+    }
+    Ok(out)
 }
 
 /// Pack a [`RawMosaicBuffer`] into tight packed RAW bytes using `pack`.
@@ -876,30 +1090,92 @@ pub fn pack_raw_bayer(mosaic: &RawMosaicBuffer, pack: RawPackFormat) -> ImgResul
     Ok(out)
 }
 
-pub(crate) fn unpack_row_12_be(row: &[u8], width: usize, out: &mut Vec<u16>) -> ImgResult<()> {
-    let mut idx = 0usize;
-    let mut x = 0usize;
-    while x + 1 < width {
-        let b0 = u16::from(row[idx]);
-        let b1 = u16::from(row[idx + 1]);
-        let b2 = u16::from(row[idx + 2]);
-        out.push((b0 << 4) | (b1 >> 4));
-        out.push(((b1 & 0x0F) << 8) | b2);
-        idx += 3;
-        x += 2;
-    }
-    if x < width {
-        let b0 = u16::from(
-            *row.get(idx)
-                .ok_or_else(|| ImgError::malformed("truncated 12-bit BE row", None))?,
-        );
-        let b1 = u16::from(
-            *row.get(idx + 1)
-                .ok_or_else(|| ImgError::malformed("truncated 12-bit BE row", None))?,
-        );
-        out.push((b0 << 4) | (b1 >> 4));
+#[inline]
+fn check_packed_row_len(row: &[u8], width: usize, bits: usize, msg: &'static str) -> ImgResult<()> {
+    let needed = width
+        .checked_mul(bits)
+        .map(|b| b.div_ceil(8))
+        .ok_or_else(|| ImgError::overflow("raw_row_bits", Some(width as u64), Some(bits as u64)))?;
+    if row.len() < needed {
+        return Err(ImgError::malformed(msg, None));
     }
     Ok(())
+}
+
+pub(crate) fn unpack_row_10_be_into(row: &[u8], dst: &mut [u16]) -> ImgResult<()> {
+    check_packed_row_len(row, dst.len(), 10, "truncated 10-bit BE row")?;
+    let (dst8, dst_rem) = dst.as_chunks_mut::<8>();
+    let bytes8 = dst8.len() * 10;
+    let (src10, _) = row[..bytes8].as_chunks::<10>();
+    for (b, out) in src10.iter().zip(dst8.iter_mut()) {
+        let hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let lo = u64::from_be_bytes([b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]]);
+        *out = [
+            (hi >> 54) as u16,
+            ((hi >> 44) & 0x03FF) as u16,
+            ((hi >> 34) & 0x03FF) as u16,
+            ((hi >> 24) & 0x03FF) as u16,
+            ((lo >> 30) & 0x03FF) as u16,
+            ((lo >> 20) & 0x03FF) as u16,
+            ((lo >> 10) & 0x03FF) as u16,
+            (lo & 0x03FF) as u16,
+        ];
+    }
+    if !dst_rem.is_empty() {
+        unpack_row_nbits_be_into(&row[bytes8..], 10, dst_rem, "truncated 10-bit BE row")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn unpack_row_12_be_into(row: &[u8], dst: &mut [u16]) -> ImgResult<()> {
+    check_packed_row_len(row, dst.len(), 12, "truncated 12-bit BE row")?;
+    let (dst8, dst_rem) = dst.as_chunks_mut::<8>();
+    let bytes8 = dst8.len() * 12;
+    let (src12, _) = row[..bytes8].as_chunks::<12>();
+    for (b, out) in src12.iter().zip(dst8.iter_mut()) {
+        let hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let lo = u64::from_be_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]);
+        *out = [
+            (hi >> 52) as u16,
+            ((hi >> 40) & 0x0FFF) as u16,
+            ((hi >> 28) & 0x0FFF) as u16,
+            ((hi >> 16) & 0x0FFF) as u16,
+            ((lo >> 36) & 0x0FFF) as u16,
+            ((lo >> 24) & 0x0FFF) as u16,
+            ((lo >> 12) & 0x0FFF) as u16,
+            (lo & 0x0FFF) as u16,
+        ];
+    }
+    let src_rem = &row[bytes8..];
+    let (dst2, dst_tail) = dst_rem.as_chunks_mut::<2>();
+    let bytes2 = dst2.len() * 3;
+    let (src3, _) = src_rem[..bytes2].as_chunks::<3>();
+    for (b, out) in src3.iter().zip(dst2.iter_mut()) {
+        let b0 = u16::from(b[0]);
+        let b1 = u16::from(b[1]);
+        let b2 = u16::from(b[2]);
+        *out = [(b0 << 4) | (b1 >> 4), ((b1 & 0x0F) << 8) | b2];
+    }
+    if let Some(last) = dst_tail.first_mut() {
+        *last = (u16::from(src_rem[bytes2]) << 4) | (u16::from(src_rem[bytes2 + 1]) >> 4);
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn unpack_row_12_be_into_with_simd(
+    row: &[u8],
+    dst: &mut [u16],
+    simd_enabled: bool,
+) -> ImgResult<()> {
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        check_packed_row_len(row, dst.len(), 12, "truncated 12-bit BE row")?;
+        libimg_simd::bayer_unpack_12be_u16(row, dst);
+        return Ok(());
+    }
+    let _ = simd_enabled;
+    unpack_row_12_be_into(row, dst)
 }
 
 fn pack_row_12_be(samples: &[u16], out: &mut Vec<u8>) {
@@ -919,28 +1195,37 @@ fn pack_row_12_be(samples: &[u16], out: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn unpack_row_12_le(row: &[u8], width: usize, out: &mut Vec<u16>) -> ImgResult<()> {
-    let mut idx = 0usize;
-    let mut x = 0usize;
-    while x + 1 < width {
-        let b0 = u16::from(row[idx]);
-        let b1 = u16::from(row[idx + 1]);
-        let b2 = u16::from(row[idx + 2]);
-        out.push(b0 | ((b1 & 0x0F) << 8));
-        out.push((b1 >> 4) | (b2 << 4));
-        idx += 3;
-        x += 2;
+pub(crate) fn unpack_row_12_le_into(row: &[u8], dst: &mut [u16]) -> ImgResult<()> {
+    check_packed_row_len(row, dst.len(), 12, "truncated 12-bit LE row")?;
+    let (dst8, dst_rem) = dst.as_chunks_mut::<8>();
+    let bytes8 = dst8.len() * 12;
+    let (src12, _) = row[..bytes8].as_chunks::<12>();
+    for (b, out) in src12.iter().zip(dst8.iter_mut()) {
+        let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let hi = u64::from_le_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]);
+        *out = [
+            (lo & 0x0FFF) as u16,
+            ((lo >> 12) & 0x0FFF) as u16,
+            ((lo >> 24) & 0x0FFF) as u16,
+            ((lo >> 36) & 0x0FFF) as u16,
+            ((hi >> 16) & 0x0FFF) as u16,
+            ((hi >> 28) & 0x0FFF) as u16,
+            ((hi >> 40) & 0x0FFF) as u16,
+            (hi >> 52) as u16,
+        ];
     }
-    if x < width {
-        let b0 = u16::from(
-            *row.get(idx)
-                .ok_or_else(|| ImgError::malformed("truncated 12-bit LE row", None))?,
-        );
-        let b1 = u16::from(
-            *row.get(idx + 1)
-                .ok_or_else(|| ImgError::malformed("truncated 12-bit LE row", None))?,
-        );
-        out.push(b0 | ((b1 & 0x0F) << 8));
+    let src_rem = &row[bytes8..];
+    let (dst2, dst_tail) = dst_rem.as_chunks_mut::<2>();
+    let bytes2 = dst2.len() * 3;
+    let (src3, _) = src_rem[..bytes2].as_chunks::<3>();
+    for (b, out) in src3.iter().zip(dst2.iter_mut()) {
+        let b0 = u16::from(b[0]);
+        let b1 = u16::from(b[1]);
+        let b2 = u16::from(b[2]);
+        *out = [b0 | ((b1 & 0x0F) << 8), (b1 >> 4) | (b2 << 4)];
+    }
+    if let Some(last) = dst_tail.first_mut() {
+        *last = u16::from(src_rem[bytes2]) | ((u16::from(src_rem[bytes2 + 1]) & 0x0F) << 8);
     }
     Ok(())
 }
@@ -962,24 +1247,51 @@ fn pack_row_12_le(samples: &[u16], out: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn unpack_row_14_be(row: &[u8], width: usize, out: &mut Vec<u16>) -> ImgResult<()> {
+pub(crate) fn unpack_row_nbits_be_into(
+    row: &[u8],
+    bits: u8,
+    dst: &mut [u16],
+    msg: &'static str,
+) -> ImgResult<()> {
+    let mask = (1u32 << bits) - 1;
     let mut acc: u32 = 0;
     let mut bits_in_acc: u8 = 0;
     let mut idx = 0usize;
-    for _ in 0..width {
-        while bits_in_acc < 14 {
-            let byte = *row
-                .get(idx)
-                .ok_or_else(|| ImgError::malformed("truncated 14-bit BE row", None))?;
+    for slot in dst {
+        while bits_in_acc < bits {
+            let byte = *row.get(idx).ok_or_else(|| ImgError::malformed(msg, None))?;
             idx += 1;
             acc = (acc << 8) | u32::from(byte);
             bits_in_acc += 8;
         }
-        let shift = bits_in_acc - 14;
-        let sample = ((acc >> shift) & 0x3FFF) as u16;
-        bits_in_acc -= 14;
+        bits_in_acc -= bits;
+        *slot = ((acc >> bits_in_acc) & mask) as u16;
         acc &= (1u32 << bits_in_acc) - 1;
-        out.push(sample);
+    }
+    Ok(())
+}
+
+pub(crate) fn unpack_row_14_be_into(row: &[u8], dst: &mut [u16]) -> ImgResult<()> {
+    check_packed_row_len(row, dst.len(), 14, "truncated 14-bit BE row")?;
+    let (dst8, dst_rem) = dst.as_chunks_mut::<8>();
+    let bytes8 = dst8.len() * 14;
+    let (src14, _) = row[..bytes8].as_chunks::<14>();
+    for (b, out) in src14.iter().zip(dst8.iter_mut()) {
+        let hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let lo = u64::from_be_bytes([b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]]);
+        *out = [
+            (hi >> 50) as u16,
+            ((hi >> 36) & 0x3FFF) as u16,
+            ((hi >> 22) & 0x3FFF) as u16,
+            ((hi >> 8) & 0x3FFF) as u16,
+            ((lo >> 42) & 0x3FFF) as u16,
+            ((lo >> 28) & 0x3FFF) as u16,
+            ((lo >> 14) & 0x3FFF) as u16,
+            (lo & 0x3FFF) as u16,
+        ];
+    }
+    if !dst_rem.is_empty() {
+        unpack_row_nbits_be_into(&row[bytes8..], 14, dst_rem, "truncated 14-bit BE row")?;
     }
     Ok(())
 }
@@ -1001,23 +1313,41 @@ fn pack_row_14_be(samples: &[u16], out: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn unpack_row_14_le(row: &[u8], width: usize, out: &mut Vec<u16>) -> ImgResult<()> {
+pub(crate) fn unpack_row_14_le_into(row: &[u8], dst: &mut [u16]) -> ImgResult<()> {
+    check_packed_row_len(row, dst.len(), 14, "truncated 14-bit LE row")?;
+    let (dst8, dst_rem) = dst.as_chunks_mut::<8>();
+    let bytes8 = dst8.len() * 14;
+    let (src14, _) = row[..bytes8].as_chunks::<14>();
+    for (b, out) in src14.iter().zip(dst8.iter_mut()) {
+        let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let hi = u64::from_le_bytes([b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]]);
+        *out = [
+            (lo & 0x3FFF) as u16,
+            ((lo >> 14) & 0x3FFF) as u16,
+            ((lo >> 28) & 0x3FFF) as u16,
+            ((lo >> 42) & 0x3FFF) as u16,
+            ((hi >> 8) & 0x3FFF) as u16,
+            ((hi >> 22) & 0x3FFF) as u16,
+            ((hi >> 36) & 0x3FFF) as u16,
+            (hi >> 50) as u16,
+        ];
+    }
+    let src_rem = &row[bytes8..];
     let mut acc: u32 = 0;
     let mut bits_in_acc: u8 = 0;
     let mut idx = 0usize;
-    for _ in 0..width {
+    for slot in dst_rem {
         while bits_in_acc < 14 {
-            let byte = *row
+            let byte = *src_rem
                 .get(idx)
                 .ok_or_else(|| ImgError::malformed("truncated 14-bit LE row", None))?;
             idx += 1;
             acc |= u32::from(byte) << bits_in_acc;
             bits_in_acc += 8;
         }
-        let sample = (acc & 0x3FFF) as u16;
+        *slot = (acc & 0x3FFF) as u16;
         acc >>= 14;
         bits_in_acc -= 14;
-        out.push(sample);
     }
     Ok(())
 }
