@@ -473,7 +473,27 @@ pub(super) fn decode_piz_into_rgba(
                     && g.sample_type == ExrSampleType::Half
                     && b.sample_type == ExrSampleType::Half
                 {
-                    for (((px, &rv), &gv), &bv) in dst.iter_mut().zip(rr).zip(gr).zip(br) {
+                    let (rc, rt) = rr.as_chunks::<8>();
+                    let (gc, gt) = gr.as_chunks::<8>();
+                    let (bc, bt) = br.as_chunks::<8>();
+                    let (dc, dt) = dst.as_chunks_mut::<8>();
+                    for (((d8, r8), g8), b8) in dc.iter_mut().zip(rc).zip(gc).zip(bc) {
+                        let rh = r8.map(|v| lut_get(lut, v));
+                        let gh = g8.map(|v| lut_get(lut, v));
+                        let bh = b8.map(|v| lut_get(lut, v));
+                        let rf = super::f16_to_f32_bits_8(&rh, live.simd);
+                        let gf = super::f16_to_f32_bits_8(&gh, live.simd);
+                        let bf = super::f16_to_f32_bits_8(&bh, live.simd);
+                        for i in 0..8 {
+                            d8[i] = pack_rgba(
+                                rf[i].to_ne_bytes(),
+                                gf[i].to_ne_bytes(),
+                                bf[i].to_ne_bytes(),
+                                ONE_F32_NE,
+                            );
+                        }
+                    }
+                    for (((px, &rv), &gv), &bv) in dt.iter_mut().zip(rt).zip(gt).zip(bt) {
                         *px = pack_rgba(
                             f16_to_f32_bits(lut_get(lut, rv)).to_ne_bytes(),
                             f16_to_f32_bits(lut_get(lut, gv)).to_ne_bytes(),

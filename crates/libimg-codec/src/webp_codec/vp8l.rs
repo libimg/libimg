@@ -22,6 +22,8 @@ pub(super) const COLOR_CACHE_HASH_MUL: u32 = 0x1e35_a7bd;
 
 const MAX_ALPHABET: usize = NUM_LITERAL_CODES + NUM_LENGTH_CODES + (1 << MAX_COLOR_CACHE_BITS);
 const MAX_ROOT_BITS: u32 = 10;
+const ROOT_SIZE: usize = 1 << MAX_ROOT_BITS;
+const ROOT_MASK: usize = ROOT_SIZE - 1;
 const MAX_CL_BITS: usize = 7;
 /// Minimum encoded bit length of one prefix code group (5 simple 1-symbol 1-bit codes).
 const MIN_BITS_PER_GROUP: u64 = 20;
@@ -308,7 +310,7 @@ impl PrefixTable {
         let entry = arena[base + (peek & usize::from(self.root_mask))];
         let bits = entry & 0xFF;
         if bits <= MAX_ROOT_BITS {
-            br.buf >>= bits;
+            br.buf = br.buf.wrapping_shr(entry);
             br.bits -= bits;
             return (entry >> 8) as u16;
         }
@@ -317,7 +319,7 @@ impl PrefixTable {
         let sub_idx = (peek >> MAX_ROOT_BITS) & ((1usize << sub_bits) - 1);
         let e2 = arena[sub_off + sub_idx];
         let len = e2 & 0xFF;
-        br.buf >>= len;
+        br.buf = br.buf.wrapping_shr(e2);
         br.bits -= len;
         (e2 >> 8) as u16
     }
@@ -857,6 +859,39 @@ fn read_lz77_prefix_fast(prefix: usize, br: &mut BitReader<'_>) -> usize {
     base + br.read_bits_fast(extra_bits) as usize + 1
 }
 
+/// Branchless LSB-first refill keeping `bits` in `56..=63`.
+///
+/// Caller ensures `bits <= 63` and `data.len() - bpos >= 8`. Any bits written
+/// above `bits` (when `bits == 56`, byte `data[bpos]` sits in `56..64`) match
+/// the exact unread byte at `data[bpos]` and are masked off on fast-loop exit.
+#[inline(always)]
+fn refill_branchless(data: &[u8], bpos: &mut usize, buf: &mut u64, bits: &mut u32) {
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&data[*bpos..*bpos + 8]);
+    *buf |= u64::from_le_bytes(raw) << *bits;
+    *bpos += ((63 - *bits) >> 3) as usize;
+    *bits |= 56;
+}
+
+/// Resolve a pre-fetched primary entry from a `MAX_ROOT_BITS` prefix table
+/// assuming `bits >= MAX_CODE_LEN` (15).
+#[inline(always)]
+fn finish_root_entry(entry: u32, tbl: &[u32], buf: &mut u64, bits: &mut u32) -> u16 {
+    let len = entry & 0xFF;
+    if len <= MAX_ROOT_BITS {
+        *buf = buf.wrapping_shr(entry);
+        *bits -= len;
+        return (entry >> 8) as u16;
+    }
+    let sub_bits = len - MAX_ROOT_BITS;
+    let sub_off = (entry >> 8) as usize;
+    let sub_idx = ((*buf as usize) >> MAX_ROOT_BITS) & ((1usize << sub_bits) - 1);
+    let e2 = tbl[sub_off + sub_idx];
+    *buf = buf.wrapping_shr(e2);
+    *bits -= e2 & 0xFF;
+    (e2 >> 8) as u16
+}
+
 #[inline(always)]
 fn decode_group_run<const HAS_CACHE: bool>(
     br: &mut BitReader<'_>,
@@ -872,6 +907,90 @@ fn decode_group_run<const HAS_CACHE: bool>(
     let arena = ctx.arena;
     let cache_shift = ctx.cache_shift;
     let fast_limit = br.data.len().saturating_sub(15);
+
+    // Specialized fast path for full-root opaque-alpha (constant-alpha) RGB groups:
+    // fixed-size `&[u32; ROOT_SIZE]` roots remove per-symbol bounds checks and `base +`,
+    // and peeking `g_root` before the branchless `bits |= 56` refill hides refill
+    // latency behind the green-table load (`56 - 3 * 15 = 11 >= MAX_ROOT_BITS`).
+    const FULL_MASK: u16 = ROOT_MASK as u16;
+    if !g.is_trivial_literal
+        && g.alpha.root_mask == 0
+        && g.green.root_mask == FULL_MASK
+        && g.red.root_mask == FULL_MASK
+        && g.blue.root_mask == FULL_MASK
+        && pos < run_end
+        && br.pos < fast_limit
+    {
+        let g_tbl = &arena[g.green.offset as usize..];
+        let r_tbl = &arena[g.red.offset as usize..];
+        let b_tbl = &arena[g.blue.offset as usize..];
+        if let (Ok(g_root), Ok(r_root), Ok(b_root)) = (
+            <&[u32; ROOT_SIZE]>::try_from(&g_tbl[..ROOT_SIZE]),
+            <&[u32; ROOT_SIZE]>::try_from(&r_tbl[..ROOT_SIZE]),
+            <&[u32; ROOT_SIZE]>::try_from(&b_tbl[..ROOT_SIZE]),
+        ) {
+            let alpha = g.alpha.single as u8;
+            let data = br.data;
+            let mut bpos = br.pos;
+            let mut buf = br.buf;
+            let mut bits = br.bits;
+            if bits == 64 {
+                bpos -= 1;
+                bits = 56;
+            }
+            refill_branchless(data, &mut bpos, &mut buf, &mut bits);
+            // Invariant at loop top: `bits` is in `MAX_ROOT_BITS..=63` and
+            // `bpos < fast_limit` guarantees `data.len() - bpos >= 16` (enough
+            // for two `refill_branchless` calls, each advancing `<= 7` bytes).
+            while pos < run_end && bpos < fast_limit {
+                let ge = g_root[(buf as usize) & ROOT_MASK];
+                refill_branchless(data, &mut bpos, &mut buf, &mut bits);
+                let sym = usize::from(finish_root_entry(ge, g_tbl, &mut buf, &mut bits));
+                if sym < NUM_LITERAL_CODES {
+                    let re = r_root[(buf as usize) & ROOT_MASK];
+                    let r = finish_root_entry(re, r_tbl, &mut buf, &mut bits) as u8;
+                    let be = b_root[(buf as usize) & ROOT_MASK];
+                    let b = finish_root_entry(be, b_tbl, &mut buf, &mut bits) as u8;
+                    let px = [r, sym as u8, b, alpha];
+                    out[pos] = px;
+                    if HAS_CACHE {
+                        cache[color_cache_hash(px, cache_shift)] = px;
+                    }
+                    pos += 1;
+                } else if sym < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
+                    // `green` (<= 15) + `len_extra` (<= 10) + `dist` (<= 15) = <= 40 <= 56.
+                    br.buf = buf;
+                    br.bits = bits;
+                    let len = read_lz77_prefix_fast(sym - NUM_LITERAL_CODES, br);
+                    let dist_sym = usize::from(g.dist.decode_fast(arena, br));
+                    buf = br.buf;
+                    bits = br.bits;
+                    // `dist_extra` <= 18; refill guarantees `bits >= 56 - 18 = 38 >= 10`.
+                    refill_branchless(data, &mut bpos, &mut buf, &mut bits);
+                    br.buf = buf;
+                    br.bits = bits;
+                    let dist_code = read_lz77_prefix_fast(dist_sym, br);
+                    buf = br.buf;
+                    bits = br.bits;
+                    let dist = map_distance(dist_code, width);
+                    if dist > pos || len > total - pos {
+                        return Err(Vp8lErr::BadBackref);
+                    }
+                    copy_backref::<HAS_CACHE>(out, pos, dist, len, cache, cache_shift);
+                    pos += len;
+                } else if HAS_CACHE {
+                    out[pos] = cache[sym - (NUM_LITERAL_CODES + NUM_LENGTH_CODES)];
+                    pos += 1;
+                } else {
+                    return Err(Vp8lErr::BadBackref);
+                }
+            }
+            // Clear any speculative lookahead bits above `bits` (`bits <= 63`).
+            br.pos = bpos;
+            br.bits = bits;
+            br.buf = buf & ((1u64 << bits) - 1);
+        }
+    }
 
     // Fast path: `br.pos < len.saturating_sub(15)` guarantees `len - br.pos >= 16`,
     // so up to two `refill_uncond` calls (each consuming <= 8 bytes) are strictly
@@ -984,14 +1103,19 @@ fn decode_pixels_loop<const HAS_CACHE: bool>(
         return Ok(());
     };
 
-    let block_mask = (1usize << meta.bits) - 1;
+    let block_w = 1usize << meta.bits;
     let mut pos = 0usize;
     let mut x = 0usize;
     let mut y = 0usize;
     while pos < total {
-        let gi = usize::from(meta.map[(y >> meta.bits) * meta.width + (x >> meta.bits)]);
-        let g = ctx.groups[gi];
-        let run_end_x = ((x | block_mask) + 1).min(width);
+        let meta_row = &meta.map[(y >> meta.bits) * meta.width..];
+        let mut bx = x >> meta.bits;
+        let gi_raw = meta_row[bx];
+        while bx + 1 < meta.width && meta_row[bx + 1] == gi_raw {
+            bx += 1;
+        }
+        let g = ctx.groups[usize::from(gi_raw)];
+        let run_end_x = ((bx + 1) * block_w).min(width);
         let run_end = pos + (run_end_x - x);
 
         if g.is_trivial_code {
@@ -1220,14 +1344,16 @@ fn select_px(l: [u8; 4], t: [u8; 4], tl: [u8; 4]) -> [u8; 4] {
 
 #[inline(always)]
 fn clamp_add_sub_full_u8(a: u8, b: u8, c: u8) -> u8 {
-    (i32::from(a) + i32::from(b) - i32::from(c)).clamp(0, 255) as u8
+    // Exact `clamp(a + b - c, 0, 255)`: at most one of `b - c` and `c - b` is non-zero.
+    a.saturating_add(b.saturating_sub(c))
+        .saturating_sub(c.saturating_sub(b))
 }
 
 #[inline(always)]
 fn clamp_add_sub_half_u8(a: u8, b: u8) -> u8 {
-    let ia = i32::from(a);
-    // RFC 9649 §3.5.1: integer division truncating toward zero (not `>> 1`).
-    (ia + (ia - i32::from(b)) / 2).clamp(0, 255) as u8
+    // RFC 9649 §3.5.1: `clamp(a + trunc((a - b) / 2), 0, 255)`.
+    a.saturating_add(a.saturating_sub(b) >> 1)
+        .saturating_sub(b.saturating_sub(a) >> 1)
 }
 
 #[inline(always)]
@@ -1318,14 +1444,120 @@ fn apply_predictor_run(
         5 => run!(5),
         6 => run!(6),
         7 => run!(7),
-        8 => run!(8),
-        9 => run!(9),
+        8 => {
+            let n = c_slice.len();
+            for (d, (&tl, &t)) in c_slice
+                .iter_mut()
+                .zip(p_slice[..n].iter().zip(&p_slice[1..n + 1]))
+            {
+                *d = add_px(*d, avg2_px(tl, t));
+            }
+            l = c_slice[n - 1];
+        }
+        9 => {
+            let n = c_slice.len();
+            for (d, (&t, &tr)) in c_slice
+                .iter_mut()
+                .zip(p_slice[1..n + 1].iter().zip(&p_slice[2..n + 2]))
+            {
+                *d = add_px(*d, avg2_px(t, tr));
+            }
+            l = c_slice[n - 1];
+        }
         10 => run!(10),
         11 => run!(11),
-        12 => run!(12),
-        _ => run!(13),
+        12 => {
+            let n = c_slice.len();
+            for (d, (&tl, &t)) in c_slice
+                .iter_mut()
+                .zip(p_slice[..n].iter().zip(&p_slice[1..n + 1]))
+            {
+                let dv = *d;
+                l = [
+                    dv[0].wrapping_add(clamp_add_sub_full_u8(l[0], t[0], tl[0])),
+                    dv[1].wrapping_add(clamp_add_sub_full_u8(l[1], t[1], tl[1])),
+                    dv[2].wrapping_add(clamp_add_sub_full_u8(l[2], t[2], tl[2])),
+                    dv[3].wrapping_add(clamp_add_sub_full_u8(l[3], t[3], tl[3])),
+                ];
+                *d = l;
+            }
+        }
+        _ => {
+            let n = c_slice.len();
+            for (d, (&tl, &t)) in c_slice
+                .iter_mut()
+                .zip(p_slice[..n].iter().zip(&p_slice[1..n + 1]))
+            {
+                let dv = *d;
+                let a0 = ((u16::from(l[0]) + u16::from(t[0])) >> 1) as u8;
+                let a1 = ((u16::from(l[1]) + u16::from(t[1])) >> 1) as u8;
+                let a2 = ((u16::from(l[2]) + u16::from(t[2])) >> 1) as u8;
+                let a3 = ((u16::from(l[3]) + u16::from(t[3])) >> 1) as u8;
+                l = [
+                    dv[0].wrapping_add(clamp_add_sub_half_u8(a0, tl[0])),
+                    dv[1].wrapping_add(clamp_add_sub_half_u8(a1, tl[1])),
+                    dv[2].wrapping_add(clamp_add_sub_half_u8(a2, tl[2])),
+                    dv[3].wrapping_add(clamp_add_sub_half_u8(a3, tl[3])),
+                ];
+                *d = l;
+            }
+        }
     }
     l
+}
+
+fn inverse_predictor_row(
+    prev: &[[u8; 4]],
+    cur: &mut [[u8; 4]],
+    bits: u32,
+    tw: usize,
+    mode_row: &[u8],
+    use_simd: bool,
+) {
+    let width = cur.len();
+    // Leftmost pixel uses T.
+    let first = add_px(cur[0], prev[0]);
+    cur[0] = first;
+    if width == 1 {
+        return;
+    }
+    let block_w = 1usize << bits;
+    let interior_end = width - 1;
+    let mut l = first;
+    let mut x = 1usize;
+    while x < interior_end {
+        let mut bx = x >> bits;
+        let mode = mode_row[bx];
+        while bx + 1 < tw && mode_row[bx + 1] == mode {
+            bx += 1;
+        }
+        let x_end = ((bx + 1) * block_w).min(interior_end);
+        #[cfg(feature = "simd")]
+        if use_simd {
+            l = libimg_simd::vp8l_predictor_run(
+                mode,
+                &prev[x - 1..x_end + 1],
+                &mut cur[x..x_end],
+                l,
+            );
+            x = x_end;
+            continue;
+        }
+        #[cfg(not(feature = "simd"))]
+        let _ = use_simd;
+        l = apply_predictor_run(mode, prev, cur, x, x_end, l);
+        x = x_end;
+    }
+    // RFC 9649 §3.5.1: rightmost pixel uses `cur[0]` as TR.
+    let last_mode = mode_row[interior_end >> bits];
+    let pred = predict_pixel(
+        last_mode,
+        l,
+        prev[interior_end],
+        prev[interior_end - 1],
+        first,
+    );
+    cur[interior_end] = add_px(cur[interior_end], pred);
 }
 
 fn inverse_predictor(
@@ -1335,6 +1567,7 @@ fn inverse_predictor(
     bits: u32,
     tw: usize,
     modes: &[u8],
+    use_simd: bool,
 ) {
     // Top-left pixel uses 0xff000000 ARGB; rest of top row uses L.
     px[0][3] = px[0][3].wrapping_add(255);
@@ -1344,43 +1577,51 @@ fn inverse_predictor(
         *p = left;
     }
 
-    let block_mask = (1usize << bits) - 1;
-    let interior_end = width - 1;
     for y in 1..height {
         let (before, rest) = px.split_at_mut(y * width);
         let prev = &before[(y - 1) * width..y * width];
         let cur = &mut rest[..width];
-        // Leftmost pixel uses T.
-        let first = add_px(cur[0], prev[0]);
-        cur[0] = first;
-        if width == 1 {
-            continue;
-        }
         let mode_row = &modes[(y >> bits) * tw..];
-        let mut l = first;
-        let mut x = 1usize;
-        while x < interior_end {
-            let x_end = ((x | block_mask) + 1).min(interior_end);
-            let mode = mode_row[x >> bits];
-            l = apply_predictor_run(mode, prev, cur, x, x_end, l);
-            x = x_end;
-        }
-        // RFC 9649 §3.5.1: rightmost pixel uses `cur[0]` as TR.
-        let last_mode = mode_row[interior_end >> bits];
-        let pred = predict_pixel(
-            last_mode,
-            l,
-            prev[interior_end],
-            prev[interior_end - 1],
-            first,
-        );
-        cur[interior_end] = add_px(cur[interior_end], pred);
+        inverse_predictor_row(prev, cur, bits, tw, mode_row, use_simd);
     }
 }
 
 #[inline(always)]
-fn color_transform_delta(t: i8, c: u8) -> u8 {
-    ((i32::from(t) * i32::from(c as i8)) >> 5) as u8
+fn color_transform_delta(t: i16, c: u8) -> u8 {
+    ((t * i16::from(c as i8)) >> 5) as u8
+}
+
+#[inline]
+fn inverse_color_row(row: &mut [[u8; 4]], block_w: usize, t_row: &[[u8; 4]], use_simd: bool) {
+    for (bx, chunk) in row.chunks_mut(block_w).enumerate() {
+        let cte = t_row[bx];
+        // RFC 9649 §3.5.2: R = red_to_blue, G = green_to_blue, B = green_to_red.
+        let r2b = cte[0] as i8;
+        let g2b = cte[1] as i8;
+        let g2r = cte[2] as i8;
+        if r2b == 0 && g2b == 0 && g2r == 0 {
+            continue;
+        }
+        #[cfg(feature = "simd")]
+        if use_simd {
+            libimg_simd::vp8l_inverse_color_run(chunk, r2b, g2b, g2r);
+            continue;
+        }
+        #[cfg(not(feature = "simd"))]
+        let _ = use_simd;
+        let r2b = i16::from(r2b);
+        let g2b = i16::from(g2b);
+        let g2r = i16::from(g2r);
+        for p in chunk {
+            let g = p[1];
+            let nr = p[0].wrapping_add(color_transform_delta(g2r, g));
+            let nb = p[2]
+                .wrapping_add(color_transform_delta(g2b, g))
+                .wrapping_add(color_transform_delta(r2b, nr));
+            p[0] = nr;
+            p[2] = nb;
+        }
+    }
 }
 
 fn inverse_color(
@@ -1390,32 +1631,38 @@ fn inverse_color(
     bits: u32,
     tw: usize,
     data: &[[u8; 4]],
+    use_simd: bool,
 ) {
     let block_w = 1usize << bits;
     for y in 0..height {
         let row = &mut px[y * width..(y + 1) * width];
         let t_row = &data[(y >> bits) * tw..];
-        for (bx, chunk) in row.chunks_mut(block_w).enumerate() {
-            let cte = t_row[bx];
-            // RFC 9649 §3.5.2: R = red_to_blue, G = green_to_blue, B = green_to_red.
-            let r2b = cte[0] as i8;
-            let g2b = cte[1] as i8;
-            let g2r = cte[2] as i8;
-            for p in chunk {
-                let g = p[1];
-                let nr = p[0].wrapping_add(color_transform_delta(g2r, g));
-                let nb = p[2]
-                    .wrapping_add(color_transform_delta(g2b, g))
-                    .wrapping_add(color_transform_delta(r2b, nr));
-                p[0] = nr;
-                p[2] = nb;
-            }
-        }
+        inverse_color_row(row, block_w, t_row, use_simd);
     }
 }
 
-fn inverse_subtract_green(px: &mut [[u8; 4]]) {
-    for p in px {
+#[inline]
+fn inverse_subtract_green(px: &mut [[u8; 4]], use_simd: bool) {
+    #[cfg(feature = "simd")]
+    if use_simd {
+        libimg_simd::vp8l_subtract_green(px);
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = use_simd;
+    let (pairs, tail) = px.as_chunks_mut::<2>();
+    for pair in pairs {
+        let flat = pair.as_flattened_mut();
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(flat);
+        let v = u64::from_le_bytes(raw);
+        let g = v & 0x0000_ff00_0000_ff00;
+        let rb_add = (g >> 8) | (g << 8);
+        let rb = (v & 0x00ff_00ff_00ff_00ff).wrapping_add(rb_add) & 0x00ff_00ff_00ff_00ff;
+        let out = rb | (v & 0xff00_ff00_ff00_ff00);
+        flat.copy_from_slice(&out.to_le_bytes());
+    }
+    for p in tail {
         let g = p[1];
         p[0] = p[0].wrapping_add(g);
         p[2] = p[2].wrapping_add(g);
@@ -1628,19 +1875,87 @@ fn decode_vp8l_stream_inner(
         offset,
     )?;
 
+    #[cfg(feature = "simd")]
+    let use_simd = live.simd && libimg_simd::has_hw_webp();
+    #[cfg(not(feature = "simd"))]
+    let use_simd = {
+        let _ = live.simd;
+        false
+    };
+
+    // Row-pipeline the common `[SubtractGreen, Predictor, Color]` stack
+    // (inverse: Color -> Predictor -> SubtractGreen) so rows stay hot in L1.
+    if let [
+        Some(Transform::SubtractGreen),
+        Some(Transform::Predictor {
+            bits: p_bits,
+            tw: p_tw,
+            modes,
+        }),
+        Some(Transform::Color {
+            bits: c_bits,
+            tw: c_tw,
+            data,
+        }),
+    ] = &transforms[..num_transforms]
+    {
+        let c_bw = 1usize << *c_bits;
+        let active = &mut px[..cur_w * height];
+        inverse_color_row(&mut active[..cur_w], c_bw, data, use_simd);
+        active[0][3] = active[0][3].wrapping_add(255);
+        let mut left = active[0];
+        for p in &mut active[1..cur_w] {
+            left = add_px(*p, left);
+            *p = left;
+        }
+        for y in 1..height {
+            let (before, rest) = active.split_at_mut(y * cur_w);
+            let prev = &mut before[(y - 1) * cur_w..y * cur_w];
+            let cur = &mut rest[..cur_w];
+            inverse_color_row(cur, c_bw, &data[(y >> *c_bits) * *c_tw..], use_simd);
+            inverse_predictor_row(
+                prev,
+                cur,
+                *p_bits,
+                *p_tw,
+                &modes[(y >> *p_bits) * *p_tw..],
+                use_simd,
+            );
+            inverse_subtract_green(prev, use_simd);
+        }
+        inverse_subtract_green(&mut active[(height - 1) * cur_w..], use_simd);
+        return Ok(());
+    }
+
     for slot in transforms[..num_transforms].iter().rev() {
         let Some(tf) = slot else {
             continue;
         };
         match tf {
             Transform::Predictor { bits, tw, modes } => {
-                inverse_predictor(&mut px[..cur_w * height], cur_w, height, *bits, *tw, modes);
+                inverse_predictor(
+                    &mut px[..cur_w * height],
+                    cur_w,
+                    height,
+                    *bits,
+                    *tw,
+                    modes,
+                    use_simd,
+                );
             }
             Transform::Color { bits, tw, data } => {
-                inverse_color(&mut px[..cur_w * height], cur_w, height, *bits, *tw, data);
+                inverse_color(
+                    &mut px[..cur_w * height],
+                    cur_w,
+                    height,
+                    *bits,
+                    *tw,
+                    data,
+                    use_simd,
+                );
             }
             Transform::SubtractGreen => {
-                inverse_subtract_green(&mut px[..cur_w * height]);
+                inverse_subtract_green(&mut px[..cur_w * height], use_simd);
             }
             Transform::ColorIndexing {
                 orig_w,

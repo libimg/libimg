@@ -41,11 +41,24 @@ const WEBP_MAX_DELAY_MS: u32 = 0x00FF_FFFF;
 pub(super) struct LiveBudget<'a> {
     budget: &'a ResourceBudget,
     live: u64,
+    pub(super) simd: bool,
 }
 
 impl<'a> LiveBudget<'a> {
     fn new(budget: &'a ResourceBudget) -> Self {
-        Self { budget, live: 0 }
+        Self {
+            budget,
+            live: 0,
+            simd: false,
+        }
+    }
+
+    fn with_simd(budget: &'a ResourceBudget, simd: bool) -> Self {
+        Self {
+            budget,
+            live: 0,
+            simd,
+        }
     }
 
     #[inline]
@@ -747,11 +760,36 @@ fn rgba_canvas_bytes(width: u32, height: u32) -> ImgResult<usize> {
         })
 }
 
-fn compact_rgba_to_rgb(buf: &mut Vec<u8>) {
+fn compact_rgba_to_rgb(buf: &mut Vec<u8>, simd: bool) {
+    #[cfg(feature = "simd")]
+    if simd && libimg_simd::has_hw_webp() {
+        let new_len = libimg_simd::rgba_to_rgb_compact(buf);
+        buf.truncate(new_len);
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = simd;
+
     let pixels = buf.len() / 4;
-    for i in 0..pixels {
+    let mut i = 0usize;
+    while i + 4 <= pixels {
         let s = i * 4;
         let d = i * 3;
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&buf[s..s + 16]);
+        let p0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) & 0x00ff_ffff;
+        let p1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) & 0x00ff_ffff;
+        let p2 = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) & 0x00ff_ffff;
+        let p3 = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) & 0x00ff_ffff;
+        let lo = u64::from(p0) | (u64::from(p1) << 24) | (u64::from(p2) << 48);
+        let hi = (p2 >> 16) | (p3 << 8);
+        buf[d..d + 8].copy_from_slice(&lo.to_le_bytes());
+        buf[d + 8..d + 12].copy_from_slice(&hi.to_le_bytes());
+        i += 4;
+    }
+    for j in i..pixels {
+        let s = j * 4;
+        let d = j * 3;
         let (r, g, b) = (buf[s], buf[s + 1], buf[s + 2]);
         buf[d] = r;
         buf[d + 1] = g;
@@ -920,8 +958,9 @@ fn decode_still(
     alph: Option<AlphaChunk<'_>>,
     image: FrameBitstream<'_>,
     budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
-    let mut live = LiveBudget::new(budget);
+    let mut live = LiveBudget::with_simd(budget, simd_enabled);
     let spec = build_spec(parsed, budget, &mut live)?;
     let out_bytes = spec.buffer_bytes()?;
     let dims = (parsed.width, parsed.height);
@@ -950,7 +989,7 @@ fn decode_still(
                     })?;
                 let mut buf = live.alloc_filled(rgba_bytes, 0u8)?;
                 decode_vp8l_stream(&payload[5..], offset + 5, dims, &mut buf, &mut live)?;
-                compact_rgba_to_rgb(&mut buf);
+                compact_rgba_to_rgb(&mut buf, simd_enabled);
                 buf
             }
         }
@@ -963,13 +1002,14 @@ fn decode_still(
 /// gated by [`preflight::check_container_preflight`] (`B1–B10`) and [`ResourceBudget`].
 pub fn decode_webp(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
-    decode_webp_preflighted(src, budget, &report)
+    decode_webp_preflighted(src, budget, &report, false)
 }
 
 pub(crate) fn decode_webp_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &PreflightReport,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Webp {
         return Err(ImgError::malformed(
@@ -980,11 +1020,13 @@ pub(crate) fn decode_webp_preflighted(
 
     let parsed = parse_container(src, budget)?;
     match &parsed.body {
-        ContainerBody::Still { alph, image } => decode_still(&parsed, *alph, *image, budget),
+        ContainerBody::Still { alph, image } => {
+            decode_still(&parsed, *alph, *image, budget, simd_enabled)
+        }
         ContainerBody::Animated {
             bg_rgba, frames, ..
         } => {
-            let mut live = LiveBudget::new(budget);
+            let mut live = LiveBudget::with_simd(budget, simd_enabled);
             let spec = build_spec(&parsed, budget, &mut live)?;
             let out_bytes = spec.buffer_bytes_u64()?;
             let canvas_bytes = rgba_canvas_bytes(parsed.width, parsed.height)?;
@@ -999,7 +1041,7 @@ pub(crate) fn decode_webp_preflighted(
                 &mut live,
             )?;
             if !parsed.has_alpha {
-                compact_rgba_to_rgb(&mut canvas);
+                compact_rgba_to_rgb(&mut canvas, simd_enabled);
             }
             DecodedImage::new(spec, webp_capabilities(out_bytes), canvas)
         }
@@ -1033,7 +1075,7 @@ pub(crate) fn decode_webp_sequence(
     let parsed = parse_container(src, budget)?;
     let (bg_rgba, loop_count, anmf_frames) = match &parsed.body {
         ContainerBody::Still { alph, image } => {
-            let img = decode_still(&parsed, *alph, *image, budget)?;
+            let img = decode_still(&parsed, *alph, *image, budget, false)?;
             return Ok(ImageSequence::from_frames(vec![ImageFrame::new(img)])?
                 .with_loop_count(LoopCount::ONCE));
         }
@@ -1078,7 +1120,7 @@ pub(crate) fn decode_webp_sequence(
         let frame_buf = if is_last {
             let mut buf = std::mem::take(&mut canvas);
             if !parsed.has_alpha {
-                compact_rgba_to_rgb(&mut buf);
+                compact_rgba_to_rgb(&mut buf, false);
             }
             buf
         } else {

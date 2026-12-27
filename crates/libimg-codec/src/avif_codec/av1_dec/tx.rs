@@ -88,7 +88,7 @@ pub(super) fn get_plane_quant(
     (dc, ac)
 }
 
-#[inline]
+#[inline(always)]
 fn clamp_r(v: i64, r: u32) -> i32 {
     let hi = (1i64 << (r - 1)) - 1;
     let lo = -(1i64 << (r - 1));
@@ -99,14 +99,14 @@ fn clamp_r(v: i64, r: u32) -> i32 {
 ///
 /// Conforming bitstreams keep outputs within `r` signed bits; clamping in `i64`
 /// is a no-op on valid streams and prevents overflow on malformed inputs.
-#[inline]
+#[inline(always)]
 fn bf(buf: &mut [i32], a: usize, b: usize, angle: i32, flip: bool, r: u32) {
     let ta = i64::from(buf[a]);
     let tb = i64::from(buf[b]);
     let c = cos128(angle);
     let s = sin128(angle);
-    let x = clamp_r(round2_i64_wide(ta * c - tb * s, 12), r);
-    let y = clamp_r(round2_i64_wide(ta * s + tb * c, 12), r);
+    let x = clamp_r((ta * c - tb * s + 2048) >> 12, r);
+    let y = clamp_r((ta * s + tb * c + 2048) >> 12, r);
     if flip {
         buf[a] = y;
         buf[b] = x;
@@ -117,7 +117,7 @@ fn bf(buf: &mut [i32], a: usize, b: usize, angle: i32, flip: bool, r: u32) {
 }
 
 /// AV1 §7.13.2.1 `H(a, b, flip, r)`.
-#[inline]
+#[inline(always)]
 fn hd(buf: &mut [i32], a: usize, b: usize, flip: bool, r: u32) {
     let (i, j) = if flip { (b, a) } else { (a, b) };
     let x = i64::from(buf[i]);
@@ -126,14 +126,60 @@ fn hd(buf: &mut [i32], a: usize, b: usize, flip: bool, r: u32) {
     buf[j] = clamp_r(x - y, r);
 }
 
+#[inline(always)]
+fn idct_dc(dc: i32, r: u32) -> i32 {
+    // `cos128(32) == sin128(32) == 2896`; all subsequent `H` stages add/sub 0.
+    clamp_r((i64::from(dc) * 2896 + 2048) >> 12, r)
+}
+
+#[inline(always)]
+fn idct4(buf: &mut [i32], r: u32) {
+    let mut b = [buf[0], buf[2], buf[1], buf[3]];
+    bf(&mut b, 0, 1, 32, true, r);
+    bf(&mut b, 2, 3, 48, false, r);
+    hd(&mut b, 0, 3, false, r);
+    hd(&mut b, 1, 2, false, r);
+    buf[..4].copy_from_slice(&b);
+}
+
+#[inline(always)]
+fn idct8(buf: &mut [i32], r: u32) {
+    let mut b = [
+        buf[0], buf[4], buf[2], buf[6], buf[1], buf[5], buf[3], buf[7],
+    ];
+    bf(&mut b, 4, 7, 56, false, r);
+    bf(&mut b, 5, 6, 24, false, r);
+    bf(&mut b, 0, 1, 32, true, r);
+    bf(&mut b, 2, 3, 48, false, r);
+    hd(&mut b, 4, 5, false, r);
+    hd(&mut b, 6, 7, true, r);
+    hd(&mut b, 0, 3, false, r);
+    hd(&mut b, 1, 2, false, r);
+    bf(&mut b, 6, 5, 32, true, r);
+    hd(&mut b, 0, 7, false, r);
+    hd(&mut b, 1, 6, false, r);
+    hd(&mut b, 2, 5, false, r);
+    hd(&mut b, 3, 4, false, r);
+    buf[..8].copy_from_slice(&b);
+}
+
 /// AV1 §7.13.2.3 inverse DCT for `n` in `2..=6` (`len = 1 << n`).
-fn idct(buf: &mut [i32], n: usize, r: u32) {
-    let len = 1usize << n;
-    let mut copy = [0i32; 64];
-    copy[..len].copy_from_slice(&buf[..len]);
-    for i in 0..len {
-        buf[i] = copy[brev(n, i)];
+#[inline]
+fn idct(out: &mut [i32], n: usize, r: u32) {
+    if n == 2 {
+        idct4(out, r);
+        return;
     }
+    if n == 3 {
+        idct8(out, r);
+        return;
+    }
+    let len = 1usize << n;
+    let mut work = [0i32; 64];
+    for (i, &v) in out[..len].iter().enumerate() {
+        work[brev(n, i) & 63] = v;
+    }
+    let buf = &mut work;
     if n == 6 {
         for i in 0..16 {
             bf(buf, 32 + i, 63 - i, 63 - 4 * (brev(4, i) as i32), false, r);
@@ -328,6 +374,7 @@ fn idct(buf: &mut [i32], n: usize, r: u32) {
             hd(buf, i, 63 - i, false, r);
         }
     }
+    out[..len].copy_from_slice(&buf[..len]);
 }
 
 #[inline]
@@ -498,9 +545,16 @@ fn iidtx(buf: &mut [i32], n: usize) {
 }
 
 #[inline]
-fn inv_1d(buf: &mut [i32], kind: Tx1d, n: usize, r: u32) {
+fn inv_1d(buf: &mut [i32], kind: Tx1d, n: usize, r: u32, nz_len: usize) {
     match kind {
-        Tx1d::Dct => idct(buf, n, r),
+        Tx1d::Dct => {
+            if nz_len <= 1 {
+                let v = idct_dc(buf[0], r);
+                buf[..1usize << n].fill(v);
+            } else {
+                idct(buf, n, r);
+            }
+        }
         Tx1d::Adst => match n {
             2 => iadst4(buf, r),
             3 => iadst8(buf, r),
@@ -605,10 +659,10 @@ pub(super) fn reconstruct(
         return;
     }
 
-    let dq_denom = match p.tx_sz {
-        TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 2,
-        TX_64X64 | TX_32X64 | TX_64X32 => 4,
-        _ => 1,
+    let dq_shift = match p.tx_sz {
+        TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 1u32,
+        TX_64X64 | TX_32X64 | TX_64X32 => 2u32,
+        _ => 0u32,
     };
     let use_qm = p.using_qmatrix && p.tx_type < IDTX && p.qm_level < 15;
     let qm_off = usize::from(t::QM_OFFSET[txi]);
@@ -626,17 +680,17 @@ pub(super) fn reconstruct(
     let mut line = [0i32; 64];
     let mut any_nonzero = false;
     let mut max_nz_row = 0usize;
-    res[..w * h].fill(0);
+    let mut row0_dc_only = false;
 
     for i in 0..th {
-        let mut row_nz = false;
         let q_row = &quant[i * tw..(i + 1) * tw];
+        let mut row_nz_len = 0usize;
         for (j, &qv) in q_row.iter().enumerate() {
             if qv == 0 {
                 line[j] = 0;
                 continue;
             }
-            row_nz = true;
+            row_nz_len = j + 1;
             let q = if i == 0 && j == 0 { p.dc_q } else { p.ac_q };
             let q2 = if let Some(qm) = qm_slice {
                 round2_i32(q * i32::from(qm[qm_off + i * tw + j]), 5)
@@ -644,23 +698,29 @@ pub(super) fn reconstruct(
                 q
             };
             let dq = i64::from(qv) * i64::from(q2);
-            let mag = (dq.unsigned_abs() & 0xFF_FFFF) as i32;
-            let dq2 = (if dq < 0 { -mag } else { mag }) / dq_denom;
+            let mag = ((dq.unsigned_abs() & 0xFF_FFFF) as i32) >> dq_shift;
+            let dq2 = if dq < 0 { -mag } else { mag };
             let mut v = dq2.clamp(-dq_lim, dq_lim - 1);
             if rect_scale {
-                v = round2_i64_wide(i64::from(v) * 2896, 12) as i32;
+                v = ((i64::from(v) * 2896 + 2048) >> 12) as i32;
             }
             line[j] = v;
         }
-        if !row_nz {
+        if row_nz_len == 0 {
             continue;
         }
-        any_nonzero = true;
+        if !any_nonzero {
+            res[..w * h].fill(0);
+            any_nonzero = true;
+            if i == 0 && row_nz_len == 1 {
+                row0_dc_only = true;
+            }
+        }
         max_nz_row = i + 1;
         if tw < w {
             line[tw..w].fill(0);
         }
-        inv_1d(&mut line[..w], row_kind, log2_w, row_clamp);
+        inv_1d(&mut line[..w], row_kind, log2_w, row_clamp, row_nz_len);
         for (j, &v) in line[..w].iter().enumerate() {
             let rv = round2_i64_wide(i64::from(v), row_shift) as i32;
             res[j * h + i] = rv.clamp(col_lo, col_hi);
@@ -671,13 +731,49 @@ pub(super) fn reconstruct(
         return;
     }
 
+    // Whole-block DC-only fast path for `DCT_DCT` (and flipped DCT).
+    if max_nz_row == 1
+        && row0_dc_only
+        && matches!(row_kind, Tx1d::Dct)
+        && matches!(col_kind, Tx1d::Dct)
+    {
+        let r = (idct_dc(res[0], col_clamp) + 8) >> 4;
+        if r == 0 {
+            return;
+        }
+        match plane {
+            Samples::Eight(dst) => {
+                for i in 0..h {
+                    let row = &mut dst[(p.y + i) * p.stride + p.x..(p.y + i) * p.stride + p.x + w];
+                    for px in row {
+                        *px = (i32::from(*px) + r).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            Samples::High(dst) => {
+                let max_v = (1i32 << bd) - 1;
+                for i in 0..h {
+                    let row = &mut dst[(p.y + i) * p.stride + p.x..(p.y + i) * p.stride + p.x + w];
+                    for px in row {
+                        *px = (i32::from(*px) + r).clamp(0, max_v) as u16;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     // Column transforms in-place on res[j * h .. (j + 1) * h], then add to plane.
     for j in 0..w {
         let col = &mut res[j * h..(j + 1) * h];
-        if col[..max_nz_row].iter().all(|&v| v == 0) {
+        let mut col_nz_len = max_nz_row;
+        while col_nz_len > 0 && col[col_nz_len - 1] == 0 {
+            col_nz_len -= 1;
+        }
+        if col_nz_len == 0 {
             continue;
         }
-        inv_1d(col, col_kind, log2_h, col_clamp);
+        inv_1d(col, col_kind, log2_h, col_clamp, col_nz_len);
         let xx = if flip_lr { w - j - 1 } else { j };
         let px = p.x + xx;
         match plane {
@@ -685,8 +781,8 @@ pub(super) fn reconstruct(
                 for (i, &v) in col.iter().enumerate() {
                     let yy = if flip_ud { h - i - 1 } else { i };
                     let idx = (p.y + yy) * p.stride + px;
-                    let r = round2_i64_wide(i64::from(v), 4) as i32;
-                    dst[idx] = (i32::from(dst[idx]).saturating_add(r)).clamp(0, 255) as u8;
+                    let r = (v + 8) >> 4;
+                    dst[idx] = (i32::from(dst[idx]) + r).clamp(0, 255) as u8;
                 }
             }
             Samples::High(dst) => {
@@ -694,8 +790,8 @@ pub(super) fn reconstruct(
                 for (i, &v) in col.iter().enumerate() {
                     let yy = if flip_ud { h - i - 1 } else { i };
                     let idx = (p.y + yy) * p.stride + px;
-                    let r = round2_i64_wide(i64::from(v), 4) as i32;
-                    dst[idx] = (i32::from(dst[idx]).saturating_add(r)).clamp(0, max_v) as u16;
+                    let r = (v + 8) >> 4;
+                    dst[idx] = (i32::from(dst[idx]) + r).clamp(0, max_v) as u16;
                 }
             }
         }

@@ -22,8 +22,12 @@ const LONG_ZEROCODE_RUN: u32 = 63;
 const SHORTEST_LONG_RUN: u32 = 2 + LONG_ZEROCODE_RUN - SHORT_ZEROCODE_RUN;
 const LONGEST_LONG_RUN: u32 = 255 + SHORTEST_LONG_RUN;
 
-const FAST_BITS: usize = 14;
+const FAST_BITS: usize = 12;
 const FAST_SIZE: usize = 1 << FAST_BITS;
+/// Marker bit set in `HufDecodeScratch::fast` for empty/long (`> FAST_BITS`)
+/// slots and for the `rlc` (`i_max`) pseudo-symbol so the 4x unrolled decode
+/// loop can test all four entries with a single bitwise OR.
+const FAST_SPECIAL: u32 = 1u32 << 31;
 
 /// Reusable, [`LiveBudget`]-accounted scratch buffers for OpenEXR Huffman decoding.
 #[derive(Default)]
@@ -32,7 +36,8 @@ pub(super) struct HufDecodeScratch {
     active: Vec<u32>,
     /// Active symbols grouped by code length (ascending symbol within each length).
     symbols: Vec<u32>,
-    /// Optional 14-bit primary lookup table: `(sym << 8) | len`, or `0` for
+    /// Optional 12-bit primary lookup table: `(sym << 8) | len` (with
+    /// `FAST_SPECIAL` set on `rlc`), or `FAST_SPECIAL` for
     /// codes longer than `FAST_BITS` (or unassigned prefixes).
     fast: Vec<u32>,
 }
@@ -324,7 +329,7 @@ pub(super) fn huf_decompress(
         c = end >> 1;
     }
 
-    // Use the 14-bit acceleration table when already allocated or when the
+    // Use the 12-bit acceleration table when already allocated or when the
     // output is non-trivial and the remaining budget covers both `fast` and
     // the worst-case `symbols` buffer (so the optional LUT never starves decode).
     let fast_bytes = (FAST_SIZE * core::mem::size_of::<u32>()) as u64;
@@ -350,8 +355,9 @@ pub(super) fn huf_decompress(
     }
     live.ensure_len(&mut scratch.symbols, slow_total, 0)?;
 
+    let rlc = i_max;
     if use_fast {
-        scratch.fast.fill(0);
+        scratch.fast.fill(FAST_SPECIAL);
         let mut next_code = [0u64; FAST_BITS + 1];
         next_code[1..=FAST_BITS].copy_from_slice(&base[1..=FAST_BITS]);
         for &packed in &scratch.active {
@@ -362,7 +368,12 @@ pub(super) fn huf_decompress(
                 let shift = FAST_BITS - len;
                 let start = code << shift;
                 let span_len = 1usize << shift;
-                scratch.fast[start..start + span_len].fill(packed);
+                let val = if (packed >> 8) == rlc {
+                    packed | FAST_SPECIAL
+                } else {
+                    packed
+                };
+                scratch.fast[start..start + span_len].fill(val);
             } else {
                 let dst = cursor[len];
                 scratch.symbols[dst] = packed >> 8;
@@ -387,42 +398,92 @@ pub(super) fn huf_decompress(
         use_fast,
     };
 
-    let rlc = i_max;
     let out_len = out.len();
     let mut out_pos = 0usize;
     let mut bit_pos = 0u64;
 
-    if table.use_fast && data.len() >= 9 && n_bits >= 66 {
-        let fast = &scratch.fast[..FAST_SIZE];
+    if table.use_fast
+        && data.len() >= 9
+        && n_bits >= 66
+        && let Ok(fast) = <&[u32; FAST_SIZE]>::try_from(&scratch.fast[..FAST_SIZE])
+    {
         let symbols = &scratch.symbols[..slow_total];
         // Guarantee `(bit_pos >> 3) + 9 <= data.len()` and at least 66 bits
-        // remain (covers max 58-bit code + 8-bit RLE repeat count).
+        // remain (covers max 58-bit code + 8-bit RLE repeat count, as well as
+        // 4 x `FAST_BITS` = 48 <= 57 valid bits in a single shifted `u64`).
         let fast_bit_limit = n_bits.saturating_sub(66).min(((data.len() - 9) as u64) * 8);
-        while bit_pos <= fast_bit_limit && out_pos < out_len {
+        let fast_out_limit = out_len.saturating_sub(3);
+        const SHIFT: usize = 64 - FAST_BITS;
+        while bit_pos <= fast_bit_limit && out_pos < fast_out_limit {
             let byte_pos = (bit_pos >> 3) as usize;
             let bit_off = (bit_pos & 7) as u32;
             let mut arr = [0u8; 8];
             arr.copy_from_slice(&data[byte_pos..byte_pos + 8]);
-            let lj = u64::from_be_bytes(arr) << bit_off;
-            let entry = fast[(lj >> (64 - FAST_BITS)) as usize];
-            if entry != 0 {
-                let len = entry & 0xFF;
-                let s = entry >> 8;
-                bit_pos += u64::from(len);
-                if s != rlc {
-                    out[out_pos] = s as u16;
+            let lj0 = u64::from_be_bytes(arr) << bit_off;
+
+            // `lj0` holds `64 - bit_off >= 57` valid MSB-first bits; four
+            // `<= 12`-bit primary codes consume at most 48 bits, so all four
+            // lookups stay inside `lj0`. Low 6 bits of every entry hold `len`
+            // (`0` for empty/long, `1..=12` for valid primary codes).
+            let e0 = fast[(lj0 >> SHIFT) as usize];
+            let lj1 = lj0.wrapping_shl(e0);
+            let e1 = fast[(lj1 >> SHIFT) as usize];
+            let lj2 = lj1.wrapping_shl(e1);
+            let e2 = fast[(lj2 >> SHIFT) as usize];
+            let lj3 = lj2.wrapping_shl(e2);
+            let e3 = fast[(lj3 >> SHIFT) as usize];
+            if ((e0 | e1 | e2 | e3) & FAST_SPECIAL) == 0 {
+                let dst = &mut out[out_pos..out_pos + 4];
+                dst[0] = (e0 >> 8) as u16;
+                dst[1] = (e1 >> 8) as u16;
+                dst[2] = (e2 >> 8) as u16;
+                dst[3] = (e3 >> 8) as u16;
+                out_pos += 4;
+                bit_pos += u64::from((e0 & 0x3F) + (e1 & 0x3F) + (e2 & 0x3F) + (e3 & 0x3F));
+                continue;
+            }
+
+            // Emit any leading non-special symbols, then resolve the first
+            // special entry (either primary `rlc` or a `> FAST_BITS` code).
+            let mut entry = e0;
+            if (entry & FAST_SPECIAL) == 0 {
+                out[out_pos] = (entry >> 8) as u16;
+                out_pos += 1;
+                bit_pos += u64::from(entry & 0x3F);
+                entry = e1;
+                if (entry & FAST_SPECIAL) == 0 {
+                    out[out_pos] = (entry >> 8) as u16;
                     out_pos += 1;
-                } else {
-                    let repeat = ((lj >> (64 - len - 8)) & 0xFF) as usize;
-                    bit_pos += 8;
-                    emit_rle(out, &mut out_pos, repeat)?;
+                    bit_pos += u64::from(entry & 0x3F);
+                    entry = e2;
+                    if (entry & FAST_SPECIAL) == 0 {
+                        out[out_pos] = (entry >> 8) as u16;
+                        out_pos += 1;
+                        bit_pos += u64::from(entry & 0x3F);
+                        entry = e3;
+                    }
                 }
+            }
+            if entry != FAST_SPECIAL {
+                // Primary `rlc` symbol: at most 36 + 12 + 8 = 56 <= 66 bits consumed.
+                let len = entry & 0x3F;
+                bit_pos += u64::from(len);
+                let repeat = (peek_64_safe(data, bit_pos, n_bits) >> 56) as usize;
+                bit_pos += 8;
+                emit_rle(out, &mut out_pos, repeat)?;
             } else {
-                let lj_full = if bit_off != 0 {
-                    lj | (u64::from(data[byte_pos + 8]) >> (8 - bit_off))
-                } else {
-                    lj
-                };
+                // Re-check `fast_bit_limit` after advancing past up to 3 literals.
+                if bit_pos > fast_bit_limit {
+                    break;
+                }
+                let bp = (bit_pos >> 3) as usize;
+                let bo = (bit_pos & 7) as u32;
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&data[bp..bp + 8]);
+                let mut lj_full = u64::from_be_bytes(raw) << bo;
+                if bo != 0 {
+                    lj_full |= u64::from(data[bp + 8]) >> (8 - bo);
+                }
                 let (s, len) =
                     decode_slow(&table, symbols, lj_full, FAST_BITS + 1, n_bits - bit_pos)?;
                 bit_pos += u64::from(len);
@@ -444,7 +505,7 @@ pub(super) fn huf_decompress(
         let rem = n_bits - bit_pos;
         let lj = peek_64_safe(data, bit_pos, n_bits);
         let (s, len) = if table.use_fast {
-            let entry = scratch.fast[(lj >> (64 - FAST_BITS)) as usize];
+            let entry = scratch.fast[(lj >> (64 - FAST_BITS)) as usize] & !FAST_SPECIAL;
             if entry != 0 {
                 let l = entry & 0xFF;
                 if rem < u64::from(l) {

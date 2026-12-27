@@ -405,6 +405,10 @@ fn assert_vp8l_matches_oracle(webp: &[u8], lbl: &str) -> DecodedImage {
     };
     assert_eq!(dec.pixel_format(), want_fmt, "{lbl}: format");
     assert_eq!(dec.data, obuf, "{lbl}: pixel mismatch vs image-webp");
+    let dec_simd = libimg_codec::PreflightedBytes::check(webp, &budget)
+        .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Webp, true))
+        .unwrap_or_else(|e| panic!("{lbl}: decode_format_with_simd: {e}"));
+    assert_eq!(dec_simd.data, dec.data, "{lbl}: simd vs scalar mismatch");
     dec
 }
 

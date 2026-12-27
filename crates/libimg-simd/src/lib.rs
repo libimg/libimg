@@ -835,6 +835,50 @@ pub fn bayer_mhc_develop_row_rgba_f32_bytes(
     scalar::bayer_mhc_develop_row_rgba_f32_bytes(rows, dst, phase, matrix, clamp_output);
 }
 
+/// Return `true` when [`adler32_update`] dispatches to a hardware SIMD kernel on this host
+/// rather than the portable [`scalar`] fallback.
+#[inline]
+pub fn has_hw_adler32() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Return `true` when [`crc32_update`] dispatches to a hardware carryless-multiplication kernel
+/// (for inputs of at least 64 bytes) on this host rather than the portable [`scalar`] fallback.
+#[inline]
+pub fn has_hw_crc32() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Return `true` when [`png_unfilter_sub`], [`png_unfilter_up`], [`png_unfilter_avg`],
+/// [`png_unfilter_paeth`] (for supported `bpp`), and [`swap_u16_be_ne`] dispatch to hardware SIMD
+/// kernels on this host rather than the portable [`scalar`] fallback.
+#[inline]
+pub fn has_hw_png_unfilter() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Update a running RFC 1950 Adler-32 digest `(s2 << 16) | s1` with `data`.
 ///
 /// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
@@ -958,4 +1002,231 @@ pub fn png_unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
         }
     }
     scalar::png_unfilter_paeth(row, prev, bpp);
+}
+
+/// Return `true` when the JPEG kernels ([`jpeg_idct_8x8_t`], [`jpeg_idct_8x8_t_low4`],
+/// [`jpeg_ycbcr_to_rgb`], [`jpeg_upsample_h2v2`]) dispatch to hardware SIMD (AVX2) on this host.
+#[inline]
+pub fn has_hw_jpeg() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Compute an 8x8 ITU-T T.81 LLM `f32` inverse DCT on a transposed `block_t[col][row]`
+/// and write level-shifted `u8` samples into `out` with row stride `stride`.
+///
+/// No-op when `stride < 8` or `out.len() < 7 * stride + 8`. Dispatches to AVX2 on `x86_64`
+/// (without FMA contraction, preserving exact IEEE-754 parity with [`scalar`]).
+#[inline]
+pub fn jpeg_idct_8x8_t(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::jpeg_idct_8x8_t_avx2(block_t, out, stride) };
+            return;
+        }
+    }
+    scalar::jpeg_idct_8x8_t(block_t, out, stride);
+}
+
+/// Same as [`jpeg_idct_8x8_t`], reading only the top-left `block_t[0..4][0..4]` quadrant
+/// and treating all other coefficients as zero.
+#[inline]
+pub fn jpeg_idct_8x8_t_low4(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::jpeg_idct_8x8_t_low4_avx2(block_t, out, stride) };
+            return;
+        }
+    }
+    scalar::jpeg_idct_8x8_t_low4(block_t, out, stride);
+}
+
+/// Convert `n = min(y.len(), cb.len(), cr.len(), out.len() / 3)` planar ITU-T T.871
+/// YCbCr samples to interleaved RGB8 using exact Q16 fixed-point rounding.
+///
+/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn jpeg_ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::jpeg_ycbcr_to_rgb_avx2(y, cb, cr, out) };
+            return;
+        }
+    }
+    scalar::jpeg_ycbcr_to_rgb(y, cb, cr, out);
+}
+
+/// Centered 2x2 (`9:3:3:1` triangle) chroma upsampling of
+/// `in_w = min(near.len(), far.len(), out.len() / 2)` samples into `out[..in_w * 2]`.
+///
+/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn jpeg_upsample_h2v2(near: &[u8], far: &[u8], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::jpeg_upsample_h2v2_avx2(near, far, out) };
+            return;
+        }
+    }
+    scalar::jpeg_upsample_h2v2(near, far, out);
+}
+
+/// Return `true` when the WebP VP8L kernels ([`vp8l_subtract_green`],
+/// [`vp8l_inverse_color_run`], [`vp8l_predictor_run`], [`rgba_to_rgb_compact`]) dispatch
+/// to hardware SIMD (AVX2) on this host.
+#[inline]
+pub fn has_hw_webp() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Apply RFC 9649 §3.5.3 VP8L inverse `SubtractGreen` transform in place on RGBA8 pixels.
+#[inline]
+pub fn vp8l_subtract_green(px: &mut [[u8; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::vp8l_subtract_green_avx2(px) };
+            return;
+        }
+    }
+    scalar::vp8l_subtract_green(px);
+}
+
+/// Apply RFC 9649 §3.5.2 VP8L inverse `Color` transform with constant deltas
+/// `(r2b, g2b, g2r)` in place on RGBA8 pixels.
+#[inline]
+pub fn vp8l_inverse_color_run(px: &mut [[u8; 4]], r2b: i8, g2b: i8, g2r: i8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::vp8l_inverse_color_run_avx2(px, r2b, g2b, g2r) };
+            return;
+        }
+    }
+    scalar::vp8l_inverse_color_run(px, r2b, g2b, g2r);
+}
+
+/// Apply one RFC 9649 §3.5.1 VP8L inverse predictor mode (`0..=13`; values `>= 13`
+/// select mode 13) over `n = min(cur.len(), prev_win.len().saturating_sub(2))` pixels,
+/// returning the final reconstructed pixel (or `left` when `n == 0`).
+#[inline]
+pub fn vp8l_predictor_run(
+    mode: u8,
+    prev_win: &[[u8; 4]],
+    cur: &mut [[u8; 4]],
+    left: [u8; 4],
+) -> [u8; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe {
+                x86_64::codec_kernels::vp8l_predictor_run_avx2(mode, prev_win, cur, left)
+            };
+        }
+    }
+    scalar::vp8l_predictor_run(mode, prev_win, cur, left)
+}
+
+/// Compact `n = buf.len() / 4` interleaved RGBA8 pixels in place into `buf[..n * 3]`
+/// and return `n * 3`. Bytes in `buf[n * 3..]` are unspecified.
+#[inline]
+pub fn rgba_to_rgb_compact(buf: &mut [u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::codec_kernels::rgba_to_rgb_compact_avx2(buf) };
+        }
+    }
+    scalar::rgba_to_rgb_compact(buf)
+}
+
+/// Return `true` when the OpenEXR binary16/DWA kernels ([`exr_f16_to_f32_bits`],
+/// [`exr_f32_to_f16_bits`], [`exr_dwa_idct_8x8_f16`]) dispatch to hardware SIMD
+/// (AVX2 + F16C) on this host.
+#[inline]
+pub fn has_hw_exr_f16c() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Convert `n = min(src.len(), dst.len())` IEEE 754 binary16 bit patterns to binary32
+/// bit patterns, preserving `-0.0`, subnormals, `±Inf`, and exact `NaN` payloads.
+#[inline]
+pub fn exr_f16_to_f32_bits(src: &[u16], dst: &mut [u32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX2 and F16C runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::exr_f16_to_f32_bits_f16c(src, dst) };
+            return;
+        }
+    }
+    scalar::exr_f16_to_f32_bits(src, dst);
+}
+
+/// Convert `n = min(src.len(), dst.len())` IEEE 754 binary32 values to binary16 bit
+/// patterns using round-to-nearest-ties-to-even.
+#[inline]
+pub fn exr_f32_to_f16_bits(src: &[f32], dst: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX2 and F16C runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::exr_f32_to_f16_bits_f16c(src, dst) };
+            return;
+        }
+    }
+    scalar::exr_f32_to_f16_bits(src, dst);
+}
+
+/// Convert an 8x8 row-major binary16 OpenEXR DWA coefficient block to `f32` and run
+/// the 2D OpenEXR DWA inverse DCT in exact non-FMA IEEE-754 order.
+#[inline]
+pub fn exr_dwa_idct_8x8_f16(src: &[u16; 64], dst: &mut [f32; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX2 and F16C runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::exr_dwa_idct_8x8_f16_avx2(src, dst) };
+            return;
+        }
+    }
+    scalar::exr_dwa_idct_8x8_f16(src, dst);
 }

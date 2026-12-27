@@ -187,6 +187,10 @@ fn assert_f32_close_f16_ulp(got: &[f32], exp: &[f32], max_ulp: i32, label: &str)
 
 fn check_vs_oracle(bytes: &[u8], budget: &ResourceBudget, max_f16_ulp: Option<i32>, label: &str) {
     let dec = decode_exr(bytes, budget).unwrap_or_else(|e| panic!("{label}: decode_exr: {e}"));
+    let dec_simd = libimg_codec::PreflightedBytes::check(bytes, budget)
+        .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Exr, true))
+        .unwrap_or_else(|e| panic!("{label}: decode_format_with_simd: {e}"));
+    assert_eq!(dec_simd.data, dec.data, "{label}: simd vs scalar mismatch");
     let (ow, oh, has_alpha, exp) = oracle_decode_rgba(bytes, false);
     assert_eq!((dec.spec.width, dec.spec.height), (ow, oh), "{label}: dims");
     assert_eq!(dec.spec.format, PixelFormat::RGBA_F32, "{label}: format");
@@ -892,6 +896,10 @@ fn e2e_piz_16bit_wavelet_all_65536_half_values_and_huffman_edges() {
     );
     let (_, _, _, exp16) = oracle_decode_rgba(&our_piz16, true);
     let our_dec16 = decode_exr(&our_piz16, &budget).unwrap();
+    let our_dec16_simd = libimg_codec::PreflightedBytes::check(&our_piz16, &budget)
+        .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Exr, true))
+        .unwrap();
+    assert_eq!(our_dec16_simd.data, our_dec16.data, "piz16 simd vs scalar");
     assert_f32_exact(
         &our_dec16.samples_f32().unwrap(),
         &exp16,

@@ -454,14 +454,16 @@ impl ZlibFrameStream {
     }
 
     fn refill<R: BufRead>(&mut self, io: &mut ChunkIo<R>, next_seq: &mut u32) -> ImgResult<usize> {
-        if self.dec.is_done() {
-            return Ok(0);
-        }
-        if self.produced > self.expected {
+        if self.produced > self.expected
+            || (self.produced == self.expected && self.dec.needs_output())
+        {
             return Err(ImgError::malformed(
                 "PNG zlib stream contains extra decompressed bytes",
                 Some(io.pos),
             ));
+        }
+        if self.dec.is_done() {
+            return Ok(0);
         }
         self.ensure_zbuf();
 
@@ -501,7 +503,6 @@ impl ZlibFrameStream {
                         Some(io.pos),
                     )
                 })?;
-            self.zlen += prod;
             self.produced += prod as u64;
             if self.produced > self.expected
                 || (self.produced == self.expected && self.dec.needs_output())
@@ -511,6 +512,7 @@ impl ZlibFrameStream {
                     Some(io.pos),
                 ));
             }
+            self.zlen += prod;
             if prod > 0 || self.dec.is_done() {
                 return Ok(prod);
             }
@@ -528,7 +530,6 @@ impl ZlibFrameStream {
                             Some(io.pos),
                         )
                     })?;
-                self.zlen += prod;
                 self.produced += prod as u64;
                 if self.produced > self.expected
                     || (self.produced == self.expected && self.dec.needs_output())
@@ -538,6 +539,7 @@ impl ZlibFrameStream {
                         Some(io.pos),
                     ));
                 }
+                self.zlen += prod;
                 if prod > 0 || self.dec.is_done() {
                     return Ok(prod);
                 }
@@ -574,7 +576,6 @@ impl ZlibFrameStream {
                 io.pos = io.pos.saturating_add(consumed as u64);
                 *rem -= consumed as u32;
             }
-            self.zlen += prod;
             self.produced += prod as u64;
             if self.produced > self.expected
                 || (self.produced == self.expected && self.dec.needs_output())
@@ -584,6 +585,7 @@ impl ZlibFrameStream {
                     Some(io.pos),
                 ));
             }
+            self.zlen += prod;
             if prod > 0 || self.dec.is_done() {
                 return Ok(prod);
             }

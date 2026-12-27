@@ -18,47 +18,56 @@ pub(super) enum ColorModel {
 }
 
 // ITU-T T.871 (JFIF) YCbCr -> RGB fixed-point coefficients scaled by 2^16:
-//   R = Y + 1.402 * (Cr - 128)
-//   G = Y - (0.114 * 1.772 / 0.587) * (Cb - 128) - (0.299 * 1.402 / 0.587) * (Cr - 128)
-//   B = Y + 1.772 * (Cb - 128)
-const CR_TO_R: i32 = 91_881;
-const CB_TO_G: i32 = 22_553;
-const CR_TO_G: i32 = 46_802;
-const CB_TO_B: i32 = 116_130;
-const YCBCR_ROUND: i32 = 1 << 15;
-
-#[inline]
+//   R = Y + 1.402 * (Cr - 128)                                                 (91_881)
+//   G = Y - (0.114 * 1.772 / 0.587) * (Cb - 128)
+//         - (0.299 * 1.402 / 0.587) * (Cr - 128)                               (-22_553, -46_802)
+//   B = Y + 1.772 * (Cb - 128)                                                 (116_130)
+//
+// Evaluated strictly in 16-bit arithmetic with no `i32` widening (bit-identical
+// to the 32-bit Q16 `((y << 16) + 32_768 + ...) >> 16` formula for all
+// `y, cb, cr in 0..=255`, so baseline SSE2 emits `pmullw` instead of `pmuludq`):
+//   91_881  = 65_536 + 103 * 256 - 23
+//   116_130 = 2 * 65_536 - 58 * 256 - 94
+//   -22_553 = -88 * 256 - 25
+//   -46_802 = -65_536 + 73 * 256 + 46
+#[inline(always)]
 fn ycbcr_pixel(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
-    let ys = (i32::from(y) << 16) + YCBCR_ROUND;
-    let cbs = i32::from(cb) - 128;
-    let crs = i32::from(cr) - 128;
-    let r = ((ys + CR_TO_R * crs) >> 16).clamp(0, 255) as u8;
-    let g = ((ys - CB_TO_G * cbs - CR_TO_G * crs) >> 16).clamp(0, 255) as u8;
-    let b = ((ys + CB_TO_B * cbs) >> 16).clamp(0, 255) as u8;
-    (r, g, b)
-}
-
-/// Convert exactly 8 planar YCbCr samples to 24 interleaved RGB8 bytes.
-#[inline]
-pub(super) fn ycbcr_to_rgb_8(y: &[u8; 8], cb: &[u8; 8], cr: &[u8; 8]) -> [u8; 24] {
-    let mut out = [0u8; 24];
-    for i in 0..8 {
-        let (r, g, b) = ycbcr_pixel(y[i], cb[i], cr[i]);
-        out[i * 3] = r;
-        out[i * 3 + 1] = g;
-        out[i * 3 + 2] = b;
-    }
-    out
+    let yi = i16::from(y);
+    let cbs = i16::from(cb) - 128;
+    let crs = i16::from(cr) - 128;
+    // All intermediate products and sums stay strictly within `i16` (`<= 20_772`).
+    let r = yi + crs + ((128 + 103 * crs + ((-23 * crs) >> 8)) >> 8);
+    let b = yi + (cbs << 1) + ((128 - 58 * cbs + ((-94 * cbs) >> 8)) >> 8);
+    let g_lo = (46 * crs - 25 * cbs) >> 8;
+    let g = yi - crs + ((128 - 88 * cbs + 73 * crs + g_lo) >> 8);
+    (
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
+    )
 }
 
 /// Convert `width` samples of planar YCbCr to interleaved RGB8.
 #[inline]
-pub(super) fn ycbcr_to_rgb_row(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8], width: usize) {
+pub(super) fn ycbcr_to_rgb_row(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    out: &mut [u8],
+    width: usize,
+    simd_enabled: bool,
+) {
     let y = &y[..width];
     let cb = &cb[..width];
     let cr = &cr[..width];
-    let out = out[..width * 3].as_chunks_mut::<3>().0;
-    for (((&yv, &cbv), &crv), dst) in y.iter().zip(cb).zip(cr).zip(out) {
+    let out = &mut out[..width * 3];
+    #[cfg(feature = "simd")]
+    if simd_enabled && width >= 16 && libimg_simd::has_hw_jpeg() {
+        libimg_simd::jpeg_ycbcr_to_rgb(y, cb, cr, out);
+        return;
+    }
+    let _ = simd_enabled;
+    for (((&yv, &cbv), &crv), dst) in y.iter().zip(cb).zip(cr).zip(out.as_chunks_mut::<3>().0) {
         let (r, g, b) = ycbcr_pixel(yv, cbv, crv);
         *dst = [r, g, b];
     }
@@ -155,10 +164,22 @@ pub(super) fn upsample_h1v2_row(near: &[u8], far: &[u8], out: &mut [u8], width: 
 /// Centered 2x2 (9:3:3:1 triangle) upsampling of `near[..in_w]` and `far[..in_w]`
 /// into `out[..in_w * 2]`. Caller ensures `in_w >= 1` and `out.len() >= in_w * 2`.
 #[inline]
-pub(super) fn upsample_h2v2_row(near: &[u8], far: &[u8], out: &mut [u8], in_w: usize) {
+pub(super) fn upsample_h2v2_row(
+    near: &[u8],
+    far: &[u8],
+    out: &mut [u8],
+    in_w: usize,
+    simd_enabled: bool,
+) {
     let near = &near[..in_w];
     let far = &far[..in_w];
     let out = &mut out[..in_w * 2];
+    #[cfg(feature = "simd")]
+    if simd_enabled && in_w >= 17 && libimg_simd::has_hw_jpeg() {
+        libimg_simd::jpeg_upsample_h2v2(near, far, out);
+        return;
+    }
+    let _ = simd_enabled;
     let t0 = 3 * u16::from(near[0]) + u16::from(far[0]);
     if in_w == 1 {
         let v = ((t0 + 2) >> 2) as u8;
@@ -182,10 +203,13 @@ pub(super) fn upsample_h2v2_row(near: &[u8], far: &[u8], out: &mut [u8], in_w: u
     let (mc, mr) = mid.as_chunks_mut::<32>();
     for ((((nl16, nr16), fl16), fr16), m32) in nlc.iter().zip(nrc).zip(flc).zip(frc).zip(mc) {
         for i in 0..16 {
-            let a = 3 * u16::from(nl16[i]) + u16::from(fl16[i]);
-            let b = 3 * u16::from(nr16[i]) + u16::from(fr16[i]);
-            m32[i * 2] = ((3 * a + b + 8) >> 4) as u8;
-            m32[i * 2 + 1] = ((a + 3 * b + 8) >> 4) as u8;
+            let nl = u16::from(nl16[i]);
+            let nr = u16::from(nr16[i]);
+            let a = (nl << 1) + nl + u16::from(fl16[i]);
+            let b = (nr << 1) + nr + u16::from(fr16[i]);
+            let s = a + b + 8;
+            m32[i * 2] = ((s + (a << 1)) >> 4) as u8;
+            m32[i * 2 + 1] = ((s + (b << 1)) >> 4) as u8;
         }
     }
     for ((((&nlv, &nrv), &flv), &frv), dst) in nlr

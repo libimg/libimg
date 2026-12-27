@@ -3,10 +3,17 @@ use crate::{
     affine_4x4_rgba_f32, alpha_u8_to_f32_scan, bayer_mhc_develop_row_rgba_f32,
     bayer_mhc_develop_row_rgba_f32_bytes, bayer_normalize_row_u16_to_f32, bayer_unpack_12be_u16,
     color_matrix_3x3_rgba_f32, convolve_h_border_rgba_f32, convolve_h_rgba_f32,
-    convolve_v_row_rgba_f32, crc32_update, gain_bias_rgba_f32, linear_to_srgb_rgba_f32,
-    masked_lerp_rgba_f32, png_unfilter_avg, png_unfilter_paeth, png_unfilter_sub, png_unfilter_up,
-    resample_h_rgba_f32, resample_v_row_rgba_f32, rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8,
-    rgba_f32_to_u8, rgba_u8_to_f32, scalar, srgb_to_linear_rgba_f32, swap_u16_be_ne,
+    convolve_v_row_rgba_f32, crc32_update, exr_dwa_idct_8x8_f16, exr_f16_to_f32_bits,
+    exr_f32_to_f16_bits, gain_bias_rgba_f32, jpeg_idct_8x8_t, jpeg_idct_8x8_t_low4,
+    jpeg_upsample_h2v2, jpeg_ycbcr_to_rgb, linear_to_srgb_rgba_f32, masked_lerp_rgba_f32,
+    png_unfilter_avg, png_unfilter_paeth, png_unfilter_sub, png_unfilter_up, resample_h_rgba_f32,
+    resample_v_row_rgba_f32, rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8, rgba_f32_to_u8,
+    rgba_to_rgb_compact, rgba_u8_to_f32, scalar, srgb_to_linear_rgba_f32, swap_u16_be_ne,
+    vp8l_inverse_color_run, vp8l_predictor_run, vp8l_subtract_green,
+};
+#[cfg(target_arch = "x86_64")]
+use crate::{
+    has_hw_adler32, has_hw_crc32, has_hw_exr_f16c, has_hw_jpeg, has_hw_png_unfilter, has_hw_webp,
 };
 
 /// Deterministic SplitMix64 PRNG for reproducible fuzz-style differential tests without external deps.
@@ -1577,5 +1584,327 @@ fn png_unfilter_sub_up_avg_paeth_match_scalar_all_bpps_tails_and_ties() {
             prev.clear();
             target.clear();
         }
+    }
+}
+
+#[test]
+fn jpeg_idct_ycbcr_and_upsample_match_scalar_and_edges() {
+    // Hardware-availability helpers must be consistent with runtime feature detection.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        assert_eq!(has_hw_adler32(), avx2);
+        assert_eq!(has_hw_png_unfilter(), avx2);
+        assert_eq!(has_hw_jpeg(), avx2);
+        assert_eq!(has_hw_webp(), avx2);
+        assert_eq!(
+            has_hw_exr_f16c(),
+            avx2 && std::arch::is_x86_feature_detected!("f16c")
+        );
+        assert_eq!(
+            has_hw_crc32(),
+            std::arch::is_x86_feature_detected!("pclmulqdq")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+        );
+    }
+
+    // All DC-only values in `[-1100, 1100]` match `((dc + 4) >> 3) + 128` (round-half-up)
+    // across full, low4, and scalar paths.
+    for dc in -1_100i32..=1_100 {
+        let mut blk = [[0i32; 8]; 8];
+        blk[0][0] = dc;
+        let mut o_full = [0u8; 64];
+        let mut o_low4 = [0u8; 64];
+        let mut o_sc = [0u8; 64];
+        jpeg_idct_8x8_t(&blk, &mut o_full, 8);
+        jpeg_idct_8x8_t_low4(&blk, &mut o_low4, 8);
+        scalar::jpeg_idct_8x8_t(&blk, &mut o_sc, 8);
+        let want = (((dc + 4) >> 3) + 128).clamp(0, 255) as u8;
+        assert_eq!(o_full, [want; 64], "dc={dc} full");
+        assert_eq!(o_low4, [want; 64], "dc={dc} low4");
+        assert_eq!(o_sc, [want; 64], "dc={dc} scalar");
+    }
+
+    // Short buffer / invalid stride must be a no-op leaving sentinel bytes untouched.
+    let sentinel_blk = [[50i32; 8]; 8];
+    let mut short = [0xA5u8; 63];
+    jpeg_idct_8x8_t(&sentinel_blk, &mut short, 8);
+    jpeg_idct_8x8_t_low4(&sentinel_blk, &mut short, 8);
+    jpeg_idct_8x8_t(&sentinel_blk, &mut short, 7);
+    jpeg_idct_8x8_t(&sentinel_blk, &mut short, usize::MAX);
+    assert_eq!(short, [0xA5u8; 63]);
+
+    // Seeded full and low4 blocks across non-8 strides (preserving padding bytes).
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for (iter, &stride) in [8usize, 9, 13, 16, 32].iter().cycle().take(250).enumerate() {
+        let mut blk = [[0i32; 8]; 8];
+        let low4 = iter % 2 == 0;
+        let lim = if low4 { 4 } else { 8 };
+        for col in &mut blk[..lim] {
+            for cell in &mut col[..lim] {
+                *cell = ((next_u64() % 2_201) as i32) - 1_100;
+            }
+        }
+        let len = 7 * stride + 8 + 3;
+        let mut got = vec![0x5Au8; len];
+        let mut exp = vec![0x5Au8; len];
+        jpeg_idct_8x8_t(&blk, &mut got, stride);
+        scalar::jpeg_idct_8x8_t(&blk, &mut exp, stride);
+        assert_eq!(got, exp, "idct full mismatch iter={iter} stride={stride}");
+        if low4 {
+            let mut got4 = vec![0x5Au8; len];
+            let mut exp4 = vec![0x5Au8; len];
+            jpeg_idct_8x8_t_low4(&blk, &mut got4, stride);
+            scalar::jpeg_idct_8x8_t_low4(&blk, &mut exp4, stride);
+            assert_eq!(got4, exp, "idct low4 vs full iter={iter}");
+            assert_eq!(exp4, exp, "idct scalar low4 vs full iter={iter}");
+        }
+    }
+
+    // Exhaustive 65,536 `(cb, cr)` pairs across boundary `y` values vs exact Q16 reference.
+    let mut cb_all = vec![0u8; 65_536];
+    let mut cr_all = vec![0u8; 65_536];
+    for cb in 0..256usize {
+        for cr in 0..256usize {
+            cb_all[cb * 256 + cr] = cb as u8;
+            cr_all[cb * 256 + cr] = cr as u8;
+        }
+    }
+    for yv in [0u8, 1, 64, 127, 128, 200, 254, 255] {
+        let y_all = vec![yv; 65_536];
+        let mut got = vec![0u8; 65_536 * 3];
+        let mut exp = vec![0u8; 65_536 * 3];
+        jpeg_ycbcr_to_rgb(&y_all, &cb_all, &cr_all, &mut got);
+        scalar::jpeg_ycbcr_to_rgb(&y_all, &cb_all, &cr_all, &mut exp);
+        assert_eq!(got, exp, "ycbcr mismatch y={yv}");
+    }
+    for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 67] {
+        let y: Vec<u8> = (0..len).map(|_| next_u64() as u8).collect();
+        let cb: Vec<u8> = (0..len).map(|_| next_u64() as u8).collect();
+        let cr: Vec<u8> = (0..len).map(|_| next_u64() as u8).collect();
+        let mut got = vec![0xCCu8; len * 3 + 2];
+        let mut exp = vec![0xCCu8; len * 3 + 2];
+        jpeg_ycbcr_to_rgb(&y, &cb, &cr, &mut got);
+        scalar::jpeg_ycbcr_to_rgb(&y, &cb, &cr, &mut exp);
+        assert_eq!(got, exp, "ycbcr tail len={len}");
+    }
+
+    // H2V2 9:3:3:1 upsampling across widths 0..=67 and short output slices.
+    for in_w in [0usize, 1, 2, 3, 15, 16, 17, 18, 31, 32, 33, 49, 65, 67] {
+        let near: Vec<u8> = (0..in_w).map(|_| next_u64() as u8).collect();
+        let far: Vec<u8> = (0..in_w).map(|_| next_u64() as u8).collect();
+        let mut got = vec![0x77u8; in_w * 2 + 1];
+        let mut exp = vec![0x77u8; in_w * 2 + 1];
+        jpeg_upsample_h2v2(&near, &far, &mut got);
+        scalar::jpeg_upsample_h2v2(&near, &far, &mut exp);
+        assert_eq!(got, exp, "upsample_h2v2 in_w={in_w}");
+        if in_w > 0 {
+            let mut got_s = vec![0x77u8; in_w * 2 - 1];
+            let mut exp_s = vec![0x77u8; in_w * 2 - 1];
+            jpeg_upsample_h2v2(&near, &far, &mut got_s);
+            scalar::jpeg_upsample_h2v2(&near, &far, &mut exp_s);
+            assert_eq!(got_s, exp_s, "upsample_h2v2 short out in_w={in_w}");
+        }
+    }
+}
+
+#[test]
+fn vp8l_transforms_and_rgba_compact_match_scalar() {
+    let mut state = 0x243f_6a88_85a3_08d3u64;
+    let mut next_px = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state as u32).to_ne_bytes()
+    };
+
+    for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 37] {
+        let base: Vec<[u8; 4]> = (0..len).map(|_| next_px()).collect();
+        let mut got = base.clone();
+        let mut exp = base.clone();
+        vp8l_subtract_green(&mut got);
+        scalar::vp8l_subtract_green(&mut exp);
+        assert_eq!(got, exp, "subtract_green len={len}");
+
+        for (r2b, g2b, g2r) in [
+            (0, 0, 0),
+            (-128, -128, -128),
+            (127, 127, 127),
+            (-128, 127, -1),
+            (31, -32, 64),
+        ] {
+            let mut got = base.clone();
+            let mut exp = base.clone();
+            vp8l_inverse_color_run(&mut got, r2b, g2b, g2r);
+            scalar::vp8l_inverse_color_run(&mut exp, r2b, g2b, g2r);
+            assert_eq!(got, exp, "inverse_color len={len} ({r2b},{g2b},{g2r})");
+        }
+
+        let prev: Vec<[u8; 4]> = (0..len + 2).map(|_| next_px()).collect();
+        let left = next_px();
+        for mode in 0u8..=14 {
+            let mut got = base.clone();
+            let mut exp = base.clone();
+            let lg = vp8l_predictor_run(mode, &prev, &mut got, left);
+            let le = scalar::vp8l_predictor_run(mode, &prev, &mut exp, left);
+            assert_eq!(got, exp, "predictor mode={mode} len={len}");
+            assert_eq!(lg, le, "predictor last mode={mode} len={len}");
+        }
+    }
+
+    // Extreme `(-128) * (-128)` color transform and short `prev_win` clamping.
+    let mut ext = vec![[128u8, 128, 128, 255]; 19];
+    let mut ext_exp = ext.clone();
+    vp8l_inverse_color_run(&mut ext, -128, -128, -128);
+    scalar::vp8l_inverse_color_run(&mut ext_exp, -128, -128, -128);
+    assert_eq!(ext, ext_exp);
+
+    let mut cur = vec![[1u8, 2, 3, 4]; 10];
+    let mut cur_exp = cur.clone();
+    let short_prev = vec![[10u8, 20, 30, 40]; 5];
+    assert_eq!(
+        vp8l_predictor_run(13, &short_prev, &mut cur, [9, 8, 7, 6]),
+        scalar::vp8l_predictor_run(13, &short_prev, &mut cur_exp, [9, 8, 7, 6])
+    );
+    assert_eq!(cur, cur_exp);
+
+    // Exhaustive `clamp_add_sub_half` (mode 13) truncation-toward-zero & mode 12 bounds.
+    let mut prev13 = vec![[0u8; 4]; 256 * 2 + 2];
+    let mut cur13 = vec![[0u8; 4]; 256 * 2];
+    for a in [0u8, 1, 2, 10, 127, 128, 253, 254, 255] {
+        for b in 0..256usize {
+            prev13[b] = [b as u8, 255 - b as u8, b as u8, a];
+            prev13[b + 1] = [a, a, 255 - a, b as u8];
+            cur13[b] = [(b * 37) as u8, (b * 17) as u8, 0, 255];
+        }
+        for mode in [11u8, 12, 13] {
+            let mut got = cur13.clone();
+            let mut exp = cur13.clone();
+            let lg = vp8l_predictor_run(mode, &prev13, &mut got, [a, 0, 255, 128]);
+            let le = scalar::vp8l_predictor_run(mode, &prev13, &mut exp, [a, 0, 255, 128]);
+            assert_eq!((got, lg), (exp, le), "mode={mode} a={a}");
+        }
+    }
+
+    // In-place RGBA -> RGB compaction including non-multiple-of-4 trailing bytes.
+    for bytes in 0usize..=83 {
+        let src: Vec<u8> = (0..bytes).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let mut got = src.clone();
+        let mut exp = src.clone();
+        let ng = rgba_to_rgb_compact(&mut got);
+        let ne = scalar::rgba_to_rgb_compact(&mut exp);
+        assert_eq!(ng, ne);
+        assert_eq!(&got[..ng], &exp[..ne], "rgba_to_rgb_compact bytes={bytes}");
+    }
+}
+
+#[test]
+fn exr_f16_f32_and_dwa_idct_match_scalar_exhaustively() {
+    // Exhaustive all 65,536 binary16 bit patterns (incl. -0.0, subnormals, ±Inf, sNaN, qNaN).
+    let all_h: Vec<u16> = (0u32..=65_535).map(|v| v as u16).collect();
+    let mut got = vec![0u32; 65_536];
+    let mut exp = vec![0u32; 65_536];
+    exr_f16_to_f32_bits(&all_h, &mut got);
+    scalar::exr_f16_to_f32_bits(&all_h, &mut exp);
+    assert_eq!(got, exp, "exhaustive f16->f32 mismatch");
+
+    // Odd-length and mismatched slices.
+    for len in [0usize, 1, 7, 8, 9, 15, 19] {
+        let mut g = vec![0xDEAD_BEEFu32; len + 1];
+        let mut e = vec![0xDEAD_BEEFu32; len + 1];
+        exr_f16_to_f32_bits(&all_h[0x7bfc..0x7bfc + len], &mut g);
+        scalar::exr_f16_to_f32_bits(&all_h[0x7bfc..0x7bfc + len], &mut e);
+        assert_eq!(g, e, "f16->f32 tail len={len}");
+    }
+
+    // f32 -> f16 round-to-nearest-ties-to-even, subnormals, overflow, ±0, ±Inf, NaN payloads.
+    let mut f_cases: Vec<f32> = Vec::new();
+    for &b in &[
+        0x0000_0000u32,
+        0x8000_0000,
+        0x32ff_ffff,
+        0x3300_0000,
+        0x3300_0001,
+        0x3380_0000,
+        0x33c0_0000,
+        0x387f_e000,
+        0x387f_f000,
+        0x387f_ffff,
+        0x3880_0000,
+        0x3f80_0000,
+        0x3f80_1000,
+        0x3f80_3000,
+        0x477f_e000,
+        0x477f_efff,
+        0x477f_f000,
+        0x4780_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0000,
+        0x7fc0_2000,
+        0x7f80_0001,
+        0x7f80_4000,
+        0xffc1_2000,
+    ] {
+        f_cases.push(f32::from_bits(b));
+        f_cases.push(f32::from_bits(b ^ 0x8000_0000));
+    }
+    let mut state = 0x1319_8a2e_0370_7344u64;
+    let mut next_u32 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u32
+    };
+    for _ in 0..4_003 {
+        f_cases.push(f32::from_bits(next_u32()));
+    }
+    let mut hg = vec![0u16; f_cases.len()];
+    let mut he = vec![0u16; f_cases.len()];
+    exr_f32_to_f16_bits(&f_cases, &mut hg);
+    scalar::exr_f32_to_f16_bits(&f_cases, &mut he);
+    for (i, (&g, &e)) in hg.iter().zip(&he).enumerate() {
+        assert_eq!(
+            g,
+            e,
+            "f32->f16 mismatch idx={i} bits={:#010x}",
+            f_cases[i].to_bits()
+        );
+    }
+
+    // DWA 8x8 f16->f32 IDCT bit-exactness across zero, DC, sparse, subnormal, and finite blocks.
+    for iter in 0..128usize {
+        let mut src = [0u16; 64];
+        if iter == 1 {
+            src[0] = 0x3c00;
+        } else if iter == 2 {
+            src[0] = 0x8000;
+            src[9] = 0x0001;
+            src[17] = 0x83ff;
+        } else if iter >= 3 {
+            let active = (iter % 8) + 1;
+            for cell in &mut src[..active * 8] {
+                let mut h = next_u32() as u16;
+                if (h & 0x7c00) == 0x7c00 {
+                    h &= 0x83ff; // keep finite (incl. subnormals)
+                }
+                *cell = h;
+            }
+        }
+        let mut dg = [0.0f32; 64];
+        let mut de = [0.0f32; 64];
+        exr_dwa_idct_8x8_f16(&src, &mut dg);
+        scalar::exr_dwa_idct_8x8_f16(&src, &mut de);
+        assert_eq!(
+            dg.map(f32::to_bits),
+            de.map(f32::to_bits),
+            "dwa idct mismatch iter={iter}"
+        );
     }
 }

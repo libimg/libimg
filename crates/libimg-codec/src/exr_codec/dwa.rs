@@ -357,14 +357,39 @@ fn classify_channels(
     Ok(())
 }
 
-/// Un-RLE one 8x8 block's AC coefficients straight into row-major `dct` (already
-/// zeroed except `dct[0]`), returning the last non-zero zigzag index (`0` = DC-only).
-#[inline]
-fn un_rle_ac_into_raster(ac: &[u16], ac_pos: &mut usize, dct: &mut [f32; 64]) -> ImgResult<usize> {
+/// Un-RLE one 8x8 block's AC coefficients as raw binary16 words straight into
+/// row-major `raw` (already zeroed), returning the last non-zero zigzag index
+/// (`0` = DC-only).
+#[inline(always)]
+fn un_rle_ac_into_raw(ac: &[u16], ac_pos: &mut usize, raw: &mut [u16; 64]) -> ImgResult<usize> {
     let mut zi = 1usize;
     let mut pos = *ac_pos;
     let mut last_nz = 0usize;
     let ac_len = ac.len();
+
+    // Every iteration advances `zi` by at least 1 (or breaks on `run == 0`), so
+    // at most 63 words can be consumed from `ac`.
+    if ac_len - pos >= 63 {
+        let win = &ac[pos..pos + 63];
+        let mut k = 0usize;
+        while zi < 64 {
+            let val = win[k];
+            k += 1;
+            if val < 0xff00 {
+                last_nz = zi;
+                raw[(ZIGZAG_TO_RASTER[zi] & 63) as usize] = val;
+                zi += 1;
+            } else {
+                let run = (val & 0xff) as usize;
+                if run == 0 {
+                    break;
+                }
+                zi += run;
+            }
+        }
+        *ac_pos = pos + k;
+        return Ok(last_nz);
+    }
 
     while zi < 64 {
         if pos >= ac_len {
@@ -375,7 +400,7 @@ fn un_rle_ac_into_raster(ac: &[u16], ac_pos: &mut usize, dct: &mut [f32; 64]) ->
         }
         let val = ac[pos];
         pos += 1;
-        if (val & 0xff00) == 0xff00 {
+        if val >= 0xff00 {
             let run = (val & 0xff) as usize;
             if run == 0 {
                 break;
@@ -383,7 +408,7 @@ fn un_rle_ac_into_raster(ac: &[u16], ac_pos: &mut usize, dct: &mut [f32; 64]) ->
             zi += run;
         } else {
             last_nz = zi;
-            dct[ZIGZAG_TO_RASTER[zi] as usize] = f16_to_f32(val);
+            raw[(ZIGZAG_TO_RASTER[zi] & 63) as usize] = val;
             zi += 1;
         }
     }
@@ -529,6 +554,7 @@ struct DctStreams<'a> {
     dc: &'a [u8],
     dc_pos: usize,
     lut: Option<&'a [u16]>,
+    use_simd: bool,
 }
 
 struct BlockGeom {
@@ -566,6 +592,38 @@ fn write_dct_block_const(
 }
 
 #[inline]
+fn f32_block_to_f16(block: &[f32; 64], use_simd: bool) -> [u16; 64] {
+    let mut halfs = [0u16; 64];
+    #[cfg(feature = "simd")]
+    if use_simd {
+        libimg_simd::exr_f32_to_f16_bits(block, &mut halfs);
+        return halfs;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = use_simd;
+    // Branchless normal-range (`[2^-14, 2^16)`) pass so scalar builds auto-vectorize;
+    // fall back only when at least one lane is zero, subnormal, `>= 2^16`, Inf, or NaN.
+    let mut special = 0u32;
+    for i in 0..64 {
+        let bits = block[i].to_bits();
+        let abs = bits & 0x7fff_ffff;
+        let rel = abs.wrapping_sub(0x3880_0000);
+        // `rel >= 0x0f00_0000` iff `abs < 0x3880_0000` or `abs >= 0x4780_0000`.
+        special |= u32::from(rel >= 0x0f00_0000);
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let odd = (abs >> 13) & 1;
+        let rounded = abs.wrapping_add(0x0000_0fff).wrapping_add(odd);
+        halfs[i] = sign | ((rounded.wrapping_sub(0x3800_0000) >> 13) as u16);
+    }
+    if special != 0 {
+        for (h, &v) in halfs.iter_mut().zip(block) {
+            *h = f32_to_f16_bits(v);
+        }
+    }
+    halfs
+}
+
+#[inline]
 fn write_dct_block(
     dst: &mut [u8],
     row_stride: usize,
@@ -573,11 +631,25 @@ fn write_dct_block(
     rect: (usize, usize, usize, usize),
     block: &[f32; 64],
     lut: Option<&[u16]>,
-    linearize: bool,
+    (linearize, use_simd): (bool, bool),
 ) {
     let (x0, y0, max_x, max_y) = rect;
     if !target.is_float {
-        if let (true, Some(t)) = (linearize, lut) {
+        if let (true, Some(t)) = (linearize, lut)
+            && let Ok(t) = <&[u16; DWA_LUT_LEN]>::try_from(t)
+        {
+            if max_x == 8 && max_y == 8 {
+                let halfs = f32_block_to_f16(block, use_simd);
+                for dy in 0..8 {
+                    let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 2;
+                    let row = dst[off..off + 16].as_chunks_mut::<2>().0;
+                    let src = &halfs[dy * 8..dy * 8 + 8];
+                    for i in 0..8 {
+                        row[i] = t[src[i] as usize].to_le_bytes();
+                    }
+                }
+                return;
+            }
             for dy in 0..max_y {
                 let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 2;
                 let row = dst[off..off + max_x * 2].as_chunks_mut::<2>().0;
@@ -644,15 +716,36 @@ fn decode_dct_group<const N: usize>(
 
             for (comp, block) in blocks.iter_mut().enumerate() {
                 let dc_h = u16::from_le_bytes(dc_pairs[dc_base + comp * plane_blocks + b_idx]);
-                block.fill(0.0);
-                let lnz = un_rle_ac_into_raster(streams.ac, &mut streams.ac_pos, block)?;
-                let dc_f = f16_to_f32(dc_h);
+                if streams.ac.get(streams.ac_pos) == Some(&0xff00) {
+                    streams.ac_pos += 1;
+                    block.fill(f16_to_f32(dc_h) * IDCT_DC_SCALE);
+                    continue;
+                }
+                let mut raw = [0u16; 64];
+                let lnz = un_rle_ac_into_raw(streams.ac, &mut streams.ac_pos, &mut raw)?;
                 if lnz == 0 {
-                    block.fill(dc_f * IDCT_DC_SCALE);
+                    block.fill(f16_to_f32(dc_h) * IDCT_DC_SCALE);
                 } else {
                     is_const = false;
-                    block[0] = dc_f;
-                    idct_8x8(block, active_rows_for_lnz(lnz));
+                    raw[0] = dc_h;
+                    #[cfg(feature = "simd")]
+                    if streams.use_simd {
+                        libimg_simd::exr_dwa_idct_8x8_f16(&raw, block);
+                        continue;
+                    }
+                    let active = active_rows_for_lnz(lnz);
+                    for (r_raw, r_dst) in raw
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .zip(block.as_chunks_mut::<8>().0)
+                        .take(active)
+                    {
+                        let bits = super::f16_to_f32_bits_8(r_raw, false);
+                        *r_dst = bits.map(f32::from_bits);
+                    }
+                    block[active * 8..].fill(0.0);
+                    idct_8x8(block, active);
                 }
             }
 
@@ -685,7 +778,7 @@ fn decode_dct_group<const N: usize>(
                         rect,
                         block,
                         streams.lut,
-                        linearize,
+                        (linearize, streams.use_simd),
                     );
                 }
             }
@@ -996,6 +1089,7 @@ pub(super) fn decompress_dwa(
         dc: &sc.dc[..dc_bytes],
         dc_pos: 0,
         lut,
+        use_simd: live.simd,
     };
 
     let processed = &mut sc.processed[..channels.len()];

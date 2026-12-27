@@ -843,36 +843,42 @@ pub fn resample_v_row_safe(src_rows: &[&[[f32; 4]]], dst_row: &mut [[f32; 4]], w
     match taps {
         1 => {
             let w0 = weights[0];
-            for (d, &p0) in dst.iter_mut().zip(&src_rows[0][..n]) {
-                *d = [p0[0] * w0, p0[1] * w0, p0[2] * w0, p0[3] * w0];
+            for (d, &p0) in dst
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(src_rows[0][..n].as_flattened())
+            {
+                *d = p0 * w0;
             }
         }
         2 => {
             let (w0, w1) = (weights[0], weights[1]);
-            for ((d, &p0), &p1) in dst.iter_mut().zip(&src_rows[0][..n]).zip(&src_rows[1][..n]) {
-                *d = [
-                    p0[0] * w0 + p1[0] * w1,
-                    p0[1] * w0 + p1[1] * w1,
-                    p0[2] * w0 + p1[2] * w1,
-                    p0[3] * w0 + p1[3] * w1,
-                ];
+            for ((d, &p0), &p1) in dst
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(src_rows[0][..n].as_flattened())
+                .zip(src_rows[1][..n].as_flattened())
+            {
+                *d = p0 * w0 + p1 * w1;
             }
         }
         4 => {
             let (w0, w1, w2, w3) = (weights[0], weights[1], weights[2], weights[3]);
             let (r0, r1, r2, r3) = (
-                &src_rows[0][..n],
-                &src_rows[1][..n],
-                &src_rows[2][..n],
-                &src_rows[3][..n],
+                src_rows[0][..n].as_flattened(),
+                src_rows[1][..n].as_flattened(),
+                src_rows[2][..n].as_flattened(),
+                src_rows[3][..n].as_flattened(),
             );
-            for ((((d, &p0), &p1), &p2), &p3) in dst.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
-                *d = [
-                    (p0[0] * w0 + p1[0] * w1) + (p2[0] * w2 + p3[0] * w3),
-                    (p0[1] * w0 + p1[1] * w1) + (p2[1] * w2 + p3[1] * w3),
-                    (p0[2] * w0 + p1[2] * w1) + (p2[2] * w2 + p3[2] * w3),
-                    (p0[3] * w0 + p1[3] * w1) + (p2[3] * w2 + p3[3] * w3),
-                ];
+            for ((((d, &p0), &p1), &p2), &p3) in dst
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(r0)
+                .zip(r1)
+                .zip(r2)
+                .zip(r3)
+            {
+                *d = (p0 * w0 + p1 * w1) + (p2 * w2 + p3 * w3);
             }
         }
         6 => {
@@ -1184,17 +1190,40 @@ pub fn convolve_v_row_safe(src_rows: &[&[[f32; 4]]], dst_row: &mut [[f32; 4]], k
         for (ti, dst_tile) in dst.chunks_mut(SAFE_CONV_TILE_X).enumerate() {
             let base = ti * SAFE_CONV_TILE_X;
             let end = base + dst_tile.len();
-            for (d, s) in dst_tile.iter_mut().zip(&crow[base..end]) {
-                *d = [wc * s[0], wc * s[1], wc * s[2], wc * s[3]];
+            let df = dst_tile.as_flattened_mut();
+            let cf = crow[base..end].as_flattened();
+            let mut ki = 0usize;
+            if mid >= 1 {
+                let w0 = kslice[0];
+                let a0 = rows[0][base..end].as_flattened();
+                let b0 = rows[taps - 1][base..end].as_flattened();
+                for (((d, &c), &a), &b) in df.iter_mut().zip(cf).zip(a0).zip(b0) {
+                    *d = wc * c + w0 * (a + b);
+                }
+                ki = 1;
+            } else {
+                for (d, &c) in df.iter_mut().zip(cf) {
+                    *d = wc * c;
+                }
             }
-            for (ki, &w) in kslice[..mid].iter().enumerate() {
-                let r0 = &rows[ki][base..end];
-                let r1 = &rows[taps - 1 - ki][base..end];
-                for ((d, a), b) in dst_tile.iter_mut().zip(r0).zip(r1) {
-                    d[0] += w * (a[0] + b[0]);
-                    d[1] += w * (a[1] + b[1]);
-                    d[2] += w * (a[2] + b[2]);
-                    d[3] += w * (a[3] + b[3]);
+            while ki + 1 < mid {
+                let w0 = kslice[ki];
+                let w1 = kslice[ki + 1];
+                let a0 = rows[ki][base..end].as_flattened();
+                let b0 = rows[taps - 1 - ki][base..end].as_flattened();
+                let a1 = rows[ki + 1][base..end].as_flattened();
+                let b1 = rows[taps - 2 - ki][base..end].as_flattened();
+                for ((((d, &x0), &y0), &x1), &y1) in df.iter_mut().zip(a0).zip(b0).zip(a1).zip(b1) {
+                    *d = (*d + w0 * (x0 + y0)) + w1 * (x1 + y1);
+                }
+                ki += 2;
+            }
+            if ki < mid {
+                let w = kslice[ki];
+                let r0 = rows[ki][base..end].as_flattened();
+                let r1 = rows[taps - 1 - ki][base..end].as_flattened();
+                for ((d, &a), &b) in df.iter_mut().zip(r0).zip(r1) {
+                    *d += w * (a + b);
                 }
             }
         }
@@ -1202,13 +1231,11 @@ pub fn convolve_v_row_safe(src_rows: &[&[[f32; 4]]], dst_row: &mut [[f32; 4]], k
         for (ti, dst_tile) in dst.chunks_mut(SAFE_CONV_TILE_X).enumerate() {
             let base = ti * SAFE_CONV_TILE_X;
             let end = base + dst_tile.len();
-            dst_tile.fill([0.0; 4]);
+            let df = dst_tile.as_flattened_mut();
+            df.fill(0.0);
             for (row, &w) in rows.iter().zip(kslice.iter()) {
-                for (d, s) in dst_tile.iter_mut().zip(&row[base..end]) {
-                    d[0] += w * s[0];
-                    d[1] += w * s[1];
-                    d[2] += w * s[2];
-                    d[3] += w * s[3];
+                for (d, &s) in df.iter_mut().zip(row[base..end].as_flattened()) {
+                    *d += w * s;
                 }
             }
         }

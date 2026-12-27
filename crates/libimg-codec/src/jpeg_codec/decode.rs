@@ -8,7 +8,7 @@ use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 use super::ZIGZAG;
 use super::color::{
     ColorModel, cmyk_to_rgb_row, rgb_to_rgb_row, upsample_generic_row, upsample_h1v2_row,
-    upsample_h2v1_row, upsample_h2v2_row, ycbcr_to_rgb_8, ycbcr_to_rgb_row, ycck_to_rgb_row,
+    upsample_h2v1_row, upsample_h2v2_row, ycbcr_to_rgb_row, ycck_to_rgb_row,
 };
 use super::huffman::{
     AcHuffmanTable, BitReader, BlockStatus, EntropyError, HuffmanTable, decode_ac_first,
@@ -292,10 +292,11 @@ pub(super) struct JpegDecoder<'a> {
     icc: IccCollector<'a>,
     non_rst_markers: u32,
     scans_seen: u32,
+    simd_enabled: bool,
 }
 
 impl<'a> JpegDecoder<'a> {
-    pub(super) fn new(src: &'a [u8]) -> Self {
+    pub(super) fn new(src: &'a [u8], simd_enabled: bool) -> Self {
         Self {
             src,
             pos: 0,
@@ -310,6 +311,7 @@ impl<'a> JpegDecoder<'a> {
             icc: IccCollector::default(),
             non_rst_markers: 0,
             scans_seen: 0,
+            simd_enabled: cfg!(feature = "simd") && simd_enabled,
         }
     }
 
@@ -1066,7 +1068,7 @@ impl<'a> JpegDecoder<'a> {
         budget.check_alloc_bytes(total_live)?;
 
         let mut out = alloc_zeroed_u8(out_bytes, budget)?;
-        let mut renderer = StripRenderer::new(frame, color_model, budget)?;
+        let mut renderer = StripRenderer::new(frame, color_model, budget, self.simd_enabled)?;
 
         let mut dcs: [Option<&HuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
         let mut acs: [Option<&AcHuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
@@ -1113,6 +1115,7 @@ impl<'a> JpegDecoder<'a> {
             let y_stride = renderer.strides[0];
             let cb_stride = renderer.strides[1];
             let cr_stride = renderer.strides[2];
+            let simd = self.simd_enabled;
             (|| {
                 for mcu_y in 0..frame.mcus_y {
                     let [y_strip, cb_strip, cr_strip, _] = &mut renderer.strips;
@@ -1127,6 +1130,7 @@ impl<'a> JpegDecoder<'a> {
                             &mut block,
                             &mut y_strip[yx..],
                             y_stride,
+                            simd,
                         )?;
                         decode_and_idct(
                             &mut br,
@@ -1135,6 +1139,7 @@ impl<'a> JpegDecoder<'a> {
                             &mut block,
                             &mut y_strip[yx + 8..],
                             y_stride,
+                            simd,
                         )?;
                         decode_and_idct(
                             &mut br,
@@ -1143,6 +1148,7 @@ impl<'a> JpegDecoder<'a> {
                             &mut block,
                             &mut y_strip[8 * y_stride + yx..],
                             y_stride,
+                            simd,
                         )?;
                         decode_and_idct(
                             &mut br,
@@ -1151,6 +1157,7 @@ impl<'a> JpegDecoder<'a> {
                             &mut block,
                             &mut y_strip[8 * y_stride + yx + 8..],
                             y_stride,
+                            simd,
                         )?;
                         decode_and_idct(
                             &mut br,
@@ -1159,6 +1166,7 @@ impl<'a> JpegDecoder<'a> {
                             &mut block,
                             &mut cb_strip[cx..],
                             cb_stride,
+                            simd,
                         )?;
                         decode_and_idct(
                             &mut br,
@@ -1167,6 +1175,7 @@ impl<'a> JpegDecoder<'a> {
                             &mut block,
                             &mut cr_strip[cx..],
                             cr_stride,
+                            simd,
                         )?;
                     }
                     renderer.emit_mcu_row(mcu_y, &mut out);
@@ -1202,6 +1211,7 @@ impl<'a> JpegDecoder<'a> {
                                         &mut block,
                                         &mut strip[off..],
                                         stride,
+                                        self.simd_enabled,
                                     )?;
                                 }
                             }
@@ -1257,6 +1267,7 @@ impl<'a> JpegDecoder<'a> {
                             &mut block,
                             &mut out[y0 * w + x0..],
                             w,
+                            self.simd_enabled,
                         )?;
                     } else {
                         decode_and_idct(
@@ -1266,6 +1277,7 @@ impl<'a> JpegDecoder<'a> {
                             &mut block,
                             &mut tmp,
                             8,
+                            self.simd_enabled,
                         )?;
                         for r in 0..bh {
                             let dst = &mut out[(y0 + r) * w + x0..(y0 + r) * w + x0 + bw];
@@ -1318,6 +1330,7 @@ impl<'a> JpegDecoder<'a> {
                 let bh = (h - y0).min(8);
                 for mcu_x in 0..frame.mcus_x {
                     rst.before_mcu(&mut br, &mut dc_pred, &mut eobrun)?;
+                    let simd = self.simd_enabled;
                     decode_and_idct(
                         &mut br,
                         (dc0, ac0, &qt0.zz),
@@ -1325,6 +1338,7 @@ impl<'a> JpegDecoder<'a> {
                         &mut block,
                         &mut p0,
                         8,
+                        simd,
                     )?;
                     decode_and_idct(
                         &mut br,
@@ -1333,6 +1347,7 @@ impl<'a> JpegDecoder<'a> {
                         &mut block,
                         &mut p1,
                         8,
+                        simd,
                     )?;
                     decode_and_idct(
                         &mut br,
@@ -1341,24 +1356,23 @@ impl<'a> JpegDecoder<'a> {
                         &mut block,
                         &mut p2,
                         8,
+                        simd,
                     )?;
 
                     let x0 = mcu_x * 8;
                     let bw = (w - x0).min(8);
                     if is_ycbcr && bw == 8 && bh == 8 {
-                        let y_rows = p0.as_chunks::<8>().0;
-                        let cb_rows = p1.as_chunks::<8>().0;
-                        let cr_rows = p2.as_chunks::<8>().0;
+                        let mut rgb64 = [0u8; 192];
+                        ycbcr_to_rgb_row(&p0, &p1, &p2, &mut rgb64, 64, simd);
                         for r in 0..8 {
-                            let rgb = ycbcr_to_rgb_8(&y_rows[r], &cb_rows[r], &cr_rows[r]);
                             let d = (y0 + r) * row_stride + x0 * 3;
-                            out[d..d + 24].copy_from_slice(&rgb);
+                            out[d..d + 24].copy_from_slice(&rgb64[r * 24..r * 24 + 24]);
                         }
                     } else if is_ycbcr {
                         for r in 0..bh {
                             let s = r * 8;
                             let d = (y0 + r) * row_stride + x0 * 3;
-                            ycbcr_to_rgb_row(&p0[s..], &p1[s..], &p2[s..], &mut out[d..], bw);
+                            ycbcr_to_rgb_row(&p0[s..], &p1[s..], &p2[s..], &mut out[d..], bw, simd);
                         }
                     } else {
                         for r in 0..bh {
@@ -1463,6 +1477,7 @@ impl<'a> JpegDecoder<'a> {
                                 &mut block,
                                 &mut plane[off..],
                                 stride,
+                                self.simd_enabled,
                             )?;
                         }
                     }
@@ -1499,6 +1514,7 @@ impl<'a> JpegDecoder<'a> {
                                                 &mut block,
                                                 &mut plane[off..],
                                                 stride,
+                                                self.simd_enabled,
                                             )?;
                                         } else {
                                             let _ = decode_block_seq(
@@ -1536,7 +1552,7 @@ impl<'a> JpegDecoder<'a> {
         }
 
         let mut out = alloc_zeroed_u8(out_bytes, budget)?;
-        let mut renderer = StripRenderer::new(frame, color_model, budget)?;
+        let mut renderer = StripRenderer::new(frame, color_model, budget, self.simd_enabled)?;
         for mcu_y in 0..frame.mcus_y {
             for (ci, comp) in frame.comps[..frame.num_comps].iter().enumerate() {
                 let p_stride = comp.blocks_x * 8;
@@ -1640,9 +1656,15 @@ impl<'a> JpegDecoder<'a> {
                     let bw = (w - x0).min(8);
                     let blk = &coeffs[0][by * comp.blocks_x + bx];
                     if bw == 8 && bh == 8 {
-                        idct_8x8_dequant(blk, &qt.nat, &mut out[y0 * w + x0..], w);
+                        idct_8x8_dequant(
+                            blk,
+                            &qt.nat,
+                            &mut out[y0 * w + x0..],
+                            w,
+                            self.simd_enabled,
+                        );
                     } else {
-                        idct_8x8_dequant(blk, &qt.nat, &mut tmp, 8);
+                        idct_8x8_dequant(blk, &qt.nat, &mut tmp, 8, self.simd_enabled);
                         for r in 0..bh {
                             out[(y0 + r) * w + x0..(y0 + r) * w + x0 + bw]
                                 .copy_from_slice(&tmp[r * 8..r * 8 + bw]);
@@ -1653,7 +1675,7 @@ impl<'a> JpegDecoder<'a> {
             return Ok(out);
         }
 
-        let mut renderer = StripRenderer::new(frame, color_model, budget)?;
+        let mut renderer = StripRenderer::new(frame, color_model, budget, self.simd_enabled)?;
         for mcu_y in 0..frame.mcus_y {
             for (ci, comp) in frame.comps[..frame.num_comps].iter().enumerate() {
                 let Some(qt) = qts[ci] else {
@@ -1675,6 +1697,7 @@ impl<'a> JpegDecoder<'a> {
                             &qt.nat,
                             &mut strip[row_off + bx * 8..],
                             stride,
+                            self.simd_enabled,
                         );
                     }
                 }
@@ -1805,6 +1828,7 @@ struct StripRenderer {
     frame: FrameInfo,
     color_model: ColorModel,
     needs_v_context: bool,
+    simd_enabled: bool,
     strides: [usize; MAX_COMPONENTS],
     strips: [Vec<u8>; MAX_COMPONENTS],
     prev_rows: [Vec<u8>; MAX_COMPONENTS],
@@ -1853,7 +1877,12 @@ impl StripRenderer {
         Ok(total)
     }
 
-    fn new(frame: &FrameInfo, color_model: ColorModel, budget: &ResourceBudget) -> ImgResult<Self> {
+    fn new(
+        frame: &FrameInfo,
+        color_model: ColorModel,
+        budget: &ResourceBudget,
+        simd_enabled: bool,
+    ) -> ImgResult<Self> {
         let (needs_v_context, strides, up_lens) = Self::layout(frame);
         let mut strips: [Vec<u8>; MAX_COMPONENTS] = Default::default();
         let mut prev_rows: [Vec<u8>; MAX_COMPONENTS] = Default::default();
@@ -1871,6 +1900,7 @@ impl StripRenderer {
             frame: *frame,
             color_model,
             needs_v_context,
+            simd_enabled,
             strides,
             strips,
             prev_rows,
@@ -1923,6 +1953,7 @@ impl StripRenderer {
                         &self.strips[i][..c.sample_w],
                         &mut self.up_rows[i],
                         c.sample_w,
+                        self.simd_enabled,
                     );
                 }
                 UpsampleKind::Generic => {
@@ -1945,7 +1976,13 @@ impl StripRenderer {
                 &self.up_rows[i]
             };
         }
-        convert_row(self.color_model, rows, &mut out[y * w * 3..], w);
+        convert_row(
+            self.color_model,
+            rows,
+            &mut out[y * w * 3..],
+            w,
+            self.simd_enabled,
+        );
     }
 
     #[inline]
@@ -1985,7 +2022,13 @@ impl StripRenderer {
                         near
                     };
                     if c.upsample == UpsampleKind::H2V2 {
-                        upsample_h2v2_row(near, far, &mut self.up_rows[i], c.sample_w);
+                        upsample_h2v2_row(
+                            near,
+                            far,
+                            &mut self.up_rows[i],
+                            c.sample_w,
+                            self.simd_enabled,
+                        );
                     } else {
                         upsample_h1v2_row(near, far, &mut self.up_rows[i], w);
                     }
@@ -2016,15 +2059,27 @@ impl StripRenderer {
                 &self.up_rows[i]
             };
         }
-        convert_row(self.color_model, rows, &mut out[y * w * 3..], w);
+        convert_row(
+            self.color_model,
+            rows,
+            &mut out[y * w * 3..],
+            w,
+            self.simd_enabled,
+        );
     }
 }
 
 #[inline]
-fn convert_row(model: ColorModel, rows: [&[u8]; MAX_COMPONENTS], out: &mut [u8], width: usize) {
+fn convert_row(
+    model: ColorModel,
+    rows: [&[u8]; MAX_COMPONENTS],
+    out: &mut [u8],
+    width: usize,
+    simd_enabled: bool,
+) {
     match model {
         ColorModel::Gray => out[..width].copy_from_slice(&rows[0][..width]),
-        ColorModel::YCbCr => ycbcr_to_rgb_row(rows[0], rows[1], rows[2], out, width),
+        ColorModel::YCbCr => ycbcr_to_rgb_row(rows[0], rows[1], rows[2], out, width, simd_enabled),
         ColorModel::Rgb => rgb_to_rgb_row(rows[0], rows[1], rows[2], out, width),
         ColorModel::Cmyk => cmyk_to_rgb_row(rows, out, width),
         ColorModel::Ycck => ycck_to_rgb_row(rows, out, width),
@@ -2039,11 +2094,14 @@ fn decode_and_idct(
     block_t: &mut [[i32; 8]; 8],
     out: &mut [u8],
     stride: usize,
+    simd_enabled: bool,
 ) -> Result<(), EntropyError> {
     match decode_block_seq(br, tables.0, tables.1, tables.2, dc_pred, block_t)? {
         BlockStatus::DcOnly => idct_8x8_dc_only(block_t[0][0], out, stride),
-        BlockStatus::AcBounded => idct_8x8_t_bounded(block_t, out, stride),
-        BlockStatus::AcLarge => idct_8x8_t_checked(block_t, out, stride),
+        BlockStatus::AcBounded(idx_or) => {
+            idct_8x8_t_bounded(block_t, idx_or, out, stride, simd_enabled)
+        }
+        BlockStatus::AcLarge => idct_8x8_t_checked(block_t, out, stride, simd_enabled),
     }
     Ok(())
 }

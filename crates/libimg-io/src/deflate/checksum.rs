@@ -98,7 +98,7 @@ impl Adler32 {
     #[inline]
     pub fn update_with_simd(&mut self, data: &[u8], simd_enabled: bool) {
         #[cfg(feature = "simd")]
-        if simd_enabled && data.len() >= 64 {
+        if simd_enabled && data.len() >= 64 && libimg_simd::has_hw_adler32() {
             let next = libimg_simd::adler32_update(self.finalize(), data);
             self.s1 = next & 0xFFFF;
             self.s2 = next >> 16;
@@ -238,7 +238,7 @@ impl Crc32 {
     #[inline]
     pub fn update_with_simd(&mut self, data: &[u8], simd_enabled: bool) {
         #[cfg(feature = "simd")]
-        if simd_enabled && data.len() >= 64 {
+        if simd_enabled && data.len() >= 64 && libimg_simd::has_hw_crc32() {
             self.state = !libimg_simd::crc32_update(self.finalize(), data);
             self.amount = self.amount.wrapping_add(data.len() as u64);
             return;

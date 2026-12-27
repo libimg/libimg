@@ -252,15 +252,22 @@ impl<'a> SymbolDecoder<'a> {
         val
     }
 
-    #[inline]
+    #[inline(always)]
     fn renorm(&mut self, prev: u32, cur: u32) {
         let new_range = prev - cur;
         self.value -= cur;
-        let bits = 15 - (31 - new_range.leading_zeros());
+        let bits = new_range.leading_zeros() - 16;
         if bits > 0 {
             self.range = new_range << bits;
             let bits_i = i64::from(bits);
-            let padded = if self.max_bits >= bits_i {
+            let byte_idx = self.bit_pos >> 3;
+            let padded = if self.max_bits >= bits_i && byte_idx + 4 <= self.data.len() {
+                let bit_off = self.bit_pos & 7;
+                let d = &self.data[byte_idx..byte_idx + 4];
+                let w = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+                self.bit_pos += bits as usize;
+                (w << bit_off) >> (32 - bits)
+            } else if self.max_bits >= bits_i {
                 self.read_bits_fast(bits)
             } else if self.max_bits > 0 {
                 let nb = self.max_bits as u32;

@@ -247,42 +247,73 @@ fn filter_sample(samples: &mut Samples, base: isize, p: &SampleFilterParams) {
         return;
     }
 
+    let (mut p4, mut p5, mut p6, mut q4, mut q5, mut q6) = (0, 0, 0, 0, 0, 0);
     let flat2 = if p.filter_size >= 16 {
-        (get(samples, -7) - p0).abs() <= flat_thr
-            && (get(samples, 6) - q0).abs() <= flat_thr
-            && (get(samples, -6) - p0).abs() <= flat_thr
-            && (get(samples, 5) - q0).abs() <= flat_thr
-            && (get(samples, -5) - p0).abs() <= flat_thr
-            && (get(samples, 4) - q0).abs() <= flat_thr
+        p6 = get(samples, -7);
+        q6 = get(samples, 6);
+        p5 = get(samples, -6);
+        q5 = get(samples, 5);
+        p4 = get(samples, -5);
+        q4 = get(samples, 4);
+        (p6 - p0).abs() <= flat_thr
+            && (q6 - q0).abs() <= flat_thr
+            && (p5 - p0).abs() <= flat_thr
+            && (q5 - q0).abs() <= flat_thr
+            && (p4 - p0).abs() <= flat_thr
+            && (q4 - q0).abs() <= flat_thr
     } else {
         false
     };
 
-    let log2_size = if p.filter_size == 8 || !flat2 {
-        3u32
-    } else {
-        4u32
-    };
-    let n: isize = if log2_size == 4 {
-        6
-    } else if !p.is_chroma {
-        3
-    } else {
-        2
-    };
-    let n2: isize = if log2_size == 3 && !p.is_chroma { 0 } else { 1 };
-    let mut out = [0u16; 12];
-    for i in -n..n {
-        let mut acc = 0i32;
-        for j in -n..=n {
-            let idx = (i + j).clamp(-(n + 1), n);
-            let tap = if j.abs() <= n2 { 2 } else { 1 };
-            acc += get(samples, idx) * tap;
+    // Exact sliding-window / closed-form evaluation of AV1 §7.14.6.2 wide filter:
+    // `acc(i) = sum_{j=-n..=n} s[clamp(i+j, -(n+1), n)] * (if |j| <= n2 { 2 } else { 1 })`.
+    if p.filter_size == 8 || !flat2 {
+        if p.is_chroma {
+            // `n = 2, n2 = 1, log2_size = 3` (taps `[1, 2, 2, 2, 1]`, indices `-3..=2`).
+            let o0 = (3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3;
+            let o1 = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3;
+            let o2 = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3;
+            let o3 = (p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3;
+            samples.set((base - 2 * step) as usize, o0 as u16);
+            samples.set((base - step) as usize, o1 as u16);
+            samples.set(base as usize, o2 as u16);
+            samples.set((base + step) as usize, o3 as u16);
+        } else {
+            // `n = 3, n2 = 0, log2_size = 3` (taps `[1, 1, 1, 2, 1, 1, 1]`, indices `-4..=3`).
+            let s0 = p3 + p2 + p1 + p0 + q0;
+            let o0 = (2 * p3 + s0 + p2 + 4) >> 3;
+            let o1 = (p3 + s0 + q1 + p1 + 4) >> 3;
+            let o2 = (s0 + q1 + q2 + p0 + 4) >> 3;
+            let s1 = p2 + p1 + p0 + q0 + q1 + q2 + q3;
+            let o3 = (s1 + q0 + 4) >> 3;
+            let o4 = (s1 - p2 + q3 + q1 + 4) >> 3;
+            let o5 = (s1 - p2 - p1 + 2 * q3 + q2 + 4) >> 3;
+            samples.set((base - 3 * step) as usize, o0 as u16);
+            samples.set((base - 2 * step) as usize, o1 as u16);
+            samples.set((base - step) as usize, o2 as u16);
+            samples.set(base as usize, o3 as u16);
+            samples.set((base + step) as usize, o4 as u16);
+            samples.set((base + 2 * step) as usize, o5 as u16);
         }
-        out[(i + n) as usize] = round2_i32(acc, log2_size) as u16;
-    }
-    for i in -n..n {
-        samples.set((base + i * step) as usize, out[(i + n) as usize]);
+    } else {
+        // `n = 6, n2 = 1, log2_size = 4` (width-13 box + width-3 center, indices `-7..=6`).
+        // `pad[k]` holds `s[clamp(k - 12, -7, 6)]` for `k in 0..24`.
+        let pad = [
+            p6, p6, p6, p6, p6, p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6, q6, q6, q6,
+            q6, q6,
+        ];
+        let mut win = 6 * p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0;
+        let mut out = [0u16; 12];
+        for k in 0..12 {
+            let center = pad[k + 5] + pad[k + 6] + pad[k + 7];
+            out[k] = ((win + center + 8) >> 4) as u16;
+            if k < 11 {
+                win += pad[k + 13] - pad[k];
+            }
+        }
+        for (k, &v) in out.iter().enumerate() {
+            samples.set((base + (k as isize - 6) * step) as usize, v);
+        }
     }
 }
 

@@ -121,6 +121,15 @@ impl<'a> BoolDecoder<'a> {
 
     #[inline(always)]
     fn read_bool(&mut self, prob: u8) -> bool {
+        const NORM: [u8; 256] = {
+            let mut t = [0u8; 256];
+            let mut i = 1usize;
+            while i < 256 {
+                t[i] = (i as u8).leading_zeros() as u8;
+                i += 1;
+            }
+            t
+        };
         if self.bits < 0 {
             self.refill();
         }
@@ -134,7 +143,7 @@ impl<'a> BoolDecoder<'a> {
             self.range = split;
         }
         // `self.range` is strictly in `1..=254`, so `shift` is in `0..=7`.
-        let shift = self.range.leading_zeros() - 24;
+        let shift = u32::from(NORM[(self.range & 0xFF) as usize]);
         self.range <<= shift;
         self.value <<= shift;
         self.bits -= shift as i32;

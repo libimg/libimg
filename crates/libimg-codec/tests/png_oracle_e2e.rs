@@ -2651,7 +2651,10 @@ fn e2e_png_simd_mixed_filters_apng_ico_and_extra_zlib_bytes() {
             sdec.set_simd_enabled(simd);
             let mut row = vec![0u8; w as usize * 3];
             assert!(sdec.read_next_row(&mut row).is_err());
-            let _ = sdec.read_next_row(&mut row);
+            assert!(
+                sdec.read_next_row(&mut row).is_err(),
+                "extra={extra} simd={simd} repeat read_next_row must fail"
+            );
         }
     }
 

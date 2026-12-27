@@ -1201,7 +1201,7 @@ impl<'a> PreflightedBytes<'a> {
             }
             #[cfg(feature = "jpeg")]
             CodecFormat::Jpeg => {
-                jpeg_codec::decode_jpeg_preflighted(src, budget, &report, hints.jpeg)
+                jpeg_codec::decode_jpeg_preflighted(src, budget, &report, hints.jpeg, simd_enabled)
             }
             #[cfg(feature = "qoi")]
             CodecFormat::Qoi => qoi::decode_qoi_preflighted(src, budget),
@@ -1210,9 +1210,13 @@ impl<'a> PreflightedBytes<'a> {
             #[cfg(feature = "tiff")]
             CodecFormat::Tiff => tiff_codec::decode_tiff_preflighted(src, budget, &report),
             #[cfg(feature = "webp")]
-            CodecFormat::Webp => webp_codec::decode_webp_preflighted(src, budget, &report),
+            CodecFormat::Webp => {
+                webp_codec::decode_webp_preflighted(src, budget, &report, simd_enabled)
+            }
             #[cfg(feature = "exr")]
-            CodecFormat::Exr => exr_codec::decode_exr_preflighted(src, budget, &report),
+            CodecFormat::Exr => {
+                exr_codec::decode_exr_preflighted(src, budget, &report, simd_enabled)
+            }
             #[cfg(feature = "gif")]
             CodecFormat::Gif => gif_codec::decode_gif_preflighted(src, budget, &report),
             #[cfg(feature = "dng")]

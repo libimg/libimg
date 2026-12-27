@@ -317,38 +317,57 @@ pub(in crate::avif_codec) const fn ceil_log2(x: u32) -> u32 {
     }
 }
 
-/// AV1 §7.13.2.1 `cos128(angle)`.
-#[inline]
-pub(in crate::avif_codec) const fn cos128(angle: i32) -> i64 {
-    let a2 = (angle & 255) as usize;
-    let v = if a2 <= 64 {
-        av1_tables::COS128_LOOKUP[a2]
-    } else if a2 <= 128 {
-        -av1_tables::COS128_LOOKUP[128 - a2]
-    } else if a2 <= 192 {
-        -av1_tables::COS128_LOOKUP[a2 - 128]
-    } else {
-        av1_tables::COS128_LOOKUP[256 - a2]
-    };
-    v as i64
-}
+/// Full 256-entry `cos128` table built from `COS128_LOOKUP` for branchless lookup.
+const COS128_FULL: [i16; 256] = {
+    let mut t = [0i16; 256];
+    let mut a2 = 0usize;
+    while a2 < 256 {
+        let v = if a2 <= 64 {
+            av1_tables::COS128_LOOKUP[a2]
+        } else if a2 <= 128 {
+            -av1_tables::COS128_LOOKUP[128 - a2]
+        } else if a2 <= 192 {
+            -av1_tables::COS128_LOOKUP[a2 - 128]
+        } else {
+            av1_tables::COS128_LOOKUP[256 - a2]
+        };
+        t[a2] = v as i16;
+        a2 += 1;
+    }
+    t
+};
 
-/// AV1 §7.13.2.1 `sin128(angle)`.
-#[inline]
-pub(in crate::avif_codec) const fn sin128(angle: i32) -> i64 {
-    cos128(angle - 64)
-}
-
-/// AV1 §7.13.2.1 `brev(num_bits, x)`.
-#[inline]
-pub(in crate::avif_codec) const fn brev(num_bits: usize, x: usize) -> usize {
-    let mut t = 0usize;
+/// 6-bit bit-reversal table for `brev(num_bits <= 6, x)`.
+const BREV6: [u8; 64] = {
+    let mut t = [0u8; 64];
     let mut i = 0usize;
-    while i < num_bits {
-        t |= ((x >> i) & 1) << (num_bits - 1 - i);
+    while i < 64 {
+        t[i] = (i as u8).reverse_bits() >> 2;
         i += 1;
     }
     t
+};
+
+/// AV1 §7.13.2.1 `cos128(angle)`.
+#[inline(always)]
+pub(in crate::avif_codec) const fn cos128(angle: i32) -> i64 {
+    COS128_FULL[(angle & 255) as usize] as i64
+}
+
+/// AV1 §7.13.2.1 `sin128(angle)`.
+#[inline(always)]
+pub(in crate::avif_codec) const fn sin128(angle: i32) -> i64 {
+    COS128_FULL[((angle - 64) & 255) as usize] as i64
+}
+
+/// AV1 §7.13.2.1 `brev(num_bits, x)`.
+#[inline(always)]
+pub(in crate::avif_codec) const fn brev(num_bits: usize, x: usize) -> usize {
+    if num_bits <= 6 {
+        (BREV6[x & 63] >> (6 - num_bits)) as usize
+    } else {
+        x.reverse_bits() >> (usize::BITS as usize - num_bits)
+    }
 }
 
 /// AV1 §9.2 smooth-predictor weights for `log2_n` in `2..=6`.

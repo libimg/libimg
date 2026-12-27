@@ -346,7 +346,11 @@ pub(super) fn unfilter_first_row(
     simd_enabled: bool,
 ) -> ImgResult<()> {
     #[cfg(feature = "simd")]
-    if simd_enabled && matches!(filter, 1 | 4) && matches!(bpp, 3 | 4 | 6 | 8) {
+    if simd_enabled
+        && matches!(filter, 1 | 4)
+        && matches!(bpp, 3 | 4 | 6 | 8)
+        && libimg_simd::has_hw_png_unfilter()
+    {
         libimg_simd::png_unfilter_sub(row, bpp);
         return Ok(());
     }
@@ -390,7 +394,7 @@ pub(super) fn unfilter_row(
     simd_enabled: bool,
 ) -> ImgResult<()> {
     #[cfg(feature = "simd")]
-    if simd_enabled {
+    if simd_enabled && libimg_simd::has_hw_png_unfilter() {
         match filter {
             0 => return Ok(()),
             1 if matches!(bpp, 3 | 4 | 6 | 8) => {
@@ -621,7 +625,7 @@ fn try_filter_paeth(
 #[inline]
 pub(super) fn swap_u16_be_ne_with_simd(buf: &mut [u8], simd_enabled: bool) {
     #[cfg(feature = "simd")]
-    if simd_enabled {
+    if simd_enabled && libimg_simd::has_hw_png_unfilter() {
         libimg_simd::swap_u16_be_ne(buf);
         return;
     }

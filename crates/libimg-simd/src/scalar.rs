@@ -902,3 +902,417 @@ pub fn png_unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
         row[i] = row[i].wrapping_add(paeth_predict(a, prev[i], c));
     }
 }
+
+// Exact nearest-`f32` Loeffler-Ligtenberg-Moschytz (1989) 8-point IDCT constants
+// where `c(k) = sqrt(2) * cos(k * pi / 16)`.
+pub(crate) const JPEG_F32_C6: f32 = f32::from_bits(0x3f0a_8bd4);
+pub(crate) const JPEG_F32_NC2_NC6: f32 = f32::from_bits(0xbfec_835e);
+pub(crate) const JPEG_F32_C2_NC6: f32 = f32::from_bits(0x3f43_ef15);
+pub(crate) const JPEG_F32_Z1: f32 = f32::from_bits(0xbf66_64d7);
+pub(crate) const JPEG_F32_Z2: f32 = f32::from_bits(0xc024_06cf);
+pub(crate) const JPEG_F32_Z3: f32 = f32::from_bits(0xbffb_14be);
+pub(crate) const JPEG_F32_Z4: f32 = f32::from_bits(0xbec7_c5c2);
+pub(crate) const JPEG_F32_Z5: f32 = f32::from_bits(0x3f96_8317);
+pub(crate) const JPEG_F32_T0: f32 = f32::from_bits(0x3e98_e635);
+pub(crate) const JPEG_F32_T1: f32 = f32::from_bits(0x4003_6651);
+pub(crate) const JPEG_F32_T2: f32 = f32::from_bits(0x4044_a74c);
+pub(crate) const JPEG_F32_T3: f32 = f32::from_bits(0x3fc0_2b4a);
+
+#[inline(always)]
+fn jpeg_idct_1d_f32(x: [f32; 8], scale: f32, bias: f32) -> [f32; 8] {
+    let ze = (x[2] + x[6]) * (JPEG_F32_C6 * scale);
+    let t2 = ze + x[6] * (JPEG_F32_NC2_NC6 * scale);
+    let t3 = ze + x[2] * (JPEG_F32_C2_NC6 * scale);
+    let t0 = (x[0] + x[4]) * scale + bias;
+    let t1 = (x[0] - x[4]) * scale + bias;
+    let e0 = t0 + t3;
+    let e3 = t0 - t3;
+    let e1 = t1 + t2;
+    let e2 = t1 - t2;
+
+    let z1s = x[7] + x[1];
+    let z2s = x[5] + x[3];
+    let z3s = x[7] + x[3];
+    let z4s = x[5] + x[1];
+    let z5 = (z3s + z4s) * (JPEG_F32_Z5 * scale);
+    let z1 = z1s * (JPEG_F32_Z1 * scale);
+    let z2 = z2s * (JPEG_F32_Z2 * scale);
+    let z3 = z3s * (JPEG_F32_Z3 * scale) + z5;
+    let z4 = z4s * (JPEG_F32_Z4 * scale) + z5;
+    let o0 = x[7] * (JPEG_F32_T0 * scale) + (z1 + z3);
+    let o1 = x[5] * (JPEG_F32_T1 * scale) + (z2 + z4);
+    let o2 = x[3] * (JPEG_F32_T2 * scale) + (z2 + z3);
+    let o3 = x[1] * (JPEG_F32_T3 * scale) + (z1 + z4);
+
+    [
+        e0 + o3,
+        e1 + o2,
+        e2 + o1,
+        e3 + o0,
+        e3 - o0,
+        e2 - o1,
+        e1 - o2,
+        e0 - o3,
+    ]
+}
+
+#[inline(always)]
+fn clamp_f32_to_u8(v: f32) -> u8 {
+    let v = if v > -128.0 { v } else { -128.0 };
+    let v = if v < 127.0 { v } else { 127.0 };
+    ((v + 384.5).to_bits() >> 15) as u8
+}
+
+/// Compute an 8x8 ITU-T T.81 LLM `f32` inverse DCT on a transposed `block_t[col][row]`
+/// and write level-shifted `u8` samples into `out` with row stride `stride`
+/// (scalar fallback). No-op when `stride < 8` or `out.len() < 7 * stride + 8`.
+pub fn jpeg_idct_8x8_t(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
+    let Some(need) = stride.checked_mul(7).and_then(|v| v.checked_add(8)) else {
+        return;
+    };
+    if stride < 8 || out.len() < need {
+        return;
+    }
+    let mut ws = [[0.0f32; 8]; 8];
+    for (r, ws_row) in ws.iter_mut().enumerate() {
+        let row = [
+            block_t[0][r] as f32,
+            block_t[1][r] as f32,
+            block_t[2][r] as f32,
+            block_t[3][r] as f32,
+            block_t[4][r] as f32,
+            block_t[5][r] as f32,
+            block_t[6][r] as f32,
+            block_t[7][r] as f32,
+        ];
+        *ws_row = jpeg_idct_1d_f32(row, 1.0, 0.0);
+    }
+    for c in 0..8 {
+        let col = [
+            ws[0][c], ws[1][c], ws[2][c], ws[3][c], ws[4][c], ws[5][c], ws[6][c], ws[7][c],
+        ];
+        let res = jpeg_idct_1d_f32(col, 0.125, 0.0);
+        for (r, &v) in res.iter().enumerate() {
+            out[r * stride + c] = clamp_f32_to_u8(v);
+        }
+    }
+}
+
+/// Same as [`jpeg_idct_8x8_t`], reading only the top-left `block_t[0..4][0..4]`
+/// quadrant and treating all other coefficients as zero (scalar fallback).
+pub fn jpeg_idct_8x8_t_low4(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
+    let mut masked = [[0i32; 8]; 8];
+    for c in 0..4 {
+        masked[c][..4].copy_from_slice(&block_t[c][..4]);
+    }
+    jpeg_idct_8x8_t(&masked, out, stride);
+}
+
+/// Convert `n = min(y.len(), cb.len(), cr.len(), out.len() / 3)` planar ITU-T T.871
+/// YCbCr samples to interleaved RGB8 using exact Q16 fixed-point rounding
+/// (scalar fallback).
+#[inline]
+pub fn jpeg_ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    let n = y.len().min(cb.len()).min(cr.len()).min(out.len() / 3);
+    let dst = out[..n * 3].as_chunks_mut::<3>().0;
+    for (((&yv, &cbv), &crv), px) in y[..n].iter().zip(&cb[..n]).zip(&cr[..n]).zip(dst) {
+        let ys = (i32::from(yv) << 16) + 32_768;
+        let cbs = i32::from(cbv) - 128;
+        let crs = i32::from(crv) - 128;
+        *px = [
+            ((ys + 91_881 * crs) >> 16).clamp(0, 255) as u8,
+            ((ys - 22_553 * cbs - 46_802 * crs) >> 16).clamp(0, 255) as u8,
+            ((ys + 116_130 * cbs) >> 16).clamp(0, 255) as u8,
+        ];
+    }
+}
+
+/// Centered 2x2 (`9:3:3:1` triangle) chroma upsampling of
+/// `in_w = min(near.len(), far.len(), out.len() / 2)` samples into `out[..in_w * 2]`
+/// (scalar fallback). No-op when `in_w == 0`.
+#[inline]
+pub fn jpeg_upsample_h2v2(near: &[u8], far: &[u8], out: &mut [u8]) {
+    let in_w = near.len().min(far.len()).min(out.len() / 2);
+    if in_w == 0 {
+        return;
+    }
+    let t0 = 3 * u16::from(near[0]) + u16::from(far[0]);
+    if in_w == 1 {
+        let v = ((t0 + 2) >> 2) as u8;
+        out[0] = v;
+        out[1] = v;
+        return;
+    }
+    out[0] = ((t0 + 2) >> 2) as u8;
+    let pairs = in_w - 1;
+    let mid = out[1..1 + pairs * 2].as_chunks_mut::<2>().0;
+    for ((((&nl, &nr), &fl), &fr), dst) in near[..pairs]
+        .iter()
+        .zip(&near[1..in_w])
+        .zip(&far[..pairs])
+        .zip(&far[1..in_w])
+        .zip(mid)
+    {
+        let a = 3 * u16::from(nl) + u16::from(fl);
+        let b = 3 * u16::from(nr) + u16::from(fr);
+        *dst = [((3 * a + b + 8) >> 4) as u8, ((a + 3 * b + 8) >> 4) as u8];
+    }
+    let t_last = 3 * u16::from(near[in_w - 1]) + u16::from(far[in_w - 1]);
+    out[in_w * 2 - 1] = ((t_last + 2) >> 2) as u8;
+}
+
+/// Apply RFC 9649 §3.5.3 VP8L inverse `SubtractGreen` transform in place on RGBA8 pixels
+/// (scalar fallback).
+#[inline]
+pub fn vp8l_subtract_green(px: &mut [[u8; 4]]) {
+    for p in px {
+        let g = p[1];
+        p[0] = p[0].wrapping_add(g);
+        p[2] = p[2].wrapping_add(g);
+    }
+}
+
+/// Apply RFC 9649 §3.5.2 VP8L inverse `Color` transform with constant deltas
+/// `(r2b, g2b, g2r)` in place on RGBA8 pixels (scalar fallback).
+#[inline]
+pub fn vp8l_inverse_color_run(px: &mut [[u8; 4]], r2b: i8, g2b: i8, g2r: i8) {
+    let r2b = i16::from(r2b);
+    let g2b = i16::from(g2b);
+    let g2r = i16::from(g2r);
+    for p in px {
+        let g = i16::from(p[1] as i8);
+        let nr = p[0].wrapping_add(((g2r * g) >> 5) as u8);
+        let nb = p[2]
+            .wrapping_add(((g2b * g) >> 5) as u8)
+            .wrapping_add(((r2b * i16::from(nr as i8)) >> 5) as u8);
+        p[0] = nr;
+        p[2] = nb;
+    }
+}
+
+#[inline(always)]
+fn vp8l_add(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    [
+        a[0].wrapping_add(b[0]),
+        a[1].wrapping_add(b[1]),
+        a[2].wrapping_add(b[2]),
+        a[3].wrapping_add(b[3]),
+    ]
+}
+
+#[inline(always)]
+fn vp8l_avg2(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    [
+        ((u16::from(a[0]) + u16::from(b[0])) >> 1) as u8,
+        ((u16::from(a[1]) + u16::from(b[1])) >> 1) as u8,
+        ((u16::from(a[2]) + u16::from(b[2])) >> 1) as u8,
+        ((u16::from(a[3]) + u16::from(b[3])) >> 1) as u8,
+    ]
+}
+
+#[inline(always)]
+pub(crate) fn vp8l_predict_px(
+    mode: u8,
+    l: [u8; 4],
+    t: [u8; 4],
+    tl: [u8; 4],
+    tr: [u8; 4],
+) -> [u8; 4] {
+    match mode {
+        0 => [0, 0, 0, 255],
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => vp8l_avg2(vp8l_avg2(l, tr), t),
+        6 => vp8l_avg2(l, tl),
+        7 => vp8l_avg2(l, t),
+        8 => vp8l_avg2(tl, t),
+        9 => vp8l_avg2(t, tr),
+        10 => vp8l_avg2(vp8l_avg2(l, tl), vp8l_avg2(t, tr)),
+        11 => {
+            let pl = u16::from(t[0].abs_diff(tl[0]))
+                + u16::from(t[1].abs_diff(tl[1]))
+                + u16::from(t[2].abs_diff(tl[2]))
+                + u16::from(t[3].abs_diff(tl[3]));
+            let pt = u16::from(l[0].abs_diff(tl[0]))
+                + u16::from(l[1].abs_diff(tl[1]))
+                + u16::from(l[2].abs_diff(tl[2]))
+                + u16::from(l[3].abs_diff(tl[3]));
+            if pl < pt { l } else { t }
+        }
+        12 => [
+            (i32::from(l[0]) + i32::from(t[0]) - i32::from(tl[0])).clamp(0, 255) as u8,
+            (i32::from(l[1]) + i32::from(t[1]) - i32::from(tl[1])).clamp(0, 255) as u8,
+            (i32::from(l[2]) + i32::from(t[2]) - i32::from(tl[2])).clamp(0, 255) as u8,
+            (i32::from(l[3]) + i32::from(t[3]) - i32::from(tl[3])).clamp(0, 255) as u8,
+        ],
+        _ => {
+            let a = vp8l_avg2(l, t);
+            let f = |x: u8, y: u8| {
+                let ix = i32::from(x);
+                (ix + (ix - i32::from(y)) / 2).clamp(0, 255) as u8
+            };
+            [
+                f(a[0], tl[0]),
+                f(a[1], tl[1]),
+                f(a[2], tl[2]),
+                f(a[3], tl[3]),
+            ]
+        }
+    }
+}
+
+/// Apply one RFC 9649 §3.5.1 VP8L inverse predictor mode (`0..=13`; values `>= 13`
+/// select mode 13) over `n = min(cur.len(), prev_win.len().saturating_sub(2))` pixels,
+/// where `prev_win[i] = TL`, `prev_win[i + 1] = T`, `prev_win[i + 2] = TR`, returning
+/// the final reconstructed pixel (or `left` when `n == 0`) (scalar fallback).
+pub fn vp8l_predictor_run(
+    mode: u8,
+    prev_win: &[[u8; 4]],
+    cur: &mut [[u8; 4]],
+    mut left: [u8; 4],
+) -> [u8; 4] {
+    let n = cur.len().min(prev_win.len().saturating_sub(2));
+    for i in 0..n {
+        let p = vp8l_predict_px(mode, left, prev_win[i + 1], prev_win[i], prev_win[i + 2]);
+        left = vp8l_add(cur[i], p);
+        cur[i] = left;
+    }
+    left
+}
+
+/// Compact `n = buf.len() / 4` interleaved RGBA8 pixels in place into `buf[..n * 3]`
+/// and return `n * 3` (scalar fallback). Bytes in `buf[n * 3..]` are unspecified.
+#[inline]
+pub fn rgba_to_rgb_compact(buf: &mut [u8]) -> usize {
+    let n = buf.len() / 4;
+    for i in 0..n {
+        let s = i * 4;
+        let d = i * 3;
+        let (r, g, b) = (buf[s], buf[s + 1], buf[s + 2]);
+        buf[d] = r;
+        buf[d + 1] = g;
+        buf[d + 2] = b;
+    }
+    n * 3
+}
+
+/// Convert `n = min(src.len(), dst.len())` IEEE 754 binary16 bit patterns to binary32
+/// bit patterns, preserving `-0.0`, subnormals, `±Inf`, and exact `NaN` payloads
+/// (scalar fallback).
+#[inline]
+pub fn exr_f16_to_f32_bits(src: &[u16], dst: &mut [u32]) {
+    let n = src.len().min(dst.len());
+    let magic = f32::from_bits(0x3880_0000);
+    for (&h, out) in src[..n].iter().zip(&mut dst[..n]) {
+        let sign = u32::from(h & 0x8000) << 16;
+        let abs = u32::from(h & 0x7fff);
+        let m = abs << 13;
+        *out = if abs.wrapping_sub(0x0400) < 0x7800 {
+            sign | (m + 0x3800_0000)
+        } else if abs < 0x0400 {
+            sign | (f32::from_bits(0x3880_0000 | m) - magic).to_bits()
+        } else {
+            sign | (m + 0x7000_0000)
+        };
+    }
+}
+
+/// Convert `n = min(src.len(), dst.len())` IEEE 754 binary32 values to binary16 bit
+/// patterns using round-to-nearest-ties-to-even (scalar fallback).
+#[inline]
+pub fn exr_f32_to_f16_bits(src: &[f32], dst: &mut [u16]) {
+    let n = src.len().min(dst.len());
+    for (&f, out) in src[..n].iter().zip(&mut dst[..n]) {
+        let bits = f.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let abs = bits & 0x7fff_ffff;
+        *out = if abs.wrapping_sub(0x3880_0000) < (0x4780_0000 - 0x3880_0000) {
+            let odd = (abs >> 13) & 1;
+            let rounded = abs + 0x0000_0fff + odd;
+            sign | (((rounded - 0x3800_0000) >> 13) as u16)
+        } else if abs < 0x3880_0000 {
+            if abs < 0x3300_0000 {
+                sign
+            } else {
+                let exp = abs >> 23;
+                let mant = (abs & 0x007f_ffff) | 0x0080_0000;
+                let shift = (113 - exp) + 13;
+                let round_bit = 1u32 << (shift - 1);
+                let odd = (mant >> shift) & 1;
+                let rounded = (mant + round_bit - 1 + odd) >> shift;
+                sign | (rounded as u16)
+            }
+        } else if abs > 0x7f80_0000 {
+            let payload = ((abs >> 13) & 0x03ff) as u16;
+            sign | 0x7e00 | payload
+        } else {
+            sign | 0x7c00
+        };
+    }
+}
+
+pub(crate) const DWA_IDCT_A: f32 = f32::from_bits(0x3eb5_04fb);
+pub(crate) const DWA_IDCT_B: f32 = f32::from_bits(0x3efb_14bf);
+pub(crate) const DWA_IDCT_C: f32 = f32::from_bits(0x3eec_8361);
+pub(crate) const DWA_IDCT_D: f32 = f32::from_bits(0x3ed4_db36);
+pub(crate) const DWA_IDCT_E: f32 = f32::from_bits(0x3e8e_39e5);
+pub(crate) const DWA_IDCT_F: f32 = f32::from_bits(0x3e43_ef34);
+pub(crate) const DWA_IDCT_G: f32 = f32::from_bits(0x3dc7_c60e);
+
+#[inline(always)]
+fn dwa_idct_1d(y: [f32; 8]) -> [f32; 8] {
+    let t0 = DWA_IDCT_A * (y[0] + y[4]);
+    let t3 = DWA_IDCT_A * (y[0] - y[4]);
+    let t1 = DWA_IDCT_C * y[2] + DWA_IDCT_F * y[6];
+    let t2 = DWA_IDCT_F * y[2] - DWA_IDCT_C * y[6];
+    let g0 = t0 + t1;
+    let g1 = t3 + t2;
+    let g2 = t3 - t2;
+    let g3 = t0 - t1;
+    let b0 = DWA_IDCT_B * y[1] + DWA_IDCT_D * y[3] + DWA_IDCT_E * y[5] + DWA_IDCT_G * y[7];
+    let b1 = DWA_IDCT_D * y[1] - DWA_IDCT_G * y[3] - DWA_IDCT_B * y[5] - DWA_IDCT_E * y[7];
+    let b2 = DWA_IDCT_E * y[1] - DWA_IDCT_B * y[3] + DWA_IDCT_G * y[5] + DWA_IDCT_D * y[7];
+    let b3 = DWA_IDCT_G * y[1] - DWA_IDCT_E * y[3] + DWA_IDCT_D * y[5] - DWA_IDCT_B * y[7];
+    [
+        g0 + b0,
+        g1 + b1,
+        g2 + b2,
+        g3 + b3,
+        g3 - b3,
+        g2 - b2,
+        g1 - b1,
+        g0 - b0,
+    ]
+}
+
+/// Convert an 8x8 row-major binary16 OpenEXR DWA coefficient block to `f32` and run
+/// the 2D OpenEXR DWA inverse DCT (row pass on all 8 rows, then column pass on all 8
+/// columns) in exact non-FMA IEEE-754 order (scalar fallback).
+pub fn exr_dwa_idct_8x8_f16(src: &[u16; 64], dst: &mut [f32; 64]) {
+    let mut bits = [0u32; 64];
+    exr_f16_to_f32_bits(src, &mut bits);
+    for (d, &b) in dst.iter_mut().zip(&bits) {
+        *d = f32::from_bits(b);
+    }
+    for row in dst.as_chunks_mut::<8>().0 {
+        *row = dwa_idct_1d(*row);
+    }
+    for col in 0..8 {
+        let inp = [
+            dst[col],
+            dst[8 + col],
+            dst[16 + col],
+            dst[24 + col],
+            dst[32 + col],
+            dst[40 + col],
+            dst[48 + col],
+            dst[56 + col],
+        ];
+        let out = dwa_idct_1d(inp);
+        for (r, &v) in out.iter().enumerate() {
+            dst[r * 8 + col] = v;
+        }
+    }
+}

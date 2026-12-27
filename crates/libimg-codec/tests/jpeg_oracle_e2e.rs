@@ -920,6 +920,10 @@ fn e2e_sof0_sof1_subsampling_and_odd_dims_vs_oracles() {
             assert_eq!(d0.spec.format, PixelFormat::RGB8);
             assert_eq!(d0.dimensions(), (u32::from(w), u32::from(h)));
             assert_eq!(d0.data, d1.data, "{lbl}: SOF0 vs SOF1 must be bit-exact");
+            let d0_simd = libimg_codec::PreflightedBytes::check(&jpg0, &budget)
+                .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Jpeg, true))
+                .unwrap_or_else(|e| panic!("{lbl} SOF0 simd: {e}"));
+            assert_eq!(d0_simd.data, d0.data, "{lbl}: SOF0 simd vs scalar");
 
             let z_safe = zune_decode(&jpg0, ColorSpace::RGB, true)
                 .unwrap_or_else(|e| panic!("{lbl} zune safe: {e}"));
@@ -1464,6 +1468,12 @@ fn e2e_sof2_progressive_spectral_successive_approx_and_eobrun() {
                     let lbl = format!("SOF2 {name} {w}x{h} dri={dri} int_dc={interleaved_dc}");
                     let dec = decode_jpeg(&jpg, &budget).unwrap_or_else(|e| panic!("{lbl}: {e}"));
                     assert_eq!(dec.data, base.data, "{lbl}: must match SOF0 bit-exact");
+                    let dec_simd = libimg_codec::PreflightedBytes::check(&jpg, &budget)
+                        .and_then(|p| {
+                            p.decode_format_with_simd(libimg_codec::CodecFormat::Jpeg, true)
+                        })
+                        .unwrap_or_else(|e| panic!("{lbl} simd: {e}"));
+                    assert_eq!(dec_simd.data, dec.data, "{lbl}: SOF2 simd vs scalar");
 
                     // Cross-check against zune-jpeg & image on all dri=0 interleaved-DC cases.
                     if dri == 0 && interleaved_dc {

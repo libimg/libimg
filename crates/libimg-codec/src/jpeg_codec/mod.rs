@@ -69,7 +69,7 @@ const ZIGZAG: [usize; 64] = [
 /// [`ResourceBudget`] memory verification before pixel and coefficient allocation.
 pub fn decode_jpeg(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let (report, hints) = preflight::check_container_preflight_with_hints(src, budget)?;
-    decode_jpeg_preflighted(src, budget, &report, hints.jpeg)
+    decode_jpeg_preflighted(src, budget, &report, hints.jpeg, false)
 }
 
 pub(crate) fn decode_jpeg_preflighted(
@@ -77,6 +77,7 @@ pub(crate) fn decode_jpeg_preflighted(
     budget: &ResourceBudget,
     report: &preflight::PreflightReport,
     hints: JpegPreflightHints,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     let meta_scan = if hints.scanned {
         hints.to_meta_scan(src)
@@ -85,7 +86,7 @@ pub(crate) fn decode_jpeg_preflighted(
     };
     let primary_src = &src[..meta_scan.eoi_end];
 
-    let mut decoder = JpegDecoder::new(primary_src);
+    let mut decoder = JpegDecoder::new(primary_src, simd_enabled);
     let header = decoder.decode_headers(budget)?;
     let width = header.width;
     let height = header.height;

@@ -99,11 +99,16 @@ pub struct ExrEncodeOptions {
 pub(super) struct LiveBudget<'a> {
     budget: &'a ResourceBudget,
     live: u64,
+    pub(super) simd: bool,
 }
 
 impl<'a> LiveBudget<'a> {
-    fn new(budget: &'a ResourceBudget) -> Self {
-        Self { budget, live: 0 }
+    fn new(budget: &'a ResourceBudget, simd: bool) -> Self {
+        Self {
+            budget,
+            live: 0,
+            simd,
+        }
     }
 
     #[inline]
@@ -241,26 +246,55 @@ fn try_extend(out: &mut Vec<u8>, bytes: &[u8]) -> ImgResult<()> {
 
 /// Convert IEEE 754 binary16 bits to binary32 bits, preserving `-0.0`,
 /// subnormals, `±Inf`, and `NaN` payloads.
-#[inline]
+#[inline(always)]
 pub(super) fn f16_to_f32_bits(h: u16) -> u32 {
     let sign = u32::from(h & 0x8000) << 16;
     let abs = u32::from(h & 0x7fff);
+    let m = abs << 13;
     // Fast path for normal binary16 values (`0x0400..0x7c00`).
     if abs.wrapping_sub(0x0400) < 0x7800 {
-        return sign | ((abs + (112 << 10)) << 13);
-    }
-    if abs == 0 {
-        sign
+        sign | (m + 0x3800_0000)
     } else if abs < 0x0400 {
-        // Subnormal: `abs` in `1..=1023`, `leading_zeros` in `22..=31`.
-        let shift = abs.leading_zeros() - 21;
-        let mant = (abs << shift) & 0x03ff;
-        let exp = (113 - shift) << 23;
-        sign | exp | (mant << 13)
+        // Zero and subnormals (`0..=1023`): exact via `2^-14 * (1 + m/1024) - 2^-14`.
+        sign | (f32::from_bits(0x3880_0000 | m) - f32::from_bits(0x3880_0000)).to_bits()
     } else {
-        // Inf or NaN.
-        sign | 0x7f80_0000 | ((abs & 0x03ff) << 13)
+        // Inf or NaN (preserves exact signaling/quiet payload).
+        sign | (m + 0x7000_0000)
     }
+}
+
+/// Convert 8 binary16 bit patterns to binary32 bit patterns using branchless
+/// arithmetic masks so scalar builds auto-vectorize cleanly.
+#[inline(always)]
+pub(super) fn f16_to_f32_bits_8(src: &[u16; 8], use_simd: bool) -> [u32; 8] {
+    #[cfg(feature = "simd")]
+    if use_simd {
+        let mut out = [0u32; 8];
+        libimg_simd::exr_f16_to_f32_bits(src, &mut out);
+        return out;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = use_simd;
+    let mut out = [0u32; 8];
+    let mut special = 0u32;
+    for i in 0..8 {
+        let h = src[i];
+        let sign = u32::from(h & 0x8000) << 16;
+        let abs = u32::from(h & 0x7fff);
+        // Zero stays `sign`; normal (`0x0400..0x7c00`) gets `sign | ((abs << 13) + 0x3800_0000)`.
+        // Flag only subnormals (`1..=0x03ff`) and Inf/NaN (`>= 0x7c00`).
+        let nz_mask = (0i32.wrapping_sub(abs as i32) >> 31) as u32;
+        let is_sub = (abs.wrapping_sub(1) < 0x03ff) as u32;
+        let is_hi = (abs >= 0x7c00) as u32;
+        special |= is_sub | is_hi;
+        out[i] = sign | (((abs << 13) + 0x3800_0000) & nz_mask);
+    }
+    if special != 0 {
+        for i in 0..8 {
+            out[i] = f16_to_f32_bits(src[i]);
+        }
+    }
+    out
 }
 
 #[inline]
@@ -960,13 +994,14 @@ fn select_exr_header(headers: &[PartHeader<'_>]) -> ImgResult<(usize, ExrChannel
 /// [`preflight::check_container_preflight`] and [`ResourceBudget`].
 pub fn decode_exr(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
-    decode_exr_preflighted(src, budget, &report)
+    decode_exr_preflighted(src, budget, &report, false)
 }
 
 pub(crate) fn decode_exr_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &PreflightReport,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::OpenExr {
         return Err(ImgError::malformed(
@@ -1006,7 +1041,14 @@ pub(crate) fn decode_exr_preflighted(
         ));
     }
 
-    let mut live = LiveBudget::new(budget);
+    #[cfg(feature = "simd")]
+    let use_simd = simd_enabled && libimg_simd::has_hw_exr_f16c();
+    #[cfg(not(feature = "simd"))]
+    let use_simd = {
+        let _ = simd_enabled;
+        false
+    };
+    let mut live = LiveBudget::new(budget, use_simd);
     let mut pos = 8usize;
     let mut headers = live.alloc_cap::<PartHeader<'_>>(1)?;
     let mut total_chunks = 0u64;
@@ -1474,7 +1516,7 @@ fn decode_one_block(
     // Per the OpenEXR spec, any block whose compressed size was not smaller
     // than its uncompressed size is stored verbatim as uncompressed LE bytes.
     if payload.len() == expected_len || compression == Compression::Uncompressed {
-        blit_block_le(payload, row_stride, mode, clip, out);
+        blit_block_le(payload, row_stride, mode, clip, out, live.simd);
         return Ok(());
     }
 
@@ -1494,7 +1536,7 @@ fn decode_one_block(
             live.ensure_len(&mut scratch.aux, expected_len, 0)?;
             let dst = &mut scratch.block[..expected_len];
             decompress_rle(payload, &mut scratch.aux[..expected_len], dst)?;
-            blit_block_le(dst, row_stride, mode, clip, out);
+            blit_block_le(dst, row_stride, mode, clip, out, live.simd);
             Ok(())
         }
         Compression::Zips | Compression::Zip => {
@@ -1502,7 +1544,7 @@ fn decode_one_block(
             live.ensure_len(&mut scratch.aux, expected_len, 0)?;
             let dst = &mut scratch.block[..expected_len];
             decompress_zip(payload, &mut scratch.aux[..expected_len], dst)?;
-            blit_block_le(dst, row_stride, mode, clip, out);
+            blit_block_le(dst, row_stride, mode, clip, out, live.simd);
             Ok(())
         }
         Compression::Pxr24 => {
@@ -1518,7 +1560,7 @@ fn decode_one_block(
                 &mut scratch.aux[..pxr_len],
                 dst,
             )?;
-            blit_block_le(dst, row_stride, mode, clip, out);
+            blit_block_le(dst, row_stride, mode, clip, out, live.simd);
             Ok(())
         }
         Compression::B44 | Compression::B44a => {
@@ -1533,7 +1575,7 @@ fn decode_one_block(
                 dst,
                 (&mut scratch.b44, live),
             )?;
-            blit_block_le(dst, row_stride, mode, clip, out);
+            blit_block_le(dst, row_stride, mode, clip, out, live.simd);
             Ok(())
         }
         Compression::Dwaa | Compression::Dwab => {
@@ -1548,7 +1590,7 @@ fn decode_one_block(
                 dst,
                 (&mut scratch.dwa, live),
             )?;
-            blit_block_le(dst, row_stride, mode, clip, out);
+            blit_block_le(dst, row_stride, mode, clip, out, live.simd);
             Ok(())
         }
     }
@@ -1560,6 +1602,7 @@ fn blit_block_le(
     mode: ExrChannelMode,
     clip: BlockClip,
     out: &mut [u8],
+    use_simd: bool,
 ) {
     let dst_row_bytes = clip.copy_w * 16;
     for dy in 0..clip.copy_h {
@@ -1569,7 +1612,7 @@ fn blit_block_le(
         let dst = out[dst_off..dst_off + dst_row_bytes]
             .as_chunks_mut::<16>()
             .0;
-        write_exr_row(line, clip.bw, clip.src_x0, clip.copy_w, mode, dst);
+        write_exr_row(line, clip.bw, clip.src_x0, clip.copy_w, mode, dst, use_simd);
     }
 }
 
@@ -1641,6 +1684,62 @@ fn write_channel_lane<const OFFSET: usize>(
     }
 }
 
+#[inline]
+fn f16_le_to_f32_64(src: &[[u8; 2]; 64], use_simd: bool) -> [u32; 64] {
+    let mut out = [0u32; 64];
+    #[cfg(feature = "simd")]
+    if use_simd {
+        let h = src.map(u16::from_le_bytes);
+        libimg_simd::exr_f16_to_f32_bits(&h, &mut out);
+        return out;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = use_simd;
+    let mut special = 0u32;
+    for i in 0..64 {
+        let h = u16::from_le_bytes(src[i]);
+        let sign = u32::from(h & 0x8000) << 16;
+        let abs = u32::from(h & 0x7fff);
+        special |= u32::from(abs.wrapping_sub(0x0400) >= 0x7800);
+        out[i] = sign | ((abs << 13) + 0x3800_0000);
+    }
+    if special != 0 {
+        for i in 0..64 {
+            out[i] = f16_to_f32_bits(u16::from_le_bytes(src[i]));
+        }
+    }
+    out
+}
+
+#[inline]
+fn write_rgb_half_row(rs: &[u8], gs: &[u8], bs: &[u8], dst: &mut [[u8; 16]], use_simd: bool) {
+    let (rc, rt) = rs.as_chunks::<2>().0.as_chunks::<64>();
+    let (gc, gt) = gs.as_chunks::<2>().0.as_chunks::<64>();
+    let (bc, bt) = bs.as_chunks::<2>().0.as_chunks::<64>();
+    let (dc, dt) = dst.as_chunks_mut::<64>();
+    for (((d64, r64), g64), b64) in dc.iter_mut().zip(rc).zip(gc).zip(bc) {
+        let rf = f16_le_to_f32_64(r64, use_simd);
+        let gf = f16_le_to_f32_64(g64, use_simd);
+        let bf = f16_le_to_f32_64(b64, use_simd);
+        for i in 0..64 {
+            d64[i] = pack_rgba(
+                rf[i].to_ne_bytes(),
+                gf[i].to_ne_bytes(),
+                bf[i].to_ne_bytes(),
+                ONE_F32_NE,
+            );
+        }
+    }
+    for (((px, &rv), &gv), &bv) in dt.iter_mut().zip(rt).zip(gt).zip(bt) {
+        *px = pack_rgba(
+            f16_le_to_f32_ne(rv),
+            f16_le_to_f32_ne(gv),
+            f16_le_to_f32_ne(bv),
+            ONE_F32_NE,
+        );
+    }
+}
+
 fn write_exr_row(
     line: &[u8],
     block_w: usize,
@@ -1648,6 +1747,7 @@ fn write_exr_row(
     copy_w: usize,
     mode: ExrChannelMode,
     dst: &mut [[u8; 16]],
+    use_simd: bool,
 ) {
     match mode {
         ExrChannelMode::Rgb { r, g, b } => {
@@ -1656,19 +1756,7 @@ fn write_exr_row(
             let bs = b.slice(line, block_w, src_x0, copy_w);
             match (r.sample_type, g.sample_type, b.sample_type) {
                 (ExrSampleType::Half, ExrSampleType::Half, ExrSampleType::Half) => {
-                    for (((px, &rv), &gv), &bv) in dst
-                        .iter_mut()
-                        .zip(rs.as_chunks::<2>().0)
-                        .zip(gs.as_chunks::<2>().0)
-                        .zip(bs.as_chunks::<2>().0)
-                    {
-                        *px = pack_rgba(
-                            f16_le_to_f32_ne(rv),
-                            f16_le_to_f32_ne(gv),
-                            f16_le_to_f32_ne(bv),
-                            ONE_F32_NE,
-                        );
-                    }
+                    write_rgb_half_row(rs, gs, bs, dst, use_simd);
                 }
                 (ExrSampleType::Float, ExrSampleType::Float, ExrSampleType::Float) => {
                     for (((px, &rv), &gv), &bv) in dst

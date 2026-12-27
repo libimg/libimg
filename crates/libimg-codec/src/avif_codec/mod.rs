@@ -1565,6 +1565,101 @@ fn picture_to_rgb(pic: &Picture, nclx: Option<NclxColor>) -> ImgResult<RasterSam
     };
 
     if pic.bit_depth == 8 {
+        if !pic.monochrome
+            && let YuvMatrix::KrKb { kr, kb } = matrix
+            && let (
+                av1_dec::Samples::Eight(yp),
+                av1_dec::Samples::Eight(up),
+                av1_dec::Samples::Eight(vp),
+            ) = (&pic.y, &pic.u, &pic.v)
+        {
+            let kg = 1.0 - kr - kb;
+            let k_rcr = 2.0 * (1.0 - kr);
+            let k_bcb = 2.0 * (1.0 - kb);
+            let k_gcb = 2.0 * kb * (1.0 - kb) / kg;
+            let k_gcr = 2.0 * kr * (1.0 - kr) / kg;
+            let mut y_lut = [0.0f32; 256];
+            let mut r_cr_lut = [0.0f32; 256];
+            let mut b_cb_lut = [0.0f32; 256];
+            let mut g_cb_lut = [0.0f32; 256];
+            let mut g_cr_lut = [0.0f32; 256];
+            for i in 0..256 {
+                let fi = i as f32;
+                let c = (fi - c_mid) * c_scale;
+                y_lut[i] = (fi - y_off) * y_scale;
+                r_cr_lut[i] = k_rcr * c;
+                b_cb_lut[i] = k_bcb * c;
+                g_cb_lut[i] = k_gcb * c;
+                g_cr_lut[i] = k_gcr * c;
+            }
+            // Bit-exact `(v.clamp(0.0, 1.0) * 255.0).round() as u8` without `libm::roundf`
+            // or saturating float-to-int branches: for `s in [0.0, 255.0]`,
+            // `f64::from(s) + 256.5` sits in `[256.5, 511.5]` (uniform exponent `2^8`,
+            // 44 fractional bits — exact for every `f32` near any half-integer).
+            #[inline(always)]
+            fn to_u8(v: f32) -> u8 {
+                let c = if v > 0.0 { v } else { 0.0 };
+                let c = if c < 1.0 { c } else { 1.0 };
+                let s = c * 255.0;
+                ((f64::from(s) + 256.5).to_bits() >> 44) as u8
+            }
+            let mut out = vec![0u8; w * h * 3];
+            let out_px = out.as_chunks_mut::<3>().0;
+            for row in 0..h {
+                let y_row = &yp[row * pic.y_stride..row * pic.y_stride + w];
+                let uv_base = (row >> sy) * pic.uv_stride;
+                let uv_w = (w + sx) >> sx;
+                let u_row = &up[uv_base..uv_base + uv_w];
+                let v_row = &vp[uv_base..uv_base + uv_w];
+                let dst = &mut out_px[row * w..(row + 1) * w];
+                if sx == 1 {
+                    let (y_pairs, y_tail) = y_row.as_chunks::<2>();
+                    let (d_pairs, d_tail) = dst.as_chunks_mut::<2>();
+                    for (((dp, &[y0, y1]), &u), &v) in
+                        d_pairs.iter_mut().zip(y_pairs).zip(u_row).zip(v_row)
+                    {
+                        let r_cr = r_cr_lut[usize::from(v)];
+                        let b_cb = b_cb_lut[usize::from(u)];
+                        let g_cb = g_cb_lut[usize::from(u)];
+                        let g_cr = g_cr_lut[usize::from(v)];
+                        let yn0 = y_lut[usize::from(y0)];
+                        let yn1 = y_lut[usize::from(y1)];
+                        dp[0] = [
+                            to_u8(yn0 + r_cr),
+                            to_u8(yn0 - g_cb - g_cr),
+                            to_u8(yn0 + b_cb),
+                        ];
+                        dp[1] = [
+                            to_u8(yn1 + r_cr),
+                            to_u8(yn1 - g_cb - g_cr),
+                            to_u8(yn1 + b_cb),
+                        ];
+                    }
+                    if let (Some(dp), Some(&y0)) = (d_tail.first_mut(), y_tail.first()) {
+                        let u = usize::from(u_row[uv_w - 1]);
+                        let v = usize::from(v_row[uv_w - 1]);
+                        let yn0 = y_lut[usize::from(y0)];
+                        *dp = [
+                            to_u8(yn0 + r_cr_lut[v]),
+                            to_u8(yn0 - g_cb_lut[u] - g_cr_lut[v]),
+                            to_u8(yn0 + b_cb_lut[u]),
+                        ];
+                    }
+                } else {
+                    for (((dp, &y0), &u), &v) in dst.iter_mut().zip(y_row).zip(u_row).zip(v_row) {
+                        let yn0 = y_lut[usize::from(y0)];
+                        let ui = usize::from(u);
+                        let vi = usize::from(v);
+                        *dp = [
+                            to_u8(yn0 + r_cr_lut[vi]),
+                            to_u8(yn0 - g_cb_lut[ui] - g_cr_lut[vi]),
+                            to_u8(yn0 + b_cb_lut[ui]),
+                        ];
+                    }
+                }
+            }
+            return Ok(RasterSamples::U8(out));
+        }
         let mut out = Vec::with_capacity(w * h * 3);
         for row in 0..h {
             for x in 0..w {
