@@ -179,51 +179,26 @@ pub(super) fn execute_raw_unpack_libimg(
 fn resolve_camera_profile_from_tuning(
     binary: &BinarySpec,
 ) -> Result<Option<libimg::raw::CameraProfile>> {
-    use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
     use std::time::SystemTime;
 
-    type DirSig = Vec<(OsString, u64, Option<SystemTime>)>;
+    type FileSig = (PathBuf, u64, Option<SystemTime>);
     struct CachedRegistry {
+        dir_rel: Option<String>,
+        cwd: Option<PathBuf>,
         dir: Option<PathBuf>,
-        sig: DirSig,
+        dir_mtime: Option<SystemTime>,
+        dir_len: u64,
+        files: Vec<FileSig>,
         reg: libimg::raw::CameraRegistry,
     }
     static CACHE: OnceLock<Mutex<Option<CachedRegistry>>> = OnceLock::new();
 
-    let (cam_dir, sig) = if let Some(dir_rel) = binary
+    let dir_rel = binary
         .runtime_tuning
         .get("cameras_config")
-        .and_then(|v| v.as_str())
-    {
-        validate_rel_path(dir_rel, "runtime_tuning.cameras_config")?;
-        let ws_root = crate::wasm_runner::find_workspace_root()?;
-        let cam_dir = ws_root.join(dir_rel);
-        if !cam_dir.is_dir() {
-            bail!(
-                "runtime_tuning.cameras_config '{}' does not exist at {}",
-                dir_rel,
-                cam_dir.display()
-            );
-        }
-        let mut sig = Vec::new();
-        for entry in std::fs::read_dir(&cam_dir)
-            .with_context(|| format!("reading CameraRegistry dir {}", cam_dir.display()))?
-        {
-            let entry = entry
-                .with_context(|| format!("reading CameraRegistry dir {}", cam_dir.display()))?;
-            let path = entry.path();
-            let meta = std::fs::metadata(&path)
-                .with_context(|| format!("statting CameraRegistry entry {}", path.display()))?;
-            sig.push((entry.file_name(), meta.len(), meta.modified().ok()));
-        }
-        sig.sort_by(|a, b| a.0.cmp(&b.0));
-        (Some(cam_dir), sig)
-    } else {
-        (None, Vec::new())
-    };
-
+        .and_then(|v| v.as_str());
     let raw_profile = binary
         .runtime_tuning
         .get("camera_profile")
@@ -233,20 +208,102 @@ fn resolve_camera_profile_from_tuning(
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let cache_hit = slot
-        .as_ref()
-        .is_some_and(|c| c.dir == cam_dir && c.sig == sig);
-    if !cache_hit {
-        let mut reg = libimg::raw::CameraRegistry::with_builtin_defaults()?;
-        if let Some(ref dir) = cam_dir {
-            reg.load_dir(dir)
-                .with_context(|| format!("loading CameraRegistry from {}", dir.display()))?;
+
+    // Fast path: when `dir_rel` and `cwd` match, check the directory's metadata once
+    // and, if its mtime/len are unchanged, verify only the cached `.toml` entries in
+    // place (skipping `find_workspace_root`, `read_dir`, allocations, and sorting while
+    // still detecting added, removed, renamed, or in-place-edited profile files).
+    let cwd = if dir_rel.is_some() {
+        std::env::current_dir().ok()
+    } else {
+        None
+    };
+    let fast_hit = match (slot.as_ref(), dir_rel) {
+        (Some(c), None) => c.dir_rel.is_none(),
+        (Some(c), Some(rel)) if c.dir_rel.as_deref() == Some(rel) && c.cwd == cwd => {
+            if let (Some(cam_dir), Some(expected_mtime)) = (c.dir.as_ref(), c.dir_mtime) {
+                std::fs::metadata(cam_dir).is_ok_and(|dm| {
+                    dm.is_dir()
+                        && dm.len() == c.dir_len
+                        && dm.modified().ok() == Some(expected_mtime)
+                }) && c.files.iter().all(|(path, len, mtime)| {
+                    std::fs::metadata(path).is_ok_and(|fm| {
+                        fm.is_file() && fm.len() == *len && fm.modified().ok() == *mtime
+                    })
+                })
+            } else {
+                false
+            }
         }
-        *slot = Some(CachedRegistry {
-            dir: cam_dir,
-            sig,
-            reg,
-        });
+        _ => false,
+    };
+
+    if !fast_hit {
+        let (cam_dir, dir_mtime, dir_len, files) = if let Some(rel) = dir_rel {
+            validate_rel_path(rel, "runtime_tuning.cameras_config")?;
+            let ws_root = crate::wasm_runner::find_workspace_root()?;
+            let cam_dir = ws_root.join(rel);
+            let dir_meta = match std::fs::metadata(&cam_dir) {
+                Ok(m) if m.is_dir() => m,
+                _ => bail!(
+                    "runtime_tuning.cameras_config '{}' does not exist at {}",
+                    rel,
+                    cam_dir.display()
+                ),
+            };
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(&cam_dir)
+                .with_context(|| format!("reading CameraRegistry dir {}", cam_dir.display()))?
+            {
+                let entry = entry
+                    .with_context(|| format!("reading CameraRegistry dir {}", cam_dir.display()))?;
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                    continue;
+                }
+                let meta = std::fs::metadata(&path)
+                    .with_context(|| format!("statting CameraRegistry entry {}", path.display()))?;
+                if meta.is_file() {
+                    files.push((path, meta.len(), meta.modified().ok()));
+                }
+            }
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            (
+                Some(cam_dir),
+                dir_meta.modified().ok(),
+                dir_meta.len(),
+                files,
+            )
+        } else {
+            (None, None, 0, Vec::new())
+        };
+
+        let same_files = slot
+            .as_ref()
+            .is_some_and(|c| c.dir == cam_dir && c.files == files);
+        if same_files {
+            if let Some(c) = slot.as_mut() {
+                c.dir_rel = dir_rel.map(str::to_owned);
+                c.cwd = cwd;
+                c.dir_mtime = dir_mtime;
+                c.dir_len = dir_len;
+            }
+        } else {
+            let mut reg = libimg::raw::CameraRegistry::with_builtin_defaults()?;
+            if let Some(ref dir) = cam_dir {
+                reg.load_dir(dir)
+                    .with_context(|| format!("loading CameraRegistry from {}", dir.display()))?;
+            }
+            *slot = Some(CachedRegistry {
+                dir_rel: dir_rel.map(str::to_owned),
+                cwd,
+                dir: cam_dir,
+                dir_mtime,
+                dir_len,
+                files,
+                reg,
+            });
+        }
     }
 
     let Some(raw) = raw_profile else {

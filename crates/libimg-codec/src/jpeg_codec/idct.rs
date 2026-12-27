@@ -172,9 +172,33 @@ pub(super) fn idct_8x8_t_checked(
 
 #[inline(always)]
 fn round_shift_u8(v: f32) -> u8 {
-    let v = if v > -128.0 { v } else { -128.0 };
-    let v = if v < 127.0 { v } else { 127.0 };
-    ((v + ROUND_SHIFT_MAGIC).to_bits() >> 15) as u8
+    // Clamping `v + 384.5` below at `256.0` (`0x4380_0000`) maps `v < -128.0`
+    // (and `NaN`) to `0`, `v in [-128.0, 127.0]` to `0..=255`, and `v > 127.0`
+    // (including `+inf`) to `255..=30_720` (inside `i16`), so baseline SSE2
+    // lowers 16 lanes to `addps` + `maxps` + `paddd` + `psrad` + `packssdw` + `packuswb`.
+    let s = v + ROUND_SHIFT_MAGIC;
+    let s = if s > 256.0 { s } else { 256.0 };
+    let q = (s.to_bits().wrapping_sub(0x4380_0000) as i32) >> 15;
+    q.clamp(0, 255) as u8
+}
+
+#[inline(always)]
+fn pack_rows_64(rows: &[[f32; 8]; 8]) -> [u8; 64] {
+    let flat = rows.as_flattened();
+    let mut o = [0u8; 64];
+    for i in 0..16 {
+        o[i] = round_shift_u8(flat[i]);
+    }
+    for i in 0..16 {
+        o[16 + i] = round_shift_u8(flat[16 + i]);
+    }
+    for i in 0..16 {
+        o[32 + i] = round_shift_u8(flat[32 + i]);
+    }
+    for i in 0..16 {
+        o[48 + i] = round_shift_u8(flat[48 + i]);
+    }
+    o
 }
 
 // Keep the 1D passes and 4x4 tile transpose out-of-line so LLVM auto-vectorizes
@@ -231,14 +255,14 @@ fn idct_1d_p1_half<const BASE: usize>(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
 }
 
 #[inline(never)]
-fn idct_1d_p1_low4(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
+fn idct_1d_p1_low4<const BASE: usize>(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
     let mut o = [[0.0f32; 4]; 8];
     let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut o;
     for i in 0..4 {
-        let x0 = b[0][i] as f32;
-        let x1 = b[1][i] as f32;
-        let x2 = b[2][i] as f32;
-        let x3 = b[3][i] as f32;
+        let x0 = b[0][BASE + i] as f32;
+        let x1 = b[1][BASE + i] as f32;
+        let x2 = b[2][BASE + i] as f32;
+        let x3 = b[3][BASE + i] as f32;
 
         let t2 = x2 * F32_C6;
         let t3 = t2 + x2 * F32_C2_NC6;
@@ -324,11 +348,7 @@ fn idct_1d_p2_8(
             o7[off + i] = e0 - d3;
         }
     }
-    let mut packed = [0u8; 64];
-    for (d, &v) in packed.iter_mut().zip(rows.as_flattened()) {
-        *d = round_shift_u8(v);
-    }
-    packed
+    pack_rows_64(&rows)
 }
 
 #[inline(never)]
@@ -371,11 +391,31 @@ fn idct_1d_p2_low4(tl: &[[f32; 4]; 4], tr: &[[f32; 4]; 4]) -> [u8; 64] {
             o7[off + i] = e0 - d3;
         }
     }
-    let mut packed = [0u8; 64];
-    for (d, &v) in packed.iter_mut().zip(rows.as_flattened()) {
-        *d = round_shift_u8(v);
+    pack_rows_64(&rows)
+}
+
+#[inline(always)]
+fn idct_1d_p2_rows2(t: &[[f32; 8]; 2]) -> [u8; 64] {
+    let mut rows = [[0.0f32; 8]; 8];
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut rows;
+    for i in 0..8 {
+        let t0 = t[0][i] * 0.125;
+        let x1 = t[1][i];
+        let z5 = x1 * P2_Z5;
+        let z1 = x1 * P2_Z1;
+        let z4 = x1 * P2_Z4 + z5;
+        let d0 = z1 + z5;
+        let d3 = x1 * P2_T3 + (z1 + z4);
+        o0[i] = t0 + d3;
+        o1[i] = t0 + z5;
+        o2[i] = t0 + z4;
+        o3[i] = t0 + d0;
+        o4[i] = t0 - d0;
+        o5[i] = t0 - z4;
+        o6[i] = t0 - z5;
+        o7[i] = t0 - d3;
     }
-    packed
+    pack_rows_64(&rows)
 }
 
 #[inline(never)]
@@ -402,30 +442,7 @@ fn idct_8x8_low2(b: &[[i32; 8]; 8]) -> [u8; 64] {
             x0 - d3,
         ];
     }
-    let mut rows = [[0.0f32; 8]; 8];
-    let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut rows;
-    for i in 0..8 {
-        let t0 = t[0][i] * 0.125;
-        let x1 = t[1][i];
-        let z5 = x1 * P2_Z5;
-        let z1 = x1 * P2_Z1;
-        let z4 = x1 * P2_Z4 + z5;
-        let d0 = z1 + z5;
-        let d3 = x1 * P2_T3 + (z1 + z4);
-        o0[i] = t0 + d3;
-        o1[i] = t0 + z5;
-        o2[i] = t0 + z4;
-        o3[i] = t0 + d0;
-        o4[i] = t0 - d0;
-        o5[i] = t0 - z4;
-        o6[i] = t0 - z5;
-        o7[i] = t0 - d3;
-    }
-    let mut packed = [0u8; 64];
-    for (d, &v) in packed.iter_mut().zip(rows.as_flattened()) {
-        *d = round_shift_u8(v);
-    }
-    packed
+    idct_1d_p2_rows2(&t)
 }
 
 /// Transpose a contiguous 4x4 `f32` tile via `u64` pair packing so LLVM lowers
@@ -468,7 +485,7 @@ pub(super) fn idct_8x8_t_bounded(
     simd_enabled: bool,
 ) {
     #[cfg(feature = "simd")]
-    if simd_enabled && libimg_simd::has_hw_jpeg() {
+    if simd_enabled {
         if (idx_or & 0b100_100) == 0 {
             libimg_simd::jpeg_idct_8x8_t_low4(block_t, out, stride);
         } else {
@@ -480,11 +497,20 @@ pub(super) fn idct_8x8_t_bounded(
     let packed = if (idx_or & 0b110_110) == 0 {
         idct_8x8_low2(block_t)
     } else if (idx_or & 0b100_100) == 0 {
-        let p1 = idct_1d_p1_low4(block_t);
+        let p1 = idct_1d_p1_low4::<0>(block_t);
         idct_1d_p2_low4(&transpose_4x4_tile(&p1[0]), &transpose_4x4_tile(&p1[1]))
     } else if (idx_or & 0b000_100) == 0 {
         let p1 = idct_1d_p1_half::<0>(block_t);
         idct_1d_p2_low4(&transpose_4x4_tile(&p1[0]), &transpose_4x4_tile(&p1[1]))
+    } else if (idx_or & 0b100_000) == 0 {
+        let top = idct_1d_p1_low4::<0>(block_t);
+        let bot = idct_1d_p1_low4::<4>(block_t);
+        idct_1d_p2_8(
+            &transpose_4x4_tile(&top[0]),
+            &transpose_4x4_tile(&top[1]),
+            &transpose_4x4_tile(&bot[0]),
+            &transpose_4x4_tile(&bot[1]),
+        )
     } else {
         let top = idct_1d_p1_half::<0>(block_t);
         let bot = idct_1d_p1_half::<4>(block_t);
@@ -617,6 +643,47 @@ mod tests {
                 idct_8x8_t_bounded(&blk, mask, &mut simd_out, 8, true);
                 assert_eq!(sparse, full, "{cols}x{rows} iter={iter}");
                 assert_eq!(simd_out, full, "{cols}x{rows} simd iter={iter}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_shift_u8_matches_clamped_ref_and_extremes() {
+        fn ref_rs(v: f32) -> u8 {
+            let v = if v > -128.0 { v } else { -128.0 };
+            let v = if v < 127.0 { v } else { 127.0 };
+            ((v + 384.5).to_bits() >> 15) as u8
+        }
+        for v in [
+            f32::NAN,
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::MIN,
+            f32::MAX,
+            -1e9,
+            1e9,
+            -384.5,
+            -128.5,
+            -128.0,
+            -0.0,
+            0.0,
+            126.5,
+            127.0,
+            127.5,
+            128.0,
+            512.0,
+        ] {
+            assert_eq!(round_shift_u8(v), ref_rs(v), "v={v:?}");
+        }
+        for k in -20_000i32..=20_000 {
+            let v = k as f32 * 0.01;
+            assert_eq!(round_shift_u8(v), ref_rs(v), "v={v}");
+        }
+        for k in -130i32..=130 {
+            let half = k as f32 + 0.5;
+            for v in [half.next_down(), half, half.next_up()] {
+                assert_eq!(round_shift_u8(v), ref_rs(v), "v={v:?}");
             }
         }
     }

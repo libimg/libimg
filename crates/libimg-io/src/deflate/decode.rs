@@ -13,9 +13,9 @@ const LITLEN_FAST_MASK: u64 = (1 << LITLEN_FAST_BITS) - 1;
 /// (each height-`h` subtree uses `2^h` slots and `>= h + 1` leaves; `288 * 32 / 6 = 1536`).
 const LITLEN_TABLE_LEN: usize = (1 << LITLEN_FAST_BITS) + 1536;
 
-const DIST_FAST_BITS: usize = 8;
+const DIST_FAST_BITS: usize = 9;
 const DIST_FAST_MASK: u64 = (1 << DIST_FAST_BITS) - 1;
-/// Primary (256) + worst-case complete subtables for `N = 32, max_bits = 15` (`32 * 128 / 8 = 512`).
+/// Primary (512) + worst-case complete subtables for `N = 32, max_bits = 15`.
 const DIST_TABLE_LEN: usize = (1 << DIST_FAST_BITS) + 512;
 
 const SUBTABLE_FLAG: u16 = 0x8000;
@@ -43,6 +43,23 @@ enum TreeKind {
 const DECODE_NEED_INPUT: i32 = -1;
 const DECODE_INVALID: i32 = -2;
 
+const REV8: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = (i as u8).reverse_bits();
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn rev_bits(code: u32, len: usize) -> usize {
+    let r = (u32::from(REV8[(code & 0xFF) as usize]) << 8)
+        | u32::from(REV8[((code >> 8) & 0xFF) as usize]);
+    (r >> (16 - len)) as usize
+}
+
 /// Canonical two-level Huffman table with `counts[0]` storing the maximum active code length
 /// (`0` for an empty distance tree) and `counts[1..=15]` storing per-length symbol counts.
 ///
@@ -54,6 +71,8 @@ struct Huffman<const N: usize, const FAST_BITS: usize, const TABLE_LEN: usize> {
     counts: [u16; MAX_BITS + 1],
     symbols: [u16; N],
     table: [u16; TABLE_LEN],
+    table_ready: bool,
+    slow_hits: u8,
 }
 
 impl<const N: usize, const FAST_BITS: usize, const TABLE_LEN: usize>
@@ -64,19 +83,34 @@ impl<const N: usize, const FAST_BITS: usize, const TABLE_LEN: usize>
             counts: [0; MAX_BITS + 1],
             symbols: [0; N],
             table: [0; TABLE_LEN],
+            table_ready: true,
+            slow_hits: 0,
         }
     }
 
     #[inline]
     fn build(&mut self, lengths: &[u8], kind: TreeKind) -> Result<(), DeflateError> {
-        build_huffman(
-            lengths,
-            kind,
-            FAST_BITS,
-            &mut self.counts,
-            &mut self.symbols,
-            &mut self.table,
-        )
+        build_huffman_counts(lengths, kind, &mut self.counts, &mut self.symbols)?;
+        populate_huffman_table(FAST_BITS, &self.counts, &self.symbols, &mut self.table);
+        self.table_ready = true;
+        self.slow_hits = 0;
+        Ok(())
+    }
+
+    #[inline]
+    fn build_lazy(&mut self, lengths: &[u8], kind: TreeKind) -> Result<(), DeflateError> {
+        build_huffman_counts(lengths, kind, &mut self.counts, &mut self.symbols)?;
+        self.table_ready = false;
+        self.slow_hits = 0;
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_table(&mut self) {
+        if !self.table_ready {
+            populate_huffman_table(FAST_BITS, &self.counts, &self.symbols, &mut self.table);
+            self.table_ready = true;
+        }
     }
 
     #[inline(always)]
@@ -88,7 +122,8 @@ impl<const N: usize, const FAST_BITS: usize, const TABLE_LEN: usize>
     }
 
     #[inline]
-    fn decode(&self, bit_buf: &mut u64, nbits: &mut u32) -> i32 {
+    fn decode(&mut self, bit_buf: &mut u64, nbits: &mut u32) -> i32 {
+        self.ensure_table();
         let mask = (1u64 << FAST_BITS) - 1;
         let mut entry = self.table[(*bit_buf & mask) as usize];
         if entry & SUBTABLE_FLAG != 0 {
@@ -110,13 +145,11 @@ impl<const N: usize, const FAST_BITS: usize, const TABLE_LEN: usize>
     }
 }
 
-fn build_huffman(
+fn build_huffman_counts(
     lengths: &[u8],
     kind: TreeKind,
-    fast_bits: usize,
     counts: &mut [u16; MAX_BITS + 1],
     symbols: &mut [u16],
-    table: &mut [u16],
 ) -> Result<(), DeflateError> {
     counts.fill(0);
     let mut total = 0usize;
@@ -135,10 +168,8 @@ fn build_huffman(
     }
     counts[0] = u16::from(max_len);
 
-    let fast_size = 1usize << fast_bits;
     if total == 0 {
         if kind == TreeKind::Dist {
-            table[..fast_size].fill(0);
             return Ok(());
         }
         return Err(DeflateError::InvalidHuffmanTree);
@@ -171,8 +202,23 @@ fn build_huffman(
         }
     }
 
-    let max_len_usize = usize::from(max_len);
-    if left > 0 {
+    Ok(())
+}
+
+#[inline(never)]
+fn populate_huffman_table(
+    fast_bits: usize,
+    counts: &[u16; MAX_BITS + 1],
+    symbols: &[u16],
+    table: &mut [u16],
+) {
+    let fast_size = 1usize << fast_bits;
+    let max_len_usize = usize::from(counts[0]);
+    if max_len_usize == 0 {
+        table[..fast_size].fill(0);
+        return;
+    }
+    if max_len_usize == 1 && counts[1] == 1 {
         // Single-symbol length-1 tree: code `0` maps to `symbols[0]`, code `1` is unused.
         table[0] = (symbols[0] << 4) | 1;
         table[1] = 0;
@@ -181,7 +227,7 @@ fn build_huffman(
             table.copy_within(0..filled, filled);
             filled <<= 1;
         }
-        return Ok(());
+        return;
     }
     // Complete tree: write each code once at its bit-reversed index and replicate shorter codes
     // into higher LSB-first bits by doubling via `copy_within`.
@@ -201,7 +247,7 @@ fn build_huffman(
             for _ in 0..count {
                 let sym = symbols[idx];
                 idx += 1;
-                let rev = (code.reverse_bits() >> (32 - len)) as usize;
+                let rev = rev_bits(code, len);
                 table[rev] = (sym << 4) | (len as u16);
                 code += 1;
             }
@@ -255,7 +301,7 @@ fn build_huffman(
                     }
                 }
                 if cur_valid {
-                    let rev = (code.reverse_bits() >> (32 - len)) as usize;
+                    let rev = rev_bits(code, len);
                     let mut slot = rev >> fast_bits;
                     let entry = (sym << 4) | (len as u16);
                     while slot < cur_sub_size {
@@ -268,8 +314,6 @@ fn build_huffman(
             code <<= 1;
         }
     }
-
-    Ok(())
 }
 
 fn decode_canonical(
@@ -332,31 +376,36 @@ fn copy_match_fast(output: &mut [u8], out_pos: usize, dist: usize, len: usize) {
         let start = out_pos - dist;
         dst[..16].copy_from_slice(&src[start..start + 16]);
         if len > 16 {
-            let mut i = 16usize;
-            if dist >= 32 {
-                loop {
-                    let (s, d) = output.split_at_mut(out_pos + i);
-                    let st = out_pos + i - dist;
-                    d[..32].copy_from_slice(&s[st..st + 32]);
-                    i += 32;
-                    if i >= len {
-                        return;
-                    }
-                }
-            }
-            loop {
-                let (s, d) = output.split_at_mut(out_pos + i);
-                let st = out_pos + i - dist;
-                d[..16].copy_from_slice(&s[st..st + 16]);
-                i += 16;
-                if i >= len {
-                    return;
-                }
-            }
+            copy_match_long(output, out_pos, dist, len);
         }
         return;
     }
     copy_match_lt16(output, out_pos, dist, len);
+}
+
+#[inline(never)]
+fn copy_match_long(output: &mut [u8], out_pos: usize, dist: usize, len: usize) {
+    let mut i = 16usize;
+    if dist >= 32 {
+        loop {
+            let (s, d) = output.split_at_mut(out_pos + i);
+            let st = out_pos + i - dist;
+            d[..32].copy_from_slice(&s[st..st + 32]);
+            i += 32;
+            if i >= len {
+                return;
+            }
+        }
+    }
+    loop {
+        let (s, d) = output.split_at_mut(out_pos + i);
+        let st = out_pos + i - dist;
+        d[..16].copy_from_slice(&s[st..st + 16]);
+        i += 16;
+        if i >= len {
+            return;
+        }
+    }
 }
 
 #[inline(never)]
@@ -435,19 +484,22 @@ fn encode_lit_fast_nonlit(sym: u16, len: usize) -> u32 {
         let lextra = u32::from(LEN_EXTRA[li]);
         let mask = (1u32 << lextra) - 1;
         let base = u32::from(LEN_BASE[li]);
-        (base << 17) | (mask << 12) | ((len as u32) << 8) | (len as u32 + lextra)
+        // Keep bits 12..14 zero so `bits.wrapping_shr(fe >> 8)` shifts by `len` without masking.
+        (base << 19) | (mask << 14) | ((len as u32) << 8) | (len as u32 + lextra)
     } else {
         (u32::from(sym) << 20) | ((len as u32) << 16)
     }
 }
 
 #[inline(always)]
-fn encode_dist_fast(sym: u16, len: usize) -> u32 {
+fn encode_dist_fast(sym: u16, len: usize) -> u64 {
     if sym < 30 {
         let di = usize::from(sym);
         let dextra = u32::from(DIST_EXTRA[di]);
-        let base = u32::from(DIST_BASE[di]);
-        (base << 16) | (dextra << 12) | ((len as u32) << 8) | (len as u32 + dextra)
+        let base = u64::from(DIST_BASE[di]);
+        let mask = (1u64 << dextra) - 1;
+        // Bits 0..6: total (<= 22), 8..14: clen (<= 9), 16..31: base, 32..45: extra mask.
+        (mask << 32) | (base << 16) | ((len as u64) << 8) | (len as u64 + u64::from(dextra))
     } else {
         0
     }
@@ -497,12 +549,41 @@ fn decode_lit_entry(
 #[cold]
 #[inline(never)]
 fn decode_lit_slow(
-    litlen: &Huffman<288, LITLEN_FAST_BITS, LITLEN_TABLE_LEN>,
+    litlen: &mut Huffman<288, LITLEN_FAST_BITS, LITLEN_TABLE_LEN>,
     entry: u16,
-    bits: &mut u64,
-    nb: &mut u32,
-) -> Result<SlowLit, DeflateError> {
-    decode_lit_entry(litlen, entry, bits, nb)
+    mut bits: u64,
+    mut nb: u32,
+) -> Result<(SlowLit, u64, u32), DeflateError> {
+    let res = if entry != 0 {
+        decode_lit_entry(litlen, entry, &mut bits, &mut nb)?
+    } else if litlen.table_ready || litlen.slow_hits >= 16 {
+        litlen.ensure_table();
+        let e = litlen.table[(bits & LITLEN_FAST_MASK) as usize];
+        decode_lit_entry(litlen, e, &mut bits, &mut nb)?
+    } else {
+        litlen.slow_hits += 1;
+        let s = decode_canonical(&litlen.counts, &litlen.symbols, &mut bits, &mut nb);
+        if s < 0 {
+            SlowLit::Fallback
+        } else {
+            let sym = s as u16;
+            if sym < 256 {
+                SlowLit::Literal(sym as u8)
+            } else if sym == 256 {
+                SlowLit::Eob
+            } else if sym > 285 {
+                return Err(DeflateError::InvalidSymbol);
+            } else {
+                let li = usize::from(sym - 257);
+                let lextra = u32::from(LEN_EXTRA[li]);
+                let l = usize::from(LEN_BASE[li]) + (bits & ((1u64 << lextra) - 1)) as usize;
+                bits >>= lextra;
+                nb -= lextra;
+                SlowLit::Length(l)
+            }
+        }
+    };
+    Ok((res, bits, nb))
 }
 
 #[inline(always)]
@@ -541,11 +622,111 @@ fn decode_dist_entry(
 #[cold]
 #[inline(never)]
 fn decode_dist_slow(
-    dist: &Huffman<32, DIST_FAST_BITS, DIST_TABLE_LEN>,
-    bits: &mut u64,
-    nb: &mut u32,
-) -> Result<usize, DeflateError> {
-    decode_dist_entry(dist, bits, nb)
+    dist: &mut Huffman<32, DIST_FAST_BITS, DIST_TABLE_LEN>,
+    mut bits: u64,
+    mut nb: u32,
+) -> Result<(usize, u64, u32), DeflateError> {
+    let d = if dist.table_ready || dist.slow_hits >= 8 {
+        dist.ensure_table();
+        decode_dist_entry(dist, &mut bits, &mut nb)?
+    } else {
+        dist.slow_hits += 1;
+        let s = decode_canonical(&dist.counts, &dist.symbols, &mut bits, &mut nb);
+        if !(0..30).contains(&s) {
+            return Err(DeflateError::InvalidDistance);
+        }
+        let di = s as usize;
+        let dextra = u32::from(DIST_EXTRA[di]);
+        let val = usize::from(DIST_BASE[di]) + (bits & ((1u64 << dextra) - 1)) as usize;
+        bits >>= dextra;
+        nb -= dextra;
+        val
+    };
+    Ok((d, bits, nb))
+}
+
+/// Speculatively decode 7 fixed-width 8-bit literals per refill when a block's
+/// literal tree has `min_lit_len == 8` and `counts[8] >= 224`.
+///
+/// Because no literal is shorter than 8 bits (so no 2-literal pair fits in
+/// `LIT_PAIR_BITS <= 14`), `(lit_fast[b] & 0xFF) == 0x48` holds if and only if
+/// `b` is an 8-bit literal code. Returns `(bits, nb, ip, op, stop)` where
+/// `stop == true` means EOF or `op > out_limit`; otherwise `nb & 63 >= 32` and
+/// the next `lit_fast` entry is non-literal (`fe & 0xC0 == 0`).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn decode_lit8_burst(
+    lit_fast: &[u32; LIT_PAIR_SIZE],
+    input: &[u8],
+    output: &mut [u8],
+    out_limit: usize,
+    (mut bits, mut nb, mut ip, mut op): (u64, u32, usize, usize),
+) -> (u64, u32, usize, usize, bool) {
+    while op <= out_limit {
+        let Some(chunk) = input.get(ip..).and_then(|s| s.first_chunk::<8>()) else {
+            return (bits, nb, ip, op, true);
+        };
+        bits |= u64::from_le_bytes(*chunk).wrapping_shl(nb);
+        ip += (((!nb) >> 3) & 7) as usize;
+        nb |= 56;
+        let Some(out_win) = output.get_mut(op..).and_then(|s| s.first_chunk_mut::<8>()) else {
+            return (bits, nb, ip, op, true);
+        };
+        let e0 = lit_fast[(bits & 0xFF) as usize];
+        let e1 = lit_fast[((bits >> 8) & 0xFF) as usize];
+        let e2 = lit_fast[((bits >> 16) & 0xFF) as usize];
+        let e3 = lit_fast[((bits >> 24) & 0xFF) as usize];
+        let e4 = lit_fast[((bits >> 32) & 0xFF) as usize];
+        let e5 = lit_fast[((bits >> 40) & 0xFF) as usize];
+        let e6 = lit_fast[((bits >> 48) & 0xFF) as usize];
+        let bad = (e0 ^ 0x48)
+            | (e1 ^ 0x48)
+            | (e2 ^ 0x48)
+            | (e3 ^ 0x48)
+            | (e4 ^ 0x48)
+            | (e5 ^ 0x48)
+            | (e6 ^ 0x48);
+        if (bad & 0xFF) == 0 {
+            out_win[0] = (e0 >> 8) as u8;
+            out_win[1] = (e1 >> 8) as u8;
+            out_win[2] = (e2 >> 8) as u8;
+            out_win[3] = (e3 >> 8) as u8;
+            out_win[4] = (e4 >> 8) as u8;
+            out_win[5] = (e5 >> 8) as u8;
+            out_win[6] = (e6 >> 8) as u8;
+            bits >>= 56;
+            nb = nb.wrapping_sub(56);
+            op += 7;
+            continue;
+        }
+        // Drain up to the first non-8-bit symbol (keeping `nb & 63 >= 28` if we exit).
+        for slot in out_win.iter_mut().take(7) {
+            if (nb & 63) < LIT_PAIR_BITS as u32 {
+                break;
+            }
+            let e = lit_fast[(bits & LIT_PAIR_MASK) as usize];
+            if e & 0xC0 == 0 {
+                if (nb & 63) < 32 {
+                    let Some(c2) = input.get(ip..).and_then(|s| s.first_chunk::<8>()) else {
+                        return (bits, nb, ip, op, true);
+                    };
+                    bits |= u64::from_le_bytes(*c2).wrapping_shl(nb);
+                    ip += (((!nb) >> 3) & 7) as usize;
+                    nb |= 56;
+                }
+                return (bits, nb, ip, op, false);
+            }
+            // `min_lit_len == 8` guarantees every literal entry is a single byte.
+            *slot = (e >> 8) as u8;
+            op += 1;
+            bits = bits.wrapping_shr(e);
+            nb = nb.wrapping_sub(e);
+            if (e & 0x3F) != 8 {
+                break;
+            }
+        }
+    }
+    (bits, nb, ip, op, true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -595,6 +776,8 @@ pub struct Decompressor {
     total_in: u64,
     total_out: u64,
     lit_fast_ready: bool,
+    /// `0` = standard 3-step burst, `1` = 8-bit parallel burst, `2` = prefix-fused `(hi, lo9)`.
+    lit_mode: u8,
     simd_enabled: bool,
     compact_calls: u8,
     litlen: Huffman<288, LITLEN_FAST_BITS, LITLEN_TABLE_LEN>,
@@ -603,14 +786,14 @@ pub struct Decompressor {
     ///   `u64::wrapping_shr` and mod-64 `nb` subtraction need no mask), `bits 8..32` = up to 3
     ///   little-endian literal bytes.
     /// - `bits 6..8 == 0 && bits 0..6 != 0` (direct length `257..=285`): `bits 0..6` =
-    ///   `clen + lextra` (`1..=17`), `bits 8..12` = `clen`, `bits 12..17` = `(1 << lextra) - 1`,
-    ///   `bits 17..26` = `len_base`.
+    ///   `clen + lextra` (`1..=19`), `bits 8..14` = `clen`, `bits 14..19` = `(1 << lextra) - 1`,
+    ///   `bits 19..28` = `len_base`.
     /// - `bits 0..8 == 0` (slow path): `bits 16..32` = raw `u16` `litlen` entry.
     lit_fast: [u32; LIT_PAIR_SIZE],
-    /// Lazily populated 8-bit direct distance table (`0` = fallback to `dist`).
-    /// `bits 0..6` = `dclen + dextra` (`1..=21`), `bits 8..12` = `dclen`,
-    /// `bits 12..16` = `dextra`, `bits 16..31` = `dist_base`.
-    dist_fast: [u32; 1 << DIST_FAST_BITS],
+    /// Lazily populated 9-bit direct distance table (`0` = fallback to `dist`).
+    /// `bits 0..6` = `dclen + dextra` (`1..=22`), `bits 8..14` = `dclen`,
+    /// `bits 16..31` = `dist_base`, `bits 32..45` = `(1 << dextra) - 1`.
+    dist_fast: [u64; 1 << DIST_FAST_BITS],
     /// Holds the distance tree during block decoding and is temporarily reused for
     /// the 19-symbol code-length tree while parsing a dynamic block header.
     dist: Huffman<32, DIST_FAST_BITS, DIST_TABLE_LEN>,
@@ -662,6 +845,7 @@ impl Decompressor {
             total_in: 0,
             total_out: 0,
             lit_fast_ready: false,
+            lit_mode: 0,
             simd_enabled: false,
             compact_calls: 0,
             litlen: Huffman::empty(),
@@ -708,6 +892,7 @@ impl Decompressor {
         self.total_in = 0;
         self.total_out = 0;
         self.lit_fast_ready = false;
+        self.lit_mode = 0;
         self.compact_calls = 0;
     }
 
@@ -802,6 +987,7 @@ impl Decompressor {
 
     #[inline(never)]
     fn build_lit_fast(&mut self) {
+        self.lit_mode = 0;
         let max_len = usize::from(self.litlen.counts[0]);
         if max_len == 1 && self.litlen.counts[1] == 1 {
             let sym = self.litlen.symbols[0];
@@ -822,6 +1008,8 @@ impl Decompressor {
             let mut idx = 0usize;
             let mut filled = 0usize;
             let mut min_lit_len = 0usize;
+            let mut c9_start = 0u32;
+            let mut c9_end = 0u32;
             // Packed `(rev << 16) | (sym << 8) | len`, sorted by non-decreasing `len`.
             let mut short_lits = [0u32; 256];
             let mut short_len = 0usize;
@@ -836,16 +1024,23 @@ impl Decompressor {
                     if filled == 0 {
                         filled = 1usize << len;
                     }
+                    if len == 9 {
+                        c9_start = code;
+                        c9_end = code;
+                    }
                     for _ in 0..count {
                         let sym = self.litlen.symbols[idx];
                         idx += 1;
-                        let rev = (code.reverse_bits() >> (32 - len)) as usize;
+                        let rev = rev_bits(code, len);
                         if sym < 256 {
+                            if len == 9 {
+                                c9_end = code + 1;
+                            }
                             if min_lit_len == 0 {
                                 min_lit_len = len;
                             }
                             let packed = (u32::from(sym) << 8) | (len as u32);
-                            if len + min_lit_len <= LIT_PAIR_BITS {
+                            if len + min_lit_len <= LIT_PAIR_BITS || len <= 8 {
                                 short_lits[short_len] = ((rev as u32) << 16) | packed;
                                 short_len += 1;
                             }
@@ -865,54 +1060,106 @@ impl Decompressor {
                 }
             }
             if max_len > LIT_PAIR_BITS {
-                // Every remaining 12-bit canonical prefix belongs to a code of length `13..=15`.
+                // Every remaining canonical prefix belongs to a code of length `> LIT_PAIR_BITS`.
                 for prefix in (code >> 1)..(LIT_PAIR_SIZE as u32) {
-                    let rev = (prefix.reverse_bits() >> (32 - LIT_PAIR_BITS)) as usize;
-                    self.lit_fast[rev] =
-                        u32::from(self.litlen.table[rev & LITLEN_FAST_MASK as usize]) << 16;
+                    let rev = rev_bits(prefix, LIT_PAIR_BITS);
+                    self.lit_fast[rev] = 0;
                 }
             }
+            self.lit_mode = if min_lit_len == 8 && self.litlen.counts[8] >= 224 {
+                1
+            } else if cfg!(not(target_arch = "wasm32"))
+                && (1..=8).contains(&min_lit_len)
+                && c9_end - c9_start >= 128
+            {
+                2
+            } else {
+                0
+            };
 
-            // Fuse 2- and 3-literal prefixes directly from the sorted short-literal list so
-            // high-entropy blocks (`min_lit_len * 2 > LIT_PAIR_BITS`) do zero pairing work.
-            let shorts = &short_lits[..short_len];
-            for &a in shorts {
-                let l1 = (a & 0xFF) as usize;
-                let s1 = a & 0xFF00;
-                let r1 = (a >> 16) as usize;
-                for &b in shorts {
-                    let l2 = (b & 0xFF) as usize;
-                    let l12 = l1 + l2;
-                    if l12 > LIT_PAIR_BITS {
+            if self.lit_mode == 2 {
+                // Prefix-length fusion for `(hi, lo9)` pairs (up to 17 bits total) inside the
+                // existing 12-bit `lit_fast` table! Canonical length-9 literals occupy the
+                // contiguous range `[c9_start, c9_end)`. Whenever a literal `hi` of length
+                // `l1 <= 8` is followed by a `rem = 12 - l1`-bit prefix whose every 9-bit
+                // extension lies in `[c9_start, c9_end)`, we already know the exact combined
+                // length `l1 + 9` from 12 bits alone. Store `(l1 << 16) | (sym_hi << 8) |
+                // (2 << 6) | (l1 + 9)`: the decoder shifts `bits` by `l1 + 9` in one step
+                // (zero extra branches or cmovs on the critical path) and fetches `sym_lo`
+                // from `lit_fast[(bits >> l1) & 0x1FF] >> 8` off the critical path.
+                let shorts = &short_lits[..short_len];
+                for &a in shorts {
+                    let l1 = (a & 0xFF) as usize;
+                    if l1 > 8 {
                         break;
                     }
-                    let r12 = r1 | (((b >> 16) as usize) << l1);
-                    let s12 = s1 | ((b & 0xFF00) << 8);
-                    let e12 = s12 | (2 << 6) | (l12 as u32);
-                    if l12 == LIT_PAIR_BITS {
-                        self.lit_fast[r12] = e12;
-                        continue;
-                    }
-                    let step12 = 1usize << l12;
-                    let mut slot = r12;
-                    while slot < LIT_PAIR_SIZE {
-                        self.lit_fast[slot] = e12;
-                        slot += step12;
-                    }
-                    if l12 + min_lit_len <= LIT_PAIR_BITS {
-                        for &c in shorts {
-                            let l3 = (c & 0xFF) as usize;
-                            let l123 = l12 + l3;
-                            if l123 > LIT_PAIR_BITS {
-                                break;
+                    let s1 = a & 0xFF00;
+                    let r1 = (a >> 16) as usize;
+                    let entry = ((l1 as u32) << 16) | s1 | (2 << 6) | (l1 as u32 + 9);
+                    let rem = LIT_PAIR_BITS - l1;
+                    if rem < 9 {
+                        let shift = 9 - rem;
+                        let q_lo = c9_start.div_ceil(1u32 << shift);
+                        let q_hi = c9_end >> shift;
+                        for q in q_lo..q_hi {
+                            self.lit_fast[r1 | (rev_bits(q, rem) << l1)] = entry;
+                        }
+                    } else {
+                        let step = 1usize << (l1 + 9);
+                        for q in c9_start..c9_end {
+                            let mut slot = r1 | (rev_bits(q, 9) << l1);
+                            while slot < LIT_PAIR_SIZE {
+                                self.lit_fast[slot] = entry;
+                                slot += step;
                             }
-                            let r123 = r12 | (((c >> 16) as usize) << l12);
-                            let e123 = s12 | ((c & 0xFF00) << 16) | (3 << 6) | (l123 as u32);
-                            let step123 = 1usize << l123;
-                            let mut slot3 = r123;
-                            while slot3 < LIT_PAIR_SIZE {
-                                self.lit_fast[slot3] = e123;
-                                slot3 += step123;
+                        }
+                    }
+                }
+            } else {
+                // Fuse 2- and 3-literal prefixes directly from the sorted short-literal list so
+                // high-entropy blocks (`min_lit_len * 2 > LIT_PAIR_BITS`) do zero pairing work.
+                let shorts = &short_lits[..short_len];
+                for &a in shorts {
+                    let l1 = (a & 0xFF) as usize;
+                    if l1 + min_lit_len > LIT_PAIR_BITS {
+                        break;
+                    }
+                    let s1 = a & 0xFF00;
+                    let r1 = (a >> 16) as usize;
+                    for &b in shorts {
+                        let l2 = (b & 0xFF) as usize;
+                        let l12 = l1 + l2;
+                        if l12 > LIT_PAIR_BITS {
+                            break;
+                        }
+                        let r12 = r1 | (((b >> 16) as usize) << l1);
+                        let s12 = s1 | ((b & 0xFF00) << 8);
+                        let e12 = s12 | (2 << 6) | (l12 as u32);
+                        if l12 == LIT_PAIR_BITS {
+                            self.lit_fast[r12] = e12;
+                            continue;
+                        }
+                        let step12 = 1usize << l12;
+                        let mut slot = r12;
+                        while slot < LIT_PAIR_SIZE {
+                            self.lit_fast[slot] = e12;
+                            slot += step12;
+                        }
+                        if l12 + min_lit_len <= LIT_PAIR_BITS {
+                            for &c in shorts {
+                                let l3 = (c & 0xFF) as usize;
+                                let l123 = l12 + l3;
+                                if l123 > LIT_PAIR_BITS {
+                                    break;
+                                }
+                                let r123 = r12 | (((c >> 16) as usize) << l12);
+                                let e123 = s12 | ((c & 0xFF00) << 16) | (3 << 6) | (l123 as u32);
+                                let step123 = 1usize << l123;
+                                let mut slot3 = r123;
+                                while slot3 < LIT_PAIR_SIZE {
+                                    self.lit_fast[slot3] = e123;
+                                    slot3 += step123;
+                                }
                             }
                         }
                     }
@@ -950,7 +1197,7 @@ impl Decompressor {
                     for _ in 0..count {
                         let sym = self.dist.symbols[idx];
                         idx += 1;
-                        let rev = (code.reverse_bits() >> (32 - len)) as usize;
+                        let rev = rev_bits(code, len);
                         self.dist_fast[rev] = encode_dist_fast(sym, len);
                         code += 1;
                     }
@@ -965,7 +1212,7 @@ impl Decompressor {
             }
             if dmax > DIST_FAST_BITS {
                 for prefix in (code >> 1)..(dsize as u32) {
-                    self.dist_fast[(prefix as u8).reverse_bits() as usize] = 0;
+                    self.dist_fast[rev_bits(prefix, DIST_FAST_BITS)] = 0;
                 }
             }
         }
@@ -974,7 +1221,7 @@ impl Decompressor {
 
     /// Fast loop for decoding dynamic-block `litlen + dist` code lengths when at least 8 input
     /// bytes remain. RFC 1951 code-length codes are `<= 7` bits and complete, so every lookup in
-    /// `self.dist.table` (8-bit primary) is a direct hit.
+    /// `self.dist.table` (9-bit primary) is a direct hit.
     #[inline(never)]
     fn decode_dyn_lengths_fast(
         &mut self,
@@ -1046,6 +1293,8 @@ impl Decompressor {
         output: &mut [u8],
         mut op: usize,
     ) -> Result<(usize, usize, bool), DeflateError> {
+        self.litlen.ensure_table();
+        self.dist.ensure_table();
         let mut bits = self.bit_buf;
         let mut nb = self.nbits;
         let mut ip = 0usize;
@@ -1100,23 +1349,44 @@ impl Decompressor {
     /// Fast-path loop using a 12-bit multi-literal table (up to 3 literals per lookup) with
     /// lookup-before-refill and mod-64 `nb` tracking (keeping refills and bit-count masks off
     /// the critical path). `output` is pre-sliced at `valid_start`.
-    #[inline(never)]
+    #[inline]
     fn decode_symbols_fast(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        op: usize,
+    ) -> Result<(usize, usize, bool), DeflateError> {
+        if !self.lit_fast_ready {
+            self.build_lit_fast();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        match self.lit_mode {
+            1 => return self.decode_symbols_fast_inner::<1>(input, output, op),
+            2 => return self.decode_symbols_fast_inner::<2>(input, output, op),
+            _ => {}
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = self.lit_mode;
+        self.decode_symbols_fast_inner::<0>(input, output, op)
+    }
+
+    #[inline(never)]
+    fn decode_symbols_fast_inner<const MODE: u8>(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         mut op: usize,
     ) -> Result<(usize, usize, bool), DeflateError> {
-        if !self.lit_fast_ready {
-            self.build_lit_fast();
-        }
         let mut bits = self.bit_buf;
         // Only the low 6 bits of `nb` (`nb & 63`) hold the exact valid bit count (`0..=63`);
         // subtracting `fe`/`df` via `wrapping_sub` avoids masking on the critical path because
         // `nb & 63` is always strictly larger than the consumed bit count (no borrow from bit 6).
         let mut nb = self.nbits;
         let mut ip = 0usize;
-        let out_limit = output.len().saturating_sub(FAST_OUT_HEADROOM);
+        if output.len() < FAST_OUT_HEADROOM {
+            return Ok((0, op, false));
+        }
+        let out_limit = output.len() - FAST_OUT_HEADROOM;
         let win = self.window_size;
         let mut hit_eob = false;
 
@@ -1131,52 +1401,119 @@ impl Decompressor {
         // Loop invariant: `nb & 63 >= 32` and `fe == self.lit_fast[(bits & LIT_PAIR_MASK)]`.
         'outer: while op <= out_limit {
             if fe & 0xC0 != 0 {
-                // Burst 3 fused literal lookups (`<= 36` bits, `<= 9` bytes) per refill, leaving
-                // `nb & 63 >= 20 >= 12` so the next `lit_fast` lookup starts before the refill.
-                'lit: loop {
-                    let Some(chunk) = input.get(ip..).and_then(|s| s.first_chunk::<8>()) else {
-                        break 'outer;
-                    };
-                    bits |= u64::from_le_bytes(*chunk).wrapping_shl(nb);
-                    ip += (((!nb) >> 3) & 7) as usize;
-                    nb |= 56;
-                    if fe & 0xC0 == 0 {
-                        break 'lit;
+                if MODE == 1 {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (b, n, i, o, stop) = decode_lit8_burst(
+                            &self.lit_fast,
+                            input,
+                            output,
+                            out_limit,
+                            (bits, nb, ip, op),
+                        );
+                        bits = b;
+                        nb = n;
+                        ip = i;
+                        op = o;
+                        if stop {
+                            break 'outer;
+                        }
+                        fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
                     }
-                    let Some(out_win) =
-                        output.get_mut(op..).and_then(|s| s.first_chunk_mut::<16>())
-                    else {
-                        break 'outer;
-                    };
+                } else if MODE == 2 {
+                    // Prefix-fused `(hi, lo9)` burst: each entry consumes `<= 17` bits and
+                    // emits 1 or 2 bytes (`sym_lo` fetched from the 2 KiB `lit_fast[..512]`
+                    // slice off the critical path; overwritten when `k == 1`). Two steps
+                    // consume `<= 34` bits, leaving `nb & 63 >= 22 >= 12` before refill.
+                    'lit9: loop {
+                        let Some(chunk) = input.get(ip..).and_then(|s| s.first_chunk::<8>()) else {
+                            break 'outer;
+                        };
+                        bits |= u64::from_le_bytes(*chunk).wrapping_shl(nb);
+                        ip += (((!nb) >> 3) & 7) as usize;
+                        nb |= 56;
+                        if fe & 0xC0 == 0 {
+                            break 'lit9;
+                        }
+                        let out_win = &mut output[op..op + 8];
 
-                    bits = bits.wrapping_shr(fe);
-                    nb = nb.wrapping_sub(fe);
-                    out_win[0..4].copy_from_slice(&(fe >> 8).to_le_bytes());
-                    let mut k = ((fe >> 6) & 3) as usize;
-                    fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
-                    if fe & 0xC0 == 0 {
+                        // Step 0: `nb >= 56` -> `>= 39 >= 32`.
+                        let lo0_idx = (bits.wrapping_shr(fe >> 16) & 0x1FF) as usize;
+                        bits = bits.wrapping_shr(fe);
+                        nb = nb.wrapping_sub(fe);
+                        out_win[0] = (fe >> 8) as u8;
+                        out_win[1] = (self.lit_fast[lo0_idx] >> 8) as u8;
+                        let k0 = ((fe >> 6) & 3) as usize;
+                        fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
+                        if fe & 0xC0 == 0 {
+                            op += k0;
+                            break 'lit9;
+                        }
+
+                        // Step 1: `nb >= 39` -> `>= 22 >= 12`.
+                        let lo1_idx = (bits.wrapping_shr(fe >> 16) & 0x1FF) as usize;
+                        bits = bits.wrapping_shr(fe);
+                        nb = nb.wrapping_sub(fe);
+                        out_win[k0] = (fe >> 8) as u8;
+                        out_win[k0 + 1] = (self.lit_fast[lo1_idx] >> 8) as u8;
+                        op += k0 + ((fe >> 6) & 3) as usize;
+                        fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
+                        if op > out_limit {
+                            break 'outer;
+                        }
+                    }
+                } else {
+                    // Burst 3 fused literal lookups (`<= 3 * LIT_PAIR_BITS <= 42` bits,
+                    // `<= 9` bytes) per refill, leaving `nb & 63 >= 14 >= LIT_PAIR_BITS`
+                    // so the next `lit_fast` lookup starts before the refill.
+                    'lit: loop {
+                        let Some(chunk) = input.get(ip..).and_then(|s| s.first_chunk::<8>()) else {
+                            break 'outer;
+                        };
+                        bits |= u64::from_le_bytes(*chunk).wrapping_shl(nb);
+                        ip += (((!nb) >> 3) & 7) as usize;
+                        nb |= 56;
+                        let out_win = &mut output[op..op + 16];
+
+                        bits = bits.wrapping_shr(fe);
+                        nb = nb.wrapping_sub(fe);
+                        out_win[0..4].copy_from_slice(&(fe >> 8).to_le_bytes());
+                        let mut k = ((fe >> 6) & 3) as usize;
+                        fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
+                        if fe & 0xC0 == 0 {
+                            op += k;
+                            break 'lit;
+                        }
+
+                        bits = bits.wrapping_shr(fe);
+                        nb = nb.wrapping_sub(fe);
+                        out_win[k..k + 4].copy_from_slice(&(fe >> 8).to_le_bytes());
+                        k += ((fe >> 6) & 3) as usize;
+                        fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
+                        if fe & 0xC0 == 0 {
+                            op += k;
+                            break 'lit;
+                        }
+
+                        bits = bits.wrapping_shr(fe);
+                        nb = nb.wrapping_sub(fe);
+                        out_win[k..k + 4].copy_from_slice(&(fe >> 8).to_le_bytes());
+                        k += ((fe >> 6) & 3) as usize;
                         op += k;
-                        break 'lit;
-                    }
-
-                    bits = bits.wrapping_shr(fe);
-                    nb = nb.wrapping_sub(fe);
-                    out_win[k..k + 4].copy_from_slice(&(fe >> 8).to_le_bytes());
-                    k += ((fe >> 6) & 3) as usize;
-                    fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
-                    if fe & 0xC0 == 0 {
-                        op += k;
-                        break 'lit;
-                    }
-
-                    bits = bits.wrapping_shr(fe);
-                    nb = nb.wrapping_sub(fe);
-                    out_win[k..k + 4].copy_from_slice(&(fe >> 8).to_le_bytes());
-                    k += ((fe >> 6) & 3) as usize;
-                    op += k;
-                    fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
-                    if op > out_limit {
-                        break 'outer;
+                        fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
+                        if op > out_limit {
+                            break 'outer;
+                        }
+                        if fe & 0xC0 == 0 {
+                            let Some(c2) = input.get(ip..).and_then(|s| s.first_chunk::<8>())
+                            else {
+                                break 'outer;
+                            };
+                            bits |= u64::from_le_bytes(*c2).wrapping_shl(nb);
+                            ip += (((!nb) >> 3) & 7) as usize;
+                            nb |= 56;
+                            break 'lit;
+                        }
                     }
                 }
             }
@@ -1189,23 +1526,24 @@ impl Decompressor {
             let word = u64::from_le_bytes(*chunk);
 
             let len = if fe & 0x3F != 0 {
-                let extra = (bits >> ((fe >> 8) & 0xF)) as u32 & ((fe >> 12) & 0x1F);
-                let l = ((fe >> 17) + extra) as usize;
+                let extra = bits.wrapping_shr(fe >> 8) as u32 & ((fe >> 14) & 0x1F);
+                let l = ((fe >> 19) + extra) as usize;
                 bits = bits.wrapping_shr(fe);
                 nb = nb.wrapping_sub(fe);
                 l
             } else {
-                let mut nb_lo = nb & 63;
-                let res = decode_lit_slow(&self.litlen, (fe >> 16) as u16, &mut bits, &mut nb_lo)?;
-                nb = nb_lo;
+                let (res, b, n) =
+                    decode_lit_slow(&mut self.litlen, (fe >> 16) as u16, bits, nb & 63)?;
+                bits = b;
+                nb = n;
                 match res {
-                    SlowLit::Literal(b) => {
-                        output[op] = b;
+                    SlowLit::Literal(byte) => {
+                        output[op] = byte;
                         op += 1;
-                        fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
                         bits |= word.wrapping_shl(nb);
                         ip += (((!nb) >> 3) & 7) as usize;
                         nb |= 56;
+                        fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
                         continue 'outer;
                     }
                     SlowLit::Length(l) => l,
@@ -1224,27 +1562,27 @@ impl Decompressor {
             nb |= 56;
 
             if df != 0 {
-                let extra = (bits >> ((df >> 8) & 0xF)) & ((1u64 << ((df >> 12) & 0xF)) - 1);
-                let dist = (df >> 16) as usize + extra as usize;
-                bits = bits.wrapping_shr(df);
-                nb = nb.wrapping_sub(df);
+                let extra = bits.wrapping_shr((df >> 8) as u32) & (df >> 32);
+                let dist = (u64::from((df as u32) >> 16) + extra) as usize;
+                bits = bits.wrapping_shr(df as u32);
+                nb = nb.wrapping_sub(df as u32);
                 if dist > op || dist > win {
                     return Err(DeflateError::DistanceTooFarBack);
                 }
-                // `nb & 63 >= 56 - 21 = 35 >= 32`.
+                // `nb & 63 >= 56 - 22 = 34 >= 32`.
                 fe = self.lit_fast[(bits & LIT_PAIR_MASK) as usize];
                 copy_match_fast(output, op, dist, len);
                 op += len;
             } else {
-                let mut nb_lo = nb & 63;
-                let dist = decode_dist_slow(&self.dist, &mut bits, &mut nb_lo)?;
-                nb = nb_lo;
+                let (dist, b, n) = decode_dist_slow(&mut self.dist, bits, nb & 63)?;
+                bits = b;
+                nb = n;
                 if dist > op || dist > win {
                     return Err(DeflateError::DistanceTooFarBack);
                 }
                 copy_match_fast(output, op, dist, len);
                 op += len;
-                // `nb & 63 >= 56 - 28 = 28`: refill to restore `nb & 63 >= 32`.
+                // `nb & 63 >= 56 - 28 = 28`: refill to keep full headroom.
                 let Some(c2) = input.get(ip..).and_then(|s| s.first_chunk::<8>()) else {
                     break 'outer;
                 };
@@ -1448,9 +1786,10 @@ impl Decompressor {
                         if self.code_lengths[256] == 0 {
                             return Err(DeflateError::InvalidHuffmanTree);
                         }
-                        self.litlen.build(lit_slice, TreeKind::LitLen)?;
-                        self.dist.build(dist_slice, TreeKind::Dist)?;
+                        self.litlen.build_lazy(lit_slice, TreeKind::LitLen)?;
+                        self.dist.build_lazy(dist_slice, TreeKind::Dist)?;
                         self.lit_fast_ready = false;
+                        self.lit_mode = 0;
                         self.compact_calls = 0;
                         self.state = State::Symbol;
                     }
@@ -1756,4 +2095,217 @@ pub fn decompress_zlib_with_budget(
     }
     out.truncate(out_len);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        buf: u64,
+        nb: u32,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                buf: 0,
+                nb: 0,
+            }
+        }
+        fn put(&mut self, val: u32, n: u32) {
+            self.buf |= u64::from(val) << self.nb;
+            self.nb += n;
+            while self.nb >= 8 {
+                self.bytes.push(self.buf as u8);
+                self.buf >>= 8;
+                self.nb -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.nb > 0 {
+                self.bytes.push(self.buf as u8);
+            }
+            self.bytes
+        }
+    }
+
+    fn canonical_codes(lens: &[u8]) -> Vec<(u32, u32)> {
+        let mut counts = [0u32; 16];
+        for &l in lens {
+            if l > 0 {
+                counts[usize::from(l)] += 1;
+            }
+        }
+        let mut next = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..16 {
+            code = (code + counts[bits - 1]) << 1;
+            next[bits] = code;
+        }
+        lens.iter()
+            .map(|&l| {
+                if l == 0 {
+                    (0, 0)
+                } else {
+                    let c = next[usize::from(l)];
+                    next[usize::from(l)] += 1;
+                    (rev_bits(c, usize::from(l)) as u32, u32::from(l))
+                }
+            })
+            .collect()
+    }
+
+    type DynToken = (u16, u32, u32, Option<(u16, u32, u32)>);
+
+    /// Emit a single final RFC 1951 dynamic-Huffman block using a fixed 4-bit
+    /// code-length alphabet covering symbols `0..=15` (so any valid `lit_lens`
+    /// and `dist_lens` can be encoded directly without RLE).
+    fn encode_dyn_block(lit_lens: &[u8], dist_lens: &[u8], tokens: &[DynToken]) -> Vec<u8> {
+        let mut bw = BitWriter::new();
+        bw.put(1, 1); // BFINAL
+        bw.put(2, 2); // BTYPE = dynamic
+        bw.put((lit_lens.len() - 257) as u32, 5);
+        bw.put((dist_lens.len() - 1) as u32, 5);
+        bw.put(19 - 4, 4); // HCLEN = 19
+        let mut cl_lens = [0u8; 19];
+        cl_lens[..16].fill(4);
+        for &sym in &CODE_LENGTH_ORDER {
+            bw.put(u32::from(cl_lens[usize::from(sym)]), 3);
+        }
+        let cl_codes = canonical_codes(&cl_lens);
+        for &l in lit_lens.iter().chain(dist_lens.iter()) {
+            let (c, n) = cl_codes[usize::from(l)];
+            bw.put(c, n);
+        }
+        let lc = canonical_codes(lit_lens);
+        let dc = canonical_codes(dist_lens);
+        for &(sym, le, ln, dist) in tokens {
+            let (c, n) = lc[usize::from(sym)];
+            bw.put(c, n);
+            if ln > 0 {
+                bw.put(le, ln);
+            }
+            if let Some((ds, de, dn)) = dist {
+                let (c, n) = dc[usize::from(ds)];
+                bw.put(c, n);
+                if dn > 0 {
+                    bw.put(de, dn);
+                }
+            }
+        }
+        let (ec, en) = lc[256];
+        bw.put(ec, en);
+        bw.finish()
+    }
+
+    fn assert_oneshot_and_streaming(stream: &[u8], expected: &[u8], expect_mode: u8) {
+        let mut dec = Decompressor::new_deflate();
+        let mut out = vec![0u8; expected.len()];
+        let (used, prod) = dec.read(stream, &mut out, 0, true).unwrap();
+        assert_eq!(used, stream.len());
+        assert_eq!(prod, expected.len());
+        assert!(dec.is_done());
+        assert_eq!(out, expected);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(dec.lit_mode, expect_mode);
+        #[cfg(target_arch = "wasm32")]
+        let _ = expect_mode;
+
+        // 1-byte input streaming exercises the compact/state-machine path.
+        let mut sdec = Decompressor::new_deflate();
+        let mut sout = vec![0u8; expected.len()];
+        let (mut ip, mut op) = (0usize, 0usize);
+        while !sdec.is_done() {
+            let end = (ip + 1).min(stream.len());
+            let eof = end == stream.len();
+            let (u, p) = sdec.read(&stream[ip..end], &mut sout, op, eof).unwrap();
+            ip += u;
+            op += p;
+        }
+        assert_eq!(op, expected.len());
+        assert_eq!(sout, expected);
+
+        // Truncated input must fail cleanly without panicking.
+        let mut tdec = Decompressor::new_deflate();
+        let mut tout = vec![0u8; expected.len()];
+        let trunc = &stream[..stream.len() - 10];
+        let (u, p) = tdec.read(trunc, &mut tout, 0, false).unwrap();
+        assert!(!tdec.is_done());
+        assert!(tdec.read(&trunc[u..], &mut tout, p, true).is_err());
+    }
+
+    #[test]
+    fn lit8_parallel_burst_and_lit9_prefix_fusion_and_dist9_slow() {
+        // 1. lit_mode == 1: 250 length-8 literals + 6 length-9 literals + EOB(9) + 5 len-9 matches.
+        // Kraft sum: 250/256 + 12/512 = 1.
+        let mut l1 = [0u8; 262];
+        l1[..250].fill(8);
+        l1[250..262].fill(9);
+        let d1 = [1u8; 1]; // single-symbol distance 1
+        let mut expected = Vec::new();
+        let mut tokens = Vec::new();
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for i in 0..4000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if i > 16 && i % 311 == 0 {
+                let b = *expected.last().unwrap();
+                expected.extend([b, b, b]);
+                tokens.push((257, 0, 0, Some((0, 0, 0))));
+            } else {
+                let b = (seed >> 56) as u8;
+                expected.push(b);
+                tokens.push((u16::from(b), 0, 0, None));
+            }
+        }
+        let s1 = encode_dyn_block(&l1, &d1, &tokens);
+        assert_oneshot_and_streaming(&s1, &expected, 1);
+
+        // 2. lit_mode == 2: l1 spans 3..=8, c9_start=306 and c9_end=509 both unaligned,
+        //    length-9 EOB & match symbols immediately at c9_end, and dmax = 12 (> DIST_FAST_BITS).
+        // Kraft sum (units of 1/512): 64 + 64 + 64 + 32 + 20 + 62 + 203 + 3 = 512.
+        let mut l2 = [0u8; 259];
+        l2[0] = 3;
+        l2[1..3].fill(4);
+        l2[3..7].fill(5);
+        l2[7..11].fill(6);
+        l2[11..16].fill(7);
+        l2[16..47].fill(8);
+        l2[47..250].fill(9);
+        l2[256..259].fill(9);
+        // Distance tree with dmax = 12 (13 symbols: lens 1,2,3,4,5,6,7,8,9,10,11,12,12).
+        let d2 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12];
+        let mut exp2 = Vec::new();
+        let mut tok2 = Vec::new();
+        for i in 0..4000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if exp2.len() >= 128 && i % 43 == 0 {
+                // Cycle through dist symbols 8 (len 9), 9 (len 10), 10 (len 11), 11 (len 12)
+                // to exercise both 9-bit direct hits and >8 slow_hits lazy table promotion.
+                let ds = 8 + ((i / 43) % 4);
+                let dist = usize::from(DIST_BASE[ds]);
+                let dn = u32::from(DIST_EXTRA[ds]);
+                for _ in 0..3 {
+                    let b = exp2[exp2.len() - dist];
+                    exp2.push(b);
+                }
+                tok2.push((257, 0, 0, Some((ds as u16, 0, dn))));
+            } else {
+                let hi = (i % 47) as u8;
+                let lo = if i % 7 == 0 {
+                    if i % 14 == 0 { 47 } else { 249 }
+                } else {
+                    ((seed >> 48) as usize % 250) as u8
+                };
+                exp2.push(hi);
+                tok2.push((u16::from(hi), 0, 0, None));
+                exp2.push(lo);
+                tok2.push((u16::from(lo), 0, 0, None));
+            }
+        }
+        let s2 = encode_dyn_block(&l2, &d2, &tok2);
+        assert_oneshot_and_streaming(&s2, &exp2, 2);
+    }
 }

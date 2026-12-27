@@ -658,8 +658,7 @@ pub(super) fn huf_decompress(
     let use_fast = if scratch.fast.len() >= FAST_SIZE {
         true
     } else if out.len() >= 128 && live.can_reserve(fast_bytes.saturating_add(sym_headroom)) {
-        live.ensure_len(&mut scratch.fast, FAST_SIZE, 0)?;
-        true
+        live.ensure_len(&mut scratch.fast, FAST_SIZE, 0).is_ok()
     } else {
         false
     };
@@ -679,14 +678,12 @@ pub(super) fn huf_decompress(
         if scratch.fast.len() >= need {
             true
         } else {
-            let extra =
-                ((need - scratch.fast.capacity().min(need)) * core::mem::size_of::<u32>()) as u64;
-            if live.can_reserve(extra.saturating_add(sym_headroom)) {
-                live.ensure_len(&mut scratch.fast, need, FAST_SPECIAL)?;
-                true
-            } else {
-                false
-            }
+            let extra = (need.saturating_sub(scratch.fast.capacity()) as u64)
+                .saturating_mul(core::mem::size_of::<u32>() as u64);
+            live.can_reserve(extra.saturating_add(sym_headroom))
+                && live
+                    .ensure_len(&mut scratch.fast, need, FAST_SPECIAL)
+                    .is_ok()
         }
     } else {
         false
@@ -768,8 +765,7 @@ pub(super) fn huf_decompress(
         if scratch.fast2.len() == FAST_SIZE {
             true
         } else if live.can_reserve(f2_bytes) {
-            live.ensure_len(&mut scratch.fast2, FAST_SIZE, 0)?;
-            true
+            live.ensure_len(&mut scratch.fast2, FAST_SIZE, 0).is_ok()
         } else {
             false
         }

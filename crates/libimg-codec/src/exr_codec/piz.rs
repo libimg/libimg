@@ -135,19 +135,10 @@ fn wav_2d_decode(
                 if use_simd {
                     libimg_simd::exr_piz_wdec14_rows_p1(row0, row1);
                     px = row_span & !1;
-                } else {
-                    let r0_pairs = row0.as_chunks_mut::<2>().0;
-                    let r1_pairs = row1.as_chunks_mut::<2>().0;
-                    for (a, b) in r0_pairs.iter_mut().zip(r1_pairs.iter_mut()) {
-                        let (o00, o01, o10, o11) = wdec14_quad(a[0], a[1], b[0], b[1]);
-                        *a = [o00, o01];
-                        *b = [o10, o11];
-                    }
-                    px = r0_pairs.len() * 2;
                 }
                 #[cfg(not(feature = "simd"))]
-                {
-                    let _ = use_simd;
+                let _ = use_simd;
+                if px == 0 {
                     let r0_pairs = row0.as_chunks_mut::<2>().0;
                     let r1_pairs = row1.as_chunks_mut::<2>().0;
                     for (a, b) in r0_pairs.iter_mut().zip(r1_pairs.iter_mut()) {
@@ -162,20 +153,8 @@ fn wav_2d_decode(
                 if use_simd {
                     libimg_simd::exr_piz_wdec14_rows_p2(row0, row1);
                     px = row_span & !3;
-                } else {
-                    let r0_q = row0.as_chunks_mut::<4>().0;
-                    let r1_q = row1.as_chunks_mut::<4>().0;
-                    for (a, b) in r0_q.iter_mut().zip(r1_q.iter_mut()) {
-                        let (o00, o01, o10, o11) = wdec14_quad(a[0], a[2], b[0], b[2]);
-                        a[0] = o00;
-                        a[2] = o01;
-                        b[0] = o10;
-                        b[2] = o11;
-                    }
-                    px = r0_q.len() * 4;
                 }
-                #[cfg(not(feature = "simd"))]
-                {
+                if px == 0 {
                     let r0_q = row0.as_chunks_mut::<4>().0;
                     let r1_q = row1.as_chunks_mut::<4>().0;
                     for (a, b) in r0_q.iter_mut().zip(r1_q.iter_mut()) {
@@ -520,22 +499,19 @@ pub(super) fn decode_piz_into_rgba(
                 && b.sample_type == ExrSampleType::Half
                 && a.sample_type == ExrSampleType::Half
     );
-    let use_lut_f32 = if want_lut_f32 && clip.copy_w * clip.copy_h * 3 > lut_len {
-        let need = lut_len + 1;
-        if scratch.lut_f32.len() >= need {
-            true
-        } else {
-            let extra = ((need - scratch.lut_f32.capacity().min(need)) * 4) as u64;
-            if live.can_reserve(extra) {
-                live.ensure_len(&mut scratch.lut_f32, need, 0)?;
+    let use_lut_f32 =
+        if want_lut_f32 && clip.copy_w.saturating_mul(clip.copy_h).saturating_mul(3) > lut_len {
+            let need = lut_len + 1;
+            if scratch.lut_f32.len() >= need {
                 true
             } else {
-                false
+                let extra = (need.saturating_sub(scratch.lut_f32.capacity()) as u64)
+                    .saturating_mul(core::mem::size_of::<u32>() as u64);
+                live.can_reserve(extra) && live.ensure_len(&mut scratch.lut_f32, need, 0).is_ok()
             }
-        }
-    } else {
-        false
-    };
+        } else {
+            false
+        };
     let lut_f32 = if use_lut_f32 {
         let lf = &mut scratch.lut_f32[..lut_len + 1];
         #[cfg(feature = "simd")]

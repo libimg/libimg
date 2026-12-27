@@ -752,8 +752,8 @@ pub fn bayer_mhc_develop_row_rgba_f32_bytes(
     }
 }
 
-const ADLER_MOD: u32 = 65_521;
-const ADLER_NMAX: usize = 5_552;
+pub(crate) const ADLER_MOD: u32 = 65_521;
+pub(crate) const ADLER_NMAX: usize = 5_552;
 const CRC32_POLY: u32 = 0xEDB8_8320;
 
 const fn make_crc32_table() -> [u32; 256] {

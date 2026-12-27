@@ -1613,6 +1613,13 @@ fn jpeg_idct_ycbcr_and_upsample_match_scalar_and_edges() {
                 && std::arch::is_x86_feature_detected!("sse4.1")
         );
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let simd128 = cfg!(target_feature = "simd128");
+        assert_eq!(has_hw_adler32(), simd128);
+        assert_eq!(has_hw_png_unfilter(), simd128);
+        assert_eq!(has_hw_jpeg(), simd128);
+    }
 
     // All DC-only values in `[-1100, 1100]` match `((dc + 4) >> 3) + 128` (round-half-up)
     // across full, low4, and scalar paths.
@@ -2545,5 +2552,104 @@ fn av1_yuv_filter_intra_and_cdf4_match_scalar_bit_exact() {
         );
         assert_eq!(cg, ce, "cdf4 upd state iter={iter} cdf={cdf:?}");
         assert_eq!(cg[3], cdf[3]);
+    }
+}
+
+#[test]
+fn convolve_v_row_tiled_edges_ragged_and_mismatched() {
+    let backends = available_backends();
+    let widths = [
+        0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 130,
+        131, 255, 256, 257, 513,
+    ];
+    let tap_counts = [0usize, 1, 3, 4, 5, 7, 9, 25, 33];
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    let mut next_f32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 40) as f32) / 16_777_216.0 * 2.0 - 0.5
+    };
+    let sentinel = [1234.5f32, -567.25, 89.0, 42.0];
+
+    for &taps in &tap_counts {
+        for sym in [true, false] {
+            if sym && taps % 2 == 0 {
+                continue;
+            }
+            let mut kernel = vec![0.0f32; taps];
+            if sym {
+                for k in 0..taps.div_ceil(2) {
+                    let v = next_f32() * 0.1;
+                    kernel[k] = v;
+                    kernel[taps - 1 - k] = v;
+                }
+            } else {
+                for v in &mut kernel {
+                    *v = next_f32() * 0.1;
+                }
+            }
+            // Pre-generate max-width rows (plus 1 extra row for mismatched-len testing).
+            let max_w = 513;
+            let pool: Vec<Vec<[f32; 4]>> = (0..taps + 1)
+                .map(|_| {
+                    (0..max_w)
+                        .map(|_| [next_f32(), next_f32(), next_f32(), next_f32()])
+                        .collect()
+                })
+                .collect();
+            for &w in &widths {
+                for ragged in [false, true] {
+                    let short_w = if ragged && taps >= 2 && w > 1 {
+                        w - 1
+                    } else {
+                        w
+                    };
+                    let row_refs: Vec<&[[f32; 4]]> = (0..taps)
+                        .map(|r| {
+                            let rw = if ragged && r == taps - 1 { short_w } else { w };
+                            &pool[r][..rw]
+                        })
+                        .collect();
+                    let mut expected = vec![sentinel; w];
+                    scalar::convolve_v_row_rgba_f32(&row_refs, &mut expected, &kernel);
+                    for b in &backends {
+                        let mut got = vec![sentinel; w];
+                        (b.convolve_v)(&row_refs, &mut got, &kernel);
+                        for (x, (g, e)) in got.iter().zip(&expected).enumerate() {
+                            for c in 0..4 {
+                                assert!(
+                                    (g[c] - e[c]).abs() <= 1e-5,
+                                    "backend={} taps={taps} sym={sym} w={w} ragged={ragged} x={x} c={c}: got={} exp={}",
+                                    b.name,
+                                    g[c],
+                                    e[c]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Mismatched `src_rows.len() > kernel.len()` and `kernel.len() > src_rows.len()`.
+            let extra_refs: Vec<&[[f32; 4]]> = pool.iter().map(|r| &r[..131]).collect();
+            let mut exp_a = vec![sentinel; 131];
+            scalar::convolve_v_row_rgba_f32(&extra_refs, &mut exp_a, &kernel);
+            let mut long_k = kernel.clone();
+            long_k.push(0.75);
+            let mut exp_b = vec![sentinel; 131];
+            scalar::convolve_v_row_rgba_f32(&extra_refs[..taps], &mut exp_b, &long_k);
+            for b in &backends {
+                let mut got_a = vec![sentinel; 131];
+                (b.convolve_v)(&extra_refs, &mut got_a, &kernel);
+                let mut got_b = vec![sentinel; 131];
+                (b.convolve_v)(&extra_refs[..taps], &mut got_b, &long_k);
+                for x in 0..131 {
+                    for c in 0..4 {
+                        assert!((got_a[x][c] - exp_a[x][c]).abs() <= 1e-5);
+                        assert!((got_b[x][c] - exp_b[x][c]).abs() <= 1e-5);
+                    }
+                }
+            }
+        }
     }
 }

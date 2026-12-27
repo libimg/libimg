@@ -4,7 +4,9 @@ use core::arch::wasm32::*;
 
 use crate::SimdBorder;
 use crate::scalar::{
-    self, INV_255, INV_SRGB_SLOPE, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET,
+    self, ADLER_MOD, ADLER_NMAX, INV_255, INV_SRGB_SLOPE, JPEG_F32_C2_NC6, JPEG_F32_C6,
+    JPEG_F32_NC2_NC6, JPEG_F32_T0, JPEG_F32_T1, JPEG_F32_T2, JPEG_F32_T3, JPEG_F32_Z1, JPEG_F32_Z2,
+    JPEG_F32_Z3, JPEG_F32_Z4, JPEG_F32_Z5, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET,
     SRGB_SLOPE, SRGB_TO_LINEAR_KNEE, is_symmetric_odd,
 };
 
@@ -442,11 +444,46 @@ pub(crate) fn convolve_v_row_rgba_f32(
     if is_symmetric_odd(kslice) {
         let mid = taps / 2;
         let cw = f32x4_splat(kslice[mid]);
-        for x in 0..n {
+        let mid_ptr = src_rows[mid].as_ptr().cast::<v128>();
+        let mut x = 0usize;
+        // 4-pixel (64-byte) x-tiled register-accumulator loop: amortizes per-tap row
+        // pointer loads and weight splats while exposing 4 independent FADD/FMUL chains.
+        while x + 4 <= n {
+            // SAFETY: `x + 4 <= n <= row.len()` for all `src_rows[..taps]` and `n <= dst_row.len()`.
+            unsafe {
+                let mut a0 = f32x4_mul(v128_load(mid_ptr.add(x)), cw);
+                let mut a1 = f32x4_mul(v128_load(mid_ptr.add(x + 1)), cw);
+                let mut a2 = f32x4_mul(v128_load(mid_ptr.add(x + 2)), cw);
+                let mut a3 = f32x4_mul(v128_load(mid_ptr.add(x + 3)), cw);
+                for k in 0..mid {
+                    let wk = f32x4_splat(kslice[k]);
+                    let lo = src_rows[k].as_ptr().cast::<v128>().add(x);
+                    let hi = src_rows[taps - 1 - k].as_ptr().cast::<v128>().add(x);
+                    a0 = f32x4_add(a0, f32x4_mul(f32x4_add(v128_load(lo), v128_load(hi)), wk));
+                    a1 = f32x4_add(
+                        a1,
+                        f32x4_mul(f32x4_add(v128_load(lo.add(1)), v128_load(hi.add(1))), wk),
+                    );
+                    a2 = f32x4_add(
+                        a2,
+                        f32x4_mul(f32x4_add(v128_load(lo.add(2)), v128_load(hi.add(2))), wk),
+                    );
+                    a3 = f32x4_add(
+                        a3,
+                        f32x4_mul(f32x4_add(v128_load(lo.add(3)), v128_load(hi.add(3))), wk),
+                    );
+                }
+                v128_store(dst_ptr.add(x), a0);
+                v128_store(dst_ptr.add(x + 1), a1);
+                v128_store(dst_ptr.add(x + 2), a2);
+                v128_store(dst_ptr.add(x + 3), a3);
+            }
+            x += 4;
+        }
+        for x in x..n {
             // SAFETY: `x < n <= row.len()` for all rows and `n <= dst_row.len()`.
             unsafe {
-                let mut acc =
-                    f32x4_mul(v128_load(src_rows[mid].as_ptr().cast::<v128>().add(x)), cw);
+                let mut acc = f32x4_mul(v128_load(mid_ptr.add(x)), cw);
                 for k in 0..mid {
                     let sum = f32x4_add(
                         v128_load(src_rows[k].as_ptr().cast::<v128>().add(x)),
@@ -723,4 +760,590 @@ pub(crate) fn linear_to_srgb_rgba_f32(pixels: &mut [[f32; 4]]) {
         // SAFETY: `px` is 16 writable bytes at `p` and was not reborrowed on this branch.
         unsafe { v128_store(p, out) };
     }
+}
+
+#[inline(always)]
+fn hsum_u32x4(v: v128) -> u64 {
+    u64::from(u32x4_extract_lane::<0>(v))
+        + u64::from(u32x4_extract_lane::<1>(v))
+        + u64::from(u32x4_extract_lane::<2>(v))
+        + u64::from(u32x4_extract_lane::<3>(v))
+}
+
+/// Update an RFC 1950 Adler-32 digest `(s2 << 16) | s1` using 16-byte `simd128` blocks.
+#[inline]
+pub(crate) fn adler32_update(adler: u32, data: &[u8]) -> u32 {
+    let mut s1 = (adler & 0xFFFF) % ADLER_MOD;
+    let mut s2 = (adler >> 16) % ADLER_MOD;
+    let w_lo = i16x8(16, 15, 14, 13, 12, 11, 10, 9);
+    let w_hi = i16x8(8, 7, 6, 5, 4, 3, 2, 1);
+
+    for chunk in data.chunks(ADLER_NMAX) {
+        let (blocks, rem) = chunk.as_chunks::<16>();
+        if !blocks.is_empty() {
+            let mut vs1 = i32x4_splat(0);
+            let mut vs2 = i32x4_splat(0);
+            let mut ps = i32x4_splat(0);
+            // `blocks.len() <= 5552 / 16 = 347`, so per-lane maxima are:
+            // `vs1 <= 347 * 1020 = 353_940`, `vs2 <= 347 * 31 * 255 = 2_743_035`,
+            // `ps <= 60_031 * 1020 = 61_231_620` — all well below `i32::MAX`.
+            for blk in blocks {
+                // SAFETY: `blk` is `&[u8; 16]`, valid for unaligned `v128_load`.
+                let v = unsafe { v128_load(blk.as_ptr().cast::<v128>()) };
+                ps = i32x4_add(ps, vs1);
+                let lo = u16x8_extend_low_u8x16(v);
+                let hi = u16x8_extend_high_u8x16(v);
+                vs1 = i32x4_add(
+                    vs1,
+                    u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(v)),
+                );
+                vs2 = i32x4_add(vs2, i32x4_dot_i16x8(lo, w_lo));
+                vs2 = i32x4_add(vs2, i32x4_dot_i16x8(hi, w_hi));
+            }
+            let s2_acc = u64::from(s2)
+                + u64::from(s1) * (blocks.len() as u64 * 16)
+                + 16 * hsum_u32x4(ps)
+                + hsum_u32x4(vs2);
+            s1 = (u64::from(s1) + hsum_u32x4(vs1)) as u32;
+            s2 = (s2_acc % u64::from(ADLER_MOD)) as u32;
+        }
+        for &b in rem {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= ADLER_MOD;
+        s2 %= ADLER_MOD;
+    }
+    (s2 << 16) | s1
+}
+
+/// Swap big-endian `u16` pairs to little-endian (`wasm32` native) in place.
+#[inline]
+pub(crate) fn swap_u16_be_ne(buf: &mut [u8]) {
+    let (chunks, rem) = buf.as_chunks_mut::<16>();
+    for blk in chunks {
+        let p = blk.as_mut_ptr().cast::<v128>();
+        // SAFETY: `blk` is `&mut [u8; 16]`, valid for unaligned `v128_load`/`v128_store`.
+        unsafe {
+            let v = v128_load(p);
+            let sw = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v, v);
+            v128_store(p, sw);
+        }
+    }
+    scalar::swap_u16_be_ne(rem);
+}
+
+/// Unfilter a PNG `Up` scanline in place over `row.len().min(prev.len())` bytes.
+#[inline]
+pub(crate) fn png_unfilter_up(row: &mut [u8], prev: &[u8]) {
+    let n = row.len().min(prev.len());
+    let (rc, rr) = row[..n].as_chunks_mut::<16>();
+    let (pc, pr) = prev[..n].as_chunks::<16>();
+    for (r, p) in rc.iter_mut().zip(pc) {
+        let rp = r.as_mut_ptr().cast::<v128>();
+        // SAFETY: `r` and `p` are disjoint 16-byte slices, valid for unaligned load/store.
+        unsafe {
+            let sum = u8x16_add(v128_load(rp), v128_load(p.as_ptr().cast::<v128>()));
+            v128_store(rp, sum);
+        }
+    }
+    for (cur, &above) in rr.iter_mut().zip(pr) {
+        *cur = cur.wrapping_add(above);
+    }
+}
+
+/// Unfilter a PNG `Sub` scanline in place for `bpp` in `{3, 4, 6, 8}` using prefix sums.
+#[inline]
+pub(crate) fn png_unfilter_sub(row: &mut [u8], bpp: usize) {
+    let n = row.len();
+    let zero = u8x16_splat(0);
+    let mut carry = zero;
+    let mut i = 0usize;
+    match bpp {
+        3 => {
+            while i + 16 <= n {
+                // SAFETY: `i + 16 <= n = row.len()`, so reading 16 B and writing 12 B are in bounds.
+                unsafe {
+                    let p = row.as_mut_ptr().add(i);
+                    let mut v = v128_load(p.cast::<v128>());
+                    let s3 = i8x16_shuffle::<0, 0, 0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 0, 0, 0, 0>(
+                        zero, v,
+                    );
+                    v = u8x16_add(v, s3);
+                    let s6 = i8x16_shuffle::<0, 0, 0, 0, 0, 0, 16, 17, 18, 19, 20, 21, 0, 0, 0, 0>(
+                        zero, v,
+                    );
+                    v = u8x16_add(u8x16_add(v, s6), carry);
+                    v128_store64_lane::<0>(v, p.cast::<u64>());
+                    v128_store32_lane::<2>(v, p.add(8).cast::<u32>());
+                    carry = i8x16_shuffle::<9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 0, 0, 0, 0>(
+                        v, v,
+                    );
+                }
+                i += 12;
+            }
+        }
+        4 => {
+            let (chunks, _) = row.as_chunks_mut::<16>();
+            for blk in chunks.iter_mut() {
+                let p = blk.as_mut_ptr().cast::<v128>();
+                // SAFETY: `blk` is `&mut [u8; 16]`, valid for unaligned load/store.
+                unsafe {
+                    let mut v = v128_load(p);
+                    v = u8x16_add(v, i32x4_shuffle::<0, 4, 5, 6>(zero, v));
+                    v = u8x16_add(v, i32x4_shuffle::<0, 0, 4, 5>(zero, v));
+                    v = u8x16_add(v, carry);
+                    v128_store(p, v);
+                    carry = i32x4_shuffle::<3, 3, 3, 3>(v, v);
+                }
+            }
+            i = chunks.len() * 16;
+        }
+        6 => {
+            while i + 16 <= n {
+                // SAFETY: `i + 16 <= n = row.len()`, so reading 16 B and writing 12 B are in bounds.
+                unsafe {
+                    let p = row.as_mut_ptr().add(i);
+                    let mut v = v128_load(p.cast::<v128>());
+                    let s6 = i8x16_shuffle::<0, 0, 0, 0, 0, 0, 16, 17, 18, 19, 20, 21, 0, 0, 0, 0>(
+                        zero, v,
+                    );
+                    v = u8x16_add(u8x16_add(v, s6), carry);
+                    v128_store64_lane::<0>(v, p.cast::<u64>());
+                    v128_store32_lane::<2>(v, p.add(8).cast::<u32>());
+                    carry =
+                        i8x16_shuffle::<6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0>(v, v);
+                }
+                i += 12;
+            }
+        }
+        8 => {
+            let (chunks, _) = row.as_chunks_mut::<16>();
+            for blk in chunks.iter_mut() {
+                let p = blk.as_mut_ptr().cast::<v128>();
+                // SAFETY: `blk` is `&mut [u8; 16]`, valid for unaligned load/store.
+                unsafe {
+                    let mut v = v128_load(p);
+                    v = u8x16_add(v, i32x4_shuffle::<0, 0, 4, 5>(zero, v));
+                    v = u8x16_add(v, carry);
+                    v128_store(p, v);
+                    carry = i64x2_shuffle::<1, 1>(v, v);
+                }
+            }
+            i = chunks.len() * 16;
+        }
+        _ => {
+            scalar::png_unfilter_sub(row, bpp);
+            return;
+        }
+    }
+    for j in i.max(bpp)..n {
+        row[j] = row[j].wrapping_add(row[j - bpp]);
+    }
+}
+
+#[inline(always)]
+fn avg_floor_u8x16(a: v128, b: v128) -> v128 {
+    // `255 - ((255 - a + 255 - b + 1) >> 1) == (a + b) >> 1` for all `a, b in 0..=255`.
+    v128_not(u8x16_avgr(v128_not(a), v128_not(b)))
+}
+
+#[inline(always)]
+fn load_px_u64<const BPP: usize>(s: &[u8; BPP]) -> v128 {
+    let mut tmp = [0u8; 8];
+    tmp[..BPP].copy_from_slice(s);
+    u64x2(u64::from_le_bytes(tmp), 0)
+}
+
+#[inline(always)]
+fn store_px_u64<const BPP: usize>(v: v128, d: &mut [u8; BPP]) {
+    let bytes = u64x2_extract_lane::<0>(v).to_le_bytes();
+    d.copy_from_slice(&bytes[..BPP]);
+}
+
+#[inline(always)]
+fn unfilter_avg_bpp<const BPP: usize>(row: &mut [u8], prev: &[u8]) {
+    let n = row.len().min(prev.len());
+    let (rc, _) = row[..n].as_chunks_mut::<BPP>();
+    let (pc, _) = prev[..n].as_chunks::<BPP>();
+    let mut a = u8x16_splat(0);
+    for (r, p) in rc.iter_mut().zip(pc) {
+        let x = load_px_u64::<BPP>(r);
+        let b = load_px_u64::<BPP>(p);
+        a = u8x16_add(x, avg_floor_u8x16(a, b));
+        store_px_u64::<BPP>(a, r);
+    }
+    let done = rc.len() * BPP;
+    for i in done..n {
+        let left = if i >= BPP { row[i - BPP] } else { 0 };
+        let avg = ((u16::from(left) + u16::from(prev[i])) >> 1) as u8;
+        row[i] = row[i].wrapping_add(avg);
+    }
+}
+
+/// Unfilter a PNG `Average` scanline in place for `bpp` in `{3, 4, 6, 8}`.
+#[inline]
+pub(crate) fn png_unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
+    match bpp {
+        3 => unfilter_avg_bpp::<3>(row, prev),
+        4 => unfilter_avg_bpp::<4>(row, prev),
+        6 => unfilter_avg_bpp::<6>(row, prev),
+        8 => unfilter_avg_bpp::<8>(row, prev),
+        _ => scalar::png_unfilter_avg(row, prev, bpp),
+    }
+}
+
+#[inline(always)]
+fn unfilter_paeth_bpp<const BPP: usize>(row: &mut [u8], prev: &[u8]) {
+    let n = row.len().min(prev.len());
+    let (rc, _) = row[..n].as_chunks_mut::<BPP>();
+    let (pc, _) = prev[..n].as_chunks::<BPP>();
+    let mut a = i16x8_splat(0);
+    let mut c = i16x8_splat(0);
+    let mask_ff = i16x8_splat(0xFF);
+    for (r, p) in rc.iter_mut().zip(pc) {
+        let x = u16x8_extend_low_u8x16(load_px_u64::<BPP>(r));
+        let b = u16x8_extend_low_u8x16(load_px_u64::<BPP>(p));
+        let bc = i16x8_sub(b, c);
+        let ac = i16x8_sub(a, c);
+        let pa = i16x8_abs(bc);
+        let pb = i16x8_abs(ac);
+        let pc_d = i16x8_abs(i16x8_add(ac, bc));
+        // Exact ISO/IEC 15948 tie-breaking: `a`, then `b`, then `c`.
+        let best_bc = v128_bitselect(b, c, i16x8_le(pb, pc_d));
+        let best_p = i16x8_min(pb, pc_d);
+        let pred = v128_bitselect(a, best_bc, i16x8_le(pa, best_p));
+        a = v128_and(i16x8_add(x, pred), mask_ff);
+        c = b;
+        store_px_u64::<BPP>(u8x16_narrow_i16x8(a, a), r);
+    }
+    let done = rc.len() * BPP;
+    for i in done..n {
+        let (av, cv) = if i >= BPP {
+            (row[i - BPP], prev[i - BPP])
+        } else {
+            (0, 0)
+        };
+        let bv = prev[i];
+        let p = i32::from(av) + i32::from(bv) - i32::from(cv);
+        let pa = (p - i32::from(av)).abs();
+        let pb = (p - i32::from(bv)).abs();
+        let pc_d = (p - i32::from(cv)).abs();
+        let pred = if pa <= pb && pa <= pc_d {
+            av
+        } else if pb <= pc_d {
+            bv
+        } else {
+            cv
+        };
+        row[i] = row[i].wrapping_add(pred);
+    }
+}
+
+/// Unfilter a PNG `Paeth` scanline in place for `bpp` in `{3, 4, 6, 8}`.
+#[inline]
+pub(crate) fn png_unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
+    match bpp {
+        3 => unfilter_paeth_bpp::<3>(row, prev),
+        4 => unfilter_paeth_bpp::<4>(row, prev),
+        6 => unfilter_paeth_bpp::<6>(row, prev),
+        8 => unfilter_paeth_bpp::<8>(row, prev),
+        _ => scalar::png_unfilter_paeth(row, prev, bpp),
+    }
+}
+
+#[inline(always)]
+fn jpeg_idct_1d_f32x4(x: [v128; 8], scale: f32) -> [v128; 8] {
+    let s = f32x4_splat(scale);
+    let zero = f32x4_splat(0.0);
+    let ze = f32x4_mul(f32x4_add(x[2], x[6]), f32x4_splat(JPEG_F32_C6 * scale));
+    let t2 = f32x4_add(ze, f32x4_mul(x[6], f32x4_splat(JPEG_F32_NC2_NC6 * scale)));
+    let t3 = f32x4_add(ze, f32x4_mul(x[2], f32x4_splat(JPEG_F32_C2_NC6 * scale)));
+    let t0 = f32x4_add(f32x4_mul(f32x4_add(x[0], x[4]), s), zero);
+    let t1 = f32x4_add(f32x4_mul(f32x4_sub(x[0], x[4]), s), zero);
+    let e0 = f32x4_add(t0, t3);
+    let e3 = f32x4_sub(t0, t3);
+    let e1 = f32x4_add(t1, t2);
+    let e2 = f32x4_sub(t1, t2);
+
+    let z1s = f32x4_add(x[7], x[1]);
+    let z2s = f32x4_add(x[5], x[3]);
+    let z3s = f32x4_add(x[7], x[3]);
+    let z4s = f32x4_add(x[5], x[1]);
+    let z5 = f32x4_mul(f32x4_add(z3s, z4s), f32x4_splat(JPEG_F32_Z5 * scale));
+    let z1 = f32x4_mul(z1s, f32x4_splat(JPEG_F32_Z1 * scale));
+    let z2 = f32x4_mul(z2s, f32x4_splat(JPEG_F32_Z2 * scale));
+    let z3 = f32x4_add(f32x4_mul(z3s, f32x4_splat(JPEG_F32_Z3 * scale)), z5);
+    let z4 = f32x4_add(f32x4_mul(z4s, f32x4_splat(JPEG_F32_Z4 * scale)), z5);
+    let o0 = f32x4_add(
+        f32x4_mul(x[7], f32x4_splat(JPEG_F32_T0 * scale)),
+        f32x4_add(z1, z3),
+    );
+    let o1 = f32x4_add(
+        f32x4_mul(x[5], f32x4_splat(JPEG_F32_T1 * scale)),
+        f32x4_add(z2, z4),
+    );
+    let o2 = f32x4_add(
+        f32x4_mul(x[3], f32x4_splat(JPEG_F32_T2 * scale)),
+        f32x4_add(z2, z3),
+    );
+    let o3 = f32x4_add(
+        f32x4_mul(x[1], f32x4_splat(JPEG_F32_T3 * scale)),
+        f32x4_add(z1, z4),
+    );
+
+    [
+        f32x4_add(e0, o3),
+        f32x4_add(e1, o2),
+        f32x4_add(e2, o1),
+        f32x4_add(e3, o0),
+        f32x4_sub(e3, o0),
+        f32x4_sub(e2, o1),
+        f32x4_sub(e1, o2),
+        f32x4_sub(e0, o3),
+    ]
+}
+
+#[inline(always)]
+fn transpose_4x4_f32(r0: v128, r1: v128, r2: v128, r3: v128) -> [v128; 4] {
+    let t0 = i32x4_shuffle::<0, 4, 1, 5>(r0, r1);
+    let t1 = i32x4_shuffle::<2, 6, 3, 7>(r0, r1);
+    let t2 = i32x4_shuffle::<0, 4, 1, 5>(r2, r3);
+    let t3 = i32x4_shuffle::<2, 6, 3, 7>(r2, r3);
+    [
+        i32x4_shuffle::<0, 1, 4, 5>(t0, t2),
+        i32x4_shuffle::<2, 3, 6, 7>(t0, t2),
+        i32x4_shuffle::<0, 1, 4, 5>(t1, t3),
+        i32x4_shuffle::<2, 3, 6, 7>(t1, t3),
+    ]
+}
+
+#[inline(always)]
+fn jpeg_pack_row8(lo: v128, hi: v128) -> v128 {
+    let min_v = f32x4_splat(-128.0);
+    let max_v = f32x4_splat(127.0);
+    let bias = f32x4_splat(384.5);
+    let mask = i32x4_splat(0xFF);
+    // `f32x4_pmax(a, b) = b > a ? b : a` and `f32x4_pmin(a, b) = b < a ? b : a`,
+    // matching `scalar::clamp_f32_to_u8` identically (including `NaN -> -128.0 -> 0`).
+    let l = v128_and(
+        u32x4_shr(
+            f32x4_add(f32x4_pmin(max_v, f32x4_pmax(min_v, lo)), bias),
+            15,
+        ),
+        mask,
+    );
+    let h = v128_and(
+        u32x4_shr(
+            f32x4_add(f32x4_pmin(max_v, f32x4_pmax(min_v, hi)), bias),
+            15,
+        ),
+        mask,
+    );
+    let p16 = i16x8_narrow_i32x4(l, h);
+    u8x16_narrow_i16x8(p16, p16)
+}
+
+#[inline(always)]
+fn load_i32x4_as_f32(col: &[i32; 8], off: usize) -> v128 {
+    // SAFETY: `col[off..off + 4]` is bounds-checked to 4 `i32`s (16 bytes).
+    let v = unsafe { v128_load(col[off..off + 4].as_ptr().cast::<v128>()) };
+    f32x4_convert_i32x4(v)
+}
+
+#[inline]
+fn jpeg_idct_8x8_t_impl<const LOW4: bool>(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
+    let Some(need) = stride.checked_mul(7).and_then(|v| v.checked_add(8)) else {
+        return;
+    };
+    if stride < 8 || out.len() < need {
+        return;
+    }
+    let zero = f32x4_splat(0.0);
+    let top_in = [
+        load_i32x4_as_f32(&block_t[0], 0),
+        load_i32x4_as_f32(&block_t[1], 0),
+        load_i32x4_as_f32(&block_t[2], 0),
+        load_i32x4_as_f32(&block_t[3], 0),
+        if LOW4 {
+            zero
+        } else {
+            load_i32x4_as_f32(&block_t[4], 0)
+        },
+        if LOW4 {
+            zero
+        } else {
+            load_i32x4_as_f32(&block_t[5], 0)
+        },
+        if LOW4 {
+            zero
+        } else {
+            load_i32x4_as_f32(&block_t[6], 0)
+        },
+        if LOW4 {
+            zero
+        } else {
+            load_i32x4_as_f32(&block_t[7], 0)
+        },
+    ];
+    let top = jpeg_idct_1d_f32x4(top_in, 1.0);
+    let tl = transpose_4x4_f32(top[0], top[1], top[2], top[3]);
+    let tr = transpose_4x4_f32(top[4], top[5], top[6], top[7]);
+    let (bl, br) = if LOW4 {
+        ([zero; 4], [zero; 4])
+    } else {
+        let bot_in = [
+            load_i32x4_as_f32(&block_t[0], 4),
+            load_i32x4_as_f32(&block_t[1], 4),
+            load_i32x4_as_f32(&block_t[2], 4),
+            load_i32x4_as_f32(&block_t[3], 4),
+            load_i32x4_as_f32(&block_t[4], 4),
+            load_i32x4_as_f32(&block_t[5], 4),
+            load_i32x4_as_f32(&block_t[6], 4),
+            load_i32x4_as_f32(&block_t[7], 4),
+        ];
+        let bot = jpeg_idct_1d_f32x4(bot_in, 1.0);
+        (
+            transpose_4x4_f32(bot[0], bot[1], bot[2], bot[3]),
+            transpose_4x4_f32(bot[4], bot[5], bot[6], bot[7]),
+        )
+    };
+    let left = jpeg_idct_1d_f32x4(
+        [tl[0], tl[1], tl[2], tl[3], bl[0], bl[1], bl[2], bl[3]],
+        0.125,
+    );
+    let right = jpeg_idct_1d_f32x4(
+        [tr[0], tr[1], tr[2], tr[3], br[0], br[1], br[2], br[3]],
+        0.125,
+    );
+    for r in 0..8 {
+        let packed = jpeg_pack_row8(left[r], right[r]);
+        let dst = &mut out[r * stride..r * stride + 8];
+        // SAFETY: `dst` is 8 writable bytes, valid for unaligned `v128_store64_lane`.
+        unsafe { v128_store64_lane::<0>(packed, dst.as_mut_ptr().cast::<u64>()) };
+    }
+}
+
+/// Bit-exact 8x8 ITU-T T.81 LLM `f32` inverse DCT using `simd128` (no FMA contraction).
+#[inline]
+pub(crate) fn jpeg_idct_8x8_t(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
+    jpeg_idct_8x8_t_impl::<false>(block_t, out, stride);
+}
+
+/// Same as [`jpeg_idct_8x8_t`], reading only the top-left `4x4` quadrant.
+#[inline]
+pub(crate) fn jpeg_idct_8x8_t_low4(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
+    jpeg_idct_8x8_t_impl::<true>(block_t, out, stride);
+}
+
+/// Convert planar ITU-T T.871 YCbCr to interleaved RGB8 with exact Q16 rounding.
+#[inline]
+pub(crate) fn jpeg_ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    let n = y.len().min(cb.len()).min(cr.len()).min(out.len() / 3);
+    let (yc, yr) = y[..n].as_chunks::<8>();
+    let (cbc, cbr) = cb[..n].as_chunks::<8>();
+    let (crc, crr) = cr[..n].as_chunks::<8>();
+    let (oc, or) = out[..n * 3].as_chunks_mut::<24>();
+    let c128 = i16x8_splat(128);
+    let half = i32x4_splat(32_768);
+    let c_cr_r = i32x4_splat(91_881);
+    let c_cb_g = i32x4_splat(22_553);
+    let c_cr_g = i32x4_splat(46_802);
+    let c_cb_b = i32x4_splat(116_130);
+    let eval4 = |y4: v128, cb4: v128, cr4: v128| -> (v128, v128, v128) {
+        let ys = i32x4_add(i32x4_shl(y4, 16), half);
+        let r = i32x4_shr(i32x4_add(ys, i32x4_mul(cr4, c_cr_r)), 16);
+        let g = i32x4_shr(
+            i32x4_sub(
+                i32x4_sub(ys, i32x4_mul(cb4, c_cb_g)),
+                i32x4_mul(cr4, c_cr_g),
+            ),
+            16,
+        );
+        let b = i32x4_shr(i32x4_add(ys, i32x4_mul(cb4, c_cb_b)), 16);
+        (r, g, b)
+    };
+    for (((y8, cb8), cr8), dst) in yc.iter().zip(cbc).zip(crc).zip(oc) {
+        // SAFETY: `y8`, `cb8`, `cr8` are 8-byte slices; `dst` is 24 disjoint writable bytes.
+        unsafe {
+            let y16 = u16x8_extend_low_u8x16(v128_load64_zero(y8.as_ptr().cast::<u64>()));
+            let cb16 = i16x8_sub(
+                u16x8_extend_low_u8x16(v128_load64_zero(cb8.as_ptr().cast::<u64>())),
+                c128,
+            );
+            let cr16 = i16x8_sub(
+                u16x8_extend_low_u8x16(v128_load64_zero(cr8.as_ptr().cast::<u64>())),
+                c128,
+            );
+            let (rl, gl, bl) = eval4(
+                i32x4_extend_low_i16x8(y16),
+                i32x4_extend_low_i16x8(cb16),
+                i32x4_extend_low_i16x8(cr16),
+            );
+            let (rh, gh, bh) = eval4(
+                i32x4_extend_high_i16x8(y16),
+                i32x4_extend_high_i16x8(cb16),
+                i32x4_extend_high_i16x8(cr16),
+            );
+            let r16 = i16x8_narrow_i32x4(rl, rh);
+            let g16 = i16x8_narrow_i32x4(gl, gh);
+            let b16 = i16x8_narrow_i32x4(bl, bh);
+            let r8 = u8x16_narrow_i16x8(r16, r16);
+            let g8 = u8x16_narrow_i16x8(g16, g16);
+            let b8 = u8x16_narrow_i16x8(b16, b16);
+            let rg =
+                i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r8, g8);
+            let o0 = i8x16_shuffle::<0, 1, 16, 2, 3, 17, 4, 5, 18, 6, 7, 19, 8, 9, 20, 10>(rg, b8);
+            let o1 =
+                i8x16_shuffle::<11, 21, 12, 13, 22, 14, 15, 23, 0, 0, 0, 0, 0, 0, 0, 0>(rg, b8);
+            let dp = dst.as_mut_ptr();
+            v128_store(dp.cast::<v128>(), o0);
+            v128_store64_lane::<0>(o1, dp.add(16).cast::<u64>());
+        }
+    }
+    scalar::jpeg_ycbcr_to_rgb(yr, cbr, crr, or);
+}
+
+/// Centered 2x2 (`9:3:3:1` triangle) chroma upsampling using `simd128`.
+#[inline]
+pub(crate) fn jpeg_upsample_h2v2(near: &[u8], far: &[u8], out: &mut [u8]) {
+    let in_w = near.len().min(far.len()).min(out.len() / 2);
+    if in_w < 2 {
+        scalar::jpeg_upsample_h2v2(near, far, out);
+        return;
+    }
+    let t0 = 3 * u16::from(near[0]) + u16::from(far[0]);
+    out[0] = ((t0 + 2) >> 2) as u8;
+    let pairs = in_w - 1;
+    let three = i16x8_splat(3);
+    let eight = i16x8_splat(8);
+    let mut i = 0usize;
+    while i + 8 <= pairs {
+        // SAFETY: `i + 8 <= pairs = in_w - 1`, so `i + 9 <= in_w <= near.len().min(far.len())`
+        // and `1 + i * 2 + 16 <= 1 + pairs * 2 = 2 * in_w - 1 < out.len()`.
+        unsafe {
+            let nl = u16x8_extend_low_u8x16(v128_load64_zero(near.as_ptr().add(i).cast::<u64>()));
+            let nr =
+                u16x8_extend_low_u8x16(v128_load64_zero(near.as_ptr().add(i + 1).cast::<u64>()));
+            let fl = u16x8_extend_low_u8x16(v128_load64_zero(far.as_ptr().add(i).cast::<u64>()));
+            let fr =
+                u16x8_extend_low_u8x16(v128_load64_zero(far.as_ptr().add(i + 1).cast::<u64>()));
+            let a = i16x8_add(i16x8_mul(nl, three), fl);
+            let b = i16x8_add(i16x8_mul(nr, three), fr);
+            let o0 = u16x8_shr(i16x8_add(i16x8_add(i16x8_mul(a, three), b), eight), 4);
+            let o1 = u16x8_shr(i16x8_add(i16x8_add(a, i16x8_mul(b, three)), eight), 4);
+            let p = u8x16_narrow_i16x8(o0, o1);
+            let inter = i8x16_shuffle::<0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15>(p, p);
+            v128_store(out.as_mut_ptr().add(1 + i * 2).cast::<v128>(), inter);
+        }
+        i += 8;
+    }
+    for j in i..pairs {
+        let a = 3 * u16::from(near[j]) + u16::from(far[j]);
+        let b = 3 * u16::from(near[j + 1]) + u16::from(far[j + 1]);
+        out[1 + j * 2] = ((3 * a + b + 8) >> 4) as u8;
+        out[2 + j * 2] = ((a + 3 * b + 8) >> 4) as u8;
+    }
+    let t_last = 3 * u16::from(near[in_w - 1]) + u16::from(far[in_w - 1]);
+    out[in_w * 2 - 1] = ((t_last + 2) >> 2) as u8;
 }

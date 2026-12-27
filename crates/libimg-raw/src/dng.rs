@@ -3426,10 +3426,11 @@ fn tiff_cur_u64(cur: &mut SafeCursor<'_>, big_endian: bool) -> ImgResult<u64> {
 pub(crate) mod ljpeg {
     use super::*;
 
-    const FAST_BITS: usize = 11;
+    const FAST_BITS: usize = 10;
     const FAST_SIZE: usize = 1 << FAST_BITS;
-    /// Maximum `code_len + ssss` for a fast-table entry (`11 + 15 = 26`); two entries fit in 56 bits.
-    const FAST_MAX_TOTAL: u32 = (FAST_BITS as u32) + 15;
+    /// Maximum `code_len + ssss` for a fast-table entry (`23`); two entries fit in 56 bits with
+    /// `56 - 46 = 10 == FAST_BITS` bits left over for lookup-before-refill.
+    const FAST_MAX_TOTAL: u32 = 23;
 
     #[derive(Debug, Clone)]
     pub(crate) struct HuffTable {
@@ -3437,10 +3438,12 @@ pub(crate) mod ljpeg {
         maxcode: [i32; 17],
         valptr: [usize; 17],
         huffval: Vec<u8>,
-        /// Packed 11-bit lookup for `code_len <= 11` and `ssss <= 15`:
-        /// bits `0..4` = `code_len` (`0` = slow path), `4..8` = `ssss`, `8..13` = `code_len + ssss`,
-        /// `16..32` = signed `i16` ITU-T T.81 extend bias `(-1 << ssss) + 1`.
-        fast: Box<[u32; FAST_SIZE]>,
+        /// Packed 10-bit lookup for `code_len <= 10`, `ssss <= 15`, `code_len + ssss <= 23`:
+        /// bits `0..6` = `total = code_len + ssss` (`0` = slow path), bits `8..14` = `code_len`,
+        /// bits `16..22` = `63 - ssss`, bits `32..64` = signed `i32` ITU-T T.81 extend bias
+        /// `(-1 << ssss) + 1`. Padding bits between shift fields are zero so `wrapping_shl`/`shr`
+        /// need no masks.
+        fast: Box<[u64; FAST_SIZE]>,
     }
 
     impl HuffTable {
@@ -3481,7 +3484,7 @@ pub(crate) mod ljpeg {
             let mut mincode = [0i32; 17];
             let mut maxcode = [-1i32; 17];
             let mut valptr = [0usize; 17];
-            let mut fast = Box::new([0u32; FAST_SIZE]);
+            let mut fast = Box::new([0u64; FAST_SIZE]);
 
             let mut code = 0u32;
             let mut ptr = 0usize;
@@ -3502,13 +3505,14 @@ pub(crate) mod ljpeg {
                         let fill_shift = FAST_BITS - len;
                         let span = 1usize << fill_shift;
                         for (i, &sym) in huffval[ptr..ptr + count].iter().enumerate() {
-                            if sym <= 15 {
-                                let bias = ((-1i32 << sym) + 1) as i16 as u16 as u32;
-                                let total_bits = (len as u32) + u32::from(sym);
-                                let entry = (len as u32)
-                                    | (u32::from(sym) << 4)
-                                    | (total_bits << 8)
-                                    | (bias << 16);
+                            let total_bits = (len as u32) + u32::from(sym);
+                            if sym <= 15 && total_bits <= FAST_MAX_TOTAL {
+                                let bias = ((-1i32 << sym) + 1) as u32 as u64;
+                                let rshift = 63u64 - u64::from(sym);
+                                let entry = u64::from(total_bits)
+                                    | ((len as u64) << 8)
+                                    | (rshift << 16)
+                                    | (bias << 32);
                                 let start = ((code as usize) + i) << fill_shift;
                                 fast[start..start + span].fill(entry);
                             }
@@ -3539,9 +3543,11 @@ pub(crate) mod ljpeg {
 
     /// MSB-aligned 64-bit JPEG entropy bit reader.
     ///
-    /// Invariant: `bits_left <= 63`, valid bits occupy the top `bits_left` bits of `buf`, and all
-    /// lower `64 - bits_left` bits of `buf` are zero. Refill stops before any non-stuffed `0xFF`
-    /// marker (or trailing `0xFF` at EOF) without advancing `pos`.
+    /// Invariant: `bits_left <= 63`, valid bits occupy the top `bits_left` bits of `buf`, and any
+    /// lower `64 - bits_left` bits are either zero or the exact speculative leading bits of the
+    /// non-`0xFF` byte at `data[pos]` (so subsequent fast refills satisfy `x | x == x`, and
+    /// [`Self::refill_slow`] clears them before byte-by-byte stuffing). Refill stops before any
+    /// non-stuffed `0xFF` marker (or trailing `0xFF` at EOF) without advancing `pos`.
     struct BitReader<'a> {
         data: &'a [u8],
         pos: usize,
@@ -3562,12 +3568,31 @@ pub(crate) mod ljpeg {
         #[inline(always)]
         fn refill_56(&mut self) {
             debug_assert!(self.bits_left <= 63);
-            if let Some(chunk) = self.data.get(self.pos..self.pos + 8) {
-                let raw = u64::from_be_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
-                let take = (63 - self.bits_left) >> 3; // 0..=7
-                let added = take * 8; // 0..=56
+            if let Some(chunk) = self.data.get(self.pos..).and_then(|s| s.first_chunk::<8>()) {
+                let raw = u64::from_be_bytes(*chunk);
+                if !has_ff_byte_u64(raw) {
+                    self.buf |= raw >> self.bits_left;
+                    self.pos += ((63 - self.bits_left) >> 3) as usize;
+                    self.bits_left |= 56;
+                    return;
+                }
+            }
+            self.refill_slow();
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn refill_slow(&mut self) {
+            // Clear any speculative low bits before masked or byte-by-byte unstuffing.
+            self.buf = if self.bits_left == 0 {
+                0
+            } else {
+                self.buf & (u64::MAX << (64 - self.bits_left))
+            };
+            if let Some(chunk) = self.data.get(self.pos..).and_then(|s| s.first_chunk::<8>()) {
+                let raw = u64::from_be_bytes(*chunk);
+                let take = (63 - self.bits_left) >> 3;
+                let added = take * 8;
                 let used = raw & !(u64::MAX >> added);
                 if !has_ff_byte_u64(used) {
                     self.buf |= used >> self.bits_left;
@@ -3576,11 +3601,6 @@ pub(crate) mod ljpeg {
                     return;
                 }
             }
-            self.refill_slow();
-        }
-
-        #[cold]
-        fn refill_slow(&mut self) {
             while self.bits_left < 56 {
                 let Some(&b) = self.data.get(self.pos) else {
                     break;
@@ -3622,17 +3642,14 @@ pub(crate) mod ljpeg {
         }
 
         #[inline(always)]
-        fn consume_fast_entry(&mut self, entry: u32, code_len: u32) -> i32 {
-            let ssss = (entry >> 4) & 0xF;
-            let total = (entry >> 8) & 0x1F;
-            let bias = (entry as i32) >> 16;
-            let shifted = self.buf << code_len;
-            self.buf <<= total;
-            self.bits_left -= total;
+        fn consume_fast_entry(&mut self, entry: u64) -> i32 {
+            let shifted = self.buf.wrapping_shl((entry >> 8) as u32);
+            self.buf = self.buf.wrapping_shl(entry as u32);
+            self.bits_left -= (entry as u32) & 0x3F;
             // Branchless for all `ssss in 0..=15`: when `ssss == 0`, `raw == 0` and `bias == 0`.
-            let raw = ((shifted >> 1) >> (63 - ssss)) as i32;
+            let raw = ((shifted >> 1).wrapping_shr((entry >> 16) as u32)) as i32;
             let neg_mask = !((shifted as i64) >> 63) as i32;
-            raw + (neg_mask & bias)
+            raw + (neg_mask & ((entry as i64) >> 32) as i32)
         }
 
         #[inline(always)]
@@ -3641,9 +3658,8 @@ pub(crate) mod ljpeg {
                 self.refill_56();
             }
             let entry = tbl.fast[(self.buf >> (64 - FAST_BITS)) as usize];
-            let code_len = entry & 0xF;
-            if code_len != 0 && self.bits_left >= FAST_MAX_TOTAL {
-                return Ok(self.consume_fast_entry(entry, code_len));
+            if entry != 0 && self.bits_left >= FAST_MAX_TOTAL {
+                return Ok(self.consume_fast_entry(entry));
             }
             self.decode_diff_slow(tbl)
         }
@@ -3657,13 +3673,11 @@ pub(crate) mod ljpeg {
             self.refill_56();
             if self.bits_left >= 2 * FAST_MAX_TOTAL {
                 let e0 = tbl0.fast[(self.buf >> (64 - FAST_BITS)) as usize];
-                let cl0 = e0 & 0xF;
-                if cl0 != 0 {
-                    let d0 = self.consume_fast_entry(e0, cl0);
+                if e0 != 0 {
+                    let d0 = self.consume_fast_entry(e0);
                     let e1 = tbl1.fast[(self.buf >> (64 - FAST_BITS)) as usize];
-                    let cl1 = e1 & 0xF;
-                    if cl1 != 0 {
-                        return Ok((d0, self.consume_fast_entry(e1, cl1)));
+                    if e1 != 0 {
+                        return Ok((d0, self.consume_fast_entry(e1)));
                     }
                     return Ok((d0, self.decode_diff_slow(tbl1)?));
                 }
@@ -4317,24 +4331,91 @@ pub(crate) mod ljpeg {
             let (prev_pairs, prev_tail) = prev[1..].as_chunks::<2>();
             let (cur_pairs, cur_tail) = cur[1..].as_chunks_mut::<2>();
             let (out_pairs, out_tail) = out_row[1..].as_chunks_mut::<2>();
-            for ((pp, cp), op) in prev_pairs
-                .iter()
-                .zip(cur_pairs.iter_mut())
-                .zip(out_pairs.iter_mut())
-            {
+            let n_pairs = prev_pairs.len().min(cur_pairs.len()).min(out_pairs.len());
+            let mut i = 0usize;
+            let fast = &*tbl.fast;
+            let data = reader.data;
+            let mut buf = reader.buf;
+            let mut bl = reader.bits_left;
+            let mut pos = reader.pos;
+            // Lookup-before-refill fast loop: after two fast entries (`<= 23` bits each),
+            // `bl & 63 >= 10 == FAST_BITS`, so the next lookup overlaps the 8-byte refill.
+            while i < n_pairs {
+                if (bl & 63) >= FAST_BITS as u32 {
+                    let mut e0 = fast[(buf >> (64 - FAST_BITS)) as usize];
+                    while i < n_pairs {
+                        let Some(chunk) = data.get(pos..).and_then(|s| s.first_chunk::<8>()) else {
+                            break;
+                        };
+                        let raw = u64::from_be_bytes(*chunk);
+                        if has_ff_byte_u64(raw) {
+                            break;
+                        }
+                        buf |= raw.wrapping_shr(bl);
+                        pos += (((!bl) >> 3) & 7) as usize;
+                        bl |= 56;
+                        if e0 == 0 {
+                            break;
+                        }
+                        let s0 = buf.wrapping_shl((e0 >> 8) as u32);
+                        let buf1 = buf.wrapping_shl(e0 as u32);
+                        let e1 = fast[(buf1 >> (64 - FAST_BITS)) as usize];
+                        if e1 == 0 {
+                            break;
+                        }
+                        let s1 = buf1.wrapping_shl((e1 >> 8) as u32);
+                        buf = buf1.wrapping_shl(e1 as u32);
+                        bl = bl.wrapping_sub(e0 as u32).wrapping_sub(e1 as u32);
+                        let next_e0 = fast[(buf >> (64 - FAST_BITS)) as usize];
+
+                        let raw0 = ((s0 >> 1).wrapping_shr((e0 >> 16) as u32)) as i32;
+                        let d0 = raw0 + (!((s0 as i64) >> 63) as i32 & ((e0 as i64) >> 32) as i32);
+                        let raw1 = ((s1 >> 1).wrapping_shr((e1 >> 16) as u32)) as i32;
+                        let d1 = raw1 + (!((s1 as i64) >> 63) as i32 & ((e1 as i64) >> 32) as i32);
+                        e0 = next_e0;
+
+                        let pp = prev_pairs[i];
+                        let rb0 = i32::from(pp[0]);
+                        let v0 = (predict_const::<SS>(ra, rb0, rc) + d0) & 0xFFFF;
+                        let rb1 = i32::from(pp[1]);
+                        let v1 = (predict_const::<SS>(v0, rb1, rb0) + d1) & 0xFFFF;
+                        ra = v1;
+                        rc = rb1;
+                        cur_pairs[i] = [v0 as u16, v1 as u16];
+                        out_pairs[i] = [
+                            ((v0 as u16) << pt) & out_mask,
+                            ((v1 as u16) << pt) & out_mask,
+                        ];
+                        i += 1;
+                    }
+                    if i >= n_pairs {
+                        break;
+                    }
+                }
+                reader.buf = buf;
+                reader.bits_left = bl & 63;
+                reader.pos = pos;
                 let (d0, d1) = reader.decode_diff_pair(tbl, tbl)?;
+                buf = reader.buf;
+                bl = reader.bits_left;
+                pos = reader.pos;
+                let pp = prev_pairs[i];
                 let rb0 = i32::from(pp[0]);
                 let v0 = (predict_const::<SS>(ra, rb0, rc) + d0) & 0xFFFF;
                 let rb1 = i32::from(pp[1]);
                 let v1 = (predict_const::<SS>(v0, rb1, rb0) + d1) & 0xFFFF;
                 ra = v1;
                 rc = rb1;
-                *cp = [v0 as u16, v1 as u16];
-                *op = [
+                cur_pairs[i] = [v0 as u16, v1 as u16];
+                out_pairs[i] = [
                     ((v0 as u16) << pt) & out_mask,
                     ((v1 as u16) << pt) & out_mask,
                 ];
+                i += 1;
             }
+            reader.buf = buf;
+            reader.bits_left = bl & 63;
+            reader.pos = pos;
             if let (Some(&pt_v), Some(ct), Some(ot)) = (
                 prev_tail.first(),
                 cur_tail.first_mut(),
@@ -4911,5 +4992,86 @@ pub(crate) mod ljpeg {
         }
 
         (bits, huffval, codes)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ljpeg_bitreader_stuffed_ff_and_long_total_fallback() {
+            // 10-symbol unbalanced table: ssss=0..=8 at len 1..=9, ssss=15 at len 9
+            // (so code_len + ssss = 9 + 15 = 24 > FAST_MAX_TOTAL = 23 -> slow fallback).
+            let mut bits = [0u8; 16];
+            bits[..8].fill(1);
+            bits[8] = 2;
+            let huffval = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 15];
+            let tbl = HuffTable::build(&bits, huffval).unwrap();
+            assert_eq!(
+                tbl.fast[FAST_SIZE - 1],
+                0,
+                "len 9 + ssss 15 must take slow path"
+            );
+
+            // Encode 200 diffs mixing fast entries and ssss=15 (producing frequent 0xFF 0x00).
+            let mut raw_bytes = Vec::new();
+            let mut acc = 0u64;
+            let mut nb = 0u32;
+            let mut push = |val: u32, n: u32| {
+                acc = (acc << n) | u64::from(val);
+                nb += n;
+                while nb >= 8 {
+                    nb -= 8;
+                    let b = ((acc >> nb) & 0xFF) as u8;
+                    raw_bytes.push(b);
+                    if b == 0xFF {
+                        raw_bytes.push(0x00);
+                    }
+                }
+            };
+            let mut expected = Vec::new();
+            for i in 0..200usize {
+                if i % 17 == 0 {
+                    // ssss = 15: code = 0b111111111 (9 bits), extra = 0x7FFF (+32767)
+                    push(0x1FF, 9);
+                    push(0x7FFF, 15);
+                    expected.push(32_767);
+                } else if i % 5 == 0 {
+                    // ssss = 0: code = 0b0 (1 bit)
+                    push(0, 1);
+                    expected.push(0);
+                } else {
+                    // ssss = 4: code = 0b11110 (5 bits), extra = 0b0010 (-13) or 0b1111 (+15)
+                    push(0b11110, 5);
+                    if i % 2 == 0 {
+                        push(0b0010, 4);
+                        expected.push(-13);
+                    } else {
+                        push(0b1111, 4);
+                        expected.push(15);
+                    }
+                }
+            }
+            if nb > 0 {
+                let b = ((acc << (8 - nb)) & 0xFF) as u8;
+                raw_bytes.push(b);
+                if b == 0xFF {
+                    raw_bytes.push(0x00);
+                }
+            }
+            raw_bytes.extend_from_slice(&[0xFF, 0xD9]);
+
+            let mut r = BitReader::new(&raw_bytes, 0);
+            for chunk in expected.as_chunks::<2>().0 {
+                let (d0, d1) = r.decode_diff_pair(&tbl, &tbl).unwrap();
+                assert_eq!((d0, d1), (chunk[0], chunk[1]));
+            }
+            // Unexpected marker immediately stops refill and returns Err.
+            let mut r_bad = BitReader::new(&[0xFF, 0xD9], 0);
+            assert!(r_bad.decode_diff(&tbl).is_err());
+            // Truncated trailing 0xFF returns Err.
+            let mut r_trunc = BitReader::new(&[0xFF], 0);
+            assert!(r_trunc.decode_diff(&tbl).is_err());
+        }
     }
 }

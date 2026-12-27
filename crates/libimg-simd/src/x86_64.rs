@@ -700,12 +700,16 @@ pub(crate) mod avx2 {
         }
     }
 
+    /// L1-tiled 1D vertical convolution using a 2-pair (or 4-tap) tap-outer loop
+    /// so at most 5–6 row streams share any L1D cache set simultaneously, avoiding
+    /// 8-way set thrashing on power-of-two (`4,096 B`-multiple) row strides.
     #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn convolve_v_row_rgba_f32(
         src_rows: &[&[[f32; 4]]],
         dst_row: &mut [[f32; 4]],
         kernel: &[f32],
     ) {
+        const TILE_X: usize = 128;
         let taps = src_rows.len().min(kernel.len());
         if dst_row.is_empty() {
             return;
@@ -714,105 +718,381 @@ pub(crate) mod avx2 {
             dst_row.fill([0.0; 4]);
             return;
         }
+        let rows = &src_rows[..taps];
+        let kslice = &kernel[..taps];
         let mut n = dst_row.len();
-        for row in &src_rows[..taps] {
+        for row in rows {
             n = n.min(row.len());
         }
-        let kslice = &kernel[..taps];
-        let dst_ptr = dst_row.as_mut_ptr().cast::<f32>();
-        let mut x = 0usize;
+        if n == 0 {
+            return;
+        }
+        let dst = &mut dst_row[..n];
 
         if is_symmetric_odd(kslice) {
             let mid = taps / 2;
-            let cw = _mm256_set1_ps(kslice[mid]);
-            let mid_ptr = src_rows[mid].as_ptr().cast::<f32>();
-            while x + 4 <= n {
-                let off = x * 4;
-                // SAFETY: `x + 4 <= n`, and `n <= row.len()` for every `row` in `src_rows[..taps]`
-                // as well as `n <= dst_row.len()`, so 16 `f32`s are readable/writable at `off`.
-                unsafe {
-                    let mut acc0 = _mm256_mul_ps(_mm256_loadu_ps(mid_ptr.add(off)), cw);
-                    let mut acc1 = _mm256_mul_ps(_mm256_loadu_ps(mid_ptr.add(off + 8)), cw);
-                    for k in 0..mid {
-                        let w = _mm256_set1_ps(kslice[k]);
-                        let tp = src_rows[k].as_ptr().cast::<f32>().add(off);
-                        let bp = src_rows[taps - 1 - k].as_ptr().cast::<f32>().add(off);
-                        let s0 = _mm256_add_ps(_mm256_loadu_ps(tp), _mm256_loadu_ps(bp));
-                        let s1 =
-                            _mm256_add_ps(_mm256_loadu_ps(tp.add(8)), _mm256_loadu_ps(bp.add(8)));
-                        acc0 = _mm256_fmadd_ps(s0, w, acc0);
-                        acc1 = _mm256_fmadd_ps(s1, w, acc1);
+            let wc = kslice[mid];
+            let crow = &rows[mid][..n];
+            for (ti, dst_tile) in dst.chunks_mut(TILE_X).enumerate() {
+                let base = ti * TILE_X;
+                let end = base + dst_tile.len();
+                let df = dst_tile.as_flattened_mut();
+                let len_f = df.len();
+                let dp = df.as_mut_ptr();
+                let cp = crow[base..end].as_ptr().cast::<f32>();
+                let cw = _mm256_set1_ps(wc);
+                let cw4 = _mm_set1_ps(wc);
+                let mut ki = 0usize;
+
+                if mid >= 2 {
+                    let a0 = rows[0][base..end].as_ptr().cast::<f32>();
+                    let b0 = rows[taps - 1][base..end].as_ptr().cast::<f32>();
+                    let a1 = rows[1][base..end].as_ptr().cast::<f32>();
+                    let b1 = rows[taps - 2][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm256_set1_ps(kslice[0]);
+                    let w1 = _mm256_set1_ps(kslice[1]);
+                    let mut off = 0usize;
+                    // SAFETY: `df` and every `rows[..][base..end]` slice contain `len_f`
+                    // `f32`s (`len_f % 4 == 0`), and `off + width <= len_f` on each branch.
+                    unsafe {
+                        while off + 16 <= len_f {
+                            let c0 = _mm256_mul_ps(_mm256_loadu_ps(cp.add(off)), cw);
+                            let c1 = _mm256_mul_ps(_mm256_loadu_ps(cp.add(off + 8)), cw);
+                            let s00 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off)),
+                                _mm256_loadu_ps(b0.add(off)),
+                            );
+                            let s01 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off + 8)),
+                                _mm256_loadu_ps(b0.add(off + 8)),
+                            );
+                            let r0 = _mm256_fmadd_ps(s00, w0, c0);
+                            let r1 = _mm256_fmadd_ps(s01, w0, c1);
+                            let s10 = _mm256_add_ps(
+                                _mm256_loadu_ps(a1.add(off)),
+                                _mm256_loadu_ps(b1.add(off)),
+                            );
+                            let s11 = _mm256_add_ps(
+                                _mm256_loadu_ps(a1.add(off + 8)),
+                                _mm256_loadu_ps(b1.add(off + 8)),
+                            );
+                            _mm256_storeu_ps(dp.add(off), _mm256_fmadd_ps(s10, w1, r0));
+                            _mm256_storeu_ps(dp.add(off + 8), _mm256_fmadd_ps(s11, w1, r1));
+                            off += 16;
+                        }
+                        if off + 8 <= len_f {
+                            let c0 = _mm256_mul_ps(_mm256_loadu_ps(cp.add(off)), cw);
+                            let s0 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off)),
+                                _mm256_loadu_ps(b0.add(off)),
+                            );
+                            let s1 = _mm256_add_ps(
+                                _mm256_loadu_ps(a1.add(off)),
+                                _mm256_loadu_ps(b1.add(off)),
+                            );
+                            let r = _mm256_fmadd_ps(s0, w0, c0);
+                            _mm256_storeu_ps(dp.add(off), _mm256_fmadd_ps(s1, w1, r));
+                            off += 8;
+                        }
+                        if off + 4 <= len_f {
+                            let c0 = _mm_mul_ps(_mm_loadu_ps(cp.add(off)), cw4);
+                            let s0 =
+                                _mm_add_ps(_mm_loadu_ps(a0.add(off)), _mm_loadu_ps(b0.add(off)));
+                            let s1 =
+                                _mm_add_ps(_mm_loadu_ps(a1.add(off)), _mm_loadu_ps(b1.add(off)));
+                            let r = _mm_fmadd_ps(s0, _mm_set1_ps(kslice[0]), c0);
+                            _mm_storeu_ps(dp.add(off), _mm_fmadd_ps(s1, _mm_set1_ps(kslice[1]), r));
+                        }
                     }
-                    _mm256_storeu_ps(dst_ptr.add(off), acc0);
-                    _mm256_storeu_ps(dst_ptr.add(off + 8), acc1);
-                }
-                x += 4;
-            }
-            while x + 2 <= n {
-                let off = x * 4;
-                // SAFETY: `x + 2 <= n`, so 8 `f32`s are valid at `off` in all rows and `dst_row`.
-                unsafe {
-                    let mut acc = _mm256_mul_ps(_mm256_loadu_ps(mid_ptr.add(off)), cw);
-                    for k in 0..mid {
-                        let w = _mm256_set1_ps(kslice[k]);
-                        let tp = src_rows[k].as_ptr().cast::<f32>().add(off);
-                        let bp = src_rows[taps - 1 - k].as_ptr().cast::<f32>().add(off);
-                        acc = _mm256_fmadd_ps(
-                            _mm256_add_ps(_mm256_loadu_ps(tp), _mm256_loadu_ps(bp)),
-                            w,
-                            acc,
-                        );
+                    ki = 2;
+                } else if mid == 1 {
+                    let a0 = rows[0][base..end].as_ptr().cast::<f32>();
+                    let b0 = rows[taps - 1][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm256_set1_ps(kslice[0]);
+                    let mut off = 0usize;
+                    // SAFETY: `df`, `cp`, `a0`, `b0` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 16 <= len_f {
+                            let c0 = _mm256_mul_ps(_mm256_loadu_ps(cp.add(off)), cw);
+                            let c1 = _mm256_mul_ps(_mm256_loadu_ps(cp.add(off + 8)), cw);
+                            let s0 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off)),
+                                _mm256_loadu_ps(b0.add(off)),
+                            );
+                            let s1 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off + 8)),
+                                _mm256_loadu_ps(b0.add(off + 8)),
+                            );
+                            _mm256_storeu_ps(dp.add(off), _mm256_fmadd_ps(s0, w0, c0));
+                            _mm256_storeu_ps(dp.add(off + 8), _mm256_fmadd_ps(s1, w0, c1));
+                            off += 16;
+                        }
+                        if off + 8 <= len_f {
+                            let c0 = _mm256_mul_ps(_mm256_loadu_ps(cp.add(off)), cw);
+                            let s0 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off)),
+                                _mm256_loadu_ps(b0.add(off)),
+                            );
+                            _mm256_storeu_ps(dp.add(off), _mm256_fmadd_ps(s0, w0, c0));
+                            off += 8;
+                        }
+                        if off + 4 <= len_f {
+                            let c0 = _mm_mul_ps(_mm_loadu_ps(cp.add(off)), cw4);
+                            let s0 =
+                                _mm_add_ps(_mm_loadu_ps(a0.add(off)), _mm_loadu_ps(b0.add(off)));
+                            _mm_storeu_ps(
+                                dp.add(off),
+                                _mm_fmadd_ps(s0, _mm_set1_ps(kslice[0]), c0),
+                            );
+                        }
                     }
-                    _mm256_storeu_ps(dst_ptr.add(off), acc);
+                    ki = 1;
+                } else {
+                    let mut off = 0usize;
+                    // SAFETY: `df` and `cp` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 8 <= len_f {
+                            _mm256_storeu_ps(
+                                dp.add(off),
+                                _mm256_mul_ps(_mm256_loadu_ps(cp.add(off)), cw),
+                            );
+                            off += 8;
+                        }
+                        if off + 4 <= len_f {
+                            _mm_storeu_ps(dp.add(off), _mm_mul_ps(_mm_loadu_ps(cp.add(off)), cw4));
+                        }
+                    }
                 }
-                x += 2;
+
+                while ki + 1 < mid {
+                    let a0 = rows[ki][base..end].as_ptr().cast::<f32>();
+                    let b0 = rows[taps - 1 - ki][base..end].as_ptr().cast::<f32>();
+                    let a1 = rows[ki + 1][base..end].as_ptr().cast::<f32>();
+                    let b1 = rows[taps - 2 - ki][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm256_set1_ps(kslice[ki]);
+                    let w1 = _mm256_set1_ps(kslice[ki + 1]);
+                    let mut off = 0usize;
+                    // SAFETY: `df`, `a0`, `b0`, `a1`, `b1` each cover `len_f` `f32`s
+                    // (`len_f % 4 == 0`), and `off + width <= len_f` on each branch.
+                    unsafe {
+                        while off + 16 <= len_f {
+                            let d0 = _mm256_loadu_ps(dp.add(off));
+                            let d1 = _mm256_loadu_ps(dp.add(off + 8));
+                            let s00 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off)),
+                                _mm256_loadu_ps(b0.add(off)),
+                            );
+                            let s01 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off + 8)),
+                                _mm256_loadu_ps(b0.add(off + 8)),
+                            );
+                            let r0 = _mm256_fmadd_ps(s00, w0, d0);
+                            let r1 = _mm256_fmadd_ps(s01, w0, d1);
+                            let s10 = _mm256_add_ps(
+                                _mm256_loadu_ps(a1.add(off)),
+                                _mm256_loadu_ps(b1.add(off)),
+                            );
+                            let s11 = _mm256_add_ps(
+                                _mm256_loadu_ps(a1.add(off + 8)),
+                                _mm256_loadu_ps(b1.add(off + 8)),
+                            );
+                            _mm256_storeu_ps(dp.add(off), _mm256_fmadd_ps(s10, w1, r0));
+                            _mm256_storeu_ps(dp.add(off + 8), _mm256_fmadd_ps(s11, w1, r1));
+                            off += 16;
+                        }
+                        if off + 8 <= len_f {
+                            let d0 = _mm256_loadu_ps(dp.add(off));
+                            let s0 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off)),
+                                _mm256_loadu_ps(b0.add(off)),
+                            );
+                            let s1 = _mm256_add_ps(
+                                _mm256_loadu_ps(a1.add(off)),
+                                _mm256_loadu_ps(b1.add(off)),
+                            );
+                            let r = _mm256_fmadd_ps(s0, w0, d0);
+                            _mm256_storeu_ps(dp.add(off), _mm256_fmadd_ps(s1, w1, r));
+                            off += 8;
+                        }
+                        if off + 4 <= len_f {
+                            let d0 = _mm_loadu_ps(dp.add(off));
+                            let s0 =
+                                _mm_add_ps(_mm_loadu_ps(a0.add(off)), _mm_loadu_ps(b0.add(off)));
+                            let s1 =
+                                _mm_add_ps(_mm_loadu_ps(a1.add(off)), _mm_loadu_ps(b1.add(off)));
+                            let r = _mm_fmadd_ps(s0, _mm_set1_ps(kslice[ki]), d0);
+                            _mm_storeu_ps(
+                                dp.add(off),
+                                _mm_fmadd_ps(s1, _mm_set1_ps(kslice[ki + 1]), r),
+                            );
+                        }
+                    }
+                    ki += 2;
+                }
+
+                if ki < mid {
+                    let a0 = rows[ki][base..end].as_ptr().cast::<f32>();
+                    let b0 = rows[taps - 1 - ki][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm256_set1_ps(kslice[ki]);
+                    let mut off = 0usize;
+                    // SAFETY: `df`, `a0`, `b0` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 16 <= len_f {
+                            let d0 = _mm256_loadu_ps(dp.add(off));
+                            let d1 = _mm256_loadu_ps(dp.add(off + 8));
+                            let s0 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off)),
+                                _mm256_loadu_ps(b0.add(off)),
+                            );
+                            let s1 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off + 8)),
+                                _mm256_loadu_ps(b0.add(off + 8)),
+                            );
+                            _mm256_storeu_ps(dp.add(off), _mm256_fmadd_ps(s0, w0, d0));
+                            _mm256_storeu_ps(dp.add(off + 8), _mm256_fmadd_ps(s1, w0, d1));
+                            off += 16;
+                        }
+                        if off + 8 <= len_f {
+                            let d0 = _mm256_loadu_ps(dp.add(off));
+                            let s0 = _mm256_add_ps(
+                                _mm256_loadu_ps(a0.add(off)),
+                                _mm256_loadu_ps(b0.add(off)),
+                            );
+                            _mm256_storeu_ps(dp.add(off), _mm256_fmadd_ps(s0, w0, d0));
+                            off += 8;
+                        }
+                        if off + 4 <= len_f {
+                            let d0 = _mm_loadu_ps(dp.add(off));
+                            let s0 =
+                                _mm_add_ps(_mm_loadu_ps(a0.add(off)), _mm_loadu_ps(b0.add(off)));
+                            _mm_storeu_ps(
+                                dp.add(off),
+                                _mm_fmadd_ps(s0, _mm_set1_ps(kslice[ki]), d0),
+                            );
+                        }
+                    }
+                }
             }
         } else {
-            while x + 4 <= n {
-                let off = x * 4;
-                // SAFETY: `x + 4 <= n`, so 16 `f32`s are valid at `off` in all rows and `dst_row`.
-                unsafe {
-                    let mut acc0 = _mm256_setzero_ps();
-                    let mut acc1 = _mm256_setzero_ps();
-                    for (k, &wk) in kslice.iter().enumerate() {
-                        let w = _mm256_set1_ps(wk);
-                        let rp = src_rows[k].as_ptr().cast::<f32>().add(off);
-                        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(rp), w, acc0);
-                        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(8)), w, acc1);
-                    }
-                    _mm256_storeu_ps(dst_ptr.add(off), acc0);
-                    _mm256_storeu_ps(dst_ptr.add(off + 8), acc1);
-                }
-                x += 4;
-            }
-            while x + 2 <= n {
-                let off = x * 4;
-                // SAFETY: `x + 2 <= n`, so 8 `f32`s are valid at `off` in all rows and `dst_row`.
-                unsafe {
-                    let mut acc = _mm256_setzero_ps();
-                    for (k, &wk) in kslice.iter().enumerate() {
-                        let w = _mm256_set1_ps(wk);
-                        let rp = src_rows[k].as_ptr().cast::<f32>().add(off);
-                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(rp), w, acc);
-                    }
-                    _mm256_storeu_ps(dst_ptr.add(off), acc);
-                }
-                x += 2;
-            }
-        }
+            for (ti, dst_tile) in dst.chunks_mut(TILE_X).enumerate() {
+                let base = ti * TILE_X;
+                let end = base + dst_tile.len();
+                let df = dst_tile.as_flattened_mut();
+                let len_f = df.len();
+                let dp = df.as_mut_ptr();
+                let mut ki = 0usize;
+                let mut initialized = false;
 
-        while x < n {
-            let off = x * 4;
-            // SAFETY: `x < n`, so 4 `f32`s are valid at `off` in all rows and `dst_row`.
-            unsafe {
-                let mut acc = _mm_setzero_ps();
-                for (k, &wk) in kslice.iter().enumerate() {
-                    let rp = src_rows[k].as_ptr().cast::<f32>().add(off);
-                    acc = _mm_fmadd_ps(_mm_loadu_ps(rp), _mm_set1_ps(wk), acc);
+                while ki + 4 <= taps {
+                    let r0 = rows[ki][base..end].as_ptr().cast::<f32>();
+                    let r1 = rows[ki + 1][base..end].as_ptr().cast::<f32>();
+                    let r2 = rows[ki + 2][base..end].as_ptr().cast::<f32>();
+                    let r3 = rows[ki + 3][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm256_set1_ps(kslice[ki]);
+                    let w1 = _mm256_set1_ps(kslice[ki + 1]);
+                    let w2 = _mm256_set1_ps(kslice[ki + 2]);
+                    let w3 = _mm256_set1_ps(kslice[ki + 3]);
+                    let mut off = 0usize;
+                    // SAFETY: `df` and `r0..r3` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 16 <= len_f {
+                            let (mut a0, mut a1) = if initialized {
+                                (
+                                    _mm256_loadu_ps(dp.add(off)),
+                                    _mm256_loadu_ps(dp.add(off + 8)),
+                                )
+                            } else {
+                                (_mm256_setzero_ps(), _mm256_setzero_ps())
+                            };
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(off)), w0, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(off + 8)), w0, a1);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r1.add(off)), w1, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1.add(off + 8)), w1, a1);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r2.add(off)), w2, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r2.add(off + 8)), w2, a1);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r3.add(off)), w3, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r3.add(off + 8)), w3, a1);
+                            _mm256_storeu_ps(dp.add(off), a0);
+                            _mm256_storeu_ps(dp.add(off + 8), a1);
+                            off += 16;
+                        }
+                        if off + 8 <= len_f {
+                            let mut a = if initialized {
+                                _mm256_loadu_ps(dp.add(off))
+                            } else {
+                                _mm256_setzero_ps()
+                            };
+                            a = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(off)), w0, a);
+                            a = _mm256_fmadd_ps(_mm256_loadu_ps(r1.add(off)), w1, a);
+                            a = _mm256_fmadd_ps(_mm256_loadu_ps(r2.add(off)), w2, a);
+                            a = _mm256_fmadd_ps(_mm256_loadu_ps(r3.add(off)), w3, a);
+                            _mm256_storeu_ps(dp.add(off), a);
+                            off += 8;
+                        }
+                        if off + 4 <= len_f {
+                            let mut a = if initialized {
+                                _mm_loadu_ps(dp.add(off))
+                            } else {
+                                _mm_setzero_ps()
+                            };
+                            a = _mm_fmadd_ps(_mm_loadu_ps(r0.add(off)), _mm_set1_ps(kslice[ki]), a);
+                            a = _mm_fmadd_ps(
+                                _mm_loadu_ps(r1.add(off)),
+                                _mm_set1_ps(kslice[ki + 1]),
+                                a,
+                            );
+                            a = _mm_fmadd_ps(
+                                _mm_loadu_ps(r2.add(off)),
+                                _mm_set1_ps(kslice[ki + 2]),
+                                a,
+                            );
+                            a = _mm_fmadd_ps(
+                                _mm_loadu_ps(r3.add(off)),
+                                _mm_set1_ps(kslice[ki + 3]),
+                                a,
+                            );
+                            _mm_storeu_ps(dp.add(off), a);
+                        }
+                    }
+                    initialized = true;
+                    ki += 4;
                 }
-                _mm_storeu_ps(dst_ptr.add(off), acc);
+
+                while ki < taps {
+                    let rp = rows[ki][base..end].as_ptr().cast::<f32>();
+                    let w = _mm256_set1_ps(kslice[ki]);
+                    let w4 = _mm_set1_ps(kslice[ki]);
+                    let mut off = 0usize;
+                    // SAFETY: `df` and `rp` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 8 <= len_f {
+                            let a = if initialized {
+                                _mm256_loadu_ps(dp.add(off))
+                            } else {
+                                _mm256_setzero_ps()
+                            };
+                            _mm256_storeu_ps(
+                                dp.add(off),
+                                _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(off)), w, a),
+                            );
+                            off += 8;
+                        }
+                        if off + 4 <= len_f {
+                            let a = if initialized {
+                                _mm_loadu_ps(dp.add(off))
+                            } else {
+                                _mm_setzero_ps()
+                            };
+                            _mm_storeu_ps(
+                                dp.add(off),
+                                _mm_fmadd_ps(_mm_loadu_ps(rp.add(off)), w4, a),
+                            );
+                        }
+                    }
+                    initialized = true;
+                    ki += 1;
+                }
             }
-            x += 1;
         }
     }
 
@@ -2039,6 +2319,7 @@ pub(crate) mod sse42 {
         dst_row: &mut [[f32; 4]],
         kernel: &[f32],
     ) {
+        const TILE_X: usize = 128;
         let taps = src_rows.len().min(kernel.len());
         if dst_row.is_empty() {
             return;
@@ -2047,21 +2328,155 @@ pub(crate) mod sse42 {
             dst_row.fill([0.0; 4]);
             return;
         }
+        let rows = &src_rows[..taps];
+        let kslice = &kernel[..taps];
         let mut n = dst_row.len();
-        for row in &src_rows[..taps] {
+        for row in rows {
             n = n.min(row.len());
         }
-        let dst_ptr = dst_row.as_mut_ptr().cast::<f32>();
-        for x in 0..n {
-            let off = x * 4;
-            let mut acc = _mm_setzero_ps();
-            for (k, &wk) in kernel[..taps].iter().enumerate() {
-                // SAFETY: `x < n <= src_rows[k].len()`, so 4 `f32`s are readable at `off`.
-                let px = unsafe { _mm_loadu_ps(src_rows[k].as_ptr().cast::<f32>().add(off)) };
-                acc = _mm_add_ps(acc, _mm_mul_ps(px, _mm_set1_ps(wk)));
+        if n == 0 {
+            return;
+        }
+        let dst = &mut dst_row[..n];
+        if scalar::is_symmetric_odd(kslice) {
+            let mid = taps / 2;
+            let cw = _mm_set1_ps(kslice[mid]);
+            let crow = &rows[mid][..n];
+            for (ti, dst_tile) in dst.chunks_mut(TILE_X).enumerate() {
+                let base = ti * TILE_X;
+                let end = base + dst_tile.len();
+                let df = dst_tile.as_flattened_mut();
+                let len_f = df.len();
+                let dp = df.as_mut_ptr();
+                let cp = crow[base..end].as_ptr().cast::<f32>();
+                let mut ki = 0usize;
+                if mid >= 1 {
+                    let a0 = rows[0][base..end].as_ptr().cast::<f32>();
+                    let b0 = rows[taps - 1][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm_set1_ps(kslice[0]);
+                    let mut off = 0usize;
+                    // SAFETY: `df`, `cp`, `a0`, `b0` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 4 <= len_f {
+                            let c = _mm_mul_ps(_mm_loadu_ps(cp.add(off)), cw);
+                            let s =
+                                _mm_add_ps(_mm_loadu_ps(a0.add(off)), _mm_loadu_ps(b0.add(off)));
+                            _mm_storeu_ps(dp.add(off), _mm_add_ps(c, _mm_mul_ps(s, w0)));
+                            off += 4;
+                        }
+                    }
+                    ki = 1;
+                } else {
+                    let mut off = 0usize;
+                    // SAFETY: `df` and `cp` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 4 <= len_f {
+                            _mm_storeu_ps(dp.add(off), _mm_mul_ps(_mm_loadu_ps(cp.add(off)), cw));
+                            off += 4;
+                        }
+                    }
+                }
+                while ki + 1 < mid {
+                    let a0 = rows[ki][base..end].as_ptr().cast::<f32>();
+                    let b0 = rows[taps - 1 - ki][base..end].as_ptr().cast::<f32>();
+                    let a1 = rows[ki + 1][base..end].as_ptr().cast::<f32>();
+                    let b1 = rows[taps - 2 - ki][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm_set1_ps(kslice[ki]);
+                    let w1 = _mm_set1_ps(kslice[ki + 1]);
+                    let mut off = 0usize;
+                    // SAFETY: `df`, `a0`, `b0`, `a1`, `b1` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 4 <= len_f {
+                            let d = _mm_loadu_ps(dp.add(off));
+                            let s0 =
+                                _mm_add_ps(_mm_loadu_ps(a0.add(off)), _mm_loadu_ps(b0.add(off)));
+                            let s1 =
+                                _mm_add_ps(_mm_loadu_ps(a1.add(off)), _mm_loadu_ps(b1.add(off)));
+                            let r = _mm_add_ps(d, _mm_mul_ps(s0, w0));
+                            _mm_storeu_ps(dp.add(off), _mm_add_ps(r, _mm_mul_ps(s1, w1)));
+                            off += 4;
+                        }
+                    }
+                    ki += 2;
+                }
+                if ki < mid {
+                    let a0 = rows[ki][base..end].as_ptr().cast::<f32>();
+                    let b0 = rows[taps - 1 - ki][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm_set1_ps(kslice[ki]);
+                    let mut off = 0usize;
+                    // SAFETY: `df`, `a0`, `b0` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 4 <= len_f {
+                            let d = _mm_loadu_ps(dp.add(off));
+                            let s =
+                                _mm_add_ps(_mm_loadu_ps(a0.add(off)), _mm_loadu_ps(b0.add(off)));
+                            _mm_storeu_ps(dp.add(off), _mm_add_ps(d, _mm_mul_ps(s, w0)));
+                            off += 4;
+                        }
+                    }
+                }
             }
-            // SAFETY: `x < n <= dst_row.len()`, so 4 `f32`s are writable at `off`.
-            unsafe { _mm_storeu_ps(dst_ptr.add(off), acc) };
+        } else {
+            for (ti, dst_tile) in dst.chunks_mut(TILE_X).enumerate() {
+                let base = ti * TILE_X;
+                let end = base + dst_tile.len();
+                let df = dst_tile.as_flattened_mut();
+                let len_f = df.len();
+                let dp = df.as_mut_ptr();
+                let mut ki = 0usize;
+                let mut initialized = false;
+                while ki + 4 <= taps {
+                    let r0 = rows[ki][base..end].as_ptr().cast::<f32>();
+                    let r1 = rows[ki + 1][base..end].as_ptr().cast::<f32>();
+                    let r2 = rows[ki + 2][base..end].as_ptr().cast::<f32>();
+                    let r3 = rows[ki + 3][base..end].as_ptr().cast::<f32>();
+                    let w0 = _mm_set1_ps(kslice[ki]);
+                    let w1 = _mm_set1_ps(kslice[ki + 1]);
+                    let w2 = _mm_set1_ps(kslice[ki + 2]);
+                    let w3 = _mm_set1_ps(kslice[ki + 3]);
+                    let mut off = 0usize;
+                    // SAFETY: `df` and `r0..r3` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 4 <= len_f {
+                            let mut a = if initialized {
+                                _mm_loadu_ps(dp.add(off))
+                            } else {
+                                _mm_setzero_ps()
+                            };
+                            a = _mm_add_ps(a, _mm_mul_ps(_mm_loadu_ps(r0.add(off)), w0));
+                            a = _mm_add_ps(a, _mm_mul_ps(_mm_loadu_ps(r1.add(off)), w1));
+                            a = _mm_add_ps(a, _mm_mul_ps(_mm_loadu_ps(r2.add(off)), w2));
+                            a = _mm_add_ps(a, _mm_mul_ps(_mm_loadu_ps(r3.add(off)), w3));
+                            _mm_storeu_ps(dp.add(off), a);
+                            off += 4;
+                        }
+                    }
+                    initialized = true;
+                    ki += 4;
+                }
+                while ki < taps {
+                    let rp = rows[ki][base..end].as_ptr().cast::<f32>();
+                    let w = _mm_set1_ps(kslice[ki]);
+                    let mut off = 0usize;
+                    // SAFETY: `df` and `rp` each cover `len_f` `f32`s (`len_f % 4 == 0`).
+                    unsafe {
+                        while off + 4 <= len_f {
+                            let a = if initialized {
+                                _mm_loadu_ps(dp.add(off))
+                            } else {
+                                _mm_setzero_ps()
+                            };
+                            _mm_storeu_ps(
+                                dp.add(off),
+                                _mm_add_ps(a, _mm_mul_ps(_mm_loadu_ps(rp.add(off)), w)),
+                            );
+                            off += 4;
+                        }
+                    }
+                    initialized = true;
+                    ki += 1;
+                }
+            }
         }
     }
 

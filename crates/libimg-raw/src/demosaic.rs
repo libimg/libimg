@@ -381,7 +381,8 @@ pub fn develop_raw_pixels_with_simd(
             }
             let prep = PreparedBayerDevelop::new(pattern, params, simd_enabled)?;
             let mut ring = StreamingBayerRing::new(w_usize, h_usize, prep, budget)?;
-            let mut row_px = try_alloc_vec_filled(w_usize, [0.0f32; 4], budget)?;
+            let mut row_px =
+                try_alloc_vec_filled(w_usize.min(STREAM_TILE_PX), [0.0f32; 4], budget)?;
             let mut out = try_alloc_vec_cap::<[f32; 4]>(expected_px, budget)?;
             for y in 0..h_usize {
                 let src_row = &mosaic.samples[y * w_usize..(y + 1) * w_usize];
@@ -645,7 +646,13 @@ const fn streaming_ring_rows(h: usize, algorithm: DemosaicAlgorithm) -> usize {
     if h < cap { h } else { cap }
 }
 
-/// Heap scratch bytes required by [`StreamingBayerDeveloper`] (padded `f32` ring + 1 output row).
+/// Even horizontal tile width (in pixels) for [`StreamingBayerDeveloper`]'s reusable
+/// `RGBA_F32` byte buffer (`256 * 16 = 4 KiB`), keeping both the output tile and the
+/// active 5-row Bayer ring slice (`5 * ~1 KiB`) hot in L1D while cutting heap scratch
+/// from `w * 16` to at most 4 KiB.
+const STREAM_TILE_PX: usize = 256;
+
+/// Heap scratch bytes required by [`StreamingBayerDeveloper`] (padded `f32` ring + output tile).
 pub(crate) fn streaming_bayer_scratch_bytes(
     w: u32,
     h: u32,
@@ -658,6 +665,7 @@ pub(crate) fn streaming_bayer_scratch_bytes(
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| ImgError::overflow("develop_raw_ring_bytes", Some(rows), Some(stride)))?;
     let row_out_bytes = u64::from(w)
+        .min(STREAM_TILE_PX as u64)
         .checked_mul(16)
         .ok_or_else(|| ImgError::overflow("develop_raw_row_bytes", Some(u64::from(w)), Some(16)))?;
     ring_bytes.checked_add(row_out_bytes).ok_or_else(|| {
@@ -884,107 +892,149 @@ impl StreamingBayerRing {
         {
             let y = self.rows_emitted;
             self.rows_emitted += 1;
-            self.emit_row_pixels(y, row_px);
-            out.extend_from_slice(row_px);
+            self.emit_row_pixels_tiled(y, row_px, out);
         }
     }
 
-    fn push_row_bytes(&mut self, src_row: &[u16], row_bytes: &mut [u8], out: &mut Vec<u8>) {
+    fn push_row_bytes(&mut self, src_row: &[u16], tile_bytes: &mut [u8], out: &mut Vec<u8>) {
         self.ingest_row(src_row);
         while self.rows_emitted < self.h
             && (self.rows_emitted + self.radius).min(self.h - 1) < self.rows_pushed
         {
             let y = self.rows_emitted;
             self.rows_emitted += 1;
-            self.emit_row_bytes(y, row_bytes);
-            out.extend_from_slice(row_bytes);
+            self.emit_row_bytes_tiled(y, tile_bytes, out);
         }
     }
 
     #[inline]
-    fn emit_row_pixels(&self, y: usize, dst: &mut [[f32; 4]]) {
+    fn emit_row_pixels_tiled(&self, y: usize, tile: &mut [[f32; 4]], out: &mut Vec<[f32; 4]>) {
         let (row_is_red, even_is_chroma) = self.prep.row_flags[y & 1];
         let yi = y as isize;
         let rm1 = self.row_slice(mirror2(yi - 1, self.h));
         let r0 = self.row_slice(y);
         let rp1 = self.row_slice(mirror2(yi + 1, self.h));
         if self.prep.algorithm == DemosaicAlgorithm::Bilinear {
-            bilinear_develop_row_pixels(
-                [rm1, r0, rp1],
+            let mut x = 0usize;
+            while x < self.w {
+                let n = (self.w - x).min(STREAM_TILE_PX);
+                let dst = &mut tile[..n];
+                bilinear_develop_row_pixels(
+                    [&rm1[x..x + n + 4], &r0[x..x + n + 4], &rp1[x..x + n + 4]],
+                    dst,
+                    row_is_red,
+                    even_is_chroma,
+                    &self.prep.matrix,
+                    self.prep.clamp_output,
+                );
+                out.extend_from_slice(dst);
+                x += n;
+            }
+            return;
+        }
+        let rm2 = self.row_slice(mirror2(yi - 2, self.h));
+        let rp2 = self.row_slice(mirror2(yi + 2, self.h));
+        let mut x = 0usize;
+        while x < self.w {
+            let n = (self.w - x).min(STREAM_TILE_PX);
+            let dst = &mut tile[..n];
+            let rows = [
+                &rm2[x..x + n + 4],
+                &rm1[x..x + n + 4],
+                &r0[x..x + n + 4],
+                &rp1[x..x + n + 4],
+                &rp2[x..x + n + 4],
+            ];
+            #[cfg(feature = "simd")]
+            if self.prep.simd_enabled {
+                libimg_simd::bayer_mhc_develop_row_rgba_f32(
+                    rows,
+                    dst,
+                    to_simd_row_phase(row_is_red, even_is_chroma),
+                    self.prep.matrix,
+                    self.prep.clamp_output,
+                );
+                out.extend_from_slice(dst);
+                x += n;
+                continue;
+            }
+            mhc_develop_row_dispatch(
+                rows,
                 dst,
                 row_is_red,
                 even_is_chroma,
                 &self.prep.matrix,
                 self.prep.clamp_output,
             );
-            return;
+            out.extend_from_slice(dst);
+            x += n;
         }
-        let rm2 = self.row_slice(mirror2(yi - 2, self.h));
-        let rp2 = self.row_slice(mirror2(yi + 2, self.h));
-        let rows = [rm2, rm1, r0, rp1, rp2];
-        #[cfg(feature = "simd")]
-        if self.prep.simd_enabled {
-            libimg_simd::bayer_mhc_develop_row_rgba_f32(
-                rows,
-                dst,
-                to_simd_row_phase(row_is_red, even_is_chroma),
-                self.prep.matrix,
-                self.prep.clamp_output,
-            );
-            return;
-        }
-        mhc_develop_row_dispatch(
-            rows,
-            dst,
-            row_is_red,
-            even_is_chroma,
-            &self.prep.matrix,
-            self.prep.clamp_output,
-        );
     }
 
     #[inline]
-    fn emit_row_bytes(&self, y: usize, dst: &mut [u8]) {
+    fn emit_row_bytes_tiled(&self, y: usize, tile: &mut [u8], out: &mut Vec<u8>) {
         let (row_is_red, even_is_chroma) = self.prep.row_flags[y & 1];
         let yi = y as isize;
         let rm1 = self.row_slice(mirror2(yi - 1, self.h));
         let r0 = self.row_slice(y);
         let rp1 = self.row_slice(mirror2(yi + 1, self.h));
         if self.prep.algorithm == DemosaicAlgorithm::Bilinear {
+            let mut x = 0usize;
+            while x < self.w {
+                let n = (self.w - x).min(STREAM_TILE_PX);
+                let dst = &mut tile[..n * 16];
+                let (chunks, _) = dst.as_chunks_mut::<16>();
+                bilinear_develop_row_pixels(
+                    [&rm1[x..x + n + 4], &r0[x..x + n + 4], &rp1[x..x + n + 4]],
+                    chunks,
+                    row_is_red,
+                    even_is_chroma,
+                    &self.prep.matrix,
+                    self.prep.clamp_output,
+                );
+                out.extend_from_slice(dst);
+                x += n;
+            }
+            return;
+        }
+        let rm2 = self.row_slice(mirror2(yi - 2, self.h));
+        let rp2 = self.row_slice(mirror2(yi + 2, self.h));
+        let mut x = 0usize;
+        while x < self.w {
+            let n = (self.w - x).min(STREAM_TILE_PX);
+            let dst = &mut tile[..n * 16];
+            let rows = [
+                &rm2[x..x + n + 4],
+                &rm1[x..x + n + 4],
+                &r0[x..x + n + 4],
+                &rp1[x..x + n + 4],
+                &rp2[x..x + n + 4],
+            ];
+            #[cfg(feature = "simd")]
+            if self.prep.simd_enabled {
+                libimg_simd::bayer_mhc_develop_row_rgba_f32_bytes(
+                    rows,
+                    dst,
+                    to_simd_row_phase(row_is_red, even_is_chroma),
+                    self.prep.matrix,
+                    self.prep.clamp_output,
+                );
+                out.extend_from_slice(dst);
+                x += n;
+                continue;
+            }
             let (chunks, _) = dst.as_chunks_mut::<16>();
-            bilinear_develop_row_pixels(
-                [rm1, r0, rp1],
+            mhc_develop_row_dispatch(
+                rows,
                 chunks,
                 row_is_red,
                 even_is_chroma,
                 &self.prep.matrix,
                 self.prep.clamp_output,
             );
-            return;
+            out.extend_from_slice(dst);
+            x += n;
         }
-        let rm2 = self.row_slice(mirror2(yi - 2, self.h));
-        let rp2 = self.row_slice(mirror2(yi + 2, self.h));
-        let rows = [rm2, rm1, r0, rp1, rp2];
-        #[cfg(feature = "simd")]
-        if self.prep.simd_enabled {
-            libimg_simd::bayer_mhc_develop_row_rgba_f32_bytes(
-                rows,
-                dst,
-                to_simd_row_phase(row_is_red, even_is_chroma),
-                self.prep.matrix,
-                self.prep.clamp_output,
-            );
-            return;
-        }
-        let (chunks, _) = dst.as_chunks_mut::<16>();
-        mhc_develop_row_dispatch(
-            rows,
-            chunks,
-            row_is_red,
-            even_is_chroma,
-            &self.prep.matrix,
-            self.prep.clamp_output,
-        );
     }
 }
 
@@ -1003,7 +1053,7 @@ impl StreamingBayerDeveloper {
         budget: &ResourceBudget,
     ) -> ImgResult<Self> {
         let ring = StreamingBayerRing::new(w, h, prep, budget)?;
-        let row_bytes = try_alloc_vec_filled(w * 16, 0u8, budget)?;
+        let row_bytes = try_alloc_vec_filled(w.min(STREAM_TILE_PX) * 16, 0u8, budget)?;
         Ok(Self { ring, row_bytes })
     }
 
@@ -2102,4 +2152,102 @@ fn mul_mat_mat(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_bayer_tiled_matches_untiled_and_caps_scratch() {
+        let s256 =
+            streaming_bayer_scratch_bytes(256, 8, DemosaicAlgorithm::MalvarHeCutler).unwrap();
+        let s2048 =
+            streaming_bayer_scratch_bytes(2048, 8, DemosaicAlgorithm::MalvarHeCutler).unwrap();
+        // Only the 5-row f32 ring grows past STREAM_TILE_PX (256); output tile stays 4 KiB.
+        assert_eq!(s2048 - s256, (2048 - 256) * 5 * 4);
+
+        let budget = ResourceBudget::default();
+        let h = 6usize;
+        for alg in [
+            DemosaicAlgorithm::MalvarHeCutler,
+            DemosaicAlgorithm::Bilinear,
+        ] {
+            let params = DevelopParams {
+                algorithm: alg,
+                black_level: [64.0, 64.0, 64.0, 64.0],
+                white_level: [65535.0; 4],
+                as_shot_neutral: [0.5, 1.0, 0.7],
+                color_matrix_1: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                clamp_output: true,
+            };
+            for w in [2usize, 3, 4, 5, 255, 256, 257, 511, 512, 513] {
+                let samples: Vec<u16> = (0..w * h)
+                    .map(|i| ((i.wrapping_mul(2654435761) >> 16) & 0xFFFF) as u16)
+                    .collect();
+                let prep = PreparedBayerDevelop::new(CfaPattern::Rggb, &params, false).unwrap();
+                let mut dev = StreamingBayerDeveloper::new(w, h, prep, &budget).unwrap();
+                let mut out_bytes = Vec::with_capacity(w * h * 16);
+                for y in 0..h {
+                    dev.push_row(&samples[y * w..(y + 1) * w], &mut out_bytes);
+                }
+                assert_eq!(out_bytes.len(), w * h * 16);
+
+                let prep2 = PreparedBayerDevelop::new(CfaPattern::Rggb, &params, false).unwrap();
+                let mut ring = StreamingBayerRing::new(w, h, prep2, &budget).unwrap();
+                let mut tile_px = vec![[0.0f32; 4]; w.min(STREAM_TILE_PX)];
+                let mut out_px = Vec::with_capacity(w * h);
+                for y in 0..h {
+                    ring.push_row_pixels(&samples[y * w..(y + 1) * w], &mut tile_px, &mut out_px);
+                }
+                assert_eq!(out_px.len(), w * h);
+                for (i, px) in out_px.iter().enumerate() {
+                    let mut exp = [0u8; 16];
+                    write_rgba_ne(&mut exp, *px);
+                    assert_eq!(&out_bytes[i * 16..i * 16 + 16], &exp, "w={w} i={i}");
+                }
+
+                // Compare a still-resident interior row (MHC keeps 5 rows 1..=5; Bilinear keeps 3 rows 3..=5).
+                let y = if alg == DemosaicAlgorithm::Bilinear {
+                    4usize
+                } else {
+                    3usize
+                };
+                let (row_is_red, even_is_chroma) = ring.prep.row_flags[y & 1];
+                let mut untiled = vec![[0.0f32; 4]; w];
+                if alg == DemosaicAlgorithm::Bilinear {
+                    bilinear_develop_row_pixels(
+                        [ring.row_slice(3), ring.row_slice(4), ring.row_slice(5)],
+                        &mut untiled,
+                        row_is_red,
+                        even_is_chroma,
+                        &ring.prep.matrix,
+                        ring.prep.clamp_output,
+                    );
+                } else {
+                    mhc_develop_row_dispatch(
+                        [
+                            ring.row_slice(1),
+                            ring.row_slice(2),
+                            ring.row_slice(3),
+                            ring.row_slice(4),
+                            ring.row_slice(5),
+                        ],
+                        &mut untiled,
+                        row_is_red,
+                        even_is_chroma,
+                        &ring.prep.matrix,
+                        ring.prep.clamp_output,
+                    );
+                }
+                for x in 0..w {
+                    assert_eq!(
+                        out_px[y * w + x].map(f32::to_bits),
+                        untiled[x].map(f32::to_bits),
+                        "alg={alg:?} w={w} x={x}"
+                    );
+                }
+            }
+        }
+    }
 }

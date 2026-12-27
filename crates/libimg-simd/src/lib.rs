@@ -843,7 +843,14 @@ pub fn has_hw_adler32() -> bool {
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        true
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )))]
     {
         false
     }
@@ -873,7 +880,14 @@ pub fn has_hw_png_unfilter() -> bool {
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        true
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )))]
     {
         false
     }
@@ -881,8 +895,9 @@ pub fn has_hw_png_unfilter() -> bool {
 
 /// Update a running RFC 1950 Adler-32 digest `(s2 << 16) | s1` with `data`.
 ///
-/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
-/// Both incoming 16-bit halves are reduced modulo `65,521` before accumulation.
+/// Dispatches to AVX2 on `x86_64` or `simd128` on `wasm32` when available and falls back to
+/// [`scalar`] otherwise. Both incoming 16-bit halves are reduced modulo `65,521` before
+/// accumulation.
 #[inline]
 pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
@@ -892,7 +907,14 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
             return unsafe { x86_64::png_kernels::adler32_update_avx2(adler, data) };
         }
     }
-    scalar::adler32_update(adler, data)
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::adler32_update(adler, data)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::adler32_update(adler, data)
+    }
 }
 
 /// Update a running RFC 1952 / ISO 3309 (IEEE 802.3) CRC-32 digest with `data`.
@@ -921,7 +943,8 @@ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
 /// Convert big-endian `u16` sample pairs in `buf` to native endianness in place, leaving any
 /// trailing odd byte untouched.
 ///
-/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+/// Dispatches to AVX2 on `x86_64` or `simd128` on `wasm32` when available and falls back to
+/// [`scalar`] otherwise.
 #[inline]
 pub fn swap_u16_be_ne(buf: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
@@ -932,13 +955,20 @@ pub fn swap_u16_be_ne(buf: &mut [u8]) {
             return;
         }
     }
-    scalar::swap_u16_be_ne(buf);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::swap_u16_be_ne(buf);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::swap_u16_be_ne(buf);
+    }
 }
 
 /// Unfilter an ISO/IEC 15948 PNG `Sub` scanline in place (no-op when `bpp == 0`).
 ///
-/// Dispatches to AVX2 prefix-sum kernels for `bpp` in `{3, 4, 6, 8}` on `x86_64` when
-/// available and falls back to [`scalar`] otherwise.
+/// Dispatches to AVX2 (`x86_64`) or `simd128` (`wasm32`) prefix-sum kernels for `bpp` in
+/// `{3, 4, 6, 8}` when available and falls back to [`scalar`] otherwise.
 #[inline]
 pub fn png_unfilter_sub(row: &mut [u8], bpp: usize) {
     #[cfg(target_arch = "x86_64")]
@@ -949,12 +979,20 @@ pub fn png_unfilter_sub(row: &mut [u8], bpp: usize) {
             return;
         }
     }
-    scalar::png_unfilter_sub(row, bpp);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::png_unfilter_sub(row, bpp);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::png_unfilter_sub(row, bpp);
+    }
 }
 
 /// Unfilter an ISO/IEC 15948 PNG `Up` scanline in place over `row.len().min(prev.len())` bytes.
 ///
-/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+/// Dispatches to AVX2 on `x86_64` or `simd128` on `wasm32` when available and falls back to
+/// [`scalar`] otherwise.
 #[inline]
 pub fn png_unfilter_up(row: &mut [u8], prev: &[u8]) {
     #[cfg(target_arch = "x86_64")]
@@ -965,14 +1003,21 @@ pub fn png_unfilter_up(row: &mut [u8], prev: &[u8]) {
             return;
         }
     }
-    scalar::png_unfilter_up(row, prev);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::png_unfilter_up(row, prev);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::png_unfilter_up(row, prev);
+    }
 }
 
 /// Unfilter an ISO/IEC 15948 PNG `Average` scanline in place over `row.len().min(prev.len())`
 /// bytes (no-op when `bpp == 0`).
 ///
-/// Dispatches to AVX2 for `bpp` in `{3, 4, 6, 8}` on `x86_64` when available and falls back to
-/// [`scalar`] otherwise.
+/// Dispatches to AVX2 (`x86_64`) or `simd128` (`wasm32`) for `bpp` in `{3, 4, 6, 8}` when
+/// available and falls back to [`scalar`] otherwise.
 #[inline]
 pub fn png_unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
     #[cfg(target_arch = "x86_64")]
@@ -983,14 +1028,21 @@ pub fn png_unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
             return;
         }
     }
-    scalar::png_unfilter_avg(row, prev, bpp);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::png_unfilter_avg(row, prev, bpp);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::png_unfilter_avg(row, prev, bpp);
+    }
 }
 
 /// Unfilter an ISO/IEC 15948 PNG `Paeth` scanline in place over `row.len().min(prev.len())`
 /// bytes with exact tie-breaking (`a`, then `b`, then `c`; no-op when `bpp == 0`).
 ///
-/// Dispatches to AVX2 for `bpp` in `{3, 4, 6, 8}` on `x86_64` when available and falls back to
-/// [`scalar`] otherwise.
+/// Dispatches to AVX2 (`x86_64`) or `simd128` (`wasm32`) for `bpp` in `{3, 4, 6, 8}` when
+/// available and falls back to [`scalar`] otherwise.
 #[inline]
 pub fn png_unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
     #[cfg(target_arch = "x86_64")]
@@ -1001,18 +1053,33 @@ pub fn png_unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
             return;
         }
     }
-    scalar::png_unfilter_paeth(row, prev, bpp);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::png_unfilter_paeth(row, prev, bpp);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::png_unfilter_paeth(row, prev, bpp);
+    }
 }
 
 /// Return `true` when the JPEG kernels ([`jpeg_idct_8x8_t`], [`jpeg_idct_8x8_t_low4`],
-/// [`jpeg_ycbcr_to_rgb`], [`jpeg_upsample_h2v2`]) dispatch to hardware SIMD (AVX2) on this host.
+/// [`jpeg_ycbcr_to_rgb`], [`jpeg_upsample_h2v2`]) dispatch to hardware SIMD (AVX2 on `x86_64`
+/// or `simd128` on `wasm32`) on this host.
 #[inline]
 pub fn has_hw_jpeg() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        true
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )))]
     {
         false
     }
@@ -1022,7 +1089,8 @@ pub fn has_hw_jpeg() -> bool {
 /// and write level-shifted `u8` samples into `out` with row stride `stride`.
 ///
 /// No-op when `stride < 8` or `out.len() < 7 * stride + 8`. Dispatches to AVX2 on `x86_64`
-/// (without FMA contraction, preserving exact IEEE-754 parity with [`scalar`]).
+/// or `simd128` on `wasm32` (without FMA contraction, preserving exact IEEE-754 parity with
+/// [`scalar`]).
 #[inline]
 pub fn jpeg_idct_8x8_t(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
     #[cfg(target_arch = "x86_64")]
@@ -1033,7 +1101,14 @@ pub fn jpeg_idct_8x8_t(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
             return;
         }
     }
-    scalar::jpeg_idct_8x8_t(block_t, out, stride);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::jpeg_idct_8x8_t(block_t, out, stride);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::jpeg_idct_8x8_t(block_t, out, stride);
+    }
 }
 
 /// Same as [`jpeg_idct_8x8_t`], reading only the top-left `block_t[0..4][0..4]` quadrant
@@ -1048,13 +1123,21 @@ pub fn jpeg_idct_8x8_t_low4(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usi
             return;
         }
     }
-    scalar::jpeg_idct_8x8_t_low4(block_t, out, stride);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::jpeg_idct_8x8_t_low4(block_t, out, stride);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::jpeg_idct_8x8_t_low4(block_t, out, stride);
+    }
 }
 
 /// Convert `n = min(y.len(), cb.len(), cr.len(), out.len() / 3)` planar ITU-T T.871
 /// YCbCr samples to interleaved RGB8 using exact Q16 fixed-point rounding.
 ///
-/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+/// Dispatches to AVX2 on `x86_64` or `simd128` on `wasm32` when available and falls back to
+/// [`scalar`] otherwise.
 #[inline]
 pub fn jpeg_ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
@@ -1065,13 +1148,21 @@ pub fn jpeg_ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
             return;
         }
     }
-    scalar::jpeg_ycbcr_to_rgb(y, cb, cr, out);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::jpeg_ycbcr_to_rgb(y, cb, cr, out);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::jpeg_ycbcr_to_rgb(y, cb, cr, out);
+    }
 }
 
 /// Centered 2x2 (`9:3:3:1` triangle) chroma upsampling of
 /// `in_w = min(near.len(), far.len(), out.len() / 2)` samples into `out[..in_w * 2]`.
 ///
-/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+/// Dispatches to AVX2 on `x86_64` or `simd128` on `wasm32` when available and falls back to
+/// [`scalar`] otherwise.
 #[inline]
 pub fn jpeg_upsample_h2v2(near: &[u8], far: &[u8], out: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
@@ -1082,7 +1173,14 @@ pub fn jpeg_upsample_h2v2(near: &[u8], far: &[u8], out: &mut [u8]) {
             return;
         }
     }
-    scalar::jpeg_upsample_h2v2(near, far, out);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::jpeg_upsample_h2v2(near, far, out);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::jpeg_upsample_h2v2(near, far, out);
+    }
 }
 
 /// Return `true` when the WebP VP8L kernels ([`vp8l_subtract_green`],

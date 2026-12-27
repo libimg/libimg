@@ -261,7 +261,7 @@ impl CameraRegistry {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            if path.extension().and_then(|s| s.to_str()) == Some("toml") && path.is_file() {
                 paths.push(path);
             }
         }

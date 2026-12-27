@@ -8,11 +8,12 @@ use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 use super::ZIGZAG;
 use super::color::{
     ColorModel, cmyk_to_rgb_row, rgb_to_rgb_row, upsample_generic_row, upsample_h1v2_row,
-    upsample_h2v1_row, upsample_h2v2_row, ycbcr_to_rgb_row, ycck_to_rgb_row,
+    upsample_h2v1_row, upsample_h2v2_row, ycbcr_to_rgb_row, ycbcr_to_rgb_row_scratch,
+    ycck_to_rgb_row,
 };
 use super::huffman::{
-    AcHuffmanTable, BitReader, BlockStatus, EntropyError, HuffmanTable, decode_ac_first,
-    decode_ac_refine, decode_block_seq, decode_dc_first, decode_dc_refine,
+    AcHuffmanTable, BitReader, BlockStatus, DcHuffmanTable, EntropyError, ZIGZAG_T,
+    decode_ac_first, decode_ac_refine, decode_block_seq, decode_dc_first, decode_dc_refine,
 };
 use super::idct::{idct_8x8_dc_only, idct_8x8_dequant, idct_8x8_t_bounded, idct_8x8_t_checked};
 use crate::gainmap::JPEG_ICC_PREFIX;
@@ -80,7 +81,9 @@ struct FrameInfo {
 #[derive(Clone, Copy)]
 struct QuantTable {
     nat: [u16; 64],
-    zz: [u16; 64],
+    /// Packed `u32::from(q) | (u32::from(ZIGZAG_T[k]) << 16)` for single-load
+    /// dequantization and transposed-zigzag indexing in [`decode_block_seq`].
+    zz: [u32; 64],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -284,7 +287,7 @@ pub(super) struct JpegDecoder<'a> {
     frame: Option<FrameInfo>,
     color_model: Option<ColorModel>,
     qtables: [Option<QuantTable>; 4],
-    dc_tables: [Option<Box<HuffmanTable>>; 4],
+    dc_tables: [Option<Box<DcHuffmanTable>>; 4],
     ac_tables: [Option<Box<AcHuffmanTable>>; 4],
     restart_interval: u16,
     saw_jfif: bool,
@@ -297,6 +300,13 @@ pub(super) struct JpegDecoder<'a> {
 
 impl<'a> JpegDecoder<'a> {
     pub(super) fn new(src: &'a [u8], simd_enabled: bool) -> Self {
+        #[cfg(feature = "simd")]
+        let use_simd = simd_enabled && libimg_simd::has_hw_jpeg();
+        #[cfg(not(feature = "simd"))]
+        let use_simd = {
+            let _ = simd_enabled;
+            false
+        };
         Self {
             src,
             pos: 0,
@@ -311,7 +321,7 @@ impl<'a> JpegDecoder<'a> {
             icc: IccCollector::default(),
             non_rst_markers: 0,
             scans_seen: 0,
-            simd_enabled: cfg!(feature = "simd") && simd_enabled,
+            simd_enabled: use_simd,
         }
     }
 
@@ -702,7 +712,7 @@ impl<'a> JpegDecoder<'a> {
                     Some(offset),
                 ));
             }
-            let mut zz = [0u16; 64];
+            let mut zz = [0u32; 64];
             let mut nat = [0u16; 64];
             if pq == 0 {
                 let Some(raw) = payload.get(p..).and_then(|s| s.first_chunk::<64>()) else {
@@ -719,7 +729,7 @@ impl<'a> JpegDecoder<'a> {
                             Some(offset),
                         ));
                     }
-                    zz[k] = v;
+                    zz[k] = u32::from(v) | (u32::from(ZIGZAG_T[k]) << 16);
                     nat[ZIGZAG[k]] = v;
                 }
                 p += 64;
@@ -738,7 +748,7 @@ impl<'a> JpegDecoder<'a> {
                             Some(offset),
                         ));
                     }
-                    zz[k] = v;
+                    zz[k] = u32::from(v) | (u32::from(ZIGZAG_T[k]) << 16);
                     nat[ZIGZAG[k]] = v;
                 }
                 p += 128;
@@ -787,7 +797,7 @@ impl<'a> JpegDecoder<'a> {
             p += total;
 
             if tc == 0 {
-                let table = HuffmanTable::from_bits_vals(&bits, vals, offset)?;
+                let table = DcHuffmanTable::from_bits_vals(&bits, vals, offset)?;
                 match self.dc_tables[th].as_mut() {
                     Some(slot) => **slot = table,
                     None => self.dc_tables[th] = Some(Box::new(table)),
@@ -1003,7 +1013,7 @@ impl<'a> JpegDecoder<'a> {
         })
     }
 
-    fn require_dc(&self, id: usize) -> ImgResult<&HuffmanTable> {
+    fn require_dc(&self, id: usize) -> ImgResult<&DcHuffmanTable> {
         self.dc_tables[id].as_deref().ok_or_else(|| {
             ImgError::malformed(
                 format!("JPEG references undefined DC Huffman table {id}"),
@@ -1067,10 +1077,10 @@ impl<'a> JpegDecoder<'a> {
         let total_live = checked_add(base_live, scratch_bytes, "jpeg_seq_live")?;
         budget.check_alloc_bytes(total_live)?;
 
-        let mut out = alloc_zeroed_u8(out_bytes, budget)?;
+        let mut out = alloc_cap_u8(out_bytes, budget)?;
         let mut renderer = StripRenderer::new(frame, color_model, budget, self.simd_enabled)?;
 
-        let mut dcs: [Option<&HuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
+        let mut dcs: [Option<&DcHuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
         let mut acs: [Option<&AcHuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
         let mut qts: [Option<&QuantTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
         for sc in &scan.comps[..scan.num_comps] {
@@ -1323,6 +1333,8 @@ impl<'a> JpegDecoder<'a> {
         let mut p0 = [0u8; 64];
         let mut p1 = [0u8; 64];
         let mut p2 = [0u8; 64];
+        let mut rgb64 = [0u8; 192];
+        let mut rgbx_scratch = [[0u16; 2]; 256];
 
         let scan_res: Result<(), EntropyError> = (|| {
             for mcu_y in 0..frame.mcus_y {
@@ -1362,8 +1374,15 @@ impl<'a> JpegDecoder<'a> {
                     let x0 = mcu_x * 8;
                     let bw = (w - x0).min(8);
                     if is_ycbcr && bw == 8 && bh == 8 {
-                        let mut rgb64 = [0u8; 192];
-                        ycbcr_to_rgb_row(&p0, &p1, &p2, &mut rgb64, 64, simd);
+                        ycbcr_to_rgb_row_scratch(
+                            &p0,
+                            &p1,
+                            &p2,
+                            &mut rgb64,
+                            64,
+                            simd,
+                            &mut rgbx_scratch,
+                        );
                         for r in 0..8 {
                             let d = (y0 + r) * row_stride + x0 * 3;
                             out[d..d + 24].copy_from_slice(&rgb64[r * 24..r * 24 + 24]);
@@ -1443,7 +1462,7 @@ impl<'a> JpegDecoder<'a> {
                 decoded_mask |= bit;
             }
 
-            let mut dcs: [Option<&HuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
+            let mut dcs: [Option<&DcHuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
             let mut acs: [Option<&AcHuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
             let mut qts: [Option<&QuantTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
             for sc in &scan.comps[..scan.num_comps] {
@@ -1517,7 +1536,7 @@ impl<'a> JpegDecoder<'a> {
                                                 self.simd_enabled,
                                             )?;
                                         } else {
-                                            let _ = decode_block_seq(
+                                            let st = decode_block_seq(
                                                 &mut br,
                                                 dc,
                                                 ac,
@@ -1525,6 +1544,7 @@ impl<'a> JpegDecoder<'a> {
                                                 &mut dc_pred[ci],
                                                 &mut block,
                                             )?;
+                                            clear_block_ac(&mut block, st);
                                         }
                                     }
                                 }
@@ -1551,7 +1571,7 @@ impl<'a> JpegDecoder<'a> {
             ));
         }
 
-        let mut out = alloc_zeroed_u8(out_bytes, budget)?;
+        let mut out = alloc_cap_u8(out_bytes, budget)?;
         let mut renderer = StripRenderer::new(frame, color_model, budget, self.simd_enabled)?;
         for mcu_y in 0..frame.mcus_y {
             for (ci, comp) in frame.comps[..frame.num_comps].iter().enumerate() {
@@ -1639,8 +1659,8 @@ impl<'a> JpegDecoder<'a> {
             qts[i] = Some(self.require_qt(c.qt_id)?);
         }
 
-        let mut out = alloc_zeroed_u8(out_bytes, budget)?;
         if frame.num_comps == 1 {
+            let mut out = alloc_zeroed_u8(out_bytes, budget)?;
             let Some(qt) = qts[0] else {
                 return Err(ImgError::malformed("missing JPEG quantization table", None));
             };
@@ -1675,6 +1695,7 @@ impl<'a> JpegDecoder<'a> {
             return Ok(out);
         }
 
+        let mut out = alloc_cap_u8(out_bytes, budget)?;
         let mut renderer = StripRenderer::new(frame, color_model, budget, self.simd_enabled)?;
         for mcu_y in 0..frame.mcus_y {
             for (ci, comp) in frame.comps[..frame.num_comps].iter().enumerate() {
@@ -1743,7 +1764,7 @@ impl<'a> JpegDecoder<'a> {
                     })()
                 }
             } else {
-                let mut dcs: [Option<&HuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
+                let mut dcs: [Option<&DcHuffmanTable>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
                 if is_first {
                     for sc in &scan.comps[..scan.num_comps] {
                         dcs[sc.comp_idx] = Some(self.require_dc(sc.dc_id)?);
@@ -1833,6 +1854,8 @@ struct StripRenderer {
     strips: [Vec<u8>; MAX_COMPONENTS],
     prev_rows: [Vec<u8>; MAX_COMPONENTS],
     up_rows: [Vec<u8>; MAX_COMPONENTS],
+    rgbx_scratch: [[u16; 2]; 256],
+    rgb_tile: [u8; 768],
 }
 
 impl StripRenderer {
@@ -1905,10 +1928,12 @@ impl StripRenderer {
             strips,
             prev_rows,
             up_rows,
+            rgbx_scratch: [[0u16; 2]; 256],
+            rgb_tile: [0u8; 768],
         })
     }
 
-    fn emit_mcu_row(&mut self, mcu_y: usize, out: &mut [u8]) {
+    fn emit_mcu_row(&mut self, mcu_y: usize, out: &mut Vec<u8>) {
         let h = self.frame.height as usize;
         let mcu_h = self.frame.max_v * 8;
         let y0 = mcu_y * mcu_h;
@@ -1937,7 +1962,7 @@ impl StripRenderer {
         }
     }
 
-    fn emit_deferred_prev_row(&mut self, y: usize, out: &mut [u8]) {
+    fn emit_deferred_prev_row(&mut self, y: usize, out: &mut Vec<u8>) {
         let w = self.frame.width as usize;
         for (i, c) in self.frame.comps[..self.frame.num_comps].iter().enumerate() {
             let prev = &self.prev_rows[i];
@@ -1976,17 +2001,20 @@ impl StripRenderer {
                 &self.up_rows[i]
             };
         }
-        convert_row(
+        debug_assert_eq!(out.len(), y * w * 3);
+        convert_row_append(
             self.color_model,
             rows,
-            &mut out[y * w * 3..],
+            out,
             w,
             self.simd_enabled,
+            &mut self.rgbx_scratch,
+            &mut self.rgb_tile,
         );
     }
 
     #[inline]
-    fn emit_local_row(&mut self, mcu_y: usize, ly: usize, out: &mut [u8]) {
+    fn emit_local_row(&mut self, mcu_y: usize, ly: usize, out: &mut Vec<u8>) {
         let w = self.frame.width as usize;
         let mcu_h = self.frame.max_v * 8;
         let y = mcu_y * mcu_h + ly;
@@ -2059,49 +2087,99 @@ impl StripRenderer {
                 &self.up_rows[i]
             };
         }
-        convert_row(
+        debug_assert_eq!(out.len(), y * w * 3);
+        convert_row_append(
             self.color_model,
             rows,
-            &mut out[y * w * 3..],
+            out,
             w,
             self.simd_enabled,
+            &mut self.rgbx_scratch,
+            &mut self.rgb_tile,
         );
     }
 }
 
 #[inline]
-fn convert_row(
+fn convert_row_append(
     model: ColorModel,
     rows: [&[u8]; MAX_COMPONENTS],
-    out: &mut [u8],
+    out: &mut Vec<u8>,
     width: usize,
     simd_enabled: bool,
+    rgbx: &mut [[u16; 2]; 256],
+    tile: &mut [u8; 768],
 ) {
-    match model {
-        ColorModel::Gray => out[..width].copy_from_slice(&rows[0][..width]),
-        ColorModel::YCbCr => ycbcr_to_rgb_row(rows[0], rows[1], rows[2], out, width, simd_enabled),
-        ColorModel::Rgb => rgb_to_rgb_row(rows[0], rows[1], rows[2], out, width),
-        ColorModel::Cmyk => cmyk_to_rgb_row(rows, out, width),
-        ColorModel::Ycck => ycck_to_rgb_row(rows, out, width),
+    if matches!(model, ColorModel::Gray) {
+        out.extend_from_slice(&rows[0][..width]);
+        return;
+    }
+    let mut x = 0usize;
+    while x < width {
+        let n = (width - x).min(256);
+        let dst = &mut tile[..n * 3];
+        match model {
+            ColorModel::Gray => unreachable!(),
+            ColorModel::YCbCr => ycbcr_to_rgb_row_scratch(
+                &rows[0][x..],
+                &rows[1][x..],
+                &rows[2][x..],
+                dst,
+                n,
+                simd_enabled,
+                rgbx,
+            ),
+            ColorModel::Rgb => rgb_to_rgb_row(&rows[0][x..], &rows[1][x..], &rows[2][x..], dst, n),
+            ColorModel::Cmyk => cmyk_to_rgb_row(
+                [&rows[0][x..], &rows[1][x..], &rows[2][x..], &rows[3][x..]],
+                dst,
+                n,
+            ),
+            ColorModel::Ycck => ycck_to_rgb_row(
+                [&rows[0][x..], &rows[1][x..], &rows[2][x..], &rows[3][x..]],
+                dst,
+                n,
+            ),
+        }
+        out.extend_from_slice(dst);
+        x += n;
+    }
+}
+
+#[inline(always)]
+fn clear_block_ac(block_t: &mut [[i32; 8]; 8], status: BlockStatus) {
+    match status {
+        BlockStatus::DcOnly => {}
+        BlockStatus::AcBounded(idx_or) if (idx_or & 0b100_100) == 0 => {
+            for col in &mut block_t[..4] {
+                col[..4].fill(0);
+            }
+        }
+        BlockStatus::AcBounded(_) | BlockStatus::AcLarge => *block_t = [[0i32; 8]; 8],
     }
 }
 
 #[inline]
 fn decode_and_idct(
     br: &mut BitReader<'_>,
-    tables: (&HuffmanTable, &AcHuffmanTable, &[u16; 64]),
+    tables: (&DcHuffmanTable, &AcHuffmanTable, &[u32; 64]),
     dc_pred: &mut i32,
     block_t: &mut [[i32; 8]; 8],
     out: &mut [u8],
     stride: usize,
     simd_enabled: bool,
 ) -> Result<(), EntropyError> {
-    match decode_block_seq(br, tables.0, tables.1, tables.2, dc_pred, block_t)? {
+    let status = decode_block_seq(br, tables.0, tables.1, tables.2, dc_pred, block_t)?;
+    match status {
         BlockStatus::DcOnly => idct_8x8_dc_only(block_t[0][0], out, stride),
         BlockStatus::AcBounded(idx_or) => {
-            idct_8x8_t_bounded(block_t, idx_or, out, stride, simd_enabled)
+            idct_8x8_t_bounded(block_t, idx_or, out, stride, simd_enabled);
+            clear_block_ac(block_t, status);
         }
-        BlockStatus::AcLarge => idct_8x8_t_checked(block_t, out, stride, simd_enabled),
+        BlockStatus::AcLarge => {
+            idct_8x8_t_checked(block_t, out, stride, simd_enabled);
+            *block_t = [[0i32; 8]; 8];
+        }
     }
     Ok(())
 }
@@ -2112,11 +2190,16 @@ fn checked_add(a: u64, b: u64, ctx: &'static str) -> ImgResult<u64> {
         .ok_or_else(|| ImgError::overflow(ctx, Some(a), Some(b)))
 }
 
-fn alloc_zeroed_u8(len: usize, budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+fn alloc_cap_u8(len: usize, budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
     let mut v = Vec::new();
     v.try_reserve_exact(len).map_err(|_| {
         ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, len as u64)
     })?;
+    Ok(v)
+}
+
+fn alloc_zeroed_u8(len: usize, budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    let mut v = alloc_cap_u8(len, budget)?;
     v.resize(len, 0);
     Ok(v)
 }

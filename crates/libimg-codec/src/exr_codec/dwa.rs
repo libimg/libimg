@@ -1320,15 +1320,22 @@ pub(super) fn decompress_dwa(
 
     // Lazily populate the `toLinear` LUT after required buffers are allocated,
     // so a tight budget falls back to inline evaluation cleanly. On the scalar
-    // direct-RGBA path, store `half -> f32` bits directly to skip per-pixel
-    // `f16 -> f32` conversion (and avoid allocating the `u16` LUT as well).
+    // direct-RGBA path (or when hardware AVX2+F16C is unavailable), store
+    // `half -> f32` bits directly to skip per-pixel `f16 -> f32` conversion
+    // (and avoid allocating the `u16` LUT as well).
+    #[cfg(feature = "simd")]
+    let use_hw_f16c = live.simd && libimg_simd::has_hw_exr_f16c();
+    #[cfg(not(feature = "simd"))]
+    let use_hw_f16c = false;
     if direct_rgb_csc
-        && !live.simd
+        && !use_hw_f16c
         && sc.to_linear_f32.is_empty()
         && pixels >= DWA_LUT_PIXEL_THRESHOLD
         && live.can_reserve((DWA_LUT_LEN * 4) as u64)
+        && live
+            .ensure_len(&mut sc.to_linear_f32, DWA_LUT_LEN, 0)
+            .is_ok()
     {
-        live.ensure_len(&mut sc.to_linear_f32, DWA_LUT_LEN, 0)?;
         let lf = &mut sc.to_linear_f32;
         lf[0] = 0;
         lf[0x8000] = 0;
@@ -1352,12 +1359,12 @@ pub(super) fn decompress_dwa(
     }
     let lut_f32 = <&[u32; DWA_LUT_LEN]>::try_from(sc.to_linear_f32.as_slice()).ok();
     if needs_linear
-        && (live.simd || !direct_rgb_csc || lut_f32.is_none())
+        && (use_hw_f16c || !direct_rgb_csc || lut_f32.is_none())
         && sc.to_linear.is_empty()
         && pixels >= DWA_LUT_PIXEL_THRESHOLD
         && live.can_reserve((DWA_LUT_LEN * 2) as u64)
+        && live.ensure_len(&mut sc.to_linear, DWA_LUT_LEN, 0).is_ok()
     {
-        live.ensure_len(&mut sc.to_linear, DWA_LUT_LEN, 0)?;
         fill_to_linear_lut(&mut sc.to_linear);
     }
     let lut = if sc.to_linear.len() == DWA_LUT_LEN {
@@ -1377,7 +1384,7 @@ pub(super) fn decompress_dwa(
         dc: &sc.dc[..dc_bytes],
         dc_pos: 0,
         lut,
-        use_simd: live.simd,
+        use_simd: use_hw_f16c,
     };
 
     if direct_rgb_csc {
