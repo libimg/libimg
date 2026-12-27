@@ -664,7 +664,8 @@ fn m3_codecs_exr_and_raw_dng_pass_oracles_and_h9() {
         &tmp,
         &db_path,
     );
-    assert!(s_dng >= 2);
+    let expected_dng = if cfg!(feature = "simd") { 4 } else { 3 };
+    assert!(s_dng >= expected_dng);
 
     let s_raw = run_suite_to_sqlite(
         "configs/bench/suites/ci_fast_libimg_raw.toml",
@@ -688,7 +689,7 @@ fn m3_codecs_exr_and_raw_dng_pass_oracles_and_h9() {
     })
     .unwrap();
 
-    assert_eq!(report.leaderboard.len(), 17);
+    assert_eq!(report.leaderboard.len(), 15 + expected_dng);
     let h9 = report
         .hypotheses
         .iter()

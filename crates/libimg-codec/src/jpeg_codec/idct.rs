@@ -1,8 +1,9 @@
 //! Clean-room 8x8 inverse discrete cosine transform (ITU-T T.81 Annex A.3.3)
 //! using the Loeffler, Ligtenberg, and Moschytz (1989) factorization: 24-bit
-//! IEEE-754 `f32` for bounded blocks (`|coeff| <= 1_100`, with a bit-identical
-//! 4x4 sparse fast path and optional AVX2 dispatch) and an exact 13-bit
-//! fixed-point `i64` overflow-free fallback for large/adversarial coefficients.
+//! IEEE-754 `f32` for bounded blocks (`|coeff| <= 1_100`, with bit-identical
+//! 2x2, 4x4, and 8x4 sparse fast paths and optional AVX2 dispatch for 4x4 and
+//! full 8x8) and an exact 13-bit fixed-point `i64` overflow-free fallback for
+//! large/adversarial coefficients.
 
 const CONST_BITS: u32 = 13;
 const PASS1_BITS: u32 = 2;

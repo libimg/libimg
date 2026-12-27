@@ -3043,9 +3043,11 @@ pub(crate) mod codec_kernels {
         ]
     }
 
+    /// # Safety
+    /// Caller must ensure `stride >= 8` and `out.len() >= 7 * stride + 8`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn pack_store_8x8_u8(rows: [__m256; 8], out: &mut [u8], stride: usize) {
+    unsafe fn pack_store_8x8_u8(rows: [__m256; 8], out: &mut [u8], stride: usize) {
         let min_v = _mm256_set1_ps(-128.0);
         let max_v = _mm256_set1_ps(127.0);
         let magic = _mm256_set1_ps(384.5);
@@ -3099,35 +3101,10 @@ pub(crate) mod codec_kernels {
                 _mm256_cvtepi32_ps(_mm256_loadu_si256(bp.add(56).cast())),
             ]
         };
-        let p = jpeg_idct_1d_avx2::<false>(inp);
-        let t0 = _mm256_unpacklo_ps(p[0], p[1]);
-        let t1 = _mm256_unpackhi_ps(p[0], p[1]);
-        let t2 = _mm256_unpacklo_ps(p[2], p[3]);
-        let t3 = _mm256_unpackhi_ps(p[2], p[3]);
-        let t4 = _mm256_unpacklo_ps(p[4], p[5]);
-        let t5 = _mm256_unpackhi_ps(p[4], p[5]);
-        let t6 = _mm256_unpacklo_ps(p[6], p[7]);
-        let t7 = _mm256_unpackhi_ps(p[6], p[7]);
-        let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
-        let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
-        let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
-        let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
-        let s4 = _mm256_shuffle_ps::<0x44>(t4, t6);
-        let s5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
-        let s6 = _mm256_shuffle_ps::<0x44>(t5, t7);
-        let s7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
-        let ws = [
-            _mm256_permute2f128_ps::<0x20>(s0, s4),
-            _mm256_permute2f128_ps::<0x20>(s1, s5),
-            _mm256_permute2f128_ps::<0x20>(s2, s6),
-            _mm256_permute2f128_ps::<0x20>(s3, s7),
-            _mm256_permute2f128_ps::<0x31>(s0, s4),
-            _mm256_permute2f128_ps::<0x31>(s1, s5),
-            _mm256_permute2f128_ps::<0x31>(s2, s6),
-            _mm256_permute2f128_ps::<0x31>(s3, s7),
-        ];
+        let ws = transpose_8x8_ps(jpeg_idct_1d_avx2::<false>(inp));
         let res = jpeg_idct_1d_avx2::<true>(ws);
-        pack_store_8x8_u8(res, out, stride);
+        // SAFETY: validated `stride >= 8` and `out.len() >= 7 * stride + 8` above.
+        unsafe { pack_store_8x8_u8(res, out, stride) };
     }
 
     #[target_feature(enable = "avx2")]
@@ -3206,20 +3183,18 @@ pub(crate) mod codec_kernels {
             _mm256_mul_ps(w1, _mm256_set1_ps(JPEG_F32_T3 * 0.125)),
             _mm256_add_ps(pz1, pz4),
         );
-        pack_store_8x8_u8(
-            [
-                _mm256_add_ps(pe0, po3),
-                _mm256_add_ps(pe1, po2),
-                _mm256_add_ps(pe2, po1),
-                _mm256_add_ps(pe3, po0),
-                _mm256_sub_ps(pe3, po0),
-                _mm256_sub_ps(pe2, po1),
-                _mm256_sub_ps(pe1, po2),
-                _mm256_sub_ps(pe0, po3),
-            ],
-            out,
-            stride,
-        );
+        let res = [
+            _mm256_add_ps(pe0, po3),
+            _mm256_add_ps(pe1, po2),
+            _mm256_add_ps(pe2, po1),
+            _mm256_add_ps(pe3, po0),
+            _mm256_sub_ps(pe3, po0),
+            _mm256_sub_ps(pe2, po1),
+            _mm256_sub_ps(pe1, po2),
+            _mm256_sub_ps(pe0, po3),
+        ];
+        // SAFETY: validated `stride >= 8` and `out.len() >= 7 * stride + 8` above.
+        unsafe { pack_store_8x8_u8(res, out, stride) };
     }
 
     #[target_feature(enable = "avx2")]
@@ -3650,26 +3625,24 @@ pub(crate) mod codec_kernels {
         let n = src.len().min(dst.len());
         let abs_mask = _mm_set1_epi16(0x7fff);
         let inf = _mm_set1_epi16(0x7c00);
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n <= min(src.len(), dst.len())`; unaligned 16-byte load.
-            let h = unsafe { _mm_loadu_si128(sp.add(i).cast()) };
+        let (src_chunks, src_rem) = src[..n].as_chunks::<8>();
+        let (dst_chunks, dst_rem) = dst[..n].as_chunks_mut::<8>();
+        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            // SAFETY: `sc` is `&[u16; 8]` (16 contiguous bytes); unaligned 16-byte load.
+            let h = unsafe { _mm_loadu_si128(sc.as_ptr().cast()) };
             // `vcvtph2ps` quiets signaling NaNs; route any NaN-containing lane group to
             // scalar so exact binary16 NaN payloads are preserved bit-for-bit.
             let is_nan = _mm_cmpgt_epi16(_mm_and_si128(h, abs_mask), inf);
             if _mm_testz_si128(is_nan, is_nan) != 0 {
                 let f = _mm256_castps_si256(_mm256_cvtph_ps(h));
-                // SAFETY: `i + 8 <= n <= dst.len()`; unaligned 32-byte store.
-                unsafe { _mm256_storeu_si256(dp.add(i).cast(), f) };
+                // SAFETY: `dc` is `&mut [u32; 8]` (32 contiguous bytes); unaligned 32-byte store.
+                unsafe { _mm256_storeu_si256(dc.as_mut_ptr().cast(), f) };
             } else {
-                scalar::exr_f16_to_f32_bits(&src[i..i + 8], &mut dst[i..i + 8]);
+                scalar::exr_f16_to_f32_bits(sc, dc);
             }
-            i += 8;
         }
-        if i < n {
-            scalar::exr_f16_to_f32_bits(&src[i..n], &mut dst[i..n]);
+        if !src_rem.is_empty() {
+            scalar::exr_f16_to_f32_bits(src_rem, dst_rem);
         }
     }
 

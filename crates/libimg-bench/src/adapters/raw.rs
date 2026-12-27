@@ -213,9 +213,9 @@ fn resolve_camera_profile_from_tuning(
         {
             let entry = entry
                 .with_context(|| format!("reading CameraRegistry dir {}", cam_dir.display()))?;
-            let meta = entry.metadata().with_context(|| {
-                format!("statting CameraRegistry entry {}", entry.path().display())
-            })?;
+            let path = entry.path();
+            let meta = std::fs::metadata(&path)
+                .with_context(|| format!("statting CameraRegistry entry {}", path.display()))?;
             sig.push((entry.file_name(), meta.len(), meta.modified().ok()));
         }
         sig.sort_by(|a, b| a.0.cmp(&b.0));

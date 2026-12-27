@@ -1,8 +1,8 @@
 # Comparative end-to-end multi-op pipeline suite (`decode -> crop -> blur -> resize -> sink`)
 # over real public CC0 / permissive assets (`slice = "full"`).
-# `comparison_mode = "task_equivalent"`: `libimg-safe` executes native `CpuBackend`
-# `SpatialOp::{Crop, SeparableGaussian, BilinearResize}` in-process, `image-rs-0.25` and
-# `libimg-bench-ref` execute `image` ops in-process, and `magick-system` / `ffmpeg-system`
+# `comparison_mode = "task_equivalent"`: `libimg-safe` and `libimg-native-simd` execute native
+# `CpuBackend` `SpatialOp::{Crop, SeparableGaussian, BilinearResize}` in-process, `image-rs-0.25`
+# and `libimg-bench-ref` execute `image` ops in-process, and `magick-system` / `ffmpeg-system`
 # execute equivalent CLI pipelines out-of-process (including process startup and PPM/PAM
 # temp-file materialization). Crop bounds clamp identically across all adapters so every
 # asset yields even dimensions for the 0.5x bilinear/triangle resize.
@@ -60,7 +60,7 @@ id = "n4"
 op = "sink_memory"
 
 [matrix]
-binaries = ["libimg-safe", "image-rs-0.25", "libimg-bench-ref", "magick-system", "ffmpeg-system"]
+binaries = ["libimg-safe", "libimg-native-simd", "image-rs-0.25", "libimg-bench-ref", "magick-system", "ffmpeg-system"]
 inner_threads_n = [1]
 backends = ["cpu"]
 require_matching_fairness_tier = false

@@ -187,6 +187,7 @@ fn starter_baseline_and_suite_configs_validate_and_procure() {
         }
         for bin in [
             "libimg-safe",
+            "libimg-native-simd",
             "image-rs-0.25",
             "libimg-bench-ref",
             "magick-system",

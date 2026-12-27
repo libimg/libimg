@@ -369,7 +369,7 @@ fn un_rle_ac_into_raw(ac: &[u16], ac_pos: &mut usize, raw: &mut [u16; 64]) -> Im
 
     // Every iteration advances `zi` by at least 1 (or breaks on `run == 0`), so
     // at most 63 words can be consumed from `ac`.
-    if ac_len - pos >= 63 {
+    if ac_len.saturating_sub(pos) >= 63 {
         let win = &ac[pos..pos + 63];
         let mut k = 0usize;
         while zi < 64 {

@@ -1,8 +1,8 @@
 # Comparative decode suite over real public CC0 / permissive assets (`slice = "full"`).
-# `comparison_mode = "task_equivalent"` because `libimg-safe`, `image-rs-0.25`, and
-# `libimg-bench-ref` run in-process over a preloaded slice, whereas `magick-system` and
-# `ffmpeg-system` run out-of-process (including CLI process startup, warm-cache file read,
-# and PPM/PAM/PFM temp-file materialization).
+# `comparison_mode = "task_equivalent"` because `libimg-safe`, `libimg-native-simd`,
+# `image-rs-0.25`, and `libimg-bench-ref` run in-process over a preloaded slice, whereas
+# `magick-system` and `ffmpeg-system` run out-of-process (including CLI process startup,
+# warm-cache file read, and PPM/PAM/PFM temp-file materialization).
 #
 # Note: `real_s1_bicycles_jxl` and `real_s1_patches_jxl` are locked and verified in
 # `corpus.lock.toml` (`slice = "full"`), but omitted from this oracle-gated decode matrix
@@ -55,7 +55,7 @@ id = "n1"
 op = "sink_memory"
 
 [matrix]
-binaries = ["libimg-safe", "image-rs-0.25", "libimg-bench-ref", "magick-system", "ffmpeg-system"]
+binaries = ["libimg-safe", "libimg-native-simd", "image-rs-0.25", "libimg-bench-ref", "magick-system", "ffmpeg-system"]
 inner_threads_n = [1]
 backends = ["cpu"]
 require_matching_fairness_tier = false
