@@ -1906,6 +1906,7 @@ impl StripRenderer {
         budget: &ResourceBudget,
         simd_enabled: bool,
     ) -> ImgResult<Self> {
+        debug_assert_ne!(color_model, ColorModel::Gray);
         let (needs_v_context, strides, up_lens) = Self::layout(frame);
         let mut strips: [Vec<u8>; MAX_COMPONENTS] = Default::default();
         let mut prev_rows: [Vec<u8>; MAX_COMPONENTS] = Default::default();
@@ -2110,16 +2111,14 @@ fn convert_row_append(
     rgbx: &mut [[u16; 2]; 256],
     tile: &mut [u8; 768],
 ) {
-    if matches!(model, ColorModel::Gray) {
-        out.extend_from_slice(&rows[0][..width]);
-        return;
-    }
     let mut x = 0usize;
     while x < width {
         let n = (width - x).min(256);
         let dst = &mut tile[..n * 3];
         match model {
-            ColorModel::Gray => unreachable!(),
+            ColorModel::Gray => {
+                unreachable!("StripRenderer only renders multi-component RGB outputs")
+            }
             ColorModel::YCbCr => ycbcr_to_rgb_row_scratch(
                 &rows[0][x..],
                 &rows[1][x..],

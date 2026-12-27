@@ -785,7 +785,7 @@ pub(crate) fn adler32_update(adler: u32, data: &[u8]) -> u32 {
             let mut vs2 = i32x4_splat(0);
             let mut ps = i32x4_splat(0);
             // `blocks.len() <= 5552 / 16 = 347`, so per-lane maxima are:
-            // `vs1 <= 347 * 1020 = 353_940`, `vs2 <= 347 * 31 * 255 = 2_743_035`,
+            // `vs1 <= 347 * 1020 = 353_940`, `vs2 <= 347 * 46 * 255 = 4_070_310`,
             // `ps <= 60_031 * 1020 = 61_231_620` — all well below `i32::MAX`.
             for blk in blocks {
                 // SAFETY: `blk` is `&[u8; 16]`, valid for unaligned `v128_load`.

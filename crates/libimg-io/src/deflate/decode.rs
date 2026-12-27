@@ -699,7 +699,7 @@ fn decode_lit8_burst(
             op += 7;
             continue;
         }
-        // Drain up to the first non-8-bit symbol (keeping `nb & 63 >= 28` if we exit).
+        // Drain up to the first non-8-bit symbol (keeping `nb & 63 >= 32` if we exit).
         for slot in out_win.iter_mut().take(7) {
             if (nb & 63) < LIT_PAIR_BITS as u32 {
                 break;

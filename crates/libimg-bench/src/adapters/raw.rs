@@ -220,16 +220,19 @@ fn resolve_camera_profile_from_tuning(
     };
     let fast_hit = match (slot.as_ref(), dir_rel) {
         (Some(c), None) => c.dir_rel.is_none(),
-        (Some(c), Some(rel)) if c.dir_rel.as_deref() == Some(rel) && c.cwd == cwd => {
+        (Some(c), Some(rel))
+            if cwd.is_some() && c.dir_rel.as_deref() == Some(rel) && c.cwd == cwd =>
+        {
             if let (Some(cam_dir), Some(expected_mtime)) = (c.dir.as_ref(), c.dir_mtime) {
                 std::fs::metadata(cam_dir).is_ok_and(|dm| {
                     dm.is_dir()
                         && dm.len() == c.dir_len
                         && dm.modified().ok() == Some(expected_mtime)
                 }) && c.files.iter().all(|(path, len, mtime)| {
-                    std::fs::metadata(path).is_ok_and(|fm| {
-                        fm.is_file() && fm.len() == *len && fm.modified().ok() == *mtime
-                    })
+                    mtime.is_some()
+                        && std::fs::metadata(path).is_ok_and(|fm| {
+                            fm.is_file() && fm.len() == *len && fm.modified().ok() == *mtime
+                        })
                 })
             } else {
                 false
