@@ -675,6 +675,22 @@ fn assert_still_matches_fabric(label: &str, avif: &[u8]) -> DecodedImage {
             img.data[first], expected[first]
         );
     }
+    let img_simd = libimg_codec::PreflightedBytes::check(avif, &ResourceBudget::default())
+        .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Avif, true))
+        .unwrap_or_else(|e| panic!("{label}: decode_format_with_simd failed: {e}"));
+    assert_eq!(img_simd.spec, img.spec, "{label}: simd vs scalar spec");
+    if img_simd.data != img.data {
+        let first = img_simd
+            .data
+            .iter()
+            .zip(&img.data)
+            .position(|(a, b)| a != b)
+            .expect("diff");
+        panic!(
+            "{label}: simd vs scalar mismatch at byte {first} (simd={}, scalar={})",
+            img_simd.data[first], img.data[first]
+        );
+    }
     img
 }
 
@@ -896,6 +912,11 @@ fn embedded_profile2_422_and_12bit_match_pinned_dav1d_aom_oracle() {
     for &(label, bytes, (w, h, bd), expected_fnv) in cases {
         let img = decode_avif(bytes, &ResourceBudget::default())
             .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let img_simd = libimg_codec::PreflightedBytes::check(bytes, &ResourceBudget::default())
+            .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Avif, true))
+            .unwrap_or_else(|e| panic!("{label}: decode_format_with_simd: {e}"));
+        assert_eq!(img_simd.spec, img.spec, "{label}: simd vs scalar spec");
+        assert_eq!(img_simd.data, img.data, "{label}: simd vs scalar mismatch");
         assert_eq!((img.spec.width, img.spec.height), (w, h), "{label}");
         assert_eq!(img.spec.format.bit_depth.bits(), bd, "{label}");
         assert_eq!(
@@ -936,6 +957,27 @@ fn embedded_avis_inter_sequences_bit_exact_vs_fabric_av1() {
         let seq = decode_avif_frames(bytes, &ResourceBudget::default())
             .unwrap_or_else(|e| panic!("{label}: decode_avif_frames failed: {e}"));
         assert_eq!(seq.frames.len(), expected_frames, "{label}: frame count");
+        let seq_simd = libimg_codec::sequence::decode_frames_with_simd(
+            bytes,
+            &ResourceBudget::default(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{label}: decode_frames_with_simd failed: {e}"));
+        assert_eq!(
+            seq_simd.frames.len(),
+            seq.frames.len(),
+            "{label}: simd frame count"
+        );
+        for (fi, (fs, fr)) in seq_simd.frames.iter().zip(&seq.frames).enumerate() {
+            assert_eq!(
+                fs.image.spec, fr.image.spec,
+                "{label} frame {fi}: simd spec"
+            );
+            assert_eq!(
+                fs.image.data, fr.image.data,
+                "{label} frame {fi}: simd vs scalar mismatch"
+            );
+        }
         let track = parse_avis_pict_track(bytes);
         let mut fdec = fabric_av1::Decoder::from_av1c(track.av1c).expect("fabric av1c");
         let mut fi = 0usize;
@@ -1661,9 +1703,29 @@ fn truncations_and_seeded_mutations_never_panic() {
         }
         let is_avis = (i % seeds.len()) >= 14;
         let ok = if is_avis {
-            decode_avif_frames(&buf, &budget).is_ok()
+            let r = decode_avif_frames(&buf, &budget);
+            let rs = libimg_codec::sequence::decode_frames_with_simd(&buf, &budget, true);
+            assert_eq!(r.is_ok(), rs.is_ok(), "avis mutation {i}: simd ok mismatch");
+            if let (Ok(a), Ok(b)) = (&r, &rs) {
+                assert_eq!(a.frames.len(), b.frames.len(), "avis mutation {i}: len");
+                for (fi, (fa, fb)) in a.frames.iter().zip(&b.frames).enumerate() {
+                    assert_eq!(fa.image.data, fb.image.data, "avis mutation {i} f{fi}");
+                }
+            }
+            r.is_ok()
         } else {
-            decode_avif(&buf, &budget).is_ok()
+            let r = decode_avif(&buf, &budget);
+            let rs = libimg_codec::PreflightedBytes::check(&buf, &budget)
+                .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Avif, true));
+            assert_eq!(
+                r.is_ok(),
+                rs.is_ok(),
+                "still mutation {i}: simd ok mismatch"
+            );
+            if let (Ok(a), Ok(b)) = (&r, &rs) {
+                assert_eq!(a.data, b.data, "still mutation {i}: simd data mismatch");
+            }
+            r.is_ok()
         };
         if !ok {
             errs += 1;

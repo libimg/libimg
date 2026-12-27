@@ -1523,6 +1523,15 @@ fn e2e_anim_anmf_disposal_blend_loop_and_background() {
         let seq = decode_frames(&webp, &budget).unwrap();
         assert_eq!(seq.loop_count, want_loop);
         assert_eq!(seq.len(), 3);
+        let seq_simd =
+            libimg_codec::sequence::decode_frames_with_simd(&webp, &budget, true).unwrap();
+        assert_eq!(seq_simd.len(), seq.len());
+        for (fi, (fs, fr)) in seq_simd.frames.iter().zip(&seq.frames).enumerate() {
+            assert_eq!(
+                fs.image.data, fr.image.data,
+                "anim frame {fi}: simd vs scalar"
+            );
+        }
         assert_eq!(seq.frames[0].delay_ms, 0);
         assert_eq!(seq.frames[1].delay_ms, 1);
         assert_eq!(seq.frames[2].delay_ms, 0x00FF_FFFF);

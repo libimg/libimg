@@ -1212,6 +1212,7 @@ fn charge_sample_bytes(
 struct TrackAv1Decoder {
     channels: u64,
     src_len: u64,
+    simd: bool,
     desc_idx: Option<usize>,
     cfg_seq_max_px: Option<u64>,
     seq_max_px: Option<u64>,
@@ -1224,12 +1225,18 @@ impl TrackAv1Decoder {
         Self {
             channels,
             src_len,
+            simd: false,
             desc_idx: None,
             cfg_seq_max_px: None,
             seq_max_px: None,
             saw_high_bd: false,
             decoder: None,
         }
+    }
+
+    fn with_simd(mut self, simd: bool) -> Self {
+        self.simd = simd;
+        self
     }
 
     fn decode_sample(
@@ -1268,6 +1275,7 @@ impl TrackAv1Decoder {
                 }
                 None => Decoder::new(),
             };
+            dec.set_simd(self.simd);
             dec.carry_total_bytes(prev_total);
             self.desc_idx = Some(desc_idx);
             self.cfg_seq_max_px = cfg_seq_max_px;
@@ -1306,6 +1314,7 @@ impl TrackAv1Decoder {
                     }
                     None => Decoder::new(),
                 };
+                fresh.set_simd(self.simd);
                 fresh.carry_total_bytes(prev_total);
                 let retried = fresh
                     .decode(payload, budget, retain_refs)
@@ -1363,7 +1372,15 @@ pub(super) fn decode_avis_tracks(
     moov: &AvisMoov<'_>,
     budget: &ResourceBudget,
     sample_limit: Option<usize>,
+    simd_enabled: bool,
 ) -> ImgResult<ImageSequence> {
+    #[cfg(feature = "simd")]
+    let simd = simd_enabled && libimg_simd::has_hw_av1();
+    #[cfg(not(feature = "simd"))]
+    let simd = {
+        let _ = simd_enabled;
+        false
+    };
     let src_len = src.len() as u64;
     let color_track = select_color_track(moov)?;
     let color_id = color_track
@@ -1475,8 +1492,8 @@ pub(super) fn decode_avis_tracks(
     let mut icc_cache: Vec<Option<Arc<[u8]>>> = vec![None; color_stsd.len()];
     let mut held_bytes = 0u64;
     let mut held_pixels = 0u64;
-    let mut color_dec = TrackAv1Decoder::new(3, src_len);
-    let mut alpha_dec = TrackAv1Decoder::new(1, src_len);
+    let mut color_dec = TrackAv1Decoder::new(3, src_len).with_simd(simd);
+    let mut alpha_dec = TrackAv1Decoder::new(1, src_len).with_simd(simd);
     let mut frames = Vec::with_capacity(decode_count);
 
     for (i, cs) in color_samples[..decode_count].iter().enumerate() {
@@ -1516,7 +1533,7 @@ pub(super) fn decode_avis_tracks(
             &mut est_sample_bytes,
             retain_refs,
         )?;
-        let c_samples = picture_to_rgb(&c_pic, ce.nclx)?;
+        let c_samples = super::picture_to_rgb_with_simd(&c_pic, ce.nclx, simd)?;
         let color = DecodedRgb {
             width: c_pic.width as u32,
             height: c_pic.height as u32,

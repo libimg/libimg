@@ -195,14 +195,100 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// AV1 §8.2 multi-symbol range decoder.
+/// AV1 §8.2 multi-symbol range decoder backed by a 64-bit inverted bit window.
+///
+/// `dif >> 48` holds the 16-bit `SymbolValue`, and bits `47 .. 48 - cnt` hold
+/// the next `cnt` buffered bitwise-inverted stream bits (1-padded past EOF);
+/// bits below `48 - cnt` are always zero.
 pub(super) struct SymbolDecoder<'a> {
     data: &'a [u8],
-    bit_pos: usize,
-    value: u32,
+    dif: u64,
     range: u32,
-    max_bits: i64,
+    cnt: i32,
+    byte_pos: usize,
+    eof_bits: i64,
     disable_cdf_update: bool,
+}
+
+/// Register-resident snapshot of [`SymbolDecoder`]'s hot range-coder state,
+/// avoiding store-to-load forwarding through `&mut SymbolDecoder` in tight loops.
+#[derive(Clone, Copy)]
+pub(super) struct SymRegs {
+    pub(super) dif: u64,
+    pub(super) range: u32,
+    pub(super) cnt: i32,
+}
+
+impl SymRegs {
+    /// Decode one 4-symbol CDF (`[c0, c1, c2, 32768, count]`) without refilling;
+    /// caller must call [`SymbolDecoder::refill_regs`] whenever `self.cnt < 0`.
+    #[inline(always)]
+    pub(super) fn step_symbol_4<const UPDATE: bool>(&mut self, cdf: &mut [u16; 5]) -> usize {
+        let r = self.range >> 8;
+        let val = (self.dif >> 48) as u32;
+        let c0 = u32::from(cdf[0]);
+        let c1 = u32::from(cdf[1]);
+        let c2 = u32::from(cdf[2]);
+        let f0 = CDF_PROB_TOP - c0;
+        let f1 = CDF_PROB_TOP - c1;
+        let f2 = CDF_PROB_TOP - c2;
+        let v0 = ((r * (f0 >> EC_PROB_SHIFT)) >> 1) + 3 * EC_MIN_PROB;
+        let v1 = ((r * (f1 >> EC_PROB_SHIFT)) >> 1) + 2 * EC_MIN_PROB;
+        let v2 = ((r * (f2 >> EC_PROB_SHIFT)) >> 1) + EC_MIN_PROB;
+        let b0 = val < v0;
+        let b1 = val < v1;
+        let b2 = val < v2;
+        let (p01, c01) = if b0 { (v0, v1) } else { (self.range, v0) };
+        let (p23, c23) = if b2 { (v2, 0) } else { (v1, v2) };
+        let (prev, cur) = if b1 { (p23, c23) } else { (p01, c01) };
+        let new_range = prev - cur;
+        let bits = new_range.leading_zeros() - 16;
+        self.range = new_range << bits;
+        self.dif = (self.dif - (u64::from(cur) << 48)) << bits;
+        self.cnt -= bits as i32;
+        if UPDATE {
+            let count = cdf[4];
+            let rate = 5 + u32::from(count >> 4);
+            let d0 = (if b0 { c0 } else { f0 }) >> rate;
+            let d1 = (if b1 { c1 } else { f1 }) >> rate;
+            let d2 = (if b2 { c2 } else { f2 }) >> rate;
+            cdf[0] = (if b0 { c0 - d0 } else { c0 + d0 }) as u16;
+            cdf[1] = (if b1 { c1 - d1 } else { c1 + d1 }) as u16;
+            cdf[2] = (if b2 { c2 - d2 } else { c2 + d2 }) as u16;
+            cdf[4] = count + u16::from(count < 32);
+        }
+        usize::from(b0) + usize::from(b1) + usize::from(b2)
+    }
+
+    /// SIMD-assisted 4-symbol CDF step (same contract as [`Self::step_symbol_4`]).
+    #[cfg(feature = "simd")]
+    #[inline(always)]
+    pub(super) fn step_symbol_4_simd<const UPDATE: bool>(&mut self, cdf: &mut [u16; 5]) -> usize {
+        let (sym, prev, cur) =
+            libimg_simd::av1_cdf4_step::<UPDATE>(cdf, self.range, (self.dif >> 48) as u32);
+        let new_range = prev - cur;
+        let bits = new_range.leading_zeros() - 16;
+        self.range = new_range << bits;
+        self.dif = (self.dif - (u64::from(cur) << 48)) << bits;
+        self.cnt -= bits as i32;
+        sym
+    }
+
+    /// Decode one equiprobable bit without refilling; caller refills when `self.cnt < 0`.
+    #[inline(always)]
+    pub(super) fn step_bool(&mut self) -> bool {
+        let split = ((self.range >> 8) << 7) + EC_MIN_PROB;
+        let bit = ((self.dif >> 48) as u32) < split;
+        let prev = if bit { split } else { self.range };
+        let cur = if bit { 0 } else { split };
+        let new_range = prev - cur;
+        // For `range in 32768..=65535`, `new_range` is in `16380..=32891`, so `bits in 0..=2`.
+        let bits = u32::from(new_range < 32768) + u32::from(new_range < 16384);
+        self.range = new_range << bits;
+        self.dif = (self.dif - (u64::from(cur) << 48)) << bits;
+        self.cnt -= bits as i32;
+        bit
+    }
 }
 
 impl<'a> SymbolDecoder<'a> {
@@ -211,75 +297,85 @@ impl<'a> SymbolDecoder<'a> {
         if data.is_empty() {
             return Err(ImgError::malformed("empty AV1 tile payload", None));
         }
-        let total_bits = (data.len() as i64).saturating_mul(8);
-        let num_bits = total_bits.min(15) as u32;
         let mut dec = Self {
             data,
-            bit_pos: 0,
-            value: 0,
+            dif: 0,
             range: CDF_PROB_TOP,
-            max_bits: total_bits - 15,
+            cnt: -15,
+            byte_pos: 0,
+            eof_bits: 0,
             disable_cdf_update,
         };
-        let buf = dec.read_bits_fast(num_bits);
-        let padded = buf << (15 - num_bits);
-        dec.value = (CDF_PROB_TOP - 1) ^ padded;
+        dec.refill();
         Ok(dec)
     }
 
-    /// Read `n` (`0 <= n <= 15`) bits known to be available in `self.data`.
-    #[inline]
-    fn read_bits_fast(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
-        }
-        let byte_idx = self.bit_pos >> 3;
-        let bit_off = self.bit_pos & 7;
-        let val = if byte_idx + 4 <= self.data.len() {
-            let d = &self.data[byte_idx..byte_idx + 4];
-            let w = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
-            (w << bit_off) >> (32 - n)
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self) {
+        // Called only when `-15 <= cnt < 0`, so `shift` is in `49..=63` and `nbytes` is 6 or 7.
+        let shift = (48 - self.cnt) as u32;
+        if let Some(chunk) = self.data.get(self.byte_pos..self.byte_pos + 8) {
+            let w = u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let nbytes = (shift >> 3) as usize;
+            let take = (nbytes as u32) * 8;
+            let inv = (!w) & (u64::MAX << (64 - take));
+            self.dif |= inv >> (64 - shift);
+            self.byte_pos += nbytes;
+            self.cnt += take as i32;
         } else {
-            let mut w = 0u32;
-            for k in 0..3 {
-                if let Some(&b) = self.data.get(byte_idx + k) {
-                    w |= u32::from(b) << (24 - k * 8);
-                }
-            }
-            (w << bit_off) >> (32 - n)
-        };
-        self.bit_pos += n as usize;
-        val
+            self.refill_slow(shift);
+        }
+    }
+
+    #[cold]
+    fn refill_slow(&mut self, shift: u32) {
+        let nbytes = (shift >> 3) as usize;
+        let mut acc = 0u64;
+        for _ in 0..nbytes {
+            let b = if let Some(&raw) = self.data.get(self.byte_pos) {
+                self.byte_pos += 1;
+                !raw
+            } else {
+                self.eof_bits = self.eof_bits.saturating_add(8);
+                0xFF
+            };
+            acc = (acc << 8) | u64::from(b);
+        }
+        let take = (nbytes as u32) * 8;
+        self.dif |= acc << (shift - take);
+        self.cnt += take as i32;
     }
 
     #[inline(always)]
     fn renorm(&mut self, prev: u32, cur: u32) {
         let new_range = prev - cur;
-        self.value -= cur;
         let bits = new_range.leading_zeros() - 16;
-        if bits > 0 {
-            self.range = new_range << bits;
-            let bits_i = i64::from(bits);
-            let byte_idx = self.bit_pos >> 3;
-            let padded = if self.max_bits >= bits_i && byte_idx + 4 <= self.data.len() {
-                let bit_off = self.bit_pos & 7;
-                let d = &self.data[byte_idx..byte_idx + 4];
-                let w = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
-                self.bit_pos += bits as usize;
-                (w << bit_off) >> (32 - bits)
-            } else if self.max_bits >= bits_i {
-                self.read_bits_fast(bits)
-            } else if self.max_bits > 0 {
-                let nb = self.max_bits as u32;
-                self.read_bits_fast(nb) << (bits - nb)
-            } else {
-                0
-            };
-            self.value = padded ^ (((self.value + 1) << bits) - 1);
-            self.max_bits -= bits_i;
-        } else {
-            self.range = new_range;
+        self.range = new_range << bits;
+        self.dif = (self.dif - (u64::from(cur) << 48)) << bits;
+        self.cnt -= bits as i32;
+        if self.cnt < 0 {
+            self.refill();
         }
+    }
+
+    /// Total bits shifted into `SymbolValue` since `init_symbol` (starts at 15).
+    #[inline(always)]
+    fn consumed_bits(&self) -> i64 {
+        (self.byte_pos as i64)
+            .saturating_mul(8)
+            .saturating_add(self.eof_bits)
+            .saturating_sub(i64::from(self.cnt))
+    }
+
+    /// Exact AV1 §8.2 `SymbolMaxBits`.
+    #[inline(always)]
+    fn max_bits(&self) -> i64 {
+        (self.data.len() as i64)
+            .saturating_mul(8)
+            .saturating_sub(self.consumed_bits())
     }
 
     /// AV1 §8.2.6 `read_symbol(cdf)` without CDF adaptation.
@@ -287,31 +383,34 @@ impl<'a> SymbolDecoder<'a> {
     pub(super) fn read_symbol_no_update(&mut self, cdf: &[u16]) -> usize {
         let n = cdf.len() - 1;
         let r = self.range >> 8;
-        let mut cur = self.range;
-        let mut sym = 0usize;
-        let prev;
-        loop {
-            let p = cur;
-            if sym + 1 == n {
-                prev = p;
-                cur = 0;
+        let val = (self.dif >> 48) as u32;
+        let mut prev = self.range;
+        let mut cur = 0u32;
+        let mut sym = n - 1;
+        let mut min_p = EC_MIN_PROB * ((n - 1) as u32);
+        for (i, &c) in cdf[..n - 1].iter().enumerate() {
+            let f = CDF_PROB_TOP - u32::from(c);
+            let v = ((r * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + min_p;
+            if val >= v {
+                cur = v;
+                sym = i;
                 break;
             }
-            let f = CDF_PROB_TOP - u32::from(cdf[sym]);
-            cur = ((r * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * ((n - sym - 1) as u32);
-            if self.value >= cur {
-                prev = p;
-                break;
-            }
-            sym += 1;
+            prev = v;
+            min_p -= EC_MIN_PROB;
         }
         self.renorm(prev, cur);
         sym
     }
 
+    /// Whether adaptive CDF updates are enabled for this tile.
+    #[inline(always)]
+    pub(super) fn cdf_update_enabled(&self) -> bool {
+        !self.disable_cdf_update
+    }
+
     /// AV1 §8.2.6 `read_symbol(cdf)` with CDF adaptation when enabled.
-    #[inline]
+    #[inline(never)]
     pub(super) fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
         let sym = self.read_symbol_no_update(cdf);
         if !self.disable_cdf_update {
@@ -320,46 +419,137 @@ impl<'a> SymbolDecoder<'a> {
         sym
     }
 
+    /// Branchless fast path for 3-symbol adaptive CDF (`[c0, c1, 32768, count]`).
+    #[inline]
+    pub(super) fn read_symbol_3(&mut self, cdf: &mut [u16; 4]) -> usize {
+        let r = self.range >> 8;
+        let val = (self.dif >> 48) as u32;
+        let c0 = u32::from(cdf[0]);
+        let c1 = u32::from(cdf[1]);
+        let v0 = ((r * ((CDF_PROB_TOP - c0) >> EC_PROB_SHIFT)) >> 1) + 2 * EC_MIN_PROB;
+        let v1 = ((r * ((CDF_PROB_TOP - c1) >> EC_PROB_SHIFT)) >> 1) + EC_MIN_PROB;
+        let b0 = val < v0;
+        let b1 = val < v1;
+        let sym = usize::from(b0) + usize::from(b1);
+        let prev = if b1 {
+            v1
+        } else if b0 {
+            v0
+        } else {
+            self.range
+        };
+        let cur = if b1 {
+            0
+        } else if b0 {
+            v1
+        } else {
+            v0
+        };
+        self.renorm(prev, cur);
+        if !self.disable_cdf_update {
+            let count = cdf[3];
+            let rate = 4 + u32::from(count >> 4);
+            cdf[0] = if b0 {
+                c0 - (c0 >> rate)
+            } else {
+                c0 + ((CDF_PROB_TOP - c0) >> rate)
+            } as u16;
+            cdf[1] = if b1 {
+                c1 - (c1 >> rate)
+            } else {
+                c1 + ((CDF_PROB_TOP - c1) >> rate)
+            } as u16;
+            cdf[3] = count + u16::from(count < 32);
+        }
+        sym
+    }
+
+    /// Copy hot range-coder state into local registers.
+    #[inline(always)]
+    pub(super) fn load_regs(&self) -> SymRegs {
+        SymRegs {
+            dif: self.dif,
+            range: self.range,
+            cnt: self.cnt,
+        }
+    }
+
+    /// Write register-resident range-coder state back into `self`.
+    #[inline(always)]
+    pub(super) fn store_regs(&mut self, regs: SymRegs) {
+        self.dif = regs.dif;
+        self.range = regs.range;
+        self.cnt = regs.cnt;
+    }
+
+    /// Refill a register-resident snapshot when `regs.cnt < 0`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn refill_regs(&mut self, mut regs: SymRegs) -> SymRegs {
+        self.dif = regs.dif;
+        self.cnt = regs.cnt;
+        self.refill();
+        regs.dif = self.dif;
+        regs.cnt = self.cnt;
+        regs
+    }
+
+    /// Branchless fast path for 4-symbol adaptive CDF (`[c0, c1, c2, 32768, count]`).
+    #[inline(always)]
+    pub(super) fn read_symbol_4_upd<const UPDATE: bool>(&mut self, cdf: &mut [u16; 5]) -> usize {
+        let mut regs = self.load_regs();
+        let sym = regs.step_symbol_4::<UPDATE>(cdf);
+        self.store_regs(regs);
+        if self.cnt < 0 {
+            self.refill();
+        }
+        sym
+    }
+
+    /// Branchless fast path for 4-symbol adaptive CDF (`[c0, c1, c2, 32768, count]`).
+    #[inline]
+    pub(super) fn read_symbol_4(&mut self, cdf: &mut [u16; 5]) -> usize {
+        if self.disable_cdf_update {
+            self.read_symbol_4_upd::<false>(cdf)
+        } else {
+            self.read_symbol_4_upd::<true>(cdf)
+        }
+    }
+
     /// Fast path for 2-symbol adaptive CDF (`[p0, 32768, count]`).
     #[inline]
     pub(super) fn read_bin(&mut self, cdf: &mut [u16; 3]) -> bool {
         let r = self.range >> 8;
-        let f = CDF_PROB_TOP - u32::from(cdf[0]);
+        let cur_p = u32::from(cdf[0]);
+        let f = CDF_PROB_TOP - cur_p;
         let split = ((r * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
-        let sym = if self.value >= split {
-            self.renorm(self.range, split);
-            0usize
-        } else {
-            self.renorm(split, 0);
-            1usize
-        };
+        let bit = ((self.dif >> 48) as u32) < split;
+        let prev = if bit { split } else { self.range };
+        let cur = if bit { 0 } else { split };
+        self.renorm(prev, cur);
         if !self.disable_cdf_update {
             let count = cdf[2];
-            let rate = 4 + u32::from(count > 15) + u32::from(count > 31);
-            let cur = u32::from(cdf[0]);
-            cdf[0] = if sym == 0 {
-                (cur + ((CDF_PROB_TOP - cur) >> rate)) as u16
+            let rate = 4 + u32::from(count >> 4);
+            cdf[0] = if bit {
+                cur_p - (cur_p >> rate)
             } else {
-                (cur - (cur >> rate)) as u16
-            };
+                cur_p + ((CDF_PROB_TOP - cur_p) >> rate)
+            } as u16;
             cdf[2] = count + u16::from(count < 32);
         }
-        sym != 0
+        bit
     }
 
     /// AV1 §8.2.3 `read_bool()`.
-    #[inline]
+    #[inline(always)]
     pub(super) fn read_bool(&mut self) -> bool {
-        let r = self.range >> 8;
-        // f = 32768 - 16384 = 16384; f >> 6 = 256; (r * 256) >> 1 = r << 7.
-        let split = (r << 7) + EC_MIN_PROB;
-        if self.value >= split {
-            self.renorm(self.range, split);
-            false
-        } else {
-            self.renorm(split, 0);
-            true
+        let mut regs = self.load_regs();
+        let bit = regs.step_bool();
+        self.store_regs(regs);
+        if self.cnt < 0 {
+            self.refill();
         }
+        bit
     }
 
     /// AV1 §8.2.5 `read_literal(n)` (`L(n)`).
@@ -392,7 +582,7 @@ impl<'a> SymbolDecoder<'a> {
     /// §8.2.4 `exit_symbol` can no longer succeed).
     #[inline]
     pub(super) fn check_not_overrun(&self) -> ImgResult<()> {
-        if self.max_bits < -14 {
+        if self.eof_bits > 0 && self.max_bits() < -14 {
             Err(ImgError::malformed("AV1 tile entropy stream overrun", None))
         } else {
             Ok(())
@@ -402,11 +592,8 @@ impl<'a> SymbolDecoder<'a> {
     /// AV1 §8.2.4 `exit_symbol()` trailing-bit and overrun conformance check.
     pub(super) fn exit_symbol(&self) -> ImgResult<()> {
         self.check_not_overrun()?;
-        let back = 15i64.min(self.max_bits + 15) as usize;
-        let trailing_pos = self
-            .bit_pos
-            .checked_sub(back)
-            .ok_or_else(|| ImgError::malformed("invalid AV1 tile trailing bit position", None))?;
+        let trailing_pos = usize::try_from(self.consumed_bits() - 15)
+            .map_err(|_| ImgError::malformed("invalid AV1 tile trailing bit position", None))?;
         let byte_idx = trailing_pos >> 3;
         let bit_off = trailing_pos & 7;
         let &first = self

@@ -23,6 +23,7 @@ const W16_MASK: i32 = (1 << 16) - 1;
 pub(super) struct PizDecodeScratch {
     words: Vec<u16>,
     lut: Vec<u16>,
+    lut_f32: Vec<u32>,
     huf: HufDecodeScratch,
 }
 
@@ -52,30 +53,20 @@ fn wdec14(l: u16, h: u16) -> (u16, u16) {
     (ai as i16 as u16, (ai - hi) as i16 as u16)
 }
 
-#[inline]
+#[inline(always)]
 fn wdec14_quad(p00: u16, p01: u16, p10: u16, p11: u16) -> (u16, u16, u16, u16) {
-    let ai = i32::from(p00 as i16);
-    let bi = i32::from(p10 as i16);
-    let ci = i32::from(p01 as i16);
-    let di = i32::from(p11 as i16);
-
-    let i00 = ai + (bi & 1) + (bi >> 1);
-    let i10 = i00 - bi;
-    let i01 = ci + (di & 1) + (di >> 1);
-    let i11 = i01 - di;
-
-    // Truncate intermediate values to signed 16-bit to match `wdec14` composition
-    // even on arbitrary/corrupt inputs outside the 14-bit range.
-    let i00 = i32::from(i00 as i16);
-    let i10 = i32::from(i10 as i16);
-    let i01 = i32::from(i01 as i16);
-    let i11 = i32::from(i11 as i16);
-
-    let o00 = i00 + (i01 & 1) + (i01 >> 1);
-    let o01 = o00 - i01;
-    let o10 = i10 + (i11 & 1) + (i11 >> 1);
-    let o11 = o10 - i11;
-
+    // For every `i16` `h`, `(h & 1) + (h >> 1) == h - (h >> 1)` in exact integers,
+    // so wrapping `i16` `b = l - (h >> 1); a = b + h` matches `wdec14` composition
+    // bit-for-bit even on arbitrary/corrupt inputs outside the 14-bit range.
+    let (a, b, c, d) = (p00 as i16, p10 as i16, p01 as i16, p11 as i16);
+    let i10 = a.wrapping_sub(b >> 1);
+    let i00 = i10.wrapping_add(b);
+    let i11 = c.wrapping_sub(d >> 1);
+    let i01 = i11.wrapping_add(d);
+    let o01 = i00.wrapping_sub(i01 >> 1);
+    let o00 = o01.wrapping_add(i01);
+    let o11 = i10.wrapping_sub(i11 >> 1);
+    let o10 = o11.wrapping_add(i11);
     (o00 as u16, o01 as u16, o10 as u16, o11 as u16)
 }
 
@@ -99,7 +90,15 @@ fn wdec16(l: u16, h: u16) -> (u16, u16) {
     (a as u16, b as u16)
 }
 
-fn wav_2d_decode(buf: &mut [u16], nx: usize, ox: usize, ny: usize, oy: usize, max_val: u16) {
+fn wav_2d_decode(
+    buf: &mut [u16],
+    nx: usize,
+    ox: usize,
+    ny: usize,
+    oy: usize,
+    max_val: u16,
+    use_simd: bool,
+) {
     let n = nx.min(ny);
     if n < 2 {
         return;
@@ -132,14 +131,62 @@ fn wav_2d_decode(buf: &mut [u16], nx: usize, ox: usize, ny: usize, oy: usize, ma
 
             if w14 && ox1 == 1 {
                 // Finest `HALF` level (`p == 1, ox == 1`): contiguous pairs.
-                let r0_pairs = row0.as_chunks_mut::<2>().0;
-                let r1_pairs = row1.as_chunks_mut::<2>().0;
-                for (a, b) in r0_pairs.iter_mut().zip(r1_pairs.iter_mut()) {
-                    let (o00, o01, o10, o11) = wdec14_quad(a[0], a[1], b[0], b[1]);
-                    *a = [o00, o01];
-                    *b = [o10, o11];
+                #[cfg(feature = "simd")]
+                if use_simd {
+                    libimg_simd::exr_piz_wdec14_rows_p1(row0, row1);
+                    px = row_span & !1;
+                } else {
+                    let r0_pairs = row0.as_chunks_mut::<2>().0;
+                    let r1_pairs = row1.as_chunks_mut::<2>().0;
+                    for (a, b) in r0_pairs.iter_mut().zip(r1_pairs.iter_mut()) {
+                        let (o00, o01, o10, o11) = wdec14_quad(a[0], a[1], b[0], b[1]);
+                        *a = [o00, o01];
+                        *b = [o10, o11];
+                    }
+                    px = r0_pairs.len() * 2;
                 }
-                px = r0_pairs.len() * 2;
+                #[cfg(not(feature = "simd"))]
+                {
+                    let _ = use_simd;
+                    let r0_pairs = row0.as_chunks_mut::<2>().0;
+                    let r1_pairs = row1.as_chunks_mut::<2>().0;
+                    for (a, b) in r0_pairs.iter_mut().zip(r1_pairs.iter_mut()) {
+                        let (o00, o01, o10, o11) = wdec14_quad(a[0], a[1], b[0], b[1]);
+                        *a = [o00, o01];
+                        *b = [o10, o11];
+                    }
+                    px = r0_pairs.len() * 2;
+                }
+            } else if w14 && ox == 1 && ox1 == 2 {
+                #[cfg(feature = "simd")]
+                if use_simd {
+                    libimg_simd::exr_piz_wdec14_rows_p2(row0, row1);
+                    px = row_span & !3;
+                } else {
+                    let r0_q = row0.as_chunks_mut::<4>().0;
+                    let r1_q = row1.as_chunks_mut::<4>().0;
+                    for (a, b) in r0_q.iter_mut().zip(r1_q.iter_mut()) {
+                        let (o00, o01, o10, o11) = wdec14_quad(a[0], a[2], b[0], b[2]);
+                        a[0] = o00;
+                        a[2] = o01;
+                        b[0] = o10;
+                        b[2] = o11;
+                    }
+                    px = r0_q.len() * 4;
+                }
+                #[cfg(not(feature = "simd"))]
+                {
+                    let r0_q = row0.as_chunks_mut::<4>().0;
+                    let r1_q = row1.as_chunks_mut::<4>().0;
+                    for (a, b) in r0_q.iter_mut().zip(r1_q.iter_mut()) {
+                        let (o00, o01, o10, o11) = wdec14_quad(a[0], a[2], b[0], b[2]);
+                        a[0] = o00;
+                        a[2] = o01;
+                        b[0] = o10;
+                        b[2] = o11;
+                    }
+                    px = r0_q.len() * 4;
+                }
             } else if w14 {
                 while px <= end_x {
                     let (o00, o01, o10, o11) =
@@ -449,12 +496,77 @@ pub(super) fn decode_piz_into_rgba(
         if mode.uses_byte_offset(ch.byte_offset) {
             let plane = &mut words[word_off..word_off + plane_words];
             for j in 0..wps {
-                wav_2d_decode(&mut plane[j..], bw, wps, bh, wps * bw, max_val);
+                wav_2d_decode(&mut plane[j..], bw, wps, bh, wps * bw, max_val, live.simd);
             }
         }
         word_off += plane_words;
     }
     debug_assert_eq!(word_off, total_words);
+
+    // Pre-convert the tile's compact reverse LUT from binary16 to binary32 once
+    // for `HALF` RGB/RGBA blocks (with a trailing `0` sentinel for branchless
+    // scalar lookup) when budget permits, avoiding per-pixel `f16 -> f32`.
+    let want_lut_f32 = matches!(
+        mode,
+        ExrChannelMode::Rgb { r, g, b }
+            if r.sample_type == ExrSampleType::Half
+                && g.sample_type == ExrSampleType::Half
+                && b.sample_type == ExrSampleType::Half
+    ) || matches!(
+        mode,
+        ExrChannelMode::Rgba { r, g, b, a }
+            if r.sample_type == ExrSampleType::Half
+                && g.sample_type == ExrSampleType::Half
+                && b.sample_type == ExrSampleType::Half
+                && a.sample_type == ExrSampleType::Half
+    );
+    let use_lut_f32 = if want_lut_f32 && clip.copy_w * clip.copy_h * 3 > lut_len {
+        let need = lut_len + 1;
+        if scratch.lut_f32.len() >= need {
+            true
+        } else {
+            let extra = ((need - scratch.lut_f32.capacity().min(need)) * 4) as u64;
+            if live.can_reserve(extra) {
+                live.ensure_len(&mut scratch.lut_f32, need, 0)?;
+                true
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let lut_f32 = if use_lut_f32 {
+        let lf = &mut scratch.lut_f32[..lut_len + 1];
+        #[cfg(feature = "simd")]
+        if live.simd {
+            libimg_simd::exr_f16_to_f32_bits(lut, &mut lf[..lut_len]);
+        } else {
+            let (sc, st) = lut.as_chunks::<8>();
+            let (dc, dt) = lf[..lut_len].as_chunks_mut::<8>();
+            for (d, s) in dc.iter_mut().zip(sc) {
+                *d = super::f16_to_f32_bits_8(s, false);
+            }
+            for (d, &s) in dt.iter_mut().zip(st) {
+                *d = f16_to_f32_bits(s);
+            }
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            let (sc, st) = lut.as_chunks::<8>();
+            let (dc, dt) = lf[..lut_len].as_chunks_mut::<8>();
+            for (d, s) in dc.iter_mut().zip(sc) {
+                *d = super::f16_to_f32_bits_8(s, false);
+            }
+            for (d, &s) in dt.iter_mut().zip(st) {
+                *d = f16_to_f32_bits(s);
+            }
+        }
+        lf[lut_len] = 0;
+        Some(&*lf)
+    } else {
+        None
+    };
 
     // Emit clipped rows straight to native-endian RGBA_F32.
     let dst_row_bytes = clip.copy_w * 16;
@@ -469,7 +581,21 @@ pub(super) fn decode_piz_into_rgba(
                 let rr = planar_row(words, r, bw, bh, sy, clip.src_x0, clip.copy_w);
                 let gr = planar_row(words, g, bw, bh, sy, clip.src_x0, clip.copy_w);
                 let br = planar_row(words, b, bw, bh, sy, clip.src_x0, clip.copy_w);
-                if r.sample_type == ExrSampleType::Half
+                if let Some(lf) = lut_f32 {
+                    #[cfg(feature = "simd")]
+                    if live.simd {
+                        libimg_simd::exr_piz_pack_rgb_lut_f32(rr, gr, br, &lf[..lut_len], dst);
+                        continue;
+                    }
+                    for (((px, &rv), &gv), &bv) in dst.iter_mut().zip(rr).zip(gr).zip(br) {
+                        *px = pack_rgba(
+                            lf[(rv as usize).min(lut_len)].to_ne_bytes(),
+                            lf[(gv as usize).min(lut_len)].to_ne_bytes(),
+                            lf[(bv as usize).min(lut_len)].to_ne_bytes(),
+                            ONE_F32_NE,
+                        );
+                    }
+                } else if r.sample_type == ExrSampleType::Half
                     && g.sample_type == ExrSampleType::Half
                     && b.sample_type == ExrSampleType::Half
                 {
@@ -515,7 +641,18 @@ pub(super) fn decode_piz_into_rgba(
                 let gr = planar_row(words, g, bw, bh, sy, clip.src_x0, clip.copy_w);
                 let br = planar_row(words, b, bw, bh, sy, clip.src_x0, clip.copy_w);
                 let ar = planar_row(words, a, bw, bh, sy, clip.src_x0, clip.copy_w);
-                if r.sample_type == ExrSampleType::Half
+                if let Some(lf) = lut_f32 {
+                    for ((((px, &rv), &gv), &bv), &av) in
+                        dst.iter_mut().zip(rr).zip(gr).zip(br).zip(ar)
+                    {
+                        *px = pack_rgba(
+                            lf[(rv as usize).min(lut_len)].to_ne_bytes(),
+                            lf[(gv as usize).min(lut_len)].to_ne_bytes(),
+                            lf[(bv as usize).min(lut_len)].to_ne_bytes(),
+                            lf[(av as usize).min(lut_len)].to_ne_bytes(),
+                        );
+                    }
+                } else if r.sample_type == ExrSampleType::Half
                     && g.sample_type == ExrSampleType::Half
                     && b.sample_type == ExrSampleType::Half
                     && a.sample_type == ExrSampleType::Half

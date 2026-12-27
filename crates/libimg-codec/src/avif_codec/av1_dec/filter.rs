@@ -63,6 +63,7 @@ pub(super) struct LoopFilterCtx<'a> {
     pub(super) mi: &'a [MiBase],
     pub(super) inter_mi: &'a [MiInter],
     pub(super) delta_lfs: &'a [[i8; 4]],
+    pub(super) simd: bool,
 }
 
 impl LoopFilterCtx<'_> {
@@ -141,6 +142,42 @@ impl LoopFilterCtx<'_> {
         let blimit = 2 * (lvl + 2) + limit;
         let thresh = lvl >> 4;
         (lvl, limit, blimit, thresh)
+    }
+
+    /// Precompute `(lvl, limit, blimit, thresh)` per segment (`0..8`) for intra
+    /// frames without per-superblock `delta_lf`.
+    fn intra_strength_lut(&self, plane: usize, pass: usize) -> [(i32, i32, i32, i32); 8] {
+        let fh = self.fh;
+        let i = if plane == 0 { pass } else { plane + 1 };
+        let base = i32::from(fh.loop_filter_level[i]).clamp(0, MAX_LOOP_FILTER);
+        let feat = SEG_LVL_ALT_LF_Y_V + i;
+        let sharp = i32::from(fh.loop_filter_sharpness);
+        let shift = if sharp > 4 {
+            2
+        } else if sharp > 0 {
+            1
+        } else {
+            0
+        };
+        let mut lut = [(0, 0, 0, 0); 8];
+        for (seg, slot) in lut.iter_mut().enumerate() {
+            let mut lvl = base;
+            if fh.seg_feature_active(seg, feat) {
+                lvl = (i32::from(fh.feature_data[seg][feat]) + lvl).clamp(0, MAX_LOOP_FILTER);
+            }
+            if fh.loop_filter_delta_enabled {
+                let n_shift = (lvl >> 5) as u32;
+                lvl = (lvl + (i32::from(fh.loop_filter_ref_deltas[0]) << n_shift))
+                    .clamp(0, MAX_LOOP_FILTER);
+            }
+            let limit = if sharp > 0 {
+                (lvl >> shift).clamp(1, 9 - sharp)
+            } else {
+                (lvl >> shift).max(1)
+            };
+            *slot = (lvl, limit, 2 * (lvl + 2) + limit, lvl >> 4);
+        }
+        lut
     }
 }
 
@@ -317,6 +354,197 @@ fn filter_sample(samples: &mut Samples, base: isize, p: &SampleFilterParams) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LpfEdgeU8 {
+    limit: u8,
+    blimit: u8,
+    thresh: u8,
+    filter_len: u8,
+}
+
+#[inline]
+fn filter_sample_u8(plane: &mut [u8], base: usize, step: usize, e: LpfEdgeU8) {
+    let p1 = i32::from(plane[base - 2 * step]);
+    let p0 = i32::from(plane[base - step]);
+    let q0 = i32::from(plane[base]);
+    let q1 = i32::from(plane[base + step]);
+    let limit = i32::from(e.limit);
+    let blimit = i32::from(e.blimit);
+    let dp10 = (p1 - p0).abs();
+    let dq10 = (q1 - q0).abs();
+    if dp10 > limit || dq10 > limit || (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) > blimit {
+        return;
+    }
+    let fl = e.filter_len;
+    let (mut p2, mut q2, mut p3, mut q3) = (0, 0, 0, 0);
+    if fl >= 6 {
+        p2 = i32::from(plane[base - 3 * step]);
+        q2 = i32::from(plane[base + 2 * step]);
+        if (p2 - p1).abs() > limit || (q2 - q1).abs() > limit {
+            return;
+        }
+    }
+    if fl >= 8 {
+        p3 = i32::from(plane[base - 4 * step]);
+        q3 = i32::from(plane[base + 3 * step]);
+        if (p3 - p2).abs() > limit || (q3 - q2).abs() > limit {
+            return;
+        }
+    }
+    let flat1 = if fl >= 6 {
+        let ok = dp10 <= 1 && dq10 <= 1 && (p2 - p0).abs() <= 1 && (q2 - q0).abs() <= 1;
+        if ok && fl >= 8 {
+            (p3 - p0).abs() <= 1 && (q3 - q0).abs() <= 1
+        } else {
+            ok
+        }
+    } else {
+        false
+    };
+    if !flat1 {
+        let thresh = i32::from(e.thresh);
+        let hev = dp10 > thresh || dq10 > thresh;
+        let f0 = if hev { (p1 - q1).clamp(-128, 127) } else { 0 };
+        let f = (f0 + 3 * (q0 - p0)).clamp(-128, 127);
+        let f1 = (f + 4).clamp(-128, 127) >> 3;
+        let f2 = (f + 3).clamp(-128, 127) >> 3;
+        plane[base] = (q0 - f1).clamp(0, 255) as u8;
+        plane[base - step] = (p0 + f2).clamp(0, 255) as u8;
+        if !hev {
+            let fh = (f1 + 1) >> 1;
+            plane[base + step] = (q1 - fh).clamp(0, 255) as u8;
+            plane[base - 2 * step] = (p1 + fh).clamp(0, 255) as u8;
+        }
+        return;
+    }
+    if fl == 6 {
+        plane[base - 2 * step] = ((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3) as u8;
+        plane[base - step] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
+        plane[base] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
+        plane[base + step] = ((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3) as u8;
+        return;
+    }
+    if fl == 16 {
+        let p4 = i32::from(plane[base - 5 * step]);
+        let p5 = i32::from(plane[base - 6 * step]);
+        let p6 = i32::from(plane[base - 7 * step]);
+        let q4 = i32::from(plane[base + 4 * step]);
+        let q5 = i32::from(plane[base + 5 * step]);
+        let q6 = i32::from(plane[base + 6 * step]);
+        if (p6 - p0).abs() <= 1
+            && (q6 - q0).abs() <= 1
+            && (p5 - p0).abs() <= 1
+            && (q5 - q0).abs() <= 1
+            && (p4 - p0).abs() <= 1
+            && (q4 - q0).abs() <= 1
+        {
+            let pad = [
+                p6, p6, p6, p6, p6, p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6, q6, q6,
+                q6, q6, q6,
+            ];
+            let mut win = 6 * p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0;
+            for k in 0..12 {
+                let center = pad[k + 5] + pad[k + 6] + pad[k + 7];
+                let idx = if k < 6 {
+                    base - (6 - k) * step
+                } else {
+                    base + (k - 6) * step
+                };
+                plane[idx] = ((win + center + 8) >> 4) as u8;
+                if k < 11 {
+                    win += pad[k + 13] - pad[k];
+                }
+            }
+            return;
+        }
+    }
+    let s0 = p3 + p2 + p1 + p0 + q0;
+    let s1 = p2 + p1 + p0 + q0 + q1 + q2 + q3;
+    plane[base - 3 * step] = ((2 * p3 + s0 + p2 + 4) >> 3) as u8;
+    plane[base - 2 * step] = ((p3 + s0 + q1 + p1 + 4) >> 3) as u8;
+    plane[base - step] = ((s0 + q1 + q2 + p0 + 4) >> 3) as u8;
+    plane[base] = ((s1 + q0 + 4) >> 3) as u8;
+    plane[base + step] = ((s1 - p2 + q3 + q1 + 4) >> 3) as u8;
+    plane[base + 2 * step] = ((s1 - p2 - p1 + 2 * q3 + q2 + 4) >> 3) as u8;
+}
+
+#[inline(always)]
+fn flush_lpf_h_u8(
+    buf: &mut [u8],
+    base: usize,
+    stride: usize,
+    count: usize,
+    e: LpfEdgeU8,
+    simd: bool,
+) {
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::av1_lpf_h_edge_u8(
+            buf,
+            base,
+            stride,
+            count,
+            libimg_simd::Av1LpfParams {
+                limit: e.limit,
+                blimit: e.blimit,
+                thresh: e.thresh,
+                filter_len: e.filter_len,
+            },
+        );
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = simd;
+    for k in 0..count {
+        filter_sample_u8(buf, base + k, stride, e);
+    }
+}
+
+#[inline(always)]
+fn flush_lpf_v_u8(
+    buf: &mut [u8],
+    base: usize,
+    stride: usize,
+    count: usize,
+    e: LpfEdgeU8,
+    simd: bool,
+) {
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::av1_lpf_v_edge_u8(
+            buf,
+            base,
+            stride,
+            count,
+            libimg_simd::Av1LpfParams {
+                limit: e.limit,
+                blimit: e.blimit,
+                thresh: e.thresh,
+                filter_len: e.filter_len,
+            },
+        );
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = simd;
+    for k in 0..count {
+        filter_sample_u8(buf, base + k * stride, 1, e);
+    }
+}
+
+#[inline(always)]
+fn lpf_filter_len(base_sz: usize, is_chroma: bool) -> u8 {
+    if base_sz == 4 {
+        4
+    } else if is_chroma {
+        6
+    } else if base_sz == 8 {
+        8
+    } else {
+        16
+    }
+}
+
 /// AV1 §7.14 `loop_filter` (in-place on `planes`).
 pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_>) {
     let fh = ctx.fh;
@@ -326,11 +554,17 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
     let sx = usize::from(seq.color.subsampling_x);
     let sy = usize::from(seq.color.subsampling_y);
     let bd = seq.color.bit_depth;
+    let all_intra = ctx.inter_mi.is_empty();
+    let use_intra_lut = all_intra && ctx.delta_lfs.is_empty();
+    let mc = fh.mi_cols;
+    let max_r0 = fh.mi_rows.min(fht.div_ceil(MI_SIZE));
+    let max_c0 = fh.mi_cols.min(fw.div_ceil(MI_SIZE));
 
     for plane in 0..seq.color.num_planes {
         if plane > 0 && fh.loop_filter_level[1 + plane] == 0 {
             continue;
         }
+        let is_chroma = plane > 0;
         let (sub_x, sub_y) = if plane == 0 { (0, 0) } else { (sx, sy) };
         let row_step = 1usize << sub_y;
         let col_step = 1usize << sub_x;
@@ -338,87 +572,420 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
         let stride_i = stride as isize;
 
         for pass in 0..2 {
-            let (dx, dy) = if pass == 0 { (1usize, 0usize) } else { (0, 1) };
-            let step = if pass == 0 { 1isize } else { stride_i };
-            let along = if pass == 0 { stride_i } else { 1isize };
-            let mut r0 = 0usize;
-            while r0 < fh.mi_rows {
-                let y = r0 * MI_SIZE;
-                if y >= fht {
-                    break;
-                }
-                if pass == 1 && y == 0 {
-                    r0 += row_step;
+            let intra_lut = if use_intra_lut {
+                let lut = ctx.intra_strength_lut(plane, pass);
+                if lut.iter().all(|s| s.0 == 0) {
                     continue;
                 }
-                let row = r0 | sub_y;
-                let yp = y >> sub_y;
-                let mut c0 = if pass == 0 { col_step } else { 0 };
-                while c0 < fh.mi_cols {
-                    let x = c0 * MI_SIZE;
-                    if x >= fw {
-                        break;
+                lut
+            } else {
+                [(0, 0, 0, 0); 8]
+            };
+            // Fast path: 8-bit intra frame with uniform loop-filter strength across all
+            // segments (no segmentation LF delta, no `delta_lf`).
+            if use_intra_lut
+                && intra_lut.iter().all(|&s| s == intra_lut[0])
+                && let Samples::Eight(buf) = samples
+            {
+                let (_, lim, blim, thr) = intra_lut[0];
+                let mk = |fl: u8| LpfEdgeU8 {
+                    limit: lim as u8,
+                    blimit: blim as u8,
+                    thresh: thr as u8,
+                    filter_len: fl,
+                };
+                let get_tx = |mi_row: &[MiBase], c: usize| -> usize {
+                    let m = mi_row[c];
+                    usize::from(if is_chroma { m.lf_tx_uv } else { m.lf_tx_y })
+                };
+                if pass == 0 {
+                    let mut r0 = 0usize;
+                    while r0 < max_r0 {
+                        let r1 = r0 + row_step;
+                        let yp0 = (r0 * MI_SIZE) >> sub_y;
+                        let mr0 = &ctx.mi[r0 * mc..(r0 + 1) * mc];
+                        if ctx.simd && r1 < max_r0 {
+                            let mr1 = &ctx.mi[r1 * mc..(r1 + 1) * mc];
+                            let yp1 = yp0 + MI_SIZE;
+                            let mut c0 = col_step;
+                            while c0 < max_c0 {
+                                let xp = (c0 * MI_SIZE) >> sub_x;
+                                let tw0 = usize::from(t::TX_WIDTH[get_tx(mr0, c0)]);
+                                let tw1 = usize::from(t::TX_WIDTH[get_tx(mr1, c0)]);
+                                let rem0 = xp & (tw0 - 1);
+                                let rem1 = xp & (tw1 - 1);
+                                let fl0 = if rem0 == 0 {
+                                    let pw = usize::from(t::TX_WIDTH[get_tx(mr0, c0 - col_step)]);
+                                    lpf_filter_len(pw.min(tw0), is_chroma)
+                                } else {
+                                    0
+                                };
+                                let fl1 = if rem1 == 0 {
+                                    let pw = usize::from(t::TX_WIDTH[get_tx(mr1, c0 - col_step)]);
+                                    lpf_filter_len(pw.min(tw1), is_chroma)
+                                } else {
+                                    0
+                                };
+                                if fl0 != 0 && fl0 == fl1 {
+                                    flush_lpf_v_u8(
+                                        buf,
+                                        yp0 * stride + xp,
+                                        stride,
+                                        8,
+                                        mk(fl0),
+                                        true,
+                                    );
+                                } else {
+                                    if fl0 != 0 {
+                                        flush_lpf_v_u8(
+                                            buf,
+                                            yp0 * stride + xp,
+                                            stride,
+                                            4,
+                                            mk(fl0),
+                                            true,
+                                        );
+                                    }
+                                    if fl1 != 0 {
+                                        flush_lpf_v_u8(
+                                            buf,
+                                            yp1 * stride + xp,
+                                            stride,
+                                            4,
+                                            mk(fl1),
+                                            true,
+                                        );
+                                    }
+                                }
+                                let adv = (tw0 - rem0).min(tw1 - rem1);
+                                c0 += (adv >> 2) << sub_x;
+                            }
+                            r0 += 2 * row_step;
+                        } else {
+                            let mut c0 = col_step;
+                            while c0 < max_c0 {
+                                let xp = (c0 * MI_SIZE) >> sub_x;
+                                let tw0 = usize::from(t::TX_WIDTH[get_tx(mr0, c0)]);
+                                let rem0 = xp & (tw0 - 1);
+                                if rem0 == 0 {
+                                    let pw = usize::from(t::TX_WIDTH[get_tx(mr0, c0 - col_step)]);
+                                    let fl = lpf_filter_len(pw.min(tw0), is_chroma);
+                                    flush_lpf_v_u8(
+                                        buf,
+                                        yp0 * stride + xp,
+                                        stride,
+                                        4,
+                                        mk(fl),
+                                        ctx.simd,
+                                    );
+                                }
+                                c0 += ((tw0 - rem0) >> 2) << sub_x;
+                            }
+                            r0 += row_step;
+                        }
                     }
-                    let col = c0 | sub_x;
-                    let xp = x >> sub_x;
-                    let tx_sz = ctx.lf_tx_sz(plane, row, col, sub_x, sub_y);
-                    let tx_dim = if pass == 0 {
-                        usize::from(t::TX_WIDTH[usize::from(tx_sz)])
+                } else {
+                    let mut r0 = row_step;
+                    while r0 < max_r0 {
+                        let yp = (r0 * MI_SIZE) >> sub_y;
+                        let row_base = yp * stride;
+                        let mr = &ctx.mi[r0 * mc..(r0 + 1) * mc];
+                        let pmr = &ctx.mi[(r0 - row_step) * mc..(r0 - row_step + 1) * mc];
+                        let mut c0 = 0usize;
+                        let mut run_fl = 0u8;
+                        let mut run_xp = 0usize;
+                        let mut run_len = 0usize;
+                        while c0 < max_c0 {
+                            let xp = (c0 * MI_SIZE) >> sub_x;
+                            let txi = get_tx(mr, c0);
+                            let tw = usize::from(t::TX_WIDTH[txi]);
+                            let th = usize::from(t::TX_HEIGHT[txi]);
+                            let adv_c = tw - (xp & (tw - 1));
+                            if (yp & (th - 1)) != 0 {
+                                if run_fl != 0 {
+                                    flush_lpf_h_u8(
+                                        buf,
+                                        row_base + run_xp,
+                                        stride,
+                                        run_len,
+                                        mk(run_fl),
+                                        ctx.simd,
+                                    );
+                                    run_fl = 0;
+                                }
+                                c0 += (adv_c >> 2) << sub_x;
+                                continue;
+                            }
+                            let ptxi = get_tx(pmr, c0);
+                            let ptw = usize::from(t::TX_WIDTH[ptxi]);
+                            let pth = usize::from(t::TX_HEIGHT[ptxi]);
+                            let adv_p = ptw - (xp & (ptw - 1));
+                            let rem_steps = (max_c0 - c0).div_ceil(col_step);
+                            let steps = (adv_c.min(adv_p) >> 2).min(rem_steps);
+                            let span = steps * MI_SIZE;
+                            let fl = lpf_filter_len(pth.min(th), is_chroma);
+                            if run_fl == fl {
+                                run_len += span;
+                            } else {
+                                if run_fl != 0 {
+                                    flush_lpf_h_u8(
+                                        buf,
+                                        row_base + run_xp,
+                                        stride,
+                                        run_len,
+                                        mk(run_fl),
+                                        ctx.simd,
+                                    );
+                                }
+                                run_fl = fl;
+                                run_xp = xp;
+                                run_len = span;
+                            }
+                            c0 += steps * col_step;
+                        }
+                        if run_fl != 0 {
+                            flush_lpf_h_u8(
+                                buf,
+                                row_base + run_xp,
+                                stride,
+                                run_len,
+                                mk(run_fl),
+                                ctx.simd,
+                            );
+                        }
+                        r0 += row_step;
+                    }
+                }
+                continue;
+            }
+
+            let (dx, dy) = if pass == 0 { (1usize, 0usize) } else { (0, 1) };
+            let edge_info = |r0: usize, c0: usize| -> (Option<LpfEdgeU8>, usize) {
+                let row = r0 | sub_y;
+                let col = c0 | sub_x;
+                let xp = (c0 * MI_SIZE) >> sub_x;
+                let yp = (r0 * MI_SIZE) >> sub_y;
+                let tx_sz = ctx.lf_tx_sz(plane, row, col, sub_x, sub_y);
+                let txi = usize::from(tx_sz);
+                let tx_w = usize::from(t::TX_WIDTH[txi]);
+                let tx_dim = if pass == 0 {
+                    tx_w
+                } else {
+                    usize::from(t::TX_HEIGHT[txi])
+                };
+                let coord = if pass == 0 { xp } else { yp };
+                if (coord & (tx_dim - 1)) != 0 {
+                    return (None, tx_w);
+                }
+                let idx = row * mc + col;
+                let m = ctx.mi[idx];
+                let do_edge =
+                    if all_intra || (m.flags & MI_FLAG_SKIP) == 0 || ctx.ref0(idx) <= INTRA_FRAME {
+                        true
                     } else {
-                        usize::from(t::TX_HEIGHT[usize::from(tx_sz)])
-                    };
-                    let coord = if pass == 0 { xp } else { yp };
-                    if (coord & (tx_dim - 1)) == 0 {
-                        let idx = row * fh.mi_cols + col;
-                        let m = ctx.mi[idx];
                         let plane_sz = get_plane_residual_size(m.mi_size, plane, sx, sy);
                         let blk_dim = if pass == 0 {
                             usize::from(t::NUM_4X4_BLOCKS_WIDE[usize::from(plane_sz)]) * MI_SIZE
                         } else {
                             usize::from(t::NUM_4X4_BLOCKS_HIGH[usize::from(plane_sz)]) * MI_SIZE
                         };
-                        let is_blk_edge = (coord & (blk_dim - 1)) == 0;
-                        let skip = (m.flags & MI_FLAG_SKIP) != 0;
-                        let is_intra = ctx.ref0(idx) <= INTRA_FRAME;
-                        if is_blk_edge || !skip || is_intra {
-                            let prev_row = row - (dy << sub_y);
-                            let prev_col = col - (dx << sub_x);
-                            let (mut lvl, mut limit, mut blimit, mut thresh) =
-                                ctx.adaptive_strength(row, col, plane, pass);
-                            if lvl == 0 {
-                                (lvl, limit, blimit, thresh) =
-                                    ctx.adaptive_strength(prev_row, prev_col, plane, pass);
+                        (coord & (blk_dim - 1)) == 0
+                    };
+                if !do_edge {
+                    return (None, tx_w);
+                }
+                let prev_row = row - (dy << sub_y);
+                let prev_col = col - (dx << sub_x);
+                let (mut lvl, mut limit, mut blimit, mut thresh) = if use_intra_lut {
+                    intra_lut[usize::from(m.seg_id) & 7]
+                } else {
+                    ctx.adaptive_strength(row, col, plane, pass)
+                };
+                if lvl == 0 {
+                    (lvl, limit, blimit, thresh) = if use_intra_lut {
+                        intra_lut[usize::from(ctx.mi[prev_row * mc + prev_col].seg_id) & 7]
+                    } else {
+                        ctx.adaptive_strength(prev_row, prev_col, plane, pass)
+                    };
+                }
+                if lvl <= 0 {
+                    return (None, tx_w);
+                }
+                let prev_tx = usize::from(ctx.lf_tx_sz(plane, prev_row, prev_col, sub_x, sub_y));
+                let prev_dim = if pass == 0 {
+                    usize::from(t::TX_WIDTH[prev_tx])
+                } else {
+                    usize::from(t::TX_HEIGHT[prev_tx])
+                };
+                let fl = lpf_filter_len(prev_dim.min(tx_dim), is_chroma);
+                (
+                    Some(LpfEdgeU8 {
+                        limit: limit as u8,
+                        blimit: blimit as u8,
+                        thresh: thresh as u8,
+                        filter_len: fl,
+                    }),
+                    tx_w,
+                )
+            };
+
+            if let Samples::Eight(buf) = samples {
+                if pass == 0 {
+                    let mut r0 = 0usize;
+                    while r0 < max_r0 {
+                        let r1 = r0 + row_step;
+                        let has_r1 = ctx.simd && r1 < max_r0;
+                        let yp0 = (r0 * MI_SIZE) >> sub_y;
+                        if has_r1 {
+                            let yp1 = yp0 + MI_SIZE;
+                            let mut c0 = col_step;
+                            while c0 < max_c0 {
+                                let xp = (c0 * MI_SIZE) >> sub_x;
+                                let (e0, tw0) = edge_info(r0, c0);
+                                let (e1, tw1) = edge_info(r1, c0);
+                                match (e0, e1) {
+                                    (Some(a), Some(b)) if a == b => {
+                                        flush_lpf_v_u8(buf, yp0 * stride + xp, stride, 8, a, true);
+                                    }
+                                    _ => {
+                                        if let Some(a) = e0 {
+                                            flush_lpf_v_u8(
+                                                buf,
+                                                yp0 * stride + xp,
+                                                stride,
+                                                4,
+                                                a,
+                                                true,
+                                            );
+                                        }
+                                        if let Some(b) = e1 {
+                                            flush_lpf_v_u8(
+                                                buf,
+                                                yp1 * stride + xp,
+                                                stride,
+                                                4,
+                                                b,
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
+                                let adv0 = tw0 - (xp & (tw0 - 1));
+                                let adv1 = tw1 - (xp & (tw1 - 1));
+                                c0 += (adv0.min(adv1) >> 2) << sub_x;
                             }
-                            if lvl > 0 {
-                                let prev_tx = ctx.lf_tx_sz(plane, prev_row, prev_col, sub_x, sub_y);
-                                let prev_dim = if pass == 0 {
-                                    usize::from(t::TX_WIDTH[usize::from(prev_tx)])
+                            r0 += 2 * row_step;
+                        } else {
+                            let mut c0 = col_step;
+                            while c0 < max_c0 {
+                                let xp = (c0 * MI_SIZE) >> sub_x;
+                                let (e0, tw0) = edge_info(r0, c0);
+                                if let Some(a) = e0 {
+                                    flush_lpf_v_u8(buf, yp0 * stride + xp, stride, 4, a, ctx.simd);
+                                }
+                                let adv = tw0 - (xp & (tw0 - 1));
+                                c0 += (adv >> 2) << sub_x;
+                            }
+                            r0 += row_step;
+                        }
+                    }
+                } else {
+                    let mut r0 = row_step;
+                    while r0 < max_r0 {
+                        let yp = (r0 * MI_SIZE) >> sub_y;
+                        let row_base = yp * stride;
+                        let mut c0 = 0usize;
+                        let mut run_edge: Option<LpfEdgeU8> = None;
+                        let mut run_xp = 0usize;
+                        let mut run_len = 0usize;
+                        while c0 < max_c0 {
+                            let xp = (c0 * MI_SIZE) >> sub_x;
+                            let (e, tw) = edge_info(r0, c0);
+                            if let Some(cur) = e {
+                                if run_edge == Some(cur) {
+                                    run_len += MI_SIZE;
                                 } else {
-                                    usize::from(t::TX_HEIGHT[usize::from(prev_tx)])
-                                };
-                                let base_sz = prev_dim.min(tx_dim);
-                                let filter_size = if plane == 0 {
-                                    base_sz.min(16)
+                                    if let Some(prev) = run_edge {
+                                        flush_lpf_h_u8(
+                                            buf,
+                                            row_base + run_xp,
+                                            stride,
+                                            run_len,
+                                            prev,
+                                            ctx.simd,
+                                        );
+                                    }
+                                    run_edge = Some(cur);
+                                    run_xp = xp;
+                                    run_len = MI_SIZE;
+                                }
+                                c0 += col_step;
+                            } else {
+                                if let Some(prev) = run_edge.take() {
+                                    flush_lpf_h_u8(
+                                        buf,
+                                        row_base + run_xp,
+                                        stride,
+                                        run_len,
+                                        prev,
+                                        ctx.simd,
+                                    );
+                                }
+                                let tx_sz =
+                                    ctx.lf_tx_sz(plane, r0 | sub_y, c0 | sub_x, sub_x, sub_y);
+                                let tx_h = usize::from(t::TX_HEIGHT[usize::from(tx_sz)]);
+                                if (yp & (tx_h - 1)) != 0 {
+                                    let adv = tw - (xp & (tw - 1));
+                                    c0 += (adv >> 2) << sub_x;
                                 } else {
-                                    base_sz.min(8)
-                                };
-                                let sp = SampleFilterParams {
-                                    is_chroma: plane > 0,
-                                    bit_depth: bd,
-                                    limit,
-                                    blimit,
-                                    thresh,
-                                    filter_size,
-                                    step,
-                                };
-                                let base0 = (yp * stride + xp) as isize;
-                                for k in 0..MI_SIZE as isize {
-                                    filter_sample(samples, base0 + k * along, &sp);
+                                    c0 += col_step;
                                 }
                             }
                         }
+                        if let Some(prev) = run_edge {
+                            flush_lpf_h_u8(buf, row_base + run_xp, stride, run_len, prev, ctx.simd);
+                        }
+                        r0 += row_step;
                     }
-                    c0 += col_step;
+                }
+                continue;
+            }
+
+            let step = if pass == 0 { 1isize } else { stride_i };
+            let along = if pass == 0 { stride_i } else { 1isize };
+            let mut r0 = if pass == 1 { row_step } else { 0 };
+            while r0 < max_r0 {
+                let yp = (r0 * MI_SIZE) >> sub_y;
+                let mut c0 = if pass == 0 { col_step } else { 0 };
+                while c0 < max_c0 {
+                    let xp = (c0 * MI_SIZE) >> sub_x;
+                    let (e, tw) = edge_info(r0, c0);
+                    if let Some(cur) = e {
+                        let filter_size = if cur.filter_len == 6 {
+                            8
+                        } else {
+                            usize::from(cur.filter_len)
+                        };
+                        let sp = SampleFilterParams {
+                            is_chroma,
+                            bit_depth: bd,
+                            limit: i32::from(cur.limit),
+                            blimit: i32::from(cur.blimit),
+                            thresh: i32::from(cur.thresh),
+                            filter_size,
+                            step,
+                        };
+                        let base0 = (yp * stride + xp) as isize;
+                        for k in 0..MI_SIZE as isize {
+                            filter_sample(samples, base0 + k * along, &sp);
+                        }
+                    }
+                    if pass == 0 {
+                        let adv = tw - (xp & (tw - 1));
+                        c0 += (adv >> 2) << sub_x;
+                    } else {
+                        c0 += col_step;
+                    }
                 }
                 r0 += row_step;
             }
@@ -506,6 +1073,7 @@ struct CdefBlockParams {
     damping: i32,
     dir: usize,
     coeff_shift: u32,
+    simd: bool,
 }
 
 fn cdef_filter_block(src: &Samples, dst: &mut Samples, p: &CdefBlockParams) {
@@ -543,12 +1111,47 @@ fn cdef_filter_block(src: &Samples, dst: &mut Samples, p: &CdefBlockParams) {
         [off(dir_s0, 1), off(dir_s1, 1)],
     ];
 
-    // Stage the (w+4)x(h+4) neighborhood into a 12x12 tile (-1 = out of bounds).
-    let mut pad = [-1i16; 144];
+    #[cfg(not(feature = "simd"))]
+    let _ = p.simd;
     let interior = p.x0 >= 2
         && p.y0 >= 2
         && (p.x0 + p.w + 2) as isize <= p.lim_x
         && (p.y0 + p.h + 2) as isize <= p.lim_y;
+    #[cfg(feature = "simd")]
+    if interior
+        && p.simd
+        && (0..=255).contains(&p.pri_str)
+        && (0..=255).contains(&p.sec_str)
+        && let (Samples::Eight(s), Samples::Eight(d)) = (src, &mut *dst)
+    {
+        let pair =
+            |dir: usize, k: usize| (t::CDEF_DIRECTIONS[dir][k][0], t::CDEF_DIRECTIONS[dir][k][1]);
+        libimg_simd::av1_cdef_filter_interior_u8(
+            s,
+            d,
+            p.stride,
+            p.y0 * p.stride + p.x0,
+            &libimg_simd::Av1CdefParams {
+                w: p.w as u8,
+                h: p.h as u8,
+                pri_str: p.pri_str as u8,
+                sec_str: p.sec_str as u8,
+                pri_adj: pri_adj.min(31) as u8,
+                sec_adj: sec_adj.min(31) as u8,
+                pri_taps: [pri_taps[0] as i8, pri_taps[1] as i8],
+                sec_taps: [sec_taps[0] as i8, sec_taps[1] as i8],
+                pri_offs: [pair(dir_p, 0), pair(dir_p, 1)],
+                sec_offs: [
+                    [pair(dir_s0, 0), pair(dir_s1, 0)],
+                    [pair(dir_s0, 1), pair(dir_s1, 1)],
+                ],
+            },
+        );
+        return;
+    }
+
+    // Stage the (w+4)x(h+4) neighborhood into a 12x12 tile (-1 = out of bounds).
+    let mut pad = [-1i16; 144];
     let pw = p.w + 4;
     let ph = p.h + 4;
     if interior {
@@ -661,6 +1264,7 @@ pub(super) fn apply_cdef(
     mi: &[MiBase],
     cdef_idx: &[i8],
     live: &mut LiveBudget<'_>,
+    simd: bool,
 ) -> ImgResult<FramePlanes> {
     let mut out = curr.clone_budgeted(live)?;
     let sx = usize::from(seq.color.subsampling_x);
@@ -730,6 +1334,7 @@ pub(super) fn apply_cdef(
                                 damping: y_damp,
                                 dir,
                                 coeff_shift,
+                                simd,
                             },
                         );
                         if seq.color.num_planes > 1 && (uv_pri != 0 || uv_sec != 0) {
@@ -751,6 +1356,7 @@ pub(super) fn apply_cdef(
                                 damping: uv_damp,
                                 dir: uv_dir,
                                 coeff_shift,
+                                simd,
                             };
                             cdef_filter_block(&curr.u, &mut out.u, &bp);
                             cdef_filter_block(&curr.v, &mut out.v, &bp);

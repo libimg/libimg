@@ -1230,3 +1230,484 @@ pub fn exr_dwa_idct_8x8_f16(src: &[u16; 64], dst: &mut [f32; 64]) {
     }
     scalar::exr_dwa_idct_8x8_f16(src, dst);
 }
+
+/// Apply RFC 6386 §14.4 VP8 4x4 inverse DCT and saturating add onto `dst` (`stride` bytes
+/// per row; no-op when `stride < 4` or `dst.len() < 3 * stride + 4`).
+#[inline]
+pub fn vp8_idct_4x4_add(dst: &mut [u8], stride: usize, coeffs: &[i32; 16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::vp8_idct_4x4_add_avx2(dst, stride, coeffs) };
+            return;
+        }
+    }
+    scalar::vp8_idct_4x4_add(dst, stride, coeffs);
+}
+
+/// Upsample one VP8 YUV420 row (centered 9:3:3:1 triangle filter, 3:1 borders) and convert
+/// to interleaved RGB8 using 14-bit ITU-R BT.601 limited-range fixed-point.
+/// No-op when `y` is empty, any chroma slice is shorter than `y.len().div_ceil(2)`, or
+/// `out.len() < y.len() * 3`.
+#[inline]
+pub fn vp8_upsample_yuv_row_rgb(
+    y: &[u8],
+    u_near: &[u8],
+    u_far: &[u8],
+    v_near: &[u8],
+    v_far: &[u8],
+    out: &mut [u8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::vp8_upsample_yuv_row_avx2::<3>(
+                    y, u_near, u_far, v_near, v_far, out, false,
+                )
+            };
+            return;
+        }
+    }
+    scalar::vp8_upsample_yuv_row_rgb(y, u_near, u_far, v_near, v_far, out);
+}
+
+/// Same as [`vp8_upsample_yuv_row_rgb`], writing interleaved RGBA8 (`255` alpha unless
+/// `preserve_alpha` is `true`, in which case existing alpha bytes are kept).
+#[inline]
+pub fn vp8_upsample_yuv_row_rgba(
+    y: &[u8],
+    u_near: &[u8],
+    u_far: &[u8],
+    v_near: &[u8],
+    v_far: &[u8],
+    out: &mut [u8],
+    preserve_alpha: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::vp8_upsample_yuv_row_avx2::<4>(
+                    y,
+                    u_near,
+                    u_far,
+                    v_near,
+                    v_far,
+                    out,
+                    preserve_alpha,
+                )
+            };
+            return;
+        }
+    }
+    scalar::vp8_upsample_yuv_row_rgba(y, u_near, u_far, v_near, v_far, out, preserve_alpha);
+}
+
+/// Apply the OpenEXR PIZ 14-bit inverse 2D Haar wavelet step across all complete
+/// contiguous `2x2` quads (`ox1 = 1, ox2 = 2`) in `row0` and `row1`.
+#[inline]
+pub fn exr_piz_wdec14_rows_p1(row0: &mut [u16], row1: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::exr_piz_wdec14_rows_p1_avx2(row0, row1) };
+            return;
+        }
+    }
+    scalar::exr_piz_wdec14_rows_p1(row0, row1);
+}
+
+/// Apply the OpenEXR PIZ 14-bit inverse 2D Haar wavelet step across all complete
+/// stride-2 quads (`ox1 = 2, ox2 = 4`, indices `0` and `2` of each 4-word group)
+/// in `row0` and `row1`, leaving odd indices untouched.
+#[inline]
+pub fn exr_piz_wdec14_rows_p2(row0: &mut [u16], row1: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::exr_piz_wdec14_rows_p2_avx2(row0, row1) };
+            return;
+        }
+    }
+    scalar::exr_piz_wdec14_rows_p2(row0, row1);
+}
+
+/// Map `n = min(r.len(), g.len(), b.len(), dst.len())` planar `u16` indices through
+/// `lut_f32` (out-of-range indices map to `0`) and pack native-endian `RGBA_F32` with
+/// alpha `1.0`.
+#[inline]
+pub fn exr_piz_pack_rgb_lut_f32(
+    r: &[u16],
+    g: &[u16],
+    b: &[u16],
+    lut_f32: &[u32],
+    dst: &mut [[u8; 16]],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::exr_piz_pack_rgb_lut_f32_avx2(r, g, b, lut_f32, dst) };
+            return;
+        }
+    }
+    scalar::exr_piz_pack_rgb_lut_f32(r, g, b, lut_f32, dst);
+}
+
+/// Run OpenEXR DWA 8x8 inverse DCT (or DC-only scale where `is_dc[c]` is `true`) on a
+/// 3-channel Y'CbCr binary16 block, apply inverse BT.709 CSC, round to binary16, map
+/// through `lut` (binary16→binary16), convert to binary32, and store interleaved
+/// native-endian `RGBA_F32` (alpha `1.0`) into `dst` (`dst_stride` bytes per row; no-op
+/// when `dst_stride < 128` or `dst.len() < 7 * dst_stride + 128`).
+#[inline]
+pub fn exr_dwa_idct_csc_lut_rgba_8x8(
+    raw: &[[u16; 64]; 3],
+    is_dc: [bool; 3],
+    lut: &[u16; 65536],
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX2 and F16C runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::exr_dwa_idct_csc_lut_rgba_8x8_avx2(
+                    raw, is_dc, lut, dst, dst_stride,
+                )
+            };
+            return;
+        }
+    }
+    scalar::exr_dwa_idct_csc_lut_rgba_8x8(raw, is_dc, lut, dst, dst_stride);
+}
+
+// ============================================================================
+// AV1 / AVIF 8-bit decode kernels (AVX2 + bit-exact scalar fallback)
+// ============================================================================
+
+/// 1D inverse transform kind for 8-bit AV1 §7.13 transforms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Av1Tx1d {
+    /// Inverse DCT (`log2` in `2..=6`).
+    Dct,
+    /// Inverse ADST (`log2` in `2..=4`).
+    Adst,
+    /// Inverse identity transform (`log2` in `2..=5`).
+    Idtx,
+}
+
+/// Parameters for [`av1_inv_tx_2d_add_u8`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av1InvTxParams {
+    /// `log2(width)` in `2..=6`.
+    pub log2_w: u8,
+    /// `log2(height)` in `2..=6`.
+    pub log2_h: u8,
+    /// Horizontal (row) 1D inverse transform kind.
+    pub row_kind: Av1Tx1d,
+    /// Vertical (column) 1D inverse transform kind.
+    pub col_kind: Av1Tx1d,
+    /// Flip reconstructed residuals vertically (`FLIPADST` column).
+    pub flip_ud: bool,
+    /// Flip reconstructed residuals horizontally (`FLIPADST` row).
+    pub flip_lr: bool,
+    /// AV1 `Transform_Row_Shift` (`0`, `1`, or `2`).
+    pub row_shift: u8,
+    /// One past the highest non-zero coefficient row (`0..=min(32, h)`).
+    pub max_nz_row: u8,
+    /// One past the highest non-zero coefficient column (`0..=min(32, w)`).
+    pub max_nz_col: u8,
+}
+
+/// Matrix and range coefficients for bit-exact 8-bit AV1 Y'CbCr → RGB conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Av1Yuv8Params {
+    /// Luma offset (`0.0` full range, `16.0` limited range).
+    pub y_off: f32,
+    /// Luma scale (`1.0 / 255.0` or `1.0 / 219.0`).
+    pub y_scale: f32,
+    /// Chroma midpoint (`128.0`).
+    pub c_mid: f32,
+    /// Chroma scale (`1.0 / 255.0` or `1.0 / 224.0`).
+    pub c_scale: f32,
+    /// `2.0 * (1.0 - kr)`.
+    pub k_rcr: f32,
+    /// `2.0 * (1.0 - kb)`.
+    pub k_bcb: f32,
+    /// `2.0 * kb * (1.0 - kb) / kg`.
+    pub k_gcb: f32,
+    /// `2.0 * kr * (1.0 - kr) / kg`.
+    pub k_gcr: f32,
+}
+
+/// Parameters for 8-bit AV1 §7.14 deblocking loop-filter edge kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av1LpfParams {
+    /// Interior difference limit.
+    pub limit: u8,
+    /// Boundary difference limit.
+    pub blimit: u8,
+    /// High-edge-variance threshold.
+    pub thresh: u8,
+    /// Effective filter length: `4`, `6` (chroma wide), `8`, or `16`.
+    pub filter_len: u8,
+}
+
+/// Parameters for [`av1_cdef_filter_interior_u8`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av1CdefParams {
+    /// Block width (`4` or `8`).
+    pub w: u8,
+    /// Block height (`4` or `8`).
+    pub h: u8,
+    /// Primary filter strength (`0..=255`).
+    pub pri_str: u8,
+    /// Secondary filter strength (`0..=255`).
+    pub sec_str: u8,
+    /// Primary damping shift (`max(0, damping - floor_log2(pri_str))`).
+    pub pri_adj: u8,
+    /// Secondary damping shift (`max(0, damping - floor_log2(sec_str))`).
+    pub sec_adj: u8,
+    /// Primary tap weights (`CDEF_PRI_TAPS[tap_set]`).
+    pub pri_taps: [i8; 2],
+    /// Secondary tap weights (`CDEF_SEC_TAPS[tap_set]`).
+    pub sec_taps: [i8; 2],
+    /// Primary `(dy, dx)` offsets with `|dy|, |dx| <= 2`.
+    pub pri_offs: [(i8, i8); 2],
+    /// Secondary `(dy, dx)` offsets (`[k][0..2]`) with `|dy|, |dx| <= 2`.
+    pub sec_offs: [[(i8, i8); 2]; 2],
+}
+
+/// Smooth intra-prediction variant for [`av1_intra_smooth_u8`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Av1SmoothMode {
+    /// `SMOOTH_PRED` (both horizontal and vertical weights).
+    Both,
+    /// `SMOOTH_V_PRED` (vertical weights only).
+    Vert,
+    /// `SMOOTH_H_PRED` (horizontal weights only).
+    Horiz,
+}
+
+/// Returns `true` when runtime-detected hardware SIMD (AVX2 on `x86_64`) is available
+/// for the 8-bit AV1 decode kernels.
+#[inline]
+#[must_use]
+pub fn has_hw_av1() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Add a constant signed residual `dc` (saturated to `0..=255`) to a `w × h` 8-bit block
+/// in `dst` (`stride` bytes per row). No-op if `w == 0`, `h == 0`, `dc == 0`, or bounds
+/// are insufficient.
+#[inline]
+pub fn av1_add_dc_u8(dst: &mut [u8], stride: usize, w: usize, h: usize, dc: i16) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::av1_add_dc_u8_avx2(dst, stride, w, h, dc) };
+            return;
+        }
+    }
+    scalar::av1_add_dc_u8(dst, stride, w, h, dc);
+}
+
+/// Run an 8-bit AV1 §7.13 2D inverse transform on row-major dequantized (and already
+/// rectangular-scaled) `i16` coefficients (`max_nz_row × min(32, w)`) and add the
+/// rounded residuals `(v + 8) >> 4` (clamped to `0..=255`) into `dst`.
+///
+/// No-op on invalid transform parameters or insufficient slice bounds.
+#[inline]
+pub fn av1_inv_tx_2d_add_u8(
+    coeffs: &[i16],
+    scratch: &mut [i16; 4096],
+    dst: &mut [u8],
+    stride: usize,
+    p: Av1InvTxParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_inv_tx_2d_add_u8_avx2(coeffs, scratch, dst, stride, p)
+            };
+            return;
+        }
+    }
+    scalar::av1_inv_tx_2d_add_u8(coeffs, scratch, dst, stride, p);
+}
+
+/// Convert one row of 8-bit planar Y'CbCr to interleaved `RGB8` using exact non-FMA
+/// IEEE-754 `f32` arithmetic matching `(v.clamp(0.0, 1.0) * 255.0).round() as u8`.
+///
+/// When `sx1` is `true`, chroma is horizontally subsampled 2:1 (`u[x >> 1]`, `v[x >> 1]`).
+#[inline]
+pub fn av1_yuv8_to_rgb_row(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    out: &mut [[u8; 3]],
+    sx1: bool,
+    p: &Av1Yuv8Params,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::av1_yuv8_to_rgb_row_avx2(y, u, v, out, sx1, p) };
+            return;
+        }
+    }
+    scalar::av1_yuv8_to_rgb_row(y, u, v, out, sx1, p);
+}
+
+/// Apply the 8-bit AV1 §7.14 deblocking loop filter along `count` contiguous pixels of a
+/// horizontal edge (`q0` at `base + k`, `step = stride`). No-op on invalid `filter_len`
+/// or insufficient slice bounds.
+#[inline]
+pub fn av1_lpf_h_edge_u8(
+    plane: &mut [u8],
+    base: usize,
+    stride: usize,
+    count: usize,
+    p: Av1LpfParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::av1_lpf_h_edge_u8_avx2(plane, base, stride, count, p) };
+            return;
+        }
+    }
+    scalar::av1_lpf_h_edge_u8(plane, base, stride, count, p);
+}
+
+/// Apply the 8-bit AV1 §7.14 deblocking loop filter along `count` contiguous rows of a
+/// vertical edge (`q0` at `base + k * stride`, `step = 1`). No-op on invalid `filter_len`
+/// or insufficient slice bounds.
+#[inline]
+pub fn av1_lpf_v_edge_u8(
+    plane: &mut [u8],
+    base: usize,
+    stride: usize,
+    count: usize,
+    p: Av1LpfParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::av1_lpf_v_edge_u8_avx2(plane, base, stride, count, p) };
+            return;
+        }
+    }
+    scalar::av1_lpf_v_edge_u8(plane, base, stride, count, p);
+}
+
+/// Apply the 8-bit AV1 §7.15 CDEF filter to an interior `w × h` block (`w, h` in `{4, 8}`)
+/// whose 2-pixel border on all four sides lies within `src`. No-op on invalid parameters
+/// or insufficient slice bounds.
+#[inline]
+pub fn av1_cdef_filter_interior_u8(
+    src: &[u8],
+    dst: &mut [u8],
+    stride: usize,
+    base: usize,
+    p: &Av1CdefParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_cdef_filter_interior_u8_avx2(src, dst, stride, base, p)
+            };
+            return;
+        }
+    }
+    scalar::av1_cdef_filter_interior_u8(src, dst, stride, base, p);
+}
+
+/// Compute 8-bit AV1 §7.11.2.6 smooth intra prediction (`above.len() × left.len()`) into
+/// `dst`. No-op on empty slices, mismatched weight lengths, or insufficient `dst` bounds.
+#[inline]
+pub fn av1_intra_smooth_u8(
+    dst: &mut [u8],
+    stride: usize,
+    above: &[u8],
+    left: &[u8],
+    wx: &[u8],
+    wy: &[u8],
+    mode: Av1SmoothMode,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_intra_smooth_u8_avx2(
+                    dst, stride, above, left, wx, wy, mode,
+                )
+            };
+            return;
+        }
+    }
+    scalar::av1_intra_smooth_u8(dst, stride, above, left, wx, wy, mode);
+}
+
+/// Compute 8-bit AV1 §7.11.2.2 Paeth intra prediction (`above.len() × left.len()`) into
+/// `dst`. No-op on empty slices or insufficient `dst` bounds.
+#[inline]
+pub fn av1_intra_paeth_u8(dst: &mut [u8], stride: usize, above: &[u8], left: &[u8], tl: u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::av1_intra_paeth_u8_avx2(dst, stride, above, left, tl) };
+            return;
+        }
+    }
+    scalar::av1_intra_paeth_u8(dst, stride, above, left, tl);
+}
+
+/// Evaluate one 4-symbol AV1 §8.2.6 CDF lookup (`[c0, c1, c2, c3, count]`) against the
+/// low 16 bits of `range` and `val`, returning `(sym, prev, cur)`, and adapt `cdf[0..3]`
+/// and `cdf[4]` when `UPDATE` is `true` (leaving `cdf[3]` untouched).
+///
+/// Uses compile-time baseline SSE2 on `x86_64` (`#[cfg(target_feature = "sse2")]`) so the
+/// caller can inline the 4-lane arithmetic without a cross-target-feature call; performs
+/// no bitstream reading or allocation.
+#[inline(always)]
+pub fn av1_cdf4_step<const UPDATE: bool>(
+    cdf: &mut [u16; 5],
+    range: u32,
+    val: u32,
+) -> (usize, u32, u32) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        x86_64::codec_kernels::av1_cdf4_step_sse2::<UPDATE>(cdf, range, val)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        scalar::av1_cdf4_step::<UPDATE>(cdf, range, val)
+    }
+}

@@ -719,6 +719,7 @@ pub(in crate::avif_codec) struct Decoder {
     ref_meta: [RefSlotMeta; NUM_REF_FRAMES],
     pending: Option<FrameWork>,
     total_bytes: u64,
+    simd: bool,
 }
 
 impl Decoder {
@@ -729,7 +730,14 @@ impl Decoder {
             ref_meta: [RefSlotMeta::default(); NUM_REF_FRAMES],
             pending: None,
             total_bytes: 0,
+            simd: false,
         }
+    }
+
+    /// Enable or disable runtime-detected `libimg-simd` 8-bit AV1 decode kernels.
+    #[inline]
+    pub(in crate::avif_codec) fn set_simd(&mut self, simd: bool) {
+        self.simd = simd;
     }
 
     /// Construct a decoder initialized from an `av1C` `AV1CodecConfigurationRecord`.
@@ -1152,6 +1160,7 @@ impl Decoder {
                     data: tile_data,
                     cdfs: &mut tile_cdfs,
                     buf: &mut buf,
+                    simd: self.simd,
                 })?;
             }
             if need_cdf_save && tile_num == fw.fh.context_update_tile_id {
@@ -1193,6 +1202,7 @@ impl Decoder {
                     mi: fw.mi.as_slice(),
                     inter_mi: &fw.inter_mi,
                     delta_lfs: &fw.delta_lfs,
+                    simd: self.simd,
                 },
             );
         }
@@ -1218,6 +1228,7 @@ impl Decoder {
                 fw.mi.as_slice(),
                 &fw.cdef_idx,
                 live,
+                self.simd,
             )?)
         } else {
             None

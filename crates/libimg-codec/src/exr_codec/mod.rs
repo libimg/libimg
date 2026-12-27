@@ -1579,18 +1579,25 @@ fn decode_one_block(
             Ok(())
         }
         Compression::Dwaa | Compression::Dwab => {
-            live.ensure_len(&mut scratch.block, expected_len, 0)?;
-            let dst = &mut scratch.block[..expected_len];
-            decompress_dwa(
+            let direct = decompress_dwa(
                 payload,
                 &header.channels,
-                bp.bw,
-                bp.bh,
+                mode,
+                clip,
                 row_stride,
-                dst,
-                (&mut scratch.dwa, live),
+                out,
+                (&mut scratch.dwa, &mut scratch.block, live),
             )?;
-            blit_block_le(dst, row_stride, mode, clip, out, live.simd);
+            if !direct {
+                blit_block_le(
+                    &scratch.block[..expected_len],
+                    row_stride,
+                    mode,
+                    clip,
+                    out,
+                    live.simd,
+                );
+            }
             Ok(())
         }
     }

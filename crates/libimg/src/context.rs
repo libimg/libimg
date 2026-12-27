@@ -950,12 +950,28 @@ impl ImgContext {
     pub fn decode_bytes_as(&self, src: &[u8], format: CodecFormat) -> ImgResult<DecodedImage> {
         #[cfg(all(
             feature = "simd",
-            any(feature = "dng", feature = "raw", feature = "png", feature = "ico")
+            any(
+                feature = "dng",
+                feature = "raw",
+                feature = "png",
+                feature = "ico",
+                feature = "jpeg",
+                feature = "webp",
+                feature = "exr",
+                feature = "avif",
+            )
         ))]
         if self.simd_enabled()
             && matches!(
                 format,
-                CodecFormat::Dng | CodecFormat::Raw | CodecFormat::Png | CodecFormat::Ico
+                CodecFormat::Dng
+                    | CodecFormat::Raw
+                    | CodecFormat::Png
+                    | CodecFormat::Ico
+                    | CodecFormat::Jpeg
+                    | CodecFormat::Webp
+                    | CodecFormat::Exr
+                    | CodecFormat::Avif
             )
         {
             return PreflightedBytes::check(src, &self.budget)?
@@ -999,7 +1015,10 @@ impl ImgContext {
     /// Decode all frames or pages (`GIF`, `APNG`/`PNG`, `WebP`, `AVIF`/`avis`, multi-page `TIFF`)
     /// from `src` under `self.budget`.
     pub fn decode_frames(&self, src: &[u8]) -> ImgResult<libimg_codec::ImageSequence> {
-        #[cfg(all(feature = "simd", feature = "png"))]
+        #[cfg(all(
+            feature = "simd",
+            any(feature = "png", feature = "webp", feature = "avif")
+        ))]
         if self.simd_enabled() {
             return libimg_codec::sequence::decode_frames_with_simd(src, &self.budget, true);
         }
@@ -1011,6 +1030,17 @@ impl ImgContext {
         &self,
         source: &S,
     ) -> ImgResult<(libimg_codec::ImageSequence, libimg_io::IoSnapshot)> {
+        #[cfg(all(
+            feature = "simd",
+            any(feature = "png", feature = "webp", feature = "avif")
+        ))]
+        if self.simd_enabled() {
+            return libimg_codec::sequence::decode_frames_source_with_simd(
+                source,
+                &self.budget,
+                true,
+            );
+        }
         libimg_codec::decode_frames_source(source, &self.budget)
     }
 

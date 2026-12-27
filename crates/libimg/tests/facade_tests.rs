@@ -1285,3 +1285,164 @@ fn img_context_lazy_cow_registries_isolate_mutations_and_bypass_fast_path() {
     };
     assert!(libimg::ImgContext::new(bad_budget).is_err());
 }
+
+#[test]
+fn simd_decode_forwarding_matches_safe_across_entrypoints_and_odd_dims() {
+    use libimg::codec::{
+        ExrCompression, ExrEncodeOptions, ImageFrame, ImageSequence, encode_exr_with_options,
+        encode_frames,
+    };
+    use libimg::io::{SliceSource, StreamSource};
+
+    let budget = ResourceBudget::default();
+    let safe_ctx = libimg::ImgContext::new(budget.clone())
+        .unwrap()
+        .with_simd_enabled(false);
+    let simd_ctx = libimg::ImgContext::new(budget)
+        .unwrap()
+        .with_simd_enabled(true);
+    assert!(!safe_ctx.simd_enabled());
+    assert_eq!(simd_ctx.simd_enabled(), libimg::CpuBackend::simd_compiled());
+
+    let mk_rgb8 = |w: u32, h: u32, seed: u8| -> DecodedImage {
+        let mut data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.push(((x * 37 + y * 17) as u8).wrapping_add(seed));
+                data.push(((x * 13 + y * 53) as u8).wrapping_add(seed.wrapping_mul(3)));
+                data.push(((x * 71 + y * 29) as u8).wrapping_add(seed.wrapping_mul(7)));
+            }
+        }
+        let spec = ImageSpec::new(w, h, PixelFormat::RGB8).unwrap();
+        DecodedImage::new(spec, DecodeCapabilities::default(), data).unwrap()
+    };
+
+    let check_still = |label: &str, bytes: &[u8], fmt: CodecFormat| {
+        let a_safe = safe_ctx.decode_bytes(bytes).unwrap();
+        let a_simd = simd_ctx.decode_bytes(bytes).unwrap();
+        let b_safe = safe_ctx.decode_bytes_as(bytes, fmt).unwrap();
+        let b_simd = simd_ctx.decode_bytes_as(bytes, fmt).unwrap();
+        let c_safe = safe_ctx.decode_bytes_as_id(bytes, fmt.id()).unwrap();
+        let c_simd = simd_ctx.decode_bytes_as_id(bytes, fmt.id()).unwrap();
+        for (tag, got) in [
+            ("decode_bytes", &a_simd),
+            ("decode_bytes_as(safe)", &b_safe),
+            ("decode_bytes_as(simd)", &b_simd),
+            ("decode_bytes_as_id(safe)", &c_safe),
+            ("decode_bytes_as_id(simd)", &c_simd),
+        ] {
+            assert_eq!(got.spec, a_safe.spec, "{label} {tag}: spec");
+            assert_eq!(got.data, a_safe.data, "{label} {tag}: data");
+        }
+    };
+
+    let check_frames = |label: &str, bytes: &[u8]| {
+        let s_safe = safe_ctx.decode_frames(bytes).unwrap();
+        let s_simd = simd_ctx.decode_frames(bytes).unwrap();
+        let (sl_safe, _) = safe_ctx
+            .decode_frames_source(&SliceSource::new(bytes))
+            .unwrap();
+        let (sl_simd, _) = simd_ctx
+            .decode_frames_source(&SliceSource::new(bytes))
+            .unwrap();
+        let (st_safe, _) = safe_ctx
+            .decode_frames_source(&StreamSource::new(Cursor::new(bytes.to_vec())))
+            .unwrap();
+        let (st_simd, _) = simd_ctx
+            .decode_frames_source(&StreamSource::new(Cursor::new(bytes.to_vec())))
+            .unwrap();
+        for (tag, got) in [
+            ("decode_frames(simd)", &s_simd),
+            ("slice(safe)", &sl_safe),
+            ("slice(simd)", &sl_simd),
+            ("stream(safe)", &st_safe),
+            ("stream(simd)", &st_simd),
+        ] {
+            assert_eq!(got.frames.len(), s_safe.frames.len(), "{label} {tag}: len");
+            for (i, (fg, fr)) in got.frames.iter().zip(&s_safe.frames).enumerate() {
+                assert_eq!(fg.image.spec, fr.image.spec, "{label} {tag} f{i}: spec");
+                assert_eq!(fg.image.data, fr.image.data, "{label} {tag} f{i}: data");
+            }
+        }
+    };
+
+    for (w, h) in [(1u32, 1u32), (3, 5), (19, 13), (37, 29)] {
+        let img = mk_rgb8(w, h, 11);
+        for fmt in [CodecFormat::Jpeg, CodecFormat::Webp] {
+            let enc = safe_ctx.encode_bytes(&img, fmt).unwrap();
+            check_still(&format!("{fmt:?} {w}x{h}"), &enc, fmt);
+        }
+
+        // OpenEXR ZIP and PIZ (RGBA_F32).
+        let mut fdata = Vec::with_capacity((w * h * 16) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                for v in [
+                    (x as f32 + 0.25) / (w as f32),
+                    (y as f32 + 0.5) / (h as f32),
+                    ((x ^ y) as f32) * 0.03125,
+                    1.0f32,
+                ] {
+                    fdata.extend_from_slice(&v.to_ne_bytes());
+                }
+            }
+        }
+        let fspec = ImageSpec::new(w, h, PixelFormat::RGBA_F32).unwrap();
+        for compression in [ExrCompression::Zip, ExrCompression::Piz] {
+            let enc =
+                encode_exr_with_options(&fspec, &fdata, ExrEncodeOptions { compression }).unwrap();
+            check_still(
+                &format!("Exr({compression:?}) {w}x{h}"),
+                &enc,
+                CodecFormat::Exr,
+            );
+        }
+
+        #[cfg(feature = "avif")]
+        {
+            use libimg::codec::{AvifBitDepth, AvifEncodeOptions, encode_avif_with_options};
+            for bit_depth in [AvifBitDepth::Eight, AvifBitDepth::Ten] {
+                let enc = encode_avif_with_options(
+                    &img.spec,
+                    &img.data,
+                    AvifEncodeOptions {
+                        quality: 75.0,
+                        speed: 10,
+                        bit_depth,
+                        ..AvifEncodeOptions::default()
+                    },
+                )
+                .unwrap();
+                check_still(
+                    &format!("Avif({bit_depth:?}) {w}x{h}"),
+                    &enc,
+                    CodecFormat::Avif,
+                );
+            }
+        }
+    }
+
+    // Multi-frame WebP and AVIF (`avis`) through `decode_frames` & `decode_frames_source`.
+    let mut f0 = ImageFrame::new(mk_rgb8(19, 13, 3));
+    f0.delay_ms = 40;
+    let mut f1 = ImageFrame::new(mk_rgb8(19, 13, 97));
+    f1.delay_ms = 60;
+    let seq = ImageSequence::new(19, 13, vec![f0, f1]).unwrap();
+    let webp_anim = encode_frames(&seq, CodecFormat::Webp).unwrap();
+    check_frames("Webp anim 19x13", &webp_anim);
+
+    #[cfg(feature = "avif")]
+    {
+        use libimg::codec::{AvifEncodeOptions, encode_avif_frames_with_options};
+        let avis = encode_avif_frames_with_options(
+            &seq,
+            AvifEncodeOptions {
+                quality: 75.0,
+                speed: 10,
+                ..AvifEncodeOptions::default()
+            },
+        )
+        .unwrap();
+        check_frames("Avif avis 19x13", &avis);
+    }
+}

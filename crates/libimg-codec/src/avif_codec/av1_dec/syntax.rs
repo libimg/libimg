@@ -9,9 +9,9 @@ use super::bit::{CdfContext, SymbolDecoder};
 use super::filter::count_units_in_frame;
 use super::inter::{InterPredCtx, InterPredTarget, InterScratch, is_scaled, predict_inter};
 use super::intra::{
-    CflParams, DC_PRED, H_PRED, IntraPredParams, PalettePredParams, SMOOTH_PRED, UV_CFL_PRED,
-    V_PRED, is_directional_mode, is_smooth_mode, predict_chroma_from_luma, predict_intra,
-    predict_palette,
+    CflParams, DC_PRED, H_PRED, IntraEdgeScratch, IntraPredParams, PalettePredParams, SMOOTH_PRED,
+    UV_CFL_PRED, V_PRED, is_directional_mode, is_smooth_mode, predict_chroma_from_luma,
+    predict_intra, predict_palette,
 };
 use super::mv::{
     MvStackCtx, MvStackResult, TileBounds, find_mv_stack, find_warp_samples,
@@ -26,7 +26,8 @@ use super::obu::{
 use super::tx::{
     DCT_DCT, H_ADST, H_DCT, H_FLIPADST, IDTX, ReconstructParams, TX_4X4, TX_4X8, TX_4X16, TX_8X4,
     TX_8X8, TX_8X16, TX_8X32, TX_16X4, TX_16X8, TX_16X16, TX_16X32, TX_16X64, TX_32X8, TX_32X16,
-    TX_32X32, TX_64X16, TX_64X64, V_ADST, V_DCT, V_FLIPADST, get_plane_quant, reconstruct,
+    TX_32X32, TX_64X16, TX_64X64, TxScratch, V_ADST, V_DCT, V_FLIPADST, get_plane_quant,
+    reconstruct,
 };
 use super::{
     BLOCK_4X4, BLOCK_8X8, BLOCK_32X32, BLOCK_64X64, BLOCK_128X128, COMPOUND_AVERAGE,
@@ -308,8 +309,13 @@ struct TileScratch {
     left_dc: [[u8; 32]; 3],
     left_seg_pred: [u8; 32],
     left_pal: [[PalEntry; 32]; 2],
-    quant: [i32; 1024],
-    res: [i32; 4096],
+    /// Padded `36 × 64` coefficient-level scratch storing `(level << 4) | level.min(3)`
+    /// (`level in 0..=15`), kept all-zero between `decode_coeffs` calls.
+    levels: [u8; 36 * 64],
+    /// Sparse non-zero `(pos, level_or_quant)` entries for the current transform block.
+    nz: [(u16, i32); 1024],
+    tx: TxScratch,
+    edge: IntraEdgeScratch,
     color_map_y: [u8; 64 * 64],
     color_map_uv: [u8; 64 * 64],
 }
@@ -388,6 +394,7 @@ struct TileDec<'a, 'b> {
     ref_lr_wiener: [[[i32; 3]; 2]; 3],
     sx: usize,
     sy: usize,
+    simd: bool,
 }
 
 pub(super) struct DecodeTileArgs<'a, 'b> {
@@ -398,6 +405,7 @@ pub(super) struct DecodeTileArgs<'a, 'b> {
     pub(super) data: &'a [u8],
     pub(super) cdfs: &'a mut CdfContext,
     pub(super) buf: &'a mut TileBuffers<'b>,
+    pub(super) simd: bool,
 }
 
 /// Decode one AV1 tile (§8.2.2 `init_symbol`, §5.11.2 `decode_tile`, §8.2.4 `exit_symbol`).
@@ -411,8 +419,10 @@ pub(super) fn decode_tile(args: DecodeTileArgs<'_, '_>) -> ImgResult<()> {
         left_dc: [[0; 32]; 3],
         left_seg_pred: [0; 32],
         left_pal: [[PalEntry::default(); 32]; 2],
-        quant: [0; 1024],
-        res: [0; 4096],
+        levels: [0; 36 * 64],
+        nz: [(0, 0); 1024],
+        tx: TxScratch::new(),
+        edge: IntraEdgeScratch::new(),
         color_map_y: [0; 64 * 64],
         color_map_uv: [0; 64 * 64],
     };
@@ -443,6 +453,7 @@ pub(super) fn decode_tile(args: DecodeTileArgs<'_, '_>) -> ImgResult<()> {
         ref_lr_wiener: [[w_mid; 2]; 3],
         sx: usize::from(args.seq.color.subsampling_x),
         sy: usize::from(args.seq.color.subsampling_y),
+        simd: args.simd,
     };
     dec.run()?;
     dec.sd.exit_symbol()
@@ -906,17 +917,16 @@ impl TileDec<'_, '_> {
             flags |= MI_FLAG_SKIP_MODE;
         }
         let has_dlf = !self.buf.delta_lfs.is_empty();
+        let seg_id = self.blk.segment_id;
         for y in 0..y_end {
             let row_off = (r + y) * mc + c;
-            for x in 0..x_end {
-                let idx = row_off + x;
-                let m = &mut self.buf.mi[idx];
+            for m in &mut self.buf.mi[row_off..row_off + x_end] {
                 m.flags = flags;
                 m.mi_size = sub_size;
-                m.seg_id = self.blk.segment_id;
-                if has_dlf {
-                    self.buf.delta_lfs[idx] = self.delta_lf;
-                }
+                m.seg_id = seg_id;
+            }
+            if has_dlf {
+                self.buf.delta_lfs[row_off..row_off + x_end].fill(self.delta_lf);
             }
         }
 
@@ -946,13 +956,13 @@ impl TileDec<'_, '_> {
             let (sub_x, sub_y) = if p == 0 { (0, 0) } else { (self.sx, self.sy) };
             let x0 = self.blk.mi_col >> sub_x;
             let x1 = ((self.blk.mi_col + bw4) >> sub_x).min(self.fh.mi_cols >> sub_x);
-            self.buf.above_level[p][x0..x1].fill(0);
-            self.buf.above_dc[p][x0..x1].fill(0);
+            fill_ctx_u8(&mut self.buf.above_level[p][x0..x1], 0);
+            fill_ctx_u8(&mut self.buf.above_dc[p][x0..x1], 0);
             let sb_y = self.sb_row >> sub_y;
             let y0 = (self.blk.mi_row >> sub_y) - sb_y;
             let y1 = (((self.blk.mi_row + bh4) >> sub_y) - sb_y).min(32);
-            self.sc.left_level[p][y0..y1].fill(0);
-            self.sc.left_dc[p][y0..y1].fill(0);
+            fill_ctx_u8(&mut self.sc.left_level[p][y0..y1], 0);
+            fill_ctx_u8(&mut self.sc.left_dc[p][y0..y1], 0);
         }
     }
 
@@ -2703,7 +2713,9 @@ impl TileDec<'_, '_> {
                         filter_type,
                         use_filter_intra: false,
                         filter_intra_mode: 0,
+                        simd: self.simd,
                     },
+                    &mut self.sc.edge,
                 );
             }
 
@@ -2992,7 +3004,9 @@ impl TileDec<'_, '_> {
                         filter_type,
                         use_filter_intra: plane == 0 && self.blk.use_filter_intra,
                         filter_intra_mode: self.blk.filter_intra_mode,
+                        simd: self.simd,
                     },
+                    &mut self.sc.edge,
                 );
                 if is_cfl {
                     let alpha = if plane == 1 {
@@ -3033,8 +3047,8 @@ impl TileDec<'_, '_> {
         }
 
         if !self.blk.skip {
-            let (eob, tx_type) = self.decode_coeffs(plane, start_x, start_y, tx_sz)?;
-            if eob > 0 {
+            let (nz_cnt, tx_type) = self.decode_coeffs(plane, start_x, start_y, tx_sz)?;
+            if nz_cnt > 0 {
                 let seg = usize::from(self.blk.segment_id);
                 let (dc_q, ac_q) = get_plane_quant(
                     self.fh,
@@ -3046,8 +3060,8 @@ impl TileDec<'_, '_> {
                 let (dst, stride) = self.buf.planes.plane_mut(plane);
                 reconstruct(
                     dst,
-                    &self.sc.quant,
-                    &mut self.sc.res,
+                    &self.sc.nz[..nz_cnt],
+                    &mut self.sc.tx,
                     &ReconstructParams {
                         x: start_x,
                         y: start_y,
@@ -3061,6 +3075,7 @@ impl TileDec<'_, '_> {
                         qm_level: self.fh.seg_qm_level[plane][seg],
                         is_chroma: plane > 0,
                         using_qmatrix: self.fh.using_qmatrix,
+                        simd: self.simd,
                     },
                 );
             }
@@ -3069,23 +3084,35 @@ impl TileDec<'_, '_> {
         let mc = self.fh.mi_cols;
         let mr = self.fh.mi_rows;
         let mask = ((1u64 << step_x) - 1) << (sc + 1);
-        for i in 0..step_y {
-            self.sc.block_decoded[plane][sr + i + 1] |= mask;
-            if plane == 0 {
-                let rr = row + i;
-                if rr < mr {
-                    let c_end = (col + step_x).min(mc);
-                    for cc in col..c_end {
-                        self.buf.mi[rr * mc + cc].lf_tx_y = tx_sz;
+        for slot in &mut self.sc.block_decoded[plane][sr + 1..sr + 1 + step_y] {
+            *slot |= mask;
+        }
+        if plane == 0 {
+            let r_end = (row + step_y).min(mr);
+            let c_end = (col + step_x).min(mc);
+            for rr in row..r_end {
+                for m in &mut self.buf.mi[rr * mc + col..rr * mc + c_end] {
+                    m.lf_tx_y = tx_sz;
+                }
+            }
+        } else if plane == 1 {
+            if sub_x == 0 && sub_y == 0 {
+                let r_end = (row + step_y).min(mr);
+                let c_end = (col + step_x).min(mc);
+                for rr in row..r_end {
+                    for m in &mut self.buf.mi[rr * mc + col..rr * mc + c_end] {
+                        m.lf_tx_uv = tx_sz;
                     }
                 }
-            } else if plane == 1 {
-                let rr = ((row >> sub_y) + i) << sub_y;
-                if rr < mr {
-                    for j in 0..step_x {
-                        let cc = ((col >> sub_x) + j) << sub_x;
-                        if cc < mc {
-                            self.buf.mi[rr * mc + cc].lf_tx_uv = tx_sz;
+            } else {
+                for i in 0..step_y {
+                    let rr = ((row >> sub_y) + i) << sub_y;
+                    if rr < mr {
+                        for j in 0..step_x {
+                            let cc = ((col >> sub_x) + j) << sub_x;
+                            if cc < mc {
+                                self.buf.mi[rr * mc + cc].lf_tx_uv = tx_sz;
+                            }
                         }
                     }
                 }
@@ -3272,26 +3299,24 @@ impl TileDec<'_, '_> {
 
         if self.sd.read_bin(&mut self.cdfs.txb_skip[tx_sz_ctx][az_ctx]) {
             if plane == 0 {
+                let x0 = x4 & 31;
                 for j in 0..h4 {
                     let row = &mut self.sc.tx_types[(y4 + j) & 31];
-                    for i in 0..w4 {
-                        row[(x4 + i) & 31] = DCT_DCT;
+                    if x0 + w4 <= 32 {
+                        fill_ctx_u8(&mut row[x0..x0 + w4], DCT_DCT);
+                    } else {
+                        for i in 0..w4 {
+                            row[(x4 + i) & 31] = DCT_DCT;
+                        }
                     }
                 }
             }
-            self.buf.above_level[plane][x4..x4 + x_len].fill(0);
-            self.buf.above_dc[plane][x4..x4 + x_len].fill(0);
-            self.sc.left_level[plane][ly4..ly4 + y_len].fill(0);
-            self.sc.left_dc[plane][ly4..ly4 + y_len].fill(0);
+            fill_ctx_u8(&mut self.buf.above_level[plane][x4..x4 + x_len], 0);
+            fill_ctx_u8(&mut self.buf.above_dc[plane][x4..x4 + x_len], 0);
+            fill_ctx_u8(&mut self.sc.left_level[plane][ly4..ly4 + y_len], 0);
+            fill_ctx_u8(&mut self.sc.left_dc[plane][ly4..ly4 + y_len], 0);
             return Ok((0, DCT_DCT));
         }
-
-        let seg_eob = if tx_sz == TX_16X64 || tx_sz == TX_64X16 {
-            512
-        } else {
-            (w * h).min(1024)
-        };
-        self.sc.quant[..seg_eob].fill(0);
 
         if plane == 0 {
             self.read_transform_type(x4, y4, tx_sz);
@@ -3301,25 +3326,16 @@ impl TileDec<'_, '_> {
         let scan = get_scan(tx_sz, tx_type);
         let eob_ctx = usize::from(tx_class != TX_CLASS_2D);
         let eob_ms = usize::from(t::TX_WIDTH_LOG2[txi].min(5) + t::TX_HEIGHT_LOG2[txi].min(5)) - 4;
-        let eob_pt = 1 + match eob_ms {
-            0 => self
-                .sd
-                .read_symbol(&mut self.cdfs.eob_pt_16[ptype][eob_ctx]),
-            1 => self
-                .sd
-                .read_symbol(&mut self.cdfs.eob_pt_32[ptype][eob_ctx]),
-            2 => self
-                .sd
-                .read_symbol(&mut self.cdfs.eob_pt_64[ptype][eob_ctx]),
-            3 => self
-                .sd
-                .read_symbol(&mut self.cdfs.eob_pt_128[ptype][eob_ctx]),
-            4 => self
-                .sd
-                .read_symbol(&mut self.cdfs.eob_pt_256[ptype][eob_ctx]),
-            5 => self.sd.read_symbol(&mut self.cdfs.eob_pt_512[ptype]),
-            _ => self.sd.read_symbol(&mut self.cdfs.eob_pt_1024[ptype]),
+        let eob_cdf: &mut [u16] = match eob_ms {
+            0 => &mut self.cdfs.eob_pt_16[ptype][eob_ctx],
+            1 => &mut self.cdfs.eob_pt_32[ptype][eob_ctx],
+            2 => &mut self.cdfs.eob_pt_64[ptype][eob_ctx],
+            3 => &mut self.cdfs.eob_pt_128[ptype][eob_ctx],
+            4 => &mut self.cdfs.eob_pt_256[ptype][eob_ctx],
+            5 => &mut self.cdfs.eob_pt_512[ptype],
+            _ => &mut self.cdfs.eob_pt_1024[ptype],
         };
+        let eob_pt = 1 + self.sd.read_symbol(eob_cdf);
         let mut eob = if eob_pt < 2 {
             eob_pt
         } else {
@@ -3343,159 +3359,539 @@ impl TileDec<'_, '_> {
 
         let adj = usize::from(t::ADJUSTED_TX_SIZE[txi]);
         let bwl = usize::from(t::TX_WIDTH_LOG2[adj]);
-        let adj_w = 1usize << bwl;
+        let adj_w_mask = (1usize << bwl) - 1;
         let adj_h = usize::from(t::TX_HEIGHT[adj]);
         let area = adj_h << bwl;
         let br_tx_ctx = tx_sz_ctx.min(usize::from(TX_32X32));
-        let sig_offs = &t::SIG_REF_DIFF_OFFSET[tx_class];
-        let mag_offs = &t::MAG_REF_OFFSET_WITH_TX_CLASS[tx_class];
         let base_offs = &t::COEFF_BASE_CTX_OFFSET[txi];
-        let br_iters = (COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)) as usize;
+        let levels = &mut self.sc.levels;
+        let nz = &mut self.sc.nz;
+        let base_cdfs = &mut self.cdfs.coeff_base[tx_sz_ctx][ptype];
+        let br_cdfs = &mut self.cdfs.coeff_br[br_tx_ctx][ptype];
+        let sd = &mut self.sd;
+        let mut nz_cnt;
 
-        for c in (0..eob).rev() {
+        // Decode `c == eob - 1` (always non-zero, all neighbors are still zero).
+        {
+            let c = eob - 1;
             let pos = usize::from(scan[c]);
-            let row = pos >> bwl;
-            let col = pos & (adj_w - 1);
-            let mut level = if c == eob - 1 {
-                let ctx = if c == 0 {
-                    0
-                } else if c <= area / 8 {
-                    1
-                } else if c <= area / 4 {
-                    2
-                } else {
-                    3
-                };
-                self.sd
-                    .read_symbol(&mut self.cdfs.coeff_base_eob[tx_sz_ctx][ptype][ctx])
-                    as i32
-                    + 1
+            let row = (pos >> bwl) & 31;
+            let col = (pos & adj_w_mask) & 31;
+            let ctx = if c == 0 {
+                0
+            } else if c <= area / 8 {
+                1
+            } else if c <= area / 4 {
+                2
             } else {
-                let ctx = if tx_class == TX_CLASS_2D && pos == 0 {
-                    0
-                } else {
-                    let mut mag = 0i32;
-                    for off in &sig_offs[..SIG_REF_DIFF_OFFSET_NUM] {
-                        let rr = row + usize::from(off[0]);
-                        let rc = col + usize::from(off[1]);
-                        if rr < adj_h && rc < adj_w {
-                            mag += self.sc.quant[(rr << bwl) + rc].min(3);
-                        }
-                    }
-                    let m = (((mag + 1) >> 1) as usize).min(4);
-                    if tx_class == TX_CLASS_2D {
-                        m + usize::from(base_offs[row.min(4)][col.min(4)])
-                    } else {
-                        let idx = if tx_class == TX_CLASS_VERT { row } else { col };
-                        m + usize::from(t::COEFF_BASE_POS_CTX_OFFSET[idx.min(2)])
-                    }
-                };
-                self.sd
-                    .read_symbol(&mut self.cdfs.coeff_base[tx_sz_ctx][ptype][ctx])
-                    as i32
+                3
             };
+            let mut level =
+                sd.read_symbol_3(&mut self.cdfs.coeff_base_eob[tx_sz_ctx][ptype][ctx]) as i32 + 1;
             if level > NUM_BASE_LEVELS {
-                let mut mag = 0i32;
-                for off in mag_offs {
-                    let rr = row + usize::from(off[0]);
-                    let rc = col + usize::from(off[1]);
-                    if rr < adj_h && rc < adj_w {
-                        mag += self.sc.quant[(rr << bwl) + rc]
-                            .min(COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1);
-                    }
-                }
-                let m = (((mag + 1) >> 1) as usize).min(6);
                 let br_ctx = if pos == 0 {
-                    m
+                    0
                 } else if tx_class == TX_CLASS_2D {
-                    m + if row < 2 && col < 2 { 7 } else { 14 }
+                    if row < 2 && col < 2 { 7 } else { 14 }
                 } else if tx_class == TX_CLASS_HORIZ {
-                    m + if col == 0 { 7 } else { 14 }
+                    if col == 0 { 7 } else { 14 }
+                } else if row == 0 {
+                    7
                 } else {
-                    m + if row == 0 { 7 } else { 14 }
+                    14
                 };
-                for _ in 0..br_iters {
-                    let br = self
-                        .sd
-                        .read_symbol(&mut self.cdfs.coeff_br[br_tx_ctx][ptype][br_ctx])
-                        as i32;
-                    level += br;
-                    if br < BR_CDF_SIZE - 1 {
-                        break;
-                    }
-                }
+                level += read_coeff_br(sd, &mut br_cdfs[br_ctx]);
             }
-            self.sc.quant[pos] = level;
+            if eob > 1 {
+                levels[(row << 6) | col] = ((level as u8) << 4) | (level.min(3) as u8);
+            }
+            nz[0] = (pos as u16, level);
+            nz_cnt = 1;
+        }
+
+        if eob > 1 {
+            let scan_pre = &scan[..eob - 1];
+            if tx_class == TX_CLASS_2D {
+                let args = Coeff2dArgs {
+                    scan_pre,
+                    bwl,
+                    adj_w_mask,
+                    base_offs,
+                };
+                nz_cnt = match (sd.cdf_update_enabled(), self.simd) {
+                    #[cfg(feature = "simd")]
+                    (true, true) => decode_coeffs_2d_rest::<true, true>(
+                        sd, base_cdfs, br_cdfs, levels, nz, args,
+                    ),
+                    #[cfg(feature = "simd")]
+                    (false, true) => decode_coeffs_2d_rest::<false, true>(
+                        sd, base_cdfs, br_cdfs, levels, nz, args,
+                    ),
+                    (true, _) => decode_coeffs_2d_rest::<true, false>(
+                        sd, base_cdfs, br_cdfs, levels, nz, args,
+                    ),
+                    (false, _) => decode_coeffs_2d_rest::<false, false>(
+                        sd, base_cdfs, br_cdfs, levels, nz, args,
+                    ),
+                };
+            } else {
+                nz_cnt = decode_coeffs_1d_rest(
+                    sd,
+                    base_cdfs,
+                    br_cdfs,
+                    levels,
+                    nz,
+                    scan_pre,
+                    (bwl, adj_w_mask, tx_class),
+                );
+            }
+        }
+
+        // Fused 8-bit SIMD sign + dequant + inverse-transform fast path (no qmatrix).
+        #[cfg(feature = "simd")]
+        if self.simd
+            && self.seq.color.bit_depth == 8
+            && !self.blk.lossless
+            && !self.fh.using_qmatrix
+        {
+            let seg = usize::from(self.blk.segment_id);
+            let (dc_q, ac_q) = get_plane_quant(self.fh, 8, plane, seg, self.current_q_index);
+            if (0..=2048).contains(&dc_q) && (0..=2048).contains(&ac_q) {
+                let dq_shift = super::tx::tx_dq_shift(tx_sz);
+                let rect_scale = t::TX_WIDTH_LOG2[txi].abs_diff(t::TX_HEIGHT_LOG2[txi]) == 1;
+                let coeffs16 = &mut self.sc.tx.coeffs16;
+                let mut cul_level = 0i32;
+                let mut dc_cat = 0u8;
+                let clear_levels = eob > 1;
+                let mut ac_end = nz_cnt;
+                let mut max_r = 0usize;
+                let mut max_c = 0usize;
+                if nz[nz_cnt - 1].0 == scan[0] {
+                    ac_end -= 1;
+                    let (sp, mut q) = nz[ac_end];
+                    let pos = usize::from(sp) & 1023;
+                    if clear_levels {
+                        levels[(((pos >> bwl) & 31) << 6) | ((pos & adj_w_mask) & 31)] = 0;
+                    }
+                    let mut ds = 0i32;
+                    for &s in &self.buf.above_dc[plane][x4..x4 + x_len] {
+                        ds += i32::from(s == 2) - i32::from(s == 1);
+                    }
+                    for &s in &self.sc.left_dc[plane][ly4..ly4 + y_len] {
+                        ds += i32::from(s == 2) - i32::from(s == 1);
+                    }
+                    let ctx = if ds < 0 {
+                        1
+                    } else if ds > 0 {
+                        2
+                    } else {
+                        0
+                    };
+                    let sign = sd.read_bin(&mut self.cdfs.dc_sign[ptype][ctx]);
+                    let mut dq = if q > NUM_BASE_LEVELS + COEFF_BASE_RANGE {
+                        match read_coeff_golomb(sd) {
+                            Ok(v) => {
+                                if pos == 0 && v > 0 {
+                                    dc_cat = if sign { 1 } else { 2 };
+                                }
+                                q = v & 0xFFFFF;
+                                let mag = (((q as u32) * (dc_q as u32)) & 0xFF_FFFF) >> dq_shift;
+                                (if sign { -(mag as i32) } else { mag as i32 }).clamp(-32768, 32767)
+                            }
+                            Err(e) => {
+                                if clear_levels {
+                                    clear_coeff_levels(levels, &nz[..ac_end], bwl, adj_w_mask);
+                                }
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        if pos == 0 {
+                            dc_cat = if sign { 1 } else { 2 };
+                        }
+                        let mag = (q * dc_q) >> dq_shift;
+                        if sign { -mag } else { mag }
+                    };
+                    if rect_scale {
+                        dq = (dq * 2896 + 2048) >> 12;
+                    }
+                    coeffs16[pos] = dq as i16;
+                    cul_level = q;
+                }
+                if ac_end > 0 {
+                    let mut regs = sd.load_regs();
+                    let mask = adj_w_mask & 31;
+                    for k in (0..ac_end).rev() {
+                        let (sp, mut q) = nz[k];
+                        let pos = usize::from(sp) & 1023;
+                        let r = (pos >> bwl) & 31;
+                        let c = pos & mask;
+                        levels[(r << 6) | c] = 0;
+                        max_r = max_r.max(r);
+                        max_c = max_c.max(c);
+                        let sign = regs.step_bool();
+                        if regs.cnt < 0 {
+                            regs = sd.refill_regs(regs);
+                        }
+                        // For `q <= 14` and `ac_q <= 2048`, `q * ac_q <= 28672 < 32768`.
+                        let mut dq = if q > NUM_BASE_LEVELS + COEFF_BASE_RANGE {
+                            sd.store_regs(regs);
+                            match read_coeff_golomb(sd) {
+                                Ok(v) => {
+                                    q = v & 0xFFFFF;
+                                    regs = sd.load_regs();
+                                    let mag =
+                                        (((q as u32) * (ac_q as u32)) & 0xFF_FFFF) >> dq_shift;
+                                    (if sign { -(mag as i32) } else { mag as i32 })
+                                        .clamp(-32768, 32767)
+                                }
+                                Err(e) => {
+                                    clear_coeff_levels(levels, &nz[..k], bwl, adj_w_mask);
+                                    for &(rsp, _) in &nz[k + 1..nz_cnt] {
+                                        coeffs16[usize::from(rsp) & 1023] = 0;
+                                    }
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            let mag = (q * ac_q) >> dq_shift;
+                            if sign { -mag } else { mag }
+                        };
+                        if rect_scale {
+                            dq = (dq * 2896 + 2048) >> 12;
+                        }
+                        coeffs16[pos] = dq as i16;
+                        cul_level += q;
+                    }
+                    sd.store_regs(regs);
+                }
+                let cl = cul_level.min(63) as u8;
+                fill_ctx_u8(&mut self.buf.above_level[plane][x4..x4 + x_len], cl);
+                fill_ctx_u8(&mut self.buf.above_dc[plane][x4..x4 + x_len], dc_cat);
+                fill_ctx_u8(&mut self.sc.left_level[plane][ly4..ly4 + y_len], cl);
+                fill_ctx_u8(&mut self.sc.left_dc[plane][ly4..ly4 + y_len], dc_cat);
+                let (dst, stride) = self.buf.planes.plane_mut(plane);
+                if let super::Samples::Eight(buf) = dst {
+                    super::tx::reconstruct_predeq_u8(
+                        &mut buf[start_y * stride + start_x..],
+                        stride,
+                        &self.sc.nz[..nz_cnt],
+                        &mut self.sc.tx,
+                        tx_sz,
+                        tx_type,
+                        (max_r + 1, max_c + 1),
+                    );
+                }
+                return Ok((0, tx_type));
+            }
         }
 
         let mut cul_level = 0i32;
         let mut dc_cat = 0u8;
-        for (c, &sp) in scan[..eob].iter().enumerate() {
+        let clear_levels = eob > 1;
+        let mut ac_end = nz_cnt;
+        // `c == 0` (`scan[0] == 0`) can only be the final pushed entry `nz[nz_cnt - 1]`.
+        if nz[nz_cnt - 1].0 == scan[0] {
+            ac_end -= 1;
+            let (sp, mut q) = nz[ac_end];
             let pos = usize::from(sp);
-            let mut q = self.sc.quant[pos];
-            if q == 0 {
-                continue;
+            if clear_levels {
+                levels[(((pos >> bwl) & 31) << 6) | ((pos & adj_w_mask) & 31)] = 0;
             }
-            let sign = if c == 0 {
-                let mut ds = 0i32;
-                for &s in &self.buf.above_dc[plane][x4..x4 + x_len] {
-                    if s == 1 {
-                        ds -= 1;
-                    } else if s == 2 {
-                        ds += 1;
-                    }
-                }
-                for &s in &self.sc.left_dc[plane][ly4..ly4 + y_len] {
-                    if s == 1 {
-                        ds -= 1;
-                    } else if s == 2 {
-                        ds += 1;
-                    }
-                }
-                let ctx = if ds < 0 {
-                    1
-                } else if ds > 0 {
-                    2
-                } else {
-                    0
-                };
-                self.sd.read_bin(&mut self.cdfs.dc_sign[ptype][ctx])
+            let mut ds = 0i32;
+            for &s in &self.buf.above_dc[plane][x4..x4 + x_len] {
+                ds += i32::from(s == 2) - i32::from(s == 1);
+            }
+            for &s in &self.sc.left_dc[plane][ly4..ly4 + y_len] {
+                ds += i32::from(s == 2) - i32::from(s == 1);
+            }
+            let ctx = if ds < 0 {
+                1
+            } else if ds > 0 {
+                2
             } else {
-                self.sd.read_bool()
+                0
             };
+            let sign = sd.read_bin(&mut self.cdfs.dc_sign[ptype][ctx]);
             if q > NUM_BASE_LEVELS + COEFF_BASE_RANGE {
-                let mut length = 0u32;
-                loop {
-                    length += 1;
-                    if self.sd.read_bool() {
-                        break;
-                    }
-                    if length >= 20 {
-                        return Err(ImgError::malformed(
-                            "AV1 coefficient golomb length exceeds 20",
-                            None,
-                        ));
+                match read_coeff_golomb(sd) {
+                    Ok(v) => q = v,
+                    Err(e) => {
+                        if clear_levels {
+                            clear_coeff_levels(levels, &nz[..ac_end], bwl, adj_w_mask);
+                        }
+                        return Err(e);
                     }
                 }
-                let mut x = 1i32;
-                for _ in 0..(length - 1) {
-                    x = (x << 1) | i32::from(self.sd.read_bool());
-                }
-                q = x + COEFF_BASE_RANGE + NUM_BASE_LEVELS;
             }
             if pos == 0 && q > 0 {
                 dc_cat = if sign { 1 } else { 2 };
             }
             q &= 0xFFFFF;
-            cul_level = (cul_level + q).min(63);
-            self.sc.quant[pos] = if sign { -q } else { q };
+            cul_level = q.min(63);
+            nz[ac_end].1 = if sign { -q } else { q };
         }
 
-        let cl = cul_level as u8;
-        self.buf.above_level[plane][x4..x4 + x_len].fill(cl);
-        self.buf.above_dc[plane][x4..x4 + x_len].fill(dc_cat);
-        self.sc.left_level[plane][ly4..ly4 + y_len].fill(cl);
-        self.sc.left_dc[plane][ly4..ly4 + y_len].fill(dc_cat);
-        Ok((eob, tx_type))
+        if ac_end > 0 {
+            let mut regs = sd.load_regs();
+            let mask = adj_w_mask & 31;
+            for k in (0..ac_end).rev() {
+                let (sp, mut q) = nz[k];
+                let pos = usize::from(sp);
+                levels[(((pos >> bwl) & 31) << 6) | (pos & mask)] = 0;
+                let sign = regs.step_bool();
+                if regs.cnt < 0 {
+                    regs = sd.refill_regs(regs);
+                }
+                if q > NUM_BASE_LEVELS + COEFF_BASE_RANGE {
+                    sd.store_regs(regs);
+                    match read_coeff_golomb(sd) {
+                        Ok(v) => q = v & 0xFFFFF,
+                        Err(e) => {
+                            clear_coeff_levels(levels, &nz[..k], bwl, adj_w_mask);
+                            return Err(e);
+                        }
+                    }
+                    regs = sd.load_regs();
+                }
+                cul_level += q;
+                nz[k].1 = if sign { -q } else { q };
+            }
+            sd.store_regs(regs);
+        }
+
+        let cl = cul_level.min(63) as u8;
+        fill_ctx_u8(&mut self.buf.above_level[plane][x4..x4 + x_len], cl);
+        fill_ctx_u8(&mut self.buf.above_dc[plane][x4..x4 + x_len], dc_cat);
+        fill_ctx_u8(&mut self.sc.left_level[plane][ly4..ly4 + y_len], cl);
+        fill_ctx_u8(&mut self.sc.left_dc[plane][ly4..ly4 + y_len], dc_cat);
+        Ok((nz_cnt, tx_type))
     }
+}
+
+/// Fill a short power-of-two context run inline without calling `libc::memset`.
+#[inline(always)]
+fn fill_ctx_u8(dst: &mut [u8], val: u8) {
+    match dst.len() {
+        1 => dst[0] = val,
+        2 => dst.copy_from_slice(&[val; 2]),
+        4 => dst.copy_from_slice(&[val; 4]),
+        8 => dst.copy_from_slice(&[val; 8]),
+        16 => dst.copy_from_slice(&[val; 16]),
+        _ => dst.fill(val),
+    }
+}
+
+const SIG_MAG_LUT: [u8; 16] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+
+struct Coeff2dArgs<'a> {
+    scan_pre: &'a [u16],
+    bwl: usize,
+    adj_w_mask: usize,
+    base_offs: &'a [[u8; 5]; 5],
+}
+
+#[inline(never)]
+fn read_coeff_br_g<const UPDATE: bool, const SIMD: bool>(
+    sd: &mut SymbolDecoder<'_>,
+    cdf: &mut [u16; 5],
+) -> i32 {
+    let br_iters = (COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)) as usize;
+    let mut add = 0i32;
+    let mut regs = sd.load_regs();
+    for _ in 0..br_iters {
+        let br = step_sym4::<UPDATE, SIMD>(&mut regs, cdf) as i32;
+        if regs.cnt < 0 {
+            regs = sd.refill_regs(regs);
+        }
+        add += br;
+        if br < BR_CDF_SIZE - 1 {
+            break;
+        }
+    }
+    sd.store_regs(regs);
+    add
+}
+
+#[inline(always)]
+fn step_sym4<const UPDATE: bool, const SIMD: bool>(
+    regs: &mut super::bit::SymRegs,
+    cdf: &mut [u16; 5],
+) -> usize {
+    #[cfg(feature = "simd")]
+    if SIMD {
+        return regs.step_symbol_4_simd::<UPDATE>(cdf);
+    }
+    let _ = SIMD;
+    regs.step_symbol_4::<UPDATE>(cdf)
+}
+
+#[inline(never)]
+fn read_coeff_br(sd: &mut SymbolDecoder<'_>, cdf: &mut [u16; 5]) -> i32 {
+    let br_iters = (COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)) as usize;
+    let mut add = 0i32;
+    for _ in 0..br_iters {
+        let br = sd.read_symbol_4(cdf) as i32;
+        add += br;
+        if br < BR_CDF_SIZE - 1 {
+            break;
+        }
+    }
+    add
+}
+
+#[cold]
+#[inline(never)]
+fn read_coeff_golomb(sd: &mut SymbolDecoder<'_>) -> ImgResult<i32> {
+    let mut length = 0u32;
+    loop {
+        length += 1;
+        if sd.read_bool() {
+            break;
+        }
+        if length >= 20 {
+            return Err(ImgError::malformed(
+                "AV1 coefficient golomb length exceeds 20",
+                None,
+            ));
+        }
+    }
+    let mut x = 1i32;
+    for _ in 0..(length - 1) {
+        x = (x << 1) | i32::from(sd.read_bool());
+    }
+    Ok(x + COEFF_BASE_RANGE + NUM_BASE_LEVELS)
+}
+
+#[cold]
+fn clear_coeff_levels(
+    levels: &mut [u8; 36 * 64],
+    nz: &[(u16, i32)],
+    bwl: usize,
+    adj_w_mask: usize,
+) {
+    for &(rsp, _) in nz {
+        let rp = usize::from(rsp);
+        levels[(((rp >> bwl) & 31) << 6) | ((rp & adj_w_mask) & 31)] = 0;
+    }
+}
+
+/// Decode `c in (0..eob - 1).rev()` for `TX_CLASS_2D` using packed
+/// `(level << 4) | level.min(3)` bytes (`level <= 15`) in a padded `36 × 64` grid.
+///
+/// Five low nibbles sum to `<= 15` and three low nibbles sum to `<= 9` (no carry
+/// into bit 4), so both `sig` and `br` neighbor sums are branchless.
+#[inline(never)]
+fn decode_coeffs_2d_rest<const UPDATE: bool, const SIMD: bool>(
+    sd: &mut SymbolDecoder<'_>,
+    base_cdfs: &mut [[u16; 5]; 42],
+    br_cdfs: &mut [[u16; 5]; 21],
+    levels: &mut [u8; 36 * 64],
+    nz: &mut [(u16, i32); 1024],
+    args: Coeff2dArgs<'_>,
+) -> usize {
+    let bwl = args.bwl;
+    let mask = args.adj_w_mask & 31;
+    let base_offs = args.base_offs;
+    let mut nz_cnt = 1usize;
+    let mut regs = sd.load_regs();
+    for &sp in args.scan_pre[1..].iter().rev() {
+        let pos = usize::from(sp);
+        let row = (pos >> bwl) & 31;
+        let col = pos & mask;
+        let lp = (row << 6) | col;
+        let s = u32::from(levels[lp + 1])
+            + u32::from(levels[lp + 64])
+            + u32::from(levels[lp + 65])
+            + u32::from(levels[lp + 2])
+            + u32::from(levels[lp + 128]);
+        let m = usize::from(SIG_MAG_LUT[(s & 0x0F) as usize]);
+        let ctx = (m + usize::from(base_offs[row.min(4)][col.min(4)])).min(41);
+        let mut level = step_sym4::<UPDATE, SIMD>(&mut regs, &mut base_cdfs[ctx]) as i32;
+        if regs.cnt < 0 {
+            regs = sd.refill_regs(regs);
+        }
+        let packed = if level > NUM_BASE_LEVELS {
+            let bs =
+                u32::from(levels[lp + 1]) + u32::from(levels[lp + 64]) + u32::from(levels[lp + 65]);
+            let bm = ((((bs >> 4) + 1) >> 1) as usize).min(6);
+            let br_ctx = bm + if row < 2 && col < 2 { 7 } else { 14 };
+            sd.store_regs(regs);
+            level += read_coeff_br_g::<UPDATE, SIMD>(sd, &mut br_cdfs[br_ctx]);
+            regs = sd.load_regs();
+            ((level as u8) << 4) | 3
+        } else {
+            (level as u8) * 17
+        };
+        // Branchless record: writing 0 to an already-zero `levels[lp]` and leaving
+        // `nz_cnt` unchanged avoids mispredicting `level != 0` on AC coefficients.
+        levels[lp] = packed;
+        nz[nz_cnt & 1023] = (sp, level);
+        nz_cnt += usize::from(level != 0);
+    }
+    // `c == 0` (`pos == 0`, `ctx == 0`).
+    let mut dc = step_sym4::<UPDATE, SIMD>(&mut regs, &mut base_cdfs[0]) as i32;
+    if regs.cnt < 0 {
+        regs = sd.refill_regs(regs);
+    }
+    sd.store_regs(regs);
+    if dc != 0 {
+        if dc > NUM_BASE_LEVELS {
+            let bs = u32::from(levels[1]) + u32::from(levels[64]) + u32::from(levels[65]);
+            let bm = ((((bs >> 4) + 1) >> 1) as usize).min(6);
+            dc += read_coeff_br_g::<UPDATE, SIMD>(sd, &mut br_cdfs[bm]);
+        }
+        nz[nz_cnt & 1023] = (args.scan_pre[0], dc);
+        nz_cnt += 1;
+    }
+    nz_cnt
+}
+
+#[inline(never)]
+fn decode_coeffs_1d_rest(
+    sd: &mut SymbolDecoder<'_>,
+    base_cdfs: &mut [[u16; 5]; 42],
+    br_cdfs: &mut [[u16; 5]; 21],
+    levels: &mut [u8; 36 * 64],
+    nz: &mut [(u16, i32); 1024],
+    scan_pre: &[u16],
+    geom: (usize, usize, usize),
+) -> usize {
+    let (bwl, adj_w_mask, tx_class) = geom;
+    let mask = adj_w_mask & 31;
+    let sig_offs = &t::SIG_REF_DIFF_OFFSET[tx_class];
+    let mag_offs = &t::MAG_REF_OFFSET_WITH_TX_CLASS[tx_class];
+    let is_vert = tx_class == TX_CLASS_VERT;
+    let mut nz_cnt = 1usize;
+    for &sp in scan_pre.iter().rev() {
+        let pos = usize::from(sp);
+        let row = (pos >> bwl) & 31;
+        let col = pos & mask;
+        let lp = (row << 6) | col;
+        let mut s = 0u32;
+        for off in &sig_offs[..SIG_REF_DIFF_OFFSET_NUM] {
+            s += u32::from(levels[lp + (usize::from(off[0]) << 6) + usize::from(off[1])]);
+        }
+        let m = usize::from(SIG_MAG_LUT[(s & 0x0F) as usize]);
+        let idx = if is_vert { row } else { col };
+        let ctx = (m + usize::from(t::COEFF_BASE_POS_CTX_OFFSET[idx.min(2)])).min(41);
+        let mut level = sd.read_symbol_4(&mut base_cdfs[ctx]) as i32;
+        if level > NUM_BASE_LEVELS {
+            let mut ms = 0u32;
+            for off in mag_offs {
+                ms += u32::from(levels[lp + (usize::from(off[0]) << 6) + usize::from(off[1])]);
+            }
+            let bm = ((((ms >> 4) + 1) >> 1) as usize).min(6);
+            let br_ctx = if pos == 0 {
+                bm
+            } else {
+                bm + if idx == 0 { 7 } else { 14 }
+            };
+            level += read_coeff_br(sd, &mut br_cdfs[br_ctx]);
+        }
+        levels[lp] = ((level as u8) << 4) | (level.min(3) as u8);
+        nz[nz_cnt & 1023] = (sp, level);
+        nz_cnt += usize::from(level != 0);
+    }
+    nz_cnt
 }

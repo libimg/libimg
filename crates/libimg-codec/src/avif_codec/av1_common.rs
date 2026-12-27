@@ -141,7 +141,7 @@ impl<'a> LiveBudget<'a> {
         val: T,
     ) -> ImgResult<Vec<T>> {
         let mut v = self.alloc_vec(len)?;
-        v.extend(std::iter::repeat_n(val, len));
+        v.resize(len, val);
         Ok(v)
     }
 

@@ -1179,9 +1179,9 @@ impl<'a> PreflightedBytes<'a> {
     }
 
     /// Same as [`Self::decode_format`], forwarding `simd_enabled` to codecs that support opt-in
-    /// isolated `libimg-simd` kernels (PNG and PNG-in-ICO when `libimg-codec/simd` is enabled, and
-    /// DNG/camera RAW when `libimg-raw/simd` is enabled; falls back to the portable safe path
-    /// otherwise).
+    /// isolated `libimg-simd` kernels (PNG, PNG-in-ICO, JPEG, WebP, OpenEXR, and AVIF when
+    /// `libimg-codec/simd` is enabled, and DNG/camera RAW when `libimg-raw/simd` is enabled; falls
+    /// back to the portable safe path otherwise).
     pub fn decode_format_with_simd(
         self,
         format: CodecFormat,
@@ -1234,7 +1234,9 @@ impl<'a> PreflightedBytes<'a> {
                 ico_codec::decode_ico_preflighted(src, budget, &report, simd_enabled)
             }
             #[cfg(feature = "avif")]
-            CodecFormat::Avif => avif_codec::decode_avif_preflighted(src, budget, &report),
+            CodecFormat::Avif => {
+                avif_codec::decode_avif_preflighted(src, budget, &report, simd_enabled)
+            }
             #[cfg(feature = "farbfeld")]
             CodecFormat::Farbfeld => farbfeld::decode_farbfeld_preflighted(src, budget, &report),
             #[cfg(feature = "dds")]

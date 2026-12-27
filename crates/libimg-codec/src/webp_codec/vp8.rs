@@ -55,6 +55,27 @@ impl MbMode {
     }
 }
 
+const VP8_NORM_SHIFT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        t[i] = (i as u8).leading_zeros() as u8;
+        i += 1;
+    }
+    t
+};
+
+const VP8_NORM_RM1: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        let s = (i as u8).leading_zeros();
+        t[i] = ((i << s) - 1) as u8;
+        i += 1;
+    }
+    t
+};
+
 /// 64-bit MSB-first RFC 6386 §7 boolean entropy decoder.
 ///
 /// The active 8-bit interval value occupies bits `56..=63` of `value`; `bits`
@@ -65,7 +86,8 @@ struct BoolDecoder<'a> {
     data: &'a [u8],
     pos: usize,
     value: u64,
-    range: u32,
+    /// `range - 1`, always in `127..=254` (corresponding to RFC 6386 `range` in `128..=255`).
+    range_m1: u32,
     bits: i32,
     eof: bool,
 }
@@ -77,7 +99,7 @@ impl<'a> BoolDecoder<'a> {
             data,
             pos: 0,
             value: 0,
-            range: 255,
+            range_m1: 254,
             bits: -8,
             eof: false,
         };
@@ -85,13 +107,15 @@ impl<'a> BoolDecoder<'a> {
         br
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn refill(&mut self) {
-        let rem = &self.data[self.pos..];
-        if rem.len() >= 8 && self.bits >= -8 {
+        if self.bits >= -8
+            && let Some(chunk) = self.data.get(self.pos..self.pos + 8)
+        {
             // `self.bits` is in `-8..=-1`, so `56 + (-self.bits)` low bits are free.
             let mut raw = [0u8; 8];
-            raw.copy_from_slice(&rem[..8]);
+            raw.copy_from_slice(chunk);
             let word = u64::from_be_bytes(raw) >> 8;
             let shift = (-self.bits) as u32;
             self.value |= word << shift;
@@ -103,6 +127,7 @@ impl<'a> BoolDecoder<'a> {
     }
 
     #[cold]
+    #[inline(never)]
     fn refill_slow(&mut self) {
         while self.pos < self.data.len() && self.bits <= 48 {
             let shift = (48 - self.bits) as u32;
@@ -119,40 +144,71 @@ impl<'a> BoolDecoder<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn refill_vb(&mut self, value: u64, bits: i32) -> (u64, i32) {
+        self.value = value;
+        self.bits = bits;
+        self.refill();
+        (self.value, self.bits)
+    }
+
     #[inline(always)]
-    fn read_bool(&mut self, prob: u8) -> bool {
-        const NORM: [u8; 256] = {
-            let mut t = [0u8; 256];
-            let mut i = 1usize;
-            while i < 256 {
-                t[i] = (i as u8).leading_zeros() as u8;
-                i += 1;
-            }
-            t
-        };
-        if self.bits < 0 {
-            self.refill();
-        }
-        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        let big_split = u64::from(split) << 56;
-        let bit = self.value >= big_split;
-        if bit {
-            self.range -= split;
-            self.value -= big_split;
-        } else {
-            self.range = split;
-        }
-        // `self.range` is strictly in `1..=254`, so `shift` is in `0..=7`.
-        let shift = u32::from(NORM[(self.range & 0xFF) as usize]);
-        self.range <<= shift;
-        self.value <<= shift;
-        self.bits -= shift as i32;
+    fn step_bool(value: &mut u64, range_m1: &mut u32, bits: &mut i32, prob: u8) -> bool {
+        let r = *range_m1;
+        let v = *value;
+        let s = (r * u32::from(prob)) >> 8;
+        let bit = (v >> 56) as u32 > s;
+        let split = s + 1;
+        let new_r = if bit { r - s } else { split };
+        let v_sub = v.wrapping_sub(u64::from(split) << 56);
+        let nv = if bit { v_sub } else { v };
+        // `new_r` is strictly in `1..=254`, so `shift` is in `0..=7`.
+        let idx = (new_r & 0xFF) as usize;
+        let shift = u32::from(VP8_NORM_SHIFT[idx]);
+        *range_m1 = u32::from(VP8_NORM_RM1[idx]);
+        *value = nv << shift;
+        *bits -= shift as i32;
         bit
     }
 
     #[inline(always)]
+    fn step_bit(value: &mut u64, range_m1: &mut u32, bits: &mut i32) -> bool {
+        // `prob = 128`: `(range_m1 * 128) >> 8 == range_m1 >> 1` and `new_r` is in `64..=128`
+        // (`128` only when `range_m1 == 254 && !bit`).
+        let r = *range_m1;
+        let v = *value;
+        let s = r >> 1;
+        let bit = (v >> 56) as u32 > s;
+        let split = s + 1;
+        let new_r = if bit { r - s } else { split };
+        let v_sub = v.wrapping_sub(u64::from(split) << 56);
+        let nv = if bit { v_sub } else { v };
+        if new_r != 128 {
+            *range_m1 = new_r * 2 - 1;
+            *value = nv << 1;
+            *bits -= 1;
+        } else {
+            *range_m1 = 127;
+            *value = nv;
+        }
+        bit
+    }
+
+    #[inline(always)]
+    fn read_bool(&mut self, prob: u8) -> bool {
+        if self.bits < 0 {
+            self.refill();
+        }
+        Self::step_bool(&mut self.value, &mut self.range_m1, &mut self.bits, prob)
+    }
+
+    #[inline(always)]
     fn read_bit(&mut self) -> bool {
-        self.read_bool(128)
+        if self.bits < 0 {
+            self.refill();
+        }
+        Self::step_bit(&mut self.value, &mut self.range_m1, &mut self.bits)
     }
 
     #[inline]
@@ -274,6 +330,7 @@ struct EmitCtx<'a> {
     below_u: Option<&'a [u8]>,
     below_v: Option<&'a [u8]>,
     preserve_alpha: bool,
+    use_simd: bool,
 }
 
 struct RowPlanes<'a> {
@@ -677,6 +734,27 @@ fn read_bmode(br: &mut BoolDecoder<'_>, p: &[u8; 9]) -> u8 {
     }
 }
 
+#[inline(never)]
+fn read_large_coeff(br: &mut BoolDecoder<'_>, p: &[u8; 11]) -> i32 {
+    if !br.read_bool(p[6]) {
+        if !br.read_bool(p[7]) {
+            5 + br.read_extra(&PCAT1)
+        } else {
+            7 + br.read_extra(&PCAT2)
+        }
+    } else if !br.read_bool(p[8]) {
+        if !br.read_bool(p[9]) {
+            11 + br.read_extra(&PCAT3)
+        } else {
+            19 + br.read_extra(&PCAT4)
+        }
+    } else if !br.read_bool(p[10]) {
+        35 + br.read_extra(&PCAT5)
+    } else {
+        67 + br.read_extra(&PCAT6)
+    }
+}
+
 /// Decode and dequantize one 4x4 residual block (RFC 6386 §13.2–13.3).
 #[inline]
 fn decode_block(
@@ -684,75 +762,90 @@ fn decode_block(
     type_probs: &[[[u8; 11]; 3]; 8],
     dq: [i32; 2],
     first: usize,
-    mut ctx: usize,
+    ctx: usize,
     out: &mut [i32; 16],
 ) -> BlockResult {
-    let mut c = first;
-    let mut skip_eob = false;
-    let mut has_ac = false;
-    let mut needs_i64 = false;
-
-    while c < 16 {
-        let band = usize::from(COEFF_BANDS[c]);
-        let p = &type_probs[band][ctx];
-        if !skip_eob && !br.read_bool(p[0]) {
-            break;
-        }
-        if !br.read_bool(p[1]) {
-            ctx = 0;
-            skip_eob = true;
-            c += 1;
-            continue;
-        }
-        skip_eob = false;
-        let mag = if !br.read_bool(p[2]) {
-            ctx = 1;
-            1
-        } else {
-            ctx = 2;
-            if !br.read_bool(p[3]) {
-                if !br.read_bool(p[4]) {
-                    2
-                } else if !br.read_bool(p[5]) {
-                    3
-                } else {
-                    4
-                }
-            } else if !br.read_bool(p[6]) {
-                if !br.read_bool(p[7]) {
-                    5 + br.read_extra(&PCAT1)
-                } else {
-                    7 + br.read_extra(&PCAT2)
-                }
-            } else if !br.read_bool(p[8]) {
-                if !br.read_bool(p[9]) {
-                    11 + br.read_extra(&PCAT3)
-                } else {
-                    19 + br.read_extra(&PCAT4)
-                }
-            } else if !br.read_bool(p[10]) {
-                35 + br.read_extra(&PCAT5)
-            } else {
-                67 + br.read_extra(&PCAT6)
+    let mut value = br.value;
+    let mut range_m1 = br.range_m1;
+    let mut bits = br.bits;
+    macro_rules! rb {
+        ($prob:expr) => {{
+            if bits < 0 {
+                (value, bits) = br.refill_vb(value, bits);
             }
-        };
-        let signed = if br.read_bit() { -mag } else { mag };
-        let q = dq[usize::from(c != 0)];
-        let val = signed * q;
-        out[usize::from(ZIGZAG[c])] = val;
-        if c != 0 {
-            has_ac = true;
-        }
-        if val.unsigned_abs() > IDCT_I32_SAFE_MAX {
-            needs_i64 = true;
-        }
-        c += 1;
+            BoolDecoder::step_bool(&mut value, &mut range_m1, &mut bits, $prob)
+        }};
     }
 
+    let mut c = first;
+    let mut p = &type_probs[usize::from(COEFF_BANDS[c & 15]) & 7][ctx.min(2)];
+    if !rb!(p[0]) {
+        br.value = value;
+        br.range_m1 = range_m1;
+        br.bits = bits;
+        return BlockResult {
+            has_token: false,
+            has_ac: false,
+            needs_i64: false,
+        };
+    }
+
+    let mut has_ac = false;
+    let mut abs_or = 0u32;
+    'outer: loop {
+        while !rb!(p[1]) {
+            c += 1;
+            if c >= 16 {
+                break 'outer;
+            }
+            p = &type_probs[usize::from(COEFF_BANDS[c]) & 7][0];
+        }
+        let (mag, next_ctx) = if !rb!(p[2]) {
+            (1, 1usize)
+        } else if !rb!(p[3]) {
+            let m = if !rb!(p[4]) {
+                2
+            } else {
+                3 + i32::from(rb!(p[5]))
+            };
+            (m, 2usize)
+        } else {
+            br.value = value;
+            br.range_m1 = range_m1;
+            br.bits = bits;
+            let m = read_large_coeff(br, p);
+            value = br.value;
+            range_m1 = br.range_m1;
+            bits = br.bits;
+            (m, 2usize)
+        };
+        if bits < 0 {
+            (value, bits) = br.refill_vb(value, bits);
+        }
+        let neg = BoolDecoder::step_bit(&mut value, &mut range_m1, &mut bits);
+        let q = dq[usize::from(c != 0)];
+        let uval = mag * q;
+        let val = if neg { -uval } else { uval };
+        out[usize::from(ZIGZAG[c]) & 15] = val;
+        has_ac |= c != 0;
+        abs_or |= uval.unsigned_abs();
+        c += 1;
+        if c >= 16 {
+            break;
+        }
+        p = &type_probs[usize::from(COEFF_BANDS[c]) & 7][next_ctx];
+        if !rb!(p[0]) {
+            break;
+        }
+    }
+
+    br.value = value;
+    br.range_m1 = range_m1;
+    br.bits = bits;
     BlockResult {
-        has_token: c != first,
+        has_token: true,
         has_ac,
-        needs_i64,
+        needs_i64: abs_or > IDCT_I32_SAFE_MAX,
     }
 }
 
@@ -886,10 +979,26 @@ fn idct_4x4_add_i64(dst: &mut [u8], stride: usize, coeffs: &[i32; 16]) {
 }
 
 #[inline]
-fn idct_4x4_add(dst: &mut [u8], stride: usize, coeffs: &[i32; 16], has_ac: bool, needs_i64: bool) {
+fn idct_4x4_add(
+    dst: &mut [u8],
+    stride: usize,
+    coeffs: &[i32; 16],
+    has_ac: bool,
+    needs_i64: bool,
+    use_simd: bool,
+) {
     if !has_ac {
         idct_4x4_dc_add(dst, stride, coeffs[0]);
-    } else if !needs_i64 && coeffs[0].unsigned_abs() <= IDCT_I32_SAFE_MAX {
+        return;
+    }
+    #[cfg(feature = "simd")]
+    if use_simd {
+        libimg_simd::vp8_idct_4x4_add(dst, stride, coeffs);
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = use_simd;
+    if !needs_i64 && coeffs[0].unsigned_abs() <= IDCT_I32_SAFE_MAX {
         idct_4x4_add_i32(dst, stride, coeffs);
     } else {
         idct_4x4_add_i64(dst, stride, coeffs);
@@ -1157,13 +1266,12 @@ fn simple_ok(p1: u8, p0: u8, q0: u8, q1: u8, limit: u8) -> bool {
 #[inline(always)]
 fn normal_ok(px: [u8; 8], limit: u8, interior: u8) -> bool {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = px;
-    simple_ok(p1, p0, q0, q1, limit)
-        && p3.abs_diff(p2) <= interior
-        && p2.abs_diff(p1) <= interior
-        && p1.abs_diff(p0) <= interior
-        && q3.abs_diff(q2) <= interior
-        && q2.abs_diff(q1) <= interior
-        && q1.abs_diff(q0) <= interior
+    if !simple_ok(p1, p0, q0, q1, limit) {
+        return false;
+    }
+    let mp = p3.abs_diff(p2).max(p2.abs_diff(p1)).max(p1.abs_diff(p0));
+    let mq = q3.abs_diff(q2).max(q2.abs_diff(q1)).max(q1.abs_diff(q0));
+    mp.max(mq) <= interior
 }
 
 #[inline(always)]
@@ -1404,25 +1512,19 @@ fn loopfilter_row(
 /// ITU-R BT.601 limited-range YUV to RGB (14-bit fixed-point, rounded).
 #[inline(always)]
 fn write_yuv_pixel<const BPP: usize>(dst: &mut [u8], y: u8, u: u8, v: u8, preserve_alpha: bool) {
-    let y1 = 19_077 * (i32::from(y) - 16) + 8_192;
-    let u1 = i32::from(u) - 128;
-    let v1 = i32::from(v) - 128;
-    dst[0] = clamp_u8((y1 + 26_149 * v1) >> 14);
-    dst[1] = clamp_u8((y1 - 6_419 * u1 - 13_320 * v1) >> 14);
-    dst[2] = clamp_u8((y1 + 33_050 * u1) >> 14);
+    const Y_BIAS: i32 = 19_077 * -16 + 8_192;
+    const R_BIAS: i32 = Y_BIAS - 26_149 * 128;
+    const G_BIAS: i32 = Y_BIAS + 6_419 * 128 + 13_320 * 128;
+    const B_BIAS: i32 = Y_BIAS - 33_050 * 128;
+    let yy = 19_077 * i32::from(y);
+    let ui = i32::from(u);
+    let vi = i32::from(v);
+    dst[0] = clamp_u8((yy + 26_149 * vi + R_BIAS) >> 14);
+    dst[1] = clamp_u8((yy - 6_419 * ui - 13_320 * vi + G_BIAS) >> 14);
+    dst[2] = clamp_u8((yy + 33_050 * ui + B_BIAS) >> 14);
     if BPP == 4 && !preserve_alpha {
         dst[3] = 255;
     }
-}
-
-#[inline(always)]
-fn blend_3_1(a: u8, b: u8) -> u8 {
-    ((3 * u16::from(a) + u16::from(b) + 2) >> 2) as u8
-}
-
-#[inline(always)]
-fn blend_9_3_3_1(a: u8, b: u8, c: u8, d: u8) -> u8 {
-    ((9 * u16::from(a) + 3 * u16::from(b) + 3 * u16::from(c) + u16::from(d) + 8) >> 4) as u8
 }
 
 #[inline]
@@ -1431,49 +1533,86 @@ fn upsample_yuv_row<const BPP: usize>(
     width: usize,
     out: &mut [u8],
     preserve_alpha: bool,
+    use_simd: bool,
 ) {
+    #[cfg(feature = "simd")]
+    if use_simd {
+        if BPP == 3 {
+            libimg_simd::vp8_upsample_yuv_row_rgb(
+                rp.y, rp.u_near, rp.u_far, rp.v_near, rp.v_far, out,
+            );
+        } else {
+            libimg_simd::vp8_upsample_yuv_row_rgba(
+                rp.y,
+                rp.u_near,
+                rp.u_far,
+                rp.v_near,
+                rp.v_far,
+                out,
+                preserve_alpha,
+            );
+        }
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = use_simd;
+
     let uv_w = width.div_ceil(2);
+    let mut uc0 = 3 * u16::from(rp.u_near[0]) + u16::from(rp.u_far[0]);
+    let mut vc0 = 3 * u16::from(rp.v_near[0]) + u16::from(rp.v_far[0]);
     write_yuv_pixel::<BPP>(
         &mut out[..BPP],
         rp.y[0],
-        blend_3_1(rp.u_near[0], rp.u_far[0]),
-        blend_3_1(rp.v_near[0], rp.v_far[0]),
+        ((uc0 + 2) >> 2) as u8,
+        ((vc0 + 2) >> 2) as u8,
         preserve_alpha,
     );
 
-    for k in 0..uv_w - 1 {
-        let (un0, un1) = (rp.u_near[k], rp.u_near[k + 1]);
-        let (uf0, uf1) = (rp.u_far[k], rp.u_far[k + 1]);
-        let (vn0, vn1) = (rp.v_near[k], rp.v_near[k + 1]);
-        let (vf0, vf1) = (rp.v_far[k], rp.v_far[k + 1]);
-        let x1 = 2 * k + 1;
-        let o1 = x1 * BPP;
+    let pairs = uv_w - 1;
+    let y_mid = rp.y[1..1 + 2 * pairs].as_chunks::<2>().0;
+    let out_mid = out[BPP..BPP + 2 * pairs * BPP]
+        .as_chunks_mut::<BPP>()
+        .0
+        .as_chunks_mut::<2>()
+        .0;
+    for (((((dp, &[y1, y2]), &un1), &uf1), &vn1), &vf1) in out_mid
+        .iter_mut()
+        .zip(y_mid)
+        .zip(&rp.u_near[1..uv_w])
+        .zip(&rp.u_far[1..uv_w])
+        .zip(&rp.v_near[1..uv_w])
+        .zip(&rp.v_far[1..uv_w])
+    {
+        let uc1 = 3 * u16::from(un1) + u16::from(uf1);
+        let vc1 = 3 * u16::from(vn1) + u16::from(vf1);
+        let us = uc0 + uc1 + 8;
+        let vs = vc0 + vc1 + 8;
         write_yuv_pixel::<BPP>(
-            &mut out[o1..o1 + BPP],
-            rp.y[x1],
-            blend_9_3_3_1(un0, un1, uf0, uf1),
-            blend_9_3_3_1(vn0, vn1, vf0, vf1),
+            &mut dp[0],
+            y1,
+            ((us + 2 * uc0) >> 4) as u8,
+            ((vs + 2 * vc0) >> 4) as u8,
             preserve_alpha,
         );
-        let o2 = o1 + BPP;
         write_yuv_pixel::<BPP>(
-            &mut out[o2..o2 + BPP],
-            rp.y[x1 + 1],
-            blend_9_3_3_1(un1, un0, uf1, uf0),
-            blend_9_3_3_1(vn1, vn0, vf1, vf0),
+            &mut dp[1],
+            y2,
+            ((us + 2 * uc1) >> 4) as u8,
+            ((vs + 2 * vc1) >> 4) as u8,
             preserve_alpha,
         );
+        uc0 = uc1;
+        vc0 = vc1;
     }
 
     if width.is_multiple_of(2) {
         let last_x = width - 1;
-        let last_uv = uv_w - 1;
         let o = last_x * BPP;
         write_yuv_pixel::<BPP>(
             &mut out[o..o + BPP],
             rp.y[last_x],
-            blend_3_1(rp.u_near[last_uv], rp.u_far[last_uv]),
-            blend_3_1(rp.v_near[last_uv], rp.v_far[last_uv]),
+            ((uc0 + 2) >> 2) as u8,
+            ((vc0 + 2) >> 2) as u8,
             preserve_alpha,
         );
     }
@@ -1525,6 +1664,7 @@ fn emit_strip<const BPP: usize>(ctx: &EmitCtx<'_>, out: &mut [u8]) {
             ctx.width,
             &mut out[dst_off..dst_off + row_bytes],
             ctx.preserve_alpha,
+            ctx.use_simd,
         );
     }
 }
@@ -1617,6 +1757,10 @@ fn decode_vp8_body(
     let mut scratch = [0u8; 17 * MB_SCRATCH_STRIDE];
     let preserve_alpha = mode == Vp8Output::Rgba8PreserveAlpha;
     let is_rgba = mode != Vp8Output::Rgb8;
+    #[cfg(feature = "simd")]
+    let use_simd = live.simd && libimg_simd::has_hw_webp();
+    #[cfg(not(feature = "simd"))]
+    let use_simd = false;
 
     for mb_y in 0..mb_rows {
         let part_idx = mb_y & (hdr.num_parts - 1);
@@ -1701,6 +1845,7 @@ fn decode_vp8_body(
                                     &coeffs,
                                     res.has_ac,
                                     res.needs_i64,
+                                    use_simd,
                                 );
                             }
                         }
@@ -1764,6 +1909,7 @@ fn decode_vp8_body(
                                     &coeffs,
                                     res.has_ac,
                                     res.needs_i64,
+                                    use_simd,
                                 );
                             }
                         }
@@ -1816,6 +1962,7 @@ fn decode_vp8_body(
                                     &coeffs,
                                     res.has_ac,
                                     res.needs_i64,
+                                    use_simd,
                                 );
                             }
                         }
@@ -1879,6 +2026,7 @@ fn decode_vp8_body(
                 below_u: Some(&cur.u[..uv_stride]),
                 below_v: Some(&cur.v[..uv_stride]),
                 preserve_alpha,
+                use_simd,
             };
             if is_rgba {
                 emit_strip::<4>(&ctx, out);
@@ -1910,6 +2058,7 @@ fn decode_vp8_body(
         below_u: None,
         below_v: None,
         preserve_alpha,
+        use_simd,
     };
     if is_rgba {
         emit_strip::<4>(&ctx, out);

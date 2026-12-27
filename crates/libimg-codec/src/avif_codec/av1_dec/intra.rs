@@ -49,45 +49,416 @@ pub(super) struct IntraPredParams {
     pub(super) filter_type: bool,
     pub(super) use_filter_intra: bool,
     pub(super) filter_intra_mode: u8,
+    pub(super) simd: bool,
+}
+
+/// Reusable per-tile edge scratch avoiding per-block 1 KiB zero-initialization.
+pub(super) struct IntraEdgeScratch {
+    above: [u16; EDGE_CAP],
+    left: [u16; EDGE_CAP],
+}
+
+impl IntraEdgeScratch {
+    pub(super) const fn new() -> Self {
+        Self {
+            above: [0; EDGE_CAP],
+            left: [0; EDGE_CAP],
+        }
+    }
+}
+
+#[inline(always)]
+fn gather_above_u8(buf: &[u8], p: &IntraPredParams, w: usize, out: &mut [u8]) {
+    if !p.have_above {
+        let v = if p.have_left {
+            buf[p.y * p.stride + (p.x - 1)]
+        } else {
+            127
+        };
+        out[..w].fill(v);
+        return;
+    }
+    let row_base = (p.y - 1) * p.stride;
+    if p.x + w - 1 <= p.max_x {
+        out[..w].copy_from_slice(&buf[row_base + p.x..row_base + p.x + w]);
+    } else {
+        let limit = p.max_x;
+        for (i, d) in out[..w].iter_mut().enumerate() {
+            *d = buf[row_base + limit.min(p.x + i)];
+        }
+    }
+}
+
+#[inline(always)]
+fn gather_left_u8(buf: &[u8], p: &IntraPredParams, h: usize, out: &mut [u8]) {
+    if !p.have_left {
+        let v = if p.have_above {
+            buf[(p.y - 1) * p.stride + p.x]
+        } else {
+            129
+        };
+        out[..h].fill(v);
+        return;
+    }
+    let col_x = p.x - 1;
+    if p.y + h - 1 <= p.max_y {
+        let mut idx = p.y * p.stride + col_x;
+        for d in &mut out[..h] {
+            *d = buf[idx];
+            idx += p.stride;
+        }
+    } else {
+        let limit = p.max_y;
+        for (i, d) in out[..h].iter_mut().enumerate() {
+            *d = buf[limit.min(p.y + i) * p.stride + col_x];
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_row_pow2(dst: &mut [u8], w: usize, val: u8) {
+    match w {
+        4 => dst[..4].copy_from_slice(&[val; 4]),
+        8 => dst[..8].copy_from_slice(&[val; 8]),
+        16 => dst[..16].copy_from_slice(&[val; 16]),
+        32 => dst[..32].copy_from_slice(&[val; 32]),
+        64 => dst[..64].copy_from_slice(&[val; 64]),
+        _ => dst[..w].fill(val),
+    }
+}
+
+#[inline(always)]
+fn copy_row_pow2(dst: &mut [u8], src: &[u8; 64], w: usize) {
+    match w {
+        4 => dst[..4].copy_from_slice(&src[..4]),
+        8 => dst[..8].copy_from_slice(&src[..8]),
+        16 => dst[..16].copy_from_slice(&src[..16]),
+        32 => dst[..32].copy_from_slice(&src[..32]),
+        64 => dst[..64].copy_from_slice(src),
+        _ => dst[..w].copy_from_slice(&src[..w]),
+    }
+}
+
+#[inline]
+fn predict_intra_u8_fast(buf: &mut [u8], p: &IntraPredParams, w: usize, h: usize) -> bool {
+    let stride = p.stride;
+    let start = p.y * stride + p.x;
+    if p.mode == DC_PRED {
+        let val: u8 = if p.have_left && p.have_above {
+            let mut sum = 0u32;
+            if p.x + w - 1 <= p.max_x {
+                let row = &buf[(p.y - 1) * stride + p.x..][..w];
+                for &v in row {
+                    sum += u32::from(v);
+                }
+            } else {
+                let mut a = [0u8; 64];
+                gather_above_u8(buf, p, w, &mut a);
+                for &v in &a[..w] {
+                    sum += u32::from(v);
+                }
+            }
+            if p.y + h - 1 <= p.max_y {
+                let mut idx = p.y * stride + (p.x - 1);
+                for _ in 0..h {
+                    sum += u32::from(buf[idx]);
+                    idx += stride;
+                }
+            } else {
+                let mut l = [0u8; 64];
+                gather_left_u8(buf, p, h, &mut l);
+                for &v in &l[..h] {
+                    sum += u32::from(v);
+                }
+            }
+            if p.log2_w == p.log2_h {
+                ((sum + (w as u32)) >> (p.log2_w + 1)) as u8
+            } else {
+                let wh = (w + h) as u32;
+                ((sum + (wh >> 1)) / wh) as u8
+            }
+        } else if p.have_left {
+            let mut l = [0u8; 64];
+            gather_left_u8(buf, p, h, &mut l);
+            let sum: u32 = l[..h].iter().map(|&v| u32::from(v)).sum();
+            ((sum + ((h as u32) >> 1)) >> p.log2_h) as u8
+        } else if p.have_above {
+            let mut a = [0u8; 64];
+            gather_above_u8(buf, p, w, &mut a);
+            let sum: u32 = a[..w].iter().map(|&v| u32::from(v)).sum();
+            ((sum + ((w as u32) >> 1)) >> p.log2_w) as u8
+        } else {
+            128
+        };
+        match w {
+            4 => {
+                let r = [val; 4];
+                for i in 0..h {
+                    buf[start + i * stride..][..4].copy_from_slice(&r);
+                }
+            }
+            8 => {
+                let r = [val; 8];
+                for i in 0..h {
+                    buf[start + i * stride..][..8].copy_from_slice(&r);
+                }
+            }
+            16 => {
+                let r = [val; 16];
+                for i in 0..h {
+                    buf[start + i * stride..][..16].copy_from_slice(&r);
+                }
+            }
+            32 => {
+                let r = [val; 32];
+                for i in 0..h {
+                    buf[start + i * stride..][..32].copy_from_slice(&r);
+                }
+            }
+            64 => {
+                let r = [val; 64];
+                for i in 0..h {
+                    buf[start + i * stride..][..64].copy_from_slice(&r);
+                }
+            }
+            _ => {
+                for i in 0..h {
+                    buf[start + i * stride..start + i * stride + w].fill(val);
+                }
+            }
+        }
+        return true;
+    }
+    if p.mode == V_PRED && p.angle_delta == 0 {
+        let mut a = [0u8; 64];
+        gather_above_u8(buf, p, w, &mut a);
+        for i in 0..h {
+            copy_row_pow2(&mut buf[start + i * stride..], &a, w);
+        }
+        return true;
+    }
+    if p.mode == H_PRED && p.angle_delta == 0 {
+        if p.have_left && p.y + h - 1 <= p.max_y {
+            for i in 0..h {
+                let rb = start + i * stride;
+                let v = buf[rb - 1];
+                fill_row_pow2(&mut buf[rb..], w, v);
+            }
+        } else {
+            let mut l = [0u8; 64];
+            gather_left_u8(buf, p, h, &mut l);
+            for (i, &v) in l[..h].iter().enumerate() {
+                fill_row_pow2(&mut buf[start + i * stride..], w, v);
+            }
+        }
+        return true;
+    }
+    if is_smooth_mode(p.mode) {
+        let mut a = [0u8; 64];
+        let mut l = [0u8; 64];
+        gather_above_u8(buf, p, w, &mut a);
+        gather_left_u8(buf, p, h, &mut l);
+        let wx = smooth_weights(p.log2_w);
+        let wy = smooth_weights(p.log2_h);
+        #[cfg(feature = "simd")]
+        if p.simd && w >= 8 {
+            let sm = if p.mode == SMOOTH_PRED {
+                libimg_simd::Av1SmoothMode::Both
+            } else if p.mode == SMOOTH_V_PRED {
+                libimg_simd::Av1SmoothMode::Vert
+            } else {
+                libimg_simd::Av1SmoothMode::Horiz
+            };
+            libimg_simd::av1_intra_smooth_u8(
+                &mut buf[start..],
+                stride,
+                &a[..w],
+                &l[..h],
+                wx,
+                wy,
+                sm,
+            );
+            return true;
+        }
+        let bl = i32::from(l[h - 1]);
+        let tr = i32::from(a[w - 1]);
+        if p.mode == SMOOTH_PRED {
+            for i in 0..h {
+                let sy = i32::from(wy[i]);
+                let isy_bl = (256 - sy) * bl + 256;
+                let li = i32::from(l[i]);
+                let row = &mut buf[start + i * stride..start + i * stride + w];
+                for j in 0..w {
+                    let sx = i32::from(wx[j]);
+                    row[j] =
+                        ((sy * i32::from(a[j]) + isy_bl + sx * li + (256 - sx) * tr) >> 9) as u8;
+                }
+            }
+        } else if p.mode == SMOOTH_V_PRED {
+            for (i, &wyi) in wy[..h].iter().enumerate() {
+                let sy = i32::from(wyi);
+                let isy_bl = (256 - sy) * bl + 128;
+                let row = &mut buf[start + i * stride..start + i * stride + w];
+                for j in 0..w {
+                    row[j] = ((sy * i32::from(a[j]) + isy_bl) >> 8) as u8;
+                }
+            }
+        } else {
+            for (i, &lv) in l[..h].iter().enumerate() {
+                let li = i32::from(lv);
+                let row = &mut buf[start + i * stride..start + i * stride + w];
+                for j in 0..w {
+                    let sx = i32::from(wx[j]);
+                    row[j] = ((sx * li + (256 - sx) * tr + 128) >> 8) as u8;
+                }
+            }
+        }
+        return true;
+    }
+    if !is_directional_mode(p.mode) {
+        // PAETH_PRED
+        let mut a = [0u8; 64];
+        let mut l = [0u8; 64];
+        gather_above_u8(buf, p, w, &mut a);
+        gather_left_u8(buf, p, h, &mut l);
+        let tl = if p.have_above && p.have_left {
+            buf[(p.y - 1) * stride + (p.x - 1)]
+        } else if p.have_above {
+            buf[(p.y - 1) * stride + p.x]
+        } else if p.have_left {
+            buf[p.y * stride + (p.x - 1)]
+        } else {
+            128
+        };
+        #[cfg(feature = "simd")]
+        if p.simd && w >= 8 {
+            libimg_simd::av1_intra_paeth_u8(&mut buf[start..], stride, &a[..w], &l[..h], tl);
+            return true;
+        }
+        let tli = i32::from(tl);
+        for (i, &lu) in l[..h].iter().enumerate() {
+            let li = i32::from(lu);
+            let pt = (li - tli).abs();
+            let row = &mut buf[start + i * stride..start + i * stride + w];
+            for (d, &au) in row.iter_mut().zip(&a[..w]) {
+                let ai = i32::from(au);
+                let pl = (ai - tli).abs();
+                let ptl = (ai + li - 2 * tli).abs();
+                *d = if pl <= pt && pl <= ptl {
+                    lu
+                } else if pt <= ptl {
+                    au
+                } else {
+                    tl
+                };
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// AV1 §7.11.2 `predict_intra`.
-pub(super) fn predict_intra(plane: &mut Samples, p: &IntraPredParams) {
+pub(super) fn predict_intra(
+    plane: &mut Samples,
+    p: &IntraPredParams,
+    scratch: &mut IntraEdgeScratch,
+) {
+    #[cfg(not(feature = "simd"))]
+    let _ = p.simd;
     let w = 1usize << p.log2_w;
     let h = 1usize << p.log2_h;
+    if !p.use_filter_intra
+        && let Samples::Eight(buf) = plane
+        && predict_intra_u8_fast(buf, p, w, h)
+    {
+        return;
+    }
+
     let wh = w + h;
     let mid = 1u16 << (p.bit_depth - 1);
+    let (need_a, need_l) = if !p.use_filter_intra && is_directional_mode(p.mode) {
+        let ang = i32::from(t::MODE_TO_ANGLE[usize::from(p.mode)])
+            + i32::from(p.angle_delta) * ANGLE_STEP;
+        (
+            if ang < 90 { wh } else { w },
+            if ang > 180 { wh } else { h },
+        )
+    } else {
+        (w, h)
+    };
 
-    let mut above = [0u16; EDGE_CAP];
-    let mut left = [0u16; EDGE_CAP];
+    let above = &mut scratch.above;
+    let left = &mut scratch.left;
 
-    // Assemble AboveRow[0..w+h-1].
+    // Assemble AboveRow[0..need_a-1].
     if !p.have_above && p.have_left {
         let v = plane.get(p.y * p.stride + (p.x - 1));
-        above[EDGE_OFF..EDGE_OFF + wh].fill(v);
+        above[EDGE_OFF..EDGE_OFF + need_a].fill(v);
     } else if !p.have_above {
-        above[EDGE_OFF..EDGE_OFF + wh].fill(mid - 1);
+        above[EDGE_OFF..EDGE_OFF + need_a].fill(mid - 1);
     } else {
         let span = if p.have_above_right { 2 * w } else { w };
         let limit = p.max_x.min(p.x + span - 1);
         let row_base = (p.y - 1) * p.stride;
-        for i in 0..wh {
-            above[EDGE_OFF + i] = plane.get(row_base + limit.min(p.x + i));
+        match plane {
+            Samples::Eight(b) => {
+                let direct = (limit.saturating_sub(p.x) + 1).min(need_a);
+                if p.x <= limit {
+                    for (d, &v) in above[EDGE_OFF..EDGE_OFF + direct]
+                        .iter_mut()
+                        .zip(&b[row_base + p.x..row_base + p.x + direct])
+                    {
+                        *d = u16::from(v);
+                    }
+                    if direct < need_a {
+                        above[EDGE_OFF + direct..EDGE_OFF + need_a]
+                            .fill(u16::from(b[row_base + limit]));
+                    }
+                } else {
+                    above[EDGE_OFF..EDGE_OFF + need_a].fill(u16::from(b[row_base + limit]));
+                }
+            }
+            Samples::High(b) => {
+                for i in 0..need_a {
+                    above[EDGE_OFF + i] = b[row_base + limit.min(p.x + i)];
+                }
+            }
         }
     }
 
-    // Assemble LeftCol[0..w+h-1].
+    // Assemble LeftCol[0..need_l-1].
     if !p.have_left && p.have_above {
         let v = plane.get((p.y - 1) * p.stride + p.x);
-        left[EDGE_OFF..EDGE_OFF + wh].fill(v);
+        left[EDGE_OFF..EDGE_OFF + need_l].fill(v);
     } else if !p.have_left {
-        left[EDGE_OFF..EDGE_OFF + wh].fill(mid + 1);
+        left[EDGE_OFF..EDGE_OFF + need_l].fill(mid + 1);
     } else {
         let span = if p.have_below_left { 2 * h } else { h };
         let limit = p.max_y.min(p.y + span - 1);
         let col_x = p.x - 1;
-        for i in 0..wh {
-            left[EDGE_OFF + i] = plane.get(limit.min(p.y + i) * p.stride + col_x);
+        match plane {
+            Samples::Eight(b) => {
+                if p.y <= limit {
+                    let direct = (limit - p.y + 1).min(need_l);
+                    let mut idx = p.y * p.stride + col_x;
+                    for d in &mut left[EDGE_OFF..EDGE_OFF + direct] {
+                        *d = u16::from(b[idx]);
+                        idx += p.stride;
+                    }
+                    if direct < need_l {
+                        left[EDGE_OFF + direct..EDGE_OFF + need_l]
+                            .fill(u16::from(b[limit * p.stride + col_x]));
+                    }
+                } else {
+                    left[EDGE_OFF..EDGE_OFF + need_l].fill(u16::from(b[limit * p.stride + col_x]));
+                }
+            }
+            Samples::High(b) => {
+                for i in 0..need_l {
+                    left[EDGE_OFF + i] = b[limit.min(p.y + i) * p.stride + col_x];
+                }
+            }
         }
     }
 
@@ -105,15 +476,15 @@ pub(super) fn predict_intra(plane: &mut Samples, p: &IntraPredParams) {
     left[EDGE_OFF - 1] = corner;
 
     if p.use_filter_intra {
-        predict_filter_intra(plane, p, &above, &left, w, h);
+        predict_filter_intra(plane, p, above, left, w, h);
     } else if is_directional_mode(p.mode) {
-        predict_directional(plane, p, &mut above, &mut left, w, h);
+        predict_directional(plane, p, above, left, w, h);
     } else if is_smooth_mode(p.mode) {
-        predict_smooth(plane, p, &above, &left, w, h);
+        predict_smooth(plane, p, above, left, w, h);
     } else if p.mode == DC_PRED {
-        predict_dc(plane, p, &above, &left, w, h);
+        predict_dc(plane, p, above, left, w, h);
     } else {
-        predict_paeth(plane, p, &above, &left, w, h);
+        predict_paeth(plane, p, above, left, w, h);
     }
 }
 

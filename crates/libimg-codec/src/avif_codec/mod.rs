@@ -248,6 +248,7 @@ struct DecodeCtx<'a> {
     meta: &'a AvifMeta<'a>,
     active: HashSet<u32>,
     tile_steps: u64,
+    simd: bool,
 }
 
 struct DecodedRgb {
@@ -306,24 +307,32 @@ fn preflight_avif_input(
 /// primary item, frame 0 of its `moov`/`trak` sequence is decoded.
 pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
-    decode_avif_preflighted(src, budget, &report)
+    decode_avif_preflighted(src, budget, &report, false)
 }
 
 pub(crate) fn decode_avif_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &preflight::PreflightReport,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     validate_avif_preflight(src, report)?;
     let container = parse_avif_container_parts(src, budget)?;
     if let Some(ref meta) = container.meta
         && let Some(pitm_id) = meta.primary_item_id
     {
-        return decode_avif_primary(src, meta, pitm_id, report.frames.max(1), budget);
+        return decode_avif_primary(
+            src,
+            meta,
+            pitm_id,
+            report.frames.max(1),
+            budget,
+            simd_enabled,
+        );
     }
     if let Some((moov_body, moov_off)) = container.moov {
         let moov = parse_moov_box(moov_body, moov_off, src.len() as u64, budget)?;
-        let mut seq = decode_avis_tracks(src, &moov, budget, Some(1))?;
+        let mut seq = decode_avis_tracks(src, &moov, budget, Some(1), simd_enabled)?;
         return Ok(seq.frames.swap_remove(0).image);
     }
     if container.meta.is_some() {
@@ -345,6 +354,14 @@ pub(crate) fn decode_avif_preflighted(
 /// Validates `stts`, `stsc`, `stsz`, `stco`/`co64`, `elst`, `tkhd`, `mdhd`, `max_frames`,
 /// sample bounds, and cumulative live-byte / decompression-ratio budgets before decoding frames.
 pub fn decode_avif_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequence> {
+    decode_avif_frames_with_simd(src, budget, false)
+}
+
+pub(crate) fn decode_avif_frames_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<ImageSequence> {
     let _ = preflight_avif_input(src, budget)?;
     let container = parse_avif_container_parts(src, budget)?;
     let is_seq_brand = has_avis_brand(src);
@@ -359,13 +376,13 @@ pub fn decode_avif_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<Imag
             .iter()
             .any(|t| matches!(t.handler_type.as_ref(), Some(b"pict" | b"vide")));
         if has_visual || is_seq_brand || !has_still {
-            return decode_avis_tracks(src, &moov, budget, None);
+            return decode_avis_tracks(src, &moov, budget, None, simd_enabled);
         }
     }
     if let Some(ref meta) = container.meta
         && let Some(pitm_id) = meta.primary_item_id
     {
-        let img = decode_avif_primary(src, meta, pitm_id, 1, budget)?;
+        let img = decode_avif_primary(src, meta, pitm_id, 1, budget, simd_enabled)?;
         return Ok(ImageSequence::from_frames(vec![ImageFrame::new(img)])?
             .with_loop_count(LoopCount::ONCE));
     }
@@ -438,6 +455,7 @@ fn decode_avif_primary(
     pitm_id: u32,
     frame_count: u32,
     budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     // When `pitm` is an ISO 21496-1 `tmap` derived item, decode its base SDR/HDR item (`dimg[0]`)
     // and attach the `tmap` + gain-map item (`dimg[1]`) as `DecodedImage::gain_map`.
@@ -456,11 +474,19 @@ fn decode_avif_primary(
         (pitm_id, None)
     };
 
+    #[cfg(feature = "simd")]
+    let simd = simd_enabled && libimg_simd::has_hw_av1();
+    #[cfg(not(feature = "simd"))]
+    let simd = {
+        let _ = simd_enabled;
+        false
+    };
     let mut ctx = DecodeCtx {
         src,
         meta,
         active: HashSet::new(),
         tile_steps: 0,
+        simd,
     };
 
     if meta.item_types.get(&primary_id) == Some(b"unci") {
@@ -827,6 +853,7 @@ fn decode_av01_picture(
     props: &ResolvedProps<'_>,
     channels: u64,
     budget: &ResourceBudget,
+    simd: bool,
 ) -> ImgResult<Picture> {
     let src_len = src.len() as u64;
     let payload = read_item_data(src, meta, item_id, budget)?;
@@ -863,6 +890,7 @@ fn decode_av01_picture(
         Some(av1c) => Decoder::from_av1c(av1c, budget)?,
         None => Decoder::new(),
     };
+    decoder.set_simd(simd);
     let mut pics = decoder.decode(&payload, budget, false)?;
     if pics.is_empty() {
         return Err(ImgError::malformed(
@@ -1043,8 +1071,8 @@ fn decode_rgb_item(
         let effective_nclx = props.nclx.or(inherited_nclx);
         let mut decoded = match &item_type {
             b"av01" => {
-                let pic = decode_av01_picture(src, meta, item_id, &props, 3, budget)?;
-                let samples = picture_to_rgb(&pic, effective_nclx)?;
+                let pic = decode_av01_picture(src, meta, item_id, &props, 3, budget, ctx.simd)?;
+                let samples = picture_to_rgb_with_simd(&pic, effective_nclx, ctx.simd)?;
                 DecodedRgb {
                     width: pic.width as u32,
                     height: pic.height as u32,
@@ -1199,7 +1227,7 @@ fn decode_alpha_item(
         let props = resolve_item_props(meta, item_id)?;
         let mut decoded = match &item_type {
             b"av01" => {
-                let pic = decode_av01_picture(src, meta, item_id, &props, 1, budget)?;
+                let pic = decode_av01_picture(src, meta, item_id, &props, 1, budget, ctx.simd)?;
                 let full_range = props.nclx.map_or(pic.full_range, |n| n.full_range);
                 let samples = picture_to_alpha(&pic, full_range);
                 DecodedAlpha {
@@ -1485,7 +1513,18 @@ fn select_yuv_matrix(mc: u8) -> YuvMatrix {
     }
 }
 
+#[cfg(test)]
 fn picture_to_rgb(pic: &Picture, nclx: Option<NclxColor>) -> ImgResult<RasterSamples> {
+    picture_to_rgb_with_simd(pic, nclx, false)
+}
+
+fn picture_to_rgb_with_simd(
+    pic: &Picture,
+    nclx: Option<NclxColor>,
+    simd: bool,
+) -> ImgResult<RasterSamples> {
+    #[cfg(not(feature = "simd"))]
+    let _ = simd;
     let mc = match nclx {
         Some(n) if n.matrix != 2 && n.matrix <= 255 => n.matrix as u8,
         _ => pic.matrix_coefficients,
@@ -1578,6 +1617,32 @@ fn picture_to_rgb(pic: &Picture, nclx: Option<NclxColor>) -> ImgResult<RasterSam
             let k_bcb = 2.0 * (1.0 - kb);
             let k_gcb = 2.0 * kb * (1.0 - kb) / kg;
             let k_gcr = 2.0 * kr * (1.0 - kr) / kg;
+            #[cfg(feature = "simd")]
+            if simd {
+                let params = libimg_simd::Av1Yuv8Params {
+                    y_off,
+                    y_scale,
+                    c_mid,
+                    c_scale,
+                    k_rcr,
+                    k_bcb,
+                    k_gcb,
+                    k_gcr,
+                };
+                let mut out = vec![0u8; w * h * 3];
+                let out_px = out.as_chunks_mut::<3>().0;
+                let uv_w = (w + sx) >> sx;
+                let sx1 = sx == 1;
+                for row in 0..h {
+                    let y_row = &yp[row * pic.y_stride..row * pic.y_stride + w];
+                    let uv_base = (row >> sy) * pic.uv_stride;
+                    let u_row = &up[uv_base..uv_base + uv_w];
+                    let v_row = &vp[uv_base..uv_base + uv_w];
+                    let dst = &mut out_px[row * w..(row + 1) * w];
+                    libimg_simd::av1_yuv8_to_rgb_row(y_row, u_row, v_row, dst, sx1, &params);
+                }
+                return Ok(RasterSamples::U8(out));
+            }
             let mut y_lut = [0.0f32; 256];
             let mut r_cr_lut = [0.0f32; 256];
             let mut b_cb_lut = [0.0f32; 256];

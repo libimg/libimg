@@ -207,7 +207,8 @@ pub fn decode_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequ
 }
 
 /// Same as [`decode_frames`], forwarding `simd_enabled` to multi-frame decoders that support
-/// opt-in isolated `libimg-simd` kernels (currently PNG/APNG when `libimg-codec/simd` is enabled).
+/// opt-in isolated `libimg-simd` kernels (PNG/APNG, WebP, and AVIF/`avis` when
+/// `libimg-codec/simd` is enabled).
 pub fn decode_frames_with_simd(
     src: &[u8],
     budget: &ResourceBudget,
@@ -227,10 +228,12 @@ pub fn decode_frames_with_simd(
             crate::png_codec::decode_png_frames_with_simd(src, budget, simd_enabled)
         }
         #[cfg(feature = "webp")]
-        ContainerKind::Webp => crate::webp_codec::decode_webp_sequence(src, budget),
+        ContainerKind::Webp => {
+            crate::webp_codec::decode_webp_sequence_with_simd(src, budget, simd_enabled)
+        }
         #[cfg(feature = "avif")]
         ContainerKind::Isobmff if is_avif_brand(src) => {
-            crate::avif_codec::decode_avif_frames(src, budget)
+            crate::avif_codec::decode_avif_frames_with_simd(src, budget, simd_enabled)
         }
         #[cfg(feature = "tiff")]
         ContainerKind::Tiff => {
@@ -266,6 +269,15 @@ pub fn decode_frames_source<S: ByteSource + ?Sized>(
     source: &S,
     budget: &ResourceBudget,
 ) -> ImgResult<(ImageSequence, IoSnapshot)> {
+    decode_frames_source_with_simd(source, budget, false)
+}
+
+/// Same as [`decode_frames_source`], forwarding `simd_enabled` to [`decode_frames_with_simd`].
+pub fn decode_frames_source_with_simd<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<(ImageSequence, IoSnapshot)> {
     budget.validate()?;
     if let Some(total) = source.len() {
         if total == 0 {
@@ -276,7 +288,7 @@ pub fn decode_frames_source<S: ByteSource + ?Sized>(
 
     let metered = MeteredSource::with_budget(BorrowSource(source), budget.clone());
     if let Some(slice) = source.as_slice() {
-        let seq = decode_frames(slice, budget)?;
+        let seq = decode_frames_with_simd(slice, budget, simd_enabled)?;
         metered.meter().record_read(0, slice.len() as u64);
         return Ok((seq, metered.meter().snapshot()));
     }
@@ -416,7 +428,7 @@ pub fn decode_frames_source<S: ByteSource + ?Sized>(
     }
     let mut decode_budget = budget.clone();
     decode_budget.max_live_bytes = remaining_live;
-    let seq = decode_frames(&buf, &decode_budget)?;
+    let seq = decode_frames_with_simd(&buf, &decode_budget, simd_enabled)?;
     Ok((seq, metered.meter().snapshot()))
 }
 

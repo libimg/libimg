@@ -1,19 +1,25 @@
 use crate::{
+    Av1CdefParams, Av1InvTxParams, Av1LpfParams, Av1SmoothMode, Av1Tx1d, Av1Yuv8Params,
     BayerRowPhase, SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, adler32_update,
-    affine_4x4_rgba_f32, alpha_u8_to_f32_scan, bayer_mhc_develop_row_rgba_f32,
+    affine_4x4_rgba_f32, alpha_u8_to_f32_scan, av1_add_dc_u8, av1_cdef_filter_interior_u8,
+    av1_cdf4_step, av1_intra_paeth_u8, av1_intra_smooth_u8, av1_inv_tx_2d_add_u8,
+    av1_lpf_h_edge_u8, av1_lpf_v_edge_u8, av1_yuv8_to_rgb_row, bayer_mhc_develop_row_rgba_f32,
     bayer_mhc_develop_row_rgba_f32_bytes, bayer_normalize_row_u16_to_f32, bayer_unpack_12be_u16,
     color_matrix_3x3_rgba_f32, convolve_h_border_rgba_f32, convolve_h_rgba_f32,
-    convolve_v_row_rgba_f32, crc32_update, exr_dwa_idct_8x8_f16, exr_f16_to_f32_bits,
-    exr_f32_to_f16_bits, gain_bias_rgba_f32, jpeg_idct_8x8_t, jpeg_idct_8x8_t_low4,
+    convolve_v_row_rgba_f32, crc32_update, exr_dwa_idct_8x8_f16, exr_dwa_idct_csc_lut_rgba_8x8,
+    exr_f16_to_f32_bits, exr_f32_to_f16_bits, exr_piz_pack_rgb_lut_f32, exr_piz_wdec14_rows_p1,
+    exr_piz_wdec14_rows_p2, gain_bias_rgba_f32, jpeg_idct_8x8_t, jpeg_idct_8x8_t_low4,
     jpeg_upsample_h2v2, jpeg_ycbcr_to_rgb, linear_to_srgb_rgba_f32, masked_lerp_rgba_f32,
     png_unfilter_avg, png_unfilter_paeth, png_unfilter_sub, png_unfilter_up, resample_h_rgba_f32,
     resample_v_row_rgba_f32, rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8, rgba_f32_to_u8,
     rgba_to_rgb_compact, rgba_u8_to_f32, scalar, srgb_to_linear_rgba_f32, swap_u16_be_ne,
-    vp8l_inverse_color_run, vp8l_predictor_run, vp8l_subtract_green,
+    vp8_idct_4x4_add, vp8_upsample_yuv_row_rgb, vp8_upsample_yuv_row_rgba, vp8l_inverse_color_run,
+    vp8l_predictor_run, vp8l_subtract_green,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::{
-    has_hw_adler32, has_hw_crc32, has_hw_exr_f16c, has_hw_jpeg, has_hw_png_unfilter, has_hw_webp,
+    has_hw_adler32, has_hw_av1, has_hw_crc32, has_hw_exr_f16c, has_hw_jpeg, has_hw_png_unfilter,
+    has_hw_webp,
 };
 
 /// Deterministic SplitMix64 PRNG for reproducible fuzz-style differential tests without external deps.
@@ -1906,5 +1912,638 @@ fn exr_f16_f32_and_dwa_idct_match_scalar_exhaustively() {
             de.map(f32::to_bits),
             "dwa idct mismatch iter={iter}"
         );
+    }
+}
+
+#[test]
+fn vp8_lossy_kernels_match_scalar_bit_exact() {
+    let mut rng = Rng(0x51a7_7112_0001_u64);
+
+    // 4x4 IDCT + add: zero, DC, small, extreme VP8 cat6-scale, and padded/short strides.
+    for stride in [4usize, 5, 8, 16, 19] {
+        for iter in 0..128usize {
+            let mut coeffs = [0i32; 16];
+            match iter {
+                0 => {}
+                1 => coeffs[0] = 2048,
+                2 => coeffs[0] = -2048,
+                3 => coeffs.fill(2048 * 1024),
+                4 => coeffs.fill(-2048 * 1024),
+                5 => {
+                    for (i, c) in coeffs.iter_mut().enumerate() {
+                        *c = if i % 2 == 0 { 500_000 } else { -500_000 };
+                    }
+                }
+                6 => coeffs.fill(10_000),
+                7 => {
+                    for (i, c) in coeffs.iter_mut().enumerate() {
+                        *c = if i % 4 == 3 { -10_000 } else { 10_000 };
+                    }
+                }
+                _ => {
+                    let span = if iter % 3 == 0 { 4096 } else { 200_000 };
+                    for c in &mut coeffs {
+                        *c = (rng.next_u64() as i32) % span;
+                    }
+                }
+            }
+            let len = 3 * stride + 4 + (iter % 5);
+            let mut base = vec![0u8; len];
+            for b in &mut base {
+                *b = rng.next_u64() as u8;
+            }
+            let mut g = base.clone();
+            let mut e = base;
+            vp8_idct_4x4_add(&mut g, stride, &coeffs);
+            scalar::vp8_idct_4x4_add(&mut e, stride, &coeffs);
+            assert_eq!(g, e, "vp8_idct_4x4_add stride={stride} iter={iter}");
+        }
+    }
+    // Insufficient bounds / stride no-op.
+    for (stride, len) in [(0usize, 16usize), (3, 16), (4, 15), (8, 27)] {
+        let mut g = vec![0xA5u8; len];
+        let mut e = g.clone();
+        let c = [123i32; 16];
+        vp8_idct_4x4_add(&mut g, stride, &c);
+        scalar::vp8_idct_4x4_add(&mut e, stride, &c);
+        assert_eq!(g, e);
+        assert!(g.iter().all(|&b| b == 0xA5));
+    }
+
+    // Fancy YUV420 -> RGB / RGBA upsample across odd, tiny, and multi-vector widths.
+    for w in [
+        0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 18, 19, 31, 32, 33, 63, 64, 65, 128, 131,
+    ] {
+        let cw = w.div_ceil(2);
+        for case in 0..4usize {
+            let mut fill = |n: usize| -> Vec<u8> {
+                (0..n)
+                    .map(|i| match case {
+                        0 => 0,
+                        1 => 255,
+                        2 => {
+                            if i % 2 == 0 {
+                                0
+                            } else {
+                                255
+                            }
+                        }
+                        _ => rng.next_u64() as u8,
+                    })
+                    .collect()
+            };
+            let y = fill(w);
+            let un = fill(cw);
+            let uf = fill(cw);
+            let vn = fill(cw);
+            let vf = fill(cw);
+            let mut rg = vec![0x5Au8; w * 3 + 3];
+            let mut re = rg.clone();
+            vp8_upsample_yuv_row_rgb(&y, &un, &uf, &vn, &vf, &mut rg);
+            scalar::vp8_upsample_yuv_row_rgb(&y, &un, &uf, &vn, &vf, &mut re);
+            assert_eq!(rg, re, "vp8 rgb w={w} case={case}");
+
+            for preserve_alpha in [false, true] {
+                let init: Vec<u8> = (0..w * 4 + 4).map(|_| rng.next_u64() as u8).collect();
+                let mut ag = init.clone();
+                let mut ae = init;
+                vp8_upsample_yuv_row_rgba(&y, &un, &uf, &vn, &vf, &mut ag, preserve_alpha);
+                scalar::vp8_upsample_yuv_row_rgba(&y, &un, &uf, &vn, &vf, &mut ae, preserve_alpha);
+                assert_eq!(ag, ae, "vp8 rgba w={w} case={case} pa={preserve_alpha}");
+            }
+        }
+    }
+    // Short output / chroma slice no-ops.
+    let mut sg = vec![0x77u8; 5];
+    let mut se = sg.clone();
+    vp8_upsample_yuv_row_rgb(&[1, 2], &[3], &[4], &[5], &[6], &mut sg);
+    scalar::vp8_upsample_yuv_row_rgb(&[1, 2], &[3], &[4], &[5], &[6], &mut se);
+    assert_eq!(sg, se);
+    vp8_upsample_yuv_row_rgba(&[1, 2], &[3], &[4], &[5], &[6], &mut sg, false);
+    scalar::vp8_upsample_yuv_row_rgba(&[1, 2], &[3], &[4], &[5], &[6], &mut se, false);
+    assert_eq!(sg, se);
+}
+
+#[test]
+fn exr_piz_and_dwa_fused_kernels_match_scalar_bit_exact() {
+    let mut rng = Rng(0x51a7_7112_0002_u64);
+
+    // PIZ 14-bit Haar wavelet inverse (p = 1 and p = 2) including odd/tail lengths and boundaries.
+    for len in [
+        0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 64, 65, 100,
+    ] {
+        for case in 0..4usize {
+            let mut mk = || -> Vec<u16> {
+                (0..len)
+                    .map(|i| match case {
+                        0 => 0,
+                        1 => 0x3FFF,
+                        2 => [0, 1, 0x1FFF, 0x2000, 0x3FFE, 0x3FFF][i % 6],
+                        _ => (rng.next_u64() as u16) & 0x3FFF,
+                    })
+                    .collect()
+            };
+            let (r0, r1) = (mk(), mk());
+            let (mut g0, mut g1) = (r0.clone(), r1.clone());
+            let (mut e0, mut e1) = (r0.clone(), r1.clone());
+            exr_piz_wdec14_rows_p1(&mut g0, &mut g1);
+            scalar::exr_piz_wdec14_rows_p1(&mut e0, &mut e1);
+            assert_eq!(
+                (&g0, &g1),
+                (&e0, &e1),
+                "piz wdec14 p1 len={len} case={case}"
+            );
+
+            let (mut g0, mut g1) = (r0.clone(), r1.clone());
+            let (mut e0, mut e1) = (r0, r1);
+            exr_piz_wdec14_rows_p2(&mut g0, &mut g1);
+            scalar::exr_piz_wdec14_rows_p2(&mut e0, &mut e1);
+            assert_eq!(
+                (&g0, &g1),
+                (&e0, &e1),
+                "piz wdec14 p2 len={len} case={case}"
+            );
+        }
+    }
+
+    // PIZ RGB LUT -> RGBA_F32 pack (including empty/short/full 65536 LUT and odd tails).
+    let mut lut_full = vec![0u32; 65536];
+    for (i, slot) in lut_full.iter_mut().enumerate() {
+        *slot = (rng.next_u64() as u32) ^ (i as u32);
+    }
+    for lut_len in [0usize, 17, 65536] {
+        let lut = &lut_full[..lut_len];
+        for n in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 33] {
+            let mk = |rng: &mut Rng| -> Vec<u16> {
+                (0..n)
+                    .map(|_| {
+                        if lut_len == 0 {
+                            0
+                        } else {
+                            (rng.next_u64() as usize % lut_len) as u16
+                        }
+                    })
+                    .collect()
+            };
+            let (r, g, b) = (mk(&mut rng), mk(&mut rng), mk(&mut rng));
+            let mut dg = vec![[0xCCu8; 16]; n + 1];
+            let mut de = dg.clone();
+            exr_piz_pack_rgb_lut_f32(&r, &g, &b, lut, &mut dg);
+            scalar::exr_piz_pack_rgb_lut_f32(&r, &g, &b, lut, &mut de);
+            assert_eq!(dg, de, "piz pack lut_len={lut_len} n={n}");
+        }
+    }
+    // Out-of-range LUT indices fall back identically to scalar without OOB reads.
+    {
+        let r = [0u16, 16, 17, 65535, 1, 2, 3, 4, 5, 100];
+        let g = [1u16, 2, 3, 4, 5, 6, 7, 8, 17, 0];
+        let b = [16u16, 15, 14, 13, 12, 11, 10, 9, 8, 65535];
+        let mut dg = vec![[0xCCu8; 16]; r.len()];
+        let mut de = dg.clone();
+        exr_piz_pack_rgb_lut_f32(&r, &g, &b, &lut_full[..17], &mut dg);
+        scalar::exr_piz_pack_rgb_lut_f32(&r, &g, &b, &lut_full[..17], &mut de);
+        assert_eq!(dg, de, "piz pack oob indices");
+    }
+
+    // DWA fused 8x8 IDCT + BT.709 CSC + f16 LUT + RGBA_F32 (finite, subnormal, -0.0, Inf, NaN).
+    let mut dwa_lut = Box::new([0u16; 65536]);
+    for (i, slot) in dwa_lut.iter_mut().enumerate() {
+        *slot = (i as u16).wrapping_mul(257) ^ 0x0135;
+    }
+    for iter in 0..96usize {
+        let mut raw = [[0u16; 64]; 3];
+        let is_dc = [(iter & 1) != 0, (iter & 2) != 0, (iter & 4) != 0];
+        for (c, blk) in raw.iter_mut().enumerate() {
+            if iter == 0 {
+                continue;
+            } else if iter == 1 {
+                blk[0] = [0x3c00, 0x8000, 0x0001][c];
+            } else if iter == 2 {
+                blk[0] = 0x7c00; // +Inf
+                blk[1] = 0xfc00; // -Inf
+                blk[8] = 0x7e01; // qNaN
+            } else {
+                let active = ((iter + c) % 8) + 1;
+                for cell in &mut blk[..active * 8] {
+                    let mut h = rng.next_u64() as u16;
+                    if iter % 16 != 3 && (h & 0x7c00) == 0x7c00 {
+                        h &= 0x83ff;
+                    }
+                    *cell = h;
+                }
+            }
+        }
+        let stride = if iter % 2 == 0 { 128 } else { 140 };
+        let mut dg = vec![0x33u8; 7 * stride + 128 + 8];
+        let mut de = dg.clone();
+        exr_dwa_idct_csc_lut_rgba_8x8(&raw, is_dc, &dwa_lut, &mut dg, stride);
+        scalar::exr_dwa_idct_csc_lut_rgba_8x8(&raw, is_dc, &dwa_lut, &mut de, stride);
+        assert_eq!(dg, de, "dwa fused mismatch iter={iter} is_dc={is_dc:?}");
+    }
+    // Short stride / buffer no-op.
+    let mut sg = vec![0x99u8; 1023];
+    let mut se = sg.clone();
+    exr_dwa_idct_csc_lut_rgba_8x8(&[[0x3c00; 64]; 3], [true; 3], &dwa_lut, &mut sg, 128);
+    scalar::exr_dwa_idct_csc_lut_rgba_8x8(&[[0x3c00; 64]; 3], [true; 3], &dwa_lut, &mut se, 128);
+    assert_eq!(sg, se);
+    assert!(sg.iter().all(|&b| b == 0x99));
+}
+
+#[test]
+fn av1_inv_tx_and_dc_match_scalar_bit_exact() {
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(has_hw_av1(), std::arch::is_x86_feature_detected!("avx2"));
+
+    let mut rng = Rng(0x51a7_7112_0003_u64);
+
+    // DC-only add across sizes, tails, padded strides, and extreme i16 values.
+    for (w, h) in [
+        (0, 4),
+        (1, 1),
+        (3, 5),
+        (4, 4),
+        (7, 3),
+        (8, 8),
+        (15, 2),
+        (16, 16),
+        (19, 5),
+        (32, 8),
+        (33, 3),
+        (64, 4),
+        (65, 2),
+    ] {
+        let stride = w + 3;
+        for dc in [
+            0i16,
+            1,
+            -1,
+            17,
+            -17,
+            255,
+            -255,
+            1024,
+            -1024,
+            i16::MAX,
+            i16::MIN,
+        ] {
+            let base: Vec<u8> = (0..h * stride).map(|_| rng.next_u64() as u8).collect();
+            let mut g = base.clone();
+            let mut e = base;
+            av1_add_dc_u8(&mut g, stride, w, h, dc);
+            scalar::av1_add_dc_u8(&mut e, stride, w, h, dc);
+            assert_eq!(g, e, "av1_add_dc_u8 {w}x{h} dc={dc}");
+        }
+    }
+
+    // All 19 AV1 transform dimensions (square + 2:1 + 4:1) and valid 1D transform kinds.
+    let dims: &[(u8, u8)] = &[
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (5, 5),
+        (6, 6),
+        (2, 3),
+        (3, 2),
+        (3, 4),
+        (4, 3),
+        (4, 5),
+        (5, 4),
+        (5, 6),
+        (6, 5),
+        (2, 4),
+        (4, 2),
+        (3, 5),
+        (5, 3),
+        (4, 6),
+        (6, 4),
+    ];
+    let kinds_for = |lg: u8| -> &'static [Av1Tx1d] {
+        match lg {
+            2..=4 => &[Av1Tx1d::Dct, Av1Tx1d::Adst, Av1Tx1d::Idtx],
+            5 => &[Av1Tx1d::Dct, Av1Tx1d::Idtx],
+            _ => &[Av1Tx1d::Dct],
+        }
+    };
+    let mut sg = [0i16; 4096];
+    let mut se = [0i16; 4096];
+    let mut coeffs = [0i16; 1024];
+    for &(lw, lh) in dims {
+        let w = 1usize << lw;
+        let h = 1usize << lh;
+        let tw = w.min(32);
+        let th = h.min(32);
+        let stride = w + 5;
+        for &rk in kinds_for(lw) {
+            for &ck in kinds_for(lh) {
+                for case in 0..4usize {
+                    let (nr, nc) = match case {
+                        0 => (1, 1),
+                        1 => ((th / 2).max(1), (tw / 2).max(1)),
+                        2 => (th.min(3), tw.min(5)),
+                        _ => (th, tw),
+                    };
+                    coeffs[..nr * tw].fill(0);
+                    for r in 0..nr {
+                        for c in 0..nc {
+                            let v = match (case, (r + c) % 5) {
+                                (2, 0) => i16::MAX,
+                                (2, 1) => i16::MIN,
+                                (2, 2) => 0,
+                                _ => ((rng.next_u64() as i32) % 6000) as i16,
+                            };
+                            coeffs[r * tw + c] = v;
+                        }
+                    }
+                    let base: Vec<u8> = (0..h * stride).map(|_| rng.next_u64() as u8).collect();
+                    let mut dg = base.clone();
+                    let mut de = base;
+                    let p = Av1InvTxParams {
+                        log2_w: lw,
+                        log2_h: lh,
+                        row_kind: rk,
+                        col_kind: ck,
+                        flip_ud: (case & 1) != 0,
+                        flip_lr: (case & 2) != 0,
+                        row_shift: ((case + usize::from(lw)) % 3) as u8,
+                        max_nz_row: nr as u8,
+                        max_nz_col: nc as u8,
+                    };
+                    av1_inv_tx_2d_add_u8(&coeffs[..nr * tw], &mut sg, &mut dg, stride, p);
+                    scalar::av1_inv_tx_2d_add_u8(&coeffs[..nr * tw], &mut se, &mut de, stride, p);
+                    assert_eq!(
+                        dg, de,
+                        "av1_inv_tx {w}x{h} rk={rk:?} ck={ck:?} case={case} nr={nr} nc={nc}"
+                    );
+                }
+            }
+        }
+    }
+    // Invalid params / short buffers must be no-ops.
+    let mut bad_g = vec![0x42u8; 64];
+    let mut bad_e = bad_g.clone();
+    for p in [
+        Av1InvTxParams {
+            log2_w: 5,
+            log2_h: 5,
+            row_kind: Av1Tx1d::Adst,
+            col_kind: Av1Tx1d::Dct,
+            flip_ud: false,
+            flip_lr: false,
+            row_shift: 2,
+            max_nz_row: 1,
+            max_nz_col: 1,
+        },
+        Av1InvTxParams {
+            log2_w: 2,
+            log2_h: 2,
+            row_kind: Av1Tx1d::Dct,
+            col_kind: Av1Tx1d::Dct,
+            flip_ud: false,
+            flip_lr: false,
+            row_shift: 3,
+            max_nz_row: 1,
+            max_nz_col: 1,
+        },
+        Av1InvTxParams {
+            log2_w: 2,
+            log2_h: 2,
+            row_kind: Av1Tx1d::Dct,
+            col_kind: Av1Tx1d::Dct,
+            flip_ud: false,
+            flip_lr: false,
+            row_shift: 0,
+            max_nz_row: 0,
+            max_nz_col: 1,
+        },
+    ] {
+        av1_inv_tx_2d_add_u8(&coeffs, &mut sg, &mut bad_g, 4, p);
+        scalar::av1_inv_tx_2d_add_u8(&coeffs, &mut se, &mut bad_e, 4, p);
+        assert_eq!(bad_g, bad_e);
+        assert!(bad_g.iter().all(|&b| b == 0x42));
+    }
+}
+
+#[test]
+fn av1_yuv_filter_intra_and_cdf4_match_scalar_bit_exact() {
+    let mut rng = Rng(0x51a7_7112_0004_u64);
+
+    // YUV8 -> RGB8 (4:4:4 and 4:2:x) across BT.709/BT.601/BT.2020, limited & full range, odd widths.
+    let matrices = [(0.2126f32, 0.0722f32), (0.299, 0.114), (0.2627, 0.0593)];
+    for &(kr, kb) in &matrices {
+        let kg = 1.0 - kr - kb;
+        for full in [false, true] {
+            let p = Av1Yuv8Params {
+                y_off: if full { 0.0 } else { 16.0 },
+                y_scale: if full { 1.0 / 255.0 } else { 1.0 / 219.0 },
+                c_mid: 128.0,
+                c_scale: if full { 1.0 / 255.0 } else { 1.0 / 224.0 },
+                k_rcr: 2.0 * (1.0 - kr),
+                k_bcb: 2.0 * (1.0 - kb),
+                k_gcb: 2.0 * kb * (1.0 - kb) / kg,
+                k_gcr: 2.0 * kr * (1.0 - kr) / kg,
+            };
+            for sx1 in [false, true] {
+                for w in [
+                    0usize, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 256, 403,
+                ] {
+                    let cw = if sx1 { w.div_ceil(2) } else { w };
+                    let y: Vec<u8> = (0..w)
+                        .map(|i| {
+                            if w == 256 {
+                                i as u8
+                            } else {
+                                rng.next_u64() as u8
+                            }
+                        })
+                        .collect();
+                    let u: Vec<u8> = (0..cw).map(|_| rng.next_u64() as u8).collect();
+                    let v: Vec<u8> = (0..cw).map(|_| rng.next_u64() as u8).collect();
+                    let mut og = vec![[0xEEu8; 3]; w + 1];
+                    let mut oe = og.clone();
+                    av1_yuv8_to_rgb_row(&y, &u, &v, &mut og, sx1, &p);
+                    scalar::av1_yuv8_to_rgb_row(&y, &u, &v, &mut oe, sx1, &p);
+                    assert_eq!(og, oe, "av1_yuv8 kr={kr} full={full} sx1={sx1} w={w}");
+                }
+            }
+        }
+    }
+
+    // Loop filter H and V edges across all filter lengths, counts, and flat/HEV/noisy signals.
+    let stride = 40usize;
+    let rows = 36usize;
+    for filter_len in [0u8, 4, 6, 8, 14, 16] {
+        for count in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 19] {
+            for case in 0..8usize {
+                let p = Av1LpfParams {
+                    limit: [0, 1, 4, 15, 32, 63, 128, 255][case],
+                    blimit: [0, 4, 12, 34, 68, 130, 200, 255][case],
+                    thresh: [0, 1, 2, 4, 8, 15, 1, 0][case],
+                    filter_len,
+                };
+                let spread = if case % 2 == 0 { 6u64 } else { 256u64 };
+                let plane: Vec<u8> = (0..rows * stride)
+                    .map(|_| {
+                        if spread == 6 {
+                            (120 + (rng.next_u64() % spread)) as u8
+                        } else {
+                            rng.next_u64() as u8
+                        }
+                    })
+                    .collect();
+                let base = 8 * stride + 8;
+                let (mut hg, mut he) = (plane.clone(), plane.clone());
+                av1_lpf_h_edge_u8(&mut hg, base, stride, count, p);
+                scalar::av1_lpf_h_edge_u8(&mut he, base, stride, count, p);
+                assert_eq!(
+                    hg, he,
+                    "av1_lpf_h fl={filter_len} count={count} case={case}"
+                );
+
+                let (mut vg, mut ve) = (plane.clone(), plane);
+                av1_lpf_v_edge_u8(&mut vg, base, stride, count, p);
+                scalar::av1_lpf_v_edge_u8(&mut ve, base, stride, count, p);
+                assert_eq!(
+                    vg, ve,
+                    "av1_lpf_v fl={filter_len} count={count} case={case}"
+                );
+            }
+        }
+    }
+
+    // CDEF interior filter across 4x4/4x8/8x4/8x8 and all 8 AV1 directions.
+    const DIRS: [[(i8, i8); 2]; 8] = [
+        [(-1, 1), (-2, 2)],
+        [(0, 1), (-1, 2)],
+        [(0, 1), (0, 2)],
+        [(0, 1), (1, 2)],
+        [(1, 1), (2, 2)],
+        [(1, 0), (2, 1)],
+        [(1, 0), (2, 0)],
+        [(1, 0), (2, -1)],
+    ];
+    let cstride = 19usize;
+    let cbase = 2 * cstride + 2;
+    for (w, h) in [(4u8, 4u8), (4, 8), (8, 4), (8, 8), (3, 4)] {
+        for dir in 0..8usize {
+            for (pri_str, sec_str, damping) in [
+                (0u8, 0u8, 3u8),
+                (1, 0, 3),
+                (0, 4, 6),
+                (5, 2, 4),
+                (15, 4, 6),
+                (12, 1, 0),
+            ] {
+                let src: Vec<u8> = (0..14 * cstride).map(|_| rng.next_u64() as u8).collect();
+                let mut dg = src.clone();
+                let mut de = src.clone();
+                let pri_taps = if (pri_str & 1) == 0 { [4, 2] } else { [3, 3] };
+                let p = Av1CdefParams {
+                    w,
+                    h,
+                    pri_str,
+                    sec_str,
+                    pri_adj: damping,
+                    sec_adj: damping.saturating_sub(1),
+                    pri_taps,
+                    sec_taps: [2, 1],
+                    pri_offs: DIRS[dir],
+                    sec_offs: [DIRS[(dir + 2) & 7], DIRS[(dir + 6) & 7]],
+                };
+                av1_cdef_filter_interior_u8(&src, &mut dg, cstride, cbase, &p);
+                scalar::av1_cdef_filter_interior_u8(&src, &mut de, cstride, cbase, &p);
+                assert_eq!(
+                    dg, de,
+                    "av1_cdef {w}x{h} dir={dir} pri={pri_str} sec={sec_str} d={damping}"
+                );
+            }
+        }
+    }
+
+    // Smooth & Paeth intra prediction across tiny, odd, and power-of-two sizes.
+    for (w, h) in [
+        (0, 4),
+        (1, 1),
+        (3, 5),
+        (4, 4),
+        (4, 8),
+        (8, 4),
+        (8, 8),
+        (15, 7),
+        (16, 16),
+        (32, 8),
+        (64, 4),
+    ] {
+        let above: Vec<u8> = (0..w).map(|_| rng.next_u64() as u8).collect();
+        let left: Vec<u8> = (0..h).map(|_| rng.next_u64() as u8).collect();
+        let wx: Vec<u8> = (0..w).map(|_| rng.next_u64() as u8).collect();
+        let wy: Vec<u8> = (0..h).map(|_| rng.next_u64() as u8).collect();
+        let st = w + 3;
+        for mode in [
+            Av1SmoothMode::Both,
+            Av1SmoothMode::Vert,
+            Av1SmoothMode::Horiz,
+        ] {
+            let mut g = vec![0x11u8; h * st];
+            let mut e = g.clone();
+            av1_intra_smooth_u8(&mut g, st, &above, &left, &wx, &wy, mode);
+            scalar::av1_intra_smooth_u8(&mut e, st, &above, &left, &wx, &wy, mode);
+            assert_eq!(g, e, "av1_intra_smooth {w}x{h} mode={mode:?}");
+        }
+        for tl in [0u8, 128, 255, rng.next_u64() as u8] {
+            let mut g = vec![0x22u8; h * st];
+            let mut e = g.clone();
+            av1_intra_paeth_u8(&mut g, st, &above, &left, tl);
+            scalar::av1_intra_paeth_u8(&mut e, st, &above, &left, tl);
+            assert_eq!(g, e, "av1_intra_paeth {w}x{h} tl={tl}");
+        }
+    }
+
+    // 4-symbol CDF step: monotonic, non-monotonic, c=0/32768/65535, count & threshold edges.
+    let edge_c = [0u16, 1, 63, 64, 16384, 32767, 32768, 65535];
+    let edge_cnt = [0u16, 15, 16, 31, 32, 100, u16::MAX];
+    for iter in 0..4000usize {
+        let mut cdf = [0u16; 5];
+        for slot in &mut cdf[..3] {
+            *slot = if iter % 3 == 0 {
+                edge_c[(rng.next_u64() as usize) % edge_c.len()]
+            } else {
+                (rng.next_u64() % 32769) as u16
+            };
+        }
+        if iter % 4 != 0 {
+            cdf[..3].sort_unstable();
+        }
+        cdf[3] = if iter % 5 == 0 { 12345 } else { 32768 };
+        cdf[4] = edge_cnt[(rng.next_u64() as usize) % edge_cnt.len()];
+        let range = match iter % 5 {
+            0 => 32768,
+            1 => 65535,
+            2 => 0xFF00,
+            _ => 32768 + (rng.next_u64() as u32 & 0x7FFF),
+        };
+        let r = range >> 8;
+        let v0 = ((r * (32768u32.saturating_sub(u32::from(cdf[0])) >> 6)) >> 1) + 12;
+        let val = match iter % 7 {
+            0 => 0,
+            1 => 65535,
+            2 => v0.saturating_sub(1),
+            3 => v0,
+            4 => (v0 + 1).min(65535),
+            _ => rng.next_u64() as u32 & 0xFFFF,
+        };
+        let (mut cg, mut ce) = (cdf, cdf);
+        assert_eq!(
+            av1_cdf4_step::<false>(&mut cg, range, val),
+            scalar::av1_cdf4_step::<false>(&mut ce, range, val),
+            "cdf4 no-upd iter={iter} cdf={cdf:?} range={range} val={val}"
+        );
+        assert_eq!(cg, ce);
+        assert_eq!(
+            av1_cdf4_step::<true>(&mut cg, range, val),
+            scalar::av1_cdf4_step::<true>(&mut ce, range, val),
+            "cdf4 upd iter={iter} cdf={cdf:?} range={range} val={val}"
+        );
+        assert_eq!(cg, ce, "cdf4 upd state iter={iter} cdf={cdf:?}");
+        assert_eq!(cg[3], cdf[3]);
     }
 }

@@ -45,14 +45,6 @@ pub(super) struct LiveBudget<'a> {
 }
 
 impl<'a> LiveBudget<'a> {
-    fn new(budget: &'a ResourceBudget) -> Self {
-        Self {
-            budget,
-            live: 0,
-            simd: false,
-        }
-    }
-
     fn with_simd(budget: &'a ResourceBudget, simd: bool) -> Self {
         Self {
             budget,
@@ -1064,6 +1056,14 @@ pub(crate) fn decode_webp_sequence(
     src: &[u8],
     budget: &ResourceBudget,
 ) -> ImgResult<ImageSequence> {
+    decode_webp_sequence_with_simd(src, budget, false)
+}
+
+pub(crate) fn decode_webp_sequence_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<ImageSequence> {
     let report = preflight::check_container_preflight(src, budget)?;
     if report.container != ContainerKind::Webp {
         return Err(ImgError::malformed(
@@ -1075,7 +1075,7 @@ pub(crate) fn decode_webp_sequence(
     let parsed = parse_container(src, budget)?;
     let (bg_rgba, loop_count, anmf_frames) = match &parsed.body {
         ContainerBody::Still { alph, image } => {
-            let img = decode_still(&parsed, *alph, *image, budget, false)?;
+            let img = decode_still(&parsed, *alph, *image, budget, simd_enabled)?;
             return Ok(ImageSequence::from_frames(vec![ImageFrame::new(img)])?
                 .with_loop_count(LoopCount::ONCE));
         }
@@ -1086,7 +1086,7 @@ pub(crate) fn decode_webp_sequence(
         } => (*bg_rgba, *loop_count, frames.as_slice()),
     };
 
-    let mut live = LiveBudget::new(budget);
+    let mut live = LiveBudget::with_simd(budget, simd_enabled);
     let spec = build_spec(&parsed, budget, &mut live)?;
     let out_bytes = spec.buffer_bytes()?;
     let canvas_bytes = rgba_canvas_bytes(parsed.width, parsed.height)?;
@@ -1120,7 +1120,7 @@ pub(crate) fn decode_webp_sequence(
         let frame_buf = if is_last {
             let mut buf = std::mem::take(&mut canvas);
             if !parsed.has_alpha {
-                compact_rgba_to_rgb(&mut buf, false);
+                compact_rgba_to_rgb(&mut buf, simd_enabled);
             }
             buf
         } else {
