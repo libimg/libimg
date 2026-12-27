@@ -125,25 +125,39 @@ impl DcHuffmanTable {
     }
 }
 
+const FAST_AC_EOB_AFTER: u64 = 0x40;
+
 /// AC Huffman table augmented with a combined `FAST_BITS` lookup table that
-/// decodes `(run, total_bits, sign_extended_value)` in a single step whenever
-/// `code_len + size <= FAST_BITS` and `1 <= size <= 10`, plus EOB and ZRL.
+/// decodes up to two `(run, sign_extended_value)` coefficients plus an optional
+/// trailing `EOB` in a single step whenever their combined length fits in
+/// `FAST_BITS` (`1 <= size <= 10`), plus standalone `EOB` and `ZRL`.
 pub(super) struct AcHuffmanTable {
     pub(super) base: HuffmanTable,
-    /// Encoding (bits `4..6` are always zero so `buf.wrapping_shl(fac as u32)`
-    /// shifts directly by `total_bits` with no mask on the critical path):
-    /// - `(fac as u32) >= 0x1_0000`: `(val << 16) | (run << 8) | total_bits`
-    ///   (`val != 0`, `1 <= size <= 10`, `total_bits <= FAST_BITS`).
+    /// Branchless 1-or-2-symbol (+ optional trailing `EOB`) lookup table.
+    /// Bits `4..=5` are always zero so `buf.wrapping_shl(fac as u32)` shifts
+    /// directly by `total_bits` (`1..=FAST_BITS`) with no mask on the critical path:
+    /// - `fac >= (1 << 32)`:
+    ///   - bits `0..=3`: `total_bits` (`1..=FAST_BITS`)
+    ///   - bit `6` (`FAST_AC_EOB_AFTER`): trailing `EOB` also consumed (valid when `k1 < 63`)
+    ///   - bits `8..=11`: `run0` (`0..=15`)
+    ///   - bits `16..=20`: `step1` (`run0` for 1-coeff, `run0 + 1 + run1` for 2-coeff)
+    ///   - bits `32..=47`: `val0` (`i16`, non-zero)
+    ///   - bits `48..=63`: `val1` (`i16`, `0` for 1-coeff, non-zero for 2-coeff)
+    ///
+    ///   Writing `flat[zt1]` before `flat[zt0]` handles 1- and 2-coeff entries
+    ///   identically without branching; callers gate on `k + step1 < 63` so a
+    ///   paired symbol or `EOB` is never consumed past coefficient 63.
     /// - `1..=FAST_BITS`: `EOB` (`0x00`) with `code_len = fac`.
     /// - `0x0F01..=0x0F0B`: `ZRL` (`0xF0`) with `code_len = fac & 0x0F`.
     /// - `0`: fall back to `base` (`EOBn`, `size >= 11`, or longer prefix).
-    fast_ac: [i32; FAST_SIZE],
+    fast_ac: [u64; FAST_SIZE],
 }
 
 impl AcHuffmanTable {
     pub(super) fn from_bits_vals(bits: &[u8; 16], vals: &[u8], offset: u64) -> ImgResult<Self> {
         let base = HuffmanTable::from_bits_vals(bits, vals, offset)?;
-        let mut fast_ac = [0i32; FAST_SIZE];
+        let mut single = [0i32; FAST_SIZE];
+        let mut min_len = FAST_BITS + 1;
         for (i, &entry) in base.fast.iter().enumerate() {
             if entry == 0 {
                 continue;
@@ -156,12 +170,62 @@ impl AcHuffmanTable {
             if (1..=10).contains(&size) && total <= FAST_BITS {
                 let raw = ((i as u32) >> (FAST_BITS - total)) & ((1u32 << size) - 1);
                 let val = extend(raw, size);
-                fast_ac[i] = (val << 16) | (i32::from(run) << 8) | (total as i32);
+                single[i] = (val << 16) | (i32::from(run) << 8) | (total as i32);
+                min_len = min_len.min(total);
             } else if sym == 0x00 {
-                fast_ac[i] = code_len as i32;
+                single[i] = code_len as i32;
+                min_len = min_len.min(code_len);
             } else if sym == 0xF0 {
-                fast_ac[i] = 0x0F00 | (code_len as i32);
+                single[i] = 0x0F00 | (code_len as i32);
             }
+        }
+        let mut fast_ac = [0u64; FAST_SIZE];
+        for (i, slot) in fast_ac.iter_mut().enumerate() {
+            let s0 = single[i] as u32;
+            if s0 < 0x1_0000 {
+                *slot = u64::from(s0);
+                continue;
+            }
+            let l0 = s0 & 0x0F;
+            let r0 = (s0 >> 8) & 0x0F;
+            let v0 = u64::from(s0 >> 16);
+            let mut packed =
+                (v0 << 32) | (u64::from(r0) << 16) | (u64::from(r0) << 8) | u64::from(l0);
+            if l0 + min_len <= FAST_BITS {
+                let rem1 = (i << l0) & (FAST_SIZE - 1);
+                let s1 = single[rem1] as u32;
+                let l1 = s1 & 0x0F;
+                let l01 = l0 + l1;
+                if l01 <= FAST_BITS {
+                    if s1 >= 0x1_0000 {
+                        let r1 = (s1 >> 8) & 0x0F;
+                        let v1 = u64::from(s1 >> 16);
+                        let step1 = r0 + 1 + r1;
+                        let mut tot = l01;
+                        let mut eob = 0u64;
+                        if l01 + min_len <= FAST_BITS {
+                            let s2 = single[(rem1 << l1) & (FAST_SIZE - 1)] as u32;
+                            if s2.wrapping_sub(1) < FAST_BITS && l01 + s2 <= FAST_BITS {
+                                tot = l01 + s2;
+                                eob = FAST_AC_EOB_AFTER;
+                            }
+                        }
+                        packed = (v1 << 48)
+                            | (v0 << 32)
+                            | (u64::from(step1) << 16)
+                            | (u64::from(r0) << 8)
+                            | eob
+                            | u64::from(tot);
+                    } else if s1.wrapping_sub(1) < FAST_BITS {
+                        packed = (v0 << 32)
+                            | (u64::from(r0) << 16)
+                            | (u64::from(r0) << 8)
+                            | FAST_AC_EOB_AFTER
+                            | u64::from(l01);
+                    }
+                }
+            }
+            *slot = packed;
         }
         Ok(Self { base, fast_ac })
     }
@@ -510,6 +574,44 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn decode_ac_slow(
+    br: &mut BitReader<'_>,
+    ac_table: &AcHuffmanTable,
+    qt_zz: &[u32; 64],
+    flat: &mut [i32],
+    k: usize,
+) -> Result<(usize, u64), EntropyError> {
+    br.ensure_bits(32)?;
+    let rs = br.decode_huff_prefilled(&ac_table.base)?;
+    let size = u32::from(rs & 0x0F);
+    let run = usize::from(rs >> 4);
+    if size != 0 {
+        let nk = k + run;
+        if nk >= 64 {
+            return Err(EntropyError::AcRunOverflow);
+        }
+        let val = br.receive_extend_prefilled(size)?;
+        let qz = qt_zz[nk];
+        let deq = val * ((qz & 0xFFFF) as i32);
+        let zt = ((qz >> 16) as usize) & 63;
+        flat[zt] = deq;
+        let rng = deq.wrapping_add(1024) as u32;
+        Ok((nk + 1, u64::from(rng) | ((zt as u64) << 32)))
+    } else if run == 0 {
+        Ok((64, 0))
+    } else if run == 15 {
+        let nk = k + 16;
+        if nk > 64 {
+            return Err(EntropyError::AcZrlOverflow);
+        }
+        Ok((nk, 0))
+    } else {
+        Err(EntropyError::InvalidSeqAcSymbol)
+    }
+}
+
 /// Decode and dequantize one sequential (`SOF0`/`SOF1`) 8x8 block into
 /// transposed `block_t[col][row]`.
 ///
@@ -559,7 +661,7 @@ pub(super) fn decode_block_seq(
     let fast_ac = &ac_table.fast_ac;
     // Fast exit for DC-only blocks (and reuse `fac` on the first AC iteration).
     let mut fac = fast_ac[(buf >> (64 - FAST_BITS)) as usize];
-    if (fac as u32).wrapping_sub(1) < FAST_BITS {
+    if fac.wrapping_sub(1) < u64::from(FAST_BITS) {
         let len = fac as u32;
         if bits < len {
             return Err(EntropyError::Truncated);
@@ -581,10 +683,10 @@ pub(super) fn decode_block_seq(
     let mut pos = br.pos;
 
     'ac: while k < 64 {
-        // Refill to 56..=63 bits once when below `4 * FAST_BITS`, then decode up
-        // to four 11-bit `fast_ac` hits without per-symbol refill or bit-count checks.
-        // Because `bits >= FAST_BITS` holds whenever we enter from the normal path,
-        // `fac` stays valid across the refill (we only reload if `bits < FAST_BITS`).
+        // Refill to 56..=63 bits once when below `4 * FAST_BITS`, keeping `fac`
+        // valid across the refill whenever `bits >= FAST_BITS`, then decode up
+        // to four 11-bit `fast_ac` entries (up to 8 AC coeffs + trailing `EOB`)
+        // without per-entry refill or bit-count checks.
         if bits < 4 * FAST_BITS {
             let need_reload = bits < FAST_BITS;
             if br.marker.is_none()
@@ -612,37 +714,37 @@ pub(super) fn decode_block_seq(
         if bits >= 4 * FAST_BITS {
             let mut hit_slow = false;
             for _ in 0..4 {
-                let fac_u = fac as u32;
-                if fac_u >= 0x1_0000 {
-                    buf = buf.wrapping_shl(fac_u);
-                    bits -= fac_u & 0x0F;
-                    let run = ((fac_u >> 8) & 0x0F) as usize;
-                    let val = fac >> 16;
-                    fac = fast_ac[(buf >> (64 - FAST_BITS)) as usize];
-                    k += run;
-                    if k < 63 {
-                        let qz = qt_zz[k];
-                        let deq = val * ((qz & 0xFFFF) as i32);
-                        let zt = ((qz >> 16) as u8) & 63;
-                        flat[zt as usize] = deq;
-                        or_range |= deq.wrapping_add(1024) as u32;
-                        idx_or |= zt;
-                        k += 1;
-                    } else if k == 63 {
-                        let qz = qt_zz[63];
-                        let deq = val * ((qz & 0xFFFF) as i32);
-                        flat[63] = deq;
-                        or_range |= deq.wrapping_add(1024) as u32;
-                        idx_or |= 63;
-                        break 'ac;
+                let cur = fac;
+                if cur >= (1u64 << 32) {
+                    let k1 = k + (((cur >> 16) & 0x1F) as usize);
+                    if k1 < 63 {
+                        buf = buf.wrapping_shl(cur as u32);
+                        bits -= (cur as u32) & 0x0F;
+                        fac = fast_ac[(buf >> (64 - FAST_BITS)) as usize];
+                        let k0 = k + (((cur >> 8) & 0x0F) as usize);
+                        let qz1 = qt_zz[k1];
+                        let qz0 = qt_zz[k0 & 63];
+                        let deq1 = (((cur as i64) >> 48) as i32) * ((qz1 & 0xFFFF) as i32);
+                        let deq0 = i32::from((cur >> 32) as i16) * ((qz0 & 0xFFFF) as i32);
+                        let zt1 = ((qz1 >> 16) as usize) & 63;
+                        let zt0 = ((qz0 >> 16) as usize) & 63;
+                        flat[zt1] = deq1;
+                        flat[zt0] = deq0;
+                        or_range |=
+                            (deq0.wrapping_add(1024) as u32) | (deq1.wrapping_add(1024) as u32);
+                        idx_or |= (zt0 | zt1) as u8;
+                        if (cur & FAST_AC_EOB_AFTER) != 0 {
+                            break 'ac;
+                        }
+                        k = k1 + 1;
                     } else {
-                        br.pos = pos;
-                        return Err(EntropyError::AcRunOverflow);
+                        hit_slow = true;
+                        break;
                     }
-                } else if fac_u != 0 {
-                    buf = buf.wrapping_shl(fac_u);
-                    bits -= fac_u & 0x0F;
-                    if fac_u < 16 {
+                } else if cur != 0 {
+                    buf = buf.wrapping_shl(cur as u32);
+                    bits -= (cur as u32) & 0x0F;
+                    if cur < 16 {
                         break 'ac;
                     }
                     k += 16;
@@ -662,68 +764,15 @@ pub(super) fn decode_block_seq(
             if !hit_slow {
                 continue 'ac;
             }
-        } else {
-            let fac_u = fac as u32;
-            if fac_u >= 0x1_0000 {
-                let total = fac_u & 0x0F;
-                if bits < total {
-                    br.pos = pos;
-                    return Err(EntropyError::Truncated);
-                }
-                let run = ((fac_u >> 8) & 0x0F) as usize;
-                let val = fac >> 16;
-                k += run;
-                if k >= 64 {
-                    br.pos = pos;
-                    return Err(EntropyError::AcRunOverflow);
-                }
-                buf = buf.wrapping_shl(fac_u);
-                bits -= total;
-                let qz = qt_zz[k];
-                let deq = val * ((qz & 0xFFFF) as i32);
-                let zt = ((qz >> 16) as u8) & 63;
-                flat[zt as usize] = deq;
-                or_range |= deq.wrapping_add(1024) as u32;
-                idx_or |= zt;
-                k += 1;
-                fac = fast_ac[(buf >> (64 - FAST_BITS)) as usize];
-                continue 'ac;
-            }
         }
 
         br.buf = buf;
         br.bits_left = bits;
         br.pos = pos;
-        br.ensure_bits(32)?;
-        let rs = br.decode_huff_prefilled(&ac_table.base)?;
-        let size = u32::from(rs & 0x0F);
-        let run = usize::from(rs >> 4);
-        if size != 0 {
-            k += run;
-            if k >= 64 {
-                return Err(EntropyError::AcRunOverflow);
-            }
-            let val = br.receive_extend_prefilled(size)?;
-            let qz = qt_zz[k];
-            let deq = val * ((qz & 0xFFFF) as i32);
-            let zt = ((qz >> 16) as u8) & 63;
-            flat[zt as usize] = deq;
-            or_range |= deq.wrapping_add(1024) as u32;
-            idx_or |= zt;
-            k += 1;
-        } else if run == 0 {
-            buf = br.buf;
-            bits = br.bits_left;
-            pos = br.pos;
-            break 'ac;
-        } else if run == 15 {
-            k += 16;
-            if k > 64 {
-                return Err(EntropyError::AcZrlOverflow);
-            }
-        } else {
-            return Err(EntropyError::InvalidSeqAcSymbol);
-        }
+        let (nk, flags) = decode_ac_slow(br, ac_table, qt_zz, flat, k)?;
+        k = nk;
+        or_range |= flags as u32;
+        idx_or |= (flags >> 32) as u8;
         buf = br.buf;
         bits = br.bits_left;
         pos = br.pos;
@@ -804,23 +853,26 @@ pub(super) fn decode_ac_first(
         br.ensure_bits(FAST_BITS)?;
         let idx = (br.buf >> (64 - FAST_BITS)) as usize;
         let fac = ac_table.fast_ac[idx];
-        if (fac as u32) >= 0x1_0000 {
+        if fac >= (1u64 << 32) {
             let total = (fac & 0x0F) as u32;
-            if br.bits_left < total {
-                return Err(EntropyError::Truncated);
+            let k1 = k + (((fac >> 16) & 0x1F) as usize);
+            if br.bits_left >= total && k1 < se {
+                let k0 = k + (((fac >> 8) & 0x0F) as usize);
+                let v0 = i32::from((fac >> 32) as i16);
+                let v1 = ((fac as i64) >> 48) as i32;
+                let c0 = i16::try_from(v0 << al).map_err(|_| EntropyError::ProgAcOutOfRange)?;
+                let c1 = i16::try_from(v1 << al).map_err(|_| EntropyError::ProgAcOutOfRange)?;
+                br.buf <<= total;
+                br.bits_left -= total;
+                block[ZIGZAG[k1]] = c1;
+                block[ZIGZAG[k0]] = c0;
+                if (fac & FAST_AC_EOB_AFTER) != 0 {
+                    // `FAST_AC_EOB_AFTER` is only set for `EOB0` (`0x00`), leaving `*eobrun == 0`.
+                    return Ok(());
+                }
+                k = k1 + 1;
+                continue;
             }
-            let run = ((fac >> 8) & 0x0F) as usize;
-            let val = fac >> 16;
-            k += run;
-            if k > se {
-                return Err(EntropyError::AcRunOverflow);
-            }
-            let coeff = i16::try_from(val << al).map_err(|_| EntropyError::ProgAcOutOfRange)?;
-            br.buf <<= total;
-            br.bits_left -= total;
-            block[ZIGZAG[k]] = coeff;
-            k += 1;
-            continue;
         }
 
         br.ensure_bits(32)?;
@@ -924,4 +976,147 @@ pub(super) fn decode_ac_refine(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_bits(out: &mut Vec<u8>, acc: &mut u64, n: &mut u32, code: u32, len: u32) {
+        *acc = (*acc << len) | u64::from(code & ((1u32 << len) - 1));
+        *n += len;
+        while *n >= 8 {
+            *n -= 8;
+            let b = (*acc >> *n) as u8;
+            out.push(b);
+            if b == 0xFF {
+                out.push(0x00);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_ac_pair_and_eob_respect_coeff_63_boundary() {
+        // DC: `0` -> size 0 (diff 0), `10` -> size 1 (diff +-1).
+        let mut dc_bits = [0u8; 16];
+        dc_bits[0] = 1;
+        dc_bits[1] = 1;
+        let dc = DcHuffmanTable::from_bits_vals(&dc_bits, &[0x00, 0x01], 0).unwrap();
+        // AC: `00` -> (0,1) [3b], `01` -> EOB [2b], `10` -> (1,1) [3b], `11` -> ZRL [2b].
+        let mut ac_bits = [0u8; 16];
+        ac_bits[1] = 4;
+        let ac = AcHuffmanTable::from_bits_vals(&ac_bits, &[0x01, 0x00, 0x11, 0xF0], 0).unwrap();
+        let mut qt_zz = [0u32; 64];
+        for (k, slot) in qt_zz.iter_mut().enumerate() {
+            *slot = 1 | (u32::from(ZIGZAG_T[k]) << 16);
+        }
+
+        // Case 1: full 63-AC block (3x ZRL -> k=49, then 15x (0,+1) ending at k=63),
+        // followed immediately by block 2 whose leading bits look like a pairable
+        // AC `(0,-1)` or `EOB` in `fast_ac`, verifying neither is consumed past k=63,
+        // and exercising `sym0 + EOB` and `sym0 + sym1 + EOB` in block 2.
+        for next_is_eob_like in [false, true] {
+            let (mut bytes, mut acc, mut n) = (Vec::new(), 0u64, 0u32);
+            push_bits(&mut bytes, &mut acc, &mut n, 0, 1); // blk1 DC=0
+            for _ in 0..3 {
+                push_bits(&mut bytes, &mut acc, &mut n, 0b11, 2); // ZRL
+            }
+            for _ in 0..15 {
+                push_bits(&mut bytes, &mut acc, &mut n, 0b001, 3); // (0, +1)
+            }
+            if next_is_eob_like {
+                // Starts with `01...` (matches AC EOB `01`): DC=0 (`0`), AC=(1,+1) (`101`), EOB (`01`).
+                push_bits(&mut bytes, &mut acc, &mut n, 0, 1);
+                push_bits(&mut bytes, &mut acc, &mut n, 0b101, 3);
+                push_bits(&mut bytes, &mut acc, &mut n, 0b01, 2);
+            } else {
+                // Starts with `000...` (matches AC (0,-1)): DC=0 (`0`), AC=(0,+1),(0,-1),EOB.
+                push_bits(&mut bytes, &mut acc, &mut n, 0, 1);
+                push_bits(&mut bytes, &mut acc, &mut n, 0b001, 3);
+                push_bits(&mut bytes, &mut acc, &mut n, 0b000, 3);
+                push_bits(&mut bytes, &mut acc, &mut n, 0b01, 2);
+            }
+            if n > 0 {
+                let pad = 8 - n;
+                push_bits(&mut bytes, &mut acc, &mut n, 0, pad);
+            }
+            bytes.extend_from_slice(&[0u8; 16]);
+
+            let mut br = BitReader::new(&bytes, 0);
+            let mut pred = 0i32;
+            let mut b1 = [[0i32; 8]; 8];
+            let st1 = decode_block_seq(&mut br, &dc, &ac, &qt_zz, &mut pred, &mut b1).unwrap();
+            assert!(!matches!(st1, BlockStatus::DcOnly));
+            for (k, &zt) in ZIGZAG_T.iter().enumerate().skip(1) {
+                let exp = i32::from(k >= 49);
+                assert_eq!(b1.as_flattened()[zt as usize], exp, "k={k}");
+            }
+            let mut b2 = [[0i32; 8]; 8];
+            let _ = decode_block_seq(&mut br, &dc, &ac, &qt_zz, &mut pred, &mut b2).unwrap();
+            if next_is_eob_like {
+                assert_eq!(b2.as_flattened()[ZIGZAG_T[1] as usize], 0);
+                assert_eq!(b2.as_flattened()[ZIGZAG_T[2] as usize], 1);
+            } else {
+                assert_eq!(b2.as_flattened()[ZIGZAG_T[1] as usize], 1);
+                assert_eq!(b2.as_flattened()[ZIGZAG_T[2] as usize], -1);
+            }
+        }
+
+        // Case 2: paired `(0,+1)` at k=62 followed by `(1,+1)` overflows k=64 -> AcRunOverflow.
+        let (mut bytes, mut acc, mut n) = (Vec::new(), 0u64, 0u32);
+        push_bits(&mut bytes, &mut acc, &mut n, 0, 1);
+        for _ in 0..3 {
+            push_bits(&mut bytes, &mut acc, &mut n, 0b11, 2);
+        }
+        for _ in 0..14 {
+            push_bits(&mut bytes, &mut acc, &mut n, 0b001, 3); // k=49..=62
+        }
+        push_bits(&mut bytes, &mut acc, &mut n, 0b101, 3); // k=63 + 1 = 64 -> overflow
+        if n > 0 {
+            let pad = 8 - n;
+            push_bits(&mut bytes, &mut acc, &mut n, 0, pad);
+        }
+        bytes.extend_from_slice(&[0u8; 16]);
+        let mut br = BitReader::new(&bytes, 0);
+        let mut pred = 0i32;
+        let mut blk = [[0i32; 8]; 8];
+        assert_eq!(
+            decode_block_seq(&mut br, &dc, &ac, &qt_zz, &mut pred, &mut blk),
+            Err(EntropyError::AcRunOverflow)
+        );
+
+        // Case 3: progressive `decode_ac_first` (`ss=1, se=4, al=2`) must not consume
+        // a paired symbol or `EOB0` past `se`, and must honor `FAST_AC_EOB_AFTER` (`EOB0`).
+        let (mut bytes, mut acc, mut n) = (Vec::new(), 0u64, 0u32);
+        for _ in 0..4 {
+            push_bits(&mut bytes, &mut acc, &mut n, 0b001, 3); // blk1: k=1..=4 (0,+1)
+        }
+        // blk2 starts immediately with `(0,-1), (1,+1), EOB0` (3+3+2 = 8b <= 11b).
+        push_bits(&mut bytes, &mut acc, &mut n, 0b000, 3);
+        push_bits(&mut bytes, &mut acc, &mut n, 0b101, 3);
+        push_bits(&mut bytes, &mut acc, &mut n, 0b01, 2);
+        // blk3: `(0,+1), EOB0` (3+2 = 5b).
+        push_bits(&mut bytes, &mut acc, &mut n, 0b001, 3);
+        push_bits(&mut bytes, &mut acc, &mut n, 0b01, 2);
+        if n > 0 {
+            let pad = 8 - n;
+            push_bits(&mut bytes, &mut acc, &mut n, 0, pad);
+        }
+        bytes.extend_from_slice(&[0u8; 16]);
+        let mut br = BitReader::new(&bytes, 0);
+        let mut eobrun = 0u32;
+        let (mut p1, mut p2, mut p3) = ([0i16; 64], [0i16; 64], [0i16; 64]);
+        decode_ac_first(&mut br, &ac, 1, 4, 2, &mut eobrun, &mut p1).unwrap();
+        decode_ac_first(&mut br, &ac, 1, 4, 2, &mut eobrun, &mut p2).unwrap();
+        decode_ac_first(&mut br, &ac, 1, 4, 2, &mut eobrun, &mut p3).unwrap();
+        assert_eq!(eobrun, 0);
+        for &zz in &ZIGZAG[1..=4] {
+            assert_eq!(p1[zz], 4);
+        }
+        assert_eq!(
+            (p2[ZIGZAG[1]], p2[ZIGZAG[2]], p2[ZIGZAG[3]], p2[ZIGZAG[4]]),
+            (-4, 0, 4, 0)
+        );
+        assert_eq!((p3[ZIGZAG[1]], p3[ZIGZAG[2]]), (4, 0));
+    }
 }

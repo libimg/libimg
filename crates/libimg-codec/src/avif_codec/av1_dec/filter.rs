@@ -12,7 +12,7 @@ use super::obu::{
 };
 use super::{
     FramePlanes, GLOBAL_GLOBALMV, GLOBALMV, LrUnit, MI_FLAG_SKIP, MiBase, MiInter, NEARESTMV,
-    Samples, get_plane_residual_size,
+    PlaneMut, PlaneRef, get_plane_residual_size,
 };
 
 const MI_SIZE: usize = 4;
@@ -192,10 +192,10 @@ struct SampleFilterParams {
 }
 
 #[inline]
-fn filter_sample(samples: &mut Samples, base: isize, p: &SampleFilterParams) {
+fn filter_sample(samples: &mut PlaneMut<'_>, base: isize, p: &SampleFilterParams) {
     let bd_shift = u32::from(p.bit_depth - 8);
     let step = p.step;
-    let get = |s: &Samples, k: isize| i32::from(s.get((base + k * step) as usize));
+    let get = |s: &PlaneMut<'_>, k: isize| i32::from(s.get((base + k * step) as usize));
 
     let q0 = get(samples, 0);
     let q1 = get(samples, 1);
@@ -568,7 +568,7 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
         let (sub_x, sub_y) = if plane == 0 { (0, 0) } else { (sx, sy) };
         let row_step = 1usize << sub_y;
         let col_step = 1usize << sub_x;
-        let (samples, stride) = planes.plane_mut(plane);
+        let (mut samples, stride) = planes.plane_mut(plane);
         let stride_i = stride as isize;
 
         for pass in 0..2 {
@@ -585,7 +585,7 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
             // segments (no segmentation LF delta, no `delta_lf`).
             if use_intra_lut
                 && intra_lut.iter().all(|&s| s == intra_lut[0])
-                && let Samples::Eight(buf) = samples
+                && let PlaneMut::Eight(buf) = &mut samples
             {
                 let (_, lim, blim, thr) = intra_lut[0];
                 let mk = |fl: u8| LpfEdgeU8 {
@@ -829,7 +829,7 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                 )
             };
 
-            if let Samples::Eight(buf) = samples {
+            if let PlaneMut::Eight(buf) = &mut samples {
                 if pass == 0 {
                     let mut r0 = 0usize;
                     while r0 < max_r0 {
@@ -977,7 +977,7 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                         };
                         let base0 = (yp * stride + xp) as isize;
                         for k in 0..MI_SIZE as isize {
-                            filter_sample(samples, base0 + k * along, &sp);
+                            filter_sample(&mut samples, base0 + k * along, &sp);
                         }
                     }
                     if pass == 0 {
@@ -1007,7 +1007,13 @@ fn cdef_constrain_shifted(diff: i32, threshold: i32, adj: u32) -> i32 {
     if diff < 0 { -mag } else { mag }
 }
 
-fn cdef_direction(y: &Samples, stride: usize, x0: usize, y0: usize, bd_shift: u32) -> (usize, i32) {
+fn cdef_direction(
+    y: PlaneRef<'_>,
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    bd_shift: u32,
+) -> (usize, i32) {
     let mut partial = [[0i32; 15]; 8];
     for i in 0..8 {
         let rb = (y0 + i) * stride + x0;
@@ -1076,7 +1082,7 @@ struct CdefBlockParams {
     simd: bool,
 }
 
-fn cdef_filter_block(src: &Samples, dst: &mut Samples, p: &CdefBlockParams) {
+fn cdef_filter_block(src: PlaneRef<'_>, dst: &mut PlaneMut<'_>, p: &CdefBlockParams) {
     if p.pri_str == 0 && p.sec_str == 0 {
         return;
     }
@@ -1122,7 +1128,7 @@ fn cdef_filter_block(src: &Samples, dst: &mut Samples, p: &CdefBlockParams) {
         && p.simd
         && (0..=255).contains(&p.pri_str)
         && (0..=255).contains(&p.sec_str)
-        && let (Samples::Eight(s), Samples::Eight(d)) = (src, &mut *dst)
+        && let (PlaneRef::Eight(s), PlaneMut::Eight(d)) = (src, &mut *dst)
     {
         let pair =
             |dir: usize, k: usize| (t::CDEF_DIRECTIONS[dir][k][0], t::CDEF_DIRECTIONS[dir][k][1]);
@@ -1156,7 +1162,7 @@ fn cdef_filter_block(src: &Samples, dst: &mut Samples, p: &CdefBlockParams) {
     let ph = p.h + 4;
     if interior {
         match src {
-            Samples::Eight(s) => {
+            PlaneRef::Eight(s) => {
                 for r in 0..ph {
                     let row = &s[(p.y0 + r - 2) * p.stride + (p.x0 - 2)..][..pw];
                     let dst_r = &mut pad[r * 12..r * 12 + pw];
@@ -1165,7 +1171,7 @@ fn cdef_filter_block(src: &Samples, dst: &mut Samples, p: &CdefBlockParams) {
                     }
                 }
             }
-            Samples::High(s) => {
+            PlaneRef::High(s) => {
                 for r in 0..ph {
                     let row = &s[(p.y0 + r - 2) * p.stride + (p.x0 - 2)..][..pw];
                     let dst_r = &mut pad[r * 12..r * 12 + pw];
@@ -1303,7 +1309,13 @@ pub(super) fn apply_cdef(
                     {
                         let (y_dir, var) =
                             if y_pri0 != 0 || (seq.color.num_planes > 1 && uv_pri != 0) {
-                                cdef_direction(&curr.y, curr.y_stride, c * 4, r * 4, coeff_shift)
+                                cdef_direction(
+                                    curr.plane(0).0,
+                                    curr.y_stride,
+                                    c * 4,
+                                    r * 4,
+                                    coeff_shift,
+                                )
                             } else {
                                 (0, 0)
                             };
@@ -1319,8 +1331,8 @@ pub(super) fn apply_cdef(
                             0
                         };
                         cdef_filter_block(
-                            &curr.y,
-                            &mut out.y,
+                            curr.plane(0).0,
+                            &mut out.plane_mut(0).0,
                             &CdefBlockParams {
                                 x0: c * 4,
                                 y0: r * 4,
@@ -1358,8 +1370,8 @@ pub(super) fn apply_cdef(
                                 coeff_shift,
                                 simd,
                             };
-                            cdef_filter_block(&curr.u, &mut out.u, &bp);
-                            cdef_filter_block(&curr.v, &mut out.v, &bp);
+                            cdef_filter_block(curr.plane(1).0, &mut out.plane_mut(1).0, &bp);
+                            cdef_filter_block(curr.plane(2).0, &mut out.plane_mut(2).0, &bp);
                         }
                     }
                 }
@@ -1377,6 +1389,7 @@ pub(super) fn apply_cdef(
 
 struct UpscalePlaneParams {
     src_stride: usize,
+    dst_stride: usize,
     down_w: usize,
     up_w: usize,
     h: usize,
@@ -1384,7 +1397,11 @@ struct UpscalePlaneParams {
     bit_depth: u8,
 }
 
-fn upscale_plane(src: &Samples, dst: &mut Samples, p: &UpscalePlaneParams) -> ImgResult<()> {
+fn upscale_plane(
+    src: PlaneRef<'_>,
+    dst: &mut PlaneMut<'_>,
+    p: &UpscalePlaneParams,
+) -> ImgResult<()> {
     if p.up_w <= p.down_w {
         return Err(ImgError::malformed(
             "AV1 superres upscaledPlaneW must exceed downscaledPlaneW",
@@ -1403,7 +1420,7 @@ fn upscale_plane(src: &Samples, dst: &mut Samples, p: &UpscalePlaneParams) -> Im
 
     for y in 0..p.h {
         let srow = y * p.src_stride;
-        let drow = y * p.up_w;
+        let drow = y * p.dst_stride;
         for x in 0..p.up_w {
             let src_x = start_x + (x as i64) * step_x;
             let px_x = src_x >> SUPERRES_SCALE_BITS;
@@ -1445,11 +1462,13 @@ pub(super) fn apply_superres(
         seq.color.bit_depth > 8,
         live,
     )?;
+    let (mut out_y, out_y_stride) = out.plane_mut(0);
     upscale_plane(
-        &src.y,
-        &mut out.y,
+        src.plane(0).0,
+        &mut out_y,
         &UpscalePlaneParams {
             src_stride: src.y_stride,
+            dst_stride: out_y_stride,
             down_w: fh.frame_width as usize,
             up_w: y_up_w,
             h: y_h,
@@ -1460,14 +1479,15 @@ pub(super) fn apply_superres(
     if seq.color.num_planes > 1 {
         let up = UpscalePlaneParams {
             src_stride: src.uv_stride,
+            dst_stride: out.uv_stride,
             down_w: round2_i32(fw, sx) as usize,
             up_w: uv_up_w,
             h: uv_h,
             max_x: ((fh.mi_cols >> sx) * MI_SIZE - 1) as i64,
             bit_depth: seq.color.bit_depth,
         };
-        upscale_plane(&src.u, &mut out.u, &up)?;
-        upscale_plane(&src.v, &mut out.v, &up)?;
+        upscale_plane(src.plane(1).0, &mut out.plane_mut(1).0, &up)?;
+        upscale_plane(src.plane(2).0, &mut out.plane_mut(2).0, &up)?;
     }
     Ok(out)
 }
@@ -1477,8 +1497,8 @@ pub(super) fn apply_superres(
 // ============================================================================
 
 struct LrSource<'a> {
-    curr: &'a Samples,
-    cdef: &'a Samples,
+    curr: PlaneRef<'a>,
+    cdef: PlaneRef<'a>,
     stride: usize,
     end_x: isize,
     end_y: isize,
@@ -1518,7 +1538,7 @@ const LR_CHUNK: usize = 32;
 /// AV1 §7.17.4 Wiener filter on a chunk (`w, h <= 32`) within one stripe & unit.
 fn lr_wiener_chunk(
     src: &LrSource<'_>,
-    dst: &mut Samples,
+    dst: &mut PlaneMut<'_>,
     rect: (usize, usize, usize, usize),
     wiener: [[i8; 3]; 2],
 ) {
@@ -1687,7 +1707,7 @@ fn sgr_box_filter(
 /// AV1 §7.17.2 self-guided restoration on a chunk (`w, h <= 32`, `y` even).
 fn lr_sgr_chunk(
     src: &LrSource<'_>,
-    dst: &mut Samples,
+    dst: &mut PlaneMut<'_>,
     rect: (usize, usize, usize, usize),
     unit: &LrUnit,
 ) {
@@ -1757,7 +1777,7 @@ pub(super) fn apply_loop_restoration(
         let unit_cols = count_units_in_frame(unit_size, pw);
         let (curr_s, stride) = up_curr.plane(plane);
         let (cdef_s, _) = up_cdef.plane(plane);
-        let (dst_s, _) = out.plane_mut(plane);
+        let (mut dst_s, _) = out.plane_mut(plane);
 
         for stripe in 0..num_stripes {
             let stripe_start = (-8isize + (stripe as isize) * 64) >> sub_y;
@@ -1801,9 +1821,9 @@ pub(super) fn apply_loop_restoration(
                     while cx < x1 {
                         let cw = (x1 - cx).min(LR_CHUNK);
                         if unit.lr_type == RESTORE_WIENER {
-                            lr_wiener_chunk(&src, dst_s, (cx, cy, cw, ch), unit.wiener);
+                            lr_wiener_chunk(&src, &mut dst_s, (cx, cy, cw, ch), unit.wiener);
                         } else if unit.lr_type == RESTORE_SGRPROJ {
-                            lr_sgr_chunk(&src, dst_s, (cx, cy, cw, ch), unit);
+                            lr_sgr_chunk(&src, &mut dst_s, (cx, cy, cw, ch), unit);
                         }
                         cx += cw;
                     }
@@ -2168,7 +2188,8 @@ pub(super) fn apply_film_grain(
                     };
                     let ui = y * planes.uv_stride + x;
                     if has_cb {
-                        let orig = i32::from(planes.u.get(ui));
+                        let (mut up, _) = planes.plane_mut(1);
+                        let orig = i32::from(up.get(ui));
                         let merged = if g.chroma_scaling_from_luma {
                             avg_luma
                         } else {
@@ -2181,12 +2202,11 @@ pub(super) fn apply_film_grain(
                         };
                         let n = i32::from(stripe[1][i * sw[1] + x]);
                         let ns = round2_i32(scale_lut(&lut_cb, merged, bd) * n, scaling_shift);
-                        planes
-                            .u
-                            .set(ui, (orig + ns).clamp(min_val, max_chroma) as u16);
+                        up.set(ui, (orig + ns).clamp(min_val, max_chroma) as u16);
                     }
                     if has_cr {
-                        let orig = i32::from(planes.v.get(ui));
+                        let (mut vp, _) = planes.plane_mut(2);
+                        let orig = i32::from(vp.get(ui));
                         let merged = if g.chroma_scaling_from_luma {
                             avg_luma
                         } else {
@@ -2199,9 +2219,7 @@ pub(super) fn apply_film_grain(
                         };
                         let n = i32::from(stripe[2][i * sw[2] + x]);
                         let ns = round2_i32(scale_lut(&lut_cr, merged, bd) * n, scaling_shift);
-                        planes
-                            .v
-                            .set(ui, (orig + ns).clamp(min_val, max_chroma) as u16);
+                        vp.set(ui, (orig + ns).clamp(min_val, max_chroma) as u16);
                     }
                 }
             }

@@ -3,7 +3,7 @@
 
 use super::super::av1_common::{clip1, round2_i32, round2_signed, smooth_weights};
 use super::super::av1_tables as t;
-use super::Samples;
+use super::{FramePlanes, PlaneMut};
 
 // Intra prediction modes (§6.10.22–6.10.23).
 pub(super) const DC_PRED: u8 = 0;
@@ -190,37 +190,28 @@ fn predict_intra_u8_fast(buf: &mut [u8], p: &IntraPredParams, w: usize, h: usize
         } else {
             128
         };
+        #[inline(always)]
+        fn fill_rect<const W: usize>(
+            buf: &mut [u8],
+            start: usize,
+            stride: usize,
+            h: usize,
+            val: u8,
+        ) {
+            let r = [val; W];
+            let span = &mut buf[start..start + (h - 1) * stride + W];
+            let (rows, last) = span.split_at_mut((h - 1) * stride);
+            for row in rows.chunks_exact_mut(stride) {
+                row[..W].copy_from_slice(&r);
+            }
+            last.copy_from_slice(&r);
+        }
         match w {
-            4 => {
-                let r = [val; 4];
-                for i in 0..h {
-                    buf[start + i * stride..][..4].copy_from_slice(&r);
-                }
-            }
-            8 => {
-                let r = [val; 8];
-                for i in 0..h {
-                    buf[start + i * stride..][..8].copy_from_slice(&r);
-                }
-            }
-            16 => {
-                let r = [val; 16];
-                for i in 0..h {
-                    buf[start + i * stride..][..16].copy_from_slice(&r);
-                }
-            }
-            32 => {
-                let r = [val; 32];
-                for i in 0..h {
-                    buf[start + i * stride..][..32].copy_from_slice(&r);
-                }
-            }
-            64 => {
-                let r = [val; 64];
-                for i in 0..h {
-                    buf[start + i * stride..][..64].copy_from_slice(&r);
-                }
-            }
+            4 => fill_rect::<4>(buf, start, stride, h, val),
+            8 => fill_rect::<8>(buf, start, stride, h, val),
+            16 => fill_rect::<16>(buf, start, stride, h, val),
+            32 => fill_rect::<32>(buf, start, stride, h, val),
+            64 => fill_rect::<64>(buf, start, stride, h, val),
             _ => {
                 for i in 0..h {
                     buf[start + i * stride..start + i * stride + w].fill(val);
@@ -360,7 +351,7 @@ fn predict_intra_u8_fast(buf: &mut [u8], p: &IntraPredParams, w: usize, h: usize
 
 /// AV1 §7.11.2 `predict_intra`.
 pub(super) fn predict_intra(
-    plane: &mut Samples,
+    plane: &mut PlaneMut<'_>,
     p: &IntraPredParams,
     scratch: &mut IntraEdgeScratch,
 ) {
@@ -369,7 +360,7 @@ pub(super) fn predict_intra(
     let w = 1usize << p.log2_w;
     let h = 1usize << p.log2_h;
     if !p.use_filter_intra
-        && let Samples::Eight(buf) = plane
+        && let PlaneMut::Eight(buf) = plane
         && predict_intra_u8_fast(buf, p, w, h)
     {
         return;
@@ -402,7 +393,7 @@ pub(super) fn predict_intra(
         let limit = p.max_x.min(p.x + span - 1);
         let row_base = (p.y - 1) * p.stride;
         match plane {
-            Samples::Eight(b) => {
+            PlaneMut::Eight(b) => {
                 let direct = (limit.saturating_sub(p.x) + 1).min(need_a);
                 if p.x <= limit {
                     for (d, &v) in above[EDGE_OFF..EDGE_OFF + direct]
@@ -419,7 +410,7 @@ pub(super) fn predict_intra(
                     above[EDGE_OFF..EDGE_OFF + need_a].fill(u16::from(b[row_base + limit]));
                 }
             }
-            Samples::High(b) => {
+            PlaneMut::High(b) => {
                 for i in 0..need_a {
                     above[EDGE_OFF + i] = b[row_base + limit.min(p.x + i)];
                 }
@@ -438,7 +429,7 @@ pub(super) fn predict_intra(
         let limit = p.max_y.min(p.y + span - 1);
         let col_x = p.x - 1;
         match plane {
-            Samples::Eight(b) => {
+            PlaneMut::Eight(b) => {
                 if p.y <= limit {
                     let direct = (limit - p.y + 1).min(need_l);
                     let mut idx = p.y * p.stride + col_x;
@@ -454,7 +445,7 @@ pub(super) fn predict_intra(
                     left[EDGE_OFF..EDGE_OFF + need_l].fill(u16::from(b[limit * p.stride + col_x]));
                 }
             }
-            Samples::High(b) => {
+            PlaneMut::High(b) => {
                 for i in 0..need_l {
                     left[EDGE_OFF + i] = b[limit.min(p.y + i) * p.stride + col_x];
                 }
@@ -490,7 +481,7 @@ pub(super) fn predict_intra(
 
 /// AV1 §7.11.2.3 recursive (filter) intra prediction.
 fn predict_filter_intra(
-    plane: &mut Samples,
+    plane: &mut PlaneMut<'_>,
     p: &IntraPredParams,
     above: &[u16; EDGE_CAP],
     left: &[u16; EDGE_CAP],
@@ -651,7 +642,7 @@ fn edge_filter(buf: &mut [u16; EDGE_CAP], sz: usize, strength: usize) {
 
 /// AV1 §7.11.2.4 directional intra prediction.
 fn predict_directional(
-    plane: &mut Samples,
+    plane: &mut PlaneMut<'_>,
     p: &IntraPredParams,
     above: &mut [u16; EDGE_CAP],
     left: &mut [u16; EDGE_CAP],
@@ -783,7 +774,7 @@ fn predict_directional(
 
 /// AV1 §7.11.2.5 DC intra prediction.
 fn predict_dc(
-    plane: &mut Samples,
+    plane: &mut PlaneMut<'_>,
     p: &IntraPredParams,
     above: &[u16; EDGE_CAP],
     left: &[u16; EDGE_CAP],
@@ -822,7 +813,7 @@ fn predict_dc(
 
 /// AV1 §7.11.2.6 smooth intra prediction.
 fn predict_smooth(
-    plane: &mut Samples,
+    plane: &mut PlaneMut<'_>,
     p: &IntraPredParams,
     above: &[u16; EDGE_CAP],
     left: &[u16; EDGE_CAP],
@@ -874,7 +865,7 @@ fn predict_smooth(
 
 /// AV1 §7.11.2.2 Paeth intra prediction.
 fn predict_paeth(
-    plane: &mut Samples,
+    plane: &mut PlaneMut<'_>,
     p: &IntraPredParams,
     above: &[u16; EDGE_CAP],
     left: &[u16; EDGE_CAP],
@@ -919,7 +910,7 @@ pub(super) struct PalettePredParams<'a> {
 }
 
 /// AV1 §7.11.4 `predict_palette`.
-pub(super) fn predict_palette(plane: &mut Samples, p: &PalettePredParams<'_>) {
+pub(super) fn predict_palette(plane: &mut PlaneMut<'_>, p: &PalettePredParams<'_>) {
     let w = usize::from(t::TX_WIDTH[usize::from(p.tx_sz)]);
     let h = usize::from(t::TX_HEIGHT[usize::from(p.tx_sz)]);
     let mut row_buf = [0u16; 64];
@@ -947,7 +938,7 @@ pub(super) struct CflParams {
 }
 
 /// AV1 §7.11.5 `predict_chroma_from_luma` (CfL blocks are at most 32×32).
-pub(super) fn predict_chroma_from_luma(y_plane: &Samples, uv_plane: &mut Samples, p: &CflParams) {
+pub(super) fn predict_chroma_from_luma(planes: &mut FramePlanes, plane: usize, p: &CflParams) {
     if p.alpha == 0 {
         return;
     }
@@ -961,23 +952,27 @@ pub(super) fn predict_chroma_from_luma(y_plane: &Samples, uv_plane: &mut Samples
 
     let mut l_buf = [0i32; 32 * 32];
     let mut sum = 0i32;
-    for i in 0..h {
-        let ly = ((p.start_y + i) << p.sub_y).min(lim_y);
-        for j in 0..w {
-            let lx = ((p.start_x + j) << p.sub_x).min(lim_x);
-            let mut acc = 0i32;
-            for dy in 0..=p.sub_y {
-                let rb = (ly + dy) * p.y_stride + lx;
-                for dx in 0..=p.sub_x {
-                    acc += i32::from(y_plane.get(rb + dx));
+    {
+        let (y_plane, _) = planes.plane(0);
+        for i in 0..h {
+            let ly = ((p.start_y + i) << p.sub_y).min(lim_y);
+            for j in 0..w {
+                let lx = ((p.start_x + j) << p.sub_x).min(lim_x);
+                let mut acc = 0i32;
+                for dy in 0..=p.sub_y {
+                    let rb = (ly + dy) * p.y_stride + lx;
+                    for dx in 0..=p.sub_x {
+                        acc += i32::from(y_plane.get(rb + dx));
+                    }
                 }
+                let v = acc << shift;
+                l_buf[i * w + j] = v;
+                sum += v;
             }
-            let v = acc << shift;
-            l_buf[i * w + j] = v;
-            sum += v;
         }
     }
     let avg = round2_i32(sum, log2_wh);
+    let (mut uv_plane, _) = planes.plane_mut(plane);
     let mut row_buf = [0u16; 32];
     for i in 0..h {
         let rb = (p.start_y + i) * p.uv_stride + p.start_x;

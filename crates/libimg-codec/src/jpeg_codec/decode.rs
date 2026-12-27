@@ -2111,6 +2111,51 @@ fn convert_row_append(
     rgbx: &mut [[u16; 2]; 256],
     tile: &mut [u8; 768],
 ) {
+    if model == ColorModel::YCbCr && width >= 256 {
+        let mut x = 0usize;
+        while x + 256 <= width {
+            ycbcr_to_rgb_row_scratch(
+                &rows[0][x..],
+                &rows[1][x..],
+                &rows[2][x..],
+                tile,
+                256,
+                simd_enabled,
+                rgbx,
+            );
+            out.extend_from_slice(tile);
+            x += 256;
+        }
+        let rem = width - x;
+        if rem >= 128 {
+            // Overlap the final 256-pixel tile so the tail stays on the fast
+            // fixed-size `ycbcr_256_to_rgbx` + `pack_rgbx_256_to_rgb` path.
+            let start = width - 256;
+            ycbcr_to_rgb_row_scratch(
+                &rows[0][start..],
+                &rows[1][start..],
+                &rows[2][start..],
+                tile,
+                256,
+                simd_enabled,
+                rgbx,
+            );
+            out.extend_from_slice(&tile[(256 - rem) * 3..]);
+        } else if rem > 0 {
+            let dst = &mut tile[..rem * 3];
+            ycbcr_to_rgb_row_scratch(
+                &rows[0][x..],
+                &rows[1][x..],
+                &rows[2][x..],
+                dst,
+                rem,
+                simd_enabled,
+                rgbx,
+            );
+            out.extend_from_slice(dst);
+        }
+        return;
+    }
     let mut x = 0usize;
     while x < width {
         let n = (width - x).min(256);

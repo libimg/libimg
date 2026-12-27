@@ -221,15 +221,15 @@ impl<'a> LiveBudget<'a> {
 pub(in crate::avif_codec) fn update_cdf(cdf: &mut [u16], sym: usize) {
     let n = cdf.len() - 1;
     let count = cdf[n];
-    let log2_n = 31 - (n as u32).leading_zeros();
-    let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + log2_n.min(2);
-    for (i, entry) in cdf[..n - 1].iter_mut().enumerate() {
+    let rate = 4 + u32::from(count.min(32) >> 4) + u32::from(n >= 4);
+    let (lo, hi) = cdf[..n - 1].split_at_mut(sym.min(n - 1));
+    for entry in lo {
         let cur = u32::from(*entry);
-        if i < sym {
-            *entry = (cur - (cur >> rate)) as u16;
-        } else {
-            *entry = (cur + ((CDF_PROB_TOP - cur) >> rate)) as u16;
-        }
+        *entry = (cur - (cur >> rate)) as u16;
+    }
+    for entry in hi {
+        let cur = u32::from(*entry);
+        *entry = (cur + ((CDF_PROB_TOP - cur) >> rate)) as u16;
     }
     cdf[n] = count + u16::from(count < 32);
 }

@@ -2617,3 +2617,44 @@ pub fn av1_cdf4_step<const UPDATE: bool>(
     }
     (sym, prev, cur)
 }
+
+/// Scalar reference for [`crate::av1_cdf_step`].
+#[inline]
+pub fn av1_cdf_step(cdf: &mut [u16], range: u32, val: u32, update: bool) -> (usize, u32, u32) {
+    let rng = range & 0xFFFF;
+    if cdf.len() < 3 {
+        return (0, rng, 0);
+    }
+    let v_in = val & 0xFFFF;
+    let n = cdf.len() - 1;
+    let m = n - 1;
+    let r = rng >> 8;
+    let mut prev = rng;
+    let mut cur = 0u32;
+    let mut sym = m;
+    for (i, &ci) in cdf[..m].iter().enumerate() {
+        let f = 32768u32.saturating_sub(u32::from(ci));
+        let v = ((r * (f >> 6)) >> 1).saturating_add(4u32.saturating_mul((m - i) as u32));
+        if v_in >= v {
+            cur = v;
+            sym = i;
+            break;
+        }
+        prev = v;
+    }
+    if update {
+        let count = cdf[n];
+        let rate = 4 + u32::from(count.min(32) >> 4) + u32::from(n >= 4);
+        let (lo, hi) = cdf[..m].split_at_mut(sym);
+        for entry in lo {
+            let c = u32::from(*entry);
+            *entry = (c - (c >> rate)) as u16;
+        }
+        for entry in hi {
+            let c = u32::from(*entry);
+            *entry = (c + (32768u32.saturating_sub(c) >> rate)) as u16;
+        }
+        cdf[n] = count + u16::from(count < 32);
+    }
+    (sym, prev, cur)
+}

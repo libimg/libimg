@@ -13,7 +13,7 @@ use super::obu::{
 use super::{
     BLOCK_8X8, COMPOUND_AVERAGE, COMPOUND_DIFFWTD, COMPOUND_DISTANCE, COMPOUND_INTRA,
     COMPOUND_WEDGE, FramePlanes, GLOBAL_GLOBALMV, GLOBALMV, II_H_PRED, II_SMOOTH_PRED, II_V_PRED,
-    LOCALWARP, MiBase, MiInter, Mv, OBMC, RefFrame, Samples, get_plane_residual_size,
+    LOCALWARP, MiBase, MiInter, Mv, OBMC, PlaneRef, RefFrame, get_plane_residual_size,
 };
 
 const REF_SCALE_SHIFT: u32 = 14;
@@ -94,7 +94,7 @@ struct SubpelParams {
 }
 
 /// AV1 §7.11.3.4 `block_inter_prediction` using an 8-row (4 KiB) sliding ring buffer.
-fn block_inter_pred(src: &Samples, p: &SubpelParams, out: &mut [i32]) {
+fn block_inter_pred(src: PlaneRef<'_>, p: &SubpelParams, out: &mut [i32]) {
     let fh_idx = select_filter(p.filt_h, p.w);
     let fv_idx = select_filter(p.filt_v, p.h);
     let y0 = p.start_y >> 10;
@@ -207,7 +207,7 @@ struct WarpBlockParams<'a> {
 }
 
 /// AV1 §7.11.3.5 `block_warp` across all 8×8 sub-blocks of `(w, h)`.
-fn block_warp_pred(src: &Samples, p: &WarpBlockParams<'_>, out: &mut [i32]) {
+fn block_warp_pred(src: PlaneRef<'_>, p: &WarpBlockParams<'_>, out: &mut [i32]) {
     let wp = p.wp;
     let sh = p.shear;
     let mask = (1i64 << WARPEDMODEL_PREC_BITS) - 1;
@@ -611,7 +611,7 @@ pub(super) fn predict_inter(
     }
 
     // Blend into CurrFrame[plane].
-    let (dst, dstride) = curr.plane_mut(tgt.plane);
+    let (mut dst, dstride) = curr.plane_mut(tgt.plane);
     let mut row_buf = [0u16; MAX_SB_SIZE];
     if !is_comp && !ctx.is_inter_intra {
         for i in 0..h {
@@ -753,7 +753,7 @@ fn apply_obmc(
                 &mut obmc_buf[..pw * ph],
             );
             let mask = obmc_mask(if pass == 0 { ph } else { pw });
-            let (dst, dstride) = curr.plane_mut(plane);
+            let (mut dst, dstride) = curr.plane_mut(plane);
             for i in 0..ph {
                 let drow = (py + i) * dstride + px;
                 for j in 0..pw {

@@ -1809,3 +1809,22 @@ pub fn av1_cdf4_step<const UPDATE: bool>(
         scalar::av1_cdf4_step::<UPDATE>(cdf, range, val)
     }
 }
+
+/// Evaluate one AV1 §8.2.6 `N`-symbol CDF lookup (`cdf.len() == N + 1`, `N >= 2`) and
+/// optional in-place adaptation, returning `(sym, prev, cur)`.
+///
+/// Returns `(0, range & 0xFFFF, 0)` without modifying `cdf` when `cdf.len() < 3`.
+/// Uses compile-time baseline SSE2 on `x86_64` (`#[cfg(target_feature = "sse2")]`) for
+/// `5..=17`-symbol CDFs with `range & 0x8000 != 0` and falls back to
+/// [`scalar::av1_cdf_step`] otherwise; performs no bitstream reading or allocation.
+#[inline]
+pub fn av1_cdf_step(cdf: &mut [u16], range: u32, val: u32, update: bool) -> (usize, u32, u32) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        x86_64::codec_kernels::av1_cdf_step_sse2(cdf, range, val, update)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        scalar::av1_cdf_step(cdf, range, val, update)
+    }
+}

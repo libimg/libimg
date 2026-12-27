@@ -123,13 +123,24 @@ pub(super) fn ycbcr_to_rgb_row_scratch(
         let (yc, yr) = y.as_chunks::<256>();
         let (cbc, cbr) = cb.as_chunks::<256>();
         let (crc, crr) = cr.as_chunks::<256>();
-        let (oc, or) = out.as_chunks_mut::<768>();
+        let (oc, _) = out.as_chunks_mut::<768>();
         for (((y256, cb256), cr256), o768) in yc.iter().zip(cbc).zip(crc).zip(oc) {
             ycbcr_256_to_rgbx(y256, cb256, cr256, rgbx);
             pack_rgbx_256_to_rgb(rgbx, o768);
         }
-        if yr.len() >= 16 {
+        if yr.len() >= 128
+            && let (Some(yt), Some(cbt), Some(crt), Some(ot)) = (
+                y.last_chunk::<256>(),
+                cb.last_chunk::<256>(),
+                cr.last_chunk::<256>(),
+                out.last_chunk_mut::<768>(),
+            )
+        {
+            ycbcr_256_to_rgbx(yt, cbt, crt, rgbx);
+            pack_rgbx_256_to_rgb(rgbx, ot);
+        } else if yr.len() >= 16 {
             let n = yr.len();
+            let or = &mut out[(width - n) * 3..];
             ycbcr_slice_to_rgbx(yr, cbr, crr, &mut rgbx[..n]);
             for (i, &[rg, b]) in rgbx[..n - 1].iter().enumerate() {
                 let w = u32::from(rg) | (u32::from(b) << 16);
@@ -139,6 +150,7 @@ pub(super) fn ycbcr_to_rgb_row_scratch(
             or[(n - 1) * 3..(n - 1) * 3 + 2].copy_from_slice(&rg.to_le_bytes());
             or[n * 3 - 1] = b as u8;
         } else {
+            let or = &mut out[(width - yr.len()) * 3..];
             for (((&yv, &cbv), &crv), dst) in
                 yr.iter().zip(cbr).zip(crr).zip(or.as_chunks_mut::<3>().0)
             {
@@ -304,12 +316,10 @@ pub(super) fn upsample_h2v2_row(
 
     // Compute each vertical blend `3 * near + far` once per sample in 64-sample
     // L1 tiles instead of twice per adjacent pair.
-    let (nrc, nrr) = nr.as_chunks::<64>();
-    let (frc, frr) = fr.as_chunks::<64>();
-    let (mc, mr) = mid.as_chunks_mut::<128>();
-    let mut t = [0u16; 65];
-    t[0] = t0;
-    for ((nr64, fr64), m128) in nrc.iter().zip(frc).zip(mc) {
+    #[inline(never)]
+    fn tile64(nr64: &[u8; 64], fr64: &[u8; 64], m128: &mut [u8; 128], prev: u16) -> u16 {
+        let mut t = [0u16; 65];
+        t[0] = prev;
         for i in 0..64 {
             let n = u16::from(nr64[i]);
             t[i + 1] = (n << 1) + n + u16::from(fr64[i]);
@@ -321,16 +331,35 @@ pub(super) fn upsample_h2v2_row(
             m128[i * 2] = ((s + (a << 1)) >> 4) as u8;
             m128[i * 2 + 1] = ((s + (b << 1)) >> 4) as u8;
         }
-        t[0] = t[64];
+        t[64]
     }
-    let mut prev = t[0];
-    for ((&nrv, &frv), dst) in nrr.iter().zip(frr).zip(mr.as_chunks_mut::<2>().0) {
-        let b = 3 * u16::from(nrv) + u16::from(frv);
-        *dst = [
-            ((3 * prev + b + 8) >> 4) as u8,
-            ((prev + 3 * b + 8) >> 4) as u8,
-        ];
-        prev = b;
+    let (nrc, nrr) = nr.as_chunks::<64>();
+    let (frc, frr) = fr.as_chunks::<64>();
+    let (mc, _) = mid.as_chunks_mut::<128>();
+    let mut prev = t0;
+    for ((nr64, fr64), m128) in nrc.iter().zip(frc).zip(mc) {
+        prev = tile64(nr64, fr64, m128, prev);
+    }
+    if nrr.len() >= 16
+        && let (Some(nrt), Some(frt), Some(mt)) = (
+            nr.last_chunk::<64>(),
+            fr.last_chunk::<64>(),
+            mid.last_chunk_mut::<128>(),
+        )
+    {
+        let p = pairs - 64;
+        let tp = 3 * u16::from(near[p]) + u16::from(far[p]);
+        prev = tile64(nrt, frt, mt, tp);
+    } else {
+        let mr = &mut mid[pairs * 2 - nrr.len() * 2..];
+        for ((&nrv, &frv), dst) in nrr.iter().zip(frr).zip(mr.as_chunks_mut::<2>().0) {
+            let b = 3 * u16::from(nrv) + u16::from(frv);
+            *dst = [
+                ((3 * prev + b + 8) >> 4) as u8,
+                ((prev + 3 * b + 8) >> 4) as u8,
+            ];
+            prev = b;
+        }
     }
 
     out[in_w * 2 - 1] = ((prev + 2) >> 2) as u8;

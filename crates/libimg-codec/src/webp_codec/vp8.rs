@@ -155,14 +155,15 @@ impl<'a> BoolDecoder<'a> {
 
     #[inline(always)]
     fn step_bool(value: &mut u64, range_m1: &mut u32, bits: &mut i32, prob: u8) -> bool {
+        use core::hint::select_unpredictable;
         let r = *range_m1;
         let v = *value;
         let s = (r * u32::from(prob)) >> 8;
-        let bit = (v >> 56) as u32 > s;
         let split = s + 1;
-        let new_r = if bit { r - s } else { split };
-        let v_sub = v.wrapping_sub(u64::from(split) << 56);
-        let nv = if bit { v_sub } else { v };
+        let big_split = u64::from(split) << 56;
+        let bit = v >= big_split;
+        let new_r = select_unpredictable(bit, r - s, split);
+        let nv = select_unpredictable(bit, v.wrapping_sub(big_split), v);
         // `new_r` is strictly in `1..=254`, so `shift` is in `0..=7`.
         let idx = (new_r & 0xFF) as usize;
         let shift = u32::from(VP8_NORM_SHIFT[idx]);
@@ -174,24 +175,21 @@ impl<'a> BoolDecoder<'a> {
 
     #[inline(always)]
     fn step_bit(value: &mut u64, range_m1: &mut u32, bits: &mut i32) -> bool {
+        use core::hint::select_unpredictable;
         // `prob = 128`: `(range_m1 * 128) >> 8 == range_m1 >> 1` and `new_r` is in `64..=128`
         // (`128` only when `range_m1 == 254 && !bit`).
         let r = *range_m1;
         let v = *value;
         let s = r >> 1;
-        let bit = (v >> 56) as u32 > s;
         let split = s + 1;
-        let new_r = if bit { r - s } else { split };
-        let v_sub = v.wrapping_sub(u64::from(split) << 56);
-        let nv = if bit { v_sub } else { v };
-        if new_r != 128 {
-            *range_m1 = new_r * 2 - 1;
-            *value = nv << 1;
-            *bits -= 1;
-        } else {
-            *range_m1 = 127;
-            *value = nv;
-        }
+        let big_split = u64::from(split) << 56;
+        let bit = v >= big_split;
+        let new_r = select_unpredictable(bit, r - s, split);
+        let nv = select_unpredictable(bit, v.wrapping_sub(big_split), v);
+        let sh = 1 - (new_r >> 7);
+        *range_m1 = (new_r << sh) - 1;
+        *value = nv << sh;
+        *bits -= sh as i32;
         bit
     }
 
@@ -735,8 +733,17 @@ fn read_bmode(br: &mut BoolDecoder<'_>, p: &[u8; 9]) -> u8 {
 }
 
 #[inline(never)]
-fn read_large_coeff(br: &mut BoolDecoder<'_>, p: &[u8; 11]) -> i32 {
-    if !br.read_bool(p[6]) {
+fn read_large_coeff(
+    br: &mut BoolDecoder<'_>,
+    value: u64,
+    range_m1: u32,
+    bits: i32,
+    p: &[u8; 16],
+) -> (u64, u64) {
+    br.value = value;
+    br.range_m1 = range_m1;
+    br.bits = bits;
+    let m = if !br.read_bool(p[6]) {
         if !br.read_bool(p[7]) {
             5 + br.read_extra(&PCAT1)
         } else {
@@ -752,14 +759,39 @@ fn read_large_coeff(br: &mut BoolDecoder<'_>, p: &[u8; 11]) -> i32 {
         35 + br.read_extra(&PCAT5)
     } else {
         67 + br.read_extra(&PCAT6)
-    }
+    };
+    let meta =
+        u64::from(br.range_m1 & 0xFF) | (u64::from(br.bits as u16) << 16) | ((m as u64) << 32);
+    (br.value, meta)
 }
 
 /// Decode and dequantize one 4x4 residual block (RFC 6386 §13.2–13.3).
+///
+/// `type_probs` is pre-expanded by coefficient index `c in 0..16` and `ctx in 0..3`
+/// (padded to 16-byte rows and 4 contexts) so indexing is a pure shift with no
+/// `COEFF_BANDS` indirection or `* 33` / `* 11` multiply.
 #[inline]
 fn decode_block(
     br: &mut BoolDecoder<'_>,
-    type_probs: &[[[u8; 11]; 3]; 8],
+    type_probs: &[[[u8; 16]; 4]; 16],
+    dq: [i32; 2],
+    first: usize,
+    ctx: usize,
+    out: &mut [i32; 16],
+) -> BlockResult {
+    // At most 16 coeffs * (19 * 7 + 1) = 2144 bits (268 bytes) + 8-byte initial
+    // refill + 8-byte load slack = 284 <= 288 bytes.
+    if br.data.len().saturating_sub(br.pos) >= 288 && br.bits >= -8 {
+        decode_block_inner::<true>(br, type_probs, dq, first, ctx, out)
+    } else {
+        decode_block_inner::<false>(br, type_probs, dq, first, ctx, out)
+    }
+}
+
+#[inline(never)]
+fn decode_block_inner<const FAST: bool>(
+    br: &mut BoolDecoder<'_>,
+    type_probs: &[[[u8; 16]; 4]; 16],
     dq: [i32; 2],
     first: usize,
     ctx: usize,
@@ -768,75 +800,164 @@ fn decode_block(
     let mut value = br.value;
     let mut range_m1 = br.range_m1;
     let mut bits = br.bits;
-    macro_rules! rb {
-        ($prob:expr) => {{
-            if bits < 0 {
-                (value, bits) = br.refill_vb(value, bits);
+    // Inline refill to `49..=56` lookahead bits when `FAST` (`pos + 8 <= data.len()`
+    // and `bits in -8..=28`); otherwise fall back to `refill_vb` for exact EOF tracking.
+    macro_rules! refill_to_49 {
+        () => {{
+            if FAST {
+                if let Some(chunk) = br.data.get(br.pos..br.pos + 8) {
+                    let shift = (56 - bits) as u32;
+                    let nbytes = (shift >> 3) as usize;
+                    let take = (nbytes as u32) * 8;
+                    let word = u64::from_be_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]);
+                    let masked = word & (u64::MAX << (64 - take));
+                    value |= masked >> (64 - shift);
+                    br.pos += nbytes;
+                    bits += take as i32;
+                } else {
+                    (value, bits) = br.refill_vb(value, bits);
+                }
             }
-            BoolDecoder::step_bool(&mut value, &mut range_m1, &mut bits, $prob)
+        }};
+    }
+    macro_rules! ensure0 {
+        () => {{
+            if bits < 0 {
+                if FAST {
+                    refill_to_49!();
+                } else {
+                    (value, bits) = br.refill_vb(value, bits);
+                }
+            }
+        }};
+    }
+    // Branching boolean step that fuses the interval split with the caller's control
+    // branch, avoiding a `cmov` dependency barrier from `value` into `range_m1`.
+    macro_rules! if_bool {
+        ($prob:expr, $on_zero:expr, $on_one:expr) => {{
+            let s = (range_m1 * u32::from($prob)) >> 8;
+            let split = s + 1;
+            let big_split = u64::from(split) << 56;
+            if value < big_split {
+                let idx = (split & 0xFF) as usize;
+                let sh = u32::from(VP8_NORM_SHIFT[idx]);
+                range_m1 = u32::from(VP8_NORM_RM1[idx]);
+                value <<= sh;
+                bits -= sh as i32;
+                $on_zero
+            } else {
+                let idx = ((range_m1 - s) & 0xFF) as usize;
+                let sh = u32::from(VP8_NORM_SHIFT[idx]);
+                range_m1 = u32::from(VP8_NORM_RM1[idx]);
+                value = (value - big_split) << sh;
+                bits -= sh as i32;
+                $on_one
+            }
+        }};
+    }
+    macro_rules! if_bool_chk {
+        ($prob:expr, $on_zero:expr, $on_one:expr) => {{
+            if !FAST {
+                ensure0!();
+            }
+            if_bool!($prob, $on_zero, $on_one)
         }};
     }
 
-    let mut c = first;
-    let mut p = &type_probs[usize::from(COEFF_BANDS[c & 15]) & 7][ctx.min(2)];
-    if !rb!(p[0]) {
-        br.value = value;
-        br.range_m1 = range_m1;
-        br.bits = bits;
-        return BlockResult {
-            has_token: false,
-            has_ac: false,
-            needs_i64: false,
-        };
-    }
-
-    let mut has_ac = false;
-    let mut abs_or = 0u32;
-    'outer: loop {
-        while !rb!(p[1]) {
-            c += 1;
-            if c >= 16 {
-                break 'outer;
-            }
-            p = &type_probs[usize::from(COEFF_BANDS[c]) & 7][0];
-        }
-        let (mag, next_ctx) = if !rb!(p[2]) {
-            (1, 1usize)
-        } else if !rb!(p[3]) {
-            let m = if !rb!(p[4]) {
-                2
-            } else {
-                3 + i32::from(rb!(p[5]))
-            };
-            (m, 2usize)
-        } else {
+    let mut c = first & 15;
+    let mut p = &type_probs[c][ctx & 3];
+    ensure0!();
+    if_bool!(
+        p[0],
+        {
             br.value = value;
             br.range_m1 = range_m1;
             br.bits = bits;
-            let m = read_large_coeff(br, p);
-            value = br.value;
-            range_m1 = br.range_m1;
-            bits = br.bits;
-            (m, 2usize)
-        };
-        if bits < 0 {
-            (value, bits) = br.refill_vb(value, bits);
+            return BlockResult {
+                has_token: false,
+                has_ac: false,
+                needs_i64: false,
+            };
+        },
+        {}
+    );
+
+    let mut last_c = 0usize;
+    let mut wide = false;
+    'outer: loop {
+        loop {
+            ensure0!();
+            if_bool!(
+                p[1],
+                {
+                    c += 1;
+                    if c >= 16 {
+                        break 'outer;
+                    }
+                    p = &type_probs[c][0];
+                },
+                {
+                    break;
+                }
+            );
+        }
+        // `p[2], p[3], p[4], p[5], sign` consume at most `4 * 7 + 1 = 29` bits,
+        // leaving `bits >= 0` before the trailing `p[0]` read.
+        if FAST && bits < 29 {
+            refill_to_49!();
+        }
+        let q = dq[usize::from(c != 0)];
+        let (mag, next_ctx) = if_bool_chk!(
+            p[2],
+            (1, 1usize),
+            if_bool_chk!(
+                p[3],
+                {
+                    let m = if_bool_chk!(p[4], 2, {
+                        if !FAST {
+                            ensure0!();
+                        }
+                        3 + i32::from(BoolDecoder::step_bool(
+                            &mut value,
+                            &mut range_m1,
+                            &mut bits,
+                            p[5],
+                        ))
+                    });
+                    (m, 2usize)
+                },
+                {
+                    let (nv, meta) = read_large_coeff(br, value, range_m1, bits, p);
+                    value = nv;
+                    range_m1 = (meta as u32) & 0xFF;
+                    bits = i32::from((meta >> 16) as i16);
+                    let m = (meta >> 32) as i32;
+                    // For `mag <= 4`, `max(dq) = 440` gives `4 * 440 = 1760 <= IDCT_I32_SAFE_MAX`.
+                    wide |= (m * q) as u32 > IDCT_I32_SAFE_MAX;
+                    if FAST && bits < 1 {
+                        refill_to_49!();
+                    }
+                    (m, 2usize)
+                }
+            )
+        );
+        if !FAST {
+            ensure0!();
         }
         let neg = BoolDecoder::step_bit(&mut value, &mut range_m1, &mut bits);
-        let q = dq[usize::from(c != 0)];
         let uval = mag * q;
-        let val = if neg { -uval } else { uval };
+        let val = core::hint::select_unpredictable(neg, -uval, uval);
         out[usize::from(ZIGZAG[c]) & 15] = val;
-        has_ac |= c != 0;
-        abs_or |= uval.unsigned_abs();
+        last_c = c;
         c += 1;
         if c >= 16 {
             break;
         }
-        p = &type_probs[usize::from(COEFF_BANDS[c]) & 7][next_ctx];
-        if !rb!(p[0]) {
-            break;
-        }
+        p = &type_probs[c][next_ctx];
+        if_bool_chk!(p[0], break, {});
     }
 
     br.value = value;
@@ -844,8 +965,8 @@ fn decode_block(
     br.bits = bits;
     BlockResult {
         has_token: true,
-        has_ac,
-        needs_i64: abs_or > IDCT_I32_SAFE_MAX,
+        has_ac: last_c != 0,
+        needs_i64: wide,
     }
 }
 
@@ -942,6 +1063,7 @@ fn idct_4x4_add_i32(dst: &mut [u8], stride: usize, coeffs: &[i32; 16]) {
 }
 
 #[cold]
+#[inline(never)]
 fn idct_4x4_add_i64(dst: &mut [u8], stride: usize, coeffs: &[i32; 16]) {
     let cos = i64::from(COSPI8SQRT2MINUS1);
     let sin = i64::from(SINPI8SQRT2);
@@ -1713,6 +1835,17 @@ fn decode_vp8_body(
     let width = hdr.width as usize;
     let height = hdr.height as usize;
 
+    let mut fast_probs = [[[[0u8; 16]; 4]; 16]; 4];
+    for (dst_t, src_t) in fast_probs.iter_mut().zip(&hdr.coeff_probs) {
+        for (c, dst_c) in dst_t.iter_mut().enumerate() {
+            let band = &src_t[usize::from(COEFF_BANDS[c]) & 7];
+            for k in 0..3 {
+                dst_c[k][..11].copy_from_slice(&band[k]);
+            }
+            dst_c[3] = dst_c[2];
+        }
+    }
+
     let mut cur = StripPlanes {
         y: live.alloc_filled(16 * y_stride, 0u8)?,
         u: live.alloc_filled(8 * uv_stride, 0u8)?,
@@ -1825,7 +1958,7 @@ fn decode_vp8_body(
                     scratch[base..base + 4].copy_from_slice(&ar);
                 }
 
-                let y_probs = &hdr.coeff_probs[3];
+                let y_probs = &fast_probs[3];
                 for by in 0..4 {
                     for bx in 0..4 {
                         let off = (1 + by * 4) * MB_SCRATCH_STRIDE + 1 + bx * 4;
@@ -1880,8 +2013,7 @@ fn decode_vp8_body(
                     let mut y2_in = [0i32; 16];
                     let mut y2_dc = [0i32; 16];
                     let y2_ctx = usize::from(anz[8] + left_nz[8]);
-                    let y2_res =
-                        decode_block(tbr, &hdr.coeff_probs[1], dq.y2, 0, y2_ctx, &mut y2_in);
+                    let y2_res = decode_block(tbr, &fast_probs[1], dq.y2, 0, y2_ctx, &mut y2_in);
                     let y2_nz = u8::from(y2_res.has_token);
                     anz[8] = y2_nz;
                     left_nz[8] = y2_nz;
@@ -1890,7 +2022,7 @@ fn decode_vp8_body(
                         iwht_4x4(&y2_in, &mut y2_dc);
                     }
 
-                    let y_probs = &hdr.coeff_probs[0];
+                    let y_probs = &fast_probs[0];
                     for by in 0..4 {
                         for bx in 0..4 {
                             let mut coeffs = [0i32; 16];
@@ -1926,7 +2058,7 @@ fn decode_vp8_body(
             top_y[x0..x0 + 16].copy_from_slice(&cur.y[bot_y..bot_y + 16]);
 
             // Chroma U and V (8x8 each, 4 subblocks of 4x4).
-            let uv_probs = &hdr.coeff_probs[2];
+            let uv_probs = &fast_probs[2];
             for (plane, top_c, left_c, tl_c, ctx_base) in [
                 (&mut cur.u, &mut top_u, &mut left_u, &mut tl_u, 4usize),
                 (&mut cur.v, &mut top_v, &mut left_v, &mut tl_v, 6usize),

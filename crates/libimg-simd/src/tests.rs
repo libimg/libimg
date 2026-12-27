@@ -2,7 +2,7 @@ use crate::{
     Av1CdefParams, Av1InvTxParams, Av1LpfParams, Av1SmoothMode, Av1Tx1d, Av1Yuv8Params,
     BayerRowPhase, SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, adler32_update,
     affine_4x4_rgba_f32, alpha_u8_to_f32_scan, av1_add_dc_u8, av1_cdef_filter_interior_u8,
-    av1_cdf4_step, av1_intra_paeth_u8, av1_intra_smooth_u8, av1_inv_tx_2d_add_u8,
+    av1_cdf_step, av1_cdf4_step, av1_intra_paeth_u8, av1_intra_smooth_u8, av1_inv_tx_2d_add_u8,
     av1_lpf_h_edge_u8, av1_lpf_v_edge_u8, av1_yuv8_to_rgb_row, bayer_mhc_develop_row_rgba_f32,
     bayer_mhc_develop_row_rgba_f32_bytes, bayer_normalize_row_u16_to_f32, bayer_unpack_12be_u16,
     color_matrix_3x3_rgba_f32, convolve_h_border_rgba_f32, convolve_h_rgba_f32,
@@ -2552,6 +2552,104 @@ fn av1_yuv_filter_intra_and_cdf4_match_scalar_bit_exact() {
         );
         assert_eq!(cg, ce, "cdf4 upd state iter={iter} cdf={cdf:?}");
         assert_eq!(cg[3], cdf[3]);
+    }
+
+    // `av1_cdf_step`: cover all lengths `0..=20` (short, scalar `2..=4`, SSE2 `5..=17`
+    // across every `len` load/store branch 6/7/8..10/11/12..14/15/16..18, and `>17`),
+    // monotonic & non-monotonic CDFs, `c > 32768`, `range` with/without bit 15,
+    // exact threshold `v - 1 / v / v + 1`, sentinel `cdf[n - 1]`, and `count` edges.
+    for len in 0..=20usize {
+        let mut base = vec![0u16; len];
+        for iter in 0..160usize {
+            for slot in &mut base {
+                *slot = match rng.next_u64() % 6 {
+                    0 => 0,
+                    1 => 32768,
+                    2 => 32769,
+                    3 => u16::MAX,
+                    4 => (rng.next_u64() as u16) & 0x7FFF,
+                    _ => rng.next_u64() as u16,
+                };
+            }
+            if len >= 3 {
+                let m = len - 2;
+                if iter % 3 != 0 {
+                    base[..m].sort_unstable();
+                }
+                base[m] = if iter % 2 == 0 { 0xBEEF } else { 32768 };
+                base[len - 1] = edge_cnt[(rng.next_u64() as usize) % edge_cnt.len()];
+            }
+            let range = match iter % 6 {
+                0 => 0x8000,
+                1 => 0xFFFF,
+                2 => 0xFF00,
+                3 => 0x7FFF,
+                4 => 0x1234_8000 | (rng.next_u64() as u32 & 0x7FFF),
+                _ => 0x8000 + (rng.next_u64() as u32 & 0x7FFF),
+            };
+            let val = if len >= 3 && iter % 4 != 0 {
+                let m = len - 2;
+                let k = iter % m;
+                let r = (range & 0xFFFF) >> 8;
+                let f = 32768u32.saturating_sub(u32::from(base[k]));
+                let vk = ((r * (f >> 6)) >> 1) + 4 * (m - k) as u32;
+                match iter % 4 {
+                    1 => vk.saturating_sub(1),
+                    2 => vk,
+                    _ => (vk + 1).min(0xFFFF),
+                }
+            } else if iter % 12 == 0 {
+                0
+            } else if iter % 12 == 4 {
+                0xFFFF
+            } else {
+                rng.next_u64() as u32
+            };
+            for update in [false, true] {
+                let mut cg = base.clone();
+                let mut ce = base.clone();
+                assert_eq!(
+                    av1_cdf_step(&mut cg, range, val, update),
+                    scalar::av1_cdf_step(&mut ce, range, val, update),
+                    "cdf_step len={len} iter={iter} upd={update} range={range:#x} val={val:#x} cdf={base:?}"
+                );
+                assert_eq!(cg, ce, "cdf_step state len={len} iter={iter} upd={update}");
+                if len >= 3 {
+                    assert_eq!(cg[len - 2], base[len - 2]);
+                }
+            }
+        }
+    }
+
+    // `jpeg_ycbcr_to_rgb`: exhaustive 65,536 `(cb, cr)` pairs and tail-overlap widths `0..=36`
+    // with trailing canary bytes to ensure no write past `n * 3`.
+    {
+        let mut cb_all = Vec::with_capacity(65_536);
+        let mut cr_all = Vec::with_capacity(65_536);
+        for cb in 0u16..=255 {
+            for cr in 0u16..=255 {
+                cb_all.push(cb as u8);
+                cr_all.push(cr as u8);
+            }
+        }
+        for yv in [0u8, 128, 255] {
+            let y_all = vec![yv; 65_536];
+            let mut got = vec![0u8; 65_536 * 3];
+            let mut exp = vec![0u8; 65_536 * 3];
+            jpeg_ycbcr_to_rgb(&y_all, &cb_all, &cr_all, &mut got);
+            scalar::jpeg_ycbcr_to_rgb(&y_all, &cb_all, &cr_all, &mut exp);
+            assert_eq!(got, exp, "jpeg_ycbcr_to_rgb exhaustive y={yv}");
+        }
+        for n in 0..=36usize {
+            let y: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+            let cb: Vec<u8> = (0..n).map(|i| (i * 73 + 5) as u8).collect();
+            let cr: Vec<u8> = (0..n).map(|i| (i * 131 + 19) as u8).collect();
+            let mut got = vec![0xA5u8; n * 3 + 8];
+            let mut exp = vec![0xA5u8; n * 3 + 8];
+            jpeg_ycbcr_to_rgb(&y, &cb, &cr, &mut got[..n * 3]);
+            scalar::jpeg_ycbcr_to_rgb(&y, &cb, &cr, &mut exp[..n * 3]);
+            assert_eq!(got, exp, "jpeg_ycbcr_to_rgb tail n={n}");
+        }
     }
 }
 

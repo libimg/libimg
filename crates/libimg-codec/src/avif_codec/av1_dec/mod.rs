@@ -164,6 +164,63 @@ impl Samples {
     }
 
     #[inline]
+    pub(super) fn as_plane_ref(&self) -> PlaneRef<'_> {
+        match self {
+            Self::Eight(v) => PlaneRef::Eight(v),
+            Self::High(v) => PlaneRef::High(v),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_plane_mut(&mut self) -> PlaneMut<'_> {
+        match self {
+            Self::Eight(v) => PlaneMut::Eight(v),
+            Self::High(v) => PlaneMut::High(v),
+        }
+    }
+}
+
+/// Borrowed read-only view of one 8-bit or high-bit-depth sample plane.
+#[derive(Clone, Copy)]
+pub(super) enum PlaneRef<'a> {
+    Eight(&'a [u8]),
+    High(&'a [u16]),
+}
+
+impl PlaneRef<'_> {
+    #[inline]
+    pub(super) fn get(self, idx: usize) -> u16 {
+        match self {
+            Self::Eight(v) => u16::from(v[idx]),
+            Self::High(v) => v[idx],
+        }
+    }
+}
+
+/// Borrowed mutable view of one 8-bit or high-bit-depth sample plane.
+pub(super) enum PlaneMut<'a> {
+    Eight(&'a mut [u8]),
+    High(&'a mut [u16]),
+}
+
+impl PlaneMut<'_> {
+    #[inline]
+    pub(super) fn get(&self, idx: usize) -> u16 {
+        match self {
+            Self::Eight(v) => u16::from(v[idx]),
+            Self::High(v) => v[idx],
+        }
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, idx: usize, val: u16) {
+        match self {
+            Self::Eight(v) => v[idx] = val as u8,
+            Self::High(v) => v[idx] = val,
+        }
+    }
+
+    #[inline]
     pub(super) fn fill_row(&mut self, off: usize, len: usize, val: u16) {
         match self {
             Self::Eight(v) => v[off..off + len].fill(val as u8),
@@ -201,16 +258,21 @@ pub(in crate::avif_codec) struct Picture {
     pub(in crate::avif_codec) v: Samples,
     pub(in crate::avif_codec) y_stride: usize,
     pub(in crate::avif_codec) uv_stride: usize,
+    /// When non-zero, 8-bit 4:4:4 `Y`, `U`, `V` rows are packed row-interleaved
+    /// inside `y` at offsets `0`, `packed_pw`, `2 * packed_pw` with
+    /// `y_stride == uv_stride == 3 * packed_pw`, and `u`/`v` are empty.
+    pub(in crate::avif_codec) packed_pw: usize,
     pub(in crate::avif_codec) matrix_coefficients: u8,
     pub(in crate::avif_codec) full_range: bool,
 }
 
 pub(super) struct FramePlanes {
     pub(super) y: Samples,
-    pub(super) u: Samples,
-    pub(super) v: Samples,
+    u: Samples,
+    v: Samples,
     pub(super) y_stride: usize,
     pub(super) uv_stride: usize,
+    packed_pw: usize,
 }
 
 impl FramePlanes {
@@ -223,22 +285,41 @@ impl FramePlanes {
         let y_len = y_wh.0.checked_mul(y_wh.1).ok_or_else(|| {
             ImgError::overflow("av1_y_plane", Some(y_wh.0 as u64), Some(y_wh.1 as u64))
         })?;
+        // Pack 8-bit 4:4:4 planes row-interleaved in one buffer (`[Y | U | V]` per row)
+        // so `picture_into_rgb_with_simd` converts in place with zero second RGB allocation.
+        if !high && y_wh == uv_wh && y_wh.0 > 0 && y_wh.1 > 0 {
+            let total = y_len
+                .checked_mul(3)
+                .ok_or_else(|| ImgError::overflow("av1_yuv_planes", Some(y_len as u64), Some(3)))?;
+            let stride = y_wh.0 * 3;
+            let y = Samples::alloc(total, false, live)?;
+            return Ok(Self {
+                y,
+                u: Samples::empty(false),
+                v: Samples::empty(false),
+                y_stride: stride,
+                uv_stride: stride,
+                packed_pw: y_wh.0,
+            });
+        }
         let uv_len = uv_wh.0.checked_mul(uv_wh.1).ok_or_else(|| {
             ImgError::overflow("av1_uv_plane", Some(uv_wh.0 as u64), Some(uv_wh.1 as u64))
         })?;
-        let y = Samples::alloc(y_len, high, live)?;
-        let u = match Samples::alloc(uv_len, high, live) {
-            Ok(s) => s,
-            Err(e) => {
-                y.release(live);
-                return Err(e);
-            }
-        };
+        // Allocate `y` last so `picture_into_rgb_with_simd` can grow `y` in place
+        // into the packed RGB output buffer once decoder scratch is dropped.
+        let u = Samples::alloc(uv_len, high, live)?;
         let v = match Samples::alloc(uv_len, high, live) {
             Ok(s) => s,
             Err(e) => {
-                y.release(live);
                 u.release(live);
+                return Err(e);
+            }
+        };
+        let y = match Samples::alloc(y_len, high, live) {
+            Ok(s) => s,
+            Err(e) => {
+                u.release(live);
+                v.release(live);
                 return Err(e);
             }
         };
@@ -248,6 +329,7 @@ impl FramePlanes {
             v,
             y_stride: y_wh.0,
             uv_stride: uv_wh.0,
+            packed_pw: 0,
         })
     }
 
@@ -274,6 +356,7 @@ impl FramePlanes {
             v,
             y_stride: self.y_stride,
             uv_stride: self.uv_stride,
+            packed_pw: self.packed_pw,
         })
     }
 
@@ -288,20 +371,33 @@ impl FramePlanes {
     }
 
     #[inline]
-    pub(super) fn plane(&self, p: usize) -> (&Samples, usize) {
+    pub(super) fn plane(&self, p: usize) -> (PlaneRef<'_>, usize) {
+        if self.packed_pw != 0
+            && let Samples::Eight(buf) = &self.y
+        {
+            let off = p.min(2) * self.packed_pw;
+            return (PlaneRef::Eight(&buf[off..]), self.y_stride);
+        }
         match p {
-            0 => (&self.y, self.y_stride),
-            1 => (&self.u, self.uv_stride),
-            _ => (&self.v, self.uv_stride),
+            0 => (self.y.as_plane_ref(), self.y_stride),
+            1 => (self.u.as_plane_ref(), self.uv_stride),
+            _ => (self.v.as_plane_ref(), self.uv_stride),
         }
     }
 
     #[inline]
-    pub(super) fn plane_mut(&mut self, p: usize) -> (&mut Samples, usize) {
+    pub(super) fn plane_mut(&mut self, p: usize) -> (PlaneMut<'_>, usize) {
+        if self.packed_pw != 0 {
+            let off = p.min(2) * self.packed_pw;
+            return match &mut self.y {
+                Samples::Eight(buf) => (PlaneMut::Eight(&mut buf[off..]), self.y_stride),
+                Samples::High(buf) => (PlaneMut::High(&mut buf[off..]), self.y_stride),
+            };
+        }
         match p {
-            0 => (&mut self.y, self.y_stride),
-            1 => (&mut self.u, self.uv_stride),
-            _ => (&mut self.v, self.uv_stride),
+            0 => (self.y.as_plane_mut(), self.y_stride),
+            1 => (self.u.as_plane_mut(), self.uv_stride),
+            _ => (self.v.as_plane_mut(), self.uv_stride),
         }
     }
 }
@@ -482,8 +578,9 @@ struct FrameWork {
     lr_units: [Vec<LrUnit>; 3],
     prev_seg_ids: Vec<u8>,
     mfmv: Vec<[i16; 2]>,
+    /// Packed per-4×4 above context: bits `0..6` = `cul_level.min(63)`, bits `6..8` = signed
+    /// `dc_sign` (`0x00` = 0, `0x40` = +1, `0xC0` = -1, decoded via `(b as i8) >> 6`).
     above_level: [SmallBuf<u8, 16>; 3],
-    above_dc: [SmallBuf<u8, 16>; 3],
     above_seg_pred: Vec<u8>,
     above_pal: [Vec<PalEntry>; 2],
     inter_scratch: Option<InterScratch>,
@@ -591,11 +688,13 @@ impl FrameWork {
         };
 
         let mut above_level = [SmallBuf::empty(), SmallBuf::empty(), SmallBuf::empty()];
-        let mut above_dc = [SmallBuf::empty(), SmallBuf::empty(), SmallBuf::empty()];
-        for p in 0..seq.color.num_planes {
+        for (p, slot) in above_level
+            .iter_mut()
+            .enumerate()
+            .take(seq.color.num_planes)
+        {
             let n = if p == 0 { mc } else { mc >> sx };
-            above_level[p] = SmallBuf::alloc_filled(n, 0u8, live)?;
-            above_dc[p] = SmallBuf::alloc_filled(n, 0u8, live)?;
+            *slot = SmallBuf::alloc_filled(n, 0u8, live)?;
         }
         let above_seg_pred = if fh.segmentation_enabled && fh.segmentation_temporal_update {
             live.alloc_filled(mc, 0u8)?
@@ -649,7 +748,6 @@ impl FrameWork {
             prev_seg_ids,
             mfmv,
             above_level,
-            above_dc,
             above_seg_pred,
             above_pal,
             inter_scratch,
@@ -673,8 +771,8 @@ impl FrameWork {
         for v in &self.lr_units {
             n += (v.capacity() * size_of::<LrUnit>()) as u64;
         }
-        for p in 0..3 {
-            n += self.above_level[p].heap_bytes() + self.above_dc[p].heap_bytes();
+        for buf in &self.above_level {
+            n += buf.heap_bytes();
         }
         for v in &self.above_pal {
             n += (v.capacity() * size_of::<PalEntry>()) as u64;
@@ -688,9 +786,8 @@ impl FrameWork {
     fn release_tile_scratch(&mut self, live: &mut LiveBudget<'_>) {
         live.release_vec(std::mem::take(&mut self.header_bytes));
         live.release_vec(std::mem::take(&mut self.mfmv));
-        for p in 0..3 {
-            std::mem::replace(&mut self.above_level[p], SmallBuf::empty()).release(live);
-            std::mem::replace(&mut self.above_dc[p], SmallBuf::empty()).release(live);
+        for slot in &mut self.above_level {
+            std::mem::replace(slot, SmallBuf::empty()).release(live);
         }
         live.release_vec(std::mem::take(&mut self.above_seg_pred));
         for pal in &mut self.above_pal {
@@ -1063,6 +1160,7 @@ impl Decoder {
             v: planes.v,
             y_stride: planes.y_stride,
             uv_stride: planes.uv_stride,
+            packed_pw: planes.packed_pw,
             matrix_coefficients: rf.matrix_coefficients,
             full_range: rf.full_range,
         })
@@ -1136,7 +1234,6 @@ impl Decoder {
             let mut tile_cdfs = fw.frame_cdfs.load();
             {
                 let [al0, al1, al2] = &mut fw.above_level;
-                let [ad0, ad1, ad2] = &mut fw.above_dc;
                 let mut buf = TileBuffers {
                     planes: &mut fw.planes,
                     mi: fw.mi.as_mut_slice(),
@@ -1147,7 +1244,6 @@ impl Decoder {
                     prev_seg_ids: &fw.prev_seg_ids,
                     mfmv: &fw.mfmv,
                     above_level: [al0.as_mut_slice(), al1.as_mut_slice(), al2.as_mut_slice()],
-                    above_dc: [ad0.as_mut_slice(), ad1.as_mut_slice(), ad2.as_mut_slice()],
                     above_seg_pred: &mut fw.above_seg_pred,
                     above_pal: &mut fw.above_pal,
                     inter_scratch: fw.inter_scratch.as_mut(),
@@ -1424,6 +1520,7 @@ impl Decoder {
             v: planes.v,
             y_stride: planes.y_stride,
             uv_stride: planes.uv_stride,
+            packed_pw: planes.packed_pw,
             matrix_coefficients: seq.color.matrix_coefficients,
             full_range: seq.color.color_range,
         }))

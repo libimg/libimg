@@ -1072,11 +1072,13 @@ fn decode_rgb_item(
         let mut decoded = match &item_type {
             b"av01" => {
                 let pic = decode_av01_picture(src, meta, item_id, &props, 3, budget, ctx.simd)?;
-                let samples = picture_to_rgb_with_simd(&pic, effective_nclx, ctx.simd)?;
+                let (width, height, bit_depth) =
+                    (pic.width as u32, pic.height as u32, pic.bit_depth);
+                let samples = picture_into_rgb_with_simd(pic, effective_nclx, ctx.simd)?;
                 DecodedRgb {
-                    width: pic.width as u32,
-                    height: pic.height as u32,
-                    bit_depth: pic.bit_depth,
+                    width,
+                    height,
+                    bit_depth,
                     samples,
                     tile_grid: None,
                     tile_shape: None,
@@ -1518,6 +1520,269 @@ fn picture_to_rgb(pic: &Picture, nclx: Option<NclxColor>) -> ImgResult<RasterSam
     picture_to_rgb_with_simd(pic, nclx, false)
 }
 
+fn picture_into_rgb_with_simd(
+    mut pic: Picture,
+    nclx: Option<NclxColor>,
+    simd: bool,
+) -> ImgResult<RasterSamples> {
+    #[cfg(not(feature = "simd"))]
+    let _ = simd;
+    let w = pic.width;
+    let h = pic.height;
+    let y_stride = pic.y_stride;
+    let packed_pw = pic.packed_pw;
+    let can_inplace = if packed_pw != 0 {
+        !pic.subsampling_x && !pic.subsampling_y && w <= packed_pw && y_stride == packed_pw * 3
+    } else {
+        // For every `k < row`, `k * y_stride + w <= row * 3 * w - 2 * w`, so writing
+        // `dst[row * 3 * w..]` bottom-to-top never clobbers any earlier source row.
+        y_stride <= w.saturating_mul(3)
+    };
+    if pic.bit_depth == 8 && !pic.monochrome && w > 0 && h > 0 && can_inplace {
+        let mc = match nclx {
+            Some(n) if n.matrix != 2 && n.matrix <= 255 => n.matrix as u8,
+            _ => pic.matrix_coefficients,
+        };
+        let full_range = nclx.map_or(pic.full_range, |n| n.full_range);
+        if let YuvMatrix::KrKb { kr, kb } = select_yuv_matrix(mc)
+            && matches!(
+                (&pic.y, &pic.u, &pic.v),
+                (
+                    av1_dec::Samples::Eight(_),
+                    av1_dec::Samples::Eight(_),
+                    av1_dec::Samples::Eight(_),
+                )
+            )
+        {
+            let (y_off, y_scale, c_mid, c_scale) = if full_range {
+                (0.0f32, 1.0 / 255.0, 128.0f32, 1.0 / 255.0)
+            } else {
+                (16.0f32, 1.0 / 219.0, 128.0f32, 1.0 / 224.0)
+            };
+            let kg = 1.0 - kr - kb;
+            let k_rcr = 2.0 * (1.0 - kr);
+            let k_bcb = 2.0 * (1.0 - kb);
+            let k_gcb = 2.0 * kb * (1.0 - kb) / kg;
+            let k_gcr = 2.0 * kr * (1.0 - kr) / kg;
+            let (sx, sy) = (
+                usize::from(pic.subsampling_x),
+                usize::from(pic.subsampling_y),
+            );
+            let uv_w = (w + sx) >> sx;
+            let uv_stride = pic.uv_stride;
+            let (
+                av1_dec::Samples::Eight(mut buf),
+                av1_dec::Samples::Eight(up),
+                av1_dec::Samples::Eight(vp),
+            ) = (
+                core::mem::replace(&mut pic.y, av1_dec::Samples::Eight(Vec::new())),
+                &pic.u,
+                &pic.v,
+            )
+            else {
+                unreachable!();
+            };
+            let need = w * h * 3;
+            let scratch_len = if packed_pw != 0 { w * 3 } else { w };
+            if packed_pw == 0 && buf.len() < need {
+                buf.reserve_exact(need - buf.len());
+                buf.resize(need, 0);
+            }
+            let mut stack_row = [0u8; 4096];
+            let mut heap_row = if scratch_len > stack_row.len() {
+                vec![0u8; scratch_len]
+            } else {
+                Vec::new()
+            };
+            let scratch = if scratch_len > stack_row.len() {
+                &mut heap_row[..scratch_len]
+            } else {
+                &mut stack_row[..scratch_len]
+            };
+            type RowConv<'a> = &'a mut dyn FnMut(&[u8], &[u8], &[u8], &mut [[u8; 3]]);
+            let mut run_rows = |conv: RowConv<'_>| {
+                if packed_pw != 0 {
+                    // Row-interleaved 4:4:4 `[Y | U | V]` per row (`3 * w <= 3 * packed_pw`):
+                    // convert top-to-bottom with zero allocation; once `dst_end <= src`,
+                    // write directly into the compacted prefix with no scratch copy.
+                    let row_rgb = w * 3;
+                    for row in 0..h {
+                        let src = row * y_stride;
+                        let dst_start = row * row_rgb;
+                        let dst_end = dst_start + row_rgb;
+                        if dst_end <= src {
+                            let (head, tail) = buf.split_at_mut(src);
+                            let dst = head[dst_start..dst_end].as_chunks_mut::<3>().0;
+                            conv(
+                                &tail[..w],
+                                &tail[packed_pw..packed_pw + w],
+                                &tail[2 * packed_pw..2 * packed_pw + w],
+                                dst,
+                            );
+                        } else {
+                            let s = &buf[src..src + y_stride];
+                            conv(
+                                &s[..w],
+                                &s[packed_pw..packed_pw + w],
+                                &s[2 * packed_pw..2 * packed_pw + w],
+                                scratch.as_chunks_mut::<3>().0,
+                            );
+                            buf[dst_start..dst_end].copy_from_slice(scratch);
+                        }
+                    }
+                    return;
+                }
+                for row in (0..h).rev() {
+                    let src_start = row * y_stride;
+                    let src_end = src_start + w;
+                    let dst_start = row * w * 3;
+                    let uv_base = (row >> sy) * uv_stride;
+                    let u_row = &up[uv_base..uv_base + uv_w];
+                    let v_row = &vp[uv_base..uv_base + uv_w];
+                    if src_end <= dst_start {
+                        let (head, tail) = buf.split_at_mut(dst_start);
+                        let y_row = &head[src_start..src_end];
+                        let dst = tail[..w * 3].as_chunks_mut::<3>().0;
+                        conv(y_row, u_row, v_row, dst);
+                    } else {
+                        scratch.copy_from_slice(&buf[src_start..src_end]);
+                        let dst = buf[dst_start..dst_start + w * 3].as_chunks_mut::<3>().0;
+                        conv(scratch, u_row, v_row, dst);
+                    }
+                }
+            };
+            #[cfg(feature = "simd")]
+            if simd {
+                let params = libimg_simd::Av1Yuv8Params {
+                    y_off,
+                    y_scale,
+                    c_mid,
+                    c_scale,
+                    k_rcr,
+                    k_bcb,
+                    k_gcb,
+                    k_gcr,
+                };
+                let sx1 = sx == 1;
+                run_rows(&mut |yr, ur, vr, dst| {
+                    libimg_simd::av1_yuv8_to_rgb_row(yr, ur, vr, dst, sx1, &params);
+                });
+                buf.truncate(need);
+                return Ok(RasterSamples::U8(buf));
+            }
+            let luts = Yuv8Luts::new(
+                (y_off, y_scale, c_mid, c_scale),
+                (k_rcr, k_bcb, k_gcb, k_gcr),
+            );
+            let sx1 = sx == 1;
+            run_rows(&mut |yr, ur, vr, dst| {
+                luts.convert_row(yr, ur, vr, dst, sx1, uv_w);
+            });
+            buf.truncate(need);
+            return Ok(RasterSamples::U8(buf));
+        }
+    }
+    picture_to_rgb_with_simd(&pic, nclx, simd)
+}
+
+struct Yuv8Luts {
+    y: [f32; 256],
+    r_cr: [f32; 256],
+    b_cb: [f32; 256],
+    g_cb: [f32; 256],
+    g_cr: [f32; 256],
+}
+
+impl Yuv8Luts {
+    fn new(range: (f32, f32, f32, f32), k: (f32, f32, f32, f32)) -> Self {
+        let (y_off, y_scale, c_mid, c_scale) = range;
+        let (k_rcr, k_bcb, k_gcb, k_gcr) = k;
+        let mut s = Self {
+            y: [0.0; 256],
+            r_cr: [0.0; 256],
+            b_cb: [0.0; 256],
+            g_cb: [0.0; 256],
+            g_cr: [0.0; 256],
+        };
+        for i in 0..256 {
+            let fi = i as f32;
+            let c = (fi - c_mid) * c_scale;
+            s.y[i] = (fi - y_off) * y_scale;
+            s.r_cr[i] = k_rcr * c;
+            s.b_cb[i] = k_bcb * c;
+            s.g_cb[i] = k_gcb * c;
+            s.g_cr[i] = k_gcr * c;
+        }
+        s
+    }
+
+    // Bit-exact `(v.clamp(0.0, 1.0) * 255.0).round() as u8` without `libm::roundf`
+    // or `f64` widening: `s >= 0.5` maps `NaN`, negatives, and `0.5 - 1 ULP`
+    // (`0x3effffff`, the sole `f32` where `trunc(s + 0.5) != round(s)`) to `0.0`.
+    #[inline(always)]
+    fn to_u8(v: f32) -> u8 {
+        let s = v * 255.0;
+        let s = if s >= 0.5 { s } else { 0.0 };
+        let s = if s < 255.0 { s } else { 255.0 };
+        (s + 0.5) as u8
+    }
+
+    fn convert_row(
+        &self,
+        y_row: &[u8],
+        u_row: &[u8],
+        v_row: &[u8],
+        dst: &mut [[u8; 3]],
+        sx1: bool,
+        uv_w: usize,
+    ) {
+        if sx1 {
+            let (y_pairs, y_tail) = y_row.as_chunks::<2>();
+            let (d_pairs, d_tail) = dst.as_chunks_mut::<2>();
+            for (((dp, &[y0, y1]), &u), &v) in d_pairs.iter_mut().zip(y_pairs).zip(u_row).zip(v_row)
+            {
+                let r_cr = self.r_cr[usize::from(v)];
+                let b_cb = self.b_cb[usize::from(u)];
+                let g_cb = self.g_cb[usize::from(u)];
+                let g_cr = self.g_cr[usize::from(v)];
+                let yn0 = self.y[usize::from(y0)];
+                let yn1 = self.y[usize::from(y1)];
+                dp[0] = [
+                    Self::to_u8(yn0 + r_cr),
+                    Self::to_u8(yn0 - g_cb - g_cr),
+                    Self::to_u8(yn0 + b_cb),
+                ];
+                dp[1] = [
+                    Self::to_u8(yn1 + r_cr),
+                    Self::to_u8(yn1 - g_cb - g_cr),
+                    Self::to_u8(yn1 + b_cb),
+                ];
+            }
+            if let (Some(dp), Some(&y0)) = (d_tail.first_mut(), y_tail.first()) {
+                let u = usize::from(u_row[uv_w - 1]);
+                let v = usize::from(v_row[uv_w - 1]);
+                let yn0 = self.y[usize::from(y0)];
+                *dp = [
+                    Self::to_u8(yn0 + self.r_cr[v]),
+                    Self::to_u8(yn0 - self.g_cb[u] - self.g_cr[v]),
+                    Self::to_u8(yn0 + self.b_cb[u]),
+                ];
+            }
+        } else {
+            for (((dp, &y0), &u), &v) in dst.iter_mut().zip(y_row).zip(u_row).zip(v_row) {
+                let yn0 = self.y[usize::from(y0)];
+                let ui = usize::from(u);
+                let vi = usize::from(v);
+                *dp = [
+                    Self::to_u8(yn0 + self.r_cr[vi]),
+                    Self::to_u8(yn0 - self.g_cb[ui] - self.g_cr[vi]),
+                    Self::to_u8(yn0 + self.b_cb[ui]),
+                ];
+            }
+        }
+    }
+}
+
 fn picture_to_rgb_with_simd(
     pic: &Picture,
     nclx: Option<NclxColor>,
@@ -1575,8 +1840,14 @@ fn picture_to_rgb_with_simd(
             return [yn, yn, yn];
         }
         let ci = (row >> sy) * pic.uv_stride + (x >> sx);
-        let ur = f32::from(pic.u.get(ci));
-        let vr = f32::from(pic.v.get(ci));
+        let (ur, vr) = if pic.packed_pw != 0 {
+            (
+                f32::from(pic.y.get(pic.packed_pw + ci)),
+                f32::from(pic.y.get(2 * pic.packed_pw + ci)),
+            )
+        } else {
+            (f32::from(pic.u.get(ci)), f32::from(pic.v.get(ci)))
+        };
         match matrix {
             YuvMatrix::Identity => {
                 // H.273 MC=0 / AV1 §6.4.2 stores G in Y, B in U, R in V.
@@ -1608,10 +1879,15 @@ fn picture_to_rgb_with_simd(
             && let YuvMatrix::KrKb { kr, kb } = matrix
             && let (
                 av1_dec::Samples::Eight(yp),
-                av1_dec::Samples::Eight(up),
-                av1_dec::Samples::Eight(vp),
+                av1_dec::Samples::Eight(up_raw),
+                av1_dec::Samples::Eight(vp_raw),
             ) = (&pic.y, &pic.u, &pic.v)
         {
+            let (up, vp): (&[u8], &[u8]) = if pic.packed_pw != 0 {
+                (&yp[pic.packed_pw..], &yp[2 * pic.packed_pw..])
+            } else {
+                (up_raw.as_slice(), vp_raw.as_slice())
+            };
             let kg = 1.0 - kr - kb;
             let k_rcr = 2.0 * (1.0 - kr);
             let k_bcb = 2.0 * (1.0 - kb);
@@ -1643,85 +1919,21 @@ fn picture_to_rgb_with_simd(
                 }
                 return Ok(RasterSamples::U8(out));
             }
-            let mut y_lut = [0.0f32; 256];
-            let mut r_cr_lut = [0.0f32; 256];
-            let mut b_cb_lut = [0.0f32; 256];
-            let mut g_cb_lut = [0.0f32; 256];
-            let mut g_cr_lut = [0.0f32; 256];
-            for i in 0..256 {
-                let fi = i as f32;
-                let c = (fi - c_mid) * c_scale;
-                y_lut[i] = (fi - y_off) * y_scale;
-                r_cr_lut[i] = k_rcr * c;
-                b_cb_lut[i] = k_bcb * c;
-                g_cb_lut[i] = k_gcb * c;
-                g_cr_lut[i] = k_gcr * c;
-            }
-            // Bit-exact `(v.clamp(0.0, 1.0) * 255.0).round() as u8` without `libm::roundf`
-            // or saturating float-to-int branches: for `s in [0.0, 255.0]`,
-            // `f64::from(s) + 256.5` sits in `[256.5, 511.5]` (uniform exponent `2^8`,
-            // 44 fractional bits — exact for every `f32` near any half-integer).
-            #[inline(always)]
-            fn to_u8(v: f32) -> u8 {
-                let c = if v > 0.0 { v } else { 0.0 };
-                let c = if c < 1.0 { c } else { 1.0 };
-                let s = c * 255.0;
-                ((f64::from(s) + 256.5).to_bits() >> 44) as u8
-            }
+            let luts = Yuv8Luts::new(
+                (y_off, y_scale, c_mid, c_scale),
+                (k_rcr, k_bcb, k_gcb, k_gcr),
+            );
             let mut out = vec![0u8; w * h * 3];
             let out_px = out.as_chunks_mut::<3>().0;
+            let uv_w = (w + sx) >> sx;
+            let sx1 = sx == 1;
             for row in 0..h {
                 let y_row = &yp[row * pic.y_stride..row * pic.y_stride + w];
                 let uv_base = (row >> sy) * pic.uv_stride;
-                let uv_w = (w + sx) >> sx;
                 let u_row = &up[uv_base..uv_base + uv_w];
                 let v_row = &vp[uv_base..uv_base + uv_w];
                 let dst = &mut out_px[row * w..(row + 1) * w];
-                if sx == 1 {
-                    let (y_pairs, y_tail) = y_row.as_chunks::<2>();
-                    let (d_pairs, d_tail) = dst.as_chunks_mut::<2>();
-                    for (((dp, &[y0, y1]), &u), &v) in
-                        d_pairs.iter_mut().zip(y_pairs).zip(u_row).zip(v_row)
-                    {
-                        let r_cr = r_cr_lut[usize::from(v)];
-                        let b_cb = b_cb_lut[usize::from(u)];
-                        let g_cb = g_cb_lut[usize::from(u)];
-                        let g_cr = g_cr_lut[usize::from(v)];
-                        let yn0 = y_lut[usize::from(y0)];
-                        let yn1 = y_lut[usize::from(y1)];
-                        dp[0] = [
-                            to_u8(yn0 + r_cr),
-                            to_u8(yn0 - g_cb - g_cr),
-                            to_u8(yn0 + b_cb),
-                        ];
-                        dp[1] = [
-                            to_u8(yn1 + r_cr),
-                            to_u8(yn1 - g_cb - g_cr),
-                            to_u8(yn1 + b_cb),
-                        ];
-                    }
-                    if let (Some(dp), Some(&y0)) = (d_tail.first_mut(), y_tail.first()) {
-                        let u = usize::from(u_row[uv_w - 1]);
-                        let v = usize::from(v_row[uv_w - 1]);
-                        let yn0 = y_lut[usize::from(y0)];
-                        *dp = [
-                            to_u8(yn0 + r_cr_lut[v]),
-                            to_u8(yn0 - g_cb_lut[u] - g_cr_lut[v]),
-                            to_u8(yn0 + b_cb_lut[u]),
-                        ];
-                    }
-                } else {
-                    for (((dp, &y0), &u), &v) in dst.iter_mut().zip(y_row).zip(u_row).zip(v_row) {
-                        let yn0 = y_lut[usize::from(y0)];
-                        let ui = usize::from(u);
-                        let vi = usize::from(v);
-                        *dp = [
-                            to_u8(yn0 + r_cr_lut[vi]),
-                            to_u8(yn0 - g_cb_lut[ui] - g_cr_lut[vi]),
-                            to_u8(yn0 + b_cb_lut[ui]),
-                        ];
-                    }
-                }
+                luts.convert_row(y_row, u_row, v_row, dst, sx1, uv_w);
             }
             return Ok(RasterSamples::U8(out));
         }
@@ -1816,6 +2028,7 @@ mod tests {
             v: Samples::Eight(vec![128]),
             y_stride: 2,
             uv_stride: 1,
+            packed_pw: 0,
             matrix_coefficients: 1,
             full_range: false,
         };
@@ -1841,6 +2054,7 @@ mod tests {
             v: Samples::Eight(vec![255]),
             y_stride: 2,
             uv_stride: 1,
+            packed_pw: 0,
             matrix_coefficients: 2,
             full_range: false,
         };
@@ -1879,6 +2093,7 @@ mod tests {
             v: Samples::High(Vec::new()),
             y_stride: 2,
             uv_stride: 0,
+            packed_pw: 0,
             matrix_coefficients: 2,
             full_range: false,
         };
@@ -1900,6 +2115,7 @@ mod tests {
             v: Samples::High(vec![900]), // R
             y_stride: 1,
             uv_stride: 1,
+            packed_pw: 0,
             matrix_coefficients: 0,
             full_range: true,
         };

@@ -361,6 +361,63 @@ fn classify_channels(
     Ok(())
 }
 
+/// Out-of-line fast path for [`un_rle_ac_into_raw`] when at least 63 AC words
+/// remain, keeping all pointers and indices in GPRs instead of spilling inside
+/// `decode_csc_rgb_into_rgba`. Returns `(words_consumed, last_nz)`.
+#[inline(never)]
+fn un_rle_ac_fast(win: &[u16; 63], raw: &mut [u16; 64]) -> (usize, usize) {
+    use core::hint::select_unpredictable;
+    let mut zi = 1usize;
+    let mut k = 0usize;
+    let mut last_nz = 0usize;
+    // Fast 4-literal burst: any `0xff00..=0xffff` run/EOB word sets bits `8..=15`,
+    // so `(v0 | v1 | v2 | v3) < 0xff00` has zero false positives (rare mixed-exponent
+    // false negatives simply fall through to the exact 2-word branchless path below).
+    while zi <= 59 && k + 4 <= 63 {
+        let v0 = win[k];
+        let v1 = win[k + 1];
+        let v2 = win[k + 2];
+        let v3 = win[k + 3];
+        if (v0 | v1 | v2 | v3) < 0xff00 {
+            raw[(ZIGZAG_TO_RASTER[zi] & 63) as usize] = v0;
+            raw[(ZIGZAG_TO_RASTER[zi + 1] & 63) as usize] = v1;
+            raw[(ZIGZAG_TO_RASTER[zi + 2] & 63) as usize] = v2;
+            raw[(ZIGZAG_TO_RASTER[zi + 3] & 63) as usize] = v3;
+            last_nz = zi + 3;
+            zi += 4;
+            k += 4;
+            continue;
+        }
+        let l0 = v0 < 0xff00;
+        let l1 = v1 < 0xff00;
+        let s0 = select_unpredictable(l0, 1, 1 + ((v0.wrapping_sub(1) & 0xff) as usize));
+        let s1 = select_unpredictable(l1, 1, 1 + ((v1.wrapping_sub(1) & 0xff) as usize));
+        let zi1 = zi + s0;
+        let zi2 = zi1 + s1;
+        if zi2 >= 64 {
+            break;
+        }
+        raw[(ZIGZAG_TO_RASTER[zi] & 63) as usize] = select_unpredictable(l0, v0, 0);
+        raw[(ZIGZAG_TO_RASTER[zi1 & 63] & 63) as usize] = select_unpredictable(l1, v1, 0);
+        last_nz = select_unpredictable(l0, zi, last_nz);
+        last_nz = select_unpredictable(l1, zi1, last_nz);
+        zi = zi2;
+        k += 2;
+    }
+    for &val in &win[k..] {
+        k += 1;
+        let is_lit = val < 0xff00;
+        let zz = (ZIGZAG_TO_RASTER[zi & 63] & 63) as usize;
+        raw[zz] = select_unpredictable(is_lit, val, 0);
+        last_nz = select_unpredictable(is_lit, zi, last_nz);
+        zi += select_unpredictable(is_lit, 1, 1 + ((val.wrapping_sub(1) & 0xff) as usize));
+        if zi >= 64 {
+            break;
+        }
+    }
+    (k, last_nz)
+}
+
 /// Un-RLE one 8x8 block's AC coefficients as raw binary16 words straight into
 /// row-major `raw` (already zeroed), returning the last non-zero zigzag index
 /// (`0` = DC-only).
@@ -375,25 +432,10 @@ fn un_rle_ac_into_raw(ac: &[u16], ac_pos: &mut usize, raw: &mut [u16; 64]) -> Im
     // at most 63 words can be consumed from `ac`. Pure bitwise masking avoids
     // unpredictable literal-vs-run branches: `raw` is pre-zeroed, so writing
     // `val & lit_mask` (`0` for run/EOB) at `ZIGZAG_TO_RASTER[zi]` is exact.
-    if ac_len.saturating_sub(pos) >= 63 {
-        let win = &ac[pos..pos + 63];
-        let mut k = 0usize;
-        for &val in win {
-            k += 1;
-            let lit_mask = 0u16.wrapping_sub(u16::from(val < 0xff00));
-            let zz = (ZIGZAG_TO_RASTER[zi & 63] & 63) as usize;
-            raw[zz] = val & lit_mask;
-            let m = lit_mask as usize;
-            last_nz = (last_nz & !m) | (zi & m);
-            // `0xff00 -> 1 + 255 = 256` (exits), `0xff01..=0xffff -> 1..=255`, lit -> `1`.
-            let run_extra = (val.wrapping_sub(1) & 0xff) & !lit_mask;
-            zi += 1 + (run_extra as usize);
-            if zi >= 64 {
-                break;
-            }
-        }
+    if let Some(win) = ac.get(pos..).and_then(|s| s.first_chunk::<63>()) {
+        let (k, lnz) = un_rle_ac_fast(win, raw);
         *ac_pos = pos + k;
-        return Ok(last_nz);
+        return Ok(lnz);
     }
 
     while zi < 64 {
@@ -943,14 +985,12 @@ fn decode_csc_rgb_into_rgba(
                 for dy in 0..8 {
                     let s = dy * 8;
                     let off = dst_base + dy * dst_stride;
-                    let row = out[off..off + 128].as_chunks_mut::<16>().0;
+                    let row = out[off..off + 128].as_chunks_mut::<4>().0;
                     for i in 0..8 {
-                        row[i] = pack_rgba(
-                            lf[rh[s + i] as usize].to_ne_bytes(),
-                            lf[gh[s + i] as usize].to_ne_bytes(),
-                            lf[bh[s + i] as usize].to_ne_bytes(),
-                            ONE_F32_NE,
-                        );
+                        row[4 * i] = lf[rh[s + i] as usize].to_ne_bytes();
+                        row[4 * i + 1] = lf[gh[s + i] as usize].to_ne_bytes();
+                        row[4 * i + 2] = lf[bh[s + i] as usize].to_ne_bytes();
+                        row[4 * i + 3] = ONE_F32_NE;
                     }
                 }
             } else if max_x == 8

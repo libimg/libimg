@@ -4,7 +4,7 @@
 
 use super::super::av1_common::{brev, clip1, cos128, round2_i32, round2_i64_wide, sin128};
 use super::super::av1_tables as t;
-use super::Samples;
+use super::PlaneMut;
 use super::obu::FrameHeader;
 
 // Transform types (§3).
@@ -192,6 +192,165 @@ fn idct8<const R16: bool>(buf: &mut [i32], r: u32) {
     hd_g::<R16>(&mut b, 2, 5, false, r);
     hd_g::<R16>(&mut b, 3, 4, false, r);
     buf[..8].copy_from_slice(&b);
+}
+
+#[inline(always)]
+fn bf_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, angle: i32, flip: bool) {
+    let c = cos128(angle) as i32;
+    let s = sin128(angle) as i32;
+    let va = buf[a];
+    let vb = buf[b];
+    let mut x = [0i16; L];
+    let mut y = [0i16; L];
+    for k in 0..L {
+        let ta = i32::from(va[k]);
+        let tb = i32::from(vb[k]);
+        x[k] = ((ta * c - tb * s + 2048) >> 12).clamp(-32768, 32767) as i16;
+        y[k] = ((ta * s + tb * c + 2048) >> 12).clamp(-32768, 32767) as i16;
+    }
+    if flip {
+        buf[a] = y;
+        buf[b] = x;
+    } else {
+        buf[a] = x;
+        buf[b] = y;
+    }
+}
+
+#[inline(always)]
+fn hd_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, flip: bool) {
+    let (i, j) = if flip { (b, a) } else { (a, b) };
+    let vx = buf[i];
+    let vy = buf[j];
+    let mut s = [0i16; L];
+    let mut d = [0i16; L];
+    for k in 0..L {
+        s[k] = vx[k].saturating_add(vy[k]);
+        d[k] = vx[k].saturating_sub(vy[k]);
+    }
+    buf[i] = s;
+    buf[j] = d;
+}
+
+#[inline(always)]
+fn idct_cols_r16_add_u8<const L: usize>(
+    res: &[i32],
+    geom: (usize, usize, usize, usize),
+    dst: &mut [u8],
+    stride: usize,
+    flip_ud: bool,
+) {
+    let (w, j0, nr, log2_h) = geom;
+    let load = |i: usize| -> [i16; L] {
+        let mut out = [0i16; L];
+        if i < nr {
+            let src = &res[i * w + j0..i * w + j0 + L];
+            for k in 0..L {
+                out[k] = src[k] as i16;
+            }
+        }
+        out
+    };
+    let mut store = |rows: &[[i16; L]]| {
+        let h = rows.len();
+        for (i, rv) in rows.iter().enumerate() {
+            let yy = if flip_ud { h - i - 1 } else { i };
+            let dr = &mut dst[yy * stride..yy * stride + L];
+            for k in 0..L {
+                let r = (i32::from(rv[k]) + 8) >> 4;
+                dr[k] = (i32::from(dr[k]) + r).clamp(0, 255) as u8;
+            }
+        }
+    };
+    match log2_h {
+        2 => {
+            let mut b = [load(0), load(2), load(1), load(3)];
+            bf_r16_x(&mut b, 0, 1, 32, true);
+            bf_r16_x(&mut b, 2, 3, 48, false);
+            hd_r16_x(&mut b, 0, 3, false);
+            hd_r16_x(&mut b, 1, 2, false);
+            store(&b);
+        }
+        3 => {
+            let mut b = [
+                load(0),
+                load(4),
+                load(2),
+                load(6),
+                load(1),
+                load(5),
+                load(3),
+                load(7),
+            ];
+            bf_r16_x(&mut b, 4, 7, 56, false);
+            bf_r16_x(&mut b, 5, 6, 24, false);
+            bf_r16_x(&mut b, 0, 1, 32, true);
+            bf_r16_x(&mut b, 2, 3, 48, false);
+            hd_r16_x(&mut b, 4, 5, false);
+            hd_r16_x(&mut b, 6, 7, true);
+            hd_r16_x(&mut b, 0, 3, false);
+            hd_r16_x(&mut b, 1, 2, false);
+            bf_r16_x(&mut b, 6, 5, 32, true);
+            hd_r16_x(&mut b, 0, 7, false);
+            hd_r16_x(&mut b, 1, 6, false);
+            hd_r16_x(&mut b, 2, 5, false);
+            hd_r16_x(&mut b, 3, 4, false);
+            store(&b);
+        }
+        _ => {
+            let mut b = [
+                load(0),
+                load(8),
+                load(4),
+                load(12),
+                load(2),
+                load(10),
+                load(6),
+                load(14),
+                load(1),
+                load(9),
+                load(5),
+                load(13),
+                load(3),
+                load(11),
+                load(7),
+                load(15),
+            ];
+            bf_r16_x(&mut b, 8, 15, 60, false);
+            bf_r16_x(&mut b, 9, 14, 28, false);
+            bf_r16_x(&mut b, 10, 13, 44, false);
+            bf_r16_x(&mut b, 11, 12, 12, false);
+            bf_r16_x(&mut b, 4, 7, 56, false);
+            bf_r16_x(&mut b, 5, 6, 24, false);
+            hd_r16_x(&mut b, 8, 9, false);
+            hd_r16_x(&mut b, 10, 11, true);
+            hd_r16_x(&mut b, 12, 13, false);
+            hd_r16_x(&mut b, 14, 15, true);
+            bf_r16_x(&mut b, 0, 1, 32, true);
+            bf_r16_x(&mut b, 2, 3, 48, false);
+            hd_r16_x(&mut b, 4, 5, false);
+            hd_r16_x(&mut b, 6, 7, true);
+            bf_r16_x(&mut b, 14, 9, 48, true);
+            bf_r16_x(&mut b, 13, 10, 112, true);
+            hd_r16_x(&mut b, 0, 3, false);
+            hd_r16_x(&mut b, 1, 2, false);
+            bf_r16_x(&mut b, 6, 5, 32, true);
+            hd_r16_x(&mut b, 8, 11, false);
+            hd_r16_x(&mut b, 9, 10, false);
+            hd_r16_x(&mut b, 12, 15, true);
+            hd_r16_x(&mut b, 13, 14, true);
+            hd_r16_x(&mut b, 0, 7, false);
+            hd_r16_x(&mut b, 1, 6, false);
+            hd_r16_x(&mut b, 2, 5, false);
+            hd_r16_x(&mut b, 3, 4, false);
+            bf_r16_x(&mut b, 13, 10, 32, true);
+            bf_r16_x(&mut b, 12, 11, 32, true);
+            for i in 0..8 {
+                hd_r16_x(&mut b, i, 15 - i, false);
+            }
+            store(&b);
+        }
+    }
 }
 
 /// AV1 §7.13.2.3 inverse DCT for `n` in `2..=6` (`len = 1 << n`).
@@ -712,12 +871,12 @@ fn dequant_one(
 }
 
 #[inline]
-fn add_dc_block(plane: &mut Samples, p: &ReconstructParams, w: usize, h: usize, r: i32) {
+fn add_dc_block(plane: &mut PlaneMut<'_>, p: &ReconstructParams, w: usize, h: usize, r: i32) {
     if r == 0 {
         return;
     }
     match plane {
-        Samples::Eight(dst) => {
+        PlaneMut::Eight(dst) => {
             #[cfg(feature = "simd")]
             if p.simd {
                 let start = p.y * p.stride + p.x;
@@ -748,7 +907,7 @@ fn add_dc_block(plane: &mut Samples, p: &ReconstructParams, w: usize, h: usize, 
                 }
             }
         }
-        Samples::High(dst) => {
+        PlaneMut::High(dst) => {
             let max_v = (1i32 << p.bit_depth) - 1;
             for i in 0..h {
                 let row = &mut dst[(p.y + i) * p.stride + p.x..][..w];
@@ -841,7 +1000,7 @@ pub(super) fn reconstruct_predeq_u8(
 /// `nz` holds the sparse non-zero `(pos, quant)` pairs where `pos = i * tw + j`
 /// (`tw = min(32, w)`, `th = min(32, h)`).
 pub(super) fn reconstruct(
-    plane: &mut Samples,
+    plane: &mut PlaneMut<'_>,
     nz: &[(u16, i32)],
     sc: &mut TxScratch,
     p: &ReconstructParams,
@@ -931,7 +1090,7 @@ pub(super) fn reconstruct(
     #[cfg(feature = "simd")]
     if p.simd
         && p.bit_depth == 8
-        && let Samples::Eight(dst) = plane
+        && let PlaneMut::Eight(dst) = plane
     {
         let mut max_r = 0usize;
         let mut max_c = 0usize;
@@ -1034,6 +1193,13 @@ pub(super) fn reconstruct(
     }
 
     // Row transforms stored row-major into `sc.res[0..max_nz_row * w]` (max 32 * 64 = 2048).
+    let r16 = row_clamp == 16 && col_clamp == 16;
+    // `idct` and `iadst4` always return values in `[-32768, 32767]`; `iadst8`/`iadst16`
+    // can emit `+32768` via `iadst_out_perm`'s `-(-32768)` (in-range once
+    // `row_shift != 0`), and `iidtx` is unclamped (up to `+-46_343` post-shift).
+    let r16_row_clamped = r16
+        && (matches!(row_kind, Tx1d::Dct)
+            || (matches!(row_kind, Tx1d::Adst) && (row_shift != 0 || log2_w == 2)));
     let mut line = [0i32; 64];
     for (i, &rlen_u) in row_nz_len[..max_nz_row].iter().enumerate() {
         let out_row = &mut sc.res[i * w..(i + 1) * w];
@@ -1042,12 +1208,42 @@ pub(super) fn reconstruct(
             out_row.fill(0);
             continue;
         }
-        line[..rlen].copy_from_slice(&sc.coeffs[i * tw..i * tw + rlen]);
-        line[rlen..w].fill(0);
-        inv_1d(&mut line[..w], row_kind, log2_w, row_clamp, rlen);
-        for (d, &v) in out_row.iter_mut().zip(&line[..w]) {
-            let rv = round2_i64_wide(i64::from(v), row_shift) as i32;
-            *d = rv.clamp(col_lo, col_hi);
+        if r16 && rlen == 1 && matches!(row_kind, Tx1d::Dct) {
+            let dc = ((sc.coeffs[i * tw] * 2896 + 2048) >> 12).clamp(-32768, 32767);
+            let rv = if row_shift == 0 {
+                dc
+            } else {
+                (dc + (1 << (row_shift - 1))) >> row_shift
+            };
+            out_row.fill(rv);
+            continue;
+        }
+        out_row[..rlen].copy_from_slice(&sc.coeffs[i * tw..i * tw + rlen]);
+        out_row[rlen..w].fill(0);
+        inv_1d(out_row, row_kind, log2_w, row_clamp, rlen);
+        if r16_row_clamped {
+            if row_shift != 0 {
+                let rnd = 1i32 << (row_shift - 1);
+                for d in out_row.iter_mut() {
+                    *d = (*d + rnd) >> row_shift;
+                }
+            }
+        } else if r16 {
+            if row_shift != 0 {
+                let rnd = 1i32 << (row_shift - 1);
+                for d in out_row.iter_mut() {
+                    *d = ((*d + rnd) >> row_shift).clamp(-32768, 32767);
+                }
+            } else {
+                for d in out_row.iter_mut() {
+                    *d = (*d).clamp(-32768, 32767);
+                }
+            }
+        } else {
+            for d in out_row.iter_mut() {
+                let rv = round2_i64_wide(i64::from(*d), row_shift) as i32;
+                *d = rv.clamp(col_lo, col_hi);
+            }
         }
     }
     for &(pos_u, _) in nz {
@@ -1061,7 +1257,7 @@ pub(super) fn reconstruct(
             line[xx] = (idct_dc(rv, col_clamp) + 8) >> 4;
         }
         match plane {
-            Samples::Eight(dst) => {
+            PlaneMut::Eight(dst) => {
                 for i in 0..h {
                     let row = &mut dst[(p.y + i) * p.stride + p.x..][..w];
                     for (px, &r) in row.iter_mut().zip(&line[..w]) {
@@ -1069,7 +1265,7 @@ pub(super) fn reconstruct(
                     }
                 }
             }
-            Samples::High(dst) => {
+            PlaneMut::High(dst) => {
                 let max_v = (1i32 << bd) - 1;
                 for i in 0..h {
                     let row = &mut dst[(p.y + i) * p.stride + p.x..][..w];
@@ -1078,6 +1274,37 @@ pub(super) fn reconstruct(
                     }
                 }
             }
+        }
+        return;
+    }
+
+    // Auto-vectorizable 4/8-lane `i16` DCT column pass for 8-bit `h in {4, 8, 16}`.
+    if col_clamp == 16
+        && matches!(col_kind, Tx1d::Dct)
+        && (2..=4).contains(&log2_h)
+        && !flip_lr
+        && let PlaneMut::Eight(dst) = plane
+    {
+        let base = p.y * p.stride + p.x;
+        let dst_sub = &mut dst[base..];
+        if w >= 8 {
+            for j0 in (0..w).step_by(8) {
+                idct_cols_r16_add_u8::<8>(
+                    &sc.res,
+                    (w, j0, max_nz_row, log2_h),
+                    &mut dst_sub[j0..],
+                    p.stride,
+                    flip_ud,
+                );
+            }
+        } else {
+            idct_cols_r16_add_u8::<4>(
+                &sc.res,
+                (w, 0, max_nz_row, log2_h),
+                dst_sub,
+                p.stride,
+                flip_ud,
+            );
         }
         return;
     }
@@ -1100,7 +1327,7 @@ pub(super) fn reconstruct(
         let xx = if flip_lr { w - j - 1 } else { j };
         let px = p.x + xx;
         match plane {
-            Samples::Eight(dst) => {
+            PlaneMut::Eight(dst) => {
                 for (i, &v) in line[..h].iter().enumerate() {
                     let yy = if flip_ud { h - i - 1 } else { i };
                     let idx = (p.y + yy) * p.stride + px;
@@ -1108,7 +1335,7 @@ pub(super) fn reconstruct(
                     dst[idx] = (i32::from(dst[idx]) + r).clamp(0, 255) as u8;
                 }
             }
-            Samples::High(dst) => {
+            PlaneMut::High(dst) => {
                 let max_v = (1i32 << bd) - 1;
                 for (i, &v) in line[..h].iter().enumerate() {
                     let yy = if flip_ud { h - i - 1 } else { i };
@@ -1118,5 +1345,183 @@ pub(super) fn reconstruct(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Straightforward AV1 §7.13.2 8-bit reference that always clamps every row
+    /// output to `[-32768, 32767]` after `row_shift`.
+    fn reconstruct_ref_u8(dst: &mut [u8], nz: &[(u16, i32)], p: &ReconstructParams) {
+        let txi = usize::from(p.tx_sz);
+        let log2_w = usize::from(t::TX_WIDTH_LOG2[txi]);
+        let log2_h = usize::from(t::TX_HEIGHT_LOG2[txi]);
+        let (w, h) = (1usize << log2_w, 1usize << log2_h);
+        let (tw, th) = (w.min(32), h.min(32));
+        let dq_shift = tx_dq_shift(p.tx_sz);
+        let rect_scale = log2_w.abs_diff(log2_h) == 1;
+        let row_shift = u32::from(t::TRANSFORM_ROW_SHIFT[txi]);
+        let (row_kind, col_kind, flip_ud, flip_lr) = split_tx_type(p.tx_type);
+        let mut coeffs = [0i32; 1024];
+        for &(pos_u, qv) in nz {
+            if qv != 0 {
+                let pos = usize::from(pos_u);
+                coeffs[pos] = dequant_one(pos, qv, p, None, dq_shift, 32768, rect_scale);
+            }
+        }
+        let mut res = vec![0i32; h * w];
+        for i in 0..th {
+            let row = &mut res[i * w..(i + 1) * w];
+            row[..tw].copy_from_slice(&coeffs[i * tw..(i + 1) * tw]);
+            inv_1d(row, row_kind, log2_w, 16, tw);
+            for d in row.iter_mut() {
+                *d = (round2_i64_wide(i64::from(*d), row_shift) as i32).clamp(-32768, 32767);
+            }
+        }
+        let mut col = [0i32; 64];
+        for j in 0..w {
+            for (i, slot) in col.iter_mut().enumerate().take(h) {
+                *slot = res[i * w + j];
+            }
+            inv_1d(&mut col[..h], col_kind, log2_h, 16, h);
+            let xx = if flip_lr { w - j - 1 } else { j };
+            for (i, &v) in col[..h].iter().enumerate() {
+                let yy = if flip_ud { h - i - 1 } else { i };
+                let idx = (p.y + yy) * p.stride + p.x + xx;
+                dst[idx] = (i32::from(dst[idx]) + ((v + 8) >> 4)).clamp(0, 255) as u8;
+            }
+        }
+    }
+
+    fn check_case(tx_sz: u8, tx_type: u8, nz: &[(u16, i32)], label: &str) {
+        let txi = usize::from(tx_sz);
+        let w = 1usize << usize::from(t::TX_WIDTH_LOG2[txi]);
+        let h = 1usize << usize::from(t::TX_HEIGHT_LOG2[txi]);
+        let q = 1i32 << tx_dq_shift(tx_sz);
+        let make_p = |simd| ReconstructParams {
+            x: 0,
+            y: 0,
+            stride: w,
+            tx_sz,
+            tx_type,
+            bit_depth: 8,
+            lossless: false,
+            dc_q: q,
+            ac_q: q,
+            qm_level: 15,
+            is_chroma: false,
+            using_qmatrix: false,
+            simd,
+        };
+        let mut exp = vec![128u8; w * h];
+        reconstruct_ref_u8(&mut exp, nz, &make_p(false));
+
+        let mut got_safe = vec![128u8; w * h];
+        let mut sc = TxScratch::new();
+        reconstruct(
+            &mut PlaneMut::Eight(&mut got_safe),
+            nz,
+            &mut sc,
+            &make_p(false),
+        );
+        assert_eq!(got_safe, exp, "safe != clamped ref: {label}");
+
+        #[cfg(feature = "simd")]
+        {
+            let mut got_simd = vec![128u8; w * h];
+            reconstruct(
+                &mut PlaneMut::Eight(&mut got_simd),
+                nz,
+                &mut sc,
+                &make_p(true),
+            );
+            assert_eq!(got_safe, got_simd, "safe != simd: {label}");
+        }
+    }
+
+    #[test]
+    fn r16_row_transform_clamps_idtx_and_adst_overflow() {
+        // `Tx1d::Idtx` row transforms are unclamped and exceed `i16` post-`row_shift`
+        // on TX_4X4, TX_8X4, TX_16X4, and TX_32X16; verify no `i16` wrap in `V_DCT`.
+        for &(tx_sz, name) in &[
+            (TX_4X4, "TX_4X4"),
+            (TX_8X4, "TX_8X4"),
+            (TX_16X4, "TX_16X4"),
+            (TX_32X16, "TX_32X16"),
+        ] {
+            let tw = (1usize << usize::from(t::TX_WIDTH_LOG2[usize::from(tx_sz)])).min(32) as u16;
+            for &v in &[32767, -32767, -32768] {
+                let nz = [(0u16, v), (tw, 1), (tw + 1, -v)];
+                check_case(tx_sz, V_DCT, &nz, &format!("{name} V_DCT v={v}"));
+            }
+        }
+
+        // `TX_4X4` `V_ADST`, `V_FLIPADST`, and `IDTX` (including partial cancellation
+        // so an unclamped intermediate `sc.res` changes the final `u8` pixel).
+        for &(tx_type, name) in &[
+            (V_ADST, "V_ADST"),
+            (V_FLIPADST, "V_FLIPADST"),
+            (IDTX, "IDTX"),
+        ] {
+            for &v in &[32767, -32767, -32768] {
+                check_case(
+                    TX_4X4,
+                    tx_type,
+                    &[(0, v), (4, -10_000)],
+                    &format!("TX_4X4 {name} v={v}"),
+                );
+                check_case(
+                    TX_4X4,
+                    tx_type,
+                    &[(0, v), (4, 10_000)],
+                    &format!("TX_4X4 {name} + v={v}"),
+                );
+                check_case(
+                    TX_4X4,
+                    tx_type,
+                    &[(0, v), (8, -12_000)],
+                    &format!("TX_4X4 {name} r2 v={v}"),
+                );
+            }
+        }
+
+        // `TX_8X4` (`log2_w=3, row_shift=0, rect_scale=true`) `DCT_ADST`: find an
+        // input row whose post-`rect_scale` `iadst8` hits `+32768` via
+        // `iadst_out_perm`'s `-(-32768)` and assert it clamps to `+32767`.
+        let mut hit_32768 = 0usize;
+        for mask in 0u32..256 {
+            let mut raw = [0i32; 8];
+            let mut scaled = [0i32; 8];
+            for c in 0..8 {
+                let qv = if (mask & (1 << c)) != 0 {
+                    -32768
+                } else {
+                    32767
+                };
+                raw[c] = qv;
+                scaled[c] = (qv * 2896 + 2048) >> 12;
+            }
+            iadst8(&mut scaled, 16);
+            if scaled.contains(&32768) {
+                hit_32768 += 1;
+                let mut nz = Vec::with_capacity(9);
+                for (c, &qv) in raw.iter().enumerate() {
+                    nz.push((c as u16, qv));
+                }
+                nz.push((8, 1)); // force `max_nz_row = 2` -> `idct_cols_r16_add_u8`
+                check_case(
+                    TX_8X4,
+                    DCT_ADST,
+                    &nz,
+                    &format!("TX_8X4 DCT_ADST mask={mask:#x}"),
+                );
+            }
+        }
+        assert!(
+            hit_32768 > 0,
+            "expected at least one iadst8 input hitting +32768"
+        );
     }
 }
