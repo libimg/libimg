@@ -851,8 +851,16 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
             .and_then(|v| v.to_str().ok()),
         Some("application/json")
     );
-    let served_payload: DashboardPayload =
-        serde_json::from_str(&r_data.body_mut().read_to_string().unwrap()).unwrap();
+    // `ureq` defaults `read_to_string` to a 10 MiB cap; bound against the exported
+    // `data.json` size so the test scales with the append-only telemetry database.
+    let data_limit = u64::try_from(raw_json.len()).unwrap().saturating_add(1);
+    let served_json = r_data
+        .body_mut()
+        .with_config()
+        .limit(data_limit)
+        .read_to_string()
+        .unwrap();
+    let served_payload: DashboardPayload = serde_json::from_str(&served_json).unwrap();
     assert_eq!(served_payload.trials.len(), payload.trials.len());
 
     let mut r_health = agent.get(&format!("{base}healthz")).call().unwrap();
