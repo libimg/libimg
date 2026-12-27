@@ -1282,6 +1282,9 @@ impl AffineRgb8Lut {
     pub(crate) fn apply_row(&self, src: &[u8], dst: &mut [u8]) {
         let (sc, _) = src.as_chunks::<3>();
         let (dc, _) = dst.as_chunks_mut::<3>();
+        let n = sc.len().min(dc.len());
+        let sc = &sc[..n];
+        let dc = &mut dc[..n];
         if !self.use_q20 {
             for (inp, out) in sc.iter().zip(dc.iter_mut()) {
                 *out = self.exact_px(*inp);
@@ -1647,6 +1650,25 @@ mod affine_lut_tests {
                 let mut inp = src.clone();
                 lut.apply_row_inplace(&mut inp);
                 assert_eq!(inp, expected, "in-place case={ci} len={len}");
+            }
+            // Mismatched src/dst lengths keep remainder pixels aligned and leave the tail untouched.
+            for (slen, dlen) in [(17usize, 33usize), (33, 17)] {
+                let src: Vec<u8> = (0..slen * 3 + 1).map(|i| (i * 7 + 3) as u8).collect();
+                let mut dst = vec![0xAAu8; dlen * 3 + 1];
+                lut.apply_row(&src, &mut dst);
+                let n = slen.min(dlen);
+                for x in 0..n {
+                    let exp = lut.exact_px([src[x * 3], src[x * 3 + 1], src[x * 3 + 2]]);
+                    assert_eq!(
+                        &dst[x * 3..x * 3 + 3],
+                        &exp,
+                        "mismatch case={ci} ({slen},{dlen}) x={x}"
+                    );
+                }
+                assert!(
+                    dst[n * 3..].iter().all(|&b| b == 0xAA),
+                    "tail touched case={ci} ({slen},{dlen})"
+                );
             }
         }
     }

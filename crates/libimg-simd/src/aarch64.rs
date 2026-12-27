@@ -1,7 +1,9 @@
-//! `aarch64` NEON 128-bit SIMD kernels.
+//! `aarch64` NEON 128-bit SIMD and ARMv8 CRC-32 kernels.
 //!
 //! Callers verify runtime NEON availability via `std::arch::is_aarch64_feature_detected!("neon")`
-//! before entering these `#[target_feature(enable = "neon")]` routines.
+//! before entering the `#[target_feature(enable = "neon")]` routines, and runtime CRC availability
+//! via `std::arch::is_aarch64_feature_detected!("crc")` before entering `crc32_update`
+//! (`#[target_feature(enable = "crc")]`).
 
 use core::arch::aarch64::*;
 
@@ -2195,6 +2197,7 @@ pub(crate) unsafe fn vp8_upsample_yuv_row<const BPP: usize>(
     out: &mut [u8],
     preserve_alpha: bool,
 ) {
+    const { assert!(BPP == 3 || BPP == 4) };
     let width = y.len();
     if width == 0 {
         return;

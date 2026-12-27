@@ -1711,6 +1711,7 @@ pub(crate) fn vp8_upsample_yuv_row<const BPP: usize>(
     out: &mut [u8],
     preserve_alpha: bool,
 ) {
+    const { assert!(BPP == 3 || BPP == 4) };
     let width = y.len();
     if width == 0 {
         return;
