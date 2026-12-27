@@ -92,6 +92,14 @@ run_cmd() {
     fi
 }
 
+caller_pwd="$(pwd)"
+if [[ "$out_dir" != /* ]]; then
+    out_dir="${caller_pwd}/${out_dir}"
+fi
+if [[ "$cache_dir" != /* ]]; then
+    cache_dir="${caller_pwd}/${cache_dir}"
+fi
+
 cd "$repo_root"
 target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
 bench_bin="${target_dir}/release/libimg-bench"
@@ -127,6 +135,8 @@ if [[ "$dry_run" -eq 0 ]]; then
                 hw.cachelinesize hw.perflevel0.name hw.perflevel0.logicalcpu \
                 hw.perflevel0.l1dcachesize hw.perflevel0.l2cachesize \
                 hw.perflevel1.name hw.perflevel1.logicalcpu \
+                hw.perflevel2.name hw.perflevel2.logicalcpu \
+                hw.perflevel3.name hw.perflevel3.logicalcpu \
                 hw.optional.arm.FEAT_FP16 hw.optional.arm.FEAT_DotProd \
                 hw.optional.arm.FEAT_I8MM hw.optional.arm.FEAT_SME || true
         fi
@@ -172,39 +182,61 @@ cache = pathlib.Path(sys.argv[1])
 out_path = pathlib.Path(sys.argv[2])
 results = {"note": "Optional subprocess wall-time probes (includes CLI startup and temp-file I/O).", "probes": []}
 
-def time_cmd(cmd, warmup=2, n=7):
+BENIGN_SUBDIRS = ("real", "synthetic")
+PROBE_TIMEOUT_S = 60
+
+def select_benign(ext, limit=3):
+    # Strictly allowlist benign corpus subdirs (never bombs/, masks/, or sha256/).
+    found = [
+        p
+        for sub in BENIGN_SUBDIRS
+        if (cache / sub).is_dir()
+        for p in sorted((cache / sub).glob(ext))
+        if p.is_file()
+    ]
+    return found[:limit]
+
+def time_cmd(cmd, warmup=2, n=7, timeout_s=PROBE_TIMEOUT_S):
     env = dict(os.environ, OMP_NUM_THREADS="1")
     for _ in range(warmup):
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, env=env)
+        subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, env=env, timeout=timeout_s,
+        )
     samples = []
     for _ in range(n):
         t0 = time.perf_counter_ns()
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, env=env)
+        subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, env=env, timeout=timeout_s,
+        )
         samples.append(time.perf_counter_ns() - t0)
     med = statistics.median(samples)
     mad = statistics.median([abs(x - med) for x in samples])
     return {"n": n, "median_ms": med / 1e6, "mad_ms": mad / 1e6, "samples_ns": samples}
 
+def record_probe(tool, path, cmd):
+    rel = str(path.relative_to(cache))
+    try:
+        stats = time_cmd(cmd)
+        results["probes"].append({"tool": tool, "file": rel, **stats})
+    except subprocess.TimeoutExpired:
+        results["probes"].append({"tool": tool, "file": rel, "error": "timeout", "timeout_s": PROBE_TIMEOUT_S})
+    except subprocess.CalledProcessError as exc:
+        results["probes"].append({"tool": tool, "file": rel, "error_rc": exc.returncode})
+
 with tempfile.TemporaryDirectory(prefix="libimg-macos-probe-") as td:
     sips = shutil.which("sips")
     if sips:
         for ext in ("*.png", "*.jpg"):
-            for p in sorted(cache.rglob(ext))[:3]:
+            for p in select_benign(ext):
                 dst = os.path.join(td, "out.bmp")
-                try:
-                    stats = time_cmd([sips, "-s", "format", "bmp", str(p), "--out", dst])
-                    results["probes"].append({"tool": "sips_imageio", "file": p.name, **stats})
-                except subprocess.CalledProcessError as exc:
-                    results["probes"].append({"tool": "sips_imageio", "file": p.name, "error_rc": exc.returncode})
+                record_probe("sips_imageio", p, [sips, "-s", "format", "bmp", str(p), "--out", dst])
     dcraw = shutil.which("dcraw_emu")
     if dcraw:
-        for p in sorted(cache.rglob("*.dng"))[:3]:
+        for p in select_benign("*.dng"):
             dst = os.path.join(td, "out.ppm")
-            try:
-                stats = time_cmd([dcraw, "-w", "-W", "-4", "-q", "0", "-Z", dst, str(p)])
-                results["probes"].append({"tool": "libraw_dcraw_emu_q0", "file": p.name, **stats})
-            except subprocess.CalledProcessError as exc:
-                results["probes"].append({"tool": "libraw_dcraw_emu_q0", "file": p.name, "error_rc": exc.returncode})
+            record_probe("libraw_dcraw_emu_q0", p, [dcraw, "-w", "-W", "-4", "-q", "0", "-Z", dst, str(p)])
 
 out_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 PY
