@@ -255,7 +255,7 @@ pub(super) fn execute_reference_codec(
     }
     if asset.format_family == "avif" {
         // `image` 0.25 has no pure-Rust AVIF decoder enabled in this workspace;
-        // decode via `libimg::decode_avif` (backed by `fabric_av1`) for determinism checks.
+        // decode via `libimg::decode_avif` (in-house clean-room AV1 decoder) for determinism checks.
         let lib_budget = to_libimg_budget(effective_budget);
         let decoded = libimg::decode_avif(input_bytes, &lib_budget)?;
         let src_pixels =

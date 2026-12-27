@@ -604,7 +604,7 @@ fn parse_av01_sample_entry<'a>(
                             Some(bx.offset),
                         ));
                     }
-                    let cfg = read_av1c(bx.body).map_err(map_av1_error)?;
+                    let cfg = read_av1c(bx.body)?;
                     entry.high_bd = cfg.bit_depth > 8;
                     entry.av1c = Some(bx.body);
                 }
@@ -1239,6 +1239,7 @@ impl TrackAv1Decoder {
         entry: &Av01SampleEntry<'_>,
         budget: &ResourceBudget,
         sample_bytes: &mut u64,
+        retain_refs: bool,
     ) -> ImgResult<Picture> {
         let channels = self.channels;
         let src_len = self.src_len;
@@ -1253,20 +1254,21 @@ impl TrackAv1Decoder {
         check_ratio(budget, src_len, est)?;
 
         if !same_desc {
-            self.decoder = None;
+            let prev_total = self.decoder.take().map_or(0, |d| d.total_bytes());
             self.desc_idx = None;
             self.saw_high_bd = entry.high_bd;
             let mut cfg_seq_max_px = None;
-            let dec = match entry.av1c {
+            let mut dec = match entry.av1c {
                 Some(av1c) => {
-                    let cfg = read_av1c(av1c).map_err(map_av1_error)?;
+                    let cfg = read_av1c(av1c)?;
                     if !cfg.config_obus.is_empty() {
                         cfg_seq_max_px = precheck_av1_obus(cfg.config_obus, bpp, src_len, budget)?;
                     }
-                    Decoder::from_av1c(av1c).map_err(map_av1_error)?
+                    Decoder::from_av1c(av1c, budget)?
                 }
                 None => Decoder::new(),
             };
+            dec.carry_total_bytes(prev_total);
             self.desc_idx = Some(desc_idx);
             self.cfg_seq_max_px = cfg_seq_max_px;
             self.seq_max_px = cfg_seq_max_px;
@@ -1292,23 +1294,30 @@ impl TrackAv1Decoder {
             .decoder
             .as_mut()
             .ok_or_else(|| ImgError::malformed("AV1 track decoder not initialized", None))?;
-        let mut pics = match dec.decode(payload) {
+        let mut pics = match dec.decode(payload, budget, retain_refs) {
             Ok(p) => p,
-            Err(err) if has_seq => {
+            Err(err) if has_seq && !matches!(err, ImgError::BudgetExceeded { .. }) => {
+                let prev_total = dec.total_bytes();
                 self.decoder = None;
                 let mut fresh = match entry.av1c {
                     Some(av1c) => {
                         charge_sample_bytes(sample_bytes, av1c.len() as u64, src_len, budget)?;
-                        Decoder::from_av1c(av1c).map_err(map_av1_error)?
+                        Decoder::from_av1c(av1c, budget)?
                     }
                     None => Decoder::new(),
                 };
-                let retried = fresh.decode(payload).map_err(|_| map_av1_error(err))?;
+                fresh.carry_total_bytes(prev_total);
+                let retried = fresh
+                    .decode(payload, budget, retain_refs)
+                    .map_err(|retry_err| match retry_err {
+                        ImgError::BudgetExceeded { .. } => retry_err,
+                        _ => err,
+                    })?;
                 self.seq_max_px = self.cfg_seq_max_px.max(payload_seq_px);
                 self.decoder = Some(fresh);
                 retried
             }
-            Err(err) => return Err(map_av1_error(err)),
+            Err(err) => return Err(err),
         };
         if pics.is_empty() {
             return Err(ImgError::malformed(
@@ -1317,7 +1326,7 @@ impl TrackAv1Decoder {
             ));
         }
         let pic = pics.swap_remove(0);
-        if !matches!(pic.bit_depth, 8 | 10) {
+        if !matches!(pic.bit_depth, 8 | 10 | 12) {
             return Err(ImgError::unsupported(
                 format!("unsupported AV1 bit depth {}", pic.bit_depth),
                 None,
@@ -1497,6 +1506,7 @@ pub(super) fn decode_avis_tracks(
         } else {
             budget.clone()
         };
+        let retain_refs = i + 1 < decode_count;
         let c_payload = &src[cs.offset..cs.offset + cs.len];
         let c_pic = color_dec.decode_sample(
             c_payload,
@@ -1504,6 +1514,7 @@ pub(super) fn decode_avis_tracks(
             ce,
             &frame_budget,
             &mut est_sample_bytes,
+            retain_refs,
         )?;
         let c_samples = picture_to_rgb(&c_pic, ce.nclx)?;
         let color = DecodedRgb {
@@ -1529,6 +1540,7 @@ pub(super) fn decode_avis_tracks(
                 ae,
                 &alpha_budget,
                 &mut est_sample_bytes,
+                retain_refs,
             )?;
             let full_range = ae.nclx.map_or(a_pic.full_range, |n| n.full_range);
             let a_samples = picture_to_alpha(&a_pic, full_range);
@@ -1609,7 +1621,7 @@ mod tests {
         let mut dec = TrackAv1Decoder::new(3, still.len() as u64);
         let mut charged = 0u64;
         let err = dec
-            .decode_sample(&payload, 0, &entry, &tight, &mut charged)
+            .decode_sample(&payload, 0, &entry, &tight, &mut charged, false)
             .unwrap_err();
         assert!(
             matches!(
@@ -1628,7 +1640,7 @@ mod tests {
         let mut dec = TrackAv1Decoder::new(3, still.len() as u64);
         let mut charged = 0u64;
         let err = dec
-            .decode_sample(&payload, 0, &entry, &exact, &mut charged)
+            .decode_sample(&payload, 0, &entry, &exact, &mut charged, false)
             .unwrap_err();
         assert!(!matches!(err, ImgError::BudgetExceeded { .. }), "{err:?}");
         assert_eq!(charged, av1c.len() as u64);
@@ -1640,7 +1652,7 @@ mod tests {
         let mut dec = TrackAv1Decoder::new(3, still.len() as u64);
         let mut charged = 0u64;
         assert!(
-            dec.decode_sample(&payload, 0, &no_av1c, &tight, &mut charged)
+            dec.decode_sample(&payload, 0, &no_av1c, &tight, &mut charged, false)
                 .is_err()
         );
         assert_eq!(charged, 0);

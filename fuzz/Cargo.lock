@@ -195,12 +195,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fabric_av1"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ce52dc7d8cd98674f8211fe9289802bfd589a60a21da848d0d8097a54a2686e"
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -350,7 +344,6 @@ dependencies = [
 name = "libimg-codec"
 version = "0.1.0"
 dependencies = [
- "fabric_av1",
  "libimg-core",
  "libimg-io",
  "libimg-raw",

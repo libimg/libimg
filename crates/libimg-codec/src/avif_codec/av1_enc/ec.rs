@@ -1,178 +1,15 @@
-//! Budget-checked allocation tracker and AV1 §8.2 multi-symbol adaptive-CDF
-//! range encoder, plus per-tile CDF state (`TileCdfs`).
+//! AV1 §8.2 multi-symbol adaptive-CDF range encoder and per-tile CDF state
+//! (`TileCdfs`), backed by shared [`LiveBudget`] and `av1_tables`.
 
-use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
+use std::array::from_fn;
 
-use super::tables;
+use libimg_core::{ImgError, ImgResult};
 
-const EC_PROB_SHIFT: u32 = 6;
-const EC_MIN_PROB: u32 = 4;
-const CDF_PROB_TOP: u32 = 1 << 15;
-
-/// Cumulative live and total heap-allocation tracker guarding every encoder
-/// and ISOBMFF muxer allocation with [`ResourceBudget::check_alloc_bytes`]
-/// and `max_total_bytes` prior to `Vec::try_reserve_exact`.
-pub(in crate::avif_codec) struct LiveBudget<'a> {
-    budget: &'a ResourceBudget,
-    live: u64,
-    total: u64,
-}
-
-impl<'a> LiveBudget<'a> {
-    pub(in crate::avif_codec) fn new(budget: &'a ResourceBudget) -> Self {
-        Self {
-            budget,
-            live: 0,
-            total: 0,
-        }
-    }
-
-    #[inline]
-    pub(in crate::avif_codec) fn remaining(&self) -> u64 {
-        let rem_live = self.budget.max_live_bytes.saturating_sub(self.live);
-        let rem_total = self.budget.max_total_bytes.saturating_sub(self.total);
-        rem_live.min(rem_total)
-    }
-
-    #[inline]
-    pub(in crate::avif_codec) fn reserve(&mut self, bytes: u64) -> ImgResult<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let next_live = self.live.checked_add(bytes).ok_or_else(|| {
-            ImgError::overflow("avif_enc_live_bytes", Some(self.live), Some(bytes))
-        })?;
-        self.budget.check_alloc_bytes(next_live)?;
-        let next_total = self.total.checked_add(bytes).ok_or_else(|| {
-            ImgError::overflow("avif_enc_total_bytes", Some(self.total), Some(bytes))
-        })?;
-        if next_total > self.budget.max_total_bytes {
-            return Err(ImgError::budget_exceeded(
-                BudgetKind::TotalBytes,
-                self.budget.max_total_bytes,
-                next_total,
-            ));
-        }
-        self.live = next_live;
-        self.total = next_total;
-        Ok(())
-    }
-
-    #[inline]
-    pub(in crate::avif_codec) fn release(&mut self, bytes: u64) {
-        self.live = self.live.saturating_sub(bytes);
-    }
-
-    #[inline]
-    pub(in crate::avif_codec) fn release_vec<T>(&mut self, v: Vec<T>) {
-        let bytes = (v.capacity() as u64).saturating_mul(size_of::<T>() as u64);
-        drop(v);
-        self.release(bytes);
-    }
-
-    #[cold]
-    fn oom_error(&self, extra: u64) -> ImgError {
-        ImgError::budget_exceeded(
-            BudgetKind::LiveBytes,
-            self.budget.max_live_bytes,
-            self.live.saturating_add(extra),
-        )
-    }
-
-    /// Allocate an empty `Vec<T>` with exact capacity `cap` accounted in `self`.
-    pub(in crate::avif_codec) fn alloc_vec<T>(&mut self, cap: usize) -> ImgResult<Vec<T>> {
-        let mut v = Vec::new();
-        if cap == 0 {
-            return Ok(v);
-        }
-        let elem = size_of::<T>() as u64;
-        let bytes = (cap as u64)
-            .checked_mul(elem)
-            .ok_or_else(|| ImgError::overflow("avif_enc_alloc", Some(cap as u64), Some(elem)))?;
-        self.reserve(bytes)?;
-        if v.try_reserve_exact(cap).is_err() {
-            self.release(bytes);
-            return Err(self.oom_error(bytes));
-        }
-        Ok(v)
-    }
-
-    /// Allocate a `Vec<T>` of length `len` filled with `val`.
-    pub(in crate::avif_codec) fn alloc_filled<T: Copy>(
-        &mut self,
-        len: usize,
-        val: T,
-    ) -> ImgResult<Vec<T>> {
-        let mut v = self.alloc_vec(len)?;
-        v.extend(std::iter::repeat_n(val, len));
-        Ok(v)
-    }
-
-    /// Clone a byte slice into a freshly budget-accounted `Vec<u8>`.
-    pub(in crate::avif_codec) fn clone_bytes(&mut self, src: &[u8]) -> ImgResult<Vec<u8>> {
-        let mut v = self.alloc_vec(src.len())?;
-        v.extend_from_slice(src);
-        Ok(v)
-    }
-
-    /// Ensure `v` has room for at least `additional` more elements, growing
-    /// geometrically (capped to remaining budget when at least `additional` fits).
-    pub(in crate::avif_codec) fn ensure_capacity<T>(
-        &mut self,
-        v: &mut Vec<T>,
-        additional: usize,
-    ) -> ImgResult<()> {
-        let spare = v.capacity().saturating_sub(v.len());
-        if spare >= additional {
-            return Ok(());
-        }
-        let elem = size_of::<T>();
-        if elem == 0 {
-            return v
-                .try_reserve_exact(additional)
-                .map_err(|_| self.oom_error(0));
-        }
-        let min_grow = additional - spare;
-        let cur_cap = v.capacity();
-        let desired_grow = min_grow.max(cur_cap.max(64));
-        let max_fit = usize::try_from(self.remaining() / (elem as u64)).unwrap_or(usize::MAX);
-        let grow = if max_fit >= min_grow {
-            desired_grow.min(max_fit)
-        } else {
-            min_grow
-        };
-        let req_additional = spare.checked_add(grow).ok_or_else(|| {
-            ImgError::overflow("avif_enc_grow", Some(spare as u64), Some(grow as u64))
-        })?;
-        let bytes = (grow as u64).checked_mul(elem as u64).ok_or_else(|| {
-            ImgError::overflow("avif_enc_grow_bytes", Some(grow as u64), Some(elem as u64))
-        })?;
-        self.reserve(bytes)?;
-        if v.try_reserve_exact(req_additional).is_err() {
-            self.release(bytes);
-            return Err(self.oom_error(bytes));
-        }
-        Ok(())
-    }
-
-    /// Append `bytes` to `v` after ensuring budget-checked capacity.
-    pub(in crate::avif_codec) fn push_slice(
-        &mut self,
-        v: &mut Vec<u8>,
-        bytes: &[u8],
-    ) -> ImgResult<()> {
-        self.ensure_capacity(v, bytes.len())?;
-        v.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    /// Append a single element to `v` after ensuring budget-checked capacity.
-    pub(in crate::avif_codec) fn push_item<T>(&mut self, v: &mut Vec<T>, item: T) -> ImgResult<()> {
-        self.ensure_capacity(v, 1)?;
-        v.push(item);
-        Ok(())
-    }
-}
+pub(in crate::avif_codec) use super::super::av1_common::LiveBudget;
+use super::super::av1_common::{
+    CDF_PROB_TOP, EC_MIN_PROB, EC_PROB_SHIFT, coeff_cdf_q_ctx, update_cdf,
+};
+use super::super::av1_tables as tables;
 
 /// AV1 §8.2 multi-symbol range encoder with exact `exit_symbol` (§8.2.4)
 /// trailing-bit termination.
@@ -370,23 +207,6 @@ impl SymbolEncoder {
     }
 }
 
-#[inline]
-fn update_cdf(cdf: &mut [u16], sym: usize) {
-    let n = cdf.len() - 1;
-    let count = cdf[n];
-    let log2_n = 31 - (n as u32).leading_zeros();
-    let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + log2_n.min(2);
-    for (i, entry) in cdf[..n - 1].iter_mut().enumerate() {
-        let cur = u32::from(*entry);
-        if i < sym {
-            *entry = (cur - (cur >> rate)) as u16;
-        } else {
-            *entry = (cur + ((CDF_PROB_TOP - cur) >> rate)) as u16;
-        }
-    }
-    cdf[n] = count + u16::from(count < 32);
-}
-
 /// Per-tile adaptive CDF arrays (AV1 §6.8.2 `init_non_coeff_cdfs` / `init_coeff_cdfs`
 /// and §8.2.2 `init_symbol`).
 pub(super) struct TileCdfs {
@@ -416,21 +236,12 @@ pub(super) struct TileCdfs {
 
 impl TileCdfs {
     pub(super) fn new(base_q_idx: u8) -> Self {
-        // AV1 §6.8.2 `init_coeff_cdfs`.
-        let q_ctx = if base_q_idx <= 20 {
-            0
-        } else if base_q_idx <= 60 {
-            1
-        } else if base_q_idx <= 120 {
-            2
-        } else {
-            3
-        };
+        let q_ctx = coeff_cdf_q_ctx(base_q_idx);
         Self {
             intra_frame_y_mode: tables::DEFAULT_INTRA_FRAME_Y_MODE_CDF,
             uv_mode_cfl_not_allowed: tables::DEFAULT_UV_MODE_CFL_NOT_ALLOWED_CDF,
             uv_mode_cfl_allowed: tables::DEFAULT_UV_MODE_CFL_ALLOWED_CDF,
-            angle_delta: tables::DEFAULT_ANGLE_DELTA_CDF,
+            angle_delta: from_fn(|i| tables::DEFAULT_ANGLE_DELTA_CDF[i]),
             partition_w8: tables::DEFAULT_PARTITION_W8_CDF,
             partition_w16: tables::DEFAULT_PARTITION_W16_CDF,
             partition_w32: tables::DEFAULT_PARTITION_W32_CDF,
@@ -439,16 +250,18 @@ impl TileCdfs {
             intra_tx_type_set2: tables::DEFAULT_INTRA_TX_TYPE_SET2_CDF,
             cfl_sign: tables::DEFAULT_CFL_SIGN_CDF,
             cfl_alpha: tables::DEFAULT_CFL_ALPHA_CDF,
-            txb_skip: tables::DEFAULT_TXB_SKIP_CDF[q_ctx],
-            eob_pt_16: tables::DEFAULT_EOB_PT_16_CDF[q_ctx],
-            eob_pt_64: tables::DEFAULT_EOB_PT_64_CDF[q_ctx],
-            eob_pt_256: tables::DEFAULT_EOB_PT_256_CDF[q_ctx],
+            txb_skip: from_fn(|t| tables::DEFAULT_TXB_SKIP_CDF[q_ctx][t]),
+            eob_pt_16: from_fn(|p| tables::DEFAULT_EOB_PT_16_CDF[q_ctx][p][0]),
+            eob_pt_64: from_fn(|p| tables::DEFAULT_EOB_PT_64_CDF[q_ctx][p][0]),
+            eob_pt_256: from_fn(|p| tables::DEFAULT_EOB_PT_256_CDF[q_ctx][p][0]),
             eob_pt_1024: tables::DEFAULT_EOB_PT_1024_CDF[q_ctx],
-            eob_extra: tables::DEFAULT_EOB_EXTRA_CDF[q_ctx],
+            eob_extra: from_fn(|t| tables::DEFAULT_EOB_EXTRA_CDF[q_ctx][t]),
             dc_sign: tables::DEFAULT_DC_SIGN_CDF[q_ctx],
-            coeff_base_eob: tables::DEFAULT_COEFF_BASE_EOB_CDF[q_ctx],
-            coeff_base: tables::DEFAULT_COEFF_BASE_CDF[q_ctx],
-            coeff_br: tables::DEFAULT_COEFF_BR_CDF[q_ctx],
+            coeff_base_eob: from_fn(|t| tables::DEFAULT_COEFF_BASE_EOB_CDF[q_ctx][t]),
+            coeff_base: from_fn(|t| {
+                from_fn(|p| from_fn(|c| tables::DEFAULT_COEFF_BASE_CDF[q_ctx][t][p][c]))
+            }),
+            coeff_br: from_fn(|t| tables::DEFAULT_COEFF_BR_CDF[q_ctx][t]),
         }
     }
 }

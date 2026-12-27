@@ -2,7 +2,8 @@
 //! `IDTX`), exact-transpose forward transforms, reversible lossless `WHT4×4`,
 //! and dead-zone quantization with §7.13.2 intermediate-range conformance guard.
 
-use super::tables;
+use super::super::av1_common::{brev, cos128, round2_i32, round2_i64_wide, sin128};
+use super::super::av1_tables as tables;
 
 /// Square transform sizes coded by the encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,50 +117,8 @@ impl TxType {
 }
 
 #[inline]
-fn round2_i32(x: i32, n: u32) -> i32 {
-    if n == 0 {
-        x
-    } else {
-        (x + (1i32 << (n - 1))) >> n
-    }
-}
-
-#[inline]
 fn round2_i64(x: i64, n: u32) -> i32 {
-    if n == 0 {
-        x as i32
-    } else {
-        ((x + (1i64 << (n - 1))) >> n) as i32
-    }
-}
-
-#[inline]
-fn cos128(angle: i32) -> i64 {
-    let a2 = (angle & 255) as usize;
-    let v = if a2 <= 64 {
-        tables::COS128_LOOKUP[a2]
-    } else if a2 <= 128 {
-        -tables::COS128_LOOKUP[128 - a2]
-    } else if a2 <= 192 {
-        -tables::COS128_LOOKUP[a2 - 128]
-    } else {
-        tables::COS128_LOOKUP[256 - a2]
-    };
-    i64::from(v)
-}
-
-#[inline]
-fn sin128(angle: i32) -> i64 {
-    cos128(angle - 64)
-}
-
-#[inline]
-fn brev(num_bits: usize, x: usize) -> usize {
-    let mut t = 0usize;
-    for i in 0..num_bits {
-        t |= ((x >> i) & 1) << (num_bits - 1 - i);
-    }
-    t
+    round2_i64_wide(x, n) as i32
 }
 
 /// Exact integer-reversible 1D forward Walsh-Hadamard transform (inverse of §7.13.2.10).

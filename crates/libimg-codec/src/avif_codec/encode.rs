@@ -983,21 +983,37 @@ fn push_pixi(
 }
 
 /// Select the AVIF v1.1.0 §7 profile brand (`MA1B` / `MA1A`), or `None` when
-/// any item exceeds High profile level 6.0 (`seq_level_idx > 16`).
+/// no single profile covers all supplied `av1C` records.
+///
+/// - `MA1B` (§7.2): all image items and sequences are Main Profile
+///   (`seq_profile == 0`), level `<= 5.1` (`seq_level_idx <= 13`); bit depth
+///   (8/10-bit within Main) and tier are unconstrained.
+/// - `MA1A` (§7.3): all image items are High Profile (`seq_profile == 1`),
+///   level `<= 6.0` (`seq_level_idx <= 16`); all image sequences are Main or
+///   High Profile (`seq_profile <= 1`), level `<= 5.1` (`seq_level_idx <= 13`).
 fn select_profile_brand<'a>(
-    bit_depth: u8,
-    descs: impl Iterator<Item = &'a EncodedSampleDesc>,
+    item_av1cs: impl Iterator<Item = &'a [u8]>,
+    seq_av1cs: impl Iterator<Item = &'a [u8]>,
 ) -> Option<&'static [u8; 4]> {
-    let mut all_ma1b = bit_depth == 8;
+    let mut all_ma1b = true;
     let mut all_ma1a = true;
-    for d in descs {
-        let profile = d.av1c[1] >> 5;
-        let level = d.av1c[1] & 0x1F;
-        let tier = d.av1c[2] >> 7;
-        if !(profile == 0 && level <= 13 && tier == 0) {
+    for av1c in item_av1cs {
+        let profile = av1c[1] >> 5;
+        let level = av1c[1] & 0x1F;
+        if !(profile == 0 && level <= 13) {
             all_ma1b = false;
         }
-        if !(profile <= 1 && level <= 16) {
+        if !(profile == 1 && level <= 16) {
+            all_ma1a = false;
+        }
+    }
+    for av1c in seq_av1cs {
+        let profile = av1c[1] >> 5;
+        let level = av1c[1] & 0x1F;
+        if !(profile == 0 && level <= 13) {
+            all_ma1b = false;
+        }
+        if !(profile <= 1 && level <= 13) {
             all_ma1a = false;
         }
     }
@@ -1033,9 +1049,15 @@ struct MdatItem<'a> {
 }
 
 fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResult<Vec<u8>> {
+    let gm_av1c = inp
+        .gain_map
+        .and_then(|gm| gm.av1c.as_deref())
+        .filter(|b| b.len() >= 4);
     let profile_brand = select_profile_brand(
-        inp.bit_depth,
-        std::iter::once(&inp.parts.color_desc).chain(inp.parts.alpha.as_ref().map(|(_, d)| d)),
+        std::iter::once(inp.parts.color_desc.av1c.as_slice())
+            .chain(inp.parts.alpha.as_ref().map(|(_, d)| d.av1c.as_slice()))
+            .chain(gm_av1c),
+        std::iter::empty(),
     );
     let mut ftyp_buf = [0u8; 32];
     let ftyp_len = if profile_brand.is_some() { 32 } else { 28 };
@@ -2023,8 +2045,17 @@ fn encode_avif_frames_inner(
     }
 
     let bit_depth = bit_depth_u8(opts.bit_depth);
-    let profile_brand =
-        select_profile_brand(bit_depth, color_descs.iter().chain(alpha_descs.iter()));
+    let profile_brand = select_profile_brand(
+        color_descs
+            .first()
+            .into_iter()
+            .chain(alpha_descs.first())
+            .map(|d| d.av1c.as_slice()),
+        color_descs
+            .iter()
+            .chain(alpha_descs.iter())
+            .map(|d| d.av1c.as_slice()),
+    );
     let mut ftyp_buf = [0u8; 40];
     let ftyp_len = if profile_brand.is_some() { 40 } else { 36 };
     ftyp_buf[0..4].copy_from_slice(&(ftyp_len as u32).to_be_bytes());

@@ -29,13 +29,12 @@ bmp = []
 tga = []
 hdr = []
 ico = ["bmp", "png"]
-avif = ["dep:fabric_av1"]
+avif = []
 farbfeld = []
 dds = []
 psd = []
 
 [dependencies]
-fabric_av1 = { workspace = true, optional = true }
 libimg-core.workspace = true
 libimg-io.workspace = true
 libimg-raw = { workspace = true, optional = true }
@@ -44,6 +43,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 exr.workspace = true
+fabric_av1.workspace = true
 fdeflate.workspace = true
 flate2.workspace = true
 gif.workspace = true

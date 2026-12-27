@@ -1,0 +1,703 @@
+//! AV1 §7.12 dequantization, §7.13 1D/2D inverse transforms (`IWHT4x4`,
+//! `IDCT` 4..64, `IADST` 4..16, `FLIPADST` 4..16, `IDTX` 4..32), and
+//! reconstruction.
+
+use super::super::av1_common::{brev, clip1, cos128, round2_i32, round2_i64_wide, sin128};
+use super::super::av1_tables as t;
+use super::Samples;
+use super::obu::FrameHeader;
+
+// Transform types (§3).
+pub(super) const DCT_DCT: u8 = 0;
+pub(super) const ADST_DCT: u8 = 1;
+pub(super) const DCT_ADST: u8 = 2;
+pub(super) const ADST_ADST: u8 = 3;
+pub(super) const FLIPADST_DCT: u8 = 4;
+pub(super) const DCT_FLIPADST: u8 = 5;
+pub(super) const FLIPADST_FLIPADST: u8 = 6;
+pub(super) const ADST_FLIPADST: u8 = 7;
+pub(super) const FLIPADST_ADST: u8 = 8;
+pub(super) const IDTX: u8 = 9;
+pub(super) const V_DCT: u8 = 10;
+pub(super) const H_DCT: u8 = 11;
+pub(super) const V_ADST: u8 = 12;
+pub(super) const H_ADST: u8 = 13;
+pub(super) const V_FLIPADST: u8 = 14;
+pub(super) const H_FLIPADST: u8 = 15;
+
+// Transform sizes (§6.10.14).
+pub(super) const TX_4X4: u8 = 0;
+pub(super) const TX_8X8: u8 = 1;
+pub(super) const TX_16X16: u8 = 2;
+pub(super) const TX_32X32: u8 = 3;
+pub(super) const TX_64X64: u8 = 4;
+pub(super) const TX_4X8: u8 = 5;
+pub(super) const TX_8X4: u8 = 6;
+pub(super) const TX_8X16: u8 = 7;
+pub(super) const TX_16X8: u8 = 8;
+pub(super) const TX_16X32: u8 = 9;
+pub(super) const TX_32X16: u8 = 10;
+pub(super) const TX_32X64: u8 = 11;
+pub(super) const TX_64X32: u8 = 12;
+pub(super) const TX_4X16: u8 = 13;
+pub(super) const TX_16X4: u8 = 14;
+pub(super) const TX_8X32: u8 = 15;
+pub(super) const TX_32X8: u8 = 16;
+pub(super) const TX_16X64: u8 = 17;
+pub(super) const TX_64X16: u8 = 18;
+
+const SINPI_1_9: i64 = 1321;
+const SINPI_2_9: i64 = 2482;
+const SINPI_3_9: i64 = 3344;
+const SINPI_4_9: i64 = 3803;
+
+#[derive(Clone, Copy)]
+enum Tx1d {
+    Dct,
+    Adst,
+    Idtx,
+}
+
+#[inline]
+fn bd_idx(bit_depth: u8) -> usize {
+    match bit_depth {
+        8 => 0,
+        10 => 1,
+        _ => 2,
+    }
+}
+
+/// AV1 §7.12.2 `(get_dc_quant(plane), get_ac_quant(plane))`.
+#[inline]
+pub(super) fn get_plane_quant(
+    fh: &FrameHeader,
+    bit_depth: u8,
+    plane: usize,
+    seg_id: usize,
+    current_q_index: i32,
+) -> (i32, i32) {
+    let qi = fh.get_qindex(false, seg_id, current_q_index) as i32;
+    let (dc_d, ac_d) = match plane {
+        0 => (fh.delta_q_y_dc, 0),
+        1 => (fh.delta_q_u_dc, fh.delta_q_u_ac),
+        _ => (fh.delta_q_v_dc, fh.delta_q_v_ac),
+    };
+    let bi = bd_idx(bit_depth);
+    let dc = i32::from(t::DC_QLOOKUP[bi][(qi + dc_d).clamp(0, 255) as usize]);
+    let ac = i32::from(t::AC_QLOOKUP[bi][(qi + ac_d).clamp(0, 255) as usize]);
+    (dc, ac)
+}
+
+#[inline]
+fn clamp_r(v: i64, r: u32) -> i32 {
+    let hi = (1i64 << (r - 1)) - 1;
+    let lo = -(1i64 << (r - 1));
+    v.clamp(lo, hi) as i32
+}
+
+/// AV1 §7.13.2.1 `B(a, b, angle, flip, r)`.
+///
+/// Conforming bitstreams keep outputs within `r` signed bits; clamping in `i64`
+/// is a no-op on valid streams and prevents overflow on malformed inputs.
+#[inline]
+fn bf(buf: &mut [i32], a: usize, b: usize, angle: i32, flip: bool, r: u32) {
+    let ta = i64::from(buf[a]);
+    let tb = i64::from(buf[b]);
+    let c = cos128(angle);
+    let s = sin128(angle);
+    let x = clamp_r(round2_i64_wide(ta * c - tb * s, 12), r);
+    let y = clamp_r(round2_i64_wide(ta * s + tb * c, 12), r);
+    if flip {
+        buf[a] = y;
+        buf[b] = x;
+    } else {
+        buf[a] = x;
+        buf[b] = y;
+    }
+}
+
+/// AV1 §7.13.2.1 `H(a, b, flip, r)`.
+#[inline]
+fn hd(buf: &mut [i32], a: usize, b: usize, flip: bool, r: u32) {
+    let (i, j) = if flip { (b, a) } else { (a, b) };
+    let x = i64::from(buf[i]);
+    let y = i64::from(buf[j]);
+    buf[i] = clamp_r(x + y, r);
+    buf[j] = clamp_r(x - y, r);
+}
+
+/// AV1 §7.13.2.3 inverse DCT for `n` in `2..=6` (`len = 1 << n`).
+fn idct(buf: &mut [i32], n: usize, r: u32) {
+    let len = 1usize << n;
+    let mut copy = [0i32; 64];
+    copy[..len].copy_from_slice(&buf[..len]);
+    for i in 0..len {
+        buf[i] = copy[brev(n, i)];
+    }
+    if n == 6 {
+        for i in 0..16 {
+            bf(buf, 32 + i, 63 - i, 63 - 4 * (brev(4, i) as i32), false, r);
+        }
+    }
+    if n >= 5 {
+        for i in 0..8 {
+            bf(
+                buf,
+                16 + i,
+                31 - i,
+                6 + ((brev(3, 7 - i) as i32) << 3),
+                false,
+                r,
+            );
+        }
+    }
+    if n == 6 {
+        for i in 0..16 {
+            hd(buf, 32 + i * 2, 33 + i * 2, (i & 1) != 0, r);
+        }
+    }
+    if n >= 4 {
+        for i in 0..4 {
+            bf(
+                buf,
+                8 + i,
+                15 - i,
+                12 + ((brev(2, 3 - i) as i32) << 4),
+                false,
+                r,
+            );
+        }
+    }
+    if n >= 5 {
+        for i in 0..8 {
+            hd(buf, 16 + 2 * i, 17 + 2 * i, (i & 1) != 0, r);
+        }
+    }
+    if n == 6 {
+        for i in 0..4 {
+            for j in 0..2 {
+                bf(
+                    buf,
+                    62 - i * 4 - j,
+                    33 + i * 4 + j,
+                    60 - 16 * (brev(2, i) as i32) + 64 * (j as i32),
+                    true,
+                    r,
+                );
+            }
+        }
+    }
+    if n >= 3 {
+        for i in 0..2 {
+            bf(buf, 4 + i, 7 - i, 56 - 32 * (i as i32), false, r);
+        }
+    }
+    if n >= 4 {
+        for i in 0..4 {
+            hd(buf, 8 + 2 * i, 9 + 2 * i, (i & 1) != 0, r);
+        }
+    }
+    if n >= 5 {
+        for i in 0..2 {
+            for j in 0..2 {
+                bf(
+                    buf,
+                    30 - 4 * i - j,
+                    17 + 4 * i + j,
+                    24 + ((j as i32) << 6) + (((1 - i) as i32) << 5),
+                    true,
+                    r,
+                );
+            }
+        }
+    }
+    if n == 6 {
+        for i in 0..8 {
+            for j in 0..2 {
+                hd(buf, 32 + i * 4 + j, 35 + i * 4 - j, (i & 1) != 0, r);
+            }
+        }
+    }
+    for i in 0..2 {
+        bf(buf, 2 * i, 2 * i + 1, 32 + 16 * (i as i32), i == 0, r);
+    }
+    if n >= 3 {
+        for i in 0..2 {
+            hd(buf, 4 + 2 * i, 5 + 2 * i, i != 0, r);
+        }
+    }
+    if n >= 4 {
+        for i in 0..2 {
+            bf(buf, 14 - i, 9 + i, 48 + 64 * (i as i32), true, r);
+        }
+    }
+    if n >= 5 {
+        for i in 0..4 {
+            for j in 0..2 {
+                hd(buf, 16 + 4 * i + j, 19 + 4 * i - j, (i & 1) != 0, r);
+            }
+        }
+    }
+    if n == 6 {
+        for i in 0..2 {
+            for j in 0..4 {
+                bf(
+                    buf,
+                    61 - i * 8 - j,
+                    34 + i * 8 + j,
+                    56 - (i as i32) * 32 + ((j >> 1) as i32) * 64,
+                    true,
+                    r,
+                );
+            }
+        }
+    }
+    for i in 0..2 {
+        hd(buf, i, 3 - i, false, r);
+    }
+    if n >= 3 {
+        bf(buf, 6, 5, 32, true, r);
+    }
+    if n >= 4 {
+        for i in 0..2 {
+            for j in 0..2 {
+                hd(buf, 8 + 4 * i + j, 11 + 4 * i - j, i != 0, r);
+            }
+        }
+    }
+    if n >= 5 {
+        for i in 0..4 {
+            bf(buf, 29 - i, 18 + i, 48 + ((i >> 1) as i32) * 64, true, r);
+        }
+    }
+    if n == 6 {
+        for i in 0..4 {
+            for j in 0..4 {
+                hd(buf, 32 + 8 * i + j, 39 + 8 * i - j, (i & 1) != 0, r);
+            }
+        }
+    }
+    if n >= 3 {
+        for i in 0..4 {
+            hd(buf, i, 7 - i, false, r);
+        }
+    }
+    if n >= 4 {
+        for i in 0..2 {
+            bf(buf, 13 - i, 10 + i, 32, true, r);
+        }
+    }
+    if n >= 5 {
+        for i in 0..2 {
+            for j in 0..4 {
+                hd(buf, 16 + i * 8 + j, 23 + i * 8 - j, i != 0, r);
+            }
+        }
+    }
+    if n == 6 {
+        for i in 0..8 {
+            bf(buf, 59 - i, 36 + i, if i < 4 { 48 } else { 112 }, true, r);
+        }
+    }
+    if n >= 4 {
+        for i in 0..8 {
+            hd(buf, i, 15 - i, false, r);
+        }
+    }
+    if n >= 5 {
+        for i in 0..4 {
+            bf(buf, 27 - i, 20 + i, 32, true, r);
+        }
+    }
+    if n == 6 {
+        for i in 0..8 {
+            hd(buf, 32 + i, 47 - i, false, r);
+            hd(buf, 48 + i, 63 - i, true, r);
+        }
+    }
+    if n >= 5 {
+        for i in 0..16 {
+            hd(buf, i, 31 - i, false, r);
+        }
+    }
+    if n == 6 {
+        for i in 0..8 {
+            bf(buf, 55 - i, 40 + i, 32, true, r);
+        }
+        for i in 0..32 {
+            hd(buf, i, 63 - i, false, r);
+        }
+    }
+}
+
+#[inline]
+fn iadst_in_perm(buf: &mut [i32], n: usize) {
+    let n0 = 1usize << n;
+    let mut copy = [0i32; 16];
+    copy[..n0].copy_from_slice(&buf[..n0]);
+    for (i, cell) in buf[..n0].iter_mut().enumerate() {
+        let idx = if (i & 1) != 0 { i - 1 } else { n0 - i - 1 };
+        *cell = copy[idx];
+    }
+}
+
+#[inline]
+fn iadst_out_perm(buf: &mut [i32], n: usize) {
+    let n0 = 1usize << n;
+    let mut copy = [0i32; 16];
+    copy[..n0].copy_from_slice(&buf[..n0]);
+    for (i, cell) in buf[..n0].iter_mut().enumerate() {
+        let a = (i >> 3) & 1;
+        let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
+        let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
+        let d = (i & 1) ^ ((i >> 1) & 1);
+        let idx = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
+        *cell = if (i & 1) != 0 { -copy[idx] } else { copy[idx] };
+    }
+}
+
+/// AV1 §7.13.2.6 inverse ADST4.
+#[inline]
+fn iadst4(buf: &mut [i32], r: u32) {
+    let t0 = i64::from(buf[0]);
+    let t1 = i64::from(buf[1]);
+    let t2 = i64::from(buf[2]);
+    let t3 = i64::from(buf[3]);
+    let mut s0 = SINPI_1_9 * t0;
+    let mut s1 = SINPI_2_9 * t0;
+    let s2_init = SINPI_3_9 * t1;
+    let s3_init = SINPI_4_9 * t2;
+    let s4 = SINPI_1_9 * t2;
+    let s5 = SINPI_2_9 * t3;
+    let s6 = SINPI_4_9 * t3;
+    let b7 = (t0 - t2) + t3;
+    s0 += s3_init + s5;
+    s1 -= s4 + s6;
+    let s3 = s2_init;
+    let s2 = SINPI_3_9 * b7;
+    let x0 = s0 + s3;
+    let x1 = s1 + s3;
+    let x2 = s2;
+    let x3 = s0 + s1 - s3;
+    buf[0] = clamp_r(round2_i64_wide(x0, 12), r);
+    buf[1] = clamp_r(round2_i64_wide(x1, 12), r);
+    buf[2] = clamp_r(round2_i64_wide(x2, 12), r);
+    buf[3] = clamp_r(round2_i64_wide(x3, 12), r);
+}
+
+/// AV1 §7.13.2.7 inverse ADST8.
+fn iadst8(buf: &mut [i32], r: u32) {
+    iadst_in_perm(buf, 3);
+    for i in 0..4 {
+        bf(buf, 2 * i, 2 * i + 1, 60 - 16 * (i as i32), true, r);
+    }
+    for i in 0..4 {
+        hd(buf, i, 4 + i, false, r);
+    }
+    for i in 0..2 {
+        bf(buf, 4 + 3 * i, 5 + i, 48 - 32 * (i as i32), true, r);
+    }
+    for i in 0..2 {
+        for j in 0..2 {
+            hd(buf, 4 * j + i, 2 + 4 * j + i, false, r);
+        }
+    }
+    for i in 0..2 {
+        bf(buf, 2 + 4 * i, 3 + 4 * i, 32, true, r);
+    }
+    iadst_out_perm(buf, 3);
+}
+
+/// AV1 §7.13.2.8 inverse ADST16.
+fn iadst16(buf: &mut [i32], r: u32) {
+    iadst_in_perm(buf, 4);
+    for i in 0..8 {
+        bf(buf, 2 * i, 2 * i + 1, 62 - 8 * (i as i32), true, r);
+    }
+    for i in 0..8 {
+        hd(buf, i, 8 + i, false, r);
+    }
+    for i in 0..2 {
+        bf(buf, 8 + 2 * i, 9 + 2 * i, 56 - 32 * (i as i32), true, r);
+        bf(buf, 13 + 2 * i, 12 + 2 * i, 8 + 32 * (i as i32), true, r);
+    }
+    for i in 0..4 {
+        for j in 0..2 {
+            hd(buf, 8 * j + i, 4 + 8 * j + i, false, r);
+        }
+    }
+    for i in 0..2 {
+        for j in 0..2 {
+            bf(
+                buf,
+                4 + 8 * j + 3 * i,
+                5 + 8 * j + i,
+                48 - 32 * (i as i32),
+                true,
+                r,
+            );
+        }
+    }
+    for i in 0..2 {
+        for j in 0..4 {
+            hd(buf, 4 * j + i, 2 + 4 * j + i, false, r);
+        }
+    }
+    for i in 0..4 {
+        bf(buf, 2 + 4 * i, 3 + 4 * i, 32, true, r);
+    }
+    iadst_out_perm(buf, 4);
+}
+
+/// AV1 §7.13.2.10 inverse Walsh-Hadamard 4-point transform.
+#[inline]
+fn iwht4(buf: &mut [i32], shift: u32) {
+    let mut a = i64::from(buf[0] >> shift);
+    let mut c = i64::from(buf[1] >> shift);
+    let mut d = i64::from(buf[2] >> shift);
+    let mut b = i64::from(buf[3] >> shift);
+    a += c;
+    d -= b;
+    let e = (a - d) >> 1;
+    b = e - b;
+    c = e - c;
+    a -= b;
+    d += c;
+    buf[0] = a.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    buf[1] = b.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    buf[2] = c.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    buf[3] = d.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+}
+
+/// AV1 §7.13.2.15 inverse identity transform (`n` in `2..=5`).
+#[inline]
+fn iidtx(buf: &mut [i32], n: usize) {
+    match n {
+        2 => {
+            for v in &mut buf[..4] {
+                *v = round2_i64_wide(i64::from(*v) * 5793, 12) as i32;
+            }
+        }
+        3 => {
+            for v in &mut buf[..8] {
+                *v = v.saturating_mul(2);
+            }
+        }
+        4 => {
+            for v in &mut buf[..16] {
+                *v = round2_i64_wide(i64::from(*v) * 11586, 12) as i32;
+            }
+        }
+        _ => {
+            let len = (1usize << n).min(buf.len());
+            for v in &mut buf[..len] {
+                *v = v.saturating_mul(4);
+            }
+        }
+    }
+}
+
+#[inline]
+fn inv_1d(buf: &mut [i32], kind: Tx1d, n: usize, r: u32) {
+    match kind {
+        Tx1d::Dct => idct(buf, n, r),
+        Tx1d::Adst => match n {
+            2 => iadst4(buf, r),
+            3 => iadst8(buf, r),
+            _ => iadst16(buf, r),
+        },
+        Tx1d::Idtx => iidtx(buf, n),
+    }
+}
+
+#[inline]
+fn split_tx_type(tx_type: u8) -> (Tx1d, Tx1d, bool, bool) {
+    let row = match tx_type {
+        DCT_DCT | ADST_DCT | FLIPADST_DCT | H_DCT => Tx1d::Dct,
+        DCT_ADST | ADST_ADST | DCT_FLIPADST | FLIPADST_FLIPADST | ADST_FLIPADST | FLIPADST_ADST
+        | H_ADST | H_FLIPADST => Tx1d::Adst,
+        _ => Tx1d::Idtx,
+    };
+    let col = match tx_type {
+        DCT_DCT | DCT_ADST | DCT_FLIPADST | V_DCT => Tx1d::Dct,
+        ADST_DCT | ADST_ADST | FLIPADST_DCT | FLIPADST_FLIPADST | ADST_FLIPADST | FLIPADST_ADST
+        | V_ADST | V_FLIPADST => Tx1d::Adst,
+        _ => Tx1d::Idtx,
+    };
+    let flip_ud = matches!(
+        tx_type,
+        FLIPADST_DCT | FLIPADST_ADST | V_FLIPADST | FLIPADST_FLIPADST
+    );
+    let flip_lr = matches!(
+        tx_type,
+        DCT_FLIPADST | ADST_FLIPADST | H_FLIPADST | FLIPADST_FLIPADST
+    );
+    (row, col, flip_ud, flip_lr)
+}
+
+pub(super) struct ReconstructParams {
+    pub(super) x: usize,
+    pub(super) y: usize,
+    pub(super) stride: usize,
+    pub(super) tx_sz: u8,
+    pub(super) tx_type: u8,
+    pub(super) bit_depth: u8,
+    pub(super) lossless: bool,
+    pub(super) dc_q: i32,
+    pub(super) ac_q: i32,
+    pub(super) qm_level: u8,
+    pub(super) is_chroma: bool,
+    pub(super) using_qmatrix: bool,
+}
+
+/// AV1 §7.12.3 + §7.13.3 `reconstruct(plane, x, y, txSz)`.
+///
+/// `quant` holds `tw * th` quantized coefficients (row-major, `tw = min(32, w)`,
+/// `th = min(32, h)`). `res` is a caller-owned `64 * 64` scratch buffer.
+pub(super) fn reconstruct(
+    plane: &mut Samples,
+    quant: &[i32; 1024],
+    res: &mut [i32; 4096],
+    p: &ReconstructParams,
+) {
+    let txi = usize::from(p.tx_sz);
+    let log2_w = usize::from(t::TX_WIDTH_LOG2[txi]);
+    let log2_h = usize::from(t::TX_HEIGHT_LOG2[txi]);
+    let w = 1usize << log2_w;
+    let h = 1usize << log2_h;
+    let tw = w.min(32);
+    let th = h.min(32);
+    let bd = u32::from(p.bit_depth);
+    let dq_lim = 1i32 << (7 + bd);
+    let col_clamp = (bd + 6).max(16);
+    let col_lo = -(1i32 << (col_clamp - 1));
+    let col_hi = (1i32 << (col_clamp - 1)) - 1;
+
+    if p.lossless {
+        // Lossless is always TX_4X4 WHT with dqDenom = 1 and qm_level = 15.
+        let mut blk = [0i32; 16];
+        for i in 0..4 {
+            let mut row = [0i32; 4];
+            for j in 0..4 {
+                let qv = quant[i * 4 + j];
+                if qv != 0 {
+                    let q = if i == 0 && j == 0 { p.dc_q } else { p.ac_q };
+                    let dq = i64::from(qv) * i64::from(q);
+                    let mag = (dq.unsigned_abs() & 0xFF_FFFF) as i32;
+                    let dq2 = if dq < 0 { -mag } else { mag };
+                    row[j] = dq2.clamp(-dq_lim, dq_lim - 1);
+                }
+            }
+            iwht4(&mut row, 2);
+            for j in 0..4 {
+                blk[i * 4 + j] = row[j].clamp(col_lo, col_hi);
+            }
+        }
+        for j in 0..4 {
+            let mut col = [blk[j], blk[4 + j], blk[8 + j], blk[12 + j]];
+            iwht4(&mut col, 0);
+            for (i, &cv) in col.iter().enumerate() {
+                let idx = (p.y + i) * p.stride + (p.x + j);
+                let cur = i32::from(plane.get(idx));
+                plane.set(idx, clip1(cur.saturating_add(cv), p.bit_depth));
+            }
+        }
+        return;
+    }
+
+    let dq_denom = match p.tx_sz {
+        TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 2,
+        TX_64X64 | TX_32X64 | TX_64X32 => 4,
+        _ => 1,
+    };
+    let use_qm = p.using_qmatrix && p.tx_type < IDTX && p.qm_level < 15;
+    let qm_off = usize::from(t::QM_OFFSET[txi]);
+    let qm_slice = if use_qm {
+        Some(&t::QUANTIZER_MATRIX[usize::from(p.qm_level)][usize::from(p.is_chroma)])
+    } else {
+        None
+    };
+    let rect_scale = log2_w.abs_diff(log2_h) == 1;
+    let row_shift = u32::from(t::TRANSFORM_ROW_SHIFT[txi]);
+    let row_clamp = bd + 8;
+    let (row_kind, col_kind, flip_ud, flip_lr) = split_tx_type(p.tx_type);
+
+    // Row transforms (store transposed into res[j * h + i] for contiguous col access).
+    let mut line = [0i32; 64];
+    let mut any_nonzero = false;
+    let mut max_nz_row = 0usize;
+    res[..w * h].fill(0);
+
+    for i in 0..th {
+        let mut row_nz = false;
+        let q_row = &quant[i * tw..(i + 1) * tw];
+        for (j, &qv) in q_row.iter().enumerate() {
+            if qv == 0 {
+                line[j] = 0;
+                continue;
+            }
+            row_nz = true;
+            let q = if i == 0 && j == 0 { p.dc_q } else { p.ac_q };
+            let q2 = if let Some(qm) = qm_slice {
+                round2_i32(q * i32::from(qm[qm_off + i * tw + j]), 5)
+            } else {
+                q
+            };
+            let dq = i64::from(qv) * i64::from(q2);
+            let mag = (dq.unsigned_abs() & 0xFF_FFFF) as i32;
+            let dq2 = (if dq < 0 { -mag } else { mag }) / dq_denom;
+            let mut v = dq2.clamp(-dq_lim, dq_lim - 1);
+            if rect_scale {
+                v = round2_i64_wide(i64::from(v) * 2896, 12) as i32;
+            }
+            line[j] = v;
+        }
+        if !row_nz {
+            continue;
+        }
+        any_nonzero = true;
+        max_nz_row = i + 1;
+        if tw < w {
+            line[tw..w].fill(0);
+        }
+        inv_1d(&mut line[..w], row_kind, log2_w, row_clamp);
+        for (j, &v) in line[..w].iter().enumerate() {
+            let rv = round2_i64_wide(i64::from(v), row_shift) as i32;
+            res[j * h + i] = rv.clamp(col_lo, col_hi);
+        }
+    }
+
+    if !any_nonzero {
+        return;
+    }
+
+    // Column transforms in-place on res[j * h .. (j + 1) * h], then add to plane.
+    for j in 0..w {
+        let col = &mut res[j * h..(j + 1) * h];
+        if col[..max_nz_row].iter().all(|&v| v == 0) {
+            continue;
+        }
+        inv_1d(col, col_kind, log2_h, col_clamp);
+        let xx = if flip_lr { w - j - 1 } else { j };
+        let px = p.x + xx;
+        match plane {
+            Samples::Eight(dst) => {
+                for (i, &v) in col.iter().enumerate() {
+                    let yy = if flip_ud { h - i - 1 } else { i };
+                    let idx = (p.y + yy) * p.stride + px;
+                    let r = round2_i64_wide(i64::from(v), 4) as i32;
+                    dst[idx] = (i32::from(dst[idx]).saturating_add(r)).clamp(0, 255) as u8;
+                }
+            }
+            Samples::High(dst) => {
+                let max_v = (1i32 << bd) - 1;
+                for (i, &v) in col.iter().enumerate() {
+                    let yy = if flip_ud { h - i - 1 } else { i };
+                    let idx = (p.y + yy) * p.stride + px;
+                    let r = round2_i64_wide(i64::from(v), 4) as i32;
+                    dst[idx] = (i32::from(dst[idx]).saturating_add(r)).clamp(0, max_v) as u16;
+                }
+            }
+        }
+    }
+}

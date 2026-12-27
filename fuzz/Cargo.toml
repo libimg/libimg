@@ -69,6 +69,3 @@ bench = false
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.dev.package.fabric_av1]
-opt-level = 2

@@ -14,10 +14,9 @@ mod coeff;
 mod ec;
 mod obu;
 mod pred;
-mod tables;
 mod tx;
 
-pub(in crate::avif_codec) use ec::LiveBudget;
+pub(in crate::avif_codec) use super::av1_common::LiveBudget;
 pub(in crate::avif_codec) use obu::{AV1_MAX_DIMENSION, Av1ColorConfig, ChromaFormat};
 
 use coeff::{

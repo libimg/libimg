@@ -8,7 +8,8 @@
 //!   sequences (`mvhd`, `tkhd`, `tref`, `edts`/`elst`, `mdhd`, `hdlr`, `stsd`/`av01`/`auxi`,
 //!   `stts`, `stsc`, `stsz`, `stco`/`co64`), with `CycleGuard` + active-stack cycle rejection
 //!   (`B7`) and AV1 `OBU_SEQUENCE_HEADER` dimension/budget pre-checks before decoding.
-//! - **Decode**: `fabric_av1` (pure Rust, 8/10-bit, `4:2:0`/`4:4:4`/monochrome), converting YUV
+//! - **Decode**: clean-room, pure-Rust, zero-dependency in-house AV1 OBU decoder (`av1_dec`,
+//!   AV1 v1.0.0-errata1; 8/10/12-bit, `4:0:0`/`4:2:0`/`4:2:2`/`4:4:4`, intra & inter), converting YUV
 //!   (Identity/GBR, BT.709, BT.601, BT.2020 NCL, FCC, SMPTE 240M, YCgCo; full & limited range)
 //!   and composing `auxl` alpha items/tracks (straight or premultiplied via `prem`), plus
 //!   uncompressed ISO/IEC 23001-17 `unci` items (8/16-bit `Gray`/`GrayAlpha`/`Rgb`/`Rgba`).
@@ -21,7 +22,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use fabric_av1::{Av1Error, Decoder, Picture, read_av1c};
 use libimg_core::{
     AlphaMode, BitDepth, BudgetKind, ChannelLayout, Cicp, ColorInfo, DecodeCapabilities, ImageSpec,
     ImgError, ImgResult, Orientation, PixelFormat, Primaries, ResourceBudget, SampleType, SeekTier,
@@ -38,11 +38,16 @@ use crate::preflight::{self, has_avis_brand, is_avif_brand};
 use crate::sequence::{ImageFrame, ImageSequence, LoopCount, validate_encode_sequence};
 use crate::{ContainerKind, DecodedImage};
 
+mod av1_common;
+mod av1_dec;
 mod av1_enc;
+mod av1_tables;
 mod avis;
 mod encode;
 mod meta;
 mod unci;
+
+use av1_dec::{Decoder, Picture, read_av1c};
 
 use avis::{
     AVIS_TIMESCALE_MS, ISOBMFF_IDENTITY_MATRIX, MAX_ZERO_DURATION_ELST_LOOPS, decode_avis_tracks,
@@ -295,8 +300,8 @@ fn preflight_avif_input(
 /// `unci` uncompressed items) or the primary/first frame of an animated AVIF (`avis`) under
 /// [`ResourceBudget`].
 ///
-/// Outputs `RGB8`/`RGBA8` for 8-bit AV1 streams, interleaved `U16` (`BitDepth` 10, values
-/// `0..=1023`) `Rgb`/`Rgba` for 10-bit AV1 streams, and interleaved 8- or 16-bit
+/// Outputs `RGB8`/`RGBA8` for 8-bit AV1 streams, interleaved `U16` (`BitDepth` 10 or 12, values
+/// `0..=1023` or `0..=4095`) `Rgb`/`Rgba` for 10/12-bit AV1 streams, and interleaved 8- or 16-bit
 /// `Gray`/`GrayAlpha`/`Rgb`/`Rgba` for `unci` items. When an `avis` container has no `meta`/`pitm`
 /// primary item, frame 0 of its `moov`/`trak` sequence is decoded.
 pub fn decode_avif(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
@@ -698,7 +703,7 @@ fn read_leb128(data: &[u8]) -> Option<(u64, usize)> {
 }
 
 /// Parse `max_frame_width` and `max_frame_height` from an AV1 `OBU_SEQUENCE_HEADER` payload
-/// (AV1 bitstream spec §5.5.1) so oversized frames are rejected before `fabric_av1` allocates.
+/// (AV1 bitstream spec §5.5.1) so oversized frames are rejected before `av1_dec` allocates.
 fn parse_av1_seq_header_dims(payload: &[u8]) -> ImgResult<(u32, u32)> {
     let mut r = BitReader::new(payload);
     let dims = (|| -> Option<(u32, u32)> {
@@ -815,17 +820,6 @@ fn precheck_av1_obus(
     Ok(seq_max_px)
 }
 
-fn map_av1_error(err: Av1Error) -> ImgError {
-    match err {
-        Av1Error::Unsupported(msg) => ImgError::unsupported(format!("AV1 decode: {msg}"), None),
-        Av1Error::TooLarge { width, height } => ImgError::malformed(
-            format!("AV1 frame {width}x{height} exceeds decoder limit"),
-            None,
-        ),
-        other => ImgError::malformed(format!("AV1 decode failed: {other}"), None),
-    }
-}
-
 fn decode_av01_picture(
     src: &[u8],
     meta: &AvifMeta<'_>,
@@ -839,7 +833,7 @@ fn decode_av01_picture(
     let mut high_bd = props.max_pixi_bits.is_some_and(|b| b > 8);
     let mut saw_seq = false;
     if let Some(av1c) = props.av1c {
-        let cfg = read_av1c(av1c).map_err(map_av1_error)?;
+        let cfg = read_av1c(av1c)?;
         if cfg.bit_depth > 8 {
             high_bd = true;
         }
@@ -866,10 +860,10 @@ fn decode_av01_picture(
     }
 
     let mut decoder = match props.av1c {
-        Some(av1c) => Decoder::from_av1c(av1c).map_err(map_av1_error)?,
+        Some(av1c) => Decoder::from_av1c(av1c, budget)?,
         None => Decoder::new(),
     };
-    let mut pics = decoder.decode(&payload).map_err(map_av1_error)?;
+    let mut pics = decoder.decode(&payload, budget, false)?;
     if pics.is_empty() {
         return Err(ImgError::malformed(
             format!("AVIF item {item_id} decoded zero AV1 frames"),
@@ -877,7 +871,7 @@ fn decode_av01_picture(
         ));
     }
     let pic = pics.swap_remove(0);
-    if !matches!(pic.bit_depth, 8 | 10) {
+    if !matches!(pic.bit_depth, 8 | 10 | 12) {
         return Err(ImgError::unsupported(
             format!("unsupported AV1 bit depth {}", pic.bit_depth),
             None,
@@ -1642,7 +1636,7 @@ fn picture_to_alpha(pic: &Picture, full_range: bool) -> RasterSamples {
 
 #[cfg(test)]
 mod tests {
-    use fabric_av1::Samples;
+    use super::av1_dec::Samples;
 
     use super::*;
 

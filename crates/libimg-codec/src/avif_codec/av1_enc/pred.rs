@@ -2,7 +2,7 @@
 //! `SMOOTH_H`, `PAETH`), §7.11.5 Chroma-from-Luma (`UV_CFL_PRED`), and fast
 //! SAD / 4×4 Hadamard SATD distortion metrics.
 
-use super::tables;
+use super::super::av1_common::smooth_weights;
 use super::tx::TxType;
 
 /// Stride of the per-superblock reconstruction scratch buffer (`1` border + `64` samples).
@@ -177,16 +177,6 @@ impl IntraEdges {
             }
             (false, false) => 1u16 << (self.bit_depth - 1),
         }
-    }
-}
-
-#[inline]
-fn smooth_weights(log2_n: usize) -> &'static [u8] {
-    match log2_n {
-        2 => &tables::SM_WEIGHTS_4,
-        3 => &tables::SM_WEIGHTS_8,
-        4 => &tables::SM_WEIGHTS_16,
-        _ => &tables::SM_WEIGHTS_32,
     }
 }
 
