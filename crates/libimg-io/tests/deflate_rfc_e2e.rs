@@ -1146,3 +1146,175 @@ fn bounded_into_budget_and_api_contracts() {
         assert!(seen.insert(msg), "duplicate error message for {err:?}");
     }
 }
+
+#[test]
+fn adler32_and_crc32_simd_and_batch_boundaries_match_reference() {
+    fn ref_adler32(data: &[u8]) -> u32 {
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        (s2 << 16) | s1
+    }
+    fn ref_crc32(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    let mut rng = SplitMix64::new(0xC0DE_1950);
+    let mut rand_buf = vec![0u8; 11_105];
+    for b in &mut rand_buf {
+        *b = rng.next_u64() as u8;
+    }
+    let ff_buf = vec![0xFFu8; 11_105];
+    let mut lens: Vec<usize> = (0..=400).collect();
+    lens.extend([735, 736, 737, 5_551, 5_552, 5_553, 11_104, 11_105]);
+
+    for &len in &lens {
+        for data in [&rand_buf[..len], &ff_buf[..len]] {
+            let ea = ref_adler32(data);
+            assert_eq!(adler32(data), ea, "adler len={len}");
+            for simd in [false, true] {
+                let mut h = Adler32::new();
+                let mid = len / 3;
+                h.update_with_simd(&data[..mid], simd);
+                h.update_with_simd(&data[mid..], simd);
+                assert_eq!(h.finalize(), ea, "adler simd={simd} len={len}");
+            }
+
+            let ec = ref_crc32(data);
+            assert_eq!(crc32(data), ec, "crc len={len}");
+            for simd in [false, true] {
+                let mid = len / 3;
+                let mut c1 = Crc32::new();
+                let mut c2 = Crc32::new();
+                c1.update_with_simd(&data[..mid], simd);
+                c2.update_with_simd(&data[mid..], simd);
+                let mut combined = c1;
+                combined.combine(&c2);
+                assert_eq!(combined.finalize(), ec, "crc combine simd={simd} len={len}");
+                c1.update_with_simd(&data[mid..], simd);
+                assert_eq!(c1.finalize(), ec, "crc stream simd={simd} len={len}");
+            }
+        }
+    }
+}
+
+#[test]
+fn decompressor_compact_fast_transition_and_simd_reset_parity() {
+    let mut rng = SplitMix64::new(0xDEF1_A7E2);
+
+    // Build payloads covering: tiny (< 1024 B compressed, compact loop), RLE dist 1..=32 + 32768,
+    // skewed low-entropy literals (2- and 3-literal 12-bit fusion), and high-entropy (> 1024 B).
+    let mut rle = Vec::new();
+    for dist in 1usize..=32 {
+        let pat: Vec<u8> = (0..dist).map(|i| (i * 17 + dist) as u8).collect();
+        for _ in 0..(300 / dist + 2) {
+            rle.extend_from_slice(&pat);
+        }
+    }
+    let mut far = vec![0u8; MAX_WINDOW_SIZE];
+    for b in &mut far {
+        *b = (rng.next_u64() & 0x3F) as u8;
+    }
+    let copy_head = far[..512].to_vec();
+    far.extend_from_slice(&copy_head);
+
+    let mut skewed = Vec::with_capacity(24_000);
+    for _ in 0..24_000 {
+        let r = rng.next_u64() & 0xFF;
+        skewed.push(if r < 140 {
+            0
+        } else if r < 200 {
+            1
+        } else if r < 230 {
+            2
+        } else {
+            r as u8
+        });
+    }
+    let tiny = b"compact-loop-payload-".repeat(16);
+
+    let mut dec = Decompressor::new_zlib().with_simd_enabled(true);
+    assert_eq!(dec.simd_enabled(), cfg!(feature = "simd"));
+
+    for (name, payload) in [
+        ("tiny", tiny.as_slice()),
+        ("rle", rle.as_slice()),
+        ("far", far.as_slice()),
+        ("skewed", skewed.as_slice()),
+    ] {
+        let z = compress_zlib(payload, CompressionLevel::Default);
+        for simd in [false, true] {
+            dec.set_simd_enabled(simd);
+            for &chunk_sz in &[1usize, 32, 256, 512, z.len().max(1)] {
+                dec.reset();
+                assert_eq!(dec.simd_enabled(), cfg!(feature = "simd") && simd);
+                let mut out = vec![0u8; payload.len() + 512];
+                let (mut ip, mut op) = (0usize, 0usize);
+                while !dec.is_done() {
+                    let end = (ip + chunk_sz).min(z.len());
+                    let eof = end == z.len();
+                    let (used, prod) = dec
+                        .read(&z[ip..end], &mut out, op, eof)
+                        .unwrap_or_else(|e| panic!("{name} simd={simd} chunk={chunk_sz}: {e}"));
+                    assert!(used > 0 || prod > 0 || dec.is_done());
+                    ip += used;
+                    op += prod;
+                }
+                assert_eq!(ip, z.len(), "{name} simd={simd} chunk={chunk_sz} consumed");
+                assert_eq!(&out[..op], payload, "{name} simd={simd} chunk={chunk_sz}");
+            }
+
+            // Flipping the trailing Adler-32 byte must fail with ChecksumMismatch.
+            let mut bad = z.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            dec.reset();
+            let mut out = vec![0u8; payload.len() + 512];
+            assert_eq!(
+                dec.read(&bad, &mut out, 0, true),
+                Err(DeflateError::ChecksumMismatch),
+                "{name} simd={simd} bad adler"
+            );
+        }
+    }
+
+    // Malformed BTYPE=3 and fixed-Huffman distance > out.len() rejected on both paths.
+    for simd in [false, true] {
+        let mut raw = Decompressor::new_deflate().with_simd_enabled(simd);
+        let mut out = vec![0u8; 1024];
+        assert_eq!(
+            raw.read(&[0b111, 0, 0, 0, 0, 0, 0, 0, 0], &mut out, 0, true),
+            Err(DeflateError::InvalidBlockType)
+        );
+        // BFINAL=1, BTYPE=1 (fixed), sym 257 (7-bit code 0000001 -> reversed 0b100_0000), dist 0
+        // (5-bit 00000 -> distance 1 > op 0), padded with > 8 bytes to enter the fast/compact loop.
+        let mut b = Bits::default();
+        b.put(1, 1);
+        b.put(1, 2);
+        b.put(0b100_0000, 7);
+        b.put(0, 5);
+        b.put(0, 7);
+        let mut stream = b.finish();
+        for pad in [16usize, 1200] {
+            stream.resize(pad, 0);
+            raw.reset();
+            assert_eq!(
+                raw.read(&stream, &mut out, 0, true),
+                Err(DeflateError::DistanceTooFarBack),
+                "simd={simd} pad={pad}"
+            );
+        }
+    }
+}

@@ -834,3 +834,128 @@ pub fn bayer_mhc_develop_row_rgba_f32_bytes(
     }
     scalar::bayer_mhc_develop_row_rgba_f32_bytes(rows, dst, phase, matrix, clamp_output);
 }
+
+/// Update a running RFC 1950 Adler-32 digest `(s2 << 16) | s1` with `data`.
+///
+/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+/// Both incoming 16-bit halves are reduced modulo `65,521` before accumulation.
+#[inline]
+pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::png_kernels::adler32_update_avx2(adler, data) };
+        }
+    }
+    scalar::adler32_update(adler, data)
+}
+
+/// Update a running RFC 1952 / ISO 3309 (IEEE 802.3) CRC-32 digest with `data`.
+///
+/// Dispatches to 4-way carryless-multiplication folding (`AVX+PCLMULQDQ+SSE4.1`, then
+/// `PCLMULQDQ+SSE4.1`) on `x86_64` when available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if data.len() >= 64
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+        {
+            if std::arch::is_x86_feature_detected!("avx") {
+                // SAFETY: AVX, PCLMULQDQ, and SSE4.1 runtime availability checked above.
+                return unsafe { x86_64::png_kernels::crc32_update_pclmul_avx(crc, data) };
+            }
+            // SAFETY: PCLMULQDQ and SSE4.1 runtime availability checked above.
+            return unsafe { x86_64::png_kernels::crc32_update_pclmul(crc, data) };
+        }
+    }
+    scalar::crc32_update(crc, data)
+}
+
+/// Convert big-endian `u16` sample pairs in `buf` to native endianness in place, leaving any
+/// trailing odd byte untouched.
+///
+/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn swap_u16_be_ne(buf: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::png_kernels::swap_u16_be_ne_avx2(buf) };
+            return;
+        }
+    }
+    scalar::swap_u16_be_ne(buf);
+}
+
+/// Unfilter an ISO/IEC 15948 PNG `Sub` scanline in place (no-op when `bpp == 0`).
+///
+/// Dispatches to AVX2 prefix-sum kernels for `bpp` in `{3, 4, 6, 8}` on `x86_64` when
+/// available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn png_unfilter_sub(row: &mut [u8], bpp: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if matches!(bpp, 3 | 4 | 6 | 8) && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::png_kernels::unfilter_sub_avx2(row, bpp) };
+            return;
+        }
+    }
+    scalar::png_unfilter_sub(row, bpp);
+}
+
+/// Unfilter an ISO/IEC 15948 PNG `Up` scanline in place over `row.len().min(prev.len())` bytes.
+///
+/// Dispatches to AVX2 on `x86_64` when available and falls back to [`scalar`] otherwise.
+#[inline]
+pub fn png_unfilter_up(row: &mut [u8], prev: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::png_kernels::unfilter_up_avx2(row, prev) };
+            return;
+        }
+    }
+    scalar::png_unfilter_up(row, prev);
+}
+
+/// Unfilter an ISO/IEC 15948 PNG `Average` scanline in place over `row.len().min(prev.len())`
+/// bytes (no-op when `bpp == 0`).
+///
+/// Dispatches to AVX2 for `bpp` in `{3, 4, 6, 8}` on `x86_64` when available and falls back to
+/// [`scalar`] otherwise.
+#[inline]
+pub fn png_unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if matches!(bpp, 3 | 4 | 6 | 8) && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::png_kernels::unfilter_avg_avx2(row, prev, bpp) };
+            return;
+        }
+    }
+    scalar::png_unfilter_avg(row, prev, bpp);
+}
+
+/// Unfilter an ISO/IEC 15948 PNG `Paeth` scanline in place over `row.len().min(prev.len())`
+/// bytes with exact tie-breaking (`a`, then `b`, then `c`; no-op when `bpp == 0`).
+///
+/// Dispatches to AVX2 for `bpp` in `{3, 4, 6, 8}` on `x86_64` when available and falls back to
+/// [`scalar`] otherwise.
+#[inline]
+pub fn png_unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if matches!(bpp, 3 | 4 | 6 | 8) && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::png_kernels::unfilter_paeth_avx2(row, prev, bpp) };
+            return;
+        }
+    }
+    scalar::png_unfilter_paeth(row, prev, bpp);
+}

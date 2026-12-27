@@ -12,7 +12,7 @@ use libimg_core::{
     ResourceBudget, SampleType,
 };
 use libimg_hal::CpuBackend;
-use libimg_ir::OpChain;
+use libimg_ir::{CompiledStage, OpChain};
 use libimg_ops::spatial::{MAX_STACK_TAPS, resolve_border_coord};
 use libimg_ops::{
     BorderMode, ResampleFilter, ResampleTable, SpatialOp, ZERO_TAP_INDEX, gaussian_kernel_1d,
@@ -246,6 +246,7 @@ impl StreamPipeline {
         sink: &mut S,
     ) -> ImgResult<StreamReport> {
         let mut decoder = open_stream_decoder(reader, &self.budget)?;
+        decoder.set_simd_enabled(self.simd_enabled());
         self.execute_row_decoder(&mut decoder, sink)
     }
 
@@ -256,6 +257,7 @@ impl StreamPipeline {
         sink: &mut S,
     ) -> ImgResult<StreamReport> {
         let mut decoder = open_seekable_stream_decoder(reader, &self.budget)?;
+        decoder.set_simd_enabled(self.simd_enabled());
         self.execute_row_decoder(&mut decoder, sink)
     }
 
@@ -467,26 +469,64 @@ impl StreamPipeline {
         let min_needed = run.base_row_scratches.saturating_add(row_f32_bytes);
         self.budget.check_alloc_bytes(min_needed)?;
 
-        let avail_for_strip = self
-            .budget
-            .max_live_bytes
-            .saturating_sub(run.base_row_scratches);
-        let max_affordable_rows =
-            u32::try_from((avail_for_strip / row_f32_bytes.max(1)).max(1)).unwrap_or(u32::MAX);
-        let strip_rows = self
-            .config
-            .strip_rows
-            .min(run.input_spec.height)
-            .min(max_affordable_rows)
-            .max(1);
-        let strip_f32_bytes = u64::from(strip_rows).saturating_mul(row_f32_bytes);
-        let peak_bytes = run.base_row_scratches.saturating_add(strip_f32_bytes);
+        // Pointwise chains have no vertical dependency: process interleaved U8 RGB/RGBA rows in
+        // L1-resident 512-pixel (`8 KiB`) spans (and all other formats in a single reused row)
+        // instead of cycling through a multi-MiB `strip_rows * w` `f32` buffer.
+        const SPAN_PX: usize = 512;
+        let fast_u8_bpp = |spec: &ImageSpec| -> Option<usize> {
+            if spec.format.is_planar || spec.format.sample_type != SampleType::U8 {
+                return None;
+            }
+            match spec.format.layout {
+                ChannelLayout::Rgb => Some(3),
+                ChannelLayout::Rgba => Some(4),
+                _ => None,
+            }
+        };
+        let span_bpps = fast_u8_bpp(run.input_spec).zip(fast_u8_bpp(run.output_spec));
+        let total_px = (w as u64).saturating_mul(u64::from(run.input_spec.height));
+        let single_affine = match (pre.stages(), post.stages()) {
+            ([CompiledStage::Affine4x4 { matrix, bias }], [])
+            | ([], [CompiledStage::Affine4x4 { matrix, bias }]) => Some((*matrix, *bias)),
+            _ => None,
+        };
+        let lut_size = std::mem::size_of::<AffineRgb8Lut>() as u64;
+        let affine_rgb8_lut = if !self.simd_enabled()
+            && span_bpps == Some((3, 3))
+            && total_px >= 4096
+            && self
+                .budget
+                .check_alloc_bytes(run.base_row_scratches.saturating_add(lut_size))
+                .is_ok()
+            && let Some((matrix, bias)) = single_affine
+        {
+            Some(Box::new(AffineRgb8Lut::new(&matrix, &bias)))
+        } else {
+            None
+        };
+        let scratch_px = if affine_rgb8_lut.is_some() {
+            0
+        } else if span_bpps.is_some() {
+            w.min(SPAN_PX)
+        } else {
+            w
+        };
+        let lut_bytes = if affine_rgb8_lut.is_some() {
+            lut_size
+        } else {
+            0
+        };
+        let peak_bytes = run
+            .base_row_scratches
+            .saturating_add((scratch_px as u64).saturating_mul(16))
+            .saturating_add(lut_bytes);
         self.budget.check_alloc_bytes(peak_bytes)?;
+        let strip_rows = self.config.strip_rows.min(run.input_spec.height).max(1);
 
         sink.begin(run.output_spec, &self.budget)?;
         let mut raw_row = vec![0u8; run.in_row_bytes];
         let mut out_row = vec![0u8; run.out_row_bytes];
-        let mut strip_rgba = vec![[0.0f32; 4]; (strip_rows as usize) * w];
+        let mut row_rgba = vec![[0.0f32; 4]; scratch_px];
 
         let mut rows_processed = 0u64;
         let mut y_base = 0u32;
@@ -502,18 +542,48 @@ impl StreamPipeline {
                         rows_processed,
                     ));
                 }
-                let row_slice = &mut strip_rgba[local_y * w..(local_y + 1) * w];
-                decode_stream_row(&self.backend, run.input_spec, &raw_row, row_slice)?;
                 let y = y_base + (local_y as u32);
-                if !pre.stages().is_empty() {
-                    self.backend
-                        .eval_opchain_span_inplace(&pre, y, 0, row_slice);
+                if let Some(lut) = affine_rgb8_lut.as_deref() {
+                    lut.apply_row(&raw_row, &mut out_row);
+                } else if let Some((in_bpp, out_bpp)) = span_bpps {
+                    let mut x = 0usize;
+                    while x < w {
+                        let n = (w - x).min(SPAN_PX);
+                        let span = &mut row_rgba[..n];
+                        let src = &raw_row[x * in_bpp..(x + n) * in_bpp];
+                        if in_bpp == 3 {
+                            self.backend.rgb_u8_to_rgba_f32(src, span);
+                        } else {
+                            self.backend.rgba_u8_to_f32(src, span);
+                        }
+                        if !pre.stages().is_empty() {
+                            self.backend
+                                .eval_opchain_span_inplace(&pre, y, x as u32, span);
+                        }
+                        if !post.stages().is_empty() {
+                            self.backend
+                                .eval_opchain_span_inplace(&post, y, x as u32, span);
+                        }
+                        let dst = &mut out_row[x * out_bpp..(x + n) * out_bpp];
+                        if out_bpp == 3 {
+                            self.backend.rgba_f32_to_rgb_u8(span, dst);
+                        } else {
+                            self.backend.rgba_f32_to_u8(span, dst);
+                        }
+                        x += n;
+                    }
+                } else {
+                    decode_stream_row(&self.backend, run.input_spec, &raw_row, &mut row_rgba)?;
+                    if !pre.stages().is_empty() {
+                        self.backend
+                            .eval_opchain_span_inplace(&pre, y, 0, &mut row_rgba);
+                    }
+                    if !post.stages().is_empty() {
+                        self.backend
+                            .eval_opchain_span_inplace(&post, y, 0, &mut row_rgba);
+                    }
+                    encode_stream_row(&self.backend, run.output_spec, &row_rgba, &mut out_row)?;
                 }
-                if !post.stages().is_empty() {
-                    self.backend
-                        .eval_opchain_span_inplace(&post, y, 0, row_slice);
-                }
-                encode_stream_row(&self.backend, run.output_spec, row_slice, &mut out_row)?;
                 sink.write_row(y, &out_row)?;
                 rows_processed += 1;
             }
@@ -1013,6 +1083,66 @@ impl StreamPipeline {
             strip_rows_used: ring_len as u32,
             temp_disk_bytes: 0,
         })
+    }
+}
+
+/// Bit-exact fused `RGB8 -> Affine4x4 -> RGB8` LUT (`12 KiB`) for scalar streaming.
+///
+/// Preserves the exact IEEE-754 evaluation order of `rgb_u8_to_rgba_f32` +
+/// `CompiledStage::Affine4x4` + `rgba_f32_to_rgb_u8` (`(((m0*r + m1*g) + m2*b) + m3*1.0) + bias`)
+/// while eliminating the intermediate `[[f32; 4]]` buffer and per-pixel matrix multiplies.
+#[repr(align(16))]
+struct AffineRgb8Lut {
+    r: [[f32; 4]; 256],
+    g: [[f32; 4]; 256],
+    b: [[f32; 4]; 256],
+    m3: [f32; 4],
+    bias: [f32; 4],
+}
+
+impl AffineRgb8Lut {
+    fn new(matrix: &[[f32; 4]; 4], bias: &[f32; 4]) -> Self {
+        let mut r = [[0.0f32; 4]; 256];
+        let mut g = [[0.0f32; 4]; 256];
+        let mut b = [[0.0f32; 4]; 256];
+        for i in 0..256 {
+            let v = (i as f32) / 255.0;
+            for c in 0..4 {
+                r[i][c] = matrix[c][0] * v;
+                g[i][c] = matrix[c][1] * v;
+                b[i][c] = matrix[c][2] * v;
+            }
+        }
+        Self {
+            r,
+            g,
+            b,
+            m3: [matrix[0][3], matrix[1][3], matrix[2][3], matrix[3][3]],
+            bias: *bias,
+        }
+    }
+
+    #[inline(never)]
+    fn apply_row(&self, src: &[u8], dst: &mut [u8]) {
+        const HALF_MINUS_ULP: f32 = f32::from_bits(0x3eff_ffff);
+        let m3 = self.m3;
+        let bias = self.bias;
+        let (sc, _) = src.as_chunks::<3>();
+        let (dc, _) = dst.as_chunks_mut::<3>();
+        for (inp, out) in sc.iter().zip(dc.iter_mut()) {
+            let rv = self.r[inp[0] as usize];
+            let gv = self.g[inp[1] as usize];
+            let bv = self.b[inp[2] as usize];
+            for c in 0..3 {
+                let v = (((rv[c] + gv[c]) + bv[c]) + m3[c]) + bias[c];
+                let clamped = if v > 0.0 {
+                    if v < 1.0 { v } else { 1.0 }
+                } else {
+                    0.0
+                };
+                out[c] = (clamped * 255.0 + HALF_MINUS_ULP) as u8;
+            }
+        }
     }
 }
 

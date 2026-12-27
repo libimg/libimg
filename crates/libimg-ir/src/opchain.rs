@@ -503,6 +503,20 @@ impl CompiledOpChain {
         if self.stages.is_empty() || rgba.is_empty() {
             return;
         }
+        if let [CompiledStage::Affine4x4 { matrix, bias }] = self.stages.as_slice() {
+            let m = *matrix;
+            let b = *bias;
+            for px in rgba.iter_mut() {
+                let x = *px;
+                *px = [
+                    m[0][0] * x[0] + m[0][1] * x[1] + m[0][2] * x[2] + m[0][3] * x[3] + b[0],
+                    m[1][0] * x[0] + m[1][1] * x[1] + m[1][2] * x[2] + m[1][3] * x[3] + b[1],
+                    m[2][0] * x[0] + m[2][1] * x[1] + m[2][2] * x[2] + m[2][3] * x[3] + b[2],
+                    m[3][0] * x[0] + m[3][1] * x[1] + m[3][2] * x[2] + m[3][3] * x[3] + b[3],
+                ];
+            }
+            return;
+        }
         let mut offset = 0usize;
         while offset + 8 <= rgba.len() {
             let mut chunk = [

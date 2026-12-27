@@ -539,6 +539,21 @@ pub enum StreamRowDecoder<R: Read> {
     _Disabled(std::convert::Infallible, std::marker::PhantomData<R>),
 }
 
+impl<R: Read> StreamRowDecoder<R> {
+    /// Enable or disable opt-in isolated `libimg-simd` dispatch for supported streaming decoders
+    /// (currently PNG when `libimg-codec/simd` is enabled; off by default).
+    #[inline]
+    pub fn set_simd_enabled(&mut self, enabled: bool) {
+        #[cfg(feature = "png")]
+        match self {
+            Self::Png(d) => d.set_simd_enabled(enabled),
+            #[cfg(any(feature = "pnm", feature = "qoi", feature = "farbfeld"))]
+            _ => {}
+        }
+        let _ = enabled;
+    }
+}
+
 impl<R: Read> RowDecoder for StreamRowDecoder<R> {
     fn spec(&self) -> &ImageSpec {
         match self {
@@ -649,6 +664,19 @@ pub enum SeekableStreamRowDecoder<R: Read + Seek> {
     Sequential(Box<StreamRowDecoder<R>>),
     #[cfg(feature = "tiff")]
     Tiff(Box<TiffStripDecoder<R>>),
+}
+
+impl<R: Read + Seek> SeekableStreamRowDecoder<R> {
+    /// Enable or disable opt-in isolated `libimg-simd` dispatch for supported streaming decoders
+    /// (currently PNG when `libimg-codec/simd` is enabled; off by default).
+    #[inline]
+    pub fn set_simd_enabled(&mut self, enabled: bool) {
+        match self {
+            Self::Sequential(d) => d.set_simd_enabled(enabled),
+            #[cfg(feature = "tiff")]
+            Self::Tiff(_) => {}
+        }
+    }
 }
 
 impl<R: Read + Seek> RowDecoder for SeekableStreamRowDecoder<R> {
@@ -802,7 +830,7 @@ impl<R: Read> PngRowDecoder<R> {
         rest: R,
         budget: &ResourceBudget,
     ) -> ImgResult<Self> {
-        use crate::png_codec::{PngReader, PngReaderOptions, STREAM_ZBUF_CAP};
+        use crate::png_codec::{PngReader, PngReaderOptions, zbuf_cap_for_budget};
 
         let icc = crate::png_codec::extract_png_iccp_bounded_prefix(&head, is_complete, budget)?;
         let head_exif_prior = icc.as_ref().map_or(0u64, |b| b.len() as u64);
@@ -827,7 +855,8 @@ impl<R: Read> PngRowDecoder<R> {
             PngReaderOptions {
                 capture_iccp: icc.is_none() && !is_complete,
                 capture_exif: head_exif.is_none() && !is_complete,
-                zbuf_cap: STREAM_ZBUF_CAP,
+                zbuf_cap: zbuf_cap_for_budget(budget),
+                simd_enabled: false,
             },
         )
         .map_err(|err| {
@@ -923,6 +952,13 @@ impl<R: Read> PngRowDecoder<R> {
             rows_read: 0,
             finished: false,
         })
+    }
+
+    /// Enable or disable opt-in isolated `libimg-simd` kernels for PNG CRC-32, Adler-32, row
+    /// unfiltering, and 16-bit BE→NE swapping (clamped to `false` without `libimg-codec/simd`).
+    #[inline]
+    pub fn set_simd_enabled(&mut self, enabled: bool) {
+        self.reader.set_simd_enabled(enabled);
     }
 
     fn bytes_read(&self) -> u64 {

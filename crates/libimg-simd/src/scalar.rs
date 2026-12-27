@@ -749,3 +749,156 @@ pub fn bayer_mhc_develop_row_rgba_f32_bytes(
         out[12..16].copy_from_slice(&px[3].to_ne_bytes());
     }
 }
+
+const ADLER_MOD: u32 = 65_521;
+const ADLER_NMAX: usize = 5_552;
+const CRC32_POLY: u32 = 0xEDB8_8320;
+
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ CRC32_POLY
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = make_crc32_table();
+
+/// Update a running RFC 1950 Adler-32 digest `(s2 << 16) | s1` with `data` (scalar fallback).
+///
+/// Reduces both incoming 16-bit halves modulo `65,521` so arbitrary caller-supplied digests cannot
+/// overflow the `NMAX = 5,552` deferred-modulo accumulator.
+#[inline]
+pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
+    let mut s1 = (adler & 0xFFFF) % ADLER_MOD;
+    let mut s2 = (adler >> 16) % ADLER_MOD;
+    for chunk in data.chunks(ADLER_NMAX) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= ADLER_MOD;
+        s2 %= ADLER_MOD;
+    }
+    (s2 << 16) | s1
+}
+
+/// Update a running RFC 1952 / ISO 3309 (IEEE 802.3) CRC-32 digest with `data` (scalar fallback).
+#[inline]
+pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut state = !crc;
+    for &b in data {
+        state = (state >> 8) ^ CRC32_TABLE[((state as u8) ^ b) as usize];
+    }
+    !state
+}
+
+/// Convert big-endian `u16` sample pairs in `buf` to native endianness in place (scalar fallback).
+///
+/// Any trailing odd byte is left untouched.
+#[inline]
+pub fn swap_u16_be_ne(buf: &mut [u8]) {
+    #[cfg(target_endian = "little")]
+    {
+        let (chunks, rem) = buf.as_chunks_mut::<8>();
+        for chunk in chunks {
+            let v = u64::from_ne_bytes(*chunk);
+            let swapped = ((v & 0x00FF_00FF_00FF_00FF) << 8) | ((v & 0xFF00_FF00_FF00_FF00) >> 8);
+            *chunk = swapped.to_ne_bytes();
+        }
+        for pair in rem.as_chunks_mut::<2>().0 {
+            pair.swap(0, 1);
+        }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let _ = buf;
+    }
+}
+
+/// ISO/IEC 15948 §9.4 Paeth predictor with exact tie-breaking (`a`, then `b`, then `c`).
+#[inline(always)]
+pub(crate) fn paeth_predict(a: u8, b: u8, c: u8) -> u8 {
+    let ai = i16::from(a);
+    let bi = i16::from(b);
+    let ci = i16::from(c);
+    let da = bi - ci;
+    let db = ai - ci;
+    let pa = da.abs();
+    let pb = db.abs();
+    let pc = (da + db).abs();
+    let mut out = c;
+    let mut best = pc;
+    if pb <= best {
+        out = b;
+        best = pb;
+    }
+    if pa <= best {
+        out = a;
+    }
+    out
+}
+
+/// Unfilter a PNG `Sub` scanline in place (scalar fallback). No-op when `bpp == 0`.
+#[inline]
+pub fn png_unfilter_sub(row: &mut [u8], bpp: usize) {
+    if bpp == 0 {
+        return;
+    }
+    for i in bpp..row.len() {
+        row[i] = row[i].wrapping_add(row[i - bpp]);
+    }
+}
+
+/// Unfilter a PNG `Up` scanline in place over `row.len().min(prev.len())` bytes (scalar fallback).
+#[inline]
+pub fn png_unfilter_up(row: &mut [u8], prev: &[u8]) {
+    for (cur, &above) in row.iter_mut().zip(prev.iter()) {
+        *cur = cur.wrapping_add(above);
+    }
+}
+
+/// Unfilter a PNG `Average` scanline in place over `row.len().min(prev.len())` bytes
+/// (scalar fallback). No-op when `bpp == 0`.
+#[inline]
+pub fn png_unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
+    if bpp == 0 {
+        return;
+    }
+    let n = row.len().min(prev.len());
+    for i in 0..n {
+        let a = if i >= bpp { row[i - bpp] } else { 0 };
+        let avg = ((u16::from(a) + u16::from(prev[i])) >> 1) as u8;
+        row[i] = row[i].wrapping_add(avg);
+    }
+}
+
+/// Unfilter a PNG `Paeth` scanline in place over `row.len().min(prev.len())` bytes
+/// (scalar fallback). No-op when `bpp == 0`.
+#[inline]
+pub fn png_unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
+    if bpp == 0 {
+        return;
+    }
+    let n = row.len().min(prev.len());
+    for i in 0..n {
+        let (a, c) = if i >= bpp {
+            (row[i - bpp], prev[i - bpp])
+        } else {
+            (0, 0)
+        };
+        row[i] = row[i].wrapping_add(paeth_predict(a, prev[i], c));
+    }
+}

@@ -9,7 +9,7 @@ use libimg_io::deflate::{Crc32, Decompressor, MAX_WINDOW_SIZE};
 use crate::sequence::{FrameBlend, FrameDisposal, check_frame_rect};
 
 use super::filter::{
-    ADAM7_PASSES, RowExpander, adam7_pass_dims, scatter_adam7_row, swap_u16_be_ne,
+    ADAM7_PASSES, RowExpander, adam7_pass_dims, scatter_adam7_row, swap_u16_be_ne_with_simd,
     unfilter_first_row, unfilter_row,
 };
 use super::{
@@ -19,8 +19,14 @@ use super::{
 
 /// Sliding-window zlib output buffer cap for bounded-memory row streaming (32 KiB window + 32 KiB).
 pub(crate) const STREAM_ZBUF_CAP: usize = 64 * 1024;
-/// Sliding-window zlib output buffer cap for in-memory full-frame decode (amortizes 32 KiB slides).
-pub(super) const SLICE_ZBUF_CAP: usize = 128 * 1024;
+/// Sliding-window zlib output buffer cap for medium budgets (amortizes 32 KiB slides).
+pub(crate) const SLICE_ZBUF_CAP: usize = 128 * 1024;
+/// Sliding-window zlib output buffer cap when `max_live_bytes >= 2 MiB` (cuts 32 KiB slide
+/// traffic to ~14% while staying inside L2 cache).
+pub(crate) const LARGE_ZBUF_CAP: usize = 256 * 1024;
+/// Matches `libimg_io::deflate`'s fast-loop output headroom so the final scanline bytes stay on
+/// the fast inflate path instead of falling back to the byte-at-a-time state machine.
+const ZBUF_FAST_HEADROOM: usize = 320;
 
 /// Configuration for [`PngReader::read_info`].
 #[derive(Clone, Copy)]
@@ -31,6 +37,9 @@ pub(crate) struct PngReaderOptions {
     pub(crate) capture_exif: bool,
     /// Maximum sliding-window zlib buffer size in bytes (clamped to `>= STREAM_ZBUF_CAP`).
     pub(crate) zbuf_cap: usize,
+    /// Enable opt-in isolated `libimg-simd` kernels for CRC-32, Adler-32, row unfiltering, and
+    /// 16-bit BE→NE swapping (clamped to `false` when compiled without the `simd` feature).
+    pub(crate) simd_enabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -63,10 +72,11 @@ struct ChunkIo<R: BufRead> {
     non_data_chunks: u32,
     metadata_bytes: u64,
     pending: Option<ChunkHeader>,
+    simd_enabled: bool,
 }
 
 impl<R: BufRead> ChunkIo<R> {
-    fn new(reader: R, budget: ResourceBudget) -> Self {
+    fn new(reader: R, budget: ResourceBudget, simd_enabled: bool) -> Self {
         Self {
             reader,
             pos: 0,
@@ -74,6 +84,7 @@ impl<R: BufRead> ChunkIo<R> {
             non_data_chunks: 0,
             metadata_bytes: 0,
             pending: None,
+            simd_enabled: cfg!(feature = "simd") && simd_enabled,
         }
     }
 
@@ -163,7 +174,7 @@ impl<R: BufRead> ChunkIo<R> {
         self.read_exact(dst)?;
         let mut crc = Crc32::new();
         crc.update(&hdr.ctype);
-        crc.update(dst);
+        crc.update_with_simd(dst, self.simd_enabled);
         self.verify_crc(&crc, hdr)
     }
 
@@ -181,7 +192,7 @@ impl<R: BufRead> ChunkIo<R> {
                 ));
             }
             let take = avail.len().min(rem as usize);
-            crc.update(&avail[..take]);
+            crc.update_with_simd(&avail[..take], self.simd_enabled);
             self.reader.consume(take);
             self.pos = self.pos.saturating_add(take as u64);
             rem -= take as u32;
@@ -354,6 +365,7 @@ struct ZlibFrameStream {
 }
 
 impl ZlibFrameStream {
+    #[inline]
     fn new(zbuf_cap: usize) -> Self {
         Self {
             kind: DataKind::Idat,
@@ -390,14 +402,19 @@ impl ZlibFrameStream {
     }
 
     fn ensure_zbuf(&mut self) {
-        let want = if self.expected <= self.zbuf_cap as u64 {
-            (self.expected as usize).max(1)
-        } else {
-            self.zbuf_cap
-        };
+        let want = self
+            .expected
+            .saturating_add(ZBUF_FAST_HEADROOM as u64)
+            .min(self.zbuf_cap as u64) as usize;
+        let want = want.max(1);
         if self.zbuf.len() < want {
             self.zbuf.resize(want, 0);
         }
+    }
+
+    #[inline]
+    fn peek_byte(&self) -> Option<u8> {
+        (self.zpos < self.zlen).then(|| self.zbuf[self.zpos])
     }
 
     fn advance_data_chunk<R: BufRead>(
@@ -440,12 +457,18 @@ impl ZlibFrameStream {
         if self.dec.is_done() {
             return Ok(0);
         }
+        if self.produced > self.expected {
+            return Err(ImgError::malformed(
+                "PNG zlib stream contains extra decompressed bytes",
+                Some(io.pos),
+            ));
+        }
         self.ensure_zbuf();
 
         let rem_expected = self.expected - self.produced;
         if self.zlen > MAX_WINDOW_SIZE
             && (self.zlen == self.zbuf.len()
-                || (self.zbuf.len() - self.zlen < 290 && rem_expected >= 290))
+                || (self.zbuf.len() - self.zlen < ZBUF_FAST_HEADROOM && rem_expected > 0))
         {
             let drop = self.zlen - MAX_WINDOW_SIZE;
             self.zbuf.copy_within(drop..self.zlen, 0);
@@ -453,8 +476,13 @@ impl ZlibFrameStream {
             self.zpos = MAX_WINDOW_SIZE;
         }
 
-        let max_room =
-            (self.zbuf.len() - self.zlen).min(usize::try_from(rem_expected).unwrap_or(usize::MAX));
+        let want_room = if rem_expected == 0 {
+            0
+        } else {
+            usize::try_from(rem_expected.saturating_add(ZBUF_FAST_HEADROOM as u64))
+                .unwrap_or(usize::MAX)
+        };
+        let max_room = (self.zbuf.len() - self.zlen).min(want_room);
         let out_end = self.zlen + max_room;
 
         if self.dec.has_pending_output() {
@@ -475,7 +503,9 @@ impl ZlibFrameStream {
                 })?;
             self.zlen += prod;
             self.produced += prod as u64;
-            if self.produced == self.expected && self.dec.needs_output() {
+            if self.produced > self.expected
+                || (self.produced == self.expected && self.dec.needs_output())
+            {
                 return Err(ImgError::malformed(
                     "PNG zlib stream contains extra decompressed bytes",
                     Some(io.pos),
@@ -500,7 +530,9 @@ impl ZlibFrameStream {
                     })?;
                 self.zlen += prod;
                 self.produced += prod as u64;
-                if self.produced == self.expected && self.dec.needs_output() {
+                if self.produced > self.expected
+                    || (self.produced == self.expected && self.dec.needs_output())
+                {
                     return Err(ImgError::malformed(
                         "PNG zlib stream contains extra decompressed bytes",
                         Some(io.pos),
@@ -537,14 +569,16 @@ impl ZlibFrameStream {
                     )
                 })?;
             if consumed > 0 {
-                crc.update(&avail[..consumed]);
+                crc.update_with_simd(&avail[..consumed], io.simd_enabled);
                 io.reader.consume(consumed);
                 io.pos = io.pos.saturating_add(consumed as u64);
                 *rem -= consumed as u32;
             }
             self.zlen += prod;
             self.produced += prod as u64;
-            if self.produced == self.expected && self.dec.needs_output() {
+            if self.produced > self.expected
+                || (self.produced == self.expected && self.dec.needs_output())
+            {
                 return Err(ImgError::malformed(
                     "PNG zlib stream contains extra decompressed bytes",
                     Some(io.pos),
@@ -861,15 +895,57 @@ pub(crate) struct PngReader<R: BufRead> {
     saw_iend: bool,
 }
 
+struct ParsedPngHeader<R: BufRead> {
+    io: ChunkIo<R>,
+    info: PngInfo,
+    first_idat: ChunkHeader,
+    expected_raw: u64,
+    next_seq: u32,
+    fctl_count: u32,
+}
+
 impl<R: BufRead> PngReader<R> {
     /// Parse and CRC-verify the PNG signature, `IHDR`, and all pre-`IDAT` chunks, stopping at the
     /// start of the first `IDAT` chunk payload without inflating any image data.
+    ///
+    /// Inlined around the compact [`Self::read_info_header`] so the `~25 KiB` [`Decompressor`] is
+    /// initialized directly in the caller's slot instead of being copied out of `Result<Self>`.
+    #[inline]
     pub(crate) fn read_info(
         reader: R,
         budget: &ResourceBudget,
         opts: PngReaderOptions,
     ) -> ImgResult<Self> {
-        let mut io = ChunkIo::new(reader, budget.clone());
+        let hdr = Self::read_info_header(reader, budget, opts)?;
+        let width = hdr.info.width;
+        let height = hdr.info.height;
+        let mut crc = Crc32::new();
+        crc.update(&hdr.first_idat.ctype);
+        let mut stream = ZlibFrameStream::new(opts.zbuf_cap);
+        stream.dec.set_simd_enabled(opts.simd_enabled);
+        stream.active = Some((hdr.first_idat, hdr.first_idat.len, crc));
+        stream.expected = hdr.expected_raw;
+        Ok(Self {
+            io: hdr.io,
+            info: hdr.info,
+            stream,
+            frame_width: width,
+            frame_height: height,
+            frame_row: 0,
+            next_seq: hdr.next_seq,
+            fctl_count: hdr.fctl_count,
+            prev_raw: Vec::new(),
+            cur_raw: Vec::new(),
+            saw_iend: false,
+        })
+    }
+
+    fn read_info_header(
+        reader: R,
+        budget: &ResourceBudget,
+        opts: PngReaderOptions,
+    ) -> ImgResult<ParsedPngHeader<R>> {
+        let mut io = ChunkIo::new(reader, budget.clone(), opts.simd_enabled);
 
         let mut sig = [0u8; 8];
         io.read_exact(&mut sig)?;
@@ -1249,30 +1325,21 @@ impl<R: BufRead> PngReader<R> {
         }
 
         let expected_raw = info.frame_raw_bytes(width, height)?;
-        let mut crc = Crc32::new();
-        crc.update(&first_idat.ctype);
-        let mut stream = ZlibFrameStream::new(opts.zbuf_cap);
-        stream.begin_frame(
-            DataKind::Idat,
-            first_idat,
-            first_idat.len,
-            crc,
-            expected_raw,
-        );
-
-        Ok(Self {
+        Ok(ParsedPngHeader {
             io,
             info,
-            stream,
-            frame_width: width,
-            frame_height: height,
-            frame_row: 0,
+            first_idat,
+            expected_raw,
             next_seq,
             fctl_count,
-            prev_raw: Vec::new(),
-            cur_raw: Vec::new(),
-            saw_iend: false,
         })
+    }
+
+    #[inline]
+    pub(crate) fn set_simd_enabled(&mut self, enabled: bool) {
+        let active = cfg!(feature = "simd") && enabled;
+        self.io.simd_enabled = active;
+        self.stream.dec.set_simd_enabled(active);
     }
 
     pub(crate) fn info(&self) -> &PngInfo {
@@ -1312,20 +1379,26 @@ impl<R: BufRead> PngReader<R> {
             self.prev_raw.resize(raw_row_bytes, 0);
         }
 
+        let simd = self.io.simd_enabled;
         if self.info.is_direct_layout() {
             let filter = self
                 .stream
                 .read_scanline_into(&mut self.io, &mut self.next_seq, dst)?;
             if is_first {
-                unfilter_first_row(filter, dst, bpp)?;
+                unfilter_first_row(filter, dst, bpp, simd)?;
             } else {
-                unfilter_row(filter, dst, &self.prev_raw[..raw_row_bytes], bpp)?;
+                unfilter_row(filter, dst, &self.prev_raw[..raw_row_bytes], bpp, simd)?;
             }
-            if self.frame_row + 1 < self.frame_height {
+            // Filters 0 (None) and 1 (Sub) never read the preceding row, so skip copying `dst`
+            // into `prev_raw` whenever the next scanline's filter byte is already buffered and
+            // does not depend on `prev_raw`.
+            if self.frame_row + 1 < self.frame_height
+                && !matches!(self.stream.peek_byte(), Some(0 | 1))
+            {
                 self.prev_raw[..raw_row_bytes].copy_from_slice(dst);
             }
             if self.info.bit_depth == PngBitDepth::Sixteen {
-                swap_u16_be_ne(dst);
+                swap_u16_be_ne_with_simd(dst, simd);
             }
         } else {
             if self.cur_raw.len() < raw_row_bytes {
@@ -1336,9 +1409,9 @@ impl<R: BufRead> PngReader<R> {
                 .stream
                 .read_scanline_into(&mut self.io, &mut self.next_seq, cur)?;
             if is_first {
-                unfilter_first_row(filter, cur, bpp)?;
+                unfilter_first_row(filter, cur, bpp, simd)?;
             } else {
-                unfilter_row(filter, cur, &self.prev_raw[..raw_row_bytes], bpp)?;
+                unfilter_row(filter, cur, &self.prev_raw[..raw_row_bytes], bpp, simd)?;
             }
             let expander = RowExpander {
                 color_type: self.info.color_type,
@@ -1368,6 +1441,7 @@ impl<R: BufRead> PngReader<R> {
         if !self.info.interlaced && self.info.is_direct_layout() {
             let bpp = self.info.filter_bpp();
             let is_u16 = self.info.bit_depth == PngBitDepth::Sixteen;
+            let simd = self.io.simd_enabled;
             let mut out = Vec::with_capacity(expected_out);
 
             for y in 0..height {
@@ -1379,19 +1453,19 @@ impl<R: BufRead> PngReader<R> {
                     &mut out,
                 )?;
                 if y == 0 {
-                    unfilter_first_row(filter, &mut out[start..], bpp)?;
+                    unfilter_first_row(filter, &mut out[start..], bpp, simd)?;
                 } else {
                     let (head, cur) = out.split_at_mut(start);
                     let prev = &mut head[start - out_row_bytes..start];
-                    unfilter_row(filter, cur, prev, bpp)?;
+                    unfilter_row(filter, cur, prev, bpp, simd)?;
                     if is_u16 {
-                        swap_u16_be_ne(prev);
+                        swap_u16_be_ne_with_simd(prev, simd);
                     }
                 }
             }
             if is_u16 && height > 0 {
                 let last = out.len() - out_row_bytes;
-                swap_u16_be_ne(&mut out[last..]);
+                swap_u16_be_ne_with_simd(&mut out[last..], simd);
             }
             self.frame_row = self.frame_height;
             self.stream.finish_frame(&mut self.io, &mut self.next_seq)?;
@@ -1445,6 +1519,7 @@ impl<R: BufRead> PngReader<R> {
         } else if self.info.is_direct_layout() {
             let bpp = self.info.filter_bpp();
             let is_u16 = self.info.bit_depth == PngBitDepth::Sixteen;
+            let simd = self.io.simd_enabled;
             for y in 0..height {
                 let start = y * out_row_bytes;
                 let (head, tail) = target.split_at_mut(start);
@@ -1453,17 +1528,17 @@ impl<R: BufRead> PngReader<R> {
                     self.stream
                         .read_scanline_into(&mut self.io, &mut self.next_seq, cur)?;
                 if y == 0 {
-                    unfilter_first_row(filter, cur, bpp)?;
+                    unfilter_first_row(filter, cur, bpp, simd)?;
                 } else {
                     let prev = &mut head[start - out_row_bytes..start];
-                    unfilter_row(filter, cur, prev, bpp)?;
+                    unfilter_row(filter, cur, prev, bpp, simd)?;
                     if is_u16 {
-                        swap_u16_be_ne(prev);
+                        swap_u16_be_ne_with_simd(prev, simd);
                     }
                 }
             }
             if is_u16 && height > 0 {
-                swap_u16_be_ne(&mut target[total - out_row_bytes..]);
+                swap_u16_be_ne_with_simd(&mut target[total - out_row_bytes..], simd);
             }
             self.frame_row = self.frame_height;
             self.stream.finish_frame(&mut self.io, &mut self.next_seq)?;
@@ -1516,9 +1591,15 @@ impl<R: BufRead> PngReader<R> {
                     self.stream
                         .read_scanline_into(&mut self.io, &mut self.next_seq, cur)?;
                 if py == 0 {
-                    unfilter_first_row(filter, cur, bpp)?;
+                    unfilter_first_row(filter, cur, bpp, self.io.simd_enabled)?;
                 } else {
-                    unfilter_row(filter, cur, &self.prev_raw[..pass_raw_bytes], bpp)?;
+                    unfilter_row(
+                        filter,
+                        cur,
+                        &self.prev_raw[..pass_raw_bytes],
+                        bpp,
+                        self.io.simd_enabled,
+                    )?;
                 }
                 let dst_y = y0 + py * dy;
                 let dst_row = &mut dst[dst_y * out_stride..(dst_y + 1) * out_stride];

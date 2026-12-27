@@ -119,6 +119,7 @@ impl ImgContext {
             let mut reader = PrefixedSourceReader::new(metered, head);
             let res = (|| {
                 let mut decoder = open_stream_decoder(&mut reader, &self.budget)?;
+                decoder.set_simd_enabled(self.simd_enabled());
                 collect_row_decoder(&mut decoder, stream_fmt, metered.len(), &self.budget)
             })();
             return finish_with_source_error(res, reader.take_error());

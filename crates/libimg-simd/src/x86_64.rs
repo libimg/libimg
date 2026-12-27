@@ -2357,3 +2357,619 @@ pub(crate) mod sse42 {
         }
     }
 }
+
+/// Zero-allocation, zero-I/O `x86_64` SIMD kernels for RFC 1950 Adler-32, RFC 1952 CRC-32,
+/// 16-bit BE→NE byte swapping, and ISO/IEC 15948 PNG scanline unfiltering.
+pub(crate) mod png_kernels {
+    use core::arch::x86_64::*;
+
+    use crate::scalar;
+
+    const ADLER_MOD: u32 = 65_521;
+    const ADLER_NMAX: usize = 5_552;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hsum_epu32_avx2(v: __m256i) -> u32 {
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let s = _mm_add_epi32(lo, hi);
+        let s = _mm_add_epi32(s, _mm_srli_si128::<8>(s));
+        let s = _mm_add_epi32(s, _mm_srli_si128::<4>(s));
+        _mm_cvtsi128_si32(s) as u32
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn adler32_update_avx2(adler: u32, data: &[u8]) -> u32 {
+        let mut s1 = (adler & 0xFFFF) % ADLER_MOD;
+        let mut s2 = (adler >> 16) % ADLER_MOD;
+        let zero = _mm256_setzero_si256();
+        let ones = _mm256_set1_epi16(1);
+        let weights = _mm256_setr_epi8(
+            32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11,
+            10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+        );
+
+        for chunk in data.chunks(ADLER_NMAX) {
+            let (blocks, tail) = chunk.as_chunks::<32>();
+            if !blocks.is_empty() {
+                // `blocks.len() <= 5552 / 32 = 173`:
+                // - each `vpsadbw` lane accumulates `<= 173 * 8 * 255 = 352,920` (fits in `u32`,
+                //   upper 32 bits of each `u64` stay 0),
+                // - each `v_s1_acc` lane accumulates `<= 173 * 172 / 2 * 2,040 = 30.3M < u32::MAX`,
+                // - each `vpmaddubsw` lane is `<= 255 * (32 + 31) = 16,065`, so summing two blocks
+                //   stays `<= 32,130 <= i16::MAX` before widening via `vpmaddwd`.
+                let mut v_s1 = zero;
+                let mut v_s1_acc = zero;
+                let mut v_s2 = zero;
+                let (pairs, odd) = blocks.as_chunks::<2>();
+                for pair in pairs {
+                    // SAFETY: `pair[0]` and `pair[1]` are each 32-byte initialized slices.
+                    let (b0, b1) = unsafe {
+                        (
+                            _mm256_loadu_si256(pair[0].as_ptr().cast()),
+                            _mm256_loadu_si256(pair[1].as_ptr().cast()),
+                        )
+                    };
+                    v_s1_acc = _mm256_add_epi32(v_s1_acc, v_s1);
+                    v_s1 = _mm256_add_epi32(v_s1, _mm256_sad_epu8(b0, zero));
+                    v_s1_acc = _mm256_add_epi32(v_s1_acc, v_s1);
+                    v_s1 = _mm256_add_epi32(v_s1, _mm256_sad_epu8(b1, zero));
+                    let m0 = _mm256_maddubs_epi16(b0, weights);
+                    let m1 = _mm256_maddubs_epi16(b1, weights);
+                    let m = _mm256_add_epi16(m0, m1);
+                    v_s2 = _mm256_add_epi32(v_s2, _mm256_madd_epi16(m, ones));
+                }
+                for blk in odd {
+                    // SAFETY: `blk` is a 32-byte initialized array reference.
+                    let b0 = unsafe { _mm256_loadu_si256(blk.as_ptr().cast()) };
+                    v_s1_acc = _mm256_add_epi32(v_s1_acc, v_s1);
+                    v_s1 = _mm256_add_epi32(v_s1, _mm256_sad_epu8(b0, zero));
+                    let m0 = _mm256_maddubs_epi16(b0, weights);
+                    v_s2 = _mm256_add_epi32(v_s2, _mm256_madd_epi16(m0, ones));
+                }
+                let sum1 = hsum_epu32_avx2(v_s1);
+                let sum1_acc = hsum_epu32_avx2(v_s1_acc);
+                let sum2 = hsum_epu32_avx2(v_s2);
+                s2 += (s1 * (blocks.len() as u32) + sum1_acc) * 32 + sum2;
+                s1 += sum1;
+            }
+            for &b in tail {
+                s1 += u32::from(b);
+                s2 += s1;
+            }
+            s1 %= ADLER_MOD;
+            s2 %= ADLER_MOD;
+        }
+        (s2 << 16) | s1
+    }
+
+    // Reflected IEEE 802.3 CRC-32 (`P(x) = 0x1_04C1_1DB7`) GF(2) folding constants:
+    // `K(n) = bitrev32(x^n mod P(x)) << 1`, plus 33-bit reflected Barrett constants
+    // `mu = bitrev33(floor(x^64 / P(x)))` and `p = bitrev33(P(x))`.
+    const CRC_K1_544: i64 = 0x0000_0001_5444_2bd4;
+    const CRC_K2_480: i64 = 0x0000_0001_c6e4_1596;
+    const CRC_K3_160: i64 = 0x0000_0001_7519_97d0;
+    const CRC_K4_96: i64 = 0x0000_0000_ccaa_009e;
+    const CRC_K6_64: i64 = 0x0000_0001_63cd_6124;
+    const CRC_MU_REF: i64 = 0x0000_0001_f701_1641;
+    const CRC_P_REF: i64 = 0x0000_0001_db71_0641;
+
+    macro_rules! define_crc32_pclmul {
+        ($name:ident, $features:literal) => {
+            #[target_feature(enable = $features)]
+            pub(crate) fn $name(crc: u32, data: &[u8]) -> u32 {
+                if data.len() < 64 {
+                    return scalar::crc32_update(crc, data);
+                }
+                let ptr = data.as_ptr();
+                let len = data.len();
+                let k1k2 = _mm_set_epi64x(CRC_K2_480, CRC_K1_544);
+                let k3k4 = _mm_set_epi64x(CRC_K4_96, CRC_K3_160);
+                let k5k6 = _mm_set_epi64x(CRC_K6_64, CRC_K4_96);
+                let barrett = _mm_set_epi64x(CRC_P_REF, CRC_MU_REF);
+                let mask32 = _mm_set_epi64x(0, 0xFFFF_FFFF);
+
+                // SAFETY: `len >= 64` guarantees `[0..64)` is in bounds and initialized.
+                let (mut x0, mut x1, mut x2, mut x3) = unsafe {
+                    (
+                        _mm_loadu_si128(ptr.cast()),
+                        _mm_loadu_si128(ptr.add(16).cast()),
+                        _mm_loadu_si128(ptr.add(32).cast()),
+                        _mm_loadu_si128(ptr.add(48).cast()),
+                    )
+                };
+                x0 = _mm_xor_si128(x0, _mm_cvtsi32_si128((!crc) as i32));
+
+                let mut i = 64usize;
+                while i + 64 <= len {
+                    // SAFETY: `i + 64 <= len` guarantees `[i..i + 64)` is in bounds.
+                    let (d0, d1, d2, d3) = unsafe {
+                        (
+                            _mm_loadu_si128(ptr.add(i).cast()),
+                            _mm_loadu_si128(ptr.add(i + 16).cast()),
+                            _mm_loadu_si128(ptr.add(i + 32).cast()),
+                            _mm_loadu_si128(ptr.add(i + 48).cast()),
+                        )
+                    };
+                    x0 = _mm_xor_si128(
+                        _mm_xor_si128(
+                            _mm_clmulepi64_si128::<0x00>(x0, k1k2),
+                            _mm_clmulepi64_si128::<0x11>(x0, k1k2),
+                        ),
+                        d0,
+                    );
+                    x1 = _mm_xor_si128(
+                        _mm_xor_si128(
+                            _mm_clmulepi64_si128::<0x00>(x1, k1k2),
+                            _mm_clmulepi64_si128::<0x11>(x1, k1k2),
+                        ),
+                        d1,
+                    );
+                    x2 = _mm_xor_si128(
+                        _mm_xor_si128(
+                            _mm_clmulepi64_si128::<0x00>(x2, k1k2),
+                            _mm_clmulepi64_si128::<0x11>(x2, k1k2),
+                        ),
+                        d2,
+                    );
+                    x3 = _mm_xor_si128(
+                        _mm_xor_si128(
+                            _mm_clmulepi64_si128::<0x00>(x3, k1k2),
+                            _mm_clmulepi64_si128::<0x11>(x3, k1k2),
+                        ),
+                        d3,
+                    );
+                    i += 64;
+                }
+
+                // Fold 512 -> 128 bits.
+                let mut x = _mm_xor_si128(
+                    _mm_xor_si128(
+                        _mm_clmulepi64_si128::<0x00>(x0, k3k4),
+                        _mm_clmulepi64_si128::<0x11>(x0, k3k4),
+                    ),
+                    x1,
+                );
+                x = _mm_xor_si128(
+                    _mm_xor_si128(
+                        _mm_clmulepi64_si128::<0x00>(x, k3k4),
+                        _mm_clmulepi64_si128::<0x11>(x, k3k4),
+                    ),
+                    x2,
+                );
+                x = _mm_xor_si128(
+                    _mm_xor_si128(
+                        _mm_clmulepi64_si128::<0x00>(x, k3k4),
+                        _mm_clmulepi64_si128::<0x11>(x, k3k4),
+                    ),
+                    x3,
+                );
+
+                while i + 16 <= len {
+                    // SAFETY: `i + 16 <= len` guarantees `[i..i + 16)` is in bounds.
+                    let d = unsafe { _mm_loadu_si128(ptr.add(i).cast()) };
+                    x = _mm_xor_si128(
+                        _mm_xor_si128(
+                            _mm_clmulepi64_si128::<0x00>(x, k3k4),
+                            _mm_clmulepi64_si128::<0x11>(x, k3k4),
+                        ),
+                        d,
+                    );
+                    i += 16;
+                }
+
+                // Fold 128 -> 96 -> 64 bits, then Barrett-reduce 64 -> 32 bits.
+                let r = _mm_xor_si128(
+                    _mm_clmulepi64_si128::<0x00>(x, k5k6),
+                    _mm_srli_si128::<8>(x),
+                );
+                let r = _mm_xor_si128(
+                    _mm_clmulepi64_si128::<0x10>(_mm_and_si128(r, mask32), k5k6),
+                    _mm_srli_si128::<4>(r),
+                );
+                let t1 = _mm_clmulepi64_si128::<0x00>(_mm_and_si128(r, mask32), barrett);
+                let t2 = _mm_clmulepi64_si128::<0x10>(_mm_and_si128(t1, mask32), barrett);
+                let folded = !(_mm_extract_epi32::<1>(_mm_xor_si128(r, t2)) as u32);
+                scalar::crc32_update(folded, &data[i..])
+            }
+        };
+    }
+
+    define_crc32_pclmul!(crc32_update_pclmul_avx, "avx,pclmulqdq,sse4.1");
+    define_crc32_pclmul!(crc32_update_pclmul, "pclmulqdq,sse4.1");
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn swap_u16_be_ne_avx2(buf: &mut [u8]) {
+        let mask = _mm256_setr_epi8(
+            1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11,
+            10, 13, 12, 15, 14,
+        );
+        let (chunks, rem) = buf.as_chunks_mut::<32>();
+        for chunk in chunks {
+            let p = chunk.as_mut_ptr().cast();
+            // SAFETY: `chunk` is `&mut [u8; 32]`, valid for unaligned 32-byte read and write.
+            unsafe {
+                let v = _mm256_loadu_si256(p);
+                _mm256_storeu_si256(p, _mm256_shuffle_epi8(v, mask));
+            }
+        }
+        scalar::swap_u16_be_ne(rem);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn unfilter_up_avx2(row: &mut [u8], prev: &[u8]) {
+        let n = row.len().min(prev.len());
+        let (r_chunks, r_rem) = row[..n].as_chunks_mut::<64>();
+        let (p_chunks, p_rem) = prev[..n].as_chunks::<64>();
+        for (rc, pc) in r_chunks.iter_mut().zip(p_chunks.iter()) {
+            let rp = rc.as_mut_ptr();
+            let pp = pc.as_ptr();
+            // SAFETY: `rc` and `pc` are disjoint 64-byte arrays.
+            unsafe {
+                let r0 = _mm256_loadu_si256(rp.cast());
+                let p0 = _mm256_loadu_si256(pp.cast());
+                let r1 = _mm256_loadu_si256(rp.add(32).cast());
+                let p1 = _mm256_loadu_si256(pp.add(32).cast());
+                _mm256_storeu_si256(rp.cast(), _mm256_add_epi8(r0, p0));
+                _mm256_storeu_si256(rp.add(32).cast(), _mm256_add_epi8(r1, p1));
+            }
+        }
+        scalar::png_unfilter_up(r_rem, p_rem);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn unfilter_sub_avx2(row: &mut [u8], bpp: usize) {
+        let n = row.len();
+        let ptr = row.as_mut_ptr();
+        let mut prev = _mm_setzero_si128();
+        let mut i = 0usize;
+        match bpp {
+            3 => {
+                let bcast =
+                    _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, -1, -1, -1, -1);
+                while i + 16 <= n {
+                    // SAFETY: `i + 16 <= n` guarantees 16 readable and 12 writable bytes at `ptr+i`.
+                    unsafe {
+                        let p = ptr.add(i);
+                        let mut v = _mm_loadu_si128(p.cast());
+                        v = _mm_add_epi8(v, _mm_slli_si128::<3>(v));
+                        v = _mm_add_epi8(v, _mm_slli_si128::<6>(v));
+                        v = _mm_add_epi8(v, prev);
+                        _mm_storel_epi64(p.cast(), v);
+                        p.add(8)
+                            .cast::<i32>()
+                            .write_unaligned(_mm_extract_epi32::<2>(v));
+                        prev = _mm_shuffle_epi8(v, bcast);
+                    }
+                    i += 12;
+                }
+            }
+            4 => {
+                while i + 16 <= n {
+                    // SAFETY: `i + 16 <= n` guarantees 16 readable/writable bytes at `ptr + i`.
+                    unsafe {
+                        let p = ptr.add(i).cast();
+                        let mut v = _mm_loadu_si128(p);
+                        v = _mm_add_epi8(v, _mm_slli_si128::<4>(v));
+                        v = _mm_add_epi8(v, _mm_slli_si128::<8>(v));
+                        v = _mm_add_epi8(v, prev);
+                        _mm_storeu_si128(p, v);
+                        prev = _mm_shuffle_epi32::<0xFF>(v);
+                    }
+                    i += 16;
+                }
+            }
+            6 => {
+                let bcast = _mm_setr_epi8(6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 11, -1, -1, -1, -1);
+                while i + 16 <= n {
+                    // SAFETY: `i + 16 <= n` guarantees 16 readable and 12 writable bytes at `ptr+i`.
+                    unsafe {
+                        let p = ptr.add(i);
+                        let mut v = _mm_loadu_si128(p.cast());
+                        v = _mm_add_epi8(v, _mm_slli_si128::<6>(v));
+                        v = _mm_add_epi8(v, prev);
+                        _mm_storel_epi64(p.cast(), v);
+                        p.add(8)
+                            .cast::<i32>()
+                            .write_unaligned(_mm_extract_epi32::<2>(v));
+                        prev = _mm_shuffle_epi8(v, bcast);
+                    }
+                    i += 12;
+                }
+            }
+            8 => {
+                while i + 16 <= n {
+                    // SAFETY: `i + 16 <= n` guarantees 16 readable/writable bytes at `ptr + i`.
+                    unsafe {
+                        let p = ptr.add(i).cast();
+                        let mut v = _mm_loadu_si128(p);
+                        v = _mm_add_epi8(v, _mm_slli_si128::<8>(v));
+                        v = _mm_add_epi8(v, prev);
+                        _mm_storeu_si128(p, v);
+                        prev = _mm_unpackhi_epi64(v, v);
+                    }
+                    i += 16;
+                }
+            }
+            _ => {
+                scalar::png_unfilter_sub(row, bpp);
+                return;
+            }
+        }
+        for j in i.max(bpp)..n {
+            row[j] = row[j].wrapping_add(row[j - bpp]);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn unfilter_avg_avx2(row: &mut [u8], prev: &[u8], bpp: usize) {
+        let n = row.len().min(prev.len());
+        let rp = row.as_mut_ptr();
+        let pp = prev.as_ptr();
+        let ones = _mm_set1_epi8(-1);
+        // Track `na = !a`: `floor((a + b) / 2) == !pavgb(!a, !b)`, so `na_next = pavgb(na, !b) - x`
+        // gives a 2-instruction loop-carried recurrence (`vpavgb` -> `vpsubb`).
+        let mut na = ones;
+        let mut i = 0usize;
+        match bpp {
+            3 => {
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n` guarantees 4 readable bytes in `row`/`prev` and 3
+                    // writable bytes in `row` at offset `i` (disjoint slices).
+                    unsafe {
+                        let x = _mm_cvtsi32_si128(rp.add(i).cast::<i32>().read_unaligned());
+                        let b = _mm_cvtsi32_si128(pp.add(i).cast::<i32>().read_unaligned());
+                        let nb = _mm_xor_si128(b, ones);
+                        na = _mm_sub_epi8(_mm_avg_epu8(na, nb), x);
+                        let out = !(_mm_cvtsi128_si32(na) as u32);
+                        rp.add(i).cast::<u16>().write_unaligned(out as u16);
+                        rp.add(i + 2).write((out >> 16) as u8);
+                    }
+                    i += 3;
+                }
+            }
+            4 => {
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n` guarantees 4 readable/writable bytes at offset `i`.
+                    unsafe {
+                        let x = _mm_cvtsi32_si128(rp.add(i).cast::<i32>().read_unaligned());
+                        let b = _mm_cvtsi32_si128(pp.add(i).cast::<i32>().read_unaligned());
+                        let nb = _mm_xor_si128(b, ones);
+                        na = _mm_sub_epi8(_mm_avg_epu8(na, nb), x);
+                        let out = _mm_cvtsi128_si32(_mm_xor_si128(na, ones));
+                        rp.add(i).cast::<i32>().write_unaligned(out);
+                    }
+                    i += 4;
+                }
+            }
+            6 => {
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n` guarantees 8 readable bytes in `row`/`prev` and 6
+                    // writable bytes in `row` at offset `i` (disjoint slices).
+                    unsafe {
+                        let x = _mm_loadl_epi64(rp.add(i).cast());
+                        let b = _mm_loadl_epi64(pp.add(i).cast());
+                        let nb = _mm_xor_si128(b, ones);
+                        na = _mm_sub_epi8(_mm_avg_epu8(na, nb), x);
+                        let out = !(_mm_cvtsi128_si64(na) as u64);
+                        rp.add(i).cast::<u32>().write_unaligned(out as u32);
+                        rp.add(i + 4)
+                            .cast::<u16>()
+                            .write_unaligned((out >> 32) as u16);
+                    }
+                    i += 6;
+                }
+            }
+            8 => {
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n` guarantees 8 readable/writable bytes at offset `i`.
+                    unsafe {
+                        let x = _mm_loadl_epi64(rp.add(i).cast());
+                        let b = _mm_loadl_epi64(pp.add(i).cast());
+                        let nb = _mm_xor_si128(b, ones);
+                        na = _mm_sub_epi8(_mm_avg_epu8(na, nb), x);
+                        _mm_storel_epi64(rp.add(i).cast(), _mm_xor_si128(na, ones));
+                    }
+                    i += 8;
+                }
+            }
+            _ => {
+                scalar::png_unfilter_avg(row, prev, bpp);
+                return;
+            }
+        }
+        for j in i..n {
+            let a = if j >= bpp { row[j - bpp] } else { 0 };
+            let avg = ((u16::from(a) + u16::from(prev[j])) >> 1) as u8;
+            row[j] = row[j].wrapping_add(avg);
+        }
+    }
+
+    const PAETH_TILE: usize = 96;
+    const PAETH_TILE_PAD: usize = PAETH_TILE + 8;
+
+    struct PaethTile {
+        x: [u8; PAETH_TILE_PAD],
+        lo: [u8; PAETH_TILE_PAD],
+        len_s: [u8; PAETH_TILE_PAD],
+        mid_s: [u8; PAETH_TILE_PAD],
+        vlo_s: [u8; PAETH_TILE_PAD],
+        vhi_s: [u8; PAETH_TILE_PAD],
+        out: [u8; PAETH_TILE_PAD],
+    }
+
+    /// Compute the 3-threshold Paeth interval for 16 `i16`-widened `(b, c)` lanes:
+    /// returns `(lo, len, mid_raw, mid_neg_mask)`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn paeth_thresh_16(b: __m256i, c: __m256i) -> (__m256i, __m256i, __m256i, __m256i) {
+        let zero = _mm256_setzero_si256();
+        let one = _mm256_set1_epi16(1);
+        let c256 = _mm256_set1_epi16(256);
+        let d = _mm256_sub_epi16(b, c);
+        let q = _mm256_sub_epi16(c, _mm256_slli_epi16::<1>(d));
+        let lo = _mm256_max_epi16(_mm256_add_epi16(_mm256_min_epi16(b, q), one), zero);
+        let hi = _mm256_min_epi16(_mm256_max_epi16(b, q), c256);
+        let len = _mm256_sub_epi16(hi, lo);
+        // `cmpgt(b, c)` is `-1` when `b > c`, so `c - b + cmpgt == c - b - (b > c)`.
+        let gt = _mm256_cmpgt_epi16(b, c);
+        let mid_raw = _mm256_add_epi16(
+            c,
+            _mm256_srai_epi16::<1>(_mm256_add_epi16(_mm256_sub_epi16(c, b), gt)),
+        );
+        let mid_neg = _mm256_cmpgt_epi16(zero, mid_raw);
+        (lo, len, mid_raw, mid_neg)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn precompute_paeth_tile_avx2(
+        x_src: &[u8; PAETH_TILE],
+        b_src: &[u8; PAETH_TILE],
+        c_src: &[u8; PAETH_TILE],
+        tile: &mut PaethTile,
+    ) {
+        let zero = _mm256_setzero_si256();
+        let bias = _mm256_set1_epi8(-128);
+        let mut off = 0usize;
+        while off < PAETH_TILE {
+            // SAFETY: `PAETH_TILE == 96` is a multiple of 32 and `off < PAETH_TILE`, so
+            // `[off..off + 32)` is in bounds for all three inputs and every `tile` array.
+            unsafe {
+                let x = _mm256_loadu_si256(x_src.as_ptr().add(off).cast());
+                let b = _mm256_loadu_si256(b_src.as_ptr().add(off).cast());
+                let c = _mm256_loadu_si256(c_src.as_ptr().add(off).cast());
+
+                // In-lane unpack pairs match in-lane `packuswb`/`packsswb` without cross-lane
+                // permutes.
+                let b_lo = _mm256_unpacklo_epi8(b, zero);
+                let b_hi = _mm256_unpackhi_epi8(b, zero);
+                let c_lo = _mm256_unpacklo_epi8(c, zero);
+                let c_hi = _mm256_unpackhi_epi8(c, zero);
+
+                let (lo0, len0, mid0, neg0) = paeth_thresh_16(b_lo, c_lo);
+                let (lo1, len1, mid1, neg1) = paeth_thresh_16(b_hi, c_hi);
+
+                // When `lo == 256`, `len <= 0` saturates to `0`, so saturating `lo` to `255` is
+                // harmless (the interval is empty).
+                let lo = _mm256_packus_epi16(lo0, lo1);
+                let len_s = _mm256_xor_si256(_mm256_packus_epi16(len0, len1), bias);
+                let mid_s = _mm256_xor_si256(_mm256_packus_epi16(mid0, mid1), bias);
+                let neg = _mm256_packs_epi16(neg0, neg1);
+
+                let v_min = _mm256_min_epu8(b, c);
+                let v_max = _mm256_max_epu8(b, c);
+                let vlo = _mm256_blendv_epi8(v_min, v_max, neg);
+                let vlo_s = _mm256_xor_si256(_mm256_add_epi8(vlo, x), bias);
+                let vhi_s = _mm256_xor_si256(_mm256_add_epi8(v_max, x), bias);
+
+                _mm256_storeu_si256(tile.x.as_mut_ptr().add(off).cast(), x);
+                _mm256_storeu_si256(tile.lo.as_mut_ptr().add(off).cast(), lo);
+                _mm256_storeu_si256(tile.len_s.as_mut_ptr().add(off).cast(), len_s);
+                _mm256_storeu_si256(tile.mid_s.as_mut_ptr().add(off).cast(), mid_s);
+                _mm256_storeu_si256(tile.vlo_s.as_mut_ptr().add(off).cast(), vlo_s);
+                _mm256_storeu_si256(tile.vhi_s.as_mut_ptr().add(off).cast(), vhi_s);
+            }
+            off += 32;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn unfilter_paeth_bpp_avx2<const BPP: usize>(row: &mut [u8], prev: &[u8]) {
+        let n = row.len().min(prev.len());
+        if n < BPP {
+            scalar::png_unfilter_paeth(row, prev, BPP);
+            return;
+        }
+        let mut init = [0x80u8; 8];
+        for i in 0..BPP {
+            let v = row[i].wrapping_add(prev[i]);
+            row[i] = v;
+            init[i] = v ^ 0x80;
+        }
+        // SAFETY: `init` is an initialized 8-byte array.
+        let mut a_s = unsafe { _mm_loadl_epi64(init.as_ptr().cast()) };
+        let bias = _mm256_set1_epi8(-128);
+
+        let mut pos = BPP;
+        if n - pos >= PAETH_TILE {
+            let mut tile = PaethTile {
+                x: [0; PAETH_TILE_PAD],
+                lo: [0; PAETH_TILE_PAD],
+                len_s: [0; PAETH_TILE_PAD],
+                mid_s: [0; PAETH_TILE_PAD],
+                vlo_s: [0; PAETH_TILE_PAD],
+                vhi_s: [0; PAETH_TILE_PAD],
+                out: [0; PAETH_TILE_PAD],
+            };
+            while pos + PAETH_TILE <= n {
+                let (Some(x_src), Some(b_src), Some(c_src)) = (
+                    row[pos..].first_chunk::<PAETH_TILE>(),
+                    prev[pos..].first_chunk::<PAETH_TILE>(),
+                    prev[pos - BPP..].first_chunk::<PAETH_TILE>(),
+                ) else {
+                    break;
+                };
+                precompute_paeth_tile_avx2(x_src, b_src, c_src, &mut tile);
+
+                let mut k = 0usize;
+                while k < PAETH_TILE {
+                    // SAFETY: `k < PAETH_TILE` and every `tile` array has length
+                    // `PAETH_TILE + 8`, so `[k..k + 8)` is always in bounds.
+                    unsafe {
+                        let lo = _mm_loadl_epi64(tile.lo.as_ptr().add(k).cast());
+                        let x = _mm_loadl_epi64(tile.x.as_ptr().add(k).cast());
+                        let mid = _mm_loadl_epi64(tile.mid_s.as_ptr().add(k).cast());
+                        let len_s = _mm_loadl_epi64(tile.len_s.as_ptr().add(k).cast());
+                        let vlo = _mm_loadl_epi64(tile.vlo_s.as_ptr().add(k).cast());
+                        let vhi = _mm_loadl_epi64(tile.vhi_s.as_ptr().add(k).cast());
+
+                        // 3-cycle `a_s` recurrence: (sub/add/cmpgt) -> (cmpgt/blendv) -> blendv.
+                        let t = _mm_sub_epi8(a_s, lo);
+                        let ax = _mm_add_epi8(a_s, x);
+                        let m_hi = _mm_cmpgt_epi8(a_s, mid);
+                        let m_in = _mm_cmpgt_epi8(len_s, t);
+                        let bc = _mm_blendv_epi8(vlo, vhi, m_hi);
+                        a_s = _mm_blendv_epi8(ax, bc, m_in);
+
+                        _mm_storel_epi64(tile.out.as_mut_ptr().add(k).cast(), a_s);
+                    }
+                    k += BPP;
+                }
+
+                let dst = &mut row[pos..pos + PAETH_TILE];
+                let mut off = 0usize;
+                while off < PAETH_TILE {
+                    // SAFETY: `off < 96` (multiple of 32), so `[off..off + 32)` is in bounds for
+                    // both `tile.out` and `dst`.
+                    unsafe {
+                        let v = _mm256_loadu_si256(tile.out.as_ptr().add(off).cast());
+                        _mm256_storeu_si256(
+                            dst.as_mut_ptr().add(off).cast(),
+                            _mm256_xor_si256(v, bias),
+                        );
+                    }
+                    off += 32;
+                }
+                pos += PAETH_TILE;
+            }
+        }
+
+        for j in pos..n {
+            row[j] =
+                row[j].wrapping_add(scalar::paeth_predict(row[j - BPP], prev[j], prev[j - BPP]));
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn unfilter_paeth_avx2(row: &mut [u8], prev: &[u8], bpp: usize) {
+        match bpp {
+            3 => unfilter_paeth_bpp_avx2::<3>(row, prev),
+            4 => unfilter_paeth_bpp_avx2::<4>(row, prev),
+            6 => unfilter_paeth_bpp_avx2::<6>(row, prev),
+            8 => unfilter_paeth_bpp_avx2::<8>(row, prev),
+            _ => scalar::png_unfilter_paeth(row, prev, bpp),
+        }
+    }
+}

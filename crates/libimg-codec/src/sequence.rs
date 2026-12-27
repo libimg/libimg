@@ -203,6 +203,17 @@ fn is_sequence_container(kind: ContainerKind) -> bool {
 /// DNG containers (when the `dng` feature is enabled) are rejected with
 /// [`ImgError::UnsupportedFeature`]; use `decode_dng` instead.
 pub fn decode_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequence> {
+    decode_frames_with_simd(src, budget, false)
+}
+
+/// Same as [`decode_frames`], forwarding `simd_enabled` to multi-frame decoders that support
+/// opt-in isolated `libimg-simd` kernels (currently PNG/APNG when `libimg-codec/simd` is enabled).
+pub fn decode_frames_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<ImageSequence> {
+    let _ = simd_enabled;
     budget.validate()?;
     if src.is_empty() {
         return Err(ImgError::malformed("empty input buffer", Some(0)));
@@ -212,7 +223,9 @@ pub fn decode_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequ
         #[cfg(feature = "gif")]
         ContainerKind::Gif => crate::gif_codec::decode_gif_sequence(src, budget),
         #[cfg(feature = "png")]
-        ContainerKind::Png => crate::png_codec::decode_png_frames(src, budget),
+        ContainerKind::Png => {
+            crate::png_codec::decode_png_frames_with_simd(src, budget, simd_enabled)
+        }
         #[cfg(feature = "webp")]
         ContainerKind::Webp => crate::webp_codec::decode_webp_sequence(src, budget),
         #[cfg(feature = "avif")]

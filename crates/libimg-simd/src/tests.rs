@@ -1,11 +1,12 @@
 use crate::{
-    BayerRowPhase, SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, affine_4x4_rgba_f32,
-    alpha_u8_to_f32_scan, bayer_mhc_develop_row_rgba_f32, bayer_mhc_develop_row_rgba_f32_bytes,
-    bayer_normalize_row_u16_to_f32, bayer_unpack_12be_u16, color_matrix_3x3_rgba_f32,
-    convolve_h_border_rgba_f32, convolve_h_rgba_f32, convolve_v_row_rgba_f32, gain_bias_rgba_f32,
-    linear_to_srgb_rgba_f32, masked_lerp_rgba_f32, resample_h_rgba_f32, resample_v_row_rgba_f32,
-    rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8, rgba_f32_to_u8, rgba_u8_to_f32, scalar,
-    srgb_to_linear_rgba_f32,
+    BayerRowPhase, SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, adler32_update,
+    affine_4x4_rgba_f32, alpha_u8_to_f32_scan, bayer_mhc_develop_row_rgba_f32,
+    bayer_mhc_develop_row_rgba_f32_bytes, bayer_normalize_row_u16_to_f32, bayer_unpack_12be_u16,
+    color_matrix_3x3_rgba_f32, convolve_h_border_rgba_f32, convolve_h_rgba_f32,
+    convolve_v_row_rgba_f32, crc32_update, gain_bias_rgba_f32, linear_to_srgb_rgba_f32,
+    masked_lerp_rgba_f32, png_unfilter_avg, png_unfilter_paeth, png_unfilter_sub, png_unfilter_up,
+    resample_h_rgba_f32, resample_v_row_rgba_f32, rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8,
+    rgba_f32_to_u8, rgba_u8_to_f32, scalar, srgb_to_linear_rgba_f32, swap_u16_be_ne,
 };
 
 /// Deterministic SplitMix64 PRNG for reproducible fuzz-style differential tests without external deps.
@@ -1305,4 +1306,276 @@ fn bayer_mhc_develop_row_matches_scalar_all_phases_and_unaligned_bytes() {
     );
     assert!(nan_out[0][0].is_nan());
     assert_eq!(nan_out[0][3], 1.0);
+}
+
+fn fill_prng_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut s = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.push((z ^ (z >> 31)) as u8);
+    }
+    out
+}
+
+#[test]
+fn adler32_update_matches_scalar_all_lengths_nmax_and_unreduced_seeds() {
+    let rand_buf = fill_prng_bytes(0xAD1E_3201, 16_384 + 64);
+    let ff_buf = vec![0xFFu8; 16_384 + 64];
+    let zero_buf = vec![0x00u8; 6_000];
+    let seeds = [
+        0u32,
+        1,
+        0xFFFF_FFFF,
+        (65_520 << 16) | 65_520,
+        (65_521 << 16) | 65_521,
+        0x1234_5678,
+    ];
+    let mut lens: Vec<usize> = (0..=140).collect();
+    lens.extend([
+        367, 368, 369, 5_551, 5_552, 5_553, 5_568, 11_104, 11_105, 16_384,
+    ]);
+
+    for &seed in &seeds {
+        for &len in &lens {
+            for &off in &[0usize, 1, 3, 7, 15, 31] {
+                let slice = &rand_buf[off..off + len];
+                assert_eq!(
+                    adler32_update(seed, slice),
+                    scalar::adler32_update(seed, slice),
+                    "rand seed={seed:#x} len={len} off={off}"
+                );
+            }
+            let ff = &ff_buf[1..1 + len];
+            assert_eq!(
+                adler32_update(seed, ff),
+                scalar::adler32_update(seed, ff),
+                "0xff seed={seed:#x} len={len}"
+            );
+        }
+        assert_eq!(
+            adler32_update(seed, &zero_buf),
+            scalar::adler32_update(seed, &zero_buf),
+            "zero seed={seed:#x}"
+        );
+    }
+
+    // Incremental multi-chunk streaming matches one-shot digest.
+    let full = &rand_buf[3..3 + 12_345];
+    let mut acc = 1u32;
+    let mut pos = 0usize;
+    for &step in &[1usize, 31, 32, 63, 64, 65, 5_552, 17, 4_000, 10_000] {
+        let end = (pos + step).min(full.len());
+        acc = adler32_update(acc, &full[pos..end]);
+        pos = end;
+    }
+    assert_eq!(acc, scalar::adler32_update(1, full));
+}
+
+#[test]
+fn crc32_update_matches_scalar_pclmul_and_avx_all_lengths_and_seeds() {
+    assert_eq!(crc32_update(0, b"123456789"), 0xCBF4_3926);
+    let rand_buf = fill_prng_bytes(0xC2C3_2026, 16_385 + 32);
+    let ff_buf = vec![0xFFu8; 512];
+    let zero_buf = vec![0x00u8; 512];
+    let seeds = [0u32, 1, 0xFFFF_FFFF, 0xDEAD_BEEF];
+    let mut lens: Vec<usize> = (0..=260).collect();
+    lens.extend([511, 512, 513, 1_024, 4_097, 16_385]);
+
+    for &seed in &seeds {
+        for &len in &lens {
+            for &off in &[0usize, 1, 3, 7, 15] {
+                let slice = &rand_buf[off..off + len];
+                let exp = scalar::crc32_update(seed, slice);
+                assert_eq!(
+                    crc32_update(seed, slice),
+                    exp,
+                    "dispatch seed={seed:#x} len={len} off={off}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("sse4.1")
+                {
+                    // SAFETY: PCLMULQDQ and SSE4.1 runtime availability checked above.
+                    let got_sse =
+                        unsafe { crate::x86_64::png_kernels::crc32_update_pclmul(seed, slice) };
+                    assert_eq!(got_sse, exp, "pclmul seed={seed:#x} len={len} off={off}");
+                    if std::arch::is_x86_feature_detected!("avx") {
+                        // SAFETY: AVX, PCLMULQDQ, and SSE4.1 runtime availability checked above.
+                        let got_avx = unsafe {
+                            crate::x86_64::png_kernels::crc32_update_pclmul_avx(seed, slice)
+                        };
+                        assert_eq!(
+                            got_avx, exp,
+                            "pclmul_avx seed={seed:#x} len={len} off={off}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            crc32_update(seed, &ff_buf),
+            scalar::crc32_update(seed, &ff_buf)
+        );
+        assert_eq!(
+            crc32_update(seed, &zero_buf),
+            scalar::crc32_update(seed, &zero_buf)
+        );
+    }
+
+    let full = &rand_buf[5..5 + 9_999];
+    let mut acc = 0u32;
+    let mut pos = 0usize;
+    for &step in &[1usize, 15, 63, 64, 65, 79, 80, 127, 128, 129, 2_000, 10_000] {
+        let end = (pos + step).min(full.len());
+        acc = crc32_update(acc, &full[pos..end]);
+        pos = end;
+    }
+    assert_eq!(acc, scalar::crc32_update(0, full));
+}
+
+#[test]
+fn swap_u16_be_ne_matches_scalar_all_lengths_and_alignments() {
+    let src = fill_prng_bytes(0x5A41_1600, 257 + 64);
+    let mut lens: Vec<usize> = (0..=100).collect();
+    lens.extend([255, 256, 257]);
+    for &len in &lens {
+        for &off in &[0usize, 1, 3, 7, 15, 31] {
+            let mut got = src[..off + len + 4].to_vec();
+            let mut exp = got.clone();
+            swap_u16_be_ne(&mut got[off..off + len]);
+            scalar::swap_u16_be_ne(&mut exp[off..off + len]);
+            assert_eq!(got, exp, "len={len} off={off}");
+            if len % 2 == 1 {
+                assert_eq!(got[off + len - 1], src[off + len - 1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn png_unfilter_sub_up_avg_paeth_match_scalar_all_bpps_tails_and_ties() {
+    let src = fill_prng_bytes(0x504E_4701, 1_025 + 64);
+    let prev_src = fill_prng_bytes(0x504E_4702, 1_025 + 64);
+    let mut lens: Vec<usize> = (0..=140).collect();
+    lens.extend([191, 192, 193, 195, 196, 198, 200, 299, 512, 1_025]);
+
+    for &bpp in &[0usize, 1, 2, 3, 4, 5, 6, 8] {
+        for &len in &lens {
+            for &off in &[0usize, 1, 3, 7, 15, 31] {
+                let prev = &prev_src[off..off + len];
+
+                let mut got = src[..off + len + 2].to_vec();
+                let mut exp = got.clone();
+                png_unfilter_sub(&mut got[off..off + len], bpp);
+                scalar::png_unfilter_sub(&mut exp[off..off + len], bpp);
+                assert_eq!(got, exp, "sub bpp={bpp} len={len} off={off}");
+
+                if bpp == 4 {
+                    let mut got = src[..off + len + 2].to_vec();
+                    let mut exp = got.clone();
+                    png_unfilter_up(&mut got[off..off + len], prev);
+                    scalar::png_unfilter_up(&mut exp[off..off + len], prev);
+                    assert_eq!(got, exp, "up len={len} off={off}");
+                }
+
+                let mut got = src[..off + len + 2].to_vec();
+                let mut exp = got.clone();
+                png_unfilter_avg(&mut got[off..off + len], prev, bpp);
+                scalar::png_unfilter_avg(&mut exp[off..off + len], prev, bpp);
+                assert_eq!(got, exp, "avg bpp={bpp} len={len} off={off}");
+
+                let mut got = src[..off + len + 2].to_vec();
+                let mut exp = got.clone();
+                png_unfilter_paeth(&mut got[off..off + len], prev, bpp);
+                scalar::png_unfilter_paeth(&mut exp[off..off + len], prev, bpp);
+                assert_eq!(got, exp, "paeth bpp={bpp} len={len} off={off}");
+            }
+        }
+
+        // Mismatched `prev.len()` (shorter and longer) must leave bytes past `min` untouched.
+        for &(rlen, plen) in &[(250usize, 130usize), (130, 250), (120, 0), (0, 120)] {
+            let mut g_up = src[..rlen].to_vec();
+            let mut e_up = g_up.clone();
+            png_unfilter_up(&mut g_up, &prev_src[..plen]);
+            scalar::png_unfilter_up(&mut e_up, &prev_src[..plen]);
+            assert_eq!(g_up, e_up);
+
+            let mut g_avg = src[..rlen].to_vec();
+            let mut e_avg = g_avg.clone();
+            png_unfilter_avg(&mut g_avg, &prev_src[..plen], bpp);
+            scalar::png_unfilter_avg(&mut e_avg, &prev_src[..plen], bpp);
+            assert_eq!(g_avg, e_avg);
+
+            let mut g_p = src[..rlen].to_vec();
+            let mut e_p = g_p.clone();
+            png_unfilter_paeth(&mut g_p, &prev_src[..plen], bpp);
+            scalar::png_unfilter_paeth(&mut e_p, &prev_src[..plen], bpp);
+            assert_eq!(g_p, e_p);
+        }
+    }
+
+    // Exhaustively test every `(b, c)` in `0..=255 x 0..=255` at all 3-threshold-adjacent `a`
+    // values (including `lo == 256`, `mid < 0`, `mid > 255`, `len == 0`, and `len == 255`) inside
+    // the actual 96-byte tiled `png_unfilter_paeth` path (`bpp = 4`).
+    let mut row = Vec::new();
+    let mut prev = Vec::new();
+    let mut target = Vec::new();
+    for b in 0u16..=255 {
+        for c in 0u16..=255 {
+            let (bi, ci) = (b as i16, c as i16);
+            let q = ci - ((bi - ci) << 1);
+            let lo = bi.min(q);
+            let hi = bi.max(q);
+            let mid = ci + ((ci - bi + ((ci - bi) >> 15)) >> 1);
+            let cands = [
+                0,
+                255,
+                lo - 1,
+                lo,
+                lo + 1,
+                mid - 1,
+                mid,
+                mid + 1,
+                hi - 1,
+                hi,
+                hi + 1,
+                bi,
+            ];
+            for &a_raw in &cands {
+                let a = a_raw.clamp(0, 255) as u8;
+                // Pair of pixels in lane 0..4: setup pixel sets `row = a, prev = c`, next pixel
+                // tests `paeth(a, b, c)` with residual producing `a ^ b ^ c`.
+                prev.push(c as u8);
+                target.push(a);
+                prev.push(b as u8);
+                target.push(a ^ (b as u8) ^ (c as u8));
+            }
+        }
+        if prev.len() >= 1_024 {
+            let npix = prev.len();
+            let mut p4 = vec![0u8; npix * 4];
+            row.clear();
+            row.resize(npix * 4, 0);
+            for k in 0..npix {
+                let a_prev = if k > 0 { target[k - 1] } else { 0 };
+                let c_prev = if k > 0 { prev[k - 1] } else { 0 };
+                let pr = scalar::paeth_predict(a_prev, prev[k], c_prev);
+                let res = target[k].wrapping_sub(pr);
+                for lane in 0..4 {
+                    p4[k * 4 + lane] = prev[k];
+                    row[k * 4 + lane] = res;
+                }
+            }
+            let mut exp = row.clone();
+            png_unfilter_paeth(&mut row, &p4, 4);
+            scalar::png_unfilter_paeth(&mut exp, &p4, 4);
+            assert_eq!(row, exp, "exhaustive Paeth threshold mismatch at b={b}");
+            prev.clear();
+            target.clear();
+        }
+    }
 }

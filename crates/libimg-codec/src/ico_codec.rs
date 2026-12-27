@@ -8,7 +8,7 @@ use libimg_core::{
 use libimg_io::{CycleGuard, SafeCursor};
 
 use crate::bmp_codec::{decode_bmp_dib_for_ico, encode_bmp_dib_for_ico};
-use crate::png_codec::{decode_png, encode_png};
+use crate::png_codec::{decode_png_with_simd, encode_png};
 use crate::preflight::{self, IcoDirEntry, parse_ico_entry};
 use crate::{ContainerKind, DecodedImage, PreflightReport};
 
@@ -78,6 +78,7 @@ fn decode_ico_entry(
     src: &[u8],
     entry: IcoDirEntry,
     budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     let start = usize::try_from(entry.image_offset)
         .map_err(|_| ImgError::overflow("ico_entry_offset_usize", None, None))?;
@@ -96,7 +97,7 @@ fn decode_ico_entry(
     })?;
 
     if payload.starts_with(PNG_MAGIC) {
-        let img = decode_png(payload, budget)?;
+        let img = decode_png_with_simd(payload, budget, simd_enabled)?;
         normalize_to_rgba8(img, budget)
     } else {
         decode_bmp_dib_for_ico(payload, u64::from(entry.image_offset), budget)
@@ -215,13 +216,14 @@ fn normalize_to_rgba8(img: DecodedImage, budget: &ResourceBudget) -> ImgResult<D
 /// [`decode_ico_entries`] to decode every entry in directory order.
 pub fn decode_ico(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
-    decode_ico_preflighted(src, budget, &report)
+    decode_ico_preflighted(src, budget, &report, false)
 }
 
 pub(crate) fn decode_ico_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &PreflightReport,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     let (mut cur, count, dir_end) = parse_ico_header(src, budget, report)?;
     let src_len = src.len() as u64;
@@ -241,7 +243,7 @@ pub(crate) fn decode_ico_preflighted(
             best_score = score;
         }
     }
-    decode_ico_entry(src, best, budget)
+    decode_ico_entry(src, best, budget, simd_enabled)
 }
 
 /// Decode all entries of an ICO container in directory order into `PixelFormat::RGBA8`,
@@ -266,7 +268,7 @@ pub fn decode_ico_entries(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<
         if est_total > 64 * 1024 {
             budget.check_decompressed_ratio(src.len() as u64, est_total)?;
         }
-        let img = decode_ico_entry(src, entry, &entry_budget)?;
+        let img = decode_ico_entry(src, entry, &entry_budget, false)?;
         cumulative_bytes = cumulative_bytes
             .checked_add(img.data.len() as u64)
             .ok_or_else(|| {

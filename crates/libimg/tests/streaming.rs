@@ -597,3 +597,109 @@ fn streaming_bounded_working_set_on_large_pnm_with_tight_live_budget() {
     let spec = ImageSpec::new(4, 1, PixelFormat::RGBA8).unwrap();
     row_bytes_to_rgba_f32(&spec, &[0u8; 16], &mut row_buf).unwrap();
 }
+
+#[test]
+fn streaming_png_affine_rgb8_lut_and_simd_match_full_buffer_and_tight_budget() {
+    let budget = ResourceBudget::default();
+    let ctx_safe = ImgContext::new(budget.clone()).unwrap();
+    let ctx_simd = ImgContext::new(budget.clone())
+        .unwrap()
+        .with_simd_enabled(true);
+
+    // Single fused Affine4x4 with non-zero alpha column (`m3`) and out-of-range outputs.
+    let chain = OpChain::new()
+        .push(Op::ColorMatrix4x4 {
+            matrix: [
+                [1.15, -0.25, 0.10, 0.03],
+                [0.05, 0.90, 0.20, -0.04],
+                [-0.10, 0.30, 1.05, 0.02],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        })
+        .push(Op::Add {
+            value: [0.01, -0.02, 0.05, 0.0],
+        });
+    let compiled = chain.compile_with_budget(&budget).unwrap();
+
+    let mut s = 0x572E_A301u64;
+    let mut next_u8 = || {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (s ^ (s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (z >> 24) as u8
+    };
+
+    for &(w, h) in &[(64u32, 64u32), (513, 9), (1, 4096)] {
+        let spec = ImageSpec::new(w, h, PixelFormat::RGB8).unwrap();
+        let data: Vec<u8> = (0..(w as usize * h as usize * 3))
+            .map(|_| next_u8())
+            .collect();
+        let img =
+            DecodedImage::new(spec.clone(), DecodeCapabilities::default(), data.clone()).unwrap();
+        let png = ctx_safe.encode_bytes(&img, CodecFormat::Png).unwrap();
+
+        // ImgContext decode_bytes / decode_bytes_as / decode_frames / decode_source SIMD parity.
+        let d_safe = ctx_safe.decode_bytes(&png).unwrap();
+        assert_eq!(d_safe.data, data);
+        assert_eq!(ctx_simd.decode_bytes(&png).unwrap().data, data);
+        assert_eq!(
+            ctx_simd
+                .decode_bytes_as(&png, CodecFormat::Png)
+                .unwrap()
+                .data,
+            data
+        );
+        assert_eq!(
+            ctx_simd.decode_frames(&png).unwrap().frames[0].image.data,
+            data
+        );
+        let src = libimg::io::SliceSource::new(&png);
+        assert_eq!(ctx_simd.decode_source(&src).unwrap().0.data, data);
+
+        // Reference row-by-row scalar evaluation.
+        let rb = w as usize * 3;
+        let mut expected = vec![0u8; data.len()];
+        let mut f32_row = vec![[0.0f32; 4]; w as usize];
+        for y in 0..h as usize {
+            row_bytes_to_rgba_f32(&spec, &data[y * rb..(y + 1) * rb], &mut f32_row).unwrap();
+            compiled.eval_span_inplace(y as u32, 0, &mut f32_row);
+            rgba_f32_to_row_bytes(&spec, &f32_row, &mut expected[y * rb..(y + 1) * rb]).unwrap();
+        }
+
+        let mut sink_safe = PixelCollectorSink::new();
+        StreamPipeline::new(budget.clone())
+            .unwrap()
+            .with_opchain(chain.clone())
+            .execute_reader(Cursor::new(&png), &mut sink_safe)
+            .unwrap();
+        assert_eq!(sink_safe.data, expected, "scalar LUT parity {w}x{h}");
+
+        let mut sink_simd = PixelCollectorSink::new();
+        StreamPipeline::new(budget.clone())
+            .unwrap()
+            .with_simd_enabled(true)
+            .with_opchain(chain.clone())
+            .execute_seekable(Cursor::new(&png), &mut sink_simd)
+            .unwrap();
+        assert_eq!(sink_simd.data.len(), expected.len());
+        for (&a, &b) in sink_simd.data.iter().zip(&expected) {
+            assert!(a.abs_diff(b) <= 1, "simd stream {w}x{h}: {a} vs {b}");
+        }
+
+        // Tight budget (fits the 12,288 B collector sink and PNG header probe, below
+        // `base_row_scratches + AffineRgb8Lut = 12,704 B`) on 64x64 falls back to span scratch.
+        if (w, h) == (64, 64) {
+            let tight = ResourceBudget {
+                max_live_bytes: 12_600,
+                ..ResourceBudget::default()
+            };
+            let mut sink_tight = PixelCollectorSink::new();
+            let rep = StreamPipeline::new(tight)
+                .unwrap()
+                .with_opchain(chain.clone())
+                .execute_reader(Cursor::new(&png), &mut sink_tight)
+                .unwrap();
+            assert_eq!(sink_tight.data, expected);
+            assert!(rep.peak_working_set_bytes < 4 * 1024);
+        }
+    }
+}

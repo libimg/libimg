@@ -36,55 +36,76 @@ impl Adler32 {
         let mut s1 = self.s1;
         let mut s2 = self.s2;
         for chunk in data.chunks(ADLER_NMAX) {
-            #[cfg(target_feature = "avx2")]
-            {
-                let n = chunk.len() as u32;
-                let mut sum1 = 0u32;
-                let mut sum2 = 0u32;
-                for (i, &b) in chunk.iter().enumerate() {
-                    let v = u32::from(b);
-                    sum1 += v;
-                    sum2 += v * (n - i as u32);
+            // Dual 16-lane `u16` accumulators avoid horizontal reductions inside the inner loop
+            // and auto-vectorize cleanly to baseline 128-bit SIMD (SSE2/NEON/simd128).
+            // Batched by 23 blocks (368 B): `s1_lanes[i] <= 255 * 23 = 5,865` and
+            // `s2_lanes[i] <= 255 * (22 * 23 / 2) = 64,515 <= u16::MAX`.
+            let (blocks, tail) = chunk.as_chunks::<16>();
+            let (batches, rem) = blocks.as_chunks::<23>();
+            for batch in batches {
+                let mut s1_lanes = [0u16; 16];
+                let mut s2_lanes = [0u16; 16];
+                for b in batch {
+                    for i in 0..16 {
+                        s2_lanes[i] = s2_lanes[i].wrapping_add(s1_lanes[i]);
+                        s1_lanes[i] = s1_lanes[i].wrapping_add(u16::from(b[i]));
+                    }
                 }
-                s2 += s1 * n + sum2;
+                let mut sum1 = 0u32;
+                let mut sum2_prior = 0u32;
+                let mut sum2_rem = 0u32;
+                for i in 0..16 {
+                    sum1 += u32::from(s1_lanes[i]);
+                    sum2_prior += u32::from(s2_lanes[i]);
+                    sum2_rem += u32::from(s1_lanes[i]) * (16 - i as u32);
+                }
+                s2 += (s1 * 23 + sum2_prior) * 16 + sum2_rem;
                 s1 += sum1;
             }
-            #[cfg(not(target_feature = "avx2"))]
-            {
-                // 8-byte SWAR in 16-bit lanes, batched by 256 blocks (2 KiB) so each lane stays
-                // `<= 255 * 256 = 65,280 <= u16::MAX` and `e + o` sums to `<= 2,040 <= u16::MAX`.
-                let (blocks, tail) = chunk.as_chunks::<8>();
-                for batch in blocks.chunks(256) {
-                    let mut even = 0u64;
-                    let mut odd = 0u64;
-                    let mut s1_acc = 0u32;
-                    for b in batch {
-                        s1_acc += s1;
-                        let w = u64::from_le_bytes(*b);
-                        let e = w & 0x00FF_00FF_00FF_00FF;
-                        let o = (w >> 8) & 0x00FF_00FF_00FF_00FF;
-                        even += e;
-                        odd += o;
-                        let sum = (e + o).wrapping_mul(0x0001_0001_0001_0001) >> 48;
-                        s1 += sum as u32;
-                    }
-                    s2 += s1_acc * 8;
-                    for k in 0..4 {
-                        let ev = ((even >> (k * 16)) & 0xFFFF) as u32;
-                        let od = ((odd >> (k * 16)) & 0xFFFF) as u32;
-                        s2 += ev * (8 - 2 * k as u32) + od * (7 - 2 * k as u32);
+            if !rem.is_empty() {
+                let mut s1_lanes = [0u16; 16];
+                let mut s2_lanes = [0u16; 16];
+                for b in rem {
+                    for i in 0..16 {
+                        s2_lanes[i] = s2_lanes[i].wrapping_add(s1_lanes[i]);
+                        s1_lanes[i] = s1_lanes[i].wrapping_add(u16::from(b[i]));
                     }
                 }
-                for &b in tail {
-                    s1 += u32::from(b);
-                    s2 += s1;
+                let mut sum1 = 0u32;
+                let mut sum2_prior = 0u32;
+                let mut sum2_rem = 0u32;
+                for i in 0..16 {
+                    sum1 += u32::from(s1_lanes[i]);
+                    sum2_prior += u32::from(s2_lanes[i]);
+                    sum2_rem += u32::from(s1_lanes[i]) * (16 - i as u32);
                 }
+                s2 += (s1 * (rem.len() as u32) + sum2_prior) * 16 + sum2_rem;
+                s1 += sum1;
+            }
+            for &b in tail {
+                s1 += u32::from(b);
+                s2 += s1;
             }
             s1 %= ADLER_MOD;
             s2 %= ADLER_MOD;
         }
         self.s1 = s1;
         self.s2 = s2;
+    }
+
+    /// Feed `data` into the running Adler-32 checksum, dispatching to the isolated `libimg-simd`
+    /// kernel when `simd_enabled` is `true` and the `simd` feature is compiled in.
+    #[inline]
+    pub fn update_with_simd(&mut self, data: &[u8], simd_enabled: bool) {
+        #[cfg(feature = "simd")]
+        if simd_enabled && data.len() >= 64 {
+            let next = libimg_simd::adler32_update(self.finalize(), data);
+            self.s1 = next & 0xFFFF;
+            self.s2 = next >> 16;
+            return;
+        }
+        let _ = simd_enabled;
+        self.update(data);
     }
 
     /// Return the current 32-bit Adler-32 digest (`(s2 << 16) | s1`).
@@ -136,7 +157,24 @@ const fn make_crc32_slice16_tables() -> [[u32; 256]; 16] {
     tables
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static CRC32_TABLES: [[u32; 256]; 16] = make_crc32_slice16_tables();
+
+#[cfg(target_arch = "wasm32")]
+static CRC32_TABLES: std::sync::OnceLock<[[u32; 256]; 16]> = std::sync::OnceLock::new();
+
+#[inline(always)]
+fn crc32_tables() -> &'static [[u32; 256]; 16] {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        &CRC32_TABLES
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Populate lazily on wasm32 so 16 KiB of incompressible table data stays out of `.wasm`.
+        CRC32_TABLES.get_or_init(make_crc32_slice16_tables)
+    }
+}
 
 /// Streaming RFC 1952 / ISO 3309 (IEEE 802.3) CRC-32 checksum accumulator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,33 +206,45 @@ impl Crc32 {
     /// Feed `data` into the running CRC-32 checksum.
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.state;
+        let t = crc32_tables();
         let (blocks, tail) = data.as_chunks::<16>();
         for b in blocks {
             let c0 = crc ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            let t = &CRC32_TABLES;
-            let a = t[15][(c0 & 0xFF) as usize]
-                ^ t[14][((c0 >> 8) & 0xFF) as usize]
-                ^ t[13][((c0 >> 16) & 0xFF) as usize]
-                ^ t[12][(c0 >> 24) as usize];
-            let d = t[11][b[4] as usize]
-                ^ t[10][b[5] as usize]
-                ^ t[9][b[6] as usize]
-                ^ t[8][b[7] as usize];
-            let e = t[7][b[8] as usize]
-                ^ t[6][b[9] as usize]
-                ^ t[5][b[10] as usize]
-                ^ t[4][b[11] as usize];
-            let f = t[3][b[12] as usize]
-                ^ t[2][b[13] as usize]
-                ^ t[1][b[14] as usize]
-                ^ t[0][b[15] as usize];
-            crc = (a ^ d) ^ (e ^ f);
+            let c1 = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            let c2 = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+            let c3 = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+            // Fold the 12 `crc`-independent bytes before `c0` so the loop-carried `crc` dependency
+            // only waits on the final 4 table lookups instead of all 16 serialized XORs.
+            let x1 = (t[11][(c1 & 0xFF) as usize] ^ t[10][((c1 >> 8) & 0xFF) as usize])
+                ^ (t[9][((c1 >> 16) & 0xFF) as usize] ^ t[8][(c1 >> 24) as usize]);
+            let x2 = (t[7][(c2 & 0xFF) as usize] ^ t[6][((c2 >> 8) & 0xFF) as usize])
+                ^ (t[5][((c2 >> 16) & 0xFF) as usize] ^ t[4][(c2 >> 24) as usize]);
+            let x3 = (t[3][(c3 & 0xFF) as usize] ^ t[2][((c3 >> 8) & 0xFF) as usize])
+                ^ (t[1][((c3 >> 16) & 0xFF) as usize] ^ t[0][(c3 >> 24) as usize]);
+            let x0 = (t[15][(c0 & 0xFF) as usize] ^ t[14][((c0 >> 8) & 0xFF) as usize])
+                ^ (t[13][((c0 >> 16) & 0xFF) as usize] ^ t[12][(c0 >> 24) as usize]);
+            crc = ((x1 ^ x2) ^ x3) ^ x0;
         }
         for &b in tail {
-            crc = (crc >> 8) ^ CRC32_TABLES[0][((crc as u8) ^ b) as usize];
+            crc = (crc >> 8) ^ t[0][((crc as u8) ^ b) as usize];
         }
         self.state = crc;
         self.amount = self.amount.wrapping_add(data.len() as u64);
+    }
+
+    /// Feed `data` into the running CRC-32 checksum, dispatching to the isolated `libimg-simd`
+    /// carryless-multiplication kernel when `simd_enabled` is `true` and the `simd` feature is
+    /// compiled in.
+    #[inline]
+    pub fn update_with_simd(&mut self, data: &[u8], simd_enabled: bool) {
+        #[cfg(feature = "simd")]
+        if simd_enabled && data.len() >= 64 {
+            self.state = !libimg_simd::crc32_update(self.finalize(), data);
+            self.amount = self.amount.wrapping_add(data.len() as u64);
+            return;
+        }
+        let _ = simd_enabled;
+        self.update(data);
     }
 
     /// Return the current 32-bit CRC-32 digest.

@@ -221,23 +221,31 @@ fn assert_matches_png_oracle(bytes: &[u8], check_stream: bool, ctx: &str) -> Dec
     );
     assert_eq!(got.data, odata, "{ctx}: pixels");
 
+    let got_simd = libimg_codec::PreflightedBytes::check(bytes, &budget)
+        .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Png, true))
+        .unwrap_or_else(|e| panic!("{ctx}: libimg decode_format_with_simd failed: {e}"));
+    assert_eq!(got_simd.data, odata, "{ctx}: simd pixels");
+
     if check_stream {
-        let mut sdec = open_stream_decoder(Cursor::new(bytes), &budget)
-            .unwrap_or_else(|e| panic!("{ctx}: open_stream_decoder failed: {e}"));
-        assert_eq!(sdec.spec().format, got.spec.format, "{ctx}: stream format");
-        assert_eq!(sdec.spec().color, got.spec.color, "{ctx}: stream color");
-        let rb = sdec.spec().row_bytes().unwrap();
-        let mut row = vec![0u8; rb];
-        let mut streamed = Vec::with_capacity(odata.len());
-        while sdec
-            .read_next_row(&mut row)
-            .unwrap_or_else(|e| panic!("{ctx}: stream read_next_row failed: {e}"))
-        {
-            streamed.extend_from_slice(&row);
+        for simd in [false, true] {
+            let mut sdec = open_stream_decoder(Cursor::new(bytes), &budget)
+                .unwrap_or_else(|e| panic!("{ctx}: open_stream_decoder failed: {e}"));
+            sdec.set_simd_enabled(simd);
+            assert_eq!(sdec.spec().format, got.spec.format, "{ctx}: stream format");
+            assert_eq!(sdec.spec().color, got.spec.color, "{ctx}: stream color");
+            let rb = sdec.spec().row_bytes().unwrap();
+            let mut row = vec![0u8; rb];
+            let mut streamed = Vec::with_capacity(odata.len());
+            while sdec
+                .read_next_row(&mut row)
+                .unwrap_or_else(|e| panic!("{ctx}: stream read_next_row (simd={simd}) failed: {e}"))
+            {
+                streamed.extend_from_slice(&row);
+            }
+            sdec.finish()
+                .unwrap_or_else(|e| panic!("{ctx}: stream finish (simd={simd}) failed: {e}"));
+            assert_eq!(streamed, odata, "{ctx}: streamed pixels (simd={simd})");
         }
-        sdec.finish()
-            .unwrap_or_else(|e| panic!("{ctx}: stream finish failed: {e}"));
-        assert_eq!(streamed, odata, "{ctx}: streamed pixels");
     }
     got
 }
@@ -2575,4 +2583,131 @@ fn e2e_streaming_reader_writer_edge_cases() {
     assert!(s_ord.write_row(0, &[0; 5]).is_err());
     s_ord.write_row(0, &[0; 6]).unwrap();
     assert!(s_ord.finish().is_err()); // only 1 of 2 rows written
+}
+
+#[test]
+fn e2e_png_simd_mixed_filters_apng_ico_and_extra_zlib_bytes() {
+    let budget = ResourceBudget::default();
+    let mut rng = SplitMix64::new(0x51D0_504E);
+
+    // Exercise every direct bpp (1, 2, 3, 4, 6, 8), mixed filter sequences (including None/Sub
+    // followed by Up/Avg/Paeth for streaming `peek_byte` prev-row skip-copy), and odd widths
+    // crossing 12/24/96-byte unfilter boundaries.
+    let filter_seq = [4u8, 0, 2, 1, 3, 0, 4, 1, 2, 3, 4, 0, 1, 4];
+    for &(ct, bd, bpp) in &[
+        (0u8, 8u8, 1usize),
+        (0, 16, 2),
+        (2, 8, 3),
+        (6, 8, 4),
+        (2, 16, 6),
+        (6, 16, 8),
+    ] {
+        for &w in &[1u32, 2, 3, 4, 5, 7, 11, 12, 13, 17, 33, 64, 97, 131] {
+            let h = filter_seq.len() as u32;
+            let row_bytes = (w as usize) * bpp;
+            let mut raw = Vec::with_capacity((row_bytes + 1) * filter_seq.len());
+            for &f in &filter_seq {
+                raw.push(f);
+                for _ in 0..row_bytes {
+                    raw.push(rng.next_u64() as u8);
+                }
+            }
+            let idat = zlib_compress(&raw, FlateCompression::default());
+            let ihdr = make_ihdr(w, h, bd, ct, 0, 0, 0);
+            let bytes = assemble_png(&[(b"IHDR", &ihdr), (b"IDAT", &idat), (b"IEND", &[])]);
+            let got = assert_matches_png_oracle(&bytes, true, &format!("ct={ct} bd={bd} w={w}"));
+
+            // Also verify seekable stream decoder with SIMD enabled.
+            let mut seek_dec =
+                libimg_codec::stream::open_seekable_stream_decoder(Cursor::new(&bytes), &budget)
+                    .unwrap();
+            seek_dec.set_simd_enabled(true);
+            let mut row = vec![0u8; row_bytes];
+            let mut out = Vec::with_capacity(got.data.len());
+            while seek_dec.read_next_row(&mut row).unwrap() {
+                out.extend_from_slice(&row);
+            }
+            seek_dec.finish().unwrap();
+            assert_eq!(out, got.data, "seekable simd ct={ct} bd={bd} w={w}");
+        }
+    }
+
+    // Extra decompressed bytes (+1 inside ZBUF_FAST_HEADROOM, +400 beyond it) must be rejected
+    // for both scalar and SIMD, and repeated streaming `read_next_row` after error must not panic.
+    for extra in [1usize, 320, 400] {
+        let (w, h) = (37u32, 4u32);
+        let mut raw = vec![0u8; (w as usize * 3 + 1) * h as usize + extra];
+        for y in 0..h as usize {
+            raw[y * (w as usize * 3 + 1)] = 4;
+        }
+        let idat = zlib_compress(&raw, FlateCompression::fast());
+        let ihdr = make_ihdr(w, h, 8, 2, 0, 0, 0);
+        let bytes = assemble_png(&[(b"IHDR", &ihdr), (b"IDAT", &idat), (b"IEND", &[])]);
+        for simd in [false, true] {
+            let res = libimg_codec::PreflightedBytes::check(&bytes, &budget)
+                .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Png, simd));
+            assert!(res.is_err(), "extra={extra} simd={simd} must fail");
+            let mut sdec = open_stream_decoder(Cursor::new(&bytes), &budget).unwrap();
+            sdec.set_simd_enabled(simd);
+            let mut row = vec![0u8; w as usize * 3];
+            assert!(sdec.read_next_row(&mut row).is_err());
+            let _ = sdec.read_next_row(&mut row);
+        }
+    }
+
+    // Corrupt IDAT CRC (with > 64 B IDAT so PCLMULQDQ runs) must fail under both scalar and SIMD.
+    let mut raw_ok = vec![0u8; 16 * 129];
+    for row in raw_ok.as_chunks_mut::<129>().0 {
+        for b in &mut row[1..] {
+            *b = rng.next_u64() as u8;
+        }
+    }
+    let idat_ok = zlib_compress(&raw_ok, FlateCompression::fast());
+    assert!(idat_ok.len() > 128);
+    let ihdr_ok = make_ihdr(128, 16, 8, 0, 0, 0, 0);
+    let mut bad_crc = assemble_png(&[(b"IHDR", &ihdr_ok), (b"IDAT", &idat_ok), (b"IEND", &[])]);
+    let idat_crc_pos = bad_crc.len() - 12 - 1;
+    bad_crc[idat_crc_pos] ^= 0x80;
+    for simd in [false, true] {
+        let res = libimg_codec::PreflightedBytes::check(&bad_crc, &budget)
+            .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Png, simd));
+        assert!(res.is_err(), "bad IDAT CRC simd={simd} must fail");
+    }
+
+    // Multi-frame APNG: `decode_frames_with_simd(true)` matches `decode_frames` bit-for-bit.
+    let spec = ImageSpec::new(41, 9, PixelFormat::RGBA8).unwrap();
+    let mut frames = Vec::new();
+    for f in 0..3u32 {
+        let data: Vec<u8> = (0..41 * 9 * 4)
+            .map(|i| (rng.next_u64() as u8).wrapping_add((f * 31 + i as u32) as u8))
+            .collect();
+        let img = DecodedImage::new(spec.clone(), DecodeCapabilities::default(), data).unwrap();
+        frames.push(ImageFrame::new(img));
+    }
+    let seq = ImageSequence::from_frames(frames)
+        .unwrap()
+        .with_loop_count(LoopCount::Infinite);
+    let apng = encode_png_frames(&seq).unwrap();
+    let s_safe = decode_png_frames(&apng, &budget).unwrap();
+    let s_simd = libimg_codec::sequence::decode_frames_with_simd(&apng, &budget, true).unwrap();
+    assert_eq!(s_safe.frames.len(), s_simd.frames.len());
+    for (a, b) in s_safe.frames.iter().zip(&s_simd.frames) {
+        assert_eq!(a.image.data, b.image.data);
+    }
+
+    // PNG-in-ICO parity when `ico` feature is enabled.
+    #[cfg(feature = "ico")]
+    {
+        let ico_spec = ImageSpec::new(37, 13, PixelFormat::RGBA8).unwrap();
+        let ico_px: Vec<u8> = (0..37 * 13 * 4).map(|_| rng.next_u64() as u8).collect();
+        let ico = libimg_codec::encode_ico(&ico_spec, &ico_px).unwrap();
+        let i_safe = libimg_codec::PreflightedBytes::check(&ico, &budget)
+            .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Ico, false))
+            .unwrap();
+        let i_simd = libimg_codec::PreflightedBytes::check(&ico, &budget)
+            .and_then(|p| p.decode_format_with_simd(libimg_codec::CodecFormat::Ico, true))
+            .unwrap();
+        assert_eq!(i_safe.data, ico_px);
+        assert_eq!(i_simd.data, ico_px);
+    }
 }

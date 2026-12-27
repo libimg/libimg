@@ -33,11 +33,13 @@ avif = []
 farbfeld = []
 dds = []
 psd = []
+simd = ["dep:libimg-simd", "libimg-io/simd"]
 
 [dependencies]
 libimg-core.workspace = true
 libimg-io.workspace = true
 libimg-raw = { workspace = true, optional = true }
+libimg-simd = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 

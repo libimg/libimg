@@ -1141,6 +1141,7 @@ dependencies = [
  "libimg-core",
  "libimg-io",
  "libimg-raw",
+ "libimg-simd",
  "libimg-test",
  "png",
  "ravif",
@@ -1186,6 +1187,7 @@ name = "libimg-io"
 version = "0.1.0"
 dependencies = [
  "libimg-core",
+ "libimg-simd",
  "libimg-test",
  "serde",
  "tempfile",

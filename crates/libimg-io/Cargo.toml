@@ -12,8 +12,13 @@ keywords = ["image", "io", "range-read", "streaming", "cursor"]
 categories = ["multimedia::images", "filesystem", "parsing"]
 exclude = ["tests/"]
 
+[features]
+default = []
+simd = ["dep:libimg-simd"]
+
 [dependencies]
 libimg-core.workspace = true
+libimg-simd = { workspace = true, optional = true }
 serde.workspace = true
 
 [dev-dependencies]

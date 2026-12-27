@@ -22,8 +22,22 @@ use crate::sequence::{
 };
 use crate::{DecodedImage, PreflightReport};
 
-pub(crate) use self::decode::{PngReader, PngReaderOptions, STREAM_ZBUF_CAP};
-use self::decode::{SLICE_ZBUF_CAP, iccp_over_budget_err, parse_fctl_payload};
+use self::decode::{
+    LARGE_ZBUF_CAP, SLICE_ZBUF_CAP, STREAM_ZBUF_CAP, iccp_over_budget_err, parse_fctl_payload,
+};
+pub(crate) use self::decode::{PngReader, PngReaderOptions};
+
+/// Select a budget-appropriate sliding-window zlib buffer capacity for PNG decoding.
+#[inline]
+pub(crate) const fn zbuf_cap_for_budget(budget: &ResourceBudget) -> usize {
+    if budget.max_live_bytes >= 2 * 1024 * 1024 {
+        LARGE_ZBUF_CAP
+    } else if budget.max_live_bytes >= 256 * 1024 {
+        SLICE_ZBUF_CAP
+    } else {
+        STREAM_ZBUF_CAP
+    }
+}
 use self::encode::{
     DEFAULT_IDAT_CHUNK_BYTES, FctlParams, FrameChunkMode, write_fctl_chunk, write_iend,
     write_png_header,
@@ -316,8 +330,16 @@ fn build_color_info(cicp: Option<Cicp>, has_alpha: bool) -> ColorInfo {
 /// Decode a PNG image using the clean-room ISO/IEC 15948 decoder gated by
 /// [`preflight::check_container_preflight`] and [`ResourceBudget`] (`B1`–`B10`).
 pub fn decode_png(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
+    decode_png_with_simd(src, budget, false)
+}
+
+pub(crate) fn decode_png_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<DecodedImage> {
     let (report, hints) = preflight::check_container_preflight_with_hints(src, budget)?;
-    decode_png_preflighted(src, budget, &report, hints.png)
+    decode_png_preflighted(src, budget, &report, hints.png, simd_enabled)
 }
 
 pub(crate) fn decode_png_preflighted(
@@ -325,12 +347,9 @@ pub(crate) fn decode_png_preflighted(
     budget: &ResourceBudget,
     report: &PreflightReport,
     hints: PngPreflightHints,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
-    let zbuf_cap = if budget.max_live_bytes >= 256 * 1024 {
-        SLICE_ZBUF_CAP
-    } else {
-        STREAM_ZBUF_CAP
-    };
+    let zbuf_cap = zbuf_cap_for_budget(budget);
     let eager_icc = if hints.scanned {
         hints.iccp_inflated
     } else {
@@ -343,6 +362,7 @@ pub(crate) fn decode_png_preflighted(
             capture_iccp: eager_icc.is_none(),
             capture_exif: false,
             zbuf_cap,
+            simd_enabled,
         },
     )?;
 
@@ -480,6 +500,14 @@ pub fn encode_png(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
 /// `budget.check_dimensions`, and cumulative `budget.check_alloc_bytes` (including compositing
 /// and scratch buffers) before allocating frame memory.
 pub fn decode_png_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<ImageSequence> {
+    decode_png_frames_with_simd(src, budget, false)
+}
+
+pub(crate) fn decode_png_frames_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<ImageSequence> {
     let (report, hints) = preflight::check_container_preflight_with_hints(src, budget)?;
     if report.container != crate::ContainerKind::Png {
         return Err(ImgError::malformed(
@@ -488,11 +516,7 @@ pub fn decode_png_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<Image
         ));
     }
 
-    let zbuf_cap = if budget.max_live_bytes >= 256 * 1024 {
-        SLICE_ZBUF_CAP
-    } else {
-        STREAM_ZBUF_CAP
-    };
+    let zbuf_cap = zbuf_cap_for_budget(budget);
     let mut png_hints = hints.png;
     let mut reader = PngReader::read_info(
         Cursor::new(src),
@@ -501,6 +525,7 @@ pub fn decode_png_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<Image
             capture_iccp: !(png_hints.scanned && png_hints.iccp_inflated.is_some()),
             capture_exif: false,
             zbuf_cap,
+            simd_enabled,
         },
     )?;
 
@@ -530,7 +555,7 @@ pub fn decode_png_frames(src: &[u8], budget: &ResourceBudget) -> ImgResult<Image
             png_hints.iccp_inflated = reader.take_icc_profile();
         }
         drop(reader);
-        let img = decode_png_preflighted(src, budget, &report, png_hints)?;
+        let img = decode_png_preflighted(src, budget, &report, png_hints, simd_enabled)?;
         return Ok(ImageSequence::from_frames(vec![ImageFrame::new(img)])?
             .with_loop_count(LoopCount::ONCE));
     }

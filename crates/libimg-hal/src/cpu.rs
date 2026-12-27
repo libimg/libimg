@@ -1353,13 +1353,14 @@ const HALF_MINUS_ULP: f32 = f32::from_bits(0x3eff_ffff);
 
 #[inline]
 fn quantize_unorm8_fast(v: f32) -> u8 {
-    if v >= 1.0 {
-        255
-    } else if v > 0.0 {
-        (v * 255.0 + HALF_MINUS_ULP) as u8
+    // Branchless clamp preserving `NaN -> 0`, `<= 0.0 -> 0`, `>= 1.0 -> 255`, and exact
+    // ties-away-from-zero rounding on `(0.0, 1.0)`.
+    let clamped = if v > 0.0 {
+        if v < 1.0 { v } else { 1.0 }
     } else {
-        0
-    }
+        0.0
+    };
+    (clamped * 255.0 + HALF_MINUS_ULP) as u8
 }
 
 #[cfg(feature = "simd")]

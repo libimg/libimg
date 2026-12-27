@@ -948,8 +948,16 @@ impl ImgContext {
 
     /// Decode bytes explicitly using `format` under `self.budget`.
     pub fn decode_bytes_as(&self, src: &[u8], format: CodecFormat) -> ImgResult<DecodedImage> {
-        #[cfg(all(feature = "simd", any(feature = "dng", feature = "raw")))]
-        if self.simd_enabled() && matches!(format, CodecFormat::Dng | CodecFormat::Raw) {
+        #[cfg(all(
+            feature = "simd",
+            any(feature = "dng", feature = "raw", feature = "png", feature = "ico")
+        ))]
+        if self.simd_enabled()
+            && matches!(
+                format,
+                CodecFormat::Dng | CodecFormat::Raw | CodecFormat::Png | CodecFormat::Ico
+            )
+        {
             return PreflightedBytes::check(src, &self.budget)?
                 .decode_format_with_simd(format, true);
         }
@@ -991,6 +999,10 @@ impl ImgContext {
     /// Decode all frames or pages (`GIF`, `APNG`/`PNG`, `WebP`, `AVIF`/`avis`, multi-page `TIFF`)
     /// from `src` under `self.budget`.
     pub fn decode_frames(&self, src: &[u8]) -> ImgResult<libimg_codec::ImageSequence> {
+        #[cfg(all(feature = "simd", feature = "png"))]
+        if self.simd_enabled() {
+            return libimg_codec::sequence::decode_frames_with_simd(src, &self.budget, true);
+        }
         libimg_codec::decode_frames(src, &self.budget)
     }
 

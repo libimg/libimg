@@ -87,11 +87,190 @@ fn unfilter_avg_n<const BPP: usize>(row: &mut [u8], prev: &[u8]) {
         .zip(prev.as_chunks::<BPP>().0)
     {
         for i in 0..BPP {
-            let avg = ((u16::from(a[i]) + u16::from(b[i])) >> 1) as u8;
-            let v = px[i].wrapping_add(avg);
+            let v = px[i].wrapping_add(((u16::from(a[i]) + u16::from(b[i])) >> 1) as u8);
             px[i] = v;
             a[i] = v;
         }
+    }
+}
+
+/// Unfilter a Paeth scanline tail starting at byte `start` (exact ISO/IEC 15948 §9.4).
+#[inline]
+fn unfilter_paeth_tail(row: &mut [u8], prev: &[u8], bpp: usize, start: usize) {
+    let n = row.len().min(prev.len());
+    for i in start..n {
+        let (a, c) = if i >= bpp {
+            (row[i - bpp], prev[i - bpp])
+        } else {
+            (0, 0)
+        };
+        row[i] = row[i].wrapping_add(paeth_predict(a, prev[i], c));
+    }
+}
+
+/// Branchless 3-threshold Paeth unfilter for power-of-two pixel strides (`W = 4, 8`).
+///
+/// For fixed `(b, c)` in `0..=255`, let `d = b - c` and `q = c - 2 * d` (`q in -510..=765`).
+/// With exact ISO/IEC 15948 §9.4 tie-breaking (`a`, then `b`, then `c`), `paeth(a, b, c)` equals:
+/// - `a` when `a <= lo || a >= hi`, where `lo = min(b, q)` and `hi = max(b, q)`,
+/// - `min(b, c)` for `lo < a <= mid`, and `max(b, c)` for `mid < a < hi`, where
+///   `mid = c + ((c - b + ((c - b) >> 15)) >> 1)` (`(c - b) >> 15` is `-1` iff `b > c`).
+///
+/// Computing `lo`, `hi`, `mid`, `vlo`, and `vhi` depends only on `(b, c, x)`, keeping the
+/// loop-carried recurrence on `a` to three parallel `i16` compares and two selects.
+#[inline(never)]
+fn unfilter_paeth_pow2<const W: usize>(row: &mut [u8], prev: &[u8]) {
+    let n = row.len().min(prev.len());
+    let mut a = [0i16; W];
+    let mut c = [0i16; W];
+    let (rc, _) = row[..n].as_chunks_mut::<W>();
+    let (pc, _) = prev[..n].as_chunks::<W>();
+    let done = rc.len() * W;
+    for (px, above) in rc.iter_mut().zip(pc) {
+        let mut b = [0i16; W];
+        let mut ob = [0u8; W];
+        for i in 0..W {
+            let bi = i16::from(above[i]);
+            let ci = c[i];
+            let xi = i16::from(px[i]);
+            let ai = a[i];
+            let d = bi - ci;
+            let q = ci - (d << 1);
+            let lo = bi.min(q);
+            let hi = bi.max(q);
+            let cb = ci - bi;
+            let mid = ci + ((cb + (cb >> 15)) >> 1);
+            let vlo = (bi.min(ci) + xi) & 0xFF;
+            let vhi = (bi.max(ci) + xi) & 0xFF;
+            let ax = (ai + xi) & 0xFF;
+            let bc = if ai > mid { vhi } else { vlo };
+            let r = if (ai > lo) & (ai < hi) { bc } else { ax };
+            a[i] = r;
+            b[i] = bi;
+            ob[i] = r as u8;
+        }
+        *px = ob;
+        c = b;
+    }
+    if done < n {
+        unfilter_paeth_tail(row, prev, W, done);
+    }
+}
+
+/// Branchless 3-threshold Paeth unfilter for `bpp = 3` (4 pixels / 12 bytes per iteration,
+/// zero scratch buffers, zero cross-iteration store-forwarding overlap).
+#[inline(never)]
+fn unfilter_paeth_3(row: &mut [u8], prev: &[u8]) {
+    let n = row.len().min(prev.len());
+    let mut a = [0i16; 4];
+    let mut c = [0i16; 4];
+    let (rc, _) = row[..n].as_chunks_mut::<12>();
+    let (pc, _) = prev[..n].as_chunks::<12>();
+    let done = rc.len() * 12;
+    for (r12, p12) in rc.iter_mut().zip(pc) {
+        let mut xs = [[0u8; 4]; 4];
+        let mut bs = [[0u8; 4]; 4];
+        xs[0].copy_from_slice(&r12[0..4]);
+        xs[1].copy_from_slice(&r12[3..7]);
+        xs[2].copy_from_slice(&r12[6..10]);
+        xs[3] = [r12[9], r12[10], r12[11], 0];
+        bs[0].copy_from_slice(&p12[0..4]);
+        bs[1].copy_from_slice(&p12[3..7]);
+        bs[2].copy_from_slice(&p12[6..10]);
+        bs[3] = [p12[9], p12[10], p12[11], 0];
+        for k in 0..4 {
+            let mut b = [0i16; 4];
+            let mut ob = [0u8; 4];
+            for i in 0..4 {
+                let bi = i16::from(bs[k][i]);
+                let ci = c[i];
+                let xi = i16::from(xs[k][i]);
+                let ai = a[i];
+                let d = bi - ci;
+                let q = ci - (d << 1);
+                let lo = bi.min(q);
+                let hi = bi.max(q);
+                let cb = ci - bi;
+                let mid = ci + ((cb + (cb >> 15)) >> 1);
+                let vlo = (bi.min(ci) + xi) & 0xFF;
+                let vhi = (bi.max(ci) + xi) & 0xFF;
+                let ax = (ai + xi) & 0xFF;
+                let bc = if ai > mid { vhi } else { vlo };
+                let r = if (ai > lo) & (ai < hi) { bc } else { ax };
+                a[i] = r;
+                b[i] = bi;
+                ob[i] = r as u8;
+            }
+            c = b;
+            if k < 3 {
+                r12[k * 3..k * 3 + 4].copy_from_slice(&ob);
+            } else {
+                r12[9] = ob[0];
+                r12[10] = ob[1];
+                r12[11] = ob[2];
+            }
+        }
+    }
+    if done < n {
+        unfilter_paeth_tail(row, prev, 3, done);
+    }
+}
+
+/// Branchless 3-threshold Paeth unfilter for `bpp = 6` (RGB16), processing 4 pixels (24 bytes)
+/// per iteration with overlapping 8-byte loads so LLVM emits `i16x8` SIMD with zero scratch
+/// buffers and zero cross-iteration store-forwarding overlap.
+#[inline(never)]
+fn unfilter_paeth_6(row: &mut [u8], prev: &[u8]) {
+    let n = row.len().min(prev.len());
+    let mut a = [0i16; 8];
+    let mut c = [0i16; 8];
+    let (rc, _) = row[..n].as_chunks_mut::<24>();
+    let (pc, _) = prev[..n].as_chunks::<24>();
+    let done = rc.len() * 24;
+    for (r24, p24) in rc.iter_mut().zip(pc) {
+        let mut xs = [[0u8; 8]; 4];
+        let mut bs = [[0u8; 8]; 4];
+        xs[0].copy_from_slice(&r24[0..8]);
+        xs[1].copy_from_slice(&r24[6..14]);
+        xs[2].copy_from_slice(&r24[12..20]);
+        xs[3][..6].copy_from_slice(&r24[18..24]);
+        bs[0].copy_from_slice(&p24[0..8]);
+        bs[1].copy_from_slice(&p24[6..14]);
+        bs[2].copy_from_slice(&p24[12..20]);
+        bs[3][..6].copy_from_slice(&p24[18..24]);
+        for k in 0..4 {
+            let mut b = [0i16; 8];
+            let mut ob = [0u8; 8];
+            for i in 0..8 {
+                let bi = i16::from(bs[k][i]);
+                let ci = c[i];
+                let xi = i16::from(xs[k][i]);
+                let ai = a[i];
+                let d = bi - ci;
+                let q = ci - (d << 1);
+                let lo = bi.min(q);
+                let hi = bi.max(q);
+                let cb = ci - bi;
+                let mid = ci + ((cb + (cb >> 15)) >> 1);
+                let vlo = (bi.min(ci) + xi) & 0xFF;
+                let vhi = (bi.max(ci) + xi) & 0xFF;
+                let ax = (ai + xi) & 0xFF;
+                let bc = if ai > mid { vhi } else { vlo };
+                let r = if (ai > lo) & (ai < hi) { bc } else { ax };
+                a[i] = r;
+                b[i] = bi;
+                ob[i] = r as u8;
+            }
+            c = b;
+            if k < 3 {
+                r24[k * 6..k * 6 + 8].copy_from_slice(&ob);
+            } else {
+                r24[18..24].copy_from_slice(&ob[..6]);
+            }
+        }
+    }
+    if done < n {
+        unfilter_paeth_tail(row, prev, 6, done);
     }
 }
 
@@ -160,7 +339,18 @@ fn dispatch_sub(row: &mut [u8], bpp: usize) {
 }
 
 /// Unfilter the first scanline of a frame or Adam7 pass (prior row implicitly all zeros).
-pub(super) fn unfilter_first_row(filter: u8, row: &mut [u8], bpp: usize) -> ImgResult<()> {
+pub(super) fn unfilter_first_row(
+    filter: u8,
+    row: &mut [u8],
+    bpp: usize,
+    simd_enabled: bool,
+) -> ImgResult<()> {
+    #[cfg(feature = "simd")]
+    if simd_enabled && matches!(filter, 1 | 4) && matches!(bpp, 3 | 4 | 6 | 8) {
+        libimg_simd::png_unfilter_sub(row, bpp);
+        return Ok(());
+    }
+    let _ = simd_enabled;
     match filter {
         0 | 2 => Ok(()),
         // With `b = 0` and `c = 0`, Paeth always selects `a` (`pa = 0 <= pb = pc = a`).
@@ -192,7 +382,37 @@ pub(super) fn unfilter_first_row(filter: u8, row: &mut [u8], bpp: usize) -> ImgR
 }
 
 /// Unfilter a scanline in place given the immediately preceding unfiltered scanline `prev`.
-pub(super) fn unfilter_row(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) -> ImgResult<()> {
+pub(super) fn unfilter_row(
+    filter: u8,
+    row: &mut [u8],
+    prev: &[u8],
+    bpp: usize,
+    simd_enabled: bool,
+) -> ImgResult<()> {
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        match filter {
+            0 => return Ok(()),
+            1 if matches!(bpp, 3 | 4 | 6 | 8) => {
+                libimg_simd::png_unfilter_sub(row, bpp);
+                return Ok(());
+            }
+            2 => {
+                libimg_simd::png_unfilter_up(row, prev);
+                return Ok(());
+            }
+            3 if matches!(bpp, 3 | 4 | 6 | 8) => {
+                libimg_simd::png_unfilter_avg(row, prev, bpp);
+                return Ok(());
+            }
+            4 if matches!(bpp, 3 | 4 | 6 | 8) => {
+                libimg_simd::png_unfilter_paeth(row, prev, bpp);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let _ = simd_enabled;
     match filter {
         0 => Ok(()),
         1 => {
@@ -225,10 +445,10 @@ pub(super) fn unfilter_row(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) 
             match bpp {
                 1 => unfilter_paeth_n::<1, 1>(row, prev),
                 2 => unfilter_paeth_n::<2, 2>(row, prev),
-                3 => unfilter_paeth_n::<3, 4>(row, prev),
-                4 => unfilter_paeth_n::<4, 4>(row, prev),
-                6 => unfilter_paeth_n::<6, 8>(row, prev),
-                8 => unfilter_paeth_n::<8, 8>(row, prev),
+                3 => unfilter_paeth_3(row, prev),
+                4 => unfilter_paeth_pow2::<4>(row, prev),
+                6 => unfilter_paeth_6(row, prev),
+                8 => unfilter_paeth_pow2::<8>(row, prev),
                 _ => {
                     for i in 0..row.len() {
                         let (a, c) = if i >= bpp {
@@ -394,6 +614,19 @@ fn try_filter_paeth(
         }
     }
     Some(score)
+}
+
+/// Convert big-endian `u16` sample pairs in `buf` to native endianness in place, dispatching to
+/// `libimg-simd` when `simd_enabled` is `true` and the `simd` feature is enabled.
+#[inline]
+pub(super) fn swap_u16_be_ne_with_simd(buf: &mut [u8], simd_enabled: bool) {
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        libimg_simd::swap_u16_be_ne(buf);
+        return;
+    }
+    let _ = simd_enabled;
+    swap_u16_be_ne(buf);
 }
 
 /// Convert big-endian `u16` sample pairs in `buf` to native endianness in place (and vice versa)
