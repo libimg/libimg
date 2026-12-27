@@ -76,6 +76,9 @@ jobs:
             .
             fuzz
 
+      - name: Verify runtime dependency air-gap (resolved cargo tree)
+        run: ./scripts/check-cleanroom --check-cargo-tree
+
       - name: Run workspace clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

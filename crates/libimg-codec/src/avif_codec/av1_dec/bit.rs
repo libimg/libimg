@@ -101,12 +101,12 @@ impl<'a> BitReader<'a> {
     /// AV1 §4.10.6 `su(n)` for `1 <= n <= 31`.
     #[inline]
     pub(super) fn su(&mut self, n: u32) -> ImgResult<i32> {
-        let value = self.f(n)? as i32;
-        let sign_mask = 1i32 << (n - 1);
+        let value = self.f(n)?;
+        let sign_mask = 1u32 << (n - 1);
         if (value & sign_mask) != 0 {
-            Ok(value - (sign_mask << 1))
+            Ok(value.wrapping_sub(sign_mask << 1) as i32)
         } else {
-            Ok(value)
+            Ok(value as i32)
         }
     }
 

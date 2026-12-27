@@ -1268,7 +1268,14 @@ impl ColorTransform {
     ) -> [f32; 4] {
         let repremul = premul && dst_has_alpha;
         match &self.kind {
-            CompiledKind::Identity => color,
+            CompiledKind::Identity => {
+                if premul && !dst_has_alpha {
+                    let (r, g, b) = unpremul_rgb([color[0], color[1], color[2], alpha], true);
+                    [sanitize_unit(r), sanitize_unit(g), sanitize_unit(b), 0.0]
+                } else {
+                    color
+                }
+            }
             CompiledKind::MatrixShaperRgb(ms) => {
                 let (r, g, b) = unpremul_rgb([color[0], color[1], color[2], alpha], premul);
                 let [r, g, b] = ms.eval(r, g, b);

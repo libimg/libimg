@@ -3566,6 +3566,103 @@ fn e2e_layouts_sample_types_alpha_and_non_finite() {
         assert!((dropped[c] - straight[c]).abs() <= 1e-6);
     }
 
+    // Identity transforms must also unpremultiply and sanitize when dropping alpha
+    // (Rgba -> Rgb, Bgra -> Bgr, GrayAlpha -> Gray), matching non-identity transforms,
+    // while keeping premultiplied values intact when the destination retains alpha.
+    let srgb_builtin = ColorProfile::srgb();
+    let id_rgb = ColorTransform::new(&srgb_builtin, &srgb_builtin, &budget).unwrap();
+    assert!(id_rgb.is_identity());
+    let mut id_rgb_out = [0.0f32; 9];
+    id_rgb
+        .apply_f32(
+            &[
+                0.4,
+                0.1,
+                0.2,
+                0.5, // normal premul -> [0.8, 0.2, 0.4]
+                0.3,
+                0.3,
+                0.3,
+                0.0, // zero alpha -> [0.0, 0.0, 0.0]
+                0.9,
+                -0.2,
+                f32::NAN,
+                0.5, // over-range/neg/NaN -> [1.0, 0.0, 0.0]
+            ],
+            ChannelLayout::Rgba,
+            &mut id_rgb_out,
+            ChannelLayout::Rgb,
+            AlphaMode::Premultiplied,
+        )
+        .unwrap();
+    for (got, want) in id_rgb_out
+        .iter()
+        .zip([0.8, 0.2, 0.4, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    {
+        assert!((got - want).abs() <= 1e-6, "got {id_rgb_out:?}");
+    }
+    let mut id_bgr_out = [0.0f32; 3];
+    id_rgb
+        .apply_f32(
+            &[0.2, 0.1, 0.4, 0.5],
+            ChannelLayout::Bgra,
+            &mut id_bgr_out,
+            ChannelLayout::Bgr,
+            AlphaMode::Premultiplied,
+        )
+        .unwrap();
+    for (got, want) in id_bgr_out.iter().zip([0.4, 0.2, 0.8]) {
+        assert!((got - want).abs() <= 1e-6, "got {id_bgr_out:?}");
+    }
+    let mut id_bgra_kept = [0.0f32; 4];
+    id_rgb
+        .apply_f32(
+            &[0.4, 0.1, 0.2, 0.5],
+            ChannelLayout::Rgba,
+            &mut id_bgra_kept,
+            ChannelLayout::Bgra,
+            AlphaMode::Premultiplied,
+        )
+        .unwrap();
+    assert_eq!(id_bgra_kept, [0.2, 0.1, 0.4, 0.5]);
+    let mut id_rgb_u8 = [0u8; 3];
+    id_rgb
+        .apply_u8(
+            &[100, 50, 200, 128],
+            ChannelLayout::Rgba,
+            &mut id_rgb_u8,
+            ChannelLayout::Rgb,
+            AlphaMode::Premultiplied,
+        )
+        .unwrap();
+    assert_eq!(id_rgb_u8, [199, 100, 255]);
+    let mut id_rgb_u16 = [0u16; 3];
+    id_rgb
+        .apply_u16(
+            &[16384, 8192, 40000, 32768],
+            ChannelLayout::Rgba,
+            &mut id_rgb_u16,
+            ChannelLayout::Rgb,
+            AlphaMode::Premultiplied,
+        )
+        .unwrap();
+    assert_eq!(id_rgb_u16, [32768, 16384, 65535]);
+    let id_gray = ColorTransform::new(&g_lin, &g_lin, &budget).unwrap();
+    assert!(id_gray.is_identity());
+    let mut id_gray_out = [0.0f32; 3];
+    id_gray
+        .apply_f32(
+            &[0.3, 0.5, 0.4, 0.0, 0.8, 0.5],
+            ChannelLayout::GrayAlpha,
+            &mut id_gray_out,
+            ChannelLayout::Gray,
+            AlphaMode::Premultiplied,
+        )
+        .unwrap();
+    for (got, want) in id_gray_out.iter().zip([0.6, 0.0, 1.0]) {
+        assert!((got - want).abs() <= 1e-6, "got {id_gray_out:?}");
+    }
+
     // Non-finite inputs sanitized (NaN -> 0, -Inf -> 0, +Inf -> 1, out-of-range clamped).
     let mut nf = [
         [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.25],

@@ -1472,6 +1472,7 @@ fn push_pic(out: &mut Vec<Picture>, pic: Picture, live: &mut LiveBudget<'_>) -> 
     }
     if out.len() == out.capacity() {
         let slot_bytes = size_of::<Picture>() as u64;
+        // Skip charging slot 0 (planes and later slots are charged) for tight avif_isobmff budgets.
         if !out.is_empty() {
             live.reserve(slot_bytes)?;
         }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Clean-room matrix, license, and public-repository boundary guard for libimg.
+"""Clean-room matrix, license, air-gap, and public-repository boundary guard for libimg.
 
-Enforces three deterministic checks without embedding any third-party copyleft
+Enforces four deterministic checks without embedding any third-party copyleft
 constants, camera model names, or private/internal host/path literals:
 
 1. Color-matrix SHA-256 blocklist: extracts 9-element numeric literals (flat or
@@ -19,6 +19,16 @@ constants, camera model names, or private/internal host/path literals:
    internal depot paths, corporate hostnames, a hashed set of forbidden
    lowercase internal identifiers/host suffixes/path prefixes, private-key
    headers, and common API/VCS token prefixes.
+4. Runtime codec/compression/color air-gap: forbids all 12 eliminated
+   third-party codec, compression, and color-management crates (plus common
+   transitive/equivalent crates) from runtime library ``Cargo.toml``
+   ``[dependencies]``, ``[build-dependencies]``, and
+   ``[target.*.{dependencies,build-dependencies}]`` (excluding
+   ``libimg-bench``, ``libimg-test``, and ``libimg-bench-schema``; allowed in
+   ``[dev-dependencies]`` and ``fuzz/``), from runtime ``crates/*/src/``
+   (excluding ``libimg-bench`` and ``libimg-test``), and — with
+   ``--check-cargo-tree`` — from resolved ``cargo tree --locked -e normal``
+   graphs across the runtime crates and ``libimg-wasm`` profiles.
 """
 
 from __future__ import annotations
@@ -712,6 +722,223 @@ FORBIDDEN_COPYLEFT_CRATES: frozenset[str] = frozenset(
     }
 )
 
+# Normalized (lowercase, '-' instead of '_') third-party codec, compression, and
+# color-management crates barred from runtime library crates. Covers all 12
+# eliminated runtime crates (flate2, fdeflate, png, gif, tiff, zune-jpeg,
+# zune-core, image-webp, exr, moxcms, ravif, fabric_av1) plus their former
+# transitive codec/compression/color crates and common ecosystem equivalents.
+# Note: `half` (in `libimg-store`) is an IEEE-754 f16 scalar type, not a codec
+# crate, and is intentionally omitted.
+FORBIDDEN_RUNTIME_CODEC_CRATES: frozenset[str] = frozenset(
+    {
+        # Compression & checksum helpers
+        "adler",
+        "adler2",
+        "brotli",
+        "brotli-decompressor",
+        "bzip2",
+        "crc32fast",
+        "deflate",
+        "deflate64",
+        "fdeflate",
+        "flate2",
+        "libz-ng-sys",
+        "libz-sys",
+        "lz4",
+        "lz4-flex",
+        "miniz-oxide",
+        "simd-adler32",
+        "weezl",
+        "zlib-rs",
+        "zstd",
+        "zstd-sys",
+        "zune-inflate",
+        # Image & AV1 codecs and metadata/pixel-buffer companions
+        "av-scenechange",
+        "av1-grain",
+        "avif-parse",
+        "avif-serialize",
+        "color-quant",
+        "dav1d",
+        "dav1d-sys",
+        "ddsfile",
+        "exr",
+        "fabric-av1",
+        "fax",
+        "gif",
+        "image",
+        "image-webp",
+        "imgref",
+        "jpeg-decoder",
+        "jpeg-encoder",
+        "jpegxl-rs",
+        "jxl-oxide",
+        "kamadak-exif",
+        "lebe",
+        "libaom-sys",
+        "libavif",
+        "libavif-sys",
+        "libjpeg-sys",
+        "libpng-sys",
+        "libwebp-sys",
+        "lodepng",
+        "loop9",
+        "mozjpeg",
+        "mozjpeg-sys",
+        "openexr",
+        "openexr-sys",
+        "png",
+        "qoi",
+        "rapid-qoi",
+        "rav1d",
+        "rav1e",
+        "ravif",
+        "rgb",
+        "tiff",
+        "turbojpeg",
+        "turbojpeg-sys",
+        "v-frame",
+        "webp",
+        "webp-animation",
+        "y4m",
+        "zune-core",
+        "zune-image",
+        "zune-jpeg",
+        "zune-png",
+        # Color management
+        "lcms2",
+        "lcms2-sys",
+        "moxcms",
+        "pxfm",
+        "qcms",
+    }
+)
+
+AIRGAP_EXEMPT_MANIFEST_CRATES: frozenset[str] = frozenset(
+    {"libimg-bench", "libimg-test", "libimg-bench-schema"}
+)
+AIRGAP_EXEMPT_SRC_CRATES: frozenset[str] = frozenset(
+    {"libimg-bench", "libimg-test"}
+)
+
+# Generic format/algorithm words that legitimately appear in identifiers,
+# strings, or comments; these are still blocked as `extern crate`, root `use`,
+# and unqualified/root-anchored `::` Rust paths in runtime `crates/*/src/`.
+_AIRGAP_GENERIC_WORDS: frozenset[str] = frozenset(
+    {
+        "adler",
+        "brotli",
+        "bzip2",
+        "deflate",
+        "exr",
+        "fax",
+        "gif",
+        "image",
+        "lz4",
+        "openexr",
+        "png",
+        "qoi",
+        "rgb",
+        "tiff",
+        "webp",
+        "zstd",
+    }
+)
+
+# Exact in-repo child modules whose bare name coincides with a blocked crate.
+# Only unqualified references in the declaring file are permitted; `extern crate`
+# and root-anchored `::<name>` paths remain blocked.
+_AIRGAP_INTERNAL_MODULES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("crates/libimg-codec/src/lib.rs", "qoi"),
+        ("crates/libimg-io/src/lib.rs", "deflate"),
+    }
+)
+
+_AIRGAP_IDENTS_ALT = "|".join(
+    sorted(
+        (c.replace("-", "_") for c in FORBIDDEN_RUNTIME_CODEC_CRATES),
+        key=len,
+        reverse=True,
+    )
+)
+_AIRGAP_EXTERN_CRATE_RE = re.compile(
+    rf"\bextern\s+crate\s+({_AIRGAP_IDENTS_ALT})\b"
+)
+_AIRGAP_USE_RE = re.compile(
+    rf"(?<![A-Za-z0-9_:])use\s+(::)?\s*({_AIRGAP_IDENTS_ALT})\b"
+)
+_AIRGAP_USE_GROUP_ITEM_RE = re.compile(
+    rf"^\s*(::)?\s*({_AIRGAP_IDENTS_ALT})\b"
+)
+_AIRGAP_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_:>])(::)?({_AIRGAP_IDENTS_ALT})\s*::"
+)
+_AIRGAP_DISTINCT_ALT = "|".join(
+    sorted(
+        {
+            tok
+            for c in FORBIDDEN_RUNTIME_CODEC_CRATES - _AIRGAP_GENERIC_WORDS
+            for tok in (c, c.replace("-", "_"))
+        },
+        key=len,
+        reverse=True,
+    )
+)
+_AIRGAP_DISTINCT_WORD_RE = re.compile(
+    rf"(?<![A-Za-z0-9_-])({_AIRGAP_DISTINCT_ALT})(?![A-Za-z0-9_-])"
+)
+
+AIRGAP_CARGO_TREE_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("libimg-codec (all-features)", ("-p", "libimg-codec", "--all-features", "--target", "all")),
+    ("libimg-ops (all-features)", ("-p", "libimg-ops", "--all-features", "--target", "all")),
+    ("libimg-raw (all-features)", ("-p", "libimg-raw", "--all-features", "--target", "all")),
+    ("libimg-io (all-features)", ("-p", "libimg-io", "--all-features", "--target", "all")),
+    ("libimg-core (all-features)", ("-p", "libimg-core", "--all-features", "--target", "all")),
+    ("libimg (default)", ("-p", "libimg", "--target", "all")),
+    ("libimg (all-features)", ("-p", "libimg", "--all-features", "--target", "all")),
+    (
+        "libimg-wasm (minimal, wasm32)",
+        (
+            "-p",
+            "libimg-wasm",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--no-default-features",
+            "--features",
+            "minimal",
+        ),
+    ),
+    (
+        "libimg-wasm (web_default, wasm32)",
+        (
+            "-p",
+            "libimg-wasm",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--no-default-features",
+            "--features",
+            "web_default",
+        ),
+    ),
+    (
+        "libimg-wasm (full_raw_hdr, wasm32)",
+        (
+            "-p",
+            "libimg-wasm",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--no-default-features",
+            "--features",
+            "full_raw_hdr",
+        ),
+    ),
+    ("libimg-agent (all-features)", ("-p", "libimg-agent", "--all-features", "--target", "all")),
+    ("libimg-ffi (all-features)", ("-p", "libimg-ffi", "--all-features", "--target", "all")),
+    ("libimg-py (all-features)", ("-p", "libimg-py", "--all-features", "--target", "all")),
+)
+_CARGO_TREE_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s+v(\S+)(?:\s|$)")
+
 _DOC_PROSE_PREFIXES = ("docs/", "specs/")
 _DOC_PROSE_FILES = frozenset({"README.md", "LICENSE-APACHE", "LICENSE-MIT"})
 _PLUGIN_PREFIX = "plugins/"
@@ -1033,8 +1260,56 @@ def _scan_matrix_view(
             record(win_p[0][0], "rational-pair-x10000", tuple(v for _, v in win_p))
 
 
+def _norm_crate_name(name: str) -> str:
+    return name.lower().replace("_", "-")
+
+
+def _is_runtime_crate_manifest(rel_path: str) -> bool:
+    parts = Path(rel_path).parts
+    return (
+        len(parts) == 3
+        and parts[0] == "crates"
+        and parts[2] == "Cargo.toml"
+        and parts[1] not in AIRGAP_EXEMPT_MANIFEST_CRATES
+    )
+
+
+def _is_runtime_crate_src(rel_path: str) -> bool:
+    parts = Path(rel_path).parts
+    return (
+        len(parts) >= 4
+        and parts[0] == "crates"
+        and parts[2] == "src"
+        and parts[1] not in AIRGAP_EXEMPT_SRC_CRATES
+    )
+
+
+def _load_workspace_dep_packages(root: Path) -> dict[str, str]:
+    manifest = root / "Cargo.toml"
+    if not manifest.is_file() or manifest.is_symlink():
+        return {}
+    try:
+        doc = tomllib.loads(manifest.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    ws = doc.get("workspace")
+    if not isinstance(ws, dict):
+        return {}
+    deps = ws.get("dependencies")
+    if not isinstance(deps, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, spec in deps.items():
+        if isinstance(spec, dict) and isinstance(spec.get("package"), str):
+            out[key] = spec["package"]
+    return out
+
+
 def _scan_cargo_toml_deps(
-    rel_path: str, text: str, findings: list[Finding]
+    rel_path: str,
+    text: str,
+    findings: list[Finding],
+    ws_pkg_map: dict[str, str] | None = None,
 ) -> None:
     try:
         doc = tomllib.loads(text)
@@ -1044,13 +1319,13 @@ def _scan_cargo_toml_deps(
         )
         return
 
-    dep_tables: list[tuple[str, object]] = []
+    dep_tables: list[tuple[str, bool, object]] = []
     for section in ("dependencies", "dev-dependencies", "build-dependencies"):
         if section in doc:
-            dep_tables.append((section, doc[section]))
+            dep_tables.append((section, section != "dev-dependencies", doc[section]))
     ws = doc.get("workspace")
     if isinstance(ws, dict) and "dependencies" in ws:
-        dep_tables.append(("workspace.dependencies", ws["dependencies"]))
+        dep_tables.append(("workspace.dependencies", False, ws["dependencies"]))
     targets = doc.get("target")
     if isinstance(targets, dict):
         for cfg_name, cfg_tbl in targets.items():
@@ -1058,17 +1333,32 @@ def _scan_cargo_toml_deps(
                 continue
             for section in ("dependencies", "dev-dependencies", "build-dependencies"):
                 if section in cfg_tbl:
-                    dep_tables.append((f"target.{cfg_name}.{section}", cfg_tbl[section]))
+                    dep_tables.append(
+                        (
+                            f"target.{cfg_name}.{section}",
+                            section != "dev-dependencies",
+                            cfg_tbl[section],
+                        )
+                    )
 
-    for section, tbl in dep_tables:
+    check_airgap = _is_runtime_crate_manifest(rel_path)
+    for section, is_runtime_section, tbl in dep_tables:
         if not isinstance(tbl, dict):
             continue
         for key, spec in tbl.items():
-            pkg = spec.get("package", key) if isinstance(spec, dict) else key
-            if (
-                isinstance(pkg, str)
-                and pkg.lower().replace("_", "-") in FORBIDDEN_COPYLEFT_CRATES
-            ):
+            if isinstance(spec, dict):
+                if isinstance(spec.get("package"), str):
+                    pkg = spec["package"]
+                elif spec.get("workspace") is True and ws_pkg_map and key in ws_pkg_map:
+                    pkg = ws_pkg_map[key]
+                else:
+                    pkg = key
+            else:
+                pkg = key
+            if not isinstance(pkg, str):
+                continue
+            norm = _norm_crate_name(pkg)
+            if norm in FORBIDDEN_COPYLEFT_CRATES:
                 findings.append(
                     Finding(
                         rel_path,
@@ -1077,9 +1367,276 @@ def _scan_cargo_toml_deps(
                         f"[{section}] references blocked crate '{pkg}'",
                     )
                 )
+            if (
+                check_airgap
+                and is_runtime_section
+                and norm in FORBIDDEN_RUNTIME_CODEC_CRATES
+            ):
+                alias_note = f" (via alias '{key}')" if key != pkg else ""
+                findings.append(
+                    Finding(
+                        rel_path,
+                        1,
+                        "airgap-dependency",
+                        f"[{section}] references blocked runtime codec/compression/color "
+                        f"crate '{pkg}'{alias_note}; allowed only in [dev-dependencies], "
+                        "fuzz/, or bench/test crates",
+                    )
+                )
 
 
-def _scan_licenses(rel_path: str, text: str, findings: list[Finding]) -> None:
+def _iter_root_use_group_items(code: str) -> list[tuple[int, bool, str]]:
+    """Yield (offset, is_rooted, ident) for depth-1 items of ``use [::] { ... };``."""
+    out: list[tuple[int, bool, str]] = []
+    for m in re.finditer(r"(?<![A-Za-z0-9_:])use\s*(::)?\s*\{", code):
+        group_rooted = m.group(1) is not None
+        pos = m.end()
+        depth = 1
+        item_start = pos
+        while pos < len(code) and depth > 0:
+            ch = code[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                if depth == 1:
+                    seg = code[item_start:pos]
+                    im = _AIRGAP_USE_GROUP_ITEM_RE.match(seg)
+                    if im:
+                        out.append(
+                            (
+                                item_start + im.start(2),
+                                group_rooted or im.group(1) is not None,
+                                im.group(2),
+                            )
+                        )
+                depth -= 1
+            elif ch == "," and depth == 1:
+                seg = code[item_start:pos]
+                im = _AIRGAP_USE_GROUP_ITEM_RE.match(seg)
+                if im:
+                    out.append(
+                        (
+                            item_start + im.start(2),
+                            group_rooted or im.group(1) is not None,
+                            im.group(2),
+                        )
+                    )
+                item_start = pos + 1
+            pos += 1
+    return out
+
+
+def _scan_runtime_src_airgap(
+    rel_path: str, text: str, findings: list[Finding]
+) -> None:
+    if not _is_runtime_crate_src(rel_path):
+        return
+
+    seen: set[tuple[int, str]] = set()
+
+    def record(src: str, pos: int, ident: str, detail: str) -> None:
+        line = _line_of(src, pos)
+        key = (line, _norm_crate_name(ident))
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append(Finding(rel_path, line, "airgap-source", detail))
+
+    if rel_path.endswith(".rs"):
+        code = _strip_comments(text, ".rs") or text
+        for m in _AIRGAP_EXTERN_CRATE_RE.finditer(code):
+            ident = m.group(1)
+            record(
+                code,
+                m.start(1),
+                ident,
+                f"runtime source declares blocked `extern crate {ident}`",
+            )
+        for m in _AIRGAP_USE_RE.finditer(code):
+            rooted = m.group(1) is not None
+            ident = m.group(2)
+            if not rooted and (rel_path, ident) in _AIRGAP_INTERNAL_MODULES:
+                continue
+            record(
+                code,
+                m.start(2),
+                ident,
+                f"runtime source imports blocked crate '{ident}'",
+            )
+        for pos, rooted, ident in _iter_root_use_group_items(code):
+            if not rooted and (rel_path, ident) in _AIRGAP_INTERNAL_MODULES:
+                continue
+            record(
+                code,
+                pos,
+                ident,
+                f"runtime source imports blocked crate '{ident}'",
+            )
+        for m in _AIRGAP_PATH_RE.finditer(code):
+            rooted = m.group(1) is not None
+            ident = m.group(2)
+            if not rooted and (rel_path, ident) in _AIRGAP_INTERNAL_MODULES:
+                continue
+            record(
+                code,
+                m.start(2),
+                ident,
+                f"runtime source references blocked crate path '{ident}::'",
+            )
+
+    for m in _AIRGAP_DISTINCT_WORD_RE.finditer(text):
+        tok = m.group(1)
+        record(
+            text,
+            m.start(1),
+            tok,
+            f"runtime source references blocked crate name '{tok}'",
+        )
+
+
+def _scan_cargo_tree_output(
+    label: str, stdout: str, findings: list[Finding]
+) -> int:
+    """Parse ``cargo tree --prefix none --format {p}`` output; return unique pkg count."""
+    pkgs: set[str] = set()
+    flagged: set[str] = set()
+    for lineno, raw in enumerate(stdout.splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        m = _CARGO_TREE_LINE_RE.match(line)
+        if m is None:
+            findings.append(
+                Finding(
+                    "Cargo.lock",
+                    0,
+                    "airgap-cargo-tree-error",
+                    f"{label}: unparseable cargo tree line {lineno}: {line!r}",
+                )
+            )
+            continue
+        name, ver = m.group(1), m.group(2)
+        norm = _norm_crate_name(name)
+        pkgs.add(f"{name} v{ver}")
+        if norm in flagged:
+            continue
+        if norm in FORBIDDEN_COPYLEFT_CRATES:
+            flagged.add(norm)
+            findings.append(
+                Finding(
+                    "Cargo.lock",
+                    0,
+                    "copyleft-dependency",
+                    f"{label}: resolved normal dependency graph contains blocked "
+                    f"copyleft crate '{name} v{ver}'",
+                )
+            )
+        elif norm in FORBIDDEN_RUNTIME_CODEC_CRATES:
+            flagged.add(norm)
+            findings.append(
+                Finding(
+                    "Cargo.lock",
+                    0,
+                    "airgap-cargo-tree",
+                    f"{label}: resolved normal dependency graph contains blocked "
+                    f"runtime codec/compression/color crate '{name} v{ver}'",
+                )
+            )
+    if not pkgs:
+        findings.append(
+            Finding(
+                "Cargo.lock",
+                0,
+                "airgap-cargo-tree-error",
+                f"{label}: cargo tree produced zero packages",
+            )
+        )
+    return len(pkgs)
+
+
+def scan_cargo_trees(
+    root: Path,
+    *,
+    cargo_bin: str = "cargo",
+    profiles: tuple[tuple[str, tuple[str, ...]], ...] = AIRGAP_CARGO_TREE_PROFILES,
+) -> tuple[list[tuple[str, int]], list[Finding]]:
+    findings: list[Finding] = []
+    manifest = root / "Cargo.toml"
+    lockfile = root / "Cargo.lock"
+    if not manifest.is_file() or not lockfile.is_file():
+        findings.append(
+            Finding(
+                "Cargo.lock",
+                0,
+                "airgap-cargo-tree-error",
+                f"missing Cargo.toml or Cargo.lock under {root}",
+            )
+        )
+        return [], findings
+
+    env = dict(os.environ)
+    env["CARGO_TERM_COLOR"] = "never"
+    counts: list[tuple[str, int]] = []
+    for label, extra_args in profiles:
+        cmd = [
+            cargo_bin,
+            "tree",
+            "--locked",
+            "--color",
+            "never",
+            "--manifest-path",
+            str(manifest),
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+            *extra_args,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            findings.append(
+                Finding(
+                    "Cargo.lock",
+                    0,
+                    "airgap-cargo-tree-error",
+                    f"{label}: failed to execute {cargo_bin!r}: {exc}",
+                )
+            )
+            continue
+        if proc.returncode != 0:
+            err_tail = " | ".join(
+                ln.strip() for ln in proc.stderr.splitlines() if ln.strip()
+            )[-300:]
+            findings.append(
+                Finding(
+                    "Cargo.lock",
+                    0,
+                    "airgap-cargo-tree-error",
+                    f"{label}: cargo tree exited {proc.returncode}: {err_tail}",
+                )
+            )
+            continue
+        counts.append((label, _scan_cargo_tree_output(label, proc.stdout, findings)))
+    findings.sort()
+    return counts, findings
+
+
+def _scan_licenses(
+    rel_path: str,
+    text: str,
+    findings: list[Finding],
+    ws_pkg_map: dict[str, str] | None = None,
+) -> None:
     for m in _COPYLEFT_SPDX_RE.finditer(text):
         findings.append(
             Finding(
@@ -1124,7 +1681,7 @@ def _scan_licenses(rel_path: str, text: str, findings: list[Finding]) -> None:
             )
 
     if Path(rel_path).name == "Cargo.toml":
-        _scan_cargo_toml_deps(rel_path, text, findings)
+        _scan_cargo_toml_deps(rel_path, text, findings, ws_pkg_map)
 
 
 def _check_token(
@@ -1248,6 +1805,7 @@ def scan_root(
 ) -> tuple[int, list[Finding]]:
     findings: list[Finding] = []
     token_cache: dict[str, str | None] = {}
+    ws_pkg_map = _load_workspace_dep_packages(root)
     rels = _iter_repo_files(root)
 
     for rel in rels:
@@ -1279,7 +1837,8 @@ def scan_root(
             continue
 
         text = data.decode("utf-8", errors="replace")
-        _scan_licenses(rel, text, findings)
+        _scan_licenses(rel, text, findings, ws_pkg_map)
+        _scan_runtime_src_airgap(rel, text, findings)
         _scan_internal_and_secrets(rel, text, token_digests, token_cache, findings)
 
         if matrix_digests:
@@ -1420,15 +1979,230 @@ def run_self_test() -> int:
     expect_rule("crates/fake/src/k.rs", f"{priv_hdr}\n", "secret-private-key")
     expect_rule("crates/fake/src/g.rs", f"const T: &str = \"{gh_tok}\";\n", "secret-github-token")
 
-    # 4. Negative controls: clean tree must produce zero findings.
+    # 4. Runtime codec/compression/color air-gap (manifests, source, cargo tree).
+    for name in FORBIDDEN_RUNTIME_CODEC_CRATES:
+        if name != _norm_crate_name(name):
+            raise AssertionError(f"unnormalized air-gap crate entry: {name!r}")
+    assert "half" not in FORBIDDEN_RUNTIME_CODEC_CRATES
+    eliminated_12 = (
+        "flate2",
+        "fdeflate",
+        "png",
+        "gif",
+        "tiff",
+        "zune-jpeg",
+        "zune-core",
+        "image-webp",
+        "exr",
+        "moxcms",
+        "ravif",
+        "fabric_av1",
+    )
+    for crate in eliminated_12:
+        expect_rule(
+            "crates/libimg-codec/Cargo.toml",
+            f'[package]\nname = "libimg-codec"\n[dependencies]\n{crate} = "0.1"\n',
+            "airgap-dependency",
+        )
+    expect_rule(
+        "crates/libimg-ops/Cargo.toml",
+        '[package]\nname = "libimg-ops"\n'
+        '[target.\'cfg(not(target_arch = "wasm32"))\'.dependencies]\n'
+        'miniz_oxide = "0.8"\n',
+        "airgap-dependency",
+    )
+    expect_rule(
+        "crates/libimg-raw/Cargo.toml",
+        '[package]\nname = "libimg-raw"\n'
+        "[dependencies]\n"
+        'helper = { package = "jpeg-decoder", version = "0.3", optional = true }\n',
+        "airgap-dependency",
+    )
+    expect_rule(
+        "crates/libimg-io/Cargo.toml",
+        '[package]\nname = "libimg-io"\n'
+        "[build-dependencies]\n"
+        'lodepng = "3.0"\n',
+        "airgap-dependency",
+    )
+    expect_rule(
+        "crates/libimg-wasm/Cargo.toml",
+        '[package]\nname = "libimg-wasm"\n'
+        "[target.wasm32-unknown-unknown.build-dependencies]\n"
+        'image = "0.25"\n',
+        "airgap-dependency",
+    )
+    with tempfile.TemporaryDirectory(prefix="libimg-cleanroom-ws-") as td:
+        ws_root = Path(td)
+        (ws_root / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/libimg-codec"]\n'
+            "[workspace.dependencies]\n"
+            'innocent = { package = "fabric_av1", version = "0.1.3" }\n',
+            encoding="utf-8",
+        )
+        cm = ws_root / "crates/libimg-codec/Cargo.toml"
+        cm.parent.mkdir(parents=True, exist_ok=True)
+        cm.write_text(
+            '[package]\nname = "libimg-codec"\n'
+            "[dependencies]\ninnocent = { workspace = true }\n",
+            encoding="utf-8",
+        )
+        _, ws_hits = scan_root(ws_root, mat_set, tok_set)
+        if not any(
+            h.rule == "airgap-dependency"
+            and "fabric_av1" in h.detail
+            and "innocent" in h.detail
+            for h in ws_hits
+        ):
+            raise AssertionError(f"expected workspace-alias airgap hit, got {ws_hits!r}")
+
+    expect_rule(
+        "crates/libimg-codec/src/bad_use.rs",
+        "use png::Decoder;\n",
+        "airgap-source",
+    )
+    expect_rule(
+        "crates/libimg-codec/src/bad_group.rs",
+        "use {std::{io, fmt}, gif as g};\n",
+        "airgap-source",
+    )
+    expect_rule(
+        "crates/libimg-codec/src/bad_path.rs",
+        "// leading comment\nfn f() { let _ = image::ImageFormat::Png; }\n",
+        "airgap-source",
+    )
+    expect_rule(
+        "crates/libimg-codec/src/lib.rs",
+        "pub mod qoi;\nfn f() { let _ = ::qoi::decode_to_vec; }\n",
+        "airgap-source",
+    )
+    expect_rule(
+        "crates/libimg-io/src/lib.rs",
+        "extern crate deflate;\n",
+        "airgap-source",
+    )
+    expect_rule(
+        "crates/libimg-ops/src/bad_word.rs",
+        'const NOTE: &str = "moxcms";\n',
+        "airgap-source",
+    )
+    expect_rule(
+        "crates/libimg-bench-schema/src/bad_ref.rs",
+        "use flate2::Compression;\n",
+        "airgap-source",
+    )
+
+    # Verify cargo tree parsing and fail-closed subprocess handling.
+    tree_hits: list[Finding] = []
+    assert _scan_cargo_tree_output(
+        "clean",
+        "libimg v0.1.0 (/repo/crates/libimg)\nhalf v2.7.1\nserde v1.0.228 (*)\n",
+        tree_hits,
+    ) == 3
+    if tree_hits:
+        raise AssertionError(f"unexpected clean cargo tree findings: {tree_hits!r}")
+    for bad_out, expected_rule in (
+        ("libimg-codec v0.1.0\nminiz_oxide v0.8.9\n", "airgap-cargo-tree"),
+        ("libimg-codec v0.1.0\nfabric_av1 v0.1.3\n", "airgap-cargo-tree"),
+        ("libimg-raw v0.1.0\nrawler v0.8.0\n", "copyleft-dependency"),
+        ("", "airgap-cargo-tree-error"),
+        ("not-a-package-line\n", "airgap-cargo-tree-error"),
+    ):
+        th: list[Finding] = []
+        _scan_cargo_tree_output("synth", bad_out, th)
+        if expected_rule not in {h.rule for h in th}:
+            raise AssertionError(
+                f"expected {expected_rule!r} for cargo tree {bad_out!r}, got {th!r}"
+            )
+    with tempfile.TemporaryDirectory(prefix="libimg-cleanroom-tree-") as td:
+        troot = Path(td)
+        # Missing Cargo.toml / Cargo.lock must fail closed.
+        _, missing_hits = scan_cargo_trees(
+            troot, profiles=(("synth", ("-p", "synth")),)
+        )
+        assert {h.rule for h in missing_hits} == {"airgap-cargo-tree-error"}
+        (troot / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        (troot / "Cargo.lock").write_text("version = 4\n", encoding="utf-8")
+        fake_cargo = troot / "fake-cargo"
+        fake_cargo.write_text(
+            "#!/bin/sh\necho 'error: lockfile mismatch' >&2\nexit 101\n",
+            encoding="utf-8",
+        )
+        fake_cargo.chmod(0o755)
+        _, rc_hits = scan_cargo_trees(
+            troot,
+            cargo_bin=str(fake_cargo),
+            profiles=(("synth", ("-p", "synth")),),
+        )
+        assert any(
+            h.rule == "airgap-cargo-tree-error" and "exited 101" in h.detail
+            for h in rc_hits
+        )
+        fake_cargo.write_text(
+            "#!/bin/sh\nprintf 'libimg v0.1.0\\nhalf v2.7.1\\n'\n",
+            encoding="utf-8",
+        )
+        ok_counts, ok_hits = scan_cargo_trees(
+            troot,
+            cargo_bin=str(fake_cargo),
+            profiles=(("synth", ("-p", "synth")),),
+        )
+        assert ok_counts == [("synth", 2)] and not ok_hits
+        _, noexec_hits = scan_cargo_trees(
+            troot,
+            cargo_bin=str(troot / "does-not-exist"),
+            profiles=(("synth", ("-p", "synth")),),
+        )
+        assert {h.rule for h in noexec_hits} == {"airgap-cargo-tree-error"}
+
+    # 5. Negative controls: clean tree must produce zero findings.
     with tempfile.TemporaryDirectory(prefix="libimg-cleanroom-clean-") as td:
         root = Path(td)
         samples = {
+            "Cargo.toml": (
+                '[workspace]\nmembers = ["crates/libimg-codec"]\n'
+                '[workspace.dependencies]\npng = "0.17"\n'
+            ),
             "crates/fake/src/lib.rs": (
                 f"// {spdx_key}: MIT OR Apache-2.0\n"
                 "pub struct DagPlan;\n"
                 "const ID: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];\n"
                 'const HUGE: &str = "1e9999";\n'
+                'const FMT: &str = "openexr";\n'
+                "use libimg_io::deflate::Encoder;\n"
+                "use crate::qoi::decode_qoi;\n"
+                "use {libimg_io::{deflate, cursor}};\n"
+                "// Comment mentioning png::Decoder is ignored by path scan.\n"
+            ),
+            "crates/libimg-codec/src/lib.rs": (
+                "pub mod qoi;\npub use qoi::decode_qoi;\n"
+                "fn f() { let _ = qoi::decode_qoi; }\n"
+            ),
+            "crates/libimg-io/src/lib.rs": "pub mod deflate;\n",
+            "crates/libimg-codec/tests/oracle.rs": "use png::Decoder;\nuse fabric_av1::Decoder as D;\n",
+            "crates/libimg-codec/Cargo.toml": (
+                '[package]\nname = "libimg-codec"\nlicense = "MIT OR Apache-2.0"\n'
+                "[features]\npng = []\navif = []\n"
+                '[dev-dependencies]\npng = { workspace = true }\nfabric_av1 = "0.1"\n'
+                "[target.'cfg(unix)'.dev-dependencies]\nimage = \"0.25\"\n"
+            ),
+            "crates/libimg-store/Cargo.toml": (
+                '[package]\nname = "libimg-store"\nlicense = "MIT OR Apache-2.0"\n'
+                '[dependencies]\nhalf = "2.7"\n'
+            ),
+            "crates/libimg-bench/Cargo.toml": (
+                '[package]\nname = "libimg-bench"\n[dependencies]\nimage = "0.25"\nflate2 = "1.0"\n'
+            ),
+            "crates/libimg-bench/src/lib.rs": "use image::DynamicImage;\nuse flate2::Compression;\n",
+            "crates/libimg-test/Cargo.toml": (
+                '[package]\nname = "libimg-test"\n[dependencies]\npng = "0.17"\n'
+            ),
+            "crates/libimg-test/src/lib.rs": "use png::Encoder;\n",
+            "crates/libimg-bench-schema/Cargo.toml": (
+                '[package]\nname = "libimg-bench-schema"\n[dependencies]\nserde = "1.0"\n'
+            ),
+            "fuzz/Cargo.toml": (
+                '[package]\nname = "libimg-fuzz"\n[dependencies]\nflate2 = "1.0"\n'
             ),
             "crates/fake/Cargo.toml": (
                 '[package]\nname = "fake"\nlicense = "MIT OR Apache-2.0"\n'
@@ -1447,12 +2221,42 @@ def run_self_test() -> int:
         if hits:
             raise AssertionError(f"unexpected findings on clean fixture: {hits!r}")
 
-        # Verify CLI exit codes (0 on clean, 1 on synthetic digest hit).
+        # Verify CLI exit codes (0 on clean, 1 on synthetic digest/airgap hits).
         sink = io.StringIO()
         with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
             rc_ok = main(["--root", str(root), "--extra-digest", synth_digest])
         if rc_ok != 0:
             raise AssertionError(f"expected CLI exit 0 on clean tree, got {rc_ok}")
+
+        err_sink = io.StringIO()
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(err_sink):
+            rc_tree_missing = main(["--root", str(root), "--check-cargo-tree"])
+        if rc_tree_missing != 1 or "[airgap-cargo-tree-error]" not in err_sink.getvalue():
+            raise AssertionError(
+                f"expected CLI exit 1 on missing Cargo.lock, got {rc_tree_missing}: "
+                f"{err_sink.getvalue()!r}"
+            )
+
+        (root / "crates/libimg-ops/Cargo.toml").parent.mkdir(parents=True, exist_ok=True)
+        (root / "crates/libimg-ops/Cargo.toml").write_text(
+            '[package]\nname = "libimg-ops"\n'
+            "[target.'cfg(unix)'.dependencies]\nmoxcms = \"0.8\"\n",
+            encoding="utf-8",
+        )
+        err_sink = io.StringIO()
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(err_sink):
+            rc_airgap = main(["--root", str(root)])
+        if (
+            rc_airgap != 1
+            or "[airgap-dependency]" not in err_sink.getvalue()
+            or "target.cfg(unix).dependencies" not in err_sink.getvalue()
+            or "moxcms" not in err_sink.getvalue()
+        ):
+            raise AssertionError(
+                f"expected CLI exit 1 with clear airgap diagnostic, got {rc_airgap}: "
+                f"{err_sink.getvalue()!r}"
+            )
+        (root / "crates/libimg-ops/Cargo.toml").unlink()
 
         (root / "crates/fake/src/hit.rs").write_text(
             "const M: [i32; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];\n", encoding="utf-8"
@@ -1463,16 +2267,20 @@ def run_self_test() -> int:
             raise AssertionError(f"expected CLI exit 1 on synthetic hit, got {rc_bad}")
 
     print(
-        f"ok: self-test passed (19 positive + clean-tree + CLI exit checks; "
+        f"ok: self-test passed (51 positive + clean-tree + CLI exit checks; "
         f"{len(FORBIDDEN_MATRIX_SHA256)} matrix digests, "
-        f"{len(FORBIDDEN_INTERNAL_TOKEN_SHA256)} internal-token digests validated)"
+        f"{len(FORBIDDEN_INTERNAL_TOKEN_SHA256)} internal-token digests, "
+        f"{len(FORBIDDEN_RUNTIME_CODEC_CRATES)} blocked runtime codec crates validated)"
     )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check libimg clean-room matrix, license, and internal-string boundaries."
+        description=(
+            "Check libimg clean-room matrix, license, runtime air-gap, "
+            "and internal-string boundaries."
+        )
     )
     parser.add_argument(
         "--root",
@@ -1486,6 +2294,14 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         metavar="SHA256",
         help="Additional 64-hex SHA-256 digest of a normalized 9-int sequence to block.",
+    )
+    parser.add_argument(
+        "--check-cargo-tree",
+        action="store_true",
+        help=(
+            "Also verify resolved `cargo tree --locked -e normal` graphs across "
+            "runtime library crates and libimg-wasm profiles (fails closed)."
+        ),
     )
     parser.add_argument(
         "--self-test",
@@ -1511,6 +2327,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     count, findings = scan_root(root, FORBIDDEN_MATRIX_SHA256 | frozenset(extra))
+    tree_counts: list[tuple[str, int]] = []
+    if args.check_cargo_tree:
+        tree_counts, tree_findings = scan_cargo_trees(
+            root, cargo_bin=os.environ.get("CARGO", "cargo")
+        )
+        findings.extend(tree_findings)
+        findings.sort()
+
     if findings:
         for f in findings:
             loc = f"{f.rel_path}:{f.line}" if f.line > 0 else f.rel_path
@@ -1521,9 +2345,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    for label, pkg_count in tree_counts:
+        print(f"ok: cargo-tree air-gap {label}: {pkg_count} unique packages")
+    tree_note = (
+        f", {len(tree_counts)} cargo-tree profiles" if args.check_cargo_tree else ""
+    )
     print(
         f"ok: clean-room check passed ({count} files scanned, "
-        f"{len(FORBIDDEN_MATRIX_SHA256) + len(extra - FORBIDDEN_MATRIX_SHA256)} matrix digests)"
+        f"{len(FORBIDDEN_MATRIX_SHA256) + len(extra - FORBIDDEN_MATRIX_SHA256)} matrix digests, "
+        f"{len(FORBIDDEN_RUNTIME_CODEC_CRATES)} blocked runtime codec crates{tree_note})"
     )
     return 0
 

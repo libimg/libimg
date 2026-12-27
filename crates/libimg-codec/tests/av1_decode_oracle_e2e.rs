@@ -558,7 +558,7 @@ fn pack_samples(vals: &[u16], bd: u8) -> Vec<u8> {
     } else {
         let mut out = Vec::with_capacity(vals.len() * 2);
         for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&v.to_ne_bytes());
         }
         out
     }
@@ -678,13 +678,35 @@ fn assert_still_matches_fabric(label: &str, avif: &[u8]) -> DecodedImage {
     img
 }
 
-fn fnv1a_128(data: &[u8]) -> u128 {
+fn fnv1a_128_samples(data: &[u8], bd: u8) -> u128 {
     let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    for &b in data {
+    let mut feed = |b: u8| {
         h ^= u128::from(b);
         h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    };
+    if bd <= 8 {
+        for &b in data {
+            feed(b);
+        }
+    } else {
+        // Normalize native-endian U16 samples to little-endian for portable golden digests.
+        let (chunks, rem) = data.as_chunks::<2>();
+        assert!(rem.is_empty(), "U16 sample buffer must have even length");
+        for &c in chunks {
+            for b in u16::from_ne_bytes(c).to_le_bytes() {
+                feed(b);
+            }
+        }
     }
     h
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn make_rgb_pattern(w: u32, h: u32, seed: u32) -> Vec<u8> {
@@ -783,7 +805,7 @@ fn raw_yuv_to_rgb_bytes(
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|&c| u16::from_le_bytes(c))
+                .map(|&c| u16::from_ne_bytes(c))
                 .collect()
         }
     };
@@ -887,11 +909,17 @@ fn embedded_profile2_422_and_12bit_match_pinned_dav1d_aom_oracle() {
         );
         if bd > 8 {
             let max_v = (1u16 << bd) - 1;
-            for &c in img.data.as_chunks::<2>().0 {
-                assert!(u16::from_le_bytes(c) <= max_v, "{label}: sample > {max_v}");
+            let (chunks, rem) = img.data.as_chunks::<2>();
+            assert!(rem.is_empty(), "{label}: odd U16 byte length");
+            for &c in chunks {
+                assert!(u16::from_ne_bytes(c) <= max_v, "{label}: sample > {max_v}");
             }
         }
-        assert_eq!(fnv1a_128(&img.data), expected_fnv, "{label}: RGB digest");
+        assert_eq!(
+            fnv1a_128_samples(&img.data, bd),
+            expected_fnv,
+            "{label}: RGB digest"
+        );
     }
 }
 
@@ -948,6 +976,7 @@ fn embedded_fixtures_cross_check_live_ffmpeg_when_present() {
     }
     let tmp_dir = std::env::temp_dir().join(format!("libimg_av1_dec_e2e_{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
     type FfmpegCase = (
         &'static str,
         &'static [u8],
@@ -1032,7 +1061,6 @@ fn embedded_fixtures_cross_check_live_ffmpeg_when_present() {
             assert_eq!(img.data, expected, "{label}: mismatch vs {dec}");
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
