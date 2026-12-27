@@ -417,7 +417,9 @@ fn median_cut_palette(pixels: &[[u8; 4]], limit: Option<u64>) -> ImgResult<Quant
         }
         let bx = boxes[best_idx];
         let axis = usize::from(bx.axis);
-        bins[bx.start..bx.end].sort_unstable_by_key(|b| (b.rgb[axis], b.key));
+        libimg_core::sort_unstable_compact_by(&mut bins[bx.start..bx.end], |a, b| {
+            (a.rgb[axis], a.key).cmp(&(b.rgb[axis], b.key))
+        });
         let half = bx.total / 2;
         let mut acc = 0u64;
         let mut mid = bx.start + 1;

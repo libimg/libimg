@@ -1719,7 +1719,7 @@ impl Yuv8Luts {
     // Bit-exact `(v.clamp(0.0, 1.0) * 255.0).round() as u8` without `libm::roundf`
     // or `f64` widening: `s >= 0.5` maps `NaN`, negatives, and `0.5 - 1 ULP`
     // (`0x3effffff`, the sole `f32` where `trunc(s + 0.5) != round(s)`) to `0.0`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn to_u8(v: f32) -> u8 {
         let s = v * 255.0;
         let s = if s >= 0.5 { s } else { 0.0 };

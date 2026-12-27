@@ -468,7 +468,7 @@ fn filter_sample_u8(plane: &mut [u8], base: usize, step: usize, e: LpfEdgeU8) {
     plane[base + 2 * step] = ((s1 - p2 - p1 + 2 * q3 + q2 + 4) >> 3) as u8;
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn flush_lpf_h_u8(
     buf: &mut [u8],
     base: usize,
@@ -500,7 +500,7 @@ fn flush_lpf_h_u8(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn flush_lpf_v_u8(
     buf: &mut [u8],
     base: usize,
@@ -532,7 +532,7 @@ fn flush_lpf_v_u8(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn lpf_filter_len(base_sz: usize, is_chroma: bool) -> u8 {
     if base_sz == 4 {
         4

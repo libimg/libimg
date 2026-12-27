@@ -9,7 +9,7 @@
 //! Every public entry point in this crate is completely safe and validates all memory accesses
 //! strictly against the provided Rust slice lengths before dispatching to:
 //! - `x86_64`: runtime-detected AVX2+FMA, then SSE4.2 (`std::arch::is_x86_feature_detected!`),
-//! - `aarch64`: runtime-detected NEON (`std::arch::is_aarch64_feature_detected!`),
+//! - `aarch64`: runtime-detected NEON and ARMv8 CRC32 (`std::arch::is_aarch64_feature_detected!`),
 //! - `wasm32`: compile-time `simd128` (`#[cfg(target_feature = "simd128")]`),
 //! - all other targets and sub-vector tails: `#![forbid(unsafe_code)]` [`scalar`] fallback.
 
@@ -729,6 +729,14 @@ pub fn bayer_unpack_12be_u16(src: &[u8], dst: &mut [u16]) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::bayer_unpack_12be_u16(src, dst) };
+            return;
+        }
+    }
     scalar::bayer_unpack_12be_u16(src, dst);
 }
 
@@ -756,6 +764,14 @@ pub fn bayer_normalize_row_u16_to_f32(
             unsafe {
                 x86_64::avx2::bayer_normalize_row_u16_to_f32(src, dst, black, inv_span, wb);
             }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::bayer_normalize_row_u16_to_f32(src, dst, black, inv_span, wb) };
             return;
         }
     }
@@ -796,6 +812,16 @@ pub fn bayer_mhc_develop_row_rgba_f32(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::bayer_mhc_develop_row_rgba_f32(rows, dst, phase, matrix, clamp_output)
+            };
+            return;
+        }
+    }
     scalar::bayer_mhc_develop_row_rgba_f32(rows, dst, phase, matrix, clamp_output);
 }
 
@@ -832,6 +858,22 @@ pub fn bayer_mhc_develop_row_rgba_f32_bytes(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::bayer_mhc_develop_row_rgba_f32_bytes(
+                    rows,
+                    dst,
+                    phase,
+                    matrix,
+                    clamp_output,
+                )
+            };
+            return;
+        }
+    }
     scalar::bayer_mhc_develop_row_rgba_f32_bytes(rows, dst, phase, matrix, clamp_output);
 }
 
@@ -843,12 +885,17 @@ pub fn has_hw_adler32() -> bool {
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         true
     }
     #[cfg(not(any(
         target_arch = "x86_64",
+        target_arch = "aarch64",
         all(target_arch = "wasm32", target_feature = "simd128"),
     )))]
     {
@@ -856,8 +903,9 @@ pub fn has_hw_adler32() -> bool {
     }
 }
 
-/// Return `true` when [`crc32_update`] dispatches to a hardware carryless-multiplication kernel
-/// (for inputs of at least 64 bytes) on this host rather than the portable [`scalar`] fallback.
+/// Return `true` when [`crc32_update`] dispatches to a hardware CRC-32 kernel
+/// (carryless-multiplication folding for `>= 64` bytes on `x86_64`, or ARMv8 `crc` on `aarch64`)
+/// on this host rather than the portable [`scalar`] fallback.
 #[inline]
 pub fn has_hw_crc32() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -865,7 +913,11 @@ pub fn has_hw_crc32() -> bool {
         std::arch::is_x86_feature_detected!("pclmulqdq")
             && std::arch::is_x86_feature_detected!("sse4.1")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("crc")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
@@ -880,12 +932,17 @@ pub fn has_hw_png_unfilter() -> bool {
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         true
     }
     #[cfg(not(any(
         target_arch = "x86_64",
+        target_arch = "aarch64",
         all(target_arch = "wasm32", target_feature = "simd128"),
     )))]
     {
@@ -905,6 +962,13 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 runtime availability checked immediately above.
             return unsafe { x86_64::png_kernels::adler32_update_avx2(adler, data) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::adler32_update(adler, data) };
         }
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -937,6 +1001,13 @@ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
             return unsafe { x86_64::png_kernels::crc32_update_pclmul(crc, data) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: ARMv8 CRC32 runtime availability checked immediately above.
+            return unsafe { aarch64::crc32_update(crc, data) };
+        }
+    }
     scalar::crc32_update(crc, data)
 }
 
@@ -952,6 +1023,14 @@ pub fn swap_u16_be_ne(buf: &mut [u8]) {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 runtime availability checked immediately above.
             unsafe { x86_64::png_kernels::swap_u16_be_ne_avx2(buf) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::swap_u16_be_ne(buf) };
             return;
         }
     }
@@ -979,6 +1058,14 @@ pub fn png_unfilter_sub(row: &mut [u8], bpp: usize) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::png_unfilter_sub(row, bpp) };
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         wasm32::png_unfilter_sub(row, bpp);
@@ -1000,6 +1087,14 @@ pub fn png_unfilter_up(row: &mut [u8], prev: &[u8]) {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 runtime availability checked immediately above.
             unsafe { x86_64::png_kernels::unfilter_up_avx2(row, prev) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::png_unfilter_up(row, prev) };
             return;
         }
     }
@@ -1028,6 +1123,14 @@ pub fn png_unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::png_unfilter_avg(row, prev, bpp) };
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         wasm32::png_unfilter_avg(row, prev, bpp);
@@ -1053,6 +1156,14 @@ pub fn png_unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::png_unfilter_paeth(row, prev, bpp) };
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         wasm32::png_unfilter_paeth(row, prev, bpp);
@@ -1072,12 +1183,17 @@ pub fn has_hw_jpeg() -> bool {
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         true
     }
     #[cfg(not(any(
         target_arch = "x86_64",
+        target_arch = "aarch64",
         all(target_arch = "wasm32", target_feature = "simd128"),
     )))]
     {
@@ -1101,6 +1217,14 @@ pub fn jpeg_idct_8x8_t(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jpeg_idct_8x8_t(block_t, out, stride) };
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         wasm32::jpeg_idct_8x8_t(block_t, out, stride);
@@ -1120,6 +1244,14 @@ pub fn jpeg_idct_8x8_t_low4(block_t: &[[i32; 8]; 8], out: &mut [u8], stride: usi
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 runtime availability checked immediately above.
             unsafe { x86_64::codec_kernels::jpeg_idct_8x8_t_low4_avx2(block_t, out, stride) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jpeg_idct_8x8_t_low4(block_t, out, stride) };
             return;
         }
     }
@@ -1148,6 +1280,14 @@ pub fn jpeg_ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jpeg_ycbcr_to_rgb(y, cb, cr, out) };
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         wasm32::jpeg_ycbcr_to_rgb(y, cb, cr, out);
@@ -1173,6 +1313,14 @@ pub fn jpeg_upsample_h2v2(near: &[u8], far: &[u8], out: &mut [u8]) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jpeg_upsample_h2v2(near, far, out) };
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         wasm32::jpeg_upsample_h2v2(near, far, out);
@@ -1183,16 +1331,29 @@ pub fn jpeg_upsample_h2v2(near: &[u8], far: &[u8], out: &mut [u8]) {
     }
 }
 
-/// Return `true` when the WebP VP8L kernels ([`vp8l_subtract_green`],
-/// [`vp8l_inverse_color_run`], [`vp8l_predictor_run`], [`rgba_to_rgb_compact`]) dispatch
-/// to hardware SIMD (AVX2) on this host.
+/// Return `true` when the WebP VP8/VP8L kernels ([`vp8l_subtract_green`],
+/// [`vp8l_inverse_color_run`], [`vp8l_predictor_run`], [`rgba_to_rgb_compact`],
+/// [`vp8_idct_4x4_add`], [`vp8_upsample_yuv_row_rgb`], [`vp8_upsample_yuv_row_rgba`]) dispatch
+/// to hardware SIMD (AVX2 on `x86_64`, NEON on `aarch64`, or `simd128` on `wasm32`) on this host.
 #[inline]
 pub fn has_hw_webp() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        true
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )))]
     {
         false
     }
@@ -1209,7 +1370,22 @@ pub fn vp8l_subtract_green(px: &mut [[u8; 4]]) {
             return;
         }
     }
-    scalar::vp8l_subtract_green(px);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::vp8l_subtract_green(px) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::vp8l_subtract_green(px);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::vp8l_subtract_green(px);
+    }
 }
 
 /// Apply RFC 9649 §3.5.2 VP8L inverse `Color` transform with constant deltas
@@ -1224,7 +1400,22 @@ pub fn vp8l_inverse_color_run(px: &mut [[u8; 4]], r2b: i8, g2b: i8, g2r: i8) {
             return;
         }
     }
-    scalar::vp8l_inverse_color_run(px, r2b, g2b, g2r);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::vp8l_inverse_color_run(px, r2b, g2b, g2r) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::vp8l_inverse_color_run(px, r2b, g2b, g2r);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::vp8l_inverse_color_run(px, r2b, g2b, g2r);
+    }
 }
 
 /// Apply one RFC 9649 §3.5.1 VP8L inverse predictor mode (`0..=13`; values `>= 13`
@@ -1246,7 +1437,21 @@ pub fn vp8l_predictor_run(
             };
         }
     }
-    scalar::vp8l_predictor_run(mode, prev_win, cur, left)
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::vp8l_predictor_run(mode, prev_win, cur, left) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::vp8l_predictor_run(mode, prev_win, cur, left)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::vp8l_predictor_run(mode, prev_win, cur, left)
+    }
 }
 
 /// Compact `n = buf.len() / 4` interleaved RGBA8 pixels in place into `buf[..n * 3]`
@@ -1260,19 +1465,37 @@ pub fn rgba_to_rgb_compact(buf: &mut [u8]) -> usize {
             return unsafe { x86_64::codec_kernels::rgba_to_rgb_compact_avx2(buf) };
         }
     }
-    scalar::rgba_to_rgb_compact(buf)
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::rgba_to_rgb_compact(buf) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::rgba_to_rgb_compact(buf)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::rgba_to_rgb_compact(buf)
+    }
 }
 
-/// Return `true` when the OpenEXR binary16/DWA kernels ([`exr_f16_to_f32_bits`],
+/// Return `true` when the OpenEXR binary16/DWA/PIZ kernels ([`exr_f16_to_f32_bits`],
 /// [`exr_f32_to_f16_bits`], [`exr_dwa_idct_8x8_f16`]) dispatch to hardware SIMD
-/// (AVX2 + F16C) on this host.
+/// (AVX2 + F16C on `x86_64`, or NEON on `aarch64`) on this host.
 #[inline]
 pub fn has_hw_exr_f16c() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
@@ -1289,6 +1512,14 @@ pub fn exr_f16_to_f32_bits(src: &[u16], dst: &mut [u32]) {
         {
             // SAFETY: AVX2 and F16C runtime availability checked immediately above.
             unsafe { x86_64::codec_kernels::exr_f16_to_f32_bits_f16c(src, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::exr_f16_to_f32_bits(src, dst) };
             return;
         }
     }
@@ -1309,6 +1540,14 @@ pub fn exr_f32_to_f16_bits(src: &[f32], dst: &mut [u16]) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::exr_f32_to_f16_bits(src, dst) };
+            return;
+        }
+    }
     scalar::exr_f32_to_f16_bits(src, dst);
 }
 
@@ -1323,6 +1562,14 @@ pub fn exr_dwa_idct_8x8_f16(src: &[u16; 64], dst: &mut [f32; 64]) {
         {
             // SAFETY: AVX2 and F16C runtime availability checked immediately above.
             unsafe { x86_64::codec_kernels::exr_dwa_idct_8x8_f16_avx2(src, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::exr_dwa_idct_8x8_f16(src, dst) };
             return;
         }
     }
@@ -1341,7 +1588,22 @@ pub fn vp8_idct_4x4_add(dst: &mut [u8], stride: usize, coeffs: &[i32; 16]) {
             return;
         }
     }
-    scalar::vp8_idct_4x4_add(dst, stride, coeffs);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::vp8_idct_4x4_add(dst, stride, coeffs) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::vp8_idct_4x4_add(dst, stride, coeffs);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::vp8_idct_4x4_add(dst, stride, coeffs);
+    }
 }
 
 /// Upsample one VP8 YUV420 row (centered 9:3:3:1 triangle filter, 3:1 borders) and convert
@@ -1369,7 +1631,24 @@ pub fn vp8_upsample_yuv_row_rgb(
             return;
         }
     }
-    scalar::vp8_upsample_yuv_row_rgb(y, u_near, u_far, v_near, v_far, out);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::vp8_upsample_yuv_row::<3>(y, u_near, u_far, v_near, v_far, out, false)
+            };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::vp8_upsample_yuv_row::<3>(y, u_near, u_far, v_near, v_far, out, false);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::vp8_upsample_yuv_row_rgb(y, u_near, u_far, v_near, v_far, out);
+    }
 }
 
 /// Same as [`vp8_upsample_yuv_row_rgb`], writing interleaved RGBA8 (`255` alpha unless
@@ -1402,7 +1681,32 @@ pub fn vp8_upsample_yuv_row_rgba(
             return;
         }
     }
-    scalar::vp8_upsample_yuv_row_rgba(y, u_near, u_far, v_near, v_far, out, preserve_alpha);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::vp8_upsample_yuv_row::<4>(
+                    y,
+                    u_near,
+                    u_far,
+                    v_near,
+                    v_far,
+                    out,
+                    preserve_alpha,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::vp8_upsample_yuv_row::<4>(y, u_near, u_far, v_near, v_far, out, preserve_alpha);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::vp8_upsample_yuv_row_rgba(y, u_near, u_far, v_near, v_far, out, preserve_alpha);
+    }
 }
 
 /// Apply the OpenEXR PIZ 14-bit inverse 2D Haar wavelet step across all complete
@@ -1417,7 +1721,22 @@ pub fn exr_piz_wdec14_rows_p1(row0: &mut [u16], row1: &mut [u16]) {
             return;
         }
     }
-    scalar::exr_piz_wdec14_rows_p1(row0, row1);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::exr_piz_wdec14_rows_p1(row0, row1) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::exr_piz_wdec14_rows_p1(row0, row1);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::exr_piz_wdec14_rows_p1(row0, row1);
+    }
 }
 
 /// Apply the OpenEXR PIZ 14-bit inverse 2D Haar wavelet step across all complete
@@ -1433,7 +1752,22 @@ pub fn exr_piz_wdec14_rows_p2(row0: &mut [u16], row1: &mut [u16]) {
             return;
         }
     }
-    scalar::exr_piz_wdec14_rows_p2(row0, row1);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::exr_piz_wdec14_rows_p2(row0, row1) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::exr_piz_wdec14_rows_p2(row0, row1);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::exr_piz_wdec14_rows_p2(row0, row1);
+    }
 }
 
 /// Map `n = min(r.len(), g.len(), b.len(), dst.len())` planar `u16` indices through
@@ -1452,6 +1786,14 @@ pub fn exr_piz_pack_rgb_lut_f32(
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 runtime availability checked immediately above.
             unsafe { x86_64::codec_kernels::exr_piz_pack_rgb_lut_f32_avx2(r, g, b, lut_f32, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::exr_piz_pack_rgb_lut_f32(r, g, b, lut_f32, dst) };
             return;
         }
     }
@@ -1482,6 +1824,14 @@ pub fn exr_dwa_idct_csc_lut_rgba_8x8(
                     raw, is_dc, lut, dst, dst_stride,
                 )
             };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::exr_dwa_idct_csc_lut_rgba_8x8(raw, is_dc, lut, dst, dst_stride) };
             return;
         }
     }
@@ -1596,8 +1946,8 @@ pub enum Av1SmoothMode {
     Horiz,
 }
 
-/// Returns `true` when runtime-detected hardware SIMD (AVX2 on `x86_64`) is available
-/// for the 8-bit AV1 decode kernels.
+/// Returns `true` when runtime-detected hardware SIMD (AVX2 on `x86_64`, or NEON on `aarch64`)
+/// is available for the full 8-bit AV1 decode kernel set.
 #[inline]
 #[must_use]
 pub fn has_hw_av1() -> bool {
@@ -1605,7 +1955,11 @@ pub fn has_hw_av1() -> bool {
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
@@ -1624,7 +1978,22 @@ pub fn av1_add_dc_u8(dst: &mut [u8], stride: usize, w: usize, h: usize, dc: i16)
             return;
         }
     }
-    scalar::av1_add_dc_u8(dst, stride, w, h, dc);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_add_dc_u8(dst, stride, w, h, dc) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_add_dc_u8(dst, stride, w, h, dc);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::av1_add_dc_u8(dst, stride, w, h, dc);
+    }
 }
 
 /// Run an 8-bit AV1 §7.13 2D inverse transform on row-major dequantized (and already
@@ -1647,6 +2016,14 @@ pub fn av1_inv_tx_2d_add_u8(
             unsafe {
                 x86_64::codec_kernels::av1_inv_tx_2d_add_u8_avx2(coeffs, scratch, dst, stride, p)
             };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_inv_tx_2d_add_u8(coeffs, scratch, dst, stride, p) };
             return;
         }
     }
@@ -1674,7 +2051,22 @@ pub fn av1_yuv8_to_rgb_row(
             return;
         }
     }
-    scalar::av1_yuv8_to_rgb_row(y, u, v, out, sx1, p);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_yuv8_to_rgb_row(y, u, v, out, sx1, p) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_yuv8_to_rgb_row(y, u, v, out, sx1, p);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::av1_yuv8_to_rgb_row(y, u, v, out, sx1, p);
+    }
 }
 
 /// Apply the 8-bit AV1 §7.14 deblocking loop filter along `count` contiguous pixels of a
@@ -1693,6 +2085,14 @@ pub fn av1_lpf_h_edge_u8(
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 runtime availability checked immediately above.
             unsafe { x86_64::codec_kernels::av1_lpf_h_edge_u8_avx2(plane, base, stride, count, p) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_lpf_h_edge_u8(plane, base, stride, count, p) };
             return;
         }
     }
@@ -1718,6 +2118,14 @@ pub fn av1_lpf_v_edge_u8(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_lpf_v_edge_u8(plane, base, stride, count, p) };
+            return;
+        }
+    }
     scalar::av1_lpf_v_edge_u8(plane, base, stride, count, p);
 }
 
@@ -1739,6 +2147,14 @@ pub fn av1_cdef_filter_interior_u8(
             unsafe {
                 x86_64::codec_kernels::av1_cdef_filter_interior_u8_avx2(src, dst, stride, base, p)
             };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_cdef_filter_interior_u8(src, dst, stride, base, p) };
             return;
         }
     }
@@ -1769,7 +2185,22 @@ pub fn av1_intra_smooth_u8(
             return;
         }
     }
-    scalar::av1_intra_smooth_u8(dst, stride, above, left, wx, wy, mode);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_intra_smooth_u8(dst, stride, above, left, wx, wy, mode) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_intra_smooth_u8(dst, stride, above, left, wx, wy, mode);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::av1_intra_smooth_u8(dst, stride, above, left, wx, wy, mode);
+    }
 }
 
 /// Compute 8-bit AV1 §7.11.2.2 Paeth intra prediction (`above.len() × left.len()`) into
@@ -1784,7 +2215,22 @@ pub fn av1_intra_paeth_u8(dst: &mut [u8], stride: usize, above: &[u8], left: &[u
             return;
         }
     }
-    scalar::av1_intra_paeth_u8(dst, stride, above, left, tl);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_intra_paeth_u8(dst, stride, above, left, tl) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_intra_paeth_u8(dst, stride, above, left, tl);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::av1_intra_paeth_u8(dst, stride, above, left, tl);
+    }
 }
 
 /// Evaluate one 4-symbol AV1 §8.2.6 CDF lookup (`[c0, c1, c2, c3, count]`) against the
@@ -1806,6 +2252,11 @@ pub fn av1_cdf4_step<const UPDATE: bool>(
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::av1_cdf4_step::<UPDATE>(cdf, range, val) };
+        }
         scalar::av1_cdf4_step::<UPDATE>(cdf, range, val)
     }
 }
@@ -1825,6 +2276,11 @@ pub fn av1_cdf_step(cdf: &mut [u16], range: u32, val: u32, update: bool) -> (usi
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::av1_cdf_step(cdf, range, val, update) };
+        }
         scalar::av1_cdf_step(cdf, range, val, update)
     }
 }

@@ -2296,7 +2296,7 @@ impl TileDec<'_, '_> {
             pal_bits = pal_bits.min(ceil_log2(range));
             idx += 1;
         }
-        colors[..size].sort_unstable();
+        libimg_core::sort_unstable_compact(&mut colors[..size]);
         colors
     }
 
@@ -3191,7 +3191,7 @@ impl TileDec<'_, '_> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn plane_quant_cached(&mut self, plane: usize) -> (i32, i32) {
         let seg = usize::from(self.blk.segment_id);
         let key = (self.current_q_index << 4) | (seg as i32);
@@ -3682,7 +3682,7 @@ impl TileDec<'_, '_> {
 }
 
 /// Fill a short power-of-two context run inline without calling `libc::memset`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn fill_ctx_u8(dst: &mut [u8], val: u8) {
     match dst.len() {
         1 => dst[0] = val,
@@ -3695,7 +3695,7 @@ fn fill_ctx_u8(dst: &mut [u8], val: u8) {
 }
 
 /// Bitwise-OR a short context run (`1..=16` bytes) without loop overhead on power-of-two widths.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn or_ctx_u8(src: &[u8]) -> u8 {
     match src.len() {
         1 => src[0],
@@ -3726,7 +3726,7 @@ fn or_ctx_u8(src: &[u8]) -> u8 {
 }
 
 /// Sum signed `dc_sign` tags (`(b as i8) >> 6` in `{-1, 0, +1}`) over a packed context run.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sum_dc_ctx(src: &[u8]) -> i32 {
     match src.len() {
         1 => i32::from((src[0] as i8) >> 6),

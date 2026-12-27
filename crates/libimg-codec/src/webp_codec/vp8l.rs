@@ -203,7 +203,7 @@ impl<'a> BitReader<'a> {
         br
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill(&mut self) {
         if self.bits <= 32 {
             if self.data.len() - self.pos >= 8 {
@@ -216,7 +216,7 @@ impl<'a> BitReader<'a> {
 
     /// Refill to `57..=64` valid bits. Caller ensures `self.bits < 64` and
     /// `self.data.len() - self.pos >= 8`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill_uncond(&mut self) {
         let mut raw = [0u8; 8];
         raw.copy_from_slice(&self.data[self.pos..self.pos + 8]);
@@ -227,14 +227,14 @@ impl<'a> BitReader<'a> {
         self.bits += (consumed as u32) * 8;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn ensure_fast(&mut self, need: u32) {
         if self.bits < need {
             self.refill_uncond();
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_bits_fast(&mut self, n: u32) -> u32 {
         let val = (self.buf & ((1u64 << n) - 1)) as u32;
         self.buf >>= n;
@@ -251,7 +251,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_bits(&mut self, n: u32) -> Result<u32, Vp8lErr> {
         if self.bits < n {
             self.refill();
@@ -300,7 +300,7 @@ impl PrefixTable {
     }
 
     /// Decode one symbol assuming `br.bits >= MAX_CODE_LEN` (15).
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn decode_fast(self, arena: &[u32], br: &mut BitReader<'_>) -> u16 {
         if self.root_mask == 0 {
             return self.single;
@@ -324,7 +324,7 @@ impl PrefixTable {
         (e2 >> 8) as u16
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn decode(self, arena: &[u32], br: &mut BitReader<'_>) -> Result<u16, Vp8lErr> {
         if self.root_mask == 0 {
             return Ok(self.single);
@@ -423,7 +423,7 @@ impl TableArena {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn reverse_bits(code: u16, len: u32) -> usize {
     usize::from(code.reverse_bits() >> (16 - len))
 }
@@ -775,13 +775,13 @@ fn read_prefix_code(
     build_prefix_table(&code_lengths[..sym], arena, live, offset)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn color_cache_hash(rgba: [u8; 4], shift: u32) -> usize {
     let argb = u32::from_be_bytes([rgba[3], rgba[0], rgba[1], rgba[2]]);
     (COLOR_CACHE_HASH_MUL.wrapping_mul(argb) >> shift) as usize
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn read_lz77_prefix(prefix: usize, br: &mut BitReader<'_>) -> Result<usize, Vp8lErr> {
     if prefix < 4 {
         return Ok(prefix + 1);
@@ -791,7 +791,7 @@ fn read_lz77_prefix(prefix: usize, br: &mut BitReader<'_>) -> Result<usize, Vp8l
     Ok(base + br.read_bits(extra_bits)? as usize + 1)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn map_distance(dist_code: usize, width: usize) -> usize {
     if dist_code > 120 {
         return dist_code - 120;
@@ -801,7 +801,7 @@ fn map_distance(dist_code: usize, width: usize) -> usize {
     if d < 1 { 1 } else { d as usize }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn copy_backref<const HAS_CACHE: bool>(
     out: &mut [[u8; 4]],
     pos: usize,
@@ -849,7 +849,7 @@ struct DecodePixelsCtx<'a> {
     cache_shift: u32,
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn read_lz77_prefix_fast(prefix: usize, br: &mut BitReader<'_>) -> usize {
     if prefix < 4 {
         return prefix + 1;
@@ -864,7 +864,7 @@ fn read_lz77_prefix_fast(prefix: usize, br: &mut BitReader<'_>) -> usize {
 /// Caller ensures `bits <= 63` and `data.len() - bpos >= 8`. Any bits written
 /// above `bits` (when `bits == 56`, byte `data[bpos]` sits in `56..64`) match
 /// the exact unread byte at `data[bpos]` and are masked off on fast-loop exit.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn refill_branchless(data: &[u8], bpos: &mut usize, buf: &mut u64, bits: &mut u32) {
     let mut raw = [0u8; 8];
     raw.copy_from_slice(&data[*bpos..*bpos + 8]);
@@ -875,7 +875,7 @@ fn refill_branchless(data: &[u8], bpos: &mut usize, buf: &mut u64, bits: &mut u3
 
 /// Resolve a pre-fetched primary entry from a `MAX_ROOT_BITS` prefix table
 /// assuming `bits >= MAX_CODE_LEN` (15).
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn finish_root_entry(entry: u32, tbl: &[u32], buf: &mut u64, bits: &mut u32) -> u16 {
     let len = entry & 0xFF;
     if len <= MAX_ROOT_BITS {
@@ -892,7 +892,7 @@ fn finish_root_entry(entry: u32, tbl: &[u32], buf: &mut u64, bits: &mut u32) -> 
     (e2 >> 8) as u16
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_group_run<const HAS_CACHE: bool>(
     br: &mut BitReader<'_>,
     g: &PrefixCodeGroup,
@@ -1311,7 +1311,7 @@ enum Transform {
     },
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn add_px(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     let ua = u32::from_ne_bytes(a);
     let ub = u32::from_ne_bytes(b);
@@ -1320,7 +1320,7 @@ fn add_px(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     (lo | hi).to_ne_bytes()
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn avg2_px(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     let ua = u32::from_ne_bytes(a);
     let ub = u32::from_ne_bytes(b);
@@ -1328,7 +1328,7 @@ fn avg2_px(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     avg.to_ne_bytes()
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn select_px(l: [u8; 4], t: [u8; 4], tl: [u8; 4]) -> [u8; 4] {
     // |L + T - TL - L| = |T - TL|, |L + T - TL - T| = |L - TL|.
     let pl = u16::from(t[0].abs_diff(tl[0]))
@@ -1342,21 +1342,21 @@ fn select_px(l: [u8; 4], t: [u8; 4], tl: [u8; 4]) -> [u8; 4] {
     if pl < pt { l } else { t }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn clamp_add_sub_full_u8(a: u8, b: u8, c: u8) -> u8 {
     // Exact `clamp(a + b - c, 0, 255)`: at most one of `b - c` and `c - b` is non-zero.
     a.saturating_add(b.saturating_sub(c))
         .saturating_sub(c.saturating_sub(b))
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn clamp_add_sub_half_u8(a: u8, b: u8) -> u8 {
     // RFC 9649 §3.5.1: `clamp(a + trunc((a - b) / 2), 0, 255)`.
     a.saturating_add(a.saturating_sub(b) >> 1)
         .saturating_sub(b.saturating_sub(a) >> 1)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn predict_pixel(mode: u8, l: [u8; 4], t: [u8; 4], tl: [u8; 4], tr: [u8; 4]) -> [u8; 4] {
     match mode {
         0 => [0, 0, 0, 255],
@@ -1586,7 +1586,7 @@ fn inverse_predictor(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn color_transform_delta(t: i16, c: u8) -> u8 {
     ((t * i16::from(c as i8)) >> 5) as u8
 }

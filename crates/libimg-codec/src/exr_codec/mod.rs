@@ -246,7 +246,7 @@ fn try_extend(out: &mut Vec<u8>, bytes: &[u8]) -> ImgResult<()> {
 
 /// Convert IEEE 754 binary16 bits to binary32 bits, preserving `-0.0`,
 /// subnormals, `±Inf`, and `NaN` payloads.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn f16_to_f32_bits(h: u16) -> u32 {
     let sign = u32::from(h & 0x8000) << 16;
     let abs = u32::from(h & 0x7fff);
@@ -265,7 +265,7 @@ pub(super) fn f16_to_f32_bits(h: u16) -> u32 {
 
 /// Convert 8 binary16 bit patterns to binary32 bit patterns using branchless
 /// arithmetic masks so scalar builds auto-vectorize cleanly.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn f16_to_f32_bits_8(src: &[u16; 8], use_simd: bool) -> [u32; 8] {
     #[cfg(feature = "simd")]
     if use_simd {
@@ -626,7 +626,7 @@ fn parse_chlist<'a>(
     }
 
     // OpenEXR stores channels in alphabetical order with unique names.
-    channels.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    libimg_core::sort_unstable_compact_by(&mut channels, |a, b| a.name.cmp(b.name));
     let mut bpp = 0usize;
     for i in 0..channels.len() {
         if i > 0 && channels[i - 1].name == channels[i].name {

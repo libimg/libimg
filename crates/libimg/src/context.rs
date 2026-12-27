@@ -396,7 +396,24 @@ impl ImgContext {
     }
 
     #[inline]
-    fn convert_fast_row_to_rgba_f32(&self, spec: &ImageSpec, src: &[u8], dst: &mut [[f32; 4]]) {
+    pub(crate) const fn is_fast_rgb_spec(spec: &ImageSpec) -> bool {
+        !spec.format.is_planar
+            && matches!(
+                (spec.format.sample_type, spec.format.layout),
+                (
+                    SampleType::U8 | SampleType::U16,
+                    ChannelLayout::Rgb | ChannelLayout::Rgba
+                )
+            )
+    }
+
+    #[inline]
+    pub(crate) fn convert_fast_row_to_rgba_f32(
+        &self,
+        spec: &ImageSpec,
+        src: &[u8],
+        dst: &mut [[f32; 4]],
+    ) {
         match (spec.format.sample_type, spec.format.layout) {
             (SampleType::U8, ChannelLayout::Rgba) => self.backend.rgba_u8_to_f32(src, dst),
             (SampleType::U8, ChannelLayout::Rgb) => self.backend.rgb_u8_to_rgba_f32(src, dst),
@@ -404,13 +421,12 @@ impl ImgContext {
                 let scale = f32::from(
                     (1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16,
                 );
-                let inv = 1.0 / scale;
                 let (chunks, _) = src.as_chunks::<6>();
                 for (c, out) in chunks.iter().zip(dst.iter_mut()) {
                     *out = [
-                        f32::from(u16::from_ne_bytes([c[0], c[1]])) * inv,
-                        f32::from(u16::from_ne_bytes([c[2], c[3]])) * inv,
-                        f32::from(u16::from_ne_bytes([c[4], c[5]])) * inv,
+                        f32::from(u16::from_ne_bytes([c[0], c[1]])) / scale,
+                        f32::from(u16::from_ne_bytes([c[2], c[3]])) / scale,
+                        f32::from(u16::from_ne_bytes([c[4], c[5]])) / scale,
                         1.0,
                     ];
                 }
@@ -419,15 +435,57 @@ impl ImgContext {
                 let scale = f32::from(
                     (1u32 << spec.format.bit_depth.bits().min(16)).saturating_sub(1) as u16,
                 );
-                let inv = 1.0 / scale;
                 let (chunks, _) = src.as_chunks::<8>();
                 for (c, out) in chunks.iter().zip(dst.iter_mut()) {
                     *out = [
-                        f32::from(u16::from_ne_bytes([c[0], c[1]])) * inv,
-                        f32::from(u16::from_ne_bytes([c[2], c[3]])) * inv,
-                        f32::from(u16::from_ne_bytes([c[4], c[5]])) * inv,
-                        f32::from(u16::from_ne_bytes([c[6], c[7]])) * inv,
+                        f32::from(u16::from_ne_bytes([c[0], c[1]])) / scale,
+                        f32::from(u16::from_ne_bytes([c[2], c[3]])) / scale,
+                        f32::from(u16::from_ne_bytes([c[4], c[5]])) / scale,
+                        f32::from(u16::from_ne_bytes([c[6], c[7]])) / scale,
                     ];
+                }
+            }
+            _ => unreachable!("guarded by caller"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn convert_fast_row_from_rgba_f32(
+        &self,
+        spec: &ImageSpec,
+        rgba: &[[f32; 4]],
+        dst: &mut [u8],
+    ) {
+        match (spec.format.sample_type, spec.format.layout) {
+            (SampleType::U8, ChannelLayout::Rgba) => {
+                self.backend.rgba_f32_to_u8(rgba, dst);
+            }
+            (SampleType::U8, ChannelLayout::Rgb) => {
+                self.backend.rgba_f32_to_rgb_u8(rgba, dst);
+            }
+            (SampleType::U16, ChannelLayout::Rgb) => {
+                let bits = spec.format.bit_depth.bits().min(16);
+                let max_v = ((1u32 << bits) - 1) as u16;
+                let scale = f32::from(max_v);
+                let (chunks, _) = dst.as_chunks_mut::<6>();
+                for (p, out) in rgba.iter().zip(chunks.iter_mut()) {
+                    let r = quantize_unorm16_fast(p[0], scale, max_v).to_ne_bytes();
+                    let g = quantize_unorm16_fast(p[1], scale, max_v).to_ne_bytes();
+                    let b = quantize_unorm16_fast(p[2], scale, max_v).to_ne_bytes();
+                    *out = [r[0], r[1], g[0], g[1], b[0], b[1]];
+                }
+            }
+            (SampleType::U16, ChannelLayout::Rgba) => {
+                let bits = spec.format.bit_depth.bits().min(16);
+                let max_v = ((1u32 << bits) - 1) as u16;
+                let scale = f32::from(max_v);
+                let (chunks, _) = dst.as_chunks_mut::<8>();
+                for (p, out) in rgba.iter().zip(chunks.iter_mut()) {
+                    let r = quantize_unorm16_fast(p[0], scale, max_v).to_ne_bytes();
+                    let g = quantize_unorm16_fast(p[1], scale, max_v).to_ne_bytes();
+                    let b = quantize_unorm16_fast(p[2], scale, max_v).to_ne_bytes();
+                    let a = quantize_unorm16_fast(p[3], scale, max_v).to_ne_bytes();
+                    *out = [r[0], r[1], g[0], g[1], b[0], b[1], a[0], a[1]];
                 }
             }
             _ => unreachable!("guarded by caller"),
@@ -464,40 +522,7 @@ impl ImgContext {
                     ));
                 }
                 let mut data = vec![0u8; target_spec.buffer_bytes()?];
-                match (st, layout) {
-                    (SampleType::U8, ChannelLayout::Rgba) => {
-                        self.backend.rgba_f32_to_u8(rgba, &mut data);
-                    }
-                    (SampleType::U8, ChannelLayout::Rgb) => {
-                        self.backend.rgba_f32_to_rgb_u8(rgba, &mut data);
-                    }
-                    (SampleType::U16, ChannelLayout::Rgb) => {
-                        let bits = target_spec.format.bit_depth.bits().min(16);
-                        let max_v = ((1u32 << bits) - 1) as u16;
-                        let scale = f32::from(max_v);
-                        let (chunks, _) = data.as_chunks_mut::<6>();
-                        for (p, out) in rgba.iter().zip(chunks.iter_mut()) {
-                            let r = quantize_unorm16_fast(p[0], scale, max_v).to_ne_bytes();
-                            let g = quantize_unorm16_fast(p[1], scale, max_v).to_ne_bytes();
-                            let b = quantize_unorm16_fast(p[2], scale, max_v).to_ne_bytes();
-                            *out = [r[0], r[1], g[0], g[1], b[0], b[1]];
-                        }
-                    }
-                    (SampleType::U16, ChannelLayout::Rgba) => {
-                        let bits = target_spec.format.bit_depth.bits().min(16);
-                        let max_v = ((1u32 << bits) - 1) as u16;
-                        let scale = f32::from(max_v);
-                        let (chunks, _) = data.as_chunks_mut::<8>();
-                        for (p, out) in rgba.iter().zip(chunks.iter_mut()) {
-                            let r = quantize_unorm16_fast(p[0], scale, max_v).to_ne_bytes();
-                            let g = quantize_unorm16_fast(p[1], scale, max_v).to_ne_bytes();
-                            let b = quantize_unorm16_fast(p[2], scale, max_v).to_ne_bytes();
-                            let a = quantize_unorm16_fast(p[3], scale, max_v).to_ne_bytes();
-                            *out = [r[0], r[1], g[0], g[1], b[0], b[1], a[0], a[1]];
-                        }
-                    }
-                    _ => unreachable!("guarded above"),
-                }
+                self.convert_fast_row_from_rgba_f32(&target_spec, rgba, &mut data);
                 return DecodedImage::new(target_spec, capabilities, data);
             }
         }

@@ -79,7 +79,7 @@ impl MatrixShaperRgb {
         })
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn eval(&self, r: f32, g: f32, b: f32) -> [f32; 3] {
         let lr = self.in_curves[0].eval(r);
         let lg = self.in_curves[1].eval(g);
@@ -182,7 +182,7 @@ impl MatrixShaperRgb {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn out_u8_arrays(&self) -> Option<[&[u8; FINE_LUT_LEN]; 3]> {
         let [r, g, b] = self.out_u8.as_ref()?;
         Some([
@@ -192,7 +192,7 @@ impl MatrixShaperRgb {
         ])
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn eval_u8(&self, r: u8, g: u8, b: u8) -> [u8; 3] {
         let lr = self.in_u8[0][usize::from(r)];
         let lg = self.in_u8[1][usize::from(g)];
@@ -260,7 +260,7 @@ impl MatrixShaperRgb {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn lookup_u8_fine(tbl: &[u8; FINE_LUT_LEN], scaled: f32) -> u8 {
     const BIAS: f32 = 12_582_912.0;
     const BIAS_BITS: u32 = 0x4b40_0000;
@@ -391,7 +391,7 @@ struct CompiledLegacyLut {
 }
 
 impl CompiledLegacyLut {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn eval(&self, mut v: [f32; MAX_LUT_CHANNELS]) -> [f32; MAX_LUT_CHANNELS] {
         if let Some(ref m) = self.pre_matrix {
             let mv = mul_mat3_vec_f32(m, [v[0], v[1], v[2]]);
@@ -1378,7 +1378,7 @@ fn compile_curve_vec(
     Ok(out)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn grid_coord(u: f32, n: usize) -> (usize, usize, f32) {
     if n <= 1 {
         return (0, 0, 0.0);
@@ -1403,7 +1403,7 @@ fn interp_clut_1d(store: &LutStore, n: usize, out_ch: usize, x: f32) -> [f32; MA
 }
 
 /// Interpolate a 3D slice of `store` given explicit base offset and `(ox, oy, oz)` step strides.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn interp_cube_3d(
     store: &LutStore,
     base: usize,
@@ -1461,7 +1461,7 @@ fn interp_cube_3d(
     out
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn tetra_weights(
     ox: usize,
     oy: usize,
@@ -1487,7 +1487,7 @@ fn tetra_weights(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn interp_cube_3d_u16_3(
     v: &[u16],
     base: usize,
@@ -1552,7 +1552,7 @@ fn interp_cube_3d_u16_3(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn interp_cube_3d_u8_3(
     v: &[u8],
     base: usize,

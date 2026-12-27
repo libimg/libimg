@@ -563,7 +563,7 @@ impl<R: Read + Seek> TiffReader<R> {
                 pending.push((self.entry_sort_offset(&entry), slot, entry));
             }
         }
-        pending.sort_unstable_by_key(|&(off, slot, _)| (off, slot));
+        libimg_core::sort_unstable_compact_by(&mut pending, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
 
         let mut bps_vec: Option<Vec<u16>> = None;
         let mut extra_samples: Option<Vec<u16>> = None;

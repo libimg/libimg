@@ -31,12 +31,12 @@ pub(super) enum ColorModel {
 //   116_130 = 2 * 65_536 - 14_942 -> ((mulhi(2 * cbs, -14_942) + 1) >> 1)
 //   -22_553 = -88 * 256 - 25
 //   -46_802 = -65_536 + 73 * 256 + 46
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn mulhi_i16(a: i16, b: i16) -> i16 {
     ((i32::from(a) * i32::from(b)) >> 16) as i16
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn ycbcr_pixel(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
     let yi = i16::from(y);
     let cbs = i16::from(cb) - 128;

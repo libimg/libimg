@@ -421,7 +421,7 @@ fn un_rle_ac_fast(win: &[u16; 63], raw: &mut [u16; 64]) -> (usize, usize) {
 /// Un-RLE one 8x8 block's AC coefficients as raw binary16 words straight into
 /// row-major `raw` (already zeroed), returning the last non-zero zigzag index
 /// (`0` = DC-only).
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn un_rle_ac_into_raw(ac: &[u16], ac_pos: &mut usize, raw: &mut [u16; 64]) -> ImgResult<usize> {
     let mut zi = 1usize;
     let mut pos = *ac_pos;

@@ -607,7 +607,7 @@ impl CompiledCurve {
 const F32_INT_BIAS: f32 = 12_582_912.0;
 
 /// Bounds-check-free, branchless linear interpolation in a `CURVE_LUT_LEN` (4096-segment) LUT.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn interp_uniform(tbl: &[f32; CURVE_LUT_LEN], v: f32) -> f32 {
     const SEG: f32 = CURVE_LUT_SEGMENTS as f32;
     const MAX_BIASED: f32 = F32_INT_BIAS + (CURVE_LUT_SEGMENTS - 1) as f32;
@@ -621,7 +621,7 @@ pub(super) fn interp_uniform(tbl: &[f32; CURVE_LUT_LEN], v: f32) -> f32 {
 
 /// Bounds-check-free, branchless linear interpolation in a `FINE_LUT_LEN` (16384-segment) LUT
 /// given an input already multiplied by `FINE_LUT_SEGMENTS` (`16384.0`).
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn interp_fine_prescaled(tbl: &[f32; FINE_LUT_LEN], scaled: f32) -> f32 {
     const SEG: f32 = FINE_LUT_SEGMENTS as f32;
     const MAX_BIASED: f32 = F32_INT_BIAS + (FINE_LUT_SEGMENTS - 1) as f32;
@@ -668,7 +668,7 @@ fn safe_pow(base: f64, exp: f64) -> f64 {
     if v.is_finite() { v } else { 1.0 }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn interp_f32_lut(tbl: &[f32], u: f32) -> f32 {
     if let Ok(arr) = <&[f32; CURVE_LUT_LEN]>::try_from(tbl) {
         return interp_uniform(arr, u);
@@ -678,7 +678,7 @@ fn interp_f32_lut(tbl: &[f32], u: f32) -> f32 {
     a + (tbl[idx + 1] - a) * frac
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn eval_u8_table(tbl: &[u8], u: f32) -> f32 {
     let n = tbl.len();
     if n == 0 {
@@ -700,7 +700,7 @@ pub(super) fn eval_u8_table(tbl: &[u8], u: f32) -> f32 {
     (a + (b - a) * frac) * (1.0 / 255.0)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn eval_u16_table(tbl: &[u16], u: f32) -> f32 {
     let n = tbl.len();
     if n == 0 {

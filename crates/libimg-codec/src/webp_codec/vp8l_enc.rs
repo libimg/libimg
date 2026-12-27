@@ -91,7 +91,7 @@ impl BitWriter {
         })
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn write_bits(&mut self, val: u32, n: u32) {
         if n == 0 {
             return;
@@ -149,7 +149,7 @@ fn compute_code_lengths(freqs: &[u32], max_bits: usize, lens: &mut [u8]) -> usiz
         return 2;
     }
 
-    syms[..n].sort_unstable_by_key(|&(f, s)| (f, s));
+    libimg_core::sort_unstable_compact(&mut syms[..n]);
 
     // Two-queue O(n) Huffman tree over `n` leaves (`0..n`) and `n - 1` internal
     // nodes (`n..2*n - 1`).
@@ -438,7 +438,7 @@ enum Token {
     Backref { len: u16, dist_code: u32 },
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn hash_pair(a: [u8; 4], b: [u8; 4], shift: u32) -> usize {
     let h = u32::from_le_bytes(a)
         .wrapping_mul(0x9e37_79b1)
@@ -692,7 +692,7 @@ fn encode_lz77_image(
     Ok(())
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn rgba_to_argb(p: [u8; 4]) -> u32 {
     u32::from_be_bytes([p[3], p[0], p[1], p[2]])
 }
@@ -733,7 +733,9 @@ fn collect_palette(px: &[[u8; 4]]) -> Option<([[u8; 4]; 256], usize)> {
             slot = (slot + 1) & (SLOTS - 1);
         }
     }
-    pal[..count].sort_unstable_by_key(|&p| rgba_to_argb(p));
+    libimg_core::sort_unstable_compact_by(&mut pal[..count], |&a, &b| {
+        rgba_to_argb(a).cmp(&rgba_to_argb(b))
+    });
     Some((pal, count))
 }
 
@@ -792,7 +794,7 @@ fn apply_palette_in_place(
     packed_w
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sub_px(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     [
         a[0].wrapping_sub(b[0]),
@@ -802,7 +804,7 @@ fn sub_px(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     ]
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn residual_cost(a: [u8; 4], p: [u8; 4]) -> u32 {
     let d = sub_px(a, p);
     u32::from((d[0] as i8).unsigned_abs())

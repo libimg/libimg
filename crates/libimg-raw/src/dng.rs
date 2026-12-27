@@ -1462,8 +1462,8 @@ pub(crate) struct RawTagEntry {
     out_of_line_offset: u64,
 }
 
-fn inspect_dng_source<S: ByteSource + ?Sized>(
-    source: &S,
+fn inspect_dng_source(
+    source: &dyn ByteSource,
     budget: &ResourceBudget,
 ) -> ImgResult<DngInspectionPlan> {
     budget.validate()?;
@@ -2642,7 +2642,7 @@ where
     for (offset, byte_count) in ranges {
         intervals.push((offset, offset.saturating_add(byte_count)));
     }
-    intervals.sort_unstable();
+    libimg_core::sort_unstable_compact(&mut intervals);
     for pair in intervals.windows(2) {
         if pair[0].1 > pair[1].0 {
             return Err(ImgError::malformed(message, Some(pair[1].0)));
@@ -3535,7 +3535,7 @@ pub(crate) mod ljpeg {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     const fn has_ff_byte_u64(w: u64) -> bool {
         let inv = !w;
         (inv.wrapping_sub(0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080) != 0
@@ -3565,7 +3565,7 @@ pub(crate) mod ljpeg {
             }
         }
 
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn refill_56(&mut self) {
             debug_assert!(self.bits_left <= 63);
             if let Some(chunk) = self.data.get(self.pos..).and_then(|s| s.first_chunk::<8>()) {
@@ -3641,7 +3641,7 @@ pub(crate) mod ljpeg {
             LjpegError::Malformed("truncated LJPEG entropy stream".to_owned()).into()
         }
 
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn consume_fast_entry(&mut self, entry: u64) -> i32 {
             let shifted = self.buf.wrapping_shl((entry >> 8) as u32);
             self.buf = self.buf.wrapping_shl(entry as u32);
@@ -3652,7 +3652,7 @@ pub(crate) mod ljpeg {
             raw + (neg_mask & ((entry as i64) >> 32) as i32)
         }
 
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn decode_diff(&mut self, tbl: &HuffTable) -> ImgResult<i32> {
             if self.bits_left < FAST_MAX_TOTAL {
                 self.refill_56();
@@ -3664,7 +3664,8 @@ pub(crate) mod ljpeg {
             self.decode_diff_slow(tbl)
         }
 
-        #[inline(always)]
+        #[cfg(any(not(target_arch = "wasm32"), test))]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn decode_diff_pair(
             &mut self,
             tbl0: &HuffTable,
@@ -4166,12 +4167,12 @@ pub(crate) mod ljpeg {
     struct SliceRowSink<'a>(&'a mut [u16]);
 
     impl LjpegRowSink for SliceRowSink<'_> {
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn begin_row(&mut self, y: usize, row_len: usize) -> &mut [u16] {
             &mut self.0[y * row_len..(y + 1) * row_len]
         }
 
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn end_row(&mut self, _row_len: usize) -> ImgResult<()> {
             Ok(())
         }
@@ -4183,12 +4184,12 @@ pub(crate) mod ljpeg {
     }
 
     impl<F: FnMut(&[u16]) -> ImgResult<()>> LjpegRowSink for StreamRowSink<'_, F> {
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn begin_row(&mut self, _y: usize, row_len: usize) -> &mut [u16] {
             &mut self.buf[..row_len]
         }
 
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn end_row(&mut self, row_len: usize) -> ImgResult<()> {
             (self.on_row)(&self.buf[..row_len])
         }
@@ -4265,6 +4266,7 @@ pub(crate) mod ljpeg {
         decode_ljpeg_scan(src, &scan, sample_mask, scratch_budget, &mut sink)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     fn predict_const<const SS: u8>(ra: i32, rb: i32, rc: i32) -> i32 {
         match SS {
@@ -4279,6 +4281,7 @@ pub(crate) mod ljpeg {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn decode_ns1_no_rst<const SS: u8, S: LjpegRowSink>(
         reader: &mut BitReader<'_>,
         tbl: &HuffTable,
@@ -4432,6 +4435,7 @@ pub(crate) mod ljpeg {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn decode_ns2_no_rst<const SS: u8, S: LjpegRowSink>(
         reader: &mut BitReader<'_>,
         tbls: (&HuffTable, &HuffTable),
@@ -4551,6 +4555,7 @@ pub(crate) mod ljpeg {
         let mut prev = try_alloc_vec_filled(row_len, 0u16, budget)?;
         let mut cur = try_alloc_vec_filled(row_len, 0u16, budget)?;
 
+        #[cfg(not(target_arch = "wasm32"))]
         if scan.restart_interval == 0 && ns == 1 {
             let t = scan_tbl_refs[0];
             let r = (prev.as_mut_slice(), cur.as_mut_slice());
@@ -4565,6 +4570,7 @@ pub(crate) mod ljpeg {
             };
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         if scan.restart_interval == 0 && ns == 2 && scan.scan_comp_order == [0, 1] {
             let ts = (scan_tbl_refs[0], scan_tbl_refs[1]);
             let r = (prev.as_mut_slice(), cur.as_mut_slice());
@@ -4964,7 +4970,7 @@ pub(crate) mod ljpeg {
             .filter(|&(_, &d)| d > 0)
             .map(|(s, &d)| (d, s))
             .collect();
-        real_syms.sort_unstable();
+        libimg_core::sort_unstable_compact(&mut real_syms);
 
         let mut bits = [0u8; 16];
         for len in 1..=16 {

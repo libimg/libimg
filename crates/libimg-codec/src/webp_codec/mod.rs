@@ -790,7 +790,7 @@ fn compact_rgba_to_rgb(buf: &mut Vec<u8>, simd: bool) {
     buf.truncate(pixels * 3);
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn blend_over_rgba(dst: &mut [u8; 4], src: [u8; 4]) {
     let sa = u32::from(src[3]);
     if sa == 0 {

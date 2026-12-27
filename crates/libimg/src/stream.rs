@@ -525,7 +525,11 @@ impl StreamPipeline {
 
         sink.begin(run.output_spec, &self.budget)?;
         let mut raw_row = vec![0u8; run.in_row_bytes];
-        let mut out_row = vec![0u8; run.out_row_bytes];
+        let mut out_row = if affine_rgb8_lut.is_some() {
+            Vec::new()
+        } else {
+            vec![0u8; run.out_row_bytes]
+        };
         let mut row_rgba = vec![[0.0f32; 4]; scratch_px];
 
         let mut rows_processed = 0u64;
@@ -544,7 +548,10 @@ impl StreamPipeline {
                 }
                 let y = y_base + (local_y as u32);
                 if let Some(lut) = affine_rgb8_lut.as_deref() {
-                    lut.apply_row(&raw_row, &mut out_row);
+                    lut.apply_row_inplace(&mut raw_row);
+                    sink.write_row(y, &raw_row)?;
+                    rows_processed += 1;
+                    continue;
                 } else if let Some((in_bpp, out_bpp)) = span_bpps {
                     let mut x = 0usize;
                     while x < w {
@@ -1086,62 +1093,231 @@ impl StreamPipeline {
     }
 }
 
-/// Bit-exact fused `RGB8 -> Affine4x4 -> RGB8` LUT (`12 KiB`) for scalar streaming.
+/// Bit-exact fused `RGB8 -> Affine4x4 -> RGB8` LUT (`~12 KiB`) for scalar streaming and pipelines.
 ///
 /// Preserves the exact IEEE-754 evaluation order of `rgb_u8_to_rgba_f32` +
 /// `CompiledStage::Affine4x4` + `rgba_f32_to_rgb_u8` (`(((m0*r + m1*g) + m2*b) + m3*1.0) + bias`)
 /// while eliminating the intermediate `[[f32; 4]]` buffer and per-pixel matrix multiplies.
+///
+/// When all RGB coefficients are finite and each row's L1 sum
+/// `S_c = |m0| + |m1| + |m2| + |m3| + |bias| <= 4.0`, the LUT stores pre-scaled Q20 (`255 * 2^20`)
+/// `i32` entries (with `m3 + bias + 0.5/255` folded into `rq`, max sum `<= 1.07e9 < i32::MAX`) and
+/// checks a conservative `2x` rounding-error margin around every integer boundary, falling back to
+/// exact `f32` evaluation only for pixels inside that margin (and for `S_c > 4.0` or non-finite
+/// matrices).
 #[repr(align(16))]
-struct AffineRgb8Lut {
-    r: [[f32; 4]; 256],
-    g: [[f32; 4]; 256],
-    b: [[f32; 4]; 256],
-    m3: [f32; 4],
+pub(crate) struct AffineRgb8Lut {
+    rq: [[i32; 4]; 256],
+    gq: [[i32; 4]; 256],
+    bq: [[i32; 4]; 256],
+    matrix: [[f32; 4]; 4],
     bias: [f32; 4],
+    margin: i32,
+    use_q20: bool,
+}
+
+#[inline]
+fn is_flat_rgb16(sb: &[[u8; 3]; 16]) -> bool {
+    if sb[0] != sb[1] {
+        return false;
+    }
+    let b = sb.as_flattened();
+    let eq8 = |off: usize| -> bool {
+        let mut a = [0u8; 8];
+        let mut c = [0u8; 8];
+        a.copy_from_slice(&b[off..off + 8]);
+        c.copy_from_slice(&b[off + 3..off + 11]);
+        u64::from_ne_bytes(a) == u64::from_ne_bytes(c)
+    };
+    // 16 RGB pixels are identical iff `b[0..45] == b[3..48]`.
+    eq8(0) && eq8(8) && eq8(16) && eq8(24) && eq8(32) && eq8(37)
 }
 
 impl AffineRgb8Lut {
-    fn new(matrix: &[[f32; 4]; 4], bias: &[f32; 4]) -> Self {
-        let mut r = [[0.0f32; 4]; 256];
-        let mut g = [[0.0f32; 4]; 256];
-        let mut b = [[0.0f32; 4]; 256];
-        for i in 0..256 {
-            let v = (i as f32) / 255.0;
-            for c in 0..4 {
-                r[i][c] = matrix[c][0] * v;
-                g[i][c] = matrix[c][1] * v;
-                b[i][c] = matrix[c][2] * v;
+    const Q20_FRAC_MASK: i32 = 0x000F_FFFF;
+    const Q20_HALF: i32 = 0x0008_0000;
+    const Q20_MAX_L1: f64 = 4.0;
+    const HALF_MINUS_ULP: f32 = f32::from_bits(0x3eff_ffff);
+
+    pub(crate) fn new(matrix: &[[f32; 4]; 4], bias: &[f32; 4]) -> Self {
+        let mut max_s = 0.0_f64;
+        let mut use_q20 = true;
+        for c in 0..3 {
+            let s = f64::from(matrix[c][0]).abs()
+                + f64::from(matrix[c][1]).abs()
+                + f64::from(matrix[c][2]).abs()
+                + f64::from(matrix[c][3]).abs()
+                + f64::from(bias[c]).abs();
+            if !s.is_finite() || s > Self::Q20_MAX_L1 {
+                use_q20 = false;
+                break;
             }
+            max_s = max_s.max(s);
+        }
+
+        let mut rq = [[0i32; 4]; 256];
+        let mut gq = [[0i32; 4]; 256];
+        let mut bq = [[0i32; 4]; 256];
+        let mut margin = 0i32;
+        if use_q20 {
+            let scale = 255.0_f64 * f64::from(1i32 << 20);
+            let half = f64::from(Self::Q20_HALF);
+            for i in 0..256 {
+                let v = (i as f32) / 255.0;
+                for c in 0..3 {
+                    let rv = f64::from(matrix[c][0] * v);
+                    let gv = f64::from(matrix[c][1] * v);
+                    let bv = f64::from(matrix[c][2] * v);
+                    let base = (f64::from(matrix[c][3]) + f64::from(bias[c])) * scale + half;
+                    rq[i][c] = (rv * scale + base).round() as i32;
+                    gq[i][c] = (gv * scale).round() as i32;
+                    bq[i][c] = (bv * scale).round() as i32;
+                }
+                // Keep unused lane 3 centered at 0.5 so it never triggers the boundary guard and
+                // lets the 4-lane `i32` sum stay uniform for auto-vectorization.
+                rq[i][3] = Self::Q20_HALF;
+            }
+            // Four `f32` adds of magnitude `<= max_s` give `|v_f32 - v_exact| <= 4.01 * max_s * 2^-24`;
+            // clamping is 1-Lipschitz; `* 255.0` and `+ HALF_MINUS_ULP` add `<= 511 * 2^-24`;
+            // rounding `rq, gq, bq` adds `<= 1.5` Q20 units. Double the ceiling for headroom
+            // (`<= 584` for `max_s <= 4.0`). Clamp edges `0` and `1` sit `0.5` LSB away from any
+            // integer boundary, so out-of-range values never flip across `0` or `255`.
+            let bound = (4.01 * max_s * 255.0 + 512.0) / 16.0 + 4.0;
+            margin = (bound.ceil() as i32) * 2;
         }
         Self {
-            r,
-            g,
-            b,
-            m3: [matrix[0][3], matrix[1][3], matrix[2][3], matrix[3][3]],
+            rq,
+            gq,
+            bq,
+            matrix: *matrix,
             bias: *bias,
+            margin,
+            use_q20,
+        }
+    }
+
+    #[inline]
+    fn exact_px(&self, inp: [u8; 3]) -> [u8; 3] {
+        let r = (inp[0] as f32) / 255.0;
+        let g = (inp[1] as f32) / 255.0;
+        let b = (inp[2] as f32) / 255.0;
+        let mut out = [0u8; 3];
+        for (c, slot) in out.iter_mut().enumerate() {
+            let row = self.matrix[c];
+            let v = (((row[0] * r + row[1] * g) + row[2] * b) + row[3]) + self.bias[c];
+            let lo = if v > 0.0 { v } else { 0.0 };
+            let clamped = if lo < 1.0 { lo } else { 1.0 };
+            *slot = (clamped * 255.0 + Self::HALF_MINUS_ULP) as u8;
+        }
+        out
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn apply_block16_q20(
+        &self,
+        sb: &[[u8; 3]; 16],
+        db: &mut [[u8; 3]; 16],
+        cache: &mut [([u8; 3], [u8; 3]); 2],
+    ) {
+        if is_flat_rgb16(sb) {
+            let p = sb[0];
+            let o = if p == cache[0].0 {
+                cache[0].1
+            } else if p == cache[1].0 {
+                cache[1].1
+            } else {
+                let val = self.exact_px(p);
+                cache[1] = cache[0];
+                cache[0] = (p, val);
+                val
+            };
+            *db = [o; 16];
+            return;
+        }
+        let m = self.margin;
+        let lim = 2 * m + 1;
+        let mut sbuf = [[0i32; 4]; 16];
+        for (inp, so) in sb.iter().zip(sbuf.iter_mut()) {
+            let rv = self.rq[inp[0] as usize];
+            let gv = self.gq[inp[1] as usize];
+            let bv = self.bq[inp[2] as usize];
+            *so = [
+                rv[0] + gv[0] + bv[0],
+                rv[1] + gv[1] + bv[1],
+                rv[2] + gv[2] + bv[2],
+                rv[3] + gv[3] + bv[3],
+            ];
+        }
+        let mut qbuf = [0u8; 64];
+        let mut near = 0i32;
+        for (&s, q) in sbuf.as_flattened().iter().zip(qbuf.iter_mut()) {
+            near |= (s.wrapping_add(m) & Self::Q20_FRAC_MASK) - lim;
+            *q = (s >> 20).clamp(0, 255) as u8;
+        }
+        let (q4, _) = qbuf.as_chunks::<4>();
+        for (q, o) in q4.iter().zip(db.iter_mut()) {
+            *o = [q[0], q[1], q[2]];
+        }
+        if near < 0 {
+            self.fixup_block16(sb, &sbuf, db);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fixup_block16(&self, sb: &[[u8; 3]; 16], sbuf: &[[i32; 4]; 16], db: &mut [[u8; 3]; 16]) {
+        let m = self.margin;
+        let lim = 2 * m + 1;
+        for ((inp, so), out) in sb.iter().zip(sbuf).zip(db.iter_mut()) {
+            if (so[0].wrapping_add(m) & Self::Q20_FRAC_MASK) < lim
+                || (so[1].wrapping_add(m) & Self::Q20_FRAC_MASK) < lim
+                || (so[2].wrapping_add(m) & Self::Q20_FRAC_MASK) < lim
+            {
+                *out = self.exact_px(*inp);
+            }
         }
     }
 
     #[inline(never)]
-    fn apply_row(&self, src: &[u8], dst: &mut [u8]) {
-        const HALF_MINUS_ULP: f32 = f32::from_bits(0x3eff_ffff);
-        let m3 = self.m3;
-        let bias = self.bias;
+    pub(crate) fn apply_row(&self, src: &[u8], dst: &mut [u8]) {
         let (sc, _) = src.as_chunks::<3>();
         let (dc, _) = dst.as_chunks_mut::<3>();
-        for (inp, out) in sc.iter().zip(dc.iter_mut()) {
-            let rv = self.r[inp[0] as usize];
-            let gv = self.g[inp[1] as usize];
-            let bv = self.b[inp[2] as usize];
-            for c in 0..3 {
-                let v = (((rv[c] + gv[c]) + bv[c]) + m3[c]) + bias[c];
-                let clamped = if v > 0.0 {
-                    if v < 1.0 { v } else { 1.0 }
-                } else {
-                    0.0
-                };
-                out[c] = (clamped * 255.0 + HALF_MINUS_ULP) as u8;
+        if !self.use_q20 {
+            for (inp, out) in sc.iter().zip(dc.iter_mut()) {
+                *out = self.exact_px(*inp);
             }
+            return;
+        }
+        let z = ([0u8; 3], self.exact_px([0; 3]));
+        let mut cache = [z, z];
+        let (s16, sr) = sc.as_chunks::<16>();
+        let (d16, dr) = dc.as_chunks_mut::<16>();
+        for (sb, db) in s16.iter().zip(d16.iter_mut()) {
+            self.apply_block16_q20(sb, db, &mut cache);
+        }
+        for (inp, out) in sr.iter().zip(dr.iter_mut()) {
+            *out = self.exact_px(*inp);
+        }
+    }
+
+    #[inline(never)]
+    fn apply_row_inplace(&self, row: &mut [u8]) {
+        let (px, _) = row.as_chunks_mut::<3>();
+        if !self.use_q20 {
+            for p in px {
+                *p = self.exact_px(*p);
+            }
+            return;
+        }
+        let z = ([0u8; 3], self.exact_px([0; 3]));
+        let mut cache = [z, z];
+        let (c16, rem) = px.as_chunks_mut::<16>();
+        for db in c16 {
+            let sb = *db;
+            self.apply_block16_q20(&sb, db, &mut cache);
+        }
+        for p in rem {
+            *p = self.exact_px(*p);
         }
     }
 }
@@ -1370,5 +1546,108 @@ fn eval_convolve3x3_row(
             }
         }
         *out = acc;
+    }
+}
+
+#[cfg(test)]
+mod affine_lut_tests {
+    use super::AffineRgb8Lut;
+
+    #[test]
+    fn affine_rgb8_lut_matches_exact_f32_across_ties_bounds_and_runs() {
+        let cases: [([[f32; 4]; 4], [f32; 4], bool); 5] = [
+            // Exact half-integer ties on every channel.
+            (
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                [0.5 / 255.0, -0.5 / 255.0, 1.5 / 255.0, 0.0],
+                true,
+            ),
+            // Typical color-grade matrix with negative off-diagonals and non-zero m3.
+            (
+                [
+                    [1.174, -0.011, 0.003, 0.002],
+                    [-0.004, 1.142, -0.011, -0.001],
+                    [-0.012, 0.005, 1.152, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                [0.01425, 0.0096, -0.00485, 0.0],
+                true,
+            ),
+            // Exact L1 = 4.0 boundary (extreme positive/negative clamping).
+            (
+                [
+                    [1.0, -1.0, 1.0, -0.5],
+                    [-2.0, 1.5, 0.0, 0.25],
+                    [0.5, 0.5, 2.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                [0.5, -0.25, -1.0, 0.0],
+                true,
+            ),
+            // L1 > 4.0 falls back to exact f32.
+            (
+                [
+                    [5.0, -2.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                [-1.0, 0.0, 0.0, 0.0],
+                false,
+            ),
+            // Non-finite coefficients fall back to exact f32 (NaN -> 0, +Inf -> 255, -Inf -> 0).
+            (
+                [
+                    [f32::NAN, 0.0, 0.0, 0.0],
+                    [0.0, f32::INFINITY, 0.0, 0.0],
+                    [0.0, 0.0, f32::NEG_INFINITY, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                [0.0, 0.0, -0.0, 0.0],
+                false,
+            ),
+        ];
+
+        for (ci, (m, bias, expect_q20)) in cases.iter().enumerate() {
+            let lut = AffineRgb8Lut::new(m, bias);
+            assert_eq!(lut.use_q20, *expect_q20, "case {ci}");
+            for len in [0usize, 1, 15, 16, 17, 32, 65, 2048] {
+                let mut src = vec![0u8; len * 3];
+                let mut st = 0x9e37_79b9_7f4a_7c15_u64 ^ (ci as u64) ^ ((len as u64) << 8);
+                for x in 0..len {
+                    let px = if x < 16 {
+                        [0x30, 0x38, 0xcf]
+                    } else if x < 32 {
+                        [0xd0, 0xc8, 0x30]
+                    } else if x < 48 {
+                        // Almost-flat 16-px block differing only in the very last byte.
+                        if x == 47 { [10, 20, 31] } else { [10, 20, 30] }
+                    } else if x < 304 {
+                        let v = (x - 48) as u8;
+                        [v, v, v]
+                    } else {
+                        st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        [(st >> 32) as u8, (st >> 40) as u8, (st >> 48) as u8]
+                    };
+                    src[x * 3..x * 3 + 3].copy_from_slice(&px);
+                }
+                let mut expected = vec![0u8; len * 3];
+                for x in 0..len {
+                    let o = lut.exact_px([src[x * 3], src[x * 3 + 1], src[x * 3 + 2]]);
+                    expected[x * 3..x * 3 + 3].copy_from_slice(&o);
+                }
+                let mut out = vec![0xAAu8; len * 3];
+                lut.apply_row(&src, &mut out);
+                assert_eq!(out, expected, "out-of-place case={ci} len={len}");
+                let mut inp = src.clone();
+                lut.apply_row_inplace(&mut inp);
+                assert_eq!(inp, expected, "in-place case={ci} len={len}");
+            }
+        }
     }
 }

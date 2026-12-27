@@ -16,11 +16,13 @@ use crate::{
     vp8_idct_4x4_add, vp8_upsample_yuv_row_rgb, vp8_upsample_yuv_row_rgba, vp8l_inverse_color_run,
     vp8l_predictor_run, vp8l_subtract_green,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::{
     has_hw_adler32, has_hw_av1, has_hw_crc32, has_hw_exr_f16c, has_hw_jpeg, has_hw_png_unfilter,
     has_hw_webp,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::{has_hw_adler32, has_hw_jpeg, has_hw_png_unfilter, has_hw_webp};
 
 /// Deterministic SplitMix64 PRNG for reproducible fuzz-style differential tests without external deps.
 struct Rng(u64);
@@ -1613,12 +1615,27 @@ fn jpeg_idct_ycbcr_and_upsample_match_scalar_and_edges() {
                 && std::arch::is_x86_feature_detected!("sse4.1")
         );
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let neon = std::arch::is_aarch64_feature_detected!("neon");
+        assert_eq!(has_hw_adler32(), neon);
+        assert_eq!(has_hw_png_unfilter(), neon);
+        assert_eq!(has_hw_jpeg(), neon);
+        assert_eq!(has_hw_webp(), neon);
+        assert_eq!(has_hw_exr_f16c(), neon);
+        assert_eq!(has_hw_av1(), neon);
+        assert_eq!(
+            has_hw_crc32(),
+            std::arch::is_aarch64_feature_detected!("crc")
+        );
+    }
     #[cfg(target_arch = "wasm32")]
     {
         let simd128 = cfg!(target_feature = "simd128");
         assert_eq!(has_hw_adler32(), simd128);
         assert_eq!(has_hw_png_unfilter(), simd128);
         assert_eq!(has_hw_jpeg(), simd128);
+        assert_eq!(has_hw_webp(), simd128);
     }
 
     // All DC-only values in `[-1100, 1100]` match `((dc + 4) >> 3) + 128` (round-half-up)
@@ -2113,9 +2130,18 @@ fn exr_piz_and_dwa_fused_kernels_match_scalar_bit_exact() {
     }
 
     // DWA fused 8x8 IDCT + BT.709 CSC + f16 LUT + RGBA_F32 (finite, subnormal, -0.0, Inf, NaN).
+    // Map all NaN input slots uniformly to a single signaling-NaN sentinel (`0x7c01`): IEEE-754
+    // and Rust leave NaN sign/payload selection unspecified when LLVM commutes `fadd` of two NaNs
+    // in `--release`, while `0x7c01` still verifies NaN-vs-finite/Inf distinction and exact
+    // non-quieting f16->f32 LUT output conversion (OpenEXR's real `to_linear` LUT maps all NaNs
+    // to `0`).
     let mut dwa_lut = Box::new([0u16; 65536]);
     for (i, slot) in dwa_lut.iter_mut().enumerate() {
-        *slot = (i as u16).wrapping_mul(257) ^ 0x0135;
+        *slot = if (i & 0x7fff) > 0x7c00 {
+            0x7c01
+        } else {
+            (i as u16).wrapping_mul(257) ^ 0x0135
+        };
     }
     for iter in 0..96usize {
         let mut raw = [[0u16; 64]; 3];
@@ -2160,6 +2186,11 @@ fn exr_piz_and_dwa_fused_kernels_match_scalar_bit_exact() {
 fn av1_inv_tx_and_dc_match_scalar_bit_exact() {
     #[cfg(target_arch = "x86_64")]
     assert_eq!(has_hw_av1(), std::arch::is_x86_feature_detected!("avx2"));
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(
+        has_hw_av1(),
+        std::arch::is_aarch64_feature_detected!("neon")
+    );
 
     let mut rng = Rng(0x51a7_7112_0003_u64);
 

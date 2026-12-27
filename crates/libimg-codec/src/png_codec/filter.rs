@@ -31,7 +31,7 @@ pub(super) const fn adam7_pass_dims(
 }
 
 /// ISO/IEC 15948 §9.4 Paeth predictor with exact tie-breaking (`a`, then `b`, then `c`).
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn paeth_predict(a: u8, b: u8, c: u8) -> u8 {
     let ai = i16::from(a);
     let bi = i16::from(b);
@@ -661,7 +661,7 @@ pub(super) struct RowExpander<'a> {
     pub(super) trns: &'a PngTransparency,
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn unpack_subbyte(raw: &[u8], x: usize, bits: usize) -> u8 {
     let spb = 8 / bits;
     let mask = ((1u16 << bits) - 1) as u8;

@@ -224,7 +224,7 @@ pub(super) struct SymRegs {
 impl SymRegs {
     /// Decode one 4-symbol CDF (`[c0, c1, c2, 32768, count]`) without refilling;
     /// caller must call [`SymbolDecoder::refill_regs`] whenever `self.cnt < 0`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn step_symbol_4<const UPDATE: bool>(&mut self, cdf: &mut [u16; 5]) -> usize {
         let r = self.range >> 8;
         let val = (self.dif >> 48) as u32;
@@ -271,7 +271,7 @@ impl SymRegs {
 
     /// Branchless SWAR 4-symbol CDF step on a [`PackedCdf4`] (single `u64` load,
     /// single `u64` multiply, single-shift update via `PACKED_CDF4_UPD`, single `u64` store).
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn step_packed_4<const UPDATE: bool>(&mut self, cdf: &mut PackedCdf4) -> usize {
         use core::hint::select_unpredictable;
         const G_MASK: u64 = 0x3FF | (0x3FF << 20) | (0x3FF << 40);
@@ -320,7 +320,7 @@ impl SymRegs {
 
     /// SIMD-assisted 4-symbol CDF step (same contract as [`Self::step_symbol_4`]).
     #[cfg(feature = "simd")]
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn step_symbol_4_simd<const UPDATE: bool>(&mut self, cdf: &mut [u16; 5]) -> usize {
         let (sym, prev, cur) =
             libimg_simd::av1_cdf4_step::<UPDATE>(cdf, self.range, (self.dif >> 48) as u32);
@@ -333,7 +333,7 @@ impl SymRegs {
     }
 
     /// Decode one equiprobable bit without refilling; caller refills when `self.cnt < 0`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn step_bool(&mut self) -> bool {
         let split = ((self.range >> 8) << 7) + EC_MIN_PROB;
         let bit = ((self.dif >> 48) as u32) < split;
@@ -422,7 +422,7 @@ impl<'a> SymbolDecoder<'a> {
         self.cnt += take as i32;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn renorm(&mut self, prev: u32, cur: u32) {
         let new_range = prev - cur;
         let bits = new_range.leading_zeros() ^ 16;
@@ -435,7 +435,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Total bits shifted into `SymbolValue` since `init_symbol` (starts at 15).
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn consumed_bits(&self) -> i64 {
         (self.byte_pos as i64)
             .saturating_mul(8)
@@ -444,7 +444,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Exact AV1 §8.2 `SymbolMaxBits`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn max_bits(&self) -> i64 {
         (self.data.len() as i64)
             .saturating_mul(8)
@@ -477,7 +477,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Whether adaptive CDF updates are enabled for this tile.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn cdf_update_enabled(&self) -> bool {
         !self.disable_cdf_update
     }
@@ -553,7 +553,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Copy hot range-coder state into local registers.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn load_regs(&self) -> SymRegs {
         SymRegs {
             dif: self.dif,
@@ -563,7 +563,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Write register-resident range-coder state back into `self`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn store_regs(&mut self, regs: SymRegs) {
         self.dif = regs.dif;
         self.range = regs.range;
@@ -599,7 +599,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Refill a register-resident snapshot when `regs.cnt < 0`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn refill_regs(&mut self, mut regs: SymRegs) -> SymRegs {
         let (dif, cnt) = self.refill_dc(regs.dif, regs.cnt);
         regs.dif = dif;
@@ -608,7 +608,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Branchless fast path for 4-symbol adaptive CDF (`[c0, c1, c2, 32768, count]`).
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn read_symbol_4_upd<const UPDATE: bool>(&mut self, cdf: &mut [u16; 5]) -> usize {
         let mut regs = self.load_regs();
         #[cfg(feature = "simd")]
@@ -677,7 +677,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// AV1 §8.2.3 `read_bool()`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn read_bool(&mut self) -> bool {
         let mut regs = self.load_regs();
         let bit = regs.step_bool();

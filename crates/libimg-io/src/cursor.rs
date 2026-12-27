@@ -107,6 +107,7 @@ impl<'a> SafeCursor<'a> {
     }
 
     /// Read `len` bytes and advance `pos`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn read_bytes(&mut self, len: usize) -> ImgResult<&'a [u8]> {
         let slice = self.peek_bytes(len)?;
         self.pos += len;

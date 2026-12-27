@@ -367,7 +367,7 @@ impl<'a> BitReader<'a> {
         self.pos
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn ensure_bits(&mut self, needed: u32) -> Result<(), EntropyError> {
         if self.bits_left < needed {
             self.refill()?;
@@ -375,7 +375,7 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill(&mut self) -> Result<(), EntropyError> {
         if self.bits_left < 56
             && self.marker.is_none()
@@ -468,7 +468,7 @@ impl<'a> BitReader<'a> {
     /// Read `s` bits (`1 <= s <= 15`) and apply ITU-T T.81 `EXTEND`, assuming
     /// `ensure_bits(32)` was called before the preceding `<= 16`-bit Huffman code
     /// (so `bits_left < s` can only happen at a marker or EOF).
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn receive_extend_prefilled(&mut self, s: u32) -> Result<i32, EntropyError> {
         if self.bits_left < s {
             return Err(EntropyError::Truncated);
@@ -481,7 +481,7 @@ impl<'a> BitReader<'a> {
 
     /// Decode one Huffman symbol assuming `ensure_bits(32)` has already been called
     /// (so `bits_left < 32` only occurs at a marker or EOF).
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn decode_huff_prefilled(&mut self, table: &HuffmanTable) -> Result<u8, EntropyError> {
         let idx = (self.buf >> (64 - FAST_BITS)) as usize;
         let entry = table.fast[idx];

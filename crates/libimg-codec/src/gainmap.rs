@@ -569,6 +569,11 @@ pub(crate) fn find_mpf_gain_map_secondary<'a>(
     let mut rem_markers = budget.max_ifd_entries;
     let mut rem_bytes = (src.len() as u64).min(budget.max_metadata_bytes.max(65_536));
     let dedup = entries.len() > 2;
+    // On 32-bit targets `end <= src.len() <= u32::MAX`, so `(abs_offset, size)` packs losslessly
+    // into `u64` and reuses the `HashSet<u64>` monomorphization shared with `CycleGuard`.
+    #[cfg(target_pointer_width = "32")]
+    let mut seen_spans: HashSet<u64> = HashSet::new();
+    #[cfg(not(target_pointer_width = "32"))]
     let mut seen_spans: HashSet<(u64, u32)> = HashSet::new();
     let mut out = MpfSecondaryScan {
         signaled: None,
@@ -605,7 +610,11 @@ pub(crate) fn find_mpf_gain_map_secondary<'a>(
             }
             continue;
         }
-        if dedup && !seen_spans.insert((entry.abs_offset, entry.size)) {
+        #[cfg(target_pointer_width = "32")]
+        let span_key = (entry.abs_offset << 32) | u64::from(entry.size);
+        #[cfg(not(target_pointer_width = "32"))]
+        let span_key = (entry.abs_offset, entry.size);
+        if dedup && !seen_spans.insert(span_key) {
             continue;
         }
         let sec_slice = &src[entry.abs_offset as usize..end as usize];

@@ -549,7 +549,7 @@ fn parse_tag_table(
     }
 
     // ICC.1 §7.3.1: every tag signature in the tag table must be unique (O(n log n)).
-    sigs.sort_unstable();
+    libimg_core::sort_unstable_compact(&mut sigs);
     for pair in sigs.windows(2) {
         if pair[0] == pair[1] {
             let dup = pair[0].to_be_bytes();
@@ -561,7 +561,7 @@ fn parse_tag_table(
     }
     // ICC.1 §7.3.1: distinct tags may share an identical `(offset, size)` element, but must not
     // partially overlap one another (O(n log n)).
-    ranges.sort_unstable();
+    libimg_core::sort_unstable_compact(&mut ranges);
     let mut prev: Option<(usize, usize)> = None;
     for &(start, end) in &ranges {
         if let Some((ps, pe)) = prev

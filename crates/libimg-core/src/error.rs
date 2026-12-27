@@ -123,6 +123,8 @@ pub enum ImgError {
 
 impl ImgError {
     /// Construct a [`ImgError::BudgetExceeded`] with optional byte offset and detail.
+    #[cold]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn budget_exceeded(kind: BudgetKind, limit: u64, observed: u64) -> Self {
         Self::BudgetExceeded {
             kind,
@@ -134,6 +136,8 @@ impl ImgError {
     }
 
     /// Construct a [`ImgError::BudgetExceeded`] at a specific stream offset.
+    #[cold]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn budget_exceeded_at(
         kind: BudgetKind,
         limit: u64,
@@ -151,6 +155,8 @@ impl ImgError {
     }
 
     /// Construct a [`ImgError::MalformedContainer`].
+    #[cold]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn malformed(message: impl Into<String>, offset: Option<u64>) -> Self {
         Self::MalformedContainer {
             kind: None,
@@ -162,6 +168,8 @@ impl ImgError {
     }
 
     /// Construct a [`ImgError::MalformedContainer`] with expected/observed bounds.
+    #[cold]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn malformed_bounds(
         message: impl Into<String>,
         offset: Option<u64>,
@@ -178,6 +186,8 @@ impl ImgError {
     }
 
     /// Construct a [`ImgError::UnsupportedFeature`].
+    #[cold]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn unsupported(message: impl Into<String>, offset: Option<u64>) -> Self {
         Self::UnsupportedFeature {
             message: message.into(),
@@ -186,6 +196,8 @@ impl ImgError {
     }
 
     /// Construct a [`ImgError::IntegerOverflow`].
+    #[cold]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn overflow(operation: &'static str, lhs: Option<u64>, rhs: Option<u64>) -> Self {
         Self::IntegerOverflow {
             operation,

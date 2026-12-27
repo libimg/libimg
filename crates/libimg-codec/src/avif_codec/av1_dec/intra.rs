@@ -67,7 +67,7 @@ impl IntraEdgeScratch {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn gather_above_u8(buf: &[u8], p: &IntraPredParams, w: usize, out: &mut [u8]) {
     if !p.have_above {
         let v = if p.have_left {
@@ -89,7 +89,7 @@ fn gather_above_u8(buf: &[u8], p: &IntraPredParams, w: usize, out: &mut [u8]) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn gather_left_u8(buf: &[u8], p: &IntraPredParams, h: usize, out: &mut [u8]) {
     if !p.have_left {
         let v = if p.have_above {
@@ -115,7 +115,7 @@ fn gather_left_u8(buf: &[u8], p: &IntraPredParams, h: usize, out: &mut [u8]) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn fill_row_pow2(dst: &mut [u8], w: usize, val: u8) {
     match w {
         4 => dst[..4].copy_from_slice(&[val; 4]),
@@ -127,7 +127,7 @@ fn fill_row_pow2(dst: &mut [u8], w: usize, val: u8) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn copy_row_pow2(dst: &mut [u8], src: &[u8; 64], w: usize) {
     match w {
         4 => dst[..4].copy_from_slice(&src[..4]),
@@ -190,7 +190,7 @@ fn predict_intra_u8_fast(buf: &mut [u8], p: &IntraPredParams, w: usize, h: usize
         } else {
             128
         };
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn fill_rect<const W: usize>(
             buf: &mut [u8],
             start: usize,

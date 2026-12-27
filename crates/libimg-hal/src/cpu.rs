@@ -98,11 +98,11 @@ impl CpuCapabilities {
         {
             #[cfg(target_feature = "simd128")]
             {
-                return Self {
+                Self {
                     level: SimdLevel::WasmSimd128,
                     has_fma: false,
                     vector_lanes_f32: 4,
-                };
+                }
             }
             #[cfg(not(target_feature = "simd128"))]
             {
@@ -1355,11 +1355,8 @@ const HALF_MINUS_ULP: f32 = f32::from_bits(0x3eff_ffff);
 fn quantize_unorm8_fast(v: f32) -> u8 {
     // Branchless clamp preserving `NaN -> 0`, `<= 0.0 -> 0`, `>= 1.0 -> 255`, and exact
     // ties-away-from-zero rounding on `(0.0, 1.0)`.
-    let clamped = if v > 0.0 {
-        if v < 1.0 { v } else { 1.0 }
-    } else {
-        0.0
-    };
+    let lo = if v > 0.0 { v } else { 0.0 };
+    let clamped = if lo < 1.0 { lo } else { 1.0 };
     (clamped * 255.0 + HALF_MINUS_ULP) as u8
 }
 

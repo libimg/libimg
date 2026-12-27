@@ -254,7 +254,7 @@ fn compute_code_lengths(
         return;
     }
 
-    active[..n].sort_unstable();
+    libimg_core::sort_unstable_compact(&mut active[..n]);
 
     // Two-queue O(n) Huffman tree construction over sorted leaves.
     // Nodes 0..n are leaves; nodes n..(2*n - 1) are internal nodes.

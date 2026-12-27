@@ -88,7 +88,7 @@ pub(super) fn get_plane_quant(
     (dc, ac)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn clamp_r(v: i64, r: u32) -> i32 {
     let hi = (1i64 << (r - 1)) - 1;
     let lo = -(1i64 << (r - 1));
@@ -99,12 +99,12 @@ fn clamp_r(v: i64, r: u32) -> i32 {
 ///
 /// Conforming bitstreams keep outputs within `r` signed bits; clamping is a
 /// no-op on valid streams and prevents overflow on malformed inputs.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bf(buf: &mut [i32], a: usize, b: usize, angle: i32, flip: bool, r: u32) {
     bf_g::<false>(buf, a, b, angle, flip, r);
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bf_g<const R16: bool>(buf: &mut [i32], a: usize, b: usize, angle: i32, flip: bool, r: u32) {
     let (x, y) = if R16 {
         // Inputs are in `[-32768, 32767]` and `|c|, |s| <= 4096`, so `|ta*c - tb*s + 2048| < 2^29`.
@@ -136,12 +136,12 @@ fn bf_g<const R16: bool>(buf: &mut [i32], a: usize, b: usize, angle: i32, flip: 
 }
 
 /// AV1 §7.13.2.1 `H(a, b, flip, r)`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn hd(buf: &mut [i32], a: usize, b: usize, flip: bool, r: u32) {
     hd_g::<false>(buf, a, b, flip, r);
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn hd_g<const R16: bool>(buf: &mut [i32], a: usize, b: usize, flip: bool, r: u32) {
     let (i, j) = if flip { (b, a) } else { (a, b) };
     if R16 {
@@ -157,13 +157,13 @@ fn hd_g<const R16: bool>(buf: &mut [i32], a: usize, b: usize, flip: bool, r: u32
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn idct_dc(dc: i32, r: u32) -> i32 {
     // `cos128(32) == sin128(32) == 2896`; all subsequent `H` stages add/sub 0.
     clamp_r((i64::from(dc) * 2896 + 2048) >> 12, r)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn idct4<const R16: bool>(buf: &mut [i32], r: u32) {
     let mut b = [buf[0], buf[2], buf[1], buf[3]];
     bf_g::<R16>(&mut b, 0, 1, 32, true, r);
@@ -173,7 +173,7 @@ fn idct4<const R16: bool>(buf: &mut [i32], r: u32) {
     buf[..4].copy_from_slice(&b);
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn idct8<const R16: bool>(buf: &mut [i32], r: u32) {
     let mut b = [
         buf[0], buf[4], buf[2], buf[6], buf[1], buf[5], buf[3], buf[7],
@@ -194,7 +194,7 @@ fn idct8<const R16: bool>(buf: &mut [i32], r: u32) {
     buf[..8].copy_from_slice(&b);
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bf_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, angle: i32, flip: bool) {
     let c = cos128(angle) as i32;
     let s = sin128(angle) as i32;
@@ -217,7 +217,7 @@ fn bf_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, angle: i32
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn hd_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, flip: bool) {
     let (i, j) = if flip { (b, a) } else { (a, b) };
     let vx = buf[i];
@@ -232,7 +232,7 @@ fn hd_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, flip: bool
     buf[j] = d;
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn idct_cols_r16_add_u8<const L: usize>(
     res: &[i32],
     geom: (usize, usize, usize, usize),
@@ -835,7 +835,7 @@ impl TxScratch {
 }
 
 #[cfg(feature = "simd")]
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn to_simd_tx(k: Tx1d) -> libimg_simd::Av1Tx1d {
     match k {
         Tx1d::Dct => libimg_simd::Av1Tx1d::Dct,
@@ -844,7 +844,7 @@ fn to_simd_tx(k: Tx1d) -> libimg_simd::Av1Tx1d {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn dequant_one(
     pos: usize,
     qv: i32,
@@ -920,7 +920,7 @@ fn add_dc_block(plane: &mut PlaneMut<'_>, p: &ReconstructParams, w: usize, h: us
 }
 
 /// AV1 §7.12.3 `dq_shift` for `tx_sz`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) const fn tx_dq_shift(tx_sz: u8) -> u32 {
     match tx_sz {
         TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 1,

@@ -5,21 +5,25 @@ use std::fmt;
 use std::sync::Arc;
 
 use libimg_codec::{DecodedImage, parse_exif_orientation, set_exif_orientation};
-use libimg_core::{AlphaMode, ImageSpec, ImgError, ImgResult, Orientation, ResourceBudget};
+use libimg_core::{
+    AlphaMode, ChannelLayout, ImageSpec, ImgError, ImgResult, Orientation, ResourceBudget,
+    SampleType,
+};
 use libimg_hal::{CpuBackend, ExecutionStats, SequentialExecutor, TileExecutor};
 use libimg_ir::{
-    AlphaPrecision, CompiledOpChain, ImageViewF32, ImageViewF32Mut, Mask, Op, OpChain, SpanCtx,
+    AlphaPrecision, CompiledOpChain, CompiledStage, ImageViewF32, ImageViewF32Mut, Mask, Op,
+    OpChain, SpanCtx,
 };
-#[cfg(feature = "wgpu")]
-use libimg_ops::gaussian_kernel_1d;
+use libimg_ops::spatial::resolve_border_coord;
 use libimg_ops::{
-    BorderMode, ColorOp, ColorProfile, ColorTransform, SpatialOp,
-    estimate_color_transform_scratch_bytes,
+    BorderMode, ColorOp, ColorProfile, ColorTransform, ResampleFilter, ResampleTable, SpatialOp,
+    estimate_color_transform_scratch_bytes, gaussian_kernel_1d,
 };
 #[cfg(feature = "wgpu")]
 use libimg_wgpu::{GpuStage, GpuTransferStats, WgpuBackend, lower_compiled_opchain};
 
 use crate::context::{ImgContext, is_mask_all_full, merge_execution_stats};
+use crate::stream::AffineRgb8Lut;
 
 /// Extension trait adding fluent [`.pipeline()`](Self::pipeline) entrypoints to [`DecodedImage`].
 pub trait ImagePipelineExt {
@@ -659,7 +663,7 @@ impl<'a> Pipeline<'a> {
             PipelineBackend::Cpu(custom) => {
                 let seq = SequentialExecutor::new();
                 let executor: &dyn PipelineExecutor = custom.unwrap_or(&seq);
-                self.run_cpu(ctx, plan, executor)
+                self.run_cpu(ctx, plan, executor, custom.is_none())
             }
             #[cfg(feature = "wgpu")]
             PipelineBackend::Wgpu(gpu) => self.run_wgpu(ctx, plan, gpu),
@@ -797,6 +801,7 @@ impl<'a> Pipeline<'a> {
         ctx: &ImgContext,
         plan: CompiledPlan,
         executor: &dyn PipelineExecutor,
+        is_default_seq: bool,
     ) -> ImgResult<(DecodedImage, PipelineStats)> {
         let mut stats = PipelineStats {
             raw_pointwise_ops: plan.raw_pointwise_ops,
@@ -830,8 +835,19 @@ impl<'a> Pipeline<'a> {
 
         let (src_w, src_h) = self.image.dimensions();
 
-        // Fast path: single fused pointwise pass runs directly through the 4-path sparse kernel.
+        // Fast path: single fused pointwise pass runs directly through the 4-path sparse kernel
+        // (or L1-resident spans without a full-frame `f32` buffer when unmasked and sequential).
         if let [CompiledPipelineStage::Pointwise(compiled)] = plan.stages.as_slice() {
+            if is_default_seq
+                && partial_mask.is_none()
+                && !compiled.has_coord_dependent_stage()
+                && let Some(mut out) =
+                    self.try_run_pointwise_span(ctx, &plan.out_spec, compiled, &mut stats.cpu)?
+            {
+                stats.pointwise_passes = 1;
+                out.gain_map = self.image.gain_map.clone();
+                return Ok((out, stats));
+            }
             let mut rgba = ctx.image_to_rgba_f32(self.image)?;
             stats.cpu = {
                 let owned_full;
@@ -901,6 +917,21 @@ impl<'a> Pipeline<'a> {
             }
         }
         stats.spatial_passes += stage_start;
+
+        // Fast path: stream unmasked sequential `[Pointwise?, SeparableBlur?, SeparableResize?]`
+        // through bounded L2-resident row rings instead of allocating full-frame `f32` buffers.
+        if is_default_seq
+            && partial_mask.is_none()
+            && let Some(out) = self.try_run_fused_rows(
+                ctx,
+                &plan.stages[stage_start..],
+                &plan.out_spec,
+                (crop_x, crop_y, cur_w, cur_h),
+                &mut stats,
+            )?
+        {
+            return Ok((out, stats));
+        }
 
         let mut cur = ctx.image_rect_to_rgba_f32(self.image, (crop_x, crop_y, cur_w, cur_h))?;
         let mut cached_full_mask: Option<Mask> = None;
@@ -972,6 +1003,343 @@ impl<'a> Pipeline<'a> {
             out.gain_map = self.image.gain_map.clone();
         }
         Ok((out, stats))
+    }
+
+    /// Execute a single unmasked, coordinate-independent pointwise pass over packed interleaved
+    /// `U8`/`U16` RGB/RGBA in L1-resident spans (or via [`AffineRgb8Lut`] for scalar `RGB8`
+    /// `Affine4x4`), avoiding the full-frame `Vec<[f32; 4]>` allocation while staying bit-exact.
+    fn try_run_pointwise_span(
+        &self,
+        ctx: &ImgContext,
+        out_spec: &ImageSpec,
+        compiled: &CompiledOpChain,
+        cpu_stats: &mut ExecutionStats,
+    ) -> ImgResult<Option<DecodedImage>> {
+        let in_spec = &self.image.spec;
+        if !ImgContext::is_fast_rgb_spec(in_spec) || !ImgContext::is_fast_rgb_spec(out_spec) {
+            return Ok(None);
+        }
+        let in_bytes = in_spec.buffer_bytes()?;
+        if self.image.data.len() != in_bytes {
+            return Ok(None);
+        }
+        let (w, h) = self.image.dimensions();
+        let (cols, rows) = match self.mask {
+            Some(mask) => mask.grid_dims(),
+            None => Mask::validate_dims((w, h), ctx.budget())?,
+        };
+        let total_px = u64::from(w) * u64::from(h);
+        let px_count = usize::try_from(total_px)
+            .map_err(|_| ImgError::overflow("pipeline_pointwise_px", None, None))?;
+        let in_bpp = in_spec.format.bytes_per_pixel()?;
+        let out_bpp = out_spec.format.bytes_per_pixel()?;
+        let backend = ctx.backend();
+        let mut data = vec![0u8; out_spec.buffer_bytes()?];
+
+        let is_rgb8 = |s: &ImageSpec| {
+            s.format.sample_type == SampleType::U8 && s.format.layout == ChannelLayout::Rgb
+        };
+        if !backend.simd_enabled()
+            && is_rgb8(in_spec)
+            && is_rgb8(out_spec)
+            && total_px >= 4096
+            && let [CompiledStage::Affine4x4 { matrix, bias }] = compiled.stages()
+        {
+            let lut = AffineRgb8Lut::new(matrix, bias);
+            lut.apply_row(&self.image.data, &mut data);
+        } else {
+            const SPAN_PX: usize = 512;
+            let mut span = [[0.0f32; 4]; SPAN_PX];
+            let mut off = 0usize;
+            while off < px_count {
+                let n = (px_count - off).min(SPAN_PX);
+                let buf = &mut span[..n];
+                ctx.convert_fast_row_to_rgba_f32(
+                    in_spec,
+                    &self.image.data[off * in_bpp..(off + n) * in_bpp],
+                    buf,
+                );
+                backend.eval_opchain_span_inplace(compiled, 0, 0, buf);
+                ctx.convert_fast_row_from_rgba_f32(
+                    out_spec,
+                    buf,
+                    &mut data[off * out_bpp..(off + n) * out_bpp],
+                );
+                off += n;
+            }
+        }
+        cpu_stats.tiles_full = (cols as usize) * (rows as usize);
+        cpu_stats.pixels_evaluated = total_px;
+        DecodedImage::new(out_spec.clone(), self.image.capabilities, data).map(Some)
+    }
+
+    /// Stream an unmasked sequential `[Pointwise?, SeparableBlur?, SeparableResize?]` tail (with
+    /// at least one spatial stage) through bounded row rings instead of materializing full-frame
+    /// `Vec<[f32; 4]>` intermediates, calling the exact same [`CpuBackend`] row kernels.
+    fn try_run_fused_rows(
+        &self,
+        ctx: &ImgContext,
+        stages: &[CompiledPipelineStage],
+        out_spec: &ImageSpec,
+        rect: (u32, u32, u32, u32),
+        stats: &mut PipelineStats,
+    ) -> ImgResult<Option<DecodedImage>> {
+        let in_spec = &self.image.spec;
+        if !ImgContext::is_fast_rgb_spec(in_spec) || !ImgContext::is_fast_rgb_spec(out_spec) {
+            return Ok(None);
+        }
+        let (crop_x, crop_y, cur_w, cur_h) = rect;
+        if cur_w == 0 || cur_h == 0 || self.image.data.len() != in_spec.buffer_bytes()? {
+            return Ok(None);
+        }
+
+        let mut idx = 0usize;
+        let pre = match stages.get(idx) {
+            Some(CompiledPipelineStage::Pointwise(pw)) if !pw.has_coord_dependent_stage() => {
+                idx += 1;
+                Some(pw)
+            }
+            _ => None,
+        };
+        let mut spatial_count = 0usize;
+        let blur: Option<(Vec<f32>, BorderMode)> = match stages.get(idx) {
+            Some(CompiledPipelineStage::Spatial(SpatialOp::BoxBlur { radius, border })) => {
+                idx += 1;
+                spatial_count += 1;
+                if *radius == 0 {
+                    None
+                } else {
+                    let taps = (2 * (*radius) + 1) as usize;
+                    Some((vec![1.0 / (taps as f32); taps], *border))
+                }
+            }
+            Some(CompiledPipelineStage::Spatial(SpatialOp::SeparableGaussian {
+                sigma,
+                border,
+            })) => {
+                idx += 1;
+                spatial_count += 1;
+                if *sigma == 0.0 {
+                    None
+                } else {
+                    let k = gaussian_kernel_1d(*sigma);
+                    (k.len() > 1).then_some((k, *border))
+                }
+            }
+            _ => None,
+        };
+        let resize = match stages.get(idx) {
+            Some(CompiledPipelineStage::Spatial(SpatialOp::BilinearResize {
+                dst_width,
+                dst_height,
+                border,
+            })) => {
+                idx += 1;
+                spatial_count += 1;
+                Some((*dst_width, *dst_height, ResampleFilter::Bilinear, *border))
+            }
+            Some(CompiledPipelineStage::Spatial(SpatialOp::BicubicResize {
+                dst_width,
+                dst_height,
+                border,
+            })) => {
+                idx += 1;
+                spatial_count += 1;
+                Some((*dst_width, *dst_height, ResampleFilter::Bicubic, *border))
+            }
+            Some(CompiledPipelineStage::Spatial(SpatialOp::Lanczos3Resize {
+                dst_width,
+                dst_height,
+                border,
+            })) => {
+                idx += 1;
+                spatial_count += 1;
+                Some((*dst_width, *dst_height, ResampleFilter::Lanczos3, *border))
+            }
+            _ => None,
+        };
+        if idx != stages.len() || spatial_count == 0 {
+            return Ok(None);
+        }
+
+        let sw = cur_w as usize;
+        let sh = cur_h as usize;
+        let in_bpp = in_spec.format.bytes_per_pixel()?;
+        let src_row_bytes = in_spec.row_bytes()?;
+        let x_byte = (crop_x as usize) * in_bpp;
+        let crop_row_bytes = sw * in_bpp;
+        let out_row_bytes = out_spec.row_bytes()?;
+        let backend = ctx.backend();
+        let src_data = &self.image.data;
+        let load_src_row = |sy: usize, dst: &mut [[f32; 4]]| {
+            let off = ((crop_y as usize) + sy) * src_row_bytes + x_byte;
+            ctx.convert_fast_row_to_rgba_f32(in_spec, &src_data[off..off + crop_row_bytes], dst);
+            if let Some(pw) = pre {
+                backend.eval_opchain_span_inplace(pw, sy as u32, 0, dst);
+            }
+        };
+
+        let mut blur_state = match blur {
+            Some((kernel, border)) => {
+                let taps = kernel.len();
+                let ring_rows = taps.min(sh);
+                let ring_len = ring_rows
+                    .checked_mul(sw)
+                    .ok_or_else(|| ImgError::overflow("separable_blur_ring", None, None))?;
+                Some((
+                    kernel,
+                    border,
+                    ring_rows,
+                    vec![[0.0f32; 4]; ring_len],
+                    vec![usize::MAX; ring_rows],
+                    vec![0usize; taps],
+                    vec![0.0f32; taps],
+                    vec![[0.0f32; 4]; sw],
+                ))
+            }
+            None => None,
+        };
+
+        const MAX_STACK_TAPS: usize = 64;
+        let emit_v = |ring: &[[f32; 4]],
+                      row_w: usize,
+                      slots: &[usize],
+                      ws: &[f32],
+                      dst: &mut [[f32; 4]],
+                      is_resample: bool| {
+            if slots.len() <= MAX_STACK_TAPS {
+                let mut refs: [&[[f32; 4]]; MAX_STACK_TAPS] = [&[]; MAX_STACK_TAPS];
+                for (r_out, &slot) in refs[..slots.len()].iter_mut().zip(slots) {
+                    *r_out = &ring[slot * row_w..(slot + 1) * row_w];
+                }
+                if is_resample {
+                    backend.resample_v_row_rgba_f32(&refs[..slots.len()], dst, ws);
+                } else {
+                    backend.convolve_v_row_rgba_f32(&refs[..slots.len()], dst, ws);
+                }
+            } else {
+                let refs: Vec<&[[f32; 4]]> = slots
+                    .iter()
+                    .map(|&slot| &ring[slot * row_w..(slot + 1) * row_w])
+                    .collect();
+                if is_resample {
+                    backend.resample_v_row_rgba_f32(&refs, dst, ws);
+                } else {
+                    backend.convolve_v_row_rgba_f32(&refs, dst, ws);
+                }
+            }
+        };
+
+        let mut produce_row = |y: usize, dst: &mut [[f32; 4]]| {
+            let Some((kernel, border, ring_rows, ring, ring_y, slots, ws, src_row)) =
+                blur_state.as_mut()
+            else {
+                load_src_row(y, dst);
+                return;
+            };
+            let r_is = (kernel.len() / 2) as isize;
+            let mut active = 0usize;
+            for (ki, &w) in kernel.iter().enumerate() {
+                if let Some(sy) =
+                    resolve_border_coord((y as isize) + (ki as isize) - r_is, sh, *border)
+                {
+                    let slot = sy % *ring_rows;
+                    if ring_y[slot] != sy {
+                        load_src_row(sy, src_row);
+                        backend.convolve_h_border_rgba_f32(
+                            src_row,
+                            &mut ring[slot * sw..(slot + 1) * sw],
+                            kernel,
+                            *border,
+                        );
+                        ring_y[slot] = sy;
+                    }
+                    slots[active] = slot;
+                    ws[active] = w;
+                    active += 1;
+                }
+            }
+            emit_v(ring, sw, &slots[..active], &ws[..active], dst, false);
+        };
+
+        let mut data = vec![0u8; out_spec.buffer_bytes()?];
+        let mut mid_row = vec![[0.0f32; 4]; sw];
+        if let Some((dw_u32, dh_u32, filter, border)) = resize {
+            if dw_u32 == 0 || dh_u32 == 0 {
+                return Err(ImgError::malformed(
+                    "resample dimensions must be strictly positive",
+                    None,
+                ));
+            }
+            let dw = dw_u32 as usize;
+            let dh = dh_u32 as usize;
+            let ytaps = ResampleTable::taps_per_pixel_for(cur_h, dh_u32, filter);
+            let ring_rows = ytaps.min(sh);
+            let ring_len = ring_rows
+                .checked_mul(dw)
+                .filter(|n| n.checked_mul(core::mem::size_of::<[f32; 4]>()).is_some())
+                .ok_or_else(|| ImgError::overflow("resample_ring", None, None))?;
+            let x_table = ResampleTable::build(cur_w, dw_u32, filter, border)?;
+            let y_table = ResampleTable::build(cur_h, dh_u32, filter, border)?;
+            let mut ring = vec![[0.0f32; 4]; ring_len];
+            let mut ring_y = vec![usize::MAX; ring_rows];
+            let mut slots = vec![0usize; ytaps];
+            let mut ws = vec![0.0f32; ytaps];
+            let mut out_row = vec![[0.0f32; 4]; dw];
+            for dy in 0..dh {
+                let b = dy * ytaps;
+                let mut active = 0usize;
+                for k in 0..ytaps {
+                    let sy = y_table.indices[b + k] as usize;
+                    if sy < sh {
+                        let slot = sy % ring_rows;
+                        if ring_y[slot] != sy {
+                            produce_row(sy, &mut mid_row);
+                            backend.resample_h_rgba_f32(
+                                &mid_row,
+                                &mut ring[slot * dw..(slot + 1) * dw],
+                                &x_table,
+                            );
+                            ring_y[slot] = sy;
+                        }
+                        slots[active] = slot;
+                        ws[active] = y_table.weights[b + k];
+                        active += 1;
+                    }
+                }
+                emit_v(
+                    &ring,
+                    dw,
+                    &slots[..active],
+                    &ws[..active],
+                    &mut out_row,
+                    true,
+                );
+                ctx.convert_fast_row_from_rgba_f32(
+                    out_spec,
+                    &out_row,
+                    &mut data[dy * out_row_bytes..(dy + 1) * out_row_bytes],
+                );
+            }
+        } else {
+            for y in 0..sh {
+                produce_row(y, &mut mid_row);
+                ctx.convert_fast_row_from_rgba_f32(
+                    out_spec,
+                    &mid_row,
+                    &mut data[y * out_row_bytes..(y + 1) * out_row_bytes],
+                );
+            }
+        }
+
+        if pre.is_some() {
+            let (cols, rows) = Mask::validate_dims((cur_w, cur_h), ctx.budget())?;
+            stats.cpu.tiles_full += (cols as usize) * (rows as usize);
+            stats.cpu.pixels_evaluated += u64::from(cur_w) * u64::from(cur_h);
+            stats.pointwise_passes += 1;
+        }
+        stats.spatial_passes += spatial_count;
+        DecodedImage::new(out_spec.clone(), self.image.capabilities, data).map(Some)
     }
 
     fn cpu_peak_live_bytes(
@@ -1349,7 +1717,7 @@ mod tests {
             .resize(200, 200);
         let plan = pipe.compile_plan(ctx.budget()).unwrap();
         let rec = RecordingExecutor::default();
-        let (out, stats) = pipe.run_cpu(&ctx, plan, &rec).unwrap();
+        let (out, stats) = pipe.run_cpu(&ctx, plan, &rec, false).unwrap();
         assert_eq!(out.dimensions(), (200, 200));
         assert_eq!(stats.spatial_passes, 2);
         let seen = rec.owned_inputs.lock().unwrap().clone();
@@ -1357,5 +1725,153 @@ mod tests {
             seen,
             vec![("crop", 40_000, 40_000), ("bilinear_resize", 100, 100)]
         );
+    }
+
+    #[test]
+    fn fused_sequential_fast_paths_match_unfused_executor_bit_exact() {
+        let seq = SequentialExecutor::new();
+        for simd in [false, true] {
+            let ctx = ImgContext::default_context()
+                .unwrap()
+                .with_simd_enabled(simd);
+            let rgb16 = PixelFormat {
+                layout: ChannelLayout::Rgb,
+                ..PixelFormat::RGBA16
+            };
+            for (fmt, w, h) in [
+                (PixelFormat::RGB8, 80u32, 64u32), // >= 4096 px (exercises AffineRgb8Lut)
+                (PixelFormat::RGBA8, 37, 29),
+                (rgb16, 23, 19),
+                (PixelFormat::RGBA16, 17, 13),
+                (PixelFormat::RGB8, 1, 1),
+            ] {
+                let spec = ImageSpec::new(w, h, fmt).unwrap();
+                let mut data = vec![0u8; spec.buffer_bytes().unwrap()];
+                let mut st = 0x51a7_7143_u64 ^ u64::from(w) ^ (u64::from(h) << 16);
+                for b in &mut data {
+                    st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (st >> 56) as u8;
+                }
+                let img = DecodedImage::new(spec, DecodeCapabilities::default(), data).unwrap();
+
+                // 1. Single pointwise pass (Affine4x4).
+                fn mk_pw(p: Pipeline<'_>) -> Pipeline<'_> {
+                    p.op(Op::Exposure { ev: 0.25 })
+                        .op(Op::ColorMatrix3x3 {
+                            matrix: [[1.02, -0.01, 0.0], [0.0, 1.01, -0.01], [-0.01, 0.0, 1.03]],
+                        })
+                        .op(Op::Add {
+                            value: [0.01, -0.005, 0.002, 0.0],
+                        })
+                }
+                let (fg, sg) = mk_pw(ctx.pipeline(&img)).run_with_stats().unwrap();
+                let (fe, se) = mk_pw(ctx.pipeline(&img))
+                    .executor(&seq)
+                    .run_with_stats()
+                    .unwrap();
+                assert_eq!(fg.data, fe.data, "pw simd={simd} {fmt:?} {w}x{h}");
+                assert_eq!(sg, se, "pw stats simd={simd} {fmt:?} {w}x{h}");
+
+                // 2. Crop + optional pointwise + blur + optional resize across borders/filters.
+                let (cx, cy, cw, ch) = if w >= 8 && h >= 8 {
+                    (3, 2, w - 5, h - 4)
+                } else {
+                    (0, 0, w, h)
+                };
+                for border in [BorderMode::Clamp, BorderMode::Zero, BorderMode::Reflect] {
+                    let blurs = [
+                        SpatialOp::SeparableGaussian { sigma: 1.5, border },
+                        SpatialOp::SeparableGaussian { sigma: 0.0, border },
+                        SpatialOp::BoxBlur { radius: 2, border },
+                        SpatialOp::BoxBlur { radius: 0, border },
+                    ];
+                    let resizes = [
+                        None,
+                        Some(SpatialOp::BilinearResize {
+                            dst_width: (cw / 3).max(1),
+                            dst_height: (ch / 3).max(1),
+                            border,
+                        }),
+                        Some(SpatialOp::BicubicResize {
+                            dst_width: cw + 5,
+                            dst_height: ch + 3,
+                            border,
+                        }),
+                        Some(SpatialOp::Lanczos3Resize {
+                            dst_width: (cw / 2).max(1),
+                            dst_height: (ch / 2).max(1),
+                            border,
+                        }),
+                    ];
+                    for (blur, res) in blurs.into_iter().zip(resizes) {
+                        let build = || {
+                            let mut p = mk_pw(ctx.pipeline(&img).crop(cx, cy, cw, ch))
+                                .spatial(blur.clone());
+                            if let Some(r) = res.clone() {
+                                p = p.spatial(r);
+                            }
+                            p
+                        };
+                        let (fg, sg) = build().run_with_stats().unwrap();
+                        let (fe, se) = build().executor(&seq).run_with_stats().unwrap();
+                        assert_eq!(
+                            fg.data, fe.data,
+                            "fused simd={simd} {fmt:?} {w}x{h} {border:?} {blur:?} {res:?}"
+                        );
+                        assert_eq!(sg, se);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn u16_fast_row_matches_decoded_image_and_stream_exact() {
+        let budget = ResourceBudget::default();
+        let ctx = ImgContext::new(budget).unwrap().with_simd_enabled(false);
+        let rgb16 = PixelFormat {
+            layout: libimg_core::ChannelLayout::Rgb,
+            ..PixelFormat::RGBA16
+        };
+        for (fmt, ch) in [(rgb16, 3usize), (PixelFormat::RGBA16, 4usize)] {
+            let mut data = Vec::with_capacity(65_536 * ch * 2);
+            for u in 0u16..=u16::MAX {
+                let b = u.to_ne_bytes();
+                for _ in 0..ch {
+                    data.extend_from_slice(&b);
+                }
+            }
+            let spec = ImageSpec::new(256, 256, fmt).unwrap();
+            let img = DecodedImage::new(spec, DecodeCapabilities::default(), data).unwrap();
+            let fast = ctx.image_to_rgba_f32(&img).unwrap();
+            let exact = img.to_rgba_f32().unwrap();
+            for (u, (f, e)) in fast.iter().zip(exact.iter()).enumerate() {
+                assert_eq!(
+                    f.map(f32::to_bits),
+                    e.map(f32::to_bits),
+                    "u16 mismatch for {fmt:?} u={u}: fast={f:?} exact={e:?}"
+                );
+            }
+        }
+        // Regression for u=55936 where `u * (1.0 / 65535.0)` rounded 47155.496 -> 47155
+        // instead of `u / 65535.0` rounding 47155.5 -> 47156.
+        let spec = ImageSpec::new(1, 1, PixelFormat::RGBA16).unwrap();
+        let mut px = [0u8; 8];
+        px[0..2].copy_from_slice(&55_936u16.to_ne_bytes());
+        let img =
+            DecodedImage::new(spec.clone(), DecodeCapabilities::default(), px.to_vec()).unwrap();
+        let op = Op::MaskLerp {
+            target: [0.203_275_68, 0.0, 0.0, 0.0],
+            amount: 0.206_045_82,
+        };
+        let pipe_out = ctx.pipeline(&img).op(op.clone()).run().unwrap();
+        let mut row = [[0.0f32; 4]; 1];
+        libimg_codec::stream::row_bytes_to_rgba_f32(&spec, &px, &mut row).unwrap();
+        let chain = OpChain::from_ops(vec![op]).unwrap().compile().unwrap();
+        ctx.backend()
+            .eval_opchain_span_inplace(&chain, 0, 0, &mut row);
+        let mut expected = [0u8; 8];
+        libimg_codec::stream::rgba_f32_to_row_bytes(&spec, &row, &mut expected).unwrap();
+        assert_eq!(pipe_out.data.as_slice(), expected.as_slice());
     }
 }

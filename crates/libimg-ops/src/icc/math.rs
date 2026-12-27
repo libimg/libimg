@@ -406,14 +406,14 @@ pub(super) const fn is_valid_cicp_matrix_coefficients(code: u8) -> bool {
     matches!(code, 0..=2 | 4..=14)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn sanitize_unit(v: f32) -> f32 {
     // Non-nested form lowers to branchless `maxss` + `minss` and maps NaN, -0.0, and <0 to +0.0.
     let lo = if v > 0.0 { v } else { 0.0 };
     if lo < 1.0 { lo } else { 1.0 }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn clamp_nonneg(v: f32, max: f32) -> f32 {
     let lo = if v > 0.0 { v } else { 0.0 };
     if lo < max { lo } else { max }
@@ -424,7 +424,7 @@ pub(super) fn clamp_nonneg(v: f32, max: f32) -> f32 {
 /// casts. Uses IEEE-754 `1.5 * 2^23` (`0x4b40_0000`) mantissa biasing so `(s - 0.5) + BIAS` stays
 /// strictly inside `[2^23, 2^24)` (ULP = `1.0` on both sides of `BIAS`) and rounds to `floor(s)`
 /// (or `s - 1` at exact odd integers, where `frac == 1.0` hits the same sample).
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn split_index_frac(scaled: f32, last: usize) -> (usize, f32) {
     const BIAS: f32 = 12_582_912.0;
     const BIAS_BITS: u32 = 0x4b40_0000;

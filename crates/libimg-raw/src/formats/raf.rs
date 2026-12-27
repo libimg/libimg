@@ -227,7 +227,7 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
         let first_ifd = u64::from(read_u32_from(&probe[4..8], big_endian));
         let sub = SubSliceSource::new(source, cfa_off, cfa_len);
         let ctx = TiffReaderCtx {
-            source: &sub,
+            source: &sub as &dyn ByteSource,
             header_bytes: 8,
             source_len: Some(cfa_len),
             big_endian,
@@ -624,14 +624,27 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
         RafEncoding::TiffPacked(strips) => {
             let sub = SubSliceSource::new(source, plan.cfa_offset, plan.cfa_length);
             (
-                decode_packed_strips(&sub, plan.sensor_w, plan.sensor_h, &strips, budget)?,
+                decode_packed_strips(
+                    &sub as &dyn ByteSource,
+                    plan.sensor_w,
+                    plan.sensor_h,
+                    &strips,
+                    budget,
+                )?,
                 SeekTier::TierBStrip1D,
             )
         }
         RafEncoding::TiffLjpeg(strips) => {
             let sub = SubSliceSource::new(source, plan.cfa_offset, plan.cfa_length);
             (
-                decode_ljpeg_strips(&sub, plan.sensor_w, plan.sensor_h, &strips, mask, budget)?,
+                decode_ljpeg_strips(
+                    &sub as &dyn ByteSource,
+                    plan.sensor_w,
+                    plan.sensor_h,
+                    &strips,
+                    mask,
+                    budget,
+                )?,
                 SeekTier::TierCSequential,
             )
         }

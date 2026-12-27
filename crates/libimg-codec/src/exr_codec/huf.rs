@@ -182,7 +182,7 @@ struct FastDecodeCtx<'a> {
     slow16: &'a [u32],
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn load_lj64(data: &[u8], bit_pos: u64) -> (u64, u32) {
     let byte_pos = (bit_pos >> 3) as usize;
     let bit_off = (bit_pos & 7) as u32;
@@ -194,7 +194,7 @@ fn load_lj64(data: &[u8], bit_pos: u64) -> (u64, u32) {
 /// Resolve one `FAST_SPECIAL` entry (`rlc_len > 0` for a known `rlc` symbol,
 /// `0` for a long/unassigned code). Returns `Ok(false)` when the caller should
 /// exit to the tail loop because `bit_pos > fast_bit_limit`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn resolve_special(
     ctx: &FastDecodeCtx<'_>,
     rlc_len: u32,
@@ -1069,7 +1069,7 @@ pub(super) fn huf_compress_bounded(
         }
     }
     scratch.leaves.push((1, i_max as u32));
-    scratch.leaves.sort_unstable();
+    libimg_core::sort_unstable_compact(&mut scratch.leaves);
 
     // Two-queue O(k) Huffman tree construction over sorted leaves.
     let num_internal = k - 1;

@@ -4537,7 +4537,7 @@ fn check_iref_acyclic(
     if edges.is_empty() {
         return Ok(());
     }
-    edges.sort_unstable();
+    libimg_core::sort_unstable_compact(edges);
     edges.dedup();
 
     // Compact table of unique source nodes with their `(start, end)` slice in `edges`

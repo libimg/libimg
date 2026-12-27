@@ -349,19 +349,19 @@ const BREV6: [u8; 64] = {
 };
 
 /// AV1 §7.13.2.1 `cos128(angle)`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(in crate::avif_codec) const fn cos128(angle: i32) -> i64 {
     COS128_FULL[(angle & 255) as usize] as i64
 }
 
 /// AV1 §7.13.2.1 `sin128(angle)`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(in crate::avif_codec) const fn sin128(angle: i32) -> i64 {
     COS128_FULL[((angle - 64) & 255) as usize] as i64
 }
 
 /// AV1 §7.13.2.1 `brev(num_bits, x)`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(in crate::avif_codec) const fn brev(num_bits: usize, x: usize) -> usize {
     if num_bits <= 6 {
         (BREV6[x & 63] >> (6 - num_bits)) as usize

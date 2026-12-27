@@ -1063,7 +1063,7 @@ impl StreamingBayerDeveloper {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn write_rgba_ne(dst: &mut [u8; 16], px: [f32; 4]) {
     dst[0..4].copy_from_slice(&px[0].to_ne_bytes());
     dst[4..8].copy_from_slice(&px[1].to_ne_bytes());
@@ -1076,20 +1076,20 @@ trait RgbaSink {
 }
 
 impl RgbaSink for [f32; 4] {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn store(&mut self, px: [f32; 4]) {
         *self = px;
     }
 }
 
 impl RgbaSink for [u8; 16] {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn store(&mut self, px: [f32; 4]) {
         write_rgba_ne(self, px);
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn apply_matrix_clamp<const CLAMP: bool>(r: f32, g: f32, b: f32, m: &[[f32; 3]; 3]) -> [f32; 4] {
     let (mut or, mut og, mut ob) = if r == g && g == b {
         (r, r, r)
@@ -1108,7 +1108,7 @@ fn apply_matrix_clamp<const CLAMP: bool>(r: f32, g: f32, b: f32, m: &[[f32; 3]; 
     [or, og, ob, 1.0]
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn mhc_pixel_scalar<const ROW_IS_RED: bool, const IS_CHROMA: bool, const CLAMP: bool>(
     rm2: &[f32],
     rm1: &[f32],

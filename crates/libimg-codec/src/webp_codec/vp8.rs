@@ -153,7 +153,7 @@ impl<'a> BoolDecoder<'a> {
         (self.value, self.bits)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn step_bool(value: &mut u64, range_m1: &mut u32, bits: &mut i32, prob: u8) -> bool {
         use core::hint::select_unpredictable;
         let r = *range_m1;
@@ -173,7 +173,7 @@ impl<'a> BoolDecoder<'a> {
         bit
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn step_bit(value: &mut u64, range_m1: &mut u32, bits: &mut i32) -> bool {
         use core::hint::select_unpredictable;
         // `prob = 128`: `(range_m1 * 128) >> 8 == range_m1 >> 1` and `new_r` is in `64..=128`
@@ -193,7 +193,7 @@ impl<'a> BoolDecoder<'a> {
         bit
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_bool(&mut self, prob: u8) -> bool {
         if self.bits < 0 {
             self.refill();
@@ -201,7 +201,7 @@ impl<'a> BoolDecoder<'a> {
         Self::step_bool(&mut self.value, &mut self.range_m1, &mut self.bits, prob)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_bit(&mut self) -> bool {
         if self.bits < 0 {
             self.refill();
@@ -998,7 +998,7 @@ fn iwht_4x4(input: &[i32; 16], output: &mut [i32; 16]) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn clamp_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
@@ -1127,12 +1127,12 @@ fn idct_4x4_add(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn avg2(a: u8, b: u8) -> u8 {
     ((u16::from(a) + u16::from(b) + 1) >> 1) as u8
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn avg3(a: u8, b: u8, c: u8) -> u8 {
     ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
 }
@@ -1373,19 +1373,19 @@ fn predict_nxn<const N: usize, const SHIFT: u32>(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sat_i8(v: i32) -> i32 {
     v.clamp(-128, 127)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn simple_ok(p1: u8, p0: u8, q0: u8, q1: u8, limit: u8) -> bool {
     let d0 = u16::from(p0.abs_diff(q0));
     let d1 = u16::from(p1.abs_diff(q1));
     (d0 * 2 + (d1 >> 1)) <= u16::from(limit)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn normal_ok(px: [u8; 8], limit: u8, interior: u8) -> bool {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = px;
     if !simple_ok(p1, p0, q0, q1, limit) {
@@ -1396,12 +1396,12 @@ fn normal_ok(px: [u8; 8], limit: u8, interior: u8) -> bool {
     mp.max(mq) <= interior
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn is_hev(p1: u8, p0: u8, q0: u8, q1: u8, hev: u8) -> bool {
     p1.abs_diff(p0) > hev || q1.abs_diff(q0) > hev
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn filter_common_4(p1: u8, p0: u8, q0: u8, q1: u8, use_outer: bool) -> (u8, u8, u8, u8) {
     let (ip1, ip0, iq0, iq1) = (i32::from(p1), i32::from(p0), i32::from(q0), i32::from(q1));
     let mut a = 3 * (iq0 - ip0);
@@ -1421,7 +1421,7 @@ fn filter_common_4(p1: u8, p0: u8, q0: u8, q1: u8, use_outer: bool) -> (u8, u8, 
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn filter_mb_6(px: [u8; 8]) -> [u8; 6] {
     let [_, p2, p1, p0, q0, q1, q2, _] = px;
     let (ip2, ip1, ip0) = (i32::from(p2), i32::from(p1), i32::from(p0));
@@ -1632,7 +1632,7 @@ fn loopfilter_row(
 }
 
 /// ITU-R BT.601 limited-range YUV to RGB (14-bit fixed-point, rounded).
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn write_yuv_pixel<const BPP: usize>(dst: &mut [u8], y: u8, u: u8, v: u8, preserve_alpha: bool) {
     const Y_BIAS: i32 = 19_077 * -16 + 8_192;
     const R_BIAS: i32 = Y_BIAS - 26_149 * 128;

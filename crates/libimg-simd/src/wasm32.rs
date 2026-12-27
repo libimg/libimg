@@ -2,13 +2,15 @@
 
 use core::arch::wasm32::*;
 
-use crate::SimdBorder;
 use crate::scalar::{
     self, ADLER_MOD, ADLER_NMAX, INV_255, INV_SRGB_SLOPE, JPEG_F32_C2_NC6, JPEG_F32_C6,
     JPEG_F32_NC2_NC6, JPEG_F32_T0, JPEG_F32_T1, JPEG_F32_T2, JPEG_F32_T3, JPEG_F32_Z1, JPEG_F32_Z2,
     JPEG_F32_Z3, JPEG_F32_Z4, JPEG_F32_Z5, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET,
-    SRGB_SLOPE, SRGB_TO_LINEAR_KNEE, is_symmetric_odd,
+    SRGB_SLOPE, SRGB_TO_LINEAR_KNEE, VP8_B_BIAS, VP8_COSPI8SQRT2MINUS1, VP8_G_BIAS, VP8_R_BIAS,
+    VP8_SINPI8SQRT2, VP8_UB_COEFF, VP8_UG_COEFF, VP8_VG_COEFF, VP8_VR_COEFF, VP8_Y_COEFF,
+    av1_rect_fits, is_symmetric_odd, paeth_predict, vp8_yuv_to_rgb_px,
 };
+use crate::{Av1SmoothMode, Av1Yuv8Params, SimdBorder};
 
 /// Quantize 4 `f32` lanes into 4 `i32` lanes in `0..=255` with `[0.0, 1.0]` clamping,
 /// `NaN -> 0`, and exact ties-away-from-zero rounding (`f32::round`).
@@ -1346,4 +1348,863 @@ pub(crate) fn jpeg_upsample_h2v2(near: &[u8], far: &[u8], out: &mut [u8]) {
     }
     let t_last = 3 * u16::from(near[in_w - 1]) + u16::from(far[in_w - 1]);
     out[in_w * 2 - 1] = ((t_last + 2) >> 2) as u8;
+}
+
+/// Store 8 planar `r, g, b` bytes (low 8 lanes of each `v128`) as 24 interleaved RGB8 bytes.
+///
+/// # Safety
+/// `dp` must be valid for writing 24 bytes (unaligned).
+#[inline]
+unsafe fn store_rgb8_x8(dp: *mut u8, r8: v128, g8: v128, b8: v128) {
+    let rg = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r8, g8);
+    let o0 = i8x16_shuffle::<0, 1, 16, 2, 3, 17, 4, 5, 18, 6, 7, 19, 8, 9, 20, 10>(rg, b8);
+    let o1 = i8x16_shuffle::<11, 21, 12, 13, 22, 14, 15, 23, 0, 0, 0, 0, 0, 0, 0, 0>(rg, b8);
+    // SAFETY: Caller guarantees 24 writable bytes at `dp`; `v128_store*` are unaligned.
+    unsafe {
+        v128_store(dp.cast::<v128>(), o0);
+        v128_store64_lane::<0>(o1, dp.add(16).cast::<u64>());
+    }
+}
+
+/// RFC 9649 §3.5.3 VP8L inverse `SubtractGreen` on RGBA8 pixels using `simd128`.
+#[inline]
+pub(crate) fn vp8l_subtract_green(px: &mut [[u8; 4]]) {
+    let (c4, rem) = px.as_chunks_mut::<4>();
+    let z = u8x16_splat(0);
+    for blk in c4 {
+        let p = blk.as_mut_ptr().cast::<v128>();
+        // SAFETY: `blk` is 4 RGBA8 pixels = 16 readable/writable bytes; `v128_*` are unaligned.
+        unsafe {
+            let v = v128_load(p);
+            let g = i8x16_shuffle::<1, 16, 1, 16, 5, 16, 5, 16, 9, 16, 9, 16, 13, 16, 13, 16>(v, z);
+            v128_store(p, i8x16_add(v, g));
+        }
+    }
+    scalar::vp8l_subtract_green(rem);
+}
+
+/// RFC 9649 §3.5.2 VP8L inverse `Color` transform on RGBA8 pixels using `simd128`.
+#[inline]
+pub(crate) fn vp8l_inverse_color_run(px: &mut [[u8; 4]], r2b: i8, g2b: i8, g2r: i8) {
+    let (c8, rem) = px.as_chunks_mut::<8>();
+    let vr2b = i16x8_splat(i16::from(r2b));
+    let vg2b = i16x8_splat(i16::from(g2b));
+    let vg2r = i16x8_splat(i16::from(g2r));
+    let trunc_lo =
+        |x: v128| i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0>(x, x);
+    for blk in c8 {
+        let p = blk.as_mut_ptr().cast::<u8>();
+        // SAFETY: `blk` is 8 RGBA8 pixels = 32 readable/writable bytes; `v128_*` are unaligned.
+        unsafe {
+            let p0 = v128_load(p.cast::<v128>());
+            let p1 = v128_load(p.add(16).cast::<v128>());
+            let r = i8x16_shuffle::<0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1);
+            let g = i8x16_shuffle::<1, 5, 9, 13, 17, 21, 25, 29, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1);
+            let b = i8x16_shuffle::<2, 6, 10, 14, 18, 22, 26, 30, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1);
+            let a = i8x16_shuffle::<3, 7, 11, 15, 19, 23, 27, 31, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1);
+            let g16 = i16x8_extend_low_i8x16(g);
+            // Pick low byte via shuffle (wrapping truncation, unlike saturating `i8x16_narrow`).
+            let dr = trunc_lo(i16x8_shr(i16x8_mul(g16, vg2r), 5));
+            let nr = i8x16_add(r, dr);
+            let db1 = trunc_lo(i16x8_shr(i16x8_mul(g16, vg2b), 5));
+            let db2 = trunc_lo(i16x8_shr(i16x8_mul(i16x8_extend_low_i8x16(nr), vr2b), 5));
+            let nb = i8x16_add(i8x16_add(b, db1), db2);
+            let rg = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(nr, g);
+            let ba = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(nb, a);
+            v128_store(
+                p.cast::<v128>(),
+                i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg, ba),
+            );
+            v128_store(
+                p.add(16).cast::<v128>(),
+                i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg, ba),
+            );
+        }
+    }
+    scalar::vp8l_inverse_color_run(rem, r2b, g2b, g2r);
+}
+
+/// RFC 9649 §3.5.1 VP8L inverse predictor run using `simd128`.
+#[inline]
+pub(crate) fn vp8l_predictor_run(
+    mode: u8,
+    prev_win: &[[u8; 4]],
+    cur: &mut [[u8; 4]],
+    mut left: [u8; 4],
+) -> [u8; 4] {
+    let n = cur.len().min(prev_win.len().saturating_sub(2));
+    if n == 0 {
+        return left;
+    }
+    let cur = &mut cur[..n];
+    match mode {
+        0 => {
+            let add = u32x4_splat(0xFF00_0000);
+            let (c4, rem) = cur.as_chunks_mut::<4>();
+            for blk in c4 {
+                let p = blk.as_mut_ptr().cast::<v128>();
+                // SAFETY: `blk` is 16 readable/writable bytes; `v128_*` are unaligned.
+                unsafe { v128_store(p, i8x16_add(v128_load(p), add)) };
+            }
+            for px in rem {
+                px[3] = px[3].wrapping_add(255);
+            }
+            cur[n - 1]
+        }
+        1 => {
+            let z = u8x16_splat(0);
+            let mut carry = u32x4_splat(u32::from_le_bytes(left));
+            let (c4, rem) = cur.as_chunks_mut::<4>();
+            for blk in c4.iter_mut() {
+                let p = blk.as_mut_ptr().cast::<v128>();
+                // SAFETY: `blk` is 16 readable/writable bytes; `v128_*` are unaligned.
+                unsafe {
+                    let mut v = v128_load(p);
+                    v = i8x16_add(v, i32x4_shuffle::<0, 4, 5, 6>(z, v));
+                    v = i8x16_add(v, i32x4_shuffle::<0, 1, 4, 5>(z, v));
+                    v = i8x16_add(v, carry);
+                    carry = i32x4_shuffle::<3, 3, 3, 3>(v, v);
+                    v128_store(p, v);
+                }
+            }
+            if let Some(last) = c4.last() {
+                left = last[3];
+            }
+            for px in rem {
+                for k in 0..4 {
+                    px[k] = px[k].wrapping_add(left[k]);
+                }
+                left = *px;
+            }
+            left
+        }
+        2..=4 => {
+            let off = match mode {
+                2 => 1,
+                3 => 2,
+                _ => 0,
+            };
+            png_unfilter_up(
+                cur.as_flattened_mut(),
+                prev_win[off..off + n].as_flattened(),
+            );
+            cur[n - 1]
+        }
+        8 | 9 => {
+            let off = usize::from(mode == 9);
+            let (c4, cr) = cur.as_chunks_mut::<4>();
+            let (a4, ar) = prev_win[off..off + n].as_chunks::<4>();
+            let (b4, br) = prev_win[off + 1..off + 1 + n].as_chunks::<4>();
+            for ((cc, aa), bb) in c4.iter_mut().zip(a4).zip(b4) {
+                let cp = cc.as_mut_ptr().cast::<v128>();
+                // SAFETY: `cc`, `aa`, `bb` are disjoint 16-byte arrays; `v128_*` are unaligned.
+                unsafe {
+                    let avg = avg_floor_u8x16(
+                        v128_load(aa.as_ptr().cast::<v128>()),
+                        v128_load(bb.as_ptr().cast::<v128>()),
+                    );
+                    v128_store(cp, i8x16_add(v128_load(cp), avg));
+                }
+            }
+            for ((cc, aa), bb) in cr.iter_mut().zip(ar).zip(br) {
+                for k in 0..4 {
+                    cc[k] = cc[k].wrapping_add(((u16::from(aa[k]) + u16::from(bb[k])) >> 1) as u8);
+                }
+            }
+            cur[n - 1]
+        }
+        _ => {
+            let mut l = load_px_u64::<4>(&left);
+            for (i, px) in cur.iter_mut().enumerate() {
+                let tl = load_px_u64::<4>(&prev_win[i]);
+                let t = load_px_u64::<4>(&prev_win[i + 1]);
+                let tr = load_px_u64::<4>(&prev_win[i + 2]);
+                let pred = match mode {
+                    5 => avg_floor_u8x16(avg_floor_u8x16(l, tr), t),
+                    6 => avg_floor_u8x16(l, tl),
+                    7 => avg_floor_u8x16(l, t),
+                    10 => avg_floor_u8x16(avg_floor_u8x16(l, tl), avg_floor_u8x16(t, tr)),
+                    11 => {
+                        let sad4 = |x: v128, y: v128| {
+                            let d = i8x16_sub(u8x16_max(x, y), u8x16_min(x, y));
+                            let s16 = u16x8_extadd_pairwise_u8x16(d);
+                            u32x4_extract_lane::<0>(u32x4_extadd_pairwise_u16x8(s16))
+                        };
+                        if sad4(t, tl) < sad4(l, tl) { l } else { t }
+                    }
+                    12 => {
+                        let v = i16x8_sub(
+                            i16x8_add(u16x8_extend_low_u8x16(l), u16x8_extend_low_u8x16(t)),
+                            u16x8_extend_low_u8x16(tl),
+                        );
+                        u8x16_narrow_i16x8(v, v)
+                    }
+                    _ => {
+                        let a = u16x8_extend_low_u8x16(avg_floor_u8x16(l, t));
+                        let d = i16x8_sub(a, u16x8_extend_low_u8x16(tl));
+                        let half = i16x8_shr(i16x8_add(d, u16x8_shr(d, 15)), 1);
+                        let v = i16x8_add(a, half);
+                        u8x16_narrow_i16x8(v, v)
+                    }
+                };
+                l = i8x16_add(load_px_u64::<4>(px), pred);
+                store_px_u64::<4>(l, px);
+            }
+            store_px_u64::<4>(l, &mut left);
+            left
+        }
+    }
+}
+
+/// Compact interleaved RGBA8 pixels in place into RGB8 using `simd128`.
+#[inline]
+pub(crate) fn rgba_to_rgb_compact(buf: &mut [u8]) -> usize {
+    let n = buf.len() / 4;
+    let ptr = buf.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n <= buf.len() / 4`, so `i * 4 + 16 <= buf.len()` and
+        // `i * 3 + 12 <= i * 4 + 16`; load finishes before the 12-byte unaligned store.
+        unsafe {
+            let v = v128_load(ptr.add(i * 4).cast::<v128>());
+            let p = i8x16_shuffle::<0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0>(v, v);
+            let dp = ptr.add(i * 3);
+            v128_store64_lane::<0>(p, dp.cast::<u64>());
+            v128_store32_lane::<2>(p, dp.add(8).cast::<u32>());
+        }
+        i += 4;
+    }
+    for j in i..n {
+        let s = j * 4;
+        let d = j * 3;
+        let (r, g, b) = (buf[s], buf[s + 1], buf[s + 2]);
+        buf[d] = r;
+        buf[d + 1] = g;
+        buf[d + 2] = b;
+    }
+    n * 3
+}
+
+#[inline]
+fn vp8_idct_1d_i32x4(c: [v128; 4]) -> [v128; 4] {
+    let sin = i32x4_splat(VP8_SINPI8SQRT2);
+    let cos = i32x4_splat(VP8_COSPI8SQRT2MINUS1);
+    let a1 = i32x4_add(c[0], c[2]);
+    let b1 = i32x4_sub(c[0], c[2]);
+    let c1_sin = i32x4_shr(i32x4_mul(c[1], sin), 16);
+    let c3_sin = i32x4_shr(i32x4_mul(c[3], sin), 16);
+    let c1_cos = i32x4_add(c[1], i32x4_shr(i32x4_mul(c[1], cos), 16));
+    let c3_cos = i32x4_add(c[3], i32x4_shr(i32x4_mul(c[3], cos), 16));
+    let t = i32x4_sub(c1_sin, c3_cos);
+    let d = i32x4_add(c1_cos, c3_sin);
+    [
+        i32x4_add(a1, d),
+        i32x4_add(b1, t),
+        i32x4_sub(b1, t),
+        i32x4_sub(a1, d),
+    ]
+}
+
+/// RFC 6386 §14.4 VP8 4x4 inverse DCT and saturating add using `simd128`.
+#[inline]
+pub(crate) fn vp8_idct_4x4_add(dst: &mut [u8], stride: usize, coeffs: &[i32; 16]) {
+    let Some(need) = stride.checked_mul(3).and_then(|v| v.checked_add(4)) else {
+        return;
+    };
+    if stride < 4 || dst.len() < need {
+        return;
+    }
+    let cp = coeffs.as_ptr();
+    // SAFETY: `coeffs` is 16 readable `i32`s (64 bytes).
+    let rows = unsafe {
+        [
+            v128_load(cp.cast::<v128>()),
+            v128_load(cp.add(4).cast::<v128>()),
+            v128_load(cp.add(8).cast::<v128>()),
+            v128_load(cp.add(12).cast::<v128>()),
+        ]
+    };
+    // Unsigned compare catches `i32x4_abs(i32::MIN) == 0x8000_0000` as well as `|c| > 15_000`.
+    let mx = u32x4_max(
+        u32x4_max(i32x4_abs(rows[0]), i32x4_abs(rows[1])),
+        u32x4_max(i32x4_abs(rows[2]), i32x4_abs(rows[3])),
+    );
+    if v128_any_true(u32x4_gt(mx, u32x4_splat(15_000))) {
+        scalar::vp8_idct_4x4_add(dst, stride, coeffs);
+        return;
+    }
+    let c = vp8_idct_1d_i32x4(rows);
+    let tmp = transpose_4x4_f32(c[0], c[1], c[2], c[3]);
+    let four = i32x4_splat(4);
+    let oc = vp8_idct_1d_i32x4(tmp).map(|v| i32x4_shr(i32x4_add(v, four), 3));
+    let or = transpose_4x4_f32(oc[0], oc[1], oc[2], oc[3]);
+    let r01 = i16x8_narrow_i32x4(or[0], or[1]);
+    let r23 = i16x8_narrow_i32x4(or[2], or[3]);
+    let dp = dst.as_mut_ptr();
+    // SAFETY: `stride >= 4` and `dst.len() >= 3 * stride + 4`; `v128_*32*` are unaligned.
+    unsafe {
+        let mut d = v128_load32_zero(dp.cast::<u32>());
+        d = v128_load32_lane::<1>(d, dp.add(stride).cast::<u32>());
+        d = v128_load32_lane::<2>(d, dp.add(2 * stride).cast::<u32>());
+        d = v128_load32_lane::<3>(d, dp.add(3 * stride).cast::<u32>());
+        let s01 = i16x8_add_sat(u16x8_extend_low_u8x16(d), r01);
+        let s23 = i16x8_add_sat(u16x8_extend_high_u8x16(d), r23);
+        let out = u8x16_narrow_i16x8(s01, s23);
+        v128_store32_lane::<0>(out, dp.cast::<u32>());
+        v128_store32_lane::<1>(out, dp.add(stride).cast::<u32>());
+        v128_store32_lane::<2>(out, dp.add(2 * stride).cast::<u32>());
+        v128_store32_lane::<3>(out, dp.add(3 * stride).cast::<u32>());
+    }
+}
+
+#[inline]
+fn vp8_yuv_to_rgb_x8(y16: v128, u16v: v128, v16: v128) -> (v128, v128, v128) {
+    let cy = i32x4_splat(VP8_Y_COEFF);
+    let cvr = i32x4_splat(VP8_VR_COEFF);
+    let cug = i32x4_splat(VP8_UG_COEFF);
+    let cvg = i32x4_splat(VP8_VG_COEFF);
+    let cub = i32x4_splat(VP8_UB_COEFF);
+    let rb = i32x4_splat(VP8_R_BIAS);
+    let gb = i32x4_splat(VP8_G_BIAS);
+    let bb = i32x4_splat(VP8_B_BIAS);
+    let eval4 = |y4: v128, u4: v128, v4: v128| {
+        let yy = i32x4_mul(y4, cy);
+        let r = i32x4_shr(i32x4_add(i32x4_add(yy, i32x4_mul(v4, cvr)), rb), 14);
+        let g = i32x4_shr(
+            i32x4_add(
+                i32x4_sub(i32x4_sub(yy, i32x4_mul(u4, cug)), i32x4_mul(v4, cvg)),
+                gb,
+            ),
+            14,
+        );
+        let b = i32x4_shr(i32x4_add(i32x4_add(yy, i32x4_mul(u4, cub)), bb), 14);
+        (r, g, b)
+    };
+    let (rl, gl, bl) = eval4(
+        i32x4_extend_low_i16x8(y16),
+        i32x4_extend_low_i16x8(u16v),
+        i32x4_extend_low_i16x8(v16),
+    );
+    let (rh, gh, bh) = eval4(
+        i32x4_extend_high_i16x8(y16),
+        i32x4_extend_high_i16x8(u16v),
+        i32x4_extend_high_i16x8(v16),
+    );
+    let rn = i16x8_narrow_i32x4(rl, rh);
+    let gn = i16x8_narrow_i32x4(gl, gh);
+    let bn = i16x8_narrow_i32x4(bl, bh);
+    (
+        u8x16_narrow_i16x8(rn, rn),
+        u8x16_narrow_i16x8(gn, gn),
+        u8x16_narrow_i16x8(bn, bn),
+    )
+}
+
+/// Upsample one VP8 YUV420 row and convert to interleaved RGB8 (`BPP = 3`) or RGBA8 (`BPP = 4`).
+#[inline]
+pub(crate) fn vp8_upsample_yuv_row<const BPP: usize>(
+    y: &[u8],
+    u_near: &[u8],
+    u_far: &[u8],
+    v_near: &[u8],
+    v_far: &[u8],
+    out: &mut [u8],
+    preserve_alpha: bool,
+) {
+    let width = y.len();
+    if width == 0 {
+        return;
+    }
+    let uv_w = width.div_ceil(2);
+    if u_near.len() < uv_w
+        || u_far.len() < uv_w
+        || v_near.len() < uv_w
+        || v_far.len() < uv_w
+        || out.len() / BPP < width
+    {
+        return;
+    }
+    let write_px = |dst: &mut [u8], yv: u8, uv: u8, vv: u8| {
+        let [r, g, b] = vp8_yuv_to_rgb_px(yv, uv, vv);
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        if BPP == 4 && !preserve_alpha {
+            dst[3] = 255;
+        }
+    };
+    let uc_first = 3 * u16::from(u_near[0]) + u16::from(u_far[0]);
+    let vc_first = 3 * u16::from(v_near[0]) + u16::from(v_far[0]);
+    write_px(
+        &mut out[..BPP],
+        y[0],
+        ((uc_first + 2) >> 2) as u8,
+        ((vc_first + 2) >> 2) as u8,
+    );
+    let pairs = uv_w - 1;
+    let three = i16x8_splat(3);
+    let eight = i16x8_splat(8);
+    let opaque = u8x16_splat(255);
+    let alpha_mask = u32x4_splat(0xFF00_0000);
+    let upsample8 = |nl: v128, nr: v128, fl: v128, fr: v128| {
+        let a = i16x8_add(i16x8_mul(nl, three), fl);
+        let b = i16x8_add(i16x8_mul(nr, three), fr);
+        let o0 = u16x8_shr(i16x8_add(i16x8_add(i16x8_mul(a, three), b), eight), 4);
+        let o1 = u16x8_shr(i16x8_add(i16x8_add(a, i16x8_mul(b, three)), eight), 4);
+        (
+            i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(o0, o1),
+            i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(o0, o1),
+        )
+    };
+    let mut k = 0usize;
+    while k + 8 <= pairs {
+        let x1 = 2 * k + 1;
+        let o1 = x1 * BPP;
+        // SAFETY: `k + 9 <= uv_w` and `x1 + 16 <= 2 * uv_w - 1 <= width <= out.len() / BPP`.
+        unsafe {
+            let (ulo, uhi) = upsample8(
+                u16x8_extend_low_u8x16(v128_load64_zero(u_near.as_ptr().add(k).cast::<u64>())),
+                u16x8_extend_low_u8x16(v128_load64_zero(u_near.as_ptr().add(k + 1).cast::<u64>())),
+                u16x8_extend_low_u8x16(v128_load64_zero(u_far.as_ptr().add(k).cast::<u64>())),
+                u16x8_extend_low_u8x16(v128_load64_zero(u_far.as_ptr().add(k + 1).cast::<u64>())),
+            );
+            let (vlo, vhi) = upsample8(
+                u16x8_extend_low_u8x16(v128_load64_zero(v_near.as_ptr().add(k).cast::<u64>())),
+                u16x8_extend_low_u8x16(v128_load64_zero(v_near.as_ptr().add(k + 1).cast::<u64>())),
+                u16x8_extend_low_u8x16(v128_load64_zero(v_far.as_ptr().add(k).cast::<u64>())),
+                u16x8_extend_low_u8x16(v128_load64_zero(v_far.as_ptr().add(k + 1).cast::<u64>())),
+            );
+            let yv = v128_load(y.as_ptr().add(x1).cast::<v128>());
+            let halves = [
+                (u16x8_extend_low_u8x16(yv), ulo, vlo, 0usize),
+                (u16x8_extend_high_u8x16(yv), uhi, vhi, 8 * BPP),
+            ];
+            let base = out.as_mut_ptr().add(o1);
+            for (yh, uh, vh, off) in halves {
+                let (r8, g8, b8) = vp8_yuv_to_rgb_x8(yh, uh, vh);
+                let dp = base.add(off);
+                if BPP == 3 {
+                    store_rgb8_x8(dp, r8, g8, b8);
+                } else {
+                    let rg = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(
+                        r8, g8,
+                    );
+                    let ba = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(
+                        b8, opaque,
+                    );
+                    let mut p0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg, ba);
+                    let mut p1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg, ba);
+                    if preserve_alpha {
+                        p0 = v128_bitselect(v128_load(dp.cast::<v128>()), p0, alpha_mask);
+                        p1 = v128_bitselect(v128_load(dp.add(16).cast::<v128>()), p1, alpha_mask);
+                    }
+                    v128_store(dp.cast::<v128>(), p0);
+                    v128_store(dp.add(16).cast::<v128>(), p1);
+                }
+            }
+        }
+        k += 8;
+    }
+    let mut uc0 = 3 * u16::from(u_near[k]) + u16::from(u_far[k]);
+    let mut vc0 = 3 * u16::from(v_near[k]) + u16::from(v_far[k]);
+    for j in k..pairs {
+        let uc1 = 3 * u16::from(u_near[j + 1]) + u16::from(u_far[j + 1]);
+        let vc1 = 3 * u16::from(v_near[j + 1]) + u16::from(v_far[j + 1]);
+        let x1 = 2 * j + 1;
+        let o1 = x1 * BPP;
+        write_px(
+            &mut out[o1..o1 + BPP],
+            y[x1],
+            ((3 * uc0 + uc1 + 8) >> 4) as u8,
+            ((3 * vc0 + vc1 + 8) >> 4) as u8,
+        );
+        let o2 = o1 + BPP;
+        write_px(
+            &mut out[o2..o2 + BPP],
+            y[x1 + 1],
+            ((3 * uc1 + uc0 + 8) >> 4) as u8,
+            ((3 * vc1 + vc0 + 8) >> 4) as u8,
+        );
+        uc0 = uc1;
+        vc0 = vc1;
+    }
+    if width.is_multiple_of(2) {
+        let last_x = width - 1;
+        let o = last_x * BPP;
+        write_px(
+            &mut out[o..o + BPP],
+            y[last_x],
+            ((uc0 + 2) >> 2) as u8,
+            ((vc0 + 2) >> 2) as u8,
+        );
+    }
+}
+
+#[inline]
+fn piz_wdec14_quad_v128(a: v128, c: v128, b: v128, d: v128) -> (v128, v128, v128, v128) {
+    let i10 = i16x8_sub(a, i16x8_shr(b, 1));
+    let i00 = i16x8_add(i10, b);
+    let i11 = i16x8_sub(c, i16x8_shr(d, 1));
+    let i01 = i16x8_add(i11, d);
+    let o01 = i16x8_sub(i00, i16x8_shr(i01, 1));
+    let o00 = i16x8_add(o01, i01);
+    let o11 = i16x8_sub(i10, i16x8_shr(i11, 1));
+    let o10 = i16x8_add(o11, i11);
+    (o00, o01, o10, o11)
+}
+
+/// OpenEXR PIZ 14-bit inverse 2D Haar wavelet step (`ox1 = 1, ox2 = 2`) using `simd128`.
+#[inline]
+pub(crate) fn exr_piz_wdec14_rows_p1(row0: &mut [u16], row1: &mut [u16]) {
+    let n = row0.len().min(row1.len());
+    let (a16, ar) = row0[..n].as_chunks_mut::<16>();
+    let (b16, br) = row1[..n].as_chunks_mut::<16>();
+    for (ac, bc) in a16.iter_mut().zip(b16.iter_mut()) {
+        let ap = ac.as_mut_ptr();
+        let bp = bc.as_mut_ptr();
+        // SAFETY: `ac` and `bc` are disjoint 16-`u16` (32-byte) arrays; `v128_*` are unaligned.
+        unsafe {
+            let r0l = v128_load(ap.cast::<v128>());
+            let r0h = v128_load(ap.add(8).cast::<v128>());
+            let r1l = v128_load(bp.cast::<v128>());
+            let r1h = v128_load(bp.add(8).cast::<v128>());
+            let p00 = i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(r0l, r0h);
+            let p01 = i16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(r0l, r0h);
+            let p10 = i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(r1l, r1h);
+            let p11 = i16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(r1l, r1h);
+            let (o00, o01, o10, o11) = piz_wdec14_quad_v128(p00, p01, p10, p11);
+            v128_store(
+                ap.cast::<v128>(),
+                i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(o00, o01),
+            );
+            v128_store(
+                ap.add(8).cast::<v128>(),
+                i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(o00, o01),
+            );
+            v128_store(
+                bp.cast::<v128>(),
+                i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(o10, o11),
+            );
+            v128_store(
+                bp.add(8).cast::<v128>(),
+                i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(o10, o11),
+            );
+        }
+    }
+    scalar::exr_piz_wdec14_rows_p1(ar, br);
+}
+
+/// OpenEXR PIZ 14-bit inverse 2D Haar wavelet step (`ox1 = 2, ox2 = 4`) using `simd128`.
+#[inline]
+pub(crate) fn exr_piz_wdec14_rows_p2(row0: &mut [u16], row1: &mut [u16]) {
+    let n = row0.len().min(row1.len());
+    let (a16, ar) = row0[..n].as_chunks_mut::<16>();
+    let (b16, br) = row1[..n].as_chunks_mut::<16>();
+    let even_mask = u32x4_splat(0x0000_FFFF);
+    for (ac, bc) in a16.iter_mut().zip(b16.iter_mut()) {
+        let ap = ac.as_mut_ptr();
+        let bp = bc.as_mut_ptr();
+        // SAFETY: `ac` and `bc` are disjoint 16-`u16` (32-byte) arrays; `v128_*` are unaligned.
+        unsafe {
+            let r0l = v128_load(ap.cast::<v128>());
+            let r0h = v128_load(ap.add(8).cast::<v128>());
+            let r1l = v128_load(bp.cast::<v128>());
+            let r1h = v128_load(bp.add(8).cast::<v128>());
+            let p00 = i32x4_shuffle::<0, 2, 4, 6>(r0l, r0h);
+            let p01 = i32x4_shuffle::<1, 3, 5, 7>(r0l, r0h);
+            let p10 = i32x4_shuffle::<0, 2, 4, 6>(r1l, r1h);
+            let p11 = i32x4_shuffle::<1, 3, 5, 7>(r1l, r1h);
+            let (o00, o01, o10, o11) = piz_wdec14_quad_v128(p00, p01, p10, p11);
+            let n0l = i32x4_shuffle::<0, 4, 1, 5>(o00, o01);
+            let n0h = i32x4_shuffle::<2, 6, 3, 7>(o00, o01);
+            let n1l = i32x4_shuffle::<0, 4, 1, 5>(o10, o11);
+            let n1h = i32x4_shuffle::<2, 6, 3, 7>(o10, o11);
+            v128_store(ap.cast::<v128>(), v128_bitselect(n0l, r0l, even_mask));
+            v128_store(
+                ap.add(8).cast::<v128>(),
+                v128_bitselect(n0h, r0h, even_mask),
+            );
+            v128_store(bp.cast::<v128>(), v128_bitselect(n1l, r1l, even_mask));
+            v128_store(
+                bp.add(8).cast::<v128>(),
+                v128_bitselect(n1h, r1h, even_mask),
+            );
+        }
+    }
+    scalar::exr_piz_wdec14_rows_p2(ar, br);
+}
+
+/// Add a constant signed residual `dc` (saturated to `0..=255`) to an 8-bit `w × h` block.
+#[inline]
+pub(crate) fn av1_add_dc_u8(dst: &mut [u8], stride: usize, w: usize, h: usize, dc: i16) {
+    if dc == 0 || !av1_rect_fits(dst.len(), stride, w, h) {
+        return;
+    }
+    let pos = dc > 0;
+    let mag = if pos {
+        (dc as u16).min(255) as u8
+    } else {
+        (-i32::from(dc)).min(255) as u8
+    };
+    let mv = u8x16_splat(mag);
+    let apply = |x: v128| {
+        if pos {
+            u8x16_add_sat(x, mv)
+        } else {
+            u8x16_sub_sat(x, mv)
+        }
+    };
+    for i in 0..h {
+        let row = &mut dst[i * stride..i * stride + w];
+        let (c16, rem) = row.as_chunks_mut::<16>();
+        for blk in c16 {
+            let p = blk.as_mut_ptr().cast::<v128>();
+            // SAFETY: `blk` is 16 readable/writable bytes; `v128_*` are unaligned.
+            unsafe { v128_store(p, apply(v128_load(p))) };
+        }
+        let (c8, tail) = rem.as_chunks_mut::<8>();
+        for blk in c8 {
+            store_px_u64::<8>(apply(load_px_u64::<8>(blk)), blk);
+        }
+        for px in tail {
+            *px = if pos {
+                px.saturating_add(mag)
+            } else {
+                px.saturating_sub(mag)
+            };
+        }
+    }
+}
+
+/// Convert one 8-bit planar AV1 Y'CbCr row to interleaved RGB8 in exact non-FMA `f32` order.
+#[inline]
+pub(crate) fn av1_yuv8_to_rgb_row(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    out: &mut [[u8; 3]],
+    sx1: bool,
+    p: &Av1Yuv8Params,
+) {
+    let uv_len = u.len().min(v.len());
+    let max_n = if sx1 {
+        uv_len.saturating_mul(2)
+    } else {
+        uv_len
+    };
+    let n = y.len().min(out.len()).min(max_n);
+    let y_off = f32x4_splat(p.y_off);
+    let y_scale = f32x4_splat(p.y_scale);
+    let c_mid = f32x4_splat(p.c_mid);
+    let c_scale = f32x4_splat(p.c_scale);
+    let k_rcr = f32x4_splat(p.k_rcr);
+    let k_bcb = f32x4_splat(p.k_bcb);
+    let k_gcb = f32x4_splat(p.k_gcb);
+    let k_gcr = f32x4_splat(p.k_gcr);
+    let eval4 = |y4: v128, u4: v128, v4: v128| {
+        let yn = f32x4_mul(f32x4_sub(f32x4_convert_u32x4(y4), y_off), y_scale);
+        let cb = f32x4_mul(f32x4_sub(f32x4_convert_u32x4(u4), c_mid), c_scale);
+        let cr = f32x4_mul(f32x4_sub(f32x4_convert_u32x4(v4), c_mid), c_scale);
+        let r = f32x4_add(yn, f32x4_mul(k_rcr, cr));
+        let g = f32x4_sub(f32x4_sub(yn, f32x4_mul(k_gcb, cb)), f32x4_mul(k_gcr, cr));
+        let b = f32x4_add(yn, f32x4_mul(k_bcb, cb));
+        (
+            quantize_unorm8_x4(r),
+            quantize_unorm8_x4(g),
+            quantize_unorm8_x4(b),
+        )
+    };
+    let (yc, yr) = y[..n].as_chunks::<8>();
+    let (oc, or) = out[..n].as_chunks_mut::<8>();
+    for (ci, (y8, dst8)) in yc.iter().zip(oc.iter_mut()).enumerate() {
+        // SAFETY: `y8` is 8 bytes, `dst8` is 24 bytes, and `u`/`v` have `>= 4` (`sx1`) or `>= 8`
+        // bytes remaining because `(ci + 1) * 8 <= n <= max_n`.
+        unsafe {
+            let (u8v, v8v) = if sx1 {
+                let ui = ci * 4;
+                let u4 = v128_load32_zero(u.as_ptr().add(ui).cast::<u32>());
+                let v4 = v128_load32_zero(v.as_ptr().add(ui).cast::<u32>());
+                (
+                    i8x16_shuffle::<0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0>(u4, u4),
+                    i8x16_shuffle::<0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0>(v4, v4),
+                )
+            } else {
+                let ui = ci * 8;
+                (
+                    v128_load64_zero(u.as_ptr().add(ui).cast::<u64>()),
+                    v128_load64_zero(v.as_ptr().add(ui).cast::<u64>()),
+                )
+            };
+            let y16 = u16x8_extend_low_u8x16(v128_load64_zero(y8.as_ptr().cast::<u64>()));
+            let u16v = u16x8_extend_low_u8x16(u8v);
+            let v16 = u16x8_extend_low_u8x16(v8v);
+            let (rl, gl, bl) = eval4(
+                u32x4_extend_low_u16x8(y16),
+                u32x4_extend_low_u16x8(u16v),
+                u32x4_extend_low_u16x8(v16),
+            );
+            let (rh, gh, bh) = eval4(
+                u32x4_extend_high_u16x8(y16),
+                u32x4_extend_high_u16x8(u16v),
+                u32x4_extend_high_u16x8(v16),
+            );
+            let rn = i16x8_narrow_i32x4(rl, rh);
+            let gn = i16x8_narrow_i32x4(gl, gh);
+            let bn = i16x8_narrow_i32x4(bl, bh);
+            store_rgb8_x8(
+                dst8.as_mut_ptr().cast::<u8>(),
+                u8x16_narrow_i16x8(rn, rn),
+                u8x16_narrow_i16x8(gn, gn),
+                u8x16_narrow_i16x8(bn, bn),
+            );
+        }
+    }
+    if !yr.is_empty() {
+        let done = yc.len() * 8;
+        let u_off = if sx1 { done >> 1 } else { done };
+        scalar::av1_yuv8_to_rgb_row(yr, &u[u_off..], &v[u_off..], or, sx1, p);
+    }
+}
+
+/// 8-bit AV1 §7.11.2.6 smooth intra prediction using `simd128`.
+#[inline]
+pub(crate) fn av1_intra_smooth_u8(
+    dst: &mut [u8],
+    stride: usize,
+    above: &[u8],
+    left: &[u8],
+    wx: &[u8],
+    wy: &[u8],
+    mode: Av1SmoothMode,
+) {
+    let w = above.len();
+    let h = left.len();
+    if !av1_rect_fits(dst.len(), stride, w, h) {
+        return;
+    }
+    if w < 8 {
+        scalar::av1_intra_smooth_u8(dst, stride, above, left, wx, wy, mode);
+        return;
+    }
+    let bl = u16::from(left[h - 1]);
+    let tr = u16::from(above[w - 1]);
+    let tr_v = u16x8_splat(tr);
+    let c256 = u16x8_splat(256);
+    let c128 = u16x8_splat(128);
+    let one = u16x8_splat(1);
+    match mode {
+        Av1SmoothMode::Both => {
+            if wx.len() < w || wy.len() < h {
+                return;
+            }
+            for i in 0..h {
+                let sy = u16::from(wy[i]);
+                let sy_v = u16x8_splat(sy);
+                let isy_bl = (256 - sy) * bl;
+                let isy_bl_v = u16x8_splat(isy_bl);
+                let li = u16::from(left[i]);
+                let li_v = u16x8_splat(li);
+                let row = &mut dst[i * stride..i * stride + w];
+                let (rc, rr) = row.as_chunks_mut::<8>();
+                let (ac, ar) = above.as_chunks::<8>();
+                let (wc, wr) = wx[..w].as_chunks::<8>();
+                for ((out, a8), w8) in rc.iter_mut().zip(ac).zip(wc) {
+                    let av = u16x8_extend_low_u8x16(load_px_u64::<8>(a8));
+                    let sx = u16x8_extend_low_u8x16(load_px_u64::<8>(w8));
+                    let vs = i16x8_add(i16x8_mul(av, sy_v), isy_bl_v);
+                    let hs = i16x8_add(i16x8_mul(sx, li_v), i16x8_mul(i16x8_sub(c256, sx), tr_v));
+                    let half = i16x8_sub(u16x8_avgr(vs, hs), v128_and(v128_xor(vs, hs), one));
+                    let res = u16x8_shr(i16x8_add(half, c128), 8);
+                    store_px_u64::<8>(u8x16_narrow_i16x8(res, res), out);
+                }
+                let isy_bl_i = i32::from(isy_bl) + 256;
+                for ((out, &au), &sxu) in rr.iter_mut().zip(ar).zip(wr) {
+                    let sx = i32::from(sxu);
+                    *out = ((i32::from(sy) * i32::from(au)
+                        + isy_bl_i
+                        + sx * i32::from(li)
+                        + (256 - sx) * i32::from(tr))
+                        >> 9) as u8;
+                }
+            }
+        }
+        Av1SmoothMode::Vert => {
+            if wy.len() < h {
+                return;
+            }
+            for i in 0..h {
+                let sy = u16::from(wy[i]);
+                let sy_v = u16x8_splat(sy);
+                let isy_bl = (256 - sy) * bl + 128;
+                let isy_bl_v = u16x8_splat(isy_bl);
+                let row = &mut dst[i * stride..i * stride + w];
+                let (rc, rr) = row.as_chunks_mut::<8>();
+                let (ac, ar) = above.as_chunks::<8>();
+                for (out, a8) in rc.iter_mut().zip(ac) {
+                    let av = u16x8_extend_low_u8x16(load_px_u64::<8>(a8));
+                    let res = u16x8_shr(i16x8_add(i16x8_mul(av, sy_v), isy_bl_v), 8);
+                    store_px_u64::<8>(u8x16_narrow_i16x8(res, res), out);
+                }
+                for (out, &au) in rr.iter_mut().zip(ar) {
+                    *out = ((sy * u16::from(au) + isy_bl) >> 8) as u8;
+                }
+            }
+        }
+        Av1SmoothMode::Horiz => {
+            if wx.len() < w {
+                return;
+            }
+            for i in 0..h {
+                let li = u16::from(left[i]);
+                let li_v = u16x8_splat(li);
+                let row = &mut dst[i * stride..i * stride + w];
+                let (rc, rr) = row.as_chunks_mut::<8>();
+                let (wc, wr) = wx[..w].as_chunks::<8>();
+                for (out, w8) in rc.iter_mut().zip(wc) {
+                    let sx = u16x8_extend_low_u8x16(load_px_u64::<8>(w8));
+                    let hs = i16x8_add(
+                        i16x8_add(i16x8_mul(sx, li_v), i16x8_mul(i16x8_sub(c256, sx), tr_v)),
+                        c128,
+                    );
+                    let res = u16x8_shr(hs, 8);
+                    store_px_u64::<8>(u8x16_narrow_i16x8(res, res), out);
+                }
+                for (out, &sxu) in rr.iter_mut().zip(wr) {
+                    let sx = u16::from(sxu);
+                    *out = ((sx * li + (256 - sx) * tr + 128) >> 8) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// 8-bit AV1 §7.11.2.2 Paeth intra prediction using `simd128`.
+#[inline]
+pub(crate) fn av1_intra_paeth_u8(dst: &mut [u8], stride: usize, above: &[u8], left: &[u8], tl: u8) {
+    let w = above.len();
+    let h = left.len();
+    if !av1_rect_fits(dst.len(), stride, w, h) {
+        return;
+    }
+    let tl16 = i16x8_splat(i16::from(tl));
+    let (ac, ar) = above.as_chunks::<8>();
+    for (i, &lu) in left.iter().enumerate() {
+        let l16 = i16x8_splat(i16::from(lu));
+        let db = i16x8_sub(l16, tl16);
+        let pt = i16x8_abs(db);
+        let row = &mut dst[i * stride..i * stride + w];
+        let (rc, rr) = row.as_chunks_mut::<8>();
+        for (out, a8) in rc.iter_mut().zip(ac) {
+            let a16 = u16x8_extend_low_u8x16(load_px_u64::<8>(a8));
+            let da = i16x8_sub(a16, tl16);
+            let pl = i16x8_abs(da);
+            let ptl = i16x8_abs(i16x8_add(da, db));
+            let bc = v128_bitselect(a16, tl16, i16x8_le(pt, ptl));
+            let pred = v128_bitselect(l16, bc, i16x8_le(pl, i16x8_min(pt, ptl)));
+            store_px_u64::<8>(u8x16_narrow_i16x8(pred, pred), out);
+        }
+        for (d, &au) in rr.iter_mut().zip(ar) {
+            *d = paeth_predict(lu, au, tl);
+        }
+    }
 }

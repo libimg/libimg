@@ -163,7 +163,7 @@ static CRC32_TABLES: [[u32; 256]; 16] = make_crc32_slice16_tables();
 #[cfg(target_arch = "wasm32")]
 static CRC32_TABLES: std::sync::OnceLock<[[u32; 256]; 16]> = std::sync::OnceLock::new();
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn crc32_tables() -> &'static [[u32; 256]; 16] {
     #[cfg(not(target_arch = "wasm32"))]
     {

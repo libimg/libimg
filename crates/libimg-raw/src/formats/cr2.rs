@@ -430,8 +430,14 @@ pub(super) fn decode<S: ByteSource + ?Sized>(
                 .as_ref()
                 .map_or((0u64, &[][..]), |(off, head)| (*off, head.as_slice()));
             let cached = CachedSpanSource::new(source, peek_off, peek_bytes);
-            let decoded =
-                decode_ljpeg_strips(&cached, meta.width, meta.height, &strips, mask, budget)?;
+            let decoded = decode_ljpeg_strips(
+                &cached as &dyn ByteSource,
+                meta.width,
+                meta.height,
+                &strips,
+                mask,
+                budget,
+            )?;
             drop(plan.peeked_strip0);
             (decoded, SeekTier::TierCSequential)
         }

@@ -53,7 +53,7 @@ const REV8: [u8; 256] = {
     t
 };
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn rev_bits(code: u32, len: usize) -> usize {
     let r = (u32::from(REV8[(code & 0xFF) as usize]) << 8)
         | u32::from(REV8[((code >> 8) & 0xFF) as usize]);
@@ -113,7 +113,7 @@ impl<const N: usize, const FAST_BITS: usize, const TABLE_LEN: usize>
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn lookup_sub(&self, entry: u16, bits: u64) -> u16 {
         let sub_bits = u32::from(entry & 0xF);
         let sub_off = (1usize << FAST_BITS) + usize::from((entry >> 4) & 0x07FF);
@@ -369,7 +369,7 @@ fn copy_match(output: &mut [u8], out_pos: usize, dist: usize, len: usize) {
 /// Fast match copy assuming `output.len() - out_pos >= 258 + 32` (`>= 290`) and
 /// `1 <= dist <= out_pos`, `3 <= len <= 258`. May overwrite up to 31 scratch bytes past
 /// `out_pos + len` inside the caller's remaining output slice.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn copy_match_fast(output: &mut [u8], out_pos: usize, dist: usize, len: usize) {
     if dist >= 16 {
         let (src, dst) = output.split_at_mut(out_pos);
@@ -423,6 +423,7 @@ fn copy_match_lt16(output: &mut [u8], out_pos: usize, dist: usize, len: usize) {
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if len <= dist {
         if dist >= 8 {
             dst[..8].copy_from_slice(&src[base..base + 8]);
@@ -439,6 +440,21 @@ fn copy_match_lt16(output: &mut [u8], out_pos: usize, dist: usize, len: usize) {
             return;
         }
     }
+    let fill_pat = || {
+        let mut p = [0u8; 16];
+        for (i, slot) in p[..dist].iter_mut().enumerate() {
+            *slot = src[base + i];
+        }
+        for i in dist..16 {
+            p[i] = p[i - dist];
+        }
+        let mut step = dist;
+        while step + dist <= 16 {
+            step += dist;
+        }
+        (p, step)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     let (pat, step): ([u8; 16], usize) = match dist {
         2 => {
             let (a, b) = (src[base], src[base + 1]);
@@ -452,21 +468,10 @@ fn copy_match_lt16(output: &mut [u8], out_pos: usize, dist: usize, len: usize) {
             let (a, b, c, d) = (src[base], src[base + 1], src[base + 2], src[base + 3]);
             ([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d], 16)
         }
-        _ => {
-            let mut p = [0u8; 16];
-            for (i, slot) in p[..dist].iter_mut().enumerate() {
-                *slot = src[base + i];
-            }
-            for i in dist..16 {
-                p[i] = p[i - dist];
-            }
-            let mut step = dist;
-            while step + dist <= 16 {
-                step += dist;
-            }
-            (p, step)
-        }
+        _ => fill_pat(),
     };
+    #[cfg(target_arch = "wasm32")]
+    let (pat, step): ([u8; 16], usize) = fill_pat();
     let mut i = 0usize;
     loop {
         dst[i..i + 16].copy_from_slice(&pat);
@@ -477,7 +482,7 @@ fn copy_match_lt16(output: &mut [u8], out_pos: usize, dist: usize, len: usize) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn encode_lit_fast_nonlit(sym: u16, len: usize) -> u32 {
     if (257..=285).contains(&sym) {
         let li = usize::from(sym - 257);
@@ -491,7 +496,7 @@ fn encode_lit_fast_nonlit(sym: u16, len: usize) -> u32 {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn encode_dist_fast(sym: u16, len: usize) -> u64 {
     if sym < 30 {
         let di = usize::from(sym);
@@ -512,7 +517,7 @@ enum SlowLit {
     Fallback,
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_lit_entry(
     litlen: &Huffman<288, LITLEN_FAST_BITS, LITLEN_TABLE_LEN>,
     mut entry: u16,
@@ -586,7 +591,7 @@ fn decode_lit_slow(
     Ok((res, bits, nb))
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_dist_entry(
     dist: &Huffman<32, DIST_FAST_BITS, DIST_TABLE_LEN>,
     bits: &mut u64,

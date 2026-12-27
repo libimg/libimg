@@ -549,13 +549,14 @@ pub fn decode_camera_raw_source<S: ByteSource + ?Sized>(
         .bytes_read()
         .saturating_add(plan.kind.remaining_payload_bytes());
     budget.check_bytes_read(projected_reads)?;
+    let src: &dyn ByteSource = &metered;
     let mosaic = match plan.kind {
-        RawPlanKind::Cr2(p) => cr2::decode(&metered, &plan.metadata, p, budget)?,
-        RawPlanKind::Nef(p) => nef::decode(&metered, &plan.metadata, p, budget)?,
-        RawPlanKind::Arw(p) => arw::decode(&metered, &plan.metadata, p, budget)?,
-        RawPlanKind::Orf(p) => orf::decode(&metered, &plan.metadata, p, budget)?,
-        RawPlanKind::Rw2(p) => rw2::decode(&metered, &plan.metadata, p, budget)?,
-        RawPlanKind::Raf(p) => raf::decode(&metered, &plan.metadata, p, budget)?,
+        RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Arw(p) => arw::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Raf(p) => raf::decode(src, &plan.metadata, p, budget)?,
     };
     Ok(CameraRawImage {
         metadata: plan.metadata,
@@ -597,8 +598,8 @@ impl RawPlanKind {
     }
 }
 
-fn inspect_camera_raw_source<S: ByteSource + ?Sized>(
-    source: &S,
+fn inspect_camera_raw_source(
+    source: &dyn ByteSource,
     budget: &ResourceBudget,
 ) -> ImgResult<RawPlan> {
     let source_len = source.len();
@@ -690,7 +691,7 @@ fn inspect_tiff42_raw<S: ByteSource + ?Sized>(
     // incur a duplicate read against `MeteredSource`.
     let cached = CachedSpanSource::new(source, 8, &ext[..ext_len]);
     let ctx = TiffReaderCtx {
-        source: &cached,
+        source: &cached as &dyn ByteSource,
         header_bytes: 8,
         source_len,
         big_endian,

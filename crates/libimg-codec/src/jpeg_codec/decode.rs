@@ -251,7 +251,7 @@ impl RestartState {
 
     /// Call before decoding each MCU. Consumes `RSTn` and resets `dc_pred` and
     /// `eobrun` when the previous restart interval just completed.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn before_mcu(
         &mut self,
         br: &mut BitReader<'_>,
@@ -2190,7 +2190,7 @@ fn convert_row_append(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn clear_block_ac(block_t: &mut [[i32; 8]; 8], status: BlockStatus) {
     match status {
         BlockStatus::DcOnly => {}

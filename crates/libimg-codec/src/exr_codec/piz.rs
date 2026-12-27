@@ -53,7 +53,7 @@ fn wdec14(l: u16, h: u16) -> (u16, u16) {
     (ai as i16 as u16, (ai - hi) as i16 as u16)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn wdec14_quad(p00: u16, p01: u16, p10: u16, p11: u16) -> (u16, u16, u16, u16) {
     // For every `i16` `h`, `(h & 1) + (h >> 1) == h - (h >> 1)` in exact integers,
     // so wrapping `i16` `b = l - (h >> 1); a = b + h` matches `wdec14` composition

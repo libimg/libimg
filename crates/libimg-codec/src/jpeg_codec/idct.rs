@@ -170,7 +170,7 @@ pub(super) fn idct_8x8_t_checked(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn round_shift_u8(v: f32) -> u8 {
     // Clamping `v + 384.5` below at `256.0` (`0x4380_0000`) maps `v < -128.0`
     // (and `NaN`) to `0`, `v in [-128.0, 127.0]` to `0..=255`, and `v > 127.0`
@@ -182,7 +182,7 @@ fn round_shift_u8(v: f32) -> u8 {
     q.clamp(0, 255) as u8
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn pack_rows_64(rows: &[[f32; 8]; 8]) -> [u8; 64] {
     let flat = rows.as_flattened();
     let mut o = [0u8; 64];
@@ -254,6 +254,7 @@ fn idct_1d_p1_half<const BASE: usize>(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
     [[o[0], o[1], o[2], o[3]], [o[4], o[5], o[6], o[7]]]
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(never)]
 fn idct_1d_p1_low4<const BASE: usize>(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
     let mut o = [[0.0f32; 4]; 8];
@@ -352,6 +353,7 @@ fn idct_1d_p2_8(
 }
 
 #[inline(never)]
+#[cfg(not(target_arch = "wasm32"))]
 fn idct_1d_p2_low4(tl: &[[f32; 4]; 4], tr: &[[f32; 4]; 4]) -> [u8; 64] {
     let mut rows = [[0.0f32; 8]; 8];
     let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut rows;
@@ -394,6 +396,7 @@ fn idct_1d_p2_low4(tl: &[[f32; 4]; 4], tr: &[[f32; 4]; 4]) -> [u8; 64] {
     pack_rows_64(&rows)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn idct_1d_p2_rows2(t: &[[f32; 8]; 2]) -> [u8; 64] {
     let mut rows = [[0.0f32; 8]; 8];
@@ -418,6 +421,7 @@ fn idct_1d_p2_rows2(t: &[[f32; 8]; 2]) -> [u8; 64] {
     pack_rows_64(&rows)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(never)]
 fn idct_8x8_low2(b: &[[i32; 8]; 8]) -> [u8; 64] {
     // Exact IEEE-754 operation order matching `idct_1d_p1_low4` + `idct_1d_p2_low4`
@@ -494,6 +498,7 @@ pub(super) fn idct_8x8_t_bounded(
         return;
     }
     let _ = simd_enabled;
+    #[cfg(not(target_arch = "wasm32"))]
     let packed = if (idx_or & 0b110_110) == 0 {
         idct_8x8_low2(block_t)
     } else if (idx_or & 0b100_100) == 0 {
@@ -512,6 +517,18 @@ pub(super) fn idct_8x8_t_bounded(
             &transpose_4x4_tile(&bot[1]),
         )
     } else {
+        let top = idct_1d_p1_half::<0>(block_t);
+        let bot = idct_1d_p1_half::<4>(block_t);
+        idct_1d_p2_8(
+            &transpose_4x4_tile(&top[0]),
+            &transpose_4x4_tile(&top[1]),
+            &transpose_4x4_tile(&bot[0]),
+            &transpose_4x4_tile(&bot[1]),
+        )
+    };
+    #[cfg(target_arch = "wasm32")]
+    let packed = {
+        let _ = idx_or;
         let top = idct_1d_p1_half::<0>(block_t);
         let bot = idct_1d_p1_half::<4>(block_t);
         idct_1d_p2_8(
