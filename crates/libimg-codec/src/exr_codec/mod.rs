@@ -36,7 +36,10 @@ use self::compress::{
     pxr24_uncompressed_len,
 };
 use self::dwa::{DwaScratch, decompress_dwa};
-use self::piz::{PizDecodeScratch, PizEncodeScratch, compress_piz, decode_piz_into_rgba};
+use self::piz::{
+    PizDecodeScratch, PizEncodeScratch, compress_piz, decode_piz_into_rgba,
+    decode_piz_pair_into_rgba,
+};
 
 const EXR_MAGIC: [u8; 4] = [0x76, 0x2F, 0x31, 0x01];
 const EXR_VERSION: u32 = 2;
@@ -438,6 +441,7 @@ struct DecodeScratch {
     block: Vec<u8>,
     aux: Vec<u8>,
     piz: PizDecodeScratch,
+    piz2: PizDecodeScratch,
     b44: B44Scratch,
     dwa: DwaScratch,
 }
@@ -1188,6 +1192,7 @@ pub(crate) fn decode_exr_preflighted(
         let cols0 = data_w.div_ceil(td.x_size) as usize;
         let rows0 = data_h.div_ceil(td.y_size) as usize;
         let level0_count = cols0 * rows0;
+        let mut pending_piz: Option<(&[u8], BlockClip)> = None;
 
         for (idx, off_bytes) in offset_table.iter().enumerate() {
             let off = u64::from_le_bytes(*off_bytes);
@@ -1250,23 +1255,83 @@ pub(crate) fn decode_exr_preflighted(
             let by = exp_ty * ty_size;
             let bw = (data_w as usize - bx).min(tx_size);
             let bh = (data_h as usize - by).min(ty_size);
+            let bp = BlockPos {
+                bx,
+                by,
+                bw,
+                bh,
+                offset_x,
+                offset_y,
+                disp_w,
+                disp_h,
+            };
+            if compression == Compression::Piz
+                && let Some(expected_len) = header
+                    .bytes_per_pixel
+                    .checked_mul(bw)
+                    .and_then(|rs| rs.checked_mul(bh))
+                && (2048..=(1 << 20)).contains(&expected_len)
+                && payload.len() < expected_len
+                && live.can_reserve((expected_len as u64).saturating_mul(2) + (2 << 20))
+                && let Some((src_x0, dst_x0, copy_w)) = clip_axis(bx, bw, offset_x, disp_w)
+                && let Some((src_y0, dst_y0, copy_h)) = clip_axis(by, bh, offset_y, disp_h)
+            {
+                let clip = BlockClip {
+                    bw,
+                    bh,
+                    expected_len,
+                    src_x0,
+                    dst_x0,
+                    copy_w,
+                    src_y0,
+                    dst_y0,
+                    copy_h,
+                    disp_w,
+                };
+                if let Some((prev_payload, prev_clip)) = pending_piz.take() {
+                    decode_piz_pair_into_rgba(
+                        (prev_payload, prev_clip, &mut scratch.piz),
+                        (payload, clip, &mut scratch.piz2),
+                        &header.channels,
+                        mode,
+                        &mut data,
+                        &mut live,
+                    )?;
+                } else {
+                    pending_piz = Some((payload, clip));
+                }
+                continue;
+            }
+            if let Some((prev_payload, prev_clip)) = pending_piz.take() {
+                decode_piz_into_rgba(
+                    prev_payload,
+                    &header.channels,
+                    mode,
+                    prev_clip,
+                    &mut data,
+                    &mut scratch.piz,
+                    &mut live,
+                )?;
+            }
             decode_one_block(
                 payload,
                 &header,
                 compression,
                 mode,
-                BlockPos {
-                    bx,
-                    by,
-                    bw,
-                    bh,
-                    offset_x,
-                    offset_y,
-                    disp_w,
-                    disp_h,
-                },
+                bp,
                 &mut data,
                 (&mut scratch, &mut live),
+            )?;
+        }
+        if let Some((prev_payload, prev_clip)) = pending_piz.take() {
+            decode_piz_into_rgba(
+                prev_payload,
+                &header.channels,
+                mode,
+                prev_clip,
+                &mut data,
+                &mut scratch.piz,
+                &mut live,
             )?;
         }
     } else {

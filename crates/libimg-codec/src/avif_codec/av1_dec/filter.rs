@@ -471,7 +471,7 @@ fn filter_sample_u8(plane: &mut [u8], base: usize, step: usize, e: LpfEdgeU8) {
 /// Auto-vectorizable branchless `N`-lane `i16` 4-tap AV1 loop filter core (100% bit-exact with
 /// `filter_sample_u8`'s `!flat1` branch). `mask[i]` is `-1` for active lanes and `0` otherwise.
 #[cfg(not(target_arch = "wasm32"))]
-#[inline(always)]
+#[inline(never)]
 fn lpf_core4_x<const N: usize>(
     p1: [i16; N],
     p0: [i16; N],
@@ -505,7 +505,7 @@ type LpfOut6<const N: usize> = ([u8; N], [u8; N], [u8; N], [u8; N], [u8; N], [u8
 
 /// Auto-vectorizable branchless `N`-lane `i16` 6-tap flat blend over 4-tap `lpf_core4_x` output.
 #[cfg(not(target_arch = "wasm32"))]
-#[inline(always)]
+#[inline(never)]
 fn lpf_blend_flat6_x<const N: usize>(
     taps: LpfTaps6<N>,
     flat: [i16; N],
@@ -528,7 +528,7 @@ fn lpf_blend_flat6_x<const N: usize>(
 
 /// Auto-vectorizable branchless `N`-lane `i16` 8-tap flat blend over 4-tap `lpf_core4_x` output.
 #[cfg(not(target_arch = "wasm32"))]
-#[inline(always)]
+#[inline(never)]
 fn lpf_blend_flat8_x<const N: usize>(
     outer: ([i16; N], [i16; N], [i16; N], [i16; N]),
     inner: ([i16; N], [i16; N], [i16; N], [i16; N]),
@@ -561,7 +561,7 @@ fn lpf_blend_flat8_x<const N: usize>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[inline(always)]
+#[inline(never)]
 fn lpf_h_chunk_u8<const N: usize>(buf: &mut [u8], base: usize, stride: usize, e: LpfEdgeU8) {
     let lim = i16::from(e.limit);
     let blim = i16::from(e.blimit);
@@ -694,26 +694,17 @@ fn lpf_h_chunk_u8<const N: usize>(buf: &mut [u8], base: usize, stride: usize, e:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[inline(always)]
-fn lpf_v_chunk_u8<const N: usize>(buf: &mut [u8], base: usize, stride: usize, e: LpfEdgeU8) {
-    let lim = i16::from(e.limit);
-    let blim = i16::from(e.blimit);
-    let thr = i16::from(e.thresh);
-    let mut p1 = [0i16; N];
-    let mut p0 = [0i16; N];
-    let mut q0 = [0i16; N];
-    let mut q1 = [0i16; N];
-    for i in 0..N {
-        let s = &buf[base + i * stride - 2..][..4];
-        p1[i] = i16::from(s[0]);
-        p0[i] = i16::from(s[1]);
-        q0[i] = i16::from(s[2]);
-        q1[i] = i16::from(s[3]);
-    }
-    let mut dp10 = [0i16; N];
-    let mut dq10 = [0i16; N];
-    let mut mask = [0i16; N];
-    let mut any = 0i16;
+#[inline(never)]
+fn lpf_mask4_x<const N: usize>(
+    taps: &[[i16; N]; 4],
+    lim: i16,
+    blim: i16,
+    active: &[i16; N],
+    dp10: &mut [i16; N],
+    dq10: &mut [i16; N],
+    mask: &mut [i16; N],
+) -> bool {
+    let [p1, p0, q0, q1] = taps;
     for i in 0..N {
         let a = (p1[i] - p0[i]).abs();
         let b = (q1[i] - q0[i]).abs();
@@ -722,76 +713,197 @@ fn lpf_v_chunk_u8<const N: usize>(buf: &mut [u8], base: usize, stride: usize, e:
         let ok = (a <= lim)
             & (b <= lim)
             & ((p0[i] - q0[i]).abs() * 2 + ((p1[i] - q1[i]).abs() >> 1) <= blim);
-        let m = -i16::from(ok);
-        mask[i] = m;
-        any |= m;
+        mask[i] = (-i16::from(ok)) & active[i];
     }
-    if any == 0 {
+    *mask != [0i16; N]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn lpf_mask_flat8_x8(
+    inner: &[[i16; 8]; 4],
+    outer: &[[i16; 8]; 4],
+    dpq: &([i16; 8], [i16; 8]),
+    lim: i16,
+    mask: &mut [i16; 8],
+    flat: &mut [i16; 8],
+) -> (bool, bool) {
+    let [p1, p0, q0, q1] = inner;
+    let [p3, p2, q2, q3] = outer;
+    let (dp10, dq10) = dpq;
+    for i in 0..8 {
+        let ok = ((p2[i] - p1[i]).abs() <= lim)
+            & ((q2[i] - q1[i]).abs() <= lim)
+            & ((p3[i] - p2[i]).abs() <= lim)
+            & ((q3[i] - q2[i]).abs() <= lim);
+        let m = mask[i] & -i16::from(ok);
+        mask[i] = m;
+        let fl1 = (dp10[i] <= 1)
+            & (dq10[i] <= 1)
+            & ((p2[i] - p0[i]).abs() <= 1)
+            & ((q2[i] - q0[i]).abs() <= 1)
+            & ((p3[i] - p0[i]).abs() <= 1)
+            & ((q3[i] - q0[i]).abs() <= 1);
+        flat[i] = m & -i16::from(fl1);
+    }
+    (*mask != [0i16; 8], *flat != [0i16; 8])
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn lpf_mask_flat6_x8(
+    inner: &[[i16; 8]; 4],
+    outer: &[[i16; 8]; 2],
+    dpq: &([i16; 8], [i16; 8]),
+    lim: i16,
+    mask: &mut [i16; 8],
+    flat: &mut [i16; 8],
+) -> (bool, bool) {
+    let [p1, p0, q0, q1] = inner;
+    let [p2, q2] = outer;
+    let (dp10, dq10) = dpq;
+    for i in 0..8 {
+        let ok = ((p2[i] - p1[i]).abs() <= lim) & ((q2[i] - q1[i]).abs() <= lim);
+        let m = mask[i] & -i16::from(ok);
+        mask[i] = m;
+        let fl1 = (dp10[i] <= 1)
+            & (dq10[i] <= 1)
+            & ((p2[i] - p0[i]).abs() <= 1)
+            & ((q2[i] - q0[i]).abs() <= 1);
+        flat[i] = m & -i16::from(fl1);
+    }
+    (*mask != [0i16; 8], *flat != [0i16; 8])
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn transpose4x4_u8(r0: [u8; 4], r1: [u8; 4], r2: [u8; 4], r3: [u8; 4]) -> [[u8; 4]; 4] {
+    let mut x0 = u64::from(u32::from_le_bytes(r0)) | (u64::from(u32::from_le_bytes(r1)) << 32);
+    let mut x1 = u64::from(u32::from_le_bytes(r2)) | (u64::from(u32::from_le_bytes(r3)) << 32);
+    // Swap adjacent 1x1 bytes diagonally within each 2x4 pair (shift 24 = 32 - 8).
+    let t0 = (x0 ^ (x0 >> 24)) & 0x0000_0000_FF00_FF00;
+    x0 ^= t0 ^ (t0 << 24);
+    let t1 = (x1 ^ (x1 >> 24)) & 0x0000_0000_FF00_FF00;
+    x1 ^= t1 ^ (t1 << 24);
+    // Swap 2x2 blocks diagonally between top and bottom halves (shift 16).
+    let t2 = (x1 ^ (x0 >> 16)) & 0x0000_FFFF_0000_FFFF;
+    x1 ^= t2;
+    x0 ^= t2 << 16;
+    [
+        (x0 as u32).to_le_bytes(),
+        ((x0 >> 32) as u32).to_le_bytes(),
+        (x1 as u32).to_le_bytes(),
+        ((x1 >> 32) as u32).to_le_bytes(),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn widen_u8x4_pair(lo: [u8; 4], hi: [u8; 4]) -> [i16; 8] {
+    let b = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
+    let mut out = [0i16; 8];
+    for i in 0..8 {
+        out[i] = i16::from(b[i]);
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn lpf_v_fallback_u8(buf: &mut [u8], base: usize, stride: usize, n: usize, e: LpfEdgeU8) {
+    for i in 0..n {
+        filter_sample_u8(buf, base + i * stride, 1, e);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn lpf_v_chunk_u8<const N: usize>(buf: &mut [u8], base: usize, stride: usize, e: LpfEdgeU8) {
+    const { assert!(N == 4 || N == 8) };
+    let lim = i16::from(e.limit);
+    let blim = i16::from(e.blimit);
+    let thr = i16::from(e.thresh);
+    // Load `N` 4-byte rows into a fixed 8-lane `[i16; 8]` layout so both `N = 4`
+    // and `N = 8` stay on full 128-bit SSE2 vectors with zero per-row bounds checks.
+    if stride < 8 || base < 4 || buf.len().saturating_sub(base - 4) < N.saturating_mul(stride) {
+        lpf_v_fallback_u8(buf, base, stride, N, e);
+        return;
+    }
+    let mut r4 = [[0u8; 4]; 8];
+    {
+        let mut rest = &buf[base - 4..base - 4 + N * stride];
+        for slot in &mut r4[..N] {
+            let (row, next) = rest.split_at(stride);
+            slot.copy_from_slice(&row[2..6]);
+            rest = next;
+        }
+    }
+    let t_lo = transpose4x4_u8(r4[0], r4[1], r4[2], r4[3]);
+    let t_hi = if N == 8 {
+        transpose4x4_u8(r4[4], r4[5], r4[6], r4[7])
+    } else {
+        [[0u8; 4]; 4]
+    };
+    let p1 = widen_u8x4_pair(t_lo[0], t_hi[0]);
+    let p0 = widen_u8x4_pair(t_lo[1], t_hi[1]);
+    let q0 = widen_u8x4_pair(t_lo[2], t_hi[2]);
+    let q1 = widen_u8x4_pair(t_lo[3], t_hi[3]);
+    let active: [i16; 8] = if N == 8 {
+        [-1; 8]
+    } else {
+        [-1, -1, -1, -1, 0, 0, 0, 0]
+    };
+    let inner = [p1, p0, q0, q1];
+    let mut dpq = ([0i16; 8], [0i16; 8]);
+    let mut mask = [0i16; 8];
+    if !lpf_mask4_x(
+        &inner, lim, blim, &active, &mut dpq.0, &mut dpq.1, &mut mask,
+    ) {
         return;
     }
     let fl = e.filter_len;
-    let mut p2 = [0i16; N];
-    let mut q2 = [0i16; N];
-    let mut p3 = [0i16; N];
-    let mut q3 = [0i16; N];
-    let mut flat = [0i16; N];
+    let mut p2 = [0i16; 8];
+    let mut q2 = [0i16; 8];
+    let mut p3 = [0i16; 8];
+    let mut q3 = [0i16; 8];
+    let mut flat = [0i16; 8];
     let mut any_flat = 0i16;
     if fl >= 6 {
-        if fl >= 8 {
+        let (has_any, has_flat) = if fl >= 8 {
+            let mut rest = &buf[base - 4..base - 4 + N * stride];
             for i in 0..N {
-                let s = &buf[base + i * stride - 4..][..8];
-                p3[i] = i16::from(s[0]);
-                p2[i] = i16::from(s[1]);
-                q2[i] = i16::from(s[6]);
-                q3[i] = i16::from(s[7]);
+                let (row, next) = rest.split_at(stride);
+                p3[i] = i16::from(row[0]);
+                p2[i] = i16::from(row[1]);
+                q2[i] = i16::from(row[6]);
+                q3[i] = i16::from(row[7]);
+                rest = next;
             }
-            any = 0;
-            for i in 0..N {
-                let ok = ((p2[i] - p1[i]).abs() <= lim)
-                    & ((q2[i] - q1[i]).abs() <= lim)
-                    & ((p3[i] - p2[i]).abs() <= lim)
-                    & ((q3[i] - q2[i]).abs() <= lim);
-                mask[i] &= -i16::from(ok);
-                any |= mask[i];
-                let fl1 = (dp10[i] <= 1)
-                    & (dq10[i] <= 1)
-                    & ((p2[i] - p0[i]).abs() <= 1)
-                    & ((q2[i] - q0[i]).abs() <= 1)
-                    & ((p3[i] - p0[i]).abs() <= 1)
-                    & ((q3[i] - q0[i]).abs() <= 1);
-                flat[i] = mask[i] & -i16::from(fl1);
-                any_flat |= flat[i];
-            }
+            lpf_mask_flat8_x8(&inner, &[p3, p2, q2, q3], &dpq, lim, &mut mask, &mut flat)
         } else {
+            let mut rest = &buf[base - 4..base - 4 + N * stride];
             for i in 0..N {
-                let s = &buf[base + i * stride - 3..][..6];
-                p2[i] = i16::from(s[0]);
-                q2[i] = i16::from(s[5]);
+                let (row, next) = rest.split_at(stride);
+                p2[i] = i16::from(row[1]);
+                q2[i] = i16::from(row[6]);
+                rest = next;
             }
-            any = 0;
-            for i in 0..N {
-                let ok = ((p2[i] - p1[i]).abs() <= lim) & ((q2[i] - q1[i]).abs() <= lim);
-                mask[i] &= -i16::from(ok);
-                any |= mask[i];
-                let fl1 = (dp10[i] <= 1)
-                    & (dq10[i] <= 1)
-                    & ((p2[i] - p0[i]).abs() <= 1)
-                    & ((q2[i] - q0[i]).abs() <= 1);
-                flat[i] = mask[i] & -i16::from(fl1);
-                any_flat |= flat[i];
-            }
-        }
-        if any == 0 {
+            lpf_mask_flat6_x8(&inner, &[p2, q2], &dpq, lim, &mut mask, &mut flat)
+        };
+        if !has_any {
             return;
         }
+        any_flat = i16::from(has_flat);
     }
-    let mut hev = [0i16; N];
-    for i in 0..N {
+    let (dp10, dq10) = dpq;
+    let mut hev = [0i16; 8];
+    for i in 0..8 {
         hev[i] = -i16::from((dp10[i] > thr) | (dq10[i] > thr));
     }
     if any_flat != 0 && fl == 16 {
         let mut m4 = mask;
-        for i in 0..N {
+        for i in 0..8 {
             m4[i] &= !flat[i];
         }
         let (op1, op0, oq0, oq1) = lpf_core4_x(p1, p0, q0, q1, m4, hev);
@@ -812,16 +924,39 @@ fn lpf_v_chunk_u8<const N: usize>(buf: &mut [u8], base: usize, stride: usize, e:
         } else {
             let (op2, op1, op0, oq0, oq1, oq2) =
                 lpf_blend_flat8_x((p3, p2, q2, q3), (p1, p0, q0, q1), flat, out4);
+            let mut rest = &mut buf[base - 4..base - 4 + N * stride];
             for i in 0..N {
-                buf[base + i * stride - 3..][..6]
-                    .copy_from_slice(&[op2[i], op1[i], op0[i], oq0[i], oq1[i], oq2[i]]);
+                let (row, next) = rest.split_at_mut(stride);
+                row[1..7].copy_from_slice(&[op2[i], op1[i], op0[i], oq0[i], oq1[i], oq2[i]]);
+                rest = next;
             }
             return;
         }
     }
-    for i in 0..N {
-        buf[base + i * stride - 2..][..4]
-            .copy_from_slice(&[out4.0[i], out4.1[i], out4.2[i], out4.3[i]]);
+    let o_lo = transpose4x4_u8(
+        [out4.0[0], out4.0[1], out4.0[2], out4.0[3]],
+        [out4.1[0], out4.1[1], out4.1[2], out4.1[3]],
+        [out4.2[0], out4.2[1], out4.2[2], out4.2[3]],
+        [out4.3[0], out4.3[1], out4.3[2], out4.3[3]],
+    );
+    let mut rest = &mut buf[base - 4..base - 4 + N * stride];
+    for o in &o_lo {
+        let (row, next) = rest.split_at_mut(stride);
+        row[2..6].copy_from_slice(o);
+        rest = next;
+    }
+    if N == 8 {
+        let o_hi = transpose4x4_u8(
+            [out4.0[4], out4.0[5], out4.0[6], out4.0[7]],
+            [out4.1[4], out4.1[5], out4.1[6], out4.1[7]],
+            [out4.2[4], out4.2[5], out4.2[6], out4.2[7]],
+            [out4.3[4], out4.3[5], out4.3[6], out4.3[7]],
+        );
+        for o in &o_hi {
+            let (row, next) = rest.split_at_mut(stride);
+            row[2..6].copy_from_slice(o);
+            rest = next;
+        }
     }
 }
 
@@ -1175,7 +1310,7 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                                 c0 += (adv >> 2) << sub_x;
                             }
                             r0 += 4 * row_step;
-                        } else if ctx.simd && r1 < max_r0 {
+                        } else if r1 < max_r0 {
                             let mr1 = &ctx.mi[r1 * mc..(r1 + 1) * mc];
                             let yp1 = yp0 + MI_SIZE;
                             let mut c0 = col_step;
@@ -1198,13 +1333,13 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                                     0
                                 };
                                 if fl0 != 0 && fl0 == fl1 {
-                                    emit_v(buf, yp0 * stride + xp, 8, fl0, true);
+                                    emit_v(buf, yp0 * stride + xp, 8, fl0, ctx.simd);
                                 } else {
                                     if fl0 != 0 {
-                                        emit_v(buf, yp0 * stride + xp, 4, fl0, true);
+                                        emit_v(buf, yp0 * stride + xp, 4, fl0, ctx.simd);
                                     }
                                     if fl1 != 0 {
-                                        emit_v(buf, yp1 * stride + xp, 4, fl1, true);
+                                        emit_v(buf, yp1 * stride + xp, 4, fl1, ctx.simd);
                                     }
                                 }
                                 let adv = (tw0 - rem0).min(tw1 - rem1);

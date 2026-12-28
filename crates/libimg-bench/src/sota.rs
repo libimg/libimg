@@ -1239,22 +1239,89 @@ fn run_jxl(ctx: &mut SotaCtx, djxl_opt: Option<&Path>, cjxl_opt: Option<&Path>) 
         }
     }
 
-    // 3. Honest fail-closed conformance rows for XYB / VarDCT+want_icc locked fixtures
+    // 3. Locked JXL conformance fixtures: XYB Modular (native) + ReferenceOnly/patches (fail-closed)
     if !ctx.skip_real_assets {
-        for (aid, reason) in [
-            (
-                "real_s1_bicycles_jxl",
-                "fail-closed UnsupportedFeature (XYB; handled via libimg-plugin-jxl)",
-            ),
-            (
-                "real_s1_patches_jxl",
-                "fail-closed UnsupportedFeature (VarDCT/want_icc; handled via libimg-plugin-jxl)",
-            ),
+        for (aid, expect_ok) in [
+            ("real_s1_bicycles_jxl", true),
+            ("real_s1_patches_jxl", false),
         ] {
             let (entry, bytes) = ctx.load_asset(aid)?;
-            if ctx_safe.decode_bytes(&bytes).is_ok() {
-                bail!("expected {aid} to fail closed on native Modular-only JXL");
-            }
+            let (stats, status, out_sha, max_err, note) = if expect_ok {
+                let (st_dec, dec) = time_op(w, r, 0, || {
+                    ctx_safe
+                        .decode_bytes(&bytes)
+                        .map_err(|e| anyhow::anyhow!("expected {aid} to decode natively: {e}"))
+                })?;
+                let sha = sha256_hex(&dec.data);
+                if let Some(ref dj) = djxl {
+                    if dec.spec.format.sample_type != libimg::SampleType::U8 {
+                        bail!(
+                            "expected U8 samples for byte-wise djxl diff on {aid}, got {:?}",
+                            dec.spec.format.sample_type
+                        );
+                    }
+                    let jxl_in = tmp.path().join(format!("{aid}.jxl"));
+                    let pam_out = tmp.path().join(format!("{aid}_djxl.pam"));
+                    fs::write(&jxl_in, &bytes)?;
+                    let out = Command::new(dj)
+                        .args(["--num_threads=1"])
+                        .arg(&jxl_in)
+                        .arg(&pam_out)
+                        .output()
+                        .context("running djxl on conformance fixture")?;
+                    if !out.status.success() {
+                        bail!("djxl failed on {aid}");
+                    }
+                    let dj_px = read_pam_pixels_ne(&pam_out)?;
+                    if dj_px.len() != dec.data.len() {
+                        bail!(
+                            "djxl byte-length mismatch on {aid}: {} vs {}",
+                            dj_px.len(),
+                            dec.data.len()
+                        );
+                    }
+                    let md = dec
+                        .data
+                        .iter()
+                        .zip(&dj_px)
+                        .map(|(&a, &b)| a.abs_diff(b))
+                        .max()
+                        .unwrap_or(0);
+                    if md > 1 {
+                        bail!("native JXL {aid} max_abs_err={md} > 1 vs djxl");
+                    }
+                    (
+                        Some(st_dec),
+                        SotaParityStatus::WithinTol,
+                        Some(sha),
+                        Some(f64::from(md)),
+                        format!(
+                            "native XYB Modular decode (verified max_abs_err={md} <= 1 LSB vs djxl {djxl_ver})"
+                        ),
+                    )
+                } else {
+                    (
+                        Some(st_dec),
+                        SotaParityStatus::Verified,
+                        Some(sha),
+                        None,
+                        "native XYB Modular decode (decoded cleanly; djxl oracle absent)"
+                            .to_string(),
+                    )
+                }
+            } else {
+                if ctx_safe.decode_bytes(&bytes).is_ok() {
+                    bail!("expected {aid} to fail closed on native JXL");
+                }
+                (
+                    None,
+                    SotaParityStatus::Unsupported,
+                    None,
+                    None,
+                    "fail-closed UnsupportedFeature (ReferenceOnly frame_type 2 / patches; handled via libimg-plugin-jxl)"
+                        .to_string(),
+                )
+            };
             let inp = InputMeta {
                 category: SotaCategory::Jxl,
                 workload_id: "jxl_conformance",
@@ -1279,10 +1346,12 @@ fn run_jxl(ctx: &mut SotaCtx, djxl_opt: Option<&Path>, cjxl_opt: Option<&Path>) 
                     methodology: SotaMethodology::InProcess,
                     threads: 1,
                 },
-                None,
-                SotaParityStatus::Unsupported,
+                stats,
+                status,
             );
-            row_u.notes = Some(reason.to_string());
+            row_u.output_sha256 = out_sha;
+            row_u.max_abs_err = max_err;
+            row_u.notes = Some(note);
             ctx.push_row(row_u)?;
         }
     }

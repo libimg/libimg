@@ -693,14 +693,14 @@ mod jxl_tests {
             assert_eq!(fnv1a_le(&dec.data, is_u16), expected_fnv, "{name}");
         }
 
-        // VarDCT (cjxl -d 1.0) must fail closed loudly with UnsupportedFeature.
+        // VarDCT (cjxl -d 1.0) decodes natively (8x8 RGB8, exact match vs djxl v0.11.2 PFM).
         let vardct = from_hex(
             "ff0a410600130801004c02671328010050a132cab8c1cbb99e2f3f74584cdbb8ced056db1696248a8c639374028724b10a6c5c201b0300003327b8019a0a299004c076cb4ac778658cc75b16f8ffbeb406e181f07f2de0a992eee17ccdf650043c99ce8e80d7bf69e18d569faed4a3e2ff95d275f8117f202ffc5c466cfda8ea849762c09aeb3dfb5d78cdb33b938054589edf72d7c37442ee640e00205b",
         );
-        assert!(matches!(
-            decode_jxl(&vardct, &budget),
-            Err(ImgError::UnsupportedFeature { .. })
-        ));
+        let vdec = decode_jxl(&vardct, &budget).expect("native VarDCT decode");
+        assert_eq!(vdec.dimensions(), (8, 8));
+        assert_eq!(vdec.spec.format, PixelFormat::RGB8);
+        assert_eq!(fnv1a_le(&vdec.data, false), 0xe76b_1979_52ac_8a3f);
     }
 
     #[test]

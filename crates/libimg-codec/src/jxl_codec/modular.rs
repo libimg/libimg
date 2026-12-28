@@ -6,7 +6,7 @@ use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 
 use super::bits::{BitReader, try_alloc_filled, try_push_budgeted, unpack_signed};
 use super::entropy::EntropyCode;
-use super::header::{CodestreamHeader, FrameHeader, skip_lf_dequant};
+use super::header::{CodestreamHeader, FrameHeader, read_lf_dequant};
 
 const MAX_TRANSFORMS: usize = 512;
 const MAX_CHANNELS: usize = 4096;
@@ -157,11 +157,21 @@ impl WpParams {
 struct WpState {
     params: WpParams,
     width: usize,
-    /// Padded with 2 zero entries on the left and 1 on the right (`idx = x + 2`).
+    /// Padded with 2 entries on the left and 1 on the right (`idx = x + 2`).
     true_prev: Vec<i32>,
     true_curr: Vec<i32>,
     sub_prev: Vec<[u32; 4]>,
     sub_curr: Vec<[u32; 4]>,
+    /// Precomputed `snw + sn + sne` for each `x in 0..width` on the current row.
+    sub_prev_sum: Vec<[u64; 4]>,
+    /// Precomputed largest-magnitude error among `(en, enw, ene)` (tie-breaking
+    /// in that exact order) for each `x in 0..width`.
+    prev_max_err: Vec<i32>,
+    /// Precomputed `enw*p3a + en*p3b + ene*p3c` for each `x in 0..width`.
+    prev_s3: Vec<i64>,
+    ew: i64,
+    sw: [u64; 4],
+    sww: [u64; 4],
     last_pred8: i64,
     last_sub: [i64; 4],
 }
@@ -176,22 +186,75 @@ impl WpState {
             true_curr: try_alloc_filled(stride, 0i32, budget)?,
             sub_prev: try_alloc_filled(stride, [0u32; 4], budget)?,
             sub_curr: try_alloc_filled(stride, [0u32; 4], budget)?,
+            sub_prev_sum: try_alloc_filled(width, [0u64; 4], budget)?,
+            prev_max_err: try_alloc_filled(width, 0i32, budget)?,
+            prev_s3: try_alloc_filled(width, 0i64, budget)?,
+            ew: 0,
+            sw: [0; 4],
+            sww: [0; 4],
             last_pred8: 0,
             last_sub: [0; 4],
         })
     }
 
-    #[inline]
     fn next_row(&mut self) {
         core::mem::swap(&mut self.true_prev, &mut self.true_curr);
         core::mem::swap(&mut self.sub_prev, &mut self.sub_curr);
+        let w = self.width;
+        if w > 0 {
+            self.true_prev[1] = self.true_prev[2];
+            self.true_prev[w + 2] = self.true_prev[w + 1];
+            self.sub_prev[1] = self.sub_prev[2];
+            self.sub_prev[w + 2] = self.sub_prev[w + 1];
+            let p = &self.params;
+            for x in 0..w {
+                let i = x + 2;
+                let snw = self.sub_prev[i - 1];
+                let sn = self.sub_prev[i];
+                let sne = self.sub_prev[i + 1];
+                self.sub_prev_sum[x] = [
+                    u64::from(sn[0]) + u64::from(snw[0]) + u64::from(sne[0]),
+                    u64::from(sn[1]) + u64::from(snw[1]) + u64::from(sne[1]),
+                    u64::from(sn[2]) + u64::from(snw[2]) + u64::from(sne[2]),
+                    u64::from(sn[3]) + u64::from(snw[3]) + u64::from(sne[3]),
+                ];
+                let enw = i64::from(self.true_prev[i - 1]);
+                let en = i64::from(self.true_prev[i]);
+                let ene = i64::from(self.true_prev[i + 1]);
+                let mut me = en;
+                if enw.abs() > me.abs() {
+                    me = enw;
+                }
+                if ene.abs() > me.abs() {
+                    me = ene;
+                }
+                self.prev_max_err[x] = me as i32;
+                self.prev_s3[x] = enw * p.p3a + en * p.p3b + ene * p.p3c;
+            }
+        }
+        self.ew = 0;
+        self.sw = [0; 4];
+        self.sww = [0; 4];
     }
 
-    /// Returns `(prediction, max_error_property)`.
+    /// Property 15: largest-magnitude signed neighbor error among W, N, NW, NE.
+    /// Computed before MA-tree walk and entropy decode so `predict_val` overlaps
+    /// with symbol decoding instead of gating it.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn max_error(&self, x: usize) -> i32 {
+        let pme = i64::from(self.prev_max_err[x]);
+        let ew = self.ew;
+        if pme.abs() > ew.abs() {
+            pme as i32
+        } else {
+            ew as i32
+        }
+    }
+
+    /// Compute the weighted prediction for pixel `x` (and stash state for `update`).
     #[inline]
-    fn predict(&mut self, x: usize, nb: &Neighbors) -> (i32, i32) {
+    fn predict_val(&mut self, x: usize, nb: &Neighbors, is_last: bool) -> i32 {
         let i = x + 2;
-        let is_last = x + 1 == self.width;
         let p = &self.params;
         let n3 = i64::from(nb.n) << 3;
         let nw3 = i64::from(nb.nw) << 3;
@@ -199,70 +262,51 @@ impl WpState {
         let w3 = i64::from(nb.w) << 3;
         let nn3 = i64::from(nb.nn) << 3;
 
-        let en = i64::from(self.true_prev[i]);
-        let enw = if x == 0 {
-            en
-        } else {
-            i64::from(self.true_prev[i - 1])
-        };
-        let ene = if is_last {
-            en
-        } else {
-            i64::from(self.true_prev[i + 1])
-        };
-        let ew = i64::from(self.true_curr[i - 1]);
+        let tp = &self.true_prev[i - 1..i + 2];
+        let enw = i64::from(tp[0]);
+        let en = i64::from(tp[1]);
+        let ene = i64::from(tp[2]);
+        let ew = self.ew;
+        let en_ew = en + ew;
 
         let sub = [
             w3 + ne3 - n3,
-            n3 - (((en + ew + ene) * p.p1) >> 5),
-            w3 - (((en + ew + enw) * p.p2) >> 5),
-            n3 - ((enw * p.p3a
-                + en * p.p3b
-                + ene * p.p3c
-                + (nn3 - n3) * p.p3d
-                + (nw3 - w3) * p.p3e)
-                >> 5),
+            n3 - (((en_ew + ene) * p.p1) >> 5),
+            w3 - (((en_ew + enw) * p.p2) >> 5),
+            n3 - ((self.prev_s3[x] + (nn3 - n3) * p.p3d + (nw3 - w3) * p.p3e) >> 5),
         ];
 
-        let sn = self.sub_prev[i];
-        let snw = if x == 0 { sn } else { self.sub_prev[i - 1] };
-        let sne = if is_last { sn } else { self.sub_prev[i + 1] };
-        let sw = self.sub_curr[i - 1];
-        let sww = self.sub_curr[i - 2];
+        let ps = self.sub_prev_sum[x];
+        let sw = self.sw;
+        let sww = self.sww;
 
         let mut wt = [0u64; 4];
         let mut sum_w = 0u64;
         for k in 0..4 {
-            let mut e = u64::from(sn[k])
-                + u64::from(snw[k])
-                + u64::from(sne[k])
-                + u64::from(sw[k])
-                + u64::from(sww[k]);
+            let mut e = ps[k] + sw[k] + sww[k];
             if is_last {
-                e += u64::from(sw[k]);
+                e += sw[k];
             }
-            let sh = if e >= 64 {
-                (64 - e.leading_zeros()) - 6
-            } else {
-                0
-            };
-            let idx = (e >> sh) as usize;
-            let wk = 4 + ((u64::from(p.w[k]) * u64::from(DIV_LOOKUP[idx])) >> sh.min(63));
+            // Branchless `floor(log2(max(e, 63))) - 5`, always in `0..=58`.
+            let sh = 58 - (e | 63).leading_zeros();
+            let idx = ((e >> sh) as usize) & 63;
+            let wk = 4 + ((u64::from(p.w[k]) * u64::from(DIV_LOOKUP[idx])) >> sh);
             wt[k] = wk;
             sum_w += wk;
         }
-        let log_w = 63 - sum_w.leading_zeros();
-        let wshift = log_w.saturating_sub(4);
-        let mut norm_sum = 0u64;
-        for wk in &mut wt {
-            *wk >>= wshift;
-            norm_sum += *wk;
-        }
-        let mut s = (norm_sum >> 1) as i64 - 1;
-        for k in 0..4 {
-            s += sub[k] * (wt[k] as i64);
-        }
-        let mut pred8 = (s * i64::from(DIV_LOOKUP[(norm_sum as usize - 1).min(63)])) >> 24;
+        // `sum_w >= 16` (each `wk >= 4`), so `log_w >= 4`.
+        let wshift = 59 - (sum_w | 16).leading_zeros();
+        let w0 = wt[0] >> wshift;
+        let w1 = wt[1] >> wshift;
+        let w2 = wt[2] >> wshift;
+        let w3w = wt[3] >> wshift;
+        let norm_sum = w0 + w1 + w2 + w3w;
+        let s = (norm_sum >> 1) as i64 - 1
+            + sub[0] * (w0 as i64)
+            + sub[1] * (w1 as i64)
+            + sub[2] * (w2 as i64)
+            + sub[3] * (w3w as i64);
+        let mut pred8 = (s * i64::from(DIV_LOOKUP[(norm_sum as usize - 1) & 63])) >> 24;
         if ((ew ^ en) | (en ^ enw)) <= 0 {
             let lo = n3.min(w3).min(ne3);
             let hi = n3.max(w3).max(ne3);
@@ -271,33 +315,27 @@ impl WpState {
 
         self.last_pred8 = pred8;
         self.last_sub = sub;
-
-        // Property 15: largest-magnitude signed neighbor error among W, N, NW, NE.
-        let mut me = ew;
-        if en.abs() > me.abs() {
-            me = en;
-        }
-        if enw.abs() > me.abs() {
-            me = enw;
-        }
-        if ene.abs() > me.abs() {
-            me = ene;
-        }
-        (((pred8 + 3) >> 3) as i32, me as i32)
+        ((pred8 + 3) >> 3) as i32
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn update(&mut self, x: usize, true_val: i32) {
         let i = x + 2;
         let tv8 = i64::from(true_val) << 3;
-        self.true_curr[i] =
-            (self.last_pred8 - tv8).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let err = (self.last_pred8 - tv8).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        self.true_curr[i] = err;
+        self.ew = i64::from(err);
         let mut se = [0u32; 4];
-        for (slot, &sub) in se.iter_mut().zip(&self.last_sub) {
-            let d = (sub - tv8).unsigned_abs();
-            *slot = ((d + 3) >> 3).min(u64::from(u32::MAX)) as u32;
+        let mut se64 = [0u64; 4];
+        for k in 0..4 {
+            let d = (self.last_sub[k] - tv8).unsigned_abs();
+            let v = ((d + 3) >> 3).min(u64::from(u32::MAX));
+            se[k] = v as u32;
+            se64[k] = v;
         }
         self.sub_curr[i] = se;
+        self.sww = self.sw;
+        self.sw = se64;
     }
 }
 
@@ -699,7 +737,7 @@ pub(super) struct Channel {
 }
 
 impl Channel {
-    fn meta(w: usize, h: usize, hshift: i32, vshift: i32) -> Self {
+    pub(super) fn meta(w: usize, h: usize, hshift: i32, vshift: i32) -> Self {
         Self {
             w,
             h,
@@ -1185,7 +1223,7 @@ fn apply_inverse_transform(
                         let val = if is_delta {
                             let nb = gather_neighbors(&ch.data, w, x, y);
                             let wpp = if let Some(ref mut ws) = wp_state {
-                                ws.predict(x, &nb).0
+                                ws.predict_val(x, &nb, x + 1 == ws.width)
                             } else {
                                 0
                             };
@@ -1193,7 +1231,7 @@ fn apply_inverse_transform(
                         } else {
                             if let Some(ref mut ws) = wp_state {
                                 let nb = gather_neighbors(&ch.data, w, x, y);
-                                let _ = ws.predict(x, &nb);
+                                let _ = ws.predict_val(x, &nb, x + 1 == ws.width);
                             }
                             base
                         };
@@ -1285,6 +1323,250 @@ fn decode_modular_channels(
         let (before, after) = channels.split_at_mut(ci);
         let data = &mut after[0].data;
 
+        // Inspect compacted MA tree to pick a zero-jump-table lookup strategy.
+        let mut max_prop = 0u16;
+        let mut only_prop15 = true;
+        let mut single_pred: Option<u8> = None;
+        let mut same_pred = true;
+        for node in &sub_nodes {
+            match *node {
+                MaNode::Branch { property, .. } => {
+                    max_prop = max_prop.max(property);
+                    if property != 15 {
+                        only_prop15 = false;
+                    }
+                }
+                MaNode::Leaf { predictor, .. } => match single_pred {
+                    None => single_pred = Some(predictor),
+                    Some(p) if p != predictor => same_pred = false,
+                    _ => {}
+                },
+            }
+        }
+        let no_lz77 = reader.has_no_lz77();
+
+        // Fast 1024-entry LUT when every branch tests only property 15 (WP error).
+        if only_prop15 && no_lz77 && w * h >= 256 {
+            let walk_p15 = |pv: i32| -> (u32, u8, i32, u32) {
+                let mut ni = 0usize;
+                loop {
+                    match sub_nodes[ni] {
+                        MaNode::Leaf {
+                            ctx: lc,
+                            predictor,
+                            offset,
+                            multiplier,
+                        } => return (lc, predictor, offset, multiplier),
+                        MaNode::Branch {
+                            splitval,
+                            left,
+                            right,
+                            ..
+                        } => {
+                            ni = if pv > splitval { left } else { right } as usize;
+                        }
+                    }
+                }
+            };
+            // Fast 1024-entry LUT covering `[-512, 511]` (WP error is scaled by 8).
+            let mut lut = [(0u32, 0u8, 0i32, 0u32); 1024];
+            for (idx, slot) in lut.iter_mut().enumerate() {
+                *slot = walk_p15(idx as i32 - 512);
+            }
+            let all_wp = same_pred && single_pred == Some(6);
+            let all_grad = same_pred && single_pred == Some(5);
+            for y in 0..h {
+                if y > 0
+                    && let Some(ref mut ws) = wp_state
+                {
+                    ws.next_row();
+                }
+                let row = y * w;
+                if let Some(ref mut ws) = wp_state {
+                    for x in 0..w {
+                        let nb = if y >= 2 && x >= 2 && x + 2 < w {
+                            Neighbors {
+                                w: data[row + x - 1],
+                                n: data[row - w + x],
+                                nw: data[row - w + x - 1],
+                                ne: data[row - w + x + 1],
+                                nn: data[row - 2 * w + x],
+                                ww: data[row + x - 2],
+                                nee: data[row - w + x + 2],
+                            }
+                        } else {
+                            gather_neighbors(data, w, x, y)
+                        };
+                        let wp_err = ws.max_error(x);
+                        let (lc, pred, offset, mult) = if (-512..=511).contains(&wp_err) {
+                            lut[(wp_err + 512) as usize]
+                        } else {
+                            walk_p15(wp_err)
+                        };
+                        let sym = reader.read_symbol_no_lz77(br, lc as usize)?;
+                        let wp_pred = ws.predict_val(x, &nb, x + 1 == w);
+                        let diff = unpack_signed(sym)
+                            .wrapping_mul(mult as i32)
+                            .wrapping_add(offset);
+                        let pv = if all_wp {
+                            wp_pred
+                        } else {
+                            eval_predictor(pred, &nb, wp_pred)
+                        };
+                        let val = diff.wrapping_add(pv);
+                        data[row + x] = val;
+                        ws.update(x, val);
+                    }
+                } else {
+                    let (lc, pred, offset, mult) = lut[512];
+                    let lctx = lc as usize;
+                    for x in 0..w {
+                        let sym = reader.read_symbol_no_lz77(br, lctx)?;
+                        let diff = unpack_signed(sym)
+                            .wrapping_mul(mult as i32)
+                            .wrapping_add(offset);
+                        let pv = if all_grad && y >= 1 && x >= 1 {
+                            let wv = i64::from(data[row + x - 1]);
+                            let nv = i64::from(data[row - w + x]);
+                            let nwv = i64::from(data[row - w + x - 1]);
+                            (nv + wv - nwv).clamp(nv.min(wv), nv.max(wv)) as i32
+                        } else {
+                            let nb = gather_neighbors(data, w, x, y);
+                            eval_predictor(pred, &nb, 0)
+                        };
+                        data[row + x] = diff.wrapping_add(pv);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Fast indexed-property path when no previous-channel properties are used.
+        // Pre-folds any contiguous root chain splitting on `root_prop` into a
+        // 1024-entry LUT covering `[-512, 511]`.
+        if max_prop < 16 && no_lz77 {
+            let root_prop = match sub_nodes[0] {
+                MaNode::Branch { property, .. } => (property as usize) & 15,
+                MaNode::Leaf { .. } => 0,
+            };
+            let mut root_lut = [0u32; 1024];
+            let use_root_lut = w * h >= 1024 && sub_nodes.len() > 1;
+            if use_root_lut {
+                for (idx, slot) in root_lut.iter_mut().enumerate() {
+                    let pv = idx as i32 - 512;
+                    let mut ni = 0u32;
+                    while let MaNode::Branch {
+                        property,
+                        splitval,
+                        left,
+                        right,
+                    } = sub_nodes[ni as usize]
+                    {
+                        if (property as usize) != root_prop {
+                            break;
+                        }
+                        ni = if pv > splitval { left } else { right };
+                    }
+                    *slot = ni;
+                }
+            }
+            let mut props = [0i32; 16];
+            props[0] = ci as i32;
+            props[1] = ctx.stream_id;
+            let all_wp = same_pred && single_pred == Some(6);
+            for y in 0..h {
+                if y > 0
+                    && let Some(ref mut ws) = wp_state
+                {
+                    ws.next_row();
+                }
+                props[2] = y as i32;
+                let row = y * w;
+                let mut prev_grad = 0i32;
+                for x in 0..w {
+                    let nb = if y >= 2 && x >= 2 && x + 2 < w {
+                        Neighbors {
+                            w: data[row + x - 1],
+                            n: data[row - w + x],
+                            nw: data[row - w + x - 1],
+                            ne: data[row - w + x + 1],
+                            nn: data[row - 2 * w + x],
+                            ww: data[row + x - 2],
+                            nee: data[row - w + x + 2],
+                        }
+                    } else {
+                        gather_neighbors(data, w, x, y)
+                    };
+                    let grad = nb.w.wrapping_add(nb.n).wrapping_sub(nb.nw);
+                    props[3] = x as i32;
+                    props[4] = nb.n.saturating_abs();
+                    props[5] = nb.w.saturating_abs();
+                    props[6] = nb.n;
+                    props[7] = nb.w;
+                    props[8] = nb.w.wrapping_sub(prev_grad);
+                    props[9] = grad;
+                    props[10] = nb.w.wrapping_sub(nb.nw);
+                    props[11] = nb.nw.wrapping_sub(nb.n);
+                    props[12] = nb.n.wrapping_sub(nb.ne);
+                    props[13] = nb.n.wrapping_sub(nb.nn);
+                    props[14] = nb.w.wrapping_sub(nb.ww);
+                    props[15] = match wp_state {
+                        Some(ref ws) => ws.max_error(x),
+                        None => 0,
+                    };
+                    let mut ni = if use_root_lut {
+                        let rv = props[root_prop];
+                        if (-512..=511).contains(&rv) {
+                            root_lut[(rv + 512) as usize] as usize
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let (lctx, pred, offset, mult) = loop {
+                        match sub_nodes[ni] {
+                            MaNode::Leaf {
+                                ctx: lc,
+                                predictor,
+                                offset,
+                                multiplier,
+                            } => break (lc as usize, predictor, offset, multiplier),
+                            MaNode::Branch {
+                                property,
+                                splitval,
+                                left,
+                                right,
+                            } => {
+                                let pv = props[(property as usize) & 15];
+                                ni = if pv > splitval { left } else { right } as usize;
+                            }
+                        }
+                    };
+                    let sym = reader.read_symbol_no_lz77(br, lctx)?;
+                    let wp_pred = match wp_state {
+                        Some(ref mut ws) => ws.predict_val(x, &nb, x + 1 == w),
+                        None => 0,
+                    };
+                    let diff = unpack_signed(sym)
+                        .wrapping_mul(mult as i32)
+                        .wrapping_add(offset);
+                    let pv = if all_wp {
+                        wp_pred
+                    } else {
+                        eval_predictor(pred, &nb, wp_pred)
+                    };
+                    let val = diff.wrapping_add(pv);
+                    data[row + x] = val;
+                    prev_grad = grad;
+                    if let Some(ref mut ws) = wp_state {
+                        ws.update(x, val);
+                    }
+                }
+            }
+            continue;
+        }
+
         for y in 0..h {
             if y > 0
                 && let Some(ref mut ws) = wp_state
@@ -1294,11 +1576,22 @@ fn decode_modular_channels(
             let row = y * w;
             let mut prev_grad = 0i32;
             for x in 0..w {
-                let nb = gather_neighbors(data, w, x, y);
-                let (wp_pred, wp_err) = if let Some(ref mut ws) = wp_state {
-                    ws.predict(x, &nb)
+                let nb = if y >= 2 && x >= 2 && x + 2 < w {
+                    Neighbors {
+                        w: data[row + x - 1],
+                        n: data[row - w + x],
+                        nw: data[row - w + x - 1],
+                        ne: data[row - w + x + 1],
+                        nn: data[row - 2 * w + x],
+                        ww: data[row + x - 2],
+                        nee: data[row - w + x + 2],
+                    }
                 } else {
-                    (0, 0)
+                    gather_neighbors(data, w, x, y)
+                };
+                let wp_err = match wp_state {
+                    Some(ref ws) => ws.max_error(x),
+                    None => 0,
                 };
 
                 let mut ni = 0usize;
@@ -1343,8 +1636,16 @@ fn decode_modular_channels(
                                             0 => v.saturating_abs(),
                                             1 => v,
                                             2 | 3 => {
-                                                let pnb = gather_neighbors(pdata, w, x, y);
-                                                let g = eval_predictor(5, &pnb, 0);
+                                                let g = if y >= 1 && x >= 1 {
+                                                    let wv = i64::from(pdata[row + x - 1]);
+                                                    let nv = i64::from(pdata[row - w + x]);
+                                                    let nwv = i64::from(pdata[row - w + x - 1]);
+                                                    (nv + wv - nwv).clamp(nv.min(wv), nv.max(wv))
+                                                        as i32
+                                                } else {
+                                                    let pnb = gather_neighbors(pdata, w, x, y);
+                                                    eval_predictor(5, &pnb, 0)
+                                                };
                                                 let d = v.wrapping_sub(g);
                                                 if rem == 2 { d.saturating_abs() } else { d }
                                             }
@@ -1355,12 +1656,21 @@ fn decode_modular_channels(
                                     }
                                 }
                             };
-                            ni = if pv > splitval { left } else { right } as usize;
+                            ni = core::hint::select_unpredictable(pv > splitval, left, right)
+                                as usize;
                         }
                     }
                 };
 
-                let sym = reader.read_symbol(br, lctx)?;
+                let sym = if no_lz77 {
+                    reader.read_symbol_no_lz77(br, lctx)?
+                } else {
+                    reader.read_symbol(br, lctx)?
+                };
+                let wp_pred = match wp_state {
+                    Some(ref mut ws) => ws.predict_val(x, &nb, x + 1 == w),
+                    None => 0,
+                };
                 let diff = unpack_signed(sym)
                     .wrapping_mul(mult as i32)
                     .wrapping_add(offset);
@@ -1528,213 +1838,329 @@ fn blit_subchannel(dst: &mut Channel, src: &Channel, x0: usize, y0: usize) {
     }
 }
 
+/// Incremental ISO/IEC 18181-1 `GlobalModular` state shared by Modular frames
+/// and VarDCT frames (which carry LF coefficients, `HfMetadata`, optional raw
+/// quant matrices, and extra channels such as alpha as Modular substreams).
+pub(super) struct ModularFrameState<'a> {
+    channels: Vec<Channel>,
+    global_tree: Option<MaTree>,
+    global_wp: WpParams,
+    global_transforms: Vec<Transform>,
+    lf_idx: Vec<usize>,
+    pass_idx: Vec<Vec<usize>>,
+    bit_depth: u32,
+    acct: ModularBudget<'a>,
+}
+
+impl<'a> ModularFrameState<'a> {
+    /// Read `GlobalModular` (`has_global_tree`, optional global MA tree, and—when
+    /// `channels` is non-empty—the global Modular header and global channels).
+    pub(super) fn read_global(
+        br: &mut BitReader<'_>,
+        hdr: &CodestreamHeader,
+        fh: &FrameHeader,
+        num_color: usize,
+        compressed_bytes: u64,
+        budget: &'a ResourceBudget,
+    ) -> ImgResult<Self> {
+        let w = hdr.width as usize;
+        let h = hdr.height as usize;
+        let mut channels = Vec::with_capacity(num_color + hdr.extra_channels.len());
+        for _ in 0..num_color {
+            channels.push(Channel::meta(w, h, 0, 0));
+        }
+        for ec in &hdr.extra_channels {
+            let ds = ec.dim_shift;
+            let ew = w.div_ceil(1usize << ds);
+            let eh = h.div_ceil(1usize << ds);
+            channels.push(Channel::meta(ew, eh, ds as i32, ds as i32));
+        }
+
+        let mut acct = ModularBudget {
+            budget,
+            compressed_bytes,
+            base_live_bytes: 0,
+            total_alloc_bytes: 0,
+            palette_bytes: 0,
+        };
+        acct.check_live(channel_bytes(&channels)?)?;
+
+        let global_tree = if br.read_bool()? {
+            Some(MaTree::read(br, budget)?)
+        } else {
+            None
+        };
+
+        let mut lf_idx = Vec::new();
+        let mut pass_idx: Vec<Vec<usize>> = vec![Vec::new(); fh.num_passes];
+        if channels.is_empty() {
+            return Ok(Self {
+                channels,
+                global_tree,
+                global_wp: WpParams::default(),
+                global_transforms: Vec::new(),
+                lf_idx,
+                pass_idx,
+                bit_depth: hdr.bits_per_sample,
+                acct,
+            });
+        }
+
+        let mut nb_meta = 0usize;
+        let (use_global, global_wp, global_transforms, frame_live_bytes) =
+            read_modular_header(br, &mut channels, &mut nb_meta, &mut acct)?;
+
+        // Partition transformed channels into Global / LFGroup / PassGroup (ISO/IEC 18181-1 §F.4).
+        let gdim = fh.group_dim as usize;
+        let mut global_idx = Vec::new();
+        let mut still_global = true;
+        for (i, ch) in channels.iter().enumerate() {
+            if i < nb_meta || (still_global && ch.w <= gdim && ch.h <= gdim) {
+                global_idx.push(i);
+            } else if ch.hshift >= 3 && ch.vshift >= 3 {
+                still_global = false;
+                lf_idx.push(i);
+            } else {
+                still_global = false;
+                let min_s = ch.hshift.min(ch.vshift).max(0) as u32;
+                let mut placed = false;
+                for (p, pidx) in pass_idx.iter_mut().enumerate().take(fh.num_passes) {
+                    if min_s >= fh.min_shift[p] && min_s <= fh.max_shift[p] {
+                        pidx.push(i);
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    pass_idx[fh.num_passes - 1].push(i);
+                }
+            }
+        }
+
+        // Allocate all transformed channels (already checked per-step in
+        // `read_modular_header`) and record them as live during group substreams.
+        for ch in &mut channels {
+            ch.alloc(budget)?;
+        }
+        acct.base_live_bytes = frame_live_bytes;
+
+        let global_has_px = global_idx
+            .iter()
+            .any(|&i| channels[i].w > 0 && channels[i].h > 0);
+        if global_has_px {
+            let local_tree;
+            let tree = if use_global {
+                global_tree.as_ref().ok_or_else(|| {
+                    ImgError::malformed(
+                        "JXL GlobalModular requests missing global MA tree",
+                        Some(br.byte_offset() as u64),
+                    )
+                })?
+            } else {
+                local_tree = MaTree::read(br, budget)?;
+                &local_tree
+            };
+            let ctx = StreamCtx {
+                stream_id: 0,
+                wp: global_wp,
+                tree,
+                budget,
+            };
+            decode_modular_channels(br, &mut channels, &global_idx, &ctx)?;
+        }
+
+        Ok(Self {
+            channels,
+            global_tree,
+            global_wp,
+            global_transforms,
+            lf_idx,
+            pass_idx,
+            bit_depth: hdr.bits_per_sample,
+            acct,
+        })
+    }
+
+    /// Decode an auxiliary Modular substream (e.g. VarDCT LF coeffs, `HfMetadata`,
+    /// or raw quant matrix) using this frame's global MA tree and budget tracker.
+    pub(super) fn decode_aux_substream(
+        &mut self,
+        br: &mut BitReader<'_>,
+        stream_id: i32,
+        subs: Vec<Channel>,
+    ) -> ImgResult<Vec<Channel>> {
+        let mut expected = Vec::with_capacity(subs.len());
+        for ch in &subs {
+            expected.push(
+                ch.w.checked_mul(ch.h)
+                    .ok_or_else(|| ImgError::overflow("jxl_aux_substream", None, None))?,
+            );
+        }
+        let out = decode_substream(
+            br,
+            stream_id,
+            subs,
+            self.global_tree.as_ref(),
+            self.bit_depth,
+            &mut self.acct,
+        )?;
+        if out.len() != expected.len()
+            || out
+                .iter()
+                .zip(&expected)
+                .any(|(ch, &exp)| ch.data.len() != exp)
+        {
+            return Err(ImgError::malformed(
+                "JXL auxiliary Modular substream channel shape mismatch",
+                Some(br.byte_offset() as u64),
+            ));
+        }
+        Ok(out)
+    }
+
+    pub(super) fn has_lf_channels(&self) -> bool {
+        !self.lf_idx.is_empty()
+    }
+
+    pub(super) fn has_pass_channels(&self, pass: usize) -> bool {
+        !self.pass_idx[pass].is_empty()
+    }
+
+    pub(super) fn decode_lf_group(
+        &mut self,
+        br: &mut BitReader<'_>,
+        fh: &FrameHeader,
+        lg: usize,
+    ) -> ImgResult<()> {
+        if self.lf_idx.is_empty() {
+            return Ok(());
+        }
+        let gx = (lg as u32) % fh.num_lf_groups_x;
+        let gy = (lg as u32) / fh.num_lf_groups_x;
+        let mut rects = Vec::with_capacity(self.lf_idx.len());
+        let mut subs = Vec::with_capacity(self.lf_idx.len());
+        for &ci in &self.lf_idx {
+            let r = group_rect(&self.channels[ci], gx, gy, fh.lf_group_dim);
+            rects.push((ci, r.0, r.1));
+            subs.push(Channel::meta(
+                r.2,
+                r.3,
+                self.channels[ci].hshift,
+                self.channels[ci].vshift,
+            ));
+        }
+        let stream_id = (1 + fh.num_lf_groups + lg) as i32;
+        let decoded = self.decode_aux_substream(br, stream_id, subs)?;
+        for ((ci, x0, y0), sub) in rects.into_iter().zip(decoded.iter()) {
+            blit_subchannel(&mut self.channels[ci], sub, x0, y0);
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode_pass_group(
+        &mut self,
+        br: &mut BitReader<'_>,
+        fh: &FrameHeader,
+        pass: usize,
+        g: usize,
+    ) -> ImgResult<()> {
+        let pidx = &self.pass_idx[pass];
+        if pidx.is_empty() {
+            return Ok(());
+        }
+        let gx = (g as u32) % fh.num_groups_x;
+        let gy = (g as u32) / fh.num_groups_x;
+        let mut rects = Vec::with_capacity(pidx.len());
+        let mut subs = Vec::with_capacity(pidx.len());
+        for &ci in pidx {
+            let r = group_rect(&self.channels[ci], gx, gy, fh.group_dim);
+            rects.push((ci, r.0, r.1));
+            subs.push(Channel::meta(
+                r.2,
+                r.3,
+                self.channels[ci].hshift,
+                self.channels[ci].vshift,
+            ));
+        }
+        let stream_id = (1 + 3 * fh.num_lf_groups + 17 + pass * fh.num_groups + g) as i32;
+        let decoded = self.decode_aux_substream(br, stream_id, subs)?;
+        for ((ci, x0, y0), sub) in rects.into_iter().zip(decoded.iter()) {
+            blit_subchannel(&mut self.channels[ci], sub, x0, y0);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> ImgResult<Vec<Channel>> {
+        let budget = self.acct.budget;
+        for tr in self.global_transforms.iter().rev() {
+            apply_inverse_transform(
+                tr,
+                &mut self.channels,
+                self.global_wp,
+                self.bit_depth,
+                budget,
+            )?;
+        }
+        Ok(self.channels)
+    }
+}
+
 /// Decode a complete Modular frame from its TOC-ordered sections, returning the
-/// reconstructed color + extra channels in original image order.
+/// reconstructed color + extra channels and `LfChannelDequantization` (for XYB).
 pub(super) fn decode_modular_frame(
     hdr: &CodestreamHeader,
     fh: &FrameHeader,
     sections: &[&[u8]],
     compressed_bytes: u64,
     budget: &ResourceBudget,
-) -> ImgResult<Vec<Channel>> {
-    let w = hdr.width as usize;
-    let h = hdr.height as usize;
-    let num_color = if hdr.is_gray { 1usize } else { 3usize };
-    let mut channels = Vec::with_capacity(num_color + hdr.extra_channels.len());
-    for _ in 0..num_color {
-        channels.push(Channel::meta(w, h, 0, 0));
-    }
-    for ec in &hdr.extra_channels {
-        let ds = ec.dim_shift;
-        let ew = w.div_ceil(1usize << ds);
-        let eh = h.div_ceil(1usize << ds);
-        channels.push(Channel::meta(ew, eh, ds as i32, ds as i32));
-    }
-
-    // Check total working-set budget for i32 channel planes up front.
-    let mut acct = ModularBudget {
-        budget,
-        compressed_bytes,
-        base_live_bytes: 0,
-        total_alloc_bytes: 0,
-        palette_bytes: 0,
+) -> ImgResult<(Vec<Channel>, [f32; 3])> {
+    let num_color = if !hdr.xyb_encoded && hdr.is_gray {
+        1usize
+    } else {
+        3usize
     };
-    acct.check_live(channel_bytes(&channels)?)?;
-
     let single_section = fh.num_groups == 1 && fh.num_passes == 1;
     let mut single_br = BitReader::new(sections[0]);
 
     // 1. LFGlobal
-    skip_lf_dequant(&mut single_br)?;
-    let has_global_tree = single_br.read_bool()?;
-    let global_tree = if has_global_tree {
-        Some(MaTree::read(&mut single_br, budget)?)
-    } else {
-        None
-    };
-
-    let mut nb_meta = 0usize;
-    let (use_global, global_wp, global_transforms, frame_live_bytes) =
-        read_modular_header(&mut single_br, &mut channels, &mut nb_meta, &mut acct)?;
-
-    // Partition transformed channels into Global / LFGroup / PassGroup (ISO/IEC 18181-1 §F.4).
-    let gdim = fh.group_dim as usize;
-    let mut global_idx = Vec::new();
-    let mut lf_idx = Vec::new();
-    let mut pass_idx: Vec<Vec<usize>> = vec![Vec::new(); fh.num_passes];
-    let mut still_global = true;
-    for (i, ch) in channels.iter().enumerate() {
-        if i < nb_meta || (still_global && ch.w <= gdim && ch.h <= gdim) {
-            global_idx.push(i);
-        } else if ch.hshift >= 3 && ch.vshift >= 3 {
-            still_global = false;
-            lf_idx.push(i);
-        } else {
-            still_global = false;
-            let min_s = ch.hshift.min(ch.vshift).max(0) as u32;
-            let mut placed = false;
-            for (p, pidx) in pass_idx.iter_mut().enumerate().take(fh.num_passes) {
-                if min_s >= fh.min_shift[p] && min_s <= fh.max_shift[p] {
-                    pidx.push(i);
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed {
-                pass_idx[fh.num_passes - 1].push(i);
-            }
-        }
-    }
-
-    // Allocate all transformed channels (already checked per-step in
-    // `read_modular_header`) and record them as live during group substreams.
-    for ch in &mut channels {
-        ch.alloc(budget)?;
-    }
-    acct.base_live_bytes = frame_live_bytes;
-
-    let global_has_px = global_idx
-        .iter()
-        .any(|&i| channels[i].w > 0 && channels[i].h > 0);
-    if global_has_px {
-        let local_tree;
-        let tree = if use_global {
-            global_tree.as_ref().ok_or_else(|| {
-                ImgError::malformed(
-                    "JXL GlobalModular requests missing global MA tree",
-                    Some(single_br.byte_offset() as u64),
-                )
-            })?
-        } else {
-            local_tree = MaTree::read(&mut single_br, budget)?;
-            &local_tree
-        };
-        let ctx = StreamCtx {
-            stream_id: 0,
-            wp: global_wp,
-            tree,
-            budget,
-        };
-        decode_modular_channels(&mut single_br, &mut channels, &global_idx, &ctx)?;
-    }
+    let lf_dequant = read_lf_dequant(&mut single_br)?;
+    let mut state = ModularFrameState::read_global(
+        &mut single_br,
+        hdr,
+        fh,
+        num_color,
+        compressed_bytes,
+        budget,
+    )?;
 
     // 2. LFGroups
-    if !lf_idx.is_empty() {
+    if state.has_lf_channels() {
         for lg in 0..fh.num_lf_groups {
-            let gx = (lg as u32) % fh.num_lf_groups_x;
-            let gy = (lg as u32) / fh.num_lf_groups_x;
-            let mut rects = Vec::with_capacity(lf_idx.len());
-            let mut subs = Vec::with_capacity(lf_idx.len());
-            for &ci in &lf_idx {
-                let r = group_rect(&channels[ci], gx, gy, fh.lf_group_dim);
-                rects.push((ci, r.0, r.1));
-                subs.push(Channel::meta(
-                    r.2,
-                    r.3,
-                    channels[ci].hshift,
-                    channels[ci].vshift,
-                ));
-            }
-            let stream_id = (1 + fh.num_lf_groups + lg) as i32;
-            let decoded = if single_section {
-                decode_substream(
-                    &mut single_br,
-                    stream_id,
-                    subs,
-                    global_tree.as_ref(),
-                    hdr.bits_per_sample,
-                    &mut acct,
-                )?
+            if single_section {
+                state.decode_lf_group(&mut single_br, fh, lg)?;
             } else {
                 let mut br = BitReader::new(sections[1 + lg]);
-                decode_substream(
-                    &mut br,
-                    stream_id,
-                    subs,
-                    global_tree.as_ref(),
-                    hdr.bits_per_sample,
-                    &mut acct,
-                )?
-            };
-            for ((ci, x0, y0), sub) in rects.into_iter().zip(decoded.iter()) {
-                blit_subchannel(&mut channels[ci], sub, x0, y0);
+                state.decode_lf_group(&mut br, fh, lg)?;
             }
         }
     }
 
     // 3. PassGroups (HFGlobal is empty for Modular frames).
     let pass_base_sec = 1 + fh.num_lf_groups + 1;
-    let pass_base_stream = 1 + 3 * fh.num_lf_groups + 17;
-    for (p, pidx) in pass_idx.iter().enumerate() {
-        if pidx.is_empty() {
+    for p in 0..fh.num_passes {
+        if !state.has_pass_channels(p) {
             continue;
         }
         for g in 0..fh.num_groups {
-            let gx = (g as u32) % fh.num_groups_x;
-            let gy = (g as u32) / fh.num_groups_x;
-            let mut rects = Vec::with_capacity(pidx.len());
-            let mut subs = Vec::with_capacity(pidx.len());
-            for &ci in pidx {
-                let r = group_rect(&channels[ci], gx, gy, fh.group_dim);
-                rects.push((ci, r.0, r.1));
-                subs.push(Channel::meta(
-                    r.2,
-                    r.3,
-                    channels[ci].hshift,
-                    channels[ci].vshift,
-                ));
-            }
-            let stream_id = (pass_base_stream + p * fh.num_groups + g) as i32;
-            let decoded = if single_section {
-                decode_substream(
-                    &mut single_br,
-                    stream_id,
-                    subs,
-                    global_tree.as_ref(),
-                    hdr.bits_per_sample,
-                    &mut acct,
-                )?
+            if single_section {
+                state.decode_pass_group(&mut single_br, fh, p, g)?;
             } else {
                 let mut br = BitReader::new(sections[pass_base_sec + p * fh.num_groups + g]);
-                decode_substream(
-                    &mut br,
-                    stream_id,
-                    subs,
-                    global_tree.as_ref(),
-                    hdr.bits_per_sample,
-                    &mut acct,
-                )?
-            };
-            for ((ci, x0, y0), sub) in rects.into_iter().zip(decoded.iter()) {
-                blit_subchannel(&mut channels[ci], sub, x0, y0);
+                state.decode_pass_group(&mut br, fh, p, g)?;
             }
         }
     }
 
     // 4. Inverse global transforms in reverse order.
-    for tr in global_transforms.iter().rev() {
-        apply_inverse_transform(tr, &mut channels, global_wp, hdr.bits_per_sample, budget)?;
-    }
-
-    Ok(channels)
+    Ok((state.finish()?, lf_dequant))
 }

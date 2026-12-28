@@ -568,8 +568,10 @@ fn read_ans_logcount(br: &mut BitReader<'_>) -> ImgResult<u8> {
 struct AliasEntry {
     cutoff: u16,
     right_sym: u16,
-    offset: u16,
+    /// Precomputed `offset.wrapping_sub(cutoff)` for the `pos >= cutoff` branch.
+    offset_adj: u16,
     freq: u16,
+    right_freq: u16,
 }
 
 #[derive(Clone)]
@@ -619,7 +621,8 @@ impl AnsDist {
             for (i, entry) in table.iter_mut().enumerate() {
                 entry.cutoff = 0;
                 entry.right_sym = s as u16;
-                entry.offset = (i as u16) * bucket_size;
+                entry.offset_adj = (i as u16) * bucket_size;
+                entry.right_freq = 4096;
             }
             return Ok(Self {
                 log_bucket_size,
@@ -632,7 +635,8 @@ impl AnsDist {
             let by = bucket_size - table[u].cutoff;
             table[o].cutoff -= by;
             table[u].right_sym = o as u16;
-            table[u].offset = table[o].cutoff;
+            table[u].offset_adj = table[o].cutoff.wrapping_sub(table[u].cutoff);
+            table[u].right_freq = table[o].freq;
             if table[o].cutoff < bucket_size {
                 underfull.push(o);
             } else if table[o].cutoff > bucket_size {
@@ -802,23 +806,18 @@ impl AnsDist {
         Self::from_counts(&counts[..len], log_alpha_size)
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn decode(&self, br: &mut BitReader<'_>, state: &mut u32) -> ImgResult<u32> {
+        use core::hint::select_unpredictable;
         let s = *state;
         let idx = s & 0xFFF;
         let bucket = (idx >> self.log_bucket_size) as usize;
         let pos = (idx & self.bucket_mask) as u16;
         let entry = self.table[bucket];
-        let (sym, offset, freq) = if pos >= entry.cutoff {
-            let rs = entry.right_sym;
-            (
-                rs,
-                entry.offset + pos - entry.cutoff,
-                self.table[rs as usize].freq,
-            )
-        } else {
-            (bucket as u16, pos, entry.freq)
-        };
+        let is_right = pos >= entry.cutoff;
+        let sym = select_unpredictable(is_right, entry.right_sym, bucket as u16);
+        let offset = select_unpredictable(is_right, entry.offset_adj.wrapping_add(pos), pos);
+        let freq = select_unpredictable(is_right, entry.right_freq, entry.freq);
         let mut next = u32::from(freq) * (s >> ANS_LOG_TAB_SIZE) + u32::from(offset);
         if next < (1u32 << 16) {
             next = (next << 16) | br.read_bits(16)?;
@@ -852,6 +851,41 @@ pub(super) struct EntropyCode {
 }
 
 impl EntropyCode {
+    /// Approximate retained heap bytes for cumulative [`ResourceBudget`] tracking.
+    pub(super) fn heap_bytes(&self) -> u64 {
+        let mut total = (self.cluster_map.len() as u64).saturating_add(
+            (self.uint_cfgs.len() as u64)
+                .saturating_mul(core::mem::size_of::<HybridUintConfig>() as u64),
+        );
+        match &self.dists {
+            DistKind::Prefix(v) => {
+                total = total.saturating_add(
+                    (v.len() as u64).saturating_mul(core::mem::size_of::<PrefixCode>() as u64),
+                );
+                for p in v {
+                    total = total
+                        .saturating_add((p.fast.len() as u64).saturating_mul(4))
+                        .saturating_add(
+                            (p.slow.len() as u64)
+                                .saturating_mul(core::mem::size_of::<(u16, u8)>() as u64),
+                        );
+                }
+            }
+            DistKind::Ans(v) => {
+                total = total.saturating_add(
+                    (v.len() as u64).saturating_mul(core::mem::size_of::<AnsDist>() as u64),
+                );
+                for a in v {
+                    total = total.saturating_add(
+                        (a.table.len() as u64)
+                            .saturating_mul(core::mem::size_of::<AliasEntry>() as u64),
+                    );
+                }
+            }
+        }
+        total
+    }
+
     pub(super) fn read(
         br: &mut BitReader<'_>,
         num_contexts: usize,
@@ -873,7 +907,7 @@ impl EntropyCode {
             ));
         }
         let lz77 = if br.read_bool()? {
-            if depth > 0 {
+            if depth > 1 {
                 return Err(ImgError::malformed(
                     "nested LZ77 in JXL cluster map",
                     Some(br.byte_offset() as u64),
@@ -968,7 +1002,7 @@ impl EntropyCode {
     }
 }
 
-fn read_cluster_map(
+pub(super) fn read_cluster_map(
     br: &mut BitReader<'_>,
     num_contexts: usize,
     budget: &ResourceBudget,
@@ -1063,6 +1097,25 @@ impl EntropyReader<'_> {
     }
 
     #[inline]
+    pub(super) fn has_no_lz77(&self) -> bool {
+        self.code.lz77.is_none()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    pub(super) fn read_symbol_no_lz77(
+        &mut self,
+        br: &mut BitReader<'_>,
+        ctx: usize,
+    ) -> ImgResult<u32> {
+        let cluster = self.code.cluster_map[ctx] as usize;
+        let tok = match &self.code.dists {
+            DistKind::Ans(codes) => codes[cluster].decode(br, &mut self.state)?,
+            DistKind::Prefix(codes) => codes[cluster].decode(br)?,
+        };
+        self.code.uint_cfgs[cluster].decode(br, tok)
+    }
+
+    #[inline]
     pub(super) fn read_symbol(&mut self, br: &mut BitReader<'_>, ctx: usize) -> ImgResult<u32> {
         if self.num_to_copy > 0 {
             let sym = if self.window.is_empty() {
@@ -1142,7 +1195,23 @@ pub(super) fn read_permutation(
 ) -> ImgResult<Vec<usize>> {
     let code = EntropyCode::read(br, 8, budget)?;
     let mut reader = code.reader(br, 0, budget)?;
-    let end = reader.read_symbol(br, 0)? as usize;
+    let perm = read_permutation_with_reader(br, &mut reader, size, skip, budget)?;
+    reader.check_final_state(br)?;
+    Ok(perm)
+}
+
+/// Decode one Lehmer-coded permutation from an existing 8-context [`EntropyReader`]
+/// (used for VarDCT `HfPass` coefficient orders, ISO/IEC 18181-1 §G.1.3).
+pub(super) fn read_permutation_with_reader(
+    br: &mut BitReader<'_>,
+    reader: &mut EntropyReader<'_>,
+    size: usize,
+    skip: usize,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<usize>> {
+    let end_ctx =
+        ceil_log2(u32::try_from(size).unwrap_or(u32::MAX).saturating_add(1)).min(7) as usize;
+    let end = reader.read_symbol(br, end_ctx)? as usize;
     if end > size.saturating_sub(skip) {
         return Err(ImgError::malformed(
             "invalid JXL permutation length",
@@ -1152,7 +1221,7 @@ pub(super) fn read_permutation(
     let mut lehmer = try_alloc_filled(size, 0usize, budget)?;
     let mut last = 0u32;
     for (i, slot) in lehmer.iter_mut().enumerate().skip(skip).take(end) {
-        let ctx = 1 + (ceil_log2(last + 1).min(6) as usize);
+        let ctx = ceil_log2(last.saturating_add(1)).min(7) as usize;
         let v = reader.read_symbol(br, ctx)?;
         if v as usize >= size - i {
             return Err(ImgError::malformed(
@@ -1163,8 +1232,6 @@ pub(super) fn read_permutation(
         *slot = v as usize;
         last = v;
     }
-    reader.check_final_state(br)?;
-
     decode_lehmer(&lehmer, budget)
 }
 

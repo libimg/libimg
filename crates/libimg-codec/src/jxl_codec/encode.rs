@@ -13,6 +13,7 @@ use libimg_core::{
 use super::bits::{BitWriter, pack_signed, try_alloc_filled};
 use super::entropy::{EncPrefixCode, HybridUintConfig, write_prefix_entropy_header};
 use super::header::wrap_container;
+use super::icc::write_icc;
 
 const GROUP_SIZE_SHIFT: u32 = 2; // 512x512 groups
 const GROUP_DIM: usize = 128 << GROUP_SIZE_SHIFT;
@@ -48,7 +49,18 @@ fn write_size_header(bw: &mut BitWriter, w: u32, h: u32) -> ImgResult<()> {
     Ok(())
 }
 
-fn write_colour_encoding(bw: &mut BitWriter, spec: &ImageSpec, is_gray: bool) -> ImgResult<()> {
+fn write_colour_encoding(
+    bw: &mut BitWriter,
+    spec: &ImageSpec,
+    is_gray: bool,
+    want_icc: bool,
+) -> ImgResult<()> {
+    if want_icc {
+        bw.write_bool(false); // all_default = false
+        bw.write_bool(true); // want_icc = true
+        bw.write_enum(if is_gray { 1 } else { 0 })?;
+        return Ok(());
+    }
     let prim = match spec.color.primaries {
         Primaries::Srgb => 1u32,
         Primaries::Rec2020 => 9u32,
@@ -96,6 +108,7 @@ fn write_codestream_header(
     bps: u32,
     is_gray: bool,
     has_alpha: bool,
+    budget: &ResourceBudget,
 ) -> ImgResult<()> {
     bw.write_bits(0x0AFF, 16);
     write_size_header(bw, spec.width, spec.height)?;
@@ -133,13 +146,17 @@ fn write_codestream_header(
         }
     }
 
+    let icc = spec.color.icc_profile.as_deref().filter(|p| !p.is_empty());
     bw.write_bool(false); // xyb_encoded = false
-    write_colour_encoding(bw, spec, is_gray)?;
+    write_colour_encoding(bw, spec, is_gray, icc.is_some())?;
     if extra_fields {
         bw.write_bool(true); // ToneMapping.all_default = true
     }
     bw.write_u64_zero(); // extensions = 0
     bw.write_bool(true); // default_transform = true
+    if let Some(profile) = icc {
+        write_icc(bw, profile, budget)?;
+    }
     bw.zero_pad_to_byte();
     Ok(())
 }
@@ -478,8 +495,17 @@ pub fn encode_jxl_with_budget(
     }
 
     let total_sec: usize = sections.iter().map(Vec::len).sum();
-    let mut out = BitWriter::with_capacity(64 + sections.len() * 4 + total_sec);
-    write_codestream_header(&mut out, spec, bps, is_gray, has_alpha)?;
+    let icc_cap = spec.color.icc_profile.as_deref().map_or(0, <[u8]>::len);
+    if icc_cap > 0 {
+        budget.check_metadata_bytes(icc_cap as u64)?;
+    }
+    let out_cap = 64usize
+        .saturating_add(icc_cap)
+        .saturating_add(sections.len().saturating_mul(4))
+        .saturating_add(total_sec);
+    budget.check_alloc_bytes(out_cap as u64)?;
+    let mut out = BitWriter::with_capacity(out_cap);
+    write_codestream_header(&mut out, spec, bps, is_gray, has_alpha, budget)?;
     write_frame_header(&mut out, has_alpha)?;
     if sections.len() > 1 {
         out.write_bool(false); // permuted_toc = false

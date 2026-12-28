@@ -200,51 +200,15 @@ fn bf_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, angle: i32
     let vb = buf[b];
     let mut x = [0i16; L];
     let mut y = [0i16; L];
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // Exact 16-bit split (`pmulhw` + `pmullw` + `paddsw` on baseline SSE2,
-        // avoiding `i32` multiply emulation). For every AV1 `cos128`/`sin128`
-        // angle, `|c| + |s| <= 5794`, so `|ac_h - bs_h| <= 2898` and
-        // `|(d_h << 3) + q| <= 23200 <= i16::MAX`.
-        #[inline(always)]
-        fn mulhi(u: i16, v: i16) -> i16 {
-            ((i32::from(u) * i32::from(v)) >> 16) as i16
-        }
-        let c = cos128(angle) as i16;
-        let s = sin128(angle) as i16;
-        for k in 0..L {
-            let ta = va[k];
-            let tb = vb[k];
-            let ac_h = mulhi(ta, c);
-            let ac_l = ta.wrapping_mul(c) as u16;
-            let bs_h = mulhi(tb, s);
-            let bs_l = tb.wrapping_mul(s) as u16;
-            let xh8 = (ac_h - bs_h) << 3;
-            let xq = (ac_l >> 12) as i16 - (bs_l >> 12) as i16
-                + (((ac_l & 0xfff) as i16 - (bs_l & 0xfff) as i16 + 2048) >> 12);
-            x[k] = xh8.saturating_add(xh8 + xq);
-
-            let as_h = mulhi(ta, s);
-            let as_l = ta.wrapping_mul(s) as u16;
-            let bc_h = mulhi(tb, c);
-            let bc_l = tb.wrapping_mul(c) as u16;
-            let yh8 = (as_h + bc_h) << 3;
-            let yq = (as_l >> 12) as i16
-                + (bc_l >> 12) as i16
-                + (((as_l & 0xfff) as i16 + (bc_l & 0xfff) as i16 + 2048) >> 12);
-            y[k] = yh8.saturating_add(yh8 + yq);
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let c = cos128(angle) as i32;
-        let s = sin128(angle) as i32;
-        for k in 0..L {
-            let ta = i32::from(va[k]);
-            let tb = i32::from(vb[k]);
-            x[k] = ((ta * c - tb * s + 2048) >> 12).clamp(-32768, 32767) as i16;
-            y[k] = ((ta * s + tb * c + 2048) >> 12).clamp(-32768, 32767) as i16;
-        }
+    // Widening `i16 * i16 -> i32` + `clamp(-32768, 32767)` lowers directly to
+    // `punpck{l,h}wd` + `pmaddwd` + `psrad` + `packssdw` on baseline SSE2.
+    let c = i32::from(cos128(angle) as i16);
+    let s = i32::from(sin128(angle) as i16);
+    for k in 0..L {
+        let ta = i32::from(va[k]);
+        let tb = i32::from(vb[k]);
+        x[k] = ((ta * c - tb * s + 2048) >> 12).clamp(-32768, 32767) as i16;
+        y[k] = ((ta * s + tb * c + 2048) >> 12).clamp(-32768, 32767) as i16;
     }
     if flip {
         buf[a] = y;
@@ -253,6 +217,45 @@ fn bf_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, angle: i32
         buf[a] = x;
         buf[b] = y;
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn transpose8x8_i16(m: &[[i16; 8]; 8]) -> [[i16; 8]; 8] {
+    #[inline(always)]
+    fn zip1(a: [i16; 8], b: [i16; 8]) -> ([i16; 8], [i16; 8]) {
+        (
+            [a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]],
+            [a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]],
+        )
+    }
+    #[inline(always)]
+    fn zip2(a: [i16; 8], b: [i16; 8]) -> ([i16; 8], [i16; 8]) {
+        (
+            [a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3]],
+            [a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7]],
+        )
+    }
+    #[inline(always)]
+    fn zip4(a: [i16; 8], b: [i16; 8]) -> ([i16; 8], [i16; 8]) {
+        (
+            [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]],
+            [a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]],
+        )
+    }
+    let (a0, a1) = zip1(m[0], m[1]);
+    let (a2, a3) = zip1(m[2], m[3]);
+    let (a4, a5) = zip1(m[4], m[5]);
+    let (a6, a7) = zip1(m[6], m[7]);
+    let (b0, b1) = zip2(a0, a2);
+    let (b2, b3) = zip2(a1, a3);
+    let (b4, b5) = zip2(a4, a6);
+    let (b6, b7) = zip2(a5, a7);
+    let (c0, c1) = zip4(b0, b4);
+    let (c2, c3) = zip4(b1, b5);
+    let (c4, c5) = zip4(b2, b6);
+    let (c6, c7) = zip4(b3, b7);
+    [c0, c1, c2, c3, c4, c5, c6, c7]
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
@@ -270,7 +273,7 @@ fn hd_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, flip: bool
     buf[j] = d;
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(never))]
 fn idct_cols_r16_add_u8<const L: usize>(
     res: &[i32],
     geom: (usize, usize, usize, usize),
@@ -355,40 +358,142 @@ fn idct_cols_r16_add_u8<const L: usize>(
                 load(7),
                 load(15),
             ];
-            bf_r16_x(&mut b, 8, 15, 60, false);
-            bf_r16_x(&mut b, 9, 14, 28, false);
-            bf_r16_x(&mut b, 10, 13, 44, false);
-            bf_r16_x(&mut b, 11, 12, 12, false);
-            bf_r16_x(&mut b, 4, 7, 56, false);
-            bf_r16_x(&mut b, 5, 6, 24, false);
-            hd_r16_x(&mut b, 8, 9, false);
-            hd_r16_x(&mut b, 10, 11, true);
-            hd_r16_x(&mut b, 12, 13, false);
-            hd_r16_x(&mut b, 14, 15, true);
-            bf_r16_x(&mut b, 0, 1, 32, true);
-            bf_r16_x(&mut b, 2, 3, 48, false);
-            hd_r16_x(&mut b, 4, 5, false);
-            hd_r16_x(&mut b, 6, 7, true);
-            bf_r16_x(&mut b, 14, 9, 48, true);
-            bf_r16_x(&mut b, 13, 10, 112, true);
-            hd_r16_x(&mut b, 0, 3, false);
-            hd_r16_x(&mut b, 1, 2, false);
-            bf_r16_x(&mut b, 6, 5, 32, true);
-            hd_r16_x(&mut b, 8, 11, false);
-            hd_r16_x(&mut b, 9, 10, false);
-            hd_r16_x(&mut b, 12, 15, true);
-            hd_r16_x(&mut b, 13, 14, true);
-            hd_r16_x(&mut b, 0, 7, false);
-            hd_r16_x(&mut b, 1, 6, false);
-            hd_r16_x(&mut b, 2, 5, false);
-            hd_r16_x(&mut b, 3, 4, false);
-            bf_r16_x(&mut b, 13, 10, 32, true);
-            bf_r16_x(&mut b, 12, 11, 32, true);
-            for i in 0..8 {
-                hd_r16_x(&mut b, i, 15 - i, false);
-            }
+            idct16_r16_x(&mut b);
             store(&b);
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct8_r16_x<const L: usize>(b: &mut [[i16; L]; 8]) {
+    bf_r16_x(b, 4, 7, 56, false);
+    bf_r16_x(b, 5, 6, 24, false);
+    bf_r16_x(b, 0, 1, 32, true);
+    bf_r16_x(b, 2, 3, 48, false);
+    hd_r16_x(b, 4, 5, false);
+    hd_r16_x(b, 6, 7, true);
+    hd_r16_x(b, 0, 3, false);
+    hd_r16_x(b, 1, 2, false);
+    bf_r16_x(b, 6, 5, 32, true);
+    hd_r16_x(b, 0, 7, false);
+    hd_r16_x(b, 1, 6, false);
+    hd_r16_x(b, 2, 5, false);
+    hd_r16_x(b, 3, 4, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct16_odd_a_r16_x<const L: usize>(b: &mut [[i16; L]; 8]) {
+    bf_r16_x(b, 0, 7, 60, false);
+    bf_r16_x(b, 1, 6, 28, false);
+    bf_r16_x(b, 2, 5, 44, false);
+    bf_r16_x(b, 3, 4, 12, false);
+    hd_r16_x(b, 0, 1, false);
+    hd_r16_x(b, 2, 3, true);
+    hd_r16_x(b, 4, 5, false);
+    hd_r16_x(b, 6, 7, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct16_odd_b_r16_x<const L: usize>(b: &mut [[i16; L]; 8]) {
+    bf_r16_x(b, 6, 1, 48, true);
+    bf_r16_x(b, 5, 2, 112, true);
+    hd_r16_x(b, 0, 3, false);
+    hd_r16_x(b, 1, 2, false);
+    hd_r16_x(b, 4, 7, true);
+    hd_r16_x(b, 5, 6, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct16_odd_c_r16_x<const L: usize>(b: &mut [[i16; L]; 8]) {
+    // Exact `angle = 32` (`cos = sin = 2896 = 181 * 16`, `flip = true`) via
+    // 16-bit `pmulhw`/`pmullw` so LLVM does not CSE `ta * 2896` and scalarize:
+    // `ta * 181 = (hi << 9) + lo` with `hi = (ta * 23168) >> 16` (`|hi| <= 11584`)
+    // and `lo = (ta * 181) & 511`.
+    for (a, bi) in [(5usize, 2usize), (4usize, 3usize)] {
+        let va = b[a];
+        let vb = b[bi];
+        let mut x = [0i16; L];
+        let mut y = [0i16; L];
+        for k in 0..L {
+            let ha = ((i32::from(va[k]) * 23168) >> 16) as i16;
+            let hb = ((i32::from(vb[k]) * 23168) >> 16) as i16;
+            let la = (va[k].wrapping_mul(181) as u16 & 511) as i16;
+            let lb = (vb[k].wrapping_mul(181) as u16 & 511) as i16;
+            let hd = ha - hb;
+            let hs = ha + hb;
+            let qd = (la - lb + 128) >> 8;
+            let qs = (la + lb + 128) >> 8;
+            x[k] = hd.saturating_add(hd + qd);
+            y[k] = hs.saturating_add(hs + qs);
+        }
+        b[a] = y;
+        b[bi] = x;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct16_r16_x<const L: usize>(b: &mut [[i16; L]; 16]) {
+    // Keep each sub-stage at <= 5 butterflies so LLVM keeps all 8 lanes in XMM
+    // registers and lowers every butterfly to `pmaddwd` + `packssdw`.
+    let ([even, odd], _) = b.as_chunks_mut::<8>() else {
+        return;
+    };
+    idct8_r16_x(even);
+    idct16_odd_a_r16_x(odd);
+    idct16_odd_b_r16_x(odd);
+    idct16_odd_c_r16_x(odd);
+    for i in 0..8 {
+        let e = even[i];
+        let o = odd[7 - i];
+        let mut s = [0i16; L];
+        let mut d = [0i16; L];
+        for k in 0..L {
+            s[k] = e[k].saturating_add(o[k]);
+            d[k] = e[k].saturating_sub(o[k]);
+        }
+        even[i] = s;
+        odd[7 - i] = d;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn idct16_r16_x<const L: usize>(b: &mut [[i16; L]; 16]) {
+    bf_r16_x(b, 8, 15, 60, false);
+    bf_r16_x(b, 9, 14, 28, false);
+    bf_r16_x(b, 10, 13, 44, false);
+    bf_r16_x(b, 11, 12, 12, false);
+    bf_r16_x(b, 4, 7, 56, false);
+    bf_r16_x(b, 5, 6, 24, false);
+    hd_r16_x(b, 8, 9, false);
+    hd_r16_x(b, 10, 11, true);
+    hd_r16_x(b, 12, 13, false);
+    hd_r16_x(b, 14, 15, true);
+    bf_r16_x(b, 0, 1, 32, true);
+    bf_r16_x(b, 2, 3, 48, false);
+    hd_r16_x(b, 4, 5, false);
+    hd_r16_x(b, 6, 7, true);
+    bf_r16_x(b, 14, 9, 48, true);
+    bf_r16_x(b, 13, 10, 112, true);
+    hd_r16_x(b, 0, 3, false);
+    hd_r16_x(b, 1, 2, false);
+    bf_r16_x(b, 6, 5, 32, true);
+    hd_r16_x(b, 8, 11, false);
+    hd_r16_x(b, 9, 10, false);
+    hd_r16_x(b, 12, 15, true);
+    hd_r16_x(b, 13, 14, true);
+    hd_r16_x(b, 0, 7, false);
+    hd_r16_x(b, 1, 6, false);
+    hd_r16_x(b, 2, 5, false);
+    hd_r16_x(b, 3, 4, false);
+    bf_r16_x(b, 13, 10, 32, true);
+    bf_r16_x(b, 12, 11, 32, true);
+    for i in 0..8 {
+        hd_r16_x(b, i, 15 - i, false);
     }
 }
 
@@ -1248,7 +1353,7 @@ pub(super) fn reconstruct(
         return;
     }
 
-    // Direct stack `i16` 4x4 / 8x8 `DCT_DCT` fast path for 8-bit (no `sc.coeffs`/`sc.res` traffic).
+    // Direct stack `i16` 4x4 / 8x8 / 16x16 `DCT_DCT` fast path for 8-bit (no `sc.coeffs`/`sc.res` traffic).
     #[cfg(not(target_arch = "wasm32"))]
     if p.bit_depth == 8
         && p.tx_type == DCT_DCT
@@ -1256,7 +1361,7 @@ pub(super) fn reconstruct(
         && (0..=2048).contains(&p.dc_q)
         && (0..=2048).contains(&p.ac_q)
         && log2_w == log2_h
-        && (log2_w == 2 || log2_w == 3)
+        && (2..=4).contains(&log2_w)
         && let PlaneMut::Eight(dst) = plane
     {
         let dc_q = p.dc_q as u32;
@@ -1264,6 +1369,9 @@ pub(super) fn reconstruct(
         let dst_sub = &mut dst[p.y * p.stride + p.x..];
         let deq = |pos: usize, qv: i32| -> i16 {
             let q = if pos == 0 { dc_q } else { ac_q };
+            if (qv.wrapping_add(15) as u32) <= 30 {
+                return (qv * (q as i32)) as i16;
+            }
             let mag = qv.unsigned_abs().wrapping_mul(q) & 0xFF_FFFF;
             let dq2 = if qv < 0 { -(mag as i32) } else { mag as i32 };
             dq2.clamp(-32768, 32767) as i16
@@ -1297,38 +1405,23 @@ pub(super) fn reconstruct(
                     dr[k] = (i16::from(dr[k]) + r).clamp(0, 255) as u8;
                 }
             }
-        } else {
+        } else if log2_w == 3 {
             const BR8: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
             let mut b = [[0i16; 8]; 8];
             for &(pos_u, qv) in nz {
                 let pos = usize::from(pos_u) & 63;
                 b[BR8[pos & 7]][pos >> 3] = deq(pos, qv);
             }
-            let run8 = |x: &mut [[i16; 8]; 8]| {
-                bf_r16_x(x, 4, 7, 56, false);
-                bf_r16_x(x, 5, 6, 24, false);
-                bf_r16_x(x, 0, 1, 32, true);
-                bf_r16_x(x, 2, 3, 48, false);
-                hd_r16_x(x, 4, 5, false);
-                hd_r16_x(x, 6, 7, true);
-                hd_r16_x(x, 0, 3, false);
-                hd_r16_x(x, 1, 2, false);
-                bf_r16_x(x, 6, 5, 32, true);
-                hd_r16_x(x, 0, 7, false);
-                hd_r16_x(x, 1, 6, false);
-                hd_r16_x(x, 2, 5, false);
-                hd_r16_x(x, 3, 4, false);
-            };
-            run8(&mut b);
+            idct8_r16_x(&mut b);
             // `TX_8X8` has `row_shift == 1`: `(v + 1) >> 1` (exact for all `i16`, incl. `32767`).
-            let mut c = [[0i16; 8]; 8];
-            for (r, &sr) in BR8.iter().enumerate() {
-                for j in 0..8 {
-                    let v = b[j][sr];
-                    c[r][j] = (v >> 1) + (v & 1);
+            for row in &mut b {
+                for v in row.iter_mut() {
+                    *v = (*v >> 1) + (*v & 1);
                 }
             }
-            run8(&mut c);
+            let t = transpose8x8_i16(&b);
+            let mut c = [t[0], t[4], t[2], t[6], t[1], t[5], t[3], t[7]];
+            idct8_r16_x(&mut c);
             for (i, rv) in c.iter().enumerate() {
                 let dr = &mut dst_sub[i * p.stride..i * p.stride + 8];
                 let mut cur = [0u8; 8];
@@ -1338,6 +1431,76 @@ pub(super) fn reconstruct(
                     cur[k] = (i16::from(cur[k]) + r).clamp(0, 255) as u8;
                 }
                 dr.copy_from_slice(&cur);
+            }
+        } else {
+            const BR16: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+            let mut bb = [[[0i16; 8]; 16]; 2];
+            let mut pos_or = 0usize;
+            for &(pos_u, qv) in nz {
+                let pos = usize::from(pos_u) & 255;
+                pos_or |= pos;
+                let r = pos >> 4;
+                bb[r >> 3][BR16[pos & 15]][r & 7] = deq(pos, qv);
+            }
+            let [ref mut b0, ref mut b1] = bb;
+            idct16_r16_x(b0);
+            // `TX_16X16` has `row_shift == 2`: `(v + 2) >> 2` (exact for all `i16`).
+            for row in b0.iter_mut() {
+                for v in row.iter_mut() {
+                    *v = (*v >> 2) + ((*v >> 1) & 1);
+                }
+            }
+            let has_hi = (pos_or & 0x80) != 0;
+            if has_hi {
+                idct16_r16_x(b1);
+                for row in b1.iter_mut() {
+                    for v in row.iter_mut() {
+                        *v = (*v >> 2) + ((*v >> 1) & 1);
+                    }
+                }
+            }
+            for j0 in [0usize, 8usize] {
+                let lo_in = [
+                    b0[j0],
+                    b0[j0 + 1],
+                    b0[j0 + 2],
+                    b0[j0 + 3],
+                    b0[j0 + 4],
+                    b0[j0 + 5],
+                    b0[j0 + 6],
+                    b0[j0 + 7],
+                ];
+                let tl = transpose8x8_i16(&lo_in);
+                let th = if has_hi {
+                    let hi_in = [
+                        b1[j0],
+                        b1[j0 + 1],
+                        b1[j0 + 2],
+                        b1[j0 + 3],
+                        b1[j0 + 4],
+                        b1[j0 + 5],
+                        b1[j0 + 6],
+                        b1[j0 + 7],
+                    ];
+                    transpose8x8_i16(&hi_in)
+                } else {
+                    [[0i16; 8]; 8]
+                };
+                let mut c = [
+                    tl[0], th[0], tl[4], th[4], tl[2], th[2], tl[6], th[6], tl[1], th[1], tl[5],
+                    th[5], tl[3], th[3], tl[7], th[7],
+                ];
+                idct16_r16_x(&mut c);
+                for (i, rv) in c.iter().enumerate() {
+                    let dr = &mut dst_sub[i * p.stride + j0..i * p.stride + j0 + 8];
+                    let mut cur = [0u8; 8];
+                    cur.copy_from_slice(dr);
+                    for k in 0..8 {
+                        let r = rv[k].saturating_add(8) >> 4;
+                        cur[k] = (i16::from(cur[k]) + r).clamp(0, 255) as u8;
+                    }
+                    dr.copy_from_slice(&cur);
+                }
             }
         }
         return;

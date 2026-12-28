@@ -7,7 +7,9 @@
 
 use libimg_core::{ImgError, ImgResult};
 
-use super::huf::{HufDecodeScratch, HufEncodeScratch, huf_compress_bounded, huf_decompress};
+use super::huf::{
+    HufDecodeScratch, HufEncodeScratch, huf_compress_bounded, huf_decompress, huf_decompress_pair,
+};
 use super::{
     BlockClip, ExrChannel, ExrChannelMode, ExrChannelSlot, ExrSampleType, LiveBudget, ONE_F32_NE,
     f16_to_f32_bits, pack_rgba, try_ensure_len,
@@ -383,6 +385,45 @@ pub(super) fn decode_piz_into_rgba(
     scratch: &mut PizDecodeScratch,
     live: &mut LiveBudget<'_>,
 ) -> ImgResult<()> {
+    let (lut_len, huf_src, total_words) = prepare_piz_block(src, clip, scratch, live)?;
+    huf_decompress(
+        huf_src,
+        &mut scratch.words[..total_words],
+        &mut scratch.huf,
+        live,
+    )?;
+    finish_piz_block(channels, mode, clip, lut_len, out, scratch, live)
+}
+
+/// Decompress two independent `PIZ` blocks (e.g. adjacent tiles) on one thread,
+/// interleaving their Huffman decode loops before running inverse Haar + blit.
+pub(super) fn decode_piz_pair_into_rgba(
+    a: (&[u8], BlockClip, &mut PizDecodeScratch),
+    b: (&[u8], BlockClip, &mut PizDecodeScratch),
+    channels: &[ExrChannel<'_>],
+    mode: ExrChannelMode,
+    out: &mut [u8],
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    let (src_a, clip_a, sc_a) = a;
+    let (src_b, clip_b, sc_b) = b;
+    let (lut_a, huf_a, tw_a) = prepare_piz_block(src_a, clip_a, sc_a, live)?;
+    let (lut_b, huf_b, tw_b) = prepare_piz_block(src_b, clip_b, sc_b, live)?;
+    huf_decompress_pair(
+        (huf_a, &mut sc_a.words[..tw_a], &mut sc_a.huf),
+        (huf_b, &mut sc_b.words[..tw_b], &mut sc_b.huf),
+        live,
+    )?;
+    finish_piz_block(channels, mode, clip_a, lut_a, out, sc_a, live)?;
+    finish_piz_block(channels, mode, clip_b, lut_b, out, sc_b, live)
+}
+
+fn prepare_piz_block<'a>(
+    src: &'a [u8],
+    clip: BlockClip,
+    scratch: &mut PizDecodeScratch,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<(usize, &'a [u8], usize)> {
     if src.len() < 4 {
         return Err(ImgError::malformed(
             "truncated OpenEXR PIZ bitmap header",
@@ -435,7 +476,6 @@ pub(super) fn decode_piz_into_rgba(
         }
     }
     debug_assert_eq!(k, lut_len);
-    let max_val = (lut_len - 1) as u16;
 
     let Some(len_bytes) = src.get(pos..pos + 4) else {
         return Err(ImgError::malformed(
@@ -461,8 +501,22 @@ pub(super) fn decode_piz_into_rgba(
 
     let total_words = clip.expected_len / 2;
     live.ensure_len(&mut scratch.words, total_words, 0)?;
+    Ok((lut_len, huf_src, total_words))
+}
+
+fn finish_piz_block(
+    channels: &[ExrChannel<'_>],
+    mode: ExrChannelMode,
+    clip: BlockClip,
+    lut_len: usize,
+    out: &mut [u8],
+    scratch: &mut PizDecodeScratch,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    let max_val = (lut_len - 1) as u16;
+    let total_words = clip.expected_len / 2;
+    let lut = &scratch.lut[..lut_len];
     let words = &mut scratch.words[..total_words];
-    huf_decompress(huf_src, words, &mut scratch.huf, live)?;
 
     // Inverse 2D Haar wavelet only on channels referenced by `mode` (the full
     // Huffman stream is already validated and wavelet/LUT steps are infallible).

@@ -256,6 +256,19 @@ impl<'a> BitReader<'a> {
         Ok(bits)
     }
 
+    /// ISO/IEC 18181-1 §B.2.5 `F16()` decoded to a guaranteed-finite `f32`.
+    pub(super) fn read_f16(&mut self) -> ImgResult<f32> {
+        let h = self.read_f16_bits()?;
+        let sign = u32::from(h >> 15) << 31;
+        let exp = u32::from((h >> 10) & 0x1F);
+        let mant = u32::from(h & 0x03FF);
+        if exp == 0 {
+            let v = (mant as f32) * (1.0 / 16_777_216.0); // 2^-24
+            return Ok(if sign != 0 { -v } else { v });
+        }
+        Ok(f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13)))
+    }
+
     /// ISO/IEC 18181-1 §C.2.3 variable-length `U8()` used in rANS histograms.
     #[inline]
     pub(super) fn read_u8_ans(&mut self) -> ImgResult<u32> {
@@ -381,6 +394,35 @@ impl BitWriter {
 
     pub(super) fn write_u64_zero(&mut self) {
         self.write_bits(0, 2);
+    }
+
+    /// ISO/IEC 18181-1 §B.2.4 `U64()` encoder.
+    pub(super) fn write_u64(&mut self, mut val: u64) {
+        if val == 0 {
+            self.write_bits(0, 2);
+        } else if val <= 16 {
+            self.write_bits(1, 2);
+            self.write_bits((val - 1) as u32, 4);
+        } else if val <= 272 {
+            self.write_bits(2, 2);
+            self.write_bits((val - 17) as u32, 8);
+        } else {
+            self.write_bits(3, 2);
+            self.write_bits((val & 0xFFF) as u32, 12);
+            val >>= 12;
+            let mut shift = 12u32;
+            while val > 0 {
+                self.write_bool(true);
+                if shift == 60 {
+                    self.write_bits((val & 0xF) as u32, 4);
+                    return;
+                }
+                self.write_bits((val & 0xFF) as u32, 8);
+                val >>= 8;
+                shift += 8;
+            }
+            self.write_bool(false);
+        }
     }
 
     pub(super) fn zero_pad_to_byte(&mut self) {

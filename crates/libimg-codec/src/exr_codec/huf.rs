@@ -35,6 +35,7 @@ const BRANCHLESS_SLOW16_MIN: usize = 1_536;
 /// slots and for the `rlc` (`i_max`) pseudo-symbol so the 4x unrolled decode
 /// loop can test all four entries with a single bitwise OR.
 const FAST_SPECIAL: u32 = 1u32 << 31;
+const LEN_SPECIAL: u8 = 1u8 << 7;
 const FAST2_SPECIAL: u64 = 1u64 << 15;
 
 /// Reusable, [`LiveBudget`]-accounted scratch buffers for OpenEXR Huffman decoding.
@@ -49,6 +50,11 @@ pub(super) struct HufDecodeScratch {
     /// for lengths `13..=16`. Each entry is `(sym << 8) | len` (with `FAST_SPECIAL`
     /// set on `rlc`), or `FAST_SPECIAL` for longer/unassigned prefixes.
     fast: Vec<u32>,
+    /// Compact 1-byte-per-entry length mirror of `fast` (`len` in bits `0..=5`,
+    /// `LEN_SPECIAL` on `rlc` or longer/unassigned prefixes) so the serial
+    /// length-dependency chain stays resident in L1D while `fast` symbol loads
+    /// execute off the critical path.
+    fast_len: Vec<u8>,
     /// Optional 12-bit multi-symbol lookup table for short-code-heavy streams
     /// (e.g. DWA AC): bits `0..=5` = total length (`1..=12`),
     /// bits `8..=9` = symbol count (`1..=3`), bits `16..=63` = up to three `u16` symbols,
@@ -258,6 +264,54 @@ fn resolve_special(
     Ok(true)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn slow16_index(lj: u64, slow_end_16: usize) -> usize {
+    let hi16 = (lj >> 48) as usize;
+    if hi16 < slow_end_16 {
+        FAST_SIZE + hi16
+    } else {
+        hi16 >> 4
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn shift_chunk16(chunk: &[u8; 16], new_bo: u32) -> u64 {
+    debug_assert!((1..=63).contains(&new_bo));
+    let w0 = u64::from_be_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]);
+    let w1 = u64::from_be_bytes([
+        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+    ]);
+    w0.wrapping_shl(new_bo) | w1.wrapping_shr(64 - new_bo)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_slow16_special(
+    ctx: &FastDecodeCtx<'_>,
+    tbl: &[u32],
+    slow_end_16: usize,
+    out: &mut [u16],
+    bit_pos: &mut u64,
+    out_pos: &mut usize,
+) -> ImgResult<bool> {
+    let (mut lj, _) = load_lj64(ctx.data, *bit_pos);
+    let mut entry = 0u32;
+    for _ in 0..4 {
+        let e = tbl[slow16_index(lj, slow_end_16)];
+        if (e & FAST_SPECIAL) != 0 {
+            entry = e;
+            break;
+        }
+        out[*out_pos] = (e >> 8) as u16;
+        *out_pos += 1;
+        *bit_pos += u64::from(e & 0x3F);
+        lj = lj.wrapping_shl(e);
+    }
+    resolve_special(ctx, entry & 0x3F, lj, out, bit_pos, out_pos)
+}
+
 #[inline(never)]
 fn decode_fast1_loop(
     ctx: &FastDecodeCtx<'_>,
@@ -268,12 +322,26 @@ fn decode_fast1_loop(
 ) -> ImgResult<()> {
     const SHIFT: usize = 64 - FAST_BITS;
     let data = ctx.data;
-    let fast_bit_limit = ctx.fast_bit_limit;
+    if data.len() < 16 {
+        return Ok(());
+    }
+    let fast_bit_limit = ctx.fast_bit_limit.min(
+        ((data.len() - 16) as u64)
+            .saturating_mul(8)
+            .saturating_add(7),
+    );
     let fast_out_limit = out.len().saturating_sub(3);
     let mut bit_pos = *bit_pos_io;
     let mut out_pos = *out_pos_io;
+    if bit_pos > fast_bit_limit || out_pos >= fast_out_limit {
+        return Ok(());
+    }
+    let (mut lj0, _) = load_lj64(data, bit_pos);
     while bit_pos <= fast_bit_limit && out_pos < fast_out_limit {
-        let (lj0, _) = load_lj64(data, bit_pos);
+        let bp = (bit_pos >> 3) as usize;
+        let Some(chunk) = data.get(bp..).and_then(|s| s.first_chunk::<16>()) else {
+            break;
+        };
         let e0 = fast[(lj0 >> SHIFT) as usize];
         let lj1 = lj0.wrapping_shl(e0);
         let e1 = fast[(lj1 >> SHIFT) as usize];
@@ -282,43 +350,28 @@ fn decode_fast1_loop(
         let lj3 = lj2.wrapping_shl(e2);
         let e3 = fast[(lj3 >> SHIFT) as usize];
         if ((e0 | e1 | e2 | e3) & FAST_SPECIAL) == 0 {
+            // Sum of four lengths `1..=12` is `4..=48`, so `new_bo in 4..=55`.
+            let tot = e0.wrapping_add(e1).wrapping_add(e2).wrapping_add(e3) & 0x3F;
+            let new_bo = ((bit_pos as u32) & 7) + tot;
+            lj0 = shift_chunk16(chunk, new_bo);
+            bit_pos += u64::from(tot);
             let dst = &mut out[out_pos..out_pos + 4];
             dst[0] = (e0 >> 8) as u16;
             dst[1] = (e1 >> 8) as u16;
             dst[2] = (e2 >> 8) as u16;
             dst[3] = (e3 >> 8) as u16;
             out_pos += 4;
-            // Sum of four lengths `<= 12` is `<= 48` (bits 6..7 are zero).
-            bit_pos += u64::from(e0.wrapping_add(e1).wrapping_add(e2).wrapping_add(e3) & 0x3F);
             continue;
         }
-        let mut entry = e0;
-        let mut lj_cur = lj0;
-        if (entry & FAST_SPECIAL) == 0 {
-            out[out_pos] = (entry >> 8) as u16;
-            out_pos += 1;
-            bit_pos += u64::from(entry & 0x3F);
-            entry = e1;
-            lj_cur = lj1;
-            if (entry & FAST_SPECIAL) == 0 {
-                out[out_pos] = (entry >> 8) as u16;
-                out_pos += 1;
-                bit_pos += u64::from(entry & 0x3F);
-                entry = e2;
-                lj_cur = lj2;
-                if (entry & FAST_SPECIAL) == 0 {
-                    out[out_pos] = (entry >> 8) as u16;
-                    out_pos += 1;
-                    bit_pos += u64::from(entry & 0x3F);
-                    entry = e3;
-                    lj_cur = lj3;
-                }
-            }
-        }
-        // At most `3 * 12 = 36` bits consumed so `lj_cur` retains `>= 21 >= 16` valid bits.
-        if !resolve_special(ctx, entry & 0x3F, lj_cur, out, &mut bit_pos, &mut out_pos)? {
+        *bit_pos_io = bit_pos;
+        *out_pos_io = out_pos;
+        let cont = resolve_slow16_special(ctx, fast, 0, out, bit_pos_io, out_pos_io)?;
+        bit_pos = *bit_pos_io;
+        out_pos = *out_pos_io;
+        if !cont || bit_pos > fast_bit_limit {
             break;
         }
+        lj0 = load_lj64(data, bit_pos).0;
     }
     *bit_pos_io = bit_pos;
     *out_pos_io = out_pos;
@@ -329,80 +382,222 @@ fn decode_fast1_loop(
 fn decode_fast_slow16_loop(
     ctx: &FastDecodeCtx<'_>,
     tbl: &[u32],
+    len_tbl: &[u8],
     slow_end_16: usize,
     out: &mut [u16],
     bit_pos_io: &mut u64,
     out_pos_io: &mut usize,
 ) -> ImgResult<()> {
     let data = ctx.data;
-    let fast_bit_limit = ctx.fast_bit_limit;
+    let need = FAST_SIZE + slow_end_16;
+    if data.len() < 16 || tbl.len() < need || len_tbl.len() < need {
+        return Ok(());
+    }
+    let fast_bit_limit = ctx.fast_bit_limit.min(
+        ((data.len() - 16) as u64)
+            .saturating_mul(8)
+            .saturating_add(7),
+    );
     let fast_out_limit = out.len().saturating_sub(3);
     let mut bit_pos = *bit_pos_io;
     let mut out_pos = *out_pos_io;
-    if tbl.len() < FAST_SIZE + slow_end_16 {
+    if bit_pos > fast_bit_limit || out_pos >= fast_out_limit {
         return Ok(());
     }
-    let lookup = |lj: u64| -> u32 {
-        let hi16 = (lj >> 48) as usize;
-        let idx = if hi16 < slow_end_16 {
-            FAST_SIZE + hi16
-        } else {
-            hi16 >> 4
-        };
-        tbl[idx]
-    };
+    let (mut lj0, _) = load_lj64(data, bit_pos);
     while bit_pos <= fast_bit_limit && out_pos < fast_out_limit {
-        let (lj0, bit_off) = load_lj64(data, bit_pos);
-        let e0 = lookup(lj0);
-        let lj1 = lj0.wrapping_shl(e0);
-        let e1 = lookup(lj1);
-        let lj2 = lj1.wrapping_shl(e1);
-        let e2 = lookup(lj2);
-        let lj3 = lj2.wrapping_shl(e2);
-        let e3 = lookup(lj3);
-        let s3 = e0.wrapping_add(e1).wrapping_add(e2) & 0x7F;
-        // `lj3` retains at least 16 valid MSB bits iff `s3 + bit_off <= 48`.
-        let ok4 = s3 + bit_off <= 48;
-        let e3_eff = if ok4 { e3 } else { 0 };
-        if ((e0 | e1 | e2 | e3_eff) & FAST_SPECIAL) == 0 {
+        let bp = (bit_pos >> 3) as usize;
+        let Some(chunk) = data.get(bp..).and_then(|s| s.first_chunk::<16>()) else {
+            break;
+        };
+        let i0 = slow16_index(lj0, slow_end_16);
+        let l0 = len_tbl[i0];
+        let lj1 = lj0.wrapping_shl(u32::from(l0));
+        let i1 = slow16_index(lj1, slow_end_16);
+        let l1 = len_tbl[i1];
+        let lj2 = lj1.wrapping_shl(u32::from(l1));
+        let i2 = slow16_index(lj2, slow_end_16);
+        let l2 = len_tbl[i2];
+        let lj3 = lj2.wrapping_shl(u32::from(l2));
+        let i3 = slow16_index(lj3, slow_end_16);
+        let l3 = len_tbl[i3];
+        let bit_off = (bit_pos as u32) & 7;
+        let s3 = u32::from(l0) + u32::from(l1) + u32::from(l2);
+        // `s3 + bit_off <= 47` keeps `>= 17` valid bits in `lj3` and guarantees
+        // `new_bo = bit_off + s3 + l3_eff` lies in `3..=63` for `shift_chunk16`.
+        let ok4 = s3 + bit_off <= 47;
+        let l3_eff = if ok4 { l3 } else { 0 };
+        if ((l0 | l1 | l2 | l3_eff) & LEN_SPECIAL) == 0 {
+            let tot = s3 + u32::from(l3_eff);
+            lj0 = shift_chunk16(chunk, bit_off + tot);
+            bit_pos += u64::from(tot);
             let dst = &mut out[out_pos..out_pos + 4];
-            dst[0] = (e0 >> 8) as u16;
-            dst[1] = (e1 >> 8) as u16;
-            dst[2] = (e2 >> 8) as u16;
-            dst[3] = (e3 >> 8) as u16;
+            dst[0] = (tbl[i0] >> 8) as u16;
+            dst[1] = (tbl[i1] >> 8) as u16;
+            dst[2] = (tbl[i2] >> 8) as u16;
+            dst[3] = (tbl[i3] >> 8) as u16;
             out_pos += 3 + usize::from(ok4);
-            bit_pos += u64::from(s3 + (e3_eff & 0x3F));
             continue;
         }
-        let mut entry = e0;
-        let mut lj_cur = lj0;
-        if (entry & FAST_SPECIAL) == 0 {
-            out[out_pos] = (entry >> 8) as u16;
-            out_pos += 1;
-            bit_pos += u64::from(entry & 0x3F);
-            entry = e1;
-            lj_cur = lj1;
-            if (entry & FAST_SPECIAL) == 0 {
-                out[out_pos] = (entry >> 8) as u16;
-                out_pos += 1;
-                bit_pos += u64::from(entry & 0x3F);
-                entry = e2;
-                lj_cur = lj2;
-                if (entry & FAST_SPECIAL) == 0 {
-                    out[out_pos] = (entry >> 8) as u16;
-                    out_pos += 1;
-                    bit_pos += u64::from(entry & 0x3F);
-                    entry = e3_eff;
-                    lj_cur = lj3;
-                }
-            }
-        }
-        if !resolve_special(ctx, entry & 0x3F, lj_cur, out, &mut bit_pos, &mut out_pos)? {
+        *bit_pos_io = bit_pos;
+        *out_pos_io = out_pos;
+        let cont = resolve_slow16_special(ctx, tbl, slow_end_16, out, bit_pos_io, out_pos_io)?;
+        bit_pos = *bit_pos_io;
+        out_pos = *out_pos_io;
+        if !cont || bit_pos > fast_bit_limit {
             break;
         }
+        lj0 = load_lj64(data, bit_pos).0;
     }
     *bit_pos_io = bit_pos;
     *out_pos_io = out_pos;
+    Ok(())
+}
+
+struct PairStream<'a> {
+    ctx: &'a FastDecodeCtx<'a>,
+    tbl: &'a [u32],
+    len_tbl: &'a [u8],
+    slow_end_16: usize,
+    out: &'a mut [u16],
+    bit_pos: &'a mut u64,
+    out_pos: &'a mut usize,
+}
+
+/// Interleave two independent `max_len <= 16` Huffman streams on one thread so
+/// out-of-order execution overlaps their serial `len_tbl -> shift -> len_tbl`
+/// dependency chains while both compact `u8` length tables stay in L1D.
+#[inline(never)]
+fn decode_slow16_pair_loop(a: PairStream<'_>, b: PairStream<'_>) -> ImgResult<()> {
+    let (da, db) = (a.ctx.data, b.ctx.data);
+    let (sea, seb) = (a.slow_end_16, b.slow_end_16);
+    if da.len() < 16
+        || db.len() < 16
+        || a.tbl.len() < FAST_SIZE + sea
+        || a.len_tbl.len() < FAST_SIZE + sea
+        || b.tbl.len() < FAST_SIZE + seb
+        || b.len_tbl.len() < FAST_SIZE + seb
+    {
+        return Ok(());
+    }
+    let lim_a = a
+        .ctx
+        .fast_bit_limit
+        .min(((da.len() - 16) as u64).saturating_mul(8).saturating_add(7));
+    let lim_b = b
+        .ctx
+        .fast_bit_limit
+        .min(((db.len() - 16) as u64).saturating_mul(8).saturating_add(7));
+    let olim_a = a.out.len().saturating_sub(3);
+    let olim_b = b.out.len().saturating_sub(3);
+    let (mut bpa, mut opa) = (*a.bit_pos, *a.out_pos);
+    let (mut bpb, mut opb) = (*b.bit_pos, *b.out_pos);
+    if bpa > lim_a || opa >= olim_a || bpb > lim_b || opb >= olim_b {
+        return Ok(());
+    }
+    let (mut lja, _) = load_lj64(da, bpa);
+    let (mut ljb, _) = load_lj64(db, bpb);
+    while bpa <= lim_a && opa < olim_a && bpb <= lim_b && opb < olim_b {
+        let Some(ca) = da
+            .get((bpa >> 3) as usize..)
+            .and_then(|s| s.first_chunk::<16>())
+        else {
+            break;
+        };
+        let Some(cb) = db
+            .get((bpb >> 3) as usize..)
+            .and_then(|s| s.first_chunk::<16>())
+        else {
+            break;
+        };
+        let ia0 = slow16_index(lja, sea);
+        let ib0 = slow16_index(ljb, seb);
+        let la0 = a.len_tbl[ia0];
+        let lb0 = b.len_tbl[ib0];
+        let lja1 = lja.wrapping_shl(u32::from(la0));
+        let ljb1 = ljb.wrapping_shl(u32::from(lb0));
+
+        let ia1 = slow16_index(lja1, sea);
+        let ib1 = slow16_index(ljb1, seb);
+        let la1 = a.len_tbl[ia1];
+        let lb1 = b.len_tbl[ib1];
+        let lja2 = lja1.wrapping_shl(u32::from(la1));
+        let ljb2 = ljb1.wrapping_shl(u32::from(lb1));
+
+        let ia2 = slow16_index(lja2, sea);
+        let ib2 = slow16_index(ljb2, seb);
+        let la2 = a.len_tbl[ia2];
+        let lb2 = b.len_tbl[ib2];
+        let lja3 = lja2.wrapping_shl(u32::from(la2));
+        let ljb3 = ljb2.wrapping_shl(u32::from(lb2));
+
+        let ia3 = slow16_index(lja3, sea);
+        let ib3 = slow16_index(ljb3, seb);
+        let la3 = a.len_tbl[ia3];
+        let lb3 = b.len_tbl[ib3];
+
+        let boa = (bpa as u32) & 7;
+        let bob = (bpb as u32) & 7;
+        let s3a = u32::from(la0) + u32::from(la1) + u32::from(la2);
+        let s3b = u32::from(lb0) + u32::from(lb1) + u32::from(lb2);
+        let ok4a = s3a + boa <= 47;
+        let ok4b = s3b + bob <= 47;
+        let la3e = if ok4a { la3 } else { 0 };
+        let lb3e = if ok4b { lb3 } else { 0 };
+        let spa = (la0 | la1 | la2 | la3e) & LEN_SPECIAL;
+        let spb = (lb0 | lb1 | lb2 | lb3e) & LEN_SPECIAL;
+
+        if spa == 0 {
+            let tota = s3a + u32::from(la3e);
+            lja = shift_chunk16(ca, boa + tota);
+            bpa += u64::from(tota);
+            let dsta = &mut a.out[opa..opa + 4];
+            dsta[0] = (a.tbl[ia0] >> 8) as u16;
+            dsta[1] = (a.tbl[ia1] >> 8) as u16;
+            dsta[2] = (a.tbl[ia2] >> 8) as u16;
+            dsta[3] = (a.tbl[ia3] >> 8) as u16;
+            opa += 3 + usize::from(ok4a);
+        }
+        if spb == 0 {
+            let totb = s3b + u32::from(lb3e);
+            ljb = shift_chunk16(cb, bob + totb);
+            bpb += u64::from(totb);
+            let dstb = &mut b.out[opb..opb + 4];
+            dstb[0] = (b.tbl[ib0] >> 8) as u16;
+            dstb[1] = (b.tbl[ib1] >> 8) as u16;
+            dstb[2] = (b.tbl[ib2] >> 8) as u16;
+            dstb[3] = (b.tbl[ib3] >> 8) as u16;
+            opb += 3 + usize::from(ok4b);
+        }
+        if (spa | spb) != 0 {
+            if spa != 0 {
+                *a.bit_pos = bpa;
+                *a.out_pos = opa;
+                let cont = resolve_slow16_special(a.ctx, a.tbl, sea, a.out, a.bit_pos, a.out_pos)?;
+                bpa = *a.bit_pos;
+                opa = *a.out_pos;
+                if !cont || bpa > lim_a {
+                    break;
+                }
+                lja = load_lj64(da, bpa).0;
+            }
+            if spb != 0 {
+                *b.bit_pos = bpb;
+                *b.out_pos = opb;
+                let cont = resolve_slow16_special(b.ctx, b.tbl, seb, b.out, b.bit_pos, b.out_pos)?;
+                bpb = *b.bit_pos;
+                opb = *b.out_pos;
+                if !cont || bpb > lim_b {
+                    break;
+                }
+                ljb = load_lj64(db, bpb).0;
+            }
+        }
+    }
+    *a.bit_pos = bpa;
+    *a.out_pos = opa;
+    *b.bit_pos = bpb;
+    *b.out_pos = opb;
     Ok(())
 }
 
@@ -545,6 +740,18 @@ fn emit_rle(out: &mut [u16], out_pos: &mut usize, repeat: usize) -> ImgResult<()
     Ok(())
 }
 
+struct PreparedHuf<'a> {
+    data: &'a [u8],
+    n_bits: u64,
+    rlc: u32,
+    table: CanonicalTable,
+    slow_total: usize,
+    slow_end_16: usize,
+    use_slow16: bool,
+    use_fast_len: bool,
+    use_fast2: bool,
+}
+
 /// Decompress an OpenEXR Huffman stream into `out`, validating exact bit
 /// consumption and exact output symbol count.
 pub(super) fn huf_decompress(
@@ -553,9 +760,100 @@ pub(super) fn huf_decompress(
     scratch: &mut HufDecodeScratch,
     live: &mut LiveBudget<'_>,
 ) -> ImgResult<()> {
+    let Some(prep) = huf_prepare(src, out.len(), scratch, live)? else {
+        return Ok(());
+    };
+    huf_finish(&prep, out, scratch, 0, 0)
+}
+
+/// Decompress two independent OpenEXR Huffman streams (e.g. adjacent tiled PIZ
+/// blocks), interleaving their fast loops on one thread when both fit `max_len <= 16`.
+pub(super) fn huf_decompress_pair(
+    a: (&[u8], &mut [u16], &mut HufDecodeScratch),
+    b: (&[u8], &mut [u16], &mut HufDecodeScratch),
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<()> {
+    let (src_a, out_a, sc_a) = a;
+    let (src_b, out_b, sc_b) = b;
+    let pa = huf_prepare(src_a, out_a.len(), sc_a, live)?;
+    let pb = huf_prepare(src_b, out_b.len(), sc_b, live)?;
+    let (mut bpa, mut opa) = (0u64, 0usize);
+    let (mut bpb, mut opb) = (0u64, 0usize);
+    if let (Some(ra), Some(rb)) = (&pa, &pb)
+        && ra.use_fast_len
+        && rb.use_fast_len
+        && !ra.use_fast2
+        && !rb.use_fast2
+        && ra.data.len() >= 16
+        && rb.data.len() >= 16
+        && ra.n_bits >= 72
+        && rb.n_bits >= 72
+    {
+        let ctx_a = FastDecodeCtx {
+            data: ra.data,
+            n_bits: ra.n_bits,
+            fast_bit_limit: ra
+                .n_bits
+                .saturating_sub(72)
+                .min(((ra.data.len() - 9) as u64) * 8),
+            rlc: ra.rlc,
+            table: &ra.table,
+            symbols: &sc_a.symbols[..ra.slow_total],
+            slow16: &sc_a.fast[FAST_SIZE..FAST_SIZE + ra.slow_end_16],
+        };
+        let ctx_b = FastDecodeCtx {
+            data: rb.data,
+            n_bits: rb.n_bits,
+            fast_bit_limit: rb
+                .n_bits
+                .saturating_sub(72)
+                .min(((rb.data.len() - 9) as u64) * 8),
+            rlc: rb.rlc,
+            table: &rb.table,
+            symbols: &sc_b.symbols[..rb.slow_total],
+            slow16: &sc_b.fast[FAST_SIZE..FAST_SIZE + rb.slow_end_16],
+        };
+        let na = FAST_SIZE + ra.slow_end_16;
+        let nb = FAST_SIZE + rb.slow_end_16;
+        decode_slow16_pair_loop(
+            PairStream {
+                ctx: &ctx_a,
+                tbl: &sc_a.fast[..na],
+                len_tbl: &sc_a.fast_len[..na],
+                slow_end_16: ra.slow_end_16,
+                out: out_a,
+                bit_pos: &mut bpa,
+                out_pos: &mut opa,
+            },
+            PairStream {
+                ctx: &ctx_b,
+                tbl: &sc_b.fast[..nb],
+                len_tbl: &sc_b.fast_len[..nb],
+                slow_end_16: rb.slow_end_16,
+                out: out_b,
+                bit_pos: &mut bpb,
+                out_pos: &mut opb,
+            },
+        )?;
+    }
+    if let Some(ra) = pa {
+        huf_finish(&ra, out_a, sc_a, bpa, opa)?;
+    }
+    if let Some(rb) = pb {
+        huf_finish(&rb, out_b, sc_b, bpb, opb)?;
+    }
+    Ok(())
+}
+
+fn huf_prepare<'a>(
+    src: &'a [u8],
+    out_len: usize,
+    scratch: &mut HufDecodeScratch,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<Option<PreparedHuf<'a>>> {
     if src.len() < HUF_HEADER_BYTES {
-        if out.is_empty() {
-            return Ok(());
+        if out_len == 0 {
+            return Ok(None);
         }
         return Err(ImgError::malformed(
             "truncated OpenEXR Huffman header",
@@ -646,8 +944,8 @@ pub(super) fn huf_decompress(
 
     let num_active = scratch.active.len();
     if num_active == 0 {
-        if n_bits == 0 && out.is_empty() {
-            return Ok(());
+        if n_bits == 0 && out_len == 0 {
+            return Ok(None);
         }
         return Err(ImgError::malformed(
             "empty OpenEXR Huffman table for non-empty stream",
@@ -662,6 +960,7 @@ pub(super) fn huf_decompress(
     let mut end_lj = [0u128; MAX_CODE_LEN + 1];
     let mut c = 0u64;
     let mut prev_end_lj = 0u128;
+    let mut is_complete = true;
     let mut max_len = 0usize;
     let mut min_len = MAX_CODE_LEN + 1;
     for len in (1..=MAX_CODE_LEN).rev() {
@@ -684,6 +983,9 @@ pub(super) fn huf_decompress(
                     None,
                 ));
             }
+            if start_lj != prev_end_lj {
+                is_complete = false;
+            }
             let stop_lj = u128::from(end) << shift;
             base_lj[len] = start_lj as u64;
             end_lj[len] = stop_lj;
@@ -696,6 +998,9 @@ pub(super) fn huf_decompress(
         base[len] = c;
         c = end >> 1;
     }
+    if prev_end_lj != (1u128 << 64) {
+        is_complete = false;
+    }
 
     // Use the 12-bit acceleration table when already allocated or when the
     // output is non-trivial and the remaining budget covers both `fast` and
@@ -704,7 +1009,7 @@ pub(super) fn huf_decompress(
     let sym_headroom = (num_active * core::mem::size_of::<u32>()) as u64;
     let use_fast = if scratch.fast.len() >= FAST_SIZE {
         true
-    } else if out.len() >= 128 && live.can_reserve(fast_bytes.saturating_add(sym_headroom)) {
+    } else if out_len >= 128 && live.can_reserve(fast_bytes.saturating_add(sym_headroom)) {
         live.ensure_len(&mut scratch.fast, FAST_SIZE, 0).is_ok()
     } else {
         false
@@ -712,7 +1017,7 @@ pub(super) fn huf_decompress(
 
     // When `max_len <= 16`, all `13..=16`-bit codes live contiguously in `[0, slow_end_16)`.
     let mut slow_end_16 = 0usize;
-    if use_fast && max_len > FAST_BITS && max_len <= 16 && out.len() >= 1024 {
+    if use_fast && max_len > FAST_BITS && max_len <= 16 && out_len >= 1024 {
         for len in (FAST_BITS + 1)..=max_len {
             if count[len] > 0 {
                 slow_end_16 = (end_lj[len] >> 48) as usize;
@@ -752,9 +1057,63 @@ pub(super) fn huf_decompress(
     live.ensure_len(&mut scratch.symbols, slow_total, 0)?;
 
     let rlc = i_max;
+    let mut use_fast_len = false;
     if use_fast {
         let tbl_len = FAST_SIZE + slow_end_16;
-        scratch.fast[..tbl_len].fill(FAST_SPECIAL);
+        let slow_end_12 = if max_len > FAST_BITS {
+            let mut se = 0usize;
+            for len in (FAST_BITS + 1)..=max_len {
+                if count[len] > 0 {
+                    se = ((end_lj[len] + ((1u128 << 52) - 1)) >> 52) as usize;
+                    break;
+                }
+            }
+            se.min(FAST_SIZE)
+        } else {
+            0
+        };
+        if is_complete {
+            scratch.fast[..slow_end_12].fill(FAST_SPECIAL);
+        } else {
+            scratch.fast[..tbl_len].fill(FAST_SPECIAL);
+        }
+        if out_len >= 1024 && (use_slow16 || max_len <= FAST_BITS) {
+            use_fast_len = if scratch.fast_len.len() >= tbl_len {
+                true
+            } else {
+                let extra = tbl_len.saturating_sub(scratch.fast_len.capacity()) as u64;
+                live.can_reserve(extra)
+                    && live
+                        .ensure_len(&mut scratch.fast_len, tbl_len, LEN_SPECIAL)
+                        .is_ok()
+            };
+        }
+        if use_fast_len {
+            let fl = &mut scratch.fast_len[..tbl_len];
+            if is_complete {
+                fl[..slow_end_12].fill(LEN_SPECIAL);
+            } else {
+                fl.fill(LEN_SPECIAL);
+            }
+            for len in min_len..=max_len.min(FAST_BITS) {
+                let cnt = count[len] as usize;
+                if cnt > 0 {
+                    let sh = FAST_BITS - len;
+                    let s = (base[len] as usize) << sh;
+                    fl[s..s + (cnt << sh)].fill(len as u8);
+                }
+            }
+            if use_slow16 {
+                for len in (FAST_BITS + 1)..=max_len.min(16) {
+                    let cnt = count[len] as usize;
+                    if cnt > 0 {
+                        let sh = 16 - len;
+                        let s = FAST_SIZE + ((base[len] as usize) << sh);
+                        fl[s..s + (cnt << sh)].fill(len as u8);
+                    }
+                }
+            }
+        }
         let mut next_code = [0u64; 17];
         next_code[1..=16].copy_from_slice(&base[1..=16]);
         for &packed in &scratch.active {
@@ -766,6 +1125,9 @@ pub(super) fn huf_decompress(
                 let start = code << shift;
                 let span_len = 1usize << shift;
                 let val = if (packed >> 8) == rlc {
+                    if use_fast_len {
+                        scratch.fast_len[start..start + span_len].fill((len as u8) | LEN_SPECIAL);
+                    }
                     packed | FAST_SPECIAL
                 } else {
                     packed
@@ -780,6 +1142,10 @@ pub(super) fn huf_decompress(
                     let start = FAST_SIZE + (code << shift);
                     let span_len = 1usize << shift;
                     let val = if sym == rlc {
+                        if use_fast_len {
+                            scratch.fast_len[start..start + span_len]
+                                .fill((len as u8) | LEN_SPECIAL);
+                        }
                         packed | FAST_SPECIAL
                     } else {
                         packed
@@ -802,7 +1168,7 @@ pub(super) fn huf_decompress(
 
     // Build optional 12-bit double-symbol table when short codes (`<= 6` bits) dominate.
     let mut short_slots = 0usize;
-    if use_fast && min_len <= 6 && out.len() >= 4096 {
+    if use_fast && min_len <= 6 && out_len >= 4096 {
         for (len, &cnt) in count[1..=6].iter().enumerate() {
             short_slots += (cnt as usize) << (FAST_BITS - (len + 1));
         }
@@ -867,9 +1233,33 @@ pub(super) fn huf_decompress(
         use_fast,
     };
 
+    Ok(Some(PreparedHuf {
+        data,
+        n_bits,
+        rlc,
+        table,
+        slow_total,
+        slow_end_16,
+        use_slow16,
+        use_fast_len,
+        use_fast2,
+    }))
+}
+
+fn huf_finish(
+    prep: &PreparedHuf<'_>,
+    out: &mut [u16],
+    scratch: &HufDecodeScratch,
+    mut bit_pos: u64,
+    mut out_pos: usize,
+) -> ImgResult<()> {
+    let data = prep.data;
+    let n_bits = prep.n_bits;
+    let rlc = prep.rlc;
+    let table = &prep.table;
+    let slow_total = prep.slow_total;
+    let slow_end_16 = prep.slow_end_16;
     let out_len = out.len();
-    let mut out_pos = 0usize;
-    let mut bit_pos = 0u64;
 
     if table.use_fast && data.len() >= 9 && n_bits >= 72 {
         let symbols = &scratch.symbols[..slow_total];
@@ -883,15 +1273,25 @@ pub(super) fn huf_decompress(
             n_bits,
             fast_bit_limit,
             rlc,
-            table: &table,
+            table,
             symbols,
             slow16,
         };
-        if use_fast2 && let Ok(fast2) = <&[u64; FAST_SIZE]>::try_from(&scratch.fast2[..FAST_SIZE]) {
+        if prep.use_fast2
+            && let Ok(fast2) = <&[u64; FAST_SIZE]>::try_from(&scratch.fast2[..FAST_SIZE])
+        {
             decode_fast2_loop(&ctx, fast2, out, &mut bit_pos, &mut out_pos)?;
-        } else if use_slow16 && slow_end_16 >= BRANCHLESS_SLOW16_MIN {
-            let tbl = &scratch.fast[..FAST_SIZE + slow_end_16];
-            decode_fast_slow16_loop(&ctx, tbl, slow_end_16, out, &mut bit_pos, &mut out_pos)?;
+        } else if prep.use_slow16 && prep.use_fast_len && slow_end_16 >= BRANCHLESS_SLOW16_MIN {
+            let n = FAST_SIZE + slow_end_16;
+            decode_fast_slow16_loop(
+                &ctx,
+                &scratch.fast[..n],
+                &scratch.fast_len[..n],
+                slow_end_16,
+                out,
+                &mut bit_pos,
+                &mut out_pos,
+            )?;
         } else if let Ok(fast) = <&[u32; FAST_SIZE]>::try_from(&scratch.fast[..FAST_SIZE]) {
             decode_fast1_loop(&ctx, fast, out, &mut bit_pos, &mut out_pos)?;
         }
@@ -914,10 +1314,10 @@ pub(super) fn huf_decompress(
                 }
                 (entry >> 8, l)
             } else {
-                decode_slow(&table, symbols, lj, FAST_BITS + 1, rem)?
+                decode_slow(table, symbols, lj, FAST_BITS + 1, rem)?
             }
         } else {
-            decode_slow(&table, symbols, lj, 1, rem)?
+            decode_slow(table, symbols, lj, 1, rem)?
         };
         bit_pos += u64::from(len);
         if s != rlc {

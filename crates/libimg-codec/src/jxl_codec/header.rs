@@ -12,6 +12,7 @@ use libimg_core::{
 
 use super::bits::{BitReader, try_alloc_cap, try_alloc_filled};
 use super::entropy::read_permutation;
+use super::icc::read_icc;
 
 /// Two-byte bare JPEG XL codestream signature (ISO/IEC 18181-1 §A.1).
 pub const JXL_CODESTREAM_MAGIC: [u8; 2] = [0xFF, 0x0A];
@@ -293,6 +294,73 @@ pub(super) struct ExtraChannelInfo {
     pub(super) dim_shift: u32,
 }
 
+/// ISO/IEC 18181-1 §B.4 `OpsinInverseMatrix` (XYB → linear sRGB and quant biases).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OpsinInverseMatrix {
+    pub(super) inv_mat: [[f32; 3]; 3],
+    pub(super) opsin_biases: [f32; 3],
+    pub(super) quant_biases: [f32; 3],
+    pub(super) quant_bias_numerator: f32,
+}
+
+impl Default for OpsinInverseMatrix {
+    fn default() -> Self {
+        Self {
+            inv_mat: [
+                [11.031_567, -9.866_944, -0.164_623],
+                [-3.254_147_3, 4.418_770_3, -0.164_623],
+                [-3.658_851_4, 2.712_923, 1.945_928_2],
+            ],
+            opsin_biases: [-0.003_793_073_4; 3],
+            quant_biases: [1.0 - 0.054_650_073, 1.0 - 0.070_054_5, 1.0 - 0.049_935_102],
+            quant_bias_numerator: 0.145,
+        }
+    }
+}
+
+/// ISO/IEC 18181-1 §F.2.5 `RestorationFilter` (Gaborish and EPF parameters).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RestorationFilter {
+    pub(super) gab: bool,
+    pub(super) gab_weights: [(f32, f32); 3],
+    pub(super) epf_iters: u32,
+    pub(super) epf_sharp_lut: [f32; 8],
+    pub(super) epf_channel_scale: [f32; 3],
+    pub(super) epf_pass1_zeroflush: f32,
+    pub(super) epf_pass2_zeroflush: f32,
+    pub(super) epf_quant_mul: f32,
+    pub(super) epf_pass0_sigma_scale: f32,
+    pub(super) epf_pass2_sigma_scale: f32,
+    pub(super) epf_border_sad_mul: f32,
+}
+
+impl Default for RestorationFilter {
+    fn default() -> Self {
+        Self {
+            gab: true,
+            gab_weights: [(0.115_169_525, 0.061_248_593); 3],
+            epf_iters: 2,
+            epf_sharp_lut: [
+                0.0,
+                1.0 / 7.0,
+                2.0 / 7.0,
+                3.0 / 7.0,
+                4.0 / 7.0,
+                5.0 / 7.0,
+                6.0 / 7.0,
+                1.0,
+            ],
+            epf_channel_scale: [40.0, 5.0, 3.5],
+            epf_pass1_zeroflush: 0.45,
+            epf_pass2_zeroflush: 0.6,
+            epf_quant_mul: 0.46,
+            epf_pass0_sigma_scale: 0.9,
+            epf_pass2_sigma_scale: 6.5,
+            epf_border_sad_mul: 2.0 / 3.0,
+        }
+    }
+}
+
 /// Parsed ISO/IEC 18181-1 codestream header.
 #[derive(Debug, Clone)]
 pub(super) struct CodestreamHeader {
@@ -301,11 +369,19 @@ pub(super) struct CodestreamHeader {
     pub(super) orientation: Orientation,
     pub(super) bits_per_sample: u32,
     pub(super) xyb_encoded: bool,
+    pub(super) want_icc: bool,
     pub(super) is_gray: bool,
     pub(super) have_preview: bool,
     pub(super) have_animation: bool,
     pub(super) color: ColorInfo,
+    /// ISO/IEC 18181-1 §B.3.6 `ToneMapping::intensity_target` in nits (default `255.0`).
+    pub(super) intensity_target: f32,
+    /// Exact encoding gamma exponent (`gamma_u24 * 1e-7`, e.g. `1/1.8`) when `have_gamma` is set.
+    pub(super) gamma_exp: Option<f32>,
+    /// Whether `xyb_encoded` conversion to the declared output color encoding is supported.
+    pub(super) xyb_target_supported: bool,
     pub(super) extra_channels: Vec<ExtraChannelInfo>,
+    pub(super) opsin: OpsinInverseMatrix,
 }
 
 fn read_size_header(br: &mut BitReader<'_>, budget: &ResourceBudget) -> ImgResult<(u32, u32)> {
@@ -376,9 +452,23 @@ fn read_custom_xy(br: &mut BitReader<'_>) -> ImgResult<()> {
     Ok(())
 }
 
-fn read_colour_encoding(br: &mut BitReader<'_>) -> ImgResult<(bool, bool, ColorInfo)> {
+struct ParsedColourEncoding {
+    want_icc: bool,
+    is_gray: bool,
+    color: ColorInfo,
+    gamma_exp: Option<f32>,
+    xyb_target_supported: bool,
+}
+
+fn read_colour_encoding(br: &mut BitReader<'_>) -> ImgResult<ParsedColourEncoding> {
     if br.read_bool()? {
-        return Ok((false, false, ColorInfo::srgb()));
+        return Ok(ParsedColourEncoding {
+            want_icc: false,
+            is_gray: false,
+            color: ColorInfo::srgb(),
+            gamma_exp: None,
+            xyb_target_supported: true,
+        });
     }
     let want_icc = br.read_bool()?;
     let colour_space = br.read_enum()?; // 0=RGB, 1=Grey, 2=XYB, 3=Unknown
@@ -397,7 +487,14 @@ fn read_colour_encoding(br: &mut BitReader<'_>) -> ImgResult<(bool, bool, ColorI
             cicp: None,
             icc_profile: None,
         };
-        return Ok((true, is_gray, color));
+        return Ok(ParsedColourEncoding {
+            want_icc: true,
+            is_gray,
+            color,
+            gamma_exp: None,
+            // XYB + want_icc converts to canonical sRGB (ColorInfo::srgb(), icc_profile: None).
+            xyb_target_supported: true,
+        });
     }
 
     let mut white_point = 1u32; // D65
@@ -418,6 +515,8 @@ fn read_colour_encoding(br: &mut BitReader<'_>) -> ImgResult<(bool, bool, ColorI
     }
 
     let have_gamma = br.read_bool()?;
+    let mut gamma_exp = None;
+    let mut tf_known = true;
     let (transfer, tf_cicp) = if have_gamma {
         let gamma = br.read_bits(24)?;
         if gamma == 0 {
@@ -427,6 +526,7 @@ fn read_colour_encoding(br: &mut BitReader<'_>) -> ImgResult<(bool, bool, ColorI
             ));
         }
         // ISO/IEC 18181-1 stores 1e7 / gamma (e.g. 4545455 ≈ 1/2.2, 10000000 = linear).
+        gamma_exp = Some((gamma as f32) * 1e-7);
         let tf = if gamma == 10_000_000 {
             TransferFn::Linear
         } else if (4_540_000..=4_550_000).contains(&gamma) {
@@ -441,7 +541,10 @@ fn read_colour_encoding(br: &mut BitReader<'_>) -> ImgResult<(bool, bool, ColorI
         let tf_e = br.read_enum()?;
         match tf_e {
             1 => (TransferFn::Custom(1), 1),
-            2 => (TransferFn::Unspecified, 2),
+            2 => {
+                tf_known = false;
+                (TransferFn::Unspecified, 2)
+            }
             8 => (TransferFn::Linear, 8),
             13 => (TransferFn::Srgb, 13),
             16 => (TransferFn::Pq, 16),
@@ -484,17 +587,24 @@ fn read_colour_encoding(br: &mut BitReader<'_>) -> ImgResult<(bool, bool, ColorI
         None
     };
 
-    Ok((
-        false,
+    let xyb_target_supported = colour_space <= 1
+        && white_point == 1
+        && (is_gray || matches!(prim_enum, 1 | 9 | 11))
+        && tf_known;
+
+    Ok(ParsedColourEncoding {
+        want_icc: false,
         is_gray,
-        ColorInfo {
+        color: ColorInfo {
             primaries,
             transfer,
             alpha: AlphaMode::Straight,
             cicp,
             icc_profile: None,
         },
-    ))
+        gamma_exp,
+        xyb_target_supported,
+    })
 }
 
 fn read_extra_channel(br: &mut BitReader<'_>) -> ImgResult<ExtraChannelInfo> {
@@ -537,15 +647,24 @@ fn read_extra_channel(br: &mut BitReader<'_>) -> ImgResult<ExtraChannelInfo> {
     })
 }
 
-fn skip_transform_data(br: &mut BitReader<'_>, xyb_encoded: bool) -> ImgResult<()> {
+fn read_transform_data(br: &mut BitReader<'_>, xyb_encoded: bool) -> ImgResult<OpsinInverseMatrix> {
+    let mut opsin = OpsinInverseMatrix::default();
     if br.read_bool()? {
-        return Ok(());
+        return Ok(opsin);
     }
     if xyb_encoded && !br.read_bool()? {
-        // OpsinInverseMatrix: 9 + 3 + 3 + 1 = 16 F16 values.
-        for _ in 0..16 {
-            let _ = br.read_f16_bits()?;
+        for row in &mut opsin.inv_mat {
+            for slot in row {
+                *slot = br.read_f16()?;
+            }
         }
+        for slot in &mut opsin.opsin_biases {
+            *slot = br.read_f16()?;
+        }
+        for slot in &mut opsin.quant_biases {
+            *slot = br.read_f16()?;
+        }
+        opsin.quant_bias_numerator = br.read_f16()?;
     }
     let cw_mask = br.read_bits(3)?;
     if (cw_mask & 1) != 0 {
@@ -563,23 +682,13 @@ fn skip_transform_data(br: &mut BitReader<'_>, xyb_encoded: bool) -> ImgResult<(
             let _ = br.read_f16_bits()?;
         }
     }
-    Ok(())
-}
-
-/// Enforce the metadata budget cap on an embedded ISO/IEC 18181-1 §B.3.7 ICC
-/// profile stream (`want_icc`) and fail closed cleanly with `UnsupportedFeature`.
-fn read_embedded_icc(br: &mut BitReader<'_>, budget: &ResourceBudget) -> ImgResult<Arc<[u8]>> {
-    let enc_size = br.read_u64()?;
-    budget.check_metadata_bytes(enc_size)?;
-    Err(ImgError::unsupported(
-        "embedded JXL entropy-coded ICC profile (want_icc) is not supported by the native decoder; configure libimg-plugin-jxl if needed",
-        Some(br.byte_offset() as u64),
-    ))
+    Ok(opsin)
 }
 
 /// Parse the ISO/IEC 18181-1 codestream header, leaving `br` byte-aligned at the first frame.
 pub(super) fn read_codestream_header(
     br: &mut BitReader<'_>,
+    compressed_bytes: u64,
     budget: &ResourceBudget,
 ) -> ImgResult<CodestreamHeader> {
     let sig = br.read_bits(16)?;
@@ -599,6 +708,9 @@ pub(super) fn read_codestream_header(
     let mut want_icc = false;
     let mut is_gray = false;
     let mut color = ColorInfo::srgb();
+    let mut intensity_target = 255.0f32;
+    let mut gamma_exp = None;
+    let mut xyb_target_supported = true;
     let mut extra_channels = Vec::new();
 
     if !br.read_bool()? {
@@ -672,14 +784,23 @@ pub(super) fn read_codestream_header(
         }
 
         xyb_encoded = br.read_bool()?;
-        let (wi, ig, ci) = read_colour_encoding(br)?;
-        want_icc = wi;
-        is_gray = ig;
-        color = ci;
+        let ce = read_colour_encoding(br)?;
+        want_icc = ce.want_icc;
+        is_gray = ce.is_gray;
+        color = ce.color;
+        gamma_exp = ce.gamma_exp;
+        xyb_target_supported = ce.xyb_target_supported;
 
         // ToneMapping (ISO/IEC 18181-1 §B.3.6), present when extra_fields is set.
         if extra_fields && !br.read_bool()? {
-            let _intensity_target = br.read_f16_bits()?;
+            let it = br.read_f16()?;
+            if it <= 0.0 {
+                return Err(ImgError::malformed(
+                    "non-positive JXL ToneMapping intensity_target",
+                    Some(br.byte_offset() as u64),
+                ));
+            }
+            intensity_target = it;
             let _min_nits = br.read_f16_bits()?;
             let _relative_to_max_display = br.read_bool()?;
             let _linear_below = br.read_f16_bits()?;
@@ -687,10 +808,17 @@ pub(super) fn read_codestream_header(
         skip_extensions(br)?;
     }
 
-    skip_transform_data(br, xyb_encoded)?;
+    let opsin = read_transform_data(br, xyb_encoded)?;
 
     if want_icc {
-        color.icc_profile = Some(read_embedded_icc(br, budget)?);
+        let icc = read_icc(br, compressed_bytes, budget)?;
+        if xyb_encoded {
+            // Decoded XYB + want_icc pixels are converted to sRGB (not into the
+            // arbitrary embedded ICC profile), so keep `color` matching the buffer.
+            color = ColorInfo::srgb();
+        } else {
+            color.icc_profile = Some(icc);
+        }
     }
 
     br.zero_pad_to_byte()?;
@@ -701,17 +829,30 @@ pub(super) fn read_codestream_header(
         orientation,
         bits_per_sample,
         xyb_encoded,
+        want_icc,
         is_gray,
         have_preview,
         have_animation,
         color,
+        intensity_target,
+        gamma_exp,
+        xyb_target_supported,
         extra_channels,
+        opsin,
     })
 }
 
-/// Parsed ISO/IEC 18181-1 §F.2 `FrameHeader` (for Modular still frames).
+/// ISO/IEC 18181-1 §F.2 `FrameHeader` flag: skip adaptive LF smoothing.
+pub(super) const FLAG_SKIP_ADAPTIVE_LF_SMOOTHING: u64 = 1 << 7;
+
+/// Parsed ISO/IEC 18181-1 §F.2 `FrameHeader` (for Modular and VarDCT still frames).
 #[derive(Debug, Clone)]
 pub(super) struct FrameHeader {
+    pub(super) is_vardct: bool,
+    pub(super) flags: u64,
+    pub(super) x_qm_scale: u32,
+    pub(super) b_qm_scale: u32,
+    pub(super) restoration: RestorationFilter,
     pub(super) group_dim: u32,
     pub(super) lf_group_dim: u32,
     pub(super) num_groups_x: u32,
@@ -742,8 +883,92 @@ fn read_blending_info(
     Ok(mode)
 }
 
-/// Parse a `FrameHeader` and reject unsupported frame encodings (e.g. VarDCT)
-/// cleanly with `ImgError::UnsupportedFeature`.
+fn finish_frame_header(
+    hdr: &CodestreamHeader,
+    is_vardct: bool,
+    flags: u64,
+    qm_scale: (u32, u32),
+    restoration: RestorationFilter,
+    group_size_shift: u32,
+    passes: (usize, Vec<u32>, Vec<u32>),
+) -> ImgResult<FrameHeader> {
+    let group_dim = 128u32 << group_size_shift;
+    let lf_group_dim = group_dim * 8;
+    let num_groups_x = hdr.width.div_ceil(group_dim);
+    let num_groups_y = hdr.height.div_ceil(group_dim);
+    let num_groups = (num_groups_x as usize)
+        .checked_mul(num_groups_y as usize)
+        .ok_or_else(|| ImgError::overflow("jxl_num_groups", None, None))?;
+    let num_lf_groups_x = hdr.width.div_ceil(lf_group_dim);
+    let num_lf_groups_y = hdr.height.div_ceil(lf_group_dim);
+    let num_lf_groups = (num_lf_groups_x as usize)
+        .checked_mul(num_lf_groups_y as usize)
+        .ok_or_else(|| ImgError::overflow("jxl_num_lf_groups", None, None))?;
+
+    Ok(FrameHeader {
+        is_vardct,
+        flags,
+        x_qm_scale: qm_scale.0,
+        b_qm_scale: qm_scale.1,
+        restoration,
+        group_dim,
+        lf_group_dim,
+        num_groups_x,
+        num_groups_y,
+        num_groups,
+        num_lf_groups_x,
+        num_lf_groups,
+        num_passes: passes.0,
+        max_shift: passes.1,
+        min_shift: passes.2,
+    })
+}
+
+fn read_restoration_filter(
+    br: &mut BitReader<'_>,
+    is_vardct: bool,
+) -> ImgResult<RestorationFilter> {
+    let mut rf = RestorationFilter::default();
+    if br.read_bool()? {
+        return Ok(rf);
+    }
+    rf.gab = br.read_bool()?;
+    if rf.gab && br.read_bool()? {
+        for slot in &mut rf.gab_weights {
+            slot.0 = br.read_f16()?;
+            slot.1 = br.read_f16()?;
+        }
+    }
+    rf.epf_iters = br.read_bits(2)?;
+    if rf.epf_iters > 0 {
+        if br.read_bool()? {
+            for slot in &mut rf.epf_sharp_lut {
+                *slot = br.read_f16()?;
+            }
+        }
+        if br.read_bool()? {
+            for slot in &mut rf.epf_channel_scale {
+                *slot = br.read_f16()?;
+            }
+            rf.epf_pass1_zeroflush = br.read_f16()?;
+            rf.epf_pass2_zeroflush = br.read_f16()?;
+        }
+        if br.read_bool()? {
+            rf.epf_quant_mul = br.read_f16()?;
+            rf.epf_pass0_sigma_scale = br.read_f16()?;
+            rf.epf_pass2_sigma_scale = br.read_f16()?;
+            rf.epf_border_sad_mul = br.read_f16()?;
+        }
+        if !is_vardct {
+            // Modular frame: epf_sigma_for_modular
+            let _ = br.read_f16_bits()?;
+        }
+    }
+    skip_extensions(br)?;
+    Ok(rf)
+}
+
+/// Parse a `FrameHeader` for a single RegularFrame (Modular or VarDCT).
 pub(super) fn read_frame_header(
     br: &mut BitReader<'_>,
     hdr: &CodestreamHeader,
@@ -762,11 +987,20 @@ pub(super) fn read_frame_header(
         ));
     }
     if br.read_bool()? {
-        // all_default implies encoding = VarDCT (0).
-        return Err(ImgError::unsupported(
-            "JXL VarDCT frames are not supported by the native Modular decoder; configure libimg-plugin-jxl for VarDCT",
-            Some(br.byte_offset() as u64),
-        ));
+        // ISO/IEC 18181-1 §F.2: all_default implies RegularFrame, VarDCT,
+        // flags=0, upsampling=1, group_size_shift=1 (256x256), x_qm=3, b_qm=2,
+        // num_passes=1, is_last=true, default RestorationFilter (gab=true, epf=2).
+        budget.check_scans(1)?;
+        let qm = if hdr.xyb_encoded { (3, 2) } else { (2, 2) };
+        return finish_frame_header(
+            hdr,
+            true,
+            0,
+            qm,
+            RestorationFilter::default(),
+            1,
+            (1, vec![2], vec![0]),
+        );
     }
     let frame_type = br.read_bits(2)?;
     if frame_type != 0 {
@@ -775,32 +1009,27 @@ pub(super) fn read_frame_header(
             Some(br.byte_offset() as u64),
         ));
     }
-    let encoding = br.read_bits(1)?;
-    if encoding == 0 {
-        return Err(ImgError::unsupported(
-            "JXL VarDCT frames are not supported by the native Modular decoder; configure libimg-plugin-jxl for VarDCT",
-            Some(br.byte_offset() as u64),
-        ));
-    }
+    let is_vardct = br.read_bits(1)? == 0;
     let flags = br.read_u64()?;
-    if flags != 0 {
+    let allowed_flags = if is_vardct {
+        FLAG_SKIP_ADAPTIVE_LF_SMOOTHING
+    } else {
+        0
+    };
+    if (flags & !allowed_flags) != 0 {
         return Err(ImgError::unsupported(
             format!("unsupported JXL frame flags 0x{flags:x} (noise/patches/splines/lf_frame)"),
             Some(br.byte_offset() as u64),
         ));
     }
-    if hdr.xyb_encoded {
-        return Err(ImgError::unsupported(
-            "XYB-encoded JXL Modular frames are not supported",
-            Some(br.byte_offset() as u64),
-        ));
-    }
-    let do_ycbcr = br.read_bool()?;
-    if do_ycbcr {
-        return Err(ImgError::unsupported(
-            "YCbCr JXL Modular frames are not supported",
-            Some(br.byte_offset() as u64),
-        ));
+    if !hdr.xyb_encoded {
+        let do_ycbcr = br.read_bool()?;
+        if do_ycbcr {
+            return Err(ImgError::unsupported(
+                "YCbCr JXL frames are not supported",
+                Some(br.byte_offset() as u64),
+            ));
+        }
     }
     let upsampling = br.read_u32([(1, 0), (2, 0), (4, 0), (8, 0)])?;
     let mut ec_upsampling = Vec::with_capacity(hdr.extra_channels.len());
@@ -809,17 +1038,20 @@ pub(super) fn read_frame_header(
     }
     if upsampling != 1 || ec_upsampling.iter().any(|&u| u != 1) {
         return Err(ImgError::unsupported(
-            "upsampled JXL Modular frames are not supported",
+            "upsampled JXL frames are not supported",
             Some(br.byte_offset() as u64),
         ));
     }
 
-    let group_size_shift = br.read_bits(2)?;
+    let group_size_shift = if is_vardct { 1 } else { br.read_bits(2)? };
+    let (x_qm_scale, b_qm_scale) = if is_vardct && hdr.xyb_encoded {
+        (br.read_bits(3)?, br.read_bits(3)?)
+    } else {
+        (2, 2)
+    };
     let num_passes = br.read_u32([(1, 0), (2, 0), (3, 0), (4, 3)])? as usize;
     budget.check_scans(num_passes as u32)?;
     let mut shift = vec![0u32; num_passes];
-    let mut downsample = Vec::new();
-    let mut last_pass = Vec::new();
     if num_passes != 1 {
         let num_ds = br.read_u32([(0, 0), (1, 0), (2, 0), (3, 1)])? as usize;
         if num_ds >= num_passes {
@@ -832,10 +1064,10 @@ pub(super) fn read_frame_header(
             *s = br.read_bits(2)?;
         }
         for _ in 0..num_ds {
-            downsample.push(br.read_u32([(1, 0), (2, 0), (4, 0), (8, 0)])?);
+            let _ = br.read_u32([(1, 0), (2, 0), (4, 0), (8, 0)])?;
         }
         for _ in 0..num_ds {
-            last_pass.push(br.read_u32([(0, 0), (1, 0), (2, 0), (0, 3)])?);
+            let _ = br.read_u32([(0, 0), (1, 0), (2, 0), (0, 3)])?;
         }
     }
     // ISO/IEC 18181-1 §F.4.3 / §I.4 pass shift ranges for Modular PassGroups.
@@ -853,7 +1085,6 @@ pub(super) fn read_frame_header(
         }
         prev_max = shift[p].saturating_sub(1);
     }
-    let _ = (downsample, last_pass);
 
     let have_crop = br.read_bool()?;
     if have_crop {
@@ -876,42 +1107,8 @@ pub(super) fn read_frame_header(
     let name_len = br.read_u32([(0, 0), (0, 4), (16, 5), (48, 10)])?;
     br.skip_bits(u64::from(name_len) * 8)?;
 
-    // RestorationFilter (ISO/IEC 18181-1 §F.2.5)
-    let (gab, epf_iters) = if br.read_bool()? {
-        (true, 2u32)
-    } else {
-        let gab = br.read_bool()?;
-        if gab && br.read_bool()? {
-            for _ in 0..6 {
-                let _ = br.read_f16_bits()?;
-            }
-        }
-        let epf_iters = br.read_bits(2)?;
-        if epf_iters > 0 {
-            if !br.read_bool()? {
-                for _ in 0..8 {
-                    let _ = br.read_f16_bits()?;
-                }
-            }
-            if br.read_bool()? {
-                for _ in 0..7 {
-                    let _ = br.read_f16_bits()?;
-                }
-            }
-            if br.read_bool()? {
-                let _ = br.read_f16_bits()?;
-                let _ = br.read_f16_bits()?;
-                let _ = br.read_f16_bits()?;
-                let _ = br.read_f16_bits()?;
-                let _ = br.read_bits(16)?;
-            }
-            // Modular frame: epf_sigma_for_modular
-            let _ = br.read_f16_bits()?;
-        }
-        skip_extensions(br)?;
-        (gab, epf_iters)
-    };
-    if gab || epf_iters != 0 {
+    let restoration = read_restoration_filter(br, is_vardct)?;
+    if !is_vardct && (restoration.gab || restoration.epf_iters != 0) {
         return Err(ImgError::unsupported(
             "JXL Modular frames with Gaborish or EPF restoration filters are not supported",
             Some(br.byte_offset() as u64),
@@ -920,31 +1117,15 @@ pub(super) fn read_frame_header(
 
     skip_extensions(br)?;
 
-    let group_dim = 128u32 << group_size_shift;
-    let lf_group_dim = group_dim * 8;
-    let num_groups_x = hdr.width.div_ceil(group_dim);
-    let num_groups_y = hdr.height.div_ceil(group_dim);
-    let num_groups = (num_groups_x as usize)
-        .checked_mul(num_groups_y as usize)
-        .ok_or_else(|| ImgError::overflow("jxl_num_groups", None, None))?;
-    let num_lf_groups_x = hdr.width.div_ceil(lf_group_dim);
-    let num_lf_groups_y = hdr.height.div_ceil(lf_group_dim);
-    let num_lf_groups = (num_lf_groups_x as usize)
-        .checked_mul(num_lf_groups_y as usize)
-        .ok_or_else(|| ImgError::overflow("jxl_num_lf_groups", None, None))?;
-
-    Ok(FrameHeader {
-        group_dim,
-        lf_group_dim,
-        num_groups_x,
-        num_groups_y,
-        num_groups,
-        num_lf_groups_x,
-        num_lf_groups,
-        num_passes,
-        max_shift,
-        min_shift,
-    })
+    finish_frame_header(
+        hdr,
+        is_vardct,
+        flags,
+        (x_qm_scale, b_qm_scale),
+        restoration,
+        group_size_shift,
+        (num_passes, max_shift, min_shift),
+    )
 }
 
 /// Parse the ISO/IEC 18181-1 §F.3 frame TOC and return byte slices indexed in
@@ -986,9 +1167,9 @@ pub(super) fn read_toc<'a>(
     br.zero_pad_to_byte()?;
 
     let body = br.remaining_aligned_bytes();
-    let mut sections: Vec<&'a [u8]> = try_alloc_filled(num_toc, &[][..], budget)?;
+    let mut raw: Vec<&'a [u8]> = try_alloc_filled(num_toc, &[][..], budget)?;
     let mut off = 0usize;
-    for (i, &len) in lengths.iter().enumerate() {
+    for (slot, &len) in raw.iter_mut().zip(lengths.iter()) {
         let end = off
             .checked_add(len)
             .ok_or_else(|| ImgError::overflow("jxl_toc_offset", None, None))?;
@@ -998,22 +1179,27 @@ pub(super) fn read_toc<'a>(
                 Some((br.byte_offset() + off) as u64),
             ));
         }
-        let dst = match &perm {
-            Some(p) => p[i],
-            None => i,
-        };
-        sections[dst] = &body[off..end];
+        *slot = &body[off..end];
         off = end;
+    }
+    let Some(p) = perm else {
+        return Ok(raw);
+    };
+    let mut sections: Vec<&'a [u8]> = try_alloc_filled(num_toc, &[][..], budget)?;
+    for (i, &src_idx) in p.iter().enumerate() {
+        sections[i] = raw[src_idx];
     }
     Ok(sections)
 }
 
-/// Skip `LfChannelDequantization` at the start of `LFGlobal` (ISO/IEC 18181-1 §F.4.1).
-pub(super) fn skip_lf_dequant(br: &mut BitReader<'_>) -> ImgResult<()> {
-    if !br.read_bool()? {
-        let _ = br.read_f16_bits()?;
-        let _ = br.read_f16_bits()?;
-        let _ = br.read_f16_bits()?;
+/// Parse ISO/IEC 18181-1 §F.4.1 `LfChannelDequantization` (returns `[m_x, m_y, m_b]`).
+pub(super) fn read_lf_dequant(br: &mut BitReader<'_>) -> ImgResult<[f32; 3]> {
+    if br.read_bool()? {
+        return Ok([1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0]);
     }
-    Ok(())
+    Ok([
+        br.read_f16()? * (1.0 / 128.0),
+        br.read_f16()? * (1.0 / 128.0),
+        br.read_f16()? * (1.0 / 128.0),
+    ])
 }

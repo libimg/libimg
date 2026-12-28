@@ -1,25 +1,28 @@
-//! Strict clean-room native JPEG XL (ISO/IEC 18181-1 / 18181-2) Modular codec.
+//! Strict clean-room native JPEG XL (ISO/IEC 18181-1 / 18181-2) codec.
 //!
 //! Supports bare `0xFF 0x0A` codestreams and ISO BMFF `JXL ` containers
 //! (`jxlc`, sequential `jxlp`, `jxll`, `Exif`, `colr` ICC, `xml `, `jumb`),
-//! full `SizeHeader` / `ImageMetadata` / `ColourEncoding` parsing, B1–B10
-//! [`ResourceBudget`] preflight guards, and lossless/near-lossless Modular
-//! frame decoding (RCT, Palette, Squeeze, all 14 predictors including the
-//! self-correcting weighted predictor, MA trees, prefix codes, alias-mapped
-//! rANS, LZ77, multi-group and multi-pass frames, 8- and 16-bit integer
-//! grayscale/RGB with optional alpha) plus lossless Modular encoding.
+//! full `SizeHeader` / `ImageMetadata` / `ColourEncoding` parsing, embedded
+//! entropy-coded `want_icc` ICC profiles (decode and encode, bounded by
+//! [`ResourceBudget::max_metadata_bytes`]), B1–B10 [`ResourceBudget`] preflight
+//! guards, lossless/near-lossless Modular frame decoding (including XYB),
+//! lossy VarDCT + XYB frame decoding (all 27 `AcStrategy` transforms, adaptive
+//! LF smoothing, YToX/YToB CfL, Gaborish, EPF, multi-group/multi-pass, 8- and
+//! 16-bit integer grayscale/RGB with optional alpha), plus lossless Modular
+//! encoding.
 //!
-//! VarDCT (lossy DCT), animated, preview, XYB, YCbCr, floating-point, and
-//! entropy-coded `want_icc` embedded-ICC codestreams fail closed with
-//! [`ImgError::UnsupportedFeature`]. Callers needing VarDCT or full Tier-2
-//! decoding may unregister `"jxl"` and attach `libimg-plugin-jxl` via
-//! `libimg::plugin::register_jxl_plugin`.
+//! Animated, preview, YCbCr, floating-point, noise/patches/splines/LF-frame,
+//! upsampled, cropped, and custom non-default `DequantMatrices` codestreams
+//! fail closed with [`ImgError::UnsupportedFeature`].
 
 mod bits;
 mod encode;
 mod entropy;
 mod header;
+mod icc;
 mod modular;
+mod vardct;
+mod vardct_transform;
 
 use std::sync::Arc;
 
@@ -37,6 +40,7 @@ pub use header::{JXL_CODESTREAM_MAGIC, JXL_CONTAINER_MAGIC};
 use bits::{BitReader, try_alloc_filled};
 use header::{parse_container, read_codestream_header, read_frame_header, read_toc};
 use modular::decode_modular_frame;
+use vardct::{XybTarget, decode_vardct_frame, quantize_sample, xyb_to_encoded_rgb};
 
 /// Encode an interleaved 8- or 16-bit image as lossless Modular JPEG XL using
 /// [`ResourceBudget::default`].
@@ -44,14 +48,15 @@ pub fn encode_jxl(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     encode_jxl_with_budget(spec, data, &ResourceBudget::default())
 }
 
-/// Decode a bare or container-wrapped JPEG XL Modular image with B1–B10
-/// preflight checks enforced against `budget`.
+/// Decode a bare or container-wrapped JPEG XL (Modular or lossy VarDCT/XYB)
+/// image with B1–B10 preflight checks enforced against `budget`.
 pub fn decode_jxl(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::preflight_jxl(src, true, budget)?;
     decode_jxl_preflighted(src, budget, &report)
 }
 
-/// Decode a JPEG XL Modular image after [`preflight::preflight_jxl`] has passed.
+/// Decode a JPEG XL (Modular or lossy VarDCT/XYB) image after
+/// [`preflight::preflight_jxl`] has passed.
 pub(crate) fn decode_jxl_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
@@ -66,7 +71,7 @@ pub(crate) fn decode_jxl_preflighted(
 
     let container = parse_container(src, budget)?;
     let mut br = BitReader::new(&container.codestream);
-    let hdr = read_codestream_header(&mut br, budget)?;
+    let hdr = read_codestream_header(&mut br, src.len() as u64, budget)?;
 
     let (sample_type, bit_depth, is_u16) = match hdr.bits_per_sample {
         8 => (SampleType::U8, BitDepth::B8, false),
@@ -94,6 +99,13 @@ pub(crate) fn decode_jxl_preflighted(
         ));
     }
 
+    if hdr.xyb_encoded && !hdr.xyb_target_supported {
+        return Err(ImgError::unsupported(
+            "unsupported JXL XYB target color encoding (non-D65 white point, custom primaries, or unknown/XYB color space or transfer)",
+            Some(br.byte_offset() as u64),
+        ));
+    }
+
     let layout = match (hdr.is_gray, alpha_ec.is_some()) {
         (true, false) => ChannelLayout::Gray,
         (true, true) => ChannelLayout::GrayAlpha,
@@ -102,13 +114,18 @@ pub(crate) fn decode_jxl_preflighted(
     };
     let format = PixelFormat::new(layout, sample_type, bit_depth, false)?;
     let mut spec = ImageSpec::new(hdr.width, hdr.height, format)?;
-    spec.color = hdr.color.clone();
+    spec.color = if hdr.xyb_encoded && hdr.want_icc {
+        libimg_core::ColorInfo::srgb()
+    } else {
+        hdr.color.clone()
+    };
     spec.color.alpha = match alpha_ec {
         Some((_, ec)) if ec.alpha_associated => AlphaMode::Premultiplied,
         Some(_) => AlphaMode::Straight,
         None => AlphaMode::Opaque,
     };
-    if spec.color.icc_profile.is_none()
+    if !hdr.xyb_encoded
+        && spec.color.icc_profile.is_none()
         && let Some(ref icc) = container.icc
     {
         spec.color.icc_profile = Some(Arc::clone(icc));
@@ -124,51 +141,136 @@ pub(crate) fn decode_jxl_preflighted(
 
     let fh = read_frame_header(&mut br, &hdr, budget)?;
     let sections = read_toc(&mut br, &fh, budget)?;
-    let channels = decode_modular_frame(&hdr, &fh, &sections, src.len() as u64, budget)?;
-
-    let npx = (hdr.width as usize) * (hdr.height as usize);
-    let mut out = try_alloc_filled(out_bytes, 0u8, budget)?;
-    let alpha_idx = alpha_ec.map(|(i, _)| num_color + i);
-    let out_ch = num_color + usize::from(alpha_idx.is_some());
-
-    let mut src_planes: [&[i32]; 4] = [&[]; 4];
-    for (c, slot) in src_planes.iter_mut().enumerate().take(num_color) {
-        if channels[c].data.len() != npx {
-            return Err(ImgError::malformed(
-                "JXL decoded channel length mismatch",
-                None,
-            ));
-        }
-        *slot = &channels[c].data;
-    }
-    if let Some(ai) = alpha_idx {
-        if channels[ai].data.len() != npx {
-            return Err(ImgError::malformed(
-                "JXL decoded alpha length mismatch",
-                None,
-            ));
-        }
-        src_planes[num_color] = &channels[ai].data;
-    }
-
-    if is_u16 {
-        for i in 0..npx {
-            let base = i * out_ch * 2;
-            for (c, plane) in src_planes.iter().enumerate().take(out_ch) {
-                let v = plane[i].clamp(0, 65_535) as u16;
-                let b = v.to_ne_bytes();
-                out[base + c * 2] = b[0];
-                out[base + c * 2 + 1] = b[1];
-            }
-        }
+    let out = if fh.is_vardct {
+        decode_vardct_frame(
+            &hdr,
+            &fh,
+            &sections,
+            alpha_ec.map(|(i, _)| i),
+            out_bytes,
+            src.len() as u64,
+            budget,
+        )?
     } else {
-        for i in 0..npx {
-            let base = i * out_ch;
-            for (c, plane) in src_planes.iter().enumerate().take(out_ch) {
-                out[base + c] = plane[i].clamp(0, 255) as u8;
+        let (channels, lf_dequant) =
+            decode_modular_frame(&hdr, &fh, &sections, src.len() as u64, budget)?;
+        let npx = (hdr.width as usize) * (hdr.height as usize);
+        let mut out = try_alloc_filled(out_bytes, 0u8, budget)?;
+        let frame_color = if hdr.xyb_encoded { 3usize } else { num_color };
+        let alpha_idx = alpha_ec.map(|(i, _)| frame_color + i);
+        let out_ch = num_color + usize::from(alpha_idx.is_some());
+
+        if channels.len() < frame_color {
+            return Err(ImgError::malformed(
+                "JXL decoded channel count mismatch",
+                None,
+            ));
+        }
+
+        if hdr.xyb_encoded {
+            for ch in &channels[..3] {
+                if ch.data.len() != npx {
+                    return Err(ImgError::malformed(
+                        "JXL decoded channel length mismatch",
+                        None,
+                    ));
+                }
+            }
+            let alpha = if let Some(ai) = alpha_idx {
+                let ach = channels.get(ai).ok_or_else(|| {
+                    ImgError::malformed("JXL decoded alpha channel missing", None)
+                })?;
+                if ach.data.len() != npx {
+                    return Err(ImgError::malformed(
+                        "JXL decoded alpha length mismatch",
+                        None,
+                    ));
+                }
+                Some(ach.data.as_slice())
+            } else {
+                None
+            };
+            let target = XybTarget::from_header(&hdr);
+            let max_val = if is_u16 { 65_535.0 } else { 255.0 };
+            let max_i = if is_u16 { 65_535 } else { 255 };
+            // ISO/IEC 18181-1 §F.4 / §E.2: XYB Modular stores color channels as
+            // `[Y, X, B - Y]` (scaled by `LfChannelDequantization` `[m_x, m_y, m_b]`).
+            for i in 0..npx {
+                let cy = channels[0].data[i];
+                let cx = channels[1].data[i];
+                let cb = channels[2].data[i];
+                let xyb = [
+                    (cx as f32) * lf_dequant[0],
+                    (cy as f32) * lf_dequant[1],
+                    ((i64::from(cb) + i64::from(cy)) as f32) * lf_dequant[2],
+                ];
+                let rgb = xyb_to_encoded_rgb(xyb, &hdr.opsin, &target);
+                if is_u16 {
+                    let base = i * out_ch * 2;
+                    for (c, &rv) in rgb.iter().enumerate().take(num_color) {
+                        let v = quantize_sample(rv, max_val) as u16;
+                        out[base + c * 2..base + c * 2 + 2].copy_from_slice(&v.to_ne_bytes());
+                    }
+                    if let Some(ap) = alpha {
+                        let a = ap[i].clamp(0, max_i) as u16;
+                        out[base + num_color * 2..base + num_color * 2 + 2]
+                            .copy_from_slice(&a.to_ne_bytes());
+                    }
+                } else {
+                    let base = i * out_ch;
+                    for (c, &rv) in rgb.iter().enumerate().take(num_color) {
+                        out[base + c] = quantize_sample(rv, max_val) as u8;
+                    }
+                    if let Some(ap) = alpha {
+                        out[base + num_color] = ap[i].clamp(0, max_i) as u8;
+                    }
+                }
+            }
+        } else {
+            let mut src_planes: [&[i32]; 4] = [&[]; 4];
+            for (c, slot) in src_planes.iter_mut().enumerate().take(num_color) {
+                if channels[c].data.len() != npx {
+                    return Err(ImgError::malformed(
+                        "JXL decoded channel length mismatch",
+                        None,
+                    ));
+                }
+                *slot = &channels[c].data;
+            }
+            if let Some(ai) = alpha_idx {
+                let ach = channels.get(ai).ok_or_else(|| {
+                    ImgError::malformed("JXL decoded alpha channel missing", None)
+                })?;
+                if ach.data.len() != npx {
+                    return Err(ImgError::malformed(
+                        "JXL decoded alpha length mismatch",
+                        None,
+                    ));
+                }
+                src_planes[num_color] = &ach.data;
+            }
+
+            if is_u16 {
+                for i in 0..npx {
+                    let base = i * out_ch * 2;
+                    for (c, plane) in src_planes.iter().enumerate().take(out_ch) {
+                        let v = plane[i].clamp(0, 65_535) as u16;
+                        let b = v.to_ne_bytes();
+                        out[base + c * 2] = b[0];
+                        out[base + c * 2 + 1] = b[1];
+                    }
+                }
+            } else {
+                for i in 0..npx {
+                    let base = i * out_ch;
+                    for (c, plane) in src_planes.iter().enumerate().take(out_ch) {
+                        out[base + c] = plane[i].clamp(0, 255) as u8;
+                    }
+                }
             }
         }
-    }
+        out
+    };
 
     let tile_grid = if fh.num_groups > 1 {
         Some((fh.num_groups_x, fh.num_groups_y))

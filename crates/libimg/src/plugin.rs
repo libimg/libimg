@@ -1005,9 +1005,11 @@ pub fn jxl_subprocess_plugin(
 /// [`ImgContext::decode_source`], [`ImgContext::open`], [`ImgContext::decode_bytes_as_id`], and
 /// [`ImgContext::encode_bytes_as_id`].
 ///
-/// When the built-in clean-room `jxl` feature (Modular lossless) is enabled, this replaces the
-/// `CodecOrigin::Builtin` `"jxl"` entry so the Tier-2 plugin handles full JPEG XL (including
-/// VarDCT frames); call `ctx.unregister_codec(JXL_CODEC_ID)` first if a non-builtin entry named
+/// When the built-in clean-room `jxl` feature (Modular + lossy VarDCT/XYB + `want_icc`) is
+/// enabled, this replaces the `CodecOrigin::Builtin` `"jxl"` entry so the Tier-2 plugin handles
+/// remaining single-frame JPEG XL modes (including float, patches/splines/noise, and custom
+/// dequant frames; animated JXL is rejected pre-spawn); call
+/// `ctx.unregister_codec(JXL_CODEC_ID)` first if a non-builtin entry named
 /// `"jxl"` (for example a probe-only data-config descriptor or another plugin) is already
 /// registered.
 pub fn register_jxl_plugin(
