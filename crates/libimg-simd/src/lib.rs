@@ -2928,3 +2928,1046 @@ pub fn av1_decode_txb_sq_u8(
     }
     scalar::av1_decode_txb_sq_u8_dispatch(msac, data, cdfs, scratch, plane, scan, p)
 }
+
+/// Snapshot of a left-aligned MSB-first CRX adaptive Golomb-Rice / JPEG-LS RLE bitstream state.
+///
+/// On entry and exit of [`crx_decode_ll_row`], [`crx_decode_ll_row_pair`], and
+/// [`crx_decode_hp_row`], the top `bits_left` bits of `buf` are valid and the remaining
+/// `64 - bits_left` low bits are zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrxBitState {
+    /// Next unread byte offset in the subband payload slice.
+    pub pos: usize,
+    /// Left-aligned MSB-first 64-bit buffer (`64 - bits_left` low bits zero on entry/exit).
+    pub buf: u64,
+    /// Number of valid bits currently buffered in `buf` (`0..=64`).
+    pub bits_left: u32,
+    /// Adaptive Golomb-Rice parameter (`0..=15`).
+    pub k: u32,
+    /// Previous unsigned zigzag-coded residual (used by LL subbands).
+    pub u: u32,
+    /// JPEG-LS run-length exponent index (`0..=31`).
+    pub sp: u32,
+}
+
+/// One independent CRX LL row stream passed to [`crx_decode_ll_row_pair`].
+pub struct CrxLlRowStream<'a> {
+    /// Subband bitstream bytes.
+    pub src: &'a [u8],
+    /// Mutable bitstream and adaptive Golomb-Rice state.
+    pub state: &'a mut CrxBitState,
+    /// Previous decoded row (empty for row 0, otherwise length `>= out.len()`).
+    pub prev: &'a [i32],
+    /// Output row buffer receiving decoded `i32` samples.
+    pub out: &'a mut [i32],
+}
+
+/// 1D inverse LeGall 5/3 lifting transform with optional left `h[-1]` (`has_left`) and right
+/// `(l, h)` overlap samples, saturating identically to `i64` arithmetic clamped to `i32`.
+///
+/// Does nothing when `out` is empty or `l.len() < out.len().div_ceil(2)`.
+#[inline]
+pub fn crx_inv53_h_i32(l: &[i32], h: &[i32], has_left: bool, out: &mut [i32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::raw_kernels::crx_inv53_h_i32_avx2(l, h, has_left, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::crx_inv53_h_i32(l, h, has_left, out) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::crx_inv53_h_i32(l, h, has_left, out);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::crx_inv53_h_i32(l, h, has_left, out);
+}
+
+/// Vertical even-row inverse LeGall 5/3 update:
+/// `dst[x] = clamp_i32(lo[x] - ((hp[x] + hc[x] + 2) >> 2))` over the minimum shared length.
+#[inline]
+pub fn crx_inv53_v_even_i32(lo: &[i32], hp: &[i32], hc: &[i32], dst: &mut [i32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::raw_kernels::crx_inv53_v_even_i32_avx2(lo, hp, hc, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::crx_inv53_v_even_i32(lo, hp, hc, dst) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::crx_inv53_v_even_i32(lo, hp, hc, dst);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::crx_inv53_v_even_i32(lo, hp, hc, dst);
+}
+
+/// Vertical odd-row inverse LeGall 5/3 predict:
+/// `dst[x] = clamp_i32(hi[x] + ((e0[x] + e1[x]) >> 1))` over the minimum shared length.
+#[inline]
+pub fn crx_inv53_v_odd_i32(hi: &[i32], e0: &[i32], e1: &[i32], dst: &mut [i32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::raw_kernels::crx_inv53_v_odd_i32_avx2(hi, e0, e1, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::crx_inv53_v_odd_i32(hi, e0, e1, dst) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::crx_inv53_v_odd_i32(hi, e0, e1, dst);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::crx_inv53_v_odd_i32(hi, e0, e1, dst);
+}
+
+/// In-place saturating uniform dequantization `row[x] = row[x].saturating_mul(step)`.
+#[inline]
+pub fn crx_dequant_row_i32(row: &mut [i32], step: i32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::raw_kernels::crx_dequant_row_i32_avx2(row, step) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::crx_dequant_row_i32(row, step) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::crx_dequant_row_i32(row, step);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::crx_dequant_row_i32(row, step);
+}
+
+/// In-place saturating per-block QP dequantization:
+/// `row[x] = row[x].saturating_mul(steps[(x >> x_shift).min(steps.len() - 1)])`.
+///
+/// Does nothing when `steps` is empty; `x_shift` is clamped to `0..=31`.
+#[inline]
+pub fn crx_dequant_qp_row_i32(row: &mut [i32], steps: &[i32], x_shift: u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::raw_kernels::crx_dequant_qp_row_i32_avx2(row, steps, x_shift) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::crx_dequant_qp_row_i32(row, steps, x_shift) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::crx_dequant_qp_row_i32(row, steps, x_shift);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::crx_dequant_qp_row_i32(row, steps, x_shift);
+}
+
+/// Clamp `src[..n]` into `0..=max_val` and store as `u16` in `dst[..n]`
+/// (`n = src.len().min(dst.len())`). Returns `true` iff every element of `src[..n]` was
+/// already within `0..=i32::from(max_val)`.
+#[inline]
+pub fn crx_clamp_i32_to_u16(src: &[i32], dst: &mut [u16], max_val: u16) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::raw_kernels::crx_clamp_i32_to_u16_avx2(src, dst, max_val) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::crx_clamp_i32_to_u16(src, dst, max_val) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::crx_clamp_i32_to_u16(src, dst, max_val)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::crx_clamp_i32_to_u16(src, dst, max_val)
+}
+
+/// Decode one CRX LL subband row (`esc = 41`, `esc_bits = 21`, JPEG-LS RLE + 2D MED + adaptive
+/// Golomb-Rice). Pass an empty `prev` slice for row 0 (seeded with `init`). Returns `false` on
+/// invalid state/lengths, truncation, zero-run `> 41`, or run-length overflow past `out.len()`.
+#[inline]
+pub fn crx_decode_ll_row(
+    src: &[u8],
+    st: &mut CrxBitState,
+    prev: &[i32],
+    out: &mut [i32],
+    init: i32,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_x86_avx2_bmi_lzcnt() {
+            // SAFETY: AVX2, BMI1, BMI2, and LZCNT availability checked immediately above.
+            return unsafe {
+                x86_64::raw_kernels::crx_decode_ll_row_bmi2(src, st, prev, out, init)
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::crx_decode_ll_row(src, st, prev, out, init) };
+        }
+    }
+    scalar::crx_decode_ll_row(src, st, prev, out, init)
+}
+
+/// Decode two independent CRX LL subband rows (using 2-way lockstep ILP when both have equal
+/// width and a non-empty previous row). Returns `true` iff both rows decode cleanly.
+#[inline]
+pub fn crx_decode_ll_row_pair(a: CrxLlRowStream<'_>, b: CrxLlRowStream<'_>, init: i32) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_x86_avx2_bmi_lzcnt() {
+            // SAFETY: AVX2, BMI1, BMI2, and LZCNT availability checked immediately above.
+            return unsafe { x86_64::raw_kernels::crx_decode_ll_row_pair_bmi2(a, b, init) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::crx_decode_ll_row_pair(a, b, init) };
+        }
+    }
+    scalar::crx_decode_ll_row_pair(a, b, init)
+}
+
+/// Decode one CRX high-pass (HL/LH/HH) subband row (`esc = 41`, `esc_bits = 21`, JPEG-LS RLE +
+/// adaptive Golomb-Rice). Each byte of `ctx_prev`/`ctx_cur` packs `(k & 0x0F)` in the low nibble
+/// and `0x80` when the corresponding un-dequantized coefficient is non-zero (`0` on zero runs).
+#[inline]
+pub fn crx_decode_hp_row(
+    src: &[u8],
+    st: &mut CrxBitState,
+    ctx_prev: &[u8],
+    ctx_cur: &mut [u8],
+    out: &mut [i32],
+    has_prev: bool,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_x86_avx2_bmi_lzcnt() {
+            // SAFETY: AVX2, BMI1, BMI2, and LZCNT availability checked immediately above.
+            return unsafe {
+                x86_64::raw_kernels::crx_decode_hp_row_bmi2(
+                    src, st, ctx_prev, ctx_cur, out, has_prev,
+                )
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe {
+                aarch64::crx_decode_hp_row(src, st, ctx_prev, ctx_cur, out, has_prev)
+            };
+        }
+    }
+    scalar::crx_decode_hp_row(src, st, ctx_prev, ctx_cur, out, has_prev)
+}
+
+/// Unpack `n = (src.len() / 16).min(dst.len() / 9)` contiguous 16-byte little-endian packets,
+/// each holding 9 LSB-packed 14-bit unsigned samples (`((w >> (14 * i)) & 0x3FFF) as u16`,
+/// Panasonic RW2 V5-14/V7 layout), returning the number of packets unpacked.
+#[inline]
+pub fn rw2_unpack_lsb14_9_u16(src: &[u8], dst: &mut [u16]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::raw_kernels::rw2_unpack_lsb14_9_u16_avx2(src, dst) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::rw2_unpack_lsb14_9_u16(src, dst) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::rw2_unpack_lsb14_9_u16(src, dst)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::rw2_unpack_lsb14_9_u16(src, dst)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod crx_fast {
+    use crate::scalar::{
+        CRX_ESC_ZEROS, CRX_J_TABLE, crx_decode_hp_row_tail, crx_decode_ll_row_tail, crx_mask_buf,
+        crx_med, crx_pk_u64, crx_read_bits_exact, crx_read_gr_slow, crx_read_run_exact,
+        crx_state_valid, crx_zz,
+    };
+    use crate::{CrxBitState, CrxLlRowStream};
+
+    /// Branchless 64-bit MSB-first refill guaranteeing `56 <= *bl <= 63`.
+    ///
+    /// # Safety
+    /// Caller must ensure `*pos + 8` bytes starting at `ptr` are valid for reads and `*bl <= 63`.
+    #[inline(always)]
+    unsafe fn refill_56(ptr: *const u8, pos: &mut usize, buf: &mut u64, bl: &mut u32) {
+        debug_assert!(*bl <= 63);
+        // SAFETY: Caller guarantees `ptr.add(*pos..*pos + 8)` is in bounds; unaligned load.
+        let word = unsafe { u64::from_be(ptr.add(*pos).cast::<u64>().read_unaligned()) };
+        *buf |= word >> *bl;
+        *pos += ((63 - *bl) >> 3) as usize;
+        *bl |= 56;
+    }
+
+    /// Decode a single CRX LL column (plus any RLE run starting at `x`) using exact masked reads.
+    /// Returns `Some((next_x, ended_in_run))` or `None` on malformed/truncated input.
+    #[cold]
+    #[inline(never)]
+    fn ll_step_slow(
+        src: &[u8],
+        st: &mut CrxBitState,
+        prev: &[i32],
+        out: &mut [i32],
+        mut x: usize,
+    ) -> Option<(usize, bool)> {
+        let pw = out.len();
+        st.buf = crx_mask_buf(st.buf, st.bits_left);
+        let (l, t, nw, ne) = if x == 0 {
+            let t0 = prev[0];
+            let ne0 = if pw > 1 { prev[1] } else { t0 };
+            (t0, t0, t0, ne0)
+        } else {
+            let l = out[x - 1];
+            let t = prev[x];
+            let nw = prev[x - 1];
+            let ne = if x + 1 < pw { prev[x + 1] } else { t };
+            let mix = u64::from(st.u >> 1) + u64::from(t.abs_diff(nw));
+            st.k = crx_pk_u64(st.k, mix);
+            (l, t, nw, ne)
+        };
+        let run = if l == t && t == ne && x + 1 < pw {
+            crx_read_run_exact(
+                src,
+                &mut st.pos,
+                &mut st.buf,
+                &mut st.bits_left,
+                x,
+                pw,
+                &mut st.sp,
+            )?
+        } else {
+            0
+        };
+        let pr = if run > 0 {
+            out[x..x + run].fill(l);
+            x += run;
+            if x >= pw {
+                return Some((pw, true));
+            }
+            prev[x]
+        } else {
+            crx_med(l, t, nw)
+        };
+        let u = crx_read_gr_slow(src, &mut st.pos, &mut st.buf, &mut st.bits_left, st.k)?;
+        st.u = u;
+        out[x] = pr.saturating_add(crx_zz(u));
+        Some((x + 1, false))
+    }
+
+    #[inline(always)]
+    fn ll_row_from(
+        src: &[u8],
+        st: &mut CrxBitState,
+        prev: &[i32],
+        out: &mut [i32],
+        init: i32,
+        mut x: usize,
+    ) -> bool {
+        let pw = out.len();
+        if src.len() < 8 || pw < 2 {
+            return crx_decode_ll_row_tail(src, st, Some(prev), out, init, x);
+        }
+        let safe_end = src.len() - 8;
+        let lim = pw - 1;
+        let sp_ptr = src.as_ptr();
+        let pp = prev.as_ptr();
+
+        let mut pos = st.pos;
+        let mut bl = st.bits_left;
+        let mut buf = crx_mask_buf(st.buf, bl);
+        let mut k = st.k;
+        let mut u = st.u;
+        let mut sp = st.sp;
+
+        if bl < 56 && pos <= safe_end {
+            // SAFETY: `pos <= safe_end == src.len() - 8` and `bl < 56 <= 63`.
+            unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+        }
+
+        if x == 0 {
+            let t0 = prev[0];
+            let ne0 = prev[1];
+            if t0 != ne0 && bl >= 56 && pos <= safe_end {
+                let z = buf.leading_zeros();
+                if z < CRX_ESC_ZEROS {
+                    let s = buf << z;
+                    let u_hi = (s >> (63 - k)) as u32;
+                    u = (z.wrapping_sub(1) << k).wrapping_add(u_hi);
+                    let need = z + 1 + k;
+                    buf <<= need;
+                    bl -= need;
+                    // SAFETY: `pos <= safe_end` and `need >= 1` ensures `bl <= 63`.
+                    unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+                    out[0] = t0.saturating_add(crx_zz(u));
+                    x = 1;
+                }
+            }
+            if x == 0 {
+                let mut tmp = CrxBitState {
+                    pos,
+                    buf,
+                    bits_left: bl,
+                    k,
+                    u,
+                    sp,
+                };
+                let Some((nx, ended)) = ll_step_slow(src, &mut tmp, prev, out, 0) else {
+                    return false;
+                };
+                if ended {
+                    *st = tmp;
+                    return true;
+                }
+                (pos, buf, bl, k, u, sp, x) =
+                    (tmp.pos, tmp.buf, tmp.bits_left, tmp.k, tmp.u, tmp.sp, nx);
+                if bl < 56 && pos <= safe_end {
+                    // SAFETY: `pos <= safe_end` and `bl < 56 <= 63`.
+                    unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+                }
+            }
+        }
+
+        let mut op = out.as_mut_ptr();
+        if x < lim && pos <= safe_end && bl >= 56 {
+            // SAFETY: `1 <= x < lim == pw - 1`, `prev.len() >= pw`, `out.len() == pw`.
+            let (mut l, mut nw, mut t) = unsafe { (*op.add(x - 1), *pp.add(x - 1), *pp.add(x)) };
+            while x < lim && pos <= safe_end {
+                // SAFETY: `x < pw - 1`, so `x + 1 < pw <= prev.len()`.
+                let ne = unsafe { *pp.add(x + 1) };
+                let z = buf.leading_zeros();
+                if (t == ne && l == t) || z >= CRX_ESC_ZEROS {
+                    let mut tmp = CrxBitState {
+                        pos,
+                        buf,
+                        bits_left: bl,
+                        k,
+                        u,
+                        sp,
+                    };
+                    let Some((nx, ended)) = ll_step_slow(src, &mut tmp, prev, out, x) else {
+                        return false;
+                    };
+                    if ended {
+                        *st = tmp;
+                        return true;
+                    }
+                    (pos, buf, bl, k, u, sp, x) =
+                        (tmp.pos, tmp.buf, tmp.bits_left, tmp.k, tmp.u, tmp.sp, nx);
+                    op = out.as_mut_ptr();
+                    if x >= lim || pos > safe_end {
+                        break;
+                    }
+                    if bl < 56 {
+                        // SAFETY: `pos <= safe_end` and `bl < 56 <= 63`.
+                        unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+                    }
+                    // SAFETY: `1 <= x < pw - 1`.
+                    unsafe {
+                        l = *op.add(x - 1);
+                        nw = *pp.add(x - 1);
+                        t = *pp.add(x);
+                    }
+                    continue;
+                }
+                let mix = u64::from(u >> 1) + u64::from(t.abs_diff(nw));
+                k = crx_pk_u64(k, mix);
+                let s = buf << z;
+                let u_hi = (s >> (63 - k)) as u32;
+                u = (z.wrapping_sub(1) << k).wrapping_add(u_hi);
+                let need = z + 1 + k;
+                buf <<= need;
+                bl -= need;
+                // SAFETY: `pos <= safe_end`, `bl` was `>= 56`, `1 <= need <= 56` so `bl <= 63`.
+                unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+                let pr = crx_med(l, t, nw);
+                l = pr.saturating_add(crx_zz(u));
+                // SAFETY: `x < pw == out.len()`.
+                unsafe { *op.add(x) = l };
+                nw = t;
+                t = ne;
+                x += 1;
+            }
+        }
+
+        // Fast final column `x == pw - 1` (never enters RLE).
+        if x == lim && bl >= 56 && pos <= safe_end {
+            let z = buf.leading_zeros();
+            if z < CRX_ESC_ZEROS {
+                // SAFETY: `1 <= lim == pw - 1 < pw`.
+                let (l, nw, t) = unsafe { (*op.add(lim - 1), *pp.add(lim - 1), *pp.add(lim)) };
+                let mix = u64::from(u >> 1) + u64::from(t.abs_diff(nw));
+                k = crx_pk_u64(k, mix);
+                let s = buf << z;
+                let u_hi = (s >> (63 - k)) as u32;
+                u = (z.wrapping_sub(1) << k).wrapping_add(u_hi);
+                let need = z + 1 + k;
+                buf <<= need;
+                bl -= need;
+                // SAFETY: `lim < pw == out.len()`.
+                unsafe { *op.add(lim) = crx_med(l, t, nw).saturating_add(crx_zz(u)) };
+                k = crx_pk_u64(k, u64::from(u));
+                *st = CrxBitState {
+                    pos,
+                    buf: crx_mask_buf(buf, bl),
+                    bits_left: bl,
+                    k,
+                    u,
+                    sp,
+                };
+                return true;
+            }
+        }
+
+        *st = CrxBitState {
+            pos,
+            buf: crx_mask_buf(buf, bl),
+            bits_left: bl,
+            k,
+            u,
+            sp,
+        };
+        crx_decode_ll_row_tail(src, st, Some(prev), out, init, x)
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_ll_row(
+        src: &[u8],
+        st: &mut CrxBitState,
+        prev: &[i32],
+        out: &mut [i32],
+        init: i32,
+    ) -> bool {
+        let pw = out.len();
+        if !crx_state_valid(src, st) || (!prev.is_empty() && prev.len() < pw) {
+            return false;
+        }
+        if prev.is_empty() {
+            return crx_decode_ll_row_tail(src, st, None, out, init, 0);
+        }
+        ll_row_from(src, st, &prev[..pw], out, init, 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_ll_row_pair(
+        a: CrxLlRowStream<'_>,
+        b: CrxLlRowStream<'_>,
+        init: i32,
+    ) -> bool {
+        let pw = a.out.len();
+        if pw != b.out.len()
+            || pw < 4
+            || a.prev.len() < pw
+            || b.prev.len() < pw
+            || a.src.len() < 8
+            || b.src.len() < 8
+            || !crx_state_valid(a.src, a.state)
+            || !crx_state_valid(b.src, b.state)
+        {
+            return decode_ll_row(a.src, a.state, a.prev, a.out, init)
+                && decode_ll_row(b.src, b.state, b.prev, b.out, init);
+        }
+        let prev0 = &a.prev[..pw];
+        let prev1 = &b.prev[..pw];
+        let Some((mut x0, mut end0)) = ll_step_slow(a.src, a.state, prev0, a.out, 0) else {
+            return false;
+        };
+        let Some((mut x1, mut end1)) = ll_step_slow(b.src, b.state, prev1, b.out, 0) else {
+            return false;
+        };
+
+        let lim = pw - 1;
+        let safe0 = a.src.len() - 8;
+        let safe1 = b.src.len() - 8;
+        let (sp0, pp0, mut op0) = (a.src.as_ptr(), prev0.as_ptr(), a.out.as_mut_ptr());
+        let (sp1, pp1, mut op1) = (b.src.as_ptr(), prev1.as_ptr(), b.out.as_mut_ptr());
+
+        let (mut pos0, mut buf0, mut bl0, mut k0, mut u0, mut r0) = (
+            a.state.pos,
+            a.state.buf,
+            a.state.bits_left,
+            a.state.k,
+            a.state.u,
+            a.state.sp,
+        );
+        let (mut pos1, mut buf1, mut bl1, mut k1, mut u1, mut r1) = (
+            b.state.pos,
+            b.state.buf,
+            b.state.bits_left,
+            b.state.k,
+            b.state.u,
+            b.state.sp,
+        );
+
+        if bl0 < 56 && pos0 <= safe0 {
+            // SAFETY: `pos0 <= safe0 == a.src.len() - 8` and `bl0 < 56 <= 63`.
+            unsafe { refill_56(sp0, &mut pos0, &mut buf0, &mut bl0) };
+        }
+        if bl1 < 56 && pos1 <= safe1 {
+            // SAFETY: `pos1 <= safe1 == b.src.len() - 8` and `bl1 < 56 <= 63`.
+            unsafe { refill_56(sp1, &mut pos1, &mut buf1, &mut bl1) };
+        }
+
+        if x0 < lim && x1 < lim && pos0 <= safe0 && pos1 <= safe1 && bl0 >= 56 && bl1 >= 56 {
+            // SAFETY: `1 <= x0, x1 < lim == pw - 1`.
+            let (mut l0, mut nw0, mut t0) =
+                unsafe { (*op0.add(x0 - 1), *pp0.add(x0 - 1), *pp0.add(x0)) };
+            // SAFETY: `1 <= x1 < lim == pw - 1`.
+            let (mut l1, mut nw1, mut t1) =
+                unsafe { (*op1.add(x1 - 1), *pp1.add(x1 - 1), *pp1.add(x1)) };
+
+            while x0 < lim && x1 < lim && pos0 <= safe0 && pos1 <= safe1 {
+                // SAFETY: `x0, x1 < pw - 1`, so `x0 + 1, x1 + 1 < pw`.
+                let (ne0, ne1) = unsafe { (*pp0.add(x0 + 1), *pp1.add(x1 + 1)) };
+                let z0 = buf0.leading_zeros();
+                let z1 = buf1.leading_zeros();
+                let slow0 = (t0 == ne0 && l0 == t0) || z0 >= CRX_ESC_ZEROS;
+                let slow1 = (t1 == ne1 && l1 == t1) || z1 >= CRX_ESC_ZEROS;
+                if slow0 || slow1 {
+                    if slow0 {
+                        let mut tmp = CrxBitState {
+                            pos: pos0,
+                            buf: buf0,
+                            bits_left: bl0,
+                            k: k0,
+                            u: u0,
+                            sp: r0,
+                        };
+                        let Some((nx, e)) = ll_step_slow(a.src, &mut tmp, prev0, a.out, x0) else {
+                            return false;
+                        };
+                        (pos0, buf0, bl0, k0, u0, r0, x0, end0) =
+                            (tmp.pos, tmp.buf, tmp.bits_left, tmp.k, tmp.u, tmp.sp, nx, e);
+                        op0 = a.out.as_mut_ptr();
+                        if x0 < lim && pos0 <= safe0 {
+                            if bl0 < 56 {
+                                // SAFETY: `pos0 <= safe0` and `bl0 < 56 <= 63`.
+                                unsafe { refill_56(sp0, &mut pos0, &mut buf0, &mut bl0) };
+                            }
+                            // SAFETY: `1 <= x0 < pw - 1`.
+                            unsafe {
+                                l0 = *op0.add(x0 - 1);
+                                nw0 = *pp0.add(x0 - 1);
+                                t0 = *pp0.add(x0);
+                            }
+                        }
+                    }
+                    if slow1 {
+                        let mut tmp = CrxBitState {
+                            pos: pos1,
+                            buf: buf1,
+                            bits_left: bl1,
+                            k: k1,
+                            u: u1,
+                            sp: r1,
+                        };
+                        let Some((nx, e)) = ll_step_slow(b.src, &mut tmp, prev1, b.out, x1) else {
+                            return false;
+                        };
+                        (pos1, buf1, bl1, k1, u1, r1, x1, end1) =
+                            (tmp.pos, tmp.buf, tmp.bits_left, tmp.k, tmp.u, tmp.sp, nx, e);
+                        op1 = b.out.as_mut_ptr();
+                        if x1 < lim && pos1 <= safe1 {
+                            if bl1 < 56 {
+                                // SAFETY: `pos1 <= safe1` and `bl1 < 56 <= 63`.
+                                unsafe { refill_56(sp1, &mut pos1, &mut buf1, &mut bl1) };
+                            }
+                            // SAFETY: `1 <= x1 < pw - 1`.
+                            unsafe {
+                                l1 = *op1.add(x1 - 1);
+                                nw1 = *pp1.add(x1 - 1);
+                                t1 = *pp1.add(x1);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Interleave two independent Golomb-Rice + MED + refill chains for ILP.
+                let mix0 = u64::from(u0 >> 1) + u64::from(t0.abs_diff(nw0));
+                let mix1 = u64::from(u1 >> 1) + u64::from(t1.abs_diff(nw1));
+                k0 = crx_pk_u64(k0, mix0);
+                k1 = crx_pk_u64(k1, mix1);
+                let s0 = buf0 << z0;
+                let s1 = buf1 << z1;
+                u0 = (z0.wrapping_sub(1) << k0).wrapping_add((s0 >> (63 - k0)) as u32);
+                u1 = (z1.wrapping_sub(1) << k1).wrapping_add((s1 >> (63 - k1)) as u32);
+                let need0 = z0 + 1 + k0;
+                let need1 = z1 + 1 + k1;
+                buf0 <<= need0;
+                buf1 <<= need1;
+                bl0 -= need0;
+                bl1 -= need1;
+                // SAFETY: `pos0 <= safe0`, `pos1 <= safe1`, `1 <= need0, need1 <= 56`, `bl <= 63`.
+                unsafe {
+                    refill_56(sp0, &mut pos0, &mut buf0, &mut bl0);
+                    refill_56(sp1, &mut pos1, &mut buf1, &mut bl1);
+                }
+                l0 = crx_med(l0, t0, nw0).saturating_add(crx_zz(u0));
+                l1 = crx_med(l1, t1, nw1).saturating_add(crx_zz(u1));
+                // SAFETY: `x0, x1 < pw`.
+                unsafe {
+                    *op0.add(x0) = l0;
+                    *op1.add(x1) = l1;
+                }
+                nw0 = t0;
+                t0 = ne0;
+                nw1 = t1;
+                t1 = ne1;
+                x0 += 1;
+                x1 += 1;
+            }
+        }
+
+        *a.state = CrxBitState {
+            pos: pos0,
+            buf: crx_mask_buf(buf0, bl0),
+            bits_left: bl0,
+            k: k0,
+            u: u0,
+            sp: r0,
+        };
+        *b.state = CrxBitState {
+            pos: pos1,
+            buf: crx_mask_buf(buf1, bl1),
+            bits_left: bl1,
+            k: k1,
+            u: u1,
+            sp: r1,
+        };
+        let ok0 = end0 || ll_row_from(a.src, a.state, prev0, a.out, init, x0);
+        ok0 && (end1 || ll_row_from(b.src, b.state, prev1, b.out, init, x1))
+    }
+
+    #[inline(always)]
+    fn read_run_fast(
+        src: &[u8],
+        safe_end: usize,
+        bs: &mut (usize, u64, u32),
+        x: usize,
+        pw: usize,
+        sp: &mut u32,
+    ) -> Option<usize> {
+        let (pos, buf, bl) = bs;
+        let ptr = src.as_ptr();
+        // Caller guarantees `*bl >= 56` on entry.
+        let b0 = *buf >> 63;
+        *buf <<= 1;
+        *bl -= 1;
+        if b0 == 0 {
+            return Some(0);
+        }
+        let mut run = 1usize;
+        while x + run < pw {
+            if *bl < 16 {
+                if *pos <= safe_end {
+                    // SAFETY: `*pos <= safe_end == src.len() - 8` and `*bl < 16 <= 63`.
+                    unsafe { refill_56(ptr, pos, buf, bl) };
+                } else {
+                    *buf = crx_mask_buf(*buf, *bl);
+                    let bit = crx_read_bits_exact(src, pos, buf, bl, 1)?;
+                    if bit != 0 {
+                        run += 1usize << CRX_J_TABLE[*sp as usize];
+                        if x + run <= pw && *sp < 31 {
+                            *sp += 1;
+                        }
+                        if x + run >= pw {
+                            return Some(pw - x);
+                        }
+                        continue;
+                    }
+                    let jb = u32::from(CRX_J_TABLE[*sp as usize]);
+                    if jb > 0 {
+                        run += crx_read_bits_exact(src, pos, buf, bl, jb)? as usize;
+                    }
+                    if *sp > 0 {
+                        *sp -= 1;
+                    }
+                    break;
+                }
+            }
+            let bit = *buf >> 63;
+            *buf <<= 1;
+            *bl -= 1;
+            if bit != 0 {
+                run += 1usize << CRX_J_TABLE[*sp as usize];
+                if x + run <= pw && *sp < 31 {
+                    *sp += 1;
+                }
+                if x + run >= pw {
+                    return Some(pw - x);
+                }
+            } else {
+                let jb = u32::from(CRX_J_TABLE[*sp as usize]);
+                if jb > 0 {
+                    run += (*buf >> (64 - jb)) as usize;
+                    *buf <<= jb;
+                    *bl -= jb;
+                }
+                if *sp > 0 {
+                    *sp -= 1;
+                }
+                break;
+            }
+        }
+        if x + run > pw { None } else { Some(run) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_hp_row(
+        src: &[u8],
+        st: &mut CrxBitState,
+        ctx_prev: &[u8],
+        ctx_cur: &mut [u8],
+        out: &mut [i32],
+        has_prev: bool,
+    ) -> bool {
+        let pw = out.len();
+        if !crx_state_valid(src, st) || ctx_cur.len() < pw || (has_prev && ctx_prev.len() < pw) {
+            return false;
+        }
+        if !has_prev || pw < 2 || src.len() < 8 {
+            let cp = has_prev.then(|| &ctx_prev[..pw]);
+            return crx_decode_hp_row_tail(src, st, cp, &mut ctx_cur[..pw], out, 0);
+        }
+
+        let cp_slice = &ctx_prev[..pw];
+        let cc_slice = &mut ctx_cur[..pw];
+        let safe_end = src.len() - 8;
+        let lim = pw - 1;
+        let sp_ptr = src.as_ptr();
+        let cpp = cp_slice.as_ptr();
+        let ccp = cc_slice.as_mut_ptr();
+        let op = out.as_mut_ptr();
+
+        let mut pos = st.pos;
+        let mut bl = st.bits_left;
+        let mut buf = crx_mask_buf(st.buf, bl);
+        let mut k = st.k;
+        let mut sp = st.sp;
+
+        if bl < 56 && pos <= safe_end {
+            // SAFETY: `pos <= safe_end == src.len() - 8` and `bl < 56 <= 63`.
+            unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+        }
+
+        let mut x = 0usize;
+        // At `x == 0`, `l == t == prev[0]`, so seeding `prev_nz = cp[0]` matches `x == 0` RLE.
+        let mut c_t = cp_slice[0];
+        let mut prev_nz = c_t;
+
+        while x < lim && pos <= safe_end && bl >= 56 {
+            // SAFETY: `x < lim == pw - 1`, so `x + 1 < pw == cp_slice.len()`.
+            let c_ne = unsafe { *cpp.add(x + 1) };
+            if ((prev_nz | c_t | c_ne) & 0x80) != 0 {
+                let z = buf.leading_zeros();
+                if z < CRX_ESC_ZEROS {
+                    let s = buf << z;
+                    let ur = (z.wrapping_sub(1) << k).wrapping_add((s >> (63 - k)) as u32);
+                    // `ur < ((1 << k) >> 1)` iff `z == 0 && k != 0 && bit 62 of buf == 0`.
+                    let dec = u32::from(((buf >> 62) == 2) & (k != 0));
+                    let inc = u32::from(z > 2) + u32::from(z > 5);
+                    let need = z + 1 + k;
+                    buf <<= need;
+                    bl -= need;
+                    // SAFETY: `pos <= safe_end`, `bl` was `>= 56`, `1 <= need <= 56` so `bl <= 63`.
+                    unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+                    let nk = (k - dec + inc).min(15);
+                    k = nk + u32::from(u32::from(c_ne & 0x0F) >= nk + 2);
+                    prev_nz = u8::from(ur != 0) << 7;
+                    // SAFETY: `x < pw`.
+                    unsafe {
+                        *op.add(x) = crx_zz(ur);
+                        *ccp.add(x) = (k as u8) | prev_nz;
+                    }
+                    c_t = c_ne;
+                    x += 1;
+                    continue;
+                }
+                let Some(ur) = crx_read_gr_slow(src, &mut pos, &mut buf, &mut bl, k) else {
+                    return false;
+                };
+                if bl < 56 && pos <= safe_end {
+                    // SAFETY: `pos <= safe_end` and `bl < 56 <= 63`.
+                    unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+                }
+                let nk = crx_pk_u64(k, u64::from(ur));
+                k = nk + u32::from(u32::from(c_ne & 0x0F) >= nk + 2);
+                prev_nz = u8::from(ur != 0) << 7;
+                // SAFETY: `x < pw`.
+                unsafe {
+                    *op.add(x) = crx_zz(ur);
+                    *ccp.add(x) = (k as u8) | prev_nz;
+                }
+                c_t = c_ne;
+                x += 1;
+                continue;
+            }
+
+            // RLE mode (`l == 0 && t == 0 && ne == 0 && x + 1 < pw`).
+            let mut bs = (pos, buf, bl);
+            let Some(run) = read_run_fast(src, safe_end, &mut bs, x, pw, &mut sp) else {
+                return false;
+            };
+            (pos, buf, bl) = bs;
+            if run > 0 {
+                // SAFETY: `read_run_fast` guarantees `x + run <= pw`.
+                unsafe {
+                    core::ptr::write_bytes(op.add(x), 0, run);
+                    core::ptr::write_bytes(ccp.add(x), 0, run);
+                }
+                x += run;
+                if x >= pw {
+                    break;
+                }
+            }
+            if bl < 56 && pos <= safe_end {
+                // SAFETY: `pos <= safe_end` and `bl < 56 <= 63`.
+                unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+            }
+            let z = buf.leading_zeros();
+            let (ur, nk) = if bl >= 56 && z < CRX_ESC_ZEROS {
+                let s = buf << z;
+                let ur = (z.wrapping_sub(1) << k).wrapping_add((s >> (63 - k)) as u32);
+                let dec = u32::from(((buf >> 62) == 2) & (k != 0));
+                let inc = u32::from(z > 2) + u32::from(z > 5);
+                let need = z + 1 + k;
+                buf <<= need;
+                bl -= need;
+                if pos <= safe_end {
+                    // SAFETY: `pos <= safe_end` and `1 <= need <= 56` ensures `bl <= 63`.
+                    unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+                }
+                (ur, (k - dec + inc).min(15))
+            } else {
+                let Some(ur) = crx_read_gr_slow(src, &mut pos, &mut buf, &mut bl, k) else {
+                    return false;
+                };
+                if bl < 56 && pos <= safe_end {
+                    // SAFETY: `pos <= safe_end` and `bl < 56 <= 63`.
+                    unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
+                }
+                (ur, crx_pk_u64(k, u64::from(ur)))
+            };
+            if x + 1 < pw {
+                // SAFETY: `x + 1 < pw == cp_slice.len()`.
+                let next_c = unsafe { *cpp.add(x + 1) };
+                k = nk + u32::from(u32::from(next_c & 0x0F) >= nk + 2);
+                c_t = next_c;
+            } else {
+                k = nk;
+            }
+            // `ur < (1 << 21)`, so `ur + 1 >= 1` and `crx_zz(ur + 1) != 0`.
+            prev_nz = 0x80;
+            // SAFETY: `x < pw`.
+            unsafe {
+                *op.add(x) = crx_zz(ur + 1);
+                *ccp.add(x) = (k as u8) | 0x80;
+            }
+            x += 1;
+        }
+
+        // Fast final column `x == pw - 1` (never enters RLE, no `kt[x + 1]` bump).
+        if x == lim && bl >= 56 {
+            let z = buf.leading_zeros();
+            if z < CRX_ESC_ZEROS {
+                let s = buf << z;
+                let ur = (z.wrapping_sub(1) << k).wrapping_add((s >> (63 - k)) as u32);
+                let dec = u32::from(((buf >> 62) == 2) & (k != 0));
+                let inc = u32::from(z > 2) + u32::from(z > 5);
+                let need = z + 1 + k;
+                buf <<= need;
+                bl -= need;
+                k = (k - dec + inc).min(15);
+                // SAFETY: `lim < pw`.
+                unsafe {
+                    *op.add(lim) = crx_zz(ur);
+                    *ccp.add(lim) = (k as u8) | (u8::from(ur != 0) << 7);
+                }
+                x = pw;
+            }
+        }
+
+        *st = CrxBitState {
+            pos,
+            buf: crx_mask_buf(buf, bl),
+            bits_left: bl,
+            k,
+            u: st.u,
+            sp,
+        };
+        if x >= pw {
+            true
+        } else {
+            crx_decode_hp_row_tail(src, st, Some(cp_slice), cc_slice, out, x)
+        }
+    }
+}

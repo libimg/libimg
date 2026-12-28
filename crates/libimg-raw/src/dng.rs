@@ -6637,6 +6637,16 @@ pub(crate) mod ljpeg {
         expected_h: usize,
         allow_three_comp: bool,
     ) -> ImgResult<ParsedLjpegScan> {
+        parse_ljpeg_scan_opts(src, expected_w, expected_h, allow_three_comp, false)
+    }
+
+    fn parse_ljpeg_scan_opts(
+        src: &[u8],
+        expected_w: usize,
+        expected_h: usize,
+        allow_three_comp: bool,
+        allow_one_based_sos: bool,
+    ) -> ImgResult<ParsedLjpegScan> {
         let mut cur = SafeCursor::new(src);
         let soi = cur.read_array::<2>()?;
         if soi != [0xFF, 0xD8] {
@@ -6778,26 +6788,40 @@ pub(crate) mod ljpeg {
                             None,
                         ));
                     }
+                    let sof_zero_based = allow_one_based_sos
+                        && sof_comps
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &(cid, _, _))| usize::from(cid) == i);
+                    let mut raw_sos = Vec::with_capacity(ns);
+                    for _ in 0..ns {
+                        raw_sos.push((seg.read_u8()?, seg.read_u8()?));
+                    }
+                    // Leaf MOS Compression=99 emits 0-based SOF3 component IDs (0..ns) paired
+                    // with 1-based SOS component selectors (1..=ns).
+                    let shift_one_based = sof_zero_based
+                        && raw_sos
+                            .iter()
+                            .all(|&(cs, _)| cs >= 1 && usize::from(cs) <= ns);
                     let mut scan_tbls = Vec::with_capacity(ns);
                     let mut scan_comp_order = Vec::with_capacity(ns);
                     let mut seen_cids = Vec::with_capacity(ns);
-                    for _ in 0..ns {
-                        let cs = seg.read_u8()?;
+                    for (raw_cs, td_ta) in raw_sos {
+                        let cs = if shift_one_based { raw_cs - 1 } else { raw_cs };
                         let Some(sof_idx) = sof_comps.iter().position(|&(cid, _, _)| cid == cs)
                         else {
                             return Err(ImgError::malformed(
-                                format!("LJPEG SOS references unknown component id {cs}"),
+                                format!("LJPEG SOS references unknown component id {raw_cs}"),
                                 None,
                             ));
                         };
                         if seen_cids.contains(&cs) {
                             return Err(ImgError::malformed(
-                                format!("LJPEG SOS duplicate component id {cs}"),
+                                format!("LJPEG SOS duplicate component id {raw_cs}"),
                                 None,
                             ));
                         }
                         seen_cids.push(cs);
-                        let td_ta = seg.read_u8()?;
                         let td = td_ta >> 4;
                         if td > 3 {
                             return Err(ImgError::malformed("LJPEG SOS table selector > 3", None));
@@ -6946,6 +6970,20 @@ pub(crate) mod ljpeg {
         budget: &ResourceBudget,
     ) -> ImgResult<()> {
         let scan = parse_ljpeg_scan(src, expected_w, expected_h, true)?;
+        decode_ljpeg_parsed_into(src, &scan, sample_mask, dst, budget)
+    }
+
+    /// Decode an LJPEG-92 stream allowing Leaf MOS `Compression=99`'s `0`-based `SOF3` /
+    /// `1`-based `SOS` component-ID convention while keeping all other checks strict.
+    pub(crate) fn decode_ljpeg_into_allow_one_based_sos(
+        src: &[u8],
+        expected_w: usize,
+        expected_h: usize,
+        sample_mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        let scan = parse_ljpeg_scan_opts(src, expected_w, expected_h, false, true)?;
         decode_ljpeg_parsed_into(src, &scan, sample_mask, dst, budget)
     }
 

@@ -4209,3 +4209,475 @@ pub(crate) fn av1_decode_txb_sq_u8_dispatch(
 ) -> Option<(u8, u8)> {
     av1_decode_txb_sq_u8_impl::<true>(msac, data, cdfs, scratch, plane, scan, p)
 }
+
+/// Standard JPEG-LS 32-entry run-length exponent table used by CRX LL/HP subbands.
+pub(crate) const CRX_J_TABLE: [u8; 32] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13,
+    14, 15,
+];
+pub(crate) const CRX_ESC_ZEROS: u32 = 41;
+pub(crate) const CRX_ESC_BITS: u32 = 21;
+
+#[inline(always)]
+pub(crate) fn crx_inv53_even_at(l: &[i32], h: &[i32], has_left: bool, i: usize) -> i32 {
+    let h_off = usize::from(has_left);
+    let h_last = h.len() - 1;
+    let hp = if has_left {
+        h[i.min(h_last)]
+    } else if i > 0 {
+        h[(i - 1).min(h_last)]
+    } else {
+        h[0]
+    };
+    let hc = h[(i + h_off).min(h_last)];
+    let d = (i64::from(hp) + i64::from(hc) + 2) >> 2;
+    (i64::from(l[i]) - d).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+#[inline(always)]
+pub(crate) fn crx_inv53_odd_sat(hi: i32, e0: i32, e1: i32) -> i32 {
+    let avg = (i64::from(e0) + i64::from(e1)) >> 1;
+    (i64::from(hi) + avg).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Scalar reference for [`crate::crx_inv53_h_i32`].
+pub fn crx_inv53_h_i32(l: &[i32], h: &[i32], has_left: bool, out: &mut [i32]) {
+    let n = out.len();
+    let nl = n.div_ceil(2);
+    if n == 0 || l.len() < nl {
+        return;
+    }
+    if h.is_empty() {
+        out[0] = l[0];
+        return;
+    }
+    let h_off = usize::from(has_left);
+    let nh = n / 2;
+    let h_last = h.len() - 1;
+    for i in 0..nl {
+        out[2 * i] = crx_inv53_even_at(l, h, has_left, i);
+    }
+    let extra_e =
+        (n.is_multiple_of(2) && l.len() > nl).then(|| crx_inv53_even_at(l, h, has_left, nl));
+    for i in 0..nh {
+        let e0 = out[2 * i];
+        let e1 = if 2 * i + 2 < n {
+            out[2 * i + 2]
+        } else {
+            extra_e.unwrap_or(e0)
+        };
+        let hi = h[(i + h_off).min(h_last)];
+        out[2 * i + 1] = crx_inv53_odd_sat(hi, e0, e1);
+    }
+}
+
+/// Scalar reference for [`crate::crx_inv53_v_even_i32`].
+pub fn crx_inv53_v_even_i32(lo: &[i32], hp: &[i32], hc: &[i32], dst: &mut [i32]) {
+    let n = lo.len().min(hp.len()).min(hc.len()).min(dst.len());
+    for x in 0..n {
+        let dv = (i64::from(hp[x]) + i64::from(hc[x]) + 2) >> 2;
+        dst[x] = (i64::from(lo[x]) - dv).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    }
+}
+
+/// Scalar reference for [`crate::crx_inv53_v_odd_i32`].
+pub fn crx_inv53_v_odd_i32(hi: &[i32], e0: &[i32], e1: &[i32], dst: &mut [i32]) {
+    let n = hi.len().min(e0.len()).min(e1.len()).min(dst.len());
+    for x in 0..n {
+        dst[x] = crx_inv53_odd_sat(hi[x], e0[x], e1[x]);
+    }
+}
+
+/// Scalar reference for [`crate::crx_dequant_row_i32`].
+pub fn crx_dequant_row_i32(row: &mut [i32], step: i32) {
+    if step == 1 {
+        return;
+    }
+    if step == 0 {
+        row.fill(0);
+        return;
+    }
+    for v in row.iter_mut() {
+        *v = v.saturating_mul(step);
+    }
+}
+
+/// Scalar reference for [`crate::crx_dequant_qp_row_i32`].
+pub fn crx_dequant_qp_row_i32(row: &mut [i32], steps: &[i32], x_shift: u32) {
+    if steps.is_empty() {
+        return;
+    }
+    let sh = x_shift.min(31);
+    let last = steps.len() - 1;
+    for (x, v) in row.iter_mut().enumerate() {
+        *v = v.saturating_mul(steps[(x >> sh).min(last)]);
+    }
+}
+
+/// Scalar reference for [`crate::crx_clamp_i32_to_u16`].
+pub fn crx_clamp_i32_to_u16(src: &[i32], dst: &mut [u16], max_val: u16) -> bool {
+    let n = src.len().min(dst.len());
+    let mv = i32::from(max_val);
+    let mut ok = true;
+    for (d, &v) in dst[..n].iter_mut().zip(src[..n].iter()) {
+        ok &= (v as u32) <= (mv as u32);
+        *d = v.clamp(0, mv) as u16;
+    }
+    ok
+}
+
+#[inline(always)]
+pub(crate) fn crx_mask_buf(buf: u64, bits_left: u32) -> u64 {
+    if bits_left == 0 {
+        0
+    } else {
+        buf & (!0u64 << (64 - bits_left))
+    }
+}
+
+#[inline(always)]
+pub(crate) fn crx_pk_u64(k: u32, u: u64) -> u32 {
+    let dec = u32::from(u < ((1u64 << k) >> 1));
+    let q = u >> k;
+    let nk = k - dec + u32::from(q > 2) + u32::from(q > 5);
+    nk.min(15)
+}
+
+#[inline(always)]
+pub(crate) fn crx_zz(u: u32) -> i32 {
+    ((u >> 1) as i32) ^ (-((u & 1) as i32))
+}
+
+#[inline(always)]
+pub(crate) fn crx_med(a: i32, b: i32, c: i32) -> i32 {
+    let lo = a.min(b);
+    let hi = a.max(b);
+    lo.wrapping_add(hi).wrapping_sub(c.clamp(lo, hi))
+}
+
+#[inline(always)]
+pub(crate) fn crx_refill_exact(src: &[u8], pos: &mut usize, buf: &mut u64, bl: &mut u32) {
+    if *bl <= 56 {
+        if let Some(chunk) = src.get(*pos..*pos + 8) {
+            let word = u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let take = (64 - *bl) >> 3;
+            let added = take * 8;
+            let masked = word & (!0u64 << (64 - added));
+            *buf |= masked >> *bl;
+            *pos += take as usize;
+            *bl += added;
+            return;
+        }
+        while *bl <= 56 && *pos < src.len() {
+            *buf |= u64::from(src[*pos]) << (56 - *bl);
+            *pos += 1;
+            *bl += 8;
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn crx_read_bits_exact(
+    src: &[u8],
+    pos: &mut usize,
+    buf: &mut u64,
+    bl: &mut u32,
+    n: u32,
+) -> Option<u32> {
+    if n == 0 {
+        return Some(0);
+    }
+    if *bl < n {
+        crx_refill_exact(src, pos, buf, bl);
+        if *bl < n {
+            return None;
+        }
+    }
+    let v = (*buf >> (64 - n)) as u32;
+    *buf <<= n;
+    *bl -= n;
+    Some(v)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn crx_read_gr_slow(
+    src: &[u8],
+    pos: &mut usize,
+    buf: &mut u64,
+    bl: &mut u32,
+    k: u32,
+) -> Option<u32> {
+    *buf = crx_mask_buf(*buf, *bl);
+    let mut z = buf.leading_zeros();
+    if z >= *bl && *bl <= CRX_ESC_ZEROS {
+        crx_refill_exact(src, pos, buf, bl);
+        z = buf.leading_zeros();
+    }
+    if z > CRX_ESC_ZEROS || z >= *bl {
+        return None;
+    }
+    let take = z + 1;
+    *buf <<= take;
+    *bl -= take;
+    if z == CRX_ESC_ZEROS {
+        crx_read_bits_exact(src, pos, buf, bl, CRX_ESC_BITS)
+    } else {
+        let rem = crx_read_bits_exact(src, pos, buf, bl, k)?;
+        Some((z << k) | rem)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn crx_read_run_exact(
+    src: &[u8],
+    pos: &mut usize,
+    buf: &mut u64,
+    bl: &mut u32,
+    x: usize,
+    pw: usize,
+    sp: &mut u32,
+) -> Option<usize> {
+    if crx_read_bits_exact(src, pos, buf, bl, 1)? == 0 {
+        return Some(0);
+    }
+    let mut run = 1usize;
+    while x + run < pw {
+        if crx_read_bits_exact(src, pos, buf, bl, 1)? != 0 {
+            run += 1usize << CRX_J_TABLE[*sp as usize];
+            if x + run <= pw && *sp < 31 {
+                *sp += 1;
+            }
+            if x + run >= pw {
+                return Some(pw - x);
+            }
+        } else {
+            let jb = u32::from(CRX_J_TABLE[*sp as usize]);
+            if jb > 0 {
+                run += crx_read_bits_exact(src, pos, buf, bl, jb)? as usize;
+            }
+            if *sp > 0 {
+                *sp -= 1;
+            }
+            break;
+        }
+    }
+    if x + run > pw { None } else { Some(run) }
+}
+
+#[inline(always)]
+pub(crate) fn crx_state_valid(src: &[u8], st: &crate::CrxBitState) -> bool {
+    st.pos <= src.len() && st.bits_left <= 64 && st.k <= 15 && st.sp < 32
+}
+
+/// Finish decoding one CRX LL row starting at column `start_x` using exact masked bit reads.
+pub(crate) fn crx_decode_ll_row_tail(
+    src: &[u8],
+    st: &mut crate::CrxBitState,
+    prev: Option<&[i32]>,
+    out: &mut [i32],
+    init: i32,
+    start_x: usize,
+) -> bool {
+    let pw = out.len();
+    let mut pos = st.pos;
+    let mut bl = st.bits_left;
+    let mut buf = crx_mask_buf(st.buf, bl);
+    let mut k = st.k;
+    let mut u = st.u;
+    let mut sp = st.sp;
+    let mut x = start_x;
+    let mut ended_in_run = false;
+    while x < pw {
+        let (l, t, nw, ne) = if x == 0 {
+            let t0 = prev.map_or(init, |r| r[0]);
+            let ne0 = match prev {
+                Some(r) if pw > 1 => r[1],
+                _ => t0,
+            };
+            (t0, t0, t0, ne0)
+        } else {
+            let l = out[x - 1];
+            match prev {
+                Some(r) => {
+                    let t = r[x];
+                    let nw = r[x - 1];
+                    let ne = if x + 1 < pw { r[x + 1] } else { t };
+                    let mix = u64::from(u >> 1) + u64::from(t.abs_diff(nw));
+                    k = crx_pk_u64(k, mix);
+                    (l, t, nw, ne)
+                }
+                None => {
+                    k = crx_pk_u64(k, u64::from(u));
+                    (l, init, init, init)
+                }
+            }
+        };
+        let run = if l == t && t == ne && x + 1 < pw {
+            let Some(r) = crx_read_run_exact(src, &mut pos, &mut buf, &mut bl, x, pw, &mut sp)
+            else {
+                return false;
+            };
+            r
+        } else {
+            0
+        };
+        let pr = if run > 0 {
+            out[x..x + run].fill(l);
+            x += run;
+            if x >= pw {
+                ended_in_run = true;
+                break;
+            }
+            prev.map_or(init, |r| r[x])
+        } else {
+            crx_med(l, t, nw)
+        };
+        let Some(uv) = crx_read_gr_slow(src, &mut pos, &mut buf, &mut bl, k) else {
+            return false;
+        };
+        u = uv;
+        out[x] = pr.saturating_add(crx_zz(u));
+        x += 1;
+    }
+    if !ended_in_run {
+        k = crx_pk_u64(k, u64::from(u));
+    }
+    *st = crate::CrxBitState {
+        pos,
+        buf: crx_mask_buf(buf, bl),
+        bits_left: bl,
+        k,
+        u,
+        sp,
+    };
+    true
+}
+
+/// Scalar reference for [`crate::crx_decode_ll_row`].
+pub fn crx_decode_ll_row(
+    src: &[u8],
+    st: &mut crate::CrxBitState,
+    prev: &[i32],
+    out: &mut [i32],
+    init: i32,
+) -> bool {
+    let pw = out.len();
+    if !crx_state_valid(src, st) || (!prev.is_empty() && prev.len() < pw) {
+        return false;
+    }
+    let r0 = (!prev.is_empty()).then(|| &prev[..pw]);
+    crx_decode_ll_row_tail(src, st, r0, out, init, 0)
+}
+
+/// Scalar reference for [`crate::crx_decode_ll_row_pair`].
+pub fn crx_decode_ll_row_pair(
+    a: crate::CrxLlRowStream<'_>,
+    b: crate::CrxLlRowStream<'_>,
+    init: i32,
+) -> bool {
+    crx_decode_ll_row(a.src, a.state, a.prev, a.out, init)
+        && crx_decode_ll_row(b.src, b.state, b.prev, b.out, init)
+}
+
+/// Finish decoding one CRX HP row starting at column `start_x` using exact masked bit reads.
+pub(crate) fn crx_decode_hp_row_tail(
+    src: &[u8],
+    st: &mut crate::CrxBitState,
+    ctx_prev: Option<&[u8]>,
+    ctx_cur: &mut [u8],
+    out: &mut [i32],
+    start_x: usize,
+) -> bool {
+    let pw = out.len();
+    let mut pos = st.pos;
+    let mut bl = st.bits_left;
+    let mut buf = crx_mask_buf(st.buf, bl);
+    let mut k = st.k;
+    let mut sp = st.sp;
+    let mut x = start_x;
+    while x < pw {
+        let nz = if x == 0 {
+            match ctx_prev {
+                Some(cp) => cp[0] | if pw > 1 { cp[1] } else { cp[0] },
+                None => 0,
+            }
+        } else {
+            let l_nz = ctx_cur[x - 1];
+            match ctx_prev {
+                Some(cp) => l_nz | cp[x] | if x + 1 < pw { cp[x + 1] } else { cp[x] },
+                None => l_nz,
+            }
+        };
+        let in_rle = (nz & 0x80) == 0 && x + 1 < pw;
+        if in_rle {
+            let Some(run) = crx_read_run_exact(src, &mut pos, &mut buf, &mut bl, x, pw, &mut sp)
+            else {
+                return false;
+            };
+            if run > 0 {
+                out[x..x + run].fill(0);
+                ctx_cur[x..x + run].fill(0);
+                x += run;
+                if x >= pw {
+                    break;
+                }
+            }
+        }
+        let Some(ur) = crx_read_gr_slow(src, &mut pos, &mut buf, &mut bl, k) else {
+            return false;
+        };
+        let v = crx_zz(ur.saturating_add(u32::from(in_rle)));
+        out[x] = v;
+        k = crx_pk_u64(k, u64::from(ur));
+        if let Some(cp) = ctx_prev
+            && x + 1 < pw
+        {
+            k += u32::from(u32::from(cp[x + 1] & 0x0F) >= k + 2);
+        }
+        ctx_cur[x] = (k as u8) | (u8::from(v != 0) << 7);
+        x += 1;
+    }
+    *st = crate::CrxBitState {
+        pos,
+        buf: crx_mask_buf(buf, bl),
+        bits_left: bl,
+        k,
+        u: st.u,
+        sp,
+    };
+    true
+}
+
+/// Scalar reference for [`crate::crx_decode_hp_row`].
+pub fn crx_decode_hp_row(
+    src: &[u8],
+    st: &mut crate::CrxBitState,
+    ctx_prev: &[u8],
+    ctx_cur: &mut [u8],
+    out: &mut [i32],
+    has_prev: bool,
+) -> bool {
+    let pw = out.len();
+    if !crx_state_valid(src, st) || ctx_cur.len() < pw || (has_prev && ctx_prev.len() < pw) {
+        return false;
+    }
+    let cp = has_prev.then(|| &ctx_prev[..pw]);
+    crx_decode_hp_row_tail(src, st, cp, &mut ctx_cur[..pw], out, 0)
+}
+
+/// Scalar reference for [`crate::rw2_unpack_lsb14_9_u16`].
+pub fn rw2_unpack_lsb14_9_u16(src: &[u8], dst: &mut [u16]) -> usize {
+    let (in_blks, _) = src.as_chunks::<16>();
+    let (out_blks, _) = dst.as_chunks_mut::<9>();
+    let n = in_blks.len().min(out_blks.len());
+    for (inp, out) in in_blks[..n].iter().zip(out_blks[..n].iter_mut()) {
+        let w = u128::from_le_bytes(*inp);
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = ((w >> (14 * i)) & 0x3FFF) as u16;
+        }
+    }
+    n
+}

@@ -1,0 +1,16 @@
+id = "mos_generic_bayer"
+make = "Leaf"
+model = "Generic MOS Bayer"
+unique_camera_model = "Leaf Generic MOS Bayer"
+cfa_pattern = "rggb"
+bit_depth = 16
+black_level = [0.0, 0.0, 0.0, 0.0]
+white_level = [65535.0, 65535.0, 65535.0, 65535.0]
+as_shot_neutral = [1.0, 1.0, 1.0]
+calibration_illuminant1 = 21
+# Clean-room identity CIE XYZ -> camera matrix (neutral [1,1,1] adapts cleanly to D65 sRGB)
+color_matrix_1 = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+]

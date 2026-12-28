@@ -43,7 +43,7 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
     let manifest_path = root.join("configs/bench/corpus.lock.toml");
     let raw = fs::read_to_string(&manifest_path).unwrap();
     let parsed = CorpusManifest::from_toml_str(&raw).unwrap();
-    assert_eq!(parsed.assets.len(), 68);
+    assert_eq!(parsed.assets.len(), 87);
 
     // Every URL-backed asset must stay strictly in `slice = "full"` with verified metadata
     // so `ci_fast` and `adversarial` remain 100% offline/hermetic.
@@ -81,7 +81,7 @@ fn corpus_lock_materializes_offline_and_verifies_all_sha256s() {
             assert!(entry.width > 0 && entry.height > 0 && entry.channels >= 1);
         }
     }
-    assert_eq!(url_count, 32);
+    assert_eq!(url_count, 51);
 
     let tmp = TempDir::new().unwrap();
     let cache = tmp.path().join("corpus");

@@ -335,7 +335,23 @@ fn resolve_camera_profile_from_tuning(
 }
 
 pub(super) fn is_vendor_raw_family(format_family: &str) -> bool {
-    matches!(format_family, "arw" | "raf" | "nef" | "cr3" | "orf" | "rw2")
+    matches!(
+        format_family,
+        "arw"
+            | "raf"
+            | "nef"
+            | "cr2"
+            | "cr3"
+            | "orf"
+            | "rw2"
+            | "pef"
+            | "srw"
+            | "rwl"
+            | "3fr"
+            | "mos"
+            | "erf"
+            | "mrw"
+    )
 }
 
 #[cfg(feature = "wgpu")]

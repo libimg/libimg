@@ -113,12 +113,12 @@ pub(super) fn inspect_with_header<S: ByteSource + ?Sized>(
     } else {
         None
     };
-    inspect_walked(&ctx, &walk, preferred_idx)
+    inspect_walked(&ctx, &mut walk, preferred_idx)
 }
 
 pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
-    walk: &TiffWalk,
+    walk: &mut TiffWalk,
     preferred_idx: Option<usize>,
 ) -> ImgResult<RawPlan> {
     let raw_idx = match preferred_idx {
@@ -243,6 +243,29 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
 
     let (cfa_pattern, _) = read_cfa_pattern(ctx, raw_ifd, ifd0, false)?;
     let common = read_common_meta(ctx, raw_ifd, ifd0)?;
+    let raw_aa = super::read_active_area_ifd(ctx, raw_ifd, "CR2")?;
+    let dng_crop = super::read_partial_crop_ifd(ctx, raw_ifd, "CR2")?;
+    let (exif_meta, mn_meta) = read_cr2_exif_and_mn(ctx, walk)?;
+    let active_area = super::validate_active_area(raw_aa, width, height, "CR2")?;
+    let vendor_crop = mn_meta.sensor_crop.and_then(|[l, t, r, b]| {
+        if active_area.is_some() {
+            return None;
+        }
+        (r > l && b > t && r <= width && b <= height).then_some([l, t, r - l, b - t])
+    });
+    let default_crop = super::validate_default_crop(
+        dng_crop,
+        vendor_crop,
+        active_area,
+        (width, height),
+        "CR2",
+        "Canon SensorInfo",
+    )?;
+    let black_level = common.black_level.or_else(|| {
+        mn_meta
+            .black_rggb
+            .map(|q| super::rggb_to_bayer_quad(q, cfa_pattern))
+    });
     let metadata = CameraRawMetadata {
         format: CameraRawFormat::Cr2,
         width,
@@ -255,16 +278,16 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
         model: common.model,
         unique_camera_model: common.unique_camera_model,
         orientation: common.orientation,
-        black_level: common.black_level,
+        black_level,
         white_level: common.white_level,
-        as_shot_neutral: common.as_shot_neutral,
+        as_shot_neutral: common.as_shot_neutral.or(mn_meta.as_shot_neutral),
         color_matrix_1: common.color_matrix_1,
         calibration_illuminant1: common.calibration_illuminant1,
-        active_area: None,
-        default_crop: None,
-        serial_number: None,
-        color_space: None,
-        lens_info: None,
+        active_area,
+        default_crop,
+        serial_number: exif_meta.serial_number.or(mn_meta.serial_number),
+        color_space: mn_meta.color_space.or(exif_meta.color_space),
+        lens_info: exif_meta.lens_info,
         contrast_curve: None,
         dynamic_range: None,
         estimated_live_bytes: raw_bytes,
@@ -280,6 +303,118 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
             peeked_strip0,
         }),
     })
+}
+
+#[derive(Default)]
+struct CanonCr2MnMeta {
+    as_shot_neutral: Option<[f32; 3]>,
+    black_rggb: Option<[f32; 4]>,
+    sensor_crop: Option<[u32; 4]>,
+    serial_number: Option<String>,
+    color_space: Option<u16>,
+}
+
+fn read_cr2_exif_and_mn<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    walk: &mut TiffWalk,
+) -> ImgResult<(super::ExifCommonMeta, CanonCr2MnMeta)> {
+    const TAG_CANON_SERIAL: u16 = 0x000C;
+    const TAG_CANON_COLOR_SPACE: u16 = 0x00B4;
+    const TAG_CANON_SENSOR_INFO: u16 = 0x00E0;
+    const TAG_CANON_COLOR_DATA: u16 = 0x4001;
+
+    let Some(exif) = super::read_exif_ifd(ctx, walk)? else {
+        return Ok((super::ExifCommonMeta::default(), CanonCr2MnMeta::default()));
+    };
+    let exif_meta = super::read_exif_common(ctx, &exif, "CR2")?;
+    let Some(mn_tag) = exif.raw_tags.get(&super::TAG_MAKER_NOTE) else {
+        return Ok((exif_meta, CanonCr2MnMeta::default()));
+    };
+    if mn_tag.payload_bytes < 6 {
+        return Ok((exif_meta, CanonCr2MnMeta::default()));
+    }
+    ctx.budget.check_metadata_bytes(mn_tag.payload_bytes)?;
+    let mn_ifd = super::read_makernote_ifd_at(
+        ctx,
+        walk,
+        mn_tag.out_of_line_offset,
+        ctx.big_endian,
+        "CR2 Canon MakerNote",
+    )?;
+    let mut out = CanonCr2MnMeta::default();
+    if let Some(serial) = ctx.optional_tag_u64(&mn_ifd, TAG_CANON_SERIAL)?
+        && serial > 0
+    {
+        out.serial_number = Some(serial.to_string());
+    }
+    if let Some(cs) = ctx.optional_tag_u64(&mn_ifd, TAG_CANON_COLOR_SPACE)?
+        && matches!(cs, 1 | 2)
+    {
+        out.color_space = Some(cs as u16);
+    }
+    if let Some(entry) = mn_ifd.raw_tags.get(&TAG_CANON_SENSOR_INFO)
+        && (9..=64).contains(&entry.count)
+    {
+        let vals = ctx.read_tag_u64_vec(entry)?;
+        if let (Ok(l), Ok(t), Ok(ri), Ok(bi)) = (
+            u32::try_from(vals[5]),
+            u32::try_from(vals[6]),
+            u32::try_from(vals[7]),
+            u32::try_from(vals[8]),
+        ) && let (Some(r), Some(b)) = (ri.checked_add(1), bi.checked_add(1))
+        {
+            out.sensor_crop = Some([l, t, r, b]);
+        }
+    }
+    if let Some(entry) = mn_ifd.raw_tags.get(&TAG_CANON_COLOR_DATA)
+        && entry.payload_bytes == entry.count.saturating_mul(2)
+    {
+        // Verified CC0-1.0 Canon CR2 ColorData 16-bit word-count layouts:
+        // (wb_rggb_idx, optional black_rggb_idx).
+        let layout = match entry.count {
+            582 => Some((25usize, Some(166usize))), // EOS 20D
+            692 => Some((63usize, Some(163usize))), // EOS 40D
+            _ => None,
+        };
+        if let Some((wb_idx, blk_idx)) = layout {
+            let raw = ctx.read_tag_bytes(entry)?;
+            let read_i16 = |idx: usize| -> i16 {
+                let p = idx * 2;
+                if ctx.big_endian {
+                    i16::from_be_bytes([raw[p], raw[p + 1]])
+                } else {
+                    i16::from_le_bytes([raw[p], raw[p + 1]])
+                }
+            };
+            let (r, g1, g2, b) = (
+                read_i16(wb_idx),
+                read_i16(wb_idx + 1),
+                read_i16(wb_idx + 2),
+                read_i16(wb_idx + 3),
+            );
+            if r > 0 && g1 > 0 && g2 > 0 && b > 0 {
+                let g = 0.5 * (f32::from(g1) + f32::from(g2));
+                out.as_shot_neutral = super::wb_rgb_gains_to_neutral(f32::from(r), g, f32::from(b));
+            }
+            if let Some(bi) = blk_idx {
+                let q = [
+                    read_i16(bi),
+                    read_i16(bi + 1),
+                    read_i16(bi + 2),
+                    read_i16(bi + 3),
+                ];
+                if q.iter().all(|&v| v >= 0) {
+                    out.black_rggb = Some([
+                        f32::from(q[0]),
+                        f32::from(q[1]),
+                        f32::from(q[2]),
+                        f32::from(q[3]),
+                    ]);
+                }
+            }
+        }
+    }
+    Ok((exif_meta, out))
 }
 
 struct PeekedSof3 {

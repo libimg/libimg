@@ -1716,16 +1716,10 @@ fn parse_mdat_headers(
 }
 
 #[inline(always)]
-fn crx_pk(k: u32, u: u32) -> u32 {
-    let mut nk = k - u32::from(u < ((1u32 << k) >> 1));
+fn crx_pk_u64(k: u32, u: u64) -> u32 {
+    let dec = u32::from(u < ((1u64 << k) >> 1));
     let q = u >> k;
-    if q > 2 {
-        nk += 1;
-        if q > 5 {
-            nk += 1;
-        }
-    }
-    nk.min(15)
+    (k - dec + u32::from(q > 2) + u32::from(q > 5)).min(15)
 }
 
 #[inline(always)]
@@ -1735,14 +1729,19 @@ fn crx_zz(u: u32) -> i32 {
 
 #[inline(always)]
 fn crx_med(a: i32, b: i32, c: i32) -> i32 {
-    let hi = a.max(b);
     let lo = a.min(b);
-    if c >= hi {
-        lo
-    } else if c <= lo {
-        hi
+    let hi = a.max(b);
+    lo.wrapping_add(hi).wrapping_sub(c.clamp(lo, hi))
+}
+
+#[cold]
+#[inline(never)]
+fn crx_read_gr_slow(br: &mut MsbBitReader<'_>, k: u32, esc: u32, esc_bits: u8) -> ImgResult<u32> {
+    let z = br.read_unary_zeros(esc)?;
+    if z == esc {
+        br.read_bits(esc_bits)
     } else {
-        a.saturating_add(b).saturating_sub(c)
+        Ok((z << k) | br.read_bits(k as u8)?)
     }
 }
 
@@ -1753,21 +1752,28 @@ fn crx_read_gr(br: &mut MsbBitReader<'_>, k: u32, esc: u32, esc_bits: u8) -> Img
     if z < esc {
         let need = z + 1 + k;
         if need <= left {
-            let rem = if k == 0 {
-                0
-            } else {
-                ((buf << (z + 1)) >> (64 - k)) as u32
-            };
+            let s = buf << z;
+            let u = (z.wrapping_sub(1) << k).wrapping_add((s >> (63 - k)) as u32);
             br.consume(need);
-            return Ok((z << k) | rem);
+            return Ok(u);
         }
     }
-    let z = br.read_unary_zeros(esc)?;
-    if z == esc {
-        br.read_bits(esc_bits)
-    } else {
-        Ok((z << k) | br.read_bits(k as u8)?)
-    }
+    crx_read_gr_slow(br, k, esc, esc_bits)
+}
+
+#[inline(always)]
+fn crx_refill_56_safe(data: &[u8], pos: &mut usize, buf: &mut u64, bl: &mut u32) {
+    let c = &data[*pos..*pos + 8];
+    let word = u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+    *buf |= word >> *bl;
+    *pos += ((63 - *bl) >> 3) as usize;
+    *bl |= 56;
+}
+
+#[cold]
+#[inline(never)]
+fn crx_err_run_overflow() -> ImgError {
+    ImgError::malformed("CRX run-length exceeds subband row width", None)
 }
 
 #[inline(always)]
@@ -1802,10 +1808,7 @@ fn crx_read_run(
         }
     }
     if x + run > pw {
-        return Err(ImgError::malformed(
-            "CRX run-length exceeds subband row width",
-            None,
-        ));
+        return Err(crx_err_run_overflow());
     }
     Ok(run)
 }
@@ -1834,7 +1837,7 @@ struct CrxLlSpec {
 }
 
 #[inline]
-fn decode_crx_ll_row(
+fn decode_crx_ll_row_safe(
     br: &mut MsbBitReader<'_>,
     r0: Option<&[i32]>,
     r1: &mut [i32],
@@ -1846,7 +1849,52 @@ fn decode_crx_ll_row(
     let init = spec.init;
     let mut x = 0usize;
     let mut ended_in_run = false;
+    let data = br.data();
+    let can_fast = spec.esc == CRX_ESC_ZEROS && pw >= 2 && data.len() >= 8;
+    let safe_end = data.len().saturating_sub(8);
+    let lim = pw.saturating_sub(1);
+
     while x < pw {
+        if can_fast
+            && x >= 1
+            && x < lim
+            && let Some(prev) = r0
+        {
+            let (mut pos, mut buf, mut bl) = br.state();
+            if pos <= safe_end {
+                if bl < 56 {
+                    crx_refill_56_safe(data, &mut pos, &mut buf, &mut bl);
+                }
+                let mut kv = *k;
+                let mut uv = *u;
+                let mut l = r1[x - 1];
+                let mut nw = prev[x - 1];
+                let mut t = prev[x];
+                while x < lim && pos <= safe_end {
+                    let ne = prev[x + 1];
+                    let z = buf.leading_zeros();
+                    if (spec.use_rle && t == ne && l == t) || z >= CRX_ESC_ZEROS {
+                        break;
+                    }
+                    let mix = u64::from(uv >> 1) + u64::from(t.abs_diff(nw));
+                    kv = crx_pk_u64(kv, mix);
+                    let s = buf << z;
+                    uv = (z.wrapping_sub(1) << kv).wrapping_add((s >> (63 - kv)) as u32);
+                    let need = z + 1 + kv;
+                    buf <<= need;
+                    bl -= need;
+                    crx_refill_56_safe(data, &mut pos, &mut buf, &mut bl);
+                    l = crx_med(l, t, nw).saturating_add(crx_zz(uv));
+                    r1[x] = l;
+                    nw = t;
+                    t = ne;
+                    x += 1;
+                }
+                br.set_state(pos, buf, bl);
+                *k = kv;
+                *u = uv;
+            }
+        }
         let (l, t, nw, ne) = if x == 0 {
             let t0 = r0.map_or(init, |r| r[0]);
             let ne0 = match r0 {
@@ -1861,13 +1909,12 @@ fn decode_crx_ll_row(
                     let t = r[x];
                     let nw = r[x - 1];
                     let ne = if x + 1 < pw { r[x + 1] } else { t };
-                    let td = (i64::from(t) - i64::from(nw)).unsigned_abs();
-                    let mix = ((u64::from(*u) + 2 * td) >> 1).min(u64::from(u32::MAX)) as u32;
-                    *k = crx_pk(*k, mix);
+                    let mix = u64::from(*u >> 1) + u64::from(t.abs_diff(nw));
+                    *k = crx_pk_u64(*k, mix);
                     (l, t, nw, ne)
                 }
                 None => {
-                    *k = crx_pk(*k, *u);
+                    *k = crx_pk_u64(*k, u64::from(*u));
                     (l, init, init, init)
                 }
             }
@@ -1893,77 +1940,180 @@ fn decode_crx_ll_row(
         x += 1;
     }
     if !ended_in_run {
-        *k = crx_pk(*k, *u);
+        *k = crx_pk_u64(*k, u64::from(*u));
     }
     Ok(())
 }
 
-fn decode_crx_ll(src: &[u8], spec: CrxLlSpec, out: &mut [i32]) -> ImgResult<()> {
+#[inline]
+fn decode_crx_ll_row(
+    br: &mut MsbBitReader<'_>,
+    r0: Option<&[i32]>,
+    r1: &mut [i32],
+    spec: CrxLlSpec,
+    state: &mut (u32, u32, usize),
+    simd: bool,
+) -> ImgResult<()> {
+    #[cfg(feature = "simd")]
+    if simd && spec.use_rle && spec.esc == CRX_ESC_ZEROS && spec.esc_bits == CRX_ESC_BITS {
+        let (pos, buf, bits_left) = br.state();
+        let mut st = libimg_simd::CrxBitState {
+            pos,
+            buf,
+            bits_left,
+            k: state.0,
+            u: state.1,
+            sp: state.2 as u32,
+        };
+        if !libimg_simd::crx_decode_ll_row(br.data(), &mut st, r0.unwrap_or(&[]), r1, spec.init) {
+            return Err(ImgError::malformed(
+                "malformed or truncated CRX LL bitstream",
+                Some(pos as u64),
+            ));
+        }
+        br.set_state(st.pos, st.buf, st.bits_left);
+        *state = (st.k, st.u, st.sp as usize);
+        return Ok(());
+    }
+    let _ = simd;
+    decode_crx_ll_row_safe(br, r0, r1, spec, state)
+}
+
+fn decode_crx_ll(src: &[u8], spec: CrxLlSpec, out: &mut [i32], simd: bool) -> ImgResult<()> {
     let mut br = MsbBitReader::new(src, "CRX LL");
     let mut state = (0u32, 0u32, 0usize);
     let pw = spec.pw;
     for y in 0..spec.ph {
         let (before, after) = out.split_at_mut(y * pw);
         let r0 = (y > 0).then(|| &before[(y - 1) * pw..y * pw]);
-        decode_crx_ll_row(&mut br, r0, &mut after[..pw], spec, &mut state)?;
+        decode_crx_ll_row(&mut br, r0, &mut after[..pw], spec, &mut state, simd)?;
     }
     crx_check_tail(&br, spec.pad, "LL/QP")
 }
 
-fn decode_crx_hp(src: &[u8], pw: usize, ph: usize, pad: u16, out: &mut [i32]) -> ImgResult<()> {
-    let mut br = MsbBitReader::new(src, "CRX HP");
-    let mut k = 0u32;
-    let mut sp = 0usize;
-    let mut kt = vec![0u8; pw];
-    let mut kt1 = vec![0u8; pw];
-    for y in 0..ph {
-        let (before, after) = out.split_at_mut(y * pw);
-        let r0 = (y > 0).then(|| &before[(y - 1) * pw..y * pw]);
-        let r1 = &mut after[..pw];
-        kt1.fill(0);
-        let mut x = 0usize;
-        while x < pw {
-            let (l, t, ne) = if x == 0 {
-                let t0 = r0.map_or(0, |r| r[0]);
-                let ne0 = match r0 {
-                    Some(r) if pw > 1 => r[1],
-                    _ => t0,
-                };
-                (t0, t0, ne0)
-            } else {
-                let l = r1[x - 1];
-                match r0 {
-                    Some(r) => {
-                        let t = r[x];
-                        let ne = if x + 1 < pw { r[x + 1] } else { t };
-                        (l, t, ne)
-                    }
-                    None => (l, 0, 0),
+/// Decode one CRX HP row using packed context bytes `(k & 0x0F) | ((val != 0) << 7)`.
+#[inline]
+fn decode_crx_hp_row(
+    br: &mut MsbBitReader<'_>,
+    ctx_prev: &[u8],
+    ctx_cur: &mut [u8],
+    out: &mut [i32],
+    state: &mut (u32, usize),
+    has_prev: bool,
+    simd: bool,
+) -> ImgResult<()> {
+    #[cfg(feature = "simd")]
+    if simd {
+        let (pos, buf, bits_left) = br.state();
+        let mut st = libimg_simd::CrxBitState {
+            pos,
+            buf,
+            bits_left,
+            k: state.0,
+            u: 0,
+            sp: state.1 as u32,
+        };
+        if !libimg_simd::crx_decode_hp_row(br.data(), &mut st, ctx_prev, ctx_cur, out, has_prev) {
+            return Err(ImgError::malformed(
+                "malformed or truncated CRX HP bitstream",
+                Some(pos as u64),
+            ));
+        }
+        br.set_state(st.pos, st.buf, st.bits_left);
+        *state = (st.k, st.sp as usize);
+        return Ok(());
+    }
+    let _ = simd;
+    let pw = out.len();
+    let (k, sp) = state;
+    let data = br.data();
+    let can_fast = has_prev && pw >= 2 && data.len() >= 8;
+    let safe_end = data.len().saturating_sub(8);
+    let lim = pw.saturating_sub(1);
+    let mut x = 0usize;
+    while x < pw {
+        if can_fast && x < lim {
+            let (mut pos, mut buf, mut bl) = br.state();
+            if pos <= safe_end {
+                if bl < 56 {
+                    crx_refill_56_safe(data, &mut pos, &mut buf, &mut bl);
                 }
-            };
-            let in_rle = l == 0 && t == 0 && ne == 0 && x + 1 < pw;
-            if in_rle {
-                let run = crx_read_run(&mut br, x, pw, &mut sp)?;
-                if run > 0 {
-                    r1[x..x + run].fill(0);
-                    x += run;
-                    if x >= pw {
+                let mut kv = *k;
+                let mut c_t = ctx_prev[x];
+                let mut prev_nz = if x == 0 { c_t } else { ctx_cur[x - 1] };
+                while x < lim && pos <= safe_end {
+                    let c_ne = ctx_prev[x + 1];
+                    if ((prev_nz | c_t | c_ne) & 0x80) == 0 {
                         break;
                     }
+                    let z = buf.leading_zeros();
+                    if z >= CRX_ESC_ZEROS {
+                        break;
+                    }
+                    let s = buf << z;
+                    let ur = (z.wrapping_sub(1) << kv).wrapping_add((s >> (63 - kv)) as u32);
+                    let dec = u32::from(((buf >> 62) == 2) & (kv != 0));
+                    let inc = u32::from(z > 2) + u32::from(z > 5);
+                    let need = z + 1 + kv;
+                    buf <<= need;
+                    bl -= need;
+                    crx_refill_56_safe(data, &mut pos, &mut buf, &mut bl);
+                    let nk = (kv - dec + inc).min(15);
+                    kv = nk + u32::from(u32::from(c_ne & 0x0F) >= nk + 2);
+                    prev_nz = u8::from(ur != 0) << 7;
+                    out[x] = crx_zz(ur);
+                    ctx_cur[x] = (kv as u8) | prev_nz;
+                    c_t = c_ne;
+                    x += 1;
+                }
+                br.set_state(pos, buf, bl);
+                *k = kv;
+            }
+        }
+        let nz = if x == 0 {
+            if has_prev {
+                ctx_prev[0] | if pw > 1 { ctx_prev[1] } else { ctx_prev[0] }
+            } else {
+                0
+            }
+        } else {
+            let l_nz = ctx_cur[x - 1];
+            if has_prev {
+                l_nz | ctx_prev[x]
+                    | if x + 1 < pw {
+                        ctx_prev[x + 1]
+                    } else {
+                        ctx_prev[x]
+                    }
+            } else {
+                l_nz
+            }
+        };
+        let in_rle = (nz & 0x80) == 0 && x + 1 < pw;
+        if in_rle {
+            let run = crx_read_run(br, x, pw, sp)?;
+            if run > 0 {
+                out[x..x + run].fill(0);
+                ctx_cur[x..x + run].fill(0);
+                x += run;
+                if x >= pw {
+                    break;
                 }
             }
-            let ur = crx_read_gr(&mut br, k, CRX_ESC_ZEROS, CRX_ESC_BITS)?;
-            r1[x] = crx_zz(ur.saturating_add(u32::from(in_rle)));
-            k = crx_pk(k, ur);
-            if y > 0 && x + 1 < pw && u32::from(kt[x + 1]) >= k + 2 {
-                k += 1;
-            }
-            kt1[x] = k as u8;
-            x += 1;
         }
-        std::mem::swap(&mut kt, &mut kt1);
+        let ur = crx_read_gr(br, *k, CRX_ESC_ZEROS, CRX_ESC_BITS)?;
+        let v = crx_zz(ur.saturating_add(u32::from(in_rle)));
+        out[x] = v;
+        let nk = crx_pk_u64(*k, u64::from(ur));
+        *k = if has_prev && x + 1 < pw {
+            nk + u32::from(u32::from(ctx_prev[x + 1] & 0x0F) >= nk + 2)
+        } else {
+            nk
+        };
+        ctx_cur[x] = (*k as u8) | (u8::from(v != 0) << 7);
+        x += 1;
     }
-    crx_check_tail(&br, pad, "HP")
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -2030,7 +2180,13 @@ fn compute_level_dims(
 
 /// 1D inverse LeGall 5/3 lifting with optional left `h[-1]` and right `(l, h)` overlap samples.
 #[inline]
-fn inv53_1d(l: &[i32], h: &[i32], has_left: bool, out: &mut [i32]) {
+fn inv53_1d(l: &[i32], h: &[i32], has_left: bool, out: &mut [i32], simd: bool) {
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::crx_inv53_h_i32(l, h, has_left, out);
+        return;
+    }
+    let _ = simd;
     let n = out.len();
     if n == 0 {
         return;
@@ -2055,6 +2211,46 @@ fn inv53_1d(l: &[i32], h: &[i32], has_left: bool, out: &mut [i32]) {
         let d = (i64::from(hp) + i64::from(hc) + 2) >> 2;
         (i64::from(l[i]) - d).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     };
+    let end = nl.min(h.len().saturating_sub(h_off));
+    let mut ovf = 0i32;
+    if end > 2 {
+        let h0 = h[h_off];
+        ovf |= h0 ^ (h0 >> 31);
+        for i in 1..end {
+            let lv = l[i];
+            let hp = h[i + h_off - 1];
+            let hc = h[i + h_off];
+            ovf |= (lv ^ (lv >> 31)) | (hc ^ (hc >> 31));
+            out[2 * i] = lv.wrapping_sub(hp.wrapping_add(hc).wrapping_add(2) >> 2);
+        }
+        if (ovf & !0x1FFF_FFFF) == 0 {
+            out[0] = even_at(0);
+            for i in end..nl {
+                out[2 * i] = even_at(i);
+            }
+            let extra_e = (n.is_multiple_of(2) && l.len() > nl).then(|| even_at(nl));
+            let avg0 = (i64::from(out[0]) + i64::from(out[2])) >> 1;
+            out[1] =
+                (i64::from(h[h_off]) + avg0).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            for i in 1..end - 1 {
+                let avg = out[2 * i].wrapping_add(out[2 * i + 2]) >> 1;
+                out[2 * i + 1] = h[i + h_off].wrapping_add(avg);
+            }
+            for i in end - 1..nh {
+                let e0 = out[2 * i];
+                let e1 = if 2 * i + 2 < n {
+                    out[2 * i + 2]
+                } else {
+                    extra_e.unwrap_or(e0)
+                };
+                let hi = h[(i + h_off).min(h_last)];
+                let avg = (i64::from(e0) + i64::from(e1)) >> 1;
+                out[2 * i + 1] =
+                    (i64::from(hi) + avg).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            }
+            return;
+        }
+    }
     for i in 0..nl {
         out[2 * i] = even_at(i);
     }
@@ -2073,130 +2269,67 @@ fn inv53_1d(l: &[i32], h: &[i32], has_left: bool, out: &mut [i32]) {
     }
 }
 
-/// 2D inverse LeGall 5/3 lifting (horizontal then vertical) using rolling row buffers.
-fn inv53_2d(
-    bands: (&[i32], &[i32], &[i32], &[i32]),
-    d: CrxLevelDims,
-    ov: CrxTileOverlap,
-    out: &mut [i32],
-) {
-    let (ll, hl, lh, hh) = bands;
-    let (w, h) = (d.out_w, d.out_h);
-    if w == 0 || h == 0 {
+#[inline]
+fn inv53_v_even(lo: &[i32], hp: &[i32], hc: &[i32], dst: &mut [i32], simd: bool) {
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::crx_inv53_v_even_i32(lo, hp, hc, dst);
         return;
     }
-    if d.hh == 0 {
-        inv53_1d(&ll[..d.wl], &hl[..d.wh], ov.left, &mut out[..w]);
+    let _ = simd;
+    let w = dst.len();
+    let mut ovf = 0i32;
+    for x in 0..w {
+        let (vl, vp, vc) = (lo[x], hp[x], hc[x]);
+        ovf |= (vl ^ (vl >> 31)) | (vp ^ (vp >> 31)) | (vc ^ (vc >> 31));
+        dst[x] = vl.wrapping_sub(vp.wrapping_add(vc).wrapping_add(2) >> 2);
+    }
+    if (ovf & !0x1FFF_FFFF) != 0 {
+        for x in 0..w {
+            let dv = (i64::from(hp[x]) + i64::from(hc[x]) + 2) >> 2;
+            dst[x] = (i64::from(lo[x]) - dv).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        }
+    }
+}
+
+#[inline]
+fn inv53_v_odd(hi: &[i32], e0: &[i32], e1: &[i32], dst: &mut [i32], simd: bool) {
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::crx_inv53_v_odd_i32(hi, e0, e1, dst);
         return;
     }
-    let h_off = usize::from(ov.top);
-    let nl = h.div_ceil(2);
-    let nh = h / 2;
-    let h_last = d.hh - 1;
-
-    let mut lo = vec![0i32; w];
-    let mut hi_prev = vec![0i32; w];
-    let mut hi_cur = vec![0i32; w];
-    let mut hi_prev_idx = usize::MAX;
-    let mut hi_cur_idx = usize::MAX;
-
-    let load_hi = |idx: usize, dst: &mut [i32]| {
-        inv53_1d(
-            &lh[idx * d.wl..(idx + 1) * d.wl],
-            &hh[idx * d.wh..(idx + 1) * d.wh],
-            ov.left,
-            dst,
-        );
-    };
-
-    let mut compute_even =
-        |y: usize, dst: &mut [i32], hp_buf: &mut Vec<i32>, hc_buf: &mut Vec<i32>| {
-            let pi = if ov.top {
-                y.min(h_last)
-            } else if y > 0 {
-                (y - 1).min(h_last)
-            } else {
-                0
-            };
-            let ci = (y + h_off).min(h_last);
-            if pi == hi_cur_idx {
-                std::mem::swap(hp_buf, hc_buf);
-                std::mem::swap(&mut hi_prev_idx, &mut hi_cur_idx);
-            } else if pi != hi_prev_idx {
-                load_hi(pi, hp_buf);
-                hi_prev_idx = pi;
-            }
-            if ci != hi_cur_idx {
-                if ci == hi_prev_idx {
-                    hc_buf.copy_from_slice(hp_buf);
-                } else {
-                    load_hi(ci, hc_buf);
-                }
-                hi_cur_idx = ci;
-            }
-            inv53_1d(
-                &ll[y * d.wl..(y + 1) * d.wl],
-                &hl[y * d.wh..(y + 1) * d.wh],
-                ov.left,
-                &mut lo,
-            );
-            for x in 0..w {
-                let dv = (i64::from(hp_buf[x]) + i64::from(hc_buf[x]) + 2) >> 2;
-                dst[x] =
-                    (i64::from(lo[x]) - dv).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            }
-        };
-
-    for y in 0..nl {
-        compute_even(
-            y,
-            &mut out[2 * y * w..(2 * y + 1) * w],
-            &mut hi_prev,
-            &mut hi_cur,
-        );
-        if y > 0 {
-            // `hi_prev` now holds row `((y - 1) + h_off).min(h_last)`!
-            let oy = 2 * y - 1;
-            let (top, rest) = out.split_at_mut(oy * w);
-            let (mid, bot) = rest.split_at_mut(w);
-            let e0 = &top[(oy - 1) * w..oy * w];
-            let e1 = &bot[..w];
-            for x in 0..w {
-                let avg = (i64::from(e0[x]) + i64::from(e1[x])) >> 1;
-                mid[x] = (i64::from(hi_prev[x]) + avg)
-                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                    as i32;
-            }
+    let _ = simd;
+    let w = dst.len();
+    let mut ovf = 0i32;
+    for x in 0..w {
+        let (vh, v0, v1) = (hi[x], e0[x], e1[x]);
+        ovf |= (vh ^ (vh >> 31)) | (v0 ^ (v0 >> 31)) | (v1 ^ (v1 >> 31));
+        dst[x] = vh.wrapping_add(v0.wrapping_add(v1) >> 1);
+    }
+    if (ovf & !0x1FFF_FFFF) != 0 {
+        for x in 0..w {
+            let avg = (i64::from(e0[x]) + i64::from(e1[x])) >> 1;
+            dst[x] =
+                (i64::from(hi[x]) + avg).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         }
     }
-    if nh == nl {
-        // Even height: emit final odd row `2 * (nl - 1) + 1`.
-        let last_hi = ((nl - 1) + h_off).min(h_last);
-        let oy = 2 * nl - 1;
-        if d.hl > nl {
-            let mut extra_e = vec![0i32; w];
-            compute_even(nl, &mut extra_e, &mut hi_prev, &mut hi_cur);
-            let (top, rest) = out.split_at_mut(oy * w);
-            let e0 = &top[(oy - 1) * w..oy * w];
-            let mid = &mut rest[..w];
-            for x in 0..w {
-                let avg = (i64::from(e0[x]) + i64::from(extra_e[x])) >> 1;
-                mid[x] = (i64::from(hi_prev[x]) + avg)
-                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                    as i32;
-            }
-        } else {
-            if hi_cur_idx != last_hi {
-                load_hi(last_hi, &mut hi_cur);
-            }
-            let (top, rest) = out.split_at_mut(oy * w);
-            let e0 = &top[(oy - 1) * w..oy * w];
-            let mid = &mut rest[..w];
-            for x in 0..w {
-                mid[x] = hi_cur[x].saturating_add(e0[x]);
-            }
-        }
+}
+
+#[inline]
+fn clamp_row_to_u16(src: &[i32], dst: &mut [u16], max_val: u16, simd: bool) -> bool {
+    #[cfg(feature = "simd")]
+    if simd {
+        return libimg_simd::crx_clamp_i32_to_u16(src, dst, max_val);
     }
+    let _ = simd;
+    let mv = i32::from(max_val);
+    let mut ok = true;
+    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+        ok &= (v as u32) <= (mv as u32);
+        *d = v.clamp(0, mv) as u16;
+    }
+    ok
 }
 
 struct QpMap {
@@ -2205,58 +2338,448 @@ struct QpMap {
     vals: Vec<i32>,
 }
 
-fn dequant_band(
-    buf: &mut [i32],
-    bw: usize,
-    bh: usize,
-    level_1based: usize, // 1 = finest, 2 = mid, 3 = coarsest
-    band: CrxBandDesc,
-    qp: Option<&QpMap>,
-) -> ImgResult<()> {
-    if band.q_mult == 0 {
-        if band.q_base != 1 {
-            let s = band.q_base;
-            for v in buf.iter_mut() {
-                *v = v.saturating_mul(s);
-            }
+struct CrxDequant {
+    q_base: i32,
+    x_shift: u32,
+    y_span: usize,
+    step_lut: Option<[i32; 36]>,
+    step_row: Vec<i32>,
+}
+
+impl CrxDequant {
+    fn new(band: CrxBandDesc, level_1based: usize, qp: Option<&QpMap>) -> ImgResult<Self> {
+        if band.q_mult == 0 {
+            return Ok(Self {
+                q_base: band.q_base,
+                x_shift: 0,
+                y_span: 1,
+                step_lut: None,
+                step_row: Vec::new(),
+            });
         }
-        return Ok(());
+        let Some(qp) = qp else {
+            return Err(ImgError::malformed(
+                "CRX v2 band requires QP map (q_mult != 0)",
+                Some(band.offset),
+            ));
+        };
+        let qm = i64::from(band.q_mult);
+        let qb = i64::from(band.q_base);
+        let mut lut = [0i32; 36];
+        for (qr, slot) in lut.iter_mut().enumerate() {
+            let qs = i64::from(Q_STEP_TBL[qr % 6] >> (6 - qr / 6));
+            *slot = (((qs * qm) >> 3) + qb) as i32;
+        }
+        let lv = level_1based.min(3);
+        Ok(Self {
+            q_base: band.q_base,
+            x_shift: (3 - lv) as u32,
+            y_span: 1usize << (lv - 1),
+            step_lut: Some(lut),
+            step_row: vec![0i32; qp.w],
+        })
     }
-    let Some(qp) = qp else {
-        return Err(ImgError::malformed(
-            "CRX v2 band requires QP map (q_mult != 0)",
-            Some(band.offset),
-        ));
-    };
-    let qm = i64::from(band.q_mult);
-    let qb = i64::from(band.q_base);
-    let x_shift = 3 - level_1based.min(3); // L1: 2, L2: 1, L3: 0
-    let y_span = 1usize << (level_1based.min(3) - 1); // L1: 1, L2: 2, L3: 4
-    let mut step_row = vec![0i32; qp.w];
-    for y in 0..bh {
-        let y0 = (y * y_span).min(qp.h - 1);
-        let y1 = (y0 + y_span).min(qp.h);
-        let cnt = (y1 - y0) as i32;
-        for (qx, slot) in step_row.iter_mut().enumerate() {
-            let qv = if cnt == 1 {
-                qp.vals[y0 * qp.w + qx]
-            } else {
+
+    #[inline]
+    fn apply_row(
+        &mut self,
+        row: &mut [i32],
+        y: usize,
+        qp: Option<&QpMap>,
+        simd: bool,
+    ) -> ImgResult<()> {
+        let Some(lut) = self.step_lut else {
+            if self.q_base != 1 {
+                #[cfg(feature = "simd")]
+                if simd {
+                    libimg_simd::crx_dequant_row_i32(row, self.q_base);
+                    return Ok(());
+                }
+                let _ = simd;
+                let s = self.q_base;
+                for v in row.iter_mut() {
+                    *v = v.saturating_mul(s);
+                }
+            }
+            return Ok(());
+        };
+        let Some(qp) = qp else {
+            return Err(ImgError::malformed(
+                "CRX v2 band requires QP map (q_mult != 0)",
+                None,
+            ));
+        };
+        let y0 = (y * self.y_span).min(qp.h - 1);
+        let y1 = (y0 + self.y_span).min(qp.h);
+        let cnt = y1 - y0;
+        if cnt == 1 {
+            let qrow = &qp.vals[y0 * qp.w..(y0 + 1) * qp.w];
+            for (&qv, slot) in qrow.iter().zip(self.step_row.iter_mut()) {
+                let qr = qv.saturating_add(4);
+                let Some(&step) = lut.get(qr as usize) else {
+                    return Err(crx_qstep_v1(qr).err().unwrap_or_else(|| {
+                        ImgError::unsupported("unsupported CRX quant parameter", None)
+                    }));
+                };
+                *slot = step;
+            }
+        } else {
+            let cnt_i = cnt as i64;
+            for (qx, slot) in self.step_row.iter_mut().enumerate() {
                 let mut s = 0i64;
                 for yy in y0..y1 {
                     s += i64::from(qp.vals[yy * qp.w + qx]);
                 }
-                (s / i64::from(cnt)) as i32
-            };
-            let qs = i64::from(crx_qstep_v1(qv.saturating_add(4))?);
-            *slot = (((qs * qm) >> 3) + qb) as i32;
+                let qr = ((s / cnt_i) as i32).saturating_add(4);
+                let Some(&step) = lut.get(qr as usize) else {
+                    return Err(crx_qstep_v1(qr).err().unwrap_or_else(|| {
+                        ImgError::unsupported("unsupported CRX quant parameter", None)
+                    }));
+                };
+                *slot = step;
+            }
         }
-        let row = &mut buf[y * bw..(y + 1) * bw];
+        #[cfg(feature = "simd")]
+        if simd {
+            libimg_simd::crx_dequant_qp_row_i32(row, &self.step_row, self.x_shift);
+            return Ok(());
+        }
+        let _ = simd;
+        let last = self.step_row.len() - 1;
+        let sh = self.x_shift;
         for (x, v) in row.iter_mut().enumerate() {
-            let qx = (x >> x_shift).min(qp.w - 1);
-            *v = v.saturating_mul(step_row[qx]);
+            *v = v.saturating_mul(self.step_row[(x >> sh).min(last)]);
+        }
+        Ok(())
+    }
+}
+
+struct CrxLlStream<'a> {
+    br: MsbBitReader<'a>,
+    spec: CrxLlSpec,
+    state: (u32, u32, usize),
+    prev: Vec<i32>,
+    cur: Vec<i32>,
+    dq: CrxDequant,
+    y: usize,
+}
+
+impl<'a> CrxLlStream<'a> {
+    fn new(src: &'a [u8], spec: CrxLlSpec, dq: CrxDequant) -> Self {
+        Self {
+            br: MsbBitReader::new(src, "CRX LL"),
+            spec,
+            state: (0, 0, 0),
+            prev: vec![0i32; spec.pw],
+            cur: vec![0i32; spec.pw],
+            dq,
+            y: 0,
         }
     }
-    Ok(())
+
+    #[inline]
+    fn next_row(&mut self, qp: Option<&QpMap>, simd: bool, dst: &mut [i32]) -> ImgResult<()> {
+        let r0 = (self.y > 0).then_some(self.prev.as_slice());
+        decode_crx_ll_row(
+            &mut self.br,
+            r0,
+            &mut self.cur,
+            self.spec,
+            &mut self.state,
+            simd,
+        )?;
+        dst[..self.spec.pw].copy_from_slice(&self.cur);
+        self.dq
+            .apply_row(&mut dst[..self.spec.pw], self.y, qp, simd)?;
+        std::mem::swap(&mut self.prev, &mut self.cur);
+        self.y += 1;
+        Ok(())
+    }
+
+    fn drain_and_finish(&mut self, qp: Option<&QpMap>, simd: bool) -> ImgResult<()> {
+        while self.y < self.spec.ph {
+            let r0 = (self.y > 0).then_some(self.prev.as_slice());
+            decode_crx_ll_row(
+                &mut self.br,
+                r0,
+                &mut self.cur,
+                self.spec,
+                &mut self.state,
+                simd,
+            )?;
+            self.dq.apply_row(&mut self.prev, self.y, qp, simd)?;
+            std::mem::swap(&mut self.prev, &mut self.cur);
+            self.y += 1;
+        }
+        crx_check_tail(&self.br, self.spec.pad, "LL/QP")
+    }
+}
+
+struct CrxHpStream<'a> {
+    br: MsbBitReader<'a>,
+    ph: usize,
+    pad: u16,
+    state: (u32, usize),
+    ctx_prev: Vec<u8>,
+    ctx_cur: Vec<u8>,
+    dq: CrxDequant,
+    y: usize,
+}
+
+impl<'a> CrxHpStream<'a> {
+    fn new(src: &'a [u8], pw: usize, ph: usize, pad: u16, dq: CrxDequant) -> Self {
+        Self {
+            br: MsbBitReader::new(src, "CRX HP"),
+            ph,
+            pad,
+            state: (0, 0),
+            ctx_prev: vec![0u8; pw],
+            ctx_cur: vec![0u8; pw],
+            dq,
+            y: 0,
+        }
+    }
+
+    #[inline]
+    fn next_row(&mut self, qp: Option<&QpMap>, simd: bool, dst: &mut [i32]) -> ImgResult<()> {
+        decode_crx_hp_row(
+            &mut self.br,
+            &self.ctx_prev,
+            &mut self.ctx_cur,
+            dst,
+            &mut self.state,
+            self.y > 0,
+            simd,
+        )?;
+        self.dq.apply_row(dst, self.y, qp, simd)?;
+        std::mem::swap(&mut self.ctx_prev, &mut self.ctx_cur);
+        self.y += 1;
+        Ok(())
+    }
+
+    fn drain_and_finish(
+        &mut self,
+        qp: Option<&QpMap>,
+        simd: bool,
+        scratch: &mut [i32],
+    ) -> ImgResult<()> {
+        while self.y < self.ph {
+            self.next_row(qp, simd, scratch)?;
+        }
+        crx_check_tail(&self.br, self.pad, "HP")
+    }
+}
+
+/// Row-streaming 2D inverse LeGall 5/3 lifting stage (keeps only rolling row buffers in L1/L2).
+struct CrxLevelStream<'a> {
+    d: CrxLevelDims,
+    ov: CrxTileOverlap,
+    ll: CrxRowSource<'a>,
+    hl: CrxHpStream<'a>,
+    lh: CrxHpStream<'a>,
+    hh: CrxHpStream<'a>,
+    ll_row: Vec<i32>,
+    hl_row: Vec<i32>,
+    lh_row: Vec<i32>,
+    hh_row: Vec<i32>,
+    lo: Vec<i32>,
+    hi_prev: Vec<i32>,
+    hi_cur: Vec<i32>,
+    e_prev: Vec<i32>,
+    e_cur: Vec<i32>,
+    hi_prev_idx: usize,
+    hi_cur_idx: usize,
+    hi_next: usize,
+    out_y: usize,
+}
+
+enum CrxRowSource<'a> {
+    Ll(Box<CrxLlStream<'a>>),
+    Level(Box<CrxLevelStream<'a>>),
+}
+
+impl CrxRowSource<'_> {
+    #[inline]
+    fn next_row(&mut self, qp: Option<&QpMap>, simd: bool, dst: &mut [i32]) -> ImgResult<()> {
+        match self {
+            Self::Ll(s) => s.next_row(qp, simd, dst),
+            Self::Level(s) => s.next_row(qp, simd, dst),
+        }
+    }
+
+    fn drain_and_finish(&mut self, qp: Option<&QpMap>, simd: bool) -> ImgResult<()> {
+        match self {
+            Self::Ll(s) => s.drain_and_finish(qp, simd),
+            Self::Level(s) => s.drain_and_finish(qp, simd),
+        }
+    }
+}
+
+impl<'a> CrxLevelStream<'a> {
+    fn new(
+        d: CrxLevelDims,
+        ov: CrxTileOverlap,
+        ll: CrxRowSource<'a>,
+        hl: CrxHpStream<'a>,
+        lh: CrxHpStream<'a>,
+        hh: CrxHpStream<'a>,
+    ) -> Self {
+        let w = d.out_w;
+        Self {
+            d,
+            ov,
+            ll,
+            hl,
+            lh,
+            hh,
+            ll_row: vec![0i32; d.wl],
+            hl_row: vec![0i32; d.wh],
+            lh_row: vec![0i32; d.wl],
+            hh_row: vec![0i32; d.wh],
+            lo: vec![0i32; w],
+            hi_prev: vec![0i32; w],
+            hi_cur: vec![0i32; w],
+            e_prev: vec![0i32; w],
+            e_cur: vec![0i32; w],
+            hi_prev_idx: usize::MAX,
+            hi_cur_idx: usize::MAX,
+            hi_next: 0,
+            out_y: 0,
+        }
+    }
+
+    #[inline]
+    fn pull_hi_into_prev(&mut self, idx: usize, qp: Option<&QpMap>, simd: bool) -> ImgResult<()> {
+        debug_assert_eq!(idx, self.hi_next);
+        self.lh.next_row(qp, simd, &mut self.lh_row)?;
+        self.hh.next_row(qp, simd, &mut self.hh_row)?;
+        inv53_1d(
+            &self.lh_row,
+            &self.hh_row,
+            self.ov.left,
+            &mut self.hi_prev,
+            simd,
+        );
+        self.hi_prev_idx = idx;
+        self.hi_next = idx + 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn pull_hi_into_cur(&mut self, idx: usize, qp: Option<&QpMap>, simd: bool) -> ImgResult<()> {
+        debug_assert_eq!(idx, self.hi_next);
+        self.lh.next_row(qp, simd, &mut self.lh_row)?;
+        self.hh.next_row(qp, simd, &mut self.hh_row)?;
+        inv53_1d(
+            &self.lh_row,
+            &self.hh_row,
+            self.ov.left,
+            &mut self.hi_cur,
+            simd,
+        );
+        self.hi_cur_idx = idx;
+        self.hi_next = idx + 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn compute_even(&mut self, y: usize, qp: Option<&QpMap>, simd: bool) -> ImgResult<()> {
+        let h_off = usize::from(self.ov.top);
+        let h_last = self.d.hh - 1;
+        let pi = if self.ov.top {
+            y.min(h_last)
+        } else if y > 0 {
+            (y - 1).min(h_last)
+        } else {
+            0
+        };
+        let ci = (y + h_off).min(h_last);
+        if pi == self.hi_cur_idx {
+            std::mem::swap(&mut self.hi_prev, &mut self.hi_cur);
+            std::mem::swap(&mut self.hi_prev_idx, &mut self.hi_cur_idx);
+        } else if pi != self.hi_prev_idx {
+            self.pull_hi_into_prev(pi, qp, simd)?;
+        }
+        if ci != self.hi_cur_idx {
+            if ci == self.hi_prev_idx {
+                self.hi_cur.copy_from_slice(&self.hi_prev);
+                self.hi_cur_idx = ci;
+            } else {
+                self.pull_hi_into_cur(ci, qp, simd)?;
+            }
+        }
+        self.ll.next_row(qp, simd, &mut self.ll_row)?;
+        self.hl.next_row(qp, simd, &mut self.hl_row)?;
+        inv53_1d(&self.ll_row, &self.hl_row, self.ov.left, &mut self.lo, simd);
+        inv53_v_even(&self.lo, &self.hi_prev, &self.hi_cur, &mut self.e_cur, simd);
+        Ok(())
+    }
+
+    #[inline]
+    fn next_row(&mut self, qp: Option<&QpMap>, simd: bool, dst: &mut [i32]) -> ImgResult<()> {
+        let oy = self.out_y;
+        self.out_y = oy + 1;
+        let w = self.d.out_w;
+        if w == 0 || self.d.out_h == 0 {
+            return Ok(());
+        }
+        if self.d.hh == 0 {
+            self.ll.next_row(qp, simd, &mut self.ll_row)?;
+            self.hl.next_row(qp, simd, &mut self.hl_row)?;
+            inv53_1d(
+                &self.ll_row,
+                &self.hl_row,
+                self.ov.left,
+                &mut dst[..w],
+                simd,
+            );
+            return Ok(());
+        }
+        if oy == 0 {
+            self.compute_even(0, qp, simd)?;
+            dst[..w].copy_from_slice(&self.e_cur);
+            return Ok(());
+        }
+        if (oy & 1) == 0 {
+            // Already computed while producing the preceding odd row `oy - 1`.
+            dst[..w].copy_from_slice(&self.e_cur);
+            return Ok(());
+        }
+        let y = oy.div_ceil(2);
+        let nl = self.d.out_h.div_ceil(2);
+        if y < nl || self.d.hl > nl {
+            std::mem::swap(&mut self.e_prev, &mut self.e_cur);
+            self.compute_even(y, qp, simd)?;
+            inv53_v_odd(
+                &self.hi_prev,
+                &self.e_prev,
+                &self.e_cur,
+                &mut dst[..w],
+                simd,
+            );
+        } else {
+            let h_off = usize::from(self.ov.top);
+            let last_hi = ((nl - 1) + h_off).min(self.d.hh - 1);
+            if self.hi_cur_idx != last_hi {
+                self.pull_hi_into_cur(last_hi, qp, simd)?;
+            }
+            for ((d, &hi), &e) in dst[..w]
+                .iter_mut()
+                .zip(&self.hi_cur[..w])
+                .zip(&self.e_cur[..w])
+            {
+                *d = hi.saturating_add(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_and_finish(&mut self, qp: Option<&QpMap>, simd: bool) -> ImgResult<()> {
+        self.ll.drain_and_finish(qp, simd)?;
+        self.hl.drain_and_finish(qp, simd, &mut self.hl_row)?;
+        self.lh.drain_and_finish(qp, simd, &mut self.lh_row)?;
+        self.hh.drain_and_finish(qp, simd, &mut self.hh_row)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2276,22 +2799,49 @@ struct PlaneJob {
     tile_sy: usize,
 }
 
-fn decode_plane_into(
+#[inline]
+fn emit_crx_row(
+    srow: &[i32],
+    drow: &mut [u16],
+    max_val: u16,
+    is_lossless: bool,
+    err_off: u64,
+    simd: bool,
+) -> ImgResult<()> {
+    let in_range = clamp_row_to_u16(srow, drow, max_val, simd);
+    if is_lossless && !in_range {
+        let mv = i32::from(max_val);
+        let bad = srow
+            .iter()
+            .copied()
+            .find(|&v| v < 0 || v > mv)
+            .unwrap_or(-1);
+        return Err(ImgError::malformed(
+            format!("CRX lossless sample {bad} out of range 0..={max_val}"),
+            Some(err_off),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_plane_rows<F: FnMut(usize, &[u16])>(
     raw: &[u8],
     plane: &CrxPlaneDesc,
     cmp1: Cmp1Header,
     job: PlaneJob,
     qp: Option<&QpMap>,
-    dst: &mut [u16],
+    simd: bool,
+    mut on_row: F,
 ) -> ImgResult<()> {
     let bits = cmp1.bit_depth.bits();
     let init = 1i32 << (bits - 1);
-    let max_val = (1i32 << bits) - 1;
+    let max_val = ((1i32 << bits) - 1) as u16;
     let out_w = job.px1 - job.px0;
     let band_slice = |b: CrxBandDesc| -> &[u8] {
         let s = (b.offset - plane.offset) as usize;
         &raw[s..s + b.size as usize]
     };
+    let mut row_u16 = vec![0u16; out_w];
 
     if cmp1.image_levels == 0 {
         let b0 = plane.bands[0];
@@ -2308,24 +2858,21 @@ fn decode_plane_into(
         let mut state = (0u32, 0u32, 0usize);
         let mut prev = vec![0i32; job.pw];
         let mut cur = vec![0i32; job.pw];
+        let is_lossless = b0.q_base == 1 && b0.q_mult == 0;
+        let mv = i32::from(max_val);
         for y in 0..job.py1 {
             let r0 = (y > 0).then_some(prev.as_slice());
-            decode_crx_ll_row(&mut br, r0, &mut cur, spec, &mut state)?;
+            decode_crx_ll_row(&mut br, r0, &mut cur, spec, &mut state, simd)?;
             if y >= job.py0 {
-                let drow = &mut dst[(y - job.py0) * out_w..(y - job.py0 + 1) * out_w];
-                for (dx, &v) in cur[job.px0..job.px1].iter().enumerate() {
-                    if b0.q_base == 1 && b0.q_mult == 0 {
-                        if v < 0 || v > max_val {
-                            return Err(ImgError::malformed(
-                                format!("CRX lossless sample {v} out of range 0..={max_val}"),
-                                Some(b0.offset),
-                            ));
-                        }
-                        drow[dx] = v as u16;
-                    } else {
-                        drow[dx] = v.saturating_mul(b0.q_base).clamp(0, max_val) as u16;
+                let srow = &cur[job.px0..job.px1];
+                if is_lossless {
+                    emit_crx_row(srow, &mut row_u16, max_val, true, b0.offset, simd)?;
+                } else {
+                    for (slot, &v) in row_u16.iter_mut().zip(srow.iter()) {
+                        *slot = v.saturating_mul(b0.q_base).clamp(0, mv) as u16;
                     }
                 }
+                on_row(y - job.py0, &row_u16);
             }
             std::mem::swap(&mut prev, &mut cur);
         }
@@ -2339,8 +2886,7 @@ fn decode_plane_into(
     let dims = compute_level_dims(job.pw, job.ph, levels, job.ov);
     let coarsest = dims[levels - 1];
     let b0 = plane.bands[0];
-    let mut ll = vec![0i32; coarsest.wl * coarsest.hl];
-    decode_crx_ll(
+    let mut stream = CrxRowSource::Ll(Box::new(CrxLlStream::new(
         band_slice(b0),
         CrxLlSpec {
             pw: coarsest.wl,
@@ -2351,50 +2897,152 @@ fn decode_plane_into(
             esc_bits: CRX_ESC_BITS,
             pad: b0.pad,
         },
-        &mut ll,
-    )?;
-    dequant_band(&mut ll, coarsest.wl, coarsest.hl, levels, b0, qp)?;
+        CrxDequant::new(b0, levels, qp)?,
+    )));
 
     for step in 0..levels {
         let lv_idx = levels - 1 - step; // coarsest -> finest (0)
+        let lv1 = lv_idx + 1;
         let d = dims[lv_idx];
         let bi_base = 1 + 3 * step;
         let b_hl = plane.bands[bi_base];
         let b_lh = plane.bands[bi_base + 1];
         let b_hh = plane.bands[bi_base + 2];
-
-        let mut hl = vec![0i32; d.wh * d.hl];
-        let mut lh = vec![0i32; d.wl * d.hh];
-        let mut hh = vec![0i32; d.wh * d.hh];
-        decode_crx_hp(band_slice(b_hl), d.wh, d.hl, b_hl.pad, &mut hl)?;
-        decode_crx_hp(band_slice(b_lh), d.wl, d.hh, b_lh.pad, &mut lh)?;
-        decode_crx_hp(band_slice(b_hh), d.wh, d.hh, b_hh.pad, &mut hh)?;
-
-        let lv1 = lv_idx + 1;
-        dequant_band(&mut hl, d.wh, d.hl, lv1, b_hl, qp)?;
-        dequant_band(&mut lh, d.wl, d.hh, lv1, b_lh, qp)?;
-        dequant_band(&mut hh, d.wh, d.hh, lv1, b_hh, qp)?;
-
-        let mut next = vec![0i32; d.out_w * d.out_h];
-        inv53_2d((&ll, &hl, &lh, &hh), d, job.ov, &mut next);
-        ll = next;
+        let hl = CrxHpStream::new(
+            band_slice(b_hl),
+            d.wh,
+            d.hl,
+            b_hl.pad,
+            CrxDequant::new(b_hl, lv1, qp)?,
+        );
+        let lh = CrxHpStream::new(
+            band_slice(b_lh),
+            d.wl,
+            d.hh,
+            b_lh.pad,
+            CrxDequant::new(b_lh, lv1, qp)?,
+        );
+        let hh = CrxHpStream::new(
+            band_slice(b_hh),
+            d.wh,
+            d.hh,
+            b_hh.pad,
+            CrxDequant::new(b_hh, lv1, qp)?,
+        );
+        stream = CrxRowSource::Level(Box::new(CrxLevelStream::new(d, job.ov, stream, hl, lh, hh)));
     }
 
     let is_lossless = plane.bands[..cmp1.n_bands()]
         .iter()
         .all(|b| b.q_mult == 0 && b.q_base == 1);
-    for y in job.py0..job.py1 {
-        let srow = &ll[y * job.pw + job.px0..y * job.pw + job.px1];
-        let drow = &mut dst[(y - job.py0) * out_w..(y - job.py0 + 1) * out_w];
-        for (slot, &v) in drow.iter_mut().zip(srow.iter()) {
-            if is_lossless && (v < 0 || v > max_val) {
-                return Err(ImgError::malformed(
-                    format!("CRX lossless sample {v} out of range 0..={max_val}"),
-                    Some(plane.offset),
-                ));
-            }
-            *slot = v.clamp(0, max_val) as u16;
+    let mut out_row = vec![0i32; job.pw];
+    for y in 0..job.py1 {
+        stream.next_row(qp, simd, &mut out_row)?;
+        if y >= job.py0 {
+            emit_crx_row(
+                &out_row[job.px0..job.px1],
+                &mut row_u16,
+                max_val,
+                is_lossless,
+                plane.offset,
+                simd,
+            )?;
+            on_row(y - job.py0, &row_u16);
         }
+    }
+    if job.py1 == job.ph {
+        stream.drain_and_finish(qp, simd)?;
+    }
+    Ok(())
+}
+
+/// Decode two paired lossless `image_levels == 0` Bayer planes sharing a tile row phase
+/// (`(0, 1)` or `(2, 3)`) in 2-way lockstep ILP, interleaving directly into `out`.
+#[cfg(feature = "simd")]
+fn decode_ll_pair_direct(
+    pair: [(&[u8], &CrxPlaneDesc, PlaneJob); 2],
+    cmp1: Cmp1Header,
+    sroi: Region,
+    out: &mut [u16],
+) -> ImgResult<()> {
+    let [(raw0, p0, j0), (raw1, p1, j1)] = pair;
+    let b0 = p0.bands[0];
+    let b1 = p1.bands[0];
+    let s0 = &raw0[(b0.offset - p0.offset) as usize..][..b0.size as usize];
+    let s1 = &raw1[(b1.offset - p1.offset) as usize..][..b1.size as usize];
+    let bits = cmp1.bit_depth.bits();
+    let init = 1i32 << (bits - 1);
+    let max_val = ((1i32 << bits) - 1) as u16;
+    let pw = j0.pw;
+    let out_w = j0.px1 - j0.px0;
+    let mut st0 = libimg_simd::CrxBitState::default();
+    let mut st1 = libimg_simd::CrxBitState::default();
+    let mut prev0 = vec![0i32; pw];
+    let mut cur0 = vec![0i32; pw];
+    let mut prev1 = vec![0i32; pw];
+    let mut cur1 = vec![0i32; pw];
+    let mut u0 = vec![0u16; out_w];
+    let mut u1 = vec![0u16; out_w];
+    let rw = sroi.w as usize;
+    let dy0 = j0.tile_sy + 2 * j0.py0 + (j0.plane_idx >> 1) - sroi.y as usize;
+    let dx0 = j0.tile_sx + 2 * j0.px0 - sroi.x as usize;
+    for y in 0..j0.py1 {
+        let (pr0, pr1): (&[i32], &[i32]) = if y > 0 { (&prev0, &prev1) } else { (&[], &[]) };
+        let ok = libimg_simd::crx_decode_ll_row_pair(
+            libimg_simd::CrxLlRowStream {
+                src: s0,
+                state: &mut st0,
+                prev: pr0,
+                out: &mut cur0,
+            },
+            libimg_simd::CrxLlRowStream {
+                src: s1,
+                state: &mut st1,
+                prev: pr1,
+                out: &mut cur1,
+            },
+            init,
+        );
+        if !ok {
+            return Err(ImgError::malformed(
+                "malformed or truncated CRX LL bitstream",
+                Some(b0.offset),
+            ));
+        }
+        if y >= j0.py0 {
+            emit_crx_row(
+                &cur0[j0.px0..j0.px1],
+                &mut u0,
+                max_val,
+                true,
+                b0.offset,
+                true,
+            )?;
+            emit_crx_row(
+                &cur1[j1.px0..j1.px1],
+                &mut u1,
+                max_val,
+                true,
+                b1.offset,
+                true,
+            )?;
+            let r = y - j0.py0;
+            let drow = &mut out[(dy0 + 2 * r) * rw + dx0..][..2 * out_w];
+            let (pairs, _) = drow.as_chunks_mut::<2>();
+            for ((slot, &a), &b) in pairs.iter_mut().zip(u0.iter()).zip(u1.iter()) {
+                *slot = [a, b];
+            }
+        }
+        std::mem::swap(&mut prev0, &mut cur0);
+        std::mem::swap(&mut prev1, &mut cur1);
+    }
+    if j0.py1 == j0.ph {
+        let mut br0 = MsbBitReader::new(s0, "CRX LL");
+        br0.set_state(st0.pos, st0.buf, st0.bits_left);
+        crx_check_tail(&br0, b0.pad, "LL")?;
+        let mut br1 = MsbBitReader::new(s1, "CRX LL");
+        br1.set_state(st1.pos, st1.buf, st1.bits_left);
+        crx_check_tail(&br1, b1.pad, "LL")?;
     }
     Ok(())
 }
@@ -2569,7 +3217,7 @@ fn decode_region(
                 .saturating_add(qp_live)
                 .saturating_add(qp_read),
         )?;
-        let raw = read_chunk_bytes(dctx.source, t.qp_offset, qp_read, dctx.budget)?;
+        let raw = dctx.borrow_chunk(t.qp_offset, qp_read)?;
         let mut vals = try_alloc_vec_filled(qw * qh, 0i32, dctx.budget)?;
         decode_crx_ll(
             &raw,
@@ -2583,35 +3231,55 @@ fn decode_region(
                 pad: t.qp_pad,
             },
             &mut vals,
+            dctx.exec.simd_enabled,
         )?;
         qp_maps.push(Some(QpMap { w: qw, h: qh, vals }));
     }
 
-    let max_job_scratch = jobs
+    let simd = dctx.exec.simd_enabled;
+    let job_work = |j: &PlaneJob| -> u64 {
+        if cmp1.image_levels == 0 {
+            // `prev` + `cur` (`i32`) + `row_u16` (`u16`).
+            (j.pw as u64) * 10
+        } else {
+            // Rolling row buffers across <= 3 streaming 5/3 IDWT levels + LL + QP step rows.
+            ((j.pw + 16) as u64) * 128
+        }
+    };
+    // Charge the compressed plane payload size uniformly for resident and non-resident
+    // sources so `max_live_bytes` remains deterministic across `SliceSource`/`FileSource`
+    // while `borrow_chunk` still avoids copying when `dctx.exec.direct` is present.
+    let max_par_scratch = jobs
         .iter()
         .map(|j| {
             let p_sz = hit_tiles[j.tile_hit_idx].0.planes[j.plane_idx].size;
             let dst_sz = ((j.px1 - j.px0) as u64) * ((j.py1 - j.py0) as u64) * 2;
-            let work = if cmp1.image_levels == 0 {
-                (j.pw as u64) * 8
-            } else {
-                // Subbands (ll+hl+lh+hh) + output `next` i32 plane at finest level (~8 B/px).
-                ((j.pw + 4) as u64) * ((j.ph + 4) as u64) * 8
-            };
-            p_sz.saturating_add(dst_sz).saturating_add(work)
+            p_sz.saturating_add(dst_sz).saturating_add(job_work(j))
+        })
+        .max()
+        .unwrap_or(0);
+    let max_seq_scratch = jobs
+        .iter()
+        .map(|j| {
+            let p_sz = hit_tiles[j.tile_hit_idx].0.planes[j.plane_idx].size;
+            p_sz.saturating_add(job_work(j))
         })
         .max()
         .unwrap_or(0);
     let base_live = out_bytes.saturating_add(meta_live).saturating_add(qp_live);
     let workers = if dctx.source.is_seekable() {
         dctx.exec
-            .active_workers(jobs.len(), base_live, max_job_scratch, dctx.budget)
+            .active_workers(jobs.len(), base_live, max_par_scratch, dctx.budget)
     } else {
         1
     };
-    dctx.budget.check_alloc_bytes(
-        base_live.saturating_add(max_job_scratch.saturating_mul(workers as u64)),
-    )?;
+    let needed_scratch = if workers > 1 && dctx.exec.executor.is_some() {
+        max_par_scratch.saturating_mul(workers as u64)
+    } else {
+        max_seq_scratch
+    };
+    dctx.budget
+        .check_alloc_bytes(base_live.saturating_add(needed_scratch))?;
 
     let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
     if workers > 1
@@ -2630,9 +3298,20 @@ fn decode_region(
                 let mut slices: Vec<&mut [u16]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
                 exec_fn(&mut slices, &|i, dst| {
                     let j = chunk[i];
+                    let out_w = j.px1 - j.px0;
                     let plane = &hit_tiles[j.tile_hit_idx].0.planes[j.plane_idx];
-                    let raw = read_chunk_bytes(dctx.source, plane.offset, plane.size, dctx.budget)?;
-                    decode_plane_into(&raw, plane, cmp1, j, qp_maps[j.tile_hit_idx].as_ref(), dst)
+                    let raw = dctx.borrow_chunk(plane.offset, plane.size)?;
+                    decode_plane_rows(
+                        &raw,
+                        plane,
+                        cmp1,
+                        j,
+                        qp_maps[j.tile_hit_idx].as_ref(),
+                        simd,
+                        |r, srow| {
+                            dst[r * out_w..(r + 1) * out_w].copy_from_slice(srow);
+                        },
+                    )
                 })?;
             }
             for (buf, &j) in bufs.iter().zip(chunk.iter()) {
@@ -2640,28 +3319,67 @@ fn decode_region(
             }
         }
     } else {
-        let mut pbuf = Vec::new();
-        for &j in &jobs {
-            let need = (j.px1 - j.px0) * (j.py1 - j.py0);
-            if need > pbuf.len() && pbuf.try_reserve(need - pbuf.len()).is_err() {
-                return Err(ImgError::budget_exceeded(
-                    BudgetKind::LiveBytes,
-                    dctx.budget.max_live_bytes,
-                    (need as u64).saturating_mul(2),
-                ));
+        let rw = sroi.w as usize;
+        let sx0 = sroi.x as usize;
+        let sy0 = sroi.y as usize;
+        let mut ji = 0usize;
+        while ji < jobs.len() {
+            #[cfg(feature = "simd")]
+            if simd && cmp1.image_levels == 0 && cmp1.n_planes == 4 && ji + 1 < jobs.len() {
+                let j0 = jobs[ji];
+                let j1 = jobs[ji + 1];
+                let p0 = &hit_tiles[j0.tile_hit_idx].0.planes[j0.plane_idx];
+                let p1 = &hit_tiles[j1.tile_hit_idx].0.planes[j1.plane_idx];
+                let pair_live = (if dctx.exec.direct.is_some() {
+                    0
+                } else {
+                    p0.size.saturating_add(p1.size)
+                })
+                .saturating_add((j0.pw as u64) * 20);
+                if j0.tile_hit_idx == j1.tile_hit_idx
+                    && (j0.plane_idx & 1) == 0
+                    && j1.plane_idx == j0.plane_idx + 1
+                    && (j0.px0, j0.px1, j0.py0, j0.py1) == (j1.px0, j1.px1, j1.py0, j1.py1)
+                    && p0.bands[0].q_base == 1
+                    && p0.bands[0].q_mult == 0
+                    && p1.bands[0].q_base == 1
+                    && p1.bands[0].q_mult == 0
+                    && base_live.saturating_add(pair_live) <= dctx.budget.max_live_bytes
+                {
+                    let raw0 = dctx.borrow_chunk(p0.offset, p0.size)?;
+                    let raw1 = dctx.borrow_chunk(p1.offset, p1.size)?;
+                    decode_ll_pair_direct(
+                        [(&raw0, p0, j0), (&raw1, p1, j1)],
+                        cmp1,
+                        sroi,
+                        &mut out,
+                    )?;
+                    ji += 2;
+                    continue;
+                }
             }
-            pbuf.resize(need, 0u16);
+            let j = jobs[ji];
             let plane = &hit_tiles[j.tile_hit_idx].0.planes[j.plane_idx];
-            let raw = read_chunk_bytes(dctx.source, plane.offset, plane.size, dctx.budget)?;
-            decode_plane_into(
-                &raw,
-                plane,
-                cmp1,
-                j,
-                qp_maps[j.tile_hit_idx].as_ref(),
-                &mut pbuf,
-            )?;
-            scatter_plane(&pbuf, j, cmp1.n_planes, sroi, &mut out);
+            let raw = dctx.borrow_chunk(plane.offset, plane.size)?;
+            let qp = qp_maps[j.tile_hit_idx].as_ref();
+            if cmp1.n_planes == 1 {
+                let dx = j.tile_sx + j.px0 - sx0;
+                let dy = j.tile_sy + j.py0 - sy0;
+                decode_plane_rows(&raw, plane, cmp1, j, qp, simd, |r, srow| {
+                    let d0 = (dy + r) * rw + dx;
+                    out[d0..d0 + srow.len()].copy_from_slice(srow);
+                })?;
+            } else {
+                let dx0 = j.tile_sx + 2 * j.px0 + (j.plane_idx & 1) - sx0;
+                let dy0 = j.tile_sy + 2 * j.py0 + (j.plane_idx >> 1) - sy0;
+                decode_plane_rows(&raw, plane, cmp1, j, qp, simd, |r, srow| {
+                    let drow = &mut out[(dy0 + 2 * r) * rw..(dy0 + 2 * r + 1) * rw];
+                    for (c, &v) in srow.iter().enumerate() {
+                        drow[dx0 + 2 * c] = v;
+                    }
+                })?;
+            }
+            ji += 1;
         }
     }
 
@@ -2746,9 +3464,9 @@ mod tests {
             q_mult: 8,
             q_base: 1,
         };
-        let mut buf = [10i32; 4];
+        let mut buf = [10i32; 2];
         assert!(matches!(
-            dequant_band(&mut buf, 2, 2, 1, band, None),
+            CrxDequant::new(band, 1, None),
             Err(ImgError::MalformedContainer { .. })
         ));
         for bad_qv in [-5, 32, 100] {
@@ -2757,10 +3475,9 @@ mod tests {
                 h: 1,
                 vals: vec![bad_qv],
             };
-            assert!(matches!(
-                dequant_band(&mut buf, 2, 2, 1, band, Some(&qp)),
-                Err(ImgError::UnsupportedFeature { .. })
-            ));
+            let res = CrxDequant::new(band, 1, Some(&qp))
+                .and_then(|mut dq| dq.apply_row(&mut buf, 0, Some(&qp), false));
+            assert!(matches!(res, Err(ImgError::UnsupportedFeature { .. })));
         }
 
         // 256x256 4-plane CRX header (~7.08 MiB) must fail an 8 MiB live budget

@@ -297,7 +297,23 @@ fn plan_trials_for_binary(
                 && ((is_image_rs
                     && matches!(
                         entry.format_family.as_str(),
-                        "avif" | "dng" | "jxl" | "arw" | "raf" | "nef" | "cr3" | "orf" | "rw2"
+                        "avif"
+                            | "dng"
+                            | "jxl"
+                            | "arw"
+                            | "raf"
+                            | "nef"
+                            | "cr2"
+                            | "cr3"
+                            | "orf"
+                            | "rw2"
+                            | "pef"
+                            | "srw"
+                            | "rwl"
+                            | "3fr"
+                            | "mos"
+                            | "erf"
+                            | "mrw"
                     ))
                     || (is_libimg_or_ref && entry.format_family == "jxl"));
             if unsupported_format {

@@ -6139,3 +6139,348 @@ pub(crate) fn av1_decode_coeffs_2d(
         ),
     }
 }
+
+const CRX_INV53_OVF_MASK: u32 = !0x1FFF_FFFF;
+const CRX_DQ_VAL_OVF_MASK: u32 = !0x0003_FFFF;
+const CRX_DQ_STEP_MAX: u32 = 4096;
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn crx_fold_abs_neon(v: int32x4_t) -> uint32x4_t {
+    vreinterpretq_u32_s32(veorq_s32(v, vshrq_n_s32::<31>(v)))
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_inv53_h_i32(l: &[i32], h: &[i32], has_left: bool, out: &mut [i32]) {
+    let n = out.len();
+    let nl = n.div_ceil(2);
+    let h_off = usize::from(has_left);
+    if n < 20 || l.len() < nl || h.len() < 10 + h_off {
+        scalar::crx_inv53_h_i32(l, h, has_left, out);
+        return;
+    }
+    let end = nl.min(h.len() - h_off);
+    let lp = l.as_ptr();
+    let hp_base = h.as_ptr();
+    let op = out.as_mut_ptr();
+    let two = vdupq_n_s32(2);
+    let mut ovf = vdupq_n_u32(0);
+
+    // SAFETY: `end >= 9`, so `l[1..5]`, `h[h_off..h_off+4]`, and `h[1+h_off..5+h_off]` fit.
+    let (mut e_cur, mut hc_cur) = unsafe {
+        let lv = vld1q_s32(lp.add(1));
+        let hp = vld1q_s32(hp_base.add(h_off));
+        let hc = vld1q_s32(hp_base.add(1 + h_off));
+        ovf = vorrq_u32(ovf, crx_fold_abs_neon(lv));
+        ovf = vorrq_u32(ovf, crx_fold_abs_neon(hp));
+        ovf = vorrq_u32(ovf, crx_fold_abs_neon(hc));
+        let d = vshrq_n_s32::<2>(vaddq_s32(vaddq_s32(hp, hc), two));
+        (vsubq_s32(lv, d), hc)
+    };
+
+    let mut i = 1usize;
+    while i + 8 <= end {
+        // SAFETY: `i + 8 <= end <= min(nl, h.len() - h_off)` and `2*i + 8 < 2*(i+7) < n`.
+        unsafe {
+            let j = i + 4;
+            let lv = vld1q_s32(lp.add(j));
+            let hp = vld1q_s32(hp_base.add(j + h_off - 1));
+            let hc_next = vld1q_s32(hp_base.add(j + h_off));
+            ovf = vorrq_u32(ovf, crx_fold_abs_neon(lv));
+            ovf = vorrq_u32(ovf, crx_fold_abs_neon(hc_next));
+            let d = vshrq_n_s32::<2>(vaddq_s32(vaddq_s32(hp, hc_next), two));
+            let e_next = vsubq_s32(lv, d);
+
+            let e1 = vextq_s32::<1>(e_cur, e_next);
+            let avg = vshrq_n_s32::<1>(vaddq_s32(e_cur, e1));
+            let o = vaddq_s32(hc_cur, avg);
+            vst2q_s32(op.add(2 * i), int32x4x2_t(e_cur, o));
+
+            e_cur = e_next;
+            hc_cur = hc_next;
+        }
+        i += 4;
+    }
+
+    if (vmaxvq_u32(ovf) & CRX_INV53_OVF_MASK) != 0 {
+        scalar::crx_inv53_h_i32(l, h, has_left, out);
+        return;
+    }
+
+    let nh = n / 2;
+    let h_last = h.len() - 1;
+    for j in i..nl {
+        out[2 * j] = scalar::crx_inv53_even_at(l, h, has_left, j);
+    }
+    let extra_e = (n.is_multiple_of(2) && l.len() > nl)
+        .then(|| scalar::crx_inv53_even_at(l, h, has_left, nl));
+    for j in i..nh {
+        let e0 = out[2 * j];
+        let e1 = if 2 * j + 2 < n {
+            out[2 * j + 2]
+        } else {
+            extra_e.unwrap_or(e0)
+        };
+        out[2 * j + 1] = scalar::crx_inv53_odd_sat(h[(j + h_off).min(h_last)], e0, e1);
+    }
+    out[0] = scalar::crx_inv53_even_at(l, h, has_left, 0);
+    out[1] = scalar::crx_inv53_odd_sat(h[h_off], out[0], out[2]);
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_inv53_v_even_i32(lo: &[i32], hp: &[i32], hc: &[i32], dst: &mut [i32]) {
+    let n = lo.len().min(hp.len()).min(hc.len()).min(dst.len());
+    let two = vdupq_n_s32(2);
+    let mut ovf = vdupq_n_u32(0);
+    let mut x = 0usize;
+    while x + 4 <= n {
+        // SAFETY: `x + 4 <= n <= min(lo, hp, hc, dst).len()`.
+        unsafe {
+            let vl = vld1q_s32(lo.as_ptr().add(x));
+            let vp = vld1q_s32(hp.as_ptr().add(x));
+            let vc = vld1q_s32(hc.as_ptr().add(x));
+            ovf = vorrq_u32(ovf, crx_fold_abs_neon(vl));
+            ovf = vorrq_u32(ovf, crx_fold_abs_neon(vp));
+            ovf = vorrq_u32(ovf, crx_fold_abs_neon(vc));
+            let dv = vshrq_n_s32::<2>(vaddq_s32(vaddq_s32(vp, vc), two));
+            vst1q_s32(dst.as_mut_ptr().add(x), vsubq_s32(vl, dv));
+        }
+        x += 4;
+    }
+    if (vmaxvq_u32(ovf) & CRX_INV53_OVF_MASK) != 0 {
+        scalar::crx_inv53_v_even_i32(lo, hp, hc, dst);
+        return;
+    }
+    if x < n {
+        scalar::crx_inv53_v_even_i32(&lo[x..n], &hp[x..n], &hc[x..n], &mut dst[x..n]);
+    }
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_inv53_v_odd_i32(hi: &[i32], e0: &[i32], e1: &[i32], dst: &mut [i32]) {
+    let n = hi.len().min(e0.len()).min(e1.len()).min(dst.len());
+    let mut ovf = vdupq_n_u32(0);
+    let mut x = 0usize;
+    while x + 4 <= n {
+        // SAFETY: `x + 4 <= n <= min(hi, e0, e1, dst).len()`.
+        unsafe {
+            let vh = vld1q_s32(hi.as_ptr().add(x));
+            let v0 = vld1q_s32(e0.as_ptr().add(x));
+            let v1 = vld1q_s32(e1.as_ptr().add(x));
+            ovf = vorrq_u32(ovf, crx_fold_abs_neon(vh));
+            ovf = vorrq_u32(ovf, crx_fold_abs_neon(v0));
+            ovf = vorrq_u32(ovf, crx_fold_abs_neon(v1));
+            let avg = vshrq_n_s32::<1>(vaddq_s32(v0, v1));
+            vst1q_s32(dst.as_mut_ptr().add(x), vaddq_s32(vh, avg));
+        }
+        x += 4;
+    }
+    if (vmaxvq_u32(ovf) & CRX_INV53_OVF_MASK) != 0 {
+        scalar::crx_inv53_v_odd_i32(hi, e0, e1, dst);
+        return;
+    }
+    if x < n {
+        scalar::crx_inv53_v_odd_i32(&hi[x..n], &e0[x..n], &e1[x..n], &mut dst[x..n]);
+    }
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_dequant_row_i32(row: &mut [i32], step: i32) {
+    if step == 1 {
+        return;
+    }
+    if step == 0 {
+        row.fill(0);
+        return;
+    }
+    if step.unsigned_abs() > CRX_DQ_STEP_MAX {
+        scalar::crx_dequant_row_i32(row, step);
+        return;
+    }
+    let n = row.len();
+    let vs = vdupq_n_s32(step);
+    let mut x = 0usize;
+    while x + 4 <= n {
+        // SAFETY: `x + 4 <= row.len()`.
+        let v = unsafe { vld1q_s32(row.as_ptr().add(x)) };
+        // SAFETY: NEON enabled by caller function attribute.
+        let av = unsafe { crx_fold_abs_neon(v) };
+        if (vmaxvq_u32(av) & CRX_DQ_VAL_OVF_MASK) == 0 {
+            // SAFETY: `x + 4 <= row.len()`; `|v| <= 2^18` and `|step| <= 4096` => `|v*s| <= 2^30`.
+            unsafe { vst1q_s32(row.as_mut_ptr().add(x), vmulq_s32(v, vs)) };
+        } else {
+            for slot in &mut row[x..x + 4] {
+                *slot = slot.saturating_mul(step);
+            }
+        }
+        x += 4;
+    }
+    for slot in &mut row[x..n] {
+        *slot = slot.saturating_mul(step);
+    }
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_dequant_qp_row_i32(row: &mut [i32], steps: &[i32], x_shift: u32) {
+    if steps.is_empty() {
+        return;
+    }
+    if x_shift > 2 {
+        scalar::crx_dequant_qp_row_i32(row, steps, x_shift);
+        return;
+    }
+    let n = row.len();
+    let last = steps.len() - 1;
+    let mut x = 0usize;
+    while x + 4 <= n {
+        let vs = match x_shift {
+            2 => vdupq_n_s32(steps[(x >> 2).min(last)]),
+            1 => {
+                let q = x >> 1;
+                let s0 = steps[q.min(last)];
+                let s1 = steps[(q + 1).min(last)];
+                vcombine_s32(vdup_n_s32(s0), vdup_n_s32(s1))
+            }
+            _ => {
+                if x + 4 <= steps.len() {
+                    // SAFETY: `x + 4 <= steps.len()`.
+                    unsafe { vld1q_s32(steps.as_ptr().add(x)) }
+                } else {
+                    break;
+                }
+            }
+        };
+        // SAFETY: `x + 4 <= row.len()`.
+        let v = unsafe { vld1q_s32(row.as_ptr().add(x)) };
+        // SAFETY: NEON enabled by caller function attribute.
+        let (av, as_) = unsafe { (crx_fold_abs_neon(v), crx_fold_abs_neon(vs)) };
+        if (vmaxvq_u32(av) & CRX_DQ_VAL_OVF_MASK) == 0 && (vmaxvq_u32(as_) & !0x0FFF) == 0 {
+            // SAFETY: `x + 4 <= row.len()`; `|v| <= 2^18` and `|s| <= 4096` => `|v*s| <= 2^30`.
+            unsafe { vst1q_s32(row.as_mut_ptr().add(x), vmulq_s32(v, vs)) };
+        } else {
+            for (dx, slot) in row[x..x + 4].iter_mut().enumerate() {
+                *slot = slot.saturating_mul(steps[((x + dx) >> x_shift).min(last)]);
+            }
+        }
+        x += 4;
+    }
+    for (dx, slot) in row[x..n].iter_mut().enumerate() {
+        *slot = slot.saturating_mul(steps[((x + dx) >> x_shift).min(last)]);
+    }
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_clamp_i32_to_u16(src: &[i32], dst: &mut [u16], max_val: u16) -> bool {
+    let n = src.len().min(dst.len());
+    let vmax_s = vdupq_n_s32(i32::from(max_val));
+    let vmax_u = vdupq_n_u32(u32::from(max_val));
+    let mut bad = vdupq_n_u32(0);
+    let mut x = 0usize;
+    while x + 8 <= n {
+        // SAFETY: `x + 8 <= n <= min(src.len(), dst.len())`.
+        unsafe {
+            let v0 = vld1q_s32(src.as_ptr().add(x));
+            let v1 = vld1q_s32(src.as_ptr().add(x + 4));
+            bad = vorrq_u32(bad, vcgtq_u32(vreinterpretq_u32_s32(v0), vmax_u));
+            bad = vorrq_u32(bad, vcgtq_u32(vreinterpretq_u32_s32(v1), vmax_u));
+            let c0 = vqmovun_s32(vminq_s32(v0, vmax_s));
+            let c1 = vqmovun_s32(vminq_s32(v1, vmax_s));
+            vst1q_u16(dst.as_mut_ptr().add(x), vcombine_u16(c0, c1));
+        }
+        x += 8;
+    }
+    let mut ok = vmaxvq_u32(bad) == 0;
+    if x < n {
+        ok &= scalar::crx_clamp_i32_to_u16(&src[x..n], &mut dst[x..n], max_val);
+    }
+    ok
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_decode_ll_row(
+    src: &[u8],
+    st: &mut crate::CrxBitState,
+    prev: &[i32],
+    out: &mut [i32],
+    init: i32,
+) -> bool {
+    crate::crx_fast::decode_ll_row(src, st, prev, out, init)
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_decode_ll_row_pair(
+    a: crate::CrxLlRowStream<'_>,
+    b: crate::CrxLlRowStream<'_>,
+    init: i32,
+) -> bool {
+    crate::crx_fast::decode_ll_row_pair(a, b, init)
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn crx_decode_hp_row(
+    src: &[u8],
+    st: &mut crate::CrxBitState,
+    ctx_prev: &[u8],
+    ctx_cur: &mut [u8],
+    out: &mut [i32],
+    has_prev: bool,
+) -> bool {
+    crate::crx_fast::decode_hp_row(src, st, ctx_prev, ctx_cur, out, has_prev)
+}
+
+/// # Safety
+/// Caller must ensure `neon` CPU support is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn rw2_unpack_lsb14_9_u16(src: &[u8], dst: &mut [u16]) -> usize {
+    const SHUF0: [u8; 16] = [0, 1, 255, 255, 1, 2, 3, 255, 3, 4, 5, 255, 5, 6, 255, 255];
+    const SHUF1: [u8; 16] = [
+        7, 8, 255, 255, 8, 9, 10, 255, 10, 11, 12, 255, 12, 13, 255, 255,
+    ];
+    const SHIFTS: [i32; 4] = [0, -6, -4, -2];
+    let n = (src.len() / 16).min(dst.len() / 9);
+    // SAFETY: Fixed-size constant arrays of exact lengths 16, 16, and 4.
+    let (sh0, sh1, shifts) = unsafe {
+        (
+            vld1q_u8(SHUF0.as_ptr()),
+            vld1q_u8(SHUF1.as_ptr()),
+            vld1q_s32(SHIFTS.as_ptr()),
+        )
+    };
+    let mask = vdupq_n_u16(0x3FFF);
+    let mut sp = src.as_ptr();
+    let mut dp = dst.as_mut_ptr();
+    for _ in 0..n {
+        // SAFETY: Loop runs `n <= min(src.len()/16, dst.len()/9)` times, so `sp[0..16]` and `dp[0..9]` fit.
+        unsafe {
+            let v = vld1q_u8(sp);
+            let lo = vshlq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v, sh0)), shifts);
+            let hi = vshlq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v, sh1)), shifts);
+            let pk = vandq_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)), mask);
+            vst1q_u16(dp, pk);
+            *dp.add(8) = u16::from_le(sp.add(14).cast::<u16>().read_unaligned()) & 0x3FFF;
+            sp = sp.add(16);
+            dp = dp.add(9);
+        }
+    }
+    n
+}

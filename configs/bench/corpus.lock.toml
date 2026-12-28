@@ -1512,3 +1512,455 @@ url = "https://raw.pixls.us/download/data/Fujifilm/X-S10/Fujifilm-X-S10-compress
 mirrors = [
   "https://raw.pixls.us/getfile.php/4190/nice/Fujifilm%20-%20X-S10%20-%2014bit%2014bit%20compressed%20(3:2).RAF",
 ]
+
+[[assets]]
+asset_id = "real_s2_panasonic_s5_rw2"
+slice = "full"
+rel_path = "real/rawpixls_panasonic_s5_14bit_v7_6000x4000.rw2"
+sha256 = "3615c85207097180b231f0c89d018eb3f1a71988780612921eb0a05246bca706"
+byte_len = 43520512
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "rw2"
+format_variant = "rw2_14bit_v7"
+bitstream_tier = "B"
+width = 6000
+height = 4000
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Panasonic/DC-S5/P1047510.RW2"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/6339/nice/Panasonic%20-%20DC-S5%20-%203:2.RW2",
+]
+
+[[assets]]
+asset_id = "real_s2_pentax_istds_pef"
+slice = "full"
+rel_path = "real/rawpixls_pentax_istds_12bit_uncomp_3040x2024.pef"
+sha256 = "27809a7d252d515685ed4e6091b70ab25348502baeb75db03ce7b4f1d9549b76"
+byte_len = 10287201
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "pef"
+format_variant = "pef_12bit_packed"
+bitstream_tier = "B"
+width = 3040
+height = 2024
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/getfile.php/4392/nice/Pentax%20-%20%2Aist%20DS%20-%2012bit%2012bit%20uncompressed%20%283:2%29.pef"
+mirrors = []
+
+[[assets]]
+asset_id = "real_s2_pentax_k10d_pef"
+slice = "full"
+rel_path = "real/rawpixls_pentax_k10d_12bit_lossless_3936x2624.pef"
+sha256 = "e35ae4154a468be3154f5f462e884ba5941f010d3e8f23d347fbec14809f44d3"
+byte_len = 9561139
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "pef"
+format_variant = "pef_12bit_lossless"
+bitstream_tier = "B"
+width = 3936
+height = 2624
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Pentax/K10D/_IGP7284.PEF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/2239/nice/Pentax%20-%20K10D%20-%2012bit%2012bit%20compressed%20%283:2%29.PEF",
+]
+
+[[assets]]
+asset_id = "real_s2_pentax_k1m2_pef"
+slice = "full"
+rel_path = "real/rawpixls_pentax_k1m2_14bit_lossless_4832x3238.pef"
+sha256 = "fe2330254c5313d4dde97cbd01e2987f6f1137f1c9c687d30e951f4668979381"
+byte_len = 23970443
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "pef"
+format_variant = "pef_14bit_lossless"
+bitstream_tier = "B"
+width = 4832
+height = 3238
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Pentax/K-1%20Mark%20II/_K1I9785.PEF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/7133/nice/Pentax%20-%20K-1%20Mark%20II%20-%2014bit%20%283:2%29.PEF",
+]
+
+[[assets]]
+asset_id = "real_s2_samsung_ex1_srw"
+slice = "full"
+rel_path = "real/rawpixls_samsung_ex1_14bit_unpacked_3688x2780.srw"
+sha256 = "a084890fd9d7995ceb746c18ecf5be48c95baf14286d5c0c480cc3daa25f3e37"
+byte_len = 21699313
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "srw"
+format_variant = "srw_14bit_unpacked_le"
+bitstream_tier = "B"
+width = 3688
+height = 2780
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Samsung/EX1/SAM_5548.SRW"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/1204/nice/Samsung%20-%20EX1%20-%2014bit%20%284:3%29.SRW",
+]
+
+[[assets]]
+asset_id = "real_s2_samsung_nx5_srw"
+slice = "full"
+rel_path = "real/rawpixls_samsung_nx5_12bit_packed_be_4704x3124.srw"
+sha256 = "908fc61d5bbc1f0d0a5cea4f4e39e7753060c1af8673f7a4a9199284b70930f7"
+byte_len = 25463376
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "srw"
+format_variant = "srw_12bit_packed_be"
+bitstream_tier = "B"
+width = 4704
+height = 3124
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Samsung/NX5/SAM_3213.SRW"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/5684/nice/Samsung%20-%20NX5%20-%2012bit%20%283:2%29.SRW",
+]
+
+[[assets]]
+asset_id = "real_s2_samsung_nx210_srw"
+slice = "full"
+rel_path = "real/rawpixls_samsung_nx210_12bit_packed_le_5632x3720.srw"
+sha256 = "d613503ddf9bedd2d2e84708749b1a94f0cccd4fa15492e01242368c5c07cfad"
+byte_len = 34221984
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "srw"
+format_variant = "srw_12bit_packed_le"
+bitstream_tier = "B"
+width = 5632
+height = 3720
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Samsung/NX210/nx210.SRW"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/1831/nice/Samsung%20-%20NX210%20-%2012bit%20%283:2%29.SRW",
+]
+
+[[assets]]
+asset_id = "real_s2_samsung_nx3000_srw"
+slice = "full"
+rel_path = "real/rawpixls_samsung_nx3000_12bit_lossless_5600x3714.srw"
+sha256 = "b517dbe12d6d25a9b89116663892d0461e11f3160633e707ddc49c94e5469385"
+byte_len = 21530327
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "srw"
+format_variant = "srw_12bit_lossless_32772"
+bitstream_tier = "B"
+width = 5600
+height = 3714
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Samsung/NX3000/_3184416.SRW"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/1190/nice/Samsung%20-%20NX3000%20-%2012bit%20%283:2%29.SRW",
+]
+
+[[assets]]
+asset_id = "real_s2_leica_dlux109_rwl"
+slice = "full"
+rel_path = "real/rawpixls_leica_dlux109_12bit_v4_3088x3088.rwl"
+sha256 = "835bd9cae59ad29bfeb12d81d0c88740ddbb9806764aba83fde83b6136e2ec93"
+byte_len = 12553216
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "rwl"
+format_variant = "rwl_12bit_v4"
+bitstream_tier = "B"
+width = 3088
+height = 3088
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Leica/D-LUX%20%28Typ%20109%29/pic_1-1.RWL"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/807/nice/Leica%20-%20D-LUX%20%28Typ%20109%29%20-%201:1.RWL",
+]
+
+[[assets]]
+asset_id = "real_s2_leica_vlux5_rwl"
+slice = "full"
+rel_path = "real/rawpixls_leica_vlux5_12bit_v4_5472x3648.rwl"
+sha256 = "6540d067665a842d903d2c44ec101e6f95f65759d4754a94f38817d7a2fd72f4"
+byte_len = 23108096
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "rwl"
+format_variant = "rwl_12bit_v4"
+bitstream_tier = "B"
+width = 5472
+height = 3648
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Leica/V-Lux%205/_1000200.RWL"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/3344/nice/Leica%20-%20V-Lux%205%20-%203:2.RWL",
+]
+
+[[assets]]
+asset_id = "real_s3_hasselblad_h3d_3fr"
+slice = "full"
+rel_path = "real/rawpixls_hasselblad_h3d_16bit_lossless_7262x5456.3fr"
+sha256 = "34fdb93cb215e4f419ae0f7252c57b881fa381003124b4f9c143d27741f211b3"
+byte_len = 53594112
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "3fr"
+format_variant = "3fr_16bit_lossless_ss8"
+bitstream_tier = "B"
+width = 7262
+height = 5456
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Hasselblad/H3D/A9391120.3FR"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/2851/nice/Hasselblad%20-%20H3D%20-%2016bit%20%284:3%29.3FR",
+]
+
+[[assets]]
+asset_id = "real_s2_leaf_aptus22_mos"
+slice = "full"
+rel_path = "real/rawpixls_leaf_aptus22_16bit_lossless_4008x5344.mos"
+sha256 = "8a1a101cb3940b0648af54a721d92e6fb8612dd29a0909036ea2753196a00ec2"
+byte_len = 23423633
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "mos"
+format_variant = "mos_16bit_lossless_ljpeg"
+bitstream_tier = "B"
+width = 4008
+height = 5344
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Leaf/Aptus%2022/L_003172.mos"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/3196/nice/Leaf%20-%20Aptus%2022%20-%2016bit%20%284:3%29.mos",
+]
+
+[[assets]]
+asset_id = "real_s2_epson_rd1_erf"
+slice = "full"
+rel_path = "real/rawpixls_epson_rd1_12bit_packed_3040x2024.erf"
+sha256 = "09d8e533d93116294a9f3e161ed868e929454c7b946e083b644bd6bb75bcb5e4"
+byte_len = 9958994
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "erf"
+format_variant = "erf_12bit_packed_10in16"
+bitstream_tier = "B"
+width = 3040
+height = 2024
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Epson/R-D1/_EPS0672.ERF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/2680/nice/Epson%20-%20R-D1%20-%2012bit%20%283:2%29.ERF",
+]
+
+[[assets]]
+asset_id = "real_s1_minolta_dimage5_mrw"
+slice = "full"
+rel_path = "real/rawpixls_minolta_dimage5_12bit_unpacked_2056x1544.mrw"
+sha256 = "d60bfd80bcb1f7b9c88b14a5e46ea27885bbf92d990ab30b3939288678fea0d9"
+byte_len = 6422144
+license = "CC0-1.0"
+size_class = "S1"
+format_family = "mrw"
+format_variant = "mrw_12bit_unpacked_be"
+bitstream_tier = "B"
+width = 2056
+height = 1544
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/getfile.php/7795/nice/Minolta%20-%20DiMAGE%205%20-%204:3.MRW"
+mirrors = []
+
+[[assets]]
+asset_id = "real_s2_minolta_dynax5d_mrw"
+slice = "full"
+rel_path = "real/rawpixls_minolta_dynax5d_12bit_packed_3016x2008.mrw"
+sha256 = "45eee786da72e284054ae81892b7226e8a08cf405b320edaaf767bbf1b2a77c8"
+byte_len = 9190688
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "mrw"
+format_variant = "mrw_12bit_packed_be"
+bitstream_tier = "B"
+width = 3016
+height = 2008
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/MINOLTA/DYNAX%205D/Minolta_Dynax_5D.MRW"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/4246/nice/MINOLTA%20-%20DYNAX%205D%20-%203:2.MRW",
+]
+
+[[assets]]
+asset_id = "real_s2_canon_40d_cr2"
+slice = "full"
+rel_path = "real/rawpixls_canon_40d_14bit_sliced_3944x2622.cr2"
+sha256 = "775c806358fedddec7622113a5e399a3330bd5a65e35e37ae1108d8bf58067be"
+byte_len = 10931826
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "cr2"
+format_variant = "cr2_14bit_lossless_sliced"
+bitstream_tier = "B"
+width = 3944
+height = 2622
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Canon/EOS%2040D/_MG_0153.CR2"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/2101/nice/Canon%20-%20EOS%2040D%20-%20RAW%20%283:2%29.CR2",
+]
+
+[[assets]]
+asset_id = "real_s2_nikon_d3_12ll_nef"
+slice = "full"
+rel_path = "real/rawpixls_nikon_d3_12bit_lossless_4288x2844.nef"
+sha256 = "6c4ca5ac7525c01c972f517503c47389f2f244c1fab2ad4ea9d10c63d36c42e6"
+byte_len = 10835773
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "nef"
+format_variant = "nef_12bit_lossless"
+bitstream_tier = "B"
+width = 4288
+height = 2844
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Nikon/D3/JD1_8205.NEF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/3518/nice/Nikon%20-%20D3%20-%2012bit%2012bit%20compressed%20%28Lossless%29%20%283:2%29.NEF",
+]
+
+[[assets]]
+asset_id = "real_s2_nikon_d2h_12lossy_nef"
+slice = "full"
+rel_path = "real/rawpixls_nikon_d2h_12bit_lossy_2496x1648.nef"
+sha256 = "155edb938f884ea7372ce98d4ff5f965c3e413b43b95bc9923da6e92082cf914"
+byte_len = 3236017
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "nef"
+format_variant = "nef_12bit_lossy_t1"
+bitstream_tier = "B"
+width = 2496
+height = 1648
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Nikon/D2H/D2H_3957.NEF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/5227/nice/Nikon%20-%20D2H%20-%2012bit%2012bit%20compressed%20%28Lossy%20%28type%201%29%29%20%283:2%29.NEF",
+]
+
+[[assets]]
+asset_id = "real_s2_nikon_d3_14lossy_nef"
+slice = "full"
+rel_path = "real/rawpixls_nikon_d3_14bit_lossy_4288x2844.nef"
+sha256 = "0626c09a58ca12ee4c12f919772abd4fd053c7d88c2f2b25e8d9be7c26cc7fd5"
+byte_len = 11334958
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "nef"
+format_variant = "nef_14bit_lossy_t2"
+bitstream_tier = "B"
+width = 4288
+height = 2844
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Nikon/D3/JD1_8206.NEF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/3519/nice/Nikon%20-%20D3%20-%2014bit%2014bit%20compressed%20%28Lossy%20%28type%202%29%29%20%283:2%29.NEF",
+]

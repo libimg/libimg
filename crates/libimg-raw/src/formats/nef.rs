@@ -21,10 +21,13 @@
 //!   with `0xFFD8FF`) with optional `0x0096` / `50712` linearization curve.
 //! - `Compression` 34713 unstuffed MSB-first 2×2-`vpred` Huffman DPCM, stripped or tiled,
 //!   when an ITU-T T.81 `DHT` table is supplied in TIFF `JPEGTables` (`347`) alongside
-//!   `0x0096` `NEFLinearizationTable`, or for headerless 14-bit lossless `0x0096` version
-//!   `(0x46, 0x30)` using the 15-symbol canonical Huffman table independently recovered
-//!   from CC0-1.0 Nikon D3 / Z 30 bitstreams (accelerated via `HuffTable`'s 10-bit fast
-//!   lookup; other headerless fixed-table streams return `UnsupportedFeature`).
+//!   `0x0096` `NEFLinearizationTable`, or for headerless lossless `0x0096` version
+//!   `(0x46, 0x30)` (12-bit 13-symbol and 14-bit 15-symbol complete canonical Huffman tables),
+//!   plus 12-bit lossy `(0x44, 0x10)` / `(0x44, 0x20)` (observed categories `0..=9`) and
+//!   14-bit lossy type 2 `(0x44, 0x20)` (observed categories `0..=12`, 257-knot curve),
+//!   independently recovered from CC0-1.0 Nikon D2H / D70 / D200 / D300 / D3 / Z 30
+//!   bitstreams (accelerated via `HuffTable`'s 10-bit fast lookup; unobserved prefixes fail
+//!   closed and other headerless fixed-table streams return `UnsupportedFeature`).
 //! - Seekable tile- and strip-skipping ROI decoding (`decode_roi`) with odd-origin Bayer
 //!   CFA phase shifting, plus budget-capped parallel multi-tile/strip dispatch.
 //! - Proprietary Nikon HE/HE* TicoRAW (`NEFCompression` 13/14) and Small NEF (`8`)
@@ -77,6 +80,26 @@ const HUFF_FAST_PEEK_BITS: u32 = 23;
 /// independently recovered from CC0-1.0 Nikon D3 / Z 30 camera bitstreams.
 const NEF_LOSSLESS_14_BITS: [u8; 16] = [0, 1, 4, 2, 2, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0];
 const NEF_LOSSLESS_14_VALS: [u8; 15] = [7, 6, 8, 5, 9, 4, 10, 3, 11, 12, 2, 0, 1, 13, 14];
+
+/// Complete 13-symbol canonical Huffman table (`Kraft = 1.0`) for headerless 12-bit lossless
+/// Nikon `Compression=34713` (`0x0096` version `0x46, 0x30`), independently recovered from
+/// CC0-1.0 Nikon D3 and D300 fixtures.
+const NEF_LOSSLESS_12_BITS: [u8; 16] = [0, 1, 4, 2, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const NEF_LOSSLESS_12_VALS: [u8; 13] = [5, 4, 6, 3, 7, 2, 8, 1, 9, 0, 10, 11, 12];
+
+/// Observed 10-symbol canonical Huffman prefix table (`0..=9`) for headerless 12-bit lossy
+/// Nikon `Compression=34713` (`0x0096` versions `0x44, 0x10` and `0x44, 0x20`), independently
+/// recovered from CC0-1.0 Nikon D2H, D70, D200, and D300 fixtures. Unobserved prefix `1111111`
+/// remains unassigned and fails closed.
+const NEF_LOSSY_12_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const NEF_LOSSY_12_VALS: [u8; 10] = [5, 4, 3, 6, 2, 7, 1, 0, 8, 9];
+
+/// Observed 13-symbol canonical Huffman prefix table (`0..=12`) for headerless 14-bit lossy
+/// type 2 Nikon `Compression=34713` (`0x0096` version `0x44, 0x20`), independently recovered
+/// from CC0-1.0 Nikon D3 and D300 fixtures. Unobserved prefix `111111111` remains unassigned
+/// and fails closed.
+const NEF_LOSSY_14_BITS: [u8; 16] = [0, 1, 4, 3, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+const NEF_LOSSY_14_VALS: [u8; 13] = [5, 6, 4, 7, 8, 3, 9, 2, 1, 0, 10, 11, 12];
 
 #[derive(Debug, Clone)]
 struct NefCurveInfo {
@@ -229,7 +252,29 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
     let std_curve = read_linearization_table(ctx, raw_ifd, ifd0)?;
     let curve_version = curve_info.as_ref().map(|c| c.version);
     let vpred = curve_info.as_ref().map(|c| c.vpred);
-    let curve = curve_info.and_then(|c| c.curve).or(std_curve);
+    let mut curve = curve_info.and_then(|c| c.curve).or(std_curve);
+    // Nikon lossy type 2 (`0x44, 0x20`) stores a 257-knot piecewise-linear curve spanning
+    // `0..=(1 << bits)` (step 16 for 12-bit, step 64 for 14-bit).
+    if curve_version == Some((0x44, 0x20))
+        && matches!(bit_depth.bits(), 12 | 14)
+        && let Some(knots) = curve.as_ref()
+        && knots.len() == 257
+    {
+        let full = 1usize << bit_depth.bits();
+        let step = full / 256;
+        ctx.budget.check_metadata_bytes(((full + 1) * 2) as u64)?;
+        let mut expanded = Vec::with_capacity(full + 1);
+        let step_u = step as u32;
+        for i in 0..256 {
+            let a = u32::from(knots[i]);
+            let b = u32::from(knots[i + 1]);
+            for j in 0..step_u {
+                expanded.push(((a * (step_u - j) + b * j) / step_u) as u16);
+            }
+        }
+        expanded.push(knots[256]);
+        curve = Some(expanded);
+    }
 
     let compression = ctx
         .optional_tag_u64(raw_ifd, TAG_COMPRESSION)?
@@ -298,13 +343,25 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
     } else if compression == COMPRESSION_NIKON_NEF {
         let dht = match read_optional_dht(ctx, raw_ifd, ifd0)? {
             Some(t) => Some(Box::new(t)),
-            None if curve_version == Some((0x46, 0x30)) && bit_depth.bits() == 14 => {
-                Some(Box::new(ljpeg::HuffTable::build(
+            None => match (curve_version, bit_depth.bits()) {
+                (Some((0x46, 0x30)), 14) => Some(Box::new(ljpeg::HuffTable::build(
                     &NEF_LOSSLESS_14_BITS,
                     NEF_LOSSLESS_14_VALS.to_vec(),
-                )?))
-            }
-            None => None,
+                )?)),
+                (Some((0x46, 0x30)), 12) => Some(Box::new(ljpeg::HuffTable::build(
+                    &NEF_LOSSLESS_12_BITS,
+                    NEF_LOSSLESS_12_VALS.to_vec(),
+                )?)),
+                (Some((0x44, 0x10 | 0x20)), 12) => Some(Box::new(ljpeg::HuffTable::build(
+                    &NEF_LOSSY_12_BITS,
+                    NEF_LOSSY_12_VALS.to_vec(),
+                )?)),
+                (Some((0x44, 0x20)), 14) => Some(Box::new(ljpeg::HuffTable::build(
+                    &NEF_LOSSY_14_BITS,
+                    NEF_LOSSY_14_VALS.to_vec(),
+                )?)),
+                _ => None,
+            },
         };
         if is_tiled {
             let (cols, rows, tiles) = collect_tiles(ctx, raw_ifd, width, height, raw_bytes, true)?;
@@ -927,10 +984,14 @@ fn parse_nef_linearization(
             curve: None,
         });
     }
-    // Real Nikon 14-bit lossless `0x0096` (`v0 = 0x46, v1 = 0x30`) carries no
+    // Real Nikon 12/14-bit lossless `0x0096` (`v0 = 0x46, v1 = 0x30`) carries no
     // linearization curve; the `u16` at offset 10 is the byte length of its
-    // trailing metadata block (e.g. `0x0022` = 34 bytes on D3 / Z 30).
-    if version == (0x46, 0x30) && cur.remaining() == csize {
+    // trailing metadata block (e.g. `0x0022` = 34 bytes on 14-bit D3 / Z 30, or
+    // `0x0020` = 32 bytes plus 2 zero padding bytes on 12-bit D3 / D300).
+    if version == (0x46, 0x30)
+        && (cur.remaining() == csize
+            || (cur.remaining() == csize.saturating_add(2) && bytes.ends_with(&[0, 0])))
+    {
         return Ok(NefCurveInfo {
             version,
             vpred,

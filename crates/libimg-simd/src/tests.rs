@@ -3849,3 +3849,339 @@ fn av1_decode_malformed_cdf_and_golomb_rollback_mask() {
         assert_eq!(coeffs[300], 55);
     }
 }
+
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+#[test]
+fn crx_inv53_dequant_clamp_match_scalar_bit_exact() {
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    for &n in &[0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 131] {
+        for has_left in [false, true] {
+            for extra_r in [0usize, 1] {
+                for extreme in [false, true] {
+                    let nl = n.div_ceil(2) + extra_r;
+                    let nh = n / 2 + usize::from(has_left) + extra_r;
+                    let gen_val = |r: &mut u64| -> i32 {
+                        let v = xorshift64(r);
+                        if extreme && (v & 7) == 0 {
+                            match (v >> 3) & 3 {
+                                0 => i32::MIN,
+                                1 => i32::MAX,
+                                2 => i32::MAX / 2,
+                                _ => i32::MIN / 2,
+                            }
+                        } else {
+                            ((v as i32) >> 12) - 1024
+                        }
+                    };
+                    let l: Vec<i32> = (0..nl).map(|_| gen_val(&mut rng)).collect();
+                    let h: Vec<i32> = (0..nh).map(|_| gen_val(&mut rng)).collect();
+                    let mut exp = vec![0x1234_5678i32; n];
+                    let mut got = exp.clone();
+                    scalar::crx_inv53_h_i32(&l, &h, has_left, &mut exp);
+                    crate::crx_inv53_h_i32(&l, &h, has_left, &mut got);
+                    assert_eq!(
+                        got, exp,
+                        "inv53_h n={n} hl={has_left} er={extra_r} ex={extreme}"
+                    );
+                }
+            }
+        }
+        // Short-input guard for inv53_h.
+        if n >= 2 {
+            let mut exp = vec![7i32; n];
+            let mut got = exp.clone();
+            scalar::crx_inv53_h_i32(&[], &[], false, &mut exp);
+            crate::crx_inv53_h_i32(&[], &[], false, &mut got);
+            assert_eq!(got, exp);
+        }
+
+        for extreme in [false, true] {
+            let mk = |r: &mut u64| -> Vec<i32> {
+                (0..n)
+                    .map(|_| {
+                        let v = xorshift64(r);
+                        if extreme && (v & 3) == 0 {
+                            if (v & 4) == 0 { i32::MAX } else { i32::MIN }
+                        } else {
+                            (v as i32) >> 10
+                        }
+                    })
+                    .collect()
+            };
+            let a = mk(&mut rng);
+            let b = mk(&mut rng);
+            let c = mk(&mut rng);
+            let mut exp = vec![-1i32; n];
+            let mut got = exp.clone();
+            scalar::crx_inv53_v_even_i32(&a, &b, &c, &mut exp);
+            crate::crx_inv53_v_even_i32(&a, &b, &c, &mut got);
+            assert_eq!(got, exp, "inv53_v_even n={n} ex={extreme}");
+
+            scalar::crx_inv53_v_odd_i32(&a, &b, &c, &mut exp);
+            crate::crx_inv53_v_odd_i32(&a, &b, &c, &mut got);
+            assert_eq!(got, exp, "inv53_v_odd n={n} ex={extreme}");
+
+            for &step in &[0i32, 1, 2, 7, 137, 32767, i32::MAX, -5] {
+                let mut de = a.clone();
+                let mut dg = a.clone();
+                scalar::crx_dequant_row_i32(&mut de, step);
+                crate::crx_dequant_row_i32(&mut dg, step);
+                assert_eq!(dg, de, "dequant n={n} step={step} ex={extreme}");
+            }
+
+            for &x_shift in &[0u32, 1, 2, 3, 4, 5, 31, 32] {
+                let steps: Vec<i32> = [0, 1, 3, 19, 255, 4096, i32::MAX, -3]
+                    .into_iter()
+                    .take(1 + (n % 8))
+                    .collect();
+                let mut de = a.clone();
+                let mut dg = a.clone();
+                scalar::crx_dequant_qp_row_i32(&mut de, &steps, x_shift);
+                crate::crx_dequant_qp_row_i32(&mut dg, &steps, x_shift);
+                assert_eq!(dg, de, "dequant_qp n={n} sh={x_shift} ex={extreme}");
+            }
+
+            for &max_val in &[0u16, 255, 4095, 16383, 65535] {
+                let mut ce = vec![0xAAAAu16; n];
+                let mut cg = ce.clone();
+                let re = scalar::crx_clamp_i32_to_u16(&a, &mut ce, max_val);
+                let rg = crate::crx_clamp_i32_to_u16(&a, &mut cg, max_val);
+                assert_eq!((rg, cg), (re, ce), "clamp n={n} max={max_val} ex={extreme}");
+            }
+        }
+        // Strictly in-range clamp returns true.
+        let in_range: Vec<i32> = (0..n).map(|i| ((i * 131) % 16384) as i32).collect();
+        let mut ce = vec![0u16; n];
+        let mut cg = vec![0u16; n];
+        assert_eq!(
+            crate::crx_clamp_i32_to_u16(&in_range, &mut cg, 16383),
+            scalar::crx_clamp_i32_to_u16(&in_range, &mut ce, 16383)
+        );
+        assert_eq!(cg, ce);
+    }
+}
+
+fn assert_crx_state_eq(got: crate::CrxBitState, exp: crate::CrxBitState, label: &str, case: usize) {
+    assert_eq!(
+        (got.k, got.u, got.sp),
+        (exp.k, exp.u, exp.sp),
+        "{label} params case={case}"
+    );
+    assert!(got.bits_left <= 64 && exp.bits_left <= 64);
+    assert_eq!(
+        got.pos * 8 - got.bits_left as usize,
+        exp.pos * 8 - exp.bits_left as usize,
+        "{label} bit cursor case={case}: got={got:?} exp={exp:?}"
+    );
+    if got.bits_left < 64 {
+        assert_eq!(
+            got.buf << got.bits_left,
+            0,
+            "{label} dirty low bits case={case}"
+        );
+    }
+    if exp.bits_left < 64 {
+        assert_eq!(
+            exp.buf << exp.bits_left,
+            0,
+            "{label} exp dirty low bits case={case}"
+        );
+    }
+    let common = got.bits_left.min(exp.bits_left);
+    if common > 0 {
+        let sh = 64 - common;
+        assert_eq!(
+            got.buf >> sh,
+            exp.buf >> sh,
+            "{label} buffered bits case={case}"
+        );
+    }
+}
+
+#[test]
+fn crx_decode_ll_and_hp_rows_match_scalar_bit_exact() {
+    use crate::{CrxBitState, CrxLlRowStream};
+    let mut rng = 0xD1B5_4A32_D192_ED03u64;
+    for case in 0..48usize {
+        let len = match case % 6 {
+            0 => 0,
+            1 => 3,
+            2 => 16,
+            3 => 64,
+            4 => 512,
+            _ => 2048,
+        };
+        let mut src_a = vec![0u8; len];
+        let mut src_b = vec![0u8; len];
+        for b in &mut src_a {
+            let v = xorshift64(&mut rng) as u8;
+            // Bias slightly toward 1-bits on even cases to exercise long valid rows and runs.
+            *b = if case % 2 == 0 { v | 0x44 } else { v };
+        }
+        for b in &mut src_b {
+            let v = xorshift64(&mut rng) as u8;
+            *b = if case % 2 == 0 { v | 0x22 } else { v };
+        }
+        let w = [0usize, 1, 2, 3, 7, 16, 33, 97][case % 8];
+        let prev_a: Vec<i32> = if case % 3 == 0 {
+            Vec::new()
+        } else if case % 3 == 1 {
+            vec![512; w] // flat row triggers JPEG-LS run mode
+        } else {
+            (0..w).map(|i| 400 + ((i as i32 * 17) & 63)).collect()
+        };
+        let st0 = CrxBitState {
+            pos: 0,
+            buf: 0,
+            bits_left: 0,
+            k: (case % 10) as u32,
+            u: (case % 17) as u32,
+            sp: (case % 32) as u32,
+        };
+        let (mut se, mut sg) = (st0, st0);
+        let (mut oe, mut og) = (vec![0i32; w], vec![0i32; w]);
+        let re = scalar::crx_decode_ll_row(&src_a, &mut se, &prev_a, &mut oe, 8192);
+        let rg = crate::crx_decode_ll_row(&src_a, &mut sg, &prev_a, &mut og, 8192);
+        assert_eq!(rg, re, "ll_row ok case={case}");
+        if re {
+            assert_crx_state_eq(sg, se, "ll_row", case);
+            assert_eq!(og, oe, "ll_row out case={case}");
+        }
+
+        let (mut sae, mut sbe, mut sag, mut sbg) = (st0, st0, st0, st0);
+        let (mut oae, mut obe) = (vec![0i32; w], vec![0i32; w]);
+        let (mut oag, mut obg) = (vec![0i32; w], vec![0i32; w]);
+        let pe = scalar::crx_decode_ll_row_pair(
+            CrxLlRowStream {
+                src: &src_a,
+                state: &mut sae,
+                prev: &prev_a,
+                out: &mut oae,
+            },
+            CrxLlRowStream {
+                src: &src_b,
+                state: &mut sbe,
+                prev: &prev_a,
+                out: &mut obe,
+            },
+            8192,
+        );
+        let pg = crate::crx_decode_ll_row_pair(
+            CrxLlRowStream {
+                src: &src_a,
+                state: &mut sag,
+                prev: &prev_a,
+                out: &mut oag,
+            },
+            CrxLlRowStream {
+                src: &src_b,
+                state: &mut sbg,
+                prev: &prev_a,
+                out: &mut obg,
+            },
+            8192,
+        );
+        assert_eq!(pg, pe, "ll_pair ok case={case}");
+        if pe {
+            assert_crx_state_eq(sag, sae, "ll_pair.a", case);
+            assert_crx_state_eq(sbg, sbe, "ll_pair.b", case);
+            assert_eq!((oag, obg), (oae, obe), "ll_pair out case={case}");
+        }
+
+        let has_prev = case % 2 == 0;
+        let ctx_prev: Vec<u8> = if has_prev {
+            (0..w)
+                .map(|i| u8::from(case % 4 != 0 && i % 5 == 0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (mut hse, mut hsg) = (st0, st0);
+        let (mut cce, mut ccg) = (vec![0u8; w], vec![0u8; w]);
+        let (mut hoe, mut hog) = (vec![0i32; w], vec![0i32; w]);
+        let he =
+            scalar::crx_decode_hp_row(&src_a, &mut hse, &ctx_prev, &mut cce, &mut hoe, has_prev);
+        let hg =
+            crate::crx_decode_hp_row(&src_a, &mut hsg, &ctx_prev, &mut ccg, &mut hog, has_prev);
+        assert_eq!(hg, he, "hp_row ok case={case}");
+        if he {
+            assert_crx_state_eq(hsg, hse, "hp_row", case);
+            assert_eq!(ccg, cce, "hp_row ctx case={case}");
+            assert_eq!(hog, hoe, "hp_row out case={case}");
+        }
+    }
+
+    // Invalid state (bits_left > 64, pos > len, k > 15, sp > 31) fails cleanly.
+    let buf = [0xFFu8; 32];
+    for bad in [
+        CrxBitState {
+            bits_left: 65,
+            ..Default::default()
+        },
+        CrxBitState {
+            pos: 33,
+            ..Default::default()
+        },
+        CrxBitState {
+            k: 16,
+            ..Default::default()
+        },
+        CrxBitState {
+            sp: 32,
+            ..Default::default()
+        },
+    ] {
+        let mut s = bad;
+        let mut out = [0i32; 4];
+        assert!(!crate::crx_decode_ll_row(&buf, &mut s, &[], &mut out, 0));
+        let mut s2 = bad;
+        let mut ctx = [0u8; 4];
+        assert!(!crate::crx_decode_hp_row(
+            &buf,
+            &mut s2,
+            &[],
+            &mut ctx,
+            &mut out,
+            false
+        ));
+    }
+}
+
+#[test]
+fn rw2_unpack_lsb14_9_matches_scalar_bit_exact() {
+    let mut rng = 0xA076_1D64_78BD_642Fu64;
+    for &blocks in &[0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 37] {
+        for &tail in &[0usize, 1, 15] {
+            let mut src = vec![0u8; blocks * 16 + tail];
+            for b in &mut src {
+                *b = xorshift64(&mut rng) as u8;
+            }
+            for dst_extra in [0usize, 5] {
+                let mut exp = vec![0xBEEFu16; blocks * 9 + dst_extra];
+                let mut got = exp.clone();
+                let ne = scalar::rw2_unpack_lsb14_9_u16(&src, &mut exp);
+                let ng = crate::rw2_unpack_lsb14_9_u16(&src, &mut got);
+                assert_eq!(ng, ne);
+                assert_eq!(got, exp, "blocks={blocks} tail={tail} extra={dst_extra}");
+            }
+            // Short destination caps cleanly to dst.len() / 9.
+            if blocks >= 2 {
+                let mut exp = vec![0xCAFEu16; 13];
+                let mut got = exp.clone();
+                assert_eq!(
+                    crate::rw2_unpack_lsb14_9_u16(&src, &mut got),
+                    scalar::rw2_unpack_lsb14_9_u16(&src, &mut exp)
+                );
+                assert_eq!(got, exp);
+            }
+        }
+    }
+}

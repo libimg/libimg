@@ -20,6 +20,13 @@ const EMBEDDED_PROFILES: &[&str] = &[
     include_str!("../assets/cameras/rw2_generic_bayer.toml"),
     include_str!("../assets/cameras/raf_generic_bayer.toml"),
     include_str!("../assets/cameras/raf_generic_xtrans.toml"),
+    include_str!("../assets/cameras/pef_generic_bayer.toml"),
+    include_str!("../assets/cameras/srw_generic_bayer.toml"),
+    include_str!("../assets/cameras/rwl_generic_bayer.toml"),
+    include_str!("../assets/cameras/3fr_generic_bayer.toml"),
+    include_str!("../assets/cameras/mos_generic_bayer.toml"),
+    include_str!("../assets/cameras/erf_generic_bayer.toml"),
+    include_str!("../assets/cameras/mrw_generic_bayer.toml"),
     include_str!("../assets/cameras/synthetic_xtrans_14bit.toml"),
 ];
 

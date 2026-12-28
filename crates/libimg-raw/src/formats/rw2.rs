@@ -40,7 +40,8 @@ use libimg_io::{ByteSource, CycleGuard, SliceSource};
 
 use crate::dng::{ParsedIfd, TiffReaderCtx, read_chunk_bytes};
 use crate::unpack::{
-    RawMosaicBuffer, RawPackFormat, bayer_channel_at, try_alloc_vec_filled, unpack_packed_rows,
+    RawMosaicBuffer, RawPackFormat, bayer_channel_at, try_alloc_vec_cap, try_alloc_vec_filled,
+    unpack_packed_rows,
 };
 
 use super::{
@@ -518,8 +519,13 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
         &mut walk.metadata_bytes,
     )?;
 
+    let format = if super::is_leica_make(common.make.as_deref()) {
+        CameraRawFormat::Rwl
+    } else {
+        CameraRawFormat::Rw2
+    };
     let metadata = CameraRawMetadata {
-        format: CameraRawFormat::Rw2,
+        format,
         width: out_w,
         height: out_h,
         bit_depth,
@@ -1172,6 +1178,160 @@ fn decode_packet_row<F: Fn(usize) -> u128>(
     }
 }
 
+#[inline(always)]
+fn unpack_lsb14_9_blocks(src: &[u8], dst: &mut [u16], simd: bool) {
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::rw2_unpack_lsb14_9_u16(src, dst);
+        return;
+    }
+    let _ = simd;
+    let (in_blks, _) = src.as_chunks::<16>();
+    let (out_blks, _) = dst.as_chunks_mut::<9>();
+    for (inp, out) in in_blks.iter().zip(out_blks.iter_mut()) {
+        decode_lsb14_9_block(u128::from_le_bytes(*inp), out);
+    }
+}
+
+#[inline(always)]
+fn decode_lsb14_9_row_slice(row_slice: &[u8], sx0: usize, sx1: usize, simd: bool, dst: &mut [u16]) {
+    let b0 = sx0 / 9;
+    let b1 = sx1.div_ceil(9);
+    let fb0 = sx0.div_ceil(9);
+    let fb1 = sx1 / 9;
+    let (blks, _) = row_slice.as_chunks::<16>();
+    if b0 < fb0 {
+        let mut blk = [0u16; 9];
+        decode_lsb14_9_block(u128::from_le_bytes(blks[b0]), &mut blk);
+        let px0 = b0 * 9;
+        let c0 = sx0 - px0;
+        let c1 = sx1.min(px0 + 9) - px0;
+        dst[..c1 - c0].copy_from_slice(&blk[c0..c1]);
+        if b0 + 1 == b1 {
+            return;
+        }
+    }
+    if fb0 < fb1 {
+        let d0 = fb0 * 9 - sx0;
+        let d1 = fb1 * 9 - sx0;
+        unpack_lsb14_9_blocks(&row_slice[fb0 * 16..fb1 * 16], &mut dst[d0..d1], simd);
+    }
+    if fb1 < b1 && fb1 >= fb0 {
+        let mut blk = [0u16; 9];
+        decode_lsb14_9_block(u128::from_le_bytes(blks[fb1]), &mut blk);
+        let px0 = fb1 * 9;
+        let c1 = sx1 - px0;
+        let d0 = px0 - sx0;
+        dst[d0..d0 + c1].copy_from_slice(&blk[..c1]);
+    }
+}
+
+#[inline(always)]
+fn decode_lsb14_9_row_rotated(
+    sections: &[u8],
+    base_sec: u64,
+    r_lo: u64,
+    sx0: usize,
+    sx1: usize,
+    simd: bool,
+    dst: &mut [u16],
+) {
+    let b0 = sx0 / 9;
+    let b1 = sx1.div_ceil(9);
+    let fb0 = sx0.div_ceil(9);
+    let fb1 = sx1 / 9;
+    if b0 < fb0 {
+        let mut blk = [0u16; 9];
+        decode_lsb14_9_block(
+            read_rotated_packet(sections, base_sec, r_lo + (b0 as u64) * 16),
+            &mut blk,
+        );
+        let px0 = b0 * 9;
+        let c0 = sx0 - px0;
+        let c1 = sx1.min(px0 + 9) - px0;
+        dst[..c1 - c0].copy_from_slice(&blk[c0..c1]);
+        if b0 + 1 == b1 {
+            return;
+        }
+    }
+    let mut b = fb0;
+    while b < fb1 {
+        let lo = r_lo + (b as u64) * 16;
+        let sec_idx = ((lo >> 14) - base_sec) as usize;
+        let sec = &sections[sec_idx * RW2_SECTION_BYTES..(sec_idx + 1) * RW2_SECTION_BYTES];
+        let in_sec = (lo as usize) & (RW2_SECTION_BYTES - 1);
+        let rem = fb1 - b;
+        let d0 = b * 9 - sx0;
+        if in_sec < RW2_SECTION_TAIL - 8 {
+            let cnt = ((RW2_SECTION_TAIL - 8 - in_sec) / 16).min(rem);
+            let p = RW2_SECTION_SPLIT + in_sec;
+            unpack_lsb14_9_blocks(&sec[p..p + cnt * 16], &mut dst[d0..d0 + cnt * 9], simd);
+            b += cnt;
+        } else if in_sec >= RW2_SECTION_TAIL {
+            let cnt = ((RW2_SECTION_BYTES - in_sec) / 16).min(rem);
+            let p = in_sec - RW2_SECTION_TAIL;
+            unpack_lsb14_9_blocks(&sec[p..p + cnt * 16], &mut dst[d0..d0 + cnt * 9], simd);
+            b += cnt;
+        } else {
+            let mut blk = [0u16; 9];
+            decode_lsb14_9_block(read_rotated_packet(sections, base_sec, lo), &mut blk);
+            dst[d0..d0 + 9].copy_from_slice(&blk);
+            b += 1;
+        }
+    }
+    if fb1 < b1 && fb1 >= fb0 {
+        let mut blk = [0u16; 9];
+        decode_lsb14_9_block(
+            read_rotated_packet(sections, base_sec, r_lo + (fb1 as u64) * 16),
+            &mut blk,
+        );
+        let px0 = fb1 * 9;
+        let c1 = sx1 - px0;
+        let d0 = px0 - sx0;
+        dst[d0..d0 + c1].copy_from_slice(&blk[..c1]);
+    }
+}
+
+#[inline(always)]
+fn decode_rotated_row(
+    kind: Rw2PacketKind,
+    sections: &[u8],
+    base_sec: u64,
+    r_lo: u64,
+    span: (usize, usize),
+    simd: bool,
+    dst: &mut [u16],
+) {
+    if matches!(kind, Rw2PacketKind::V5 { bits } if bits != 12) {
+        decode_lsb14_9_row_rotated(sections, base_sec, r_lo, span.0, span.1, simd, dst);
+    } else {
+        decode_packet_row(
+            kind,
+            span.0,
+            span.1,
+            |b| read_rotated_packet(sections, base_sec, r_lo + (b as u64) * 16),
+            dst,
+        );
+    }
+}
+
+#[inline(always)]
+fn decode_linear_row(
+    kind: Rw2PacketKind,
+    row_slice: &[u8],
+    sx0: usize,
+    sx1: usize,
+    simd: bool,
+    dst: &mut [u16],
+) {
+    if matches!(kind, Rw2PacketKind::V7) {
+        decode_lsb14_9_row_slice(row_slice, sx0, sx1, simd, dst);
+    } else {
+        let (blks, _) = row_slice.as_chunks::<16>();
+        decode_packet_row(kind, sx0, sx1, |b| u128::from_le_bytes(blks[b]), dst);
+    }
+}
+
 fn decode_packets_region(
     dctx: DecodeCtx<'_>,
     sensor_w: u32,
@@ -1220,6 +1380,9 @@ fn decode_packets_region(
     let sx1 = sroi.x_end() as usize;
     let rw = sroi.w as usize;
 
+    let simd = dctx.exec.simd_enabled;
+    let row_scratch = (rw as u64).saturating_mul(2);
+
     // On rotated V4/V5, adjacent bands may share one 0x4000 boundary section; read the whole
     // span once when it fits, otherwise charge the exact overlapping band reads before allocating.
     let read_whole = kind.is_rotated()
@@ -1229,8 +1392,7 @@ fn decode_packets_region(
     if read_whole {
         dctx.budget
             .check_alloc_bytes(out_bytes.saturating_add(span_bytes))?;
-        let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
-        let raw = read_chunk_bytes(dctx.source, offset + read_start, span_bytes, dctx.budget)?;
+        let raw = dctx.borrow_chunk(offset + read_start, span_bytes)?;
         let base_sec = read_start >> 14;
         let par_workers = dctx.exec.active_workers(
             sroi.h as usize,
@@ -1241,6 +1403,7 @@ fn decode_packets_region(
         if par_workers > 1
             && let Some(exec_fn) = dctx.exec.executor
         {
+            let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
             let rpb = sroi.h.div_ceil(par_workers as u32);
             let mut heights = Vec::new();
             let mut y0s = Vec::new();
@@ -1257,27 +1420,52 @@ fn decode_packets_region(
                 let bh = heights[bi] as usize;
                 for lr in 0..bh {
                     let r_lo = u64::from(by0 + lr as u32) * row_bytes;
-                    decode_packet_row(
+                    decode_rotated_row(
                         kind,
-                        sx0,
-                        sx1,
-                        |b| read_rotated_packet(&raw, base_sec, r_lo + (b as u64) * 16),
+                        &raw,
+                        base_sec,
+                        r_lo,
+                        (sx0, sx1),
+                        simd,
                         &mut dst[lr * rw..(lr + 1) * rw],
                     );
                 }
                 Ok(())
             })?;
+            return Ok(out);
+        }
+        let raw_live = if dctx.exec.direct.is_some() {
+            0
         } else {
+            span_bytes
+        };
+        if out_bytes
+            .saturating_add(raw_live)
+            .saturating_add(row_scratch)
+            <= dctx.budget.max_live_bytes
+        {
+            // Avoid a separate full-frame zero-fill pass by streaming rows from an L1 buffer.
+            let mut out = try_alloc_vec_cap(alloc_px_count(out_bytes)?, dctx.budget)?;
+            let mut row_buf = try_alloc_vec_filled(rw, 0u16, dctx.budget)?;
             for lr in 0..sroi.h as usize {
                 let r_lo = u64::from(sroi.y + lr as u32) * row_bytes;
-                decode_packet_row(
-                    kind,
-                    sx0,
-                    sx1,
-                    |b| read_rotated_packet(&raw, base_sec, r_lo + (b as u64) * 16),
-                    &mut out[lr * rw..(lr + 1) * rw],
-                );
+                decode_rotated_row(kind, &raw, base_sec, r_lo, (sx0, sx1), simd, &mut row_buf);
+                out.extend_from_slice(&row_buf);
             }
+            return Ok(out);
+        }
+        let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
+        for lr in 0..sroi.h as usize {
+            let r_lo = u64::from(sroi.y + lr as u32) * row_bytes;
+            decode_rotated_row(
+                kind,
+                &raw,
+                base_sec,
+                r_lo,
+                (sx0, sx1),
+                simd,
+                &mut out[lr * rw..(lr + 1) * rw],
+            );
         }
         return Ok(out);
     }
@@ -1306,6 +1494,72 @@ fn decode_packets_region(
         dctx.budget
             .check_bytes_read(dctx.already_read.saturating_add(total_band_read))?;
     }
+    if workers == 1 {
+        let band_live = if dctx.exec.direct.is_some() {
+            0
+        } else {
+            max_band_in
+        };
+        if out_bytes
+            .saturating_add(band_live)
+            .saturating_add(row_scratch)
+            <= dctx.budget.max_live_bytes
+        {
+            let mut out = try_alloc_vec_cap(alloc_px_count(out_bytes)?, dctx.budget)?;
+            let mut row_buf = try_alloc_vec_filled(rw, 0u16, dctx.budget)?;
+            if !kind.is_rotated()
+                && dctx.exec.direct.is_some()
+                && span_bytes <= dctx.budget.max_chunk_bytes
+                && span_bytes <= dctx.budget.max_live_bytes
+            {
+                let raw = dctx.borrow_chunk(offset + lo_start, span_bytes)?;
+                let rb = row_bytes as usize;
+                for lr in 0..sroi.h as usize {
+                    decode_linear_row(
+                        kind,
+                        &raw[lr * rb..(lr + 1) * rb],
+                        sx0,
+                        sx1,
+                        simd,
+                        &mut row_buf,
+                    );
+                    out.extend_from_slice(&row_buf);
+                }
+                return Ok(out);
+            }
+            for (&by0, &bh) in y0s.iter().zip(heights.iter()) {
+                let b_lo = u64::from(by0) * row_bytes;
+                let b_hi = u64::from(by0 + bh) * row_bytes;
+                if kind.is_rotated() {
+                    let s0 = b_lo >> 14;
+                    let s1 = b_hi.div_ceil(RW2_SECTION_BYTES as u64);
+                    let len = (s1 - s0) * (RW2_SECTION_BYTES as u64);
+                    let buf = dctx.borrow_chunk(offset + s0 * (RW2_SECTION_BYTES as u64), len)?;
+                    for lr in 0..bh as usize {
+                        let r_lo = u64::from(by0 + lr as u32) * row_bytes;
+                        decode_rotated_row(kind, &buf, s0, r_lo, (sx0, sx1), simd, &mut row_buf);
+                        out.extend_from_slice(&row_buf);
+                    }
+                } else {
+                    let buf = dctx.borrow_chunk(offset + b_lo, b_hi - b_lo)?;
+                    let rb = row_bytes as usize;
+                    for lr in 0..bh as usize {
+                        decode_linear_row(
+                            kind,
+                            &buf[lr * rb..(lr + 1) * rb],
+                            sx0,
+                            sx1,
+                            simd,
+                            &mut row_buf,
+                        );
+                        out.extend_from_slice(&row_buf);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+    }
+
     let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
     let mut bands = split_row_bands(&mut out, rw, &heights);
     let run_band = |bi: usize, dst: &mut [u16]| -> ImgResult<()> {
@@ -1317,33 +1571,29 @@ fn decode_packets_region(
             let s0 = b_lo >> 14;
             let s1 = b_hi.div_ceil(RW2_SECTION_BYTES as u64);
             let len = (s1 - s0) * (RW2_SECTION_BYTES as u64);
-            let buf = read_chunk_bytes(
-                dctx.source,
-                offset + s0 * (RW2_SECTION_BYTES as u64),
-                len,
-                dctx.budget,
-            )?;
+            let buf = dctx.borrow_chunk(offset + s0 * (RW2_SECTION_BYTES as u64), len)?;
             for lr in 0..bh as usize {
                 let r_lo = u64::from(by0 + lr as u32) * row_bytes;
-                decode_packet_row(
+                decode_rotated_row(
                     kind,
-                    sx0,
-                    sx1,
-                    |b| read_rotated_packet(&buf, s0, r_lo + (b as u64) * 16),
+                    &buf,
+                    s0,
+                    r_lo,
+                    (sx0, sx1),
+                    simd,
                     &mut dst[lr * rw..(lr + 1) * rw],
                 );
             }
         } else {
-            let buf = read_chunk_bytes(dctx.source, offset + b_lo, b_hi - b_lo, dctx.budget)?;
+            let buf = dctx.borrow_chunk(offset + b_lo, b_hi - b_lo)?;
             let rb = row_bytes as usize;
             for lr in 0..bh as usize {
-                let row_slice = &buf[lr * rb..(lr + 1) * rb];
-                let (blks, _) = row_slice.as_chunks::<16>();
-                decode_packet_row(
+                decode_linear_row(
                     kind,
+                    &buf[lr * rb..(lr + 1) * rb],
                     sx0,
                     sx1,
-                    |b| u128::from_le_bytes(blks[b]),
+                    simd,
                     &mut dst[lr * rw..(lr + 1) * rw],
                 );
             }

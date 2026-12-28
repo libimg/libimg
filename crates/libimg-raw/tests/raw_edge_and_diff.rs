@@ -1908,7 +1908,7 @@ mod m6_rcd_xtrans_and_cameras {
         let mut from_disk = CameraRegistry::new();
         let loaded = from_disk.load_dir(&dir).unwrap();
         assert_eq!(loaded, builtin.len());
-        assert_eq!(builtin.len(), 11);
+        assert_eq!(builtin.len(), 18);
 
         let expected_ids = [
             "dng_generic_bayer",
@@ -1921,6 +1921,13 @@ mod m6_rcd_xtrans_and_cameras {
             "rw2_generic_bayer",
             "raf_generic_bayer",
             "raf_generic_xtrans",
+            "pef_generic_bayer",
+            "srw_generic_bayer",
+            "rwl_generic_bayer",
+            "3fr_generic_bayer",
+            "mos_generic_bayer",
+            "erf_generic_bayer",
+            "mrw_generic_bayer",
             "synthetic_xtrans_14bit",
         ];
         for id in expected_ids {
@@ -1994,10 +2001,24 @@ mod m6_rcd_xtrans_and_cameras {
                 CfaPattern::XTrans6x6,
                 "raf_generic_xtrans",
             ),
+            (CameraRawFormat::Pef, CfaPattern::Rggb, "pef_generic_bayer"),
+            (CameraRawFormat::Srw, CfaPattern::Grbg, "srw_generic_bayer"),
+            (CameraRawFormat::Rwl, CfaPattern::Bggr, "rwl_generic_bayer"),
+            (
+                CameraRawFormat::ThreeFr,
+                CfaPattern::Rggb,
+                "3fr_generic_bayer",
+            ),
+            (CameraRawFormat::Mos, CfaPattern::Rggb, "mos_generic_bayer"),
+            (CameraRawFormat::Erf, CfaPattern::Rggb, "erf_generic_bayer"),
+            (CameraRawFormat::Mrw, CfaPattern::Rggb, "mrw_generic_bayer"),
         ] {
             let m = mk_meta(fmt, cfa, Some("Unknown"), Some("Body"), None);
             assert!(builtin.lookup_exact_for_raw(&m).is_none());
             assert_eq!(builtin.lookup_for_raw(&m).unwrap().id, want_id);
+            let encoded = toml::Value::try_from(fmt).unwrap();
+            assert_eq!(encoded.as_str(), Some(fmt.as_str()));
+            assert_eq!(encoded.try_into::<CameraRawFormat>().unwrap(), fmt);
         }
         let exact_u = mk_meta(
             CameraRawFormat::Raf,

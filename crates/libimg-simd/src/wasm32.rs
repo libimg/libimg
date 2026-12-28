@@ -2262,3 +2262,281 @@ pub(crate) fn av1_decode_coeffs_2d(
         ),
     }
 }
+
+const CRX_INV53_OVF_MASK: i32 = !0x1FFF_FFFF;
+const CRX_DQ_VAL_OVF_MASK: i32 = !0x0003_FFFF;
+const CRX_DQ_STEP_MAX: u32 = 4096;
+
+#[inline(always)]
+fn crx_fold_abs_w(v: v128) -> v128 {
+    v128_xor(v, i32x4_shr(v, 31))
+}
+
+pub(crate) fn crx_inv53_h_i32(l: &[i32], h: &[i32], has_left: bool, out: &mut [i32]) {
+    let n = out.len();
+    let nl = n.div_ceil(2);
+    let h_off = usize::from(has_left);
+    if n < 20 || l.len() < nl || h.len() < 10 + h_off {
+        scalar::crx_inv53_h_i32(l, h, has_left, out);
+        return;
+    }
+    let end = nl.min(h.len() - h_off);
+    let lp = l.as_ptr();
+    let hp_base = h.as_ptr();
+    let op = out.as_mut_ptr();
+    let two = i32x4_splat(2);
+    let mut ovf = i32x4_splat(0);
+
+    // SAFETY: `end >= 9`, so `l[1..5]`, `h[h_off..h_off+4]`, and `h[1+h_off..5+h_off]` fit.
+    let (mut e_cur, mut hc_cur) = unsafe {
+        let lv = v128_load(lp.add(1).cast());
+        let hp = v128_load(hp_base.add(h_off).cast());
+        let hc = v128_load(hp_base.add(1 + h_off).cast());
+        ovf = v128_or(ovf, crx_fold_abs_w(lv));
+        ovf = v128_or(ovf, crx_fold_abs_w(hp));
+        ovf = v128_or(ovf, crx_fold_abs_w(hc));
+        let d = i32x4_shr(i32x4_add(i32x4_add(hp, hc), two), 2);
+        (i32x4_sub(lv, d), hc)
+    };
+
+    let mut i = 1usize;
+    while i + 8 <= end {
+        // SAFETY: `i + 8 <= end <= min(nl, h.len() - h_off)` and `2*i + 8 < 2*(i+7) < n`.
+        unsafe {
+            let j = i + 4;
+            let lv = v128_load(lp.add(j).cast());
+            let hp = v128_load(hp_base.add(j + h_off - 1).cast());
+            let hc_next = v128_load(hp_base.add(j + h_off).cast());
+            ovf = v128_or(ovf, crx_fold_abs_w(lv));
+            ovf = v128_or(ovf, crx_fold_abs_w(hc_next));
+            let d = i32x4_shr(i32x4_add(i32x4_add(hp, hc_next), two), 2);
+            let e_next = i32x4_sub(lv, d);
+
+            let e1 = i32x4_shuffle::<1, 2, 3, 4>(e_cur, e_next);
+            let o = i32x4_add(hc_cur, i32x4_shr(i32x4_add(e_cur, e1), 1));
+            v128_store(op.add(2 * i).cast(), i32x4_shuffle::<0, 4, 1, 5>(e_cur, o));
+            v128_store(
+                op.add(2 * i + 4).cast(),
+                i32x4_shuffle::<2, 6, 3, 7>(e_cur, o),
+            );
+
+            e_cur = e_next;
+            hc_cur = hc_next;
+        }
+        i += 4;
+    }
+
+    if v128_any_true(v128_and(ovf, i32x4_splat(CRX_INV53_OVF_MASK))) {
+        scalar::crx_inv53_h_i32(l, h, has_left, out);
+        return;
+    }
+
+    let nh = n / 2;
+    let h_last = h.len() - 1;
+    for j in i..nl {
+        out[2 * j] = scalar::crx_inv53_even_at(l, h, has_left, j);
+    }
+    let extra_e = (n.is_multiple_of(2) && l.len() > nl)
+        .then(|| scalar::crx_inv53_even_at(l, h, has_left, nl));
+    for j in i..nh {
+        let e0 = out[2 * j];
+        let e1 = if 2 * j + 2 < n {
+            out[2 * j + 2]
+        } else {
+            extra_e.unwrap_or(e0)
+        };
+        out[2 * j + 1] = scalar::crx_inv53_odd_sat(h[(j + h_off).min(h_last)], e0, e1);
+    }
+    out[0] = scalar::crx_inv53_even_at(l, h, has_left, 0);
+    out[1] = scalar::crx_inv53_odd_sat(h[h_off], out[0], out[2]);
+}
+
+pub(crate) fn crx_inv53_v_even_i32(lo: &[i32], hp: &[i32], hc: &[i32], dst: &mut [i32]) {
+    let n = lo.len().min(hp.len()).min(hc.len()).min(dst.len());
+    let two = i32x4_splat(2);
+    let mut ovf = i32x4_splat(0);
+    let mut x = 0usize;
+    while x + 4 <= n {
+        // SAFETY: `x + 4 <= n <= min(lo, hp, hc, dst).len()`.
+        unsafe {
+            let vl = v128_load(lo.as_ptr().add(x).cast());
+            let vp = v128_load(hp.as_ptr().add(x).cast());
+            let vc = v128_load(hc.as_ptr().add(x).cast());
+            ovf = v128_or(ovf, crx_fold_abs_w(vl));
+            ovf = v128_or(ovf, crx_fold_abs_w(vp));
+            ovf = v128_or(ovf, crx_fold_abs_w(vc));
+            let dv = i32x4_shr(i32x4_add(i32x4_add(vp, vc), two), 2);
+            v128_store(dst.as_mut_ptr().add(x).cast(), i32x4_sub(vl, dv));
+        }
+        x += 4;
+    }
+    if v128_any_true(v128_and(ovf, i32x4_splat(CRX_INV53_OVF_MASK))) {
+        scalar::crx_inv53_v_even_i32(lo, hp, hc, dst);
+        return;
+    }
+    if x < n {
+        scalar::crx_inv53_v_even_i32(&lo[x..n], &hp[x..n], &hc[x..n], &mut dst[x..n]);
+    }
+}
+
+pub(crate) fn crx_inv53_v_odd_i32(hi: &[i32], e0: &[i32], e1: &[i32], dst: &mut [i32]) {
+    let n = hi.len().min(e0.len()).min(e1.len()).min(dst.len());
+    let mut ovf = i32x4_splat(0);
+    let mut x = 0usize;
+    while x + 4 <= n {
+        // SAFETY: `x + 4 <= n <= min(hi, e0, e1, dst).len()`.
+        unsafe {
+            let vh = v128_load(hi.as_ptr().add(x).cast());
+            let v0 = v128_load(e0.as_ptr().add(x).cast());
+            let v1 = v128_load(e1.as_ptr().add(x).cast());
+            ovf = v128_or(ovf, crx_fold_abs_w(vh));
+            ovf = v128_or(ovf, crx_fold_abs_w(v0));
+            ovf = v128_or(ovf, crx_fold_abs_w(v1));
+            let avg = i32x4_shr(i32x4_add(v0, v1), 1);
+            v128_store(dst.as_mut_ptr().add(x).cast(), i32x4_add(vh, avg));
+        }
+        x += 4;
+    }
+    if v128_any_true(v128_and(ovf, i32x4_splat(CRX_INV53_OVF_MASK))) {
+        scalar::crx_inv53_v_odd_i32(hi, e0, e1, dst);
+        return;
+    }
+    if x < n {
+        scalar::crx_inv53_v_odd_i32(&hi[x..n], &e0[x..n], &e1[x..n], &mut dst[x..n]);
+    }
+}
+
+pub(crate) fn crx_dequant_row_i32(row: &mut [i32], step: i32) {
+    if step == 1 {
+        return;
+    }
+    if step == 0 {
+        row.fill(0);
+        return;
+    }
+    if step.unsigned_abs() > CRX_DQ_STEP_MAX {
+        scalar::crx_dequant_row_i32(row, step);
+        return;
+    }
+    let n = row.len();
+    let vs = i32x4_splat(step);
+    let mask = i32x4_splat(CRX_DQ_VAL_OVF_MASK);
+    let mut x = 0usize;
+    while x + 4 <= n {
+        // SAFETY: `x + 4 <= row.len()`.
+        let v = unsafe { v128_load(row.as_ptr().add(x).cast()) };
+        if !v128_any_true(v128_and(crx_fold_abs_w(v), mask)) {
+            // SAFETY: `x + 4 <= row.len()`; `|v| <= 2^18` and `|step| <= 4096` => `|v*s| <= 2^30`.
+            unsafe { v128_store(row.as_mut_ptr().add(x).cast(), i32x4_mul(v, vs)) };
+        } else {
+            for slot in &mut row[x..x + 4] {
+                *slot = slot.saturating_mul(step);
+            }
+        }
+        x += 4;
+    }
+    for slot in &mut row[x..n] {
+        *slot = slot.saturating_mul(step);
+    }
+}
+
+pub(crate) fn crx_dequant_qp_row_i32(row: &mut [i32], steps: &[i32], x_shift: u32) {
+    if steps.is_empty() {
+        return;
+    }
+    if x_shift > 2 {
+        scalar::crx_dequant_qp_row_i32(row, steps, x_shift);
+        return;
+    }
+    let n = row.len();
+    let last = steps.len() - 1;
+    let mask = i32x4_splat(CRX_DQ_VAL_OVF_MASK);
+    let smask = i32x4_splat(!0x0FFF);
+    let mut x = 0usize;
+    while x + 4 <= n {
+        let vs = match x_shift {
+            2 => i32x4_splat(steps[(x >> 2).min(last)]),
+            1 => {
+                let q = x >> 1;
+                let s0 = steps[q.min(last)];
+                let s1 = steps[(q + 1).min(last)];
+                i32x4(s0, s0, s1, s1)
+            }
+            _ => {
+                if x + 4 <= steps.len() {
+                    // SAFETY: `x + 4 <= steps.len()`.
+                    unsafe { v128_load(steps.as_ptr().add(x).cast()) }
+                } else {
+                    break;
+                }
+            }
+        };
+        // SAFETY: `x + 4 <= row.len()`.
+        let v = unsafe { v128_load(row.as_ptr().add(x).cast()) };
+        if !v128_any_true(v128_and(crx_fold_abs_w(v), mask))
+            && !v128_any_true(v128_and(crx_fold_abs_w(vs), smask))
+        {
+            // SAFETY: `x + 4 <= row.len()`; `|v| <= 2^18` and `|s| <= 4096` => `|v*s| <= 2^30`.
+            unsafe { v128_store(row.as_mut_ptr().add(x).cast(), i32x4_mul(v, vs)) };
+        } else {
+            for (dx, slot) in row[x..x + 4].iter_mut().enumerate() {
+                *slot = slot.saturating_mul(steps[((x + dx) >> x_shift).min(last)]);
+            }
+        }
+        x += 4;
+    }
+    for (dx, slot) in row[x..n].iter_mut().enumerate() {
+        *slot = slot.saturating_mul(steps[((x + dx) >> x_shift).min(last)]);
+    }
+}
+
+pub(crate) fn crx_clamp_i32_to_u16(src: &[i32], dst: &mut [u16], max_val: u16) -> bool {
+    let n = src.len().min(dst.len());
+    let vmax_s = i32x4_splat(i32::from(max_val));
+    let vmax_u = u32x4_splat(u32::from(max_val));
+    let mut bad = i32x4_splat(0);
+    let mut x = 0usize;
+    while x + 8 <= n {
+        // SAFETY: `x + 8 <= n <= min(src.len(), dst.len())`.
+        unsafe {
+            let v0 = v128_load(src.as_ptr().add(x).cast());
+            let v1 = v128_load(src.as_ptr().add(x + 4).cast());
+            bad = v128_or(bad, u32x4_gt(v0, vmax_u));
+            bad = v128_or(bad, u32x4_gt(v1, vmax_u));
+            let pk = u16x8_narrow_i32x4(i32x4_min(v0, vmax_s), i32x4_min(v1, vmax_s));
+            v128_store(dst.as_mut_ptr().add(x).cast(), pk);
+        }
+        x += 8;
+    }
+    let mut ok = !v128_any_true(bad);
+    if x < n {
+        ok &= scalar::crx_clamp_i32_to_u16(&src[x..n], &mut dst[x..n], max_val);
+    }
+    ok
+}
+
+pub(crate) fn rw2_unpack_lsb14_9_u16(src: &[u8], dst: &mut [u16]) -> usize {
+    let n = (src.len() / 16).min(dst.len() / 9);
+    let sh0 = u8x16(0, 1, 255, 255, 1, 2, 3, 255, 3, 4, 5, 255, 5, 6, 255, 255);
+    let sh1 = u8x16(
+        7, 8, 255, 255, 8, 9, 10, 255, 10, 11, 12, 255, 12, 13, 255, 255,
+    );
+    // Align right shifts [0, 6, 4, 2] to a uniform `>> 6` (max 24-bit input * 16 fits in u32).
+    let mul = u32x4(64, 1, 4, 16);
+    let mask = u32x4_splat(0x3FFF);
+    let mut sp = src.as_ptr();
+    let mut dp = dst.as_mut_ptr();
+    for _ in 0..n {
+        // SAFETY: Loop runs `n <= min(src.len()/16, dst.len()/9)` times, so `sp[0..16]` and `dp[0..9]` fit.
+        unsafe {
+            let v = v128_load(sp.cast());
+            let lo = v128_and(u32x4_shr(i32x4_mul(u8x16_swizzle(v, sh0), mul), 6), mask);
+            let hi = v128_and(u32x4_shr(i32x4_mul(u8x16_swizzle(v, sh1), mul), 6), mask);
+            v128_store(dp.cast(), u16x8_narrow_i32x4(lo, hi));
+            *dp.add(8) = u16::from_le(sp.add(14).cast::<u16>().read_unaligned()) & 0x3FFF;
+            sp = sp.add(16);
+            dp = dp.add(9);
+        }
+    }
+    n
+}
