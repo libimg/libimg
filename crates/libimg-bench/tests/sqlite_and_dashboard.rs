@@ -1007,9 +1007,15 @@ fn cli_sota_smoke_ingests_idempotently_and_exports_dashboard() {
         payload.sota_facets.categories,
         vec!["burst_hdr".to_string()]
     );
+    // On GPU-less hosts or `--no-default-features` (no wgpu probe), non-Apple-Silicon
+    // leaves `memory_architecture` as `None` while still recording `unified_memory`
+    // and `is_apple_gpu`.
     assert!(payload.sota_results.iter().all(|r| {
-        r.memory_architecture.is_some()
+        r.memory_architecture
+            .as_deref()
+            .is_none_or(|a| matches!(a, "unified" | "discrete" | "software"))
             && r.unified_memory.is_some()
+            && r.is_apple_gpu.is_some()
             && r.psnr_db.is_some_and(f64::is_finite)
             && r.median_ns.is_some_and(|ns| ns > 0)
     }));

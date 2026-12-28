@@ -3667,7 +3667,8 @@ function renderSpeedupBarsSvg(matchup) {
   }
   const pairs = matchup.pairs.slice(0, 40);
   const W = 640;
-  const padL = 178;
+  const hasV8Tag = pairs.some((p) => String(p.workload_id || "").startsWith("v8_rustc_"));
+  const padL = hasV8Tag ? 206 : 178;
   const padR = 58;
   const padT = 26;
   const padB = 28;
@@ -3722,10 +3723,14 @@ function renderSpeedupBarsSvg(matchup) {
     const bx = Math.min(x1, xr);
     const bw = Math.max(1.5, Math.abs(xr - x1));
     const fill = p.ratio > 1.02 ? "var(--pass)" : (p.ratio < 0.98 ? "var(--warn)" : "var(--chart-axis)");
-    const rawLbl = shortInputLabel(p.input_id);
-    const lbl = rawLbl.length > 26 ? `${rawLbl.slice(0, 25)}…` : rawLbl;
+    const baseLbl = shortInputLabel(p.input_id);
+    const wlStr = String(p.workload_id || "");
+    const tcTag = wlStr.startsWith("v8_rustc_") ? ` · ${wlStr.slice(9).replace(/\.0$/, "")}` : "";
+    const maxLen = hasV8Tag ? 32 : 26;
+    const rawLbl = `${baseLbl}${tcTag}`;
+    const lbl = rawLbl.length > maxLen ? `${rawLbl.slice(0, maxLen - 1)}…` : rawLbl;
     const g = svgEl("g");
-    g.appendChild(svgEl("title", null, `${p.input_id}: ${p.lib.engine_label} ${fmtLatencyNs(p.lib.median_ns)} vs ${p.opp.engine_label} ${fmtLatencyNs(p.opp.median_ns)} (${fmtSpeedup(p.ratio)})`));
+    g.appendChild(svgEl("title", null, `${p.input_id} [${wlStr}]: ${p.lib.engine_label} ${fmtLatencyNs(p.lib.median_ns)} vs ${p.opp.engine_label} ${fmtLatencyNs(p.opp.median_ns)} (${fmtSpeedup(p.ratio)})`));
     g.appendChild(svgEl("text", {
       x: padL - 6,
       y: (y + rowH * 0.72).toFixed(1),
