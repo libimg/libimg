@@ -14,7 +14,7 @@ exclude = ["tests/"]
 
 [features]
 default = []
-simd = ["dep:libimg-simd"]
+simd = ["dep:libimg-simd", "libimg-io/simd"]
 
 [dependencies]
 libimg-core.workspace = true

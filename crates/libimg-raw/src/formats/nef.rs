@@ -4,10 +4,13 @@
 //! - Standard TIFF/EP IFDs plus optional EXIF (`0x8769`) and `CycleGuard`-protected
 //!   Nikon Type 3 MakerNote (`Nikon\0\x02` + embedded 8-byte TIFF header at offset 10)
 //!   for `0x000C` `WB_RBLevels` (canonical plaintext WB; `0x000D` is `ProgramShift` and
-//!   is intentionally not interpreted as WB), `0x001D` `SerialNumber`, `0x001E`
-//!   `ColorSpace` (`1` = sRGB, `2` = Adobe RGB), `0x003D` `BlackLevel`, `0x0045`
-//!   `CropHiSpeed` (validated against sensor/`ActiveArea` into `default_crop`), `0x0084`
-//!   `LensInfo`, `0x008C` `ContrastCurve`, `0x0093` `NEFCompression`, `0x0096`
+//!   is intentionally not interpreted as WB), `0x001B` `CropHiSpeed` (7-entry), `0x001D`
+//!   `SerialNumber`, `0x001E` `ColorSpace` (`1` = sRGB, `2` = Adobe RGB), `0x003D`
+//!   `BlackLevel`, `0x0045` `CropArea`/`CropHiSpeed` (4-entry `[x, y, w, h]` or 7-entry;
+//!   validated against sensor/`ActiveArea` into `default_crop`, recognizing pre-cropped
+//!   FX DX/1.2×/5:4 frames), `0x0084` `LensInfo` (`0/0` manual-lens rationals mapped to
+//!   `0.0`), `0x008C` `ContrastCurve` (`<= 4096` `SHORT` / `<= 8192` `BYTE`/`UNDEFINED`),
+//!   `0x0093` `NEFCompression`, `0x0096`
 //!   `NEFLinearizationTable`, unencrypted `0x0097` `ColorBalance` (`0100`/`0102`/`0103`;
 //!   encrypted `02xx` blobs are left undecrypted with zero embedded proprietary S-box
 //!   tables), and optional `ColorMatrix1` (`50721`), alongside TIFF/DNG `ActiveArea`
@@ -18,9 +21,10 @@
 //!   with `0xFFD8FF`) with optional `0x0096` / `50712` linearization curve.
 //! - `Compression` 34713 unstuffed MSB-first 2×2-`vpred` Huffman DPCM, stripped or tiled,
 //!   when an ITU-T T.81 `DHT` table is supplied in TIFF `JPEGTables` (`347`) alongside
-//!   `0x0096` `NEFLinearizationTable` (accelerated via `HuffTable`'s 10-bit fast lookup;
-//!   zero embedded proprietary Huffman tables; headerless fixed-table streams return
-//!   `UnsupportedFeature`).
+//!   `0x0096` `NEFLinearizationTable`, or for headerless 14-bit lossless `0x0096` version
+//!   `(0x46, 0x30)` using the 15-symbol canonical Huffman table independently recovered
+//!   from CC0-1.0 Nikon D3 / Z 30 bitstreams (accelerated via `HuffTable`'s 10-bit fast
+//!   lookup; other headerless fixed-table streams return `UnsupportedFeature`).
 //! - Seekable tile- and strip-skipping ROI decoding (`decode_roi`) with odd-origin Bayer
 //!   CFA phase shifting, plus budget-capped parallel multi-tile/strip dispatch.
 //! - Proprietary Nikon HE/HE* TicoRAW (`NEFCompression` 13/14) and Small NEF (`8`)
@@ -36,25 +40,25 @@ use crate::unpack::{RawMosaicBuffer, RawPackFormat, shift_bayer_pattern};
 
 use super::{
     COMPRESSION_JPEG, COMPRESSION_NIKON_NEF, COMPRESSION_PACKED_RAW, COMPRESSION_UNCOMPRESSED,
-    CameraRawFormat, CameraRawMetadata, DecodeCtx, MsbBitReader, PartialCrop, RawExec, RawPlan,
-    RawPlanKind, Region, StripChunk, StripSpan, TAG_BITS_PER_SAMPLE, TAG_COLOR_MATRIX_1,
-    TAG_COMPRESSION, TAG_DEFAULT_CROP_ORIGIN, TAG_DEFAULT_CROP_SIZE, TAG_IMAGE_LENGTH,
-    TAG_IMAGE_WIDTH, TAG_JPEG_TABLES, TAG_NEF_COMPRESSION, TAG_NEF_LINEARIZATION, TAG_TILE_OFFSETS,
-    TYPE_BYTE, TYPE_SHORT, TYPE_UNDEFINED, TiffWalk, TileChunk, TileDecoder, TileGrid, TileSlice,
-    alloc_px_count, apply_curve, build_mosaic, check_mosaic_bytes, collect_strips, collect_tiles,
-    copy_strip_rows, decode_ljpeg_strips_region, decode_packed_strips_region, decode_tiles_region,
-    intersecting_strips, parse_embedded_ifd, read_active_area_ifd, read_bounded_ascii,
-    read_cfa_pattern, read_common_meta, read_exif_makernote, read_linearization_table,
-    read_u32_pair_tag, required_u32, select_pack_format, select_raw_ifd, split_row_bands,
-    tile_grid_from, validate_active_area, validate_bit_depth, validate_default_crop,
-    wb_rgb_gains_to_neutral,
+    CameraRawFormat, CameraRawMetadata, DecodeCtx, MsbBitReader, RawExec, RawPlan, RawPlanKind,
+    Region, StripChunk, StripSpan, TAG_BITS_PER_SAMPLE, TAG_COLOR_MATRIX_1, TAG_COMPRESSION,
+    TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_JPEG_TABLES, TAG_NEF_COMPRESSION, TAG_NEF_LINEARIZATION,
+    TAG_TILE_OFFSETS, TYPE_BYTE, TYPE_RATIONAL, TYPE_SHORT, TYPE_UNDEFINED, TiffWalk, TileChunk,
+    TileDecoder, TileGrid, TileSlice, alloc_px_count, apply_curve, build_mosaic,
+    check_mosaic_bytes, collect_strips, collect_tiles, copy_strip_rows, decode_ljpeg_strips_region,
+    decode_packed_strips_region, decode_tiles_region, intersecting_strips, parse_embedded_ifd,
+    read_active_area_ifd, read_bounded_ascii, read_cfa_pattern, read_common_meta,
+    read_exif_makernote, read_linearization_table, read_partial_crop_ifd, required_u32,
+    select_pack_format, select_raw_ifd, split_row_bands, tile_grid_from, validate_active_area,
+    validate_bit_depth, validate_default_crop, wb_rgb_gains_to_neutral,
 };
 
 const TAG_NIKON_WB_RB_LEVELS: u16 = 0x000C;
+const TAG_NIKON_CROP_HI_SPEED_STD: u16 = 0x001B;
 const TAG_NIKON_SERIAL_NUMBER: u16 = 0x001D;
 const TAG_NIKON_COLOR_SPACE: u16 = 0x001E;
 const TAG_NIKON_BLACK_LEVEL: u16 = 0x003D;
-const TAG_NIKON_CROP_HI_SPEED: u16 = 0x0045;
+const TAG_NIKON_CROP_AREA: u16 = 0x0045;
 const TAG_NIKON_LENS_INFO: u16 = 0x0084;
 const TAG_NIKON_CONTRAST_CURVE: u16 = 0x008C;
 const TAG_NIKON_COLOR_BALANCE: u16 = 0x0097;
@@ -68,10 +72,23 @@ const MAX_NIKON_CONTRAST_ENTRIES: u64 = 4_096;
 const MAX_NIKON_CONTRAST_BYTES: u64 = 8_192;
 const HUFF_FAST_PEEK_BITS: u32 = 23;
 
+/// Canonical 15-symbol Huffman table for headerless Nikon 14-bit lossless
+/// `Compression=34713` (`NEFLinearizationTable` version `0x46, 0x30`),
+/// independently recovered from CC0-1.0 Nikon D3 / Z 30 camera bitstreams.
+const NEF_LOSSLESS_14_BITS: [u8; 16] = [0, 1, 4, 2, 2, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+const NEF_LOSSLESS_14_VALS: [u8; 15] = [7, 6, 8, 5, 9, 4, 10, 3, 11, 12, 2, 0, 1, 13, 14];
+
 #[derive(Debug, Clone)]
 struct NefCurveInfo {
+    version: (u8, u8),
     vpred: [[u16; 2]; 2],
     curve: Option<Vec<u16>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NikonCrop {
+    rect: [u32; 4],
+    orig: Option<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -84,7 +101,8 @@ struct NikonMakerMeta {
     color_matrix_1: Option<[[f32; 3]; 3]>,
     serial_number: Option<String>,
     color_space: Option<u16>,
-    crop_hi_speed: Option<[u32; 4]>,
+    crop_area: Option<NikonCrop>,
+    crop_hi_speed: Option<NikonCrop>,
     lens_info: Option<[f32; 4]>,
     contrast_curve: Option<Vec<u16>>,
 }
@@ -209,6 +227,7 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
     };
 
     let std_curve = read_linearization_table(ctx, raw_ifd, ifd0)?;
+    let curve_version = curve_info.as_ref().map(|c| c.version);
     let vpred = curve_info.as_ref().map(|c| c.vpred);
     let curve = curve_info.and_then(|c| c.curve).or(std_curve);
 
@@ -277,7 +296,16 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
             (NefEncoding::Ljpeg(strips), n)
         }
     } else if compression == COMPRESSION_NIKON_NEF {
-        let dht = read_optional_dht(ctx, raw_ifd, ifd0)?.map(Box::new);
+        let dht = match read_optional_dht(ctx, raw_ifd, ifd0)? {
+            Some(t) => Some(Box::new(t)),
+            None if curve_version == Some((0x46, 0x30)) && bit_depth.bits() == 14 => {
+                Some(Box::new(ljpeg::HuffTable::build(
+                    &NEF_LOSSLESS_14_BITS,
+                    NEF_LOSSLESS_14_VALS.to_vec(),
+                )?))
+            }
+            None => None,
+        };
         if is_tiled {
             let (cols, rows, tiles) = collect_tiles(ctx, raw_ifd, width, height, raw_bytes, true)?;
             let grid = tile_grid_from(cols, rows, &tiles, "Nikon NEF")?;
@@ -303,32 +331,21 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
         ));
     };
 
-    if let Some([cx, cy, cw, ch]) = maker.crop_hi_speed {
-        let xe = cx.checked_add(cw);
-        let ye = cy.checked_add(ch);
-        if cw == 0 || ch == 0 || xe.is_none_or(|v| v > width) || ye.is_none_or(|v| v > height) {
-            return Err(ImgError::malformed_bounds(
-                format!(
-                    "Nikon NEF CropHiSpeed (0x0045) [{cx}, {cy}, {cw}, {ch}] exceeds sensor {width}x{height}"
-                ),
-                None,
-                u64::from(width.max(height)),
-                u64::from(cx.saturating_add(cw).max(cy.saturating_add(ch))),
-            ));
-        }
-    }
+    let nikon_crop_area = resolve_nikon_crop(maker.crop_area, width, height, "0x0045")?;
+    let nikon_crop_hs = resolve_nikon_crop(maker.crop_hi_speed, width, height, "0x001B")?;
+    let nikon_crop = nikon_crop_area.or(nikon_crop_hs);
     let raw_active = match read_active_area_ifd(ctx, raw_ifd, "Nikon NEF")? {
         Some(a) => Some(a),
         None => read_active_area_ifd(ctx, ifd0, "Nikon NEF")?,
     };
     let active_area = validate_active_area(raw_active, width, height, "Nikon NEF")?;
-    let dng_crop = match read_partial_crop_ifd(ctx, raw_ifd)? {
+    let dng_crop = match read_partial_crop_ifd(ctx, raw_ifd, "Nikon NEF")? {
         Some(c) => Some(c),
-        None => read_partial_crop_ifd(ctx, ifd0)?,
+        None => read_partial_crop_ifd(ctx, ifd0, "Nikon NEF")?,
     };
     let default_crop = validate_default_crop(
         dng_crop,
-        maker.crop_hi_speed,
+        nikon_crop,
         active_area,
         (width, height),
         "Nikon NEF",
@@ -375,21 +392,38 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
     })
 }
 
-fn read_partial_crop_ifd<S: ByteSource + ?Sized>(
-    ctx: &TiffReaderCtx<'_, S>,
-    ifd: &ParsedIfd,
-) -> ImgResult<Option<PartialCrop>> {
-    let origin = ifd
-        .raw_tags
-        .get(&TAG_DEFAULT_CROP_ORIGIN)
-        .map(|t| read_u32_pair_tag(ctx, t, "Nikon NEF", "DefaultCropOrigin"))
-        .transpose()?;
-    let size = ifd
-        .raw_tags
-        .get(&TAG_DEFAULT_CROP_SIZE)
-        .map(|t| read_u32_pair_tag(ctx, t, "Nikon NEF", "DefaultCropSize"))
-        .transpose()?;
-    Ok((origin.is_some() || size.is_some()).then_some((origin, size)))
+fn resolve_nikon_crop(
+    crop: Option<NikonCrop>,
+    width: u32,
+    height: u32,
+    tag_label: &str,
+) -> ImgResult<Option<[u32; 4]>> {
+    let Some(NikonCrop {
+        rect: [cx, cy, cw, ch],
+        orig,
+    }) = crop
+    else {
+        return Ok(None);
+    };
+    // On Nikon FX bodies shooting DX / 1.2x / 5:4 (and full-frame uncropped 0x001B),
+    // the RAW IFD is already cropped to `crop_w x crop_h` while `orig_w x orig_h`
+    // records the full sensor (already bounds-checked during parsing).
+    if cw == width && ch == height && orig.is_some_and(|(ow, oh)| ow > 0 && oh > 0) {
+        return Ok(None);
+    }
+    let xe = cx.checked_add(cw);
+    let ye = cy.checked_add(ch);
+    if cw == 0 || ch == 0 || xe.is_none_or(|v| v > width) || ye.is_none_or(|v| v > height) {
+        return Err(ImgError::malformed_bounds(
+            format!(
+                "Nikon NEF CropHiSpeed ({tag_label}) [{cx}, {cy}, {cw}, {ch}] exceeds sensor {width}x{height}"
+            ),
+            None,
+            u64::from(width.max(height)),
+            u64::from(cx.saturating_add(cw).max(cy.saturating_add(ch))),
+        ));
+    }
+    Ok(Some([cx, cy, cw, ch]))
 }
 
 fn read_optional_dht<S: ByteSource + ?Sized>(
@@ -452,26 +486,14 @@ fn parse_nikon_color_balance(bytes: &[u8]) -> ImgResult<Option<[f32; 3]>> {
     }
 }
 
-fn parse_nikon_crop_hi_speed<S: ByteSource + ?Sized>(
-    ctx: &TiffReaderCtx<'_, S>,
-    ifd: &ParsedIfd,
-) -> ImgResult<Option<[u32; 4]>> {
-    let Some(tag) = ifd.raw_tags.get(&TAG_NIKON_CROP_HI_SPEED) else {
-        return Ok(None);
-    };
-    if tag.count != 7 {
-        return Err(ImgError::malformed_bounds(
-            "Nikon CropHiSpeed (0x0045) must contain 7 entries",
-            None,
-            7,
-            tag.count,
-        ));
-    }
-    let vals = ctx.read_tag_u64_vec(tag)?;
+fn parse_nikon_crop_7(vals: &[u64], tag_label: &str) -> ImgResult<Option<NikonCrop>> {
     let mut v = [0u32; 7];
-    for (dst, &src) in v.iter_mut().zip(&vals) {
+    for (dst, &src) in v.iter_mut().zip(vals) {
         *dst = u32::try_from(src).map_err(|_| {
-            ImgError::malformed("Nikon CropHiSpeed (0x0045) entry overflows u32", None)
+            ImgError::malformed(
+                format!("Nikon CropHiSpeed ({tag_label}) entry overflows u32"),
+                None,
+            )
         })?;
     }
     let [mode, orig_w, orig_h, crop_w, crop_h, crop_x, crop_y] = v;
@@ -480,17 +502,17 @@ fn parse_nikon_crop_hi_speed<S: ByteSource + ?Sized>(
     }
     if crop_w == 0 || crop_h == 0 {
         return Err(ImgError::malformed(
-            "Nikon CropHiSpeed (0x0045) cropped dimensions must be non-zero",
+            format!("Nikon CropHiSpeed ({tag_label}) cropped dimensions must be non-zero"),
             None,
         ));
     }
-    if orig_w > 0 && orig_h > 0 {
+    let orig = if orig_w > 0 && orig_h > 0 {
         let xe = crop_x.checked_add(crop_w);
         let ye = crop_y.checked_add(crop_h);
         if xe.is_none_or(|e| e > orig_w) || ye.is_none_or(|e| e > orig_h) {
             return Err(ImgError::malformed_bounds(
                 format!(
-                    "Nikon CropHiSpeed (0x0045) [{crop_x}, {crop_y}, {crop_w}, {crop_h}] exceeds declared {orig_w}x{orig_h}"
+                    "Nikon CropHiSpeed ({tag_label}) [{crop_x}, {crop_y}, {crop_w}, {crop_h}] exceeds declared {orig_w}x{orig_h}"
                 ),
                 None,
                 u64::from(orig_w.max(orig_h)),
@@ -501,8 +523,76 @@ fn parse_nikon_crop_hi_speed<S: ByteSource + ?Sized>(
                 ),
             ));
         }
+        Some((orig_w, orig_h))
+    } else {
+        None
+    };
+    Ok(Some(NikonCrop {
+        rect: [crop_x, crop_y, crop_w, crop_h],
+        orig,
+    }))
+}
+
+fn parse_nikon_crop_area<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+) -> ImgResult<Option<NikonCrop>> {
+    let Some(tag) = ifd.raw_tags.get(&TAG_NIKON_CROP_AREA) else {
+        return Ok(None);
+    };
+    // Real Nikon Z-series bodies store 0x0045 (CropArea) as 4 entries `[x, y, w, h]`;
+    // also accept the 7-entry CropHiSpeed layout `[mode, orig_w, orig_h, w, h, x, y]`.
+    if tag.count == 4 {
+        let vals = ctx.read_tag_u64_vec(tag)?;
+        let mut v = [0u32; 4];
+        for (dst, &src) in v.iter_mut().zip(&vals) {
+            *dst = u32::try_from(src).map_err(|_| {
+                ImgError::malformed("Nikon CropArea (0x0045) entry overflows u32", None)
+            })?;
+        }
+        if v == [0, 0, 0, 0] {
+            return Ok(None);
+        }
+        if v[2] == 0 || v[3] == 0 {
+            return Err(ImgError::malformed(
+                "Nikon CropArea (0x0045) cropped dimensions must be non-zero",
+                None,
+            ));
+        }
+        return Ok(Some(NikonCrop {
+            rect: v,
+            orig: None,
+        }));
     }
-    Ok(Some([crop_x, crop_y, crop_w, crop_h]))
+    if tag.count != 7 {
+        return Err(ImgError::malformed_bounds(
+            "Nikon CropArea/CropHiSpeed (0x0045) must contain 4 or 7 entries",
+            None,
+            7,
+            tag.count,
+        ));
+    }
+    let vals = ctx.read_tag_u64_vec(tag)?;
+    parse_nikon_crop_7(&vals, "0x0045")
+}
+
+fn parse_nikon_crop_hi_speed<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+) -> ImgResult<Option<NikonCrop>> {
+    let Some(tag) = ifd.raw_tags.get(&TAG_NIKON_CROP_HI_SPEED_STD) else {
+        return Ok(None);
+    };
+    if tag.count != 7 {
+        return Err(ImgError::malformed_bounds(
+            "Nikon CropHiSpeed (0x001B) must contain 7 entries",
+            None,
+            7,
+            tag.count,
+        ));
+    }
+    let vals = ctx.read_tag_u64_vec(tag)?;
+    parse_nikon_crop_7(&vals, "0x001B")
 }
 
 fn parse_nikon_lens_info<S: ByteSource + ?Sized>(
@@ -520,8 +610,33 @@ fn parse_nikon_lens_info<S: ByteSource + ?Sized>(
             tag.count,
         ));
     }
-    let vals = ctx.read_tag_f32_vec(tag)?;
-    let info = [vals[0], vals[1], vals[2], vals[3]];
+    let info = if tag.field_type == TYPE_RATIONAL {
+        // Manual/non-CPU lenses emit `0/0` for unknown focal length or aperture;
+        // map `0/0` -> `0.0` while keeping non-zero-numerator `n/0` fail-closed.
+        let bytes = ctx.read_tag_bytes(tag)?;
+        let mut out = [0.0f32; 4];
+        let (chunks, _) = bytes.as_chunks::<8>();
+        for (dst, ch) in out.iter_mut().zip(chunks) {
+            let num = read_u32_from(&ch[0..4], ctx.big_endian);
+            let den = read_u32_from(&ch[4..8], ctx.big_endian);
+            if den == 0 {
+                if num == 0 {
+                    *dst = 0.0;
+                } else {
+                    return Err(ImgError::malformed(
+                        "Nikon LensInfo (0x0084) RATIONAL has zero denominator",
+                        None,
+                    ));
+                }
+            } else {
+                *dst = (f64::from(num) / f64::from(den)) as f32;
+            }
+        }
+        out
+    } else {
+        let vals = ctx.read_tag_f32_vec(tag)?;
+        [vals[0], vals[1], vals[2], vals[3]]
+    };
     if !info.iter().all(|v| v.is_finite() && *v >= 0.0) || info[0] > info[1] {
         return Err(ImgError::malformed(
             "Nikon LensInfo (0x0084) entries must be finite, >= 0, with min_focal <= max_focal",
@@ -542,11 +657,17 @@ fn parse_nikon_contrast_curve<S: ByteSource + ?Sized>(
     if tag.count == 0 {
         return Ok(None);
     }
-    if tag.count > MAX_NIKON_CONTRAST_ENTRIES || tag.payload_bytes > MAX_NIKON_CONTRAST_BYTES {
+    let max_count = if matches!(tag.field_type, TYPE_BYTE | TYPE_UNDEFINED) {
+        // Real Nikon bodies (e.g. D2H) store 0x008C as a 4160-byte UNDEFINED blob.
+        MAX_NIKON_CONTRAST_BYTES
+    } else {
+        MAX_NIKON_CONTRAST_ENTRIES
+    };
+    if tag.count > max_count || tag.payload_bytes > MAX_NIKON_CONTRAST_BYTES {
         return Err(ImgError::malformed_bounds(
-            "Nikon ContrastCurve (0x008C) exceeds 4096 entries / 8192 bytes",
+            "Nikon ContrastCurve (0x008C) exceeds 4096 SHORT entries / 8192 bytes",
             None,
-            MAX_NIKON_CONTRAST_ENTRIES,
+            max_count,
             tag.count.max(tag.payload_bytes),
         ));
     }
@@ -726,6 +847,9 @@ fn parse_nikon_makernote(
                 out.color_space = Some(cs as u16);
             }
         }
+        if out.crop_area.is_none() {
+            out.crop_area = parse_nikon_crop_area(&ctx, &ifd)?;
+        }
         if out.crop_hi_speed.is_none() {
             out.crop_hi_speed = parse_nikon_crop_hi_speed(&ctx, &ifd)?;
         }
@@ -781,8 +905,13 @@ fn parse_nef_linearization(
             ));
         }
     };
+    let version = (v0, v1);
     if !require_curve && cur.is_empty() {
-        return Ok(NefCurveInfo { vpred, curve: None });
+        return Ok(NefCurveInfo {
+            version,
+            vpred,
+            curve: None,
+        });
     }
     let csize = usize::from(tiff_cur_u16(&mut cur, big_endian)?);
     if csize == 0 {
@@ -792,7 +921,21 @@ fn parse_nef_linearization(
                 Some(10),
             ));
         }
-        return Ok(NefCurveInfo { vpred, curve: None });
+        return Ok(NefCurveInfo {
+            version,
+            vpred,
+            curve: None,
+        });
+    }
+    // Real Nikon 14-bit lossless `0x0096` (`v0 = 0x46, v1 = 0x30`) carries no
+    // linearization curve; the `u16` at offset 10 is the byte length of its
+    // trailing metadata block (e.g. `0x0022` = 34 bytes on D3 / Z 30).
+    if version == (0x46, 0x30) && cur.remaining() == csize {
+        return Ok(NefCurveInfo {
+            version,
+            vpred,
+            curve: None,
+        });
     }
     if csize > MAX_NEF_CURVE_ENTRIES {
         return Err(ImgError::malformed_bounds(
@@ -817,6 +960,7 @@ fn parse_nef_linearization(
         curve.push(tiff_cur_u16(&mut cur, big_endian)?);
     }
     Ok(NefCurveInfo {
+        version,
         vpred,
         curve: Some(curve),
     })

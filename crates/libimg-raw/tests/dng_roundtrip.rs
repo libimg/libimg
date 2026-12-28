@@ -2169,6 +2169,10 @@ fn m18_w3_wave2_carry_forwards() {
     let c2 = decode_dng(&mk_crop_dng([(15, 2), (15, 2)], [(1, 2), (1, 2)]), &budget).unwrap();
     assert_eq!(c2.metadata.default_crop, Some([7, 7, 1, 1]));
     assert!(decode_dng(&mk_crop_dng([(1, 2), (0, 1)], [(8, 1), (8, 1)]), &budget).is_err());
+    // Slightly OOB fractional DefaultCrop that would round down to `limit = 8` must fail.
+    assert!(decode_dng(&mk_crop_dng([(0, 1), (0, 1)], [(42, 5), (8, 1)]), &budget).is_err());
+    assert!(decode_dng(&mk_crop_dng([(2, 5), (0, 1)], [(8, 1), (8, 1)]), &budget).is_err());
+    assert!(decode_dng(&mk_crop_dng([(0, 1), (1, 10)], [(8, 1), (8, 1)]), &budget).is_err());
     assert!(decode_dng(&mk_crop_dng([(1, 0), (0, 1)], [(4, 1), (4, 1)]), &budget).is_err());
 
     // P3-2(c): DngWriteOptions::simd_enabled is byte-identical to false for uint & float encode.
@@ -2439,4 +2443,171 @@ fn dng_xtrans_6x6_cfa_roundtrip_roi_develop_and_rejections() {
         decode_dng(&bad_dim, &budget),
         Err(ImgError::MalformedContainer { .. })
     ));
+}
+
+#[test]
+fn dng_m18_w4_xtrans_black_repeat_dim_and_mono_linear_raw() {
+    use libimg_raw::{DngLinearSamples, DngPayload, XTransPattern, decode_dng_any};
+
+    let budget = ResourceBudget::default();
+    let u16_le = |v: u16| v.to_le_bytes().to_vec();
+    let u32_le = |v: u32| v.to_le_bytes().to_vec();
+    let find_le_tag = |buf: &[u8], tag_id: u16| -> Option<(u16, u32, [u8; 4])> {
+        let mut stack = vec![u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize];
+        while let Some(off) = stack.pop() {
+            if off == 0 {
+                continue;
+            }
+            let n = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as usize;
+            for i in 0..n {
+                let e = &buf[off + 2 + i * 12..off + 14 + i * 12];
+                let t = u16::from_le_bytes(e[0..2].try_into().unwrap());
+                let ty = u16::from_le_bytes(e[2..4].try_into().unwrap());
+                let cnt = u32::from_le_bytes(e[4..8].try_into().unwrap());
+                let val: [u8; 4] = e[8..12].try_into().unwrap();
+                if t == tag_id {
+                    return Some((ty, cnt, val));
+                }
+                if t == 330 && cnt == 1 {
+                    stack.push(u32::from_le_bytes(val) as usize);
+                }
+            }
+        }
+        None
+    };
+
+    let xp = XTransPattern::STANDARD.shifted(2, 1);
+    let samples: Vec<u16> = (0..36u16).map(|i| 1000 + i * 10).collect();
+    let mos = RawMosaicBuffer::new_xtrans(6, 6, xp, BitDepth::new(14).unwrap(), samples).unwrap();
+
+    // Uniform X-Trans black level emits BlackLevelRepeatDim = [1, 1] and 1-entry BlackLevel.
+    let mut meta_u = synth_meta(6, 6, CfaPattern::XTrans6x6, 14);
+    meta_u.xtrans_pattern = Some(xp);
+    meta_u.black_level = Some([512.0; 4]);
+    let bytes_u = encode_dng(&mos, &meta_u, &DngWriteOptions::default()).unwrap();
+    let (_, rcnt_u, rval_u) = find_le_tag(&bytes_u, 50713).unwrap();
+    assert_eq!(rcnt_u, 2);
+    assert_eq!(
+        [
+            u16::from_le_bytes([rval_u[0], rval_u[1]]),
+            u16::from_le_bytes([rval_u[2], rval_u[3]])
+        ],
+        [1, 1]
+    );
+    assert_eq!(find_le_tag(&bytes_u, 50714).unwrap().1, 1);
+    assert_eq!(
+        decode_dng(&bytes_u, &budget).unwrap().metadata.black_level,
+        Some([512.0; 4])
+    );
+
+    // Non-uniform X-Trans black level emits [6, 6] and 36 entries mapped via `xp`.
+    let mut meta_nu = meta_u;
+    meta_nu.black_level = Some([100.0, 102.0, 104.0, 106.0]);
+    let bytes_nu = encode_dng(&mos, &meta_nu, &DngWriteOptions::default()).unwrap();
+    let (_, rcnt_nu, rval_nu) = find_le_tag(&bytes_nu, 50713).unwrap();
+    assert_eq!(rcnt_nu, 2);
+    assert_eq!(
+        [
+            u16::from_le_bytes([rval_nu[0], rval_nu[1]]),
+            u16::from_le_bytes([rval_nu[2], rval_nu[3]])
+        ],
+        [6, 6]
+    );
+    let (_, bcnt_nu, bval_nu) = find_le_tag(&bytes_nu, 50714).unwrap();
+    assert_eq!(bcnt_nu, 36);
+    let boff = u32::from_le_bytes(bval_nu) as usize;
+    for y in 0..6usize {
+        for x in 0..6usize {
+            let p = boff + (y * 6 + x) * 8;
+            let num = u32::from_le_bytes(bytes_nu[p..p + 4].try_into().unwrap());
+            let den = u32::from_le_bytes(bytes_nu[p + 4..p + 8].try_into().unwrap());
+            let exp = match xp.rgb_index_at(x, y) {
+                0 => 100.0,
+                1 if y % 2 == 0 => 102.0,
+                1 => 104.0,
+                _ => 106.0,
+            };
+            assert_eq!(num as f32 / den as f32, exp, "({x},{y})");
+        }
+    }
+    assert_eq!(
+        decode_dng(&bytes_nu, &budget).unwrap().metadata.black_level,
+        Some([100.0, 102.0, 104.0, 106.0])
+    );
+
+    // 36-entry X-Trans BlackLevel with negative entry at index 35 is rejected.
+    let mut bad_bl = Vec::with_capacity(36 * 8);
+    for i in 0..36 {
+        let num: i32 = if i == 35 { -1 } else { 100 };
+        bad_bl.extend_from_slice(&num.to_le_bytes());
+        bad_bl.extend_from_slice(&1i32.to_le_bytes());
+    }
+    let bad_xt = build_le_dng_with_tags(
+        vec![
+            (256, 4, 1, u32_le(6)),
+            (257, 4, 1, u32_le(6)),
+            (258, 3, 1, u16_le(16)),
+            (259, 3, 1, u16_le(1)),
+            (262, 3, 1, u16_le(32803)),
+            (278, 4, 1, u32_le(6)),
+            (
+                33421,
+                3,
+                2,
+                [6u16.to_le_bytes(), 6u16.to_le_bytes()].concat(),
+            ),
+            (33422, 1, 36, xp.to_rgb_bytes().to_vec()),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+            (
+                50713,
+                3,
+                2,
+                [6u16.to_le_bytes(), 6u16.to_le_bytes()].concat(),
+            ),
+            (50714, 10, 36, bad_bl),
+        ],
+        &[0u8; 6 * 6 * 2],
+    );
+    assert!(matches!(
+        decode_dng(&bad_xt, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // 1-ch monochrome LinearRaw DNG with 1x3 ColorMatrix1 and 1-entry AsShotNeutral.
+    let mut cm_1x3 = Vec::new();
+    for (n, d) in [(2126i32, 10000i32), (7152, 10000), (722, 10000)] {
+        cm_1x3.extend_from_slice(&n.to_le_bytes());
+        cm_1x3.extend_from_slice(&d.to_le_bytes());
+    }
+    let asn_1 = [4u32.to_le_bytes(), 5u32.to_le_bytes()].concat();
+    let mono_px: Vec<u8> = [10u16, 20, 30, 40]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mono_dng = build_le_dng_with_tags(
+        vec![
+            (256, 4, 1, u32_le(2)),
+            (257, 4, 1, u32_le(2)),
+            (258, 3, 1, u16_le(16)),
+            (259, 3, 1, u16_le(1)),
+            (262, 3, 1, u16_le(34892)),
+            (277, 3, 1, u16_le(1)),
+            (278, 4, 1, u32_le(2)),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+            (50721, 10, 3, cm_1x3),
+            (50728, 5, 1, asn_1),
+        ],
+        &mono_px,
+    );
+    let dec_m = decode_dng_any(&mono_dng, &budget).unwrap();
+    assert_eq!(dec_m.metadata.color_matrix_1, None);
+    let asn = dec_m.metadata.as_shot_neutral.unwrap();
+    assert!(asn.iter().all(|&v| (v - 0.8).abs() < 1e-6));
+    match dec_m.payload {
+        DngPayload::Linear(lin) => {
+            assert_eq!((lin.width, lin.height, lin.channels), (2, 2, 1));
+            assert_eq!(lin.samples, DngLinearSamples::U16(vec![10, 20, 30, 40]));
+        }
+        other => panic!("expected Linear payload, got {other:?}"),
+    }
 }

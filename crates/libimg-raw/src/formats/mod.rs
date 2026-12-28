@@ -1564,14 +1564,16 @@ impl<'a> MsbBitReader<'a> {
     }
 
     /// Count consecutive `0` bits and consume the terminating `1` bit, rejecting runs strictly
-    /// longer than `max_zeros` (requires `max_zeros <= 32`) or premature EOF.
+    /// longer than `max_zeros` (requires `max_zeros <= 56`, matching `refill()`'s 57-bit floor)
+    /// or premature EOF.
     #[inline]
     pub(super) fn read_unary_zeros(&mut self, max_zeros: u32) -> ImgResult<u32> {
-        debug_assert!(max_zeros <= 32);
-        if self.bits_left <= max_zeros {
+        debug_assert!(max_zeros <= 56);
+        let mut zeros = self.buf.leading_zeros();
+        if zeros >= self.bits_left && self.bits_left <= max_zeros {
             self.refill();
+            zeros = self.buf.leading_zeros();
         }
-        let zeros = self.buf.leading_zeros();
         if zeros <= max_zeros && zeros < self.bits_left {
             let take = zeros + 1;
             self.buf <<= take;
@@ -1598,8 +1600,16 @@ impl<'a> MsbBitReader<'a> {
         self.data.len().saturating_sub(self.pos) + (self.bits_left as usize) / 8
     }
 
+    /// Returns `true` when the remaining sub-byte buffered bits are all zero.
+    /// Callers must only invoke this once `remaining_bytes() == 0` (so `bits_left < 8`);
+    /// for multi-byte trailing zero padding, use [`Self::remaining_all_zero`].
     #[inline]
     pub(super) fn trailing_bits_zero(&self) -> bool {
+        debug_assert!(
+            self.bits_left < 8,
+            "trailing_bits_zero requires remaining_bytes() == 0 (bits_left={})",
+            self.bits_left
+        );
         self.buf == 0
     }
 
@@ -2762,6 +2772,24 @@ pub(super) fn read_active_area_ifd<S: ByteSource + ?Sized>(
     Ok(Some(out))
 }
 
+pub(super) fn read_partial_crop_ifd<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+    fmt: &str,
+) -> ImgResult<Option<PartialCrop>> {
+    let origin = ifd
+        .raw_tags
+        .get(&TAG_DEFAULT_CROP_ORIGIN)
+        .map(|t| read_u32_pair_tag(ctx, t, fmt, "DefaultCropOrigin"))
+        .transpose()?;
+    let size = ifd
+        .raw_tags
+        .get(&TAG_DEFAULT_CROP_SIZE)
+        .map(|t| read_u32_pair_tag(ctx, t, fmt, "DefaultCropSize"))
+        .transpose()?;
+    Ok((origin.is_some() || size.is_some()).then_some((origin, size)))
+}
+
 pub(super) fn read_u32_pair_tag<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     tag: &RawTagEntry,
@@ -3019,6 +3047,7 @@ pub(super) trait TileDecoder: Sync {
 #[derive(Clone, Copy)]
 pub(super) enum TileSlice<'a> {
     Ljpeg(&'a [TileChunk]),
+    LjpegBayerQuad(&'a [TileChunk]),
     Packed(&'a [(TileChunk, RawPackFormat)]),
 }
 
@@ -3026,7 +3055,7 @@ impl TileDecoder for TileSlice<'_> {
     #[inline]
     fn chunk(&self, idx: usize) -> TileChunk {
         match *self {
-            Self::Ljpeg(ts) => ts[idx],
+            Self::Ljpeg(ts) | Self::LjpegBayerQuad(ts) => ts[idx],
             Self::Packed(ts) => ts[idx].0,
         }
     }
@@ -3038,6 +3067,9 @@ impl TileDecoder for TileSlice<'_> {
             .saturating_mul(2);
         let extra = match *self {
             Self::Ljpeg(_) => ljpeg_row_scratch_bytes(t.tile_w),
+            Self::LjpegBayerQuad(_) => {
+                ljpeg_row_scratch_bytes(t.tile_w).saturating_add(u64::from(t.tile_w) * 4)
+            }
             Self::Packed(_) => 0,
         };
         t.byte_count.saturating_add(tile_raw).saturating_add(extra)
@@ -3045,7 +3077,7 @@ impl TileDecoder for TileSlice<'_> {
 
     #[inline]
     fn decodes_in_place(&self) -> bool {
-        matches!(self, Self::Ljpeg(_))
+        matches!(self, Self::Ljpeg(_) | Self::LjpegBayerQuad(_))
     }
 
     fn decode_one(
@@ -3060,6 +3092,11 @@ impl TileDecoder for TileSlice<'_> {
                 let t = ts[idx];
                 let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
                 ljpeg::decode_ljpeg(&buf, t.tile_w as usize, t.tile_h as usize, budget)
+            }
+            Self::LjpegBayerQuad(ts) => {
+                let t = ts[idx];
+                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
+                ljpeg::decode_ljpeg_bayer_quad(&buf, t.tile_w as usize, t.tile_h as usize, budget)
             }
             Self::Packed(ts) => {
                 let (t, pack) = ts[idx];
@@ -3093,6 +3130,18 @@ impl TileDecoder for TileSlice<'_> {
                 let t = ts[idx];
                 let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
                 ljpeg::decode_ljpeg_into(
+                    &buf,
+                    t.tile_w as usize,
+                    t.tile_h as usize,
+                    mask,
+                    dst,
+                    budget,
+                )
+            }
+            Self::LjpegBayerQuad(ts) => {
+                let t = ts[idx];
+                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
+                ljpeg::decode_ljpeg_bayer_quad_into(
                     &buf,
                     t.tile_w as usize,
                     t.tile_h as usize,

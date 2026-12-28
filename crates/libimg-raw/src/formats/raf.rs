@@ -24,13 +24,16 @@
 //!   16-byte BE header (`signature=0x4953`, `version=1`, `raw_type=16`, `raw_bits` in
 //!   `8..=16`, `raw_height`, `raw_rounded_width`, `raw_width`, `block_size`,
 //!   `blocks_in_row`, `total_lines` with `raw_height == 6 * total_lines`) followed by
-//!   `blocks_in_row` BE `u32` vertical-strip byte counts and independent MSB-first
-//!   6-row macro-line strips using 41-context (`q_point = [0, 0x12, 0x43, 0x114, max_val]`,
-//!   `min_value = 0x40`, `max_bits = 2 * raw_bits`) even/odd gradient-adaptive prediction
-//!   (MED on even pass, horizontal midpoint on odd pass) and Golomb-Rice coding with
-//!   modulo-`2^raw_bits` reconstruction for both 6×6 X-Trans (`block_size % 6 == 0`) and
-//!   2×2 Bayer (`block_size % 2 == 0`). This clean-room profile has not yet been verified
-//!   bit-for-bit against every proprietary camera firmware revision.
+//!   `blocks_in_row` BE `u32` vertical-strip byte counts (zero-padded to a 16-byte
+//!   boundary) and independent MSB-first 6-row macro-line strips using 41-context
+//!   (`q_point = [0, 0x12, 0x43, 0x114, max_val]`, `min_value = 0x40`,
+//!   `max_bits = 4 * raw_bits`, escape at `3 * raw_bits - 1` leading zeros)
+//!   even/odd gradient-adaptive prediction and Golomb-Rice coding with
+//!   modulo-`2^raw_bits` reconstruction. The 6×6 X-Trans profile (`block_size % 6 == 0`)
+//!   uses the 6-pass, lag-4 interleaved `(R, G, B)` rolling-line scan verified against
+//!   real CC0-1.0 Fujifilm X-Trans `RAFCompression=2` files (X-T2, X-S10); the 2×2 Bayer
+//!   profile (`block_size % 2 == 0`) uses compact MED/midpoint even/odd prediction and
+//!   has not yet been verified against real compressed Bayer RAF firmware.
 //! - Seekable ROI decoding (`decode_roi`) skipping non-intersecting raw rows, TIFF strips,
 //!   and compressed horizontal/vertical strips, shifting both Bayer and 6×6 X-Trans CFA
 //!   phases accurately, plus budget-capped parallel strip/block dispatch.
@@ -40,7 +43,10 @@ use libimg_core::{
 };
 use libimg_io::{ByteSource, CycleGuard, SafeCursor, SliceSource};
 
-use crate::dng::{ParsedIfd, TiffReaderCtx, read_chunk_bytes, read_u16_from, read_u32_from};
+use crate::dng::{
+    ParsedIfd, TiffReaderCtx, map_xtrans_black_level_36, read_chunk_bytes, read_u16_from,
+    read_u32_from,
+};
 use crate::unpack::{
     RawMosaicBuffer, RawPackFormat, XTransPattern, bayer_channel_at, unpack_packed_rows,
 };
@@ -50,14 +56,14 @@ use super::{
     CachedSpanSource, CameraRawFormat, CameraRawMetadata, ChunkBoundsSpec, CommonMeta, CropRect,
     DecodeCtx, MsbBitReader, PartialCrop, RAF_MAGIC, RATIO_CHECK_MIN_BYTES, RawExec, RawPlan,
     RawPlanKind, Region, StripChunk, SubSliceSource, TAG_AS_SHOT_NEUTRAL, TAG_BITS_PER_SAMPLE,
-    TAG_BLACK_LEVEL, TAG_COMPRESSION, TAG_DEFAULT_CROP_ORIGIN, TAG_DEFAULT_CROP_SIZE, TAG_EXIF_IFD,
-    TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MAKE, TAG_MAKER_NOTE, TAG_MODEL, TAG_WHITE_LEVEL,
-    TYPE_IFD, TYPE_LONG, alloc_px_count, build_mosaic, check_mosaic_bytes, collect_strips,
-    decode_ljpeg_strips_region, decode_packed_strips_region, intersecting_strips,
-    parse_embedded_ifd, parse_orientation, read_active_area_ifd, read_bounded_ascii,
-    read_cfa_pattern, read_common_meta, read_u32_pair_tag, select_pack_format, select_raw_ifd,
-    shift_cfa_for_crop, split_row_bands, validate_active_area, validate_bit_depth,
-    validate_default_crop, validate_raw_chunk, walk_tiff_ifds_seeded, wb_rgb_gains_to_neutral,
+    TAG_BLACK_LEVEL, TAG_COMPRESSION, TAG_EXIF_IFD, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MAKE,
+    TAG_MAKER_NOTE, TAG_MODEL, TAG_WHITE_LEVEL, TYPE_IFD, TYPE_LONG, alloc_px_count, build_mosaic,
+    check_mosaic_bytes, collect_strips, decode_ljpeg_strips_region, decode_packed_strips_region,
+    intersecting_strips, parse_embedded_ifd, parse_orientation, read_active_area_ifd,
+    read_bounded_ascii, read_cfa_pattern, read_common_meta, read_partial_crop_ifd,
+    select_pack_format, select_raw_ifd, shift_cfa_for_crop, split_row_bands, validate_active_area,
+    validate_bit_depth, validate_default_crop, validate_raw_chunk, walk_tiff_ifds_seeded,
+    wb_rgb_gains_to_neutral,
 };
 
 const RAF_HEADER_LEN: u64 = 108;
@@ -102,7 +108,8 @@ const FUJI_COMP_RAW_TYPE: u8 = 16;
 const FUJI_MACRO_ROWS: u32 = 6;
 const FUJI_GRAD_CONTEXTS: usize = 41;
 const FUJI_MIN_VALUE: u32 = 0x40;
-const FUJI_MAX_TRAILING_PAD_BYTES: usize = 7;
+const FUJI_COMP_HEADER_ALIGN: u64 = 16;
+const FUJI_MAX_TRAILING_PAD_BYTES: usize = 15;
 
 #[derive(Clone, Copy)]
 struct FujiBlockChunk {
@@ -172,6 +179,27 @@ struct RafCfaHeader {
     wb_auto: Option<[f32; 3]>,
 }
 
+enum FujiBlackLevel {
+    Quad([f32; 4]),
+    Grid36(Box<[f32; 36]>),
+}
+
+impl FujiBlackLevel {
+    fn resolve(self, base_xp: Option<XTransPattern>, crop_top: u32) -> [f32; 4] {
+        match self {
+            Self::Quad(q) => q,
+            Self::Grid36(grid) => {
+                let mut q =
+                    map_xtrans_black_level_36(&*grid, base_xp.unwrap_or(XTransPattern::STANDARD));
+                if (crop_top & 1) != 0 {
+                    q.swap(1, 2);
+                }
+                q
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct FujiIfdMeta {
     width: Option<u32>,
@@ -179,7 +207,7 @@ struct FujiIfdMeta {
     bps: Option<u64>,
     strip_offset: Option<u64>,
     strip_byte_count: Option<u64>,
-    black_level: Option<[f32; 4]>,
+    black_level: Option<FujiBlackLevel>,
     as_shot_neutral: Option<[f32; 3]>,
 }
 
@@ -189,7 +217,7 @@ struct FujiExifMeta {
     model: Option<String>,
     orientation: Option<u16>,
     color_space: Option<u16>,
-    black_level: Option<[f32; 4]>,
+    black_level: Option<FujiBlackLevel>,
     white_level: Option<[f32; 4]>,
     as_shot_neutral: Option<[f32; 3]>,
     serial_number: Option<String>,
@@ -539,11 +567,14 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
     let orientation = tm.as_ref().and_then(|m| m.orientation).or(exif.orientation);
     // Embedded TIFF/DNG 50714/50717 quads follow DNG's ActiveArea-anchored convention
     // (relative to the cropped/shifted CFA origin), so keep unshifted.
-    let black_level = tm
-        .as_ref()
-        .and_then(|m| m.black_level)
-        .or(parsed.fuji_ifd.black_level)
-        .or(exif.black_level);
+    let crop_top = crop.map_or(0, |c| c.top);
+    let black_level = tm.as_ref().and_then(|m| m.black_level).or_else(|| {
+        parsed
+            .fuji_ifd
+            .black_level
+            .or(exif.black_level)
+            .map(|bl| bl.resolve(parsed.base_xtrans, crop_top))
+    });
     let white_level = tm.as_ref().and_then(|m| m.white_level).or(exif.white_level);
     let as_shot_neutral = tm.as_ref().and_then(|m| m.as_shot_neutral).or(raf_wb);
     let color_matrix_1 = tm.as_ref().and_then(|m| m.color_matrix_1);
@@ -821,9 +852,9 @@ fn inspect_embedded_tiff<S: ByteSource + ?Sized>(
         Some(a) => Some(a),
         None => read_active_area_ifd(&ctx, ifd0, "Fujifilm RAF")?,
     };
-    let dng_crop = match read_partial_crop_ifd(&ctx, raw_ifd)? {
+    let dng_crop = match read_partial_crop_ifd(&ctx, raw_ifd, "Fujifilm RAF")? {
         Some(c) => Some(c),
-        None => read_partial_crop_ifd(&ctx, ifd0)?,
+        None => read_partial_crop_ifd(&ctx, ifd0, "Fujifilm RAF")?,
     };
 
     Ok(ParsedRafPayload {
@@ -843,27 +874,10 @@ fn inspect_embedded_tiff<S: ByteSource + ?Sized>(
     })
 }
 
-fn read_partial_crop_ifd<S: ByteSource + ?Sized>(
-    ctx: &TiffReaderCtx<'_, S>,
-    ifd: &ParsedIfd,
-) -> ImgResult<Option<PartialCrop>> {
-    let origin = ifd
-        .raw_tags
-        .get(&TAG_DEFAULT_CROP_ORIGIN)
-        .map(|t| read_u32_pair_tag(ctx, t, "Fujifilm RAF", "DefaultCropOrigin"))
-        .transpose()?;
-    let size = ifd
-        .raw_tags
-        .get(&TAG_DEFAULT_CROP_SIZE)
-        .map(|t| read_u32_pair_tag(ctx, t, "Fujifilm RAF", "DefaultCropSize"))
-        .transpose()?;
-    Ok((origin.is_some() || size.is_some()).then_some((origin, size)))
-}
-
 fn read_fuji_black_level<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     ifd: &ParsedIfd,
-) -> ImgResult<Option<[f32; 4]>> {
+) -> ImgResult<Option<FujiBlackLevel>> {
     let Some(tag) = ifd.raw_tags.get(&TAG_FUJI_BLACK_LEVEL) else {
         return Ok(None);
     };
@@ -876,18 +890,22 @@ fn read_fuji_black_level<S: ByteSource + ?Sized>(
         ));
     }
     let vals = ctx.read_tag_f32_vec(tag)?;
-    let quad = match vals.as_slice() {
-        [a] => [*a; 4],
-        [a, b, c, d, ..] => [*a, *b, *c, *d],
-        _ => return Ok(None),
-    };
-    if quad.iter().all(|v| v.is_finite() && *v >= 0.0) {
-        Ok(Some(quad))
-    } else {
-        Err(ImgError::malformed(
+    if !vals.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        return Err(ImgError::malformed(
             "Fuji BlackLevel (0xF00A) entries must be finite and >= 0",
             None,
-        ))
+        ));
+    }
+    match vals.as_slice() {
+        [a] => Ok(Some(FujiBlackLevel::Quad([*a; 4]))),
+        [a, b, c, d] => Ok(Some(FujiBlackLevel::Quad([*a, *b, *c, *d]))),
+        grid if grid.len() == 36 => {
+            let mut arr = [0.0f32; 36];
+            arr.copy_from_slice(grid);
+            Ok(Some(FujiBlackLevel::Grid36(Box::new(arr))))
+        }
+        [a, b, c, d, ..] => Ok(Some(FujiBlackLevel::Quad([*a, *b, *c, *d]))),
+        _ => Ok(None),
     }
 }
 
@@ -1087,10 +1105,12 @@ fn parse_fuji_exif_tiff(
         make: ctx.read_optional_ascii(&ifd0, TAG_MAKE)?,
         model: ctx.read_optional_ascii(&ifd0, TAG_MODEL)?,
         orientation: parse_orientation(&ctx, &ifd0, &ifd0)?,
-        black_level: ctx.read_optional_quad_f32(&ifd0, &ifd0, TAG_BLACK_LEVEL)?,
+        black_level: ctx
+            .read_optional_quad_f32(&ifd0, &ifd0, TAG_BLACK_LEVEL)?
+            .map(FujiBlackLevel::Quad),
         white_level: ctx.read_optional_quad_f32(&ifd0, &ifd0, TAG_WHITE_LEVEL)?,
         as_shot_neutral: ctx.read_optional_triple_f32(&ifd0, &ifd0, TAG_AS_SHOT_NEUTRAL)?,
-        dng_crop: read_partial_crop_ifd(&ctx, &ifd0)?,
+        dng_crop: read_partial_crop_ifd(&ctx, &ifd0, "Fujifilm RAF")?,
         ..FujiExifMeta::default()
     };
 
@@ -1105,13 +1125,15 @@ fn parse_fuji_exif_tiff(
             out.color_space = Some(cs as u16);
         }
         if out.black_level.is_none() {
-            out.black_level = ctx.read_optional_quad_f32(&exif_ifd, &exif_ifd, TAG_BLACK_LEVEL)?;
+            out.black_level = ctx
+                .read_optional_quad_f32(&exif_ifd, &exif_ifd, TAG_BLACK_LEVEL)?
+                .map(FujiBlackLevel::Quad);
         }
         if out.white_level.is_none() {
             out.white_level = ctx.read_optional_quad_f32(&exif_ifd, &exif_ifd, TAG_WHITE_LEVEL)?;
         }
         if out.dng_crop.is_none() {
-            out.dng_crop = read_partial_crop_ifd(&ctx, &exif_ifd)?;
+            out.dng_crop = read_partial_crop_ifd(&ctx, &exif_ifd, "Fujifilm RAF")?;
         }
         if let Some(mn_tag) = exif_ifd.raw_tags.get(&TAG_MAKER_NOTE) {
             budget.check_metadata_bytes(mn_tag.payload_bytes)?;
@@ -1157,6 +1179,14 @@ fn parse_fuji_makernote(
         ));
     }
     let mut cur = u64::from(u32::from_le_bytes([mn[8], mn[9], mn[10], mn[11]]));
+    if cur < 12 {
+        return Err(ImgError::malformed_bounds(
+            "embedded MakerNote IFD offset overlaps header",
+            Some(cur),
+            12,
+            cur,
+        ));
+    }
     let mut guard = CycleGuard::from_budget(budget);
     let src = SliceSource::new(mn);
     let ctx = TiffReaderCtx {
@@ -1219,7 +1249,7 @@ fn parse_fuji_makernote(
         }
         if out.black_level.is_none() {
             out.black_level = match ctx.read_optional_quad_f32(&ifd, &ifd, TAG_BLACK_LEVEL)? {
-                Some(q) => Some(q),
+                Some(q) => Some(FujiBlackLevel::Quad(q)),
                 None => read_fuji_black_level(&ctx, &ifd)?,
             };
         }
@@ -1230,7 +1260,7 @@ fn parse_fuji_makernote(
             out.as_shot_neutral = read_fuji_wb_grb(&ctx, &ifd)?;
         }
         if out.dng_crop.is_none() {
-            out.dng_crop = read_partial_crop_ifd(&ctx, &ifd)?;
+            out.dng_crop = read_partial_crop_ifd(&ctx, &ifd, "Fujifilm RAF")?;
         }
         cur = ifd.next_ifd;
     }
@@ -1482,7 +1512,8 @@ fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
     }
 
     let table_bytes = u64::from(blocks_in_row) * 4;
-    let hdr_total = FUJI_COMP_HEADER_LEN + table_bytes;
+    let hdr_total = (FUJI_COMP_HEADER_LEN + table_bytes).next_multiple_of(FUJI_COMP_HEADER_ALIGN);
+    let table_and_pad = hdr_total - FUJI_COMP_HEADER_LEN;
     if spec.byte_count < hdr_total {
         return Err(ImgError::malformed_bounds(
             "truncated Fuji compressed RAF strip-size table",
@@ -1494,9 +1525,16 @@ fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
     *total_meta_bytes = total_meta_bytes.saturating_add(hdr_total);
     budget.check_metadata_bytes(*total_meta_bytes)?;
 
-    let mut table_buf = [0u8; 255 * 4];
-    let table_slice = &mut table_buf[..table_bytes as usize];
-    source.read_exact_at(spec.offset + FUJI_COMP_HEADER_LEN, table_slice)?;
+    let mut table_buf = [0u8; 256 * 4];
+    let full_slice = &mut table_buf[..table_and_pad as usize];
+    source.read_exact_at(spec.offset + FUJI_COMP_HEADER_LEN, full_slice)?;
+    let (table_slice, pad_slice) = full_slice.split_at(table_bytes as usize);
+    if !pad_slice.iter().all(|&b| b == 0) {
+        return Err(ImgError::malformed(
+            "Fuji compressed RAF strip-size table alignment padding must be zero",
+            Some(spec.offset + FUJI_COMP_HEADER_LEN + table_bytes),
+        ));
+    }
 
     let strip_end = spec
         .offset
@@ -1576,7 +1614,7 @@ impl FujiParams {
         let max_val = total_values - 1;
         Self {
             raw_bits: rb,
-            max_zeros: rb - 1, // max_bits (2 * raw_bits) - raw_bits - 1
+            max_zeros: 3 * rb - 1, // max_bits (4 * raw_bits) - raw_bits - 1
             total_values,
             total_values_u32,
             q1: 0x12.min(max_val),
@@ -1589,17 +1627,10 @@ impl FujiParams {
     #[inline]
     fn quantize(self, diff: i32) -> i32 {
         let a = diff.abs();
-        let q = if a == 0 {
-            0
-        } else if a < self.q1 {
-            1
-        } else if a < self.q2 {
-            2
-        } else if a < self.q3 {
-            3
-        } else {
-            4
-        };
+        let q = i32::from(a > 0)
+            + i32::from(a >= self.q1)
+            + i32::from(a >= self.q2)
+            + i32::from(a >= self.q3);
         if diff < 0 { -q } else { q }
     }
 }
@@ -1626,8 +1657,12 @@ fn decode_fuji_sample(
     grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
 ) -> ImgResult<u16> {
     let st = &mut grads[grad.unsigned_abs() as usize];
-    let mut k = 0u32;
-    while k < params.raw_bits && (st.count << k) < st.sum {
+    let mut k = st
+        .count
+        .leading_zeros()
+        .saturating_sub(st.sum.leading_zeros())
+        .min(params.raw_bits);
+    if k < params.raw_bits && (st.count << k) < st.sum {
         k += 1;
     }
     let zeros = br.read_unary_zeros(params.max_zeros)?;
@@ -1728,12 +1763,222 @@ struct FujiBlockDecodeSpec {
 fn fuji_line_scratch_bytes(block_size: u32, is_xtrans: bool) -> u64 {
     let bs = u64::from(block_size);
     if is_xtrans {
-        // 3 padded prev planes + cur + cur_x (all u16).
-        (bs + 2).saturating_mul(5 * 2)
+        // 3 rolling lines (l2, l1, l0) per (R, G, B) plane of width 2 * (bs / 3) + 2 (u16).
+        (2 * (bs / 3) + 2).saturating_mul(9 * 2)
     } else {
         // 3 padded prev planes + cur of width block_size / 2 (all u16).
         (bs / 2 + 2).saturating_mul(4 * 2)
     }
+}
+
+/// Three-line rolling predictor ring for one Fujifilm `0x4953` X-Trans color plane.
+/// Logical index `pos` in `0..2*lw` is stored at `pos + 1`, with border sentinels
+/// at `0` (`pos = -1`) and `2*lw + 1` (`pos = 2*lw`).
+struct FujiLineRing {
+    l2: Vec<u16>,
+    l1: Vec<u16>,
+    l0: Vec<u16>,
+}
+
+impl FujiLineRing {
+    fn new(lw: usize) -> Self {
+        let len = 2 * lw + 2;
+        Self {
+            l2: vec![0u16; len],
+            l1: vec![0u16; len],
+            l0: vec![0u16; len],
+        }
+    }
+
+    #[inline]
+    fn begin_line(&mut self, lw: usize) {
+        self.l0[0] = self.l1[1];
+        self.l0[2 * lw + 1] = self.l1[2 * lw];
+    }
+
+    #[inline]
+    fn rotate(&mut self) {
+        std::mem::swap(&mut self.l2, &mut self.l1);
+        std::mem::swap(&mut self.l1, &mut self.l0);
+    }
+
+    #[inline]
+    fn interp_even(&self, pos: usize) -> i32 {
+        let ra = i32::from(self.l1[pos]);
+        let rb = i32::from(self.l1[pos + 1]);
+        let rd = i32::from(self.l1[pos + 2]);
+        let rc = i32::from(self.l2[pos + 1]);
+        let ga = (ra - rb).abs();
+        let gd = (rd - rb).abs();
+        let gc = (rc - rb).abs();
+        if ga > gd && ga > gc {
+            (2 * rb + rd + rc) >> 2
+        } else if gd > ga && gd > gc {
+            (2 * rb + ra + rc) >> 2
+        } else {
+            (2 * rb + ra + rd) >> 2
+        }
+    }
+
+    #[inline]
+    fn decode_even(
+        &mut self,
+        pos: usize,
+        br: &mut MsbBitReader<'_>,
+        params: FujiParams,
+        grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+    ) -> ImgResult<u16> {
+        let ra = i32::from(self.l1[pos]);
+        let rb = i32::from(self.l1[pos + 1]);
+        let rc = i32::from(self.l2[pos + 1]);
+        let grad = 9 * params.quantize(rb - rc) + params.quantize(ra - rb);
+        let interp = self.interp_even(pos);
+        let val = decode_fuji_sample(br, params, grad, interp, grads)?;
+        self.l0[pos + 1] = val;
+        Ok(val)
+    }
+
+    #[inline]
+    fn decode_odd(
+        &mut self,
+        pos: usize,
+        br: &mut MsbBitReader<'_>,
+        params: FujiParams,
+        grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+    ) -> ImgResult<u16> {
+        let rc = i32::from(self.l1[pos]);
+        let rb = i32::from(self.l1[pos + 1]);
+        let rd = i32::from(self.l1[pos + 2]);
+        let ra = i32::from(self.l0[pos]);
+        let rg = i32::from(self.l0[pos + 2]);
+        let grad = 9 * params.quantize(rb - rc) + params.quantize(rc - ra);
+        let interp = if (rb > rc && rb > rd) || (rb < rc && rb < rd) {
+            (2 * rb + ra + rg) >> 2
+        } else {
+            (ra + rg) >> 1
+        };
+        let val = decode_fuji_sample(br, params, grad, interp, grads)?;
+        self.l0[pos + 1] = val;
+        Ok(val)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FujiEvenMode {
+    Interp,
+    All(usize),
+    EvenIdx(usize),
+    OddIdx(usize),
+}
+
+#[derive(Clone, Copy)]
+struct FujiPlanePass {
+    even: FujiEvenMode,
+    /// `(ry, col_in_6)` for even `j` (`j & 1 == 0`) and odd `j` (`j & 1 == 1`).
+    odd_even_j: (usize, usize),
+    odd_odd_j: (usize, usize),
+}
+
+struct FujiMacroEmit<'a> {
+    dst: &'a mut [u16],
+    row_base: [usize; 6],
+    row_on: [bool; 6],
+    x0: usize,
+    x1: usize,
+    mask: u16,
+    any: bool,
+    full: bool,
+}
+
+impl FujiMacroEmit<'_> {
+    #[inline]
+    fn put(&mut self, ry: usize, x: usize, val: u16) {
+        if self.full {
+            self.dst[self.row_base[ry] + x] = val & self.mask;
+        } else if self.any && self.row_on[ry] && x >= self.x0 && x < self.x1 {
+            self.dst[self.row_base[ry] + (x - self.x0)] = val & self.mask;
+        }
+    }
+}
+
+#[inline]
+fn step_fuji_even(
+    ring: &mut FujiLineRing,
+    mode: FujiEvenMode,
+    i: usize,
+    br: &mut MsbBitReader<'_>,
+    params: FujiParams,
+    grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+    emit: &mut FujiMacroEmit<'_>,
+) -> ImgResult<()> {
+    let pos = 2 * i;
+    let ry = match mode {
+        FujiEvenMode::Interp => None,
+        FujiEvenMode::All(r) => Some(r),
+        FujiEvenMode::EvenIdx(r) => ((i & 1) == 0).then_some(r),
+        FujiEvenMode::OddIdx(r) => ((i & 1) == 1).then_some(r),
+    };
+    if let Some(r) = ry {
+        let v = ring.decode_even(pos, br, params, grads)?;
+        emit.put(r, 3 * i, v);
+    } else {
+        ring.l0[pos + 1] = ring.interp_even(pos) as u16;
+    }
+    Ok(())
+}
+
+#[inline]
+fn step_fuji_odd(
+    ring: &mut FujiLineRing,
+    pass: FujiPlanePass,
+    j: usize,
+    br: &mut MsbBitReader<'_>,
+    params: FujiParams,
+    grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+    emit: &mut FujiMacroEmit<'_>,
+) -> ImgResult<()> {
+    let v = ring.decode_odd(2 * j + 1, br, params, grads)?;
+    let (ry, col) = if (j & 1) == 0 {
+        pass.odd_even_j
+    } else {
+        pass.odd_odd_j
+    };
+    emit.put(ry, (j >> 1) * 6 + col, v);
+    Ok(())
+}
+
+#[inline]
+fn decode_fuji_xtrans_pass(
+    planes: (&mut FujiLineRing, &mut FujiLineRing),
+    passes: (FujiPlanePass, FujiPlanePass),
+    lw: usize,
+    br: &mut MsbBitReader<'_>,
+    params: FujiParams,
+    grads: (
+        &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+        &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+    ),
+    emit: &mut FujiMacroEmit<'_>,
+) -> ImgResult<()> {
+    let (pa, pb) = planes;
+    let (sa, sb) = passes;
+    let (ge, go) = grads;
+    pa.begin_line(lw);
+    pb.begin_line(lw);
+    for i in 0..lw + 4 {
+        if i < lw {
+            step_fuji_even(pa, sa.even, i, br, params, ge, emit)?;
+            step_fuji_even(pb, sb.even, i, br, params, ge, emit)?;
+        }
+        if i >= 4 {
+            let j = i - 4;
+            step_fuji_odd(pa, sa, j, br, params, go, emit)?;
+            step_fuji_odd(pb, sb, j, br, params, go, emit)?;
+        }
+    }
+    pa.rotate();
+    pb.rotate();
+    Ok(())
 }
 
 fn decode_fuji_block_into(src: &[u8], spec: FujiBlockDecodeSpec, dst: &mut [u16]) -> ImgResult<()> {
@@ -1748,96 +1993,105 @@ fn decode_fuji_block_into(src: &[u8], spec: FujiBlockDecodeSpec, dst: &mut [u16]
     let stop_lines = spec.local_y1.div_ceil(FUJI_MACRO_ROWS as usize);
 
     if spec.base_cfa == CfaPattern::XTrans6x6 {
-        let xp = spec.base_xtrans.unwrap_or(XTransPattern::STANDARD);
+        let _ = spec.base_xtrans;
         let bs = spec.block_size;
-        let n_tiles = bs / 6;
-        let mut cols = [[([0u8; 6], 0usize); 3]; 6];
-        for (ry, row_cols) in cols.iter_mut().enumerate() {
-            for cx in 0..6usize {
-                let ch = xp.rgb_index_at(cx, ry);
-                let (ref mut arr, ref mut cnt) = row_cols[ch];
-                arr[*cnt] = cx as u8;
-                *cnt += 1;
-            }
-        }
-        let mut prev = [vec![0u16; bs + 2], vec![0u16; bs + 2], vec![0u16; bs + 2]];
-        let mut cur = vec![0u16; bs];
-        let mut cur_x = vec![0u16; bs];
+        let lw = bs / 3;
+        let mut r = FujiLineRing::new(lw);
+        let mut g = FujiLineRing::new(lw);
+        let mut b = FujiLineRing::new(lw);
+        let full_x = spec.local_x0 == 0 && spec.local_x1 == bs;
+        let pp = |even, odd_even_j, odd_odd_j| FujiPlanePass {
+            even,
+            odd_even_j,
+            odd_odd_j,
+        };
+        use FujiEvenMode::{All, EvenIdx, Interp, OddIdx};
+        let p0 = (pp(Interp, (0, 2), (1, 5)), pp(All(0), (0, 1), (0, 4)));
+        let p1 = (pp(All(1), (1, 1), (1, 4)), pp(Interp, (1, 2), (0, 5)));
+        let p2 = (pp(OddIdx(2), (2, 1), (3, 5)), pp(Interp, (2, 2), (2, 5)));
+        let p3 = (pp(All(3), (3, 1), (3, 4)), pp(EvenIdx(2), (3, 2), (2, 4)));
+        let p4 = (pp(EvenIdx(5), (4, 2), (5, 4)), pp(All(4), (4, 1), (4, 4)));
+        let p5 = (pp(Interp, (5, 2), (5, 5)), pp(OddIdx(5), (5, 1), (4, 5)));
 
         for ml in 0..stop_lines {
-            for (ry, row_cols) in cols.iter().enumerate() {
+            let mut row_base = [0usize; 6];
+            let mut row_on = [false; 6];
+            let mut any = false;
+            let mut all_y = true;
+            for ry in 0..6usize {
                 let y = ml * 6 + ry;
-                let emit = y >= spec.local_y0 && y < spec.local_y1;
-                let dst_row = if emit {
-                    (y - spec.local_y0) * spec.dst_stride + spec.dst_x0
+                if y >= spec.local_y0 && y < spec.local_y1 {
+                    row_on[ry] = true;
+                    row_base[ry] = (y - spec.local_y0) * spec.dst_stride + spec.dst_x0;
+                    any = true;
                 } else {
-                    0
-                };
-                for ch in [1usize, 0, 2] {
-                    let (offs, cnt) = row_cols[ch];
-                    if cnt == 0 {
-                        continue;
-                    }
-                    let n = cnt * n_tiles;
-                    let mut p = 0usize;
-                    for t in 0..n_tiles {
-                        let base = t * 6;
-                        for &o in &offs[..cnt] {
-                            cur_x[p] = (base + usize::from(o)) as u16;
-                            p += 1;
-                        }
-                    }
-                    let pr = &mut prev[ch];
-                    let mut k = 0usize;
-                    while k < n {
-                        let x = usize::from(cur_x[k]);
-                        let rb = i32::from(pr[x + 1]);
-                        let rc = i32::from(pr[x]);
-                        let ra = if k >= 2 { i32::from(cur[k - 2]) } else { rb };
-                        let grad = 9 * params.quantize(rb - rc) + params.quantize(rc - ra);
-                        let interp = fuji_med(ra, rb, rc);
-                        cur[k] =
-                            decode_fuji_sample(&mut br, params, grad, interp, &mut grad_even[ch])?;
-                        k += 2;
-                    }
-                    let mut k = 1usize;
-                    while k < n {
-                        let x = usize::from(cur_x[k]);
-                        let ra = i32::from(cur[k - 1]);
-                        let rr = if k + 1 < n { i32::from(cur[k + 1]) } else { ra };
-                        let rb = i32::from(pr[x + 1]);
-                        let rc = i32::from(pr[x]);
-                        let grad = 9 * params.quantize(rb - rc) + params.quantize(rr - ra);
-                        let interp = (ra + rr + 1) >> 1;
-                        cur[k] =
-                            decode_fuji_sample(&mut br, params, grad, interp, &mut grad_odd[ch])?;
-                        k += 2;
-                    }
-                    // Refresh same-color predictor line with midpoint fill across CFA gaps.
-                    let first_x = usize::from(cur_x[0]);
-                    pr[0..=first_x + 1].fill(cur[0]);
-                    for k in 0..n - 1 {
-                        let x0 = usize::from(cur_x[k]);
-                        let x1 = usize::from(cur_x[k + 1]);
-                        if x1 > x0 + 1 {
-                            let mid = ((u32::from(cur[k]) + u32::from(cur[k + 1]) + 1) >> 1) as u16;
-                            pr[x0 + 2..=x1].fill(mid);
-                        }
-                        pr[x1 + 1] = cur[k + 1];
-                    }
-                    let last_x = usize::from(cur_x[n - 1]);
-                    pr[last_x + 1..=bs + 1].fill(cur[n - 1]);
-
-                    if emit {
-                        for k in 0..n {
-                            let x = usize::from(cur_x[k]);
-                            if x >= spec.local_x0 && x < spec.local_x1 {
-                                dst[dst_row + (x - spec.local_x0)] = cur[k] & spec.mask;
-                            }
-                        }
-                    }
+                    all_y = false;
                 }
             }
+            let mut emit = FujiMacroEmit {
+                dst,
+                row_base,
+                row_on,
+                x0: spec.local_x0,
+                x1: spec.local_x1,
+                mask: spec.mask,
+                any,
+                full: full_x && all_y,
+            };
+            decode_fuji_xtrans_pass(
+                (&mut r, &mut g),
+                p0,
+                lw,
+                &mut br,
+                params,
+                (&mut grad_even[0], &mut grad_odd[0]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass(
+                (&mut g, &mut b),
+                p1,
+                lw,
+                &mut br,
+                params,
+                (&mut grad_even[1], &mut grad_odd[1]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass(
+                (&mut r, &mut g),
+                p2,
+                lw,
+                &mut br,
+                params,
+                (&mut grad_even[2], &mut grad_odd[2]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass(
+                (&mut g, &mut b),
+                p3,
+                lw,
+                &mut br,
+                params,
+                (&mut grad_even[0], &mut grad_odd[0]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass(
+                (&mut r, &mut g),
+                p4,
+                lw,
+                &mut br,
+                params,
+                (&mut grad_even[1], &mut grad_odd[1]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass(
+                (&mut g, &mut b),
+                p5,
+                lw,
+                &mut br,
+                params,
+                (&mut grad_even[2], &mut grad_odd[2]),
+                &mut emit,
+            )?;
         }
     } else {
         let lw = spec.block_size / 2;

@@ -279,6 +279,13 @@ where
 /// Validated DNG/DCP 1D `ProfileToneCurve` (`50940`) represented as `(x, y)` control
 /// points in `[0.0, 1.0]` with strictly increasing `x`, interpolated via a
 /// shape-preserving monotone piecewise cubic Hermite spline (PCHIP).
+///
+/// **Application domain:** In [`DngCameraProfile`], this curve is evaluated directly on
+/// **linear** ProPhoto RGB values (clamped to `[0.0, 1.0]`) after `BaselineExposure` and
+/// `ProfileLookTable` and before converting to linear sRGB — rather than inside a
+/// gamma-1.8/2.2-encoded ProPhoto RGB space (unlike some Adobe DNG SDK rendering paths).
+/// Callers needing gamma-encoded evaluation should pre-encode/decode around
+/// [`ProfileToneCurveLut::apply_rgb`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileToneCurve {
@@ -486,8 +493,10 @@ impl ProfileToneCurveLut {
         a + frac * (b - a)
     }
 
-    /// Apply the tone curve to an RGB triplet using hue-preserving min/mid/max interpolation
-    /// (mapping `min` and `max` through the curve and scaling `mid` proportionally).
+    /// Apply the tone curve directly to an RGB triplet (in the caller's domain; linear
+    /// ProPhoto RGB clamped to `[0.0, 1.0]` inside [`DngCameraProfile`]) using
+    /// hue-preserving min/mid/max interpolation (mapping `min` and `max` through the
+    /// curve and scaling `mid` proportionally).
     #[inline]
     pub fn apply_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
         let c = [
@@ -679,6 +688,8 @@ impl ResolvedDcpTransform<'_> {
             pp = look.apply_rgb(pp);
         }
         if let Some(ref tc) = self.tone_curve_lut {
+            // Applied directly in linear ProPhoto RGB (clamped to [0, 1]); see
+            // `ProfileToneCurve` for the domain contract vs gamma-encoded ProPhoto.
             pp = tc.apply_rgb(pp);
         }
         let s = mul_mat3_f32(&self.prophoto_to_srgb, pp);

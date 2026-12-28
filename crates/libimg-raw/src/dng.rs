@@ -9,8 +9,6 @@ use libimg_io::container::{
     tiff_predict_and_fix_endian, tiff_predict_horizontal_u16_row, tiff_unpredict_and_fix_endian,
     tiff_unpredict_horizontal_u16_row,
 };
-#[cfg(feature = "simd")]
-use libimg_io::container::{tiff_swap_endian_if_needed, validate_tiff_predictor_buf};
 use libimg_io::deflate::{CompressionLevel, DeflateError, compress_zlib, decompress_zlib_into};
 use libimg_io::{ByteSource, CycleGuard, MeteredSource, SafeCursor};
 use serde::{Deserialize, Serialize};
@@ -2841,11 +2839,37 @@ fn encode_dng_inner(
             .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     let illum1 = metadata.calibration_illuminant1.unwrap_or(21);
 
-    let black_slice = if is_cfa { &black[..] } else { &black[..spp] };
-    let black_rats: Vec<(u32, u32)> = black_slice
-        .iter()
-        .map(|&v| f32_to_urational(v))
-        .collect::<ImgResult<_>>()?;
+    let (black_repeat_dim, black_rats): ([u16; 2], Vec<(u32, u32)>) =
+        if input.cfa_pattern == Some(CfaPattern::XTrans6x6) {
+            if black[0] == black[1] && black[1] == black[2] && black[2] == black[3] {
+                ([1, 1], vec![f32_to_urational(black[0])?])
+            } else {
+                let xp = input.xtrans_pattern.unwrap_or(XTransPattern::STANDARD);
+                let mut rats = Vec::with_capacity(36);
+                for y in 0..6usize {
+                    for x in 0..6usize {
+                        rats.push(f32_to_urational(black[xtrans_black_phase(xp, x, y)])?);
+                    }
+                }
+                ([6, 6], rats)
+            }
+        } else if is_cfa {
+            (
+                [2, 2],
+                black
+                    .iter()
+                    .map(|&v| f32_to_urational(v))
+                    .collect::<ImgResult<_>>()?,
+            )
+        } else {
+            (
+                [1, 1],
+                black[..spp]
+                    .iter()
+                    .map(|&v| f32_to_urational(v))
+                    .collect::<ImgResult<_>>()?,
+            )
+        };
     let white_entry = build_white_level_entry(&white, spp, sample_format, is_cfa)?;
     let (neutral_rats, white_xy_rats) = match (metadata.as_shot_neutral, metadata.as_shot_white_xy)
     {
@@ -2958,10 +2982,11 @@ fn encode_dng_inner(
                         cfa_pattern_to_bytes(pattern).to_vec(),
                     ));
                 }
-                entries.push(IfdWriteEntry::short(TAG_BLACK_LEVEL_REPEAT_DIM, vec![2, 2]));
-            } else {
-                entries.push(IfdWriteEntry::short(TAG_BLACK_LEVEL_REPEAT_DIM, vec![1, 1]));
             }
+            entries.push(IfdWriteEntry::short(
+                TAG_BLACK_LEVEL_REPEAT_DIM,
+                black_repeat_dim.to_vec(),
+            ));
             entries.push(IfdWriteEntry::rationals(
                 TAG_BLACK_LEVEL,
                 black_rats.clone(),
@@ -3941,13 +3966,29 @@ fn inspect_dng_source(
     .and_then(|v| u16::try_from(v).ok())
     .filter(|v| (1..=8).contains(v));
 
-    let black_level = read_dng_level_quad(&ctx, raw_ifd, ifd0, TAG_BLACK_LEVEL, is_linear_raw)?;
+    let black_level = if cfa_pattern == CfaPattern::XTrans6x6 && !is_linear_raw {
+        read_dng_xtrans_black_level(
+            &ctx,
+            raw_ifd,
+            ifd0,
+            xtrans_pattern.unwrap_or(XTransPattern::STANDARD),
+        )?
+    } else {
+        read_dng_level_quad(&ctx, raw_ifd, ifd0, TAG_BLACK_LEVEL, is_linear_raw)?
+    };
     let white_level = read_dng_level_quad(&ctx, raw_ifd, ifd0, TAG_WHITE_LEVEL, is_linear_raw)?;
-    let as_shot_neutral = ctx.read_optional_triple_f32(ifd0, raw_ifd, TAG_AS_SHOT_NEUTRAL)?;
+    let is_mono_linear = is_linear_raw && samples_per_pixel == 1;
+    let as_shot_neutral = if is_mono_linear {
+        read_dng_mono_as_shot_neutral(&ctx, ifd0, raw_ifd)?
+    } else {
+        ctx.read_optional_triple_f32(ifd0, raw_ifd, TAG_AS_SHOT_NEUTRAL)?
+    };
     let as_shot_white_xy = read_dng_as_shot_white_xy(&ctx, ifd0, raw_ifd)?;
     let calibration_illuminant1 = ctx
         .optional_tag_u64(ifd0, TAG_CALIBRATION_ILLUMINANT_1)?
         .and_then(|v| u16::try_from(v).ok());
+    // For 1-channel monochrome LinearRaw DNGs, DNG permits a 1x3 `ColorMatrix1` (3 entries);
+    // `read_optional_matrix_3x3` validates/reads the tag and yields `None` when count < 9.
     let color_matrix_1 = ctx.read_optional_matrix_3x3(ifd0, raw_ifd, TAG_COLOR_MATRIX_1)?;
     let profile_tone_curve = read_optional_tone_curve(&ctx, ifd0, raw_ifd)?;
     let camera_profile = read_dcp_from_ifds(
@@ -4010,6 +4051,88 @@ fn inspect_dng_source(
         total_image_raw_bytes,
         chunks,
     })
+}
+
+#[inline]
+pub(crate) fn xtrans_black_phase(xp: XTransPattern, x: usize, y: usize) -> usize {
+    match xp.rgb_index_at(x, y) {
+        0 => 0,
+        1 => 1 + (y & 1),
+        _ => 3,
+    }
+}
+
+/// Reduce a validated 36-entry 6×6 X-Trans black-level grid into `[R, G1, G2, B]`
+/// (even-row green `G1`, odd-row green `G2`) by averaging cells of each phase.
+pub(crate) fn map_xtrans_black_level_36(vals: &[f32], xp: XTransPattern) -> [f32; 4] {
+    debug_assert_eq!(vals.len(), 36);
+    let mut sums = [0.0f64; 4];
+    let mut counts = [0u32; 4];
+    for y in 0..6usize {
+        for x in 0..6usize {
+            let phase = xtrans_black_phase(xp, x, y);
+            sums[phase] += f64::from(vals[y * 6 + x]);
+            counts[phase] += 1;
+        }
+    }
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        if counts[i] > 0 {
+            out[i] = (sums[i] / f64::from(counts[i])) as f32;
+        }
+    }
+    out
+}
+
+fn read_dng_xtrans_black_level<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    primary: &ParsedIfd,
+    secondary: &ParsedIfd,
+    xp: XTransPattern,
+) -> ImgResult<Option<[f32; 4]>> {
+    let Some(entry) = primary
+        .raw_tags
+        .get(&TAG_BLACK_LEVEL)
+        .or_else(|| secondary.raw_tags.get(&TAG_BLACK_LEVEL))
+    else {
+        return Ok(None);
+    };
+    let vals = ctx.read_tag_f32_vec(entry)?;
+    match vals.as_slice() {
+        [a] => Ok(Some([*a; 4])),
+        [a, b, c, d] => Ok(Some([*a, *b, *c, *d])),
+        grid if grid.len() == 36 => {
+            if !grid.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                return Err(ImgError::malformed(
+                    "DNG 6x6 X-Trans BlackLevel (50714) entries must be finite and >= 0",
+                    None,
+                ));
+            }
+            Ok(Some(map_xtrans_black_level_36(grid, xp)))
+        }
+        [a, b, c, d, ..] => Ok(Some([*a, *b, *c, *d])),
+        _ => Ok(None),
+    }
+}
+
+fn read_dng_mono_as_shot_neutral<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    primary: &ParsedIfd,
+    secondary: &ParsedIfd,
+) -> ImgResult<Option<[f32; 3]>> {
+    let Some(entry) = primary
+        .raw_tags
+        .get(&TAG_AS_SHOT_NEUTRAL)
+        .or_else(|| secondary.raw_tags.get(&TAG_AS_SHOT_NEUTRAL))
+    else {
+        return Ok(None);
+    };
+    let vals = ctx.read_tag_f32_vec(entry)?;
+    match vals.as_slice() {
+        [a] => Ok(Some([*a, *a, *a])),
+        [a, b, c, ..] => Ok(Some([*a, *b, *c])),
+        _ => Ok(None),
+    }
 }
 
 fn read_dng_level_quad<S: ByteSource + ?Sized>(
@@ -4180,6 +4303,18 @@ pub(crate) fn read_dng_default_crop<S: ByteSource + ?Sized>(
         Some(t) => Some(read_dng_crop_pair_f64(ctx, t, "DefaultCropSize (50720)")?),
         None => None,
     };
+    // Reject slightly out-of-bounds fractional RATIONALs (e.g. 0.0 + 8.4 on limit 8)
+    // before rounding can snap them back inside the active area.
+    let x_end_f = ox_f + size_f.map_or(0.0, |s| s[0]);
+    let y_end_f = oy_f + size_f.map_or(0.0, |s| s[1]);
+    if x_end_f > f64::from(aa_w) || y_end_f > f64::from(aa_h) {
+        return Err(ImgError::malformed(
+            format!(
+                "DNG DefaultCrop fractional extent ({x_end_f}, {y_end_f}) exceeds active area {aa_w}x{aa_h}"
+            ),
+            None,
+        ));
+    }
     let (ox, cw) = round_crop_axis(ox_f, size_f.map(|s| s[0]), aa_w);
     let (oy, ch) = round_crop_axis(oy_f, size_f.map(|s| s[1]), aa_h);
     let crop = [ox, oy, cw, ch];
@@ -5069,114 +5204,6 @@ struct ChunkDecodeSpec {
     simd_enabled: bool,
 }
 
-fn dng_unpredict_and_fix_endian(
-    buf: &mut [u8],
-    layout: TiffPredictorLayout,
-    row_scratch: &mut Vec<u8>,
-    budget: &ResourceBudget,
-    simd_enabled: bool,
-) -> ImgResult<()> {
-    #[cfg(feature = "simd")]
-    if simd_enabled {
-        // Dispatch directly to `libimg-simd` so `libimg-raw/simd` gets SIMD predictors even
-        // when `libimg-io/simd` is not separately enabled in the caller's feature graph.
-        match layout.predictor {
-            TiffPredictor::None => {
-                if layout.bits_per_sample == 16 && layout.big_endian {
-                    libimg_simd::swap_u16_be_ne(buf);
-                } else {
-                    tiff_swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
-                }
-                return Ok(());
-            }
-            TiffPredictor::Horizontal => {
-                let (bps, row_bytes) = validate_tiff_predictor_buf(layout, buf.len())?;
-                if row_bytes == 0 || layout.rows == 0 {
-                    return Ok(());
-                }
-                if bps == 2 && layout.big_endian {
-                    libimg_simd::swap_u16_be_ne(buf);
-                } else {
-                    tiff_swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
-                }
-                for row in buf.chunks_exact_mut(row_bytes) {
-                    libimg_simd::tiff_unpredict_horizontal_row(row, bps, layout.stride_samples);
-                }
-                return Ok(());
-            }
-            TiffPredictor::FloatingPoint => {
-                let (bps, row_bytes) = validate_tiff_predictor_buf(layout, buf.len())?;
-                if row_bytes == 0 || layout.rows == 0 {
-                    return Ok(());
-                }
-                if row_scratch.len() < row_bytes {
-                    *row_scratch = try_alloc_vec_filled(row_bytes, 0u8, budget)?;
-                }
-                let scratch = &mut row_scratch[..row_bytes];
-                for row in buf.chunks_exact_mut(row_bytes) {
-                    libimg_simd::tiff_unpredict_fp_row(row, scratch, bps, layout.stride_samples);
-                }
-                return Ok(());
-            }
-        }
-    }
-    tiff_unpredict_and_fix_endian(buf, layout, row_scratch, budget, simd_enabled)
-}
-
-fn dng_predict_and_fix_endian(
-    buf: &mut [u8],
-    layout: TiffPredictorLayout,
-    row_scratch: &mut Vec<u8>,
-    budget: &ResourceBudget,
-    simd_enabled: bool,
-) -> ImgResult<()> {
-    #[cfg(feature = "simd")]
-    if simd_enabled {
-        // Mirror `dng_unpredict_and_fix_endian` so standalone `libimg-raw/simd` gets SIMD
-        // predictors without requiring `libimg-io/simd` in the caller's feature graph.
-        match layout.predictor {
-            TiffPredictor::None => {
-                if layout.bits_per_sample == 16 && layout.big_endian {
-                    libimg_simd::swap_u16_be_ne(buf);
-                } else {
-                    tiff_swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
-                }
-                return Ok(());
-            }
-            TiffPredictor::Horizontal => {
-                let (bps, row_bytes) = validate_tiff_predictor_buf(layout, buf.len())?;
-                if row_bytes == 0 || layout.rows == 0 {
-                    return Ok(());
-                }
-                for row in buf.chunks_exact_mut(row_bytes) {
-                    libimg_simd::tiff_predict_horizontal_row(row, bps, layout.stride_samples);
-                }
-                if bps == 2 && layout.big_endian {
-                    libimg_simd::swap_u16_be_ne(buf);
-                } else {
-                    tiff_swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
-                }
-                return Ok(());
-            }
-            TiffPredictor::FloatingPoint => {
-                let (bps, row_bytes) = validate_tiff_predictor_buf(layout, buf.len())?;
-                if row_bytes == 0 || layout.rows == 0 {
-                    return Ok(());
-                }
-                if row_scratch.len() < row_bytes {
-                    *row_scratch = try_alloc_vec_filled(row_bytes, 0u8, budget)?;
-                }
-                let scratch = &mut row_scratch[..row_bytes];
-                for row in buf.chunks_exact_mut(row_bytes) {
-                    libimg_simd::tiff_predict_fp_row(row, scratch, bps, layout.stride_samples);
-                }
-                return Ok(());
-            }
-        }
-    }
-    tiff_predict_and_fix_endian(buf, layout, row_scratch, budget, simd_enabled)
-}
-
 fn inflate_dng_chunk(
     compressed: &[u8],
     spec: ChunkDecodeSpec,
@@ -5336,7 +5363,7 @@ fn decode_deflate_chunk_into(
     let mut raw = inflate_dng_chunk(compressed, spec, budget)?;
     if spec.predictor == 2 && matches!(spec.bits, 8 | 16) {
         let mut scratch = Vec::new();
-        dng_unpredict_and_fix_endian(
+        tiff_unpredict_and_fix_endian(
             &mut raw,
             TiffPredictorLayout {
                 row_width: w,
@@ -5410,7 +5437,7 @@ fn decode_chunk_float_into(
             let raw_be = if predictor == TiffPredictor::None {
                 spec.big_endian
             } else {
-                dng_unpredict_and_fix_endian(
+                tiff_unpredict_and_fix_endian(
                     &mut raw,
                     TiffPredictorLayout {
                         row_width: spec.chunk_w as usize,
@@ -5585,7 +5612,7 @@ fn encode_chunk_samples(
                     spec.bits,
                     cfg!(target_endian = "big"),
                 )?;
-                dng_predict_and_fix_endian(
+                tiff_predict_and_fix_endian(
                     &mut buf,
                     TiffPredictorLayout {
                         row_width: wu,
@@ -5686,7 +5713,7 @@ fn encode_chunk_float(
                     &mut raw,
                     options.simd_enabled,
                 )?;
-                dng_predict_and_fix_endian(
+                tiff_predict_and_fix_endian(
                     &mut raw,
                     TiffPredictorLayout {
                         row_width: spec.w as usize,
@@ -6115,7 +6142,7 @@ pub(crate) mod ljpeg {
             Err(LjpegError::Malformed("invalid LJPEG Huffman code (>16 bits)".to_owned()).into())
         }
 
-        fn build(bits: &[u8; 16], huffval: Vec<u8>) -> ImgResult<Self> {
+        pub(crate) fn build(bits: &[u8; 16], huffval: Vec<u8>) -> ImgResult<Self> {
             let total: usize = bits.iter().map(|&b| usize::from(b)).sum();
             if total > 256 || total != huffval.len() {
                 return Err(
@@ -6904,6 +6931,109 @@ pub(crate) mod ljpeg {
     ) -> ImgResult<()> {
         let scan = parse_ljpeg_scan(src, expected_w, expected_h, true)?;
         decode_ljpeg_parsed_into(src, &scan, sample_mask, dst, budget)
+    }
+
+    /// Decode an LJPEG-92 tile, de-interleaving 4-component `2×2` Bayer-quad scans
+    /// (`ns == 4`, `sof_w * 2 == expected_w`, `sof_h * 2 == expected_h`, as used by
+    /// Sony ARW 4.0 lossless `Compression=7` tiles) from `[c00, c01, c10, c11]`
+    /// into two raster rows.
+    pub(crate) fn decode_ljpeg_bayer_quad(
+        src: &[u8],
+        expected_w: usize,
+        expected_h: usize,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<u16>> {
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h, false)?;
+        let out_bytes = u64::try_from(scan.expected_total)
+            .ok()
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| ImgError::overflow("ljpeg_out_bytes", None, None))?;
+        let is_quad = is_bayer_quad_scan(&scan, expected_w, expected_h);
+        let scratch_bytes = ljpeg_parsed_scratch_bytes(&scan, is_quad)?;
+        budget.check_alloc_bytes(
+            (src.len() as u64)
+                .saturating_add(out_bytes)
+                .saturating_add(scratch_bytes),
+        )?;
+        let mut out = try_alloc_vec_filled(scan.expected_total, 0u16, budget)?;
+        decode_ljpeg_parsed_maybe_quad(
+            src,
+            &scan,
+            expected_w,
+            is_quad,
+            u16::MAX,
+            &mut out,
+            budget,
+        )?;
+        Ok(out)
+    }
+
+    pub(crate) fn decode_ljpeg_bayer_quad_into(
+        src: &[u8],
+        expected_w: usize,
+        expected_h: usize,
+        sample_mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h, false)?;
+        debug_assert_eq!(dst.len(), scan.expected_total);
+        let is_quad = is_bayer_quad_scan(&scan, expected_w, expected_h);
+        let scratch_bytes = ljpeg_parsed_scratch_bytes(&scan, is_quad)?;
+        budget.check_alloc_bytes((src.len() as u64).saturating_add(scratch_bytes))?;
+        decode_ljpeg_parsed_maybe_quad(src, &scan, expected_w, is_quad, sample_mask, dst, budget)
+    }
+
+    #[inline]
+    fn is_bayer_quad_scan(scan: &ParsedLjpegScan, expected_w: usize, expected_h: usize) -> bool {
+        scan.ns == 4
+            && scan.sof_w.checked_mul(2) == Some(expected_w)
+            && scan.sof_h.checked_mul(2) == Some(expected_h)
+    }
+
+    #[inline]
+    fn ljpeg_parsed_scratch_bytes(scan: &ParsedLjpegScan, is_quad: bool) -> ImgResult<u64> {
+        // 4 bytes/sample for predictor row + 2 bytes/sample for 1-row quad de-interleave buffer.
+        let per_sample = if is_quad { 6u64 } else { 4u64 };
+        u64::try_from(scan.sof_w)
+            .ok()
+            .and_then(|w| w.checked_mul(scan.ns as u64))
+            .and_then(|v| v.checked_mul(per_sample))
+            .ok_or_else(|| ImgError::overflow("ljpeg_row_scratch", None, None))
+    }
+
+    fn decode_ljpeg_parsed_maybe_quad(
+        src: &[u8],
+        scan: &ParsedLjpegScan,
+        expected_w: usize,
+        is_quad: bool,
+        sample_mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        if !is_quad {
+            return decode_ljpeg_scan(src, scan, sample_mask, budget, &mut SliceRowSink(dst));
+        }
+        let row_len = expected_w * 2;
+        let mut row_buf = try_alloc_vec_filled(row_len, 0u16, budget)?;
+        let mut row_pair = 0usize;
+        let mut sink = StreamRowSink {
+            buf: &mut row_buf,
+            on_row: |quads: &[u16]| {
+                let pair = &mut dst[row_pair * row_len..(row_pair + 1) * row_len];
+                let (r0, r1) = pair.split_at_mut(expected_w);
+                let (qs, _) = quads.as_chunks::<4>();
+                let (p0, _) = r0.as_chunks_mut::<2>();
+                let (p1, _) = r1.as_chunks_mut::<2>();
+                for ((q, d0), d1) in qs.iter().zip(p0).zip(p1) {
+                    *d0 = [q[0], q[1]];
+                    *d1 = [q[2], q[3]];
+                }
+                row_pair += 1;
+                Ok(())
+            },
+        };
+        decode_ljpeg_scan(src, scan, sample_mask, budget, &mut sink)
     }
 
     fn decode_ljpeg_parsed_into(

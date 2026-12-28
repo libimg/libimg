@@ -363,7 +363,6 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
         }
     };
 
-    let bit_depth = validate_bit_depth(effective_bps, "ARW")?;
     let common = read_common_meta(ctx, raw_ifd, ifd0)?;
     let curve = read_linearization_table(ctx, raw_ifd, ifd0)?;
 
@@ -373,6 +372,19 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
         top.merge_from_ifd(ctx, ifd0, cfa_pattern)?;
     }
     top.merge_fallback(extra);
+
+    // Sony's 0x7010 5-segment tone curve always expands 11-bit ARW2 samples into the
+    // 14-bit domain (0..=16383), even when BitsPerSample is tagged 12 (e.g. DSC-RX0).
+    let out_bps = if matches!(encoding, ArwEncoding::Arw2(_))
+        && curve.is_none()
+        && top.tone_knees.is_some()
+        && effective_bps < 14
+    {
+        14
+    } else {
+        effective_bps
+    };
+    let bit_depth = validate_bit_depth(out_bps, "ARW")?;
 
     let active_area = validate_active_area(top.active_area, width, height, "Sony ARW")?;
     let default_crop = validate_default_crop(
@@ -659,10 +671,16 @@ fn read_sr2_private_ifds<S: ByteSource + ?Sized>(
     let Some(tag) = walk.ifd0().raw_tags.get(&TAG_SONY_SR2_PRIVATE).cloned() else {
         return Ok(Vec::new());
     };
-    if !matches!(tag.field_type, TYPE_LONG | TYPE_IFD) || tag.count != 1 {
+    let start = if matches!(tag.field_type, TYPE_LONG | TYPE_IFD) && tag.count == 1 {
+        read_single_u64_tag(ctx, &tag, "Sony SR2Private (0xC634) must contain 1 entry")?
+    } else if matches!(tag.field_type, TYPE_BYTE | TYPE_UNDEFINED) && tag.count == 4 {
+        // Real Sony Alpha ARW files encode 0xC634 (SR2Private) as a 4-byte BYTE/UNDEFINED
+        // inline TIFF-endian file offset pointing to the SR2Private IFD.
+        let bytes = ctx.read_tag_bytes(&tag)?;
+        u64::from(read_u32_from(&bytes, ctx.big_endian))
+    } else {
         return Ok(Vec::new());
-    }
-    let start = read_single_u64_tag(ctx, &tag, "Sony SR2Private (0xC634) must contain 1 entry")?;
+    };
     if start == 0 {
         return Ok(Vec::new());
     }
@@ -727,7 +745,25 @@ fn parse_windowed_ifd_chain(
             walk.guard.visit_offset(cur)?;
         }
         let parsed = wctx.read_ifd(cur, &mut walk.total_entries, &mut local_meta)?;
-        cur = parsed.next_ifd;
+        // Real Sony SR2SubIFDs omit the 4-byte trailing `next_ifd` pointer and pack the
+        // first out-of-line tag payload immediately at `cur + 2 + 12 * entry_count`
+        // (e.g. `0x7310` `[512, 512]` reading as `0x0200_0200`). Stop cleanly when an
+        // out-of-line payload overlaps that trailer slot, while still chasing and
+        // cycle-checking genuine `next_ifd` pointers.
+        let trailer_off = cur
+            .saturating_add(2)
+            .saturating_add((parsed.raw_tags.len() as u64).saturating_mul(12));
+        let trailer_end = trailer_off.saturating_add(4);
+        let payload_at_trailer = parsed.raw_tags.values().any(|t| {
+            t.out_of_line_offset != 0
+                && t.out_of_line_offset < trailer_end
+                && t.out_of_line_offset.saturating_add(t.payload_bytes) > trailer_off
+        });
+        cur = if payload_at_trailer {
+            0
+        } else {
+            parsed.next_ifd
+        };
         out.push(parsed);
     }
     Ok(out)
@@ -954,17 +990,21 @@ fn read_sony_tone_curve_ifd<S: ByteSource + ?Sized>(
     if knees == [0, 0, 0, 0] {
         return Ok(None);
     }
-    if !(knees[0] <= knees[1] && knees[1] <= knees[2] && knees[2] <= knees[3] && knees[3] <= 4096) {
+    // Sony `0x7010` stores 4 monotonic knees in the 14-bit domain (`0..=16384`, e.g.
+    // `[8000, 10400, 12900, 14100]`); shift right by 2 into the 12-bit `0..=4096`
+    // input domain evaluated by `eval_sony_tone_curve` (`x = val11 << 1`).
+    if !(knees[0] <= knees[1] && knees[1] <= knees[2] && knees[2] <= knees[3] && knees[3] <= 16_384)
+    {
         return Err(ImgError::malformed(
-            format!("SonyToneCurve knees must be monotonic in 0..=4096, got {knees:?}"),
+            format!("SonyToneCurve knees must be monotonic in 0..=16384, got {knees:?}"),
             None,
         ));
     }
     Ok(Some([
-        knees[0] as u16,
-        knees[1] as u16,
-        knees[2] as u16,
-        knees[3] as u16,
+        (knees[0] >> 2) as u16,
+        (knees[1] >> 2) as u16,
+        (knees[2] >> 2) as u16,
+        (knees[3] >> 2) as u16,
     ]))
 }
 
@@ -1587,7 +1627,8 @@ fn decode_region(
             None,
         ),
         ArwEncoding::LjpegTiles { grid, tiles } => {
-            let (out, scratch) = decode_tiles_region(dctx, *grid, &TileSlice::Ljpeg(tiles), roi)?;
+            let (out, scratch) =
+                decode_tiles_region(dctx, *grid, &TileSlice::LjpegBayerQuad(tiles), roi)?;
             min_ws = Some(scratch);
             (out, SeekTier::TierATile2D, Some((grid.cols, grid.rows)))
         }

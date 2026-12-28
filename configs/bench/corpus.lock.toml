@@ -1132,3 +1132,147 @@ url = "https://raw.pixls.us/download/data/Canon/EOS%205D%20Mark%20III/compress.d
 mirrors = [
   "https://raw.pixls.us/getfile.php/2204/nice/Canon%20-%20EOS%205D%20Mark%20III%20-%2014bit%2014bit%20(2.3471882640587).dng",
 ]
+
+[[assets]]
+asset_id = "real_s2_sony_a7s_arw"
+slice = "full"
+rel_path = "real/rawpixls_sony_a7s_14bit_arw2_2816x1872.arw"
+sha256 = "a35ebb2fbec929daa5beb20d1ce5c15a8aac7b1a7a231455387f3df8a7442e07"
+byte_len = 6160384
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "arw"
+format_variant = "arw2_14bit_compressed"
+bitstream_tier = "B"
+width = 2816
+height = 1872
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Sony/ILCE-7S/DSC04126.ARW"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/1582/nice/Sony%20-%20ILCE-7S%20-%2014bit%2014bit%20compressed%20(3:2).ARW",
+]
+
+[[assets]]
+asset_id = "real_s2_sony_a7m4_arw"
+slice = "full"
+rel_path = "real/rawpixls_sony_a7m4_14bit_lossless_5120x3584.arw"
+sha256 = "d7df1bb1d09a6284d5ff6be876e8251480ea7eb99c9e5485743e0eeaa40dbad7"
+byte_len = 25272320
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "arw"
+format_variant = "arw4_14bit_lossless_ljpeg_tiled"
+bitstream_tier = "B"
+width = 5120
+height = 3584
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Sony/ILCE-7M4/ILCE-7M4_DSC06679_APS-C-LossLess-Medium.ARW"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/6934/nice/Sony%20-%20ILCE-7M4%20-%2014bit%20(4:3).ARW",
+]
+
+[[assets]]
+asset_id = "real_s2_fuji_xt2_raf"
+slice = "full"
+rel_path = "real/rawpixls_fuji_xt2_14bit_lossless_6000x4000.raf"
+sha256 = "f756ad5be551a8b3e1b503a8a6f7e8e637fba519c0b0f8c79dd58e94b0287602"
+byte_len = 23346352
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "raf"
+format_variant = "raf_14bit_lossless_xtrans"
+bitstream_tier = "B"
+width = 6000
+height = 4000
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Fujifilm/X-T2/20170114_174341_TFW04727.RAF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/865/nice/Fujifilm%20-%20X-T2%20-%2014bit%2014bit%20compressed%20(3:2).RAF",
+]
+
+[[assets]]
+asset_id = "real_s2_fuji_xs10_raf"
+slice = "full"
+rel_path = "real/rawpixls_fuji_xs10_14bit_lossless_6240x4160.raf"
+sha256 = "519e1ac6cedd0424c17896c4e5ba40810796927baf536055d39623996894c16f"
+byte_len = 25812976
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "raf"
+format_variant = "raf_14bit_lossless_xtrans"
+bitstream_tier = "B"
+width = 6240
+height = 4160
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Fujifilm/X-S10/Fujifilm-X-S10-lossless-compressed.RAF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/4189/nice/Fujifilm%20-%20X-S10%20-%2014bit%2014bit%20compressed%20(3:2).RAF",
+]
+
+[[assets]]
+asset_id = "real_s2_nikon_d3_nef"
+slice = "full"
+rel_path = "real/rawpixls_nikon_d3_14bit_lossless_4288x2844.nef"
+sha256 = "c280a2afc31fb15f8c0bc8d8cf6fb13b1972f7d913fa673c5db9d1c1f50beddd"
+byte_len = 13768679
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "nef"
+format_variant = "nef_14bit_lossless_34713"
+bitstream_tier = "B"
+width = 4288
+height = 2844
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Nikon/D3/JD1_8208.NEF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/3520/nice/Nikon%20-%20D3%20-%2014bit%2014bit%20compressed%20(Lossless)%20(3:2).NEF",
+]
+
+[[assets]]
+asset_id = "real_s2_nikon_z30_nef"
+slice = "full"
+rel_path = "real/rawpixls_nikon_z30_14bit_lossless_5600x3728.nef"
+sha256 = "03d94c1f184c4236ea8f890ab0fe30e91b65965e8b09cebecc397fba081a607f"
+byte_len = 24635348
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "nef"
+format_variant = "nef_14bit_lossless_34713"
+bitstream_tier = "B"
+width = 5600
+height = 3728
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Nikon/Z%2030/_DSC0029.NEF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/5813/nice/Nikon%20-%20Z%2030%20-%2014bit%2014bit%20compressed%20(Lossless)%20(3:2).NEF",
+]
