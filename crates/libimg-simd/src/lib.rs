@@ -740,6 +740,44 @@ pub fn bayer_unpack_12be_u16(src: &[u8], dst: &mut [u16]) {
     scalar::bayer_unpack_12be_u16(src, dst);
 }
 
+/// Unpack Sony ARW2 32-byte / 32-pixel delta-packed groups (two interleaved 16-byte LSB-first
+/// blocks per 32 columns: even parity then odd parity) into `dst`, processing
+/// `groups = (src.len() / 32).min(dst.len() / 32)` groups and leaving any trailing elements
+/// untouched.
+///
+/// Each 16-byte block stores `max` (11b), `min` (11b), `imax` (4b), `imin` (4b), and 14 × 7-bit
+/// deltas with shift `sh in 0..=4` such that `(0x80 << sh) > max - min`. Output 11-bit samples
+/// are mapped either through the 5-segment piecewise-linear `tone_knees` curve (slopes
+/// `1, 2, 4, 8, 16` over `val11 << 1`, clamped to `(1 << (11 + shift_up.min(5))) - 1`) or
+/// left-shifted by `shift_up.min(5)`. Returns `Err(block_byte_offset)` on the first invalid
+/// 16-byte block (`max < min` or `imax == imin && max != min`) before writing that group.
+///
+/// Dispatches to AVX2 on `x86_64` and NEON on `aarch64` when available at runtime, falling back
+/// to [`scalar`] otherwise.
+#[inline]
+pub fn arw2_unpack_row_u16(
+    src: &[u8],
+    dst: &mut [u16],
+    shift_up: u8,
+    tone_knees: Option<[u16; 4]>,
+) -> Result<(), usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::avx2::arw2_unpack_row_u16(src, dst, shift_up, tone_knees) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::arw2_unpack_row_u16(src, dst, shift_up, tone_knees) };
+        }
+    }
+    scalar::arw2_unpack_row_u16(src, dst, shift_up, tone_knees)
+}
+
 /// Normalize and white-balance one alternating-phase Bayer row of `u16` sensor samples into `dst`,
 /// writing `n = src.len().min(dst.len())` values.
 ///

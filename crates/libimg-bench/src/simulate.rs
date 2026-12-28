@@ -18,7 +18,15 @@ const DEFAULT_WIDTH: u32 = 4096;
 const DEFAULT_HEIGHT: u32 = 2160;
 const MAX_SIM_DIM: u32 = 65_536;
 const TILE_SWEEP_EDGES: [u32; 5] = [32, 64, 128, 256, 512];
-const WORKGROUP_SWEEP: [[u32; 2]; 6] = [[8, 8], [16, 8], [16, 16], [32, 8], [32, 16], [32, 32]];
+const WORKGROUP_SWEEP: [[u32; 2]; 7] = [
+    [8, 8],
+    [16, 8],
+    [16, 16],
+    [32, 8],
+    [8, 32],
+    [32, 16],
+    [32, 32],
+];
 const CROSSOVER_SWEEP_PIXELS: [u64; 8] = [
     16_384, 65_536, 131_072, 262_144, 524_288, 1_048_576, 2_073_600, 8_847_360,
 ];
@@ -161,7 +169,8 @@ pub struct RooflineCeilings {
     pub gpu_fp32_gflops: f64,
     pub gpu_sustained_bw_gb_s: f64,
     pub gpu_ridge_flop_per_byte: f64,
-    pub p_to_e_compute_ratio: f64,
+    /// Ratio `p_core_fp32_gflops / e_core_fp32_gflops`, or `None` when `efficiency_cores == 0`.
+    pub p_to_e_compute_ratio: Option<f64>,
 }
 
 /// Per-workload analytical roofline and `Unified` zero-copy vs `Staged` crossover.
@@ -226,19 +235,27 @@ pub struct TileSweepPoint {
 }
 
 /// 2D GPU workgroup sweep point modeling 32-wide Metal SIMD-group occupancy and
-/// `convolve_h` shared-memory footprint (`radius = 20`, `41` taps).
+/// `convolve_h` / `convolve_v` shared-memory footprints (`radius = 20`, `41` taps).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct WorkgroupSweepPoint {
     pub workgroup_2d: [u32; 2],
     pub invocations: u32,
     pub simdgroups_per_workgroup: u32,
     pub simdgroup_aligned: bool,
-    /// `convolve_h` shared-memory bytes for `(wx + 2 * 20) * wy * 16 + 41 * 4`.
+    /// `convolve_h` shared-memory bytes for `(wx + 2 * 20) * wy * 16 + 41 * 4`
+    /// (also achieved by `convolve_v` when dispatched with [`Self::convolve_v_transposed_workgroup_2d`]).
     pub convolve_r20_shared_bytes: u32,
+    /// Untransposed `convolve_v` shared-memory bytes for `wx * (wy + 2 * 20) * 16 + 41 * 4`.
+    pub convolve_v_r20_shared_bytes: u32,
+    /// Transposed `[wy, wx]` workgroup pairing for `convolve_v` (e.g. `8×32` for `32×8`).
+    pub convolve_v_transposed_workgroup_2d: [u32; 2],
     pub fits_profile_storage_budget: bool,
     pub fits_hardware_storage_limit: bool,
+    pub fits_profile_storage_budget_convolve_v: bool,
     pub max_workgroups_per_core_convolve: u32,
     pub occupancy_convolve_pct: f64,
+    pub max_workgroups_per_core_convolve_v: u32,
+    pub occupancy_convolve_v_pct: f64,
     pub max_workgroups_per_core_pointwise: u32,
     pub occupancy_pointwise_pct: f64,
     pub matches_profile_workgroup: bool,
@@ -308,7 +325,11 @@ pub fn run_simulation(opts: SimulateOptions) -> Result<SimulationReport> {
         gpu_fp32_gflops: gpu_gflops,
         gpu_sustained_bw_gb_s: gpu_bw,
         gpu_ridge_flop_per_byte: gpu_gflops / gpu_bw,
-        p_to_e_compute_ratio: p_gflops / e_gflops,
+        p_to_e_compute_ratio: if spec.capabilities.topology.efficiency_cores > 0 && e_gflops > 0.0 {
+            Some(p_gflops / e_gflops)
+        } else {
+            None
+        },
     };
 
     let kernels = WORKLOADS
@@ -462,7 +483,11 @@ fn build_thread_scaling(
     let total = topo.logical_cores;
     let p_gf = spec.p_core_fp32_gflops();
     let e_gf = spec.e_core_fp32_gflops();
-    let e_bw = spec.cpu_single_core_bw_gb_s * 0.4;
+    let e_bw = if topo.efficiency_cores > 0 {
+        spec.cpu_single_core_bw_gb_s * 0.4
+    } else {
+        0.0
+    };
     let cap_bw = spec.cpu_sustained_bw_gb_s();
     let px = pixels as f64;
     let (ns_1p, _) = roofline_ns_per_px(
@@ -504,11 +529,19 @@ fn build_thread_scaling(
             let dynamic_ms = fork_ms + px * dyn_ns * 1e-6;
 
             // Static equal-strip barrier: every active thread gets `1 / threads` of the frame,
-            // so the slowest active core dictates compute completion time.
-            let slowest_gf = if e_threads > 0 { e_gf } else { p_gf };
+            // so the slowest active core dictates both compute and per-strip bandwidth completion.
+            let (slowest_gf, static_bw) = if e_threads > 0 {
+                (e_gf, eff_bw.min((threads as f64) * e_bw))
+            } else {
+                (p_gf, eff_bw)
+            };
             let static_gf = (threads as f64) * slowest_gf;
-            let (stat_ns, _) =
-                roofline_ns_per_px(w.flops_per_px, w.resident_bytes_per_px, static_gf, eff_bw);
+            let (stat_ns, _) = roofline_ns_per_px(
+                w.flops_per_px,
+                w.resident_bytes_per_px,
+                static_gf,
+                static_bw,
+            );
             let static_barrier_ms = fork_ms + px * stat_ns * 1e-6;
 
             ThreadScalingPoint {
@@ -575,7 +608,9 @@ fn build_workgroup_sweep(
         .map(|&[wx, wy]| {
             let invocations = wx * wy;
             let shared = (wx + 2 * MAX_SHARED_CONVOLVE_RADIUS) * wy * 16 + taps * 4;
+            let shared_v = wx * (wy + 2 * MAX_SHARED_CONVOLVE_RADIUS) * 16 + taps * 4;
             let (wg_conv, occ_conv) = occupancy_for(spec, invocations, shared);
+            let (wg_conv_v, occ_conv_v) = occupancy_for(spec, invocations, shared_v);
             let (wg_pw, occ_pw) = occupancy_for(spec, invocations, 0);
             WorkgroupSweepPoint {
                 workgroup_2d: [wx, wy],
@@ -583,10 +618,16 @@ fn build_workgroup_sweep(
                 simdgroups_per_workgroup: invocations.div_ceil(sg),
                 simdgroup_aligned: invocations.is_multiple_of(sg),
                 convolve_r20_shared_bytes: shared,
+                convolve_v_r20_shared_bytes: shared_v,
+                convolve_v_transposed_workgroup_2d: [wy, wx],
                 fits_profile_storage_budget: shared <= profile.gpu_workgroup_storage_budget_bytes,
                 fits_hardware_storage_limit: shared <= hw_limit,
+                fits_profile_storage_budget_convolve_v: shared_v
+                    <= profile.gpu_workgroup_storage_budget_bytes,
                 max_workgroups_per_core_convolve: wg_conv,
                 occupancy_convolve_pct: occ_conv,
+                max_workgroups_per_core_convolve_v: wg_conv_v,
+                occupancy_convolve_v_pct: occ_conv_v,
                 max_workgroups_per_core_pointwise: wg_pw,
                 occupancy_pointwise_pct: occ_pw,
                 matches_profile_workgroup: [wx, wy] == profile.gpu_workgroup_2d,
@@ -743,7 +784,7 @@ pub fn render_simulation(report: &SimulationReport, format: SimulateFormat) -> R
     );
     let _ = writeln!(
         out,
-        "Ceilings: peak BW {} GB/s | CPU P-only {:.1} GFLOP/s @ {:.1} GB/s (ridge {:.2} FLOP/B) | GPU {:.1} GFLOP/s @ {:.1} GB/s (ridge {:.2} FLOP/B) | P/E ratio {:.2}x",
+        "Ceilings: peak BW {} GB/s | CPU P-only {:.1} GFLOP/s @ {:.1} GB/s (ridge {:.2} FLOP/B) | GPU {:.1} GFLOP/s @ {:.1} GB/s (ridge {:.2} FLOP/B) | P/E ratio {}",
         s.memory_bandwidth_gb_s,
         c.cpu_p_only_fp32_gflops,
         c.cpu_sustained_bw_gb_s,
@@ -751,7 +792,8 @@ pub fn render_simulation(report: &SimulationReport, format: SimulateFormat) -> R
         c.gpu_fp32_gflops,
         c.gpu_sustained_bw_gb_s,
         c.gpu_ridge_flop_per_byte,
-        c.p_to_e_compute_ratio,
+        c.p_to_e_compute_ratio
+            .map_or_else(|| "n/a".to_owned(), |r| format!("{r:.2}x")),
     );
     let _ = writeln!(
         out,
@@ -860,23 +902,24 @@ pub fn render_simulation(report: &SimulationReport, format: SimulateFormat) -> R
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "Workgroup sweep ({}-wide SIMDgroup, convolve_h r={MAX_SHARED_CONVOLVE_RADIUS}):",
+        "Workgroup sweep ({}-wide SIMDgroup, convolve_h / convolve_v r={MAX_SHARED_CONVOLVE_RADIUS}; transpose [wx,wy]->[wy,wx] for symmetric convolve_v):",
         s.gpu_simdgroup_width
     );
     let _ = writeln!(
         out,
-        "| WG | Threads | SIMDgroups | Shared B | Fits Budget | Conv WG/core (Occ) | PW Occ | Profile |"
+        "| WG | Threads | SIMDgroups | ConvH B | ConvV B | Fits H | ConvH WG/core (Occ) | ConvV WG/core (Occ) | PW Occ | Profile |"
     );
-    let _ = writeln!(out, "|---|---:|---:|---:|---|---:|---:|---|");
+    let _ = writeln!(out, "|---|---:|---:|---:|---:|---|---:|---:|---:|---|");
     for wp in &report.workgroup_sweep {
         let _ = writeln!(
             out,
-            "| {}x{} | {} | {} | {} | {} | {} ({:.1}%) | {:.1}% | {} |",
+            "| {}x{} | {} | {} | {} | {} | {} | {} ({:.1}%) | {} ({:.1}%) | {:.1}% | {} |",
             wp.workgroup_2d[0],
             wp.workgroup_2d[1],
             wp.invocations,
             wp.simdgroups_per_workgroup,
             wp.convolve_r20_shared_bytes,
+            wp.convolve_v_r20_shared_bytes,
             if wp.fits_profile_storage_budget {
                 "yes"
             } else if wp.fits_hardware_storage_limit {
@@ -886,6 +929,8 @@ pub fn render_simulation(report: &SimulationReport, format: SimulateFormat) -> R
             },
             wp.max_workgroups_per_core_convolve,
             wp.occupancy_convolve_pct,
+            wp.max_workgroups_per_core_convolve_v,
+            wp.occupancy_convolve_v_pct,
             wp.occupancy_pointwise_pct,
             if wp.matches_profile_workgroup {
                 "selected"
@@ -931,7 +976,30 @@ mod tests {
                 .find(|w| w.workgroup_2d == [16, 16])
                 .unwrap();
             assert_eq!(wg16.convolve_r20_shared_bytes, 14_500);
+            assert_eq!(wg16.convolve_v_r20_shared_bytes, 14_500);
             assert!(wg16.fits_profile_storage_budget);
+            // Transposed 8x32 convolve_v mirrors 32x8 convolve_h (9,380 B).
+            let wg32x8 = rep
+                .workgroup_sweep
+                .iter()
+                .find(|w| w.workgroup_2d == [32, 8])
+                .unwrap();
+            let wg8x32 = rep
+                .workgroup_sweep
+                .iter()
+                .find(|w| w.workgroup_2d == [8, 32])
+                .unwrap();
+            assert_eq!(wg32x8.convolve_r20_shared_bytes, 9_380);
+            assert_eq!(wg32x8.convolve_v_transposed_workgroup_2d, [8, 32]);
+            assert_eq!(
+                wg8x32.convolve_v_r20_shared_bytes,
+                wg32x8.convolve_r20_shared_bytes
+            );
+            assert_eq!(
+                wg8x32.occupancy_convolve_v_pct,
+                wg32x8.occupancy_convolve_pct
+            );
+            assert!(wg32x8.convolve_v_r20_shared_bytes > wg32x8.convolve_r20_shared_bytes);
             // Every tile edge >= 32 (512 B row) aligns to the 128 B cacheline.
             assert!(rep.tile_sweep.iter().all(|t| t.cacheline_aligned));
             // Static barrier exhibits E-core straggler slowdown vs P-only on hybrid chips.
@@ -942,9 +1010,12 @@ mod tests {
                 .unwrap();
             let all = rep.thread_scaling.last().unwrap();
             if rep.spec.capabilities.topology.efficiency_cores > 0 {
+                assert!(rep.ceilings.p_to_e_compute_ratio.is_some_and(|r| r > 1.0));
                 assert!(all.e_threads > 0);
                 assert!(all.static_barrier_ms > p_only.static_barrier_ms);
             } else {
+                assert_eq!(rep.ceilings.p_to_e_compute_ratio, None);
+                assert_eq!(rep.ceilings.e_core_fp32_gflops, 0.0);
                 assert_eq!(all.e_threads, 0);
                 assert_eq!(all.threads, p_only.threads);
             }

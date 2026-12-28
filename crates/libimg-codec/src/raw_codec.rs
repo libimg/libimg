@@ -83,7 +83,7 @@ fn decode_camera_raw_with_resolver_preflighted<'a>(
             Some(0),
         ));
     }
-    let raw = libimg_raw::decode_camera_raw(src, budget)?;
+    let raw = libimg_raw::decode_camera_raw_with_simd(src, budget, simd_enabled)?;
     let fallback = resolve(&raw.metadata);
     let params = DevelopParams::from_camera_raw_metadata(&raw.metadata, fallback)?;
     let (mut spec, caps, data) =

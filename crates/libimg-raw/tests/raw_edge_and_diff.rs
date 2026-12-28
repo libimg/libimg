@@ -1967,6 +1967,8 @@ mod m6_rcd_xtrans_and_cameras {
                     as_shot_neutral: None,
                     color_matrix_1: None,
                     calibration_illuminant1: None,
+                    active_area: None,
+                    default_crop: None,
                     estimated_live_bytes: 128,
                     metadata_bytes: 0,
                     frames: 1,

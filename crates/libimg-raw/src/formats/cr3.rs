@@ -477,6 +477,8 @@ pub(super) fn inspect(
         as_shot_neutral: state.meta.as_shot_neutral,
         color_matrix_1: state.meta.color_matrix_1,
         calibration_illuminant1: state.meta.calibration_illuminant1,
+        active_area: None,
+        default_crop: None,
         estimated_live_bytes: out_bytes,
         metadata_bytes,
         frames: 1,

@@ -39,10 +39,12 @@ pub use dng_opcodes::{
     apply_opcode_list_rgba_f32, encode_opcode_list, parse_opcode_list, validate_opcode_list_header,
 };
 pub use formats::{
-    CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, decode_camera_raw,
-    decode_camera_raw_roi_source, decode_camera_raw_source, has_non_tiff_camera_raw_magic,
+    CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, RawBandExecutor,
+    RawBandTask, arw_to_dng, arw_to_dng_with_options, decode_camera_raw,
+    decode_camera_raw_roi_source, decode_camera_raw_source, decode_camera_raw_source_with_bands,
+    decode_camera_raw_source_with_simd, decode_camera_raw_with_simd, has_non_tiff_camera_raw_magic,
     looks_like_camera_raw, may_be_camera_raw_prefix, preflight_camera_raw_prefix,
-    preflight_camera_raw_source, sniff_camera_raw,
+    preflight_camera_raw_source, raw_mosaic_to_dng, raw_to_dng_with_options, sniff_camera_raw,
 };
 pub use smartraw::{
     HighlightRecoveryMode, HighlightRecoveryParams, RawDenoiseParams, RawToneMap, SmartRawOptions,

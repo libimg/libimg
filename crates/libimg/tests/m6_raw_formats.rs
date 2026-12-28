@@ -12,8 +12,9 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use libimg::{
-    CodecFormat, ContainerKind, ImgContext, decode_camera_raw as facade_decode_camera_raw,
-    decode_camera_raw_with_registry, develop_camera_raw,
+    CodecFormat, ContainerKind, ImgContext, SequentialExecutor,
+    decode_camera_raw as facade_decode_camera_raw, decode_camera_raw_with_registry,
+    develop_camera_raw,
 };
 use libimg_codec::{
     PREFLIGHT_HEADER_WINDOW, check_container_prefix_preflight, check_container_preflight,
@@ -26,9 +27,12 @@ use libimg_core::{
 use libimg_io::{ByteSource, MeteredSource, SliceSource, StreamSource};
 use libimg_raw::{
     CameraProfile, CameraRawFormat, CameraRegistry, DemosaicAlgorithm, DevelopParams,
-    RawMosaicBuffer, RawPackFormat, XTransPattern, bayer_channel_at, decode_camera_raw,
-    decode_camera_raw_source, looks_like_camera_raw, may_be_camera_raw_prefix, pack_raw_bayer,
-    preflight_camera_raw_prefix, preflight_camera_raw_source, sniff_camera_raw,
+    DngCompression, DngWriteOptions, RawBandTask, RawMosaicBuffer, RawPackFormat, XTransPattern,
+    arw_to_dng, arw_to_dng_with_options, bayer_channel_at, decode_camera_raw,
+    decode_camera_raw_roi_source, decode_camera_raw_source, decode_camera_raw_source_with_bands,
+    decode_camera_raw_with_simd, decode_dng, looks_like_camera_raw, may_be_camera_raw_prefix,
+    pack_raw_bayer, preflight_camera_raw_prefix, preflight_camera_raw_source, raw_mosaic_to_dng,
+    raw_to_dng_with_options, shift_bayer_pattern, sniff_camera_raw,
 };
 use libimg_test::generators::SplitMix64;
 
@@ -1860,6 +1864,1113 @@ fn arw_adversarial_blocks_widths_curves_and_unsupported() {
     );
     assert!(matches!(
         decode_camera_raw(&alt, &budget),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+}
+
+fn sr2_crypt_test(buf: &mut [u8], mut key: u32) {
+    let mut pad = [0u32; 128];
+    for slot in &mut pad[..4] {
+        key = key.wrapping_mul(48_828_125).wrapping_add(1);
+        *slot = key;
+    }
+    pad[3] = (pad[3] << 1) | ((pad[0] ^ pad[2]) >> 31);
+    for p in 4..127 {
+        pad[p] = ((pad[p - 4] ^ pad[p - 2]) << 1) | ((pad[p - 3] ^ pad[p - 1]) >> 31);
+    }
+    let (words, _) = buf.as_chunks_mut::<4>();
+    for (p, chunk) in (127usize..).zip(words.iter_mut()) {
+        let w = pad[(p + 1) & 127] ^ pad[(p + 65) & 127];
+        pad[p & 127] = w;
+        *chunk = (u32::from_be_bytes(*chunk) ^ w).to_be_bytes();
+    }
+}
+
+fn append_encrypted_sr2_ifd(
+    buf: &mut Vec<u8>,
+    tags: &[Tag],
+    key: Option<u32>,
+    self_cycle: bool,
+) -> (u32, u32) {
+    let start = buf.len() as u32;
+    let (_, next_pos) = append_ifd(buf, tags, false, 0);
+    if self_cycle {
+        set_u32(buf, next_pos, start, false);
+    }
+    while !(buf.len() - start as usize).is_multiple_of(4) {
+        buf.push(0);
+    }
+    let end = buf.len();
+    if let Some(k) = key {
+        sr2_crypt_test(&mut buf[start as usize..end], k);
+    }
+    (start, (end - start as usize) as u32)
+}
+
+fn build_arw2_payload(w: u32, h: u32, seed: u64) -> Vec<u8> {
+    let mut rng = SplitMix64::new(seed);
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for _ in 0..((w / 32) * h * 2) {
+        let span = [0u16, 60, 200, 450, 900, 2000][(rng.next_u64() % 6) as usize];
+        let base = (rng.next_u64() as u16) % (2048 - span);
+        let vals = core::array::from_fn(|i| base + ((u32::from(span) * i as u32) / 15) as u16);
+        let (blk, _) = encode_arw2_block(vals);
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+fn build_arw_with_ifd0_extra(
+    buf: &mut Vec<u8>,
+    w: u32,
+    h: u32,
+    strip_off: u32,
+    strip_len: u32,
+    extra_ifd0: &[Tag],
+) {
+    let (sub_off, _) = append_ifd(
+        buf,
+        &[
+            t_long(254, 0, false),
+            t_long(256, w, false),
+            t_long(257, h, false),
+            t_short(258, 8, false),
+            t_short(259, 32767, false),
+            t_short(262, 32803, false),
+            t_long(273, strip_off, false),
+            t_long(278, h, false),
+            t_long(279, strip_len, false),
+        ],
+        false,
+        0,
+    );
+    let mut ifd0 = vec![
+        t_ascii(271, "SONY"),
+        t_ascii(272, "ILCE-7M3"),
+        t_long(330, sub_off, false),
+    ];
+    ifd0.extend_from_slice(extra_ifd0);
+    let (ifd0_off, _) = append_ifd(buf, &ifd0, false, 0);
+    set_u32(buf, 4, ifd0_off, false);
+}
+
+#[test]
+fn arw_sr2_subifd_decryption_and_makernote_metadata() {
+    let budget = ResourceBudget::default();
+    let (w, h) = (32u32, 8u32);
+    // Flat val11 = 300 blocks so SonyToneCurve [512, 1024, 2048, 3072] maps 300 -> 688.
+    let flat_blk = (300u128 | (300u128 << 11) | (2u128 << 22) | (2u128 << 26)).to_le_bytes();
+    let payload: Vec<u8> = flat_blk.repeat((w * h / 16) as usize);
+
+    // 1. Encrypted SR2SubIFD via 0xC634 SR2Private IFD (SonyRawFileType=5 + ActiveArea + SonyCrop).
+    let key = 0x5A17_C3E9u32;
+    let mut buf = new_tiff_header(false, 42);
+    let strip_off = buf.len() as u32;
+    buf.extend_from_slice(&payload);
+    let (sr2_off, sr2_len) = append_encrypted_sr2_ifd(
+        &mut buf,
+        &[
+            t_short(0x7000, 5, false),
+            t_shorts(0x7010, &[512, 1024, 2048, 3072], false),
+            t_shorts(0x7310, &[512, 513, 514, 515], false),
+            t_sshorts(0x7313, &[2048, 1024, 1024, 1536], false),
+            t_longs(0x74C7, &[4, 2], false),
+            t_longs(0x74C8, &[20, 4], false),
+            t_sshorts(
+                0x7800,
+                &[1024, -256, 0, -128, 1280, -128, 0, -256, 1024],
+                false,
+            ),
+            t_shorts(0x787F, &[15360, 15360, 15360], false),
+            t_longs(50829, &[1, 2, 7, 30], false),
+        ],
+        Some(key),
+        false,
+    );
+    let (priv_off, _) = append_ifd(
+        &mut buf,
+        &[
+            t_long(0x7200, sr2_off, false),
+            t_long(0x7201, sr2_len, false),
+            t_long(0x7221, key, false),
+        ],
+        false,
+        0,
+    );
+    build_arw_with_ifd0_extra(
+        &mut buf,
+        w,
+        h,
+        strip_off,
+        payload.len() as u32,
+        &[t_long(0xC634, priv_off, false)],
+    );
+    let raw = decode_camera_raw(&buf, &budget).unwrap();
+    assert_eq!(raw.metadata.format, CameraRawFormat::Arw);
+    assert!(raw.mosaic.samples.iter().all(|&v| v == 688));
+    assert_eq!(raw.metadata.black_level, Some([512.0, 513.0, 514.0, 515.0]));
+    assert_eq!(raw.metadata.white_level, Some([15360.0; 4]));
+    let wb = raw.metadata.as_shot_neutral.unwrap();
+    assert!((wb[0] - 0.5).abs() < 1e-6 && wb[1] == 1.0 && (wb[2] - 2.0 / 3.0).abs() < 1e-6);
+    assert_eq!(
+        raw.metadata.color_matrix_1,
+        Some([[1.0, -0.25, 0.0], [-0.125, 1.25, -0.125], [0.0, -0.25, 1.0],])
+    );
+    assert_eq!(raw.metadata.active_area, Some([1, 2, 7, 30]));
+    // SonyCrop [4, 2, 20, 4] converted relative to ActiveArea origin (left=2, top=1).
+    assert_eq!(raw.metadata.default_crop, Some([2, 1, 20, 4]));
+
+    // 2. Encrypted SR2SubIFD via ExifIFD (0x8769) with 4-byte UNDEFINED key and RATIONAL DefaultCrop,
+    //    plus plaintext SR2SubIFD when 0x7221 is absent.
+    for maybe_key in [Some(0x0000_0000u32), Some(0xDEAD_BEEFu32), None] {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let (off, len) = append_encrypted_sr2_ifd(
+            &mut b,
+            &[
+                t_shorts(0x7310, &[256, 256, 256, 256], false),
+                t_rationals(50719, &[(4, 2), (3, 3)], false),
+                t_rationals(50720, &[(24, 1), (6, 1)], false),
+            ],
+            maybe_key,
+            false,
+        );
+        let mut exif_tags = vec![
+            t_long(0x7200, off, false),
+            t_long(0x7201, len, false),
+            t_undef(0x927C, b"OPAQUE_NON_SONY_MN"),
+        ];
+        if let Some(k) = maybe_key {
+            exif_tags.push(t_undef(0x7221, &k.to_le_bytes()));
+        }
+        let (exif_off, _) = append_ifd(&mut b, &exif_tags, false, 0);
+        build_arw_with_ifd0_extra(
+            &mut b,
+            w,
+            h,
+            so,
+            payload.len() as u32,
+            &[t_long(0x8769, exif_off, false)],
+        );
+        let r = decode_camera_raw(&b, &budget).unwrap();
+        assert_eq!(r.metadata.black_level, Some([256.0; 4]));
+        assert_eq!(r.metadata.default_crop, Some([2, 1, 24, 6]));
+    }
+
+    // 3. Sony Alpha MakerNote (0x927C) with "SONY DSC \0\0\0" and "SONY CAM \0\0\0" headers
+    //    holding file-relative tags and pointing to an encrypted SR2SubIFD.
+    for hdr in [b"SONY DSC \0\0\0", b"SONY CAM \0\0\0"] {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let (sr2_o, sr2_l) = append_encrypted_sr2_ifd(
+            &mut b,
+            &[t_shorts(0x787F, &[15000, 15200, 15100], false)],
+            Some(0x1357_9BDF),
+            false,
+        );
+        // Reserve 1-entry ExifIFD (2 + 12 + 4 = 18 bytes) so MakerNote starts at exact `mn_off`.
+        let exif_off = b.len();
+        b.resize(exif_off + 18, 0);
+        let mn_off = b.len();
+        b.extend_from_slice(hdr);
+        append_ifd(
+            &mut b,
+            &[
+                t_long(0x7200, sr2_o, false),
+                t_long(0x7201, sr2_l, false),
+                t_long(0x7221, 0x1357_9BDF, false),
+                t_shorts(0x7310, &[128, 129, 130, 131], false),
+            ],
+            false,
+            0,
+        );
+        let mn_len = (b.len() - mn_off) as u32;
+        b[exif_off..exif_off + 2].copy_from_slice(&1u16.to_le_bytes());
+        b[exif_off + 2..exif_off + 4].copy_from_slice(&0x927Cu16.to_le_bytes());
+        b[exif_off + 4..exif_off + 6].copy_from_slice(&7u16.to_le_bytes());
+        set_u32(&mut b, exif_off + 6, mn_len, false);
+        set_u32(&mut b, exif_off + 10, mn_off as u32, false);
+        build_arw_with_ifd0_extra(
+            &mut b,
+            w,
+            h,
+            so,
+            payload.len() as u32,
+            &[t_long(0x8769, exif_off as u32, false)],
+        );
+        let r = decode_camera_raw(&b, &budget).unwrap();
+        assert_eq!(r.metadata.black_level, Some([128.0, 129.0, 130.0, 131.0]));
+        assert_eq!(
+            r.metadata.white_level,
+            Some([15000.0, 15200.0, 15200.0, 15100.0])
+        );
+    }
+
+    // 4. SonyRawFileType 6 (ARW6) and 7 inside encrypted SR2SubIFD -> UnsupportedFeature.
+    for bad_type in [6u16, 7u16] {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let (off, len) = append_encrypted_sr2_ifd(
+            &mut b,
+            &[t_short(0x7000, bad_type, false)],
+            Some(0x42),
+            false,
+        );
+        build_arw_with_ifd0_extra(
+            &mut b,
+            w,
+            h,
+            so,
+            payload.len() as u32,
+            &[
+                t_long(0x7200, off, false),
+                t_long(0x7201, len, false),
+                t_long(0x7221, 0x42, false),
+            ],
+        );
+        assert!(matches!(
+            decode_camera_raw(&b, &budget),
+            Err(ImgError::UnsupportedFeature { .. })
+        ));
+    }
+}
+
+#[test]
+fn arw_sr2_subifd_adversarial_bounds_keys_and_cycles() {
+    let budget = ResourceBudget::default();
+    let payload = [0u8; 32];
+    let mk_with_extra = |extra: Vec<Tag>| {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        build_arw_with_ifd0_extra(&mut b, 32, 1, so, 32, &extra);
+        b
+    };
+
+    // Orphan tags, header overlap, length < 6, truncated/OOB, and offset+length overflow.
+    for extra in [
+        vec![t_long(0x7200, 16, false)],
+        vec![t_long(0x7201, 16, false)],
+        vec![t_long(0x7200, 4, false), t_long(0x7201, 16, false)],
+        vec![t_long(0x7200, 8, false), t_long(0x7201, 4, false)],
+        vec![t_long(0x7200, 8, false), t_long(0x7201, 100_000, false)],
+        vec![t_long(0x7200, u32::MAX, false), t_long(0x7201, 64, false)],
+        // 0x7221 key len != 4 or wrong TIFF type.
+        vec![t_bytes(0x7221, &[])],
+        vec![t_bytes(0x7221, &[1, 2])],
+        vec![t_bytes(0x7221, &[1, 2, 3])],
+        vec![t_bytes(0x7221, &[1, 2, 3, 4, 5])],
+        vec![t_undef(0x7221, &[0; 8])],
+        vec![t_longs(0x7221, &[1, 2], false)],
+        vec![t_short(0x7221, 1, false)],
+        // Invalid ActiveArea / DefaultCrop / SonyCrop.
+        vec![t_longs(50829, &[0, 0, 0, 16], false)],
+        vec![t_longs(50829, &[0, 0, 2, 32], false)],
+        vec![t_longs(50719, &[0, 0], false)],
+        vec![
+            t_longs(50719, &[0, 0], false),
+            t_longs(50720, &[0, 1], false),
+        ],
+        vec![
+            t_longs(50719, &[30, 0], false),
+            t_longs(50720, &[4, 1], false),
+        ],
+        vec![t_longs(0x74C7, &[0, 0], false)],
+        vec![
+            t_longs(50829, &[0, 4, 1, 28], false),
+            t_longs(0x74C7, &[2, 0], false),
+            t_longs(0x74C8, &[10, 1], false),
+        ],
+    ] {
+        assert!(decode_camera_raw(&mk_with_extra(extra), &budget).is_err());
+    }
+
+    // Wrong keys and truncated SR2SubIFD (< declared 0x7201 length) never panic.
+    let key = 0xCAFE_BABEu32;
+    for bad_key in [
+        0u32,
+        1,
+        key ^ 1,
+        key ^ 0x8000_0000,
+        0x1111_2222,
+        0x9999_8888,
+        u32::MAX,
+    ] {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let (off, len) = append_encrypted_sr2_ifd(
+            &mut b,
+            &[t_shorts(0x7310, &[10, 20, 30, 40], false)],
+            Some(key),
+            false,
+        );
+        build_arw_with_ifd0_extra(
+            &mut b,
+            32,
+            1,
+            so,
+            32,
+            &[
+                t_long(0x7200, off, false),
+                t_long(0x7201, len, false),
+                t_long(0x7221, bad_key, false),
+            ],
+        );
+        assert!(decode_camera_raw(&b, &budget).is_err());
+    }
+
+    // SR2SubIFD out-of-line tag escaping before/after the encrypted window.
+    for escape_off in [8u32, 0x0001_0000u32] {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let sr2_off = b.len();
+        append_ifd(&mut b, &[t_shorts(0x7310, &[1, 2, 3, 4], false)], false, 0);
+        set_u32(&mut b, sr2_off + 2 + 8, escape_off, false);
+        let sr2_len = (b.len() - sr2_off) as u32;
+        build_arw_with_ifd0_extra(
+            &mut b,
+            32,
+            1,
+            so,
+            32,
+            &[
+                t_long(0x7200, sr2_off as u32, false),
+                t_long(0x7201, sr2_len, false),
+            ],
+        );
+        assert!(decode_camera_raw(&b, &budget).is_err());
+    }
+
+    // Cyclic SR2SubIFD: self-loop next_ifd, nested 0x7200, and SR2Private self-loop / alias.
+    {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let (off, len) =
+            append_encrypted_sr2_ifd(&mut b, &[t_short(0x7000, 2, false)], Some(0x77), true);
+        build_arw_with_ifd0_extra(
+            &mut b,
+            32,
+            1,
+            so,
+            32,
+            &[
+                t_long(0x7200, off, false),
+                t_long(0x7201, len, false),
+                t_long(0x7221, 0x77, false),
+            ],
+        );
+        assert!(decode_camera_raw(&b, &budget).is_err());
+    }
+    {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let (off, len) = append_encrypted_sr2_ifd(
+            &mut b,
+            &[t_long(0x7200, 8, false), t_long(0x7201, 16, false)],
+            Some(0x88),
+            false,
+        );
+        build_arw_with_ifd0_extra(
+            &mut b,
+            32,
+            1,
+            so,
+            32,
+            &[
+                t_long(0x7200, off, false),
+                t_long(0x7201, len, false),
+                t_long(0x7221, 0x88, false),
+            ],
+        );
+        assert!(decode_camera_raw(&b, &budget).is_err());
+    }
+    {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let priv_off = b.len() as u32;
+        let (_, next_pos) = append_ifd(&mut b, &[t_short(0x7000, 2, false)], false, 0);
+        set_u32(&mut b, next_pos, priv_off, false);
+        build_arw_with_ifd0_extra(&mut b, 32, 1, so, 32, &[t_long(0xC634, priv_off, false)]);
+        assert!(decode_camera_raw(&b, &budget).is_err());
+    }
+    {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let priv_off = b.len() as u32;
+        append_ifd(
+            &mut b,
+            &[t_long(0x7200, priv_off, false), t_long(0x7201, 30, false)],
+            false,
+            0,
+        );
+        build_arw_with_ifd0_extra(&mut b, 32, 1, so, 32, &[t_long(0xC634, priv_off, false)]);
+        assert!(decode_camera_raw(&b, &budget).is_err());
+    }
+
+    // ResourceBudget: max_metadata_bytes blocks reading oversized SR2SubIFD; max_ifd_entries caps it.
+    {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let (off, len) = append_encrypted_sr2_ifd(
+            &mut b,
+            &[
+                t_shorts(0x7310, &[1, 2, 3, 4], false),
+                t_undef(0x7900, &[0x55; 4096]),
+            ],
+            Some(0x99),
+            false,
+        );
+        build_arw_with_ifd0_extra(
+            &mut b,
+            32,
+            1,
+            so,
+            32,
+            &[
+                t_long(0x7200, off, false),
+                t_long(0x7201, len, false),
+                t_long(0x7221, 0x99, false),
+            ],
+        );
+        let tight_meta = ResourceBudget {
+            max_metadata_bytes: 512,
+            ..ResourceBudget::default()
+        };
+        let metered = MeteredSource::new(SliceSource::new(&b));
+        assert!(matches!(
+            decode_camera_raw_source(&metered, &tight_meta),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::MetadataBytes,
+                ..
+            })
+        ));
+        assert!(metered.meter().bytes_read() < 1024);
+
+        let tight_entries = ResourceBudget {
+            max_ifd_entries: 15,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            decode_camera_raw(&b, &tight_entries),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::IfdEntries,
+                ..
+            })
+        ));
+    }
+
+    // Tiled ARW: TileWidth/TileLength == 0, exceeding budget, and odd-offset overflow.
+    for (tw, th, off, cnt) in [
+        (0u32, 4u32, 8u32, 16u32),
+        (4, 0, 8, 16),
+        (100_000, 4, 8, 16),
+        (4, 4, u32::MAX - 2, 32),
+    ] {
+        let mut b = new_tiff_header(false, 42);
+        b.extend_from_slice(&[0u8; 32]);
+        let (ifd_off, _) = append_ifd(
+            &mut b,
+            &[
+                t_long(256, 4, false),
+                t_long(257, 4, false),
+                t_short(258, 14, false),
+                t_short(259, 1, false),
+                t_short(262, 32803, false),
+                t_ascii(271, "SONY"),
+                t_long(322, tw, false),
+                t_long(323, th, false),
+                t_long(324, off, false),
+                t_long(325, cnt, false),
+            ],
+            false,
+            0,
+        );
+        set_u32(&mut b, 4, ifd_off, false);
+        assert!(decode_camera_raw(&b, &budget).is_err());
+    }
+}
+
+fn build_tiled_arw<F: Fn(&[u16], u32, u32) -> Vec<u8>>(
+    full: &[u16],
+    dims: (u32, u32, u32, u32),
+    bps: u16,
+    compression: u16,
+    sony_raw_type: Option<u16>,
+    encode_tile: F,
+) -> (Vec<u8>, Vec<u32>) {
+    let (w, h, tw, th) = dims;
+    let cols = w.div_ceil(tw);
+    let rows = h.div_ceil(th);
+    let mut buf = new_tiff_header(false, 42);
+    let mut offs = Vec::new();
+    let mut cnts = Vec::new();
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let mut tile = vec![0u16; (tw * th) as usize];
+            for y in 0..th {
+                for x in 0..tw {
+                    let (gx, gy) = (tx * tw + x, ty * th + y);
+                    if gx < w && gy < h {
+                        tile[(y * tw + x) as usize] = full[(gy * w + gx) as usize];
+                    }
+                }
+            }
+            let enc = encode_tile(&tile, tw, th);
+            offs.push(buf.len() as u32);
+            cnts.push(enc.len() as u32);
+            buf.extend_from_slice(&enc);
+        }
+    }
+    let mut tags = vec![
+        t_long(256, w, false),
+        t_long(257, h, false),
+        t_short(258, bps, false),
+        t_short(259, compression, false),
+        t_short(262, 32803, false),
+        t_ascii(271, "SONY"),
+        t_long(322, tw, false),
+        t_long(323, th, false),
+        t_longs(324, &offs, false),
+        t_longs(325, &cnts, false),
+    ];
+    if let Some(srt) = sony_raw_type {
+        tags.push(t_short(0x7000, srt, false));
+    }
+    let (ifd_off, _) = append_ifd(&mut buf, &tags, false, 0);
+    set_u32(&mut buf, 4, ifd_off, false);
+    (buf, cnts)
+}
+
+#[test]
+fn arw_tiled_and_stripped_seekable_roi_and_cfa_shift() {
+    let budget = ResourceBudget::default();
+    let (w, h, tw, th) = (22u32, 14u32, 6u32, 5u32); // 4x3 grid with edge clipping
+    let full14 = make_ramp(w, h, 14, 0xA18_0001);
+    let full12 = make_ramp(w, h, 12, 0xA18_0002);
+
+    let cases = vec![
+        {
+            let (b, c) = build_tiled_arw(&full14, (w, h, tw, th), 14, 7, None, |t, tw, th| {
+                encode_ljpeg(t, tw, th, 14, 2)
+            });
+            ("ljpeg_c7", &full14, b, c)
+        },
+        {
+            let (b, c) =
+                build_tiled_arw(&full14, (w, h, tw, th), 8, 32767, Some(3), |t, tw, th| {
+                    encode_ljpeg(t, tw, th, 14, 2)
+                });
+            ("ljpeg_srt3", &full14, b, c)
+        },
+        {
+            let (b, c) =
+                build_tiled_arw(&full14, (w, h, tw, th), 14, 32767, Some(4), |t, tw, th| {
+                    encode_ljpeg(t, tw, th, 14, 2)
+                });
+            ("ljpeg_srt4", &full14, b, c)
+        },
+        {
+            let (b, c) = build_tiled_arw(&full14, (w, h, tw, th), 14, 1, None, |t, tw, th| {
+                pack_bayer_samples(tw, th, 14, t, RawPackFormat::Unpacked16Le { bit_depth: 14 })
+            });
+            ("uncomp_c1", &full14, b, c)
+        },
+        {
+            let (b, c) =
+                build_tiled_arw(&full14, (w, h, tw, th), 16, 32767, Some(0), |t, tw, th| {
+                    pack_bayer_samples(tw, th, 14, t, RawPackFormat::Unpacked16Le { bit_depth: 14 })
+                });
+            ("uncomp_srt0", &full14, b, c)
+        },
+        {
+            let (b, c) = build_tiled_arw(&full12, (w, h, tw, th), 12, 32769, None, |t, tw, th| {
+                pack_bayer_samples(tw, th, 12, t, RawPackFormat::Packed12Le)
+            });
+            ("packed12_le", &full12, b, c)
+        },
+        {
+            let (b, c) = build_tiled_arw(&full14, (w, h, tw, th), 14, 32769, None, |t, tw, th| {
+                pack_bayer_samples(tw, th, 14, t, RawPackFormat::Packed14Le)
+            });
+            ("packed14_le", &full14, b, c)
+        },
+    ];
+
+    let rois = [
+        (0u32, 0u32, 4u32, 4u32), // even, even (single tile 0,0)
+        (7, 6, 4, 3),             // odd, even (single tile 1,1)
+        (6, 7, 3, 2),             // even, odd (single tile 1,1)
+        (7, 7, 3, 2),             // odd, odd (single tile 1,1)
+        (5, 3, 9, 8),             // cross-tile (3x3 tiles)
+        (19, 11, 3, 3),           // edge-clipped bottom-right (single tile 3,2)
+        (0, 0, w, h),             // full image
+    ];
+
+    for (label, expected, bytes, tile_cnts) in &cases {
+        let full_m = MeteredSource::new(SliceSource::new(bytes));
+        let full_img = decode_camera_raw_source(&full_m, &budget).unwrap();
+        let full_read = full_m.meter().bytes_read();
+        assert_eq!(&full_img.mosaic.samples, *expected, "{label}");
+        assert!(full_img.mosaic.capabilities.supports_roi, "{label}");
+        assert_eq!(
+            full_img.mosaic.capabilities.seek_tier,
+            SeekTier::TierATile2D
+        );
+        assert_eq!(full_img.mosaic.capabilities.tile_grid, Some((4, 3)));
+
+        let total_tiles: u64 = tile_cnts.iter().map(|&c| u64::from(c)).sum();
+        for &(rx, ry, rw, rh) in &rois {
+            let roi_m = MeteredSource::new(SliceSource::new(bytes));
+            let roi = decode_camera_raw_roi_source(&roi_m, (rx, ry, rw, rh), &budget).unwrap();
+            let roi_read = roi_m.meter().bytes_read();
+            assert_eq!(
+                roi.pattern().unwrap(),
+                shift_bayer_pattern(CfaPattern::Rggb, rx, ry).unwrap(),
+                "{label} ({rx},{ry})"
+            );
+            let mut want = Vec::with_capacity((rw * rh) as usize);
+            for y in ry..ry + rh {
+                let off = (y * w + rx) as usize;
+                want.extend_from_slice(&expected[off..off + rw as usize]);
+            }
+            assert_eq!(roi.samples, want, "{label} ({rx},{ry},{rw},{rh})");
+
+            let (tx0, tx1) = (rx / tw, (rx + rw - 1) / tw);
+            let (ty0, ty1) = (ry / th, (ry + rh - 1) / th);
+            let mut hit_bytes = 0u64;
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    hit_bytes += u64::from(tile_cnts[(ty * 4 + tx) as usize]);
+                }
+            }
+            assert_eq!(
+                full_read - roi_read,
+                total_tiles - hit_bytes,
+                "{label} exact skipped tile bytes for ({rx},{ry},{rw},{rh})"
+            );
+            if hit_bytes < total_tiles {
+                assert!(roi_read < full_read);
+                let tight = ResourceBudget {
+                    max_bytes_read: roi_read,
+                    ..ResourceBudget::default()
+                };
+                assert!(
+                    decode_camera_raw_roi_source(
+                        &SliceSource::new(bytes),
+                        (rx, ry, rw, rh),
+                        &tight
+                    )
+                    .is_ok()
+                );
+                assert!(decode_camera_raw_source(&SliceSource::new(bytes), &tight).is_err());
+            }
+        }
+    }
+
+    // Multi-strip ARW2 ROI (64x16, 4 strips of 4 rows) crossing 32-px group boundary + tone curve.
+    let (aw, ah, rps) = (64u32, 16u32, 4u32);
+    let payload = build_arw2_payload(aw, ah, 0xA18_2222);
+    let mut arw = new_tiff_header(false, 42);
+    let mut offs = Vec::new();
+    let mut cnts = Vec::new();
+    for s in 0..4usize {
+        let chunk = &payload[s * 256..(s + 1) * 256];
+        offs.push(arw.len() as u32);
+        cnts.push(chunk.len() as u32);
+        arw.extend_from_slice(chunk);
+    }
+    let (ifd_off, _) = append_ifd(
+        &mut arw,
+        &[
+            t_long(256, aw, false),
+            t_long(257, ah, false),
+            t_short(258, 8, false),
+            t_short(259, 32767, false),
+            t_longs(273, &offs, false),
+            t_long(278, rps, false),
+            t_longs(279, &cnts, false),
+            t_shorts(0x7010, &[512, 1024, 2048, 3072], false),
+        ],
+        false,
+        0,
+    );
+    set_u32(&mut arw, 4, ifd_off, false);
+    let fm = MeteredSource::new(SliceSource::new(&arw));
+    let full = decode_camera_raw_source(&fm, &budget).unwrap();
+    let rm = MeteredSource::new(SliceSource::new(&arw));
+    let roi = decode_camera_raw_roi_source(&rm, (17, 5, 31, 3), &budget).unwrap();
+    assert_eq!(roi.pattern().unwrap(), CfaPattern::Bggr);
+    assert_eq!(fm.meter().bytes_read() - rm.meter().bytes_read(), 3 * 256);
+    for dy in 0..3usize {
+        let src_off = (5 + dy) * aw as usize + 17;
+        assert_eq!(
+            &roi.samples[dy * 31..(dy + 1) * 31],
+            &full.mosaic.samples[src_off..src_off + 31]
+        );
+    }
+    for bad in [
+        (0, 0, 0, 1),
+        (0, 0, 1, 0),
+        (u32::MAX, 0, 2, 1),
+        (60, 0, 5, 1),
+        (0, 15, 1, 2),
+    ] {
+        assert!(decode_camera_raw_roi_source(&SliceSource::new(&arw), bad, &budget).is_err());
+    }
+}
+
+#[test]
+fn arw_simd_and_parallel_executor_parity() {
+    let budget = ResourceBudget::default();
+    let (w, h) = (64u32, 64u32);
+    let payload = build_arw2_payload(w, h, 0xA18_514D);
+    let lut: Vec<u16> = (0..2048u16).map(|i| (i * 7 + 3) & 0x3FFF).collect();
+
+    for extra in [
+        vec![],
+        vec![t_shorts(0x7010, &[512, 1024, 2048, 3072], false)],
+        vec![t_shorts(50712, &lut, false)],
+    ] {
+        let mut tags = vec![
+            t_long(256, w, false),
+            t_long(257, h, false),
+            t_short(258, 8, false),
+            t_short(259, 32767, false),
+            t_ascii(271, "SONY"),
+            t_long(279, payload.len() as u32, false),
+        ];
+        tags.extend(extra);
+        let arw = build_single_ifd_tiff(false, 42, None, tags, 273, &payload);
+        let safe = decode_camera_raw_with_simd(&arw, &budget, false).unwrap();
+        let simd = decode_camera_raw_with_simd(&arw, &budget, true).unwrap();
+        assert_eq!(simd.mosaic.samples, safe.mosaic.samples);
+        let ctx_simd = ImgContext::new(budget.clone())
+            .unwrap()
+            .with_simd_enabled(true);
+        let dec = ctx_simd.decode_bytes(&arw).unwrap();
+        assert_eq!((dec.spec.width, dec.spec.height), (w, h));
+    }
+
+    // Invalid block error parity between safe SWAR and SIMD.
+    let mut bad_payload = payload[..64].to_vec();
+    bad_payload[48..64].copy_from_slice(&(10u128 | (20u128 << 11) | (1u128 << 26)).to_le_bytes());
+    let bad_arw = build_single_ifd_tiff(
+        false,
+        42,
+        None,
+        vec![
+            t_long(256, 32, false),
+            t_long(257, 2, false),
+            t_short(258, 8, false),
+            t_short(259, 32767, false),
+            t_long(279, 64, false),
+        ],
+        273,
+        &bad_payload,
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            decode_camera_raw_with_simd(&bad_arw, &budget, false).unwrap_err()
+        ),
+        format!(
+            "{:?}",
+            decode_camera_raw_with_simd(&bad_arw, &budget, true).unwrap_err()
+        ),
+    );
+
+    // Parallel band dispatch across 4x4 tiled LJPEG, 4x1 tiled LJPEG, single-strip ARW2,
+    // and 4-strip ARW2.
+    let full_4x4 = make_ramp(32, 32, 14, 0x000A_1844);
+    let (tiled_4x4, _) = build_tiled_arw(&full_4x4, (32, 32, 8, 8), 14, 7, None, |t, tw, th| {
+        encode_ljpeg(t, tw, th, 14, 2)
+    });
+    let full_4x1 = make_ramp(32, 8, 14, 0x000A_1841);
+    let (tiled_4x1, _) = build_tiled_arw(&full_4x1, (32, 8, 8, 8), 14, 7, None, |t, tw, th| {
+        encode_ljpeg(t, tw, th, 14, 2)
+    });
+    let single_arw2 = build_single_ifd_tiff(
+        false,
+        42,
+        None,
+        vec![
+            t_long(256, w, false),
+            t_long(257, h, false),
+            t_short(258, 8, false),
+            t_short(259, 32767, false),
+            t_shorts(0x7010, &[512, 1024, 2048, 3072], false),
+            t_long(279, payload.len() as u32, false),
+        ],
+        273,
+        &payload,
+    );
+    let mut multi_arw2 = new_tiff_header(false, 42);
+    let mut offs = Vec::new();
+    let mut cnts = Vec::new();
+    for s in 0..4usize {
+        offs.push(multi_arw2.len() as u32);
+        cnts.push(1024);
+        multi_arw2.extend_from_slice(&payload[s * 1024..(s + 1) * 1024]);
+    }
+    let (ifd_off, _) = append_ifd(
+        &mut multi_arw2,
+        &[
+            t_long(256, w, false),
+            t_long(257, h, false),
+            t_short(258, 8, false),
+            t_short(259, 32767, false),
+            t_longs(273, &offs, false),
+            t_long(278, 16, false),
+            t_longs(279, &cnts, false),
+        ],
+        false,
+        0,
+    );
+    set_u32(&mut multi_arw2, 4, ifd_off, false);
+
+    let ctx = ImgContext::new(budget.clone())
+        .unwrap()
+        .with_simd_enabled(true);
+    for (name, bytes) in [
+        ("tiled_4x4", &tiled_4x4),
+        ("tiled_4x1", &tiled_4x1),
+        ("single_arw2", &single_arw2),
+        ("multi_arw2", &multi_arw2),
+    ] {
+        let seq = decode_camera_raw(bytes, &budget).unwrap();
+        let max_batch = AtomicUsize::new(0);
+        let run = |bands: &mut [&mut [u16]], task: &RawBandTask<'_>| -> ImgResult<()> {
+            max_batch.fetch_max(bands.len(), Ordering::Relaxed);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = bands
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, band)| scope.spawn(move || task(i, band)))
+                    .collect();
+                for h in handles {
+                    h.join().expect("band worker panicked")?;
+                }
+                Ok(())
+            })
+        };
+        let par = decode_camera_raw_source_with_bands(
+            &SliceSource::new(bytes),
+            &budget,
+            true,
+            4,
+            Some(&run),
+        )
+        .unwrap();
+        assert_eq!(par.mosaic.samples, seq.mosaic.samples, "{name}");
+        assert!(
+            max_batch.load(Ordering::Relaxed) >= 2,
+            "{name} should parallelize"
+        );
+
+        let via_seq = ctx
+            .decode_camera_raw_source_with(&SliceSource::new(bytes), &SequentialExecutor::new())
+            .unwrap();
+        assert_eq!(via_seq.mosaic.samples, seq.mosaic.samples, "{name}");
+
+        #[cfg(feature = "parallel")]
+        {
+            let rayon_exec = libimg::RayonExecutor::new(4).unwrap();
+            let via_rayon = ctx
+                .decode_camera_raw_source_with(&SliceSource::new(bytes), &rayon_exec)
+                .unwrap();
+            assert_eq!(via_rayon.mosaic.samples, seq.mosaic.samples, "{name}");
+        }
+    }
+
+    // Tight max_live_bytes caps multi-strip ARW2 concurrency to 2 (out=8192 + 2*1024 = 10240).
+    let tight = ResourceBudget {
+        max_live_bytes: 8192 + 2 * 1024,
+        ..ResourceBudget::default()
+    };
+    let max_batch = AtomicUsize::new(0);
+    let run = |bands: &mut [&mut [u16]], task: &RawBandTask<'_>| -> ImgResult<()> {
+        max_batch.fetch_max(bands.len(), Ordering::Relaxed);
+        for (i, band) in bands.iter_mut().enumerate() {
+            task(i, band)?;
+        }
+        Ok(())
+    };
+    decode_camera_raw_source_with_bands(
+        &SliceSource::new(&multi_arw2),
+        &tight,
+        false,
+        8,
+        Some(&run),
+    )
+    .unwrap();
+    assert_eq!(max_batch.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn arw_to_dng_lossless_roundtrip_and_edge_cases() {
+    let budget = ResourceBudget::default();
+    let (w, h) = (32u32, 8u32);
+    let payload = build_arw2_payload(w, h, 0xA18_D060);
+
+    let make_arw = |white: &[u16], active_area: Option<[u32; 4]>| {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        let mut sr2_tags = vec![
+            t_shorts(0x7010, &[512, 1024, 2048, 3072], false),
+            t_shorts(0x7310, &[510, 511, 512, 513], false),
+            t_sshorts(0x7313, &[2048, 1024, 1024, 1600], false),
+            t_sshorts(
+                0x7800,
+                &[1024, -256, 0, -128, 1280, -128, 0, -256, 1024],
+                false,
+            ),
+            t_shorts(0x787F, white, false),
+        ];
+        if let Some(aa) = active_area {
+            sr2_tags.push(t_longs(50829, &aa, false));
+        }
+        let (off, len) = append_encrypted_sr2_ifd(&mut b, &sr2_tags, Some(0x2468_ACE0), false);
+        let (priv_off, _) = append_ifd(
+            &mut b,
+            &[
+                t_long(0x7200, off, false),
+                t_long(0x7201, len, false),
+                t_long(0x7221, 0x2468_ACE0, false),
+            ],
+            false,
+            0,
+        );
+        build_arw_with_ifd0_extra(
+            &mut b,
+            w,
+            h,
+            so,
+            payload.len() as u32,
+            &[t_long(0xC634, priv_off, false)],
+        );
+        b
+    };
+
+    // Full-mosaic roundtrip across default LJPEG, Uncompressed, Deflate+Predictor2, and tiled LJPEG.
+    let arw = make_arw(&[15360, 15360, 15360], None);
+    let orig = decode_camera_raw(&arw, &budget).unwrap();
+    let dngs = [
+        arw_to_dng(&arw, &budget).unwrap(),
+        raw_mosaic_to_dng(&orig).unwrap(),
+        arw_to_dng_with_options(&arw, &DngWriteOptions::default(), &budget).unwrap(),
+        arw_to_dng_with_options(
+            &arw,
+            &DngWriteOptions {
+                compression: DngCompression::Deflate,
+                tiff_predictor: 2,
+                ..DngWriteOptions::default()
+            },
+            &budget,
+        )
+        .unwrap(),
+        arw_to_dng_with_options(
+            &arw,
+            &DngWriteOptions {
+                compression: DngCompression::LosslessJpeg,
+                tile_size: Some((16, 4)),
+                ljpeg_two_component: true,
+                ..DngWriteOptions::default()
+            },
+            &budget,
+        )
+        .unwrap(),
+    ];
+    for dng_bytes in &dngs {
+        let dec = decode_dng(dng_bytes, &budget).unwrap();
+        assert_eq!(dec.mosaic.samples, orig.mosaic.samples);
+        assert_eq!(dec.mosaic.pattern().unwrap(), CfaPattern::Rggb);
+        assert_eq!(dec.metadata.make.as_deref(), Some("SONY"));
+        assert_eq!(dec.metadata.model.as_deref(), Some("ILCE-7M3"));
+        assert_eq!(
+            dec.metadata.unique_camera_model.as_deref(),
+            Some("SONY ILCE-7M3")
+        );
+        assert_eq!(dec.metadata.black_level, Some([510.0, 511.0, 512.0, 513.0]));
+        assert_eq!(dec.metadata.white_level, Some([15360.0; 4]));
+        assert_eq!(dec.metadata.active_area, None);
+        let owb = orig.metadata.as_shot_neutral.unwrap();
+        let dwb = dec.metadata.as_shot_neutral.unwrap();
+        for i in 0..3 {
+            assert!((owb[i] - dwb[i]).abs() < 1e-4);
+        }
+        assert_eq!(dec.metadata.color_matrix_1, orig.metadata.color_matrix_1);
+    }
+
+    // Non-uniform Sony RGB WhiteLevel collapses to conservative floored min; pixels stay exact.
+    let arw_nu = make_arw(&[15000, 15500, 15200], None);
+    let dec_nu = decode_dng(&arw_to_dng(&arw_nu, &budget).unwrap(), &budget).unwrap();
+    assert_eq!(dec_nu.metadata.white_level, Some([15000.0; 4]));
+    assert_eq!(dec_nu.mosaic.samples, orig.mosaic.samples);
+
+    // Even and odd ActiveArea preserve cropped mosaic and anchor CFA + 2x2 BlackLevel at (left, top).
+    for (aa, want_cfa, want_bl) in [
+        (
+            [2u32, 4, 6, 28],
+            CfaPattern::Rggb,
+            [510.0, 511.0, 512.0, 513.0],
+        ),
+        (
+            [1, 3, 7, 29],
+            CfaPattern::Bggr,
+            [513.0, 512.0, 511.0, 510.0],
+        ),
+    ] {
+        let arw_aa = make_arw(&[15360], Some(aa));
+        let dec = decode_dng(&arw_to_dng(&arw_aa, &budget).unwrap(), &budget).unwrap();
+        assert_eq!(dec.metadata.active_area, Some(aa));
+        assert_eq!(dec.mosaic.pattern().unwrap(), want_cfa);
+        assert_eq!(dec.metadata.black_level, Some(want_bl));
+        let [t, l, b, r] = aa;
+        let mut want = Vec::new();
+        for y in t..b {
+            let off = (y * w + l) as usize;
+            want.extend_from_slice(&orig.mosaic.samples[off..off + (r - l) as usize]);
+        }
+        assert_eq!(dec.mosaic.samples, want);
+    }
+
+    // Lossy Pt != 0, mismatched metadata, bad WhiteLevel, zero/huge tile_size, and non-ARW input.
+    let lossy = DngWriteOptions {
+        compression: DngCompression::LosslessJpeg,
+        ljpeg_point_transform: 1,
+        ..DngWriteOptions::default()
+    };
+    assert!(arw_to_dng_with_options(&arw, &lossy, &budget).is_err());
+    assert!(raw_to_dng_with_options(&orig, &lossy).is_err());
+    for bad_tile in [(0, 4), (100_000, 4)] {
+        let opts = DngWriteOptions {
+            tile_size: Some(bad_tile),
+            ..DngWriteOptions::default()
+        };
+        assert!(arw_to_dng_with_options(&arw, &opts, &budget).is_err());
+    }
+    let mut bad_dim = orig.clone();
+    bad_dim.metadata.width += 1;
+    assert!(raw_mosaic_to_dng(&bad_dim).is_err());
+    let mut bad_bd = orig.clone();
+    bad_bd.metadata.bit_depth = BitDepth::new(12).unwrap();
+    assert!(raw_mosaic_to_dng(&bad_bd).is_err());
+    let mut bad_wl = orig.clone();
+    bad_wl.metadata.white_level = Some([f32::NAN, 100.0, 100.0, 100.0]);
+    assert!(raw_mosaic_to_dng(&bad_wl).is_err());
+    assert!(matches!(
+        arw_to_dng(b"FUJIFILMCCD-RAW 0201", &budget),
         Err(ImgError::UnsupportedFeature { .. })
     ));
 }

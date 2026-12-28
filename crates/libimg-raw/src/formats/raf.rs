@@ -446,6 +446,8 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
         as_shot_neutral,
         color_matrix_1,
         calibration_illuminant1,
+        active_area: None,
+        default_crop: None,
         estimated_live_bytes: sensor_raw_bytes,
         metadata_bytes: total_meta_bytes,
         frames,

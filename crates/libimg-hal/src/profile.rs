@@ -638,6 +638,7 @@ impl TuningProfile {
 /// `efficiency_cores = 0` and M6 `2S+4P+6E` reports `6P+6E`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum SimulationTarget {
     /// Apple M1 (4P+4E, 68.25 GB/s, Apple7 8-core GPU).
     M1,
@@ -1010,9 +1011,13 @@ const fn build_apple_sim_spec(family: &AppleGenModel, sku: AppleSkuInput) -> Sim
         }),
         memory_bandwidth_gb_s: sku.bw_gb_s,
         p_core_neon_pipes: 4,
-        e_core_neon_pipes: 2,
+        e_core_neon_pipes: if sku.e_cores > 0 { 2 } else { 0 },
         p_core_clock_ghz: opt_f64(sku.p_clock_ghz, family.p_clock_ghz),
-        e_core_clock_ghz: opt_f64(sku.e_clock_ghz, family.e_clock_ghz),
+        e_core_clock_ghz: if sku.e_cores > 0 {
+            opt_f64(sku.e_clock_ghz, family.e_clock_ghz)
+        } else {
+            0.0
+        },
         cpu_single_core_bw_gb_s: sku.cpu_1c_bw_gb_s,
         cpu_all_core_bw_fraction: sku.cpu_bw_fraction,
         gpu_simdgroup_width: 32,
@@ -1194,7 +1199,8 @@ impl SimulationTarget {
                 32,
                 200.0,
                 95.0,
-                0.75
+                0.75,
+                p_clock_ghz = Some(3.49)
             ),
             Self::M2Max30Core => sku!(
                 GEN_M2,
@@ -1791,10 +1797,17 @@ fn probe_linux_topology_from(
 
     // Prefer the highest-capacity (else highest max-frequency) CPU so hybrid ARM
     // big.LITTLE / Apple Silicon Linux hosts report P-core caches rather than an
-    // E-core `cpu0`; fall back to `cpu0` for any missing attribute.
-    let preferred_cpu = best_cap_cpu
-        .or(best_freq_cpu)
-        .map_or(0, |(_, cpu_id)| cpu_id);
+    // E-core `cpu0`; only trust `cpu_capacity` over `cpuinfo_max_freq` when at
+    // least two CPUs report distinct capacities (so a single or all-tied `1024`
+    // cannot shadow `cpuinfo_max_freq`). Fall back to `cpu0` for any missing attribute.
+    let has_distinct_capacities =
+        capacities.len() >= 2 && capacities.iter().any(|&c| c != capacities[0]);
+    let preferred_cpu = if has_distinct_capacities {
+        best_cap_cpu
+    } else {
+        best_freq_cpu.or(best_cap_cpu)
+    }
+    .map_or(0, |(_, cpu_id)| cpu_id);
     let (mut cacheline, mut l1d, mut l2) = probe_linux_cpu_cache(cpu_root, preferred_cpu);
     if preferred_cpu != 0 && (cacheline.is_none() || l1d.is_none() || l2.is_none()) {
         let (fb_cl, fb_l1d, fb_l2) = probe_linux_cpu_cache(cpu_root, 0);
@@ -1803,7 +1816,7 @@ fn probe_linux_topology_from(
         l2 = l2.or(fb_l2);
     }
 
-    let (performance_cores, efficiency_cores) = if capacities.len() >= 2 {
+    let (performance_cores, efficiency_cores) = if has_distinct_capacities {
         classify_core_capacities(&capacities, logical_cores)
     } else if max_freqs.len() >= 2 {
         classify_core_capacities(&max_freqs, logical_cores)
@@ -2147,9 +2160,17 @@ hw.optional.arm.FEAT_SME: 1
     #[test]
     fn linux_cache_probe_prefers_highest_capacity_or_freq_p_core() {
         use std::fs;
-        let root =
-            std::env::temp_dir().join(format!("libimg-hal-sysfs-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = TempDirGuard(
+            std::env::temp_dir().join(format!("libimg-hal-sysfs-test-{}", std::process::id())),
+        );
+        let root = &guard.0;
+        let _ = fs::remove_dir_all(root);
         let write_cache = |cpu: u32, l1d: &str, l2: Option<&str>, cl: &str| {
             let d0 = root.join(format!("cpu{cpu}/cache/index0"));
             fs::create_dir_all(&d0).unwrap();
@@ -2175,22 +2196,30 @@ hw.optional.arm.FEAT_SME: 1
         fs::write(root.join("cpu4/cpufreq/cpuinfo_max_freq"), "3696000\n").unwrap();
 
         // Max-freq selection when cpu_capacity is absent.
-        let by_freq = probe_linux_topology_from(&root, Some("MemTotal: 65536 kB\n"), 2);
+        let by_freq = probe_linux_topology_from(root, Some("MemTotal: 65536 kB\n"), 2);
         assert_eq!(by_freq.l1d_cache_bytes, Some(128 * 1024));
         assert_eq!(by_freq.l2_cache_bytes, Some(16 * 1024 * 1024));
         assert_eq!(by_freq.cacheline_bytes, 128);
         assert_eq!(by_freq.system_memory_bytes, Some(65536 * 1024));
 
-        // cpu_capacity takes precedence over max_freq, and missing L2 falls back to cpu0.
+        // A single or all-tied cpu_capacity must not shadow cpuinfo_max_freq.
+        fs::write(root.join("cpu0/cpu_capacity"), "1024\n").unwrap();
+        let single_cap = probe_linux_topology_from(root, None, 2);
+        assert_eq!(single_cap.l1d_cache_bytes, Some(128 * 1024));
+        assert_eq!(single_cap.l2_cache_bytes, Some(16 * 1024 * 1024));
+        fs::write(root.join("cpu4/cpu_capacity"), "1024\n").unwrap();
+        let tied_cap = probe_linux_topology_from(root, None, 2);
+        assert_eq!(tied_cap.l1d_cache_bytes, Some(128 * 1024));
+        assert_eq!(tied_cap.l2_cache_bytes, Some(16 * 1024 * 1024));
+
+        // Distinct cpu_capacity takes precedence over max_freq, and missing L2 falls back to cpu0.
         write_cache(5, "128K", None, "128");
         fs::write(root.join("cpu0/cpu_capacity"), "384\n").unwrap();
         fs::write(root.join("cpu4/cpu_capacity"), "900\n").unwrap();
         fs::write(root.join("cpu5/cpu_capacity"), "1024\n").unwrap();
-        let by_cap = probe_linux_topology_from(&root, None, 3);
+        let by_cap = probe_linux_topology_from(root, None, 3);
         assert_eq!(by_cap.l1d_cache_bytes, Some(128 * 1024));
         assert_eq!(by_cap.l2_cache_bytes, Some(4 * 1024 * 1024));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2218,8 +2247,13 @@ hw.optional.arm.FEAT_SME: 1
             );
             assert!(spec.p_core_fp32_gflops() > spec.e_core_fp32_gflops());
             if spec.capabilities.topology.efficiency_cores > 0 {
+                assert!(spec.e_core_neon_pipes > 0);
+                assert!(spec.e_core_clock_ghz > 0.0);
                 assert!(spec.cpu_all_fp32_gflops() > spec.cpu_p_only_fp32_gflops());
             } else {
+                assert_eq!(spec.e_core_neon_pipes, 0);
+                assert_eq!(spec.e_core_clock_ghz, 0.0);
+                assert_eq!(spec.e_core_fp32_gflops(), 0.0);
                 assert_eq!(spec.cpu_all_fp32_gflops(), spec.cpu_p_only_fp32_gflops());
             }
             assert!(spec.cpu_single_core_bw_gb_s < spec.cpu_sustained_bw_gb_s());
@@ -2242,6 +2276,7 @@ hw.optional.arm.FEAT_SME: 1
             SimulationTarget::M5Ultra.spec().memory_bandwidth_gb_s,
             1228.8
         );
+        assert_eq!(SimulationTarget::M2Pro.spec().p_core_clock_ghz, 3.49);
         assert_eq!(SimulationTarget::M6.spec().memory_bandwidth_gb_s, 170.0);
         assert_eq!(
             SimulationTarget::M6.capabilities().topology.logical_cores,

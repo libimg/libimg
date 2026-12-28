@@ -1135,7 +1135,15 @@ pub fn encode_dng(
     metadata: &DngMetadata,
     options: &DngWriteOptions,
 ) -> ImgResult<Vec<u8>> {
-    let pattern = mosaic.pattern()?;
+    encode_dng_with_cfa(mosaic, mosaic.pattern()?, metadata, options)
+}
+
+pub(crate) fn encode_dng_with_cfa(
+    mosaic: &RawMosaicBuffer,
+    pattern: CfaPattern,
+    metadata: &DngMetadata,
+    options: &DngWriteOptions,
+) -> ImgResult<Vec<u8>> {
     validate_bayer_pattern(pattern)?;
     let w = mosaic.width();
     let h = mosaic.height();
@@ -1553,7 +1561,7 @@ pub(crate) struct RawTagEntry {
     pub(crate) count: u64,
     pub(crate) payload_bytes: u64,
     inline_bytes: [u8; 8],
-    out_of_line_offset: u64,
+    pub(crate) out_of_line_offset: u64,
 }
 
 fn inspect_dng_source(

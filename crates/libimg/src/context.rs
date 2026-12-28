@@ -941,6 +941,30 @@ impl ImgContext {
         libimg_codec::decode_frames_source(source, &self.budget)
     }
 
+    /// Decode a vendor camera RAW CFA mosaic from any [`libimg_io::ByteSource`] under
+    /// `self.budget`, honoring [`Self::simd_enabled`] and dispatching eligible seekable
+    /// multi-tile/multi-strip work (such as Sony ARW) through `executor` (e.g.
+    /// [`SequentialExecutor`] or `RayonExecutor` under `feature = "parallel"`).
+    pub fn decode_camera_raw_source_with<
+        S: libimg_io::ByteSource + ?Sized,
+        E: TileExecutor + ?Sized,
+    >(
+        &self,
+        source: &S,
+        executor: &E,
+    ) -> ImgResult<libimg_raw::CameraRawImage> {
+        let run = |bands: &mut [&mut [u16]], task: &libimg_raw::RawBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_raw::decode_camera_raw_source_with_bands(
+            source,
+            &self.budget,
+            self.simd_enabled(),
+            executor.max_workers(),
+            Some(&run),
+        )
+    }
+
     /// Encode a multi-frame or multi-page [`libimg_codec::ImageSequence`] into `format` under
     /// `self.budget`.
     pub fn encode_frames(

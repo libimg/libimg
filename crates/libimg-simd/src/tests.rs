@@ -1,20 +1,20 @@
 use crate::{
     Av1CdefParams, Av1InvTxParams, Av1LpfParams, Av1SmoothMode, Av1Tx1d, Av1Yuv8Params,
     BayerRowPhase, SimdBorder, SimdIsa, ZERO_TAP_INDEX, active_isa, adler32_update,
-    affine_4x4_rgba_f32, alpha_u8_to_f32_scan, av1_add_dc_u8, av1_cdef_filter_interior_u8,
-    av1_cdf_step, av1_cdf4_step, av1_intra_paeth_u8, av1_intra_smooth_u8, av1_inv_tx_2d_add_u8,
-    av1_lpf_h_edge_u8, av1_lpf_v_edge_u8, av1_yuv8_to_rgb_row, bayer_mhc_develop_row_rgba_f32,
-    bayer_mhc_develop_row_rgba_f32_bytes, bayer_normalize_row_u16_to_f32, bayer_unpack_12be_u16,
-    color_matrix_3x3_rgba_f32, convolve_h_border_rgba_f32, convolve_h_rgba_f32,
-    convolve_v_row_rgba_f32, crc32_update, exr_dwa_idct_8x8_f16, exr_dwa_idct_csc_lut_rgba_8x8,
-    exr_f16_to_f32_bits, exr_f32_to_f16_bits, exr_piz_pack_rgb_lut_f32, exr_piz_wdec14_rows_p1,
-    exr_piz_wdec14_rows_p2, gain_bias_rgba_f32, jpeg_idct_8x8_t, jpeg_idct_8x8_t_low4,
-    jpeg_upsample_h2v2, jpeg_ycbcr_to_rgb, linear_to_srgb_rgba_f32, masked_lerp_rgba_f32,
-    png_unfilter_avg, png_unfilter_paeth, png_unfilter_sub, png_unfilter_up, resample_h_rgba_f32,
-    resample_v_row_rgba_f32, rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8, rgba_f32_to_u8,
-    rgba_to_rgb_compact, rgba_u8_to_f32, scalar, srgb_to_linear_rgba_f32, swap_u16_be_ne,
-    vp8_idct_4x4_add, vp8_upsample_yuv_row_rgb, vp8_upsample_yuv_row_rgba, vp8l_inverse_color_run,
-    vp8l_predictor_run, vp8l_subtract_green,
+    affine_4x4_rgba_f32, alpha_u8_to_f32_scan, arw2_unpack_row_u16, av1_add_dc_u8,
+    av1_cdef_filter_interior_u8, av1_cdf_step, av1_cdf4_step, av1_intra_paeth_u8,
+    av1_intra_smooth_u8, av1_inv_tx_2d_add_u8, av1_lpf_h_edge_u8, av1_lpf_v_edge_u8,
+    av1_yuv8_to_rgb_row, bayer_mhc_develop_row_rgba_f32, bayer_mhc_develop_row_rgba_f32_bytes,
+    bayer_normalize_row_u16_to_f32, bayer_unpack_12be_u16, color_matrix_3x3_rgba_f32,
+    convolve_h_border_rgba_f32, convolve_h_rgba_f32, convolve_v_row_rgba_f32, crc32_update,
+    exr_dwa_idct_8x8_f16, exr_dwa_idct_csc_lut_rgba_8x8, exr_f16_to_f32_bits, exr_f32_to_f16_bits,
+    exr_piz_pack_rgb_lut_f32, exr_piz_wdec14_rows_p1, exr_piz_wdec14_rows_p2, gain_bias_rgba_f32,
+    jpeg_idct_8x8_t, jpeg_idct_8x8_t_low4, jpeg_upsample_h2v2, jpeg_ycbcr_to_rgb,
+    linear_to_srgb_rgba_f32, masked_lerp_rgba_f32, png_unfilter_avg, png_unfilter_paeth,
+    png_unfilter_sub, png_unfilter_up, resample_h_rgba_f32, resample_v_row_rgba_f32,
+    rgb_u8_to_rgba_f32, rgba_f32_to_rgb_u8, rgba_f32_to_u8, rgba_to_rgb_compact, rgba_u8_to_f32,
+    scalar, srgb_to_linear_rgba_f32, swap_u16_be_ne, vp8_idct_4x4_add, vp8_upsample_yuv_row_rgb,
+    vp8_upsample_yuv_row_rgba, vp8l_inverse_color_run, vp8l_predictor_run, vp8l_subtract_green,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::{
@@ -1189,6 +1189,111 @@ fn bayer_unpack_12be_matches_scalar_all_lengths_and_tails() {
             assert_eq!(got, exp, "src_len={src_len} dst_len={dst_len}");
         }
     }
+}
+
+#[test]
+fn arw2_unpack_row_matches_scalar_bit_exact() {
+    let mut rng = Rng::new(0x0a27_2026_1228);
+    let pack_blk = |max_v: u16, min_v: u16, imax: u8, imin: u8, deltas: [u8; 14]| -> [u8; 16] {
+        let mut bits = u128::from(max_v & 0x7FF)
+            | (u128::from(min_v & 0x7FF) << 11)
+            | (u128::from(imax & 0x0F) << 22)
+            | (u128::from(imin & 0x0F) << 26);
+        for (k, &d) in deltas.iter().enumerate() {
+            bits |= u128::from(d & 0x7F) << (30 + k * 7);
+        }
+        bits.to_le_bytes()
+    };
+
+    // Exhaustively cover all 256 (imax, imin) pairs and every sh in 0..=4 boundary span.
+    let spans = [
+        0u16, 1, 127, 128, 255, 256, 511, 512, 1023, 1024, 2046, 2047,
+    ];
+    let mut blocks = Vec::new();
+    for (s_idx, &span) in spans.iter().enumerate() {
+        for imax in 0..16u8 {
+            for imin in 0..16u8 {
+                let (min_v, max_v) = if imax == imin {
+                    let v = ((s_idx * 173 + usize::from(imax) * 31) % 2048) as u16;
+                    (v, v)
+                } else {
+                    let room = 2047 - span;
+                    let lo = if (imax ^ imin) & 1 == 0 {
+                        room
+                    } else {
+                        (rng.next_u64() as u16) % (room + 1)
+                    };
+                    (lo, lo + span)
+                };
+                let deltas = core::array::from_fn(|k| match (imax + imin + k as u8) % 5 {
+                    0 => 0,
+                    1 => 127,
+                    _ => (rng.next_u64() & 0x7F) as u8,
+                });
+                blocks.extend_from_slice(&pack_blk(max_v, min_v, imax, imin, deltas));
+            }
+        }
+    }
+    // Add 17 trailing bytes (< 32) to verify partial trailing groups stay untouched.
+    blocks.extend_from_slice(&[0xFF; 17]);
+    let n_px = (blocks.len() / 32) * 32;
+
+    let knee_sets = [
+        None,
+        Some([0, 0, 0, 0]),
+        Some([512, 1024, 2048, 3072]),
+        Some([1, 1, 4095, 4096]),
+        Some([1000, 1000, 1000, 1000]),
+        Some([4096, 4096, 4096, 4096]),
+        Some([300, 100, 2000, 3000]), // non-monotonic fallback parity
+        Some([100, 200, 300, 5000]),  // > 4096 fallback parity
+    ];
+    for shift_up in [0u8, 1, 2, 3, 4, 5, 7] {
+        for knees in knee_sets {
+            let mut exp = vec![0xBEEFu16; n_px + 9];
+            let mut got = vec![0xBEEFu16; n_px + 9];
+            let re = scalar::arw2_unpack_row_u16(&blocks, &mut exp, shift_up, knees);
+            let rg = arw2_unpack_row_u16(&blocks, &mut got, shift_up, knees);
+            assert_eq!(rg, re, "shift_up={shift_up} knees={knees:?}");
+            assert_eq!(got, exp, "shift_up={shift_up} knees={knees:?}");
+        }
+    }
+
+    // Short dst truncates cleanly to whole 32-pixel groups and leaves remainder untouched.
+    for dst_len in [0usize, 15, 31, 32, 47, 64] {
+        let mut exp = vec![0xCAFEu16; dst_len];
+        let mut got = vec![0xCAFEu16; dst_len];
+        assert_eq!(
+            arw2_unpack_row_u16(&blocks, &mut got, 3, None),
+            scalar::arw2_unpack_row_u16(&blocks, &mut exp, 3, None)
+        );
+        assert_eq!(got, exp, "dst_len={dst_len}");
+    }
+
+    // Verify exact first invalid block offset on even and odd parity, leaving failing group intact.
+    let valid = pack_blk(1000, 100, 2, 9, [7; 14]);
+    let bad_mm = pack_blk(10, 20, 0, 1, [0; 14]);
+    let bad_eq = pack_blk(20, 10, 4, 4, [0; 14]);
+    for (bad_slot, bad) in [(0usize, bad_mm), (1, bad_eq), (2, bad_eq), (3, bad_mm)] {
+        let mut src = [0u8; 64];
+        for s in 0..4 {
+            src[s * 16..(s + 1) * 16].copy_from_slice(if s == bad_slot { &bad } else { &valid });
+        }
+        let mut exp = [0xDEADu16; 64];
+        let mut got = [0xDEADu16; 64];
+        let re = scalar::arw2_unpack_row_u16(&src, &mut exp, 3, Some([512, 1024, 2048, 3072]));
+        let rg = arw2_unpack_row_u16(&src, &mut got, 3, Some([512, 1024, 2048, 3072]));
+        assert_eq!(re, Err(bad_slot * 16));
+        assert_eq!(rg, re);
+        assert_eq!(got, exp);
+    }
+    // Both blocks invalid in same group reports the even block first.
+    let mut both_bad = [0u8; 32];
+    both_bad[..16].copy_from_slice(&bad_mm);
+    both_bad[16..].copy_from_slice(&bad_eq);
+    let mut out = [0x1234u16; 32];
+    assert_eq!(arw2_unpack_row_u16(&both_bad, &mut out, 0, None), Err(0));
+    assert_eq!(out, [0x1234u16; 32]);
 }
 
 #[test]

@@ -23,8 +23,9 @@ use libimg_io::{ByteSource, CycleGuard, MeteredSource, SafeCursor, SliceSource};
 use serde::{Deserialize, Serialize};
 
 use crate::dng::{
-    ParsedIfd, RawTagEntry, RefByteSource, TiffReaderCtx, cfa_bytes_to_pattern, read_chunk_bytes,
-    read_u16_from, read_u32_from, reject_overlapping_chunk_ranges, tiff_cur_u16,
+    DngCompression, DngMetadata, DngWriteOptions, ParsedIfd, RawTagEntry, RefByteSource,
+    TiffReaderCtx, cfa_bytes_to_pattern, encode_dng_with_cfa, read_chunk_bytes, read_u16_from,
+    read_u32_from, reject_overlapping_chunk_ranges, tiff_cur_u16,
 };
 use crate::unpack::{
     RawMosaicBuffer, RawPackFormat, XTransPattern, shift_bayer_pattern, unpack_packed_rows,
@@ -58,9 +59,12 @@ pub(super) const TAG_UNIQUE_CAMERA_MODEL: u16 = 50708;
 pub(super) const TAG_LINEARIZATION_TABLE: u16 = 50712;
 pub(super) const TAG_BLACK_LEVEL: u16 = 50714;
 pub(super) const TAG_WHITE_LEVEL: u16 = 50717;
+pub(super) const TAG_DEFAULT_CROP_ORIGIN: u16 = 50719;
+pub(super) const TAG_DEFAULT_CROP_SIZE: u16 = 50720;
 pub(super) const TAG_COLOR_MATRIX_1: u16 = 50721;
 pub(super) const TAG_AS_SHOT_NEUTRAL: u16 = 50728;
 pub(super) const TAG_CALIBRATION_ILLUMINANT_1: u16 = 50778;
+pub(super) const TAG_ACTIVE_AREA: u16 = 50829;
 
 // Vendor-specific TIFF tag & compression identifiers.
 pub(super) const TAG_CR2_SLICE_INFO: u16 = 0xC640;
@@ -69,12 +73,16 @@ pub(super) const TAG_NEF_LINEARIZATION: u16 = 0x0096;
 pub(super) const TAG_SONY_RAW_FILE_TYPE: u16 = 0x7000;
 pub(super) const TAG_SONY_TONE_CURVE: u16 = 0x7010;
 pub(super) const TAG_SONY_RAW_IMAGE_SIZE: u16 = 0x7038;
+pub(super) const TAG_SONY_SR2_SUBIFD_OFFSET: u16 = 0x7200;
+pub(super) const TAG_SONY_SR2_SUBIFD_LENGTH: u16 = 0x7201;
+pub(super) const TAG_SONY_SR2_SUBIFD_KEY: u16 = 0x7221;
 pub(super) const TAG_SONY_BLACK_LEVEL: u16 = 0x7310;
 pub(super) const TAG_SONY_WB_RGGB: u16 = 0x7313;
 pub(super) const TAG_SONY_CROP_TOP_LEFT: u16 = 0x74C7;
 pub(super) const TAG_SONY_CROP_SIZE: u16 = 0x74C8;
 pub(super) const TAG_SONY_COLOR_MATRIX: u16 = 0x7800;
 pub(super) const TAG_SONY_WHITE_LEVEL: u16 = 0x787F;
+pub(super) const TAG_SONY_SR2_PRIVATE: u16 = 0xC634;
 
 pub(super) const PHOTOMETRIC_CFA: u64 = 32803;
 pub(super) const COMPRESSION_UNCOMPRESSED: u64 = 1;
@@ -85,10 +93,14 @@ pub(super) const COMPRESSION_SONY_ARW: u64 = 32767;
 pub(super) const COMPRESSION_PACKED_RAW: u64 = 32769;
 pub(super) const COMPRESSION_NIKON_NEF: u64 = 34713;
 
+pub(super) const TYPE_BYTE: u16 = 1;
 pub(super) const TYPE_ASCII: u16 = 2;
 pub(super) const TYPE_SHORT: u16 = 3;
 pub(super) const TYPE_LONG: u16 = 4;
+pub(super) const TYPE_RATIONAL: u16 = 5;
+pub(super) const TYPE_UNDEFINED: u16 = 7;
 pub(super) const TYPE_SSHORT: u16 = 8;
+pub(super) const TYPE_SLONG: u16 = 9;
 pub(super) const TYPE_IFD: u16 = 13;
 
 pub(super) const RATIO_CHECK_MIN_BYTES: u64 = 64 * 1024;
@@ -171,6 +183,16 @@ pub struct CameraRawMetadata {
     pub as_shot_neutral: Option<[f32; 3]>,
     pub color_matrix_1: Option<[[f32; 3]; 3]>,
     pub calibration_illuminant1: Option<u16>,
+    /// Optional validated active sensor rectangle `[top, left, bottom, right]` in decoded mosaic
+    /// coordinates (DNG `ActiveArea` `50829` convention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_area: Option<[u32; 4]>,
+    /// Optional validated default crop rectangle `[x, y, width, height]` relative to
+    /// [`Self::active_area`] (or the full mosaic when `active_area` is `None`), from
+    /// `DefaultCropOrigin`/`DefaultCropSize` (`50719`/`50720`) or vendor crop tags
+    /// (e.g. Sony `0x74C7`/`0x74C8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_crop: Option<[u32; 4]>,
     pub estimated_live_bytes: u64,
     pub metadata_bytes: u64,
     pub frames: u32,
@@ -377,6 +399,9 @@ fn sniff_tiff_camera_raw(src: &[u8]) -> TiffSniffResult {
                 TAG_SONY_RAW_FILE_TYPE
                 | TAG_SONY_TONE_CURVE
                 | TAG_SONY_RAW_IMAGE_SIZE
+                | TAG_SONY_SR2_SUBIFD_OFFSET
+                | TAG_SONY_SR2_SUBIFD_LENGTH
+                | TAG_SONY_SR2_SUBIFD_KEY
                 | TAG_SONY_BLACK_LEVEL
                 | TAG_SONY_WB_RGGB
                 | TAG_SONY_CROP_TOP_LEFT
@@ -544,10 +569,48 @@ pub fn preflight_camera_raw_prefix(
     }
 }
 
+/// Fallible per-band worker closure invoked by [`RawBandExecutor`].
+pub type RawBandTask<'a> = dyn Fn(usize, &mut [u16]) -> ImgResult<()> + Send + Sync + 'a;
+
+/// Caller-supplied parallel dispatcher over disjoint mutable `u16` output bands
+/// (e.g. bridged to `libimg_hal::TileExecutor` / `RayonExecutor` without adding
+/// a thread-pool dependency to `libimg-raw`).
+pub type RawBandExecutor<'a> =
+    dyn Fn(&mut [&mut [u16]], &RawBandTask<'_>) -> ImgResult<()> + Sync + 'a;
+
 /// Decode a vendor camera RAW container from any [`ByteSource`] with strict preflight bounds.
 pub fn decode_camera_raw_source<S: ByteSource + ?Sized>(
     source: &S,
     budget: &ResourceBudget,
+) -> ImgResult<CameraRawImage> {
+    decode_camera_raw_source_with_bands(source, budget, false, 1, None)
+}
+
+/// Decode a vendor camera RAW container from any [`ByteSource`] with explicit runtime SIMD opt-in.
+///
+/// When `simd_enabled` is `true` and `libimg-raw` is compiled with the `simd` feature, eligible
+/// paths (such as Sony ARW2 delta-block unpacking) dispatch to `libimg-simd`; otherwise they use
+/// the bit-exact safe fallback.
+pub fn decode_camera_raw_source_with_simd<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<CameraRawImage> {
+    decode_camera_raw_source_with_bands(source, budget, simd_enabled, 1, None)
+}
+
+/// Decode a vendor camera RAW container from any [`ByteSource`] with explicit runtime SIMD opt-in
+/// and an optional bounded parallel band dispatcher for seekable multi-tile/multi-strip formats
+/// (currently Sony ARW).
+///
+/// Active concurrency is clamped to `max_workers.max(1)` and to the number of concurrent chunk
+/// scratch buffers that fit inside `budget.max_live_bytes` alongside the output mosaic.
+pub fn decode_camera_raw_source_with_bands<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    max_workers: usize,
+    executor: Option<&RawBandExecutor<'_>>,
 ) -> ImgResult<CameraRawImage> {
     budget.validate()?;
     let metered = MeteredSource::with_budget(RefByteSource(source), budget.clone());
@@ -563,7 +626,17 @@ pub fn decode_camera_raw_source<S: ByteSource + ?Sized>(
         RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Cr3(p) => cr3::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Arw(p) => arw::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Arw(p) => arw::decode(
+            src,
+            &plan.metadata,
+            p,
+            budget,
+            arw::ArwExec {
+                simd_enabled,
+                max_workers: max_workers.max(1),
+                executor,
+            },
+        )?,
         RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Raf(p) => raf::decode(src, &plan.metadata, p, budget)?,
@@ -579,7 +652,8 @@ pub fn decode_camera_raw_source<S: ByteSource + ?Sized>(
 ///
 /// For tiled Canon CR3 containers, only `0xFF01` tile headers up to the last
 /// intersecting tile and the payloads of tiles overlapping `rect` are read.
-/// Other vendor RAW formats decode under `budget` and crop to `rect`.
+/// For Sony ARW containers, only tiles (or strips) intersecting `rect` are read
+/// and decoded. Other vendor RAW formats decode under `budget` and crop to `rect`.
 pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
     source: &S,
     rect: (u32, u32, u32, u32),
@@ -610,20 +684,24 @@ pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
         ));
     }
     let src: &dyn ByteSource = &metered;
-    if let RawPlanKind::Cr3(ref p) = plan.kind {
-        return cr3::decode_roi(src, &plan.metadata, p, rect, budget);
+    let already_read = metered.meter().bytes_read();
+    match plan.kind {
+        RawPlanKind::Cr3(p) => return cr3::decode_roi(src, &plan.metadata, &p, rect, budget),
+        RawPlanKind::Arw(p) => {
+            return arw::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
+        _ => {}
     }
 
-    let projected_reads = metered
-        .meter()
-        .bytes_read()
-        .saturating_add(plan.kind.remaining_payload_bytes());
+    let projected_reads = already_read.saturating_add(plan.kind.remaining_payload_bytes());
     budget.check_bytes_read(projected_reads)?;
     let full = match plan.kind {
         RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Cr3(p) => return cr3::decode_roi(src, &plan.metadata, &p, rect, budget),
         RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Arw(p) => arw::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Arw(p) => {
+            return arw::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
         RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Raf(p) => raf::decode(src, &plan.metadata, p, budget)?,
@@ -656,9 +734,241 @@ pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
 
 /// Decode a vendor camera RAW container from an in-memory byte slice.
 pub fn decode_camera_raw(src: &[u8], budget: &ResourceBudget) -> ImgResult<CameraRawImage> {
+    decode_camera_raw_with_simd(src, budget, false)
+}
+
+/// Decode a vendor camera RAW container from an in-memory byte slice with explicit runtime SIMD
+/// opt-in (see [`decode_camera_raw_source_with_simd`]).
+pub fn decode_camera_raw_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<CameraRawImage> {
     budget.validate()?;
     budget.check_bytes_read(src.len() as u64)?;
-    decode_camera_raw_source(&SliceSource::new(src), budget)
+    decode_camera_raw_source_with_simd(&SliceSource::new(src), budget, simd_enabled)
+}
+
+fn default_lossless_dng_options(width: u32) -> DngWriteOptions {
+    DngWriteOptions {
+        compression: DngCompression::LosslessJpeg,
+        ljpeg_predictor: 1,
+        ljpeg_two_component: width.is_multiple_of(2),
+        ljpeg_point_transform: 0,
+        ..DngWriteOptions::default()
+    }
+}
+
+fn shift_bayer_quad(quad: [f32; 4], dx: u32, dy: u32) -> [f32; 4] {
+    let sx = (dx & 1) as usize;
+    let sy = (dy & 1) as usize;
+    [
+        quad[sy * 2 + sx],
+        quad[sy * 2 + (sx ^ 1)],
+        quad[(sy ^ 1) * 2 + sx],
+        quad[(sy ^ 1) * 2 + (sx ^ 1)],
+    ]
+}
+
+fn synthesize_unique_camera_model(
+    make: Option<&str>,
+    model: Option<&str>,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(ucm) = explicit {
+        return Some(ucm.to_owned());
+    }
+    match (make, model) {
+        (Some(mk), Some(md)) => {
+            if md.len() >= mk.len()
+                && md.is_char_boundary(mk.len())
+                && md[..mk.len()].eq_ignore_ascii_case(mk)
+            {
+                Some(md.to_owned())
+            } else {
+                Some(format!("{mk} {md}"))
+            }
+        }
+        (None, Some(md)) => Some(md.to_owned()),
+        (Some(mk), None) => Some(mk.to_owned()),
+        (None, None) => None,
+    }
+}
+
+/// Convert a decoded Bayer [`CameraRawImage`] into a lossless DNG 1.4/1.7 byte stream using
+/// explicit [`DngWriteOptions`], preserving the decoded sensor mosaic and calibrated metadata
+/// (`Make`, `Model`, `UniqueCameraModel`, `BlackLevel`, `WhiteLevel`, `AsShotNeutral`,
+/// `ColorMatrix1`, `CalibrationIlluminant1`, and `ActiveArea`).
+///
+/// Rejects lossy `ljpeg_point_transform != 0`, non-Bayer mosaics (such as X-Trans), and
+/// metadata/mosaic dimension or bit-depth mismatches. Because DNG 1.4 stores a single scalar
+/// `WhiteLevel` for Bayer CFA (`SamplesPerPixel = 1`), non-uniform per-channel white levels
+/// (such as Sony RGB `0x787F`) are collapsed to the conservative floored minimum across the four
+/// channels without altering any pixel sample. When `active_area` has an odd `left` or `top`
+/// origin, the written `CFAPattern` and 2×2 `BlackLevel` are shifted to anchor at `ActiveArea`'s
+/// top-left corner per the DNG specification.
+pub fn raw_to_dng_with_options(
+    raw: &CameraRawImage,
+    options: &DngWriteOptions,
+) -> ImgResult<Vec<u8>> {
+    if options.compression == DngCompression::LosslessJpeg && options.ljpeg_point_transform != 0 {
+        return Err(ImgError::malformed(
+            "lossless RAW-to-DNG conversion requires ljpeg_point_transform == 0",
+            None,
+        ));
+    }
+    let meta = &raw.metadata;
+    let mosaic = &raw.mosaic;
+    if meta.width != mosaic.width() || meta.height != mosaic.height() {
+        return Err(ImgError::malformed(
+            format!(
+                "RAW metadata dimensions ({}x{}) do not match mosaic ({}x{})",
+                meta.width,
+                meta.height,
+                mosaic.width(),
+                mosaic.height()
+            ),
+            None,
+        ));
+    }
+    if meta.bit_depth != mosaic.bit_depth() {
+        return Err(ImgError::malformed(
+            format!(
+                "RAW metadata bit depth ({}) does not match mosaic ({})",
+                meta.bit_depth.bits(),
+                mosaic.bit_depth().bits()
+            ),
+            None,
+        ));
+    }
+    let mut dng_meta = DngMetadata::from_mosaic(mosaic)?;
+    let (mut cfa, mut black_level) = (mosaic.pattern()?, meta.black_level.or(dng_meta.black_level));
+    if let Some([top, left, _, _]) = meta.active_area
+        && ((left | top) & 1) != 0
+    {
+        cfa = shift_bayer_pattern(cfa, left, top)?;
+        black_level = black_level.map(|q| shift_bayer_quad(q, left, top));
+    }
+    let white_level = match meta.white_level {
+        Some(wl) => {
+            let mut min_w = f32::INFINITY;
+            for v in wl {
+                if !v.is_finite() || v < 0.0 || v > u32::MAX as f32 {
+                    return Err(ImgError::malformed(
+                        "RAW WhiteLevel must be finite and in 0..=u32::MAX for DNG conversion",
+                        None,
+                    ));
+                }
+                min_w = min_w.min(v);
+            }
+            Some([min_w.floor(); 4])
+        }
+        None => dng_meta.white_level,
+    };
+    dng_meta.dng_version = options.dng_version;
+    dng_meta.make = meta.make.clone();
+    dng_meta.model = meta.model.clone();
+    dng_meta.unique_camera_model = synthesize_unique_camera_model(
+        meta.make.as_deref(),
+        meta.model.as_deref(),
+        meta.unique_camera_model.as_deref(),
+    );
+    dng_meta.active_area = meta.active_area;
+    dng_meta.cfa_pattern = cfa;
+    dng_meta.compression = options.compression;
+    dng_meta.predictor = options.tiff_predictor;
+    dng_meta.endianness = options.endianness;
+    dng_meta.black_level = black_level;
+    dng_meta.white_level = white_level;
+    if let Some(neutral) = meta.as_shot_neutral {
+        dng_meta.as_shot_neutral = Some(neutral);
+    }
+    if let Some(cm1) = meta.color_matrix_1 {
+        dng_meta.color_matrix_1 = Some(cm1);
+    }
+    if let Some(illum) = meta.calibration_illuminant1 {
+        dng_meta.calibration_illuminant1 = Some(illum);
+    }
+    encode_dng_with_cfa(mosaic, cfa, &dng_meta, options)
+}
+
+/// Convert a decoded Bayer [`CameraRawImage`] into a lossless LJPEG-92 DNG 1.4 byte stream
+/// (`Pt = 0`, predictor `1`, 2-component interleaved for even widths).
+pub fn raw_mosaic_to_dng(raw: &CameraRawImage) -> ImgResult<Vec<u8>> {
+    let options = default_lossless_dng_options(raw.mosaic.width());
+    raw_to_dng_with_options(raw, &options)
+}
+
+fn decode_arw_only(src: &[u8], budget: &ResourceBudget) -> ImgResult<CameraRawImage> {
+    if let Some(fmt) = sniff_camera_raw(src)
+        && fmt != CameraRawFormat::Arw
+    {
+        return Err(ImgError::unsupported(
+            format!("arw_to_dng expected Sony ARW input, got {}", fmt.as_str()),
+            Some(0),
+        ));
+    }
+    let raw = decode_camera_raw(src, budget)?;
+    if raw.metadata.format != CameraRawFormat::Arw {
+        return Err(ImgError::unsupported(
+            format!(
+                "arw_to_dng expected Sony ARW input, got {}",
+                raw.metadata.format.as_str()
+            ),
+            Some(0),
+        ));
+    }
+    Ok(raw)
+}
+
+/// Decode a Sony ARW / SR2 container under `budget` and encode it as a lossless DNG 1.4/1.7
+/// byte stream with explicit [`DngWriteOptions`].
+pub fn arw_to_dng_with_options(
+    src: &[u8],
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    budget.validate()?;
+    if options.compression == DngCompression::LosslessJpeg && options.ljpeg_point_transform != 0 {
+        return Err(ImgError::malformed(
+            "lossless RAW-to-DNG conversion requires ljpeg_point_transform == 0",
+            None,
+        ));
+    }
+    if let Some((tw, th)) = options.tile_size {
+        if tw == 0 || th == 0 {
+            return Err(ImgError::malformed(
+                "DNG tile dimensions must be strictly positive",
+                None,
+            ));
+        }
+        check_mosaic_bytes(tw, th, budget)?;
+    }
+    let raw = decode_arw_only(src, budget)?;
+    let mosaic_bytes = (raw.mosaic.samples.len() as u64).saturating_mul(2);
+    if let Some((tw, th)) = options.tile_size {
+        let tile_bytes = check_mosaic_bytes(tw, th, budget)?;
+        let tiles = u64::from(raw.metadata.width.div_ceil(tw))
+            .saturating_mul(u64::from(raw.metadata.height.div_ceil(th)));
+        budget.check_tile_count(tiles)?;
+        budget.check_alloc_bytes(mosaic_bytes.saturating_add(tile_bytes))?;
+    }
+    if options.compression == DngCompression::Uncompressed {
+        budget.check_alloc_bytes(mosaic_bytes.saturating_mul(2))?;
+    }
+    let encoded = raw_to_dng_with_options(&raw, options)?;
+    budget.check_alloc_bytes(encoded.len() as u64)?;
+    Ok(encoded)
+}
+
+/// Decode a Sony ARW / SR2 container under `budget` and encode it as a lossless LJPEG-92 DNG 1.4
+/// byte stream preserving its decoded mosaic and calibrated metadata.
+pub fn arw_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    budget.validate()?;
+    let raw = decode_arw_only(src, budget)?;
+    let encoded = raw_mosaic_to_dng(&raw)?;
+    budget.check_alloc_bytes(encoded.len() as u64)?;
+    Ok(encoded)
 }
 
 struct RawPlan {
@@ -800,7 +1110,7 @@ fn inspect_tiff42_raw<S: ByteSource + ?Sized>(
     match fmt {
         CameraRawFormat::Cr2 => cr2::inspect_walked(&ctx, &walk, None),
         CameraRawFormat::Nef => nef::inspect_walked(&ctx, &mut walk),
-        CameraRawFormat::Arw => arw::inspect_walked(&ctx, &walk),
+        CameraRawFormat::Arw => arw::inspect_walked(&ctx, &mut walk),
         _ => Err(ImgError::unsupported(
             "TIFF container is not a recognized vendor camera RAW format",
             Some(0),
@@ -829,6 +1139,9 @@ fn classify_walked_tiff<S: ByteSource + ?Sized>(
         if tags.contains_key(&TAG_SONY_RAW_FILE_TYPE)
             || tags.contains_key(&TAG_SONY_TONE_CURVE)
             || tags.contains_key(&TAG_SONY_RAW_IMAGE_SIZE)
+            || tags.contains_key(&TAG_SONY_SR2_SUBIFD_OFFSET)
+            || tags.contains_key(&TAG_SONY_SR2_SUBIFD_LENGTH)
+            || tags.contains_key(&TAG_SONY_SR2_SUBIFD_KEY)
             || tags.contains_key(&TAG_SONY_BLACK_LEVEL)
             || tags.contains_key(&TAG_SONY_WB_RGGB)
             || tags.contains_key(&TAG_SONY_CROP_TOP_LEFT)
@@ -1213,12 +1526,12 @@ fn visit_subifds_tracked<S: ByteSource + ?Sized>(
     Ok(())
 }
 
-/// Read the optional EXIF IFD (`0x8769`) and extract its `MakerNote` (`0x927C`) payload,
-/// strictly bounded by `CycleGuard`, `check_depth`, `check_ifd_entries`, and `check_metadata_bytes`.
-pub(super) fn read_exif_makernote<S: ByteSource + ?Sized>(
+/// Read the optional EXIF IFD (`0x8769`), strictly bounded by `CycleGuard`, `check_depth`,
+/// `check_ifd_entries`, and `check_metadata_bytes`.
+pub(super) fn read_exif_ifd<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     walk: &mut TiffWalk,
-) -> ImgResult<Option<Vec<u8>>> {
+) -> ImgResult<Option<ParsedIfd>> {
     let Some(exif_off) = ctx.optional_tag_u64(walk.ifd0(), TAG_EXIF_IFD)? else {
         return Ok(None);
     };
@@ -1235,17 +1548,25 @@ pub(super) fn read_exif_makernote<S: ByteSource + ?Sized>(
     }
     ctx.budget.check_depth(1)?;
     walk.guard.enter(exif_off)?;
-    let res = (|| -> ImgResult<Option<Vec<u8>>> {
-        let exif_ifd = ctx.read_ifd(exif_off, &mut walk.total_entries, &mut walk.metadata_bytes)?;
-        let Some(mn_tag) = exif_ifd.raw_tags.get(&TAG_MAKER_NOTE) else {
-            return Ok(None);
-        };
-        ctx.budget.check_metadata_bytes(mn_tag.payload_bytes)?;
-        let bytes = ctx.read_tag_bytes(mn_tag)?;
-        Ok(Some(bytes))
-    })();
+    let res = ctx.read_ifd(exif_off, &mut walk.total_entries, &mut walk.metadata_bytes);
     walk.guard.leave();
-    res
+    res.map(Some)
+}
+
+/// Read the optional EXIF IFD (`0x8769`) and extract its `MakerNote` (`0x927C`) payload,
+/// strictly bounded by `CycleGuard`, `check_depth`, `check_ifd_entries`, and `check_metadata_bytes`.
+pub(super) fn read_exif_makernote<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    walk: &mut TiffWalk,
+) -> ImgResult<Option<Vec<u8>>> {
+    let Some(exif_ifd) = read_exif_ifd(ctx, walk)? else {
+        return Ok(None);
+    };
+    let Some(mn_tag) = exif_ifd.raw_tags.get(&TAG_MAKER_NOTE) else {
+        return Ok(None);
+    };
+    ctx.budget.check_metadata_bytes(mn_tag.payload_bytes)?;
+    ctx.read_tag_bytes(mn_tag).map(Some)
 }
 
 /// Parse a single embedded TIFF IFD inside an already-bounded `MakerNote` slice.

@@ -1524,6 +1524,157 @@ pub(crate) unsafe fn bayer_unpack_12be_u16(src: &[u8], dst: &mut [u16]) {
     }
 }
 
+struct Arw2NeonConsts {
+    shuf_lo: uint8x16_t,
+    shuf_hi: uint8x16_t,
+    shift_lo: int16x8_t,
+    shift_hi: int16x8_t,
+    mask7f: uint16x8_t,
+    idx8: uint8x16_t,
+    idx16_lo: uint16x8_t,
+    idx16_hi: uint16x8_t,
+    max11: uint16x8_t,
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn arw2_decode_block_neon(
+    block: &[u8; 16],
+    hdr: (u16, u16, u8, u8, u32),
+    c: &Arw2NeonConsts,
+) -> (uint16x8_t, uint16x8_t) {
+    let (max_v, min_v, imax, imin, sh) = hdr;
+    let min_vec = vdupq_n_u16(min_v);
+    if imax == imin {
+        return (min_vec, min_vec);
+    }
+    // SAFETY: `block` is 16 readable bytes (align 1).
+    let raw = unsafe { vld1q_u8(block.as_ptr()) };
+    let p_lo = vreinterpretq_u16_u8(vqtbl1q_u8(raw, c.shuf_lo));
+    let p_hi = vreinterpretq_u16_u8(vqtbl1q_u8(raw, c.shuf_hi));
+    let d_lo = vandq_u16(vshlq_u16(p_lo, c.shift_lo), c.mask7f);
+    let d_hi = vandq_u16(vshlq_u16(p_hi, c.shift_hi), c.mask7f);
+    let d8 = vcombine_u8(vmovn_u16(d_lo), vmovn_u16(d_hi));
+
+    // `vcgtq_u8` produces `0xFF` (`-1` mod 256) for lanes past `imax`/`imin`.
+    let gt_max = vcgtq_u8(c.idx8, vdupq_n_u8(imax));
+    let gt_min = vcgtq_u8(c.idx8, vdupq_n_u8(imin));
+    let perm = vaddq_u8(c.idx8, vaddq_u8(gt_max, gt_min));
+    let placed = vqtbl1q_u8(d8, perm);
+
+    let sh_vec = vdupq_n_s16(sh as i16);
+    let max_vec = vdupq_n_u16(max_v);
+    let imin_vec = vdupq_n_u16(u16::from(imin));
+    let imax_vec = vdupq_n_u16(u16::from(imax));
+
+    let mut v_lo = vshlq_u16(vmovl_u8(vget_low_u8(placed)), sh_vec);
+    let mut v_hi = vshlq_u16(vmovl_high_u8(placed), sh_vec);
+    v_lo = vminq_u16(vaddq_u16(v_lo, min_vec), c.max11);
+    v_hi = vminq_u16(vaddq_u16(v_hi, min_vec), c.max11);
+    v_lo = vbslq_u16(vceqq_u16(c.idx16_lo, imin_vec), min_vec, v_lo);
+    v_hi = vbslq_u16(vceqq_u16(c.idx16_hi, imin_vec), min_vec, v_hi);
+    v_lo = vbslq_u16(vceqq_u16(c.idx16_lo, imax_vec), max_vec, v_lo);
+    v_hi = vbslq_u16(vceqq_u16(c.idx16_hi, imax_vec), max_vec, v_hi);
+    (v_lo, v_hi)
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn arw2_apply_tone_neon(
+    val11: uint16x8_t,
+    k: &[uint16x8_t; 4],
+    mask: uint16x8_t,
+) -> uint16x8_t {
+    let x = vshlq_n_u16::<1>(val11);
+    let s0 = vqsubq_u16(x, k[0]);
+    let s1 = vshlq_n_u16::<1>(vqsubq_u16(x, k[1]));
+    let s2 = vshlq_n_u16::<2>(vqsubq_u16(x, k[2]));
+    let s3 = vshlq_n_u16::<3>(vqsubq_u16(x, k[3]));
+    let y01 = vqaddq_u16(x, vqaddq_u16(s0, s1));
+    let y = vqaddq_u16(y01, vqaddq_u16(s2, s3));
+    vminq_u16(y, mask)
+}
+
+/// # Safety
+/// Caller must ensure `neon` is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn arw2_unpack_row_u16(
+    src: &[u8],
+    dst: &mut [u16],
+    shift_up: u8,
+    tone_knees: Option<[u16; 4]>,
+) -> Result<(), usize> {
+    if cfg!(target_endian = "big") || tone_knees.is_some_and(|k| !scalar::arw2_knees_monotonic(k)) {
+        return scalar::arw2_unpack_row_u16(src, dst, shift_up, tone_knees);
+    }
+    const SHUF_LO: [u8; 16] = [3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 9, 10];
+    const SHUF_HI: [u8; 16] = [
+        10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+    const SHIFT_LO: [i16; 8] = [-6, -5, -4, -3, -2, -1, 0, -7];
+    const SHIFT_HI: [i16; 8] = [-6, -5, -4, -3, -2, -1, 0, 0];
+    const IDX8: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const IDX16_LO: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    const IDX16_HI: [u16; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+    // SAFETY: All constant arrays are properly aligned and match the exact NEON load widths.
+    let c = unsafe {
+        Arw2NeonConsts {
+            shuf_lo: vld1q_u8(SHUF_LO.as_ptr()),
+            shuf_hi: vld1q_u8(SHUF_HI.as_ptr()),
+            shift_lo: vld1q_s16(SHIFT_LO.as_ptr()),
+            shift_hi: vld1q_s16(SHIFT_HI.as_ptr()),
+            mask7f: vdupq_n_u16(0x7F),
+            idx8: vld1q_u8(IDX8.as_ptr()),
+            idx16_lo: vld1q_u16(IDX16_LO.as_ptr()),
+            idx16_hi: vld1q_u16(IDX16_HI.as_ptr()),
+            max11: vdupq_n_u16(0x7FF),
+        }
+    };
+    let sh_up = shift_up.min(5);
+    let mask = u16::MAX >> (16 - (11 + sh_up));
+    let mask_vec = vdupq_n_u16(mask);
+    let sh_up_vec = vdupq_n_s16(i16::from(sh_up));
+    let knee_vecs = tone_knees.map(|k| {
+        [
+            vdupq_n_u16(k[0]),
+            vdupq_n_u16(k[1]),
+            vdupq_n_u16(k[2]),
+            vdupq_n_u16(k[3]),
+        ]
+    });
+
+    let groups = (src.len() / 32).min(dst.len() / 32);
+    let (src32, _) = src[..groups * 32].as_chunks::<32>();
+    let (dst32, _) = dst[..groups * 32].as_chunks_mut::<32>();
+    for (g_idx, (group, out)) in src32.iter().zip(dst32.iter_mut()).enumerate() {
+        let base = g_idx * 32;
+        let (blocks, _) = group.as_chunks::<16>();
+        let h0 = scalar::parse_arw2_header(&blocks[0]).ok_or(base)?;
+        let h1 = scalar::parse_arw2_header(&blocks[1]).ok_or(base + 16)?;
+        // SAFETY: Caller guarantees `neon`; `out` is 32 aligned writable `u16`s (64 bytes).
+        unsafe {
+            let (mut e_lo, mut e_hi) = arw2_decode_block_neon(&blocks[0], h0, &c);
+            let (mut o_lo, mut o_hi) = arw2_decode_block_neon(&blocks[1], h1, &c);
+            if let Some(ref kv) = knee_vecs {
+                e_lo = arw2_apply_tone_neon(e_lo, kv, mask_vec);
+                e_hi = arw2_apply_tone_neon(e_hi, kv, mask_vec);
+                o_lo = arw2_apply_tone_neon(o_lo, kv, mask_vec);
+                o_hi = arw2_apply_tone_neon(o_hi, kv, mask_vec);
+            } else if sh_up != 0 {
+                e_lo = vandq_u16(vshlq_u16(e_lo, sh_up_vec), mask_vec);
+                e_hi = vandq_u16(vshlq_u16(e_hi, sh_up_vec), mask_vec);
+                o_lo = vandq_u16(vshlq_u16(o_lo, sh_up_vec), mask_vec);
+                o_hi = vandq_u16(vshlq_u16(o_hi, sh_up_vec), mask_vec);
+            }
+            let dp = out.as_mut_ptr();
+            vst2q_u16(dp, uint16x8x2_t(e_lo, o_lo));
+            vst2q_u16(dp.add(16), uint16x8x2_t(e_hi, o_hi));
+        }
+    }
+    Ok(())
+}
+
 /// # Safety
 /// Caller must ensure `neon` is available at runtime.
 #[target_feature(enable = "neon")]
@@ -3086,6 +3237,10 @@ pub(crate) unsafe fn exr_f32_to_f16_bits(src: &[f32], dst: &mut [u16]) {
 /// (emitted via `core::arch::asm!` because `vcvt_f32_f16` / `stdarch_neon_f16` is unstable
 /// on workspace MSRV 1.90 / Rust 1.93). Callers must filter NaN lanes when exact signaling
 /// NaN payloads must be preserved, since `fcvtl` quiets `sNaN`.
+///
+/// Note: `fcvtl`/`fcvtl2` are baseline ARMv8.0-A AdvSIMD instructions; gating on `neon,fp16`
+/// is intentionally conservative to keep them paired with the runtime-detected `fp16` tier
+/// while preserving the baseline `neon` fallback path for non-`fp16` cores.
 #[target_feature(enable = "neon,fp16")]
 #[inline]
 unsafe fn fcvtl_f16_to_f32_x8(h: uint16x8_t) -> (uint32x4_t, uint32x4_t) {
@@ -3108,6 +3263,9 @@ unsafe fn fcvtl_f16_to_f32_x8(h: uint16x8_t) -> (uint32x4_t, uint32x4_t) {
 
 /// Narrow 8 IEEE 754 binary32 lanes to `uint16x8_t` binary16 via `fcvtn`/`fcvtn2`
 /// (round-to-nearest-ties-to-even under the default AArch64 `FPCR`).
+///
+/// Note: `fcvtn`/`fcvtn2` are baseline ARMv8.0-A AdvSIMD instructions; gating on `neon,fp16`
+/// is intentionally conservative to match the runtime-detected `fp16` dispatch tier.
 #[target_feature(enable = "neon,fp16")]
 #[inline]
 unsafe fn fcvtn_f32_to_f16_x8(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
@@ -3345,6 +3503,12 @@ pub(crate) unsafe fn exr_dwa_idct_8x8_f16(src: &[u16; 64], dst: &mut [f32; 64]) 
 }
 
 /// Hardware `fcvtl`/`fcvtl2` variant of [`exr_dwa_idct_8x8_f16`] (128 B input block).
+///
+/// Note: delegates to `dwa_idct_8x8_from_quads` (`#[target_feature(enable = "neon")]`) to
+/// avoid duplicating the 8×8 IDCT body; because the caller is `neon,fp16`, LLVM keeps that
+/// call as a non-inlined `bl` across the `target_feature` boundary and passes the widened
+/// quad arguments beyond the register ABI on the stack (`6` `q`-register stack stores on
+/// `apple-m2`).
 ///
 /// # Safety
 /// Caller must ensure both `neon` and `fp16` are available at runtime.

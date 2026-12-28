@@ -6959,6 +6959,16 @@ mod tests {
         assert!(!storage_handle_usage(false).contains(wgpu::BufferUsages::MAP_READ));
 
         if !gpu.mappable_primary_buffers_enabled() {
+            let info = gpu.adapter_info();
+            assert_ne!(
+                gpu.memory_architecture(),
+                GpuMemoryArchitecture::Software,
+                "expected MAPPABLE_PRIMARY_BUFFERS on Software adapter {info:?}"
+            );
+            eprintln!(
+                "SKIP zero_copy_upload_usage_packed_u8_and_concurrent_handle_access: \
+                 MAPPABLE_PRIMARY_BUFFERS unavailable on {info:?}"
+            );
             return;
         }
 

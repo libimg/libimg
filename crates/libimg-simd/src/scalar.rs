@@ -607,6 +607,96 @@ pub fn bayer_unpack_12be_u16(src: &[u8], dst: &mut [u16]) {
     }
 }
 
+#[inline]
+fn eval_arw2_tone_curve(val11: u16, knees: [u16; 4], mask: u16) -> u16 {
+    let x = u32::from(val11) << 1;
+    let bounds = [
+        0u32,
+        u32::from(knees[0]),
+        u32::from(knees[1]),
+        u32::from(knees[2]),
+        u32::from(knees[3]),
+        4096u32,
+    ];
+    let mut y = 0u32;
+    for seg in 0..5usize {
+        let lo = bounds[seg];
+        let hi = bounds[seg + 1];
+        if x <= lo {
+            break;
+        }
+        let span = x.min(hi).saturating_sub(lo);
+        y = y.saturating_add(span << seg);
+    }
+    y.min(u32::from(mask)) as u16
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+pub(crate) fn arw2_knees_monotonic(knees: [u16; 4]) -> bool {
+    knees[0] <= knees[1] && knees[1] <= knees[2] && knees[2] <= knees[3] && knees[3] <= 4096
+}
+
+#[inline]
+pub(crate) fn parse_arw2_header(block: &[u8; 16]) -> Option<(u16, u16, u8, u8, u32)> {
+    let hdr = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+    let max_v = (hdr & 0x7FF) as u16;
+    let min_v = ((hdr >> 11) & 0x7FF) as u16;
+    let imax = ((hdr >> 22) & 0x0F) as u8;
+    let imin = ((hdr >> 26) & 0x0F) as u8;
+    if max_v < min_v || (imax == imin && max_v != min_v) {
+        return None;
+    }
+    let span = max_v - min_v;
+    let sh = 16 - (span >> 7).leading_zeros();
+    Some((max_v, min_v, imax, imin, sh))
+}
+
+/// Scalar reference for [`crate::arw2_unpack_row_u16`].
+pub fn arw2_unpack_row_u16(
+    src: &[u8],
+    dst: &mut [u16],
+    shift_up: u8,
+    tone_knees: Option<[u16; 4]>,
+) -> Result<(), usize> {
+    let sh_up = shift_up.min(5);
+    let mask = u16::MAX >> (16 - (11 + sh_up));
+    let groups = (src.len() / 32).min(dst.len() / 32);
+    let (src32, _) = src[..groups * 32].as_chunks::<32>();
+    let (dst32, _) = dst[..groups * 32].as_chunks_mut::<32>();
+    for (g_idx, (group, out)) in src32.iter().zip(dst32.iter_mut()).enumerate() {
+        let base = g_idx * 32;
+        let (blocks, _) = group.as_chunks::<16>();
+        let h0 = parse_arw2_header(&blocks[0]).ok_or(base)?;
+        let h1 = parse_arw2_header(&blocks[1]).ok_or(base + 16)?;
+        for (parity, (block, (max_v, min_v, imax, imin, sh))) in
+            [(&blocks[0], h0), (&blocks[1], h1)].into_iter().enumerate()
+        {
+            let bits = u128::from_le_bytes(*block);
+            let imax = usize::from(imax);
+            let imin = usize::from(imin);
+            let mut bit_pos = 30u32;
+            for i in 0..16usize {
+                let val11 = if i == imax {
+                    max_v
+                } else if i == imin || imax == imin {
+                    min_v
+                } else {
+                    let delta = ((bits >> bit_pos) & 0x7F) as u16;
+                    bit_pos += 7;
+                    (delta << sh).saturating_add(min_v).min(0x7FF)
+                };
+                out[i * 2 + parity] = if let Some(knees) = tone_knees {
+                    eval_arw2_tone_curve(val11, knees, mask)
+                } else {
+                    (val11 << sh_up) & mask
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Scalar reference for [`crate::bayer_normalize_row_u16_to_f32`].
 #[inline]
 pub fn bayer_normalize_row_u16_to_f32(

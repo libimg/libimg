@@ -1524,6 +1524,135 @@ pub(crate) mod avx2 {
         }
     }
 
+    struct Arw2Avx2Consts {
+        shuf: __m256i,
+        mul: __m256i,
+        idx8: __m128i,
+        idx16: __m256i,
+        max11: __m256i,
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn arw2_decode_block_avx2(
+        block: &[u8; 16],
+        hdr: (u16, u16, u8, u8, u32),
+        c: &Arw2Avx2Consts,
+    ) -> __m256i {
+        let (max_v, min_v, imax, imin, sh) = hdr;
+        let min_vec = _mm256_set1_epi16(min_v as i16);
+        if imax == imin {
+            return min_vec;
+        }
+        // SAFETY: `block` is 16 readable bytes; `_mm_loadu_si128` is unaligned.
+        let raw128 = unsafe { _mm_loadu_si128(block.as_ptr().cast::<__m128i>()) };
+        let raw256 = _mm256_broadcastsi128_si256(raw128);
+        let pairs = _mm256_shuffle_epi8(raw256, c.shuf);
+        // Shift each 7-bit delta into bits 9..16, then logically shift right by 9 (no mask needed).
+        let d16 = _mm256_srli_epi16::<9>(_mm256_mullo_epi16(pairs, c.mul));
+        let d_lo = _mm256_castsi256_si128(d16);
+        let d_hi = _mm256_extracti128_si256::<1>(d16);
+        let d8 = _mm_packus_epi16(d_lo, d_hi);
+
+        let gt_max = _mm_cmpgt_epi8(c.idx8, _mm_set1_epi8(imax as i8));
+        let gt_min = _mm_cmpgt_epi8(c.idx8, _mm_set1_epi8(imin as i8));
+        let perm = _mm_add_epi8(c.idx8, _mm_add_epi8(gt_max, gt_min));
+        let placed8 = _mm_shuffle_epi8(d8, perm);
+
+        let placed16 = _mm256_cvtepu8_epi16(placed8);
+        let scaled = _mm256_sll_epi16(placed16, _mm_cvtsi32_si128(sh as i32));
+        // `127 * 16 + 2047 = 4079 <= u16::MAX`, so addition cannot overflow before clamping.
+        let mut vals = _mm256_min_epu16(_mm256_add_epi16(scaled, min_vec), c.max11);
+        let eq_min = _mm256_cmpeq_epi16(c.idx16, _mm256_set1_epi16(i16::from(imin)));
+        let eq_max = _mm256_cmpeq_epi16(c.idx16, _mm256_set1_epi16(i16::from(imax)));
+        vals = _mm256_blendv_epi8(vals, min_vec, eq_min);
+        _mm256_blendv_epi8(vals, _mm256_set1_epi16(max_v as i16), eq_max)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn arw2_apply_tone_avx2(val11: __m256i, k: &[__m256i; 4], mask: __m256i) -> __m256i {
+        // `x = val11 << 1 <= 4094`; for monotonic knees in `0..=4096`, the 5-segment curve
+        // with slopes 1, 2, 4, 8, 16 equals `x + sum_j (max(x - k_j, 0) << j) <= 65504`.
+        let x = _mm256_slli_epi16::<1>(val11);
+        let s0 = _mm256_subs_epu16(x, k[0]);
+        let s1 = _mm256_slli_epi16::<1>(_mm256_subs_epu16(x, k[1]));
+        let s2 = _mm256_slli_epi16::<2>(_mm256_subs_epu16(x, k[2]));
+        let s3 = _mm256_slli_epi16::<3>(_mm256_subs_epu16(x, k[3]));
+        let y01 = _mm256_adds_epu16(x, _mm256_adds_epu16(s0, s1));
+        let y = _mm256_adds_epu16(y01, _mm256_adds_epu16(s2, s3));
+        _mm256_min_epu16(y, mask)
+    }
+
+    /// # Safety
+    /// Caller must ensure `avx2` is available at runtime.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn arw2_unpack_row_u16(
+        src: &[u8],
+        dst: &mut [u16],
+        shift_up: u8,
+        tone_knees: Option<[u16; 4]>,
+    ) -> Result<(), usize> {
+        if let Some(knees) = tone_knees
+            && !scalar::arw2_knees_monotonic(knees)
+        {
+            return scalar::arw2_unpack_row_u16(src, dst, shift_up, tone_knees);
+        }
+        let sh_up = shift_up.min(5);
+        let mask = u16::MAX >> (16 - (11 + sh_up));
+        let mask_vec = _mm256_set1_epi16(mask as i16);
+        let sh_up_vec = _mm_cvtsi32_si128(i32::from(sh_up));
+        let knee_vecs = tone_knees.map(|k| {
+            [
+                _mm256_set1_epi16(k[0] as i16),
+                _mm256_set1_epi16(k[1] as i16),
+                _mm256_set1_epi16(k[2] as i16),
+                _mm256_set1_epi16(k[3] as i16),
+            ]
+        });
+        let c = Arw2Avx2Consts {
+            shuf: _mm256_setr_epi8(
+                3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14,
+                14, 15, 15, -1, -1, -1, -1, -1,
+            ),
+            mul: _mm256_setr_epi16(
+                8, 16, 32, 64, 128, 256, 512, 4, 8, 16, 32, 64, 128, 256, 0, 0,
+            ),
+            idx8: _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+            idx16: _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+            max11: _mm256_set1_epi16(0x7FF),
+        };
+        let groups = (src.len() / 32).min(dst.len() / 32);
+        let (src32, _) = src[..groups * 32].as_chunks::<32>();
+        let (dst32, _) = dst[..groups * 32].as_chunks_mut::<32>();
+        for (g_idx, (group, out)) in src32.iter().zip(dst32.iter_mut()).enumerate() {
+            let base = g_idx * 32;
+            let (blocks, _) = group.as_chunks::<16>();
+            let h0 = scalar::parse_arw2_header(&blocks[0]).ok_or(base)?;
+            let h1 = scalar::parse_arw2_header(&blocks[1]).ok_or(base + 16)?;
+            // SAFETY: Caller guarantees `avx2`; `out` is 32 writable `u16`s (64 bytes).
+            unsafe {
+                let even = arw2_decode_block_avx2(&blocks[0], h0, &c);
+                let odd = arw2_decode_block_avx2(&blocks[1], h1, &c);
+                let lo = _mm256_unpacklo_epi16(even, odd);
+                let hi = _mm256_unpackhi_epi16(even, odd);
+                let mut out0 = _mm256_permute2x128_si256::<0x20>(lo, hi);
+                let mut out1 = _mm256_permute2x128_si256::<0x31>(lo, hi);
+                if let Some(ref kv) = knee_vecs {
+                    out0 = arw2_apply_tone_avx2(out0, kv, mask_vec);
+                    out1 = arw2_apply_tone_avx2(out1, kv, mask_vec);
+                } else if sh_up != 0 {
+                    out0 = _mm256_and_si256(_mm256_sll_epi16(out0, sh_up_vec), mask_vec);
+                    out1 = _mm256_and_si256(_mm256_sll_epi16(out1, sh_up_vec), mask_vec);
+                }
+                let dp = out.as_mut_ptr();
+                _mm256_storeu_si256(dp.cast::<__m256i>(), out0);
+                _mm256_storeu_si256(dp.add(16).cast::<__m256i>(), out1);
+            }
+        }
+        Ok(())
+    }
+
     #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn bayer_normalize_row_u16_to_f32(
         src: &[u16],
