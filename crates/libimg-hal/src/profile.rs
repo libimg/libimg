@@ -2047,6 +2047,13 @@ impl TargetCapabilities {
     pub fn gpu_buffer_plan(&self) -> GpuBufferPlan {
         TuningProfile::for_capabilities(self).gpu_buffer_plan(self.gpu.as_ref())
     }
+
+    /// Derive a 2D halo-tiled [`GpuTileSizing`] recommendation for large frames
+    /// (e.g. 50+ MP RAW) from `self` and an optional adapter `max_texture_dimension_2d`.
+    #[inline]
+    pub fn gpu_tile_sizing(&self, max_texture_dim_2d: Option<u32>) -> GpuTileSizing {
+        TuningProfile::for_capabilities(self).gpu_tile_sizing(self.gpu.as_ref(), max_texture_dim_2d)
+    }
 }
 
 impl TuningProfile {
@@ -2178,6 +2185,82 @@ impl TuningProfile {
             staging_slots: slots,
             max_in_flight_bytes,
             zero_copy_preferred: zero_copy,
+        }
+    }
+
+    /// Derive a 2D halo-tiled [`GpuTileSizing`] recommendation from this profile,
+    /// optional [`GpuCapabilities`], and an optional adapter `max_texture_dimension_2d`.
+    pub fn gpu_tile_sizing(
+        &self,
+        gpu: Option<&GpuCapabilities>,
+        max_texture_dim_2d: Option<u32>,
+    ) -> GpuTileSizing {
+        let plan = self.gpu_buffer_plan(gpu);
+        let max_buf = gpu.and_then(|g| g.max_buffer_bytes).filter(|&b| b > 0);
+        plan.tile_sizing_2d(max_texture_dim_2d, max_buf)
+    }
+}
+
+/// Capability-derived 2D macro-tile and workgroup sizing recommendation for
+/// halo-overlapped GPU execution of large (e.g. 50+ MP) frames.
+///
+/// Computed from [`GpuBufferPlan`] without modifying [`TuningProfile`],
+/// [`GpuCapabilities`], or [`GpuBufferPlan`] struct layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuTileSizing {
+    /// Preferred square inner (non-halo) macro-tile edge in pixels (`>= 1`).
+    pub preferred_inner_edge: u32,
+    /// Optional upper bound on padded (`inner + 2 * halo`) tile edge in pixels.
+    pub max_padded_edge: Option<u32>,
+    /// Preferred 2D pointwise/general compute workgroup `[x, y]`.
+    pub workgroup_2d: [u32; 2],
+    /// Optional upper bound on per-tile GPU VRAM working set in bytes.
+    pub max_tile_vram_bytes: Option<u64>,
+}
+
+impl GpuBufferPlan {
+    /// Compute a 2D macro-tile sizing recommendation respecting this plan's
+    /// compute tier, workgroup size, `max_in_flight_bytes`, and optional
+    /// adapter `max_texture_dimension_2d` / single-buffer byte limits.
+    #[must_use]
+    pub fn tile_sizing_2d(
+        &self,
+        max_texture_dim_2d: Option<u32>,
+        max_single_buffer_bytes: Option<u64>,
+    ) -> GpuTileSizing {
+        let base_edge: u32 = match self.tier {
+            GpuComputeTier::Software => self.tile_edge.saturating_mul(16).clamp(256, 1024),
+            GpuComputeTier::Discrete | GpuComputeTier::UnifiedStatic => {
+                self.tile_edge.saturating_mul(16).clamp(512, 2048)
+            }
+            GpuComputeTier::UnifiedDynamic => self.tile_edge.saturating_mul(12).clamp(1024, 3072),
+        };
+        let tex_cap = max_texture_dim_2d.filter(|&d| d > 0);
+        let mut edge = base_edge;
+        if let Some(d) = tex_cap {
+            edge = edge.min(d);
+        }
+        // Leave headroom for RGBA f32 (16 B/px) inside a single storage buffer.
+        if let Some(buf_cap) = max_single_buffer_bytes.filter(|&b| b > 0) {
+            let max_px = (buf_cap / 16).max(1);
+            let sq = u32::try_from(max_px.isqrt()).unwrap_or(u32::MAX).max(1);
+            edge = edge.min(sq);
+        }
+        // Leave headroom for a typical multi-buffer SmartRAW tile (~64 B/px).
+        if let Some(vram_cap) = self.max_in_flight_bytes.filter(|&b| b > 0) {
+            let max_px = (vram_cap / 64).max(1);
+            let sq = u32::try_from(max_px.isqrt()).unwrap_or(u32::MAX).max(1);
+            edge = edge.min(sq);
+        }
+        let align = self.workgroup_2d[0].max(self.workgroup_2d[1]).max(1);
+        if edge >= align {
+            edge = (edge / align) * align;
+        }
+        GpuTileSizing {
+            preferred_inner_edge: edge.max(1),
+            max_padded_edge: tex_cap,
+            workgroup_2d: self.workgroup_2d,
+            max_tile_vram_bytes: self.max_in_flight_bytes.filter(|&b| b > 0),
         }
     }
 }

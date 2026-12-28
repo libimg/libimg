@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 //! Safe, portable WebGPU/Vulkan/Metal/DX12 compute backend for `libimg`, combining:
-//! - [`shaders`]: 19 static WGSL compute shaders (`rgba_u8_to_f32`, fused `opchain`, sparse
+//! - [`shaders`]: 24 static WGSL compute shaders (`rgba_u8_to_f32`, fused `opchain`, sparse
 //!   active-tile `masked_lerp_rgba_f32`, `var<workgroup>`-tiled separable `convolve_h`/`convolve_v`,
 //!   `rgba_f32_to_u8`, `tonemap`, separable `resample_h`/`resample_v`, `mipmap_2x2`, SmartRAW
-//!   `bayer_demosaic`/`highlight_recover`/`cfa_denoise`/`xtrans_demosaic`/`raw_denoise`, and
+//!   `hot_pixel`/`bayer_demosaic`/`bayer_rcd`/`bayer_amaze`/`highlight_recover`/
+//!   `guided_highlight`/`defringe`/`cfa_denoise`/`xtrans_demosaic`/`raw_denoise`, and
 //!   guided-filter local tone mapping `ltm_prep`/`ltm_box_h`/`ltm_box_v`/`ltm_apply`) validated at
 //!   compile/init boundaries via `naga::front::wgsl::parse_str` + `naga::valid::Validator` (and
 //!   verified for Metal MSL translation in tests).
@@ -20,17 +21,19 @@ pub mod shaders;
 pub use backend::{
     DEFAULT_GPU_FRAME_LAG, GpuAdapterInfo, GpuBackendSelection, GpuBayerAlgorithm,
     GpuBayerDemosaicParams, GpuBenchmarkReport, GpuBenchmarkRequest, GpuCfaDenoiseParams,
-    GpuExecOutput, GpuGraph, GpuGraphOp, GpuGraphOutput, GpuGraphPlan, GpuHighlightRecoverParams,
-    GpuHighlightRecoveryMode, GpuImageFormat, GpuImageHandle, GpuMemoryArchitecture,
-    GpuOpChainParams, GpuRawDenoiseParams, GpuSparseDispatchStats, GpuStage, GpuStageTelemetry,
-    GpuStagingMode, GpuTimingBreakdown, GpuTransferStats, GpuTuning, GpuXTransDemosaicParams,
-    GpuXTransPattern, MAX_CONVOLVE_RADIUS, MAX_GPU_GRAPH_OPS, PackedU8Input, PinnedStagingRing,
-    WgpuBackend, WgpuConfig, lower_compiled_opchain, lower_opchain_unfused, probe_adapter,
-    probe_default_adapter,
+    GpuDefringeParams, GpuExecOutput, GpuGraph, GpuGraphOp, GpuGraphOutput, GpuGraphPlan,
+    GpuHighlightRecoverParams, GpuHighlightRecoveryMode, GpuHotPixelParams, GpuImageFormat,
+    GpuImageHandle, GpuMemoryArchitecture, GpuOpChainParams, GpuRawDenoiseParams,
+    GpuSparseDispatchStats, GpuStage, GpuStageTelemetry, GpuStagingMode, GpuTileConfig,
+    GpuTilePlan, GpuTileRect, GpuTiledOutput, GpuTimingBreakdown, GpuTransferStats, GpuTuning,
+    GpuXTransDemosaicParams, GpuXTransPattern, MAX_CONVOLVE_RADIUS, MAX_GPU_GRAPH_OPS,
+    PackedU8Input, PinnedStagingRing, WgpuBackend, WgpuConfig, lower_compiled_opchain,
+    lower_opchain_unfused, probe_adapter, probe_default_adapter,
 };
 pub use shaders::{
-    ALL_SHADERS, BAYER_DEMOSAIC_WGSL, CFA_DENOISE_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_WGSL,
-    HIGHLIGHT_RECOVER_WGSL, LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL, LTM_PREP_WGSL,
+    ALL_SHADERS, BAYER_AMAZE_WGSL, BAYER_DEMOSAIC_WGSL, BAYER_RCD_WGSL, CFA_DENOISE_WGSL,
+    CONVOLVE_H_WGSL, CONVOLVE_V_WGSL, DEFRINGE_WGSL, GUIDED_HIGHLIGHT_WGSL, HIGHLIGHT_RECOVER_WGSL,
+    HOT_PIXEL_WGSL, LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL, LTM_PREP_WGSL,
     MASKED_LERP_RGBA_F32_WGSL, MAX_SHARED_BOX_RADIUS, MAX_SHARED_CONVOLVE_RADIUS,
     MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL, OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL,
     RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL, RGBA_U8_TO_F32_WGSL, ShaderDescriptor, TONEMAP_WGSL,

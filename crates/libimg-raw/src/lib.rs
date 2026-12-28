@@ -6,6 +6,7 @@
 //! `ORF`, `RW2`, `RAF`), bilinear / Malvar-He-Cutler / RCD / X-Trans demosaicing,
 //! and pure-image SmartRAW ISP stages for `libimg`.
 
+pub mod burst;
 pub mod camera;
 pub mod dcp;
 pub mod demosaic;
@@ -15,6 +16,11 @@ pub mod formats;
 pub mod smartraw;
 pub mod unpack;
 
+pub use burst::{
+    BurstFrame, BurstFrameF32, BurstMergeOptions, BurstMergeOutput, BurstMergeStats,
+    MAX_BURST_ALIGN_RADIUS, MAX_BURST_BLOCK_SIZE, MAX_BURST_EV_ABS, MAX_BURST_FRAMES,
+    merge_raw_burst, merge_raw_burst_f32,
+};
 pub use camera::{CameraProfile, CameraRegistry};
 pub use dcp::{
     DCP_TIFF_MAGIC, DngCameraProfile, HsvLut, HsvLutEncoding, LensCorrectionProfile, MAX_DCP_BYTES,
@@ -26,7 +32,7 @@ pub use demosaic::{
     DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer,
     demosaic_bayer_with_simd, demosaic_cfa, demosaic_xtrans, demosaic_xtrans_with_bands,
     develop_raw, develop_raw_pixels, develop_raw_pixels_with_simd, develop_raw_with_simd,
-    normalize_mosaic_f32,
+    normalize_mosaic_f32, normalize_mosaic_rect_f32_into,
 };
 pub use dng::{
     DngAnyImage, DngBandExecutors, DngCompression, DngEndianness, DngFloatMosaic, DngImage,

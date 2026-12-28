@@ -20,8 +20,9 @@ use libimg_ops::{
 use serde::{Deserialize, Serialize};
 
 use crate::shaders::{
-    BAYER_DEMOSAIC_WGSL, CFA_DENOISE_WGSL, CONVOLVE_H_DIRECT_WGSL, CONVOLVE_H_WGSL,
-    CONVOLVE_V_DIRECT_WGSL, CONVOLVE_V_WGSL, HIGHLIGHT_RECOVER_WGSL, LTM_APPLY_WGSL,
+    BAYER_AMAZE_WGSL, BAYER_DEMOSAIC_WGSL, BAYER_RCD_WGSL, CFA_DENOISE_WGSL,
+    CONVOLVE_H_DIRECT_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_DIRECT_WGSL, CONVOLVE_V_WGSL,
+    DEFRINGE_WGSL, GUIDED_HIGHLIGHT_WGSL, HIGHLIGHT_RECOVER_WGSL, HOT_PIXEL_WGSL, LTM_APPLY_WGSL,
     LTM_BOX_H_WGSL, LTM_BOX_V_WGSL, LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL,
     MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL, OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL,
     RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL, RGBA_U8_TO_F32_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D,
@@ -824,6 +825,13 @@ pub enum GpuBayerAlgorithm {
     /// 5x5 gradient-corrected linear Malvar-He-Cutler Bayer interpolation.
     #[default]
     MalvarHeCutler,
+    /// 4-pass Ratio Corrected Demosaicing (RCD).
+    Rcd,
+    /// 6-pass aliasing-minimizing directional LMMSE + Nyquist-refined AMaZE.
+    Amaze,
+    /// Dual-mode edge-adaptive blend of RCD (high-contrast edges) and AMaZE
+    /// (fine textures and Nyquist-prone detail).
+    DualRcdAmaze,
 }
 
 /// Parameters for GPU SmartRAW 2x2 Bayer CFA demosaicing (`BayerF32 -> RgbaF32`).
@@ -861,6 +869,9 @@ pub enum GpuHighlightRecoveryMode {
     /// Color-ratio reconstruction with smooth hue-preserving LCH chroma roll-off.
     #[default]
     Lch,
+    /// Multi-scale 4x4 pull-push reference pyramid + 7x7 regularized guided
+    /// affine highlight reconstruction.
+    Guided,
 }
 
 /// Parameters for GPU SmartRAW highlight recovery (matching `libimg-raw` semantics).
@@ -979,6 +990,29 @@ impl GpuXTransPattern {
         }
         let _ = Self::from_rgb_indices(self.to_rgb_indices())?;
         Ok(())
+    }
+
+    /// Return this 6x6 pattern shifted so local `(0, 0)` corresponds to global `(dx, dy)`.
+    #[must_use]
+    pub const fn shifted(&self, dx: u32, dy: u32) -> Self {
+        let sx = dx % 6;
+        let sy = dy % 6;
+        if sx == 0 && sy == 0 {
+            return *self;
+        }
+        let mut cells = [0u8; 36];
+        let mut y = 0u32;
+        while y < 6 {
+            let mut x = 0u32;
+            while x < 6 {
+                cells[(y * 6 + x) as usize] = self.channel_at(x + sx, y + sy);
+                x += 1;
+            }
+            y += 1;
+        }
+        Self {
+            bits: pack_xtrans_rgb_unchecked(cells),
+        }
     }
 
     #[inline]
@@ -1883,6 +1917,11 @@ pub struct WgpuBackend {
     ltm_box_h: OnceLock<CompiledPipeline>,
     ltm_box_v: OnceLock<CompiledPipeline>,
     ltm_apply: OnceLock<CompiledPipeline>,
+    hot_pixel: OnceLock<CompiledPipeline>,
+    bayer_rcd: OnceLock<CompiledPipeline>,
+    bayer_amaze: OnceLock<CompiledPipeline>,
+    guided_highlight: OnceLock<CompiledPipeline>,
+    defringe: OnceLock<CompiledPipeline>,
     queue: wgpu::Queue,
     device: wgpu::Device,
     // Must stay last (struct fields drop in declaration order) so every pipeline, queue, and
@@ -2118,6 +2157,11 @@ impl WgpuBackend {
             ltm_box_h: OnceLock::new(),
             ltm_box_v: OnceLock::new(),
             ltm_apply: OnceLock::new(),
+            hot_pixel: OnceLock::new(),
+            bayer_rcd: OnceLock::new(),
+            bayer_amaze: OnceLock::new(),
+            guided_highlight: OnceLock::new(),
+            defringe: OnceLock::new(),
             queue,
             device,
             device_lease,
@@ -2217,6 +2261,21 @@ impl WgpuBackend {
         self.pointwise_wg
     }
 
+    /// Return the active adapter's negotiated `max_texture_dimension_2d` limit.
+    #[inline]
+    pub const fn max_texture_dimension_2d(&self) -> u32 {
+        self.limits.max_texture_dimension_2d
+    }
+
+    /// Return the active adapter's effective single storage-buffer byte limit
+    /// (`min(max_buffer_size, max_storage_buffer_binding_size)`).
+    #[inline]
+    pub const fn max_storage_buffer_bytes(&self) -> u64 {
+        let a = self.limits.max_buffer_size;
+        let b = self.limits.max_storage_buffer_binding_size;
+        if a < b { a } else { b }
+    }
+
     /// Return `budget` clamped by `self.tuning().memory_budget_bytes` when set.
     #[must_use]
     pub fn effective_budget(&self, budget: &ResourceBudget) -> ResourceBudget {
@@ -2235,7 +2294,7 @@ impl WgpuBackend {
         budget: &ResourceBudget,
     ) -> ImgResult<GpuGraphPlan> {
         let eff = self.effective_budget(budget);
-        let (plan, max_ltm_plane_bytes) = graph.plan_with_limits(
+        let (plan, scratch) = graph.plan_with_limits(
             width,
             height,
             format,
@@ -2243,22 +2302,24 @@ impl WgpuBackend {
             self.pointwise_wg,
             &eff,
         )?;
-        self.check_plan_storage_limits(&plan, max_ltm_plane_bytes)?;
+        self.check_plan_storage_limits(&plan, scratch)?;
         Ok(plan)
     }
 
     fn check_plan_storage_limits(
         &self,
         plan: &GpuGraphPlan,
-        max_ltm_plane_bytes: u64,
+        scratch: GraphScratchSpec,
     ) -> ImgResult<()> {
         self.check_storage_limit(plan.max_stage_bytes)?;
         self.check_storage_limit(plan.output_bytes)?;
         if plan.max_mask_base_bytes > 0 {
             self.check_storage_limit(plan.max_mask_base_bytes)?;
         }
-        if max_ltm_plane_bytes > 0 {
-            self.check_storage_limit(max_ltm_plane_bytes)?;
+        for sz in [scratch.a, scratch.b, scratch.c, scratch.ca] {
+            if sz > 0 {
+                self.check_storage_limit(sz)?;
+            }
         }
         Ok(())
     }
@@ -2522,6 +2583,87 @@ impl WgpuBackend {
         })
     }
 
+    fn hot_pixel_pipeline(&self) -> &CompiledPipeline {
+        self.hot_pixel.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-hot-pixel",
+                HOT_PIXEL_WGSL,
+                "hot_pixel",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    fn bayer_rcd_pipeline(&self) -> &CompiledPipeline {
+        self.bayer_rcd.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-bayer-rcd",
+                BAYER_RCD_WGSL,
+                "bayer_rcd",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    fn bayer_amaze_pipeline(&self) -> &CompiledPipeline {
+        self.bayer_amaze.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-bayer-amaze",
+                BAYER_AMAZE_WGSL,
+                "bayer_amaze",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                ],
+            )
+        })
+    }
+
+    fn guided_highlight_pipeline(&self) -> &CompiledPipeline {
+        self.guided_highlight.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-guided-highlight",
+                GUIDED_HIGHLIGHT_WGSL,
+                "guided_highlight",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    fn defringe_pipeline(&self) -> &CompiledPipeline {
+        self.defringe.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-defringe",
+                DEFRINGE_WGSL,
+                "defringe",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
     fn warm_ltm_pipelines(&self) {
         let _ = (
             self.ltm_prep_pipeline(),
@@ -2553,8 +2695,18 @@ impl WgpuBackend {
                         self.warm_ltm_pipelines();
                     }
                 }
-                GpuGraphOp::HighlightRecover(_) => {
-                    let _ = self.highlight_recover_pipeline();
+                GpuGraphOp::HighlightRecover(p) => {
+                    if p.mode == GpuHighlightRecoveryMode::Guided {
+                        let _ = self.guided_highlight_pipeline();
+                    } else {
+                        let _ = self.highlight_recover_pipeline();
+                    }
+                }
+                GpuGraphOp::HotPixel(_) => {
+                    let _ = self.hot_pixel_pipeline();
+                }
+                GpuGraphOp::Defringe(_) => {
+                    let _ = self.defringe_pipeline();
                 }
                 GpuGraphOp::CfaDenoise(_) => {
                     let _ = self.cfa_denoise_pipeline();
@@ -2579,9 +2731,20 @@ impl WgpuBackend {
                 GpuGraphOp::Mipmap2x2 => {
                     let _ = self.mipmap_2x2_pipeline();
                 }
-                GpuGraphOp::BayerDemosaic(_) => {
-                    let _ = self.bayer_demosaic_pipeline();
-                }
+                GpuGraphOp::BayerDemosaic(p) => match p.algorithm {
+                    GpuBayerAlgorithm::Bilinear | GpuBayerAlgorithm::MalvarHeCutler => {
+                        let _ = self.bayer_demosaic_pipeline();
+                    }
+                    GpuBayerAlgorithm::Rcd => {
+                        let _ = self.bayer_rcd_pipeline();
+                    }
+                    GpuBayerAlgorithm::Amaze => {
+                        let _ = self.bayer_amaze_pipeline();
+                    }
+                    GpuBayerAlgorithm::DualRcdAmaze => {
+                        let _ = (self.bayer_rcd_pipeline(), self.bayer_amaze_pipeline());
+                    }
+                },
             }
         }
     }
@@ -4229,15 +4392,25 @@ impl WgpuBackend {
                 }
                 GpuStage::HighlightRecover(params) => {
                     params.validate()?;
-                    let _ = self.highlight_recover_pipeline();
-                    let chunk_uniforms = self.upload_chunk_uniforms(
-                        ledger,
-                        "libimg-highlight-u",
-                        &chunks_2d,
-                        budget,
-                        |ox, oy| encode_highlight_uniform(params, width, height, ox, oy),
-                    )?;
-                    out.push(PreparedStage::HighlightRecover { chunk_uniforms });
+                    if params.mode == GpuHighlightRecoveryMode::Guided {
+                        let _ = self.guided_highlight_pipeline();
+                        out.push(self.prepare_guided_stage(
+                            ledger,
+                            (width, height),
+                            params,
+                            budget,
+                        )?);
+                    } else {
+                        let _ = self.highlight_recover_pipeline();
+                        let chunk_uniforms = self.upload_chunk_uniforms(
+                            ledger,
+                            "libimg-highlight-u",
+                            &chunks_2d,
+                            budget,
+                            |ox, oy| encode_highlight_uniform(params, width, height, ox, oy),
+                        )?;
+                        out.push(PreparedStage::HighlightRecover { chunk_uniforms });
+                    }
                 }
                 GpuStage::RawDenoise(params) => {
                     params.validate()?;
@@ -4416,6 +4589,26 @@ impl WgpuBackend {
                         chunk_uniforms,
                         ts_cursor,
                     );
+                    cur = next;
+                }
+                PreparedStage::GuidedHighlight {
+                    guided,
+                    pyr_a,
+                    pyr_b,
+                } => {
+                    let next = 1 - cur;
+                    self.dispatch_guided_highlight(
+                        encoder,
+                        ledger,
+                        (ping_pong[cur], ping_pong[next]),
+                        (
+                            pyr_a.as_ref().map(|b| &b.buffer),
+                            pyr_b.as_ref().map(|b| &b.buffer),
+                            None,
+                        ),
+                        guided,
+                        ts_cursor,
+                    )?;
                     cur = next;
                 }
                 PreparedStage::RawDenoise { chunk_uniforms } => {
@@ -4858,6 +5051,11 @@ enum PreparedStage {
     HighlightRecover {
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
+    GuidedHighlight {
+        guided: Box<PreparedGuided>,
+        pyr_a: Option<TrackedGpuBuffer>,
+        pyr_b: Option<TrackedGpuBuffer>,
+    },
     RawDenoise {
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
@@ -4880,6 +5078,7 @@ impl PreparedStage {
             | Self::ToneMap { chunk_uniforms }
             | Self::HighlightRecover { chunk_uniforms }
             | Self::RawDenoise { chunk_uniforms } => chunk_uniforms.len(),
+            Self::GuidedHighlight { guided, .. } => guided.pass_count(),
             Self::LocalToneMap { ltm, .. } => ltm.pass_count(),
             Self::SeparableConvolve { chunk_uniforms, .. } => chunk_uniforms.len() * 2,
             Self::MaskedLerp(m) => m.chunk_uniforms.len(),
@@ -4894,6 +5093,19 @@ impl PreparedStage {
             | Self::RawDenoise { chunk_uniforms } => {
                 for (u, _, _) in chunk_uniforms {
                     dst.push(u);
+                }
+            }
+            Self::GuidedHighlight {
+                guided,
+                pyr_a,
+                pyr_b,
+            } => {
+                guided.collect_buffers(dst);
+                if let Some(a) = pyr_a {
+                    dst.push(a);
+                }
+                if let Some(b) = pyr_b {
+                    dst.push(b);
                 }
             }
             Self::LocalToneMap {
@@ -5470,6 +5682,8 @@ pub enum GpuGraphOp {
     },
     /// One `2x2` box-downsample mip step to [`next_mip_dims`] (`RgbaF32 -> RgbaF32`).
     Mipmap2x2,
+    /// SmartRAW adaptive pre-demosaic 5x5 hot/dead-pixel suppression (`BayerF32 -> BayerF32`).
+    HotPixel(GpuHotPixelParams),
     /// SmartRAW pre-demosaic CFA denoise for Bayer or 6x6 X-Trans (`BayerF32 -> BayerF32`).
     CfaDenoise(GpuCfaDenoiseParams),
     /// SmartRAW 2x2 Bayer CFA demosaic (`BayerF32 -> RgbaF32`).
@@ -5478,6 +5692,8 @@ pub enum GpuGraphOp {
     XTransDemosaic(GpuXTransDemosaicParams),
     /// SmartRAW highlight channel recovery (`RgbaF32 -> RgbaF32`).
     HighlightRecover(GpuHighlightRecoverParams),
+    /// SmartRAW radial lateral CA correction and purple/green defringing (`RgbaF32 -> RgbaF32`).
+    Defringe(GpuDefringeParams),
     /// SmartRAW post-demosaic 5x5 edge-preserving luma/chroma denoise (`RgbaF32 -> RgbaF32`).
     RawDenoise(GpuRawDenoiseParams),
 }
@@ -5626,6 +5842,10 @@ impl GpuGraph {
         self.push(GpuGraphOp::Mipmap2x2)
     }
 
+    pub fn hot_pixel(&mut self, params: GpuHotPixelParams) -> &mut Self {
+        self.push(GpuGraphOp::HotPixel(params))
+    }
+
     pub fn cfa_denoise(&mut self, params: GpuCfaDenoiseParams) -> &mut Self {
         self.push(GpuGraphOp::CfaDenoise(params))
     }
@@ -5640,6 +5860,10 @@ impl GpuGraph {
 
     pub fn highlight_recover(&mut self, params: GpuHighlightRecoverParams) -> &mut Self {
         self.push(GpuGraphOp::HighlightRecover(params))
+    }
+
+    pub fn defringe(&mut self, params: GpuDefringeParams) -> &mut Self {
+        self.push(GpuGraphOp::Defringe(params))
     }
 
     pub fn raw_denoise(&mut self, params: GpuRawDenoiseParams) -> &mut Self {
@@ -5705,7 +5929,25 @@ impl GpuGraph {
         max_wg_per_dim: u32,
         pointwise_wg: [u32; 2],
         budget: &ResourceBudget,
-    ) -> ImgResult<(GpuGraphPlan, u64)> {
+    ) -> ImgResult<(GpuGraphPlan, GraphScratchSpec)> {
+        self.plan_with_limits_ext(
+            (width, height, format),
+            max_wg_per_dim,
+            pointwise_wg,
+            false,
+            budget,
+        )
+    }
+
+    fn plan_with_limits_ext(
+        &self,
+        spec: (u32, u32, GpuImageFormat),
+        max_wg_per_dim: u32,
+        pointwise_wg: [u32; 2],
+        external_guided: bool,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(GpuGraphPlan, GraphScratchSpec)> {
+        let (width, height, format) = spec;
         if self.ops.len() > MAX_GPU_GRAPH_OPS {
             return Err(ImgError::malformed_bounds(
                 "GpuGraph exceeds maximum operation count",
@@ -5723,7 +5965,7 @@ impl GpuGraph {
         let mut cur_fmt = format;
         let mut max_stage_bytes = in_bytes;
         let mut max_mask_base_bytes = 0u64;
-        let mut max_ltm_plane_bytes = 0u64;
+        let mut scratch = GraphScratchSpec::default();
         let mut kernel_steps = 0usize;
         let mut aux_bytes = 0u64;
         let add_aux = |acc: &mut u64, add: u64| -> ImgResult<()> {
@@ -5786,7 +6028,8 @@ impl GpuGraph {
                     let (u_bytes, plane_bytes, steps) =
                         plan_ltm_cost(cur_w, cur_h, max_wg_per_dim, pointwise_wg, spec.is_noop)?;
                     add_aux(&mut aux_bytes, u_bytes)?;
-                    max_ltm_plane_bytes = max_ltm_plane_bytes.max(plane_bytes);
+                    scratch.a = scratch.a.max(plane_bytes);
+                    scratch.b = scratch.b.max(plane_bytes);
                     kernel_steps += steps;
                 }
                 GpuGraphOp::LocalToneMapRolloff(p) => {
@@ -5800,7 +6043,8 @@ impl GpuGraph {
                     let (u_bytes, plane_bytes, steps) =
                         plan_ltm_cost(cur_w, cur_h, max_wg_per_dim, pointwise_wg, spec.is_noop)?;
                     add_aux(&mut aux_bytes, u_bytes)?;
-                    max_ltm_plane_bytes = max_ltm_plane_bytes.max(plane_bytes);
+                    scratch.a = scratch.a.max(plane_bytes);
+                    scratch.b = scratch.b.max(plane_bytes);
                     kernel_steps += steps;
                 }
                 GpuGraphOp::HighlightRecover(p) => {
@@ -5811,14 +6055,47 @@ impl GpuGraph {
                         GpuImageFormat::RgbaF32,
                     )?;
                     p.validate()?;
-                    add_aux(
-                        &mut aux_bytes,
-                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 48)?,
-                    )?;
-                    kernel_steps += 1;
+                    if p.mode == GpuHighlightRecoveryMode::Guided {
+                        let (u_bytes, pa, pb, steps) = plan_guided_cost(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            p.strength == 0.0 || external_guided,
+                        )?;
+                        add_aux(&mut aux_bytes, u_bytes)?;
+                        scratch.a = scratch.a.max(pa);
+                        scratch.b = scratch.b.max(pb);
+                        kernel_steps += steps;
+                    } else {
+                        add_aux(
+                            &mut aux_bytes,
+                            chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 48)?,
+                        )?;
+                        kernel_steps += 1;
+                    }
+                }
+                GpuGraphOp::Defringe(p) => {
+                    require_graph_format(idx, "Defringe", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    let (u_bytes, needs_ca, steps) =
+                        plan_defringe_cost(cur_w, cur_h, max_wg_per_dim, p)?;
+                    add_aux(&mut aux_bytes, u_bytes)?;
+                    if needs_ca {
+                        scratch.ca = scratch.ca.max(DEFRINGE_CA_BUF_BYTES);
+                    }
+                    kernel_steps += steps;
                 }
                 GpuGraphOp::RawDenoise(p) => {
                     require_graph_format(idx, "RawDenoise", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 64)?,
+                    )?;
+                    kernel_steps += 1;
+                }
+                GpuGraphOp::HotPixel(p) => {
+                    require_graph_format(idx, "HotPixel", cur_fmt, GpuImageFormat::BayerF32)?;
                     p.validate()?;
                     add_aux(
                         &mut aux_bytes,
@@ -5921,13 +6198,36 @@ impl GpuGraph {
                     p.validate()?;
                     let dst_bytes = checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?;
                     budget.check_alloc_bytes(dst_bytes)?;
-                    add_aux(
-                        &mut aux_bytes,
-                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 48)?,
-                    )?;
+                    let per_pass = chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 48)?;
+                    let steps = if cur_w < 2 || cur_h < 2 {
+                        1usize
+                    } else {
+                        match p.algorithm {
+                            GpuBayerAlgorithm::Bilinear | GpuBayerAlgorithm::MalvarHeCutler => 1,
+                            GpuBayerAlgorithm::Rcd => {
+                                scratch.a = scratch.a.max(dst_bytes);
+                                4
+                            }
+                            GpuBayerAlgorithm::Amaze => {
+                                scratch.a = scratch.a.max(dst_bytes);
+                                scratch.b = scratch.b.max(dst_bytes);
+                                6
+                            }
+                            GpuBayerAlgorithm::DualRcdAmaze => {
+                                scratch.a = scratch.a.max(dst_bytes);
+                                scratch.b = scratch.b.max(dst_bytes);
+                                scratch.c = scratch.c.max(dst_bytes);
+                                10
+                            }
+                        }
+                    };
+                    let total_u = per_pass
+                        .checked_mul(steps as u64)
+                        .ok_or_else(|| ImgError::overflow("gpu_graph_bayer_u", None, None))?;
+                    add_aux(&mut aux_bytes, total_u)?;
                     max_stage_bytes = max_stage_bytes.max(dst_bytes);
                     cur_fmt = GpuImageFormat::RgbaF32;
-                    kernel_steps += 1;
+                    kernel_steps += steps;
                 }
                 GpuGraphOp::XTransDemosaic(p) => {
                     require_graph_format(idx, "XTransDemosaic", cur_fmt, GpuImageFormat::BayerF32)?;
@@ -5945,12 +6245,8 @@ impl GpuGraph {
             }
         }
 
-        if max_ltm_plane_bytes > 0 {
-            let ltm_pair = max_ltm_plane_bytes
-                .checked_mul(2)
-                .ok_or_else(|| ImgError::overflow("gpu_graph_ltm_scratch", None, None))?;
-            add_aux(&mut aux_bytes, ltm_pair)?;
-        }
+        scratch.per_exec_aux = aux_bytes;
+        add_aux(&mut aux_bytes, scratch.total_bytes()?)?;
 
         let output_bytes = cur_fmt.checked_bytes(u64::from(cur_w) * u64::from(cur_h))?;
         let scratch_slots = if kernel_steps <= 1 { 1u64 } else { 2u64 };
@@ -5997,7 +6293,7 @@ impl GpuGraph {
                 estimated_peak_bytes: min_peak,
                 estimated_total_bytes: min_total,
             },
-            max_ltm_plane_bytes,
+            scratch,
         ))
     }
 }
@@ -6039,6 +6335,7 @@ enum UnaryKind {
     ToneMap,
     HighlightRecover,
     RawDenoise,
+    HotPixel,
     CfaDenoise,
     Mipmap2x2,
     BayerDemosaic,
@@ -6052,6 +6349,9 @@ enum PreparedGraphOp {
         resets_mask_base: bool,
         out_bytes: u64,
     },
+    BayerMultiPass(Box<PreparedBayerMulti>),
+    GuidedHighlight(Box<PreparedGuided>),
+    Defringe(Box<PreparedDefringe>),
     SeparableConvolve {
         weights: TrackedGpuBuffer,
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
@@ -6076,6 +6376,9 @@ impl PreparedGraphOp {
     fn pass_count(&self) -> usize {
         match self {
             Self::Unary { chunk_uniforms, .. } => chunk_uniforms.len(),
+            Self::BayerMultiPass(b) => b.pass_count(),
+            Self::GuidedHighlight(g) => g.pass_count(),
+            Self::Defringe(d) => d.pass_count(),
             Self::SeparableConvolve { chunk_uniforms, .. } => chunk_uniforms.len() * 2,
             Self::LocalToneMap(ltm) => ltm.pass_count(),
             Self::Resample {
@@ -6514,7 +6817,7 @@ impl WgpuBackend {
         let eff_budget = self.effective_budget(budget);
         let budget = &eff_budget;
         self.check_handle_owner(input)?;
-        let (plan, max_ltm_plane_bytes) = graph.plan_with_limits(
+        let (plan, scratch_spec) = graph.plan_with_limits(
             input.width,
             input.height,
             input.format,
@@ -6522,7 +6825,7 @@ impl WgpuBackend {
             self.pointwise_wg,
             budget,
         )?;
-        self.check_plan_storage_limits(&plan, max_ltm_plane_bytes)?;
+        self.check_plan_storage_limits(&plan, scratch_spec)?;
 
         let zero_copy = self.resolve_zero_copy(mode);
         let ledger = lctx.ledger;
@@ -6642,27 +6945,7 @@ impl WgpuBackend {
         } else {
             None
         };
-        let ltm_scratch = if max_ltm_plane_bytes > 0 {
-            let a = self.alloc_buffer(
-                ledger,
-                "libimg-graph-ltm-a",
-                max_ltm_plane_bytes,
-                wgpu::BufferUsages::STORAGE,
-                BufAllocOpts::STORAGE,
-                budget,
-            )?;
-            let b = self.alloc_buffer(
-                ledger,
-                "libimg-graph-ltm-b",
-                max_ltm_plane_bytes,
-                wgpu::BufferUsages::STORAGE,
-                BufAllocOpts::STORAGE,
-                budget,
-            )?;
-            Some((a, b))
-        } else {
-            None
-        };
+        let scratch_bufs = self.alloc_graph_scratch(ledger, scratch_spec, budget)?;
 
         let prepared = self.prepare_graph_ops(ledger, input.width, input.height, graph, budget)?;
         let total_passes = prepared
@@ -6696,7 +6979,8 @@ impl WgpuBackend {
                 ping: &ping.buffer,
                 pong: pong.as_ref().map(|b| &b.buffer),
                 mask_base: mask_base.as_ref().map(|b| &b.buffer),
-                ltm_scratch: ltm_scratch.as_ref().map(|(a, b)| (&a.buffer, &b.buffer)),
+                scratch: scratch_bufs.as_refs(),
+                global_guided_grid: None,
             },
             &prepared,
             &mut ts_cursor,
@@ -6718,7 +7002,7 @@ impl WgpuBackend {
 
         let t_gpu_ns = self.read_timestamp_pair_ns(ts_resources, total_passes);
         drop(prepared);
-        drop(ltm_scratch);
+        drop(scratch_bufs);
         drop(mask_base);
 
         // Keep only the active output slot; if the graph shrank the image, compact into
@@ -7748,13 +8032,31 @@ impl WgpuBackend {
     fn prepare_graph_ops(
         &self,
         ledger: &Arc<GpuVramLedger>,
-        mut cur_w: u32,
-        mut cur_h: u32,
+        cur_w: u32,
+        cur_h: u32,
         graph: &GpuGraph,
         budget: &ResourceBudget,
     ) -> ImgResult<Vec<PreparedGraphOp>> {
-        let mut out = Vec::with_capacity(graph.ops.len());
-        for op in &graph.ops {
+        self.prepare_graph_ops_slice(
+            ledger,
+            (cur_w, cur_h),
+            &graph.ops,
+            TileExecCtx::full_frame(cur_w, cur_h),
+            budget,
+        )
+    }
+
+    fn prepare_graph_ops_slice(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        ops: &[GpuGraphOp],
+        tctx: TileExecCtx,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<PreparedGraphOp>> {
+        let (mut cur_w, mut cur_h) = dims;
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
             match op {
                 GpuGraphOp::OpChain(params) => {
                     let chunks = self.dispatch_2d_chunks_for_wg(cur_w, cur_h, self.pointwise_wg);
@@ -7813,20 +8115,36 @@ impl WgpuBackend {
                     out.push(self.prepare_ltm_graph_op(ledger, (cur_w, cur_h), spec, budget)?);
                 }
                 GpuGraphOp::HighlightRecover(params) => {
-                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
-                    let chunk_uniforms = self.upload_chunk_uniforms(
-                        ledger,
-                        "libimg-graph-highlight-u",
-                        &chunks,
-                        budget,
-                        |ox, oy| encode_highlight_uniform(params, cur_w, cur_h, ox, oy),
-                    )?;
-                    out.push(PreparedGraphOp::Unary {
-                        kind: UnaryKind::HighlightRecover,
-                        chunk_uniforms,
-                        resets_mask_base: false,
-                        out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
-                    });
+                    if params.mode == GpuHighlightRecoveryMode::Guided {
+                        let guided = self.prepare_guided_uniforms(
+                            ledger,
+                            (cur_w, cur_h),
+                            params,
+                            tctx,
+                            budget,
+                        )?;
+                        out.push(PreparedGraphOp::GuidedHighlight(Box::new(guided)));
+                    } else {
+                        let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                        let chunk_uniforms = self.upload_chunk_uniforms(
+                            ledger,
+                            "libimg-graph-highlight-u",
+                            &chunks,
+                            budget,
+                            |ox, oy| encode_highlight_uniform(params, cur_w, cur_h, ox, oy),
+                        )?;
+                        out.push(PreparedGraphOp::Unary {
+                            kind: UnaryKind::HighlightRecover,
+                            chunk_uniforms,
+                            resets_mask_base: false,
+                            out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
+                        });
+                    }
+                }
+                GpuGraphOp::Defringe(params) => {
+                    let def =
+                        self.prepare_defringe(ledger, (cur_w, cur_h), params, tctx, budget)?;
+                    out.push(PreparedGraphOp::Defringe(Box::new(def)));
                 }
                 GpuGraphOp::RawDenoise(params) => {
                     let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
@@ -7844,8 +8162,43 @@ impl WgpuBackend {
                         out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
                     });
                 }
+                GpuGraphOp::HotPixel(params) => {
+                    let (pat_code, xtrans_bits) = encode_shifted_cfa_pattern(
+                        params.pattern,
+                        params.xtrans,
+                        tctx.origin_x,
+                        tctx.origin_y,
+                    )?;
+                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                    let chunk_uniforms = self.upload_chunk_uniforms(
+                        ledger,
+                        "libimg-graph-hot-pixel-u",
+                        &chunks,
+                        budget,
+                        |ox, oy| {
+                            encode_hot_pixel_uniform(
+                                params,
+                                (pat_code, xtrans_bits),
+                                (cur_w, cur_h),
+                                (ox, oy),
+                            )
+                        },
+                    )?;
+                    out.push(PreparedGraphOp::Unary {
+                        kind: UnaryKind::HotPixel,
+                        chunk_uniforms,
+                        resets_mask_base: false,
+                        out_bytes: GpuImageFormat::BayerF32
+                            .checked_bytes(u64::from(cur_w) * u64::from(cur_h))?,
+                    });
+                }
                 GpuGraphOp::CfaDenoise(params) => {
-                    let (pat_code, xtrans_bits) = cfa_pattern_encoding(params)?;
+                    let (pat_code, xtrans_bits) = encode_shifted_cfa_pattern(
+                        params.pattern,
+                        params.xtrans,
+                        tctx.origin_x,
+                        tctx.origin_y,
+                    )?;
                     let (modes, n_passes) = params.pass_modes();
                     let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
                     let out_bytes = GpuImageFormat::BayerF32
@@ -7874,30 +8227,55 @@ impl WgpuBackend {
                     }
                 }
                 GpuGraphOp::BayerDemosaic(params) => {
-                    let pat_xor = bayer_pattern_xor(params.pattern)?;
-                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
-                    let chunk_uniforms = self.upload_chunk_uniforms(
-                        ledger,
-                        "libimg-graph-bayer-u",
-                        &chunks,
-                        budget,
-                        |ox, oy| encode_bayer_uniform(params, pat_xor, cur_w, cur_h, ox, oy),
-                    )?;
-                    out.push(PreparedGraphOp::Unary {
-                        kind: UnaryKind::BayerDemosaic,
-                        chunk_uniforms,
-                        resets_mask_base: true,
-                        out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
-                    });
+                    let pat_xor = bayer_pattern_xor(params.pattern)? ^ tctx.bayer_phase_xor();
+                    let out_bytes = checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?;
+                    let is_multi = cur_w >= 2
+                        && cur_h >= 2
+                        && matches!(
+                            params.algorithm,
+                            GpuBayerAlgorithm::Rcd
+                                | GpuBayerAlgorithm::Amaze
+                                | GpuBayerAlgorithm::DualRcdAmaze
+                        );
+                    if is_multi {
+                        let mp = self.prepare_bayer_multi(
+                            ledger,
+                            (cur_w, cur_h),
+                            params,
+                            pat_xor,
+                            out_bytes,
+                            budget,
+                        )?;
+                        out.push(PreparedGraphOp::BayerMultiPass(Box::new(mp)));
+                    } else {
+                        let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                        let chunk_uniforms = self.upload_chunk_uniforms(
+                            ledger,
+                            "libimg-graph-bayer-u",
+                            &chunks,
+                            budget,
+                            |ox, oy| encode_bayer_uniform(params, pat_xor, cur_w, cur_h, ox, oy),
+                        )?;
+                        out.push(PreparedGraphOp::Unary {
+                            kind: UnaryKind::BayerDemosaic,
+                            chunk_uniforms,
+                            resets_mask_base: true,
+                            out_bytes,
+                        });
+                    }
                 }
                 GpuGraphOp::XTransDemosaic(params) => {
+                    let shifted = GpuXTransDemosaicParams {
+                        pattern: params.pattern.shifted(tctx.origin_x, tctx.origin_y),
+                        wb_gains: params.wb_gains,
+                    };
                     let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
                     let chunk_uniforms = self.upload_chunk_uniforms(
                         ledger,
                         "libimg-graph-xtrans-u",
                         &chunks,
                         budget,
-                        |ox, oy| encode_xtrans_uniform(params, cur_w, cur_h, ox, oy),
+                        |ox, oy| encode_xtrans_uniform(&shifted, cur_w, cur_h, ox, oy),
                     )?;
                     out.push(PreparedGraphOp::Unary {
                         kind: UnaryKind::XTransDemosaic,
@@ -8081,6 +8459,9 @@ impl WgpuBackend {
                         UnaryKind::RawDenoise => {
                             (self.raw_denoise_pipeline(), "libimg-graph-raw-denoise")
                         }
+                        UnaryKind::HotPixel => {
+                            (self.hot_pixel_pipeline(), "libimg-graph-hot-pixel")
+                        }
                         UnaryKind::CfaDenoise => {
                             (self.cfa_denoise_pipeline(), "libimg-graph-cfa-denoise")
                         }
@@ -8102,18 +8483,101 @@ impl WgpuBackend {
                     );
                     cur = dst_slot;
                     cur_bytes = *out_bytes;
-                    cur_is_rgba = *kind != UnaryKind::CfaDenoise;
+                    cur_is_rgba = !matches!(kind, UnaryKind::CfaDenoise | UnaryKind::HotPixel);
                     if *resets_mask_base {
                         mask_base_ready = false;
                     }
                 }
+                PreparedGraphOp::BayerMultiPass(mp) => {
+                    let dst_slot = next_slot(cur);
+                    self.dispatch_bayer_multi(
+                        encoder,
+                        ledger,
+                        (resolve(cur)?, resolve(dst_slot)?),
+                        bufs.scratch,
+                        mp,
+                        ts_cursor,
+                    )?;
+                    cur = dst_slot;
+                    cur_bytes = mp.out_bytes;
+                    cur_is_rgba = true;
+                    mask_base_ready = false;
+                }
+                PreparedGraphOp::GuidedHighlight(guided) => {
+                    let dst_slot = next_slot(cur);
+                    self.dispatch_guided_highlight(
+                        encoder,
+                        ledger,
+                        (resolve(cur)?, resolve(dst_slot)?),
+                        (bufs.scratch.a, bufs.scratch.b, bufs.global_guided_grid),
+                        guided,
+                        ts_cursor,
+                    )?;
+                    cur = dst_slot;
+                }
+                PreparedGraphOp::Defringe(def) => {
+                    if let Some(ref est) = def.est_chunk {
+                        let Some(ca_buf) = bufs.scratch.ca else {
+                            return Err(ImgError::malformed(
+                                "internal GpuGraph missing defringe CA scratch buffer",
+                                None,
+                            ));
+                        };
+                        let src_b = resolve(cur)?;
+                        self.dispatch_convolve_chunks(
+                            encoder,
+                            ledger,
+                            (self.defringe_pipeline(), "libimg-graph-defringe-ca-est"),
+                            (src_b, ca_buf, src_b),
+                            est,
+                            ts_cursor,
+                        );
+                    }
+                    if let Some(ref warp) = def.warp_chunks {
+                        let dst_slot = next_slot(cur);
+                        let src_b = resolve(cur)?;
+                        let aux_b = if def.est_chunk.is_some() {
+                            bufs.scratch.ca.ok_or_else(|| {
+                                ImgError::malformed(
+                                    "internal GpuGraph missing defringe CA scratch buffer",
+                                    None,
+                                )
+                            })?
+                        } else {
+                            src_b
+                        };
+                        self.dispatch_convolve_chunks(
+                            encoder,
+                            ledger,
+                            (self.defringe_pipeline(), "libimg-graph-defringe-warp"),
+                            (src_b, resolve(dst_slot)?, aux_b),
+                            warp,
+                            ts_cursor,
+                        );
+                        cur = dst_slot;
+                    }
+                    if let Some(ref fringe) = def.fringe_chunks {
+                        let dst_slot = next_slot(cur);
+                        let src_b = resolve(cur)?;
+                        self.dispatch_convolve_chunks(
+                            encoder,
+                            ledger,
+                            (self.defringe_pipeline(), "libimg-graph-defringe"),
+                            (src_b, resolve(dst_slot)?, src_b),
+                            fringe,
+                            ts_cursor,
+                        );
+                        cur = dst_slot;
+                    }
+                }
                 PreparedGraphOp::LocalToneMap(ltm) => {
-                    let Some(scratch) = bufs.ltm_scratch else {
+                    let (Some(sa), Some(sb)) = (bufs.scratch.a, bufs.scratch.b) else {
                         return Err(ImgError::malformed(
                             "internal GpuGraph missing local tone-map scratch buffers",
                             None,
                         ));
                     };
+                    let scratch = (sa, sb);
                     let mid_slot = next_slot(cur);
                     let dst_slot = next_slot(mid_slot);
                     self.dispatch_ltm(
@@ -8525,7 +8989,8 @@ struct GraphBuffers<'a> {
     ping: &'a wgpu::Buffer,
     pong: Option<&'a wgpu::Buffer>,
     mask_base: Option<&'a wgpu::Buffer>,
-    ltm_scratch: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
+    scratch: GraphScratchRefs<'a>,
+    global_guided_grid: Option<&'a wgpu::Buffer>,
 }
 
 fn has_mask_before_reset(ops: &[PreparedGraphOp]) -> bool {
@@ -8536,6 +9001,7 @@ fn has_mask_before_reset(ops: &[PreparedGraphOp]) -> bool {
                 resets_mask_base: true,
                 ..
             }
+            | PreparedGraphOp::BayerMultiPass(_)
             | PreparedGraphOp::Resample { .. } => return false,
             _ => {}
         }
@@ -8681,7 +9147,7 @@ fn encode_highlight_uniform(
     let mode = match params.mode {
         GpuHighlightRecoveryMode::Clip => 0,
         GpuHighlightRecoveryMode::ColorRatio => 1,
-        GpuHighlightRecoveryMode::Lch => 2,
+        GpuHighlightRecoveryMode::Lch | GpuHighlightRecoveryMode::Guided => 2,
     };
     let mut buf = [0u8; 48];
     write_vec4_u32(&mut buf, 0, [width, height, mode, 0]);
@@ -8708,8 +9174,12 @@ fn encode_bayer_uniform(
     oy: u32,
 ) -> [u8; 48] {
     let algo = match params.algorithm {
-        GpuBayerAlgorithm::Bilinear => 0,
         GpuBayerAlgorithm::MalvarHeCutler => 1,
+        // Multi-pass algorithms only reach `bayer_demosaic` for degenerate 1D (w==1 || h==1) frames.
+        GpuBayerAlgorithm::Bilinear
+        | GpuBayerAlgorithm::Rcd
+        | GpuBayerAlgorithm::Amaze
+        | GpuBayerAlgorithm::DualRcdAmaze => 0,
     };
     let mut buf = [0u8; 48];
     write_vec4_u32(&mut buf, 0, [width, height, pat_xor, algo]);
@@ -8886,12 +9356,20 @@ fn encode_ltm_apply_uniform(spec: &LtmSpec, width: u32, height: u32, ox: u32, oy
     buf
 }
 
-fn cfa_pattern_encoding(params: &GpuCfaDenoiseParams) -> ImgResult<(u32, [u32; 4])> {
-    if params.pattern == CfaPattern::XTrans6x6 {
-        let xp = params.xtrans.unwrap_or(GpuXTransPattern::STANDARD);
+fn encode_shifted_cfa_pattern(
+    pattern: CfaPattern,
+    xtrans: Option<GpuXTransPattern>,
+    origin_x: u32,
+    origin_y: u32,
+) -> ImgResult<(u32, [u32; 4])> {
+    if pattern == CfaPattern::XTrans6x6 {
+        let xp = xtrans
+            .unwrap_or(GpuXTransPattern::STANDARD)
+            .shifted(origin_x, origin_y);
         Ok((4, xp.as_vec4_u32()))
     } else {
-        Ok((bayer_pattern_xor(params.pattern)?, [0; 4]))
+        let phase_xor = ((origin_y & 1) << 1) | (origin_x & 1);
+        Ok((bayer_pattern_xor(pattern)? ^ phase_xor, [0; 4]))
     }
 }
 
@@ -8971,6 +9449,2529 @@ fn encode_raw_denoise_uniform(
     write_vec4_f32(&mut buf, 32, [inv_2sy2, inv_2sc2, inv_2sl2, 0.0]);
     write_vec4_f32(&mut buf, 48, [s_cr, s_cb, luma_blend, 0.0]);
     buf
+}
+
+const GUIDED_CELL: u32 = 4;
+const GUIDED_MAX_LEVELS: usize = 12;
+const GUIDED_UNIFORM_BYTES: u64 = 80;
+const DEFRINGE_UNIFORM_BYTES: u64 = 80;
+const DEFRINGE_CA_BUF_BYTES: u64 = 48;
+const MAX_GPU_LATERAL_CA_SHIFT: f32 = 0.02;
+const MAX_GPU_AUTO_LATERAL_CA_SHIFT: f64 = 0.005;
+
+const fn default_gpu_true() -> bool {
+    true
+}
+
+const fn default_gpu_one() -> f32 {
+    1.0
+}
+
+const fn default_gpu_defringe_edge() -> f32 {
+    0.08
+}
+
+/// Parameters for GPU SmartRAW adaptive pre-demosaic 5x5 hot/dead-pixel
+/// suppression (`BayerF32 -> BayerF32`), matching `libimg_raw::HotPixelParams`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuHotPixelParams {
+    /// Source CFA pattern (2x2 Bayer or `CfaPattern::XTrans6x6`).
+    pub pattern: CfaPattern,
+    /// Optional explicit 6x6 X-Trans pattern (defaults to `STANDARD` for X-Trans).
+    #[serde(default)]
+    pub xtrans: Option<GpuXTransPattern>,
+    /// Relative outlier threshold in `[0.0, 1.0]` (`0.0` = disabled).
+    #[serde(default)]
+    pub threshold: f32,
+    /// Blend strength in `[0.0, 1.0]` toward the same-channel median (default `1.0`).
+    #[serde(default = "default_gpu_one")]
+    pub strength: f32,
+    /// Also suppress isolated dark/dead pixels (default `true`).
+    #[serde(default = "default_gpu_true")]
+    pub suppress_dead: bool,
+}
+
+impl GpuHotPixelParams {
+    pub const fn new(pattern: CfaPattern) -> Self {
+        Self {
+            pattern,
+            xtrans: None,
+            threshold: 0.0,
+            strength: 1.0,
+            suppress_dead: true,
+        }
+    }
+
+    #[inline]
+    pub const fn is_off(&self) -> bool {
+        self.threshold == 0.0 || self.strength == 0.0
+    }
+
+    pub fn validate(&self) -> ImgResult<()> {
+        if self.pattern == CfaPattern::XTrans6x6 {
+            if let Some(ref xp) = self.xtrans {
+                xp.validate()?;
+            }
+        } else {
+            let _ = bayer_pattern_xor(self.pattern)?;
+            if self.xtrans.is_some() {
+                return Err(ImgError::malformed(
+                    "hot_pixel xtrans pattern must be None for 2x2 Bayer CFA",
+                    None,
+                ));
+            }
+        }
+        for (name, v) in [("threshold", self.threshold), ("strength", self.strength)] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(ImgError::malformed(
+                    format!("hot_pixel {name} must be finite and in [0.0, 1.0]"),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parameters for GPU SmartRAW radial lateral CA correction and edge-gated
+/// purple/green chromatic defringing (`RgbaF32 -> RgbaF32`), matching
+/// `libimg_raw::DefringeParams`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuDefringeParams {
+    /// Edge-gated purple/green fringe suppression strength in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub strength: f32,
+    /// Minimum normalized local luminance contrast in `[0.0, 1.0]` (default `0.08`).
+    #[serde(default = "default_gpu_defringe_edge")]
+    pub edge_threshold: f32,
+    /// Manual radial red-channel magnification offset in `[-0.02, 0.02]`.
+    #[serde(default)]
+    pub lateral_ca_red: f32,
+    /// Manual radial blue-channel magnification offset in `[-0.02, 0.02]`.
+    #[serde(default)]
+    pub lateral_ca_blue: f32,
+    /// Estimate linear radial R/B-vs-G lateral CA (`±0.005`) on GPU and add to
+    /// the manual offsets.
+    #[serde(default)]
+    pub auto_lateral_ca: bool,
+}
+
+impl Default for GpuDefringeParams {
+    fn default() -> Self {
+        Self {
+            strength: 0.0,
+            edge_threshold: default_gpu_defringe_edge(),
+            lateral_ca_red: 0.0,
+            lateral_ca_blue: 0.0,
+            auto_lateral_ca: false,
+        }
+    }
+}
+
+impl GpuDefringeParams {
+    #[inline]
+    pub const fn is_off(&self) -> bool {
+        self.strength == 0.0
+            && self.lateral_ca_red == 0.0
+            && self.lateral_ca_blue == 0.0
+            && !self.auto_lateral_ca
+    }
+
+    pub fn validate(&self) -> ImgResult<()> {
+        for (name, v) in [
+            ("strength", self.strength),
+            ("edge_threshold", self.edge_threshold),
+        ] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(ImgError::malformed(
+                    format!("defringe {name} must be finite and in [0.0, 1.0]"),
+                    None,
+                ));
+            }
+        }
+        for (name, v) in [
+            ("lateral_ca_red", self.lateral_ca_red),
+            ("lateral_ca_blue", self.lateral_ca_blue),
+        ] {
+            if !v.is_finite()
+                || !(-MAX_GPU_LATERAL_CA_SHIFT..=MAX_GPU_LATERAL_CA_SHIFT).contains(&v)
+            {
+                return Err(ImgError::malformed(
+                    format!("defringe {name} must be finite and in [-0.02, 0.02]"),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for halo-overlapped 2D-tiled GPU SmartRAW execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GpuTileConfig {
+    /// Optional upper bound on the inner (non-halo) square tile edge in pixels.
+    /// When `None`, executes as a single tile if the entire frame fits all
+    /// device and budget limits, otherwise chooses an architecture-tuned
+    /// macro-tile edge from [`GpuTuning`].
+    #[serde(default)]
+    pub max_tile_edge: Option<u32>,
+    /// Optional upper bound on the padded (`inner + 2 * halo`) tile edge in
+    /// pixels (always further clamped to `max_texture_dimension_2d`).
+    #[serde(default)]
+    pub max_padded_edge: Option<u32>,
+    /// Optional upper bound on peak GPU VRAM bytes during tiled execution
+    /// (always further clamped to the effective `ResourceBudget::max_live_bytes`).
+    #[serde(default)]
+    pub max_tile_vram_bytes: Option<u64>,
+}
+
+impl GpuTileConfig {
+    pub fn validate(&self) -> ImgResult<()> {
+        if self.max_tile_edge == Some(0) {
+            return Err(ImgError::malformed(
+                "GpuTileConfig.max_tile_edge must be >= 1",
+                None,
+            ));
+        }
+        if self.max_padded_edge == Some(0) {
+            return Err(ImgError::malformed(
+                "GpuTileConfig.max_padded_edge must be >= 1",
+                None,
+            ));
+        }
+        if self.max_tile_vram_bytes == Some(0) {
+            return Err(ImgError::malformed(
+                "GpuTileConfig.max_tile_vram_bytes must be >= 1",
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Pixel rectangle `(x, y, width, height)` in global image coordinates passed
+/// to [`WgpuBackend::run_graph_bayer_f32_tiled_stream`] callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GpuTileRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Validated pre-allocation plan for halo-overlapped 2D-tiled GPU execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuTilePlan {
+    pub width: u32,
+    pub height: u32,
+    pub inner_tile_w: u32,
+    pub inner_tile_h: u32,
+    pub halo: u32,
+    pub max_padded_w: u32,
+    pub max_padded_h: u32,
+    pub tiles_x: u32,
+    pub tiles_y: u32,
+    pub tile_count: u64,
+    pub has_guided_prepass: bool,
+    pub has_auto_ca_prepass: bool,
+    pub max_single_buffer_bytes: u64,
+    pub estimated_peak_vram_bytes: u64,
+    pub estimated_total_vram_bytes: u64,
+}
+
+impl GpuTilePlan {
+    #[inline]
+    pub const fn is_single_tile(&self) -> bool {
+        self.tile_count == 1
+    }
+}
+
+/// Full-frame RGBA `f32` output, plan, and aggregated telemetry from
+/// [`WgpuBackend::run_graph_bayer_f32_tiled`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuTiledOutput {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[f32; 4]>,
+    pub plan: GpuTilePlan,
+    pub telemetry: GpuStageTelemetry,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GraphScratchSpec {
+    a: u64,
+    b: u64,
+    c: u64,
+    ca: u64,
+    per_exec_aux: u64,
+}
+
+impl GraphScratchSpec {
+    fn total_bytes(self) -> ImgResult<u64> {
+        self.a
+            .checked_add(self.b)
+            .and_then(|v| v.checked_add(self.c))
+            .and_then(|v| v.checked_add(self.ca))
+            .ok_or_else(|| ImgError::overflow("gpu_graph_scratch_bytes", None, None))
+    }
+
+    fn max_single(self) -> u64 {
+        self.a.max(self.b).max(self.c).max(self.ca)
+    }
+}
+
+struct GraphScratchBufs {
+    a: Option<TrackedGpuBuffer>,
+    b: Option<TrackedGpuBuffer>,
+    c: Option<TrackedGpuBuffer>,
+    ca: Option<TrackedGpuBuffer>,
+}
+
+#[derive(Clone, Copy)]
+struct GraphScratchRefs<'a> {
+    a: Option<&'a wgpu::Buffer>,
+    b: Option<&'a wgpu::Buffer>,
+    c: Option<&'a wgpu::Buffer>,
+    ca: Option<&'a wgpu::Buffer>,
+}
+
+impl GraphScratchBufs {
+    fn as_refs(&self) -> GraphScratchRefs<'_> {
+        GraphScratchRefs {
+            a: self.a.as_ref().map(|b| &b.buffer),
+            b: self.b.as_ref().map(|b| &b.buffer),
+            c: self.c.as_ref().map(|b| &b.buffer),
+            ca: self.ca.as_ref().map(|b| &b.buffer),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TileExecCtx {
+    is_tiled: bool,
+    full_w: u32,
+    full_h: u32,
+    origin_x: u32,
+    origin_y: u32,
+    inner: [u32; 4],
+    global_guided: Option<(u32, u32)>,
+    auto_ca_override: Option<[f32; 2]>,
+}
+
+impl TileExecCtx {
+    const fn full_frame(w: u32, h: u32) -> Self {
+        Self {
+            is_tiled: false,
+            full_w: w,
+            full_h: h,
+            origin_x: 0,
+            origin_y: 0,
+            inner: [0, 0, w, h],
+            global_guided: None,
+            auto_ca_override: None,
+        }
+    }
+
+    #[inline]
+    const fn bayer_phase_xor(self) -> u32 {
+        ((self.origin_y & 1) << 1) | (self.origin_x & 1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GuidedLevel {
+    w: u32,
+    h: u32,
+    off: u32,
+    is_odd: bool,
+}
+
+struct GuidedPyrLayout {
+    levels: [GuidedLevel; GUIDED_MAX_LEVELS],
+    count: usize,
+    even_bytes: u64,
+    odd_bytes: u64,
+}
+
+impl GuidedPyrLayout {
+    fn build(width: u32, height: u32) -> ImgResult<Self> {
+        let mut levels = [GuidedLevel {
+            w: 0,
+            h: 0,
+            off: 0,
+            is_odd: false,
+        }; GUIDED_MAX_LEVELS];
+        let mut lw = width.div_ceil(GUIDED_CELL).max(1);
+        let mut lh = height.div_ceil(GUIDED_CELL).max(1);
+        let mut even_cells = 0u64;
+        let mut odd_cells = 0u64;
+        let mut count = 0usize;
+        for (li, slot) in levels.iter_mut().enumerate() {
+            let cells = u64::from(lw)
+                .checked_mul(u64::from(lh))
+                .ok_or_else(|| ImgError::overflow("gpu_guided_cells", None, None))?;
+            let is_odd = (li & 1) == 1;
+            let acc = if is_odd {
+                &mut odd_cells
+            } else {
+                &mut even_cells
+            };
+            let end = acc
+                .checked_add(cells)
+                .ok_or_else(|| ImgError::overflow("gpu_guided_pyr_cells", None, None))?;
+            let _ = u32::try_from(end)
+                .map_err(|_| ImgError::overflow("gpu_guided_pyr_u32", Some(end), None))?;
+            *slot = GuidedLevel {
+                w: lw,
+                h: lh,
+                off: *acc as u32,
+                is_odd,
+            };
+            *acc = end;
+            count += 1;
+            if lw == 1 && lh == 1 {
+                break;
+            }
+            lw = lw.div_ceil(2);
+            lh = lh.div_ceil(2);
+        }
+        let even_bytes = even_cells
+            .checked_mul(16)
+            .ok_or_else(|| ImgError::overflow("gpu_guided_even_bytes", None, None))?;
+        let odd_bytes = odd_cells
+            .checked_mul(16)
+            .ok_or_else(|| ImgError::overflow("gpu_guided_odd_bytes", None, None))?;
+        Ok(Self {
+            levels,
+            count,
+            even_bytes,
+            odd_bytes,
+        })
+    }
+
+    fn pull_push_uniform_bytes(&self, max_wg_per_dim: u32) -> ImgResult<u64> {
+        let mut total = 0u64;
+        for &lv in &self.levels[1..self.count] {
+            let u = chunk_uniform_bytes_2d(lv.w, lv.h, max_wg_per_dim, GUIDED_UNIFORM_BYTES)?;
+            total = total
+                .checked_add(u)
+                .ok_or_else(|| ImgError::overflow("gpu_guided_pull_u", None, None))?;
+        }
+        for &lv in &self.levels[..self.count.saturating_sub(1)] {
+            let u = chunk_uniform_bytes_2d(lv.w, lv.h, max_wg_per_dim, GUIDED_UNIFORM_BYTES)?;
+            total = total
+                .checked_add(u)
+                .ok_or_else(|| ImgError::overflow("gpu_guided_push_u", None, None))?;
+        }
+        Ok(total)
+    }
+}
+
+fn plan_guided_cost(
+    width: u32,
+    height: u32,
+    max_wg_per_dim: u32,
+    apply_only: bool,
+) -> ImgResult<(u64, u64, u64, usize)> {
+    let apply_u = chunk_uniform_bytes_2d(width, height, max_wg_per_dim, GUIDED_UNIFORM_BYTES)?;
+    if apply_only {
+        return Ok((apply_u, 0, 0, 1));
+    }
+    let layout = GuidedPyrLayout::build(width, height)?;
+    let l0 = layout.levels[0];
+    let seed_u = chunk_uniform_bytes_2d(l0.w, l0.h, max_wg_per_dim, GUIDED_UNIFORM_BYTES)?;
+    let pp_u = layout.pull_push_uniform_bytes(max_wg_per_dim)?;
+    let total_u = seed_u
+        .checked_add(pp_u)
+        .and_then(|v| v.checked_add(apply_u))
+        .ok_or_else(|| ImgError::overflow("gpu_guided_u_bytes", None, None))?;
+    Ok((
+        total_u,
+        layout.even_bytes,
+        layout.odd_bytes,
+        2 * layout.count,
+    ))
+}
+
+fn plan_defringe_cost(
+    width: u32,
+    height: u32,
+    max_wg_per_dim: u32,
+    p: &GpuDefringeParams,
+) -> ImgResult<(u64, bool, usize)> {
+    let per_pass = chunk_uniform_bytes_2d(width, height, max_wg_per_dim, DEFRINGE_UNIFORM_BYTES)?;
+    let has_warp =
+        p.auto_lateral_ca || p.lateral_ca_red.abs() > 1.0e-7 || p.lateral_ca_blue.abs() > 1.0e-7;
+    let has_fringe = p.strength > 0.0;
+    let mut u = 0u64;
+    let mut steps = 0usize;
+    if p.auto_lateral_ca {
+        u = u
+            .checked_add(DEFRINGE_UNIFORM_BYTES)
+            .ok_or_else(|| ImgError::overflow("gpu_defringe_u", None, None))?;
+        steps += 1;
+    }
+    let img_passes = match (has_warp, has_fringe) {
+        (true, true) => 2usize,
+        _ => 1usize,
+    };
+    let img_u = per_pass
+        .checked_mul(img_passes as u64)
+        .ok_or_else(|| ImgError::overflow("gpu_defringe_u", None, None))?;
+    u = u
+        .checked_add(img_u)
+        .ok_or_else(|| ImgError::overflow("gpu_defringe_u", None, None))?;
+    steps += img_passes;
+    Ok((u, p.auto_lateral_ca, steps))
+}
+
+type ChunkUniforms = Vec<(TrackedGpuBuffer, u32, u32)>;
+
+struct PreparedBayerMulti {
+    rcd: Option<[ChunkUniforms; 4]>,
+    amaze: Option<[ChunkUniforms; 6]>,
+    out_bytes: u64,
+}
+
+impl PreparedBayerMulti {
+    fn pass_count(&self) -> usize {
+        let r = self
+            .rcd
+            .as_ref()
+            .map_or(0, |ps| ps.iter().map(Vec::len).sum());
+        let a = self
+            .amaze
+            .as_ref()
+            .map_or(0, |ps| ps.iter().map(Vec::len).sum());
+        r + a
+    }
+}
+
+struct PreparedGuidedStep {
+    dst_is_odd: bool,
+    chunks: ChunkUniforms,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuidedGridSource {
+    Passthrough,
+    Local,
+    Global,
+}
+
+struct PreparedGuided {
+    source: GuidedGridSource,
+    seed: ChunkUniforms,
+    steps: Vec<PreparedGuidedStep>,
+    apply: ChunkUniforms,
+}
+
+impl PreparedGuided {
+    fn pass_count(&self) -> usize {
+        self.seed.len()
+            + self.steps.iter().map(|s| s.chunks.len()).sum::<usize>()
+            + self.apply.len()
+    }
+
+    fn collect_buffers(self, dst: &mut Vec<TrackedGpuBuffer>) {
+        for (u, _, _) in self.seed {
+            dst.push(u);
+        }
+        for s in self.steps {
+            for (u, _, _) in s.chunks {
+                dst.push(u);
+            }
+        }
+        for (u, _, _) in self.apply {
+            dst.push(u);
+        }
+    }
+}
+
+struct PreparedDefringe {
+    est_chunk: Option<ChunkUniforms>,
+    warp_chunks: Option<ChunkUniforms>,
+    fringe_chunks: Option<ChunkUniforms>,
+}
+
+impl PreparedDefringe {
+    fn pass_count(&self) -> usize {
+        self.est_chunk.as_ref().map_or(0, Vec::len)
+            + self.warp_chunks.as_ref().map_or(0, Vec::len)
+            + self.fringe_chunks.as_ref().map_or(0, Vec::len)
+    }
+}
+
+fn encode_hot_pixel_uniform(
+    params: &GpuHotPixelParams,
+    pat: (u32, [u32; 4]),
+    dims: (u32, u32),
+    offset: (u32, u32),
+) -> [u8; 64] {
+    let mut buf = [0u8; 64];
+    write_vec4_u32(
+        &mut buf,
+        0,
+        [dims.0, dims.1, pat.0, u32::from(params.suppress_dead)],
+    );
+    write_vec4_u32(&mut buf, 16, [offset.0, offset.1, 0, 0]);
+    write_vec4_f32(&mut buf, 32, [params.threshold, params.strength, 0.0, 0.0]);
+    write_vec4_u32(&mut buf, 48, pat.1);
+    buf
+}
+
+fn encode_bayer_pass_uniform(dims: [u32; 4], wg_off: [u32; 4], wb_gains: [f32; 3]) -> [u8; 48] {
+    let mut buf = [0u8; 48];
+    write_vec4_u32(&mut buf, 0, dims);
+    write_vec4_u32(&mut buf, 16, wg_off);
+    write_vec4_f32(&mut buf, 32, [wb_gains[0], wb_gains[1], wb_gains[2], 0.0]);
+    buf
+}
+
+fn encode_guided_uniform(
+    dims: [u32; 4],
+    wg_mode: [u32; 4],
+    offsets: [u32; 4],
+    grid: [u32; 4],
+    clip_strength: [f32; 4],
+) -> [u8; 80] {
+    let mut buf = [0u8; 80];
+    write_vec4_u32(&mut buf, 0, dims);
+    write_vec4_u32(&mut buf, 16, wg_mode);
+    write_vec4_u32(&mut buf, 32, offsets);
+    write_vec4_u32(&mut buf, 48, grid);
+    write_vec4_f32(&mut buf, 64, clip_strength);
+    buf
+}
+
+fn encode_defringe_uniform(
+    dims: [u32; 4],
+    wg_off: [u32; 4],
+    global_geom: [u32; 4],
+    inner_rect: [u32; 4],
+    coeffs: [f32; 4],
+) -> [u8; 80] {
+    let mut buf = [0u8; 80];
+    write_vec4_u32(&mut buf, 0, dims);
+    write_vec4_u32(&mut buf, 16, wg_off);
+    write_vec4_u32(&mut buf, 32, global_geom);
+    write_vec4_u32(&mut buf, 48, inner_rect);
+    write_vec4_f32(&mut buf, 64, coeffs);
+    buf
+}
+
+fn guided_clip_strength(p: &GpuHighlightRecoverParams) -> [f32; 4] {
+    [
+        p.wb_gains[0] * p.threshold,
+        p.wb_gains[1] * p.threshold,
+        p.wb_gains[2] * p.threshold,
+        p.strength,
+    ]
+}
+
+fn try_alloc_host_filled<T: Copy>(
+    len: usize,
+    value: T,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<T>> {
+    let bytes = (len as u64)
+        .checked_mul(core::mem::size_of::<T>() as u64)
+        .ok_or_else(|| ImgError::overflow("gpu_tile_host_alloc", None, None))?;
+    budget.check_alloc_bytes(bytes)?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| {
+        ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, bytes)
+    })?;
+    v.resize(len, value);
+    Ok(v)
+}
+
+fn max_padded_dim(full: u32, inner: u32, halo: u32) -> u32 {
+    if inner >= full {
+        full
+    } else if inner.saturating_mul(2) >= full {
+        inner.saturating_add(halo).min(full)
+    } else {
+        inner.saturating_add(halo.saturating_mul(2)).min(full)
+    }
+}
+
+fn op_halo_radius(op: &GpuGraphOp, width: u32, height: u32) -> ImgResult<u32> {
+    match op {
+        GpuGraphOp::OpChain(_) | GpuGraphOp::ToneMap(_) | GpuGraphOp::ToneMapRolloff(_) => Ok(0),
+        GpuGraphOp::LocalToneMap(p) => {
+            if p.is_local_noop() {
+                Ok(0)
+            } else {
+                p.radius
+                    .checked_mul(2)
+                    .ok_or_else(|| ImgError::overflow("gpu_tile_ltm_halo", None, None))
+            }
+        }
+        GpuGraphOp::LocalToneMapRolloff(p) => {
+            if p.is_local_noop() {
+                Ok(0)
+            } else {
+                p.radius
+                    .checked_mul(2)
+                    .ok_or_else(|| ImgError::overflow("gpu_tile_ltm_halo", None, None))
+            }
+        }
+        GpuGraphOp::SeparableConvolve { weights, .. } => u32::try_from(weights.len() / 2)
+            .map_err(|_| ImgError::overflow("gpu_tile_conv_halo", None, None)),
+        GpuGraphOp::HotPixel(p) => Ok(if p.is_off() { 0 } else { 2 }),
+        GpuGraphOp::CfaDenoise(p) => Ok(if p.is_off() {
+            0
+        } else {
+            (p.pass_modes().1 as u32) * 2
+        }),
+        GpuGraphOp::BayerDemosaic(p) => Ok(match p.algorithm {
+            GpuBayerAlgorithm::Bilinear => 1,
+            GpuBayerAlgorithm::MalvarHeCutler => 2,
+            GpuBayerAlgorithm::Rcd => 6,
+            GpuBayerAlgorithm::Amaze | GpuBayerAlgorithm::DualRcdAmaze => 10,
+        }),
+        // Covers the 5x5 primary IDW window and the ±5 sparse/non-finite fallback.
+        GpuGraphOp::XTransDemosaic(_) => Ok(5),
+        GpuGraphOp::HighlightRecover(p) => Ok(if p.strength == 0.0 {
+            0
+        } else {
+            match p.mode {
+                GpuHighlightRecoveryMode::Clip => 0,
+                GpuHighlightRecoveryMode::ColorRatio | GpuHighlightRecoveryMode::Lch => 2,
+                GpuHighlightRecoveryMode::Guided => 3,
+            }
+        }),
+        GpuGraphOp::Defringe(p) => {
+            let has_ca = p.auto_lateral_ca
+                || p.lateral_ca_red.abs() > 1.0e-7
+                || p.lateral_ca_blue.abs() > 1.0e-7;
+            let ca_halo = if has_ca {
+                let manual = f64::from(p.lateral_ca_red.abs().max(p.lateral_ca_blue.abs()));
+                let max_ca = manual
+                    + if p.auto_lateral_ca {
+                        MAX_GPU_AUTO_LATERAL_CA_SHIFT
+                    } else {
+                        0.0
+                    };
+                let half = 0.5 * f64::from(width.max(height));
+                let shift = (max_ca * half).ceil() + 1.0;
+                if !shift.is_finite() || shift > f64::from(u32::MAX / 4) {
+                    return Err(ImgError::overflow("gpu_tile_ca_halo", None, None));
+                }
+                let s = shift as u32;
+                if p.auto_lateral_ca { s.max(2) } else { s }
+            } else {
+                0
+            };
+            let fringe_halo = if p.strength > 0.0 { 2 } else { 0 };
+            ca_halo
+                .checked_add(fringe_halo)
+                .ok_or_else(|| ImgError::overflow("gpu_tile_defringe_halo", None, None))
+        }
+        GpuGraphOp::RawDenoise(p) => Ok(if p.is_off() { 0 } else { 2 }),
+        GpuGraphOp::MaskedLerp { .. } => Err(ImgError::unsupported(
+            "2D-tiled GPU graph execution does not support MaskedLerp",
+            None,
+        )),
+        GpuGraphOp::Resample { .. } => Err(ImgError::unsupported(
+            "2D-tiled GPU graph execution does not support Resample",
+            None,
+        )),
+        GpuGraphOp::Mipmap2x2 => Err(ImgError::unsupported(
+            "2D-tiled GPU graph execution does not support Mipmap2x2",
+            None,
+        )),
+    }
+}
+
+impl GpuGraph {
+    /// Compute the exact cumulative per-side overlap halo (in pixels) required
+    /// to execute this dimension-preserving graph across 2D tiles of a
+    /// `width × height` frame without tile-boundary seams.
+    ///
+    /// Returns [`ImgError::UnsupportedFeature`] for `MaskedLerp`, `Resample`,
+    /// and `Mipmap2x2`.
+    pub fn required_halo(&self, width: u32, height: u32) -> ImgResult<u32> {
+        let mut halo = 0u32;
+        for op in &self.ops {
+            let r = op_halo_radius(op, width, height)?;
+            halo = halo
+                .checked_add(r)
+                .ok_or_else(|| ImgError::overflow("gpu_tile_total_halo", None, None))?;
+        }
+        Ok(halo)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TileGraphMeta {
+    halo: u32,
+    guided_idx: Option<usize>,
+    auto_ca_idx: Option<usize>,
+}
+
+fn inspect_tileable_graph(graph: &GpuGraph, width: u32, height: u32) -> ImgResult<TileGraphMeta> {
+    if graph.ops.len() > MAX_GPU_GRAPH_OPS {
+        return Err(ImgError::malformed_bounds(
+            "GpuGraph exceeds maximum operation count",
+            None,
+            MAX_GPU_GRAPH_OPS as u64,
+            graph.ops.len() as u64,
+        ));
+    }
+    let halo = graph.required_halo(width, height)?;
+    let mut guided_idx = None;
+    let mut auto_ca_idx = None;
+    let mut cur_fmt = GpuImageFormat::BayerF32;
+    for (idx, op) in graph.ops.iter().enumerate() {
+        match op {
+            GpuGraphOp::HotPixel(p) => {
+                require_graph_format(idx, "HotPixel", cur_fmt, GpuImageFormat::BayerF32)?;
+                p.validate()?;
+            }
+            GpuGraphOp::CfaDenoise(p) => {
+                require_graph_format(idx, "CfaDenoise", cur_fmt, GpuImageFormat::BayerF32)?;
+                p.validate()?;
+            }
+            GpuGraphOp::BayerDemosaic(p) => {
+                require_graph_format(idx, "BayerDemosaic", cur_fmt, GpuImageFormat::BayerF32)?;
+                p.validate()?;
+                cur_fmt = GpuImageFormat::RgbaF32;
+            }
+            GpuGraphOp::XTransDemosaic(p) => {
+                require_graph_format(idx, "XTransDemosaic", cur_fmt, GpuImageFormat::BayerF32)?;
+                p.validate()?;
+                cur_fmt = GpuImageFormat::RgbaF32;
+            }
+            GpuGraphOp::HighlightRecover(p) => {
+                require_graph_format(idx, "HighlightRecover", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+                if p.mode == GpuHighlightRecoveryMode::Guided && p.strength > 0.0 {
+                    if guided_idx.is_some() {
+                        return Err(ImgError::unsupported(
+                            "2D-tiled GPU graph supports at most one active Guided highlight recovery op",
+                            None,
+                        ));
+                    }
+                    if auto_ca_idx.is_some() {
+                        return Err(ImgError::unsupported(
+                            "2D-tiled GPU graph requires Guided highlight recovery before auto_lateral_ca",
+                            None,
+                        ));
+                    }
+                    guided_idx = Some(idx);
+                }
+            }
+            GpuGraphOp::Defringe(p) => {
+                require_graph_format(idx, "Defringe", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+                if p.auto_lateral_ca {
+                    if auto_ca_idx.is_some() {
+                        return Err(ImgError::unsupported(
+                            "2D-tiled GPU graph supports at most one auto_lateral_ca defringe op",
+                            None,
+                        ));
+                    }
+                    auto_ca_idx = Some(idx);
+                }
+            }
+            GpuGraphOp::OpChain(p) => {
+                require_graph_format(idx, "OpChain", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+            }
+            GpuGraphOp::ToneMap(p) => {
+                require_graph_format(idx, "ToneMap", cur_fmt, GpuImageFormat::RgbaF32)?;
+                validate_prepared_tonemap(p)?;
+            }
+            GpuGraphOp::ToneMapRolloff(p) => {
+                require_graph_format(idx, "ToneMapRolloff", cur_fmt, GpuImageFormat::RgbaF32)?;
+                validate_prepared_tonemap_rolloff(p)?;
+            }
+            GpuGraphOp::LocalToneMap(p) => {
+                require_graph_format(idx, "LocalToneMap", cur_fmt, GpuImageFormat::RgbaF32)?;
+                let _ = LtmSpec::from_global(*p)?;
+            }
+            GpuGraphOp::LocalToneMapRolloff(p) => {
+                require_graph_format(idx, "LocalToneMapRolloff", cur_fmt, GpuImageFormat::RgbaF32)?;
+                let _ = LtmSpec::from_rolloff(*p)?;
+            }
+            GpuGraphOp::RawDenoise(p) => {
+                require_graph_format(idx, "RawDenoise", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+            }
+            GpuGraphOp::SeparableConvolve { weights, .. } => {
+                require_graph_format(idx, "SeparableConvolve", cur_fmt, GpuImageFormat::RgbaF32)?;
+                let _ = validate_convolve_weights(weights)?;
+            }
+            GpuGraphOp::MaskedLerp { .. } | GpuGraphOp::Resample { .. } | GpuGraphOp::Mipmap2x2 => {
+            }
+        }
+    }
+    if cur_fmt != GpuImageFormat::RgbaF32 {
+        return Err(ImgError::malformed(
+            "2D-tiled GPU graph requires a graph that demosaics BayerF32 to RgbaF32",
+            None,
+        ));
+    }
+    Ok(TileGraphMeta {
+        halo,
+        guided_idx,
+        auto_ca_idx,
+    })
+}
+
+struct TileEvalLimits<'a> {
+    padded_cap: u32,
+    vram_cap: u64,
+    host_live_cap: u64,
+    eff_budget: &'a ResourceBudget,
+    global_pyr: Option<(&'a GuidedPyrLayout, u64)>,
+}
+
+struct TilePlanInternal {
+    plan: GpuTilePlan,
+    scratch: GraphScratchSpec,
+    in_bytes: u64,
+    slot_bytes: u64,
+    has_pong: bool,
+    rb_bytes: u64,
+}
+
+fn tile_rects(plan: &GpuTilePlan, tx: u32, ty: u32) -> (GpuTileRect, GpuTileRect) {
+    let ix0 = tx * plan.inner_tile_w;
+    let iy0 = ty * plan.inner_tile_h;
+    let ix1 = ix0.saturating_add(plan.inner_tile_w).min(plan.width);
+    let iy1 = iy0.saturating_add(plan.inner_tile_h).min(plan.height);
+    let px0 = ix0.saturating_sub(plan.halo);
+    let py0 = iy0.saturating_sub(plan.halo);
+    let px1 = ix1.saturating_add(plan.halo).min(plan.width);
+    let py1 = iy1.saturating_add(plan.halo).min(plan.height);
+    (
+        GpuTileRect {
+            x: ix0,
+            y: iy0,
+            width: ix1 - ix0,
+            height: iy1 - iy0,
+        },
+        GpuTileRect {
+            x: px0,
+            y: py0,
+            width: px1 - px0,
+            height: py1 - py0,
+        },
+    )
+}
+
+fn resolve_slot<'a>(
+    slot: GraphSlot,
+    input: &'a wgpu::Buffer,
+    ping: &'a wgpu::Buffer,
+    pong: Option<&'a wgpu::Buffer>,
+) -> ImgResult<&'a wgpu::Buffer> {
+    match slot {
+        GraphSlot::Input => Ok(input),
+        GraphSlot::Ping => Ok(ping),
+        GraphSlot::Pong => {
+            pong.ok_or_else(|| ImgError::malformed("internal GpuGraph missing pong buffer", None))
+        }
+    }
+}
+
+fn finish_auto_ca_f64(num_n: f64, den_n: f64, cnt: f64, inv_scale: f64) -> f32 {
+    if cnt >= 16.0 && inv_scale > 0.0 {
+        let den_min = 1.0e-3 * inv_scale * inv_scale;
+        if den_n > den_min {
+            let s = (num_n / den_n) * inv_scale;
+            if s.is_finite() {
+                return s.clamp(
+                    -MAX_GPU_AUTO_LATERAL_CA_SHIFT,
+                    MAX_GPU_AUTO_LATERAL_CA_SHIFT,
+                ) as f32;
+            }
+        }
+    }
+    0.0
+}
+
+impl WgpuBackend {
+    fn default_macro_tile_edge(&self) -> u32 {
+        match self.adapter_info.memory_architecture {
+            GpuMemoryArchitecture::Software => {
+                self.tuning.tile_edge.saturating_mul(16).clamp(256, 1024)
+            }
+            GpuMemoryArchitecture::Discrete | GpuMemoryArchitecture::Unified => {
+                self.tuning.tile_edge.saturating_mul(16).clamp(512, 2048)
+            }
+        }
+    }
+
+    fn alloc_graph_scratch(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        spec: GraphScratchSpec,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GraphScratchBufs> {
+        let alloc_opt = |label: &str, sz: u64, usage: wgpu::BufferUsages| {
+            if sz == 0 {
+                Ok(None)
+            } else {
+                self.alloc_buffer(ledger, label, sz, usage, BufAllocOpts::STORAGE, budget)
+                    .map(Some)
+            }
+        };
+        let st = wgpu::BufferUsages::STORAGE;
+        Ok(GraphScratchBufs {
+            a: alloc_opt("libimg-graph-scratch-a", spec.a, st)?,
+            b: alloc_opt("libimg-graph-scratch-b", spec.b, st)?,
+            c: alloc_opt("libimg-graph-scratch-c", spec.c, st)?,
+            ca: alloc_opt(
+                "libimg-graph-scratch-ca",
+                spec.ca,
+                st | wgpu::BufferUsages::COPY_SRC,
+            )?,
+        })
+    }
+
+    fn prepare_bayer_multi(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuBayerDemosaicParams,
+        pat_xor: u32,
+        out_bytes: u64,
+        budget: &ResourceBudget,
+    ) -> ImgResult<PreparedBayerMulti> {
+        let (w, h) = dims;
+        let chunks = self.dispatch_2d_chunks(w, h);
+        let mk = |label: &str, pass: u32, blend: u32| {
+            self.upload_chunk_uniforms(ledger, label, &chunks, budget, |ox, oy| {
+                encode_bayer_pass_uniform(
+                    [w, h, pat_xor, pass],
+                    [ox, oy, blend, 0],
+                    params.wb_gains,
+                )
+            })
+        };
+        let need_rcd = matches!(
+            params.algorithm,
+            GpuBayerAlgorithm::Rcd | GpuBayerAlgorithm::DualRcdAmaze
+        );
+        let need_amaze = matches!(
+            params.algorithm,
+            GpuBayerAlgorithm::Amaze | GpuBayerAlgorithm::DualRcdAmaze
+        );
+        let blend = u32::from(params.algorithm == GpuBayerAlgorithm::DualRcdAmaze);
+        let rcd = if need_rcd {
+            Some([
+                mk("libimg-rcd-p0-u", 0, 0)?,
+                mk("libimg-rcd-p1-u", 1, 0)?,
+                mk("libimg-rcd-p2-u", 2, 0)?,
+                mk("libimg-rcd-p3-u", 3, 0)?,
+            ])
+        } else {
+            None
+        };
+        let amaze = if need_amaze {
+            Some([
+                mk("libimg-amaze-p0-u", 0, 0)?,
+                mk("libimg-amaze-p1-u", 1, 0)?,
+                mk("libimg-amaze-p2-u", 2, 0)?,
+                mk("libimg-amaze-p3-u", 3, 0)?,
+                mk("libimg-amaze-p4-u", 4, 0)?,
+                mk("libimg-amaze-p5-u", 5, blend)?,
+            ])
+        } else {
+            None
+        };
+        Ok(PreparedBayerMulti {
+            rcd,
+            amaze,
+            out_bytes,
+        })
+    }
+
+    fn dispatch_bayer_multi<'q>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ledger: &Arc<GpuVramLedger>,
+        io: (&wgpu::Buffer, &wgpu::Buffer),
+        scratch: GraphScratchRefs<'_>,
+        mp: &PreparedBayerMulti,
+        ts_cursor: &mut TimestampCursor<'q>,
+    ) -> ImgResult<()> {
+        let (src_cfa, dst) = io;
+        let sa = scratch.a.ok_or_else(|| {
+            ImgError::malformed("internal GpuGraph missing demosaic scratch_a", None)
+        })?;
+        if let Some(ref rcd) = mp.rcd {
+            let rcd_out = if mp.amaze.is_some() {
+                scratch.c.ok_or_else(|| {
+                    ImgError::malformed("internal GpuGraph missing dual demosaic scratch_c", None)
+                })?
+            } else {
+                dst
+            };
+            let pipe = (self.bayer_rcd_pipeline(), "libimg-graph-bayer-rcd");
+            self.dispatch_convolve_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, sa, rcd_out),
+                &rcd[0],
+                ts_cursor,
+            );
+            self.dispatch_convolve_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, rcd_out, sa),
+                &rcd[1],
+                ts_cursor,
+            );
+            self.dispatch_convolve_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, sa, rcd_out),
+                &rcd[2],
+                ts_cursor,
+            );
+            self.dispatch_convolve_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, rcd_out, sa),
+                &rcd[3],
+                ts_cursor,
+            );
+        }
+        if let Some(ref am) = mp.amaze {
+            let sb = scratch.b.ok_or_else(|| {
+                ImgError::malformed("internal GpuGraph missing demosaic scratch_b", None)
+            })?;
+            let rcd_ref = if mp.rcd.is_some() {
+                scratch.c.ok_or_else(|| {
+                    ImgError::malformed("internal GpuGraph missing dual demosaic scratch_c", None)
+                })?
+            } else {
+                sb
+            };
+            let pipe = (self.bayer_amaze_pipeline(), "libimg-graph-bayer-amaze");
+            self.dispatch_resample_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, sa, sb, sb),
+                &am[0],
+                ts_cursor,
+            );
+            self.dispatch_resample_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, sb, sa, sa),
+                &am[1],
+                ts_cursor,
+            );
+            self.dispatch_resample_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, dst, sa, sb),
+                &am[2],
+                ts_cursor,
+            );
+            self.dispatch_resample_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, sa, dst, dst),
+                &am[3],
+                ts_cursor,
+            );
+            self.dispatch_resample_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, sb, sa, sa),
+                &am[4],
+                ts_cursor,
+            );
+            self.dispatch_resample_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (src_cfa, dst, sb, rcd_ref),
+                &am[5],
+                ts_cursor,
+            );
+        }
+        Ok(())
+    }
+
+    fn prepare_guided_pull_push(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        layout: &GuidedPyrLayout,
+        cs: [f32; 4],
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<PreparedGuidedStep>> {
+        let mut steps = Vec::with_capacity(layout.count.saturating_sub(1) * 2);
+        for li in 1..layout.count {
+            let prev = layout.levels[li - 1];
+            let cur = layout.levels[li];
+            let ch = self.dispatch_2d_chunks(cur.w, cur.h);
+            let chunks = self.upload_chunk_uniforms(
+                ledger,
+                "libimg-guided-pull-u",
+                &ch,
+                budget,
+                |ox, oy| {
+                    encode_guided_uniform(
+                        [cur.w, cur.h, prev.w, prev.h],
+                        [ox, oy, 1, 0],
+                        [prev.off, cur.off, 0, 0],
+                        [cur.w, cur.h, 0, 0],
+                        cs,
+                    )
+                },
+            )?;
+            steps.push(PreparedGuidedStep {
+                dst_is_odd: cur.is_odd,
+                chunks,
+            });
+        }
+        for li in (0..layout.count.saturating_sub(1)).rev() {
+            let fine = layout.levels[li];
+            let coarse = layout.levels[li + 1];
+            let ch = self.dispatch_2d_chunks(fine.w, fine.h);
+            let chunks = self.upload_chunk_uniforms(
+                ledger,
+                "libimg-guided-push-u",
+                &ch,
+                budget,
+                |ox, oy| {
+                    encode_guided_uniform(
+                        [fine.w, fine.h, coarse.w, coarse.h],
+                        [ox, oy, 2, 0],
+                        [coarse.off, fine.off, 0, 0],
+                        [fine.w, fine.h, 0, 0],
+                        cs,
+                    )
+                },
+            )?;
+            steps.push(PreparedGuidedStep {
+                dst_is_odd: fine.is_odd,
+                chunks,
+            });
+        }
+        Ok(steps)
+    }
+
+    fn prepare_guided_uniforms(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuHighlightRecoverParams,
+        tctx: TileExecCtx,
+        budget: &ResourceBudget,
+    ) -> ImgResult<PreparedGuided> {
+        let (w, h) = dims;
+        let cs = guided_clip_strength(params);
+        let apply_ch = self.dispatch_2d_chunks(w, h);
+        if params.strength == 0.0 {
+            let apply = self.upload_chunk_uniforms(
+                ledger,
+                "libimg-guided-pass-u",
+                &apply_ch,
+                budget,
+                |ox, oy| {
+                    encode_guided_uniform([w, h, w, h], [ox, oy, 3, 0], [0; 4], [1, 1, 0, 0], cs)
+                },
+            )?;
+            return Ok(PreparedGuided {
+                source: GuidedGridSource::Passthrough,
+                seed: Vec::new(),
+                steps: Vec::new(),
+                apply,
+            });
+        }
+        if let Some((gw, gh)) = tctx.global_guided {
+            let apply = self.upload_chunk_uniforms(
+                ledger,
+                "libimg-guided-apply-u",
+                &apply_ch,
+                budget,
+                |ox, oy| {
+                    encode_guided_uniform(
+                        [w, h, w, h],
+                        [ox, oy, 3, 0],
+                        [0; 4],
+                        [gw, gh, tctx.origin_x, tctx.origin_y],
+                        cs,
+                    )
+                },
+            )?;
+            return Ok(PreparedGuided {
+                source: GuidedGridSource::Global,
+                seed: Vec::new(),
+                steps: Vec::new(),
+                apply,
+            });
+        }
+        let layout = GuidedPyrLayout::build(w, h)?;
+        let l0 = layout.levels[0];
+        let seed_ch = self.dispatch_2d_chunks(l0.w, l0.h);
+        let seed = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-guided-seed-u",
+            &seed_ch,
+            budget,
+            |ox, oy| {
+                encode_guided_uniform(
+                    [l0.w, l0.h, w, h],
+                    [ox, oy, 0, 0],
+                    [0; 4],
+                    [l0.w, l0.h, 0, 0],
+                    cs,
+                )
+            },
+        )?;
+        let steps = self.prepare_guided_pull_push(ledger, &layout, cs, budget)?;
+        let apply = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-guided-apply-u",
+            &apply_ch,
+            budget,
+            |ox, oy| {
+                encode_guided_uniform([w, h, w, h], [ox, oy, 3, 0], [0; 4], [l0.w, l0.h, 0, 0], cs)
+            },
+        )?;
+        Ok(PreparedGuided {
+            source: GuidedGridSource::Local,
+            seed,
+            steps,
+            apply,
+        })
+    }
+
+    fn prepare_guided_stage(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuHighlightRecoverParams,
+        budget: &ResourceBudget,
+    ) -> ImgResult<PreparedStage> {
+        let (w, h) = dims;
+        let (pyr_a, pyr_b) = if params.strength == 0.0 {
+            (None, None)
+        } else {
+            let layout = GuidedPyrLayout::build(w, h)?;
+            let a = self.alloc_buffer(
+                ledger,
+                "libimg-stage-guided-a",
+                layout.even_bytes,
+                wgpu::BufferUsages::STORAGE,
+                BufAllocOpts::STORAGE,
+                budget,
+            )?;
+            let b = if layout.odd_bytes > 0 {
+                Some(self.alloc_buffer(
+                    ledger,
+                    "libimg-stage-guided-b",
+                    layout.odd_bytes,
+                    wgpu::BufferUsages::STORAGE,
+                    BufAllocOpts::STORAGE,
+                    budget,
+                )?)
+            } else {
+                None
+            };
+            (Some(a), b)
+        };
+        let guided = self.prepare_guided_uniforms(
+            ledger,
+            dims,
+            params,
+            TileExecCtx::full_frame(w, h),
+            budget,
+        )?;
+        Ok(PreparedStage::GuidedHighlight {
+            guided: Box::new(guided),
+            pyr_a,
+            pyr_b,
+        })
+    }
+
+    fn dispatch_guided_steps<'q>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ledger: &Arc<GpuVramLedger>,
+        pyr_a: &wgpu::Buffer,
+        pyr_b: Option<&wgpu::Buffer>,
+        steps: &[PreparedGuidedStep],
+        ts_cursor: &mut TimestampCursor<'q>,
+    ) -> ImgResult<()> {
+        let pipe = (self.guided_highlight_pipeline(), "libimg-guided-pyr");
+        for step in steps {
+            let pb = pyr_b.ok_or_else(|| {
+                ImgError::malformed("internal GpuGraph missing guided pyramid odd buffer", None)
+            })?;
+            let (s, d) = if step.dst_is_odd {
+                (pyr_a, pb)
+            } else {
+                (pb, pyr_a)
+            };
+            self.dispatch_convolve_chunks(
+                encoder,
+                ledger,
+                pipe,
+                (s, d, s),
+                &step.chunks,
+                ts_cursor,
+            );
+        }
+        Ok(())
+    }
+
+    fn dispatch_guided_highlight<'q>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ledger: &Arc<GpuVramLedger>,
+        io: (&wgpu::Buffer, &wgpu::Buffer),
+        grids: (
+            Option<&wgpu::Buffer>,
+            Option<&wgpu::Buffer>,
+            Option<&wgpu::Buffer>,
+        ),
+        guided: &PreparedGuided,
+        ts_cursor: &mut TimestampCursor<'q>,
+    ) -> ImgResult<()> {
+        let (src, dst) = io;
+        let (pyr_a, pyr_b, global_grid) = grids;
+        let pipe = (self.guided_highlight_pipeline(), "libimg-guided-hl");
+        let aux = match guided.source {
+            GuidedGridSource::Passthrough => src,
+            GuidedGridSource::Global => global_grid.ok_or_else(|| {
+                ImgError::malformed(
+                    "internal GpuGraph missing global guided reference grid",
+                    None,
+                )
+            })?,
+            GuidedGridSource::Local => {
+                let pa = pyr_a.ok_or_else(|| {
+                    ImgError::malformed(
+                        "internal GpuGraph missing guided pyramid even buffer",
+                        None,
+                    )
+                })?;
+                self.dispatch_convolve_chunks(
+                    encoder,
+                    ledger,
+                    pipe,
+                    (src, pa, src),
+                    &guided.seed,
+                    ts_cursor,
+                );
+                self.dispatch_guided_steps(encoder, ledger, pa, pyr_b, &guided.steps, ts_cursor)?;
+                pa
+            }
+        };
+        self.dispatch_convolve_chunks(
+            encoder,
+            ledger,
+            pipe,
+            (src, dst, aux),
+            &guided.apply,
+            ts_cursor,
+        );
+        Ok(())
+    }
+
+    fn prepare_defringe(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuDefringeParams,
+        tctx: TileExecCtx,
+        budget: &ResourceBudget,
+    ) -> ImgResult<PreparedDefringe> {
+        let (w, h) = dims;
+        let (global_geom, inner_rect) = if tctx.is_tiled {
+            (
+                [tctx.full_w, tctx.full_h, tctx.origin_x, tctx.origin_y],
+                tctx.inner,
+            )
+        } else {
+            ([w, h, 0, 0], [0, 0, w, h])
+        };
+        let (use_auto_gpu, ca_r, ca_b) = if params.auto_lateral_ca {
+            if let Some([ar, ab]) = tctx.auto_ca_override {
+                (
+                    false,
+                    params.lateral_ca_red + ar,
+                    params.lateral_ca_blue + ab,
+                )
+            } else {
+                (true, params.lateral_ca_red, params.lateral_ca_blue)
+            }
+        } else {
+            (false, params.lateral_ca_red, params.lateral_ca_blue)
+        };
+        let coeffs = [params.strength, params.edge_threshold, ca_r, ca_b];
+        let est_chunk = if use_auto_gpu {
+            let bytes =
+                encode_defringe_uniform([w, h, 0, 0], [0; 4], global_geom, inner_rect, coeffs);
+            let ubuf =
+                self.upload_uniform_bytes(ledger, "libimg-defringe-est-u", &bytes, budget)?;
+            Some(vec![(ubuf, 1, 1)])
+        } else {
+            None
+        };
+        let has_warp = use_auto_gpu || ca_r.abs() > 1.0e-7 || ca_b.abs() > 1.0e-7;
+        let has_fringe = params.strength > 0.0;
+        let chunks = self.dispatch_2d_chunks(w, h);
+        let warp_chunks = if has_warp || !has_fringe {
+            let flags = u32::from(use_auto_gpu);
+            Some(self.upload_chunk_uniforms(
+                ledger,
+                "libimg-defringe-warp-u",
+                &chunks,
+                budget,
+                |ox, oy| {
+                    encode_defringe_uniform(
+                        [w, h, 1, flags],
+                        [ox, oy, 0, 0],
+                        global_geom,
+                        inner_rect,
+                        coeffs,
+                    )
+                },
+            )?)
+        } else {
+            None
+        };
+        let fringe_chunks = if has_fringe {
+            Some(self.upload_chunk_uniforms(
+                ledger,
+                "libimg-defringe-u",
+                &chunks,
+                budget,
+                |ox, oy| {
+                    encode_defringe_uniform(
+                        [w, h, 2, 0],
+                        [ox, oy, 0, 0],
+                        global_geom,
+                        inner_rect,
+                        coeffs,
+                    )
+                },
+            )?)
+        } else {
+            None
+        };
+        Ok(PreparedDefringe {
+            est_chunk,
+            warp_chunks,
+            fringe_chunks,
+        })
+    }
+
+    fn eval_tile_candidate(
+        &self,
+        full: (u32, u32),
+        inner: (u32, u32),
+        graph: &GpuGraph,
+        meta: TileGraphMeta,
+        lim: &TileEvalLimits<'_>,
+    ) -> ImgResult<TilePlanInternal> {
+        let (w, h) = full;
+        let (iw, ih) = (inner.0.min(w).max(1), inner.1.min(h).max(1));
+        let pw = max_padded_dim(w, iw, meta.halo);
+        let ph = max_padded_dim(h, ih, meta.halo);
+        if pw > lim.padded_cap {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::Width,
+                u64::from(lim.padded_cap),
+                u64::from(pw),
+            ));
+        }
+        if ph > lim.padded_cap {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::Height,
+                u64::from(lim.padded_cap),
+                u64::from(ph),
+            ));
+        }
+        let tx = w.div_ceil(iw);
+        let ty = h.div_ceil(ih);
+        let tile_count = u64::from(tx) * u64::from(ty);
+        let is_multi = tile_count > 1;
+        let use_guided_pre = is_multi && meta.guided_idx.is_some();
+        let use_ca_pre = is_multi && meta.auto_ca_idx.is_some();
+        let max_wg = self.limits.max_compute_workgroups_per_dimension;
+
+        let mut probe_budget = lim.eff_budget.clone();
+        probe_budget.max_live_bytes = lim.vram_cap.min(probe_budget.max_total_bytes);
+        let (tp, scratch) = graph.plan_with_limits_ext(
+            (pw, ph, GpuImageFormat::BayerF32),
+            max_wg,
+            self.pointwise_wg,
+            use_guided_pre,
+            &probe_budget,
+        )?;
+        self.check_plan_storage_limits(&tp, scratch)?;
+
+        let in_bytes = align_up_copy((u64::from(pw) * u64::from(ph) * 4).max(COPY_ALIGN))?;
+        let has_pong = tp.kernel_steps > 1;
+        let slot_bytes = if has_pong {
+            tp.max_stage_bytes
+        } else {
+            tp.output_bytes
+        };
+        let slots_total = if has_pong {
+            slot_bytes
+                .checked_mul(2)
+                .ok_or_else(|| ImgError::overflow("gpu_tile_slots", None, None))?
+        } else {
+            slot_bytes
+        };
+        let inner_rgba_bytes = checked_rgba_f32_bytes(u64::from(iw) * u64::from(ih))?;
+        let rb_min = if use_ca_pre {
+            DEFRINGE_CA_BUF_BYTES
+        } else {
+            COPY_ALIGN
+        };
+        let rb_bytes = align_up_copy(inner_rgba_bytes.max(rb_min))?;
+        if rb_bytes > self.limits.max_buffer_size {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                self.limits.max_buffer_size,
+                rb_bytes,
+            ));
+        }
+
+        let (pyr_even, pyr_odd, pyr_pp_u, seed_u) = if use_guided_pre {
+            let (layout, pp_u) = lim.global_pyr.ok_or_else(|| {
+                ImgError::malformed("internal missing global guided pyramid layout", None)
+            })?;
+            self.check_storage_limit(layout.even_bytes)?;
+            if layout.odd_bytes > 0 {
+                self.check_storage_limit(layout.odd_bytes)?;
+            }
+            let su = chunk_uniform_bytes_2d(
+                iw.div_ceil(GUIDED_CELL),
+                ih.div_ceil(GUIDED_CELL),
+                max_wg,
+                GUIDED_UNIFORM_BYTES,
+            )?;
+            (layout.even_bytes, layout.odd_bytes, pp_u, su)
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        let persistent = in_bytes
+            .checked_add(slots_total)
+            .and_then(|v| v.checked_add(scratch.total_bytes().ok()?))
+            .and_then(|v| v.checked_add(rb_bytes))
+            .ok_or_else(|| ImgError::overflow("gpu_tile_persistent", None, None))?;
+        let per_tile_aux = scratch
+            .per_exec_aux
+            .checked_add(seed_u)
+            .and_then(|v| {
+                v.checked_add(if use_ca_pre {
+                    DEFRINGE_UNIFORM_BYTES
+                } else {
+                    0
+                })
+            })
+            .ok_or_else(|| ImgError::overflow("gpu_tile_aux", None, None))?;
+        let pp_transient = pyr_odd
+            .checked_add(pyr_pp_u)
+            .ok_or_else(|| ImgError::overflow("gpu_tile_pyr_peak", None, None))?;
+        let peak_vram = persistent
+            .checked_add(pyr_even)
+            .and_then(|v| v.checked_add(per_tile_aux.max(pp_transient)))
+            .ok_or_else(|| ImgError::overflow("gpu_tile_peak_vram", None, None))?;
+        if peak_vram > lim.vram_cap {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                lim.vram_cap,
+                peak_vram,
+            ));
+        }
+
+        // Include reusable host-side `tile_in` + `tile_out` scratch buffers.
+        let host_scratch = in_bytes
+            .checked_add(inner_rgba_bytes)
+            .ok_or_else(|| ImgError::overflow("gpu_tile_host_scratch", None, None))?;
+        let combined_live = peak_vram
+            .checked_add(host_scratch)
+            .ok_or_else(|| ImgError::overflow("gpu_tile_combined_live", None, None))?;
+        if combined_live > lim.host_live_cap {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                lim.host_live_cap,
+                combined_live,
+            ));
+        }
+
+        let n_passes = 1u64 + u64::from(use_guided_pre) + u64::from(use_ca_pre);
+        let all_tile_aux = per_tile_aux
+            .checked_mul(tile_count)
+            .and_then(|v| v.checked_mul(n_passes))
+            .ok_or_else(|| ImgError::overflow("gpu_tile_total_aux", None, None))?;
+        let total_vram = persistent
+            .checked_add(pyr_even)
+            .and_then(|v| v.checked_add(pyr_odd))
+            .and_then(|v| v.checked_add(pyr_pp_u))
+            .and_then(|v| v.checked_add(all_tile_aux))
+            .ok_or_else(|| ImgError::overflow("gpu_tile_total_vram", None, None))?;
+
+        let max_single = slot_bytes
+            .max(in_bytes)
+            .max(rb_bytes)
+            .max(scratch.max_single())
+            .max(pyr_even)
+            .max(pyr_odd);
+
+        Ok(TilePlanInternal {
+            plan: GpuTilePlan {
+                width: w,
+                height: h,
+                inner_tile_w: iw,
+                inner_tile_h: ih,
+                halo: meta.halo,
+                max_padded_w: pw,
+                max_padded_h: ph,
+                tiles_x: tx,
+                tiles_y: ty,
+                tile_count,
+                has_guided_prepass: use_guided_pre,
+                has_auto_ca_prepass: use_ca_pre,
+                max_single_buffer_bytes: max_single,
+                estimated_peak_vram_bytes: peak_vram,
+                estimated_total_vram_bytes: total_vram,
+            },
+            scratch,
+            in_bytes,
+            slot_bytes,
+            has_pong,
+            rb_bytes,
+        })
+    }
+
+    fn plan_tiled_internal(
+        &self,
+        dims: (u32, u32),
+        graph: &GpuGraph,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(TilePlanInternal, TileGraphMeta, Option<GuidedPyrLayout>)> {
+        budget.validate()?;
+        config.validate()?;
+        let (w, h) = dims;
+        let _ = check_gpu_frame_dims(w, h, budget)?;
+        let meta = inspect_tileable_graph(graph, w, h)?;
+        let eff = self.effective_budget(budget);
+        let padded_cap = self
+            .limits
+            .max_texture_dimension_2d
+            .min(config.max_padded_edge.unwrap_or(u32::MAX));
+        let vram_cap = eff
+            .max_live_bytes
+            .min(config.max_tile_vram_bytes.unwrap_or(u64::MAX));
+        let max_wg = self.limits.max_compute_workgroups_per_dimension;
+
+        let global_pyr_owned = if meta.guided_idx.is_some() {
+            let layout = GuidedPyrLayout::build(w, h)?;
+            let pp_u = layout.pull_push_uniform_bytes(max_wg)?;
+            Some((layout, pp_u))
+        } else {
+            None
+        };
+        let lim = TileEvalLimits {
+            padded_cap,
+            vram_cap,
+            host_live_cap: budget.max_live_bytes,
+            eff_budget: &eff,
+            global_pyr: global_pyr_owned.as_ref().map(|(l, u)| (l, *u)),
+        };
+
+        let check_totals = |cand: &TilePlanInternal| -> ImgResult<()> {
+            eff.check_tile_count(cand.plan.tile_count)?;
+            if cand.plan.estimated_total_vram_bytes > eff.max_total_bytes {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::TotalBytes,
+                    eff.max_total_bytes,
+                    cand.plan.estimated_total_vram_bytes,
+                ));
+            }
+            let host_scratch = cand
+                .in_bytes
+                .checked_add(
+                    u64::from(cand.plan.inner_tile_w) * u64::from(cand.plan.inner_tile_h) * 16,
+                )
+                .ok_or_else(|| ImgError::overflow("gpu_tile_host_total", None, None))?;
+            let combined_total = cand
+                .plan
+                .estimated_total_vram_bytes
+                .checked_add(host_scratch)
+                .ok_or_else(|| ImgError::overflow("gpu_tile_combined_total", None, None))?;
+            if combined_total > budget.max_total_bytes {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::TotalBytes,
+                    budget.max_total_bytes,
+                    combined_total,
+                ));
+            }
+            Ok(())
+        };
+
+        // Fast path: single-tile execution when the full frame fits all caps.
+        let max_dim = w.max(h);
+        if config.max_tile_edge.is_none_or(|e| e >= max_dim)
+            && let Ok(single) = self.eval_tile_candidate(dims, dims, graph, meta, &lim)
+            && check_totals(&single).is_ok()
+        {
+            return Ok((single, meta, None));
+        }
+
+        let align = if meta.guided_idx.is_some() {
+            GUIDED_CELL
+        } else {
+            1
+        };
+        let raw_cap = match config.max_tile_edge {
+            Some(e) => e.min(max_dim).min(padded_cap),
+            None => {
+                let pref = self
+                    .default_macro_tile_edge()
+                    .max(meta.halo.saturating_mul(2).saturating_add(align));
+                pref.min(max_dim).min(padded_cap)
+            }
+        };
+        if raw_cap < align {
+            if max_dim <= align && config.max_tile_edge.is_none_or(|e| e >= max_dim) {
+                let single = self.eval_tile_candidate(dims, dims, graph, meta, &lim)?;
+                check_totals(&single)?;
+                return Ok((single, meta, None));
+            }
+            return Err(ImgError::malformed(
+                format!(
+                    "2D-tiled Guided highlight recovery requires inner tile edge >= {align} (got {raw_cap})"
+                ),
+                None,
+            ));
+        }
+
+        let max_k = raw_cap / align;
+        let mut lo = 1u32;
+        let mut hi = max_k;
+        let mut best_k = 0u32;
+        let mut best_cand: Option<TilePlanInternal> = None;
+        let mut last_err: Option<ImgError> = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let edge = mid * align;
+            match self.eval_tile_candidate(dims, (edge, edge), graph, meta, &lim) {
+                Ok(cand) => {
+                    best_k = mid;
+                    best_cand = Some(cand);
+                    if mid == max_k {
+                        break;
+                    }
+                    lo = mid + 1;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if mid == 1 {
+                        break;
+                    }
+                    hi = mid - 1;
+                }
+            }
+        }
+
+        let Some(mut chosen) = best_cand else {
+            return Err(last_err.unwrap_or_else(|| {
+                ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    vram_cap,
+                    vram_cap.saturating_add(1),
+                )
+            }));
+        };
+
+        // If `max_total_bytes` is tight (e.g. equal to `max_live_bytes`), step
+        // down slightly to trade persistent tile buffer size for per-tile uniforms.
+        if let Err(mut tot_err) = check_totals(&chosen) {
+            let mut found = false;
+            let mut k = best_k;
+            for _ in 0..16 {
+                if k <= 1 {
+                    break;
+                }
+                k = (k * 3 / 4).max(1);
+                let edge = k * align;
+                if let Ok(cand) = self.eval_tile_candidate(dims, (edge, edge), graph, meta, &lim) {
+                    match check_totals(&cand) {
+                        Ok(()) => {
+                            chosen = cand;
+                            found = true;
+                            break;
+                        }
+                        Err(e) => tot_err = e,
+                    }
+                }
+            }
+            if !found {
+                return Err(tot_err);
+            }
+        }
+
+        let pyr_out = if chosen.plan.has_guided_prepass {
+            global_pyr_owned.map(|(l, _)| l)
+        } else {
+            None
+        };
+        Ok((chosen, meta, pyr_out))
+    }
+
+    /// Validate and plan halo-overlapped 2D-tiled execution of a
+    /// `BayerF32 -> RgbaF32` [`GpuGraph`] within the adapter's
+    /// `max_texture_dimension_2d`, `max_buffer_size`,
+    /// `max_storage_buffer_binding_size`, `config`, and `budget`.
+    pub fn plan_tiled_graph(
+        &self,
+        width: u32,
+        height: u32,
+        graph: &GpuGraph,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuTilePlan> {
+        let (internal, _, _) = self.plan_tiled_internal((width, height), graph, config, budget)?;
+        Ok(internal.plan)
+    }
+
+    /// Execute a `BayerF32 -> RgbaF32` [`GpuGraph`] across halo-overlapped 2D
+    /// tiles, reusing one set of GPU tile buffers and streaming padded input
+    /// CFA tiles from `fill_tile` and inner RGBA `f32` tiles to `emit_tile`
+    /// without allocating a full-frame host `f32` input or output buffer.
+    ///
+    /// When `tiles > 1` and the graph contains active `Guided` highlight
+    /// recovery or `auto_lateral_ca`, a global GPU pre-pass builds the exact
+    /// full-frame 4x4 pull-push reference pyramid and/or global lateral-CA
+    /// shift so tile boundaries remain seam-free (calling `fill_tile` once per
+    /// pre-pass in addition to the final pass).
+    pub fn run_graph_bayer_f32_tiled_stream(
+        &self,
+        dims: (u32, u32),
+        graph: &GpuGraph,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+        mut fill_tile: impl FnMut(GpuTileRect, &mut [f32]) -> ImgResult<()>,
+        mut emit_tile: impl FnMut(GpuTileRect, &[[f32; 4]]) -> ImgResult<()>,
+    ) -> ImgResult<(GpuTilePlan, GpuStageTelemetry)> {
+        let (internal, meta, global_pyr_layout) =
+            self.plan_tiled_internal(dims, graph, config, budget)?;
+        let plan = internal.plan;
+        let (w, h) = dims;
+        let mut gpu_budget = self.effective_budget(budget);
+        if let Some(cap) = config.max_tile_vram_bytes {
+            gpu_budget.max_live_bytes = gpu_budget.max_live_bytes.min(cap);
+        }
+
+        self.warm_graph_pipelines(graph);
+        if w < 2 || h < 2 {
+            let _ = self.bayer_demosaic_pipeline();
+        }
+
+        let max_pad_px =
+            usize::try_from(u64::from(plan.max_padded_w) * u64::from(plan.max_padded_h))
+                .map_err(|_| ImgError::overflow("gpu_tile_pad_px_usize", None, None))?;
+        let max_in_px =
+            usize::try_from(u64::from(plan.inner_tile_w) * u64::from(plan.inner_tile_h))
+                .map_err(|_| ImgError::overflow("gpu_tile_in_px_usize", None, None))?;
+        let mut tile_in = try_alloc_host_filled(max_pad_px, 0.0f32, budget)?;
+        let mut tile_out = try_alloc_host_filled(max_in_px, [0.0f32; 4], budget)?;
+
+        let ledger = GpuVramLedger::new();
+        let t_alloc = Instant::now();
+        let in_buf = self.alloc_buffer(
+            &ledger,
+            "libimg-tile-in",
+            internal.in_bytes,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            BufAllocOpts::STORAGE,
+            &gpu_budget,
+        )?;
+        let slot_usage = storage_handle_usage(false);
+        let ping = self.alloc_buffer(
+            &ledger,
+            "libimg-tile-ping",
+            internal.slot_bytes,
+            slot_usage,
+            BufAllocOpts::STORAGE,
+            &gpu_budget,
+        )?;
+        let pong = if internal.has_pong {
+            Some(self.alloc_buffer(
+                &ledger,
+                "libimg-tile-pong",
+                internal.slot_bytes,
+                slot_usage,
+                BufAllocOpts::STORAGE,
+                &gpu_budget,
+            )?)
+        } else {
+            None
+        };
+        let scratch_bufs = self.alloc_graph_scratch(&ledger, internal.scratch, &gpu_budget)?;
+        let rb_buf = self.alloc_buffer(
+            &ledger,
+            "libimg-tile-rb",
+            internal.rb_bytes,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            BufAllocOpts::HOST_OR_UNIFORM,
+            &gpu_budget,
+        )?;
+        let mut t_upload = t_alloc.elapsed();
+        let mut t_shader = Duration::ZERO;
+        let mut t_readback = Duration::ZERO;
+
+        // Pre-pass A: global 4x4 pull-push reference pyramid for Guided highlight recovery.
+        let mut global_guided_buf: Option<TrackedGpuBuffer> = None;
+        let mut global_guided_dims: Option<(u32, u32)> = None;
+        if let (true, Some(g_idx), Some(layout)) = (
+            plan.has_guided_prepass,
+            meta.guided_idx,
+            global_pyr_layout.as_ref(),
+        ) {
+            let GpuGraphOp::HighlightRecover(ref gp) = graph.ops[g_idx] else {
+                return Err(ImgError::malformed(
+                    "internal guided op index mismatch",
+                    None,
+                ));
+            };
+            let cs = guided_clip_strength(gp);
+            let l0 = layout.levels[0];
+            let pyr_a = self.alloc_buffer(
+                &ledger,
+                "libimg-tile-guided-pyr-a",
+                layout.even_bytes,
+                wgpu::BufferUsages::STORAGE,
+                BufAllocOpts::STORAGE,
+                &gpu_budget,
+            )?;
+            let prefix = &graph.ops[..g_idx];
+            for ty in 0..plan.tiles_y {
+                for tx in 0..plan.tiles_x {
+                    let (inner, pad) = tile_rects(&plan, tx, ty);
+                    let pad_px = (pad.width as usize) * (pad.height as usize);
+                    let t_up = Instant::now();
+                    fill_tile(pad, &mut tile_in[..pad_px])?;
+                    let bytes: &[u8] = bytemuck::cast_slice(&tile_in[..pad_px]);
+                    self.queue.write_buffer(&in_buf.buffer, 0, bytes);
+                    ledger.record_h2d(bytes.len() as u64);
+                    let tctx = TileExecCtx {
+                        is_tiled: true,
+                        full_w: w,
+                        full_h: h,
+                        origin_x: pad.x,
+                        origin_y: pad.y,
+                        inner: [
+                            inner.x,
+                            inner.y,
+                            inner.x + inner.width,
+                            inner.y + inner.height,
+                        ],
+                        global_guided: None,
+                        auto_ca_override: None,
+                    };
+                    let prepared = self.prepare_graph_ops_slice(
+                        &ledger,
+                        (pad.width, pad.height),
+                        prefix,
+                        tctx,
+                        &gpu_budget,
+                    )?;
+                    let cw = inner.width.div_ceil(GUIDED_CELL);
+                    let ch = inner.height.div_ceil(GUIDED_CELL);
+                    let seed_ch = self.dispatch_2d_chunks(cw, ch);
+                    let seed_u = self.upload_chunk_uniforms(
+                        &ledger,
+                        "libimg-tile-guided-seed-u",
+                        &seed_ch,
+                        &gpu_budget,
+                        |ox, oy| {
+                            encode_guided_uniform(
+                                [cw, ch, pad.width, pad.height],
+                                [ox, oy, 0, 0],
+                                [
+                                    inner.x - pad.x,
+                                    inner.y - pad.y,
+                                    inner.x / GUIDED_CELL,
+                                    inner.y / GUIDED_CELL,
+                                ],
+                                [l0.w, l0.h, 0, 0],
+                                cs,
+                            )
+                        },
+                    )?;
+                    t_upload += t_up.elapsed();
+
+                    let t_sh = Instant::now();
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("libimg-tile-guided-seed-enc"),
+                            });
+                    let mut ts = TimestampCursor {
+                        query_set: None,
+                        pass_idx: 0,
+                        total_passes: 0,
+                    };
+                    let slot = self.encode_graph_ops(
+                        &mut enc,
+                        &ledger,
+                        GraphBuffers {
+                            input: &in_buf.buffer,
+                            input_is_rgba: false,
+                            input_bytes: bytes.len() as u64,
+                            ping: &ping.buffer,
+                            pong: pong.as_ref().map(|b| &b.buffer),
+                            mask_base: None,
+                            scratch: scratch_bufs.as_refs(),
+                            global_guided_grid: None,
+                        },
+                        &prepared,
+                        &mut ts,
+                    )?;
+                    let active = resolve_slot(
+                        slot,
+                        &in_buf.buffer,
+                        &ping.buffer,
+                        pong.as_ref().map(|b| &b.buffer),
+                    )?;
+                    self.dispatch_convolve_chunks(
+                        &mut enc,
+                        &ledger,
+                        (self.guided_highlight_pipeline(), "libimg-tile-guided-seed"),
+                        (active, &pyr_a.buffer, active),
+                        &seed_u,
+                        &mut ts,
+                    );
+                    self.queue.submit(Some(enc.finish()));
+                    self.poll_wait()?;
+                    t_shader += t_sh.elapsed();
+                }
+            }
+            if layout.count > 1 {
+                let t_up = Instant::now();
+                let pyr_b = self.alloc_buffer(
+                    &ledger,
+                    "libimg-tile-guided-pyr-b",
+                    layout.odd_bytes,
+                    wgpu::BufferUsages::STORAGE,
+                    BufAllocOpts::STORAGE,
+                    &gpu_budget,
+                )?;
+                let steps = self.prepare_guided_pull_push(&ledger, layout, cs, &gpu_budget)?;
+                t_upload += t_up.elapsed();
+                let t_sh = Instant::now();
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("libimg-tile-guided-pp-enc"),
+                    });
+                let mut ts = TimestampCursor {
+                    query_set: None,
+                    pass_idx: 0,
+                    total_passes: 0,
+                };
+                self.dispatch_guided_steps(
+                    &mut enc,
+                    &ledger,
+                    &pyr_a.buffer,
+                    Some(&pyr_b.buffer),
+                    &steps,
+                    &mut ts,
+                )?;
+                self.queue.submit(Some(enc.finish()));
+                self.poll_wait()?;
+                t_shader += t_sh.elapsed();
+                drop(steps);
+                drop(pyr_b);
+            }
+            global_guided_dims = Some((l0.w, l0.h));
+            global_guided_buf = Some(pyr_a);
+        }
+
+        // Pre-pass B: global deterministic `auto_lateral_ca` accumulation across tiles.
+        let mut auto_ca_override: Option<[f32; 2]> = None;
+        if let (true, Some(ca_idx)) = (plan.has_auto_ca_prepass, meta.auto_ca_idx) {
+            let ca_buf = scratch_bufs.ca.as_ref().ok_or_else(|| {
+                ImgError::malformed("internal missing tiled CA scratch buffer", None)
+            })?;
+            let prefix = &graph.ops[..ca_idx];
+            let mut acc_r = [0.0f64; 3];
+            let mut acc_b = [0.0f64; 3];
+            let mut inv_scale = 0.0f64;
+            for ty in 0..plan.tiles_y {
+                for tx in 0..plan.tiles_x {
+                    let (inner, pad) = tile_rects(&plan, tx, ty);
+                    let pad_px = (pad.width as usize) * (pad.height as usize);
+                    let t_up = Instant::now();
+                    fill_tile(pad, &mut tile_in[..pad_px])?;
+                    let bytes: &[u8] = bytemuck::cast_slice(&tile_in[..pad_px]);
+                    self.queue.write_buffer(&in_buf.buffer, 0, bytes);
+                    ledger.record_h2d(bytes.len() as u64);
+                    let inner_arr = [
+                        inner.x,
+                        inner.y,
+                        inner.x + inner.width,
+                        inner.y + inner.height,
+                    ];
+                    let tctx = TileExecCtx {
+                        is_tiled: true,
+                        full_w: w,
+                        full_h: h,
+                        origin_x: pad.x,
+                        origin_y: pad.y,
+                        inner: inner_arr,
+                        global_guided: global_guided_dims,
+                        auto_ca_override: None,
+                    };
+                    let prepared = self.prepare_graph_ops_slice(
+                        &ledger,
+                        (pad.width, pad.height),
+                        prefix,
+                        tctx,
+                        &gpu_budget,
+                    )?;
+                    let est_bytes = encode_defringe_uniform(
+                        [pad.width, pad.height, 0, 0],
+                        [0; 4],
+                        [w, h, pad.x, pad.y],
+                        inner_arr,
+                        [0.0; 4],
+                    );
+                    let est_u = vec![(
+                        self.upload_uniform_bytes(
+                            &ledger,
+                            "libimg-tile-ca-est-u",
+                            &est_bytes,
+                            &gpu_budget,
+                        )?,
+                        1,
+                        1,
+                    )];
+                    t_upload += t_up.elapsed();
+
+                    let t_sh = Instant::now();
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("libimg-tile-ca-est-enc"),
+                            });
+                    let mut ts = TimestampCursor {
+                        query_set: None,
+                        pass_idx: 0,
+                        total_passes: 0,
+                    };
+                    let slot = self.encode_graph_ops(
+                        &mut enc,
+                        &ledger,
+                        GraphBuffers {
+                            input: &in_buf.buffer,
+                            input_is_rgba: false,
+                            input_bytes: bytes.len() as u64,
+                            ping: &ping.buffer,
+                            pong: pong.as_ref().map(|b| &b.buffer),
+                            mask_base: None,
+                            scratch: scratch_bufs.as_refs(),
+                            global_guided_grid: global_guided_buf.as_ref().map(|b| &b.buffer),
+                        },
+                        &prepared,
+                        &mut ts,
+                    )?;
+                    let active = resolve_slot(
+                        slot,
+                        &in_buf.buffer,
+                        &ping.buffer,
+                        pong.as_ref().map(|b| &b.buffer),
+                    )?;
+                    self.dispatch_convolve_chunks(
+                        &mut enc,
+                        &ledger,
+                        (self.defringe_pipeline(), "libimg-tile-ca-est"),
+                        (active, &ca_buf.buffer, active),
+                        &est_u,
+                        &mut ts,
+                    );
+                    enc.copy_buffer_to_buffer(
+                        &ca_buf.buffer,
+                        0,
+                        &rb_buf.buffer,
+                        0,
+                        DEFRINGE_CA_BUF_BYTES,
+                    );
+                    self.queue.submit(Some(enc.finish()));
+                    self.poll_wait()?;
+                    t_shader += t_sh.elapsed();
+
+                    let t_rb = Instant::now();
+                    let part = self.map_read_with(
+                        &ledger,
+                        &rb_buf.buffer,
+                        DEFRINGE_CA_BUF_BYTES,
+                        DEFRINGE_CA_BUF_BYTES as usize,
+                        |raw| {
+                            let mut vals = [0.0f32; 12];
+                            bytemuck::cast_slice_mut(&mut vals).copy_from_slice(raw);
+                            Ok(vals)
+                        },
+                    )?;
+                    t_readback += t_rb.elapsed();
+                    acc_r[0] += f64::from(part[4]);
+                    acc_r[1] += f64::from(part[5]);
+                    acc_r[2] += f64::from(part[6]);
+                    inv_scale = f64::from(part[7]);
+                    acc_b[0] += f64::from(part[8]);
+                    acc_b[1] += f64::from(part[9]);
+                    acc_b[2] += f64::from(part[10]);
+                }
+            }
+            auto_ca_override = Some([
+                finish_auto_ca_f64(acc_r[0], acc_r[1], acc_r[2], inv_scale),
+                finish_auto_ca_f64(acc_b[0], acc_b[1], acc_b[2], inv_scale),
+            ]);
+        }
+
+        // Final pass: execute full graph per padded tile and read back only the inner rect.
+        let is_multi = !plan.is_single_tile();
+        for ty in 0..plan.tiles_y {
+            for tx in 0..plan.tiles_x {
+                let (inner, pad) = tile_rects(&plan, tx, ty);
+                let pad_px = (pad.width as usize) * (pad.height as usize);
+                let in_px = (inner.width as usize) * (inner.height as usize);
+                let t_up = Instant::now();
+                fill_tile(pad, &mut tile_in[..pad_px])?;
+                let bytes: &[u8] = bytemuck::cast_slice(&tile_in[..pad_px]);
+                self.queue.write_buffer(&in_buf.buffer, 0, bytes);
+                ledger.record_h2d(bytes.len() as u64);
+                let tctx = TileExecCtx {
+                    is_tiled: is_multi,
+                    full_w: w,
+                    full_h: h,
+                    origin_x: pad.x,
+                    origin_y: pad.y,
+                    inner: [
+                        inner.x,
+                        inner.y,
+                        inner.x + inner.width,
+                        inner.y + inner.height,
+                    ],
+                    global_guided: global_guided_dims,
+                    auto_ca_override,
+                };
+                let prepared = self.prepare_graph_ops_slice(
+                    &ledger,
+                    (pad.width, pad.height),
+                    &graph.ops,
+                    tctx,
+                    &gpu_budget,
+                )?;
+                t_upload += t_up.elapsed();
+
+                let t_sh = Instant::now();
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("libimg-tile-exec-enc"),
+                    });
+                let mut ts = TimestampCursor {
+                    query_set: None,
+                    pass_idx: 0,
+                    total_passes: 0,
+                };
+                let slot = self.encode_graph_ops(
+                    &mut enc,
+                    &ledger,
+                    GraphBuffers {
+                        input: &in_buf.buffer,
+                        input_is_rgba: false,
+                        input_bytes: bytes.len() as u64,
+                        ping: &ping.buffer,
+                        pong: pong.as_ref().map(|b| &b.buffer),
+                        mask_base: None,
+                        scratch: scratch_bufs.as_refs(),
+                        global_guided_grid: global_guided_buf.as_ref().map(|b| &b.buffer),
+                    },
+                    &prepared,
+                    &mut ts,
+                )?;
+                let active = resolve_slot(
+                    slot,
+                    &in_buf.buffer,
+                    &ping.buffer,
+                    pong.as_ref().map(|b| &b.buffer),
+                )?;
+                let off_x = u64::from(inner.x - pad.x);
+                let off_y = u64::from(inner.y - pad.y);
+                let row_bytes = u64::from(inner.width) * 16;
+                let src_stride = u64::from(pad.width) * 16;
+                let inner_bytes = (in_px as u64) * 16;
+                if pad.width == inner.width && off_x == 0 {
+                    enc.copy_buffer_to_buffer(
+                        active,
+                        off_y * src_stride,
+                        &rb_buf.buffer,
+                        0,
+                        inner_bytes,
+                    );
+                } else {
+                    for ry in 0..u64::from(inner.height) {
+                        enc.copy_buffer_to_buffer(
+                            active,
+                            (off_y + ry) * src_stride + off_x * 16,
+                            &rb_buf.buffer,
+                            ry * row_bytes,
+                            row_bytes,
+                        );
+                    }
+                }
+                self.queue.submit(Some(enc.finish()));
+                self.poll_wait()?;
+                t_shader += t_sh.elapsed();
+
+                let t_rb = Instant::now();
+                let out_slice = &mut tile_out[..in_px];
+                self.map_read_with(
+                    &ledger,
+                    &rb_buf.buffer,
+                    inner_bytes,
+                    inner_bytes as usize,
+                    |raw| {
+                        bytemuck::cast_slice_mut(out_slice).copy_from_slice(raw);
+                        Ok(())
+                    },
+                )?;
+                t_readback += t_rb.elapsed();
+                emit_tile(inner, out_slice)?;
+            }
+        }
+
+        drop(global_guided_buf);
+        drop(rb_buf);
+        drop(scratch_bufs);
+        drop(pong);
+        drop(ping);
+        drop(in_buf);
+        let transfer = ledger.snapshot();
+        Ok((
+            plan,
+            GpuStageTelemetry {
+                t_upload_ns: elapsed_ns_nonzero(t_upload),
+                t_shader_ns: elapsed_ns_nonzero(t_shader),
+                t_gpu_ns: None,
+                t_readback_ns: elapsed_ns_nonzero(t_readback),
+                used_timestamp_query: false,
+                used_zero_copy: false,
+                memory_architecture: self.memory_architecture(),
+                transfer,
+            },
+        ))
+    }
+
+    /// Execute a `BayerF32 -> RgbaF32` [`GpuGraph`] over a full-frame
+    /// normalized CFA `f32` slice using halo-overlapped 2D tiling, assembling
+    /// and returning the full RGBA `f32` output under `budget` (accounting for
+    /// the host output buffer alongside tile GPU VRAM and host tile scratch).
+    pub fn run_graph_bayer_f32_tiled(
+        &self,
+        dims: (u32, u32),
+        src_cfa: &[f32],
+        graph: &GpuGraph,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuTiledOutput> {
+        budget.validate()?;
+        let (w, h) = dims;
+        let px = check_gpu_frame_dims(w, h, budget)?;
+        if src_cfa.len() as u64 != px {
+            return Err(ImgError::malformed_bounds(
+                "run_graph_bayer_f32_tiled sample count mismatch",
+                None,
+                px,
+                src_cfa.len() as u64,
+            ));
+        }
+        let out_bytes = checked_rgba_f32_bytes(px)?;
+        budget.check_alloc_bytes(out_bytes)?;
+        let rem_live = budget.max_live_bytes.saturating_sub(out_bytes);
+        let rem_total = budget.max_total_bytes.saturating_sub(out_bytes);
+        if rem_live == 0 {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                out_bytes.saturating_add(1),
+            ));
+        }
+        if rem_total == 0 {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::TotalBytes,
+                budget.max_total_bytes,
+                out_bytes.saturating_add(1),
+            ));
+        }
+        let mut tile_budget = budget.clone();
+        tile_budget.max_live_bytes = rem_live;
+        tile_budget.max_total_bytes = rem_total;
+        // Validate the tile plan before allocating the full-frame host output buffer.
+        let _ = self.plan_tiled_internal(dims, graph, config, &tile_budget)?;
+        let px_usize = usize::try_from(px)
+            .map_err(|_| ImgError::overflow("gpu_tiled_out_px_usize", Some(px), None))?;
+        let mut pixels = try_alloc_host_filled(px_usize, [0.0f32; 4], budget)?;
+        let w0 = w as usize;
+        let (plan, telemetry) = self.run_graph_bayer_f32_tiled_stream(
+            dims,
+            graph,
+            config,
+            &tile_budget,
+            |pad, dst| {
+                let pw = pad.width as usize;
+                let px0 = pad.x as usize;
+                for ry in 0..pad.height as usize {
+                    let sy = pad.y as usize + ry;
+                    dst[ry * pw..(ry + 1) * pw]
+                        .copy_from_slice(&src_cfa[sy * w0 + px0..sy * w0 + px0 + pw]);
+                }
+                Ok(())
+            },
+            |inner, src| {
+                let iw = inner.width as usize;
+                let ix0 = inner.x as usize;
+                for ry in 0..inner.height as usize {
+                    let dy = inner.y as usize + ry;
+                    pixels[dy * w0 + ix0..dy * w0 + ix0 + iw]
+                        .copy_from_slice(&src[ry * iw..(ry + 1) * iw]);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(GpuTiledOutput {
+            width: w,
+            height: h,
+            pixels,
+            plan,
+            telemetry,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -9245,7 +12246,7 @@ mod tests {
         let gpu = WgpuBackend::new().expect("wgpu backend");
         let budget = ResourceBudget::default();
 
-        // All 16 specialized pipelines start uninitialized until first use.
+        // All 21 specialized pipelines start uninitialized until first use.
         assert!(gpu.masked_lerp.get().is_none());
         assert!(gpu.convolve_h.get().is_none());
         assert!(gpu.convolve_v.get().is_none());
@@ -9262,6 +12263,11 @@ mod tests {
         assert!(gpu.ltm_box_h.get().is_none());
         assert!(gpu.ltm_box_v.get().is_none());
         assert!(gpu.ltm_apply.get().is_none());
+        assert!(gpu.hot_pixel.get().is_none());
+        assert!(gpu.bayer_rcd.get().is_none());
+        assert!(gpu.bayer_amaze.get().is_none());
+        assert!(gpu.guided_highlight.get().is_none());
+        assert!(gpu.defringe.get().is_none());
 
         assert_eq!(
             gpu.uses_shared_workgroup_convolve(),

@@ -2263,6 +2263,7 @@ impl<'a> FujiFastBits<'a> {
     #[cold]
     #[inline(never)]
     fn read_gr_refill<const RB: u32>(&mut self, k: u32) -> Result<u32, FujiFastErr> {
+        const { assert!(RB <= 14) };
         let max_zeros = 3 * RB - 1;
         if let Some(chunk) = self.data.get(self.pos..self.pos + 8) {
             let word = u64::from_be_bytes([

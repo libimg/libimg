@@ -934,12 +934,12 @@ mod wgpu_smartraw {
         }
 
         // Loud UnsupportedFeature (never silent CPU fallback) + tight ResourceBudget.
-        let p_rcd = DevelopParams {
-            algorithm: DemosaicAlgorithm::Rcd,
+        let p_xtm = DevelopParams {
+            algorithm: DemosaicAlgorithm::XTransMarkesteijn,
             ..DevelopParams::default()
         };
         assert!(matches!(
-            build_smartraw_gpu_graph(CfaPattern::Rggb, None, &p_rcd),
+            build_smartraw_gpu_graph(CfaPattern::XTrans6x6, None, &p_xtm),
             Err(ImgError::UnsupportedFeature { .. })
         ));
         let p_xtd = DevelopParams {

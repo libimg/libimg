@@ -403,15 +403,21 @@ pub fn execute_masked_pipeline(
     ImgContext::default_context()?.execute_masked_pipeline(image, mask, chain)
 }
 
-pub use libimg_hal::{CpuWorkloadKind, GpuBufferPlan, GpuComputeTier};
+pub use libimg_hal::{CpuWorkloadKind, GpuBufferPlan, GpuComputeTier, GpuTileSizing};
 pub use libimg_ops::{
     DEFAULT_TONE_MAP_SHOULDER, LocalToneMapRolloffParams, PreparedToneMapRolloff,
     ToneMapRolloffCurve, ToneMapRolloffParams, apply_local_tone_map_rolloff_rgba_f32,
     apply_tone_map_rolloff_rgba_f32,
 };
+pub use libimg_raw::{
+    BurstFrame, BurstFrameF32, BurstMergeOptions, BurstMergeOutput, BurstMergeStats,
+    MAX_BURST_ALIGN_RADIUS, MAX_BURST_BLOCK_SIZE, MAX_BURST_EV_ABS, MAX_BURST_FRAMES,
+    merge_raw_burst, merge_raw_burst_f32,
+};
 #[cfg(feature = "wgpu")]
 pub use libimg_wgpu::{
-    GpuCfaDenoiseParams, GpuRawDenoiseParams, GpuTuning, GpuXTransDemosaicParams, GpuXTransPattern,
+    GpuCfaDenoiseParams, GpuDefringeParams, GpuHotPixelParams, GpuRawDenoiseParams, GpuTileConfig,
+    GpuTilePlan, GpuTileRect, GpuTiledOutput, GpuTuning, GpuXTransDemosaicParams, GpuXTransPattern,
 };
 
 /// Convert probed [`GpuAdapterInfo`] into [`libimg_hal::GpuCapabilities`].
@@ -471,6 +477,28 @@ pub fn gpu_tuning_from_profile(
     gpu_tuning_from_buffer_plan(&profile.gpu_buffer_plan(gpu))
 }
 
+/// Convert a [`libimg_hal::GpuTileSizing`] recommendation into [`GpuTileConfig`].
+#[cfg(feature = "wgpu")]
+pub const fn gpu_tile_config_from_sizing(sizing: &GpuTileSizing) -> GpuTileConfig {
+    GpuTileConfig {
+        max_tile_edge: Some(sizing.preferred_inner_edge),
+        max_padded_edge: sizing.max_padded_edge,
+        max_tile_vram_bytes: sizing.max_tile_vram_bytes,
+    }
+}
+
+/// Derive a 2D-tiled [`GpuTileConfig`] from a [`TuningProfile`], optional
+/// [`GpuCapabilities`], and optional adapter `max_texture_dimension_2d` (e.g.
+/// `Some(backend.max_texture_dimension_2d())`).
+#[cfg(feature = "wgpu")]
+pub fn gpu_tile_config_from_profile(
+    profile: &TuningProfile,
+    gpu: Option<&GpuCapabilities>,
+    max_texture_dim_2d: Option<u32>,
+) -> GpuTileConfig {
+    gpu_tile_config_from_sizing(&profile.gpu_tile_sizing(gpu, max_texture_dim_2d))
+}
+
 #[cfg(feature = "wgpu")]
 fn to_gpu_xtrans_pattern(
     xtrans: Option<&libimg_raw::XTransPattern>,
@@ -491,16 +519,18 @@ fn to_gpu_xtrans_pattern(
 /// matching [`libimg_raw::develop_raw_pixels`] for the given CFA layout and
 /// [`libimg_raw::DevelopParams`], with zero intermediate CPU readbacks.
 ///
-/// Covers pre-demosaic CFA denoise, white-balanced demosaic (`Bilinear`,
-/// `MalvarHeCutler`, `XTransBilinear`), highlight recovery (`Clip`,
-/// `ColorRatio`, `Lch`), 3x3 camera-to-linear-sRGB color matrix, post-demosaic
-/// edge-preserving luma/chroma denoise, global/local/roll-off tone mapping, and
-/// optional `[0, 1]` output clamping.
+/// Covers pre-demosaic adaptive hot/dead-pixel suppression and CFA denoise,
+/// white-balanced demosaic (`Bilinear`, `MalvarHeCutler`, `Rcd`, `Amaze`,
+/// `DualRcdAmaze`, `XTransBilinear`), highlight recovery (`Clip`, `ColorRatio`,
+/// `Lch`, `Guided`), 3x3 camera-to-linear-sRGB color matrix, radial lateral CA
+/// correction (manual and auto) and edge-gated purple/green defringing,
+/// post-demosaic edge-preserving luma/chroma denoise, global/local/roll-off tone
+/// mapping (including `Sigmoid`), and optional `[0, 1]` output clamping.
 ///
 /// Returns [`ImgError::UnsupportedFeature`] (never silently falling back to CPU)
-/// for `DemosaicAlgorithm::{Rcd, Amaze, DualRcdAmaze, XTransDirectional, XTransMarkesteijn}`,
-/// `HighlightRecoveryMode::Guided`, `SmartRawOptions::dcp_profile`, a non-identity
-/// `SmartRawOptions::lens_profile`, or active `SmartRawOptions::{hot_pixel, defringe}`.
+/// for `DemosaicAlgorithm::{XTransDirectional, XTransMarkesteijn}`,
+/// `SmartRawOptions::dcp_profile`, or a non-identity
+/// `SmartRawOptions::lens_profile`.
 #[cfg(feature = "wgpu")]
 pub fn build_smartraw_gpu_graph(
     pattern: CfaPattern,
@@ -525,18 +555,6 @@ pub fn build_smartraw_gpu_graph(
             None,
         ));
     }
-    if !sr.hot_pixel.is_off() {
-        return Err(ImgError::unsupported(
-            "GPU SmartRAW graph does not support SmartRawOptions::hot_pixel",
-            None,
-        ));
-    }
-    if !sr.defringe.is_off() {
-        return Err(ImgError::unsupported(
-            "GPU SmartRAW graph does not support SmartRawOptions::defringe",
-            None,
-        ));
-    }
 
     let wb_gains = [
         params.as_shot_neutral[1] / params.as_shot_neutral[0],
@@ -554,6 +572,16 @@ pub fn build_smartraw_gpu_graph(
 
     let mut graph = GpuGraph::new();
 
+    if !sr.hot_pixel.is_off() {
+        graph.hot_pixel(GpuHotPixelParams {
+            pattern,
+            xtrans: gpu_xtrans,
+            threshold: sr.hot_pixel.threshold,
+            strength: sr.hot_pixel.strength,
+            suppress_dead: sr.hot_pixel.suppress_dead,
+        });
+    }
+
     if sr.denoise.has_cfa_stage() {
         let cfa_p = GpuCfaDenoiseParams {
             pattern,
@@ -568,32 +596,14 @@ pub fn build_smartraw_gpu_graph(
         }
     }
 
-    match params.algorithm {
-        DemosaicAlgorithm::Bilinear => {
-            graph.bayer_demosaic(GpuBayerDemosaicParams {
-                pattern,
-                algorithm: GpuBayerAlgorithm::Bilinear,
-                wb_gains,
-            });
-        }
-        DemosaicAlgorithm::MalvarHeCutler => {
-            graph.bayer_demosaic(GpuBayerDemosaicParams {
-                pattern,
-                algorithm: GpuBayerAlgorithm::MalvarHeCutler,
-                wb_gains,
-            });
-        }
-        DemosaicAlgorithm::XTransBilinear => {
-            graph.xtrans_demosaic(GpuXTransDemosaicParams {
-                pattern: gpu_xtrans.unwrap_or(GpuXTransPattern::STANDARD),
-                wb_gains,
-            });
-        }
-        DemosaicAlgorithm::Rcd
-        | DemosaicAlgorithm::Amaze
-        | DemosaicAlgorithm::DualRcdAmaze
-        | DemosaicAlgorithm::XTransDirectional
-        | DemosaicAlgorithm::XTransMarkesteijn => {
+    let bayer_algo = match params.algorithm {
+        DemosaicAlgorithm::Bilinear => Some(GpuBayerAlgorithm::Bilinear),
+        DemosaicAlgorithm::MalvarHeCutler => Some(GpuBayerAlgorithm::MalvarHeCutler),
+        DemosaicAlgorithm::Rcd => Some(GpuBayerAlgorithm::Rcd),
+        DemosaicAlgorithm::Amaze => Some(GpuBayerAlgorithm::Amaze),
+        DemosaicAlgorithm::DualRcdAmaze => Some(GpuBayerAlgorithm::DualRcdAmaze),
+        DemosaicAlgorithm::XTransBilinear => None,
+        DemosaicAlgorithm::XTransDirectional | DemosaicAlgorithm::XTransMarkesteijn => {
             return Err(ImgError::unsupported(
                 format!(
                     "GPU SmartRAW graph does not support DemosaicAlgorithm::{:?}",
@@ -602,6 +612,18 @@ pub fn build_smartraw_gpu_graph(
                 None,
             ));
         }
+    };
+    if let Some(algorithm) = bayer_algo {
+        graph.bayer_demosaic(GpuBayerDemosaicParams {
+            pattern,
+            algorithm,
+            wb_gains,
+        });
+    } else {
+        graph.xtrans_demosaic(GpuXTransDemosaicParams {
+            pattern: gpu_xtrans.unwrap_or(GpuXTransPattern::STANDARD),
+            wb_gains,
+        });
     }
 
     if !sr.highlight_recovery.is_off() {
@@ -610,12 +632,7 @@ pub fn build_smartraw_gpu_graph(
             HighlightRecoveryMode::Clip => Some(GpuHighlightRecoveryMode::Clip),
             HighlightRecoveryMode::ColorRatio => Some(GpuHighlightRecoveryMode::ColorRatio),
             HighlightRecoveryMode::Lch => Some(GpuHighlightRecoveryMode::Lch),
-            HighlightRecoveryMode::Guided => {
-                return Err(ImgError::unsupported(
-                    "GPU SmartRAW graph does not support HighlightRecoveryMode::Guided",
-                    None,
-                ));
-            }
+            HighlightRecoveryMode::Guided => Some(GpuHighlightRecoveryMode::Guided),
         };
         if let Some(mode) = mode {
             graph.highlight_recover(GpuHighlightRecoverParams {
@@ -627,13 +644,24 @@ pub fn build_smartraw_gpu_graph(
         }
     }
 
+    let has_defringe = !sr.defringe.is_off();
     let has_rgba_denoise = sr.denoise.has_rgba_stage();
     let has_tone_map = sr.tone_map.is_some();
     let mut cm = GpuOpChainParams::color_matrix_3x3(cam_wb_to_srgb);
-    if params.clamp_output && !has_rgba_denoise && !has_tone_map {
+    if params.clamp_output && !has_defringe && !has_rgba_denoise && !has_tone_map {
         cm.clamp = Some(([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
     }
     graph.opchain(cm);
+
+    if has_defringe {
+        graph.defringe(GpuDefringeParams {
+            strength: sr.defringe.strength,
+            edge_threshold: sr.defringe.edge_threshold,
+            lateral_ca_red: sr.defringe.lateral_ca_red,
+            lateral_ca_blue: sr.defringe.lateral_ca_blue,
+            auto_lateral_ca: sr.defringe.auto_lateral_ca,
+        });
+    }
 
     if has_rgba_denoise {
         graph.raw_denoise(GpuRawDenoiseParams {
@@ -659,7 +687,7 @@ pub fn build_smartraw_gpu_graph(
                 graph.local_tone_map_rolloff(*p)?;
             }
         }
-    } else if params.clamp_output && has_rgba_denoise {
+    } else if params.clamp_output && (has_defringe || has_rgba_denoise) {
         graph.opchain(GpuOpChainParams {
             clamp: Some(([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0])),
             ..GpuOpChainParams::identity()
@@ -691,4 +719,147 @@ pub fn develop_raw_wgpu(
     let eff_budget = backend.effective_budget(budget);
     let norm = libimg_raw::normalize_mosaic_f32(mosaic, params, &eff_budget)?;
     backend.run_graph_bayer_f32(w, h, &norm, &graph, &eff_budget)
+}
+
+/// Execute the full SmartRAW pipeline for `mosaic` on `backend` across
+/// halo-overlapped 2D tiles, linearizing only one padded CFA tile at a time via
+/// [`libimg_raw::normalize_mosaic_rect_f32_into`] and streaming each finished
+/// inner RGBA `f32` tile to `emit_tile` (enabling 50+ MP RAWs under tight
+/// adapter texture/buffer and [`ResourceBudget`] caps without allocating a
+/// full-frame host `f32` input or output buffer).
+#[cfg(feature = "wgpu")]
+pub fn develop_raw_wgpu_tiled_stream(
+    backend: &WgpuBackend,
+    mosaic: &libimg_raw::RawMosaicBuffer,
+    params: &libimg_raw::DevelopParams,
+    config: GpuTileConfig,
+    budget: &ResourceBudget,
+    emit_tile: impl FnMut(GpuTileRect, &[[f32; 4]]) -> ImgResult<()>,
+) -> ImgResult<(GpuTilePlan, GpuStageTelemetry)> {
+    let pattern = mosaic.pattern()?;
+    let xtrans = mosaic.xtrans_pattern();
+    let graph = build_smartraw_gpu_graph(pattern, xtrans.as_ref(), params)?;
+    let w = mosaic.width();
+    let h = mosaic.height();
+    let px = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or_else(|| ImgError::overflow("develop_raw_wgpu_tiled_px", None, None))?;
+    if mosaic.samples.len() as u64 != px {
+        return Err(ImgError::malformed_bounds(
+            "develop_raw_wgpu_tiled_stream mosaic sample length mismatch",
+            None,
+            px,
+            mosaic.samples.len() as u64,
+        ));
+    }
+    backend.run_graph_bayer_f32_tiled_stream(
+        (w, h),
+        &graph,
+        config,
+        budget,
+        |pad, dst| {
+            libimg_raw::normalize_mosaic_rect_f32_into(
+                mosaic,
+                params,
+                (pad.x, pad.y, pad.width, pad.height),
+                dst,
+            )
+        },
+        emit_tile,
+    )
+}
+
+/// Execute the full SmartRAW pipeline for `mosaic` on `backend` across
+/// halo-overlapped 2D tiles and return the assembled RGBA `f32` frame.
+///
+/// Linearizes each padded CFA tile directly from `mosaic` (avoiding a
+/// full-frame normalized `f32` CFA allocation) and validates the tile plan
+/// against `budget` minus the full-frame RGBA `f32` output buffer before
+/// allocating it.
+#[cfg(feature = "wgpu")]
+pub fn develop_raw_wgpu_tiled(
+    backend: &WgpuBackend,
+    mosaic: &libimg_raw::RawMosaicBuffer,
+    params: &libimg_raw::DevelopParams,
+    config: GpuTileConfig,
+    budget: &ResourceBudget,
+) -> ImgResult<GpuTiledOutput> {
+    budget.validate()?;
+    let pattern = mosaic.pattern()?;
+    let xtrans = mosaic.xtrans_pattern();
+    let graph = build_smartraw_gpu_graph(pattern, xtrans.as_ref(), params)?;
+    let w = mosaic.width();
+    let h = mosaic.height();
+    let px = budget.check_dimensions(w, h)?;
+    if mosaic.samples.len() as u64 != px {
+        return Err(ImgError::malformed_bounds(
+            "develop_raw_wgpu_tiled mosaic sample length mismatch",
+            None,
+            px,
+            mosaic.samples.len() as u64,
+        ));
+    }
+    let out_bytes = px.checked_mul(16).ok_or_else(|| {
+        ImgError::overflow("develop_raw_wgpu_tiled_out_bytes", Some(px), Some(16))
+    })?;
+    budget.check_alloc_bytes(out_bytes)?;
+    let rem_live = budget.max_live_bytes.saturating_sub(out_bytes);
+    let rem_total = budget.max_total_bytes.saturating_sub(out_bytes);
+    if rem_live == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            out_bytes.saturating_add(1),
+        ));
+    }
+    if rem_total == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::TotalBytes,
+            budget.max_total_bytes,
+            out_bytes.saturating_add(1),
+        ));
+    }
+    let mut tile_budget = budget.clone();
+    tile_budget.max_live_bytes = rem_live;
+    tile_budget.max_total_bytes = rem_total;
+    let _ = backend.plan_tiled_graph(w, h, &graph, config, &tile_budget)?;
+    let px_usize = usize::try_from(px)
+        .map_err(|_| ImgError::overflow("develop_raw_wgpu_tiled_px_usize", Some(px), None))?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(px_usize).map_err(|_| {
+        ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, out_bytes)
+    })?;
+    pixels.resize(px_usize, [0.0f32; 4]);
+    let w0 = w as usize;
+    let (plan, telemetry) = backend.run_graph_bayer_f32_tiled_stream(
+        (w, h),
+        &graph,
+        config,
+        &tile_budget,
+        |pad, dst| {
+            libimg_raw::normalize_mosaic_rect_f32_into(
+                mosaic,
+                params,
+                (pad.x, pad.y, pad.width, pad.height),
+                dst,
+            )
+        },
+        |inner, src| {
+            let iw = inner.width as usize;
+            let ix0 = inner.x as usize;
+            for ry in 0..inner.height as usize {
+                let dy = inner.y as usize + ry;
+                pixels[dy * w0 + ix0..dy * w0 + ix0 + iw]
+                    .copy_from_slice(&src[ry * iw..(ry + 1) * iw]);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(GpuTiledOutput {
+        width: w,
+        height: h,
+        pixels,
+        plan,
+        telemetry,
+    })
 }
