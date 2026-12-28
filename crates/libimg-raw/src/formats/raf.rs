@@ -4,28 +4,60 @@
 //! - 108-byte RAF header (`"FUJIFILMCCD-RAW "` at `0..16`, camera string at `28..60`,
 //!   JPEG offset/length at `84..92`, CFA header offset/length at `92..100`, CFA payload
 //!   offset/length at `100..108`) plus optional `RAFCompression` `u32` BE at `108..112`
-//!   (`0` = uncompressed; `2` = lossless and `3` = lossy return `UnsupportedFeature`).
+//!   (`0` = uncompressed, `2` = lossless compressed, `3` = lossy returning
+//!   `UnsupportedFeature`).
 //! - Big-endian CFA header TLV records: `0x0100` (`RawImageFullSize`), `0x0121`
 //!   (`RawImageSize`), `0x0110` (`RawImageCropTopLeft`), `0x0111` (`RawImageCroppedSize`),
 //!   `0x0131` (`XTransLayout`, 36 bytes `0=R, 1=G, 2=B` stored in reverse row-major order
 //!   `raw[35 - i]`), and `0x2FF0` / `0x2000` (`WB_GRGBLevels` / `WB_GRGBLevelsAuto`).
+//! - Optional bounded header-only embedded JPEG `APP1` `Exif\0\0` / `FUJIFILM` MakerNote
+//!   extraction (`Make`, `Model`, `Orientation`, `ColorSpace`, `BlackLevel`, `WhiteLevel`,
+//!   `AsShotNeutral`, `DefaultCrop`, `0x0010` serial, `0x1400`/`0x1403`/`0x140B` dynamic
+//!   range, `0x1404..=0x1407` lens info, `0xF00A`/`0xF00E`), plus optional embedded TIFF
+//!   `FujiIFD` (`0xF000`). Non-JPEG previews are skipped after a 2-byte `SOI` peek.
 //! - CFA payload either as an embedded TIFF container (`II*\0`/`MM\0*`, supporting
-//!   uncompressed/packed `Compression` 1/32769 and LJPEG-92 `Compression` 7) or as raw
-//!   unpacked 16-bit LE / packed 14-bit LE / packed 12-bit LE Bayer or 6×6 X-Trans data.
+//!   uncompressed/packed `Compression` 1/32769, LJPEG-92 `Compression` 7, and Fuji
+//!   lossless compressed `Compression` 65000 or `RAFCompression=2` with `Compression` 1),
+//!   a direct `RAFCompression=2` `0x4953` compressed stream, or raw unpacked 16-bit LE /
+//!   packed 14-bit LE / packed 12-bit LE Bayer or 6×6 X-Trans data.
+//! - Clean-room table-free Fujifilm `0x4953` (`"IS"`) lossless compressed profile:
+//!   16-byte BE header (`signature=0x4953`, `version=1`, `raw_type=16`, `raw_bits` in
+//!   `8..=16`, `raw_height`, `raw_rounded_width`, `raw_width`, `block_size`,
+//!   `blocks_in_row`, `total_lines` with `raw_height == 6 * total_lines`) followed by
+//!   `blocks_in_row` BE `u32` vertical-strip byte counts and independent MSB-first
+//!   6-row macro-line strips using 41-context (`q_point = [0, 0x12, 0x43, 0x114, max_val]`,
+//!   `min_value = 0x40`, `max_bits = 2 * raw_bits`) even/odd gradient-adaptive prediction
+//!   (MED on even pass, horizontal midpoint on odd pass) and Golomb-Rice coding with
+//!   modulo-`2^raw_bits` reconstruction for both 6×6 X-Trans (`block_size % 6 == 0`) and
+//!   2×2 Bayer (`block_size % 2 == 0`). This clean-room profile has not yet been verified
+//!   bit-for-bit against every proprietary camera firmware revision.
+//! - Seekable ROI decoding (`decode_roi`) skipping non-intersecting raw rows, TIFF strips,
+//!   and compressed horizontal/vertical strips, shifting both Bayer and 6×6 X-Trans CFA
+//!   phases accurately, plus budget-capped parallel strip/block dispatch.
 
-use libimg_core::{CfaPattern, ImgError, ImgResult, IoErrorKind, ResourceBudget, SeekTier};
-use libimg_io::{ByteSource, SafeCursor};
+use libimg_core::{
+    BitDepth, CfaPattern, ImgError, ImgResult, IoErrorKind, ResourceBudget, SeekTier,
+};
+use libimg_io::{ByteSource, CycleGuard, SafeCursor, SliceSource};
 
-use crate::dng::{TiffReaderCtx, read_chunk_bytes, read_u16_from, read_u32_from};
-use crate::unpack::{RawMosaicBuffer, RawPackFormat, XTransPattern, unpack_packed_rows};
+use crate::dng::{ParsedIfd, TiffReaderCtx, read_chunk_bytes, read_u16_from, read_u32_from};
+use crate::unpack::{
+    RawMosaicBuffer, RawPackFormat, XTransPattern, bayer_channel_at, unpack_packed_rows,
+};
 
 use super::{
-    COMPRESSION_JPEG, COMPRESSION_PACKED_RAW, COMPRESSION_UNCOMPRESSED, CameraRawFormat,
-    CameraRawMetadata, CropRect, RAF_MAGIC, RawPlan, RawPlanKind, StripChunk, SubSliceSource,
-    TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, build_mosaic,
-    check_mosaic_bytes, collect_strips, crop_samples, decode_ljpeg_strips, decode_packed_strips,
-    read_cfa_pattern, read_common_meta, select_pack_format, select_raw_ifd, shift_cfa_for_crop,
-    validate_bit_depth, walk_tiff_ifds_seeded, wb_rgb_gains_to_neutral,
+    COMPRESSION_FUJI_RAF, COMPRESSION_JPEG, COMPRESSION_PACKED_RAW, COMPRESSION_UNCOMPRESSED,
+    CachedSpanSource, CameraRawFormat, CameraRawMetadata, ChunkBoundsSpec, CommonMeta, CropRect,
+    DecodeCtx, MsbBitReader, PartialCrop, RAF_MAGIC, RATIO_CHECK_MIN_BYTES, RawExec, RawPlan,
+    RawPlanKind, Region, StripChunk, SubSliceSource, TAG_AS_SHOT_NEUTRAL, TAG_BITS_PER_SAMPLE,
+    TAG_BLACK_LEVEL, TAG_COMPRESSION, TAG_DEFAULT_CROP_ORIGIN, TAG_DEFAULT_CROP_SIZE, TAG_EXIF_IFD,
+    TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MAKE, TAG_MAKER_NOTE, TAG_MODEL, TAG_WHITE_LEVEL,
+    TYPE_IFD, TYPE_LONG, alloc_px_count, build_mosaic, check_mosaic_bytes, collect_strips,
+    decode_ljpeg_strips_region, decode_packed_strips_region, intersecting_strips,
+    parse_embedded_ifd, parse_orientation, read_active_area_ifd, read_bounded_ascii,
+    read_cfa_pattern, read_common_meta, read_u32_pair_tag, select_pack_format, select_raw_ifd,
+    shift_cfa_for_crop, split_row_bands, validate_active_area, validate_bit_depth,
+    validate_default_crop, validate_raw_chunk, walk_tiff_ifds_seeded, wb_rgb_gains_to_neutral,
 };
 
 const RAF_HEADER_LEN: u64 = 108;
@@ -36,6 +68,62 @@ const TAG_RAF_IMAGE_SIZE: u16 = 0x0121;
 const TAG_RAF_XTRANS_LAYOUT: u16 = 0x0131;
 const TAG_RAF_WB_AUTO: u16 = 0x2000;
 const TAG_RAF_WB_GRGB: u16 = 0x2FF0;
+
+// Embedded TIFF FujiIFD (0xF000) and EXIF / FUJIFILM MakerNote tag IDs.
+const TAG_FUJI_IFD: u16 = 0xF000;
+const TAG_FUJI_RAW_WIDTH: u16 = 0xF001;
+const TAG_FUJI_RAW_HEIGHT: u16 = 0xF002;
+const TAG_FUJI_BITS_PER_SAMPLE: u16 = 0xF003;
+const TAG_FUJI_STRIP_OFFSETS: u16 = 0xF007;
+const TAG_FUJI_STRIP_BYTE_COUNTS: u16 = 0xF008;
+const TAG_FUJI_BLACK_LEVEL: u16 = 0xF00A;
+const TAG_FUJI_WB_GRB: u16 = 0xF00E;
+const TAG_EXIF_COLOR_SPACE: u16 = 0xA001;
+const TAG_FUJI_MN_SERIAL: u16 = 0x0010;
+const TAG_FUJI_MN_DYNAMIC_RANGE: u16 = 0x1400;
+const TAG_FUJI_MN_DEV_DYNAMIC_RANGE: u16 = 0x1403;
+const TAG_FUJI_MN_MIN_FOCAL: u16 = 0x1404;
+const TAG_FUJI_MN_MAX_FOCAL: u16 = 0x1405;
+const TAG_FUJI_MN_MAX_AP_MIN: u16 = 0x1406;
+const TAG_FUJI_MN_MAX_AP_MAX: u16 = 0x1407;
+const TAG_FUJI_MN_AUTO_DYNAMIC_RANGE: u16 = 0x140B;
+
+const MAX_JPEG_MARKERS: usize = 32;
+const MAX_JPEG_FILL_BYTES: usize = 16;
+const MAX_FUJI_MN_IFDS: u32 = 4;
+const MAX_FUJI_SERIAL_BYTES: u64 = 128;
+const MAX_FUJI_BLACK_ENTRIES: u64 = 36;
+
+// Fujifilm 0x4953 ("IS") lossless compressed stream constants.
+const FUJI_COMP_HEADER_LEN: u64 = 16;
+const FUJI_COMP_SIGNATURE: u16 = 0x4953;
+const FUJI_COMP_VERSION: u8 = 1;
+const FUJI_COMP_RAW_TYPE: u8 = 16;
+const FUJI_MACRO_ROWS: u32 = 6;
+const FUJI_GRAD_CONTEXTS: usize = 41;
+const FUJI_MIN_VALUE: u32 = 0x40;
+const FUJI_MAX_TRAILING_PAD_BYTES: usize = 7;
+
+#[derive(Clone, Copy)]
+struct FujiBlockChunk {
+    /// Byte offset relative to `RafPlan::cfa_offset`.
+    offset: u64,
+    byte_count: u64,
+}
+
+struct FujiCompressedStrip {
+    rows: u32,
+    block_size: u32,
+    total_lines: u32,
+    raw_bits: u8,
+    blocks: Vec<FujiBlockChunk>,
+}
+
+struct FujiCompressedPlan {
+    strips: Vec<FujiCompressedStrip>,
+    base_cfa: CfaPattern,
+    base_xtrans: Option<XTransPattern>,
+}
 
 pub(super) struct RafPlan {
     sensor_w: u32,
@@ -56,6 +144,11 @@ impl RafPlan {
             RafEncoding::TiffLjpeg(strips) => {
                 super::sum_byte_counts(strips.iter().map(|s| s.byte_count))
             }
+            RafEncoding::Compressed(cp) => super::sum_byte_counts(
+                cp.strips
+                    .iter()
+                    .flat_map(|s| s.blocks.iter().map(|b| b.byte_count)),
+            ),
         }
     }
 }
@@ -64,6 +157,7 @@ enum RafEncoding {
     Raw(RawPackFormat),
     TiffPacked(Vec<(StripChunk, RawPackFormat)>),
     TiffLjpeg(Vec<StripChunk>),
+    Compressed(FujiCompressedPlan),
 }
 
 #[derive(Default)]
@@ -76,6 +170,48 @@ struct RafCfaHeader {
     xtrans: Option<XTransPattern>,
     wb_grgb: Option<[f32; 3]>,
     wb_auto: Option<[f32; 3]>,
+}
+
+#[derive(Default)]
+struct FujiIfdMeta {
+    width: Option<u32>,
+    height: Option<u32>,
+    bps: Option<u64>,
+    strip_offset: Option<u64>,
+    strip_byte_count: Option<u64>,
+    black_level: Option<[f32; 4]>,
+    as_shot_neutral: Option<[f32; 3]>,
+}
+
+#[derive(Default)]
+struct FujiExifMeta {
+    make: Option<String>,
+    model: Option<String>,
+    orientation: Option<u16>,
+    color_space: Option<u16>,
+    black_level: Option<[f32; 4]>,
+    white_level: Option<[f32; 4]>,
+    as_shot_neutral: Option<[f32; 3]>,
+    serial_number: Option<String>,
+    dynamic_range: Option<u16>,
+    lens_info: Option<[f32; 4]>,
+    dng_crop: Option<PartialCrop>,
+}
+
+struct ParsedRafPayload {
+    sensor_w: u32,
+    sensor_h: u32,
+    bit_depth: BitDepth,
+    base_cfa: CfaPattern,
+    base_xtrans: Option<XTransPattern>,
+    compression: u32,
+    encoding: RafEncoding,
+    frames: u32,
+    chunks_inspected: u32,
+    tiff_meta: Option<CommonMeta>,
+    fuji_ifd: FujiIfdMeta,
+    active_area: Option<[u32; 4]>,
+    dng_crop: Option<PartialCrop>,
 }
 
 pub(super) fn inspect<S: ByteSource + ?Sized>(
@@ -153,18 +289,18 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
     .flatten()
     .min()
     .unwrap_or(RAF_HEADER_LEN);
+    let mut raf_comp = None;
     if min_section >= 112 && source_len.is_none_or(|len| len >= 112) {
         let mut comp_buf = [0u8; 4];
         source.read_exact_at(108, &mut comp_buf)?;
-        let raf_comp = u32::from_be_bytes(comp_buf);
-        if matches!(raf_comp, 2 | 3) {
+        let code = u32::from_be_bytes(comp_buf);
+        if code == 3 {
             return Err(ImgError::unsupported(
-                format!(
-                    "Fujifilm RAF compressed bitstream (RAFCompression={raf_comp}) is not supported"
-                ),
+                "Fujifilm RAF lossy compressed bitstream (RAFCompression=3) is not supported",
                 Some(108),
             ));
         }
+        raf_comp = Some(code);
     }
 
     let meta_buf = read_chunk_bytes(source, meta_off, meta_len, budget)?;
@@ -175,20 +311,25 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
     }
 
     // Peek CFA payload head to detect an embedded TIFF container (`II*\0` / `MM\0*`).
-    // Skip the peek when `cfa_len` already matches an exact raw packed/unpacked geometry
-    // for the declared CFA header dimensions: this avoids both misclassifying raw pixel
-    // bytes starting with `II*\0`/`MM\0*` and double-reading `cfa_off..+8` on decode.
-    let matches_exact_raw =
-        hdr_dims.is_some_and(|(w, h)| select_raf_raw_pack(w, h, cfa_len).is_ok());
+    // Skip the peek when uncompressed `cfa_len` already matches an exact raw packed/unpacked
+    // geometry for the declared CFA header dimensions: this avoids both misclassifying raw
+    // pixel bytes starting with `II*\0`/`MM\0*` and double-reading `cfa_off..+8` on decode.
+    let is_raf_lossless = raf_comp == Some(2);
+    let matches_exact_raw = !is_raf_lossless
+        && hdr_dims.is_some_and(|(w, h)| select_raf_raw_pack(w, h, cfa_len).is_ok());
+    let mut peeked_probe: Option<[u8; 8]> = None;
     let mut is_embedded_tiff = None;
     if cfa_len >= 8 && !matches_exact_raw {
         let mut probe = [0u8; 8];
         match source.read_exact_at(cfa_off, &mut probe) {
-            Ok(()) => match &probe[0..4] {
-                [b'I', b'I', 0x2A, 0x00] => is_embedded_tiff = Some((false, probe)),
-                [b'M', b'M', 0x00, 0x2A] => is_embedded_tiff = Some((true, probe)),
-                _ => {}
-            },
+            Ok(()) => {
+                match &probe[0..4] {
+                    [b'I', b'I', 0x2A, 0x00] => is_embedded_tiff = Some((false, probe)),
+                    [b'M', b'M', 0x00, 0x2A] => is_embedded_tiff = Some((true, probe)),
+                    _ => {}
+                }
+                peeked_probe = Some(probe);
+            }
             Err(ImgError::IoError {
                 io_kind: IoErrorKind::UnexpectedEof,
                 ..
@@ -204,117 +345,72 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
     }
 
     let mut total_meta_bytes = meta_len;
-    let (
-        sensor_w,
-        sensor_h,
-        bit_depth,
-        base_cfa,
-        base_xtrans,
-        compression,
-        encoding,
-        frames,
-        chunks_inspected,
-        tiff_meta,
-    ) = if let Some((big_endian, probe)) = is_embedded_tiff {
-        budget.check_depth(1)?;
-        let ver = read_u16_from(&probe[2..4], big_endian);
-        if ver != 42 {
-            return Err(ImgError::malformed(
-                format!("invalid RAF embedded TIFF version {ver}"),
-                Some(cfa_off + 2),
-            ));
-        }
-        let first_ifd = u64::from(read_u32_from(&probe[4..8], big_endian));
-        let sub = SubSliceSource::new(source, cfa_off, cfa_len);
-        let ctx = TiffReaderCtx {
-            source: &sub as &dyn ByteSource,
-            header_bytes: 8,
-            source_len: Some(cfa_len),
-            big_endian,
-            is_bigtiff: false,
+    let mut total_entries = cfa_hdr.entry_count;
+    let parsed = if let Some((big_endian, probe)) = is_embedded_tiff {
+        inspect_embedded_tiff(
+            source,
+            EmbeddedTiffSpec {
+                cfa_off,
+                cfa_len,
+                big_endian,
+                probe,
+                is_raf_lossless,
+            },
+            &cfa_hdr,
+            &mut total_entries,
+            &mut total_meta_bytes,
             budget,
-        };
-        // Seed depth=1 (embedded inside RAF) and prior CFA-header entry/metadata totals
-        // so cumulative recursion, IFD-entry, and metadata budgets apply during the walk.
-        let walk = walk_tiff_ifds_seeded(&ctx, first_ifd, 1, cfa_hdr.entry_count, meta_len)?;
-        total_meta_bytes = walk.metadata_bytes;
-        let raw_idx = select_raw_ifd(&ctx, &walk, &[COMPRESSION_PACKED_RAW, COMPRESSION_JPEG])?;
-        let raw_ifd = &walk.ifds[raw_idx].1;
-        let ifd0 = walk.ifd0();
-
-        let tw = ctx
-            .optional_tag_u64(raw_ifd, TAG_IMAGE_WIDTH)?
-            .and_then(|v| u32::try_from(v).ok());
-        let th = ctx
-            .optional_tag_u64(raw_ifd, TAG_IMAGE_LENGTH)?
-            .and_then(|v| u32::try_from(v).ok());
-        let (sw, sh) = match (tw, th, hdr_dims) {
-            (Some(w), Some(h), _) => (w, h),
-            (_, _, Some(d)) => d,
-            _ => {
-                return Err(ImgError::malformed(
-                    "RAF embedded TIFF missing ImageWidth/ImageLength",
-                    Some(cfa_off),
-                ));
-            }
-        };
+        )?
+    } else if is_raf_lossless {
+        let (sw, sh) = hdr_dims.ok_or_else(|| {
+            ImgError::malformed(
+                "RAF CFA header missing RawImageFullSize (0x0100) / RawImageSize (0x0121)",
+                Some(meta_off),
+            )
+        })?;
         let raw_bytes = check_mosaic_bytes(sw, sh, budget)?;
-        let bps = ctx
-            .optional_tag_u64(raw_ifd, TAG_BITS_PER_SAMPLE)?
-            .unwrap_or(14);
-        let bd = validate_bit_depth(bps, "RAF")?;
-        let comp = ctx
-            .optional_tag_u64(raw_ifd, TAG_COMPRESSION)?
-            .unwrap_or(COMPRESSION_UNCOMPRESSED);
-        let (enc, chunks) = match comp {
-            COMPRESSION_UNCOMPRESSED | COMPRESSION_PACKED_RAW => {
-                let strips = collect_strips(&ctx, raw_ifd, sw, sh, raw_bytes, false)?;
-                let packed_only = comp == COMPRESSION_PACKED_RAW;
-                let mut packed = Vec::with_capacity(strips.len());
-                for s in strips {
-                    let pack = select_pack_format(
-                        sw,
-                        s.rows,
-                        bd.bits(),
-                        big_endian,
-                        s.byte_count,
-                        packed_only,
-                    )?;
-                    packed.push((s, pack));
-                }
-                let n = u32::try_from(packed.len()).unwrap_or(u32::MAX);
-                (RafEncoding::TiffPacked(packed), n)
-            }
-            COMPRESSION_JPEG => {
-                let strips = collect_strips(&ctx, raw_ifd, sw, sh, raw_bytes, true)?;
-                let n = u32::try_from(strips.len()).unwrap_or(u32::MAX);
-                (RafEncoding::TiffLjpeg(strips), n)
-            }
-            other => {
-                return Err(ImgError::unsupported(
-                    format!("unsupported RAF embedded TIFF compression {other}"),
-                    Some(cfa_off),
-                ));
-            }
+        let (cfa, xp) = match cfa_hdr.xtrans {
+            Some(xp) => (CfaPattern::XTrans6x6, Some(xp)),
+            None => (CfaPattern::Rggb, None),
         };
-        let (cfa, xp) = if let Some(xp) = cfa_hdr.xtrans {
-            (CfaPattern::XTrans6x6, Some(xp))
-        } else {
-            read_cfa_pattern(&ctx, raw_ifd, ifd0, true)?
-        };
-        let common = read_common_meta(&ctx, raw_ifd, ifd0)?;
-        (
-            sw,
-            sh,
-            bd,
-            cfa,
-            xp,
-            comp as u32,
-            enc,
-            walk.frames,
-            chunks,
-            Some(common),
-        )
+        let sub = SubSliceSource::new(source, cfa_off, cfa_len);
+        let probe_slice = peeked_probe.as_ref().map_or(&[][..], |p| &p[..]);
+        let cached = CachedSpanSource::new(&sub, 0, probe_slice);
+        let strip = parse_fuji_compressed_strip(
+            &cached,
+            FujiStripSpec {
+                offset: 0,
+                byte_count: cfa_len,
+                expected_w: sw,
+                expected_h: sh,
+                total_image_raw_bytes: raw_bytes,
+                is_xtrans: cfa == CfaPattern::XTrans6x6,
+            },
+            &mut total_meta_bytes,
+            budget,
+        )?;
+        let bd = validate_bit_depth(u64::from(strip.raw_bits), "RAF")?;
+        let n_blocks = strip.blocks.len() as u64;
+        budget.check_tile_count(n_blocks)?;
+        ParsedRafPayload {
+            sensor_w: sw,
+            sensor_h: sh,
+            bit_depth: bd,
+            base_cfa: cfa,
+            base_xtrans: xp,
+            compression: 2,
+            encoding: RafEncoding::Compressed(FujiCompressedPlan {
+                strips: vec![strip],
+                base_cfa: cfa,
+                base_xtrans: xp,
+            }),
+            frames: 1,
+            chunks_inspected: u32::try_from(n_blocks).unwrap_or(u32::MAX),
+            tiff_meta: None,
+            fuji_ifd: FujiIfdMeta::default(),
+            active_area: None,
+            dng_crop: None,
+        }
     } else {
         let (sw, sh) = hdr_dims.ok_or_else(|| {
             ImgError::malformed(
@@ -329,20 +425,25 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
             Some(xp) => (CfaPattern::XTrans6x6, Some(xp)),
             None => (CfaPattern::Rggb, None),
         };
-        (
-            sw,
-            sh,
-            bd,
-            cfa,
-            xp,
-            1u32,
-            RafEncoding::Raw(pack),
-            1u32,
-            1u32,
-            None,
-        )
+        ParsedRafPayload {
+            sensor_w: sw,
+            sensor_h: sh,
+            bit_depth: bd,
+            base_cfa: cfa,
+            base_xtrans: xp,
+            compression: 1,
+            encoding: RafEncoding::Raw(pack),
+            frames: 1,
+            chunks_inspected: 1,
+            tiff_meta: None,
+            fuji_ifd: FujiIfdMeta::default(),
+            active_area: None,
+            dng_crop: None,
+        }
     };
 
+    let sensor_w = parsed.sensor_w;
+    let sensor_h = parsed.sensor_h;
     let sensor_raw_bytes = check_mosaic_bytes(sensor_w, sensor_h, budget)?;
     let crop = match (cfa_hdr.crop_top_left, cfa_hdr.cropped_size) {
         (Some((top, left)), Some((ch, cw))) => {
@@ -386,57 +487,76 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
         None => (sensor_w, sensor_h),
     };
     let (cfa_pattern, xtrans_pattern) = match crop {
-        Some(c) => shift_cfa_for_crop(base_cfa, base_xtrans, c)?,
-        None => (base_cfa, base_xtrans),
+        Some(c) => shift_cfa_for_crop(parsed.base_cfa, parsed.base_xtrans, c)?,
+        None => (parsed.base_cfa, parsed.base_xtrans),
     };
 
-    let raf_wb = cfa_hdr.wb_grgb.or(cfa_hdr.wb_auto);
-    let (
-        make,
-        model,
-        unique_camera_model,
-        orientation,
-        black_level,
-        white_level,
-        as_shot_neutral,
-        color_matrix_1,
-        calibration_illuminant1,
-    ) = if let Some(tm) = tiff_meta {
-        (
-            tm.make.or_else(|| Some("FUJIFILM".to_owned())),
-            tm.model.or(header_model),
-            tm.unique_camera_model,
-            tm.orientation,
-            // Embedded TIFF/DNG 50714/50717 quads follow DNG's ActiveArea-anchored
-            // convention (relative to the cropped/shifted CFA origin), so keep unshifted.
-            tm.black_level,
-            tm.white_level,
-            tm.as_shot_neutral.or(raf_wb),
-            tm.color_matrix_1,
-            tm.calibration_illuminant1,
-        )
+    // Optional bounded JPEG APP1 EXIF / FUJIFILM MakerNote scan (never loads full preview).
+    let jpeg_disjoint = jpeg_len >= 4
+        && !ranges_overlap(jpeg_off, jpeg_len, meta_off, meta_len)
+        && !ranges_overlap(jpeg_off, jpeg_len, cfa_off, cfa_len);
+    let exif = if jpeg_disjoint {
+        read_jpeg_app1_exif(
+            source,
+            jpeg_off,
+            jpeg_len,
+            source_len.is_none(),
+            &mut total_entries,
+            &mut total_meta_bytes,
+            budget,
+        )?
     } else {
-        (
-            Some("FUJIFILM".to_owned()),
-            header_model,
-            None,
-            None,
-            None,
-            None,
-            raf_wb,
-            None,
-            None,
-        )
+        FujiExifMeta::default()
     };
+
+    let active_area = validate_active_area(parsed.active_area, out_w, out_h, "Fujifilm RAF")?;
+    let default_crop = validate_default_crop(
+        parsed.dng_crop.or(exif.dng_crop),
+        None,
+        active_area,
+        (out_w, out_h),
+        "Fujifilm RAF",
+        "FujiCrop",
+    )?;
+
+    let raf_wb = cfa_hdr
+        .wb_grgb
+        .or(cfa_hdr.wb_auto)
+        .or(parsed.fuji_ifd.as_shot_neutral)
+        .or(exif.as_shot_neutral);
+    let tm = parsed.tiff_meta;
+    let make = tm
+        .as_ref()
+        .and_then(|m| m.make.clone())
+        .or(exif.make)
+        .or_else(|| Some("FUJIFILM".to_owned()));
+    let model = tm
+        .as_ref()
+        .and_then(|m| m.model.clone())
+        .or(header_model)
+        .or(exif.model);
+    let unique_camera_model = tm.as_ref().and_then(|m| m.unique_camera_model.clone());
+    let orientation = tm.as_ref().and_then(|m| m.orientation).or(exif.orientation);
+    // Embedded TIFF/DNG 50714/50717 quads follow DNG's ActiveArea-anchored convention
+    // (relative to the cropped/shifted CFA origin), so keep unshifted.
+    let black_level = tm
+        .as_ref()
+        .and_then(|m| m.black_level)
+        .or(parsed.fuji_ifd.black_level)
+        .or(exif.black_level);
+    let white_level = tm.as_ref().and_then(|m| m.white_level).or(exif.white_level);
+    let as_shot_neutral = tm.as_ref().and_then(|m| m.as_shot_neutral).or(raf_wb);
+    let color_matrix_1 = tm.as_ref().and_then(|m| m.color_matrix_1);
+    let calibration_illuminant1 = tm.as_ref().and_then(|m| m.calibration_illuminant1);
 
     let metadata = CameraRawMetadata {
         format: CameraRawFormat::Raf,
         width: out_w,
         height: out_h,
-        bit_depth,
+        bit_depth: parsed.bit_depth,
         cfa_pattern,
         xtrans_pattern,
-        compression,
+        compression: parsed.compression,
         make,
         model,
         unique_camera_model,
@@ -446,12 +566,17 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
         as_shot_neutral,
         color_matrix_1,
         calibration_illuminant1,
-        active_area: None,
-        default_crop: None,
+        active_area,
+        default_crop,
+        serial_number: exif.serial_number,
+        color_space: exif.color_space,
+        lens_info: exif.lens_info,
+        contrast_curve: None,
+        dynamic_range: exif.dynamic_range,
         estimated_live_bytes: sensor_raw_bytes,
         metadata_bytes: total_meta_bytes,
-        frames,
-        chunks_inspected,
+        frames: parsed.frames,
+        chunks_inspected: parsed.chunks_inspected,
     };
     Ok(RawPlan {
         metadata,
@@ -461,9 +586,656 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
             crop,
             cfa_offset: cfa_off,
             cfa_length: cfa_len,
-            encoding,
+            encoding: parsed.encoding,
         }),
     })
+}
+
+#[inline]
+fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    a_off < b_off.saturating_add(b_len) && b_off < a_off.saturating_add(a_len)
+}
+
+struct EmbeddedTiffSpec {
+    cfa_off: u64,
+    cfa_len: u64,
+    big_endian: bool,
+    probe: [u8; 8],
+    is_raf_lossless: bool,
+}
+
+fn inspect_embedded_tiff<S: ByteSource + ?Sized>(
+    source: &S,
+    spec: EmbeddedTiffSpec,
+    cfa_hdr: &RafCfaHeader,
+    total_entries: &mut u32,
+    total_meta_bytes: &mut u64,
+    budget: &ResourceBudget,
+) -> ImgResult<ParsedRafPayload> {
+    budget.check_depth(1)?;
+    let ver = read_u16_from(&spec.probe[2..4], spec.big_endian);
+    if ver != 42 {
+        return Err(ImgError::malformed(
+            format!("invalid RAF embedded TIFF version {ver}"),
+            Some(spec.cfa_off + 2),
+        ));
+    }
+    let first_ifd = u64::from(read_u32_from(&spec.probe[4..8], spec.big_endian));
+    let sub = SubSliceSource::new(source, spec.cfa_off, spec.cfa_len);
+    let ctx = TiffReaderCtx {
+        source: &sub as &dyn ByteSource,
+        header_bytes: 8,
+        source_len: Some(spec.cfa_len),
+        big_endian: spec.big_endian,
+        is_bigtiff: false,
+        budget,
+    };
+    // Seed depth=1 (embedded inside RAF) and prior CFA-header entry/metadata totals
+    // so cumulative recursion, IFD-entry, and metadata budgets apply during the walk.
+    let mut walk = walk_tiff_ifds_seeded(&ctx, first_ifd, 1, *total_entries, *total_meta_bytes)?;
+    let fuji_ifd = read_optional_fuji_ifd(&ctx, &mut walk)?;
+    *total_entries = walk.total_entries;
+    *total_meta_bytes = walk.metadata_bytes;
+
+    let selected = select_raw_ifd(
+        &ctx,
+        &walk,
+        &[
+            COMPRESSION_FUJI_RAF,
+            COMPRESSION_PACKED_RAW,
+            COMPRESSION_JPEG,
+        ],
+    );
+    let (raw_idx, use_fuji_strip) = match selected {
+        Ok(idx) => (idx, false),
+        Err(_) if fuji_ifd.strip_offset.is_some() && fuji_ifd.strip_byte_count.is_some() => {
+            (0, true)
+        }
+        Err(err) => return Err(err),
+    };
+    let raw_ifd = &walk.ifds[raw_idx].1;
+    let ifd0 = walk.ifd0();
+
+    let hdr_dims = cfa_hdr.full_size.or(cfa_hdr.image_size);
+    let tw = ctx
+        .optional_tag_u64(raw_ifd, TAG_IMAGE_WIDTH)?
+        .and_then(|v| u32::try_from(v).ok())
+        .or(fuji_ifd.width);
+    let th = ctx
+        .optional_tag_u64(raw_ifd, TAG_IMAGE_LENGTH)?
+        .and_then(|v| u32::try_from(v).ok())
+        .or(fuji_ifd.height);
+    let (sw, sh) = match (tw, th, hdr_dims) {
+        (Some(w), Some(h), _) => (w, h),
+        (_, _, Some(d)) => d,
+        _ => {
+            return Err(ImgError::malformed(
+                "RAF embedded TIFF missing ImageWidth/ImageLength",
+                Some(spec.cfa_off),
+            ));
+        }
+    };
+    let raw_bytes = check_mosaic_bytes(sw, sh, budget)?;
+    let explicit_bps = ctx
+        .optional_tag_u64(raw_ifd, TAG_BITS_PER_SAMPLE)?
+        .or(fuji_ifd.bps);
+    let mut bd = validate_bit_depth(explicit_bps.unwrap_or(14), "RAF")?;
+    let (cfa, xp) = if let Some(xp) = cfa_hdr.xtrans {
+        (CfaPattern::XTrans6x6, Some(xp))
+    } else {
+        read_cfa_pattern(&ctx, raw_ifd, ifd0, true)?
+    };
+
+    let comp = ctx
+        .optional_tag_u64(raw_ifd, TAG_COMPRESSION)?
+        .unwrap_or(COMPRESSION_UNCOMPRESSED);
+    let gather_strips = |is_compressed: bool| -> ImgResult<Vec<StripChunk>> {
+        if use_fuji_strip {
+            let offset = fuji_ifd.strip_offset.unwrap_or(0);
+            let byte_count = fuji_ifd.strip_byte_count.unwrap_or(0);
+            validate_raw_chunk(
+                offset,
+                byte_count,
+                &ChunkBoundsSpec {
+                    header_bytes: 8,
+                    source_len: Some(spec.cfa_len),
+                    expected_raw_bytes: raw_bytes,
+                    total_image_raw_bytes: raw_bytes,
+                    is_compressed,
+                },
+                budget,
+            )?;
+            Ok(vec![StripChunk {
+                offset,
+                byte_count,
+                rows: sh,
+            }])
+        } else {
+            collect_strips(&ctx, raw_ifd, sw, sh, raw_bytes, is_compressed)
+        }
+    };
+
+    let is_fuji_comp =
+        comp == COMPRESSION_FUJI_RAF || (spec.is_raf_lossless && comp == COMPRESSION_UNCOMPRESSED);
+    let (enc, reported_comp, chunks) = if is_fuji_comp {
+        let strips = gather_strips(true)?;
+        let is_xtrans = cfa == CfaPattern::XTrans6x6;
+        let mut parsed_strips = Vec::with_capacity(strips.len());
+        let mut total_blocks = 0u64;
+        let mut stream_bits: Option<u8> = None;
+        for s in strips {
+            let ps = parse_fuji_compressed_strip(
+                &sub,
+                FujiStripSpec {
+                    offset: s.offset,
+                    byte_count: s.byte_count,
+                    expected_w: sw,
+                    expected_h: s.rows,
+                    total_image_raw_bytes: raw_bytes,
+                    is_xtrans,
+                },
+                total_meta_bytes,
+                budget,
+            )?;
+            if let Some(prev) = stream_bits {
+                if prev != ps.raw_bits {
+                    return Err(ImgError::malformed(
+                        format!(
+                            "RAF compressed strips disagree on raw_bits ({prev} vs {})",
+                            ps.raw_bits
+                        ),
+                        Some(s.offset),
+                    ));
+                }
+            } else {
+                stream_bits = Some(ps.raw_bits);
+            }
+            total_blocks = total_blocks.saturating_add(ps.blocks.len() as u64);
+            budget.check_tile_count(total_blocks)?;
+            parsed_strips.push(ps);
+        }
+        if let Some(rb) = stream_bits {
+            if let Some(tb) = explicit_bps
+                && tb != u64::from(rb)
+                && tb != 16
+            {
+                return Err(ImgError::malformed(
+                    format!(
+                        "RAF compressed raw_bits ({rb}) conflicts with TIFF BitsPerSample ({tb})"
+                    ),
+                    Some(spec.cfa_off),
+                ));
+            }
+            bd = validate_bit_depth(u64::from(rb), "RAF")?;
+        }
+        let code = if comp == COMPRESSION_FUJI_RAF {
+            COMPRESSION_FUJI_RAF as u32
+        } else {
+            2
+        };
+        (
+            RafEncoding::Compressed(FujiCompressedPlan {
+                strips: parsed_strips,
+                base_cfa: cfa,
+                base_xtrans: xp,
+            }),
+            code,
+            u32::try_from(total_blocks).unwrap_or(u32::MAX),
+        )
+    } else {
+        match comp {
+            COMPRESSION_UNCOMPRESSED | COMPRESSION_PACKED_RAW => {
+                let strips = gather_strips(false)?;
+                let packed_only = comp == COMPRESSION_PACKED_RAW;
+                let mut packed = Vec::with_capacity(strips.len());
+                for s in strips {
+                    let pack = select_pack_format(
+                        sw,
+                        s.rows,
+                        bd.bits(),
+                        spec.big_endian,
+                        s.byte_count,
+                        packed_only,
+                    )?;
+                    packed.push((s, pack));
+                }
+                let n = u32::try_from(packed.len()).unwrap_or(u32::MAX);
+                (RafEncoding::TiffPacked(packed), comp as u32, n)
+            }
+            COMPRESSION_JPEG => {
+                let strips = gather_strips(true)?;
+                let n = u32::try_from(strips.len()).unwrap_or(u32::MAX);
+                (RafEncoding::TiffLjpeg(strips), comp as u32, n)
+            }
+            other => {
+                return Err(ImgError::unsupported(
+                    format!("unsupported RAF embedded TIFF compression {other}"),
+                    Some(spec.cfa_off),
+                ));
+            }
+        }
+    };
+
+    let common = read_common_meta(&ctx, raw_ifd, ifd0)?;
+    let active_area = match read_active_area_ifd(&ctx, raw_ifd, "Fujifilm RAF")? {
+        Some(a) => Some(a),
+        None => read_active_area_ifd(&ctx, ifd0, "Fujifilm RAF")?,
+    };
+    let dng_crop = match read_partial_crop_ifd(&ctx, raw_ifd)? {
+        Some(c) => Some(c),
+        None => read_partial_crop_ifd(&ctx, ifd0)?,
+    };
+
+    Ok(ParsedRafPayload {
+        sensor_w: sw,
+        sensor_h: sh,
+        bit_depth: bd,
+        base_cfa: cfa,
+        base_xtrans: xp,
+        compression: reported_comp,
+        encoding: enc,
+        frames: walk.frames,
+        chunks_inspected: chunks,
+        tiff_meta: Some(common),
+        fuji_ifd,
+        active_area,
+        dng_crop,
+    })
+}
+
+fn read_partial_crop_ifd<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+) -> ImgResult<Option<PartialCrop>> {
+    let origin = ifd
+        .raw_tags
+        .get(&TAG_DEFAULT_CROP_ORIGIN)
+        .map(|t| read_u32_pair_tag(ctx, t, "Fujifilm RAF", "DefaultCropOrigin"))
+        .transpose()?;
+    let size = ifd
+        .raw_tags
+        .get(&TAG_DEFAULT_CROP_SIZE)
+        .map(|t| read_u32_pair_tag(ctx, t, "Fujifilm RAF", "DefaultCropSize"))
+        .transpose()?;
+    Ok((origin.is_some() || size.is_some()).then_some((origin, size)))
+}
+
+fn read_fuji_black_level<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+) -> ImgResult<Option<[f32; 4]>> {
+    let Some(tag) = ifd.raw_tags.get(&TAG_FUJI_BLACK_LEVEL) else {
+        return Ok(None);
+    };
+    if tag.count == 0 || tag.count > MAX_FUJI_BLACK_ENTRIES {
+        return Err(ImgError::malformed_bounds(
+            "Fuji BlackLevel (0xF00A) count out of range 1..=36",
+            None,
+            MAX_FUJI_BLACK_ENTRIES,
+            tag.count,
+        ));
+    }
+    let vals = ctx.read_tag_f32_vec(tag)?;
+    let quad = match vals.as_slice() {
+        [a] => [*a; 4],
+        [a, b, c, d, ..] => [*a, *b, *c, *d],
+        _ => return Ok(None),
+    };
+    if quad.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        Ok(Some(quad))
+    } else {
+        Err(ImgError::malformed(
+            "Fuji BlackLevel (0xF00A) entries must be finite and >= 0",
+            None,
+        ))
+    }
+}
+
+fn read_fuji_wb_grb<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+) -> ImgResult<Option<[f32; 3]>> {
+    let Some(tag) = ifd.raw_tags.get(&TAG_FUJI_WB_GRB) else {
+        return Ok(None);
+    };
+    if tag.count != 3 {
+        return Err(ImgError::malformed_bounds(
+            "Fuji WB_GRBLevels (0xF00E) must contain 3 entries",
+            None,
+            3,
+            tag.count,
+        ));
+    }
+    let vals = ctx.read_tag_f32_vec(tag)?;
+    Ok(wb_rgb_gains_to_neutral(vals[1], vals[0], vals[2]))
+}
+
+fn read_optional_fuji_ifd<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    walk: &mut super::TiffWalk,
+) -> ImgResult<FujiIfdMeta> {
+    let Some(tag) = walk.ifd0().raw_tags.get(&TAG_FUJI_IFD).cloned() else {
+        return Ok(FujiIfdMeta::default());
+    };
+    if !matches!(tag.field_type, TYPE_LONG | TYPE_IFD) || tag.count != 1 {
+        return Ok(FujiIfdMeta::default());
+    }
+    let vals = ctx.read_tag_u64_vec(&tag)?;
+    let off = vals[0];
+    if off == 0 {
+        return Ok(FujiIfdMeta::default());
+    }
+    if off < ctx.header_bytes {
+        return Err(ImgError::malformed_bounds(
+            "RAF FujiIFD (0xF000) offset overlaps TIFF header",
+            Some(off),
+            ctx.header_bytes,
+            off,
+        ));
+    }
+    ctx.budget.check_depth(2)?;
+    walk.guard.visit_offset(off)?;
+    let ifd = ctx.read_ifd(off, &mut walk.total_entries, &mut walk.metadata_bytes)?;
+    Ok(FujiIfdMeta {
+        width: ctx
+            .optional_tag_u64(&ifd, TAG_FUJI_RAW_WIDTH)?
+            .and_then(|v| u32::try_from(v).ok()),
+        height: ctx
+            .optional_tag_u64(&ifd, TAG_FUJI_RAW_HEIGHT)?
+            .and_then(|v| u32::try_from(v).ok()),
+        bps: ctx.optional_tag_u64(&ifd, TAG_FUJI_BITS_PER_SAMPLE)?,
+        strip_offset: ctx.optional_tag_u64(&ifd, TAG_FUJI_STRIP_OFFSETS)?,
+        strip_byte_count: ctx.optional_tag_u64(&ifd, TAG_FUJI_STRIP_BYTE_COUNTS)?,
+        black_level: read_fuji_black_level(ctx, &ifd)?,
+        as_shot_neutral: read_fuji_wb_grb(ctx, &ifd)?,
+    })
+}
+
+fn read_jpeg_app1_exif<S: ByteSource + ?Sized>(
+    source: &S,
+    jpeg_off: u64,
+    jpeg_len: u64,
+    is_prefix: bool,
+    total_entries: &mut u32,
+    total_meta_bytes: &mut u64,
+    budget: &ResourceBudget,
+) -> ImgResult<FujiExifMeta> {
+    let read_opt = |off: u64, dst: &mut [u8]| -> ImgResult<bool> {
+        match source.read_exact_at(off, dst) {
+            Ok(()) => Ok(true),
+            Err(ImgError::IoError {
+                io_kind: IoErrorKind::UnexpectedEof,
+                ..
+            }) if is_prefix => Ok(false),
+            Err(err) => Err(err),
+        }
+    };
+
+    let mut soi = [0u8; 2];
+    if !read_opt(jpeg_off, &mut soi)? || soi != [0xFF, 0xD8] {
+        return Ok(FujiExifMeta::default());
+    }
+    let jpeg_end = jpeg_off + jpeg_len;
+    let mut pos = jpeg_off + 2;
+    for _ in 0..MAX_JPEG_MARKERS {
+        if pos + 2 > jpeg_end {
+            break;
+        }
+        let mut mk = [0u8; 2];
+        if !read_opt(pos, &mut mk)? || mk[0] != 0xFF {
+            break;
+        }
+        pos += 2;
+        let mut code = mk[1];
+        let mut fills = 0usize;
+        while code == 0xFF && fills < MAX_JPEG_FILL_BYTES && pos < jpeg_end {
+            let mut b = [0u8; 1];
+            if !read_opt(pos, &mut b)? {
+                return Ok(FujiExifMeta::default());
+            }
+            code = b[0];
+            pos += 1;
+            fills += 1;
+        }
+        match code {
+            0x00 | 0xFF | 0xD9 | 0xDA | 0xC0..=0xC3 => break,
+            0x01 | 0xD0..=0xD8 => continue,
+            _ => {}
+        }
+        if pos + 2 > jpeg_end {
+            break;
+        }
+        let mut len_buf = [0u8; 2];
+        if !read_opt(pos, &mut len_buf)? {
+            break;
+        }
+        let seg_len = u64::from(u16::from_be_bytes(len_buf));
+        if seg_len < 2 || pos.saturating_add(seg_len) > jpeg_end {
+            break;
+        }
+        if code == 0xE1 && seg_len >= 16 {
+            let mut sig = [0u8; 6];
+            if !read_opt(pos + 2, &mut sig)? {
+                break;
+            }
+            if &sig == b"Exif\0\0" {
+                let tiff_len = seg_len - 8;
+                let next_meta = total_meta_bytes.saturating_add(tiff_len);
+                budget.check_metadata_bytes(next_meta)?;
+                let tiff_buf = match read_chunk_bytes(source, pos + 8, tiff_len, budget) {
+                    Ok(b) => b,
+                    Err(ImgError::IoError {
+                        io_kind: IoErrorKind::UnexpectedEof,
+                        ..
+                    }) if is_prefix => return Ok(FujiExifMeta::default()),
+                    Err(err) => return Err(err),
+                };
+                *total_meta_bytes = next_meta;
+                return parse_fuji_exif_tiff(&tiff_buf, total_entries, budget);
+            }
+        }
+        pos += seg_len;
+    }
+    Ok(FujiExifMeta::default())
+}
+
+fn parse_fuji_exif_tiff(
+    tiff: &[u8],
+    total_entries: &mut u32,
+    budget: &ResourceBudget,
+) -> ImgResult<FujiExifMeta> {
+    if tiff.len() < 8 {
+        return Err(ImgError::malformed_bounds(
+            "truncated RAF JPEG APP1 EXIF TIFF header",
+            Some(0),
+            8,
+            tiff.len() as u64,
+        ));
+    }
+    let big_endian = match &tiff[0..2] {
+        b"II" => false,
+        b"MM" => true,
+        _ => {
+            return Err(ImgError::malformed(
+                "invalid RAF JPEG APP1 EXIF TIFF byte order",
+                Some(0),
+            ));
+        }
+    };
+    let ver = read_u16_from(&tiff[2..4], big_endian);
+    if ver != 42 {
+        return Err(ImgError::malformed(
+            format!("invalid RAF JPEG APP1 EXIF TIFF version {ver}"),
+            Some(2),
+        ));
+    }
+    let first_ifd = u64::from(read_u32_from(&tiff[4..8], big_endian));
+    let mut guard = CycleGuard::from_budget(budget);
+    guard.visit_offset(first_ifd)?;
+    let ifd0 = parse_embedded_ifd(tiff, 8, first_ifd, big_endian, 1, total_entries, budget)?;
+    let src = SliceSource::new(tiff);
+    let ctx = TiffReaderCtx {
+        source: &src,
+        header_bytes: 8,
+        source_len: Some(tiff.len() as u64),
+        big_endian,
+        is_bigtiff: false,
+        budget,
+    };
+
+    let mut out = FujiExifMeta {
+        make: ctx.read_optional_ascii(&ifd0, TAG_MAKE)?,
+        model: ctx.read_optional_ascii(&ifd0, TAG_MODEL)?,
+        orientation: parse_orientation(&ctx, &ifd0, &ifd0)?,
+        black_level: ctx.read_optional_quad_f32(&ifd0, &ifd0, TAG_BLACK_LEVEL)?,
+        white_level: ctx.read_optional_quad_f32(&ifd0, &ifd0, TAG_WHITE_LEVEL)?,
+        as_shot_neutral: ctx.read_optional_triple_f32(&ifd0, &ifd0, TAG_AS_SHOT_NEUTRAL)?,
+        dng_crop: read_partial_crop_ifd(&ctx, &ifd0)?,
+        ..FujiExifMeta::default()
+    };
+
+    if let Some(exif_off) = ctx.optional_tag_u64(&ifd0, TAG_EXIF_IFD)?
+        && exif_off != 0
+    {
+        guard.visit_offset(exif_off)?;
+        let exif_ifd = parse_embedded_ifd(tiff, 8, exif_off, big_endian, 2, total_entries, budget)?;
+        if let Some(cs) = ctx.optional_tag_u64(&exif_ifd, TAG_EXIF_COLOR_SPACE)?
+            && matches!(cs, 1 | 2)
+        {
+            out.color_space = Some(cs as u16);
+        }
+        if out.black_level.is_none() {
+            out.black_level = ctx.read_optional_quad_f32(&exif_ifd, &exif_ifd, TAG_BLACK_LEVEL)?;
+        }
+        if out.white_level.is_none() {
+            out.white_level = ctx.read_optional_quad_f32(&exif_ifd, &exif_ifd, TAG_WHITE_LEVEL)?;
+        }
+        if out.dng_crop.is_none() {
+            out.dng_crop = read_partial_crop_ifd(&ctx, &exif_ifd)?;
+        }
+        if let Some(mn_tag) = exif_ifd.raw_tags.get(&TAG_MAKER_NOTE) {
+            budget.check_metadata_bytes(mn_tag.payload_bytes)?;
+            let mn = ctx.read_tag_bytes(mn_tag)?;
+            parse_fuji_makernote(&mn, &mut out, total_entries, budget)?;
+        }
+    }
+    Ok(out)
+}
+
+fn read_single_nonneg_f32<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+    tag_id: u16,
+) -> ImgResult<Option<f32>> {
+    let Some(tag) = ifd.raw_tags.get(&tag_id) else {
+        return Ok(None);
+    };
+    if tag.count != 1 {
+        return Ok(None);
+    }
+    let vals = ctx.read_tag_f32_vec(tag)?;
+    let v = vals[0];
+    Ok((v.is_finite() && v >= 0.0).then_some(v))
+}
+
+fn parse_fuji_makernote(
+    mn: &[u8],
+    out: &mut FujiExifMeta,
+    total_entries: &mut u32,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    // Fujifilm MakerNote: "FUJIFILM" (8 bytes) + u32 LE IFD offset relative to MakerNote start.
+    if !mn.starts_with(b"FUJIFILM") {
+        return Ok(());
+    }
+    if mn.len() < 12 {
+        return Err(ImgError::malformed_bounds(
+            "truncated Fujifilm MakerNote header",
+            Some(0),
+            12,
+            mn.len() as u64,
+        ));
+    }
+    let mut cur = u64::from(u32::from_le_bytes([mn[8], mn[9], mn[10], mn[11]]));
+    let mut guard = CycleGuard::from_budget(budget);
+    let src = SliceSource::new(mn);
+    let ctx = TiffReaderCtx {
+        source: &src,
+        header_bytes: 12,
+        source_len: Some(mn.len() as u64),
+        big_endian: false,
+        is_bigtiff: false,
+        budget,
+    };
+    let mut dev_dr = None;
+    let mut auto_dr = None;
+    let mut base_dr = None;
+    let mut visited = 0u32;
+    while cur != 0 {
+        if visited >= MAX_FUJI_MN_IFDS {
+            return Err(ImgError::malformed(
+                "Fujifilm MakerNote IFD chain exceeds maximum length",
+                Some(cur),
+            ));
+        }
+        guard.visit_offset(cur)?;
+        let ifd = parse_embedded_ifd(mn, 12, cur, false, 3, total_entries, budget)?;
+        visited += 1;
+
+        if out.serial_number.is_none() {
+            out.serial_number = read_bounded_ascii(
+                &ctx,
+                &ifd,
+                TAG_FUJI_MN_SERIAL,
+                MAX_FUJI_SERIAL_BYTES,
+                "Fujifilm InternalSerialNumber (0x0010)",
+            )?;
+        }
+        if dev_dr.is_none() {
+            dev_dr = ctx
+                .optional_tag_u64(&ifd, TAG_FUJI_MN_DEV_DYNAMIC_RANGE)?
+                .and_then(|v| u16::try_from(v).ok());
+        }
+        if auto_dr.is_none() {
+            auto_dr = ctx
+                .optional_tag_u64(&ifd, TAG_FUJI_MN_AUTO_DYNAMIC_RANGE)?
+                .and_then(|v| u16::try_from(v).ok());
+        }
+        if base_dr.is_none() {
+            base_dr = ctx
+                .optional_tag_u64(&ifd, TAG_FUJI_MN_DYNAMIC_RANGE)?
+                .and_then(|v| u16::try_from(v).ok());
+        }
+        if out.lens_info.is_none()
+            && let (Some(f_min), Some(f_max), Some(a_min), Some(a_max)) = (
+                read_single_nonneg_f32(&ctx, &ifd, TAG_FUJI_MN_MIN_FOCAL)?,
+                read_single_nonneg_f32(&ctx, &ifd, TAG_FUJI_MN_MAX_FOCAL)?,
+                read_single_nonneg_f32(&ctx, &ifd, TAG_FUJI_MN_MAX_AP_MIN)?,
+                read_single_nonneg_f32(&ctx, &ifd, TAG_FUJI_MN_MAX_AP_MAX)?,
+            )
+            && f_min <= f_max
+        {
+            out.lens_info = Some([f_min, f_max, a_min, a_max]);
+        }
+        if out.black_level.is_none() {
+            out.black_level = match ctx.read_optional_quad_f32(&ifd, &ifd, TAG_BLACK_LEVEL)? {
+                Some(q) => Some(q),
+                None => read_fuji_black_level(&ctx, &ifd)?,
+            };
+        }
+        if out.white_level.is_none() {
+            out.white_level = ctx.read_optional_quad_f32(&ifd, &ifd, TAG_WHITE_LEVEL)?;
+        }
+        if out.as_shot_neutral.is_none() {
+            out.as_shot_neutral = read_fuji_wb_grb(&ctx, &ifd)?;
+        }
+        if out.dng_crop.is_none() {
+            out.dng_crop = read_partial_crop_ifd(&ctx, &ifd)?;
+        }
+        cur = ifd.next_ifd;
+    }
+    out.dynamic_range = dev_dr.or(auto_dr).or(base_dr);
+    Ok(())
 }
 
 fn validate_raf_section(
@@ -596,61 +1368,920 @@ fn select_raf_raw_pack(width: u32, height: u32, cfa_len: u64) -> ImgResult<RawPa
     ))
 }
 
-pub(super) fn decode<S: ByteSource + ?Sized>(
+// ---------------------------------------------------------------------------
+// Clean-room Fujifilm 0x4953 ("IS") lossless compressed strip parser & decoder
+// ---------------------------------------------------------------------------
+
+struct FujiStripSpec {
+    offset: u64,
+    byte_count: u64,
+    expected_w: u32,
+    expected_h: u32,
+    total_image_raw_bytes: u64,
+    is_xtrans: bool,
+}
+
+fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
     source: &S,
+    spec: FujiStripSpec,
+    total_meta_bytes: &mut u64,
+    budget: &ResourceBudget,
+) -> ImgResult<FujiCompressedStrip> {
+    if spec.byte_count < FUJI_COMP_HEADER_LEN {
+        return Err(ImgError::malformed_bounds(
+            "Fuji compressed RAF strip smaller than 16-byte header",
+            Some(spec.offset),
+            FUJI_COMP_HEADER_LEN,
+            spec.byte_count,
+        ));
+    }
+    let mut hdr = [0u8; FUJI_COMP_HEADER_LEN as usize];
+    source.read_exact_at(spec.offset, &mut hdr)?;
+    let sig = u16::from_be_bytes([hdr[0], hdr[1]]);
+    if sig != FUJI_COMP_SIGNATURE {
+        return Err(ImgError::malformed(
+            format!("invalid Fuji compressed RAF signature 0x{sig:04X} (expected 0x4953)"),
+            Some(spec.offset),
+        ));
+    }
+    let version = hdr[2];
+    if version != FUJI_COMP_VERSION {
+        return Err(ImgError::unsupported(
+            format!("unsupported Fuji compressed RAF version {version} (expected 1)"),
+            Some(spec.offset + 2),
+        ));
+    }
+    let raw_type = hdr[3];
+    if raw_type != FUJI_COMP_RAW_TYPE {
+        return Err(ImgError::unsupported(
+            format!("unsupported Fuji compressed RAF raw_type {raw_type} (expected 16)"),
+            Some(spec.offset + 3),
+        ));
+    }
+    let raw_bits = hdr[4];
+    if !(8..=16).contains(&raw_bits) {
+        return Err(ImgError::malformed_bounds(
+            format!("Fuji compressed RAF sample bit depth {raw_bits} must be in 8..=16"),
+            Some(spec.offset + 4),
+            16,
+            u64::from(raw_bits),
+        ));
+    }
+    let raw_height = u32::from(u16::from_be_bytes([hdr[5], hdr[6]]));
+    let raw_rounded_width = u32::from(u16::from_be_bytes([hdr[7], hdr[8]]));
+    let raw_width = u32::from(u16::from_be_bytes([hdr[9], hdr[10]]));
+    let block_size = u32::from(u16::from_be_bytes([hdr[11], hdr[12]]));
+    let blocks_in_row = u32::from(hdr[13]);
+    let total_lines = u32::from(u16::from_be_bytes([hdr[14], hdr[15]]));
+
+    if raw_width == 0
+        || raw_height == 0
+        || block_size == 0
+        || blocks_in_row == 0
+        || total_lines == 0
+    {
+        return Err(ImgError::malformed(
+            "Fuji compressed RAF header dimensions and strip counts must be non-zero",
+            Some(spec.offset),
+        ));
+    }
+    if total_lines.checked_mul(FUJI_MACRO_ROWS) != Some(raw_height) {
+        return Err(ImgError::malformed(
+            format!(
+                "Fuji compressed RAF raw_height ({raw_height}) must equal 6 * total_lines ({total_lines})"
+            ),
+            Some(spec.offset + 5),
+        ));
+    }
+    if raw_width != spec.expected_w || raw_height != spec.expected_h {
+        return Err(ImgError::malformed(
+            format!(
+                "Fuji compressed RAF strip {raw_width}x{raw_height} does not match expected {}x{}",
+                spec.expected_w, spec.expected_h
+            ),
+            Some(spec.offset + 5),
+        ));
+    }
+    let align = if spec.is_xtrans { 6u32 } else { 2u32 };
+    if !block_size.is_multiple_of(align) {
+        return Err(ImgError::malformed(
+            format!("Fuji compressed RAF block_size ({block_size}) must be a multiple of {align}"),
+            Some(spec.offset + 11),
+        ));
+    }
+    if block_size.checked_mul(blocks_in_row) != Some(raw_rounded_width)
+        || raw_rounded_width < raw_width
+        || raw_rounded_width - raw_width >= block_size
+    {
+        return Err(ImgError::malformed(
+            format!(
+                "Fuji compressed RAF invalid strip grid (width={raw_width}, rounded={raw_rounded_width}, block_size={block_size}, blocks={blocks_in_row})"
+            ),
+            Some(spec.offset + 7),
+        ));
+    }
+
+    let table_bytes = u64::from(blocks_in_row) * 4;
+    let hdr_total = FUJI_COMP_HEADER_LEN + table_bytes;
+    if spec.byte_count < hdr_total {
+        return Err(ImgError::malformed_bounds(
+            "truncated Fuji compressed RAF strip-size table",
+            Some(spec.offset + FUJI_COMP_HEADER_LEN),
+            hdr_total,
+            spec.byte_count,
+        ));
+    }
+    *total_meta_bytes = total_meta_bytes.saturating_add(hdr_total);
+    budget.check_metadata_bytes(*total_meta_bytes)?;
+
+    let mut table_buf = [0u8; 255 * 4];
+    let table_slice = &mut table_buf[..table_bytes as usize];
+    source.read_exact_at(spec.offset + FUJI_COMP_HEADER_LEN, table_slice)?;
+
+    let strip_end = spec
+        .offset
+        .checked_add(spec.byte_count)
+        .ok_or_else(|| ImgError::overflow("fuji_strip_end", Some(spec.offset), None))?;
+    let mut cur_off = spec.offset + hdr_total;
+    let mut total_block_bytes = 0u64;
+    let mut blocks = Vec::with_capacity(blocks_in_row as usize);
+    let (words, _) = table_slice.as_chunks::<4>();
+    for (idx, w) in words.iter().enumerate() {
+        let sz = u64::from(u32::from_be_bytes(*w));
+        if sz == 0 {
+            return Err(ImgError::malformed(
+                format!("Fuji compressed RAF block {idx} byte count must be non-zero"),
+                Some(spec.offset + FUJI_COMP_HEADER_LEN + (idx as u64) * 4),
+            ));
+        }
+        budget.check_chunk_bytes(sz)?;
+        let next_off = cur_off
+            .checked_add(sz)
+            .ok_or_else(|| ImgError::overflow("fuji_block_end", Some(cur_off), Some(sz)))?;
+        if next_off > strip_end {
+            return Err(ImgError::malformed_bounds(
+                format!("Fuji compressed RAF block {idx} extends past strip payload"),
+                Some(cur_off),
+                strip_end,
+                next_off,
+            ));
+        }
+        blocks.push(FujiBlockChunk {
+            offset: cur_off,
+            byte_count: sz,
+        });
+        cur_off = next_off;
+        total_block_bytes = total_block_bytes.saturating_add(sz);
+    }
+
+    let strip_raw_bytes = u64::from(raw_width)
+        .saturating_mul(u64::from(raw_height))
+        .saturating_mul(2);
+    if spec.total_image_raw_bytes.max(strip_raw_bytes) > RATIO_CHECK_MIN_BYTES {
+        budget.check_decompressed_ratio(total_block_bytes, strip_raw_bytes)?;
+    }
+
+    Ok(FujiCompressedStrip {
+        rows: raw_height,
+        block_size,
+        total_lines,
+        raw_bits,
+        blocks,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct FujiGradState {
+    sum: u32,
+    count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FujiParams {
+    raw_bits: u32,
+    max_zeros: u32,
+    total_values: i32,
+    total_values_u32: u32,
+    q1: i32,
+    q2: i32,
+    q3: i32,
+    init_sum: u32,
+}
+
+impl FujiParams {
+    fn new(raw_bits: u8) -> Self {
+        let rb = u32::from(raw_bits);
+        let total_values_u32 = 1u32 << rb;
+        let total_values = total_values_u32 as i32;
+        let max_val = total_values - 1;
+        Self {
+            raw_bits: rb,
+            max_zeros: rb - 1, // max_bits (2 * raw_bits) - raw_bits - 1
+            total_values,
+            total_values_u32,
+            q1: 0x12.min(max_val),
+            q2: 0x43.min(max_val),
+            q3: 0x114.min(max_val),
+            init_sum: ((total_values_u32 + 32) >> 6).max(2),
+        }
+    }
+
+    #[inline]
+    fn quantize(self, diff: i32) -> i32 {
+        let a = diff.abs();
+        let q = if a == 0 {
+            0
+        } else if a < self.q1 {
+            1
+        } else if a < self.q2 {
+            2
+        } else if a < self.q3 {
+            3
+        } else {
+            4
+        };
+        if diff < 0 { -q } else { q }
+    }
+}
+
+#[inline]
+fn fuji_med(ra: i32, rb: i32, rc: i32) -> i32 {
+    let hi = ra.max(rb);
+    let lo = ra.min(rb);
+    if rc >= hi {
+        lo
+    } else if rc <= lo {
+        hi
+    } else {
+        ra + rb - rc
+    }
+}
+
+#[inline]
+fn decode_fuji_sample(
+    br: &mut MsbBitReader<'_>,
+    params: FujiParams,
+    grad: i32,
+    interp: i32,
+    grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+) -> ImgResult<u16> {
+    let st = &mut grads[grad.unsigned_abs() as usize];
+    let mut k = 0u32;
+    while k < params.raw_bits && (st.count << k) < st.sum {
+        k += 1;
+    }
+    let zeros = br.read_unary_zeros(params.max_zeros)?;
+    let code = if zeros < params.max_zeros {
+        (zeros << k) | br.read_bits(k as u8)?
+    } else {
+        br.read_bits(params.raw_bits as u8)? + 1
+    };
+    if code >= params.total_values_u32 {
+        return Err(ImgError::malformed_bounds(
+            "Fuji compressed RAF Golomb-Rice code exceeds sample range",
+            None,
+            u64::from(params.total_values_u32 - 1),
+            u64::from(code),
+        ));
+    }
+    let mut diff = if (code & 1) == 0 {
+        (code >> 1) as i32
+    } else {
+        -(((code + 1) >> 1) as i32)
+    };
+    if grad < 0 {
+        diff = -diff;
+    }
+    st.sum = st.sum.saturating_add(diff.unsigned_abs());
+    if st.count == FUJI_MIN_VALUE {
+        st.sum >>= 1;
+        st.count >>= 1;
+    }
+    st.count += 1;
+
+    let mut val = interp + diff;
+    if val < 0 {
+        val += params.total_values;
+    } else if val >= params.total_values {
+        val -= params.total_values;
+    }
+    Ok(val as u16)
+}
+
+fn decode_fuji_compact_line(
+    br: &mut MsbBitReader<'_>,
+    params: FujiParams,
+    prev: &mut [u16],
+    cur: &mut [u16],
+    grad_even: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+    grad_odd: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+) -> ImgResult<()> {
+    let lw = cur.len();
+    let mut k = 0usize;
+    while k < lw {
+        let rb = i32::from(prev[k + 1]);
+        let rc = i32::from(prev[k]);
+        let ra = if k >= 2 { i32::from(cur[k - 2]) } else { rb };
+        let grad = 9 * params.quantize(rb - rc) + params.quantize(rc - ra);
+        let interp = fuji_med(ra, rb, rc);
+        cur[k] = decode_fuji_sample(br, params, grad, interp, grad_even)?;
+        k += 2;
+    }
+    let mut k = 1usize;
+    while k < lw {
+        let ra = i32::from(cur[k - 1]);
+        let rr = if k + 1 < lw {
+            i32::from(cur[k + 1])
+        } else {
+            ra
+        };
+        let rb = i32::from(prev[k + 1]);
+        let rc = i32::from(prev[k]);
+        let grad = 9 * params.quantize(rb - rc) + params.quantize(rr - ra);
+        let interp = (ra + rr + 1) >> 1;
+        cur[k] = decode_fuji_sample(br, params, grad, interp, grad_odd)?;
+        k += 2;
+    }
+    prev[1..=lw].copy_from_slice(cur);
+    prev[0] = cur[0];
+    prev[lw + 1] = cur[lw - 1];
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct FujiBlockDecodeSpec {
+    block_size: usize,
+    total_lines: usize,
+    raw_bits: u8,
+    base_cfa: CfaPattern,
+    base_xtrans: Option<XTransPattern>,
+    local_x0: usize,
+    local_x1: usize,
+    local_y0: usize,
+    local_y1: usize,
+    dst_x0: usize,
+    dst_stride: usize,
+    mask: u16,
+}
+
+#[inline]
+fn fuji_line_scratch_bytes(block_size: u32, is_xtrans: bool) -> u64 {
+    let bs = u64::from(block_size);
+    if is_xtrans {
+        // 3 padded prev planes + cur + cur_x (all u16).
+        (bs + 2).saturating_mul(5 * 2)
+    } else {
+        // 3 padded prev planes + cur of width block_size / 2 (all u16).
+        (bs / 2 + 2).saturating_mul(4 * 2)
+    }
+}
+
+fn decode_fuji_block_into(src: &[u8], spec: FujiBlockDecodeSpec, dst: &mut [u16]) -> ImgResult<()> {
+    let params = FujiParams::new(spec.raw_bits);
+    let init = FujiGradState {
+        sum: params.init_sum,
+        count: 1,
+    };
+    let mut grad_even = [[init; FUJI_GRAD_CONTEXTS]; 3];
+    let mut grad_odd = [[init; FUJI_GRAD_CONTEXTS]; 3];
+    let mut br = MsbBitReader::new(src, "Fuji compressed RAF");
+    let stop_lines = spec.local_y1.div_ceil(FUJI_MACRO_ROWS as usize);
+
+    if spec.base_cfa == CfaPattern::XTrans6x6 {
+        let xp = spec.base_xtrans.unwrap_or(XTransPattern::STANDARD);
+        let bs = spec.block_size;
+        let n_tiles = bs / 6;
+        let mut cols = [[([0u8; 6], 0usize); 3]; 6];
+        for (ry, row_cols) in cols.iter_mut().enumerate() {
+            for cx in 0..6usize {
+                let ch = xp.rgb_index_at(cx, ry);
+                let (ref mut arr, ref mut cnt) = row_cols[ch];
+                arr[*cnt] = cx as u8;
+                *cnt += 1;
+            }
+        }
+        let mut prev = [vec![0u16; bs + 2], vec![0u16; bs + 2], vec![0u16; bs + 2]];
+        let mut cur = vec![0u16; bs];
+        let mut cur_x = vec![0u16; bs];
+
+        for ml in 0..stop_lines {
+            for (ry, row_cols) in cols.iter().enumerate() {
+                let y = ml * 6 + ry;
+                let emit = y >= spec.local_y0 && y < spec.local_y1;
+                let dst_row = if emit {
+                    (y - spec.local_y0) * spec.dst_stride + spec.dst_x0
+                } else {
+                    0
+                };
+                for ch in [1usize, 0, 2] {
+                    let (offs, cnt) = row_cols[ch];
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let n = cnt * n_tiles;
+                    let mut p = 0usize;
+                    for t in 0..n_tiles {
+                        let base = t * 6;
+                        for &o in &offs[..cnt] {
+                            cur_x[p] = (base + usize::from(o)) as u16;
+                            p += 1;
+                        }
+                    }
+                    let pr = &mut prev[ch];
+                    let mut k = 0usize;
+                    while k < n {
+                        let x = usize::from(cur_x[k]);
+                        let rb = i32::from(pr[x + 1]);
+                        let rc = i32::from(pr[x]);
+                        let ra = if k >= 2 { i32::from(cur[k - 2]) } else { rb };
+                        let grad = 9 * params.quantize(rb - rc) + params.quantize(rc - ra);
+                        let interp = fuji_med(ra, rb, rc);
+                        cur[k] =
+                            decode_fuji_sample(&mut br, params, grad, interp, &mut grad_even[ch])?;
+                        k += 2;
+                    }
+                    let mut k = 1usize;
+                    while k < n {
+                        let x = usize::from(cur_x[k]);
+                        let ra = i32::from(cur[k - 1]);
+                        let rr = if k + 1 < n { i32::from(cur[k + 1]) } else { ra };
+                        let rb = i32::from(pr[x + 1]);
+                        let rc = i32::from(pr[x]);
+                        let grad = 9 * params.quantize(rb - rc) + params.quantize(rr - ra);
+                        let interp = (ra + rr + 1) >> 1;
+                        cur[k] =
+                            decode_fuji_sample(&mut br, params, grad, interp, &mut grad_odd[ch])?;
+                        k += 2;
+                    }
+                    // Refresh same-color predictor line with midpoint fill across CFA gaps.
+                    let first_x = usize::from(cur_x[0]);
+                    pr[0..=first_x + 1].fill(cur[0]);
+                    for k in 0..n - 1 {
+                        let x0 = usize::from(cur_x[k]);
+                        let x1 = usize::from(cur_x[k + 1]);
+                        if x1 > x0 + 1 {
+                            let mid = ((u32::from(cur[k]) + u32::from(cur[k + 1]) + 1) >> 1) as u16;
+                            pr[x0 + 2..=x1].fill(mid);
+                        }
+                        pr[x1 + 1] = cur[k + 1];
+                    }
+                    let last_x = usize::from(cur_x[n - 1]);
+                    pr[last_x + 1..=bs + 1].fill(cur[n - 1]);
+
+                    if emit {
+                        for k in 0..n {
+                            let x = usize::from(cur_x[k]);
+                            if x >= spec.local_x0 && x < spec.local_x1 {
+                                dst[dst_row + (x - spec.local_x0)] = cur[k] & spec.mask;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let lw = spec.block_size / 2;
+        let row_ch = [
+            [
+                bayer_channel_at(spec.base_cfa, 0, 0)?.rgb_index(),
+                bayer_channel_at(spec.base_cfa, 1, 0)?.rgb_index(),
+            ],
+            [
+                bayer_channel_at(spec.base_cfa, 0, 1)?.rgb_index(),
+                bayer_channel_at(spec.base_cfa, 1, 1)?.rgb_index(),
+            ],
+        ];
+        let mut prev = [vec![0u16; lw + 2], vec![0u16; lw + 2], vec![0u16; lw + 2]];
+        let mut cur = vec![0u16; lw];
+
+        for ml in 0..stop_lines {
+            for ry in 0..6usize {
+                let y = ml * 6 + ry;
+                let emit = y >= spec.local_y0 && y < spec.local_y1;
+                let dst_row = if emit {
+                    (y - spec.local_y0) * spec.dst_stride + spec.dst_x0
+                } else {
+                    0
+                };
+                let chs = row_ch[ry & 1];
+                for (parity, &ch) in chs.iter().enumerate() {
+                    decode_fuji_compact_line(
+                        &mut br,
+                        params,
+                        &mut prev[ch],
+                        &mut cur,
+                        &mut grad_even[ch],
+                        &mut grad_odd[ch],
+                    )?;
+                    if emit {
+                        let first_k = spec.local_x0.saturating_sub(parity).div_ceil(2);
+                        let end_k = spec.local_x1.saturating_sub(parity).div_ceil(2).min(lw);
+                        for (k, &v) in cur[first_k..end_k].iter().enumerate() {
+                            let x = (first_k + k) * 2 + parity;
+                            dst[dst_row + (x - spec.local_x0)] = v & spec.mask;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if stop_lines == spec.total_lines && !br.remaining_all_zero(FUJI_MAX_TRAILING_PAD_BYTES) {
+        return Err(ImgError::malformed(
+            "Fuji compressed RAF strip has non-zero or excessive trailing padding",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn decode_compressed_region(
+    dctx: DecodeCtx<'_>,
+    sensor_w: u32,
+    cp: &FujiCompressedPlan,
+    roi: Region,
+) -> ImgResult<(Vec<u16>, u64)> {
+    let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
+    let is_xtrans = cp.base_cfa == CfaPattern::XTrans6x6;
+    let spans = intersecting_strips(cp.strips.iter().map(|s| s.rows), roi);
+
+    let mut roi_payload = 0u64;
+    let mut max_scratch = 0u64;
+    for sp in &spans {
+        let s = &cp.strips[sp.idx];
+        let bx0 = (roi.x / s.block_size) as usize;
+        let bx1 = ((roi.x_end() - 1) / s.block_size) as usize;
+        let line_scratch = fuji_line_scratch_bytes(s.block_size, is_xtrans);
+        for b in &s.blocks[bx0..=bx1] {
+            roi_payload = roi_payload.saturating_add(b.byte_count);
+            max_scratch = max_scratch.max(b.byte_count.saturating_add(line_scratch));
+        }
+    }
+    dctx.budget
+        .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
+    dctx.budget
+        .check_alloc_bytes(out_bytes.saturating_add(max_scratch))?;
+    let px = alloc_px_count(out_bytes)?;
+
+    let decode_strip_band = |sp: super::StripSpan, band: &mut [u16]| -> ImgResult<()> {
+        let s = &cp.strips[sp.idx];
+        let bx0 = roi.x / s.block_size;
+        let bx1 = (roi.x_end() - 1) / s.block_size;
+        for bx in bx0..=bx1 {
+            let b = s.blocks[bx as usize];
+            let block_x0 = bx * s.block_size;
+            let block_x1 = (block_x0 + s.block_size).min(sensor_w);
+            let ix0 = block_x0.max(roi.x);
+            let ix1 = block_x1.min(roi.x_end());
+            let buf = read_chunk_bytes(dctx.source, b.offset, b.byte_count, dctx.budget)?;
+            decode_fuji_block_into(
+                &buf,
+                FujiBlockDecodeSpec {
+                    block_size: s.block_size as usize,
+                    total_lines: s.total_lines as usize,
+                    raw_bits: s.raw_bits,
+                    base_cfa: cp.base_cfa,
+                    base_xtrans: cp.base_xtrans,
+                    local_x0: (ix0 - block_x0) as usize,
+                    local_x1: (ix1 - block_x0) as usize,
+                    local_y0: (sp.iy0 - sp.strip_y0) as usize,
+                    local_y1: (sp.iy1 - sp.strip_y0) as usize,
+                    dst_x0: (ix0 - roi.x) as usize,
+                    dst_stride: roi.w as usize,
+                    mask: dctx.mask,
+                },
+                band,
+            )?;
+        }
+        Ok(())
+    };
+
+    // Multi-strip TIFF Compression=65000: parallelize across horizontal row bands directly.
+    let row_workers = if dctx.source.is_seekable() {
+        dctx.exec
+            .active_workers(spans.len(), out_bytes, max_scratch, dctx.budget)
+    } else {
+        1
+    };
+    if row_workers > 1
+        && let Some(run) = dctx.exec.executor
+    {
+        let mut out = vec![0u16; px];
+        let heights: Vec<u32> = spans.iter().map(|sp| sp.iy1 - sp.iy0).collect();
+        let mut bands = split_row_bands(&mut out, roi.w as usize, &heights);
+        let mut base = 0usize;
+        while base < bands.len() {
+            let end = (base + row_workers).min(bands.len());
+            let batch = &spans[base..end];
+            run(&mut bands[base..end], &|i, band| {
+                decode_strip_band(batch[i], band)
+            })?;
+            base = end;
+        }
+        return Ok((out, max_scratch));
+    }
+
+    // Single horizontal strip with multiple vertical Fuji blocks: dispatch bounded batches into
+    // reusable column-strip slots sized to `min(block_size, roi.w) * roi.h`.
+    if spans.len() == 1
+        && dctx.source.is_seekable()
+        && let Some(run) = dctx.exec.executor
+    {
+        let sp = spans[0];
+        let s = &cp.strips[sp.idx];
+        let bx0 = roi.x / s.block_size;
+        let bx1 = (roi.x_end() - 1) / s.block_size;
+        let bx_count = (bx1 - bx0 + 1) as usize;
+        if bx_count > 1 {
+            let slot_w = s.block_size.min(roi.w);
+            let slot_bytes = check_mosaic_bytes(slot_w, roi.h, dctx.budget)?;
+            let slot_px = alloc_px_count(slot_bytes)?;
+            let col_workers = dctx.exec.active_workers(
+                bx_count,
+                out_bytes,
+                max_scratch.saturating_add(slot_bytes),
+                dctx.budget,
+            );
+            if col_workers > 1 {
+                let mut out = vec![0u16; px];
+                let mut slots = vec![vec![0u16; slot_px]; col_workers];
+                let rw = roi.w as usize;
+                let rh = roi.h as usize;
+                let mut base = 0usize;
+                while base < bx_count {
+                    let batch = (bx_count - base).min(col_workers);
+                    {
+                        let mut refs: Vec<&mut [u16]> =
+                            slots[..batch].iter_mut().map(Vec::as_mut_slice).collect();
+                        run(&mut refs, &|i, slot| {
+                            let bx = bx0 + (base + i) as u32;
+                            let b = s.blocks[bx as usize];
+                            let block_x0 = bx * s.block_size;
+                            let block_x1 = (block_x0 + s.block_size).min(sensor_w);
+                            let ix0 = block_x0.max(roi.x);
+                            let ix1 = block_x1.min(roi.x_end());
+                            let copy_w = (ix1 - ix0) as usize;
+                            let buf =
+                                read_chunk_bytes(dctx.source, b.offset, b.byte_count, dctx.budget)?;
+                            decode_fuji_block_into(
+                                &buf,
+                                FujiBlockDecodeSpec {
+                                    block_size: s.block_size as usize,
+                                    total_lines: s.total_lines as usize,
+                                    raw_bits: s.raw_bits,
+                                    base_cfa: cp.base_cfa,
+                                    base_xtrans: cp.base_xtrans,
+                                    local_x0: (ix0 - block_x0) as usize,
+                                    local_x1: (ix1 - block_x0) as usize,
+                                    local_y0: (sp.iy0 - sp.strip_y0) as usize,
+                                    local_y1: (sp.iy1 - sp.strip_y0) as usize,
+                                    dst_x0: 0,
+                                    dst_stride: copy_w,
+                                    mask: dctx.mask,
+                                },
+                                slot,
+                            )
+                        })?;
+                    }
+                    for (i, slot) in slots[..batch].iter().enumerate() {
+                        let bx = bx0 + (base + i) as u32;
+                        let block_x0 = bx * s.block_size;
+                        let block_x1 = (block_x0 + s.block_size).min(sensor_w);
+                        let ix0 = block_x0.max(roi.x);
+                        let ix1 = block_x1.min(roi.x_end());
+                        let copy_w = (ix1 - ix0) as usize;
+                        let dst_x0 = (ix0 - roi.x) as usize;
+                        for y in 0..rh {
+                            let src_row = &slot[y * copy_w..(y + 1) * copy_w];
+                            let dst_row = &mut out[y * rw + dst_x0..y * rw + dst_x0 + copy_w];
+                            dst_row.copy_from_slice(src_row);
+                        }
+                    }
+                    base += batch;
+                }
+                return Ok((out, max_scratch));
+            }
+        }
+    }
+
+    let mut out = vec![0u16; px];
+    let rw = roi.w as usize;
+    for sp in spans {
+        let d0 = ((sp.iy0 - roi.y) as usize) * rw;
+        let d1 = ((sp.iy1 - roi.y) as usize) * rw;
+        decode_strip_band(sp, &mut out[d0..d1])?;
+    }
+    Ok((out, max_scratch))
+}
+
+fn decode_raw_region(
+    dctx: DecodeCtx<'_>,
+    plan: &RafPlan,
+    pack: RawPackFormat,
+    roi: Region,
+) -> ImgResult<Vec<u16>> {
+    let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
+    let stride = pack.min_row_bytes(plan.sensor_w)?;
+    let stride_u64 = stride as u64;
+    let row_off = plan
+        .cfa_offset
+        .checked_add(u64::from(roi.y).saturating_mul(stride_u64))
+        .ok_or_else(|| ImgError::overflow("raf_raw_roi_offset", Some(plan.cfa_offset), None))?;
+    let read_len = u64::from(roi.h)
+        .checked_mul(stride_u64)
+        .ok_or_else(|| ImgError::overflow("raf_raw_roi_bytes", None, None))?;
+    dctx.budget
+        .check_bytes_read(dctx.already_read.saturating_add(read_len))?;
+    let px = alloc_px_count(out_bytes)?;
+    if roi.x == 0 && roi.w == plan.sensor_w {
+        dctx.budget
+            .check_alloc_bytes(out_bytes.saturating_add(read_len))?;
+        let buf = read_chunk_bytes(dctx.source, row_off, read_len, dctx.budget)?;
+        let mut out = Vec::with_capacity(px);
+        unpack_packed_rows(
+            &buf,
+            plan.sensor_w as usize,
+            roi.h as usize,
+            pack,
+            stride,
+            &mut out,
+        )?;
+        return Ok(out);
+    }
+    let row_scratch_bytes = u64::from(plan.sensor_w).saturating_mul(2);
+    dctx.budget.check_alloc_bytes(
+        out_bytes
+            .saturating_add(read_len)
+            .saturating_add(row_scratch_bytes),
+    )?;
+    let buf = read_chunk_bytes(dctx.source, row_off, read_len, dctx.budget)?;
+    let sw = plan.sensor_w as usize;
+    let rx = roi.x as usize;
+    let rw = roi.w as usize;
+    let mut row_tmp = Vec::with_capacity(sw);
+    let mut out = Vec::with_capacity(px);
+    for y in 0..(roi.h as usize) {
+        row_tmp.clear();
+        unpack_packed_rows(
+            &buf[y * stride..(y + 1) * stride],
+            sw,
+            1,
+            pack,
+            stride,
+            &mut row_tmp,
+        )?;
+        out.extend_from_slice(&row_tmp[rx..rx + rw]);
+    }
+    Ok(out)
+}
+
+pub(super) fn decode(
+    source: &dyn ByteSource,
     meta: &CameraRawMetadata,
     plan: RafPlan,
     budget: &ResourceBudget,
+    exec: RawExec<'_>,
 ) -> ImgResult<RawMosaicBuffer> {
+    decode_region(
+        source,
+        meta,
+        &plan,
+        (0, 0, meta.width, meta.height),
+        0,
+        budget,
+        exec,
+    )
+}
+
+/// Decode a spatial ROI `(x, y, width, height)` from a Fujifilm RAF container, reading and
+/// decoding only intersecting raw rows, TIFF strips, or compressed horizontal/vertical strips,
+/// and shifting both Bayer and 6×6 X-Trans CFA phases for arbitrary `(x, y)` origins.
+pub(super) fn decode_roi(
+    source: &dyn ByteSource,
+    meta: &CameraRawMetadata,
+    plan: &RafPlan,
+    rect: (u32, u32, u32, u32),
+    already_read: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<RawMosaicBuffer> {
+    decode_region(
+        source,
+        meta,
+        plan,
+        rect,
+        already_read,
+        budget,
+        RawExec::SEQUENTIAL,
+    )
+}
+
+fn decode_region(
+    source: &dyn ByteSource,
+    meta: &CameraRawMetadata,
+    plan: &RafPlan,
+    rect: (u32, u32, u32, u32),
+    already_read: u64,
+    budget: &ResourceBudget,
+    exec: RawExec<'_>,
+) -> ImgResult<RawMosaicBuffer> {
+    let roi = Region::from_rect(rect)?;
+    let (crop_x, crop_y) = plan.crop.map_or((0, 0), |c| (c.left, c.top));
+    let sensor_roi = Region::from_rect((
+        crop_x
+            .checked_add(roi.x)
+            .ok_or_else(|| ImgError::overflow("raf_sensor_roi_x", None, None))?,
+        crop_y
+            .checked_add(roi.y)
+            .ok_or_else(|| ImgError::overflow("raf_sensor_roi_y", None, None))?,
+        roi.w,
+        roi.h,
+    ))?;
     let mask = u16::MAX >> (16 - meta.bit_depth.bits());
-    let (samples, seek_tier) = match plan.encoding {
+    let mut min_ws = None;
+    let (samples, seek_tier) = match &plan.encoding {
         RafEncoding::Raw(pack) => {
-            let raw_bytes = check_mosaic_bytes(plan.sensor_w, plan.sensor_h, budget)?;
-            budget.check_bytes_read(plan.cfa_length)?;
-            budget.check_alloc_bytes(raw_bytes.saturating_add(plan.cfa_length))?;
-            let px = usize::try_from(raw_bytes / 2)
-                .map_err(|_| ImgError::overflow("raf_pixels_usize", Some(raw_bytes / 2), None))?;
-            let buf = read_chunk_bytes(source, plan.cfa_offset, plan.cfa_length, budget)?;
-            let mut out = Vec::with_capacity(px);
-            let stride = pack.min_row_bytes(plan.sensor_w)?;
-            unpack_packed_rows(
-                &buf,
-                plan.sensor_w as usize,
-                plan.sensor_h as usize,
-                pack,
-                stride,
-                &mut out,
-            )?;
-            (out, SeekTier::TierBStrip1D)
+            let dctx = DecodeCtx {
+                source,
+                budget,
+                already_read,
+                mask,
+                exec,
+            };
+            (
+                decode_raw_region(dctx, plan, *pack, sensor_roi)?,
+                SeekTier::TierBStrip1D,
+            )
         }
         RafEncoding::TiffPacked(strips) => {
             let sub = SubSliceSource::new(source, plan.cfa_offset, plan.cfa_length);
+            let dctx = DecodeCtx {
+                source: &sub,
+                budget,
+                already_read,
+                mask,
+                exec,
+            };
             (
-                decode_packed_strips(
-                    &sub as &dyn ByteSource,
+                decode_packed_strips_region(
+                    dctx,
                     plan.sensor_w,
                     plan.sensor_h,
-                    &strips,
-                    budget,
+                    strips,
+                    sensor_roi,
                 )?,
                 SeekTier::TierBStrip1D,
             )
         }
         RafEncoding::TiffLjpeg(strips) => {
             let sub = SubSliceSource::new(source, plan.cfa_offset, plan.cfa_length);
+            let dctx = DecodeCtx {
+                source: &sub,
+                budget,
+                already_read,
+                mask,
+                exec,
+            };
             (
-                decode_ljpeg_strips(
-                    &sub as &dyn ByteSource,
-                    plan.sensor_w,
-                    plan.sensor_h,
-                    &strips,
-                    mask,
-                    budget,
-                )?,
+                decode_ljpeg_strips_region(dctx, plan.sensor_w, plan.sensor_h, strips, sensor_roi)?,
                 SeekTier::TierCSequential,
             )
         }
+        RafEncoding::Compressed(cp) => {
+            let sub = SubSliceSource::new(source, plan.cfa_offset, plan.cfa_length);
+            let dctx = DecodeCtx {
+                source: &sub,
+                budget,
+                already_read,
+                mask,
+                exec,
+            };
+            let (out, scratch) = decode_compressed_region(dctx, plan.sensor_w, cp, sensor_roi)?;
+            min_ws = Some(scratch);
+            (out, SeekTier::TierBStrip1D)
+        }
     };
-    let cropped = crop_samples(samples, plan.sensor_w, plan.sensor_h, plan.crop, budget)?;
-    build_mosaic(meta, cropped, seek_tier, None)
+    let (roi_cfa, roi_xtrans) = shift_cfa_for_crop(
+        meta.cfa_pattern,
+        meta.xtrans_pattern,
+        CropRect {
+            left: roi.x,
+            top: roi.y,
+            width: roi.w,
+            height: roi.h,
+        },
+    )?;
+    let mut roi_meta = meta.clone();
+    roi_meta.width = roi.w;
+    roi_meta.height = roi.h;
+    roi_meta.cfa_pattern = roi_cfa;
+    roi_meta.xtrans_pattern = roi_xtrans;
+    roi_meta.estimated_live_bytes = u64::from(roi.w)
+        .saturating_mul(u64::from(roi.h))
+        .saturating_mul(2);
+    let mut mosaic = build_mosaic(&roi_meta, samples, seek_tier, None)?;
+    if let Some(ws) = min_ws {
+        mosaic.capabilities.supports_roi = true;
+        mosaic.capabilities.min_working_set_bytes = ws;
+    }
+    Ok(mosaic)
 }

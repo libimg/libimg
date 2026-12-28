@@ -8321,4 +8321,280 @@ pub(crate) mod tiff_dng_kernels {
             scalar::dng_gain_map_span_f32(&mut row[i * stride..], &fx[i..n], params, stride);
         }
     }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_stride6_pd4(ptr: *const f32, max_bits: &mut u32) -> __m256d {
+        // SAFETY: caller verified `ptr + {0, 6, 12, 18}` are all within the source slice.
+        let (a, b, c, d) = unsafe { (*ptr, *ptr.add(6), *ptr.add(12), *ptr.add(18)) };
+        *max_bits = (*max_bits)
+            .max(a.to_bits())
+            .max(b.to_bits())
+            .max(c.to_bits())
+            .max(d.to_bits());
+        _mm256_cvtps_pd(_mm_setr_ps(a, b, c, d))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn xtrans_green_phase_f32(
+        plane: &[f32],
+        start: usize,
+        count: usize,
+        dirs: &[[f64; 5]],
+        dir_offs: &[[isize; 4]],
+        out: &mut [f32],
+        out_stride: usize,
+    ) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if !scalar::xtrans_green_bounds_ok(
+            plane.len(),
+            start,
+            count,
+            dirs,
+            dir_offs,
+            out.len(),
+            out_stride,
+        ) {
+            return false;
+        }
+        if !scalar::xtrans_green_params_fast(dirs) {
+            return scalar::xtrans_green_phase_f32(
+                plane, start, count, dirs, dir_offs, out, out_stride,
+            );
+        }
+
+        const F32_MAX_BITS: u32 = 0x7f7f_ffff;
+        let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MAX));
+        let zero = _mm256_setzero_pd();
+        let half = _mm256_set1_pd(0.5);
+        let one = _mm256_set1_pd(1.0);
+        let eps_sq = _mm256_set1_pd(1e-8);
+        let f32_max = _mm256_set1_pd(f64::from(f32::MAX));
+        let p_base = plane.as_ptr();
+
+        let mut all_ok = true;
+        let mut i = 0usize;
+        while i + 4 <= count {
+            let idx = start + i * 6;
+            let mut max_bits = 0u32;
+            // SAFETY: `xtrans_green_bounds_ok` guarantees `idx + {0,6,12,18}` and every active
+            // tap offset from them lie strictly inside `0..plane.len()`.
+            let c = unsafe { load_stride6_pd4(p_base.add(idx), &mut max_bits) };
+            let mut base = zero;
+            let mut diff_sum = zero;
+            let mut w_sum = zero;
+            for (di, (d, o)) in dirs.iter().zip(dir_offs).enumerate() {
+                let [t, span_step, dist_penalty, cn_step, cp_step] = *d;
+                // SAFETY: `o[0]` and `o[1]` verified in bounds for `[start, last]` above.
+                let (g_neg, g_pos) = unsafe {
+                    (
+                        load_stride6_pd4(p_base.add(idx.wrapping_add_signed(o[0])), &mut max_bits),
+                        load_stride6_pd4(p_base.add(idx.wrapping_add_signed(o[1])), &mut max_bits),
+                    )
+                };
+                let delta = _mm256_sub_pd(g_pos, g_neg);
+                let g_est = _mm256_add_pd(g_neg, _mm256_mul_pd(delta, _mm256_set1_pd(t)));
+                let mut grad =
+                    _mm256_div_pd(_mm256_and_pd(delta, abs_mask), _mm256_set1_pd(span_step));
+                if cn_step != 0.0 {
+                    // SAFETY: `o[2]` verified in bounds when `cn_step != 0.0`.
+                    let cn = unsafe {
+                        load_stride6_pd4(p_base.add(idx.wrapping_add_signed(o[2])), &mut max_bits)
+                    };
+                    let term = _mm256_div_pd(
+                        _mm256_mul_pd(half, _mm256_and_pd(_mm256_sub_pd(c, cn), abs_mask)),
+                        _mm256_set1_pd(cn_step),
+                    );
+                    grad = _mm256_add_pd(grad, term);
+                }
+                if cp_step != 0.0 {
+                    // SAFETY: `o[3]` verified in bounds when `cp_step != 0.0`.
+                    let cp = unsafe {
+                        load_stride6_pd4(p_base.add(idx.wrapping_add_signed(o[3])), &mut max_bits)
+                    };
+                    let term = _mm256_div_pd(
+                        _mm256_mul_pd(half, _mm256_and_pd(_mm256_sub_pd(c, cp), abs_mask)),
+                        _mm256_set1_pd(cp_step),
+                    );
+                    grad = _mm256_add_pd(grad, term);
+                }
+                let denom = _mm256_mul_pd(
+                    _mm256_set1_pd(dist_penalty),
+                    _mm256_add_pd(_mm256_mul_pd(grad, grad), eps_sq),
+                );
+                let weight = _mm256_div_pd(one, denom);
+                if di == 0 {
+                    base = g_est;
+                    w_sum = weight;
+                } else {
+                    diff_sum =
+                        _mm256_add_pd(diff_sum, _mm256_mul_pd(weight, _mm256_sub_pd(g_est, base)));
+                    w_sum = _mm256_add_pd(w_sum, weight);
+                }
+            }
+            if max_bits <= F32_MAX_BITS {
+                let res = _mm256_add_pd(base, _mm256_div_pd(diff_sum, w_sum));
+                let clamped = _mm256_min_pd(f32_max, _mm256_max_pd(zero, res));
+                let narrow = _mm256_cvtpd_ps(clamped);
+                let mut tmp = [0.0f32; 4];
+                // SAFETY: `tmp` is 4 `f32`s and `(i + 3) * out_stride < out.len()`.
+                unsafe {
+                    _mm_storeu_ps(tmp.as_mut_ptr(), narrow);
+                    let dst = out.as_mut_ptr().add(i * out_stride);
+                    *dst = tmp[0];
+                    *dst.add(out_stride) = tmp[1];
+                    *dst.add(2 * out_stride) = tmp[2];
+                    *dst.add(3 * out_stride) = tmp[3];
+                }
+            } else {
+                all_ok &= scalar::xtrans_green_phase_f32(
+                    plane,
+                    idx,
+                    4,
+                    dirs,
+                    dir_offs,
+                    &mut out[i * out_stride..],
+                    out_stride,
+                );
+            }
+            i += 4;
+        }
+        if i < count {
+            all_ok &= scalar::xtrans_green_phase_f32(
+                plane,
+                start + i * 6,
+                count - i,
+                dirs,
+                dir_offs,
+                &mut out[i * out_stride..],
+                out_stride,
+            );
+        }
+        all_ok
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn xtrans_chroma_phase_f32(
+        plane: &[f32],
+        green: &[f32],
+        layout: &[usize; 4],
+        tap_offs: &[[isize; 2]],
+        tap_d2: &[f64],
+        out: &mut [f32],
+    ) -> bool {
+        let [plane_start, green_start, count, out_stride] = *layout;
+        if count == 0 {
+            return true;
+        }
+        if !scalar::xtrans_chroma_bounds_ok(
+            plane.len(),
+            green.len(),
+            layout,
+            tap_offs,
+            tap_d2,
+            out.len(),
+        ) {
+            return false;
+        }
+        if !scalar::xtrans_chroma_params_fast(tap_d2) {
+            return scalar::xtrans_chroma_phase_f32(plane, green, layout, tap_offs, tap_d2, out);
+        }
+
+        const F32_MAX_BITS: u32 = 0x7f7f_ffff;
+        let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MAX));
+        let zero = _mm256_setzero_pd();
+        let one = _mm256_set1_pd(1.0);
+        let two = _mm256_set1_pd(2.0);
+        let eps = _mm256_set1_pd(1e-5);
+        let eps_sq = _mm256_set1_pd(1e-6);
+        let f32_max = _mm256_set1_pd(f64::from(f32::MAX));
+        let p_base = plane.as_ptr();
+        let g_base = green.as_ptr();
+
+        let mut all_ok = true;
+        let mut i = 0usize;
+        while i + 4 <= count {
+            let p_idx = plane_start + i * 6;
+            let g_idx = green_start + i * 6;
+            let mut max_bits = 0u32;
+            // SAFETY: `xtrans_chroma_bounds_ok` guarantees `g_idx + {0,6,12,18} < green.len()`.
+            let g_c = unsafe { load_stride6_pd4(g_base.add(g_idx), &mut max_bits) };
+            let g_c_eps = _mm256_add_pd(g_c, eps);
+            let mut base = zero;
+            let mut diff_sum = zero;
+            let mut w_sum = zero;
+            for (ti, (&[po, go], &d2)) in tap_offs.iter().zip(tap_d2).enumerate() {
+                // SAFETY: `po` and `go` verified in bounds for `[start, last]` above.
+                let (c_n, g_n) = unsafe {
+                    (
+                        load_stride6_pd4(p_base.add(p_idx.wrapping_add_signed(po)), &mut max_bits),
+                        load_stride6_pd4(g_base.add(g_idx.wrapping_add_signed(go)), &mut max_bits),
+                    )
+                };
+                let dg = _mm256_sub_pd(g_c, g_n);
+                let g_diff = _mm256_and_pd(dg, abs_mask);
+                let ratio = _mm256_div_pd(_mm256_mul_pd(c_n, g_c_eps), _mm256_add_pd(g_n, eps));
+                let cap = _mm256_add_pd(c_n, _mm256_mul_pd(two, _mm256_max_pd(dg, zero)));
+                let clamped_ratio = _mm256_min_pd(cap, _mm256_max_pd(zero, ratio));
+                let eq = _mm256_cmp_pd::<_CMP_EQ_OQ>(g_c, g_n);
+                let est = _mm256_blendv_pd(clamped_ratio, c_n, eq);
+                let denom = _mm256_mul_pd(
+                    _mm256_set1_pd(d2),
+                    _mm256_add_pd(_mm256_mul_pd(g_diff, g_diff), eps_sq),
+                );
+                let weight = _mm256_div_pd(one, denom);
+                if ti == 0 {
+                    base = est;
+                    w_sum = weight;
+                } else {
+                    diff_sum =
+                        _mm256_add_pd(diff_sum, _mm256_mul_pd(weight, _mm256_sub_pd(est, base)));
+                    w_sum = _mm256_add_pd(w_sum, weight);
+                }
+            }
+            if max_bits <= F32_MAX_BITS {
+                let res = _mm256_add_pd(base, _mm256_div_pd(diff_sum, w_sum));
+                let clamped = _mm256_min_pd(f32_max, _mm256_max_pd(zero, res));
+                let narrow = _mm256_cvtpd_ps(clamped);
+                let mut tmp = [0.0f32; 4];
+                // SAFETY: `tmp` is 4 `f32`s and `(i + 3) * out_stride < out.len()`.
+                unsafe {
+                    _mm_storeu_ps(tmp.as_mut_ptr(), narrow);
+                    let dst = out.as_mut_ptr().add(i * out_stride);
+                    *dst = tmp[0];
+                    *dst.add(out_stride) = tmp[1];
+                    *dst.add(2 * out_stride) = tmp[2];
+                    *dst.add(3 * out_stride) = tmp[3];
+                }
+            } else {
+                all_ok &= scalar::xtrans_chroma_phase_f32(
+                    plane,
+                    green,
+                    &[p_idx, g_idx, 4, out_stride],
+                    tap_offs,
+                    tap_d2,
+                    &mut out[i * out_stride..],
+                );
+            }
+            i += 4;
+        }
+        if i < count {
+            all_ok &= scalar::xtrans_chroma_phase_f32(
+                plane,
+                green,
+                &[
+                    plane_start + i * 6,
+                    green_start + i * 6,
+                    count - i,
+                    out_stride,
+                ],
+                tap_offs,
+                tap_d2,
+                &mut out[i * out_stride..],
+            );
+        }
+        all_ok
+    }
 }

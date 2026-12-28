@@ -134,6 +134,18 @@ impl XTransPattern {
         Self::new(cells)
     }
 
+    /// Export this 6×6 tile as 36 row-major TIFF/EP / DNG RGB bytes (`0 = R, 1 = G, 2 = B`).
+    #[must_use]
+    pub const fn to_rgb_bytes(&self) -> [u8; 36] {
+        let mut out = [0u8; 36];
+        let mut i = 0usize;
+        while i < 36 {
+            out[i] = self.0[i].rgb_index() as u8;
+            i += 1;
+        }
+        out
+    }
+
     /// Format this 6×6 tile as a 36-character uppercase `R`/`G`/`B` string.
     pub fn to_pattern_string(&self) -> String {
         let mut out = String::with_capacity(36);

@@ -3925,20 +3925,32 @@ fn raf_bayer_xtrans_crop_embedded_tiff_and_adversarial() {
 
     // Adversarial RAF cases.
     assert!(decode_camera_raw(b"FUJIFILMCCD-RAW short", &budget).is_err());
-    for comp in [2u32, 3] {
-        let r = build_raf(RafSpec {
-            model: "Comp",
-            compression: comp,
-            jpeg: &[],
-            tlvs: &[(0x0100, raf_hw(4, 4))],
-            cfa: &tiny_cfa,
-            pad_before_cfa: 0,
-        });
-        assert!(matches!(
-            decode_camera_raw(&r, &budget),
-            Err(ImgError::UnsupportedFeature { .. })
-        ));
-    }
+    // RAFCompression=2 (lossless) rejects non-0x4953 payloads as MalformedContainer;
+    // RAFCompression=3 (lossy) remains UnsupportedFeature.
+    let r_lossless_bad = build_raf(RafSpec {
+        model: "Comp",
+        compression: 2,
+        jpeg: &[],
+        tlvs: &[(0x0100, raf_hw(4, 4))],
+        cfa: &tiny_cfa,
+        pad_before_cfa: 0,
+    });
+    assert!(matches!(
+        decode_camera_raw(&r_lossless_bad, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    let r_lossy = build_raf(RafSpec {
+        model: "Comp",
+        compression: 3,
+        jpeg: &[],
+        tlvs: &[(0x0100, raf_hw(4, 4))],
+        cfa: &tiny_cfa,
+        pad_before_cfa: 0,
+    });
+    assert!(matches!(
+        decode_camera_raw(&r_lossy, &budget),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
     // Offset < 108, overflow/OOB, meta_len < 4, cfa_len == 0, mismatched cfa_len, bad 0x0131, OOB crop.
     let base_raf = build_raf(RafSpec {
         model: "Base",
@@ -5443,4 +5455,1730 @@ fn r2_dng_precedence_exact_bytes_raf_depth_and_ifd_tiering() {
     let tiered = decode_camera_raw(&cr2_tier, &budget).unwrap();
     assert_eq!((tiered.metadata.width, tiered.metadata.height), (4, 4));
     assert_eq!(tiered.mosaic.samples, cr2_s);
+}
+
+// ---------------------------------------------------------------------------
+// M18 Wave 3/4: Fujifilm RAF lossless/ROI/EXIF/raf_to_dng, X-Trans SIMD/parallel,
+// and Nikon NEF tiled/ROI/MakerNote/parallel/nef_to_dng.
+// ---------------------------------------------------------------------------
+
+fn encode_fuji_0x4953_strip(
+    samples: &[u16],
+    dims: (u32, u32, u32), // (w, h, block_size)
+    raw_bits: u8,
+    cfa: CfaPattern,
+    xtrans: Option<XTransPattern>,
+    extra_zero_pad: usize,
+) -> Vec<u8> {
+    let (w, h, block_size) = dims;
+    assert!(h.is_multiple_of(6) && w > 0 && h > 0 && block_size > 0);
+    let blocks_in_row = w.div_ceil(block_size);
+    let rounded_w = blocks_in_row * block_size;
+    let total_lines = h / 6;
+    let rb = u32::from(raw_bits);
+    let total_vals = 1i32 << rb;
+    let half = total_vals >> 1;
+    let max_val = total_vals - 1;
+    let max_zeros = rb - 1;
+    let (q1, q2, q3) = (0x12.min(max_val), 0x43.min(max_val), 0x114.min(max_val));
+    let init_sum = (((1u32 << rb) + 32) >> 6).max(2);
+    let quant = |d: i32| -> i32 {
+        let a = d.abs();
+        let q = if a == 0 {
+            0
+        } else if a < q1 {
+            1
+        } else if a < q2 {
+            2
+        } else if a < q3 {
+            3
+        } else {
+            4
+        };
+        if d < 0 { -q } else { q }
+    };
+    let med = |ra: i32, rb: i32, rc: i32| -> i32 {
+        let (hi, lo) = (ra.max(rb), ra.min(rb));
+        if rc >= hi {
+            lo
+        } else if rc <= lo {
+            hi
+        } else {
+            ra + rb - rc
+        }
+    };
+    let enc_sample =
+        |bw: &mut MsbBitWriter, val: u16, grad: i32, interp: i32, grads: &mut [(u32, u32); 41]| {
+            let (sum, count) = &mut grads[grad.unsigned_abs() as usize];
+            let mut k = 0u32;
+            while k < rb && (*count << k) < *sum {
+                k += 1;
+            }
+            let mut diff = i32::from(val) - interp;
+            if diff < -half {
+                diff += total_vals;
+            } else if diff >= half {
+                diff -= total_vals;
+            }
+            let mut signed = if grad < 0 { -diff } else { diff };
+            if signed == half {
+                signed = -half;
+            }
+            let code = if signed >= 0 {
+                (signed as u32) << 1
+            } else {
+                ((-signed as u32) << 1) - 1
+            };
+            let q = code >> k;
+            if q < max_zeros {
+                bw.write_bits(0, q as u8);
+                bw.write_bits(1, 1);
+                bw.write_bits(code & ((1u32 << k) - 1), k as u8);
+            } else {
+                bw.write_bits(0, max_zeros as u8);
+                bw.write_bits(1, 1);
+                bw.write_bits(code - 1, raw_bits);
+            }
+            *sum = sum.saturating_add(signed.unsigned_abs());
+            if *count == 0x40 {
+                *sum >>= 1;
+                *count >>= 1;
+            }
+            *count += 1;
+        };
+
+    let bs = block_size as usize;
+    let mut encoded_blocks = Vec::with_capacity(blocks_in_row as usize);
+    for bx in 0..blocks_in_row {
+        let x_base = bx * block_size;
+        let sample_at = |lx: usize, y: usize| -> u16 {
+            let gx = (x_base + lx as u32).min(w - 1);
+            samples[y * (w as usize) + gx as usize]
+        };
+        let mut bw = MsbBitWriter::new(false);
+        let mut ge = [[(init_sum, 1u32); 41]; 3];
+        let mut go = [[(init_sum, 1u32); 41]; 3];
+        if cfa == CfaPattern::XTrans6x6 {
+            let xp = xtrans.unwrap_or(XTransPattern::STANDARD);
+            let mut prev = [vec![0u16; bs + 2], vec![0u16; bs + 2], vec![0u16; bs + 2]];
+            for y in 0..(h as usize) {
+                for ch in [1usize, 0, 2] {
+                    let xs: Vec<usize> = (0..bs).filter(|&x| xp.rgb_index_at(x, y) == ch).collect();
+                    if xs.is_empty() {
+                        continue;
+                    }
+                    let cur: Vec<u16> = xs.iter().map(|&x| sample_at(x, y)).collect();
+                    let pr = &mut prev[ch];
+                    for k in (0..xs.len()).step_by(2) {
+                        let x = xs[k];
+                        let (rbv, rc) = (i32::from(pr[x + 1]), i32::from(pr[x]));
+                        let ra = if k >= 2 { i32::from(cur[k - 2]) } else { rbv };
+                        let grad = 9 * quant(rbv - rc) + quant(rc - ra);
+                        enc_sample(&mut bw, cur[k], grad, med(ra, rbv, rc), &mut ge[ch]);
+                    }
+                    for k in (1..xs.len()).step_by(2) {
+                        let x = xs[k];
+                        let ra = i32::from(cur[k - 1]);
+                        let rr = if k + 1 < xs.len() {
+                            i32::from(cur[k + 1])
+                        } else {
+                            ra
+                        };
+                        let (rbv, rc) = (i32::from(pr[x + 1]), i32::from(pr[x]));
+                        let grad = 9 * quant(rbv - rc) + quant(rr - ra);
+                        enc_sample(&mut bw, cur[k], grad, (ra + rr + 1) >> 1, &mut go[ch]);
+                    }
+                    pr[0..=xs[0] + 1].fill(cur[0]);
+                    for k in 0..xs.len() - 1 {
+                        let (x0, x1) = (xs[k], xs[k + 1]);
+                        if x1 > x0 + 1 {
+                            let mid = ((u32::from(cur[k]) + u32::from(cur[k + 1]) + 1) >> 1) as u16;
+                            pr[x0 + 2..=x1].fill(mid);
+                        }
+                        pr[x1 + 1] = cur[k + 1];
+                    }
+                    pr[xs[xs.len() - 1] + 1..=bs + 1].fill(cur[xs.len() - 1]);
+                }
+            }
+        } else {
+            let lw = bs / 2;
+            let mut prev = [vec![0u16; lw + 2], vec![0u16; lw + 2], vec![0u16; lw + 2]];
+            for y in 0..(h as usize) {
+                for parity in 0..2usize {
+                    let ch = bayer_channel_at(cfa, parity as u32, (y & 1) as u32)
+                        .unwrap()
+                        .rgb_index();
+                    let cur: Vec<u16> = (0..lw).map(|k| sample_at(k * 2 + parity, y)).collect();
+                    let pr = &mut prev[ch];
+                    for k in (0..lw).step_by(2) {
+                        let (rbv, rc) = (i32::from(pr[k + 1]), i32::from(pr[k]));
+                        let ra = if k >= 2 { i32::from(cur[k - 2]) } else { rbv };
+                        let grad = 9 * quant(rbv - rc) + quant(rc - ra);
+                        enc_sample(&mut bw, cur[k], grad, med(ra, rbv, rc), &mut ge[ch]);
+                    }
+                    for k in (1..lw).step_by(2) {
+                        let ra = i32::from(cur[k - 1]);
+                        let rr = if k + 1 < lw {
+                            i32::from(cur[k + 1])
+                        } else {
+                            ra
+                        };
+                        let (rbv, rc) = (i32::from(pr[k + 1]), i32::from(pr[k]));
+                        let grad = 9 * quant(rbv - rc) + quant(rr - ra);
+                        enc_sample(&mut bw, cur[k], grad, (ra + rr + 1) >> 1, &mut go[ch]);
+                    }
+                    pr[1..=lw].copy_from_slice(&cur);
+                    pr[0] = cur[0];
+                    pr[lw + 1] = cur[lw - 1];
+                }
+            }
+        }
+        let mut blk = bw.finish(false);
+        blk.resize(blk.len() + extra_zero_pad, 0);
+        encoded_blocks.push(blk);
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x4953u16.to_be_bytes());
+    out.extend_from_slice(&[1, 16, raw_bits]);
+    out.extend_from_slice(&(h as u16).to_be_bytes());
+    out.extend_from_slice(&(rounded_w as u16).to_be_bytes());
+    out.extend_from_slice(&(w as u16).to_be_bytes());
+    out.extend_from_slice(&(block_size as u16).to_be_bytes());
+    out.push(blocks_in_row as u8);
+    out.extend_from_slice(&(total_lines as u16).to_be_bytes());
+    for blk in &encoded_blocks {
+        out.extend_from_slice(&(blk.len() as u32).to_be_bytes());
+    }
+    for blk in encoded_blocks {
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+fn build_multi_strip_tiff(
+    be: bool,
+    dims: (u32, u32, u32), // (w, h, rps)
+    bps: u16,
+    comp: u16,
+    strips: &[Vec<u8>],
+    mut extra_tags: Vec<Tag>,
+) -> Vec<u8> {
+    let (w, h, rps) = dims;
+    let mut buf = new_tiff_header(be, 42);
+    let mut offs = Vec::with_capacity(strips.len());
+    let mut cnts = Vec::with_capacity(strips.len());
+    for s in strips {
+        offs.push(buf.len() as u32);
+        cnts.push(s.len() as u32);
+        buf.extend_from_slice(s);
+        if !buf.len().is_multiple_of(2) {
+            buf.push(0);
+        }
+    }
+    extra_tags.extend([
+        t_long(256, w, be),
+        t_long(257, h, be),
+        t_short(258, bps, be),
+        t_short(259, comp, be),
+        t_short(262, 32803, be),
+        t_longs(273, &offs, be),
+        t_long(278, rps, be),
+        t_longs(279, &cnts, be),
+    ]);
+    let (ifd_off, _) = append_ifd(&mut buf, &extra_tags, be, 0);
+    set_u32(&mut buf, 4, ifd_off, be);
+    buf
+}
+
+fn build_fuji_jpeg_with_exif(
+    ifd0_tags: &[Tag],
+    exif_tags: &[Tag],
+    mn: Option<&[u8]>,
+    trailing_body_len: usize,
+) -> Vec<u8> {
+    let mut tiff = new_tiff_header(false, 42);
+    let mut et = exif_tags.to_vec();
+    if let Some(m) = mn {
+        et.push(t_undef(0x927C, m));
+    }
+    let (exif_off, _) = append_ifd(&mut tiff, &et, false, 0);
+    let mut i0 = ifd0_tags.to_vec();
+    i0.push(t_long(0x8769, exif_off, false));
+    let (ifd0_off, _) = append_ifd(&mut tiff, &i0, false, 0);
+    set_u32(&mut tiff, 4, ifd0_off, false);
+
+    let mut jpg = vec![0xFF, 0xD8];
+    // Dummy APP0 before APP1 to exercise marker skipping.
+    jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F']);
+    let seg_len = (2 + 6 + tiff.len()) as u16;
+    jpg.extend_from_slice(&[0xFF, 0xE1]);
+    jpg.extend_from_slice(&seg_len.to_be_bytes());
+    jpg.extend_from_slice(b"Exif\0\0");
+    jpg.extend_from_slice(&tiff);
+    jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02]);
+    jpg.resize(jpg.len() + trailing_body_len, 0x5A);
+    jpg.extend_from_slice(&[0xFF, 0xD9]);
+    jpg
+}
+
+fn build_tiled_nef<F: Fn(&[u16], u32, u32) -> Vec<u8>>(
+    full: &[u16],
+    dims: (u32, u32, u32, u32), // (w, h, tw, th)
+    bps: u16,
+    comp: u16,
+    mut extra_tags: Vec<Tag>,
+    encode_tile: F,
+) -> (Vec<u8>, Vec<u32>) {
+    let (w, h, tw, th) = dims;
+    let cols = w.div_ceil(tw);
+    let rows = h.div_ceil(th);
+    let mut buf = new_tiff_header(false, 42);
+    let mut offs = Vec::new();
+    let mut cnts = Vec::new();
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let mut tile = vec![0u16; (tw * th) as usize];
+            for ly in 0..th {
+                for lx in 0..tw {
+                    let (gx, gy) = (tx * tw + lx, ty * th + ly);
+                    if gx < w && gy < h {
+                        tile[(ly * tw + lx) as usize] = full[(gy * w + gx) as usize];
+                    }
+                }
+            }
+            let enc = encode_tile(&tile, tw, th);
+            offs.push(buf.len() as u32);
+            cnts.push(enc.len() as u32);
+            buf.extend_from_slice(&enc);
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+        }
+    }
+    extra_tags.extend([
+        t_long(256, w, false),
+        t_long(257, h, false),
+        t_short(258, bps, false),
+        t_short(259, comp, false),
+        t_short(262, 32803, false),
+        t_ascii(271, "NIKON CORPORATION"),
+        t_ascii(272, "NIKON Z8"),
+        t_long(322, tw, false),
+        t_long(323, th, false),
+        t_longs(324, &offs, false),
+        t_longs(325, &cnts, false),
+        t_shorts(33421, &[2, 2], false),
+        t_bytes(33422, &[0, 1, 1, 2]),
+    ]);
+    let (ifd_off, _) = append_ifd(&mut buf, &extra_tags, false, 0);
+    set_u32(&mut buf, 4, ifd_off, false);
+    (buf, cnts)
+}
+
+fn build_nef_with_mn(w: u32, h: u32, samples: &[u16], mn: &[u8], extra_ifd0: Vec<Tag>) -> Vec<u8> {
+    let payload: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut buf = new_tiff_header(false, 42);
+    let pay_off = buf.len() as u32;
+    buf.extend_from_slice(&payload);
+    let (exif_off, _) = append_ifd(&mut buf, &[t_undef(0x927C, mn)], false, 0);
+    let mut tags = vec![
+        t_long(256, w, false),
+        t_long(257, h, false),
+        t_short(258, 14, false),
+        t_short(259, 1, false),
+        t_short(262, 32803, false),
+        t_ascii(271, "NIKON CORPORATION"),
+        t_ascii(272, "NIKON D850"),
+        t_long(273, pay_off, false),
+        t_long(278, h, false),
+        t_long(279, payload.len() as u32, false),
+        t_shorts(33421, &[2, 2], false),
+        t_bytes(33422, &[0, 1, 1, 2]),
+        t_long(0x8769, exif_off, false),
+    ];
+    tags.extend(extra_ifd0);
+    let (ifd0_off, _) = append_ifd(&mut buf, &tags, false, 0);
+    set_u32(&mut buf, 4, ifd0_off, false);
+    buf
+}
+
+fn assert_roi_matches(full: &[u16], fw: u32, roi: &RawMosaicBuffer, rect: (u32, u32, u32, u32)) {
+    let (rx, ry, rw, rh) = rect;
+    assert_eq!((roi.width(), roi.height()), (rw, rh));
+    for y in 0..rh {
+        for x in 0..rw {
+            assert_eq!(
+                roi.samples[(y * rw + x) as usize],
+                full[((ry + y) * fw + (rx + x)) as usize],
+                "rect={rect:?} at ({x},{y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn raf_lossless_compressed_xtrans_and_bayer_roundtrip_and_adversarial() {
+    let budget = ResourceBudget::default();
+    let mut rng = SplitMix64::new(0xF00D_CAFE_1803);
+
+    // Direct RAFCompression=2 roundtrip across 8/12/14/16-bit, X-Trans (std + shifted) & Bayer,
+    // including non-multiple-of-block_size widths, alternating extremes (escape + -half wrap),
+    // >64-sample context halving, and 0..=7 trailing zero pad bytes.
+    for (bits, w, h, bs, pad) in [
+        (8u8, 18u32, 12u32, 6u32, 0usize),
+        (12, 29, 18, 12, 3),
+        (14, 48, 24, 12, 7),
+        (16, 19, 12, 18, 1),
+    ] {
+        let mask = u16::MAX >> (16 - bits);
+        let half = (1u32 << (bits - 1)) as u16;
+        let samples: Vec<u16> = (0..(w * h) as usize)
+            .map(|i| match i % 7 {
+                0 => 0,
+                1 => mask,
+                2 => half,
+                3 => half.wrapping_sub(1) & mask,
+                _ => (rng.next_u64() as u16) & mask,
+            })
+            .collect();
+        for xp in [
+            XTransPattern::STANDARD,
+            XTransPattern::STANDARD.shifted(3, 4),
+        ] {
+            let stream = encode_fuji_0x4953_strip(
+                &samples,
+                (w, h, bs),
+                bits,
+                CfaPattern::XTrans6x6,
+                Some(xp),
+                pad,
+            );
+            let raf = build_raf(RafSpec {
+                model: "X-T5",
+                compression: 2,
+                jpeg: &[],
+                tlvs: &[
+                    (0x0100, raf_hw(h as u16, w as u16)),
+                    (0x0131, raf_xtrans_tlv(xp)),
+                ],
+                cfa: &stream,
+                pad_before_cfa: 0,
+            });
+            let dec = decode_camera_raw(&raf, &budget).unwrap();
+            assert_eq!(dec.metadata.format, CameraRawFormat::Raf);
+            assert_eq!(dec.metadata.compression, 2);
+            assert_eq!(dec.metadata.bit_depth.bits(), bits);
+            assert_eq!(dec.metadata.cfa_pattern, CfaPattern::XTrans6x6);
+            assert_eq!(dec.mosaic.xtrans_pattern(), Some(xp));
+            assert_eq!(dec.mosaic.samples, samples);
+            // Also verify no double-read of the 8-byte probe under exact bytes_read budget.
+            let exact = ResourceBudget {
+                max_bytes_read: raf.len() as u64,
+                ..ResourceBudget::default()
+            };
+            assert_eq!(
+                decode_camera_raw(&raf, &exact).unwrap().mosaic.samples,
+                samples
+            );
+        }
+        // Direct Bayer (RGGB) with non-6-aligned block_size (multiple of 2).
+        let b_bs = 8u32;
+        let b_stream =
+            encode_fuji_0x4953_strip(&samples, (w, h, b_bs), bits, CfaPattern::Rggb, None, pad);
+        let b_raf = build_raf(RafSpec {
+            model: "GFX100",
+            compression: 2,
+            jpeg: &[],
+            tlvs: &[(0x0100, raf_hw(h as u16, w as u16))],
+            cfa: &b_stream,
+            pad_before_cfa: 0,
+        });
+        let b_dec = decode_camera_raw(&b_raf, &budget).unwrap();
+        assert_eq!(b_dec.metadata.cfa_pattern, CfaPattern::Rggb);
+        assert_eq!(b_dec.mosaic.samples, samples);
+    }
+
+    // Embedded TIFF Compression=65000 (all 4 Bayer patterns, multi-strip, RAFCompression=0)
+    // and RAFCompression=2 + TIFF Compression=1 (with BitsPerSample=16 container & raw_bits=14).
+    let (w, h, rps) = (24u32, 18u32, 6u32);
+    let ramp = make_ramp(w, h, 14, 77);
+    for (cfa, cfa_bytes) in [
+        (CfaPattern::Rggb, [0u8, 1, 1, 2]),
+        (CfaPattern::Bggr, [2, 1, 1, 0]),
+        (CfaPattern::Grbg, [1, 0, 2, 1]),
+        (CfaPattern::Gbrg, [1, 2, 0, 1]),
+    ] {
+        let strips: Vec<Vec<u8>> = (0..3)
+            .map(|si| {
+                let s = &ramp[(si * 6 * w as usize)..((si + 1) * 6 * w as usize)];
+                encode_fuji_0x4953_strip(s, (w, 6, 8), 14, cfa, None, 0)
+            })
+            .collect();
+        let tiff = build_multi_strip_tiff(
+            false,
+            (w, h, rps),
+            16,
+            65000,
+            &strips,
+            vec![t_shorts(33421, &[2, 2], false), t_bytes(33422, &cfa_bytes)],
+        );
+        let raf = build_raf(RafSpec {
+            model: "GFX50S",
+            compression: 0,
+            jpeg: &[],
+            tlvs: &[(0x0100, raf_hw(h as u16, w as u16))],
+            cfa: &tiff,
+            pad_before_cfa: 0,
+        });
+        let dec = decode_camera_raw(&raf, &budget).unwrap();
+        assert_eq!(dec.metadata.compression, 65000);
+        assert_eq!(dec.metadata.bit_depth.bits(), 14);
+        assert_eq!(dec.metadata.cfa_pattern, cfa);
+        assert_eq!(dec.mosaic.samples, ramp);
+    }
+    let single_xt = encode_fuji_0x4953_strip(
+        &ramp,
+        (w, h, 12),
+        14,
+        CfaPattern::XTrans6x6,
+        Some(XTransPattern::STANDARD),
+        0,
+    );
+    let tiff_c1 = build_multi_strip_tiff(
+        false,
+        (w, h, h),
+        14,
+        1,
+        std::slice::from_ref(&single_xt),
+        vec![],
+    );
+    let raf_c1 = build_raf(RafSpec {
+        model: "X-H2",
+        compression: 2,
+        jpeg: &[],
+        tlvs: &[
+            (0x0100, raf_hw(h as u16, w as u16)),
+            (0x0110, raf_hw(3, 5)),
+            (0x0111, raf_hw(11, 13)),
+            (0x0131, raf_xtrans_tlv(XTransPattern::STANDARD)),
+        ],
+        cfa: &tiff_c1,
+        pad_before_cfa: 0,
+    });
+    let dec_c1 = decode_camera_raw(&raf_c1, &budget).unwrap();
+    assert_eq!(dec_c1.metadata.compression, 2);
+    assert_eq!(
+        dec_c1.mosaic.xtrans_pattern(),
+        Some(XTransPattern::STANDARD.shifted(5, 3))
+    );
+    assert_roi_matches(&ramp, w, &dec_c1.mosaic, (5, 3, 13, 11));
+
+    // FujiIFD (0xF000) fallback strip + 0xF00A black level + 0xF00E WB_GRB + cyclic 0xF000 reject.
+    let mut ftiff = new_tiff_header(false, 42);
+    let s_off = ftiff.len() as u32;
+    ftiff.extend_from_slice(&single_xt);
+    if !ftiff.len().is_multiple_of(2) {
+        ftiff.push(0);
+    }
+    let (fuji_off, _) = append_ifd(
+        &mut ftiff,
+        &[
+            t_long(0xF001, w, false),
+            t_long(0xF002, h, false),
+            t_short(0xF003, 14, false),
+            t_long(0xF007, s_off, false),
+            t_long(0xF008, single_xt.len() as u32, false),
+            t_shorts(0xF00A, &[1024, 1025, 1026, 1027], false),
+            t_shorts(0xF00E, &[256, 512, 512], false), // G=256, R=512, B=512 -> [0.5, 1.0, 0.5]
+        ],
+        false,
+        0,
+    );
+    let (ifd0_off, _) = append_ifd(&mut ftiff, &[t_long(0xF000, fuji_off, false)], false, 0);
+    set_u32(&mut ftiff, 4, ifd0_off, false);
+    let raf_fi = build_raf(RafSpec {
+        model: "X-T4",
+        compression: 2,
+        jpeg: &[],
+        tlvs: &[(0x0131, raf_xtrans_tlv(XTransPattern::STANDARD))],
+        cfa: &ftiff,
+        pad_before_cfa: 0,
+    });
+    let dec_fi = decode_camera_raw(&raf_fi, &budget).unwrap();
+    assert_eq!(dec_fi.mosaic.samples, ramp);
+    assert_eq!(
+        dec_fi.metadata.black_level,
+        Some([1024.0, 1025.0, 1026.0, 1027.0])
+    );
+    assert_eq!(dec_fi.metadata.as_shot_neutral, Some([0.5, 1.0, 0.5]));
+    // Cyclic FujiIFD pointing back to IFD0 (offset 8).
+    let mut cyc_tiff = new_tiff_header(false, 42);
+    let (c_off, _) = append_ifd(&mut cyc_tiff, &[t_long(0xF000, 8, false)], false, 0);
+    set_u32(&mut cyc_tiff, 4, c_off, false);
+    let raf_cyc = build_raf(RafSpec {
+        model: "X-T4",
+        compression: 2,
+        jpeg: &[],
+        tlvs: &[(0x0100, raf_hw(6, 6))],
+        cfa: &cyc_tiff,
+        pad_before_cfa: 0,
+    });
+    assert!(decode_camera_raw(&raf_cyc, &budget).is_err());
+
+    // Adversarial compressed RAF headers & bitstreams.
+    let wrap_xt = |cfa: &[u8]| {
+        build_raf(RafSpec {
+            model: "Bad",
+            compression: 2,
+            jpeg: &[],
+            tlvs: &[
+                (0x0100, raf_hw(h as u16, w as u16)),
+                (0x0131, raf_xtrans_tlv(XTransPattern::STANDARD)),
+            ],
+            cfa,
+            pad_before_cfa: 0,
+        })
+    };
+    assert!(decode_camera_raw(&wrap_xt(&single_xt[..15]), &budget).is_err()); // < 16B header
+    assert!(decode_camera_raw(&wrap_xt(&single_xt[..20]), &budget).is_err()); // truncated table
+    for (patch_off, bytes) in [
+        (0usize, &[0x00, 0x00][..]),     // bad sig
+        (2, &[2]),                       // bad version
+        (3, &[14]),                      // bad raw_type
+        (4, &[7]),                       // raw_bits < 8
+        (4, &[17]),                      // raw_bits > 16
+        (5, &[0, 0]),                    // zero height
+        (9, &[0, 0]),                    // zero width
+        (9, &[0, 12]),                   // width mismatch
+        (11, &[0, 0]),                   // zero block_size
+        (11, &[0, 4]),                   // non-6-aligned X-Trans block_size
+        (13, &[0]),                      // zero blocks_in_row
+        (14, &[0, 0]),                   // zero total_lines
+        (14, &[0, 2]),                   // raw_height != 6 * total_lines
+        (7, &[0, 36]),                   // bad raw_rounded_width
+        (16, &[0, 0, 0, 0]),             // zero block byte count
+        (16, &[0xFF, 0xFF, 0xFF, 0xFF]), // OOB/overflow block byte count
+    ] {
+        let mut bad = single_xt.clone();
+        bad[patch_off..patch_off + bytes.len()].copy_from_slice(bytes);
+        assert!(
+            decode_camera_raw(&wrap_xt(&bad), &budget).is_err(),
+            "patch_off={patch_off} bytes={bytes:?}"
+        );
+    }
+    // Non-2-aligned Bayer block_size (3).
+    let mut bad_bayer = encode_fuji_0x4953_strip(&ramp, (w, h, 8), 14, CfaPattern::Rggb, None, 0);
+    bad_bayer[11..13].copy_from_slice(&3u16.to_be_bytes());
+    bad_bayer[13] = 8;
+    let raf_bb = build_raf(RafSpec {
+        model: "Bad",
+        compression: 2,
+        jpeg: &[],
+        tlvs: &[(0x0100, raf_hw(h as u16, w as u16))],
+        cfa: &bad_bayer,
+        pad_before_cfa: 0,
+    });
+    assert!(decode_camera_raw(&raf_bb, &budget).is_err());
+    // 8 trailing zero bytes rejected; non-zero trailing pad byte rejected.
+    let pad8 = encode_fuji_0x4953_strip(
+        &ramp,
+        (w, h, 12),
+        14,
+        CfaPattern::XTrans6x6,
+        Some(XTransPattern::STANDARD),
+        8,
+    );
+    assert!(decode_camera_raw(&wrap_xt(&pad8), &budget).is_err());
+    let mut pad_nz = encode_fuji_0x4953_strip(
+        &ramp,
+        (w, h, 12),
+        14,
+        CfaPattern::XTrans6x6,
+        Some(XTransPattern::STANDARD),
+        1,
+    );
+    *pad_nz.last_mut().unwrap() = 1;
+    assert!(decode_camera_raw(&wrap_xt(&pad_nz), &budget).is_err());
+    // Golomb-Rice zero-run overflow (> max_zeros = 7 for 8-bit) and escape code == total_values.
+    let mk_1blk_8 = |payload: &[u8]| -> Vec<u8> {
+        let mut s = vec![0x49, 0x53, 1, 16, 8];
+        s.extend_from_slice(&6u16.to_be_bytes());
+        s.extend_from_slice(&6u16.to_be_bytes());
+        s.extend_from_slice(&6u16.to_be_bytes());
+        s.extend_from_slice(&6u16.to_be_bytes());
+        s.push(1);
+        s.extend_from_slice(&1u16.to_be_bytes());
+        s.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        s.extend_from_slice(payload);
+        build_raf(RafSpec {
+            model: "Bad",
+            compression: 2,
+            jpeg: &[],
+            tlvs: &[(0x0100, raf_hw(6, 6))],
+            cfa: &s,
+            pad_before_cfa: 0,
+        })
+    };
+    assert!(decode_camera_raw(&mk_1blk_8(&[0x00, 0x80, 0x00]), &budget).is_err()); // 8 zeros > 7
+    assert!(decode_camera_raw(&mk_1blk_8(&[0x01, 0xFF, 0x00]), &budget).is_err()); // 7 zeros, 1, 255 -> 256
+    assert!(decode_camera_raw(&mk_1blk_8(&[0x00]), &budget).is_err()); // truncated
+    // Decompression ratio bomb (1024x1020 = ~2 MiB raw, 1-byte block).
+    let mut bomb = vec![0x49, 0x53, 1, 16, 14];
+    bomb.extend_from_slice(&1020u16.to_be_bytes());
+    bomb.extend_from_slice(&1024u16.to_be_bytes());
+    bomb.extend_from_slice(&1024u16.to_be_bytes());
+    bomb.extend_from_slice(&1024u16.to_be_bytes());
+    bomb.push(1);
+    bomb.extend_from_slice(&170u16.to_be_bytes());
+    bomb.extend_from_slice(&1u32.to_be_bytes());
+    bomb.push(0x80);
+    let raf_bomb = build_raf(RafSpec {
+        model: "Bomb",
+        compression: 2,
+        jpeg: &[],
+        tlvs: &[(0x0100, raf_hw(1020, 1024))],
+        cfa: &bomb,
+        pad_before_cfa: 0,
+    });
+    assert!(matches!(
+        decode_camera_raw(&raf_bomb, &budget),
+        Err(ImgError::BudgetExceeded { .. })
+    ));
+    // Mismatched multi-strip raw_bits & conflicting TIFF BitsPerSample.
+    let s14 = encode_fuji_0x4953_strip(&ramp[..6 * 24], (24, 6, 8), 14, CfaPattern::Rggb, None, 0);
+    let r12: Vec<u16> = ramp[6 * 24..12 * 24].iter().map(|v| v & 0xFFF).collect();
+    let s12 = encode_fuji_0x4953_strip(&r12, (24, 6, 8), 12, CfaPattern::Rggb, None, 0);
+    let bad_mix =
+        build_multi_strip_tiff(false, (24, 12, 6), 16, 65000, &[s14.clone(), s12], vec![]);
+    let bad_bps = build_multi_strip_tiff(false, (24, 6, 6), 12, 65000, &[s14], vec![]);
+    for (bh, t) in [(12u16, bad_mix), (6, bad_bps)] {
+        let r = build_raf(RafSpec {
+            model: "Bad",
+            compression: 0,
+            jpeg: &[],
+            tlvs: &[(0x0100, raf_hw(bh, 24))],
+            cfa: &t,
+            pad_before_cfa: 0,
+        });
+        assert!(decode_camera_raw(&r, &budget).is_err());
+    }
+    // Deterministic truncation + bit-flip sweep: zero panics.
+    for cut in (0..single_xt.len()).step_by(7) {
+        let _ = decode_camera_raw(&wrap_xt(&single_xt[..cut]), &budget);
+    }
+    for _ in 0..64 {
+        let mut flipped = single_xt.clone();
+        let idx = (rng.next_u64() as usize) % flipped.len();
+        flipped[idx] ^= 1u8 << (rng.next_u64() & 7);
+        let _ = decode_camera_raw(&wrap_xt(&flipped), &budget);
+    }
+}
+
+#[test]
+fn raf_seekable_roi_exif_makernote_parallel_and_to_dng() {
+    use libimg_raw::{decode_and_develop_dng, raf_to_dng, raf_to_dng_with_options};
+
+    let budget = ResourceBudget::default();
+    let (w, h) = (72u32, 48u32);
+    let xp = XTransPattern::STANDARD.shifted(1, 2);
+    let full = make_ramp(w, h, 14, 0x3141);
+
+    // 1. Seekable ROI across raw unpacked, TiffPacked, TiffLjpeg, direct compressed (4 vertical
+    //    blocks of 18 cols), and multi-strip Compression=65000 (4 strips x 4 blocks).
+    let raw_bytes: Vec<u8> = full.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let packed_strips: Vec<Vec<u8>> = (0..4)
+        .map(|i| {
+            pack_bayer_samples(
+                w,
+                12,
+                14,
+                &full[i * 12 * 72..(i + 1) * 12 * 72],
+                RawPackFormat::Packed14Le,
+            )
+        })
+        .collect();
+    let ljpeg_strips: Vec<Vec<u8>> = (0..4)
+        .map(|i| encode_ljpeg(&full[i * 12 * 72..(i + 1) * 12 * 72], w, 12, 14, 2))
+        .collect();
+    let comp_direct =
+        encode_fuji_0x4953_strip(&full, (w, h, 18), 14, CfaPattern::XTrans6x6, Some(xp), 0);
+    let comp_strips: Vec<Vec<u8>> = (0..4)
+        .map(|i| {
+            encode_fuji_0x4953_strip(
+                &full[i * 12 * 72..(i + 1) * 12 * 72],
+                (w, 12, 18),
+                14,
+                CfaPattern::XTrans6x6,
+                Some(xp),
+                0,
+            )
+        })
+        .collect();
+    let cases = [
+        ("raw", 0u32, raw_bytes),
+        (
+            "tiff_packed",
+            0,
+            build_multi_strip_tiff(false, (w, h, 12), 14, 32769, &packed_strips, vec![]),
+        ),
+        (
+            "tiff_ljpeg",
+            0,
+            build_multi_strip_tiff(false, (w, h, 12), 14, 7, &ljpeg_strips, vec![]),
+        ),
+        ("comp_direct", 2, comp_direct.clone()),
+        (
+            "comp_65000",
+            0,
+            build_multi_strip_tiff(false, (w, h, 12), 14, 65000, &comp_strips, vec![]),
+        ),
+    ];
+    for (name, comp, cfa) in &cases {
+        let raf = build_raf(RafSpec {
+            model: "X-T5",
+            compression: *comp,
+            jpeg: &[],
+            tlvs: &[
+                (0x0100, raf_hw(h as u16, w as u16)),
+                (0x0131, raf_xtrans_tlv(xp)),
+            ],
+            cfa,
+            pad_before_cfa: 0,
+        });
+        let fm = MeteredSource::new(SliceSource::new(&raf));
+        let dec = decode_camera_raw_source(&fm, &budget).unwrap();
+        assert_eq!(dec.mosaic.samples, full, "{name}");
+        let full_read = fm.meter().bytes_read();
+
+        // Single-block / single-strip ROI must read strictly fewer bytes than full decode.
+        let small = (19u32, 13u32, 11u32, 7u32);
+        let rm = MeteredSource::new(SliceSource::new(&raf));
+        let roi = decode_camera_raw_roi_source(&rm, small, &budget).unwrap();
+        assert_roi_matches(&full, w, &roi, small);
+        assert_eq!(roi.xtrans_pattern(), Some(xp.shifted(19, 13)), "{name}");
+        assert!(
+            rm.meter().bytes_read() < full_read / 2,
+            "{name}: roi_read={} full_read={full_read}",
+            rm.meter().bytes_read()
+        );
+        let too_tight = ResourceBudget {
+            max_bytes_read: rm.meter().bytes_read() - 1,
+            ..ResourceBudget::default()
+        };
+        assert!(decode_camera_raw_roi_source(&SliceSource::new(&raf), small, &too_tight).is_err());
+
+        // Cross-block / cross-strip & arbitrary 6x6 phase shifts.
+        for rect in [(0, 0, 7, 5), (1, 1, 20, 15), (2, 5, 35, 19), (5, 3, 67, 45)] {
+            let r = decode_camera_raw_roi_source(&SliceSource::new(&raf), rect, &budget).unwrap();
+            assert_roi_matches(&full, w, &r, rect);
+            assert_eq!(r.xtrans_pattern(), Some(xp.shifted(rect.0, rect.1)));
+        }
+        for bad in [
+            (0, 0, 0, 4),
+            (0, 0, 4, 0),
+            (70, 0, 4, 4),
+            (u32::MAX, 0, 1, 1),
+        ] {
+            assert!(decode_camera_raw_roi_source(&SliceSource::new(&raf), bad, &budget).is_err());
+        }
+    }
+
+    // 2. Embedded JPEG APP1 EXIF + FUJIFILM MakerNote (without reading 64 KiB trailing body).
+    let mut mn = b"FUJIFILM".to_vec();
+    mn.extend_from_slice(&0u32.to_le_bytes());
+    let (mn_ifd, mn_next) = append_ifd(
+        &mut mn,
+        &[
+            t_ascii(0x0010, "FX-2026-0099"),
+            t_short(0x1400, 3, false),
+            t_short(0x1403, 400, false),
+            t_rationals(0x1404, &[(16, 1)], false),
+            t_rationals(0x1405, &[(55, 1)], false),
+            t_rationals(0x1406, &[(28, 10)], false),
+            t_rationals(0x1407, &[(28, 10)], false),
+            t_short(0x140B, 200, false),
+            t_shorts(0xF00A, &[512, 512, 512, 512], false),
+            t_shorts(0xF00E, &[256, 512, 384], false),
+        ],
+        false,
+        0,
+    );
+    set_u32(&mut mn, 8, mn_ifd, false);
+    let jpg = build_fuji_jpeg_with_exif(
+        &[
+            t_ascii(271, "FUJIFILM"),
+            t_short(274, 6, false),
+            t_long(50717, 15800, false),
+            t_longs(50719, &[2, 3], false),
+            t_longs(50720, &[60, 40], false),
+        ],
+        &[t_short(0xA001, 2, false)],
+        Some(&mn),
+        65_536,
+    );
+    let raf_exif = build_raf(RafSpec {
+        model: "X-T5",
+        compression: 2,
+        jpeg: &jpg,
+        tlvs: &[
+            (0x0100, raf_hw(h as u16, w as u16)),
+            (0x0131, raf_xtrans_tlv(xp)),
+        ],
+        cfa: &comp_direct,
+        pad_before_cfa: 0,
+    });
+    let em = MeteredSource::new(SliceSource::new(&raf_exif));
+    let edec = decode_camera_raw_source(&em, &budget).unwrap();
+    assert!(
+        em.meter().bytes_read() < 16_384,
+        "read {} bytes (should skip 64 KiB JPEG body)",
+        em.meter().bytes_read()
+    );
+    assert_eq!(edec.metadata.orientation, Some(6));
+    assert_eq!(edec.metadata.color_space, Some(2));
+    assert_eq!(edec.metadata.white_level, Some([15800.0; 4]));
+    assert_eq!(edec.metadata.black_level, Some([512.0; 4]));
+    assert_eq!(edec.metadata.default_crop, Some([2, 3, 60, 40]));
+    assert_eq!(edec.metadata.serial_number.as_deref(), Some("FX-2026-0099"));
+    assert_eq!(edec.metadata.dynamic_range, Some(400));
+    assert_eq!(edec.metadata.lens_info, Some([16.0, 55.0, 2.8, 2.8]));
+    let wb = edec.metadata.as_shot_neutral.unwrap();
+    assert!((wb[0] - 0.5).abs() < 1e-6 && wb[1] == 1.0 && (wb[2] - 2.0 / 3.0).abs() < 1e-6);
+
+    // Cyclic & truncated FUJIFILM MakerNote + tight max_metadata_bytes rejected.
+    let mut mn_cyc = mn.clone();
+    set_u32(&mut mn_cyc, mn_next, mn_ifd, false);
+    for bad_mn in [mn_cyc.as_slice(), b"FUJIFILM\x00\x00".as_slice()] {
+        let bj = build_fuji_jpeg_with_exif(&[], &[], Some(bad_mn), 0);
+        let br = build_raf(RafSpec {
+            model: "X-T5",
+            compression: 2,
+            jpeg: &bj,
+            tlvs: &[
+                (0x0100, raf_hw(h as u16, w as u16)),
+                (0x0131, raf_xtrans_tlv(xp)),
+            ],
+            cfa: &comp_direct,
+            pad_before_cfa: 0,
+        });
+        assert!(decode_camera_raw(&br, &budget).is_err());
+    }
+    let tiny_meta = ResourceBudget {
+        max_metadata_bytes: 128,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        decode_camera_raw(&raf_exif, &tiny_meta),
+        Err(ImgError::BudgetExceeded { .. })
+    ));
+
+    // 3. Parallel compressed RAF decode (single-strip multi-block & multi-strip 65000).
+    for (comp, cfa) in [
+        (2u32, comp_direct.clone()),
+        (
+            0,
+            build_multi_strip_tiff(false, (w, h, 12), 14, 65000, &comp_strips, vec![]),
+        ),
+    ] {
+        let raf = build_raf(RafSpec {
+            model: "X-T5",
+            compression: comp,
+            jpeg: &[],
+            tlvs: &[
+                (0x0100, raf_hw(h as u16, w as u16)),
+                (0x0131, raf_xtrans_tlv(xp)),
+            ],
+            cfa: &cfa,
+            pad_before_cfa: 0,
+        });
+        let max_batch = AtomicUsize::new(0);
+        let exec = |bands: &mut [&mut [u16]], task: &RawBandTask<'_>| -> ImgResult<()> {
+            max_batch.fetch_max(bands.len(), Ordering::Relaxed);
+            for (i, b) in bands.iter_mut().enumerate() {
+                task(i, b)?;
+            }
+            Ok(())
+        };
+        let p = decode_camera_raw_source_with_bands(
+            &SliceSource::new(&raf),
+            &budget,
+            true,
+            4,
+            Some(&exec),
+        )
+        .unwrap();
+        assert_eq!(p.mosaic.samples, full);
+        assert!(max_batch.load(Ordering::Relaxed) >= 2);
+        let ctx = ImgContext::new(budget.clone())
+            .unwrap()
+            .with_simd_enabled(true);
+        assert_eq!(
+            ctx.decode_camera_raw_source_with(&SliceSource::new(&raf), &SequentialExecutor)
+                .unwrap()
+                .mosaic
+                .samples,
+            full
+        );
+        #[cfg(feature = "parallel")]
+        {
+            let rx = libimg::RayonExecutor::new(4).unwrap();
+            assert_eq!(
+                ctx.decode_camera_raw_source_with(&SliceSource::new(&raf), &rx)
+                    .unwrap()
+                    .mosaic
+                    .samples,
+                full
+            );
+        }
+    }
+
+    // 4. raf_to_dng & raf_to_dng_with_options (X-Trans + Bayer + ActiveArea + rejections).
+    for dng_bytes in [
+        raf_to_dng(&raf_exif, &budget).unwrap(),
+        raf_to_dng_with_options(&raf_exif, &DngWriteOptions::default(), &budget).unwrap(),
+        raf_to_dng_with_options(
+            &raf_exif,
+            &DngWriteOptions {
+                compression: DngCompression::Deflate,
+                tiff_predictor: 2,
+                tile_size: Some((24, 16)),
+                simd_enabled: true,
+                ..DngWriteOptions::default()
+            },
+            &budget,
+        )
+        .unwrap(),
+    ] {
+        let d = decode_dng(&dng_bytes, &budget).unwrap();
+        assert_eq!(d.metadata.cfa_pattern, CfaPattern::XTrans6x6);
+        assert_eq!(d.mosaic.xtrans_pattern(), Some(xp));
+        assert_eq!(d.mosaic.samples, full);
+        assert_eq!(d.metadata.orientation, Some(6));
+        assert_eq!(d.metadata.default_crop, Some([2, 3, 60, 40]));
+        assert_eq!(d.metadata.white_level, Some([15800.0; 4]));
+        assert_eq!(d.metadata.black_level, Some([512.0; 4]));
+        let dev = decode_and_develop_dng(&dng_bytes, None, &budget, true).unwrap();
+        assert_eq!((dev.0.width, dev.0.height), (w, h));
+    }
+    // X-Trans with odd ActiveArea shifts CFAPattern and swaps G1/G2 black_level.
+    let aa_tiff = build_multi_strip_tiff(
+        false,
+        (w, h, 12),
+        14,
+        65000,
+        &comp_strips,
+        vec![
+            t_longs(50829, &[3, 5, 45, 65], false),
+            t_shorts(50714, &[100, 200, 300, 400], false),
+        ],
+    );
+    let raf_aa = build_raf(RafSpec {
+        model: "X-T5",
+        compression: 0,
+        jpeg: &[],
+        tlvs: &[
+            (0x0100, raf_hw(h as u16, w as u16)),
+            (0x0131, raf_xtrans_tlv(xp)),
+        ],
+        cfa: &aa_tiff,
+        pad_before_cfa: 0,
+    });
+    let d_aa = decode_dng(&raf_to_dng(&raf_aa, &budget).unwrap(), &budget).unwrap();
+    assert_eq!(d_aa.mosaic.xtrans_pattern(), Some(xp.shifted(5, 3)));
+    assert_eq!(
+        d_aa.metadata.black_level,
+        Some([100.0, 300.0, 200.0, 400.0])
+    );
+    assert_roi_matches(&full, w, &d_aa.mosaic, (5, 3, 60, 42));
+    // Bayer RAF -> DNG.
+    let b_comp = encode_fuji_0x4953_strip(&full, (w, h, 18), 14, CfaPattern::Rggb, None, 0);
+    let raf_b = build_raf(RafSpec {
+        model: "GFX100",
+        compression: 2,
+        jpeg: &[],
+        tlvs: &[(0x0100, raf_hw(h as u16, w as u16))],
+        cfa: &b_comp,
+        pad_before_cfa: 0,
+    });
+    let d_b = decode_dng(&raf_to_dng(&raf_b, &budget).unwrap(), &budget).unwrap();
+    assert_eq!(d_b.metadata.cfa_pattern, CfaPattern::Rggb);
+    assert_eq!(d_b.mosaic.samples, full);
+    // Rejections: non-RAF, lossy point_transform, xtrans_pattern mismatch, tight max_live_bytes.
+    let tiny_nef = build_nef_with_mn(4, 4, &[10u16; 16], &[], vec![]);
+    assert!(raf_to_dng(&tiny_nef, &budget).is_err());
+    let lossy = DngWriteOptions {
+        compression: DngCompression::LosslessJpeg,
+        ljpeg_point_transform: 1,
+        ..DngWriteOptions::default()
+    };
+    assert!(raf_to_dng_with_options(&raf_exif, &lossy, &budget).is_err());
+    let mut bad_raw = edec.clone();
+    bad_raw.metadata.xtrans_pattern = Some(xp.shifted(1, 0));
+    assert!(raw_to_dng_with_options(&bad_raw, &DngWriteOptions::default()).is_err());
+    let tight_enc = ResourceBudget {
+        max_live_bytes: (w * h * 2 + 1024) as u64,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        raf_to_dng_with_options(&raf_exif, &DngWriteOptions::default(), &tight_enc),
+        Err(ImgError::BudgetExceeded { .. })
+    ));
+}
+
+#[test]
+fn xtrans_demosaic_simd_and_parallel_bit_exact() {
+    use libimg_raw::{
+        RawF32BandTask, demosaic_xtrans, demosaic_xtrans_with_bands, develop_raw,
+        develop_raw_with_simd,
+    };
+
+    let budget = ResourceBudget::default();
+    let bits_of =
+        |v: &[[f32; 4]]| -> Vec<[u32; 4]> { v.iter().map(|p| p.map(f32::to_bits)).collect() };
+    for (w, h, shift) in [
+        (1u32, 1u32, (0, 0)),
+        (3, 3, (1, 2)),
+        (6, 6, (0, 0)),
+        (7, 7, (5, 4)),
+        (13, 11, (2, 3)),
+        (65, 43, (3, 1)),
+        (120, 72, (0, 0)),
+    ] {
+        let xp = XTransPattern::STANDARD.shifted(shift.0, shift.1);
+        let mut samples = make_ramp(w, h, 14, (u64::from(w) << 16) | u64::from(h));
+        for (i, s) in samples.iter_mut().enumerate() {
+            if i % 19 == 0 {
+                *s = 0;
+            } else if i % 23 == 0 {
+                *s = 16383;
+            }
+        }
+        let mos =
+            RawMosaicBuffer::new_xtrans(w, h, xp, BitDepth::new(14).unwrap(), samples).unwrap();
+        for alg in [
+            DemosaicAlgorithm::XTransDirectional,
+            DemosaicAlgorithm::XTransBilinear,
+        ] {
+            let base = bits_of(&demosaic_xtrans(&mos, alg, &budget).unwrap());
+            let simd1 =
+                bits_of(&demosaic_xtrans_with_bands(&mos, alg, &budget, true, 1, None).unwrap());
+            assert_eq!(base, simd1, "{w}x{h} {alg:?} simd1");
+
+            let max_batch = AtomicUsize::new(0);
+            let exec = |bands: &mut [&mut [f32]], task: &RawF32BandTask<'_>| -> ImgResult<()> {
+                max_batch.fetch_max(bands.len(), Ordering::Relaxed);
+                for (i, b) in bands.iter_mut().enumerate() {
+                    task(i, b)?;
+                }
+                Ok(())
+            };
+            for simd in [false, true] {
+                let par = bits_of(
+                    &demosaic_xtrans_with_bands(&mos, alg, &budget, simd, 4, Some(&exec)).unwrap(),
+                );
+                assert_eq!(base, par, "{w}x{h} {alg:?} par simd={simd}");
+            }
+            if h >= 43 {
+                assert!(max_batch.load(Ordering::Relaxed) >= 2, "{w}x{h} {alg:?}");
+            }
+            let ctx = ImgContext::new(budget.clone())
+                .unwrap()
+                .with_simd_enabled(true);
+            assert_eq!(
+                base,
+                bits_of(
+                    &ctx.demosaic_xtrans_with(&mos, alg, &SequentialExecutor)
+                        .unwrap()
+                )
+            );
+            #[cfg(feature = "parallel")]
+            {
+                let rx = libimg::RayonExecutor::new(4).unwrap();
+                assert_eq!(
+                    base,
+                    bits_of(&ctx.demosaic_xtrans_with(&mos, alg, &rx).unwrap())
+                );
+            }
+        }
+        let params = DevelopParams {
+            algorithm: DemosaicAlgorithm::XTransDirectional,
+            black_level: [64.0, 65.0, 66.0, 67.0],
+            white_level: [16383.0; 4],
+            as_shot_neutral: [0.5, 1.0, 0.7],
+            ..DevelopParams::default()
+        };
+        assert_eq!(
+            develop_raw(&mos, &params, &budget).unwrap().2,
+            develop_raw_with_simd(&mos, &params, &budget, true)
+                .unwrap()
+                .2,
+            "develop {w}x{h}"
+        );
+    }
+    let bayer = RawMosaicBuffer::new(
+        4,
+        4,
+        CfaPattern::Rggb,
+        BitDepth::new(14).unwrap(),
+        vec![0; 16],
+    )
+    .unwrap();
+    assert!(
+        demosaic_xtrans_with_bands(
+            &bayer,
+            DemosaicAlgorithm::XTransDirectional,
+            &budget,
+            true,
+            2,
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn nef_tiled_and_stripped_roi_parallel_and_to_dng() {
+    use libimg_raw::{nef_to_dng, nef_to_dng_with_options};
+
+    let budget = ResourceBudget::default();
+    // Non-tile-multiple dimensions (4x4 grid of 16x16 tiles, partial right/bottom edge tiles).
+    let (w, h, tw, th) = (58u32, 54u32, 16u32, 16u32);
+    let full14 = make_ramp(w, h, 14, 0x9E_F001);
+    let full12: Vec<u16> = full14.iter().map(|v| v & 0xFFF).collect();
+    let vpred = [[100u16, 200], [300, 400]];
+    let vpred_i = [[100i32, 200], [300, 400]];
+    let dht = canonical_5bit_dht_segment();
+    let curve: Vec<u16> = (0..4096u16).map(|i| (i * 3).min(4095)).collect();
+    let curve_tag = build_nef_curve(0x44, 0x00, vpred, Some(&curve), false);
+    let expected_curved: Vec<u16> = full12.iter().map(|&v| curve[v as usize]).collect();
+
+    let (t_uncomp, _) = build_tiled_nef(&full14, (w, h, tw, th), 14, 1, vec![], |t, _, _| {
+        t.iter().flat_map(|v| v.to_le_bytes()).collect()
+    });
+    let (t_pack12, _) = build_tiled_nef(&full12, (w, h, tw, th), 12, 32769, vec![], |t, a, b| {
+        pack_bayer_samples(a, b, 12, t, RawPackFormat::Packed12Le)
+    });
+    let (t_pack14_34713, _) = build_tiled_nef(
+        &full14,
+        (w, h, tw, th),
+        14,
+        34713,
+        vec![t_short(0x0093, 5, false)],
+        |t, a, b| pack_bayer_samples(a, b, 14, t, RawPackFormat::Packed14Le),
+    );
+    let (t_lj7, _) = build_tiled_nef(&full14, (w, h, tw, th), 14, 7, vec![], |t, a, b| {
+        encode_ljpeg(t, a, b, 14, 2)
+    });
+    let (t_lj34713, _) = build_tiled_nef(&full14, (w, h, tw, th), 14, 34713, vec![], |t, a, b| {
+        encode_ljpeg(t, a, b, 14, 2)
+    });
+    let (t_dpcm, _) = build_tiled_nef(
+        &full12,
+        (w, h, tw, th),
+        12,
+        34713,
+        vec![t_undef(0x0096, &curve_tag), t_undef(347, &dht)],
+        |t, a, b| encode_nef_vpred_dpcm(t, a as usize, b as usize, vpred_i),
+    );
+
+    // Stripped 34713 DPCM+curve & LJPEG (4 strips of 16 rows, last 6 rows).
+    type StripEnc<'a> = dyn Fn(&[u16], u32, u32) -> Vec<u8> + 'a;
+    let mk_strips = |src: &[u16], f: &StripEnc<'_>| -> Vec<Vec<u8>> {
+        (0..4u32)
+            .map(|i| {
+                let y0 = i * 16;
+                let rows = (h - y0).min(16);
+                f(&src[(y0 * w) as usize..((y0 + rows) * w) as usize], w, rows)
+            })
+            .collect()
+    };
+    let s_dpcm = build_multi_strip_tiff(
+        false,
+        (w, h, 16),
+        12,
+        34713,
+        &mk_strips(&full12, &|s, a, b| {
+            encode_nef_vpred_dpcm(s, a as usize, b as usize, vpred_i)
+        }),
+        vec![
+            t_ascii(271, "NIKON CORPORATION"),
+            t_ascii(272, "NIKON Z6"),
+            t_undef(0x0096, &curve_tag),
+            t_undef(347, &dht),
+        ],
+    );
+    let s_lj34713 = build_multi_strip_tiff(
+        false,
+        (w, h, 16),
+        14,
+        34713,
+        &mk_strips(&full14, &|s, a, b| encode_ljpeg(s, a, b, 14, 2)),
+        vec![t_ascii(271, "NIKON CORPORATION"), t_ascii(272, "NIKON Z6")],
+    );
+    // Single-row tiled 34713 (exercises in-place slot parallel path).
+    let (t_1row, _) = build_tiled_nef(
+        &full12[..(58 * 16)],
+        (58, 16, 16, 16),
+        12,
+        34713,
+        vec![t_undef(0x0096, &curve_tag), t_undef(347, &dht)],
+        |t, a, b| encode_nef_vpred_dpcm(t, a as usize, b as usize, vpred_i),
+    );
+
+    let cases: [(&str, &[u8], &[u16], bool); 8] = [
+        ("t_uncomp", &t_uncomp, &full14, true),
+        ("t_pack12", &t_pack12, &full12, true),
+        ("t_pack14_34713", &t_pack14_34713, &full14, true),
+        ("t_lj7", &t_lj7, &full14, true),
+        ("t_lj34713", &t_lj34713, &full14, true),
+        ("t_dpcm", &t_dpcm, &expected_curved, true),
+        ("s_dpcm", &s_dpcm, &expected_curved, false),
+        ("s_lj34713", &s_lj34713, &full14, false),
+    ];
+    for (name, nef, want, tiled) in cases {
+        let fm = MeteredSource::new(SliceSource::new(nef));
+        let dec = decode_camera_raw_source(&fm, &budget).unwrap();
+        assert_eq!(dec.metadata.format, CameraRawFormat::Nef, "{name}");
+        assert_eq!(dec.mosaic.samples, want, "{name}");
+        if tiled {
+            assert_eq!(dec.mosaic.capabilities.seek_tier, SeekTier::TierATile2D);
+            assert_eq!(dec.mosaic.capabilities.tile_grid, Some((4, 4)));
+            assert!(dec.mosaic.capabilities.supports_roi);
+        }
+        let full_read = fm.meter().bytes_read();
+        let small = (17u32, 19u32, 9u32, 7u32);
+        let rm = MeteredSource::new(SliceSource::new(nef));
+        let roi = decode_camera_raw_roi_source(&rm, small, &budget).unwrap();
+        assert_roi_matches(want, w, &roi, small);
+        assert_eq!(
+            roi.pattern().unwrap(),
+            shift_bayer_pattern(CfaPattern::Rggb, 17, 19).unwrap()
+        );
+        assert!(
+            rm.meter().bytes_read() < full_read,
+            "{name}: roi_read={} full_read={full_read}",
+            rm.meter().bytes_read()
+        );
+        if !name.contains("dpcm") {
+            assert!(
+                rm.meter().bytes_read() < full_read / 2,
+                "{name}: roi_read={} full_read={full_read}",
+                rm.meter().bytes_read()
+            );
+        }
+        let too_tight = ResourceBudget {
+            max_bytes_read: rm.meter().bytes_read() - 1,
+            ..ResourceBudget::default()
+        };
+        assert!(decode_camera_raw_roi_source(&SliceSource::new(nef), small, &too_tight).is_err());
+        for rect in [
+            (0, 0, 8, 8),
+            (1, 0, 20, 18),
+            (0, 1, 19, 17),
+            (47, 45, 11, 9),
+        ] {
+            let r = decode_camera_raw_roi_source(&SliceSource::new(nef), rect, &budget).unwrap();
+            assert_roi_matches(want, w, &r, rect);
+            assert_eq!(
+                r.pattern().unwrap(),
+                shift_bayer_pattern(CfaPattern::Rggb, rect.0, rect.1).unwrap()
+            );
+        }
+        // Parallel decode parity.
+        let max_batch = AtomicUsize::new(0);
+        let exec = |bands: &mut [&mut [u16]], task: &RawBandTask<'_>| -> ImgResult<()> {
+            max_batch.fetch_max(bands.len(), Ordering::Relaxed);
+            for (i, b) in bands.iter_mut().enumerate() {
+                task(i, b)?;
+            }
+            Ok(())
+        };
+        let par = decode_camera_raw_source_with_bands(
+            &SliceSource::new(nef),
+            &budget,
+            true,
+            4,
+            Some(&exec),
+        )
+        .unwrap();
+        assert_eq!(par.mosaic.samples, want, "{name}");
+        assert!(max_batch.load(Ordering::Relaxed) >= 2, "{name}");
+        #[cfg(feature = "parallel")]
+        {
+            let ctx = ImgContext::new(budget.clone())
+                .unwrap()
+                .with_simd_enabled(true);
+            let rx = libimg::RayonExecutor::new(4).unwrap();
+            assert_eq!(
+                ctx.decode_camera_raw_source_with(&SliceSource::new(nef), &rx)
+                    .unwrap()
+                    .mosaic
+                    .samples,
+                want,
+                "{name}"
+            );
+        }
+    }
+    let ctx = ImgContext::new(budget.clone())
+        .unwrap()
+        .with_simd_enabled(true);
+    let r1_seq = ctx
+        .decode_camera_raw_source_with(&SliceSource::new(&t_1row), &SequentialExecutor)
+        .unwrap();
+    assert_eq!(r1_seq.mosaic.samples, &expected_curved[..(58 * 16)]);
+    #[cfg(feature = "parallel")]
+    {
+        let rx = libimg::RayonExecutor::new(4).unwrap();
+        assert_eq!(
+            ctx.decode_camera_raw_source_with(&SliceSource::new(&t_1row), &rx)
+                .unwrap()
+                .mosaic
+                .samples,
+            r1_seq.mosaic.samples
+        );
+    }
+
+    // 16-bit 34713 DPCM exercising SSSS=16 (-32768) and SSSS=15 (+32767) slow/fast fallback.
+    let ext_px = [32768u16, 0, 0, 32767, 65535, 32767, 32767, 0];
+    let ext_vp = [[65535u16, 32768], [32768, 0]];
+    let ext_curve = build_nef_curve(0x46, 0x00, ext_vp, None, false);
+    let ext_stream = encode_nef_vpred_dpcm(&ext_px, 4, 2, [[65535, 32768], [32768, 0]]);
+    let ext_nef = build_multi_strip_tiff(
+        false,
+        (4, 2, 2),
+        16,
+        34713,
+        &[ext_stream],
+        vec![
+            t_ascii(271, "NIKON CORPORATION"),
+            t_undef(0x0096, &ext_curve),
+            t_undef(347, &dht),
+        ],
+    );
+    assert_eq!(
+        decode_camera_raw(&ext_nef, &budget).unwrap().mosaic.samples,
+        ext_px
+    );
+
+    // nef_to_dng & nef_to_dng_with_options (linearized DPCM + MakerNote metadata + rejections).
+    let d_dpcm = decode_dng(&nef_to_dng(&t_dpcm, &budget).unwrap(), &budget).unwrap();
+    assert_eq!(d_dpcm.mosaic.samples, expected_curved);
+    assert_eq!(d_dpcm.metadata.make.as_deref(), Some("NIKON CORPORATION"));
+    assert_eq!(d_dpcm.metadata.model.as_deref(), Some("NIKON Z8"));
+    let mn = build_nikon_type3_makernote(
+        &[
+            t_rationals(
+                0x000C,
+                &[(512, 256), (384, 256), (256, 256), (256, 256)],
+                false,
+            ),
+            t_shorts(0x003D, &[600, 601, 602, 603], false),
+            t_shorts(0x0045, &[1, 16, 16, 10, 8, 2, 4], false),
+        ],
+        false,
+    );
+    let s16 = make_ramp(16, 16, 14, 42);
+    let nef_meta = build_nef_with_mn(16, 16, &s16, &mn, vec![t_short(274, 3, false)]);
+    for bytes in [
+        nef_to_dng(&nef_meta, &budget).unwrap(),
+        nef_to_dng_with_options(
+            &nef_meta,
+            &DngWriteOptions {
+                compression: DngCompression::Deflate,
+                tiff_predictor: 2,
+                tile_size: Some((8, 8)),
+                simd_enabled: true,
+                ..DngWriteOptions::default()
+            },
+            &budget,
+        )
+        .unwrap(),
+    ] {
+        let d = decode_dng(&bytes, &budget).unwrap();
+        assert_eq!(d.mosaic.samples, s16);
+        assert_eq!(d.metadata.default_crop, Some([2, 4, 10, 8]));
+        assert_eq!(d.metadata.orientation, Some(3));
+        assert_eq!(d.metadata.black_level, Some([600.0, 601.0, 602.0, 603.0]));
+    }
+    assert!(nef_to_dng(b"FUJIFILMCCD-RAW 0201", &budget).is_err());
+    let lossy = DngWriteOptions {
+        compression: DngCompression::LosslessJpeg,
+        ljpeg_point_transform: 1,
+        ..DngWriteOptions::default()
+    };
+    assert!(nef_to_dng_with_options(&nef_meta, &lossy, &budget).is_err());
+    let tight = ResourceBudget {
+        max_live_bytes: (w * h * 2 + 2048) as u64,
+        ..ResourceBudget::default()
+    };
+    assert!(matches!(
+        nef_to_dng_with_options(&t_uncomp, &DngWriteOptions::default(), &tight),
+        Err(ImgError::BudgetExceeded { .. })
+    ));
+}
+
+#[test]
+fn nef_makernote_extended_tags_and_adversarial() {
+    let budget = ResourceBudget::default();
+    let s16 = make_ramp(16, 16, 14, 99);
+
+    // Chained 2-IFD Nikon Type-3 MakerNote in both LE and BE.
+    for be in [false, true] {
+        let mut tiff = new_tiff_header(be, 42);
+        let (ifd1, next1) = append_ifd(
+            &mut tiff,
+            &[
+                t_rationals(
+                    0x000C,
+                    &[(512, 256), (512, 256), (256, 256), (256, 256)],
+                    be,
+                ),
+                t_undef(0x000D, &[0x04, 0x01, 0x06, 0x00]), // ProgramShift, not WB
+                t_ascii(0x001D, "3012345"),
+                t_short(0x001E, 2, be),
+                t_shorts(0x003D, &[600, 600, 600, 600], be),
+                t_shorts(0x0045, &[1, 16, 16, 12, 10, 2, 3], be),
+            ],
+            be,
+            0,
+        );
+        let (ifd2, _) = append_ifd(
+            &mut tiff,
+            &[
+                t_rationals(0x0084, &[(24, 1), (70, 1), (28, 10), (40, 10)], be),
+                t_shorts(0x008C, &[0, 64, 192, 255], be),
+                t_srationals(
+                    50721,
+                    &[
+                        (8000, 10000),
+                        (1000, 10000),
+                        (1000, 10000),
+                        (1000, 10000),
+                        (8000, 10000),
+                        (1000, 10000),
+                        (1000, 10000),
+                        (1000, 10000),
+                        (8000, 10000),
+                    ],
+                    be,
+                ),
+            ],
+            be,
+            0,
+        );
+        set_u32(&mut tiff, 4, ifd1, be);
+        set_u32(&mut tiff, next1, ifd2, be);
+        let mut mn = b"Nikon\0\x02\x10\x00\x00".to_vec();
+        mn.extend_from_slice(&tiff);
+        let dec =
+            decode_camera_raw(&build_nef_with_mn(16, 16, &s16, &mn, vec![]), &budget).unwrap();
+        let m = &dec.metadata;
+        assert_eq!(m.serial_number.as_deref(), Some("3012345"));
+        assert_eq!(m.color_space, Some(2));
+        assert_eq!(m.black_level, Some([600.0; 4]));
+        assert_eq!(m.as_shot_neutral, Some([0.5, 1.0, 0.5]));
+        assert_eq!(m.default_crop, Some([2, 3, 12, 10]));
+        assert_eq!(m.lens_info, Some([24.0, 70.0, 2.8, 4.0]));
+        assert_eq!(m.contrast_curve.as_deref(), Some(&[0u16, 64, 192, 255][..]));
+        assert!(m.color_matrix_1.is_some());
+    }
+
+    // 0x000D alone does NOT populate WB; unknown ColorSpace -> None; all-zero CropHiSpeed -> None;
+    // UNDEFINED ContrastCurve; ColorBalance 0100/0102/0103 & encrypted 0209 -> None.
+    let mn_misc = build_nikon_type3_makernote(
+        &[
+            t_undef(0x000D, &[1, 2, 3, 4]),
+            t_short(0x001E, 99, false),
+            t_shorts(0x0045, &[0, 16, 16, 0, 0, 0, 0], false),
+            t_undef(0x008C, &[10, 20, 30]),
+            t_undef(0x0097, b"0209encrypted_blob_ignored"),
+        ],
+        false,
+    );
+    let dm = decode_camera_raw(&build_nef_with_mn(16, 16, &s16, &mn_misc, vec![]), &budget)
+        .unwrap()
+        .metadata;
+    assert_eq!(dm.as_shot_neutral, None);
+    assert_eq!(dm.color_space, None);
+    assert_eq!(dm.default_crop, None);
+    assert_eq!(dm.contrast_curve.as_deref(), Some(&[10u16, 20, 30][..]));
+
+    for (ver, off, vals) in [
+        (b"0100", 72usize, [512u16, 1024, 256, 256]), // R, B, G1, G2
+        (b"0102", 10, [512, 256, 256, 1024]),         // R, G1, G2, B
+        (b"0103", 20, [512, 256, 1024, 256]),         // R, G1, B, G2
+    ] {
+        let mut cb = vec![0u8; off + 8];
+        cb[..4].copy_from_slice(ver);
+        for (i, v) in vals.iter().enumerate() {
+            cb[off + i * 2..off + i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        let mn = build_nikon_type3_makernote(&[t_undef(0x0097, &cb)], false);
+        let d = decode_camera_raw(&build_nef_with_mn(16, 16, &s16, &mn, vec![]), &budget).unwrap();
+        assert_eq!(d.metadata.as_shot_neutral, Some([0.5, 1.0, 0.25]));
+        // Truncated known version rejected.
+        let mn_trunc = build_nikon_type3_makernote(&[t_undef(0x0097, &cb[..off + 4])], false);
+        assert!(
+            decode_camera_raw(&build_nef_with_mn(16, 16, &s16, &mn_trunc, vec![]), &budget)
+                .is_err()
+        );
+    }
+
+    // DNG 50719/50720 overrides valid CropHiSpeed, but OOB CropHiSpeed is still rejected!
+    let mn_crop_ok = build_nikon_type3_makernote(
+        &[t_shorts(0x0045, &[1, 16, 16, 12, 12, 2, 2], false)],
+        false,
+    );
+    let d_prec = decode_camera_raw(
+        &build_nef_with_mn(
+            16,
+            16,
+            &s16,
+            &mn_crop_ok,
+            vec![
+                t_longs(50719, &[1, 1], false),
+                t_longs(50720, &[8, 8], false),
+            ],
+        ),
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(d_prec.metadata.default_crop, Some([1, 1, 8, 8]));
+    let mn_crop_oob = build_nikon_type3_makernote(
+        &[t_shorts(0x0045, &[1, 32, 32, 12, 12, 8, 0], false)],
+        false,
+    );
+    assert!(
+        decode_camera_raw(
+            &build_nef_with_mn(
+                16,
+                16,
+                &s16,
+                &mn_crop_oob,
+                vec![
+                    t_longs(50719, &[1, 1], false),
+                    t_longs(50720, &[8, 8], false),
+                ],
+            ),
+            &budget,
+        )
+        .is_err()
+    );
+
+    // Adversarial MakerNote tags.
+    let bad_tags = vec![
+        t_shorts(0x0045, &[1, 16, 16, 8, 8, 0], false), // count 6 != 7
+        t_shorts(0x0045, &[1, 16, 16, 0, 8, 0, 0], false), // zero crop_w
+        t_shorts(0x0045, &[1, 10, 10, 8, 8, 4, 0], false), // exceeds orig_w
+        t_rationals(0x0084, &[(24, 1), (70, 1), (28, 10)], false), // count 3 != 4
+        t_rationals(0x0084, &[(70, 1), (24, 1), (28, 10), (28, 10)], false), // min > max
+        t_rationals(0x0084, &[(24, 0), (70, 1), (28, 10), (28, 10)], false), // zero denom
+        t_shorts(0x001E, &[1, 2], false),               // ColorSpace count 2
+        t_undef(0x008C, &[0u8; 4097]),                  // ContrastCurve > 4096
+        t_ascii(0x001D, &"A".repeat(129)),              // Serial > 128
+        t_undef(0x0097, &[0u8; 16_385]),                // ColorBalance > 16384
+        t_shorts(0x003D, &[0u16; 17], false),           // BlackLevel > 16
+        t_shorts(0x000C, &[1u16; 17], false),           // WB_RBLevels > 16
+    ];
+    for (idx, tag) in bad_tags.into_iter().enumerate() {
+        let mn = build_nikon_type3_makernote(&[tag], false);
+        assert!(
+            decode_camera_raw(&build_nef_with_mn(16, 16, &s16, &mn, vec![]), &budget).is_err(),
+            "bad_tag idx={idx}"
+        );
+    }
+
+    // Cyclic (self & 2-cycle), chain > 8, OOB next_ifd, and ifd_off = 0 MakerNotes.
+    let wrap_mn = |tiff: &[u8]| {
+        let mut mn = b"Nikon\0\x02\x10\x00\x00".to_vec();
+        mn.extend_from_slice(tiff);
+        mn
+    };
+    let mut self_cyc = new_tiff_header(false, 42);
+    let (o1, n1) = append_ifd(&mut self_cyc, &[], false, 0);
+    set_u32(&mut self_cyc, 4, o1, false);
+    set_u32(&mut self_cyc, n1, o1, false);
+    assert!(
+        decode_camera_raw(
+            &build_nef_with_mn(16, 16, &s16, &wrap_mn(&self_cyc), vec![]),
+            &budget
+        )
+        .is_err()
+    );
+    let mut two_cyc = new_tiff_header(false, 42);
+    let (a, na) = append_ifd(&mut two_cyc, &[], false, 0);
+    let (b, nb) = append_ifd(&mut two_cyc, &[], false, 0);
+    set_u32(&mut two_cyc, 4, a, false);
+    set_u32(&mut two_cyc, na, b, false);
+    set_u32(&mut two_cyc, nb, a, false);
+    assert!(
+        decode_camera_raw(
+            &build_nef_with_mn(16, 16, &s16, &wrap_mn(&two_cyc), vec![]),
+            &budget
+        )
+        .is_err()
+    );
+    let mut long_chain = new_tiff_header(false, 42);
+    let mut prev_next = 4usize;
+    for _ in 0..9 {
+        let (off, np) = append_ifd(&mut long_chain, &[], false, 0);
+        set_u32(&mut long_chain, prev_next, off, false);
+        prev_next = np;
+    }
+    assert!(
+        decode_camera_raw(
+            &build_nef_with_mn(16, 16, &s16, &wrap_mn(&long_chain), vec![]),
+            &budget
+        )
+        .is_err()
+    );
+    let mut oob_next = self_cyc.clone();
+    set_u32(&mut oob_next, n1, 0x1000, false);
+    assert!(
+        decode_camera_raw(
+            &build_nef_with_mn(16, 16, &s16, &wrap_mn(&oob_next), vec![]),
+            &budget
+        )
+        .is_err()
+    );
+    let zero_off = new_tiff_header(false, 42);
+    assert!(
+        decode_camera_raw(
+            &build_nef_with_mn(16, 16, &s16, &wrap_mn(&zero_off), vec![]),
+            &budget
+        )
+        .is_err()
+    );
+
+    // Tiled 34713 headerless -> UnsupportedFeature; truncated tile -> MalformedContainer;
+    // NEFCompression 8/13/14 -> UnsupportedFeature.
+    let (t_hdrless, _) = build_tiled_nef(&s16, (16, 16, 8, 8), 14, 34713, vec![], |_, _, _| {
+        vec![0x11, 0x22, 0x33, 0x44]
+    });
+    assert!(matches!(
+        decode_camera_raw(&t_hdrless, &budget),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+    let curve_tag = build_nef_curve(0x46, 0x00, [[0, 0], [0, 0]], None, false);
+    let dht = canonical_5bit_dht_segment();
+    let (t_trunc, _) = build_tiled_nef(
+        &s16,
+        (16, 16, 8, 8),
+        14,
+        34713,
+        vec![t_undef(0x0096, &curve_tag), t_undef(347, &dht)],
+        |_, _, _| vec![0x00],
+    );
+    assert!(matches!(
+        decode_camera_raw(&t_trunc, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    for code in [8u16, 13, 14] {
+        let mn = build_nikon_type3_makernote(&[t_short(0x0093, code, false)], false);
+        assert!(matches!(
+            decode_camera_raw(&build_nef_with_mn(16, 16, &s16, &mn, vec![]), &budget),
+            Err(ImgError::UnsupportedFeature { .. })
+        ));
+    }
 }

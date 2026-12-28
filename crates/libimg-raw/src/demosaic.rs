@@ -14,7 +14,7 @@ use crate::dng_opcodes::{
     DngOpcodeLists, MAX_OPCODE_SAMPLE, OpcodeImage, apply_opcode_list_rgba_f32_with_simd,
     apply_opcode_list_with_simd,
 };
-use crate::formats::CameraRawMetadata;
+use crate::formats::{CameraRawMetadata, RawF32BandExecutor};
 use crate::smartraw::{
     SmartRawOptions, denoise_cfa_plane, denoise_chroma_rgba_f32, recover_highlights_rgba_f32,
 };
@@ -154,13 +154,14 @@ impl DevelopParams {
         } else {
             ((1u32 << meta.bit_depth.bits().min(16)) - 1) as f32
         };
+        let level_fallback = fallback.filter(|_| meta.sample_format == DngSampleFormat::Uint);
         let black_level = meta
             .black_level
-            .or_else(|| fallback.map(|p| p.black_level))
+            .or_else(|| level_fallback.map(|p| p.black_level))
             .unwrap_or([0.0; 4]);
         let white_level = meta
             .white_level
-            .or_else(|| fallback.map(|p| p.white_level))
+            .or_else(|| level_fallback.map(|p| p.white_level))
             .unwrap_or([default_white; 4]);
         let color_matrix_1 = meta
             .color_matrix_1
@@ -175,7 +176,7 @@ impl DevelopParams {
             .or_else(|| fallback.map(|p| p.as_shot_neutral))
             .unwrap_or([1.0, 1.0, 1.0]);
         let params = Self {
-            algorithm: DemosaicAlgorithm::MalvarHeCutler,
+            algorithm: DemosaicAlgorithm::default_for_pattern(meta.cfa_pattern),
             black_level,
             white_level,
             as_shot_neutral,
@@ -317,6 +318,20 @@ pub fn demosaic_xtrans(
     algorithm: DemosaicAlgorithm,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<[f32; 4]>> {
+    demosaic_xtrans_with_bands(mosaic, algorithm, budget, false, 1, None)
+}
+
+/// Same as [`demosaic_xtrans`], with explicit runtime SIMD opt-in (when `libimg-raw` is compiled
+/// with `feature = "simd"`) and optional budget-capped parallel row-band dispatch through
+/// `executor`. Output is deterministic and bit-exact with [`demosaic_xtrans`].
+pub fn demosaic_xtrans_with_bands(
+    mosaic: &RawMosaicBuffer,
+    algorithm: DemosaicAlgorithm,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    max_workers: usize,
+    executor: Option<&RawF32BandExecutor<'_>>,
+) -> ImgResult<Vec<[f32; 4]>> {
     let pattern = mosaic.pattern()?;
     if pattern != CfaPattern::XTrans6x6 {
         return Err(ImgError::unsupported(
@@ -324,7 +339,14 @@ pub fn demosaic_xtrans(
             None,
         ));
     }
-    demosaic_cfa(mosaic, algorithm, budget)
+    demosaic_cfa_inner(
+        mosaic,
+        algorithm,
+        budget,
+        simd_enabled,
+        max_workers.max(1),
+        executor,
+    )
 }
 
 /// Demosaic a 2×2 Bayer or 6×6 X-Trans [`RawMosaicBuffer`] directly into linear sensor-space
@@ -333,6 +355,17 @@ pub fn demosaic_cfa(
     mosaic: &RawMosaicBuffer,
     algorithm: DemosaicAlgorithm,
     budget: &ResourceBudget,
+) -> ImgResult<Vec<[f32; 4]>> {
+    demosaic_cfa_inner(mosaic, algorithm, budget, false, 1, None)
+}
+
+fn demosaic_cfa_inner(
+    mosaic: &RawMosaicBuffer,
+    algorithm: DemosaicAlgorithm,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    max_workers: usize,
+    executor: Option<&RawF32BandExecutor<'_>>,
 ) -> ImgResult<Vec<[f32; 4]>> {
     budget.validate()?;
     let w = mosaic.width();
@@ -371,15 +404,37 @@ pub fn demosaic_cfa(
     }
 
     let mut out = vec![[0.0f32, 0.0, 0.0, 1.0]; expected_px];
-    demosaic_normalized_plane(
-        &norm,
-        w as usize,
-        h as usize,
-        pattern,
-        mosaic.xtrans_pattern(),
-        algorithm,
-        &mut out,
-    )?;
+    if pattern == CfaPattern::XTrans6x6 {
+        let xp = mosaic.xtrans_pattern().unwrap_or(XTransPattern::STANDARD);
+        let avail_scratch = budget
+            .max_live_bytes
+            .min(budget.max_total_bytes)
+            .saturating_sub(total_live);
+        demosaic_xtrans_plane(
+            &norm,
+            w as usize,
+            h as usize,
+            &xp,
+            algorithm,
+            XTransExec {
+                simd_enabled,
+                max_workers,
+                avail_scratch,
+                executor,
+            },
+            &mut out,
+        )?;
+    } else {
+        demosaic_normalized_plane(
+            &norm,
+            w as usize,
+            h as usize,
+            pattern,
+            mosaic.xtrans_pattern(),
+            algorithm,
+            &mut out,
+        )?;
+    }
     Ok(out)
 }
 
@@ -520,15 +575,37 @@ pub fn develop_raw_pixels_with_simd(
     }
 
     let mut out = try_alloc_vec_filled(expected_px, [0.0f32, 0.0, 0.0, 1.0], budget)?;
-    demosaic_normalized_plane(
-        &norm,
-        w_usize,
-        h_usize,
-        pattern,
-        xtrans,
-        params.algorithm,
-        &mut out,
-    )?;
+    if pattern == CfaPattern::XTrans6x6 {
+        let xp = xtrans.unwrap_or(XTransPattern::STANDARD);
+        let avail_scratch = budget
+            .max_live_bytes
+            .min(budget.max_total_bytes)
+            .saturating_sub(total_live);
+        demosaic_xtrans_plane(
+            &norm,
+            w_usize,
+            h_usize,
+            &xp,
+            params.algorithm,
+            XTransExec {
+                simd_enabled,
+                max_workers: 1,
+                avail_scratch,
+                executor: None,
+            },
+            &mut out,
+        )?;
+    } else {
+        demosaic_normalized_plane(
+            &norm,
+            w_usize,
+            h_usize,
+            pattern,
+            xtrans,
+            params.algorithm,
+            &mut out,
+        )?;
+    }
 
     for px in &mut out {
         // Exact neutral preservation: camera_wb_to_linear_srgb maps [1, 1, 1] -> [1, 1, 1]
@@ -1128,15 +1205,40 @@ fn develop_normalized_cfa_pixels(
 
     // 5. Demosaic into WB-linear camera RGBA f32 and release the CFA plane.
     let mut out = try_alloc_vec_filled(w_usize * h_usize, [0.0f32, 0.0, 0.0, 1.0], budget)?;
-    demosaic_normalized_plane(
-        &norm,
-        w_usize,
-        h_usize,
-        pattern,
-        xtrans,
-        params.algorithm,
-        &mut out,
-    )?;
+    if pattern == CfaPattern::XTrans6x6 {
+        let xp = xtrans.unwrap_or(XTransPattern::STANDARD);
+        let live_now = (w_usize as u64)
+            .saturating_mul(h_usize as u64)
+            .saturating_mul(20);
+        let avail_scratch = budget
+            .max_live_bytes
+            .min(budget.max_total_bytes)
+            .saturating_sub(live_now);
+        demosaic_xtrans_plane(
+            &norm,
+            w_usize,
+            h_usize,
+            &xp,
+            params.algorithm,
+            XTransExec {
+                simd_enabled: extras.simd_enabled,
+                max_workers: 1,
+                avail_scratch,
+                executor: None,
+            },
+            &mut out,
+        )?;
+    } else {
+        demosaic_normalized_plane(
+            &norm,
+            w_usize,
+            h_usize,
+            pattern,
+            xtrans,
+            params.algorithm,
+            &mut out,
+        )?;
+    }
     drop(norm);
 
     finish_developed_rgba_pixels(w, h, out, params, coeffs, extras, budget)
@@ -2518,6 +2620,187 @@ fn xtrans_idw_sample(
     plane[y * w + x]
 }
 
+#[derive(Clone, Copy)]
+struct XTransExec<'a> {
+    simd_enabled: bool,
+    max_workers: usize,
+    avail_scratch: u64,
+    executor: Option<&'a RawF32BandExecutor<'a>>,
+}
+
+const XTRANS_EPS_SQ: f64 = 1e-8;
+const XTRANS_CHROMA_EPS_SQ: f64 = 1e-6;
+const XTRANS_RING_ROWS: usize = 5;
+const XTRANS_MIN_ROWS_PER_BAND: usize = 16;
+const XTRANS_DIRS: [(isize, isize, f64); 4] = [
+    (1, 0, 1.0),
+    (0, 1, 1.0),
+    (1, 1, std::f64::consts::SQRT_2),
+    (1, -1, std::f64::consts::SQRT_2),
+];
+
+#[derive(Clone, Copy)]
+struct XTransGreenPhase {
+    native: u8,
+    n_dirs: u8,
+    dirs: [[f64; 5]; 4],
+    dir_offs: [[isize; 4]; 4],
+}
+
+#[derive(Clone, Copy)]
+struct XTransChromaPhase {
+    len: u8,
+    dy: [i8; 24],
+    dx: [i8; 24],
+    d2: [u8; 24],
+    p_off: [isize; 24],
+}
+
+struct XTransStencil {
+    green: [XTransGreenPhase; 36],
+    chroma: [[XTransChromaPhase; 2]; 36],
+}
+
+impl XTransStencil {
+    fn build(xtrans: &XTransPattern, w: usize) -> Self {
+        let wi = w as isize;
+        let mut green = [XTransGreenPhase {
+            native: 1,
+            n_dirs: 0,
+            dirs: [[0.0; 5]; 4],
+            dir_offs: [[0; 4]; 4],
+        }; 36];
+        let mut chroma = [[XTransChromaPhase {
+            len: 0,
+            dy: [0; 24],
+            dx: [0; 24],
+            d2: [0; 24],
+            p_off: [0; 24],
+        }; 2]; 36];
+
+        let find_phase = |px: usize, py: usize, dx: isize, dy: isize, ch: usize, max_s: isize| {
+            for step in 1..=max_s {
+                let nx = (px as isize + 6 + dx * step) as usize % 6;
+                let ny = (py as isize + 6 + dy * step) as usize % 6;
+                if xtrans.rgb_index_at(nx, ny) == ch {
+                    return Some((step as f64, dy * step * wi + dx * step));
+                }
+            }
+            None
+        };
+
+        for py in 0..6usize {
+            for px in 0..6usize {
+                let slot = py * 6 + px;
+                let native = xtrans.rgb_index_at(px, py);
+                green[slot].native = native as u8;
+                if native != 1 {
+                    let mut n = 0usize;
+                    for &(dx, dy, step_len) in &XTRANS_DIRS {
+                        let (Some((s_neg, o_neg)), Some((s_pos, o_pos))) = (
+                            find_phase(px, py, -dx, -dy, 1, 2),
+                            find_phase(px, py, dx, dy, 1, 2),
+                        ) else {
+                            continue;
+                        };
+                        let span = s_neg + s_pos;
+                        let (cn_step, o_cn) = match find_phase(px, py, -dx, -dy, native, 3) {
+                            Some((sc, off)) => (sc * step_len, off),
+                            None => (0.0, 0),
+                        };
+                        let (cp_step, o_cp) = match find_phase(px, py, dx, dy, native, 3) {
+                            Some((sc, off)) => (sc * step_len, off),
+                            None => (0.0, 0),
+                        };
+                        green[slot].dirs[n] = [
+                            s_neg / span,
+                            span * step_len,
+                            0.5 * span * step_len,
+                            cn_step,
+                            cp_step,
+                        ];
+                        green[slot].dir_offs[n] = [o_neg, o_pos, o_cn, o_cp];
+                        n += 1;
+                    }
+                    green[slot].n_dirs = n as u8;
+                }
+                for (ci, ch) in [0usize, 2usize].into_iter().enumerate() {
+                    if ch == native {
+                        continue;
+                    }
+                    let cp = &mut chroma[slot][ci];
+                    let mut n = 0usize;
+                    for dy in -2isize..=2 {
+                        let ny = (py as isize + 6 + dy) as usize % 6;
+                        for dx in -2isize..=2 {
+                            let nx = (px as isize + 6 + dx) as usize % 6;
+                            if xtrans.rgb_index_at(nx, ny) != ch {
+                                continue;
+                            }
+                            cp.dy[n] = dy as i8;
+                            cp.dx[n] = dx as i8;
+                            cp.d2[n] = (dx * dx + dy * dy) as u8;
+                            cp.p_off[n] = dy * wi + dx;
+                            n += 1;
+                        }
+                    }
+                    cp.len = n as u8;
+                }
+            }
+        }
+        Self { green, chroma }
+    }
+}
+
+fn split_f32_row_bands(
+    mut flat: &mut [f32],
+    row_floats: usize,
+    h: usize,
+    n_bands: usize,
+) -> (Vec<(usize, usize)>, Vec<&mut [f32]>) {
+    let mut ranges = Vec::with_capacity(n_bands);
+    let mut bands = Vec::with_capacity(n_bands);
+    let base_h = h / n_bands;
+    let rem = h % n_bands;
+    let mut y0 = 0usize;
+    for b in 0..n_bands {
+        let bh = base_h + usize::from(b < rem);
+        let (head, tail) = flat.split_at_mut(bh * row_floats);
+        ranges.push((y0, y0 + bh));
+        bands.push(head);
+        flat = tail;
+        y0 += bh;
+    }
+    (ranges, bands)
+}
+
+fn demosaic_xtrans_bilinear_band(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    xtrans: &XTransPattern,
+    y0: usize,
+    y1: usize,
+    band: &mut [f32],
+) {
+    for y in y0..y1 {
+        let row_out = &mut band[(y - y0) * w * 4..(y - y0 + 1) * w * 4];
+        for x in 0..w {
+            let idx = y * w + x;
+            let native = xtrans.rgb_index_at(x, y);
+            let dst = &mut row_out[x * 4..x * 4 + 4];
+            for (ch, slot) in dst[..3].iter_mut().enumerate() {
+                *slot = if ch == native {
+                    plane[idx]
+                } else {
+                    xtrans_idw_sample(plane, w, h, xtrans, x, y, ch)
+                };
+            }
+            dst[3] = 1.0;
+        }
+    }
+}
+
 fn demosaic_xtrans_bilinear(
     plane: &[f32],
     w: usize,
@@ -2525,40 +2808,24 @@ fn demosaic_xtrans_bilinear(
     xtrans: &XTransPattern,
     out: &mut [[f32; 4]],
 ) {
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let native = xtrans.rgb_index_at(x, y);
-            let mut rgb = [0.0f32; 3];
-            for (ch, dst) in rgb.iter_mut().enumerate() {
-                *dst = if ch == native {
-                    plane[idx]
-                } else {
-                    xtrans_idw_sample(plane, w, h, xtrans, x, y, ch)
-                };
-            }
-            out[idx] = [rgb[0], rgb[1], rgb[2], 1.0];
-        }
-    }
+    demosaic_xtrans_bilinear_band(plane, w, h, xtrans, 0, h, out.as_flattened_mut());
 }
 
-fn demosaic_xtrans_directional(
+#[inline]
+fn xtrans_green_pixel(
     plane: &[f32],
     w: usize,
     h: usize,
     xtrans: &XTransPattern,
-    out: &mut [[f32; 4]],
-) {
-    const EPS_SQ: f64 = 1e-8;
-    const CHROMA_EPS_SQ: f64 = 1e-6;
-    const DIRS: [(isize, isize, f64); 4] = [
-        (1, 0, 1.0),
-        (0, 1, 1.0),
-        (1, 1, std::f64::consts::SQRT_2),
-        (1, -1, std::f64::consts::SQRT_2),
-    ];
-
-    let find_along = |x: usize, y: usize, dx: isize, dy: isize, ch: usize, max_step: isize| {
+    x: usize,
+    y: usize,
+) -> f32 {
+    let native = xtrans.rgb_index_at(x, y);
+    let raw = plane[y * w + x];
+    if native == 1 {
+        return raw;
+    }
+    let find_along = |dx: isize, dy: isize, ch: usize, max_step: isize| {
         for step in 1..=max_step {
             let nx = x as isize + dx * step;
             let ny = y as isize + dy * step;
@@ -2572,90 +2839,554 @@ fn demosaic_xtrans_directional(
         }
         None
     };
+    let c = f64::from(raw);
+    let mut acc = WeightedAcc::default();
+    for &(dx, dy, step_len) in &XTRANS_DIRS {
+        let (Some((s_neg, g_neg)), Some((s_pos, g_pos))) =
+            (find_along(-dx, -dy, 1, 2), find_along(dx, dy, 1, 2))
+        else {
+            continue;
+        };
+        let span = s_neg + s_pos;
+        let g_est = lerp_exact(g_neg, g_pos, s_neg / span);
+        let mut grad = (g_pos - g_neg).abs() / (span * step_len);
+        if let Some((sc, cn)) = find_along(-dx, -dy, native, 3) {
+            grad += 0.5 * (c - cn).abs() / (sc * step_len);
+        }
+        if let Some((sc, cp)) = find_along(dx, dy, native, 3) {
+            grad += 0.5 * (c - cp).abs() / (sc * step_len);
+        }
+        let dist_penalty = 0.5 * span * step_len;
+        let weight = 1.0 / (dist_penalty * (grad * grad + XTRANS_EPS_SQ));
+        acc.push(g_est, weight);
+    }
+    acc.finish()
+        .unwrap_or_else(|| xtrans_idw_sample(plane, w, h, xtrans, x, y, 1))
+}
 
-    // Pass 1: directional green reconstruction into `out[*][1]`.
+#[inline]
+fn xtrans_green_stencil_pixel(plane: &[f32], idx: usize, gp: &XTransGreenPhase) -> Option<f32> {
+    let c = f64::from(plane[idx]);
+    let mut acc = WeightedAcc::default();
+    let n = usize::from(gp.n_dirs);
+    for di in 0..n {
+        let [t, span_step, dist_penalty, cn_step, cp_step] = gp.dirs[di];
+        let o = gp.dir_offs[di];
+        let g_neg = f64::from(plane[idx.wrapping_add_signed(o[0])]);
+        let g_pos = f64::from(plane[idx.wrapping_add_signed(o[1])]);
+        let g_est = lerp_exact(g_neg, g_pos, t);
+        let mut grad = (g_pos - g_neg).abs() / span_step;
+        if cn_step != 0.0 {
+            let cn = f64::from(plane[idx.wrapping_add_signed(o[2])]);
+            grad += 0.5 * (c - cn).abs() / cn_step;
+        }
+        if cp_step != 0.0 {
+            let cp = f64::from(plane[idx.wrapping_add_signed(o[3])]);
+            grad += 0.5 * (c - cp).abs() / cp_step;
+        }
+        let weight = 1.0 / (dist_penalty * (grad * grad + XTRANS_EPS_SQ));
+        acc.push(g_est, weight);
+    }
+    acc.finish()
+}
+
+#[inline]
+fn xtrans_chroma_pixel<G: Fn(usize, usize) -> f32>(
+    plane: &[f32],
+    dims: (usize, usize),
+    xtrans: &XTransPattern,
+    pos: (usize, usize),
+    ch: usize,
+    g_c_f32: f32,
+    green_at: G,
+) -> f32 {
+    let (w, h) = dims;
+    let (x, y) = pos;
+    let g_c = f64::from(g_c_f32);
+    for radius in [2usize, 5usize] {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(h);
+        let x0 = x.saturating_sub(radius);
+        let x1 = (x + radius + 1).min(w);
+        let mut acc = WeightedAcc::default();
+        for ny in y0..y1 {
+            let dy = ny.abs_diff(y);
+            for nx in x0..x1 {
+                if xtrans.rgb_index_at(nx, ny) != ch {
+                    continue;
+                }
+                let dx = nx.abs_diff(x);
+                let d2 = (dx * dx + dy * dy) as f64;
+                let c_n = f64::from(plane[ny * w + nx]);
+                let g_n = f64::from(green_at(nx, ny));
+                let g_diff = (g_c - g_n).abs();
+                let est = rcd_chroma_est(c_n, g_n, g_c);
+                let weight = 1.0 / (d2 * (g_diff * g_diff + XTRANS_CHROMA_EPS_SQ));
+                acc.push(est, weight);
+            }
+        }
+        if let Some(v) = acc.finish() {
+            return v;
+        }
+    }
+    g_c_f32
+}
+
+fn xtrans_fill_green_row(
+    plane: &[f32],
+    dims: (usize, usize),
+    xtrans: &XTransPattern,
+    stencil: &XTransStencil,
+    y: usize,
+    simd_enabled: bool,
+    dst: &mut [f32],
+) {
+    let (w, h) = dims;
+    if y < 3 || y + 3 >= h || w < 7 {
+        for (x, slot) in dst.iter_mut().enumerate() {
+            *slot = xtrans_green_pixel(plane, w, h, xtrans, x, y);
+        }
+        return;
+    }
+    for (x, slot) in dst[..3].iter_mut().enumerate() {
+        *slot = xtrans_green_pixel(plane, w, h, xtrans, x, y);
+    }
+    for (x, slot) in dst.iter_mut().enumerate().take(w).skip(w - 3) {
+        *slot = xtrans_green_pixel(plane, w, h, xtrans, x, y);
+    }
+    let row_off = y * w;
+    let py = y % 6;
+    let x_end = w - 3;
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        for phase in 0..6usize {
+            let x0 = 3 + phase;
+            if x0 >= x_end {
+                break;
+            }
+            let count = (x_end - 1 - x0) / 6 + 1;
+            let gp = &stencil.green[py * 6 + (x0 % 6)];
+            if gp.native == 1 {
+                for i in 0..count {
+                    let x = x0 + i * 6;
+                    dst[x] = plane[row_off + x];
+                }
+            } else {
+                let n = usize::from(gp.n_dirs);
+                let ok = n > 0
+                    && libimg_simd::xtrans_green_phase_f32(
+                        plane,
+                        row_off + x0,
+                        count,
+                        &gp.dirs[..n],
+                        &gp.dir_offs[..n],
+                        &mut dst[x0..],
+                        6,
+                    );
+                if !ok {
+                    for i in 0..count {
+                        let x = x0 + i * 6;
+                        dst[x] = xtrans_green_pixel(plane, w, h, xtrans, x, y);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = simd_enabled;
+
+    let mut px = 3usize;
+    for (x, slot) in dst[3..x_end].iter_mut().enumerate() {
+        let x = x + 3;
+        let idx = row_off + x;
+        let gp = &stencil.green[py * 6 + px];
+        *slot = if gp.native == 1 {
+            plane[idx]
+        } else {
+            xtrans_green_stencil_pixel(plane, idx, gp)
+                .unwrap_or_else(|| xtrans_idw_sample(plane, w, h, xtrans, x, y, 1))
+        };
+        px += 1;
+        if px == 6 {
+            px = 0;
+        }
+    }
+}
+
+fn xtrans_directional_band_ring(
+    plane: &[f32],
+    dims: (usize, usize),
+    xtrans: &XTransPattern,
+    stencil: &XTransStencil,
+    y_range: (usize, usize),
+    simd_enabled: bool,
+    band: &mut [f32],
+) {
+    let (w, h) = dims;
+    let (y0, y1) = y_range;
+    if y0 >= y1 {
+        return;
+    }
+    let mut ring = vec![0.0f32; XTRANS_RING_ROWS * w];
+    let init_lo = y0.saturating_sub(2);
+    let init_hi = (y0 + 2).min(h - 1);
+    for ry in init_lo..=init_hi {
+        let s = (ry % XTRANS_RING_ROWS) * w;
+        xtrans_fill_green_row(
+            plane,
+            dims,
+            xtrans,
+            stencil,
+            ry,
+            simd_enabled,
+            &mut ring[s..s + w],
+        );
+    }
+    let mut filled_hi = init_hi;
+
+    for y in y0..y1 {
+        let need_hi = (y + 2).min(h - 1);
+        while filled_hi < need_hi {
+            filled_hi += 1;
+            let s = (filled_hi % XTRANS_RING_ROWS) * w;
+            xtrans_fill_green_row(
+                plane,
+                dims,
+                xtrans,
+                stencil,
+                filled_hi,
+                simd_enabled,
+                &mut ring[s..s + w],
+            );
+        }
+        let row_out = &mut band[(y - y0) * w * 4..(y - y0 + 1) * w * 4];
+        let row_off = y * w;
+        let g_row_off = (y % XTRANS_RING_ROWS) * w;
+        let ring_lo = y.saturating_sub(2);
+        let ring_hi = need_hi;
+        let green_at = |nx: usize, ny: usize| -> f32 {
+            if ny >= ring_lo && ny <= ring_hi {
+                ring[(ny % XTRANS_RING_ROWS) * w + nx]
+            } else {
+                xtrans_green_pixel(plane, w, h, xtrans, nx, ny)
+            }
+        };
+        let fill_border_px = |x: usize, row_out: &mut [f32]| {
+            let native = xtrans.rgb_index_at(x, y);
+            let raw = plane[row_off + x];
+            let g_c = ring[g_row_off + x];
+            let r = if native == 0 {
+                raw
+            } else {
+                xtrans_chroma_pixel(plane, dims, xtrans, (x, y), 0, g_c, green_at)
+            };
+            let b = if native == 2 {
+                raw
+            } else {
+                xtrans_chroma_pixel(plane, dims, xtrans, (x, y), 2, g_c, green_at)
+            };
+            let dst = &mut row_out[x * 4..x * 4 + 4];
+            dst[0] = r;
+            dst[1] = g_c;
+            dst[2] = b;
+            dst[3] = 1.0;
+        };
+
+        if y < 2 || y + 2 >= h || w < 5 {
+            for x in 0..w {
+                fill_border_px(x, row_out);
+            }
+            continue;
+        }
+        fill_border_px(0, row_out);
+        fill_border_px(1, row_out);
+        fill_border_px(w - 2, row_out);
+        fill_border_px(w - 1, row_out);
+
+        let py = y % 6;
+        let x_end = w - 2;
+        let mut ring_row_base = [0usize; 5];
+        for (k, slot) in ring_row_base.iter_mut().enumerate() {
+            *slot = ((y + k - 2) % XTRANS_RING_ROWS) * w;
+        }
+
+        #[cfg(feature = "simd")]
+        if simd_enabled {
+            for phase in 0..6usize {
+                let x0 = 2 + phase;
+                if x0 >= x_end {
+                    break;
+                }
+                let count = (x_end - 1 - x0) / 6 + 1;
+                let slot = py * 6 + (x0 % 6);
+                let native = usize::from(stencil.green[slot].native);
+                for i in 0..count {
+                    let x = x0 + i * 6;
+                    let dst = &mut row_out[x * 4..x * 4 + 4];
+                    dst[1] = ring[g_row_off + x];
+                    dst[3] = 1.0;
+                    if native != 1 {
+                        dst[native] = plane[row_off + x];
+                    }
+                }
+                for (ci, ch) in [0usize, 2usize].into_iter().enumerate() {
+                    if ch == native {
+                        continue;
+                    }
+                    let cp = &stencil.chroma[slot][ci];
+                    let n = usize::from(cp.len);
+                    let mut tap_offs = [[0isize; 2]; 24];
+                    let mut tap_d2 = [0.0_f64; 24];
+                    for ti in 0..n {
+                        let rb = ring_row_base[(isize::from(cp.dy[ti]) + 2) as usize] as isize;
+                        let go = rb - (g_row_off as isize) + isize::from(cp.dx[ti]);
+                        tap_offs[ti] = [cp.p_off[ti], go];
+                        tap_d2[ti] = f64::from(cp.d2[ti]);
+                    }
+                    let ok = n > 0
+                        && libimg_simd::xtrans_chroma_phase_f32(
+                            plane,
+                            &ring,
+                            &[row_off + x0, g_row_off + x0, count, 24],
+                            &tap_offs[..n],
+                            &tap_d2[..n],
+                            &mut row_out[x0 * 4 + ch..],
+                        );
+                    if !ok {
+                        for i in 0..count {
+                            let x = x0 + i * 6;
+                            row_out[x * 4 + ch] = xtrans_chroma_pixel(
+                                plane,
+                                dims,
+                                xtrans,
+                                (x, y),
+                                ch,
+                                ring[g_row_off + x],
+                                green_at,
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut px = 2usize;
+        for x in 2..x_end {
+            let slot = py * 6 + px;
+            let native = usize::from(stencil.green[slot].native);
+            let p_idx = row_off + x;
+            let raw = plane[p_idx];
+            let g_c_f32 = ring[g_row_off + x];
+            let g_c = f64::from(g_c_f32);
+            let dst = &mut row_out[x * 4..x * 4 + 4];
+            dst[1] = g_c_f32;
+            dst[3] = 1.0;
+            for (ci, ch) in [0usize, 2usize].into_iter().enumerate() {
+                if ch == native {
+                    dst[ch] = raw;
+                    continue;
+                }
+                let cp = &stencil.chroma[slot][ci];
+                let n = usize::from(cp.len);
+                let mut acc = WeightedAcc::default();
+                for ti in 0..n {
+                    let c_n = f64::from(plane[p_idx.wrapping_add_signed(cp.p_off[ti])]);
+                    let rb = ring_row_base[(isize::from(cp.dy[ti]) + 2) as usize];
+                    let g_n = f64::from(ring[rb + x.wrapping_add_signed(isize::from(cp.dx[ti]))]);
+                    let g_diff = (g_c - g_n).abs();
+                    let est = rcd_chroma_est(c_n, g_n, g_c);
+                    let weight =
+                        1.0 / (f64::from(cp.d2[ti]) * (g_diff * g_diff + XTRANS_CHROMA_EPS_SQ));
+                    acc.push(est, weight);
+                }
+                dst[ch] = acc.finish().unwrap_or_else(|| {
+                    xtrans_chroma_pixel(plane, dims, xtrans, (x, y), ch, g_c_f32, green_at)
+                });
+            }
+            px += 1;
+            if px == 6 {
+                px = 0;
+            }
+        }
+    }
+}
+
+fn demosaic_xtrans_plane(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    xtrans: &XTransPattern,
+    algorithm: DemosaicAlgorithm,
+    exec: XTransExec<'_>,
+    out: &mut [[f32; 4]],
+) -> ImgResult<()> {
+    match algorithm {
+        DemosaicAlgorithm::XTransBilinear => {
+            let max_bands = h.div_ceil(XTRANS_MIN_ROWS_PER_BAND).max(1);
+            let workers = if exec.executor.is_some() && exec.max_workers > 1 {
+                exec.max_workers.min(max_bands)
+            } else {
+                1
+            };
+            if workers > 1
+                && let Some(run) = exec.executor
+            {
+                let (ranges, mut bands) =
+                    split_f32_row_bands(out.as_flattened_mut(), w * 4, h, workers);
+                run(&mut bands, &|i, band| {
+                    let (y0, y1) = ranges[i];
+                    demosaic_xtrans_bilinear_band(plane, w, h, xtrans, y0, y1, band);
+                    Ok(())
+                })?;
+            } else {
+                demosaic_xtrans_bilinear(plane, w, h, xtrans, out);
+            }
+            Ok(())
+        }
+        DemosaicAlgorithm::XTransDirectional => {
+            let ring_bytes = (w as u64).saturating_mul((XTRANS_RING_ROWS * 4) as u64);
+            if w >= 7 && h >= 7 && ring_bytes > 0 && exec.avail_scratch >= ring_bytes {
+                let stencil = XTransStencil::build(xtrans, w);
+                let budget_cap =
+                    usize::try_from(exec.avail_scratch / ring_bytes).unwrap_or(usize::MAX);
+                let max_bands = h.div_ceil(XTRANS_MIN_ROWS_PER_BAND).max(1);
+                let workers = if exec.executor.is_some() && exec.max_workers > 1 {
+                    exec.max_workers.min(budget_cap).min(max_bands).max(1)
+                } else {
+                    1
+                };
+                if workers > 1
+                    && let Some(run) = exec.executor
+                {
+                    let (ranges, mut bands) =
+                        split_f32_row_bands(out.as_flattened_mut(), w * 4, h, workers);
+                    run(&mut bands, &|i, band| {
+                        xtrans_directional_band_ring(
+                            plane,
+                            (w, h),
+                            xtrans,
+                            &stencil,
+                            ranges[i],
+                            exec.simd_enabled,
+                            band,
+                        );
+                        Ok(())
+                    })?;
+                } else {
+                    xtrans_directional_band_ring(
+                        plane,
+                        (w, h),
+                        xtrans,
+                        &stencil,
+                        (0, h),
+                        exec.simd_enabled,
+                        out.as_flattened_mut(),
+                    );
+                }
+            } else {
+                demosaic_xtrans_directional(plane, w, h, xtrans, out);
+            }
+            Ok(())
+        }
+        _ => Err(ImgError::unsupported(
+            format!("demosaic algorithm {algorithm:?} requires a 2x2 Bayer pattern"),
+            None,
+        )),
+    }
+}
+
+fn demosaic_xtrans_directional(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    xtrans: &XTransPattern,
+    out: &mut [[f32; 4]],
+) {
+    let use_stencil = w >= 7 && h >= 7;
+    let stencil = use_stencil.then(|| XTransStencil::build(xtrans, w));
+
+    // Pass 1: directional green reconstruction into `out[*][1]` (zero extra heap allocation).
     for y in 0..h {
+        let interior_y = use_stencil && y >= 3 && y + 3 < h;
+        let py = y % 6;
         for x in 0..w {
             let idx = y * w + x;
-            let native = xtrans.rgb_index_at(x, y);
             let raw = plane[idx];
-            if native == 1 {
-                out[idx] = [0.0, raw, 0.0, 1.0];
+            if interior_y
+                && x >= 3
+                && x + 3 < w
+                && let Some(st) = &stencil
+            {
+                let gp = &st.green[py * 6 + (x % 6)];
+                if gp.native == 1 {
+                    out[idx] = [0.0, raw, 0.0, 1.0];
+                } else {
+                    let g = xtrans_green_stencil_pixel(plane, idx, gp)
+                        .unwrap_or_else(|| xtrans_idw_sample(plane, w, h, xtrans, x, y, 1));
+                    out[idx] = if gp.native == 0 {
+                        [raw, g, 0.0, 1.0]
+                    } else {
+                        [0.0, g, raw, 1.0]
+                    };
+                }
                 continue;
             }
-            let c = f64::from(raw);
-            let mut acc = WeightedAcc::default();
-            for &(dx, dy, step_len) in &DIRS {
-                let (Some((s_neg, g_neg)), Some((s_pos, g_pos))) = (
-                    find_along(x, y, -dx, -dy, 1, 2),
-                    find_along(x, y, dx, dy, 1, 2),
-                ) else {
-                    continue;
-                };
-                let span = s_neg + s_pos;
-                let g_est = lerp_exact(g_neg, g_pos, s_neg / span);
-                let mut grad = (g_pos - g_neg).abs() / (span * step_len);
-                if let Some((sc, cn)) = find_along(x, y, -dx, -dy, native, 3) {
-                    grad += 0.5 * (c - cn).abs() / (sc * step_len);
-                }
-                if let Some((sc, cp)) = find_along(x, y, dx, dy, native, 3) {
-                    grad += 0.5 * (c - cp).abs() / (sc * step_len);
-                }
-                let dist_penalty = 0.5 * span * step_len;
-                let weight = 1.0 / (dist_penalty * (grad * grad + EPS_SQ));
-                acc.push(g_est, weight);
-            }
-            let g = acc
-                .finish()
-                .unwrap_or_else(|| xtrans_idw_sample(plane, w, h, xtrans, x, y, 1));
-            out[idx] = if native == 0 {
-                [raw, g, 0.0, 1.0]
+            let native = xtrans.rgb_index_at(x, y);
+            if native == 1 {
+                out[idx] = [0.0, raw, 0.0, 1.0];
             } else {
-                [0.0, g, raw, 1.0]
-            };
+                let g = xtrans_green_pixel(plane, w, h, xtrans, x, y);
+                out[idx] = if native == 0 {
+                    [raw, g, 0.0, 1.0]
+                } else {
+                    [0.0, g, raw, 1.0]
+                };
+            }
         }
     }
 
     // Pass 2: edge-aware ratio-corrected R and B using the complete green plane.
     for y in 0..h {
+        let interior_y = use_stencil && y >= 2 && y + 2 < h;
+        let py = y % 6;
         for x in 0..w {
             let idx = y * w + x;
             let native = xtrans.rgb_index_at(x, y);
-            let g_c = f64::from(out[idx][1]);
-            for ch in [0usize, 2usize] {
+            let g_c_f32 = out[idx][1];
+            let g_c = f64::from(g_c_f32);
+            for (ci, ch) in [0usize, 2usize].into_iter().enumerate() {
                 if ch == native {
                     continue;
                 }
-                let mut resolved = None;
-                for radius in [2usize, 5usize] {
-                    let y0 = y.saturating_sub(radius);
-                    let y1 = (y + radius + 1).min(h);
-                    let x0 = x.saturating_sub(radius);
-                    let x1 = (x + radius + 1).min(w);
+                if interior_y
+                    && x >= 2
+                    && x + 2 < w
+                    && let Some(st) = &stencil
+                {
+                    let cp = &st.chroma[py * 6 + (x % 6)][ci];
+                    let n = usize::from(cp.len);
                     let mut acc = WeightedAcc::default();
-                    for ny in y0..y1 {
-                        let dy = ny.abs_diff(y);
-                        for nx in x0..x1 {
-                            if xtrans.rgb_index_at(nx, ny) != ch {
-                                continue;
-                            }
-                            let dx = nx.abs_diff(x);
-                            let d2 = (dx * dx + dy * dy) as f64;
-                            let n_idx = ny * w + nx;
-                            let c_n = f64::from(plane[n_idx]);
-                            let g_n = f64::from(out[n_idx][1]);
-                            let g_diff = (g_c - g_n).abs();
-                            let est = rcd_chroma_est(c_n, g_n, g_c);
-                            let weight = 1.0 / (d2 * (g_diff * g_diff + CHROMA_EPS_SQ));
-                            acc.push(est, weight);
-                        }
+                    for ti in 0..n {
+                        let n_idx = idx.wrapping_add_signed(cp.p_off[ti]);
+                        let c_n = f64::from(plane[n_idx]);
+                        let g_n = f64::from(out[n_idx][1]);
+                        let g_diff = (g_c - g_n).abs();
+                        let est = rcd_chroma_est(c_n, g_n, g_c);
+                        let weight =
+                            1.0 / (f64::from(cp.d2[ti]) * (g_diff * g_diff + XTRANS_CHROMA_EPS_SQ));
+                        acc.push(est, weight);
                     }
                     if let Some(v) = acc.finish() {
-                        resolved = Some(v);
-                        break;
+                        out[idx][ch] = v;
+                        continue;
                     }
                 }
-                out[idx][ch] = resolved.unwrap_or(out[idx][1]);
+                out[idx][ch] =
+                    xtrans_chroma_pixel(plane, (w, h), xtrans, (x, y), ch, g_c_f32, |nx, ny| {
+                        out[ny * w + nx][1]
+                    });
             }
         }
     }

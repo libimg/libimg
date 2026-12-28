@@ -3190,3 +3190,178 @@ fn dng_vignette_and_gain_map_match_scalar_bit_exact() {
         }
     }
 }
+
+#[test]
+fn xtrans_green_and_chroma_phase_match_scalar_bit_exact() {
+    let w = 96usize;
+    let h = 9usize;
+    let wi = w as isize;
+    let s2 = std::f64::consts::SQRT_2;
+    let dirs = [
+        [0.5, 2.0, 1.0, 2.0, 3.0],
+        [1.0 / 3.0, 3.0, 1.5, 0.0, 2.0],
+        [0.5, 2.0 * s2, s2, 2.0 * s2, 0.0],
+        [2.0 / 3.0, 3.0 * s2, 1.5 * s2, 0.0, 0.0],
+    ];
+    let dir_offs = [
+        [-1, 1, -2, 3],
+        [-wi, 2 * wi, 0, 2 * wi],
+        [-wi - 1, wi + 1, -2 * wi - 2, 0],
+        [2 * wi - 2, -wi + 1, 0, 0],
+    ];
+    let tap_offs = [
+        [-2 * wi - 1, -2 * wi - 1],
+        [-wi, -wi],
+        [-wi + 2, -wi + 2],
+        [-1, -1],
+        [1, 1],
+        [wi - 1, wi - 1],
+        [2 * wi + 2, 2 * wi + 2],
+    ];
+    let tap_d2 = [5.0, 1.0, 5.0, 1.0, 1.0, 2.0, 8.0];
+
+    let mut plane = vec![0.0f32; w * h];
+    let mut green = vec![0.0f32; w * h];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    for i in 0..w * h {
+        plane[i] = next();
+        green[i] = if i % 11 == 0 {
+            0.25
+        } else if i % 17 == 0 {
+            0.0
+        } else {
+            next()
+        };
+    }
+
+    let specials = [
+        0.0f32,
+        -0.0,
+        f32::from_bits(1),
+        1e-7,
+        0.25,
+        1.0,
+        10.5,
+        f32::MAX,
+        -0.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let mut plane_sp = plane.clone();
+    let mut green_sp = green.clone();
+    for (k, &sv) in specials.iter().enumerate() {
+        plane_sp[4 * w + 3 + k * 6] = sv;
+        plane_sp[4 * w + 4 + (k % 9) * 6] = specials[(k + 3) % specials.len()];
+        green_sp[4 * w + 3 + k * 6] = specials[(k + 5) % specials.len()];
+    }
+    let plane_nan = vec![f32::NAN; w * h];
+
+    let start = 4 * w + 3;
+    for (tag, pl, gr) in [
+        ("normal", &plane, &green),
+        ("specials", &plane_sp, &green_sp),
+        ("all_nan", &plane_nan, &green),
+    ] {
+        for count in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 13, 14] {
+            for stride in [1usize, 6, 24] {
+                let out_len = if count == 0 {
+                    0
+                } else {
+                    (count - 1) * stride + 1
+                };
+                let sentinel = f32::from_bits(0xDEAD_BEEF);
+                let mut got = vec![sentinel; out_len];
+                let mut exp = vec![sentinel; out_len];
+                let ok_g = crate::xtrans_green_phase_f32(
+                    pl, start, count, &dirs, &dir_offs, &mut got, stride,
+                );
+                let ok_e = scalar::xtrans_green_phase_f32(
+                    pl, start, count, &dirs, &dir_offs, &mut exp, stride,
+                );
+                assert_eq!(ok_g, ok_e, "green ok {tag} count={count} stride={stride}");
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    exp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "green bits {tag} count={count} stride={stride}"
+                );
+
+                let mut got_c = vec![sentinel; out_len];
+                let mut exp_c = vec![sentinel; out_len];
+                let layout = [start, start, count, stride];
+                let ok_cg =
+                    crate::xtrans_chroma_phase_f32(pl, gr, &layout, &tap_offs, &tap_d2, &mut got_c);
+                let ok_ce = scalar::xtrans_chroma_phase_f32(
+                    pl, gr, &layout, &tap_offs, &tap_d2, &mut exp_c,
+                );
+                assert_eq!(
+                    ok_cg, ok_ce,
+                    "chroma ok {tag} count={count} stride={stride}"
+                );
+                assert_eq!(
+                    got_c.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    exp_c.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "chroma bits {tag} count={count} stride={stride}"
+                );
+            }
+        }
+    }
+
+    // Out-of-bounds / mismatched / zero-stride inputs return false without panicking or writing.
+    let mut out = [1.25f32; 8];
+    assert!(!crate::xtrans_green_phase_f32(
+        &plane, 0, 2, &dirs, &dir_offs, &mut out, 1
+    ));
+    assert!(!crate::xtrans_green_phase_f32(
+        &plane, start, 2, &dirs, &dir_offs, &mut out, 0
+    ));
+    assert!(!crate::xtrans_green_phase_f32(
+        &plane,
+        start,
+        2,
+        &dirs[..1],
+        &dir_offs,
+        &mut out,
+        1
+    ));
+    assert!(!crate::xtrans_green_phase_f32(
+        &plane,
+        start,
+        2,
+        &dirs,
+        &dir_offs,
+        &mut out[..1],
+        1
+    ));
+    assert!(!crate::xtrans_chroma_phase_f32(
+        &plane,
+        &green,
+        &[0, 0, 2, 1],
+        &tap_offs,
+        &tap_d2,
+        &mut out
+    ));
+    assert!(!crate::xtrans_chroma_phase_f32(
+        &plane,
+        &green,
+        &[start, start, 2, 0],
+        &tap_offs,
+        &tap_d2,
+        &mut out
+    ));
+    assert!(!crate::xtrans_chroma_phase_f32(
+        &plane,
+        &green,
+        &[start, start, 2, 1],
+        &tap_offs[..1],
+        &tap_d2,
+        &mut out
+    ));
+    assert_eq!(out, [1.25f32; 8]);
+}

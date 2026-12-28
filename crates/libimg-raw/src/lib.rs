@@ -24,8 +24,8 @@ pub use dcp::{
 };
 pub use demosaic::{
     DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer, demosaic_cfa,
-    demosaic_xtrans, develop_raw, develop_raw_pixels, develop_raw_pixels_with_simd,
-    develop_raw_with_simd,
+    demosaic_xtrans, demosaic_xtrans_with_bands, develop_raw, develop_raw_pixels,
+    develop_raw_pixels_with_simd, develop_raw_with_simd,
 };
 pub use dng::{
     DngAnyImage, DngBandExecutors, DngCompression, DngEndianness, DngFloatMosaic, DngImage,
@@ -50,8 +50,9 @@ pub use formats::{
     decode_camera_raw, decode_camera_raw_roi_source, decode_camera_raw_source,
     decode_camera_raw_source_with_bands, decode_camera_raw_source_with_simd,
     decode_camera_raw_with_simd, has_non_tiff_camera_raw_magic, looks_like_camera_raw,
-    may_be_camera_raw_prefix, preflight_camera_raw_prefix, preflight_camera_raw_source,
-    raw_mosaic_to_dng, raw_to_dng_with_options, sniff_camera_raw,
+    may_be_camera_raw_prefix, nef_to_dng, nef_to_dng_with_options, preflight_camera_raw_prefix,
+    preflight_camera_raw_source, raf_to_dng, raf_to_dng_with_options, raw_mosaic_to_dng,
+    raw_to_dng_with_options, sniff_camera_raw,
 };
 pub use smartraw::{
     HighlightRecoveryMode, HighlightRecoveryParams, RawDenoiseParams, RawToneMap, SmartRawOptions,

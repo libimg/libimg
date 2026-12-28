@@ -1891,3 +1891,552 @@ fn dng_opcodes_gain_map_and_vignette_simd_bit_exact() {
         }
     }
 }
+
+#[test]
+fn m18_w3_wave2_carry_forwards() {
+    use libimg_raw::{
+        CameraProfile, DevelopParams, DngFloatMosaic, DngLinearBuffer, DngLinearSamples, DngOpcode,
+        DngPayload, DngSampleFormat, GainMapOpcode, OpcodeAreaSpec, OpcodeEntry, OpcodeFlags,
+        OpcodeImage, OpcodeList, OpcodePolicy, apply_opcode_list, apply_opcode_list_with_simd,
+        decode_dng_any, decode_dng_any_source, encode_dng_payload,
+    };
+
+    let budget = ResourceBudget::default();
+    let u16_le = |v: u16| v.to_le_bytes().to_vec();
+    let u16s_le = |vs: &[u16]| -> Vec<u8> { vs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let u32_le = |v: u32| v.to_le_bytes().to_vec();
+    let rats_le = |rs: &[(u32, u32)]| -> Vec<u8> {
+        rs.iter()
+            .flat_map(|&(n, d)| [n.to_le_bytes(), d.to_le_bytes()].concat())
+            .collect()
+    };
+
+    // P2-1: SampleFormat (339) and BitsPerSample (258) reject count != 1 && != spp BEFORE
+    // reading the tag payload, and non-uniform spp=3 errors do not dump full `{vals:?}`.
+    let strip_rgb = vec![0u8; 4 * 4 * 3 * 2];
+    let base_lin_tags = |extra: Vec<(u16, u16, u32, Vec<u8>)>| {
+        let mut t = vec![
+            (256, 4, 1, u32_le(4)),
+            (257, 4, 1, u32_le(4)),
+            (259, 3, 1, u16_le(1)),
+            (262, 3, 1, u16_le(34892)),
+            (277, 3, 1, u16_le(3)),
+            (278, 4, 1, u32_le(4)),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+        ];
+        t.extend(extra);
+        t
+    };
+    let huge_count = 1_000_000u32;
+    let huge_payload = vec![0u8; (huge_count as usize) * 2];
+    for bad_tag in [339u16, 258u16] {
+        let mut extra = vec![(bad_tag, 3, huge_count, huge_payload.clone())];
+        if bad_tag == 339 {
+            extra.push((258, 3, 1, u16_le(16)));
+        }
+        let dng = build_le_dng_with_tags(base_lin_tags(extra), &strip_rgb);
+        let metered = MeteredSource::new(SliceSource::new(&dng));
+        let err = decode_dng_any_source(&metered, &budget).unwrap_err();
+        assert!(
+            matches!(err, ImgError::MalformedContainer { .. }),
+            "{err:?}"
+        );
+        assert!(
+            metered.meter().bytes_read() < 4096,
+            "tag {bad_tag} read {} bytes before rejecting count",
+            metered.meter().bytes_read()
+        );
+        // Also count=2 for spp=3.
+        let mut extra2 = vec![(bad_tag, 3, 2, u16s_le(&[1, 1]))];
+        if bad_tag == 339 {
+            extra2.push((258, 3, 1, u16_le(16)));
+        }
+        let dng2 = build_le_dng_with_tags(base_lin_tags(extra2), &strip_rgb);
+        assert!(matches!(
+            decode_dng_any(&dng2, &budget),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+    }
+    let sf_mismatch = build_le_dng_with_tags(
+        base_lin_tags(vec![
+            (258, 3, 1, u16_le(16)),
+            (339, 3, 3, u16s_le(&[1, 3, 1])),
+        ]),
+        &strip_rgb,
+    );
+    let sf_msg = decode_dng_any(&sf_mismatch, &budget)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        sf_msg.contains("first=1, found=3") && !sf_msg.contains("[1, 3, 1]"),
+        "{sf_msg}"
+    );
+    let bps_mismatch = build_le_dng_with_tags(
+        base_lin_tags(vec![(258, 3, 3, u16s_le(&[16, 8, 16]))]),
+        &strip_rgb,
+    );
+    let bps_msg = decode_dng_any(&bps_mismatch, &budget)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bps_msg.contains("first=16, found=8") && !bps_msg.contains("[16, 8, 16]"),
+        "{bps_msg}"
+    );
+
+    // P2-2: DevelopParams::from_dng_metadata gates fallback black/white on Uint only.
+    let profile = CameraProfile {
+        id: "test_int".to_owned(),
+        make: "Test".to_owned(),
+        model: "Cam".to_owned(),
+        unique_camera_model: None,
+        cfa_pattern: CfaPattern::Rggb,
+        xtrans_pattern: None,
+        bit_depth: 14,
+        black_level: [512.0; 4],
+        white_level: [15360.0; 4],
+        as_shot_neutral: [0.5, 1.0, 0.75],
+        calibration_illuminant1: 21,
+        color_matrix_1: [[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8]],
+    };
+    let float_meta = DngMetadata {
+        sample_format: DngSampleFormat::IeeeFloat,
+        bit_depth: BitDepth::new(32).unwrap(),
+        black_level: None,
+        white_level: None,
+        as_shot_neutral: None,
+        color_matrix_1: None,
+        ..DngMetadata::default()
+    };
+    let fp = DevelopParams::from_dng_metadata(&float_meta, Some(&profile)).unwrap();
+    assert_eq!(fp.black_level, [0.0; 4]);
+    assert_eq!(fp.white_level, [1.0; 4]);
+    assert_eq!(fp.as_shot_neutral, profile.as_shot_neutral);
+    assert_eq!(fp.color_matrix_1, profile.color_matrix_1);
+    let uint_meta = DngMetadata {
+        sample_format: DngSampleFormat::Uint,
+        bit_depth: BitDepth::new(14).unwrap(),
+        black_level: None,
+        white_level: None,
+        ..DngMetadata::default()
+    };
+    let up = DevelopParams::from_dng_metadata(&uint_meta, Some(&profile)).unwrap();
+    assert_eq!(up.black_level, [512.0; 4]);
+    assert_eq!(up.white_level, [15360.0; 4]);
+
+    // P2-3: GainMap with huge col_pitch (0x8000_0000) and planes 2/3 applies gain to col 0 only.
+    for planes in [2u32, 3] {
+        let (w, h) = (4u32, 2u32);
+        let data = vec![0.25f32; (w * h * planes) as usize];
+        let gm = OpcodeList {
+            entries: vec![OpcodeEntry::new(
+                DngOpcode::GainMap(GainMapOpcode {
+                    area: OpcodeAreaSpec {
+                        top: 0,
+                        left: 1,
+                        bottom: h,
+                        right: w,
+                        plane: 0,
+                        planes,
+                        row_pitch: 1,
+                        col_pitch: 0x8000_0000,
+                    },
+                    map_points_v: 1,
+                    map_points_h: 1,
+                    map_spacing_v: 1.0,
+                    map_spacing_h: 1.0,
+                    map_origin_v: 0.0,
+                    map_origin_h: 0.0,
+                    map_planes: 1,
+                    gains: vec![2.0],
+                }),
+                OpcodeFlags::default(),
+            )],
+        };
+        let mut a = OpcodeImage::new(w, h, planes, data.clone()).unwrap();
+        let mut b = OpcodeImage::new(w, h, planes, data).unwrap();
+        apply_opcode_list(&mut a, &gm, OpcodePolicy::default(), &budget).unwrap();
+        apply_opcode_list_with_simd(&mut b, &gm, OpcodePolicy::default(), &budget, true).unwrap();
+        assert_eq!(f32_bits(&a.data), f32_bits(&b.data));
+        let p = planes as usize;
+        for y in 0..(h as usize) {
+            for x in 0..(w as usize) {
+                let want = if x == 1 { 0.5 } else { 0.25 };
+                for c in 0..p {
+                    assert_eq!(a.data[(y * (w as usize) + x) * p + c], want);
+                }
+            }
+        }
+    }
+
+    // P3-1: 3-ch LinearRaw masked_black_level[3] matches green (mean(1)), not blue (mean(2)).
+    let (lw, lh) = (4u32, 4u32);
+    let mut lin_px = vec![0u16; (lw * lh * 3) as usize];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let i = (y * 4 + x) * 3;
+            if y == 0 {
+                lin_px[i..i + 3].copy_from_slice(&[100, 200, 300]);
+            } else {
+                lin_px[i..i + 3].copy_from_slice(&[1000, 2000, 3000]);
+            }
+        }
+    }
+    let lin_buf = DngLinearBuffer {
+        width: lw,
+        height: lh,
+        channels: 3,
+        bit_depth: BitDepth::new(16).unwrap(),
+        sample_format: DngSampleFormat::Uint,
+        capabilities: dummy_caps(16),
+        samples: DngLinearSamples::U16(lin_px),
+    };
+    let lin_meta = DngMetadata {
+        width: lw,
+        height: lh,
+        is_linear_raw: true,
+        samples_per_pixel: 3,
+        bit_depth: BitDepth::new(16).unwrap(),
+        active_area: Some([1, 0, 4, 4]),
+        masked_areas: vec![[0, 0, 1, 4]],
+        ..DngMetadata::default()
+    };
+    let lin_dng = encode_dng_payload(
+        &DngPayload::Linear(lin_buf),
+        &lin_meta,
+        &DngWriteOptions::default(),
+        &budget,
+    )
+    .unwrap();
+    let lin_dec = decode_dng_any(&lin_dng, &budget).unwrap();
+    assert_eq!(
+        lin_dec.masked_black_level,
+        Some([100.0, 200.0, 300.0, 200.0])
+    );
+
+    // P3-2(a): IeeeFloat WhiteLevel = 5e-5 does not snap to 0; 1.0 stays exact.
+    let fm = DngFloatMosaic {
+        width: 8,
+        height: 8,
+        pattern: CfaPattern::Rggb,
+        bit_depth: BitDepth::new(32).unwrap(),
+        capabilities: dummy_caps(32),
+        samples: (0..64).map(|i| (i as f32) * 1e-6).collect(),
+    };
+    for wl in [5e-5_f32, 1.0_f32] {
+        let m = DngMetadata {
+            width: 8,
+            height: 8,
+            sample_format: DngSampleFormat::IeeeFloat,
+            bit_depth: BitDepth::new(32).unwrap(),
+            black_level: Some([0.0; 4]),
+            white_level: Some([wl; 4]),
+            ..DngMetadata::default()
+        };
+        let enc = encode_dng_payload(
+            &DngPayload::CfaF32(fm.clone()),
+            &m,
+            &DngWriteOptions::default(),
+            &budget,
+        )
+        .unwrap();
+        let dec = decode_dng_any(&enc, &budget).unwrap();
+        let got = dec.metadata.white_level.unwrap()[0];
+        assert!((got - wl).abs() <= 1e-9, "wl={wl} got={got}");
+    }
+
+    // P3-2(b): fractional RATIONAL DefaultCrop origin+size sum clamp (0.5 + 7.5 on 8x8).
+    let strip8 = vec![0u8; 8 * 8 * 2];
+    let mk_crop_dng = |orig: [(u32, u32); 2], sz: [(u32, u32); 2]| {
+        build_le_dng_with_tags(
+            vec![
+                (256, 4, 1, u32_le(8)),
+                (257, 4, 1, u32_le(8)),
+                (258, 3, 1, u16_le(16)),
+                (259, 3, 1, u16_le(1)),
+                (262, 3, 1, u16_le(32803)),
+                (278, 4, 1, u32_le(8)),
+                (33421, 3, 2, u16s_le(&[2, 2])),
+                (33422, 1, 4, vec![0, 1, 1, 2]),
+                (50706, 1, 4, vec![1, 4, 0, 0]),
+                (50719, 5, 2, rats_le(&orig)),
+                (50720, 5, 2, rats_le(&sz)),
+            ],
+            &strip8,
+        )
+    };
+    let c1 = decode_dng(&mk_crop_dng([(1, 2), (1, 2)], [(15, 2), (15, 2)]), &budget).unwrap();
+    assert_eq!(c1.metadata.default_crop, Some([1, 1, 7, 7]));
+    let c2 = decode_dng(&mk_crop_dng([(15, 2), (15, 2)], [(1, 2), (1, 2)]), &budget).unwrap();
+    assert_eq!(c2.metadata.default_crop, Some([7, 7, 1, 1]));
+    assert!(decode_dng(&mk_crop_dng([(1, 2), (0, 1)], [(8, 1), (8, 1)]), &budget).is_err());
+    assert!(decode_dng(&mk_crop_dng([(1, 0), (0, 1)], [(4, 1), (4, 1)]), &budget).is_err());
+
+    // P3-2(c): DngWriteOptions::simd_enabled is byte-identical to false for uint & float encode.
+    for bits in [8u8, 16] {
+        let mos = synth_mosaic(37, 13, CfaPattern::Rggb, bits);
+        let meta = synth_meta(37, 13, CfaPattern::Rggb, bits);
+        for endianness in [DngEndianness::Little, DngEndianness::Big] {
+            for pred in [1u16, 2] {
+                let mk = |simd_enabled| DngWriteOptions {
+                    compression: DngCompression::Deflate,
+                    tiff_predictor: pred,
+                    endianness,
+                    simd_enabled,
+                    ..DngWriteOptions::default()
+                };
+                assert_eq!(
+                    encode_dng(&mos, &meta, &mk(false)).unwrap(),
+                    encode_dng(&mos, &meta, &mk(true)).unwrap(),
+                    "uint bits={bits} {endianness:?} pred={pred}"
+                );
+            }
+        }
+    }
+    let f_samples: Vec<f32> = (0..(37 * 11))
+        .map(|i| ((i * 73 + 19) % 4096) as f32 / 4096.0)
+        .collect();
+    for bits in [16u8, 24, 32] {
+        let fmos = DngFloatMosaic {
+            width: 37,
+            height: 11,
+            pattern: CfaPattern::Rggb,
+            bit_depth: BitDepth::new(bits).unwrap(),
+            capabilities: dummy_caps(bits),
+            samples: f_samples.clone(),
+        };
+        let fmeta = DngMetadata {
+            width: 37,
+            height: 11,
+            sample_format: DngSampleFormat::IeeeFloat,
+            bit_depth: BitDepth::new(bits).unwrap(),
+            ..DngMetadata::default()
+        };
+        for endianness in [DngEndianness::Little, DngEndianness::Big] {
+            let preds: &[u16] = if bits == 24 { &[1, 3] } else { &[1, 2, 3] };
+            for &pred in preds {
+                let mk = |simd_enabled| DngWriteOptions {
+                    compression: DngCompression::Deflate,
+                    tiff_predictor: pred,
+                    endianness,
+                    simd_enabled,
+                    ..DngWriteOptions::default()
+                };
+                assert_eq!(
+                    encode_dng_payload(
+                        &DngPayload::CfaF32(fmos.clone()),
+                        &fmeta,
+                        &mk(false),
+                        &budget
+                    )
+                    .unwrap(),
+                    encode_dng_payload(
+                        &DngPayload::CfaF32(fmos.clone()),
+                        &fmeta,
+                        &mk(true),
+                        &budget
+                    )
+                    .unwrap(),
+                    "float bits={bits} {endianness:?} pred={pred}"
+                );
+            }
+        }
+    }
+
+    // P3-3: LJPEG SOF3 error text reflects allow_three_comp.
+    let mk_sof3 = |nf: u8| -> Vec<u8> {
+        let mut s = vec![0xFF, 0xD8, 0xFF, 0xC3];
+        let len = (8 + 3 * usize::from(nf)) as u16;
+        s.extend_from_slice(&len.to_be_bytes());
+        s.push(16); // precision
+        s.extend_from_slice(&4u16.to_be_bytes());
+        s.extend_from_slice(&4u16.to_be_bytes());
+        s.push(nf);
+        for i in 0..nf {
+            s.extend_from_slice(&[i + 1, 0x11, 0]);
+        }
+        s.extend_from_slice(&[0xFF, 0xD9]);
+        s
+    };
+    let lin_sof5 = build_le_dng_with_tags(
+        vec![
+            (256, 4, 1, u32_le(4)),
+            (257, 4, 1, u32_le(4)),
+            (258, 3, 1, u16_le(16)),
+            (259, 3, 1, u16_le(7)),
+            (262, 3, 1, u16_le(34892)),
+            (277, 3, 1, u16_le(3)),
+            (278, 4, 1, u32_le(4)),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+        ],
+        &mk_sof3(5),
+    );
+    let lin_err = decode_dng_any(&lin_sof5, &budget).unwrap_err().to_string();
+    assert!(lin_err.contains("1, 2, 3, or 4"), "{lin_err}");
+    let cfa_sof3 = build_le_dng_with_tags(
+        vec![
+            (256, 4, 1, u32_le(4)),
+            (257, 4, 1, u32_le(4)),
+            (258, 3, 1, u16_le(16)),
+            (259, 3, 1, u16_le(7)),
+            (262, 3, 1, u16_le(32803)),
+            (278, 4, 1, u32_le(4)),
+            (33421, 3, 2, u16s_le(&[2, 2])),
+            (33422, 1, 4, vec![0, 1, 1, 2]),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+        ],
+        &mk_sof3(3),
+    );
+    let cfa_err = decode_dng(&cfa_sof3, &budget).unwrap_err().to_string();
+    assert!(cfa_err.contains("1, 2, or 4"), "{cfa_err}");
+}
+
+#[test]
+fn dng_xtrans_6x6_cfa_roundtrip_roi_develop_and_rejections() {
+    use libimg_raw::{XTransPattern, decode_and_develop_dng, decode_dng_any};
+
+    let budget = ResourceBudget::default();
+    let (w, h) = (24u32, 18u32);
+    let xp = XTransPattern::STANDARD.shifted(2, 5);
+    assert_eq!(
+        XTransPattern::from_rgb_bytes(&xp.to_rgb_bytes()).unwrap(),
+        xp
+    );
+    let samples: Vec<u16> = (0..(w * h) as usize)
+        .map(|i| ((i * 131 + 17) % 16384) as u16)
+        .collect();
+    let mos =
+        RawMosaicBuffer::new_xtrans(w, h, xp, BitDepth::new(14).unwrap(), samples.clone()).unwrap();
+    let mut meta = DngMetadata::from_mosaic(&mos).unwrap();
+    meta.black_level = Some([512.0, 512.0, 512.0, 512.0]);
+    meta.white_level = Some([16383.0; 4]);
+    meta.as_shot_neutral = Some([0.55, 1.0, 0.65]);
+
+    for opts in [
+        DngWriteOptions::default(),
+        DngWriteOptions {
+            compression: DngCompression::LosslessJpeg,
+            tile_size: Some((12, 6)),
+            ..DngWriteOptions::default()
+        },
+        DngWriteOptions {
+            compression: DngCompression::Deflate,
+            tiff_predictor: 2,
+            endianness: DngEndianness::Big,
+            simd_enabled: true,
+            ..DngWriteOptions::default()
+        },
+    ] {
+        let bytes = encode_dng(&mos, &meta, &opts).unwrap();
+        let dec = decode_dng(&bytes, &budget).unwrap();
+        assert_eq!(dec.metadata.cfa_pattern, CfaPattern::XTrans6x6);
+        assert_eq!(dec.metadata.xtrans_pattern, Some(xp));
+        assert_eq!(dec.mosaic.xtrans_pattern(), Some(xp));
+        assert_eq!(dec.mosaic.samples, samples);
+
+        // Arbitrary-origin DNG ROI shifts the 6x6 X-Trans tile accurately.
+        let (rx, ry, rw, rh) = (5u32, 7u32, 11u32, 9u32);
+        let roi =
+            decode_dng_roi_source(&SliceSource::new(&bytes), (rx, ry, rw, rh), &budget).unwrap();
+        assert_eq!(roi.xtrans_pattern(), Some(xp.shifted(rx, ry)));
+        for y in 0..rh {
+            for x in 0..rw {
+                assert_eq!(
+                    roi.samples[(y * rw + x) as usize],
+                    samples[((ry + y) * w + (rx + x)) as usize]
+                );
+            }
+        }
+
+        // Default develop selects XTransDirectional; safe and SIMD are bit-exact.
+        let dev_safe = decode_and_develop_dng(&bytes, None, &budget, false).unwrap();
+        let dev_simd = decode_and_develop_dng(&bytes, None, &budget, true).unwrap();
+        assert_eq!(dev_safe.2, dev_simd.2);
+    }
+
+    // MaskedAreas on X-Trans DNG (phase-aligned to ActiveArea).
+    let mut masked_px = vec![1000u16; (12 * 12) as usize];
+    for y in 0..2usize {
+        for x in 0..12usize {
+            let xx = x % 6;
+            let xy = (y + 6 - 2) % 6;
+            masked_px[y * 12 + x] = match xp.rgb_index_at(xx, xy) {
+                0 => 10,
+                1 => 20 + (y as u16) * 5,
+                _ => 40,
+            };
+        }
+    }
+    let mmos =
+        RawMosaicBuffer::new_xtrans(12, 12, xp, BitDepth::new(14).unwrap(), masked_px).unwrap();
+    let mut mmeta = DngMetadata::from_mosaic(&mmos).unwrap();
+    mmeta.active_area = Some([2, 0, 12, 12]);
+    mmeta.masked_areas = vec![[0, 0, 2, 12]];
+    let mdng = encode_dng(&mmos, &mmeta, &DngWriteOptions::default()).unwrap();
+    let mdec = decode_dng_any(&mdng, &budget).unwrap();
+    assert_eq!(mdec.masked_black_level, Some([10.0, 20.0, 25.0, 40.0]));
+
+    // Reject float 6x6 X-Trans, wrong CFAPattern count, and invalid CFARepeatPatternDim.
+    let u16_le = |v: u16| v.to_le_bytes().to_vec();
+    let u32_le = |v: u32| v.to_le_bytes().to_vec();
+    let dim66 = [6u16.to_le_bytes(), 6u16.to_le_bytes()].concat();
+    let float_xt = build_le_dng_with_tags(
+        vec![
+            (256, 4, 1, u32_le(6)),
+            (257, 4, 1, u32_le(6)),
+            (258, 3, 1, u16_le(32)),
+            (259, 3, 1, u16_le(1)),
+            (262, 3, 1, u16_le(32803)),
+            (278, 4, 1, u32_le(6)),
+            (339, 3, 1, u16_le(3)),
+            (33421, 3, 2, dim66.clone()),
+            (33422, 1, 36, xp.to_rgb_bytes().to_vec()),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+        ],
+        &[0u8; 6 * 6 * 4],
+    );
+    assert!(matches!(
+        decode_dng_any(&float_xt, &budget),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
+    let short_xt = build_le_dng_with_tags(
+        vec![
+            (256, 4, 1, u32_le(6)),
+            (257, 4, 1, u32_le(6)),
+            (258, 3, 1, u16_le(16)),
+            (259, 3, 1, u16_le(1)),
+            (262, 3, 1, u16_le(32803)),
+            (278, 4, 1, u32_le(6)),
+            (33421, 3, 2, dim66),
+            (33422, 1, 35, vec![0u8; 35]),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+        ],
+        &[0u8; 6 * 6 * 2],
+    );
+    assert!(matches!(
+        decode_dng(&short_xt, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+    let bad_dim = build_le_dng_with_tags(
+        vec![
+            (256, 4, 1, u32_le(6)),
+            (257, 4, 1, u32_le(6)),
+            (258, 3, 1, u16_le(16)),
+            (259, 3, 1, u16_le(1)),
+            (262, 3, 1, u16_le(32803)),
+            (278, 4, 1, u32_le(6)),
+            (
+                33421,
+                3,
+                2,
+                [4u16.to_le_bytes(), 4u16.to_le_bytes()].concat(),
+            ),
+            (33422, 1, 16, vec![0u8; 16]),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+        ],
+        &[0u8; 6 * 6 * 2],
+    );
+    assert!(matches!(
+        decode_dng(&bad_dim, &budget),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+}

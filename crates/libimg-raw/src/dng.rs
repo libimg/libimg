@@ -32,9 +32,9 @@ use crate::dng_opcodes::{
 };
 use crate::formats::{RawBandExecutor, RawF32BandExecutor};
 use crate::unpack::{
-    RawMosaicBuffer, shift_bayer_pattern, try_alloc_vec_cap, try_alloc_vec_filled,
+    RawMosaicBuffer, XTransPattern, shift_bayer_pattern, try_alloc_vec_cap, try_alloc_vec_filled,
     unpack_row_10_be_into, unpack_row_12_be_into_with_simd, unpack_row_14_be_into,
-    unpack_row_nbits_be_into, validate_bayer_pattern,
+    unpack_row_nbits_be_into, validate_bayer_pattern, validate_cfa_pattern,
 };
 
 pub(crate) struct RefByteSource<'a, S: ByteSource + ?Sized>(pub(crate) &'a S);
@@ -258,8 +258,13 @@ pub struct DngMetadata {
     /// Optional TIFF/EXIF `Orientation` tag (`274`) value in `1..=8`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<u16>,
-    /// Bayer CFA arrangement (unused placeholder [`CfaPattern::Rggb`] when `is_linear_raw` is `true`).
+    /// Bayer or 6×6 X-Trans CFA arrangement (unused placeholder [`CfaPattern::Rggb`] when
+    /// `is_linear_raw` is `true`).
     pub cfa_pattern: CfaPattern,
+    /// Optional explicit 6×6 X-Trans CFA tile when `cfa_pattern == CfaPattern::XTrans6x6`
+    /// (`CFARepeatPatternDim = [6, 6]`, 36-byte `CFAPattern`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xtrans_pattern: Option<XTransPattern>,
     /// `true` for `PhotometricInterpretation = 34892` (`LinearRaw`, 1-ch mono or 3-ch RGB).
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_linear_raw: bool,
@@ -315,6 +320,7 @@ impl Default for DngMetadata {
             default_crop: None,
             orientation: None,
             cfa_pattern: CfaPattern::Rggb,
+            xtrans_pattern: None,
             is_linear_raw: false,
             samples_per_pixel: 1,
             sample_format: DngSampleFormat::Uint,
@@ -353,6 +359,7 @@ impl DngMetadata {
             width: mosaic.width(),
             height: mosaic.height(),
             cfa_pattern: pattern,
+            xtrans_pattern: mosaic.xtrans_pattern(),
             bit_depth: mosaic.bit_depth(),
             rows_per_strip: Some(mosaic.height()),
             black_level: Some([0.0; 4]),
@@ -469,7 +476,7 @@ pub struct DngLinearBuffer {
 /// Unified DNG pixel payload supporting integer CFA, floating-point CFA, and `LinearRaw`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DngPayload {
-    /// Unsigned integer (`8..=16`-bit) Bayer CFA mosaic.
+    /// Unsigned integer (`8..=16`-bit) Bayer or 6×6 X-Trans CFA mosaic.
     CfaU16(RawMosaicBuffer),
     /// Floating-point (`16`/`24`/`32`-bit) Bayer CFA mosaic.
     CfaF32(DngFloatMosaic),
@@ -520,6 +527,10 @@ pub struct DngWriteOptions {
     pub emit_subifd_preview: bool,
     /// DNG version bytes (e.g. `[1, 4, 0, 0]` or `[1, 7, 1, 0]`).
     pub dng_version: [u8; 4],
+    /// Explicit runtime SIMD opt-in for Deflate TIFF predictors (`2`/`3`) and float sample
+    /// packing when `libimg-raw` is compiled with the `simd` feature (bit-exact with `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub simd_enabled: bool,
 }
 
 impl Default for DngWriteOptions {
@@ -536,12 +547,14 @@ impl Default for DngWriteOptions {
             rows_per_strip: None,
             emit_subifd_preview: false,
             dng_version: [1, 4, 0, 0],
+            simd_enabled: false,
         }
     }
 }
 
 /// Fast bounded check returning `true` when `src` is a TIFF/BigTIFF container carrying `DNGVersion`
-/// (`50706`) or CFA `PhotometricInterpretation` (`32803`) in IFD0 or bounded `SubIFDs`.
+/// (`50706`), CFA `PhotometricInterpretation` (`32803`), or `LinearRaw`
+/// `PhotometricInterpretation` (`34892`) in IFD0 or bounded `SubIFDs`.
 /// Does not allocate strip/tile/metadata payloads so malformed DNGs still route to [`decode_dng`].
 pub fn looks_like_dng(src: &[u8]) -> bool {
     if src.len() < 8 {
@@ -1422,6 +1435,8 @@ where
     let raw_h = meta.height;
     let spp = usize::from(meta.samples_per_pixel);
     let [aa_top, aa_left, _, _] = meta.active_area.unwrap_or([0, 0, raw_h, raw_w]);
+    let xtrans = (!meta.is_linear_raw && meta.cfa_pattern == CfaPattern::XTrans6x6)
+        .then(|| meta.xtrans_pattern.unwrap_or(XTransPattern::STANDARD));
     let mut sums = [0.0_f64; 4];
     let mut counts = [0u64; 4];
     for &[top, left, bottom, right] in &meta.masked_areas {
@@ -1431,6 +1446,7 @@ where
         for y in top..bottom {
             let row_off = (y as usize) * (raw_w as usize) * spp;
             let py = ((y ^ aa_top) & 1) as usize;
+            let xy = ((y % 6) + 6 - (aa_top % 6)) % 6;
             for x in left..right {
                 if meta.is_linear_raw {
                     let base = row_off + (x as usize) * spp;
@@ -1444,7 +1460,16 @@ where
                 } else {
                     let v = to_f64(samples[row_off + (x as usize)]);
                     if v.is_finite() {
-                        let phase = (py << 1) | (((x ^ aa_left) & 1) as usize);
+                        let phase = if let Some(xp) = xtrans {
+                            let xx = ((x % 6) + 6 - (aa_left % 6)) % 6;
+                            match xp.rgb_index_at(xx as usize, xy as usize) {
+                                0 => 0,
+                                1 => 1 + py,
+                                _ => 3,
+                            }
+                        } else {
+                            (py << 1) | (((x ^ aa_left) & 1) as usize)
+                        };
                         sums[phase] += v;
                         counts[phase] += 1;
                     }
@@ -1463,8 +1488,8 @@ where
         let m = mean(0);
         [m, m, m, m]
     } else if meta.is_linear_raw {
-        let b = mean(2);
-        [mean(0), mean(1), b, b]
+        let g = mean(1);
+        [mean(0), g, mean(2), g]
     } else {
         [mean(0), mean(1), mean(2), mean(3)]
     };
@@ -1517,7 +1542,15 @@ fn finalize_dng_image(
         plan.metadata.active_area,
     );
     let caps = dng_capabilities(&plan, final_w, final_h, bit_depth);
-    let mut mosaic = RawMosaicBuffer::new(final_w, final_h, pattern, bit_depth, raw_samples)?;
+    let mut mosaic = if pattern == CfaPattern::XTrans6x6 {
+        let xp = plan
+            .metadata
+            .xtrans_pattern
+            .unwrap_or(XTransPattern::STANDARD);
+        RawMosaicBuffer::new_xtrans(final_w, final_h, xp, bit_depth, raw_samples)?
+    } else {
+        RawMosaicBuffer::new(final_w, final_h, pattern, bit_depth, raw_samples)?
+    };
     mosaic.capabilities = caps;
 
     Ok(DngImage {
@@ -1700,6 +1733,14 @@ pub fn decode_dng_roi_source<S: ByteSource + ?Sized>(
     }
 
     // Per Adobe DNG 1.4/1.7, CFAPattern is anchored at ActiveArea origin, so shift by (rx, ry).
+    if plan.metadata.cfa_pattern == CfaPattern::XTrans6x6 {
+        let xp = plan
+            .metadata
+            .xtrans_pattern
+            .unwrap_or(XTransPattern::STANDARD)
+            .shifted(rx, ry);
+        return RawMosaicBuffer::new_xtrans(rw, rh, xp, plan.metadata.bit_depth, roi_samples);
+    }
     let pattern = shift_bayer_pattern(plan.metadata.cfa_pattern, rx, ry)?;
     RawMosaicBuffer::new(rw, rh, pattern, plan.metadata.bit_depth, roi_samples)
 }
@@ -2218,9 +2259,21 @@ fn apply_list1_trim_to_meta(
         }
         meta.active_area = Some([aa_t, aa_l, aa_b, aa_r]);
     } else if !meta.is_linear_raw && (trim_top != 0 || trim_left != 0) {
-        *dev_pattern = shift_bayer_pattern(*dev_pattern, trim_left, trim_top)?;
-        dev_params.black_level = shift_bayer_quad(dev_params.black_level, trim_left, trim_top);
-        dev_params.white_level = shift_bayer_quad(dev_params.white_level, trim_left, trim_top);
+        if *dev_pattern == CfaPattern::XTrans6x6 {
+            let xp = meta
+                .xtrans_pattern
+                .unwrap_or(XTransPattern::STANDARD)
+                .shifted(trim_left, trim_top);
+            meta.xtrans_pattern = Some(xp);
+            if (trim_top & 1) != 0 {
+                dev_params.black_level.swap(1, 2);
+                dev_params.white_level.swap(1, 2);
+            }
+        } else {
+            *dev_pattern = shift_bayer_pattern(*dev_pattern, trim_left, trim_top)?;
+            dev_params.black_level = shift_bayer_quad(dev_params.black_level, trim_left, trim_top);
+            dev_params.white_level = shift_bayer_quad(dev_params.white_level, trim_left, trim_top);
+        }
     }
     Ok(())
 }
@@ -2292,6 +2345,7 @@ pub fn encode_dng_payload(
                     spp: 1,
                     bits: mosaic.bit_depth.bits(),
                     cfa_pattern: Some(mosaic.pattern),
+                    xtrans_pattern: None,
                     samples: DngEncodeSamples::F32(&mosaic.samples),
                 },
                 metadata,
@@ -2330,6 +2384,7 @@ pub fn encode_dng_payload(
                     spp: linear.channels,
                     bits: linear.bit_depth.bits(),
                     cfa_pattern: None,
+                    xtrans_pattern: None,
                     samples,
                 },
                 metadata,
@@ -2347,7 +2402,17 @@ pub(crate) fn encode_dng_with_cfa(
     options: &DngWriteOptions,
     budget: Option<(&ResourceBudget, u64)>,
 ) -> ImgResult<Vec<u8>> {
-    validate_bayer_pattern(pattern)?;
+    validate_cfa_pattern(pattern)?;
+    let xtrans_pattern = if pattern == CfaPattern::XTrans6x6 {
+        let xp = metadata
+            .xtrans_pattern
+            .or_else(|| mosaic.xtrans_pattern())
+            .unwrap_or(XTransPattern::STANDARD);
+        xp.validate()?;
+        Some(xp)
+    } else {
+        None
+    };
     encode_dng_inner(
         DngEncodeInput {
             width: mosaic.width(),
@@ -2355,6 +2420,7 @@ pub(crate) fn encode_dng_with_cfa(
             spp: 1,
             bits: mosaic.bit_depth().bits(),
             cfa_pattern: Some(pattern),
+            xtrans_pattern,
             samples: DngEncodeSamples::U16(&mosaic.samples),
         },
         metadata,
@@ -2376,6 +2442,7 @@ struct DngEncodeInput<'a> {
     spp: u16,
     bits: u8,
     cfa_pattern: Option<CfaPattern>,
+    xtrans_pattern: Option<XTransPattern>,
     samples: DngEncodeSamples<'a>,
 }
 
@@ -2582,7 +2649,12 @@ fn build_white_level_entry(
                 None,
             ));
         }
-        if v <= u32::MAX as f32 && (v - v.round()).abs() <= 1e-4 {
+        let is_int = if sample_format == DngSampleFormat::IeeeFloat {
+            v == v.round()
+        } else {
+            (v - v.round()).abs() <= 1e-4
+        };
+        if f64::from(v) <= f64::from(u32::MAX) && is_int {
             ints.push(v.round() as u32);
         } else {
             all_int = false;
@@ -2600,7 +2672,17 @@ fn build_white_level_entry(
     } else if sample_format == DngSampleFormat::IeeeFloat {
         let rats = vals
             .iter()
-            .map(|&v| f32_to_urational(v))
+            .map(|&v| {
+                // Keep small fractional float WhiteLevel values (e.g. 5e-5) from collapsing
+                // under f32_to_urational's default 10_000 denominator.
+                if v > 0.0 && v < 1e-2 {
+                    let den = 1_000_000_000u32;
+                    let num = (f64::from(v) * f64::from(den)).round() as u32;
+                    Ok((num, den))
+                } else {
+                    f32_to_urational(v)
+                }
+            })
             .collect::<ImgResult<Vec<_>>>()?;
         Ok(IfdWriteEntry::rationals(TAG_WHITE_LEVEL, rats))
     } else {
@@ -2862,11 +2944,20 @@ fn encode_dng_inner(
                 ));
             }
             if let Some(pattern) = input.cfa_pattern {
-                entries.push(IfdWriteEntry::short(TAG_CFA_REPEAT_DIM, vec![2, 2]));
-                entries.push(IfdWriteEntry::bytes(
-                    TAG_CFA_PATTERN,
-                    cfa_pattern_to_bytes(pattern).to_vec(),
-                ));
+                if pattern == CfaPattern::XTrans6x6 {
+                    let xp = input.xtrans_pattern.unwrap_or(XTransPattern::STANDARD);
+                    entries.push(IfdWriteEntry::short(TAG_CFA_REPEAT_DIM, vec![6, 6]));
+                    entries.push(IfdWriteEntry::bytes(
+                        TAG_CFA_PATTERN,
+                        xp.to_rgb_bytes().to_vec(),
+                    ));
+                } else {
+                    entries.push(IfdWriteEntry::short(TAG_CFA_REPEAT_DIM, vec![2, 2]));
+                    entries.push(IfdWriteEntry::bytes(
+                        TAG_CFA_PATTERN,
+                        cfa_pattern_to_bytes(pattern).to_vec(),
+                    ));
+                }
                 entries.push(IfdWriteEntry::short(TAG_BLACK_LEVEL_REPEAT_DIM, vec![2, 2]));
             } else {
                 entries.push(IfdWriteEntry::short(TAG_BLACK_LEVEL_REPEAT_DIM, vec![1, 1]));
@@ -3493,6 +3584,17 @@ fn inspect_dng_source(
     }
 
     let sample_format = if let Some(sf_tag) = raw_ifd.raw_tags.get(&TAG_SAMPLE_FORMAT) {
+        if sf_tag.count != 1 && sf_tag.count != spp {
+            return Err(ImgError::malformed_bounds(
+                format!(
+                    "DNG SampleFormat (339) count must be 1 or SamplesPerPixel ({spp}), got {}",
+                    sf_tag.count
+                ),
+                None,
+                spp,
+                sf_tag.count,
+            ));
+        }
         let vals = ctx.read_tag_u64_vec(sf_tag)?;
         let Some(&first) = vals.first() else {
             return Err(ImgError::malformed(
@@ -3500,9 +3602,9 @@ fn inspect_dng_source(
                 None,
             ));
         };
-        if vals.iter().any(|&v| v != first) {
+        if let Some(&other) = vals.iter().find(|&&v| v != first) {
             return Err(ImgError::unsupported(
-                format!("DNG SampleFormat entries must be uniform, got {vals:?}"),
+                format!("DNG SampleFormat entries must be uniform (first={first}, found={other})"),
                 None,
             ));
         }
@@ -3512,6 +3614,17 @@ fn inspect_dng_source(
     };
 
     let bps_u64 = if let Some(bps_tag) = raw_ifd.raw_tags.get(&TAG_BITS_PER_SAMPLE) {
+        if bps_tag.count != 1 && bps_tag.count != spp {
+            return Err(ImgError::malformed_bounds(
+                format!(
+                    "DNG BitsPerSample (258) count must be 1 or SamplesPerPixel ({spp}), got {}",
+                    bps_tag.count
+                ),
+                None,
+                spp,
+                bps_tag.count,
+            ));
+        }
         let vals = ctx.read_tag_u64_vec(bps_tag)?;
         let Some(&first) = vals.first() else {
             return Err(ImgError::malformed(
@@ -3519,9 +3632,9 @@ fn inspect_dng_source(
                 None,
             ));
         };
-        if vals.iter().any(|&v| v != first) {
+        if let Some(&other) = vals.iter().find(|&&v| v != first) {
             return Err(ImgError::unsupported(
-                format!("DNG BitsPerSample entries must be uniform, got {vals:?}"),
+                format!("DNG BitsPerSample entries must be uniform (first={first}, found={other})"),
                 None,
             ));
         }
@@ -3564,26 +3677,69 @@ fn inspect_dng_source(
         false,
     )?;
 
-    let cfa_pattern = if is_linear_raw {
-        CfaPattern::Rggb
+    let (cfa_pattern, xtrans_pattern) = if is_linear_raw {
+        (CfaPattern::Rggb, None)
     } else {
-        // Require and validate CFARepeatPatternDim == [2, 2]
+        // Require and validate CFARepeatPatternDim == [2, 2] (Bayer) or [6, 6] (uint X-Trans).
         let dim_tag = raw_ifd.raw_tags.get(&TAG_CFA_REPEAT_DIM).ok_or_else(|| {
             ImgError::malformed("DNG CFA IFD missing CFARepeatPatternDim tag (33421)", None)
         })?;
-        let dims = ctx.read_tag_u64_vec(dim_tag)?;
-        if dims != [2, 2] {
-            return Err(ImgError::malformed(
-                format!("DNG CFARepeatPatternDim must be [2, 2], got {dims:?}"),
+        if dim_tag.count != 2 {
+            return Err(ImgError::malformed_bounds(
+                "DNG CFARepeatPatternDim (33421) must have 2 entries",
                 None,
+                2,
+                dim_tag.count,
             ));
         }
-
+        let dims = ctx.read_tag_u64_vec(dim_tag)?;
         let cfa_tag = raw_ifd.raw_tags.get(&TAG_CFA_PATTERN).ok_or_else(|| {
             ImgError::malformed("DNG CFA IFD missing CFAPattern tag (33422)", None)
         })?;
-        let cfa_bytes = ctx.read_tag_bytes(cfa_tag)?;
-        cfa_bytes_to_pattern(&cfa_bytes)?
+        match dims.as_slice() {
+            [2, 2] => {
+                if cfa_tag.count != 4 {
+                    return Err(ImgError::malformed_bounds(
+                        "DNG 2x2 CFAPattern (33422) must contain 4 bytes",
+                        None,
+                        4,
+                        cfa_tag.count,
+                    ));
+                }
+                let cfa_bytes = ctx.read_tag_bytes(cfa_tag)?;
+                (cfa_bytes_to_pattern(&cfa_bytes)?, None)
+            }
+            [6, 6] => {
+                if sample_format != DngSampleFormat::Uint {
+                    return Err(ImgError::unsupported(
+                        "floating-point DNG with 6x6 X-Trans CFAPattern is unsupported",
+                        None,
+                    ));
+                }
+                if cfa_tag.count != 36 || cfa_tag.payload_bytes != 36 {
+                    return Err(ImgError::malformed_bounds(
+                        "DNG 6x6 X-Trans CFAPattern (33422) must contain 36 bytes",
+                        None,
+                        36,
+                        cfa_tag.payload_bytes,
+                    ));
+                }
+                let cfa_bytes = ctx.read_tag_bytes(cfa_tag)?;
+                (
+                    CfaPattern::XTrans6x6,
+                    Some(XTransPattern::from_rgb_bytes(&cfa_bytes)?),
+                )
+            }
+            _ => {
+                return Err(ImgError::malformed(
+                    format!(
+                        "DNG CFARepeatPatternDim must be [2, 2] or [6, 6], got [{}, {}]",
+                        dims[0], dims[1]
+                    ),
+                    None,
+                ));
+            }
+        }
     };
 
     // ActiveArea validation
@@ -3822,6 +3978,7 @@ fn inspect_dng_source(
             default_crop,
             orientation,
             cfa_pattern,
+            xtrans_pattern,
             is_linear_raw,
             samples_per_pixel,
             sample_format,
@@ -3922,11 +4079,11 @@ fn read_dng_masked_areas<S: ByteSource + ?Sized>(
     Ok(areas)
 }
 
-pub(crate) fn read_dng_crop_pair<S: ByteSource + ?Sized>(
+fn read_dng_crop_pair_f64<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     tag: &RawTagEntry,
     name: &str,
-) -> ImgResult<[u32; 2]> {
+) -> ImgResult<[f64; 2]> {
     if tag.count != 2 {
         return Err(ImgError::malformed_bounds(
             format!("{name} must have 2 entries"),
@@ -3935,27 +4092,36 @@ pub(crate) fn read_dng_crop_pair<S: ByteSource + ?Sized>(
             tag.count,
         ));
     }
-    let vals = if tag.field_type == TYPE_RATIONAL {
-        let fs = ctx.read_tag_f32_vec(tag)?;
-        if fs.len() != 2 {
+    if tag.field_type == TYPE_RATIONAL {
+        let bytes = ctx.read_tag_bytes(tag)?;
+        if bytes.len() != 16 {
             return Err(ImgError::malformed_bounds(
-                format!("{name} must have 2 entries"),
+                format!("{name} RATIONAL must be 16 bytes"),
                 None,
-                2,
-                fs.len() as u64,
+                16,
+                bytes.len() as u64,
             ));
         }
-        let mut out = [0u32; 2];
-        for (d, &v) in out.iter_mut().zip(&fs) {
-            if !v.is_finite() || v < 0.0 || v > u32::MAX as f32 {
+        let mut out = [0.0_f64; 2];
+        for (i, d) in out.iter_mut().enumerate() {
+            let num = read_u32_from(&bytes[i * 8..i * 8 + 4], ctx.big_endian);
+            let den = read_u32_from(&bytes[i * 8 + 4..i * 8 + 8], ctx.big_endian);
+            if den == 0 {
+                return Err(ImgError::malformed(
+                    format!("{name} RATIONAL has zero denominator"),
+                    None,
+                ));
+            }
+            let v = f64::from(num) / f64::from(den);
+            if !v.is_finite() || v < 0.0 || v > f64::from(u32::MAX) {
                 return Err(ImgError::malformed(
                     format!("{name} entry {v} is out of range"),
                     None,
                 ));
             }
-            *d = v.round() as u32;
+            *d = v;
         }
-        out
+        Ok(out)
     } else {
         let us = ctx.read_tag_u64_vec(tag)?;
         if us.len() != 2 {
@@ -3966,14 +4132,30 @@ pub(crate) fn read_dng_crop_pair<S: ByteSource + ?Sized>(
                 us.len() as u64,
             ));
         }
-        [
-            u32::try_from(us[0])
-                .map_err(|_| ImgError::malformed(format!("{name} overflows u32"), None))?,
-            u32::try_from(us[1])
-                .map_err(|_| ImgError::malformed(format!("{name} overflows u32"), None))?,
-        ]
+        let a = u32::try_from(us[0])
+            .map_err(|_| ImgError::malformed(format!("{name} overflows u32"), None))?;
+        let b = u32::try_from(us[1])
+            .map_err(|_| ImgError::malformed(format!("{name} overflows u32"), None))?;
+        Ok([f64::from(a), f64::from(b)])
+    }
+}
+
+fn round_crop_axis(origin: f64, size: Option<f64>, limit: u32) -> (u32, u32) {
+    let mut o = origin.round() as u32;
+    let Some(sz) = size else {
+        return (o, limit.saturating_sub(o));
     };
-    Ok(vals)
+    let mut s = sz.round() as u32;
+    // Prevent independent half-up rounding of valid fractional RATIONALs (e.g. 0.5 + 7.5
+    // on limit 8 -> 1 + 8 = 9) from overflowing `limit`, while keeping genuinely
+    // out-of-bounds sums (origin + size > limit) intact so validation rejects them.
+    if origin + sz <= f64::from(limit) && o.checked_add(s).is_none_or(|end| end > limit) {
+        if o >= limit && sz > 0.0 {
+            o = origin.floor() as u32;
+        }
+        s = limit.saturating_sub(o);
+    }
+    (o, s)
 }
 
 pub(crate) fn read_dng_default_crop<S: ByteSource + ?Sized>(
@@ -3990,14 +4172,16 @@ pub(crate) fn read_dng_default_crop<S: ByteSource + ?Sized>(
     }
     let [aa_t, aa_l, aa_b, aa_r] = active_area.unwrap_or([0, 0, height, width]);
     let (aa_w, aa_h) = (aa_r - aa_l, aa_b - aa_t);
-    let [ox, oy] = match origin_tag {
-        Some(t) => read_dng_crop_pair(ctx, t, "DefaultCropOrigin (50719)")?,
-        None => [0, 0],
+    let [ox_f, oy_f] = match origin_tag {
+        Some(t) => read_dng_crop_pair_f64(ctx, t, "DefaultCropOrigin (50719)")?,
+        None => [0.0, 0.0],
     };
-    let [cw, ch] = match size_tag {
-        Some(t) => read_dng_crop_pair(ctx, t, "DefaultCropSize (50720)")?,
-        None => [aa_w.saturating_sub(ox), aa_h.saturating_sub(oy)],
+    let size_f = match size_tag {
+        Some(t) => Some(read_dng_crop_pair_f64(ctx, t, "DefaultCropSize (50720)")?),
+        None => None,
     };
+    let (ox, cw) = round_crop_axis(ox_f, size_f.map(|s| s[0]), aa_w);
+    let (oy, ch) = round_crop_axis(oy_f, size_f.map(|s| s[1]), aa_h);
     let crop = [ox, oy, cw, ch];
     validate_dng_default_crop(crop, active_area, width, height)?;
     Ok(Some(crop))
@@ -4939,6 +5123,60 @@ fn dng_unpredict_and_fix_endian(
     tiff_unpredict_and_fix_endian(buf, layout, row_scratch, budget, simd_enabled)
 }
 
+fn dng_predict_and_fix_endian(
+    buf: &mut [u8],
+    layout: TiffPredictorLayout,
+    row_scratch: &mut Vec<u8>,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<()> {
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        // Mirror `dng_unpredict_and_fix_endian` so standalone `libimg-raw/simd` gets SIMD
+        // predictors without requiring `libimg-io/simd` in the caller's feature graph.
+        match layout.predictor {
+            TiffPredictor::None => {
+                if layout.bits_per_sample == 16 && layout.big_endian {
+                    libimg_simd::swap_u16_be_ne(buf);
+                } else {
+                    tiff_swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
+                }
+                return Ok(());
+            }
+            TiffPredictor::Horizontal => {
+                let (bps, row_bytes) = validate_tiff_predictor_buf(layout, buf.len())?;
+                if row_bytes == 0 || layout.rows == 0 {
+                    return Ok(());
+                }
+                for row in buf.chunks_exact_mut(row_bytes) {
+                    libimg_simd::tiff_predict_horizontal_row(row, bps, layout.stride_samples);
+                }
+                if bps == 2 && layout.big_endian {
+                    libimg_simd::swap_u16_be_ne(buf);
+                } else {
+                    tiff_swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
+                }
+                return Ok(());
+            }
+            TiffPredictor::FloatingPoint => {
+                let (bps, row_bytes) = validate_tiff_predictor_buf(layout, buf.len())?;
+                if row_bytes == 0 || layout.rows == 0 {
+                    return Ok(());
+                }
+                if row_scratch.len() < row_bytes {
+                    *row_scratch = try_alloc_vec_filled(row_bytes, 0u8, budget)?;
+                }
+                let scratch = &mut row_scratch[..row_bytes];
+                for row in buf.chunks_exact_mut(row_bytes) {
+                    libimg_simd::tiff_predict_fp_row(row, scratch, bps, layout.stride_samples);
+                }
+                return Ok(());
+            }
+        }
+    }
+    tiff_predict_and_fix_endian(buf, layout, row_scratch, budget, simd_enabled)
+}
+
 fn inflate_dng_chunk(
     compressed: &[u8],
     spec: ChunkDecodeSpec,
@@ -5347,7 +5585,7 @@ fn encode_chunk_samples(
                     spec.bits,
                     cfg!(target_endian = "big"),
                 )?;
-                tiff_predict_and_fix_endian(
+                dng_predict_and_fix_endian(
                     &mut buf,
                     TiffPredictorLayout {
                         row_width: wu,
@@ -5359,7 +5597,7 @@ fn encode_chunk_samples(
                     },
                     row_scratch,
                     budget,
-                    false,
+                    options.simd_enabled,
                 )?;
                 buf
             } else if options.tiff_predictor == 2 {
@@ -5426,7 +5664,7 @@ fn encode_chunk_float(
                 u16::from(spec.bits),
                 spec.big_endian,
                 &mut raw,
-                false,
+                options.simd_enabled,
             )?;
             Ok(raw)
         }
@@ -5438,7 +5676,7 @@ fn encode_chunk_float(
                     u16::from(spec.bits),
                     spec.big_endian,
                     &mut raw,
-                    false,
+                    options.simd_enabled,
                 )?;
             } else {
                 encode_tiff_float_samples(
@@ -5446,9 +5684,9 @@ fn encode_chunk_float(
                     u16::from(spec.bits),
                     cfg!(target_endian = "big"),
                     &mut raw,
-                    false,
+                    options.simd_enabled,
                 )?;
-                tiff_predict_and_fix_endian(
+                dng_predict_and_fix_endian(
                     &mut raw,
                     TiffPredictorLayout {
                         row_width: spec.w as usize,
@@ -5460,7 +5698,7 @@ fn encode_chunk_float(
                     },
                     row_scratch,
                     budget,
-                    false,
+                    options.simd_enabled,
                 )?;
             }
             let compressed = compress_zlib(&raw, CompressionLevel::Default);
@@ -5841,6 +6079,24 @@ pub(crate) mod ljpeg {
     }
 
     impl HuffTable {
+        /// Attempt a single-lookup decode of `(diff, bits_consumed)` from a left-aligned
+        /// MSB-first `u64` bit buffer holding `bits_left` valid high bits.
+        #[inline]
+        pub(crate) fn try_decode_diff_fast(&self, buf: u64, bits_left: u32) -> Option<(i32, u32)> {
+            if bits_left < FAST_MAX_TOTAL {
+                return None;
+            }
+            let entry = self.fast[(buf >> (64 - FAST_BITS)) as usize];
+            if entry == 0 {
+                return None;
+            }
+            let shifted = buf.wrapping_shl((entry >> 8) as u32);
+            let total = (entry as u32) & 0x3F;
+            let raw = ((shifted >> 1).wrapping_shr((entry >> 16) as u32)) as i32;
+            let neg_mask = !((shifted as i64) >> 63) as i32;
+            Some((raw + (neg_mask & ((entry as i64) >> 32) as i32), total))
+        }
+
         pub(crate) fn decode_with<F>(&self, mut read_bit: F) -> ImgResult<u8>
         where
             F: FnMut() -> ImgResult<u8>,
@@ -6427,8 +6683,13 @@ pub(crate) mod ljpeg {
                         matches!(nf, 1 | 2 | 4)
                     };
                     if !ok_nf {
+                        let allowed = if allow_three_comp {
+                            "1, 2, 3, or 4"
+                        } else {
+                            "1, 2, or 4"
+                        };
                         return Err(ImgError::unsupported(
-                            format!("LJPEG SOF3 supports 1, 2, or 4 components, got {nf}"),
+                            format!("LJPEG SOF3 supports {allowed} components, got {nf}"),
                             None,
                         ));
                     }

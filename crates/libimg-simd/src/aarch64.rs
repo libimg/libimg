@@ -5794,3 +5794,271 @@ pub(crate) unsafe fn dng_gain_map_span_f32(
         scalar::dng_gain_map_span_f32(&mut row[i * stride..], &fx[i..n], params, stride);
     }
 }
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn load_stride6_f64x2(ptr: *const f32, max_bits: &mut u32) -> float64x2_t {
+    // SAFETY: caller verified `ptr` and `ptr + 6` are within the source slice.
+    let (a, b) = unsafe { (*ptr, *ptr.add(6)) };
+    *max_bits = (*max_bits).max(a.to_bits()).max(b.to_bits());
+    let pair = [a, b];
+    // SAFETY: `pair` is a valid 2-element `f32` array (4-byte aligned).
+    vcvt_f64_f32(unsafe { vld1_f32(pair.as_ptr()) })
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn clamp_f64x2(v: float64x2_t, lo: float64x2_t, hi: float64x2_t) -> float64x2_t {
+    let v = vbslq_f64(vcltq_f64(v, lo), lo, v);
+    vbslq_f64(vcgtq_f64(v, hi), hi, v)
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn xtrans_green_phase_f32(
+    plane: &[f32],
+    start: usize,
+    count: usize,
+    dirs: &[[f64; 5]],
+    dir_offs: &[[isize; 4]],
+    out: &mut [f32],
+    out_stride: usize,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if !scalar::xtrans_green_bounds_ok(
+        plane.len(),
+        start,
+        count,
+        dirs,
+        dir_offs,
+        out.len(),
+        out_stride,
+    ) {
+        return false;
+    }
+    if !scalar::xtrans_green_params_fast(dirs) {
+        return scalar::xtrans_green_phase_f32(
+            plane, start, count, dirs, dir_offs, out, out_stride,
+        );
+    }
+
+    const F32_MAX_BITS: u32 = 0x7f7f_ffff;
+    let zero = vdupq_n_f64(0.0);
+    let half = vdupq_n_f64(0.5);
+    let one = vdupq_n_f64(1.0);
+    let eps_sq = vdupq_n_f64(1e-8);
+    let f32_max = vdupq_n_f64(f64::from(f32::MAX));
+    let p_base = plane.as_ptr();
+
+    let mut all_ok = true;
+    let mut i = 0usize;
+    while i + 2 <= count {
+        let idx = start + i * 6;
+        let mut max_bits = 0u32;
+        // SAFETY: `xtrans_green_bounds_ok` guarantees `idx + {0, 6} < plane.len()`.
+        let c = unsafe { load_stride6_f64x2(p_base.add(idx), &mut max_bits) };
+        let mut base = zero;
+        let mut diff_sum = zero;
+        let mut w_sum = zero;
+        for (di, (d, o)) in dirs.iter().zip(dir_offs).enumerate() {
+            let [t, span_step, dist_penalty, cn_step, cp_step] = *d;
+            // SAFETY: `o[0]` and `o[1]` verified in bounds for `[start, last]` above.
+            let (g_neg, g_pos) = unsafe {
+                (
+                    load_stride6_f64x2(p_base.add(idx.wrapping_add_signed(o[0])), &mut max_bits),
+                    load_stride6_f64x2(p_base.add(idx.wrapping_add_signed(o[1])), &mut max_bits),
+                )
+            };
+            let delta = vsubq_f64(g_pos, g_neg);
+            let g_est = vaddq_f64(g_neg, vmulq_f64(delta, vdupq_n_f64(t)));
+            let mut grad = vdivq_f64(vabsq_f64(delta), vdupq_n_f64(span_step));
+            if cn_step != 0.0 {
+                // SAFETY: `o[2]` verified in bounds when `cn_step != 0.0`.
+                let cn = unsafe {
+                    load_stride6_f64x2(p_base.add(idx.wrapping_add_signed(o[2])), &mut max_bits)
+                };
+                let term = vdivq_f64(
+                    vmulq_f64(half, vabsq_f64(vsubq_f64(c, cn))),
+                    vdupq_n_f64(cn_step),
+                );
+                grad = vaddq_f64(grad, term);
+            }
+            if cp_step != 0.0 {
+                // SAFETY: `o[3]` verified in bounds when `cp_step != 0.0`.
+                let cp = unsafe {
+                    load_stride6_f64x2(p_base.add(idx.wrapping_add_signed(o[3])), &mut max_bits)
+                };
+                let term = vdivq_f64(
+                    vmulq_f64(half, vabsq_f64(vsubq_f64(c, cp))),
+                    vdupq_n_f64(cp_step),
+                );
+                grad = vaddq_f64(grad, term);
+            }
+            let denom = vmulq_f64(
+                vdupq_n_f64(dist_penalty),
+                vaddq_f64(vmulq_f64(grad, grad), eps_sq),
+            );
+            let weight = vdivq_f64(one, denom);
+            if di == 0 {
+                base = g_est;
+                w_sum = weight;
+            } else {
+                diff_sum = vaddq_f64(diff_sum, vmulq_f64(weight, vsubq_f64(g_est, base)));
+                w_sum = vaddq_f64(w_sum, weight);
+            }
+        }
+        if max_bits <= F32_MAX_BITS {
+            let res = vaddq_f64(base, vdivq_f64(diff_sum, w_sum));
+            // SAFETY: NEON target feature enabled; `(i + 1) * out_stride < out.len()`.
+            unsafe {
+                let clamped = clamp_f64x2(res, zero, f32_max);
+                let narrow = vcvt_f32_f64(clamped);
+                let dst = out.as_mut_ptr().add(i * out_stride);
+                *dst = vget_lane_f32::<0>(narrow);
+                *dst.add(out_stride) = vget_lane_f32::<1>(narrow);
+            }
+        } else {
+            all_ok &= scalar::xtrans_green_phase_f32(
+                plane,
+                idx,
+                2,
+                dirs,
+                dir_offs,
+                &mut out[i * out_stride..],
+                out_stride,
+            );
+        }
+        i += 2;
+    }
+    if i < count {
+        all_ok &= scalar::xtrans_green_phase_f32(
+            plane,
+            start + i * 6,
+            count - i,
+            dirs,
+            dir_offs,
+            &mut out[i * out_stride..],
+            out_stride,
+        );
+    }
+    all_ok
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn xtrans_chroma_phase_f32(
+    plane: &[f32],
+    green: &[f32],
+    layout: &[usize; 4],
+    tap_offs: &[[isize; 2]],
+    tap_d2: &[f64],
+    out: &mut [f32],
+) -> bool {
+    let [plane_start, green_start, count, out_stride] = *layout;
+    if count == 0 {
+        return true;
+    }
+    if !scalar::xtrans_chroma_bounds_ok(
+        plane.len(),
+        green.len(),
+        layout,
+        tap_offs,
+        tap_d2,
+        out.len(),
+    ) {
+        return false;
+    }
+    if !scalar::xtrans_chroma_params_fast(tap_d2) {
+        return scalar::xtrans_chroma_phase_f32(plane, green, layout, tap_offs, tap_d2, out);
+    }
+
+    const F32_MAX_BITS: u32 = 0x7f7f_ffff;
+    let zero = vdupq_n_f64(0.0);
+    let one = vdupq_n_f64(1.0);
+    let two = vdupq_n_f64(2.0);
+    let eps = vdupq_n_f64(1e-5);
+    let eps_sq = vdupq_n_f64(1e-6);
+    let f32_max = vdupq_n_f64(f64::from(f32::MAX));
+    let p_base = plane.as_ptr();
+    let g_base = green.as_ptr();
+
+    let mut all_ok = true;
+    let mut i = 0usize;
+    while i + 2 <= count {
+        let p_idx = plane_start + i * 6;
+        let g_idx = green_start + i * 6;
+        let mut max_bits = 0u32;
+        // SAFETY: `xtrans_chroma_bounds_ok` guarantees `g_idx + {0, 6} < green.len()`.
+        let g_c = unsafe { load_stride6_f64x2(g_base.add(g_idx), &mut max_bits) };
+        let g_c_eps = vaddq_f64(g_c, eps);
+        let mut base = zero;
+        let mut diff_sum = zero;
+        let mut w_sum = zero;
+        for (ti, (&[po, go], &d2)) in tap_offs.iter().zip(tap_d2).enumerate() {
+            // SAFETY: `po` and `go` verified in bounds for `[start, last]` above.
+            let (c_n, g_n) = unsafe {
+                (
+                    load_stride6_f64x2(p_base.add(p_idx.wrapping_add_signed(po)), &mut max_bits),
+                    load_stride6_f64x2(g_base.add(g_idx.wrapping_add_signed(go)), &mut max_bits),
+                )
+            };
+            let dg = vsubq_f64(g_c, g_n);
+            let g_diff = vabsq_f64(dg);
+            let ratio = vdivq_f64(vmulq_f64(c_n, g_c_eps), vaddq_f64(g_n, eps));
+            let pos_dg = vbslq_f64(vcgtq_f64(dg, zero), dg, zero);
+            let cap = vaddq_f64(c_n, vmulq_f64(two, pos_dg));
+            // SAFETY: NEON target feature enabled.
+            let clamped_ratio = unsafe { clamp_f64x2(ratio, zero, cap) };
+            let est = vbslq_f64(vceqq_f64(g_c, g_n), c_n, clamped_ratio);
+            let denom = vmulq_f64(
+                vdupq_n_f64(d2),
+                vaddq_f64(vmulq_f64(g_diff, g_diff), eps_sq),
+            );
+            let weight = vdivq_f64(one, denom);
+            if ti == 0 {
+                base = est;
+                w_sum = weight;
+            } else {
+                diff_sum = vaddq_f64(diff_sum, vmulq_f64(weight, vsubq_f64(est, base)));
+                w_sum = vaddq_f64(w_sum, weight);
+            }
+        }
+        if max_bits <= F32_MAX_BITS {
+            let res = vaddq_f64(base, vdivq_f64(diff_sum, w_sum));
+            // SAFETY: NEON target feature enabled; `(i + 1) * out_stride < out.len()`.
+            unsafe {
+                let clamped = clamp_f64x2(res, zero, f32_max);
+                let narrow = vcvt_f32_f64(clamped);
+                let dst = out.as_mut_ptr().add(i * out_stride);
+                *dst = vget_lane_f32::<0>(narrow);
+                *dst.add(out_stride) = vget_lane_f32::<1>(narrow);
+            }
+        } else {
+            all_ok &= scalar::xtrans_chroma_phase_f32(
+                plane,
+                green,
+                &[p_idx, g_idx, 2, out_stride],
+                tap_offs,
+                tap_d2,
+                &mut out[i * out_stride..],
+            );
+        }
+        i += 2;
+    }
+    if i < count {
+        all_ok &= scalar::xtrans_chroma_phase_f32(
+            plane,
+            green,
+            &[
+                plane_start + i * 6,
+                green_start + i * 6,
+                count - i,
+                out_stride,
+            ],
+            tap_offs,
+            tap_d2,
+            &mut out[i * out_stride..],
+        );
+    }
+    all_ok
+}

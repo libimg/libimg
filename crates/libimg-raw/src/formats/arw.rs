@@ -28,25 +28,26 @@ use libimg_core::{CfaPattern, ImgError, ImgResult, ResourceBudget, SeekTier};
 use libimg_io::ByteSource;
 
 use crate::dng::{
-    ParsedIfd, RawTagEntry, TiffReaderCtx, ljpeg, read_chunk_bytes, read_u16_from, read_u32_from,
+    ParsedIfd, RawTagEntry, TiffReaderCtx, read_chunk_bytes, read_u16_from, read_u32_from,
 };
-use crate::unpack::{
-    RawMosaicBuffer, RawPackFormat, bayer_channel_at, shift_bayer_pattern, unpack_packed_rows,
-};
+use crate::unpack::{RawMosaicBuffer, RawPackFormat, bayer_channel_at, shift_bayer_pattern};
 
 use super::{
     COMPRESSION_JPEG, COMPRESSION_PACKED_RAW, COMPRESSION_SONY_ARW, COMPRESSION_SONY_ARW_V2_ALT,
-    COMPRESSION_UNCOMPRESSED, CameraRawFormat, CameraRawMetadata, RawBandExecutor, RawPlan,
-    RawPlanKind, StripChunk, TAG_ACTIVE_AREA, TAG_BITS_PER_SAMPLE, TAG_COMPRESSION,
+    COMPRESSION_UNCOMPRESSED, CameraRawFormat, CameraRawMetadata, DecodeCtx, PartialCrop, RawExec,
+    RawPlan, RawPlanKind, Region, StripChunk, StripSpan, TAG_BITS_PER_SAMPLE, TAG_COMPRESSION,
     TAG_DEFAULT_CROP_ORIGIN, TAG_DEFAULT_CROP_SIZE, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH,
     TAG_MAKER_NOTE, TAG_SONY_BLACK_LEVEL, TAG_SONY_COLOR_MATRIX, TAG_SONY_CROP_SIZE,
     TAG_SONY_CROP_TOP_LEFT, TAG_SONY_RAW_FILE_TYPE, TAG_SONY_SR2_PRIVATE, TAG_SONY_SR2_SUBIFD_KEY,
     TAG_SONY_SR2_SUBIFD_LENGTH, TAG_SONY_SR2_SUBIFD_OFFSET, TAG_SONY_TONE_CURVE, TAG_SONY_WB_RGGB,
-    TAG_SONY_WHITE_LEVEL, TAG_TILE_OFFSETS, TYPE_BYTE, TYPE_IFD, TYPE_LONG, TYPE_RATIONAL,
-    TYPE_SHORT, TYPE_SLONG, TYPE_SSHORT, TYPE_UNDEFINED, TiffWalk, TileChunk, apply_curve,
-    build_mosaic, check_mosaic_bytes, collect_strips, collect_tiles, read_cfa_pattern,
-    read_common_meta, read_exif_ifd, read_linearization_table, required_u32, select_pack_format,
-    select_raw_ifd, validate_bit_depth, wb_rgb_gains_to_neutral,
+    TAG_SONY_WHITE_LEVEL, TAG_TILE_OFFSETS, TYPE_BYTE, TYPE_IFD, TYPE_LONG, TYPE_SHORT, TYPE_SLONG,
+    TYPE_SSHORT, TYPE_UNDEFINED, TiffWalk, TileChunk, TileGrid, TileSlice, alloc_px_count,
+    apply_curve, build_mosaic, check_mosaic_bytes, collect_strips, collect_tiles,
+    decode_ljpeg_strips_region, decode_packed_strips_region, decode_tiles_region,
+    intersecting_strips, read_active_area_ifd, read_cfa_pattern, read_common_meta, read_exif_ifd,
+    read_linearization_table, read_u32_pair_tag, required_u32, select_pack_format, select_raw_ifd,
+    split_row_bands, tile_grid_from, validate_active_area, validate_bit_depth,
+    validate_default_crop, wb_rgb_gains_to_neutral,
 };
 
 const MIN_CLASSIC_IFD_BYTES: u64 = 6;
@@ -56,39 +57,6 @@ const SONY_MN_DSC: &[u8; SONY_MN_HEADER_LEN] = b"SONY DSC \0\0\0";
 const SONY_MN_CAM: &[u8; SONY_MN_HEADER_LEN] = b"SONY CAM \0\0\0";
 const SR2_LCG_MUL: u32 = 48_828_125; // 5^11
 const ARW2_MIN_ROWS_PER_PARALLEL_BAND: usize = 16;
-
-#[derive(Clone, Copy)]
-pub(super) struct ArwExec<'a> {
-    pub(super) simd_enabled: bool,
-    pub(super) max_workers: usize,
-    pub(super) executor: Option<&'a RawBandExecutor<'a>>,
-}
-
-impl ArwExec<'_> {
-    const SEQUENTIAL: Self = Self {
-        simd_enabled: false,
-        max_workers: 1,
-        executor: None,
-    };
-
-    fn active_workers(
-        self,
-        items: usize,
-        out_bytes: u64,
-        per_worker_scratch: u64,
-        budget: &ResourceBudget,
-    ) -> usize {
-        if self.executor.is_none() || self.max_workers <= 1 || items <= 1 {
-            return 1;
-        }
-        let avail = budget.max_live_bytes.saturating_sub(out_bytes);
-        let budget_cap = avail
-            .checked_div(per_worker_scratch)
-            .and_then(|q| usize::try_from(q.max(1)).ok())
-            .unwrap_or(self.max_workers);
-        self.max_workers.min(budget_cap).min(items).max(1)
-    }
-}
 
 pub(super) struct ArwPlan {
     encoding: ArwEncoding,
@@ -113,14 +81,6 @@ impl ArwPlan {
             }
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct TileGrid {
-    cols: u32,
-    rows: u32,
-    tile_w: u32,
-    tile_h: u32,
 }
 
 enum ArwEncoding {
@@ -151,18 +111,6 @@ fn validate_sony_raw_file_type(val: Option<u64>) -> ImgResult<()> {
     }
 }
 
-fn tile_grid_from(cols: u32, rows: u32, tiles: &[TileChunk]) -> ImgResult<TileGrid> {
-    let first = tiles
-        .first()
-        .ok_or_else(|| ImgError::malformed("Sony ARW tile grid is empty", None))?;
-    Ok(TileGrid {
-        cols,
-        rows,
-        tile_w: first.tile_w,
-        tile_h: first.tile_h,
-    })
-}
-
 fn collect_ljpeg_encoding<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     raw_ifd: &ParsedIfd,
@@ -172,7 +120,7 @@ fn collect_ljpeg_encoding<S: ByteSource + ?Sized>(
 ) -> ImgResult<(ArwEncoding, u32)> {
     if raw_ifd.raw_tags.contains_key(&TAG_TILE_OFFSETS) {
         let (cols, rows, tiles) = collect_tiles(ctx, raw_ifd, width, height, raw_bytes, true)?;
-        let grid = tile_grid_from(cols, rows, &tiles)?;
+        let grid = tile_grid_from(cols, rows, &tiles, "Sony ARW")?;
         let n = u32::try_from(tiles.len()).unwrap_or(u32::MAX);
         Ok((ArwEncoding::LjpegTiles { grid, tiles }, n))
     } else {
@@ -262,7 +210,7 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
             if is_tiled {
                 let (cols, rows, tiles) =
                     collect_tiles(ctx, raw_ifd, width, height, raw_bytes, false)?;
-                let grid = tile_grid_from(cols, rows, &tiles)?;
+                let grid = tile_grid_from(cols, rows, &tiles, "Sony ARW")?;
                 let mut packed = Vec::with_capacity(tiles.len());
                 for t in tiles {
                     let pack = select_pack_format(
@@ -332,7 +280,7 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
                 if is_tiled {
                     let (cols, rows, tiles) =
                         collect_tiles(ctx, raw_ifd, width, height, raw_bytes, false)?;
-                    let grid = tile_grid_from(cols, rows, &tiles)?;
+                    let grid = tile_grid_from(cols, rows, &tiles, "Sony ARW")?;
                     let mut packed = Vec::with_capacity(tiles.len());
                     for t in tiles {
                         check_unpacked_chunk_len(
@@ -426,9 +374,15 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
     }
     top.merge_fallback(extra);
 
-    let active_area = validate_active_area(top.active_area, width, height)?;
-    let default_crop =
-        validate_default_crop(top.dng_crop, top.sony_crop, active_area, width, height)?;
+    let active_area = validate_active_area(top.active_area, width, height, "Sony ARW")?;
+    let default_crop = validate_default_crop(
+        top.dng_crop,
+        top.sony_crop,
+        active_area,
+        (width, height),
+        "Sony ARW",
+        "SonyCrop",
+    )?;
 
     let metadata = CameraRawMetadata {
         format: CameraRawFormat::Arw,
@@ -449,6 +403,11 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
         calibration_illuminant1: common.calibration_illuminant1,
         active_area,
         default_crop,
+        serial_number: None,
+        color_space: None,
+        lens_info: None,
+        contrast_curve: None,
+        dynamic_range: None,
         estimated_live_bytes: raw_bytes,
         metadata_bytes: walk.metadata_bytes,
         frames: walk.frames,
@@ -534,8 +493,6 @@ struct Sr2SubIfdSpec {
     key: Option<u32>,
 }
 
-type PartialCrop = (Option<[u32; 2]>, Option<[u32; 2]>);
-
 #[derive(Default)]
 struct SonyExtraMeta {
     sony_raw_file_type: Option<u64>,
@@ -575,18 +532,18 @@ impl SonyExtraMeta {
             self.color_matrix_1 = read_sony_color_matrix_ifd(ctx, ifd)?;
         }
         if self.active_area.is_none() {
-            self.active_area = read_active_area_ifd(ctx, ifd)?;
+            self.active_area = read_active_area_ifd(ctx, ifd, "Sony ARW")?;
         }
         if self.dng_crop.is_none() {
             let origin = ifd
                 .raw_tags
                 .get(&TAG_DEFAULT_CROP_ORIGIN)
-                .map(|t| read_u32_pair_tag(ctx, t, "DefaultCropOrigin"))
+                .map(|t| read_u32_pair_tag(ctx, t, "Sony ARW", "DefaultCropOrigin"))
                 .transpose()?;
             let size = ifd
                 .raw_tags
                 .get(&TAG_DEFAULT_CROP_SIZE)
-                .map(|t| read_u32_pair_tag(ctx, t, "DefaultCropSize"))
+                .map(|t| read_u32_pair_tag(ctx, t, "Sony ARW", "DefaultCropSize"))
                 .transpose()?;
             if origin.is_some() || size.is_some() {
                 self.dng_crop = Some((origin, size));
@@ -956,65 +913,6 @@ fn read_sony_extended_meta<S: ByteSource + ?Sized>(
     Ok(out)
 }
 
-fn read_active_area_ifd<S: ByteSource + ?Sized>(
-    ctx: &TiffReaderCtx<'_, S>,
-    ifd: &ParsedIfd,
-) -> ImgResult<Option<[u32; 4]>> {
-    let Some(tag) = ifd.raw_tags.get(&TAG_ACTIVE_AREA) else {
-        return Ok(None);
-    };
-    if tag.count != 4 {
-        return Err(ImgError::malformed_bounds(
-            "Sony ARW ActiveArea (50829) must contain 4 entries",
-            None,
-            4,
-            tag.count,
-        ));
-    }
-    let vals = ctx.read_tag_u64_vec(tag)?;
-    let mut out = [0u32; 4];
-    for (dst, &v) in out.iter_mut().zip(&vals) {
-        *dst = u32::try_from(v)
-            .map_err(|_| ImgError::malformed("Sony ARW ActiveArea entry overflows u32", None))?;
-    }
-    Ok(Some(out))
-}
-
-fn read_u32_pair_tag<S: ByteSource + ?Sized>(
-    ctx: &TiffReaderCtx<'_, S>,
-    tag: &RawTagEntry,
-    label: &str,
-) -> ImgResult<[u32; 2]> {
-    if tag.count != 2 {
-        return Err(ImgError::malformed_bounds(
-            format!("Sony ARW {label} must contain 2 entries"),
-            None,
-            2,
-            tag.count,
-        ));
-    }
-    if tag.field_type == TYPE_RATIONAL {
-        let vals = ctx.read_tag_f32_vec(tag)?;
-        let mut out = [0u32; 2];
-        for (dst, &v) in out.iter_mut().zip(&vals) {
-            if !v.is_finite() || v < 0.0 || v > u32::MAX as f32 || (v - v.round()).abs() > 1e-4 {
-                return Err(ImgError::malformed(
-                    format!("Sony ARW {label} RATIONAL must be a non-negative integer"),
-                    None,
-                ));
-            }
-            *dst = v.round() as u32;
-        }
-        return Ok(out);
-    }
-    let vals = ctx.read_tag_u64_vec(tag)?;
-    let a = u32::try_from(vals[0])
-        .map_err(|_| ImgError::malformed(format!("Sony ARW {label} overflows u32"), None))?;
-    let b = u32::try_from(vals[1])
-        .map_err(|_| ImgError::malformed(format!("Sony ARW {label} overflows u32"), None))?;
-    Ok([a, b])
-}
-
 fn read_crop_pair_ifd<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     ifd: &ParsedIfd,
@@ -1029,80 +927,11 @@ fn read_crop_pair_ifd<S: ByteSource + ?Sized>(
             None,
         )),
         (Some(ot), Some(st)) => {
-            let [x, y] = read_u32_pair_tag(ctx, ot, label)?;
-            let [w, h] = read_u32_pair_tag(ctx, st, label)?;
+            let [x, y] = read_u32_pair_tag(ctx, ot, "Sony ARW", label)?;
+            let [w, h] = read_u32_pair_tag(ctx, st, "Sony ARW", label)?;
             Ok(Some([x, y, w, h]))
         }
     }
-}
-
-fn validate_active_area(
-    area: Option<[u32; 4]>,
-    width: u32,
-    height: u32,
-) -> ImgResult<Option<[u32; 4]>> {
-    let Some([top, left, bottom, right]) = area else {
-        return Ok(None);
-    };
-    if top >= bottom || bottom > height || left >= right || right > width {
-        return Err(ImgError::malformed_bounds(
-            format!(
-                "Sony ARW ActiveArea [{top}, {left}, {bottom}, {right}] invalid for {width}x{height}"
-            ),
-            None,
-            u64::from(width.max(height)),
-            u64::from(bottom.max(right)),
-        ));
-    }
-    Ok(Some([top, left, bottom, right]))
-}
-
-fn validate_default_crop(
-    dng_crop: Option<PartialCrop>,
-    sony_crop: Option<[u32; 4]>,
-    active_area: Option<[u32; 4]>,
-    width: u32,
-    height: u32,
-) -> ImgResult<Option<[u32; 4]>> {
-    let [aa_top, aa_left, aa_bottom, aa_right] = active_area.unwrap_or([0, 0, height, width]);
-    let (aa_w, aa_h) = (aa_right - aa_left, aa_bottom - aa_top);
-    if let Some((origin, size)) = dng_crop {
-        let [x, y] = origin.unwrap_or([0, 0]);
-        let [w, h] = size.unwrap_or([aa_w.saturating_sub(x), aa_h.saturating_sub(y)]);
-        let xe = x.checked_add(w);
-        let ye = y.checked_add(h);
-        if w == 0 || h == 0 || xe.is_none_or(|v| v > aa_w) || ye.is_none_or(|v| v > aa_h) {
-            return Err(ImgError::malformed_bounds(
-                format!("Sony ARW DefaultCrop [{x}, {y}, {w}, {h}] invalid for {aa_w}x{aa_h}"),
-                None,
-                u64::from(aa_w.max(aa_h)),
-                u64::from(x.saturating_add(w).max(y.saturating_add(h))),
-            ));
-        }
-        return Ok(Some([x, y, w, h]));
-    }
-    if let Some([x, y, w, h]) = sony_crop {
-        let xe = x.checked_add(w);
-        let ye = y.checked_add(h);
-        if w == 0
-            || h == 0
-            || x < aa_left
-            || y < aa_top
-            || xe.is_none_or(|v| v > aa_right)
-            || ye.is_none_or(|v| v > aa_bottom)
-        {
-            return Err(ImgError::malformed_bounds(
-                format!(
-                    "Sony ARW SonyCrop [{x}, {y}, {w}, {h}] outside active [{aa_top}, {aa_left}, {aa_bottom}, {aa_right}]"
-                ),
-                None,
-                u64::from(aa_right.max(aa_bottom)),
-                u64::from(x.saturating_add(w).max(y.saturating_add(h))),
-            ));
-        }
-        return Ok(Some([x - aa_left, y - aa_top, w, h]));
-    }
-    Ok(None)
 }
 
 fn read_sony_tone_curve_ifd<S: ByteSource + ?Sized>(
@@ -1487,576 +1316,6 @@ fn decode_arw2_groups(
 }
 
 #[derive(Clone, Copy)]
-struct Region {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-}
-
-impl Region {
-    fn from_rect(rect: (u32, u32, u32, u32)) -> ImgResult<Self> {
-        let (x, y, w, h) = rect;
-        if w == 0 || h == 0 {
-            return Err(ImgError::malformed(
-                "Sony ARW ROI width and height must be strictly positive",
-                None,
-            ));
-        }
-        x.checked_add(w).ok_or_else(|| {
-            ImgError::overflow("arw_roi_x_end", Some(u64::from(x)), Some(u64::from(w)))
-        })?;
-        y.checked_add(h).ok_or_else(|| {
-            ImgError::overflow("arw_roi_y_end", Some(u64::from(y)), Some(u64::from(h)))
-        })?;
-        Ok(Self { x, y, w, h })
-    }
-
-    #[inline]
-    fn x_end(self) -> u32 {
-        self.x + self.w
-    }
-
-    #[inline]
-    fn y_end(self) -> u32 {
-        self.y + self.h
-    }
-}
-
-#[derive(Clone, Copy)]
-struct DecodeCtx<'a> {
-    source: &'a dyn ByteSource,
-    budget: &'a ResourceBudget,
-    already_read: u64,
-    mask: u16,
-    exec: ArwExec<'a>,
-}
-
-fn alloc_px_count(out_bytes: u64) -> ImgResult<usize> {
-    usize::try_from(out_bytes / 2)
-        .map_err(|_| ImgError::overflow("arw_pixels_usize", Some(out_bytes / 2), None))
-}
-
-fn split_row_bands<'a>(
-    mut buf: &'a mut [u16],
-    row_len: usize,
-    heights: &[u32],
-) -> Vec<&'a mut [u16]> {
-    let mut bands = Vec::with_capacity(heights.len());
-    for &h in heights {
-        let (head, tail) = buf.split_at_mut((h as usize) * row_len);
-        bands.push(head);
-        buf = tail;
-    }
-    bands
-}
-
-#[derive(Clone, Copy)]
-enum TileSlice<'a> {
-    Ljpeg(&'a [TileChunk]),
-    Packed(&'a [(TileChunk, RawPackFormat)]),
-}
-
-impl TileSlice<'_> {
-    #[inline]
-    fn chunk(self, idx: usize) -> TileChunk {
-        match self {
-            Self::Ljpeg(ts) => ts[idx],
-            Self::Packed(ts) => ts[idx].0,
-        }
-    }
-
-    #[inline]
-    fn scratch_bytes(self, t: TileChunk) -> u64 {
-        let tile_raw = u64::from(t.tile_w)
-            .saturating_mul(u64::from(t.tile_h))
-            .saturating_mul(2);
-        let extra = match self {
-            Self::Ljpeg(_) => super::ljpeg_row_scratch_bytes(t.tile_w),
-            Self::Packed(_) => 0,
-        };
-        t.byte_count.saturating_add(tile_raw).saturating_add(extra)
-    }
-
-    fn decode_one(
-        self,
-        idx: usize,
-        source: &dyn ByteSource,
-        budget: &ResourceBudget,
-    ) -> ImgResult<Vec<u16>> {
-        match self {
-            Self::Ljpeg(ts) => {
-                let t = ts[idx];
-                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
-                ljpeg::decode_ljpeg(&buf, t.tile_w as usize, t.tile_h as usize, budget)
-            }
-            Self::Packed(ts) => {
-                let (t, pack) = ts[idx];
-                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
-                let stride = pack.min_row_bytes(t.tile_w)?;
-                let tile_px = alloc_px_count(check_mosaic_bytes(t.tile_w, t.tile_h, budget)?)?;
-                let mut dec = Vec::with_capacity(tile_px);
-                unpack_packed_rows(
-                    &buf,
-                    t.tile_w as usize,
-                    t.tile_h as usize,
-                    pack,
-                    stride,
-                    &mut dec,
-                )?;
-                Ok(dec)
-            }
-        }
-    }
-
-    fn decode_one_into(
-        &self,
-        idx: usize,
-        source: &dyn ByteSource,
-        mask: u16,
-        dst: &mut [u16],
-        budget: &ResourceBudget,
-    ) -> ImgResult<()> {
-        match self {
-            Self::Ljpeg(ts) => {
-                let t = ts[idx];
-                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
-                ljpeg::decode_ljpeg_into(
-                    &buf,
-                    t.tile_w as usize,
-                    t.tile_h as usize,
-                    mask,
-                    dst,
-                    budget,
-                )
-            }
-            Self::Packed(_) => {
-                let dec = self.decode_one(idx, source, budget)?;
-                dst.copy_from_slice(&dec);
-                Ok(())
-            }
-        }
-    }
-}
-
-fn blit_tile_into_band(
-    dec: &[u16],
-    t: TileChunk,
-    roi: Region,
-    band_y0: u32,
-    mask: u16,
-    band: &mut [u16],
-) {
-    let ix0 = t.dst_x.max(roi.x);
-    let iy0 = t.dst_y.max(roi.y);
-    let ix1 = (t.dst_x + t.valid_w).min(roi.x_end());
-    let iy1 = (t.dst_y + t.valid_h).min(roi.y_end());
-    if ix0 >= ix1 || iy0 >= iy1 {
-        return;
-    }
-    let tw = t.tile_w as usize;
-    let rw = roi.w as usize;
-    let copy_w = (ix1 - ix0) as usize;
-    for y in iy0..iy1 {
-        let src_off = ((y - t.dst_y) as usize) * tw + (ix0 - t.dst_x) as usize;
-        let dst_off = ((y - band_y0) as usize) * rw + (ix0 - roi.x) as usize;
-        for x in 0..copy_w {
-            band[dst_off + x] = dec[src_off + x] & mask;
-        }
-    }
-}
-
-fn decode_tiles_region(
-    dctx: DecodeCtx<'_>,
-    grid: TileGrid,
-    tiles: TileSlice<'_>,
-    roi: Region,
-) -> ImgResult<(Vec<u16>, u64)> {
-    let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
-    let tx0 = roi.x / grid.tile_w;
-    let tx1 = (roi.x_end() - 1) / grid.tile_w;
-    let ty0 = roi.y / grid.tile_h;
-    let ty1 = (roi.y_end() - 1) / grid.tile_h;
-    let cols = grid.cols as usize;
-
-    let mut roi_payload = 0u64;
-    let mut max_scratch = 0u64;
-    for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
-            let t = tiles.chunk((ty as usize) * cols + (tx as usize));
-            roi_payload = roi_payload.saturating_add(t.byte_count);
-            max_scratch = max_scratch.max(tiles.scratch_bytes(t));
-        }
-    }
-    dctx.budget
-        .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
-    dctx.budget
-        .check_alloc_bytes(out_bytes.saturating_add(max_scratch))?;
-    let px = alloc_px_count(out_bytes)?;
-
-    let ty_count = (ty1 - ty0 + 1) as usize;
-    let tx_count = (tx1 - tx0 + 1) as usize;
-    let row_workers = if dctx.source.is_seekable() {
-        dctx.exec
-            .active_workers(ty_count, out_bytes, max_scratch, dctx.budget)
-    } else {
-        1
-    };
-
-    if row_workers > 1
-        && let Some(run) = dctx.exec.executor
-    {
-        let mut out = vec![0u16; px];
-        let mut row_starts = Vec::with_capacity(ty_count);
-        let mut row_heights = Vec::with_capacity(ty_count);
-        for ty in ty0..=ty1 {
-            let by0 = (ty * grid.tile_h).max(roi.y);
-            let by1 = (ty * grid.tile_h)
-                .saturating_add(grid.tile_h)
-                .min(roi.y_end());
-            row_starts.push(by0);
-            row_heights.push(by1 - by0);
-        }
-        let mut bands = split_row_bands(&mut out, roi.w as usize, &row_heights);
-        let mut base = 0usize;
-        while base < bands.len() {
-            let end = (base + row_workers).min(bands.len());
-            let batch_starts = &row_starts[base..end];
-            run(&mut bands[base..end], &|i, band| {
-                let ty = ty0 + (base + i) as u32;
-                let by0 = batch_starts[i];
-                for tx in tx0..=tx1 {
-                    let idx = (ty as usize) * cols + (tx as usize);
-                    let t = tiles.chunk(idx);
-                    let dec = tiles.decode_one(idx, dctx.source, dctx.budget)?;
-                    blit_tile_into_band(&dec, t, roi, by0, dctx.mask, band);
-                }
-                Ok(())
-            })?;
-            base = end;
-        }
-        return Ok((out, max_scratch));
-    }
-
-    // Single tile row with multiple columns: dispatch bounded batches into reusable tile slots.
-    if ty_count == 1
-        && dctx.source.is_seekable()
-        && let Some(run) = dctx.exec.executor
-    {
-        let tile_raw = check_mosaic_bytes(grid.tile_w, grid.tile_h, dctx.budget)?;
-        let tile_px = alloc_px_count(tile_raw)?;
-        let extra_slot = if matches!(tiles, TileSlice::Ljpeg(_)) {
-            0
-        } else {
-            tile_raw
-        };
-        let col_workers = dctx.exec.active_workers(
-            tx_count,
-            out_bytes,
-            max_scratch.saturating_add(extra_slot),
-            dctx.budget,
-        );
-        if col_workers > 1 {
-            let mut out = vec![0u16; px];
-            let mut slots = vec![vec![0u16; tile_px]; col_workers];
-            let mut base = 0usize;
-            while base < tx_count {
-                let batch = (tx_count - base).min(col_workers);
-                {
-                    let mut refs: Vec<&mut [u16]> =
-                        slots[..batch].iter_mut().map(Vec::as_mut_slice).collect();
-                    run(&mut refs, &|i, slot| {
-                        let tx = tx0 + (base + i) as u32;
-                        let idx = (ty0 as usize) * cols + (tx as usize);
-                        tiles.decode_one_into(idx, dctx.source, dctx.mask, slot, dctx.budget)
-                    })?;
-                }
-                for (i, slot) in slots[..batch].iter().enumerate() {
-                    let tx = tx0 + (base + i) as u32;
-                    let t = tiles.chunk((ty0 as usize) * cols + (tx as usize));
-                    blit_tile_into_band(slot, t, roi, roi.y, dctx.mask, &mut out);
-                }
-                base += batch;
-            }
-            return Ok((out, max_scratch));
-        }
-    }
-
-    let mut out = Vec::new();
-    for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
-            let idx = (ty as usize) * cols + (tx as usize);
-            let t = tiles.chunk(idx);
-            let dec = tiles.decode_one(idx, dctx.source, dctx.budget)?;
-            if out.is_empty() {
-                out = vec![0u16; px];
-            }
-            blit_tile_into_band(&dec, t, roi, roi.y, dctx.mask, &mut out);
-        }
-    }
-    Ok((out, max_scratch))
-}
-
-#[derive(Clone, Copy)]
-struct StripSpan {
-    idx: usize,
-    strip_y0: u32,
-    iy0: u32,
-    iy1: u32,
-}
-
-fn intersecting_strips<I: IntoIterator<Item = u32>>(rows_iter: I, roi: Region) -> Vec<StripSpan> {
-    let mut spans = Vec::new();
-    let mut y0 = 0u32;
-    for (idx, rows) in rows_iter.into_iter().enumerate() {
-        let y1 = y0.saturating_add(rows);
-        let iy0 = y0.max(roi.y);
-        let iy1 = y1.min(roi.y_end());
-        if iy0 < iy1 {
-            spans.push(StripSpan {
-                idx,
-                strip_y0: y0,
-                iy0,
-                iy1,
-            });
-        }
-        y0 = y1;
-        if y0 >= roi.y_end() {
-            break;
-        }
-    }
-    spans
-}
-
-fn copy_strip_rows(
-    dec: &[u16],
-    full_w: usize,
-    span: StripSpan,
-    roi: Region,
-    mask: u16,
-    dst: &mut [u16],
-) {
-    let rw = roi.w as usize;
-    let rx = roi.x as usize;
-    for y in span.iy0..span.iy1 {
-        let src_off = ((y - span.strip_y0) as usize) * full_w + rx;
-        let dst_off = ((y - span.iy0) as usize) * rw;
-        for x in 0..rw {
-            dst[dst_off + x] = dec[src_off + x] & mask;
-        }
-    }
-}
-
-fn decode_packed_strips_region(
-    dctx: DecodeCtx<'_>,
-    full_w: u32,
-    full_h: u32,
-    strips: &[(StripChunk, RawPackFormat)],
-    roi: Region,
-) -> ImgResult<Vec<u16>> {
-    let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
-    let spans = intersecting_strips(strips.iter().map(|(s, _)| s.rows), roi);
-    let roi_payload = super::sum_byte_counts(spans.iter().map(|sp| strips[sp.idx].0.byte_count));
-    dctx.budget
-        .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
-
-    let is_full = roi.x == 0 && roi.y == 0 && roi.w == full_w && roi.h == full_h;
-    let max_scratch = spans
-        .iter()
-        .map(|sp| {
-            let s = strips[sp.idx].0;
-            let row_raw = u64::from(full_w)
-                .saturating_mul(u64::from(s.rows))
-                .saturating_mul(2);
-            s.byte_count.saturating_add(row_raw)
-        })
-        .max()
-        .unwrap_or(0);
-    let workers = if dctx.source.is_seekable() {
-        dctx.exec
-            .active_workers(spans.len(), out_bytes, max_scratch, dctx.budget)
-    } else {
-        1
-    };
-    if is_full && workers == 1 {
-        return super::decode_packed_strips(dctx.source, full_w, full_h, strips, dctx.budget);
-    }
-
-    let max_chunk_plus_row = spans
-        .iter()
-        .map(|sp| {
-            let s = strips[sp.idx].0;
-            let rows = u64::from(sp.iy1 - sp.iy0);
-            s.byte_count
-                .saturating_add(u64::from(full_w).saturating_mul(rows).saturating_mul(2))
-        })
-        .max()
-        .unwrap_or(0);
-    dctx.budget
-        .check_alloc_bytes(out_bytes.saturating_add(max_chunk_plus_row))?;
-    let px = alloc_px_count(out_bytes)?;
-    let fw = full_w as usize;
-    let decode_span = |sp: StripSpan, dst: &mut [u16]| -> ImgResult<()> {
-        let (s, pack) = strips[sp.idx];
-        let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
-        let stride = pack.min_row_bytes(full_w)?;
-        let skip_rows = (sp.iy0 - sp.strip_y0) as usize;
-        let take_rows = (sp.iy1 - sp.iy0) as usize;
-        let mut dec = Vec::with_capacity(fw * take_rows);
-        unpack_packed_rows(
-            &buf[skip_rows * stride..],
-            fw,
-            take_rows,
-            pack,
-            stride,
-            &mut dec,
-        )?;
-        let local = StripSpan {
-            strip_y0: sp.iy0,
-            ..sp
-        };
-        copy_strip_rows(&dec, fw, local, roi, dctx.mask, dst);
-        Ok(())
-    };
-
-    if workers > 1
-        && let Some(run) = dctx.exec.executor
-    {
-        let mut out = vec![0u16; px];
-        let heights: Vec<u32> = spans.iter().map(|sp| sp.iy1 - sp.iy0).collect();
-        let mut bands = split_row_bands(&mut out, roi.w as usize, &heights);
-        let mut base = 0usize;
-        while base < bands.len() {
-            let end = (base + workers).min(bands.len());
-            let batch = &spans[base..end];
-            run(&mut bands[base..end], &|i, band| {
-                decode_span(batch[i], band)
-            })?;
-            base = end;
-        }
-        return Ok(out);
-    }
-
-    let mut out = Vec::new();
-    let rw = roi.w as usize;
-    for sp in spans {
-        let (s, pack) = strips[sp.idx];
-        let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
-        if out.is_empty() {
-            out = vec![0u16; px];
-        }
-        let stride = pack.min_row_bytes(full_w)?;
-        let skip_rows = (sp.iy0 - sp.strip_y0) as usize;
-        let take_rows = (sp.iy1 - sp.iy0) as usize;
-        let mut dec = Vec::with_capacity(fw * take_rows);
-        unpack_packed_rows(
-            &buf[skip_rows * stride..],
-            fw,
-            take_rows,
-            pack,
-            stride,
-            &mut dec,
-        )?;
-        let local = StripSpan {
-            strip_y0: sp.iy0,
-            ..sp
-        };
-        let d0 = ((sp.iy0 - roi.y) as usize) * rw;
-        let d1 = ((sp.iy1 - roi.y) as usize) * rw;
-        copy_strip_rows(&dec, fw, local, roi, dctx.mask, &mut out[d0..d1]);
-    }
-    Ok(out)
-}
-
-fn decode_ljpeg_strips_region(
-    dctx: DecodeCtx<'_>,
-    full_w: u32,
-    full_h: u32,
-    strips: &[StripChunk],
-    roi: Region,
-) -> ImgResult<Vec<u16>> {
-    let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
-    let spans = intersecting_strips(strips.iter().map(|s| s.rows), roi);
-    let roi_payload = super::sum_byte_counts(spans.iter().map(|sp| strips[sp.idx].byte_count));
-    dctx.budget
-        .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
-
-    let max_scratch = spans
-        .iter()
-        .map(|sp| {
-            let s = strips[sp.idx];
-            let strip_raw = u64::from(full_w)
-                .saturating_mul(u64::from(s.rows))
-                .saturating_mul(2);
-            s.byte_count
-                .saturating_add(strip_raw)
-                .saturating_add(super::ljpeg_row_scratch_bytes(full_w))
-        })
-        .max()
-        .unwrap_or(0);
-    let is_full = roi.x == 0 && roi.y == 0 && roi.w == full_w && roi.h == full_h;
-    let workers = if dctx.source.is_seekable() {
-        dctx.exec
-            .active_workers(spans.len(), out_bytes, max_scratch, dctx.budget)
-    } else {
-        1
-    };
-    if is_full && workers == 1 {
-        return super::decode_ljpeg_strips(
-            dctx.source,
-            full_w,
-            full_h,
-            strips,
-            dctx.mask,
-            dctx.budget,
-        );
-    }
-
-    dctx.budget
-        .check_alloc_bytes(out_bytes.saturating_add(max_scratch))?;
-    let px = alloc_px_count(out_bytes)?;
-    let fw = full_w as usize;
-    if workers > 1
-        && let Some(run) = dctx.exec.executor
-    {
-        let mut out = vec![0u16; px];
-        let heights: Vec<u32> = spans.iter().map(|sp| sp.iy1 - sp.iy0).collect();
-        let mut bands = split_row_bands(&mut out, roi.w as usize, &heights);
-        let mut base = 0usize;
-        while base < bands.len() {
-            let end = (base + workers).min(bands.len());
-            let batch = &spans[base..end];
-            run(&mut bands[base..end], &|i, band| {
-                let sp = batch[i];
-                let s = strips[sp.idx];
-                let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
-                let dec = ljpeg::decode_ljpeg(&buf, fw, s.rows as usize, dctx.budget)?;
-                copy_strip_rows(&dec, fw, sp, roi, dctx.mask, band);
-                Ok(())
-            })?;
-            base = end;
-        }
-        return Ok(out);
-    }
-
-    let mut out = Vec::new();
-    let rw = roi.w as usize;
-    for sp in spans {
-        let s = strips[sp.idx];
-        let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
-        let dec = ljpeg::decode_ljpeg(&buf, fw, s.rows as usize, dctx.budget)?;
-        drop(buf);
-        if out.is_empty() {
-            out = vec![0u16; px];
-        }
-        let d0 = ((sp.iy0 - roi.y) as usize) * rw;
-        let d1 = ((sp.iy1 - roi.y) as usize) * rw;
-        copy_strip_rows(&dec, fw, sp, roi, dctx.mask, &mut out[d0..d1]);
-    }
-    Ok(out)
-}
-
-#[derive(Clone, Copy)]
 struct Arw2SpanSpec<'a> {
     full_w: usize,
     roi: Region,
@@ -2255,7 +1514,7 @@ pub(super) fn decode(
     meta: &CameraRawMetadata,
     plan: ArwPlan,
     budget: &ResourceBudget,
-    exec: ArwExec<'_>,
+    exec: RawExec<'_>,
 ) -> ImgResult<RawMosaicBuffer> {
     decode_region(
         source,
@@ -2286,7 +1545,7 @@ pub(super) fn decode_roi(
         rect,
         already_read,
         budget,
-        ArwExec::SEQUENTIAL,
+        RawExec::SEQUENTIAL,
     )
 }
 
@@ -2297,7 +1556,7 @@ fn decode_region(
     rect: (u32, u32, u32, u32),
     already_read: u64,
     budget: &ResourceBudget,
-    exec: ArwExec<'_>,
+    exec: RawExec<'_>,
 ) -> ImgResult<RawMosaicBuffer> {
     let roi = Region::from_rect(rect)?;
     let bits = meta.bit_depth.bits();
@@ -2318,7 +1577,7 @@ fn decode_region(
             None,
         ),
         ArwEncoding::PackedTiles { grid, tiles } => {
-            let (out, scratch) = decode_tiles_region(dctx, *grid, TileSlice::Packed(tiles), roi)?;
+            let (out, scratch) = decode_tiles_region(dctx, *grid, &TileSlice::Packed(tiles), roi)?;
             min_ws = Some(scratch);
             (out, SeekTier::TierATile2D, Some((grid.cols, grid.rows)))
         }
@@ -2328,7 +1587,7 @@ fn decode_region(
             None,
         ),
         ArwEncoding::LjpegTiles { grid, tiles } => {
-            let (out, scratch) = decode_tiles_region(dctx, *grid, TileSlice::Ljpeg(tiles), roi)?;
+            let (out, scratch) = decode_tiles_region(dctx, *grid, &TileSlice::Ljpeg(tiles), roi)?;
             min_ws = Some(scratch);
             (out, SeekTier::TierATile2D, Some((grid.cols, grid.rows)))
         }

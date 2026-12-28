@@ -2989,3 +2989,266 @@ pub fn dng_gain_map_span_f32(row: &mut [f32], fx: &[f32], params: &[f32; 6], str
         *v = dng_clamp_finite_f32(*v * gain, max_sample);
     }
 }
+
+#[inline]
+fn xtrans_clamp_finite_f32(v: f64) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, f64::from(f32::MAX)) as f32
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn xtrans_offset_in_bounds(len: usize, start: usize, last: usize, off: isize) -> bool {
+    start.checked_add_signed(off).is_some_and(|i| i < len)
+        && last.checked_add_signed(off).is_some_and(|i| i < len)
+}
+
+pub(crate) fn xtrans_green_bounds_ok(
+    plane_len: usize,
+    start: usize,
+    count: usize,
+    dirs: &[[f64; 5]],
+    dir_offs: &[[isize; 4]],
+    out_len: usize,
+    out_stride: usize,
+) -> bool {
+    if count == 0 || out_stride == 0 || dirs.is_empty() || dirs.len() != dir_offs.len() {
+        return false;
+    }
+    let Some(span) = (count - 1).checked_mul(6) else {
+        return false;
+    };
+    let Some(last) = start.checked_add(span) else {
+        return false;
+    };
+    if last >= plane_len {
+        return false;
+    }
+    let Some(out_last) = (count - 1).checked_mul(out_stride) else {
+        return false;
+    };
+    if out_last >= out_len {
+        return false;
+    }
+    for (d, o) in dirs.iter().zip(dir_offs) {
+        if !xtrans_offset_in_bounds(plane_len, start, last, o[0])
+            || !xtrans_offset_in_bounds(plane_len, start, last, o[1])
+        {
+            return false;
+        }
+        if d[3] != 0.0 && !xtrans_offset_in_bounds(plane_len, start, last, o[2]) {
+            return false;
+        }
+        if d[4] != 0.0 && !xtrans_offset_in_bounds(plane_len, start, last, o[3]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn xtrans_chroma_bounds_ok(
+    plane_len: usize,
+    green_len: usize,
+    layout: &[usize; 4],
+    tap_offs: &[[isize; 2]],
+    tap_d2: &[f64],
+    out_len: usize,
+) -> bool {
+    let [plane_start, green_start, count, out_stride] = *layout;
+    if count == 0 || out_stride == 0 || tap_offs.is_empty() || tap_offs.len() != tap_d2.len() {
+        return false;
+    }
+    let Some(span) = (count - 1).checked_mul(6) else {
+        return false;
+    };
+    let Some(p_last) = plane_start.checked_add(span) else {
+        return false;
+    };
+    let Some(g_last) = green_start.checked_add(span) else {
+        return false;
+    };
+    if p_last >= plane_len || g_last >= green_len {
+        return false;
+    }
+    let Some(out_last) = (count - 1).checked_mul(out_stride) else {
+        return false;
+    };
+    if out_last >= out_len {
+        return false;
+    }
+    for &[po, go] in tap_offs {
+        if !xtrans_offset_in_bounds(plane_len, plane_start, p_last, po)
+            || !xtrans_offset_in_bounds(green_len, green_start, g_last, go)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+pub(crate) fn xtrans_green_params_fast(dirs: &[[f64; 5]]) -> bool {
+    dirs.len() <= 64
+        && dirs.iter().all(|&[t, span_step, dist_pen, cn, cp]| {
+            (0.0..=1.0).contains(&t)
+                && (1e-3..=1e6).contains(&span_step)
+                && (1e-3..=1e6).contains(&dist_pen)
+                && (cn == 0.0 || (1e-3..=1e6).contains(&cn))
+                && (cp == 0.0 || (1e-3..=1e6).contains(&cp))
+        })
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+pub(crate) fn xtrans_chroma_params_fast(tap_d2: &[f64]) -> bool {
+    tap_d2.len() <= 64 && tap_d2.iter().all(|&d2| (1e-3..=1e6).contains(&d2))
+}
+
+#[inline]
+fn xtrans_rcd_chroma_est(c_n: f64, g_n: f64, g_c: f64) -> f64 {
+    const EPS: f64 = 1e-5;
+    if g_c == g_n {
+        return c_n;
+    }
+    let ratio = c_n * (g_c + EPS) / (g_n + EPS);
+    let cap = c_n + 2.0 * (g_c - g_n).max(0.0);
+    if !cap.is_finite() {
+        return cap;
+    }
+    if cap < 0.0 {
+        return 0.0;
+    }
+    if ratio.is_finite() {
+        ratio.clamp(0.0, cap)
+    } else {
+        cap
+    }
+}
+
+/// Scalar reference for [`crate::xtrans_green_phase_f32`].
+pub fn xtrans_green_phase_f32(
+    plane: &[f32],
+    start: usize,
+    count: usize,
+    dirs: &[[f64; 5]],
+    dir_offs: &[[isize; 4]],
+    out: &mut [f32],
+    out_stride: usize,
+) -> bool {
+    const EPS_SQ: f64 = 1e-8;
+    if count == 0 {
+        return true;
+    }
+    if !xtrans_green_bounds_ok(
+        plane.len(),
+        start,
+        count,
+        dirs,
+        dir_offs,
+        out.len(),
+        out_stride,
+    ) {
+        return false;
+    }
+    let mut all_resolved = true;
+    for i in 0..count {
+        let idx = start + i * 6;
+        let c = f64::from(plane[idx]);
+        let mut base: Option<f64> = None;
+        let mut diff_sum = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        for (d, o) in dirs.iter().zip(dir_offs) {
+            let [t, span_step, dist_penalty, cn_step, cp_step] = *d;
+            let g_neg = f64::from(plane[idx.wrapping_add_signed(o[0])]);
+            let g_pos = f64::from(plane[idx.wrapping_add_signed(o[1])]);
+            let g_est = g_neg + (g_pos - g_neg) * t;
+            let mut grad = (g_pos - g_neg).abs() / span_step;
+            if cn_step != 0.0 {
+                let cn = f64::from(plane[idx.wrapping_add_signed(o[2])]);
+                grad += 0.5 * (c - cn).abs() / cn_step;
+            }
+            if cp_step != 0.0 {
+                let cp = f64::from(plane[idx.wrapping_add_signed(o[3])]);
+                grad += 0.5 * (c - cp).abs() / cp_step;
+            }
+            let weight = 1.0 / (dist_penalty * (grad * grad + EPS_SQ));
+            if !g_est.is_finite() || !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            let b = *base.get_or_insert(g_est);
+            diff_sum += weight * (g_est - b);
+            w_sum += weight;
+        }
+        if let Some(b) = base {
+            out[i * out_stride] = if w_sum <= 0.0 || !w_sum.is_finite() {
+                xtrans_clamp_finite_f32(b)
+            } else {
+                xtrans_clamp_finite_f32(b + diff_sum / w_sum)
+            };
+        } else {
+            all_resolved = false;
+        }
+    }
+    all_resolved
+}
+
+/// Scalar reference for [`crate::xtrans_chroma_phase_f32`].
+pub fn xtrans_chroma_phase_f32(
+    plane: &[f32],
+    green: &[f32],
+    layout: &[usize; 4],
+    tap_offs: &[[isize; 2]],
+    tap_d2: &[f64],
+    out: &mut [f32],
+) -> bool {
+    const CHROMA_EPS_SQ: f64 = 1e-6;
+    let [plane_start, green_start, count, out_stride] = *layout;
+    if count == 0 {
+        return true;
+    }
+    if !xtrans_chroma_bounds_ok(
+        plane.len(),
+        green.len(),
+        layout,
+        tap_offs,
+        tap_d2,
+        out.len(),
+    ) {
+        return false;
+    }
+    let mut all_resolved = true;
+    for i in 0..count {
+        let p_idx = plane_start + i * 6;
+        let g_idx = green_start + i * 6;
+        let g_c = f64::from(green[g_idx]);
+        let mut base: Option<f64> = None;
+        let mut diff_sum = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        for (&[po, go], &d2) in tap_offs.iter().zip(tap_d2) {
+            let c_n = f64::from(plane[p_idx.wrapping_add_signed(po)]);
+            let g_n = f64::from(green[g_idx.wrapping_add_signed(go)]);
+            let g_diff = (g_c - g_n).abs();
+            let est = xtrans_rcd_chroma_est(c_n, g_n, g_c);
+            let weight = 1.0 / (d2 * (g_diff * g_diff + CHROMA_EPS_SQ));
+            if !est.is_finite() || !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            let b = *base.get_or_insert(est);
+            diff_sum += weight * (est - b);
+            w_sum += weight;
+        }
+        if let Some(b) = base {
+            out[i * out_stride] = if w_sum <= 0.0 || !w_sum.is_finite() {
+                xtrans_clamp_finite_f32(b)
+            } else {
+                xtrans_clamp_finite_f32(b + diff_sum / w_sum)
+            };
+        } else {
+            all_resolved = false;
+        }
+    }
+    all_resolved
+}

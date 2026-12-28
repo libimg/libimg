@@ -2323,7 +2323,7 @@ fn apply_gain_map_strip(
     let mh = gm.map_points_h as usize;
     let mp = gm.map_planes as usize;
     let col_pitch = gm.area.col_pitch as usize;
-    let stride = col_pitch * planes;
+    let stride = col_pitch.saturating_mul(planes);
     let left_base =
         (gm.area.left as usize + col_start * col_pitch) * planes + gm.area.plane as usize;
     let area_planes = gm.area.planes as usize;

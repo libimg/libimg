@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dng::{
     DngCompression, DngMetadata, DngWriteOptions, ParsedIfd, RawTagEntry, RefByteSource,
-    TiffReaderCtx, cfa_bytes_to_pattern, encode_dng_with_cfa, read_chunk_bytes, read_u16_from,
-    read_u32_from, reject_overlapping_chunk_ranges, tiff_cur_u16,
+    TiffReaderCtx, cfa_bytes_to_pattern, encode_dng_with_cfa, ljpeg, read_chunk_bytes,
+    read_u16_from, read_u32_from, reject_overlapping_chunk_ranges, tiff_cur_u16,
 };
 use crate::unpack::{
     RawMosaicBuffer, RawPackFormat, XTransPattern, shift_bayer_pattern, unpack_packed_rows,
@@ -92,6 +92,7 @@ pub(super) const COMPRESSION_SONY_ARW_V2_ALT: u64 = 32766;
 pub(super) const COMPRESSION_SONY_ARW: u64 = 32767;
 pub(super) const COMPRESSION_PACKED_RAW: u64 = 32769;
 pub(super) const COMPRESSION_NIKON_NEF: u64 = 34713;
+pub(super) const COMPRESSION_FUJI_RAF: u64 = 65000;
 
 pub(super) const TYPE_BYTE: u16 = 1;
 pub(super) const TYPE_ASCII: u16 = 2;
@@ -193,6 +194,22 @@ pub struct CameraRawMetadata {
     /// (e.g. Sony `0x74C7`/`0x74C8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_crop: Option<[u32; 4]>,
+    /// Optional camera body serial number (e.g. Nikon MakerNote `0x001D`, Fuji `0x0010`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
+    /// Optional vendor/EXIF color-space tag (`1` = sRGB, `2` = Adobe RGB; e.g. Nikon `0x001E`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<u16>,
+    /// Optional lens specification `[min_focal_mm, max_focal_mm, max_ap_min, max_ap_max]`
+    /// (DNG `LensInfo` convention; e.g. Nikon `0x0084`, Fuji `0x1404..=0x1407`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_info: Option<[f32; 4]>,
+    /// Optional bounded vendor contrast/tone curve samples (e.g. Nikon MakerNote `0x008C`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast_curve: Option<Vec<u16>>,
+    /// Optional vendor dynamic-range value (e.g. Fuji `0x1403`/`0x140B` percent or `0x1400` mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_range: Option<u16>,
     pub estimated_live_bytes: u64,
     pub metadata_bytes: u64,
     pub frames: u32,
@@ -631,24 +648,19 @@ pub fn decode_camera_raw_source_with_bands<S: ByteSource + ?Sized>(
         .saturating_add(plan.kind.remaining_payload_bytes());
     budget.check_bytes_read(projected_reads)?;
     let src: &dyn ByteSource = &metered;
+    let exec = RawExec {
+        simd_enabled,
+        max_workers: max_workers.max(1),
+        executor,
+    };
     let mosaic = match plan.kind {
         RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Cr3(p) => cr3::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Arw(p) => arw::decode(
-            src,
-            &plan.metadata,
-            p,
-            budget,
-            arw::ArwExec {
-                simd_enabled,
-                max_workers: max_workers.max(1),
-                executor,
-            },
-        )?,
+        RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget, exec)?,
+        RawPlanKind::Arw(p) => arw::decode(src, &plan.metadata, p, budget, exec)?,
         RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Raf(p) => raf::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Raf(p) => raf::decode(src, &plan.metadata, p, budget, exec)?,
     };
     Ok(CameraRawImage {
         metadata: plan.metadata,
@@ -661,8 +673,9 @@ pub fn decode_camera_raw_source_with_bands<S: ByteSource + ?Sized>(
 ///
 /// For tiled Canon CR3 containers, only `0xFF01` tile headers up to the last
 /// intersecting tile and the payloads of tiles overlapping `rect` are read.
-/// For Sony ARW containers, only tiles (or strips) intersecting `rect` are read
-/// and decoded. Other vendor RAW formats decode under `budget` and crop to `rect`.
+/// For Sony ARW, Nikon NEF, and Fujifilm RAF containers, only tiles, strips, or
+/// (for raw unpacked/packed RAF) rows intersecting `rect` are read and decoded.
+/// Other vendor RAW formats decode under `budget` and crop to `rect`.
 pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
     source: &S,
     rect: (u32, u32, u32, u32),
@@ -696,8 +709,14 @@ pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
     let already_read = metered.meter().bytes_read();
     match plan.kind {
         RawPlanKind::Cr3(p) => return cr3::decode_roi(src, &plan.metadata, &p, rect, budget),
+        RawPlanKind::Nef(p) => {
+            return nef::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
         RawPlanKind::Arw(p) => {
             return arw::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
+        RawPlanKind::Raf(p) => {
+            return raf::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
         }
         _ => {}
     }
@@ -707,13 +726,17 @@ pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
     let full = match plan.kind {
         RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Cr3(p) => return cr3::decode_roi(src, &plan.metadata, &p, rect, budget),
-        RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Nef(p) => {
+            return nef::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
         RawPlanKind::Arw(p) => {
             return arw::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
         }
         RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
         RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Raf(p) => raf::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Raf(p) => {
+            return raf::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
     };
     let crop = CropRect {
         left: rx,
@@ -804,18 +827,18 @@ fn synthesize_unique_camera_model(
     }
 }
 
-/// Convert a decoded Bayer [`CameraRawImage`] into a lossless DNG 1.4/1.7 byte stream using
-/// explicit [`DngWriteOptions`], preserving the decoded sensor mosaic and calibrated metadata
-/// (`Make`, `Model`, `UniqueCameraModel`, `BlackLevel`, `WhiteLevel`, `AsShotNeutral`,
-/// `ColorMatrix1`, `CalibrationIlluminant1`, and `ActiveArea`).
+/// Convert a decoded Bayer or 6×6 X-Trans [`CameraRawImage`] into a lossless DNG 1.4/1.7 byte
+/// stream using explicit [`DngWriteOptions`], preserving the decoded sensor mosaic and calibrated
+/// metadata (`Make`, `Model`, `UniqueCameraModel`, `Orientation`, `BlackLevel`, `WhiteLevel`,
+/// `AsShotNeutral`, `ColorMatrix1`, `CalibrationIlluminant1`, `ActiveArea`, and `DefaultCrop`).
 ///
-/// Rejects lossy `ljpeg_point_transform != 0`, non-Bayer mosaics (such as X-Trans), and
-/// metadata/mosaic dimension or bit-depth mismatches. Because DNG 1.4 stores a single scalar
-/// `WhiteLevel` for Bayer CFA (`SamplesPerPixel = 1`), non-uniform per-channel white levels
+/// Rejects lossy `ljpeg_point_transform != 0`, unsupported CFA layouts (such as `FourColor`), and
+/// metadata/mosaic dimension, bit-depth, or CFA mismatches. Because DNG 1.4 stores a single scalar
+/// `WhiteLevel` for CFA (`SamplesPerPixel = 1`), non-uniform per-channel white levels
 /// (such as Sony RGB `0x787F`) are collapsed to the conservative floored minimum across the four
-/// channels without altering any pixel sample. When `active_area` has an odd `left` or `top`
-/// origin, the written `CFAPattern` and 2×2 `BlackLevel` are shifted to anchor at `ActiveArea`'s
-/// top-left corner per the DNG specification.
+/// channels without altering any pixel sample. When `active_area` has a non-zero `left` or `top`
+/// origin, the written `CFAPattern` (2×2 Bayer or 6×6 X-Trans) and `BlackLevel` are shifted to
+/// anchor at `ActiveArea`'s top-left corner per the DNG specification.
 pub fn raw_to_dng_with_options(
     raw: &CameraRawImage,
     options: &DngWriteOptions,
@@ -870,11 +893,31 @@ fn raw_to_dng_with_options_inner(
     }
     let mut dng_meta = DngMetadata::from_mosaic(mosaic)?;
     let (mut cfa, mut black_level) = (mosaic_pattern, meta.black_level.or(dng_meta.black_level));
-    if let Some([top, left, _, _]) = meta.active_area
-        && ((left | top) & 1) != 0
+    let mut xtrans = mosaic.xtrans_pattern();
+    if mosaic_pattern == CfaPattern::XTrans6x6
+        && let (Some(mx), Some(bx)) = (meta.xtrans_pattern, xtrans)
+        && mx != bx
     {
-        cfa = shift_bayer_pattern(cfa, left, top)?;
-        black_level = black_level.map(|q| shift_bayer_quad(q, left, top));
+        return Err(ImgError::malformed(
+            "RAW metadata X-Trans 6x6 pattern does not match mosaic",
+            None,
+        ));
+    }
+    if let Some([top, left, _, _]) = meta.active_area {
+        if cfa == CfaPattern::XTrans6x6 {
+            if left != 0 || top != 0 {
+                xtrans = Some(xtrans.unwrap_or(XTransPattern::STANDARD).shifted(left, top));
+                if (top & 1) != 0 {
+                    black_level = black_level.map(|mut q| {
+                        q.swap(1, 2);
+                        q
+                    });
+                }
+            }
+        } else if ((left | top) & 1) != 0 {
+            cfa = shift_bayer_pattern(cfa, left, top)?;
+            black_level = black_level.map(|q| shift_bayer_quad(q, left, top));
+        }
     }
     let white_level = match meta.white_level {
         Some(wl) => {
@@ -904,6 +947,7 @@ fn raw_to_dng_with_options_inner(
     dng_meta.default_crop = meta.default_crop;
     dng_meta.orientation = meta.orientation;
     dng_meta.cfa_pattern = cfa;
+    dng_meta.xtrans_pattern = xtrans;
     dng_meta.compression = options.compression;
     dng_meta.predictor = options.tiff_predictor;
     dng_meta.endianness = options.endianness;
@@ -928,20 +972,26 @@ pub fn raw_mosaic_to_dng(raw: &CameraRawImage) -> ImgResult<Vec<u8>> {
     raw_to_dng_with_options(raw, &options)
 }
 
-fn decode_arw_only(src: &[u8], budget: &ResourceBudget) -> ImgResult<CameraRawImage> {
+fn decode_vendor_only(
+    src: &[u8],
+    expected: CameraRawFormat,
+    fn_name: &str,
+    label: &str,
+    budget: &ResourceBudget,
+) -> ImgResult<CameraRawImage> {
     if let Some(fmt) = sniff_camera_raw(src)
-        && fmt != CameraRawFormat::Arw
+        && fmt != expected
     {
         return Err(ImgError::unsupported(
-            format!("arw_to_dng expected Sony ARW input, got {}", fmt.as_str()),
+            format!("{fn_name} expected {label} input, got {}", fmt.as_str()),
             Some(0),
         ));
     }
     let raw = decode_camera_raw(src, budget)?;
-    if raw.metadata.format != CameraRawFormat::Arw {
+    if raw.metadata.format != expected {
         return Err(ImgError::unsupported(
             format!(
-                "arw_to_dng expected Sony ARW input, got {}",
+                "{fn_name} expected {label} input, got {}",
                 raw.metadata.format.as_str()
             ),
             Some(0),
@@ -950,10 +1000,11 @@ fn decode_arw_only(src: &[u8], budget: &ResourceBudget) -> ImgResult<CameraRawIm
     Ok(raw)
 }
 
-/// Decode a Sony ARW / SR2 container under `budget` and encode it as a lossless DNG 1.4/1.7
-/// byte stream with explicit [`DngWriteOptions`].
-pub fn arw_to_dng_with_options(
+fn vendor_raw_to_dng_with_options(
     src: &[u8],
+    expected: CameraRawFormat,
+    fn_name: &str,
+    label: &str,
     options: &DngWriteOptions,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
@@ -973,7 +1024,7 @@ pub fn arw_to_dng_with_options(
         }
         check_mosaic_bytes(tw, th, budget)?;
     }
-    let raw = decode_arw_only(src, budget)?;
+    let raw = decode_vendor_only(src, expected, fn_name, label, budget)?;
     let mosaic_bytes = (raw.mosaic.samples.len() as u64).saturating_mul(2);
     if let Some((tw, th)) = options.tile_size {
         let tile_bytes = check_mosaic_bytes(tw, th, budget)?;
@@ -990,16 +1041,96 @@ pub fn arw_to_dng_with_options(
     Ok(encoded)
 }
 
-/// Decode a Sony ARW / SR2 container under `budget` and encode it as a lossless LJPEG-92 DNG 1.4
-/// byte stream preserving its decoded mosaic and calibrated metadata.
-pub fn arw_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+fn vendor_raw_to_dng(
+    src: &[u8],
+    expected: CameraRawFormat,
+    fn_name: &str,
+    label: &str,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
     budget.validate()?;
-    let raw = decode_arw_only(src, budget)?;
+    let raw = decode_vendor_only(src, expected, fn_name, label, budget)?;
     let mosaic_bytes = (raw.mosaic.samples.len() as u64).saturating_mul(2);
     let options = default_lossless_dng_options(raw.mosaic.width());
     let encoded = raw_to_dng_with_options_inner(&raw, &options, Some((budget, mosaic_bytes)))?;
     budget.check_alloc_bytes(mosaic_bytes.saturating_add(encoded.len() as u64))?;
     Ok(encoded)
+}
+
+/// Decode a Sony ARW / SR2 container under `budget` and encode it as a lossless DNG 1.4/1.7
+/// byte stream with explicit [`DngWriteOptions`].
+pub fn arw_to_dng_with_options(
+    src: &[u8],
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng_with_options(
+        src,
+        CameraRawFormat::Arw,
+        "arw_to_dng",
+        "Sony ARW",
+        options,
+        budget,
+    )
+}
+
+/// Decode a Sony ARW / SR2 container under `budget` and encode it as a lossless LJPEG-92 DNG 1.4
+/// byte stream preserving its decoded mosaic and calibrated metadata.
+pub fn arw_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng(src, CameraRawFormat::Arw, "arw_to_dng", "Sony ARW", budget)
+}
+
+/// Decode a Fujifilm RAF container (Bayer or 6×6 X-Trans) under `budget` and encode it as a
+/// lossless DNG 1.4/1.7 byte stream with explicit [`DngWriteOptions`], writing a 2×2 Bayer or
+/// 6×6 X-Trans `CFAPattern` (`33421`/`33422`).
+pub fn raf_to_dng_with_options(
+    src: &[u8],
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng_with_options(
+        src,
+        CameraRawFormat::Raf,
+        "raf_to_dng",
+        "Fujifilm RAF",
+        options,
+        budget,
+    )
+}
+
+/// Decode a Fujifilm RAF container (Bayer or 6×6 X-Trans) under `budget` and encode it as a
+/// lossless LJPEG-92 DNG 1.4 byte stream preserving its decoded mosaic and calibrated metadata.
+pub fn raf_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng(
+        src,
+        CameraRawFormat::Raf,
+        "raf_to_dng",
+        "Fujifilm RAF",
+        budget,
+    )
+}
+
+/// Decode a Nikon NEF container under `budget` and encode it as a lossless DNG 1.4/1.7 byte
+/// stream with explicit [`DngWriteOptions`].
+pub fn nef_to_dng_with_options(
+    src: &[u8],
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng_with_options(
+        src,
+        CameraRawFormat::Nef,
+        "nef_to_dng",
+        "Nikon NEF",
+        options,
+        budget,
+    )
+}
+
+/// Decode a Nikon NEF container under `budget` and encode it as a lossless LJPEG-92 DNG 1.4
+/// byte stream preserving its decoded mosaic and calibrated metadata.
+pub fn nef_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng(src, CameraRawFormat::Nef, "nef_to_dng", "Nikon NEF", budget)
 }
 
 struct RawPlan {
@@ -1335,12 +1466,13 @@ impl<S: ByteSource + ?Sized> ByteSource for SubSliceSource<'_, S> {
     }
 }
 
-/// Unstuffed MSB-first bit reader with strict EOF detection.
+/// Unstuffed left-aligned `u64`-buffered MSB-first bit reader with strict EOF detection.
 pub(super) struct MsbBitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    buf: u8,
-    bits_left: u8,
+    /// Valid bits occupy the top `bits_left` positions; lower `64 - bits_left` bits are always `0`.
+    buf: u64,
+    bits_left: u32,
     label: &'static str,
 }
 
@@ -1356,42 +1488,126 @@ impl<'a> MsbBitReader<'a> {
     }
 
     #[inline]
-    pub(super) fn read_bit(&mut self) -> ImgResult<u8> {
-        if self.bits_left == 0 {
-            let b = *self.data.get(self.pos).ok_or_else(|| {
-                ImgError::malformed(
-                    format!("truncated {} bitstream", self.label),
-                    Some(self.pos as u64),
-                )
-            })?;
-            self.pos += 1;
-            self.buf = b;
-            self.bits_left = 8;
+    pub(super) fn refill(&mut self) {
+        if self.bits_left <= 32
+            && let Some(chunk) = self.data.get(self.pos..self.pos + 4)
+        {
+            let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            self.buf |= u64::from(word) << (32 - self.bits_left);
+            self.pos += 4;
+            self.bits_left += 32;
         }
-        self.bits_left -= 1;
-        Ok((self.buf >> self.bits_left) & 1)
+        while self.bits_left <= 56 && self.pos < self.data.len() {
+            self.buf |= u64::from(self.data[self.pos]) << (56 - self.bits_left);
+            self.pos += 1;
+            self.bits_left += 8;
+        }
     }
 
-    pub(super) fn read_bits(&mut self, count: u8) -> ImgResult<u32> {
-        let mut val = 0u32;
-        for _ in 0..count {
-            val = (val << 1) | u32::from(self.read_bit()?);
+    #[inline]
+    pub(super) fn peek_buf(&mut self, min_bits: u32) -> (u64, u32) {
+        if self.bits_left < min_bits {
+            self.refill();
         }
+        (self.buf, self.bits_left)
+    }
+
+    #[inline]
+    pub(super) fn consume(&mut self, n: u32) {
+        debug_assert!(n <= self.bits_left && n < 64);
+        self.buf <<= n;
+        self.bits_left -= n;
+    }
+
+    #[inline]
+    pub(super) fn read_bit(&mut self) -> ImgResult<u8> {
+        if self.bits_left == 0 {
+            self.refill();
+            if self.bits_left == 0 {
+                return Err(ImgError::malformed(
+                    format!("truncated {} bitstream", self.label),
+                    Some(self.pos as u64),
+                ));
+            }
+        }
+        let bit = (self.buf >> 63) as u8;
+        self.buf <<= 1;
+        self.bits_left -= 1;
+        Ok(bit)
+    }
+
+    #[inline]
+    pub(super) fn read_bits(&mut self, count: u8) -> ImgResult<u32> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let n = u32::from(count);
+        if n > 32 {
+            return Err(ImgError::malformed(
+                format!("{} bit count {count} exceeds 32", self.label),
+                Some(self.pos as u64),
+            ));
+        }
+        if self.bits_left < n {
+            self.refill();
+            if self.bits_left < n {
+                return Err(ImgError::malformed(
+                    format!("truncated {} bitstream", self.label),
+                    Some(self.pos as u64),
+                ));
+            }
+        }
+        let val = (self.buf >> (64 - n)) as u32;
+        self.buf <<= n;
+        self.bits_left -= n;
         Ok(val)
+    }
+
+    /// Count consecutive `0` bits and consume the terminating `1` bit, rejecting runs strictly
+    /// longer than `max_zeros` (requires `max_zeros <= 32`) or premature EOF.
+    #[inline]
+    pub(super) fn read_unary_zeros(&mut self, max_zeros: u32) -> ImgResult<u32> {
+        debug_assert!(max_zeros <= 32);
+        if self.bits_left <= max_zeros {
+            self.refill();
+        }
+        let zeros = self.buf.leading_zeros();
+        if zeros <= max_zeros && zeros < self.bits_left {
+            let take = zeros + 1;
+            self.buf <<= take;
+            self.bits_left -= take;
+            return Ok(zeros);
+        }
+        if self.bits_left > max_zeros {
+            return Err(ImgError::malformed(
+                format!(
+                    "{} Golomb-Rice zero run exceeds limit {max_zeros}",
+                    self.label
+                ),
+                Some(self.pos as u64),
+            ));
+        }
+        Err(ImgError::malformed(
+            format!("truncated {} bitstream", self.label),
+            Some(self.pos as u64),
+        ))
     }
 
     #[inline]
     pub(super) fn remaining_bytes(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
+        self.data.len().saturating_sub(self.pos) + (self.bits_left as usize) / 8
     }
 
     #[inline]
     pub(super) fn trailing_bits_zero(&self) -> bool {
-        if self.bits_left == 0 {
-            return true;
-        }
-        let mask = (1u8 << self.bits_left) - 1;
-        (self.buf & mask) == 0
+        self.buf == 0
+    }
+
+    #[inline]
+    pub(super) fn remaining_all_zero(&self, max_pad_bytes: usize) -> bool {
+        self.remaining_bytes() <= max_pad_bytes
+            && self.buf == 0
+            && self.data[self.pos..].iter().all(|&b| b == 0)
     }
 }
 
@@ -2484,4 +2700,825 @@ pub(super) fn build_mosaic(
 
 pub(super) fn check_dim_u64(val: u64, kind: BudgetKind, limit: u32) -> ImgResult<u32> {
     u32::try_from(val).map_err(|_| ImgError::budget_exceeded(kind, u64::from(limit), val))
+}
+
+// ---------------------------------------------------------------------------
+// Shared metadata crop/ASCII helpers and seekable/parallel tile & strip decode
+// ---------------------------------------------------------------------------
+
+pub(super) type PartialCrop = (Option<[u32; 2]>, Option<[u32; 2]>);
+
+pub(super) fn read_bounded_ascii<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+    tag_id: u16,
+    max_bytes: u64,
+    label: &str,
+) -> ImgResult<Option<String>> {
+    let Some(tag) = ifd.raw_tags.get(&tag_id) else {
+        return Ok(None);
+    };
+    if !matches!(tag.field_type, TYPE_ASCII | TYPE_BYTE | TYPE_UNDEFINED) {
+        return Ok(None);
+    }
+    if tag.payload_bytes > max_bytes {
+        return Err(ImgError::malformed_bounds(
+            format!("{label} exceeds {max_bytes} bytes"),
+            None,
+            max_bytes,
+            tag.payload_bytes,
+        ));
+    }
+    ctx.budget.check_metadata_bytes(tag.payload_bytes)?;
+    let bytes = ctx.read_tag_bytes(tag)?;
+    let raw = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+    let s = String::from_utf8_lossy(raw).trim().to_owned();
+    Ok((!s.is_empty()).then_some(s))
+}
+
+pub(super) fn read_active_area_ifd<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+    fmt: &str,
+) -> ImgResult<Option<[u32; 4]>> {
+    let Some(tag) = ifd.raw_tags.get(&TAG_ACTIVE_AREA) else {
+        return Ok(None);
+    };
+    if tag.count != 4 {
+        return Err(ImgError::malformed_bounds(
+            format!("{fmt} ActiveArea (50829) must contain 4 entries"),
+            None,
+            4,
+            tag.count,
+        ));
+    }
+    let vals = ctx.read_tag_u64_vec(tag)?;
+    let mut out = [0u32; 4];
+    for (dst, &v) in out.iter_mut().zip(&vals) {
+        *dst = u32::try_from(v).map_err(|_| {
+            ImgError::malformed(format!("{fmt} ActiveArea entry overflows u32"), None)
+        })?;
+    }
+    Ok(Some(out))
+}
+
+pub(super) fn read_u32_pair_tag<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    tag: &RawTagEntry,
+    fmt: &str,
+    label: &str,
+) -> ImgResult<[u32; 2]> {
+    if tag.count != 2 {
+        return Err(ImgError::malformed_bounds(
+            format!("{fmt} {label} must contain 2 entries"),
+            None,
+            2,
+            tag.count,
+        ));
+    }
+    if tag.field_type == TYPE_RATIONAL {
+        let vals = ctx.read_tag_f32_vec(tag)?;
+        let mut out = [0u32; 2];
+        for (dst, &v) in out.iter_mut().zip(&vals) {
+            if !v.is_finite() || v < 0.0 || v > u32::MAX as f32 || (v - v.round()).abs() > 1e-4 {
+                return Err(ImgError::malformed(
+                    format!("{fmt} {label} RATIONAL must be a non-negative integer"),
+                    None,
+                ));
+            }
+            *dst = v.round() as u32;
+        }
+        return Ok(out);
+    }
+    let vals = ctx.read_tag_u64_vec(tag)?;
+    let a = u32::try_from(vals[0])
+        .map_err(|_| ImgError::malformed(format!("{fmt} {label} overflows u32"), None))?;
+    let b = u32::try_from(vals[1])
+        .map_err(|_| ImgError::malformed(format!("{fmt} {label} overflows u32"), None))?;
+    Ok([a, b])
+}
+
+pub(super) fn validate_active_area(
+    area: Option<[u32; 4]>,
+    width: u32,
+    height: u32,
+    fmt: &str,
+) -> ImgResult<Option<[u32; 4]>> {
+    let Some([top, left, bottom, right]) = area else {
+        return Ok(None);
+    };
+    if top >= bottom || bottom > height || left >= right || right > width {
+        return Err(ImgError::malformed_bounds(
+            format!(
+                "{fmt} ActiveArea [{top}, {left}, {bottom}, {right}] invalid for {width}x{height}"
+            ),
+            None,
+            u64::from(width.max(height)),
+            u64::from(bottom.max(right)),
+        ));
+    }
+    Ok(Some([top, left, bottom, right]))
+}
+
+pub(super) fn validate_default_crop(
+    dng_crop: Option<PartialCrop>,
+    vendor_crop: Option<[u32; 4]>,
+    active_area: Option<[u32; 4]>,
+    dims: (u32, u32),
+    fmt: &str,
+    vendor_label: &str,
+) -> ImgResult<Option<[u32; 4]>> {
+    let (width, height) = dims;
+    let [aa_top, aa_left, aa_bottom, aa_right] = active_area.unwrap_or([0, 0, height, width]);
+    let (aa_w, aa_h) = (aa_right - aa_left, aa_bottom - aa_top);
+    if let Some((origin, size)) = dng_crop {
+        let [x, y] = origin.unwrap_or([0, 0]);
+        let [w, h] = size.unwrap_or([aa_w.saturating_sub(x), aa_h.saturating_sub(y)]);
+        let xe = x.checked_add(w);
+        let ye = y.checked_add(h);
+        if w == 0 || h == 0 || xe.is_none_or(|v| v > aa_w) || ye.is_none_or(|v| v > aa_h) {
+            return Err(ImgError::malformed_bounds(
+                format!("{fmt} DefaultCrop [{x}, {y}, {w}, {h}] invalid for {aa_w}x{aa_h}"),
+                None,
+                u64::from(aa_w.max(aa_h)),
+                u64::from(x.saturating_add(w).max(y.saturating_add(h))),
+            ));
+        }
+        return Ok(Some([x, y, w, h]));
+    }
+    if let Some([x, y, w, h]) = vendor_crop {
+        let xe = x.checked_add(w);
+        let ye = y.checked_add(h);
+        if w == 0
+            || h == 0
+            || x < aa_left
+            || y < aa_top
+            || xe.is_none_or(|v| v > aa_right)
+            || ye.is_none_or(|v| v > aa_bottom)
+        {
+            return Err(ImgError::malformed_bounds(
+                format!(
+                    "{fmt} {vendor_label} [{x}, {y}, {w}, {h}] outside active [{aa_top}, {aa_left}, {aa_bottom}, {aa_right}]"
+                ),
+                None,
+                u64::from(aa_right.max(aa_bottom)),
+                u64::from(x.saturating_add(w).max(y.saturating_add(h))),
+            ));
+        }
+        return Ok(Some([x - aa_left, y - aa_top, w, h]));
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RawExec<'a> {
+    pub(super) simd_enabled: bool,
+    pub(super) max_workers: usize,
+    pub(super) executor: Option<&'a RawBandExecutor<'a>>,
+}
+
+impl RawExec<'_> {
+    pub(super) const SEQUENTIAL: Self = Self {
+        simd_enabled: false,
+        max_workers: 1,
+        executor: None,
+    };
+
+    pub(super) fn active_workers(
+        self,
+        items: usize,
+        out_bytes: u64,
+        per_worker_scratch: u64,
+        budget: &ResourceBudget,
+    ) -> usize {
+        if self.executor.is_none() || self.max_workers <= 1 || items <= 1 {
+            return 1;
+        }
+        let avail = budget.max_live_bytes.saturating_sub(out_bytes);
+        let budget_cap = avail
+            .checked_div(per_worker_scratch)
+            .and_then(|q| usize::try_from(q.max(1)).ok())
+            .unwrap_or(self.max_workers);
+        self.max_workers.min(budget_cap).min(items).max(1)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TileGrid {
+    pub(super) cols: u32,
+    pub(super) rows: u32,
+    pub(super) tile_w: u32,
+    pub(super) tile_h: u32,
+}
+
+pub(super) fn tile_grid_from(
+    cols: u32,
+    rows: u32,
+    tiles: &[TileChunk],
+    fmt: &str,
+) -> ImgResult<TileGrid> {
+    let first = tiles
+        .first()
+        .ok_or_else(|| ImgError::malformed(format!("{fmt} tile grid is empty"), None))?;
+    Ok(TileGrid {
+        cols,
+        rows,
+        tile_w: first.tile_w,
+        tile_h: first.tile_h,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Region {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) w: u32,
+    pub(super) h: u32,
+}
+
+impl Region {
+    pub(super) fn from_rect(rect: (u32, u32, u32, u32)) -> ImgResult<Self> {
+        let (x, y, w, h) = rect;
+        if w == 0 || h == 0 {
+            return Err(ImgError::malformed(
+                "camera RAW ROI width and height must be strictly positive",
+                None,
+            ));
+        }
+        x.checked_add(w).ok_or_else(|| {
+            ImgError::overflow("raw_roi_x_end", Some(u64::from(x)), Some(u64::from(w)))
+        })?;
+        y.checked_add(h).ok_or_else(|| {
+            ImgError::overflow("raw_roi_y_end", Some(u64::from(y)), Some(u64::from(h)))
+        })?;
+        Ok(Self { x, y, w, h })
+    }
+
+    #[inline]
+    pub(super) fn x_end(self) -> u32 {
+        self.x + self.w
+    }
+
+    #[inline]
+    pub(super) fn y_end(self) -> u32 {
+        self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DecodeCtx<'a> {
+    pub(super) source: &'a dyn ByteSource,
+    pub(super) budget: &'a ResourceBudget,
+    pub(super) already_read: u64,
+    pub(super) mask: u16,
+    pub(super) exec: RawExec<'a>,
+}
+
+pub(super) fn alloc_px_count(out_bytes: u64) -> ImgResult<usize> {
+    usize::try_from(out_bytes / 2)
+        .map_err(|_| ImgError::overflow("raw_pixels_usize", Some(out_bytes / 2), None))
+}
+
+pub(super) fn split_row_bands<'a>(
+    mut buf: &'a mut [u16],
+    row_len: usize,
+    heights: &[u32],
+) -> Vec<&'a mut [u16]> {
+    let mut bands = Vec::with_capacity(heights.len());
+    for &h in heights {
+        let (head, tail) = buf.split_at_mut((h as usize) * row_len);
+        bands.push(head);
+        buf = tail;
+    }
+    bands
+}
+
+pub(super) trait TileDecoder: Sync {
+    fn chunk(&self, idx: usize) -> TileChunk;
+    fn scratch_bytes(&self, t: TileChunk) -> u64;
+    /// `true` when `decode_one_into` decodes directly into `dst` without allocating a second
+    /// full-tile `Vec<u16>`.
+    fn decodes_in_place(&self) -> bool;
+    fn decode_one(
+        &self,
+        idx: usize,
+        source: &dyn ByteSource,
+        mask: u16,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<u16>>;
+    fn decode_one_into(
+        &self,
+        idx: usize,
+        source: &dyn ByteSource,
+        mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()>;
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TileSlice<'a> {
+    Ljpeg(&'a [TileChunk]),
+    Packed(&'a [(TileChunk, RawPackFormat)]),
+}
+
+impl TileDecoder for TileSlice<'_> {
+    #[inline]
+    fn chunk(&self, idx: usize) -> TileChunk {
+        match *self {
+            Self::Ljpeg(ts) => ts[idx],
+            Self::Packed(ts) => ts[idx].0,
+        }
+    }
+
+    #[inline]
+    fn scratch_bytes(&self, t: TileChunk) -> u64 {
+        let tile_raw = u64::from(t.tile_w)
+            .saturating_mul(u64::from(t.tile_h))
+            .saturating_mul(2);
+        let extra = match *self {
+            Self::Ljpeg(_) => ljpeg_row_scratch_bytes(t.tile_w),
+            Self::Packed(_) => 0,
+        };
+        t.byte_count.saturating_add(tile_raw).saturating_add(extra)
+    }
+
+    #[inline]
+    fn decodes_in_place(&self) -> bool {
+        matches!(self, Self::Ljpeg(_))
+    }
+
+    fn decode_one(
+        &self,
+        idx: usize,
+        source: &dyn ByteSource,
+        _mask: u16,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<u16>> {
+        match *self {
+            Self::Ljpeg(ts) => {
+                let t = ts[idx];
+                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
+                ljpeg::decode_ljpeg(&buf, t.tile_w as usize, t.tile_h as usize, budget)
+            }
+            Self::Packed(ts) => {
+                let (t, pack) = ts[idx];
+                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
+                let stride = pack.min_row_bytes(t.tile_w)?;
+                let tile_px = alloc_px_count(check_mosaic_bytes(t.tile_w, t.tile_h, budget)?)?;
+                let mut dec = Vec::with_capacity(tile_px);
+                unpack_packed_rows(
+                    &buf,
+                    t.tile_w as usize,
+                    t.tile_h as usize,
+                    pack,
+                    stride,
+                    &mut dec,
+                )?;
+                Ok(dec)
+            }
+        }
+    }
+
+    fn decode_one_into(
+        &self,
+        idx: usize,
+        source: &dyn ByteSource,
+        mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        match *self {
+            Self::Ljpeg(ts) => {
+                let t = ts[idx];
+                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
+                ljpeg::decode_ljpeg_into(
+                    &buf,
+                    t.tile_w as usize,
+                    t.tile_h as usize,
+                    mask,
+                    dst,
+                    budget,
+                )
+            }
+            Self::Packed(_) => {
+                let dec = self.decode_one(idx, source, mask, budget)?;
+                dst.copy_from_slice(&dec);
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(super) fn blit_tile_into_band(
+    dec: &[u16],
+    t: TileChunk,
+    roi: Region,
+    band_y0: u32,
+    mask: u16,
+    band: &mut [u16],
+) {
+    let ix0 = t.dst_x.max(roi.x);
+    let iy0 = t.dst_y.max(roi.y);
+    let ix1 = (t.dst_x + t.valid_w).min(roi.x_end());
+    let iy1 = (t.dst_y + t.valid_h).min(roi.y_end());
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return;
+    }
+    let tw = t.tile_w as usize;
+    let rw = roi.w as usize;
+    let copy_w = (ix1 - ix0) as usize;
+    for y in iy0..iy1 {
+        let src_off = ((y - t.dst_y) as usize) * tw + (ix0 - t.dst_x) as usize;
+        let dst_off = ((y - band_y0) as usize) * rw + (ix0 - roi.x) as usize;
+        for x in 0..copy_w {
+            band[dst_off + x] = dec[src_off + x] & mask;
+        }
+    }
+}
+
+pub(super) fn decode_tiles_region<T: TileDecoder>(
+    dctx: DecodeCtx<'_>,
+    grid: TileGrid,
+    tiles: &T,
+    roi: Region,
+) -> ImgResult<(Vec<u16>, u64)> {
+    let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
+    let tx0 = roi.x / grid.tile_w;
+    let tx1 = (roi.x_end() - 1) / grid.tile_w;
+    let ty0 = roi.y / grid.tile_h;
+    let ty1 = (roi.y_end() - 1) / grid.tile_h;
+    let cols = grid.cols as usize;
+
+    let mut roi_payload = 0u64;
+    let mut max_scratch = 0u64;
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let t = tiles.chunk((ty as usize) * cols + (tx as usize));
+            roi_payload = roi_payload.saturating_add(t.byte_count);
+            max_scratch = max_scratch.max(tiles.scratch_bytes(t));
+        }
+    }
+    dctx.budget
+        .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
+    dctx.budget
+        .check_alloc_bytes(out_bytes.saturating_add(max_scratch))?;
+    let px = alloc_px_count(out_bytes)?;
+
+    let ty_count = (ty1 - ty0 + 1) as usize;
+    let tx_count = (tx1 - tx0 + 1) as usize;
+    let row_workers = if dctx.source.is_seekable() {
+        dctx.exec
+            .active_workers(ty_count, out_bytes, max_scratch, dctx.budget)
+    } else {
+        1
+    };
+
+    if row_workers > 1
+        && let Some(run) = dctx.exec.executor
+    {
+        let mut out = vec![0u16; px];
+        let mut row_starts = Vec::with_capacity(ty_count);
+        let mut row_heights = Vec::with_capacity(ty_count);
+        for ty in ty0..=ty1 {
+            let by0 = (ty * grid.tile_h).max(roi.y);
+            let by1 = (ty * grid.tile_h)
+                .saturating_add(grid.tile_h)
+                .min(roi.y_end());
+            row_starts.push(by0);
+            row_heights.push(by1 - by0);
+        }
+        let mut bands = split_row_bands(&mut out, roi.w as usize, &row_heights);
+        let mut base = 0usize;
+        while base < bands.len() {
+            let end = (base + row_workers).min(bands.len());
+            let batch_starts = &row_starts[base..end];
+            run(&mut bands[base..end], &|i, band| {
+                let ty = ty0 + (base + i) as u32;
+                let by0 = batch_starts[i];
+                for tx in tx0..=tx1 {
+                    let idx = (ty as usize) * cols + (tx as usize);
+                    let t = tiles.chunk(idx);
+                    let dec = tiles.decode_one(idx, dctx.source, dctx.mask, dctx.budget)?;
+                    blit_tile_into_band(&dec, t, roi, by0, dctx.mask, band);
+                }
+                Ok(())
+            })?;
+            base = end;
+        }
+        return Ok((out, max_scratch));
+    }
+
+    // Single tile row with multiple columns: dispatch bounded batches into reusable tile slots.
+    if ty_count == 1
+        && dctx.source.is_seekable()
+        && let Some(run) = dctx.exec.executor
+    {
+        let tile_raw = check_mosaic_bytes(grid.tile_w, grid.tile_h, dctx.budget)?;
+        let tile_px = alloc_px_count(tile_raw)?;
+        let extra_slot = if tiles.decodes_in_place() {
+            0
+        } else {
+            tile_raw
+        };
+        let col_workers = dctx.exec.active_workers(
+            tx_count,
+            out_bytes,
+            max_scratch.saturating_add(extra_slot),
+            dctx.budget,
+        );
+        if col_workers > 1 {
+            let mut out = vec![0u16; px];
+            let mut slots = vec![vec![0u16; tile_px]; col_workers];
+            let mut base = 0usize;
+            while base < tx_count {
+                let batch = (tx_count - base).min(col_workers);
+                {
+                    let mut refs: Vec<&mut [u16]> =
+                        slots[..batch].iter_mut().map(Vec::as_mut_slice).collect();
+                    run(&mut refs, &|i, slot| {
+                        let tx = tx0 + (base + i) as u32;
+                        let idx = (ty0 as usize) * cols + (tx as usize);
+                        tiles.decode_one_into(idx, dctx.source, dctx.mask, slot, dctx.budget)
+                    })?;
+                }
+                for (i, slot) in slots[..batch].iter().enumerate() {
+                    let tx = tx0 + (base + i) as u32;
+                    let t = tiles.chunk((ty0 as usize) * cols + (tx as usize));
+                    blit_tile_into_band(slot, t, roi, roi.y, dctx.mask, &mut out);
+                }
+                base += batch;
+            }
+            return Ok((out, max_scratch));
+        }
+    }
+
+    let mut out = Vec::new();
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let idx = (ty as usize) * cols + (tx as usize);
+            let t = tiles.chunk(idx);
+            let dec = tiles.decode_one(idx, dctx.source, dctx.mask, dctx.budget)?;
+            if out.is_empty() {
+                out = vec![0u16; px];
+            }
+            blit_tile_into_band(&dec, t, roi, roi.y, dctx.mask, &mut out);
+        }
+    }
+    Ok((out, max_scratch))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StripSpan {
+    pub(super) idx: usize,
+    pub(super) strip_y0: u32,
+    pub(super) iy0: u32,
+    pub(super) iy1: u32,
+}
+
+pub(super) fn intersecting_strips<I: IntoIterator<Item = u32>>(
+    rows_iter: I,
+    roi: Region,
+) -> Vec<StripSpan> {
+    let mut spans = Vec::new();
+    let mut y0 = 0u32;
+    for (idx, rows) in rows_iter.into_iter().enumerate() {
+        let y1 = y0.saturating_add(rows);
+        let iy0 = y0.max(roi.y);
+        let iy1 = y1.min(roi.y_end());
+        if iy0 < iy1 {
+            spans.push(StripSpan {
+                idx,
+                strip_y0: y0,
+                iy0,
+                iy1,
+            });
+        }
+        y0 = y1;
+        if y0 >= roi.y_end() {
+            break;
+        }
+    }
+    spans
+}
+
+pub(super) fn copy_strip_rows(
+    dec: &[u16],
+    full_w: usize,
+    span: StripSpan,
+    roi: Region,
+    mask: u16,
+    dst: &mut [u16],
+) {
+    let rw = roi.w as usize;
+    let rx = roi.x as usize;
+    for y in span.iy0..span.iy1 {
+        let src_off = ((y - span.strip_y0) as usize) * full_w + rx;
+        let dst_off = ((y - span.iy0) as usize) * rw;
+        for x in 0..rw {
+            dst[dst_off + x] = dec[src_off + x] & mask;
+        }
+    }
+}
+
+pub(super) fn decode_packed_strips_region(
+    dctx: DecodeCtx<'_>,
+    full_w: u32,
+    full_h: u32,
+    strips: &[(StripChunk, RawPackFormat)],
+    roi: Region,
+) -> ImgResult<Vec<u16>> {
+    let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
+    let spans = intersecting_strips(strips.iter().map(|(s, _)| s.rows), roi);
+    let roi_payload = sum_byte_counts(spans.iter().map(|sp| strips[sp.idx].0.byte_count));
+    dctx.budget
+        .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
+
+    let is_full = roi.x == 0 && roi.y == 0 && roi.w == full_w && roi.h == full_h;
+    let max_scratch = spans
+        .iter()
+        .map(|sp| {
+            let s = strips[sp.idx].0;
+            let row_raw = u64::from(full_w)
+                .saturating_mul(u64::from(s.rows))
+                .saturating_mul(2);
+            s.byte_count.saturating_add(row_raw)
+        })
+        .max()
+        .unwrap_or(0);
+    let workers = if dctx.source.is_seekable() {
+        dctx.exec
+            .active_workers(spans.len(), out_bytes, max_scratch, dctx.budget)
+    } else {
+        1
+    };
+    if is_full && workers == 1 {
+        return decode_packed_strips(dctx.source, full_w, full_h, strips, dctx.budget);
+    }
+
+    let max_chunk_plus_row = spans
+        .iter()
+        .map(|sp| {
+            let s = strips[sp.idx].0;
+            let rows = u64::from(sp.iy1 - sp.iy0);
+            s.byte_count
+                .saturating_add(u64::from(full_w).saturating_mul(rows).saturating_mul(2))
+        })
+        .max()
+        .unwrap_or(0);
+    dctx.budget
+        .check_alloc_bytes(out_bytes.saturating_add(max_chunk_plus_row))?;
+    let px = alloc_px_count(out_bytes)?;
+    let fw = full_w as usize;
+    let decode_span = |sp: StripSpan, dst: &mut [u16]| -> ImgResult<()> {
+        let (s, pack) = strips[sp.idx];
+        let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
+        let stride = pack.min_row_bytes(full_w)?;
+        let skip_rows = (sp.iy0 - sp.strip_y0) as usize;
+        let take_rows = (sp.iy1 - sp.iy0) as usize;
+        let mut dec = Vec::with_capacity(fw * take_rows);
+        unpack_packed_rows(
+            &buf[skip_rows * stride..],
+            fw,
+            take_rows,
+            pack,
+            stride,
+            &mut dec,
+        )?;
+        let local = StripSpan {
+            strip_y0: sp.iy0,
+            ..sp
+        };
+        copy_strip_rows(&dec, fw, local, roi, dctx.mask, dst);
+        Ok(())
+    };
+
+    if workers > 1
+        && let Some(run) = dctx.exec.executor
+    {
+        let mut out = vec![0u16; px];
+        let heights: Vec<u32> = spans.iter().map(|sp| sp.iy1 - sp.iy0).collect();
+        let mut bands = split_row_bands(&mut out, roi.w as usize, &heights);
+        let mut base = 0usize;
+        while base < bands.len() {
+            let end = (base + workers).min(bands.len());
+            let batch = &spans[base..end];
+            run(&mut bands[base..end], &|i, band| {
+                decode_span(batch[i], band)
+            })?;
+            base = end;
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::new();
+    let rw = roi.w as usize;
+    for sp in spans {
+        let (s, pack) = strips[sp.idx];
+        let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
+        if out.is_empty() {
+            out = vec![0u16; px];
+        }
+        let stride = pack.min_row_bytes(full_w)?;
+        let skip_rows = (sp.iy0 - sp.strip_y0) as usize;
+        let take_rows = (sp.iy1 - sp.iy0) as usize;
+        let mut dec = Vec::with_capacity(fw * take_rows);
+        unpack_packed_rows(
+            &buf[skip_rows * stride..],
+            fw,
+            take_rows,
+            pack,
+            stride,
+            &mut dec,
+        )?;
+        let local = StripSpan {
+            strip_y0: sp.iy0,
+            ..sp
+        };
+        let d0 = ((sp.iy0 - roi.y) as usize) * rw;
+        let d1 = ((sp.iy1 - roi.y) as usize) * rw;
+        copy_strip_rows(&dec, fw, local, roi, dctx.mask, &mut out[d0..d1]);
+    }
+    Ok(out)
+}
+
+pub(super) fn decode_ljpeg_strips_region(
+    dctx: DecodeCtx<'_>,
+    full_w: u32,
+    full_h: u32,
+    strips: &[StripChunk],
+    roi: Region,
+) -> ImgResult<Vec<u16>> {
+    let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
+    let spans = intersecting_strips(strips.iter().map(|s| s.rows), roi);
+    let roi_payload = sum_byte_counts(spans.iter().map(|sp| strips[sp.idx].byte_count));
+    dctx.budget
+        .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
+
+    let max_scratch = spans
+        .iter()
+        .map(|sp| {
+            let s = strips[sp.idx];
+            let strip_raw = u64::from(full_w)
+                .saturating_mul(u64::from(s.rows))
+                .saturating_mul(2);
+            s.byte_count
+                .saturating_add(strip_raw)
+                .saturating_add(ljpeg_row_scratch_bytes(full_w))
+        })
+        .max()
+        .unwrap_or(0);
+    let is_full = roi.x == 0 && roi.y == 0 && roi.w == full_w && roi.h == full_h;
+    let workers = if dctx.source.is_seekable() {
+        dctx.exec
+            .active_workers(spans.len(), out_bytes, max_scratch, dctx.budget)
+    } else {
+        1
+    };
+    if is_full && workers == 1 {
+        return decode_ljpeg_strips(dctx.source, full_w, full_h, strips, dctx.mask, dctx.budget);
+    }
+
+    dctx.budget
+        .check_alloc_bytes(out_bytes.saturating_add(max_scratch))?;
+    let px = alloc_px_count(out_bytes)?;
+    let fw = full_w as usize;
+    if workers > 1
+        && let Some(run) = dctx.exec.executor
+    {
+        let mut out = vec![0u16; px];
+        let heights: Vec<u32> = spans.iter().map(|sp| sp.iy1 - sp.iy0).collect();
+        let mut bands = split_row_bands(&mut out, roi.w as usize, &heights);
+        let mut base = 0usize;
+        while base < bands.len() {
+            let end = (base + workers).min(bands.len());
+            let batch = &spans[base..end];
+            run(&mut bands[base..end], &|i, band| {
+                let sp = batch[i];
+                let s = strips[sp.idx];
+                let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
+                let dec = ljpeg::decode_ljpeg(&buf, fw, s.rows as usize, dctx.budget)?;
+                copy_strip_rows(&dec, fw, sp, roi, dctx.mask, band);
+                Ok(())
+            })?;
+            base = end;
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::new();
+    let rw = roi.w as usize;
+    for sp in spans {
+        let s = strips[sp.idx];
+        let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
+        let dec = ljpeg::decode_ljpeg(&buf, fw, s.rows as usize, dctx.budget)?;
+        drop(buf);
+        if out.is_empty() {
+            out = vec![0u16; px];
+        }
+        let d0 = ((sp.iy0 - roi.y) as usize) * rw;
+        let d1 = ((sp.iy1 - roi.y) as usize) * rw;
+        copy_strip_rows(&dec, fw, sp, roi, dctx.mask, &mut out[d0..d1]);
+    }
+    Ok(out)
 }

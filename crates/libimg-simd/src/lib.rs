@@ -1011,6 +1011,91 @@ pub fn dng_gain_map_span_f32(row: &mut [f32], fx: &[f32], params: &[f32; 6], str
     scalar::dng_gain_map_span_f32(row, fx, params, stride);
 }
 
+/// Evaluate directional X-Trans 6×6 green reconstruction across `count` same-phase pixels at
+/// stride `6` (`plane[start + 6 * i]`), writing results to `out[i * out_stride]`.
+///
+/// Each entry in `dirs` holds `[t, span_step, dist_penalty, cn_step, cp_step]` (`cn_step == 0.0`
+/// or `cp_step == 0.0` marks an absent same-color tap) paired with `dir_offs`
+/// `[g_neg_off, g_pos_off, cn_off, cp_off]`. Uses separate `f64` multiply, add, and divide
+/// (no FMA) in exact tap order for bit-exact parity with [`scalar::xtrans_green_phase_f32`].
+/// Returns `false` without panicking if bounds are invalid or any pixel had zero valid
+/// directional weights (so the caller can invoke its fallback). Dispatches to AVX2 on `x86_64`
+/// and NEON on `aarch64`.
+#[inline]
+pub fn xtrans_green_phase_f32(
+    plane: &[f32],
+    start: usize,
+    count: usize,
+    dirs: &[[f64; 5]],
+    dir_offs: &[[isize; 4]],
+    out: &mut [f32],
+    out_stride: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe {
+                x86_64::tiff_dng_kernels::xtrans_green_phase_f32(
+                    plane, start, count, dirs, dir_offs, out, out_stride,
+                )
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe {
+                aarch64::xtrans_green_phase_f32(
+                    plane, start, count, dirs, dir_offs, out, out_stride,
+                )
+            };
+        }
+    }
+    scalar::xtrans_green_phase_f32(plane, start, count, dirs, dir_offs, out, out_stride)
+}
+
+/// Evaluate edge-aware ratio-corrected X-Trans 6×6 chroma reconstruction across `count`
+/// same-phase pixels at stride `6`, where `layout = [plane_start, green_start, count, out_stride]`,
+/// `tap_offs` holds `[plane_off, green_off]` pairs, and `tap_d2` holds squared tap distances.
+///
+/// Uses separate `f64` multiply, add, and divide (no FMA) in exact tap order for bit-exact parity
+/// with [`scalar::xtrans_chroma_phase_f32`]. Returns `false` without panicking if bounds are
+/// invalid or any pixel had zero valid neighbor weights. Dispatches to AVX2 on `x86_64` and NEON
+/// on `aarch64`.
+#[inline]
+pub fn xtrans_chroma_phase_f32(
+    plane: &[f32],
+    green: &[f32],
+    layout: &[usize; 4],
+    tap_offs: &[[isize; 2]],
+    tap_d2: &[f64],
+    out: &mut [f32],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe {
+                x86_64::tiff_dng_kernels::xtrans_chroma_phase_f32(
+                    plane, green, layout, tap_offs, tap_d2, out,
+                )
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe {
+                aarch64::xtrans_chroma_phase_f32(plane, green, layout, tap_offs, tap_d2, out)
+            };
+        }
+    }
+    scalar::xtrans_chroma_phase_f32(plane, green, layout, tap_offs, tap_d2, out)
+}
+
 /// Normalize and white-balance one alternating-phase Bayer row of `u16` sensor samples into `dst`,
 /// writing `n = src.len().min(dst.len())` values.
 ///

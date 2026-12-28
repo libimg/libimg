@@ -943,8 +943,8 @@ impl ImgContext {
 
     /// Decode a vendor camera RAW CFA mosaic from any [`libimg_io::ByteSource`] under
     /// `self.budget`, honoring [`Self::simd_enabled`] and dispatching eligible seekable
-    /// multi-tile/multi-strip work (such as Sony ARW) through `executor` (e.g.
-    /// [`SequentialExecutor`] or `RayonExecutor` under `feature = "parallel"`).
+    /// multi-tile/multi-strip work (Sony ARW, Nikon NEF, and Fujifilm RAF) through `executor`
+    /// (e.g. [`SequentialExecutor`] or `RayonExecutor` under `feature = "parallel"`).
     pub fn decode_camera_raw_source_with<
         S: libimg_io::ByteSource + ?Sized,
         E: TileExecutor + ?Sized,
@@ -1012,6 +1012,27 @@ impl ImgContext {
                 u16_exec: Some(&run_u16),
                 f32_exec: Some(&run_f32),
             },
+        )
+    }
+
+    /// Demosaic a 6×6 X-Trans [`libimg_raw::RawMosaicBuffer`] under `self.budget`, honoring
+    /// [`Self::simd_enabled`] and dispatching budget-capped row bands through `executor`.
+    pub fn demosaic_xtrans_with<E: TileExecutor + ?Sized>(
+        &self,
+        mosaic: &libimg_raw::RawMosaicBuffer,
+        algorithm: libimg_raw::DemosaicAlgorithm,
+        executor: &E,
+    ) -> ImgResult<Vec<[f32; 4]>> {
+        let run_f32 = |bands: &mut [&mut [f32]], task: &libimg_raw::RawF32BandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_raw::demosaic_xtrans_with_bands(
+            mosaic,
+            algorithm,
+            &self.budget,
+            self.simd_enabled(),
+            executor.max_workers(),
+            Some(&run_f32),
         )
     }
 
