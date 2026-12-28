@@ -61,10 +61,88 @@ fn ycbcr_pixel(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
 /// 50-instruction 3-byte interleave shuffle cascade.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(never)]
-fn ycbcr_256_to_rgbx(y: &[u8; 256], cb: &[u8; 256], cr: &[u8; 256], rgbx: &mut [[u16; 2]; 256]) {
+fn ycbcr_256_to_planar(
+    y: &[u8; 256],
+    cb: &[u8; 256],
+    cr: &[u8; 256],
+    r: &mut [u8; 256],
+    g: &mut [u8; 256],
+    b: &mut [u8; 256],
+) {
     for i in 0..256 {
-        let (r, g, b) = ycbcr_pixel(y[i], cb[i], cr[i]);
-        rgbx[i] = [u16::from(r) | (u16::from(g) << 8), u16::from(b)];
+        let yi = i16::from(y[i]);
+        let cbs = i16::from(cb[i]) - 128;
+        let crs = i16::from(cr[i]) - 128;
+        let cbs2 = cbs + cbs;
+        let crs2 = crs + crs;
+        let yi2 = yi + yi + 1;
+        let rv = (yi2 + crs2 + mulhi_i16(crs2, 26_345)) >> 1;
+        let bv = (yi2 + cbs2 + cbs2 + mulhi_i16(cbs2, -14_942)) >> 1;
+        let g_lo = (46 * crs - 25 * cbs) >> 8;
+        let gv = yi - crs + ((128 - 88 * cbs + 73 * crs + g_lo) >> 8);
+        r[i] = rv.clamp(0, 255) as u8;
+        g[i] = gv.clamp(0, 255) as u8;
+        b[i] = bv.clamp(0, 255) as u8;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn interleave_planar_256_u64(r: &mut [u8; 256], g: &mut [u8; 256], b: &mut [u8; 256]) {
+    // 3-stage power-of-two byte/word/dword 3-way interleave in u64 lanes,
+    // transforming `r`/`g`/`b` in place (zero stack zero-init) so each triple
+    // `(r[8i..], g[8i..], b[8i..])` holds 24 contiguous interleaved RGB bytes.
+    const M8: u64 = 0x00ff_00ff_00ff_00ff;
+    const M16: u64 = 0x0000_ffff_0000_ffff;
+    const M32: u64 = 0x0000_0000_ffff_ffff;
+    let (rc, _) = r.as_chunks_mut::<8>();
+    let (gc, _) = g.as_chunks_mut::<8>();
+    let (bc, _) = b.as_chunks_mut::<8>();
+    for i in 0..32 {
+        let rd = u64::from_le_bytes(rc[i]);
+        let gd = u64::from_le_bytes(gc[i]);
+        let bd = u64::from_le_bytes(bc[i]);
+        let r_lo = rd & M8;
+        let b_lo = bd & M8;
+        let g_lo = gd & M8;
+        let rg = r_lo | (g_lo << 8);
+        let br = b_lo | (rd ^ r_lo);
+        let gb = ((gd ^ g_lo) >> 8) | (bd ^ b_lo);
+        let rg_lo = rg & M16;
+        let gb_lo = gb & M16;
+        let br_lo = br & M16;
+        let w0 = rg_lo | (br_lo << 16);
+        let w1 = gb_lo | (rg ^ rg_lo);
+        let w2 = ((br ^ br_lo) >> 16) | (gb ^ gb_lo);
+        let w0_lo = w0 & M32;
+        let w2_lo = w2 & M32;
+        rc[i] = (w0_lo | (w1 << 32)).to_le_bytes();
+        gc[i] = (w2_lo | (w0 ^ w0_lo)).to_le_bytes();
+        bc[i] = ((w1 >> 32) | (w2 ^ w2_lo)).to_le_bytes();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn pack_planar_256_to_rgb(
+    r: &mut [u8; 256],
+    g: &mut [u8; 256],
+    b: &mut [u8; 256],
+    out: &mut [u8; 768],
+) {
+    interleave_planar_256_u64(r, g, b);
+    let (rc, _) = r.as_chunks::<8>();
+    let (gc, _) = g.as_chunks::<8>();
+    let (bc, _) = b.as_chunks::<8>();
+    let (oc, _) = out.as_chunks_mut::<48>();
+    for k in 0..16 {
+        let d = &mut oc[k];
+        d[0..8].copy_from_slice(&rc[k * 2]);
+        d[8..16].copy_from_slice(&gc[k * 2]);
+        d[16..24].copy_from_slice(&bc[k * 2]);
+        d[24..32].copy_from_slice(&rc[k * 2 + 1]);
+        d[32..40].copy_from_slice(&gc[k * 2 + 1]);
+        d[40..48].copy_from_slice(&bc[k * 2 + 1]);
     }
 }
 
@@ -77,23 +155,57 @@ fn ycbcr_slice_to_rgbx(y: &[u8], cb: &[u8], cr: &[u8], rgbx: &mut [[u16; 2]]) {
     }
 }
 
-/// Pack 256 `[r | (g << 8), b]` pixels into 768 interleaved RGB8 bytes using
-/// overlapping 8-byte little-endian pair stores (2 pixels per store).
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(never)]
-fn pack_rgbx_256_to_rgb(rgbx: &[[u16; 2]; 256], out: &mut [u8; 768]) {
-    for i in 0..127 {
-        let [rg0, b0] = rgbx[i * 2];
-        let [rg1, b1] = rgbx[i * 2 + 1];
-        let p0 = u64::from(u32::from(rg0) | (u32::from(b0) << 16));
-        let p1 = u64::from(u32::from(rg1) | (u32::from(b1) << 16));
-        out[i * 6..i * 6 + 8].copy_from_slice(&(p0 | (p1 << 24)).to_le_bytes());
+fn pack_planar_256_append_rgb(
+    r: &mut [u8; 256],
+    g: &mut [u8; 256],
+    b: &mut [u8; 256],
+    out: &mut Vec<u8>,
+) {
+    out.reserve(768);
+    interleave_planar_256_u64(r, g, b);
+    let (rc, _) = r.as_chunks::<8>();
+    let (gc, _) = g.as_chunks::<8>();
+    let (bc, _) = b.as_chunks::<8>();
+    for k in 0..16 {
+        let mut d = [0u8; 48];
+        d[0..8].copy_from_slice(&rc[k * 2]);
+        d[8..16].copy_from_slice(&gc[k * 2]);
+        d[16..24].copy_from_slice(&bc[k * 2]);
+        d[24..32].copy_from_slice(&rc[k * 2 + 1]);
+        d[32..40].copy_from_slice(&gc[k * 2 + 1]);
+        d[40..48].copy_from_slice(&bc[k * 2 + 1]);
+        out.extend_from_slice(&d);
     }
-    let [rg0, b0] = rgbx[254];
-    let [rg1, b1] = rgbx[255];
-    let p0 = u64::from(u32::from(rg0) | (u32::from(b0) << 16));
-    let p1 = u64::from(u32::from(rg1) | (u32::from(b1) << 16));
-    out[762..768].copy_from_slice(&(p0 | (p1 << 24)).to_le_bytes()[..6]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+pub(super) fn ycbcr_256_to_rgb(
+    y: &[u8; 256],
+    cb: &[u8; 256],
+    cr: &[u8; 256],
+    out: &mut [u8; 768],
+    planes: &mut [[u8; 256]; 3],
+) {
+    let [rp, gp, bp] = planes;
+    ycbcr_256_to_planar(y, cb, cr, rp, gp, bp);
+    pack_planar_256_to_rgb(rp, gp, bp, out);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+pub(super) fn ycbcr_256_append_rgb(
+    y: &[u8; 256],
+    cb: &[u8; 256],
+    cr: &[u8; 256],
+    out: &mut Vec<u8>,
+    planes: &mut [[u8; 256]; 3],
+) {
+    let [rp, gp, bp] = planes;
+    ycbcr_256_to_planar(y, cb, cr, rp, gp, bp);
+    pack_planar_256_append_rgb(rp, gp, bp, out);
 }
 
 /// Convert `width` samples of planar YCbCr to interleaved RGB8, reusing a
@@ -124,21 +236,24 @@ pub(super) fn ycbcr_to_rgb_row_scratch(
         let (cbc, cbr) = cb.as_chunks::<256>();
         let (crc, crr) = cr.as_chunks::<256>();
         let (oc, _) = out.as_chunks_mut::<768>();
-        for (((y256, cb256), cr256), o768) in yc.iter().zip(cbc).zip(crc).zip(oc) {
-            ycbcr_256_to_rgbx(y256, cb256, cr256, rgbx);
-            pack_rgbx_256_to_rgb(rgbx, o768);
+        if !yc.is_empty() {
+            let mut planes = [[0u8; 256]; 3];
+            for (((y256, cb256), cr256), o768) in yc.iter().zip(cbc).zip(crc).zip(oc) {
+                ycbcr_256_to_rgb(y256, cb256, cr256, o768, &mut planes);
+            }
+            if yr.len() >= 128
+                && let (Some(yt), Some(cbt), Some(crt), Some(ot)) = (
+                    y.last_chunk::<256>(),
+                    cb.last_chunk::<256>(),
+                    cr.last_chunk::<256>(),
+                    out.last_chunk_mut::<768>(),
+                )
+            {
+                ycbcr_256_to_rgb(yt, cbt, crt, ot, &mut planes);
+                return;
+            }
         }
-        if yr.len() >= 128
-            && let (Some(yt), Some(cbt), Some(crt), Some(ot)) = (
-                y.last_chunk::<256>(),
-                cb.last_chunk::<256>(),
-                cr.last_chunk::<256>(),
-                out.last_chunk_mut::<768>(),
-            )
-        {
-            ycbcr_256_to_rgbx(yt, cbt, crt, rgbx);
-            pack_rgbx_256_to_rgb(rgbx, ot);
-        } else if yr.len() >= 16 {
+        if yr.len() >= 16 {
             let n = yr.len();
             let or = &mut out[(width - n) * 3..];
             ycbcr_slice_to_rgbx(yr, cbr, crr, &mut rgbx[..n]);
@@ -324,6 +439,16 @@ pub(super) fn upsample_h2v2_row(
             let n = u16::from(nr64[i]);
             t[i + 1] = (n << 1) + n + u16::from(fr64[i]);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        for i in 0..64 {
+            let a = t[i];
+            let b = t[i + 1];
+            let s = a + b + 8;
+            let lo = (s + a + a) >> 4;
+            let hi = ((s + b + b) << 4) & 0xFF00;
+            m128[i * 2..i * 2 + 2].copy_from_slice(&(lo | hi).to_le_bytes());
+        }
+        #[cfg(target_arch = "wasm32")]
         for i in 0..64 {
             let a = t[i];
             let b = t[i + 1];
@@ -383,6 +508,72 @@ pub(super) fn upsample_generic_row(
         let sx = ((x * h_samp) / max_h).min(last);
         *d = src[sx];
     }
+}
+
+/// Precompute horizontal `3:1` and `1:3` chroma sums (`hl[i] = 3*c[i]+c[i+1]`,
+/// `hh[i] = c[i]+3*c[i+1]`) for `cw - 1` adjacent pairs.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+pub(super) fn h2v2_horiz_init(c: &[u8], hl: &mut [u16], hh: &mut [u16], cw: usize) {
+    if cw <= 1 {
+        return;
+    }
+    let pairs = cw - 1;
+    let (a, b) = (&c[..pairs], &c[1..cw]);
+    let (hl, hh) = (&mut hl[..pairs], &mut hh[..pairs]);
+    for i in 0..pairs {
+        let x = u16::from(a[i]);
+        let y = u16::from(b[i]);
+        let s = x + y;
+        hl[i] = s + x + x;
+        hh[i] = s + y + y;
+    }
+}
+
+/// Emit both luma-rate rows between the previously initialized chroma row
+/// (whose endpoints are `prev_first`/`prev_last` and horizontal sums live in
+/// `hl`/`hh`) and `c1`, updating `hl`/`hh` in place for the next row pair.
+/// Bit-exact with two calls to [`upsample_h2v2_row`] (`3*(3a+b)+(3c+d) == 3*(3a+c)+(3b+d)`).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+pub(super) fn h2v2_horiz_step(
+    c1: &[u8],
+    prev_ends: (u8, u8),
+    h: (&mut [u16], &mut [u16]),
+    out0: &mut [u8],
+    out1: &mut [u8],
+    cw: usize,
+) -> (u8, u8) {
+    let c1 = &c1[..cw];
+    let f1 = c1[0];
+    let l1_end = c1[cw - 1];
+    let (a0, b0) = (u16::from(prev_ends.0), u16::from(f1));
+    out0[0] = ((3 * a0 + b0 + 2) >> 2) as u8;
+    out1[0] = ((a0 + 3 * b0 + 2) >> 2) as u8;
+    let pairs = cw - 1;
+    let (a, b) = (&c1[..pairs], &c1[1..cw]);
+    let (hl, hh) = (&mut h.0[..pairs], &mut h.1[..pairs]);
+    let (d0, _) = out0[1..1 + pairs * 2].as_chunks_mut::<2>();
+    let (d1, _) = out1[1..1 + pairs * 2].as_chunks_mut::<2>();
+    for i in 0..pairs {
+        let x = u16::from(a[i]);
+        let y = u16::from(b[i]);
+        let s = x + y;
+        let l1 = s + x + x;
+        let h1 = s + y + y;
+        let l0 = hl[i];
+        let h0 = hh[i];
+        hl[i] = l1;
+        hh[i] = h1;
+        let sl = l0 + l1 + 8;
+        let sh = h0 + h1 + 8;
+        d0[i] = (((sl + l0 + l0) >> 4) | (((sh + h0 + h0) << 4) & 0xFF00)).to_le_bytes();
+        d1[i] = (((sl + l1 + l1) >> 4) | (((sh + h1 + h1) << 4) & 0xFF00)).to_le_bytes();
+    }
+    let (ae, be) = (u16::from(prev_ends.1), u16::from(l1_end));
+    out0[2 * cw - 1] = ((3 * ae + be + 2) >> 2) as u8;
+    out1[2 * cw - 1] = ((ae + 3 * be + 2) >> 2) as u8;
+    (f1, l1_end)
 }
 
 #[cfg(test)]
@@ -472,5 +663,58 @@ mod tests {
             assert_eq!(got[w * 2 - 1], ((t(w - 1) + 2) >> 2) as u8, "w={w} tail");
             assert_eq!(&got[w * 2..], &[0x5A; 2], "sentinel w={w}");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn h2v2_horiz_step_and_ycbcr_256_append_match_reference() {
+        let mut hl = [0u16; 2048];
+        let mut hh = [0u16; 2048];
+        for &cw in &[1usize, 2, 3, 7, 16, 63, 64, 65, 1134, 2048] {
+            let rows: Vec<Vec<u8>> = (0..4)
+                .map(|r| {
+                    (0..cw)
+                        .map(|i| ((i * 37 + r * 91 + 13) & 0xFF) as u8)
+                        .collect()
+                })
+                .collect();
+            h2v2_horiz_init(&rows[0], &mut hl, &mut hh, cw);
+            let mut ends = (rows[0][0], rows[0][cw - 1]);
+            let mut g0 = vec![0u8; cw * 2];
+            let mut g1 = vec![0u8; cw * 2];
+            let mut e0 = vec![0u8; cw * 2];
+            let mut e1 = vec![0u8; cw * 2];
+            for r in 0..3 {
+                ends =
+                    h2v2_horiz_step(&rows[r + 1], ends, (&mut hl, &mut hh), &mut g0, &mut g1, cw);
+                upsample_h2v2_row(&rows[r], &rows[r + 1], &mut e0, cw, false);
+                upsample_h2v2_row(&rows[r + 1], &rows[r], &mut e1, cw, false);
+                assert_eq!(g0, e0, "cw={cw} r={r} out0");
+                assert_eq!(g1, e1, "cw={cw} r={r} out1");
+            }
+        }
+
+        let mut y = [0u8; 256];
+        let mut cb = [0u8; 256];
+        let mut cr = [0u8; 256];
+        for i in 0..256 {
+            y[i] = ((i * 53 + 7) & 0xFF) as u8;
+            cb[i] = ((i * 101 + 3) & 0xFF) as u8;
+            cr[i] = ((i * 197 + 19) & 0xFF) as u8;
+        }
+        let mut planes = [[0u8; 256]; 3];
+        let mut got_vec = Vec::new();
+        ycbcr_256_append_rgb(&y, &cb, &cr, &mut got_vec, &mut planes);
+        let mut got_arr = [0u8; 768];
+        ycbcr_256_to_rgb(&y, &cb, &cr, &mut got_arr, &mut planes);
+        let mut exp = [0u8; 768];
+        for i in 0..256 {
+            let (r, g, b) = ycbcr_pixel(y[i], cb[i], cr[i]);
+            exp[i * 3] = r;
+            exp[i * 3 + 1] = g;
+            exp[i * 3 + 2] = b;
+        }
+        assert_eq!(got_vec.as_slice(), exp.as_slice());
+        assert_eq!(got_arr, exp);
     }
 }

@@ -1802,16 +1802,13 @@ pub(crate) fn av1_rect_fits(len: usize, stride: usize, w: usize, h: usize) -> bo
             .is_some_and(|need| need <= len)
 }
 
-#[inline]
+#[inline(always)]
 fn av1_tx_kind_valid(kind: Av1Tx1d, log2: u8) -> bool {
-    match kind {
-        Av1Tx1d::Dct => (2..=6).contains(&log2),
-        Av1Tx1d::Adst => (2..=4).contains(&log2),
-        Av1Tx1d::Idtx => (2..=5).contains(&log2),
-    }
+    const MAX_LOG2: [u8; 3] = [6, 4, 5];
+    log2 >= 2 && log2 <= MAX_LOG2[kind as usize]
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn av1_tx_valid(
     coeffs_len: usize,
     dst_len: usize,
@@ -1830,10 +1827,10 @@ pub(crate) fn av1_tx_valid(
     let th = h.min(32);
     let nr = usize::from(p.max_nz_row);
     let nc = usize::from(p.max_nz_col);
-    if nr == 0 || nc == 0 || nr > th || nc > tw || coeffs_len < nr * tw {
+    if nr.wrapping_sub(1) >= th || nc.wrapping_sub(1) >= tw || coeffs_len < nr * tw {
         return None;
     }
-    if !av1_rect_fits(dst_len, stride, w, h) {
+    if stride < w || (stride > (usize::MAX >> 6)) || (h - 1) * stride + w > dst_len {
         return None;
     }
     Some((w, h, tw, nr, nc))
@@ -3251,4 +3248,964 @@ pub fn xtrans_chroma_phase_f32(
         }
     }
     all_resolved
+}
+
+pub(crate) const AV1_PCDF4_G_MASK: u64 = 0x3FF | (0x3FF << 20) | (0x3FF << 40);
+pub(crate) const AV1_PCDF4_MIN_P2: u64 = 24 | (16 << 20) | (8 << 40);
+pub(crate) const AV1_PCDF4_D_MASK: u64 = 0x7FF | (0x7FF << 20) | (0x7FF << 40);
+pub(crate) const AV1_PCDF4_TOP_ALL: u64 = 0x8000 | (0x8000 << 20) | (0x8000 << 40);
+pub(crate) static AV1_PCDF4_SYM_MASK: [u64; 4] = [0, (1 << 20) - 1, (1 << 40) - 1, (1 << 60) - 1];
+
+#[cold]
+#[inline(never)]
+pub(crate) fn av1_msac_refill_slow(
+    data: &[u8],
+    byte_pos: &mut usize,
+    eof_bits: &mut i64,
+    dif: u64,
+    cnt: i32,
+) -> (u64, i32) {
+    let shift = (48 - cnt).clamp(0, 63) as u32;
+    let nbytes = (shift >> 3) as usize;
+    let mut acc = 0u64;
+    for _ in 0..nbytes {
+        let b = if let Some(&raw) = data.get(*byte_pos) {
+            *byte_pos += 1;
+            !raw
+        } else {
+            *eof_bits = eof_bits.saturating_add(8);
+            0xFF
+        };
+        acc = (acc << 8) | u64::from(b);
+    }
+    let take = (nbytes as u32) * 8;
+    (dif | acc.wrapping_shl(shift - take), cnt + take as i32)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn av1_msac_refill(
+    data: &[u8],
+    byte_pos: &mut usize,
+    eof_bits: &mut i64,
+    dif: u64,
+    cnt: i32,
+) -> (u64, i32) {
+    let shift = (48 - cnt) as u32;
+    if shift <= 63
+        && let Some(chunk) = data.get(*byte_pos..).and_then(|s| s.first_chunk::<8>())
+    {
+        let w = u64::from_be_bytes(*chunk);
+        let nbytes = (shift >> 3) as usize;
+        let take = (nbytes as u32) * 8;
+        let inv = (!w) & u64::MAX.wrapping_shl(64 - take);
+        *byte_pos += nbytes;
+        (dif | inv.wrapping_shr(64 - shift), cnt + take as i32)
+    } else {
+        av1_msac_refill_slow(data, byte_pos, eof_bits, dif, cnt)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn av1_sum_dc_ctx_scalar(src: &[u8]) -> i32 {
+    match src.len() {
+        1 => i32::from((src[0] as i8) >> 6),
+        2 => i32::from((src[0] as i8) >> 6) + i32::from((src[1] as i8) >> 6),
+        4 => {
+            let w = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
+            let biased = ((w >> 6) & 0x0303_0303) ^ 0x0202_0202;
+            ((biased.wrapping_mul(0x0101_0101) >> 24) as i32) - 8
+        }
+        8 => {
+            let w = u64::from_ne_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]);
+            let biased = ((w >> 6) & 0x0303_0303_0303_0303) ^ 0x0202_0202_0202_0202;
+            ((biased.wrapping_mul(0x0101_0101_0101_0101) >> 56) as i32) - 16
+        }
+        _ => {
+            let mut ds = 0i32;
+            for &b in src {
+                ds += i32::from((b as i8) >> 6);
+            }
+            ds
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn av1_step_bool(dif: &mut u64, rng: &mut u32, cnt: &mut i32) -> bool {
+    let s2 = (*rng & !0xFF).wrapping_add(8);
+    let split64 = u64::from(s2) << 47;
+    let d = *dif;
+    let bit = d < split64;
+    let nr = core::hint::select_unpredictable(bit, s2, (*rng << 1).wrapping_sub(s2));
+    let nd = core::hint::select_unpredictable(bit, d, d.wrapping_sub(split64));
+    if nr.wrapping_sub(32768) < 32768 {
+        *rng = nr;
+        *dif = nd << 1;
+        *cnt -= 1;
+    } else if nr < 32768 {
+        *rng = nr << 1;
+        *dif = nd << 2;
+        *cnt -= 2;
+    } else {
+        *rng = nr >> 1;
+        *dif = nd;
+    }
+    bit
+}
+
+#[inline(always)]
+pub(crate) fn av1_step_packed4_scalar<const UPDATE: bool>(
+    cdf: &mut u64,
+    dif: &mut u64,
+    rng: &mut u32,
+    cnt: &mut i32,
+) -> usize {
+    use core::hint::select_unpredictable;
+    let raw = *cdf;
+    let r0 = *rng;
+    let val = (*dif >> 48) as u32;
+    let g = (raw >> 6) & AV1_PCDF4_G_MASK;
+    let p = g
+        .wrapping_mul(u64::from(r0 >> 8))
+        .wrapping_add(AV1_PCDF4_MIN_P2);
+    let v0 = ((p >> 1) as u32) & 0xFFFF;
+    let v1 = ((p >> 21) as u32) & 0xFFFF;
+    let v2 = ((p >> 41) as u32) & 0xFFFF;
+    let b0 = val < v0;
+    let b1 = val < v1;
+    let b2 = val < v2;
+    let p01 = select_unpredictable(b0, v0, r0);
+    let c01 = select_unpredictable(b0, v1, v0);
+    let p23 = select_unpredictable(b2, v2, v1);
+    let c23 = select_unpredictable(b2, 0, v2);
+    let prev = select_unpredictable(b1, p23, p01);
+    let cur = select_unpredictable(b1, c23, c01);
+    let nr = prev.wrapping_sub(cur);
+    let bits = (nr.leading_zeros() ^ 16) & 15;
+    *rng = nr.wrapping_shl(bits);
+    *dif = dif.wrapping_sub(u64::from(cur) << 48).wrapping_shl(bits);
+    *cnt -= bits as i32;
+    let sym = usize::from(b0) + usize::from(b1) + usize::from(b2);
+    if UPDATE {
+        let rate = 5 + ((raw >> 62) as u32);
+        let d_hi = raw.wrapping_shr(rate) & AV1_PCDF4_D_MASK;
+        let d_lo = AV1_PCDF4_TOP_ALL.wrapping_sub(raw).wrapping_shr(rate) & AV1_PCDF4_D_MASK;
+        let inc = ((!raw) & (1u64 << 63)) >> 5;
+        let upd_hi = raw.wrapping_sub(d_hi).wrapping_add(inc);
+        let delta = d_hi.wrapping_add(d_lo);
+        *cdf = upd_hi.wrapping_add(delta & AV1_PCDF4_SYM_MASK[sym & 3]);
+    }
+    sym
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn av1_read_golomb(msac: &mut crate::Av1MsacState, data: &[u8]) -> Option<i32> {
+    let mut length = 0u32;
+    loop {
+        length += 1;
+        let b = av1_step_bool(&mut msac.dif, &mut msac.range, &mut msac.cnt);
+        if msac.cnt < 0 {
+            let (d, c) = av1_msac_refill(
+                data,
+                &mut msac.byte_pos,
+                &mut msac.eof_bits,
+                msac.dif,
+                msac.cnt,
+            );
+            msac.dif = d;
+            msac.cnt = c;
+        }
+        if b {
+            break;
+        }
+        if length >= 20 {
+            return None;
+        }
+    }
+    let mut x = 1i32;
+    for _ in 0..(length - 1) {
+        let b = av1_step_bool(&mut msac.dif, &mut msac.range, &mut msac.cnt);
+        if msac.cnt < 0 {
+            let (d, c) = av1_msac_refill(
+                data,
+                &mut msac.byte_pos,
+                &mut msac.eof_bits,
+                msac.dif,
+                msac.cnt,
+            );
+            msac.dif = d;
+            msac.cnt = c;
+        }
+        x = (x << 1) | i32::from(b);
+    }
+    Some(x + 14)
+}
+
+#[inline(always)]
+pub(crate) fn av1_coeffs_2d_valid(
+    msac: &crate::Av1MsacState,
+    scan: &[u32],
+    p: crate::Av1Coeffs2dParams,
+) -> bool {
+    !scan.is_empty()
+        && scan.len() <= 1024
+        && (32768..=65535).contains(&msac.range)
+        && (0..=48).contains(&msac.cnt)
+        && p.dc_q <= 2048
+        && p.ac_q <= 2048
+        && p.dq_shift <= 31
+}
+
+/// Map two packed 4-bit-per-row anti-diagonals (`d1 = d + 1`, `d2 = d + 2`, each nibble
+/// `level.min(3) in 0..=3`) to `m = ((sum + 1) >> 1).min(4)` for all 16 rows of diagonal `d`.
+#[inline(always)]
+pub(crate) fn av1_diag_m_u64(d1: u64, d2: u64) -> u64 {
+    // Max nibble sum is `5 * 3 = 15 <= 0xF`, so no carry crosses a 4-bit lane.
+    let s = d1
+        .wrapping_add(d1 >> 4)
+        .wrapping_add(d2)
+        .wrapping_add(d2 >> 4)
+        .wrapping_add(d2 >> 8);
+    let hi = s & 0x8888_8888_8888_8888;
+    let mask = hi - (hi >> 3);
+    let cl = (s | mask) & 0x7777_7777_7777_7777;
+    ((cl + 0x1111_1111_1111_1111) >> 1) & 0x7777_7777_7777_7777
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn av1_read_br_cold<const UPDATE: bool>(
+    data: &[u8],
+    pos: &mut (usize, i64),
+    mut dif: u64,
+    mut rng: u32,
+    mut cnt: i32,
+    cdf: &mut u64,
+) -> (u64, u64) {
+    let mut add = 0i32;
+    for _ in 0..4 {
+        let br = av1_step_packed4_scalar::<UPDATE>(cdf, &mut dif, &mut rng, &mut cnt) as i32;
+        if cnt < 0 {
+            let (nd, nc) = av1_msac_refill(data, &mut pos.0, &mut pos.1, dif, cnt);
+            dif = nd;
+            cnt = nc;
+        }
+        add += br;
+        if br < 3 {
+            break;
+        }
+    }
+    let meta = u64::from(rng & 0xFFFF) | (u64::from(cnt as u16) << 16) | ((add as u64) << 32);
+    (dif, meta)
+}
+
+#[inline(always)]
+pub(crate) fn av1_step_bin<const UPDATE: bool>(
+    cdf: &mut [u16; 3],
+    dif: &mut u64,
+    rng: &mut u32,
+    cnt: &mut i32,
+) -> bool {
+    use core::hint::select_unpredictable;
+    let cur_p = u32::from(cdf[0]);
+    let f = 32768u32.wrapping_sub(cur_p);
+    let split = (((*rng >> 8) * (f >> 6)) >> 1) + 4;
+    let split64 = u64::from(split) << 48;
+    let d = *dif;
+    let bit = d < split64;
+    let nr = select_unpredictable(bit, split, rng.wrapping_sub(split));
+    let nd = select_unpredictable(bit, d, d.wrapping_sub(split64));
+    let bits = (nr.leading_zeros() ^ 16) & 15;
+    *rng = nr.wrapping_shl(bits);
+    *dif = nd.wrapping_shl(bits);
+    *cnt -= bits as i32;
+    if UPDATE {
+        let count = cdf[2];
+        let rate = 4 + u32::from(count >> 4).min(2);
+        cdf[0] = select_unpredictable(
+            bit,
+            cur_p.wrapping_sub(cur_p >> rate),
+            cur_p.wrapping_add(f >> rate),
+        ) as u16;
+        cdf[2] = count + u16::from(count < 32);
+    }
+    bit
+}
+
+#[cold]
+#[inline(never)]
+fn av1_rollback_ac<const DIAG: bool>(
+    levels: &mut [u8; 36 * 64],
+    coeffs16: &mut [i16; 1024],
+    nz: &[u32; 1024],
+    k: usize,
+    ac_end: usize,
+    dc_clear: Option<usize>,
+) {
+    if !DIAG {
+        for &rw in &nz[..k] {
+            levels[((rw >> 10) as usize) & 0x7FF] = 0;
+        }
+    }
+    for &rw in &nz[k + 1..ac_end] {
+        coeffs16[(rw & 0x3FF) as usize] = 0;
+    }
+    if let Some(dc_pos) = dc_clear {
+        coeffs16[dc_pos] = 0;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn av1_decode_coeffs_2d_core<const UPDATE: bool, const DIAG: bool, F, S, C>(
+    msac: &mut crate::Av1MsacState,
+    data: &[u8],
+    cdfs: crate::Av1Coeffs2dCdfs<'_>,
+    bufs: crate::Av1Coeffs2dBufs<'_>,
+    scan: &[u32],
+    p: crate::Av1Coeffs2dParams,
+    (mut step4, sum_dc, cdf_step): (F, S, C),
+) -> Option<crate::Av1Coeffs2dOut>
+where
+    F: FnMut(&mut u64, &mut u64, &mut u32, &mut i32) -> usize,
+    S: Fn(&[u8]) -> i32,
+    C: Fn(&mut [u16], u32, u32, bool) -> (usize, u32, u32),
+{
+    use core::hint::select_unpredictable;
+    if !(3..=12).contains(&cdfs.eob_pt.len()) {
+        return None;
+    }
+    let mut dif = msac.dif;
+    let mut rng = msac.range;
+    let mut cnt = msac.cnt;
+    let mut pos_st = (msac.byte_pos, msac.eof_bits);
+    let area = scan.len();
+    let levels = bufs.levels;
+    let nz = bufs.nz;
+    let coeffs16 = bufs.coeffs16;
+
+    macro_rules! maybe_refill {
+        () => {
+            if cnt < 0 {
+                let (nd, nc) = av1_msac_refill(data, &mut pos_st.0, &mut pos_st.1, dif, cnt);
+                dif = nd;
+                cnt = nc;
+            }
+        };
+    }
+
+    macro_rules! read_br {
+        ($cdf:expr) => {{
+            let (nd, meta) = av1_read_br_cold::<UPDATE>(data, &mut pos_st, dif, rng, cnt, $cdf);
+            dif = nd;
+            rng = (meta as u32) & 0xFFFF;
+            cnt = i32::from((meta >> 16) as i16);
+            (meta >> 32) as i32
+        }};
+    }
+
+    // Decode `eob_pt`, `eob_extra`, and trailing literal bits.
+    let eob_pt = {
+        let (sym, prev, cur) = cdf_step(cdfs.eob_pt, rng, (dif >> 48) as u32, UPDATE);
+        let nr = prev.wrapping_sub(cur);
+        let bits = (nr.leading_zeros() ^ 16) & 15;
+        rng = nr.wrapping_shl(bits);
+        dif = dif.wrapping_sub(u64::from(cur) << 48).wrapping_shl(bits);
+        cnt -= bits as i32;
+        maybe_refill!();
+        1 + sym
+    };
+    let mut eob = if eob_pt < 2 {
+        eob_pt
+    } else {
+        (1usize << (eob_pt - 2)) + 1
+    };
+    if eob_pt >= 3 {
+        let sh0 = eob_pt - 3;
+        if sh0 >= 9 {
+            return None;
+        }
+        let b0 = av1_step_bin::<UPDATE>(&mut cdfs.eob_extra[sh0], &mut dif, &mut rng, &mut cnt);
+        maybe_refill!();
+        eob += usize::from(b0) << sh0;
+        let mut lit = 0usize;
+        for _ in 0..sh0 {
+            let b = av1_step_bool(&mut dif, &mut rng, &mut cnt);
+            maybe_refill!();
+            lit = (lit << 1) | usize::from(b);
+        }
+        eob += lit;
+    }
+    if eob == 0 || eob > area {
+        return None;
+    }
+
+    // `c == eob - 1` (3-symbol `coeff_base_eob`).
+    let c_last = eob - 1;
+    let eob_base_ctx = usize::from(c_last != 0)
+        + usize::from(c_last > (area >> 3))
+        + usize::from(c_last > (area >> 2));
+    let eob_entry = scan[c_last];
+    let mut eob_level = {
+        let cdf = &mut cdfs.eob_base[eob_base_ctx];
+        let r = rng >> 8;
+        let val = (dif >> 48) as u32;
+        let c0 = u32::from(cdf[0]);
+        let c1 = u32::from(cdf[1]);
+        let f0 = 32768u32.wrapping_sub(c0);
+        let f1 = 32768u32.wrapping_sub(c1);
+        let v0 = ((r * (f0 >> 6)) >> 1) + 8;
+        let v1 = ((r * (f1 >> 6)) >> 1) + 4;
+        let b0 = val < v0;
+        let b1 = val < v1;
+        let r0 = select_unpredictable(b0, v0.wrapping_sub(v1), rng.wrapping_sub(v0));
+        let c0v = select_unpredictable(b0, v1, v0);
+        let nr = select_unpredictable(b1, v1, r0);
+        let cur = select_unpredictable(b1, 0, c0v);
+        let bits = (nr.leading_zeros() ^ 16) & 15;
+        rng = nr.wrapping_shl(bits);
+        dif = dif.wrapping_sub(u64::from(cur) << 48).wrapping_shl(bits);
+        cnt -= bits as i32;
+        if UPDATE {
+            let count = cdf[3];
+            let rate = 4 + u32::from(count >> 4).min(2);
+            cdf[0] =
+                select_unpredictable(b0, c0.wrapping_sub(c0 >> rate), c0.wrapping_add(f0 >> rate))
+                    as u16;
+            cdf[1] =
+                select_unpredictable(b1, c1.wrapping_sub(c1 >> rate), c1.wrapping_add(f1 >> rate))
+                    as u16;
+            cdf[3] = count + u16::from(count < 32);
+        }
+        maybe_refill!();
+        (i32::from(b0) + i32::from(b1)) + 1
+    };
+    if eob_level > 2 {
+        let br_ctx = if (eob_entry & 0x3FF) == 0 {
+            0
+        } else if (eob_entry & (1 << 29)) != 0 {
+            14
+        } else {
+            7
+        };
+        eob_level += read_br!(&mut cdfs.br[br_ctx]);
+    }
+
+    let mut ac_end = 0usize;
+    let dc_level: i32 = if eob == 1 {
+        eob_level
+    } else if DIAG {
+        // Register-only anti-diagonal SWAR context (`row < 16`, 4 bits per row).
+        // `d*` hold `level.min(3)`; `e*` hold `(level - 3).max(0)` (touched only on `sym == 3`).
+        let eob_r4 = (eob_entry >> 14) & 0x3C;
+        let mut d0 = (eob_level.min(3) as u64) << eob_r4;
+        let mut d1 = 0u64;
+        let mut d2 = 0u64;
+        let mut e0 = ((eob_level - 3).max(0) as u64) << eob_r4;
+        let mut e1 = 0u64;
+        let mut e2 = 0u64;
+        let mut m_all = 0u64;
+        nz[0] = (eob_entry & 0x1F_FFFF) | ((eob_level as u32) << 24);
+        ac_end = 1;
+        {
+            for &entry in scan[1..c_last].iter().rev() {
+                if (entry & (1 << 30)) != 0 {
+                    d2 = d1;
+                    d1 = d0;
+                    d0 = 0;
+                    e2 = e1;
+                    e1 = e0;
+                    e0 = 0;
+                    m_all = av1_diag_m_u64(d1, d2);
+                }
+                let r4 = (entry >> 14) & 0x3C;
+                let ctx = (((entry >> 21) as usize) & 31) + (((m_all >> r4) as usize) & 7);
+                let sym = step4(&mut cdfs.base[ctx], &mut dif, &mut rng, &mut cnt) & 3;
+                maybe_refill!();
+                d0 |= (sym as u64) << r4;
+                let mut level = sym as i32;
+                if sym > 2 {
+                    let b1 = d1 + e1;
+                    let b2 = d2 + e2;
+                    let bs =
+                        ((b1 >> r4) & 0xF) + (((b1 >> 4) >> r4) & 0xF) + (((b2 >> 4) >> r4) & 0xF);
+                    let bm = (((bs + 1) >> 1) as usize).min(6);
+                    let br_base = if (entry & (1 << 29)) != 0 { 14 } else { 7 };
+                    let add = read_br!(&mut cdfs.br[bm + br_base]);
+                    e0 |= (add as u64) << r4;
+                    level += add;
+                }
+                nz[ac_end & 1023] = (entry & 0x1F_FFFF) | ((level as u32) << 24);
+                ac_end += usize::from(sym != 0);
+            }
+        }
+        let mut dc = step4(&mut cdfs.base[0], &mut dif, &mut rng, &mut cnt) as i32;
+        maybe_refill!();
+        if dc > 2 {
+            let (b1, b2) = if (scan[0] & (1 << 30)) != 0 {
+                (d0 + e0, d1 + e1)
+            } else {
+                (d1 + e1, d2 + e2)
+            };
+            let bs = (b1 & 0xF) + ((b1 >> 4) & 0xF) + ((b2 >> 4) & 0xF);
+            let bm = (((bs + 1) >> 1) as usize).min(6);
+            dc += read_br!(&mut cdfs.br[bm]);
+        }
+        dc
+    } else {
+        let eob_lp = ((eob_entry >> 10) as usize) & 0x7FF;
+        levels[eob_lp] = ((eob_level as u8) << 4) | (eob_level.min(3) as u8);
+        nz[0] = (eob_entry & 0x1F_FFFF) | ((eob_level as u32) << 24);
+        ac_end = 1;
+        for &entry in scan[1..c_last].iter().rev() {
+            let lp = ((entry >> 10) as usize) & 0x7FF;
+            let s_far = u32::from(levels[lp + 2])
+                + u32::from(levels[lp + 128])
+                + u32::from(levels[lp + 65]);
+            let s = s_far + (u32::from(levels[lp + 1]) + u32::from(levels[lp + 64]));
+            let m = ((((s & 0x0F) + 1) >> 1) as usize).min(4);
+            let ctx = (((entry >> 21) as usize) & 31) + m;
+            let mut level = step4(&mut cdfs.base[ctx], &mut dif, &mut rng, &mut cnt) as i32;
+            maybe_refill!();
+            let packed = if level > 2 {
+                let bs = u32::from(levels[lp + 1])
+                    + u32::from(levels[lp + 64])
+                    + u32::from(levels[lp + 65]);
+                let bm = ((((bs >> 4) + 1) >> 1) as usize).min(6);
+                let br_base = if (entry & (1 << 29)) != 0 { 14 } else { 7 };
+                level += read_br!(&mut cdfs.br[bm + br_base]);
+                ((level as u8) << 4) | 3
+            } else {
+                let lv = level as u8;
+                (lv << 4) | lv
+            };
+            levels[lp] = packed;
+            nz[ac_end & 1023] = (entry & 0x1F_FFFF) | ((level as u32) << 24);
+            ac_end += usize::from(level != 0);
+        }
+        let mut dc = step4(&mut cdfs.base[0], &mut dif, &mut rng, &mut cnt) as i32;
+        maybe_refill!();
+        if dc > 2 {
+            let bs = u32::from(levels[1]) + u32::from(levels[64]) + u32::from(levels[65]);
+            let bm = ((((bs >> 4) + 1) >> 1) as usize).min(6);
+            dc += read_br!(&mut cdfs.br[bm]);
+        }
+        dc
+    };
+
+    let dc_pos = (scan[0] & 0x3FF) as usize;
+    let dq_shift = u32::from(p.dq_shift);
+    let dc_q = i32::from(p.dc_q);
+    let ac_q = i32::from(p.ac_q);
+    let rect = p.rect_scale;
+    let mut cul_level = 0i32;
+    let mut dc_bits = 0u8;
+    let has_dc = dc_level != 0;
+
+    if has_dc {
+        let ds = sum_dc(cdfs.above_ctx) + sum_dc(cdfs.left_ctx);
+        let ctx = usize::from(ds < 0) + (usize::from(ds > 0) << 1);
+        let sign = av1_step_bin::<UPDATE>(&mut cdfs.dc_sign[ctx], &mut dif, &mut rng, &mut cnt);
+        maybe_refill!();
+        let mut q = dc_level;
+        let mut dq = if q > 14 {
+            *msac = crate::Av1MsacState {
+                dif,
+                range: rng,
+                cnt,
+                byte_pos: pos_st.0,
+                eof_bits: pos_st.1,
+            };
+            let Some(v) = av1_read_golomb(msac, data) else {
+                if !DIAG {
+                    for &w in &nz[..ac_end] {
+                        levels[((w >> 10) as usize) & 0x7FF] = 0;
+                    }
+                }
+                return None;
+            };
+            dif = msac.dif;
+            rng = msac.range;
+            cnt = msac.cnt;
+            pos_st = (msac.byte_pos, msac.eof_bits);
+            if dc_pos == 0 && v > 0 {
+                dc_bits = if sign { 0xC0 } else { 0x40 };
+            }
+            q = v & 0xFFFFF;
+            let mag = (((q as u32) * (dc_q as u32)) & 0xFF_FFFF) >> dq_shift;
+            (if sign { -(mag as i32) } else { mag as i32 }).clamp(-32768, 32767)
+        } else {
+            if dc_pos == 0 {
+                dc_bits = if sign { 0xC0 } else { 0x40 };
+            }
+            let mag = (q * dc_q) >> dq_shift;
+            select_unpredictable(sign, -mag, mag)
+        };
+        if rect {
+            dq = (dq * 2896 + 2048) >> 12;
+        }
+        coeffs16[dc_pos] = dq as i16;
+        cul_level = q;
+    }
+
+    let mut max_lp = 0usize;
+    let mut max_c = 0usize;
+    macro_rules! ac_signs {
+        ($rect:expr) => {
+            for k in (0..ac_end).rev() {
+                let w = nz[k];
+                let pos = (w & 0x3FF) as usize;
+                let lp = ((w >> 10) as usize) & 0x7FF;
+                let mut q = (w >> 24) as i32;
+                if !DIAG {
+                    levels[lp] = 0;
+                }
+                max_lp = max_lp.max(lp);
+                max_c = max_c.max(lp & 31);
+                let sign = av1_step_bool(&mut dif, &mut rng, &mut cnt);
+                maybe_refill!();
+                let mut dq = if q > 14 {
+                    *msac = crate::Av1MsacState {
+                        dif,
+                        range: rng,
+                        cnt,
+                        byte_pos: pos_st.0,
+                        eof_bits: pos_st.1,
+                    };
+                    let Some(v) = av1_read_golomb(msac, data) else {
+                        av1_rollback_ac::<DIAG>(
+                            levels,
+                            coeffs16,
+                            nz,
+                            k,
+                            ac_end,
+                            has_dc.then_some(dc_pos),
+                        );
+                        return None;
+                    };
+                    dif = msac.dif;
+                    rng = msac.range;
+                    cnt = msac.cnt;
+                    pos_st = (msac.byte_pos, msac.eof_bits);
+                    q = v & 0xFFFFF;
+                    let mag = (((q as u32) * (ac_q as u32)) & 0xFF_FFFF) >> dq_shift;
+                    (if sign { -(mag as i32) } else { mag as i32 }).clamp(-32768, 32767)
+                } else {
+                    let mag = (q * ac_q) >> dq_shift;
+                    select_unpredictable(sign, -mag, mag)
+                };
+                if $rect {
+                    dq = (dq * 2896 + 2048) >> 12;
+                }
+                coeffs16[pos] = dq as i16;
+                cul_level += q;
+            }
+        };
+    }
+    if rect {
+        ac_signs!(true);
+    } else {
+        ac_signs!(false);
+    }
+
+    *msac = crate::Av1MsacState {
+        dif,
+        range: rng,
+        cnt,
+        byte_pos: pos_st.0,
+        eof_bits: pos_st.1,
+    };
+    Some(crate::Av1Coeffs2dOut {
+        ac_cnt: ac_end as u16,
+        has_dc,
+        max_nz_row: ((max_lp >> 6) + 1) as u8,
+        max_nz_col: (max_c + 1) as u8,
+        ctx_byte: (cul_level.min(63) as u8) | dc_bits,
+    })
+}
+
+/// Scalar reference implementation of [`crate::av1_decode_coeffs_2d`].
+pub fn av1_decode_coeffs_2d(
+    msac: &mut crate::Av1MsacState,
+    data: &[u8],
+    cdfs: crate::Av1Coeffs2dCdfs<'_>,
+    bufs: crate::Av1Coeffs2dBufs<'_>,
+    scan: &[u32],
+    p: crate::Av1Coeffs2dParams,
+) -> Option<crate::Av1Coeffs2dOut> {
+    if !av1_coeffs_2d_valid(msac, scan, p) {
+        return None;
+    }
+    let ops_u = (
+        av1_step_packed4_scalar::<true>,
+        av1_sum_dc_ctx_scalar,
+        av1_cdf_step,
+    );
+    let ops_n = (
+        av1_step_packed4_scalar::<false>,
+        av1_sum_dc_ctx_scalar,
+        av1_cdf_step,
+    );
+    match (p.update_cdf, p.diag_h16) {
+        (true, true) => {
+            av1_decode_coeffs_2d_core::<true, true, _, _, _>(msac, data, cdfs, bufs, scan, p, ops_u)
+        }
+        (true, false) => av1_decode_coeffs_2d_core::<true, false, _, _, _>(
+            msac, data, cdfs, bufs, scan, p, ops_u,
+        ),
+        (false, true) => av1_decode_coeffs_2d_core::<false, true, _, _, _>(
+            msac, data, cdfs, bufs, scan, p, ops_n,
+        ),
+        (false, false) => av1_decode_coeffs_2d_core::<false, false, _, _, _>(
+            msac, data, cdfs, bufs, scan, p, ops_n,
+        ),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn av1_txb_sq_valid(
+    msac: &crate::Av1MsacState,
+    eob_pt_len: usize,
+    plane_len: usize,
+    scan: &[u32],
+    p: crate::Av1TxbSqParams,
+) -> bool {
+    let (n, area, elen) = match p.log2 {
+        3 => (8usize, 64usize, 8usize),
+        4 => (16usize, 256usize, 10usize),
+        _ => return false,
+    };
+    if scan.len() != area
+        || eob_pt_len != elen
+        || !(32768..=65535).contains(&msac.range)
+        || !(0..=48).contains(&msac.cnt)
+        || p.dc_q[0] > 2048
+        || p.ac_q[0] > 2048
+        || (p.pair_off != 0 && (p.dc_q[1] > 2048 || p.ac_q[1] > 2048))
+        || p.stride < n
+        || p.stride > (usize::MAX >> 6)
+    {
+        return false;
+    }
+    if p.fast_dc && p.off < p.stride {
+        return false;
+    }
+    let last_off = match p.off.checked_add(p.pair_off) {
+        Some(v) => v,
+        None => return false,
+    };
+    let span = (n - 1) * p.stride + n;
+    last_off
+        .checked_add(span)
+        .is_some_and(|end| end <= plane_len)
+}
+
+#[inline]
+fn av1_decode_txb_sq_u8_impl<const USE_DISPATCH: bool>(
+    msac: &mut crate::Av1MsacState,
+    data: &[u8],
+    cdfs: crate::Av1TxbSqCdfs<'_>,
+    (nz, coeffs16): (&mut [u32; 1024], &mut [i16; 1024]),
+    plane: &mut [u8],
+    scan: &[u32],
+    p: crate::Av1TxbSqParams,
+) -> Option<(u8, u8)> {
+    if !av1_txb_sq_valid(msac, cdfs.eob_pt.len(), plane.len(), scan, p) {
+        return None;
+    }
+    let n = 1usize << p.log2;
+    let ctx_len = n >> 2;
+    let row_shift = p.log2 - 2; // 1 for 8x8, 2 for 16x16
+    let count = if p.pair_off != 0 { 2usize } else { 1usize };
+    let mut levels = [0u8; 36 * 64];
+    let mut res16 = [0i16; 4096];
+    let mut ctx_out = [0u8; 2];
+    let dc_val = |buf: &[u8], off: usize| -> u8 {
+        let mut sum = 0u32;
+        for &b in &buf[off - p.stride..off - p.stride + n] {
+            sum += u32::from(b);
+        }
+        for r in 0..n {
+            sum += u32::from(buf[off + r * p.stride - 1]);
+        }
+        ((sum + n as u32) >> (p.log2 + 1)) as u8
+    };
+    for (idx, ctx_slot) in ctx_out.iter_mut().enumerate().take(count) {
+        let off = p.off + if idx == 1 { p.pair_off } else { 0 };
+        let ab = p.above[idx].to_le_bytes();
+        let lb = p.left[idx].to_le_bytes();
+        let a_sl = &ab[..ctx_len];
+        let l_sl = &lb[..ctx_len];
+        if p.read_skip {
+            let a_nz = a_sl.iter().any(|&b| b != 0);
+            let l_nz = l_sl.iter().any(|&b| b != 0);
+            let az = 7 + usize::from(a_nz) + usize::from(l_nz);
+            let skip = if p.update_cdf {
+                av1_step_bin::<true>(
+                    &mut cdfs.txb_skip[az],
+                    &mut msac.dif,
+                    &mut msac.range,
+                    &mut msac.cnt,
+                )
+            } else {
+                av1_step_bin::<false>(
+                    &mut cdfs.txb_skip[az],
+                    &mut msac.dif,
+                    &mut msac.range,
+                    &mut msac.cnt,
+                )
+            };
+            if msac.cnt < 0 {
+                let (nd, nc) = av1_msac_refill(
+                    data,
+                    &mut msac.byte_pos,
+                    &mut msac.eof_bits,
+                    msac.dif,
+                    msac.cnt,
+                );
+                msac.dif = nd;
+                msac.cnt = nc;
+            }
+            if skip {
+                if p.fast_dc {
+                    let v = dc_val(plane, off);
+                    for r in 0..n {
+                        plane[off + r * p.stride..off + r * p.stride + n].fill(v);
+                    }
+                }
+                *ctx_slot = 0;
+                continue;
+            }
+        }
+        let cc = crate::Av1Coeffs2dCdfs {
+            eob_pt: cdfs.eob_pt,
+            eob_extra: cdfs.eob_extra,
+            eob_base: cdfs.eob_base,
+            base: cdfs.base,
+            br: cdfs.br,
+            dc_sign: cdfs.dc_sign,
+            above_ctx: a_sl,
+            left_ctx: l_sl,
+        };
+        let cb = crate::Av1Coeffs2dBufs {
+            levels: &mut levels,
+            nz,
+            coeffs16,
+        };
+        let cp = crate::Av1Coeffs2dParams {
+            dc_q: p.dc_q[idx],
+            ac_q: p.ac_q[idx],
+            dq_shift: 0,
+            rect_scale: false,
+            update_cdf: p.update_cdf,
+            diag_h16: true,
+        };
+        let out = if USE_DISPATCH {
+            crate::av1_decode_coeffs_2d(msac, data, cc, cb, scan, cp)?
+        } else {
+            av1_decode_coeffs_2d(msac, data, cc, cb, scan, cp)?
+        };
+        *ctx_slot = out.ctx_byte;
+        let nr = usize::from(out.max_nz_row);
+        let nc = usize::from(out.max_nz_col);
+        if nr == 1 && nc == 1 {
+            let v = i32::from(coeffs16[0]);
+            coeffs16[0] = 0;
+            let r0 = (v * 2896 + 2048) >> 12;
+            let r1 = (r0 + (1 << (row_shift - 1))) >> row_shift;
+            let dc = (((r1 * 2896 + 2048) >> 12) + 8) >> 4;
+            if p.fast_dc {
+                let val = (i32::from(dc_val(plane, off)) + dc).clamp(0, 255) as u8;
+                for r in 0..n {
+                    plane[off + r * p.stride..off + r * p.stride + n].fill(val);
+                }
+            } else if dc != 0 {
+                av1_add_dc_u8(&mut plane[off..], p.stride, n, n, dc as i16);
+            }
+        } else {
+            let tp = Av1InvTxParams {
+                log2_w: p.log2,
+                log2_h: p.log2,
+                row_kind: Av1Tx1d::Dct,
+                col_kind: Av1Tx1d::Dct,
+                flip_ud: false,
+                flip_lr: false,
+                row_shift,
+                max_nz_row: out.max_nz_row,
+                max_nz_col: out.max_nz_col,
+            };
+            let span = nr * n;
+            if p.fast_dc {
+                let base = dc_val(plane, off);
+                if USE_DISPATCH {
+                    crate::av1_inv_tx_2d_dc_u8(
+                        &coeffs16[..span],
+                        &mut res16,
+                        &mut plane[off..],
+                        p.stride,
+                        tp,
+                        base,
+                    );
+                } else {
+                    for r in 0..n {
+                        plane[off + r * p.stride..off + r * p.stride + n].fill(base);
+                    }
+                    av1_inv_tx_2d_add_u8(
+                        &coeffs16[..span],
+                        &mut res16,
+                        &mut plane[off..],
+                        p.stride,
+                        tp,
+                    );
+                }
+            } else if USE_DISPATCH {
+                crate::av1_inv_tx_2d_add_u8(
+                    &coeffs16[..span],
+                    &mut res16,
+                    &mut plane[off..],
+                    p.stride,
+                    tp,
+                );
+            } else {
+                av1_inv_tx_2d_add_u8(
+                    &coeffs16[..span],
+                    &mut res16,
+                    &mut plane[off..],
+                    p.stride,
+                    tp,
+                );
+            }
+            coeffs16[..n * n].fill(0);
+        }
+    }
+    Some((ctx_out[0], ctx_out[1]))
+}
+
+/// Scalar reference implementation of [`crate::av1_decode_txb_sq_u8`].
+pub fn av1_decode_txb_sq_u8(
+    msac: &mut crate::Av1MsacState,
+    data: &[u8],
+    cdfs: crate::Av1TxbSqCdfs<'_>,
+    scratch: (&mut [u32; 1024], &mut [i16; 1024]),
+    plane: &mut [u8],
+    scan: &[u32],
+    p: crate::Av1TxbSqParams,
+) -> Option<(u8, u8)> {
+    av1_decode_txb_sq_u8_impl::<false>(msac, data, cdfs, scratch, plane, scan, p)
+}
+
+#[inline(never)]
+pub(crate) fn av1_decode_txb_sq_u8_dispatch(
+    msac: &mut crate::Av1MsacState,
+    data: &[u8],
+    cdfs: crate::Av1TxbSqCdfs<'_>,
+    scratch: (&mut [u32; 1024], &mut [i16; 1024]),
+    plane: &mut [u8],
+    scan: &[u32],
+    p: crate::Av1TxbSqParams,
+) -> Option<(u8, u8)> {
+    av1_decode_txb_sq_u8_impl::<true>(msac, data, cdfs, scratch, plane, scan, p)
 }

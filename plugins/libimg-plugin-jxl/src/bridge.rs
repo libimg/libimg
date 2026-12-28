@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::jxl::{JXL_CONTAINER_MAGIC, ScanMode, inspect_jxl, is_jxl_magic};
+use crate::jxl::{
+    JXL_CONTAINER_MAGIC, JxlInspection, ScanMode, attach_exif_box, inspect_jxl, is_jxl_magic,
+};
 use crate::pnm::{
     DecodedPnm, MAX_PNM_HEADER_BYTES, PnmDecodeLimits, PnmWriteSpec, read_pnm, write_pnm,
 };
@@ -32,7 +34,10 @@ const MAX_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_CHILD_TIMEOUT_MARGIN_MS: u64 = 100;
 
 const DECODE_INPUT_NAME: &str = "input.jxl";
-const DECODE_OUTPUT_NAME: &str = "output.pam";
+const DECODE_OUTPUT_PAM: &str = "output.pam";
+const DECODE_OUTPUT_PFM: &str = "output.pfm";
+const DECODE_OUTPUT_ICC: &str = "output.icc";
+const ENCODE_INPUT_ICC: &str = "input.icc";
 const ENCODE_OUTPUT_NAME: &str = "output.jxl";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -71,18 +76,61 @@ impl Deadlines {
 ///
 /// Takes ownership of `src` so the compressed input buffer is freed once staged to disk, before
 /// spawning `djxl` or allocating the decoded raster.
+/// Decoded raster plus optional preserved ICC profile and EXIF TIFF payload.
+pub struct DecodedJxl {
+    pub raster: DecodedPnm,
+    pub icc: Vec<u8>,
+    pub exif: Vec<u8>,
+}
+
+/// Optional metadata carried alongside an `encode_with_cjxl` request.
+pub struct EncodeMetadata {
+    pub icc: Vec<u8>,
+    pub exif: Vec<u8>,
+}
+
 pub fn decode_with_djxl(
     config: &ToolConfig,
     src: Vec<u8>,
-    expected_dims: (u32, u32),
+    report: &JxlInspection,
     budget: &WireBudget,
     deadlines: Deadlines,
-) -> Result<DecodedPnm, PluginError> {
+) -> Result<DecodedJxl, PluginError> {
+    let Some(expected_dims) = report.dims else {
+        return Err(PluginError::malformed(
+            "JXL decode input missing codestream SizeHeader",
+        ));
+    };
+    if report.image_meta.is_some_and(|m| m.have_animation) {
+        return Err(PluginError::unsupported(
+            "animated/multi-frame JXL is not supported by single-image decode",
+        ));
+    }
+    let use_pfm = report
+        .image_meta
+        .is_some_and(|m| m.is_float && !m.has_alpha);
+    let want_icc = report.image_meta.is_some_and(|m| m.want_icc);
+    let exif_slice = match report.exif_range {
+        Some((s, e)) => src
+            .get(s..e)
+            .ok_or_else(|| PluginError::malformed("JXL Exif range out of bounds"))?,
+        None => &[],
+    };
+    let exif_len = exif_slice.len() as u64;
+    if exif_len > budget.max_metadata_bytes {
+        return Err(PluginError::budget(format!(
+            "JXL Exif payload {exif_len} exceeds max_metadata_bytes {}",
+            budget.max_metadata_bytes
+        )));
+    }
+
     let pixels = budget.check_dimensions(expected_dims.0, expected_dims.1)?;
+    let resp_limit = budget.max_response_bytes.min(u64::from(u32::MAX));
     let min_resp = (IMAGE_HEADER_LEN as u64)
-        .checked_add(pixels)
+        .checked_add(exif_len)
+        .and_then(|v| v.checked_add(pixels))
         .ok_or_else(|| PluginError::budget("JXL minimum decode response length overflow"))?;
-    if min_resp > budget.max_response_bytes || min_resp > u64::from(u32::MAX) {
+    if min_resp > resp_limit {
         return Err(PluginError::budget(format!(
             "JXL minimum decode response {min_resp} exceeds max_response_bytes {}",
             budget.max_response_bytes
@@ -94,15 +142,30 @@ pub fn decode_with_djxl(
 
     let tool = prepare_tool(&config.djxl, "djxl", "LIBIMG_JXL_DJXL")?;
 
-    let resp_pixel_cap = budget
-        .max_response_bytes
-        .min(u64::from(u32::MAX))
-        .saturating_sub(IMAGE_HEADER_LEN as u64);
+    let resp_pixel_cap = resp_limit
+        .saturating_sub(IMAGE_HEADER_LEN as u64)
+        .saturating_sub(exif_len);
     let ratio_cap = u64::try_from(u128::from(src_len) * u128::from(budget.max_decompressed_ratio))
         .unwrap_or(u64::MAX);
-    let raster_cap = pixels.saturating_mul(8);
+    let raster_cap = pixels.saturating_mul(if use_pfm { 12 } else { 8 });
     let max_pixel_bytes = resp_pixel_cap.min(ratio_cap).min(raster_cap);
-    let max_output_bytes = max_pixel_bytes.saturating_add(MAX_PNM_HEADER_BYTES as u64);
+    let icc_cap = if want_icc {
+        budget
+            .max_metadata_bytes
+            .saturating_sub(exif_len)
+            .min(resp_pixel_cap)
+    } else {
+        0
+    };
+    let max_raster_file_bytes = max_pixel_bytes.saturating_add(MAX_PNM_HEADER_BYTES as u64);
+    let max_output_bytes = max_raster_file_bytes.saturating_add(icc_cap);
+
+    let mut exif = Vec::new();
+    if !exif_slice.is_empty() {
+        exif.try_reserve_exact(exif_slice.len())
+            .map_err(|_| PluginError::io("out of memory copying JXL Exif payload"))?;
+        exif.extend_from_slice(exif_slice);
+    }
 
     let temp = TempDir::create()?;
     let input_path = temp.path().join(DECODE_INPUT_NAME);
@@ -115,10 +178,15 @@ pub fn decode_with_djxl(
     }
     drop(src);
 
-    let args = [
-        OsStr::new(DECODE_INPUT_NAME),
-        OsStr::new(DECODE_OUTPUT_NAME),
-    ];
+    let output_name = if use_pfm {
+        DECODE_OUTPUT_PFM
+    } else {
+        DECODE_OUTPUT_PAM
+    };
+    let mut args = vec![OsStr::new(DECODE_INPUT_NAME), OsStr::new(output_name)];
+    if want_icc {
+        args.push(OsStr::new("--icc_out=output.icc"));
+    }
     run_bounded_tool(ToolInvocation {
         tool: &tool,
         label: "djxl",
@@ -126,15 +194,17 @@ pub fn decode_with_djxl(
         args: &args,
         work_dir: temp.path(),
         input_name: DECODE_INPUT_NAME,
-        output_name: DECODE_OUTPUT_NAME,
+        extra_input_name: None,
+        output_name,
+        extra_output_name: want_icc.then_some(DECODE_OUTPUT_ICC),
         max_output_bytes,
         detect_anim_frames: true,
         deadline: deadlines.child,
         max_wall_ms: budget.max_wall_ms,
     })?;
 
-    let output_path = temp.path().join(DECODE_OUTPUT_NAME);
-    let mut out_file = match open_regular_output(&output_path, max_output_bytes, "djxl") {
+    let output_path = temp.path().join(output_name);
+    let mut out_file = match open_regular_output(&output_path, max_raster_file_bytes, "djxl") {
         Ok(file) => file,
         Err(OpenOutputError::Missing) => {
             if has_animated_pam_output(temp.path()) {
@@ -142,32 +212,56 @@ pub fn decode_with_djxl(
                     "animated/multi-frame JXL is not supported by single-image decode",
                 ));
             }
-            return Err(PluginError::io(
-                "djxl exited successfully without producing output.pam",
-            ));
+            return Err(PluginError::io(format!(
+                "djxl exited successfully without producing {output_name}"
+            )));
         }
         Err(OpenOutputError::Other(err)) => return Err(err),
     };
 
-    read_pnm(
+    let raster = read_pnm(
         &mut out_file,
         PnmDecodeLimits {
             budget,
             src_len,
             expected_dims,
+            reserved_meta_bytes: exif_len,
             deadline: deadlines.overall,
         },
-    )
+    )?;
+
+    let icc = if want_icc {
+        let remaining_resp = resp_pixel_cap.saturating_sub(raster.pixels_le.len() as u64);
+        let eff_icc_cap = icc_cap.min(remaining_resp);
+        let icc_path = temp.path().join(DECODE_OUTPUT_ICC);
+        match open_regular_output(&icc_path, eff_icc_cap, "djxl") {
+            Ok(mut icc_file) => read_to_end_bounded(
+                &mut icc_file,
+                eff_icc_cap,
+                deadlines.overall,
+                budget.max_wall_ms,
+            )?,
+            Err(OpenOutputError::Missing) => Vec::new(),
+            Err(OpenOutputError::Other(err)) => return Err(err),
+        }
+    } else {
+        Vec::new()
+    };
+
+    Ok(DecodedJxl { raster, icc, exif })
 }
 
-/// Encode a validated interleaved little-endian raster using `cjxl -d 0` (lossless).
+/// Encode a validated interleaved little-endian raster using `cjxl -d 0` (lossless),
+/// preserving optional ICC profiles (via `-x icc_pathname=input.icc`) and EXIF TIFF
+/// payloads (via an ISO/IEC 18181-2 `Exif` container box).
 ///
-/// Takes ownership of `pixels_le` so the input raster is freed once staged to disk, before
-/// spawning `cjxl` or reading the encoded JXL output.
+/// Takes ownership of `pixels_le` and `meta` so the input buffers are freed once staged
+/// to disk, before spawning `cjxl` or reading the encoded JXL output.
 pub fn encode_with_cjxl(
     config: &ToolConfig,
     spec: PnmWriteSpec,
     pixels_le: Vec<u8>,
+    meta: EncodeMetadata,
     budget: &WireBudget,
     deadlines: Deadlines,
 ) -> Result<Vec<u8>, PluginError> {
@@ -176,7 +270,7 @@ pub fn encode_with_cjxl(
     let max_output_bytes = budget.max_response_bytes.min(u64::from(u32::MAX));
 
     let temp = TempDir::create()?;
-    let input_name = spec.layout.encode_filename();
+    let input_name = spec.layout.encode_filename(spec.sample);
     let input_path = temp.path().join(input_name);
     {
         let mut file = create_private_file(&input_path)?;
@@ -184,9 +278,25 @@ pub fn encode_with_cjxl(
     }
     drop(pixels_le);
 
+    let EncodeMetadata { icc, exif } = meta;
+    let has_icc = !icc.is_empty();
+    if has_icc {
+        let icc_path = temp.path().join(ENCODE_INPUT_ICC);
+        let mut file = create_private_file(&icc_path)?;
+        std::io::Write::write_all(&mut file, &icc)
+            .map_err(|e| PluginError::io(format!("failed to write temporary ICC input: {e}")))?;
+        std::io::Write::flush(&mut file)
+            .map_err(|e| PluginError::io(format!("failed to flush temporary ICC input: {e}")))?;
+    }
+    drop(icc);
+
     let mut args = vec![OsStr::new("-d"), OsStr::new("0")];
     if config.container {
         args.push(OsStr::new("--container=1"));
+    }
+    if has_icc {
+        args.push(OsStr::new("-x"));
+        args.push(OsStr::new("icc_pathname=input.icc"));
     }
     args.push(OsStr::new(input_name));
     args.push(OsStr::new(ENCODE_OUTPUT_NAME));
@@ -198,7 +308,9 @@ pub fn encode_with_cjxl(
         args: &args,
         work_dir: temp.path(),
         input_name,
+        extra_input_name: has_icc.then_some(ENCODE_INPUT_ICC),
         output_name: ENCODE_OUTPUT_NAME,
+        extra_output_name: None,
         max_output_bytes,
         detect_anim_frames: false,
         deadline: deadlines.child,
@@ -233,6 +345,12 @@ pub fn encode_with_cjxl(
             "cjxl output is not a valid JXL codestream or container",
         ));
     }
+
+    let encoded = if !exif.is_empty() {
+        attach_exif_box(encoded, &exif, max_output_bytes)?
+    } else {
+        encoded
+    };
 
     let report = inspect_jxl(&encoded, budget, ScanMode::VerifyEncoded, deadlines.overall)?;
     if report.dims != Some((spec.width, spec.height)) {
@@ -312,7 +430,9 @@ struct ToolInvocation<'a> {
     args: &'a [&'a OsStr],
     work_dir: &'a Path,
     input_name: &'a str,
+    extra_input_name: Option<&'a str>,
     output_name: &'a str,
+    extra_output_name: Option<&'a str>,
     max_output_bytes: u64,
     detect_anim_frames: bool,
     deadline: Instant,
@@ -432,7 +552,9 @@ fn check_temp_outputs(inv: &ToolInvocation<'_>) -> Result<(), PluginError> {
             continue;
         };
         let name = entry.file_name();
-        if name == OsStr::new(inv.input_name) {
+        if name == OsStr::new(inv.input_name)
+            || inv.extra_input_name.is_some_and(|n| name == OsStr::new(n))
+        {
             continue;
         }
         count += 1;
@@ -454,10 +576,13 @@ fn check_temp_outputs(inv: &ToolInvocation<'_>) -> Result<(), PluginError> {
             continue;
         };
         if !meta.file_type().is_file() {
-            if name == OsStr::new(inv.output_name) {
+            if name == OsStr::new(inv.output_name)
+                || inv.extra_output_name.is_some_and(|n| name == OsStr::new(n))
+            {
                 return Err(PluginError::io(format!(
                     "{} output {} is not a regular file",
-                    inv.label, inv.output_name
+                    inv.label,
+                    name.to_string_lossy()
                 )));
             }
             continue;
@@ -475,7 +600,8 @@ fn check_temp_outputs(inv: &ToolInvocation<'_>) -> Result<(), PluginError> {
 
 fn is_animated_pam_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| {
-        (s.starts_with("output-") || s.starts_with("output.pam-")) && s.ends_with(".pam")
+        ((s.starts_with("output-") || s.starts_with("output.pam-")) && s.ends_with(".pam"))
+            || ((s.starts_with("output-") || s.starts_with("output.pfm-")) && s.ends_with(".pfm"))
     })
 }
 

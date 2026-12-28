@@ -196,17 +196,55 @@ fn idct8<const R16: bool>(buf: &mut [i32], r: u32) {
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bf_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, angle: i32, flip: bool) {
-    let c = cos128(angle) as i32;
-    let s = sin128(angle) as i32;
     let va = buf[a];
     let vb = buf[b];
     let mut x = [0i16; L];
     let mut y = [0i16; L];
-    for k in 0..L {
-        let ta = i32::from(va[k]);
-        let tb = i32::from(vb[k]);
-        x[k] = ((ta * c - tb * s + 2048) >> 12).clamp(-32768, 32767) as i16;
-        y[k] = ((ta * s + tb * c + 2048) >> 12).clamp(-32768, 32767) as i16;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Exact 16-bit split (`pmulhw` + `pmullw` + `paddsw` on baseline SSE2,
+        // avoiding `i32` multiply emulation). For every AV1 `cos128`/`sin128`
+        // angle, `|c| + |s| <= 5794`, so `|ac_h - bs_h| <= 2898` and
+        // `|(d_h << 3) + q| <= 23200 <= i16::MAX`.
+        #[inline(always)]
+        fn mulhi(u: i16, v: i16) -> i16 {
+            ((i32::from(u) * i32::from(v)) >> 16) as i16
+        }
+        let c = cos128(angle) as i16;
+        let s = sin128(angle) as i16;
+        for k in 0..L {
+            let ta = va[k];
+            let tb = vb[k];
+            let ac_h = mulhi(ta, c);
+            let ac_l = ta.wrapping_mul(c) as u16;
+            let bs_h = mulhi(tb, s);
+            let bs_l = tb.wrapping_mul(s) as u16;
+            let xh8 = (ac_h - bs_h) << 3;
+            let xq = (ac_l >> 12) as i16 - (bs_l >> 12) as i16
+                + (((ac_l & 0xfff) as i16 - (bs_l & 0xfff) as i16 + 2048) >> 12);
+            x[k] = xh8.saturating_add(xh8 + xq);
+
+            let as_h = mulhi(ta, s);
+            let as_l = ta.wrapping_mul(s) as u16;
+            let bc_h = mulhi(tb, c);
+            let bc_l = tb.wrapping_mul(c) as u16;
+            let yh8 = (as_h + bc_h) << 3;
+            let yq = (as_l >> 12) as i16
+                + (bc_l >> 12) as i16
+                + (((as_l & 0xfff) as i16 + (bc_l & 0xfff) as i16 + 2048) >> 12);
+            y[k] = yh8.saturating_add(yh8 + yq);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let c = cos128(angle) as i32;
+        let s = sin128(angle) as i32;
+        for k in 0..L {
+            let ta = i32::from(va[k]);
+            let tb = i32::from(vb[k]);
+            x[k] = ((ta * c - tb * s + 2048) >> 12).clamp(-32768, 32767) as i16;
+            y[k] = ((ta * s + tb * c + 2048) >> 12).clamp(-32768, 32767) as i16;
+        }
     }
     if flip {
         buf[a] = y;
@@ -932,16 +970,16 @@ pub(super) const fn tx_dq_shift(tx_sz: u8) -> u32 {
 /// Fast 8-bit SIMD reconstruction when `sc.coeffs16` is already populated with
 /// dequantized (and rectangular-scaled) `i16` coefficients for `nz`.
 #[cfg(feature = "simd")]
-#[inline]
-pub(super) fn reconstruct_predeq_u8(
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn reconstruct_predeq_u8_run(
     dst: &mut [u8],
     stride: usize,
-    nz: &[(u16, i32)],
     sc: &mut TxScratch,
     tx_sz: u8,
     tx_type: u8,
     max_nz: (usize, usize),
-) {
+    dc_pred: Option<u8>,
+) -> usize {
     let txi = usize::from(tx_sz);
     let log2_w = usize::from(t::TX_WIDTH_LOG2[txi]);
     let log2_h = usize::from(t::TX_HEIGHT_LOG2[txi]);
@@ -958,30 +996,86 @@ pub(super) fn reconstruct_predeq_u8(
             (r0 + (1 << (row_shift - 1))) >> row_shift
         };
         let dc = (((r1 * 2896 + 2048) >> 12) + 8) >> 4;
-        if dc != 0 {
+        if let Some(base) = dc_pred {
+            let val = (i32::from(base) + dc).clamp(0, 255) as u8;
+            super::intra::fill_rect_pow2_u8(dst, 0, stride, 1 << log2_w, 1 << log2_h, val);
+        } else if dc != 0 {
             libimg_simd::av1_add_dc_u8(dst, stride, 1 << log2_w, 1 << log2_h, dc as i16);
         }
-        return;
+        return 0;
     }
     let (row_kind, col_kind, flip_ud, flip_lr) = split_tx_type(tx_type);
     let span = max_nz_row * tw;
-    libimg_simd::av1_inv_tx_2d_add_u8(
-        &sc.coeffs16[..span],
-        &mut sc.res16,
-        dst,
-        stride,
-        libimg_simd::Av1InvTxParams {
-            log2_w: log2_w as u8,
-            log2_h: log2_h as u8,
-            row_kind: to_simd_tx(row_kind),
-            col_kind: to_simd_tx(col_kind),
-            flip_ud,
-            flip_lr,
-            row_shift,
-            max_nz_row: max_nz_row as u8,
-            max_nz_col: max_nz_col as u8,
-        },
-    );
+    let params = libimg_simd::Av1InvTxParams {
+        log2_w: log2_w as u8,
+        log2_h: log2_h as u8,
+        row_kind: to_simd_tx(row_kind),
+        col_kind: to_simd_tx(col_kind),
+        flip_ud,
+        flip_lr,
+        row_shift,
+        max_nz_row: max_nz_row as u8,
+        max_nz_col: max_nz_col as u8,
+    };
+    if let Some(base) = dc_pred {
+        libimg_simd::av1_inv_tx_2d_dc_u8(
+            &sc.coeffs16[..span],
+            &mut sc.res16,
+            dst,
+            stride,
+            params,
+            base,
+        );
+    } else {
+        libimg_simd::av1_inv_tx_2d_add_u8(&sc.coeffs16[..span], &mut sc.res16, dst, stride, params);
+    }
+    span
+}
+
+/// Same as [`reconstruct_predeq_u8`], clearing `sc.coeffs16` from packed `u32` AC entries
+/// (low 10 bits = `pos`) plus `coeffs16[0]`.
+#[cfg(feature = "simd")]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+pub(super) fn reconstruct_predeq_u8_packed(
+    dst: &mut [u8],
+    stride: usize,
+    nz32: &[u32],
+    sc: &mut TxScratch,
+    (tx_sz, tx_type, dc_pred): (u8, u8, Option<u8>),
+    max_nz: (usize, usize),
+) {
+    let span = reconstruct_predeq_u8_run(dst, stride, sc, tx_sz, tx_type, max_nz, dc_pred);
+    if span == 0 {
+        return;
+    }
+    if span <= 16 {
+        sc.coeffs16[..16].copy_from_slice(&[0; 16]);
+    } else if span <= 64 {
+        sc.coeffs16[..64].copy_from_slice(&[0; 64]);
+    } else if (nz32.len() + 1) * 4 >= span {
+        sc.coeffs16[..span].fill(0);
+    } else {
+        sc.coeffs16[0] = 0;
+        for &w in nz32 {
+            sc.coeffs16[(w & 0x3FF) as usize] = 0;
+        }
+    }
+}
+
+#[cfg(feature = "simd")]
+pub(super) fn reconstruct_predeq_u8(
+    dst: &mut [u8],
+    stride: usize,
+    nz: &[(u16, i32)],
+    sc: &mut TxScratch,
+    tx_sz: u8,
+    tx_type: u8,
+    max_nz: (usize, usize),
+) {
+    let span = reconstruct_predeq_u8_run(dst, stride, sc, tx_sz, tx_type, max_nz, None);
+    if span == 0 {
+        return;
+    }
     if span <= 16 {
         sc.coeffs16[..16].copy_from_slice(&[0; 16]);
     } else if span <= 64 {

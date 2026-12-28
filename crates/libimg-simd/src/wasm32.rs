@@ -2209,3 +2209,56 @@ pub(crate) fn av1_intra_paeth_u8(dst: &mut [u8], stride: usize, above: &[u8], le
         }
     }
 }
+
+#[inline]
+fn av1_sum_dc_ctx_simd128(src: &[u8]) -> i32 {
+    if src.len() == 16 {
+        // SAFETY: `src.len() == 16`; `v128_load` accepts arbitrary alignment.
+        let v = unsafe { v128_load(src.as_ptr().cast::<v128>()) };
+        let s8 = i8x16_shr(v, 6);
+        let s16 = i16x8_extadd_pairwise_i8x16(s8);
+        let s32 = i32x4_extadd_pairwise_i16x8(s16);
+        let s64 = i64x2_add(i64x2_extend_low_i32x4(s32), i64x2_extend_high_i32x4(s32));
+        (i64x2_extract_lane::<0>(s64) + i64x2_extract_lane::<1>(s64)) as i32
+    } else {
+        scalar::av1_sum_dc_ctx_scalar(src)
+    }
+}
+
+/// WebAssembly `simd128` implementation of [`crate::av1_decode_coeffs_2d`] (zero FMA).
+pub(crate) fn av1_decode_coeffs_2d(
+    msac: &mut crate::Av1MsacState,
+    data: &[u8],
+    cdfs: crate::Av1Coeffs2dCdfs<'_>,
+    bufs: crate::Av1Coeffs2dBufs<'_>,
+    scan: &[u32],
+    p: crate::Av1Coeffs2dParams,
+) -> Option<crate::Av1Coeffs2dOut> {
+    if !scalar::av1_coeffs_2d_valid(msac, scan, p) {
+        return None;
+    }
+    let ops_u = (
+        scalar::av1_step_packed4_scalar::<true>,
+        av1_sum_dc_ctx_simd128,
+        scalar::av1_cdf_step,
+    );
+    let ops_n = (
+        scalar::av1_step_packed4_scalar::<false>,
+        av1_sum_dc_ctx_simd128,
+        scalar::av1_cdf_step,
+    );
+    match (p.update_cdf, p.diag_h16) {
+        (true, true) => scalar::av1_decode_coeffs_2d_core::<true, true, _, _, _>(
+            msac, data, cdfs, bufs, scan, p, ops_u,
+        ),
+        (true, false) => scalar::av1_decode_coeffs_2d_core::<true, false, _, _, _>(
+            msac, data, cdfs, bufs, scan, p, ops_u,
+        ),
+        (false, true) => scalar::av1_decode_coeffs_2d_core::<false, true, _, _, _>(
+            msac, data, cdfs, bufs, scan, p, ops_n,
+        ),
+        (false, false) => scalar::av1_decode_coeffs_2d_core::<false, false, _, _, _>(
+            msac, data, cdfs, bufs, scan, p, ops_n,
+        ),
+    }
+}

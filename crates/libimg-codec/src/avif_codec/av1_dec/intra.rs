@@ -139,79 +139,232 @@ fn copy_row_pow2(dst: &mut [u8], src: &[u8; 64], w: usize) {
     }
 }
 
+/// Exact `(1 << 24).div_ceil(w + h)` for `log2_w, log2_h in 2..=6` (`num <= 32704`,
+/// so `num * mul < 2^32` and `(num * mul) >> 24 == num / (w + h)`).
+const DC_RECIP_24: [[u32; 5]; 5] = {
+    let mut t = [[0u32; 5]; 5];
+    let mut i = 0;
+    while i < 5 {
+        let mut j = 0;
+        while j < 5 {
+            let wh = (1u32 << (i + 2)) + (1u32 << (j + 2));
+            t[i][j] = (1u32 << 24).div_ceil(wh);
+            j += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn sum_u8x4(b: &[u8; 4]) -> u32 {
+    u32::from(b[0]) + u32::from(b[1]) + u32::from(b[2]) + u32::from(b[3])
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn sum_u8x8(b: &[u8; 8]) -> u32 {
+    let w = u64::from_ne_bytes(*b);
+    let lo = w & 0x00FF_00FF_00FF_00FF;
+    let hi = (w >> 8) & 0x00FF_00FF_00FF_00FF;
+    let s = lo + hi;
+    (s.wrapping_mul(0x0001_0001_0001_0001) >> 48) as u32
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn sum_row_pow2(row: &[u8], w: usize) -> u32 {
+    match w {
+        4 => row.first_chunk::<4>().map_or(0, sum_u8x4),
+        8 => row.first_chunk::<8>().map_or(0, sum_u8x8),
+        16 => row.first_chunk::<16>().map_or(0, |c| {
+            let (a, b) = c.split_at(8);
+            a.first_chunk::<8>().map_or(0, sum_u8x8) + b.first_chunk::<8>().map_or(0, sum_u8x8)
+        }),
+        _ => {
+            let (chunks, tail) = row[..w].as_chunks::<8>();
+            let mut s = 0u32;
+            for c in chunks {
+                s += sum_u8x8(c);
+            }
+            for &v in tail {
+                s += u32::from(v);
+            }
+            s
+        }
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn fill_rect_const<const W: usize>(
+    buf: &mut [u8],
+    start: usize,
+    stride: usize,
+    h: usize,
+    r: [u8; W],
+) {
+    let span = &mut buf[start..start + (h - 1) * stride + W];
+    let s2 = stride * 2;
+    let s3 = stride * 3;
+    let s4 = stride * 4;
+    let mut off = 0usize;
+    let mut rem = h;
+    while rem >= 4 {
+        let blk = &mut span[off..off + s3 + W];
+        blk[..W].copy_from_slice(&r);
+        blk[stride..stride + W].copy_from_slice(&r);
+        blk[s2..s2 + W].copy_from_slice(&r);
+        blk[s3..s3 + W].copy_from_slice(&r);
+        off += s4;
+        rem -= 4;
+    }
+    for _ in 0..rem {
+        span[off..off + W].copy_from_slice(&r);
+        off += stride;
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn fill_h_rect<const W: usize>(buf: &mut [u8], start: usize, stride: usize, h: usize) {
+    let span = &mut buf[start - 1..start + (h - 1) * stride + W];
+    let mut off = 0usize;
+    for _ in 0..h {
+        let v = span[off];
+        span[off + 1..off + 1 + W].copy_from_slice(&[v; W]);
+        off += stride;
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn copy_v_rect<const W: usize>(buf: &mut [u8], start: usize, stride: usize, h: usize, src: &[u8]) {
+    if let Some(&r) = src.first_chunk::<W>() {
+        fill_rect_const::<W>(buf, start, stride, h, r);
+    }
+}
+
+/// Compute the 8-bit `DC_PRED` value for an interior block (`have_left && have_above`,
+/// `x >= 1`, `y >= 1`, `x + w <= max_x + 1`, `y + h <= max_y + 1`).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+pub(super) fn dc_pred_interior_u8(
+    buf: &[u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    log2_w: usize,
+    log2_h: usize,
+) -> u8 {
+    let w = 1usize << log2_w;
+    let h = 1usize << log2_h;
+    let mut sum = sum_row_pow2(&buf[(y - 1) * stride + x..], w);
+    let base = y * stride + (x - 1);
+    let span = &buf[base..base + (h - 1) * stride + 1];
+    let s2 = stride * 2;
+    let s3 = stride * 3;
+    let s4 = stride * 4;
+    let mut off = 0usize;
+    let mut rem = h;
+    while rem >= 4 {
+        sum += u32::from(span[off])
+            + u32::from(span[off + stride])
+            + u32::from(span[off + s2])
+            + u32::from(span[off + s3]);
+        off += s4;
+        rem -= 4;
+    }
+    if log2_w == log2_h {
+        ((sum + (w as u32)) >> (log2_w + 1)) as u8
+    } else {
+        let wh = (w + h) as u32;
+        let num = sum + (wh >> 1);
+        let mul = DC_RECIP_24[(log2_w - 2).min(4)][(log2_h - 2).min(4)];
+        ((num * mul) >> 24) as u8
+    }
+}
+
+/// Fill a `w × h` rectangle (`w` power of two in `4..=64`) with `val`.
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+pub(super) fn fill_rect_pow2_u8(
+    buf: &mut [u8],
+    start: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    val: u8,
+) {
+    match w {
+        4 => fill_rect_const::<4>(buf, start, stride, h, [val; 4]),
+        8 => fill_rect_const::<8>(buf, start, stride, h, [val; 8]),
+        16 => fill_rect_const::<16>(buf, start, stride, h, [val; 16]),
+        32 => fill_rect_const::<32>(buf, start, stride, h, [val; 32]),
+        64 => fill_rect_const::<64>(buf, start, stride, h, [val; 64]),
+        _ => {
+            for i in 0..h {
+                buf[start + i * stride..start + i * stride + w].fill(val);
+            }
+        }
+    }
+}
+
 #[inline]
 fn predict_intra_u8_fast(buf: &mut [u8], p: &IntraPredParams, w: usize, h: usize) -> bool {
     let stride = p.stride;
     let start = p.y * stride + p.x;
     if p.mode == DC_PRED {
         let val: u8 = if p.have_left && p.have_above {
-            let mut sum = 0u32;
-            if p.x + w - 1 <= p.max_x {
-                let row = &buf[(p.y - 1) * stride + p.x..][..w];
-                for &v in row {
-                    sum += u32::from(v);
-                }
+            let mut sum = if p.x + w - 1 <= p.max_x {
+                sum_row_pow2(&buf[(p.y - 1) * stride + p.x..], w)
             } else {
                 let mut a = [0u8; 64];
                 gather_above_u8(buf, p, w, &mut a);
-                for &v in &a[..w] {
-                    sum += u32::from(v);
-                }
-            }
+                sum_row_pow2(&a, w)
+            };
             if p.y + h - 1 <= p.max_y {
-                let mut idx = p.y * stride + (p.x - 1);
-                for _ in 0..h {
-                    sum += u32::from(buf[idx]);
-                    idx += stride;
+                let base = p.y * stride + (p.x - 1);
+                let span = &buf[base..base + (h - 1) * stride + 1];
+                let s2 = stride * 2;
+                let s3 = stride * 3;
+                let s4 = stride * 4;
+                let mut off = 0usize;
+                let mut rem = h;
+                while rem >= 4 {
+                    sum += u32::from(span[off])
+                        + u32::from(span[off + stride])
+                        + u32::from(span[off + s2])
+                        + u32::from(span[off + s3]);
+                    off += s4;
+                    rem -= 4;
                 }
             } else {
                 let mut l = [0u8; 64];
                 gather_left_u8(buf, p, h, &mut l);
-                for &v in &l[..h] {
-                    sum += u32::from(v);
-                }
+                sum += sum_row_pow2(&l, h);
             }
             if p.log2_w == p.log2_h {
                 ((sum + (w as u32)) >> (p.log2_w + 1)) as u8
             } else {
                 let wh = (w + h) as u32;
-                ((sum + (wh >> 1)) / wh) as u8
+                let num = sum + (wh >> 1);
+                let mul = DC_RECIP_24[(p.log2_w - 2).min(4)][(p.log2_h - 2).min(4)];
+                ((num * mul) >> 24) as u8
             }
         } else if p.have_left {
             let mut l = [0u8; 64];
             gather_left_u8(buf, p, h, &mut l);
-            let sum: u32 = l[..h].iter().map(|&v| u32::from(v)).sum();
+            let sum = sum_row_pow2(&l, h);
             ((sum + ((h as u32) >> 1)) >> p.log2_h) as u8
         } else if p.have_above {
             let mut a = [0u8; 64];
             gather_above_u8(buf, p, w, &mut a);
-            let sum: u32 = a[..w].iter().map(|&v| u32::from(v)).sum();
+            let sum = sum_row_pow2(&a, w);
             ((sum + ((w as u32) >> 1)) >> p.log2_w) as u8
         } else {
             128
         };
-        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-        fn fill_rect<const W: usize>(
-            buf: &mut [u8],
-            start: usize,
-            stride: usize,
-            h: usize,
-            val: u8,
-        ) {
-            let r = [val; W];
-            let span = &mut buf[start..start + (h - 1) * stride + W];
-            let (rows, last) = span.split_at_mut((h - 1) * stride);
-            for row in rows.chunks_exact_mut(stride) {
-                row[..W].copy_from_slice(&r);
-            }
-            last.copy_from_slice(&r);
-        }
         match w {
-            4 => fill_rect::<4>(buf, start, stride, h, val),
-            8 => fill_rect::<8>(buf, start, stride, h, val),
-            16 => fill_rect::<16>(buf, start, stride, h, val),
-            32 => fill_rect::<32>(buf, start, stride, h, val),
-            64 => fill_rect::<64>(buf, start, stride, h, val),
+            4 => fill_rect_const::<4>(buf, start, stride, h, [val; 4]),
+            8 => fill_rect_const::<8>(buf, start, stride, h, [val; 8]),
+            16 => fill_rect_const::<16>(buf, start, stride, h, [val; 16]),
+            32 => fill_rect_const::<32>(buf, start, stride, h, [val; 32]),
+            64 => fill_rect_const::<64>(buf, start, stride, h, [val; 64]),
             _ => {
                 for i in 0..h {
                     buf[start + i * stride..start + i * stride + w].fill(val);
@@ -221,19 +374,56 @@ fn predict_intra_u8_fast(buf: &mut [u8], p: &IntraPredParams, w: usize, h: usize
         return true;
     }
     if p.mode == V_PRED && p.angle_delta == 0 {
+        if p.have_above && p.x + w - 1 <= p.max_x {
+            let a_off = (p.y - 1) * stride + p.x;
+            macro_rules! v_fast {
+                ($W:literal) => {
+                    if let Some(&r) = buf[a_off..].first_chunk::<$W>() {
+                        fill_rect_const::<$W>(buf, start, stride, h, r);
+                    }
+                };
+            }
+            match w {
+                4 => v_fast!(4),
+                8 => v_fast!(8),
+                16 => v_fast!(16),
+                32 => v_fast!(32),
+                64 => v_fast!(64),
+                _ => {}
+            }
+            return true;
+        }
         let mut a = [0u8; 64];
         gather_above_u8(buf, p, w, &mut a);
-        for i in 0..h {
-            copy_row_pow2(&mut buf[start + i * stride..], &a, w);
+        match w {
+            4 => copy_v_rect::<4>(buf, start, stride, h, &a),
+            8 => copy_v_rect::<8>(buf, start, stride, h, &a),
+            16 => copy_v_rect::<16>(buf, start, stride, h, &a),
+            32 => copy_v_rect::<32>(buf, start, stride, h, &a),
+            64 => copy_v_rect::<64>(buf, start, stride, h, &a),
+            _ => {
+                for i in 0..h {
+                    copy_row_pow2(&mut buf[start + i * stride..], &a, w);
+                }
+            }
         }
         return true;
     }
     if p.mode == H_PRED && p.angle_delta == 0 {
         if p.have_left && p.y + h - 1 <= p.max_y {
-            for i in 0..h {
-                let rb = start + i * stride;
-                let v = buf[rb - 1];
-                fill_row_pow2(&mut buf[rb..], w, v);
+            match w {
+                4 => fill_h_rect::<4>(buf, start, stride, h),
+                8 => fill_h_rect::<8>(buf, start, stride, h),
+                16 => fill_h_rect::<16>(buf, start, stride, h),
+                32 => fill_h_rect::<32>(buf, start, stride, h),
+                64 => fill_h_rect::<64>(buf, start, stride, h),
+                _ => {
+                    for i in 0..h {
+                        let rb = start + i * stride;
+                        let v = buf[rb - 1];
+                        fill_row_pow2(&mut buf[rb..], w, v);
+                    }
+                }
             }
         } else {
             let mut l = [0u8; 64];

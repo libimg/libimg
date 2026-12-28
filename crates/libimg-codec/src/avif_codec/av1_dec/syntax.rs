@@ -315,6 +315,9 @@ struct TileScratch {
     levels: [u8; 36 * 64],
     /// Sparse non-zero `(pos, level_or_quant)` entries for the current transform block.
     nz: [(u16, i32); 1024],
+    /// Packed `u32` AC entries for `libimg_simd::av1_decode_coeffs_2d`.
+    #[cfg(feature = "simd")]
+    nz32: [u32; 1024],
     tx: TxScratch,
     edge: IntraEdgeScratch,
     color_map_y: [u8; 64 * 64],
@@ -397,6 +400,7 @@ struct TileDec<'a, 'b> {
     sy: usize,
     simd: bool,
     pure_intra: bool,
+    any_pal: bool,
     cached_q_key: i32,
     cached_q: [(i32, i32); 3],
 }
@@ -425,6 +429,8 @@ pub(super) fn decode_tile(args: DecodeTileArgs<'_, '_>) -> ImgResult<()> {
         left_pal: [[PalEntry::default(); 32]; 2],
         levels: [0; 36 * 64],
         nz: [(0, 0); 1024],
+        #[cfg(feature = "simd")]
+        nz32: [0; 1024],
         tx: TxScratch::new(),
         edge: IntraEdgeScratch::new(),
         color_map_y: [0; 64 * 64],
@@ -459,6 +465,7 @@ pub(super) fn decode_tile(args: DecodeTileArgs<'_, '_>) -> ImgResult<()> {
         sy: usize::from(args.seq.color.subsampling_y),
         simd: args.simd,
         pure_intra,
+        any_pal: false,
         cached_q_key: -1,
         cached_q: [(0, 0); 3],
     };
@@ -495,7 +502,9 @@ impl TileDec<'_, '_> {
             self.sb_row = r;
             self.sc.left_level = [[0; 32]; 3];
             self.sc.left_seg_pred = [0; 32];
-            self.sc.left_pal = [[PalEntry::default(); 32]; 2];
+            if self.any_pal {
+                self.sc.left_pal = [[PalEntry::default(); 32]; 2];
+            }
             let mut c = self.bounds.col_start;
             while c < self.bounds.col_end {
                 self.sd.check_not_overrun()?;
@@ -924,6 +933,51 @@ impl TileDec<'_, '_> {
                     self.buf.delta_lfs[row_off..row_off + x_end].fill(self.delta_lf);
                 }
             }
+            #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+            if self.simd
+                && self.sx == 0
+                && self.sy == 0
+                && !self.blk.lossless
+                && self.seq.color.bit_depth == 8
+                && !self.fh.using_qmatrix
+                && self.blk.palette_size_y == 0
+                && self.blk.palette_size_uv == 0
+                && !self.blk.use_filter_intra
+                && self.blk.uv_mode != UV_CFL_PRED
+                && block_w(sub_size) <= 64
+                && block_h(sub_size) <= 64
+            {
+                if !self.blk.skip
+                    && self.blk.has_chroma
+                    && self.buf.planes.packed_pw != 0
+                    && self.sd.cdf_update_enabled()
+                    && bw4 == 2
+                    && bh4 == 2
+                    && lf_tx_y == TX_8X8
+                    && lf_tx_uv == TX_8X8
+                    && x_end == 2
+                    && y_end == 2
+                {
+                    self.residual_sq_444_fast::<false>()?;
+                } else if !self.blk.skip
+                    && self.blk.has_chroma
+                    && self.buf.planes.packed_pw != 0
+                    && self.sd.cdf_update_enabled()
+                    && bw4 == 4
+                    && bh4 == 4
+                    && lf_tx_y == TX_16X16
+                    && lf_tx_uv == TX_16X16
+                    && x_end == 4
+                    && y_end == 4
+                {
+                    self.residual_sq_444_fast::<true>()?;
+                } else {
+                    self.residual_intra_444_fast(lf_tx_y, lf_tx_uv)?;
+                }
+            } else {
+                self.residual()?;
+            }
+            #[cfg(not(all(feature = "simd", not(target_arch = "wasm32"))))]
             self.residual()?;
         } else {
             let has_inter_mi = !self.pure_intra;
@@ -980,7 +1034,10 @@ impl TileDec<'_, '_> {
             }
         }
 
-        if self.fh.allow_screen_content_tools {
+        if self.fh.allow_screen_content_tools
+            && (self.any_pal || self.blk.palette_size_y != 0 || self.blk.palette_size_uv != 0)
+        {
+            self.any_pal = true;
             let py = PalEntry {
                 size: self.blk.palette_size_y as u8,
                 colors: self.blk.palette_y,
@@ -2864,6 +2921,679 @@ impl TileDec<'_, '_> {
         uv_tx
     }
 
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    fn residual_fast_fallback(
+        &mut self,
+        plane: usize,
+        (start_x, start_y, w, h): (usize, usize, usize, usize),
+        (x4, ly4, x_len, y_len): (usize, usize, usize, usize),
+        (tx_sz, tx_type, tx_class, tx_sz_ctx, eob_ms): (u8, u8, usize, usize, usize),
+        deferred_dc: Option<u8>,
+    ) -> ImgResult<()> {
+        if let Some(val) = deferred_dc {
+            let (dst, stride) = self.buf.planes.plane_mut(plane);
+            if let super::PlaneMut::Eight(buf) = dst {
+                super::intra::fill_rect_pow2_u8(buf, start_y * stride + start_x, stride, w, h, val);
+            }
+        }
+        let (nz_cnt, tt) = self.decode_coeffs_body(
+            plane,
+            (start_x, start_y),
+            (x4, ly4, x_len, y_len),
+            (tx_sz, tx_type, tx_class, tx_sz_ctx, eob_ms),
+        )?;
+        if nz_cnt > 0 {
+            let seg = usize::from(self.blk.segment_id);
+            let (dc_q, ac_q) = self.plane_quant_cached(plane);
+            let (mut dst, stride) = self.buf.planes.plane_mut(plane);
+            reconstruct(
+                &mut dst,
+                &self.sc.nz[..nz_cnt],
+                &mut self.sc.tx,
+                &ReconstructParams {
+                    x: start_x,
+                    y: start_y,
+                    stride,
+                    tx_sz,
+                    tx_type: tt,
+                    bit_depth: 8,
+                    lossless: false,
+                    dc_q,
+                    ac_q,
+                    qm_level: self.fh.seg_qm_level[plane][seg],
+                    is_chroma: plane > 0,
+                    using_qmatrix: false,
+                    simd: true,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    #[inline(never)]
+    fn predict_non_dc_444(
+        &mut self,
+        plane: usize,
+        (x4, y4, sr, sc): (usize, usize, usize, usize),
+        (lw, lh): (usize, usize),
+        (mode, have_left, have_above): (u8, bool, bool),
+    ) {
+        let w4 = 1usize << (lw - 2);
+        let h4 = 1usize << (lh - 2);
+        let have_ar = self.is_block_decoded(plane, sr as isize - 1, (sc + w4) as isize);
+        let have_bl = self.is_block_decoded(plane, (sr + h4) as isize, sc as isize - 1);
+        let edge_filt = self.seq.enable_intra_edge_filter;
+        let filter_type = edge_filt && is_directional_mode(mode) && self.get_filter_type(plane);
+        let angle_delta = if plane == 0 {
+            self.blk.angle_delta_y
+        } else {
+            self.blk.angle_delta_uv
+        };
+        let (mut dst, stride) = self.buf.planes.plane_mut(plane);
+        predict_intra(
+            &mut dst,
+            &IntraPredParams {
+                x: x4 * MI_SIZE,
+                y: y4 * MI_SIZE,
+                stride,
+                max_x: self.fh.mi_cols * MI_SIZE - 1,
+                max_y: self.fh.mi_rows * MI_SIZE - 1,
+                have_left,
+                have_above,
+                have_above_right: have_ar,
+                have_below_left: have_bl,
+                mode,
+                log2_w: lw,
+                log2_h: lh,
+                bit_depth: 8,
+                angle_delta,
+                enable_intra_edge_filter: edge_filt,
+                filter_type,
+                use_filter_intra: false,
+                filter_intra_mode: 0,
+                simd: true,
+            },
+            &mut self.sc.edge,
+        );
+    }
+
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    #[inline]
+    fn decode_txb_444_nz(
+        &mut self,
+        plane: usize,
+        (x4, y4, ly4, x_len, y_len): (usize, usize, usize, usize, usize),
+        tx_sz: u8,
+        meta: u64,
+        fast_dc: bool,
+    ) -> ImgResult<()> {
+        let lw = (meta & 0xFF) as usize;
+        let lh = ((meta >> 8) & 0xFF) as usize;
+        let tx_sz_ctx = ((meta >> 16) & 0xFF) as usize;
+        let br_tx_ctx = ((meta >> 24) & 0xFF) as usize;
+        let eob_ms = ((meta >> 32) & 0xFF) as usize;
+        let dq_shift = ((meta >> 40) & 0xFF) as u8;
+        let flags = (meta >> 48) as u8;
+        let rect_scale = (flags & 1) != 0;
+        let sqr_up_gt32 = (flags & 2) != 0;
+        let diag_h16 = (flags & 4) != 0;
+        let is_chroma = plane > 0;
+        let ptype = usize::from(is_chroma);
+        let tx_type = if is_chroma {
+            self.compute_tx_type(1, tx_sz, 0, 0)
+        } else {
+            let tt = self.read_transform_type(x4, y4, tx_sz);
+            if sqr_up_gt32 { DCT_DCT } else { tt }
+        };
+        let tx_class = get_tx_class(tx_type);
+        let start_x = x4 * MI_SIZE;
+        let start_y = y4 * MI_SIZE;
+        let (dc_q, ac_q) = self.plane_quant_cached(plane);
+        if tx_class == TX_CLASS_2D && (0..=2048).contains(&dc_q) && (0..=2048).contains(&ac_q) {
+            let eob_pt: &mut [u16] = match eob_ms {
+                0 => &mut self.cdfs.eob_pt_16[ptype][0],
+                1 => &mut self.cdfs.eob_pt_32[ptype][0],
+                2 => &mut self.cdfs.eob_pt_64[ptype][0],
+                3 => &mut self.cdfs.eob_pt_128[ptype][0],
+                4 => &mut self.cdfs.eob_pt_256[ptype][0],
+                5 => &mut self.cdfs.eob_pt_512[ptype],
+                _ => &mut self.cdfs.eob_pt_1024[ptype],
+            };
+            let update_cdf = self.sd.cdf_update_enabled();
+            let (mut msac, data) = self.sd.export_msac();
+            let out = libimg_simd::av1_decode_coeffs_2d(
+                &mut msac,
+                data,
+                libimg_simd::Av1Coeffs2dCdfs {
+                    eob_pt,
+                    eob_extra: &mut self.cdfs.eob_extra[tx_sz_ctx][ptype],
+                    eob_base: &mut self.cdfs.coeff_base_eob[tx_sz_ctx][ptype],
+                    base: &mut self.cdfs.coeff_base[tx_sz_ctx][ptype],
+                    br: &mut self.cdfs.coeff_br[br_tx_ctx][ptype],
+                    dc_sign: &mut self.cdfs.dc_sign[ptype],
+                    above_ctx: &self.buf.above_level[plane][x4..x4 + x_len],
+                    left_ctx: &self.sc.left_level[plane][ly4..ly4 + y_len],
+                },
+                libimg_simd::Av1Coeffs2dBufs {
+                    levels: &mut self.sc.levels,
+                    nz: &mut self.sc.nz32,
+                    coeffs16: &mut self.sc.tx.coeffs16,
+                },
+                SCAN_2D_BY_TX[usize::from(tx_sz)],
+                libimg_simd::Av1Coeffs2dParams {
+                    dc_q: dc_q as u16,
+                    ac_q: ac_q as u16,
+                    dq_shift,
+                    rect_scale,
+                    update_cdf,
+                    diag_h16,
+                },
+            );
+            self.sd.import_msac(msac);
+            let Some(out) = out else {
+                return Err(ImgError::malformed(
+                    "AV1 coefficient golomb length exceeds 20",
+                    None,
+                ));
+            };
+            fill_ctx_u8(
+                &mut self.buf.above_level[plane][x4..x4 + x_len],
+                out.ctx_byte,
+            );
+            fill_ctx_u8(
+                &mut self.sc.left_level[plane][ly4..ly4 + y_len],
+                out.ctx_byte,
+            );
+            let (dst, stride) = self.buf.planes.plane_mut(plane);
+            if let super::PlaneMut::Eight(buf) = dst {
+                let dc_pred = fast_dc.then(|| {
+                    super::intra::dc_pred_interior_u8(buf, stride, start_x, start_y, lw, lh)
+                });
+                super::tx::reconstruct_predeq_u8_packed(
+                    &mut buf[start_y * stride + start_x..],
+                    stride,
+                    &self.sc.nz32[..usize::from(out.ac_cnt)],
+                    &mut self.sc.tx,
+                    (tx_sz, tx_type, dc_pred),
+                    (usize::from(out.max_nz_row), usize::from(out.max_nz_col)),
+                );
+            }
+            return Ok(());
+        }
+        let deferred_dc = if fast_dc {
+            let (dst, stride) = self.buf.planes.plane_mut(plane);
+            if let super::PlaneMut::Eight(buf) = dst {
+                Some(super::intra::dc_pred_interior_u8(
+                    buf, stride, start_x, start_y, lw, lh,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.residual_fast_fallback(
+            plane,
+            (start_x, start_y, 1 << lw, 1 << lh),
+            (x4, ly4, x_len, y_len),
+            (tx_sz, tx_type, tx_class, tx_sz_ctx, eob_ms),
+            deferred_dc,
+        )
+    }
+
+    /// Straight-line fast path for full interior 8×8 (`IS16=false`) or 16×16 (`IS16=true`)
+    /// 8-bit lossy 4:4:4 pure-intra blocks in a row-interleaved `[Y | U | V]` plane buffer.
+    /// Executes at most 2 `libimg-simd` calls (1 for Y, 1 paired for U+V).
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    #[inline]
+    fn residual_sq_444_fast<const IS16: bool>(&mut self) -> ImgResult<()> {
+        let log2: u8 = if IS16 { 4 } else { 3 };
+        let lw: usize = if IS16 { 4 } else { 3 };
+        let w4: usize = if IS16 { 4 } else { 2 };
+        let tx_sz: u8 = if IS16 { TX_16X16 } else { TX_8X8 };
+        let tx_ctx: usize = if IS16 { 2 } else { 1 };
+        let bx4 = self.blk.mi_col;
+        let by4 = self.blk.mi_row;
+        let sb_mask = if self.seq.use_128x128_superblock {
+            31
+        } else {
+            15
+        };
+        let sr0 = by4 & sb_mask;
+        let sc0 = bx4 & sb_mask;
+        let ly0 = by4 - self.sb_row;
+        let sx = bx4 * MI_SIZE;
+        let sy = by4 * MI_SIZE;
+        let pw = self.buf.planes.packed_pw;
+        let stride = self.buf.planes.y_stride;
+        let off_y = sy * stride + sx;
+        let scan = SCAN_2D_BY_TX[usize::from(tx_sz)];
+
+        let read_ctx = |sl: &[u8], i: usize| -> u32 {
+            if IS16 {
+                u32::from_le_bytes([sl[i], sl[i + 1], sl[i + 2], sl[i + 3]])
+            } else {
+                u32::from(u16::from_le_bytes([sl[i], sl[i + 1]]))
+            }
+        };
+        let write_ctx = |sl: &mut [u8], i: usize, v: u8| {
+            if IS16 {
+                sl[i..i + 4].copy_from_slice(&[v; 4]);
+            } else {
+                sl[i..i + 2].copy_from_slice(&[v; 2]);
+            }
+        };
+
+        // --- Plane 0 (Y) ---
+        let y_mode = self.blk.y_mode;
+        let y_al = self.blk.avail_l;
+        let y_au = self.blk.avail_u;
+        let y_fast_dc = y_mode == DC_PRED && y_al && y_au;
+        if !y_fast_dc {
+            self.predict_non_dc_444(0, (bx4, by4, sr0, sc0), (lw, lw), (y_mode, y_al, y_au));
+        }
+        let (yq_dc, yq_ac) = self.plane_quant_cached(0);
+        if self.sd.read_bin(&mut self.cdfs.txb_skip[tx_ctx][0]) {
+            write_ctx(self.buf.above_level[0], bx4, 0);
+            write_ctx(&mut self.sc.left_level[0], ly0, 0);
+            if y_fast_dc {
+                let (dst, st) = self.buf.planes.plane_mut(0);
+                if let super::PlaneMut::Eight(buf) = dst {
+                    let v = super::intra::dc_pred_interior_u8(buf, st, sx, sy, lw, lw);
+                    super::intra::fill_rect_pow2_u8(buf, off_y, st, 1 << lw, 1 << lw, v);
+                }
+            }
+        } else {
+            let tt = self.read_transform_type(bx4, by4, tx_sz);
+            if tt == DCT_DCT && (0..=2048).contains(&yq_dc) && (0..=2048).contains(&yq_ac) {
+                let ay = read_ctx(self.buf.above_level[0], bx4);
+                let ly = read_ctx(&self.sc.left_level[0], ly0);
+                let eob_pt: &mut [u16] = if IS16 {
+                    &mut self.cdfs.eob_pt_256[0][0]
+                } else {
+                    &mut self.cdfs.eob_pt_64[0][0]
+                };
+                let (dst, _) = self.buf.planes.plane_mut(0);
+                let super::PlaneMut::Eight(buf) = dst else {
+                    return Err(ImgError::malformed("expected 8-bit AV1 plane", None));
+                };
+                let (mut msac, data) = self.sd.export_msac();
+                let out = libimg_simd::av1_decode_txb_sq_u8(
+                    &mut msac,
+                    data,
+                    libimg_simd::Av1TxbSqCdfs {
+                        txb_skip: &mut self.cdfs.txb_skip[tx_ctx],
+                        eob_pt,
+                        eob_extra: &mut self.cdfs.eob_extra[tx_ctx][0],
+                        eob_base: &mut self.cdfs.coeff_base_eob[tx_ctx][0],
+                        base: &mut self.cdfs.coeff_base[tx_ctx][0],
+                        br: &mut self.cdfs.coeff_br[tx_ctx][0],
+                        dc_sign: &mut self.cdfs.dc_sign[0],
+                    },
+                    (&mut self.sc.nz32, &mut self.sc.tx.coeffs16),
+                    buf,
+                    scan,
+                    libimg_simd::Av1TxbSqParams {
+                        log2,
+                        read_skip: false,
+                        fast_dc: y_fast_dc,
+                        update_cdf: true,
+                        dc_q: [yq_dc as u16, 0],
+                        ac_q: [yq_ac as u16, 0],
+                        above: [ay, 0],
+                        left: [ly, 0],
+                        stride,
+                        off: off_y,
+                        pair_off: 0,
+                    },
+                );
+                self.sd.import_msac(msac);
+                let Some((cy, _)) = out else {
+                    return Err(ImgError::malformed(
+                        "AV1 coefficient golomb length exceeds 20",
+                        None,
+                    ));
+                };
+                write_ctx(self.buf.above_level[0], bx4, cy);
+                write_ctx(&mut self.sc.left_level[0], ly0, cy);
+            } else {
+                let ddc = if y_fast_dc {
+                    let (dst, st) = self.buf.planes.plane_mut(0);
+                    if let super::PlaneMut::Eight(buf) = dst {
+                        Some(super::intra::dc_pred_interior_u8(buf, st, sx, sy, lw, lw))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                self.residual_fast_fallback(
+                    0,
+                    (sx, sy, 1 << lw, 1 << lw),
+                    (bx4, ly0, w4, w4),
+                    (
+                        tx_sz,
+                        tt,
+                        get_tx_class(tt),
+                        tx_ctx,
+                        if IS16 { 4 } else { 2 },
+                    ),
+                    ddc,
+                )?;
+            }
+        }
+
+        // --- Planes 1 & 2 (U + V paired in one call when DCT_DCT) ---
+        let uv_mode = self.blk.uv_mode;
+        let uv_al = self.blk.avail_l_chroma;
+        let uv_au = self.blk.avail_u_chroma;
+        let uv_fast_dc = uv_mode == DC_PRED && uv_al && uv_au;
+        let (uq_dc, uq_ac) = self.cached_q[1];
+        let (vq_dc, vq_ac) = self.cached_q[2];
+        let uv_tt = if uv_mode == DC_PRED {
+            DCT_DCT
+        } else {
+            self.compute_tx_type(1, tx_sz, 0, 0)
+        };
+        if uv_tt == DCT_DCT
+            && (0..=2048).contains(&uq_dc)
+            && (0..=2048).contains(&uq_ac)
+            && (0..=2048).contains(&vq_dc)
+            && (0..=2048).contains(&vq_ac)
+        {
+            if !uv_fast_dc {
+                self.predict_non_dc_444(1, (bx4, by4, sr0, sc0), (lw, lw), (uv_mode, uv_al, uv_au));
+                self.predict_non_dc_444(2, (bx4, by4, sr0, sc0), (lw, lw), (uv_mode, uv_al, uv_au));
+            }
+            let au = read_ctx(self.buf.above_level[1], bx4);
+            let lu = read_ctx(&self.sc.left_level[1], ly0);
+            let av = read_ctx(self.buf.above_level[2], bx4);
+            let lv = read_ctx(&self.sc.left_level[2], ly0);
+            let eob_pt: &mut [u16] = if IS16 {
+                &mut self.cdfs.eob_pt_256[1][0]
+            } else {
+                &mut self.cdfs.eob_pt_64[1][0]
+            };
+            let (dst, _) = self.buf.planes.plane_mut(0);
+            let super::PlaneMut::Eight(buf) = dst else {
+                return Err(ImgError::malformed("expected 8-bit AV1 plane", None));
+            };
+            let (mut msac, data) = self.sd.export_msac();
+            let out = libimg_simd::av1_decode_txb_sq_u8(
+                &mut msac,
+                data,
+                libimg_simd::Av1TxbSqCdfs {
+                    txb_skip: &mut self.cdfs.txb_skip[tx_ctx],
+                    eob_pt,
+                    eob_extra: &mut self.cdfs.eob_extra[tx_ctx][1],
+                    eob_base: &mut self.cdfs.coeff_base_eob[tx_ctx][1],
+                    base: &mut self.cdfs.coeff_base[tx_ctx][1],
+                    br: &mut self.cdfs.coeff_br[tx_ctx][1],
+                    dc_sign: &mut self.cdfs.dc_sign[1],
+                },
+                (&mut self.sc.nz32, &mut self.sc.tx.coeffs16),
+                buf,
+                scan,
+                libimg_simd::Av1TxbSqParams {
+                    log2,
+                    read_skip: true,
+                    fast_dc: uv_fast_dc,
+                    update_cdf: true,
+                    dc_q: [uq_dc as u16, vq_dc as u16],
+                    ac_q: [uq_ac as u16, vq_ac as u16],
+                    above: [au, av],
+                    left: [lu, lv],
+                    stride,
+                    off: off_y + pw,
+                    pair_off: pw,
+                },
+            );
+            self.sd.import_msac(msac);
+            let Some((cu, cv)) = out else {
+                return Err(ImgError::malformed(
+                    "AV1 coefficient golomb length exceeds 20",
+                    None,
+                ));
+            };
+            write_ctx(self.buf.above_level[1], bx4, cu);
+            write_ctx(&mut self.sc.left_level[1], ly0, cu);
+            write_ctx(self.buf.above_level[2], bx4, cv);
+            write_ctx(&mut self.sc.left_level[2], ly0, cv);
+        } else {
+            self.transform_block(1, (sx, sy), tx_sz, (0, 0))?;
+            self.transform_block(2, (sx, sy), tx_sz, (0, 0))?;
+        }
+
+        // Single `block_decoded` update for all 3 planes.
+        let mask = (if IS16 { 0xFu64 } else { 0x3u64 }) << (sc0 + 1);
+        let b0 = sr0 + 1;
+        for bd in &mut self.sc.block_decoded {
+            bd[b0] |= mask;
+            bd[b0 + 1] |= mask;
+            if IS16 {
+                bd[b0 + 2] |= mask;
+                bd[b0 + 3] |= mask;
+            }
+        }
+        Ok(())
+    }
+
+    /// Slim fast path for 8-bit lossy 4:4:4 pure-intra blocks (`<= 64×64`,
+    /// no palette, no filter-intra, no CfL, no qmatrix, `mi` already prefilled).
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    fn residual_intra_444_fast(&mut self, tx_y: u8, tx_uv: u8) -> ImgResult<()> {
+        // Packed per-tx_sz metadata: lw | lh<<8 | tx_sz_ctx<<16 | br_tx_ctx<<24 |
+        // eob_ms<<32 | dq_shift<<40 | flags<<48 (1=rect_scale, 2=sqr_up>32, 4=h<=16).
+        static TX_META: [u64; 32] = {
+            let mut out = [0u64; 32];
+            let mut i = 0usize;
+            while i < t::TX_WIDTH_LOG2.len() {
+                let lw = t::TX_WIDTH_LOG2[i];
+                let lh = t::TX_HEIGHT_LOG2[i];
+                let ctx = (t::TX_SIZE_SQR[i] + t::TX_SIZE_SQR_UP[i] + 1) >> 1;
+                let br = if ctx < TX_32X32 { ctx } else { TX_32X32 };
+                let lwm = if lw < 5 { lw } else { 5 };
+                let lhm = if lh < 5 { lh } else { 5 };
+                let eob_ms = lwm + lhm - 4;
+                let dq = super::tx::tx_dq_shift(i as u8) as u8;
+                let mut flags = 0u8;
+                if lw.abs_diff(lh) == 1 {
+                    flags |= 1;
+                }
+                if t::TX_SIZE_SQR_UP[i] > TX_32X32 {
+                    flags |= 2;
+                }
+                if lh <= 4 {
+                    flags |= 4;
+                }
+                out[i] = (lw as u64)
+                    | ((lh as u64) << 8)
+                    | ((ctx as u64) << 16)
+                    | ((br as u64) << 24)
+                    | ((eob_ms as u64) << 32)
+                    | ((dq as u64) << 40)
+                    | ((flags as u64) << 48);
+                i += 1;
+            }
+            out
+        };
+        let msi = usize::from(self.blk.mi_size);
+        let nw4 = usize::from(t::NUM_4X4_BLOCKS_WIDE[msi]);
+        let nh4 = usize::from(t::NUM_4X4_BLOCKS_HIGH[msi]);
+        let max_x4 = self.fh.mi_cols;
+        let max_y4 = self.fh.mi_rows;
+        let bx4 = self.blk.mi_col;
+        let by4 = self.blk.mi_row;
+        let x_vis = nw4.min(max_x4.saturating_sub(bx4));
+        let y_vis = nh4.min(max_y4.saturating_sub(by4));
+        if x_vis == 0 || y_vis == 0 {
+            return Ok(());
+        }
+        let sb_mask = if self.seq.use_128x128_superblock {
+            31
+        } else {
+            15
+        };
+        let sr0 = by4 & sb_mask;
+        let sc0 = bx4 & sb_mask;
+        let ly0 = by4 - self.sb_row;
+        let skip = self.blk.skip;
+        let n_planes = if self.blk.has_chroma { 3 } else { 1 };
+
+        for plane in 0..n_planes {
+            let is_chroma = plane > 0;
+            let (tx_sz, mode, avail_l, avail_u) = if is_chroma {
+                (
+                    tx_uv,
+                    self.blk.uv_mode,
+                    self.blk.avail_l_chroma,
+                    self.blk.avail_u_chroma,
+                )
+            } else {
+                (tx_y, self.blk.y_mode, self.blk.avail_l, self.blk.avail_u)
+            };
+            let meta = TX_META[usize::from(tx_sz) & 31];
+            let lw = (meta & 0xFF) as usize;
+            let lh = ((meta >> 8) & 0xFF) as usize;
+            let tx_sz_ctx = ((meta >> 16) & 0xFF) as usize;
+            let w4 = 1usize << (lw - 2);
+            let h4 = 1usize << (lh - 2);
+            let is_dc = mode == DC_PRED;
+            let is_full_blk = nw4 == w4 && nh4 == h4;
+
+            let mut y = 0usize;
+            while y < y_vis {
+                let y4 = by4 + y;
+                let ly4 = ly0 + y;
+                let y_len = h4.min(max_y4 - y4);
+                let have_above = avail_u || y > 0;
+                let dc_y_ok = is_dc && have_above && y_len == h4;
+                let mut x = 0usize;
+                while x < x_vis {
+                    let x4 = bx4 + x;
+                    let x_len = w4.min(max_x4 - x4);
+                    let have_left = avail_l || x > 0;
+                    let fast_dc = dc_y_ok && have_left && x_len == w4;
+                    if !fast_dc {
+                        self.predict_non_dc_444(
+                            plane,
+                            (x4, y4, sr0 + y, sc0 + x),
+                            (lw, lh),
+                            (mode, have_left, have_above),
+                        );
+                    }
+                    let need_dc_fill = if skip {
+                        fast_dc
+                    } else {
+                        let az_ctx = if !is_chroma {
+                            if is_full_blk {
+                                0
+                            } else {
+                                const AZ_LUT: [u8; 9] = [1, 2, 3, 2, 4, 5, 3, 5, 6];
+                                let top = or_ctx_u8(&self.buf.above_level[0][x4..x4 + x_len]) & 63;
+                                let left = or_ctx_u8(&self.sc.left_level[0][ly4..ly4 + y_len]) & 63;
+                                let tc = usize::from(top != 0) + usize::from(top > 3);
+                                let lc = usize::from(left != 0) + usize::from(left > 3);
+                                usize::from(AZ_LUT[tc * 3 + lc])
+                            }
+                        } else {
+                            let above = or_ctx_u8(&self.buf.above_level[plane][x4..x4 + x_len]);
+                            let left = or_ctx_u8(&self.sc.left_level[plane][ly4..ly4 + y_len]);
+                            7 + usize::from(above != 0)
+                                + usize::from(left != 0)
+                                + if nw4 * nh4 > w4 * h4 { 3 } else { 0 }
+                        };
+                        if self.sd.read_bin(&mut self.cdfs.txb_skip[tx_sz_ctx][az_ctx]) {
+                            fill_ctx_u8(&mut self.buf.above_level[plane][x4..x4 + x_len], 0);
+                            fill_ctx_u8(&mut self.sc.left_level[plane][ly4..ly4 + y_len], 0);
+                            fast_dc
+                        } else {
+                            self.decode_txb_444_nz(
+                                plane,
+                                (x4, y4, ly4, x_len, y_len),
+                                tx_sz,
+                                meta,
+                                fast_dc,
+                            )?;
+                            false
+                        }
+                    };
+                    if need_dc_fill {
+                        let sx = x4 * MI_SIZE;
+                        let sy = y4 * MI_SIZE;
+                        let (dst, stride) = self.buf.planes.plane_mut(plane);
+                        if let super::PlaneMut::Eight(buf) = dst {
+                            let val =
+                                super::intra::dc_pred_interior_u8(buf, stride, sx, sy, lw, lh);
+                            super::intra::fill_rect_pow2_u8(
+                                buf,
+                                sy * stride + sx,
+                                stride,
+                                1 << lw,
+                                1 << lh,
+                                val,
+                            );
+                        }
+                    }
+                    if !is_dc {
+                        let mask = ((1u64 << w4) - 1) << (sc0 + x + 1);
+                        let bd = &mut self.sc.block_decoded[plane];
+                        let b0 = sr0 + y + 1;
+                        match h4 {
+                            1 => bd[b0] |= mask,
+                            2 => {
+                                bd[b0] |= mask;
+                                bd[b0 + 1] |= mask;
+                            }
+                            4 => {
+                                bd[b0] |= mask;
+                                bd[b0 + 1] |= mask;
+                                bd[b0 + 2] |= mask;
+                                bd[b0 + 3] |= mask;
+                            }
+                            _ => {
+                                for slot in &mut bd[b0..b0 + h4] {
+                                    *slot |= mask;
+                                }
+                            }
+                        }
+                    }
+                    x += w4;
+                }
+                y += h4;
+            }
+            if is_dc {
+                let x_span = (x_vis + w4 - 1) & !(w4 - 1);
+                let y_span = (y_vis + h4 - 1) & !(h4 - 1);
+                let mask = ((1u64 << x_span) - 1) << (sc0 + 1);
+                let bd = &mut self.sc.block_decoded[plane];
+                let b0 = sr0 + 1;
+                match y_span {
+                    1 => bd[b0] |= mask,
+                    2 => {
+                        bd[b0] |= mask;
+                        bd[b0 + 1] |= mask;
+                    }
+                    4 => {
+                        bd[b0] |= mask;
+                        bd[b0 + 1] |= mask;
+                        bd[b0 + 2] |= mask;
+                        bd[b0 + 3] |= mask;
+                    }
+                    _ => {
+                        for slot in &mut bd[b0..b0 + y_span] {
+                            *slot |= mask;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn residual(&mut self) -> ImgResult<()> {
         let ms = self.blk.mi_size;
         let w_chunks = 1.max(block_w(ms) >> 6);
@@ -2969,6 +3699,10 @@ impl TileDec<'_, '_> {
         let step_x = usize::from(t::TX_WIDTH[usize::from(tx_sz)]) >> MI_SIZE_LOG2;
         let step_y = usize::from(t::TX_HEIGHT[usize::from(tx_sz)]) >> MI_SIZE_LOG2;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut deferred_dc: Option<u8> = None;
+        #[cfg(target_arch = "wasm32")]
+        let deferred_dc: Option<u8> = None;
         if !self.blk.is_inter {
             if (plane == 0 && self.blk.palette_size_y != 0)
                 || (plane != 0 && self.blk.palette_size_uv != 0)
@@ -3024,41 +3758,85 @@ impl TileDec<'_, '_> {
                 } else {
                     self.blk.avail_u_chroma
                 }) || y > 0;
-                let have_ar = self.is_block_decoded(plane, sr as isize - 1, (sc + step_x) as isize);
-                let have_bl = self.is_block_decoded(plane, (sr + step_y) as isize, sc as isize - 1);
-                let filter_type = self.seq.enable_intra_edge_filter
-                    && is_directional_mode(mode)
-                    && self.get_filter_type(plane);
-                let (mut dst, stride) = self.buf.planes.plane_mut(plane);
-                predict_intra(
-                    &mut dst,
-                    &IntraPredParams {
-                        x: start_x,
-                        y: start_y,
-                        stride,
-                        max_x: max_x - 1,
-                        max_y: max_y - 1,
-                        have_left,
-                        have_above,
-                        have_above_right: have_ar,
-                        have_below_left: have_bl,
-                        mode,
-                        log2_w: usize::from(t::TX_WIDTH_LOG2[usize::from(tx_sz)]),
-                        log2_h: usize::from(t::TX_HEIGHT_LOG2[usize::from(tx_sz)]),
-                        bit_depth: self.seq.color.bit_depth,
-                        angle_delta: if plane == 0 {
-                            self.blk.angle_delta_y
-                        } else {
-                            self.blk.angle_delta_uv
+                #[cfg(not(target_arch = "wasm32"))]
+                let fast_dc = mode == DC_PRED
+                    && !is_cfl
+                    && !(plane == 0 && self.blk.use_filter_intra)
+                    && have_left
+                    && have_above
+                    && start_x + step_x * 4 <= max_x
+                    && start_y + step_y * 4 <= max_y
+                    && self.seq.color.bit_depth == 8;
+                #[cfg(target_arch = "wasm32")]
+                let fast_dc = false;
+                if fast_dc {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let txi = usize::from(tx_sz);
+                        let lw = usize::from(t::TX_WIDTH_LOG2[txi]);
+                        let lh = usize::from(t::TX_HEIGHT_LOG2[txi]);
+                        let (dst, stride) = self.buf.planes.plane_mut(plane);
+                        if let super::PlaneMut::Eight(buf) = dst {
+                            let val = super::intra::dc_pred_interior_u8(
+                                buf, stride, start_x, start_y, lw, lh,
+                            );
+                            #[cfg(feature = "simd")]
+                            let defer = self.simd && !self.blk.skip;
+                            #[cfg(not(feature = "simd"))]
+                            let defer = false;
+                            if defer {
+                                deferred_dc = Some(val);
+                            } else {
+                                super::intra::fill_rect_pow2_u8(
+                                    buf,
+                                    start_y * stride + start_x,
+                                    stride,
+                                    1 << lw,
+                                    1 << lh,
+                                    val,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let have_ar =
+                        self.is_block_decoded(plane, sr as isize - 1, (sc + step_x) as isize);
+                    let have_bl =
+                        self.is_block_decoded(plane, (sr + step_y) as isize, sc as isize - 1);
+                    let filter_type = self.seq.enable_intra_edge_filter
+                        && is_directional_mode(mode)
+                        && self.get_filter_type(plane);
+                    let (mut dst, stride) = self.buf.planes.plane_mut(plane);
+                    predict_intra(
+                        &mut dst,
+                        &IntraPredParams {
+                            x: start_x,
+                            y: start_y,
+                            stride,
+                            max_x: max_x - 1,
+                            max_y: max_y - 1,
+                            have_left,
+                            have_above,
+                            have_above_right: have_ar,
+                            have_below_left: have_bl,
+                            mode,
+                            log2_w: usize::from(t::TX_WIDTH_LOG2[usize::from(tx_sz)]),
+                            log2_h: usize::from(t::TX_HEIGHT_LOG2[usize::from(tx_sz)]),
+                            bit_depth: self.seq.color.bit_depth,
+                            angle_delta: if plane == 0 {
+                                self.blk.angle_delta_y
+                            } else {
+                                self.blk.angle_delta_uv
+                            },
+                            enable_intra_edge_filter: self.seq.enable_intra_edge_filter,
+                            filter_type,
+                            use_filter_intra: plane == 0 && self.blk.use_filter_intra,
+                            filter_intra_mode: self.blk.filter_intra_mode,
+                            simd: self.simd,
                         },
-                        enable_intra_edge_filter: self.seq.enable_intra_edge_filter,
-                        filter_type,
-                        use_filter_intra: plane == 0 && self.blk.use_filter_intra,
-                        filter_intra_mode: self.blk.filter_intra_mode,
-                        simd: self.simd,
-                    },
-                    &mut self.sc.edge,
-                );
+                        &mut self.sc.edge,
+                    );
+                }
                 if is_cfl {
                     let alpha = if plane == 1 {
                         self.blk.cfl_alpha_u
@@ -3093,7 +3871,8 @@ impl TileDec<'_, '_> {
         }
 
         if !self.blk.skip {
-            let (nz_cnt, tx_type) = self.decode_coeffs(plane, start_x, start_y, tx_sz)?;
+            let (nz_cnt, tx_type) =
+                self.decode_coeffs(plane, start_x, start_y, tx_sz, deferred_dc)?;
             if nz_cnt > 0 {
                 let seg = usize::from(self.blk.segment_id);
                 let (dc_q, ac_q) = self.plane_quant_cached(plane);
@@ -3122,8 +3901,25 @@ impl TileDec<'_, '_> {
         }
 
         let mask = ((1u64 << step_x) - 1) << (sc + 1);
-        for slot in &mut self.sc.block_decoded[plane][sr + 1..sr + 1 + step_y] {
-            *slot |= mask;
+        let bd = &mut self.sc.block_decoded[plane];
+        let b0 = sr + 1;
+        match step_y {
+            1 => bd[b0] |= mask,
+            2 => {
+                bd[b0] |= mask;
+                bd[b0 + 1] |= mask;
+            }
+            4 => {
+                bd[b0] |= mask;
+                bd[b0 + 1] |= mask;
+                bd[b0 + 2] |= mask;
+                bd[b0 + 3] |= mask;
+            }
+            _ => {
+                for slot in &mut bd[b0..b0 + step_y] {
+                    *slot |= mask;
+                }
+            }
         }
         let mi_prefilled = self.pure_intra && !self.blk.is_inter;
         if plane == 0 {
@@ -3307,6 +4103,7 @@ impl TileDec<'_, '_> {
         start_x: usize,
         start_y: usize,
         tx_sz: u8,
+        deferred_dc: Option<u8>,
     ) -> ImgResult<(usize, u8)> {
         let txi = usize::from(tx_sz);
         let x4 = start_x >> 2;
@@ -3326,6 +4123,7 @@ impl TileDec<'_, '_> {
         let x_len = w4.min(max_x4 - x4);
         let y_len = h4.min(max_y4 - y4);
         let tx_sz_ctx = usize::from(t::TX_SIZE_SQR[txi] + t::TX_SIZE_SQR_UP[txi] + 1) >> 1;
+        #[cfg(feature = "simd")]
         let ptype = usize::from(plane > 0);
 
         // all_zero context (§8.3.2).
@@ -3367,6 +4165,19 @@ impl TileDec<'_, '_> {
             }
             fill_ctx_u8(&mut self.buf.above_level[plane][x4..x4 + x_len], 0);
             fill_ctx_u8(&mut self.sc.left_level[plane][ly4..ly4 + y_len], 0);
+            if let Some(val) = deferred_dc {
+                let (dst, stride) = self.buf.planes.plane_mut(plane);
+                if let super::PlaneMut::Eight(buf) = dst {
+                    super::intra::fill_rect_pow2_u8(
+                        buf,
+                        start_y * stride + start_x,
+                        stride,
+                        w,
+                        h,
+                        val,
+                    );
+                }
+            }
             return Ok((0, DCT_DCT));
         }
 
@@ -3381,9 +4192,112 @@ impl TileDec<'_, '_> {
             self.compute_tx_type(plane, tx_sz, x4, y4)
         };
         let tx_class = get_tx_class(tx_type);
+        let eob_ms = usize::from(t::TX_WIDTH_LOG2[txi].min(5) + t::TX_HEIGHT_LOG2[txi].min(5)) - 4;
+        #[cfg(feature = "simd")]
+        if tx_class == TX_CLASS_2D
+            && self.simd
+            && self.seq.color.bit_depth == 8
+            && !self.blk.lossless
+            && !self.fh.using_qmatrix
+        {
+            let (dc_q, ac_q) = self.plane_quant_cached(plane);
+            if (0..=2048).contains(&dc_q) && (0..=2048).contains(&ac_q) {
+                let br_tx_ctx = tx_sz_ctx.min(usize::from(TX_32X32));
+                let eob_pt: &mut [u16] = match eob_ms {
+                    0 => &mut self.cdfs.eob_pt_16[ptype][0],
+                    1 => &mut self.cdfs.eob_pt_32[ptype][0],
+                    2 => &mut self.cdfs.eob_pt_64[ptype][0],
+                    3 => &mut self.cdfs.eob_pt_128[ptype][0],
+                    4 => &mut self.cdfs.eob_pt_256[ptype][0],
+                    5 => &mut self.cdfs.eob_pt_512[ptype],
+                    _ => &mut self.cdfs.eob_pt_1024[ptype],
+                };
+                let (mut msac, data) = self.sd.export_msac();
+                let out = libimg_simd::av1_decode_coeffs_2d(
+                    &mut msac,
+                    data,
+                    libimg_simd::Av1Coeffs2dCdfs {
+                        eob_pt,
+                        eob_extra: &mut self.cdfs.eob_extra[tx_sz_ctx][ptype],
+                        eob_base: &mut self.cdfs.coeff_base_eob[tx_sz_ctx][ptype],
+                        base: &mut self.cdfs.coeff_base[tx_sz_ctx][ptype],
+                        br: &mut self.cdfs.coeff_br[br_tx_ctx][ptype],
+                        dc_sign: &mut self.cdfs.dc_sign[ptype],
+                        above_ctx: &self.buf.above_level[plane][x4..x4 + x_len],
+                        left_ctx: &self.sc.left_level[plane][ly4..ly4 + y_len],
+                    },
+                    libimg_simd::Av1Coeffs2dBufs {
+                        levels: &mut self.sc.levels,
+                        nz: &mut self.sc.nz32,
+                        coeffs16: &mut self.sc.tx.coeffs16,
+                    },
+                    SCAN_2D_BY_TX[txi],
+                    libimg_simd::Av1Coeffs2dParams {
+                        dc_q: dc_q as u16,
+                        ac_q: ac_q as u16,
+                        dq_shift: super::tx::tx_dq_shift(tx_sz) as u8,
+                        rect_scale: t::TX_WIDTH_LOG2[txi].abs_diff(t::TX_HEIGHT_LOG2[txi]) == 1,
+                        update_cdf: self.sd.cdf_update_enabled(),
+                        diag_h16: h <= 16,
+                    },
+                );
+                self.sd.import_msac(msac);
+                let Some(out) = out else {
+                    return Err(ImgError::malformed(
+                        "AV1 coefficient golomb length exceeds 20",
+                        None,
+                    ));
+                };
+                fill_ctx_u8(
+                    &mut self.buf.above_level[plane][x4..x4 + x_len],
+                    out.ctx_byte,
+                );
+                fill_ctx_u8(
+                    &mut self.sc.left_level[plane][ly4..ly4 + y_len],
+                    out.ctx_byte,
+                );
+                let (dst, stride) = self.buf.planes.plane_mut(plane);
+                if let super::PlaneMut::Eight(buf) = dst {
+                    super::tx::reconstruct_predeq_u8_packed(
+                        &mut buf[start_y * stride + start_x..],
+                        stride,
+                        &self.sc.nz32[..usize::from(out.ac_cnt)],
+                        &mut self.sc.tx,
+                        (tx_sz, tx_type, deferred_dc),
+                        (usize::from(out.max_nz_row), usize::from(out.max_nz_col)),
+                    );
+                }
+                return Ok((0, tx_type));
+            }
+        }
+        if let Some(val) = deferred_dc {
+            let (dst, stride) = self.buf.planes.plane_mut(plane);
+            if let super::PlaneMut::Eight(buf) = dst {
+                super::intra::fill_rect_pow2_u8(buf, start_y * stride + start_x, stride, w, h, val);
+            }
+        }
+        self.decode_coeffs_body(
+            plane,
+            (start_x, start_y),
+            (x4, ly4, x_len, y_len),
+            (tx_sz, tx_type, tx_class, tx_sz_ctx, eob_ms),
+        )
+    }
+
+    #[cfg_attr(all(feature = "simd", not(target_arch = "wasm32")), inline(never))]
+    fn decode_coeffs_body(
+        &mut self,
+        plane: usize,
+        (start_x, start_y): (usize, usize),
+        (x4, ly4, x_len, y_len): (usize, usize, usize, usize),
+        (tx_sz, tx_type, tx_class, tx_sz_ctx, eob_ms): (u8, u8, usize, usize, usize),
+    ) -> ImgResult<(usize, u8)> {
+        #[cfg(not(feature = "simd"))]
+        let _ = (start_x, start_y);
+        let txi = usize::from(tx_sz);
+        let ptype = usize::from(plane > 0);
         let scan = get_scan(tx_sz, tx_type);
         let eob_ctx = usize::from(tx_class != TX_CLASS_2D);
-        let eob_ms = usize::from(t::TX_WIDTH_LOG2[txi].min(5) + t::TX_HEIGHT_LOG2[txi].min(5)) - 4;
         let eob_cdf: &mut [u16] = match eob_ms {
             0 => &mut self.cdfs.eob_pt_16[ptype][eob_ctx],
             1 => &mut self.cdfs.eob_pt_32[ptype][eob_ctx],
@@ -3778,7 +4692,16 @@ const fn pack_scan_2d<const N: usize>(scan: &[u16; N], tx_sz: u8) -> [u32; N] {
         let bo = offs[r4][c4] as u32;
         assert!(bo < 32);
         let br = if row < 2 && col < 2 { 7u32 } else { 14u32 };
-        out[i] = (pos as u32) | ((lp as u32) << 10) | (bo << 21) | (br << 26);
+        let diag_end = if i + 1 < N {
+            let npos = scan[i + 1] as usize;
+            let nd = ((npos >> bwl) & 31) + ((npos & mask) & 31);
+            let d = row + col;
+            assert!(nd == d || nd == d + 1);
+            if nd != d { 1u32 << 30 } else { 0 }
+        } else {
+            0
+        };
+        out[i] = (pos as u32) | ((lp as u32) << 10) | (bo << 21) | (br << 26) | diag_end;
         i += 1;
     }
     out
@@ -3856,8 +4779,11 @@ fn read_coeff_br_regs<const UPDATE: bool>(
     let mut regs = super::bit::SymRegs { dif, range, cnt };
     let br_iters = (COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)) as usize;
     let mut add = 0u32;
+    let mut raw = *cdf;
     for _ in 0..br_iters {
-        let br = regs.step_packed_4::<UPDATE>(cdf) as u32;
+        let (sym, next) = regs.step_packed_4_raw::<UPDATE>(raw);
+        raw = next;
+        let br = sym as u32;
         if regs.cnt < 0 {
             regs = sd.refill_regs(regs);
         }
@@ -3865,6 +4791,9 @@ fn read_coeff_br_regs<const UPDATE: bool>(
         if (br as i32) < BR_CDF_SIZE - 1 {
             break;
         }
+    }
+    if UPDATE {
+        *cdf = raw;
     }
     let meta = u64::from(regs.range & 0xFFFF)
         | (u64::from(regs.cnt as u16) << 16)
@@ -3938,17 +4867,32 @@ fn decode_coeffs_2d_rest<const UPDATE: bool>(
 ) -> usize {
     let mut nz_cnt = 1usize;
     let mut regs = sd.load_regs();
+    let mut prev_ctx = 41usize;
+    let mut prev_raw = base_cdfs[41];
     for &entry in scan_pre[1..].iter().rev() {
         let lp = ((entry >> 10) as usize) & 0x7FF;
-        let s = u32::from(levels[lp + 1])
-            + u32::from(levels[lp + 64])
-            + u32::from(levels[lp + 65])
-            + u32::from(levels[lp + 2])
-            + u32::from(levels[lp + 128]);
+        let s_far =
+            u32::from(levels[lp + 2]) + u32::from(levels[lp + 128]) + u32::from(levels[lp + 65]);
+        let s = s_far + (u32::from(levels[lp + 1]) + u32::from(levels[lp + 64]));
         let m = ((((s & 0x0F) + 1) >> 1) as usize).min(4);
         let base_off = ((entry >> 21) as usize) & 31;
         let ctx = base_off + m; // <= 35 < 42
-        let mut level = regs.step_packed_4::<UPDATE>(&mut base_cdfs[ctx]) as i32;
+        // Delayed 1-entry writeback: load `base_cdfs[ctx]` BEFORE flushing
+        // `prev_raw` so consecutive same-context symbols bypass STLF via `cmov`.
+        let loaded = base_cdfs[ctx];
+        let raw = if UPDATE {
+            let r = core::hint::select_unpredictable(ctx == prev_ctx, prev_raw, loaded);
+            base_cdfs[prev_ctx] = prev_raw;
+            r
+        } else {
+            loaded
+        };
+        let (sym, next_raw) = regs.step_packed_4_raw::<UPDATE>(raw);
+        if UPDATE {
+            prev_ctx = ctx;
+            prev_raw = next_raw;
+        }
+        let mut level = sym as i32;
         if regs.cnt < 0 {
             regs = sd.refill_regs(regs);
         }
@@ -3970,13 +4914,17 @@ fn decode_coeffs_2d_rest<const UPDATE: bool>(
             level += (meta >> 32) as i32;
             ((level as u8) << 4) | 3
         } else {
-            (level as u8) * 17
+            let lv = level as u8;
+            (lv << 4) | lv
         };
         // Branchless record: writing 0 to an already-zero `levels[lp]` and leaving
         // `nz_cnt` unchanged avoids mispredicting `level != 0` on AC coefficients.
         levels[lp] = packed;
         nz[nz_cnt & 1023] = ((entry & 0x3FF) as u16, level);
         nz_cnt += usize::from(level != 0);
+    }
+    if UPDATE {
+        base_cdfs[prev_ctx] = prev_raw;
     }
     // `c == 0` (`pos == 0`, `ctx == 0`).
     let mut dc = regs.step_packed_4::<UPDATE>(&mut base_cdfs[0]) as i32;

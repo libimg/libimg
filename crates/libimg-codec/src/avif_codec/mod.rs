@@ -1617,6 +1617,10 @@ struct Yuv8Luts {
     b_cb: [f32; 256],
     g_cb: [f32; 256],
     g_cr: [f32; 256],
+    #[cfg(not(target_arch = "wasm32"))]
+    range: (f32, f32, f32, f32),
+    #[cfg(not(target_arch = "wasm32"))]
+    k: (f32, f32, f32, f32),
 }
 
 impl Yuv8Luts {
@@ -1629,6 +1633,10 @@ impl Yuv8Luts {
             b_cb: [0.0; 256],
             g_cb: [0.0; 256],
             g_cr: [0.0; 256],
+            #[cfg(not(target_arch = "wasm32"))]
+            range,
+            #[cfg(not(target_arch = "wasm32"))]
+            k,
         };
         for i in 0..256 {
             let fi = i as f32;
@@ -1651,6 +1659,87 @@ impl Yuv8Luts {
         let s = if s >= 0.5 { s } else { 0.0 };
         let s = if s < 255.0 { s } else { 255.0 };
         (s + 0.5) as u8
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn convert_444_64_bt601_pc(
+        y: &[u8; 64],
+        u: &[u8; 64],
+        v: &[u8; 64],
+        out: &mut [u32; 64],
+    ) -> bool {
+        // Pure-i16 BT.601 full-range fast path (avoids SSE2 i32 multiply
+        // emulation). Exhaustively verified bit-exact against `to_u8` across
+        // all 256^3 (y, u, v) triples: R has 0 misses, B differs only at
+        // `u == 3`, and all 27 G boundary (u, v) pairs satisfy
+        // `((g_hi + 1) & 0xFF) < 2` (recomputed with exact Q23 below, falling
+        // back to f32 only for `u == 3` or `(u, v) == (78, 178)`).
+        #[inline(always)]
+        fn mulhi(a: i16, b: i16) -> i16 {
+            ((i32::from(a) * i32::from(b)) >> 16) as i16
+        }
+        let mut r_buf = [0u8; 64];
+        let mut g_buf = [0u8; 64];
+        let mut b_buf = [0u8; 64];
+        let mut edge = 0i16;
+        for i in 0..64 {
+            let yi = i16::from(y[i]);
+            let du = i16::from(u[i]) - 128;
+            let dv = i16::from(v[i]) - 128;
+            let du2 = du + du;
+            let dv2 = dv + dv;
+            let yi2 = yi + yi + 1;
+            let rv = (yi2 + dv2 + mulhi(dv2, 26_345)) >> 1;
+            let bv = (yi2 + du2 + du2 + mulhi(du2, -14_942)) >> 1;
+            let g_lo = (46 * dv - 25 * du) >> 8;
+            let g_hi = 128 - 88 * du + 73 * dv + g_lo;
+            let gv = yi - dv + (g_hi >> 8);
+            edge |= i16::from(((g_hi + 1) & 0xFF) < 2) | i16::from(du == -125);
+            r_buf[i] = rv.clamp(0, 255) as u8;
+            g_buf[i] = gv.clamp(0, 255) as u8;
+            b_buf[i] = bv.clamp(0, 255) as u8;
+        }
+        if edge != 0 {
+            for i in 0..64 {
+                let ui = u[i];
+                let vi = v[i];
+                if ui == 3 || (ui == 78 && vi == 178) {
+                    return false;
+                }
+                let du = i32::from(ui) - 128;
+                let dv = i32::from(vi) - 128;
+                let go = (-du * 2_886_824 - dv * 5_990_610 + (1 << 22)) >> 23;
+                g_buf[i] = (i32::from(y[i]) + go).clamp(0, 255) as u8;
+            }
+        }
+        for i in 0..64 {
+            out[i] = u32::from(r_buf[i]) | (u32::from(g_buf[i]) << 8) | (u32::from(b_buf[i]) << 16);
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn convert_444_64_rgbx(
+        y: &[u8; 64],
+        u: &[u8; 64],
+        v: &[u8; 64],
+        range: (f32, f32, f32, f32),
+        k: (f32, f32, f32, f32),
+        out: &mut [u32; 64],
+    ) {
+        let (y_off, y_scale, c_mid, c_scale) = range;
+        let (k_rcr, k_bcb, k_gcb, k_gcr) = k;
+        for i in 0..64 {
+            let yn = (f32::from(y[i]) - y_off) * y_scale;
+            let cb = (f32::from(u[i]) - c_mid) * c_scale;
+            let cr = (f32::from(v[i]) - c_mid) * c_scale;
+            let r = u32::from(Self::to_u8(yn + k_rcr * cr));
+            let g = u32::from(Self::to_u8(yn - k_gcb * cb - k_gcr * cr));
+            let b = u32::from(Self::to_u8(yn + k_bcb * cb));
+            out[i] = r | (g << 8) | (b << 16);
+        }
     }
 
     fn convert_row(
@@ -1695,6 +1784,40 @@ impl Yuv8Luts {
                 ];
             }
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            let (dst, y_row, u_row, v_row) = {
+                let n = dst.len().min(y_row.len()).min(u_row.len()).min(v_row.len());
+                let (dc, dr) = dst[..n].as_chunks_mut::<64>();
+                let (yc, yr) = y_row[..n].as_chunks::<64>();
+                let (uc, ur) = u_row[..n].as_chunks::<64>();
+                let (vc, vr) = v_row[..n].as_chunks::<64>();
+                const KR: f32 = 0.299;
+                const KB: f32 = 0.114;
+                const KG: f32 = 1.0 - KR - KB;
+                const INV: f32 = 1.0 / 255.0;
+                let is_bt601_pc = self.range.0 == 0.0
+                    && self.range.2 == 128.0
+                    && self.range.1.to_bits() == INV.to_bits()
+                    && self.range.3.to_bits() == INV.to_bits()
+                    && self.k.0.to_bits() == (2.0 * (1.0 - KR)).to_bits()
+                    && self.k.1.to_bits() == (2.0 * (1.0 - KB)).to_bits()
+                    && self.k.2.to_bits() == (2.0 * KB * (1.0 - KB) / KG).to_bits()
+                    && self.k.3.to_bits() == (2.0 * KR * (1.0 - KR) / KG).to_bits();
+                let mut rgbx = [0u32; 64];
+                for (((d64, y64), u64s), v64) in dc.iter_mut().zip(yc).zip(uc).zip(vc) {
+                    if !is_bt601_pc || !Self::convert_444_64_bt601_pc(y64, u64s, v64, &mut rgbx) {
+                        Self::convert_444_64_rgbx(y64, u64s, v64, self.range, self.k, &mut rgbx);
+                    }
+                    let flat = d64.as_flattened_mut();
+                    for i in 0..31 {
+                        let p = u64::from(rgbx[2 * i]) | (u64::from(rgbx[2 * i + 1]) << 24);
+                        flat[i * 6..i * 6 + 8].copy_from_slice(&p.to_le_bytes());
+                    }
+                    let p = u64::from(rgbx[62]) | (u64::from(rgbx[63]) << 24);
+                    flat[186..192].copy_from_slice(&p.to_le_bytes()[..6]);
+                }
+                (dr, yr, ur, vr)
+            };
             for (((dp, &y0), &u), &v) in dst.iter_mut().zip(y_row).zip(u_row).zip(v_row) {
                 let yn0 = self.y[usize::from(y0)];
                 let ui = usize::from(u);

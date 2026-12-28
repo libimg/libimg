@@ -2417,6 +2417,25 @@ fn av1_inv_tx_and_dc_match_scalar_bit_exact() {
                         dg, de,
                         "av1_inv_tx {w}x{h} rk={rk:?} ck={ck:?} case={case} nr={nr} nc={nc}"
                     );
+                    let dc_pred = rng.next_u64() as u8;
+                    let mut dcg = vec![0xA5u8; h * stride];
+                    let mut dce = dcg.clone();
+                    for r in 0..h {
+                        dce[r * stride..r * stride + w].fill(dc_pred);
+                    }
+                    crate::av1_inv_tx_2d_dc_u8(
+                        &coeffs[..nr * tw],
+                        &mut sg,
+                        &mut dcg,
+                        stride,
+                        p,
+                        dc_pred,
+                    );
+                    scalar::av1_inv_tx_2d_add_u8(&coeffs[..nr * tw], &mut se, &mut dce, stride, p);
+                    assert_eq!(
+                        dcg, dce,
+                        "av1_inv_tx_dc {w}x{h} rk={rk:?} ck={ck:?} case={case} nr={nr} nc={nc} dc={dc_pred}"
+                    );
                 }
             }
         }
@@ -3364,4 +3383,318 @@ fn xtrans_green_and_chroma_phase_match_scalar_bit_exact() {
         &mut out
     ));
     assert_eq!(out, [1.25f32; 8]);
+}
+
+#[test]
+fn m19_av1_coeffs_2d_and_txb_sq_parity() {
+    use crate::{
+        Av1Coeffs2dBufs, Av1Coeffs2dCdfs, Av1Coeffs2dParams, Av1MsacState, Av1TxbSqCdfs,
+        Av1TxbSqParams, av1_decode_coeffs_2d, av1_decode_txb_sq_u8,
+    };
+
+    fn make_cdf(rng: &mut Rng, n_sym: usize) -> Vec<u16> {
+        let mut cuts: Vec<u16> = (0..n_sym - 1)
+            .map(|_| 1 + (rng.next_u64() % 32_766) as u16)
+            .collect();
+        cuts.sort_unstable();
+        let mut out = Vec::with_capacity(n_sym + 1);
+        out.extend_from_slice(&cuts);
+        out.push(32_768);
+        out.push((rng.next_u64() % 33) as u16);
+        out
+    }
+
+    fn make_cdf_arr<const N: usize>(rng: &mut Rng) -> [u16; N] {
+        let v = make_cdf(rng, N - 1);
+        let mut a = [0u16; N];
+        a.copy_from_slice(&v);
+        a
+    }
+
+    fn make_packed4(rng: &mut Rng) -> u64 {
+        let c = make_cdf_arr::<5>(rng);
+        let f0 = u64::from(32_768 - c[0]);
+        let f1 = u64::from(32_768 - c[1]);
+        let f2 = u64::from(32_768 - c[2]);
+        let cnt = u64::from(c[4].min(32));
+        f0 | (f1 << 20) | (f2 << 40) | (cnt << 58)
+    }
+
+    fn make_diag_scan(w: usize, h: usize) -> Vec<u32> {
+        let mut coords = Vec::with_capacity(w * h);
+        for d in 0..(w + h - 1) {
+            for r in 0..h {
+                if d >= r && d - r < w {
+                    coords.push((r, d - r));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(coords.len());
+        for (i, &(r, c)) in coords.iter().enumerate() {
+            let pos = (r * w + c) as u32;
+            let lp = ((r << 6) | c) as u32;
+            let d = r + c;
+            let base_off: u32 = if d == 0 {
+                0
+            } else if d == 1 {
+                1
+            } else if d == 2 {
+                6
+            } else if d <= 4 {
+                11
+            } else {
+                16
+            };
+            let br_base: u32 = if d == 0 {
+                0
+            } else if d <= 2 {
+                7
+            } else {
+                14
+            };
+            let next_d = coords.get(i + 1).is_some_and(|&(nr, nc)| nr + nc == d + 1);
+            out.push(
+                pos | (lp << 10) | (base_off << 21) | (br_base << 26) | (u32::from(next_d) << 30),
+            );
+        }
+        out
+    }
+
+    fn make_msac(rng: &mut Rng, data_len: usize) -> Av1MsacState {
+        let range = 32_768 + (rng.next_u64() as u32 % 32_768);
+        let val = rng.next_u64() as u32 % range;
+        let cnt = (rng.next_u64() % 49) as i32;
+        let lo = rng.next_u64() & ((1u64 << 48) - 1);
+        Av1MsacState {
+            dif: (u64::from(val) << 48) | lo,
+            range,
+            cnt,
+            byte_pos: (rng.next_u64() as usize) % (data_len + 1),
+            eof_bits: 0,
+        }
+    }
+
+    let mut rng = Rng(0x19_2026_1228_A11F);
+    for &(w, h, elen) in &[
+        (4, 4, 6),
+        (8, 4, 7),
+        (8, 8, 8),
+        (16, 8, 9),
+        (16, 16, 10),
+        (32, 32, 12),
+    ] {
+        let scan = make_diag_scan(w, h);
+        for &update_cdf in &[false, true] {
+            for &diag_h16 in &[false, true] {
+                if diag_h16 && h > 16 {
+                    continue;
+                }
+                for case in 0..40usize {
+                    let data_len = if case % 7 == 0 {
+                        0
+                    } else if case % 5 == 0 {
+                        6
+                    } else {
+                        512
+                    };
+                    let data: Vec<u8> = (0..data_len).map(|_| rng.next_u64() as u8).collect();
+                    let ms0 = make_msac(&mut rng, data_len);
+                    let eob_pt0 = make_cdf(&mut rng, elen - 1);
+                    let eob_extra0: [[u16; 3]; 9] =
+                        core::array::from_fn(|_| make_cdf_arr(&mut rng));
+                    let eob_base0: [[u16; 4]; 4] = core::array::from_fn(|_| make_cdf_arr(&mut rng));
+                    let base0: [u64; 42] = core::array::from_fn(|_| make_packed4(&mut rng));
+                    let br0: [u64; 21] = core::array::from_fn(|_| make_packed4(&mut rng));
+                    let dc_sign0: [[u16; 3]; 3] = core::array::from_fn(|_| make_cdf_arr(&mut rng));
+                    let ctx_len = [1usize, 2, 4, 8, 16][case % 5];
+                    let above: Vec<u8> = (0..ctx_len).map(|_| rng.next_u64() as u8).collect();
+                    let left: Vec<u8> = (0..ctx_len).map(|_| rng.next_u64() as u8).collect();
+                    let p = Av1Coeffs2dParams {
+                        dc_q: (rng.next_u64() % 2049) as u16,
+                        ac_q: (rng.next_u64() % 2049) as u16,
+                        dq_shift: (case % 3) as u8,
+                        rect_scale: w != h,
+                        update_cdf,
+                        diag_h16,
+                    };
+
+                    let (mut msg, mut mse) = (ms0, ms0);
+                    let (mut epg, mut epe) = (eob_pt0.clone(), eob_pt0);
+                    let (mut eeg, mut eee) = (eob_extra0, eob_extra0);
+                    let (mut ebg, mut ebe) = (eob_base0, eob_base0);
+                    let (mut bg, mut be) = (base0, base0);
+                    let (mut brg, mut bre) = (br0, br0);
+                    let (mut dsg, mut dse) = (dc_sign0, dc_sign0);
+                    let (mut lg, mut le) = ([0u8; 36 * 64], [0u8; 36 * 64]);
+                    let (mut nzg, mut nze) = ([0u32; 1024], [0u32; 1024]);
+                    let (mut cg, mut ce) = ([0i16; 1024], [0i16; 1024]);
+
+                    let og = av1_decode_coeffs_2d(
+                        &mut msg,
+                        &data,
+                        Av1Coeffs2dCdfs {
+                            eob_pt: &mut epg,
+                            eob_extra: &mut eeg,
+                            eob_base: &mut ebg,
+                            base: &mut bg,
+                            br: &mut brg,
+                            dc_sign: &mut dsg,
+                            above_ctx: &above,
+                            left_ctx: &left,
+                        },
+                        Av1Coeffs2dBufs {
+                            levels: &mut lg,
+                            nz: &mut nzg,
+                            coeffs16: &mut cg,
+                        },
+                        &scan,
+                        p,
+                    );
+                    let oe = scalar::av1_decode_coeffs_2d(
+                        &mut mse,
+                        &data,
+                        Av1Coeffs2dCdfs {
+                            eob_pt: &mut epe,
+                            eob_extra: &mut eee,
+                            eob_base: &mut ebe,
+                            base: &mut be,
+                            br: &mut bre,
+                            dc_sign: &mut dse,
+                            above_ctx: &above,
+                            left_ctx: &left,
+                        },
+                        Av1Coeffs2dBufs {
+                            levels: &mut le,
+                            nz: &mut nze,
+                            coeffs16: &mut ce,
+                        },
+                        &scan,
+                        p,
+                    );
+                    assert_eq!(
+                        og, oe,
+                        "coeffs2d {w}x{h} u={update_cdf} d={diag_h16} c={case}"
+                    );
+                    assert_eq!(
+                        msg, mse,
+                        "msac {w}x{h} u={update_cdf} d={diag_h16} c={case}"
+                    );
+                    assert_eq!(
+                        cg, ce,
+                        "coeffs16 {w}x{h} u={update_cdf} d={diag_h16} c={case}"
+                    );
+                    assert_eq!(epg, epe);
+                    assert_eq!(eeg, eee);
+                    assert_eq!(ebg, ebe);
+                    assert_eq!(bg, be);
+                    assert_eq!(brg, bre);
+                    assert_eq!(dsg, dse);
+                    assert!(lg.iter().all(|&b| b == 0), "levels not cleared");
+                    if let Some(o) = og {
+                        let k = usize::from(o.ac_cnt);
+                        assert_eq!(&nzg[..k], &nze[..k]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fused av1_decode_txb_sq_u8 parity (8x8 & 16x16, single & paired, skip/fast_dc/update).
+    for &(log2, n, elen) in &[(3u8, 8usize, 8usize), (4u8, 16usize, 10usize)] {
+        let scan = make_diag_scan(n, n);
+        let stride = n * 2 + 8;
+        let off = stride + 1;
+        for case in 0..48usize {
+            let read_skip = (case & 1) != 0;
+            let fast_dc = (case & 2) != 0;
+            let update_cdf = (case & 4) != 0;
+            let pair_off = if (case & 8) != 0 { n + 2 } else { 0 };
+            let data_len = if case % 9 == 0 { 4 } else { 512 };
+            let data: Vec<u8> = (0..data_len).map(|_| rng.next_u64() as u8).collect();
+            let ms0 = make_msac(&mut rng, data_len);
+            let skip0: [[u16; 3]; 13] = core::array::from_fn(|_| make_cdf_arr(&mut rng));
+            let ep0 = make_cdf(&mut rng, elen - 1);
+            let ee0: [[u16; 3]; 9] = core::array::from_fn(|_| make_cdf_arr(&mut rng));
+            let eb0: [[u16; 4]; 4] = core::array::from_fn(|_| make_cdf_arr(&mut rng));
+            let b0: [u64; 42] = core::array::from_fn(|_| make_packed4(&mut rng));
+            let br0: [u64; 21] = core::array::from_fn(|_| make_packed4(&mut rng));
+            let ds0: [[u16; 3]; 3] = core::array::from_fn(|_| make_cdf_arr(&mut rng));
+            let plane0: Vec<u8> = (0..(n + 2) * stride)
+                .map(|_| rng.next_u64() as u8)
+                .collect();
+            let p = Av1TxbSqParams {
+                log2,
+                read_skip,
+                fast_dc,
+                update_cdf,
+                dc_q: [
+                    (rng.next_u64() % 2049) as u16,
+                    (rng.next_u64() % 2049) as u16,
+                ],
+                ac_q: [
+                    (rng.next_u64() % 2049) as u16,
+                    (rng.next_u64() % 2049) as u16,
+                ],
+                above: [rng.next_u64() as u32, rng.next_u64() as u32],
+                left: [rng.next_u64() as u32, rng.next_u64() as u32],
+                stride,
+                off,
+                pair_off,
+            };
+            let (mut msg, mut mse) = (ms0, ms0);
+            let (mut skg, mut ske) = (skip0, skip0);
+            let (mut epg, mut epe) = (ep0.clone(), ep0);
+            let (mut eeg, mut eee) = (ee0, ee0);
+            let (mut ebg, mut ebe) = (eb0, eb0);
+            let (mut bg, mut be) = (b0, b0);
+            let (mut brg, mut bre) = (br0, br0);
+            let (mut dsg, mut dse) = (ds0, ds0);
+            let (mut pg, mut pe) = (plane0.clone(), plane0);
+            let (mut nzg, mut nze) = ([0u32; 1024], [0u32; 1024]);
+            let (mut cg, mut ce) = ([0i16; 1024], [0i16; 1024]);
+            let og = av1_decode_txb_sq_u8(
+                &mut msg,
+                &data,
+                Av1TxbSqCdfs {
+                    txb_skip: &mut skg,
+                    eob_pt: &mut epg,
+                    eob_extra: &mut eeg,
+                    eob_base: &mut ebg,
+                    base: &mut bg,
+                    br: &mut brg,
+                    dc_sign: &mut dsg,
+                },
+                (&mut nzg, &mut cg),
+                &mut pg,
+                &scan,
+                p,
+            );
+            let oe = scalar::av1_decode_txb_sq_u8(
+                &mut mse,
+                &data,
+                Av1TxbSqCdfs {
+                    txb_skip: &mut ske,
+                    eob_pt: &mut epe,
+                    eob_extra: &mut eee,
+                    eob_base: &mut ebe,
+                    base: &mut be,
+                    br: &mut bre,
+                    dc_sign: &mut dse,
+                },
+                (&mut nze, &mut ce),
+                &mut pe,
+                &scan,
+                p,
+            );
+            assert_eq!(og, oe, "txb_sq log2={log2} case={case}");
+            assert_eq!(msg, mse, "txb_sq msac log2={log2} case={case}");
+            assert_eq!(pg, pe, "txb_sq plane log2={log2} case={case}");
+            assert_eq!(skg, ske);
+            assert_eq!(epg, epe);
+            assert_eq!(bg, be);
+            assert_eq!(brg, bre);
+            assert_eq!(dsg, dse);
+            assert!(cg[..n * n].iter().all(|&v| v == 0), "coeffs16 not cleared");
+        }
+    }
 }

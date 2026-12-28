@@ -50,6 +50,19 @@ const ZIGZAG_TO_RASTER: [u8; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// Transposed (`col * 8 + row`) zigzag map for 4-row-wide scalar Pass-1 IDCT.
+#[cfg(not(target_arch = "wasm32"))]
+const ZIGZAG_TO_RASTER_T: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        let z = ZIGZAG_TO_RASTER[i];
+        t[i] = ((z & 7) << 3) | (z >> 3);
+        i += 1;
+    }
+    t
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scheme {
     Unknown,
@@ -365,29 +378,16 @@ fn classify_channels(
 /// remain, keeping all pointers and indices in GPRs instead of spilling inside
 /// `decode_csc_rgb_into_rgba`. Returns `(words_consumed, last_nz)`.
 #[inline(never)]
-fn un_rle_ac_fast(win: &[u16; 63], raw: &mut [u16; 64]) -> (usize, usize) {
+fn un_rle_ac_fast_map(win: &[u16; 63], raw: &mut [u16; 64], map: &[u8; 64]) -> (usize, usize) {
     use core::hint::select_unpredictable;
     let mut zi = 1usize;
     let mut k = 0usize;
     let mut last_nz = 0usize;
-    // Fast 4-literal burst: any `0xff00..=0xffff` run/EOB word sets bits `8..=15`,
-    // so `(v0 | v1 | v2 | v3) < 0xff00` has zero false positives (rare mixed-exponent
-    // false negatives simply fall through to the exact 2-word branchless path below).
-    while zi <= 59 && k + 4 <= 63 {
+    // Pure-branchless 2-word loop: avoids unpredictable literal-vs-run branch
+    // mispredicts and keeps every live value in GPRs without spilling.
+    while zi <= 61 && k + 2 <= 63 {
         let v0 = win[k];
         let v1 = win[k + 1];
-        let v2 = win[k + 2];
-        let v3 = win[k + 3];
-        if (v0 | v1 | v2 | v3) < 0xff00 {
-            raw[(ZIGZAG_TO_RASTER[zi] & 63) as usize] = v0;
-            raw[(ZIGZAG_TO_RASTER[zi + 1] & 63) as usize] = v1;
-            raw[(ZIGZAG_TO_RASTER[zi + 2] & 63) as usize] = v2;
-            raw[(ZIGZAG_TO_RASTER[zi + 3] & 63) as usize] = v3;
-            last_nz = zi + 3;
-            zi += 4;
-            k += 4;
-            continue;
-        }
         let l0 = v0 < 0xff00;
         let l1 = v1 < 0xff00;
         let s0 = select_unpredictable(l0, 1, 1 + ((v0.wrapping_sub(1) & 0xff) as usize));
@@ -397,8 +397,8 @@ fn un_rle_ac_fast(win: &[u16; 63], raw: &mut [u16; 64]) -> (usize, usize) {
         if zi2 >= 64 {
             break;
         }
-        raw[(ZIGZAG_TO_RASTER[zi] & 63) as usize] = select_unpredictable(l0, v0, 0);
-        raw[(ZIGZAG_TO_RASTER[zi1 & 63] & 63) as usize] = select_unpredictable(l1, v1, 0);
+        raw[(map[zi] & 63) as usize] = select_unpredictable(l0, v0, 0);
+        raw[(map[zi1 & 63] & 63) as usize] = select_unpredictable(l1, v1, 0);
         last_nz = select_unpredictable(l0, zi, last_nz);
         last_nz = select_unpredictable(l1, zi1, last_nz);
         zi = zi2;
@@ -407,7 +407,7 @@ fn un_rle_ac_fast(win: &[u16; 63], raw: &mut [u16; 64]) -> (usize, usize) {
     for &val in &win[k..] {
         k += 1;
         let is_lit = val < 0xff00;
-        let zz = (ZIGZAG_TO_RASTER[zi & 63] & 63) as usize;
+        let zz = (map[zi & 63] & 63) as usize;
         raw[zz] = select_unpredictable(is_lit, val, 0);
         last_nz = select_unpredictable(is_lit, zi, last_nz);
         zi += select_unpredictable(is_lit, 1, 1 + ((val.wrapping_sub(1) & 0xff) as usize));
@@ -416,6 +416,30 @@ fn un_rle_ac_fast(win: &[u16; 63], raw: &mut [u16; 64]) -> (usize, usize) {
         }
     }
     (k, last_nz)
+}
+
+#[inline(always)]
+fn un_rle_ac_fast(win: &[u16; 63], raw: &mut [u16; 64]) -> (usize, usize) {
+    un_rle_ac_fast_map(win, raw, &ZIGZAG_TO_RASTER)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn un_rle_ac_into_raw_t(ac: &[u16], ac_pos: &mut usize, raw: &mut [u16; 64]) -> ImgResult<usize> {
+    let pos = *ac_pos;
+    if let Some(win) = ac.get(pos..).and_then(|s| s.first_chunk::<63>()) {
+        let (k, lnz) = un_rle_ac_fast_map(win, raw, &ZIGZAG_TO_RASTER_T);
+        *ac_pos = pos + k;
+        return Ok(lnz);
+    }
+    let mut tmp = [0u16; 64];
+    let lnz = un_rle_ac_into_raw(ac, ac_pos, &mut tmp)?;
+    for r in 0..8 {
+        for c in 0..8 {
+            raw[c * 8 + r] = tmp[r * 8 + c];
+        }
+    }
+    Ok(lnz)
 }
 
 /// Un-RLE one 8x8 block's AC coefficients as raw binary16 words straight into
@@ -559,6 +583,265 @@ fn idct_8x8(data: &mut [f32; 64], active_rows: usize) {
     data[56..64].copy_from_slice(&r7);
 }
 
+/// Convert `raw_t[0..N]` binary16 words to `f32` with a single block-wide
+/// subnormal/Inf/NaN check and per-lane fallback.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn f16_to_f32_cols<const N: usize>(src: &[u16; N], dst: &mut [f32; N]) {
+    // Multiplying `f32::from_bits(sign | (abs << 13))` by `2^112` is exact
+    // IEEE-754 for all binary16 zeros, subnormals, and normals (`abs < 0x7c00`);
+    // only Inf/NaN (`max_abs >= 0x7c00`) takes the per-lane fallback.
+    const EXP_BIAS_SCALE: f32 = f32::from_bits(0x7780_0000);
+    let mut max_abs = 0i16;
+    for &h in src {
+        let abs16 = (h & 0x7fff) as i16;
+        if abs16 > max_abs {
+            max_abs = abs16;
+        }
+    }
+    for i in 0..N {
+        let h = src[i];
+        let sign = u32::from(h & 0x8000) << 16;
+        let abs = u32::from(h & 0x7fff) << 13;
+        dst[i] = f32::from_bits(sign | abs) * EXP_BIAS_SCALE;
+    }
+    if max_abs >= 0x7c00 {
+        for i in 0..N {
+            if (src[i] & 0x7fff) >= 0x7c00 {
+                dst[i] = f32::from_bits(f16_to_f32_bits(src[i]));
+            }
+        }
+    }
+}
+
+/// 4-row-wide Pass-1 DWA IDCT over transposed `b[col * 8 + row]`, preserving
+/// exact IEEE-754 operation ordering against [`idct_8x8`], and transposing the
+/// two `4×4` output halves into `tl` (cols `0..4`) and `tr` (cols `4..8`).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_dwa_p1_half_tr<const BASE: usize>(
+    b: &[f32; 64],
+    tl: &mut [[f32; 4]; 4],
+    tr: &mut [[f32; 4]; 4],
+) {
+    let mut o = [[0.0f32; 4]; 8];
+    for i in 0..4 {
+        let y0 = b[BASE + i];
+        let y1 = b[8 + BASE + i];
+        let y2 = b[16 + BASE + i];
+        let y3 = b[24 + BASE + i];
+        let y4 = b[32 + BASE + i];
+        let y5 = b[40 + BASE + i];
+        let y6 = b[48 + BASE + i];
+        let y7 = b[56 + BASE + i];
+
+        let t0 = IDCT_A * (y0 + y4);
+        let t3 = IDCT_A * (y0 - y4);
+        let t1 = IDCT_C * y2 + IDCT_F * y6;
+        let t2 = IDCT_F * y2 - IDCT_C * y6;
+
+        let g0 = t0 + t1;
+        let g1 = t3 + t2;
+        let g2 = t3 - t2;
+        let g3 = t0 - t1;
+
+        let b0 = IDCT_B * y1 + IDCT_D * y3 + IDCT_E * y5 + IDCT_G * y7;
+        let b1 = IDCT_D * y1 - IDCT_G * y3 - IDCT_B * y5 - IDCT_E * y7;
+        let b2 = IDCT_E * y1 - IDCT_B * y3 + IDCT_G * y5 + IDCT_D * y7;
+        let b3 = IDCT_G * y1 - IDCT_E * y3 + IDCT_D * y5 - IDCT_B * y7;
+
+        o[0][i] = g0 + b0;
+        o[1][i] = g1 + b1;
+        o[2][i] = g2 + b2;
+        o[3][i] = g3 + b3;
+        o[4][i] = g3 - b3;
+        o[5][i] = g2 - b2;
+        o[6][i] = g1 - b1;
+        o[7][i] = g0 - b0;
+    }
+    let op = core::hint::black_box(&o);
+    for (p, dst) in [(&op[0..4], tl), (&op[4..8], tr)] {
+        for i in 0..4 {
+            dst[i] = [p[0][i], p[1][i], p[2][i], p[3][i]];
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_dwa_p1_low4_tr<const BASE: usize>(
+    b: &[f32; 32],
+    tl: &mut [[f32; 4]; 4],
+    tr: &mut [[f32; 4]; 4],
+) {
+    let mut o = [[0.0f32; 4]; 8];
+    for i in 0..4 {
+        let y0 = b[BASE + i];
+        let y1 = b[8 + BASE + i];
+        let y2 = b[16 + BASE + i];
+        let y3 = b[24 + BASE + i];
+
+        let t0 = IDCT_A * (y0 + 0.0);
+        let t3 = IDCT_A * y0;
+        let t1 = IDCT_C * y2 + 0.0;
+        let t2 = IDCT_F * y2;
+
+        let g0 = t0 + t1;
+        let g1 = t3 + t2;
+        let g2 = t3 - t2;
+        let g3 = t0 - t1;
+
+        let b0 = (IDCT_B * y1 + IDCT_D * y3) + 0.0;
+        let b1 = IDCT_D * y1 - IDCT_G * y3;
+        let b2 = (IDCT_E * y1 - IDCT_B * y3) + 0.0;
+        let b3 = (IDCT_G * y1 - IDCT_E * y3) + 0.0;
+
+        o[0][i] = g0 + b0;
+        o[1][i] = g1 + b1;
+        o[2][i] = g2 + b2;
+        o[3][i] = g3 + b3;
+        o[4][i] = g3 - b3;
+        o[5][i] = g2 - b2;
+        o[6][i] = g1 - b1;
+        o[7][i] = g0 - b0;
+    }
+    let op = core::hint::black_box(&o);
+    for (p, dst) in [(&op[0..4], tl), (&op[4..8], tr)] {
+        for i in 0..4 {
+            dst[i] = [p[0][i], p[1][i], p[2][i], p[3][i]];
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_dwa_p2_8(
+    tl: &[[f32; 4]; 4],
+    tr: &[[f32; 4]; 4],
+    bl: &[[f32; 4]; 4],
+    br: &[[f32; 4]; 4],
+    out: &mut [f32; 64],
+) {
+    let rows = out.as_chunks_mut::<8>().0;
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = rows else {
+        return;
+    };
+    for (half, (top, bot)) in [(tl, bl), (tr, br)].into_iter().enumerate() {
+        let off = half * 4;
+        for i in 0..4 {
+            let y0 = top[0][i];
+            let y1 = top[1][i];
+            let y2 = top[2][i];
+            let y3 = top[3][i];
+            let y4 = bot[0][i];
+            let y5 = bot[1][i];
+            let y6 = bot[2][i];
+            let y7 = bot[3][i];
+
+            let t0 = IDCT_A * (y0 + y4);
+            let t3 = IDCT_A * (y0 - y4);
+            let t1 = IDCT_C * y2 + IDCT_F * y6;
+            let t2 = IDCT_F * y2 - IDCT_C * y6;
+
+            let g0 = t0 + t1;
+            let g1 = t3 + t2;
+            let g2 = t3 - t2;
+            let g3 = t0 - t1;
+
+            let b0 = IDCT_B * y1 + IDCT_D * y3 + IDCT_E * y5 + IDCT_G * y7;
+            let b1 = IDCT_D * y1 - IDCT_G * y3 - IDCT_B * y5 - IDCT_E * y7;
+            let b2 = IDCT_E * y1 - IDCT_B * y3 + IDCT_G * y5 + IDCT_D * y7;
+            let b3 = IDCT_G * y1 - IDCT_E * y3 + IDCT_D * y5 - IDCT_B * y7;
+
+            o0[off + i] = g0 + b0;
+            o1[off + i] = g1 + b1;
+            o2[off + i] = g2 + b2;
+            o3[off + i] = g3 + b3;
+            o4[off + i] = g3 - b3;
+            o5[off + i] = g2 - b2;
+            o6[off + i] = g1 - b1;
+            o7[off + i] = g0 - b0;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_dwa_p2_low4(tl: &[[f32; 4]; 4], tr: &[[f32; 4]; 4], out: &mut [f32; 64]) {
+    let rows = out.as_chunks_mut::<8>().0;
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = rows else {
+        return;
+    };
+    for (half, top) in [tl, tr].into_iter().enumerate() {
+        let off = half * 4;
+        for i in 0..4 {
+            let y0 = top[0][i];
+            let y1 = top[1][i];
+            let y2 = top[2][i];
+            let y3 = top[3][i];
+
+            let t0 = IDCT_A * (y0 + 0.0);
+            let t3 = IDCT_A * y0;
+            let t1 = IDCT_C * y2 + 0.0;
+            let t2 = IDCT_F * y2;
+
+            let g0 = t0 + t1;
+            let g1 = t3 + t2;
+            let g2 = t3 - t2;
+            let g3 = t0 - t1;
+
+            let b0 = (IDCT_B * y1 + IDCT_D * y3) + 0.0;
+            let b1 = IDCT_D * y1 - IDCT_G * y3;
+            let b2 = (IDCT_E * y1 - IDCT_B * y3) + 0.0;
+            let b3 = (IDCT_G * y1 - IDCT_E * y3) + 0.0;
+
+            o0[off + i] = g0 + b0;
+            o1[off + i] = g1 + b1;
+            o2[off + i] = g2 + b2;
+            o3[off + i] = g3 + b3;
+            o4[off + i] = g3 - b3;
+            o5[off + i] = g2 - b2;
+            o6[off + i] = g1 - b1;
+            o7[off + i] = g0 - b0;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn idct_8x8_from_raw_t(
+    raw_t: &[u16; 64],
+    lnz: usize,
+    bt: &mut [f32; 64],
+    tiles: &mut [[[f32; 4]; 4]; 4],
+    out: &mut [f32; 64],
+) {
+    let [tl, tr, bl, br] = tiles;
+    // Zigzag indices `< 14` touch only cols `0..4`; `< 10` touch only rows `0..4`;
+    // `< 39` never touch `(row >= 4 && col >= 4)`.
+    if lnz < 10 {
+        let bt_lo = &mut bt.as_chunks_mut::<32>().0[0];
+        f16_to_f32_cols(&raw_t.as_chunks::<32>().0[0], bt_lo);
+        idct_dwa_p1_low4_tr::<0>(bt_lo, tl, tr);
+        idct_dwa_p2_low4(tl, tr, out);
+    } else if lnz < 14 {
+        let bt_lo = &mut bt.as_chunks_mut::<32>().0[0];
+        f16_to_f32_cols(&raw_t.as_chunks::<32>().0[0], bt_lo);
+        idct_dwa_p1_low4_tr::<0>(bt_lo, tl, tr);
+        idct_dwa_p1_low4_tr::<4>(bt_lo, bl, br);
+        idct_dwa_p2_8(tl, tr, bl, br, out);
+    } else {
+        f16_to_f32_cols(raw_t, bt);
+        idct_dwa_p1_half_tr::<0>(bt, tl, tr);
+        if lnz < 39 {
+            idct_dwa_p1_low4_tr::<4>(&bt.as_chunks::<32>().0[0], bl, br);
+        } else {
+            idct_dwa_p1_half_tr::<4>(bt, bl, br);
+        }
+        idct_dwa_p2_8(tl, tr, bl, br, out);
+    }
+}
+
 #[inline]
 fn active_rows_for_lnz(last_nz: usize) -> usize {
     if last_nz < 2 {
@@ -659,12 +942,14 @@ fn f32_block_to_f16(block: &[f32; 64], use_simd: bool) -> [u16; 64] {
         special |= u32::from(rel >= 0x0f00_0000);
         let sign = ((bits >> 16) & 0x8000) as u16;
         let odd = (abs >> 13) & 1;
-        let rounded = abs.wrapping_add(0x0000_0fff).wrapping_add(odd);
-        halfs[i] = sign | ((rounded.wrapping_sub(0x3800_0000) >> 13) as u16);
+        let rounded = abs.wrapping_sub(0x37ff_f001).wrapping_add(odd);
+        halfs[i] = sign | ((rounded >> 13) as u16);
     }
     if special != 0 {
         for (h, &v) in halfs.iter_mut().zip(block) {
-            *h = f32_to_f16_bits(v);
+            if (v.to_bits() & 0x7fff_ffff).wrapping_sub(0x3880_0000) >= 0x0f00_0000 {
+                *h = f32_to_f16_bits(v);
+            }
         }
     }
     halfs
@@ -865,6 +1150,12 @@ fn decode_csc_rgb_into_rgba(
         .and_then(|t| <&[u16; DWA_LUT_LEN]>::try_from(t).ok());
 
     let mut blocks = [[0.0f32; 64]; 3];
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut raws = [[0u16; 64]; 3];
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut bt = [0.0f32; 64];
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut tiles = [[[0.0f32; 4]; 4]; 4];
     for by in 0..blocks_y {
         let y0 = by * 8;
         let max_y = (height - y0).min(8);
@@ -923,6 +1214,49 @@ fn decode_csc_rgb_into_rgba(
             }
 
             let mut is_const = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                // Un-RLE all 3 components before `f16 -> f32` so 2-byte scalar
+                // stores drain before 16-byte vector loads (no STLF stall).
+                let mut lnzs = [0usize; 3];
+                let mut dcs = [0u16; 3];
+                for comp in 0..3 {
+                    let dc_h = u16::from_le_bytes(dc_pairs[dc_base + comp * plane_blocks + b_idx]);
+                    dcs[comp] = dc_h;
+                    if streams.ac.get(streams.ac_pos) == Some(&0xff00) {
+                        streams.ac_pos += 1;
+                        continue;
+                    }
+                    raws[comp] = [0u16; 64];
+                    let lnz =
+                        un_rle_ac_into_raw_t(streams.ac, &mut streams.ac_pos, &mut raws[comp])?;
+                    if lnz != 0 {
+                        is_const = false;
+                        raws[comp][0] = dc_h;
+                        lnzs[comp] = lnz;
+                    }
+                }
+                if is_const {
+                    for comp in 0..3 {
+                        blocks[comp][0] = f16_to_f32(dcs[comp]) * IDCT_DC_SCALE;
+                    }
+                } else {
+                    for comp in 0..3 {
+                        if lnzs[comp] == 0 {
+                            blocks[comp].fill(f16_to_f32(dcs[comp]) * IDCT_DC_SCALE);
+                        } else {
+                            idct_8x8_from_raw_t(
+                                &raws[comp],
+                                lnzs[comp],
+                                &mut bt,
+                                &mut tiles,
+                                &mut blocks[comp],
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
             for (comp, block) in blocks.iter_mut().enumerate() {
                 let dc_h = u16::from_le_bytes(dc_pairs[dc_base + comp * plane_blocks + b_idx]);
                 if streams.ac.get(streams.ac_pos) == Some(&0xff00) {
@@ -985,12 +1319,27 @@ fn decode_csc_rgb_into_rgba(
                 for dy in 0..8 {
                     let s = dy * 8;
                     let off = dst_base + dy * dst_stride;
-                    let row = out[off..off + 128].as_chunks_mut::<4>().0;
-                    for i in 0..8 {
-                        row[4 * i] = lf[rh[s + i] as usize].to_ne_bytes();
-                        row[4 * i + 1] = lf[gh[s + i] as usize].to_ne_bytes();
-                        row[4 * i + 2] = lf[bh[s + i] as usize].to_ne_bytes();
-                        row[4 * i + 3] = ONE_F32_NE;
+                    #[cfg(all(not(target_arch = "wasm32"), target_endian = "little"))]
+                    {
+                        const ONE_HI: u64 = (1.0f32.to_bits() as u64) << 32;
+                        let row = out[off..off + 128].as_chunks_mut::<8>().0;
+                        for i in 0..8 {
+                            let r = u64::from(lf[rh[s + i] as usize]);
+                            let g = u64::from(lf[gh[s + i] as usize]);
+                            let b = u64::from(lf[bh[s + i] as usize]);
+                            row[2 * i] = (r | (g << 32)).to_le_bytes();
+                            row[2 * i + 1] = (b | ONE_HI).to_le_bytes();
+                        }
+                    }
+                    #[cfg(not(all(not(target_arch = "wasm32"), target_endian = "little")))]
+                    {
+                        let row = out[off..off + 128].as_chunks_mut::<4>().0;
+                        for i in 0..8 {
+                            row[4 * i] = lf[rh[s + i] as usize].to_ne_bytes();
+                            row[4 * i + 1] = lf[gh[s + i] as usize].to_ne_bytes();
+                            row[4 * i + 2] = lf[bh[s + i] as usize].to_ne_bytes();
+                            row[4 * i + 3] = ONE_F32_NE;
+                        }
                     }
                 }
             } else if max_x == 8

@@ -92,6 +92,21 @@ pub(super) fn dc_only_sample(dc: i32) -> u8 {
 #[inline]
 pub(super) fn idct_8x8_dc_only(dc: i32, out: &mut [u8], stride: usize) {
     let row = [dc_only_sample(dc); 8];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if (8..=(1 << 28)).contains(&stride)
+            && let Some(dst) = out.get_mut(..7 * stride + 8)
+        {
+            let mut rem = dst;
+            for _ in 0..7 {
+                let (cur, next) = rem.split_at_mut(stride);
+                cur[..8].copy_from_slice(&row);
+                rem = next;
+            }
+            rem[..8].copy_from_slice(&row);
+            return;
+        }
+    }
     for r in 0..8 {
         let start = r * stride;
         out[start..start + 8].copy_from_slice(&row);
@@ -204,6 +219,7 @@ fn pack_rows_64(rows: &[[f32; 8]; 8]) -> [u8; 64] {
 // Keep the 1D passes and 4x4 tile transpose out-of-line so LLVM auto-vectorizes
 // each `0..4` loop into contiguous packed SSE2/NEON/SIMD128 ops (`unpcklps` /
 // `movlhps` / `movhlps` for transpose) without cross-pass SLP shuffle blow-up.
+#[cfg(target_arch = "wasm32")]
 #[inline(never)]
 fn idct_1d_p1_half<const BASE: usize>(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
     let mut o = [[0.0f32; 4]; 8];
@@ -256,9 +272,71 @@ fn idct_1d_p1_half<const BASE: usize>(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(never)]
-fn idct_1d_p1_low4<const BASE: usize>(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
+fn idct_1d_p1_half_tr<const BASE: usize>(
+    b: &[[i32; 8]; 8],
+    tl: &mut [[f32; 4]; 4],
+    tr: &mut [[f32; 4]; 4],
+) {
     let mut o = [[0.0f32; 4]; 8];
-    let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut o;
+    for i in 0..4 {
+        let x0 = b[0][BASE + i] as f32;
+        let x1 = b[1][BASE + i] as f32;
+        let x2 = b[2][BASE + i] as f32;
+        let x3 = b[3][BASE + i] as f32;
+        let x4 = b[4][BASE + i] as f32;
+        let x5 = b[5][BASE + i] as f32;
+        let x6 = b[6][BASE + i] as f32;
+        let x7 = b[7][BASE + i] as f32;
+
+        let ze = (x2 + x6) * F32_C6;
+        let t2 = ze + x6 * F32_NC2_NC6;
+        let t3 = ze + x2 * F32_C2_NC6;
+        let t0 = x0 + x4;
+        let t1 = x0 - x4;
+        let e0 = t0 + t3;
+        let e3 = t0 - t3;
+        let e1 = t1 + t2;
+        let e2 = t1 - t2;
+
+        let z1s = x7 + x1;
+        let z2s = x5 + x3;
+        let z3s = x7 + x3;
+        let z4s = x5 + x1;
+        let z5 = (z3s + z4s) * F32_Z5;
+        let z1 = z1s * F32_Z1;
+        let z2 = z2s * F32_Z2;
+        let z3 = z3s * F32_Z3 + z5;
+        let z4 = z4s * F32_Z4 + z5;
+        let d0 = x7 * F32_T0 + (z1 + z3);
+        let d1 = x5 * F32_T1 + (z2 + z4);
+        let d2 = x3 * F32_T2 + (z2 + z3);
+        let d3 = x1 * F32_T3 + (z1 + z4);
+
+        o[0][i] = e0 + d3;
+        o[1][i] = e1 + d2;
+        o[2][i] = e2 + d1;
+        o[3][i] = e3 + d0;
+        o[4][i] = e3 - d0;
+        o[5][i] = e2 - d1;
+        o[6][i] = e1 - d2;
+        o[7][i] = e0 - d3;
+    }
+    let op = core::hint::black_box(&o);
+    for (p, dst) in [(&op[0..4], tl), (&op[4..8], tr)] {
+        for i in 0..4 {
+            dst[i] = [p[0][i], p[1][i], p[2][i], p[3][i]];
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_1d_p1_low4_tr<const BASE: usize>(
+    b: &[[i32; 8]; 8],
+    tl: &mut [[f32; 4]; 4],
+    tr: &mut [[f32; 4]; 4],
+) {
+    let mut o = [[0.0f32; 4]; 8];
     for i in 0..4 {
         let x0 = b[0][BASE + i] as f32;
         let x1 = b[1][BASE + i] as f32;
@@ -282,16 +360,21 @@ fn idct_1d_p1_low4<const BASE: usize>(b: &[[i32; 8]; 8]) -> [[[f32; 4]; 4]; 2] {
         let d2 = x3 * F32_T2 + (z2 + z3);
         let d3 = x1 * F32_T3 + (z1 + z4);
 
-        o0[i] = e0 + d3;
-        o1[i] = e1 + d2;
-        o2[i] = e2 + d1;
-        o3[i] = e3 + d0;
-        o4[i] = e3 - d0;
-        o5[i] = e2 - d1;
-        o6[i] = e1 - d2;
-        o7[i] = e0 - d3;
+        o[0][i] = e0 + d3;
+        o[1][i] = e1 + d2;
+        o[2][i] = e2 + d1;
+        o[3][i] = e3 + d0;
+        o[4][i] = e3 - d0;
+        o[5][i] = e2 - d1;
+        o[6][i] = e1 - d2;
+        o[7][i] = e0 - d3;
     }
-    [[o[0], o[1], o[2], o[3]], [o[4], o[5], o[6], o[7]]]
+    let op = core::hint::black_box(&o);
+    for (p, dst) in [(&op[0..4], tl), (&op[4..8], tr)] {
+        for i in 0..4 {
+            dst[i] = [p[0][i], p[1][i], p[2][i], p[3][i]];
+        }
+    }
 }
 
 #[inline(never)]
@@ -451,6 +534,45 @@ fn idct_8x8_low2(b: &[[i32; 8]; 8]) -> [u8; 64] {
 
 /// Transpose a contiguous 4x4 `f32` tile via `u64` pair packing so LLVM lowers
 /// it to `unpcklps`/`movlhps`/`movhlps` instead of 32 scalar moves.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_8x8_rows2_low4(b: &[[i32; 8]; 8]) -> [u8; 64] {
+    let mut t = [[0.0f32; 8]; 2];
+    for r in 0..2 {
+        let x0 = b[0][r] as f32;
+        let x1 = b[1][r] as f32;
+        let x2 = b[2][r] as f32;
+        let x3 = b[3][r] as f32;
+        let t2 = x2 * F32_C6;
+        let t3 = t2 + x2 * F32_C2_NC6;
+        let e0 = x0 + t3;
+        let e3 = x0 - t3;
+        let e1 = x0 + t2;
+        let e2 = x0 - t2;
+        let z5 = (x3 + x1) * F32_Z5;
+        let z1 = x1 * F32_Z1;
+        let z2 = x3 * F32_Z2;
+        let z3 = x3 * F32_Z3 + z5;
+        let z4 = x1 * F32_Z4 + z5;
+        let d0 = z1 + z3;
+        let d1 = z2 + z4;
+        let d2 = x3 * F32_T2 + (z2 + z3);
+        let d3 = x1 * F32_T3 + (z1 + z4);
+        t[r] = [
+            e0 + d3,
+            e1 + d2,
+            e2 + d1,
+            e3 + d0,
+            e3 - d0,
+            e2 - d1,
+            e1 - d2,
+            e0 - d3,
+        ];
+    }
+    idct_1d_p2_rows2(&t)
+}
+
+#[cfg(target_arch = "wasm32")]
 #[inline(never)]
 fn transpose_4x4_tile(p: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut tmp = [0u64; 8];
@@ -480,7 +602,8 @@ fn transpose_4x4_tile(p: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
 /// ordering against the full path (and against the optional AVX2 kernel in
 /// `libimg-simd`), so sequential, progressive, scalar, and SIMD outputs are
 /// bit-identical.
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline)]
 pub(super) fn idct_8x8_t_bounded(
     block_t: &[[i32; 8]; 8],
     idx_or: u8,
@@ -499,32 +622,481 @@ pub(super) fn idct_8x8_t_bounded(
     }
     let _ = simd_enabled;
     #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut tiles = [[[0.0f32; 4]; 4]; 4];
+        idct_8x8_t_bounded_scalar(block_t, idx_or, out, stride, &mut tiles);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        idct_8x8_t_bounded_scalar(block_t, idx_or, out, stride);
+    }
+}
+
+/// Fused 4×4-sparse 2D LLM IDCT (no intermediate transpose buffer or `sret`
+/// copy), preserving exact IEEE-754 operation ordering against the full path.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_8x8_low4_fused(b: &[[i32; 8]; 8]) -> [u8; 64] {
+    let mut o = [[0.0f32; 4]; 8];
+    for i in 0..4 {
+        let x0 = b[0][i] as f32;
+        let x1 = b[1][i] as f32;
+        let x2 = b[2][i] as f32;
+        let x3 = b[3][i] as f32;
+        let t2 = x2 * F32_C6;
+        let t3 = t2 + x2 * F32_C2_NC6;
+        let e0 = x0 + t3;
+        let e3 = x0 - t3;
+        let e1 = x0 + t2;
+        let e2 = x0 - t2;
+        let z5 = (x3 + x1) * F32_Z5;
+        let z1 = x1 * F32_Z1;
+        let z2 = x3 * F32_Z2;
+        let z3 = x3 * F32_Z3 + z5;
+        let z4 = x1 * F32_Z4 + z5;
+        let d0 = z1 + z3;
+        let d1 = z2 + z4;
+        let d2 = x3 * F32_T2 + (z2 + z3);
+        let d3 = x1 * F32_T3 + (z1 + z4);
+        o[0][i] = e0 + d3;
+        o[1][i] = e1 + d2;
+        o[2][i] = e2 + d1;
+        o[3][i] = e3 + d0;
+        o[4][i] = e3 - d0;
+        o[5][i] = e2 - d1;
+        o[6][i] = e1 - d2;
+        o[7][i] = e0 - d3;
+    }
+    let mut rows = [[0.0f32; 8]; 8];
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut rows;
+    for half in 0..2 {
+        let off = half * 4;
+        for i in 0..4 {
+            let x0 = o[off + i][0];
+            let x1 = o[off + i][1];
+            let x2 = o[off + i][2];
+            let x3 = o[off + i][3];
+            let t2 = x2 * P2_C6;
+            let t3 = t2 + x2 * P2_C2_NC6;
+            let t0 = x0 * 0.125;
+            let e0 = t0 + t3;
+            let e3 = t0 - t3;
+            let e1 = t0 + t2;
+            let e2 = t0 - t2;
+            let z5 = (x3 + x1) * P2_Z5;
+            let z1 = x1 * P2_Z1;
+            let z2 = x3 * P2_Z2;
+            let z3 = x3 * P2_Z3 + z5;
+            let z4 = x1 * P2_Z4 + z5;
+            let d0 = z1 + z3;
+            let d1 = z2 + z4;
+            let d2 = x3 * P2_T2 + (z2 + z3);
+            let d3 = x1 * P2_T3 + (z1 + z4);
+            o0[off + i] = e0 + d3;
+            o1[off + i] = e1 + d2;
+            o2[off + i] = e2 + d1;
+            o3[off + i] = e3 + d0;
+            o4[off + i] = e3 - d0;
+            o5[off + i] = e2 - d1;
+            o6[off + i] = e1 - d2;
+            o7[off + i] = e0 - d3;
+        }
+    }
+    pack_rows_64(&rows)
+}
+
+/// 4-row Pass-1 LLM IDCT for cols `0..=4` (`x5 = x6 = x7 = 0`, zero extra
+/// multiplies over `low4`), transposed into `tl`/`tr`.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_1d_p1_low5_tr(b: &[[i32; 8]; 8], tl: &mut [[f32; 4]; 4], tr: &mut [[f32; 4]; 4]) {
+    let mut o = [[0.0f32; 4]; 8];
+    for i in 0..4 {
+        let x0 = b[0][i] as f32;
+        let x1 = b[1][i] as f32;
+        let x2 = b[2][i] as f32;
+        let x3 = b[3][i] as f32;
+        let x4 = b[4][i] as f32;
+        let t2 = x2 * F32_C6;
+        let t3 = t2 + x2 * F32_C2_NC6;
+        let t0 = x0 + x4;
+        let t1 = x0 - x4;
+        let e0 = t0 + t3;
+        let e3 = t0 - t3;
+        let e1 = t1 + t2;
+        let e2 = t1 - t2;
+        let z5 = (x3 + x1) * F32_Z5;
+        let z1 = x1 * F32_Z1;
+        let z2 = x3 * F32_Z2;
+        let z3 = x3 * F32_Z3 + z5;
+        let z4 = x1 * F32_Z4 + z5;
+        let d0 = z1 + z3;
+        let d1 = z2 + z4;
+        let d2 = x3 * F32_T2 + (z2 + z3);
+        let d3 = x1 * F32_T3 + (z1 + z4);
+        o[0][i] = e0 + d3;
+        o[1][i] = e1 + d2;
+        o[2][i] = e2 + d1;
+        o[3][i] = e3 + d0;
+        o[4][i] = e3 - d0;
+        o[5][i] = e2 - d1;
+        o[6][i] = e1 - d2;
+        o[7][i] = e0 - d3;
+    }
+    let op = core::hint::black_box(&o);
+    for (p, dst) in [(&op[0..4], tl), (&op[4..8], tr)] {
+        for i in 0..4 {
+            dst[i] = [p[0][i], p[1][i], p[2][i], p[3][i]];
+        }
+    }
+}
+
+/// Single-row Pass-1 LLM IDCT for cols `0..4` (`x4..x7 = 0`), exact IEEE-754 order.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn p1_row_low4(b: &[[i32; 8]; 8], r: usize) -> [f32; 8] {
+    let x0 = b[0][r] as f32;
+    let x1 = b[1][r] as f32;
+    let x2 = b[2][r] as f32;
+    let x3 = b[3][r] as f32;
+    let t2 = x2 * F32_C6;
+    let t3 = t2 + x2 * F32_C2_NC6;
+    let e0 = x0 + t3;
+    let e3 = x0 - t3;
+    let e1 = x0 + t2;
+    let e2 = x0 - t2;
+    let z5 = (x3 + x1) * F32_Z5;
+    let z1 = x1 * F32_Z1;
+    let z2 = x3 * F32_Z2;
+    let z3 = x3 * F32_Z3 + z5;
+    let z4 = x1 * F32_Z4 + z5;
+    let d0 = z1 + z3;
+    let d1 = z2 + z4;
+    let d2 = x3 * F32_T2 + (z2 + z3);
+    let d3 = x1 * F32_T3 + (z1 + z4);
+    [
+        e0 + d3,
+        e1 + d2,
+        e2 + d1,
+        e3 + d0,
+        e3 - d0,
+        e2 - d1,
+        e1 - d2,
+        e0 - d3,
+    ]
+}
+
+/// Pass-2 LLM IDCT for rows `0..=4` (`x5 = x6 = x7 = 0`), computing row 4
+/// directly from `b[0..4][4]` with no bottom-half `4×4` transpose.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_1d_p2_5(tl: &[[f32; 4]; 4], tr: &[[f32; 4]; 4], b: &[[i32; 8]; 8]) -> [u8; 64] {
+    let r4 = p1_row_low4(b, 4);
+    let mut rows = [[0.0f32; 8]; 8];
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut rows;
+    for (half, top) in [tl, tr].into_iter().enumerate() {
+        let off = half * 4;
+        for i in 0..4 {
+            let x0 = top[0][i];
+            let x1 = top[1][i];
+            let x2 = top[2][i];
+            let x3 = top[3][i];
+            let x4 = r4[off + i];
+            let t2 = x2 * P2_C6;
+            let t3 = t2 + x2 * P2_C2_NC6;
+            let t0 = (x0 + x4) * 0.125;
+            let t1 = (x0 - x4) * 0.125;
+            let e0 = t0 + t3;
+            let e3 = t0 - t3;
+            let e1 = t1 + t2;
+            let e2 = t1 - t2;
+            let z5 = (x3 + x1) * P2_Z5;
+            let z1 = x1 * P2_Z1;
+            let z2 = x3 * P2_Z2;
+            let z3 = x3 * P2_Z3 + z5;
+            let z4 = x1 * P2_Z4 + z5;
+            let d0 = z1 + z3;
+            let d1 = z2 + z4;
+            let d2 = x3 * P2_T2 + (z2 + z3);
+            let d3 = x1 * P2_T3 + (z1 + z4);
+            o0[off + i] = e0 + d3;
+            o1[off + i] = e1 + d2;
+            o2[off + i] = e2 + d1;
+            o3[off + i] = e3 + d0;
+            o4[off + i] = e3 - d0;
+            o5[off + i] = e2 - d1;
+            o6[off + i] = e1 - d2;
+            o7[off + i] = e0 - d3;
+        }
+    }
+    pack_rows_64(&rows)
+}
+
+/// Fused Pass-1 + Pass-2 LLM IDCT for `r <= 4 && c <= 4` with `(r >= 4 && c >= 4)`
+/// all zero, keeping the `4×4` transpose in registers without a `tl`/`tr` bounce.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_8x8_low5_fused(b: &[[i32; 8]; 8]) -> [u8; 64] {
+    let mut o = [[0.0f32; 4]; 8];
+    for i in 0..4 {
+        let x0 = b[0][i] as f32;
+        let x1 = b[1][i] as f32;
+        let x2 = b[2][i] as f32;
+        let x3 = b[3][i] as f32;
+        let x4 = b[4][i] as f32;
+        let t2 = x2 * F32_C6;
+        let t3 = t2 + x2 * F32_C2_NC6;
+        let t0 = x0 + x4;
+        let t1 = x0 - x4;
+        let e0 = t0 + t3;
+        let e3 = t0 - t3;
+        let e1 = t1 + t2;
+        let e2 = t1 - t2;
+        let z5 = (x3 + x1) * F32_Z5;
+        let z1 = x1 * F32_Z1;
+        let z2 = x3 * F32_Z2;
+        let z3 = x3 * F32_Z3 + z5;
+        let z4 = x1 * F32_Z4 + z5;
+        let d0 = z1 + z3;
+        let d1 = z2 + z4;
+        let d2 = x3 * F32_T2 + (z2 + z3);
+        let d3 = x1 * F32_T3 + (z1 + z4);
+        o[0][i] = e0 + d3;
+        o[1][i] = e1 + d2;
+        o[2][i] = e2 + d1;
+        o[3][i] = e3 + d0;
+        o[4][i] = e3 - d0;
+        o[5][i] = e2 - d1;
+        o[6][i] = e1 - d2;
+        o[7][i] = e0 - d3;
+    }
+    let r4 = p1_row_low4(b, 4);
+    let mut rows = [[0.0f32; 8]; 8];
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut rows;
+    for half in 0..2 {
+        let off = half * 4;
+        for i in 0..4 {
+            let x0 = o[off + i][0];
+            let x1 = o[off + i][1];
+            let x2 = o[off + i][2];
+            let x3 = o[off + i][3];
+            let x4 = r4[off + i];
+            let t2 = x2 * P2_C6;
+            let t3 = t2 + x2 * P2_C2_NC6;
+            let t0 = (x0 + x4) * 0.125;
+            let t1 = (x0 - x4) * 0.125;
+            let e0 = t0 + t3;
+            let e3 = t0 - t3;
+            let e1 = t1 + t2;
+            let e2 = t1 - t2;
+            let z5 = (x3 + x1) * P2_Z5;
+            let z1 = x1 * P2_Z1;
+            let z2 = x3 * P2_Z2;
+            let z3 = x3 * P2_Z3 + z5;
+            let z4 = x1 * P2_Z4 + z5;
+            let d0 = z1 + z3;
+            let d1 = z2 + z4;
+            let d2 = x3 * P2_T2 + (z2 + z3);
+            let d3 = x1 * P2_T3 + (z1 + z4);
+            o0[off + i] = e0 + d3;
+            o1[off + i] = e1 + d2;
+            o2[off + i] = e2 + d1;
+            o3[off + i] = e3 + d0;
+            o4[off + i] = e3 - d0;
+            o5[off + i] = e2 - d1;
+            o6[off + i] = e1 - d2;
+            o7[off + i] = e0 - d3;
+        }
+    }
+    pack_rows_64(&rows)
+}
+
+/// Pass-2 LLM IDCT for rows `0..=5` (`x6 = x7 = 0`), computing rows 4 and 5
+/// directly from `b[0..4][4..6]` with no bottom-half `4×4` transpose.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn idct_1d_p2_6(tl: &[[f32; 4]; 4], tr: &[[f32; 4]; 4], b: &[[i32; 8]; 8]) -> [u8; 64] {
+    let r4 = p1_row_low4(b, 4);
+    let r5 = p1_row_low4(b, 5);
+    let mut rows = [[0.0f32; 8]; 8];
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut rows;
+    for (half, top) in [tl, tr].into_iter().enumerate() {
+        let off = half * 4;
+        for i in 0..4 {
+            let x0 = top[0][i];
+            let x1 = top[1][i];
+            let x2 = top[2][i];
+            let x3 = top[3][i];
+            let x4 = r4[off + i];
+            let x5 = r5[off + i];
+            let t2 = x2 * P2_C6;
+            let t3 = t2 + x2 * P2_C2_NC6;
+            let t0 = (x0 + x4) * 0.125;
+            let t1 = (x0 - x4) * 0.125;
+            let e0 = t0 + t3;
+            let e3 = t0 - t3;
+            let e1 = t1 + t2;
+            let e2 = t1 - t2;
+            let z2s = x5 + x3;
+            let z4s = x5 + x1;
+            let z5 = (x3 + z4s) * P2_Z5;
+            let z1 = x1 * P2_Z1;
+            let z2 = z2s * P2_Z2;
+            let z3 = x3 * P2_Z3 + z5;
+            let z4 = z4s * P2_Z4 + z5;
+            let d0 = z1 + z3;
+            let d1 = x5 * P2_T1 + (z2 + z4);
+            let d2 = x3 * P2_T2 + (z2 + z3);
+            let d3 = x1 * P2_T3 + (z1 + z4);
+            o0[off + i] = e0 + d3;
+            o1[off + i] = e1 + d2;
+            o2[off + i] = e2 + d1;
+            o3[off + i] = e3 + d0;
+            o4[off + i] = e3 - d0;
+            o5[off + i] = e2 - d1;
+            o6[off + i] = e1 - d2;
+            o7[off + i] = e0 - d3;
+        }
+    }
+    pack_rows_64(&rows)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn store_8x8(packed: &[u8; 64], out: &mut [u8], stride: usize) {
+    if (8..=(1 << 28)).contains(&stride) {
+        let dst = &mut out[..7 * stride + 8];
+        let mut rem = dst;
+        for r in 0..7 {
+            let (cur, next) = rem.split_at_mut(stride);
+            cur[..8].copy_from_slice(&packed[r * 8..r * 8 + 8]);
+            rem = next;
+        }
+        rem[..8].copy_from_slice(&packed[56..64]);
+    } else {
+        for r in 0..8 {
+            let start = r * stride;
+            out[start..start + 8].copy_from_slice(&packed[r * 8..r * 8 + 8]);
+        }
+    }
+}
+
+/// Scalar 2D LLM IDCT reusing caller-owned `tiles` scratch for 8-row/8-col
+/// passes, fused single-call `idct_8x8_low4_fused` for 4×4 blocks, and clearing
+/// only touched AC entries in the same dispatch.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+pub(super) fn idct_8x8_t_bounded_clear(
+    block_t: &mut [[i32; 8]; 8],
+    idx_or: u8,
+    out: &mut [u8],
+    stride: usize,
+    tiles: &mut [[[f32; 4]; 4]; 4],
+) {
+    let packed = if (idx_or & 0b100_100) == 0 {
+        if (idx_or & 0b000_010) != 0 {
+            let p = idct_8x8_low4_fused(block_t);
+            for col in &mut block_t[..4] {
+                col[..4].fill(0);
+            }
+            p
+        } else if (idx_or & 0b010_000) == 0 {
+            let p = idct_8x8_low2(block_t);
+            block_t[0][1] = 0;
+            block_t[1][0] = 0;
+            block_t[1][1] = 0;
+            p
+        } else {
+            let p = idct_8x8_rows2_low4(block_t);
+            for col in &mut block_t[..4] {
+                col[..2].fill(0);
+            }
+            p
+        }
+    } else if (idx_or & 0xC9) == 0x80 {
+        // Tagged `r <= 4 && c <= 4` and `(r >= 4 && c >= 4)` all zero.
+        let p = idct_8x8_low5_fused(block_t);
+        for col in &mut block_t[..4] {
+            col[..5].fill(0);
+        }
+        block_t[4][..4].fill(0);
+        p
+    } else if (idx_or & 0xC0) == 0x80 {
+        // Tagged `r <= 5 && c <= 5` and `(r >= 4 && c >= 4)` all zero.
+        let [tl, tr, _, _] = tiles;
+        if (idx_or & 0x08) == 0 {
+            idct_1d_p1_low5_tr(block_t, tl, tr);
+        } else {
+            idct_1d_p1_half_tr::<0>(block_t, tl, tr);
+        }
+        let p = if (idx_or & 0x01) == 0 {
+            idct_1d_p2_5(tl, tr, block_t)
+        } else {
+            idct_1d_p2_6(tl, tr, block_t)
+        };
+        for col in &mut block_t[..4] {
+            col[..6].fill(0);
+        }
+        block_t[4][..4].fill(0);
+        block_t[5][..4].fill(0);
+        p
+    } else if (idx_or & 0b000_100) == 0 {
+        let [tl, tr, _, _] = tiles;
+        idct_1d_p1_half_tr::<0>(block_t, tl, tr);
+        for col in &mut block_t[..] {
+            col[..4].fill(0);
+        }
+        idct_1d_p2_low4(tl, tr)
+    } else if (idx_or & 0b100_000) == 0 {
+        let [tl, tr, bl, br] = tiles;
+        idct_1d_p1_low4_tr::<0>(block_t, tl, tr);
+        idct_1d_p1_low4_tr::<4>(block_t, bl, br);
+        block_t[..4].fill([0i32; 8]);
+        idct_1d_p2_8(tl, tr, bl, br)
+    } else {
+        let [tl, tr, bl, br] = tiles;
+        idct_1d_p1_half_tr::<0>(block_t, tl, tr);
+        idct_1d_p1_half_tr::<4>(block_t, bl, br);
+        *block_t = [[0i32; 8]; 8];
+        idct_1d_p2_8(tl, tr, bl, br)
+    };
+    store_8x8(&packed, out, stride);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(never))]
+#[cfg_attr(target_arch = "wasm32", inline(always))]
+fn idct_8x8_t_bounded_scalar(
+    block_t: &[[i32; 8]; 8],
+    idx_or: u8,
+    out: &mut [u8],
+    stride: usize,
+    #[cfg(not(target_arch = "wasm32"))] tiles: &mut [[[f32; 4]; 4]; 4],
+) {
+    #[cfg(not(target_arch = "wasm32"))]
     let packed = if (idx_or & 0b110_110) == 0 {
         idct_8x8_low2(block_t)
+    } else if (idx_or & 0b100_110) == 0 {
+        idct_8x8_rows2_low4(block_t)
     } else if (idx_or & 0b100_100) == 0 {
-        let p1 = idct_1d_p1_low4::<0>(block_t);
-        idct_1d_p2_low4(&transpose_4x4_tile(&p1[0]), &transpose_4x4_tile(&p1[1]))
+        idct_8x8_low4_fused(block_t)
     } else if (idx_or & 0b000_100) == 0 {
-        let p1 = idct_1d_p1_half::<0>(block_t);
-        idct_1d_p2_low4(&transpose_4x4_tile(&p1[0]), &transpose_4x4_tile(&p1[1]))
+        let [tl, tr, _, _] = tiles;
+        idct_1d_p1_half_tr::<0>(block_t, tl, tr);
+        idct_1d_p2_low4(tl, tr)
     } else if (idx_or & 0b100_000) == 0 {
-        let top = idct_1d_p1_low4::<0>(block_t);
-        let bot = idct_1d_p1_low4::<4>(block_t);
-        idct_1d_p2_8(
-            &transpose_4x4_tile(&top[0]),
-            &transpose_4x4_tile(&top[1]),
-            &transpose_4x4_tile(&bot[0]),
-            &transpose_4x4_tile(&bot[1]),
-        )
+        let [tl, tr, bl, br] = tiles;
+        idct_1d_p1_low4_tr::<0>(block_t, tl, tr);
+        idct_1d_p1_low4_tr::<4>(block_t, bl, br);
+        idct_1d_p2_8(tl, tr, bl, br)
     } else {
-        let top = idct_1d_p1_half::<0>(block_t);
-        let bot = idct_1d_p1_half::<4>(block_t);
-        idct_1d_p2_8(
-            &transpose_4x4_tile(&top[0]),
-            &transpose_4x4_tile(&top[1]),
-            &transpose_4x4_tile(&bot[0]),
-            &transpose_4x4_tile(&bot[1]),
-        )
+        let [tl, tr, bl, br] = tiles;
+        idct_1d_p1_half_tr::<0>(block_t, tl, tr);
+        if (idx_or & 0xC0) == 0x80 {
+            idct_1d_p1_low4_tr::<4>(block_t, bl, br);
+        } else {
+            idct_1d_p1_half_tr::<4>(block_t, bl, br);
+        }
+        idct_1d_p2_8(tl, tr, bl, br)
     };
     #[cfg(target_arch = "wasm32")]
     let packed = {
@@ -542,6 +1114,17 @@ pub(super) fn idct_8x8_t_bounded(
         out[..64].copy_from_slice(&packed);
     } else {
         let dst = &mut out[..7 * stride + 8];
+        #[cfg(not(target_arch = "wasm32"))]
+        if stride >= 8 {
+            let mut rem = dst;
+            for r in 0..7 {
+                let (cur, next) = rem.split_at_mut(stride);
+                cur[..8].copy_from_slice(&packed[r * 8..r * 8 + 8]);
+                rem = next;
+            }
+            rem[..8].copy_from_slice(&packed[56..64]);
+            return;
+        }
         for r in 0..8 {
             let start = r * stride;
             dst[start..start + 8].copy_from_slice(&packed[r * 8..r * 8 + 8]);

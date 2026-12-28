@@ -409,7 +409,7 @@ fn host_bridge_manifest_probes_and_validation() {
         manifest.capabilities.seek_tier,
         SeekTier::TierCMinusMultiPass
     );
-    assert_eq!(manifest.capabilities.max_bit_depth, 16);
+    assert_eq!(manifest.capabilities.max_bit_depth, 32);
 
     let custom_opts = JxlPluginOptions {
         djxl: Some(PathBuf::from("/opt/jxl/bin/djxl")),
@@ -1103,7 +1103,7 @@ SIG_BOX = b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"
 FTYP_BOX = struct.pack(">I", 20) + b"ftypjxl \x00\x00\x00\x00jxl "
 MARKER = b"SHIMJXL1"
 
-def encode_jxl_header(w, h):
+def encode_jxl_header(w, h, is_float=False, want_icc=False, is_gray=False):
     bits = []
     def push(val, n):
         for i in range(n):
@@ -1120,6 +1120,22 @@ def encode_jxl_header(w, h):
     push_dim(h)
     push(0, 3)
     push_dim(w)
+    if is_float or want_icc:
+        push(0, 1)  # all_default=0
+        push(0, 1)  # extra_fields=0
+        if is_float:
+            push(1, 1); push(0, 2); push(7, 4)  # f32 exp=8
+        else:
+            push(0, 1); push(0, 2)  # u8
+        push(1, 1)  # modular_16bit_buffers
+        push(0, 2)  # num_extra_channels=0
+        push(0, 1)  # xyb_encoded=0
+        if want_icc:
+            push(0, 1); push(1, 1); push(1 if is_gray else 0, 2)
+        else:
+            push(1, 1)  # ce_all_default=1
+        push(0, 2)  # extensions=0
+        push(1, 1)  # default_transform=1
     out = bytearray(b"\xff\x0a")
     for i in range(0, len(bits), 8):
         b = 0
@@ -1150,9 +1166,19 @@ def parse_pnm(raw, filename):
         depth, maxval = int(fields["DEPTH"]), int(fields["MAXVAL"])
         assert (depth, fields["TUPLTYPE"]) in ((2, "GRAYSCALE_ALPHA"), (4, "RGB_ALPHA"))
         data = raw[end+7:]
+    elif raw.startswith(b"PF\n") or raw.startswith(b"Pf\n"):
+        assert filename == "input.pfm", f"expected input.pfm, got {filename}"
+        p1 = raw.index(b"\n", 3)
+        p2 = raw.index(b"\n", p1 + 1)
+        w, h = (int(x) for x in raw[3:p1].split())
+        scale = float(raw[p1+1:p2])
+        assert scale == -1.0, f"expected -1.0 scale, got {scale}"
+        depth = 3 if raw.startswith(b"PF\n") else 1
+        maxval = -1
+        data = raw[p2+1:]
     else:
         raise AssertionError(f"unexpected PNM magic: {raw[:8]!r}")
-    bps = 2 if maxval > 255 else 1
+    bps = 4 if maxval == -1 else (2 if maxval > 255 else 1)
     assert len(data) == w * h * depth * bps, f"len mismatch {len(data)}"
     return w, h, depth, maxval, data
 
@@ -1203,12 +1229,20 @@ def main():
         return
 
     if role == "cjxl":
-        if args[:3] == ["-d", "0", "--container=1"] and len(args) == 5:
-            container, inp, outp = True, args[3], args[4]
-        elif args[:2] == ["-d", "0"] and len(args) == 4:
-            container, inp, outp = False, args[2], args[3]
-        else:
+        assert args[:2] == ["-d", "0"], f"unexpected cjxl args: {args}"
+        rest = args[2:]
+        container = False
+        icc_bytes = b""
+        if rest and rest[0] == "--container=1":
+            container = True
+            rest = rest[1:]
+        if len(rest) >= 2 and rest[0] == "-x" and rest[1] == "icc_pathname=input.icc":
+            assert stat.S_IMODE(os.stat("input.icc").st_mode) == 0o600, "input.icc must be 0600"
+            icc_bytes = open("input.icc", "rb").read()
+            rest = rest[2:]
+        if len(rest) != 2:
             raise AssertionError(f"unexpected cjxl args: {args}")
+        inp, outp = rest[0], rest[1]
         assert outp == "output.jxl"
         assert stat.S_IMODE(os.stat(inp).st_mode) == 0o600, "input must be 0600"
         raw = open(inp, "rb").read()
@@ -1233,7 +1267,17 @@ def main():
             ).encode("ascii") + data
         else:
             payload = raw
-        cs = encode_jxl_header(w, h) + MARKER + b"\x00" + struct.pack("<I", len(payload)) + payload
+        if maxval == -1:
+            # Mirror djxl v0.11.2: emit big-endian PFM with positive scale 1.0.
+            magic = b"PF" if depth == 3 else b"Pf"
+            cnt = w * h * depth
+            be = struct.pack(f">{cnt}I", *struct.unpack(f"<{cnt}I", data))
+            payload = magic + f"\n{w} {h}\n1.0\n".encode("ascii") + be
+        hdr_cs = encode_jxl_header(w, h, is_float=(maxval == -1), want_icc=bool(icc_bytes), is_gray=(depth == 1))
+        if icc_bytes:
+            cs = hdr_cs + MARKER + b"\x01" + struct.pack("<II", len(payload), len(icc_bytes)) + payload + icc_bytes
+        else:
+            cs = hdr_cs + MARKER + b"\x00" + struct.pack("<I", len(payload)) + payload
         if container:
             blob = SIG_BOX + FTYP_BOX + struct.pack(">I", 8 + len(cs)) + b"jxlc" + cs
         else:
@@ -1242,7 +1286,12 @@ def main():
         return
 
     assert role == "djxl"
-    assert args == ["input.jxl", "output.pam"], f"unexpected djxl args: {args}"
+    assert len(args) in (2, 3) and args[0] == "input.jxl" and args[1] in ("output.pam", "output.pfm"), f"unexpected djxl args: {args}"
+    out_name = args[1]
+    icc_out = None
+    if len(args) == 3:
+        assert args[2] == "--icc_out=output.icc", f"unexpected djxl args: {args}"
+        icc_out = "output.icc"
     assert stat.S_IMODE(os.stat("input.jxl").st_mode) == 0o600, "input.jxl must be 0600"
     if mode == "fail_noisy":
         sys.stderr.write("E" * (128 * 1024))
@@ -1292,13 +1341,31 @@ def main():
     if mode == "tag_marker" and extra:
         open(extra, "w", encoding="utf-8").write("hit")
 
+    if mode == "icc_symlink":
+        open(out_name, "wb").write(b"P5\n1 1\n255\n\x42")
+        os.symlink(extra, "output.icc")
+        return
+    if mode == "icc_oversize":
+        open(out_name, "wb").write(b"P5\n1 1\n255\n\x42")
+        open("output.icc", "wb").write(b"I" * int(extra))
+        return
+    if mode == "pfm_bad_scale":
+        open(out_name, "wb").write(b"Pf\n1 1\nNaN\n\x00\x00\x00\x00")
+        return
     cs = unwrap_codestream(open("input.jxl", "rb").read())
     idx = cs.index(MARKER)
     kind = cs[idx + len(MARKER)]
-    assert kind == 0
-    n = struct.unpack_from("<I", cs, idx + len(MARKER) + 1)[0]
-    start = idx + len(MARKER) + 5
-    open("output.pam", "wb").write(cs[start:start + n])
+    if kind == 1:
+        n, in_len = struct.unpack_from("<II", cs, idx + len(MARKER) + 1)
+        start = idx + len(MARKER) + 9
+        open(out_name, "wb").write(cs[start:start + n])
+        if icc_out is not None:
+            open(icc_out, "wb").write(cs[start + n:start + n + in_len])
+    else:
+        assert kind == 0
+        n = struct.unpack_from("<I", cs, idx + len(MARKER) + 1)[0]
+        start = idx + len(MARKER) + 5
+        open(out_name, "wb").write(cs[start:start + n])
 
 if __name__ == "__main__":
     main()
@@ -1610,7 +1677,7 @@ if __name__ == "__main__":
         assert_eq!((dec_rot.spec.width, dec_rot.spec.height), (3, 2));
         assert_eq!(dec_rot.data, [1, 2, 3, 4, 5, 6]);
 
-        // Frame 0 of a multi-frame image (frame_count=3) with ICC/EXIF drains metadata cleanly.
+        // Frame 0 of a multi-frame image (frame_count=3) preserves ICC and EXIF metadata.
         let mut with_meta = make_pattern_image(4, 2, PixelFormat::RGB8);
         with_meta.spec.frame_count = 3;
         with_meta.spec.color.icc_profile = Some(Arc::from(vec![0xAAu8; 32]));
@@ -1620,8 +1687,11 @@ if __name__ == "__main__":
             .expect("encode with meta");
         let dec_meta = ctx.decode_bytes(&enc_meta).expect("decode with meta");
         assert_eq!(dec_meta.data, with_meta.data);
-        assert!(dec_meta.spec.color.icc_profile.is_none());
-        assert!(dec_meta.spec.exif.is_none());
+        assert_eq!(
+            dec_meta.spec.color.icc_profile.as_deref(),
+            Some([0xAAu8; 32].as_slice())
+        );
+        assert_eq!(dec_meta.spec.exif.as_deref(), Some([0xBBu8; 16].as_slice()));
 
         // Attached GainMap and unsupported pixel formats return UnsupportedFeature.
         let mut with_gm = make_pattern_image(2, 2, PixelFormat::RGB8);
@@ -2275,5 +2345,376 @@ if __name__ == "__main__":
         assert!(!marker.exists(), "djxl must not spawn on streaming bomb");
 
         assert_recorded_cwds_cleaned(&cwd_log, 9);
+    }
+
+    fn jxl_header_with_meta(
+        w: u32,
+        h: u32,
+        orientation: u8,
+        anim: bool,
+        is_float: bool,
+        want_icc: bool,
+    ) -> Vec<u8> {
+        let mut bw = LsbBitWriter::new();
+        bw.write_bits(0, 1);
+        bw.write_jxl_dim(h);
+        bw.write_bits(0, 3);
+        bw.write_jxl_dim(w);
+        bw.write_bits(0, 1); // all_default = 0
+        let extra = orientation != 1 || anim;
+        bw.write_bits(u32::from(extra), 1);
+        if extra {
+            bw.write_bits(u32::from(orientation - 1), 3);
+            bw.write_bits(0, 1); // have_intrinsic_size
+            bw.write_bits(0, 1); // have_preview
+            bw.write_bits(u32::from(anim), 1);
+            if anim {
+                bw.write_bits(0, 2);
+                bw.write_bits(0, 2);
+                bw.write_bits(0, 2);
+                bw.write_bits(0, 1);
+            }
+        }
+        if is_float {
+            bw.write_bits(1, 1);
+            bw.write_bits(0, 2);
+            bw.write_bits(7, 4);
+        } else {
+            bw.write_bits(0, 1);
+            bw.write_bits(0, 2);
+        }
+        bw.write_bits(1, 1); // modular_16bit_buffers
+        bw.write_bits(0, 2); // num_extra_channels = 0
+        bw.write_bits(0, 1); // xyb_encoded = 0
+        if want_icc {
+            bw.write_bits(0, 1);
+            bw.write_bits(1, 1);
+            bw.write_bits(0, 2);
+        } else {
+            bw.write_bits(1, 1);
+        }
+        if extra {
+            bw.write_bits(1, 1); // tone_mapping all_default = 1
+        }
+        bw.write_bits(0, 2); // extensions = 0
+        bw.write_bits(1, 1); // default_transform = 1
+        bw.finish_codestream()
+    }
+
+    #[test]
+    fn m19_jxl_f32_pfm_metadata_orientation_and_adversarial() {
+        let tmp = TestTempDir::new("m19-jxl");
+        let cwd_log = tmp.path().join("cwds.log");
+        let djxl = write_shim(tmp.path(), "djxl", "djxl", "ok", Some(&cwd_log), "");
+        let cjxl = write_shim(tmp.path(), "cjxl", "cjxl", "ok", Some(&cwd_log), "");
+        let budget = test_budget();
+        let limits = PluginLimits::default();
+
+        let mut ctx = ImgContext::new(budget.clone()).expect("ctx");
+        register_jxl_plugin(
+            &mut ctx,
+            ensure_jxl_plugin_bin(),
+            limits,
+            &JxlPluginOptions {
+                djxl: Some(djxl),
+                cjxl: Some(cjxl),
+                ..JxlPluginOptions::default()
+            },
+        )
+        .expect("register");
+
+        // F32 Gray and RGB HDR round-trip (LE write -> BE PFM from shim -> exact LE bits).
+        for (fmt, vals) in [
+            (
+                PixelFormat::new(ChannelLayout::Gray, SampleType::F32, BitDepth::B32, false)
+                    .unwrap(),
+                vec![0.0f32, -0.25, 1.5, 4.25, 10.0, 0.0625],
+            ),
+            (
+                PixelFormat::new(ChannelLayout::Rgb, SampleType::F32, BitDepth::B32, false)
+                    .unwrap(),
+                vec![
+                    0.0, 0.5, 1.0, 2.5, -0.25, 10.0, 0.125, 0.75, 1.5, 3.25, -0.0, 0.0625, 8.0,
+                    -1.5, 0.25, 100.0, 0.0, 1.0,
+                ],
+            ),
+        ] {
+            let mut spec = ImageSpec::new(2, 3, fmt).expect("spec");
+            spec.exif = Some(Arc::from(b"II*\0\x08\0\0\0".as_slice()));
+            let mut data = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            let img =
+                DecodedImage::new(spec, DecodeCapabilities::default(), data.clone()).expect("img");
+            let enc = ctx.encode_bytes_as_id(&img, JXL_CODEC_ID).expect("enc f32");
+            assert!(enc.starts_with(&JXL_CONTAINER_MAGIC));
+            let dec = ctx.decode_bytes(&enc).expect("dec f32");
+            assert_eq!(dec.spec.format, fmt);
+            assert_eq!(dec.data, data);
+            assert_eq!(
+                dec.spec.exif.as_deref(),
+                Some(b"II*\0\x08\0\0\0".as_slice())
+            );
+        }
+
+        // GrayAlpha F32 remains unsupported (PFM is Gray/Rgb only).
+        let ga_f32 = make_pattern_image(
+            2,
+            2,
+            PixelFormat::new(
+                ChannelLayout::GrayAlpha,
+                SampleType::F32,
+                BitDepth::B32,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            ctx.encode_bytes_as_id(&ga_f32, JXL_CODEC_ID),
+            Err(ImgError::UnsupportedFeature { .. })
+        ));
+
+        // Preflight reports ImageMetadata orientation across 1-byte-split jxlp boxes.
+        let orient_cs = jxl_header_with_meta(16, 8, 6, false, false, false);
+        let parts: Vec<Vec<u8>> = orient_cs
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| make_jxlp(i as u32, i + 1 == orient_cs.len(), &[b]))
+            .collect();
+        let orient_box = jxl_container(&parts);
+        let wb = encode_wire_budget(
+            &budget,
+            limits.max_response_bytes,
+            limits.timeout.as_millis() as u64,
+        );
+        let frame = build_lipc_frame(OP_PREFLIGHT, &[&wb, &orient_box]);
+        let (st, payload) = run_raw_lipc(&[], &[], &[], &frame);
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(payload[1], 6, "expected orientation 6 from split jxlp");
+
+        // Animated ImageMetadata and duplicate/nested jxll & duplicate jbrd reject pre-spawn.
+        let marker = tmp.path().join("trap");
+        let trap = write_marker_only_shim(tmp.path(), "djxl-trap", &marker);
+        let mut ctx_trap = ImgContext::new(budget.clone()).expect("ctx_trap");
+        register_jxl_plugin(
+            &mut ctx_trap,
+            ensure_jxl_plugin_bin(),
+            limits,
+            &JxlPluginOptions {
+                djxl: Some(trap),
+                ..JxlPluginOptions::default()
+            },
+        )
+        .expect("reg trap");
+        let anim_cs = jxl_header_with_meta(4, 4, 1, true, false, false);
+        assert!(matches!(
+            ctx_trap.decode_bytes(&anim_cs),
+            Err(ImgError::UnsupportedFeature { .. })
+        ));
+        for bad in [
+            jxl_container(&[
+                make_box(b"jxll", &[5]),
+                make_box(b"jxll", &[10]),
+                make_box(b"jxlc", &orient_cs),
+            ]),
+            jxl_container(&[
+                make_box(b"jumb", &make_box(b"jxll", &[5])),
+                make_box(b"jxlc", &orient_cs),
+            ]),
+            jxl_container(&[
+                make_box(b"jbrd", b"1"),
+                make_box(b"jbrd", b"2"),
+                make_box(b"jxlc", &orient_cs),
+            ]),
+        ] {
+            assert!(matches!(
+                ctx_trap.decode_bytes(&bad),
+                Err(ImgError::MalformedContainer { .. })
+            ));
+        }
+        assert!(
+            !marker.exists(),
+            "djxl must not spawn on pre-rejected inputs"
+        );
+
+        // Adversarial ICC symlink, oversized ICC, and NaN PFM scale.
+        let secret = tmp.path().join("secret.icc");
+        fs::write(&secret, b"SECRET_ICC").expect("secret");
+        let icc_cs = jxl_header_with_meta(1, 1, 1, false, false, true);
+        let f32_cs = jxl_header_with_meta(1, 1, 1, false, true, false);
+        for (name, mode, extra, input, tight_meta) in [
+            (
+                "icc-sym",
+                "icc_symlink",
+                secret.to_str().unwrap(),
+                &icc_cs,
+                None,
+            ),
+            ("icc-big", "icc_oversize", "2048", &icc_cs, Some(1024u64)),
+            ("pfm-nan", "pfm_bad_scale", "", &f32_cs, None),
+        ] {
+            let bad_djxl = write_shim(tmp.path(), name, "djxl", mode, None, extra);
+            let mut b = budget.clone();
+            if let Some(m) = tight_meta {
+                b.max_metadata_bytes = m;
+            }
+            let mut c = ImgContext::new(b).expect("c");
+            register_jxl_plugin(
+                &mut c,
+                ensure_jxl_plugin_bin(),
+                limits,
+                &JxlPluginOptions {
+                    djxl: Some(bad_djxl),
+                    ..JxlPluginOptions::default()
+                },
+            )
+            .expect("reg");
+            let res = c.decode_bytes(input);
+            if mode == "icc_oversize" {
+                assert!(
+                    matches!(res, Err(ImgError::BudgetExceeded { .. })),
+                    "{name}: {res:?}"
+                );
+            } else {
+                assert!(res.is_err(), "{name} must fail");
+            }
+        }
+
+        assert_recorded_cwds_cleaned(&cwd_log, 4);
+    }
+
+    #[test]
+    fn m19_jxl_real_cjxl_djxl_blackbox_when_configured() {
+        let (Ok(djxl), Ok(cjxl)) = (
+            std::env::var("LIBIMG_TEST_REAL_DJXL"),
+            std::env::var("LIBIMG_TEST_REAL_CJXL"),
+        ) else {
+            return;
+        };
+        let budget = ResourceBudget::default();
+        let limits = PluginLimits {
+            timeout: Duration::from_secs(30),
+            ..PluginLimits::default()
+        };
+        let mut ctx = ImgContext::new(budget).expect("ctx");
+        register_jxl_plugin(
+            &mut ctx,
+            ensure_jxl_plugin_bin(),
+            limits,
+            &JxlPluginOptions {
+                djxl: Some(PathBuf::from(&djxl)),
+                cjxl: Some(PathBuf::from(&cjxl)),
+                ..JxlPluginOptions::default()
+            },
+        )
+        .expect("register real jxl");
+
+        // Lossless bit-exact round-trip across U8, U16 (all 4 layouts) and F32 (Gray, Rgb).
+        for fmt in [
+            PixelFormat::GRAY8,
+            PixelFormat::new(
+                ChannelLayout::GrayAlpha,
+                SampleType::U8,
+                BitDepth::B8,
+                false,
+            )
+            .unwrap(),
+            PixelFormat::RGB8,
+            PixelFormat::RGBA8,
+            PixelFormat::GRAY16,
+            PixelFormat::new(
+                ChannelLayout::GrayAlpha,
+                SampleType::U16,
+                BitDepth::B16,
+                false,
+            )
+            .unwrap(),
+            PixelFormat::new(ChannelLayout::Rgb, SampleType::U16, BitDepth::B16, false).unwrap(),
+            PixelFormat::RGBA16,
+        ] {
+            let src = make_pattern_image(7, 5, fmt);
+            let enc = ctx
+                .encode_bytes_as_id(&src, JXL_CODEC_ID)
+                .expect("real enc");
+            let dec = ctx.decode_bytes(&enc).expect("real dec");
+            assert_eq!(dec.spec.format, fmt, "fmt mismatch {fmt:?}");
+            assert_eq!(dec.data, src.data, "pixel mismatch {fmt:?}");
+        }
+        for (fmt, vals) in [
+            (
+                PixelFormat::new(ChannelLayout::Gray, SampleType::F32, BitDepth::B32, false)
+                    .unwrap(),
+                vec![0.0f32, 0.5, -0.25, 1.5, 4.25, 10.0],
+            ),
+            (
+                PixelFormat::new(ChannelLayout::Rgb, SampleType::F32, BitDepth::B32, false)
+                    .unwrap(),
+                vec![
+                    0.0, 0.5, 1.0, 2.5, -0.25, 10.0, 0.125, 0.75, 1.5, 3.25, 0.0, 0.0625, 8.0,
+                    -1.5, 0.25, 100.0, 0.0, 1.0,
+                ],
+            ),
+        ] {
+            let spec = ImageSpec::new(2, 3, fmt).expect("spec");
+            let data: Vec<u8> = vals.into_iter().flat_map(f32::to_le_bytes).collect();
+            let src =
+                DecodedImage::new(spec, DecodeCapabilities::default(), data.clone()).expect("src");
+            let enc = ctx
+                .encode_bytes_as_id(&src, JXL_CODEC_ID)
+                .expect("real f32 enc");
+            let dec = ctx.decode_bytes(&enc).expect("real f32 dec");
+            assert_eq!(dec.spec.format, fmt, "f32 fmt mismatch {fmt:?}");
+            assert_eq!(dec.data, data, "f32 bit mismatch {fmt:?}");
+        }
+
+        // Optional real corpus fixtures + ICC/EXIF preservation round-trip.
+        if let Ok(dir) = std::env::var("LIBIMG_TEST_REAL_JXL_CORPUS") {
+            let dir = PathBuf::from(dir);
+            let bikes = fs::read(dir.join("real_s1_bicycles_jxl")).expect("bikes");
+            let dec_b = ctx.decode_bytes(&bikes).expect("decode bicycles");
+            assert_eq!((dec_b.spec.width, dec_b.spec.height), (1024, 631));
+            assert_eq!(dec_b.spec.format, PixelFormat::RGB8);
+
+            let patches = fs::read(dir.join("real_s1_patches_jxl")).expect("patches");
+            let dec_p = ctx.decode_bytes(&patches).expect("decode patches");
+            assert_eq!((dec_p.spec.width, dec_p.spec.height), (1600, 1096));
+            assert_eq!(dec_p.spec.format, PixelFormat::RGBA8);
+            let exif = dec_p.spec.exif.clone().expect("patches exif");
+            assert!(!exif.is_empty());
+            let icc = dec_p.spec.color.icc_profile.clone().expect("patches icc");
+            assert!(!icc.is_empty());
+
+            // Round-trip real ICC + EXIF through cjxl/djxl.
+            let mut rt = make_pattern_image(4, 4, PixelFormat::RGB8);
+            rt.spec.color.icc_profile = Some(icc.clone());
+            rt.spec.exif = Some(exif.clone());
+            let enc_rt = ctx
+                .encode_bytes_as_id(&rt, JXL_CODEC_ID)
+                .expect("enc icc+exif");
+            let dec_rt = ctx.decode_bytes(&enc_rt).expect("dec icc+exif");
+            assert_eq!(dec_rt.data, rt.data);
+            assert_eq!(dec_rt.spec.exif.as_deref(), Some(exif.as_ref()));
+
+            // Also verify 2924-byte custom ICC if provided.
+            if let Ok(icc_path) = std::env::var("LIBIMG_TEST_REAL_JXL_ICC") {
+                let custom_icc: Arc<[u8]> = Arc::from(fs::read(icc_path).expect("custom icc"));
+                rt.spec.color.icc_profile = Some(custom_icc.clone());
+                let enc_c = ctx
+                    .encode_bytes_as_id(&rt, JXL_CODEC_ID)
+                    .expect("enc custom icc");
+                let dec_c = ctx.decode_bytes(&enc_c).expect("dec custom icc");
+                assert_eq!(dec_c.data, rt.data);
+                assert_eq!(
+                    dec_c.spec.color.icc_profile.as_deref(),
+                    Some(custom_icc.as_ref())
+                );
+                assert_eq!(dec_c.spec.exif.as_deref(), Some(exif.as_ref()));
+            }
+
+            // Bomb fixture must be rejected cleanly.
+            let bomb = fs::read(dir.join("bomb_b8_jxl_modular_amp")).expect("bomb");
+            assert!(ctx.decode_bytes(&bomb).is_err(), "bomb must fail");
+        }
     }
 }

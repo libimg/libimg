@@ -272,7 +272,7 @@ pub(super) struct FramePlanes {
     v: Samples,
     pub(super) y_stride: usize,
     pub(super) uv_stride: usize,
-    packed_pw: usize,
+    pub(super) packed_pw: usize,
 }
 
 impl FramePlanes {

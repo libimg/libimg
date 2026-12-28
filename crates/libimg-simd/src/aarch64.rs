@@ -6062,3 +6062,80 @@ pub(crate) unsafe fn xtrans_chroma_phase_f32(
     }
     all_ok
 }
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn av1_sum_dc_ctx_neon(src: &[u8]) -> i32 {
+    if src.len() == 16 {
+        // SAFETY: `src.len() == 16`; `vld1q_s8` permits unaligned loads.
+        let v = unsafe { vld1q_s8(src.as_ptr().cast::<i8>()) };
+        i32::from(vaddvq_s8(vshrq_n_s8::<6>(v)))
+    } else if src.len() == 8 {
+        // SAFETY: `src.len() == 8`; `vld1_s8` permits unaligned loads.
+        let v = unsafe { vld1_s8(src.as_ptr().cast::<i8>()) };
+        i32::from(vaddv_s8(vshr_n_s8::<6>(v)))
+    } else {
+        scalar::av1_sum_dc_ctx_scalar(src)
+    }
+}
+
+/// NEON implementation of [`crate::av1_decode_coeffs_2d`] (zero FMA; uses native
+/// `clz`/`csel` SWAR range-coding with NEON `vshrq_n_s8`/`vaddvq_s8` DC-sign context
+/// reduction).
+#[target_feature(enable = "neon")]
+pub(crate) fn av1_decode_coeffs_2d(
+    msac: &mut crate::Av1MsacState,
+    data: &[u8],
+    cdfs: crate::Av1Coeffs2dCdfs<'_>,
+    bufs: crate::Av1Coeffs2dBufs<'_>,
+    scan: &[u32],
+    p: crate::Av1Coeffs2dParams,
+) -> Option<crate::Av1Coeffs2dOut> {
+    if !scalar::av1_coeffs_2d_valid(msac, scan, p) {
+        return None;
+    }
+    let sum_dc = |s: &[u8]| av1_sum_dc_ctx_neon(s);
+    let cdf_step = |c: &mut [u16], r: u32, v: u32, u: bool| {
+        // SAFETY: Enclosing function requires `#[target_feature(enable = "neon")]`,
+        // and `av1_cdf_step` handles all slice lengths and input values safely.
+        unsafe { av1_cdf_step(c, r, v, u) }
+    };
+    match (p.update_cdf, p.diag_h16) {
+        (true, true) => scalar::av1_decode_coeffs_2d_core::<true, true, _, _, _>(
+            msac,
+            data,
+            cdfs,
+            bufs,
+            scan,
+            p,
+            (scalar::av1_step_packed4_scalar::<true>, sum_dc, cdf_step),
+        ),
+        (true, false) => scalar::av1_decode_coeffs_2d_core::<true, false, _, _, _>(
+            msac,
+            data,
+            cdfs,
+            bufs,
+            scan,
+            p,
+            (scalar::av1_step_packed4_scalar::<true>, sum_dc, cdf_step),
+        ),
+        (false, true) => scalar::av1_decode_coeffs_2d_core::<false, true, _, _, _>(
+            msac,
+            data,
+            cdfs,
+            bufs,
+            scan,
+            p,
+            (scalar::av1_step_packed4_scalar::<false>, sum_dc, cdf_step),
+        ),
+        (false, false) => scalar::av1_decode_coeffs_2d_core::<false, false, _, _, _>(
+            msac,
+            data,
+            cdfs,
+            bufs,
+            scan,
+            p,
+            (scalar::av1_step_packed4_scalar::<false>, sum_dc, cdf_step),
+        ),
+    }
+}

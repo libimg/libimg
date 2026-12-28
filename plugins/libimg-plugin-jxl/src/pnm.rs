@@ -67,7 +67,10 @@ impl RasterLayout {
     }
 
     /// Canonical filename inside the plugin's private temp directory for `cjxl` input.
-    pub const fn encode_filename(self) -> &'static str {
+    pub const fn encode_filename(self, sample: RasterSample) -> &'static str {
+        if matches!(sample, RasterSample::F32) {
+            return "input.pfm";
+        }
         match self {
             Self::Gray => "input.pgm",
             Self::Rgb => "input.ppm",
@@ -76,11 +79,12 @@ impl RasterLayout {
     }
 }
 
-/// `LIPC` v1 integer sample widths supported by PAM/PPM/PGM exchange.
+/// `LIPC` v1 sample widths supported by PAM/PPM/PGM (`U8`/`U16`) and PFM (`F32`) exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RasterSample {
     U8,
     U16,
+    F32,
 }
 
 impl RasterSample {
@@ -88,6 +92,7 @@ impl RasterSample {
         let sample = match tag {
             0 => Self::U8,
             1 => Self::U16,
+            3 => Self::F32,
             other => {
                 return Err(PluginError::unsupported(format!(
                     "JXL plugin does not support LIPC sample type {other}"
@@ -107,6 +112,7 @@ impl RasterSample {
         match self {
             Self::U8 => 0,
             Self::U16 => 1,
+            Self::F32 => 3,
         }
     }
 
@@ -114,6 +120,7 @@ impl RasterSample {
         match self {
             Self::U8 => 1,
             Self::U16 => 2,
+            Self::F32 => 4,
         }
     }
 
@@ -121,6 +128,7 @@ impl RasterSample {
         match self {
             Self::U8 => 8,
             Self::U16 => 16,
+            Self::F32 => 32,
         }
     }
 
@@ -128,6 +136,7 @@ impl RasterSample {
         match self {
             Self::U8 => 255,
             Self::U16 => 65_535,
+            Self::F32 => 0,
         }
     }
 }
@@ -142,6 +151,7 @@ pub struct PnmWriteSpec {
 }
 
 /// Decoded little-endian interleaved raster parsed from a `djxl` PAM/PPM/PGM output file.
+#[derive(Debug)]
 pub struct DecodedPnm {
     pub width: u32,
     pub height: u32,
@@ -156,14 +166,21 @@ pub struct PnmDecodeLimits<'a> {
     pub budget: &'a WireBudget,
     pub src_len: u64,
     pub expected_dims: (u32, u32),
+    pub reserved_meta_bytes: u64,
     pub deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum PnmEncoding {
+    Int { maxval: u32 },
+    Pfm { big_endian: bool, scale: f32 },
 }
 
 struct PnmHeader {
     width: u32,
     height: u32,
     layout: RasterLayout,
-    maxval: u32,
+    encoding: PnmEncoding,
     data_offset: usize,
 }
 
@@ -173,6 +190,46 @@ pub fn write_pnm<W: Write>(
     spec: PnmWriteSpec,
     pixels_le: &[u8],
 ) -> Result<(), PluginError> {
+    if spec.sample == RasterSample::F32 {
+        let magic = match spec.layout {
+            RasterLayout::Gray => "Pf",
+            RasterLayout::Rgb => "PF",
+            RasterLayout::GrayAlpha | RasterLayout::Rgba => {
+                return Err(PluginError::unsupported(
+                    "JXL plugin F32 PFM exchange only supports Gray and Rgb layouts",
+                ));
+            }
+        };
+        let row_bytes = usize::try_from(
+            u64::from(spec.width)
+                .checked_mul(spec.layout.channels())
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| PluginError::budget("PFM row byte count overflow"))?,
+        )
+        .map_err(|_| PluginError::budget("PFM row byte count exceeds usize"))?;
+        let expected = row_bytes
+            .checked_mul(spec.height as usize)
+            .ok_or_else(|| PluginError::budget("PFM pixel byte count overflow"))?;
+        if pixels_le.len() != expected {
+            return Err(PluginError::malformed("PFM pixel buffer length mismatch"));
+        }
+        // Negative scale `-1.0` specifies little-endian IEEE-754 f32 with unit scale.
+        // PFM stores scanlines bottom-to-top, so emit rows in reverse order.
+        let header = format!("{magic}\n{} {}\n-1.0\n", spec.width, spec.height);
+        writer
+            .write_all(header.as_bytes())
+            .map_err(|e| PluginError::io(format!("failed to write PFM header: {e}")))?;
+        if row_bytes > 0 {
+            for row in pixels_le.chunks_exact(row_bytes).rev() {
+                writer
+                    .write_all(row)
+                    .map_err(|e| PluginError::io(format!("failed to write PFM pixels: {e}")))?;
+            }
+        }
+        return writer
+            .flush()
+            .map_err(|e| PluginError::io(format!("failed to flush PFM file: {e}")));
+    }
     let maxval = spec.sample.maxval();
     let header = match spec.layout {
         RasterLayout::Gray => format!("P5\n{} {}\n{maxval}\n", spec.width, spec.height),
@@ -216,6 +273,7 @@ pub fn write_pnm<W: Write>(
                 }
             }
         }
+        RasterSample::F32 => return Ok(()),
     }
 
     writer
@@ -235,10 +293,10 @@ pub fn read_pnm<R: Read>(
     let head = &head_buf[..head_len];
     let hdr = parse_pnm_header(head)?;
 
-    let sample = if hdr.maxval > 255 {
-        RasterSample::U16
-    } else {
-        RasterSample::U8
+    let sample = match hdr.encoding {
+        PnmEncoding::Int { maxval } if maxval > 255 => RasterSample::U16,
+        PnmEncoding::Int { .. } => RasterSample::U8,
+        PnmEncoding::Pfm { .. } => RasterSample::F32,
     };
 
     // Enforce all budget and ratio caps BEFORE checking header-dimension agreement or allocating
@@ -252,7 +310,8 @@ pub fn read_pnm<R: Read>(
         .budget
         .check_decompressed_ratio(limits.src_len, pixel_len)?;
     let resp_len = (IMAGE_HEADER_LEN as u64)
-        .checked_add(pixel_len)
+        .checked_add(limits.reserved_meta_bytes)
+        .and_then(|v| v.checked_add(pixel_len))
         .ok_or_else(|| PluginError::budget("decode response length overflow"))?;
     if resp_len > limits.budget.max_response_bytes || resp_len > u64::from(u32::MAX) {
         return Err(PluginError::budget(format!(
@@ -300,7 +359,19 @@ pub fn read_pnm<R: Read>(
     }
     ensure_eof(reader, "PNM/PAM raster")?;
 
-    normalize_samples(&mut pixels_le, sample, hdr.maxval)?;
+    match hdr.encoding {
+        PnmEncoding::Int { maxval } => normalize_samples(&mut pixels_le, sample, maxval)?,
+        PnmEncoding::Pfm { big_endian, scale } => {
+            let row_bytes = (hdr.width as usize) * (hdr.layout.channels() as usize) * 4;
+            normalize_pfm(
+                &mut pixels_le,
+                row_bytes,
+                hdr.height as usize,
+                big_endian,
+                scale,
+            );
+        }
+    }
     check_deadline(limits.deadline, limits.budget.max_wall_ms)?;
 
     Ok(DecodedPnm {
@@ -330,10 +401,59 @@ fn parse_pnm_header(head: &[u8]) -> Result<PnmHeader, PluginError> {
         Some(b"P7") => parse_pam_header(head),
         Some(b"P5") => parse_p5_p6_header(head, RasterLayout::Gray),
         Some(b"P6") => parse_p5_p6_header(head, RasterLayout::Rgb),
+        Some(b"Pf") => parse_pfm_header(head, RasterLayout::Gray),
+        Some(b"PF") => parse_pfm_header(head, RasterLayout::Rgb),
         _ => Err(PluginError::malformed(
-            "djxl output is not a binary P7 PAM, P6 PPM, or P5 PGM image",
+            "djxl output is not a binary P7 PAM, P6 PPM, P5 PGM, or PF/Pf PFM image",
         )),
     }
+}
+
+fn parse_pfm_header(head: &[u8], layout: RasterLayout) -> Result<PnmHeader, PluginError> {
+    if !head.get(2).is_some_and(u8::is_ascii_whitespace) {
+        return Err(PluginError::malformed("malformed PF/Pf PFM header magic"));
+    }
+    let mut pos = 2usize;
+    let width = read_pnm_u32_token(head, &mut pos, "width")?;
+    let height = read_pnm_u32_token(head, &mut pos, "height")?;
+    while pos < head.len() && head[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let start = pos;
+    while pos < head.len() && !head[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos == start {
+        return Err(PluginError::malformed(
+            "truncated or oversized PFM header (missing scale factor)",
+        ));
+    }
+    if !head.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        return Err(PluginError::malformed(
+            "missing whitespace separator after PFM scale factor",
+        ));
+    }
+    let scale_text = std::str::from_utf8(&head[start..pos])
+        .map_err(|_| PluginError::malformed("invalid PFM scale factor token"))?;
+    let raw_scale = scale_text
+        .parse::<f32>()
+        .map_err(|_| PluginError::malformed("invalid PFM scale factor token"))?;
+    if !raw_scale.is_finite() || raw_scale == 0.0 {
+        return Err(PluginError::malformed(
+            "PFM scale factor must be finite and non-zero",
+        ));
+    }
+    pos += 1;
+    Ok(PnmHeader {
+        width,
+        height,
+        layout,
+        encoding: PnmEncoding::Pfm {
+            big_endian: raw_scale > 0.0,
+            scale: raw_scale.abs(),
+        },
+        data_offset: pos,
+    })
 }
 
 fn parse_p5_p6_header(head: &[u8], layout: RasterLayout) -> Result<PnmHeader, PluginError> {
@@ -355,7 +475,7 @@ fn parse_p5_p6_header(head: &[u8], layout: RasterLayout) -> Result<PnmHeader, Pl
         width,
         height,
         layout,
-        maxval,
+        encoding: PnmEncoding::Int { maxval },
         data_offset: pos,
     })
 }
@@ -485,7 +605,7 @@ fn parse_pam_header(head: &[u8]) -> Result<PnmHeader, PluginError> {
         width,
         height,
         layout,
-        maxval,
+        encoding: PnmEncoding::Int { maxval },
         data_offset: pos,
     })
 }
@@ -560,6 +680,209 @@ fn normalize_samples(
                 }
             }
         }
+        RasterSample::F32 => {}
     }
     Ok(())
+}
+
+/// Convert PFM bottom-to-top scanlines and optional big-endian/non-unit scale
+/// into top-to-bottom little-endian IEEE-754 `f32` samples in place.
+/// Leaves unit-scale (`|scale| == 1.0`) bit patterns strictly unchanged.
+fn normalize_pfm(pixels: &mut [u8], row_bytes: usize, height: usize, big_endian: bool, scale: f32) {
+    if row_bytes > 0 {
+        for y in 0..(height / 2) {
+            let top_start = y * row_bytes;
+            let bot_start = (height - 1 - y) * row_bytes;
+            let (head, tail) = pixels.split_at_mut(bot_start);
+            head[top_start..top_start + row_bytes].swap_with_slice(&mut tail[..row_bytes]);
+        }
+    }
+    let words = pixels.as_chunks_mut::<4>().0;
+    if scale == 1.0 {
+        if big_endian {
+            for w in words {
+                w.reverse();
+            }
+        }
+    } else if big_endian {
+        for w in words {
+            *w = (f32::from_be_bytes(*w) * scale).to_le_bytes();
+        }
+    } else {
+        for w in words {
+            *w = (f32::from_le_bytes(*w) * scale).to_le_bytes();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    fn test_budget() -> WireBudget {
+        WireBudget {
+            max_width: 4096,
+            max_height: 4096,
+            max_pixels: 16 * 1024 * 1024,
+            max_response_bytes: 64 * 1024 * 1024,
+            max_metadata_bytes: 1024 * 1024,
+            max_frames: 8,
+            max_scans: 8,
+            max_decompressed_ratio: 1024,
+            max_wall_ms: 5_000,
+        }
+    }
+
+    #[test]
+    fn pfm_rgb_and_gray_le_be_flip_and_scale() {
+        let budget = test_budget();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // 2x2 top-to-bottom RGB f32 (includes negative, >1.0 HDR, and -0.0).
+        let top_row = [0.125f32, 0.75, 1.5, 3.25, -0.0, 0.0625];
+        let bot_row = [0.0f32, 0.5, 1.0, 2.5, -0.25, 10.0];
+        let mut pixels_le = Vec::new();
+        for v in top_row.into_iter().chain(bot_row) {
+            pixels_le.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut wire = Vec::new();
+        write_pnm(
+            &mut wire,
+            PnmWriteSpec {
+                width: 2,
+                height: 2,
+                layout: RasterLayout::Rgb,
+                sample: RasterSample::F32,
+            },
+            &pixels_le,
+        )
+        .expect("write PF");
+        assert!(wire.starts_with(b"PF\n2 2\n-1.0\n"));
+        let dec_le = read_pnm(
+            &mut Cursor::new(&wire),
+            PnmDecodeLimits {
+                budget: &budget,
+                src_len: 128,
+                expected_dims: (2, 2),
+                reserved_meta_bytes: 0,
+                deadline,
+            },
+        )
+        .expect("read LE PF");
+        assert_eq!(dec_le.layout, RasterLayout::Rgb);
+        assert_eq!(dec_le.sample, RasterSample::F32);
+        assert_eq!(dec_le.pixels_le, pixels_le);
+
+        // Big-endian positive unit scale (as emitted by djxl) preserves exact bits.
+        let mut be_wire = b"PF\n2 2\n1.0\n".to_vec();
+        for v in bot_row.into_iter().chain(top_row) {
+            be_wire.extend_from_slice(&v.to_be_bytes());
+        }
+        let dec_be = read_pnm(
+            &mut Cursor::new(&be_wire),
+            PnmDecodeLimits {
+                budget: &budget,
+                src_len: 128,
+                expected_dims: (2, 2),
+                reserved_meta_bytes: 0,
+                deadline,
+            },
+        )
+        .expect("read BE PF");
+        assert_eq!(dec_be.pixels_le, pixels_le);
+
+        // Grayscale Pf with non-unit BE scale +2.0 and 3 rows (odd height flip).
+        let mut g_wire = b"Pf\n1 3\n2.0\n".to_vec();
+        for v in [3.0f32, 2.0, 1.0] {
+            g_wire.extend_from_slice(&v.to_be_bytes());
+        }
+        let dec_g = read_pnm(
+            &mut Cursor::new(&g_wire),
+            PnmDecodeLimits {
+                budget: &budget,
+                src_len: 64,
+                expected_dims: (1, 3),
+                reserved_meta_bytes: 0,
+                deadline,
+            },
+        )
+        .expect("read scaled Pf");
+        let got: Vec<f32> = dec_g
+            .pixels_le
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        assert_eq!(got, [2.0, 4.0, 6.0]);
+
+        // Alpha F32 layouts are rejected as unsupported.
+        for layout in [RasterLayout::GrayAlpha, RasterLayout::Rgba] {
+            let err = write_pnm(
+                &mut Vec::new(),
+                PnmWriteSpec {
+                    width: 1,
+                    height: 1,
+                    layout,
+                    sample: RasterSample::F32,
+                },
+                &[],
+            )
+            .expect_err("alpha F32 must fail");
+            assert_eq!(err.status, crate::STATUS_ERR_UNSUPPORTED);
+        }
+    }
+
+    #[test]
+    fn pfm_adversarial_headers_and_reserved_meta_budget() {
+        let budget = test_budget();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let bad_cases: &[&[u8]] = &[
+            b"PF\n1 1\n0.0\n\0\0\0\0\0\0\0\0\0\0\0\0",
+            b"PF\n1 1\n-0.0\n\0\0\0\0\0\0\0\0\0\0\0\0",
+            b"Pf\n1 1\nNaN\n\0\0\0\0",
+            b"Pf\n1 1\ninf\n\0\0\0\0",
+            b"Pf\n1 1\n-inf\n\0\0\0\0",
+            b"Pf\n1 1\n1e99\n\0\0\0\0",
+            b"Pf\n1 1\nabc\n\0\0\0\0",
+            b"Pf\n1 1\n-1.0",
+            b"Pf\n1 1\n-1.0\n\0\0\0",
+            b"Pf\n1 1\n-1.0\n\0\0\0\0\x01",
+            b"PFx1 1\n-1.0\n",
+        ];
+        for case in bad_cases {
+            assert!(
+                read_pnm(
+                    &mut Cursor::new(*case),
+                    PnmDecodeLimits {
+                        budget: &budget,
+                        src_len: 64,
+                        expected_dims: (1, 1),
+                        reserved_meta_bytes: 0,
+                        deadline,
+                    },
+                )
+                .is_err(),
+                "expected rejection for {case:?}"
+            );
+        }
+
+        // reserved_meta_bytes counts against max_response_bytes before allocation.
+        let mut tight = budget;
+        tight.max_response_bytes = (IMAGE_HEADER_LEN as u64) + 12 + 7;
+        let ok_pf = b"PF\n1 1\n-1.0\n\0\0\0\0\0\0\0\0\0\0\0\0";
+        let err = read_pnm(
+            &mut Cursor::new(ok_pf.as_slice()),
+            PnmDecodeLimits {
+                budget: &tight,
+                src_len: 64,
+                expected_dims: (1, 1),
+                reserved_meta_bytes: 8,
+                deadline,
+            },
+        )
+        .expect_err("reserved meta overflow");
+        assert_eq!(err.status, crate::STATUS_ERR_BUDGET_EXCEEDED);
+    }
 }

@@ -954,7 +954,7 @@ pub fn jxl_plugin_manifest(
             seek_tier: SeekTier::TierCMinusMultiPass,
             supports_roi: false,
             supports_streaming: false,
-            max_bit_depth: 16,
+            max_bit_depth: 32,
             early_abort_scanline: false,
             ..DecodeCapabilities::default()
         },

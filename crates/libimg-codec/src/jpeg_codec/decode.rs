@@ -753,6 +753,8 @@ impl<'a> JpegDecoder<'a> {
                 }
                 p += 128;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            super::huffman::pack_qt_zz_flags(&mut zz);
             self.qtables[tq] = Some(QuantTable { nat, zz });
         }
         Ok(())
@@ -1127,67 +1129,286 @@ impl<'a> JpegDecoder<'a> {
             let cr_stride = renderer.strides[2];
             let simd = self.simd_enabled;
             (|| {
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut b0 = [[0i32; 8]; 8];
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut b1 = [[0i32; 8]; 8];
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut b2 = [[0i32; 8]; 8];
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut tiles = [[[0.0f32; 4]; 4]; 4];
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut up_next = [[0u8; 4096]; 2];
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut h_cache = [[0u16; 2048]; 4];
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut planes = [[0u8; 256]; 3];
                 for mcu_y in 0..frame.mcus_y {
                     let [y_strip, cb_strip, cr_strip, _] = &mut renderer.strips;
                     for mcu_x in 0..frame.mcus_x {
                         rst.before_mcu(&mut br, &mut dc_pred, &mut eobrun)?;
                         let yx = mcu_x * 16;
                         let cx = mcu_x * 8;
-                        decode_and_idct(
-                            &mut br,
-                            (dc0, ac0, &qt0.zz),
-                            &mut dc_pred[0],
-                            &mut block,
-                            &mut y_strip[yx..],
-                            y_stride,
-                            simd,
-                        )?;
-                        decode_and_idct(
-                            &mut br,
-                            (dc0, ac0, &qt0.zz),
-                            &mut dc_pred[0],
-                            &mut block,
-                            &mut y_strip[yx + 8..],
-                            y_stride,
-                            simd,
-                        )?;
-                        decode_and_idct(
-                            &mut br,
-                            (dc0, ac0, &qt0.zz),
-                            &mut dc_pred[0],
-                            &mut block,
-                            &mut y_strip[8 * y_stride + yx..],
-                            y_stride,
-                            simd,
-                        )?;
-                        decode_and_idct(
-                            &mut br,
-                            (dc0, ac0, &qt0.zz),
-                            &mut dc_pred[0],
-                            &mut block,
-                            &mut y_strip[8 * y_stride + yx + 8..],
-                            y_stride,
-                            simd,
-                        )?;
-                        decode_and_idct(
-                            &mut br,
-                            (dc1, ac1, &qt1.zz),
-                            &mut dc_pred[1],
-                            &mut block,
-                            &mut cb_strip[cx..],
-                            cb_stride,
-                            simd,
-                        )?;
-                        decode_and_idct(
-                            &mut br,
-                            (dc2, ac2, &qt2.zz),
-                            &mut dc_pred[2],
-                            &mut block,
-                            &mut cr_strip[cx..],
-                            cr_stride,
-                            simd,
-                        )?;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            // 2-block ping-pong: overlaps serial INT Huffman decode
+                            // with FP/SIMD IDCT in the same ROB while letting the
+                            // previous block's 4-byte coeff stores drain before 16B loads.
+                            if simd {
+                                let s0 = decode_block_seq(
+                                    &mut br,
+                                    dc0,
+                                    ac0,
+                                    &qt0.zz,
+                                    &mut dc_pred[0],
+                                    &mut b0,
+                                )?;
+                                let s1 = decode_block_seq(
+                                    &mut br,
+                                    dc0,
+                                    ac0,
+                                    &qt0.zz,
+                                    &mut dc_pred[0],
+                                    &mut b1,
+                                )?;
+                                idct_and_clear::<true>(
+                                    s0,
+                                    &mut b0,
+                                    &mut y_strip[yx..],
+                                    y_stride,
+                                    &mut tiles,
+                                );
+                                let s2 = decode_block_seq(
+                                    &mut br,
+                                    dc0,
+                                    ac0,
+                                    &qt0.zz,
+                                    &mut dc_pred[0],
+                                    &mut b0,
+                                )?;
+                                idct_and_clear::<true>(
+                                    s1,
+                                    &mut b1,
+                                    &mut y_strip[yx + 8..],
+                                    y_stride,
+                                    &mut tiles,
+                                );
+                                let s3 = decode_block_seq(
+                                    &mut br,
+                                    dc0,
+                                    ac0,
+                                    &qt0.zz,
+                                    &mut dc_pred[0],
+                                    &mut b1,
+                                )?;
+                                idct_and_clear::<true>(
+                                    s2,
+                                    &mut b0,
+                                    &mut y_strip[8 * y_stride + yx..],
+                                    y_stride,
+                                    &mut tiles,
+                                );
+                                let s4 = decode_block_seq(
+                                    &mut br,
+                                    dc1,
+                                    ac1,
+                                    &qt1.zz,
+                                    &mut dc_pred[1],
+                                    &mut b0,
+                                )?;
+                                idct_and_clear::<true>(
+                                    s3,
+                                    &mut b1,
+                                    &mut y_strip[8 * y_stride + yx + 8..],
+                                    y_stride,
+                                    &mut tiles,
+                                );
+                                let s5 = decode_block_seq(
+                                    &mut br,
+                                    dc2,
+                                    ac2,
+                                    &qt2.zz,
+                                    &mut dc_pred[2],
+                                    &mut b1,
+                                )?;
+                                idct_and_clear::<true>(
+                                    s4,
+                                    &mut b0,
+                                    &mut cb_strip[cx..],
+                                    cb_stride,
+                                    &mut tiles,
+                                );
+                                idct_and_clear::<true>(
+                                    s5,
+                                    &mut b1,
+                                    &mut cr_strip[cx..],
+                                    cr_stride,
+                                    &mut tiles,
+                                );
+                            } else {
+                                let s0 = decode_block_seq(
+                                    &mut br,
+                                    dc0,
+                                    ac0,
+                                    &qt0.zz,
+                                    &mut dc_pred[0],
+                                    &mut b0,
+                                )?;
+                                let s1 = decode_block_seq(
+                                    &mut br,
+                                    dc0,
+                                    ac0,
+                                    &qt0.zz,
+                                    &mut dc_pred[0],
+                                    &mut b1,
+                                )?;
+                                let s2 = decode_block_seq(
+                                    &mut br,
+                                    dc0,
+                                    ac0,
+                                    &qt0.zz,
+                                    &mut dc_pred[0],
+                                    &mut b2,
+                                )?;
+                                idct_and_clear::<false>(
+                                    s0,
+                                    &mut b0,
+                                    &mut y_strip[yx..],
+                                    y_stride,
+                                    &mut tiles,
+                                );
+                                let s3 = decode_block_seq(
+                                    &mut br,
+                                    dc0,
+                                    ac0,
+                                    &qt0.zz,
+                                    &mut dc_pred[0],
+                                    &mut b0,
+                                )?;
+                                idct_and_clear::<false>(
+                                    s1,
+                                    &mut b1,
+                                    &mut y_strip[yx + 8..],
+                                    y_stride,
+                                    &mut tiles,
+                                );
+                                let s4 = decode_block_seq(
+                                    &mut br,
+                                    dc1,
+                                    ac1,
+                                    &qt1.zz,
+                                    &mut dc_pred[1],
+                                    &mut b1,
+                                )?;
+                                idct_and_clear::<false>(
+                                    s2,
+                                    &mut b2,
+                                    &mut y_strip[8 * y_stride + yx..],
+                                    y_stride,
+                                    &mut tiles,
+                                );
+                                let s5 = decode_block_seq(
+                                    &mut br,
+                                    dc2,
+                                    ac2,
+                                    &qt2.zz,
+                                    &mut dc_pred[2],
+                                    &mut b2,
+                                )?;
+                                idct_and_clear::<false>(
+                                    s3,
+                                    &mut b0,
+                                    &mut y_strip[8 * y_stride + yx + 8..],
+                                    y_stride,
+                                    &mut tiles,
+                                );
+                                idct_and_clear::<false>(
+                                    s4,
+                                    &mut b1,
+                                    &mut cb_strip[cx..],
+                                    cb_stride,
+                                    &mut tiles,
+                                );
+                                idct_and_clear::<false>(
+                                    s5,
+                                    &mut b2,
+                                    &mut cr_strip[cx..],
+                                    cr_stride,
+                                    &mut tiles,
+                                );
+                            }
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            decode_and_idct(
+                                &mut br,
+                                (dc0, ac0, &qt0.zz),
+                                &mut dc_pred[0],
+                                &mut block,
+                                &mut y_strip[yx..],
+                                y_stride,
+                                simd,
+                            )?;
+                            decode_and_idct(
+                                &mut br,
+                                (dc0, ac0, &qt0.zz),
+                                &mut dc_pred[0],
+                                &mut block,
+                                &mut y_strip[yx + 8..],
+                                y_stride,
+                                simd,
+                            )?;
+                            decode_and_idct(
+                                &mut br,
+                                (dc0, ac0, &qt0.zz),
+                                &mut dc_pred[0],
+                                &mut block,
+                                &mut y_strip[8 * y_stride + yx..],
+                                y_stride,
+                                simd,
+                            )?;
+                            decode_and_idct(
+                                &mut br,
+                                (dc0, ac0, &qt0.zz),
+                                &mut dc_pred[0],
+                                &mut block,
+                                &mut y_strip[8 * y_stride + yx + 8..],
+                                y_stride,
+                                simd,
+                            )?;
+                            decode_and_idct(
+                                &mut br,
+                                (dc1, ac1, &qt1.zz),
+                                &mut dc_pred[1],
+                                &mut block,
+                                &mut cb_strip[cx..],
+                                cb_stride,
+                                simd,
+                            )?;
+                            decode_and_idct(
+                                &mut br,
+                                (dc2, ac2, &qt2.zz),
+                                &mut dc_pred[2],
+                                &mut block,
+                                &mut cr_strip[cx..],
+                                cr_stride,
+                                simd,
+                            )?;
+                        }
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !simd {
+                        renderer.emit_mcu_row_420_safe(
+                            mcu_y,
+                            &mut out,
+                            &mut up_next,
+                            &mut h_cache,
+                            &mut planes,
+                        );
+                    } else {
+                        renderer.emit_mcu_row(mcu_y, &mut out);
+                    }
+                    #[cfg(target_arch = "wasm32")]
                     renderer.emit_mcu_row(mcu_y, &mut out);
                 }
                 Ok(())
@@ -1934,6 +2155,136 @@ impl StripRenderer {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_mcu_row_420_safe(
+        &mut self,
+        mcu_y: usize,
+        out: &mut Vec<u8>,
+        up_next: &mut [[u8; 4096]; 2],
+        h_cache: &mut [[u16; 2048]; 4],
+        planes: &mut [[u8; 256]; 3],
+    ) {
+        let h = self.frame.height as usize;
+        let mcu_h = self.frame.max_v * 8;
+        let y0 = mcu_y * mcu_h;
+        let has_next = y0 + mcu_h < h;
+        if !self.simd_enabled
+            && self.needs_v_context
+            && self.color_model == ColorModel::YCbCr
+            && self.frame.num_comps == 3
+            && self.frame.comps[0].upsample == UpsampleKind::Identity
+            && self.frame.comps[1].upsample == UpsampleKind::H2V2
+            && self.frame.comps[2].upsample == UpsampleKind::H2V2
+            && self.frame.comps[1].sample_w == self.frame.comps[2].sample_w
+            && (1..=2048).contains(&self.frame.comps[1].sample_w)
+            && mcu_h == 16
+            && has_next
+        {
+            let w = self.frame.width as usize;
+            let cw = self.frame.comps[1].sample_w;
+            let ys = self.strides[0];
+            let cbs = self.strides[1];
+            let crs = self.strides[2];
+            let [cb_next, cr_next] = up_next;
+            let [cbl, cbh, crl, crh] = h_cache;
+            let (mut cb_ends, mut cr_ends) = if mcu_y > 0 {
+                // `h_cache` already holds row 7 of `mcu_y - 1` (since every
+                // earlier MCU row also satisfied `has_next` and took this path).
+                let [_, up_cb, up_cr, _] = &mut self.up_rows;
+                let p_cb = (self.prev_rows[1][0], self.prev_rows[1][cw - 1]);
+                let p_cr = (self.prev_rows[2][0], self.prev_rows[2][cw - 1]);
+                let e_cb = super::color::h2v2_horiz_step(
+                    &self.strips[1][..cw],
+                    p_cb,
+                    (cbl, cbh),
+                    up_cb,
+                    cb_next,
+                    cw,
+                );
+                let e_cr = super::color::h2v2_horiz_step(
+                    &self.strips[2][..cw],
+                    p_cr,
+                    (crl, crh),
+                    up_cr,
+                    cr_next,
+                    cw,
+                );
+                append_ycbcr_safe(
+                    &self.prev_rows[0][..w],
+                    &up_cb[..w],
+                    &up_cr[..w],
+                    out,
+                    &mut self.rgbx_scratch,
+                    &mut self.rgb_tile,
+                    planes,
+                );
+                append_ycbcr_safe(
+                    &self.strips[0][..w],
+                    &cb_next[..w],
+                    &cr_next[..w],
+                    out,
+                    &mut self.rgbx_scratch,
+                    &mut self.rgb_tile,
+                    planes,
+                );
+                (e_cb, e_cr)
+            } else {
+                self.emit_local_row(0, 0, out);
+                let cb0 = &self.strips[1][..cw];
+                let cr0 = &self.strips[2][..cw];
+                super::color::h2v2_horiz_init(cb0, cbl, cbh, cw);
+                super::color::h2v2_horiz_init(cr0, crl, crh, cw);
+                ((cb0[0], cb0[cw - 1]), (cr0[0], cr0[cw - 1]))
+            };
+            let [_, up_cb, up_cr, _] = &mut self.up_rows;
+            for lcy in 0..7 {
+                cb_ends = super::color::h2v2_horiz_step(
+                    &self.strips[1][(lcy + 1) * cbs..(lcy + 1) * cbs + cw],
+                    cb_ends,
+                    (cbl, cbh),
+                    up_cb,
+                    cb_next,
+                    cw,
+                );
+                cr_ends = super::color::h2v2_horiz_step(
+                    &self.strips[2][(lcy + 1) * crs..(lcy + 1) * crs + cw],
+                    cr_ends,
+                    (crl, crh),
+                    up_cr,
+                    cr_next,
+                    cw,
+                );
+                let ly1 = lcy * 2 + 1;
+                let ly2 = ly1 + 1;
+                append_ycbcr_safe(
+                    &self.strips[0][ly1 * ys..ly1 * ys + w],
+                    &up_cb[..w],
+                    &up_cr[..w],
+                    out,
+                    &mut self.rgbx_scratch,
+                    &mut self.rgb_tile,
+                    planes,
+                );
+                append_ycbcr_safe(
+                    &self.strips[0][ly2 * ys..ly2 * ys + w],
+                    &cb_next[..w],
+                    &cr_next[..w],
+                    out,
+                    &mut self.rgbx_scratch,
+                    &mut self.rgb_tile,
+                    planes,
+                );
+            }
+            for (i, c) in self.frame.comps[..3].iter().enumerate() {
+                let last_row = c.v_samp * 8 - 1;
+                let off = last_row * self.strides[i];
+                self.prev_rows[i].copy_from_slice(&self.strips[i][off..off + c.sample_w]);
+            }
+            return;
+        }
+        self.emit_mcu_row(mcu_y, out);
+    }
+
     fn emit_mcu_row(&mut self, mcu_y: usize, out: &mut Vec<u8>) {
         let h = self.frame.height as usize;
         let mcu_h = self.frame.max_v * 8;
@@ -1950,6 +2301,13 @@ impl StripRenderer {
             (h - y0).min(mcu_h)
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for ly in 0..emit_count {
+                self.emit_local_row(mcu_y, ly, out);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         for ly in 0..emit_count {
             self.emit_local_row(mcu_y, ly, out);
         }
@@ -2101,6 +2459,42 @@ impl StripRenderer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn append_ycbcr_safe(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    out: &mut Vec<u8>,
+    rgbx: &mut [[u16; 2]; 256],
+    tile: &mut [u8; 768],
+    planes: &mut [[u8; 256]; 3],
+) {
+    let width = y.len();
+    let (yc, yr) = y.as_chunks::<256>();
+    let (cbc, _) = cb.as_chunks::<256>();
+    let (crc, _) = cr.as_chunks::<256>();
+    for ((y256, cb256), cr256) in yc.iter().zip(cbc).zip(crc) {
+        super::color::ycbcr_256_append_rgb(y256, cb256, cr256, out, planes);
+    }
+    let rem = yr.len();
+    if rem >= 128
+        && let (Some(yt), Some(cbt), Some(crt)) = (
+            y.last_chunk::<256>(),
+            cb.last_chunk::<256>(),
+            cr.last_chunk::<256>(),
+        )
+    {
+        super::color::ycbcr_256_to_rgb(yt, cbt, crt, tile, planes);
+        out.extend_from_slice(&tile[(256 - rem) * 3..]);
+    } else if rem > 0 {
+        let x = width - rem;
+        let dst = &mut tile[..rem * 3];
+        ycbcr_to_rgb_row_scratch(&y[x..], &cb[x..], &cr[x..], dst, rem, false, rgbx);
+        out.extend_from_slice(dst);
+    }
+}
+
 #[inline]
 fn convert_row_append(
     model: ColorModel,
@@ -2112,6 +2506,35 @@ fn convert_row_append(
     tile: &mut [u8; 768],
 ) {
     if model == ColorModel::YCbCr && width >= 256 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !simd_enabled {
+            let mut planes = [[0u8; 256]; 3];
+            let (y, cb, cr) = (&rows[0][..width], &rows[1][..width], &rows[2][..width]);
+            let (yc, yr) = y.as_chunks::<256>();
+            let (cbc, _) = cb.as_chunks::<256>();
+            let (crc, _) = cr.as_chunks::<256>();
+            for ((y256, cb256), cr256) in yc.iter().zip(cbc).zip(crc) {
+                super::color::ycbcr_256_to_rgb(y256, cb256, cr256, tile, &mut planes);
+                out.extend_from_slice(tile);
+            }
+            let rem = yr.len();
+            if rem >= 128
+                && let (Some(yt), Some(cbt), Some(crt)) = (
+                    y.last_chunk::<256>(),
+                    cb.last_chunk::<256>(),
+                    cr.last_chunk::<256>(),
+                )
+            {
+                super::color::ycbcr_256_to_rgb(yt, cbt, crt, tile, &mut planes);
+                out.extend_from_slice(&tile[(256 - rem) * 3..]);
+            } else if rem > 0 {
+                let x = width - rem;
+                let dst = &mut tile[..rem * 3];
+                ycbcr_to_rgb_row_scratch(&y[x..], &cb[x..], &cr[x..], dst, rem, false, rgbx);
+                out.extend_from_slice(dst);
+            }
+            return;
+        }
         let mut x = 0usize;
         while x + 256 <= width {
             ycbcr_to_rgb_row_scratch(
@@ -2194,12 +2617,49 @@ fn convert_row_append(
 fn clear_block_ac(block_t: &mut [[i32; 8]; 8], status: BlockStatus) {
     match status {
         BlockStatus::DcOnly => {}
+        #[cfg(not(target_arch = "wasm32"))]
+        BlockStatus::AcBounded(idx_or) if (idx_or & 0b110_110) == 0 => {
+            block_t[0][1] = 0;
+            block_t[1][0] = 0;
+            block_t[1][1] = 0;
+        }
         BlockStatus::AcBounded(idx_or) if (idx_or & 0b100_100) == 0 => {
             for col in &mut block_t[..4] {
                 col[..4].fill(0);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        BlockStatus::AcBounded(idx_or) if (idx_or & 0b100_000) == 0 => {
+            block_t[..4].fill([0i32; 8]);
+        }
         BlockStatus::AcBounded(_) | BlockStatus::AcLarge => *block_t = [[0i32; 8]; 8],
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn idct_and_clear<const SIMD: bool>(
+    status: BlockStatus,
+    block_t: &mut [[i32; 8]; 8],
+    out: &mut [u8],
+    stride: usize,
+    tiles: &mut [[[f32; 4]; 4]; 4],
+) {
+    match status {
+        BlockStatus::DcOnly => idct_8x8_dc_only(block_t[0][0], out, stride),
+        BlockStatus::AcBounded(idx_or) => {
+            #[cfg(feature = "simd")]
+            if SIMD {
+                idct_8x8_t_bounded(block_t, idx_or, out, stride, true);
+                clear_block_ac(block_t, status);
+                return;
+            }
+            super::idct::idct_8x8_t_bounded_clear(block_t, idx_or, out, stride, tiles);
+        }
+        BlockStatus::AcLarge => {
+            idct_8x8_t_checked(block_t, out, stride, SIMD);
+            *block_t = [[0i32; 8]; 8];
+        }
     }
 }
 

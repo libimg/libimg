@@ -269,51 +269,74 @@ impl SymRegs {
         usize::from(b0) + usize::from(b1) + usize::from(b2)
     }
 
-    /// Branchless SWAR 4-symbol CDF step on a [`PackedCdf4`] (single `u64` load,
-    /// single `u64` multiply, single-shift update via `PACKED_CDF4_UPD`, single `u64` store).
+    /// Branchless SWAR 4-symbol CDF step on a raw [`PackedCdf4`] value, returning
+    /// `(sym, updated_raw)`.
+    ///
+    /// Precomputes both adaptation directions in parallel with the `g * r`
+    /// multiply and uses a 2-deep selection tree over precomputed sub-ranges,
+    /// avoiding any dependent lookup-table load on the CDF-update critical path.
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    pub(super) fn step_packed_4<const UPDATE: bool>(&mut self, cdf: &mut PackedCdf4) -> usize {
+    pub(super) fn step_packed_4_raw<const UPDATE: bool>(
+        &mut self,
+        raw: PackedCdf4,
+    ) -> (usize, PackedCdf4) {
         use core::hint::select_unpredictable;
         const G_MASK: u64 = 0x3FF | (0x3FF << 20) | (0x3FF << 40);
-        const MIN_P: u64 = 12 | (8 << 20) | (4 << 40);
+        const MIN_P2: u64 = 24 | (16 << 20) | (8 << 40);
         const D_MASK: u64 = 0x7FF | (0x7FF << 20) | (0x7FF << 40);
+        const TOP_ALL: u64 = 0x8000 | (0x8000 << 20) | (0x8000 << 40);
 
         let rng = self.range;
         let val = (self.dif >> 48) as u32;
-        let raw = cdf.0;
-        // `g_i = f_i >> 6 <= 511` and `r = rng >> 8 in 128..=255`, so `g_i * r < 2^17`
-        // (no carry across 20-bit lanes) and `((g_i * r) >> 1) + 12 <= 65164 < rng`.
+        // `g_i = f_i >> 6 <= 511` and `r = rng >> 8 in 128..=255`, so
+        // `g_i * r + 24 < 2^17` (no carry across 20-bit lanes) and
+        // `((g_i * r + 2 * min_p_i) >> 1) == ((g_i * r) >> 1) + min_p_i < rng`.
         let g = (raw >> 6) & G_MASK;
         let r = u64::from(rng >> 8);
-        let p = ((g * r) >> 1) + MIN_P;
-        let v0 = (p as u32) & 0xFFFF;
-        let v1 = ((p >> 20) as u32) & 0xFFFF;
-        let v2 = (p >> 40) as u32;
+        let p = g.wrapping_mul(r).wrapping_add(MIN_P2);
+        let v0 = ((p >> 1) as u32) & 0xFFFF;
+        let v1 = ((p >> 21) as u32) & 0xFFFF;
+        let v2 = (p >> 41) as u32;
         let b0 = val < v0;
-        let prev = select_unpredictable(b0, v0, rng);
-        let cur = select_unpredictable(b0, v1, v0);
         let b1 = val < v1;
-        let prev = select_unpredictable(b1, v1, prev);
-        let cur = select_unpredictable(b1, v2, cur);
         let b2 = val < v2;
-        let prev = select_unpredictable(b2, v2, prev);
-        let cur = select_unpredictable(b2, 0, cur);
-        let new_range = prev - cur;
+        let r01 = select_unpredictable(b0, v0.wrapping_sub(v1), rng.wrapping_sub(v0));
+        let r23 = select_unpredictable(b2, v2, v1.wrapping_sub(v2));
+        let c01 = select_unpredictable(b0, v1, v0);
+        let c23 = select_unpredictable(b2, 0, v2);
+        let new_range = select_unpredictable(b1, r23, r01);
+        let cur = select_unpredictable(b1, c23, c01);
         let bits = new_range.leading_zeros() ^ 16;
-        self.range = new_range << bits;
-        self.dif = (self.dif - (u64::from(cur) << 48)) << bits;
+        self.range = new_range.wrapping_shl(bits);
+        self.dif = self
+            .dif
+            .wrapping_sub(u64::from(cur) << 48)
+            .wrapping_shl(bits);
         self.cnt -= bits as i32;
         let sym = usize::from(b0) + usize::from(b1) + usize::from(b2);
         if UPDATE {
-            // Identity for `i < sym`: `f + ((32768 - f) >> r) == f + (32768 >> r) - ((f + 2^r - 1) >> r)`.
-            // `ri = count >> 4 in 0..=2` (`r = 5 + ri in 5..=7`); `f + pre <= 32895 < 2^16`,
-            // `f + post <= 33792 < 2^16`, and `count` bit 58 shifts to bit `>= 51 > 50`,
-            // so `D_MASK` (bits `0..=10` per lane) isolates all three lanes without masking
-            // `count`, while `post` carries `1 << 58` iff `ri < 2` (`count < 32`).
-            let ri = (raw >> 62) as usize;
-            let (pre, post) = PACKED_CDF4_UPD[((ri << 2) | sym) & 15];
-            let d = ((raw + pre) >> (5 + ri)) & D_MASK;
-            cdf.0 = raw + post - d;
+            // `f_i <= 32767 < 0x8000`, so `TOP_ALL - raw` never borrows across lanes;
+            // `count` sits in bits `58..=63` (`rate = 5 + (raw >> 62) in 5..=7`), so
+            // shifted count bits land at `>= 51` and are cleared by `D_MASK`.
+            let rate = 5 + ((raw >> 62) as u32);
+            let d_hi = raw.wrapping_shr(rate) & D_MASK;
+            let d_lo = TOP_ALL.wrapping_sub(raw).wrapping_shr(rate) & D_MASK;
+            let inc = ((!raw) & (1u64 << 63)) >> 5;
+            let upd_hi = raw.wrapping_sub(d_hi).wrapping_add(inc);
+            let delta = d_hi.wrapping_add(d_lo);
+            let mask = (1u64 << ((sym as u32) * 20)).wrapping_sub(1);
+            (sym, upd_hi.wrapping_add(delta & mask))
+        } else {
+            (sym, raw)
+        }
+    }
+
+    /// Branchless SWAR 4-symbol CDF step on a [`PackedCdf4`].
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    pub(super) fn step_packed_4<const UPDATE: bool>(&mut self, cdf: &mut PackedCdf4) -> usize {
+        let (sym, next) = self.step_packed_4_raw::<UPDATE>(*cdf);
+        if UPDATE {
+            *cdf = next;
         }
         sym
     }
@@ -335,17 +358,27 @@ impl SymRegs {
     /// Decode one equiprobable bit without refilling; caller refills when `self.cnt < 0`.
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn step_bool(&mut self) -> bool {
-        let split = ((self.range >> 8) << 7) + EC_MIN_PROB;
-        let bit = ((self.dif >> 48) as u32) < split;
-        let prev = core::hint::select_unpredictable(bit, split, self.range);
-        let cur = core::hint::select_unpredictable(bit, 0, split);
-        let new_range = prev - cur;
-        // For `range in 32768..=65535`, `new_range` is in `16380..=32891`, so
-        // `new_range >> 14` is `0` (`<16384`), `1` (`16384..32768`), or `2` (`>=32768`).
-        let bits = 2 - (new_range >> 14);
-        self.range = new_range << bits;
-        self.dif = (self.dif - (u64::from(cur) << 48)) << bits;
-        self.cnt -= bits as i32;
+        // `split = ((range >> 8) << 7) + 4`, so `s2 = 2 * split = (range & !0xFF) + 8`.
+        // For `range in 32768..=65535`, `new_range` is in `16380..=32891`, so `nr = 2 * new_range`
+        // lands directly in `[32768, 65535]` (`bits == 1`) for 99.61% of ranges (and always when
+        // `bit == true`), avoiding any variable shift on the critical path.
+        let s2 = (self.range & !0xFF) + (2 * EC_MIN_PROB);
+        let split64 = u64::from(s2) << 47;
+        let bit = self.dif < split64;
+        let nr = core::hint::select_unpredictable(bit, s2, (self.range << 1) - s2);
+        let nd = core::hint::select_unpredictable(bit, self.dif, self.dif.wrapping_sub(split64));
+        if nr.wrapping_sub(32768) < 32768 {
+            self.range = nr;
+            self.dif = nd << 1;
+            self.cnt -= 1;
+        } else if nr < 32768 {
+            self.range = nr << 1;
+            self.dif = nd << 2;
+            self.cnt -= 2;
+        } else {
+            self.range = nr >> 1;
+            self.dif = nd;
+        }
         bit
     }
 }
@@ -381,6 +414,33 @@ impl<'a> SymbolDecoder<'a> {
         #[cfg(not(feature = "simd"))]
         let _ = (&mut self, simd);
         self
+    }
+
+    /// Export range-decoder state and payload slice for `libimg_simd::av1_decode_coeffs_2d`.
+    #[cfg(feature = "simd")]
+    #[inline(always)]
+    pub(super) fn export_msac(&self) -> (libimg_simd::Av1MsacState, &'a [u8]) {
+        (
+            libimg_simd::Av1MsacState {
+                dif: self.dif,
+                range: self.range,
+                cnt: self.cnt,
+                byte_pos: self.byte_pos,
+                eof_bits: self.eof_bits,
+            },
+            self.data,
+        )
+    }
+
+    /// Restore range-decoder state after `libimg_simd::av1_decode_coeffs_2d`.
+    #[cfg(feature = "simd")]
+    #[inline(always)]
+    pub(super) fn import_msac(&mut self, st: libimg_simd::Av1MsacState) {
+        self.dif = st.dif;
+        self.range = st.range;
+        self.cnt = st.cnt;
+        self.byte_pos = st.byte_pos;
+        self.eof_bits = st.eof_bits;
     }
 
     #[cold]
@@ -520,34 +580,36 @@ impl<'a> SymbolDecoder<'a> {
     /// Branchless fast path for 3-symbol adaptive CDF (`[c0, c1, 32768, count]`).
     #[inline]
     pub(super) fn read_symbol_3(&mut self, cdf: &mut [u16; 4]) -> usize {
-        let r = self.range >> 8;
+        use core::hint::select_unpredictable;
+        let rng = self.range;
+        let r = rng >> 8;
         let val = (self.dif >> 48) as u32;
         let c0 = u32::from(cdf[0]);
         let c1 = u32::from(cdf[1]);
-        let v0 = ((r * ((CDF_PROB_TOP - c0) >> EC_PROB_SHIFT)) >> 1) + 2 * EC_MIN_PROB;
-        let v1 = ((r * ((CDF_PROB_TOP - c1) >> EC_PROB_SHIFT)) >> 1) + EC_MIN_PROB;
+        let f0 = CDF_PROB_TOP - c0;
+        let f1 = CDF_PROB_TOP - c1;
+        let v0 = ((r * (f0 >> EC_PROB_SHIFT)) >> 1) + 2 * EC_MIN_PROB;
+        let v1 = ((r * (f1 >> EC_PROB_SHIFT)) >> 1) + EC_MIN_PROB;
         let b0 = val < v0;
         let b1 = val < v1;
         let sym = usize::from(b0) + usize::from(b1);
-        let p0 = core::hint::select_unpredictable(b0, v0, self.range);
-        let c0v = core::hint::select_unpredictable(b0, v1, v0);
-        let prev = core::hint::select_unpredictable(b1, v1, p0);
-        let cur = core::hint::select_unpredictable(b1, 0, c0v);
-        self.renorm(prev, cur);
+        let r0 = select_unpredictable(b0, v0 - v1, rng - v0);
+        let c0v = select_unpredictable(b0, v1, v0);
+        let new_range = select_unpredictable(b1, v1, r0);
+        let cur = select_unpredictable(b1, 0, c0v);
+        let bits = new_range.leading_zeros() ^ 16;
+        self.range = new_range << bits;
+        self.dif = (self.dif - (u64::from(cur) << 48)) << bits;
+        self.cnt -= bits as i32;
         if !self.disable_cdf_update {
             let count = cdf[3];
             let rate = 4 + u32::from(count >> 4);
-            cdf[0] = core::hint::select_unpredictable(
-                b0,
-                c0 - (c0 >> rate),
-                c0 + ((CDF_PROB_TOP - c0) >> rate),
-            ) as u16;
-            cdf[1] = core::hint::select_unpredictable(
-                b1,
-                c1 - (c1 >> rate),
-                c1 + ((CDF_PROB_TOP - c1) >> rate),
-            ) as u16;
+            cdf[0] = select_unpredictable(b0, c0 - (c0 >> rate), c0 + (f0 >> rate)) as u16;
+            cdf[1] = select_unpredictable(b1, c1 - (c1 >> rate), c1 + (f1 >> rate)) as u16;
             cdf[3] = count + u16::from(count < 32);
+        }
+        if self.cnt < 0 {
+            self.refill();
         }
         sym
     }
@@ -655,23 +717,29 @@ impl<'a> SymbolDecoder<'a> {
     /// Fast path for 2-symbol adaptive CDF (`[p0, 32768, count]`).
     #[inline]
     pub(super) fn read_bin(&mut self, cdf: &mut [u16; 3]) -> bool {
-        let r = self.range >> 8;
+        use core::hint::select_unpredictable;
+        let rng = self.range;
+        let r = rng >> 8;
         let cur_p = u32::from(cdf[0]);
         let f = CDF_PROB_TOP - cur_p;
         let split = ((r * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
-        let bit = ((self.dif >> 48) as u32) < split;
-        let prev = core::hint::select_unpredictable(bit, split, self.range);
-        let cur = core::hint::select_unpredictable(bit, 0, split);
-        self.renorm(prev, cur);
+        let split64 = u64::from(split) << 48;
+        let dif = self.dif;
+        let bit = dif < split64;
+        let new_range = select_unpredictable(bit, split, rng - split);
+        let new_dif = select_unpredictable(bit, dif, dif.wrapping_sub(split64));
+        let bits = new_range.leading_zeros() ^ 16;
+        self.range = new_range << bits;
+        self.dif = new_dif << bits;
+        self.cnt -= bits as i32;
         if !self.disable_cdf_update {
             let count = cdf[2];
             let rate = 4 + u32::from(count >> 4);
-            cdf[0] = core::hint::select_unpredictable(
-                bit,
-                cur_p - (cur_p >> rate),
-                cur_p + ((CDF_PROB_TOP - cur_p) >> rate),
-            ) as u16;
+            cdf[0] = select_unpredictable(bit, cur_p - (cur_p >> rate), cur_p + (f >> rate)) as u16;
             cdf[2] = count + u16::from(count < 32);
+        }
+        if self.cnt < 0 {
+            self.refill();
         }
         bit
     }
@@ -762,23 +830,20 @@ impl<'a> SymbolDecoder<'a> {
 ///
 /// The invariant `c0 >= 1` is preserved by `c0 - (c0 >> rate)` (`rate in 5..=7`),
 /// ensuring `f0 >> 6 <= 511` and therefore `v0 < range` for all `range >= 32768`.
-#[derive(Clone, Copy)]
-pub(super) struct PackedCdf4(u64);
+pub(super) type PackedCdf4 = u64;
 
-impl PackedCdf4 {
-    const fn from_raw(c: [u16; 5]) -> Self {
-        assert!(1 <= c[0] && c[0] <= c[1] && c[1] <= c[2] && c[2] <= 32768 && c[4] <= 32);
-        let f0 = (32768 - c[0] as u64) & 0xFFFF;
-        let f1 = (32768 - c[1] as u64) & 0xFFFF;
-        let f2 = (32768 - c[2] as u64) & 0xFFFF;
-        Self(f0 | (f1 << 20) | (f2 << 40) | ((c[4] as u64) << 58))
-    }
+const fn pack_cdf4(c: [u16; 5]) -> PackedCdf4 {
+    assert!(1 <= c[0] && c[0] <= c[1] && c[1] <= c[2] && c[2] <= 32768 && c[4] <= 32);
+    let f0 = (32768 - c[0] as u64) & 0xFFFF;
+    let f1 = (32768 - c[1] as u64) & 0xFFFF;
+    let f2 = (32768 - c[2] as u64) & 0xFFFF;
+    f0 | (f1 << 20) | (f2 << 40) | ((c[4] as u64) << 58)
 }
 
 const fn pack_coeff_cdf4<const N: usize>(
     src: &[[[[[u16; 5]; N]; 2]; 5]; 4],
 ) -> [[[[PackedCdf4; N]; 2]; 5]; 4] {
-    let mut out = [[[[PackedCdf4(0); N]; 2]; 5]; 4];
+    let mut out = [[[[0u64; N]; 2]; 5]; 4];
     let mut q = 0;
     while q < 4 {
         let mut tx = 0;
@@ -787,7 +852,7 @@ const fn pack_coeff_cdf4<const N: usize>(
             while pt < 2 {
                 let mut i = 0;
                 while i < N {
-                    out[q][tx][pt][i] = PackedCdf4::from_raw(src[q][tx][pt][i]);
+                    out[q][tx][pt][i] = pack_cdf4(src[q][tx][pt][i]);
                     i += 1;
                 }
                 pt += 1;
@@ -798,32 +863,6 @@ const fn pack_coeff_cdf4<const N: usize>(
     }
     out
 }
-
-/// `(pre, post)` constants for single-shift [`PackedCdf4`] adaptation indexed by
-/// `(rate_idx << 2) | sym` (`rate_idx = count >> 4 in 0..=2`; slot 3 mirrors 2).
-static PACKED_CDF4_UPD: [(u64, u64); 16] = {
-    let mut tbl = [(0u64, 0u64); 16];
-    let mut ri = 0usize;
-    while ri < 4 {
-        let rate = 5 + if ri < 2 { ri } else { 2 };
-        let inc = if ri < 2 { 1u64 << 58 } else { 0 };
-        let mut sym = 0usize;
-        while sym < 4 {
-            let mut pre = 0u64;
-            let mut post = inc;
-            let mut i = 0usize;
-            while i < sym {
-                pre |= ((1u64 << rate) - 1) << (20 * i);
-                post |= (32768u64 >> rate) << (20 * i);
-                i += 1;
-            }
-            tbl[(ri << 2) | sym] = (pre, post);
-            sym += 1;
-        }
-        ri += 1;
-    }
-    tbl
-};
 
 static PACKED_COEFF_BASE_CDF: [[[[PackedCdf4; 42]; 2]; 5]; 4] =
     pack_coeff_cdf4(&t::DEFAULT_COEFF_BASE_CDF);
@@ -837,7 +876,7 @@ trait ResetCdfCount {
 impl ResetCdfCount for PackedCdf4 {
     #[inline]
     fn reset_count(&mut self) {
-        self.0 &= (1u64 << 58) - 1;
+        *self &= (1u64 << 58) - 1;
     }
 }
 

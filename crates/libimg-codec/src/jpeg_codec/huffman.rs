@@ -6,8 +6,20 @@ use libimg_core::{ImgError, ImgResult};
 use super::ZIGZAG;
 use crate::preflight::skip_jpeg_entropy_to_marker;
 
+#[cfg(not(target_arch = "wasm32"))]
+const FAST_BITS: u32 = 11;
+#[cfg(target_arch = "wasm32")]
 const FAST_BITS: u32 = 11;
 const FAST_SIZE: usize = 1 << FAST_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+const AC_UNROLL: u32 = 5;
+#[cfg(target_arch = "wasm32")]
+const AC_UNROLL: u32 = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const DC_FAST_BITS: u32 = 11;
+#[cfg(target_arch = "wasm32")]
+const DC_FAST_BITS: u32 = FAST_BITS;
+const DC_FAST_SIZE: usize = 1 << DC_FAST_BITS;
 
 /// Transposed zigzag index `((zi & 7) << 3) | (zi >> 3)` for direct flat writes
 /// into `block_t[col][row]`.
@@ -99,13 +111,31 @@ pub(super) struct DcHuffmanTable {
     base: HuffmanTable,
     /// `0` = fall back to `base`; otherwise `(diff << 4) | total_bits`
     /// (`diff in -1023..=1023`, `total_bits in 1..=FAST_BITS`).
-    fast_dc: [i16; FAST_SIZE],
+    fast_dc: [i16; DC_FAST_SIZE],
 }
 
 impl DcHuffmanTable {
     pub(super) fn from_bits_vals(bits: &[u8; 16], vals: &[u8], offset: u64) -> ImgResult<Self> {
         let base = HuffmanTable::from_bits_vals(bits, vals, offset)?;
-        let mut fast_dc = [0i16; FAST_SIZE];
+        let mut fast_dc = [0i16; DC_FAST_SIZE];
+        #[cfg(not(target_arch = "wasm32"))]
+        for (i, slot) in fast_dc.iter_mut().enumerate() {
+            let entry = base.fast[i << (FAST_BITS - DC_FAST_BITS)];
+            if entry == 0 {
+                continue;
+            }
+            let code_len = u32::from(entry >> 8);
+            let s = u32::from(entry & 0xFF);
+            let total = code_len + s;
+            if s == 0 && code_len <= DC_FAST_BITS {
+                *slot = code_len as i16;
+            } else if s <= 10 && total <= DC_FAST_BITS {
+                let raw = ((i as u32) >> (DC_FAST_BITS - total)) & ((1u32 << s) - 1);
+                let diff = extend(raw, s) as i16;
+                *slot = (diff << 4) | (total as i16);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         for (i, &entry) in base.fast.iter().enumerate() {
             if entry == 0 {
                 continue;
@@ -125,7 +155,57 @@ impl DcHuffmanTable {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 const FAST_AC_EOB_AFTER: u64 = 0x40;
+
+#[cfg(not(target_arch = "wasm32"))]
+const FAST_AC32_EOB_AFTER: u32 = 0x40;
+#[cfg(not(target_arch = "wasm32"))]
+const FAST_AC32_BIG30: u32 = 1 << 24;
+/// Bit 25 of `qt_zz[0]`: set when `max_q <= 36` (so `fast_ac` range is covered
+/// by `FAST_AC32_BIG30`); bit 24 of `qt_zz[0]`: set when `FAST_AC32_BIG30` must
+/// be checked (`9 <= max_q <= 36`). Untagged tables (`0`) force `AcLarge`.
+#[cfg(not(target_arch = "wasm32"))]
+const QT_FAST_RANGE_OK: u32 = 1 << 25;
+
+/// Tag `qt_zz` with bottom-right quadrant markers (bit 22 of `qt_zz[1..64]`,
+/// bit 23 of `qt_zz[0]`) and branchless magnitude-check flags in bits `24..=25`
+/// of `qt_zz[0]`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn pack_qt_zz_flags(zz: &mut [u32; 64]) {
+    let mut max_q = 0u32;
+    for slot in &mut zz[1..] {
+        let q = *slot & 0xFFFF;
+        if q > max_q {
+            max_q = q;
+        }
+        let zt = (*slot >> 16) & 63;
+        let r = zt & 7;
+        let c = zt >> 3;
+        // Sparse-IDCT markers (ORed into `acc_or` at zero extra loop cost):
+        // bit 22: `r >= 6 || c >= 6 || (r >= 4 && c >= 4)`
+        // bit 26: `r >= 5`
+        // bit 29: `c >= 5` (aligned so `(acc_or >> 26) & 0b00_1001` lands in bits 0 and 3!)
+        if r >= 6 || c >= 6 || (r >= 4 && c >= 4) {
+            *slot |= 0x40 << 16;
+        }
+        if r >= 5 {
+            *slot |= 1 << 26;
+        }
+        if c >= 5 {
+            *slot |= 1 << 29;
+        }
+    }
+    // `I32_SAFE_MAX_ABS = 1_100`: `127 * 8 = 1016`, `30 * 36 = 1080`.
+    let flags: u32 = if max_q <= 8 {
+        QT_FAST_RANGE_OK
+    } else if max_q <= 36 {
+        QT_FAST_RANGE_OK | FAST_AC32_BIG30
+    } else {
+        0
+    };
+    zz[0] |= (0x80 << 16) | flags;
+}
 
 /// AC Huffman table augmented with a combined `FAST_BITS` lookup table that
 /// decodes up to two `(run, sign_extended_value)` coefficients plus an optional
@@ -150,7 +230,18 @@ pub(super) struct AcHuffmanTable {
     /// - `1..=FAST_BITS`: `EOB` (`0x00`) with `code_len = fac`.
     /// - `0x0F01..=0x0F0B`: `ZRL` (`0xF0`) with `code_len = fac & 0x0F`.
     /// - `0`: fall back to `base` (`EOBn`, `size >= 11`, or longer prefix).
+    #[cfg(target_arch = "wasm32")]
     fast_ac: [u64; FAST_SIZE],
+    /// Compact 8 KiB (`u32`) native layout so both luma and chroma AC tables
+    /// stay resident in a 32 KiB L1d cache:
+    /// - `0..=3`: `total_bits` (`1..=11`), `4..=5`: `0` (mask-free `wrapping_shl`)
+    /// - `6`: `FAST_AC32_EOB_AFTER`, `7..=10`: `run0`, `11..=15`: `step1`
+    /// - `16..=23`: `val0` (`i8`, non-zero, `size <= 7`)
+    /// - `24`: `FAST_AC32_BIG30` (`|val0| > 30 || |val1| > 30`)
+    /// - `25..=31`: `val1` (`i7`, `0` for 1-coeff, `size <= 6`)
+    /// - `1..=11`: `EOB`, `0x0F01..=0x0F0B`: `ZRL`, `0`: slow fallback.
+    #[cfg(not(target_arch = "wasm32"))]
+    fast_ac: [u32; FAST_SIZE],
 }
 
 impl AcHuffmanTable {
@@ -179,7 +270,68 @@ impl AcHuffmanTable {
                 single[i] = 0x0F00 | (code_len as i32);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut fast_ac = [0u32; FAST_SIZE];
+        #[cfg(not(target_arch = "wasm32"))]
+        for (i, slot) in fast_ac.iter_mut().enumerate() {
+            let s0 = single[i] as u32;
+            if s0 < 0x1_0000 {
+                *slot = s0;
+                continue;
+            }
+            let v0_i = (s0 >> 16) as i16;
+            if !(-127..=127).contains(&v0_i) {
+                continue;
+            }
+            let l0 = s0 & 0x0F;
+            let r0 = (s0 >> 8) & 0x0F;
+            let v0_b = (v0_i as u32) & 0xFF;
+            let mut big = if v0_i.unsigned_abs() > 30 {
+                FAST_AC32_BIG30
+            } else {
+                0
+            };
+            let mut packed = (v0_b << 16) | (r0 << 11) | (r0 << 7) | l0;
+            if l0 + min_len <= FAST_BITS {
+                let rem1 = (i << l0) & (FAST_SIZE - 1);
+                let s1 = single[rem1] as u32;
+                let l1 = s1 & 0x0F;
+                let l01 = l0 + l1;
+                if l01 <= FAST_BITS {
+                    if s1 >= 0x1_0000 {
+                        let v1_i = (s1 >> 16) as i16;
+                        if (-63..=63).contains(&v1_i) {
+                            let r1 = (s1 >> 8) & 0x0F;
+                            let step1 = r0 + 1 + r1;
+                            let mut tot = l01;
+                            let mut eob = 0u32;
+                            if l01 + min_len <= FAST_BITS {
+                                let s2 = single[(rem1 << l1) & (FAST_SIZE - 1)] as u32;
+                                if s2.wrapping_sub(1) < FAST_BITS && l01 + s2 <= FAST_BITS {
+                                    tot = l01 + s2;
+                                    eob = FAST_AC32_EOB_AFTER;
+                                }
+                            }
+                            if v1_i.unsigned_abs() > 30 {
+                                big = FAST_AC32_BIG30;
+                            }
+                            packed = ((v1_i as u32) << 25)
+                                | (v0_b << 16)
+                                | (step1 << 11)
+                                | (r0 << 7)
+                                | eob
+                                | tot;
+                        }
+                    } else if s1.wrapping_sub(1) < FAST_BITS {
+                        packed = (v0_b << 16) | (r0 << 11) | (r0 << 7) | FAST_AC32_EOB_AFTER | l01;
+                    }
+                }
+            }
+            *slot = packed | big;
+        }
+        #[cfg(target_arch = "wasm32")]
         let mut fast_ac = [0u64; FAST_SIZE];
+        #[cfg(target_arch = "wasm32")]
         for (i, slot) in fast_ac.iter_mut().enumerate() {
             let s0 = single[i] as u32;
             if s0 < 0x1_0000 {
@@ -574,6 +726,22 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn decode_dc_slow(br: &mut BitReader<'_>, dc_table: &DcHuffmanTable) -> Result<i32, EntropyError> {
+    br.ensure_bits(31 + FAST_BITS)?;
+    let s = u32::from(br.decode_huff_prefilled(&dc_table.base)?);
+    if s > 15 {
+        return Err(EntropyError::InvalidDcCategory);
+    }
+    if s == 0 {
+        Ok(0)
+    } else {
+        br.receive_extend_prefilled(s)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn decode_ac_slow(
@@ -598,7 +766,11 @@ fn decode_ac_slow(
         let zt = ((qz >> 16) as usize) & 63;
         flat[zt] = deq;
         let rng = deq.wrapping_add(1024) as u32;
-        Ok((nk + 1, u64::from(rng) | ((zt as u64) << 32)))
+        #[cfg(not(target_arch = "wasm32"))]
+        let idx = u64::from((qz >> 16) & 0x247F);
+        #[cfg(target_arch = "wasm32")]
+        let idx = zt as u64;
+        Ok((nk + 1, u64::from(rng) | (idx << 32)))
     } else if run == 0 {
         Ok((64, 0))
     } else if run == 15 {
@@ -626,11 +798,34 @@ pub(super) fn decode_block_seq(
     dc_pred: &mut i32,
     block_t: &mut [[i32; 8]; 8],
 ) -> Result<BlockStatus, EntropyError> {
-    // DC (<= 16 + 15 = 31 bits) plus first AC peek (FAST_BITS = 11) fits in 42 <= 56 bits.
-    br.ensure_bits(31 + FAST_BITS)?;
+    #[cfg(not(target_arch = "wasm32"))]
     let mut buf = br.buf;
+    #[cfg(not(target_arch = "wasm32"))]
     let mut bits = br.bits_left;
-    let fdc = dc_table.fast_dc[(buf >> (64 - FAST_BITS)) as usize];
+    #[cfg(not(target_arch = "wasm32"))]
+    if bits < 2 * FAST_BITS {
+        let p = br.pos;
+        if br.marker.is_none()
+            && let Some(chunk) = br.data.get(p..).and_then(|s| s.first_chunk::<8>())
+            && !has_ff_byte(u64::from_be_bytes(*chunk))
+        {
+            let word = u64::from_be_bytes(*chunk);
+            buf |= word >> bits;
+            br.pos = p + ((63 - bits) >> 3) as usize;
+            bits |= 56;
+        } else {
+            br.refill_slow()?;
+            buf = br.buf;
+            bits = br.bits_left;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    br.ensure_bits(31 + FAST_BITS)?;
+    #[cfg(target_arch = "wasm32")]
+    let mut buf = br.buf;
+    #[cfg(target_arch = "wasm32")]
+    let mut bits = br.bits_left;
+    let fdc = dc_table.fast_dc[(buf >> (64 - DC_FAST_BITS)) as usize];
     let diff = if fdc != 0 {
         let len = (fdc & 0x0F) as u32;
         if bits < len {
@@ -640,18 +835,30 @@ pub(super) fn decode_block_seq(
         bits -= len;
         i32::from(fdc >> 4)
     } else {
-        let s = u32::from(br.decode_huff_prefilled(&dc_table.base)?);
-        if s > 15 {
-            return Err(EntropyError::InvalidDcCategory);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            br.buf = buf;
+            br.bits_left = bits;
+            let d = decode_dc_slow(br, dc_table)?;
+            buf = br.buf;
+            bits = br.bits_left;
+            d
         }
-        let d = if s == 0 {
-            0
-        } else {
-            br.receive_extend_prefilled(s)?
-        };
-        buf = br.buf;
-        bits = br.bits_left;
-        d
+        #[cfg(target_arch = "wasm32")]
+        {
+            let s = u32::from(br.decode_huff_prefilled(&dc_table.base)?);
+            if s > 15 {
+                return Err(EntropyError::InvalidDcCategory);
+            }
+            let d = if s == 0 {
+                0
+            } else {
+                br.receive_extend_prefilled(s)?
+            };
+            buf = br.buf;
+            bits = br.bits_left;
+            d
+        }
     };
     let dc_val = *dc_pred + diff;
     let dc_i16 = i16::try_from(dc_val).map_err(|_| EntropyError::DcOutOfRange)?;
@@ -661,7 +868,14 @@ pub(super) fn decode_block_seq(
     let fast_ac = &ac_table.fast_ac;
     // Fast exit for DC-only blocks (and reuse `fac` on the first AC iteration).
     let mut fac = fast_ac[(buf >> (64 - FAST_BITS)) as usize];
-    if fac.wrapping_sub(1) < u64::from(FAST_BITS) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_dc_eob = fac.wrapping_sub(1) < FAST_BITS;
+    #[cfg(target_arch = "wasm32")]
+    let is_dc_eob = fac.wrapping_sub(1) < u64::from(FAST_BITS);
+    if is_dc_eob {
+        #[cfg(not(target_arch = "wasm32"))]
+        let len = fac;
+        #[cfg(target_arch = "wasm32")]
         let len = fac as u32;
         if bits < len {
             return Err(EntropyError::Truncated);
@@ -675,11 +889,23 @@ pub(super) fn decode_block_seq(
     let flat = block_t.as_flattened_mut();
     flat[0] = dc_deq;
     // `deq in [-1024, 1023]` iff `(deq.wrapping_add(1024) as u32) < 2048`.
+    // On native, pack `idx_or` (bits 16..=22), `FAST_AC32_BIG30` (bit 24), and
+    // DC/slow out-of-range (bit 25) into a single `acc_or` register.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut acc_or = if (dc_deq.wrapping_add(1024) as u32) >= 2_048 {
+        QT_FAST_RANGE_OK
+    } else {
+        0
+    };
+    #[cfg(target_arch = "wasm32")]
     let mut or_range = dc_deq.wrapping_add(1024) as u32;
     let mut k = 1usize;
+    #[cfg(target_arch = "wasm32")]
     let mut idx_or = 0u8;
 
+    #[cfg(target_arch = "wasm32")]
     let data = br.data;
+    #[cfg(target_arch = "wasm32")]
     let mut pos = br.pos;
 
     'ac: while k < 64 {
@@ -687,8 +913,28 @@ pub(super) fn decode_block_seq(
         // valid across the refill whenever `bits >= FAST_BITS`, then decode up
         // to four 11-bit `fast_ac` entries (up to 8 AC coeffs + trailing `EOB`)
         // without per-entry refill or bit-count checks.
-        if bits < 4 * FAST_BITS {
+        if bits < AC_UNROLL * FAST_BITS {
             let need_reload = bits < FAST_BITS;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let p = br.pos;
+                if br.marker.is_none()
+                    && let Some(chunk) = br.data.get(p..).and_then(|s| s.first_chunk::<8>())
+                    && !has_ff_byte(u64::from_be_bytes(*chunk))
+                {
+                    let word = u64::from_be_bytes(*chunk);
+                    buf |= word >> bits;
+                    br.pos = p + ((63 - bits) >> 3) as usize;
+                    bits |= 56;
+                } else {
+                    br.buf = buf;
+                    br.bits_left = bits;
+                    br.refill_slow()?;
+                    buf = br.buf;
+                    bits = br.bits_left;
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
             if br.marker.is_none()
                 && let Some(chunk) = data.get(pos..).and_then(|s| s.first_chunk::<8>())
                 && !has_ff_byte(u64::from_be_bytes(*chunk))
@@ -711,30 +957,64 @@ pub(super) fn decode_block_seq(
             }
         }
 
-        if bits >= 4 * FAST_BITS {
+        if bits >= AC_UNROLL * FAST_BITS {
             let mut hit_slow = false;
-            for _ in 0..4 {
+            for _ in 0..AC_UNROLL {
                 let cur = fac;
-                if cur >= (1u64 << 32) {
+                #[cfg(not(target_arch = "wasm32"))]
+                let is_coeff = cur >= 0x1_0000;
+                #[cfg(target_arch = "wasm32")]
+                let is_coeff = cur >= (1u64 << 32);
+                if is_coeff {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let k1 = k + (((cur >> 11) & 0x1F) as usize);
+                    #[cfg(target_arch = "wasm32")]
                     let k1 = k + (((cur >> 16) & 0x1F) as usize);
                     if k1 < 63 {
-                        buf = buf.wrapping_shl(cur as u32);
-                        bits -= (cur as u32) & 0x0F;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            buf = buf.wrapping_shl(cur);
+                            bits -= cur & 0x0F;
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            buf = buf.wrapping_shl(cur as u32);
+                            bits -= (cur as u32) & 0x0F;
+                        }
                         fac = fast_ac[(buf >> (64 - FAST_BITS)) as usize];
-                        let k0 = k + (((cur >> 8) & 0x0F) as usize);
-                        let qz1 = qt_zz[k1];
-                        let qz0 = qt_zz[k0 & 63];
-                        let deq1 = (((cur as i64) >> 48) as i32) * ((qz1 & 0xFFFF) as i32);
-                        let deq0 = i32::from((cur >> 32) as i16) * ((qz0 & 0xFFFF) as i32);
-                        let zt1 = ((qz1 >> 16) as usize) & 63;
-                        let zt0 = ((qz0 >> 16) as usize) & 63;
-                        flat[zt1] = deq1;
-                        flat[zt0] = deq0;
-                        or_range |=
-                            (deq0.wrapping_add(1024) as u32) | (deq1.wrapping_add(1024) as u32);
-                        idx_or |= (zt0 | zt1) as u8;
-                        if (cur & FAST_AC_EOB_AFTER) != 0 {
-                            break 'ac;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let k0 = k + (((cur >> 7) & 0x0F) as usize);
+                            let qz1 = qt_zz[k1];
+                            let qz0 = qt_zz[k0 & 63];
+                            let deq1 = ((cur as i32) >> 25) * ((qz1 & 0xFFFF) as i32);
+                            let deq0 = i32::from((cur >> 16) as i8) * ((qz0 & 0xFFFF) as i32);
+                            let zt1 = ((qz1 >> 16) as usize) & 63;
+                            let zt0 = ((qz0 >> 16) as usize) & 63;
+                            flat[zt1] = deq1;
+                            flat[zt0] = deq0;
+                            acc_or |= qz0 | qz1 | (cur & FAST_AC32_BIG30);
+                            if (cur & FAST_AC32_EOB_AFTER) != 0 {
+                                break 'ac;
+                            }
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let k0 = k + (((cur >> 8) & 0x0F) as usize);
+                            let qz1 = qt_zz[k1];
+                            let qz0 = qt_zz[k0 & 63];
+                            let deq1 = (((cur as i64) >> 48) as i32) * ((qz1 & 0xFFFF) as i32);
+                            let deq0 = i32::from((cur >> 32) as i16) * ((qz0 & 0xFFFF) as i32);
+                            let zt1 = ((qz1 >> 16) as usize) & 63;
+                            let zt0 = ((qz0 >> 16) as usize) & 63;
+                            flat[zt1] = deq1;
+                            flat[zt0] = deq0;
+                            or_range |=
+                                (deq0.wrapping_add(1024) as u32) | (deq1.wrapping_add(1024) as u32);
+                            idx_or |= (zt0 | zt1) as u8;
+                            if (cur & FAST_AC_EOB_AFTER) != 0 {
+                                break 'ac;
+                            }
                         }
                         k = k1 + 1;
                     } else {
@@ -742,8 +1022,16 @@ pub(super) fn decode_block_seq(
                         break;
                     }
                 } else if cur != 0 {
-                    buf = buf.wrapping_shl(cur as u32);
-                    bits -= (cur as u32) & 0x0F;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        buf = buf.wrapping_shl(cur);
+                        bits -= cur & 0x0F;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        buf = buf.wrapping_shl(cur as u32);
+                        bits -= (cur as u32) & 0x0F;
+                    }
                     if cur < 16 {
                         break 'ac;
                     }
@@ -752,7 +1040,10 @@ pub(super) fn decode_block_seq(
                         if k == 64 {
                             break 'ac;
                         }
-                        br.pos = pos;
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            br.pos = pos;
+                        }
                         return Err(EntropyError::AcZrlOverflow);
                     }
                     fac = fast_ac[(buf >> (64 - FAST_BITS)) as usize];
@@ -768,27 +1059,68 @@ pub(super) fn decode_block_seq(
 
         br.buf = buf;
         br.bits_left = bits;
-        br.pos = pos;
+        #[cfg(target_arch = "wasm32")]
+        {
+            br.pos = pos;
+        }
         let (nk, flags) = decode_ac_slow(br, ac_table, qt_zz, flat, k)?;
         k = nk;
-        or_range |= flags as u32;
-        idx_or |= (flags >> 32) as u8;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            acc_or |= ((flags >> 32) as u32) << 16;
+            if (flags as u32) >= 2_048 {
+                acc_or |= QT_FAST_RANGE_OK;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            or_range |= flags as u32;
+            idx_or |= (flags >> 32) as u8;
+        }
         buf = br.buf;
         bits = br.bits_left;
-        pos = br.pos;
+        #[cfg(target_arch = "wasm32")]
+        {
+            pos = br.pos;
+        }
         fac = fast_ac[(buf >> (64 - FAST_BITS)) as usize];
     }
 
     br.buf = buf;
     br.bits_left = bits;
-    br.pos = pos;
+    #[cfg(target_arch = "wasm32")]
+    {
+        br.pos = pos;
+    }
 
-    if idx_or == 0 {
-        Ok(BlockStatus::DcOnly)
-    } else if or_range < 2_048 {
-        Ok(BlockStatus::AcBounded(idx_or))
-    } else {
-        Ok(BlockStatus::AcLarge)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let idx = ((acc_or >> 16) as u8) & 0x7F;
+        if idx == 0 {
+            Ok(BlockStatus::DcOnly)
+        } else {
+            let q0 = qt_zz[0];
+            let bad =
+                (acc_or & (QT_FAST_RANGE_OK | (q0 & FAST_AC32_BIG30))) | ((!q0) & QT_FAST_RANGE_OK);
+            if bad == 0 {
+                // `q0` is always tagged (`QT_FAST_RANGE_OK` set). Replace unused
+                // `zt_or` bits 0 and 3 with `r >= 5` (bit 0) and `c >= 5` (bit 3).
+                let hi = ((acc_or >> 26) as u8) & 0b0000_1001;
+                Ok(BlockStatus::AcBounded((idx & 0b0111_0110) | hi | 0x80))
+            } else {
+                Ok(BlockStatus::AcLarge)
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if idx_or == 0 {
+            Ok(BlockStatus::DcOnly)
+        } else if or_range < 2_048 {
+            Ok(BlockStatus::AcBounded(idx_or))
+        } else {
+            Ok(BlockStatus::AcLarge)
+        }
     }
 }
 
@@ -853,6 +1185,28 @@ pub(super) fn decode_ac_first(
         br.ensure_bits(FAST_BITS)?;
         let idx = (br.buf >> (64 - FAST_BITS)) as usize;
         let fac = ac_table.fast_ac[idx];
+        #[cfg(not(target_arch = "wasm32"))]
+        if fac >= 0x1_0000 {
+            let total = fac & 0x0F;
+            let k1 = k + (((fac >> 11) & 0x1F) as usize);
+            if br.bits_left >= total && k1 < se {
+                let k0 = k + (((fac >> 7) & 0x0F) as usize);
+                let v0 = i32::from((fac >> 16) as i8);
+                let v1 = (fac as i32) >> 25;
+                let c0 = i16::try_from(v0 << al).map_err(|_| EntropyError::ProgAcOutOfRange)?;
+                let c1 = i16::try_from(v1 << al).map_err(|_| EntropyError::ProgAcOutOfRange)?;
+                br.buf <<= total;
+                br.bits_left -= total;
+                block[ZIGZAG[k1]] = c1;
+                block[ZIGZAG[k0]] = c0;
+                if (fac & FAST_AC32_EOB_AFTER) != 0 {
+                    return Ok(());
+                }
+                k = k1 + 1;
+                continue;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         if fac >= (1u64 << 32) {
             let total = (fac & 0x0F) as u32;
             let k1 = k + (((fac >> 16) & 0x1F) as usize);

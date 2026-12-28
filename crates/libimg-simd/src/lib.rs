@@ -2405,6 +2405,40 @@ pub fn av1_inv_tx_2d_add_u8(
     scalar::av1_inv_tx_2d_add_u8(coeffs, scratch, dst, stride, p);
 }
 
+/// Same as [`av1_inv_tx_2d_add_u8`], except each destination pixel starts from
+/// the constant prediction `dc_pred` instead of its prior value in `dst`.
+///
+/// No-op on invalid transform parameters or insufficient slice bounds.
+#[inline]
+pub fn av1_inv_tx_2d_dc_u8(
+    coeffs: &[i16],
+    scratch: &mut [i16; 4096],
+    dst: &mut [u8],
+    stride: usize,
+    p: Av1InvTxParams,
+    dc_pred: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_inv_tx_2d_dc_u8_avx2(
+                    coeffs, scratch, dst, stride, p, dc_pred,
+                )
+            };
+            return;
+        }
+    }
+    let Some((w, h, _, _, _)) = scalar::av1_tx_valid(coeffs.len(), dst.len(), stride, p) else {
+        return;
+    };
+    for r in 0..h {
+        dst[r * stride..r * stride + w].fill(dc_pred);
+    }
+    av1_inv_tx_2d_add_u8(coeffs, scratch, dst, stride, p);
+}
+
 /// Convert one row of 8-bit planar Y'CbCr to interleaved `RGB8` using exact non-FMA
 /// IEEE-754 `f32` arithmetic matching `(v.clamp(0.0, 1.0) * 255.0).round() as u8`.
 ///
@@ -2647,6 +2681,10 @@ pub fn av1_cdf4_step<const UPDATE: bool>(
 pub fn av1_cdf_step(cdf: &mut [u16], range: u32, val: u32, update: bool) -> (usize, u32, u32) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
+        if cdf.len() >= 11 && has_x86_avx2_bmi_lzcnt() {
+            // SAFETY: AVX2, BMI1, and BMI2 runtime availability checked immediately above.
+            return unsafe { x86_64::codec_kernels::av1_cdf_step_avx2(cdf, range, val, update) };
+        }
         x86_64::codec_kernels::av1_cdf_step_sse2(cdf, range, val, update)
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
@@ -2658,4 +2696,235 @@ pub fn av1_cdf_step(cdf: &mut [u16], range: u32, val: u32, update: bool) -> (usi
         }
         scalar::av1_cdf_step(cdf, range, val, update)
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_x86_avx2_bmi_lzcnt() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let ok = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt");
+        CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+        ok
+    }
+    let v = CACHED.load(Ordering::Relaxed);
+    if v != 0 { v == 2 } else { init() }
+}
+
+/// Snapshot of an AV1 §8.2 64-bit inverted-window range decoder (`dif >> 48` holds
+/// the 16-bit `SymbolValue`, `range in 32768..=65535`, `cnt in 0..=48`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Av1MsacState {
+    /// 64-bit inverted bit window (`dif >> 48` is `SymbolValue`).
+    pub dif: u64,
+    /// Current range in `32768..=65535`.
+    pub range: u32,
+    /// Buffered inverted bits below bit 48 (`0..=48` on entry/exit).
+    pub cnt: i32,
+    /// Next byte offset to read from the tile payload slice.
+    pub byte_pos: usize,
+    /// Synthetic 1-padding bits consumed past the end of the tile payload.
+    pub eof_bits: i64,
+}
+
+/// Mutable CDF tables and DC-sign neighbor context slices for [`av1_decode_coeffs_2d`].
+pub struct Av1Coeffs2dCdfs<'a> {
+    /// `eob_pt` CDF slice for this transform size (`len in 3..=12`).
+    pub eob_pt: &'a mut [u16],
+    /// `eob_extra` 2-symbol CDFs indexed by `eob_pt - 3` (`0..=8`).
+    pub eob_extra: &'a mut [[u16; 3]; 9],
+    /// 3-symbol `coeff_base_eob` CDFs indexed by `0..=3`.
+    pub eob_base: &'a mut [[u16; 4]; 4],
+    /// Packed 4-symbol `coeff_base` CDFs (`f0 | f1<<20 | f2<<40 | count<<58`).
+    pub base: &'a mut [u64; 42],
+    /// Packed 4-symbol `coeff_br` CDFs (same 20-bit-lane layout as `base`).
+    pub br: &'a mut [u64; 21],
+    /// 2-symbol `dc_sign` CDFs indexed by `0` (zero), `1` (neg), `2` (pos).
+    pub dc_sign: &'a mut [[u16; 3]; 3],
+    /// Above packed 4×4 context bytes (`(b as i8) >> 6` is the DC sign tag).
+    pub above_ctx: &'a [u8],
+    /// Left packed 4×4 context bytes (`(b as i8) >> 6` is the DC sign tag).
+    pub left_ctx: &'a [u8],
+}
+
+/// Caller-owned scratch and output buffers for [`av1_decode_coeffs_2d`].
+pub struct Av1Coeffs2dBufs<'a> {
+    /// Padded `36 × 64` level grid, all-zero on entry and restored to all-zero on exit.
+    pub levels: &'a mut [u8; 36 * 64],
+    /// Scratch recording packed `(pos | lp<<10 | level<<24)` for the `ac_cnt` AC entries.
+    pub nz: &'a mut [u32; 1024],
+    /// Pre-zeroed dequantized `i16` coefficient output buffer (8-bit, no qmatrix).
+    pub coeffs16: &'a mut [i16; 1024],
+}
+
+/// Quantization and adaptation parameters for [`av1_decode_coeffs_2d`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av1Coeffs2dParams {
+    /// DC quantizer step (`0..=2048`).
+    pub dc_q: u16,
+    /// AC quantizer step (`0..=2048`).
+    pub ac_q: u16,
+    /// Transform dequantization right shift (`0..=31`).
+    pub dq_shift: u8,
+    /// Apply AV1 rectangular `round2(dq * 2896, 12)` scaling.
+    pub rect_scale: bool,
+    /// Adapt CDF tables in place.
+    pub update_cdf: bool,
+    /// `true` when `scan` has `row < 16` and is in monotonic anti-diagonal order
+    /// (`d = row + col` advancing by `0` or `1`) with bit 30 set on `scan[i]` iff
+    /// `d(i + 1) == d(i) + 1`, enabling register-only diagonal SWAR context tracking
+    /// without touching `bufs.levels`.
+    pub diag_h16: bool,
+}
+
+/// Summary returned by [`av1_decode_coeffs_2d`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Av1Coeffs2dOut {
+    /// Number of non-zero AC entries recorded in `bufs.nz[..ac_cnt]`.
+    pub ac_cnt: u16,
+    /// Whether the `c == 0` (DC) coefficient was non-zero.
+    pub has_dc: bool,
+    /// `1 + max(row)` over non-zero coefficients (`1..=32`).
+    pub max_nz_row: u8,
+    /// `1 + max(col)` over non-zero coefficients (`1..=32`).
+    pub max_nz_col: u8,
+    /// Packed `cul_level.min(63) | dc_sign_bits` (`0x00`, `0x40`, or `0xC0`).
+    pub ctx_byte: u8,
+}
+
+/// Decode `eob`, coefficients, signs, and dequantized `i16` values for one 8-bit
+/// non-lossless, non-qmatrix AV1 `TX_CLASS_2D` transform block (`scan.len() == area`
+/// in `1..=1024`), clearing all touched entries of `bufs.levels` before returning.
+///
+/// Each `scan` entry packs `pos` (`0..10`), `lp = (row << 6) | col` (`10..21`),
+/// `base_off` (`21..26`), `br_base` (`26..30`, bit 29 set for `14` else `7`), and
+/// optional anti-diagonal boundary flag (bit 30, used when `p.diag_h16` is `true`).
+/// Returns `None` on invalid parameters, `eob > scan.len()`, or when an Exp-Golomb
+/// length reaches `20` (after clearing all `levels` and `coeffs16` entries written
+/// during the call).
+#[inline(always)]
+pub fn av1_decode_coeffs_2d(
+    msac: &mut Av1MsacState,
+    data: &[u8],
+    cdfs: Av1Coeffs2dCdfs<'_>,
+    bufs: Av1Coeffs2dBufs<'_>,
+    scan: &[u32],
+    p: Av1Coeffs2dParams,
+) -> Option<Av1Coeffs2dOut> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_x86_avx2_bmi_lzcnt() {
+            if p.update_cdf && p.diag_h16 {
+                // SAFETY: AVX2, BMI1, BMI2, and LZCNT availability checked immediately above.
+                return unsafe {
+                    x86_64::codec_kernels::av1_decode_coeffs_2d_avx2_diag_u(
+                        msac, data, cdfs, bufs, scan, p,
+                    )
+                };
+            }
+            // SAFETY: AVX2, BMI1, BMI2, and LZCNT availability checked immediately above.
+            return unsafe {
+                x86_64::codec_kernels::av1_decode_coeffs_2d_avx2(msac, data, cdfs, bufs, scan, p)
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::av1_decode_coeffs_2d(msac, data, cdfs, bufs, scan, p) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_decode_coeffs_2d(msac, data, cdfs, bufs, scan, p)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        scalar::av1_decode_coeffs_2d(msac, data, cdfs, bufs, scan, p)
+    }
+}
+
+/// Mutable CDF bundle for [`av1_decode_txb_sq_u8`] (`8×8` or `16×16` `DCT_DCT`).
+pub struct Av1TxbSqCdfs<'a> {
+    /// `txb_skip` 2-symbol CDFs for this `tx_sz_ctx` (used when `read_skip` is `true`).
+    pub txb_skip: &'a mut [[u16; 3]; 13],
+    /// `eob_pt` CDF (`len == 8` for `8×8`, `len == 10` for `16×16`).
+    pub eob_pt: &'a mut [u16],
+    /// `eob_extra` 2-symbol CDFs indexed by `eob_pt - 3` (`0..=8`).
+    pub eob_extra: &'a mut [[u16; 3]; 9],
+    /// 3-symbol `coeff_base_eob` CDFs indexed by `0..=3`.
+    pub eob_base: &'a mut [[u16; 4]; 4],
+    /// Packed 4-symbol `coeff_base` CDFs (`f0 | f1<<20 | f2<<40 | count<<58`).
+    pub base: &'a mut [u64; 42],
+    /// Packed 4-symbol `coeff_br` CDFs (same 20-bit-lane layout as `base`).
+    pub br: &'a mut [u64; 21],
+    /// 2-symbol `dc_sign` CDFs indexed by `0` (zero), `1` (neg), `2` (pos).
+    pub dc_sign: &'a mut [[u16; 3]; 3],
+}
+
+/// Parameters for [`av1_decode_txb_sq_u8`].
+#[derive(Clone, Copy, Debug)]
+pub struct Av1TxbSqParams {
+    /// Transform log2 size: `3` (`8×8`, `row_shift = 1`) or `4` (`16×16`, `row_shift = 2`).
+    pub log2: u8,
+    /// When `true`, read `txb_skip[7 + (above != 0) + (left != 0)]` before each plane.
+    pub read_skip: bool,
+    /// When `true`, compute interior `DC_PRED` from `plane[off - stride..]` and `plane[off - 1 + r*stride]`.
+    pub fast_dc: bool,
+    /// Whether to adapt CDFs in place.
+    pub update_cdf: bool,
+    /// DC dequantizers (`<= 2048`) for plane 0 and optional paired plane 1.
+    pub dc_q: [u16; 2],
+    /// AC dequantizers (`<= 2048`) for plane 0 and optional paired plane 1.
+    pub ac_q: [u16; 2],
+    /// Little-endian packed `above_level` bytes (low 2 bytes for `8×8`, 4 bytes for `16×16`).
+    pub above: [u32; 2],
+    /// Little-endian packed `left_level` bytes (low 2 bytes for `8×8`, 4 bytes for `16×16`).
+    pub left: [u32; 2],
+    /// Row stride of `plane` in bytes.
+    pub stride: usize,
+    /// Byte offset `y * stride + x` of plane 0 inside `plane`.
+    pub off: usize,
+    /// When non-zero, also decode a second plane (e.g. V paired with U) at `off + pair_off`.
+    pub pair_off: usize,
+}
+
+/// Fused 8-bit full-block `8×8` or `16×16` `DCT_DCT` decode + optional interior
+/// `DC_PRED` + 2D inverse DCT + `coeffs16` clear (for 1 plane, or 2 paired planes
+/// at `off` and `off + pair_off` sharing the same CDFs, such as row-interleaved U+V).
+///
+/// Requires `coeffs16[..n * n]` to be zeroed on entry (and leaves it zeroed on exit),
+/// and `scan` to be the anti-diagonal packed 2D scan of length `n * n` (`64` or `256`)
+/// with `scan[0] & 0x3FF == 0` and bit 30 marking anti-diagonal boundaries.
+/// Returns `Some((ctx0, ctx1))` (`ctx1 == 0` when `pair_off == 0`), or `None` on
+/// invalid parameters or Exp-Golomb length `>= 20`.
+#[inline(always)]
+pub fn av1_decode_txb_sq_u8(
+    msac: &mut Av1MsacState,
+    data: &[u8],
+    cdfs: Av1TxbSqCdfs<'_>,
+    scratch: (&mut [u32; 1024], &mut [i16; 1024]),
+    plane: &mut [u8],
+    scan: &[u32],
+    p: Av1TxbSqParams,
+) -> Option<(u8, u8)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if p.update_cdf && has_x86_avx2_bmi_lzcnt() {
+            // SAFETY: AVX2, BMI1, BMI2, and LZCNT availability checked immediately above.
+            return unsafe {
+                x86_64::codec_kernels::av1_decode_txb_sq_u8_avx2(
+                    msac, data, cdfs, scratch, plane, scan, p,
+                )
+            };
+        }
+    }
+    scalar::av1_decode_txb_sq_u8_dispatch(msac, data, cdfs, scratch, plane, scan, p)
 }

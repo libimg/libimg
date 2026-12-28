@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use crate::bridge::{Deadlines, ToolConfig, decode_with_djxl, encode_with_cjxl};
+use crate::bridge::{Deadlines, EncodeMetadata, ToolConfig, decode_with_djxl, encode_with_cjxl};
 use crate::jxl::{CONTAINER_KIND_JXL, JXL_CONTAINER_MAGIC, ScanMode, inspect_jxl, is_jxl_magic};
 use crate::pnm::{PnmWriteSpec, RasterLayout, RasterSample};
 
@@ -55,6 +55,7 @@ const STATUS_ERR_IO: u8 = 4;
 const PRIMARIES_SRGB: u8 = 1;
 const TRANSFER_SRGB: u8 = 1;
 
+#[derive(Debug)]
 pub(crate) struct PluginError {
     status: u8,
     message: String,
@@ -194,6 +195,8 @@ enum Response {
     Preflight([u8; PREFLIGHT_WIRE_LEN]),
     Decode {
         header: [u8; IMAGE_HEADER_LEN],
+        icc: Vec<u8>,
+        exif: Vec<u8>,
         pixels: Vec<u8>,
     },
     Encode(Vec<u8>),
@@ -213,9 +216,12 @@ fn main() -> ExitCode {
     let write_res = match outcome {
         Ok(Response::Probe(flag)) => write_frame(&mut writer, STATUS_OK, &[&[flag]]),
         Ok(Response::Preflight(buf)) => write_frame(&mut writer, STATUS_OK, &[&buf]),
-        Ok(Response::Decode { header, pixels }) => {
-            write_frame(&mut writer, STATUS_OK, &[&header, &pixels])
-        }
+        Ok(Response::Decode {
+            header,
+            icc,
+            exif,
+            pixels,
+        }) => write_frame(&mut writer, STATUS_OK, &[&header, &icc, &exif, &pixels]),
         Ok(Response::Encode(bytes)) => write_frame(&mut writer, STATUS_OK, &[&bytes]),
         Err(err) => {
             let msg = truncate_utf8(&err.message, error_cap);
@@ -421,7 +427,7 @@ fn handle_preflight<R: Read>(
 
     let mut out = [0u8; PREFLIGHT_WIRE_LEN];
     out[0] = has_dims;
-    out[1] = 0; // orientation: None (not decoded from ImageMetadata)
+    out[1] = report.image_meta.map_or(0, |m| m.orientation);
     out[2] = u8::from(report.has_gain_map);
     out[3] = CONTAINER_KIND_JXL;
     out[4..8].copy_from_slice(&width.to_le_bytes());
@@ -446,39 +452,40 @@ fn handle_decode<R: Read>(
     }
     let src = read_request_body(reader, body_len, budget, deadlines.overall)?;
     let report = inspect_jxl(&src, budget, ScanMode::Decode, deadlines.overall)?;
-    let Some(expected_dims) = report.dims else {
-        return Err(PluginError::malformed(
-            "JXL decode input missing codestream SizeHeader",
-        ));
-    };
-
-    let decoded = decode_with_djxl(config, src, expected_dims, budget, deadlines)?;
-    let pixel_u32 = u32::try_from(decoded.pixels_le.len())
+    let decoded = decode_with_djxl(config, src, &report, budget, deadlines)?;
+    let raster = decoded.raster;
+    let icc_u32 = u32::try_from(decoded.icc.len())
+        .map_err(|_| PluginError::budget("decoded JXL ICC payload exceeds u32::MAX"))?;
+    let exif_u32 = u32::try_from(decoded.exif.len())
+        .map_err(|_| PluginError::budget("decoded JXL Exif payload exceeds u32::MAX"))?;
+    let pixel_u32 = u32::try_from(raster.pixels_le.len())
         .map_err(|_| PluginError::budget("decoded JXL pixel payload exceeds u32::MAX"))?;
 
     let mut header = [0u8; IMAGE_HEADER_LEN];
-    header[0..4].copy_from_slice(&decoded.width.to_le_bytes());
-    header[4..8].copy_from_slice(&decoded.height.to_le_bytes());
-    header[8] = decoded.layout.wire_tag();
-    header[9] = decoded.sample.wire_tag();
-    header[10] = decoded.sample.bit_depth();
+    header[0..4].copy_from_slice(&raster.width.to_le_bytes());
+    header[4..8].copy_from_slice(&raster.height.to_le_bytes());
+    header[8] = raster.layout.wire_tag();
+    header[9] = raster.sample.wire_tag();
+    header[10] = raster.sample.bit_depth();
     header[11] = 0; // interleaved
     header[12] = PRIMARIES_SRGB;
     header[13] = 0;
     header[14] = TRANSFER_SRGB;
     header[15] = 0;
-    header[16] = decoded.layout.default_alpha_wire();
+    header[16] = raster.layout.default_alpha_wire();
     header[17] = 0; // djxl applies codestream orientation to output pixels
-    header[18] = 0; // PAM/PPM exchange does not carry gain-map blobs
+    header[18] = 0; // PAM/PPM/PFM exchange does not carry gain-map blobs
     header[19] = 0; // reserved
     header[20..24].copy_from_slice(&1u32.to_le_bytes());
-    header[24..28].copy_from_slice(&0u32.to_le_bytes()); // icc_len
-    header[28..32].copy_from_slice(&0u32.to_le_bytes()); // exif_len
+    header[24..28].copy_from_slice(&icc_u32.to_le_bytes());
+    header[28..32].copy_from_slice(&exif_u32.to_le_bytes());
     header[32..36].copy_from_slice(&pixel_u32.to_le_bytes());
 
     Ok(Response::Decode {
         header,
-        pixels: decoded.pixels_le,
+        icc: decoded.icc,
+        exif: decoded.exif,
+        pixels: raster.pixels_le,
     })
 }
 
@@ -499,12 +506,24 @@ fn handle_encode<R: Read>(
         .read_exact(&mut hdr)
         .map_err(|e| PluginError::io(format!("failed to read LIPC image header: {e}")))?;
 
-    let (spec, meta_len, pixel_len) =
+    let (spec, icc_len, exif_len, pixel_len) =
         parse_encode_header(&hdr, body_len - IMAGE_HEADER_LEN, budget)?;
 
-    // PAM/PPM/PGM exchange is pixel-only; drain validated ICC/EXIF bytes without buffering them.
     let deadline_opt = Some((deadlines.overall, budget.max_wall_ms));
-    discard_exact(reader, meta_len, deadline_opt, "LIPC encode metadata")?;
+    let mut icc = Vec::new();
+    if icc_len > 0 {
+        read_exact_into_incremental(reader, &mut icc, icc_len, deadline_opt, "LIPC encode ICC")?;
+    }
+    let mut exif = Vec::new();
+    if exif_len > 0 {
+        read_exact_into_incremental(
+            reader,
+            &mut exif,
+            exif_len,
+            deadline_opt,
+            "LIPC encode EXIF",
+        )?;
+    }
 
     let mut pixels_le = Vec::new();
     read_exact_into_incremental(
@@ -516,7 +535,14 @@ fn handle_encode<R: Read>(
     )?;
     ensure_eof(reader, "LIPC request frame")?;
 
-    let encoded = encode_with_cjxl(config, spec, pixels_le, budget, deadlines)?;
+    let encoded = encode_with_cjxl(
+        config,
+        spec,
+        pixels_le,
+        EncodeMetadata { icc, exif },
+        budget,
+        deadlines,
+    )?;
     Ok(Response::Encode(encoded))
 }
 
@@ -524,7 +550,7 @@ fn parse_encode_header(
     hdr: &[u8; IMAGE_HEADER_LEN],
     remaining_body: usize,
     budget: &WireBudget,
-) -> Result<(PnmWriteSpec, usize, usize), PluginError> {
+) -> Result<(PnmWriteSpec, usize, usize, usize), PluginError> {
     let width = read_u32(hdr, 0);
     let height = read_u32(hdr, 4);
     let is_planar = hdr[11];
@@ -564,6 +590,11 @@ fn parse_encode_header(
 
     let layout = RasterLayout::from_wire(hdr[8])?;
     let sample = RasterSample::from_wire(hdr[9], hdr[10])?;
+    if sample == RasterSample::F32 && !matches!(layout, RasterLayout::Gray | RasterLayout::Rgb) {
+        return Err(PluginError::unsupported(
+            "JXL plugin F32 PFM exchange only supports Gray and Rgb layouts",
+        ));
+    }
     let pixels = budget.check_dimensions(width, height)?;
     let expected_pixels = pixels
         .checked_mul(layout.channels())
@@ -590,8 +621,10 @@ fn parse_encode_header(
         return Err(PluginError::malformed("encode payload length mismatch"));
     }
 
-    let meta_usize = usize::try_from(meta_len)
-        .map_err(|_| PluginError::budget("encode metadata length exceeds usize"))?;
+    let icc_usize = usize::try_from(icc_len)
+        .map_err(|_| PluginError::budget("encode ICC length exceeds usize"))?;
+    let exif_usize = usize::try_from(exif_len)
+        .map_err(|_| PluginError::budget("encode EXIF length exceeds usize"))?;
     let pixel_usize = usize::try_from(pixel_len)
         .map_err(|_| PluginError::budget("encode pixel length exceeds usize"))?;
     Ok((
@@ -601,7 +634,8 @@ fn parse_encode_header(
             layout,
             sample,
         },
-        meta_usize,
+        icc_usize,
+        exif_usize,
         pixel_usize,
     ))
 }

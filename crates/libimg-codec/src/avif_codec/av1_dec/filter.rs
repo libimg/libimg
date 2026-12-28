@@ -532,17 +532,63 @@ fn flush_lpf_v_u8(
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn lpf_filter_len(base_sz: usize, is_chroma: bool) -> u8 {
-    if base_sz == 4 {
+const fn lpf_len_for_sz(sz: u8, is_chroma: bool) -> u8 {
+    if sz == 4 {
         4
     } else if is_chroma {
         6
-    } else if base_sz == 8 {
+    } else if sz == 8 {
         8
     } else {
         16
     }
+}
+
+const TX_W32: [u8; 32] = {
+    let mut out = [4u8; 32];
+    let mut i = 0;
+    while i < t::TX_WIDTH.len() {
+        out[i] = t::TX_WIDTH[i];
+        i += 1;
+    }
+    out
+};
+
+const TX_H32: [u8; 32] = {
+    let mut out = [4u8; 32];
+    let mut i = 0;
+    while i < t::TX_HEIGHT.len() {
+        out[i] = t::TX_HEIGHT[i];
+        i += 1;
+    }
+    out
+};
+
+const TX_LPF_W: [[u8; 32]; 2] = {
+    let mut out = [[4u8; 32]; 2];
+    let mut i = 0;
+    while i < t::TX_WIDTH.len() {
+        out[0][i] = lpf_len_for_sz(t::TX_WIDTH[i], false);
+        out[1][i] = lpf_len_for_sz(t::TX_WIDTH[i], true);
+        i += 1;
+    }
+    out
+};
+
+const TX_LPF_H: [[u8; 32]; 2] = {
+    let mut out = [[4u8; 32]; 2];
+    let mut i = 0;
+    while i < t::TX_HEIGHT.len() {
+        out[0][i] = lpf_len_for_sz(t::TX_HEIGHT[i], false);
+        out[1][i] = lpf_len_for_sz(t::TX_HEIGHT[i], true);
+        i += 1;
+    }
+    out
+};
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn lpf_filter_len(base_sz: usize, is_chroma: bool) -> u8 {
+    lpf_len_for_sz(base_sz as u8, is_chroma)
 }
 
 /// AV1 §7.14 `loop_filter` (in-place on `planes`).
@@ -560,6 +606,8 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
     let max_r0 = fh.mi_rows.min(fht.div_ceil(MI_SIZE));
     let max_c0 = fh.mi_cols.min(fw.div_ceil(MI_SIZE));
 
+    let packed_pw = planes.packed_pw;
+    let mut v_done = [false; 2];
     for plane in 0..seq.color.num_planes {
         if plane > 0 && fh.loop_filter_level[1 + plane] == 0 {
             continue;
@@ -572,6 +620,9 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
         let stride_i = stride as isize;
 
         for pass in 0..2 {
+            if plane == 2 && v_done[pass] {
+                continue;
+            }
             let intra_lut = if use_intra_lut {
                 let lut = ctx.intra_strength_lut(plane, pass);
                 if lut.iter().all(|s| s.0 == 0) {
@@ -594,67 +645,177 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                     thresh: thr as u8,
                     filter_len: fl,
                 };
+                // For row-interleaved 8-bit 4:4:4 (`[Y | U | V]`), U and V share `lf_tx_uv`
+                // and sit `packed_pw` bytes apart in `buf`, so filter both in one `mi` scan.
+                let v_pair: Option<(usize, u8, u8, u8)> = if plane == 1
+                    && packed_pw != 0
+                    && seq.color.num_planes == 3
+                    && fh.loop_filter_level[3] != 0
+                    && (pass == 0 || v_done[0])
+                {
+                    let vlut = ctx.intra_strength_lut(2, pass);
+                    if vlut[0].0 != 0 && vlut.iter().all(|&s| s == vlut[0]) {
+                        v_done[pass] = true;
+                        Some((packed_pw, vlut[0].1 as u8, vlut[0].2 as u8, vlut[0].3 as u8))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let emit_v = |b: &mut [u8], off: usize, n: usize, fl: u8, simd: bool| {
+                    flush_lpf_v_u8(b, off, stride, n, mk(fl), simd);
+                    if let Some((pw, vl, vb, vt)) = v_pair {
+                        flush_lpf_v_u8(
+                            b,
+                            off + pw,
+                            stride,
+                            n,
+                            LpfEdgeU8 {
+                                limit: vl,
+                                blimit: vb,
+                                thresh: vt,
+                                filter_len: fl,
+                            },
+                            simd,
+                        );
+                    }
+                };
+                let emit_h = |b: &mut [u8], off: usize, n: usize, fl: u8, simd: bool| {
+                    flush_lpf_h_u8(b, off, stride, n, mk(fl), simd);
+                    if let Some((pw, vl, vb, vt)) = v_pair {
+                        flush_lpf_h_u8(
+                            b,
+                            off + pw,
+                            stride,
+                            n,
+                            LpfEdgeU8 {
+                                limit: vl,
+                                blimit: vb,
+                                thresh: vt,
+                                filter_len: fl,
+                            },
+                            simd,
+                        );
+                    }
+                };
+                let ch_idx = usize::from(is_chroma);
+                let lpf_w = &TX_LPF_W[ch_idx];
+                let lpf_h = &TX_LPF_H[ch_idx];
                 let get_tx = |mi_row: &[MiBase], c: usize| -> usize {
                     let m = mi_row[c];
-                    usize::from(if is_chroma { m.lf_tx_uv } else { m.lf_tx_y })
+                    usize::from(if is_chroma { m.lf_tx_uv } else { m.lf_tx_y }) & 31
                 };
                 if pass == 0 {
                     let mut r0 = 0usize;
                     while r0 < max_r0 {
                         let r1 = r0 + row_step;
+                        let r2 = r1 + row_step;
+                        let r3 = r2 + row_step;
                         let yp0 = (r0 * MI_SIZE) >> sub_y;
                         let mr0 = &ctx.mi[r0 * mc..(r0 + 1) * mc];
-                        if ctx.simd && r1 < max_r0 {
+                        if ctx.simd && r3 < max_r0 {
+                            let mr1 = &ctx.mi[r1 * mc..(r1 + 1) * mc];
+                            let mr2 = &ctx.mi[r2 * mc..(r2 + 1) * mc];
+                            let mr3 = &ctx.mi[r3 * mc..(r3 + 1) * mc];
+                            let b0 = yp0 * stride;
+                            let s4 = MI_SIZE * stride;
+                            let mut c0 = col_step;
+                            while c0 < max_c0 {
+                                let xp = (c0 * MI_SIZE) >> sub_x;
+                                let cp = c0 - col_step;
+                                let t0 = get_tx(mr0, c0);
+                                let t1 = get_tx(mr1, c0);
+                                let t2 = get_tx(mr2, c0);
+                                let t3 = get_tx(mr3, c0);
+                                let tw0 = usize::from(TX_W32[t0]);
+                                let tw1 = usize::from(TX_W32[t1]);
+                                let tw2 = usize::from(TX_W32[t2]);
+                                let tw3 = usize::from(TX_W32[t3]);
+                                let rem0 = xp & (tw0 - 1);
+                                let rem1 = xp & (tw1 - 1);
+                                let rem2 = xp & (tw2 - 1);
+                                let rem3 = xp & (tw3 - 1);
+                                let fl0 = if rem0 == 0 {
+                                    lpf_w[get_tx(mr0, cp)].min(lpf_w[t0])
+                                } else {
+                                    0
+                                };
+                                let fl1 = if rem1 == 0 {
+                                    lpf_w[get_tx(mr1, cp)].min(lpf_w[t1])
+                                } else {
+                                    0
+                                };
+                                let fl2 = if rem2 == 0 {
+                                    lpf_w[get_tx(mr2, cp)].min(lpf_w[t2])
+                                } else {
+                                    0
+                                };
+                                let fl3 = if rem3 == 0 {
+                                    lpf_w[get_tx(mr3, cp)].min(lpf_w[t3])
+                                } else {
+                                    0
+                                };
+                                if fl0 != 0 && fl0 == fl1 && fl0 == fl2 && fl0 == fl3 {
+                                    emit_v(buf, b0 + xp, 16, fl0, true);
+                                } else {
+                                    if fl0 != 0 && fl0 == fl1 {
+                                        emit_v(buf, b0 + xp, 8, fl0, true);
+                                    } else {
+                                        if fl0 != 0 {
+                                            emit_v(buf, b0 + xp, 4, fl0, true);
+                                        }
+                                        if fl1 != 0 {
+                                            emit_v(buf, b0 + s4 + xp, 4, fl1, true);
+                                        }
+                                    }
+                                    if fl2 != 0 && fl2 == fl3 {
+                                        emit_v(buf, b0 + 2 * s4 + xp, 8, fl2, true);
+                                    } else {
+                                        if fl2 != 0 {
+                                            emit_v(buf, b0 + 2 * s4 + xp, 4, fl2, true);
+                                        }
+                                        if fl3 != 0 {
+                                            emit_v(buf, b0 + 3 * s4 + xp, 4, fl3, true);
+                                        }
+                                    }
+                                }
+                                let adv = (tw0 - rem0)
+                                    .min(tw1 - rem1)
+                                    .min((tw2 - rem2).min(tw3 - rem3));
+                                c0 += (adv >> 2) << sub_x;
+                            }
+                            r0 += 4 * row_step;
+                        } else if ctx.simd && r1 < max_r0 {
                             let mr1 = &ctx.mi[r1 * mc..(r1 + 1) * mc];
                             let yp1 = yp0 + MI_SIZE;
                             let mut c0 = col_step;
                             while c0 < max_c0 {
                                 let xp = (c0 * MI_SIZE) >> sub_x;
-                                let tw0 = usize::from(t::TX_WIDTH[get_tx(mr0, c0)]);
-                                let tw1 = usize::from(t::TX_WIDTH[get_tx(mr1, c0)]);
+                                let t0 = get_tx(mr0, c0);
+                                let t1 = get_tx(mr1, c0);
+                                let tw0 = usize::from(TX_W32[t0]);
+                                let tw1 = usize::from(TX_W32[t1]);
                                 let rem0 = xp & (tw0 - 1);
                                 let rem1 = xp & (tw1 - 1);
                                 let fl0 = if rem0 == 0 {
-                                    let pw = usize::from(t::TX_WIDTH[get_tx(mr0, c0 - col_step)]);
-                                    lpf_filter_len(pw.min(tw0), is_chroma)
+                                    lpf_w[get_tx(mr0, c0 - col_step)].min(lpf_w[t0])
                                 } else {
                                     0
                                 };
                                 let fl1 = if rem1 == 0 {
-                                    let pw = usize::from(t::TX_WIDTH[get_tx(mr1, c0 - col_step)]);
-                                    lpf_filter_len(pw.min(tw1), is_chroma)
+                                    lpf_w[get_tx(mr1, c0 - col_step)].min(lpf_w[t1])
                                 } else {
                                     0
                                 };
                                 if fl0 != 0 && fl0 == fl1 {
-                                    flush_lpf_v_u8(
-                                        buf,
-                                        yp0 * stride + xp,
-                                        stride,
-                                        8,
-                                        mk(fl0),
-                                        true,
-                                    );
+                                    emit_v(buf, yp0 * stride + xp, 8, fl0, true);
                                 } else {
                                     if fl0 != 0 {
-                                        flush_lpf_v_u8(
-                                            buf,
-                                            yp0 * stride + xp,
-                                            stride,
-                                            4,
-                                            mk(fl0),
-                                            true,
-                                        );
+                                        emit_v(buf, yp0 * stride + xp, 4, fl0, true);
                                     }
                                     if fl1 != 0 {
-                                        flush_lpf_v_u8(
-                                            buf,
-                                            yp1 * stride + xp,
-                                            stride,
-                                            4,
-                                            mk(fl1),
-                                            true,
-                                        );
+                                        emit_v(buf, yp1 * stride + xp, 4, fl1, true);
                                     }
                                 }
                                 let adv = (tw0 - rem0).min(tw1 - rem1);
@@ -665,19 +826,12 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                             let mut c0 = col_step;
                             while c0 < max_c0 {
                                 let xp = (c0 * MI_SIZE) >> sub_x;
-                                let tw0 = usize::from(t::TX_WIDTH[get_tx(mr0, c0)]);
+                                let t0 = get_tx(mr0, c0);
+                                let tw0 = usize::from(TX_W32[t0]);
                                 let rem0 = xp & (tw0 - 1);
                                 if rem0 == 0 {
-                                    let pw = usize::from(t::TX_WIDTH[get_tx(mr0, c0 - col_step)]);
-                                    let fl = lpf_filter_len(pw.min(tw0), is_chroma);
-                                    flush_lpf_v_u8(
-                                        buf,
-                                        yp0 * stride + xp,
-                                        stride,
-                                        4,
-                                        mk(fl),
-                                        ctx.simd,
-                                    );
+                                    let fl = lpf_w[get_tx(mr0, c0 - col_step)].min(lpf_w[t0]);
+                                    emit_v(buf, yp0 * stride + xp, 4, fl, ctx.simd);
                                 }
                                 c0 += ((tw0 - rem0) >> 2) << sub_x;
                             }
@@ -695,47 +849,34 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                         let mut run_fl = 0u8;
                         let mut run_xp = 0usize;
                         let mut run_len = 0usize;
+                        let mut any_h4 = false;
                         while c0 < max_c0 {
                             let xp = (c0 * MI_SIZE) >> sub_x;
                             let txi = get_tx(mr, c0);
-                            let tw = usize::from(t::TX_WIDTH[txi]);
-                            let th = usize::from(t::TX_HEIGHT[txi]);
+                            let tw = usize::from(TX_W32[txi]);
+                            let th = usize::from(TX_H32[txi]);
+                            any_h4 |= th <= 4;
                             let adv_c = tw - (xp & (tw - 1));
                             if (yp & (th - 1)) != 0 {
                                 if run_fl != 0 {
-                                    flush_lpf_h_u8(
-                                        buf,
-                                        row_base + run_xp,
-                                        stride,
-                                        run_len,
-                                        mk(run_fl),
-                                        ctx.simd,
-                                    );
+                                    emit_h(buf, row_base + run_xp, run_len, run_fl, ctx.simd);
                                     run_fl = 0;
                                 }
                                 c0 += (adv_c >> 2) << sub_x;
                                 continue;
                             }
                             let ptxi = get_tx(pmr, c0);
-                            let ptw = usize::from(t::TX_WIDTH[ptxi]);
-                            let pth = usize::from(t::TX_HEIGHT[ptxi]);
+                            let ptw = usize::from(TX_W32[ptxi]);
                             let adv_p = ptw - (xp & (ptw - 1));
-                            let rem_steps = (max_c0 - c0).div_ceil(col_step);
+                            let rem_steps = (max_c0 - c0 + sub_x) >> sub_x;
                             let steps = (adv_c.min(adv_p) >> 2).min(rem_steps);
                             let span = steps * MI_SIZE;
-                            let fl = lpf_filter_len(pth.min(th), is_chroma);
+                            let fl = lpf_h[ptxi].min(lpf_h[txi]);
                             if run_fl == fl {
                                 run_len += span;
                             } else {
                                 if run_fl != 0 {
-                                    flush_lpf_h_u8(
-                                        buf,
-                                        row_base + run_xp,
-                                        stride,
-                                        run_len,
-                                        mk(run_fl),
-                                        ctx.simd,
-                                    );
+                                    emit_h(buf, row_base + run_xp, run_len, run_fl, ctx.simd);
                                 }
                                 run_fl = fl;
                                 run_xp = xp;
@@ -744,16 +885,16 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                             c0 += steps * col_step;
                         }
                         if run_fl != 0 {
-                            flush_lpf_h_u8(
-                                buf,
-                                row_base + run_xp,
-                                stride,
-                                run_len,
-                                mk(run_fl),
-                                ctx.simd,
-                            );
+                            emit_h(buf, row_base + run_xp, run_len, run_fl, ctx.simd);
                         }
-                        r0 += row_step;
+                        // AV1 TX blocks are aligned to `th`; when `yp` is a multiple of 8 and
+                        // every block covering row `r0` has `th >= 8`, row `r0 + row_step`
+                        // (`yp + 4`) lies strictly inside those blocks and has no H edges.
+                        r0 += if (yp & 7) == 0 && !any_h4 {
+                            row_step * 2
+                        } else {
+                            row_step
+                        };
                     }
                 }
                 continue;
