@@ -1276,3 +1276,239 @@ url = "https://raw.pixls.us/download/data/Nikon/Z%2030/_DSC0029.NEF"
 mirrors = [
   "https://raw.pixls.us/getfile.php/5813/nice/Nikon%20-%20Z%2030%20-%2014bit%2014bit%20compressed%20(Lossless)%20(3:2).NEF",
 ]
+
+[[assets]]
+asset_id = "real_s2_canon_r6_cr3"
+slice = "full"
+rel_path = "real/rawpixls_canon_r6_14bit_lossless_3408x2272.cr3"
+sha256 = "6156ee9cfd1a61e08719a8309095d05162891fd2adb8dd1505b31d4716dcee05"
+byte_len = 9815638
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "cr3"
+format_variant = "cr3_14bit_lossless_crx"
+bitstream_tier = "B"
+width = 3408
+height = 2272
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/getfile.php/4661/nice/Canon%20-%20EOS%20R6%20-%203:2.CR3"
+mirrors = []
+
+[[assets]]
+asset_id = "real_s2_canon_m50_craw_cr3"
+slice = "full"
+rel_path = "real/rawpixls_canon_m50_14bit_craw_v1_6000x4000.cr3"
+sha256 = "27a88fdae82516ba136e12c2cc9b934f25dbaaac24d64ab4e5517f8524463594"
+byte_len = 14851567
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "cr3"
+format_variant = "cr3_14bit_craw_v1_tiled"
+bitstream_tier = "B"
+width = 6000
+height = 4000
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/getfile.php/4656/nice/Canon%20-%20EOS%20M50%20-%203:2.CR3"
+mirrors = []
+
+[[assets]]
+asset_id = "real_s2_canon_r6m2_craw_dp_cr3"
+slice = "full"
+rel_path = "real/rawpixls_canon_r6m2_14bit_craw_v2_dp_3744x2496.cr3"
+sha256 = "deed19ea7b5178c70f64710c97bcdc9d21f6610c19b42a2310223e51034d4fc8"
+byte_len = 12092952
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "cr3"
+format_variant = "cr3_14bit_craw_v2_dualpixel"
+bitstream_tier = "B"
+width = 3744
+height = 2496
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Canon/EOS%20R6%20Mark%20II/canon-r6m2-img_0356-craw-dual-crop.cr3"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/6407/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3",
+]
+
+[[assets]]
+asset_id = "real_s2_olympus_em1m2_orf"
+slice = "full"
+rel_path = "real/rawpixls_olympus_em1m2_12bit_comp_5240x3912.orf"
+sha256 = "0b433019e5fa61548d7eb0eb7bb90894251542c056da72355202382696d0ceb8"
+byte_len = 17260285
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "orf"
+format_variant = "orf_12bit_compressed_v3"
+bitstream_tier = "B"
+width = 5240
+height = 3912
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Olympus/E-M1MarkII/Olympus_EM1mk2_Standard_20MP_ColorChecker.ORF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/1993/nice/Olympus%20-%20E-M1MarkII%20-%2016bit%20(4:3).ORF",
+]
+
+[[assets]]
+asset_id = "real_s2_om_system_om1_orf"
+slice = "full"
+rel_path = "real/rawpixls_om_system_om1_12bit_comp_5220x3912.orf"
+sha256 = "bf2eef6becc0851e48231617c3e2eac27a2cdb44c75b93035c561d837952c18b"
+byte_len = 21820729
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "orf"
+format_variant = "orf_12bit_compressed_v4"
+bitstream_tier = "B"
+width = 5220
+height = 3912
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/OM%20System/OM-1/OM_Systems_OM1_RAW_Image_20mpx_P1010025.ORF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/5283/nice/OM%20System%20-%20OM-1%20-%2016bit%20(4:3).ORF",
+]
+
+[[assets]]
+asset_id = "real_s2_panasonic_lx7_rw2"
+slice = "full"
+rel_path = "real/rawpixls_panasonic_lx7_12bit_v4_2736x2736.rw2"
+sha256 = "abefe8e2cc8b42820764990b4ba94858f8c032fb38a2b9305bcd0af4d74ba099"
+byte_len = 9702912
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "rw2"
+format_variant = "rw2_12bit_v4"
+bitstream_tier = "B"
+width = 2736
+height = 2736
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Panasonic/DMC-LX7/1-1.RW2"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/1771/nice/Panasonic%20-%20DMC-LX7%20-%201:1.RW2",
+]
+
+[[assets]]
+asset_id = "real_s2_panasonic_gh5s_rw2"
+slice = "full"
+rel_path = "real/rawpixls_panasonic_gh5s_14bit_v5_2752x2752.rw2"
+sha256 = "3fdf6ce5e14382801e8998e66b290b2f65d0c4fe4a199922742eb12c72fc8403"
+byte_len = 14750208
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "rw2"
+format_variant = "rw2_14bit_v5"
+bitstream_tier = "B"
+width = 2752
+height = 2752
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Panasonic/DC-GH5S/P1022092.RW2"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/2610/nice/Panasonic%20-%20DC-GH5S%20-%201:1.RW2",
+]
+
+[[assets]]
+asset_id = "real_s2_panasonic_s9_rw2"
+slice = "full"
+rel_path = "real/rawpixls_panasonic_s9_12bit_v8_6000x4000.rw2"
+sha256 = "290ad5b4e396cb241a59459b2613d2b0659a03ff654e5d5368b3376d35812e50"
+byte_len = 27680768
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "rw2"
+format_variant = "rw2_12bit_v8_tiled"
+bitstream_tier = "B"
+width = 6000
+height = 4000
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Panasonic/DC-S9/Panasonic_DC-S9_ISO200_3_2.RW2"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/7702/nice/Panasonic%20-%20DC-S9%20-%203:2.RW2",
+]
+
+[[assets]]
+asset_id = "real_s3_fuji_gfx50s_raf"
+slice = "full"
+rel_path = "real/rawpixls_fuji_gfx50s_14bit_bayer_8256x6192.raf"
+sha256 = "a7124d13910e0241a6b035154bc1fcdb7be4439371d043b1e1950a0251feb51e"
+byte_len = 50106976
+license = "CC0-1.0"
+size_class = "S3"
+format_family = "raf"
+format_variant = "raf_14bit_lossless_bayer"
+bitstream_tier = "B"
+width = 8256
+height = 6192
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Fujifilm/GFX%2050S/20170525_0037TEST.RAF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/1435/nice/Fujifilm%20-%20GFX%2050S%20-%2014bit%2014bit%20compressed%20(3:2).RAF",
+]
+
+[[assets]]
+asset_id = "real_s2_fuji_xs10_lossy_raf"
+slice = "full"
+rel_path = "real/rawpixls_fuji_xs10_14bit_lossy_6240x4160.raf"
+sha256 = "9419d1408ebf850395e5dd563beb96309466546252caf541466034c9cb7e9724"
+byte_len = 18675216
+license = "CC0-1.0"
+size_class = "S2"
+format_family = "raf"
+format_variant = "raf_14bit_lossy_xtrans"
+bitstream_tier = "B"
+width = 6240
+height = 4160
+channels = 1
+sample_type = "u16"
+layout = "cfa_mosaic"
+alpha_mode = "none"
+[assets.source]
+kind = "url"
+url = "https://raw.pixls.us/download/data/Fujifilm/X-S10/Fujifilm-X-S10-compressed.RAF"
+mirrors = [
+  "https://raw.pixls.us/getfile.php/4190/nice/Fujifilm%20-%20X-S10%20-%2014bit%2014bit%20compressed%20(3:2).RAF",
+]

@@ -120,71 +120,215 @@ fn med_predict(a: i32, b: i32, c: i32) -> i32 {
     }
 }
 
-fn encode_subband(
+const J_TABLE: [u8; 32] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13,
+    14, 15,
+];
+
+fn crx_pk(k: u32, u: u32) -> u32 {
+    let mut nk = k - u32::from(u < ((1u32 << k) >> 1));
+    let q = u >> k;
+    if q > 2 {
+        nk += 1;
+        if q > 5 {
+            nk += 1;
+        }
+    }
+    nk.min(15)
+}
+
+fn write_gr(w: &mut BitWriter, u: u32, k: u32, esc: u32, esc_bits: u32) {
+    let q = u >> k;
+    if q >= esc {
+        for _ in 0..esc {
+            w.write_bit(0);
+        }
+        w.write_bit(1);
+        w.write_bits(u, esc_bits);
+    } else {
+        for _ in 0..q {
+            w.write_bit(0);
+        }
+        w.write_bit(1);
+        if k > 0 {
+            w.write_bits(u & ((1u32 << k) - 1), k);
+        }
+    }
+}
+
+fn write_run(w: &mut BitWriter, run: usize, x: usize, pw: usize, sp: &mut usize) {
+    if run == 0 {
+        w.write_bit(0);
+        return;
+    }
+    w.write_bit(1);
+    let mut sent = 1usize;
+    while x + sent < pw {
+        let step = 1usize << J_TABLE[*sp];
+        if run - sent >= step {
+            w.write_bit(1);
+            sent += step;
+            if x + sent <= pw && *sp < 31 {
+                *sp += 1;
+            }
+            if x + sent >= pw {
+                break;
+            }
+        } else if x + run == pw {
+            w.write_bit(1);
+            break;
+        } else {
+            w.write_bit(0);
+            let jb = u32::from(J_TABLE[*sp]);
+            if jb > 0 {
+                w.write_bits((run - sent) as u32, jb);
+            }
+            if *sp > 0 {
+                *sp -= 1;
+            }
+            break;
+        }
+    }
+}
+
+fn encode_crx_ll_bits(
     coeffs: &[i32],
     bw: usize,
     bh: usize,
-    band_idx: u8,
-    use_med: bool,
-    q: u8,
+    init: i32,
+    use_rle: bool,
+    esc: u32,
+    esc_bits: u32,
 ) -> Vec<u8> {
-    let mut writer = BitWriter::new();
-    let init_k: u8 = 4;
-    let mut cnt: u64 = 4;
-    let mut acc: u64 = (1u64 << init_k) * cnt;
+    let mut w = BitWriter::new();
+    let (mut k, mut u, mut sp) = (0u32, 0u32, 0usize);
     for y in 0..bh {
-        for x in 0..bw {
-            let pred = if !use_med || (x == 0 && y == 0) {
-                0
-            } else if y == 0 {
-                coeffs[x - 1]
-            } else if x == 0 {
-                coeffs[(y - 1) * bw]
+        let r1 = &coeffs[y * bw..(y + 1) * bw];
+        let r0 = (y > 0).then(|| &coeffs[(y - 1) * bw..y * bw]);
+        let mut x = 0usize;
+        let mut eir = false;
+        while x < bw {
+            let (l, t, nw, ne) = if x == 0 {
+                let t0 = r0.map_or(init, |r| r[0]);
+                let ne0 = r0.filter(|_| bw > 1).map_or(t0, |r| r[1]);
+                (t0, t0, t0, ne0)
             } else {
-                med_predict(
-                    coeffs[y * bw + x - 1],
-                    coeffs[(y - 1) * bw + x],
-                    coeffs[(y - 1) * bw + x - 1],
-                )
+                let l = r1[x - 1];
+                match r0 {
+                    Some(r) => {
+                        let (t, nw) = (r[x], r[x - 1]);
+                        let ne = if x + 1 < bw { r[x + 1] } else { t };
+                        let td = (t - nw).unsigned_abs();
+                        k = crx_pk(k, (u + 2 * td) >> 1);
+                        (l, t, nw, ne)
+                    }
+                    None => {
+                        k = crx_pk(k, u);
+                        (l, init, init, init)
+                    }
+                }
             };
-            let u = zigzag_encode(coeffs[y * bw + x] - pred);
-            let mut k = 0u32;
-            while k < 15 && (cnt << k) < acc {
-                k += 1;
-            }
-            let quot = u >> k;
-            if quot >= 24 {
-                for _ in 0..24 {
-                    writer.write_bit(0);
+            let mut run = 0usize;
+            if use_rle && l == t && t == ne && x + 1 < bw {
+                while x + run < bw && r1[x + run] == l {
+                    run += 1;
                 }
-                writer.write_bits(u, 24);
+                write_run(&mut w, run, x, bw, &mut sp);
+            }
+            let pr = if run > 0 {
+                x += run;
+                if x >= bw {
+                    eir = true;
+                    break;
+                }
+                r0.map_or(init, |r| r[x])
             } else {
-                for _ in 0..quot {
-                    writer.write_bit(0);
-                }
-                writer.write_bit(1);
-                if k > 0 {
-                    writer.write_bits(u & ((1u32 << k) - 1), k);
-                }
-            }
-            acc += u64::from(u);
-            cnt += 1;
-            if cnt == 64 {
-                acc >>= 1;
-                cnt >>= 1;
-            }
+                med_predict(l, t, nw)
+            };
+            u = zigzag_encode(r1[x] - pr);
+            write_gr(&mut w, u, k, esc, esc_bits);
+            x += 1;
+        }
+        if !eir {
+            k = crx_pk(k, u);
         }
     }
-    let payload = writer.finish();
-    let mut out = Vec::with_capacity(12 + payload.len());
-    out.extend_from_slice(&0xFF03u16.to_be_bytes());
-    out.extend_from_slice(&8u16.to_be_bytes());
-    out.push(band_idx);
-    out.push(init_k);
-    out.extend_from_slice(&u16::from(q).to_be_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(&payload);
-    out
+    w.finish()
+}
+
+fn encode_crx_hp_bits(coeffs: &[i32], bw: usize, bh: usize) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    let (mut k, mut sp) = (0u32, 0usize);
+    let mut kt = vec![0u8; bw];
+    let mut kt1 = vec![0u8; bw];
+    for y in 0..bh {
+        let r1 = &coeffs[y * bw..(y + 1) * bw];
+        let r0 = (y > 0).then(|| &coeffs[(y - 1) * bw..y * bw]);
+        kt1.fill(0);
+        let mut x = 0usize;
+        while x < bw {
+            let (l, t, ne) = if x == 0 {
+                let t0 = r0.map_or(0, |r| r[0]);
+                let ne0 = r0.filter(|_| bw > 1).map_or(t0, |r| r[1]);
+                (t0, t0, ne0)
+            } else {
+                let l = r1[x - 1];
+                match r0 {
+                    Some(r) => (l, r[x], if x + 1 < bw { r[x + 1] } else { r[x] }),
+                    None => (l, 0, 0),
+                }
+            };
+            let in_rle = l == 0 && t == 0 && ne == 0 && x + 1 < bw;
+            if in_rle {
+                let mut run = 0usize;
+                while x + run < bw && r1[x + run] == 0 {
+                    run += 1;
+                }
+                write_run(&mut w, run, x, bw, &mut sp);
+                x += run;
+                if x >= bw {
+                    break;
+                }
+            }
+            let ur = zigzag_encode(r1[x]) - u32::from(in_rle);
+            write_gr(&mut w, ur, k, 41, 21);
+            k = crx_pk(k, ur);
+            if y > 0 && x + 1 < bw && u32::from(kt[x + 1]) >= k + 2 {
+                k += 1;
+            }
+            kt1[x] = k as u8;
+            x += 1;
+        }
+        std::mem::swap(&mut kt, &mut kt1);
+    }
+    w.finish()
+}
+
+fn push_band_hdr(
+    hdr: &mut Vec<u8>,
+    is_v2: bool,
+    band_idx: u8,
+    size: u32,
+    pad: u16,
+    q_param_or_base: u32,
+    q_mult: u32,
+) {
+    if is_v2 {
+        hdr.extend_from_slice(&0xFF13u16.to_be_bytes());
+        hdr.extend_from_slice(&16u16.to_be_bytes());
+        hdr.extend_from_slice(&size.to_be_bytes());
+        hdr.extend_from_slice(&((u32::from(band_idx) << 28) | q_mult).to_be_bytes());
+        hdr.extend_from_slice(&q_param_or_base.to_be_bytes());
+        hdr.extend_from_slice(&pad.to_be_bytes());
+        hdr.extend_from_slice(&0u16.to_be_bytes());
+    } else {
+        hdr.extend_from_slice(&0xFF03u16.to_be_bytes());
+        hdr.extend_from_slice(&8u16.to_be_bytes());
+        hdr.extend_from_slice(&size.to_be_bytes());
+        hdr.push((band_idx << 4) | (((q_param_or_base >> 5) & 0x0F) as u8));
+        hdr.push(((q_param_or_base & 0x1F) << 3) as u8);
+        hdr.extend_from_slice(&pad.to_be_bytes());
+    }
 }
 
 /// Forward 1D reversible LeGall 5/3 integer wavelet (exact inverse of `idwt_53_1d`).
@@ -214,86 +358,103 @@ fn fdwt_53_1d(src: &[i32]) -> (Vec<i32>, Vec<i32>) {
     (lo, hi)
 }
 
+/// Forward 2D LeGall 5/3 (vertical-then-horizontal, exact inverse of CRX's horiz-then-vert IDWT).
 fn fdwt_53_2d(src: &[i32], w: usize, h: usize) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
     let lw = w.div_ceil(2);
     let hw = w / 2;
     let lh = h.div_ceil(2);
     let hh = h / 2;
-    let mut l_cols = vec![0i32; lw * h];
-    let mut h_cols = vec![0i32; hw * h];
-    for y in 0..h {
-        let (lo, hi) = fdwt_53_1d(&src[y * w..(y + 1) * w]);
-        l_cols[y * lw..(y + 1) * lw].copy_from_slice(&lo);
-        h_cols[y * hw..(y + 1) * hw].copy_from_slice(&hi);
+    let mut lo_rows = vec![0i32; w * lh];
+    let mut hi_rows = vec![0i32; w * hh];
+    for x in 0..w {
+        let col: Vec<i32> = (0..h).map(|y| src[y * w + x]).collect();
+        let (lo, hi) = fdwt_53_1d(&col);
+        for (y, &v) in lo.iter().enumerate() {
+            lo_rows[y * w + x] = v;
+        }
+        for (y, &v) in hi.iter().enumerate() {
+            hi_rows[y * w + x] = v;
+        }
     }
     let mut ll = vec![0i32; lw * lh];
-    let mut lh_b = vec![0i32; lw * hh];
     let mut hl_b = vec![0i32; hw * lh];
+    let mut lh_b = vec![0i32; lw * hh];
     let mut hh_b = vec![0i32; hw * hh];
-    for x in 0..lw {
-        let col: Vec<i32> = (0..h).map(|y| l_cols[y * lw + x]).collect();
-        let (lo, hi) = fdwt_53_1d(&col);
-        for (y, &v) in lo.iter().enumerate() {
-            ll[y * lw + x] = v;
-        }
-        for (y, &v) in hi.iter().enumerate() {
-            lh_b[y * lw + x] = v;
-        }
+    for y in 0..lh {
+        let (lo, hi) = fdwt_53_1d(&lo_rows[y * w..(y + 1) * w]);
+        ll[y * lw..(y + 1) * lw].copy_from_slice(&lo);
+        hl_b[y * hw..(y + 1) * hw].copy_from_slice(&hi);
     }
-    for x in 0..hw {
-        let col: Vec<i32> = (0..h).map(|y| h_cols[y * hw + x]).collect();
-        let (lo, hi) = fdwt_53_1d(&col);
-        for (y, &v) in lo.iter().enumerate() {
-            hl_b[y * hw + x] = v;
-        }
-        for (y, &v) in hi.iter().enumerate() {
-            hh_b[y * hw + x] = v;
-        }
+    for y in 0..hh {
+        let (lo, hi) = fdwt_53_1d(&hi_rows[y * w..(y + 1) * w]);
+        lh_b[y * lw..(y + 1) * lw].copy_from_slice(&lo);
+        hh_b[y * hw..(y + 1) * hw].copy_from_slice(&hi);
     }
     (ll, hl_b, lh_b, hh_b)
 }
 
-fn encode_plane(plane: &[i32], pw: usize, ph: usize, levels: u8, plane_idx: u8, q: u8) -> Vec<u8> {
+fn encode_plane(
+    plane: &[i32],
+    (pw, ph): (usize, usize),
+    o: &Cr3Opts,
+    plane_idx: u8,
+) -> (Vec<u8>, Vec<u8>) {
+    let is_v2 = o.cmp1_version == 0x0200;
+    let init = 1i32 << (o.bps - 1);
     let mut cur = plane.to_vec();
     let (mut cw, mut ch) = (pw, ph);
     let mut details = Vec::new();
-    for _ in 0..levels {
+    for _ in 0..o.levels {
         let (ll, hl, lh, hh) = fdwt_53_2d(&cur, cw, ch);
         details.push((cw, ch, hl, lh, hh));
         cur = ll;
         cw = cw.div_ceil(2);
         ch = ch.div_ceil(2);
     }
-    let mut body = encode_subband(&cur, cw, ch, 0, true, q);
+    let mut band_hdrs = Vec::new();
+    let mut data = Vec::new();
+    let mut emit = |mut bits: Vec<u8>, bi: u8, q: u32| {
+        let pad = (8 - (bits.len() % 8)) % 8;
+        bits.resize(bits.len() + pad, 0);
+        push_band_hdr(
+            &mut band_hdrs,
+            is_v2,
+            bi,
+            bits.len() as u32,
+            pad as u16,
+            q,
+            0,
+        );
+        data.extend_from_slice(&bits);
+    };
+    let ll_q = if is_v2 {
+        1
+    } else if o.quant_value == 0 {
+        4 // q_param=4 -> q_step=1 (lossless)
+    } else {
+        u32::from(o.quant_value)
+    };
+    let hp_q = if is_v2 { 1 } else { 4 };
+    emit(
+        encode_crx_ll_bits(&cur, cw, ch, init, true, 41, 21),
+        0,
+        ll_q,
+    );
     let mut band_idx = 1u8;
     for (ow, oh, hl, lh, hh) in details.into_iter().rev() {
-        let lw = ow.div_ceil(2);
-        let hw = ow / 2;
-        let lhv = oh.div_ceil(2);
-        let hhv = oh / 2;
-        body.extend_from_slice(&encode_subband(&hl, hw, lhv, band_idx, false, 0));
-        body.extend_from_slice(&encode_subband(&lh, lw, hhv, band_idx + 1, false, 0));
-        body.extend_from_slice(&encode_subband(&hh, hw, hhv, band_idx + 2, false, 0));
+        let (lw, hw, lhv, hhv) = (ow.div_ceil(2), ow / 2, oh.div_ceil(2), oh / 2);
+        emit(encode_crx_hp_bits(&hl, hw, lhv), band_idx, hp_q);
+        emit(encode_crx_hp_bits(&lh, lw, hhv), band_idx + 1, hp_q);
+        emit(encode_crx_hp_bits(&hh, hw, hhv), band_idx + 2, hp_q);
         band_idx += 3;
     }
-    let mut out = Vec::with_capacity(12 + body.len());
-    out.extend_from_slice(&0xFF02u16.to_be_bytes());
-    out.extend_from_slice(&8u16.to_be_bytes());
-    out.push(plane_idx);
-    out.push(0);
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    out.extend_from_slice(&body);
-    out
-}
-
-fn bayer_slots(cfa: u8) -> (usize, usize, usize, usize) {
-    match cfa {
-        0 => (0, 1, 2, 3),
-        1 => (1, 0, 3, 2),
-        2 => (2, 0, 3, 1),
-        _ => (3, 1, 2, 0),
-    }
+    let mut hdr = Vec::with_capacity(12 + band_hdrs.len());
+    hdr.extend_from_slice(&(if is_v2 { 0xFF12u16 } else { 0xFF02u16 }).to_be_bytes());
+    hdr.extend_from_slice(&8u16.to_be_bytes());
+    hdr.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    hdr.extend_from_slice(&[(plane_idx << 4) | 0x08, 0, 0, 0]);
+    hdr.extend_from_slice(&band_hdrs);
+    (hdr, data)
 }
 
 #[derive(Clone)]
@@ -332,10 +493,10 @@ impl Default for Cr3Opts {
             bps: 14,
             n_planes: 4,
             cfa_layout: 0,
-            enc_type: 1,
+            enc_type: 0,
             levels: 2,
             cmp1_version: 0x0100,
-            craw_header_len: 94,
+            craw_header_len: 82,
             mdat_hdr_size: 0,
             use_co64: false,
             ctbo_only: false,
@@ -351,11 +512,22 @@ impl Default for Cr3Opts {
     }
 }
 
+fn crx_hdr_table_len(o: &Cr3Opts) -> u32 {
+    let is_v2 = o.cmp1_version == 0x0200;
+    let cols = o.width.div_ceil(o.tile_w.max(1));
+    let rows = o.height.div_ceil(o.tile_h.max(1));
+    let th = if is_v2 { 20u32 } else { 12 };
+    let bh = if is_v2 { 20u32 } else { 12 };
+    let nb = 1 + 3 * u32::from(o.levels);
+    cols * rows * (th + u32::from(o.n_planes) * (12 + nb * bh)) + u32::from(o.mdat_hdr_size)
+}
+
 fn encode_crx_payload(samples: &[u16], o: &Cr3Opts) -> Vec<u8> {
-    let mut out = vec![0u8; o.mdat_hdr_size as usize];
+    let is_v2 = o.cmp1_version == 0x0200;
+    let mut hdrs = Vec::new();
+    let mut data = Vec::new();
     let cols = o.width.div_ceil(o.tile_w);
     let rows = o.height.div_ceil(o.tile_h);
-    let (sr, sg1, sg2, sb) = bayer_slots(o.cfa_layout);
     let mut tile_idx = 0u16;
     for ty in 0..rows {
         for tx in 0..cols {
@@ -363,7 +535,8 @@ fn encode_crx_payload(samples: &[u16], o: &Cr3Opts) -> Vec<u8> {
             let y0 = (ty * o.tile_h) as usize;
             let tw = (o.width as usize - x0).min(o.tile_w as usize);
             let th = (o.height as usize - y0).min(o.tile_h as usize);
-            let mut tile_body = Vec::new();
+            let mut p_hdrs = Vec::new();
+            let mut t_data = Vec::new();
             if o.n_planes == 1 {
                 let mut p = Vec::with_capacity(tw * th);
                 for y in 0..th {
@@ -371,7 +544,9 @@ fn encode_crx_payload(samples: &[u16], o: &Cr3Opts) -> Vec<u8> {
                         p.push(i32::from(samples[(y0 + y) * o.width as usize + x0 + x]));
                     }
                 }
-                tile_body.extend_from_slice(&encode_plane(&p, tw, th, o.levels, 0, o.quant_value));
+                let (ph, pd) = encode_plane(&p, (tw, th), o, 0);
+                p_hdrs.extend_from_slice(&ph);
+                t_data.extend_from_slice(&pd);
             } else {
                 let (pw, ph) = (tw / 2, th / 2);
                 let mut planes = vec![vec![0i32; pw * ph]; 4];
@@ -379,57 +554,48 @@ fn encode_crx_payload(samples: &[u16], o: &Cr3Opts) -> Vec<u8> {
                     for px in 0..pw {
                         let r0 = (y0 + 2 * py) * o.width as usize + x0 + 2 * px;
                         let r1 = r0 + o.width as usize;
-                        let q = [
-                            i32::from(samples[r0]),
-                            i32::from(samples[r0 + 1]),
-                            i32::from(samples[r1]),
-                            i32::from(samples[r1 + 1]),
-                        ];
                         let i = py * pw + px;
-                        if o.enc_type == 1 {
-                            let (r, g1, g2, b) = (q[sr], q[sg1], q[sg2], q[sb]);
-                            let p1 = g2 - g1;
-                            let p0 = g1 + (p1 >> 1);
-                            let p2 = r - p0;
-                            let p3 = b - p0;
-                            planes[0][i] = p0;
-                            planes[1][i] = p1;
-                            planes[2][i] = p2;
-                            planes[3][i] = p3;
-                        } else {
-                            for c in 0..4 {
-                                planes[c][i] = q[c];
-                            }
-                        }
+                        planes[0][i] = i32::from(samples[r0]);
+                        planes[1][i] = i32::from(samples[r0 + 1]);
+                        planes[2][i] = i32::from(samples[r1]);
+                        planes[3][i] = i32::from(samples[r1 + 1]);
                     }
                 }
                 for (c, p) in planes.iter().enumerate() {
-                    tile_body.extend_from_slice(&encode_plane(
-                        p,
-                        pw,
-                        ph,
-                        o.levels,
-                        c as u8,
-                        o.quant_value,
-                    ));
+                    let (ph_b, pd) = encode_plane(p, (pw, ph), o, c as u8);
+                    p_hdrs.extend_from_slice(&ph_b);
+                    t_data.extend_from_slice(&pd);
                 }
             }
-            out.extend_from_slice(&0xFF01u16.to_be_bytes());
-            out.extend_from_slice(&8u16.to_be_bytes());
-            out.extend_from_slice(&tile_idx.to_be_bytes());
-            out.extend_from_slice(&0u16.to_be_bytes());
-            out.extend_from_slice(&(tile_body.len() as u32).to_be_bytes());
-            out.extend_from_slice(&tile_body);
+            hdrs.extend_from_slice(&(if is_v2 { 0xFF11u16 } else { 0xFF01u16 }).to_be_bytes());
+            hdrs.extend_from_slice(&(if is_v2 { 16u16 } else { 8u16 }).to_be_bytes());
+            hdrs.extend_from_slice(&(t_data.len() as u32).to_be_bytes());
+            hdrs.extend_from_slice(&tile_idx.to_be_bytes());
+            hdrs.extend_from_slice(&0u16.to_be_bytes());
+            if is_v2 {
+                hdrs.extend_from_slice(&[0u8; 8]); // qp_size=0, qp_pad=0, reserved=0
+            }
+            hdrs.extend_from_slice(&p_hdrs);
+            data.extend_from_slice(&t_data);
             tile_idx += 1;
         }
     }
-    out
+    hdrs.resize(hdrs.len() + o.mdat_hdr_size as usize, 0);
+    hdrs.extend_from_slice(&data);
+    hdrs
 }
 
 fn build_cmp1(o: &Cr3Opts) -> Vec<u8> {
-    let mut b = Vec::with_capacity(48);
+    let marker = if o.cmp1_version == 0x0200 {
+        0xFF10u16
+    } else {
+        0xFF00u16
+    };
+    let mut b = Vec::with_capacity(52);
+    b.extend_from_slice(&marker.to_be_bytes());
+    b.extend_from_slice(&48u16.to_be_bytes());
     b.extend_from_slice(&o.cmp1_version.to_be_bytes());
-    b.extend_from_slice(&32u16.to_be_bytes());
+    b.extend_from_slice(&0u16.to_be_bytes());
     b.extend_from_slice(&o.width.to_be_bytes());
     b.extend_from_slice(&o.height.to_be_bytes());
     b.extend_from_slice(&o.tile_w.to_be_bytes());
@@ -437,9 +603,12 @@ fn build_cmp1(o: &Cr3Opts) -> Vec<u8> {
     b.push(o.bps);
     b.push((o.n_planes << 4) | (o.cfa_layout & 0x0F));
     b.push((o.enc_type << 4) | (o.levels & 0x0F));
-    b.push(0xC0); // has_tile_cols | has_tile_rows
-    b.extend_from_slice(&u32::from(o.mdat_hdr_size).to_be_bytes());
+    b.push(0x00); // independent non-overlapping synthetic tiles
+    b.extend_from_slice(&crx_hdr_table_len(o).to_be_bytes());
     b.extend_from_slice(&0u32.to_be_bytes());
+    for _ in 0..4 {
+        b.extend_from_slice(&[1, 1, 0, 0]);
+    }
     bmff_box(b"CMP1", &b)
 }
 
@@ -601,10 +770,10 @@ fn cr3_lossless_roundtrip_matrix() {
     let cases = [
         // (w, h, tw, th, bps, n_planes, cfa, enc, levels, ver, craw_hdr)
         (2, 2, 2, 2, 8, 4, 0, 0, 0, 0x0100, 78),
-        (6, 6, 6, 6, 12, 4, 1, 1, 1, 0x0100, 94),
-        (10, 14, 10, 14, 14, 4, 2, 1, 2, 0x0200, 94),
-        (18, 22, 18, 22, 16, 4, 3, 1, 3, 0x0100, 94),
-        (22, 18, 8, 8, 14, 4, 0, 1, 3, 0x0200, 94), // multi-tile + partial edge tiles
+        (6, 6, 6, 6, 12, 4, 1, 0, 1, 0x0100, 82),
+        (10, 14, 10, 14, 14, 4, 2, 0, 2, 0x0200, 82),
+        (18, 22, 18, 22, 16, 4, 3, 0, 3, 0x0100, 94),
+        (22, 18, 8, 8, 14, 4, 0, 0, 3, 0x0200, 82), // multi-tile + partial edge tiles
         (16, 12, 8, 6, 16, 4, 1, 0, 2, 0x0100, 78),
         (7, 5, 4, 3, 12, 1, 0, 0, 3, 0x0100, 94), // odd 1-plane multi-tile
     ];
@@ -935,7 +1104,7 @@ fn cr3_malformed_and_unsupported_boundaries() {
     let quant = build_cr3(
         &samples,
         &Cr3Opts {
-            quant_value: 2,
+            quant_value: 40, // q_param >= 36 unsupported
             ..base_opts.clone()
         },
     );
@@ -1078,13 +1247,13 @@ fn cr3_malformed_and_unsupported_boundaries() {
     let mut bad_marker = good_payload.clone();
     bad_marker[1] = 0x99;
     let mut bad_tidx = good_payload.clone();
-    bad_tidx[5] = 1;
+    bad_tidx[9] = 1;
     let mut trailing = good_payload.clone();
     trailing.push(0);
     let mut trunc_band = good_payload.clone();
-    let new_len = (trunc_band.len() - 13) as u32;
+    let old_tsz = u32::from_be_bytes([trunc_band[4], trunc_band[5], trunc_band[6], trunc_band[7]]);
     trunc_band.pop();
-    trunc_band[8..12].copy_from_slice(&new_len.to_be_bytes());
+    trunc_band[4..8].copy_from_slice(&(old_tsz - 1).to_be_bytes());
     let mut oor_samples = samples.clone();
     oor_samples[0] = 5000; // exceeds 12-bit max 4095
     let oor_payload = encode_crx_payload(&oor_samples, &base_opts);
@@ -1141,8 +1310,8 @@ fn cr3_malformed_and_unsupported_boundaries() {
 
 #[test]
 fn cr3_wave2_hardening_tile_budget_cmt3_and_short_rice_band() {
-    // 1. decode_region subtracts compressed tile_size (and includes 8 * tile_h wavelet col scratch)
-    // from max_live_bytes.
+    // 1. decode_region accounts for compressed plane_size + plane dst + wavelet scratch
+    // under max_live_bytes.
     let opts = Cr3Opts {
         width: 16,
         height: 16,
@@ -1153,12 +1322,23 @@ fn cr3_wave2_hardening_tile_budget_cmt3_and_short_rice_band() {
     };
     let samples: Vec<u16> = (0..256).map(|i| ((i * 37) & 0x3fff) as u16).collect();
     let crx = encode_crx_payload(&samples, &opts);
-    let tile_size = u64::from(u32::from_be_bytes([crx[8], crx[9], crx[10], crx[11]]));
-    assert!(tile_size > 0);
+    let plane_hdr_stride = 12 + 4 * 12;
+    let max_plane_size = (0..4)
+        .map(|pi| {
+            let p = 12 + pi * plane_hdr_stride + 4;
+            u64::from(u32::from_be_bytes([
+                crx[p],
+                crx[p + 1],
+                crx[p + 2],
+                crx[p + 3],
+            ]))
+        })
+        .max()
+        .unwrap();
+    assert!(max_plane_size > 0);
     let bytes = build_cr3(&samples, &opts);
-    let px = 16u64 * 16;
-    let out_plus_scratch = px * 2 + px * 14 + 8 * 16;
-    // Exact out + scratch (omitting live compressed tile_bytes) must be rejected.
+    let (pw, ph) = (8u64, 8u64);
+    let out_plus_scratch = 16 * 16 * 2 + pw * ph * 2 + (pw + 4) * (ph + 4) * 8;
     let err = decode_camera_raw(
         &bytes,
         &ResourceBudget {
@@ -1166,17 +1346,16 @@ fn cr3_wave2_hardening_tile_budget_cmt3_and_short_rice_band() {
             ..ResourceBudget::default()
         },
     )
-    .expect_err("must reject when max_live_bytes omits live compressed tile_size");
+    .expect_err("must reject when max_live_bytes omits live compressed plane_size");
     assert!(
         matches!(err, ImgError::BudgetExceeded { .. }),
         "got {err:?}"
     );
-    // One byte short of out + scratch + tile_size must also fail; exact must succeed.
     assert!(
         decode_camera_raw(
             &bytes,
             &ResourceBudget {
-                max_live_bytes: out_plus_scratch + tile_size - 1,
+                max_live_bytes: out_plus_scratch + max_plane_size - 1,
                 ..ResourceBudget::default()
             },
         )
@@ -1185,7 +1364,7 @@ fn cr3_wave2_hardening_tile_budget_cmt3_and_short_rice_band() {
     let ok = decode_camera_raw(
         &bytes,
         &ResourceBudget {
-            max_live_bytes: out_plus_scratch + tile_size,
+            max_live_bytes: out_plus_scratch + max_plane_size,
             ..ResourceBudget::default()
         },
     )
@@ -1213,25 +1392,18 @@ fn cr3_wave2_hardening_tile_budget_cmt3_and_short_rice_band() {
     assert_eq!(dec_cmt3.metadata.model, None);
     assert_eq!(dec_cmt3.metadata.orientation, None);
 
-    // 3. decode_rice_band rejects payloads shorter than 1 bit per sample before allocating.
-    let mut band = Vec::new();
-    band.extend_from_slice(&0xFF03u16.to_be_bytes());
-    band.extend_from_slice(&8u16.to_be_bytes());
-    band.extend_from_slice(&[0, 0, 0, 1]); // band 0, k=0, quant=1
-    band.extend_from_slice(&1u32.to_be_bytes()); // 1 byte = 8 bits < 64 samples
-    band.push(0xFF);
-    let mut plane = Vec::new();
-    plane.extend_from_slice(&0xFF02u16.to_be_bytes());
-    plane.extend_from_slice(&8u16.to_be_bytes());
-    plane.extend_from_slice(&[0, 0, 0, 0]);
-    plane.extend_from_slice(&(band.len() as u32).to_be_bytes());
-    plane.extend_from_slice(&band);
+    // 3. Truncated 1-byte CRX subband for 8x8 fails cleanly with MalformedContainer.
     let mut tile = Vec::new();
     tile.extend_from_slice(&0xFF01u16.to_be_bytes());
     tile.extend_from_slice(&8u16.to_be_bytes());
+    tile.extend_from_slice(&1u32.to_be_bytes());
     tile.extend_from_slice(&[0, 0, 0, 0]);
-    tile.extend_from_slice(&(plane.len() as u32).to_be_bytes());
-    tile.extend_from_slice(&plane);
+    tile.extend_from_slice(&0xFF02u16.to_be_bytes());
+    tile.extend_from_slice(&8u16.to_be_bytes());
+    tile.extend_from_slice(&1u32.to_be_bytes());
+    tile.extend_from_slice(&[0x08, 0, 0, 0]);
+    push_band_hdr(&mut tile, false, 0, 1, 0, 4, 0);
+    tile.push(0xFF);
     let short_cr3 = build_cr3(
         &[0u16; 64],
         &Cr3Opts {
@@ -1249,7 +1421,181 @@ fn cr3_wave2_hardening_tile_budget_cmt3_and_short_rice_band() {
     let short_err = decode_camera_raw(&short_cr3, &ResourceBudget::default())
         .expect_err("1-byte subband for 64 samples must fail");
     assert!(
-        short_err.to_string().contains("1 bit per sample"),
-        "got {short_err}"
+        matches!(short_err, ImgError::MalformedContainer { .. }),
+        "got {short_err:?}"
     );
+}
+
+#[test]
+fn m19_cr3_dual_pixel_roi_parallel_and_to_dng() {
+    use libimg_raw::{
+        DngWriteOptions, RawBandTask, cr3_to_dng, cr3_to_dng_with_options,
+        decode_camera_raw_source_with_bands, decode_cr3_frame_source, decode_dng,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let budget = ResourceBudget::default();
+    let calls = AtomicUsize::new(0);
+    let scoped_exec = |bands: &mut [&mut [u16]], task: &RawBandTask<'_>| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = bands
+                .iter_mut()
+                .enumerate()
+                .map(|(i, b)| s.spawn(move || task(i, b)))
+                .collect();
+            for h in handles {
+                h.join().expect("band worker panicked")?;
+            }
+            Ok(())
+        })
+    };
+
+    // 1. Multi-tile CR3 (4x1 tiles of 32x32 = 128x32) in both CRX v1 (0x0100) and v2 (0x0200):
+    //    seekable ROI skips non-intersecting tiles, parallel band decode is bit-exact, and
+    //    cr3_to_dng / cr3_to_dng_with_options round-trip losslessly.
+    let (w, h) = (128u32, 32u32);
+    let samples = make_pattern(w, h, 14);
+    for (ver, levels) in [(0x0100u16, 0u8), (0x0100, 3), (0x0200, 0), (0x0200, 3)] {
+        let cr3 = build_cr3(
+            &samples,
+            &Cr3Opts {
+                width: w,
+                height: h,
+                tile_w: 32,
+                tile_h: 32,
+                bps: 14,
+                n_planes: 4,
+                levels,
+                cmp1_version: ver,
+                ..Cr3Opts::default()
+            },
+        );
+        let full_src = MeteredSource::new(SliceSource::new(&cr3));
+        let full = decode_camera_raw_source(&full_src, &budget).unwrap();
+        assert_eq!(full.mosaic.samples, samples, "ver={ver:#x} levels={levels}");
+        assert_eq!(full.metadata.frames, 1);
+
+        // Odd-origin ROI strictly inside tile 0 reads substantially fewer bytes than full decode.
+        let roi_src = MeteredSource::new(SliceSource::new(&cr3));
+        let (rx, ry, rw, rh) = (3u32, 5u32, 17u32, 11u32);
+        let roi = decode_camera_raw_roi_source(&roi_src, (rx, ry, rw, rh), &budget).unwrap();
+        assert_eq!(
+            roi.pattern().unwrap(),
+            shift_bayer_pattern(CfaPattern::Rggb, rx, ry).unwrap()
+        );
+        for y in 0..rh {
+            let s0 = ((ry + y) * w + rx) as usize;
+            let d0 = (y * rw) as usize;
+            assert_eq!(
+                &roi.samples[d0..d0 + rw as usize],
+                &samples[s0..s0 + rw as usize]
+            );
+        }
+        assert!(
+            roi_src.meter().bytes_read() < full_src.meter().bytes_read(),
+            "expected tile-skipping ROI ({} < {}) for ver={ver:#x} levels={levels}",
+            roi_src.meter().bytes_read(),
+            full_src.meter().bytes_read()
+        );
+
+        // Parallel band executor parity.
+        let before = calls.load(Ordering::Relaxed);
+        let par = decode_camera_raw_source_with_bands(
+            &SliceSource::new(&cr3),
+            &budget,
+            true,
+            4,
+            Some(&scoped_exec),
+        )
+        .unwrap();
+        assert_eq!(par.mosaic.samples, samples);
+        assert!(calls.load(Ordering::Relaxed) > before);
+
+        if levels == 3 {
+            let dng = cr3_to_dng(&cr3, &budget).unwrap();
+            let rt = decode_dng(&dng, &budget).unwrap();
+            assert_eq!(rt.mosaic.samples, samples);
+            let dng2 = cr3_to_dng_with_options(&cr3, &DngWriteOptions::default(), &budget).unwrap();
+            assert_eq!(decode_dng(&dng2, &budget).unwrap().mosaic.samples, samples);
+        }
+    }
+
+    // 2. Lossy C-RAW v1 quantized band (q_param = 10 -> q_step = 2) decodes cleanly and
+    //    cr3_to_dng rejects non-CR3 input.
+    let q_cr3 = build_cr3(
+        &make_pattern(32, 32, 14),
+        &Cr3Opts {
+            width: 32,
+            height: 32,
+            tile_w: 32,
+            tile_h: 32,
+            levels: 3,
+            quant_value: 10,
+            ..Cr3Opts::default()
+        },
+    );
+    let q_dec = decode_camera_raw(&q_cr3, &budget).unwrap();
+    assert_eq!((q_dec.mosaic.width(), q_dec.mosaic.height()), (32, 32));
+    assert!(cr3_to_dng(b"II*\x00\x08\x00\x00\x00", &budget).is_err());
+
+    // 3. DualPixel 2-track CR3: metadata.frames == 2, frame 0 and frame 1 decode distinctly,
+    //    frame 2 fails closed, and non-CR3 input returns UnsupportedFeature.
+    let dp_opts = Cr3Opts {
+        width: 16,
+        height: 16,
+        tile_w: 16,
+        tile_h: 16,
+        bps: 14,
+        n_planes: 4,
+        levels: 0,
+        cmp1_version: 0x0200,
+        ..Cr3Opts::default()
+    };
+    let s0 = make_pattern(16, 16, 14);
+    let s1: Vec<u16> = s0.iter().map(|&v| (v / 2) + 77).collect();
+    let p0 = encode_crx_payload(&s0, &dp_opts);
+    let p1 = encode_crx_payload(&s1, &dp_opts);
+    let ftyp = bmff_box(b"ftyp", b"crx \x00\x00\x00\x10crx isom");
+    let assemble_dp = |base: u64| {
+        let se = build_craw_entry(16, 16, 82, &build_cmp1(&dp_opts));
+        let mut moov = Vec::new();
+        moov.extend_from_slice(&build_trak(
+            3,
+            &se,
+            Some(base),
+            Some(p0.len() as u32),
+            false,
+        ));
+        moov.extend_from_slice(&build_trak(
+            5,
+            &se,
+            Some(base + p0.len() as u64),
+            Some(p1.len() as u32),
+            false,
+        ));
+        let mut out = ftyp.clone();
+        out.extend_from_slice(&bmff_box(b"moov", &moov));
+        let off = (out.len() + 8) as u64;
+        let mut mdat = Vec::with_capacity(p0.len() + p1.len());
+        mdat.extend_from_slice(&p0);
+        mdat.extend_from_slice(&p1);
+        out.extend_from_slice(&bmff_box(b"mdat", &mdat));
+        (out, off)
+    };
+    let (_, dp_off) = assemble_dp(0);
+    let (dp_cr3, dp_off2) = assemble_dp(dp_off);
+    assert_eq!(dp_off, dp_off2);
+
+    let f0 = decode_cr3_frame_source(&SliceSource::new(&dp_cr3), 0, &budget).unwrap();
+    let f1 = decode_cr3_frame_source(&SliceSource::new(&dp_cr3), 1, &budget).unwrap();
+    assert_eq!(f0.metadata.frames, 2);
+    assert_eq!(f1.metadata.frames, 2);
+    assert_eq!(f0.mosaic.samples, s0);
+    assert_eq!(f1.mosaic.samples, s1);
+    assert!(decode_cr3_frame_source(&SliceSource::new(&dp_cr3), 2, &budget).is_err());
+    assert!(matches!(
+        decode_cr3_frame_source(&SliceSource::new(b"II*\x00\x08\x00\x00\x00"), 0, &budget),
+        Err(ImgError::UnsupportedFeature { .. })
+    ));
 }

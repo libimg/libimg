@@ -65,6 +65,9 @@ pub(super) const TAG_COLOR_MATRIX_1: u16 = 50721;
 pub(super) const TAG_AS_SHOT_NEUTRAL: u16 = 50728;
 pub(super) const TAG_CALIBRATION_ILLUMINANT_1: u16 = 50778;
 pub(super) const TAG_ACTIVE_AREA: u16 = 50829;
+pub(super) const TAG_EXIF_COLOR_SPACE: u16 = 0xA001;
+pub(super) const TAG_EXIF_BODY_SERIAL: u16 = 0xA431;
+pub(super) const TAG_EXIF_LENS_SPEC: u16 = 0xA432;
 
 // Vendor-specific TIFF tag & compression identifiers.
 pub(super) const TAG_CR2_SLICE_INFO: u16 = 0xC640;
@@ -626,8 +629,8 @@ pub fn decode_camera_raw_source_with_simd<S: ByteSource + ?Sized>(
 }
 
 /// Decode a vendor camera RAW container from any [`ByteSource`] with explicit runtime SIMD opt-in
-/// and an optional bounded parallel band dispatcher for seekable multi-tile/multi-strip formats
-/// (currently Sony ARW).
+/// and an optional bounded parallel band dispatcher for seekable multi-tile/multi-strip/multi-plane
+/// formats (Canon CR3, Nikon NEF, Sony ARW, Olympus ORF, Panasonic RW2, and Fujifilm RAF).
 ///
 /// Active concurrency is clamped to `max_workers.max(1)` and to the number of concurrent chunk
 /// scratch buffers that fit inside `budget.max_live_bytes` alongside the output mosaic.
@@ -655,13 +658,61 @@ pub fn decode_camera_raw_source_with_bands<S: ByteSource + ?Sized>(
     };
     let mosaic = match plan.kind {
         RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Cr3(p) => cr3::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Cr3(p) => cr3::decode(src, &plan.metadata, p, budget, exec)?,
         RawPlanKind::Nef(p) => nef::decode(src, &plan.metadata, p, budget, exec)?,
         RawPlanKind::Arw(p) => arw::decode(src, &plan.metadata, p, budget, exec)?,
-        RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget, exec)?,
+        RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget, exec)?,
         RawPlanKind::Raf(p) => raf::decode(src, &plan.metadata, p, budget, exec)?,
     };
+    Ok(CameraRawImage {
+        metadata: plan.metadata,
+        mosaic,
+    })
+}
+
+/// Decode a specific full-resolution RAW frame from a Canon CR3 container (e.g. `frame_index = 0`
+/// for the primary combined A+B frame and `frame_index = 1` for the secondary DualPixel sub-frame
+/// when `metadata.frames == 2`).
+pub fn decode_cr3_frame_source<S: ByteSource + ?Sized>(
+    source: &S,
+    frame_index: u32,
+    budget: &ResourceBudget,
+) -> ImgResult<CameraRawImage> {
+    budget.validate()?;
+    let metered = MeteredSource::with_budget(RefByteSource(source), budget.clone());
+    let src: &dyn ByteSource = &metered;
+    if let Some(len) = src.len()
+        && len < 8
+    {
+        return Err(ImgError::malformed_bounds(
+            "camera RAW container smaller than 8-byte header",
+            Some(0),
+            8,
+            len,
+        ));
+    }
+    let mut hdr = [0u8; 8];
+    src.read_exact_at(0, &mut hdr)?;
+    if &hdr[4..8] != b"ftyp" {
+        return Err(ImgError::unsupported(
+            "decode_cr3_frame_source expected Canon CR3 input",
+            Some(0),
+        ));
+    }
+    let plan = cr3::inspect_frame(src, hdr, frame_index, budget)?;
+    let projected_reads = metered
+        .meter()
+        .bytes_read()
+        .saturating_add(plan.kind.remaining_payload_bytes());
+    budget.check_bytes_read(projected_reads)?;
+    let RawPlanKind::Cr3(p) = plan.kind else {
+        return Err(ImgError::unsupported(
+            "decode_cr3_frame_source expected Canon CR3 input",
+            Some(0),
+        ));
+    };
+    let mosaic = cr3::decode(src, &plan.metadata, p, budget, RawExec::SEQUENTIAL)?;
     Ok(CameraRawImage {
         metadata: plan.metadata,
         mosaic,
@@ -671,11 +722,11 @@ pub fn decode_camera_raw_source_with_bands<S: ByteSource + ?Sized>(
 /// Decode a spatial ROI `rect = (x, y, width, height)` from a vendor camera RAW
 /// [`ByteSource`], shifting the CFA pattern for odd offsets.
 ///
-/// For tiled Canon CR3 containers, only `0xFF01` tile headers up to the last
-/// intersecting tile and the payloads of tiles overlapping `rect` are read.
-/// For Sony ARW, Nikon NEF, and Fujifilm RAF containers, only tiles, strips, or
-/// (for raw unpacked/packed RAF) rows intersecting `rect` are read and decoded.
-/// Other vendor RAW formats decode under `budget` and crop to `rect`.
+/// For tiled Canon CR3 containers, only the compact `mdat` tile/plane/band header block and
+/// the payloads of tiles (and for single-level CRX, planes) overlapping `rect` are read.
+/// For Sony ARW, Nikon NEF, Olympus ORF, Panasonic RW2, and Fujifilm RAF containers, only tiles,
+/// strips, `0x4000` packets, or rows intersecting `rect` are read and decoded.
+/// Canon CR2 decodes under `budget` and crops to `rect`.
 pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
     source: &S,
     rect: (u32, u32, u32, u32),
@@ -707,35 +758,29 @@ pub fn decode_camera_raw_roi_source<S: ByteSource + ?Sized>(
     }
     let src: &dyn ByteSource = &metered;
     let already_read = metered.meter().bytes_read();
-    match plan.kind {
-        RawPlanKind::Cr3(p) => return cr3::decode_roi(src, &plan.metadata, &p, rect, budget),
-        RawPlanKind::Nef(p) => {
-            return nef::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
-        }
-        RawPlanKind::Arw(p) => {
-            return arw::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
-        }
-        RawPlanKind::Raf(p) => {
-            return raf::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
-        }
-        _ => {}
-    }
-
-    let projected_reads = already_read.saturating_add(plan.kind.remaining_payload_bytes());
-    budget.check_bytes_read(projected_reads)?;
     let full = match plan.kind {
-        RawPlanKind::Cr2(p) => cr2::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Cr3(p) => return cr3::decode_roi(src, &plan.metadata, &p, rect, budget),
+        RawPlanKind::Cr3(p) => {
+            return cr3::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
         RawPlanKind::Nef(p) => {
             return nef::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
         }
         RawPlanKind::Arw(p) => {
             return arw::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
         }
-        RawPlanKind::Orf(p) => orf::decode(src, &plan.metadata, p, budget)?,
-        RawPlanKind::Rw2(p) => rw2::decode(src, &plan.metadata, p, budget)?,
+        RawPlanKind::Orf(p) => {
+            return orf::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
+        RawPlanKind::Rw2(p) => {
+            return rw2::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
         RawPlanKind::Raf(p) => {
             return raf::decode_roi(src, &plan.metadata, &p, rect, already_read, budget);
+        }
+        RawPlanKind::Cr2(p) => {
+            let projected_reads = already_read.saturating_add(p.remaining_payload_bytes());
+            budget.check_bytes_read(projected_reads)?;
+            cr2::decode(src, &plan.metadata, p, budget)?
         }
     };
     let crop = CropRect {
@@ -1133,6 +1178,87 @@ pub fn nef_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
     vendor_raw_to_dng(src, CameraRawFormat::Nef, "nef_to_dng", "Nikon NEF", budget)
 }
 
+/// Decode a Canon CR3 container under `budget` and encode it as a lossless DNG 1.4/1.7 byte
+/// stream with explicit [`DngWriteOptions`].
+pub fn cr3_to_dng_with_options(
+    src: &[u8],
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng_with_options(
+        src,
+        CameraRawFormat::Cr3,
+        "cr3_to_dng",
+        "Canon CR3",
+        options,
+        budget,
+    )
+}
+
+/// Decode a Canon CR3 container under `budget` and encode it as a lossless LJPEG-92 DNG 1.4
+/// byte stream preserving its decoded mosaic and calibrated metadata.
+pub fn cr3_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng(src, CameraRawFormat::Cr3, "cr3_to_dng", "Canon CR3", budget)
+}
+
+/// Decode an Olympus / OM System ORF container under `budget` and encode it as a lossless
+/// DNG 1.4/1.7 byte stream with explicit [`DngWriteOptions`].
+pub fn orf_to_dng_with_options(
+    src: &[u8],
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng_with_options(
+        src,
+        CameraRawFormat::Orf,
+        "orf_to_dng",
+        "Olympus ORF",
+        options,
+        budget,
+    )
+}
+
+/// Decode an Olympus / OM System ORF container under `budget` and encode it as a lossless
+/// LJPEG-92 DNG 1.4 byte stream preserving its decoded mosaic and calibrated metadata.
+pub fn orf_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng(
+        src,
+        CameraRawFormat::Orf,
+        "orf_to_dng",
+        "Olympus ORF",
+        budget,
+    )
+}
+
+/// Decode a Panasonic RW2 container under `budget` and encode it as a lossless DNG 1.4/1.7 byte
+/// stream with explicit [`DngWriteOptions`].
+pub fn rw2_to_dng_with_options(
+    src: &[u8],
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng_with_options(
+        src,
+        CameraRawFormat::Rw2,
+        "rw2_to_dng",
+        "Panasonic RW2",
+        options,
+        budget,
+    )
+}
+
+/// Decode a Panasonic RW2 container under `budget` and encode it as a lossless LJPEG-92 DNG 1.4
+/// byte stream preserving its decoded mosaic and calibrated metadata.
+pub fn rw2_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+    vendor_raw_to_dng(
+        src,
+        CameraRawFormat::Rw2,
+        "rw2_to_dng",
+        "Panasonic RW2",
+        budget,
+    )
+}
+
 struct RawPlan {
     metadata: CameraRawMetadata,
     kind: RawPlanKind,
@@ -1202,7 +1328,7 @@ fn inspect_camera_raw_source(
 
     match (big_endian, version) {
         (false, 0x4F52 | 0x5352) | (true, 0x4F52) => {
-            orf::inspect(source, big_endian, first_ifd, budget)
+            orf::inspect(source, big_endian, version == 0x5352, first_ifd, budget)
         }
         (_, 0x0055) => rw2::inspect(source, big_endian, first_ifd, budget),
         (_, 42) => inspect_tiff42_raw(source, big_endian, first_ifd, budget),
@@ -1489,18 +1615,24 @@ impl<'a> MsbBitReader<'a> {
 
     #[inline]
     pub(super) fn refill(&mut self) {
-        if self.bits_left <= 32
-            && let Some(chunk) = self.data.get(self.pos..self.pos + 4)
-        {
-            let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            self.buf |= u64::from(word) << (32 - self.bits_left);
-            self.pos += 4;
-            self.bits_left += 32;
-        }
-        while self.bits_left <= 56 && self.pos < self.data.len() {
-            self.buf |= u64::from(self.data[self.pos]) << (56 - self.bits_left);
-            self.pos += 1;
-            self.bits_left += 8;
+        if self.bits_left <= 56 {
+            if let Some(chunk) = self.data.get(self.pos..self.pos + 8) {
+                let word = u64::from_be_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let take = (64 - self.bits_left) >> 3;
+                let added = take * 8;
+                let masked = word & (!0u64 << (64 - added));
+                self.buf |= masked >> self.bits_left;
+                self.pos += take as usize;
+                self.bits_left += added;
+                return;
+            }
+            while self.bits_left <= 56 && self.pos < self.data.len() {
+                self.buf |= u64::from(self.data[self.pos]) << (56 - self.bits_left);
+                self.pos += 1;
+                self.bits_left += 8;
+            }
         }
     }
 
@@ -1598,19 +1730,6 @@ impl<'a> MsbBitReader<'a> {
     #[inline]
     pub(super) fn remaining_bytes(&self) -> usize {
         self.data.len().saturating_sub(self.pos) + (self.bits_left as usize) / 8
-    }
-
-    /// Returns `true` when the remaining sub-byte buffered bits are all zero.
-    /// Callers must only invoke this once `remaining_bytes() == 0` (so `bits_left < 8`);
-    /// for multi-byte trailing zero padding, use [`Self::remaining_all_zero`].
-    #[inline]
-    pub(super) fn trailing_bits_zero(&self) -> bool {
-        debug_assert!(
-            self.bits_left < 8,
-            "trailing_bits_zero requires remaining_bytes() == 0 (bits_left={})",
-            self.bits_left
-        );
-        self.buf == 0
     }
 
     #[inline]
@@ -2744,6 +2863,157 @@ pub(super) fn read_bounded_ascii<S: ByteSource + ?Sized>(
     let raw = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
     let s = String::from_utf8_lossy(raw).trim().to_owned();
     Ok((!s.is_empty()).then_some(s))
+}
+
+/// Read an EXIF `LensSpecification` (`0xA432`) or compatible 4-entry `RATIONAL` quad
+/// `[min_focal_mm, max_focal_mm, max_ap_min, max_ap_max]`. Maps `0/0` (unknown/manual lens)
+/// to `0.0` while rejecting `n/0` (`n != 0`) and non-finite values.
+pub(super) fn read_exif_lens_spec<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+    tag_id: u16,
+    label: &str,
+) -> ImgResult<Option<[f32; 4]>> {
+    let Some(tag) = ifd.raw_tags.get(&tag_id) else {
+        return Ok(None);
+    };
+    if tag.field_type != TYPE_RATIONAL || tag.count != 4 {
+        return Ok(None);
+    }
+    let bytes = ctx.read_tag_bytes(tag)?;
+    if bytes.len() != 32 {
+        return Err(ImgError::malformed_bounds(
+            format!("{label} must be 32 bytes"),
+            None,
+            32,
+            bytes.len() as u64,
+        ));
+    }
+    let mut out = [0.0f32; 4];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let num = read_u32_from(&bytes[i * 8..i * 8 + 4], ctx.big_endian);
+        let den = read_u32_from(&bytes[i * 8 + 4..i * 8 + 8], ctx.big_endian);
+        if den == 0 {
+            if num == 0 {
+                *dst = 0.0;
+                continue;
+            }
+            return Err(ImgError::malformed(
+                format!("{label} RATIONAL has zero denominator"),
+                None,
+            ));
+        }
+        let v = (f64::from(num) / f64::from(den)) as f32;
+        if !v.is_finite() || v < 0.0 {
+            return Err(ImgError::malformed(
+                format!("{label} entry {v} is out of range"),
+                None,
+            ));
+        }
+        *dst = v;
+    }
+    Ok(Some(out))
+}
+
+const MAX_EMBEDDED_JPEG_MARKERS: usize = 32;
+const MAX_EMBEDDED_JPEG_FILL_BYTES: usize = 16;
+
+/// Scan the leading markers of an embedded JPEG preview for an `APP1` `Exif\0\0` TIFF payload
+/// without reading the compressed JPEG image body.
+pub(super) fn read_jpeg_app1_exif_tiff<S: ByteSource + ?Sized>(
+    source: &S,
+    jpeg_off: u64,
+    jpeg_len: u64,
+    is_prefix: bool,
+    total_meta_bytes: &mut u64,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<Vec<u8>>> {
+    if jpeg_len < 4 {
+        return Ok(None);
+    }
+    let Some(jpeg_end) = jpeg_off.checked_add(jpeg_len) else {
+        return Err(ImgError::overflow(
+            "embedded_jpeg_end",
+            Some(jpeg_off),
+            Some(jpeg_len),
+        ));
+    };
+    let read_opt = |off: u64, dst: &mut [u8]| -> ImgResult<bool> {
+        match source.read_exact_at(off, dst) {
+            Ok(()) => Ok(true),
+            Err(ImgError::IoError {
+                io_kind: IoErrorKind::UnexpectedEof,
+                ..
+            }) if is_prefix => Ok(false),
+            Err(err) => Err(err),
+        }
+    };
+
+    let mut soi = [0u8; 2];
+    if !read_opt(jpeg_off, &mut soi)? || soi != [0xFF, 0xD8] {
+        return Ok(None);
+    }
+    let mut pos = jpeg_off + 2;
+    for _ in 0..MAX_EMBEDDED_JPEG_MARKERS {
+        if pos + 2 > jpeg_end {
+            break;
+        }
+        let mut mk = [0u8; 2];
+        if !read_opt(pos, &mut mk)? || mk[0] != 0xFF {
+            break;
+        }
+        pos += 2;
+        let mut code = mk[1];
+        let mut fills = 0usize;
+        while code == 0xFF && fills < MAX_EMBEDDED_JPEG_FILL_BYTES && pos < jpeg_end {
+            let mut b = [0u8; 1];
+            if !read_opt(pos, &mut b)? {
+                return Ok(None);
+            }
+            code = b[0];
+            pos += 1;
+            fills += 1;
+        }
+        match code {
+            0x00 | 0xFF | 0xD9 | 0xDA | 0xC0..=0xC3 => break,
+            0x01 | 0xD0..=0xD8 => continue,
+            _ => {}
+        }
+        if pos + 2 > jpeg_end {
+            break;
+        }
+        let mut len_buf = [0u8; 2];
+        if !read_opt(pos, &mut len_buf)? {
+            break;
+        }
+        let seg_len = u64::from(u16::from_be_bytes(len_buf));
+        if seg_len < 2 || pos.saturating_add(seg_len) > jpeg_end {
+            break;
+        }
+        if code == 0xE1 && seg_len >= 16 {
+            let mut sig = [0u8; 6];
+            if !read_opt(pos + 2, &mut sig)? {
+                break;
+            }
+            if &sig == b"Exif\0\0" {
+                let tiff_len = seg_len - 8;
+                let next_meta = total_meta_bytes.saturating_add(tiff_len);
+                budget.check_metadata_bytes(next_meta)?;
+                let tiff_buf = match read_chunk_bytes(source, pos + 8, tiff_len, budget) {
+                    Ok(b) => b,
+                    Err(ImgError::IoError {
+                        io_kind: IoErrorKind::UnexpectedEof,
+                        ..
+                    }) if is_prefix => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                *total_meta_bytes = next_meta;
+                return Ok(Some(tiff_buf));
+            }
+        }
+        pos += seg_len;
+    }
+    Ok(None)
 }
 
 pub(super) fn read_active_area_ifd<S: ByteSource + ?Sized>(

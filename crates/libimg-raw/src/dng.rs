@@ -4202,11 +4202,11 @@ fn read_dng_masked_areas<S: ByteSource + ?Sized>(
     Ok(areas)
 }
 
-fn read_dng_crop_pair_f64<S: ByteSource + ?Sized>(
+fn read_dng_crop_pair_rational<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
     tag: &RawTagEntry,
     name: &str,
-) -> ImgResult<[f64; 2]> {
+) -> ImgResult<[(u32, u32); 2]> {
     if tag.count != 2 {
         return Err(ImgError::malformed_bounds(
             format!("{name} must have 2 entries"),
@@ -4225,7 +4225,7 @@ fn read_dng_crop_pair_f64<S: ByteSource + ?Sized>(
                 bytes.len() as u64,
             ));
         }
-        let mut out = [0.0_f64; 2];
+        let mut out = [(0u32, 1u32); 2];
         for (i, d) in out.iter_mut().enumerate() {
             let num = read_u32_from(&bytes[i * 8..i * 8 + 4], ctx.big_endian);
             let den = read_u32_from(&bytes[i * 8 + 4..i * 8 + 8], ctx.big_endian);
@@ -4235,14 +4235,7 @@ fn read_dng_crop_pair_f64<S: ByteSource + ?Sized>(
                     None,
                 ));
             }
-            let v = f64::from(num) / f64::from(den);
-            if !v.is_finite() || v < 0.0 || v > f64::from(u32::MAX) {
-                return Err(ImgError::malformed(
-                    format!("{name} entry {v} is out of range"),
-                    None,
-                ));
-            }
-            *d = v;
+            *d = (num, den);
         }
         Ok(out)
     } else {
@@ -4259,22 +4252,39 @@ fn read_dng_crop_pair_f64<S: ByteSource + ?Sized>(
             .map_err(|_| ImgError::malformed(format!("{name} overflows u32"), None))?;
         let b = u32::try_from(us[1])
             .map_err(|_| ImgError::malformed(format!("{name} overflows u32"), None))?;
-        Ok([f64::from(a), f64::from(b)])
+        Ok([(a, 1), (b, 1)])
     }
 }
 
-fn round_crop_axis(origin: f64, size: Option<f64>, limit: u32) -> (u32, u32) {
-    let mut o = origin.round() as u32;
+#[inline]
+fn rational_sum_exceeds(a: (u32, u32), b: (u32, u32), limit: u32) -> bool {
+    // Exact in u128: lhs < 2^65 and rhs < 2^96 for all u32 operands (denominators >= 1).
+    let lhs = u128::from(a.0) * u128::from(b.1) + u128::from(b.0) * u128::from(a.1);
+    let rhs = u128::from(limit) * u128::from(a.1) * u128::from(b.1);
+    lhs > rhs
+}
+
+#[inline]
+fn round_rational_half_up((num, den): (u32, u32)) -> u32 {
+    // Exact half-up rounding for non-negative u32/u32 (den >= 1); result <= u32::MAX
+    // when num / den <= u32::MAX (which always holds since den >= 1 implies num <= u32::MAX).
+    let q = u64::from(num) / u64::from(den);
+    let r = u64::from(num) % u64::from(den);
+    (q + u64::from(r * 2 >= u64::from(den))) as u32
+}
+
+fn round_crop_axis(origin: (u32, u32), size: Option<(u32, u32)>, limit: u32) -> (u32, u32) {
+    let mut o = round_rational_half_up(origin);
     let Some(sz) = size else {
         return (o, limit.saturating_sub(o));
     };
-    let mut s = sz.round() as u32;
+    let mut s = round_rational_half_up(sz);
     // Prevent independent half-up rounding of valid fractional RATIONALs (e.g. 0.5 + 7.5
     // on limit 8 -> 1 + 8 = 9) from overflowing `limit`, while keeping genuinely
     // out-of-bounds sums (origin + size > limit) intact so validation rejects them.
-    if origin + sz <= f64::from(limit) && o.checked_add(s).is_none_or(|end| end > limit) {
-        if o >= limit && sz > 0.0 {
-            o = origin.floor() as u32;
+    if !rational_sum_exceeds(origin, sz, limit) && o.checked_add(s).is_none_or(|end| end > limit) {
+        if o >= limit && sz.0 > 0 {
+            o = origin.0 / origin.1;
         }
         s = limit.saturating_sub(o);
     }
@@ -4295,28 +4305,34 @@ pub(crate) fn read_dng_default_crop<S: ByteSource + ?Sized>(
     }
     let [aa_t, aa_l, aa_b, aa_r] = active_area.unwrap_or([0, 0, height, width]);
     let (aa_w, aa_h) = (aa_r - aa_l, aa_b - aa_t);
-    let [ox_f, oy_f] = match origin_tag {
-        Some(t) => read_dng_crop_pair_f64(ctx, t, "DefaultCropOrigin (50719)")?,
-        None => [0.0, 0.0],
+    let [ox_r, oy_r] = match origin_tag {
+        Some(t) => read_dng_crop_pair_rational(ctx, t, "DefaultCropOrigin (50719)")?,
+        None => [(0, 1), (0, 1)],
     };
-    let size_f = match size_tag {
-        Some(t) => Some(read_dng_crop_pair_f64(ctx, t, "DefaultCropSize (50720)")?),
+    let size_r = match size_tag {
+        Some(t) => Some(read_dng_crop_pair_rational(
+            ctx,
+            t,
+            "DefaultCropSize (50720)",
+        )?),
         None => None,
     };
-    // Reject slightly out-of-bounds fractional RATIONALs (e.g. 0.0 + 8.4 on limit 8)
-    // before rounding can snap them back inside the active area.
-    let x_end_f = ox_f + size_f.map_or(0.0, |s| s[0]);
-    let y_end_f = oy_f + size_f.map_or(0.0, |s| s[1]);
-    if x_end_f > f64::from(aa_w) || y_end_f > f64::from(aa_h) {
+    // Reject slightly out-of-bounds fractional RATIONALs (e.g. 0.0 + 8.4 or 1-ULP
+    // excess past limit) via exact u128 arithmetic before rounding can snap them back
+    // inside the active area.
+    let sx_r = size_r.map_or((0, 1), |s| s[0]);
+    let sy_r = size_r.map_or((0, 1), |s| s[1]);
+    if rational_sum_exceeds(ox_r, sx_r, aa_w) || rational_sum_exceeds(oy_r, sy_r, aa_h) {
         return Err(ImgError::malformed(
             format!(
-                "DNG DefaultCrop fractional extent ({x_end_f}, {y_end_f}) exceeds active area {aa_w}x{aa_h}"
+                "DNG DefaultCrop fractional extent ({}/{} + {}/{}, {}/{} + {}/{}) exceeds active area {aa_w}x{aa_h}",
+                ox_r.0, ox_r.1, sx_r.0, sx_r.1, oy_r.0, oy_r.1, sy_r.0, sy_r.1
             ),
             None,
         ));
     }
-    let (ox, cw) = round_crop_axis(ox_f, size_f.map(|s| s[0]), aa_w);
-    let (oy, ch) = round_crop_axis(oy_f, size_f.map(|s| s[1]), aa_h);
+    let (ox, cw) = round_crop_axis(ox_r, size_r.map(|s| s[0]), aa_w);
+    let (oy, ch) = round_crop_axis(oy_r, size_r.map(|s| s[1]), aa_h);
     let crop = [ox, oy, cw, ch];
     validate_dng_default_crop(crop, active_area, width, height)?;
     Ok(Some(crop))

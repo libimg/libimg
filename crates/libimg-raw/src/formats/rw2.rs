@@ -5,35 +5,53 @@
 //!   Panasonic RAW IFD tags: `0x0002` (`SensorWidth`), `0x0003` (`SensorHeight`),
 //!   `0x0004..=0x0007` (`SensorTop/Left/Bottom/RightBorder`), `0x0009`
 //!   (`CFAPattern`: `1=RGGB, 2=GRBG, 3=GBRG, 4=BGGR`), `0x000A` (`BitsPerSample`),
-//!   `0x001C..=0x001E` (`BlackLevelRed/Green/Blue`), `0x0024..=0x0026`
-//!   (`WBRed/Green/BlueLevel`), `0x002D` (`RawFormat`), and `0x0118` (`RawDataOffset`,
-//!   falling back to `0x0111` `StripOffsets`).
+//!   `0x001C..=0x001E` (`BlackLevelRed/Green/Blue`, plus `+15` pedestal on `V4`),
+//!   `0x0024..=0x0026` (`WBRed/Green/BlueLevel`), `0x002D` (`RawFormat`),
+//!   `0x002E` (`JpgFromRaw` — reads only the APP1 EXIF header for `ColorSpace`,
+//!   `BodySerialNumber`, and `LensSpecification`, skipping the JPEG body),
+//!   `0x002F..=0x0032` (`CropTop/Left/Bottom/Right` mapped into `default_crop`),
+//!   and `0x0118` (`RawDataOffset`, falling back to `0x0111` `StripOffsets`).
 //! - Uncompressed / packed 12/14/16-bit (`RawFormat` absent or `1`).
-//! - `V4` (`RawFormat` `2 | 3 | 4`): 12-bit 14-pixel delta-packed stream read MSB-first
-//!   from byte-reversed 16-byte blocks (`byte_idx ^ 0x0F`).
-//! - `V5` (`RawFormat` `5`): 16-byte `u128` LE packets read MSB-first (after skipping
-//!   high pad bits): 10 × 12-bit pixels (`width % 10 == 0`, 8 pad bits) or
-//!   9 × 14-bit pixels (`width % 9 == 0`, 2 pad bits).
-//! - `V6` (`RawFormat` `6`): 14-bit 16-byte / 14-pixel delta-packed `u128` LE blocks
-//!   (`width % 14 == 0`): `p0` (14b), `p1` (14b), `sh0` (2b), `sh1` (2b) mapped to
-//!   `[0, 2, 4, 6]`, and 12 × 8-bit biased deltas (`d == 0` repeats predictor).
-//! - `V7` (`RawFormat` `7`): 14-bit 16-byte / 9-pixel LSB-first packed `u128` LE blocks
+//! - `V4` (`RawFormat` `2 | 3 | 4`): 12-bit 16-byte / 14-pixel delta-packed `u128` LE packets
+//!   (`width % 14 == 0`) read MSB-first inside `0x4000`-byte sections rotated at `0x1FF8`
+//!   (`chunk[0x1FF8..0x4000] ++ chunk[0..0x1FF8]`).
+//! - `V5` (`RawFormat` `5`): 16-byte `u128` LE packets read LSB-first inside `0x4000`-byte
+//!   sections rotated at `0x1FF8`: 10 × 12-bit pixels (`width % 10 == 0`) or 9 × 14-bit pixels
 //!   (`width % 9 == 0`).
-//! - `RawFormat` `8` (V8 2D-tiled) and other unknown formats return `UnsupportedFeature`.
+//! - `V6` (`RawFormat` `6`): 14-bit 16-byte / 11-pixel delta-packed `u128` LE packets
+//!   (`width % 11 == 0`): `p0` (14b), `p1` (14b), three groups of `(scale: 2b, 3 × delta: 10b)`,
+//!   4 low pad bits, and `-15` output pedestal matching `BlackLevel` tags.
+//! - `V7` (`RawFormat` `7`): 14-bit 16-byte / 9-pixel LSB-first packed `u128` LE packets
+//!   (`width % 9 == 0`).
+//! - `V8` (`RawFormat` `8`): 2D-tiled lossless 12/14/16-bit Huffman + 2×2 DPCM (`0x0040`
+//!   Huffman table sliced to `0..=bits`, `0x0044` tile offsets, `0x0045` tile `(x, y)` origins,
+//!   `0x0046` exact tile bit counts, `0x0047` tile widths, `0x0048` tile heights), decoded with
+//!   a bit-reversed-byte 64-bit MSB reader and 12-bit flat LUT (17-entry fallback for 13..=16-bit
+//!   codes) in `(0,0), (1,0), (0,1), (1,1)` quad order.
+//! - Seekable ROI ([`decode_roi`]) and bounded parallel row-band (`V4`–`V7`) / tile (`V8`)
+//!   decode via `RawExec`, decoding directly into the cropped output mosaic without allocating
+//!   a duplicate full-sensor buffer.
 
 use libimg_core::{
     BudgetKind, CfaPattern, ImgError, ImgResult, IoErrorKind, ResourceBudget, SeekTier,
 };
-use libimg_io::ByteSource;
+use libimg_io::container::parse_tiff_header;
+use libimg_io::{ByteSource, CycleGuard, SliceSource};
 
-use crate::dng::{TiffReaderCtx, read_chunk_bytes};
-use crate::unpack::{RawMosaicBuffer, RawPackFormat, bayer_channel_at, unpack_packed_rows};
+use crate::dng::{ParsedIfd, TiffReaderCtx, read_chunk_bytes};
+use crate::unpack::{
+    RawMosaicBuffer, RawPackFormat, bayer_channel_at, try_alloc_vec_filled, unpack_packed_rows,
+};
 
 use super::{
-    CameraRawFormat, CameraRawMetadata, ChunkBoundsSpec, CropRect, RawPlan, RawPlanKind,
-    TAG_BITS_PER_SAMPLE, TAG_CFA_PATTERN, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_STRIP_BYTE_COUNTS,
-    TAG_STRIP_OFFSETS, build_mosaic, check_dim_u64, check_mosaic_bytes, crop_samples,
-    read_cfa_pattern, read_common_meta, select_pack_format, shift_cfa_for_crop, validate_bit_depth,
+    CameraRawFormat, CameraRawMetadata, ChunkBoundsSpec, CropRect, DecodeCtx,
+    RATIO_CHECK_MIN_BYTES, RawExec, RawPlan, RawPlanKind, Region, TAG_BITS_PER_SAMPLE,
+    TAG_CFA_PATTERN, TAG_EXIF_BODY_SERIAL, TAG_EXIF_COLOR_SPACE, TAG_EXIF_IFD, TAG_EXIF_LENS_SPEC,
+    TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, alloc_px_count,
+    build_mosaic, check_dim_u64, check_mosaic_bytes, read_active_area_ifd, read_bounded_ascii,
+    read_cfa_pattern, read_common_meta, read_exif_lens_spec, read_jpeg_app1_exif_tiff,
+    read_partial_crop_ifd, select_pack_format, shift_cfa_for_crop, split_row_bands,
+    sum_byte_counts, validate_active_area, validate_bit_depth, validate_default_crop,
     validate_raw_chunk, walk_tiff_ifds, wb_rgb_gains_to_neutral,
 };
 
@@ -52,30 +70,116 @@ const TAG_RW2_WB_RED: u16 = 0x0024;
 const TAG_RW2_WB_GREEN: u16 = 0x0025;
 const TAG_RW2_WB_BLUE: u16 = 0x0026;
 const TAG_RW2_RAW_FORMAT: u16 = 0x002D;
+const TAG_RW2_JPG_FROM_RAW: u16 = 0x002E;
+const TAG_RW2_CROP_TOP: u16 = 0x002F;
+const TAG_RW2_CROP_LEFT: u16 = 0x0030;
+const TAG_RW2_CROP_BOTTOM: u16 = 0x0031;
+const TAG_RW2_CROP_RIGHT: u16 = 0x0032;
+const TAG_RW2_V8_HUFF: u16 = 0x0040;
+const TAG_RW2_V8_OFFSETS: u16 = 0x0044;
+const TAG_RW2_V8_ORIGINS: u16 = 0x0045;
+const TAG_RW2_V8_BIT_COUNTS: u16 = 0x0046;
+const TAG_RW2_V8_WIDTHS: u16 = 0x0047;
+const TAG_RW2_V8_HEIGHTS: u16 = 0x0048;
 const TAG_RW2_RAW_DATA_OFFSET: u16 = 0x0118;
+
+const RW2_SECTION_BYTES: usize = 0x4000;
+const RW2_SECTION_SPLIT: usize = 0x1FF8;
+const RW2_SECTION_TAIL: usize = RW2_SECTION_BYTES - RW2_SECTION_SPLIT; // 0x2008
+const RW2_V4_BLACK_PEDESTAL: f32 = 15.0;
+const RW2_V6_SAMPLE_PEDESTAL: i32 = 15;
+const RW2_V8_MAX_TILES: usize = 256;
+const RW2_V8_MAX_TAG_BYTES: u64 = 4096;
+const RW2_V8_LUT_BITS: u32 = 12;
+const RW2_V8_LUT_SIZE: usize = 1 << RW2_V8_LUT_BITS;
+const RW2_V8_MAX_SYMS: usize = 17;
+const MAX_RW2_SERIAL_BYTES: u64 = 128;
+/// Target input chunk size per parallel/sequential row band for V4–V7 (keeps RSS low and cache hot).
+const RW2_BAND_TARGET_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) struct Rw2Plan {
     sensor_w: u32,
-    sensor_h: u32,
-    crop: Option<CropRect>,
-    offset: u64,
-    byte_count: u64,
+    crop_left: u32,
+    crop_top: u32,
     encoding: Rw2Encoding,
 }
 
 impl Rw2Plan {
-    pub(super) const fn payload_bytes(&self) -> u64 {
-        self.byte_count
+    pub(super) fn payload_bytes(&self) -> u64 {
+        match &self.encoding {
+            Rw2Encoding::Packed { byte_count, .. } | Rw2Encoding::Packets { byte_count, .. } => {
+                *byte_count
+            }
+            Rw2Encoding::V8(v8) => sum_byte_counts(v8.tiles.iter().map(|t| t.byte_count)),
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Rw2Encoding {
-    Packed(RawPackFormat),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rw2PacketKind {
     V4,
     V5 { bits: u8 },
     V6,
     V7,
+}
+
+impl Rw2PacketKind {
+    const fn pixels_per_block(self) -> u32 {
+        match self {
+            Self::V4 => 14,
+            Self::V5 { bits: 12 } => 10,
+            Self::V5 { .. } | Self::V7 => 9,
+            Self::V6 => 11,
+        }
+    }
+
+    const fn is_rotated(self) -> bool {
+        matches!(self, Self::V4 | Self::V5 { .. })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rw2V8Tile {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    offset: u64,
+    bit_count: u64,
+    byte_count: u64,
+}
+
+struct Rw2V8Huff {
+    /// Entry `0` = miss (check `long` or invalid); otherwise `(len << 8) | sym` with `1 <= len <= 12`.
+    lut: Box<[u16; RW2_V8_LUT_SIZE]>,
+    /// `(len, code, sym)` for codes with `13 <= len <= 16`.
+    long: Vec<(u8, u16, u8)>,
+}
+
+struct Rw2V8Plan {
+    huff: Rw2V8Huff,
+    tiles: Vec<Rw2V8Tile>,
+}
+
+enum Rw2Encoding {
+    Packed {
+        offset: u64,
+        byte_count: u64,
+        pack: RawPackFormat,
+    },
+    Packets {
+        offset: u64,
+        byte_count: u64,
+        kind: Rw2PacketKind,
+    },
+    V8(Rw2V8Plan),
+}
+
+#[derive(Default)]
+struct Rw2ExifMeta {
+    serial_number: Option<String>,
+    color_space: Option<u16>,
+    lens_info: Option<[f32; 4]>,
 }
 
 pub(super) fn inspect<S: ByteSource + ?Sized>(
@@ -93,8 +197,8 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
         is_bigtiff: false,
         budget,
     };
-    let walk = walk_tiff_ifds(&ctx, first_ifd)?;
-    let ifd0 = walk.ifd0();
+    let mut walk = walk_tiff_ifds(&ctx, first_ifd)?;
+    let ifd0 = &walk.ifds[0].1;
 
     let w_raw = match ctx.optional_tag_u64(ifd0, TAG_RW2_SENSOR_WIDTH)? {
         Some(v) => v,
@@ -126,18 +230,339 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
     let bit_depth = validate_bit_depth(bps, "RW2")?;
     let bits = bit_depth.bits();
 
-    let crop = parse_borders(&ctx, ifd0, sensor_w, sensor_h)?;
-    let (out_w, out_h) = match crop {
-        Some(c) => (c.width, c.height),
-        None => (sensor_w, sensor_h),
+    let crop = parse_rect_tags(
+        &ctx,
+        ifd0,
+        [
+            TAG_RW2_TOP_BORDER,
+            TAG_RW2_LEFT_BORDER,
+            TAG_RW2_BOTTOM_BORDER,
+            TAG_RW2_RIGHT_BORDER,
+        ],
+        sensor_w,
+        sensor_h,
+        "sensor border crop",
+    )?;
+    let (crop_left, crop_top, out_w, out_h) = match crop {
+        Some(c) => (c.left, c.top, c.width, c.height),
+        None => (0, 0, sensor_w, sensor_h),
     };
-    if let Some(c) = crop
-        && (c.left != 0 || c.top != 0 || c.width != sensor_w || c.height != sensor_h)
-    {
-        let crop_bytes = check_mosaic_bytes(c.width, c.height, budget)?;
-        budget.check_alloc_bytes(sensor_raw_bytes.saturating_add(crop_bytes))?;
-    }
+    let out_bytes = check_mosaic_bytes(out_w, out_h, budget)?;
 
+    let (encoding, chunks_inspected) = match raw_fmt {
+        1 => {
+            let offset = read_rw2_data_offset(&ctx, ifd0)?;
+            let tag_bc = ctx
+                .optional_tag_u64(ifd0, TAG_STRIP_BYTE_COUNTS)?
+                .filter(|&v| v > 0);
+            let byte_count =
+                resolve_rw2_byte_count(offset, tag_bc, None, source_len, sensor_raw_bytes)?;
+            validate_raw_chunk(
+                offset,
+                byte_count,
+                &ChunkBoundsSpec {
+                    header_bytes: 8,
+                    source_len,
+                    expected_raw_bytes: sensor_raw_bytes,
+                    total_image_raw_bytes: sensor_raw_bytes,
+                    is_compressed: false,
+                },
+                budget,
+            )?;
+            let pack = select_pack_format(sensor_w, sensor_h, bits, big_endian, byte_count, false)?;
+            (
+                Rw2Encoding::Packed {
+                    offset,
+                    byte_count,
+                    pack,
+                },
+                1u32,
+            )
+        }
+        2..=7 => {
+            let kind = match raw_fmt {
+                2..=4 => {
+                    if bits != 12 {
+                        return Err(ImgError::unsupported(
+                            format!(
+                                "RW2 V4 (RawFormat={raw_fmt}) requires 12-bit samples, got {bits}-bit"
+                            ),
+                            None,
+                        ));
+                    }
+                    Rw2PacketKind::V4
+                }
+                5 => {
+                    if !matches!(bits, 12 | 14) {
+                        return Err(ImgError::unsupported(
+                            format!("RW2 V5 requires 12- or 14-bit samples, got {bits}-bit"),
+                            None,
+                        ));
+                    }
+                    Rw2PacketKind::V5 { bits }
+                }
+                6 => {
+                    if bits != 14 {
+                        return Err(ImgError::unsupported(
+                            format!("RW2 V6 requires 14-bit samples, got {bits}-bit"),
+                            None,
+                        ));
+                    }
+                    Rw2PacketKind::V6
+                }
+                _ => {
+                    if bits != 14 {
+                        return Err(ImgError::unsupported(
+                            format!("RW2 V7 requires 14-bit samples, got {bits}-bit"),
+                            None,
+                        ));
+                    }
+                    Rw2PacketKind::V7
+                }
+            };
+            let ppb = kind.pixels_per_block();
+            if !sensor_w.is_multiple_of(ppb) {
+                return Err(ImgError::malformed(
+                    format!("RW2 RawFormat={raw_fmt} width {sensor_w} must be a multiple of {ppb}"),
+                    None,
+                ));
+            }
+            let row_bytes = u64::from(sensor_w / ppb)
+                .checked_mul(16)
+                .ok_or_else(|| ImgError::overflow("rw2_row_bytes", None, None))?;
+            let logical_bytes = row_bytes
+                .checked_mul(u64::from(sensor_h))
+                .ok_or_else(|| ImgError::overflow("rw2_logical_bytes", None, None))?;
+            let required_bytes = if kind.is_rotated() {
+                logical_bytes
+                    .checked_next_multiple_of(RW2_SECTION_BYTES as u64)
+                    .ok_or_else(|| ImgError::overflow("rw2_section_bytes", None, None))?
+            } else {
+                logical_bytes
+            };
+            let offset = read_rw2_data_offset(&ctx, ifd0)?;
+            let tag_bc = ctx
+                .optional_tag_u64(ifd0, TAG_STRIP_BYTE_COUNTS)?
+                .filter(|&v| v > 0);
+            let avail = resolve_rw2_byte_count(
+                offset,
+                tag_bc,
+                Some(required_bytes),
+                source_len,
+                sensor_raw_bytes,
+            )?;
+            if avail < required_bytes {
+                return Err(ImgError::malformed_bounds(
+                    format!("RW2 RawFormat={raw_fmt} payload shorter than required packet bytes"),
+                    Some(offset),
+                    required_bytes,
+                    avail,
+                ));
+            }
+            validate_raw_chunk(
+                offset,
+                required_bytes,
+                &ChunkBoundsSpec {
+                    header_bytes: 8,
+                    source_len,
+                    expected_raw_bytes: sensor_raw_bytes,
+                    total_image_raw_bytes: sensor_raw_bytes,
+                    is_compressed: false,
+                },
+                budget,
+            )?;
+            (
+                Rw2Encoding::Packets {
+                    offset,
+                    byte_count: required_bytes,
+                    kind,
+                },
+                1u32,
+            )
+        }
+        8 => {
+            if !matches!(bits, 12 | 14 | 16) {
+                return Err(ImgError::unsupported(
+                    format!("RW2 V8 requires 12-, 14-, or 16-bit samples, got {bits}-bit"),
+                    None,
+                ));
+            }
+            let v8 = parse_v8_plan(&ctx, ifd0, sensor_w, sensor_h, bits, sensor_raw_bytes)?;
+            let n = u32::try_from(v8.tiles.len()).unwrap_or(u32::MAX);
+            (Rw2Encoding::V8(v8), n)
+        }
+        other => {
+            return Err(ImgError::unsupported(
+                format!("unsupported Panasonic RW2 RawFormat {other}"),
+                None,
+            ));
+        }
+    };
+
+    let (base_cfa, base_xtrans) = if ifd0.raw_tags.contains_key(&TAG_CFA_PATTERN) {
+        read_cfa_pattern(&ctx, ifd0, ifd0, false)?
+    } else if let Some(code) = ctx.optional_tag_u64(ifd0, TAG_RW2_CFA_PATTERN)? {
+        let cfa = match code {
+            1 => CfaPattern::Rggb,
+            2 => CfaPattern::Grbg,
+            3 => CfaPattern::Gbrg,
+            4 => CfaPattern::Bggr,
+            other => {
+                return Err(ImgError::unsupported(
+                    format!("unsupported Panasonic RW2 CFAPattern code {other}"),
+                    None,
+                ));
+            }
+        };
+        (cfa, None)
+    } else {
+        (CfaPattern::Rggb, None)
+    };
+
+    let (cfa_pattern, xtrans_pattern) = match crop {
+        Some(c) => shift_cfa_for_crop(base_cfa, base_xtrans, c)?,
+        None => (base_cfa, base_xtrans),
+    };
+
+    let common = read_common_meta(&ctx, ifd0, ifd0)?;
+    let black_level = match common.black_level {
+        Some(bl) => Some(bl),
+        None => {
+            if let (Some(r), Some(g), Some(b)) = (
+                ctx.optional_tag_u64(ifd0, TAG_RW2_BLACK_RED)?,
+                ctx.optional_tag_u64(ifd0, TAG_RW2_BLACK_GREEN)?,
+                ctx.optional_tag_u64(ifd0, TAG_RW2_BLACK_BLUE)?,
+            ) {
+                let ped = if matches!(raw_fmt, 2..=4) {
+                    RW2_V4_BLACK_PEDESTAL
+                } else {
+                    0.0
+                };
+                let rgb = [r as f32 + ped, g as f32 + ped, b as f32 + ped];
+                if xtrans_pattern.is_none() {
+                    Some([
+                        rgb[bayer_channel_at(cfa_pattern, 0, 0)?.rgb_index()],
+                        rgb[bayer_channel_at(cfa_pattern, 1, 0)?.rgb_index()],
+                        rgb[bayer_channel_at(cfa_pattern, 0, 1)?.rgb_index()],
+                        rgb[bayer_channel_at(cfa_pattern, 1, 1)?.rgb_index()],
+                    ])
+                } else {
+                    Some([rgb[0], rgb[1], rgb[1], rgb[2]])
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let as_shot_neutral = match common.as_shot_neutral {
+        Some(wb) => Some(wb),
+        None => {
+            if let (Some(r), Some(g), Some(b)) = (
+                ctx.optional_tag_u64(ifd0, TAG_RW2_WB_RED)?,
+                ctx.optional_tag_u64(ifd0, TAG_RW2_WB_GREEN)?,
+                ctx.optional_tag_u64(ifd0, TAG_RW2_WB_BLUE)?,
+            ) {
+                wb_rgb_gains_to_neutral(r as f32, g as f32, b as f32)
+            } else {
+                None
+            }
+        }
+    };
+
+    let vendor_crop = parse_rect_tags(
+        &ctx,
+        ifd0,
+        [
+            TAG_RW2_CROP_TOP,
+            TAG_RW2_CROP_LEFT,
+            TAG_RW2_CROP_BOTTOM,
+            TAG_RW2_CROP_RIGHT,
+        ],
+        sensor_w,
+        sensor_h,
+        "aspect crop (0x002F..0x0032)",
+    )?
+    .and_then(|vc| {
+        let vr = vc.left + vc.width;
+        let vb = vc.top + vc.height;
+        if vc.left >= crop_left
+            && vc.top >= crop_top
+            && vr <= crop_left + out_w
+            && vb <= crop_top + out_h
+        {
+            Some([vc.left - crop_left, vc.top - crop_top, vc.width, vc.height])
+        } else {
+            None
+        }
+    });
+    let active_area = validate_active_area(
+        read_active_area_ifd(&ctx, ifd0, "RW2")?,
+        out_w,
+        out_h,
+        "RW2",
+    )?;
+    let dng_crop = read_partial_crop_ifd(&ctx, ifd0, "RW2")?;
+    let default_crop = validate_default_crop(
+        dng_crop,
+        vendor_crop,
+        active_area,
+        (out_w, out_h),
+        "RW2",
+        "Panasonic crop",
+    )?;
+
+    let exif = read_rw2_jpeg_exif(
+        &ctx,
+        ifd0,
+        &mut walk.total_entries,
+        &mut walk.metadata_bytes,
+    )?;
+
+    let metadata = CameraRawMetadata {
+        format: CameraRawFormat::Rw2,
+        width: out_w,
+        height: out_h,
+        bit_depth,
+        cfa_pattern,
+        xtrans_pattern,
+        compression: u32::try_from(raw_fmt).unwrap_or(u32::MAX),
+        make: common.make,
+        model: common.model,
+        unique_camera_model: common.unique_camera_model,
+        orientation: common.orientation,
+        black_level,
+        white_level: common.white_level,
+        as_shot_neutral,
+        color_matrix_1: common.color_matrix_1,
+        calibration_illuminant1: common.calibration_illuminant1,
+        active_area,
+        default_crop,
+        serial_number: exif.serial_number,
+        color_space: exif.color_space,
+        lens_info: exif.lens_info,
+        contrast_curve: None,
+        dynamic_range: None,
+        estimated_live_bytes: out_bytes,
+        metadata_bytes: walk.metadata_bytes,
+        frames: walk.frames,
+        chunks_inspected,
+    };
+
+    Ok(RawPlan {
+        metadata,
+        kind: RawPlanKind::Rw2(Rw2Plan {
+            sensor_w,
+            crop_left,
+            crop_top,
+            encoding,
+        }),
+    })
+}
+
+fn read_rw2_data_offset<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd0: &ParsedIfd,
+) -> ImgResult<u64> {
     let offset = match ctx.optional_tag_u64(ifd0, TAG_RW2_RAW_DATA_OFFSET)? {
         Some(v) => v,
         None => ctx
@@ -157,285 +582,47 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
             offset,
         ));
     }
-
-    let fixed_min_bytes = match raw_fmt {
-        1 => None,
-        2..=4 => {
-            if bits != 12 {
-                return Err(ImgError::unsupported(
-                    format!("RW2 V4 (RawFormat={raw_fmt}) requires 12-bit samples, got {bits}-bit"),
-                    None,
-                ));
-            }
-            None
-        }
-        5 => {
-            let ppb = match bits {
-                12 => 10u32,
-                14 => 9u32,
-                _ => {
-                    return Err(ImgError::unsupported(
-                        format!("RW2 V5 requires 12-bit or 14-bit samples, got {bits}-bit"),
-                        None,
-                    ));
-                }
-            };
-            if !sensor_w.is_multiple_of(ppb) {
-                return Err(ImgError::malformed(
-                    format!(
-                        "RW2 V5 {bits}-bit SensorWidth ({sensor_w}) must be a multiple of {ppb}"
-                    ),
-                    None,
-                ));
-            }
-            let row_bytes = u64::from(sensor_w / ppb)
-                .checked_mul(16)
-                .ok_or_else(|| ImgError::overflow("rw2_v5_row_bytes", None, None))?;
-            Some(
-                row_bytes
-                    .checked_mul(u64::from(sensor_h))
-                    .ok_or_else(|| ImgError::overflow("rw2_v5_bytes", None, None))?,
-            )
-        }
-        6 => {
-            if bits != 14 {
-                return Err(ImgError::unsupported(
-                    format!("RW2 V6 requires 14-bit samples, got {bits}-bit"),
-                    None,
-                ));
-            }
-            if !sensor_w.is_multiple_of(14) {
-                return Err(ImgError::malformed(
-                    format!("RW2 V6 SensorWidth ({sensor_w}) must be a multiple of 14"),
-                    None,
-                ));
-            }
-            let row_bytes = u64::from(sensor_w / 14)
-                .checked_mul(16)
-                .ok_or_else(|| ImgError::overflow("rw2_v6_row_bytes", None, None))?;
-            Some(
-                row_bytes
-                    .checked_mul(u64::from(sensor_h))
-                    .ok_or_else(|| ImgError::overflow("rw2_v6_bytes", None, None))?,
-            )
-        }
-        7 => {
-            if bits != 14 {
-                return Err(ImgError::unsupported(
-                    format!("RW2 V7 requires 14-bit samples, got {bits}-bit"),
-                    None,
-                ));
-            }
-            if !sensor_w.is_multiple_of(9) {
-                return Err(ImgError::malformed(
-                    format!("RW2 V7 SensorWidth ({sensor_w}) must be a multiple of 9"),
-                    None,
-                ));
-            }
-            let row_bytes = u64::from(sensor_w / 9)
-                .checked_mul(16)
-                .ok_or_else(|| ImgError::overflow("rw2_v7_row_bytes", None, None))?;
-            Some(
-                row_bytes
-                    .checked_mul(u64::from(sensor_h))
-                    .ok_or_else(|| ImgError::overflow("rw2_v7_bytes", None, None))?,
-            )
-        }
-        other => {
-            return Err(ImgError::unsupported(
-                format!("unsupported Panasonic RW2 RawFormat {other}"),
-                None,
-            ));
-        }
-    };
-
-    let byte_count = match ctx.optional_tag_u64(ifd0, TAG_STRIP_BYTE_COUNTS)? {
-        Some(v) => v,
-        None => match (fixed_min_bytes, source_len) {
-            (Some(req), _) => req,
-            (None, Some(total)) => {
-                if offset >= total {
-                    return Err(ImgError::malformed_bounds(
-                        "RW2 raw data offset at or past end of container",
-                        Some(offset),
-                        total,
-                        offset,
-                    ));
-                }
-                total - offset
-            }
-            (None, None) => {
-                return Err(ImgError::IoError {
-                    io_kind: IoErrorKind::UnexpectedEof,
-                    message: "RW2 stream length unknown without StripByteCounts".to_owned(),
-                    offset: Some(offset),
-                });
-            }
-        },
-    };
-
-    let is_compressed = matches!(raw_fmt, 2..=4 | 6);
-    validate_raw_chunk(
-        offset,
-        byte_count,
-        &ChunkBoundsSpec {
-            header_bytes: 8,
-            source_len,
-            expected_raw_bytes: sensor_raw_bytes,
-            total_image_raw_bytes: sensor_raw_bytes,
-            is_compressed,
-        },
-        budget,
-    )?;
-
-    if let Some(req) = fixed_min_bytes
-        && byte_count < req
-    {
-        return Err(ImgError::malformed_bounds(
-            format!("truncated RW2 RawFormat {raw_fmt} payload"),
-            Some(offset),
-            req,
-            byte_count,
-        ));
-    }
-
-    let encoding = match raw_fmt {
-        1 => Rw2Encoding::Packed(select_pack_format(
-            sensor_w, sensor_h, bits, big_endian, byte_count, false,
-        )?),
-        2..=4 => {
-            if byte_count < 16 {
-                return Err(ImgError::malformed_bounds(
-                    "RW2 V4 payload smaller than one 16-byte packet",
-                    Some(offset),
-                    16,
-                    byte_count,
-                ));
-            }
-            Rw2Encoding::V4
-        }
-        5 => Rw2Encoding::V5 { bits },
-        6 => Rw2Encoding::V6,
-        7 => Rw2Encoding::V7,
-        other => {
-            return Err(ImgError::unsupported(
-                format!("unsupported Panasonic RW2 RawFormat {other}"),
-                None,
-            ));
-        }
-    };
-
-    let base_cfa = if ifd0.raw_tags.contains_key(&TAG_CFA_PATTERN) {
-        read_cfa_pattern(&ctx, ifd0, ifd0, false)?.0
-    } else if let Some(code) = ctx.optional_tag_u64(ifd0, TAG_RW2_CFA_PATTERN)? {
-        match code {
-            1 => CfaPattern::Rggb,
-            2 => CfaPattern::Grbg,
-            3 => CfaPattern::Gbrg,
-            4 => CfaPattern::Bggr,
-            other => {
-                return Err(ImgError::unsupported(
-                    format!("unsupported RW2 CFAPattern code {other}"),
-                    None,
-                ));
-            }
-        }
-    } else {
-        CfaPattern::Rggb
-    };
-    let cfa_pattern = match crop {
-        Some(c) => shift_cfa_for_crop(base_cfa, None, c)?.0,
-        None => base_cfa,
-    };
-
-    let common = read_common_meta(&ctx, ifd0, ifd0)?;
-    // Embedded TIFF/DNG 50714/50717 black/white-level quads follow DNG's
-    // ActiveArea-anchored convention (relative to the cropped/shifted CFA origin),
-    // matching RW2's per-channel 0x001C..=0x001E mapping via shifted `cfa_pattern`.
-    let black_level = match common.black_level {
-        Some(v) => Some(v),
-        None => match (
-            ctx.optional_tag_u64(ifd0, TAG_RW2_BLACK_RED)?,
-            ctx.optional_tag_u64(ifd0, TAG_RW2_BLACK_GREEN)?,
-            ctx.optional_tag_u64(ifd0, TAG_RW2_BLACK_BLUE)?,
-        ) {
-            (Some(r), Some(g), Some(b)) => {
-                let rgb = [r as f32, g as f32, b as f32];
-                Some([
-                    rgb[bayer_channel_at(cfa_pattern, 0, 0)?.rgb_index()],
-                    rgb[bayer_channel_at(cfa_pattern, 1, 0)?.rgb_index()],
-                    rgb[bayer_channel_at(cfa_pattern, 0, 1)?.rgb_index()],
-                    rgb[bayer_channel_at(cfa_pattern, 1, 1)?.rgb_index()],
-                ])
-            }
-            _ => None,
-        },
-    };
-    let as_shot_neutral = match common.as_shot_neutral {
-        Some(v) => Some(v),
-        None => match (
-            ctx.optional_tag_u64(ifd0, TAG_RW2_WB_RED)?,
-            ctx.optional_tag_u64(ifd0, TAG_RW2_WB_GREEN)?,
-            ctx.optional_tag_u64(ifd0, TAG_RW2_WB_BLUE)?,
-        ) {
-            (Some(r), Some(g), Some(b)) => wb_rgb_gains_to_neutral(r as f32, g as f32, b as f32),
-            _ => None,
-        },
-    };
-
-    let metadata = CameraRawMetadata {
-        format: CameraRawFormat::Rw2,
-        width: out_w,
-        height: out_h,
-        bit_depth,
-        cfa_pattern,
-        xtrans_pattern: None,
-        compression: raw_fmt as u32,
-        make: common.make,
-        model: common.model,
-        unique_camera_model: common.unique_camera_model,
-        orientation: common.orientation,
-        black_level,
-        white_level: common.white_level,
-        as_shot_neutral,
-        color_matrix_1: common.color_matrix_1,
-        calibration_illuminant1: common.calibration_illuminant1,
-        active_area: None,
-        default_crop: None,
-        serial_number: None,
-        color_space: None,
-        lens_info: None,
-        contrast_curve: None,
-        dynamic_range: None,
-        estimated_live_bytes: sensor_raw_bytes,
-        metadata_bytes: walk.metadata_bytes,
-        frames: walk.frames,
-        chunks_inspected: 1,
-    };
-    Ok(RawPlan {
-        metadata,
-        kind: RawPlanKind::Rw2(Rw2Plan {
-            sensor_w,
-            sensor_h,
-            crop,
-            offset,
-            byte_count,
-            encoding,
-        }),
-    })
+    Ok(offset)
 }
 
-fn parse_borders<S: ByteSource + ?Sized>(
+fn resolve_rw2_byte_count(
+    offset: u64,
+    tag_bc: Option<u64>,
+    fixed_required: Option<u64>,
+    source_len: Option<u64>,
+    fallback_raw: u64,
+) -> ImgResult<u64> {
+    if let Some(bc) = tag_bc {
+        return Ok(bc);
+    }
+    if let Some(total) = source_len {
+        if offset >= total {
+            return Err(ImgError::malformed_bounds(
+                "RW2 raw data offset past end of container",
+                Some(offset),
+                total,
+                offset,
+            ));
+        }
+        return Ok(total - offset);
+    }
+    // Prefix preflight with unknown container length.
+    Ok(fixed_required.unwrap_or(fallback_raw))
+}
+
+fn parse_rect_tags<S: ByteSource + ?Sized>(
     ctx: &TiffReaderCtx<'_, S>,
-    ifd0: &crate::dng::ParsedIfd,
+    ifd0: &ParsedIfd,
+    tags: [u16; 4],
     sensor_w: u32,
     sensor_h: u32,
+    label: &str,
 ) -> ImgResult<Option<CropRect>> {
     let (Some(top), Some(left), Some(bottom), Some(right)) = (
-        ctx.optional_tag_u64(ifd0, TAG_RW2_TOP_BORDER)?,
-        ctx.optional_tag_u64(ifd0, TAG_RW2_LEFT_BORDER)?,
-        ctx.optional_tag_u64(ifd0, TAG_RW2_BOTTOM_BORDER)?,
-        ctx.optional_tag_u64(ifd0, TAG_RW2_RIGHT_BORDER)?,
+        ctx.optional_tag_u64(ifd0, tags[0])?,
+        ctx.optional_tag_u64(ifd0, tags[1])?,
+        ctx.optional_tag_u64(ifd0, tags[2])?,
+        ctx.optional_tag_u64(ifd0, tags[3])?,
     ) else {
         return Ok(None);
     };
@@ -446,7 +633,7 @@ fn parse_borders<S: ByteSource + ?Sized>(
     {
         return Err(ImgError::malformed(
             format!(
-                "invalid RW2 sensor border crop ({left},{top})..({right},{bottom}) for {sensor_w}x{sensor_h}"
+                "invalid RW2 {label} ({left},{top})..({right},{bottom}) for {sensor_w}x{sensor_h}"
             ),
             None,
         ));
@@ -459,190 +646,1111 @@ fn parse_borders<S: ByteSource + ?Sized>(
     }))
 }
 
-/// MSB-first bit reader over 16-byte little-endian-reversed RW2 V4 blocks (`idx ^ 0x0F`).
-struct Rw2V4BitReader<'a> {
-    blocks: &'a [[u8; 16]],
-    byte_idx: usize,
-    buf: u8,
-    bits_left: u8,
-    base_offset: u64,
+fn read_rw2_jpeg_exif<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd0: &ParsedIfd,
+    total_entries: &mut u32,
+    total_meta_bytes: &mut u64,
+) -> ImgResult<Rw2ExifMeta> {
+    let Some(tag) = ifd0.raw_tags.get(&TAG_RW2_JPG_FROM_RAW) else {
+        return Ok(Rw2ExifMeta::default());
+    };
+    if tag.payload_bytes <= 4 {
+        return Ok(Rw2ExifMeta::default());
+    }
+    let off = tag.out_of_line_offset;
+    let len = tag.payload_bytes;
+    let Some(end) = off.checked_add(len) else {
+        return Err(ImgError::overflow("rw2_jpeg_end", Some(off), Some(len)));
+    };
+    if off < 8 {
+        return Err(ImgError::malformed_bounds(
+            "RW2 JpgFromRaw offset overlaps 8-byte header",
+            Some(off),
+            8,
+            off,
+        ));
+    }
+    if let Some(total) = ctx.source_len
+        && end > total
+    {
+        return Err(ImgError::malformed_bounds(
+            "RW2 JpgFromRaw extends past container length",
+            Some(off),
+            total,
+            end,
+        ));
+    }
+    let is_prefix = ctx.source_len.is_none();
+    let Some(tiff) = read_jpeg_app1_exif_tiff(
+        ctx.source,
+        off,
+        len,
+        is_prefix,
+        total_meta_bytes,
+        ctx.budget,
+    )?
+    else {
+        return Ok(Rw2ExifMeta::default());
+    };
+    let hdr = parse_tiff_header(&tiff)?;
+    if hdr.is_bigtiff || hdr.first_ifd < 8 {
+        return Ok(Rw2ExifMeta::default());
+    }
+    let src = SliceSource::new(&tiff);
+    let ectx = TiffReaderCtx {
+        source: &src,
+        header_bytes: 8,
+        source_len: Some(tiff.len() as u64),
+        big_endian: hdr.big_endian,
+        is_bigtiff: false,
+        budget: ctx.budget,
+    };
+    let mut guard = CycleGuard::new(2, 8);
+    guard.visit_offset(hdr.first_ifd)?;
+    let mut local_meta = 0u64;
+    let jifd0 = ectx.read_ifd(hdr.first_ifd, total_entries, &mut local_meta)?;
+    let Some(exif_off) = ectx.optional_tag_u64(&jifd0, TAG_EXIF_IFD)? else {
+        return Ok(Rw2ExifMeta::default());
+    };
+    if exif_off < 8 {
+        return Ok(Rw2ExifMeta::default());
+    }
+    guard.visit_offset(exif_off)?;
+    let exif = match ectx.read_ifd(exif_off, total_entries, &mut local_meta) {
+        Ok(i) => i,
+        Err(ImgError::IoError {
+            io_kind: IoErrorKind::UnexpectedEof,
+            ..
+        }) if is_prefix => return Ok(Rw2ExifMeta::default()),
+        Err(err) => return Err(err),
+    };
+    let serial_number = read_bounded_ascii(
+        &ectx,
+        &exif,
+        TAG_EXIF_BODY_SERIAL,
+        MAX_RW2_SERIAL_BYTES,
+        "RW2 EXIF BodySerialNumber",
+    )?;
+    let color_space = ectx
+        .optional_tag_u64(&exif, TAG_EXIF_COLOR_SPACE)?
+        .filter(|&v| matches!(v, 1 | 2 | 0xFFFF))
+        .map(|v| v as u16);
+    let lens_info = read_exif_lens_spec(
+        &ectx,
+        &exif,
+        TAG_EXIF_LENS_SPEC,
+        "RW2 EXIF LensSpecification",
+    )?;
+    Ok(Rw2ExifMeta {
+        serial_number,
+        color_space,
+        lens_info,
+    })
 }
 
-impl<'a> Rw2V4BitReader<'a> {
-    fn new(src: &'a [u8], base_offset: u64) -> Self {
-        let (blocks, _) = src.as_chunks::<16>();
+fn read_v8_blob<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd0: &ParsedIfd,
+    tag_id: u16,
+    label: &str,
+) -> ImgResult<Vec<u8>> {
+    let entry = ifd0.raw_tags.get(&tag_id).ok_or_else(|| {
+        ImgError::malformed(format!("RW2 V8 missing {label} (0x{tag_id:04X})"), None)
+    })?;
+    if entry.payload_bytes < 2 || entry.payload_bytes > RW2_V8_MAX_TAG_BYTES {
+        return Err(ImgError::malformed_bounds(
+            format!("RW2 V8 {label} size out of bounds"),
+            None,
+            RW2_V8_MAX_TAG_BYTES,
+            entry.payload_bytes,
+        ));
+    }
+    ctx.read_tag_bytes(entry)
+}
+
+fn parse_v8_huff(raw: &[u8], bits: u8) -> ImgResult<Rw2V8Huff> {
+    let count = usize::from(u16::from_le_bytes([raw[0], raw[1]]));
+    let n_syms = usize::from(bits) + 1;
+    if count < n_syms || n_syms > RW2_V8_MAX_SYMS || raw.len() < 2 + n_syms * 4 {
+        return Err(ImgError::malformed_bounds(
+            "RW2 V8 Huffman table (0x0040) shorter than bits + 1 entries",
+            None,
+            (2 + n_syms * 4) as u64,
+            raw.len() as u64,
+        ));
+    }
+    let mut entries = [(0u8, 0u16); RW2_V8_MAX_SYMS];
+    for (sym, slot) in entries[..n_syms].iter_mut().enumerate() {
+        let p = 2 + sym * 4;
+        let len = u16::from_le_bytes([raw[p], raw[p + 1]]);
+        let code = u16::from_le_bytes([raw[p + 2], raw[p + 3]]);
+        if !(1..=16).contains(&len) || u32::from(code) >= (1u32 << len) {
+            return Err(ImgError::malformed(
+                format!("invalid RW2 V8 Huffman entry sym={sym} len={len} code=0x{code:X}"),
+                None,
+            ));
+        }
+        *slot = (len as u8, code);
+    }
+    // Check prefix-freeness among the active `0..=bits` symbols (Panasonic pads unused
+    // slots above `bits` with dummy 12-bit entries that must be ignored).
+    for i in 0..n_syms {
+        let (li, ci) = entries[i];
+        for (j, &(lj, cj)) in entries[..n_syms].iter().enumerate().skip(i + 1) {
+            let m = li.min(lj);
+            if (ci >> (li - m)) == (cj >> (lj - m)) {
+                return Err(ImgError::malformed(
+                    format!("RW2 V8 Huffman prefix collision between symbols {i} and {j}"),
+                    None,
+                ));
+            }
+        }
+    }
+    let mut lut = Box::new([0u16; RW2_V8_LUT_SIZE]);
+    let mut long = Vec::new();
+    for (sym, &(len, code)) in entries[..n_syms].iter().enumerate() {
+        if u32::from(len) <= RW2_V8_LUT_BITS {
+            let pad = RW2_V8_LUT_BITS - u32::from(len);
+            let base = (usize::from(code)) << pad;
+            let val = (u16::from(len) << 8) | (sym as u16);
+            lut[base..base + (1usize << pad)].fill(val);
+        } else {
+            long.push((len, code, sym as u8));
+        }
+    }
+    Ok(Rw2V8Huff { lut, long })
+}
+
+fn parse_v8_plan<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd0: &ParsedIfd,
+    sensor_w: u32,
+    sensor_h: u32,
+    bits: u8,
+    sensor_raw_bytes: u64,
+) -> ImgResult<Rw2V8Plan> {
+    if !sensor_w.is_multiple_of(2) || !sensor_h.is_multiple_of(2) {
+        return Err(ImgError::malformed(
+            format!("RW2 V8 sensor dimensions {sensor_w}x{sensor_h} must be even"),
+            None,
+        ));
+    }
+    let huff_raw = read_v8_blob(ctx, ifd0, TAG_RW2_V8_HUFF, "Huffman table")?;
+    let huff = parse_v8_huff(&huff_raw, bits)?;
+
+    let offs = read_v8_blob(ctx, ifd0, TAG_RW2_V8_OFFSETS, "tile offsets")?;
+    let origs = read_v8_blob(ctx, ifd0, TAG_RW2_V8_ORIGINS, "tile origins")?;
+    let bcnts = read_v8_blob(ctx, ifd0, TAG_RW2_V8_BIT_COUNTS, "tile bit counts")?;
+    let ws = read_v8_blob(ctx, ifd0, TAG_RW2_V8_WIDTHS, "tile widths")?;
+    let hs = read_v8_blob(ctx, ifd0, TAG_RW2_V8_HEIGHTS, "tile heights")?;
+
+    let n = usize::from(u16::from_le_bytes([offs[0], offs[1]]));
+    if n == 0 || n > RW2_V8_MAX_TILES {
+        return Err(ImgError::malformed_bounds(
+            "RW2 V8 tile count out of range",
+            None,
+            RW2_V8_MAX_TILES as u64,
+            n as u64,
+        ));
+    }
+    ctx.budget.check_tile_count(n as u64)?;
+    for (blob, stride, label) in [
+        (&offs, 4usize, "tile offsets"),
+        (&origs, 4, "tile origins"),
+        (&bcnts, 4, "tile bit counts"),
+        (&ws, 2, "tile widths"),
+        (&hs, 2, "tile heights"),
+    ] {
+        let c = usize::from(u16::from_le_bytes([blob[0], blob[1]]));
+        if c != n || blob.len() < 2 + n * stride {
+            return Err(ImgError::malformed_bounds(
+                format!("RW2 V8 {label} count/length mismatch"),
+                None,
+                (2 + n * stride) as u64,
+                blob.len() as u64,
+            ));
+        }
+    }
+
+    let mut tiles = Vec::with_capacity(n);
+    let mut covered = 0u64;
+    for i in 0..n {
+        let p4 = 2 + i * 4;
+        let p2 = 2 + i * 2;
+        let offset = u64::from(u32::from_le_bytes([
+            offs[p4],
+            offs[p4 + 1],
+            offs[p4 + 2],
+            offs[p4 + 3],
+        ]));
+        let x = u32::from(u16::from_le_bytes([origs[p4], origs[p4 + 1]]));
+        let y = u32::from(u16::from_le_bytes([origs[p4 + 2], origs[p4 + 3]]));
+        let bit_count = u64::from(u32::from_le_bytes([
+            bcnts[p4],
+            bcnts[p4 + 1],
+            bcnts[p4 + 2],
+            bcnts[p4 + 3],
+        ]));
+        let w = u32::from(u16::from_le_bytes([ws[p2], ws[p2 + 1]]));
+        let h = u32::from(u16::from_le_bytes([hs[p2], hs[p2 + 1]]));
+        if w == 0
+            || h == 0
+            || !x.is_multiple_of(2)
+            || !y.is_multiple_of(2)
+            || !w.is_multiple_of(2)
+            || !h.is_multiple_of(2)
+            || x.checked_add(w).is_none_or(|e| e > sensor_w)
+            || y.checked_add(h).is_none_or(|e| e > sensor_h)
+        {
+            return Err(ImgError::malformed(
+                format!("invalid RW2 V8 tile {i} rect ({x},{y}) {w}x{h} for {sensor_w}x{sensor_h}"),
+                Some(offset),
+            ));
+        }
+        let tile_px = u64::from(w) * u64::from(h);
+        if bit_count < tile_px {
+            return Err(ImgError::malformed_bounds(
+                "RW2 V8 tile bit count smaller than 1 bit per pixel",
+                Some(offset),
+                tile_px,
+                bit_count,
+            ));
+        }
+        let byte_count = bit_count.div_ceil(8);
+        let tile_raw = tile_px * 2;
+        validate_raw_chunk(
+            offset,
+            byte_count,
+            &ChunkBoundsSpec {
+                header_bytes: 8,
+                source_len: ctx.source_len,
+                expected_raw_bytes: tile_raw,
+                total_image_raw_bytes: sensor_raw_bytes,
+                is_compressed: sensor_raw_bytes > RATIO_CHECK_MIN_BYTES,
+            },
+            ctx.budget,
+        )?;
+        for prev in &tiles {
+            let prev: &Rw2V8Tile = prev;
+            if x < prev.x + prev.w && prev.x < x + w && y < prev.y + prev.h && prev.y < y + h {
+                return Err(ImgError::malformed(
+                    format!("overlapping RW2 V8 tile {i}"),
+                    Some(offset),
+                ));
+            }
+        }
+        covered = covered.saturating_add(tile_px);
+        tiles.push(Rw2V8Tile {
+            x,
+            y,
+            w,
+            h,
+            offset,
+            bit_count,
+            byte_count,
+        });
+    }
+    let want_px = u64::from(sensor_w) * u64::from(sensor_h);
+    if covered != want_px {
+        return Err(ImgError::malformed_bounds(
+            "RW2 V8 tiles do not cover the full sensor area",
+            None,
+            want_px,
+            covered,
+        ));
+    }
+    Ok(Rw2V8Plan { huff, tiles })
+}
+
+#[inline(always)]
+fn read_rotated_packet(sections: &[u8], base_sec: u64, logical_off: u64) -> u128 {
+    let sec_idx = ((logical_off >> 14) - base_sec) as usize;
+    let sec = &sections[sec_idx * RW2_SECTION_BYTES..(sec_idx + 1) * RW2_SECTION_BYTES];
+    let in_sec = (logical_off as usize) & (RW2_SECTION_BYTES - 1);
+    if in_sec < RW2_SECTION_TAIL - 8 {
+        let p = RW2_SECTION_SPLIT + in_sec;
+        let lo = u64::from_le_bytes([
+            sec[p],
+            sec[p + 1],
+            sec[p + 2],
+            sec[p + 3],
+            sec[p + 4],
+            sec[p + 5],
+            sec[p + 6],
+            sec[p + 7],
+        ]);
+        let hi = u64::from_le_bytes([
+            sec[p + 8],
+            sec[p + 9],
+            sec[p + 10],
+            sec[p + 11],
+            sec[p + 12],
+            sec[p + 13],
+            sec[p + 14],
+            sec[p + 15],
+        ]);
+        u128::from(lo) | (u128::from(hi) << 64)
+    } else if in_sec == RW2_SECTION_TAIL - 8 {
+        // The single 16-byte packet straddling the 0x4000 -> 0x0000 wrap boundary.
+        let p = RW2_SECTION_BYTES - 8;
+        let lo = u64::from_le_bytes([
+            sec[p],
+            sec[p + 1],
+            sec[p + 2],
+            sec[p + 3],
+            sec[p + 4],
+            sec[p + 5],
+            sec[p + 6],
+            sec[p + 7],
+        ]);
+        let hi = u64::from_le_bytes([
+            sec[0], sec[1], sec[2], sec[3], sec[4], sec[5], sec[6], sec[7],
+        ]);
+        u128::from(lo) | (u128::from(hi) << 64)
+    } else {
+        let p = in_sec - RW2_SECTION_TAIL;
+        let lo = u64::from_le_bytes([
+            sec[p],
+            sec[p + 1],
+            sec[p + 2],
+            sec[p + 3],
+            sec[p + 4],
+            sec[p + 5],
+            sec[p + 6],
+            sec[p + 7],
+        ]);
+        let hi = u64::from_le_bytes([
+            sec[p + 8],
+            sec[p + 9],
+            sec[p + 10],
+            sec[p + 11],
+            sec[p + 12],
+            sec[p + 13],
+            sec[p + 14],
+            sec[p + 15],
+        ]);
+        u128::from(lo) | (u128::from(hi) << 64)
+    }
+}
+
+#[inline(always)]
+fn decode_v4_block(w: u128, out: &mut [u16; 14]) {
+    let mut pos = 128u32;
+    let mut pred = [0i32; 2];
+    let mut nonz = [0i32; 2];
+    let mut sh = 0u32;
+    for (u, slot) in out.iter_mut().enumerate() {
+        if u % 3 == 2 {
+            pos -= 2;
+            let code = ((w >> pos) & 3) as u32;
+            sh = 4 >> (3 - code);
+        }
+        let p = u & 1;
+        pos -= 8;
+        let j = ((w >> pos) & 0xFF) as i32;
+        if nonz[p] != 0 {
+            if j != 0 {
+                pred[p] -= 0x80 << sh;
+                if pred[p] < 0 || sh == 4 {
+                    pred[p] &= (1 << sh) - 1;
+                }
+                pred[p] += j << sh;
+            }
+        } else {
+            nonz[p] = j;
+            if j != 0 || u > 11 {
+                pos -= 4;
+                let lo = ((w >> pos) & 0xF) as i32;
+                pred[p] = (j << 4) | lo;
+            }
+        }
+        *slot = (pred[p].clamp(0, 0xFFF)) as u16;
+    }
+}
+
+#[inline(always)]
+fn decode_v5_12_block(w: u128, out: &mut [u16; 10]) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = ((w >> (12 * i)) & 0xFFF) as u16;
+    }
+}
+
+#[inline(always)]
+fn decode_lsb14_9_block(w: u128, out: &mut [u16; 9]) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = ((w >> (14 * i)) & 0x3FFF) as u16;
+    }
+}
+
+#[inline(always)]
+fn decode_v6_block(w: u128, out: &mut [u16; 11]) {
+    let mut pred = [((w >> 114) & 0x3FFF) as i32, ((w >> 100) & 0x3FFF) as i32];
+    out[0] = (pred[0] - RW2_V6_SAMPLE_PEDESTAL).clamp(0, 0x3FFF) as u16;
+    out[1] = (pred[1] - RW2_V6_SAMPLE_PEDESTAL).clamp(0, 0x3FFF) as u16;
+    let mut pos = 100u32;
+    for g in 0..3usize {
+        pos -= 2;
+        let sc = ((w >> pos) & 3) as u32;
+        for k in 0..3usize {
+            pos -= 10;
+            let v = ((w >> pos) & 0x3FF) as i32;
+            let idx = 2 + g * 3 + k;
+            let p = idx & 1;
+            pred[p] = if sc == 3 {
+                v << 4
+            } else {
+                (pred[p] - (0x200 << sc)).max(0) + (v << sc)
+            };
+            out[idx] = (pred[p] - RW2_V6_SAMPLE_PEDESTAL).clamp(0, 0x3FFF) as u16;
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_packet_row<F: Fn(usize) -> u128>(
+    kind: Rw2PacketKind,
+    sx0: usize,
+    sx1: usize,
+    fetch: F,
+    dst: &mut [u16],
+) {
+    let ppb = kind.pixels_per_block() as usize;
+    let b0 = sx0 / ppb;
+    let b1 = sx1.div_ceil(ppb);
+    let mut tmp = [0u16; 14];
+    for b in b0..b1 {
+        let w = fetch(b);
+        let px0 = b * ppb;
+        let px1 = px0 + ppb;
+        let full = px0 >= sx0 && px1 <= sx1;
+        match kind {
+            Rw2PacketKind::V4 => {
+                decode_v4_block(w, &mut tmp);
+                let c0 = sx0.max(px0) - px0;
+                let c1 = sx1.min(px1) - px0;
+                let d0 = px0 + c0 - sx0;
+                dst[d0..d0 + (c1 - c0)].copy_from_slice(&tmp[c0..c1]);
+            }
+            Rw2PacketKind::V5 { bits: 12 } => {
+                let mut blk = [0u16; 10];
+                decode_v5_12_block(w, &mut blk);
+                if full {
+                    dst[px0 - sx0..px1 - sx0].copy_from_slice(&blk);
+                } else {
+                    let c0 = sx0.max(px0) - px0;
+                    let c1 = sx1.min(px1) - px0;
+                    let d0 = px0 + c0 - sx0;
+                    dst[d0..d0 + (c1 - c0)].copy_from_slice(&blk[c0..c1]);
+                }
+            }
+            Rw2PacketKind::V5 { .. } | Rw2PacketKind::V7 => {
+                let mut blk = [0u16; 9];
+                decode_lsb14_9_block(w, &mut blk);
+                if full {
+                    dst[px0 - sx0..px1 - sx0].copy_from_slice(&blk);
+                } else {
+                    let c0 = sx0.max(px0) - px0;
+                    let c1 = sx1.min(px1) - px0;
+                    let d0 = px0 + c0 - sx0;
+                    dst[d0..d0 + (c1 - c0)].copy_from_slice(&blk[c0..c1]);
+                }
+            }
+            Rw2PacketKind::V6 => {
+                let mut blk = [0u16; 11];
+                decode_v6_block(w, &mut blk);
+                if full {
+                    dst[px0 - sx0..px1 - sx0].copy_from_slice(&blk);
+                } else {
+                    let c0 = sx0.max(px0) - px0;
+                    let c1 = sx1.min(px1) - px0;
+                    let d0 = px0 + c0 - sx0;
+                    dst[d0..d0 + (c1 - c0)].copy_from_slice(&blk[c0..c1]);
+                }
+            }
+        }
+    }
+}
+
+fn decode_packets_region(
+    dctx: DecodeCtx<'_>,
+    sensor_w: u32,
+    offset: u64,
+    kind: Rw2PacketKind,
+    sroi: Region,
+) -> ImgResult<Vec<u16>> {
+    let out_bytes = check_mosaic_bytes(sroi.w, sroi.h, dctx.budget)?;
+    let ppb = kind.pixels_per_block();
+    let row_bytes = u64::from(sensor_w / ppb) * 16;
+    let lo_start = u64::from(sroi.y) * row_bytes;
+    let lo_end = u64::from(sroi.y_end()) * row_bytes;
+    let (read_start, read_end) = if kind.is_rotated() {
+        (
+            (lo_start >> 14) * (RW2_SECTION_BYTES as u64),
+            lo_end.next_multiple_of(RW2_SECTION_BYTES as u64),
+        )
+    } else {
+        (lo_start, lo_end)
+    };
+    let span_bytes = read_end - read_start;
+    dctx.budget
+        .check_bytes_read(dctx.already_read.saturating_add(span_bytes))?;
+
+    let rows_per_band = u32::try_from((RW2_BAND_TARGET_BYTES / row_bytes.max(1)).max(1))
+        .unwrap_or(sroi.h)
+        .min(sroi.h);
+    let n_bands = sroi.h.div_ceil(rows_per_band) as usize;
+    let max_band_in = u64::from(rows_per_band)
+        .saturating_mul(row_bytes)
+        .saturating_add(if kind.is_rotated() {
+            2 * RW2_SECTION_BYTES as u64
+        } else {
+            0
+        })
+        .min(span_bytes);
+
+    let workers = dctx
+        .exec
+        .active_workers(n_bands, out_bytes, max_band_in, dctx.budget);
+
+    // Note: on rotated V4/V5, adjacent bands may share one 0x4000 boundary section; if we can
+    // fit `span_bytes` or stay within `max_bytes_read`, account for boundary overlap cleanly.
+    let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
+    let sx0 = sroi.x as usize;
+    let sx1 = sroi.x_end() as usize;
+    let rw = sroi.w as usize;
+
+    let read_whole = kind.is_rotated()
+        && n_bands > 1
+        && out_bytes.saturating_add(span_bytes) <= dctx.budget.max_live_bytes
+        && span_bytes <= dctx.budget.max_chunk_bytes;
+    if read_whole {
+        dctx.budget
+            .check_alloc_bytes(out_bytes.saturating_add(span_bytes))?;
+        let raw = read_chunk_bytes(dctx.source, offset + read_start, span_bytes, dctx.budget)?;
+        let base_sec = read_start >> 14;
+        let par_workers = dctx.exec.active_workers(
+            sroi.h as usize,
+            out_bytes.saturating_add(span_bytes),
+            0,
+            dctx.budget,
+        );
+        if par_workers > 1
+            && let Some(exec_fn) = dctx.exec.executor
+        {
+            let rpb = sroi.h.div_ceil(par_workers as u32);
+            let mut heights = Vec::new();
+            let mut y0s = Vec::new();
+            let mut y = sroi.y;
+            while y < sroi.y_end() {
+                let h = rpb.min(sroi.y_end() - y);
+                y0s.push(y);
+                heights.push(h);
+                y += h;
+            }
+            let mut bands = split_row_bands(&mut out, rw, &heights);
+            exec_fn(&mut bands, &|bi, dst| {
+                let by0 = y0s[bi];
+                let bh = heights[bi] as usize;
+                for lr in 0..bh {
+                    let r_lo = u64::from(by0 + lr as u32) * row_bytes;
+                    decode_packet_row(
+                        kind,
+                        sx0,
+                        sx1,
+                        |b| read_rotated_packet(&raw, base_sec, r_lo + (b as u64) * 16),
+                        &mut dst[lr * rw..(lr + 1) * rw],
+                    );
+                }
+                Ok(())
+            })?;
+        } else {
+            for lr in 0..sroi.h as usize {
+                let r_lo = u64::from(sroi.y + lr as u32) * row_bytes;
+                decode_packet_row(
+                    kind,
+                    sx0,
+                    sx1,
+                    |b| read_rotated_packet(&raw, base_sec, r_lo + (b as u64) * 16),
+                    &mut out[lr * rw..(lr + 1) * rw],
+                );
+            }
+        }
+        return Ok(out);
+    }
+
+    dctx.budget
+        .check_alloc_bytes(out_bytes.saturating_add(max_band_in.saturating_mul(workers as u64)))?;
+    let mut heights = Vec::with_capacity(n_bands);
+    let mut y0s = Vec::with_capacity(n_bands);
+    let mut y = sroi.y;
+    while y < sroi.y_end() {
+        let h = rows_per_band.min(sroi.y_end() - y);
+        y0s.push(y);
+        heights.push(h);
+        y += h;
+    }
+    let mut bands = split_row_bands(&mut out, rw, &heights);
+    let run_band = |bi: usize, dst: &mut [u16]| -> ImgResult<()> {
+        let by0 = y0s[bi];
+        let bh = heights[bi];
+        let b_lo = u64::from(by0) * row_bytes;
+        let b_hi = u64::from(by0 + bh) * row_bytes;
+        if kind.is_rotated() {
+            let s0 = b_lo >> 14;
+            let s1 = b_hi.div_ceil(RW2_SECTION_BYTES as u64);
+            let len = (s1 - s0) * (RW2_SECTION_BYTES as u64);
+            let buf = read_chunk_bytes(
+                dctx.source,
+                offset + s0 * (RW2_SECTION_BYTES as u64),
+                len,
+                dctx.budget,
+            )?;
+            for lr in 0..bh as usize {
+                let r_lo = u64::from(by0 + lr as u32) * row_bytes;
+                decode_packet_row(
+                    kind,
+                    sx0,
+                    sx1,
+                    |b| read_rotated_packet(&buf, s0, r_lo + (b as u64) * 16),
+                    &mut dst[lr * rw..(lr + 1) * rw],
+                );
+            }
+        } else {
+            let buf = read_chunk_bytes(dctx.source, offset + b_lo, b_hi - b_lo, dctx.budget)?;
+            let rb = row_bytes as usize;
+            for lr in 0..bh as usize {
+                let row_slice = &buf[lr * rb..(lr + 1) * rb];
+                let (blks, _) = row_slice.as_chunks::<16>();
+                decode_packet_row(
+                    kind,
+                    sx0,
+                    sx1,
+                    |b| u128::from_le_bytes(blks[b]),
+                    &mut dst[lr * rw..(lr + 1) * rw],
+                );
+            }
+        }
+        Ok(())
+    };
+
+    if workers > 1
+        && let Some(exec_fn) = dctx.exec.executor
+    {
+        for (ci, chunk) in bands.chunks_mut(workers).enumerate() {
+            let base = ci * workers;
+            exec_fn(chunk, &|local, dst| run_band(base + local, dst))?;
+        }
+    } else {
+        for (bi, dst) in bands.iter_mut().enumerate() {
+            run_band(bi, dst)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Zero-copy MSB-first bit reader over bit-reversed bytes (LSB of byte 0 is read first).
+struct RevByteBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits_left: u32,
+}
+
+impl<'a> RevByteBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
         Self {
-            blocks,
-            byte_idx: 0,
+            data,
+            pos: 0,
             buf: 0,
             bits_left: 0,
-            base_offset,
         }
     }
 
-    fn read_bits(&mut self, count: u8) -> ImgResult<u32> {
-        let mut val = 0u32;
-        for _ in 0..count {
-            if self.bits_left == 0 {
-                let blk = self.byte_idx / 16;
-                let lane = (self.byte_idx & 15) ^ 0x0F;
-                let block = self.blocks.get(blk).ok_or_else(|| {
-                    ImgError::malformed(
-                        "truncated RW2 V4 16-byte packet bitstream",
-                        Some(self.base_offset.saturating_add(self.byte_idx as u64)),
-                    )
-                })?;
-                self.buf = block[lane];
-                self.byte_idx += 1;
-                self.bits_left = 8;
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.pos + 8 <= self.data.len() {
+            let d = &self.data[self.pos..self.pos + 8];
+            let word =
+                u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]).reverse_bits();
+            let add_bytes = (64 - self.bits_left) >> 3;
+            let added = add_bytes * 8;
+            let masked = word & (!0u64 << (64 - added));
+            self.buf |= masked >> self.bits_left;
+            self.pos += add_bytes as usize;
+            self.bits_left += added;
+        } else {
+            while self.bits_left <= 56 && self.pos < self.data.len() {
+                let b = self.data[self.pos].reverse_bits();
+                self.buf |= u64::from(b) << (56 - self.bits_left);
+                self.pos += 1;
+                self.bits_left += 8;
             }
-            self.bits_left -= 1;
-            val = (val << 1) | u32::from((self.buf >> self.bits_left) & 1);
         }
-        Ok(val)
+    }
+
+    #[inline(always)]
+    fn decode_diff(&mut self, huff: &Rw2V8Huff, base_offset: u64) -> ImgResult<i32> {
+        if self.bits_left < 32 {
+            self.refill();
+        }
+        let idx = (self.buf >> (64 - RW2_V8_LUT_BITS)) as usize;
+        let entry = huff.lut[idx];
+        let (len, sym) = if entry != 0 {
+            (u32::from(entry >> 8), u32::from(entry & 0xFF))
+        } else {
+            let top16 = (self.buf >> 48) as u16;
+            let mut found = None;
+            for &(l, c, s) in &huff.long {
+                if (top16 >> (16 - l)) == c {
+                    found = Some((u32::from(l), u32::from(s)));
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                ImgError::malformed("invalid RW2 V8 Huffman codeword", Some(base_offset))
+            })?
+        };
+        let need = len + sym;
+        if self.bits_left < need {
+            return Err(ImgError::malformed(
+                "truncated RW2 V8 tile bitstream",
+                Some(base_offset),
+            ));
+        }
+        if sym == 0 {
+            self.buf <<= len;
+            self.bits_left -= len;
+            return Ok(0);
+        }
+        let v = ((self.buf << len) >> (64 - sym)) as i32;
+        self.buf <<= need;
+        self.bits_left -= need;
+        let half = 1i32 << (sym - 1);
+        Ok(if v < half { v - ((1i32 << sym) - 1) } else { v })
+    }
+
+    #[inline]
+    fn bits_consumed(&self) -> u64 {
+        (self.pos as u64) * 8 - u64::from(self.bits_left)
     }
 }
 
-fn decode_rw2_v4(
+#[derive(Clone, Copy)]
+struct Rw2V8TileRoi {
+    lx0: usize,
+    lx1: usize,
+    ly0: usize,
+    ly1: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+    dst_stride: usize,
+    max_val: i32,
+}
+
+fn decode_v8_tile_into(
     src: &[u8],
-    base_offset: u64,
-    width: usize,
-    height: usize,
-    out: &mut Vec<u16>,
+    tile: Rw2V8Tile,
+    huff: &Rw2V8Huff,
+    spec: Rw2V8TileRoi,
+    dst: &mut [u16],
 ) -> ImgResult<()> {
-    let mut br = Rw2V4BitReader::new(src, base_offset);
-    for _row in 0..height {
-        let mut pred = [0i32; 2];
-        let mut nonz = [0u32; 2];
-        let mut sh = 0u32;
-        for col in 0..width {
-            let u = col % 14;
-            if u == 0 {
-                pred = [0, 0];
-                nonz = [0, 0];
-                sh = 0;
+    let mut br = RevByteBitReader::new(src);
+    let tw = tile.w as usize;
+    let th = tile.h as usize;
+    let stop_y = spec.ly1.next_multiple_of(2).min(th);
+    let mut col0_pred = [0i32; 4]; // (0,0), (1,0), (0,1), (1,1)
+
+    let mut ry = 0usize;
+    while ry < stop_y {
+        let mut pred = col0_pred;
+        let y0_on = ry >= spec.ly0 && ry < spec.ly1;
+        let y1_on = ry + 1 >= spec.ly0 && ry + 1 < spec.ly1;
+        let r0_base = if y0_on {
+            (spec.dst_y0 + ry - spec.ly0) * spec.dst_stride + spec.dst_x0
+        } else {
+            0
+        };
+        let r1_base = if y1_on {
+            (spec.dst_y0 + ry + 1 - spec.ly0) * spec.dst_stride + spec.dst_x0
+        } else {
+            0
+        };
+        let mut cx = 0usize;
+        while cx < tw {
+            for p in &mut pred {
+                let v = *p + br.decode_diff(huff, tile.offset)?;
+                if v < 0 || v > spec.max_val {
+                    return Err(ImgError::malformed(
+                        format!("RW2 V8 sample {v} out of range 0..={}", spec.max_val),
+                        Some(tile.offset),
+                    ));
+                }
+                *p = v;
             }
-            if u % 3 == 2 {
-                sh = 4u32 >> (3 - br.read_bits(2)?);
+            if cx == 0 {
+                col0_pred = pred;
             }
-            let p = u & 1;
-            if nonz[p] != 0 {
-                let j = br.read_bits(8)? as i32;
-                if j != 0 {
-                    pred[p] -= 0x80i32 << sh;
-                    if pred[p] < 0 || sh == 4 {
-                        pred[p] &= (1i32 << sh) - 1;
+            if y0_on || y1_on {
+                if cx >= spec.lx0 && cx < spec.lx1 {
+                    let dx = cx - spec.lx0;
+                    if y0_on {
+                        dst[r0_base + dx] = pred[0] as u16;
                     }
-                    pred[p] += j << sh;
+                    if y1_on {
+                        dst[r1_base + dx] = pred[1] as u16;
+                    }
                 }
-            } else {
-                nonz[p] = br.read_bits(8)?;
-                if nonz[p] != 0 || u > 11 {
-                    pred[p] = ((nonz[p] << 4) | br.read_bits(4)?) as i32;
+                if cx + 1 >= spec.lx0 && cx + 1 < spec.lx1 {
+                    let dx = cx + 1 - spec.lx0;
+                    if y0_on {
+                        dst[r0_base + dx] = pred[2] as u16;
+                    }
+                    if y1_on {
+                        dst[r1_base + dx] = pred[3] as u16;
+                    }
                 }
             }
-            pred[p] = pred[p].clamp(0, 0x0FFF);
-            out.push(pred[p] as u16);
+            cx += 2;
         }
+        ry += 2;
+    }
+
+    let used = br.bits_consumed();
+    if used > tile.bit_count || (stop_y == th && used != tile.bit_count) {
+        return Err(ImgError::malformed_bounds(
+            "RW2 V8 tile decoded bit count does not match declared tag 0x0046",
+            Some(tile.offset),
+            tile.bit_count,
+            used,
+        ));
     }
     Ok(())
 }
 
-fn decode_rw2_v5(src: &[u8], width: usize, height: usize, bits: u8, out: &mut Vec<u16>) {
-    let ppb = if bits == 12 { 10usize } else { 9usize };
-    let b = u32::from(bits);
-    let mask = (1u128 << b) - 1;
-    let total_blocks = (width / ppb) * height;
-    let (blocks, _) = src.as_chunks::<16>();
-    for block in &blocks[..total_blocks] {
-        let word = u128::from_le_bytes(*block);
-        for i in 0..ppb {
-            let shift = ((ppb - 1 - i) as u32) * b;
-            out.push(((word >> shift) & mask) as u16);
-        }
-    }
-}
+fn decode_v8_region(dctx: DecodeCtx<'_>, v8: &Rw2V8Plan, sroi: Region) -> ImgResult<Vec<u16>> {
+    let out_bytes = check_mosaic_bytes(sroi.w, sroi.h, dctx.budget)?;
+    let hits: Vec<(Rw2V8Tile, u32, u32, u32, u32)> = v8
+        .tiles
+        .iter()
+        .copied()
+        .filter_map(|t| {
+            let ix0 = t.x.max(sroi.x);
+            let ix1 = (t.x + t.w).min(sroi.x_end());
+            let iy0 = t.y.max(sroi.y);
+            let iy1 = (t.y + t.h).min(sroi.y_end());
+            (ix0 < ix1 && iy0 < iy1).then_some((t, ix0, ix1, iy0, iy1))
+        })
+        .collect();
 
-fn decode_rw2_v6(src: &[u8], width: usize, height: usize, out: &mut Vec<u16>) {
-    const SHIFTS: [u32; 4] = [0, 2, 4, 6];
-    let total_blocks = (width / 14) * height;
-    let (blocks, _) = src.as_chunks::<16>();
-    for block in &blocks[..total_blocks] {
-        let word = u128::from_le_bytes(*block);
-        let mut pred = [(word & 0x3FFF) as i32, ((word >> 14) & 0x3FFF) as i32];
-        let sh = [
-            SHIFTS[((word >> 28) & 0x3) as usize],
-            SHIFTS[((word >> 30) & 0x3) as usize],
-        ];
-        out.push(pred[0] as u16);
-        out.push(pred[1] as u16);
-        for k in 2..14usize {
-            let p = k & 1;
-            let d = ((word >> (32 + (k - 2) * 8)) & 0xFF) as i32;
-            if d != 0 {
-                let s = sh[p];
-                pred[p] -= 0x80i32 << s;
-                if pred[p] < 0 || s == 6 {
-                    pred[p] &= (1i32 << s) - 1;
-                }
-                pred[p] += d << s;
+    let roi_payload = sum_byte_counts(hits.iter().map(|(t, ..)| t.byte_count));
+    dctx.budget
+        .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
+
+    let max_seq_scratch = hits.iter().map(|(t, ..)| t.byte_count).max().unwrap_or(0);
+    let max_par_scratch = hits
+        .iter()
+        .map(|(t, ix0, ix1, iy0, iy1)| {
+            t.byte_count
+                .saturating_add(u64::from(ix1 - ix0) * u64::from(iy1 - iy0) * 2)
+        })
+        .max()
+        .unwrap_or(0);
+    let workers = dctx
+        .exec
+        .active_workers(hits.len(), out_bytes, max_par_scratch, dctx.budget);
+
+    let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
+    let rw = sroi.w as usize;
+    let max_val = i32::from(dctx.mask);
+
+    if workers > 1
+        && let Some(exec_fn) = dctx.exec.executor
+        && out_bytes.saturating_add(max_par_scratch.saturating_mul(workers as u64))
+            <= dctx.budget.max_live_bytes
+    {
+        for chunk in hits.chunks(workers) {
+            let mut bufs: Vec<Vec<u16>> = Vec::with_capacity(chunk.len());
+            for &(_, ix0, ix1, iy0, iy1) in chunk {
+                let px = ((ix1 - ix0) as usize) * ((iy1 - iy0) as usize);
+                bufs.push(try_alloc_vec_filled(px, 0u16, dctx.budget)?);
             }
-            pred[p] = pred[p].clamp(0, 0x3FFF);
-            out.push(pred[p] as u16);
+            {
+                let mut slices: Vec<&mut [u16]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
+                exec_fn(&mut slices, &|i, dst| {
+                    let (t, ix0, ix1, iy0, iy1) = chunk[i];
+                    let raw = read_chunk_bytes(dctx.source, t.offset, t.byte_count, dctx.budget)?;
+                    decode_v8_tile_into(
+                        &raw,
+                        t,
+                        &v8.huff,
+                        Rw2V8TileRoi {
+                            lx0: (ix0 - t.x) as usize,
+                            lx1: (ix1 - t.x) as usize,
+                            ly0: (iy0 - t.y) as usize,
+                            ly1: (iy1 - t.y) as usize,
+                            dst_x0: 0,
+                            dst_y0: 0,
+                            dst_stride: (ix1 - ix0) as usize,
+                            max_val,
+                        },
+                        dst,
+                    )
+                })?;
+            }
+            for (buf, &(_, ix0, ix1, iy0, iy1)) in bufs.iter().zip(chunk.iter()) {
+                let tw = (ix1 - ix0) as usize;
+                let th = (iy1 - iy0) as usize;
+                let dx = (ix0 - sroi.x) as usize;
+                let dy = (iy0 - sroi.y) as usize;
+                for r in 0..th {
+                    let d0 = (dy + r) * rw + dx;
+                    out[d0..d0 + tw].copy_from_slice(&buf[r * tw..(r + 1) * tw]);
+                }
+            }
+        }
+    } else {
+        dctx.budget
+            .check_alloc_bytes(out_bytes.saturating_add(max_seq_scratch))?;
+        for (t, ix0, ix1, iy0, iy1) in hits {
+            let raw = read_chunk_bytes(dctx.source, t.offset, t.byte_count, dctx.budget)?;
+            decode_v8_tile_into(
+                &raw,
+                t,
+                &v8.huff,
+                Rw2V8TileRoi {
+                    lx0: (ix0 - t.x) as usize,
+                    lx1: (ix1 - t.x) as usize,
+                    ly0: (iy0 - t.y) as usize,
+                    ly1: (iy1 - t.y) as usize,
+                    dst_x0: (ix0 - sroi.x) as usize,
+                    dst_y0: (iy0 - sroi.y) as usize,
+                    dst_stride: rw,
+                    max_val,
+                },
+                &mut out,
+            )?;
         }
     }
+    Ok(out)
 }
 
-fn decode_rw2_v7(src: &[u8], width: usize, height: usize, out: &mut Vec<u16>) {
-    let total_blocks = (width / 9) * height;
-    let (blocks, _) = src.as_chunks::<16>();
-    for block in &blocks[..total_blocks] {
-        let word = u128::from_le_bytes(*block);
-        for i in 0..9usize {
-            out.push(((word >> (i * 14)) & 0x3FFF) as u16);
-        }
+fn decode_packed_region(
+    dctx: DecodeCtx<'_>,
+    sensor_w: u32,
+    offset: u64,
+    pack: RawPackFormat,
+    sroi: Region,
+) -> ImgResult<Vec<u16>> {
+    let out_bytes = check_mosaic_bytes(sroi.w, sroi.h, dctx.budget)?;
+    let row_bytes = pack.min_row_bytes(sensor_w)? as u64;
+    let read_off = offset + u64::from(sroi.y) * row_bytes;
+    let read_len = u64::from(sroi.h) * row_bytes;
+    dctx.budget
+        .check_bytes_read(dctx.already_read.saturating_add(read_len))?;
+    let dec_bytes = u64::from(sensor_w) * u64::from(sroi.h) * 2;
+    dctx.budget.check_alloc_bytes(
+        out_bytes
+            .saturating_add(read_len)
+            .saturating_add(if sroi.w == sensor_w { 0 } else { dec_bytes }),
+    )?;
+    let buf = read_chunk_bytes(dctx.source, read_off, read_len, dctx.budget)?;
+    let mut dec = Vec::with_capacity((sensor_w as usize) * (sroi.h as usize));
+    unpack_packed_rows(
+        &buf,
+        sensor_w as usize,
+        sroi.h as usize,
+        pack,
+        row_bytes as usize,
+        &mut dec,
+    )?;
+    if sroi.x == 0 && sroi.w == sensor_w {
+        return Ok(dec);
     }
+    let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
+    let fw = sensor_w as usize;
+    let rw = sroi.w as usize;
+    let rx = sroi.x as usize;
+    for r in 0..sroi.h as usize {
+        out[r * rw..(r + 1) * rw].copy_from_slice(&dec[r * fw + rx..r * fw + rx + rw]);
+    }
+    Ok(out)
 }
 
-pub(super) fn decode<S: ByteSource + ?Sized>(
-    source: &S,
+fn decode_region(
+    dctx: DecodeCtx<'_>,
+    meta: &CameraRawMetadata,
+    plan: &Rw2Plan,
+    roi: Region,
+) -> ImgResult<RawMosaicBuffer> {
+    let sroi = Region {
+        x: plan.crop_left + roi.x,
+        y: plan.crop_top + roi.y,
+        w: roi.w,
+        h: roi.h,
+    };
+    let (samples, seek_tier) = match &plan.encoding {
+        Rw2Encoding::Packed { offset, pack, .. } => (
+            decode_packed_region(dctx, plan.sensor_w, *offset, *pack, sroi)?,
+            SeekTier::TierBStrip1D,
+        ),
+        Rw2Encoding::Packets { offset, kind, .. } => (
+            decode_packets_region(dctx, plan.sensor_w, *offset, *kind, sroi)?,
+            SeekTier::TierBStrip1D,
+        ),
+        Rw2Encoding::V8(v8) => (decode_v8_region(dctx, v8, sroi)?, SeekTier::TierATile2D),
+    };
+    if roi.x == 0 && roi.y == 0 && roi.w == meta.width && roi.h == meta.height {
+        return build_mosaic(meta, samples, seek_tier, None);
+    }
+    let crop = CropRect {
+        left: roi.x,
+        top: roi.y,
+        width: roi.w,
+        height: roi.h,
+    };
+    let (cfa, xtrans) = shift_cfa_for_crop(meta.cfa_pattern, meta.xtrans_pattern, crop)?;
+    let mut roi_meta = meta.clone();
+    roi_meta.width = roi.w;
+    roi_meta.height = roi.h;
+    roi_meta.cfa_pattern = cfa;
+    roi_meta.xtrans_pattern = xtrans;
+    build_mosaic(&roi_meta, samples, seek_tier, None)
+}
+
+pub(super) fn decode(
+    source: &dyn ByteSource,
     meta: &CameraRawMetadata,
     plan: Rw2Plan,
     budget: &ResourceBudget,
+    exec: RawExec<'_>,
 ) -> ImgResult<RawMosaicBuffer> {
-    let raw_bytes = check_mosaic_bytes(plan.sensor_w, plan.sensor_h, budget)?;
-    budget.check_bytes_read(plan.byte_count)?;
-    budget.check_alloc_bytes(raw_bytes.saturating_add(plan.byte_count))?;
-    let px = usize::try_from(raw_bytes / 2)
-        .map_err(|_| ImgError::overflow("rw2_pixels_usize", Some(raw_bytes / 2), None))?;
-    let buf = read_chunk_bytes(source, plan.offset, plan.byte_count, budget)?;
-    let mut samples = Vec::with_capacity(px);
-    let sw = plan.sensor_w as usize;
-    let sh = plan.sensor_h as usize;
-    let seek_tier = match plan.encoding {
-        Rw2Encoding::Packed(pack) => {
-            let stride = pack.min_row_bytes(plan.sensor_w)?;
-            unpack_packed_rows(&buf, sw, sh, pack, stride, &mut samples)?;
-            SeekTier::TierBStrip1D
-        }
-        Rw2Encoding::V4 => {
-            decode_rw2_v4(&buf, plan.offset, sw, sh, &mut samples)?;
-            SeekTier::TierCSequential
-        }
-        Rw2Encoding::V5 { bits } => {
-            decode_rw2_v5(&buf, sw, sh, bits, &mut samples);
-            SeekTier::TierBStrip1D
-        }
-        Rw2Encoding::V6 => {
-            decode_rw2_v6(&buf, sw, sh, &mut samples);
-            SeekTier::TierBStrip1D
-        }
-        Rw2Encoding::V7 => {
-            decode_rw2_v7(&buf, sw, sh, &mut samples);
-            SeekTier::TierBStrip1D
-        }
+    let dctx = DecodeCtx {
+        source,
+        budget,
+        already_read: 0,
+        mask: u16::MAX >> (16 - meta.bit_depth.bits()),
+        exec,
     };
-    drop(buf);
-    let cropped = crop_samples(samples, plan.sensor_w, plan.sensor_h, plan.crop, budget)?;
-    build_mosaic(meta, cropped, seek_tier, None)
+    let roi = Region::from_rect((0, 0, meta.width, meta.height))?;
+    decode_region(dctx, meta, &plan, roi)
+}
+
+pub(super) fn decode_roi(
+    source: &dyn ByteSource,
+    meta: &CameraRawMetadata,
+    plan: &Rw2Plan,
+    rect: (u32, u32, u32, u32),
+    already_read: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<RawMosaicBuffer> {
+    let dctx = DecodeCtx {
+        source,
+        budget,
+        already_read,
+        mask: u16::MAX >> (16 - meta.bit_depth.bits()),
+        exec: RawExec::SEQUENTIAL,
+    };
+    let roi = Region::from_rect(rect)?;
+    decode_region(dctx, meta, plan, roi)
 }

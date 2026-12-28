@@ -36,18 +36,18 @@ use super::{
     COMPRESSION_JPEG, COMPRESSION_PACKED_RAW, COMPRESSION_SONY_ARW, COMPRESSION_SONY_ARW_V2_ALT,
     COMPRESSION_UNCOMPRESSED, CameraRawFormat, CameraRawMetadata, DecodeCtx, PartialCrop, RawExec,
     RawPlan, RawPlanKind, Region, StripChunk, StripSpan, TAG_BITS_PER_SAMPLE, TAG_COMPRESSION,
-    TAG_DEFAULT_CROP_ORIGIN, TAG_DEFAULT_CROP_SIZE, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH,
-    TAG_MAKER_NOTE, TAG_SONY_BLACK_LEVEL, TAG_SONY_COLOR_MATRIX, TAG_SONY_CROP_SIZE,
-    TAG_SONY_CROP_TOP_LEFT, TAG_SONY_RAW_FILE_TYPE, TAG_SONY_SR2_PRIVATE, TAG_SONY_SR2_SUBIFD_KEY,
-    TAG_SONY_SR2_SUBIFD_LENGTH, TAG_SONY_SR2_SUBIFD_OFFSET, TAG_SONY_TONE_CURVE, TAG_SONY_WB_RGGB,
-    TAG_SONY_WHITE_LEVEL, TAG_TILE_OFFSETS, TYPE_BYTE, TYPE_IFD, TYPE_LONG, TYPE_SHORT, TYPE_SLONG,
-    TYPE_SSHORT, TYPE_UNDEFINED, TiffWalk, TileChunk, TileGrid, TileSlice, alloc_px_count,
-    apply_curve, build_mosaic, check_mosaic_bytes, collect_strips, collect_tiles,
-    decode_ljpeg_strips_region, decode_packed_strips_region, decode_tiles_region,
-    intersecting_strips, read_active_area_ifd, read_cfa_pattern, read_common_meta, read_exif_ifd,
-    read_linearization_table, read_u32_pair_tag, required_u32, select_pack_format, select_raw_ifd,
-    split_row_bands, tile_grid_from, validate_active_area, validate_bit_depth,
-    validate_default_crop, wb_rgb_gains_to_neutral,
+    TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MAKER_NOTE, TAG_SONY_BLACK_LEVEL, TAG_SONY_COLOR_MATRIX,
+    TAG_SONY_CROP_SIZE, TAG_SONY_CROP_TOP_LEFT, TAG_SONY_RAW_FILE_TYPE, TAG_SONY_SR2_PRIVATE,
+    TAG_SONY_SR2_SUBIFD_KEY, TAG_SONY_SR2_SUBIFD_LENGTH, TAG_SONY_SR2_SUBIFD_OFFSET,
+    TAG_SONY_TONE_CURVE, TAG_SONY_WB_RGGB, TAG_SONY_WHITE_LEVEL, TAG_TILE_OFFSETS, TYPE_BYTE,
+    TYPE_IFD, TYPE_LONG, TYPE_SHORT, TYPE_SLONG, TYPE_SSHORT, TYPE_UNDEFINED, TiffWalk, TileChunk,
+    TileGrid, TileSlice, alloc_px_count, apply_curve, build_mosaic, check_mosaic_bytes,
+    collect_strips, collect_tiles, decode_ljpeg_strips_region, decode_packed_strips_region,
+    decode_tiles_region, intersecting_strips, read_active_area_ifd, read_cfa_pattern,
+    read_common_meta, read_exif_ifd, read_linearization_table, read_partial_crop_ifd,
+    read_u32_pair_tag, required_u32, select_pack_format, select_raw_ifd, split_row_bands,
+    tile_grid_from, validate_active_area, validate_bit_depth, validate_default_crop,
+    wb_rgb_gains_to_neutral,
 };
 
 const MIN_CLASSIC_IFD_BYTES: u64 = 6;
@@ -547,19 +547,7 @@ impl SonyExtraMeta {
             self.active_area = read_active_area_ifd(ctx, ifd, "Sony ARW")?;
         }
         if self.dng_crop.is_none() {
-            let origin = ifd
-                .raw_tags
-                .get(&TAG_DEFAULT_CROP_ORIGIN)
-                .map(|t| read_u32_pair_tag(ctx, t, "Sony ARW", "DefaultCropOrigin"))
-                .transpose()?;
-            let size = ifd
-                .raw_tags
-                .get(&TAG_DEFAULT_CROP_SIZE)
-                .map(|t| read_u32_pair_tag(ctx, t, "Sony ARW", "DefaultCropSize"))
-                .transpose()?;
-            if origin.is_some() || size.is_some() {
-                self.dng_crop = Some((origin, size));
-            }
+            self.dng_crop = read_partial_crop_ifd(ctx, ifd, "Sony ARW")?;
         }
         if self.sony_crop.is_none() {
             self.sony_crop = read_crop_pair_ifd(
@@ -878,6 +866,23 @@ fn read_sr2_subifd<S: ByteSource + ?Sized>(
         if let Some(key) = spec.key {
             decrypt_sr2_subifd_in_place(&mut buf, key);
         }
+        // Allow an inline-only SR2SubIFD that omits the trailing 4-byte `next_ifd`
+        // pointer and ends cleanly at `2 + 12 * entry_count` (matching the
+        // omitted-trailer convention handled in `parse_windowed_ifd_chain`).
+        let entry_count = u64::from(read_u16_from(&buf[..2], ctx.big_endian));
+        let omitted_trailer =
+            entry_count > 0 && 2u64.saturating_add(entry_count.saturating_mul(12)) == spec.length;
+        let win_end = if omitted_trailer {
+            let padded_end = sr2_end
+                .checked_add(4)
+                .ok_or_else(|| ImgError::overflow("sony_sr2_subifd_pad", Some(sr2_end), Some(4)))?;
+            ctx.budget
+                .check_alloc_bytes(spec.length.saturating_add(4))?;
+            buf.extend_from_slice(&[0u8; 4]);
+            padded_end
+        } else {
+            sr2_end
+        };
         let win = WindowSource {
             base: spec.offset,
             data: &buf,
@@ -885,12 +890,25 @@ fn read_sr2_subifd<S: ByteSource + ?Sized>(
         let wctx = TiffReaderCtx {
             source: &win,
             header_bytes: spec.offset,
-            source_len: Some(sr2_end),
+            source_len: Some(win_end),
             big_endian: ctx.big_endian,
             is_bigtiff: false,
             budget: ctx.budget,
         };
         let ifds = parse_windowed_ifd_chain(&wctx, spec.offset, walk, "Sony SR2SubIFD")?;
+        if omitted_trailer
+            && ifds
+                .iter()
+                .flat_map(|ifd| ifd.raw_tags.values())
+                .any(|t| t.payload_bytes > 4)
+        {
+            return Err(ImgError::malformed_bounds(
+                "truncated Sony SR2SubIFD out-of-line tag exceeds window",
+                Some(spec.offset),
+                spec.length,
+                spec.length.saturating_add(4),
+            ));
+        }
         let mut meta = SonyExtraMeta::default();
         for ifd in &ifds {
             if ifd.raw_tags.contains_key(&TAG_SONY_SR2_SUBIFD_OFFSET) {

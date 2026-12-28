@@ -4,8 +4,8 @@
 //! - 108-byte RAF header (`"FUJIFILMCCD-RAW "` at `0..16`, camera string at `28..60`,
 //!   JPEG offset/length at `84..92`, CFA header offset/length at `92..100`, CFA payload
 //!   offset/length at `100..108`) plus optional `RAFCompression` `u32` BE at `108..112`
-//!   (`0` = uncompressed, `2` = lossless compressed, `3` = lossy returning
-//!   `UnsupportedFeature`).
+//!   (`0` = uncompressed, `2` = lossless compressed, `3` = lossy/near-lossless
+//!   compressed X-Trans `0x4953`; `3` on 2×2 Bayer returns `UnsupportedFeature`).
 //! - Big-endian CFA header TLV records: `0x0100` (`RawImageFullSize`), `0x0121`
 //!   (`RawImageSize`), `0x0110` (`RawImageCropTopLeft`), `0x0111` (`RawImageCroppedSize`),
 //!   `0x0131` (`XTransLayout`, 36 bytes `0=R, 1=G, 2=B` stored in reverse row-major order
@@ -17,23 +17,26 @@
 //!   `FujiIFD` (`0xF000`). Non-JPEG previews are skipped after a 2-byte `SOI` peek.
 //! - CFA payload either as an embedded TIFF container (`II*\0`/`MM\0*`, supporting
 //!   uncompressed/packed `Compression` 1/32769, LJPEG-92 `Compression` 7, and Fuji
-//!   lossless compressed `Compression` 65000 or `RAFCompression=2` with `Compression` 1),
-//!   a direct `RAFCompression=2` `0x4953` compressed stream, or raw unpacked 16-bit LE /
+//!   compressed `Compression` 65000 or `RAFCompression=2`/`3` with `Compression` 1),
+//!   a direct `RAFCompression=2`/`3` `0x4953` compressed stream, or raw unpacked 16-bit LE /
 //!   packed 14-bit LE / packed 12-bit LE Bayer or 6×6 X-Trans data.
-//! - Clean-room table-free Fujifilm `0x4953` (`"IS"`) lossless compressed profile:
-//!   16-byte BE header (`signature=0x4953`, `version=1`, `raw_type=16`, `raw_bits` in
+//! - Clean-room table-free Fujifilm `0x4953` (`"IS"`) compressed profiles:
+//!   16-byte BE header (`signature=0x4953`, `version=1` lossless or `version=0` lossy
+//!   `RAFCompression=3`, `raw_type=16` X-Trans or `raw_type=0` 2×2 Bayer, `raw_bits` in
 //!   `8..=16`, `raw_height`, `raw_rounded_width`, `raw_width`, `block_size`,
 //!   `blocks_in_row`, `total_lines` with `raw_height == 6 * total_lines`) followed by
 //!   `blocks_in_row` BE `u32` vertical-strip byte counts (zero-padded to a 16-byte
-//!   boundary) and independent MSB-first 6-row macro-line strips using 41-context
-//!   (`q_point = [0, 0x12, 0x43, 0x114, max_val]`, `min_value = 0x40`,
-//!   `max_bits = 4 * raw_bits`, escape at `3 * raw_bits - 1` leading zeros)
-//!   even/odd gradient-adaptive prediction and Golomb-Rice coding with
-//!   modulo-`2^raw_bits` reconstruction. The 6×6 X-Trans profile (`block_size % 6 == 0`)
-//!   uses the 6-pass, lag-4 interleaved `(R, G, B)` rolling-line scan verified against
-//!   real CC0-1.0 Fujifilm X-Trans `RAFCompression=2` files (X-T2, X-S10); the 2×2 Bayer
-//!   profile (`block_size % 2 == 0`) uses compact MED/midpoint even/odd prediction and
-//!   has not yet been verified against real compressed Bayer RAF firmware.
+//!   boundary), an optional per-block 16-byte-aligned `total_lines`-byte quantization
+//!   table for `version=0` lossy streams, and independent MSB-first 6-row macro-line
+//!   strips using 41-context (`q_point = [q, 0x12+3q, 0x43+5q, 0x114+7q, max_val]`,
+//!   `min_value = 0x40`, `max_bits = 4 * raw_bits`, escape at `3 * raw_bits - 1` leading
+//!   zeros) even/odd gradient-adaptive prediction and Golomb-Rice coding. Both the 6×6
+//!   X-Trans profile (`block_size % 6 == 0`, lossless `RAFCompression=2` verified on X-T2
+//!   and X-S10, and 4-slot near-lossless `RAFCompression=3` verified on X-S10) and the
+//!   2×2 Bayer lossless profile (`block_size % 4 == 0`, shared-G 6-row lag-4 rolling-line
+//!   scan with `ry % 3` contexts, verified on GFX 50S) reuse `FujiLineRing`. Lossy
+//!   `RAFCompression=3` on 2×2 Bayer returns `UnsupportedFeature` (not yet verified on a
+//!   real CC0-1.0 sample).
 //! - Seekable ROI decoding (`decode_roi`) skipping non-intersecting raw rows, TIFF strips,
 //!   and compressed horizontal/vertical strips, shifting both Bayer and 6×6 X-Trans CFA
 //!   phases accurately, plus budget-capped parallel strip/block dispatch.
@@ -47,23 +50,21 @@ use crate::dng::{
     ParsedIfd, TiffReaderCtx, map_xtrans_black_level_36, read_chunk_bytes, read_u16_from,
     read_u32_from,
 };
-use crate::unpack::{
-    RawMosaicBuffer, RawPackFormat, XTransPattern, bayer_channel_at, unpack_packed_rows,
-};
+use crate::unpack::{RawMosaicBuffer, RawPackFormat, XTransPattern, unpack_packed_rows};
 
 use super::{
     COMPRESSION_FUJI_RAF, COMPRESSION_JPEG, COMPRESSION_PACKED_RAW, COMPRESSION_UNCOMPRESSED,
     CachedSpanSource, CameraRawFormat, CameraRawMetadata, ChunkBoundsSpec, CommonMeta, CropRect,
     DecodeCtx, MsbBitReader, PartialCrop, RAF_MAGIC, RATIO_CHECK_MIN_BYTES, RawExec, RawPlan,
     RawPlanKind, Region, StripChunk, SubSliceSource, TAG_AS_SHOT_NEUTRAL, TAG_BITS_PER_SAMPLE,
-    TAG_BLACK_LEVEL, TAG_COMPRESSION, TAG_EXIF_IFD, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MAKE,
-    TAG_MAKER_NOTE, TAG_MODEL, TAG_WHITE_LEVEL, TYPE_IFD, TYPE_LONG, alloc_px_count, build_mosaic,
-    check_mosaic_bytes, collect_strips, decode_ljpeg_strips_region, decode_packed_strips_region,
-    intersecting_strips, parse_embedded_ifd, parse_orientation, read_active_area_ifd,
-    read_bounded_ascii, read_cfa_pattern, read_common_meta, read_partial_crop_ifd,
-    select_pack_format, select_raw_ifd, shift_cfa_for_crop, split_row_bands, validate_active_area,
-    validate_bit_depth, validate_default_crop, validate_raw_chunk, walk_tiff_ifds_seeded,
-    wb_rgb_gains_to_neutral,
+    TAG_BLACK_LEVEL, TAG_COMPRESSION, TAG_EXIF_COLOR_SPACE, TAG_EXIF_IFD, TAG_IMAGE_LENGTH,
+    TAG_IMAGE_WIDTH, TAG_MAKE, TAG_MAKER_NOTE, TAG_MODEL, TAG_WHITE_LEVEL, TYPE_IFD, TYPE_LONG,
+    alloc_px_count, build_mosaic, check_mosaic_bytes, collect_strips, decode_ljpeg_strips_region,
+    decode_packed_strips_region, intersecting_strips, parse_embedded_ifd, parse_orientation,
+    read_active_area_ifd, read_bounded_ascii, read_cfa_pattern, read_common_meta,
+    read_jpeg_app1_exif_tiff, read_partial_crop_ifd, select_pack_format, select_raw_ifd,
+    shift_cfa_for_crop, split_row_bands, validate_active_area, validate_bit_depth,
+    validate_default_crop, validate_raw_chunk, walk_tiff_ifds_seeded, wb_rgb_gains_to_neutral,
 };
 
 const RAF_HEADER_LEN: u64 = 108;
@@ -84,7 +85,6 @@ const TAG_FUJI_STRIP_OFFSETS: u16 = 0xF007;
 const TAG_FUJI_STRIP_BYTE_COUNTS: u16 = 0xF008;
 const TAG_FUJI_BLACK_LEVEL: u16 = 0xF00A;
 const TAG_FUJI_WB_GRB: u16 = 0xF00E;
-const TAG_EXIF_COLOR_SPACE: u16 = 0xA001;
 const TAG_FUJI_MN_SERIAL: u16 = 0x0010;
 const TAG_FUJI_MN_DYNAMIC_RANGE: u16 = 0x1400;
 const TAG_FUJI_MN_DEV_DYNAMIC_RANGE: u16 = 0x1403;
@@ -94,22 +94,23 @@ const TAG_FUJI_MN_MAX_AP_MIN: u16 = 0x1406;
 const TAG_FUJI_MN_MAX_AP_MAX: u16 = 0x1407;
 const TAG_FUJI_MN_AUTO_DYNAMIC_RANGE: u16 = 0x140B;
 
-const MAX_JPEG_MARKERS: usize = 32;
-const MAX_JPEG_FILL_BYTES: usize = 16;
 const MAX_FUJI_MN_IFDS: u32 = 4;
 const MAX_FUJI_SERIAL_BYTES: u64 = 128;
 const MAX_FUJI_BLACK_ENTRIES: u64 = 36;
 
-// Fujifilm 0x4953 ("IS") lossless compressed stream constants.
+// Fujifilm 0x4953 ("IS") compressed stream constants.
 const FUJI_COMP_HEADER_LEN: u64 = 16;
 const FUJI_COMP_SIGNATURE: u16 = 0x4953;
-const FUJI_COMP_VERSION: u8 = 1;
-const FUJI_COMP_RAW_TYPE: u8 = 16;
+const FUJI_COMP_VERSION_LOSSY: u8 = 0;
+const FUJI_COMP_VERSION_LOSSLESS: u8 = 1;
+const FUJI_COMP_RAW_TYPE_BAYER: u8 = 0;
+const FUJI_COMP_RAW_TYPE_XTRANS: u8 = 16;
 const FUJI_MACRO_ROWS: u32 = 6;
 const FUJI_GRAD_CONTEXTS: usize = 41;
 const FUJI_MIN_VALUE: u32 = 0x40;
 const FUJI_COMP_HEADER_ALIGN: u64 = 16;
 const FUJI_MAX_TRAILING_PAD_BYTES: usize = 15;
+const FUJI_LOSSY_SLOTS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct FujiBlockChunk {
@@ -124,12 +125,24 @@ struct FujiCompressedStrip {
     total_lines: u32,
     raw_bits: u8,
     blocks: Vec<FujiBlockChunk>,
+    /// Optional per-block macro-line quantization table (`blocks.len() * total_lines` bytes)
+    /// for `version == 0` (`RAFCompression=3`) lossy streams.
+    q_table: Option<Vec<u8>>,
+}
+
+impl FujiCompressedStrip {
+    #[inline]
+    fn block_q_table(&self, bx: usize) -> Option<&[u8]> {
+        let tl = self.total_lines as usize;
+        self.q_table
+            .as_deref()
+            .map(|qt| &qt[bx * tl..(bx + 1) * tl])
+    }
 }
 
 struct FujiCompressedPlan {
     strips: Vec<FujiCompressedStrip>,
     base_cfa: CfaPattern,
-    base_xtrans: Option<XTransPattern>,
 }
 
 pub(super) struct RafPlan {
@@ -322,12 +335,6 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
         let mut comp_buf = [0u8; 4];
         source.read_exact_at(108, &mut comp_buf)?;
         let code = u32::from_be_bytes(comp_buf);
-        if code == 3 {
-            return Err(ImgError::unsupported(
-                "Fujifilm RAF lossy compressed bitstream (RAFCompression=3) is not supported",
-                Some(108),
-            ));
-        }
         raf_comp = Some(code);
     }
 
@@ -342,8 +349,9 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
     // Skip the peek when uncompressed `cfa_len` already matches an exact raw packed/unpacked
     // geometry for the declared CFA header dimensions: this avoids both misclassifying raw
     // pixel bytes starting with `II*\0`/`MM\0*` and double-reading `cfa_off..+8` on decode.
-    let is_raf_lossless = raf_comp == Some(2);
-    let matches_exact_raw = !is_raf_lossless
+    let is_raf_lossy = raf_comp == Some(3);
+    let is_raf_compressed = matches!(raf_comp, Some(2 | 3));
+    let matches_exact_raw = !is_raf_compressed
         && hdr_dims.is_some_and(|(w, h)| select_raf_raw_pack(w, h, cfa_len).is_ok());
     let mut peeked_probe: Option<[u8; 8]> = None;
     let mut is_embedded_tiff = None;
@@ -382,14 +390,15 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
                 cfa_len,
                 big_endian,
                 probe,
-                is_raf_lossless,
+                is_raf_compressed,
+                is_raf_lossy,
             },
             &cfa_hdr,
             &mut total_entries,
             &mut total_meta_bytes,
             budget,
         )?
-    } else if is_raf_lossless {
+    } else if is_raf_compressed {
         let (sw, sh) = hdr_dims.ok_or_else(|| {
             ImgError::malformed(
                 "RAF CFA header missing RawImageFullSize (0x0100) / RawImageSize (0x0121)",
@@ -413,6 +422,7 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
                 expected_h: sh,
                 total_image_raw_bytes: raw_bytes,
                 is_xtrans: cfa == CfaPattern::XTrans6x6,
+                is_lossy: is_raf_lossy,
             },
             &mut total_meta_bytes,
             budget,
@@ -426,11 +436,10 @@ pub(super) fn inspect<S: ByteSource + ?Sized>(
             bit_depth: bd,
             base_cfa: cfa,
             base_xtrans: xp,
-            compression: 2,
+            compression: if is_raf_lossy { 3 } else { 2 },
             encoding: RafEncoding::Compressed(FujiCompressedPlan {
                 strips: vec![strip],
                 base_cfa: cfa,
-                base_xtrans: xp,
             }),
             frames: 1,
             chunks_inspected: u32::try_from(n_blocks).unwrap_or(u32::MAX),
@@ -632,7 +641,8 @@ struct EmbeddedTiffSpec {
     cfa_len: u64,
     big_endian: bool,
     probe: [u8; 8],
-    is_raf_lossless: bool,
+    is_raf_compressed: bool,
+    is_raf_lossy: bool,
 }
 
 fn inspect_embedded_tiff<S: ByteSource + ?Sized>(
@@ -746,8 +756,8 @@ fn inspect_embedded_tiff<S: ByteSource + ?Sized>(
         }
     };
 
-    let is_fuji_comp =
-        comp == COMPRESSION_FUJI_RAF || (spec.is_raf_lossless && comp == COMPRESSION_UNCOMPRESSED);
+    let is_fuji_comp = comp == COMPRESSION_FUJI_RAF
+        || (spec.is_raf_compressed && comp == COMPRESSION_UNCOMPRESSED);
     let (enc, reported_comp, chunks) = if is_fuji_comp {
         let strips = gather_strips(true)?;
         let is_xtrans = cfa == CfaPattern::XTrans6x6;
@@ -764,6 +774,7 @@ fn inspect_embedded_tiff<S: ByteSource + ?Sized>(
                     expected_h: s.rows,
                     total_image_raw_bytes: raw_bytes,
                     is_xtrans,
+                    is_lossy: spec.is_raf_lossy,
                 },
                 total_meta_bytes,
                 budget,
@@ -799,7 +810,9 @@ fn inspect_embedded_tiff<S: ByteSource + ?Sized>(
             }
             bd = validate_bit_depth(u64::from(rb), "RAF")?;
         }
-        let code = if comp == COMPRESSION_FUJI_RAF {
+        let code = if spec.is_raf_lossy {
+            3
+        } else if comp == COMPRESSION_FUJI_RAF {
             COMPRESSION_FUJI_RAF as u32
         } else {
             2
@@ -808,7 +821,6 @@ fn inspect_embedded_tiff<S: ByteSource + ?Sized>(
             RafEncoding::Compressed(FujiCompressedPlan {
                 strips: parsed_strips,
                 base_cfa: cfa,
-                base_xtrans: xp,
             }),
             code,
             u32::try_from(total_blocks).unwrap_or(u32::MAX),
@@ -978,83 +990,17 @@ fn read_jpeg_app1_exif<S: ByteSource + ?Sized>(
     total_meta_bytes: &mut u64,
     budget: &ResourceBudget,
 ) -> ImgResult<FujiExifMeta> {
-    let read_opt = |off: u64, dst: &mut [u8]| -> ImgResult<bool> {
-        match source.read_exact_at(off, dst) {
-            Ok(()) => Ok(true),
-            Err(ImgError::IoError {
-                io_kind: IoErrorKind::UnexpectedEof,
-                ..
-            }) if is_prefix => Ok(false),
-            Err(err) => Err(err),
-        }
-    };
-
-    let mut soi = [0u8; 2];
-    if !read_opt(jpeg_off, &mut soi)? || soi != [0xFF, 0xD8] {
-        return Ok(FujiExifMeta::default());
+    match read_jpeg_app1_exif_tiff(
+        source,
+        jpeg_off,
+        jpeg_len,
+        is_prefix,
+        total_meta_bytes,
+        budget,
+    )? {
+        Some(tiff_buf) => parse_fuji_exif_tiff(&tiff_buf, total_entries, budget),
+        None => Ok(FujiExifMeta::default()),
     }
-    let jpeg_end = jpeg_off + jpeg_len;
-    let mut pos = jpeg_off + 2;
-    for _ in 0..MAX_JPEG_MARKERS {
-        if pos + 2 > jpeg_end {
-            break;
-        }
-        let mut mk = [0u8; 2];
-        if !read_opt(pos, &mut mk)? || mk[0] != 0xFF {
-            break;
-        }
-        pos += 2;
-        let mut code = mk[1];
-        let mut fills = 0usize;
-        while code == 0xFF && fills < MAX_JPEG_FILL_BYTES && pos < jpeg_end {
-            let mut b = [0u8; 1];
-            if !read_opt(pos, &mut b)? {
-                return Ok(FujiExifMeta::default());
-            }
-            code = b[0];
-            pos += 1;
-            fills += 1;
-        }
-        match code {
-            0x00 | 0xFF | 0xD9 | 0xDA | 0xC0..=0xC3 => break,
-            0x01 | 0xD0..=0xD8 => continue,
-            _ => {}
-        }
-        if pos + 2 > jpeg_end {
-            break;
-        }
-        let mut len_buf = [0u8; 2];
-        if !read_opt(pos, &mut len_buf)? {
-            break;
-        }
-        let seg_len = u64::from(u16::from_be_bytes(len_buf));
-        if seg_len < 2 || pos.saturating_add(seg_len) > jpeg_end {
-            break;
-        }
-        if code == 0xE1 && seg_len >= 16 {
-            let mut sig = [0u8; 6];
-            if !read_opt(pos + 2, &mut sig)? {
-                break;
-            }
-            if &sig == b"Exif\0\0" {
-                let tiff_len = seg_len - 8;
-                let next_meta = total_meta_bytes.saturating_add(tiff_len);
-                budget.check_metadata_bytes(next_meta)?;
-                let tiff_buf = match read_chunk_bytes(source, pos + 8, tiff_len, budget) {
-                    Ok(b) => b,
-                    Err(ImgError::IoError {
-                        io_kind: IoErrorKind::UnexpectedEof,
-                        ..
-                    }) if is_prefix => return Ok(FujiExifMeta::default()),
-                    Err(err) => return Err(err),
-                };
-                *total_meta_bytes = next_meta;
-                return parse_fuji_exif_tiff(&tiff_buf, total_entries, budget);
-            }
-        }
-        pos += seg_len;
-    }
-    Ok(FujiExifMeta::default())
 }
 
 fn parse_fuji_exif_tiff(
@@ -1409,6 +1355,7 @@ struct FujiStripSpec {
     expected_h: u32,
     total_image_raw_bytes: u64,
     is_xtrans: bool,
+    is_lossy: bool,
 }
 
 fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
@@ -1417,6 +1364,12 @@ fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
     total_meta_bytes: &mut u64,
     budget: &ResourceBudget,
 ) -> ImgResult<FujiCompressedStrip> {
+    if spec.is_lossy && !spec.is_xtrans {
+        return Err(ImgError::unsupported(
+            "Fujifilm RAF lossy compressed bitstream (RAFCompression=3) is only supported for 6x6 X-Trans",
+            Some(spec.offset),
+        ));
+    }
     if spec.byte_count < FUJI_COMP_HEADER_LEN {
         return Err(ImgError::malformed_bounds(
             "Fuji compressed RAF strip smaller than 16-byte header",
@@ -1435,16 +1388,28 @@ fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
         ));
     }
     let version = hdr[2];
-    if version != FUJI_COMP_VERSION {
+    let expected_ver = if spec.is_lossy {
+        FUJI_COMP_VERSION_LOSSY
+    } else {
+        FUJI_COMP_VERSION_LOSSLESS
+    };
+    if version != expected_ver {
         return Err(ImgError::unsupported(
-            format!("unsupported Fuji compressed RAF version {version} (expected 1)"),
+            format!("unsupported Fuji compressed RAF version {version} (expected {expected_ver})"),
             Some(spec.offset + 2),
         ));
     }
     let raw_type = hdr[3];
-    if raw_type != FUJI_COMP_RAW_TYPE {
+    let expected_type = if spec.is_xtrans {
+        FUJI_COMP_RAW_TYPE_XTRANS
+    } else {
+        FUJI_COMP_RAW_TYPE_BAYER
+    };
+    if raw_type != expected_type {
         return Err(ImgError::unsupported(
-            format!("unsupported Fuji compressed RAF raw_type {raw_type} (expected 16)"),
+            format!(
+                "unsupported Fuji compressed RAF raw_type {raw_type} (expected {expected_type})"
+            ),
             Some(spec.offset + 3),
         ));
     }
@@ -1492,7 +1457,7 @@ fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
             Some(spec.offset + 5),
         ));
     }
-    let align = if spec.is_xtrans { 6u32 } else { 2u32 };
+    let align = if spec.is_xtrans { 6u32 } else { 4u32 };
     if !block_size.is_multiple_of(align) {
         return Err(ImgError::malformed(
             format!("Fuji compressed RAF block_size ({block_size}) must be a multiple of {align}"),
@@ -1541,6 +1506,54 @@ fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
         .checked_add(spec.byte_count)
         .ok_or_else(|| ImgError::overflow("fuji_strip_end", Some(spec.offset), None))?;
     let mut cur_off = spec.offset + hdr_total;
+    let q_table = if spec.is_lossy {
+        let q_stride = u64::from(total_lines).next_multiple_of(FUJI_COMP_HEADER_ALIGN);
+        let q_bytes = q_stride
+            .checked_mul(u64::from(blocks_in_row))
+            .ok_or_else(|| ImgError::overflow("fuji_q_table_bytes", None, None))?;
+        let q_end = cur_off
+            .checked_add(q_bytes)
+            .ok_or_else(|| ImgError::overflow("fuji_q_table_end", Some(cur_off), Some(q_bytes)))?;
+        if q_end > strip_end {
+            return Err(ImgError::malformed_bounds(
+                "truncated Fuji lossy RAF quantization table",
+                Some(cur_off),
+                q_end,
+                strip_end,
+            ));
+        }
+        *total_meta_bytes = total_meta_bytes.saturating_add(q_bytes);
+        budget.check_metadata_bytes(*total_meta_bytes)?;
+        let raw_q = read_chunk_bytes(source, cur_off, q_bytes, budget)?;
+        let tl = total_lines as usize;
+        let stride = q_stride as usize;
+        let max_q = ((1u32 << raw_bits) - 1) / 2;
+        let mut packed = Vec::with_capacity(tl * blocks_in_row as usize);
+        for b in 0..blocks_in_row as usize {
+            let row = &raw_q[b * stride..(b + 1) * stride];
+            if !row[tl..].iter().all(|&v| v == 0) {
+                return Err(ImgError::malformed(
+                    "Fuji lossy RAF quantization table alignment padding must be zero",
+                    Some(cur_off + (b * stride + tl) as u64),
+                ));
+            }
+            for &qv in &row[..tl] {
+                if u32::from(qv) > max_q {
+                    return Err(ImgError::malformed_bounds(
+                        "Fuji lossy RAF quantization step exceeds sample range",
+                        Some(cur_off + (b * stride) as u64),
+                        u64::from(max_q),
+                        u64::from(qv),
+                    ));
+                }
+            }
+            packed.extend_from_slice(&row[..tl]);
+        }
+        cur_off = q_end;
+        Some(packed)
+    } else {
+        None
+    };
     let mut total_block_bytes = 0u64;
     let mut blocks = Vec::with_capacity(blocks_in_row as usize);
     let (words, _) = table_slice.as_chunks::<4>();
@@ -1585,6 +1598,7 @@ fn parse_fuji_compressed_strip<S: ByteSource + ?Sized>(
         total_lines,
         raw_bits,
         blocks,
+        q_table,
     })
 }
 
@@ -1597,37 +1611,54 @@ struct FujiGradState {
 #[derive(Clone, Copy)]
 struct FujiParams {
     raw_bits: u32,
+    qbpp: u32,
     max_zeros: u32,
     total_values: i32,
-    total_values_u32: u32,
+    range: u32,
+    q0: i32,
     q1: i32,
     q2: i32,
     q3: i32,
+    step: i32,
+    range_span: i32,
     init_sum: u32,
 }
 
 impl FujiParams {
     fn new(raw_bits: u8) -> Self {
+        Self::with_q(raw_bits, 0)
+    }
+
+    fn with_q(raw_bits: u8, q: u8) -> Self {
         let rb = u32::from(raw_bits);
         let total_values_u32 = 1u32 << rb;
         let total_values = total_values_u32 as i32;
         let max_val = total_values - 1;
+        let qi = i32::from(q);
+        let step = 2 * qi + 1;
+        let range = ((max_val + 2 * qi) / step + 1) as u32;
+        // Standard JPEG-LS `qbpp = ceil(log2(range))` and `LIMIT - qbpp - 1` (`LIMIT = 4 * rb`).
+        let qbpp = (32 - (range - 1).leading_zeros()).max(1);
         Self {
             raw_bits: rb,
-            max_zeros: 3 * rb - 1, // max_bits (4 * raw_bits) - raw_bits - 1
+            qbpp,
+            max_zeros: 4 * rb - qbpp - 1,
             total_values,
-            total_values_u32,
-            q1: 0x12.min(max_val),
-            q2: 0x43.min(max_val),
-            q3: 0x114.min(max_val),
-            init_sum: ((total_values_u32 + 32) >> 6).max(2),
+            range,
+            q0: qi,
+            q1: (0x12 + 3 * qi).min(max_val),
+            q2: (0x43 + 5 * qi).min(max_val),
+            q3: (0x114 + 7 * qi).min(max_val),
+            step,
+            range_span: (range as i32) * step,
+            init_sum: ((range + 32) >> 6).max(2),
         }
     }
 
     #[inline]
     fn quantize(self, diff: i32) -> i32 {
         let a = diff.abs();
-        let q = i32::from(a > 0)
+        let q = i32::from(a > self.q0)
             + i32::from(a >= self.q1)
             + i32::from(a >= self.q2)
             + i32::from(a >= self.q3);
@@ -1636,26 +1667,12 @@ impl FujiParams {
 }
 
 #[inline]
-fn fuji_med(ra: i32, rb: i32, rc: i32) -> i32 {
-    let hi = ra.max(rb);
-    let lo = ra.min(rb);
-    if rc >= hi {
-        lo
-    } else if rc <= lo {
-        hi
-    } else {
-        ra + rb - rc
-    }
-}
-
-#[inline]
-fn decode_fuji_sample(
+fn decode_fuji_diff(
     br: &mut MsbBitReader<'_>,
     params: FujiParams,
     grad: i32,
-    interp: i32,
     grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
-) -> ImgResult<u16> {
+) -> ImgResult<i32> {
     let st = &mut grads[grad.unsigned_abs() as usize];
     let mut k = st
         .count
@@ -1669,13 +1686,13 @@ fn decode_fuji_sample(
     let code = if zeros < params.max_zeros {
         (zeros << k) | br.read_bits(k as u8)?
     } else {
-        br.read_bits(params.raw_bits as u8)? + 1
+        br.read_bits(params.qbpp as u8)? + 1
     };
-    if code >= params.total_values_u32 {
+    if code >= params.range {
         return Err(ImgError::malformed_bounds(
             "Fuji compressed RAF Golomb-Rice code exceeds sample range",
             None,
-            u64::from(params.total_values_u32 - 1),
+            u64::from(params.range - 1),
             u64::from(code),
         ));
     }
@@ -1693,7 +1710,18 @@ fn decode_fuji_sample(
         st.count >>= 1;
     }
     st.count += 1;
+    Ok(diff)
+}
 
+#[inline]
+fn decode_fuji_sample(
+    br: &mut MsbBitReader<'_>,
+    params: FujiParams,
+    grad: i32,
+    interp: i32,
+    grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+) -> ImgResult<u16> {
+    let diff = decode_fuji_diff(br, params, grad, grads)?;
     let mut val = interp + diff;
     if val < 0 {
         val += params.total_values;
@@ -1703,53 +1731,83 @@ fn decode_fuji_sample(
     Ok(val as u16)
 }
 
-fn decode_fuji_compact_line(
-    br: &mut MsbBitReader<'_>,
+trait FujiSampleCoder {
+    fn decode(
+        &mut self,
+        br: &mut MsbBitReader<'_>,
+        d1: i32,
+        d2: i32,
+        interp: i32,
+    ) -> ImgResult<u16>;
+}
+
+struct FujiLosslessCoder<'a> {
     params: FujiParams,
-    prev: &mut [u16],
-    cur: &mut [u16],
-    grad_even: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
-    grad_odd: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
-) -> ImgResult<()> {
-    let lw = cur.len();
-    let mut k = 0usize;
-    while k < lw {
-        let rb = i32::from(prev[k + 1]);
-        let rc = i32::from(prev[k]);
-        let ra = if k >= 2 { i32::from(cur[k - 2]) } else { rb };
-        let grad = 9 * params.quantize(rb - rc) + params.quantize(rc - ra);
-        let interp = fuji_med(ra, rb, rc);
-        cur[k] = decode_fuji_sample(br, params, grad, interp, grad_even)?;
-        k += 2;
+    grads: &'a mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+}
+
+impl FujiSampleCoder for FujiLosslessCoder<'_> {
+    #[inline]
+    fn decode(
+        &mut self,
+        br: &mut MsbBitReader<'_>,
+        d1: i32,
+        d2: i32,
+        interp: i32,
+    ) -> ImgResult<u16> {
+        let grad = 9 * self.params.quantize(d1) + self.params.quantize(d2);
+        decode_fuji_sample(br, self.params, grad, interp, self.grads)
     }
-    let mut k = 1usize;
-    while k < lw {
-        let ra = i32::from(cur[k - 1]);
-        let rr = if k + 1 < lw {
-            i32::from(cur[k + 1])
+}
+
+struct FujiLossyCoder<'a> {
+    qv: u8,
+    slots: &'a [FujiParams; FUJI_LOSSY_SLOTS],
+    grads: &'a mut [[FujiGradState; FUJI_GRAD_CONTEXTS]; FUJI_LOSSY_SLOTS],
+}
+
+impl FujiSampleCoder for FujiLossyCoder<'_> {
+    #[inline]
+    fn decode(
+        &mut self,
+        br: &mut MsbBitReader<'_>,
+        d1: i32,
+        d2: i32,
+        interp: i32,
+    ) -> ImgResult<u16> {
+        // Gradient-activity quantizer ramp verified black-box on CC0-1.0 X-S10 RAFCompression=3:
+        // slots 0..=2 persist across the strip for q = 0/1/2; slot 3 holds the active macro-line
+        // qv and resets only when qv changes.
+        let sm = d1.abs() + d2.abs();
+        let sl = if sm <= 5 && self.qv > 0 {
+            0
+        } else if sm == 6 && self.qv > 1 {
+            1
+        } else if sm == 7 && self.qv > 2 {
+            2
         } else {
-            ra
+            3
         };
-        let rb = i32::from(prev[k + 1]);
-        let rc = i32::from(prev[k]);
-        let grad = 9 * params.quantize(rb - rc) + params.quantize(rr - ra);
-        let interp = (ra + rr + 1) >> 1;
-        cur[k] = decode_fuji_sample(br, params, grad, interp, grad_odd)?;
-        k += 2;
+        let p = self.slots[sl];
+        let grad = 9 * p.quantize(d1) + p.quantize(d2);
+        let diff = decode_fuji_diff(br, p, grad, &mut self.grads[sl])?;
+        let mut val = interp + diff * p.step;
+        if val < -p.q0 {
+            val += p.range_span;
+        } else if val >= p.total_values + p.q0 {
+            val -= p.range_span;
+        }
+        Ok(val.clamp(0, p.total_values - 1) as u16)
     }
-    prev[1..=lw].copy_from_slice(cur);
-    prev[0] = cur[0];
-    prev[lw + 1] = cur[lw - 1];
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
-struct FujiBlockDecodeSpec {
+struct FujiBlockDecodeSpec<'a> {
     block_size: usize,
     total_lines: usize,
     raw_bits: u8,
     base_cfa: CfaPattern,
-    base_xtrans: Option<XTransPattern>,
+    q_table: Option<&'a [u8]>,
     local_x0: usize,
     local_x1: usize,
     local_y0: usize,
@@ -1762,13 +1820,9 @@ struct FujiBlockDecodeSpec {
 #[inline]
 fn fuji_line_scratch_bytes(block_size: u32, is_xtrans: bool) -> u64 {
     let bs = u64::from(block_size);
-    if is_xtrans {
-        // 3 rolling lines (l2, l1, l0) per (R, G, B) plane of width 2 * (bs / 3) + 2 (u16).
-        (2 * (bs / 3) + 2).saturating_mul(9 * 2)
-    } else {
-        // 3 padded prev planes + cur of width block_size / 2 (all u16).
-        (bs / 2 + 2).saturating_mul(4 * 2)
-    }
+    let lw = if is_xtrans { bs / 3 } else { bs / 4 };
+    // 3 rolling lines (l2, l1, l0) per (R, G, B) plane of width 2 * lw + 2 (u16).
+    (2 * lw + 2).saturating_mul(9 * 2)
 }
 
 /// Three-line rolling predictor ring for one Fujifilm `0x4953` X-Trans color plane.
@@ -1821,43 +1875,39 @@ impl FujiLineRing {
     }
 
     #[inline]
-    fn decode_even(
+    fn decode_even<C: FujiSampleCoder>(
         &mut self,
         pos: usize,
         br: &mut MsbBitReader<'_>,
-        params: FujiParams,
-        grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+        coder: &mut C,
     ) -> ImgResult<u16> {
         let ra = i32::from(self.l1[pos]);
         let rb = i32::from(self.l1[pos + 1]);
         let rc = i32::from(self.l2[pos + 1]);
-        let grad = 9 * params.quantize(rb - rc) + params.quantize(ra - rb);
         let interp = self.interp_even(pos);
-        let val = decode_fuji_sample(br, params, grad, interp, grads)?;
+        let val = coder.decode(br, rb - rc, ra - rb, interp)?;
         self.l0[pos + 1] = val;
         Ok(val)
     }
 
     #[inline]
-    fn decode_odd(
+    fn decode_odd<C: FujiSampleCoder>(
         &mut self,
         pos: usize,
         br: &mut MsbBitReader<'_>,
-        params: FujiParams,
-        grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+        coder: &mut C,
     ) -> ImgResult<u16> {
         let rc = i32::from(self.l1[pos]);
         let rb = i32::from(self.l1[pos + 1]);
         let rd = i32::from(self.l1[pos + 2]);
         let ra = i32::from(self.l0[pos]);
         let rg = i32::from(self.l0[pos + 2]);
-        let grad = 9 * params.quantize(rb - rc) + params.quantize(rc - ra);
         let interp = if (rb > rc && rb > rd) || (rb < rc && rb < rd) {
             (2 * rb + ra + rg) >> 2
         } else {
             (ra + rg) >> 1
         };
-        let val = decode_fuji_sample(br, params, grad, interp, grads)?;
+        let val = coder.decode(br, rb - rc, rc - ra, interp)?;
         self.l0[pos + 1] = val;
         Ok(val)
     }
@@ -1902,13 +1952,12 @@ impl FujiMacroEmit<'_> {
 }
 
 #[inline]
-fn step_fuji_even(
+fn step_fuji_even<C: FujiSampleCoder>(
     ring: &mut FujiLineRing,
     mode: FujiEvenMode,
     i: usize,
     br: &mut MsbBitReader<'_>,
-    params: FujiParams,
-    grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+    coder: &mut C,
     emit: &mut FujiMacroEmit<'_>,
 ) -> ImgResult<()> {
     let pos = 2 * i;
@@ -1919,7 +1968,7 @@ fn step_fuji_even(
         FujiEvenMode::OddIdx(r) => ((i & 1) == 1).then_some(r),
     };
     if let Some(r) = ry {
-        let v = ring.decode_even(pos, br, params, grads)?;
+        let v = ring.decode_even(pos, br, coder)?;
         emit.put(r, 3 * i, v);
     } else {
         ring.l0[pos + 1] = ring.interp_even(pos) as u16;
@@ -1928,16 +1977,15 @@ fn step_fuji_even(
 }
 
 #[inline]
-fn step_fuji_odd(
+fn step_fuji_odd<C: FujiSampleCoder>(
     ring: &mut FujiLineRing,
     pass: FujiPlanePass,
     j: usize,
     br: &mut MsbBitReader<'_>,
-    params: FujiParams,
-    grads: &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
+    coder: &mut C,
     emit: &mut FujiMacroEmit<'_>,
 ) -> ImgResult<()> {
-    let v = ring.decode_odd(2 * j + 1, br, params, grads)?;
+    let v = ring.decode_odd(2 * j + 1, br, coder)?;
     let (ry, col) = if (j & 1) == 0 {
         pass.odd_even_j
     } else {
@@ -1948,32 +1996,28 @@ fn step_fuji_odd(
 }
 
 #[inline]
-fn decode_fuji_xtrans_pass(
+fn decode_fuji_xtrans_pass<C: FujiSampleCoder>(
     planes: (&mut FujiLineRing, &mut FujiLineRing),
     passes: (FujiPlanePass, FujiPlanePass),
     lw: usize,
     br: &mut MsbBitReader<'_>,
-    params: FujiParams,
-    grads: (
-        &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
-        &mut [FujiGradState; FUJI_GRAD_CONTEXTS],
-    ),
+    coders: (&mut C, &mut C),
     emit: &mut FujiMacroEmit<'_>,
 ) -> ImgResult<()> {
     let (pa, pb) = planes;
     let (sa, sb) = passes;
-    let (ge, go) = grads;
+    let (ce, co) = coders;
     pa.begin_line(lw);
     pb.begin_line(lw);
     for i in 0..lw + 4 {
         if i < lw {
-            step_fuji_even(pa, sa.even, i, br, params, ge, emit)?;
-            step_fuji_even(pb, sb.even, i, br, params, ge, emit)?;
+            step_fuji_even(pa, sa.even, i, br, ce, emit)?;
+            step_fuji_even(pb, sb.even, i, br, ce, emit)?;
         }
         if i >= 4 {
             let j = i - 4;
-            step_fuji_odd(pa, sa, j, br, params, go, emit)?;
-            step_fuji_odd(pb, sb, j, br, params, go, emit)?;
+            step_fuji_odd(pa, sa, j, br, co, emit)?;
+            step_fuji_odd(pb, sb, j, br, co, emit)?;
         }
     }
     pa.rotate();
@@ -1981,161 +2025,240 @@ fn decode_fuji_xtrans_pass(
     Ok(())
 }
 
-fn decode_fuji_block_into(src: &[u8], spec: FujiBlockDecodeSpec, dst: &mut [u16]) -> ImgResult<()> {
-    let params = FujiParams::new(spec.raw_bits);
-    let init = FujiGradState {
-        sum: params.init_sum,
+#[inline]
+fn make_fuji_emit<'a>(
+    dst: &'a mut [u16],
+    spec: FujiBlockDecodeSpec<'_>,
+    ml: usize,
+    full_x: bool,
+) -> FujiMacroEmit<'a> {
+    let mut row_base = [0usize; 6];
+    let mut row_on = [false; 6];
+    let mut any = false;
+    let mut all_y = true;
+    for ry in 0..6usize {
+        let y = ml * 6 + ry;
+        if y >= spec.local_y0 && y < spec.local_y1 {
+            row_on[ry] = true;
+            row_base[ry] = (y - spec.local_y0) * spec.dst_stride + spec.dst_x0;
+            any = true;
+        } else {
+            all_y = false;
+        }
+    }
+    FujiMacroEmit {
+        dst,
+        row_base,
+        row_on,
+        x0: spec.local_x0,
+        x1: spec.local_x1,
+        mask: spec.mask,
+        any,
+        full: full_x && all_y,
+    }
+}
+
+#[inline]
+fn fuji_init_grads(p: FujiParams) -> [FujiGradState; FUJI_GRAD_CONTEXTS] {
+    [FujiGradState {
+        sum: p.init_sum,
         count: 1,
+    }; FUJI_GRAD_CONTEXTS]
+}
+
+fn decode_fuji_xtrans_macro<C: FujiSampleCoder>(
+    rings: (&mut FujiLineRing, &mut FujiLineRing, &mut FujiLineRing),
+    lw: usize,
+    br: &mut MsbBitReader<'_>,
+    even: &mut [C; 3],
+    odd: &mut [C; 3],
+    emit: &mut FujiMacroEmit<'_>,
+) -> ImgResult<()> {
+    use FujiEvenMode::{All, EvenIdx, Interp, OddIdx};
+    let pp = |even, odd_even_j, odd_odd_j| FujiPlanePass {
+        even,
+        odd_even_j,
+        odd_odd_j,
     };
-    let mut grad_even = [[init; FUJI_GRAD_CONTEXTS]; 3];
-    let mut grad_odd = [[init; FUJI_GRAD_CONTEXTS]; 3];
+    let (r, g, b) = rings;
+    let p0 = (pp(Interp, (0, 2), (1, 5)), pp(All(0), (0, 1), (0, 4)));
+    let p1 = (pp(All(1), (1, 1), (1, 4)), pp(Interp, (1, 2), (0, 5)));
+    let p2 = (pp(OddIdx(2), (2, 1), (3, 5)), pp(Interp, (2, 2), (2, 5)));
+    let p3 = (pp(All(3), (3, 1), (3, 4)), pp(EvenIdx(2), (3, 2), (2, 4)));
+    let p4 = (pp(EvenIdx(5), (4, 2), (5, 4)), pp(All(4), (4, 1), (4, 4)));
+    let p5 = (pp(Interp, (5, 2), (5, 5)), pp(OddIdx(5), (5, 1), (4, 5)));
+    decode_fuji_xtrans_pass((r, g), p0, lw, br, (&mut even[0], &mut odd[0]), emit)?;
+    decode_fuji_xtrans_pass((g, b), p1, lw, br, (&mut even[1], &mut odd[1]), emit)?;
+    decode_fuji_xtrans_pass((r, g), p2, lw, br, (&mut even[2], &mut odd[2]), emit)?;
+    decode_fuji_xtrans_pass((g, b), p3, lw, br, (&mut even[0], &mut odd[0]), emit)?;
+    decode_fuji_xtrans_pass((r, g), p4, lw, br, (&mut even[1], &mut odd[1]), emit)?;
+    decode_fuji_xtrans_pass((g, b), p5, lw, br, (&mut even[2], &mut odd[2]), emit)
+}
+
+fn decode_fuji_block_into(
+    src: &[u8],
+    spec: FujiBlockDecodeSpec<'_>,
+    dst: &mut [u16],
+) -> ImgResult<()> {
     let mut br = MsbBitReader::new(src, "Fuji compressed RAF");
     let stop_lines = spec.local_y1.div_ceil(FUJI_MACRO_ROWS as usize);
+    let bs = spec.block_size;
+    let full_x = spec.local_x0 == 0 && spec.local_x1 == bs;
 
     if spec.base_cfa == CfaPattern::XTrans6x6 {
-        let _ = spec.base_xtrans;
-        let bs = spec.block_size;
         let lw = bs / 3;
         let mut r = FujiLineRing::new(lw);
         let mut g = FujiLineRing::new(lw);
         let mut b = FujiLineRing::new(lw);
-        let full_x = spec.local_x0 == 0 && spec.local_x1 == bs;
-        let pp = |even, odd_even_j, odd_odd_j| FujiPlanePass {
-            even,
-            odd_even_j,
-            odd_odd_j,
-        };
-        use FujiEvenMode::{All, EvenIdx, Interp, OddIdx};
-        let p0 = (pp(Interp, (0, 2), (1, 5)), pp(All(0), (0, 1), (0, 4)));
-        let p1 = (pp(All(1), (1, 1), (1, 4)), pp(Interp, (1, 2), (0, 5)));
-        let p2 = (pp(OddIdx(2), (2, 1), (3, 5)), pp(Interp, (2, 2), (2, 5)));
-        let p3 = (pp(All(3), (3, 1), (3, 4)), pp(EvenIdx(2), (3, 2), (2, 4)));
-        let p4 = (pp(EvenIdx(5), (4, 2), (5, 4)), pp(All(4), (4, 1), (4, 4)));
-        let p5 = (pp(Interp, (5, 2), (5, 5)), pp(OddIdx(5), (5, 1), (4, 5)));
-
-        for ml in 0..stop_lines {
-            let mut row_base = [0usize; 6];
-            let mut row_on = [false; 6];
-            let mut any = false;
-            let mut all_y = true;
-            for ry in 0..6usize {
-                let y = ml * 6 + ry;
-                if y >= spec.local_y0 && y < spec.local_y1 {
-                    row_on[ry] = true;
-                    row_base[ry] = (y - spec.local_y0) * spec.dst_stride + spec.dst_x0;
-                    any = true;
-                } else {
-                    all_y = false;
+        if let Some(qt) = spec.q_table {
+            let mut slots = [
+                FujiParams::with_q(spec.raw_bits, 0),
+                FujiParams::with_q(spec.raw_bits, 1),
+                FujiParams::with_q(spec.raw_bits, 2),
+                FujiParams::with_q(spec.raw_bits, 0),
+            ];
+            let init_slots = [
+                fuji_init_grads(slots[0]),
+                fuji_init_grads(slots[1]),
+                fuji_init_grads(slots[2]),
+                fuji_init_grads(slots[3]),
+            ];
+            let mut ge = [init_slots; 3];
+            let mut go = [init_slots; 3];
+            let mut prev_qv: Option<u8> = None;
+            for (ml, &qv) in qt.iter().enumerate().take(stop_lines) {
+                if prev_qv != Some(qv) {
+                    slots[3] = FujiParams::with_q(spec.raw_bits, qv);
+                    let fresh = fuji_init_grads(slots[3]);
+                    for gi in 0..3 {
+                        ge[gi][3] = fresh;
+                        go[gi][3] = fresh;
+                    }
+                    prev_qv = Some(qv);
                 }
+                let [ge0, ge1, ge2] = &mut ge;
+                let [go0, go1, go2] = &mut go;
+                let mut even = [
+                    FujiLossyCoder {
+                        qv,
+                        slots: &slots,
+                        grads: ge0,
+                    },
+                    FujiLossyCoder {
+                        qv,
+                        slots: &slots,
+                        grads: ge1,
+                    },
+                    FujiLossyCoder {
+                        qv,
+                        slots: &slots,
+                        grads: ge2,
+                    },
+                ];
+                let mut odd = [
+                    FujiLossyCoder {
+                        qv,
+                        slots: &slots,
+                        grads: go0,
+                    },
+                    FujiLossyCoder {
+                        qv,
+                        slots: &slots,
+                        grads: go1,
+                    },
+                    FujiLossyCoder {
+                        qv,
+                        slots: &slots,
+                        grads: go2,
+                    },
+                ];
+                let mut emit = make_fuji_emit(dst, spec, ml, full_x);
+                decode_fuji_xtrans_macro(
+                    (&mut r, &mut g, &mut b),
+                    lw,
+                    &mut br,
+                    &mut even,
+                    &mut odd,
+                    &mut emit,
+                )?;
             }
-            let mut emit = FujiMacroEmit {
-                dst,
-                row_base,
-                row_on,
-                x0: spec.local_x0,
-                x1: spec.local_x1,
-                mask: spec.mask,
-                any,
-                full: full_x && all_y,
-            };
-            decode_fuji_xtrans_pass(
-                (&mut r, &mut g),
-                p0,
-                lw,
-                &mut br,
-                params,
-                (&mut grad_even[0], &mut grad_odd[0]),
-                &mut emit,
-            )?;
-            decode_fuji_xtrans_pass(
-                (&mut g, &mut b),
-                p1,
-                lw,
-                &mut br,
-                params,
-                (&mut grad_even[1], &mut grad_odd[1]),
-                &mut emit,
-            )?;
-            decode_fuji_xtrans_pass(
-                (&mut r, &mut g),
-                p2,
-                lw,
-                &mut br,
-                params,
-                (&mut grad_even[2], &mut grad_odd[2]),
-                &mut emit,
-            )?;
-            decode_fuji_xtrans_pass(
-                (&mut g, &mut b),
-                p3,
-                lw,
-                &mut br,
-                params,
-                (&mut grad_even[0], &mut grad_odd[0]),
-                &mut emit,
-            )?;
-            decode_fuji_xtrans_pass(
-                (&mut r, &mut g),
-                p4,
-                lw,
-                &mut br,
-                params,
-                (&mut grad_even[1], &mut grad_odd[1]),
-                &mut emit,
-            )?;
-            decode_fuji_xtrans_pass(
-                (&mut g, &mut b),
-                p5,
-                lw,
-                &mut br,
-                params,
-                (&mut grad_even[2], &mut grad_odd[2]),
-                &mut emit,
-            )?;
+        } else {
+            let params = FujiParams::new(spec.raw_bits);
+            let mut ge = [fuji_init_grads(params); 3];
+            let mut go = [fuji_init_grads(params); 3];
+            let [ge0, ge1, ge2] = &mut ge;
+            let [go0, go1, go2] = &mut go;
+            let mut even = [
+                FujiLosslessCoder { params, grads: ge0 },
+                FujiLosslessCoder { params, grads: ge1 },
+                FujiLosslessCoder { params, grads: ge2 },
+            ];
+            let mut odd = [
+                FujiLosslessCoder { params, grads: go0 },
+                FujiLosslessCoder { params, grads: go1 },
+                FujiLosslessCoder { params, grads: go2 },
+            ];
+            for ml in 0..stop_lines {
+                let mut emit = make_fuji_emit(dst, spec, ml, full_x);
+                decode_fuji_xtrans_macro(
+                    (&mut r, &mut g, &mut b),
+                    lw,
+                    &mut br,
+                    &mut even,
+                    &mut odd,
+                    &mut emit,
+                )?;
+            }
         }
     } else {
-        let lw = spec.block_size / 2;
-        let row_ch = [
-            [
-                bayer_channel_at(spec.base_cfa, 0, 0)?.rgb_index(),
-                bayer_channel_at(spec.base_cfa, 1, 0)?.rgb_index(),
-            ],
-            [
-                bayer_channel_at(spec.base_cfa, 0, 1)?.rgb_index(),
-                bayer_channel_at(spec.base_cfa, 1, 1)?.rgb_index(),
-            ],
-        ];
-        let mut prev = [vec![0u16; lw + 2], vec![0u16; lw + 2], vec![0u16; lw + 2]];
-        let mut cur = vec![0u16; lw];
+        // 2x2 Bayer 0x4953 (raw_type = 0): 6-row macro-lines sharing one G rolling ring
+        // with lag-4 interleaved even/odd pairs and `ry % 3` gradient contexts.
+        let params = FujiParams::new(spec.raw_bits);
+        let mut ge = [fuji_init_grads(params); 3];
+        let mut go = [fuji_init_grads(params); 3];
+        let lw = bs / 4;
+        let mut c0 = FujiLineRing::new(lw);
+        let mut g = FujiLineRing::new(lw);
+        let mut c1 = FujiLineRing::new(lw);
+        let g_first = matches!(spec.base_cfa, CfaPattern::Grbg | CfaPattern::Gbrg);
 
         for ml in 0..stop_lines {
+            let mut emit = make_fuji_emit(dst, spec, ml, full_x);
             for ry in 0..6usize {
-                let y = ml * 6 + ry;
-                let emit = y >= spec.local_y0 && y < spec.local_y1;
-                let dst_row = if emit {
-                    (y - spec.local_y0) * spec.dst_stride + spec.dst_x0
-                } else {
-                    0
+                let (pa, pb) = match (ry & 1, g_first) {
+                    (0, false) => (&mut c0, &mut g),
+                    (1, false) => (&mut g, &mut c1),
+                    (0, true) => (&mut g, &mut c0),
+                    _ => (&mut c1, &mut g),
                 };
-                let chs = row_ch[ry & 1];
-                for (parity, &ch) in chs.iter().enumerate() {
-                    decode_fuji_compact_line(
-                        &mut br,
-                        params,
-                        &mut prev[ch],
-                        &mut cur,
-                        &mut grad_even[ch],
-                        &mut grad_odd[ch],
-                    )?;
-                    if emit {
-                        let first_k = spec.local_x0.saturating_sub(parity).div_ceil(2);
-                        let end_k = spec.local_x1.saturating_sub(parity).div_ceil(2).min(lw);
-                        for (k, &v) in cur[first_k..end_k].iter().enumerate() {
-                            let x = (first_k + k) * 2 + parity;
-                            dst[dst_row + (x - spec.local_x0)] = v & spec.mask;
-                        }
+                let gi = ry % 3;
+                let mut ce = FujiLosslessCoder {
+                    params,
+                    grads: &mut ge[gi],
+                };
+                let mut co = FujiLosslessCoder {
+                    params,
+                    grads: &mut go[gi],
+                };
+                pa.begin_line(lw);
+                pb.begin_line(lw);
+                for i in 0..lw + 4 {
+                    if i < lw {
+                        let va = pa.decode_even(2 * i, &mut br, &mut ce)?;
+                        let vb = pb.decode_even(2 * i, &mut br, &mut ce)?;
+                        emit.put(ry, 4 * i, va);
+                        emit.put(ry, 4 * i + 1, vb);
+                    }
+                    if i >= 4 {
+                        let j = i - 4;
+                        let va = pa.decode_odd(2 * j + 1, &mut br, &mut co)?;
+                        let vb = pb.decode_odd(2 * j + 1, &mut br, &mut co)?;
+                        emit.put(ry, 4 * j + 2, va);
+                        emit.put(ry, 4 * j + 3, vb);
                     }
                 }
+                pa.rotate();
+                pb.rotate();
             }
         }
     }
@@ -2195,7 +2318,7 @@ fn decode_compressed_region(
                     total_lines: s.total_lines as usize,
                     raw_bits: s.raw_bits,
                     base_cfa: cp.base_cfa,
-                    base_xtrans: cp.base_xtrans,
+                    q_table: s.block_q_table(bx as usize),
                     local_x0: (ix0 - block_x0) as usize,
                     local_x1: (ix1 - block_x0) as usize,
                     local_y0: (sp.iy0 - sp.strip_y0) as usize,
@@ -2284,7 +2407,7 @@ fn decode_compressed_region(
                                     total_lines: s.total_lines as usize,
                                     raw_bits: s.raw_bits,
                                     base_cfa: cp.base_cfa,
-                                    base_xtrans: cp.base_xtrans,
+                                    q_table: s.block_q_table(bx as usize),
                                     local_x0: (ix0 - block_x0) as usize,
                                     local_x1: (ix1 - block_x0) as usize,
                                     local_y0: (sp.iy0 - sp.strip_y0) as usize,

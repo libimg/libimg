@@ -2611,3 +2611,58 @@ fn dng_m18_w4_xtrans_black_repeat_dim_and_mono_linear_raw() {
         other => panic!("expected Linear payload, got {other:?}"),
     }
 }
+
+#[test]
+fn default_crop_fractional_exact_u128_rational_bounds() {
+    use libimg_raw::decode_dng_any;
+    let u16_le = |v: u16| v.to_le_bytes().to_vec();
+    let u32_le = |v: u32| v.to_le_bytes().to_vec();
+    let budget = ResourceBudget::default();
+    let px: Vec<u8> = [10u16, 20, 30, 40]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let rat_pair = |a: (u32, u32), b: (u32, u32)| -> Vec<u8> {
+        [
+            a.0.to_le_bytes(),
+            a.1.to_le_bytes(),
+            b.0.to_le_bytes(),
+            b.1.to_le_bytes(),
+        ]
+        .concat()
+    };
+    let mk = |ox: (u32, u32), sx: (u32, u32)| {
+        build_le_dng_with_tags(
+            vec![
+                (256, 4, 1, u32_le(2)),
+                (257, 4, 1, u32_le(2)),
+                (258, 3, 1, u16_le(16)),
+                (259, 3, 1, u16_le(1)),
+                (262, 3, 1, u16_le(34892)),
+                (277, 3, 1, u16_le(1)),
+                (278, 4, 1, u32_le(2)),
+                (50706, 1, 4, vec![1, 4, 0, 0]),
+                (50719, 5, 2, rat_pair(ox, (0, 1))),
+                (50720, 5, 2, rat_pair(sx, (2, 1))),
+            ],
+            &px,
+        )
+    };
+
+    // d = 10^9: 1/d + (2d+1)/(d+1) = 2 + 1/(d*(d+1)) > 2, yet rounds to <= 2.0 in f64.
+    let d = 1_000_000_000u32;
+    assert!((1.0 / f64::from(d)) + (f64::from(2 * d + 1) / f64::from(d + 1)) <= 2.0);
+    let over = decode_dng_any(&mk((1, d), (2 * d + 1, d + 1)), &budget);
+    assert!(
+        matches!(over, Err(ImgError::MalformedContainer { .. })),
+        "expected exact u128 rejection, got {over:?}"
+    );
+
+    // (d-1)/d + (d+2)/(d+1) = 2 - 1/(d*(d+1)) < 2, and exact 1/3 + 5/3 == 2, 1/2 + 3/2 == 2.
+    let under = decode_dng_any(&mk((d - 1, d), (d + 2, d + 1)), &budget).unwrap();
+    assert_eq!(under.metadata.default_crop, Some([1, 0, 1, 2]));
+    let thirds = decode_dng_any(&mk((1, 3), (5, 3)), &budget).unwrap();
+    assert_eq!(thirds.metadata.default_crop, Some([0, 0, 2, 2]));
+    let halves = decode_dng_any(&mk((1, 2), (3, 2)), &budget).unwrap();
+    assert_eq!(halves.metadata.default_crop, Some([1, 0, 1, 2]));
+}

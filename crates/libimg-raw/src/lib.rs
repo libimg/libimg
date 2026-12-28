@@ -47,12 +47,13 @@ pub use dng_opcodes::{
 pub use formats::{
     CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, RawBandExecutor,
     RawBandTask, RawF32BandExecutor, RawF32BandTask, arw_to_dng, arw_to_dng_with_options,
-    decode_camera_raw, decode_camera_raw_roi_source, decode_camera_raw_source,
-    decode_camera_raw_source_with_bands, decode_camera_raw_source_with_simd,
-    decode_camera_raw_with_simd, has_non_tiff_camera_raw_magic, looks_like_camera_raw,
-    may_be_camera_raw_prefix, nef_to_dng, nef_to_dng_with_options, preflight_camera_raw_prefix,
+    cr3_to_dng, cr3_to_dng_with_options, decode_camera_raw, decode_camera_raw_roi_source,
+    decode_camera_raw_source, decode_camera_raw_source_with_bands,
+    decode_camera_raw_source_with_simd, decode_camera_raw_with_simd, decode_cr3_frame_source,
+    has_non_tiff_camera_raw_magic, looks_like_camera_raw, may_be_camera_raw_prefix, nef_to_dng,
+    nef_to_dng_with_options, orf_to_dng, orf_to_dng_with_options, preflight_camera_raw_prefix,
     preflight_camera_raw_source, raf_to_dng, raf_to_dng_with_options, raw_mosaic_to_dng,
-    raw_to_dng_with_options, sniff_camera_raw,
+    raw_to_dng_with_options, rw2_to_dng, rw2_to_dng_with_options, sniff_camera_raw,
 };
 pub use smartraw::{
     HighlightRecoveryMode, HighlightRecoveryParams, RawDenoiseParams, RawToneMap, SmartRawOptions,
