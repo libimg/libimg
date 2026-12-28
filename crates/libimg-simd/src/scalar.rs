@@ -3513,7 +3513,7 @@ pub(crate) fn av1_step_bin<const UPDATE: bool>(
     use core::hint::select_unpredictable;
     let cur_p = u32::from(cdf[0]);
     let f = 32768u32.wrapping_sub(cur_p);
-    let split = (((*rng >> 8) * (f >> 6)) >> 1) + 4;
+    let split = (((*rng >> 8).wrapping_mul(f >> 6)) >> 1) + 4;
     let split64 = u64::from(split) << 48;
     let d = *dif;
     let bit = d < split64;
@@ -3657,8 +3657,8 @@ where
         let c1 = u32::from(cdf[1]);
         let f0 = 32768u32.wrapping_sub(c0);
         let f1 = 32768u32.wrapping_sub(c1);
-        let v0 = ((r * (f0 >> 6)) >> 1) + 8;
-        let v1 = ((r * (f1 >> 6)) >> 1) + 4;
+        let v0 = ((r.wrapping_mul(f0 >> 6)) >> 1) + 8;
+        let v1 = ((r.wrapping_mul(f1 >> 6)) >> 1) + 4;
         let b0 = val < v0;
         let b1 = val < v1;
         let r0 = select_unpredictable(b0, v0.wrapping_sub(v1), rng.wrapping_sub(v0));

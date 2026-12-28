@@ -373,6 +373,12 @@ pub(super) fn decode_raw_and_develop_params(
     simd_enabled: bool,
     lib_budget: &libimg::ResourceBudget,
 ) -> Result<(libimg::raw::RawMosaicBuffer, libimg::raw::DevelopParams)> {
+    for node in &test.operation.nodes {
+        match node.op.as_str() {
+            "decode" | "raw_develop" | "demosaic" | "smartraw" | "sink_memory" => {}
+            other => bail!("camera RAW develop does not support DAG node op '{other}'"),
+        }
+    }
     let (mosaic, mut params) = if format_family == "dng" {
         let dng = libimg::raw::decode_dng_with_simd(input_bytes, lib_budget, simd_enabled)?;
         let p = libimg::raw::DevelopParams::from_dng_metadata(&dng.metadata, fallback_profile)?;

@@ -1209,17 +1209,19 @@ fn decode_packets_region(
         })
         .min(span_bytes);
 
-    let workers = dctx
-        .exec
-        .active_workers(n_bands, out_bytes, max_band_in, dctx.budget);
+    let workers = if dctx.source.is_seekable() {
+        dctx.exec
+            .active_workers(n_bands, out_bytes, max_band_in, dctx.budget)
+    } else {
+        1
+    };
 
-    // Note: on rotated V4/V5, adjacent bands may share one 0x4000 boundary section; if we can
-    // fit `span_bytes` or stay within `max_bytes_read`, account for boundary overlap cleanly.
-    let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
     let sx0 = sroi.x as usize;
     let sx1 = sroi.x_end() as usize;
     let rw = sroi.w as usize;
 
+    // On rotated V4/V5, adjacent bands may share one 0x4000 boundary section; read the whole
+    // span once when it fits, otherwise charge the exact overlapping band reads before allocating.
     let read_whole = kind.is_rotated()
         && n_bands > 1
         && out_bytes.saturating_add(span_bytes) <= dctx.budget.max_live_bytes
@@ -1227,6 +1229,7 @@ fn decode_packets_region(
     if read_whole {
         dctx.budget
             .check_alloc_bytes(out_bytes.saturating_add(span_bytes))?;
+        let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
         let raw = read_chunk_bytes(dctx.source, offset + read_start, span_bytes, dctx.budget)?;
         let base_sec = read_start >> 14;
         let par_workers = dctx.exec.active_workers(
@@ -1284,12 +1287,26 @@ fn decode_packets_region(
     let mut heights = Vec::with_capacity(n_bands);
     let mut y0s = Vec::with_capacity(n_bands);
     let mut y = sroi.y;
+    let mut total_band_read = 0u64;
     while y < sroi.y_end() {
         let h = rows_per_band.min(sroi.y_end() - y);
+        if kind.is_rotated() && n_bands > 1 {
+            let b_lo = u64::from(y) * row_bytes;
+            let b_hi = u64::from(y + h) * row_bytes;
+            let s0 = b_lo >> 14;
+            let s1 = b_hi.div_ceil(RW2_SECTION_BYTES as u64);
+            total_band_read =
+                total_band_read.saturating_add((s1 - s0) * (RW2_SECTION_BYTES as u64));
+        }
         y0s.push(y);
         heights.push(h);
         y += h;
     }
+    if kind.is_rotated() && n_bands > 1 {
+        dctx.budget
+            .check_bytes_read(dctx.already_read.saturating_add(total_band_read))?;
+    }
+    let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
     let mut bands = split_row_bands(&mut out, rw, &heights);
     let run_band = |bi: usize, dst: &mut [u16]| -> ImgResult<()> {
         let by0 = y0s[bi];
@@ -1556,19 +1573,26 @@ fn decode_v8_region(dctx: DecodeCtx<'_>, v8: &Rw2V8Plan, sroi: Region) -> ImgRes
         })
         .max()
         .unwrap_or(0);
-    let workers = dctx
-        .exec
-        .active_workers(hits.len(), out_bytes, max_par_scratch, dctx.budget);
+    let workers = if dctx.source.is_seekable() {
+        dctx.exec
+            .active_workers(hits.len(), out_bytes, max_par_scratch, dctx.budget)
+    } else {
+        1
+    };
+    let par_live = out_bytes.saturating_add(max_par_scratch.saturating_mul(workers as u64));
+    let use_par =
+        workers > 1 && dctx.exec.executor.is_some() && par_live <= dctx.budget.max_live_bytes;
+    dctx.budget.check_alloc_bytes(if use_par {
+        par_live
+    } else {
+        out_bytes.saturating_add(max_seq_scratch)
+    })?;
 
     let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
     let rw = sroi.w as usize;
     let max_val = i32::from(dctx.mask);
 
-    if workers > 1
-        && let Some(exec_fn) = dctx.exec.executor
-        && out_bytes.saturating_add(max_par_scratch.saturating_mul(workers as u64))
-            <= dctx.budget.max_live_bytes
-    {
+    if use_par && let Some(exec_fn) = dctx.exec.executor {
         for chunk in hits.chunks(workers) {
             let mut bufs: Vec<Vec<u16>> = Vec::with_capacity(chunk.len());
             for &(_, ix0, ix1, iy0, iy1) in chunk {
@@ -1610,8 +1634,6 @@ fn decode_v8_region(dctx: DecodeCtx<'_>, v8: &Rw2V8Plan, sroi: Region) -> ImgRes
             }
         }
     } else {
-        dctx.budget
-            .check_alloc_bytes(out_bytes.saturating_add(max_seq_scratch))?;
         for (t, ix0, ix1, iy0, iy1) in hits {
             let raw = read_chunk_bytes(dctx.source, t.offset, t.byte_count, dctx.budget)?;
             decode_v8_tile_into(
@@ -1715,6 +1737,9 @@ fn decode_region(
     roi_meta.height = roi.h;
     roi_meta.cfa_pattern = cfa;
     roi_meta.xtrans_pattern = xtrans;
+    roi_meta.estimated_live_bytes = u64::from(roi.w)
+        .saturating_mul(u64::from(roi.h))
+        .saturating_mul(2);
     build_mosaic(&roi_meta, samples, seek_tier, None)
 }
 
@@ -1753,4 +1778,74 @@ pub(super) fn decode_roi(
     };
     let roi = Region::from_rect(rect)?;
     decode_region(dctx, meta, plan, roi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libimg_core::BudgetKind;
+    use libimg_io::{MeteredSource, SliceSource};
+
+    #[test]
+    fn rotated_multiband_charges_shared_section_and_alloc_pre_read() {
+        // V4: 14 px/block -> sensor_w = 14 * 195 = 2730, row_bytes = 3120 (not dividing 0x4000).
+        let sensor_w = 14 * 195;
+        let row_bytes = 195u64 * 16;
+        let rpb = (RW2_BAND_TARGET_BYTES / row_bytes) as u32;
+        let h = rpb + 10;
+        let band0_end = u64::from(rpb) * row_bytes;
+        assert_ne!(band0_end % (RW2_SECTION_BYTES as u64), 0);
+        let span_bytes = (u64::from(h) * row_bytes).next_multiple_of(RW2_SECTION_BYTES as u64);
+        let sroi = Region {
+            x: 0,
+            y: 0,
+            w: 14,
+            h,
+        };
+        let empty = MeteredSource::new(SliceSource::new(&[]));
+        // Force `!read_whole` via `max_chunk_bytes < span_bytes` and allow exactly `span_bytes`
+        // (excluding the shared 0x4000 boundary section re-read).
+        let tight_read = ResourceBudget {
+            max_chunk_bytes: span_bytes - 1,
+            max_bytes_read: span_bytes,
+            ..ResourceBudget::default()
+        };
+        let dctx = DecodeCtx {
+            source: &empty,
+            budget: &tight_read,
+            already_read: 0,
+            mask: 0x0FFF,
+            exec: RawExec::SEQUENTIAL,
+        };
+        assert!(matches!(
+            decode_packets_region(dctx, sensor_w, 0, Rw2PacketKind::V4, sroi),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::BytesRead,
+                ..
+            })
+        ));
+        assert_eq!(empty.meter().bytes_read(), 0);
+
+        // `max_live_bytes` fits `out_bytes` alone but not `out_bytes + max_band_in`.
+        let out_bytes = u64::from(sroi.w) * u64::from(sroi.h) * 2;
+        let tight_live = ResourceBudget {
+            max_live_bytes: out_bytes + 1024,
+            ..ResourceBudget::default()
+        };
+        let dctx_live = DecodeCtx {
+            source: &empty,
+            budget: &tight_live,
+            already_read: 0,
+            mask: 0x0FFF,
+            exec: RawExec::SEQUENTIAL,
+        };
+        assert!(matches!(
+            decode_packets_region(dctx_live, sensor_w, 0, Rw2PacketKind::V4, sroi),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+        assert_eq!(empty.meter().bytes_read(), 0);
+    }
 }

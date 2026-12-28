@@ -6,18 +6,12 @@ use libimg_core::{ImgError, ImgResult};
 use super::ZIGZAG;
 use crate::preflight::skip_jpeg_entropy_to_marker;
 
-#[cfg(not(target_arch = "wasm32"))]
-const FAST_BITS: u32 = 11;
-#[cfg(target_arch = "wasm32")]
 const FAST_BITS: u32 = 11;
 const FAST_SIZE: usize = 1 << FAST_BITS;
 #[cfg(not(target_arch = "wasm32"))]
 const AC_UNROLL: u32 = 5;
 #[cfg(target_arch = "wasm32")]
 const AC_UNROLL: u32 = 4;
-#[cfg(not(target_arch = "wasm32"))]
-const DC_FAST_BITS: u32 = 11;
-#[cfg(target_arch = "wasm32")]
 const DC_FAST_BITS: u32 = FAST_BITS;
 const DC_FAST_SIZE: usize = 1 << DC_FAST_BITS;
 
@@ -162,15 +156,17 @@ const FAST_AC_EOB_AFTER: u64 = 0x40;
 const FAST_AC32_EOB_AFTER: u32 = 0x40;
 #[cfg(not(target_arch = "wasm32"))]
 const FAST_AC32_BIG30: u32 = 1 << 24;
-/// Bit 25 of `qt_zz[0]`: set when `max_q <= 36` (so `fast_ac` range is covered
-/// by `FAST_AC32_BIG30`); bit 24 of `qt_zz[0]`: set when `FAST_AC32_BIG30` must
-/// be checked (`9 <= max_q <= 36`). Untagged tables (`0`) force `AcLarge`.
+/// Bit 25 of `qt_zz[0]`: set on tagged tables so `fast_ac` range is covered by
+/// `FAST_AC32_BIG30` plus per-slot `q > 36` markers (also bit 25 in `qt_zz[1..64]`,
+/// ORed into `acc_or` on fast-path hits and masked off by `0x247F` on the slow path).
+/// Bit 24 of `qt_zz[0]`: set when `FAST_AC32_BIG30` must be checked (`max_q > 8`).
+/// Untagged tables (`0`) force `AcLarge`.
 #[cfg(not(target_arch = "wasm32"))]
 const QT_FAST_RANGE_OK: u32 = 1 << 25;
 
-/// Tag `qt_zz` with bottom-right quadrant markers (bit 22 of `qt_zz[1..64]`,
-/// bit 23 of `qt_zz[0]`) and branchless magnitude-check flags in bits `24..=25`
-/// of `qt_zz[0]`.
+/// Tag `qt_zz` with sparse-IDCT markers (bits 22, 26, 29 of `qt_zz[1..64]`,
+/// bit 23 of `qt_zz[0]`), per-slot `q > 36` markers (bit 25 of `qt_zz[1..64]`),
+/// and branchless magnitude-check flags in bits `24..=25` of `qt_zz[0]`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn pack_qt_zz_flags(zz: &mut [u32; 64]) {
     let mut max_q = 0u32;
@@ -178,6 +174,11 @@ pub(super) fn pack_qt_zz_flags(zz: &mut [u32; 64]) {
         let q = *slot & 0xFFFF;
         if q > max_q {
             max_q = q;
+        }
+        if q > 36 {
+            // Route blocks touching a `q > 36` slot on the fast path to `AcLarge`,
+            // while keeping low-frequency `q <= 36` blocks (e.g. Q50) on `AcBounded`.
+            *slot |= QT_FAST_RANGE_OK;
         }
         let zt = (*slot >> 16) & 63;
         let r = zt & 7;
@@ -196,13 +197,12 @@ pub(super) fn pack_qt_zz_flags(zz: &mut [u32; 64]) {
             *slot |= 1 << 29;
         }
     }
-    // `I32_SAFE_MAX_ABS = 1_100`: `127 * 8 = 1016`, `30 * 36 = 1080`.
+    // `I32_SAFE_MAX_ABS = 1_100`: `127 * 8 = 1016`, `30 * 36 = 1080`; slots with
+    // `q > 36` carry `QT_FAST_RANGE_OK` directly and trigger `AcLarge` when hit.
     let flags: u32 = if max_q <= 8 {
         QT_FAST_RANGE_OK
-    } else if max_q <= 36 {
-        QT_FAST_RANGE_OK | FAST_AC32_BIG30
     } else {
-        0
+        QT_FAST_RANGE_OK | FAST_AC32_BIG30
     };
     zz[0] |= (0x80 << 16) | flags;
 }
@@ -479,10 +479,15 @@ impl EntropyError {
 pub(super) enum BlockStatus {
     /// All 63 AC coefficients are zero; only `block_t[0][0]` is initialized.
     DcOnly,
-    /// At least one AC coefficient is non-zero and every entry lies in `[-1024, 1023]`.
-    /// Carries the bitwise OR of all written transposed indices `(col << 3) | row`.
+    /// At least one AC coefficient is non-zero and every entry lies within the fast
+    /// `i32` IDCT range: `[-1024, 1023]` on `wasm32` (carrying the raw bitwise OR of
+    /// written transposed indices `(col << 3) | row`), or `[-1080, 1080]` on native
+    /// (`<= I32_SAFE_MAX_ABS = 1_100`, carrying `(zt_or & 0b0011_0110)` plus tagged
+    /// bits: bit 0 = `r >= 5`, bit 3 = `c >= 5`, bit 6 = `r >= 6 || c >= 6 || (r >= 4 && c >= 4)`,
+    /// and bit 7 = `1`).
     AcBounded(u8),
-    /// At least one AC coefficient is non-zero and some entry lies outside `[-1024, 1023]`.
+    /// At least one AC coefficient is non-zero and some entry may lie outside the
+    /// `AcBounded` range (routed to the checked IDCT path).
     AcLarge,
 }
 
@@ -1472,5 +1477,39 @@ mod tests {
             (-4, 0, 4, 0)
         );
         assert_eq!((p3[ZIGZAG[1]], p3[ZIGZAG[2]]), (4, 0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pack_qt_zz_flags_tags_only_slots_above_36() {
+        let mut zz = [0u32; 64];
+        for (k, slot) in zz.iter_mut().enumerate() {
+            let q = match k {
+                0 => 16,
+                1..=10 => 36,
+                _ => 58,
+            };
+            *slot = q | (u32::from(ZIGZAG_T[k]) << 16);
+        }
+        pack_qt_zz_flags(&mut zz);
+        assert_eq!(
+            zz[0] & (QT_FAST_RANGE_OK | FAST_AC32_BIG30),
+            QT_FAST_RANGE_OK | FAST_AC32_BIG30
+        );
+        for (k, &slot) in zz.iter().enumerate().skip(1) {
+            assert_eq!((slot & QT_FAST_RANGE_OK) != 0, k > 10, "slot {k}");
+            assert_eq!((slot >> 16) & 0x247F & (QT_FAST_RANGE_OK >> 16), 0);
+        }
+
+        let mut low = [0u32; 64];
+        for (k, slot) in low.iter_mut().enumerate() {
+            *slot = 8 | (u32::from(ZIGZAG_T[k]) << 16);
+        }
+        pack_qt_zz_flags(&mut low);
+        assert_eq!(
+            low[0] & (QT_FAST_RANGE_OK | FAST_AC32_BIG30),
+            QT_FAST_RANGE_OK
+        );
+        assert!(low[1..].iter().all(|&s| (s & QT_FAST_RANGE_OK) == 0));
     }
 }

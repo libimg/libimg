@@ -56,7 +56,9 @@ use libimg_io::isobmff::{
 use libimg_io::{ByteSource, CycleGuard, SliceSource};
 
 use crate::dng::{ParsedIfd, TiffReaderCtx, read_chunk_bytes};
-use crate::unpack::{RawMosaicBuffer, bayer_channel_at, shift_bayer_pattern, try_alloc_vec_filled};
+use crate::unpack::{
+    RawMosaicBuffer, bayer_channel_at, shift_bayer_pattern, try_alloc_vec_cap, try_alloc_vec_filled,
+};
 
 use super::{
     CachedSpanSource, CameraRawFormat, CameraRawMetadata, CommonMeta, CropRect, DecodeCtx,
@@ -1420,11 +1422,14 @@ struct CrxTileDesc {
 }
 
 #[inline]
-fn crx_qstep_v1(qr: i32) -> i32 {
+fn crx_qstep_v1(qr: i32) -> ImgResult<i32> {
     if !(0..36).contains(&qr) {
-        return 0;
+        return Err(ImgError::unsupported(
+            format!("unsupported CRX quant parameter {qr} (expected 0..36)"),
+            None,
+        ));
     }
-    Q_STEP_TBL[(qr % 6) as usize] >> (6 - qr / 6)
+    Ok(Q_STEP_TBL[(qr % 6) as usize] >> (6 - qr / 6))
 }
 
 #[inline]
@@ -1437,11 +1442,20 @@ fn be32(b: &[u8], i: usize) -> u32 {
     u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
 }
 
+fn crx_desc_bytes(cmp1: Cmp1Header) -> u64 {
+    let n_tiles = u64::from(cmp1.tile_cols).saturating_mul(u64::from(cmp1.tile_rows));
+    let per_tile = (core::mem::size_of::<CrxTileDesc>() as u64).saturating_add(
+        u64::from(cmp1.n_planes).saturating_mul(core::mem::size_of::<CrxPlaneDesc>() as u64),
+    );
+    n_tiles.saturating_mul(per_tile)
+}
+
 fn parse_mdat_headers(
     hdr: &[u8],
     cmp1: Cmp1Header,
     sample_offset: u64,
     sample_size: u64,
+    budget: &ResourceBudget,
 ) -> ImgResult<Vec<CrxTileDesc>> {
     let n_tiles = (cmp1.tile_cols as usize) * (cmp1.tile_rows as usize);
     let n_planes = usize::from(cmp1.n_planes);
@@ -1450,7 +1464,7 @@ fn parse_mdat_headers(
     let data_end = sample_offset + sample_size;
     let mut pos = 0usize;
     let mut doff = data_base;
-    let mut tiles = Vec::with_capacity(n_tiles);
+    let mut tiles = try_alloc_vec_cap(n_tiles, budget)?;
     let empty_band = CrxBandDesc {
         offset: 0,
         size: 0,
@@ -1541,7 +1555,7 @@ fn parse_mdat_headers(
         }
         doff += qp_total;
 
-        let mut planes = Vec::with_capacity(n_planes);
+        let mut planes = try_alloc_vec_cap(n_planes, budget)?;
         for pi in 0..n_planes {
             let pmk = be16(hdr, pos);
             let phsz = be16(hdr, pos + 2);
@@ -1627,7 +1641,7 @@ fn parse_mdat_headers(
                             Some(sample_offset + pos as u64),
                         ));
                     }
-                    (0, crx_qstep_v1(qp as i32), pd)
+                    (0, crx_qstep_v1(qp as i32)?, pd)
                 };
                 if u32::from(pad) > bsz {
                     return Err(ImgError::malformed_bounds(
@@ -2198,7 +2212,7 @@ fn dequant_band(
     level_1based: usize, // 1 = finest, 2 = mid, 3 = coarsest
     band: CrxBandDesc,
     qp: Option<&QpMap>,
-) {
+) -> ImgResult<()> {
     if band.q_mult == 0 {
         if band.q_base != 1 {
             let s = band.q_base;
@@ -2206,10 +2220,13 @@ fn dequant_band(
                 *v = v.saturating_mul(s);
             }
         }
-        return;
+        return Ok(());
     }
     let Some(qp) = qp else {
-        return;
+        return Err(ImgError::malformed(
+            "CRX v2 band requires QP map (q_mult != 0)",
+            Some(band.offset),
+        ));
     };
     let qm = i64::from(band.q_mult);
     let qb = i64::from(band.q_base);
@@ -2230,7 +2247,7 @@ fn dequant_band(
                 }
                 (s / i64::from(cnt)) as i32
             };
-            let qs = i64::from(crx_qstep_v1(qv.saturating_add(4)));
+            let qs = i64::from(crx_qstep_v1(qv.saturating_add(4))?);
             *slot = (((qs * qm) >> 3) + qb) as i32;
         }
         let row = &mut buf[y * bw..(y + 1) * bw];
@@ -2239,6 +2256,7 @@ fn dequant_band(
             *v = v.saturating_mul(step_row[qx]);
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -2335,7 +2353,7 @@ fn decode_plane_into(
         },
         &mut ll,
     )?;
-    dequant_band(&mut ll, coarsest.wl, coarsest.hl, levels, b0, qp);
+    dequant_band(&mut ll, coarsest.wl, coarsest.hl, levels, b0, qp)?;
 
     for step in 0..levels {
         let lv_idx = levels - 1 - step; // coarsest -> finest (0)
@@ -2353,9 +2371,9 @@ fn decode_plane_into(
         decode_crx_hp(band_slice(b_hh), d.wh, d.hh, b_hh.pad, &mut hh)?;
 
         let lv1 = lv_idx + 1;
-        dequant_band(&mut hl, d.wh, d.hl, lv1, b_hl, qp);
-        dequant_band(&mut lh, d.wl, d.hh, lv1, b_lh, qp);
-        dequant_band(&mut hh, d.wh, d.hh, lv1, b_hh, qp);
+        dequant_band(&mut hl, d.wh, d.hl, lv1, b_hl, qp)?;
+        dequant_band(&mut lh, d.wl, d.hh, lv1, b_lh, qp)?;
+        dequant_band(&mut hh, d.wh, d.hh, lv1, b_hh, qp)?;
 
         let mut next = vec![0i32; d.out_w * d.out_h];
         inv53_2d((&ll, &hl, &lh, &hh), d, job.ov, &mut next);
@@ -2439,15 +2457,43 @@ fn decode_region(
     };
     let out_bytes = check_mosaic_bytes(roi.w, roi.h, dctx.budget)?;
     let hdr_len = u64::from(cmp1.mdat_hdr_size);
+    dctx.budget.check_metadata_bytes(hdr_len)?;
     dctx.budget
         .check_bytes_read(dctx.already_read.saturating_add(hdr_len))?;
+    let desc_bytes = crx_desc_bytes(cmp1);
+    dctx.budget
+        .check_alloc_bytes(hdr_len.saturating_add(desc_bytes))?;
     let hdr = read_chunk_bytes(dctx.source, plan.sample_offset, hdr_len, dctx.budget)?;
-    let tiles = parse_mdat_headers(&hdr, cmp1, plan.sample_offset, plan.sample_size)?;
+    let tiles = parse_mdat_headers(
+        &hdr,
+        cmp1,
+        plan.sample_offset,
+        plan.sample_size,
+        dctx.budget,
+    )?;
     drop(hdr);
 
+    let tx_lo = sroi.x / cmp1.tile_width;
+    let tx_hi = sroi.x_end().div_ceil(cmp1.tile_width).min(cmp1.tile_cols);
+    let ty_lo = sroi.y / cmp1.tile_height;
+    let ty_hi = sroi.y_end().div_ceil(cmp1.tile_height).min(cmp1.tile_rows);
+    let max_hits = (tx_hi.saturating_sub(tx_lo) as usize) * (ty_hi.saturating_sub(ty_lo) as usize);
+    let max_jobs = max_hits * usize::from(cmp1.n_planes);
+    let hit_bytes = (max_hits as u64).saturating_mul(
+        (core::mem::size_of::<(&CrxTileDesc, usize, usize)>()
+            + core::mem::size_of::<Option<QpMap>>()) as u64,
+    );
+    let jobs_bytes = (max_jobs as u64).saturating_mul(core::mem::size_of::<PlaneJob>() as u64);
+    let meta_live = desc_bytes
+        .saturating_add(hit_bytes)
+        .saturating_add(jobs_bytes);
+    dctx.budget
+        .check_alloc_bytes(out_bytes.saturating_add(meta_live))?;
+
     let stride = if cmp1.n_planes == 4 { 2usize } else { 1usize };
-    let mut hit_tiles: Vec<(&CrxTileDesc, usize, usize)> = Vec::new();
-    let mut jobs: Vec<PlaneJob> = Vec::new();
+    let mut hit_tiles: Vec<(&CrxTileDesc, usize, usize)> =
+        try_alloc_vec_cap(max_hits, dctx.budget)?;
+    let mut jobs: Vec<PlaneJob> = try_alloc_vec_cap(max_jobs, dctx.budget)?;
     let mut roi_payload = hdr_len;
 
     for t in &tiles {
@@ -2505,7 +2551,7 @@ fn decode_region(
         .check_bytes_read(dctx.already_read.saturating_add(roi_payload))?;
 
     // Decode per-tile QP maps for intersecting CRX v2 tiles.
-    let mut qp_maps: Vec<Option<QpMap>> = Vec::with_capacity(hit_tiles.len());
+    let mut qp_maps: Vec<Option<QpMap>> = try_alloc_vec_cap(hit_tiles.len(), dctx.budget)?;
     let mut qp_live = 0u64;
     for &(t, pw, ph) in &hit_tiles {
         if !t.has_qp {
@@ -2516,17 +2562,14 @@ fn decode_region(
         let qh = ph.div_ceil(2);
         let q_bytes = (qw as u64).saturating_mul(qh as u64).saturating_mul(4);
         qp_live = qp_live.saturating_add(q_bytes);
+        let qp_read = u64::from(t.qp_size).saturating_add(u64::from(t.qp_pad));
         dctx.budget.check_alloc_bytes(
             out_bytes
+                .saturating_add(meta_live)
                 .saturating_add(qp_live)
-                .saturating_add(u64::from(t.qp_size)),
+                .saturating_add(qp_read),
         )?;
-        let raw = read_chunk_bytes(
-            dctx.source,
-            t.qp_offset,
-            u64::from(t.qp_size) + u64::from(t.qp_pad),
-            dctx.budget,
-        )?;
+        let raw = read_chunk_bytes(dctx.source, t.qp_offset, qp_read, dctx.budget)?;
         let mut vals = try_alloc_vec_filled(qw * qh, 0i32, dctx.budget)?;
         decode_crx_ll(
             &raw,
@@ -2559,10 +2602,13 @@ fn decode_region(
         })
         .max()
         .unwrap_or(0);
-    let base_live = out_bytes.saturating_add(qp_live);
-    let workers = dctx
-        .exec
-        .active_workers(jobs.len(), base_live, max_job_scratch, dctx.budget);
+    let base_live = out_bytes.saturating_add(meta_live).saturating_add(qp_live);
+    let workers = if dctx.source.is_seekable() {
+        dctx.exec
+            .active_workers(jobs.len(), base_live, max_job_scratch, dctx.budget)
+    } else {
+        1
+    };
     dctx.budget.check_alloc_bytes(
         base_live.saturating_add(max_job_scratch.saturating_mul(workers as u64)),
     )?;
@@ -2597,6 +2643,13 @@ fn decode_region(
         let mut pbuf = Vec::new();
         for &j in &jobs {
             let need = (j.px1 - j.px0) * (j.py1 - j.py0);
+            if need > pbuf.len() && pbuf.try_reserve(need - pbuf.len()).is_err() {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    dctx.budget.max_live_bytes,
+                    (need as u64).saturating_mul(2),
+                ));
+            }
             pbuf.resize(need, 0u16);
             let plane = &hit_tiles[j.tile_hit_idx].0.planes[j.plane_idx];
             let raw = read_chunk_bytes(dctx.source, plane.offset, plane.size, dctx.budget)?;
@@ -2627,6 +2680,9 @@ fn decode_region(
     roi_meta.width = roi.w;
     roi_meta.height = roi.h;
     roi_meta.cfa_pattern = shift_bayer_pattern(plan.sensor_cfa, sroi.x, sroi.y)?;
+    roi_meta.estimated_live_bytes = u64::from(roi.w)
+        .saturating_mul(u64::from(roi.h))
+        .saturating_mul(2);
     build_mosaic(&roi_meta, out, seek_tier, tile_grid)
 }
 
@@ -2665,4 +2721,127 @@ pub(super) fn decode_roi(
     };
     let roi = Region::from_rect(rect)?;
     decode_region(dctx, meta, plan, roi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crx_qstep_fails_closed_and_desc_budget_charged_pre_read() {
+        for qr in 0..36 {
+            assert!(crx_qstep_v1(qr).is_ok());
+        }
+        for bad in [i32::MIN, -5, -1, 36, 37, 100, i32::MAX] {
+            assert!(matches!(
+                crx_qstep_v1(bad),
+                Err(ImgError::UnsupportedFeature { .. })
+            ));
+        }
+
+        let band = CrxBandDesc {
+            offset: 16,
+            size: 8,
+            pad: 0,
+            q_mult: 8,
+            q_base: 1,
+        };
+        let mut buf = [10i32; 4];
+        assert!(matches!(
+            dequant_band(&mut buf, 2, 2, 1, band, None),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+        for bad_qv in [-5, 32, 100] {
+            let qp = QpMap {
+                w: 1,
+                h: 1,
+                vals: vec![bad_qv],
+            };
+            assert!(matches!(
+                dequant_band(&mut buf, 2, 2, 1, band, Some(&qp)),
+                Err(ImgError::UnsupportedFeature { .. })
+            ));
+        }
+
+        // 256x256 4-plane CRX header (~7.08 MiB) must fail an 8 MiB live budget
+        // because descriptors alone exceed 60 MiB, and must fail a tight metadata
+        // budget before reading from the empty source.
+        let cmp1 = Cmp1Header {
+            is_v2: false,
+            f_width: 512,
+            f_height: 512,
+            tile_width: 2,
+            tile_height: 2,
+            tile_cols: 256,
+            tile_rows: 256,
+            bit_depth: BitDepth::B14,
+            n_planes: 4,
+            cfa_pattern: CfaPattern::Rggb,
+            enc_type: 0,
+            image_levels: 0,
+            has_tile_cols: false,
+            has_tile_rows: false,
+            mdat_hdr_size: 65_536 * 108,
+        };
+        assert!(crx_desc_bytes(cmp1) > 60 * 1024 * 1024);
+        let plan = Cr3Plan {
+            cmp1,
+            sample_offset: 0,
+            sample_size: u64::from(cmp1.mdat_hdr_size),
+            crop: None,
+            sensor_cfa: CfaPattern::Rggb,
+        };
+        let meta = CameraRawMetadata {
+            format: CameraRawFormat::Cr3,
+            width: 512,
+            height: 512,
+            bit_depth: BitDepth::B14,
+            cfa_pattern: CfaPattern::Rggb,
+            xtrans_pattern: None,
+            compression: COMPRESSION_CRX_BASE,
+            make: None,
+            model: None,
+            unique_camera_model: None,
+            orientation: None,
+            black_level: None,
+            white_level: None,
+            as_shot_neutral: None,
+            color_matrix_1: None,
+            calibration_illuminant1: None,
+            active_area: None,
+            default_crop: None,
+            serial_number: None,
+            color_space: None,
+            lens_info: None,
+            contrast_curve: None,
+            dynamic_range: None,
+            estimated_live_bytes: 512 * 512 * 2,
+            metadata_bytes: 0,
+            frames: 1,
+            chunks_inspected: 1,
+        };
+        let empty = SliceSource::new(&[]);
+        let tight_live = ResourceBudget {
+            max_live_bytes: 8 * 1024 * 1024,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            decode_roi(&empty, &meta, &plan, (0, 0, 2, 2), 0, &tight_live),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+        let tight_meta = ResourceBudget {
+            max_metadata_bytes: 1024 * 1024,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            decode_roi(&empty, &meta, &plan, (0, 0, 2, 2), 0, &tight_meta),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::MetadataBytes,
+                ..
+            })
+        ));
+    }
 }

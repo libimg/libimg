@@ -1127,9 +1127,12 @@ fn decode_mixed_region(
         .max()
         .unwrap_or(0);
 
-    let workers = dctx
-        .exec
-        .active_workers(spans.len(), out_bytes, max_scratch, dctx.budget);
+    let workers = if dctx.source.is_seekable() {
+        dctx.exec
+            .active_workers(spans.len(), out_bytes, max_scratch, dctx.budget)
+    } else {
+        1
+    };
     dctx.budget
         .check_alloc_bytes(out_bytes.saturating_add(max_scratch.saturating_mul(workers as u64)))?;
 
@@ -1242,6 +1245,9 @@ fn decode_region(
     roi_meta.height = roi.h;
     roi_meta.cfa_pattern = cfa;
     roi_meta.xtrans_pattern = xtrans;
+    roi_meta.estimated_live_bytes = u64::from(roi.w)
+        .saturating_mul(u64::from(roi.h))
+        .saturating_mul(2);
     build_mosaic(&roi_meta, samples, seek_tier, None)
 }
 

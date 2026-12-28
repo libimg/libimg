@@ -1346,30 +1346,68 @@ fn cr3_wave2_hardening_tile_budget_cmt3_and_short_rice_band() {
             ..ResourceBudget::default()
         },
     )
-    .expect_err("must reject when max_live_bytes omits live compressed plane_size");
+    .expect_err("must reject when max_live_bytes omits descriptors/jobs and plane_size");
     assert!(
         matches!(err, ImgError::BudgetExceeded { .. }),
         "got {err:?}"
+    );
+    // Descriptor/job metadata (`meta_live`) is charged alongside `out_plus_scratch + max_plane_size`.
+    let exact_live = |raw: &[u8]| -> (u64, Vec<u16>) {
+        let mut lim = out_plus_scratch;
+        for _ in 0..4 {
+            match decode_camera_raw(
+                raw,
+                &ResourceBudget {
+                    max_live_bytes: lim,
+                    ..ResourceBudget::default()
+                },
+            ) {
+                Ok(img) => return (lim, img.mosaic.samples),
+                Err(ImgError::BudgetExceeded {
+                    kind: libimg::BudgetKind::LiveBytes,
+                    observed,
+                    ..
+                }) if observed > lim => lim = observed,
+                Err(other) => panic!("unexpected error at max_live_bytes={lim}: {other:?}"),
+            }
+        }
+        panic!("did not converge to exact CR3 max_live_bytes");
+    };
+    let (need, decoded) = exact_live(&bytes);
+    assert_eq!(decoded, samples);
+    assert!(
+        need > out_plus_scratch + max_plane_size,
+        "expected descriptor/job overhead above {}, got {need}",
+        out_plus_scratch + max_plane_size
     );
     assert!(
         decode_camera_raw(
             &bytes,
             &ResourceBudget {
-                max_live_bytes: out_plus_scratch + max_plane_size - 1,
+                max_live_bytes: need - 1,
                 ..ResourceBudget::default()
             },
         )
         .is_err()
     );
-    let ok = decode_camera_raw(
-        &bytes,
-        &ResourceBudget {
-            max_live_bytes: out_plus_scratch + max_plane_size,
-            ..ResourceBudget::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(ok.mosaic.samples, samples);
+    let zero_samples = vec![0u16; 256];
+    let zero_crx = encode_crx_payload(&zero_samples, &opts);
+    let zero_max_plane = (0..4)
+        .map(|pi| {
+            let p = 12 + pi * plane_hdr_stride + 4;
+            u64::from(u32::from_be_bytes([
+                zero_crx[p],
+                zero_crx[p + 1],
+                zero_crx[p + 2],
+                zero_crx[p + 3],
+            ]))
+        })
+        .max()
+        .unwrap();
+    assert!(max_plane_size > zero_max_plane);
+    let (need_zero, decoded_zero) = exact_live(&build_cr3(&zero_samples, &opts));
+    assert_eq!(decoded_zero, zero_samples);
+    assert_eq!(need - need_zero, max_plane_size - zero_max_plane);
 
     // 2. CMT3 (Canon MakerNote namespace) must not populate TIFF Make/Model/Orientation tags.
     let cmt3_collide = bmff_box(
@@ -1481,6 +1519,10 @@ fn m19_cr3_dual_pixel_roi_parallel_and_to_dng() {
         let (rx, ry, rw, rh) = (3u32, 5u32, 17u32, 11u32);
         let roi = decode_camera_raw_roi_source(&roi_src, (rx, ry, rw, rh), &budget).unwrap();
         assert_eq!(
+            roi.capabilities.min_working_set_bytes,
+            u64::from(rw) * u64::from(rh) * 2
+        );
+        assert_eq!(
             roi.pattern().unwrap(),
             shift_bayer_pattern(CfaPattern::Rggb, rx, ry).unwrap()
         );
@@ -1511,6 +1553,17 @@ fn m19_cr3_dual_pixel_roi_parallel_and_to_dng() {
         .unwrap();
         assert_eq!(par.mosaic.samples, samples);
         assert!(calls.load(Ordering::Relaxed) > before);
+
+        // Non-seekable source must stay sequential (never invoke `exec_fn`).
+        let before_ns = calls.load(Ordering::Relaxed);
+        let _ = decode_camera_raw_source_with_bands(
+            &libimg::io::StreamSource::new(std::io::Cursor::new(&cr3)),
+            &budget,
+            true,
+            4,
+            Some(&scoped_exec),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), before_ns);
 
         if levels == 3 {
             let dng = cr3_to_dng(&cr3, &budget).unwrap();

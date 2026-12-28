@@ -1460,17 +1460,16 @@ fn derive_gpu_tuning(
         }
     };
 
+    // Aggregate working-set budget comes from the shared/host memory pool when known,
+    // never from single-buffer `gpu.max_buffer_bytes` (which bounds individual buffers
+    // and staging rings, not multi-buffer graph totals).
     let mem_budget = match gpu.memory_architecture {
-        MemoryArchitecture::Unified => {
-            let pool = gpu.unified_memory_bytes.or(system_memory_bytes);
-            match (pool.map(|m| m / 2), gpu.max_buffer_bytes) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }
-        }
-        MemoryArchitecture::Discrete | MemoryArchitecture::Software => gpu.max_buffer_bytes,
+        MemoryArchitecture::Unified => gpu
+            .unified_memory_bytes
+            .or(system_memory_bytes)
+            .map(|m| m / 2),
+        MemoryArchitecture::Software => system_memory_bytes.map(|m| m / 2),
+        MemoryArchitecture::Discrete => None,
     }
     .filter(|&b| b > 0);
 
@@ -2138,7 +2137,11 @@ impl TuningProfile {
             }
         };
 
-        let max_in_flight_bytes = match (self.gpu_memory_budget_bytes, max_buf) {
+        // Keep aggregate `max_in_flight_bytes` decoupled from single-buffer `max_buf`
+        // so multi-buffer graphs (e.g. 24-51 MP SmartRAW) are not rejected when each
+        // individual buffer fits `max_buffer_bytes`.
+        let max_in_flight_bytes = self.gpu_memory_budget_bytes.filter(|&b| b > 0);
+        let single_buf_cap = match (max_in_flight_bytes, max_buf) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -2146,9 +2149,9 @@ impl TuningProfile {
         }
         .filter(|&b| b > 0);
 
-        // Keep each staging direction to at most 1/4 of the GPU buffer budget (or
-        // at least `align`, clamped down to `cap` on tiny synthetic budgets).
-        let staging_ring_bytes = match max_in_flight_bytes {
+        // Keep each single-buffer staging direction to at most 1/4 of the single-buffer
+        // / working-set cap (or at least `align`, clamped down on tiny synthetic budgets).
+        let staging_ring_bytes = match single_buf_cap {
             Some(cap) => {
                 let quarter = (cap / 4).max(4);
                 let raw = base_staging.min(quarter);
@@ -2686,6 +2689,37 @@ hw.optional.arm.FEAT_SME: 1
         assert_eq!(igpu_tiny.staging_alignment_bytes, 4_096);
         assert_eq!(igpu_tiny.staging_slots, 2);
         assert_eq!(igpu_tiny.staging_ring_bytes, 32 * 1024);
+        assert_eq!(igpu_tiny.max_in_flight_bytes, None);
+
+        // Aggregate `max_in_flight_bytes` stays decoupled from single-buffer `max_buffer_bytes`.
+        const GIB: u64 = 1024 * MIB;
+        let mut host_32g = TargetCapabilities::portable_default();
+        host_32g.topology.system_memory_bytes = Some(32 * GIB);
+        let uni_1g_buf = host_32g
+            .with_gpu(GpuCapabilities {
+                memory_architecture: MemoryArchitecture::Unified,
+                unified_memory_bytes: Some(32 * GIB),
+                max_buffer_bytes: Some(GIB),
+                ..GpuCapabilities::default()
+            })
+            .gpu_buffer_plan();
+        assert_eq!(uni_1g_buf.max_in_flight_bytes, Some(16 * GIB));
+        let sw_1g_buf = host_32g
+            .with_gpu(GpuCapabilities {
+                memory_architecture: MemoryArchitecture::Software,
+                max_buffer_bytes: Some(GIB),
+                ..GpuCapabilities::default()
+            })
+            .gpu_buffer_plan();
+        assert_eq!(sw_1g_buf.max_in_flight_bytes, Some(16 * GIB));
+        let disc_1g_buf = host_32g
+            .with_gpu(GpuCapabilities {
+                memory_architecture: MemoryArchitecture::Discrete,
+                max_buffer_bytes: Some(GIB),
+                ..GpuCapabilities::default()
+            })
+            .gpu_buffer_plan();
+        assert_eq!(disc_1g_buf.max_in_flight_bytes, None);
 
         let inferred_sw = TuningProfile::portable_default().gpu_buffer_plan(None);
         assert_eq!(inferred_sw.tier, GpuComputeTier::Software);

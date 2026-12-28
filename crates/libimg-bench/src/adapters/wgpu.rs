@@ -4,7 +4,7 @@ use super::libimg_exec::build_bench_opchain;
 #[cfg(feature = "wgpu")]
 use super::to_libimg_budget;
 #[cfg(feature = "wgpu")]
-use crate::memory::TrackedBuf;
+use crate::memory::{TrackedBuf, TrackedVec};
 #[cfg(feature = "wgpu")]
 use crate::oracles::OracleImage;
 #[cfg(feature = "wgpu")]
@@ -17,6 +17,8 @@ use libimg_bench_schema::{BinarySpec, InputSpec, TestSpec};
 use std::hint::black_box;
 #[cfg(feature = "wgpu")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "wgpu")]
+use std::time::Instant;
 
 #[cfg(feature = "wgpu")]
 fn parse_wgpu_config(binary: &BinarySpec) -> Result<libimg::WgpuConfig> {
@@ -132,30 +134,81 @@ fn execute_libimg_wgpu_smartraw(
     )
     .context("libimg-wgpu smartraw RAW decode failed")?;
 
+    // Note: like `execute_libimg_wgpu` (`measure_three_number_timing`), outer wall-clock
+    // `timing.median_ns` covers host RAW decode + normalization + both the pageable and
+    // persistent `PinnedStagingRing` GPU runs; authoritative per-regime GPU latencies are
+    // recorded in `timing.gpu`.
     let gpu = cached_wgpu_backend(wgpu_cfg, true)?;
-    let out = libimg::develop_raw_wgpu(&gpu, &mosaic, &params, lib_budget)
-        .context("executing GPU-resident libimg-wgpu SmartRAW graph")?;
+    let pattern = mosaic.pattern()?;
+    let xtrans = mosaic.xtrans_pattern();
+    let graph = libimg::build_smartraw_gpu_graph(pattern, xtrans.as_ref(), &params)
+        .context("building GPU-resident libimg-wgpu SmartRAW graph")?;
+    let in_w = mosaic.width();
+    let in_h = mosaic.height();
+    let plan = gpu
+        .plan_graph(
+            in_w,
+            in_h,
+            libimg::GpuImageFormat::BayerF32,
+            &graph,
+            lib_budget,
+        )
+        .context("planning GPU-resident libimg-wgpu SmartRAW graph")?;
+    let eff_budget = gpu.effective_budget(lib_budget);
+    let norm = libimg::raw::normalize_mosaic_f32(&mosaic, &params, &eff_budget)
+        .context("normalizing RAW mosaic for libimg-wgpu SmartRAW")?;
     drop(mosaic);
+
+    let t_page = Instant::now();
+    let page_out = gpu
+        .run_graph_bayer_f32(in_w, in_h, &norm, &graph, &eff_budget)
+        .context("executing pageable GPU-resident libimg-wgpu SmartRAW graph")?;
+    black_box(page_out.pixels.as_slice());
+    let pageable_ns = u64::try_from(t_page.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let page_tel = page_out.telemetry;
+    drop(page_out.pixels);
+
+    let up_bytes = u64::try_from(norm.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(core::mem::size_of::<f32>() as u64);
+    let mut ring = libimg::PinnedStagingRing::for_tuning(
+        &gpu,
+        gpu.tuning(),
+        up_bytes,
+        plan.output_bytes,
+        &eff_budget,
+    )
+    .context("allocating PinnedStagingRing for libimg-wgpu SmartRAW")?;
+    let t_pin = Instant::now();
+    let out = gpu
+        .run_graph_bayer_f32_pinned(&mut ring, in_w, in_h, &norm, &graph, &eff_budget)
+        .context("executing pinned GPU-resident libimg-wgpu SmartRAW graph")?;
+    black_box(out.pixels.as_slice());
+    let pinned_ns = u64::try_from(t_pin.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    ring.destroy();
+    drop(norm);
 
     let w = out.width;
     let h = out.height;
     let px = u64::from(w).saturating_mul(u64::from(h));
     let tel = out.telemetry;
-    let mut raw_bytes = Vec::with_capacity(out.pixels.len().saturating_mul(16));
-    for rgba in &out.pixels {
-        for &c in rgba {
-            raw_bytes.extend_from_slice(&c.to_ne_bytes());
-        }
-    }
+    let tracked = TrackedVec::from_vec(out.pixels);
+    black_box(tracked.as_slice());
+    let dst_bytes = tracked.byte_len();
     let output_image = if produce_oracle_output {
-        Some(OracleImage::from_f32(w, h, 4, out.pixels.as_flattened())?)
+        Some(OracleImage::from_f32(
+            w,
+            h,
+            4,
+            tracked.as_slice().as_flattened(),
+        )?)
     } else {
         None
     };
-    drop(out.pixels);
-    let tracked = TrackedBuf::from_vec(raw_bytes);
-    black_box(tracked.as_slice());
-    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
     drop(tracked);
 
     let src_bytes = if input_bytes.is_empty() {
@@ -164,19 +217,22 @@ fn execute_libimg_wgpu_smartraw(
         u64::try_from(input_bytes.len()).unwrap_or(u64::MAX)
     };
     let kernel_ns = tel.t_gpu_ns.unwrap_or(tel.t_shader_ns).max(1);
-    let e2e_ns = tel
-        .t_upload_ns
-        .saturating_add(tel.t_shader_ns)
-        .saturating_add(tel.t_readback_ns)
-        .max(1);
     let gpu_timing = GpuTimingMetrics {
         t_cold_init_ns: gpu.cold_init_ns().max(1),
         t_kernel_pipelined_ns: kernel_ns,
-        t_e2e_host_pageable_ns: e2e_ns,
-        t_e2e_host_pinned_ns: e2e_ns,
-        t_e2e_unified_shared_ns: tel.used_zero_copy.then_some(e2e_ns),
+        t_e2e_host_pageable_ns: pageable_ns,
+        t_e2e_host_pinned_ns: pinned_ns,
+        t_e2e_unified_shared_ns: page_tel.used_zero_copy.then_some(pageable_ns),
         t_chain_k_ns: Some(tel.t_shader_ns.max(1)),
     };
+    let vram_peak_bytes = page_tel
+        .transfer
+        .vram_peak_bytes
+        .max(tel.transfer.vram_peak_bytes);
+    let gpu_leaked_bytes = page_tel
+        .transfer
+        .vram_live_bytes
+        .saturating_add(tel.transfer.vram_live_bytes);
 
     Ok(WorkloadOutcome {
         output_image,
@@ -187,10 +243,10 @@ fn execute_libimg_wgpu_smartraw(
         subprocess_mem: None,
         serving_timing: None,
         gpu_timing: Some(gpu_timing),
-        vram_peak_bytes: Some(tel.transfer.vram_peak_bytes),
+        vram_peak_bytes: Some(vram_peak_bytes),
         h2d_bytes: Some(tel.transfer.h2d_bytes),
         d2h_bytes: Some(tel.transfer.d2h_bytes),
-        gpu_leaked_bytes: Some(tel.transfer.vram_live_bytes),
+        gpu_leaked_bytes: Some(gpu_leaked_bytes),
         header_ingest_bytes: None,
         src_pixels: px,
         dst_pixels: px,

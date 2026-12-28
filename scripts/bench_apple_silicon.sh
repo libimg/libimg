@@ -198,7 +198,8 @@ work_dir="${out_dir}/worker_tmp"
 
 tracked_db_real="$(canonical_path "${repo_root}/data/benchmarks.sqlite")"
 out_db_real="$(canonical_path "$db_path")"
-if [[ "$out_db_real" == "$tracked_db_real" ]]; then
+ext_db_real="$(canonical_path "$ext_db_path")"
+if [[ "$out_db_real" == "$tracked_db_real" || "$ext_db_real" == "$tracked_db_real" ]]; then
     echo "error: refusing to write to tracked ${tracked_db_real}; choose an isolated --out directory" >&2
     exit 2
 fi

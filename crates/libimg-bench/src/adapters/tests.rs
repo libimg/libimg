@@ -1210,4 +1210,34 @@ fn libimg_and_image_rs_preserve_u16_png_and_native_crop_blur_resize() {
         ),
         (6, 6, 3, 16)
     );
+
+    // CPU camera RAW develop must fail loudly on unsupported DAG ops (e.g. `resize`).
+    let bad_raw_test = make_test(vec![
+        DagNodeSpec {
+            id: "n0".to_string(),
+            op: "smartraw".to_string(),
+            params: BTreeMap::new(),
+        },
+        DagNodeSpec {
+            id: "n1".to_string(),
+            op: "resize".to_string(),
+            params: BTreeMap::new(),
+        },
+    ]);
+    let err = raw::decode_raw_and_develop_params(
+        &[],
+        "dng",
+        &bad_raw_test,
+        None,
+        false,
+        &libimg::ResourceBudget::default(),
+    )
+    .expect_err("unknown DAG op must be rejected");
+    assert!(err.to_string().contains("resize"), "{err}");
+
+    // `TrackedVec` accounts typed `Vec<[f32; 4]>` footprint without copying to `Vec<u8>`.
+    let tv = crate::memory::TrackedVec::from_vec(vec![[1.0f32, 2.0, 3.0, 4.0]; 8]);
+    assert_eq!(tv.byte_len(), 128);
+    assert_eq!(tv.as_slice().len(), 8);
+    drop(tv);
 }

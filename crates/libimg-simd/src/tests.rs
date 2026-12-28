@@ -3698,3 +3698,154 @@ fn m19_av1_coeffs_2d_and_txb_sq_parity() {
         }
     }
 }
+
+#[test]
+fn av1_decode_malformed_cdf_and_golomb_rollback_mask() {
+    use crate::{
+        Av1Coeffs2dBufs, Av1Coeffs2dCdfs, Av1Coeffs2dParams, Av1MsacState, Av1TxbSqCdfs,
+        Av1TxbSqParams, av1_decode_coeffs_2d, av1_decode_txb_sq_u8,
+    };
+
+    // Malformed caller CDFs (`> 32768`) must not overflow `u32` in debug builds.
+    let data = [0xA5u8; 64];
+    let scan: Vec<u32> = (0u32..64).collect();
+    let ms0 = Av1MsacState {
+        dif: 0x1234_0000_0000_0000,
+        range: 32768,
+        cnt: 32,
+        byte_pos: 0,
+        eof_bits: 0,
+    };
+    let ep_init = [4096u16, 8192, 12288, 16384, 20480, 24576, 32768, 0];
+    let bad_eb = [[65535u16, 65535, 32768, 0]; 4];
+    let bad_ee = [[65535u16, 32768, 0]; 9];
+    let bad_ds = [[65535u16, 32768, 0]; 3];
+    let packed4 = 24576u64 | (16384u64 << 20) | (8192u64 << 40);
+    for (update_cdf, diag_h16) in [(false, false), (true, false), (true, true)] {
+        let p = Av1Coeffs2dParams {
+            dc_q: 16,
+            ac_q: 16,
+            dq_shift: 0,
+            rect_scale: false,
+            update_cdf,
+            diag_h16,
+        };
+        let (mut ms, mut ep, mut ee, mut eb, mut ds) = (ms0, ep_init, bad_ee, bad_eb, bad_ds);
+        let (mut base, mut br) = ([packed4; 42], [packed4; 21]);
+        let (mut lv, mut nz, mut c16) = ([0u8; 36 * 64], [0u32; 1024], [0i16; 1024]);
+        let _ = av1_decode_coeffs_2d(
+            &mut ms,
+            &data,
+            Av1Coeffs2dCdfs {
+                eob_pt: &mut ep,
+                eob_extra: &mut ee,
+                eob_base: &mut eb,
+                base: &mut base,
+                br: &mut br,
+                dc_sign: &mut ds,
+                above_ctx: &[0, 0],
+                left_ctx: &[0, 0],
+            },
+            Av1Coeffs2dBufs {
+                levels: &mut lv,
+                nz: &mut nz,
+                coeffs16: &mut c16,
+            },
+            &scan,
+            p,
+        );
+        let (mut ms, mut ep, mut ee, mut eb, mut ds) = (ms0, ep_init, bad_ee, bad_eb, bad_ds);
+        let (mut base, mut br) = ([packed4; 42], [packed4; 21]);
+        let (mut lv, mut nz, mut c16) = ([0u8; 36 * 64], [0u32; 1024], [0i16; 1024]);
+        let _ = scalar::av1_decode_coeffs_2d(
+            &mut ms,
+            &data,
+            Av1Coeffs2dCdfs {
+                eob_pt: &mut ep,
+                eob_extra: &mut ee,
+                eob_base: &mut eb,
+                base: &mut base,
+                br: &mut br,
+                dc_sign: &mut ds,
+                above_ctx: &[0, 0],
+                left_ctx: &[0, 0],
+            },
+            Av1Coeffs2dBufs {
+                levels: &mut lv,
+                nz: &mut nz,
+                coeffs16: &mut c16,
+            },
+            &scan,
+            p,
+        );
+    }
+    let (mut ms, mut sk, mut ep, mut ee, mut eb, mut ds) = (
+        ms0,
+        [[65535u16, 32768, 0]; 13],
+        ep_init,
+        bad_ee,
+        bad_eb,
+        bad_ds,
+    );
+    let (mut base, mut br) = ([packed4; 42], [packed4; 21]);
+    let (mut nz, mut c16, mut plane) = ([0u32; 1024], [0i16; 1024], vec![128u8; 16 * 16]);
+    let _ = av1_decode_txb_sq_u8(
+        &mut ms,
+        &data,
+        Av1TxbSqCdfs {
+            txb_skip: &mut sk,
+            eob_pt: &mut ep,
+            eob_extra: &mut ee,
+            eob_base: &mut eb,
+            base: &mut base,
+            br: &mut br,
+            dc_sign: &mut ds,
+        },
+        (&mut nz, &mut c16),
+        &mut plane,
+        &scan,
+        Av1TxbSqParams {
+            log2: 3,
+            read_skip: false,
+            fast_dc: false,
+            update_cdf: true,
+            dc_q: [16, 16],
+            ac_q: [16, 16],
+            above: [0, 0],
+            left: [0, 0],
+            stride: 16,
+            off: 17,
+            pair_off: 0,
+        },
+    );
+
+    // Cold Exp-Golomb rollback (`length >= 20`) must clear `pos & pos_mask` (not `pos & 0x3FF`).
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut ms = Av1MsacState {
+            dif: 0x7FFF_FFFF_FFFF_FFFF,
+            range: 32768,
+            cnt: 48,
+            byte_pos: 0,
+            eof_bits: 0,
+        };
+        let zeros = [0u8; 16];
+        let mut coeffs = [0i16; 1024];
+        coeffs[0] = 99;
+        coeffs[300 & 63] = 77;
+        coeffs[300] = 55;
+        let res = crate::x86_64::codec_kernels::av1_diag_golomb_ac_cold(
+            &mut ms,
+            &zeros,
+            &mut coeffs,
+            &[300u32],
+            63,
+            Some(0),
+            (false, 16, 0),
+        );
+        assert_eq!(res, None);
+        assert_eq!(coeffs[0], 0);
+        assert_eq!(coeffs[300 & 63], 0);
+        assert_eq!(coeffs[300], 55);
+    }
+}

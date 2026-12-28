@@ -184,6 +184,46 @@ impl Drop for TrackedBuf {
     }
 }
 
+/// RAII tracked wrapper for an owned `Vec<T>` that records its byte footprint in
+/// `TLS_ALLOC` without copying into a `Vec<u8>` and with zero `unsafe`.
+#[derive(Debug)]
+pub struct TrackedVec<T> {
+    data: Vec<T>,
+    tracked_bytes: u64,
+}
+
+impl<T> TrackedVec<T> {
+    pub fn from_vec(v: Vec<T>) -> Self {
+        let elems = u64::try_from(v.capacity().max(v.len())).unwrap_or(u64::MAX);
+        let bytes = elems.saturating_mul(core::mem::size_of::<T>() as u64);
+        if bytes > 0 {
+            tls_record_alloc(bytes);
+        }
+        Self {
+            data: v,
+            tracked_bytes: bytes,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        u64::try_from(self.data.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(core::mem::size_of::<T>() as u64)
+    }
+}
+
+impl<T> Drop for TrackedVec<T> {
+    fn drop(&mut self) {
+        if self.tracked_bytes > 0 {
+            tls_record_free(self.tracked_bytes);
+        }
+    }
+}
+
 /// Read `/proc/self/status` and `/proc/self/stat` for current process HWM, RSS, and page faults.
 pub fn read_proc_self_mem() -> ProcMemSnapshot {
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();

@@ -1393,19 +1393,17 @@ fn load_h6_rows(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<H6Row>> {
             continue;
         }
         let test_json: String = row.get(16)?;
-        let is_smartraw = serde_json::from_str::<serde_json::Value>(&test_json)
-            .ok()
-            .and_then(|v| {
-                v.get("operation")
-                    .and_then(|op| op.get("nodes"))
-                    .and_then(serde_json::Value::as_array)
-                    .map(|nodes| {
-                        nodes.iter().any(|n| {
-                            n.get("op").and_then(serde_json::Value::as_str) == Some("smartraw")
-                        })
-                    })
-            })
-            .unwrap_or(false);
+        let test_val: serde_json::Value = serde_json::from_str(&test_json)
+            .with_context(|| format!("parsing tests.raw_json for H6 trial '{}'", res.trial_id))?;
+        let is_smartraw = test_val
+            .get("operation")
+            .and_then(|op| op.get("nodes"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|n| n.get("op").and_then(serde_json::Value::as_str) == Some("smartraw"))
+            });
         let expected_dst_bytes = if is_smartraw {
             // SmartRAW demosaics a single-plane CFA mosaic into one RGBA f32 frame.
             checked_input_dst_bytes(row.get(11)?, row.get(12)?, 1, 4, "f32")

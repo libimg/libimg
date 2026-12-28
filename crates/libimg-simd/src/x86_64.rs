@@ -5919,7 +5919,6 @@ pub(crate) mod codec_kernels {
         transpose_8x8_i16(blk)
     }
 
-    /// AVX2 implementation of [`crate::av1_inv_tx_2d_add_u8`].
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn av1_fill_rect_u8_avx2(dst: *mut u8, stride: usize, w: usize, h: usize, val: u8) {
@@ -5978,6 +5977,7 @@ pub(crate) mod codec_kernels {
         av1_inv_tx_2d_u8_avx2_impl::<true>(coeffs, scratch, dst, stride, p, dc_pred);
     }
 
+    /// AVX2 implementation of [`crate::av1_inv_tx_2d_add_u8`].
     #[target_feature(enable = "avx2")]
     pub(crate) fn av1_inv_tx_2d_add_u8_avx2(
         coeffs: &[i16],
@@ -6925,7 +6925,7 @@ pub(crate) mod codec_kernels {
     /// 4:4:4 YUV8 -> RGB8. Exhaustively verified across all `256^3` triples against
     /// `scalar::av1_yuv8_to_rgb_row`: `R` has 0 diffs via `vpmulhrsw(13173)`, `B` differs only
     /// at `u == 3` (`d == -125`), and `G` uses Q23 `(madd(-11277,-23401)+16384)<<8 + madd(88,46)`
-    /// which differs only at `(u, v) in {(78, 178), (178, 78)}` (matched exactly via
+    /// which differs only at `(u, v) == (78, 178)` (covered by the symmetric superset guard
     /// `min(u, v) == 78 && max(u, v) == 178`, 2/65536 = 0.003% hit rate).
     #[inline(never)]
     #[target_feature(enable = "avx2")]
@@ -6936,7 +6936,7 @@ pub(crate) mod codec_kernels {
         out: &mut [[u8; 3]],
         p: &Av1Yuv8Params,
     ) {
-        let n = out.len();
+        let n = out.len().min(y.len()).min(u.len()).min(v.len());
         let c128_16 = _mm256_set1_epi16(128);
         let c_r = _mm256_set1_epi16(13173);
         let c_b = _mm256_set1_epi16(25297);
@@ -9285,9 +9285,11 @@ pub(crate) mod codec_kernels {
         five: 5,
     };
 
+    /// # Safety
+    /// Caller must ensure `(6..=10).contains(&cdf.len())`.
     #[inline]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    fn av1_cdf_step_le8_u_avx2(cdf: &mut [u16], rng: u32, val: u32) -> (usize, u32, u32) {
+    unsafe fn av1_cdf_step_le8_u_avx2(cdf: &mut [u16], rng: u32, val: u32) -> (usize, u32, u32) {
         use core::hint::select_unpredictable;
         static PREFIX_SLIDE: [i16; 24] = [
             -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -9389,20 +9391,22 @@ pub(crate) mod codec_kernels {
 
     #[cold]
     #[inline(never)]
-    fn av1_diag_golomb_ac_cold(
+    pub(crate) fn av1_diag_golomb_ac_cold(
         msac: &mut crate::Av1MsacState,
         data: &[u8],
         coeffs16: &mut [i16; 1024],
         nz_done: &[u32],
+        pos_mask: usize,
         dc_clear: Option<usize>,
         (sign, ac_q, dq_shift): (bool, i32, u32),
     ) -> Option<(i32, i32)> {
         let Some(v) = scalar::av1_read_golomb(msac, data) else {
+            let mask = pos_mask & 0x3FF;
             for &rw in nz_done {
-                coeffs16[(rw & 0x3FF) as usize] = 0;
+                coeffs16[(rw as usize) & mask] = 0;
             }
             if let Some(dc_pos) = dc_clear {
-                coeffs16[dc_pos] = 0;
+                coeffs16[dc_pos & 0x3FF] = 0;
             }
             return None;
         };
@@ -9938,7 +9942,8 @@ pub(crate) mod codec_kernels {
         // Decode `eob_pt`, `eob_extra`, and trailing literal bits.
         let eob_pt = {
             let (sym, prev, cur) = if (6..=10).contains(&cdfs.eob_pt.len()) {
-                av1_cdf_step_le8_u_avx2(cdfs.eob_pt, rng, (dif >> 48) as u32)
+                // SAFETY: `cdfs.eob_pt.len()` was just verified to be in `6..=10`.
+                unsafe { av1_cdf_step_le8_u_avx2(cdfs.eob_pt, rng, (dif >> 48) as u32) }
             } else {
                 av1_cdf_step_avx2(cdfs.eob_pt, rng, (dif >> 48) as u32, true)
             };
@@ -9994,8 +9999,8 @@ pub(crate) mod codec_kernels {
             let c1 = u32::from(cdf[1]);
             let f0 = 32768u32.wrapping_sub(c0);
             let f1 = 32768u32.wrapping_sub(c1);
-            let v0 = ((r * (f0 >> 6)) >> 1) + 8;
-            let v1 = ((r * (f1 >> 6)) >> 1) + 4;
+            let v0 = ((r.wrapping_mul(f0 >> 6)) >> 1) + 8;
+            let v1 = ((r.wrapping_mul(f1 >> 6)) >> 1) + 4;
             let b0 = val < v0;
             let b1 = val < v1;
             let r0 = select_unpredictable(b0, v0.wrapping_sub(v1), rng.wrapping_sub(v0));
@@ -10171,6 +10176,7 @@ pub(crate) mod codec_kernels {
                             data,
                             coeffs16,
                             &nz[k + 1..ac_end],
+                            0x3FF,
                             has_dc.then_some(dc_pos),
                             (sign, ac_q, dq_shift),
                         )?;
@@ -10735,8 +10741,8 @@ pub(crate) mod codec_kernels {
                 let c1 = u32::from(cdf[1]);
                 let f0 = 32768u32.wrapping_sub(c0);
                 let f1 = 32768u32.wrapping_sub(c1);
-                let v0 = ((r * (f0 >> 6)) >> 1) + 8;
-                let v1 = ((r * (f1 >> 6)) >> 1) + 4;
+                let v0 = ((r.wrapping_mul(f0 >> 6)) >> 1) + 8;
+                let v1 = ((r.wrapping_mul(f1 >> 6)) >> 1) + 4;
                 let b0 = val < v0;
                 let b1 = val < v1;
                 let r0 = select_unpredictable(b0, v0.wrapping_sub(v1), rng.wrapping_sub(v0));
@@ -11004,6 +11010,7 @@ pub(crate) mod codec_kernels {
                             data,
                             c_arr,
                             &nz_sl[k + 1..ac_end],
+                            pos_mask,
                             has_dc.then_some(0),
                             (sign, ac_q, 0),
                         )?;

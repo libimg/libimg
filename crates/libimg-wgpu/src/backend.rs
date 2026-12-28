@@ -236,8 +236,12 @@ pub struct GpuTuning {
     /// Staging buffer alignment in bytes (power of two in `4..=65_536`; e.g.
     /// `16_384` for Apple Silicon 16 KiB VM pages, `256` for discrete GPUs).
     pub staging_alignment_bytes: u64,
-    /// Optional upper bound clamping [`ResourceBudget::max_live_bytes`] during
-    /// [`GpuGraph`] execution and tuned staging-ring allocation.
+    /// Optional aggregate upper bound clamping [`ResourceBudget::max_live_bytes`]
+    /// during [`GpuGraph`] execution and tuned staging-ring allocation.
+    ///
+    /// Distinct from the adapter's single-buffer `max_buffer_size` /
+    /// `max_storage_buffer_binding_size` limits, which are enforced per buffer
+    /// during planning and allocation.
     pub memory_budget_bytes: Option<u64>,
 }
 
@@ -278,8 +282,12 @@ impl GpuTuning {
             info.max_workgroup_size,
             info.max_workgroup_invocations,
         );
-        let mem_budget = (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes);
-        let staging_ring_bytes = match mem_budget {
+        // `info.max_buffer_bytes` is a single-buffer limit: use it to size each
+        // staging ring buffer, while leaving aggregate `memory_budget_bytes` unset
+        // so multi-buffer graphs are governed by the caller's `ResourceBudget` and
+        // per-buffer `max_buffer_size` / `max_storage_buffer_binding_size` checks.
+        let single_buf_cap = (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes);
+        let staging_ring_bytes = match single_buf_cap {
             Some(cap) => {
                 let raw = base_ring.min((cap / 4).max(COPY_ALIGN));
                 if raw >= align {
@@ -299,7 +307,7 @@ impl GpuTuning {
             staging_mode: mode,
             staging_ring_bytes,
             staging_alignment_bytes: align,
-            memory_budget_bytes: mem_budget,
+            memory_budget_bytes: None,
         }
     }
 
@@ -2216,7 +2224,8 @@ impl WgpuBackend {
     }
 
     /// Validate and plan `graph` against this backend's exact adapter dispatch limit,
-    /// active tuned pointwise workgroup, and effective [`GpuTuning::memory_budget_bytes`].
+    /// per-buffer storage limit, active tuned pointwise workgroup, and effective
+    /// aggregate [`GpuTuning::memory_budget_bytes`].
     pub fn plan_graph(
         &self,
         width: u32,
@@ -2226,7 +2235,7 @@ impl WgpuBackend {
         budget: &ResourceBudget,
     ) -> ImgResult<GpuGraphPlan> {
         let eff = self.effective_budget(budget);
-        let (plan, _) = graph.plan_with_limits(
+        let (plan, max_ltm_plane_bytes) = graph.plan_with_limits(
             width,
             height,
             format,
@@ -2234,7 +2243,24 @@ impl WgpuBackend {
             self.pointwise_wg,
             &eff,
         )?;
+        self.check_plan_storage_limits(&plan, max_ltm_plane_bytes)?;
         Ok(plan)
+    }
+
+    fn check_plan_storage_limits(
+        &self,
+        plan: &GpuGraphPlan,
+        max_ltm_plane_bytes: u64,
+    ) -> ImgResult<()> {
+        self.check_storage_limit(plan.max_stage_bytes)?;
+        self.check_storage_limit(plan.output_bytes)?;
+        if plan.max_mask_base_bytes > 0 {
+            self.check_storage_limit(plan.max_mask_base_bytes)?;
+        }
+        if max_ltm_plane_bytes > 0 {
+            self.check_storage_limit(max_ltm_plane_bytes)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -6496,14 +6522,7 @@ impl WgpuBackend {
             self.pointwise_wg,
             budget,
         )?;
-        self.check_storage_limit(plan.max_stage_bytes)?;
-        self.check_storage_limit(plan.output_bytes)?;
-        if plan.max_mask_base_bytes > 0 {
-            self.check_storage_limit(plan.max_mask_base_bytes)?;
-        }
-        if max_ltm_plane_bytes > 0 {
-            self.check_storage_limit(max_ltm_plane_bytes)?;
-        }
+        self.check_plan_storage_limits(&plan, max_ltm_plane_bytes)?;
 
         let zero_copy = self.resolve_zero_copy(mode);
         let ledger = lctx.ledger;
@@ -6843,6 +6862,246 @@ impl WgpuBackend {
             "run_graph_bayer_f32 requires a graph that demosaics to RgbaF32",
             budget,
         )
+    }
+
+    /// Execute a normalized single-plane CFA `f32` [`GpuGraph`] end-to-end through a
+    /// persistent pre-allocated [`PinnedStagingRing`] (`MAP_WRITE` upload, single-submit
+    /// GPU-resident execution, `MAP_READ` readback with upload re-armed in the same poll
+    /// cycle), accounting staging-ring occupancy and device buffers in one VRAM ledger.
+    pub fn run_graph_bayer_f32_pinned(
+        &self,
+        staging: &mut PinnedStagingRing,
+        width: u32,
+        height: u32,
+        src_cfa: &[f32],
+        graph: &GpuGraph,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphOutput> {
+        if staging.owner_backend_id != self.backend_id {
+            return Err(ImgError::unsupported(
+                "PinnedStagingRing was created on a different WgpuBackend device",
+                None,
+            ));
+        }
+        let eff_budget = self.effective_budget(budget);
+        let budget = &eff_budget;
+        let px =
+            self.validate_frame_dims_for_format(width, height, GpuImageFormat::BayerF32, budget)?;
+        if src_cfa.len() as u64 != px {
+            return Err(ImgError::malformed_bounds(
+                "upload_bayer_f32 sample count mismatch",
+                None,
+                px,
+                src_cfa.len() as u64,
+            ));
+        }
+        let (plan, max_ltm_plane_bytes) = graph.plan_with_limits(
+            width,
+            height,
+            GpuImageFormat::BayerF32,
+            self.limits.max_compute_workgroups_per_dimension,
+            self.pointwise_wg,
+            budget,
+        )?;
+        if plan.output_format != GpuImageFormat::RgbaF32 {
+            return Err(ImgError::malformed(
+                "run_graph_bayer_f32_pinned requires a graph that demosaics to RgbaF32",
+                None,
+            ));
+        }
+        self.check_plan_storage_limits(&plan, max_ltm_plane_bytes)?;
+
+        let bytes: &[u8] = bytemuck::cast_slice(src_cfa);
+        let up_aligned = align_up_copy((bytes.len() as u64).max(COPY_ALIGN))?;
+        let dn_aligned = align_up_copy(plan.output_bytes.max(COPY_ALIGN))?;
+        staging.ensure_capacity(self, up_aligned, dn_aligned, budget)?;
+        staging.ensure_upload_mapped(self)?;
+
+        let ring_bytes = staging
+            .upload_capacity
+            .checked_add(staging.readback_capacity)
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "gpu_pinned_ring_bytes",
+                    Some(staging.upload_capacity),
+                    Some(staging.readback_capacity),
+                )
+            })?;
+        let run_peak = plan
+            .estimated_peak_bytes
+            .checked_add(ring_bytes)
+            .ok_or_else(|| ImgError::overflow("gpu_run_graph_pinned_peak", None, None))?;
+        budget.check_alloc_bytes(run_peak)?;
+        let run_total = plan
+            .estimated_total_bytes
+            .checked_add(ring_bytes)
+            .ok_or_else(|| ImgError::overflow("gpu_run_graph_pinned_total", None, None))?;
+        if run_total > budget.max_total_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::TotalBytes,
+                budget.max_total_bytes,
+                run_total,
+            ));
+        }
+
+        let ledger = GpuVramLedger::new();
+        let ring_res = LedgerReservation::acquire(&ledger, ring_bytes, budget)?;
+
+        let t_up = Instant::now();
+        let in_buf = self.alloc_buffer(
+            &ledger,
+            "libimg-pinned-graph-in",
+            up_aligned,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            BufAllocOpts::STORAGE,
+            budget,
+        )?;
+        {
+            let mut view = staging
+                .upload
+                .buffer
+                .slice(..up_aligned)
+                .get_mapped_range_mut()
+                .map_err(|err| {
+                    ImgError::unsupported(format!("wgpu get_mapped_range_mut failed: {err}"), None)
+                })?;
+            view.slice(..bytes.len()).copy_from_slice(bytes);
+            if (bytes.len() as u64) < up_aligned {
+                view.slice(bytes.len()..).fill(0);
+            }
+        }
+        staging.upload.buffer.unmap();
+        staging.upload_mapped = false;
+        ledger.record_h2d(up_aligned);
+        let mut up_enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("libimg-pinned-graph-up-enc"),
+            });
+        up_enc.copy_buffer_to_buffer(&staging.upload.buffer, 0, &in_buf.buffer, 0, up_aligned);
+        self.queue.submit(Some(up_enc.finish()));
+        self.poll_wait()?;
+        let t_upload_ns = elapsed_ns_nonzero(t_up.elapsed());
+
+        let in_handle = GpuImageHandle {
+            owner_backend_id: self.backend_id,
+            width,
+            height,
+            format: GpuImageFormat::BayerF32,
+            byte_len: bytes.len() as u64,
+            mappable_primary: false,
+            map_lock: RwLock::new(()),
+            buffer: in_buf,
+            _device_lease: Arc::clone(&self.device_lease),
+        };
+        let (out_handle, exec_tel) = self.execute_graph_in_ledger(
+            &in_handle,
+            graph,
+            GpuStagingMode::Staged,
+            GraphLedgerCtx {
+                ledger: &ledger,
+                reserve_input: false,
+                reserved_after_bytes: 0,
+            },
+            budget,
+        )?;
+        in_handle.destroy();
+
+        let (out_w, out_h) = out_handle.dims();
+        let out_px = self.validate_frame_dims(out_w, out_h, budget)?;
+        let out_px_usize = usize::try_from(out_px)
+            .map_err(|_| ImgError::overflow("gpu_readback_pixels_usize", Some(out_px), None))?;
+        let out_byte_len = usize::try_from(out_handle.byte_len).map_err(|_| {
+            ImgError::overflow("gpu_readback_bytes_usize", Some(out_handle.byte_len), None)
+        })?;
+        let t_rb = Instant::now();
+        let pixels = {
+            let _gpu_guard = out_handle.lock_gpu_read();
+            let mut rb_enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("libimg-pinned-graph-rb-enc"),
+                });
+            rb_enc.copy_buffer_to_buffer(
+                &out_handle.buffer.buffer,
+                0,
+                &staging.readback.buffer,
+                0,
+                out_handle.byte_len,
+            );
+            self.queue.submit(Some(rb_enc.finish()));
+            let (r_tx, r_rx) = mpsc::channel();
+            staging.readback.buffer.slice(..dn_aligned).map_async(
+                wgpu::MapMode::Read,
+                move |res| {
+                    let _ = r_tx.send(res);
+                },
+            );
+            let (w_tx, w_rx) = mpsc::channel();
+            staging
+                .upload
+                .buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Write, move |res| {
+                    let _ = w_tx.send(res);
+                });
+            if let Err(poll_err) = self.poll_wait() {
+                staging.readback.buffer.unmap();
+                staging.upload.buffer.unmap();
+                staging.upload_mapped = false;
+                return Err(poll_err);
+            }
+            let w_res = recv_map_result(&w_rx, "pinned upload re-arm");
+            staging.upload_mapped = w_res.is_ok();
+            if let Err(r_err) = recv_map_result(&r_rx, "pinned readback map") {
+                staging.readback.buffer.unmap();
+                return Err(r_err);
+            }
+            let range_res = staging
+                .readback
+                .buffer
+                .slice(..dn_aligned)
+                .get_mapped_range()
+                .map_err(|err| {
+                    ImgError::unsupported(format!("wgpu get_mapped_range failed: {err}"), None)
+                });
+            let decoded = match range_res {
+                Ok(mapped) => {
+                    let res = bytes_to_rgba_f32_vec(&mapped[..out_byte_len], out_px_usize);
+                    drop(mapped);
+                    staging.readback.buffer.unmap();
+                    res?
+                }
+                Err(err) => {
+                    staging.readback.buffer.unmap();
+                    return Err(err);
+                }
+            };
+            ledger.record_d2h(out_handle.byte_len);
+            w_res?;
+            decoded
+        };
+        let t_readback_ns = elapsed_ns_nonzero(t_rb.elapsed());
+        out_handle.destroy();
+        drop(ring_res);
+        let transfer = ledger.snapshot();
+        Ok(GpuGraphOutput {
+            width: out_w,
+            height: out_h,
+            pixels,
+            telemetry: GpuStageTelemetry {
+                t_upload_ns: t_upload_ns.saturating_add(exec_tel.t_upload_ns),
+                t_shader_ns: exec_tel.t_shader_ns,
+                t_gpu_ns: exec_tel.t_gpu_ns,
+                t_readback_ns,
+                used_timestamp_query: exec_tel.used_timestamp_query,
+                used_zero_copy: false,
+                memory_architecture: self.memory_architecture(),
+                transfer,
+            },
+        })
     }
 
     fn run_graph_raw(
@@ -8985,7 +9244,7 @@ mod tests {
         let gpu = WgpuBackend::new().expect("wgpu backend");
         let budget = ResourceBudget::default();
 
-        // All 9 specialized pipelines start uninitialized until first use.
+        // All 16 specialized pipelines start uninitialized until first use.
         assert!(gpu.masked_lerp.get().is_none());
         assert!(gpu.convolve_h.get().is_none());
         assert!(gpu.convolve_v.get().is_none());
@@ -8995,6 +9254,13 @@ mod tests {
         assert!(gpu.mipmap_2x2.get().is_none());
         assert!(gpu.bayer_demosaic.get().is_none());
         assert!(gpu.highlight_recover.get().is_none());
+        assert!(gpu.cfa_denoise.get().is_none());
+        assert!(gpu.xtrans_demosaic.get().is_none());
+        assert!(gpu.raw_denoise.get().is_none());
+        assert!(gpu.ltm_prep.get().is_none());
+        assert!(gpu.ltm_box_h.get().is_none());
+        assert!(gpu.ltm_box_v.get().is_none());
+        assert!(gpu.ltm_apply.get().is_none());
 
         assert_eq!(
             gpu.uses_shared_workgroup_convolve(),
@@ -9357,6 +9623,70 @@ mod tests {
             out.telemetry.transfer.vram_peak_bytes,
             plan.estimated_peak_bytes
         );
+
+        // Pinned-staging graph execution matches pageable output across consecutive
+        // calls (verifying upload re-arm, single readback, and zero residual VRAM).
+        let up_bytes = (cfa.len() * 4) as u64;
+        let mut ring =
+            PinnedStagingRing::for_tuning(&gpu, gpu.tuning(), up_bytes, plan.output_bytes, &budget)
+                .unwrap();
+        for _ in 0..2 {
+            let pin_out = gpu
+                .run_graph_bayer_f32_pinned(&mut ring, w, h, &cfa, &g, &budget)
+                .unwrap();
+            assert_eq!(pin_out.pixels, out.pixels);
+            assert_eq!(pin_out.telemetry.transfer.readback_count, 1);
+            assert_eq!(pin_out.telemetry.transfer.d2h_bytes, plan.output_bytes);
+            assert_eq!(pin_out.telemetry.transfer.vram_live_bytes, 0);
+            assert!(!pin_out.telemetry.used_zero_copy);
+        }
+        ring.destroy();
+
+        // `GpuTuning::for_adapter` leaves aggregate `memory_budget_bytes` unset so
+        // multi-buffer graphs exceeding single-buffer `max_buffer_size` still plan
+        // when every individual buffer fits `max_storage_buffer_binding_size`.
+        let adapter_tuning = GpuTuning::for_adapter(gpu.adapter_info());
+        assert_eq!(adapter_tuning.memory_budget_bytes, None);
+        let single_lim = gpu
+            .limits
+            .max_buffer_size
+            .min(gpu.limits.max_storage_buffer_binding_size);
+        let big_budget = ResourceBudget {
+            max_width: 65_536,
+            max_height: 65_536,
+            max_pixels: 512_000_000,
+            max_live_bytes: 8 * 1024 * 1024 * 1024,
+            max_total_bytes: 16 * 1024 * 1024 * 1024,
+            ..budget
+        };
+        assert_eq!(
+            adapter_tuning.effective_budget(&big_budget).max_live_bytes,
+            big_budget.max_live_bytes
+        );
+        // Pick the largest frame whose single RGBA f32 buffer fits `single_lim` while
+        // its multi-buffer SmartRAW peak strictly exceeds `single_lim` (e.g. 3408x2272
+        // on 128 MiB-SSBO Lavapipe, or 8256x6192 on >= 1 GiB-SSBO Metal/discrete GPUs).
+        if single_lim >= 8256u64 * 6192 * 16 {
+            let big_plan = gpu
+                .plan_graph(8256, 6192, GpuImageFormat::BayerF32, &g, &big_budget)
+                .unwrap();
+            assert!(big_plan.max_stage_bytes <= single_lim);
+            assert!(big_plan.estimated_peak_bytes > 2 * 1024 * 1024 * 1024);
+        } else if single_lim >= 3408u64 * 2272 * 16 {
+            let mid_plan = gpu
+                .plan_graph(3408, 2272, GpuImageFormat::BayerF32, &g, &big_budget)
+                .unwrap();
+            assert!(mid_plan.max_stage_bytes <= single_lim);
+            assert!(mid_plan.estimated_peak_bytes > single_lim);
+            assert!(matches!(
+                gpu.plan_graph(8256, 6192, GpuImageFormat::BayerF32, &g, &big_budget),
+                Err(ImgError::BudgetExceeded {
+                    kind: BudgetKind::LiveBytes,
+                    limit,
+                    ..
+                }) if limit == single_lim
+            ));
+        }
 
         // No-op LocalToneMap allocates 0 LTM scratch and runs in 1 step.
         let mut g_noop = GpuGraph::new();

@@ -7756,6 +7756,7 @@ fn m19_orf_rw2_v8_raf_lossy_arw_sr2_roi_parallel_and_to_dng() {
         let roi_src = MeteredSource::new(SliceSource::new(&buf));
         let roi = decode_camera_raw_roi_source(&roi_src, (3, 1, 10, 2), &budget).unwrap();
         assert_roi_matches(&full, w, &roi, (3, 1, 10, 2));
+        assert_eq!(roi.capabilities.min_working_set_bytes, 10 * 2 * 2);
         assert!(roi_src.meter().bytes_read() < full_src.meter().bytes_read());
 
         let par = decode_camera_raw_source_with_bands(
@@ -7767,6 +7768,18 @@ fn m19_orf_rw2_v8_raf_lossy_arw_sr2_roi_parallel_and_to_dng() {
         )
         .unwrap();
         assert_eq!(par.mosaic.samples, full);
+
+        // Non-seekable source must never dispatch concurrent reads into `exec_fn`.
+        let forbid_exec = |_: &mut [&mut [u16]], _: &RawBandTask<'_>| {
+            panic!("non-seekable ORF source must not invoke parallel executor")
+        };
+        let _ = decode_camera_raw_source_with_bands(
+            &StreamSource::new(Cursor::new(&buf)),
+            &budget,
+            true,
+            4,
+            Some(&forbid_exec),
+        );
 
         let dng = orf_to_dng(&buf, &budget).unwrap();
         assert_eq!(decode_dng(&dng, &budget).unwrap().mosaic.samples, full);
@@ -7916,6 +7929,7 @@ fn m19_orf_rw2_v8_raf_lossy_arw_sr2_roi_parallel_and_to_dng() {
             let roi_src = MeteredSource::new(SliceSource::new(&rw2));
             let roi = decode_camera_raw_roi_source(&roi_src, (1, 3, 9, 7), &budget).unwrap();
             assert_roi_matches(&img, sw, &roi, (1, 3, 9, 7));
+            assert_eq!(roi.capabilities.min_working_set_bytes, 9 * 7 * 2);
             assert!(roi_src.meter().bytes_read() < full_src.meter().bytes_read());
 
             let par = decode_camera_raw_source_with_bands(
@@ -7927,6 +7941,17 @@ fn m19_orf_rw2_v8_raf_lossy_arw_sr2_roi_parallel_and_to_dng() {
             )
             .unwrap();
             assert_eq!(par.mosaic.samples, img);
+
+            let forbid_exec = |_: &mut [&mut [u16]], _: &RawBandTask<'_>| {
+                panic!("non-seekable RW2 V8 source must not invoke parallel executor")
+            };
+            let _ = decode_camera_raw_source_with_bands(
+                &StreamSource::new(Cursor::new(&rw2)),
+                &budget,
+                true,
+                4,
+                Some(&forbid_exec),
+            );
 
             if bits == 16 {
                 let dng = rw2_to_dng(&rw2, &budget).unwrap();

@@ -72,10 +72,6 @@ impl Deadlines {
     }
 }
 
-/// Decode a pre-validated JXL payload using `djxl` and lossless PAM/PPM/PGM exchange.
-///
-/// Takes ownership of `src` so the compressed input buffer is freed once staged to disk, before
-/// spawning `djxl` or allocating the decoded raster.
 /// Decoded raster plus optional preserved ICC profile and EXIF TIFF payload.
 pub struct DecodedJxl {
     pub raster: DecodedPnm,
@@ -89,6 +85,10 @@ pub struct EncodeMetadata {
     pub exif: Vec<u8>,
 }
 
+/// Decode a pre-validated JXL payload using `djxl` and lossless PAM/PPM/PGM/PFM exchange.
+///
+/// Takes ownership of `src` so the compressed input buffer is freed once staged to disk, before
+/// spawning `djxl` or allocating the decoded raster.
 pub fn decode_with_djxl(
     config: &ToolConfig,
     src: Vec<u8>,
