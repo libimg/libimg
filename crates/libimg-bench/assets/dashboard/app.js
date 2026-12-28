@@ -28,6 +28,9 @@ const UNSAFE_TIER_META = {
 const state = {
   payload: null,
   theme: "light",
+  themeExplicit: false,
+  activeSotaRun: null,
+  showAllRuns: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -210,29 +213,50 @@ function makeUnsafeBadge(tier) {
 // ---------------------------------------------------------------------------
 
 function initTheme() {
-  let saved = "light";
+  let saved = null;
   try {
     const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
     if (raw === "dark" || raw === "light") {
       saved = raw;
     }
   } catch (_err) {
-    saved = "light";
+    saved = null;
   }
-  applyTheme(saved);
+  const mq =
+    typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)")
+      : null;
+  if (saved) {
+    state.themeExplicit = true;
+    applyTheme(saved, false);
+  } else {
+    state.themeExplicit = false;
+    applyTheme(mq && mq.matches ? "dark" : "light", false);
+  }
+  if (mq && typeof mq.addEventListener === "function") {
+    mq.addEventListener("change", (ev) => {
+      if (!state.themeExplicit) {
+        applyTheme(ev.matches ? "dark" : "light", false);
+      }
+    });
+  }
 }
 
-function applyTheme(theme) {
+function applyTheme(theme, persist = true) {
   state.theme = theme === "dark" ? "dark" : "light";
   document.documentElement.setAttribute("data-theme", state.theme);
   const btn = document.getElementById("theme-toggle");
   if (btn) {
     btn.textContent = state.theme === "dark" ? "Light Mode" : "Dark Mode";
+    btn.setAttribute("aria-pressed", state.theme === "dark" ? "true" : "false");
   }
-  try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, state.theme);
-  } catch (_err) {
-    // Ignore restricted storage contexts.
+  if (persist) {
+    state.themeExplicit = true;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, state.theme);
+    } catch (_err) {
+      // Ignore restricted storage contexts.
+    }
   }
 }
 
@@ -258,6 +282,8 @@ function normalizePayload(raw) {
   const wasmBundles = Array.isArray(raw.wasm_bundles) ? raw.wasm_bundles : [];
   const safetyRows = Array.isArray(raw.safety_rows) ? raw.safety_rows : [];
   const hypothesisGates = Array.isArray(raw.hypothesis_gates) ? raw.hypothesis_gates : [];
+  const sotaResults = Array.isArray(raw.sota_results) ? raw.sota_results : [];
+  const sotaFacets = raw.sota_facets && typeof raw.sota_facets === "object" ? raw.sota_facets : {};
 
   const runsById = new Map();
   for (const r of runs) runsById.set(r.run_id, r);
@@ -311,6 +337,17 @@ function normalizePayload(raw) {
     safetyByTrialId.set(s.trial_id, s);
   }
 
+  const sotaByRunId = new Map();
+  const sotaByCategory = new Map();
+  for (const sr of sotaResults) {
+    const rList = sotaByRunId.get(sr.run_id) || [];
+    rList.push(sr);
+    sotaByRunId.set(sr.run_id, rList);
+    const cList = sotaByCategory.get(sr.category) || [];
+    cList.push(sr);
+    sotaByCategory.set(sr.category, cList);
+  }
+
   return {
     schema_version: raw.schema_version || "unknown",
     generated_at_utc: raw.generated_at_utc || "",
@@ -343,6 +380,10 @@ function normalizePayload(raw) {
     trialsByLibrary,
     wasmByBinaryId,
     safetyByTrialId,
+    sotaResults,
+    sotaFacets,
+    sotaByRunId,
+    sotaByCategory,
   };
 }
 
@@ -362,17 +403,17 @@ function parseRoute(hashStr) {
   const segs = pathPart.split("/").filter((s) => s.length > 0);
   const head = segs[0] || "overview";
 
-  if (head === "overview" && segs.length === 1) {
-    return { name: "overview", param: null, query, unknown: false };
-  }
-  if (head === "cut" && segs.length === 1) {
-    return { name: "cut", param: null, query, unknown: false };
-  }
-  if (head === "compare" && segs.length === 1) {
-    return { name: "compare", param: null, query, unknown: false };
-  }
-  if (head === "safety" && segs.length === 1) {
-    return { name: "safety", param: null, query, unknown: false };
+  if (
+    segs.length === 1 &&
+    (head === "overview" ||
+      head === "leaderboard" ||
+      head === "color" ||
+      head === "wasm" ||
+      head === "cut" ||
+      head === "compare" ||
+      head === "safety")
+  ) {
+    return { name: head, param: null, query, unknown: false };
   }
   if ((head === "trial" || head === "run" || head === "library") && segs.length >= 2) {
     try {
@@ -480,6 +521,13 @@ function renderOverview(payload, root, notice = null) {
     );
   }
 
+  // Flagship M20 Executive Scoreboard, Win/Loss Matrix & Inline SVG Charts
+  if (payload.sotaResults.length > 0) {
+    blocks.push(...buildSotaExecutiveBlocks(payload, () => renderOverview(payload, root, notice)));
+  } else if (payload.regressionSeries.length > 0) {
+    blocks.push(buildLongitudinalTrendCard(payload));
+  }
+
   // Provenance bar
   const provItems = [];
   if (latestRun) {
@@ -538,6 +586,11 @@ function renderOverview(payload, root, notice = null) {
   const libraryCount = (payload.facets.libraries || []).length || payload.trialsByLibrary.size;
   const kpis = [
     { label: "Runs", value: fmtInt(ov.run_count ?? payload.runs.length), sub: "Suite executions" },
+    {
+      label: "SOTA Rows",
+      value: fmtInt(ov.sota_row_count ?? payload.sotaResults.length),
+      sub: `${fmtInt(ov.sota_category_count ?? payload.sotaByCategory.size)} unified categories`,
+    },
     { label: "Trials Executed", value: fmtInt(ov.trial_count ?? payload.trials.length), sub: `${fmtInt(ov.valid_for_ranking_count ?? 0)} valid for ranking` },
     { label: "Leaderboard Rows", value: fmtInt(ov.leaderboard_count ?? payload.leaderboard.length), sub: "Non-adversarial ranked" },
     {
@@ -721,9 +774,12 @@ function renderOverview(payload, root, notice = null) {
     )
   );
 
-  // Recent runs & Adapter quick links
-  const runRows = [...payload.runs].reverse().map((r) => {
+  // Recent runs & Adapter quick links (cap at 15 latest by default with expand toggle)
+  const allRunsDesc = [...payload.runs].reverse();
+  const visibleRuns = state.showAllRuns ? allRunsDesc : allRunsDesc.slice(0, 15);
+  const runRows = visibleRuns.map((r) => {
     const rTrials = payload.trialsByRunId.get(r.run_id) || [];
+    const rSota = payload.sotaByRunId.get(r.run_id) || [];
     return el(
       "tr",
       null,
@@ -732,6 +788,7 @@ function renderOverview(payload, root, notice = null) {
       el("td", null, makePill(r.corpus_slice, r.corpus_slice === "adversarial" ? "warn" : "accent")),
       el("td", { className: "mono", text: r.git_sha }),
       el("td", { className: "num", text: fmtInt(rTrials.length) }),
+      el("td", { className: "num", text: fmtInt(rSota.length) }),
       el("td", { className: "muted mono", text: r.started_at_utc })
     );
   });
@@ -739,6 +796,21 @@ function renderOverview(payload, root, notice = null) {
   const adapterLinks = (payload.facets.libraries || [...payload.trialsByLibrary.keys()]).map((lib) =>
     el("a", { href: libraryHref(lib), className: "pill pill-accent", text: lib })
   );
+  const toggleRunsBtn =
+    allRunsDesc.length > 15
+      ? el("button", {
+          type: "button",
+          className: "btn btn-ghost",
+          id: "toggle-all-runs",
+          text: state.showAllRuns
+            ? `Show latest 15 of ${allRunsDesc.length}`
+            : `Show all ${allRunsDesc.length} runs`,
+          onClick: () => {
+            state.showAllRuns = !state.showAllRuns;
+            renderOverview(payload, root, notice);
+          },
+        })
+      : null;
 
   blocks.push(
     el(
@@ -747,8 +819,8 @@ function renderOverview(payload, root, notice = null) {
       el(
         "div",
         { className: "section-header" },
-        el("h2", { id: "runs-heading", text: "Runs & Adapters" }),
-        el("div", { className: "pill-list" }, adapterLinks)
+        el("h2", { id: "runs-heading", text: `Runs & Adapters (${allRunsDesc.length} total)` }),
+        el("div", { className: "pill-list" }, adapterLinks, toggleRunsBtn)
       ),
       el(
         "div",
@@ -767,6 +839,7 @@ function renderOverview(payload, root, notice = null) {
               el("th", { text: "Slice" }),
               el("th", { text: "Git SHA" }),
               el("th", { className: "num", text: "Trials" }),
+              el("th", { className: "num", text: "SOTA" }),
               el("th", { text: "Started (UTC)" })
             )
           ),
@@ -2470,6 +2543,12 @@ function renderTrialDetail(payload, trialId, query, root) {
       ["Cores (Phys/Log)", hostEnv ? `${hostEnv.physical_cores} / ${hostEnv.logical_cores}` : "N/A"],
       ["CPU Features", hostEnv?.cpu_features?.length ? `${hostEnv.cpu_features.length} flags (${hostEnv.cpu_features.slice(0, 8).join(", ")}${hostEnv.cpu_features.length > 8 ? "…" : ""})` : "N/A"],
       ["RAM", hostEnv ? fmtBytes(hostEnv.ram_bytes) : "N/A"],
+      [
+        "Memory Arch",
+        hostEnv?.target_capabilities
+          ? `${hostEnv.target_capabilities.memory_architecture || "host_only"}${hostEnv.target_capabilities.unified_memory ? " (unified)" : ""}${hostEnv.target_capabilities.is_apple_gpu ? " · Apple GPU" : ""}`
+          : "N/A (legacy)",
+      ],
       ["STREAM Triad", hostEnv?.stream_triad_gb_s !== null && hostEnv?.stream_triad_gb_s !== undefined ? `${fmtNum(hostEnv.stream_triad_gb_s, 2)} GB/s` : "N/A"],
       ["Governor / Allocator", hostEnv ? `${hostEnv.governor} / ${hostEnv.allocator}` : "N/A"],
       ["RAPL Available", hostEnv?.rapl_available === true ? "Yes" : hostEnv?.rapl_available === false ? "No (rootless)" : "N/A"],
@@ -2634,7 +2713,8 @@ function renderRunDetail(payload, runId, root) {
           el("tbody", null, rows)
         )
       )
-    )
+    ),
+    buildRunSotaSection(payload, run.run_id)
   );
 }
 
@@ -2834,6 +2914,2104 @@ function renderLibraryDetail(payload, libName, root) {
 }
 
 // ---------------------------------------------------------------------------
+// M20 Unified SOTA Scoreboard, Leaderboard, Color & GPU, WASM & V8 Views
+// ---------------------------------------------------------------------------
+
+const SOTA_CATEGORY_META = {
+  codecs: { label: "Classic Codecs", short: "Codecs", href: "#/leaderboard?category=codecs" },
+  jxl: { label: "Native JXL Modular", short: "JXL", href: "#/leaderboard?category=jxl" },
+  raw: { label: "14-Vendor RAW", short: "RAW", href: "#/leaderboard?category=raw" },
+  color_science: { label: "Color Science", short: "Color", href: "#/color" },
+  wgpu_tiled: { label: "wgpu 51 MP SmartRAW", short: "wgpu", href: "#/color" },
+  burst_hdr: { label: "Burst HDR Merge", short: "Burst HDR", href: "#/color" },
+  wasm_bundle: { label: "WASM Brotli-9", short: "WASM Size", href: "#/wasm" },
+  wasm_simd128: { label: "V8 wasm32::simd128", short: "V8 SIMD", href: "#/wasm" },
+};
+
+const SOTA_PARITY_META = {
+  bit_exact: { label: "bit-exact", variant: "pass" },
+  within_tol: { label: "within-tol", variant: "pass" },
+  verified: { label: "verified", variant: "accent" },
+  reference: { label: "reference", variant: "" },
+  unsupported: { label: "unsupported", variant: "warn" },
+};
+
+function sotaCatLabel(cat) {
+  return SOTA_CATEGORY_META[cat]?.label || String(cat || "other");
+}
+
+function sotaCatShort(cat) {
+  return SOTA_CATEGORY_META[cat]?.short || String(cat || "other");
+}
+
+function makeParityPill(status) {
+  const m = SOTA_PARITY_META[status] || { label: String(status || "unknown"), variant: "" };
+  const p = makePill(m.label, m.variant);
+  p.classList.add("pill-sm");
+  return p;
+}
+
+function fmtLatencyNs(ns) {
+  if (ns === null || ns === undefined) return "—";
+  const n = Number(ns);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)} s`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e8 ? 1 : 2)} ms`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)} µs`;
+  return `${Math.round(n)} ns`;
+}
+
+function fmtSpeedup(ratio) {
+  if (ratio === null || ratio === undefined || !Number.isFinite(ratio) || ratio <= 0) return "—";
+  return `${ratio.toFixed(ratio >= 10 ? 1 : 2)}×`;
+}
+
+function speedupClass(ratio) {
+  if (!Number.isFinite(ratio) || ratio <= 0) return "speedup-tie";
+  if (ratio > 1.02) return "speedup-win";
+  if (ratio < 0.98) return "speedup-loss";
+  return "speedup-tie";
+}
+
+function fmtSci(v) {
+  if (v === null || v === undefined) return "—";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  if (n === 0) return "0.000e0";
+  if (Math.abs(n) < 0.001) return n.toExponential(2);
+  return n.toFixed(4);
+}
+
+function fmtMemArch(row) {
+  if (!row) return "host_only";
+  const parts = [row.memory_architecture || "host_only"];
+  if (row.unified_memory === true) {
+    parts.push(
+      row.unified_memory_bytes ? `unified ${fmtBytes(row.unified_memory_bytes)}` : "unified"
+    );
+  } else if (row.unified_memory === false) {
+    parts.push("non-unified");
+  }
+  if (row.is_apple_gpu === true) {
+    parts.push("Apple GPU");
+  }
+  return parts.join(" · ");
+}
+
+function getActiveSotaRunId(payload) {
+  if (state.activeSotaRun && payload.sotaByRunId.has(state.activeSotaRun)) {
+    return state.activeSotaRun;
+  }
+  const latest = payload.overview?.latest_sota_run_id;
+  if (latest && payload.sotaByRunId.has(latest)) {
+    return latest;
+  }
+  const last = payload.sotaResults[payload.sotaResults.length - 1];
+  return last ? last.run_id : null;
+}
+
+function getActiveSotaRows(payload) {
+  const rid = getActiveSotaRunId(payload);
+  if (!rid) return payload.sotaResults;
+  return payload.sotaByRunId.get(rid) || payload.sotaResults;
+}
+
+function shortInputLabel(id) {
+  return String(id || "")
+    .replace(/^real_s\d+_/, "")
+    .replace(/^syn_s\d+_/, "syn_")
+    .replace(/^jxl_/, "");
+}
+
+function isHostCEngine(engineId) {
+  const s = String(engineId || "");
+  return s.startsWith("host-c-") || s.startsWith("libpng") || s.startsWith("libjpeg") ||
+    s.startsWith("libwebp") || s.startsWith("libavif") || s.startsWith("libtiff") ||
+    s.startsWith("giflib") || s.startsWith("openexr");
+}
+
+function isTimedRow(r) {
+  return r && r.parity_status !== "unsupported" && Number.isFinite(Number(r.median_ns)) && Number(r.median_ns) > 0;
+}
+
+function buildMatchup(id, category, label, libLabel, oppLabel, methodology, pairs, href) {
+  if (!pairs.length) return null;
+  let wins = 0;
+  let ties = 0;
+  let losses = 0;
+  let bitExact = 0;
+  let withinTol = 0;
+  const ratios = [];
+  for (const p of pairs) {
+    const r = p.ratio;
+    ratios.push(r);
+    if (r > 1.02) wins += 1;
+    else if (r < 0.98) losses += 1;
+    else ties += 1;
+    const pairStatus =
+      !p.opp.is_libimg && p.opp.parity_status !== "reference"
+        ? p.opp.parity_status
+        : p.lib.parity_status;
+    if (pairStatus === "bit_exact") bitExact += 1;
+    else if (pairStatus === "within_tol") withinTol += 1;
+  }
+  const sorted = [...ratios].sort((a, b) => a - b);
+  return {
+    id,
+    category,
+    label,
+    libLabel,
+    oppLabel,
+    methodology,
+    pairs: [...pairs].sort((a, b) => b.ratio - a.ratio),
+    n: pairs.length,
+    wins,
+    ties,
+    losses,
+    geomean: geomean(ratios),
+    median: medianOf(ratios),
+    min: sorted[0],
+    max: sorted[sorted.length - 1],
+    bitExact,
+    withinTol,
+    href,
+  };
+}
+
+function pairByInput(libRows, oppRows) {
+  const libMap = new Map();
+  for (const r of libRows) {
+    if (!isTimedRow(r)) continue;
+    libMap.set(`${r.workload_id}|${r.input_id}`, r);
+  }
+  const pairs = [];
+  for (const opp of oppRows) {
+    if (!isTimedRow(opp)) continue;
+    const lib = libMap.get(`${opp.workload_id}|${opp.input_id}`);
+    if (!lib) continue;
+    pairs.push({
+      key: `${opp.workload_id}|${opp.input_id}`,
+      input_id: opp.input_id,
+      workload_id: opp.workload_id,
+      format_family: opp.format_family,
+      vendor: opp.vendor || null,
+      lib,
+      opp,
+      ratio: Number(opp.median_ns) / Number(lib.median_ns),
+    });
+  }
+  return pairs;
+}
+
+function computeSotaMatchups(rows) {
+  const out = [];
+  const push = (m) => { if (m) out.push(m); };
+
+  // 1. Classic Codecs
+  const codecRows = rows.filter((r) => r.category === "codecs");
+  const codecSimd1 = codecRows.filter((r) => r.engine_id === "libimg-simd" && r.threads === 1);
+  const codecSafe1 = codecRows.filter((r) => r.engine_id === "libimg-safe" && r.threads === 1);
+  const codecBest1 = codecSimd1.length ? codecSimd1 : codecSafe1;
+  const codecBestLbl = codecSimd1.length ? "libimg SIMD 1T" : "libimg Safe 1T";
+  const hostCRows = codecRows.filter((r) => !r.is_libimg && isHostCEngine(r.engine_id) && r.threads === 1);
+  if (hostCRows.length) {
+    // Keep fastest host C row per input if multiple exist.
+    const bestC = new Map();
+    for (const r of hostCRows) {
+      if (!isTimedRow(r)) continue;
+      const k = `${r.workload_id}|${r.input_id}`;
+      const cur = bestC.get(k);
+      if (!cur || Number(r.median_ns) < Number(cur.median_ns)) bestC.set(k, r);
+    }
+    push(buildMatchup(
+      "codecs-vs-hostc",
+      "codecs",
+      `Codecs: ${codecBestLbl} vs Host C libs`,
+      codecBestLbl,
+      "Host C libs (in-proc)",
+      "in-proc",
+      pairByInput(codecBest1, [...bestC.values()]),
+      "#/leaderboard?category=codecs"
+    ));
+  }
+  const imgRsRows = codecRows.filter((r) => r.engine_id.startsWith("image-rs") && r.threads === 1);
+  push(buildMatchup(
+    "codecs-vs-imagers",
+    "codecs",
+    `Codecs: ${codecBestLbl} vs image-rs`,
+    codecBestLbl,
+    imgRsRows[0]?.engine_label || "image-rs",
+    "in-proc",
+    pairByInput(codecBest1, imgRsRows),
+    "#/leaderboard?category=codecs"
+  ));
+  push(buildMatchup(
+    "codecs-simd-vs-safe",
+    "codecs",
+    "Codecs: libimg SIMD 1T vs Safe 1T",
+    "libimg SIMD 1T",
+    "libimg Safe 1T",
+    "in-proc",
+    pairByInput(codecSimd1, codecSafe1),
+    "#/leaderboard?category=codecs"
+  ));
+
+  // 2. Native JXL
+  const jxlRows = rows.filter((r) => r.category === "jxl");
+  const jxlLib = jxlRows.filter((r) => r.is_libimg);
+  const djxlRows = jxlRows.filter((r) => !r.is_libimg && r.engine_id.startsWith("djxl"));
+  const cjxlRows = jxlRows.filter((r) => !r.is_libimg && r.engine_id.startsWith("cjxl"));
+  push(buildMatchup(
+    "jxl-vs-djxl",
+    "jxl",
+    "JXL Decode: libimg vs djxl CLI",
+    "libimg JXL (safe)",
+    djxlRows[0]?.engine_label || "djxl CLI",
+    "in-proc vs CLI",
+    pairByInput(jxlLib, djxlRows),
+    "#/leaderboard?category=jxl"
+  ));
+  push(buildMatchup(
+    "jxl-vs-cjxl",
+    "jxl",
+    "JXL Encode: libimg vs cjxl CLI",
+    "libimg JXL (safe)",
+    cjxlRows[0]?.engine_label || "cjxl CLI",
+    "in-proc vs CLI",
+    pairByInput(jxlLib, cjxlRows),
+    "#/leaderboard?category=jxl"
+  ));
+
+  // 3. 14-Vendor RAW Matrix
+  const rawRows = rows.filter((r) => r.category === "raw");
+  const rawSimd1 = rawRows.filter((r) => r.engine_id === "libimg-simd" && r.threads === 1);
+  const rawSafe1 = rawRows.filter((r) => r.engine_id === "libimg-safe" && r.threads === 1);
+  const rawMt = rawRows.filter((r) => r.is_libimg && r.threads > 1);
+  const rawMtThr = rawMt[0]?.threads || 8;
+  const rawOppIds = [...new Set(rawRows.filter((r) => !r.is_libimg).map((r) => r.engine_id))].sort();
+  for (const oid of rawOppIds) {
+    const opp1 = rawRows.filter((r) => r.engine_id === oid && r.threads === 1);
+    const oppMt = rawRows.filter((r) => r.engine_id === oid && r.threads > 1);
+    const baseLbl = (opp1[0] || oppMt[0])?.engine_label || oid;
+    const meth = (opp1[0] || oppMt[0])?.methodology || "in-proc";
+    if (opp1.length && rawSimd1.length) {
+      push(buildMatchup(
+        `raw-simd1-vs-${oid}-1t`,
+        "raw",
+        `RAW 1T: libimg SIMD vs ${baseLbl}`,
+        "libimg SIMD 1T",
+        `${baseLbl} 1T`,
+        meth,
+        pairByInput(rawSimd1, opp1),
+        "#/leaderboard?category=raw&threads=1"
+      ));
+    }
+    if (oppMt.length && rawMt.length) {
+      const ot = oppMt[0].threads;
+      push(buildMatchup(
+        `raw-mt-vs-${oid}-mt`,
+        "raw",
+        `RAW ${rawMtThr}T: libimg SIMD vs ${baseLbl}`,
+        `libimg SIMD ${rawMtThr}T`,
+        `${baseLbl} ${ot}T`,
+        meth,
+        pairByInput(rawMt, oppMt),
+        `#/leaderboard?category=raw&threads=${rawMtThr}`
+      ));
+    }
+  }
+  push(buildMatchup(
+    "raw-simd1-vs-safe1",
+    "raw",
+    "RAW 1T: libimg SIMD vs Safe",
+    "libimg SIMD 1T",
+    "libimg Safe 1T",
+    "in-proc",
+    pairByInput(rawSimd1, rawSafe1),
+    "#/leaderboard?category=raw&threads=1"
+  ));
+  push(buildMatchup(
+    "raw-mt-vs-simd1",
+    "raw",
+    `RAW: libimg SIMD ${rawMtThr}T vs 1T`,
+    `libimg SIMD ${rawMtThr}T`,
+    "libimg SIMD 1T",
+    "in-proc",
+    pairByInput(rawMt, rawSimd1),
+    "#/leaderboard?category=raw"
+  ));
+
+  // 4. Color Science vs external black-box (RawTherapee / darktable)
+  const csRows = rows.filter((r) => r.category === "color_science");
+  const csOppFamilies = [
+    { prefix: "rawtherapee", label: "RawTherapee" },
+    { prefix: "darktable", label: "darktable" },
+  ];
+  for (const fam of csOppFamilies) {
+    const oppRows = csRows.filter((r) => !r.is_libimg && r.engine_id.startsWith(fam.prefix));
+    if (!oppRows.length) continue;
+    const pairs = [];
+    for (const opp of oppRows) {
+      if (!isTimedRow(opp)) continue;
+      // Match comparable libimg engine for the same workload & input.
+      let lib = null;
+      const cands = csRows.filter(
+        (r) => r.is_libimg && r.workload_id === opp.workload_id && r.input_id === opp.input_id && isTimedRow(r)
+      );
+      if (opp.engine_id.includes("amaze")) {
+        lib = cands.find((r) => r.engine_id === "libimg-amaze-simd") || cands.find((r) => r.engine_id === "libimg-dcp-amaze");
+      } else if (opp.engine_id.includes("rcd")) {
+        lib = cands.find((r) => r.engine_id === "libimg-rcd-simd") || cands.find((r) => r.engine_id === "libimg-dcp-rcd");
+      } else if (opp.engine_id.includes("markesteijn") || opp.engine_id.includes("mk") || opp.engine_id.includes("xtrans")) {
+        lib = cands.find((r) => r.engine_id === "libimg-xtrans-mk" && r.threads === opp.threads) ||
+          cands.find((r) => r.engine_id === "libimg-xtrans-mk" && r.threads === 1);
+      } else if (opp.workload_id === "cc24_dcp") {
+        lib = cands.find((r) => r.engine_id === "libimg-dcp-amaze");
+      } else if (opp.workload_id === "highlight_recovery") {
+        lib = cands.find((r) => r.engine_id === "libimg-hl-guided");
+      }
+      if (!lib) lib = cands.find((r) => r.threads === 1) || cands[0];
+      if (!lib) continue;
+      pairs.push({
+        key: `${opp.workload_id}|${opp.input_id}|${opp.engine_id}`,
+        input_id: `${opp.workload_id} (${opp.engine_label})`,
+        workload_id: opp.workload_id,
+        format_family: opp.format_family,
+        vendor: opp.vendor || null,
+        lib,
+        opp,
+        ratio: Number(opp.median_ns) / Number(lib.median_ns),
+      });
+    }
+    const ver = oppRows[0]?.engine_version ? ` ${oppRows[0].engine_version}` : "";
+    push(buildMatchup(
+      `color-vs-${fam.prefix}`,
+      "color_science",
+      `Color: libimg vs ${fam.label}${ver}`,
+      "libimg (matched)",
+      `${fam.label}${ver} CLI`,
+      "in-proc vs CLI",
+      pairs,
+      "#/color"
+    ));
+  }
+
+  // 5. wgpu tiled vs CPU 1T
+  const wgRows = rows.filter((r) => r.category === "wgpu_tiled");
+  push(buildMatchup(
+    "wgpu-vs-cpu",
+    "wgpu_tiled",
+    "wgpu Tiled vs libimg CPU 1T",
+    wgRows.find((r) => r.engine_id === "libimg-wgpu-tiled")?.engine_label || "libimg wgpu tiled",
+    "libimg CPU 1T",
+    wgRows.find((r) => r.engine_id === "libimg-wgpu-tiled")?.methodology || "wgpu",
+    pairByInput(
+      wgRows.filter((r) => r.engine_id === "libimg-wgpu-tiled"),
+      wgRows.filter((r) => r.engine_id === "libimg-cpu-1t")
+    ),
+    "#/color"
+  ));
+
+  // 6. V8 wasm32::simd128 vs scalar
+  const v8Rows = rows.filter((r) => r.category === "wasm_simd128");
+  const v8Simd = v8Rows.filter((r) => r.engine_id.includes("simd128"));
+  const v8Scalar = v8Rows.filter((r) => r.engine_id.includes("scalar"));
+  push(buildMatchup(
+    "v8-simd128-vs-scalar",
+    "wasm_simd128",
+    "V8 WASM: simd128 vs scalar",
+    "wasm32::simd128",
+    "wasm32 scalar",
+    "Chrome V8",
+    pairByInput(v8Simd, v8Scalar),
+    "#/wasm"
+  ));
+
+  return out;
+}
+
+function makeWlBar(m) {
+  const total = Math.max(1, m.n);
+  const wPct = (m.wins / total) * 100;
+  const tPct = (m.ties / total) * 100;
+  const lPct = (m.losses / total) * 100;
+  return el(
+    "div",
+    { className: "wl-bar-wrap" },
+    el(
+      "div",
+      { className: "wl-bar", title: `${m.wins} wins (>1.02×), ${m.ties} ties (±2%), ${m.losses} losses (<0.98×)` },
+      el("span", { className: "wl-seg-win", style: `width:${wPct.toFixed(1)}%` }),
+      el("span", { className: "wl-seg-tie", style: `width:${tPct.toFixed(1)}%` }),
+      el("span", { className: "wl-seg-loss", style: `width:${lPct.toFixed(1)}%` })
+    ),
+    el("span", { className: "wl-text mono", text: `${m.wins}W / ${m.ties}T / ${m.losses}L` })
+  );
+}
+
+function makeInlineSpeedBar(ratio, titleText = "") {
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return el("span", { className: "muted mono", text: "—" });
+  }
+  const maxLog = Math.log10(8);
+  const norm = Math.max(-1, Math.min(1, Math.log10(ratio) / maxLog));
+  const pct = Math.abs(norm) * 48;
+  const isWin = ratio >= 1.0;
+  const fillStyle = isWin
+    ? `left:50%;width:${pct.toFixed(1)}%`
+    : `left:${(50 - pct).toFixed(1)}%;width:${pct.toFixed(1)}%`;
+  return el(
+    "div",
+    { className: "inline-speed-cell", title: titleText || `${fmtSpeedup(ratio)} vs baseline` },
+    el(
+      "div",
+      { className: "inline-speed-track", "aria-hidden": "true" },
+      el("span", { className: `inline-speed-fill ${isWin ? "is-win" : "is-loss"}`, style: fillStyle }),
+      el("span", { className: "inline-speed-mid" })
+    ),
+    el("span", { className: `speedup-val mono ${speedupClass(ratio)}`, text: fmtSpeedup(ratio) })
+  );
+}
+
+function makeQualityBadges(r) {
+  const badges = [];
+  if (r.psnr_db !== null && r.psnr_db !== undefined) {
+    badges.push(`PSNR ${fmtNum(r.psnr_db, 2)} dB`);
+  }
+  if (r.stripe_psnr_db !== null && r.stripe_psnr_db !== undefined) {
+    badges.push(`Stripe ${fmtNum(r.stripe_psnr_db, 2)} dB`);
+  }
+  if (r.fc_rms !== null && r.fc_rms !== undefined) {
+    badges.push(`FC ${fmtNum(r.fc_rms, 4)}`);
+  }
+  if (r.de00_mean !== null && r.de00_mean !== undefined) {
+    badges.push(`ΔE00 ${fmtNum(r.de00_mean, 2)}`);
+  }
+  if (r.hl_rmse !== null && r.hl_rmse !== undefined) {
+    badges.push(`HL ${fmtNum(r.hl_rmse, 4)}`);
+  }
+  if (r.seam_max_err !== null && r.seam_max_err !== undefined) {
+    badges.push(`seam ${fmtSci(r.seam_max_err)}`);
+  }
+  if (r.peak_vram_bytes !== null && r.peak_vram_bytes !== undefined) {
+    badges.push(`VRAM ${fmtBytes(r.peak_vram_bytes)}`);
+  }
+  if (r.wasm_brotli_bytes !== null && r.wasm_brotli_bytes !== undefined) {
+    badges.push(`br9 ${fmtBytes(r.wasm_brotli_bytes)}`);
+  }
+  if (r.cases_passed !== null && r.cases_passed !== undefined) {
+    badges.push(`${fmtInt(r.cases_passed)} cases`);
+  }
+  if (!badges.length && r.max_abs_err !== null && r.max_abs_err !== undefined) {
+    badges.push(`maxΔ ${fmtSci(r.max_abs_err)}`);
+  }
+  if (!badges.length) return el("span", { className: "subtle", text: "—" });
+  return el(
+    "div",
+    { className: "quality-badges" },
+    badges.map((b) => el("span", { className: "q-badge", text: b }))
+  );
+}
+
+function buildScoreboardCards(rows, matchups) {
+  const byCat = (c) => rows.filter((r) => r.category === c);
+  const findM = (id) => matchups.find((m) => m.id === id);
+  const findMPrefix = (p) => matchups.find((m) => m.id.startsWith(p));
+
+  const cards = [];
+
+  // 1. Codecs
+  const cRows = byCat("codecs");
+  const cInputs = new Set(cRows.map((r) => r.input_id)).size;
+  const cFmts = new Set(cRows.map((r) => r.format_family)).size;
+  const mImgRs = findM("codecs-vs-imagers");
+  const mHostC = findM("codecs-vs-hostc");
+  cards.push({
+    cat: "codecs",
+    badge: mImgRs ? `${mImgRs.wins}/${mImgRs.n} vs img-rs` : `${cFmts} fmts`,
+    badgeVar: mImgRs && mImgRs.geomean >= 1 ? "pass" : "accent",
+    metric: mImgRs ? fmtSpeedup(mImgRs.geomean) : `${cInputs} inputs`,
+    metricCls: mImgRs && mImgRs.geomean >= 1 ? "is-win" : "is-accent",
+    sub: mHostC
+      ? `vs image-rs · ${fmtSpeedup(mHostC.geomean)} (${mHostC.wins}W/${mHostC.losses}L) vs Host C`
+      : `geomean vs image-rs across ${cFmts} formats`,
+    footL: `${cInputs} inputs · ${cFmts} formats`,
+    footR: `${cRows.length} rows →`,
+  });
+
+  // 2. Native JXL
+  const jRows = byCat("jxl");
+  const jLib = jRows.filter((r) => r.is_libimg);
+  const jSup = jLib.filter((r) => r.parity_status !== "unsupported");
+  const jUnsup = jLib.length - jSup.length;
+  const jExact = jSup.filter((r) => r.parity_status === "bit_exact").length;
+  const mDjxl = findM("jxl-vs-djxl");
+  const mCjxl = findM("jxl-vs-cjxl");
+  cards.push({
+    cat: "jxl",
+    badge: jSup.length ? `${jExact}/${jSup.length} exact` : "0 rows",
+    badgeVar: jExact === jSup.length && jSup.length > 0 ? "pass" : "accent",
+    metric: mDjxl ? fmtSpeedup(mDjxl.geomean) : `${jExact} exact`,
+    metricCls: mDjxl && mDjxl.geomean >= 1 ? "is-win" : "is-accent",
+    sub: mDjxl
+      ? `dec vs djxl CLI${mCjxl ? ` · enc ${fmtSpeedup(mCjxl.geomean)} vs cjxl CLI` : ""}`
+      : "Pure-Rust lossless Modular JXL (forbid_unsafe)",
+    footL: jUnsup > 0 ? `${jSup.length} lossless · ${jUnsup} fail-closed` : `${new Set(jRows.map((r) => r.input_id)).size} cases`,
+    footR: "0 ext deps →",
+  });
+
+  // 3. 14-Vendor RAW
+  const rRows = byCat("raw");
+  const rInputs = new Set(rRows.map((r) => r.input_id)).size;
+  const rVendors = new Set(rRows.map((r) => r.vendor).filter(Boolean)).size;
+  const mLibRaw = findMPrefix("raw-simd1-vs-libraw");
+  const mRs = findMPrefix("raw-simd1-vs-rawspeed");
+  const mRawMt = findM("raw-mt-vs-simd1");
+  cards.push({
+    cat: "raw",
+    badge: mLibRaw ? `${mLibRaw.wins}W/${mLibRaw.losses}L 1T` : `${rVendors} makes`,
+    badgeVar: mLibRaw && mLibRaw.geomean >= 1 ? "pass" : "accent",
+    metric: mLibRaw ? fmtSpeedup(mLibRaw.geomean) : `${rInputs} RAWs`,
+    metricCls: mLibRaw && mLibRaw.geomean >= 1 ? "is-win" : "is-accent",
+    sub: mLibRaw
+      ? `1T vs LibRaw${mRs ? ` · ${fmtSpeedup(mRs.geomean)} vs RawSpeed` : ""}${mRawMt ? ` · 8T ${fmtSpeedup(mRawMt.geomean)}` : ""}`
+      : `Safe 1T / SIMD 1T / SIMD 8T${mRawMt ? ` (${fmtSpeedup(mRawMt.geomean)})` : ""}`,
+    footL: `${rInputs} RAWs · ${rVendors} makes`,
+    footR: `${rRows.length} rows →`,
+  });
+
+  // 4. Color Science
+  const csRows = byCat("color_science");
+  const xtMk1 = csRows.find((r) => r.workload_id === "real_demosaic_xtrans" && r.engine_id === "libimg-xtrans-mk" && r.threads === 1);
+  const xtMk8 = csRows.find((r) => r.workload_id === "real_demosaic_xtrans" && r.engine_id === "libimg-xtrans-mk" && r.threads > 1);
+  const bestBayer = csRows
+    .filter((r) => r.is_libimg && r.workload_id === "demosaic_bayer_512" && Number.isFinite(r.psnr_db))
+    .sort((a, b) => b.psnr_db - a.psnr_db)[0];
+  const dcpRow = csRows.find((r) => r.is_libimg && r.workload_id === "cc24_dcp" && Number.isFinite(r.de00_mean));
+  cards.push({
+    cat: "color_science",
+    badge: dcpRow ? `ΔE00 ${fmtNum(dcpRow.de00_mean, 2)}` : "W2+W3",
+    badgeVar: "pass",
+    metric: bestBayer ? `${fmtNum(bestBayer.psnr_db, 2)} dB` : `${csRows.length} rows`,
+    metricCls: "is-accent",
+    sub: xtMk1
+      ? `Bayer peak PSNR · 24 MP Markesteijn ${fmtLatencyNs(xtMk1.median_ns)} 1T${xtMk8 ? ` / ${fmtLatencyNs(xtMk8.median_ns)} ${xtMk8.threads}T` : ""}`
+      : "RCD, AMaZE, Dual, Markesteijn, Guided, Sigmoid, CA, DCP",
+    footL: `${new Set(csRows.map((r) => r.workload_id)).size} workloads`,
+    footR: "Pareto →",
+  });
+
+  // 5. wgpu 51.1 MP
+  const wgRows = byCat("wgpu_tiled").filter((r) => r.engine_id === "libimg-wgpu-tiled");
+  const maxVram = wgRows.reduce((acc, r) => Math.max(acc, Number(r.peak_vram_bytes) || 0), 0);
+  const seams = wgRows.map((r) => r.seam_max_err).filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
+  const maxSeam = seams.length ? Math.max(...seams.map(Number)) : null;
+  const allUnderCap = wgRows.length > 0 && wgRows.every((r) => !r.vram_cap_bytes || (r.peak_vram_bytes || 0) <= r.vram_cap_bytes);
+  cards.push({
+    cat: "wgpu_tiled",
+    badge: wgRows.length ? (allUnderCap ? "all ≤ cap" : "over cap") : "0 rows",
+    badgeVar: allUnderCap ? "pass" : "warn",
+    metric: maxVram > 0 ? fmtBytes(maxVram) : `${wgRows.length} runs`,
+    metricCls: allUnderCap ? "is-win" : "",
+    sub: `Peak 51.1 MP tiled VRAM · max crop seam ${maxSeam !== null ? fmtSci(maxSeam) : "—"}`,
+    footL: `${wgRows.length} GPU pipelines`,
+    footR: "24 WGSL →",
+  });
+
+  // 6. Burst HDR
+  const bRows = byCat("burst_hdr");
+  const bRef = bRows.find((r) => r.workload_id === "burst_1f_ref" && Number.isFinite(r.psnr_db));
+  const bBest = bRows
+    .filter((r) => r.workload_id !== "burst_1f_ref" && Number.isFinite(r.psnr_db))
+    .sort((a, b) => b.psnr_db - a.psnr_db)[0];
+  cards.push({
+    cat: "burst_hdr",
+    badge: bRows.length ? `${bRows.length} cases` : "0 rows",
+    badgeVar: "accent",
+    metric: bBest ? `${fmtNum(bBest.psnr_db, 2)} dB` : `${bRows.length} rows`,
+    metricCls: "is-accent",
+    sub: bBest && bRef
+      ? `Peak merged PSNR (+${fmtNum(bBest.psnr_db - bRef.psnr_db, 2)} dB vs 1-frame ref)`
+      : "Pure-image Bayer & X-Trans HDR align, deghost & denoise",
+    footL: "forbid_unsafe",
+    footR: "Details →",
+  });
+
+  // 7. WASM Brotli-9
+  const wbRows = byCat("wasm_bundle");
+  const wbCapped = wbRows.filter((r) => r.wasm_cap_bytes && r.wasm_brotli_bytes);
+  const wbPass = wbCapped.filter((r) => r.wasm_brotli_bytes <= r.wasm_cap_bytes).length;
+  const wbMin = wbRows
+    .filter((r) => r.input_id.includes("minimal") && r.wasm_brotli_bytes)
+    .sort((a, b) => a.wasm_brotli_bytes - b.wasm_brotli_bytes)[0];
+  cards.push({
+    cat: "wasm_bundle",
+    badge: wbCapped.length ? `${wbPass}/${wbCapped.length} ≤ cap` : `${wbRows.length} builds`,
+    badgeVar: wbCapped.length && wbPass === wbCapped.length ? "pass" : "warn",
+    metric: wbMin ? fmtBytes(wbMin.wasm_brotli_bytes) : `${wbRows.length} builds`,
+    metricCls: wbPass === wbCapped.length && wbCapped.length > 0 ? "is-win" : "is-accent",
+    sub: "Smallest minimal br9 · minimal / web_default / full_raw_hdr",
+    footL: `${wbRows.length} artifacts`,
+    footR: "Caps →",
+  });
+
+  // 8. V8 simd128
+  const v8Rows = byCat("wasm_simd128");
+  const v8Simd = v8Rows.filter((r) => r.engine_id.includes("simd128"));
+  const v8Kernels = new Set(v8Simd.map((r) => r.input_id)).size;
+  const v8Cases = v8Simd.reduce((acc, r) => acc + (Number(r.cases_passed) || 0), 0);
+  const mV8 = findM("v8-simd128-vs-scalar");
+  cards.push({
+    cat: "wasm_simd128",
+    badge: v8Kernels ? `${v8Kernels}/${v8Kernels} PASS` : "0 rows",
+    badgeVar: v8Kernels ? "pass" : "warn",
+    metric: mV8 ? fmtSpeedup(mV8.geomean) : `${v8Kernels} kernels`,
+    metricCls: mV8 && mV8.geomean >= 1 ? "is-win" : "is-accent",
+    sub: mV8
+      ? `geomean vs scalar (peak ${fmtSpeedup(mV8.max)}) in Chrome V8`
+      : "Real Chrome V8 wasm32::simd128 parity",
+    footL: v8Cases ? `${fmtInt(v8Cases)} cases` : "Chrome V8",
+    footR: "Kernels →",
+  });
+
+  return el(
+    "div",
+    { className: "scoreboard-grid", id: "sota-scoreboard-grid" },
+    cards.map((c) => {
+      const meta = SOTA_CATEGORY_META[c.cat];
+      const pill = makePill(c.badge, c.badgeVar);
+      pill.classList.add("pill-sm");
+      return el(
+        "a",
+        { className: "score-card", href: meta.href, dataset: { category: c.cat } },
+        el("div", { className: "score-card-head" }, el("span", { className: "score-card-title", text: meta.label }), pill),
+        el("div", { className: `score-card-metric ${c.metricCls || ""}`.trim(), text: c.metric }),
+        el("div", { className: "score-card-sub", text: c.sub }),
+        el("div", { className: "score-card-foot" }, el("span", { text: c.footL }), el("span", { text: c.footR }))
+      );
+    })
+  );
+}
+
+function buildWinLossMatrix(matchups) {
+  const rows = matchups.map((m) =>
+    el(
+      "tr",
+      null,
+      el("td", null, makePill(sotaCatShort(m.category), "accent")),
+      el(
+        "td",
+        null,
+        el("a", { href: m.href, text: `${m.libLabel} vs ${m.oppLabel}` })
+      ),
+      el("td", null, el("span", { className: "q-badge", text: m.methodology })),
+      el("td", { className: "num mono", text: fmtInt(m.n) }),
+      el("td", null, makeWlBar(m)),
+      el("td", { className: "num" }, el("span", { className: `speedup-val mono ${speedupClass(m.geomean)}`, text: fmtSpeedup(m.geomean) })),
+      el("td", { className: "num mono", text: fmtSpeedup(m.median) }),
+      el("td", { className: "num mono muted", text: `${fmtSpeedup(m.min)} – ${fmtSpeedup(m.max)}` }),
+      el(
+        "td",
+        { className: "mono muted", text: m.bitExact > 0 ? `${m.bitExact}/${m.n} exact` : (m.withinTol > 0 ? `${m.withinTol}/${m.n} tol` : "verified") }
+      )
+    )
+  );
+  return el(
+    "section",
+    { "aria-labelledby": "wl-matrix-heading" },
+    el(
+      "div",
+      { className: "section-header" },
+      el("h2", { id: "wl-matrix-heading", text: "Head-to-Head Win / Loss Matrix" }),
+      el("span", { className: "muted", text: "Speedup = opponent median / libimg median (>1.02× win, ±2% tie, <0.98× loss)" })
+    ),
+    el(
+      "div",
+      { className: "table-wrap" },
+      el(
+        "table",
+        { id: "sota-winloss-table", className: "sota-table-compact" },
+        el(
+          "thead",
+          null,
+          el(
+            "tr",
+            null,
+            el("th", { text: "Category" }),
+            el("th", { text: "Matchup" }),
+            el("th", { text: "Methodology" }),
+            el("th", { className: "num", text: "Paired" }),
+            el("th", { text: "Win / Tie / Loss" }),
+            el("th", { className: "num", text: "Geomean" }),
+            el("th", { className: "num", text: "Median" }),
+            el("th", { className: "num", text: "Range" }),
+            el("th", { text: "Parity" })
+          )
+        ),
+        el(
+          "tbody",
+          null,
+          rows.length
+            ? rows
+            : el("tr", null, el("td", { colSpan: "9", className: "empty-state", text: "No paired SOTA matchups in this run." }))
+        )
+      )
+    )
+  );
+}
+
+// --- Inline SVG 1: Log-scale Diverging Speedup Distribution ---
+function renderSpeedupBarsSvg(matchup) {
+  if (!matchup || !matchup.pairs.length) {
+    return el("div", { className: "empty-state", text: "No paired speedup data available." });
+  }
+  const pairs = matchup.pairs.slice(0, 40);
+  const W = 640;
+  const padL = 178;
+  const padR = 58;
+  const padT = 26;
+  const padB = 28;
+  const rowH = pairs.length > 24 ? 13 : 18;
+  const H = padT + padB + pairs.length * rowH;
+  const plotW = W - padL - padR;
+
+  let maxAbsLog = Math.log10(2);
+  for (const p of pairs) {
+    maxAbsLog = Math.max(maxAbsLog, Math.abs(Math.log10(Math.max(0.05, Math.min(50, p.ratio)))));
+  }
+  maxAbsLog = Math.min(Math.log10(50), maxAbsLog * 1.08);
+  const xOf = (ratio) => {
+    const lv = Math.max(-maxAbsLog, Math.min(maxAbsLog, Math.log10(Math.max(1e-3, ratio))));
+    return padL + ((lv + maxAbsLog) / (2 * maxAbsLog)) * plotW;
+  };
+  const x1 = xOf(1.0);
+
+  const svg = svgEl("svg", {
+    class: "sota-svg",
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    "aria-label": `Speedup distribution for ${matchup.label}`,
+  });
+
+  const tickVals = [0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 16, 32].filter(
+    (t) => Math.abs(Math.log10(t)) <= maxAbsLog * 0.99
+  );
+  for (const t of tickVals) {
+    const tx = xOf(t);
+    svg.appendChild(svgEl("line", {
+      x1: tx.toFixed(1),
+      y1: padT,
+      x2: tx.toFixed(1),
+      y2: H - padB,
+      stroke: t === 1 ? "var(--fg)" : "var(--chart-grid)",
+      "stroke-width": t === 1 ? "1.2" : "1",
+    }));
+    svg.appendChild(svgEl("text", {
+      x: tx.toFixed(1),
+      y: H - 10,
+      "text-anchor": "middle",
+      "font-size": "9.5",
+      class: "svg-mono",
+      fill: t === 1 ? "var(--fg)" : "var(--muted)",
+    }, `${t}×`));
+  }
+
+  pairs.forEach((p, i) => {
+    const y = padT + i * rowH;
+    const xr = xOf(p.ratio);
+    const bx = Math.min(x1, xr);
+    const bw = Math.max(1.5, Math.abs(xr - x1));
+    const fill = p.ratio > 1.02 ? "var(--pass)" : (p.ratio < 0.98 ? "var(--warn)" : "var(--chart-axis)");
+    const rawLbl = shortInputLabel(p.input_id);
+    const lbl = rawLbl.length > 26 ? `${rawLbl.slice(0, 25)}…` : rawLbl;
+    const g = svgEl("g");
+    g.appendChild(svgEl("title", null, `${p.input_id}: ${p.lib.engine_label} ${fmtLatencyNs(p.lib.median_ns)} vs ${p.opp.engine_label} ${fmtLatencyNs(p.opp.median_ns)} (${fmtSpeedup(p.ratio)})`));
+    g.appendChild(svgEl("text", {
+      x: padL - 6,
+      y: (y + rowH * 0.72).toFixed(1),
+      "text-anchor": "end",
+      "font-size": pairs.length > 24 ? "8.5" : "9.5",
+      class: "svg-mono",
+      fill: "var(--fg)",
+    }, lbl));
+    g.appendChild(svgEl("rect", {
+      x: bx.toFixed(1),
+      y: (y + 2).toFixed(1),
+      width: bw.toFixed(1),
+      height: Math.max(4, rowH - 4),
+      rx: "2",
+      fill,
+      opacity: "0.88",
+    }));
+    g.appendChild(svgEl("text", {
+      x: (W - padR + 6).toFixed(1),
+      y: (y + rowH * 0.72).toFixed(1),
+      "text-anchor": "start",
+      "font-size": pairs.length > 24 ? "8.5" : "9.5",
+      class: "svg-mono",
+      fill,
+    }, fmtSpeedup(p.ratio)));
+    svg.appendChild(g);
+  });
+
+  if (Number.isFinite(matchup.geomean)) {
+    const xg = xOf(matchup.geomean);
+    svg.appendChild(svgEl("line", {
+      x1: xg.toFixed(1),
+      y1: padT - 4,
+      x2: xg.toFixed(1),
+      y2: H - padB,
+      stroke: "var(--accent)",
+      "stroke-width": "1.5",
+      "stroke-dasharray": "4 3",
+    }));
+    svg.appendChild(svgEl("text", {
+      x: Math.max(padL + 38, Math.min(W - padR - 38, xg)).toFixed(1),
+      y: 14,
+      "text-anchor": "middle",
+      "font-size": "10",
+      "font-weight": "700",
+      class: "svg-mono",
+      fill: "var(--accent-fg)",
+    }, `geomean ${fmtSpeedup(matchup.geomean)}`));
+  }
+
+  return svg;
+}
+
+function buildSpeedupChartCard(matchups) {
+  const defaultM =
+    matchups.find((m) => m.id.startsWith("raw-simd1-vs-libraw")) ||
+    matchups.find((m) => m.id === "codecs-vs-hostc") ||
+    matchups[0] ||
+    null;
+  const wrap = el("div", { className: "sota-svg-wrap" });
+  const sub = el("p", { className: "sota-chart-sub" });
+  const select = el(
+    "select",
+    { className: "sota-select", id: "sota-speedup-select", "aria-label": "Select speedup matchup" },
+    matchups.map((m) =>
+      el("option", { value: m.id, selected: defaultM && m.id === defaultM.id, text: `${m.label} (n=${m.n})` })
+    )
+  );
+  const update = () => {
+    const m = matchups.find((x) => x.id === select.value) || defaultM;
+    sub.textContent = m
+      ? `${m.wins}W / ${m.ties}T / ${m.losses}L · ${m.methodology} · log scale (right of 1× = libimg faster)`
+      : "No paired matchups available";
+    wrap.replaceChildren(renderSpeedupBarsSvg(m));
+  };
+  select.addEventListener("change", update);
+  update();
+
+  return el(
+    "section",
+    { className: "sota-chart-card", id: "chart-speedup-dist" },
+    el(
+      "div",
+      { className: "sota-chart-head" },
+      el("div", null, el("h3", { className: "sota-chart-title", text: "Speedup Distribution" }), sub),
+      el("div", { className: "sota-chart-controls" }, select)
+    ),
+    wrap,
+    el(
+      "div",
+      { className: "sota-legend" },
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--pass)" }), "libimg faster (>1.02×)"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--warn)" }), "opponent faster (<0.98×)"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--accent)" }), "geomean")
+    )
+  );
+}
+
+// --- Inline SVG 2: Color-Science Quality-vs-Speed Pareto Scatter ---
+const PARETO_PRESETS = [
+  { id: "bayer_psnr", label: "Bayer 512 · PSNR (dB ↑)", workload: "demosaic_bayer_512", metric: "psnr_db", higherBetter: true, unit: "dB" },
+  { id: "bayer_stripe", label: "Bayer 512 · Stripe PSNR (dB ↑)", workload: "demosaic_bayer_512", metric: "stripe_psnr_db", higherBetter: true, unit: "dB" },
+  { id: "bayer_fc", label: "Bayer 512 · False Color RMS (↓)", workload: "demosaic_bayer_512", metric: "fc_rms", higherBetter: false, unit: "" },
+  { id: "xtrans_psnr", label: "X-Trans 516 · PSNR (dB ↑)", workload: "demosaic_xtrans_516", metric: "psnr_db", higherBetter: true, unit: "dB" },
+  { id: "xtrans_fc", label: "X-Trans 516 · False Color RMS (↓)", workload: "demosaic_xtrans_516", metric: "fc_rms", higherBetter: false, unit: "" },
+  { id: "cc24_de00", label: "CC24 DCP · ΔE00 Mean (↓)", workload: "cc24_dcp", metric: "de00_mean", higherBetter: false, unit: "ΔE" },
+  { id: "hl_rmse", label: "Highlights (warm) · HL RMSE (↓)", workload: "highlight_recovery", input: "synth_hl_warm_128", metric: "hl_rmse", higherBetter: false, unit: "" },
+  { id: "hl_neutral", label: "Highlights (neutral) · HL RMSE (↓)", workload: "highlight_recovery", input: "synth_hl_neutral_256", metric: "hl_rmse", higherBetter: false, unit: "" },
+];
+
+function renderColorParetoSvg(rows, preset) {
+  const pts = rows
+    .filter((r) => {
+      if (r.category !== "color_science" || r.workload_id !== preset.workload) return false;
+      if (preset.input && r.input_id !== preset.input) return false;
+      const y = r[preset.metric];
+      const x = Number(r.src_mp_s);
+      return y !== null && y !== undefined && Number.isFinite(Number(y)) && Number.isFinite(x) && x > 0;
+    })
+    .map((r) => ({ r, x: Number(r.src_mp_s), y: Number(r[preset.metric]) }));
+
+  if (!pts.length) {
+    return el("div", { className: "empty-state", text: `No ${preset.label} points recorded.` });
+  }
+
+  const W = 640;
+  const H = 310;
+  const padL = 62;
+  const padR = 26;
+  const padT = 22;
+  const padB = 42;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const lxVals = pts.map((p) => Math.log10(p.x));
+  let lxMin = Math.min(...lxVals);
+  let lxMax = Math.max(...lxVals);
+  if (lxMax - lxMin < 0.25) { lxMin -= 0.2; lxMax += 0.2; }
+  const lxPad = (lxMax - lxMin) * 0.1;
+  lxMin -= lxPad;
+  lxMax += lxPad;
+
+  const yVals = pts.map((p) => p.y);
+  let yMin = Math.min(...yVals);
+  let yMax = Math.max(...yVals);
+  if (yMax - yMin < 1e-6) { yMin -= 0.5; yMax += 0.5; }
+  const yPad = (yMax - yMin) * 0.14;
+  yMin -= yPad;
+  yMax += yPad;
+
+  const xOf = (x) => padL + ((Math.log10(x) - lxMin) / (lxMax - lxMin)) * plotW;
+  const yOf = (y) => padT + (1 - (y - yMin) / (yMax - yMin)) * plotH;
+
+  const svg = svgEl("svg", {
+    class: "sota-svg",
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    "aria-label": `Color science Pareto scatter: ${preset.label}`,
+  });
+
+  // Gridlines
+  for (let i = 0; i <= 4; i++) {
+    const yv = yMin + ((yMax - yMin) * i) / 4;
+    const py = yOf(yv);
+    svg.appendChild(svgEl("line", { x1: padL, y1: py.toFixed(1), x2: W - padR, y2: py.toFixed(1), stroke: "var(--chart-grid)" }));
+    const lbl = Math.abs(yMax - yMin) < 0.2 ? yv.toFixed(3) : yv.toFixed(1);
+    svg.appendChild(svgEl("text", { x: padL - 6, y: (py + 3).toFixed(1), "text-anchor": "end", "font-size": "9.5", class: "svg-mono", fill: "var(--muted)" }, lbl));
+  }
+  const xTicks = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000].filter(
+    (t) => Math.log10(t) >= lxMin && Math.log10(t) <= lxMax
+  );
+  for (const t of xTicks) {
+    const px = xOf(t);
+    svg.appendChild(svgEl("line", { x1: px.toFixed(1), y1: padT, x2: px.toFixed(1), y2: H - padB, stroke: "var(--chart-grid)" }));
+    svg.appendChild(svgEl("text", { x: px.toFixed(1), y: H - padB + 14, "text-anchor": "middle", "font-size": "9.5", class: "svg-mono", fill: "var(--muted)" }, `${t}`));
+  }
+  svg.appendChild(svgEl("line", { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, stroke: "var(--chart-axis)" }));
+  svg.appendChild(svgEl("line", { x1: padL, y1: padT, x2: padL, y2: H - padB, stroke: "var(--chart-axis)" }));
+  svg.appendChild(svgEl("text", { x: padL + plotW / 2, y: H - 8, "text-anchor": "middle", "font-size": "10", fill: "var(--muted)" }, "Throughput (MP/s, log scale — right is faster)"));
+
+  // Pareto frontier (maximize x, maximize or minimize y)
+  const frontier = pts
+    .filter((a) => !pts.some((b) => {
+      const betterX = b.x >= a.x;
+      const betterY = preset.higherBetter ? b.y >= a.y : b.y <= a.y;
+      const strict = b.x > a.x || (preset.higherBetter ? b.y > a.y : b.y < a.y);
+      return betterX && betterY && strict;
+    }))
+    .sort((a, b) => a.x - b.x);
+  if (frontier.length >= 2) {
+    svg.appendChild(svgEl("polyline", {
+      fill: "none",
+      stroke: "var(--accent)",
+      "stroke-width": "1.6",
+      "stroke-dasharray": "5 3",
+      points: frontier.map((p) => `${xOf(p.x).toFixed(1)},${yOf(p.y).toFixed(1)}`).join(" "),
+    }));
+  }
+
+  // Greedy label y-nudge to reduce collisions
+  const placed = [];
+  const sortedPts = [...pts].sort((a, b) => yOf(a.y) - yOf(b.y));
+  for (const p of sortedPts) {
+    const cx = xOf(p.x);
+    const cy = yOf(p.y);
+    const isLib = p.r.is_libimg;
+    const isRt = p.r.engine_id.startsWith("rawtherapee");
+    const color = isLib
+      ? (p.r.unsafe_tier === "isolated_simd_asm" ? "var(--tier-simd)" : "var(--tier-safe)")
+      : (isRt ? "var(--warn)" : "var(--tier-ipc)");
+    const g = svgEl("g");
+    const yStr = Math.abs(yMax - yMin) < 0.2 ? p.y.toFixed(4) : p.y.toFixed(2);
+    g.appendChild(svgEl("title", null, `${p.r.engine_label} (${p.r.threads}T, ${p.r.input_id}): ${yStr} ${preset.unit} @ ${p.x.toFixed(2)} MP/s (${fmtLatencyNs(p.r.median_ns)})`));
+    if (isLib) {
+      g.appendChild(svgEl("circle", { cx: cx.toFixed(1), cy: cy.toFixed(1), r: "5.2", fill: color, stroke: "var(--card)", "stroke-width": "1.3" }));
+    } else {
+      g.appendChild(svgEl("rect", {
+        x: (cx - 4.8).toFixed(1),
+        y: (cy - 4.8).toFixed(1),
+        width: "9.6",
+        height: "9.6",
+        rx: "1.5",
+        fill: color,
+        stroke: "var(--card)",
+        "stroke-width": "1.2",
+        transform: isRt ? "" : `rotate(45 ${cx.toFixed(1)} ${cy.toFixed(1)})`,
+      }));
+    }
+    const anchorRight = cx > W - padR - 115;
+    let ly = cy - 7;
+    for (const prev of placed) {
+      if (Math.abs(prev.x - cx) < 95 && Math.abs(prev.y - ly) < 10) {
+        ly = prev.y + 10.5;
+      }
+    }
+    ly = Math.max(padT + 8, Math.min(H - padB - 4, ly));
+    placed.push({ x: cx, y: ly });
+    const shortLbl = `${p.r.engine_label.replace(/^libimg\s+/, "")}${p.r.threads > 1 ? ` ${p.r.threads}T` : ""}`;
+    g.appendChild(svgEl("text", {
+      x: (anchorRight ? cx - 8 : cx + 8).toFixed(1),
+      y: ly.toFixed(1),
+      "text-anchor": anchorRight ? "end" : "start",
+      "font-size": "8.5",
+      fill: "var(--fg)",
+    }, shortLbl.length > 22 ? `${shortLbl.slice(0, 21)}…` : shortLbl));
+    svg.appendChild(g);
+  }
+
+  return svg;
+}
+
+function buildColorParetoCard(rows, idSuffix = "ov") {
+  const avail = PARETO_PRESETS.filter((pr) =>
+    rows.some((r) => r.category === "color_science" && r.workload_id === pr.workload && r[pr.metric] !== null && r[pr.metric] !== undefined)
+  );
+  const list = avail.length ? avail : PARETO_PRESETS.slice(0, 1);
+  const wrap = el("div", { className: "sota-svg-wrap" });
+  const select = el(
+    "select",
+    { className: "sota-select", id: `sota-pareto-select-${idSuffix}`, "aria-label": "Select color science Pareto chart" },
+    list.map((pr) => el("option", { value: pr.id, text: pr.label }))
+  );
+  const update = () => {
+    const pr = list.find((x) => x.id === select.value) || list[0];
+    wrap.replaceChildren(renderColorParetoSvg(rows, pr));
+  };
+  select.addEventListener("change", update);
+  update();
+
+  return el(
+    "section",
+    { className: "sota-chart-card", id: `chart-color-pareto-${idSuffix}` },
+    el(
+      "div",
+      { className: "sota-chart-head" },
+      el(
+        "div",
+        null,
+        el("h3", { className: "sota-chart-title", text: "Color-Science Quality vs Speed (Pareto)" }),
+        el("p", { className: "sota-chart-sub", text: "Dashed line = non-dominated frontier · external tools are black-box CLI" })
+      ),
+      el("div", { className: "sota-chart-controls" }, select)
+    ),
+    wrap,
+    el(
+      "div",
+      { className: "sota-legend" },
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch is-dot", style: "background:var(--tier-safe)" }), "libimg safe"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch is-dot", style: "background:var(--tier-simd)" }), "libimg SIMD"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--warn)" }), "RawTherapee"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--tier-ipc)" }), "darktable")
+    )
+  );
+}
+
+// --- Inline SVG 3: WASM Brotli-9 Size vs Budget Caps ---
+function renderWasmCapsSvg(rows) {
+  if (!rows.length) {
+    return el("div", { className: "empty-state", text: "No WASM bundle telemetry recorded." });
+  }
+  const W = 640;
+  const padL = 190;
+  const padR = 112;
+  const padT = 18;
+  const padB = 28;
+  const rowH = 26;
+  const H = padT + padB + rows.length * rowH;
+  const plotW = W - padL - padR;
+  const maxBytes = Math.max(
+    1024,
+    ...rows.map((r) => Math.max(Number(r.wasm_brotli_bytes) || 0, Number(r.wasm_cap_bytes) || 0))
+  ) * 1.08;
+  const xOf = (b) => padL + (b / maxBytes) * plotW;
+
+  const svg = svgEl("svg", {
+    class: "sota-svg",
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    "aria-label": "WASM Brotli-9 bundle sizes versus budget caps",
+  });
+
+  for (let i = 0; i <= 4; i++) {
+    const bv = (maxBytes * i) / 4;
+    const tx = xOf(bv);
+    svg.appendChild(svgEl("line", { x1: tx.toFixed(1), y1: padT, x2: tx.toFixed(1), y2: H - padB, stroke: "var(--chart-grid)" }));
+    svg.appendChild(svgEl("text", { x: tx.toFixed(1), y: H - 10, "text-anchor": "middle", "font-size": "9.5", class: "svg-mono", fill: "var(--muted)" }, `${Math.round(bv / 1024)} KiB`));
+  }
+
+  rows.forEach((r, i) => {
+    const y = padT + i * rowH;
+    const br = Number(r.wasm_brotli_bytes) || 0;
+    const cap = Number(r.wasm_cap_bytes) || 0;
+    const ok = !cap || br <= cap;
+    const pct = cap ? (br / cap) * 100 : null;
+    const g = svgEl("g");
+    g.appendChild(svgEl("title", null, `${r.input_id} (${r.engine_label}): br9 ${fmtBytes(br)}, raw ${fmtBytes(r.wasm_raw_bytes)}${cap ? `, cap ${fmtBytes(cap)} (${pct.toFixed(1)}%)` : ""}`));
+    const lbl = `${r.input_id}`;
+    g.appendChild(svgEl("text", {
+      x: padL - 8,
+      y: (y + 16).toFixed(1),
+      "text-anchor": "end",
+      "font-size": "9.5",
+      class: "svg-mono",
+      fill: "var(--fg)",
+    }, lbl.length > 28 ? `${lbl.slice(0, 27)}…` : lbl));
+    if (cap > 0) {
+      g.appendChild(svgEl("rect", {
+        x: padL,
+        y: y + 5,
+        width: Math.max(1, xOf(cap) - padL).toFixed(1),
+        height: 15,
+        rx: "3",
+        fill: "var(--bg-soft)",
+        stroke: "var(--border-soft)",
+      }));
+    }
+    g.appendChild(svgEl("rect", {
+      x: padL,
+      y: y + 5,
+      width: Math.max(2, xOf(br) - padL).toFixed(1),
+      height: 15,
+      rx: "3",
+      fill: ok ? (pct !== null && pct > 90 ? "var(--accent)" : "var(--pass)") : "var(--fail)",
+      opacity: "0.9",
+    }));
+    if (cap > 0) {
+      const xc = xOf(cap);
+      g.appendChild(svgEl("line", {
+        x1: xc.toFixed(1),
+        y1: y + 2,
+        x2: xc.toFixed(1),
+        y2: y + 23,
+        stroke: "var(--fail)",
+        "stroke-width": "1.8",
+      }));
+    }
+    const rightTxt = pct !== null ? `${(br / 1024).toFixed(1)} KiB (${pct.toFixed(0)}%)` : fmtBytes(br);
+    g.appendChild(svgEl("text", {
+      x: W - padR + 6,
+      y: (y + 16).toFixed(1),
+      "font-size": "9.2",
+      class: "svg-mono",
+      fill: ok ? "var(--fg)" : "var(--fail)",
+    }, rightTxt));
+    svg.appendChild(g);
+  });
+
+  return svg;
+}
+
+function buildWasmCapsCard(rows, idSuffix = "ov") {
+  const wb = rows.filter((r) => r.category === "wasm_bundle");
+  const engines = [...new Set(wb.map((r) => r.engine_id))].sort();
+  const wrap = el("div", { className: "sota-svg-wrap" });
+  const select = el(
+    "select",
+    { className: "sota-select", id: `sota-wasm-select-${idSuffix}`, "aria-label": "Filter WASM toolchain" },
+    [
+      ...engines.map((e) => el("option", { value: e, text: wb.find((r) => r.engine_id === e)?.engine_label || e })),
+      el("option", { value: "__all__", text: "All toolchains" }),
+    ]
+  );
+  const update = () => {
+    const filtered = select.value === "__all__" || !engines.length ? wb : wb.filter((r) => r.engine_id === select.value);
+    wrap.replaceChildren(renderWasmCapsSvg(filtered));
+  };
+  select.addEventListener("change", update);
+  update();
+
+  return el(
+    "section",
+    { className: "sota-chart-card", id: `chart-wasm-caps-${idSuffix}` },
+    el(
+      "div",
+      { className: "sota-chart-head" },
+      el(
+        "div",
+        null,
+        el("h3", { className: "sota-chart-title", text: "WASM Brotli-9 Size vs Budget Caps" }),
+        el("p", { className: "sota-chart-sub", text: "Red vertical tick marks hard Brotli-9 size cap per profile" })
+      ),
+      engines.length > 1 ? el("div", { className: "sota-chart-controls" }, select) : null
+    ),
+    wrap
+  );
+}
+
+// --- Inline SVG 4: Longitudinal Commit Regression Trends ---
+function renderLongitudinalSvg(points) {
+  if (!points.length) {
+    return el("div", { className: "empty-state", text: "No longitudinal commit history for this series." });
+  }
+  const W = 640;
+  const H = 290;
+  const padL = 62;
+  const padR = 22;
+  const padT = 22;
+  const padB = 48;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const vals = points.map((p) => p.mp_s);
+  const yMax = Math.max(...vals, 1e-3) * 1.15;
+  const yMin = 0;
+  const xOf = (i) => (points.length === 1 ? padL + plotW / 2 : padL + (i / (points.length - 1)) * plotW);
+  const yOf = (v) => padT + (1 - (v - yMin) / (yMax - yMin)) * plotH;
+
+  const svg = svgEl("svg", {
+    class: "sota-svg",
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    "aria-label": "Longitudinal throughput across commits",
+  });
+
+  for (let i = 0; i <= 4; i++) {
+    const yv = (yMax * i) / 4;
+    const py = yOf(yv);
+    svg.appendChild(svgEl("line", { x1: padL, y1: py.toFixed(1), x2: W - padR, y2: py.toFixed(1), stroke: "var(--chart-grid)" }));
+    svg.appendChild(svgEl("text", { x: padL - 6, y: (py + 3).toFixed(1), "text-anchor": "end", "font-size": "9.5", class: "svg-mono", fill: "var(--muted)" }, fmtAxisTick(yv)));
+  }
+  svg.appendChild(svgEl("line", { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, stroke: "var(--chart-axis)" }));
+
+  if (points.length >= 2) {
+    const linePts = points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.mp_s).toFixed(1)}`).join(" ");
+    const areaPts = `${xOf(0).toFixed(1)},${(H - padB).toFixed(1)} ${linePts} ${xOf(points.length - 1).toFixed(1)},${(H - padB).toFixed(1)}`;
+    svg.appendChild(svgEl("polygon", { points: areaPts, fill: "var(--accent)", opacity: "0.10" }));
+    svg.appendChild(svgEl("polyline", { points: linePts, fill: "none", stroke: "var(--accent)", "stroke-width": "2" }));
+  }
+
+  const labelStep = Math.max(1, Math.ceil(points.length / 8));
+  points.forEach((p, i) => {
+    const cx = xOf(i);
+    const cy = yOf(p.mp_s);
+    const g = svgEl("g");
+    g.appendChild(svgEl("title", null, `${shortSha(p.git_sha, 10)} (${p.date}): ${p.mp_s.toFixed(2)} MP/s · median ${fmtLatencyNs(p.median_ns)} · ${p.run_id}`));
+    g.appendChild(svgEl("circle", {
+      cx: cx.toFixed(1),
+      cy: cy.toFixed(1),
+      r: i === points.length - 1 ? "4.6" : "3.2",
+      fill: i === points.length - 1 ? "var(--pass)" : "var(--accent)",
+      stroke: "var(--card)",
+      "stroke-width": "1.2",
+    }));
+    if (i % labelStep === 0 || i === points.length - 1) {
+      g.appendChild(svgEl("text", {
+        x: cx.toFixed(1),
+        y: H - padB + 14,
+        "text-anchor": "end",
+        "font-size": "8.5",
+        class: "svg-mono",
+        fill: "var(--muted)",
+        transform: `rotate(-30 ${cx.toFixed(1)} ${H - padB + 14})`,
+      }, shortSha(p.git_sha, 7)));
+    }
+    svg.appendChild(g);
+  });
+
+  return svg;
+}
+
+function buildLongitudinalTrendCard(payload) {
+  const bySeries = new Map();
+  for (const r of payload.regressionSeries) {
+    if (!r.valid_for_ranking || !(Number(r.src_mp_s) > 0)) continue;
+    const key = `${r.trial_id}`;
+    const list = bySeries.get(key) || [];
+    list.push(r);
+    bySeries.set(key, list);
+  }
+  const ranked = [...bySeries.entries()]
+    .map(([trialId, list]) => {
+      const commits = new Map();
+      const sorted = [...list].sort((a, b) => String(a.trial_date_utc).localeCompare(String(b.trial_date_utc)));
+      for (const r of sorted) {
+        commits.set(r.git_sha, {
+          git_sha: r.git_sha,
+          date: String(r.trial_date_utc || "").slice(0, 10),
+          mp_s: Number(r.src_mp_s),
+          median_ns: Number(r.median_ns),
+          run_id: r.run_id,
+          binary_id: r.binary_id,
+        });
+      }
+      const isLib = String(sorted[0]?.library_name || "").includes("libimg");
+      return { trialId, isLib, binaryId: sorted[0]?.binary_id || "", points: [...commits.values()] };
+    })
+    .filter((s) => s.points.length >= 2)
+    .sort((a, b) => (Number(b.isLib) - Number(a.isLib)) || (b.points.length - a.points.length) || a.trialId.localeCompare(b.trialId))
+    .slice(0, 30);
+
+  const wrap = el("div", { className: "sota-svg-wrap" });
+  const sub = el("p", { className: "sota-chart-sub" });
+  const select = el(
+    "select",
+    { className: "sota-select", id: "sota-trend-select", "aria-label": "Select longitudinal trial series" },
+    ranked.map((s) => el("option", { value: s.trialId, text: `${s.trialId} (${s.points.length} commits)` }))
+  );
+  const update = () => {
+    const s = ranked.find((x) => x.trialId === select.value) || ranked[0];
+    if (!s) {
+      sub.textContent = "Requires ≥ 2 commits with ranked trials";
+      wrap.replaceChildren(renderLongitudinalSvg([]));
+      return;
+    }
+    const first = s.points[0];
+    const last = s.points[s.points.length - 1];
+    const ratio = first.mp_s > 0 ? last.mp_s / first.mp_s : 1;
+    sub.textContent = `${s.binaryId} · ${s.points.length} commits · latest ${last.mp_s.toFixed(1)} MP/s (${fmtSpeedup(ratio)} vs first ${shortSha(first.git_sha, 7)})`;
+    wrap.replaceChildren(renderLongitudinalSvg(s.points));
+  };
+  select.addEventListener("change", update);
+  update();
+
+  return el(
+    "section",
+    { className: "sota-chart-card", id: "chart-commit-trends" },
+    el(
+      "div",
+      { className: "sota-chart-head" },
+      el("div", null, el("h3", { className: "sota-chart-title", text: "Longitudinal Commit History (MP/s)" }), sub),
+      ranked.length ? el("div", { className: "sota-chart-controls" }, select) : null
+    ),
+    wrap
+  );
+}
+
+// --- Inline SVG 5: wgpu Peak VRAM vs Cap ---
+function renderWgpuVramSvg(rows) {
+  const wg = rows.filter((r) => r.category === "wgpu_tiled" && r.engine_id === "libimg-wgpu-tiled" && r.peak_vram_bytes);
+  if (!wg.length) return el("div", { className: "empty-state", text: "No wgpu VRAM telemetry recorded." });
+  const mapped = wg.map((r) => ({
+    input_id: `${r.workload_id} (${r.width}×${r.height})`,
+    engine_label: r.engine_label,
+    wasm_brotli_bytes: r.peak_vram_bytes,
+    wasm_raw_bytes: r.h2d_bytes || 0,
+    wasm_cap_bytes: r.vram_cap_bytes || 0,
+  }));
+  // Reuse layout with MiB formatting
+  const W = 640;
+  const padL = 225;
+  const padR = 115;
+  const padT = 18;
+  const padB = 28;
+  const rowH = 26;
+  const H = padT + padB + mapped.length * rowH;
+  const plotW = W - padL - padR;
+  const maxB = Math.max(1, ...mapped.map((m) => Math.max(m.wasm_brotli_bytes, m.wasm_cap_bytes))) * 1.08;
+  const xOf = (b) => padL + (b / maxB) * plotW;
+  const svg = svgEl("svg", { class: "sota-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "wgpu peak VRAM versus tile budget cap" });
+  for (let i = 0; i <= 4; i++) {
+    const bv = (maxB * i) / 4;
+    const tx = xOf(bv);
+    svg.appendChild(svgEl("line", { x1: tx.toFixed(1), y1: padT, x2: tx.toFixed(1), y2: H - padB, stroke: "var(--chart-grid)" }));
+    svg.appendChild(svgEl("text", { x: tx.toFixed(1), y: H - 10, "text-anchor": "middle", "font-size": "9.5", class: "svg-mono", fill: "var(--muted)" }, `${(bv / (1024 * 1024)).toFixed(0)} MiB`));
+  }
+  wg.forEach((r, i) => {
+    const y = padT + i * rowH;
+    const pk = Number(r.peak_vram_bytes);
+    const cap = Number(r.vram_cap_bytes) || 0;
+    const ok = !cap || pk <= cap;
+    const lbl = `${r.workload_id} (${r.width}×${r.height})`;
+    svg.appendChild(svgEl("text", { x: padL - 8, y: y + 16, "text-anchor": "end", "font-size": "9.2", class: "svg-mono", fill: "var(--fg)" }, lbl.length > 34 ? `${lbl.slice(0, 33)}…` : lbl));
+    if (cap) {
+      svg.appendChild(svgEl("rect", { x: padL, y: y + 5, width: (xOf(cap) - padL).toFixed(1), height: 15, rx: "3", fill: "var(--bg-soft)", stroke: "var(--border-soft)" }));
+    }
+    svg.appendChild(svgEl("rect", { x: padL, y: y + 5, width: Math.max(2, xOf(pk) - padL).toFixed(1), height: 15, rx: "3", fill: ok ? "var(--tier-simd)" : "var(--fail)", opacity: "0.9" }));
+    if (cap) {
+      svg.appendChild(svgEl("line", { x1: xOf(cap).toFixed(1), y1: y + 2, x2: xOf(cap).toFixed(1), y2: y + 23, stroke: "var(--fail)", "stroke-width": "1.8" }));
+    }
+    svg.appendChild(svgEl("text", { x: W - padR + 6, y: y + 16, "font-size": "9.2", class: "svg-mono", fill: "var(--fg)" }, `${fmtMiB(pk)} MiB`));
+  });
+  return svg;
+}
+
+function buildSotaExecutiveBlocks(payload, onRerender) {
+  const activeRunId = getActiveSotaRunId(payload);
+  const rows = getActiveSotaRows(payload);
+  const sample = rows[0];
+  const matchups = computeSotaMatchups(rows);
+  const sotaRuns = [...payload.sotaByRunId.keys()];
+
+  const runPicker =
+    sotaRuns.length > 1
+      ? el(
+          "select",
+          {
+            className: "sota-select",
+            id: "sota-run-picker",
+            "aria-label": "Select SOTA benchmark run",
+            onChange: (ev) => {
+              state.activeSotaRun = ev.target.value;
+              onRerender();
+            },
+          },
+          sotaRuns.map((rid) => el("option", { value: rid, selected: rid === activeRunId, text: rid }))
+        )
+      : null;
+
+  const hero = el(
+    "section",
+    { className: "hero-banner", "aria-labelledby": "sota-hero-title" },
+    el(
+      "div",
+      { className: "hero-top" },
+      el(
+        "div",
+        null,
+        el("div", { className: "hero-kicker", text: "Strict Clean-Room · Zero External Runtime Codec Deps · Unified SQLite Telemetry" }),
+        el("h1", { id: "sota-hero-title", className: "hero-title", text: "libimg SOTA Benchmark Scoreboard" }),
+        el("p", {
+          className: "hero-subtitle",
+          text: "Pinned head-to-head measurements across classic codecs, native lossless JXL, 14-vendor 37-RAW unpack, color-science quality & speed, 2D-tiled 51.1 MP wgpu SmartRAW, Burst HDR, WASM Brotli-9 caps, and Chrome V8 wasm32::simd128.",
+        })
+      ),
+      el(
+        "div",
+        { className: "hero-actions" },
+        runPicker,
+        el("a", { className: "btn btn-primary", href: "#/leaderboard", text: "Explore Leaderboard" }),
+        el("a", { className: "btn", href: "#/color", text: "Color & GPU" }),
+        el("a", { className: "btn", href: "#/wasm", text: "WASM & V8" })
+      )
+    ),
+    sample
+      ? el(
+          "div",
+          { className: "hero-meta-strip" },
+          el("span", { className: "hero-meta-item" }, el("strong", { text: "Run" }), el("a", { href: runHref(sample.run_id), className: "mono", text: sample.run_id })),
+          el("span", { className: "hero-meta-item" }, el("strong", { text: "Commit" }), el("code", { text: sample.git_sha })),
+          el("span", { className: "hero-meta-item" }, el("strong", { text: "Host" }), el("span", { className: "mono", text: `${sample.machine_id} · ${sample.cpu_model} (${sample.os}/${sample.arch})` })),
+          el("span", { className: "hero-meta-item" }, el("strong", { text: "Memory" }), el("span", { className: "q-badge", text: fmtMemArch(sample) })),
+          el("span", { className: "hero-meta-item" }, el("strong", { text: "Rows" }), el("span", { className: "mono", text: `${fmtInt(rows.length)} SOTA · ${fmtInt(payload.trials.length)} historical trials` }))
+        )
+      : null
+  );
+
+  const charts = el(
+    "div",
+    { className: "sota-charts-grid" },
+    buildSpeedupChartCard(matchups),
+    buildColorParetoCard(rows, "ov"),
+    buildWasmCapsCard(rows, "ov"),
+    buildLongitudinalTrendCard(payload)
+  );
+
+  return [
+    hero,
+    buildScoreboardCards(rows, matchups),
+    buildWinLossMatrix(matchups),
+    charts,
+  ];
+}
+
+// --- Interactive Filterable/Sortable Per-Input Leaderboard (#/leaderboard) ---
+function computeRowBaseline(row, groupRows, baselineMode) {
+  if (!isTimedRow(row)) return null;
+  const timed = groupRows.filter(isTimedRow);
+  if (baselineMode && baselineMode !== "auto") {
+    return timed.find((r) => r.engine_id === baselineMode && r.threads === row.threads) ||
+      timed.find((r) => r.engine_id === baselineMode) ||
+      null;
+  }
+  // Auto baseline: prefer external competitor at same thread count, else scalar/safe/cpu ref.
+  if (row.category === "wasm_simd128") {
+    return timed.find((r) => r.engine_id.includes("scalar")) || null;
+  }
+  if (row.category === "wgpu_tiled") {
+    return timed.find((r) => r.engine_id === "libimg-cpu-1t") || null;
+  }
+  const extSameT = timed.filter((r) => !r.is_libimg && r.threads === row.threads);
+  if (extSameT.length) {
+    return extSameT.find((r) => r.engine_id.startsWith("libraw")) ||
+      extSameT.find((r) => isHostCEngine(r.engine_id)) ||
+      extSameT[0];
+  }
+  const extAny = timed.filter((r) => !r.is_libimg);
+  if (extAny.length) return extAny[0];
+  return timed.find((r) => r.engine_id === "libimg-safe" && r.threads === 1) ||
+    timed.find((r) => r.parity_status === "reference") ||
+    null;
+}
+
+function renderLeaderboardView(payload, route, root) {
+  const all = payload.sotaResults;
+  if (!all.length) {
+    root.replaceChildren(
+      el("h1", { className: "page-title", text: "Per-Input SOTA Leaderboard" }),
+      el("section", { className: "panel" }, el("div", { className: "empty-state", text: "No unified SOTA rows in this SQLite export. Browse legacy trials in By Cut." }))
+    );
+    return;
+  }
+
+  const q = route.query;
+  const filters = {
+    category: q.get("category") || "",
+    format: q.get("format") || "",
+    vendor: q.get("vendor") || "",
+    threads: q.get("threads") || "",
+    host: q.get("host") || "",
+    run: q.get("run") || "",
+    commit: q.get("commit") || "",
+    baseline: q.get("baseline") || "auto",
+    search: q.get("q") || "",
+    sort: q.get("sort") || "input",
+    dir: q.get("dir") === "desc" ? "desc" : "asc",
+  };
+  let expandedId = null;
+
+  // Group by (run_id, category, workload_id, input_id) for baseline speedup lookup.
+  const groups = new Map();
+  for (const r of all) {
+    const k = `${r.run_id}|${r.category}|${r.workload_id}|${r.input_id}`;
+    const list = groups.get(k) || [];
+    list.push(r);
+    groups.set(k, list);
+  }
+
+  const f = payload.sotaFacets;
+  const makeSelect = (id, label, key, opts, allLabel = "All") => {
+    const sel = el(
+      "select",
+      {
+        id,
+        className: "sota-select",
+        onChange: (ev) => {
+          filters[key] = ev.target.value;
+          syncAndDraw();
+        },
+      },
+      [
+        el("option", { value: "", selected: filters[key] === "", text: allLabel }),
+        ...opts.map((o) => {
+          const val = typeof o === "object" ? o.value : String(o);
+          const txt = typeof o === "object" ? o.label : String(o);
+          return el("option", { value: val, selected: filters[key] === val, text: txt });
+        }),
+      ]
+    );
+    return el("div", { className: "sota-filter-field" }, el("label", { for: id, text: label }), sel);
+  };
+
+  const searchInput = el("input", {
+    id: "lb-search",
+    type: "search",
+    className: "sota-input",
+    placeholder: "Search input, engine, workload, sha256, notes…",
+    value: filters.search,
+    onInput: (ev) => {
+      filters.search = ev.target.value;
+      syncAndDraw();
+    },
+  });
+
+  const baselineSel = el(
+    "select",
+    {
+      id: "lb-baseline",
+      className: "sota-select",
+      onChange: (ev) => {
+        filters.baseline = ev.target.value;
+        syncAndDraw();
+      },
+    },
+    [
+      el("option", { value: "auto", selected: filters.baseline === "auto", text: "Auto (external / ref)" }),
+      ...(f.engines || []).map((e) => el("option", { value: e, selected: filters.baseline === e, text: e })),
+    ]
+  );
+
+  const filterBar = el(
+    "div",
+    { className: "sota-filter-bar", id: "sota-filter-bar" },
+    el("div", { className: "sota-filter-field is-wide" }, el("label", { for: "lb-search", text: "Search" }), searchInput),
+    makeSelect("lb-category", "Category", "category", (f.categories || []).map((c) => ({ value: c, label: sotaCatLabel(c) }))),
+    makeSelect("lb-format", "Format", "format", f.formats || []),
+    makeSelect("lb-vendor", "Vendor", "vendor", f.vendors || []),
+    makeSelect("lb-threads", "Threads", "threads", (f.threads || []).map((t) => ({ value: String(t), label: `${t}T` }))),
+    makeSelect("lb-host", "Host", "host", f.hosts || []),
+    makeSelect("lb-run", "Run", "run", f.runs || []),
+    makeSelect("lb-commit", "Commit", "commit", f.commits || []),
+    el("div", { className: "sota-filter-field" }, el("label", { for: "lb-baseline", text: "Baseline" }), baselineSel)
+  );
+
+  const summaryEl = el("div", { className: "sota-filter-summary", id: "lb-summary" });
+  const theadEl = el("thead");
+  const tbodyEl = el("tbody");
+
+  const columns = [
+    { key: "category", label: "Cat", num: false },
+    { key: "input", label: "Input / Workload", num: false },
+    { key: "format", label: "Format", num: false },
+    { key: "engine", label: "Engine", num: false },
+    { key: "threads", label: "Thr", num: true },
+    { key: "median", label: "Median", num: true },
+    { key: "mps", label: "MP/s", num: true },
+    { key: "speedup", label: "vs Baseline", num: true },
+    { key: "parity", label: "Parity / SHA-256", num: false },
+    { key: "quality", label: "Quality / Telemetry", num: false },
+  ];
+
+  const syncAndDraw = () => {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(filters)) {
+      if (!v) continue;
+      if (k === "baseline" && v === "auto") continue;
+      if (k === "sort" && v === "input") continue;
+      if (k === "dir" && v === "asc") continue;
+      params.set(k === "search" ? "q" : k, v);
+    }
+    const qs = params.toString();
+    setHashQuietly(qs ? `#/leaderboard?${qs}` : "#/leaderboard");
+
+    const needle = filters.search.trim().toLowerCase();
+    const matched = [];
+    for (const r of all) {
+      if (filters.category && r.category !== filters.category) continue;
+      if (filters.format && r.format_family !== filters.format) continue;
+      if (filters.vendor && (r.vendor || "") !== filters.vendor) continue;
+      if (filters.threads && String(r.threads) !== filters.threads) continue;
+      if (filters.host && r.machine_id !== filters.host) continue;
+      if (filters.run && r.run_id !== filters.run) continue;
+      if (filters.commit && r.git_sha !== filters.commit) continue;
+      if (needle) {
+        const hay = `${r.input_id} ${r.workload_id} ${r.format_family} ${r.format_variant} ${r.vendor || ""} ${r.engine_id} ${r.engine_label} ${r.parity_status} ${r.output_sha256 || ""} ${r.notes || ""}`.toLowerCase();
+        if (!hay.includes(needle)) continue;
+      }
+      const grp = groups.get(`${r.run_id}|${r.category}|${r.workload_id}|${r.input_id}`) || [];
+      const base = computeRowBaseline(r, grp, filters.baseline);
+      const ratio = base && isTimedRow(r) ? Number(base.median_ns) / Number(r.median_ns) : null;
+      matched.push({ r, base, ratio });
+    }
+
+    const mult = filters.dir === "desc" ? -1 : 1;
+    const cmpNum = (a, b) => {
+      const fa = a !== null && a !== undefined && Number.isFinite(Number(a));
+      const fb = b !== null && b !== undefined && Number.isFinite(Number(b));
+      if (!fa && !fb) return 0;
+      if (!fa) return 1;
+      if (!fb) return -1;
+      return (Number(a) - Number(b)) * mult;
+    };
+    matched.sort((a, b) => {
+      switch (filters.sort) {
+        case "category": return a.r.category.localeCompare(b.r.category) * mult;
+        case "format": return a.r.format_family.localeCompare(b.r.format_family) * mult;
+        case "engine": return a.r.engine_label.localeCompare(b.r.engine_label) * mult;
+        case "threads": return cmpNum(a.r.threads, b.r.threads);
+        case "median": return cmpNum(a.r.median_ns, b.r.median_ns);
+        case "mps": return cmpNum(a.r.src_mp_s, b.r.src_mp_s);
+        case "speedup": return cmpNum(a.ratio, b.ratio);
+        case "parity": return a.r.parity_status.localeCompare(b.r.parity_status) * mult;
+        case "quality": return cmpNum(a.r.psnr_db ?? a.r.wasm_brotli_bytes ?? a.r.peak_vram_bytes, b.r.psnr_db ?? b.r.wasm_brotli_bytes ?? b.r.peak_vram_bytes);
+        default:
+          return (a.r.category.localeCompare(b.r.category) ||
+            a.r.workload_id.localeCompare(b.r.workload_id) ||
+            a.r.input_id.localeCompare(b.r.input_id) ||
+            (a.r.threads - b.r.threads) ||
+            a.r.engine_id.localeCompare(b.r.engine_id)) * mult;
+      }
+    });
+
+    theadEl.replaceChildren(
+      el(
+        "tr",
+        null,
+        columns.map((c) => {
+          const active = filters.sort === c.key;
+          const arrow = active ? (filters.dir === "asc" ? " ▲" : " ▼") : "";
+          return el(
+            "th",
+            { className: c.num ? "num" : "", "aria-sort": active ? (filters.dir === "asc" ? "ascending" : "descending") : "none" },
+            el("button", {
+              type: "button",
+              className: "th-sort-btn",
+              dataset: { sort: c.key },
+              text: `${c.label}${arrow}`,
+              onClick: () => {
+                if (filters.sort === c.key) {
+                  filters.dir = filters.dir === "asc" ? "desc" : "asc";
+                } else {
+                  filters.sort = c.key;
+                  filters.dir = c.key === "mps" || c.key === "speedup" ? "desc" : "asc";
+                }
+                syncAndDraw();
+              },
+            })
+          );
+        })
+      )
+    );
+
+    const trs = [];
+    for (const { r, base, ratio } of matched) {
+      const isExp = expandedId === r.sota_id;
+      trs.push(
+        el(
+          "tr",
+          {
+            className: `sota-row-clickable${r.is_libimg ? " sota-row-libimg" : ""}`,
+            onClick: () => {
+              expandedId = isExp ? null : r.sota_id;
+              syncAndDraw();
+            },
+          },
+          el("td", null, el("span", { className: "q-badge", text: sotaCatShort(r.category) })),
+          el(
+            "td",
+            null,
+            el("div", { className: "mono", text: r.input_id }),
+            el("div", { className: "subtle", style: "font-size:0.72rem", text: `${r.workload_id}${r.width && r.height ? ` · ${r.width}×${r.height}` : ""}${r.vendor ? ` · ${r.vendor}` : ""}` })
+          ),
+          el("td", { className: "mono", text: r.format_family }),
+          el(
+            "td",
+            null,
+            el("div", { text: r.engine_label }),
+            el("div", { className: "subtle mono", style: "font-size:0.7rem", text: `${r.methodology} · ${r.unsafe_tier}` })
+          ),
+          el("td", { className: "num mono", text: `${r.threads}T` }),
+          el("td", { className: "num mono", text: fmtLatencyNs(r.median_ns) }),
+          el("td", { className: "num mono", text: r.src_mp_s !== null && r.src_mp_s !== undefined ? fmtNum(r.src_mp_s, 2) : "—" }),
+          el("td", { className: "num" }, makeInlineSpeedBar(ratio, base ? `${fmtSpeedup(ratio)} vs ${base.engine_label} ${base.threads}T (${fmtLatencyNs(base.median_ns)})` : "")),
+          el(
+            "td",
+            null,
+            el(
+              "div",
+              { className: "quality-badges" },
+              makeParityPill(r.parity_status),
+              r.output_sha256 ? el("span", { className: "q-badge", title: `output sha256: ${r.output_sha256}`, text: shortSha(r.output_sha256, 8) }) : null
+            )
+          ),
+          el("td", null, makeQualityBadges(r))
+        )
+      );
+      if (isExp) {
+        const kv = (k, v) => el("div", { className: "sota-detail-item" }, el("span", { text: k }), el("span", { className: "mono", text: v }));
+        trs.push(
+          el(
+            "tr",
+            { className: "sota-detail-row" },
+            el(
+              "td",
+              { colSpan: String(columns.length) },
+              el(
+                "div",
+                { className: "sota-detail-grid" },
+                kv("Run / Commit", `${r.run_id} @ ${r.git_sha}`),
+                kv("Host / Memory", `${r.machine_id} · ${r.cpu_model} · ${fmtMemArch(r)}`),
+                kv("Engine Version", `${r.engine_id} (${r.engine_version})`),
+                kv("Timing (min / med / MAD)", `${fmtLatencyNs(r.min_ns)} / ${fmtLatencyNs(r.median_ns)} / ${fmtLatencyNs(r.mad_ns)} (n=${r.runs})`),
+                kv("Input Bytes / SHA-256", `${fmtBytes(r.input_bytes)} · ${r.input_sha256 || "—"}`),
+                kv("Output SHA-256", r.output_sha256 || "—"),
+                kv("Variant / Frames", `${r.format_variant} · ${r.frames}f`),
+                kv("Notes", r.notes || "—")
+              )
+            )
+          )
+        );
+      }
+    }
+    tbodyEl.replaceChildren(
+      ...(trs.length
+        ? trs
+        : [el("tr", null, el("td", { colSpan: String(columns.length), className: "empty-state", text: "No rows match the active filters." }))])
+    );
+
+    const resetBtn = el("button", {
+      type: "button",
+      className: "btn btn-ghost",
+      id: "lb-reset",
+      text: "Reset filters",
+      onClick: () => {
+        window.location.hash = "#/leaderboard";
+        renderLeaderboardView(payload, { query: new URLSearchParams() }, root);
+      },
+    });
+    summaryEl.replaceChildren(
+      el("span", { text: `Showing ${fmtInt(matched.length)} of ${fmtInt(all.length)} SOTA rows · click any row to inspect full SHA-256 & provenance` }),
+      resetBtn
+    );
+  };
+
+  syncAndDraw();
+
+  root.replaceChildren(
+    el("div", { className: "section-header" }, el("h1", { className: "page-title", text: "Per-Input SOTA Leaderboard" }), el("a", { href: "#/overview", className: "btn btn-ghost", text: "← Scoreboard" })),
+    filterBar,
+    summaryEl,
+    el("div", { className: "table-wrap" }, el("table", { id: "sota-leaderboard-table", className: "sota-table-compact" }, theadEl, tbodyEl))
+  );
+}
+
+// --- Color Science, 2D-Tiled wgpu & Burst HDR View (#/color) ---
+function renderColorAndGpuView(payload, root) {
+  const rows = getActiveSotaRows(payload);
+  const cs = rows.filter((r) => r.category === "color_science");
+  const wg = rows.filter((r) => r.category === "wgpu_tiled");
+  const bh = rows.filter((r) => r.category === "burst_hdr");
+
+  const csTable = el(
+    "div",
+    { className: "table-wrap" },
+    el(
+      "table",
+      { id: "sota-color-table", className: "sota-table-compact" },
+      el("thead", null, el("tr", null,
+        el("th", { text: "Workload" }),
+        el("th", { text: "Input" }),
+        el("th", { text: "Engine" }),
+        el("th", { className: "num", text: "Thr" }),
+        el("th", { className: "num", text: "Median" }),
+        el("th", { className: "num", text: "MP/s" }),
+        el("th", { className: "num", text: "PSNR (dB)" }),
+        el("th", { className: "num", text: "Stripe (dB)" }),
+        el("th", { className: "num", text: "FC RMS" }),
+        el("th", { className: "num", text: "ΔE00" }),
+        el("th", { className: "num", text: "HL RMSE" }),
+        el("th", { text: "Parity" })
+      )),
+      el("tbody", null, cs.length ? cs.map((r) => el("tr", { className: r.is_libimg ? "sota-row-libimg" : "" },
+        el("td", { className: "mono", text: r.workload_id }),
+        el("td", { className: "mono", text: shortInputLabel(r.input_id) }),
+        el("td", { text: r.engine_label }),
+        el("td", { className: "num mono", text: `${r.threads}T` }),
+        el("td", { className: "num mono", text: fmtLatencyNs(r.median_ns) }),
+        el("td", { className: "num mono", text: r.src_mp_s != null ? fmtNum(r.src_mp_s, 2) : "—" }),
+        el("td", { className: "num mono", text: r.psnr_db != null ? fmtNum(r.psnr_db, 2) : "—" }),
+        el("td", { className: "num mono", text: r.stripe_psnr_db != null ? fmtNum(r.stripe_psnr_db, 2) : "—" }),
+        el("td", { className: "num mono", text: r.fc_rms != null ? fmtNum(r.fc_rms, 4) : "—" }),
+        el("td", { className: "num mono", text: r.de00_mean != null ? `${fmtNum(r.de00_mean, 2)}${r.de00_max != null ? ` / ${fmtNum(r.de00_max, 2)}` : ""}` : "—" }),
+        el("td", { className: "num mono", text: r.hl_rmse != null ? fmtNum(r.hl_rmse, 4) : "—" }),
+        el("td", null, makeParityPill(r.parity_status))
+      )) : el("tr", null, el("td", { colSpan: "12", className: "empty-state", text: "No color science rows recorded." })))
+    )
+  );
+
+  const wgTable = el(
+    "div",
+    { className: "table-wrap" },
+    el(
+      "table",
+      { id: "sota-wgpu-table", className: "sota-table-compact" },
+      el("thead", null, el("tr", null,
+        el("th", { text: "Pipeline" }),
+        el("th", { text: "Input" }),
+        el("th", { text: "Engine" }),
+        el("th", { className: "num", text: "Median" }),
+        el("th", { className: "num", text: "MP/s" }),
+        el("th", { className: "num", text: "Peak VRAM" }),
+        el("th", { className: "num", text: "Cap" }),
+        el("th", { className: "num", text: "Tiles (inner/halo)" }),
+        el("th", { className: "num", text: "Seam maxΔ" }),
+        el("th", { className: "num", text: "CPU maxΔ" }),
+        el("th", { text: "Parity" })
+      )),
+      el("tbody", null, wg.length ? wg.map((r) => el("tr", { className: r.engine_id === "libimg-wgpu-tiled" ? "sota-row-libimg" : "" },
+        el("td", { className: "mono", text: r.workload_id }),
+        el("td", { className: "mono", text: `${shortInputLabel(r.input_id)} (${r.width}×${r.height})` }),
+        el("td", { text: r.engine_label }),
+        el("td", { className: "num mono", text: fmtLatencyNs(r.median_ns) }),
+        el("td", { className: "num mono", text: r.src_mp_s != null ? fmtNum(r.src_mp_s, 2) : "—" }),
+        el("td", { className: "num mono", text: r.peak_vram_bytes != null ? fmtBytes(r.peak_vram_bytes) : "—" }),
+        el("td", { className: "num mono", text: r.vram_cap_bytes != null ? fmtBytes(r.vram_cap_bytes) : "—" }),
+        el("td", { className: "num mono", text: r.tile_count != null ? `${r.tile_count} (${r.tile_inner_px ?? "—"}px/+${r.tile_halo_px ?? 0})` : "—" }),
+        el("td", { className: "num mono", text: fmtSci(r.seam_max_err) }),
+        el("td", { className: "num mono", text: fmtSci(r.max_abs_err) }),
+        el("td", null, makeParityPill(r.parity_status))
+      )) : el("tr", null, el("td", { colSpan: "11", className: "empty-state", text: "No wgpu tiled rows recorded." })))
+    )
+  );
+
+  const bhTable = el(
+    "div",
+    { className: "table-wrap" },
+    el(
+      "table",
+      { id: "sota-burst-table", className: "sota-table-compact" },
+      el("thead", null, el("tr", null,
+        el("th", { text: "Workload" }),
+        el("th", { text: "Input" }),
+        el("th", { text: "CFA" }),
+        el("th", { className: "num", text: "Frames" }),
+        el("th", { className: "num", text: "Median" }),
+        el("th", { className: "num", text: "MP/s" }),
+        el("th", { className: "num", text: "PSNR (dB)" }),
+        el("th", { className: "num", text: "RMSE" }),
+        el("th", { className: "num", text: "HL RMSE" }),
+        el("th", { text: "Notes" })
+      )),
+      el("tbody", null, bh.length ? bh.map((r) => el("tr", { className: "sota-row-libimg" },
+        el("td", { className: "mono", text: r.workload_id }),
+        el("td", { className: "mono", text: `${r.input_id} (${r.width}×${r.height})` }),
+        el("td", { className: "mono", text: r.format_variant }),
+        el("td", { className: "num mono", text: fmtInt(r.frames) }),
+        el("td", { className: "num mono", text: fmtLatencyNs(r.median_ns) }),
+        el("td", { className: "num mono", text: r.src_mp_s != null ? fmtNum(r.src_mp_s, 2) : "—" }),
+        el("td", { className: "num mono", text: r.psnr_db != null ? fmtNum(r.psnr_db, 2) : "—" }),
+        el("td", { className: "num mono", text: r.rmse != null ? fmtNum(r.rmse, 5) : "—" }),
+        el("td", { className: "num mono", text: r.hl_rmse != null ? fmtNum(r.hl_rmse, 5) : "—" }),
+        el("td", { className: "muted", text: r.notes || "—" })
+      )) : el("tr", null, el("td", { colSpan: "10", className: "empty-state", text: "No Burst HDR rows recorded." })))
+    )
+  );
+
+  root.replaceChildren(
+    el("div", { className: "section-header" }, el("h1", { className: "page-title", text: "Color Science, 2D-Tiled wgpu & Burst HDR" }), el("a", { href: "#/overview", className: "btn btn-ghost", text: "← Scoreboard" })),
+    el("div", { className: "method-note", text: "Methodology: libimg rows are measured in-process; RawTherapee and darktable rows are black-box CLI invocations (including process startup & file I/O) on the exact same exported DNG charts and CC0 RAW files. wgpu rows report exact adapter telemetry (peak VRAM, live VRAM = 0 after completion, and tiled-vs-single-pass crop seam error)." }),
+    el(
+      "div",
+      { className: "sota-charts-grid" },
+      buildColorParetoCard(rows, "detail"),
+      el(
+        "section",
+        { className: "sota-chart-card", id: "chart-wgpu-vram" },
+        el("div", { className: "sota-chart-head" }, el("div", null, el("h3", { className: "sota-chart-title", text: "2D-Tiled wgpu Peak VRAM vs Cap" }), el("p", { className: "sota-chart-sub", text: "Streaming 51.1 MP Fuji GFX 50S & parity crops (red tick = configured VRAM cap)" }))),
+        el("div", { className: "sota-svg-wrap" }, renderWgpuVramSvg(rows))
+      )
+    ),
+    el("section", null, el("div", { className: "section-header" }, el("h2", { text: `Color Science Quality & Speed (${cs.length})` })), csTable),
+    el("section", null, el("div", { className: "section-header" }, el("h2", { text: `2D-Tiled wgpu SmartRAW (${wg.length})` })), wgTable),
+    el("section", null, el("div", { className: "section-header" }, el("h2", { text: `Burst HDR RAW Merge (${bh.length})` })), bhTable)
+  );
+}
+
+// --- WASM Brotli-9 & Chrome V8 wasm32::simd128 View (#/wasm) ---
+function renderWasmAndV8View(payload, root) {
+  const rows = getActiveSotaRows(payload);
+  const wb = rows.filter((r) => r.category === "wasm_bundle");
+  const v8 = rows.filter((r) => r.category === "wasm_simd128");
+  const matchups = computeSotaMatchups(rows);
+  const v8Match = matchups.find((m) => m.id === "v8-simd128-vs-scalar") || null;
+
+  const wbTable = el(
+    "div",
+    { className: "table-wrap" },
+    el(
+      "table",
+      { id: "sota-wasm-table", className: "sota-table-compact" },
+      el("thead", null, el("tr", null,
+        el("th", { text: "Artifact" }),
+        el("th", { text: "Toolchain / Profile" }),
+        el("th", { className: "num", text: "Raw Bytes" }),
+        el("th", { className: "num", text: "Brotli-9" }),
+        el("th", { className: "num", text: "Cap" }),
+        el("th", { className: "num", text: "% of Cap" }),
+        el("th", { text: "Status" }),
+        el("th", { text: "Notes" })
+      )),
+      el("tbody", null, wb.length ? wb.map((r) => {
+        const pct = r.wasm_cap_bytes && r.wasm_brotli_bytes ? (r.wasm_brotli_bytes / r.wasm_cap_bytes) * 100 : null;
+        const ok = pct === null || pct <= 100;
+        return el("tr", { className: "sota-row-libimg" },
+          el("td", { className: "mono", text: r.input_id }),
+          el("td", { text: r.engine_label }),
+          el("td", { className: "num mono", text: r.wasm_raw_bytes != null ? `${fmtInt(r.wasm_raw_bytes)} B` : "—" }),
+          el("td", { className: "num mono", text: r.wasm_brotli_bytes != null ? `${fmtBytes(r.wasm_brotli_bytes)} (${fmtInt(r.wasm_brotli_bytes)} B)` : "—" }),
+          el("td", { className: "num mono", text: r.wasm_cap_bytes != null ? fmtBytes(r.wasm_cap_bytes) : "—" }),
+          el("td", { className: `num mono ${ok ? "speedup-win" : "speedup-loss"}`, text: pct !== null ? `${pct.toFixed(1)}%` : "—" }),
+          el("td", null, makeParityPill(r.parity_status)),
+          el("td", { className: "muted", text: r.notes || "—" })
+        );
+      }) : el("tr", null, el("td", { colSpan: "8", className: "empty-state", text: "No WASM bundle rows recorded." })))
+    )
+  );
+
+  const scalarByKey = new Map();
+  for (const r of v8) {
+    if (r.engine_id.includes("scalar")) scalarByKey.set(`${r.workload_id}|${r.input_id}`, r);
+  }
+  const v8Table = el(
+    "div",
+    { className: "table-wrap" },
+    el(
+      "table",
+      { id: "sota-v8-table", className: "sota-table-compact" },
+      el("thead", null, el("tr", null,
+        el("th", { text: "Kernel" }),
+        el("th", { text: "Toolchain" }),
+        el("th", { text: "Engine" }),
+        el("th", { className: "num", text: "Median" }),
+        el("th", { className: "num", text: "vs Scalar" }),
+        el("th", { className: "num", text: "Cases" }),
+        el("th", { className: "num", text: "maxΔ" }),
+        el("th", { text: "Parity" })
+      )),
+      el("tbody", null, v8.length ? v8.map((r) => {
+        const sc = scalarByKey.get(`${r.workload_id}|${r.input_id}`);
+        const ratio = sc && isTimedRow(sc) && isTimedRow(r) ? Number(sc.median_ns) / Number(r.median_ns) : null;
+        return el("tr", { className: r.engine_id.includes("simd128") ? "sota-row-libimg" : "" },
+          el("td", { className: "mono", text: r.input_id }),
+          el("td", { className: "mono", text: r.workload_id }),
+          el("td", { text: r.engine_label }),
+          el("td", { className: "num mono", text: fmtLatencyNs(r.median_ns) }),
+          el("td", { className: "num" }, makeInlineSpeedBar(ratio)),
+          el("td", { className: "num mono", text: r.cases_passed != null ? fmtInt(r.cases_passed) : "—" }),
+          el("td", { className: "num mono", text: fmtSci(r.max_abs_err) }),
+          el("td", null, makeParityPill(r.parity_status))
+        );
+      }) : el("tr", null, el("td", { colSpan: "8", className: "empty-state", text: "No V8 simd128 rows recorded." })))
+    )
+  );
+
+  root.replaceChildren(
+    el("div", { className: "section-header" }, el("h1", { className: "page-title", text: "WASM Bundles & Chrome V8 wasm32::simd128" }), el("a", { href: "#/overview", className: "btn btn-ghost", text: "← Scoreboard" })),
+    el(
+      "div",
+      { className: "sota-charts-grid" },
+      buildWasmCapsCard(rows, "detail"),
+      el(
+        "section",
+        { className: "sota-chart-card", id: "chart-v8-simd128" },
+        el("div", { className: "sota-chart-head" }, el("div", null, el("h3", { className: "sota-chart-title", text: "Chrome V8 wasm32::simd128 vs Scalar" }), el("p", { className: "sota-chart-sub", text: v8Match ? `${v8Match.n} paired kernels · geomean ${fmtSpeedup(v8Match.geomean)} · peak ${fmtSpeedup(v8Match.max)}` : "No paired V8 kernel timings" }))),
+        el("div", { className: "sota-svg-wrap" }, renderSpeedupBarsSvg(v8Match))
+      )
+    ),
+    el("section", null, el("div", { className: "section-header" }, el("h2", { text: `WASM Brotli-9 Size Matrix (${wb.length})` })), wbTable),
+    el("section", null, el("div", { className: "section-header" }, el("h2", { text: `Chrome V8 wasm32::simd128 Kernels (${v8.length})` })), v8Table)
+  );
+}
+
+function buildRunSotaSection(payload, runId) {
+  const sRows = payload.sotaByRunId.get(runId) || [];
+  if (!sRows.length) return el("span", { hidden: true });
+  const counts = new Map();
+  for (const r of sRows) counts.set(r.category, (counts.get(r.category) || 0) + 1);
+  return el(
+    "section",
+    null,
+    el(
+      "div",
+      { className: "section-header" },
+      el("h2", { text: `Unified SOTA Results in Run (${sRows.length})` }),
+      el("a", { className: "btn btn-primary", href: `#/leaderboard?run=${encodeURIComponent(runId)}`, text: "Open in Leaderboard →" })
+    ),
+    el(
+      "div",
+      { className: "pill-list" },
+      [...counts.entries()].map(([cat, n]) =>
+        el("a", { className: "pill pill-accent", href: `#/leaderboard?run=${encodeURIComponent(runId)}&category=${encodeURIComponent(cat)}`, text: `${sotaCatLabel(cat)}: ${n}` })
+      )
+    )
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Application Bootstrap & Route Dispatch
 // ---------------------------------------------------------------------------
 
@@ -2850,6 +5028,12 @@ function renderCurrentRoute() {
       ? `Unknown route "#${route.param}" — showing Overview.`
       : null;
     renderOverview(payload, root, notice);
+  } else if (route.name === "leaderboard") {
+    renderLeaderboardView(payload, route, root);
+  } else if (route.name === "color") {
+    renderColorAndGpuView(payload, root);
+  } else if (route.name === "wasm") {
+    renderWasmAndV8View(payload, root);
   } else if (route.name === "cut") {
     renderCutView(payload, route, root);
   } else if (route.name === "compare") {
@@ -2892,10 +5076,11 @@ async function loadDashboard() {
       statusPill.className = "pill pill-pass";
     }
     if (metaLine) {
-      metaLine.textContent = `Schema ${state.payload.schema_version} · DB: ${state.payload.db_path} · Generated: ${state.payload.generated_at_utc}`;
+      const genShort = String(state.payload.generated_at_utc || "").replace(/\.\d+\+00:00$/, "Z");
+      metaLine.textContent = `Schema ${state.payload.schema_version} · DB: ${state.payload.db_path} · ${genShort}`;
     }
     if (footerProv) {
-      footerProv.textContent = `Schema ${state.payload.schema_version} · ${state.payload.trials.length} trials · Read-only SQLite export`;
+      footerProv.textContent = `Schema ${state.payload.schema_version} · ${state.payload.sotaResults.length} SOTA rows · ${state.payload.trials.length} trials · Read-only SQLite export`;
     }
 
     if (!window.location.hash) {

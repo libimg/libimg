@@ -654,6 +654,16 @@
             "null"
           ]
         },
+        "target_capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetCapabilitiesSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "turbo_enabled": {
           "type": [
             "boolean",
@@ -1043,6 +1053,106 @@
         "strip"
       ],
       "type": "string"
+    },
+    "TargetCapabilitiesSpec": {
+      "description": "Optional runtime-probed hardware capability snapshot (including Apple Silicon\nP/E-core topology, ISA flags, and unified-memory GPU attributes).",
+      "properties": {
+        "cacheline_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "efficiency_cores": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gpu_core_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gpu_dynamic_caching": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "gpu_mappable_primary_buffers": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "gpu_max_buffer_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gpu_max_workgroup_storage_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "is_apple_gpu": {
+          "type": "boolean"
+        },
+        "isa_flags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "memory_architecture": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "performance_cores": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "simd_level": {
+          "type": "string"
+        },
+        "unified_memory": {
+          "type": "boolean"
+        },
+        "unified_memory_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vector_lanes_f32": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "simd_level",
+        "vector_lanes_f32",
+        "performance_cores",
+        "efficiency_cores",
+        "cacheline_bytes",
+        "unified_memory",
+        "is_apple_gpu"
+      ],
+      "type": "object"
     },
     "TestSpec": {
       "properties": {

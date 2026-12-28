@@ -1,0 +1,97 @@
+# Unified M20 SOTA benchmark suite configuration consumed by `libimg-bench sota`.
+# Covers Classic Codecs (incl. QOI), Native Modular JXL, 14-vendor 37-RAW matrix,
+# Color Science Quality+Speed, 2D-tiled 51.1 MP wgpu SmartRAW, and Burst HDR RAW merge.
+# External black-box C-API / CLI / WASM Brotli / Chrome V8 simd128 records share the
+# same `run_id` and `host_env_sha256` and ingest atomically via `libimg-bench ingest`.
+schema_version = "libimg.bench.sota_suite.v1"
+suite_id = "m20_sota_v1"
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "full"
+
+[protocol]
+codec_warmup = 2
+codec_runs = 15
+codec_min_sample_ms = 50
+jxl_warmup = 1
+jxl_runs = 7
+raw_warmup = 1
+raw_runs = 5
+raw_min_sample_ms = 50
+color_warmup = 1
+color_runs = 5
+wgpu_warmup = 1
+wgpu_runs = 3
+burst_warmup = 1
+burst_runs = 5
+mt_threads = 8
+
+[codecs]
+assets = [
+  "real_s0_dji_16bit_png",
+  "real_s0_wesaturate_photo_png",
+  "real_s0_wesaturate_alpha_png",
+  "real_s1_flower_png",
+  "real_s1_red_brick_16bit_png",
+  "real_s1_red_brick_jpg",
+  "real_s1_flower_q85_420_jpg",
+  "real_s1_goldengate_exr",
+  "real_s1_red_brick_exr",
+  "real_s0_libwebp_lossy_webp",
+  "real_s1_libwebp_lossless_webp",
+  "real_s0_paris_avif",
+  "real_s1_sigma_fp_dng",
+  "real_s1_canon_5d3_dng",
+  "syn_s1_apsc_dng",
+  "syn_s1_gradient_tiff",
+  "syn_s0_anim_gif",
+  "syn_s1_gradient_bmp",
+  "syn_s1_uialpha_tga",
+  "syn_s0_gradient_ppm",
+  "syn_s1_radiance_hdr",
+  "syn_s0_uialpha_ico",
+]
+qoi_from_assets = [
+  "syn_s1_uialpha_png",
+  "real_s0_wesaturate_photo_png",
+]
+
+[raw]
+assets = [
+  "real_s1_sigma_fp_dng",
+  "real_s1_canon_5d3_dng",
+  "real_s2_sony_a7s_arw",
+  "real_s2_sony_a7m4_arw",
+  "real_s2_fuji_xt2_raf",
+  "real_s2_fuji_xs10_raf",
+  "real_s3_fuji_gfx50s_raf",
+  "real_s2_fuji_xs10_lossy_raf",
+  "real_s2_nikon_d3_nef",
+  "real_s2_nikon_z30_nef",
+  "real_s2_nikon_d3_12ll_nef",
+  "real_s2_nikon_d2h_12lossy_nef",
+  "real_s2_nikon_d3_14lossy_nef",
+  "real_s2_canon_40d_cr2",
+  "real_s2_canon_r6_cr3",
+  "real_s2_canon_m50_craw_cr3",
+  "real_s2_canon_r6m2_craw_dp_cr3",
+  "real_s2_olympus_em1m2_orf",
+  "real_s2_om_system_om1_orf",
+  "real_s2_panasonic_lx7_rw2",
+  "real_s2_panasonic_gh5s_rw2",
+  "real_s2_panasonic_s5_rw2",
+  "real_s2_panasonic_s9_rw2",
+  "real_s2_pentax_istds_pef",
+  "real_s2_pentax_k10d_pef",
+  "real_s2_pentax_k1m2_pef",
+  "real_s2_samsung_ex1_srw",
+  "real_s2_samsung_nx5_srw",
+  "real_s2_samsung_nx210_srw",
+  "real_s2_samsung_nx3000_srw",
+  "real_s2_leica_dlux109_rwl",
+  "real_s2_leica_vlux5_rwl",
+  "real_s3_hasselblad_h3d_3fr",
+  "real_s2_leaf_aptus22_mos",
+  "real_s2_epson_rd1_erf",
+  "real_s1_minolta_dimage5_mrw",
+  "real_s2_minolta_dynax5d_mrw",
+]

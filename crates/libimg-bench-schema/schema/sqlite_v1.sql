@@ -342,3 +342,79 @@ JOIN trials tr  ON tr.trial_spec_sha256 = r.trial_spec_sha256
 JOIN binaries b ON b.binary_spec_sha256 = tr.binary_spec_sha256
 JOIN machines m ON m.host_env_sha256 = tr.host_env_sha256
 WHERE r.rn = 1 AND (b.wasm_raw_bytes IS NOT NULL OR r.wasm_instantiate_ms IS NOT NULL);
+
+-- ============================================================================
+-- Unified M20 SOTA comparative telemetry table (additive, backward-compatible)
+-- ============================================================================
+-- Note: additive columns on `machines` (unified_memory, unified_memory_bytes,
+-- memory_architecture, performance_cores, efficiency_cores, is_apple_gpu,
+-- target_capabilities_json) and `results` (psnr_db, stripe_psnr_db, fc_rms,
+-- de00_mean, hl_rmse, output_sha256, gpu_vram_peak_bytes,
+-- gpu_t_e2e_unified_shared_ns), plus `v_sota_latest`, are applied idempotently
+-- by `TelemetryDb::migrate()` via `ALTER TABLE ... ADD COLUMN` so fresh and
+-- migrated legacy v1 databases share byte-identical `sqlite_master` DDL while
+-- leaving every historical row untouched.
+CREATE TABLE IF NOT EXISTS sota_results (
+    sota_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            TEXT NOT NULL REFERENCES runs(run_id),
+    host_env_sha256   TEXT NOT NULL REFERENCES machines(host_env_sha256),
+    recorded_at_utc   TEXT NOT NULL,
+    category          TEXT NOT NULL CHECK (category IN (
+        'codecs', 'jxl', 'raw', 'color_science',
+        'wgpu_tiled', 'burst_hdr', 'wasm_bundle', 'wasm_simd128'
+    )),
+    workload_id       TEXT NOT NULL,
+    input_id          TEXT NOT NULL,
+    format_family     TEXT NOT NULL,
+    format_variant    TEXT NOT NULL,
+    vendor            TEXT,
+    width             INTEGER NOT NULL CHECK (width >= 0),
+    height            INTEGER NOT NULL CHECK (height >= 0),
+    frames            INTEGER NOT NULL CHECK (frames >= 1),
+    input_bytes       INTEGER NOT NULL CHECK (input_bytes >= 0),
+    input_sha256      TEXT CHECK (input_sha256 IS NULL OR length(input_sha256) = 64),
+    engine_id         TEXT NOT NULL,
+    engine_label      TEXT NOT NULL,
+    engine_version    TEXT NOT NULL,
+    is_libimg         INTEGER NOT NULL CHECK (is_libimg IN (0, 1)),
+    unsafe_tier       TEXT NOT NULL CHECK (unsafe_tier IN ('forbid_unsafe', 'isolated_simd_asm', 'ipc_sandboxed', 'native_c_cpp')),
+    methodology       TEXT NOT NULL CHECK (methodology IN ('in_process', 'cli_subprocess', 'wgpu_compute', 'v8_wasm', 'artifact_size')),
+    threads           INTEGER NOT NULL CHECK (threads >= 1),
+    runs              INTEGER NOT NULL CHECK (runs >= 0),
+    median_ns         INTEGER CHECK (median_ns IS NULL OR median_ns >= 0),
+    min_ns            INTEGER CHECK (min_ns IS NULL OR min_ns >= 0),
+    mad_ns            INTEGER CHECK (mad_ns IS NULL OR mad_ns >= 0),
+    cpu_time_ns       INTEGER CHECK (cpu_time_ns IS NULL OR cpu_time_ns >= 0),
+    src_mp_s          REAL CHECK (src_mp_s IS NULL OR src_mp_s >= 0.0),
+    peak_rss_bytes    INTEGER CHECK (peak_rss_bytes IS NULL OR peak_rss_bytes >= 0),
+    peak_vram_bytes   INTEGER CHECK (peak_vram_bytes IS NULL OR peak_vram_bytes >= 0),
+    vram_cap_bytes    INTEGER CHECK (vram_cap_bytes IS NULL OR vram_cap_bytes >= 0),
+    h2d_bytes         INTEGER CHECK (h2d_bytes IS NULL OR h2d_bytes >= 0),
+    d2h_bytes         INTEGER CHECK (d2h_bytes IS NULL OR d2h_bytes >= 0),
+    tile_count        INTEGER CHECK (tile_count IS NULL OR tile_count >= 0),
+    tile_inner_px     INTEGER CHECK (tile_inner_px IS NULL OR tile_inner_px >= 0),
+    tile_halo_px      INTEGER CHECK (tile_halo_px IS NULL OR tile_halo_px >= 0),
+    seam_max_err      REAL CHECK (seam_max_err IS NULL OR seam_max_err >= 0.0),
+    wasm_raw_bytes    INTEGER CHECK (wasm_raw_bytes IS NULL OR wasm_raw_bytes >= 0),
+    wasm_brotli_bytes INTEGER CHECK (wasm_brotli_bytes IS NULL OR wasm_brotli_bytes >= 0),
+    wasm_cap_bytes    INTEGER CHECK (wasm_cap_bytes IS NULL OR wasm_cap_bytes >= 0),
+    cases_passed      INTEGER CHECK (cases_passed IS NULL OR cases_passed >= 0),
+    parity_status     TEXT NOT NULL CHECK (parity_status IN ('bit_exact', 'within_tol', 'verified', 'reference', 'unsupported')),
+    output_sha256     TEXT CHECK (output_sha256 IS NULL OR length(output_sha256) = 64),
+    exact_mismatches  INTEGER CHECK (exact_mismatches IS NULL OR exact_mismatches >= 0),
+    max_abs_err       REAL CHECK (max_abs_err IS NULL OR max_abs_err >= 0.0),
+    rmse              REAL CHECK (rmse IS NULL OR rmse >= 0.0),
+    psnr_db           REAL,
+    stripe_psnr_db    REAL,
+    fc_rms            REAL CHECK (fc_rms IS NULL OR fc_rms >= 0.0),
+    de00_mean         REAL CHECK (de00_mean IS NULL OR de00_mean >= 0.0),
+    de00_max          REAL CHECK (de00_max IS NULL OR de00_max >= 0.0),
+    hl_rmse           REAL CHECK (hl_rmse IS NULL OR hl_rmse >= 0.0),
+    notes             TEXT,
+    UNIQUE (run_id, host_env_sha256, category, workload_id, input_id, engine_id, threads),
+    CHECK (parity_status != 'unsupported' OR median_ns IS NULL)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_sota_results_cat_run
+    ON sota_results(category, run_id, workload_id, input_id);
+

@@ -288,6 +288,10 @@ pub struct BurstMergeOutput {
     pub capabilities: DecodeCapabilities,
     /// Row-major finite, non-negative linear CFA samples (`width * height`) in
     /// the reference frame's exposure scale (`> 1.0` preserves HDR highlights).
+    ///
+    /// Multi-frame merges (and `f32` inputs) clamp extreme outputs to `1.0e12`,
+    /// whereas a single-frame `u16` merge clamps overflowing linearized values
+    /// to `f32::MAX` to match `normalize_mosaic_rect_f32_into` bit-for-bit.
     pub samples: Vec<f32>,
     pub stats: BurstMergeStats,
 }

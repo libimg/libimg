@@ -17,8 +17,9 @@ use libimg_bench::runner::{RunOptions, execute_run};
 use libimg_bench::simulate::{
     SimulateFormat, SimulateOptions, render_simulation, render_target_catalog, run_simulation,
 };
+use libimg_bench::sota::{SotaRunOptions, execute_sota};
 use libimg_bench::worker::{exec_isolated_memory_trial_stdio, run_worker_stdio};
-use libimg_bench_schema::BenchTier;
+use libimg_bench_schema::{BenchTier, SotaCategory};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -57,6 +58,8 @@ enum TopCommand {
     Dashboard(DashboardArgs),
     /// Run offline analytical roofline, crossover, thread-scaling, and workgroup simulation
     Simulate(SimulateArgs),
+    /// Run unified M20 SOTA comparative benchmarks (codecs, JXL, 37-RAW, color science, wgpu, burst HDR)
+    Sota(SotaArgs),
     /// Headless stdio worker endpoint invoked over SSH
     Worker(WorkerArgs),
 }
@@ -71,6 +74,7 @@ enum BenchCommand {
     Run(RunArgs),
     Dashboard(DashboardArgs),
     Simulate(SimulateArgs),
+    Sota(SotaArgs),
     Worker(WorkerArgs),
 }
 
@@ -299,6 +303,58 @@ struct SimulateArgs {
 }
 
 #[derive(Args, Debug)]
+struct SotaArgs {
+    /// Declarative SOTA suite TOML (`configs/bench/suites/m20_sota.toml`)
+    #[arg(long, default_value = "configs/bench/suites/m20_sota.toml")]
+    config: PathBuf,
+    /// Materialized corpus cache directory (from `libimg-bench procure --slice all`)
+    #[arg(long, default_value = "data/corpus_cache")]
+    cache_dir: PathBuf,
+    /// Comma-separated categories (`codecs,jxl,raw,color_science,wgpu_tiled,burst_hdr`; default: all 6)
+    #[arg(long, value_delimiter = ',')]
+    categories: Vec<String>,
+    /// Optional explicit run_id (so companion external black-box JSONL shares one run)
+    #[arg(long)]
+    run_id: Option<String>,
+    /// Optional explicit git_sha override (defaults to `git rev-parse --short=12 HEAD`)
+    #[arg(long)]
+    git_sha: Option<String>,
+    /// Optional existing HostEnvSpec / DoctorReport / BenchRecord JSON to reuse exact `host_env_sha256`
+    #[arg(long)]
+    host_env_json: Option<PathBuf>,
+    /// Optional path to black-box `djxl` binary (falls back to PATH lookup)
+    #[arg(long)]
+    djxl: Option<PathBuf>,
+    /// Optional path to black-box `cjxl` binary (falls back to PATH lookup)
+    #[arg(long)]
+    cjxl: Option<PathBuf>,
+    /// Optional directory to export deterministic synthetic color-science DNG charts & ground truth
+    #[arg(long)]
+    export_charts_dir: Option<PathBuf>,
+    /// Output JSONL path for validated BenchRecord (`HostEnv`, `Run`, `SotaResult`) telemetry
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional SQLite telemetry database to ingest results into atomically
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Override timed runs across all selected categories (also disables min_sample_ms)
+    #[arg(long)]
+    runs: Option<u32>,
+    /// Override warmup iterations across all selected categories
+    #[arg(long)]
+    warmup: Option<u32>,
+    /// Override multi-threaded worker count (default from config, 8)
+    #[arg(long)]
+    mt_threads: Option<u32>,
+    /// Skip `real_*` corpus assets and large 3 MP burst (fast offline synthetic smoke)
+    #[arg(long)]
+    skip_real_assets: bool,
+    /// Optional run provenance notes stored in `runs.notes`
+    #[arg(long)]
+    notes: Option<String>,
+}
+
+#[derive(Args, Debug)]
 struct WorkerArgs {
     /// Run newline-delimited JSONL WorkerRequest/WorkerEvent protocol over stdin/stdout
     #[arg(long)]
@@ -336,6 +392,7 @@ fn run() -> Result<ExitCode> {
         TopCommand::Run(a) => BenchCommand::Run(a),
         TopCommand::Dashboard(a) => BenchCommand::Dashboard(a),
         TopCommand::Simulate(a) => BenchCommand::Simulate(a),
+        TopCommand::Sota(a) => BenchCommand::Sota(a),
         TopCommand::Worker(a) => BenchCommand::Worker(a),
     };
 
@@ -561,6 +618,36 @@ fn run() -> Result<ExitCode> {
                 render_simulation(&report, format)?
             };
             emit_output(&rendered, args.out.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        BenchCommand::Sota(args) => {
+            let categories = args
+                .categories
+                .iter()
+                .map(|s| {
+                    SotaCategory::from_id(s.trim())
+                        .with_context(|| format!("unsupported SOTA category '{s}'"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let summary = execute_sota(&SotaRunOptions {
+                config_path: args.config,
+                cache_dir: args.cache_dir,
+                categories,
+                run_id: args.run_id,
+                git_sha: args.git_sha,
+                host_env_json: args.host_env_json,
+                djxl_path: args.djxl,
+                cjxl_path: args.cjxl,
+                export_charts_dir: args.export_charts_dir,
+                out_path: args.out,
+                db_path: args.db,
+                runs_override: args.runs,
+                warmup_override: args.warmup,
+                mt_threads_override: args.mt_threads,
+                skip_real_assets: args.skip_real_assets,
+                notes: args.notes,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(ExitCode::SUCCESS)
         }
         BenchCommand::Worker(args) => {

@@ -52,6 +52,7 @@ fn sample_host_env(wasm: bool) -> HostEnvSpec {
         smt_enabled: Some(false),
         stream_triad_gb_s: Some(180.5),
         rapl_available: Some(true),
+        target_capabilities: None,
     }
 }
 
@@ -297,6 +298,12 @@ fn sample_result(run_id: &str, trial: &TrialSpec, valid: bool, wasm: bool) -> Re
             butteraugli: Some(0.18),
             hdr_flip_mean: None,
             bpp: None,
+            psnr_db: None,
+            stripe_psnr_db: None,
+            fc_rms: None,
+            de00_mean: None,
+            hl_rmse: None,
+            output_sha256: None,
         },
         energy: Some(EnergyMetrics {
             pkg_uj: 4_200_000,
@@ -643,6 +650,7 @@ fn emits_all_eight_json_schemas_cleanly() {
         "libimg.bench.results.v1.schema.json",
         "libimg.bench.run.v1.schema.json",
         "libimg.bench.baselines.v1.schema.json",
+        "libimg.bench.sota.v1.schema.json",
     ] {
         let content = std::fs::read_to_string(dir.path().join(name)).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -724,4 +732,197 @@ fn host_env_float_roundtrip_preserves_canonical_sha256() {
             "float {bits:?} drifted across JSON roundtrip"
         );
     }
+}
+
+#[test]
+fn m20_additive_migration_target_caps_quality_and_sota_results() {
+    use libimg_bench_schema::{
+        AtomicIngestBatch, SotaCategory, SotaMethodology, SotaParityStatus, SotaResultSpec,
+        TargetCapabilitiesSpec,
+    };
+
+    // 1. Simulate a pre-M20 legacy v1 database (only the original DDL before sota_results).
+    let dir = TempDir::new().unwrap();
+    let legacy_path = dir.path().join("legacy.sqlite");
+    let marker = "-- Unified M20 SOTA comparative telemetry table";
+    let legacy_ddl = libimg_bench_schema::SQLITE_V1_DDL
+        .split(marker)
+        .next()
+        .expect("marker present");
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(legacy_ddl).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_utc, finished_at_utc, git_sha, suite_id, corpus_slice, schema_version, notes, raw_json)
+             VALUES ('run-legacy', '2026-12-24T00:00:00Z', '2026-12-24T00:01:00Z', 'deadbeef', 'legacy_v1', 'ci_fast', 'libimg.bench.v1', NULL, '{}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Read-only open does not migrate and cleanly reports missing table/column.
+    {
+        let ro = TelemetryDb::open_read_only(&legacy_path).unwrap();
+        assert!(!ro.has_table("sota_results").unwrap());
+        assert!(!ro.has_column("machines", "unified_memory").unwrap());
+        assert!(!ro.has_column("results", "psnr_db").unwrap());
+    }
+
+    // 2. Open RW twice (idempotent migration) and verify byte-identical sqlite_master vs fresh DB.
+    let mut db = TelemetryDb::open(&legacy_path).unwrap();
+    db.migrate().unwrap();
+    let fresh = TelemetryDb::open_in_memory().unwrap();
+    let dump_schema = |d: &TelemetryDb| -> Vec<(String, String, String)> {
+        let mut stmt = d
+            .connection()
+            .prepare(
+                "SELECT type, name, sql FROM sqlite_master
+                 WHERE type IN ('table', 'view', 'index') AND name NOT LIKE 'sqlite_%'
+                 ORDER BY type, name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(dump_schema(&db), dump_schema(&fresh));
+    assert_eq!(db.table_row_count("runs").unwrap(), 1);
+
+    // 3. Optional fields omitted when None (canonical JSON unchanged for legacy specs).
+    let plain_host = sample_host_env(false);
+    let plain_json = serde_json::to_string(&plain_host).unwrap();
+    assert!(!plain_json.contains("target_capabilities"));
+
+    // 4. Ingest Apple Silicon TargetCapabilities/UnifiedMemory + color-science quality + SOTA rows.
+    let mut apple_host = sample_host_env(false);
+    apple_host.machine_id = "macos-aarch64-test".to_string();
+    apple_host.os = "macos".to_string();
+    apple_host.arch = "aarch64".to_string();
+    apple_host.cpu_model = "Apple M4 Max".to_string();
+    apple_host.target_capabilities = Some(TargetCapabilitiesSpec {
+        simd_level: "neon".to_string(),
+        vector_lanes_f32: 4,
+        performance_cores: 12,
+        efficiency_cores: 4,
+        cacheline_bytes: 128,
+        unified_memory: true,
+        unified_memory_bytes: Some(64 * 1024 * 1024 * 1024),
+        memory_architecture: Some("unified".to_string()),
+        is_apple_gpu: true,
+        gpu_core_count: Some(40),
+        gpu_dynamic_caching: Some(true),
+        gpu_mappable_primary_buffers: Some(true),
+        gpu_max_buffer_bytes: Some(16 * 1024 * 1024 * 1024),
+        gpu_max_workgroup_storage_bytes: Some(32_768),
+        isa_flags: vec![
+            "neon".to_string(),
+            "fp16".to_string(),
+            "dotprod".to_string(),
+        ],
+    });
+    let host_sha = apple_host.canonical_sha256().unwrap();
+
+    let run = RunMetadata {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        run_id: "run-m20-sota".to_string(),
+        started_at_utc: "2026-12-28T19:00:00Z".to_string(),
+        finished_at_utc: Some("2026-12-28T19:05:00Z".to_string()),
+        git_sha: "43aab81fbed4".to_string(),
+        suite_id: "m20_sota_v1".to_string(),
+        corpus_slice: CorpusSlice::Full,
+        notes: None,
+    };
+    let sota = SotaResultSpec {
+        schema_version: SCHEMA_VERSION_V1.to_string(),
+        run_id: run.run_id.clone(),
+        host_env_sha256: host_sha.clone(),
+        recorded_at_utc: "2026-12-28T19:01:00Z".to_string(),
+        category: SotaCategory::ColorScience,
+        workload_id: "demosaic_bayer_512".to_string(),
+        input_id: "synth_bayer_512".to_string(),
+        format_family: "dng".to_string(),
+        format_variant: "rggb_14bit".to_string(),
+        vendor: None,
+        width: 512,
+        height: 512,
+        frames: 1,
+        input_bytes: 524_288,
+        input_sha256: Some("a".repeat(64)),
+        engine_id: "libimg-amaze-simd".to_string(),
+        engine_label: "libimg AMaZE (SIMD)".to_string(),
+        engine_version: "0.1.0".to_string(),
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+        runs: 5,
+        median_ns: Some(16_750_000),
+        min_ns: Some(16_500_000),
+        mad_ns: Some(120_000),
+        cpu_time_ns: Some(16_700_000),
+        src_mp_s: Some(15.65),
+        peak_rss_bytes: None,
+        peak_vram_bytes: None,
+        vram_cap_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        tile_count: None,
+        tile_inner_px: None,
+        tile_halo_px: None,
+        seam_max_err: None,
+        wasm_raw_bytes: None,
+        wasm_brotli_bytes: None,
+        wasm_cap_bytes: None,
+        cases_passed: None,
+        parity_status: SotaParityStatus::Verified,
+        output_sha256: Some("b".repeat(64)),
+        exact_mismatches: None,
+        max_abs_err: None,
+        rmse: Some(0.005),
+        psnr_db: Some(46.07),
+        stripe_psnr_db: Some(45.48),
+        fc_rms: Some(0.00582),
+        de00_mean: Some(0.009),
+        de00_max: Some(0.025),
+        hl_rmse: Some(0.0096),
+        notes: Some("synthetic chart".to_string()),
+    };
+    let mut bad_unsup = sota.clone();
+    bad_unsup.parity_status = SotaParityStatus::Unsupported;
+    assert!(bad_unsup.validate().is_err());
+    bad_unsup.median_ns = None;
+    bad_unsup.runs = 0;
+    bad_unsup.engine_id = "ext-unsup".to_string();
+    assert!(bad_unsup.validate().is_ok());
+
+    let mut bad_nan = sota.clone();
+    bad_nan.psnr_db = Some(f64::NAN);
+    assert!(bad_nan.validate().is_err());
+
+    db.ingest_atomic(&AtomicIngestBatch {
+        hosts: &[apple_host],
+        binaries: &[],
+        inputs: &[],
+        tests: &[],
+        runs: &[run],
+        trials: &[],
+        results: &[],
+        sota_results: &[sota, bad_unsup],
+    })
+    .unwrap();
+
+    assert_eq!(db.table_row_count("sota_results").unwrap(), 2);
+    assert_eq!(db.view_row_count("v_sota_latest").unwrap(), 2);
+    let (um, p_cores, e_cores, is_apple): (i64, i64, i64, i64) = db
+        .connection()
+        .query_row(
+            "SELECT unified_memory, performance_cores, efficiency_cores, is_apple_gpu
+             FROM machines WHERE host_env_sha256 = ?1",
+            [&host_sha],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((um, p_cores, e_cores, is_apple), (1, 12, 4, 1));
+    db.vacuum().unwrap();
 }

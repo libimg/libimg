@@ -931,3 +931,91 @@ fn cli_dashboard_exports_bundle_without_serve() {
     assert!(out_dir.join("data.json").is_file());
     assert!(out_dir.join("index.html").is_file());
 }
+
+#[test]
+fn cli_sota_smoke_ingests_idempotently_and_exports_dashboard() {
+    let root = repo_root();
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("sota_smoke.sqlite");
+    let jsonl_path = tmp.path().join("sota_smoke.jsonl");
+    let out_dir = tmp.path().join("dash");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_libimg-bench"))
+        .args([
+            "sota",
+            "--config",
+            root.join("configs/bench/suites/m20_sota.toml")
+                .to_str()
+                .unwrap(),
+            "--cache-dir",
+            tmp.path().to_str().unwrap(),
+            "--categories",
+            "burst_hdr",
+            "--run-id",
+            "run-sota-smoke-1",
+            "--git-sha",
+            "0123456789ab",
+            "--runs",
+            "1",
+            "--warmup",
+            "0",
+            "--skip-real-assets",
+            "--out",
+            jsonl_path.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(status.success(), "libimg-bench sota burst_hdr smoke failed");
+    assert!(jsonl_path.is_file());
+    assert!(db_path.is_file());
+
+    // Re-ingesting the same JSONL must be idempotent (no duplicate sota_results rows).
+    let summary_first = export_dashboard_bundle(&DashboardExportOptions {
+        db_path: db_path.clone(),
+        out_dir: out_dir.clone(),
+    })
+    .unwrap();
+    assert!(summary_first.sota_row_count >= 5);
+
+    let reingest = Command::new(env!("CARGO_BIN_EXE_libimg-bench"))
+        .args([
+            "ingest",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--in",
+            jsonl_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(reingest.success(), "idempotent sota re-ingest failed");
+
+    let payload = libimg_bench::dashboard::build_dashboard_payload(&db_path).unwrap();
+    assert_eq!(payload.sota_results.len(), summary_first.sota_row_count);
+    assert_eq!(
+        payload.overview.sota_row_count,
+        summary_first.sota_row_count
+    );
+    assert_eq!(payload.overview.sota_category_count, 1);
+    assert_eq!(
+        payload.overview.latest_sota_run_id.as_deref(),
+        Some("run-sota-smoke-1")
+    );
+    assert_eq!(
+        payload.sota_facets.categories,
+        vec!["burst_hdr".to_string()]
+    );
+    assert!(payload.sota_results.iter().all(|r| {
+        r.memory_architecture.is_some()
+            && r.unified_memory.is_some()
+            && r.psnr_db.is_some_and(f64::is_finite)
+            && r.median_ns.is_some_and(|ns| ns > 0)
+    }));
+
+    let html = fs::read_to_string(out_dir.join("index.html")).unwrap();
+    for route in ["#/leaderboard", "#/color", "#/wasm"] {
+        assert!(html.contains(route), "missing nav route {route}");
+    }
+}

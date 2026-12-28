@@ -415,6 +415,35 @@ pub struct WasmHostSpec {
     pub webgpu_adapter: Option<String>,
 }
 
+/// Optional runtime-probed hardware capability snapshot (including Apple Silicon
+/// P/E-core topology, ISA flags, and unified-memory GPU attributes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetCapabilitiesSpec {
+    pub simd_level: String,
+    pub vector_lanes_f32: u32,
+    pub performance_cores: u32,
+    pub efficiency_cores: u32,
+    pub cacheline_bytes: u32,
+    pub unified_memory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_architecture: Option<String>,
+    pub is_apple_gpu: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_core_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_dynamic_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_mappable_primary_buffers: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_max_buffer_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_max_workgroup_storage_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isa_flags: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HostEnvSpec {
     pub schema_version: String,
@@ -445,6 +474,8 @@ pub struct HostEnvSpec {
     pub stream_triad_gb_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rapl_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_capabilities: Option<TargetCapabilitiesSpec>,
 }
 
 impl HostEnvSpec {
@@ -460,6 +491,15 @@ impl HostEnvSpec {
                 field: "host_env".to_string(),
                 message: "core counts and ram_bytes must be > 0".to_string(),
             });
+        }
+        if let Some(tc) = &self.target_capabilities {
+            require_non_empty(&tc.simd_level, "host_env.target_capabilities.simd_level")?;
+            if tc.vector_lanes_f32 == 0 || tc.cacheline_bytes == 0 {
+                return Err(SchemaError::Validation {
+                    field: "host_env.target_capabilities".to_string(),
+                    message: "vector_lanes_f32 and cacheline_bytes must be > 0".to_string(),
+                });
+            }
         }
         Ok(())
     }
@@ -1208,6 +1248,18 @@ pub struct FidelityMetrics {
     pub butteraugli: Option<f64>,
     pub hdr_flip_mean: Option<f64>,
     pub bpp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psnr_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe_psnr_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_rms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub de00_mean: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1339,6 +1391,17 @@ impl ResultsSpec {
             "results.fidelity.hdr_flip_mean",
         )?;
         check_opt_finite(self.fidelity.bpp, "results.fidelity.bpp")?;
+        check_opt_finite(self.fidelity.psnr_db, "results.fidelity.psnr_db")?;
+        check_opt_finite(
+            self.fidelity.stripe_psnr_db,
+            "results.fidelity.stripe_psnr_db",
+        )?;
+        check_opt_finite(self.fidelity.fc_rms, "results.fidelity.fc_rms")?;
+        check_opt_finite(self.fidelity.de00_mean, "results.fidelity.de00_mean")?;
+        check_opt_finite(self.fidelity.hl_rmse, "results.fidelity.hl_rmse")?;
+        if let Some(sha) = &self.fidelity.output_sha256 {
+            require_sha256_hex(sha, "results.fidelity.output_sha256")?;
+        }
         if let Some(e) = &self.energy {
             check_finite(e.edp_j_s, "results.energy.edp_j_s")?;
         }
@@ -1413,6 +1476,284 @@ impl ResultsSpec {
                     reason: "temp_drift_ok is false".to_string(),
                 });
             }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 9. Unified SOTA Benchmark Record (sota_results)
+// ============================================================================
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SotaCategory {
+    Codecs,
+    Jxl,
+    Raw,
+    ColorScience,
+    WgpuTiled,
+    BurstHdr,
+    WasmBundle,
+    WasmSimd128,
+}
+
+impl SotaCategory {
+    pub const ALL: [Self; 8] = [
+        Self::Codecs,
+        Self::Jxl,
+        Self::Raw,
+        Self::ColorScience,
+        Self::WgpuTiled,
+        Self::BurstHdr,
+        Self::WasmBundle,
+        Self::WasmSimd128,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codecs => "codecs",
+            Self::Jxl => "jxl",
+            Self::Raw => "raw",
+            Self::ColorScience => "color_science",
+            Self::WgpuTiled => "wgpu_tiled",
+            Self::BurstHdr => "burst_hdr",
+            Self::WasmBundle => "wasm_bundle",
+            Self::WasmSimd128 => "wasm_simd128",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "codecs" => Some(Self::Codecs),
+            "jxl" => Some(Self::Jxl),
+            "raw" => Some(Self::Raw),
+            "color_science" => Some(Self::ColorScience),
+            "wgpu_tiled" => Some(Self::WgpuTiled),
+            "burst_hdr" => Some(Self::BurstHdr),
+            "wasm_bundle" => Some(Self::WasmBundle),
+            "wasm_simd128" => Some(Self::WasmSimd128),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SotaParityStatus {
+    BitExact,
+    WithinTol,
+    Verified,
+    Reference,
+    Unsupported,
+}
+
+impl SotaParityStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BitExact => "bit_exact",
+            Self::WithinTol => "within_tol",
+            Self::Verified => "verified",
+            Self::Reference => "reference",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SotaMethodology {
+    InProcess,
+    CliSubprocess,
+    WgpuCompute,
+    V8Wasm,
+    ArtifactSize,
+}
+
+impl SotaMethodology {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProcess => "in_process",
+            Self::CliSubprocess => "cli_subprocess",
+            Self::WgpuCompute => "wgpu_compute",
+            Self::V8Wasm => "v8_wasm",
+            Self::ArtifactSize => "artifact_size",
+        }
+    }
+}
+
+/// Compact, normalized comparative SOTA benchmark observation stored in
+/// `sota_results` and keyed to a real `runs(run_id)` and `machines(host_env_sha256)`.
+///
+/// Kept separate from `results` so external black-box CLI/C-library baselines,
+/// unsupported-format rows, tiled GPU `auto_lateral_ca` stats readbacks, and
+/// WASM kernel/bundle metrics never distort the declarative H1–H11 gates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SotaResultSpec {
+    pub schema_version: String,
+    pub run_id: String,
+    pub host_env_sha256: String,
+    pub recorded_at_utc: String,
+    pub category: SotaCategory,
+    pub workload_id: String,
+    pub input_id: String,
+    pub format_family: String,
+    pub format_variant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub input_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<String>,
+    pub engine_id: String,
+    pub engine_label: String,
+    pub engine_version: String,
+    pub is_libimg: bool,
+    pub unsafe_tier: UnsafeTier,
+    pub methodology: SotaMethodology,
+    pub threads: u32,
+    pub runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mad_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_mp_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_cap_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2d_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d2h_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_inner_px: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_halo_px: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_max_err: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_raw_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_brotli_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_cap_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases_passed: Option<u32>,
+    pub parity_status: SotaParityStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_mismatches: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_abs_err: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psnr_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe_psnr_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_rms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub de00_mean: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub de00_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+impl SotaResultSpec {
+    pub fn validate(&self) -> Result<()> {
+        require_schema_version(&self.schema_version)?;
+        require_non_empty(&self.run_id, "sota.run_id")?;
+        require_sha256_hex(&self.host_env_sha256, "sota.host_env_sha256")?;
+        require_non_empty(&self.recorded_at_utc, "sota.recorded_at_utc")?;
+        require_non_empty(&self.workload_id, "sota.workload_id")?;
+        require_non_empty(&self.input_id, "sota.input_id")?;
+        require_non_empty(&self.format_family, "sota.format_family")?;
+        require_non_empty(&self.format_variant, "sota.format_variant")?;
+        require_non_empty(&self.engine_id, "sota.engine_id")?;
+        require_non_empty(&self.engine_label, "sota.engine_label")?;
+        require_non_empty(&self.engine_version, "sota.engine_version")?;
+        if self.frames == 0 || self.threads == 0 {
+            return Err(SchemaError::Validation {
+                field: "sota".to_string(),
+                message: "frames and threads must be >= 1".to_string(),
+            });
+        }
+        if let Some(sha) = &self.input_sha256 {
+            require_sha256_hex(sha, "sota.input_sha256")?;
+        }
+        if let Some(sha) = &self.output_sha256 {
+            require_sha256_hex(sha, "sota.output_sha256")?;
+        }
+        for (val, field) in [
+            (self.src_mp_s, "sota.src_mp_s"),
+            (self.seam_max_err, "sota.seam_max_err"),
+            (self.max_abs_err, "sota.max_abs_err"),
+            (self.rmse, "sota.rmse"),
+            (self.psnr_db, "sota.psnr_db"),
+            (self.stripe_psnr_db, "sota.stripe_psnr_db"),
+            (self.fc_rms, "sota.fc_rms"),
+            (self.de00_mean, "sota.de00_mean"),
+            (self.de00_max, "sota.de00_max"),
+            (self.hl_rmse, "sota.hl_rmse"),
+        ] {
+            check_opt_finite(val, field)?;
+        }
+        for (val, field) in [
+            (self.src_mp_s, "sota.src_mp_s"),
+            (self.seam_max_err, "sota.seam_max_err"),
+            (self.max_abs_err, "sota.max_abs_err"),
+            (self.rmse, "sota.rmse"),
+            (self.fc_rms, "sota.fc_rms"),
+            (self.de00_mean, "sota.de00_mean"),
+            (self.de00_max, "sota.de00_max"),
+            (self.hl_rmse, "sota.hl_rmse"),
+        ] {
+            if val.is_some_and(|v| v < 0.0) {
+                return Err(SchemaError::Validation {
+                    field: field.to_string(),
+                    message: "must be >= 0.0".to_string(),
+                });
+            }
+        }
+        if self.parity_status == SotaParityStatus::Unsupported {
+            if self.median_ns.is_some() {
+                return Err(SchemaError::Validation {
+                    field: "sota.median_ns".to_string(),
+                    message: "unsupported rows must omit median_ns".to_string(),
+                });
+            }
+        } else if self.methodology == SotaMethodology::ArtifactSize {
+            if self.wasm_raw_bytes.is_none() || self.wasm_brotli_bytes.is_none() {
+                return Err(SchemaError::Validation {
+                    field: "sota.wasm_brotli_bytes".to_string(),
+                    message: "artifact_size rows require wasm_raw_bytes and wasm_brotli_bytes"
+                        .to_string(),
+                });
+            }
+        } else if self.median_ns.is_none() || self.runs == 0 {
+            return Err(SchemaError::Validation {
+                field: "sota.median_ns".to_string(),
+                message: "timed SOTA rows require runs >= 1 and median_ns".to_string(),
+            });
         }
         Ok(())
     }

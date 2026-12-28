@@ -15,10 +15,10 @@ pub use types::{
     GpuDeviceSpec, GpuTimingMetrics, HostEnvSpec, InputSpec, LinkedDepSpec, MaskKind, MaskSpec,
     MaskTopology, MathContract, MemoryMetrics, MultiRepMetrics, MultiRepRegime, MultiRepSpec,
     OperationKind, OperationSpec, OracleClass, OracleSpec, ResourceBudget, ResultsSpec,
-    RunMetadata, SCHEMA_VERSION_V1, SanitizerMode, ServingTimingMetrics, SizeClass,
-    SparseMaskMetrics, TestSpec, ThroughputMetrics, TimingMetrics, TransportMetrics,
-    TransportProfile, TransportSpec, TrialSpec, UnsafeTier, WasmArtifactSpec, WasmFeaturesProfile,
-    WasmHostSpec, WasmTimingMetrics,
+    RunMetadata, SCHEMA_VERSION_V1, SanitizerMode, ServingTimingMetrics, SizeClass, SotaCategory,
+    SotaMethodology, SotaParityStatus, SotaResultSpec, SparseMaskMetrics, TargetCapabilitiesSpec,
+    TestSpec, ThroughputMetrics, TimingMetrics, TransportMetrics, TransportProfile, TransportSpec,
+    TrialSpec, UnsafeTier, WasmArtifactSpec, WasmFeaturesProfile, WasmHostSpec, WasmTimingMetrics,
 };
 
 use schemars::schema_for;
@@ -58,6 +58,10 @@ pub fn schema_documents() -> Result<Vec<(&'static str, serde_json::Value)>> {
         (
             "libimg.bench.baselines.v1.schema.json",
             serde_json::to_value(schema_for!(BaselineManifest))?,
+        ),
+        (
+            "libimg.bench.sota.v1.schema.json",
+            serde_json::to_value(schema_for!(SotaResultSpec))?,
         ),
     ])
 }

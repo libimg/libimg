@@ -1,7 +1,8 @@
 use crate::procure::{BaselineRecipeFile, validate_ssh_target};
 use anyhow::{Context, Result, bail};
 use libimg_bench_schema::{
-    BaselineManifest, GpuDeviceSpec, HostEnvSpec, SCHEMA_VERSION_V1, WasmHostSpec,
+    BaselineManifest, GpuDeviceSpec, HostEnvSpec, SCHEMA_VERSION_V1, TargetCapabilitiesSpec,
+    WasmHostSpec,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,6 +16,120 @@ use std::time::Instant;
 
 pub const DEFAULT_BUNDLE_PREFIX: &str = "/opt/libimg-bench";
 pub const HOST_MAP_ENV_VAR: &str = "LIBIMG_HOST_MAP";
+
+/// Convert runtime-probed [`libimg::TargetCapabilities`] (plus optional probed
+/// GPU device info) into a serializable [`TargetCapabilitiesSpec`] for SQLite
+/// telemetry (including Apple Silicon P/E-core topology and unified memory).
+pub fn target_capabilities_to_spec(
+    caps: &libimg::TargetCapabilities,
+    gpu_hint: Option<&GpuDeviceSpec>,
+    ram_bytes: u64,
+) -> TargetCapabilitiesSpec {
+    let mut isa_flags = Vec::new();
+    for (flag, name) in [
+        (caps.isa.sse42, "sse4.2"),
+        (caps.isa.avx2, "avx2"),
+        (caps.isa.fma, "fma"),
+        (caps.isa.f16c, "f16c"),
+        (caps.isa.avx512f, "avx512f"),
+        (caps.isa.neon, "neon"),
+        (caps.isa.fp16, "fp16"),
+        (caps.isa.dotprod, "dotprod"),
+        (caps.isa.i8mm, "i8mm"),
+        (caps.isa.sme, "sme"),
+        (caps.isa.crc, "crc"),
+        (caps.isa.sve2, "sve2"),
+        (caps.isa.wasm_simd128, "wasm_simd128"),
+    ] {
+        if flag {
+            isa_flags.push(name.to_string());
+        }
+    }
+    let simd_level = match caps.cpu.level {
+        libimg::SimdLevel::Scalar => "scalar",
+        libimg::SimdLevel::Sse42 => "sse42",
+        libimg::SimdLevel::Avx2Fma => "avx2_fma",
+        libimg::SimdLevel::Avx512 => "avx512",
+        libimg::SimdLevel::Neon => "neon",
+        libimg::SimdLevel::Sve2 => "sve2",
+        libimg::SimdLevel::WasmSimd128 => "wasm_simd128",
+        libimg::SimdLevel::Rvv => "rvv",
+    }
+    .to_string();
+
+    let (unified_memory, unified_memory_bytes, memory_architecture, is_apple_gpu) =
+        if let Some(g) = &caps.gpu {
+            let arch_str = match g.memory_architecture {
+                libimg::MemoryArchitecture::Unified => "unified",
+                libimg::MemoryArchitecture::Discrete => "discrete",
+                libimg::MemoryArchitecture::Software => "software",
+            };
+            let is_unified = g.memory_architecture == libimg::MemoryArchitecture::Unified;
+            let um_bytes = g.unified_memory_bytes.or_else(|| {
+                is_unified.then(|| caps.topology.system_memory_bytes.unwrap_or(ram_bytes))
+            });
+            (
+                is_unified,
+                um_bytes,
+                Some(arch_str.to_string()),
+                g.is_apple_gpu,
+            )
+        } else if let Some(h) = gpu_hint {
+            let is_apple =
+                h.vendor.eq_ignore_ascii_case("apple") || h.backend.eq_ignore_ascii_case("metal");
+            let is_sw = h.adapter.to_ascii_lowercase().contains("llvmpipe")
+                || h.adapter.to_ascii_lowercase().contains("lavapipe");
+            let arch_str = if h.unified_memory {
+                "unified"
+            } else if is_sw {
+                "software"
+            } else {
+                "discrete"
+            };
+            (
+                h.unified_memory,
+                h.unified_memory.then_some(ram_bytes),
+                Some(arch_str.to_string()),
+                is_apple,
+            )
+        } else {
+            let is_apple_silicon = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+            (
+                is_apple_silicon,
+                is_apple_silicon.then_some(ram_bytes),
+                is_apple_silicon.then(|| "unified".to_string()),
+                is_apple_silicon,
+            )
+        };
+
+    TargetCapabilitiesSpec {
+        simd_level,
+        vector_lanes_f32: u32::try_from(caps.cpu.vector_lanes_f32).unwrap_or(1).max(1),
+        performance_cores: u32::try_from(caps.topology.performance_cores).unwrap_or(u32::MAX),
+        efficiency_cores: u32::try_from(caps.topology.efficiency_cores).unwrap_or(u32::MAX),
+        cacheline_bytes: u32::try_from(caps.topology.cacheline_bytes)
+            .unwrap_or(64)
+            .max(1),
+        unified_memory,
+        unified_memory_bytes,
+        memory_architecture,
+        is_apple_gpu,
+        gpu_core_count: caps.gpu.and_then(|g| g.core_count),
+        gpu_dynamic_caching: caps.gpu.map(|g| g.supports_dynamic_caching),
+        gpu_mappable_primary_buffers: caps.gpu.map(|g| g.supports_mappable_primary_buffers),
+        gpu_max_buffer_bytes: caps.gpu.and_then(|g| g.max_buffer_bytes),
+        gpu_max_workgroup_storage_bytes: caps.gpu.map(|g| g.max_workgroup_storage_bytes),
+        isa_flags,
+    }
+}
+
+pub fn probe_local_target_capabilities(
+    gpu_hint: Option<&GpuDeviceSpec>,
+    ram_bytes: u64,
+) -> TargetCapabilitiesSpec {
+    let caps = libimg::TargetCapabilities::detect();
+    target_capabilities_to_spec(&caps, gpu_hint, ram_bytes)
+}
 
 pub fn sanitize_machine_id(raw_host: &str, os: &str, arch: &str) -> String {
     let os_tok = sanitize_label_token(os, "unknown");
@@ -454,6 +569,10 @@ pub fn probe_local_host(opts: &DoctorOptions) -> Result<DoctorReport> {
     let bundle_tools = probe_bundle_prefix(&opts.bundle_prefix);
 
     let calibration = run_calibration(opts.calibration, cpu_parsed.logical_cores);
+    let target_capabilities = Some(probe_local_target_capabilities(
+        gpu.as_ref(),
+        ram_bytes.max(1),
+    ));
 
     let host_env = HostEnvSpec {
         schema_version: SCHEMA_VERSION_V1.to_string(),
@@ -478,6 +597,7 @@ pub fn probe_local_host(opts: &DoctorOptions) -> Result<DoctorReport> {
         smt_enabled,
         stream_triad_gb_s: calibration.triad_mt_gb_s.or(calibration.triad_1t_gb_s),
         rapl_available,
+        target_capabilities,
     };
     let host_env_sha256 = host_env.canonical_sha256()?;
 
@@ -799,6 +919,7 @@ fn parse_remote_probe_output_with_raw(target: &str, raw: &str) -> Result<(Doctor
         smt_enabled,
         stream_triad_gb_s: None,
         rapl_available,
+        target_capabilities: None,
     };
     let host_env_sha256 = host_env.canonical_sha256()?;
     let warnings = build_warnings(

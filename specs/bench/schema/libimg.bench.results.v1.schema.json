@@ -95,6 +95,13 @@
             "null"
           ]
         },
+        "de00_mean": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "de00_p95": {
           "format": "double",
           "type": [
@@ -110,7 +117,21 @@
             "null"
           ]
         },
+        "fc_rms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "hdr_flip_mean": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "hl_rmse": {
           "format": "double",
           "type": [
             "number",
@@ -127,8 +148,21 @@
         "oracle_class": {
           "$ref": "#/$defs/OracleClass"
         },
+        "output_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "passed": {
           "type": "boolean"
+        },
+        "psnr_db": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "rmse": {
           "format": "double",
@@ -138,6 +172,13 @@
           ]
         },
         "ssimulacra2": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "stripe_psnr_db": {
           "format": "double",
           "type": [
             "number",

@@ -1,0 +1,384 @@
+{
+  "$defs": {
+    "SotaCategory": {
+      "enum": [
+        "codecs",
+        "jxl",
+        "raw",
+        "color_science",
+        "wgpu_tiled",
+        "burst_hdr",
+        "wasm_bundle",
+        "wasm_simd128"
+      ],
+      "type": "string"
+    },
+    "SotaMethodology": {
+      "enum": [
+        "in_process",
+        "cli_subprocess",
+        "wgpu_compute",
+        "v8_wasm",
+        "artifact_size"
+      ],
+      "type": "string"
+    },
+    "SotaParityStatus": {
+      "enum": [
+        "bit_exact",
+        "within_tol",
+        "verified",
+        "reference",
+        "unsupported"
+      ],
+      "type": "string"
+    },
+    "UnsafeTier": {
+      "enum": [
+        "forbid_unsafe",
+        "isolated_simd_asm",
+        "ipc_sandboxed",
+        "native_c_cpp"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Compact, normalized comparative SOTA benchmark observation stored in\n`sota_results` and keyed to a real `runs(run_id)` and `machines(host_env_sha256)`.\n\nKept separate from `results` so external black-box CLI/C-library baselines,\nunsupported-format rows, tiled GPU `auto_lateral_ca` stats readbacks, and\nWASM kernel/bundle metrics never distort the declarative H1–H11 gates.",
+  "properties": {
+    "cases_passed": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "category": {
+      "$ref": "#/$defs/SotaCategory"
+    },
+    "cpu_time_ns": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "d2h_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "de00_max": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "de00_mean": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "engine_id": {
+      "type": "string"
+    },
+    "engine_label": {
+      "type": "string"
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "exact_mismatches": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "fc_rms": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "format_family": {
+      "type": "string"
+    },
+    "format_variant": {
+      "type": "string"
+    },
+    "frames": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "h2d_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "height": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "hl_rmse": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "host_env_sha256": {
+      "type": "string"
+    },
+    "input_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "input_id": {
+      "type": "string"
+    },
+    "input_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "is_libimg": {
+      "type": "boolean"
+    },
+    "mad_ns": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "max_abs_err": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "median_ns": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "methodology": {
+      "$ref": "#/$defs/SotaMethodology"
+    },
+    "min_ns": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "output_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "parity_status": {
+      "$ref": "#/$defs/SotaParityStatus"
+    },
+    "peak_rss_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "peak_vram_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "psnr_db": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "recorded_at_utc": {
+      "type": "string"
+    },
+    "rmse": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "runs": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "seam_max_err": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "src_mp_s": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "stripe_psnr_db": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "threads": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tile_count": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "tile_halo_px": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "tile_inner_px": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "unsafe_tier": {
+      "$ref": "#/$defs/UnsafeTier"
+    },
+    "vendor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "vram_cap_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "wasm_brotli_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "wasm_cap_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "wasm_raw_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "width": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "workload_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_id",
+    "host_env_sha256",
+    "recorded_at_utc",
+    "category",
+    "workload_id",
+    "input_id",
+    "format_family",
+    "format_variant",
+    "width",
+    "height",
+    "frames",
+    "input_bytes",
+    "engine_id",
+    "engine_label",
+    "engine_version",
+    "is_libimg",
+    "unsafe_tier",
+    "methodology",
+    "threads",
+    "runs",
+    "parity_status"
+  ],
+  "title": "SotaResultSpec",
+  "type": "object"
+}

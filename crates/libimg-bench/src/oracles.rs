@@ -137,6 +137,12 @@ pub fn evaluate_oracle(
             butteraugli: None,
             hdr_flip_mean: None,
             bpp,
+            psnr_db: None,
+            stripe_psnr_db: None,
+            fc_rms: None,
+            de00_mean: None,
+            hl_rmse: None,
+            output_sha256: None,
         });
     }
 
@@ -183,6 +189,12 @@ fn eval_class1(
         butteraugli: None,
         hdr_flip_mean: None,
         bpp,
+        psnr_db: None,
+        stripe_psnr_db: None,
+        fc_rms: None,
+        de00_mean: None,
+        hl_rmse: None,
+        output_sha256: Some(hex::encode(cand_sha)),
     })
 }
 
@@ -217,6 +229,12 @@ fn non_finite_failure(class: OracleClass, bpp: Option<f64>) -> FidelityMetrics {
         butteraugli: None,
         hdr_flip_mean: None,
         bpp,
+        psnr_db: None,
+        stripe_psnr_db: None,
+        fc_rms: None,
+        de00_mean: None,
+        hl_rmse: None,
+        output_sha256: None,
     }
 }
 
@@ -335,6 +353,11 @@ fn eval_class2(
         passed = false;
     }
 
+    let psnr_db = if rmse <= 1e-9 {
+        120.0
+    } else {
+        (-20.0 * rmse.log10()).min(120.0)
+    };
     Ok(FidelityMetrics {
         passed,
         oracle_class: OracleClass::Class2,
@@ -347,6 +370,12 @@ fn eval_class2(
         butteraugli: None,
         hdr_flip_mean: None,
         bpp,
+        psnr_db: psnr_db.is_finite().then_some(psnr_db),
+        stripe_psnr_db: None,
+        fc_rms: None,
+        de00_mean: None,
+        hl_rmse: None,
+        output_sha256: None,
     })
 }
 
@@ -401,6 +430,11 @@ fn eval_class3(
         passed = false;
     }
 
+    let de00_mean = if de00s.is_empty() {
+        0.0
+    } else {
+        de00s.iter().copied().sum::<f64>() / (de00s.len() as f64)
+    };
     Ok(FidelityMetrics {
         passed,
         oracle_class: OracleClass::Class3,
@@ -413,6 +447,12 @@ fn eval_class3(
         butteraugli: None,
         hdr_flip_mean: None,
         bpp,
+        psnr_db: None,
+        stripe_psnr_db: None,
+        fc_rms: None,
+        de00_mean: de00_mean.is_finite().then_some(de00_mean),
+        hl_rmse: None,
+        output_sha256: None,
     })
 }
 
@@ -478,6 +518,12 @@ fn eval_class4(
         butteraugli: None,
         hdr_flip_mean: None,
         bpp,
+        psnr_db: Some(psnr),
+        stripe_psnr_db: None,
+        fc_rms: None,
+        de00_mean: None,
+        hl_rmse: None,
+        output_sha256: None,
     })
 }
 
@@ -548,6 +594,12 @@ fn eval_class5(
         butteraugli: None,
         hdr_flip_mean: Some(log_rmse),
         bpp,
+        psnr_db: None,
+        stripe_psnr_db: None,
+        fc_rms: None,
+        de00_mean: None,
+        hl_rmse: None,
+        output_sha256: None,
     })
 }
 

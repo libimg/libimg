@@ -36,6 +36,8 @@ pub struct DashboardExportSummary {
     pub leaderboard_count: usize,
     pub safety_row_count: usize,
     pub hypothesis_gate_count: usize,
+    #[serde(default)]
+    pub sota_row_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +57,12 @@ pub struct DashboardOverview {
     pub gates_insufficient_data: usize,
     pub latest_run_id: Option<String>,
     pub latest_git_sha: Option<String>,
+    #[serde(default)]
+    pub sota_row_count: usize,
+    #[serde(default)]
+    pub sota_category_count: usize,
+    #[serde(default)]
+    pub latest_sota_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +183,120 @@ pub struct DashboardFacets {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardSotaRow {
+    pub sota_id: i64,
+    pub run_id: String,
+    pub git_sha: String,
+    pub suite_id: String,
+    pub host_env_sha256: String,
+    pub machine_id: String,
+    pub os: String,
+    pub arch: String,
+    pub cpu_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_apple_gpu: Option<bool>,
+    pub recorded_at_utc: String,
+    pub category: String,
+    pub workload_id: String,
+    pub input_id: String,
+    pub format_family: String,
+    pub format_variant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub input_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<String>,
+    pub engine_id: String,
+    pub engine_label: String,
+    pub engine_version: String,
+    pub is_libimg: bool,
+    pub unsafe_tier: String,
+    pub methodology: String,
+    pub threads: u32,
+    pub runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mad_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_mp_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_cap_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2d_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d2h_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_inner_px: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_halo_px: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_max_err: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_raw_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_brotli_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_cap_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases_passed: Option<u32>,
+    pub parity_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_mismatches: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_abs_err: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psnr_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe_psnr_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_rms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub de00_mean: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub de00_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardSotaFacets {
+    pub categories: Vec<String>,
+    pub formats: Vec<String>,
+    pub vendors: Vec<String>,
+    pub threads: Vec<u32>,
+    pub hosts: Vec<String>,
+    pub runs: Vec<String>,
+    pub commits: Vec<String>,
+    pub engines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DashboardPayload {
     pub schema_version: String,
     pub generated_at_utc: String,
@@ -195,6 +317,10 @@ pub struct DashboardPayload {
     pub safety_rows: Vec<SafetyRow>,
     pub hypothesis_gates: Vec<HypothesisGateResult>,
     pub facets: DashboardFacets,
+    #[serde(default)]
+    pub sota_results: Vec<DashboardSotaRow>,
+    #[serde(default)]
+    pub sota_facets: DashboardSotaFacets,
 }
 
 /// Open `--db` strictly read-only (`SQLITE_OPEN_READ_ONLY`, zero `-wal`/`-shm` sidecars) and build `DashboardPayload`.
@@ -231,6 +357,9 @@ pub fn build_dashboard_payload_from_db(
     let tests = query_tests(db)?;
     let trials = query_trials(db)?;
     let facets = collect_facets(&trials);
+    let sota_results = query_sota_results(db)?;
+    let sota_facets = collect_sota_facets(&sota_results);
+    let latest_sota_run_id = sota_results.last().map(|r| r.run_id.clone());
 
     let valid_for_ranking_count = trials.iter().filter(|t| t.valid_for_ranking).count();
     let safety_pass_count = report
@@ -277,6 +406,9 @@ pub fn build_dashboard_payload_from_db(
         gates_insufficient_data,
         latest_run_id: latest_run.map(|r| r.run_id.clone()),
         latest_git_sha: latest_run.map(|r| r.git_sha.clone()),
+        sota_row_count: sota_results.len(),
+        sota_category_count: sota_facets.categories.len(),
+        latest_sota_run_id,
     };
 
     Ok(DashboardPayload {
@@ -299,6 +431,8 @@ pub fn build_dashboard_payload_from_db(
         safety_rows: report.safety,
         hypothesis_gates: report.hypotheses,
         facets,
+        sota_results,
+        sota_facets,
     })
 }
 
@@ -566,6 +700,154 @@ fn collect_facets(trials: &[DashboardTrialRecord]) -> DashboardFacets {
     }
 }
 
+fn opt_u64(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<u64>> {
+    Ok(r.get::<_, Option<i64>>(idx)?
+        .and_then(|v| u64::try_from(v).ok()))
+}
+
+fn opt_u32(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<u32>> {
+    Ok(r.get::<_, Option<i64>>(idx)?
+        .and_then(|v| u32::try_from(v).ok()))
+}
+
+fn query_sota_results(db: &TelemetryDb) -> Result<Vec<DashboardSotaRow>> {
+    if !db.has_table("sota_results")? {
+        return Ok(Vec::new());
+    }
+    let has_um = db.has_column("machines", "unified_memory")?;
+    let machine_cols = if has_um {
+        "m.unified_memory, m.unified_memory_bytes, m.memory_architecture, m.is_apple_gpu"
+    } else {
+        "NULL, NULL, NULL, NULL"
+    };
+    let sql = format!(
+        "SELECT
+            s.sota_id, s.run_id, rn.git_sha, rn.suite_id, s.host_env_sha256,
+            m.machine_id, m.os, m.arch, m.cpu_model,
+            {machine_cols},
+            s.recorded_at_utc, s.category, s.workload_id, s.input_id,
+            s.format_family, s.format_variant, s.vendor,
+            s.width, s.height, s.frames, s.input_bytes, s.input_sha256,
+            s.engine_id, s.engine_label, s.engine_version, s.is_libimg,
+            s.unsafe_tier, s.methodology, s.threads, s.runs,
+            s.median_ns, s.min_ns, s.mad_ns, s.cpu_time_ns, s.src_mp_s,
+            s.peak_rss_bytes, s.peak_vram_bytes, s.vram_cap_bytes, s.h2d_bytes, s.d2h_bytes,
+            s.tile_count, s.tile_inner_px, s.tile_halo_px, s.seam_max_err,
+            s.wasm_raw_bytes, s.wasm_brotli_bytes, s.wasm_cap_bytes, s.cases_passed,
+            s.parity_status, s.output_sha256, s.exact_mismatches,
+            s.max_abs_err, s.rmse, s.psnr_db, s.stripe_psnr_db, s.fc_rms,
+            s.de00_mean, s.de00_max, s.hl_rmse, s.notes
+         FROM sota_results s
+         JOIN runs rn    ON rn.run_id = s.run_id
+         JOIN machines m ON m.host_env_sha256 = s.host_env_sha256
+         ORDER BY rn.started_at_utc ASC, s.sota_id ASC"
+    );
+    let mut stmt = db.connection().prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(DashboardSotaRow {
+            sota_id: r.get(0)?,
+            run_id: r.get(1)?,
+            git_sha: r.get(2)?,
+            suite_id: r.get(3)?,
+            host_env_sha256: r.get(4)?,
+            machine_id: r.get(5)?,
+            os: r.get(6)?,
+            arch: r.get(7)?,
+            cpu_model: r.get(8)?,
+            unified_memory: r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
+            unified_memory_bytes: opt_u64(r, 10)?,
+            memory_architecture: r.get(11)?,
+            is_apple_gpu: r.get::<_, Option<i64>>(12)?.map(|v| v != 0),
+            recorded_at_utc: r.get(13)?,
+            category: r.get(14)?,
+            workload_id: r.get(15)?,
+            input_id: r.get(16)?,
+            format_family: r.get(17)?,
+            format_variant: r.get(18)?,
+            vendor: r.get(19)?,
+            width: u32::try_from(r.get::<_, i64>(20)?).unwrap_or(0),
+            height: u32::try_from(r.get::<_, i64>(21)?).unwrap_or(0),
+            frames: u32::try_from(r.get::<_, i64>(22)?).unwrap_or(1),
+            input_bytes: u64::try_from(r.get::<_, i64>(23)?).unwrap_or(0),
+            input_sha256: r.get(24)?,
+            engine_id: r.get(25)?,
+            engine_label: r.get(26)?,
+            engine_version: r.get(27)?,
+            is_libimg: r.get::<_, i64>(28)? != 0,
+            unsafe_tier: r.get(29)?,
+            methodology: r.get(30)?,
+            threads: u32::try_from(r.get::<_, i64>(31)?).unwrap_or(1),
+            runs: u32::try_from(r.get::<_, i64>(32)?).unwrap_or(0),
+            median_ns: opt_u64(r, 33)?,
+            min_ns: opt_u64(r, 34)?,
+            mad_ns: opt_u64(r, 35)?,
+            cpu_time_ns: opt_u64(r, 36)?,
+            src_mp_s: r.get(37)?,
+            peak_rss_bytes: opt_u64(r, 38)?,
+            peak_vram_bytes: opt_u64(r, 39)?,
+            vram_cap_bytes: opt_u64(r, 40)?,
+            h2d_bytes: opt_u64(r, 41)?,
+            d2h_bytes: opt_u64(r, 42)?,
+            tile_count: opt_u32(r, 43)?,
+            tile_inner_px: opt_u32(r, 44)?,
+            tile_halo_px: opt_u32(r, 45)?,
+            seam_max_err: r.get(46)?,
+            wasm_raw_bytes: opt_u64(r, 47)?,
+            wasm_brotli_bytes: opt_u64(r, 48)?,
+            wasm_cap_bytes: opt_u64(r, 49)?,
+            cases_passed: opt_u32(r, 50)?,
+            parity_status: r.get(51)?,
+            output_sha256: r.get(52)?,
+            exact_mismatches: opt_u64(r, 53)?,
+            max_abs_err: r.get(54)?,
+            rmse: r.get(55)?,
+            psnr_db: r.get(56)?,
+            stripe_psnr_db: r.get(57)?,
+            fc_rms: r.get(58)?,
+            de00_mean: r.get(59)?,
+            de00_max: r.get(60)?,
+            hl_rmse: r.get(61)?,
+            notes: r.get(62)?,
+        });
+    }
+    Ok(out)
+}
+
+fn collect_sota_facets(rows: &[DashboardSotaRow]) -> DashboardSotaFacets {
+    let mut categories = BTreeSet::new();
+    let mut formats = BTreeSet::new();
+    let mut vendors = BTreeSet::new();
+    let mut threads = BTreeSet::new();
+    let mut hosts = BTreeSet::new();
+    let mut runs = BTreeSet::new();
+    let mut commits = BTreeSet::new();
+    let mut engines = BTreeSet::new();
+    for r in rows {
+        categories.insert(r.category.clone());
+        formats.insert(r.format_family.clone());
+        if let Some(ref v) = r.vendor {
+            vendors.insert(v.clone());
+        }
+        threads.insert(r.threads);
+        hosts.insert(r.machine_id.clone());
+        runs.insert(r.run_id.clone());
+        commits.insert(r.git_sha.clone());
+        engines.insert(r.engine_id.clone());
+    }
+    DashboardSotaFacets {
+        categories: categories.into_iter().collect(),
+        formats: formats.into_iter().collect(),
+        vendors: vendors.into_iter().collect(),
+        threads: threads.into_iter().collect(),
+        hosts: hosts.into_iter().collect(),
+        runs: runs.into_iter().collect(),
+        commits: commits.into_iter().collect(),
+        engines: engines.into_iter().collect(),
+    }
+}
+
 pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<DashboardExportSummary> {
     let payload = build_dashboard_payload(&opts.db_path)?;
     fs::create_dir_all(&opts.out_dir).with_context(|| {
@@ -575,7 +857,7 @@ pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<Dashboar
         )
     })?;
 
-    let json = serde_json::to_string_pretty(&payload)?;
+    let json = serde_json::to_string(&payload)?;
     write_atomic(
         &opts.out_dir.join("data.json"),
         format!("{json}\n").as_bytes(),
@@ -598,6 +880,7 @@ pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<Dashboar
         leaderboard_count: payload.overview.leaderboard_count,
         safety_row_count: payload.overview.safety_row_count,
         hypothesis_gate_count: payload.hypothesis_gates.len(),
+        sota_row_count: payload.overview.sota_row_count,
     })
 }
 
@@ -866,6 +1149,8 @@ mod tests {
             "insertAdjacentHTML",
             "document.write",
             "eval(",
+            "new Function",
+            "setAttribute(\"on",
         ] {
             assert!(
                 !DASHBOARD_APP_JS.contains(forbidden),
@@ -875,6 +1160,9 @@ mod tests {
 
         for required_route in [
             "#/overview",
+            "#/leaderboard",
+            "#/color",
+            "#/wasm",
             "#/cut",
             "#/compare",
             "#/safety",
@@ -882,6 +1170,7 @@ mod tests {
             "\"run\"",
             "\"library\"",
             "N/A — rootless",
+            "prefers-color-scheme",
         ] {
             assert!(
                 DASHBOARD_APP_JS.contains(required_route)

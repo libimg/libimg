@@ -10143,6 +10143,7 @@ fn op_halo_radius(op: &GpuGraphOp, width: u32, height: u32) -> ImgResult<u32> {
             }
         }),
         GpuGraphOp::Defringe(p) => {
+            p.validate()?;
             let has_ca = p.auto_lateral_ca
                 || p.lateral_ca_red.abs() > 1.0e-7
                 || p.lateral_ca_blue.abs() > 1.0e-7;
@@ -10183,6 +10184,11 @@ fn op_halo_radius(op: &GpuGraphOp, width: u32, height: u32) -> ImgResult<u32> {
             None,
         )),
     }
+}
+
+#[inline]
+fn step_down_tile_units(k: u32) -> u32 {
+    (((u64::from(k) * 3) / 4) as u32).max(1)
 }
 
 impl GpuGraph {
@@ -11313,7 +11319,7 @@ impl WgpuBackend {
                 if k <= 1 {
                     break;
                 }
-                k = (k * 3 / 4).max(1);
+                k = step_down_tile_units(k);
                 let edge = k * align;
                 if let Ok(cand) = self.eval_tile_candidate(dims, (edge, edge), graph, meta, &lim) {
                     match check_totals(&cand) {
@@ -12739,5 +12745,38 @@ mod tests {
                 assert!((a[c] - b[c]).abs() <= 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn required_halo_rejects_non_finite_defringe_and_step_down_no_overflow() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.05, -0.05] {
+            let mut g_red = GpuGraph::new();
+            g_red.defringe(GpuDefringeParams {
+                lateral_ca_red: bad,
+                ..GpuDefringeParams::default()
+            });
+            assert!(g_red.required_halo(1024, 768).is_err());
+
+            let mut g_blue = GpuGraph::new();
+            g_blue.defringe(GpuDefringeParams {
+                lateral_ca_blue: bad,
+                ..GpuDefringeParams::default()
+            });
+            assert!(g_blue.required_halo(1024, 768).is_err());
+        }
+        let mut g_strength = GpuGraph::new();
+        g_strength.defringe(GpuDefringeParams {
+            strength: f32::NAN,
+            ..GpuDefringeParams::default()
+        });
+        assert!(g_strength.required_halo(1024, 768).is_err());
+
+        let mut g_ok = GpuGraph::new();
+        g_ok.defringe(GpuDefringeParams::default());
+        assert_eq!(g_ok.required_halo(1024, 768).unwrap(), 0);
+
+        assert_eq!(step_down_tile_units(1), 1);
+        assert_eq!(step_down_tile_units(100), 75);
+        assert_eq!(step_down_tile_units(u32::MAX), 3_221_225_471);
     }
 }

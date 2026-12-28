@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use libimg_bench_schema::{
-    AtomicIngestBatch, BinarySpec, HostEnvSpec, InputSpec, ResultsSpec, RunMetadata, TelemetryDb,
-    TestSpec, TrialSpec,
+    AtomicIngestBatch, BinarySpec, HostEnvSpec, InputSpec, ResultsSpec, RunMetadata,
+    SotaResultSpec, TelemetryDb, TestSpec, TrialSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,6 +18,7 @@ pub enum BenchRecord {
     Test(Box<TestSpec>),
     Trial(Box<TrialSpec>),
     Result(Box<ResultsSpec>),
+    SotaResult(Box<SotaResultSpec>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,6 +28,8 @@ pub struct BenchBundle {
     pub trials: Vec<TrialSpec>,
     #[serde(default)]
     pub results: Vec<ResultsSpec>,
+    #[serde(default)]
+    pub sota_results: Vec<SotaResultSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,8 @@ pub struct IngestSummary {
     pub runs_ingested: usize,
     pub trials_ingested: usize,
     pub results_ingested: usize,
+    #[serde(default)]
+    pub sota_results_ingested: usize,
     pub wal_or_shm_present: bool,
 }
 
@@ -50,6 +55,7 @@ struct CollectedRecords {
     runs: BTreeMap<String, RunMetadata>,
     trials: BTreeMap<String, TrialSpec>,
     results: Vec<ResultsSpec>,
+    sota_results: Vec<SotaResultSpec>,
     files_read: usize,
 }
 
@@ -84,6 +90,7 @@ pub fn ingest_paths(
         runs_ingested: counts.1,
         trials_ingested: counts.2,
         results_ingested: counts.3,
+        sota_results_ingested: counts.4,
         wal_or_shm_present,
     })
 }
@@ -104,6 +111,7 @@ pub fn ingest_into_in_memory(
         runs_ingested: counts.1,
         trials_ingested: counts.2,
         results_ingested: counts.3,
+        sota_results_ingested: counts.4,
         wal_or_shm_present: false,
     };
     Ok((db, summary))
@@ -112,7 +120,7 @@ pub fn ingest_into_in_memory(
 fn apply_collected(
     db: &mut TelemetryDb,
     collected: &CollectedRecords,
-) -> Result<(usize, usize, usize, usize)> {
+) -> Result<(usize, usize, usize, usize, usize)> {
     let hosts: Vec<HostEnvSpec> = collected.hosts.values().cloned().collect();
     let binaries: Vec<BinarySpec> = collected.binaries.values().cloned().collect();
     let inputs: Vec<InputSpec> = collected.inputs.values().cloned().collect();
@@ -120,6 +128,7 @@ fn apply_collected(
     let runs: Vec<RunMetadata> = collected.runs.values().cloned().collect();
     let trials: Vec<TrialSpec> = collected.trials.values().cloned().collect();
     let results: &[ResultsSpec] = &collected.results;
+    let sota_results: &[SotaResultSpec] = &collected.sota_results;
 
     let batch = AtomicIngestBatch {
         hosts: &hosts,
@@ -129,12 +138,19 @@ fn apply_collected(
         runs: &runs,
         trials: &trials,
         results,
+        sota_results,
     };
     db.ingest_atomic(&batch)
         .context("atomically ingesting batch into SQLite")?;
 
     let dims = hosts.len() + binaries.len() + inputs.len() + tests.len();
-    Ok((dims, runs.len(), trials.len(), results.len()))
+    Ok((
+        dims,
+        runs.len(),
+        trials.len(),
+        results.len(),
+        sota_results.len(),
+    ))
 }
 
 fn collect_from_paths(inputs: &[PathBuf], run_id_filter: Option<&str>) -> Result<CollectedRecords> {
@@ -209,6 +225,12 @@ fn push_bundle(
             out.results.push(r);
         }
     }
+    for s in bundle.sota_results {
+        if run_id_filter.is_none_or(|f| f == s.run_id) {
+            s.validate()?;
+            out.sota_results.push(s);
+        }
+    }
     Ok(())
 }
 
@@ -239,6 +261,13 @@ fn ingest_json_value(
                 }
                 Ok(())
             }
+            BenchRecord::SotaResult(row) => {
+                if run_id_filter.is_none_or(|f| f == row.run_id) {
+                    row.validate()?;
+                    out.sota_results.push(*row);
+                }
+                Ok(())
+            }
             BenchRecord::HostEnv(h) => {
                 h.validate()?;
                 let sha = h.canonical_sha256()?;
@@ -266,12 +295,27 @@ fn ingest_json_value(
         };
     }
 
-    if val.get("run").is_some() && (val.get("trials").is_some() || val.get("results").is_some()) {
+    if val.get("run").is_some()
+        && (val.get("trials").is_some()
+            || val.get("results").is_some()
+            || val.get("sota_results").is_some())
+    {
         let bundle: BenchBundle = serde_json::from_value(val.clone())?;
         return push_bundle(bundle, run_id_filter, out);
     }
 
     // Untagged detection by distinguishing fields
+    if val.get("category").is_some()
+        && val.get("engine_id").is_some()
+        && val.get("parity_status").is_some()
+    {
+        let row: SotaResultSpec = serde_json::from_value(val.clone())?;
+        if run_id_filter.is_none_or(|f| f == row.run_id) {
+            row.validate()?;
+            out.sota_results.push(row);
+        }
+        return Ok(());
+    }
     if val.get("timing").is_some() && val.get("memory").is_some() && val.get("fidelity").is_some() {
         let res: ResultsSpec = serde_json::from_value(val.clone())?;
         if run_id_filter.is_none_or(|f| f == res.run_id) {

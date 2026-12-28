@@ -40,6 +40,7 @@ pub fn sample_host(machine_id: &str) -> HostEnvSpec {
         smt_enabled: Some(true),
         stream_triad_gb_s: Some(180.0),
         rapl_available: Some(true),
+        target_capabilities: None,
     }
 }
 
@@ -326,6 +327,12 @@ pub fn sample_result(
             butteraugli: None,
             hdr_flip_mean: None,
             bpp: None,
+            psnr_db: None,
+            stripe_psnr_db: None,
+            fc_rms: None,
+            de00_mean: None,
+            hl_rmse: None,
+            output_sha256: None,
         },
         energy: None,
     }

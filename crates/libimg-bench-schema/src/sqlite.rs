@@ -6,7 +6,8 @@ mod native {
     use crate::canonical::to_canonical_json;
     use crate::error::{Result, SchemaError};
     use crate::types::{
-        BinarySpec, HostEnvSpec, InputSpec, ResultsSpec, RunMetadata, TestSpec, TrialSpec,
+        BinarySpec, HostEnvSpec, InputSpec, ResultsSpec, RunMetadata, SotaResultSpec, TestSpec,
+        TrialSpec,
     };
     use rusqlite::{Connection, OpenFlags, params};
     use std::collections::BTreeMap;
@@ -46,6 +47,7 @@ mod native {
         pub runs: &'a [RunMetadata],
         pub trials: &'a [TrialSpec],
         pub results: &'a [ResultsSpec],
+        pub sota_results: &'a [SotaResultSpec],
     }
 
     pub struct TelemetryDb {
@@ -108,6 +110,149 @@ mod native {
 
         pub fn migrate(&self) -> Result<()> {
             self.conn.execute_batch(SQLITE_V1_DDL)?;
+            const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
+                (
+                    "machines",
+                    "unified_memory",
+                    "INTEGER CHECK (unified_memory IS NULL OR unified_memory IN (0, 1))",
+                ),
+                (
+                    "machines",
+                    "unified_memory_bytes",
+                    "INTEGER CHECK (unified_memory_bytes IS NULL OR unified_memory_bytes >= 0)",
+                ),
+                ("machines", "memory_architecture", "TEXT"),
+                (
+                    "machines",
+                    "performance_cores",
+                    "INTEGER CHECK (performance_cores IS NULL OR performance_cores >= 0)",
+                ),
+                (
+                    "machines",
+                    "efficiency_cores",
+                    "INTEGER CHECK (efficiency_cores IS NULL OR efficiency_cores >= 0)",
+                ),
+                (
+                    "machines",
+                    "is_apple_gpu",
+                    "INTEGER CHECK (is_apple_gpu IS NULL OR is_apple_gpu IN (0, 1))",
+                ),
+                ("machines", "target_capabilities_json", "TEXT"),
+                ("results", "psnr_db", "REAL"),
+                ("results", "stripe_psnr_db", "REAL"),
+                ("results", "fc_rms", "REAL"),
+                ("results", "de00_mean", "REAL"),
+                ("results", "hl_rmse", "REAL"),
+                (
+                    "results",
+                    "output_sha256",
+                    "TEXT CHECK (output_sha256 IS NULL OR length(output_sha256) = 64)",
+                ),
+                (
+                    "results",
+                    "gpu_vram_peak_bytes",
+                    "INTEGER CHECK (gpu_vram_peak_bytes IS NULL OR gpu_vram_peak_bytes >= 0)",
+                ),
+                (
+                    "results",
+                    "gpu_t_e2e_unified_shared_ns",
+                    "INTEGER CHECK (gpu_t_e2e_unified_shared_ns IS NULL OR gpu_t_e2e_unified_shared_ns >= 0)",
+                ),
+            ];
+            for &(table, col, decl) in ADDITIVE_COLUMNS {
+                if !self.has_column(table, col)? {
+                    let sql = format!("ALTER TABLE {table} ADD COLUMN {col} {decl}");
+                    self.conn.execute(&sql, [])?;
+                }
+            }
+            self.conn.execute_batch(
+                "CREATE VIEW IF NOT EXISTS v_sota_latest AS
+SELECT
+    s.sota_id,
+    s.run_id,
+    rn.git_sha,
+    rn.suite_id,
+    s.recorded_at_utc,
+    m.machine_id,
+    m.os,
+    m.arch,
+    m.cpu_model,
+    m.unified_memory,
+    m.unified_memory_bytes,
+    m.memory_architecture,
+    m.is_apple_gpu,
+    s.category,
+    s.workload_id,
+    s.input_id,
+    s.format_family,
+    s.format_variant,
+    s.vendor,
+    s.width,
+    s.height,
+    s.frames,
+    s.engine_id,
+    s.engine_label,
+    s.engine_version,
+    s.is_libimg,
+    s.unsafe_tier,
+    s.methodology,
+    s.threads,
+    s.runs,
+    s.median_ns,
+    s.min_ns,
+    s.mad_ns,
+    s.src_mp_s,
+    s.peak_vram_bytes,
+    s.wasm_brotli_bytes,
+    s.wasm_cap_bytes,
+    s.parity_status,
+    s.output_sha256,
+    s.psnr_db,
+    s.stripe_psnr_db,
+    s.fc_rms,
+    s.de00_mean,
+    s.de00_max,
+    s.hl_rmse
+FROM (
+    SELECT
+        sr.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY mh.machine_id, sr.category, sr.workload_id, sr.input_id, sr.engine_id, sr.threads
+            ORDER BY sr.recorded_at_utc DESC, sr.sota_id DESC
+        ) AS rn_idx
+    FROM sota_results sr
+    JOIN machines mh ON mh.host_env_sha256 = sr.host_env_sha256
+) s
+JOIN runs rn    ON rn.run_id = s.run_id
+JOIN machines m ON m.host_env_sha256 = s.host_env_sha256
+WHERE s.rn_idx = 1;",
+            )?;
+            Ok(())
+        }
+
+        /// Return `true` when `table` exists in `sqlite_master` (safe on read-only legacy DBs).
+        pub fn has_table(&self, table: &str) -> Result<bool> {
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |r| r.get(0),
+            )?;
+            Ok(count > 0)
+        }
+
+        /// Return `true` when `column` exists on `table` (safe on read-only legacy DBs).
+        pub fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |r| r.get(0),
+            )?;
+            Ok(count > 0)
+        }
+
+        /// Compact the SQLite database file in place while preserving `journal_mode = DELETE`.
+        pub fn vacuum(&self) -> Result<()> {
+            self.conn.execute_batch("VACUUM;")?;
             Ok(())
         }
 
@@ -171,13 +316,34 @@ mod native {
             let wasm_host_kind = host_env.wasm_host.as_ref().map(|w| w.kind.as_str());
             let wasm_host_version = host_env.wasm_host.as_ref().map(|w| w.version.as_str());
 
+            let tc = host_env.target_capabilities.as_ref();
+            let unified_memory = tc
+                .map(|c| c.unified_memory)
+                .or_else(|| host_env.gpu.as_ref().map(|g| g.unified_memory))
+                .map(i64::from);
+            let unified_memory_bytes = to_sql_opt_i64(
+                tc.and_then(|c| c.unified_memory_bytes),
+                "host_env.target_capabilities.unified_memory_bytes",
+            )?;
+            let memory_architecture = tc.and_then(|c| c.memory_architecture.as_deref());
+            let performance_cores = tc.map(|c| i64::from(c.performance_cores));
+            let efficiency_cores = tc.map(|c| i64::from(c.efficiency_cores));
+            let is_apple_gpu = tc.map(|c| i64::from(c.is_apple_gpu));
+            let tc_json = tc.map(to_canonical_json).transpose()?;
+
             conn.execute(
                 "INSERT OR IGNORE INTO machines (
                 host_env_sha256, machine_id, os, arch, cpu_model,
                 physical_cores, logical_cores, ram_bytes,
                 gpu_vendor, gpu_adapter, gpu_backend,
-                wasm_host_kind, wasm_host_version, raw_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                wasm_host_kind, wasm_host_version, raw_json,
+                unified_memory, unified_memory_bytes, memory_architecture,
+                performance_cores, efficiency_cores, is_apple_gpu,
+                target_capabilities_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21
+            )",
                 params![
                     host_env_sha256,
                     host_env.machine_id,
@@ -193,6 +359,13 @@ mod native {
                     wasm_host_kind,
                     wasm_host_version,
                     machine_json,
+                    unified_memory,
+                    unified_memory_bytes,
+                    memory_architecture,
+                    performance_cores,
+                    efficiency_cores,
+                    is_apple_gpu,
+                    tc_json,
                 ],
             )?;
             Ok(())
@@ -432,7 +605,9 @@ mod native {
                 ssimulacra2, butteraugli, de00_p95,
                 gpu_t_cold_init_ns, gpu_t_kernel_pipelined_ns, gpu_t_e2e_host_pinned_ns,
                 wasm_fetch_compile_ms, wasm_instantiate_ms,
-                raw_json
+                raw_json,
+                psnr_db, stripe_psnr_db, fc_rms, de00_mean, hl_rmse,
+                output_sha256, gpu_vram_peak_bytes, gpu_t_e2e_unified_shared_ns
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
@@ -448,7 +623,9 @@ mod native {
                 ?37, ?38, ?39,
                 ?40, ?41, ?42,
                 ?43, ?44,
-                ?45
+                ?45,
+                ?46, ?47, ?48, ?49, ?50,
+                ?51, ?52, ?53
             )",
                 params![
                     res.run_id,
@@ -508,6 +685,132 @@ mod native {
                     wasm.map(|w| w.fetch_compile_ms),
                     wasm.map(|w| w.instantiate_ms),
                     raw_json,
+                    res.fidelity.psnr_db,
+                    res.fidelity.stripe_psnr_db,
+                    res.fidelity.fc_rms,
+                    res.fidelity.de00_mean,
+                    res.fidelity.hl_rmse,
+                    res.fidelity.output_sha256.as_deref(),
+                    to_sql_opt_i64(res.memory.vram_peak_bytes, "results.memory.vram_peak_bytes")?,
+                    to_sql_opt_i64(
+                        gpu.and_then(|g| g.t_e2e_unified_shared_ns),
+                        "results.timing.gpu.t_e2e_unified_shared_ns",
+                    )?,
+                ],
+            )?;
+            Ok(())
+        }
+
+        pub fn ingest_sota_result(&self, row: &SotaResultSpec) -> Result<()> {
+            row.validate()?;
+            Self::ingest_sota_result_conn(&self.conn, row)
+        }
+
+        fn ingest_sota_result_conn(conn: &Connection, row: &SotaResultSpec) -> Result<()> {
+            let run_exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM runs WHERE run_id = ?1",
+                params![row.run_id],
+                |r| r.get(0),
+            )?;
+            if run_exists == 0 {
+                return Err(SchemaError::MissingForeignKey {
+                    table: "runs".to_string(),
+                    key: row.run_id.clone(),
+                });
+            }
+            let host_exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM machines WHERE host_env_sha256 = ?1",
+                params![row.host_env_sha256],
+                |r| r.get(0),
+            )?;
+            if host_exists == 0 {
+                return Err(SchemaError::MissingForeignKey {
+                    table: "machines".to_string(),
+                    key: row.host_env_sha256.clone(),
+                });
+            }
+
+            conn.execute(
+                "INSERT OR IGNORE INTO sota_results (
+                run_id, host_env_sha256, recorded_at_utc, category, workload_id,
+                input_id, format_family, format_variant, vendor,
+                width, height, frames, input_bytes, input_sha256,
+                engine_id, engine_label, engine_version, is_libimg,
+                unsafe_tier, methodology, threads, runs,
+                median_ns, min_ns, mad_ns, cpu_time_ns, src_mp_s,
+                peak_rss_bytes, peak_vram_bytes, vram_cap_bytes, h2d_bytes, d2h_bytes,
+                tile_count, tile_inner_px, tile_halo_px, seam_max_err,
+                wasm_raw_bytes, wasm_brotli_bytes, wasm_cap_bytes, cases_passed,
+                parity_status, output_sha256, exact_mismatches,
+                max_abs_err, rmse, psnr_db, stripe_psnr_db, fc_rms,
+                de00_mean, de00_max, hl_rmse, notes
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27,
+                ?28, ?29, ?30, ?31, ?32,
+                ?33, ?34, ?35, ?36,
+                ?37, ?38, ?39, ?40,
+                ?41, ?42, ?43,
+                ?44, ?45, ?46, ?47, ?48,
+                ?49, ?50, ?51, ?52
+            )",
+                params![
+                    row.run_id,
+                    row.host_env_sha256,
+                    row.recorded_at_utc,
+                    row.category.as_str(),
+                    row.workload_id,
+                    row.input_id,
+                    row.format_family,
+                    row.format_variant,
+                    row.vendor.as_deref(),
+                    i64::from(row.width),
+                    i64::from(row.height),
+                    i64::from(row.frames),
+                    to_sql_i64(row.input_bytes, "sota.input_bytes")?,
+                    row.input_sha256.as_deref(),
+                    row.engine_id,
+                    row.engine_label,
+                    row.engine_version,
+                    i64::from(row.is_libimg),
+                    row.unsafe_tier.as_str(),
+                    row.methodology.as_str(),
+                    i64::from(row.threads),
+                    i64::from(row.runs),
+                    to_sql_opt_i64(row.median_ns, "sota.median_ns")?,
+                    to_sql_opt_i64(row.min_ns, "sota.min_ns")?,
+                    to_sql_opt_i64(row.mad_ns, "sota.mad_ns")?,
+                    to_sql_opt_i64(row.cpu_time_ns, "sota.cpu_time_ns")?,
+                    row.src_mp_s,
+                    to_sql_opt_i64(row.peak_rss_bytes, "sota.peak_rss_bytes")?,
+                    to_sql_opt_i64(row.peak_vram_bytes, "sota.peak_vram_bytes")?,
+                    to_sql_opt_i64(row.vram_cap_bytes, "sota.vram_cap_bytes")?,
+                    to_sql_opt_i64(row.h2d_bytes, "sota.h2d_bytes")?,
+                    to_sql_opt_i64(row.d2h_bytes, "sota.d2h_bytes")?,
+                    row.tile_count.map(i64::from),
+                    row.tile_inner_px.map(i64::from),
+                    row.tile_halo_px.map(i64::from),
+                    row.seam_max_err,
+                    to_sql_opt_i64(row.wasm_raw_bytes, "sota.wasm_raw_bytes")?,
+                    to_sql_opt_i64(row.wasm_brotli_bytes, "sota.wasm_brotli_bytes")?,
+                    to_sql_opt_i64(row.wasm_cap_bytes, "sota.wasm_cap_bytes")?,
+                    row.cases_passed.map(i64::from),
+                    row.parity_status.as_str(),
+                    row.output_sha256.as_deref(),
+                    to_sql_opt_i64(row.exact_mismatches, "sota.exact_mismatches")?,
+                    row.max_abs_err,
+                    row.rmse,
+                    row.psnr_db,
+                    row.stripe_psnr_db,
+                    row.fc_rms,
+                    row.de00_mean,
+                    row.de00_max,
+                    row.hl_rmse,
+                    row.notes.as_deref(),
                 ],
             )?;
             Ok(())
@@ -528,6 +831,7 @@ mod native {
                 runs,
                 trials,
                 results,
+                sota_results: &[],
             };
             self.ingest_atomic(&batch)
         }
@@ -554,6 +858,9 @@ mod native {
             }
             for r in batch.results {
                 r.validate()?;
+            }
+            for s in batch.sota_results {
+                s.validate()?;
             }
 
             let tx = self.conn.transaction()?;
@@ -582,13 +889,23 @@ mod native {
             for r in batch.results {
                 Self::ingest_result_conn(&tx, r)?;
             }
+            for s in batch.sota_results {
+                Self::ingest_sota_result_conn(&tx, s)?;
+            }
             tx.commit()?;
             Ok(())
         }
 
         pub fn table_row_count(&self, table: &str) -> Result<i64> {
             const ALLOWED: &[&str] = &[
-                "runs", "machines", "binaries", "inputs", "tests", "trials", "results",
+                "runs",
+                "machines",
+                "binaries",
+                "inputs",
+                "tests",
+                "trials",
+                "results",
+                "sota_results",
             ];
             if !ALLOWED.contains(&table) {
                 return Err(SchemaError::Validation {
@@ -607,6 +924,7 @@ mod native {
                 "v_pareto_slices",
                 "v_regression_series",
                 "v_wasm_bundles",
+                "v_sota_latest",
             ];
             if !ALLOWED.contains(&view) {
                 return Err(SchemaError::Validation {

@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>libimg Benchmark Telemetry</title>
   <link rel="stylesheet" href="./styles.css" />
   <script src="./app.js" defer></script>
@@ -12,14 +13,20 @@
     <div class="header-inner">
       <div class="brand-block">
         <div class="brand-row">
-          <a href="#/overview" class="brand-title">libimg Benchmark Telemetry</a>
+          <a href="#/overview" class="brand-title">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span>libimg Benchmark Telemetry</span>
+          </a>
           <span id="status-pill" class="pill pill-warn">Loading</span>
         </div>
         <p id="meta-line" class="meta-line">Loading telemetry bundle from <code>data.json</code>…</p>
       </div>
       <div class="header-controls">
         <nav class="main-nav" aria-label="Primary dashboard views">
-          <a href="#/overview" data-route="overview" class="nav-link">Overview</a>
+          <a href="#/overview" data-route="overview" class="nav-link">Scoreboard</a>
+          <a href="#/leaderboard" data-route="leaderboard" class="nav-link">Leaderboard</a>
+          <a href="#/color" data-route="color" class="nav-link">Color &amp; GPU</a>
+          <a href="#/wasm" data-route="wasm" class="nav-link">WASM &amp; V8</a>
           <a href="#/cut" data-route="cut" class="nav-link">By Cut</a>
           <a href="#/compare" data-route="compare" class="nav-link">Compare</a>
           <a href="#/safety" data-route="safety" class="nav-link">Safety</a>
@@ -43,7 +50,7 @@
   <footer class="site-footer">
     <div class="footer-inner">
       <span id="footer-provenance" class="muted">Read-only SQLite export · Zero external CDN</span>
-      <span class="muted">Hash routes: <code>#/overview</code> · <code>#/cut</code> · <code>#/compare</code> · <code>#/safety</code></span>
+      <span class="muted">Routes: <code>#/overview</code> · <code>#/leaderboard</code> · <code>#/color</code> · <code>#/wasm</code> · <code>#/cut</code> · <code>#/compare</code> · <code>#/safety</code></span>
     </div>
   </footer>
 </body>
