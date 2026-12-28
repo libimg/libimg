@@ -12,15 +12,15 @@ Safe, portable, budget-enforced Rust image **read / write / manipulate** library
 
 Every workspace crate enforces `unsafe_code = "forbid"` (via `[workspace.lints.rust]`, and `#![forbid(unsafe_code)]` on the library crates) except the opt-in, isolated `libimg-simd` kernel crate (disabled at runtime by default even when the `simd` feature is compiled in), the isolated `libimg-ffi` C-ABI boundary crate (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![forbid(clippy::undocumented_unsafe_blocks)]`, `catch_unwind` at every `extern "C"` entrypoint), and the isolated `libimg-py` PyO3 / PEP 3118 buffer-protocol boundary crate (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![forbid(clippy::undocumented_unsafe_blocks)]`). Every probe, decode, and pipeline validates untrusted inputs against a `ResourceBudget`—covering adversarial container bomb classes `B1–B10`—before allocating pixel buffers.
 
-**Air-gapped runtime (M13–M14):** All 18 built-in codec families—along with RFC 1950/1951 DEFLATE/zlib (`libimg_io::deflate`), ICC v2/v4 + H.273 CICP color management (`libimg_ops::icc`), IEEE-754 binary16 conversion (`libimg_store`), and AV1/AVIF encode & decode—are implemented clean-room in-house with **zero** third-party runtime codec, compression, color-management, or pixel/numeric crates (under the optional `wgpu` feature only, `naga` pulls `half` transitively for WGSL `f16`). External codec crates remain strictly in `[dev-dependencies]`, `libimg-test`, and `libimg-bench` as black-box differential oracles and benchmark comparators; [`scripts/check-cleanroom`](scripts/check-cleanroom) (`--self-test` and `--check-cargo-tree`, wired into [`.github/workflows/ci.yml`](.github/workflows/ci.yml)) enforces a 78-crate blocklist across runtime `Cargo.toml` manifests, `crates/*/src/`, and 15 resolved `cargo tree --locked -e normal` profiles.
+**Air-gapped runtime (M13–M20):** All 19 built-in codec families (18 always-declared plus native clean-room lossless Modular JPEG XL under `feature = "jxl"`)—along with RFC 1950/1951 DEFLATE/zlib (`libimg_io::deflate`), ICC v2/v4 + H.273 CICP color management (`libimg_ops::icc`), IEEE-754 binary16 conversion (`libimg_store`), and AV1/AVIF encode & decode—are implemented clean-room in-house with **zero** third-party runtime codec, compression, color-management, or pixel/numeric crates (under the optional `wgpu` feature only, `naga` pulls `half` transitively for WGSL `f16`). External codec crates remain strictly in `[dev-dependencies]`, `libimg-test`, and `libimg-bench` as black-box differential oracles and benchmark comparators; [`scripts/check-cleanroom`](scripts/check-cleanroom) (`--self-test` and `--check-cargo-tree`, wired into [`.github/workflows/ci.yml`](.github/workflows/ci.yml)) enforces a 78-crate blocklist across runtime `Cargo.toml` manifests, `crates/*/src/`, and 15 resolved `cargo tree --locked -e normal` profiles.
 
-**Pure-image architecture & SmartRAW / GPU / Apple Silicon (M17–M19):** Shared `libimg_io::{isobmff, container}` bricks and `CodecDescriptor` / `FORMAT_DESCRIPTORS` + `RowSink` / `TileSink` registry; Canon `CR3` decode, DNG 1.3–1.6 `OpcodeList1/2/3` (13 opcodes), dual-illuminant `DngCameraProfile` / `LensCorrectionProfile`, SmartRAW ISP (highlight recovery, edge-preserving CFA/luma/chroma denoise, `SmartRawPreset` presets), `ToneMap` (`Reinhard`, `Aces`, `AgX`, `Filmic`), and `ToneMapRolloffCurve` (`AgXSoft`, `AgXPunchy`, `FilmicShoulder`, `FlatLog`); budget-checked `TilePyramid` IR; dynamic `TargetCapabilities` + `TuningProfile` + `GpuBufferPlan` / `GpuComputeTier` / `CpuWorkloadKind` (zero hardcoded runtime chip tables) plus 22 explicit offline M1–M6 `SimulationTarget` presets and `libimg-bench simulate`; GPU-resident `GpuImageHandle` / `GpuGraph` (`develop_raw_wgpu`, `GpuTuning`) with 19 WGSL compute shaders (Metal MSL 2.3/3.0 validated, lazy `OnceLock` pipelines, `var<workgroup>` tiling with barrier-free direct convolve bypass on `Software` adapters, and `MAPPABLE_PRIMARY_BUFFERS` zero-copy staging); and runtime-detected `aarch64` `fp16` / `dotprod` + 4-wide / 128 B-cacheline NEON tiers.
+**Pure-image architecture, color science, SmartRAW / GPU & Apple Silicon (M17–M20):** Shared `libimg_io::{isobmff, container}` bricks and `CodecDescriptor` / `FORMAT_DESCRIPTORS` + `RowSink` / `TileSink` registry; DNG 1.3–1.6 `OpcodeList1/2/3` (13 opcodes), dual-illuminant `DngCameraProfile` (incl. `HsvLut` & `ProfileToneCurve`) / `LensCorrectionProfile`, SmartRAW ISP (hot-pixel suppression, `Rcd` / `Amaze` / `DualRcdAmaze` Bayer & `XTransDirectional` / `XTransMarkesteijn` 6×6 X-Trans demosaicing, `HighlightRecoveryMode` incl. `Guided`, manual + `auto_lateral_ca` defringe, edge-preserving CFA/luma/chroma denoise, `SmartRawPreset` presets), pure-image multi-frame **Burst HDR & denoise RAW merge** (`merge_raw_burst`, `merge_raw_burst_f32` for Bayer & X-Trans with EV normalization, CFA-phase-preserving alignment, and ghost rejection), `ToneMap` (`Reinhard`, `Aces`, `AgX`, `Filmic`), and `ToneMapRolloffCurve` (`AgXSoft`, `AgXPunchy`, `FilmicShoulder`, `FlatLog`, `Sigmoid`); budget-checked `TilePyramid` IR; dynamic `TargetCapabilities` + `TuningProfile` + `GpuBufferPlan` / `GpuComputeTier` / `GpuTileSizing` / `CpuWorkloadKind` (zero hardcoded runtime chip tables) plus 22 explicit offline M1–M6 `SimulationTarget` presets, `libimg-bench simulate`, and unified `libimg-bench sota`; GPU-resident `GpuImageHandle` / `GpuGraph` (`develop_raw_wgpu`, plus halo-overlapped 2D-tiled `develop_raw_wgpu_tiled` / `develop_raw_wgpu_tiled_stream` for 50+ MP RAWs under strict VRAM caps, `GpuTuning`) with **24 WGSL compute shaders** (3 eager core + 21 lazy `OnceLock` specialized, plus 2 barrier-free direct convolve variants on `Software` adapters; Metal MSL 2.3/3.0 validated, `var<workgroup> <= 16,384 B`, and `MAPPABLE_PRIMARY_BUFFERS` zero-copy staging); and runtime-detected `aarch64` `fp16` / `dotprod` + 4-wide / 128 B-cacheline NEON tiers.
 
-**7-family camera RAW & DNG 1.4–1.6 (M18–M19):** Deep clean-room coverage across **DNG 1.4–1.6** (`SampleFormat = 3` `16`/`24`/`32`-bit IEEE float + shared SIMD TIFF `Predictor` `2`/`3`, 1-ch/3-ch `LinearRaw` `34892`, 6×6 X-Trans CFA + `[1, 1]`/`[6, 6]` `BlackLevelRepeatDim`, `MaskedAreas` / `DefaultCrop` / `AsShotWhiteXY` / `ProfileToneCurve`, parallel `decode_dng_any*`, `encode_dng_payload`), **Sony ARW** (`SR2SubIFD` cipher/MakerNote metadata, `0x7010` 14-bit `SonyToneCurve`, SIMD ARW2, tiled 4-component 2×2 Bayer-quad LJPEG-92, seekable ROI, `arw_to_dng`), **Fujifilm RAF** (`RAFCompression = 2` `0x4953` lossless 6×6 X-Trans & 2×2 Bayer plus 4-slot near-lossless `RAFCompression = 3` X-Trans, `0xF00A` 36-entry black level, SIMD/parallel `XTransDirectional` demosaic, seekable ROI, `raf_to_dng`), **Nikon NEF** (tiled/stripped seekable ROI, parallel DPCM, headerless 14-bit lossless `Compression = 34713`, `CropHiSpeed`/`CropArea`/`LensInfo`/`ContrastCurve` MakerNote tags, `nef_to_dng`), **Canon CR3** (CRX v1/v2 lossless and lossy C-RAW with 3-level LeGall 5/3 IDWT & v2 adaptive QP map, DualPixel multi-frame `decode_cr3_frame_source`, seekable tile ROI, `CMT1`–`CMT4`/`CTMD` metadata, `cr3_to_dng`), **Olympus / OM System ORF** (`IIRO`/`MMOR`/`IIRS` interlaced 12-bit MSB and compressed 12/14-bit ORF, seekable strip ROI, `OLYMP`/`OLYMPUS` v3/`OM SYSTEM` v4 MakerNotes, `orf_to_dng`), and **Panasonic RW2** (`RawFormat` `1`/`4`/`5`/`6`/`7`/`8` incl. rotated V4/V5, V6, and 2D-tiled V8 Huffman + 2×2 DPCM, seekable ROI, `rw2_to_dng`), validated bit-exact against black-box `LibRaw 0.22.1` on all 18 locked `CC0-1.0` `raw.pixls.us` fixtures (19/19 shots incl. DualPixel frame 1; 67/67 `x86_64` & `aarch64` `libimg-simd` kernels).
+**14-vendor-format camera RAW & DNG 1.4–1.6 (M18–M20):** Deep clean-room coverage across **DNG 1.4–1.6** (`SampleFormat = 3` `16`/`24`/`32`-bit IEEE float + shared SIMD TIFF `Predictor` `2`/`3`, 1-ch/3-ch `LinearRaw` `34892`, 6×6 X-Trans CFA + `[1, 1]`/`[6, 6]` `BlackLevelRepeatDim`, `MaskedAreas` / `DefaultCrop` / `AsShotWhiteXY` / `ProfileToneCurve`, parallel `decode_dng_any*`, `encode_dng_payload`) and **14 vendor RAW formats** (each with lossless `*_to_dng` export): **Canon CR2** (14-bit multi-slice), **Canon CR3** (SIMD-accelerated CRX v1/v2 lossless and lossy C-RAW with 3-level LeGall 5/3 IDWT & v2 adaptive QP map, DualPixel `decode_cr3_frame_source`, seekable tile ROI), **Nikon NEF** (12/14-bit lossless & lossy types 1/2, parallel DPCM, seekable ROI), **Sony ARW** (`SR2SubIFD` metadata, `SonyToneCurve`, SIMD ARW2, tiled 4-component Bayer-quad LJPEG-92, seekable ROI), **Olympus / OM System ORF** (12-bit MSB & compressed 12/14-bit ORF), **Panasonic RW2** (`RawFormat` `1`/`4`/`5`/`6`/`7`/`8` incl. SIMD V5/V7 unpack and 2D-tiled V8), **Fujifilm RAF** (lossless `RAFCompression = 2` 6×6 X-Trans & 2×2 Bayer plus lossy `RAFCompression = 3` X-Trans, fast tiled `XTransMarkesteijn` with bit-exact `1T == 8T`), **Pentax / Ricoh PEF** (12-bit packed, 12/14-bit lossless), **Samsung SRW** (14-bit unpacked LE, 12-bit packed BE/LE, 12-bit lossless `32772`), **Leica RWL** (12-bit V4), **Hasselblad 3FR** (16-bit lossless `Ss = 8`), **Leaf MOS** (16-bit lossless `Compression = 99`), **Epson ERF** (12-bit 10-in-16 packed), and **Minolta MRW** (12-bit unpacked/packed BE) — benchmarked across all **37** locked `CC0-1.0` `raw.pixls.us` fixtures against black-box `LibRaw 0.22.1` and `darktable/RawSpeed 5.4.1` (`81/81` `x86_64` & `aarch64`, `51/81` `wasm32` `simd128` `libimg-simd` kernels).
 
 ## 30-Second Quickstart
 
-Add `libimg` to your `Cargo.toml` (all 18 built-in codec families / 19 codec features are enabled by default):
+Add `libimg` to your `Cargo.toml` (all 19 built-in codec families / 20 codec features are enabled by default):
 
 ```toml
 [dependencies]
@@ -98,18 +98,19 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
 | farbfeld | `farbfeld` | `ff` | Yes (RGBA16) | Yes (RGBA16) | Yes |
 | DDS | `dds` | `dds` | Yes (DX9/DX10, BC1–BC5, BC7) | Yes (RGBA8/16F/32F) | Bounded buffer |
 | PSD / PSB | `psd` | `psd`, `psb` | Yes (flattened composite) | No | Bounded buffer |
-| Camera RAW & Packed Bayer | `raw` | `cr2`, `cr3`, `nef`, `arw`, `orf`, `rw2`, `raf` | Yes (CR2/CR3/NEF/ARW/ORF/RW2/RAF + `unpack_raw_bayer`) | `pack_raw_bayer` | Bounded buffer |
+| JPEG XL (Modular) | `jxl` | `jxl` | Yes *(lossless Modular; VarDCT/XYB/`want_icc` fail closed to `libimg-plugin-jxl`)* | Yes *(lossless Modular)* | Bounded buffer |
+| Camera RAW & Packed Bayer | `raw` | `cr2`, `cr3`, `nef`, `arw`, `orf`, `rw2`, `raf`, `pef`, `srw`, `rwl`, `3fr`, `mos`, `erf`, `mrw` | Yes (14 vendor formats + `unpack_raw_bayer`) | `pack_raw_bayer` *(+ `*_to_dng`)* | Bounded buffer |
 
 ### Cargo Features
 
-- `default`: all 18 codec families above plus `jpeg_encode` (19 codec features; `jpeg_encode` implies `jpeg`, `ico` implies `bmp` and `png`).
+- `default`: all 19 codec families above plus `jpeg_encode` (20 codec features; `jpeg_encode` implies `jpeg`, `ico` implies `bmp` and `png`).
 - `parallel`: bounded multi-threaded `RayonExecutor` (`libimg-hal/parallel`).
 - `simd`: compiles isolated `libimg-simd` kernels (`libimg-hal/simd`, `libimg-raw/simd`, `libimg-io/simd`, `libimg-codec/simd`); opt in at runtime with `ImgContext::with_simd_enabled(true)` or `StreamPipeline::with_simd_enabled(true)`.
 - `wgpu`: portable WebGPU/Vulkan/Metal/DX12 compute backend (`libimg-wgpu`) and `Pipeline::wgpu`.
 
 ## Bindings, CLI & Companion Crates
 
-- **WebAssembly ([`crates/libimg-wasm`](crates/libimg-wasm/Cargo.toml)):** `wasm-bindgen` bindings for `wasm32-unknown-unknown` (`WasmEngine`, `WasmResourceBudget`, `probe_bytes`, `decode_to_rgba8`, `encode_from_rgba8`, `apply_op_chain_rgba8`, `develop_dng_to_rgba8`, multi-frame/multi-page `WasmImageFrame`, `WasmImageSequence`, and `decode_frames` / `encode_frames` plus `*_raw` under `feature = "frames"`, `develop_camera_raw_to_rgba8` under `feature = "raw"` / `full_raw_hdr`, `WasmProbeReport::has_gain_map`, and `WasmDecodedRgba8::{color_primaries, transfer_function, has_gain_map, has_icc_profile, has_exif}`) with tree-shaken feature profiles `minimal` (`png`, `jpeg` decode-only, excludes `frames`, `H7` Brotli q9 `<= 256,000 B`), `web_default` (default; includes `jpeg_encode` and `frames`, `H7` Brotli q9 `<= 614,400 B`), and `full_raw_hdr` (includes `web_default` plus `exr`, `tiff`, `dng`, `raw`, `bmp`, `tga`, `hdr`, `ico`, `avif`, `farbfeld`, `dds`, `psd`).
+- **WebAssembly ([`crates/libimg-wasm`](crates/libimg-wasm/Cargo.toml)):** `wasm-bindgen` bindings for `wasm32-unknown-unknown` (`WasmEngine`, `WasmResourceBudget`, `probe_bytes`, `decode_to_rgba8`, `encode_from_rgba8`, `apply_op_chain_rgba8`, `develop_dng_to_rgba8`, multi-frame/multi-page `WasmImageFrame`, `WasmImageSequence`, and `decode_frames` / `encode_frames` plus `*_raw` under `feature = "frames"`, `develop_camera_raw_to_rgba8` under `feature = "raw"` / `full_raw_hdr`, `WasmProbeReport::has_gain_map`, and `WasmDecodedRgba8::{color_primaries, transfer_function, has_gain_map, has_icc_profile, has_exif}`) with tree-shaken feature profiles `minimal` (`png`, `jpeg` decode-only, excludes `frames`, `H7` Brotli q9 `<= 256,000 B`), `web_default` (default; includes `jpeg_encode` and `frames`, `H7` Brotli q9 `<= 614,400 B`), and `full_raw_hdr` (includes `web_default` plus `exr`, `tiff`, `dng`, `raw`, `bmp`, `tga`, `hdr`, `ico`, `avif`, `farbfeld`, `dds`, `psd`, `jxl`; Brotli q9 `<= 1,572,864 B`).
   ```bash
   cargo build --locked --target wasm32-unknown-unknown --profile wasm-release -p libimg-wasm
   ```
@@ -137,13 +138,13 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
 
 ## Benchmarks & Docs
 
-The declarative benchmark harness lives in [`crates/libimg-bench`](crates/libimg-bench/Cargo.toml) (backed by [`crates/libimg-bench-schema`](crates/libimg-bench-schema/Cargo.toml), [`specs/bench/schema/`](specs/bench/schema/), and `data/benchmarks.sqlite`). Subcommands: `doctor`, `procure`, `sync`, `run`, `ingest`, `report`, `dashboard`, `simulate`, and `worker`.
+The declarative benchmark harness lives in [`crates/libimg-bench`](crates/libimg-bench/Cargo.toml) (backed by [`crates/libimg-bench-schema`](crates/libimg-bench-schema/Cargo.toml), [`specs/bench/schema/`](specs/bench/schema/), and `data/benchmarks.sqlite`). Subcommands: `doctor`, `procure`, `sync`, `run`, `sota`, `ingest`, `report`, `dashboard`, `simulate`, and `worker`.
 
 ```bash
 # Probe local environment and available tools
 cargo run --release --locked -p libimg-bench -- doctor --hosts local --quick
 
-# Procure all corpus slices (ci_fast and adversarial are 100% offline/synthetic; full fetches 32 public URLs)
+# Procure all corpus slices (ci_fast and adversarial are 100% offline/synthetic; full fetches 51 public URLs)
 cargo run --release --locked -p libimg-bench -- \
   procure --manifest configs/bench/corpus.lock.toml --slice all --cache-dir /tmp/libimg-corpus
 
@@ -161,6 +162,11 @@ cargo run --release --locked -p libimg-bench -- \
   --baselines configs/bench/baselines --cache-dir /tmp/libimg-corpus \
   --work-dir /tmp/libimg-bench-work --seed 20261227
 
+# Run the unified M20 SOTA suite (codecs, JXL, 37-RAW, color science, wgpu tiled, burst HDR)
+cargo run --release --locked -p libimg-bench -- \
+  sota --config configs/bench/suites/m20_sota.toml --cache-dir /tmp/libimg-corpus \
+  --out /tmp/m20-sota.jsonl
+
 # Export the self-contained static benchmark dashboard (read-only SQLite, zero external CDN)
 cargo run --release --locked --no-default-features -p libimg-bench -- \
   dashboard --db data/benchmarks.sqlite --out /tmp/libimg-bench-site
@@ -174,167 +180,240 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p libimg
 cargo test --doc --locked -p libimg
 ```
 
-### Pareto-Frontier Comparative Snapshot (M19)
+### Unified SOTA Comparative Snapshot (M20)
 
-Recorded in `data/benchmarks.sqlite` at commit `c93289c149a6` on `AMD EPYC 7B13` (Linux `x86_64`, 64C/128T, `rustc 1.93.0`, `--release`, `threads = 1`, `seed = 20261227`, unpinned `cpu_pinning = "none"` on a shared host with 1-min load average `24.2–73.8`; all 18 unfiltered suites recorded sequentially and appended with zero re-runs — the 16 core suites plus `ci_fast_libimg_smartraw` and `full_real_cc0_raw_families`, 16 with `inner_threads_n = [1]` and `ci_fast_libimg_opchain_pipeline` / `ci_fast_libimg_masks_ablation` at their declared `[1, 4]` — 279 new trials, 274 `valid_for_ranking`, 4 skipped, 182 total runs / 2,666 trials / 2,350 leaderboard rows / 261 safety rows; `full_real_cc0_smartraw.toml` is kept intact for GPUs with `>= 384 MB` (`366.2 MiB`) storage-buffer bindings and reported standalone below because host Mesa Lavapipe caps `max_storage_buffer_binding_size` at `128 MiB`). Values are **median ± MAD (ms)**; see the [live dashboard](https://libimg.github.io/libimg/bench/) for full distributions, RSS, and all 11/11 passing `H1–H11` gates (`--baseline image-rs-0.25`: isolated M19-only `11/11` `PASS` with `0 FAIL`, `0 INSUFFICIENT_DATA`, and no prior-run carryover, `H1` `n = 37` geomean `2.091×`, `forbid_unsafe` `1.910×` [`n = 22`], `isolated_simd_asm` `2.386×` [`n = 15`], `H6` `n = 4`, `H9` `n = 10`; cumulative `11/11` `PASS`, `H1` `n = 360` geomean `1.762×`, `forbid_unsafe` `1.508×` [`n = 250`], `isolated_simd_asm` `2.511×` [`n = 110`], `H6` `n = 34`, `H9` `n = 26`).
+Recorded in `data/benchmarks.sqlite` at clean code commit `0a6db01a3847` on `AMD EPYC 7B13` (Linux `x86_64`, 64C/128T, `rustc 1.93.0`, `--release`, shared host): **18** unfiltered declarative `libimg-bench run` suites (`--seed 20261228`, `taskset -c 16-31`, `279` new trials, `274` `valid_for_ranking`) plus the unified `libimg-bench sota` run `run-m20-sota-0a6db01a3847` (`487` `sota_results` rows across 8 categories, `taskset -c 0-7` for CPU/C/CLI, Lavapipe `llvmpipe` for `wgpu_tiled`, `taskset -c 32-47` for WASM/V8) — `19` new runs appended with zero modified or deleted historical rows (**`201` total runs**, **`2,945` trials**, **`2,604` leaderboard rows**, **`281` safety rows**, **`487` SOTA rows**). Explore every input, filter, SHA-256, and inline SVG chart on the [live `/bench` dashboard](https://libimg.github.io/libimg/bench/) (`#/overview`, `#/leaderboard`, `#/color`, `#/wasm`, `#/cut`, `#/compare`, `#/safety`).
 
-- **Methodology (in-process vs. subprocess CLI):** `libimg-safe` (`forbid(unsafe_code)` scalar CPU, SIMD off), `libimg-native-simd` (opt-in `libimg-simd`, runtime-detected AVX2/FMA/F16C/PCLMULQDQ, `isolated_simd_asm`), `image-rs-0.25` (`image` 0.25.10, with `zune-jpeg` 0.5.15's default `x86` feature enabled), and `libimg-bench-ref` run **in-process** over a preloaded `T_mem` slice. `magick-system` (`ImageMagick 7.1.2-34 Q16`, non-HDRI, `MAGICK_THREAD_LIMIT=1`, `OMP_NUM_THREADS=1`, `MAGICK_OCL_DEVICE=OFF`) and `ffmpeg-system` (`ffmpeg 9.1-3`, `-threads 1`, `-filter_threads 1`) run **out-of-process** per invocation, so their wall times include CLI process startup (`magick --version` `8.02 ± 0.28 ms`, `ffmpeg -version` `79.33 ± 2.60 ms`, `warmup = 2`, `n = 15`), warm-cache file read, and writing an uncompressed PPM/PAM/PFM temp file (compare the 64×64 `real_s0_dji_16bit_png` floor below; `ffmpeg`'s `82.35 ms` sits within its `71.61–86.73 ms` startup probe range). On small inputs, CLI latency is dominated by startup overhead rather than codec throughput.
-- **Corpus slices:** [`configs/bench/corpus.lock.toml`](configs/bench/corpus.lock.toml) locks 68 assets: `ci_fast` (24) and `adversarial` (10) remain 100% offline/synthetic; `full` (34) holds 2 synthetic S3/S4 PNGs plus 32 SHA-256-pinned public `CC0-1.0`, `CC-BY-4.0`, `BSD-2-Clause`, and `BSD-3-Clause` URL assets — including 18 `CC0-1.0` `raw.pixls.us` camera RAW/DNG fixtures across 7 families (2 DNG, 6 M18 Sony ARW / Fujifilm RAF / Nikon NEF, and 10 M19 Canon CR3 / Olympus & OM System ORF / Panasonic RW2 / Fujifilm RAF Bayer & lossy fixtures) benchmarked directly against `LibRaw 0.22.1` in the 7-family RAW table below, keeping `H1–H11` `image-rs-0.25` baselines unchanged. Two `CC0-1.0` JXL conformance assets (`real_s1_bicycles_jxl`, `real_s1_patches_jxl`) are verified by `procure --slice full` and benchmarked separately via `plugins/libimg-plugin-jxl` vs. `djxl` `v0.11.2` below (omitted from the in-workspace oracle-gated decode table because in-workspace `libimg` JXL is probe-only, `image-rs` 0.25 has no JXL decoder, and host `ImageMagick 7.1.2-34` lacks a JXL delegate).
+- **Hypothesis gates (`H1–H11`, `--baseline image-rs-0.25`):** isolated M20 **`11/11` `PASS`** (`H1` `n = 37`, `H6` `n = 4`, `H9` `n = 10`); cumulative **`11/11` `PASS`** (`H1` `n = 397`, `H6` `n = 38`, `H9` `n = 36`). `sota_results` is stored in its own `STRICT` table (FK-linked to `runs` and `machines`, with additive `TargetCapabilities`/`UnifiedMemory` columns on `machines` and color-science quality columns on `results`) so external black-box baselines never alter `H1–H11`.
+- **Corpus slices:** [`configs/bench/corpus.lock.toml`](configs/bench/corpus.lock.toml) locks **87** assets: `ci_fast` (24) and `adversarial` (10) are 100% offline/synthetic; `full` (53) holds 2 synthetic S3/S4 PNGs plus **51** SHA-256-pinned public URL assets, including **37** `CC0-1.0` `raw.pixls.us` camera RAW/DNG fixtures across 14 vendor RAW format families + DNG.
+- **Methodology & win/loss rule:** Speedup is `opponent median_ns / libimg median_ns` (matching `/bench`: `> 1.02×` win, `±2%` tie, `< 0.98×` loss). In-process rows (`libimg`, `image-rs 0.25.10`, Host C/C++ libs, `LibRaw 0.22.1`) decode from preloaded memory. `djxl`/`cjxl 0.11.2`, `RawTherapee 5.12`, `darktable 5.4.1` (color science), `magick-system`, and `ffmpeg-system` are black-box CLI subprocesses (including startup and file I/O); `darktable/RawSpeed 5.4.1` RAW unpack reports the `-d perf` `[dt_dev_load_raw]` stage only. All numbers below are generated verbatim from `data/benchmarks.sqlite` with zero cherry-picking.
 
-**Decode** ([`full_real_cc0_decode.toml`](configs/bench/suites/full_real_cc0_decode.toml), `run-20261228T120210Z`, `warmup = 2`, `n = 15` interleaved timed runs, `comparison_mode = "task_equivalent"`, `Class2` oracle `max_abs_err <= 0.04`, `max_rmse <= 0.01`; 81 executed, 3 skipped, 76 `valid_for_ranking`):
+**Real-Corpus Decode** ([`full_real_cc0_decode.toml`](configs/bench/suites/full_real_cc0_decode.toml), `run-20261228T194859Z`, median ± MAD ms, `n = 15`, `\*` = excluded from ranking due to `valid_for_ranking = false`):
 
-| Asset (format, dims) | `libimg-safe` | `libimg-native-simd` | `image-rs-0.25` | `libimg-bench-ref` | `magick-system` (CLI) | `ffmpeg-system` (CLI) |
+| Asset (dims) | `libimg-safe` | `libimg-native-simd` | `image-rs-0.25` | `libimg-bench-ref` | `magick-system` (CLI) | `ffmpeg-system` (CLI) |
 |---|---:|---:|---:|---:|---:|---:|
-| `real_s0_dji_16bit_png` (PNG RGB16, 64×64) | 0.074 ± 0.001 | 0.075 ± 0.006 | 0.107 ± 0.004 | 0.117 ± 0.010 | 14.15 ± 0.56 | 82.35 ± 2.80 |
-| `real_s0_wesaturate_photo_png` (PNG RGB8, 500×500) | 1.77 ± 0.05 | 1.46 ± 0.01 | 1.90 ± 0.04 | 1.88 ± 0.01 | 22.32 ± 0.86 | 94.15 ± 2.05 |
-| `real_s0_wesaturate_alpha_png` (PNG RGBA8, 500×500) | 2.59 ± 0.01 | 2.23 ± 0.03 | 3.07 ± 0.03 | 3.14 ± 0.06 | 27.53 ± 0.47 | 93.57 ± 1.29 |
-| `real_s1_flower_png` (PNG RGB8, 2268×1512) | 30.26 ± 0.13 | 25.72 ± 0.18 | 40.72 ± 1.82 | 35.68 ± 1.09 | 121.38 ± 2.42 | 222.46 ± 10.72 |
-| `real_s1_red_brick_16bit_png` (PNG RGB16, 1024×1024) | 18.57 ± 0.18 | 16.61 ± 0.32 | 28.46 ± 0.94 | 30.64 ± 1.53 | 76.68 ± 2.21 | 168.89 ± 1.70 |
-| `real_s1_red_brick_jpg` (JPEG 4:2:0, 1024×1024) | 6.71 ± 0.13 | 5.27 ± 0.04 | 10.72 ± 0.37 | 10.72 ± 0.25 | 43.24 ± 2.84 | 112.05 ± 2.46 |
-| `real_s1_flower_q85_420_jpg` (JPEG 4:2:0, 2268×1512) | 10.25 ± 0.32 | 7.02 ± 0.05 | 13.78 ± 0.32 | 13.59 ± 0.11 | 73.29 ± 2.20 | 128.22 ± 3.66 |
-| `real_s1_goldengate_exr` (EXR PIZ f16, 1262×860) | 22.56 ± 0.13 | 16.81 ± 0.12 | 38.62 ± 1.12 | 39.43 ± 2.70 | 91.75 ± 3.68\* | 161.35 ± 3.80 |
-| `real_s1_red_brick_exr` (EXR DWAA f16, 1024×1024) | 17.78 ± 0.32 | 15.80 ± 0.57 | 35.22 ± 1.47 | 35.51 ± 1.02 | 83.85 ± 3.26 | 176.12 ± 5.98 |
-| `real_s0_libwebp_lossy_webp` (WebP VP8, 128×128) | 0.295 ± 0.007 | 0.248 ± 0.007 | 0.527 ± 0.008 | 0.528 ± 0.008 | 14.35 ± 0.49 | 83.87 ± 1.70 |
-| `real_s1_libwebp_lossless_webp` (WebP VP8L, 2048×396) | 14.04 ± 0.42 | 11.32 ± 0.31 | 19.47 ± 0.32 | 19.43 ± 0.15 | 48.49 ± 1.73 | 161.50 ± 8.07 |
-| `real_s0_paris_avif` (AVIF YUV444, 403×302) | 4.47 ± 0.46 | 1.62 ± 0.01 | — | 4.15 ± 0.11 | 44.13 ± 1.76 | 91.85 ± 1.55 |
-| `real_s1_sigma_fp_dng` (DNG 12-bit, 1936×1090) | 11.20 ± 0.38 | 6.70 ± 0.20 | — | 143.93 ± 9.44 | 389.31 ± 6.46\* | 130.53 ± 8.53\* |
-| `real_s1_canon_5d3_dng` (DNG 14-bit LJPEG, 1920×818) | 13.36 ± 0.23 | 11.55 ± 0.35 | — | 112.77 ± 3.48 | 323.80 ± 4.03\* | 133.68 ± 6.71\* |
+| `real_s0_dji_16bit_png` (64×64) | 0.075 ± 0.003 | 0.068 ± 0.001 | 0.096 ± 0.002 | 0.095 ± 0.001 | 15.06 ± 0.66 | 85.09 ± 4.11 |
+| `real_s0_wesaturate_photo_png` (500×500) | 1.77 ± 0.03 | 1.57 ± 0.03 | 1.86 ± 0.02 | 1.96 ± 0.02 | 24.91 ± 2.15 | 100.07 ± 4.44 |
+| `real_s0_wesaturate_alpha_png` (500×500) | 2.70 ± 0.03 | 2.25 ± 0.03 | 3.12 ± 0.08 | 3.19 ± 0.06 | 27.31 ± 0.52 | 106.22 ± 7.46 |
+| `real_s1_flower_png` (2268×1512) | 32.16 ± 1.09 | 28.64 ± 1.37 | 35.24 ± 0.84 | 34.36 ± 0.24 | 123.71 ± 1.84 | 213.64 ± 5.63 |
+| `real_s1_red_brick_16bit_png` (1024×1024) | 19.97 ± 0.73 | 16.28 ± 0.09 | 28.93 ± 1.04 | 29.24 ± 1.07 | 76.95 ± 2.70 | 174.39 ± 2.11 |
+| `real_s1_red_brick_jpg` (1024×1024) | 6.61 ± 0.09 | 5.29 ± 0.03 | 11.09 ± 0.21 | 11.09 ± 0.27 | 39.89 ± 0.27 | 115.59 ± 3.82 |
+| `real_s1_flower_q85_420_jpg` (2268×1512) | 9.85 ± 0.06 | 7.26 ± 0.12 | 15.72 ± 1.19 | 13.84 ± 0.25 | 69.60 ± 0.92 | 138.65 ± 12.67 |
+| `real_s1_goldengate_exr` (1262×860) | 24.65 ± 1.72 | 16.96 ± 0.09 | 21.19 ± 1.25 | 21.90 ± 1.37 | 94.70 ± 4.08\* | 168.59 ± 4.92 |
+| `real_s1_red_brick_exr` (1024×1024) | 18.88 ± 0.39 | 15.42 ± 0.27 | 20.24 ± 0.56 | 20.47 ± 1.02 | 85.90 ± 2.30 | 172.12 ± 3.65 |
+| `real_s0_libwebp_lossy_webp` (128×128) | 0.307 ± 0.012 | 0.253 ± 0.015 | 0.542 ± 0.013 | 0.561 ± 0.022 | 16.01 ± 0.74 | 92.50 ± 5.25 |
+| `real_s1_libwebp_lossless_webp` (2048×396) | 13.46 ± 0.12 | 11.50 ± 0.56 | 19.61 ± 0.59 | 21.19 ± 0.57 | 49.16 ± 1.12 | 173.95 ± 7.65 |
+| `real_s0_paris_avif` (403×302) | 3.69 ± 0.09 | 1.74 ± 0.08 | — | 3.78 ± 0.14 | 31.34 ± 0.58 | 98.30 ± 4.20 |
+| `real_s1_sigma_fp_dng` (1936×1090) | 10.00 ± 0.08 | 6.11 ± 0.12 | — | 141.93 ± 6.02 | 404.50 ± 17.85\* | 120.30 ± 2.39\* |
+| `real_s1_canon_5d3_dng` (1920×818) | 13.82 ± 0.28 | 11.02 ± 0.08 | — | 107.36 ± 4.13 | 328.39 ± 5.69\* | 130.90 ± 4.80\* |
 
-Across the 11 paired `image-rs-0.25` assets (within-stratum `src_mp_s` ratios from unrounded `median_ns`), `libimg-native-simd` wins **11/11** at `1.30–2.30×` (`1.764×` geomean, 11/11 non-overlapping MAD), and scalar `forbid(unsafe_code)` `libimg-safe` wins **11/11** at `1.07–1.98×` (`1.469×` geomean, 11/11 non-overlapping MAD; including `real_s1_flower_q85_420_jpg` at `1.34×` safe / `1.96×` SIMD against `zune-jpeg`'s default `x86` SIMD; against `libimg-bench-ref`, safe wins 11/11 and SIMD wins 11/11 at `1.477×` safe and `1.773×` SIMD geomean). Both `libimg-safe` and `libimg-native-simd` use lower peak RSS (`VmHWM`) than `image-rs-0.25` on all 7/7 paired S1 assets (`13.3–28.5 MiB` safe and `13.4–28.6 MiB` SIMD vs. `15.3–90.4 MiB` `image-rs-0.25`, e.g. `real_s1_goldengate_exr` `28.5`/`28.6` vs. `90.4 MiB`, `real_s1_red_brick_exr` `27.8`/`27.2` vs. `69.9 MiB`, `real_s1_red_brick_16bit_png` `21.4`/`20.5` vs. `31.5 MiB`, `real_s1_flower_png` `23.1`/`22.8` vs. `32.7 MiB`, `real_s1_flower_q85_420_jpg` `19.1`/`18.8` vs. `28.6 MiB`). In the synthetic `ci_fast_libimg_m3_codecs_v1` and `ci_fast_libimg_m4_codecs_v1` suites (GIF, TIFF, WebP, ICO, BMP, HDR, TGA), `libimg-safe` wins **7/7** vs. `image-rs-0.25` (`1.05–4.05×`, `2.255×` geomean; `syn_s0_uialpha_ico` `1.05×` overlaps within MAD). In `ci_fast_libimg_streaming_v1` (`run-20261228T120840Z`, `warmup = 1`, `n = 5`), the in-place 12 KiB Q20 `AffineRgb8Lut` (with exact-`f32` fallback and 16-pixel flat-run fast path) completes `syn_s3_gradient_png` in `587.60 ± 24.38 ms` (`VmHWM` `11.0 MiB`, `peak_live` `3.15 MiB`) and `syn_s4_checker_png` in `232.39 ± 3.43 ms` (`VmHWM` `10.9 MiB`, `peak_live` `2.88 MiB`; here `alloc_count = 0`, so `peak_live` reports `vm_hwm - rss_baseline` from the isolated worker child, including file-backed `.text` page-fault and baseline RSS jitter). In `ci_fast_libimg_opchain_pipeline_v1` (`run-20261228T120600Z`, `warmup = 2`, `n = 10`), `libimg-safe` at `t1` uses the fused sequential span/LUT path and reaches `14.10 ± 0.74 ms` (`VmHWM` `27.6 MiB`, `peak_live` `13.49 MiB`) on `syn_s2_noise_png` and `3.30 ± 0.09 ms` (`VmHWM` `12.2 MiB`, `peak_live` `4.00 MiB`) on `syn_s1_uialpha_png`, beating `t4` (`22.74 ± 0.45 ms`, `peak_live` `45.21 MiB`, and `3.84 ± 0.20 ms`, `peak_live` `7.96 MiB`) because custom `RayonExecutor` stays on the full-frame `f32` path. In `ci_fast_libimg_wgpu_v1` (`run-20261228T120922Z`, Lavapipe `llvmpipe`, `warmup = 2`, `n = 7`, `load1` `54.1–56.9`), lazy `OnceLock` pipeline compilation (3 eager core + 16 lazy specialized pipelines) records `t_cold_init` at `131.37 ms` and `VmHWM` at `90.0` / `101.2` / `185.9 MiB` across `syn_s0_checker_png` / `syn_s1_uialpha_png` / `syn_s2_noise_png` with 19 built-in WGSL shaders. On `real_s0_paris_avif`, `libimg-native-simd` reaches `1.62 ± 0.01 ms` (`2.76×` vs. `libimg-safe` at `4.47 ± 0.46 ms`, `2.56×` vs. `libimg-bench-ref` at `4.15 ± 0.11 ms`, which calls scalar `libimg::decode_avif` for AVIF determinism checks). \*Recorded with `fidelity_passed = false` and `valid_for_ranking = false` (excluded from leaderboard ranking): non-HDRI `ImageMagick` Q16 clamps super-white `GoldenGate.exr` values (peak `685.5`) to `[0, 1]` (`max_abs_err = 684.5`, `rmse = 0.9611`; `ffmpeg` via `zscale`→PFM, `libimg-safe`, and `libimg-native-simd` are bit-exact), and `magick`/`ffmpeg` DNG outputs diverge from the `libimg-bench-ref` linear `f64` DNG develop pipeline (`max_abs_err = 0.386–0.736`, `rmse = 0.0099–0.0351`) due to differing demosaic/white-balance/color-matrix processing (`libimg-safe` matches with `max_abs_err <= 3.28e-07`, `libimg-native-simd` `<= 2.98e-07`). `—` indicates unsupported format skipped by the runner.
+Across the 11 paired `image-rs-0.25` real-corpus decode assets, `libimg-native-simd` achieves **`1.566×`** geomean (`1.19–2.17×`, `11/11` faster) and `libimg-safe` achieves **`1.284×`** geomean (`0.86–1.77×`, `10/11` faster).
 
-**Pipeline** ([`full_real_cc0_pipeline.toml`](configs/bench/suites/full_real_cc0_pipeline.toml), `run-20261228T120407Z`, `warmup = 2`, `n = 15` interleaved timed runs, `comparison_mode = "task_equivalent"`, `decode → crop(16,16,1920,1280 clamped) → blur(σ=1.5) → resize(0.5× bilinear/triangle) → sink`, `Class4` oracle `min_ssim = 0.98`, `min_psnr = 32.0`, `max_rmse = 0.025`; 36/36 `valid_for_ranking`):
+**Classic Codecs — In-Process 1T vs. Host C/C++ & `image-rs 0.25.10`** (`run-m20-sota-0a6db01a3847`, `warmup = 2`, `n = 15`, `min_sample_ms = 50`, median ms):
 
-| Asset (output dims) | `libimg-safe` | `libimg-native-simd` | `image-rs-0.25` | `libimg-bench-ref` | `magick-system` (CLI) | `ffmpeg-system` (CLI) |
+| Input (fmt, dims) | `libimg` Safe | `libimg` SIMD | `image-rs` | SIMD / `img-rs` | Host C lib | Host C (ms) | SIMD / Host C |
+|---|---:|---:|---:|---:|---|---:|---:|
+| `real_s0_dji_16bit_png` (png, 64×64) | 0.072 | 0.064 | 0.093 | 1.45× | libpng 1.6.59 | 0.265 | 4.14× |
+| `real_s0_wesaturate_photo_png` (png, 500×500) | 1.83 | 1.47 | 1.86 | 1.26× | libpng 1.6.59 | 3.76 | 2.55× |
+| `real_s0_wesaturate_alpha_png` (png, 500×500) | 2.80 | 2.38 | 3.20 | 1.34× | libpng 1.6.59 | 5.81 | 2.44× |
+| `real_s1_flower_png` (png, 2268×1512) | 31.43 | 26.67 | 35.98 | 1.35× | libpng 1.6.59 | 60.11 | 2.25× |
+| `real_s1_red_brick_16bit_png` (png, 1024×1024) | 19.53 | 16.72 | 24.84 | 1.49× | libpng 1.6.59 | 40.29 | 2.41× |
+| `real_s1_red_brick_jpg` (jpeg, 1024×1024) | 6.81 | 5.93 | 13.46 | 2.27× | libjpeg-turbo 3.1.3 | 8.71 | 1.47× |
+| `real_s1_flower_q85_420_jpg` (jpeg, 2268×1512) | 10.58 | 7.95 | 13.86 | 1.74× | libjpeg-turbo 3.1.3 | 11.05 | 1.39× |
+| `real_s1_goldengate_exr` (exr, 1262×860) | 26.87 | 19.86 | 18.80 | 0.95× | OpenEXR 3.4.16 | 28.33 | 1.43× |
+| `real_s1_red_brick_exr` (exr, 1024×1024) | 18.67 | 15.48 | 16.58 | 1.07× | OpenEXR 3.4.16 | 21.72 | 1.40× |
+| `real_s0_libwebp_lossy_webp` (webp, 128×128) | 0.287 | 0.248 | 0.528 | 2.12× | libwebp 1.6.0 | 0.312 | 1.26× |
+| `real_s1_libwebp_lossless_webp` (webp, 2048×396) | 13.65 | 11.30 | 19.76 | 1.75× | libwebp 1.6.0 | 18.44 | 1.63× |
+| `real_s0_paris_avif` (avif, 403×302) | 3.55 | 1.74 | — | — | libavif 1.4.2 (dav1d) | 2.54 | 1.46× |
+| `real_s1_sigma_fp_dng` (dng, 1936×1090) | 12.57 | 8.28 | — | — | — | — | — |
+| `real_s1_canon_5d3_dng` (dng, 1920×818) | 14.15 | 12.12 | — | — | — | — | — |
+| `syn_s1_apsc_dng` (dng, 256×256) | 0.299 | 0.193 | — | — | — | — | — |
+| `syn_s1_gradient_tiff` (tiff, 256×256) | 0.008 | 0.008 | 0.021 | 2.58× | libtiff 4.7.2 | 0.064 | 7.70× |
+| `syn_s0_anim_gif` (gif, 128×128) | 0.014 | 0.014 | 0.061 | 4.37× | giflib 6.1.3 | 0.153 | 10.8× |
+| `syn_s1_gradient_bmp` (bmp, 256×256) | 0.059 | 0.060 | 0.254 | 4.25× | — | — | — |
+| `syn_s1_uialpha_tga` (tga, 256×256) | 0.044 | 0.046 | 0.098 | 2.14× | — | — | — |
+| `syn_s0_gradient_ppm` (pnm, 256×256) | 0.005 | 0.006 | 0.008 | 1.40× | — | — | — |
+| `syn_s1_radiance_hdr` (hdr, 256×256) | 0.218 | 0.214 | 0.237 | 1.11× | — | — | — |
+| `syn_s0_uialpha_ico` (ico, 128×128) | 0.020 | 0.018 | 0.022 | 1.17× | — | — | — |
+| `syn_s1_uialpha_qoi` (qoi, 512×512) | 4.17 | 4.21 | 0.829 | 0.20× | — | — | — |
+| `real_s0_wesaturate_photo_qoi` (qoi, 500×500) | 4.50 | 4.26 | 1.53 | 0.36× | — | — | — |
+
+Summary: vs. Host C/C++ (14 paired), `libimg` SIMD is **`14W/0T/0L`** (**`2.33×`** geomean, `1.26–10.85×`; Safe `1.92×` geomean). Vs. `image-rs 0.25.10` (20 paired, including QOI/PPM/BMP/TGA/HDR/ICO), `libimg` SIMD is **`17W/0T/3L`** (**`1.41×`** geomean, `0.20–4.37×`). Note: `libimg` SIMD is `bit_exact` vs. Safe on 21/24 inputs and `within_tol` (`max_abs_err <= 2.38e-7`) on the 3 `f32` DNGs.
+
+**Native Lossless Modular JPEG XL vs. `djxl`/`cjxl 0.11.2` CLI** (`run-m20-sota-0a6db01a3847`, `forbid_unsafe`, `n = 7`; `djxl`/`cjxl` include CLI startup & file I/O):
+
+| Workload | Case | `libimg` JXL | Oracle CLI | Ratio | Parity |
+|---|---|---:|---:|---:|---|
+| `jxl_encode_lossless` | `synth_rgb8_600x300` | 6.86 ms | 62.61 ms (cjxl-0.11.2) | 9.13× | `bit_exact` |
+| `jxl_decode_lossless` | `synth_rgb8_600x300_libimg` | 13.70 ms | 20.51 ms (djxl-0.11.2) | 1.50× | `bit_exact` |
+| `jxl_decode_lossless` | `synth_rgb8_600x300_cjxl_e5` | 45.69 ms | 57.22 ms (djxl-0.11.2) | 1.25× | `bit_exact` |
+| `jxl_encode_lossless` | `real_dji_16bit` | 227.4 µs | 12.37 ms (cjxl-0.11.2) | 54.4× | `bit_exact` |
+| `jxl_decode_lossless` | `real_dji_16bit_libimg` | 355.4 µs | 12.94 ms (djxl-0.11.2) | 36.4× | `bit_exact` |
+| `jxl_decode_lossless` | `real_dji_16bit_cjxl_e5` | 1.18 ms | 14.36 ms (djxl-0.11.2) | 12.2× | `bit_exact` |
+| `jxl_encode_lossless` | `real_keong_500` | 9.74 ms | 79.17 ms (cjxl-0.11.2) | 8.12× | `bit_exact` |
+| `jxl_decode_lossless` | `real_keong_500_libimg` | 20.00 ms | 30.28 ms (djxl-0.11.2) | 1.51× | `bit_exact` |
+| `jxl_decode_lossless` | `real_keong_500_cjxl_e5` | 84.57 ms | 75.65 ms (djxl-0.11.2) | 0.89× | `bit_exact` |
+| `jxl_encode_lossless` | `real_alpha_500` | 10.59 ms | 94.17 ms (cjxl-0.11.2) | 8.89× | `bit_exact` |
+| `jxl_decode_lossless` | `real_alpha_500_libimg` | 24.05 ms | 29.80 ms (djxl-0.11.2) | 1.24× | `bit_exact` |
+| `jxl_decode_lossless` | `real_alpha_500_cjxl_e5` | 94.81 ms | 97.90 ms (djxl-0.11.2) | 1.03× | `bit_exact` |
+| `jxl_conformance` | `real_s1_bicycles_jxl` | — | — | — | `unsupported` (fail-closed UnsupportedFeature (XYB; handled via libimg-plugin-jxl)) |
+| `jxl_conformance` | `real_s1_patches_jxl` | — | — | — | `unsupported` (fail-closed UnsupportedFeature (VarDCT/want_icc; handled via libimg-plugin-jxl)) |
+
+**14-Vendor 37-RAW Unpack Matrix vs. `LibRaw 0.22.1` & `darktable/RawSpeed 5.4.1`** (`run-m20-sota-0a6db01a3847`, median ms; `libimg` & `LibRaw` in-process `n = 5`, `darktable` `-d perf` `[dt_dev_load_raw]` `n = 3`):
+
+| Fixture (fmt, dims) | Safe 1T | SIMD 1T | SIMD 8T | LibRaw 1T | LibRaw 8T | vs LR 1T | DT/RS 1T | DT/RS 8T | vs DT 1T |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `real_s1_sigma_fp_dng` (dng, 1936×1090) | 1.45 | 1.41 | 1.80 | 23.04 | 24.18 | 16.3× | 11.00 | 13.00 | 7.79× |
+| `real_s1_canon_5d3_dng` (dng, 1920×818) | 7.45 | 7.52 | 7.81 | 36.55 | 34.52 | 4.86× | — | — | — |
+| `real_s2_sony_a7s_arw` (arw, 2816×1872) | 18.86 | 3.97 | 3.08 | 29.77 | 30.27 | 7.51× | 44.00 | 27.00 | 11.1× |
+| `real_s2_sony_a7m4_arw` (arw, 5120×3584) | 126.20 | 142.29 | 32.55 | 328.67 | 326.64 | 2.31× | 142.00 | 58.00 | 1.00× |
+| `real_s2_fuji_xt2_raf` (raf, 6000×4000) | 336.62 | 345.52 | 77.97 | 1315.7 | 195.74 | 3.81× | 1068.0 | 220.00 | 3.09× |
+| `real_s2_fuji_xs10_raf` (raf, 6240×4160) | 399.01 | 402.02 | 139.45 | 1465.7 | 334.60 | 3.65× | 1147.0 | 311.00 | 2.85× |
+| `real_s3_fuji_gfx50s_raf` (raf, 8256×6192) | 697.68 | 701.13 | 184.44 | 2270.2 | 414.62 | 3.24× | 1875.0 | 446.00 | 2.67× |
+| `real_s2_fuji_xs10_lossy_raf` (raf, 6240×4160) | 1234.6 | 1291.2 | 330.01 | 1661.8 | 403.16 | 1.29× | — | — | — |
+| `real_s2_nikon_d3_nef` (nef, 4288×2844) | 53.41 | 53.40 | 53.37 | 279.61 | 261.41 | 5.24× | 76.00 | 76.00 | 1.42× |
+| `real_s2_nikon_z30_nef` (nef, 5600×3728) | 102.33 | 96.48 | 96.22 | 463.16 | 468.05 | 4.80× | 150.00 | 151.00 | 1.55× |
+| `real_s2_nikon_d3_12ll_nef` (nef, 4288×2844) | 53.30 | 53.23 | 55.86 | 272.54 | 282.55 | 5.12× | 69.00 | 71.00 | 1.30× |
+| `real_s2_nikon_d2h_12lossy_nef` (nef, 2496×1648) | 21.86 | 21.42 | 22.63 | 85.19 | 76.68 | 3.98× | 31.00 | 29.00 | 1.45× |
+| `real_s2_nikon_d3_14lossy_nef` (nef, 4288×2844) | 62.84 | 63.74 | 63.80 | 285.07 | 280.70 | 4.47× | 79.00 | 74.00 | 1.24× |
+| `real_s2_canon_40d_cr2` (cr2, 3944×2622) | 49.14 | 48.24 | 52.41 | 259.92 | 239.39 | 5.39× | 62.00 | 62.00 | 1.29× |
+| `real_s2_canon_r6_cr3` (cr3, 3408×2272) | 88.17 | 69.86 | 29.68 | 94.55 | 25.03 | 1.35× | 103.00 | 48.00 | 1.47× |
+| `real_s2_canon_m50_craw_cr3` (cr3, 6000×4000) | 285.02 | 191.75 | 56.05 | 331.86 | 89.62 | 1.73× | 346.00 | 128.00 | 1.80× |
+| `real_s2_canon_r6m2_craw_dp_cr3` (cr3, 3744×2496) | 111.24 | 80.69 | 37.61 | 131.31 | 37.78 | 1.63× | 168.00 | 69.00 | 2.08× |
+| `real_s2_olympus_em1m2_orf` (orf, 5240×3912) | 319.05 | 318.81 | 328.03 | 517.55 | 529.49 | 1.62× | 355.00 | 368.00 | 1.11× |
+| `real_s2_om_system_om1_orf` (orf, 5220×3912) | 395.87 | 388.47 | 397.72 | 669.08 | 640.15 | 1.72× | 411.00 | 366.00 | 1.06× |
+| `real_s2_panasonic_lx7_rw2` (rw2, 2736×2736) | 40.08 | 38.00 | 7.02 | 69.02 | 76.98 | 1.82× | 44.00 | 23.00 | 1.16× |
+| `real_s2_panasonic_gh5s_rw2` (rw2, 2752×2752) | 6.22 | 2.07 | 1.76 | 17.59 | 17.83 | 8.51× | 28.00 | 24.00 | 13.5× |
+| `real_s2_panasonic_s5_rw2` (rw2, 6000×4000) | 19.65 | 8.11 | 8.05 | 25.57 | 25.08 | 3.15× | 60.00 | 56.00 | 7.40× |
+| `real_s2_panasonic_s9_rw2` (rw2, 6000×4000) | 160.71 | 157.29 | 97.88 | 340.73 | 177.81 | 2.17× | 239.00 | 149.00 | 1.52× |
+| `real_s2_pentax_istds_pef` (pef, 3040×2024) | 4.42 | 3.99 | 4.11 | 28.80 | 28.16 | 7.22× | 19.00 | 19.00 | 4.76× |
+| `real_s2_pentax_k10d_pef` (pef, 3936×2624) | 49.59 | 49.79 | 50.27 | 176.77 | 158.95 | 3.55× | 58.00 | 56.00 | 1.16× |
+| `real_s2_pentax_k1m2_pef` (pef, 4832×3238) | 79.69 | 79.70 | 81.26 | 276.45 | 263.31 | 3.47× | 102.00 | 108.00 | 1.28× |
+| `real_s2_samsung_ex1_srw` (srw, 3688×2780) | 1.56 | 1.66 | 1.63 | 13.28 | 13.11 | 8.00× | 22.00 | 28.00 | 13.3× |
+| `real_s2_samsung_nx5_srw` (srw, 4704×3124) | 10.26 | 11.58 | 11.82 | 66.77 | 73.35 | 5.76× | 54.00 | 52.00 | 4.66× |
+| `real_s2_samsung_nx210_srw` (srw, 5632×3720) | 15.54 | 16.26 | 15.72 | 100.38 | 98.37 | 6.17× | 68.00 | 66.00 | 4.18× |
+| `real_s2_samsung_nx3000_srw` (srw, 5600×3714) | 95.88 | 90.85 | 90.48 | 364.20 | 320.72 | 4.01× | 131.00 | 130.00 | 1.44× |
+| `real_s2_leica_dlux109_rwl` (rwl, 3088×3088) | 50.17 | 47.13 | 9.99 | 119.01 | 109.12 | 2.53× | 55.00 | 36.00 | 1.17× |
+| `real_s2_leica_vlux5_rwl` (rwl, 5472×3648) | 100.35 | 104.71 | 19.10 | 231.97 | 213.52 | 2.22× | 112.00 | 67.00 | 1.07× |
+| `real_s3_hasselblad_h3d_3fr` (3fr, 7262×5456) | 206.08 | 209.87 | 214.72 | 611.78 | 623.31 | 2.92× | 238.00 | 227.00 | 1.13× |
+| `real_s2_leaf_aptus22_mos` (mos, 4008×5344) | 160.51 | 161.48 | 163.26 | 541.16 | 569.30 | 3.35× | — | — | — |
+| `real_s2_epson_rd1_erf` (erf, 3040×2024) | 3.32 | 3.53 | 3.73 | 32.70 | 35.80 | 9.28× | 20.00 | 21.00 | 5.67× |
+| `real_s1_minolta_dimage5_mrw` (mrw, 2056×1544) | 0.299 | 0.287 | 0.283 | 4.57 | 4.39 | 15.9× | 12.00 | 13.00 | 41.9× |
+| `real_s2_minolta_dynax5d_mrw` (mrw, 3016×2008) | 4.23 | 5.23 | 4.70 | 35.95 | 28.26 | 6.87× | 19.00 | 21.00 | 3.63× |
+
+Summary (37/37 `libimg` `safe == simd == 8T` `bit_exact`): vs. `LibRaw 0.22.1`, `libimg` SIMD 1T is **`37W/0T/0L`** (**`3.88×`** geomean, `1.29–16.32×`) and SIMD 8T is **`35W/1T/1L`** (**`4.23×`** geomean). Vs. `darktable/RawSpeed 5.4.1` (`34/37` loaded, `3` unsupported), SIMD 1T is **`33W/1T/0L`** (**`2.53×`** geomean) and SIMD 8T is **`33W/0T/1L`** (**`2.79×`** geomean). Note: the 3 `cr3` fixtures route through `darktable`'s `LibRaw` fallback, and the 3 unsupported `darktable` fixtures are `real_s1_canon_5d3_dng`, `real_s2_fuji_xs10_lossy_raf`, and `real_s2_leaf_aptus22_mos` (all verified `rc = 1` on export). Direct uncropped `LibRaw` `sizes.width×height` active-area SHA-256 matches `libimg` on 9/37 fixtures; the remaining 28/37 have different `sizes.width×height` vs. `libimg` crop dimensions (exact dims recorded in `sota_results.notes`; `libimg-raw` decode code is unchanged from `43aab81fbed4`).
+
+**Color Science Quality & Speed vs. `RawTherapee 5.12` & `darktable 5.4.1`** (`run-m20-sota-0a6db01a3847`; external rows are 1T black-box CLI on the exact exported DNG charts & CC0 RAWs):
+
+| Workload | Input | Engine | Thr | Median | PSNR (dB) | Stripe (dB) | FC RMS | ΔE00 (mean/max) | HL RMSE |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `cc24_dcp` | `synth_cc24_dcp` | libimg DCP + AMaZE | 1T | 5.96 ms | — | — | — | 0.01 / 0.02 | — |
+| `cc24_dcp` | `synth_cc24_dcp` | libimg DCP + RCD | 1T | 4.18 ms | — | — | — | 0.01 / 0.02 | — |
+| `cc24_dcp` | `synth_cc24_dcp` | RawTherapee 5.12 AMaZE | 1T | 76.69 ms | — | — | — | 0.00 / 0.01 | — |
+| `cc24_dcp` | `synth_cc24_dcp` | darktable 5.4.1 RCD | 1T | 1.06 s | — | — | — | 0.00 / 0.01 | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | libimg Bilinear | 1T | 2.51 ms | 16.38 | 13.38 | 0.1517 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | libimg MHC | 1T | 3.19 ms | 28.82 | 25.93 | 0.0442 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | libimg RCD (safe) | 1T | 15.67 ms | 57.46 | 92.25 | 0.0016 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | libimg RCD (SIMD) | 1T | 11.21 ms | 57.46 | 92.25 | 0.0016 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | libimg AMaZE (safe) | 1T | 24.23 ms | 61.54 | 91.23 | 0.0009 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | libimg AMaZE (SIMD) | 1T | 19.92 ms | 61.54 | 91.23 | 0.0009 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | libimg DualRcdAmaze (safe) | 1T | 43.22 ms | 60.32 | 91.92 | 0.0010 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | libimg DualRcdAmaze (SIMD) | 1T | 37.69 ms | 60.32 | 91.92 | 0.0010 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | RawTherapee 5.12 AMaZE | 1T | 109.94 ms | 49.78 | 47.95 | 0.0039 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | RawTherapee 5.12 RCD | 1T | 92.85 ms | 46.80 | 47.95 | 0.0049 | — | — |
+| `demosaic_bayer_512` | `synth_bayer_512` | darktable 5.4.1 RCD | 1T | 855.43 ms | 48.81 | 88.25 | 0.0036 | — | — |
+| `demosaic_xtrans_516` | `synth_xtrans_516` | libimg X-Trans Bilinear | 1T | 37.30 ms | 14.84 | 11.83 | 0.1989 | — | — |
+| `demosaic_xtrans_516` | `synth_xtrans_516` | libimg X-Trans Directional | 1T | 30.02 ms | 38.31 | 91.19 | 0.0124 | — | — |
+| `demosaic_xtrans_516` | `synth_xtrans_516` | libimg XTransMarkesteijn | 1T | 46.05 ms | 60.41 | 91.20 | 0.0013 | — | — |
+| `demosaic_xtrans_516` | `synth_xtrans_516` | libimg XTransMarkesteijn | 8T | 13.02 ms | 60.41 | 91.20 | 0.0013 | — | — |
+| `demosaic_xtrans_516` | `synth_xtrans_516` | RawTherapee 5.12 3-pass | 1T | 133.47 ms | 44.81 | 87.09 | 0.0058 | — | — |
+| `demosaic_xtrans_516` | `synth_xtrans_516` | darktable 5.4.1 Markesteijn | 1T | 962.81 ms | 48.06 | 84.71 | 0.0038 | — | — |
+| `highlight_recovery` | `synth_hl_neutral_256` | libimg HL None | 1T | 46.0 µs | 20.28 | — | — | — | 0.0968 |
+| `highlight_recovery` | `synth_hl_neutral_256` | libimg HL Clip | 1T | 128.3 µs | 15.10 | — | — | — | 0.1758 |
+| `highlight_recovery` | `synth_hl_neutral_256` | libimg HL ColorRatio | 1T | 851.5 µs | 120.00 | — | — | — | 0.0000 |
+| `highlight_recovery` | `synth_hl_neutral_256` | libimg HL LCH | 1T | 959.4 µs | 120.00 | — | — | — | 0.0000 |
+| `highlight_recovery` | `synth_hl_neutral_256` | libimg HL Guided | 1T | 3.37 ms | 120.00 | — | — | — | 0.0000 |
+| `highlight_recovery` | `synth_hl_warm_128` | libimg HL None | 1T | 17.5 µs | 20.26 | — | — | — | 0.0971 |
+| `highlight_recovery` | `synth_hl_warm_128` | libimg HL Clip | 1T | 36.1 µs | 12.55 | — | — | — | 0.2358 |
+| `highlight_recovery` | `synth_hl_warm_128` | libimg HL ColorRatio | 1T | 217.4 µs | 30.33 | — | — | — | 0.0304 |
+| `highlight_recovery` | `synth_hl_warm_128` | libimg HL LCH | 1T | 273.9 µs | 20.55 | — | — | — | 0.0939 |
+| `highlight_recovery` | `synth_hl_warm_128` | libimg HL Guided | 1T | 740.7 µs | 35.06 | — | — | — | 0.0177 |
+| `lateral_ca_defringe` | `synth_ca_512` | Uncorrected (ref) | 1T | 274.3 µs | 40.40 | — | 0.0117 | — | — |
+| `lateral_ca_defringe` | `synth_ca_512` | libimg Auto CA + Defringe | 1T | 31.40 ms | 40.97 | — | 0.0110 | — | — |
+| `lateral_ca_defringe` | `synth_ca_512` | libimg Manual CA (±0.003) | 1T | 53.33 ms | 64.88 | — | 0.0007 | — | — |
+| `real_demosaic_xtrans` | `real_s2_fuji_xt2_raf` | libimg X-Trans Directional | 1T | 2.77 s | — | — | — | — | — |
+| `real_demosaic_xtrans` | `real_s2_fuji_xt2_raf` | libimg XTransMarkesteijn | 1T | 3.94 s | — | — | — | — | — |
+| `real_demosaic_xtrans` | `real_s2_fuji_xt2_raf` | libimg XTransMarkesteijn | 8T | 668.16 ms | — | — | — | — | — |
+| `real_demosaic_xtrans` | `real_s2_fuji_xt2_raf` | RawTherapee 5.12 3-pass | 1T | 7.17 s | — | — | — | — | — |
+| `real_demosaic_xtrans` | `real_s2_fuji_xt2_raf` | darktable 5.4.1 Markesteijn | 1T | 5.99 s | — | — | — | — | — |
+| `real_develop_bayer` | `real_s1_sigma_fp_dng` | libimg RCD (SIMD) | 1T | 103.44 ms | — | — | — | — | — |
+| `real_develop_bayer` | `real_s1_sigma_fp_dng` | libimg AMaZE (SIMD) | 1T | 174.66 ms | — | — | — | — | — |
+| `real_develop_bayer` | `real_s1_sigma_fp_dng` | libimg DualRcdAmaze (SIMD) | 1T | 306.82 ms | — | — | — | — | — |
+| `real_develop_bayer` | `real_s1_sigma_fp_dng` | libimg AMaZE+Guided+Sigmoid | 1T | 742.11 ms | — | — | — | — | — |
+| `real_develop_bayer` | `real_s1_sigma_fp_dng` | RawTherapee 5.12 AMaZE | 1T | 378.23 ms | — | — | — | — | — |
+| `real_develop_bayer` | `real_s1_sigma_fp_dng` | RawTherapee 5.12 RCD | 1T | 311.58 ms | — | — | — | — | — |
+| `real_develop_bayer` | `real_s1_sigma_fp_dng` | darktable 5.4.1 RCD | 1T | 1.12 s | — | — | — | — | — |
+| `tone_map_sigmoid` | `synth_sigmoid_512` | libimg Sigmoid | 1T | 37.08 ms | — | — | — | — | — |
+
+**2D-Tiled `wgpu` SmartRAW (51.1 MP `fuji_gfx50s` & `1024×768` Seam Crops)** (`run-m20-sota-0a6db01a3847`, Lavapipe `llvmpipe` multi-threaded vs. 1T CPU, 24 built-in + 2 direct WGSL shaders, `vram_live_bytes = 0` after every run):
+
+| Pipeline | Input (dims) | Engine | Median | Peak VRAM | Cap | Tiles (inner/halo) | Seam maxΔ | CPU maxΔ |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `mhc_sigmoid` | `real_s3_fuji_gfx50s_raf` (8256×6192) | libimg CPU 1T (ref) | 8.83 s | — | — | — | — | — |
+| `mhc_sigmoid` | `real_s3_fuji_gfx50s_raf` (8256×6192) | libimg wgpu 2D-Tiled | 955.61 ms | 52.28 MiB | 128.00 MiB | 63 (1024/+2) | — | 2.384e-07 |
+| `hp_rcd_defringe_sigmoid` | `real_s3_fuji_gfx50s_raf` (8256×6192) | libimg CPU 1T (ref) | 34.97 s | — | — | — | — | — |
+| `hp_rcd_defringe_sigmoid` | `real_s3_fuji_gfx50s_raf` (8256×6192) | libimg wgpu 2D-Tiled | 3.61 s | 72.14 MiB | 192.00 MiB | 63 (1024/+20) | — | 3.763e-06 |
+| `dual_full_w2` | `real_s3_fuji_gfx50s_raf` (8256×6192) | libimg wgpu 2D-Tiled | 14.46 s | 127.58 MiB | 128.00 MiB | 108 (744/+39) | — | — |
+| `crop_rcd` | `gfx50s_crop_1024x768` (1024×768) | libimg CPU 1T (ref) | 48.17 ms | — | — | — | — | — |
+| `crop_rcd` | `gfx50s_crop_1024x768` (1024×768) | libimg wgpu 2D-Tiled | 70.06 ms | 4.39 MiB | — | 20 (251/+6) | 0.000e0 | 4.321e-07 |
+| `crop_amaze` | `gfx50s_crop_1024x768` (1024×768) | libimg CPU 1T (ref) | 71.35 ms | — | — | — | — | — |
+| `crop_amaze` | `gfx50s_crop_1024x768` (1024×768) | libimg wgpu 2D-Tiled | 77.75 ms | 5.72 MiB | — | 20 (251/+10) | 0.000e0 | 7.078e-08 |
+| `crop_dual_full_w2` | `gfx50s_crop_1024x768` (1024×768) | libimg CPU 1T (ref) | 548.94 ms | — | — | — | — | — |
+| `crop_dual_full_w2` | `gfx50s_crop_1024x768` (1024×768) | libimg wgpu 2D-Tiled | 440.03 ms | 9.12 MiB | — | 12 (256/+21) | 4.470e-08 | 1.192e-07 |
+| `crop_xtrans_full_w2` | `fuji_xt2_crop_1024x768` (1024×768) | libimg CPU 1T (ref) | 511.38 ms | — | — | — | — | — |
+| `crop_xtrans_full_w2` | `fuji_xt2_crop_1024x768` (1024×768) | libimg wgpu 2D-Tiled | 347.31 ms | 4.74 MiB | — | 20 (252/+16) | 0.000e0 | 8.941e-08 |
+
+**Burst HDR & Denoise RAW Merge** (`run-m20-sota-0a6db01a3847`, pure-image `forbid_unsafe`, `n = 5`):
+
+| Workload | Input (dims) | CFA | Frames | Median | MP/s | PSNR (dB) | RMSE | HL RMSE |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `burst_1f_ref` | `synth_burst_bayer_1024x768` (1024×768) | `rggb_14bit_1f` | 1 | 2.94 ms | 267.25 | 43.18 | 0.00693 | 2.5359 |
+| `burst_3f_hdr` | `synth_burst_bayer_1024x768` (1024×768) | `rggb_14bit_3ev` | 3 | 75.56 ms | 10.41 | 44.85 | 0.00572 | 0.0555 |
+| `burst_5f_align_ghost` | `synth_burst_bayer_1024x768` (1024×768) | `rggb_14bit_5ev_aligned` | 5 | 161.34 ms | 4.87 | 49.61 | 0.00331 | 0.4503 |
+| `burst_8f_denoise` | `synth_burst_bayer_1024x768` (1024×768) | `rggb_14bit_8f_0ev` | 8 | 269.65 ms | 2.92 | 52.22 | 0.00245 | 2.5359 |
+| `burst_3f_hdr` | `synth_burst_xtrans_1020x768` (1020×768) | `xtrans_14bit_3ev` | 3 | 80.63 ms | 9.72 | 44.80 | 0.00576 | 0.0554 |
+| `burst_3f_hdr` | `synth_burst_bayer_2048x1536` (2048×1536) | `rggb_14bit_3ev_3mp` | 3 | 292.35 ms | 10.76 | 44.88 | 0.00570 | 0.0555 |
+
+**WASM Brotli-9 Bundle Sizes** (`run-m20-sota-0a6db01a3847`, pre-`wasm-bindgen` `libimg_wasm.wasm`, `brotli 1.2.0` q9; `10/10` builds — incl. `8/8` `minimal`/`web_default` — `raw/code/data = +0 B`, `code_eq = True` vs. `43aab81fbed4`; post-`wasm-bindgen` `H7` sizes in `ci_fast_libimg_wasm_v1` are `164.3 KiB` `minimal`, `241.4 KiB` `web_default`, `242.6 KiB` `scalar`, and `1,012.2 KiB` `full_raw_hdr`):
+
+| Artifact | Toolchain | Raw (B) | Brotli-9 (B) | Cap (B) | % of Cap |
+|---|---|---:|---:|---:|---:|
+| `minimal_wasm_release` | `rustc 1.93.0` | 550,625 | 176,856 | 256,000 | 69.1% |
+| `minimal_release` | `rustc 1.93.0` | 856,325 | 226,486 | — | — |
+| `web_default_wasm_release` | `rustc 1.93.0` | 804,815 | 258,434 | 614,400 | 42.1% |
+| `web_default_release` | `rustc 1.93.0` | 1,276,693 | 343,445 | — | — |
+| `full_raw_hdr_wasm_release` | `rustc 1.93.0` | 3,508,173 | 1,075,612 | 1,572,864 | 68.4% |
+| `minimal_wasm_release` | `rustc 1.101.0` | 529,049 | 173,007 | 256,000 | 67.6% |
+| `minimal_release` | `rustc 1.101.0` | 772,304 | 215,507 | — | — |
+| `web_default_wasm_release` | `rustc 1.101.0` | 771,028 | 252,701 | 614,400 | 41.1% |
+| `web_default_release` | `rustc 1.101.0` | 1,146,124 | 325,780 | — | — |
+| `full_raw_hdr_wasm_release` | `rustc 1.101.0` | 3,339,058 | 1,057,603 | 1,572,864 | 67.2% |
+
+**Chrome `159.0.8154.112` V8 `wasm32::simd128` (`11/11` Kernels Verified)** (`run-m20-sota-0a6db01a3847`, `n = 5`, `+simd128` `active_isa = WasmSimd128` vs. separate no-`+simd128` scalar build; same-module auto-vectorized scalar ratios are stored in `sota_results.notes`):
+
+| Kernel | Cases | `1.93` simd / scalar | `1.93` ratio | `1.101` simd / scalar | `1.101` ratio | maxΔ |
 |---|---:|---:|---:|---:|---:|---:|
-| `real_s0_wesaturate_alpha_png` (242×242) | 5.12 ± 0.07 | 3.43 ± 0.02 | 9.67 ± 0.25 | 10.19 ± 0.38 | 95.65 ± 1.90 | 106.35 ± 1.98 |
-| `real_s1_red_brick_jpg` (504×504) | 17.21 ± 0.76 | 10.67 ± 0.14 | 35.09 ± 3.23 | 33.23 ± 1.58 | 212.98 ± 3.60 | 123.68 ± 2.35 |
-| `real_s1_red_brick_16bit_png` (504×504) | 28.98 ± 0.23 | 23.37 ± 0.23 | 51.29 ± 1.27 | 49.07 ± 1.19 | 249.90 ± 5.00 | 200.88 ± 8.17 |
-| `real_s1_libwebp_lossless_webp` (960×190) | 20.99 ± 0.38 | 15.37 ± 0.23 | 36.48 ± 1.90 | 34.51 ± 0.35 | 175.41 ± 3.56 | 171.50 ± 3.31 |
-| `real_s1_flower_q85_420_jpg` (960×640) | 36.14 ± 1.61 | 22.59 ± 0.94 | 78.50 ± 1.91 | 78.67 ± 2.07 | 473.55 ± 5.74 | 155.47 ± 3.28 |
-| `real_s1_flower_png` (960×640) | 56.18 ± 0.64 | 43.71 ± 2.04 | 100.07 ± 2.07 | 100.91 ± 1.44 | 522.21 ± 14.41 | 264.79 ± 2.25 |
-
-Both `libimg` variants win **6/6** pipelines vs. `image-rs-0.25` via `ImgContext::pipeline` (leading-crop folding and bounded row-ring streaming of `[Pointwise?, SeparableBlur?, SeparableResize?]` in `f32` without full-frame `f32` intermediates): `libimg-safe` reaches `1.74–2.17×` (`1.892×` geomean) and `libimg-native-simd` reaches `2.19–3.48×` (`2.696×` geomean; `1.425×` vs. `libimg-safe`), with lower peak RSS on all 6/6 assets (`VmHWM` `11.5–25.5 MiB` safe and `11.4–25.8 MiB` SIMD vs. `17.7–112.2 MiB` `image-rs-0.25`, e.g. `25.5`/`25.8` vs. `112.2 MiB` on `real_s1_flower_png`). `ffmpeg`'s `gblur=steps=3` runs in 8/16-bit planar RGB with native SIMD; subtracting its `79.33 ms` startup median leaves `76.14 ms` on `real_s1_flower_q85_420_jpg` (from unrounded medians; still including warm-cache file read and temp-file write) vs. `36.14 ms` (`libimg-safe`) and `22.59 ms` (`libimg-native-simd`).
-
-**RAW / DNG** ([`ci_fast_libimg_raw.toml`](configs/bench/suites/ci_fast_libimg_raw.toml) `run-20261228T120203Z` [`warmup = 2`, `n = 15`, 3/3 valid], [`ci_fast_libimg_raw_dng.toml`](configs/bench/suites/ci_fast_libimg_raw_dng.toml) `run-20261228T120206Z` [`warmup = 1`, `n = 10`, 4/4 valid], and the two real DNGs from `run-20261228T120210Z` [`warmup = 2`, `n = 15`]; together with [`full_real_cc0_raw_families.toml`](configs/bench/suites/full_real_cc0_raw_families.toml) `run-20261228T120935Z` [`warmup = 1`, `n = 5`, 32/32 valid across 8 fixtures / 7 families, `load1` `54.6–68.3`], isolated `H9` `n = 10` `PASS`):
-
-| Asset (format, dims) | `libimg-safe` | `libimg-native-simd` | `libimg-raw-cleanroom` | `libimg-bench-ref` | `VmHWM` safe / SIMD (MiB) | Oracle (safe / SIMD) |
-|---|---:|---:|---:|---:|---:|---|
-| `syn_s1_raw_bayer` (Bayer u8→u16, 512×512) | 0.054 ± 0.003 | — | 0.051 ± 0.002 | 0.009 ± 0.000 | 9.3 / — | `Class1` 0 mm |
-| `syn_s1_apsc_dng` (DNG 14-bit LJPEG, 256×256) | 0.305 ± 0.012 | 0.185 ± 0.001 | 0.328 ± 0.003 | 4.609 ± 0.096 | 11.5 / 11.3 | `Class3` ΔE00 max `4.75e-05` / `4.25e-05` |
-| `real_s1_sigma_fp_dng` (DNG 12-bit, 1936×1090) | 11.20 ± 0.38 | 6.70 ± 0.20 | — | 143.93 ± 9.44 | 44.8 / 46.4 | `Class2` max `1.79e-07` / `1.79e-07` |
-| `real_s1_canon_5d3_dng` (DNG 14-bit LJPEG, 1920×818) | 13.36 ± 0.23 | 11.55 ± 0.35 | — | 112.77 ± 3.48 | 35.9 / 36.3 | `Class2` max `3.28e-07` / `2.98e-07` |
-
-Streaming `decode_and_develop_dng` emits 16 B/px linear `RGBA_F32` (5×5 Malvar-He-Cutler demosaic) using a 5-row ring buffer and 256-pixel (`4 KiB`) tiled output scratch (`peak_live` `33.5`/`35.1 MiB` for a `32.2 MiB` `real_s1_sigma_fp_dng` output; `26.1`/`26.8 MiB` for a `24.0 MiB` `real_s1_canon_5d3_dng` output). On `syn_s1_raw_bayer`, `libimg-bench-ref` is a plain `u8` copy, whereas `libimg-safe` and `libimg-raw-cleanroom` widen the 8-bit fixture to `Unpacked16Le` and invoke `unpack_raw_bayer`. On `syn_s1_apsc_dng`, `libimg-raw-cleanroom` also stats `configs/cameras` and its cached `.toml` entries per call to validate its cached `CameraRegistry` signature before calling scalar `decode_and_develop_dng`. In `full_real_cc0_raw_families_v1` (`run-20261228T120935Z`), all 32/32 trials (`libimg-safe`, `libimg-native-simd`, `libimg-raw-cleanroom`, `libimg-bench-ref` across DNG/ARW/RAF/NEF/CR3/ORF/RW2) pass `Class2` with `max_abs_err <= 4.77e-07` (recorded at rising `load1` `54.6–68.3`, so individual rows such as `real_s2_sony_a7s_arw` safe `45.35 ± 0.45` vs. SIMD `61.05 ± 2.45 ms` and `real_s2_canon_r6_cr3` ref `190.96 ± 1.69` vs. SIMD `271.95 ± 1.03 ms` reflect un-cherry-picked shared-host contention). See the host C and 7-family camera RAW tables below for `LibRaw 0.22.1` comparisons.
-
-**Paired SIMD (`libimg-native-simd` vs. `libimg-safe`)** ([`ci_fast_libimg_simd_paired.toml`](configs/bench/suites/ci_fast_libimg_simd_paired.toml), `run-20261228T120530Z`, `warmup = 2`, `n = 7` interleaved timed runs, `comparison_mode = "kernel_equivalent"`, `decode → opchain (6-op pointwise) → blur(σ=4.0) → sink`, `Class2` oracle `max_lsb = 1.01`, `max_rmse = 0.002`; 16/16 `valid_for_ranking`):
-
-| Asset (format, dims) | `libimg-native-simd` | `libimg-safe` | `image-rs-0.25` | `libimg-bench-ref` | SIMD / safe | SIMD / `image-rs` |
-|---|---:|---:|---:|---:|---:|---:|
-| `syn_s0_gradient_ppm` (PPM RGB8, 256×256) | 1.000 ± 0.025 | 1.77 ± 0.07 | 4.06 ± 0.09 | 4.26 ± 0.02 | 1.77× | 4.06× |
-| `syn_s1_uialpha_png` (PNG RGBA8, 512×512) | 4.45 ± 0.07 | 8.04 ± 0.15 | 16.55 ± 0.38 | 18.23 ± 0.29 | 1.81× | 3.72× |
-| `syn_s2_noise_png` (PNG RGB8, 1920×1080) | 33.23 ± 1.35 | 60.64 ± 0.67 | 144.23 ± 8.50 | 134.94 ± 1.95 | 1.82× | 4.34× |
-| `syn_strip_65536x2_ppm` (PPM RGB8, 65536×2) | 1.57 ± 0.01 | 3.21 ± 0.04 | 21.43 ± 0.83 | 24.69 ± 2.03 | 2.05× | 13.68× |
-
-Speedup columns are within-stratum `src_mp_s` ratios from `libimg-bench report` (computed from unrounded `median_ns`). Across the 4 assets, both variants beat `image-rs-0.25` on **4/4** and `libimg-native-simd` beats `libimg-safe` on **4/4** (`1.77–2.05×`, `1.860×` geomean): `libimg-native-simd` achieves `5.472×` geomean vs. `image-rs-0.25`, and `libimg-safe` reaches `2.942×` vs. `image-rs-0.25`. The 128-pixel `x`-tiled, tap-outer AVX2/SSE4.2 `convolve_v_row_rgba_f32` keeps `syn_s0_gradient_ppm` at `1.000 ± 0.025 ms` SIMD vs. `1.77 ± 0.07 ms` safe (`1.77×`), and fused bounded row-ring execution holds `syn_s2_noise_png` `VmHWM` at `28.2 MiB` (SIMD) and `28.2 MiB` (safe) vs. `84.8 MiB` (`image-rs-0.25`). **Cross-architecture `libimg-simd` coverage:** across all 67 dispatched kernels (plus 7 `has_hw_*` queries), `x86_64` covers **67/67**, `aarch64` covers **67/67** (66 runtime-detected NEON + 1 runtime-detected ARMv8 `crc` for `crc32_update`, plus additive runtime-detected ARMv8.2 `dotprod` [`adler32_update`] and `fp16` [EXR `f16↔f32` and DWA 8×8 IDCT] tiers and 4-wide / 128 B-cacheline unrolling with baseline NEON fallback intact, all 7 `has_hw_*` wired; parity-tested under `qemu-aarch64` 11.1.4 and inspected via `rustc -C target-cpu=apple-m2`, not benchmarked on native ARM hardware here), and `wasm32` under compile-time `target_feature = "simd128"` covers **40/67** (`libimg-wasm` itself stays `#![forbid(unsafe_code)]` and does not depend on `libimg-simd`).
-
-**Host C/SIMD Specialist Pareto Comparison** (black-box 1T in-memory harness outside the repo at `c93289c149a6`, zero C-FFI dependencies in `libimg` or `libimg-bench`; `gcc 15.2.0 -O3`, one fresh process and one directly linked `.so` per row, reused output buffer on PNG/JPEG/WebP/EXR/AVIF, `OMP_NUM_THREADS=1`, `warmup = 2`, `n = 15`, `min_sample_ms = 50`, `load1` `63.8–73.8`; `libimg-safe` and `libimg-native-simd` columns come verbatim from the `data/benchmarks.sqlite` runs above, where `full_real_cc0_decode_v1` ran at `load1` `24.2–31.6` and `syn_s1_apsc_dng` used `n = 10` at `load1` `31.6–33.3`; see same-load back-to-back standalone disclosure in the caveats below):
-
-| Asset | Host C library (mode) | Host C (ms) | `libimg-safe` (ms) | `libimg-native-simd` (ms) | safe / C | SIMD / C | `VmHWM` C / safe / SIMD (MiB) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `real_s0_dji_16bit_png` | `libpng` 1.6.59 (LE, CRC) | 0.173 ± 0.006 | 0.074 ± 0.001 | 0.075 ± 0.006 | 2.35× | 2.30× | 2.9 / 9.8 / 10.3 |
-| `real_s0_wesaturate_photo_png` | `libpng` 1.6.59 (CRC) | 3.71 ± 0.07 | 1.77 ± 0.05 | 1.46 ± 0.01 | 2.10× | 2.54× | 4.0 / 10.5 / 11.3 |
-| `real_s0_wesaturate_alpha_png` | `libpng` 1.6.59 (CRC) | 5.73 ± 0.08 | 2.59 ± 0.01 | 2.23 ± 0.03 | 2.21× | 2.56× | 4.4 / 10.5 / 10.3 |
-| `real_s1_flower_png` | `libpng` 1.6.59 (CRC) | 59.67 ± 0.92 | 30.26 ± 0.13 | 25.72 ± 0.18 | 1.97× | 2.32× | 16.9 / 23.1 / 22.8 |
-| `real_s1_red_brick_16bit_png` | `libpng` 1.6.59 (LE, CRC) | 41.88 ± 1.91 | 18.57 ± 0.18 | 16.61 ± 0.32 | 2.25× | 2.52× | 14.2 / 21.4 / 20.5 |
-| `real_s1_red_brick_jpg` | `libjpeg-turbo` 3.1.3 (`ISLOW`) | 8.40 ± 0.12 | 6.71 ± 0.13 | 5.27 ± 0.04 | 1.25× | 1.60× | 6.2 / 13.3 / 13.7 |
-| `real_s1_flower_q85_420_jpg` | `libjpeg-turbo` 3.1.3 (`ISLOW`) | 10.29 ± 0.17 | 10.25 ± 0.32 | 7.02 ± 0.05 | 1.00× | 1.47× | 13.0 / 19.1 / 18.8 |
-| `real_s1_goldengate_exr` | `OpenEXRCore` 3.4.16 (RGB `f32`) | 29.09 ± 0.59 | 22.56 ± 0.13 | 16.81 ± 0.12 | 1.29× | 1.73× | 20.8 / 28.5 / 28.6 |
-| `real_s1_red_brick_exr` | `OpenEXRCore` 3.4.16 (RGB `f32`) | 21.75 ± 1.44 | 17.78 ± 0.32 | 15.80 ± 0.57 | 1.22× | 1.38× | 19.4 / 27.8 / 27.2 |
-| `real_s0_libwebp_lossy_webp` | `libwebp` 1.6.0 (RGB8) | 0.359 ± 0.022 | 0.295 ± 0.007 | 0.248 ± 0.007 | 1.22× | 1.44× | 3.0 / 10.1 / 10.4 |
-| `real_s1_libwebp_lossless_webp` | `libwebp` 1.6.0 (RGB8) | 19.32 ± 0.52 | 14.04 ± 0.42 | 11.32 ± 0.31 | 1.38× | 1.71× | 9.8 / 13.5 / 13.4 |
-| `real_s0_paris_avif` | `libavif` 1.4.2 + `dav1d` 1.5.4 (RGB8) | 1.96 ± 0.06 | 4.47 ± 0.46 | 1.62 ± 0.01 | 0.44× | 1.21× | 8.7 / 11.2 / 11.6 |
-| `real_s1_sigma_fp_dng` | `LibRaw` 0.22.1 (`q0` bilinear, `u16`) | 96.78 ± 2.58 | 11.20 ± 0.38 | 6.70 ± 0.20 | 8.64× | 14.45× | 41.3 / 44.8 / 46.4 |
-| `real_s1_sigma_fp_dng` | `LibRaw` 0.22.1 (`q3` AHD, `u16`) | 233.21 ± 10.83 | 11.20 ± 0.38 | 6.70 ± 0.20 | 20.82× | 34.82× | 41.5 / 44.8 / 46.4 |
-| `real_s1_canon_5d3_dng` | `LibRaw` 0.22.1 (`q0` bilinear, `u16`) | 90.81 ± 3.78 | 13.36 ± 0.23 | 11.55 ± 0.35 | 6.79× | 7.86× | 31.8 / 35.9 / 36.3 |
-| `real_s1_canon_5d3_dng` | `LibRaw` 0.22.1 (`q3` AHD, `u16`) | 170.82 ± 2.84 | 13.36 ± 0.23 | 11.55 ± 0.35 | 12.78× | 14.79× | 31.8 / 35.9 / 36.3 |
-| `syn_s1_apsc_dng` | `LibRaw` 0.22.1 (`q0` bilinear, `u16`) | 3.75 ± 0.18 | 0.305 ± 0.012 | 0.185 ± 0.001 | 12.30× | 20.28× | 7.2 / 11.5 / 11.3 |
-| `syn_s1_apsc_dng` | `LibRaw` 0.22.1 (`q3` AHD, `u16`) | 7.34 ± 0.17 | 0.305 ± 0.012 | 0.185 ± 0.001 | 24.05× | 39.66× | 14.1 / 11.5 / 11.3 |
-
-**7-Family Real Camera RAW vs. `LibRaw` 0.22.1** (standalone black-box in-memory binaries outside the repo at `c93289c149a6`, run back-to-back per asset across all 18 locked `CC0-1.0` `raw.pixls.us` RAW/DNG fixtures; one fresh process per row, `OMP_NUM_THREADS=1`, `warmup = 1`, `n = 5`, `min_sample_ms = 50`, `load1` `24.8–47.5`; `LibRaw` `unpack` and `q0`/`q3` are 1T, `libimg` `8T` uses `RayonExecutor::new(8)` for mosaic unpack; `libimg` develop calls `ImgContext::decode_bytes` emitting 16 B/px `RGBA_F32` [Malvar-He-Cutler for Bayer, `XTransDirectional` for X-Trans] vs. `LibRaw` 6 B/px `RGB_U16` [linear sRGB, camera WB, `no_auto_bright`]):
-
-| Asset (family, decoded dims) | `LibRaw` unpack | `libimg` unpack safe / SIMD / 8T (ms) | Unpack SIMD / 8T vs. C | `LibRaw` `q0` / `q3` (ms) | `libimg` develop safe / SIMD (ms) | Dev SIMD vs. `q0` / `q3` |
-|---|---:|---:|---:|---:|---:|---:|
-| `real_s1_sigma_fp_dng` (DNG 12b, 1936×1090) | 22.82 ± 0.74 | 1.26 ± 0.01 / 1.48 ± 0.13 / 1.48 ± 0.03 | 15.39× / 15.39× | 94.82 ± 2.13 / 211.68 ± 3.83 | 12.22 ± 0.11 / 7.94 ± 0.18 | 11.95× / 26.67× |
-| `real_s1_canon_5d3_dng` (DNG LJPEG 14b, 1920×818) | 34.00 ± 0.75 | 7.02 ± 0.17 / 7.59 ± 0.42 / 7.14 ± 0.07 | 4.48× / 4.76× | 95.87 ± 1.73 / 164.34 ± 1.59 | 14.49 ± 0.45 / 11.19 ± 0.24 | 8.57× / 14.69× |
-| `real_s2_sony_a7s_arw` (Sony ARW2 14b, 2816×1872) | 32.53 ± 1.53 | 15.23 ± 0.14 / 3.27 ± 0.05 / 3.07 ± 0.09 | 9.94× / 10.60× | 191.50 ± 1.64 / 494.82 ± 4.38 | 41.00 ± 0.05 / 21.96 ± 0.13 | 8.72× / 22.54× |
-| `real_s2_sony_a7m4_arw` (Sony ARW4 LJPEG 14b, 5120×3584) | 323.95 ± 7.82 | 127.95 ± 1.13 / 129.83 ± 1.39 / 40.18 ± 0.72 | 2.50× / 8.06× | 804.11 ± 8.59 / 1607.31 ± 87.95 | 351.77 ± 44.55 / 308.56 ± 89.88 | 2.61× / 5.21× |
-| `real_s2_fuji_xt2_raf` (Fuji RAF X-Trans 14b, 6000×4000†) | 1182.73 ± 15.26 | 1071.55 ± 25.84 / 1090.53 ± 16.72 / 168.94 ± 11.82 | 1.08× / 7.00× | 1998.03 ± 4.33 / 17183.78 ± 181.78 | 4034.22 ± 31.78 / 1959.74 ± 58.40 | 1.02× / 8.77× |
-| `real_s2_fuji_xs10_raf` (Fuji RAF X-Trans 14b, 6240×4160†) | 1312.42 ± 29.86 | 1188.12 ± 2.52 / 1205.06 ± 7.85 / 334.39 ± 15.55 | 1.09× / 3.92× | 2182.41 ± 43.47 / 18507.45 ± 140.20 | 4255.38 ± 30.71 / 2114.53 ± 56.62 | 1.03× / 8.75× |
-| `real_s3_fuji_gfx50s_raf` (Fuji RAF Bayer 14b, 8256×6192†) | 2284.51 ± 26.02 | 1859.48 ± 15.68 / 1847.40 ± 17.07 / 522.90 ± 64.54 | 1.24× / 4.37× | 4006.27 ± 16.62 / 6730.58 ± 55.16 | 2068.66 ± 18.09 / 1929.05 ± 48.66 | 2.08× / 3.49× |
-| `real_s2_fuji_xs10_lossy_raf` (Fuji RAF3 lossy 14b, 6240×4160†) | 1516.20 ± 14.57 | 1325.55 ± 13.44 / 1305.04 ± 9.26 / 347.35 ± 17.11 | 1.16× / 4.37× | 2453.08 ± 4.68 / 18758.07 ± 63.52 | 4415.08 ± 94.62 / 2222.92 ± 22.46 | 1.10× / 8.44× |
-| `real_s2_nikon_d3_nef` (Nikon NEF 34713 14b, 4288×2844) | 228.26 ± 0.64 | 49.84 ± 0.10 / 54.81 ± 1.06 / 53.79 ± 1.06 | 4.16× / 4.24× | 624.69 ± 11.47 / 1271.62 ± 1.82 | 113.41 ± 1.72 / 95.51 ± 1.05 | 6.54× / 13.31× |
-| `real_s2_nikon_z30_nef` (Nikon NEF 34713 14b, 5600×3728) | 413.54 ± 11.82 | 92.92 ± 1.01 / 104.30 ± 3.98 / 118.79 ± 1.76 | 3.96× / 3.48× | 1113.51 ± 44.59 / 2290.50 ± 35.37 | 251.10 ± 50.80 / 160.18 ± 1.38 | 6.95× / 14.30× |
-| `real_s2_canon_r6_cr3` (Canon CR3 lossless 14b, 3408×2272†) | 97.09 ± 1.83 | 153.96 ± 1.52 / 182.60 ± 9.77 / 53.06 ± 3.01 | 0.53× / 1.83× | 337.71 ± 5.28 / 754.72 ± 9.98 | 240.79 ± 30.67 / 247.83 ± 35.01 | 1.36× / 3.05× |
-| `real_s2_canon_m50_craw_cr3` (Canon C-RAW v1 14b, 6000×4000†) | 301.10 ± 3.27 | 486.77 ± 5.91 / 479.60 ± 4.36 / 130.74 ± 1.59 | 0.63× / 2.30× | 1193.33 ± 61.16 / 2640.40 ± 24.40 | 728.92 ± 81.23 / 772.16 ± 64.03 | 1.55× / 3.42× |
-| `real_s2_canon_r6m2_craw_dp_cr3` (Canon C-RAW v2 DP 14b, 3744×2496†) | 133.02 ± 3.95 | 184.19 ± 12.50 / 200.80 ± 3.75 / 93.70 ± 4.16 | 0.66× / 1.42× | 503.07 ± 45.92 / 923.29 ± 18.60 | 240.55 ± 10.46 / 290.28 ± 8.83 | 1.73× / 3.18× |
-| `real_s2_olympus_em1m2_orf` (Olympus ORF 12b, 5240×3912) | 424.42 ± 6.76 | 328.32 ± 2.92 / 302.71 ± 14.10 / 292.63 ± 3.17 | 1.40× / 1.45× | 1090.78 ± 5.49 / 2212.28 ± 63.12 | 389.35 ± 9.11 / 398.23 ± 22.09 | 2.74× / 5.56× |
-| `real_s2_om_system_om1_orf` (OM System ORF 12b, 5220×3912) | 601.93 ± 10.17 | 371.49 ± 4.75 / 381.10 ± 4.25 / 368.09 ± 3.17 | 1.58× / 1.64× | 1470.99 ± 50.52 / 2382.00 ± 21.38 | 508.46 ± 35.12 / 582.29 ± 77.73 | 2.53× / 4.09× |
-| `real_s2_panasonic_lx7_rw2` (Panasonic RW2 V4 12b, 2736×2736†) | 61.40 ± 1.68 | 36.44 ± 0.14 / 37.28 ± 0.63 / 11.92 ± 0.22 | 1.65× / 5.15× | 359.72 ± 2.68 / 797.78 ± 14.03 | 73.68 ± 0.94 / 135.19 ± 7.14 | 2.66× / 5.90× |
-| `real_s2_panasonic_gh5s_rw2` (Panasonic RW2 V5 14b, 2752×2752†) | 18.22 ± 1.00 | 12.72 ± 1.31 / 15.27 ± 1.34 / 9.94 ± 1.16 | 1.19× / 1.83× | 278.02 ± 5.46 / 711.70 ± 13.60 | 51.97 ± 0.05 / 40.21 ± 0.24 | 6.91× / 17.70× |
-| `real_s2_panasonic_s9_rw2` (Panasonic RW2 V8 12b, 6000×4000†) | 336.62 ± 0.98 | 162.08 ± 4.82 / 162.63 ± 2.16 / 144.79 ± 1.13 | 2.07× / 2.32× | 1381.23 ± 108.33 / 2784.44 ± 87.33 | 294.67 ± 18.66 / 290.44 ± 24.09 | 4.76× / 9.59× |
-
-Across all 18 locked `CC0-1.0` RAW/DNG fixtures, `libimg` leads `LibRaw` 0.22.1 on **15/18** 1T SIMD unpack medians (`0.53–15.39×`, `1.891×` geomean; trailing on `real_s2_canon_r6_cr3` `0.53×`, `real_s2_canon_m50_craw_cr3` `0.63×`, `real_s2_canon_r6m2_craw_dp_cr3` `0.66×`; safe **15/18**, `0.62–18.09×`, `1.822×` geomean), **18/18** 8T unpack vs. 1T `LibRaw` (`1.42–15.39×`, `3.677×` geomean), **18/18** vs. `q0` develop (`1.02–11.95×` SIMD, `3.063×` geomean; `real_s2_fuji_xt2_raf`, `real_s2_fuji_xs10_raf` overlapping MAD), and **18/18** vs. `q3` develop (`3.13–17.32×` safe [`6.526×` geomean], `3.05–26.67×` SIMD [`7.916×` geomean]). All **19/19** locked unpacked shots (18 primary frames plus `real_s2_canon_r6m2_craw_dp_cr3` DualPixel frame 1 via `decode_cr3_frame_source`, `317,824,000 px` total) are **bit-exact** (`0` mismatches) against `LibRaw` 0.22.1 `raw_image` (8 direct full-frame matches, 11 exact sensor-crop window matches; †validated sensor-crop windows: `real_s2_fuji_xt2_raf` `6000×4000` at `(21,16)` of `6048×4038`, `real_s2_fuji_xs10_raf` `6240×4160` at `(13,6)` of `6384×4182`, `real_s3_fuji_gfx50s_raf` `8256×6192` at `(8,12)` of `9216×6210`, `real_s2_fuji_xs10_lossy_raf` `6240×4160` at `(13,6)` of `6384×4182`, `real_s2_canon_r6_cr3` `3408×2272` at `(108,156)` of `3584×2386`, `real_s2_canon_m50_craw_cr3` `6000×4000` at `(48,276)` of `6288×4056`, `real_s2_canon_r6m2_craw_dp_cr3` `3744×2496` at `(108,180)` of `3936×2612` [both frames], `real_s2_panasonic_lx7_rw2` `2736×2736` at `(8,8)` of `2800×2752`, `real_s2_panasonic_gh5s_rw2` `2752×2752` at `(8,12)` of `2808×2768`, `real_s2_panasonic_s9_rw2` `6000×4000` at `(8,8)` of `6016×4016`), `safe`/`SIMD`/`8T` unpack hashes are identical on 18/18, 3/18 develops are bit-exact between `safe` and `SIMD` (the remaining 15 agree within `4.77e-07` `f32` from FMA rounding), and all **16/16** locked non-DNG files round-trip losslessly through `{arw,raf,nef,cr3,orf,rw2}_to_dng` → `decode_dng` (`mosaic`, `cfa_pattern`, `xtrans_pattern`, and `black_level` preserved; `5.6–49.7 MiB` DNGs). Note un-cherry-picked shared-host jitter on individual `safe` vs. `SIMD` develop rows such as `real_s2_panasonic_lx7_rw2` (`73.68 ± 0.94` safe vs. `135.19 ± 7.14 ms` SIMD, vs. `59.16 ± 0.44 ms` SIMD in `run-20261228T120935Z`). Broader `CC0-1.0` `raw.pixls.us` black-box validation (including unlocked fixtures) also passed during M19 Wave 1 (24 files / **26/26** shots bit-exact, `431,656,656 px`, including 2 DualPixel frame-1 shots, 24/24 ROI and `*_to_dng`) and M18 (14 files: 13/14 bit-exact totaling `178,769,952 px`, plus Sony DSC-RX0 `15,578,368 px` bit-exact after clamping `3,326` saturated highlights where `LibRaw` emits `16404..=16500 > max=16383`).
-
-**SmartRAW CPU vs. GPU-Resident `libimg-wgpu` (Lavapipe)** (`llvmpipe (LLVM 21.1.8, 256 bits)`, Vulkan `Software` adapter, `GpuTuning` `wg = [8, 8]`, `Staged`, zero intermediate CPU readbacks; note Lavapipe executes compute shaders across host worker threads whereas CPU `develop_raw_with_simd` runs at `t1`). In SQLite [`ci_fast_libimg_smartraw.toml`](configs/bench/suites/ci_fast_libimg_smartraw.toml) (`run-20261228T120932Z`, `syn_s1_apsc_dng` 256×256, `HighlightSafe`, `warmup = 1`, `n = 5`, 4/4 valid, `H6` `PASS`), `libimg-wgpu` records distinct `t_e2e_host_pageable` `15.00 ms`, `t_e2e_host_pinned` `15.32 ms` (`PinnedStagingRing`), `t_kernel_pipelined` `12.08 ms`, and `t_chain_k` `14.32 ms` (outer wall `30.79 ± 1.51 ms` covering decode + both pageable and pinned runs; `vram_peak` `5,505,744 B`, `d2h` `1,048,576 B`, `VmHWM` `111.8 MiB`, `max_abs_err = 7.15e-07`) vs. `libimg-safe` `40.72 ± 0.34 ms`, `libimg-native-simd` `38.16 ± 1.05 ms`, and `libimg-bench-ref` `36.32 ± 0.73 ms`. Standalone at `c93289c149a6` (`warmup = 1`, `n = 5`, `load1` `36.8–54.5`), all **40/40** preset runs (8 locked 7-family CC0 RAWs × 5 `SmartRawPreset`s, `510×510` phase-aligned center crop, `XTransBilinear` on X-Trans) pass with `readback_count = 1` and `0` leaked VRAM bytes:
-
-| Preset (`n = 8` fixtures, 510×510) | Worst `max_abs_err` | Worst `mean_abs_err` | Med CPU SIMD `t1` (ms) | Med Lavapipe (ms) | Peak VRAM (B) |
-|---|---:|---:|---:|---:|---:|
-| `neutral` | `1.25e-06` | `2.00e-08` | 155.96 | 22.67 | 9,364,144 |
-| `highlight_safe` | `1.31e-06` | `4.05e-08` | 186.83 | 33.48 | 13,525,920 |
-| `high_iso_filmic` | `3.28e-07` | `1.10e-08` | 200.48 | 24.19 | 9,364,208 |
-| `flat_log` | `1.79e-07` | `5.00e-09` | 129.79 | 21.36 | 9,364,096 |
-| `vivid` | `1.79e-06` | `2.73e-08` | 177.67 | 21.99 | 9,364,144 |
-
-Full-frame [`full_real_cc0_smartraw.toml`](configs/bench/suites/full_real_cc0_smartraw.toml) assets (`HighlightSafe`, standalone `warmup = 1`, `n = 5`, `readback_count = 1`, `0` leaked VRAM bytes on all 4/7 assets fitting Mesa Lavapipe's `128 MiB` single-buffer `max_storage_buffer_binding_size`; the remaining 3/7 — `real_s2_fuji_xt2_raf` `6000×4000` [`366.2 MiB` `RGBA_F32`], `real_s2_nikon_d3_nef` `4288×2844` [`186.1 MiB` `RGBA_F32`], `real_s2_olympus_em1m2_orf` `5240×3912` [`312.8 MiB` `RGBA_F32`] — are rejected cleanly pre-allocation by `WgpuBackend::plan_graph` on Lavapipe and target Metal/discrete GPUs):
-
-| Asset (dims) | CPU SIMD `t1` (ms) | Lavapipe pageable (ms) | Lavapipe pinned (ms) | Kernel (ms) | Peak VRAM (MiB) | `max_abs_err` |
-|---|---:|---:|---:|---:|---:|---:|
-| `real_s1_sigma_fp_dng` (1936×1090) | 1521.42 ± 31.00 | 220.73 ± 3.47 | 262.71 ± 13.51 | 166.73 ± 1.91 | 144.9 | `1.31e-06` |
-| `real_s2_sony_a7s_arw` (2816×1872) | 3794.89 ± 63.61 | 612.22 ± 13.89 | 572.98 ± 7.78 | 378.43 ± 4.22 | 362.0 | `8.64e-07` |
-| `real_s2_canon_r6_cr3` (3408×2272) | 5659.88 ± 97.01 | 899.42 ± 16.27 | 834.73 ± 11.44 | 565.81 ± 1.79 | 531.7 | `6.56e-07` |
-| `real_s2_panasonic_lx7_rw2` (2736×2736) | 5427.29 ± 67.70 | 913.19 ± 12.33 | 859.42 ± 17.98 | 541.41 ± 7.46 | 514.0 | `7.45e-07` |
-
-**Zlib-only (`libimg_io::deflate` vs. `libdeflate` 1.25)** (concatenated PNG `IDAT` streams, reused decompressor + preallocated exact output buffer on both sides, standalone binaries run back-to-back per stream, `warmup = 2`, `n = 15`, `min_sample_ms = 50`, 6/6 FNV-1a64 output hashes identical; `libimg-io` safe leads on **6/6** medians at `1.04–2.56×` [`1.308×` geomean] and SIMD leads on **6/6** at `1.04–2.58×` [`1.323×` geomean], with `real_s1_flower_png` (safe) overlapping `libdeflate`'s MAD band):
-
-| PNG `IDAT` stream (raw bytes) | `libdeflate` 1.25 (ms) | `libimg-io` safe (ms) | `libimg-io` SIMD (ms) | safe / C | SIMD / C | `VmHWM` C / safe / SIMD (MiB) |
-|---|---:|---:|---:|---:|---:|---:|
-| `real_s0_dji_16bit_png` (24,640) | 0.062 ± 0.001 | 0.048 ± 0.004 | 0.046 ± 0.002 | 1.30× | 1.36× | 2.1 / 2.6 / 2.5 |
-| `real_s0_wesaturate_photo_png` (750,500) | 1.29 ± 0.01 | 1.11 ± 0.03 | 1.13 ± 0.03 | 1.17× | 1.14× | 3.2 / 3.6 / 3.6 |
-| `real_s0_wesaturate_alpha_png` (1,000,500) | 1.77 ± 0.04 | 1.70 ± 0.01 | 1.68 ± 0.02 | 1.04× | 1.05× | 3.4 / 3.8 / 3.8 |
-| `real_s1_flower_png` (10,289,160) | 18.66 ± 0.25 | 18.00 ± 0.46 | 17.86 ± 0.36 | 1.04× | 1.04× | 16.0 / 16.5 / 16.4 |
-| `real_s1_red_brick_16bit_png` (6,292,480) | 17.01 ± 0.19 | 14.15 ± 0.18 | 13.88 ± 0.38 | 1.20× | 1.23× | 13.2 / 13.6 / 13.7 |
-| `syn_s2_noise_png` (6,221,880) | 15.05 ± 0.10 | 5.88 ± 0.14 | 5.85 ± 0.27 | 2.56× | 2.58× | 14.0 / 14.4 / 14.3 |
-
-**Tier-2 JPEG XL Plugin (`libimg-plugin-jxl` vs. `djxl`/`cjxl` `v0.11.2`)** (standalone `LIPC` v1 subprocess bridge registered via `libimg::plugin::register_jxl_plugin` vs. direct `libjxl-tools 0.11.2-5.1+build2` CLI over PAM in `/tmp`, `load1` `53.1–55.4`; decode `warmup = 2`, `n = 15`; lossless `-d 0` encode `warmup = 1`, `n = 7`; plugin wall time includes spawning `libimg-plugin-jxl`, pure-Rust `B8` preflight, private temp-dir PAM staging, `LIPC` v1 framing, and the `djxl`/`cjxl` child invocation; on encode, the plugin also preserves embedded PNG `iCCP` ICC profiles on all 3 inputs plus the `24,296 B` `eXIf` payload on `real_s0_wesaturate_photo_png`, whereas the direct `cjxl` baseline reads a metadata-free PAM):
-
-| Asset (op, dims) | Direct CLI (ms) | `libimg-plugin-jxl` (ms) | Plugin − CLI (ms) | Output / Parity |
-|---|---:|---:|---:|---|
-| `real_s1_bicycles_jxl` (decode, 1024×631) | 77.64 ± 1.88 | 93.96 ± 4.83 | +16.33 | FNV-1a64 exact |
-| `real_s1_patches_jxl` (decode, 1600×1096) | 115.64 ± 11.86 | 140.18 ± 16.89 | +24.55 | FNV-1a64 exact, ICC `536 B` |
-| `real_s0_dji_16bit_png` (encode `-d 0`, 64×64) | 50.70 ± 5.71 | 52.84 ± 1.15 | +2.14 | `17,147 B` (CLI `16,659 B`), round-trip exact |
-| `real_s0_wesaturate_photo_png` (encode `-d 0`, 500×500) | 402.47 ± 9.31 | 427.93 ± 18.03 | +25.46 | `284,944 B` (CLI `259,968 B`), round-trip exact |
-| `real_s0_wesaturate_alpha_png` (encode `-d 0`, 500×500) | 509.61 ± 2.98 | 542.69 ± 6.46 | +33.08 | `249,075 B` (CLI `248,446 B`), round-trip exact |
-
-Host C caveats (`safe / C` and `SIMD / C` are `C_median_ns / libimg_median_ns`; `> 1.00×` means `libimg` is faster): exact host packages are `libpng16-16t64 1.6.59-1` (linked to `zlib1g 1:1.3.dfsg+really1.3.2-4`), `libdeflate0 1.25-1`, `libjpeg62-turbo 1:3.1.3-4` (`JDCT_ISLOW`, `JCS_RGB`, fancy upsampling, 8-row `jpeg_read_scanlines`), `libwebp7 1.6.0-0.1`, `libopenexr-3-4-33 3.4.16+ds-1+build28`, `libavif16 1.4.2-1` (`maxThreads = 1`, `AVIF_CODEC_CHOICE_DAV1D`, default `libyuv` YUV→RGB into a reused buffer; fresh decoder per call in the table, reused `avifDecoder` is `1.86 ± 0.02 ms`), `libdav1d7 1.5.4-1` (`n_threads = 1`; raw OBU-only YUV on `real_s0_paris_avif` is `1.87 ± 0.11 ms`, `VmHWM` `4.8 MiB`), and `libraw25 0.22.1-1` (linear sRGB, camera WB, `no_auto_bright`, 16-bit; `q2` PPG is `103.99 ± 4.43` / `93.71 ± 2.56` / `3.92 ± 0.16` `ms` and `unpack`-only is `23.46 ± 0.41` / `35.02 ± 0.83` / `0.878 ± 0.047` `ms` on `sigma_fp` / `canon_5d3` / `apsc_dng`). FNV-1a64 output hashes match bit-for-bit on all 6/6 zlib streams, all 5/5 `libpng` decodes, `libwebp` lossless VP8L, and `OpenEXRCore` lossless tiled PIZ `RGB_F32` (`real_s1_goldengate_exr`), and `libimg-safe` vs. `libimg-native-simd` are bit-exact on all 12/12 non-DNG assets (the 3 DNGs agree within `2.38e-07` `f32` due to FMA rounding). Output formats differ where noted: `OpenEXRCore` emits 12 B/px `RGB_F32` and `LibRaw` emits 6 B/px `RGB_U16` (bilinear/PPG/AHD), whereas `libimg` emits 16 B/px `RGBA_F32` (Malvar-He-Cutler for DNG) and runs full `B1–B10` preflight. `VmHWM` for the image-decode C binaries reflects tiny single-`.so` executables (pre-load `VmRSS` `1.8–6.2 MiB`), whereas `libimg-safe`/`libimg-native-simd` `VmHWM` comes from the isolated all-in-one `libimg-bench worker` child (~`8–9 MiB` baseline before input/output; compare the standalone zlib-only rows above, where `VmHWM` is within `0.4–0.6 MiB`, and in zlib decompression `libimg-io/simd` accelerates only Adler-32 so `safe` and `SIMD` overlap within MAD on 6/6 streams). Because the image-decode C harness ran sequentially after the SQLite sweep (not interleaved, and at **higher** shared-host `load1` `63.8–73.8` vs. `24.2–31.6`), treat cross-run ratios alongside their MADs and load — in particular `real_s1_flower_q85_420_jpg` safe `1.004×` (overlapping MAD). In this single un-cherry-picked pass against the verbatim SQLite columns, `libimg-native-simd` leads on **18/18** image-decode rows (18/18 with non-overlapping MAD bands) and **6/6** zlib streams, and scalar `libimg-safe` leads on **17/18** image-decode rows (16/18 with non-overlapping MAD bands; trailing on `real_s0_paris_avif` (`0.44×`)) and **6/6** zlib streams. In an immediate same-load standalone `ImgContext::decode_bytes` check right after the C harness (`load1` `59.2–64.0`, `warmup = 2`, `n = 15`), `libimg-native-simd` leads on **18/18** (18/18 non-overlapping MAD; `real_s0_paris_avif` `1.69 ± 0.05 ms`, `1.16×` vs. fresh / `1.10×` vs. reused `libavif`+`dav1d`) and `libimg-safe` leads on **16/18** (15/18 non-overlapping MAD; `real_s1_red_brick_exr` `20.15 ± 0.75 ms` [`1.08×`], `real_s1_flower_q85_420_jpg` `10.43 ± 0.55 ms` [`0.99×`]).
-
-**WASM Bundle Sizes (`H7`)** ([`ci_fast_libimg_wasm.toml`](configs/bench/suites/ci_fast_libimg_wasm.toml), `run-20261228T121333Z`, `warmup = 1`, `n = 8`, `Class1` oracle, `--profile wasm-release`, `wasm-bindgen 0.2.130`, `Google Chrome 159.0.8154.112`; 8/8 `valid_for_ranking`, `minimal` has `87,724 B` Brotli q9 headroom):
-
-| Binary | Profile | Tier | Raw (B) | Gzip (B) | Brotli q9 (B) | `H7` Cap |
-|---|---|---|---:|---:|---:|---:|
-| `libimg-wasm-minimal` | `minimal` | `wasm_simd128` | 484,421 | 181,244 | 168,276 | ≤ 256,000 B |
-| `libimg-wasm-web-default` | `web_default` | `wasm_simd128` | 712,617 | 269,272 | 247,257 | ≤ 614,400 B |
-| `libimg-wasm-scalar` | `web_default` | `wasm_scalar` | 719,166 | 270,842 | 248,685 | ≤ 614,400 B |
-| `libimg-wasm-full-raw-hdr` | `full_raw_hdr` | `wasm_simd128` | 2,727,484 | 1,029,787 | 918,889 | uncapped |
+| `crx_inv53_h_i32` | 80 | 3.70 / 51.80 ms | 14.0× | 3.50 / 50.60 ms | 14.5× | 0.000e0 |
+| `crx_inv53_v_even_i32` | 40 | 12.80 / 117.80 ms | 9.20× | 12.30 / 119.60 ms | 9.72× | 0.000e0 |
+| `crx_inv53_v_odd_i32` | 40 | 11.40 / 116.90 ms | 10.3× | 11.30 / 116.30 ms | 10.3× | 0.000e0 |
+| `crx_dequant_row_i32` | 180 | 42.90 / 34.30 ms | 0.80× | 39.80 / 33.10 ms | 0.83× | 0.000e0 |
+| `crx_dequant_qp_row_i32` | 160 | 63.10 / 59.30 ms | 0.94× | 78.60 / 107.60 ms | 1.37× | 0.000e0 |
+| `crx_clamp_i32_to_u16` | 140 | 6.80 / 67.60 ms | 9.94× | 4.50 / 66.10 ms | 14.7× | 0.000e0 |
+| `rw2_unpack_lsb14_9_u16` | 60 | 21.90 / 16.00 ms | 0.73× | 25.80 / 16.40 ms | 0.64× | 0.000e0 |
+| `bayer_rcd_vh_dir_row_f32` | 21 | 96.50 / 123.70 ms | 1.28× | 84.40 / 152.70 ms | 1.81× | 0.000e0 |
+| `bayer_rcd_green_row_f32` | 21 | 46.30 / 44.30 ms | 0.96× | 42.90 / 53.10 ms | 1.24× | 0.000e0 |
+| `bayer_amaze_hv_row_f32` | 42 | 18.00 / 59.00 ms | 3.28× | 16.90 / 57.30 ms | 3.39× | 0.000e0 |
+| `bayer_amaze_var_row_f32` | 21 | 14.50 / 56.60 ms | 3.90× | 14.30 / 58.40 ms | 4.08× | 0.000e0 |
 
 **Apple Silicon M2 Max Analytical Simulation (`is_simulated = true`, NOT hardware-measured)** (`libimg-bench simulate --target m2-max-38c`, `4096×2160` / `8,847,360 px`, `8P+4E`, `128 B` cacheline, `128 KiB` L1D, `16 MiB` L2, `Apple8` 38-core GPU, `32`-wide SIMD-group, `400 GB/s` peak unified memory; modeled ceilings: CPU 8P `944.6 GFLOP/s` @ `260.0 GB/s` [ridge `3.63 FLOP/B`], GPU `13599.7 GFLOP/s` @ `340.0 GB/s` [ridge `40.00 FLOP/B`], P/E `3.05×`; derived `TuningProfile`: `tile=128`, `l1_block=4096`, `threads=8`, `wg=16×16`, `crossover=131,072 px`, `zero_copy=true`):
 

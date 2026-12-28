@@ -109,13 +109,27 @@ Each format family is isolated in its own feature-gated integration test binary:
   `UnsupportedFeature`, env/`PATH` resolution, timeout/kill and RAII temp
   cleanup, ratio-bomb/response-cap guards, and `> 64 KiB` `StreamSource` (uses
   `PYO3_PYTHON` or `python3` for executable shims on Unix)
+- `m20_raw_formats.rs` — 14-vendor camera RAW dispatch, `PEF`/`SRW`/`RWL`/`3FR`/
+  `MOS`/`ERF`/`MRW` + `CR2`/`CR3`/`NEF`/`RW2` variants, `*_to_dng` round-trips,
+  and budget/adversarial bounds
+- `m20_color_and_jxl.rs` — `Rcd`/`Amaze`/`DualRcdAmaze`/`XTransMarkesteijn`
+  demosaicing, `Guided` highlight recovery, `Sigmoid` tone-map roll-off,
+  `DngCameraProfile` / `defringe`, and native lossless Modular JPEG XL
+  encode/decode/budget tests
+- `m20_wgpu_tiled_and_burst.rs` — 2D-tiled `wgpu` SmartRAW (24 built-in + 2
+  direct WGSL shaders, halo/seam/VRAM-cap invariants, `GpuTileSizing`) and
+  pure-image `merge_raw_burst` / `merge_raw_burst_f32` HDR/denoise tests
 
 ### `crates/libimg-bench/tests/`
 
 - `procure_and_cli.rs` — `doctor`, offline `corpus.lock.toml` procurement,
   baseline/suite validation, `sync`, CLI aliases, and path/SSH boundary guards
 - `sqlite_and_dashboard.rs` — atomic SQLite ingest, report views, stratum
-  separation/filtering, and static dashboard export/serve
+  separation/filtering, `libimg-bench sota` idempotent ingest round-trip, and
+  static `/bench` dashboard export/serve (paired with
+  `embedded_dashboard_assets_are_zero_cdn_and_xss_safe` in `dashboard.rs` and
+  backward-compatible migration / `TargetCapabilities` / `sota_results` tests
+  in `crates/libimg-bench-schema/tests/schema_and_sqlite.rs`)
 - `e2e_transports_and_gates.rs` — full 4-pass E2E pipeline, stdio worker & host
   lock, all five transports (including range HTTP), and `H7`/`H9`/`H10`/`H11`
   gates
