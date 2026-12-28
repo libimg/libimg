@@ -703,6 +703,7 @@ mod wgpu_smartraw {
             ToneMapRolloffCurve::AgXPunchy,
             ToneMapRolloffCurve::FilmicShoulder,
             ToneMapRolloffCurve::FlatLog,
+            ToneMapRolloffCurve::Sigmoid,
         ] {
             for shoulder in [0.0f32, 0.5, 1.0] {
                 for chroma_preserve in [0.0f32, 0.6, 1.0] {

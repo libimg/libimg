@@ -1682,7 +1682,7 @@ impl Yuv8Luts {
         let mut r_buf = [0u8; 64];
         let mut g_buf = [0u8; 64];
         let mut b_buf = [0u8; 64];
-        let mut edge = 0i16;
+        let mut e_buf = [0u8; 64];
         for i in 0..64 {
             let yi = i16::from(y[i]);
             let du = i16::from(u[i]) - 128;
@@ -1695,13 +1695,18 @@ impl Yuv8Luts {
             let g_lo = (46 * dv - 25 * du) >> 8;
             let g_hi = 128 - 88 * du + 73 * dv + g_lo;
             let gv = yi - dv + (g_hi >> 8);
-            edge |= i16::from(((g_hi + 1) & 0xFF) < 2) | i16::from(du == -125);
+            e_buf[i] = u8::from(((g_hi + 1) & 0xFF) < 2) | u8::from(du == -125);
             r_buf[i] = rv.clamp(0, 255) as u8;
             g_buf[i] = gv.clamp(0, 255) as u8;
             b_buf[i] = bv.clamp(0, 255) as u8;
         }
-        if edge != 0 {
-            for i in 0..64 {
+        let (ec, _) = e_buf.as_chunks::<8>();
+        for (ci, &chunk) in ec.iter().enumerate() {
+            let mut m = u64::from_le_bytes(chunk);
+            while m != 0 {
+                let lane = (m.trailing_zeros() >> 3) as usize;
+                m &= !(0xFFu64 << (lane * 8));
+                let i = ci * 8 + lane;
                 let ui = u[i];
                 let vi = v[i];
                 if ui == 3 || (ui == 78 && vi == 178) {

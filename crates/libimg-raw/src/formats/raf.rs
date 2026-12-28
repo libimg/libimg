@@ -2095,6 +2095,753 @@ fn decode_fuji_xtrans_macro<C: FujiSampleCoder>(
     decode_fuji_xtrans_pass((g, b), p5, lw, br, (&mut even[2], &mut odd[2]), emit)
 }
 
+const FUJI_Q_BIAS: i32 = 0x114;
+const FUJI_Q_LUT_LEN: usize = (FUJI_Q_BIAS as usize) * 2 + 1;
+
+const fn build_fuji_q_lut(mul: i8) -> [i8; FUJI_Q_LUT_LEN] {
+    let mut lut = [0i8; FUJI_Q_LUT_LEN];
+    let mut i = 0usize;
+    while i < FUJI_Q_LUT_LEN {
+        let d = i as i32 - FUJI_Q_BIAS;
+        let a = if d < 0 { -d } else { d };
+        let q = (a > 0) as i8 + (a >= 0x12) as i8 + (a >= 0x43) as i8 + (a >= 0x114) as i8;
+        lut[i] = if d < 0 { -q * mul } else { q * mul };
+        i += 1;
+    }
+    lut
+}
+
+static FUJI_Q1_LUT: [i8; FUJI_Q_LUT_LEN] = build_fuji_q_lut(1);
+static FUJI_Q9_LUT: [i8; FUJI_Q_LUT_LEN] = build_fuji_q_lut(9);
+
+#[inline(always)]
+fn fuji_grad_lossless(d1: i32, d2: i32) -> i32 {
+    let i1 = (d1 + FUJI_Q_BIAS).clamp(0, (FUJI_Q_LUT_LEN - 1) as i32) as usize;
+    let i2 = (d2 + FUJI_Q_BIAS).clamp(0, (FUJI_Q_LUT_LEN - 1) as i32) as usize;
+    i32::from(FUJI_Q9_LUT[i1]) + i32::from(FUJI_Q1_LUT[i2])
+}
+
+#[derive(Clone, Copy)]
+struct FujiFastGrad {
+    sum: u32,
+    ck: u32,
+    step: u32,
+    count: u32,
+}
+
+/// Separate `ks` table (indexed directly by `(grad + 40) & 127`, avoiding `abs` on the critical
+/// path) from `(sum, ck, step, count)`, storing `ks` only when `k` actually changes (~1–2% of
+/// pixels) to break store-to-load dependencies across consecutive samples in the same context.
+#[derive(Clone, Copy)]
+struct FujiFastGradTable {
+    ks: [u8; 128],
+    stats: [FujiFastGrad; 64],
+}
+
+#[inline]
+fn fuji_compute_k(sum: u32, count: u32, raw_bits: u32) -> u32 {
+    let mut k = count
+        .leading_zeros()
+        .saturating_sub(sum.leading_zeros())
+        .min(raw_bits);
+    if k < raw_bits && (count << k) < sum {
+        k += 1;
+    }
+    k
+}
+
+fn fuji_init_fast_grads<const RB: u32>() -> FujiFastGradTable {
+    let range = 1u32 << RB;
+    let init_sum = ((range + 32) >> 6).max(2);
+    let k = fuji_compute_k(init_sum, 1, RB);
+    let step = 1u32 << k;
+    FujiFastGradTable {
+        ks: [k as u8; 128],
+        stats: [FujiFastGrad {
+            sum: init_sum,
+            ck: step,
+            step,
+            count: 1,
+        }; 64],
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FujiFastErr {
+    Truncated(usize),
+    Unary(usize, u32),
+    Range(u32, u32),
+}
+
+impl FujiFastErr {
+    #[cold]
+    fn into_img_err(self) -> ImgError {
+        match self {
+            Self::Truncated(pos) => {
+                ImgError::malformed("truncated Fuji compressed RAF bitstream", Some(pos as u64))
+            }
+            Self::Unary(pos, max_zeros) => ImgError::malformed(
+                format!("Fuji compressed RAF Golomb-Rice zero run exceeds limit {max_zeros}"),
+                Some(pos as u64),
+            ),
+            Self::Range(range, code) => ImgError::malformed_bounds(
+                "Fuji compressed RAF Golomb-Rice code exceeds sample range",
+                None,
+                u64::from(range - 1),
+                u64::from(code),
+            ),
+        }
+    }
+}
+
+/// Top-aligned MSB bit reader for lossless `0x4953` (`RB <= 14`, max codeword `4 * RB <= 56` bits).
+///
+/// While `pos + 8 <= data.len()`, the bottom `64 - bits_left` bits of `buf` may hold the matching
+/// prefix of `data[pos]` (so `buf |= word >> bits_left` is idempotent with zero masking) and
+/// `bits_left` stays in `0..=63`. Tail reads and `finish()` mask the unused low bits back to zero.
+struct FujiFastBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits_left: u32,
+}
+
+impl<'a> FujiFastBits<'a> {
+    #[inline]
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            bits_left: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn mask_low(&mut self) {
+        if self.bits_left == 0 {
+            self.buf = 0;
+        } else {
+            self.buf &= !0u64 << (64 - self.bits_left);
+        }
+    }
+
+    #[inline(always)]
+    fn refill_fast(&mut self) {
+        if let Some(chunk) = self.data.get(self.pos..self.pos + 8) {
+            let word = u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let bl = self.bits_left & 63;
+            self.buf |= word >> bl;
+            let take = (63 - bl) >> 3;
+            self.pos += take as usize;
+            self.bits_left = bl | 56;
+        }
+    }
+
+    #[inline(always)]
+    fn read_gr<const RB: u32>(&mut self, k: u32) -> Result<u32, FujiFastErr> {
+        let max_zeros = 3 * RB - 1;
+        let zeros = (self.buf | 1).leading_zeros();
+        let need = zeros + 1 + k;
+        if (need <= self.bits_left) & (zeros < max_zeros) {
+            // Top `zeros` bits are 0, next bit is 1, next `k` bits are `rem`,
+            // so `buf >> (64 - need) == (1 << k) + rem`.
+            let top = (self.buf >> (64 - need)) as u32;
+            self.buf <<= need;
+            self.bits_left -= need;
+            let code = (zeros.wrapping_sub(1) << k).wrapping_add(top);
+            if code < (1u32 << RB) {
+                return Ok(code);
+            }
+            return Err(FujiFastErr::Range(1u32 << RB, code));
+        }
+        self.read_gr_refill::<RB>(k)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_gr_refill<const RB: u32>(&mut self, k: u32) -> Result<u32, FujiFastErr> {
+        let max_zeros = 3 * RB - 1;
+        if let Some(chunk) = self.data.get(self.pos..self.pos + 8) {
+            let word = u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let bl = self.bits_left & 63;
+            let buf = self.buf | (word >> bl);
+            let take = (63 - bl) >> 3;
+            self.pos += take as usize;
+            let bl = bl | 56;
+            let zeros = (buf | 1).leading_zeros();
+            if zeros < max_zeros {
+                let need = zeros + 1 + k;
+                let top = (buf >> (64 - need)) as u32;
+                self.buf = buf << need;
+                self.bits_left = bl - need;
+                let code = (zeros.wrapping_sub(1) << k).wrapping_add(top);
+                if code < (1u32 << RB) {
+                    return Ok(code);
+                }
+                return Err(FujiFastErr::Range(1u32 << RB, code));
+            }
+            self.buf = buf;
+            self.bits_left = bl;
+        }
+        self.read_gr_slow::<RB>(k)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_gr_slow<const RB: u32>(&mut self, k: u32) -> Result<u32, FujiFastErr> {
+        let max_zeros = 3 * RB - 1;
+        self.mask_low();
+        while self.bits_left <= 55 && self.pos < self.data.len() {
+            self.buf |= u64::from(self.data[self.pos]) << (56 - self.bits_left);
+            self.pos += 1;
+            self.bits_left += 8;
+        }
+        let zeros = self.buf.leading_zeros();
+        if zeros > max_zeros || zeros >= self.bits_left {
+            return if self.bits_left > max_zeros {
+                Err(FujiFastErr::Unary(self.pos, max_zeros))
+            } else {
+                Err(FujiFastErr::Truncated(self.pos))
+            };
+        }
+        let take = zeros + 1;
+        self.buf <<= take;
+        self.bits_left -= take;
+        let (nb, is_esc) = if zeros < max_zeros {
+            (k, false)
+        } else {
+            (RB, true)
+        };
+        let rem = if nb == 0 {
+            0
+        } else {
+            while self.bits_left < nb && self.pos < self.data.len() {
+                self.buf |= u64::from(self.data[self.pos]) << (56 - self.bits_left);
+                self.pos += 1;
+                self.bits_left += 8;
+            }
+            if self.bits_left < nb {
+                return Err(FujiFastErr::Truncated(self.pos));
+            }
+            let v = (self.buf >> (64 - nb)) as u32;
+            self.buf <<= nb;
+            self.bits_left -= nb;
+            v
+        };
+        let code = if is_esc { rem + 1 } else { (zeros << k) | rem };
+        if code >= (1u32 << RB) {
+            return Err(FujiFastErr::Range(1u32 << RB, code));
+        }
+        Ok(code)
+    }
+
+    #[inline]
+    fn finish(mut self) -> (usize, u64, u32) {
+        self.mask_low();
+        (self.pos, self.buf, self.bits_left)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fuji_adjust_k<const RB: u32>(sum: u32, count: u32, mut k: u32) -> u32 {
+    while k < RB && (count << k) < sum {
+        k += 1;
+    }
+    while k > 0 && (count << (k - 1)) >= sum {
+        k -= 1;
+    }
+    k
+}
+
+#[inline(always)]
+fn fuji_decode_sample_grad_fast<const RB: u32>(
+    br: &mut FujiFastBits<'_>,
+    grads: &mut FujiFastGradTable,
+    grad: i32,
+    interp: i32,
+) -> Result<u16, FujiFastErr> {
+    let k = u32::from(grads.ks[((grad + 40) as usize) & 127]);
+    let code = br.read_gr::<RB>(k)?;
+    let abs_diff = (code + 1) >> 1;
+    let sign = -((code & 1) as i32) ^ (grad >> 31);
+    let diff = ((abs_diff as i32) ^ sign) - sign;
+    let idx = (grad.unsigned_abs() as usize) & 63;
+    let st = &mut grads.stats[idx];
+    let mut sum = st.sum + abs_diff;
+    let mut count = st.count;
+    let mut ck = st.ck;
+    let step = st.step;
+    if count == FUJI_MIN_VALUE {
+        sum >>= 1;
+        ck >>= 1;
+        count = FUJI_MIN_VALUE >> 1;
+    }
+    count += 1;
+    ck += step;
+    st.sum = sum;
+    st.count = count;
+    st.ck = ck;
+    if (ck < sum) | ((k != 0) & ((ck >> 1) >= sum)) {
+        let nk = fuji_adjust_k::<RB>(sum, count, k);
+        let nstep = 1u32 << nk;
+        st.step = nstep;
+        st.ck = count << nk;
+        grads.ks[(40 + idx) & 127] = nk as u8;
+        grads.ks[40usize.wrapping_sub(idx) & 127] = nk as u8;
+    }
+    Ok(((interp + diff) & ((1i32 << RB) - 1)) as u16)
+}
+
+#[inline(always)]
+fn fuji_decode_sample_fast<const RB: u32>(
+    br: &mut FujiFastBits<'_>,
+    grads: &mut FujiFastGradTable,
+    d1: i32,
+    d2: i32,
+    interp: i32,
+) -> Result<u16, FujiFastErr> {
+    let grad = fuji_grad_lossless(d1, d2);
+    fuji_decode_sample_grad_fast::<RB>(br, grads, grad, interp)
+}
+
+#[inline(always)]
+fn fuji_interp_even_vals(ra: i32, rb: i32, rd: i32, rc: i32) -> i32 {
+    let ga = (ra - rb).abs();
+    let gd = (rd - rb).abs();
+    let gc = (rb - rc).abs();
+    let drop_d = core::hint::select_unpredictable((gd > ga) & (gd > gc), rd, rc);
+    let drop = core::hint::select_unpredictable((ga > gd) & (ga > gc), ra, drop_d);
+    (2 * rb + ra + rd + rc - drop) >> 2
+}
+
+#[inline(always)]
+fn fuji_even_fast<const RB: u32, const DECODE: bool>(
+    l2: &[u16],
+    l1: &[u16],
+    l0: &mut [u16],
+    pos: usize,
+    br: &mut FujiFastBits<'_>,
+    grads: &mut FujiFastGradTable,
+) -> Result<(), FujiFastErr> {
+    let s1 = &l1[pos..pos + 3];
+    let ra = i32::from(s1[0]);
+    let rb = i32::from(s1[1]);
+    let rd = i32::from(s1[2]);
+    let rc = i32::from(l2[pos + 1]);
+    let interp = fuji_interp_even_vals(ra, rb, rd, rc);
+    let val = if DECODE {
+        fuji_decode_sample_fast::<RB>(br, grads, rb - rc, ra - rb, interp)?
+    } else {
+        interp as u16
+    };
+    l0[pos + 1] = val;
+    Ok(())
+}
+
+#[inline(always)]
+fn fuji_odd_fast<const RB: u32>(
+    l1: &[u16],
+    l0: &mut [u16],
+    pos: usize,
+    br: &mut FujiFastBits<'_>,
+    grads: &mut FujiFastGradTable,
+) -> Result<(), FujiFastErr> {
+    let s1 = &l1[pos..pos + 3];
+    let s0 = &mut l0[pos..pos + 3];
+    let rc = i32::from(s1[0]);
+    let rb = i32::from(s1[1]);
+    let rd = i32::from(s1[2]);
+    let ra = i32::from(s0[0]);
+    let rg = i32::from(s0[2]);
+    let d1 = rb - rc;
+    let sum_ag = ra + rg;
+    let interp =
+        core::hint::select_unpredictable(d1 * (rb - rd) > 0, (2 * rb + sum_ag) >> 2, sum_ag >> 1);
+    s0[1] = fuji_decode_sample_fast::<RB>(br, grads, d1, rc - ra, interp)?;
+    Ok(())
+}
+
+#[inline(always)]
+fn fuji_even_mode_fast<const RB: u32, const MODE: u8, const ODD_I: bool>(
+    l2: &[u16],
+    l1: &[u16],
+    l0: &mut [u16],
+    pos: usize,
+    br: &mut FujiFastBits<'_>,
+    grads: &mut FujiFastGradTable,
+) -> Result<(), FujiFastErr> {
+    let dec = MODE == 1 || (MODE == 2 && !ODD_I) || (MODE == 3 && ODD_I);
+    if dec {
+        fuji_even_fast::<RB, true>(l2, l1, l0, pos, br, grads)
+    } else {
+        fuji_even_fast::<RB, false>(l2, l1, l0, pos, br, grads)
+    }
+}
+
+#[inline]
+fn emit_fuji_xtrans_plane_span(
+    l0: &[u16],
+    g_range: core::ops::Range<usize>,
+    x0: usize,
+    pass: FujiPlanePass,
+    emit: &mut FujiMacroEmit<'_>,
+) {
+    let (re, ce) = pass.odd_even_j;
+    let (ro, co) = pass.odd_odd_j;
+    let mask = emit.mask;
+    let be = emit.row_base[re];
+    let bo = emit.row_base[ro];
+    match pass.even {
+        FujiEvenMode::Interp => {
+            for g in g_range {
+                let x = g * 6 - x0;
+                let p = g * 4;
+                emit.dst[be + x + ce] = l0[p + 2] & mask;
+                emit.dst[bo + x + co] = l0[p + 4] & mask;
+            }
+        }
+        FujiEvenMode::All(r) => {
+            let br = emit.row_base[r];
+            if re == r && ro == r && ce < 6 && co < 6 {
+                let start = g_range.start * 6 - x0;
+                let count = g_range.len();
+                let row = &mut emit.dst[br + start..br + start + count * 6];
+                let src = &l0[g_range.start * 4 + 1..g_range.end * 4 + 1];
+                for (o, s) in row
+                    .as_chunks_mut::<6>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
+                    o[0] = s[0] & mask;
+                    o[ce] = s[1] & mask;
+                    o[3] = s[2] & mask;
+                    o[co] = s[3] & mask;
+                }
+            } else {
+                for g in g_range {
+                    let x = g * 6 - x0;
+                    let p = g * 4;
+                    emit.dst[br + x] = l0[p + 1] & mask;
+                    emit.dst[be + x + ce] = l0[p + 2] & mask;
+                    emit.dst[br + x + 3] = l0[p + 3] & mask;
+                    emit.dst[bo + x + co] = l0[p + 4] & mask;
+                }
+            }
+        }
+        FujiEvenMode::EvenIdx(r) => {
+            let br = emit.row_base[r];
+            for g in g_range {
+                let x = g * 6 - x0;
+                let p = g * 4;
+                emit.dst[br + x] = l0[p + 1] & mask;
+                emit.dst[be + x + ce] = l0[p + 2] & mask;
+                emit.dst[bo + x + co] = l0[p + 4] & mask;
+            }
+        }
+        FujiEvenMode::OddIdx(r) => {
+            let br = emit.row_base[r];
+            for g in g_range {
+                let x = g * 6 - x0;
+                let p = g * 4;
+                emit.dst[be + x + ce] = l0[p + 2] & mask;
+                emit.dst[br + x + 3] = l0[p + 3] & mask;
+                emit.dst[bo + x + co] = l0[p + 4] & mask;
+            }
+        }
+    }
+}
+
+#[inline]
+fn emit_fuji_xtrans_plane(
+    l0: &[u16],
+    lw: usize,
+    pass: FujiPlanePass,
+    emit: &mut FujiMacroEmit<'_>,
+) {
+    let ng = lw / 2;
+    if emit.full {
+        emit_fuji_xtrans_plane_span(l0, 0..ng, 0, pass, emit);
+        return;
+    }
+    let (re, ce) = pass.odd_even_j;
+    let (ro, co) = pass.odd_odd_j;
+    let even_on = match pass.even {
+        FujiEvenMode::Interp => true,
+        FujiEvenMode::All(r) | FujiEvenMode::EvenIdx(r) | FujiEvenMode::OddIdx(r) => emit.row_on[r],
+    };
+    let emit_one = |g: usize, emit: &mut FujiMacroEmit<'_>| {
+        let x = g * 6;
+        let p = g * 4;
+        match pass.even {
+            FujiEvenMode::Interp => {}
+            FujiEvenMode::All(r) => {
+                emit.put(r, x, l0[p + 1]);
+                emit.put(r, x + 3, l0[p + 3]);
+            }
+            FujiEvenMode::EvenIdx(r) => emit.put(r, x, l0[p + 1]),
+            FujiEvenMode::OddIdx(r) => emit.put(r, x + 3, l0[p + 3]),
+        }
+        emit.put(re, x + ce, l0[p + 2]);
+        emit.put(ro, x + co, l0[p + 4]);
+    };
+    if even_on && emit.row_on[re] && emit.row_on[ro] {
+        let g_lo = emit.x0.div_ceil(6).min(ng);
+        let g_hi = (emit.x1 / 6).min(ng);
+        if g_lo < g_hi {
+            if g_lo > 0 {
+                emit_one(g_lo - 1, emit);
+            }
+            emit_fuji_xtrans_plane_span(l0, g_lo..g_hi, emit.x0, pass, emit);
+            if g_hi < ng {
+                emit_one(g_hi, emit);
+            }
+            return;
+        }
+    }
+    let g0 = (emit.x0 / 6).min(ng);
+    let g1 = emit.x1.div_ceil(6).min(ng);
+    for g in g0..g1 {
+        emit_one(g, emit);
+    }
+}
+
+fn decode_fuji_xtrans_pass_fast<const RB: u32, const MA: u8, const MB: u8>(
+    planes: (&mut FujiLineRing, &mut FujiLineRing),
+    passes: (FujiPlanePass, FujiPlanePass),
+    lw: usize,
+    br: &mut FujiFastBits<'_>,
+    grads: (&mut FujiFastGradTable, &mut FujiFastGradTable),
+    emit: &mut FujiMacroEmit<'_>,
+) -> Result<(), FujiFastErr> {
+    let (pa, pb) = planes;
+    let (ge, go) = grads;
+    pa.begin_line(lw);
+    pb.begin_line(lw);
+    let len = 2 * lw + 2;
+    {
+        let (a2, a1, a0) = (&pa.l2[..len], &pa.l1[..len], &mut pa.l0[..len]);
+        let (b2, b1, b0) = (&pb.l2[..len], &pb.l1[..len], &mut pb.l0[..len]);
+        for g in 0..2usize {
+            let pe = 4 * g;
+            br.refill_fast();
+            fuji_even_mode_fast::<RB, MA, false>(a2, a1, a0, pe, br, ge)?;
+            fuji_even_mode_fast::<RB, MB, false>(b2, b1, b0, pe, br, ge)?;
+            fuji_even_mode_fast::<RB, MA, true>(a2, a1, a0, pe + 2, br, ge)?;
+            fuji_even_mode_fast::<RB, MB, true>(b2, b1, b0, pe + 2, br, ge)?;
+        }
+
+        let mut i = 4usize;
+        while i + 2 <= lw {
+            let pe = 2 * i;
+            let po = pe - 7;
+            br.refill_fast();
+            fuji_even_mode_fast::<RB, MA, false>(a2, a1, a0, pe, br, ge)?;
+            fuji_even_mode_fast::<RB, MB, false>(b2, b1, b0, pe, br, ge)?;
+            fuji_odd_fast::<RB>(a1, a0, po, br, go)?;
+            fuji_odd_fast::<RB>(b1, b0, po, br, go)?;
+            br.refill_fast();
+            fuji_even_mode_fast::<RB, MA, true>(a2, a1, a0, pe + 2, br, ge)?;
+            fuji_even_mode_fast::<RB, MB, true>(b2, b1, b0, pe + 2, br, ge)?;
+            fuji_odd_fast::<RB>(a1, a0, po + 2, br, go)?;
+            fuji_odd_fast::<RB>(b1, b0, po + 2, br, go)?;
+            i += 2;
+        }
+
+        for j in lw - 4..lw {
+            let po = 2 * j + 1;
+            br.refill_fast();
+            fuji_odd_fast::<RB>(a1, a0, po, br, go)?;
+            fuji_odd_fast::<RB>(b1, b0, po, br, go)?;
+        }
+
+        if emit.any {
+            emit_fuji_xtrans_plane(a0, lw, passes.0, emit);
+            emit_fuji_xtrans_plane(b0, lw, passes.1, emit);
+        }
+    }
+    pa.rotate();
+    pb.rotate();
+    Ok(())
+}
+
+fn decode_fuji_xtrans_lossless_fast<const RB: u32>(
+    src: &[u8],
+    spec: FujiBlockDecodeSpec<'_>,
+    stop_lines: usize,
+    full_x: bool,
+    dst: &mut [u16],
+) -> ImgResult<(usize, u64, u32)> {
+    use FujiEvenMode::{All, EvenIdx, Interp, OddIdx};
+    let pp = |even, odd_even_j, odd_odd_j| FujiPlanePass {
+        even,
+        odd_even_j,
+        odd_odd_j,
+    };
+    let p0 = (pp(Interp, (0, 2), (1, 5)), pp(All(0), (0, 1), (0, 4)));
+    let p1 = (pp(All(1), (1, 1), (1, 4)), pp(Interp, (1, 2), (0, 5)));
+    let p2 = (pp(OddIdx(2), (2, 1), (3, 5)), pp(Interp, (2, 2), (2, 5)));
+    let p3 = (pp(All(3), (3, 1), (3, 4)), pp(EvenIdx(2), (3, 2), (2, 4)));
+    let p4 = (pp(EvenIdx(5), (4, 2), (5, 4)), pp(All(4), (4, 1), (4, 4)));
+    let p5 = (pp(Interp, (5, 2), (5, 5)), pp(OddIdx(5), (5, 1), (4, 5)));
+
+    let lw = spec.block_size / 3;
+    let mut r = FujiLineRing::new(lw);
+    let mut g = FujiLineRing::new(lw);
+    let mut b = FujiLineRing::new(lw);
+    let mut ge = [fuji_init_fast_grads::<RB>(); 3];
+    let mut go = [fuji_init_fast_grads::<RB>(); 3];
+    let mut br = FujiFastBits::new(src);
+    let res = (|| -> Result<(), FujiFastErr> {
+        for ml in 0..stop_lines {
+            let mut emit = make_fuji_emit(dst, spec, ml, full_x);
+            decode_fuji_xtrans_pass_fast::<RB, 0, 1>(
+                (&mut r, &mut g),
+                p0,
+                lw,
+                &mut br,
+                (&mut ge[0], &mut go[0]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass_fast::<RB, 1, 0>(
+                (&mut g, &mut b),
+                p1,
+                lw,
+                &mut br,
+                (&mut ge[1], &mut go[1]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass_fast::<RB, 3, 0>(
+                (&mut r, &mut g),
+                p2,
+                lw,
+                &mut br,
+                (&mut ge[2], &mut go[2]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass_fast::<RB, 1, 2>(
+                (&mut g, &mut b),
+                p3,
+                lw,
+                &mut br,
+                (&mut ge[0], &mut go[0]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass_fast::<RB, 2, 1>(
+                (&mut r, &mut g),
+                p4,
+                lw,
+                &mut br,
+                (&mut ge[1], &mut go[1]),
+                &mut emit,
+            )?;
+            decode_fuji_xtrans_pass_fast::<RB, 0, 3>(
+                (&mut g, &mut b),
+                p5,
+                lw,
+                &mut br,
+                (&mut ge[2], &mut go[2]),
+                &mut emit,
+            )?;
+        }
+        Ok(())
+    })();
+    res.map_err(FujiFastErr::into_img_err)?;
+    Ok(br.finish())
+}
+
+fn decode_fuji_bayer_lossless_fast<const RB: u32>(
+    src: &[u8],
+    spec: FujiBlockDecodeSpec<'_>,
+    stop_lines: usize,
+    full_x: bool,
+    dst: &mut [u16],
+) -> ImgResult<(usize, u64, u32)> {
+    let lw = spec.block_size / 4;
+    let len = 2 * lw + 2;
+    let mut c0 = FujiLineRing::new(lw);
+    let mut g = FujiLineRing::new(lw);
+    let mut c1 = FujiLineRing::new(lw);
+    let mut ge = [fuji_init_fast_grads::<RB>(); 3];
+    let mut go = [fuji_init_fast_grads::<RB>(); 3];
+    let g_first = matches!(spec.base_cfa, CfaPattern::Grbg | CfaPattern::Gbrg);
+    let mut br = FujiFastBits::new(src);
+    let res = (|| -> Result<(), FujiFastErr> {
+        for ml in 0..stop_lines {
+            let mut emit = make_fuji_emit(dst, spec, ml, full_x);
+            for ry in 0..6usize {
+                let (pa, pb) = match (ry & 1, g_first) {
+                    (0, false) => (&mut c0, &mut g),
+                    (1, false) => (&mut g, &mut c1),
+                    (0, true) => (&mut g, &mut c0),
+                    _ => (&mut c1, &mut g),
+                };
+                let gi = ry % 3;
+                let ge_r = &mut ge[gi];
+                let go_r = &mut go[gi];
+                pa.begin_line(lw);
+                pb.begin_line(lw);
+                {
+                    let (a2, a1, a0) = (&pa.l2[..len], &pa.l1[..len], &mut pa.l0[..len]);
+                    let (b2, b1, b0) = (&pb.l2[..len], &pb.l1[..len], &mut pb.l0[..len]);
+                    for i in 0..4usize {
+                        let pe = 2 * i;
+                        br.refill_fast();
+                        fuji_even_fast::<RB, true>(a2, a1, a0, pe, &mut br, ge_r)?;
+                        fuji_even_fast::<RB, true>(b2, b1, b0, pe, &mut br, ge_r)?;
+                    }
+                    for i in 4..lw {
+                        let pe = 2 * i;
+                        let po = pe - 7;
+                        br.refill_fast();
+                        fuji_even_fast::<RB, true>(a2, a1, a0, pe, &mut br, ge_r)?;
+                        fuji_even_fast::<RB, true>(b2, b1, b0, pe, &mut br, ge_r)?;
+                        fuji_odd_fast::<RB>(a1, a0, po, &mut br, go_r)?;
+                        fuji_odd_fast::<RB>(b1, b0, po, &mut br, go_r)?;
+                    }
+                    for j in lw - 4..lw {
+                        let po = 2 * j + 1;
+                        br.refill_fast();
+                        fuji_odd_fast::<RB>(a1, a0, po, &mut br, go_r)?;
+                        fuji_odd_fast::<RB>(b1, b0, po, &mut br, go_r)?;
+                    }
+                    if emit.full {
+                        let base = emit.row_base[ry];
+                        let row = &mut emit.dst[base..base + 4 * lw];
+                        let mask = emit.mask;
+                        for (i, out4) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let p = 2 * i + 1;
+                            out4[0] = a0[p] & mask;
+                            out4[1] = b0[p] & mask;
+                            out4[2] = a0[p + 1] & mask;
+                            out4[3] = b0[p + 1] & mask;
+                        }
+                    } else if emit.any && emit.row_on[ry] {
+                        for i in 0..lw {
+                            let p = 2 * i + 1;
+                            emit.put(ry, 4 * i, a0[p]);
+                            emit.put(ry, 4 * i + 1, b0[p]);
+                            emit.put(ry, 4 * i + 2, a0[p + 1]);
+                            emit.put(ry, 4 * i + 3, b0[p + 1]);
+                        }
+                    }
+                }
+                pa.rotate();
+                pb.rotate();
+            }
+        }
+        Ok(())
+    })();
+    res.map_err(FujiFastErr::into_img_err)?;
+    Ok(br.finish())
+}
+
 fn decode_fuji_block_into(
     src: &[u8],
     spec: FujiBlockDecodeSpec<'_>,
@@ -2104,6 +2851,48 @@ fn decode_fuji_block_into(
     let stop_lines = spec.local_y1.div_ceil(FUJI_MACRO_ROWS as usize);
     let bs = spec.block_size;
     let full_x = spec.local_x0 == 0 && spec.local_x1 == bs;
+
+    if spec.q_table.is_none() {
+        let fast_state = if spec.base_cfa == CfaPattern::XTrans6x6 {
+            let lw = bs / 3;
+            if lw >= 4 && (lw & 1) == 0 {
+                match spec.raw_bits {
+                    14 => Some(decode_fuji_xtrans_lossless_fast::<14>(
+                        src, spec, stop_lines, full_x, dst,
+                    )?),
+                    12 => Some(decode_fuji_xtrans_lossless_fast::<12>(
+                        src, spec, stop_lines, full_x, dst,
+                    )?),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else if bs / 4 >= 4 {
+            match spec.raw_bits {
+                14 => Some(decode_fuji_bayer_lossless_fast::<14>(
+                    src, spec, stop_lines, full_x, dst,
+                )?),
+                12 => Some(decode_fuji_bayer_lossless_fast::<12>(
+                    src, spec, stop_lines, full_x, dst,
+                )?),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((pos, buf, bits_left)) = fast_state {
+            br.set_state(pos, buf, bits_left);
+            if stop_lines == spec.total_lines && !br.remaining_all_zero(FUJI_MAX_TRAILING_PAD_BYTES)
+            {
+                return Err(ImgError::malformed(
+                    "Fuji compressed RAF strip has non-zero or excessive trailing padding",
+                    None,
+                ));
+            }
+            return Ok(());
+        }
+    }
 
     if spec.base_cfa == CfaPattern::XTrans6x6 {
         let lw = bs / 3;
@@ -2310,7 +3099,7 @@ fn decode_compressed_region(
             let block_x1 = (block_x0 + s.block_size).min(sensor_w);
             let ix0 = block_x0.max(roi.x);
             let ix1 = block_x1.min(roi.x_end());
-            let buf = read_chunk_bytes(dctx.source, b.offset, b.byte_count, dctx.budget)?;
+            let buf = dctx.borrow_chunk(b.offset, b.byte_count)?;
             decode_fuji_block_into(
                 &buf,
                 FujiBlockDecodeSpec {
@@ -2398,8 +3187,7 @@ fn decode_compressed_region(
                             let ix0 = block_x0.max(roi.x);
                             let ix1 = block_x1.min(roi.x_end());
                             let copy_w = (ix1 - ix0) as usize;
-                            let buf =
-                                read_chunk_bytes(dctx.source, b.offset, b.byte_count, dctx.budget)?;
+                            let buf = dctx.borrow_chunk(b.offset, b.byte_count)?;
                             decode_fuji_block_into(
                                 &buf,
                                 FujiBlockDecodeSpec {
@@ -2574,6 +3362,13 @@ fn decode_region(
         roi.h,
     ))?;
     let mask = u16::MAX >> (16 - meta.bit_depth.bits());
+    let mut sub_exec = exec;
+    sub_exec.direct = exec.direct.and_then(|(bytes, meter)| {
+        let start = usize::try_from(plan.cfa_offset).ok()?;
+        let len = usize::try_from(plan.cfa_length).ok()?;
+        let end = start.checked_add(len)?;
+        Some((bytes.get(start..end)?, meter))
+    });
     let mut min_ws = None;
     let (samples, seek_tier) = match &plan.encoding {
         RafEncoding::Raw(pack) => {
@@ -2596,7 +3391,7 @@ fn decode_region(
                 budget,
                 already_read,
                 mask,
-                exec,
+                exec: sub_exec,
             };
             (
                 decode_packed_strips_region(
@@ -2616,7 +3411,7 @@ fn decode_region(
                 budget,
                 already_read,
                 mask,
-                exec,
+                exec: sub_exec,
             };
             (
                 decode_ljpeg_strips_region(dctx, plan.sensor_w, plan.sensor_h, strips, sensor_roi)?,
@@ -2630,7 +3425,7 @@ fn decode_region(
                 budget,
                 already_read,
                 mask,
-                exec,
+                exec: sub_exec,
             };
             let (out, scratch) = decode_compressed_region(dctx, plan.sensor_w, cp, sensor_roi)?;
             min_ws = Some(scratch);

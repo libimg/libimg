@@ -2411,7 +2411,7 @@ fn edge_pnm_qoi_dng_and_jxl_containers() {
         );
     }
 
-    // JXL: bare codestream & ISOBMFF container sniff + preflight + Unsupported on decode_auto.
+    // JXL: bare codestream & ISOBMFF container stubs sniff + preflight + fail closed on decode_auto.
     let jxl_bare = [0xFFu8, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
     let jxl_box = [
         0x00u8, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
@@ -2423,6 +2423,15 @@ fn edge_pnm_qoi_dng_and_jxl_containers() {
         assert_eq!(rep, check_container_preflight(bytes, &budget), "{tag}");
         let rep = rep.unwrap_or_else(|e| panic!("{tag}: preflight failed: {e}"));
         assert_eq!(rep.container, ContainerKind::Jxl, "{tag}");
+        #[cfg(feature = "jxl")]
+        assert!(
+            matches!(
+                decode_auto(bytes, &budget),
+                Err(ImgError::MalformedContainer { .. } | ImgError::UnsupportedFeature { .. })
+            ),
+            "{tag}"
+        );
+        #[cfg(not(feature = "jxl"))]
         assert!(
             matches!(
                 decode_auto(bytes, &budget),
@@ -2669,7 +2678,11 @@ fn farbfeld_dds_psd_edge_dimensions_and_registry_matrix() {
     let mut reg = libimg_core::CodecRegistry::new();
     libimg_codec::register_builtin_codecs(&mut reg).unwrap();
     #[cfg(feature = "raw")]
-    assert_eq!(reg.list().len(), 18, "expected all 18 built-in codecs");
+    assert_eq!(
+        reg.list().len(),
+        if cfg!(feature = "jxl") { 19 } else { 18 },
+        "expected all built-in codecs"
+    );
 
     // Odd/non-multiple-of-4/1x1/prime dimensions for farbfeld, DDS (RGBA8 + BC1), and PSD/PSB.
     for (w, h) in [(1u32, 1), (1, 7), (7, 1), (3, 5), (17, 13)] {

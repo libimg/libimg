@@ -295,8 +295,9 @@ fn idct_cols_r16_add_u8<const L: usize>(
             let yy = if flip_ud { h - i - 1 } else { i };
             let dr = &mut dst[yy * stride..yy * stride + L];
             for k in 0..L {
-                let r = (i32::from(rv[k]) + 8) >> 4;
-                dr[k] = (i32::from(dr[k]) + r).clamp(0, 255) as u8;
+                // `rv[k] >= 32760` yields `r >= 2047`, which still saturates `dr + r` to 255.
+                let r = rv[k].saturating_add(8) >> 4;
+                dr[k] = (i16::from(dr[k]) + r).clamp(0, 255) as u8;
             }
         }
     };
@@ -1195,7 +1196,7 @@ pub(super) fn reconstruct(
                 let pos = usize::from(pos_u) & 1023;
                 let q = if pos == 0 { dc_q } else { ac_q };
                 // `|qv| <= 0xFFFFF` and `q <= 2048`, so `u32` multiply cannot overflow.
-                let mag = ((qv.unsigned_abs() * q) & 0xFF_FFFF) >> dq_shift;
+                let mag = (qv.unsigned_abs().wrapping_mul(q) & 0xFF_FFFF) >> dq_shift;
                 let dq2 = if qv < 0 { -(mag as i32) } else { mag as i32 };
                 let mut v = dq2.clamp(-32768, 32767);
                 if rect_scale {
@@ -1247,24 +1248,146 @@ pub(super) fn reconstruct(
         return;
     }
 
+    // Direct stack `i16` 4x4 / 8x8 `DCT_DCT` fast path for 8-bit (no `sc.coeffs`/`sc.res` traffic).
+    #[cfg(not(target_arch = "wasm32"))]
+    if p.bit_depth == 8
+        && p.tx_type == DCT_DCT
+        && qm.is_none()
+        && (0..=2048).contains(&p.dc_q)
+        && (0..=2048).contains(&p.ac_q)
+        && log2_w == log2_h
+        && (log2_w == 2 || log2_w == 3)
+        && let PlaneMut::Eight(dst) = plane
+    {
+        let dc_q = p.dc_q as u32;
+        let ac_q = p.ac_q as u32;
+        let dst_sub = &mut dst[p.y * p.stride + p.x..];
+        let deq = |pos: usize, qv: i32| -> i16 {
+            let q = if pos == 0 { dc_q } else { ac_q };
+            let mag = qv.unsigned_abs().wrapping_mul(q) & 0xFF_FFFF;
+            let dq2 = if qv < 0 { -(mag as i32) } else { mag as i32 };
+            dq2.clamp(-32768, 32767) as i16
+        };
+        if log2_w == 2 {
+            const BR4: [usize; 4] = [0, 2, 1, 3];
+            let mut b = [[0i16; 4]; 4];
+            for &(pos_u, qv) in nz {
+                let pos = usize::from(pos_u) & 15;
+                b[BR4[pos & 3]][pos >> 2] = deq(pos, qv);
+            }
+            bf_r16_x(&mut b, 0, 1, 32, true);
+            bf_r16_x(&mut b, 2, 3, 48, false);
+            hd_r16_x(&mut b, 0, 3, false);
+            hd_r16_x(&mut b, 1, 2, false);
+            // `TX_4X4` has `row_shift == 0`; transpose into bit-reversed column order.
+            let mut c = [[0i16; 4]; 4];
+            for (r, &sr) in BR4.iter().enumerate() {
+                for j in 0..4 {
+                    c[r][j] = b[j][sr];
+                }
+            }
+            bf_r16_x(&mut c, 0, 1, 32, true);
+            bf_r16_x(&mut c, 2, 3, 48, false);
+            hd_r16_x(&mut c, 0, 3, false);
+            hd_r16_x(&mut c, 1, 2, false);
+            for (i, rv) in c.iter().enumerate() {
+                let dr = &mut dst_sub[i * p.stride..i * p.stride + 4];
+                for k in 0..4 {
+                    let r = rv[k].saturating_add(8) >> 4;
+                    dr[k] = (i16::from(dr[k]) + r).clamp(0, 255) as u8;
+                }
+            }
+        } else {
+            const BR8: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+            let mut b = [[0i16; 8]; 8];
+            for &(pos_u, qv) in nz {
+                let pos = usize::from(pos_u) & 63;
+                b[BR8[pos & 7]][pos >> 3] = deq(pos, qv);
+            }
+            let run8 = |x: &mut [[i16; 8]; 8]| {
+                bf_r16_x(x, 4, 7, 56, false);
+                bf_r16_x(x, 5, 6, 24, false);
+                bf_r16_x(x, 0, 1, 32, true);
+                bf_r16_x(x, 2, 3, 48, false);
+                hd_r16_x(x, 4, 5, false);
+                hd_r16_x(x, 6, 7, true);
+                hd_r16_x(x, 0, 3, false);
+                hd_r16_x(x, 1, 2, false);
+                bf_r16_x(x, 6, 5, 32, true);
+                hd_r16_x(x, 0, 7, false);
+                hd_r16_x(x, 1, 6, false);
+                hd_r16_x(x, 2, 5, false);
+                hd_r16_x(x, 3, 4, false);
+            };
+            run8(&mut b);
+            // `TX_8X8` has `row_shift == 1`: `(v + 1) >> 1` (exact for all `i16`, incl. `32767`).
+            let mut c = [[0i16; 8]; 8];
+            for (r, &sr) in BR8.iter().enumerate() {
+                for j in 0..8 {
+                    let v = b[j][sr];
+                    c[r][j] = (v >> 1) + (v & 1);
+                }
+            }
+            run8(&mut c);
+            for (i, rv) in c.iter().enumerate() {
+                let dr = &mut dst_sub[i * p.stride..i * p.stride + 8];
+                let mut cur = [0u8; 8];
+                cur.copy_from_slice(dr);
+                for k in 0..8 {
+                    let r = rv[k].saturating_add(8) >> 4;
+                    cur[k] = (i16::from(cur[k]) + r).clamp(0, 255) as u8;
+                }
+                dr.copy_from_slice(&cur);
+            }
+        }
+        return;
+    }
+
     // Sparse dequantization into `sc.coeffs` (only non-zero entries written and cleared).
     let mut row_nz_len = [0u8; 32];
     let mut max_nz_row = 0usize;
-    for &(pos_u, qv) in nz {
-        if qv == 0 {
-            continue;
-        }
-        let pos = usize::from(pos_u);
-        let v = dequant_one(pos, qv, p, qm, dq_shift, dq_lim, rect_scale);
-        if v != 0 {
-            sc.coeffs[pos] = v;
-            let i = pos >> log2_tw;
-            let c = ((pos & tw_mask) + 1) as u8;
-            if c > row_nz_len[i] {
-                row_nz_len[i] = c;
+    if p.bit_depth == 8
+        && qm.is_none()
+        && (0..=2048).contains(&p.dc_q)
+        && (0..=2048).contains(&p.ac_q)
+    {
+        let dc_q = p.dc_q as u32;
+        let ac_q = p.ac_q as u32;
+        for &(pos_u, qv) in nz {
+            if qv == 0 {
+                continue;
             }
-            if i + 1 > max_nz_row {
-                max_nz_row = i + 1;
+            let pos = usize::from(pos_u) & 1023;
+            let q = if pos == 0 { dc_q } else { ac_q };
+            let mag = (qv.unsigned_abs().wrapping_mul(q) & 0xFF_FFFF) >> dq_shift;
+            let dq2 = if qv < 0 { -(mag as i32) } else { mag as i32 };
+            let mut v = dq2.clamp(-32768, 32767);
+            if rect_scale {
+                v = (v * 2896 + 2048) >> 12;
+            }
+            sc.coeffs[pos] = v;
+            let i = (pos >> log2_tw) & 31;
+            let c = ((pos & tw_mask) + 1) as u8;
+            row_nz_len[i] = row_nz_len[i].max(c);
+            max_nz_row = max_nz_row.max(i + 1);
+        }
+    } else {
+        for &(pos_u, qv) in nz {
+            if qv == 0 {
+                continue;
+            }
+            let pos = usize::from(pos_u);
+            let v = dequant_one(pos, qv, p, qm, dq_shift, dq_lim, rect_scale);
+            if v != 0 {
+                sc.coeffs[pos] = v;
+                let i = pos >> log2_tw;
+                let c = ((pos & tw_mask) + 1) as u8;
+                if c > row_nz_len[i] {
+                    row_nz_len[i] = c;
+                }
+                if i + 1 > max_nz_row {
+                    max_nz_row = i + 1;
+                }
             }
         }
     }
@@ -1294,7 +1417,6 @@ pub(super) fn reconstruct(
     let r16_row_clamped = r16
         && (matches!(row_kind, Tx1d::Dct)
             || (matches!(row_kind, Tx1d::Adst) && (row_shift != 0 || log2_w == 2)));
-    let mut line = [0i32; 64];
     for (i, &rlen_u) in row_nz_len[..max_nz_row].iter().enumerate() {
         let out_row = &mut sc.res[i * w..(i + 1) * w];
         let rlen = usize::from(rlen_u);
@@ -1340,12 +1462,20 @@ pub(super) fn reconstruct(
             }
         }
     }
-    for &(pos_u, _) in nz {
-        sc.coeffs[usize::from(pos_u)] = 0;
+    let span = max_nz_row * tw;
+    if span <= 16 {
+        sc.coeffs[..16].fill(0);
+    } else if span >= 64 && nz.len() * 4 >= span {
+        sc.coeffs[..span].fill(0);
+    } else {
+        for &(pos_u, _) in nz {
+            sc.coeffs[usize::from(pos_u) & 1023] = 0;
+        }
     }
 
     // Single non-zero row with DCT column: broadcast one residual row across `h` rows.
     if max_nz_row == 1 && matches!(col_kind, Tx1d::Dct) {
+        let mut line = [0i32; 64];
         for (j, &rv) in sc.res[..w].iter().enumerate() {
             let xx = if flip_lr { w - j - 1 } else { j };
             line[xx] = (idct_dc(rv, col_clamp) + 8) >> 4;
@@ -1404,6 +1534,7 @@ pub(super) fn reconstruct(
     }
 
     // Column transforms, then add to plane.
+    let mut line = [0i32; 64];
     for j in 0..w {
         let mut col_nz_len = 0usize;
         for (i, slot) in line[..max_nz_row].iter_mut().enumerate() {

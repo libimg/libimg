@@ -1005,8 +1005,11 @@ pub fn jxl_subprocess_plugin(
 /// [`ImgContext::decode_source`], [`ImgContext::open`], [`ImgContext::decode_bytes_as_id`], and
 /// [`ImgContext::encode_bytes_as_id`].
 ///
-/// Call `ctx.unregister_codec(JXL_CODEC_ID)` first if an entry named `"jxl"` (for example a
-/// probe-only data-config descriptor) is already registered.
+/// When the built-in clean-room `jxl` feature (Modular lossless) is enabled, this replaces the
+/// `CodecOrigin::Builtin` `"jxl"` entry so the Tier-2 plugin handles full JPEG XL (including
+/// VarDCT frames); call `ctx.unregister_codec(JXL_CODEC_ID)` first if a non-builtin entry named
+/// `"jxl"` (for example a probe-only data-config descriptor or another plugin) is already
+/// registered.
 pub fn register_jxl_plugin(
     ctx: &mut ImgContext,
     executable: impl Into<PathBuf>,
@@ -1014,7 +1017,23 @@ pub fn register_jxl_plugin(
     options: &JxlPluginOptions,
 ) -> ImgResult<Arc<SubprocessCodecPlugin>> {
     let plugin = Arc::new(jxl_subprocess_plugin(executable, limits, options)?);
-    ctx.register_codec_plugin(plugin.codec_info(), plugin.clone())?;
+    #[cfg(feature = "jxl")]
+    let replaced_builtin = if ctx
+        .codecs()
+        .get(JXL_CODEC_ID)
+        .is_some_and(|info| info.origin == CodecOrigin::Builtin)
+    {
+        ctx.unregister_codec(JXL_CODEC_ID)
+    } else {
+        None
+    };
+    if let Err(err) = ctx.register_codec_plugin(plugin.codec_info(), plugin.clone()) {
+        #[cfg(feature = "jxl")]
+        if let Some(prev) = replaced_builtin {
+            let _ = ctx.codecs_mut().register(prev);
+        }
+        return Err(err);
+    }
     Ok(plugin)
 }
 

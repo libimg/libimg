@@ -663,6 +663,7 @@ pub fn active_profile_name() -> String {
         feature = "farbfeld",
         feature = "dds",
         feature = "psd",
+        feature = "jxl",
         feature = "webp",
         feature = "gif",
         feature = "qoi",

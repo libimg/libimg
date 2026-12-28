@@ -821,6 +821,8 @@ mod all_formats {
             CodecFormat::Dds => decode_dds(bytes, budget),
             CodecFormat::Psd => decode_psd(bytes, budget),
             CodecFormat::Raw => decode_camera_raw(bytes, budget),
+            #[cfg(feature = "jxl")]
+            CodecFormat::Jxl => libimg_codec::decode_jxl(bytes, budget),
         }
     }
 

@@ -3562,7 +3562,7 @@ fn read_c_string_bounded(cur: &mut SafeCursor<'_>, max_len: usize) -> ImgResult<
     ))
 }
 
-fn preflight_jxl(
+pub(crate) fn preflight_jxl(
     src: &[u8],
     is_complete: bool,
     budget: &ResourceBudget,

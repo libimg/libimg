@@ -957,6 +957,19 @@ fn flat_log_partial(x_in: f32, inv_b: f32) -> f32 {
     return log2(1.0 + min(x_in, MAX_SCENE_LINEAR) * inv_b);
 }
 
+fn sigmoid_partial(x_in: f32, contrast: f32, inv_m: f32, power: f32) -> f32 {
+    if (x_in <= 0.0) {
+        return 0.0;
+    }
+    let z = min(min(x_in, 1.0e6) * inv_m, 1.0e6);
+    if (z <= 0.0) {
+        return 0.0;
+    }
+    let u = pow(z, contrast);
+    let base = clamp(u / (1.0 + u), 0.0, 1.0);
+    return pow_safe(base, power);
+}
+
 fn eval_scalar(
     x: f32,
     curve: u32,
@@ -990,6 +1003,9 @@ fn eval_scalar(
     }
     if (curve == 7u) {
         return clamp(flat_log_partial(x, extra.x) * white_scale, 0.0, 1.0);
+    }
+    if (curve == 8u) {
+        return clamp(sigmoid_partial(x, extra.x, extra.y, extra.z) * white_scale, 0.0, 1.0);
     }
     return clamp(hable_partial(x) * white_scale, 0.0, 1.0);
 }
@@ -1025,6 +1041,32 @@ fn eval_per_channel(
             pow_safe_22(clamp(out_g, 0.0, 1.0)),
             pow_safe_22(clamp(out_b, 0.0, 1.0)),
         );
+    }
+    if (curve == 8u) {
+        let y = rec709_luma(rgb);
+        let c_min = min(min(rgb.x, rgb.y), rgb.z);
+        let c_max = max(max(rgb.x, rgb.y), rgb.z);
+        let span = c_max - c_min;
+        if (span <= 1.0e-12) {
+            return vec3<f32>(eval_scalar(y, curve, inv_white_sq, white_scale, extra));
+        }
+        let keep = 0.92;
+        let in_min = max(y + keep * (c_min - y), 0.0);
+        let in_max = max(y + keep * (c_max - y), 0.0);
+        let lo = eval_scalar(in_min, curve, inv_white_sq, white_scale, extra);
+        let hi = eval_scalar(in_max, curve, inv_white_sq, white_scale, extra);
+        let d = hi - lo;
+        let pre = vec3<f32>(lo) + ((rgb - vec3<f32>(c_min)) / span) * d;
+        let y_out = rec709_luma(pre);
+        var boost = 1.0 / keep;
+        if (hi > y_out + 1.0e-12) {
+            boost = min(boost, (1.0 - y_out) / (hi - y_out));
+        }
+        if (y_out > lo + 1.0e-12) {
+            boost = min(boost, y_out / (y_out - lo));
+        }
+        boost = max(boost, 0.0);
+        return clamp(vec3<f32>(y_out) + boost * (pre - vec3<f32>(y_out)), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     return vec3<f32>(
         eval_scalar(rgb.x, curve, inv_white_sq, white_scale, extra),

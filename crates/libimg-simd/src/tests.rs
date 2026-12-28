@@ -4185,3 +4185,137 @@ fn rw2_unpack_lsb14_9_matches_scalar_bit_exact() {
         }
     }
 }
+
+#[test]
+fn bayer_rcd_and_amaze_kernels_match_scalar_bit_exact() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_f32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed & 0x00FF_FFFF) as f32) / (0x0100_0000 as f32) * 3.5
+    };
+    for &len in &[0usize, 1, 3, 4, 7, 8, 9, 13, 17, 33, 128] {
+        let row_len = len + 16;
+        let mut rows: Vec<Vec<f32>> = (0..7)
+            .map(|_| (0..row_len).map(|_| next_f32()).collect())
+            .collect();
+        let vh_rows: Vec<Vec<f32>> = (0..3)
+            .map(|_| (0..row_len).map(|_| next_f32() * 0.25).collect())
+            .collect();
+        // Inject flat equal-pair and edge values (including NaN/Inf/-0.0/0.0) on larger rows.
+        if len >= 17 {
+            rows[3][3] = 0.5;
+            rows[3][5] = 0.5;
+            rows[3][1] = 0.5;
+            rows[3][7] = 0.0;
+            rows[3][9] = -0.0;
+            rows[3][11] = f32::NAN;
+            rows[3][13] = f32::INFINITY;
+            rows[3][15] = f32::MAX;
+        }
+        let r5 = [
+            rows[1].as_slice(),
+            rows[2].as_slice(),
+            rows[3].as_slice(),
+            rows[4].as_slice(),
+            rows[5].as_slice(),
+        ];
+        let mut exp = vec![-123.0f32; len + 2];
+        let mut got = exp.clone();
+        scalar::bayer_rcd_vh_dir_row_f32(r5, &mut exp[..len]);
+        crate::bayer_rcd_vh_dir_row_f32(r5, &mut got[..len]);
+        for (i, (g, e)) in got.iter().zip(exp.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                e.to_bits(),
+                "rcd_vh len={len} i={i}: {g} vs {e}"
+            );
+        }
+
+        let r7 = [
+            rows[0].as_slice(),
+            rows[1].as_slice(),
+            rows[2].as_slice(),
+            rows[3].as_slice(),
+            rows[4].as_slice(),
+            rows[5].as_slice(),
+            rows[6].as_slice(),
+        ];
+        let v3 = [
+            vh_rows[0].as_slice(),
+            vh_rows[1].as_slice(),
+            vh_rows[2].as_slice(),
+        ];
+        let mut exp_g = vec![-77.0f32; len + 2];
+        let mut got_g = exp_g.clone();
+        scalar::bayer_rcd_green_row_f32(r7, v3, &mut exp_g);
+        crate::bayer_rcd_green_row_f32(r7, v3, &mut got_g);
+        for (i, (g, e)) in got_g.iter().zip(exp_g.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                e.to_bits(),
+                "rcd_green len={len} i={i}: {g} vs {e}"
+            );
+        }
+
+        // Finite rows for AMaZE (matching sanitized tile inputs) + exact NaN/Inf equivalence.
+        let eq_f32 = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        for first_is_chroma in [false, true] {
+            let mut e_cdh = vec![-9.0f32; len];
+            let mut e_cdv = e_cdh.clone();
+            let mut e_dh = e_cdh.clone();
+            let mut e_dv = e_cdh.clone();
+            let mut g_cdh = e_cdh.clone();
+            let mut g_cdv = e_cdh.clone();
+            let mut g_dh = e_cdh.clone();
+            let mut g_dv = e_cdh.clone();
+            scalar::bayer_amaze_hv_row_f32(
+                r7,
+                first_is_chroma,
+                &mut e_cdh,
+                &mut e_cdv,
+                &mut e_dh,
+                &mut e_dv,
+            );
+            crate::bayer_amaze_hv_row_f32(
+                r7,
+                first_is_chroma,
+                &mut g_cdh,
+                &mut g_cdv,
+                &mut g_dh,
+                &mut g_dv,
+            );
+            for i in 0..len {
+                assert!(eq_f32(g_cdh[i], e_cdh[i]), "amaze cdh len={len} i={i}");
+                assert!(eq_f32(g_cdv[i], e_cdv[i]), "amaze cdv len={len} i={i}");
+                assert!(eq_f32(g_dh[i], e_dh[i]), "amaze dh len={len} i={i}");
+                assert!(eq_f32(g_dv[i], e_dv[i]), "amaze dv len={len} i={i}");
+            }
+        }
+
+        let mut e_eh = vec![-5.0f32; len];
+        let mut e_ev = e_eh.clone();
+        let mut e_mh = e_eh.clone();
+        let mut e_mv = e_eh.clone();
+        let mut g_eh = e_eh.clone();
+        let mut g_ev = e_eh.clone();
+        let mut g_mh = e_eh.clone();
+        let mut g_mv = e_eh.clone();
+        scalar::bayer_amaze_var_row_f32(&rows[0], r5, &mut e_eh, &mut e_ev, &mut e_mh, &mut e_mv);
+        crate::bayer_amaze_var_row_f32(&rows[0], r5, &mut g_eh, &mut g_ev, &mut g_mh, &mut g_mv);
+        for i in 0..len {
+            assert!(eq_f32(g_eh[i], e_eh[i]), "amaze eh len={len} i={i}");
+            assert!(eq_f32(g_ev[i], e_ev[i]), "amaze ev len={len} i={i}");
+            assert!(eq_f32(g_mh[i], e_mh[i]), "amaze mh len={len} i={i}");
+            assert!(eq_f32(g_mv[i], e_mv[i]), "amaze mv len={len} i={i}");
+        }
+    }
+
+    // Short/empty inputs must not panic or overwrite output sentinels.
+    let short = [1.0f32, 2.0];
+    let mut out = [42.0f32; 4];
+    crate::bayer_rcd_vh_dir_row_f32([&short; 5], &mut out);
+    crate::bayer_rcd_green_row_f32([&short; 7], [&short; 3], &mut out);
+    assert_eq!(out, [42.0; 4]);
+}

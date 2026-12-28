@@ -4681,3 +4681,226 @@ pub fn rw2_unpack_lsb14_9_u16(src: &[u8], dst: &mut [u16]) -> usize {
     }
     n
 }
+
+#[inline]
+fn rcd_safe_disc_f64(a: f64, b: f64) -> f64 {
+    const EPS_SQ: f64 = 1e-12;
+    let sum = a + b;
+    if !sum.is_finite() || sum <= EPS_SQ {
+        0.5
+    } else {
+        (a / sum).clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn rcd_green_ratio_f64(g_n: f64, c: f64, c_2: f64) -> f64 {
+    const EPS: f64 = 1e-5;
+    if c == c_2 {
+        g_n
+    } else {
+        let ratio = (2.0 * (c + EPS)) / (c + c_2 + 2.0 * EPS);
+        g_n * ratio
+    }
+}
+
+/// Scalar reference for [`crate::bayer_rcd_vh_dir_row_f32`].
+pub fn bayer_rcd_vh_dir_row_f32(rows: [&[f32]; 5], out: &mut [f32]) {
+    let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+    let n = out.len().min(min_row.saturating_sub(4));
+    let [rm2, rm1, r0, rp1, rp2] = rows;
+    for (i, dst) in out[..n].iter_mut().enumerate() {
+        let x = i + 2;
+        let c = f64::from(r0[x]);
+        let n1 = f64::from(rm1[x]);
+        let s1 = f64::from(rp1[x]);
+        let w1 = f64::from(r0[x - 1]);
+        let e1 = f64::from(r0[x + 1]);
+        let n2 = f64::from(rm2[x]);
+        let s2 = f64::from(rp2[x]);
+        let w2 = f64::from(r0[x - 2]);
+        let e2 = f64::from(r0[x + 2]);
+        let nw = f64::from(rm1[x - 1]);
+        let ne = f64::from(rm1[x + 1]);
+        let sw = f64::from(rp1[x - 1]);
+        let se = f64::from(rp1[x + 1]);
+
+        let v_diff =
+            (n1 - s1).abs() + (2.0 * c - n2 - s2).abs() + 0.5 * ((nw - sw).abs() + (ne - se).abs());
+        let h_diff =
+            (w1 - e1).abs() + (2.0 * c - w2 - e2).abs() + 0.5 * ((nw - ne).abs() + (sw - se).abs());
+        let v_x = (c - 0.5 * (n1 + s1)).abs();
+        let h_x = (c - 0.5 * (w1 + e1)).abs();
+        let v_tie = (v_x - h_x).max(0.0);
+        let h_tie = (h_x - v_x).max(0.0);
+        let v_stat = v_diff * v_diff + 0.0625 * v_tie * v_tie;
+        let h_stat = h_diff * h_diff + 0.0625 * h_tie * h_tie;
+        *dst = rcd_safe_disc_f64(v_stat, h_stat) as f32;
+    }
+}
+
+/// Scalar reference for [`crate::bayer_rcd_green_row_f32`].
+pub fn bayer_rcd_green_row_f32(rows: [&[f32]; 7], vh_rows: [&[f32]; 3], out: &mut [f32]) {
+    const EPS: f64 = 1e-5;
+    let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+    let min_vh = vh_rows.iter().map(|r| r.len()).min().unwrap_or(0);
+    let max_r = min_row.saturating_sub(5) / 2;
+    let max_v = min_vh.saturating_sub(1) / 2;
+    let n = out.len().min(max_r).min(max_v);
+    let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+    let [vm1, v0, vp1] = vh_rows;
+    for (i, dst) in out[..n].iter_mut().enumerate() {
+        let x = 2 * i + 3;
+        let vx = 2 * i + 1;
+        let c = f64::from(r0[x]);
+        let g_n = f64::from(rm1[x]);
+        let g_s = f64::from(rp1[x]);
+        let g_w = f64::from(r0[x - 1]);
+        let g_e = f64::from(r0[x + 1]);
+        let c_n2 = f64::from(rm2[x]);
+        let c_s2 = f64::from(rp2[x]);
+        let c_w2 = f64::from(r0[x - 2]);
+        let c_e2 = f64::from(r0[x + 2]);
+        let g_n3 = f64::from(rm3[x]);
+        let g_s3 = f64::from(rp3[x]);
+        let g_w3 = f64::from(r0[x - 3]);
+        let g_e3 = f64::from(r0[x + 3]);
+
+        let ns_mid = 0.5 * (g_n - g_s).abs();
+        let we_mid = 0.5 * (g_w - g_e).abs();
+        let n_grad = EPS + (c - c_n2).abs() + (g_n - g_n3).abs() + ns_mid;
+        let s_grad = EPS + (c - c_s2).abs() + (g_s - g_s3).abs() + ns_mid;
+        let w_grad = EPS + (c - c_w2).abs() + (g_w - g_w3).abs() + we_mid;
+        let e_grad = EPS + (c - c_e2).abs() + (g_e - g_e3).abs() + we_mid;
+
+        let n_est = rcd_green_ratio_f64(g_n, c, c_n2);
+        let s_est = rcd_green_ratio_f64(g_s, c, c_s2);
+        let w_est = rcd_green_ratio_f64(g_w, c, c_w2);
+        let e_est = rcd_green_ratio_f64(g_e, c, c_e2);
+
+        let v_est = n_est + (s_est - n_est) * rcd_safe_disc_f64(n_grad, s_grad);
+        let h_est = w_est + (e_est - w_est) * rcd_safe_disc_f64(w_grad, e_grad);
+
+        let vh = 0.5 * f64::from(v0[vx])
+            + 0.125
+                * (f64::from(vm1[vx])
+                    + f64::from(vp1[vx])
+                    + f64::from(v0[vx - 1])
+                    + f64::from(v0[vx + 1]));
+        let g = v_est + (h_est - v_est) * vh;
+        *dst = if g.is_finite() {
+            g.clamp(0.0, f64::from(f32::MAX)) as f32
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Scalar reference for [`crate::bayer_amaze_hv_row_f32`].
+pub fn bayer_amaze_hv_row_f32(
+    rows: [&[f32]; 7],
+    first_is_chroma: bool,
+    cd_h: &mut [f32],
+    cd_v: &mut [f32],
+    dh: &mut [f32],
+    dv: &mut [f32],
+) {
+    const EPS: f32 = 1.0e-5;
+    const EPS_SQ: f32 = 1.0e-12;
+    let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+    let n = cd_h
+        .len()
+        .min(cd_v.len())
+        .min(dh.len())
+        .min(dv.len())
+        .min(min_row.saturating_sub(6));
+    let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+    let mut sign = if first_is_chroma { 1.0f32 } else { -1.0f32 };
+    for i in 0..n {
+        let x = i + 3;
+        let c = r0[x];
+        let w1 = r0[x - 1];
+        let e1 = r0[x + 1];
+        let w2 = r0[x - 2];
+        let e2 = r0[x + 2];
+        let w3 = r0[x - 3];
+        let e3 = r0[x + 3];
+        let n1 = rm1[x];
+        let s1 = rp1[x];
+        let n2 = rm2[x];
+        let s2 = rp2[x];
+        let n3 = rm3[x];
+        let s3 = rp3[x];
+
+        let we_abs = (w1 - e1).abs();
+        let we_mid = 0.5 * we_abs;
+        let gw = EPS + (c - w2).abs() + (w1 - w3).abs() + we_mid;
+        let ge = EPS + (c - e2).abs() + (e1 - e3).abs() + we_mid;
+        let sum_h = gw + ge;
+        let t_h = if sum_h > EPS_SQ && sum_h <= f32::MAX {
+            (gw / sum_h).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let est_w = w1 + 0.5 * (c - w2);
+        let est_e = e1 + 0.5 * (c - e2);
+        let ha_h = est_w + (est_e - est_w) * t_h;
+        cd_h[i] = sign * (ha_h - c);
+        dh[i] = we_abs + (c - 0.5 * (w2 + e2)).abs();
+
+        let ns_abs = (n1 - s1).abs();
+        let ns_mid = 0.5 * ns_abs;
+        let gn = EPS + (c - n2).abs() + (n1 - n3).abs() + ns_mid;
+        let gs = EPS + (c - s2).abs() + (s1 - s3).abs() + ns_mid;
+        let sum_v = gn + gs;
+        let t_v = if sum_v > EPS_SQ && sum_v <= f32::MAX {
+            (gn / sum_v).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let est_n = n1 + 0.5 * (c - n2);
+        let est_s = s1 + 0.5 * (c - s2);
+        let ha_v = est_n + (est_s - est_n) * t_v;
+        cd_v[i] = sign * (ha_v - c);
+        dv[i] = ns_abs + (c - 0.5 * (n2 + s2)).abs();
+
+        sign = -sign;
+    }
+}
+
+/// Scalar reference for [`crate::bayer_amaze_var_row_f32`].
+pub fn bayer_amaze_var_row_f32(
+    cd_h_row: &[f32],
+    cd_v_rows: [&[f32]; 5],
+    eh: &mut [f32],
+    ev: &mut [f32],
+    mu_h: &mut [f32],
+    mu_v: &mut [f32],
+) {
+    let min_v = cd_v_rows.iter().map(|r| r.len()).min().unwrap_or(0);
+    let n = eh
+        .len()
+        .min(ev.len())
+        .min(mu_h.len())
+        .min(mu_v.len())
+        .min(cd_h_row.len().saturating_sub(4))
+        .min(min_v);
+    let [vm2, vm1, v0, vp1, vp2] = cd_v_rows;
+    for i in 0..n {
+        let hm2 = cd_h_row[i];
+        let hm1 = cd_h_row[i + 1];
+        let h0 = cd_h_row[i + 2];
+        let hp1 = cd_h_row[i + 3];
+        let hp2 = cd_h_row[i + 4];
+        mu_h[i] = 0.0625 * (hm2 + hp2) + 0.25 * (hm1 + hp1) + 0.375 * h0;
+        eh[i] = (h0 - hm1).abs() + (h0 - hp1).abs() + 0.5 * ((hm1 - hm2).abs() + (hp1 - hp2).abs());
+
+        let a = vm2[i];
+        let b = vm1[i];
+        let c = v0[i];
+        let d = vp1[i];
+        let e = vp2[i];
+        mu_v[i] = 0.0625 * (a + e) + 0.25 * (b + d) + 0.375 * c;
+        ev[i] = (c - b).abs() + (c - d).abs() + 0.5 * ((b - a).abs() + (d - e).abs());
+    }
+}

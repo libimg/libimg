@@ -6484,3 +6484,503 @@ pub(crate) unsafe fn rw2_unpack_lsb14_9_u16(src: &[u8], dst: &mut [u16]) -> usiz
     }
     n
 }
+
+pub(crate) mod demosaic_kernels {
+    use core::arch::aarch64::*;
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn safe_disc_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        let sum = vaddq_f64(a, b);
+        let ok = vandq_u64(
+            vcgtq_f64(sum, vdupq_n_f64(1e-12)),
+            vcleq_f64(sum, vdupq_n_f64(f64::MAX)),
+        );
+        let q = vdivq_f64(a, sum);
+        let zero = vdupq_n_f64(0.0);
+        let one = vdupq_n_f64(1.0);
+        let q = vbslq_f64(vcltq_f64(q, zero), zero, q);
+        let q = vbslq_f64(vcgtq_f64(q, one), one, q);
+        vbslq_f64(ok, q, vdupq_n_f64(0.5))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn safe_disc_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
+        let sum = vaddq_f32(a, b);
+        let ok = vandq_u32(
+            vcgtq_f32(sum, vdupq_n_f32(1.0e-12)),
+            vcleq_f32(sum, vdupq_n_f32(f32::MAX)),
+        );
+        let q = vdivq_f32(a, sum);
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let q = vbslq_f32(vcltq_f32(q, zero), zero, q);
+        let q = vbslq_f32(vcgtq_f32(q, one), one, q);
+        vbslq_f32(ok, q, vdupq_n_f32(0.5))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn green_ratio_f64(g_n: float64x2_t, c: float64x2_t, c_2: float64x2_t) -> float64x2_t {
+        let eps = vdupq_n_f64(1e-5);
+        let two = vdupq_n_f64(2.0);
+        let two_eps = vdupq_n_f64(2.0 * 1e-5);
+        let eq = vceqq_f64(c, c_2);
+        let num = vmulq_f64(two, vaddq_f64(c, eps));
+        let den = vaddq_f64(vaddq_f64(c, c_2), two_eps);
+        let est = vmulq_f64(g_n, vdivq_f64(num, den));
+        vbslq_f64(eq, g_n, est)
+    }
+
+    /// # Safety
+    /// `ptr[0..3]` must be valid for `f32` reads; returns `[ptr[0], ptr[2]]` as `float64x2_t`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load_s2_f64(ptr: *const f32) -> float64x2_t {
+        // SAFETY: Caller guarantees `ptr[0..3]` is valid for reads.
+        let pair = unsafe { [*ptr, *ptr.add(2)] };
+        // SAFETY: `pair` is a 2-element stack `f32` array.
+        vcvt_f64_f32(unsafe { vld1_f32(pair.as_ptr()) })
+    }
+
+    /// # Safety
+    /// Caller must ensure NEON is supported on the current CPU.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn bayer_rcd_vh_dir_row_f32(rows: [&[f32]; 5], out: &mut [f32]) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = out.len().min(min_row.saturating_sub(4));
+        let [rm2, rm1, r0, rp1, rp2] = rows;
+        let two = vdupq_n_f64(2.0);
+        let half = vdupq_n_f64(0.5);
+        let k16 = vdupq_n_f64(0.0625);
+        let zero = vdupq_n_f64(0.0);
+        let mut i = 0usize;
+        while i + 2 <= n {
+            // SAFETY: `i + 2 <= n <= min_row - 4`, so `i..i+6` fits in every row.
+            let (c, n1, s1, w1, e1, n2, s2, w2, e2, nw, ne, sw, se) = unsafe {
+                let p0 = r0.as_ptr().add(i);
+                let pm1 = rm1.as_ptr().add(i);
+                let pp1 = rp1.as_ptr().add(i);
+                (
+                    vcvt_f64_f32(vld1_f32(p0.add(2))),
+                    vcvt_f64_f32(vld1_f32(pm1.add(2))),
+                    vcvt_f64_f32(vld1_f32(pp1.add(2))),
+                    vcvt_f64_f32(vld1_f32(p0.add(1))),
+                    vcvt_f64_f32(vld1_f32(p0.add(3))),
+                    vcvt_f64_f32(vld1_f32(rm2.as_ptr().add(i + 2))),
+                    vcvt_f64_f32(vld1_f32(rp2.as_ptr().add(i + 2))),
+                    vcvt_f64_f32(vld1_f32(p0)),
+                    vcvt_f64_f32(vld1_f32(p0.add(4))),
+                    vcvt_f64_f32(vld1_f32(pm1.add(1))),
+                    vcvt_f64_f32(vld1_f32(pm1.add(3))),
+                    vcvt_f64_f32(vld1_f32(pp1.add(1))),
+                    vcvt_f64_f32(vld1_f32(pp1.add(3))),
+                )
+            };
+            let c2 = vmulq_f64(two, c);
+            let v_diff = vaddq_f64(
+                vaddq_f64(
+                    vabsq_f64(vsubq_f64(n1, s1)),
+                    vabsq_f64(vsubq_f64(vsubq_f64(c2, n2), s2)),
+                ),
+                vmulq_f64(
+                    half,
+                    vaddq_f64(vabsq_f64(vsubq_f64(nw, sw)), vabsq_f64(vsubq_f64(ne, se))),
+                ),
+            );
+            let h_diff = vaddq_f64(
+                vaddq_f64(
+                    vabsq_f64(vsubq_f64(w1, e1)),
+                    vabsq_f64(vsubq_f64(vsubq_f64(c2, w2), e2)),
+                ),
+                vmulq_f64(
+                    half,
+                    vaddq_f64(vabsq_f64(vsubq_f64(nw, ne)), vabsq_f64(vsubq_f64(sw, se))),
+                ),
+            );
+            let v_x = vabsq_f64(vsubq_f64(c, vmulq_f64(half, vaddq_f64(n1, s1))));
+            let h_x = vabsq_f64(vsubq_f64(c, vmulq_f64(half, vaddq_f64(w1, e1))));
+            let dv = vsubq_f64(v_x, h_x);
+            let dh = vsubq_f64(h_x, v_x);
+            let v_tie = vbslq_f64(vcgtq_f64(dv, zero), dv, zero);
+            let h_tie = vbslq_f64(vcgtq_f64(dh, zero), dh, zero);
+            let v_stat = vaddq_f64(
+                vmulq_f64(v_diff, v_diff),
+                vmulq_f64(vmulq_f64(k16, v_tie), v_tie),
+            );
+            let h_stat = vaddq_f64(
+                vmulq_f64(h_diff, h_diff),
+                vmulq_f64(vmulq_f64(k16, h_tie), h_tie),
+            );
+            let res = vcvt_f32_f64(safe_disc_f64(v_stat, h_stat));
+            // SAFETY: `i + 2 <= n <= out.len()`.
+            unsafe { vst1_f32(out.as_mut_ptr().add(i), res) };
+            i += 2;
+        }
+        if i < n {
+            crate::scalar::bayer_rcd_vh_dir_row_f32(
+                [&rm2[i..], &rm1[i..], &r0[i..], &rp1[i..], &rp2[i..]],
+                &mut out[i..n],
+            );
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure NEON is supported on the current CPU.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn bayer_rcd_green_row_f32(
+        rows: [&[f32]; 7],
+        vh_rows: [&[f32]; 3],
+        out: &mut [f32],
+    ) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let min_vh = vh_rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = out
+            .len()
+            .min(min_row.saturating_sub(5) / 2)
+            .min(min_vh.saturating_sub(1) / 2);
+        let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+        let [vm1, v0, vp1] = vh_rows;
+        let eps = vdupq_n_f64(1e-5);
+        let half = vdupq_n_f64(0.5);
+        let eighth = vdupq_n_f64(0.125);
+        let zero = vdupq_n_f64(0.0);
+        let fmax = vdupq_n_f64(f64::from(f32::MAX));
+        let dmax = vdupq_n_f64(f64::MAX);
+        let mut i = 0usize;
+        while i + 2 <= n {
+            let b = 2 * i;
+            // SAFETY: `i + 2 <= n` implies `b + 9 <= min_row` and `b + 5 <= min_vh`.
+            let (
+                g_w3,
+                c_w2,
+                g_w,
+                c,
+                g_e,
+                c_e2,
+                g_e3,
+                g_n,
+                g_s,
+                c_n2,
+                c_s2,
+                g_n3,
+                g_s3,
+                vh_w,
+                vh_c,
+                vh_e,
+                vh_n,
+                vh_s,
+            ) = unsafe {
+                let p0 = r0.as_ptr().add(b);
+                let pv0 = v0.as_ptr().add(b);
+                (
+                    load_s2_f64(p0),
+                    load_s2_f64(p0.add(1)),
+                    load_s2_f64(p0.add(2)),
+                    load_s2_f64(p0.add(3)),
+                    load_s2_f64(p0.add(4)),
+                    load_s2_f64(p0.add(5)),
+                    load_s2_f64(p0.add(6)),
+                    load_s2_f64(rm1.as_ptr().add(b + 3)),
+                    load_s2_f64(rp1.as_ptr().add(b + 3)),
+                    load_s2_f64(rm2.as_ptr().add(b + 3)),
+                    load_s2_f64(rp2.as_ptr().add(b + 3)),
+                    load_s2_f64(rm3.as_ptr().add(b + 3)),
+                    load_s2_f64(rp3.as_ptr().add(b + 3)),
+                    load_s2_f64(pv0),
+                    load_s2_f64(pv0.add(1)),
+                    load_s2_f64(pv0.add(2)),
+                    load_s2_f64(vm1.as_ptr().add(b + 1)),
+                    load_s2_f64(vp1.as_ptr().add(b + 1)),
+                )
+            };
+            let ns_mid = vmulq_f64(half, vabsq_f64(vsubq_f64(g_n, g_s)));
+            let we_mid = vmulq_f64(half, vabsq_f64(vsubq_f64(g_w, g_e)));
+            let n_grad = vaddq_f64(
+                vaddq_f64(
+                    vaddq_f64(eps, vabsq_f64(vsubq_f64(c, c_n2))),
+                    vabsq_f64(vsubq_f64(g_n, g_n3)),
+                ),
+                ns_mid,
+            );
+            let s_grad = vaddq_f64(
+                vaddq_f64(
+                    vaddq_f64(eps, vabsq_f64(vsubq_f64(c, c_s2))),
+                    vabsq_f64(vsubq_f64(g_s, g_s3)),
+                ),
+                ns_mid,
+            );
+            let w_grad = vaddq_f64(
+                vaddq_f64(
+                    vaddq_f64(eps, vabsq_f64(vsubq_f64(c, c_w2))),
+                    vabsq_f64(vsubq_f64(g_w, g_w3)),
+                ),
+                we_mid,
+            );
+            let e_grad = vaddq_f64(
+                vaddq_f64(
+                    vaddq_f64(eps, vabsq_f64(vsubq_f64(c, c_e2))),
+                    vabsq_f64(vsubq_f64(g_e, g_e3)),
+                ),
+                we_mid,
+            );
+            let n_est = green_ratio_f64(g_n, c, c_n2);
+            let s_est = green_ratio_f64(g_s, c, c_s2);
+            let w_est = green_ratio_f64(g_w, c, c_w2);
+            let e_est = green_ratio_f64(g_e, c, c_e2);
+            let v_est = vaddq_f64(
+                n_est,
+                vmulq_f64(vsubq_f64(s_est, n_est), safe_disc_f64(n_grad, s_grad)),
+            );
+            let h_est = vaddq_f64(
+                w_est,
+                vmulq_f64(vsubq_f64(e_est, w_est), safe_disc_f64(w_grad, e_grad)),
+            );
+            let vh_sum = vaddq_f64(vaddq_f64(vaddq_f64(vh_n, vh_s), vh_w), vh_e);
+            let vh = vaddq_f64(vmulq_f64(half, vh_c), vmulq_f64(eighth, vh_sum));
+            let g = vaddq_f64(v_est, vmulq_f64(vsubq_f64(h_est, v_est), vh));
+            let fin = vcleq_f64(vabsq_f64(g), dmax);
+            let gc = vbslq_f64(vcltq_f64(g, zero), zero, g);
+            let gc = vbslq_f64(vcgtq_f64(gc, fmax), fmax, gc);
+            let res = vcvt_f32_f64(vbslq_f64(fin, gc, zero));
+            // SAFETY: `i + 2 <= n <= out.len()`.
+            unsafe { vst1_f32(out.as_mut_ptr().add(i), res) };
+            i += 2;
+        }
+        if i < n {
+            let b = 2 * i;
+            crate::scalar::bayer_rcd_green_row_f32(
+                [
+                    &rm3[b..],
+                    &rm2[b..],
+                    &rm1[b..],
+                    &r0[b..],
+                    &rp1[b..],
+                    &rp2[b..],
+                    &rp3[b..],
+                ],
+                [&vm1[b..], &v0[b..], &vp1[b..]],
+                &mut out[i..n],
+            );
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure NEON is supported on the current CPU.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn bayer_amaze_hv_row_f32(
+        rows: [&[f32]; 7],
+        first_is_chroma: bool,
+        cd_h: &mut [f32],
+        cd_v: &mut [f32],
+        dh: &mut [f32],
+        dv: &mut [f32],
+    ) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = cd_h
+            .len()
+            .min(cd_v.len())
+            .min(dh.len())
+            .min(dv.len())
+            .min(min_row.saturating_sub(6));
+        let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+        let eps = vdupq_n_f32(1.0e-5);
+        let half = vdupq_n_f32(0.5);
+        let sarr = if first_is_chroma {
+            [1.0f32, -1.0, 1.0, -1.0]
+        } else {
+            [-1.0f32, 1.0, -1.0, 1.0]
+        };
+        // SAFETY: `sarr` is a 4-element stack `f32` array.
+        let sign = unsafe { vld1q_f32(sarr.as_ptr()) };
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n <= min_row - 6`, so `i..i+10` fits in every row.
+            let (w3, w2, w1, c, e1, e2, e3, n3, n2, n1, s1v, s2, s3) = unsafe {
+                let p0 = r0.as_ptr().add(i);
+                (
+                    vld1q_f32(p0),
+                    vld1q_f32(p0.add(1)),
+                    vld1q_f32(p0.add(2)),
+                    vld1q_f32(p0.add(3)),
+                    vld1q_f32(p0.add(4)),
+                    vld1q_f32(p0.add(5)),
+                    vld1q_f32(p0.add(6)),
+                    vld1q_f32(rm3.as_ptr().add(i + 3)),
+                    vld1q_f32(rm2.as_ptr().add(i + 3)),
+                    vld1q_f32(rm1.as_ptr().add(i + 3)),
+                    vld1q_f32(rp1.as_ptr().add(i + 3)),
+                    vld1q_f32(rp2.as_ptr().add(i + 3)),
+                    vld1q_f32(rp3.as_ptr().add(i + 3)),
+                )
+            };
+            let we_abs = vabsq_f32(vsubq_f32(w1, e1));
+            let we_mid = vmulq_f32(half, we_abs);
+            let cw2 = vsubq_f32(c, w2);
+            let ce2 = vsubq_f32(c, e2);
+            let gw = vaddq_f32(
+                vaddq_f32(vaddq_f32(eps, vabsq_f32(cw2)), vabsq_f32(vsubq_f32(w1, w3))),
+                we_mid,
+            );
+            let ge = vaddq_f32(
+                vaddq_f32(vaddq_f32(eps, vabsq_f32(ce2)), vabsq_f32(vsubq_f32(e1, e3))),
+                we_mid,
+            );
+            let t_h = safe_disc_f32(gw, ge);
+            let est_w = vaddq_f32(w1, vmulq_f32(half, cw2));
+            let est_e = vaddq_f32(e1, vmulq_f32(half, ce2));
+            let ha_h = vaddq_f32(est_w, vmulq_f32(vsubq_f32(est_e, est_w), t_h));
+            let out_cd_h = vmulq_f32(sign, vsubq_f32(ha_h, c));
+            let out_dh = vaddq_f32(
+                we_abs,
+                vabsq_f32(vsubq_f32(c, vmulq_f32(half, vaddq_f32(w2, e2)))),
+            );
+
+            let ns_abs = vabsq_f32(vsubq_f32(n1, s1v));
+            let ns_mid = vmulq_f32(half, ns_abs);
+            let cn2 = vsubq_f32(c, n2);
+            let cs2 = vsubq_f32(c, s2);
+            let gn = vaddq_f32(
+                vaddq_f32(vaddq_f32(eps, vabsq_f32(cn2)), vabsq_f32(vsubq_f32(n1, n3))),
+                ns_mid,
+            );
+            let gs = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(eps, vabsq_f32(cs2)),
+                    vabsq_f32(vsubq_f32(s1v, s3)),
+                ),
+                ns_mid,
+            );
+            let t_v = safe_disc_f32(gn, gs);
+            let est_n = vaddq_f32(n1, vmulq_f32(half, cn2));
+            let est_s = vaddq_f32(s1v, vmulq_f32(half, cs2));
+            let ha_v = vaddq_f32(est_n, vmulq_f32(vsubq_f32(est_s, est_n), t_v));
+            let out_cd_v = vmulq_f32(sign, vsubq_f32(ha_v, c));
+            let out_dv = vaddq_f32(
+                ns_abs,
+                vabsq_f32(vsubq_f32(c, vmulq_f32(half, vaddq_f32(n2, s2)))),
+            );
+            // SAFETY: `i + 4 <= n` fits in all four output slices.
+            unsafe {
+                vst1q_f32(cd_h.as_mut_ptr().add(i), out_cd_h);
+                vst1q_f32(cd_v.as_mut_ptr().add(i), out_cd_v);
+                vst1q_f32(dh.as_mut_ptr().add(i), out_dh);
+                vst1q_f32(dv.as_mut_ptr().add(i), out_dv);
+            }
+            i += 4;
+        }
+        if i < n {
+            crate::scalar::bayer_amaze_hv_row_f32(
+                [
+                    &rm3[i..],
+                    &rm2[i..],
+                    &rm1[i..],
+                    &r0[i..],
+                    &rp1[i..],
+                    &rp2[i..],
+                    &rp3[i..],
+                ],
+                first_is_chroma,
+                &mut cd_h[i..n],
+                &mut cd_v[i..n],
+                &mut dh[i..n],
+                &mut dv[i..n],
+            );
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure NEON is supported on the current CPU.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn bayer_amaze_var_row_f32(
+        cd_h_row: &[f32],
+        cd_v_rows: [&[f32]; 5],
+        eh: &mut [f32],
+        ev: &mut [f32],
+        mu_h: &mut [f32],
+        mu_v: &mut [f32],
+    ) {
+        let min_v = cd_v_rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = eh
+            .len()
+            .min(ev.len())
+            .min(mu_h.len())
+            .min(mu_v.len())
+            .min(cd_h_row.len().saturating_sub(4))
+            .min(min_v);
+        let [vm2, vm1, v0, vp1, vp2] = cd_v_rows;
+        let k1 = vdupq_n_f32(0.0625);
+        let k4 = vdupq_n_f32(0.25);
+        let k6 = vdupq_n_f32(0.375);
+        let half = vdupq_n_f32(0.5);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`, so `cd_h_row[i..i+8]` and `cd_v_rows[*][i..i+4]` fit.
+            let (hm2, hm1, h0, hp1, hp2, a, b, c, d, e) = unsafe {
+                let ph = cd_h_row.as_ptr().add(i);
+                (
+                    vld1q_f32(ph),
+                    vld1q_f32(ph.add(1)),
+                    vld1q_f32(ph.add(2)),
+                    vld1q_f32(ph.add(3)),
+                    vld1q_f32(ph.add(4)),
+                    vld1q_f32(vm2.as_ptr().add(i)),
+                    vld1q_f32(vm1.as_ptr().add(i)),
+                    vld1q_f32(v0.as_ptr().add(i)),
+                    vld1q_f32(vp1.as_ptr().add(i)),
+                    vld1q_f32(vp2.as_ptr().add(i)),
+                )
+            };
+            let mh = vaddq_f32(
+                vaddq_f32(
+                    vmulq_f32(k1, vaddq_f32(hm2, hp2)),
+                    vmulq_f32(k4, vaddq_f32(hm1, hp1)),
+                ),
+                vmulq_f32(k6, h0),
+            );
+            let ehv = vaddq_f32(
+                vaddq_f32(vabsq_f32(vsubq_f32(h0, hm1)), vabsq_f32(vsubq_f32(h0, hp1))),
+                vmulq_f32(
+                    half,
+                    vaddq_f32(
+                        vabsq_f32(vsubq_f32(hm1, hm2)),
+                        vabsq_f32(vsubq_f32(hp1, hp2)),
+                    ),
+                ),
+            );
+            let mv = vaddq_f32(
+                vaddq_f32(
+                    vmulq_f32(k1, vaddq_f32(a, e)),
+                    vmulq_f32(k4, vaddq_f32(b, d)),
+                ),
+                vmulq_f32(k6, c),
+            );
+            let evv = vaddq_f32(
+                vaddq_f32(vabsq_f32(vsubq_f32(c, b)), vabsq_f32(vsubq_f32(c, d))),
+                vmulq_f32(
+                    half,
+                    vaddq_f32(vabsq_f32(vsubq_f32(b, a)), vabsq_f32(vsubq_f32(d, e))),
+                ),
+            );
+            // SAFETY: `i + 4 <= n` fits in all four output slices.
+            unsafe {
+                vst1q_f32(eh.as_mut_ptr().add(i), ehv);
+                vst1q_f32(ev.as_mut_ptr().add(i), evv);
+                vst1q_f32(mu_h.as_mut_ptr().add(i), mh);
+                vst1q_f32(mu_v.as_mut_ptr().add(i), mv);
+            }
+            i += 4;
+        }
+        if i < n {
+            crate::scalar::bayer_amaze_var_row_f32(
+                &cd_h_row[i..],
+                [&vm2[i..], &vm1[i..], &v0[i..], &vp1[i..], &vp2[i..]],
+                &mut eh[i..n],
+                &mut ev[i..n],
+                &mut mu_h[i..n],
+                &mut mu_v[i..n],
+            );
+        }
+    }
+}

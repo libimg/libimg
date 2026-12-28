@@ -57,6 +57,7 @@ fn profile_metadata_matches_enabled_features() {
         feature = "farbfeld",
         feature = "dds",
         feature = "psd",
+        feature = "jxl",
         feature = "webp",
         feature = "gif",
         feature = "qoi",
@@ -72,7 +73,9 @@ fn profile_metadata_matches_enabled_features() {
         assert!(codecs.contains(&"dng"));
         assert!(codecs.contains(&"raw"));
         assert!(codecs.contains(&"webp"));
-        for id in ["bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"] {
+        for id in [
+            "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd", "jxl",
+        ] {
             assert!(codecs.contains(&id), "missing {id} in full_raw_hdr");
         }
     } else if cfg!(all(
@@ -95,7 +98,9 @@ fn profile_metadata_matches_enabled_features() {
         assert!(!codecs.contains(&"exr"));
         assert!(!codecs.contains(&"tiff"));
         assert!(!codecs.contains(&"dng"));
-        for id in ["bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"] {
+        for id in [
+            "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd", "jxl",
+        ] {
             assert!(!codecs.contains(&id), "{id} must stay out of web_default");
         }
     } else {

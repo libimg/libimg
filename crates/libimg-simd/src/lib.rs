@@ -3245,6 +3245,173 @@ pub fn rw2_unpack_lsb14_9_u16(src: &[u8], dst: &mut [u16]) -> usize {
     scalar::rw2_unpack_lsb14_9_u16(src, dst)
 }
 
+/// Compute Bayer RCD Pass-1 vertical/horizontal directional discrimination (`vh_dir`)
+/// for `min(out.len(), min_row_len - 4)` interior pixels centered at `rows[2][i + 2]`,
+/// where `rows = [y - 2, y - 1, y, y + 1, y + 2]`.
+///
+/// Uses separate `f64` multiply, add, subtract, and divide in exact operand order for
+/// bit-exact parity with [`scalar::bayer_rcd_vh_dir_row_f32`].
+#[inline]
+pub fn bayer_rcd_vh_dir_row_f32(rows: [&[f32]; 5], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::demosaic_kernels::bayer_rcd_vh_dir_row_f32(rows, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::demosaic_kernels::bayer_rcd_vh_dir_row_f32(rows, out) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::demosaic_kernels::bayer_rcd_vh_dir_row_f32(rows, out);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::bayer_rcd_vh_dir_row_f32(rows, out);
+}
+
+/// Compute Bayer RCD Pass-2 ratio-corrected green estimates for same-parity R/B sites
+/// at stride `2`, centered at `rows[3][2 * i + 3]` and `vh_rows[1][2 * i + 1]`.
+///
+/// Uses separate `f64` multiply, add, subtract, and divide in exact operand order for
+/// bit-exact parity with [`scalar::bayer_rcd_green_row_f32`].
+#[inline]
+pub fn bayer_rcd_green_row_f32(rows: [&[f32]; 7], vh_rows: [&[f32]; 3], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::demosaic_kernels::bayer_rcd_green_row_f32(rows, vh_rows, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::demosaic_kernels::bayer_rcd_green_row_f32(rows, vh_rows, out) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::demosaic_kernels::bayer_rcd_green_row_f32(rows, vh_rows, out);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::bayer_rcd_green_row_f32(rows, vh_rows, out);
+}
+
+/// Compute Bayer AMaZE Pass-1 gradient-weighted one-sided Hamilton-Adams directional
+/// `G - C` color differences (`cd_h`, `cd_v`) and gradients (`dh`, `dv`) centered at
+/// `rows[3][i + 3]`, where `first_is_chroma` indicates whether `i = 0` is an R/B site.
+///
+/// Uses separate `f32` multiply, add, subtract, and divide in exact operand order for
+/// bit-exact parity with [`scalar::bayer_amaze_hv_row_f32`].
+#[inline]
+pub fn bayer_amaze_hv_row_f32(
+    rows: [&[f32]; 7],
+    first_is_chroma: bool,
+    cd_h: &mut [f32],
+    cd_v: &mut [f32],
+    dh: &mut [f32],
+    dv: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::demosaic_kernels::bayer_amaze_hv_row_f32(
+                    rows,
+                    first_is_chroma,
+                    cd_h,
+                    cd_v,
+                    dh,
+                    dv,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::demosaic_kernels::bayer_amaze_hv_row_f32(
+                    rows,
+                    first_is_chroma,
+                    cd_h,
+                    cd_v,
+                    dh,
+                    dv,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::demosaic_kernels::bayer_amaze_hv_row_f32(rows, first_is_chroma, cd_h, cd_v, dh, dv);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::bayer_amaze_hv_row_f32(rows, first_is_chroma, cd_h, cd_v, dh, dv);
+}
+
+/// Compute Bayer AMaZE Pass-2a 5-tap binomial-smoothed directional color differences
+/// (`mu_h`, `mu_v`) and local L1 color-difference variations (`eh`, `ev`) centered at
+/// `cd_h_row[i + 2]` and `cd_v_rows[2][i]`.
+///
+/// Uses separate `f32` multiply, add, and subtract in exact operand order for
+/// bit-exact parity with [`scalar::bayer_amaze_var_row_f32`].
+#[inline]
+pub fn bayer_amaze_var_row_f32(
+    cd_h_row: &[f32],
+    cd_v_rows: [&[f32]; 5],
+    eh: &mut [f32],
+    ev: &mut [f32],
+    mu_h: &mut [f32],
+    mu_v: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::demosaic_kernels::bayer_amaze_var_row_f32(
+                    cd_h_row, cd_v_rows, eh, ev, mu_h, mu_v,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::demosaic_kernels::bayer_amaze_var_row_f32(
+                    cd_h_row, cd_v_rows, eh, ev, mu_h, mu_v,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::demosaic_kernels::bayer_amaze_var_row_f32(cd_h_row, cd_v_rows, eh, ev, mu_h, mu_v);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::bayer_amaze_var_row_f32(cd_h_row, cd_v_rows, eh, ev, mu_h, mu_v);
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod crx_fast {
     use crate::scalar::{

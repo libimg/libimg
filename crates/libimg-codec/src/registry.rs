@@ -685,8 +685,9 @@ macro_rules! emit_feature_macro {
         /// **calling** crate (preserving Cargo feature-profile isolation under
         /// workspace feature unification, e.g. in `libimg-wasm`).
         ///
-        /// Calling crates must declare all 18 format feature names in their own
-        /// `Cargo.toml` (`[features]`) to avoid `unexpected_cfgs` warnings.
+        /// Calling crates must declare all 19 format feature names (including
+        /// `jxl` when `libimg-codec/jxl` is enabled) in their own `Cargo.toml`
+        /// (`[features]`) to avoid `unexpected_cfgs` warnings.
         #[macro_export]
         macro_rules! codec_feature_enabled {
             ($d format:expr) => {
@@ -699,13 +700,14 @@ macro_rules! emit_feature_macro {
 }
 
 macro_rules! count_formats {
-    ($($variant:ident),* $(,)?) => {
-        0usize $(+ { let _ = CodecFormat::$variant; 1usize })*
+    ($($(#[$attr:meta])* $variant:ident),* $(,)?) => {
+        [$($(#[$attr])* { let _ = CodecFormat::$variant; }),*].len()
     };
 }
 
 macro_rules! define_formats {
     (@dollar($d:tt); $(
+        $(#[$attr:meta])*
         $variant:ident {
             feature: $feat:literal,
             encode_enabled: $enc_enabled:expr,
@@ -741,21 +743,22 @@ macro_rules! define_formats {
             $(stream_encode: |$w:ident| $stream_enc:expr,)?
         }
     ),* $(,)?) => {
-        const FORMAT_COUNT: usize = count_formats!($($variant),*);
+        const FORMAT_COUNT: usize = count_formats!($($(#[$attr])* $variant),*);
 
         /// Tiny `const` tables so hot/WASM-minimal lookups (`id`, `from_id`,
         /// `from_extension`, `preflight`, `resolve_container_format`) do not
         /// retain unused `display_name`/`mime_type`/`magic` metadata from
         /// [`FORMAT_DESCRIPTORS`] under LTO.
-        pub(crate) const FORMAT_IDS: [&str; FORMAT_COUNT] = [$($id),*];
-        pub(crate) const FORMAT_LIST: [CodecFormat; FORMAT_COUNT] = [$(CodecFormat::$variant),*];
-        const FORMAT_ENABLED: [bool; FORMAT_COUNT] = [$(cfg!(feature = $feat)),*];
-        const FORMAT_CONTAINERS: [ContainerKind; FORMAT_COUNT] = [$($container),*];
-        const FORMAT_EXTENSIONS: [&[&str]; FORMAT_COUNT] = [$($exts),*];
-        const FORMAT_ALIASES: [&[&str]; FORMAT_COUNT] = [$($aliases),*];
+        pub(crate) const FORMAT_IDS: [&str; FORMAT_COUNT] = [$($(#[$attr])* $id),*];
+        pub(crate) const FORMAT_LIST: [CodecFormat; FORMAT_COUNT] = [$($(#[$attr])* CodecFormat::$variant),*];
+        const FORMAT_ENABLED: [bool; FORMAT_COUNT] = [$($(#[$attr])* cfg!(feature = $feat)),*];
+        const FORMAT_CONTAINERS: [ContainerKind; FORMAT_COUNT] = [$($(#[$attr])* $container),*];
+        const FORMAT_EXTENSIONS: [&[&str]; FORMAT_COUNT] = [$($(#[$attr])* $exts),*];
+        const FORMAT_ALIASES: [&[&str]; FORMAT_COUNT] = [$($(#[$attr])* $aliases),*];
 
         const FORMAT_DESCRIPTOR_CONST: [CodecDescriptor; FORMAT_COUNT] = [
             $(
+                $(#[$attr])*
                 CodecDescriptor {
                     format: CodecFormat::$variant,
                     id: $id,
@@ -805,7 +808,7 @@ macro_rules! define_formats {
             head: &[u8],
         ) -> bool {
             match format {
-                $(CodecFormat::$variant => {
+                $($(#[$attr])* CodecFormat::$variant => {
                     let custom: Option<ContainerMatchFn> = $container_match;
                     match custom {
                         Some(f) => f(container, head),
@@ -824,7 +827,7 @@ macro_rules! define_formats {
             hints: Option<&mut PreflightHints>,
         ) -> ImgResult<PreflightReport> {
             match format {
-                $(CodecFormat::$variant => {
+                $($(#[$attr])* CodecFormat::$variant => {
                     let f: PreflightFn = $preflight;
                     f(src, is_complete, budget, hints)
                 },)*
@@ -838,7 +841,7 @@ macro_rules! define_formats {
             budget: &ResourceBudget,
         ) -> ImgResult<DecodedImage> {
             match format {
-                $(CodecFormat::$variant => {
+                $($(#[$attr])* CodecFormat::$variant => {
                     let f: Option<DecodeFn> = $decode;
                     match f {
                         Some(f) => f(src, budget),
@@ -858,7 +861,7 @@ macro_rules! define_formats {
             simd_enabled: bool,
         ) -> ImgResult<DecodedImage> {
             match format {
-                $(CodecFormat::$variant => {
+                $($(#[$attr])* CodecFormat::$variant => {
                     let f: Option<DecodePreflightedFn> = $decode_pf;
                     match f {
                         Some(f) => f(src, budget, report, hints, simd_enabled),
@@ -877,7 +880,7 @@ macro_rules! define_formats {
             budget: &ResourceBudget,
         ) -> ImgResult<Vec<u8>> {
             match format {
-                $(CodecFormat::$variant => {
+                $($(#[$attr])* CodecFormat::$variant => {
                     let f: Option<EncodeSliceFn> = $encode;
                     match f {
                         Some(f) => f(spec, data, gain_map, budget),
@@ -887,12 +890,12 @@ macro_rules! define_formats {
             }
         }
 
-        static DECODE_SEQ_OPS: [Option<DecodeSeqFn>; FORMAT_COUNT] = [$($decode_seq),*];
-        static DECODE_SEQ_ERRS: [Option<&str>; FORMAT_COUNT] = [$($decode_seq_err),*];
-        static ENCODE_SEQ_OPS: [Option<EncodeSeqFn>; FORMAT_COUNT] = [$($encode_seq),*];
-        static STREAM_SEQ_CHECKS: [Option<StreamSeqCheckFn>; FORMAT_COUNT] = [$($stream_seq),*];
-        static STREAM_WIRE_LEN_OPS: [Option<StreamWireLenFn>; FORMAT_COUNT] = [$($stream_wire),*];
-        static STREAM_BUDGET_OPS: [Option<StreamBudgetFn>; FORMAT_COUNT] = [$($stream_budget),*];
+        static DECODE_SEQ_OPS: [Option<DecodeSeqFn>; FORMAT_COUNT] = [$($(#[$attr])* $decode_seq),*];
+        static DECODE_SEQ_ERRS: [Option<&str>; FORMAT_COUNT] = [$($(#[$attr])* $decode_seq_err),*];
+        static ENCODE_SEQ_OPS: [Option<EncodeSeqFn>; FORMAT_COUNT] = [$($(#[$attr])* $encode_seq),*];
+        static STREAM_SEQ_CHECKS: [Option<StreamSeqCheckFn>; FORMAT_COUNT] = [$($(#[$attr])* $stream_seq),*];
+        static STREAM_WIRE_LEN_OPS: [Option<StreamWireLenFn>; FORMAT_COUNT] = [$($(#[$attr])* $stream_wire),*];
+        static STREAM_BUDGET_OPS: [Option<StreamBudgetFn>; FORMAT_COUNT] = [$($(#[$attr])* $stream_budget),*];
 
         pub(crate) fn open_stream_encoder<W: Write + 'static>(
             writer: W,
@@ -914,7 +917,30 @@ macro_rules! define_formats {
             }
         }
 
+        #[cfg(feature = "jxl")]
         emit_feature_macro!($d, $(($variant, $feat)),*);
+        #[cfg(not(feature = "jxl"))]
+        emit_feature_macro!(
+            $d,
+            (Pnm, "pnm"),
+            (Qoi, "qoi"),
+            (Png, "png"),
+            (Jpeg, "jpeg"),
+            (Raw, "raw"),
+            (Dng, "dng"),
+            (Tiff, "tiff"),
+            (Webp, "webp"),
+            (Exr, "exr"),
+            (Gif, "gif"),
+            (Bmp, "bmp"),
+            (Tga, "tga"),
+            (Hdr, "hdr"),
+            (Ico, "ico"),
+            (Avif, "avif"),
+            (Farbfeld, "farbfeld"),
+            (Dds, "dds"),
+            (Psd, "psd"),
+        );
     };
 }
 
@@ -1585,6 +1611,46 @@ define_formats! {
         decode_err: None,
         encode: None,
         encode_err: Some("PSD/PSB encoding is not supported in built-in clean-room codecs"),
+        decode_seq: None,
+        decode_seq_err: None,
+        encode_seq: None,
+        stream_seq_check: None,
+        stream_wire_len: None,
+        stream_budget: None,
+    },
+    #[cfg(feature = "jxl")]
+    Jxl {
+        feature: "jxl",
+        encode_enabled: cfg!(feature = "jxl"),
+        id: "jxl",
+        display_name: "JPEG XL (ISO/IEC 18181-1/2 Modular)",
+        mime_type: "image/jxl",
+        container: ContainerKind::Jxl,
+        extensions: &["jxl"],
+        probe_extensions: &["jxl"],
+        id_aliases: &[],
+        magic_offset: 0,
+        magic_bytes: &[0xFF, 0x0A],
+        magic_mask: None,
+        priority: 95,
+        decode_caps: dcaps(SeekTier::TierCMinusMultiPass, false, false, 16, 1),
+        caps: caps!(DECODE | ENCODE | HDR | ALPHA | ICC | EXIF),
+        encode_policy: EncodePixelPolicy::AnyInterleaved8Or16 { full_range_u16: true },
+        allow_magic_probe_fallback: true,
+        direct_container_route: true,
+        container_match: None,
+        preflight: |s, c, b, _| preflight::preflight_jxl(s, c, b),
+        decode: cfg_opt!("jxl", crate::jxl_codec::decode_jxl),
+        decode_preflighted: cfg_opt!(
+            "jxl",
+            |s, b, r, _, _| crate::jxl_codec::decode_jxl_preflighted(s, b, r)
+        ),
+        decode_err: None,
+        encode: cfg_opt!(
+            "jxl",
+            |sp, d, _, b| crate::jxl_codec::encode_jxl_with_budget(sp, d, b)
+        ),
+        encode_err: None,
         decode_seq: None,
         decode_seq_err: None,
         encode_seq: None,

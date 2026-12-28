@@ -539,6 +539,11 @@ fn host_bridge_manifest_probes_and_validation() {
 
     // In-process dual-magic probe does not spawn `fake_exe`; duplicate & unregister lifecycle.
     let mut ctx = ImgContext::new(budget).expect("ctx");
+    #[cfg(feature = "jxl")]
+    assert_eq!(
+        ctx.unregister_codec(JXL_CODEC_ID).map(|i| i.origin),
+        Some(CodecOrigin::Builtin)
+    );
     ctx.codecs_mut()
         .register(CodecInfo {
             id: JXL_CODEC_ID.to_owned(),

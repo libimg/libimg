@@ -13,7 +13,7 @@ categories = ["multimedia::images", "multimedia::encoding"]
 exclude = ["tests/"]
 
 [features]
-default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd"]
+default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd", "jxl"]
 parallel = ["libimg-hal/parallel"]
 simd = ["libimg-hal/simd", "libimg-raw/simd", "libimg-io/simd", "libimg-codec/simd"]
 wgpu = ["dep:libimg-wgpu"]
@@ -36,6 +36,7 @@ avif = ["libimg-codec/avif"]
 farbfeld = ["libimg-codec/farbfeld"]
 dds = ["libimg-codec/dds"]
 psd = ["libimg-codec/psd"]
+jxl = ["libimg-codec/jxl"]
 
 [dependencies]
 libimg-codec.workspace = true

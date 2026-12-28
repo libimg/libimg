@@ -98,6 +98,7 @@ def test_module_and_pyproject(staged_so: Path, pyproject: Path, version: str) ->
         "farbfeld",
         "dds",
         "psd",
+        "jxl",
     ):
         assert required in fmts, f"missing {required} in {fmts}"
 

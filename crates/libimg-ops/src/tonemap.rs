@@ -711,6 +711,14 @@ const AGX_PUNCHY_SATURATION: f32 = 1.15;
 /// Smooth rational toe constant for [`ToneMapRolloffCurve::FilmicShoulder`].
 const FILMIC_SHOULDER_TOE: f32 = 0.015;
 
+/// Middle-gray anchor (18% linear reflectance) for [`ToneMapRolloffCurve::Sigmoid`].
+const SIGMOID_MID_GRAY: f32 = 0.18;
+
+/// Symmetric achromatic purity inset toward Rec.709 luminance for
+/// [`ToneMapRolloffCurve::Sigmoid`] so extreme HDR primaries roll smoothly
+/// toward white while midtone purity is restored via gamut-clamped outset.
+const SIGMOID_PURITY_INSET: f32 = 0.08;
+
 const fn default_shoulder() -> f32 {
     DEFAULT_TONE_MAP_SHOULDER
 }
@@ -740,15 +748,21 @@ pub enum ToneMapRolloffCurve {
     /// Smooth `C-infinity` logarithmic dynamic-range-preserving grading curve
     /// (`log2(1 + x / b)`) normalized so `white_point` maps to `1.0`.
     FlatLog,
+    /// Hue- and purity-preserving scene-referred generalized log-logistic S-curve
+    /// anchored near `0.18` middle gray and normalized so `white_point` maps to
+    /// `1.0`, using a symmetric luminance inset/outset and exact RGB
+    /// middle-channel ratio preservation to avoid highlight hue skew.
+    Sigmoid,
 }
 
 impl ToneMapRolloffCurve {
     /// All extended roll-off curve variants in canonical order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::AgXSoft,
         Self::AgXPunchy,
         Self::FilmicShoulder,
         Self::FlatLog,
+        Self::Sigmoid,
     ];
 
     /// Canonical lowercase identifier matching serde serialization.
@@ -759,6 +773,7 @@ impl ToneMapRolloffCurve {
             Self::AgXPunchy => "agx_punchy",
             Self::FilmicShoulder => "filmic_shoulder",
             Self::FlatLog => "flat_log",
+            Self::Sigmoid => "sigmoid",
         }
     }
 
@@ -770,6 +785,7 @@ impl ToneMapRolloffCurve {
             "agx_punchy" => Some(Self::AgXPunchy),
             "filmic_shoulder" => Some(Self::FilmicShoulder),
             "flat_log" => Some(Self::FlatLog),
+            "sigmoid" => Some(Self::Sigmoid),
             _ => None,
         }
     }
@@ -903,6 +919,20 @@ impl PreparedToneMapRolloff {
                 };
                 (scale, inv_b, 0.0, 0.0)
             }
+            ToneMapRolloffCurve::Sigmoid => {
+                let contrast = 1.65 - 0.45 * shoulder;
+                let power = 1.0 / (1.0 + 0.35 * shoulder);
+                let q = SIGMOID_MID_GRAY.powf(1.0 / power);
+                let u_mid = q / (1.0 - q);
+                let inv_m = u_mid.powf(1.0 / contrast) / SIGMOID_MID_GRAY;
+                let fw = sigmoid_partial(wp, contrast, inv_m, power);
+                let scale = if fw > 1.0e-12 && fw.is_finite() {
+                    1.0 / fw
+                } else {
+                    MAX_SCENE_LINEAR
+                };
+                (scale, contrast, inv_m, power)
+            }
         };
         Self {
             curve: params.curve,
@@ -935,7 +965,8 @@ impl PreparedToneMapRolloff {
 
     /// Return the precomputed curve-specific `[param_a, param_b, param_c]` triple
     /// (`[inv_ev_span, power, saturation]` for AgX variants, `[knee, 0, 0]` for
-    /// `FilmicShoulder`, `[inv_b, 0, 0]` for `FlatLog`).
+    /// `FilmicShoulder`, `[inv_b, 0, 0]` for `FlatLog`, and
+    /// `[contrast, inv_m, power]` for `Sigmoid`).
     #[inline]
     pub const fn curve_params(&self) -> [f32; 3] {
         [self.param_a, self.param_b, self.param_c]
@@ -1003,6 +1034,10 @@ impl PreparedToneMapRolloff {
             ToneMapRolloffCurve::FlatLog => {
                 (flat_log_partial(x, self.param_a) * self.white_scale).clamp(0.0, 1.0)
             }
+            ToneMapRolloffCurve::Sigmoid => {
+                (sigmoid_partial(x, self.param_a, self.param_b, self.param_c) * self.white_scale)
+                    .clamp(0.0, 1.0)
+            }
         }
     }
 
@@ -1037,6 +1072,39 @@ impl PreparedToneMapRolloff {
                 self.eval_scalar(rgb[1]),
                 self.eval_scalar(rgb[2]),
             ],
+            ToneMapRolloffCurve::Sigmoid => {
+                let y = rec709_luma(rgb);
+                let c_min = rgb[0].min(rgb[1]).min(rgb[2]);
+                let c_max = rgb[0].max(rgb[1]).max(rgb[2]);
+                let span = c_max - c_min;
+                if span <= 1.0e-12 {
+                    let v = self.eval_scalar(y);
+                    return [v, v, v];
+                }
+                let keep = 1.0 - SIGMOID_PURITY_INSET;
+                let in_min = (y + keep * (c_min - y)).max(0.0);
+                let in_max = (y + keep * (c_max - y)).max(0.0);
+                let lo = self.eval_scalar(in_min);
+                let hi = self.eval_scalar(in_max);
+                let d = hi - lo;
+                let pr = lo + ((rgb[0] - c_min) / span) * d;
+                let pg = lo + ((rgb[1] - c_min) / span) * d;
+                let pb = lo + ((rgb[2] - c_min) / span) * d;
+                let y_out = rec709_luma([pr, pg, pb]);
+                let mut boost = 1.0 / keep;
+                if hi > y_out + 1.0e-12 {
+                    boost = boost.min((1.0 - y_out) / (hi - y_out));
+                }
+                if y_out > lo + 1.0e-12 {
+                    boost = boost.min(y_out / (y_out - lo));
+                }
+                let boost = boost.max(0.0);
+                [
+                    (y_out + boost * (pr - y_out)).clamp(0.0, 1.0),
+                    (y_out + boost * (pg - y_out)).clamp(0.0, 1.0),
+                    (y_out + boost * (pb - y_out)).clamp(0.0, 1.0),
+                ]
+            }
         }
     }
 
@@ -1338,18 +1406,31 @@ fn flat_log_partial(x: f32, inv_b: f32) -> f32 {
     (1.0 + x.min(MAX_SCENE_LINEAR) * inv_b).log2()
 }
 
+#[inline]
+fn sigmoid_partial(x: f32, contrast: f32, inv_m: f32, power: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let z = (x.min(1.0e6) * inv_m).min(1.0e6);
+    if z <= 0.0 {
+        return 0.0;
+    }
+    let u = z.powf(contrast);
+    let base = (u / (1.0 + u)).clamp(0.0, 1.0);
+    if power == 1.0 || base <= 0.0 || base >= 1.0 {
+        base
+    } else {
+        base.powf(power).clamp(0.0, 1.0)
+    }
+}
+
 #[cfg(test)]
 mod rolloff_tests {
     use super::*;
 
     #[test]
     fn rolloff_curves_ids_monotonicity_c1_and_adversarial_inputs() {
-        let curves = [
-            ToneMapRolloffCurve::AgXSoft,
-            ToneMapRolloffCurve::AgXPunchy,
-            ToneMapRolloffCurve::FilmicShoulder,
-            ToneMapRolloffCurve::FlatLog,
-        ];
+        let curves = ToneMapRolloffCurve::ALL;
         for c in curves {
             assert_eq!(ToneMapRolloffCurve::from_id(c.as_str()), Some(c));
         }

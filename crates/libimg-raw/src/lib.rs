@@ -23,9 +23,10 @@ pub use dcp::{
     xy_to_camera_neutral, xy_to_cct_kelvin,
 };
 pub use demosaic::{
-    DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer, demosaic_cfa,
-    demosaic_xtrans, demosaic_xtrans_with_bands, develop_raw, develop_raw_pixels,
-    develop_raw_pixels_with_simd, develop_raw_with_simd, normalize_mosaic_f32,
+    DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer,
+    demosaic_bayer_with_simd, demosaic_cfa, demosaic_xtrans, demosaic_xtrans_with_bands,
+    develop_raw, develop_raw_pixels, develop_raw_pixels_with_simd, develop_raw_with_simd,
+    normalize_mosaic_f32,
 };
 pub use dng::{
     DngAnyImage, DngBandExecutors, DngCompression, DngEndianness, DngFloatMosaic, DngImage,
@@ -60,9 +61,10 @@ pub use formats::{
     three_fr_to_dng, three_fr_to_dng_with_options,
 };
 pub use smartraw::{
-    HighlightRecoveryMode, HighlightRecoveryParams, RawDenoiseParams, RawToneMap, SmartRawOptions,
-    SmartRawPreset, denoise_cfa_plane, denoise_chroma_rgba_f32, denoise_rgba_f32,
-    recover_highlights_rgba_f32,
+    DefringeParams, HighlightRecoveryMode, HighlightRecoveryParams, HotPixelParams,
+    RawDenoiseParams, RawToneMap, SmartRawOptions, SmartRawPreset, defringe_rgba_f32,
+    denoise_cfa_plane, denoise_chroma_rgba_f32, denoise_rgba_f32, recover_highlights_rgba_f32,
+    recover_highlights_rgba_f32_with_budget, suppress_hot_pixels_cfa,
 };
 pub use unpack::{
     CfaChannel, RawMosaicBuffer, RawPackFormat, RawUnpackParams, XTransPattern, bayer_channel_at,

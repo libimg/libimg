@@ -16,8 +16,8 @@ use crate::dng_opcodes::{
 };
 use crate::formats::{CameraRawMetadata, RawF32BandExecutor};
 use crate::smartraw::{
-    SmartRawOptions, SmartRawPreset, denoise_cfa_plane, denoise_rgba_f32,
-    recover_highlights_rgba_f32,
+    SmartRawOptions, SmartRawPreset, defringe_rgba_f32, denoise_cfa_plane, denoise_rgba_f32,
+    recover_highlights_rgba_f32_with_budget, suppress_hot_pixels_cfa,
 };
 use crate::unpack::{
     CfaChannel, RawMosaicBuffer, XTransPattern, bayer_channel_at, bayer_phase_index,
@@ -37,11 +37,23 @@ pub enum DemosaicAlgorithm {
     /// Clean-room Ratio Corrected Demosaicing (RCD) for 2x2 Bayer mosaics:
     /// directional V/H and diagonal P/Q discrimination with bounded color-ratio correction.
     Rcd,
+    /// Clean-room Aliasing-Minimization and Zipper-Elimination (AMaZE) for 2x2 Bayer mosaics:
+    /// tiled gradient-weighted Hamilton-Adams directional color differences, Zhang-Wu LMMSE
+    /// shrinkage, Nyquist-aware green refinement, and edge-directed chroma interpolation.
+    Amaze,
+    /// Clean-room gradient/texture-adaptive dual Bayer demosaicing blending [`Self::Rcd`]
+    /// on crisp isolated high-contrast edges with [`Self::Amaze`] on smooth and fine-detail
+    /// / high-frequency regions.
+    DualRcdAmaze,
     /// Clean-room inverse-distance-weighted neighborhood interpolation for 6x6 X-Trans mosaics.
     XTransBilinear,
     /// Clean-room two-pass directional green + edge-aware ratio-corrected chroma interpolation
     /// for 6x6 X-Trans mosaics.
     XTransDirectional,
+    /// Clean-room three-pass Markesteijn-style (AHD) demosaicing for 6x6 X-Trans mosaics:
+    /// 4-direction candidate green + initial chroma, chroma-guided perceptual homogeneity
+    /// green refinement, and iterative color-difference + 3x3 median false-color suppression.
+    XTransMarkesteijn,
 }
 
 impl DemosaicAlgorithm {
@@ -58,12 +70,33 @@ impl DemosaicAlgorithm {
     #[inline]
     const fn extra_scratch_bytes_per_pixel(self) -> u64 {
         match self {
-            Self::Rcd => 4, // `vh_dir` f32 plane
+            Self::Rcd | Self::DualRcdAmaze => 4, // `vh_dir` f32 plane
             Self::Bilinear
             | Self::MalvarHeCutler
+            | Self::Amaze
             | Self::XTransBilinear
-            | Self::XTransDirectional => 0,
+            | Self::XTransDirectional
+            | Self::XTransMarkesteijn => 0,
         }
+    }
+
+    /// Bounded extra scratch bytes beyond the 4 B/px normalized plane and 16 B/px RGBA output
+    /// for a `w × h` image (accounting for fixed-cap L2 tile buffers on tiled algorithms).
+    #[inline]
+    fn extra_scratch_bytes(self, w: u32, h: u32, px_u64: u64) -> ImgResult<u64> {
+        let bpp = self.extra_scratch_bytes_per_pixel();
+        let per_px = px_u64.checked_mul(bpp).ok_or_else(|| {
+            ImgError::overflow("demosaic_extra_scratch_bytes", Some(px_u64), Some(bpp))
+        })?;
+        let tile = match self {
+            Self::Amaze | Self::DualRcdAmaze if w >= 2 && h >= 2 => {
+                amaze_tile_scratch_bytes(w as usize, h as usize)
+            }
+            Self::XTransMarkesteijn => markesteijn_tile_scratch_bytes(w as usize, h as usize),
+            _ => 0,
+        };
+        // `DualRcdAmaze` frees RCD's `vh_dir` before allocating the AMaZE tile.
+        Ok(per_px.max(tile))
     }
 
     /// Validate that this algorithm is compatible with `pattern`.
@@ -72,9 +105,16 @@ impl DemosaicAlgorithm {
         match (pattern, self) {
             (
                 CfaPattern::Rggb | CfaPattern::Bggr | CfaPattern::Grbg | CfaPattern::Gbrg,
-                Self::Bilinear | Self::MalvarHeCutler | Self::Rcd,
+                Self::Bilinear
+                | Self::MalvarHeCutler
+                | Self::Rcd
+                | Self::Amaze
+                | Self::DualRcdAmaze,
             )
-            | (CfaPattern::XTrans6x6, Self::XTransBilinear | Self::XTransDirectional) => Ok(()),
+            | (
+                CfaPattern::XTrans6x6,
+                Self::XTransBilinear | Self::XTransDirectional | Self::XTransMarkesteijn,
+            ) => Ok(()),
             _ => Err(ImgError::unsupported(
                 format!("demosaic algorithm {self:?} is incompatible with CFA pattern {pattern:?}"),
                 None,
@@ -315,8 +355,22 @@ pub fn demosaic_bayer(
     algorithm: DemosaicAlgorithm,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<[f32; 4]>> {
+    demosaic_bayer_with_simd(mosaic, algorithm, budget, false)
+}
+
+/// Same as [`demosaic_bayer`], optionally dispatching [`DemosaicAlgorithm::Rcd`],
+/// [`DemosaicAlgorithm::Amaze`], and [`DemosaicAlgorithm::DualRcdAmaze`] interior
+/// rows to isolated `libimg-simd` kernels when `simd_enabled` is `true` and
+/// `libimg-raw` is compiled with `feature = "simd"`. Output is bit-exact with
+/// [`demosaic_bayer`].
+pub fn demosaic_bayer_with_simd(
+    mosaic: &RawMosaicBuffer,
+    algorithm: DemosaicAlgorithm,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<Vec<[f32; 4]>> {
     validate_bayer_pattern(mosaic.pattern()?)?;
-    demosaic_cfa(mosaic, algorithm, budget)
+    demosaic_cfa_inner(mosaic, algorithm, budget, simd_enabled, 1, None)
 }
 
 /// Demosaic a 6×6 X-Trans [`RawMosaicBuffer`] directly into linear sensor-space `[R, G, B, 1.0]`
@@ -381,10 +435,13 @@ fn demosaic_cfa_inner(
     let pattern = mosaic.pattern()?;
     algorithm.validate_for_pattern(pattern)?;
     let px_u64 = budget.check_dimensions(w, h)?;
-    let scratch_bpp = 4u64 + algorithm.extra_scratch_bytes_per_pixel();
-    let norm_bytes = px_u64.checked_mul(scratch_bpp).ok_or_else(|| {
-        ImgError::overflow("demosaic_norm_bytes", Some(px_u64), Some(scratch_bpp))
-    })?;
+    let base_norm = px_u64
+        .checked_mul(4)
+        .ok_or_else(|| ImgError::overflow("demosaic_norm_bytes", Some(px_u64), Some(4)))?;
+    let extra = algorithm.extra_scratch_bytes(w, h, px_u64)?;
+    let norm_bytes = base_norm
+        .checked_add(extra)
+        .ok_or_else(|| ImgError::overflow("demosaic_norm_bytes", Some(base_norm), Some(extra)))?;
     let out_bytes = px_u64
         .checked_mul(16)
         .ok_or_else(|| ImgError::overflow("demosaic_out_bytes", Some(px_u64), Some(16)))?;
@@ -406,18 +463,18 @@ fn demosaic_cfa_inner(
 
     let max_val = ((1u32 << mosaic.bit_depth().bits().min(16)) - 1) as f32;
     let inv_scale = 1.0f32 / max_val;
-    let mut norm = Vec::with_capacity(expected_px);
+    let mut norm = try_alloc_vec_cap::<f32>(expected_px, budget)?;
     for &s in &mosaic.samples {
         norm.push((f32::from(s) * inv_scale).clamp(0.0, 1.0));
     }
 
-    let mut out = vec![[0.0f32, 0.0, 0.0, 1.0]; expected_px];
+    let mut out = try_alloc_vec_filled(expected_px, [0.0f32, 0.0, 0.0, 1.0], budget)?;
     if pattern == CfaPattern::XTrans6x6 {
         let xp = mosaic.xtrans_pattern().unwrap_or(XTransPattern::STANDARD);
         let avail_scratch = budget
             .max_live_bytes
             .min(budget.max_total_bytes)
-            .saturating_sub(total_live);
+            .saturating_sub(base_norm.saturating_add(out_bytes));
         demosaic_xtrans_plane(
             &norm,
             w as usize,
@@ -429,17 +486,18 @@ fn demosaic_cfa_inner(
                 max_workers,
                 avail_scratch,
                 executor,
+                budget,
             },
             &mut out,
         )?;
     } else {
         demosaic_normalized_plane(
             &norm,
-            w as usize,
-            h as usize,
+            (w as usize, h as usize),
             pattern,
-            mosaic.xtrans_pattern(),
             algorithm,
+            simd_enabled,
+            budget,
             &mut out,
         )?;
     }
@@ -526,9 +584,12 @@ pub fn develop_raw_pixels_with_simd(
     }
 
     // Account for normalized scratch plane (4 B/px) + algorithm scratch + output RGBA f32 (16 B/px).
-    let scratch_bpp = 4u64 + params.algorithm.extra_scratch_bytes_per_pixel();
-    let scratch_bytes = px_u64.checked_mul(scratch_bpp).ok_or_else(|| {
-        ImgError::overflow("develop_raw_scratch_bytes", Some(px_u64), Some(scratch_bpp))
+    let base_norm = px_u64
+        .checked_mul(4)
+        .ok_or_else(|| ImgError::overflow("develop_raw_scratch_bytes", Some(px_u64), Some(4)))?;
+    let extra = params.algorithm.extra_scratch_bytes(w, h, px_u64)?;
+    let scratch_bytes = base_norm.checked_add(extra).ok_or_else(|| {
+        ImgError::overflow("develop_raw_scratch_bytes", Some(base_norm), Some(extra))
     })?;
     let total_live = rgba_bytes.checked_add(scratch_bytes).ok_or_else(|| {
         ImgError::overflow(
@@ -588,7 +649,7 @@ pub fn develop_raw_pixels_with_simd(
         let avail_scratch = budget
             .max_live_bytes
             .min(budget.max_total_bytes)
-            .saturating_sub(total_live);
+            .saturating_sub(base_norm.saturating_add(rgba_bytes));
         demosaic_xtrans_plane(
             &norm,
             w_usize,
@@ -600,17 +661,18 @@ pub fn develop_raw_pixels_with_simd(
                 max_workers: 1,
                 avail_scratch,
                 executor: None,
+                budget,
             },
             &mut out,
         )?;
     } else {
         demosaic_normalized_plane(
             &norm,
-            w_usize,
-            h_usize,
+            (w_usize, h_usize),
             pattern,
-            xtrans,
             params.algorithm,
+            simd_enabled,
+            budget,
             &mut out,
         )?;
     }
@@ -903,7 +965,7 @@ pub(crate) fn develop_cfa_f32_with_opcodes(
             mosaic.samples.len() as u64,
         ));
     }
-    check_cfa_develop_live_bytes(px_u64, params.algorithm, budget)?;
+    check_cfa_develop_live_bytes(w, h, px_u64, params.algorithm, budget)?;
     let coeffs = compute_develop_coeffs(params)?;
     let mut norm = mosaic.samples;
     let w0 = w as usize;
@@ -1060,6 +1122,8 @@ pub(crate) fn develop_linear_with_opcodes(
 }
 
 fn check_cfa_develop_live_bytes(
+    w: u32,
+    h: u32,
     px_u64: u64,
     algorithm: DemosaicAlgorithm,
     budget: &ResourceBudget,
@@ -1067,9 +1131,12 @@ fn check_cfa_develop_live_bytes(
     let rgba_bytes = px_u64
         .checked_mul(16)
         .ok_or_else(|| ImgError::overflow("develop_raw_rgba_bytes", Some(px_u64), Some(16)))?;
-    let scratch_bpp = 4u64 + algorithm.extra_scratch_bytes_per_pixel();
-    let scratch_bytes = px_u64.checked_mul(scratch_bpp).ok_or_else(|| {
-        ImgError::overflow("develop_raw_scratch_bytes", Some(px_u64), Some(scratch_bpp))
+    let base_norm = px_u64
+        .checked_mul(4)
+        .ok_or_else(|| ImgError::overflow("develop_raw_scratch_bytes", Some(px_u64), Some(4)))?;
+    let extra = algorithm.extra_scratch_bytes(w, h, px_u64)?;
+    let scratch_bytes = base_norm.checked_add(extra).ok_or_else(|| {
+        ImgError::overflow("develop_raw_scratch_bytes", Some(base_norm), Some(extra))
     })?;
     let total_live = rgba_bytes.checked_add(scratch_bytes).ok_or_else(|| {
         ImgError::overflow(
@@ -1178,7 +1245,7 @@ fn develop_raw_pixels_extended(
         ));
     }
 
-    check_cfa_develop_live_bytes(px_u64, params.algorithm, budget)?;
+    check_cfa_develop_live_bytes(w, h, px_u64, params.algorithm, budget)?;
     let coeffs = compute_develop_coeffs(params)?;
 
     // 1. Black/white linearization into sensor-space `[0, 1+]` CFA plane.
@@ -1236,7 +1303,18 @@ fn develop_normalized_cfa_pixels(
         norm = img.data;
     }
 
-    // 3. Pre-demosaic CFA-aware denoising (impulse, green equilibration, luma).
+    // 3. Pre-demosaic adaptive hot/dead-pixel suppression and CFA-aware denoising.
+    if !params.smart_raw.hot_pixel.is_off() {
+        suppress_hot_pixels_cfa(
+            w,
+            h,
+            pattern,
+            xtrans.as_ref(),
+            &mut norm,
+            params.smart_raw.hot_pixel,
+            budget,
+        )?;
+    }
     if params.smart_raw.denoise.has_cfa_stage() {
         denoise_cfa_plane(
             w,
@@ -1293,17 +1371,18 @@ fn develop_normalized_cfa_pixels(
                 max_workers: 1,
                 avail_scratch,
                 executor: None,
+                budget,
             },
             &mut out,
         )?;
     } else {
         demosaic_normalized_plane(
             &norm,
-            w_usize,
-            h_usize,
+            (w_usize, h_usize),
             pattern,
-            xtrans,
             params.algorithm,
+            extras.simd_enabled,
+            budget,
             &mut out,
         )?;
     }
@@ -1347,12 +1426,13 @@ fn finish_developed_rgba_pixels(
 
     // 6. Clipped-channel highlight reconstruction in WB-linear camera RGB.
     if !params.smart_raw.highlight_recovery.is_off() {
-        recover_highlights_rgba_f32(
+        recover_highlights_rgba_f32_with_budget(
             w,
             h,
             &mut out,
             coeffs.wb_gains,
             params.smart_raw.highlight_recovery,
+            budget,
         )?;
     }
 
@@ -1402,7 +1482,10 @@ fn finish_developed_rgba_pixels(
         }
     }
 
-    // 10. Optional post-demosaic edge-preserving luma/chroma denoise.
+    // 10. Optional lateral CA / purple-green defringe and post-demosaic luma/chroma denoise.
+    if !params.smart_raw.defringe.is_off() {
+        defringe_rgba_f32(w, h, &mut out, params.smart_raw.defringe, budget)?;
+    }
     if params.smart_raw.denoise.has_rgba_stage() {
         denoise_rgba_f32(w, h, &mut out, params.smart_raw.denoise, budget)?;
     }
@@ -2130,30 +2213,16 @@ fn mirror2(idx: isize, len: usize) -> usize {
 
 fn demosaic_normalized_plane(
     plane: &[f32],
-    w: usize,
-    h: usize,
+    dims: (usize, usize),
     pattern: CfaPattern,
-    xtrans: Option<XTransPattern>,
     algorithm: DemosaicAlgorithm,
+    simd_enabled: bool,
+    budget: &ResourceBudget,
     out: &mut [[f32; 4]],
 ) -> ImgResult<()> {
+    let (w, h) = dims;
     algorithm.validate_for_pattern(pattern)?;
-    if pattern == CfaPattern::XTrans6x6 {
-        let xp = xtrans.unwrap_or(XTransPattern::STANDARD);
-        match algorithm {
-            DemosaicAlgorithm::XTransBilinear => demosaic_xtrans_bilinear(plane, w, h, &xp, out),
-            DemosaicAlgorithm::XTransDirectional => {
-                demosaic_xtrans_directional(plane, w, h, &xp, out)
-            }
-            _ => {
-                return Err(ImgError::unsupported(
-                    format!("demosaic algorithm {algorithm:?} requires a 2x2 Bayer pattern"),
-                    None,
-                ));
-            }
-        }
-        return Ok(());
-    }
+    validate_bayer_pattern(pattern)?;
 
     if w == 1 && h == 1 {
         let v = plane[0];
@@ -2199,8 +2268,18 @@ fn demosaic_normalized_plane(
         return Ok(());
     }
 
-    if algorithm == DemosaicAlgorithm::Rcd {
-        return demosaic_rcd(plane, w, h, pattern, out);
+    match algorithm {
+        DemosaicAlgorithm::Rcd => {
+            return demosaic_rcd(plane, (w, h), pattern, simd_enabled, budget, out);
+        }
+        DemosaicAlgorithm::Amaze => {
+            return demosaic_amaze(plane, (w, h), pattern, simd_enabled, false, budget, out);
+        }
+        DemosaicAlgorithm::DualRcdAmaze => {
+            demosaic_rcd(plane, (w, h), pattern, simd_enabled, budget, out)?;
+            return demosaic_amaze(plane, (w, h), pattern, simd_enabled, true, budget, out);
+        }
+        _ => {}
     }
 
     let tap = |cx: usize, cy: usize, dx: isize, dy: isize| -> f32 {
@@ -2303,8 +2382,11 @@ fn demosaic_normalized_plane(
                     }
                 },
                 DemosaicAlgorithm::Rcd
+                | DemosaicAlgorithm::Amaze
+                | DemosaicAlgorithm::DualRcdAmaze
                 | DemosaicAlgorithm::XTransBilinear
-                | DemosaicAlgorithm::XTransDirectional => {
+                | DemosaicAlgorithm::XTransDirectional
+                | DemosaicAlgorithm::XTransMarkesteijn => {
                     return Err(ImgError::unsupported(
                         format!(
                             "demosaic algorithm {algorithm:?} is incompatible with CFA pattern {pattern:?}"
@@ -2402,14 +2484,32 @@ fn clamp_finite_f32(v: f64) -> f32 {
 /// 3. Reconstruct R at B and B at R along P (`NW-SE`) and Q (`NE-SW`) diagonals using
 ///    the complete green plane and bounded color-ratio correction.
 /// 4. Reconstruct R and B at G sites from the four populated cardinal R/B neighbors.
+fn bayer_row_chroma_phase(pattern: CfaPattern, y: usize) -> (bool, usize) {
+    // Returns `(row_is_red, chroma_x_parity)` for a validated 2×2 Bayer pattern.
+    let odd_y = (y & 1) != 0;
+    match pattern {
+        CfaPattern::Rggb => (!odd_y, usize::from(odd_y)),
+        CfaPattern::Bggr => (odd_y, usize::from(odd_y)),
+        CfaPattern::Grbg => (!odd_y, usize::from(!odd_y)),
+        CfaPattern::Gbrg => (odd_y, usize::from(!odd_y)),
+        _ => (true, 0),
+    }
+}
+
 fn demosaic_rcd(
     plane: &[f32],
-    w: usize,
-    h: usize,
+    dims: (usize, usize),
     pattern: CfaPattern,
+    simd_enabled: bool,
+    budget: &ResourceBudget,
     out: &mut [[f32; 4]],
 ) -> ImgResult<()> {
     const EPS: f64 = 1e-5;
+    let (w, h) = dims;
+    let _ = simd_enabled;
+    let px = w
+        .checked_mul(h)
+        .ok_or_else(|| ImgError::overflow("rcd_pixels", None, None))?;
     let tap = |cx: usize, cy: usize, dx: isize, dy: isize| -> f64 {
         let sx = mirror_bayer(cx as isize + dx, w);
         let sy = mirror_bayer(cy as isize + dy, h);
@@ -2417,36 +2517,103 @@ fn demosaic_rcd(
     };
 
     // Pass 1: directional V/H discrimination map (0.0 = vertical, 1.0 = horizontal).
-    let mut vh_dir = vec![0.5f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let c = f64::from(plane[y * w + x]);
-            let n1 = tap(x, y, 0, -1);
-            let s1 = tap(x, y, 0, 1);
-            let w1 = tap(x, y, -1, 0);
-            let e1 = tap(x, y, 1, 0);
-            let n2 = tap(x, y, 0, -2);
-            let s2 = tap(x, y, 0, 2);
-            let w2 = tap(x, y, -2, 0);
-            let e2 = tap(x, y, 2, 0);
-            let nw = tap(x, y, -1, -1);
-            let ne = tap(x, y, 1, -1);
-            let sw = tap(x, y, -1, 1);
-            let se = tap(x, y, 1, 1);
+    let mut vh_dir = try_alloc_vec_filled(px, 0.5f32, budget)?;
+    let rcd_vh_px = |x: usize, y: usize| -> f32 {
+        let c = f64::from(plane[y * w + x]);
+        let n1 = tap(x, y, 0, -1);
+        let s1 = tap(x, y, 0, 1);
+        let w1 = tap(x, y, -1, 0);
+        let e1 = tap(x, y, 1, 0);
+        let n2 = tap(x, y, 0, -2);
+        let s2 = tap(x, y, 0, 2);
+        let w2 = tap(x, y, -2, 0);
+        let e2 = tap(x, y, 2, 0);
+        let nw = tap(x, y, -1, -1);
+        let ne = tap(x, y, 1, -1);
+        let sw = tap(x, y, -1, 1);
+        let se = tap(x, y, 1, 1);
 
-            let v_diff = (n1 - s1).abs()
-                + (2.0 * c - n2 - s2).abs()
-                + 0.5 * ((nw - sw).abs() + (ne - se).abs());
-            let h_diff = (w1 - e1).abs()
-                + (2.0 * c - w2 - e2).abs()
-                + 0.5 * ((nw - ne).abs() + (sw - se).abs());
-            let v_x = (c - 0.5 * (n1 + s1)).abs();
-            let h_x = (c - 0.5 * (w1 + e1)).abs();
-            let v_tie = (v_x - h_x).max(0.0);
-            let h_tie = (h_x - v_x).max(0.0);
-            let v_stat = v_diff * v_diff + 0.0625 * v_tie * v_tie;
-            let h_stat = h_diff * h_diff + 0.0625 * h_tie * h_tie;
-            vh_dir[y * w + x] = safe_disc(v_stat, h_stat) as f32;
+        let v_diff =
+            (n1 - s1).abs() + (2.0 * c - n2 - s2).abs() + 0.5 * ((nw - sw).abs() + (ne - se).abs());
+        let h_diff =
+            (w1 - e1).abs() + (2.0 * c - w2 - e2).abs() + 0.5 * ((nw - ne).abs() + (sw - se).abs());
+        let v_x = (c - 0.5 * (n1 + s1)).abs();
+        let h_x = (c - 0.5 * (w1 + e1)).abs();
+        let v_tie = (v_x - h_x).max(0.0);
+        let h_tie = (h_x - v_x).max(0.0);
+        let v_stat = v_diff * v_diff + 0.0625 * v_tie * v_tie;
+        let h_stat = h_diff * h_diff + 0.0625 * h_tie * h_tie;
+        safe_disc(v_stat, h_stat) as f32
+    };
+    for y in 0..h {
+        if w > 4 {
+            let ym2 = mirror_bayer(y as isize - 2, h) * w;
+            let ym1 = mirror_bayer(y as isize - 1, h) * w;
+            let y0 = y * w;
+            let yp1 = mirror_bayer(y as isize + 1, h) * w;
+            let yp2 = mirror_bayer(y as isize + 2, h) * w;
+            vh_dir[y0] = rcd_vh_px(0, y);
+            vh_dir[y0 + 1] = rcd_vh_px(1, y);
+            #[cfg(feature = "simd")]
+            let did_simd = if simd_enabled {
+                libimg_simd::bayer_rcd_vh_dir_row_f32(
+                    [
+                        &plane[ym2..ym2 + w],
+                        &plane[ym1..ym1 + w],
+                        &plane[y0..y0 + w],
+                        &plane[yp1..yp1 + w],
+                        &plane[yp2..yp2 + w],
+                    ],
+                    &mut vh_dir[y0 + 2..y0 + w - 2],
+                );
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "simd"))]
+            let did_simd = false;
+            if !did_simd {
+                let rm2 = &plane[ym2..ym2 + w];
+                let rm1 = &plane[ym1..ym1 + w];
+                let r0 = &plane[y0..y0 + w];
+                let rp1 = &plane[yp1..yp1 + w];
+                let rp2 = &plane[yp2..yp2 + w];
+                let dst = &mut vh_dir[y0..y0 + w];
+                for x in 2..w - 2 {
+                    let c = f64::from(r0[x]);
+                    let n1 = f64::from(rm1[x]);
+                    let s1 = f64::from(rp1[x]);
+                    let w1 = f64::from(r0[x - 1]);
+                    let e1 = f64::from(r0[x + 1]);
+                    let n2 = f64::from(rm2[x]);
+                    let s2 = f64::from(rp2[x]);
+                    let w2 = f64::from(r0[x - 2]);
+                    let e2 = f64::from(r0[x + 2]);
+                    let nw = f64::from(rm1[x - 1]);
+                    let ne = f64::from(rm1[x + 1]);
+                    let sw = f64::from(rp1[x - 1]);
+                    let se = f64::from(rp1[x + 1]);
+                    let v_diff = (n1 - s1).abs()
+                        + (2.0 * c - n2 - s2).abs()
+                        + 0.5 * ((nw - sw).abs() + (ne - se).abs());
+                    let h_diff = (w1 - e1).abs()
+                        + (2.0 * c - w2 - e2).abs()
+                        + 0.5 * ((nw - ne).abs() + (sw - se).abs());
+                    let v_x = (c - 0.5 * (n1 + s1)).abs();
+                    let h_x = (c - 0.5 * (w1 + e1)).abs();
+                    let v_tie = (v_x - h_x).max(0.0);
+                    let h_tie = (h_x - v_x).max(0.0);
+                    let v_stat = v_diff * v_diff + 0.0625 * v_tie * v_tie;
+                    let h_stat = h_diff * h_diff + 0.0625 * h_tie * h_tie;
+                    dst[x] = safe_disc(v_stat, h_stat) as f32;
+                }
+            }
+            vh_dir[y0 + w - 2] = rcd_vh_px(w - 2, y);
+            vh_dir[y0 + w - 1] = rcd_vh_px(w - 1, y);
+        } else {
+            for x in 0..w {
+                vh_dir[y * w + x] = rcd_vh_px(x, y);
+            }
         }
     }
 
@@ -2457,89 +2624,218 @@ fn demosaic_rcd(
     };
 
     // Pass 2: seed native channels and interpolate green at R/B sites.
+    let rcd_green_px = |x: usize, y: usize, raw: f32| -> f32 {
+        let c = f64::from(raw);
+        let g_n = tap(x, y, 0, -1);
+        let g_s = tap(x, y, 0, 1);
+        let g_w = tap(x, y, -1, 0);
+        let g_e = tap(x, y, 1, 0);
+        let c_n2 = tap(x, y, 0, -2);
+        let c_s2 = tap(x, y, 0, 2);
+        let c_w2 = tap(x, y, -2, 0);
+        let c_e2 = tap(x, y, 2, 0);
+        let g_n3 = tap(x, y, 0, -3);
+        let g_s3 = tap(x, y, 0, 3);
+        let g_w3 = tap(x, y, -3, 0);
+        let g_e3 = tap(x, y, 3, 0);
+
+        let ns_mid = 0.5 * (g_n - g_s).abs();
+        let we_mid = 0.5 * (g_w - g_e).abs();
+        let n_grad = EPS + (c - c_n2).abs() + (g_n - g_n3).abs() + ns_mid;
+        let s_grad = EPS + (c - c_s2).abs() + (g_s - g_s3).abs() + ns_mid;
+        let w_grad = EPS + (c - c_w2).abs() + (g_w - g_w3).abs() + we_mid;
+        let e_grad = EPS + (c - c_e2).abs() + (g_e - g_e3).abs() + we_mid;
+
+        let n_est = rcd_green_ratio_est(g_n, c, c_n2);
+        let s_est = rcd_green_ratio_est(g_s, c, c_s2);
+        let w_est = rcd_green_ratio_est(g_w, c, c_w2);
+        let e_est = rcd_green_ratio_est(g_e, c, c_e2);
+
+        let v_est = lerp_exact(n_est, s_est, safe_disc(n_grad, s_grad));
+        let h_est = lerp_exact(w_est, e_est, safe_disc(w_grad, e_grad));
+
+        let vh = 0.5 * f64::from(vh_dir[y * w + x])
+            + 0.125
+                * (tap_vh(x, y, 0, -1)
+                    + tap_vh(x, y, 0, 1)
+                    + tap_vh(x, y, -1, 0)
+                    + tap_vh(x, y, 1, 0));
+        clamp_finite_f32(lerp_exact(v_est, h_est, vh))
+    };
+    #[cfg(feature = "simd")]
+    let mut g_buf = [0.0f32; 256];
     for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let ch = bayer_channel_at(pattern, x as u32, y as u32)?;
-            let raw = plane[idx];
-            match ch {
-                CfaChannel::GreenOnRedRow | CfaChannel::GreenOnBlueRow => {
-                    out[idx] = [0.0, raw, 0.0, 1.0];
-                }
-                CfaChannel::Red | CfaChannel::Blue => {
-                    let c = f64::from(raw);
-                    let g_n = tap(x, y, 0, -1);
-                    let g_s = tap(x, y, 0, 1);
-                    let g_w = tap(x, y, -1, 0);
-                    let g_e = tap(x, y, 1, 0);
-                    let c_n2 = tap(x, y, 0, -2);
-                    let c_s2 = tap(x, y, 0, 2);
-                    let c_w2 = tap(x, y, -2, 0);
-                    let c_e2 = tap(x, y, 2, 0);
-                    let g_n3 = tap(x, y, 0, -3);
-                    let g_s3 = tap(x, y, 0, 3);
-                    let g_w3 = tap(x, y, -3, 0);
-                    let g_e3 = tap(x, y, 3, 0);
-
-                    let ns_mid = 0.5 * (g_n - g_s).abs();
-                    let we_mid = 0.5 * (g_w - g_e).abs();
-                    let n_grad = EPS + (c - c_n2).abs() + (g_n - g_n3).abs() + ns_mid;
-                    let s_grad = EPS + (c - c_s2).abs() + (g_s - g_s3).abs() + ns_mid;
-                    let w_grad = EPS + (c - c_w2).abs() + (g_w - g_w3).abs() + we_mid;
-                    let e_grad = EPS + (c - c_e2).abs() + (g_e - g_e3).abs() + we_mid;
-
-                    let n_est = rcd_green_ratio_est(g_n, c, c_n2);
-                    let s_est = rcd_green_ratio_est(g_s, c, c_s2);
-                    let w_est = rcd_green_ratio_est(g_w, c, c_w2);
-                    let e_est = rcd_green_ratio_est(g_e, c, c_e2);
-
-                    let v_est = lerp_exact(n_est, s_est, safe_disc(n_grad, s_grad));
-                    let h_est = lerp_exact(w_est, e_est, safe_disc(w_grad, e_grad));
-
-                    let vh = 0.5 * f64::from(vh_dir[idx])
-                        + 0.125
-                            * (tap_vh(x, y, 0, -1)
-                                + tap_vh(x, y, 0, 1)
-                                + tap_vh(x, y, -1, 0)
-                                + tap_vh(x, y, 1, 0));
-                    let g = clamp_finite_f32(lerp_exact(v_est, h_est, vh));
-                    out[idx] = if ch == CfaChannel::Red {
-                        [raw, g, 0.0, 1.0]
+        let (row_is_red, c_par) = bayer_row_chroma_phase(pattern, y);
+        let y0 = y * w;
+        let g_par = c_par ^ 1;
+        let mut gx = g_par;
+        while gx < w {
+            out[y0 + gx] = [0.0, plane[y0 + gx], 0.0, 1.0];
+            gx += 2;
+        }
+        let mut cx = c_par;
+        while cx < w.min(3) {
+            let raw = plane[y0 + cx];
+            let g = rcd_green_px(cx, y, raw);
+            out[y0 + cx] = if row_is_red {
+                [raw, g, 0.0, 1.0]
+            } else {
+                [0.0, g, raw, 1.0]
+            };
+            cx += 2;
+        }
+        if w > 6 && cx <= w - 4 {
+            let ym3 = mirror_bayer(y as isize - 3, h) * w;
+            let ym2 = mirror_bayer(y as isize - 2, h) * w;
+            let ym1 = mirror_bayer(y as isize - 1, h) * w;
+            let yp1 = mirror_bayer(y as isize + 1, h) * w;
+            let yp2 = mirror_bayer(y as isize + 2, h) * w;
+            let yp3 = mirror_bayer(y as isize + 3, h) * w;
+            #[cfg(feature = "simd")]
+            if simd_enabled {
+                let mut rem = (w - 4 - cx) / 2 + 1;
+                while rem > 0 {
+                    let chunk = rem.min(g_buf.len());
+                    let r_off = cx - 3;
+                    let v_off = cx - 1;
+                    libimg_simd::bayer_rcd_green_row_f32(
+                        [
+                            &plane[ym3 + r_off..ym3 + w],
+                            &plane[ym2 + r_off..ym2 + w],
+                            &plane[ym1 + r_off..ym1 + w],
+                            &plane[y0 + r_off..y0 + w],
+                            &plane[yp1 + r_off..yp1 + w],
+                            &plane[yp2 + r_off..yp2 + w],
+                            &plane[yp3 + r_off..yp3 + w],
+                        ],
+                        [
+                            &vh_dir[ym1 + v_off..ym1 + w],
+                            &vh_dir[y0 + v_off..y0 + w],
+                            &vh_dir[yp1 + v_off..yp1 + w],
+                        ],
+                        &mut g_buf[..chunk],
+                    );
+                    if row_is_red {
+                        for &g in &g_buf[..chunk] {
+                            out[y0 + cx] = [plane[y0 + cx], g, 0.0, 1.0];
+                            cx += 2;
+                        }
                     } else {
-                        [0.0, g, raw, 1.0]
-                    };
+                        for &g in &g_buf[..chunk] {
+                            out[y0 + cx] = [0.0, g, plane[y0 + cx], 1.0];
+                            cx += 2;
+                        }
+                    }
+                    rem -= chunk;
                 }
             }
+            let rm3 = &plane[ym3..ym3 + w];
+            let rm2 = &plane[ym2..ym2 + w];
+            let rm1 = &plane[ym1..ym1 + w];
+            let r0 = &plane[y0..y0 + w];
+            let rp1 = &plane[yp1..yp1 + w];
+            let rp2 = &plane[yp2..yp2 + w];
+            let rp3 = &plane[yp3..yp3 + w];
+            let vm1 = &vh_dir[ym1..ym1 + w];
+            let v0 = &vh_dir[y0..y0 + w];
+            let vp1 = &vh_dir[yp1..yp1 + w];
+            while cx <= w - 4 {
+                let raw = r0[cx];
+                let c = f64::from(raw);
+                let g_n = f64::from(rm1[cx]);
+                let g_s = f64::from(rp1[cx]);
+                let g_w = f64::from(r0[cx - 1]);
+                let g_e = f64::from(r0[cx + 1]);
+                let c_n2 = f64::from(rm2[cx]);
+                let c_s2 = f64::from(rp2[cx]);
+                let c_w2 = f64::from(r0[cx - 2]);
+                let c_e2 = f64::from(r0[cx + 2]);
+                let g_n3 = f64::from(rm3[cx]);
+                let g_s3 = f64::from(rp3[cx]);
+                let g_w3 = f64::from(r0[cx - 3]);
+                let g_e3 = f64::from(r0[cx + 3]);
+                let ns_mid = 0.5 * (g_n - g_s).abs();
+                let we_mid = 0.5 * (g_w - g_e).abs();
+                let n_grad = EPS + (c - c_n2).abs() + (g_n - g_n3).abs() + ns_mid;
+                let s_grad = EPS + (c - c_s2).abs() + (g_s - g_s3).abs() + ns_mid;
+                let w_grad = EPS + (c - c_w2).abs() + (g_w - g_w3).abs() + we_mid;
+                let e_grad = EPS + (c - c_e2).abs() + (g_e - g_e3).abs() + we_mid;
+                let v_est = lerp_exact(
+                    rcd_green_ratio_est(g_n, c, c_n2),
+                    rcd_green_ratio_est(g_s, c, c_s2),
+                    safe_disc(n_grad, s_grad),
+                );
+                let h_est = lerp_exact(
+                    rcd_green_ratio_est(g_w, c, c_w2),
+                    rcd_green_ratio_est(g_e, c, c_e2),
+                    safe_disc(w_grad, e_grad),
+                );
+                let vh = 0.5 * f64::from(v0[cx])
+                    + 0.125
+                        * (f64::from(vm1[cx])
+                            + f64::from(vp1[cx])
+                            + f64::from(v0[cx - 1])
+                            + f64::from(v0[cx + 1]));
+                let g = clamp_finite_f32(lerp_exact(v_est, h_est, vh));
+                out[y0 + cx] = if row_is_red {
+                    [raw, g, 0.0, 1.0]
+                } else {
+                    [0.0, g, raw, 1.0]
+                };
+                cx += 2;
+            }
+        }
+        while cx < w {
+            let raw = plane[y0 + cx];
+            let g = rcd_green_px(cx, y, raw);
+            out[y0 + cx] = if row_is_red {
+                [raw, g, 0.0, 1.0]
+            } else {
+                [0.0, g, raw, 1.0]
+            };
+            cx += 2;
         }
     }
+    drop(vh_dir);
 
     // Pass 3: interpolate B at R sites and R at B sites along P (NW-SE) / Q (NE-SW) diagonals.
     for y in 0..h {
-        for x in 0..w {
-            let ch = bayer_channel_at(pattern, x as u32, y as u32)?;
-            let target = match ch {
-                CfaChannel::Red => 2usize,
-                CfaChannel::Blue => 0usize,
-                CfaChannel::GreenOnRedRow | CfaChannel::GreenOnBlueRow => continue,
+        let (row_is_red, c_par) = bayer_row_chroma_phase(pattern, y);
+        let target = if row_is_red { 2usize } else { 0usize };
+        let ym2 = mirror_bayer(y as isize - 2, h) * w;
+        let ym1 = mirror_bayer(y as isize - 1, h) * w;
+        let y0 = y * w;
+        let yp1 = mirror_bayer(y as isize + 1, h) * w;
+        let yp2 = mirror_bayer(y as isize + 2, h) * w;
+        let mut x = c_par;
+        while x < w {
+            let (xm2, xm1, xp1, xp2) = if x >= 2 && x + 2 < w {
+                (x - 2, x - 1, x + 1, x + 2)
+            } else {
+                (
+                    mirror_bayer(x as isize - 2, w),
+                    mirror_bayer(x as isize - 1, w),
+                    mirror_bayer(x as isize + 1, w),
+                    mirror_bayer(x as isize + 2, w),
+                )
             };
-            let idx = y * w + x;
-            let g_at = |dx: isize, dy: isize| -> f64 {
-                let sx = mirror_bayer(x as isize + dx, w);
-                let sy = mirror_bayer(y as isize + dy, h);
-                f64::from(out[sy * w + sx][1])
-            };
+            let idx = y0 + x;
             let g_c = f64::from(out[idx][1]);
-            let (c_nw, g_nw) = (tap(x, y, -1, -1), g_at(-1, -1));
-            let (c_se, g_se) = (tap(x, y, 1, 1), g_at(1, 1));
-            let (c_ne, g_ne) = (tap(x, y, 1, -1), g_at(1, -1));
-            let (c_sw, g_sw) = (tap(x, y, -1, 1), g_at(-1, 1));
+            let (c_nw, g_nw) = (f64::from(plane[ym1 + xm1]), f64::from(out[ym1 + xm1][1]));
+            let (c_se, g_se) = (f64::from(plane[yp1 + xp1]), f64::from(out[yp1 + xp1][1]));
+            let (c_ne, g_ne) = (f64::from(plane[ym1 + xp1]), f64::from(out[ym1 + xp1][1]));
+            let (c_sw, g_sw) = (f64::from(plane[yp1 + xm1]), f64::from(out[yp1 + xm1][1]));
 
             let p_mid = 0.5 * (c_nw - c_se).abs();
             let q_mid = 0.5 * (c_ne - c_sw).abs();
-            let nw_grad = EPS + (g_c - g_nw).abs() + (g_nw - g_at(-2, -2)).abs() + p_mid;
-            let se_grad = EPS + (g_c - g_se).abs() + (g_se - g_at(2, 2)).abs() + p_mid;
-            let ne_grad = EPS + (g_c - g_ne).abs() + (g_ne - g_at(2, -2)).abs() + q_mid;
-            let sw_grad = EPS + (g_c - g_sw).abs() + (g_sw - g_at(-2, 2)).abs() + q_mid;
+            let nw_grad =
+                EPS + (g_c - g_nw).abs() + (g_nw - f64::from(out[ym2 + xm2][1])).abs() + p_mid;
+            let se_grad =
+                EPS + (g_c - g_se).abs() + (g_se - f64::from(out[yp2 + xp2][1])).abs() + p_mid;
+            let ne_grad =
+                EPS + (g_c - g_ne).abs() + (g_ne - f64::from(out[ym2 + xp2][1])).abs() + q_mid;
+            let sw_grad =
+                EPS + (g_c - g_sw).abs() + (g_sw - f64::from(out[yp2 + xm2][1])).abs() + q_mid;
 
             let p_diff =
                 (g_nw - g_se).abs() + (c_nw - c_se).abs() + (2.0 * g_c - g_nw - g_se).abs();
@@ -2558,22 +2854,24 @@ fn demosaic_rcd(
                 safe_disc(ne_grad, sw_grad),
             );
             out[idx][target] = clamp_finite_f32(lerp_exact(p_est, q_est, pq));
+            x += 2;
         }
     }
 
     // Pass 4: interpolate R and B at G sites from the four populated cardinal R/B neighbors.
     // All four cardinal neighbors have opposite (x + y) parity, so reads and writes are disjoint.
     for y in 0..h {
-        for x in 0..w {
-            let ch = bayer_channel_at(pattern, x as u32, y as u32)?;
-            if !matches!(ch, CfaChannel::GreenOnRedRow | CfaChannel::GreenOnBlueRow) {
-                continue;
-            }
-            let idx = y * w + x;
-            let in_idx = mirror_bayer(y as isize - 1, h) * w + x;
-            let is_idx = mirror_bayer(y as isize + 1, h) * w + x;
-            let iw_idx = y * w + mirror_bayer(x as isize - 1, w);
-            let ie_idx = y * w + mirror_bayer(x as isize + 1, w);
+        let (_, c_par) = bayer_row_chroma_phase(pattern, y);
+        let ym1 = mirror_bayer(y as isize - 1, h) * w;
+        let y0 = y * w;
+        let yp1 = mirror_bayer(y as isize + 1, h) * w;
+        let mut x = c_par ^ 1;
+        while x < w {
+            let idx = y0 + x;
+            let in_idx = ym1 + x;
+            let is_idx = yp1 + x;
+            let iw_idx = y0 + if x > 0 { x - 1 } else { 1 };
+            let ie_idx = y0 + if x + 1 < w { x + 1 } else { w - 2 };
 
             let g_c = f64::from(out[idx][1]);
             let g_n = f64::from(out[in_idx][1]);
@@ -2612,7 +2910,542 @@ fn demosaic_rcd(
                 );
                 out[idx][target] = clamp_finite_f32(lerp_exact(v_est, h_est, vh));
             }
+            x += 2;
         }
+    }
+    Ok(())
+}
+
+const AMAZE_INNER: usize = 108;
+const AMAZE_HALO: usize = 10;
+const AMAZE_PLANES: usize = 12;
+const DEMOSAIC_MAX_SAMPLE: f32 = 1.0e12;
+
+#[inline]
+const fn amaze_tile_scratch_bytes(w: usize, h: usize) -> u64 {
+    let iw = if w < AMAZE_INNER { w } else { AMAZE_INNER };
+    let ih = if h < AMAZE_INNER { h } else { AMAZE_INNER };
+    let tw = (iw + 2 * AMAZE_HALO) as u64;
+    let th = (ih + 2 * AMAZE_HALO) as u64;
+    tw * th * (AMAZE_PLANES as u64) * 4
+}
+
+#[inline]
+fn sanitize_demosaic_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, DEMOSAIC_MAX_SAMPLE)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn safe_disc_f32(a: f32, b: f32) -> f32 {
+    let sum = a + b;
+    if sum > 1.0e-12 && sum <= f32::MAX {
+        (a / sum).clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+#[inline]
+fn sum3x3_weighted(buf: &[f32], idx: usize, stride: usize) -> f32 {
+    let u = idx - stride;
+    let d = idx + stride;
+    2.0 * buf[idx]
+        + (buf[idx - 1] + buf[idx + 1] + buf[u] + buf[d])
+        + 0.5 * (buf[u - 1] + buf[u + 1] + buf[d - 1] + buf[d + 1])
+}
+
+#[inline]
+fn amaze_hv_row_scalar(
+    rows: [&[f32]; 7],
+    first_is_chroma: bool,
+    cd_h: &mut [f32],
+    cd_v: &mut [f32],
+    dh: &mut [f32],
+    dv: &mut [f32],
+) {
+    const EPS: f32 = 1.0e-5;
+    let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+    let mut sign = if first_is_chroma { 1.0f32 } else { -1.0f32 };
+    for i in 0..cd_h.len() {
+        let x = i + 3;
+        let c = r0[x];
+        let (w3, w2, w1, e1, e2, e3) = (
+            r0[x - 3],
+            r0[x - 2],
+            r0[x - 1],
+            r0[x + 1],
+            r0[x + 2],
+            r0[x + 3],
+        );
+        let (n3, n2, n1, s1, s2, s3) = (rm3[x], rm2[x], rm1[x], rp1[x], rp2[x], rp3[x]);
+        let we_abs = (w1 - e1).abs();
+        let we_mid = 0.5 * we_abs;
+        let gw = EPS + (c - w2).abs() + (w1 - w3).abs() + we_mid;
+        let ge = EPS + (c - e2).abs() + (e1 - e3).abs() + we_mid;
+        let t_h = safe_disc_f32(gw, ge);
+        let est_w = w1 + 0.5 * (c - w2);
+        let est_e = e1 + 0.5 * (c - e2);
+        let ha_h = est_w + (est_e - est_w) * t_h;
+        cd_h[i] = sign * (ha_h - c);
+        dh[i] = we_abs + (c - 0.5 * (w2 + e2)).abs();
+
+        let ns_abs = (n1 - s1).abs();
+        let ns_mid = 0.5 * ns_abs;
+        let gn = EPS + (c - n2).abs() + (n1 - n3).abs() + ns_mid;
+        let gs = EPS + (c - s2).abs() + (s1 - s3).abs() + ns_mid;
+        let t_v = safe_disc_f32(gn, gs);
+        let est_n = n1 + 0.5 * (c - n2);
+        let est_s = s1 + 0.5 * (c - s2);
+        let ha_v = est_n + (est_s - est_n) * t_v;
+        cd_v[i] = sign * (ha_v - c);
+        dv[i] = ns_abs + (c - 0.5 * (n2 + s2)).abs();
+        sign = -sign;
+    }
+}
+
+#[inline]
+fn amaze_var_row_scalar(
+    cd_h_row: &[f32],
+    cd_v_rows: [&[f32]; 5],
+    eh: &mut [f32],
+    ev: &mut [f32],
+    mu_h: &mut [f32],
+    mu_v: &mut [f32],
+) {
+    let [vm2, vm1, v0, vp1, vp2] = cd_v_rows;
+    for i in 0..eh.len() {
+        let (hm2, hm1, h0, hp1, hp2) = (
+            cd_h_row[i],
+            cd_h_row[i + 1],
+            cd_h_row[i + 2],
+            cd_h_row[i + 3],
+            cd_h_row[i + 4],
+        );
+        mu_h[i] = 0.0625 * (hm2 + hp2) + 0.25 * (hm1 + hp1) + 0.375 * h0;
+        eh[i] = (h0 - hm1).abs() + (h0 - hp1).abs() + 0.5 * ((hm1 - hm2).abs() + (hp1 - hp2).abs());
+        let (a, b, c, d, e) = (vm2[i], vm1[i], v0[i], vp1[i], vp2[i]);
+        mu_v[i] = 0.0625 * (a + e) + 0.25 * (b + d) + 0.375 * c;
+        ev[i] = (c - b).abs() + (c - d).abs() + 0.5 * ((b - a).abs() + (d - e).abs());
+    }
+}
+
+#[inline]
+fn amaze_lmmse_1d(cd_m: f32, cd_0: f32, cd_p: f32, mu_m: f32, mu_0: f32, mu_p: f32) -> (f32, f32) {
+    let dm = mu_m - mu_0;
+    let dp = mu_p - mu_0;
+    let dmp = mu_p - mu_m;
+    let sig = dm * dm + dp * dp + 0.5 * (dmp * dmp);
+    let em = cd_m - mu_m;
+    let e0 = cd_0 - mu_0;
+    let ep = cd_p - mu_p;
+    let err = em * em + e0 * e0 + ep * ep;
+    let den = err + sig + 1.0e-8;
+    let k = if den.is_finite() && den > 0.0 {
+        (err / den).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (cd_0 + k * (mu_0 - cd_0), k)
+}
+
+#[inline]
+fn amaze_write_pixel(
+    slot: &mut [f32; 4],
+    amaze: [f32; 3],
+    blend_with_rcd: bool,
+    g_taps: [f32; 5],
+    nyq: f32,
+) {
+    if !blend_with_rcd {
+        *slot = [amaze[0], amaze[1], amaze[2], 1.0];
+        return;
+    }
+    let [gc, gw, ge, gn, gs] = g_taps;
+    let inv = 1.0 / (gc + 0.25);
+    let grad = ((ge - gw).abs() + (gs - gn).abs()) * inv;
+    let hf = ((2.0 * gc - gw - ge).abs() + (2.0 * gc - gn - gs).abs()) * inv;
+    let edge_score = (grad - 0.5 * hf).max(0.0);
+    let t = ((edge_score - 0.12) / (0.55 - 0.12)).clamp(0.0, 1.0);
+    let rcd_w = (t * t * (3.0 - 2.0 * t)) * (1.0 - 0.85 * nyq.clamp(0.0, 1.0));
+    let rcd = *slot;
+    let mix = |a: f32, r: f32| {
+        let rs = if r.is_finite() { r.max(0.0) } else { a };
+        let v = a + (rs - a) * rcd_w;
+        if v.is_finite() { v.max(0.0) } else { 0.0 }
+    };
+    *slot = [
+        mix(amaze[0], rcd[0]),
+        mix(amaze[1], rcd[1]),
+        mix(amaze[2], rcd[2]),
+        1.0,
+    ];
+}
+
+/// Clean-room tiled AMaZE (and `DualRcdAmaze` when `blend_with_rcd` is `true`)
+/// for 2×2 Bayer planes (`w >= 2, h >= 2`).
+///
+/// Uses an even `108×108` inner tile with an even `10`-pixel parity-preserving
+/// reflected halo so every pass stays strictly inside the preceding pass's valid
+/// region (zero tile seams) and fits inside a single bounded `<= 768 KiB` L2 buffer.
+fn demosaic_amaze(
+    plane: &[f32],
+    dims: (usize, usize),
+    pattern: CfaPattern,
+    simd_enabled: bool,
+    blend_with_rcd: bool,
+    budget: &ResourceBudget,
+    out: &mut [[f32; 4]],
+) -> ImgResult<()> {
+    const EPS: f32 = 1.0e-5;
+    let (w, h) = dims;
+    let _ = simd_enabled;
+    let max_tw = w.min(AMAZE_INNER) + 2 * AMAZE_HALO;
+    let max_th = h.min(AMAZE_INNER) + 2 * AMAZE_HALO;
+    let cap = max_tw * max_th;
+    let tile_bytes = (cap as u64) * (AMAZE_PLANES as u64) * 4;
+    let live = (plane.len() as u64)
+        .checked_mul(20)
+        .and_then(|b| b.checked_add(tile_bytes))
+        .ok_or_else(|| ImgError::overflow("amaze_live_bytes", None, None))?;
+    budget.check_alloc_bytes(live)?;
+
+    let mut cfa = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut cd_h = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut cd_v = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut dh = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut dv = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut eh = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut ev = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut mu_h = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut mu_v = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut g = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut cd = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut nyq = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+
+    let mut ty0 = 0usize;
+    while ty0 < h {
+        let ih = (h - ty0).min(AMAZE_INNER);
+        let th = ih + 2 * AMAZE_HALO;
+        let mut tx0 = 0usize;
+        while tx0 < w {
+            let iw = (w - tx0).min(AMAZE_INNER);
+            let tw = iw + 2 * AMAZE_HALO;
+
+            // Load parity-preserving reflected, sanitized CFA tile.
+            let x_interior = tx0 >= AMAZE_HALO && tx0 + iw + AMAZE_HALO <= w;
+            for ly in 0..th {
+                let sy = mirror_bayer(ty0 as isize + ly as isize - AMAZE_HALO as isize, h);
+                let src_row = &plane[sy * w..sy * w + w];
+                let dst_row = &mut cfa[ly * tw..ly * tw + tw];
+                if x_interior {
+                    let sx0 = tx0 - AMAZE_HALO;
+                    for (d, &s) in dst_row.iter_mut().zip(&src_row[sx0..sx0 + tw]) {
+                        *d = sanitize_demosaic_f32(s);
+                    }
+                } else {
+                    for (lx, d) in dst_row.iter_mut().enumerate() {
+                        let sx = mirror_bayer(tx0 as isize + lx as isize - AMAZE_HALO as isize, w);
+                        *d = sanitize_demosaic_f32(src_row[sx]);
+                    }
+                }
+            }
+
+            // Pass 1: directional H/V Hamilton-Adams color differences (valid 3..t-3).
+            for ly in 3..th - 3 {
+                let (_, c_par) = bayer_row_chroma_phase(pattern, ly);
+                let first_is_chroma = (3 & 1) == c_par;
+                let r7 = [
+                    &cfa[(ly - 3) * tw..(ly - 2) * tw],
+                    &cfa[(ly - 2) * tw..(ly - 1) * tw],
+                    &cfa[(ly - 1) * tw..ly * tw],
+                    &cfa[ly * tw..(ly + 1) * tw],
+                    &cfa[(ly + 1) * tw..(ly + 2) * tw],
+                    &cfa[(ly + 2) * tw..(ly + 3) * tw],
+                    &cfa[(ly + 3) * tw..(ly + 4) * tw],
+                ];
+                let lo = ly * tw + 3;
+                let hi = ly * tw + tw - 3;
+                #[cfg(feature = "simd")]
+                if simd_enabled {
+                    libimg_simd::bayer_amaze_hv_row_f32(
+                        r7,
+                        first_is_chroma,
+                        &mut cd_h[lo..hi],
+                        &mut cd_v[lo..hi],
+                        &mut dh[lo..hi],
+                        &mut dv[lo..hi],
+                    );
+                    continue;
+                }
+                amaze_hv_row_scalar(
+                    r7,
+                    first_is_chroma,
+                    &mut cd_h[lo..hi],
+                    &mut cd_v[lo..hi],
+                    &mut dh[lo..hi],
+                    &mut dv[lo..hi],
+                );
+            }
+
+            // Pass 2a: 5-tap binomial mean & L1 color-difference variation (valid 5..t-5).
+            for ly in 5..th - 5 {
+                let h_row = &cd_h[ly * tw + 3..ly * tw + tw - 3];
+                let v5 = [
+                    &cd_v[(ly - 2) * tw + 5..(ly - 2) * tw + tw - 5],
+                    &cd_v[(ly - 1) * tw + 5..(ly - 1) * tw + tw - 5],
+                    &cd_v[ly * tw + 5..ly * tw + tw - 5],
+                    &cd_v[(ly + 1) * tw + 5..(ly + 1) * tw + tw - 5],
+                    &cd_v[(ly + 2) * tw + 5..(ly + 2) * tw + tw - 5],
+                ];
+                let lo = ly * tw + 5;
+                let hi = ly * tw + tw - 5;
+                #[cfg(feature = "simd")]
+                if simd_enabled {
+                    libimg_simd::bayer_amaze_var_row_f32(
+                        h_row,
+                        v5,
+                        &mut eh[lo..hi],
+                        &mut ev[lo..hi],
+                        &mut mu_h[lo..hi],
+                        &mut mu_v[lo..hi],
+                    );
+                    continue;
+                }
+                amaze_var_row_scalar(
+                    h_row,
+                    v5,
+                    &mut eh[lo..hi],
+                    &mut ev[lo..hi],
+                    &mut mu_h[lo..hi],
+                    &mut mu_v[lo..hi],
+                );
+            }
+
+            // Pass 2b: Zhang-Wu LMMSE shrinkage + 4th-power H/V discrimination (valid 6..t-6).
+            for ly in 6..th - 6 {
+                let (_, c_par) = bayer_row_chroma_phase(pattern, ly);
+                let row = ly * tw;
+                for lx in 6..tw - 6 {
+                    let i = row + lx;
+                    if (lx & 1) != c_par {
+                        g[i] = cfa[i];
+                        cd[i] = 0.0;
+                        nyq[i] = 0.0;
+                        continue;
+                    }
+                    let ah = sum3x3_weighted(&eh, i, tw) + 0.25 * sum3x3_weighted(&dh, i, tw);
+                    let av = sum3x3_weighted(&ev, i, tw) + 0.25 * sum3x3_weighted(&dv, i, tw);
+                    let (cd_hf, kh) = amaze_lmmse_1d(
+                        cd_h[i - 1],
+                        cd_h[i],
+                        cd_h[i + 1],
+                        mu_h[i - 1],
+                        mu_h[i],
+                        mu_h[i + 1],
+                    );
+                    let (cd_vf, kv) = amaze_lmmse_1d(
+                        cd_v[i - tw],
+                        cd_v[i],
+                        cd_v[i + tw],
+                        mu_v[i - tw],
+                        mu_v[i],
+                        mu_v[i + tw],
+                    );
+                    let s = ah + av;
+                    let w_h = if s > 1.0e-6 && s.is_finite() {
+                        let rh = ah / s;
+                        let rv = av / s;
+                        let h2 = rh * rh;
+                        let v2 = rv * rv;
+                        let h4 = h2 * h2;
+                        let v4 = v2 * v2;
+                        safe_disc_f32(v4, h4)
+                    } else {
+                        0.5
+                    };
+                    let osc_h = (cd_h[i] - mu_h[i]).abs();
+                    let osc_v = (cd_v[i] - mu_v[i]).abs();
+                    let osc_min = osc_h.min(osc_v);
+                    let osc_max = osc_h.max(osc_v);
+                    nyq[i] = if osc_min > 1.0e-3 {
+                        (osc_min / (osc_max + EPS)) * kh.min(kv)
+                    } else {
+                        0.0
+                    };
+                    let d = cd_vf + (cd_hf - cd_vf) * w_h;
+                    cd[i] = d;
+                    g[i] = (cfa[i] + d).max(0.0);
+                }
+            }
+
+            // Pass 3: Nyquist-gated green refinement at R/B sites (valid 8..t-8, reusing `dh`).
+            let cd_ref = &mut dh;
+            for ly in 8..th - 8 {
+                let (_, c_par) = bayer_row_chroma_phase(pattern, ly);
+                let row = ly * tw;
+                let mut lx = 8 + c_par;
+                while lx < tw - 8 {
+                    let i = row + lx;
+                    let nq = nyq[i];
+                    if nq > 1.0e-4 {
+                        let cc = cfa[i];
+                        let gc = g[i];
+                        let wn =
+                            1.0 / (1.0e-4 + (cc - cfa[i - 2 * tw]).abs() + (gc - g[i - tw]).abs());
+                        let ws =
+                            1.0 / (1.0e-4 + (cc - cfa[i + 2 * tw]).abs() + (gc - g[i + tw]).abs());
+                        let ww = 1.0 / (1.0e-4 + (cc - cfa[i - 2]).abs() + (gc - g[i - 1]).abs());
+                        let we = 1.0 / (1.0e-4 + (cc - cfa[i + 2]).abs() + (gc - g[i + 1]).abs());
+                        let wsum = wn + ws + ww + we;
+                        let avg = if wsum > 0.0 && wsum.is_finite() {
+                            (wn * cd[i - 2 * tw]
+                                + ws * cd[i + 2 * tw]
+                                + ww * cd[i - 2]
+                                + we * cd[i + 2])
+                                / wsum
+                        } else {
+                            cd[i]
+                        };
+                        cd_ref[i] = cd[i] + 0.5 * nq * (avg - cd[i]);
+                    } else {
+                        cd_ref[i] = cd[i];
+                    }
+                    lx += 2;
+                }
+            }
+            for ly in 8..th - 8 {
+                let (_, c_par) = bayer_row_chroma_phase(pattern, ly);
+                let row = ly * tw;
+                let mut lx = 8 + c_par;
+                while lx < tw - 8 {
+                    let i = row + lx;
+                    let d = cd_ref[i];
+                    cd[i] = d;
+                    g[i] = (cfa[i] + d).max(0.0);
+                    lx += 2;
+                }
+            }
+
+            // Pass 4: diagonal R@B and B@R color differences (valid 9..t-9, reusing `cd_h`/`cd_v`
+            // as `cd_r`/`cd_b`). Reads `g`/`cd` strictly at `±1` and immutable `cfa` at `±2`.
+            let cd_r = &mut cd_h;
+            let cd_b = &mut cd_v;
+            for ly in 9..th - 9 {
+                let (row_is_red, c_par) = bayer_row_chroma_phase(pattern, ly);
+                let row = ly * tw;
+                let mut lx = 9 + ((9 ^ c_par) & 1);
+                while lx < tw - 9 {
+                    let i = row + lx;
+                    let gc = g[i];
+                    let cc = cfa[i];
+                    let (inw, ise, ine, isw) = (i - tw - 1, i + tw + 1, i - tw + 1, i + tw - 1);
+                    let (gnw, gse, gne, gsw) = (g[inw], g[ise], g[ine], g[isw]);
+                    let (dnw, dse, dne, dsw) = (cd[inw], cd[ise], cd[ine], cd[isw]);
+                    let p_cd = (dnw - dse).abs();
+                    let q_cd = (dne - dsw).abs();
+                    let nw_g =
+                        EPS + (gc - gnw).abs() + (cc - cfa[i - 2 * tw - 2]).abs() + 0.5 * p_cd;
+                    let se_g =
+                        EPS + (gc - gse).abs() + (cc - cfa[i + 2 * tw + 2]).abs() + 0.5 * p_cd;
+                    let ne_g =
+                        EPS + (gc - gne).abs() + (cc - cfa[i - 2 * tw + 2]).abs() + 0.5 * q_cd;
+                    let sw_g =
+                        EPS + (gc - gsw).abs() + (cc - cfa[i + 2 * tw - 2]).abs() + 0.5 * q_cd;
+                    let p_diff = p_cd + (gnw - gse).abs() + (2.0 * gc - gnw - gse).abs();
+                    let q_diff = q_cd + (gne - gsw).abs() + (2.0 * gc - gne - gsw).abs();
+                    let ps = p_diff + q_diff;
+                    let pq = if ps > 1.0e-6 && ps.is_finite() {
+                        let rp = p_diff / ps;
+                        let rq = q_diff / ps;
+                        safe_disc_f32(rp * rp, rq * rq)
+                    } else {
+                        0.5
+                    };
+                    let p_est = dnw + (dse - dnw) * safe_disc_f32(nw_g, se_g);
+                    let q_est = dne + (dsw - dne) * safe_disc_f32(ne_g, sw_g);
+                    let d_opp = p_est + (q_est - p_est) * pq;
+                    if row_is_red {
+                        cd_r[i] = cd[i];
+                        cd_b[i] = d_opp;
+                    } else {
+                        cd_r[i] = d_opp;
+                        cd_b[i] = cd[i];
+                    }
+                    lx += 2;
+                }
+            }
+
+            // Pass 5: cardinal R/B@G and emit inner tile (valid 10..t-10).
+            for oy in 0..ih {
+                let ly = oy + AMAZE_HALO;
+                let (row_is_red, c_par) = bayer_row_chroma_phase(pattern, ly);
+                let row = ly * tw;
+                let out_row = &mut out[(ty0 + oy) * w + tx0..(ty0 + oy) * w + tx0 + iw];
+                for (ox, slot) in out_row.iter_mut().enumerate() {
+                    let lx = ox + AMAZE_HALO;
+                    let i = row + lx;
+                    let gc = g[i];
+                    let (gn, gs, gw, ge) = (g[i - tw], g[i + tw], g[i - 1], g[i + 1]);
+                    if (lx & 1) == c_par {
+                        let rgb = if row_is_red {
+                            [cfa[i], gc, (gc - cd_b[i]).max(0.0)]
+                        } else {
+                            [(gc - cd_r[i]).max(0.0), gc, cfa[i]]
+                        };
+                        amaze_write_pixel(slot, rgb, blend_with_rcd, [gc, gw, ge, gn, gs], nyq[i]);
+                    } else {
+                        let ns_g = (gn - gs).abs();
+                        let we_g = (gw - ge).abs();
+                        let ng = EPS + (gc - gn).abs() + 0.5 * ns_g;
+                        let sg = EPS + (gc - gs).abs() + 0.5 * ns_g;
+                        let wg = EPS + (gc - gw).abs() + 0.5 * we_g;
+                        let eg = EPS + (gc - ge).abs() + 0.5 * we_g;
+                        let vt = safe_disc_f32(ng, sg);
+                        let ht = safe_disc_f32(wg, eg);
+                        let vg = ns_g + (2.0 * gc - gn - gs).abs();
+                        let hg = we_g + (2.0 * gc - gw - ge).abs();
+                        let interp_cd = |buf: &[f32]| -> f32 {
+                            let (dn, ds, dw, de) =
+                                (buf[i - tw], buf[i + tw], buf[i - 1], buf[i + 1]);
+                            let vd = vg + (dn - ds).abs();
+                            let hd = hg + (dw - de).abs();
+                            let s = vd + hd;
+                            let vh = if s > 1.0e-6 && s.is_finite() {
+                                let rv = vd / s;
+                                let rh = hd / s;
+                                safe_disc_f32(rv * rv, rh * rh)
+                            } else {
+                                0.5
+                            };
+                            let ve = dn + (ds - dn) * vt;
+                            let he = dw + (de - dw) * ht;
+                            (gc - (ve + (he - ve) * vh)).max(0.0)
+                        };
+                        let r = interp_cd(cd_r);
+                        let b = interp_cd(cd_b);
+                        let nq = if blend_with_rcd {
+                            0.25 * (nyq[i - tw] + nyq[i + tw] + nyq[i - 1] + nyq[i + 1])
+                        } else {
+                            0.0
+                        };
+                        amaze_write_pixel(
+                            slot,
+                            [r, gc, b],
+                            blend_with_rcd,
+                            [gc, gw, ge, gn, gs],
+                            nq,
+                        );
+                    }
+                }
+            }
+
+            tx0 += AMAZE_INNER;
+        }
+        ty0 += AMAZE_INNER;
     }
     Ok(())
 }
@@ -2688,6 +3521,7 @@ struct XTransExec<'a> {
     max_workers: usize,
     avail_scratch: u64,
     executor: Option<&'a RawF32BandExecutor<'a>>,
+    budget: &'a ResourceBudget,
 }
 
 const XTRANS_EPS_SQ: f64 = 1e-8;
@@ -3352,11 +4186,590 @@ fn demosaic_xtrans_plane(
             }
             Ok(())
         }
+        DemosaicAlgorithm::XTransMarkesteijn => {
+            let tile_bytes = markesteijn_tile_scratch_bytes(w, h);
+            let live = (plane.len() as u64)
+                .checked_mul(20)
+                .and_then(|b| b.checked_add(tile_bytes))
+                .ok_or_else(|| ImgError::overflow("markesteijn_live_bytes", None, None))?;
+            exec.budget.check_alloc_bytes(live)?;
+            let budget_cap = exec
+                .avail_scratch
+                .checked_div(tile_bytes)
+                .map_or(1, |q| usize::try_from(q).unwrap_or(usize::MAX));
+            let max_bands = h.div_ceil(MARKESTEIJN_INNER).max(1);
+            let workers = if exec.executor.is_some() && exec.max_workers > 1 {
+                exec.max_workers.min(budget_cap).min(max_bands).max(1)
+            } else {
+                1
+            };
+            if workers > 1
+                && let Some(run) = exec.executor
+            {
+                let (ranges, mut bands) =
+                    split_f32_row_bands(out.as_flattened_mut(), w * 4, h, workers);
+                run(&mut bands, &|i, band| {
+                    demosaic_xtrans_markesteijn_band(
+                        plane,
+                        (w, h),
+                        xtrans,
+                        ranges[i],
+                        exec.budget,
+                        band,
+                    )
+                })
+            } else {
+                demosaic_xtrans_markesteijn_band(
+                    plane,
+                    (w, h),
+                    xtrans,
+                    (0, h),
+                    exec.budget,
+                    out.as_flattened_mut(),
+                )
+            }
+        }
         _ => Err(ImgError::unsupported(
             format!("demosaic algorithm {algorithm:?} requires a 2x2 Bayer pattern"),
             None,
         )),
     }
+}
+
+const MARKESTEIJN_INNER: usize = 64;
+const MARKESTEIJN_HALO: usize = 16;
+const MARKESTEIJN_DIRS: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (1, -1)];
+
+#[inline]
+const fn markesteijn_tile_scratch_bytes(w: usize, h: usize) -> u64 {
+    let iw = if w < MARKESTEIJN_INNER {
+        w
+    } else {
+        MARKESTEIJN_INNER
+    };
+    let ih = if h < MARKESTEIJN_INNER {
+        h
+    } else {
+        MARKESTEIJN_INNER
+    };
+    let tw = (iw + 2 * MARKESTEIJN_HALO) as u64;
+    let th = (ih + 2 * MARKESTEIJN_HALO) as u64;
+    // cfa (4) + ch (1) + g_dir (16) + e_dir (16) + rgb (12) + rgb2 (12) = 61 B/tile-px.
+    tw * th * 61
+}
+
+#[inline]
+fn median_small_f32(buf: &mut [f32]) -> f32 {
+    let n = buf.len();
+    for i in 1..n {
+        let key = buf[i];
+        let mut j = i;
+        while j > 0 && buf[j - 1].total_cmp(&key).is_gt() {
+            buf[j] = buf[j - 1];
+            j -= 1;
+        }
+        buf[j] = key;
+    }
+    if (n & 1) == 1 {
+        buf[n / 2]
+    } else {
+        0.5 * (buf[n / 2 - 1] + buf[n / 2])
+    }
+}
+
+#[inline]
+fn markesteijn_interp_chroma(
+    cfa: &[f32],
+    ch: &[u8],
+    rgb: &mut [[f32; 3]],
+    tw: usize,
+    th: usize,
+    margin: usize,
+) {
+    for ly in margin..th - margin {
+        for lx in margin..tw - margin {
+            let i = ly * tw + lx;
+            let ci = ch[i];
+            if ci == 255 {
+                continue;
+            }
+            let gc = rgb[i][1];
+            for target in [0u8, 2u8] {
+                if ci == target {
+                    rgb[i][target as usize] = cfa[i];
+                    continue;
+                }
+                let mut acc = 0.0f64;
+                let mut wsum = 0.0f64;
+                for dy in -3isize..=3 {
+                    let ny = (ly as isize + dy) as usize;
+                    let nrow = ny * tw;
+                    for dx in -3isize..=3 {
+                        let d2 = dx * dx + dy * dy;
+                        if d2 == 0 || d2 > 10 {
+                            continue;
+                        }
+                        let ni = nrow + (lx as isize + dx) as usize;
+                        if ch[ni] != target {
+                            continue;
+                        }
+                        let gn = f64::from(rgb[ni][1]);
+                        let cn = f64::from(cfa[ni]);
+                        let dg = (f64::from(gc) - gn).abs();
+                        let wt = 1.0 / ((d2 as f64) * (1.0e-4 + dg * dg + 0.02 * dg));
+                        acc += (gn - cn) * wt;
+                        wsum += wt;
+                    }
+                }
+                rgb[i][target as usize] = if wsum > 0.0 && acc.is_finite() {
+                    ((f64::from(gc) - acc / wsum).clamp(0.0, f64::from(DEMOSAIC_MAX_SAMPLE))) as f32
+                } else {
+                    gc
+                };
+            }
+        }
+    }
+}
+
+/// Clean-room tiled 3-pass Markesteijn-style (AHD) demosaicing for 6×6 X-Trans mosaics.
+///
+/// Strictly nested valid margins inside a `16`-pixel halo (`3 -> 4 -> 7 -> 9 -> 10 -> 13
+/// -> 14 -> 16`) make every output pixel independent of tile/band boundaries, guaranteeing
+/// bit-exact 1T and multi-band parallel parity.
+fn demosaic_xtrans_markesteijn_band(
+    plane: &[f32],
+    dims: (usize, usize),
+    xtrans: &XTransPattern,
+    y_range: (usize, usize),
+    budget: &ResourceBudget,
+    band: &mut [f32],
+) -> ImgResult<()> {
+    let (w, h) = dims;
+    let (y_start, y_end) = y_range;
+    if y_start >= y_end || w == 0 {
+        return Ok(());
+    }
+    let bh = y_end - y_start;
+    let max_tw = w.min(MARKESTEIJN_INNER) + 2 * MARKESTEIJN_HALO;
+    let max_th = bh.min(MARKESTEIJN_INNER) + 2 * MARKESTEIJN_HALO;
+    let cap = max_tw * max_th;
+
+    let mut cfa = try_alloc_vec_filled(cap, 0.0f32, budget)?;
+    let mut ch = try_alloc_vec_filled(cap, 255u8, budget)?;
+    let mut g_dir = try_alloc_vec_filled(cap, [0.0f32; 4], budget)?;
+    let mut e_dir = try_alloc_vec_filled(cap, [0.0f32; 4], budget)?;
+    let mut rgb = try_alloc_vec_filled(cap, [0.0f32; 3], budget)?;
+    let mut rgb2 = try_alloc_vec_filled(cap, [0.0f32; 3], budget)?;
+
+    let mut ty0 = y_start;
+    while ty0 < y_end {
+        let ih = (y_end - ty0).min(MARKESTEIJN_INNER);
+        let th = ih + 2 * MARKESTEIJN_HALO;
+        let mut tx0 = 0usize;
+        while tx0 < w {
+            let iw = (w - tx0).min(MARKESTEIJN_INNER);
+            let tw = iw + 2 * MARKESTEIJN_HALO;
+
+            // Load tile with explicit OOB sentinel (`ch = 255`) and sanitized samples.
+            for ly in 0..th {
+                let sy = ty0 as isize + ly as isize - MARKESTEIJN_HALO as isize;
+                let row = ly * tw;
+                if sy < 0 || sy >= h as isize {
+                    ch[row..row + tw].fill(255);
+                    cfa[row..row + tw].fill(0.0);
+                    continue;
+                }
+                let syu = sy as usize;
+                let src = &plane[syu * w..syu * w + w];
+                for lx in 0..tw {
+                    let sx = tx0 as isize + lx as isize - MARKESTEIJN_HALO as isize;
+                    if sx < 0 || sx >= w as isize {
+                        ch[row + lx] = 255;
+                        cfa[row + lx] = 0.0;
+                    } else {
+                        let sxu = sx as usize;
+                        ch[row + lx] = xtrans.channel_at(sxu as u32, syu as u32).rgb_index() as u8;
+                        cfa[row + lx] = sanitize_demosaic_f32(src[sxu]);
+                    }
+                }
+            }
+
+            // Pass 1a: 4-direction candidate green & gradient energy (valid 3..t-3).
+            for ly in 3..th - 3 {
+                for lx in 3..tw - 3 {
+                    let i = ly * tw + lx;
+                    let ci = ch[i];
+                    if ci == 255 {
+                        continue;
+                    }
+                    let c = cfa[i];
+                    if ci == 1 {
+                        g_dir[i] = [c; 4];
+                        let mut es = [-1.0f32; 4];
+                        for (d, &(dx, dy)) in MARKESTEIJN_DIRS.iter().enumerate() {
+                            let mut gm = None;
+                            let mut gp = None;
+                            for k in 1..=3isize {
+                                if gm.is_none() {
+                                    let ni = (ly as isize - k * dy) as usize * tw
+                                        + (lx as isize - k * dx) as usize;
+                                    if ch[ni] == 1 {
+                                        gm = Some((cfa[ni], k as f32));
+                                    }
+                                }
+                                if gp.is_none() {
+                                    let ni = (ly as isize + k * dy) as usize * tw
+                                        + (lx as isize + k * dx) as usize;
+                                    if ch[ni] == 1 {
+                                        gp = Some((cfa[ni], k as f32));
+                                    }
+                                }
+                            }
+                            if let (Some((vm, km)), Some((vp, kp))) = (gm, gp) {
+                                es[d] = (c - vm).abs() / km + (c - vp).abs() / kp;
+                            }
+                        }
+                        e_dir[i] = es;
+                        continue;
+                    }
+                    let mut gs = [c; 4];
+                    let mut es = [-1.0f32; 4];
+                    for (d, &(dx, dy)) in MARKESTEIJN_DIRS.iter().enumerate() {
+                        let mut gm = None;
+                        let mut gp = None;
+                        let mut cm = None;
+                        let mut cp = None;
+                        for k in 1..=3isize {
+                            let nm = (ly as isize - k * dy) as usize * tw
+                                + (lx as isize - k * dx) as usize;
+                            let np = (ly as isize + k * dy) as usize * tw
+                                + (lx as isize + k * dx) as usize;
+                            if gm.is_none() && ch[nm] == 1 {
+                                gm = Some((cfa[nm], k as f32));
+                            }
+                            if gp.is_none() && ch[np] == 1 {
+                                gp = Some((cfa[np], k as f32));
+                            }
+                            if cm.is_none() && ch[nm] == ci {
+                                cm = Some((cfa[nm], k as f32));
+                            }
+                            if cp.is_none() && ch[np] == ci {
+                                cp = Some((cfa[np], k as f32));
+                            }
+                        }
+                        match (gm, gp) {
+                            (Some((vm, km)), Some((vp, kp))) => {
+                                let span = km + kp;
+                                let mut est = (vm * kp + vp * km) / span;
+                                let mut grad = (vp - vm).abs() / (0.5 * span);
+                                if let (Some((cvm, ckm)), Some((cvp, ckp))) = (cm, cp) {
+                                    let c_lin = (cvm * ckp + cvp * ckm) / (ckm + ckp);
+                                    let lap = c - c_lin;
+                                    // Scale Laplacian by relative green/chroma span.
+                                    let scale = (span / (ckm + ckp)).min(1.0) * 0.5;
+                                    est += scale * lap;
+                                    grad += 0.5 * lap.abs() + 0.25 * (cvp - cvm).abs();
+                                }
+                                gs[d] = est.clamp(0.0, DEMOSAIC_MAX_SAMPLE);
+                                es[d] = grad * (0.75 + 0.125 * span);
+                            }
+                            (Some((v, k)), None) | (None, Some((v, k))) => {
+                                gs[d] = v;
+                                es[d] = 10.0 * k;
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    g_dir[i] = gs;
+                    e_dir[i] = es;
+                }
+            }
+
+            // Pass 1b: 3×3 neighborhood-smoothed directional green selection (valid 4..t-4).
+            for ly in 4..th - 4 {
+                for lx in 4..tw - 4 {
+                    let i = ly * tw + lx;
+                    let ci = ch[i];
+                    if ci == 255 {
+                        continue;
+                    }
+                    if ci == 1 {
+                        rgb[i][1] = cfa[i];
+                        continue;
+                    }
+                    let mut acc = 0.0f64;
+                    let mut wsum = 0.0f64;
+                    for d in 0..4 {
+                        if e_dir[i][d] < 0.0 {
+                            continue;
+                        }
+                        let mut esum = 2.0 * f64::from(e_dir[i][d]);
+                        let mut ecnt = 2.0f64;
+                        for dy in -1isize..=1 {
+                            for dx in -1isize..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let ni =
+                                    (ly as isize + dy) as usize * tw + (lx as isize + dx) as usize;
+                                if ch[ni] != 255 && e_dir[ni][d] >= 0.0 {
+                                    esum += f64::from(e_dir[ni][d]);
+                                    ecnt += 1.0;
+                                }
+                            }
+                        }
+                        let e = esum / ecnt;
+                        let wt = 1.0 / (1.0e-8 + e * e * (e * e + 1.0e-4));
+                        acc += f64::from(g_dir[i][d]) * wt;
+                        wsum += wt;
+                    }
+                    rgb[i][1] = if wsum > 0.0 && acc.is_finite() {
+                        (acc / wsum).clamp(0.0, f64::from(DEMOSAIC_MAX_SAMPLE)) as f32
+                    } else {
+                        cfa[i]
+                    };
+                }
+            }
+
+            // Pass 1c: initial edge-aware R/B chroma (valid 7..t-7).
+            markesteijn_interp_chroma(&cfa, &ch, &mut rgb, tw, th, 7);
+
+            // Pass 2a: chroma-guided 4-direction green + perceptual homogeneity (valid 9..t-9).
+            for ly in 9..th - 9 {
+                for lx in 9..tw - 9 {
+                    let i = ly * tw + lx;
+                    let ci = ch[i];
+                    if ci == 255 {
+                        continue;
+                    }
+                    let c = cfa[i];
+                    let p0 = rgb[i];
+                    if ci == 1 {
+                        g_dir[i] = [c; 4];
+                        let l0 = (0.2126 * p0[0] + 0.7152 * p0[1] + 0.0722 * p0[2]).sqrt();
+                        let cr0 = p0[0].sqrt() - p0[1].sqrt();
+                        let cb0 = p0[2].sqrt() - p0[1].sqrt();
+                        let mut es = [-1.0f32; 4];
+                        for (d, &(dx, dy)) in MARKESTEIJN_DIRS.iter().enumerate() {
+                            let nm = (ly as isize - dy) as usize * tw + (lx as isize - dx) as usize;
+                            let np = (ly as isize + dy) as usize * tw + (lx as isize + dx) as usize;
+                            if ch[nm] != 255 && ch[np] != 255 {
+                                let pm = rgb[nm];
+                                let pp = rgb[np];
+                                let lm = (0.2126 * pm[0] + 0.7152 * pm[1] + 0.0722 * pm[2]).sqrt();
+                                let lp = (0.2126 * pp[0] + 0.7152 * pp[1] + 0.0722 * pp[2]).sqrt();
+                                let dl = (l0 - lm).abs() + (l0 - lp).abs();
+                                let dc = (cr0 - (pm[0].sqrt() - pm[1].sqrt())).abs()
+                                    + (cr0 - (pp[0].sqrt() - pp[1].sqrt())).abs()
+                                    + (cb0 - (pm[2].sqrt() - pm[1].sqrt())).abs()
+                                    + (cb0 - (pp[2].sqrt() - pp[1].sqrt())).abs();
+                                es[d] = dl + 1.5 * dc;
+                            }
+                        }
+                        e_dir[i] = es;
+                        continue;
+                    }
+                    let cidx = ci as usize;
+                    let mut gs = [p0[1]; 4];
+                    let mut es = [-1.0f32; 4];
+                    for (d, &(dx, dy)) in MARKESTEIJN_DIRS.iter().enumerate() {
+                        let nm = (ly as isize - dy) as usize * tw + (lx as isize - dx) as usize;
+                        let np = (ly as isize + dy) as usize * tw + (lx as isize + dx) as usize;
+                        if ch[nm] == 255 || ch[np] == 255 {
+                            continue;
+                        }
+                        let pm = rgb[nm];
+                        let pp = rgb[np];
+                        let nm2 =
+                            (ly as isize - 2 * dy) as usize * tw + (lx as isize - 2 * dx) as usize;
+                        let np2 =
+                            (ly as isize + 2 * dy) as usize * tw + (lx as isize + 2 * dx) as usize;
+                        let dm = pm[1] - pm[cidx];
+                        let dp = pp[1] - pp[cidx];
+                        let gm_w = 1.0e-4
+                            + (c - pm[cidx]).abs()
+                            + if ch[nm2] != 255 {
+                                (pm[1] - rgb[nm2][1]).abs()
+                            } else {
+                                0.0
+                            };
+                        let gp_w = 1.0e-4
+                            + (c - pp[cidx]).abs()
+                            + if ch[np2] != 255 {
+                                (pp[1] - rgb[np2][1]).abs()
+                            } else {
+                                0.0
+                            };
+                        let t = safe_disc_f32(gm_w, gp_w);
+                        let g_est = (c + dm + (dp - dm) * t).clamp(0.0, DEMOSAIC_MAX_SAMPLE);
+                        let sg = g_est.sqrt();
+                        let sc = c.sqrt();
+                        let sgm = pm[1].sqrt();
+                        let sgp = pp[1].sqrt();
+                        let dl = (sg - sgm).abs() + (sg - sgp).abs();
+                        let dc = ((sc - sg) - (pm[cidx].sqrt() - sgm)).abs()
+                            + ((sc - sg) - (pp[cidx].sqrt() - sgp)).abs();
+                        gs[d] = g_est;
+                        es[d] = dl + 2.0 * dc;
+                    }
+                    g_dir[i] = gs;
+                    e_dir[i] = es;
+                }
+            }
+
+            // Pass 2b: 3×3 AHD perceptual homogeneity vote for refined green (valid 10..t-10).
+            for ly in 10..th - 10 {
+                for lx in 10..tw - 10 {
+                    let i = ly * tw + lx;
+                    let ci = ch[i];
+                    if ci == 255 {
+                        continue;
+                    }
+                    if ci == 1 {
+                        rgb2[i][1] = cfa[i];
+                        continue;
+                    }
+                    let mut acc = 0.0f64;
+                    let mut wsum = 0.0f64;
+                    for d in 0..4 {
+                        if e_dir[i][d] < 0.0 {
+                            continue;
+                        }
+                        let mut esum = 2.0 * f64::from(e_dir[i][d]);
+                        let mut ecnt = 2.0f64;
+                        for dy in -1isize..=1 {
+                            for dx in -1isize..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let ni =
+                                    (ly as isize + dy) as usize * tw + (lx as isize + dx) as usize;
+                                if ch[ni] != 255 && e_dir[ni][d] >= 0.0 {
+                                    esum += f64::from(e_dir[ni][d]);
+                                    ecnt += 1.0;
+                                }
+                            }
+                        }
+                        let e = esum / ecnt;
+                        let wt = 1.0 / (1.0e-8 + e * e * (e * e + 1.0e-4));
+                        acc += f64::from(g_dir[i][d]) * wt;
+                        wsum += wt;
+                    }
+                    rgb2[i][1] = if wsum > 0.0 && acc.is_finite() {
+                        (acc / wsum).clamp(0.0, f64::from(DEMOSAIC_MAX_SAMPLE)) as f32
+                    } else {
+                        rgb[i][1]
+                    };
+                }
+            }
+
+            // Pass 2c: re-interpolate R/B chroma guided by refined `g2` (valid 13..t-13).
+            markesteijn_interp_chroma(&cfa, &ch, &mut rgb2, tw, th, 13);
+
+            // Pass 3a: iterative color-difference green polish at R/B sites (valid 14..t-14).
+            for ly in 14..th - 14 {
+                for lx in 14..tw - 14 {
+                    let i = ly * tw + lx;
+                    let ci = ch[i];
+                    if ci == 255 {
+                        continue;
+                    }
+                    let mut p = rgb2[i];
+                    if ci != 1 {
+                        let cidx = ci as usize;
+                        let mut acc = 0.0f64;
+                        let mut wsum = 0.0f64;
+                        for dy in -1isize..=1 {
+                            for dx in -1isize..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let ni =
+                                    (ly as isize + dy) as usize * tw + (lx as isize + dx) as usize;
+                                if ch[ni] == 1 {
+                                    let pn = rgb2[ni];
+                                    let dg = f64::from((p[1] - pn[1]).abs());
+                                    let dc = f64::from((p[cidx] - pn[cidx]).abs());
+                                    let wt = 1.0 / (1.0e-4 + dg * dg + dc * dc);
+                                    acc += f64::from(pn[1] - pn[cidx]) * wt;
+                                    wsum += wt;
+                                }
+                            }
+                        }
+                        if wsum > 0.0 && acc.is_finite() {
+                            let g_ref = (f64::from(cfa[i]) + acc / wsum)
+                                .clamp(0.0, f64::from(DEMOSAIC_MAX_SAMPLE))
+                                as f32;
+                            p[1] = 0.5 * (p[1] + g_ref);
+                        }
+                    }
+                    rgb[i] = p;
+                }
+            }
+
+            // Pass 3b: 3×3 median false-color suppression on (R - G, B - G), preserving
+            // each pixel's native sensor sample (valid 16..t-16).
+            let mut dr_buf = [0.0f32; 9];
+            let mut db_buf = [0.0f32; 9];
+            for oy in 0..ih {
+                let ly = oy + MARKESTEIJN_HALO;
+                let band_row = ((ty0 - y_start + oy) * w + tx0) * 4;
+                for ox in 0..iw {
+                    let lx = ox + MARKESTEIJN_HALO;
+                    let i = ly * tw + lx;
+                    let ci = ch[i];
+                    let p = rgb[i];
+                    let mut n = 0usize;
+                    for dy in -1isize..=1 {
+                        let nrow = (ly as isize + dy) as usize * tw;
+                        for dx in -1isize..=1 {
+                            let ni = nrow + (lx as isize + dx) as usize;
+                            if ch[ni] != 255 {
+                                let pn = rgb[ni];
+                                dr_buf[n] = pn[0] - pn[1];
+                                db_buf[n] = pn[2] - pn[1];
+                                n += 1;
+                            }
+                        }
+                    }
+                    let (r, g, b) = if n >= 3 {
+                        let mr = median_small_f32(&mut dr_buf[..n]);
+                        let mb = median_small_f32(&mut db_buf[..n]);
+                        match ci {
+                            0 => {
+                                let g_m = (p[0] - mr).clamp(0.0, DEMOSAIC_MAX_SAMPLE);
+                                let g_out = 0.5 * (p[1] + g_m);
+                                let b_out = (g_out + mb).clamp(0.0, DEMOSAIC_MAX_SAMPLE);
+                                (cfa[i], g_out, b_out)
+                            }
+                            2 => {
+                                let g_m = (p[2] - mb).clamp(0.0, DEMOSAIC_MAX_SAMPLE);
+                                let g_out = 0.5 * (p[1] + g_m);
+                                let r_out = (g_out + mr).clamp(0.0, DEMOSAIC_MAX_SAMPLE);
+                                (r_out, g_out, cfa[i])
+                            }
+                            _ => (
+                                (cfa[i] + mr).clamp(0.0, DEMOSAIC_MAX_SAMPLE),
+                                cfa[i],
+                                (cfa[i] + mb).clamp(0.0, DEMOSAIC_MAX_SAMPLE),
+                            ),
+                        }
+                    } else {
+                        (p[0], p[1], p[2])
+                    };
+                    let o = band_row + ox * 4;
+                    band[o] = r;
+                    band[o + 1] = g;
+                    band[o + 2] = b;
+                    band[o + 3] = 1.0;
+                }
+            }
+
+            tx0 += MARKESTEIJN_INNER;
+        }
+        ty0 += MARKESTEIJN_INNER;
+    }
+    Ok(())
 }
 
 fn demosaic_xtrans_directional(

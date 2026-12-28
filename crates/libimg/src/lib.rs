@@ -141,7 +141,7 @@
 //!
 //! - [`core`] (`libimg-core`): [`ImageSpec`], [`PixelFormat`], [`ColorInfo`], [`ResourceBudget`], [`ImgError`], [`CodecRegistry`], [`OpRegistry`]
 //! - [`io`] (`libimg-io`): [`ByteSource`], [`SliceSource`], [`MemorySource`], [`StreamSource`], `FileSource` (non-`wasm32`), [`MeteredSource`], [`IoMeter`], [`RangeCoalescer`], [`SafeCursor`], [`CycleGuard`]
-//! - [`codec`] (`libimg-codec`): `B1–B10` preflight, 18 built-in codec families (`PNG`, `JPEG`, `PNM`/`PAM`, `QOI`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `DNG`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`, `farbfeld`, `DDS`, `PSD`/`PSB` decode-only, camera `RAW` & packed Bayer), [`RowDecoder`], [`StreamSink`]
+//! - [`codec`] (`libimg-codec`): `B1–B10` preflight, 19 built-in codec families (`PNG`, `JPEG`, `PNM`/`PAM`, `QOI`, `TIFF`, `WebP`, `OpenEXR`, `GIF`, `DNG`, `BMP`, `TGA`, `HDR`, `ICO`, `AVIF`, `farbfeld`, `DDS`, `PSD`/`PSB` decode-only, `JXL` Modular lossless behind `feature = "jxl"`, camera `RAW` & packed Bayer), [`RowDecoder`], [`StreamSink`]
 //! - [`raw`] (`libimg-raw`): Bayer/X-Trans RAW unpacking, camera TOML profiles, DNG 1.4/1.7 read/write, DNG `OpcodeList1/2/3`, dual-illuminant DCP/LCP, vendor camera RAW (`CR2`/`CR3`/`NEF`/`ARW`/`ORF`/`RW2`/`RAF`) decoding, demosaicing (incl. RCD and X-Trans 6×6), and SmartRAW ISP
 //! - [`ops`] (`libimg-ops`): [`Op`], [`SpatialOp`], [`BorderMode`], [`Lut1D`], [`PorterDuff`], [`OpKind`]
 //! - [`ir`] (`libimg-ir`): 4-state `64×64` sparse [`Mask`], mask algebra, [`OpChain`], [`CompiledOpChain`], [`DagGraph`], [`DagPlan`]
@@ -262,6 +262,8 @@ pub use libimg_codec::{decode_dng, develop_dng, encode_dng};
 pub use libimg_codec::{decode_farbfeld, encode_farbfeld};
 #[cfg(feature = "hdr")]
 pub use libimg_codec::{decode_hdr, encode_hdr};
+#[cfg(feature = "jxl")]
+pub use libimg_codec::{decode_jxl, encode_jxl, encode_jxl_with_budget};
 #[cfg(feature = "png")]
 pub use libimg_codec::{decode_png, decode_png_frames, encode_png, encode_png_frames};
 #[cfg(feature = "qoi")]
@@ -496,8 +498,9 @@ fn to_gpu_xtrans_pattern(
 /// optional `[0, 1]` output clamping.
 ///
 /// Returns [`ImgError::UnsupportedFeature`] (never silently falling back to CPU)
-/// for `DemosaicAlgorithm::Rcd`, `DemosaicAlgorithm::XTransDirectional`,
-/// `SmartRawOptions::dcp_profile`, or a non-identity `SmartRawOptions::lens_profile`.
+/// for `DemosaicAlgorithm::{Rcd, Amaze, DualRcdAmaze, XTransDirectional, XTransMarkesteijn}`,
+/// `HighlightRecoveryMode::Guided`, `SmartRawOptions::dcp_profile`, a non-identity
+/// `SmartRawOptions::lens_profile`, or active `SmartRawOptions::{hot_pixel, defringe}`.
 #[cfg(feature = "wgpu")]
 pub fn build_smartraw_gpu_graph(
     pattern: CfaPattern,
@@ -519,6 +522,18 @@ pub fn build_smartraw_gpu_graph(
     if sr.lens_profile.as_deref().is_some_and(|l| !l.is_identity()) {
         return Err(ImgError::unsupported(
             "GPU SmartRAW graph does not support non-identity SmartRawOptions::lens_profile",
+            None,
+        ));
+    }
+    if !sr.hot_pixel.is_off() {
+        return Err(ImgError::unsupported(
+            "GPU SmartRAW graph does not support SmartRawOptions::hot_pixel",
+            None,
+        ));
+    }
+    if !sr.defringe.is_off() {
+        return Err(ImgError::unsupported(
+            "GPU SmartRAW graph does not support SmartRawOptions::defringe",
             None,
         ));
     }
@@ -574,7 +589,11 @@ pub fn build_smartraw_gpu_graph(
                 wb_gains,
             });
         }
-        DemosaicAlgorithm::Rcd | DemosaicAlgorithm::XTransDirectional => {
+        DemosaicAlgorithm::Rcd
+        | DemosaicAlgorithm::Amaze
+        | DemosaicAlgorithm::DualRcdAmaze
+        | DemosaicAlgorithm::XTransDirectional
+        | DemosaicAlgorithm::XTransMarkesteijn => {
             return Err(ImgError::unsupported(
                 format!(
                     "GPU SmartRAW graph does not support DemosaicAlgorithm::{:?}",
@@ -591,6 +610,12 @@ pub fn build_smartraw_gpu_graph(
             HighlightRecoveryMode::Clip => Some(GpuHighlightRecoveryMode::Clip),
             HighlightRecoveryMode::ColorRatio => Some(GpuHighlightRecoveryMode::ColorRatio),
             HighlightRecoveryMode::Lch => Some(GpuHighlightRecoveryMode::Lch),
+            HighlightRecoveryMode::Guided => {
+                return Err(ImgError::unsupported(
+                    "GPU SmartRAW graph does not support HighlightRecoveryMode::Guided",
+                    None,
+                ));
+            }
         };
         if let Some(mode) = mode {
             graph.highlight_recover(GpuHighlightRecoverParams {

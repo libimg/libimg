@@ -13,7 +13,10 @@ use libimg_core::{
 #[test]
 fn format_descriptors_invariants_and_lookups() {
     assert_eq!(FORMAT_DESCRIPTORS, CodecFormat::all_descriptors());
-    assert_eq!(FORMAT_DESCRIPTORS.len(), 18);
+    assert_eq!(
+        FORMAT_DESCRIPTORS.len(),
+        if cfg!(feature = "jxl") { 19 } else { 18 }
+    );
     assert_eq!(CodecFormat::all().len(), FORMAT_DESCRIPTORS.len());
 
     let mut reg = CodecRegistry::new();
@@ -139,6 +142,8 @@ fn capabilities_and_encode_pixel_policy_contracts() {
             CodecFormat::Png,
             CodecFormat::Tiff,
             CodecFormat::Farbfeld,
+            #[cfg(feature = "jxl")]
+            CodecFormat::Jxl,
         ]
     );
 

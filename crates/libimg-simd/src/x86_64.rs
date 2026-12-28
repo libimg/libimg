@@ -12565,3 +12565,547 @@ pub(crate) mod raw_kernels {
         n
     }
 }
+
+pub(crate) mod demosaic_kernels {
+    use core::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn abs_pd(v: __m256d) -> __m256d {
+        let mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MAX));
+        _mm256_and_pd(v, mask)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn abs_ps(v: __m256) -> __m256 {
+        let mask = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+        _mm256_and_ps(v, mask)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn safe_disc_pd(a: __m256d, b: __m256d) -> __m256d {
+        let sum = _mm256_add_pd(a, b);
+        let gt = _mm256_cmp_pd(sum, _mm256_set1_pd(1e-12), _CMP_GT_OQ);
+        let le = _mm256_cmp_pd(sum, _mm256_set1_pd(f64::MAX), _CMP_LE_OQ);
+        let ok = _mm256_and_pd(gt, le);
+        let q = _mm256_div_pd(a, sum);
+        let zero = _mm256_setzero_pd();
+        let one = _mm256_set1_pd(1.0);
+        let q = _mm256_blendv_pd(q, zero, _mm256_cmp_pd(q, zero, _CMP_LT_OQ));
+        let q = _mm256_blendv_pd(q, one, _mm256_cmp_pd(q, one, _CMP_GT_OQ));
+        _mm256_blendv_pd(_mm256_set1_pd(0.5), q, ok)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn safe_disc_ps(a: __m256, b: __m256) -> __m256 {
+        let sum = _mm256_add_ps(a, b);
+        let gt = _mm256_cmp_ps(sum, _mm256_set1_ps(1.0e-12), _CMP_GT_OQ);
+        let le = _mm256_cmp_ps(sum, _mm256_set1_ps(f32::MAX), _CMP_LE_OQ);
+        let ok = _mm256_and_ps(gt, le);
+        let q = _mm256_div_ps(a, sum);
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let q = _mm256_blendv_ps(q, zero, _mm256_cmp_ps(q, zero, _CMP_LT_OQ));
+        let q = _mm256_blendv_ps(q, one, _mm256_cmp_ps(q, one, _CMP_GT_OQ));
+        _mm256_blendv_ps(_mm256_set1_ps(0.5), q, ok)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn green_ratio_pd(g_n: __m256d, c: __m256d, c_2: __m256d) -> __m256d {
+        let eps = _mm256_set1_pd(1e-5);
+        let two = _mm256_set1_pd(2.0);
+        let two_eps = _mm256_set1_pd(2.0 * 1e-5);
+        let eq = _mm256_cmp_pd(c, c_2, _CMP_EQ_OQ);
+        let num = _mm256_mul_pd(two, _mm256_add_pd(c, eps));
+        let den = _mm256_add_pd(_mm256_add_pd(c, c_2), two_eps);
+        let est = _mm256_mul_pd(g_n, _mm256_div_pd(num, den));
+        _mm256_blendv_pd(est, g_n, eq)
+    }
+
+    /// # Safety
+    /// `ptr[0..8]` must be valid for unaligned `f32` reads; returns `(even, odd)` as `f64x4`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_even_odd_pd(ptr: *const f32) -> (__m256d, __m256d) {
+        // SAFETY: Caller guarantees `ptr[0..8]` is valid for reads.
+        let (lo, hi) = unsafe { (_mm_loadu_ps(ptr), _mm_loadu_ps(ptr.add(4))) };
+        let ev = _mm_shuffle_ps(lo, hi, 0b10_00_10_00);
+        let od = _mm_shuffle_ps(lo, hi, 0b11_01_11_01);
+        (_mm256_cvtps_pd(ev), _mm256_cvtps_pd(od))
+    }
+
+    /// # Safety
+    /// `ptr[0..7]` must be valid for `f32` reads; loads indices `0, 2, 4, 6` as `f64x4`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_stride2_pd(ptr: *const f32) -> __m256d {
+        // SAFETY: Caller guarantees `ptr[0..7]` is valid for reads.
+        let (lo, v4, v6) = unsafe { (_mm_loadu_ps(ptr), *ptr.add(4), *ptr.add(6)) };
+        let hi = _mm_set_ps(0.0, v6, 0.0, v4);
+        _mm256_cvtps_pd(_mm_shuffle_ps(lo, hi, 0b10_00_10_00))
+    }
+
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn bayer_rcd_vh_dir_row_f32(rows: [&[f32]; 5], out: &mut [f32]) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = out.len().min(min_row.saturating_sub(4));
+        let [rm2, rm1, r0, rp1, rp2] = rows;
+        let two = _mm256_set1_pd(2.0);
+        let half = _mm256_set1_pd(0.5);
+        let k16 = _mm256_set1_pd(0.0625);
+        let zero = _mm256_setzero_pd();
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n <= min_row - 4`, so offsets `i..i+8` fit in every row
+            // and `i..i+4` fits in `out`.
+            let (c, n1, s1, w1, e1, n2, s2, w2, e2, nw, ne, sw, se) = unsafe {
+                let p0 = r0.as_ptr().add(i);
+                let pm1 = rm1.as_ptr().add(i);
+                let pp1 = rp1.as_ptr().add(i);
+                (
+                    _mm256_cvtps_pd(_mm_loadu_ps(p0.add(2))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(pm1.add(2))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(pp1.add(2))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(p0.add(1))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(p0.add(3))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(rm2.as_ptr().add(i + 2))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(rp2.as_ptr().add(i + 2))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(p0)),
+                    _mm256_cvtps_pd(_mm_loadu_ps(p0.add(4))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(pm1.add(1))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(pm1.add(3))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(pp1.add(1))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(pp1.add(3))),
+                )
+            };
+            let c2 = _mm256_mul_pd(two, c);
+            let v_diff = _mm256_add_pd(
+                _mm256_add_pd(
+                    abs_pd(_mm256_sub_pd(n1, s1)),
+                    abs_pd(_mm256_sub_pd(_mm256_sub_pd(c2, n2), s2)),
+                ),
+                _mm256_mul_pd(
+                    half,
+                    _mm256_add_pd(abs_pd(_mm256_sub_pd(nw, sw)), abs_pd(_mm256_sub_pd(ne, se))),
+                ),
+            );
+            let h_diff = _mm256_add_pd(
+                _mm256_add_pd(
+                    abs_pd(_mm256_sub_pd(w1, e1)),
+                    abs_pd(_mm256_sub_pd(_mm256_sub_pd(c2, w2), e2)),
+                ),
+                _mm256_mul_pd(
+                    half,
+                    _mm256_add_pd(abs_pd(_mm256_sub_pd(nw, ne)), abs_pd(_mm256_sub_pd(sw, se))),
+                ),
+            );
+            let v_x = abs_pd(_mm256_sub_pd(c, _mm256_mul_pd(half, _mm256_add_pd(n1, s1))));
+            let h_x = abs_pd(_mm256_sub_pd(c, _mm256_mul_pd(half, _mm256_add_pd(w1, e1))));
+            let dv = _mm256_sub_pd(v_x, h_x);
+            let dh = _mm256_sub_pd(h_x, v_x);
+            let v_tie = _mm256_blendv_pd(zero, dv, _mm256_cmp_pd(dv, zero, _CMP_GT_OQ));
+            let h_tie = _mm256_blendv_pd(zero, dh, _mm256_cmp_pd(dh, zero, _CMP_GT_OQ));
+            let v_stat = _mm256_add_pd(
+                _mm256_mul_pd(v_diff, v_diff),
+                _mm256_mul_pd(_mm256_mul_pd(k16, v_tie), v_tie),
+            );
+            let h_stat = _mm256_add_pd(
+                _mm256_mul_pd(h_diff, h_diff),
+                _mm256_mul_pd(_mm256_mul_pd(k16, h_tie), h_tie),
+            );
+            let res = _mm256_cvtpd_ps(safe_disc_pd(v_stat, h_stat));
+            // SAFETY: `i + 4 <= n <= out.len()`.
+            unsafe { _mm_storeu_ps(out.as_mut_ptr().add(i), res) };
+            i += 4;
+        }
+        if i < n {
+            crate::scalar::bayer_rcd_vh_dir_row_f32(
+                [&rm2[i..], &rm1[i..], &r0[i..], &rp1[i..], &rp2[i..]],
+                &mut out[i..n],
+            );
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn bayer_rcd_green_row_f32(
+        rows: [&[f32]; 7],
+        vh_rows: [&[f32]; 3],
+        out: &mut [f32],
+    ) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let min_vh = vh_rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = out
+            .len()
+            .min(min_row.saturating_sub(5) / 2)
+            .min(min_vh.saturating_sub(1) / 2);
+        let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+        let [vm1, v0, vp1] = vh_rows;
+        let eps = _mm256_set1_pd(1e-5);
+        let half = _mm256_set1_pd(0.5);
+        let eighth = _mm256_set1_pd(0.125);
+        let zero = _mm256_setzero_pd();
+        let fmax = _mm256_set1_pd(f64::from(f32::MAX));
+        let dmax = _mm256_set1_pd(f64::MAX);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let b = 2 * i;
+            // SAFETY: `i + 4 <= n` implies `b + 13 <= min_row` and `b + 9 <= min_vh`.
+            // All `load_even_odd_pd` reads cover `8` floats (`<= b + 12` / `b + 8`) and
+            // `load_stride2_pd` reads cover `7` floats (`<= b + 13` / `b + 9`).
+            let (
+                g_w3,
+                c_w2,
+                g_w,
+                c,
+                g_e,
+                c_e2,
+                g_e3,
+                g_n,
+                g_s,
+                c_n2,
+                c_s2,
+                g_n3,
+                g_s3,
+                vh_w,
+                vh_c,
+                vh_e,
+                vh_n,
+                vh_s,
+            ) = unsafe {
+                let p0 = r0.as_ptr().add(b);
+                let (gw3, cw2) = load_even_odd_pd(p0);
+                let (gw, cc) = load_even_odd_pd(p0.add(2));
+                let (ge, ce2) = load_even_odd_pd(p0.add(4));
+                let ge3 = load_stride2_pd(p0.add(6));
+                let pv0 = v0.as_ptr().add(b);
+                let (vw, vc) = load_even_odd_pd(pv0);
+                let ve = load_stride2_pd(pv0.add(2));
+                (
+                    gw3,
+                    cw2,
+                    gw,
+                    cc,
+                    ge,
+                    ce2,
+                    ge3,
+                    load_stride2_pd(rm1.as_ptr().add(b + 3)),
+                    load_stride2_pd(rp1.as_ptr().add(b + 3)),
+                    load_stride2_pd(rm2.as_ptr().add(b + 3)),
+                    load_stride2_pd(rp2.as_ptr().add(b + 3)),
+                    load_stride2_pd(rm3.as_ptr().add(b + 3)),
+                    load_stride2_pd(rp3.as_ptr().add(b + 3)),
+                    vw,
+                    vc,
+                    ve,
+                    load_stride2_pd(vm1.as_ptr().add(b + 1)),
+                    load_stride2_pd(vp1.as_ptr().add(b + 1)),
+                )
+            };
+            let ns_mid = _mm256_mul_pd(half, abs_pd(_mm256_sub_pd(g_n, g_s)));
+            let we_mid = _mm256_mul_pd(half, abs_pd(_mm256_sub_pd(g_w, g_e)));
+            let n_grad = _mm256_add_pd(
+                _mm256_add_pd(
+                    _mm256_add_pd(eps, abs_pd(_mm256_sub_pd(c, c_n2))),
+                    abs_pd(_mm256_sub_pd(g_n, g_n3)),
+                ),
+                ns_mid,
+            );
+            let s_grad = _mm256_add_pd(
+                _mm256_add_pd(
+                    _mm256_add_pd(eps, abs_pd(_mm256_sub_pd(c, c_s2))),
+                    abs_pd(_mm256_sub_pd(g_s, g_s3)),
+                ),
+                ns_mid,
+            );
+            let w_grad = _mm256_add_pd(
+                _mm256_add_pd(
+                    _mm256_add_pd(eps, abs_pd(_mm256_sub_pd(c, c_w2))),
+                    abs_pd(_mm256_sub_pd(g_w, g_w3)),
+                ),
+                we_mid,
+            );
+            let e_grad = _mm256_add_pd(
+                _mm256_add_pd(
+                    _mm256_add_pd(eps, abs_pd(_mm256_sub_pd(c, c_e2))),
+                    abs_pd(_mm256_sub_pd(g_e, g_e3)),
+                ),
+                we_mid,
+            );
+            let n_est = green_ratio_pd(g_n, c, c_n2);
+            let s_est = green_ratio_pd(g_s, c, c_s2);
+            let w_est = green_ratio_pd(g_w, c, c_w2);
+            let e_est = green_ratio_pd(g_e, c, c_e2);
+            let v_est = _mm256_add_pd(
+                n_est,
+                _mm256_mul_pd(_mm256_sub_pd(s_est, n_est), safe_disc_pd(n_grad, s_grad)),
+            );
+            let h_est = _mm256_add_pd(
+                w_est,
+                _mm256_mul_pd(_mm256_sub_pd(e_est, w_est), safe_disc_pd(w_grad, e_grad)),
+            );
+            let vh_sum = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vh_n, vh_s), vh_w), vh_e);
+            let vh = _mm256_add_pd(_mm256_mul_pd(half, vh_c), _mm256_mul_pd(eighth, vh_sum));
+            let g = _mm256_add_pd(v_est, _mm256_mul_pd(_mm256_sub_pd(h_est, v_est), vh));
+            let fin = _mm256_cmp_pd(abs_pd(g), dmax, _CMP_LE_OQ);
+            let gc = _mm256_blendv_pd(g, zero, _mm256_cmp_pd(g, zero, _CMP_LT_OQ));
+            let gc = _mm256_blendv_pd(gc, fmax, _mm256_cmp_pd(gc, fmax, _CMP_GT_OQ));
+            let res = _mm256_cvtpd_ps(_mm256_blendv_pd(zero, gc, fin));
+            // SAFETY: `i + 4 <= n <= out.len()`.
+            unsafe { _mm_storeu_ps(out.as_mut_ptr().add(i), res) };
+            i += 4;
+        }
+        if i < n {
+            let b = 2 * i;
+            crate::scalar::bayer_rcd_green_row_f32(
+                [
+                    &rm3[b..],
+                    &rm2[b..],
+                    &rm1[b..],
+                    &r0[b..],
+                    &rp1[b..],
+                    &rp2[b..],
+                    &rp3[b..],
+                ],
+                [&vm1[b..], &v0[b..], &vp1[b..]],
+                &mut out[i..n],
+            );
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn bayer_amaze_hv_row_f32(
+        rows: [&[f32]; 7],
+        first_is_chroma: bool,
+        cd_h: &mut [f32],
+        cd_v: &mut [f32],
+        dh: &mut [f32],
+        dv: &mut [f32],
+    ) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = cd_h
+            .len()
+            .min(cd_v.len())
+            .min(dh.len())
+            .min(dv.len())
+            .min(min_row.saturating_sub(6));
+        let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+        let eps = _mm256_set1_ps(1.0e-5);
+        let half = _mm256_set1_ps(0.5);
+        let (s0, s1) = if first_is_chroma {
+            (1.0f32, -1.0f32)
+        } else {
+            (-1.0f32, 1.0f32)
+        };
+        let sign = _mm256_setr_ps(s0, s1, s0, s1, s0, s1, s0, s1);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n <= min_row - 6`, so offsets `i..i+14` fit in every row.
+            let (w3, w2, w1, c, e1, e2, e3, n3, n2, n1, s1v, s2, s3) = unsafe {
+                let p0 = r0.as_ptr().add(i);
+                (
+                    _mm256_loadu_ps(p0),
+                    _mm256_loadu_ps(p0.add(1)),
+                    _mm256_loadu_ps(p0.add(2)),
+                    _mm256_loadu_ps(p0.add(3)),
+                    _mm256_loadu_ps(p0.add(4)),
+                    _mm256_loadu_ps(p0.add(5)),
+                    _mm256_loadu_ps(p0.add(6)),
+                    _mm256_loadu_ps(rm3.as_ptr().add(i + 3)),
+                    _mm256_loadu_ps(rm2.as_ptr().add(i + 3)),
+                    _mm256_loadu_ps(rm1.as_ptr().add(i + 3)),
+                    _mm256_loadu_ps(rp1.as_ptr().add(i + 3)),
+                    _mm256_loadu_ps(rp2.as_ptr().add(i + 3)),
+                    _mm256_loadu_ps(rp3.as_ptr().add(i + 3)),
+                )
+            };
+            let we_abs = abs_ps(_mm256_sub_ps(w1, e1));
+            let we_mid = _mm256_mul_ps(half, we_abs);
+            let cw2 = _mm256_sub_ps(c, w2);
+            let ce2 = _mm256_sub_ps(c, e2);
+            let gw = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(eps, abs_ps(cw2)),
+                    abs_ps(_mm256_sub_ps(w1, w3)),
+                ),
+                we_mid,
+            );
+            let ge = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(eps, abs_ps(ce2)),
+                    abs_ps(_mm256_sub_ps(e1, e3)),
+                ),
+                we_mid,
+            );
+            let t_h = safe_disc_ps(gw, ge);
+            let est_w = _mm256_add_ps(w1, _mm256_mul_ps(half, cw2));
+            let est_e = _mm256_add_ps(e1, _mm256_mul_ps(half, ce2));
+            let ha_h = _mm256_add_ps(est_w, _mm256_mul_ps(_mm256_sub_ps(est_e, est_w), t_h));
+            let out_cd_h = _mm256_mul_ps(sign, _mm256_sub_ps(ha_h, c));
+            let out_dh = _mm256_add_ps(
+                we_abs,
+                abs_ps(_mm256_sub_ps(c, _mm256_mul_ps(half, _mm256_add_ps(w2, e2)))),
+            );
+
+            let ns_abs = abs_ps(_mm256_sub_ps(n1, s1v));
+            let ns_mid = _mm256_mul_ps(half, ns_abs);
+            let cn2 = _mm256_sub_ps(c, n2);
+            let cs2 = _mm256_sub_ps(c, s2);
+            let gn = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(eps, abs_ps(cn2)),
+                    abs_ps(_mm256_sub_ps(n1, n3)),
+                ),
+                ns_mid,
+            );
+            let gs = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(eps, abs_ps(cs2)),
+                    abs_ps(_mm256_sub_ps(s1v, s3)),
+                ),
+                ns_mid,
+            );
+            let t_v = safe_disc_ps(gn, gs);
+            let est_n = _mm256_add_ps(n1, _mm256_mul_ps(half, cn2));
+            let est_s = _mm256_add_ps(s1v, _mm256_mul_ps(half, cs2));
+            let ha_v = _mm256_add_ps(est_n, _mm256_mul_ps(_mm256_sub_ps(est_s, est_n), t_v));
+            let out_cd_v = _mm256_mul_ps(sign, _mm256_sub_ps(ha_v, c));
+            let out_dv = _mm256_add_ps(
+                ns_abs,
+                abs_ps(_mm256_sub_ps(c, _mm256_mul_ps(half, _mm256_add_ps(n2, s2)))),
+            );
+            // SAFETY: `i + 8 <= n` fits in all four output slices.
+            unsafe {
+                _mm256_storeu_ps(cd_h.as_mut_ptr().add(i), out_cd_h);
+                _mm256_storeu_ps(cd_v.as_mut_ptr().add(i), out_cd_v);
+                _mm256_storeu_ps(dh.as_mut_ptr().add(i), out_dh);
+                _mm256_storeu_ps(dv.as_mut_ptr().add(i), out_dv);
+            }
+            i += 8;
+        }
+        if i < n {
+            crate::scalar::bayer_amaze_hv_row_f32(
+                [
+                    &rm3[i..],
+                    &rm2[i..],
+                    &rm1[i..],
+                    &r0[i..],
+                    &rp1[i..],
+                    &rp2[i..],
+                    &rp3[i..],
+                ],
+                first_is_chroma,
+                &mut cd_h[i..n],
+                &mut cd_v[i..n],
+                &mut dh[i..n],
+                &mut dv[i..n],
+            );
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn bayer_amaze_var_row_f32(
+        cd_h_row: &[f32],
+        cd_v_rows: [&[f32]; 5],
+        eh: &mut [f32],
+        ev: &mut [f32],
+        mu_h: &mut [f32],
+        mu_v: &mut [f32],
+    ) {
+        let min_v = cd_v_rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = eh
+            .len()
+            .min(ev.len())
+            .min(mu_h.len())
+            .min(mu_v.len())
+            .min(cd_h_row.len().saturating_sub(4))
+            .min(min_v);
+        let [vm2, vm1, v0, vp1, vp2] = cd_v_rows;
+        let k1 = _mm256_set1_ps(0.0625);
+        let k4 = _mm256_set1_ps(0.25);
+        let k6 = _mm256_set1_ps(0.375);
+        let half = _mm256_set1_ps(0.5);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`, so `cd_h_row[i..i+12]` and `cd_v_rows[*][i..i+8]` fit.
+            let (hm2, hm1, h0, hp1, hp2, a, b, c, d, e) = unsafe {
+                let ph = cd_h_row.as_ptr().add(i);
+                (
+                    _mm256_loadu_ps(ph),
+                    _mm256_loadu_ps(ph.add(1)),
+                    _mm256_loadu_ps(ph.add(2)),
+                    _mm256_loadu_ps(ph.add(3)),
+                    _mm256_loadu_ps(ph.add(4)),
+                    _mm256_loadu_ps(vm2.as_ptr().add(i)),
+                    _mm256_loadu_ps(vm1.as_ptr().add(i)),
+                    _mm256_loadu_ps(v0.as_ptr().add(i)),
+                    _mm256_loadu_ps(vp1.as_ptr().add(i)),
+                    _mm256_loadu_ps(vp2.as_ptr().add(i)),
+                )
+            };
+            let mh = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_mul_ps(k1, _mm256_add_ps(hm2, hp2)),
+                    _mm256_mul_ps(k4, _mm256_add_ps(hm1, hp1)),
+                ),
+                _mm256_mul_ps(k6, h0),
+            );
+            let ehv = _mm256_add_ps(
+                _mm256_add_ps(
+                    abs_ps(_mm256_sub_ps(h0, hm1)),
+                    abs_ps(_mm256_sub_ps(h0, hp1)),
+                ),
+                _mm256_mul_ps(
+                    half,
+                    _mm256_add_ps(
+                        abs_ps(_mm256_sub_ps(hm1, hm2)),
+                        abs_ps(_mm256_sub_ps(hp1, hp2)),
+                    ),
+                ),
+            );
+            let mv = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_mul_ps(k1, _mm256_add_ps(a, e)),
+                    _mm256_mul_ps(k4, _mm256_add_ps(b, d)),
+                ),
+                _mm256_mul_ps(k6, c),
+            );
+            let evv = _mm256_add_ps(
+                _mm256_add_ps(abs_ps(_mm256_sub_ps(c, b)), abs_ps(_mm256_sub_ps(c, d))),
+                _mm256_mul_ps(
+                    half,
+                    _mm256_add_ps(abs_ps(_mm256_sub_ps(b, a)), abs_ps(_mm256_sub_ps(d, e))),
+                ),
+            );
+            // SAFETY: `i + 8 <= n` fits in all four output slices.
+            unsafe {
+                _mm256_storeu_ps(eh.as_mut_ptr().add(i), ehv);
+                _mm256_storeu_ps(ev.as_mut_ptr().add(i), evv);
+                _mm256_storeu_ps(mu_h.as_mut_ptr().add(i), mh);
+                _mm256_storeu_ps(mu_v.as_mut_ptr().add(i), mv);
+            }
+            i += 8;
+        }
+        if i < n {
+            crate::scalar::bayer_amaze_var_row_f32(
+                &cd_h_row[i..],
+                [&vm2[i..], &vm1[i..], &v0[i..], &vp1[i..], &vp2[i..]],
+                &mut eh[i..n],
+                &mut ev[i..n],
+                &mut mu_h[i..n],
+                &mut mu_v[i..n],
+            );
+        }
+    }
+}

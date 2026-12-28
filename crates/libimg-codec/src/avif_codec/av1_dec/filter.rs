@@ -468,6 +468,363 @@ fn filter_sample_u8(plane: &mut [u8], base: usize, step: usize, e: LpfEdgeU8) {
     plane[base + 2 * step] = ((s1 - p2 - p1 + 2 * q3 + q2 + 4) >> 3) as u8;
 }
 
+/// Auto-vectorizable branchless `N`-lane `i16` 4-tap AV1 loop filter core (100% bit-exact with
+/// `filter_sample_u8`'s `!flat1` branch). `mask[i]` is `-1` for active lanes and `0` otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn lpf_core4_x<const N: usize>(
+    p1: [i16; N],
+    p0: [i16; N],
+    q0: [i16; N],
+    q1: [i16; N],
+    mask: [i16; N],
+    hev: [i16; N],
+) -> ([u8; N], [u8; N], [u8; N], [u8; N]) {
+    let mut op1 = [0u8; N];
+    let mut op0 = [0u8; N];
+    let mut oq0 = [0u8; N];
+    let mut oq1 = [0u8; N];
+    for i in 0..N {
+        let f0 = (p1[i] - q1[i]).clamp(-128, 127) & hev[i];
+        let f = (f0 + 3 * (q0[i] - p0[i])).clamp(-128, 127) & mask[i];
+        let f1 = (f + 4).min(127) >> 3;
+        let f2 = (f + 3).min(127) >> 3;
+        let fh = ((f1 + 1) >> 1) & !hev[i];
+        op1[i] = (p1[i] + fh).clamp(0, 255) as u8;
+        op0[i] = (p0[i] + f2).clamp(0, 255) as u8;
+        oq0[i] = (q0[i] - f1).clamp(0, 255) as u8;
+        oq1[i] = (q1[i] - fh).clamp(0, 255) as u8;
+    }
+    (op1, op0, oq0, oq1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type LpfTaps6<const N: usize> = ([i16; N], [i16; N], [i16; N], [i16; N], [i16; N], [i16; N]);
+#[cfg(not(target_arch = "wasm32"))]
+type LpfOut6<const N: usize> = ([u8; N], [u8; N], [u8; N], [u8; N], [u8; N], [u8; N]);
+
+/// Auto-vectorizable branchless `N`-lane `i16` 6-tap flat blend over 4-tap `lpf_core4_x` output.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn lpf_blend_flat6_x<const N: usize>(
+    taps: LpfTaps6<N>,
+    flat: [i16; N],
+    mut out: ([u8; N], [u8; N], [u8; N], [u8; N]),
+) -> ([u8; N], [u8; N], [u8; N], [u8; N]) {
+    let (p2, p1, p0, q0, q1, q2) = taps;
+    for i in 0..N {
+        let fm = flat[i] as u8;
+        let fp1 = ((3 * p2[i] + 2 * p1[i] + 2 * p0[i] + q0[i] + 4) >> 3) as u8;
+        let fp0 = ((p2[i] + 2 * p1[i] + 2 * p0[i] + 2 * q0[i] + q1[i] + 4) >> 3) as u8;
+        let fq0 = ((p1[i] + 2 * p0[i] + 2 * q0[i] + 2 * q1[i] + q2[i] + 4) >> 3) as u8;
+        let fq1 = ((p0[i] + 2 * q0[i] + 2 * q1[i] + 3 * q2[i] + 4) >> 3) as u8;
+        out.0[i] = (out.0[i] & !fm) | (fp1 & fm);
+        out.1[i] = (out.1[i] & !fm) | (fp0 & fm);
+        out.2[i] = (out.2[i] & !fm) | (fq0 & fm);
+        out.3[i] = (out.3[i] & !fm) | (fq1 & fm);
+    }
+    out
+}
+
+/// Auto-vectorizable branchless `N`-lane `i16` 8-tap flat blend over 4-tap `lpf_core4_x` output.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn lpf_blend_flat8_x<const N: usize>(
+    outer: ([i16; N], [i16; N], [i16; N], [i16; N]),
+    inner: ([i16; N], [i16; N], [i16; N], [i16; N]),
+    flat: [i16; N],
+    out4: ([u8; N], [u8; N], [u8; N], [u8; N]),
+) -> LpfOut6<N> {
+    let (p3, p2, q2, q3) = outer;
+    let (p1, p0, q0, q1) = inner;
+    let mut op2 = [0u8; N];
+    let mut oq2 = [0u8; N];
+    let (mut op1, mut op0, mut oq0, mut oq1) = out4;
+    for i in 0..N {
+        let fm = flat[i] as u8;
+        let s0 = p3[i] + p2[i] + p1[i] + p0[i] + q0[i];
+        let s1 = p2[i] + p1[i] + p0[i] + q0[i] + q1[i] + q2[i] + q3[i];
+        let fp2 = ((2 * p3[i] + s0 + p2[i] + 4) >> 3) as u8;
+        let fp1 = ((p3[i] + s0 + q1[i] + p1[i] + 4) >> 3) as u8;
+        let fp0 = ((s0 + q1[i] + q2[i] + p0[i] + 4) >> 3) as u8;
+        let fq0 = ((s1 + q0[i] + 4) >> 3) as u8;
+        let fq1 = ((s1 - p2[i] + q3[i] + q1[i] + 4) >> 3) as u8;
+        let fq2 = ((s1 - p2[i] - p1[i] + 2 * q3[i] + q2[i] + 4) >> 3) as u8;
+        op2[i] = ((p2[i] as u8) & !fm) | (fp2 & fm);
+        op1[i] = (op1[i] & !fm) | (fp1 & fm);
+        op0[i] = (op0[i] & !fm) | (fp0 & fm);
+        oq0[i] = (oq0[i] & !fm) | (fq0 & fm);
+        oq1[i] = (oq1[i] & !fm) | (fq1 & fm);
+        oq2[i] = ((q2[i] as u8) & !fm) | (fq2 & fm);
+    }
+    (op2, op1, op0, oq0, oq1, oq2)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn lpf_h_chunk_u8<const N: usize>(buf: &mut [u8], base: usize, stride: usize, e: LpfEdgeU8) {
+    let lim = i16::from(e.limit);
+    let blim = i16::from(e.blimit);
+    let thr = i16::from(e.thresh);
+    let mut p1 = [0i16; N];
+    let mut p0 = [0i16; N];
+    let mut q0 = [0i16; N];
+    let mut q1 = [0i16; N];
+    {
+        let rp1 = &buf[base - 2 * stride..][..N];
+        let rp0 = &buf[base - stride..][..N];
+        let rq0 = &buf[base..][..N];
+        let rq1 = &buf[base + stride..][..N];
+        for i in 0..N {
+            p1[i] = i16::from(rp1[i]);
+            p0[i] = i16::from(rp0[i]);
+            q0[i] = i16::from(rq0[i]);
+            q1[i] = i16::from(rq1[i]);
+        }
+    }
+    let mut dp10 = [0i16; N];
+    let mut dq10 = [0i16; N];
+    let mut mask = [0i16; N];
+    let mut any = 0i16;
+    for i in 0..N {
+        let a = (p1[i] - p0[i]).abs();
+        let b = (q1[i] - q0[i]).abs();
+        dp10[i] = a;
+        dq10[i] = b;
+        let ok = (a <= lim)
+            & (b <= lim)
+            & ((p0[i] - q0[i]).abs() * 2 + ((p1[i] - q1[i]).abs() >> 1) <= blim);
+        let m = -i16::from(ok);
+        mask[i] = m;
+        any |= m;
+    }
+    if any == 0 {
+        return;
+    }
+    let fl = e.filter_len;
+    let mut p2 = [0i16; N];
+    let mut q2 = [0i16; N];
+    let mut p3 = [0i16; N];
+    let mut q3 = [0i16; N];
+    let mut flat = [0i16; N];
+    let mut any_flat = 0i16;
+    if fl >= 6 {
+        let rp2 = &buf[base - 3 * stride..][..N];
+        let rq2 = &buf[base + 2 * stride..][..N];
+        any = 0;
+        for i in 0..N {
+            p2[i] = i16::from(rp2[i]);
+            q2[i] = i16::from(rq2[i]);
+            let ok = ((p2[i] - p1[i]).abs() <= lim) & ((q2[i] - q1[i]).abs() <= lim);
+            mask[i] &= -i16::from(ok);
+            any |= mask[i];
+            let fl1 = (dp10[i] <= 1)
+                & (dq10[i] <= 1)
+                & ((p2[i] - p0[i]).abs() <= 1)
+                & ((q2[i] - q0[i]).abs() <= 1);
+            flat[i] = mask[i] & -i16::from(fl1);
+        }
+        if any == 0 {
+            return;
+        }
+        if fl >= 8 {
+            let rp3 = &buf[base - 4 * stride..][..N];
+            let rq3 = &buf[base + 3 * stride..][..N];
+            any = 0;
+            for i in 0..N {
+                p3[i] = i16::from(rp3[i]);
+                q3[i] = i16::from(rq3[i]);
+                let ok = ((p3[i] - p2[i]).abs() <= lim) & ((q3[i] - q2[i]).abs() <= lim);
+                mask[i] &= -i16::from(ok);
+                any |= mask[i];
+                let fl1 = ((p3[i] - p0[i]).abs() <= 1) & ((q3[i] - q0[i]).abs() <= 1);
+                flat[i] &= mask[i] & -i16::from(fl1);
+                any_flat |= flat[i];
+            }
+            if any == 0 {
+                return;
+            }
+        } else {
+            for &v in &flat {
+                any_flat |= v;
+            }
+        }
+    }
+    let mut hev = [0i16; N];
+    for i in 0..N {
+        hev[i] = -i16::from((dp10[i] > thr) | (dq10[i] > thr));
+    }
+    if any_flat != 0 && fl == 16 {
+        let mut m4 = mask;
+        for i in 0..N {
+            m4[i] &= !flat[i];
+        }
+        let (op1, op0, oq0, oq1) = lpf_core4_x(p1, p0, q0, q1, m4, hev);
+        buf[base - 2 * stride..][..N].copy_from_slice(&op1);
+        buf[base - stride..][..N].copy_from_slice(&op0);
+        buf[base..][..N].copy_from_slice(&oq0);
+        buf[base + stride..][..N].copy_from_slice(&oq1);
+        for (i, &fm) in flat.iter().enumerate() {
+            if fm != 0 {
+                filter_sample_u8(buf, base + i, stride, e);
+            }
+        }
+        return;
+    }
+    let mut out4 = lpf_core4_x(p1, p0, q0, q1, mask, hev);
+    if any_flat != 0 {
+        if fl == 6 {
+            out4 = lpf_blend_flat6_x((p2, p1, p0, q0, q1, q2), flat, out4);
+        } else {
+            let (op2, op1, op0, oq0, oq1, oq2) =
+                lpf_blend_flat8_x((p3, p2, q2, q3), (p1, p0, q0, q1), flat, out4);
+            buf[base - 3 * stride..][..N].copy_from_slice(&op2);
+            buf[base - 2 * stride..][..N].copy_from_slice(&op1);
+            buf[base - stride..][..N].copy_from_slice(&op0);
+            buf[base..][..N].copy_from_slice(&oq0);
+            buf[base + stride..][..N].copy_from_slice(&oq1);
+            buf[base + 2 * stride..][..N].copy_from_slice(&oq2);
+            return;
+        }
+    }
+    buf[base - 2 * stride..][..N].copy_from_slice(&out4.0);
+    buf[base - stride..][..N].copy_from_slice(&out4.1);
+    buf[base..][..N].copy_from_slice(&out4.2);
+    buf[base + stride..][..N].copy_from_slice(&out4.3);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn lpf_v_chunk_u8<const N: usize>(buf: &mut [u8], base: usize, stride: usize, e: LpfEdgeU8) {
+    let lim = i16::from(e.limit);
+    let blim = i16::from(e.blimit);
+    let thr = i16::from(e.thresh);
+    let mut p1 = [0i16; N];
+    let mut p0 = [0i16; N];
+    let mut q0 = [0i16; N];
+    let mut q1 = [0i16; N];
+    for i in 0..N {
+        let s = &buf[base + i * stride - 2..][..4];
+        p1[i] = i16::from(s[0]);
+        p0[i] = i16::from(s[1]);
+        q0[i] = i16::from(s[2]);
+        q1[i] = i16::from(s[3]);
+    }
+    let mut dp10 = [0i16; N];
+    let mut dq10 = [0i16; N];
+    let mut mask = [0i16; N];
+    let mut any = 0i16;
+    for i in 0..N {
+        let a = (p1[i] - p0[i]).abs();
+        let b = (q1[i] - q0[i]).abs();
+        dp10[i] = a;
+        dq10[i] = b;
+        let ok = (a <= lim)
+            & (b <= lim)
+            & ((p0[i] - q0[i]).abs() * 2 + ((p1[i] - q1[i]).abs() >> 1) <= blim);
+        let m = -i16::from(ok);
+        mask[i] = m;
+        any |= m;
+    }
+    if any == 0 {
+        return;
+    }
+    let fl = e.filter_len;
+    let mut p2 = [0i16; N];
+    let mut q2 = [0i16; N];
+    let mut p3 = [0i16; N];
+    let mut q3 = [0i16; N];
+    let mut flat = [0i16; N];
+    let mut any_flat = 0i16;
+    if fl >= 6 {
+        if fl >= 8 {
+            for i in 0..N {
+                let s = &buf[base + i * stride - 4..][..8];
+                p3[i] = i16::from(s[0]);
+                p2[i] = i16::from(s[1]);
+                q2[i] = i16::from(s[6]);
+                q3[i] = i16::from(s[7]);
+            }
+            any = 0;
+            for i in 0..N {
+                let ok = ((p2[i] - p1[i]).abs() <= lim)
+                    & ((q2[i] - q1[i]).abs() <= lim)
+                    & ((p3[i] - p2[i]).abs() <= lim)
+                    & ((q3[i] - q2[i]).abs() <= lim);
+                mask[i] &= -i16::from(ok);
+                any |= mask[i];
+                let fl1 = (dp10[i] <= 1)
+                    & (dq10[i] <= 1)
+                    & ((p2[i] - p0[i]).abs() <= 1)
+                    & ((q2[i] - q0[i]).abs() <= 1)
+                    & ((p3[i] - p0[i]).abs() <= 1)
+                    & ((q3[i] - q0[i]).abs() <= 1);
+                flat[i] = mask[i] & -i16::from(fl1);
+                any_flat |= flat[i];
+            }
+        } else {
+            for i in 0..N {
+                let s = &buf[base + i * stride - 3..][..6];
+                p2[i] = i16::from(s[0]);
+                q2[i] = i16::from(s[5]);
+            }
+            any = 0;
+            for i in 0..N {
+                let ok = ((p2[i] - p1[i]).abs() <= lim) & ((q2[i] - q1[i]).abs() <= lim);
+                mask[i] &= -i16::from(ok);
+                any |= mask[i];
+                let fl1 = (dp10[i] <= 1)
+                    & (dq10[i] <= 1)
+                    & ((p2[i] - p0[i]).abs() <= 1)
+                    & ((q2[i] - q0[i]).abs() <= 1);
+                flat[i] = mask[i] & -i16::from(fl1);
+                any_flat |= flat[i];
+            }
+        }
+        if any == 0 {
+            return;
+        }
+    }
+    let mut hev = [0i16; N];
+    for i in 0..N {
+        hev[i] = -i16::from((dp10[i] > thr) | (dq10[i] > thr));
+    }
+    if any_flat != 0 && fl == 16 {
+        let mut m4 = mask;
+        for i in 0..N {
+            m4[i] &= !flat[i];
+        }
+        let (op1, op0, oq0, oq1) = lpf_core4_x(p1, p0, q0, q1, m4, hev);
+        for i in 0..N {
+            if flat[i] != 0 {
+                filter_sample_u8(buf, base + i * stride, 1, e);
+            } else {
+                buf[base + i * stride - 2..][..4]
+                    .copy_from_slice(&[op1[i], op0[i], oq0[i], oq1[i]]);
+            }
+        }
+        return;
+    }
+    let mut out4 = lpf_core4_x(p1, p0, q0, q1, mask, hev);
+    if any_flat != 0 {
+        if fl == 6 {
+            out4 = lpf_blend_flat6_x((p2, p1, p0, q0, q1, q2), flat, out4);
+        } else {
+            let (op2, op1, op0, oq0, oq1, oq2) =
+                lpf_blend_flat8_x((p3, p2, q2, q3), (p1, p0, q0, q1), flat, out4);
+            for i in 0..N {
+                buf[base + i * stride - 3..][..6]
+                    .copy_from_slice(&[op2[i], op1[i], op0[i], oq0[i], oq1[i], oq2[i]]);
+            }
+            return;
+        }
+    }
+    for i in 0..N {
+        buf[base + i * stride - 2..][..4]
+            .copy_from_slice(&[out4.0[i], out4.1[i], out4.2[i], out4.3[i]]);
+    }
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn flush_lpf_h_u8(
     buf: &mut [u8],
@@ -495,6 +852,22 @@ fn flush_lpf_h_u8(
     }
     #[cfg(not(feature = "simd"))]
     let _ = simd;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut k = 0usize;
+        while k + 8 <= count {
+            lpf_h_chunk_u8::<8>(buf, base + k, stride, e);
+            k += 8;
+        }
+        if k + 4 <= count {
+            lpf_h_chunk_u8::<4>(buf, base + k, stride, e);
+            k += 4;
+        }
+        for j in k..count {
+            filter_sample_u8(buf, base + j, stride, e);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
     for k in 0..count {
         filter_sample_u8(buf, base + k, stride, e);
     }
@@ -527,6 +900,22 @@ fn flush_lpf_v_u8(
     }
     #[cfg(not(feature = "simd"))]
     let _ = simd;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut k = 0usize;
+        while k + 8 <= count {
+            lpf_v_chunk_u8::<8>(buf, base + k * stride, stride, e);
+            k += 8;
+        }
+        if k + 4 <= count {
+            lpf_v_chunk_u8::<4>(buf, base + k * stride, stride, e);
+            k += 4;
+        }
+        for j in k..count {
+            filter_sample_u8(buf, base + j * stride, 1, e);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
     for k in 0..count {
         filter_sample_u8(buf, base + k * stride, 1, e);
     }
@@ -2398,4 +2787,61 @@ pub(super) fn apply_film_grain(
     live.release_vec(cb_grain);
     live.release_vec(luma_grain);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lpf_chunk_u8_matches_scalar_all_lengths() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || -> u32 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 32) as u32
+        };
+        let stride = 32usize;
+        let h = 32usize;
+        for filter_len in [4u8, 6, 8, 16] {
+            for (limit, blimit, thresh) in [(4u8, 12, 1), (20, 60, 4), (63, 180, 10), (255, 255, 0)]
+            {
+                let e = LpfEdgeU8 {
+                    limit,
+                    blimit,
+                    thresh,
+                    filter_len,
+                };
+                for count in [1usize, 3, 4, 7, 8, 12, 15, 16] {
+                    for mode in 0..3u32 {
+                        let mut src = vec![0u8; stride * h];
+                        for v in &mut src {
+                            *v = match mode {
+                                0 => (127 + (next() % 3)) as u8,  // flat & near-flat
+                                1 => (120 + (next() % 16)) as u8, // mixed flat/hev/masked
+                                _ => (next() & 0xFF) as u8,       // full range incl. 0/255
+                            };
+                        }
+                        let base = 8 * stride + 8;
+                        let mut a = src.clone();
+                        let mut b = src.clone();
+                        flush_lpf_h_u8(&mut a, base, stride, count, e, false);
+                        for k in 0..count {
+                            filter_sample_u8(&mut b, base + k, stride, e);
+                        }
+                        assert_eq!(a, b, "h fl={filter_len} count={count} mode={mode}");
+
+                        let mut a = src.clone();
+                        let mut b = src;
+                        flush_lpf_v_u8(&mut a, base, stride, count, e, false);
+                        for k in 0..count {
+                            filter_sample_u8(&mut b, base + k * stride, 1, e);
+                        }
+                        assert_eq!(a, b, "v fl={filter_len} count={count} mode={mode}");
+                    }
+                }
+            }
+        }
+    }
 }

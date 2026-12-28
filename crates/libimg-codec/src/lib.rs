@@ -26,6 +26,8 @@ pub mod hdr_codec;
 pub mod ico_codec;
 #[cfg(feature = "jpeg")]
 pub mod jpeg_codec;
+#[cfg(feature = "jxl")]
+pub mod jxl_codec;
 pub mod plugin;
 #[cfg(feature = "png")]
 pub mod png_codec;
@@ -108,6 +110,10 @@ pub use jpeg_codec::{
     JpegEncodeOptions, JpegSubsampling, encode_jpeg, encode_jpeg_with_budget,
     encode_jpeg_with_options,
 };
+#[cfg(feature = "jxl")]
+pub use jxl_codec::{
+    JXL_CODESTREAM_MAGIC, JXL_CONTAINER_MAGIC, decode_jxl, encode_jxl, encode_jxl_with_budget,
+};
 pub use plugin::{CodecPlugin, validate_plugin_image, validate_plugin_preflight};
 #[cfg(feature = "png")]
 pub use png_codec::{decode_png, decode_png_frames, encode_png, encode_png_frames};
@@ -171,6 +177,8 @@ pub enum CodecFormat {
     Farbfeld,
     Dds,
     Psd,
+    #[cfg(feature = "jxl")]
+    Jxl,
 }
 
 impl CodecFormat {

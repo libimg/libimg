@@ -2088,3 +2088,54 @@ fn raw_denoise_rgba_and_normalize_edge_cases_and_budget() {
         Err(ImgError::BudgetExceeded { .. })
     ));
 }
+
+#[test]
+fn smartraw_m20_serde_compact_defaults_and_roundtrip() {
+    use libimg_raw::{DefringeParams, HotPixelParams};
+
+    let def = SmartRawOptions::default();
+    let encoded = toml::to_string(&def).expect("serialize default SmartRawOptions");
+    assert!(
+        !encoded.contains("hot_pixel"),
+        "default hot_pixel must be skipped: {encoded}"
+    );
+    assert!(
+        !encoded.contains("defringe"),
+        "default defringe must be skipped: {encoded}"
+    );
+    let back: SmartRawOptions = toml::from_str(&encoded).expect("deserialize default");
+    assert_eq!(back, def);
+    let empty: SmartRawOptions = toml::from_str("").expect("deserialize empty legacy TOML");
+    assert_eq!(empty, def);
+
+    for algo in [
+        DemosaicAlgorithm::Amaze,
+        DemosaicAlgorithm::DualRcdAmaze,
+        DemosaicAlgorithm::XTransMarkesteijn,
+    ] {
+        let mut dp = DevelopParams {
+            algorithm: algo,
+            ..DevelopParams::default()
+        };
+        dp.smart_raw.highlight_recovery = HighlightRecoveryParams {
+            mode: HighlightRecoveryMode::Guided,
+            threshold: 0.95,
+            strength: 0.85,
+        };
+        dp.smart_raw.hot_pixel = HotPixelParams {
+            threshold: 0.15,
+            strength: 0.9,
+            suppress_dead: true,
+        };
+        dp.smart_raw.defringe = DefringeParams {
+            strength: 0.7,
+            edge_threshold: 0.12,
+            lateral_ca_red: 0.002,
+            lateral_ca_blue: -0.002,
+            auto_lateral_ca: false,
+        };
+        let s = toml::to_string(&dp).expect("serialize DevelopParams");
+        let rt: DevelopParams = toml::from_str(&s).expect("roundtrip DevelopParams");
+        assert_eq!(rt, dp);
+    }
+}

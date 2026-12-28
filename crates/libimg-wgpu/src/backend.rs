@@ -8752,6 +8752,7 @@ const fn tonemap_rolloff_curve_code(curve: ToneMapRolloffCurve) -> u32 {
         ToneMapRolloffCurve::AgXPunchy => 5,
         ToneMapRolloffCurve::FilmicShoulder => 6,
         ToneMapRolloffCurve::FlatLog => 7,
+        ToneMapRolloffCurve::Sigmoid => 8,
     }
 }
 

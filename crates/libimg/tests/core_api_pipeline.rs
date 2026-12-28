@@ -240,6 +240,8 @@ fn codec_format_from_extension_from_path_and_from_id() {
         ("dds", CodecFormat::Dds),
         ("psd", CodecFormat::Psd),
         ("psb", CodecFormat::Psd),
+        #[cfg(feature = "jxl")]
+        ("jxl", CodecFormat::Jxl),
     ];
 
     for (ext, expected) in cases {
@@ -263,7 +265,17 @@ fn codec_format_from_extension_from_path_and_from_id() {
     }
 
     for bad in [
-        "", ".", "..png", "raw", "bayer", "openexr", "svg", "heic", "jxl", "txt",
+        "",
+        ".",
+        "..png",
+        "raw",
+        "bayer",
+        "openexr",
+        "svg",
+        "heic",
+        #[cfg(not(feature = "jxl"))]
+        "jxl",
+        "txt",
     ] {
         assert_eq!(CodecFormat::from_extension(bad), None, "bad ext {bad}");
     }

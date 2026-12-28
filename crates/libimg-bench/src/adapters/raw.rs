@@ -375,8 +375,11 @@ fn parse_demosaic_algorithm(
         "bilinear" => Ok(DemosaicAlgorithm::Bilinear),
         "malvar_he_cutler" | "mhc" => Ok(DemosaicAlgorithm::MalvarHeCutler),
         "rcd" => Ok(DemosaicAlgorithm::Rcd),
+        "amaze" => Ok(DemosaicAlgorithm::Amaze),
+        "dual_rcd_amaze" => Ok(DemosaicAlgorithm::DualRcdAmaze),
         "xtrans_bilinear" => Ok(DemosaicAlgorithm::XTransBilinear),
         "xtrans_directional" => Ok(DemosaicAlgorithm::XTransDirectional),
+        "xtrans_markesteijn" => Ok(DemosaicAlgorithm::XTransMarkesteijn),
         other => bail!("unsupported RAW demosaic algorithm '{other}'"),
     }
 }

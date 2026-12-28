@@ -2540,3 +2540,452 @@ pub(crate) fn rw2_unpack_lsb14_9_u16(src: &[u8], dst: &mut [u16]) -> usize {
     }
     n
 }
+
+pub(crate) mod demosaic_kernels {
+    use core::arch::wasm32::*;
+
+    #[inline]
+    fn safe_disc_f64(a: v128, b: v128) -> v128 {
+        let sum = f64x2_add(a, b);
+        let ok = v128_and(
+            f64x2_gt(sum, f64x2_splat(1e-12)),
+            f64x2_le(sum, f64x2_splat(f64::MAX)),
+        );
+        let q = f64x2_div(a, sum);
+        let zero = f64x2_splat(0.0);
+        let one = f64x2_splat(1.0);
+        let q = v128_bitselect(zero, q, f64x2_lt(q, zero));
+        let q = v128_bitselect(one, q, f64x2_gt(q, one));
+        v128_bitselect(q, f64x2_splat(0.5), ok)
+    }
+
+    #[inline]
+    fn safe_disc_f32(a: v128, b: v128) -> v128 {
+        let sum = f32x4_add(a, b);
+        let ok = v128_and(
+            f32x4_gt(sum, f32x4_splat(1.0e-12)),
+            f32x4_le(sum, f32x4_splat(f32::MAX)),
+        );
+        let q = f32x4_div(a, sum);
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let q = v128_bitselect(zero, q, f32x4_lt(q, zero));
+        let q = v128_bitselect(one, q, f32x4_gt(q, one));
+        v128_bitselect(q, f32x4_splat(0.5), ok)
+    }
+
+    #[inline]
+    fn green_ratio_f64(g_n: v128, c: v128, c_2: v128) -> v128 {
+        let eps = f64x2_splat(1e-5);
+        let two = f64x2_splat(2.0);
+        let two_eps = f64x2_splat(2.0 * 1e-5);
+        let eq = f64x2_eq(c, c_2);
+        let num = f64x2_mul(two, f64x2_add(c, eps));
+        let den = f64x2_add(f64x2_add(c, c_2), two_eps);
+        let est = f64x2_mul(g_n, f64x2_div(num, den));
+        v128_bitselect(g_n, est, eq)
+    }
+
+    #[inline]
+    fn load2_f64(s: &[f32], idx: usize) -> v128 {
+        f64x2_promote_low_f32x4(f32x4(s[idx], s[idx + 1], 0.0, 0.0))
+    }
+
+    #[inline]
+    fn load_s2_f64(s: &[f32], idx: usize) -> v128 {
+        f64x2_promote_low_f32x4(f32x4(s[idx], s[idx + 2], 0.0, 0.0))
+    }
+
+    pub(crate) fn bayer_rcd_vh_dir_row_f32(rows: [&[f32]; 5], out: &mut [f32]) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = out.len().min(min_row.saturating_sub(4));
+        let [rm2, rm1, r0, rp1, rp2] = rows;
+        let two = f64x2_splat(2.0);
+        let half = f64x2_splat(0.5);
+        let k16 = f64x2_splat(0.0625);
+        let zero = f64x2_splat(0.0);
+        let mut i = 0usize;
+        while i + 2 <= n {
+            let c = load2_f64(r0, i + 2);
+            let n1 = load2_f64(rm1, i + 2);
+            let s1 = load2_f64(rp1, i + 2);
+            let w1 = load2_f64(r0, i + 1);
+            let e1 = load2_f64(r0, i + 3);
+            let n2 = load2_f64(rm2, i + 2);
+            let s2 = load2_f64(rp2, i + 2);
+            let w2 = load2_f64(r0, i);
+            let e2 = load2_f64(r0, i + 4);
+            let nw = load2_f64(rm1, i + 1);
+            let ne = load2_f64(rm1, i + 3);
+            let sw = load2_f64(rp1, i + 1);
+            let se = load2_f64(rp1, i + 3);
+            let c2 = f64x2_mul(two, c);
+            let v_diff = f64x2_add(
+                f64x2_add(
+                    f64x2_abs(f64x2_sub(n1, s1)),
+                    f64x2_abs(f64x2_sub(f64x2_sub(c2, n2), s2)),
+                ),
+                f64x2_mul(
+                    half,
+                    f64x2_add(f64x2_abs(f64x2_sub(nw, sw)), f64x2_abs(f64x2_sub(ne, se))),
+                ),
+            );
+            let h_diff = f64x2_add(
+                f64x2_add(
+                    f64x2_abs(f64x2_sub(w1, e1)),
+                    f64x2_abs(f64x2_sub(f64x2_sub(c2, w2), e2)),
+                ),
+                f64x2_mul(
+                    half,
+                    f64x2_add(f64x2_abs(f64x2_sub(nw, ne)), f64x2_abs(f64x2_sub(sw, se))),
+                ),
+            );
+            let v_x = f64x2_abs(f64x2_sub(c, f64x2_mul(half, f64x2_add(n1, s1))));
+            let h_x = f64x2_abs(f64x2_sub(c, f64x2_mul(half, f64x2_add(w1, e1))));
+            let dv = f64x2_sub(v_x, h_x);
+            let dh = f64x2_sub(h_x, v_x);
+            let v_tie = v128_bitselect(dv, zero, f64x2_gt(dv, zero));
+            let h_tie = v128_bitselect(dh, zero, f64x2_gt(dh, zero));
+            let v_stat = f64x2_add(
+                f64x2_mul(v_diff, v_diff),
+                f64x2_mul(f64x2_mul(k16, v_tie), v_tie),
+            );
+            let h_stat = f64x2_add(
+                f64x2_mul(h_diff, h_diff),
+                f64x2_mul(f64x2_mul(k16, h_tie), h_tie),
+            );
+            let res = f32x4_demote_f64x2_zero(safe_disc_f64(v_stat, h_stat));
+            out[i] = f32x4_extract_lane::<0>(res);
+            out[i + 1] = f32x4_extract_lane::<1>(res);
+            i += 2;
+        }
+        if i < n {
+            crate::scalar::bayer_rcd_vh_dir_row_f32(
+                [&rm2[i..], &rm1[i..], &r0[i..], &rp1[i..], &rp2[i..]],
+                &mut out[i..n],
+            );
+        }
+    }
+
+    pub(crate) fn bayer_rcd_green_row_f32(
+        rows: [&[f32]; 7],
+        vh_rows: [&[f32]; 3],
+        out: &mut [f32],
+    ) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let min_vh = vh_rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = out
+            .len()
+            .min(min_row.saturating_sub(5) / 2)
+            .min(min_vh.saturating_sub(1) / 2);
+        let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+        let [vm1, v0, vp1] = vh_rows;
+        let eps = f64x2_splat(1e-5);
+        let half = f64x2_splat(0.5);
+        let eighth = f64x2_splat(0.125);
+        let zero = f64x2_splat(0.0);
+        let fmax = f64x2_splat(f64::from(f32::MAX));
+        let dmax = f64x2_splat(f64::MAX);
+        let mut i = 0usize;
+        while i + 2 <= n {
+            let b = 2 * i;
+            let g_w3 = load_s2_f64(r0, b);
+            let c_w2 = load_s2_f64(r0, b + 1);
+            let g_w = load_s2_f64(r0, b + 2);
+            let c = load_s2_f64(r0, b + 3);
+            let g_e = load_s2_f64(r0, b + 4);
+            let c_e2 = load_s2_f64(r0, b + 5);
+            let g_e3 = load_s2_f64(r0, b + 6);
+            let g_n = load_s2_f64(rm1, b + 3);
+            let g_s = load_s2_f64(rp1, b + 3);
+            let c_n2 = load_s2_f64(rm2, b + 3);
+            let c_s2 = load_s2_f64(rp2, b + 3);
+            let g_n3 = load_s2_f64(rm3, b + 3);
+            let g_s3 = load_s2_f64(rp3, b + 3);
+            let vh_w = load_s2_f64(v0, b);
+            let vh_c = load_s2_f64(v0, b + 1);
+            let vh_e = load_s2_f64(v0, b + 2);
+            let vh_n = load_s2_f64(vm1, b + 1);
+            let vh_s = load_s2_f64(vp1, b + 1);
+
+            let ns_mid = f64x2_mul(half, f64x2_abs(f64x2_sub(g_n, g_s)));
+            let we_mid = f64x2_mul(half, f64x2_abs(f64x2_sub(g_w, g_e)));
+            let n_grad = f64x2_add(
+                f64x2_add(
+                    f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_n2))),
+                    f64x2_abs(f64x2_sub(g_n, g_n3)),
+                ),
+                ns_mid,
+            );
+            let s_grad = f64x2_add(
+                f64x2_add(
+                    f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_s2))),
+                    f64x2_abs(f64x2_sub(g_s, g_s3)),
+                ),
+                ns_mid,
+            );
+            let w_grad = f64x2_add(
+                f64x2_add(
+                    f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_w2))),
+                    f64x2_abs(f64x2_sub(g_w, g_w3)),
+                ),
+                we_mid,
+            );
+            let e_grad = f64x2_add(
+                f64x2_add(
+                    f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_e2))),
+                    f64x2_abs(f64x2_sub(g_e, g_e3)),
+                ),
+                we_mid,
+            );
+            let n_est = green_ratio_f64(g_n, c, c_n2);
+            let s_est = green_ratio_f64(g_s, c, c_s2);
+            let w_est = green_ratio_f64(g_w, c, c_w2);
+            let e_est = green_ratio_f64(g_e, c, c_e2);
+            let v_est = f64x2_add(
+                n_est,
+                f64x2_mul(f64x2_sub(s_est, n_est), safe_disc_f64(n_grad, s_grad)),
+            );
+            let h_est = f64x2_add(
+                w_est,
+                f64x2_mul(f64x2_sub(e_est, w_est), safe_disc_f64(w_grad, e_grad)),
+            );
+            let vh_sum = f64x2_add(f64x2_add(f64x2_add(vh_n, vh_s), vh_w), vh_e);
+            let vh = f64x2_add(f64x2_mul(half, vh_c), f64x2_mul(eighth, vh_sum));
+            let g = f64x2_add(v_est, f64x2_mul(f64x2_sub(h_est, v_est), vh));
+            let fin = f64x2_le(f64x2_abs(g), dmax);
+            let gc = v128_bitselect(zero, g, f64x2_lt(g, zero));
+            let gc = v128_bitselect(fmax, gc, f64x2_gt(gc, fmax));
+            let res = f32x4_demote_f64x2_zero(v128_bitselect(gc, zero, fin));
+            out[i] = f32x4_extract_lane::<0>(res);
+            out[i + 1] = f32x4_extract_lane::<1>(res);
+            i += 2;
+        }
+        if i < n {
+            let b = 2 * i;
+            crate::scalar::bayer_rcd_green_row_f32(
+                [
+                    &rm3[b..],
+                    &rm2[b..],
+                    &rm1[b..],
+                    &r0[b..],
+                    &rp1[b..],
+                    &rp2[b..],
+                    &rp3[b..],
+                ],
+                [&vm1[b..], &v0[b..], &vp1[b..]],
+                &mut out[i..n],
+            );
+        }
+    }
+
+    pub(crate) fn bayer_amaze_hv_row_f32(
+        rows: [&[f32]; 7],
+        first_is_chroma: bool,
+        cd_h: &mut [f32],
+        cd_v: &mut [f32],
+        dh: &mut [f32],
+        dv: &mut [f32],
+    ) {
+        let min_row = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = cd_h
+            .len()
+            .min(cd_v.len())
+            .min(dh.len())
+            .min(dv.len())
+            .min(min_row.saturating_sub(6));
+        let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
+        let eps = f32x4_splat(1.0e-5);
+        let half = f32x4_splat(0.5);
+        let sign = if first_is_chroma {
+            f32x4(1.0, -1.0, 1.0, -1.0)
+        } else {
+            f32x4(-1.0, 1.0, -1.0, 1.0)
+        };
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n <= min_row - 6`, so `i..i+10` fits in every row.
+            let (w3, w2, w1, c, e1, e2, e3, n3, n2, n1, s1v, s2, s3) = unsafe {
+                let p0 = r0.as_ptr().add(i);
+                (
+                    v128_load(p0.cast()),
+                    v128_load(p0.add(1).cast()),
+                    v128_load(p0.add(2).cast()),
+                    v128_load(p0.add(3).cast()),
+                    v128_load(p0.add(4).cast()),
+                    v128_load(p0.add(5).cast()),
+                    v128_load(p0.add(6).cast()),
+                    v128_load(rm3.as_ptr().add(i + 3).cast()),
+                    v128_load(rm2.as_ptr().add(i + 3).cast()),
+                    v128_load(rm1.as_ptr().add(i + 3).cast()),
+                    v128_load(rp1.as_ptr().add(i + 3).cast()),
+                    v128_load(rp2.as_ptr().add(i + 3).cast()),
+                    v128_load(rp3.as_ptr().add(i + 3).cast()),
+                )
+            };
+            let we_abs = f32x4_abs(f32x4_sub(w1, e1));
+            let we_mid = f32x4_mul(half, we_abs);
+            let cw2 = f32x4_sub(c, w2);
+            let ce2 = f32x4_sub(c, e2);
+            let gw = f32x4_add(
+                f32x4_add(f32x4_add(eps, f32x4_abs(cw2)), f32x4_abs(f32x4_sub(w1, w3))),
+                we_mid,
+            );
+            let ge = f32x4_add(
+                f32x4_add(f32x4_add(eps, f32x4_abs(ce2)), f32x4_abs(f32x4_sub(e1, e3))),
+                we_mid,
+            );
+            let t_h = safe_disc_f32(gw, ge);
+            let est_w = f32x4_add(w1, f32x4_mul(half, cw2));
+            let est_e = f32x4_add(e1, f32x4_mul(half, ce2));
+            let ha_h = f32x4_add(est_w, f32x4_mul(f32x4_sub(est_e, est_w), t_h));
+            let out_cd_h = f32x4_mul(sign, f32x4_sub(ha_h, c));
+            let out_dh = f32x4_add(
+                we_abs,
+                f32x4_abs(f32x4_sub(c, f32x4_mul(half, f32x4_add(w2, e2)))),
+            );
+
+            let ns_abs = f32x4_abs(f32x4_sub(n1, s1v));
+            let ns_mid = f32x4_mul(half, ns_abs);
+            let cn2 = f32x4_sub(c, n2);
+            let cs2 = f32x4_sub(c, s2);
+            let gn = f32x4_add(
+                f32x4_add(f32x4_add(eps, f32x4_abs(cn2)), f32x4_abs(f32x4_sub(n1, n3))),
+                ns_mid,
+            );
+            let gs = f32x4_add(
+                f32x4_add(
+                    f32x4_add(eps, f32x4_abs(cs2)),
+                    f32x4_abs(f32x4_sub(s1v, s3)),
+                ),
+                ns_mid,
+            );
+            let t_v = safe_disc_f32(gn, gs);
+            let est_n = f32x4_add(n1, f32x4_mul(half, cn2));
+            let est_s = f32x4_add(s1v, f32x4_mul(half, cs2));
+            let ha_v = f32x4_add(est_n, f32x4_mul(f32x4_sub(est_s, est_n), t_v));
+            let out_cd_v = f32x4_mul(sign, f32x4_sub(ha_v, c));
+            let out_dv = f32x4_add(
+                ns_abs,
+                f32x4_abs(f32x4_sub(c, f32x4_mul(half, f32x4_add(n2, s2)))),
+            );
+            // SAFETY: `i + 4 <= n` fits in all four output slices.
+            unsafe {
+                v128_store(cd_h.as_mut_ptr().add(i).cast(), out_cd_h);
+                v128_store(cd_v.as_mut_ptr().add(i).cast(), out_cd_v);
+                v128_store(dh.as_mut_ptr().add(i).cast(), out_dh);
+                v128_store(dv.as_mut_ptr().add(i).cast(), out_dv);
+            }
+            i += 4;
+        }
+        if i < n {
+            crate::scalar::bayer_amaze_hv_row_f32(
+                [
+                    &rm3[i..],
+                    &rm2[i..],
+                    &rm1[i..],
+                    &r0[i..],
+                    &rp1[i..],
+                    &rp2[i..],
+                    &rp3[i..],
+                ],
+                first_is_chroma,
+                &mut cd_h[i..n],
+                &mut cd_v[i..n],
+                &mut dh[i..n],
+                &mut dv[i..n],
+            );
+        }
+    }
+
+    pub(crate) fn bayer_amaze_var_row_f32(
+        cd_h_row: &[f32],
+        cd_v_rows: [&[f32]; 5],
+        eh: &mut [f32],
+        ev: &mut [f32],
+        mu_h: &mut [f32],
+        mu_v: &mut [f32],
+    ) {
+        let min_v = cd_v_rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let n = eh
+            .len()
+            .min(ev.len())
+            .min(mu_h.len())
+            .min(mu_v.len())
+            .min(cd_h_row.len().saturating_sub(4))
+            .min(min_v);
+        let [vm2, vm1, v0, vp1, vp2] = cd_v_rows;
+        let k1 = f32x4_splat(0.0625);
+        let k4 = f32x4_splat(0.25);
+        let k6 = f32x4_splat(0.375);
+        let half = f32x4_splat(0.5);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`, so `cd_h_row[i..i+8]` and `cd_v_rows[*][i..i+4]` fit.
+            let (hm2, hm1, h0, hp1, hp2, a, b, c, d, e) = unsafe {
+                let ph = cd_h_row.as_ptr().add(i);
+                (
+                    v128_load(ph.cast()),
+                    v128_load(ph.add(1).cast()),
+                    v128_load(ph.add(2).cast()),
+                    v128_load(ph.add(3).cast()),
+                    v128_load(ph.add(4).cast()),
+                    v128_load(vm2.as_ptr().add(i).cast()),
+                    v128_load(vm1.as_ptr().add(i).cast()),
+                    v128_load(v0.as_ptr().add(i).cast()),
+                    v128_load(vp1.as_ptr().add(i).cast()),
+                    v128_load(vp2.as_ptr().add(i).cast()),
+                )
+            };
+            let mh = f32x4_add(
+                f32x4_add(
+                    f32x4_mul(k1, f32x4_add(hm2, hp2)),
+                    f32x4_mul(k4, f32x4_add(hm1, hp1)),
+                ),
+                f32x4_mul(k6, h0),
+            );
+            let ehv = f32x4_add(
+                f32x4_add(f32x4_abs(f32x4_sub(h0, hm1)), f32x4_abs(f32x4_sub(h0, hp1))),
+                f32x4_mul(
+                    half,
+                    f32x4_add(
+                        f32x4_abs(f32x4_sub(hm1, hm2)),
+                        f32x4_abs(f32x4_sub(hp1, hp2)),
+                    ),
+                ),
+            );
+            let mv = f32x4_add(
+                f32x4_add(
+                    f32x4_mul(k1, f32x4_add(a, e)),
+                    f32x4_mul(k4, f32x4_add(b, d)),
+                ),
+                f32x4_mul(k6, c),
+            );
+            let evv = f32x4_add(
+                f32x4_add(f32x4_abs(f32x4_sub(c, b)), f32x4_abs(f32x4_sub(c, d))),
+                f32x4_mul(
+                    half,
+                    f32x4_add(f32x4_abs(f32x4_sub(b, a)), f32x4_abs(f32x4_sub(d, e))),
+                ),
+            );
+            // SAFETY: `i + 4 <= n` fits in all four output slices.
+            unsafe {
+                v128_store(eh.as_mut_ptr().add(i).cast(), ehv);
+                v128_store(ev.as_mut_ptr().add(i).cast(), evv);
+                v128_store(mu_h.as_mut_ptr().add(i).cast(), mh);
+                v128_store(mu_v.as_mut_ptr().add(i).cast(), mv);
+            }
+            i += 4;
+        }
+        if i < n {
+            crate::scalar::bayer_amaze_var_row_f32(
+                &cd_h_row[i..],
+                [&vm2[i..], &vm1[i..], &v0[i..], &vp1[i..], &vp2[i..]],
+                &mut eh[i..n],
+                &mut ev[i..n],
+                &mut mu_h[i..n],
+                &mut mu_v[i..n],
+            );
+        }
+    }
+}
