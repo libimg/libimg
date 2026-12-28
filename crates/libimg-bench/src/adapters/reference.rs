@@ -1,6 +1,9 @@
 use super::image_rs_exec::execute_image_rs;
 use super::libimg_exec::{build_bench_opchain, finalize_decoded_libimg_outcome};
-use super::raw::{execute_raw_unpack, execute_reference_dng_develop_f64};
+use super::raw::{
+    execute_camera_raw_cpu, execute_raw_unpack, execute_reference_dng_develop_f64, has_smartraw_op,
+    is_vendor_raw_family,
+};
 use super::{WorkloadOutcome, to_libimg_budget};
 use crate::memory::TrackedBuf;
 use crate::oracles::OracleImage;
@@ -243,6 +246,22 @@ pub(super) fn execute_reference_codec(
             asset.width,
             asset.height,
             asset.channels,
+            produce_oracle_output,
+        );
+    }
+    if is_vendor_raw_family(&asset.format_family)
+        || (asset.format_family == "dng" && has_smartraw_op(test))
+    {
+        // Scalar (`simd_enabled = false`) clean-room CPU RAW/SmartRAW reference
+        // for SIMD and GPU-resident `libimg-wgpu` parity checks.
+        let lib_budget = to_libimg_budget(effective_budget);
+        return execute_camera_raw_cpu(
+            input_bytes,
+            asset,
+            test,
+            None,
+            false,
+            &lib_budget,
             produce_oracle_output,
         );
     }

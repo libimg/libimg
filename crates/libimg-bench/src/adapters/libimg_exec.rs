@@ -1,5 +1,7 @@
 use super::image_rs_exec::{apply_pipeline_ops, resolve_crop_rect, resolve_resize_dims};
-use super::raw::execute_raw_unpack_libimg;
+use super::raw::{
+    execute_camera_raw_cpu, execute_raw_unpack_libimg, has_smartraw_op, is_vendor_raw_family,
+};
 use super::streaming::{execute_libimg_stream, supports_zero_preload_tstream};
 use super::{AdapterKind, WorkloadOutcome, to_libimg_budget};
 use crate::memory::TrackedBuf;
@@ -138,6 +140,19 @@ pub(super) fn execute_libimg_with_simd(
 
     if asset.format_family == "raw" {
         return execute_raw_unpack_libimg(input_bytes, asset, &lib_budget, produce_oracle_output);
+    }
+    if is_vendor_raw_family(&asset.format_family)
+        || (asset.format_family == "dng" && has_smartraw_op(test))
+    {
+        return execute_camera_raw_cpu(
+            input_bytes,
+            asset,
+            test,
+            None,
+            simd_enabled,
+            &lib_budget,
+            produce_oracle_output,
+        );
     }
 
     let ctx = libimg::ImgContext::new(lib_budget.clone())?.with_simd_enabled(simd_enabled);

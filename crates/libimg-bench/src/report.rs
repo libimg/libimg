@@ -1343,7 +1343,7 @@ fn load_h6_rows(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<H6Row>> {
         "SELECT b.library_name, b.binary_id, t.tier, t.comparison_mode, m.machine_id,
                 b.raw_json, r.leaked_bytes, r.crash_or_ub, r.budget_honored,
                 r.fidelity_passed, r.raw_json,
-                i.width, i.height, i.frames, i.channels, i.sample_type
+                i.width, i.height, i.frames, i.channels, i.sample_type, t.raw_json
          FROM results r
          JOIN trials tr   ON tr.trial_spec_sha256 = r.trial_spec_sha256
          JOIN binaries b  ON b.binary_spec_sha256 = tr.binary_spec_sha256
@@ -1392,13 +1392,32 @@ fn load_h6_rows(db: &TelemetryDb, opts: &ReportOptions) -> Result<Vec<H6Row>> {
         if res.timing.gpu.is_none() && !is_gpu_binary {
             continue;
         }
-        let expected_dst_bytes = checked_input_dst_bytes(
-            row.get(11)?,
-            row.get(12)?,
-            row.get(13)?,
-            row.get(14)?,
-            &row.get::<_, String>(15)?,
-        );
+        let test_json: String = row.get(16)?;
+        let is_smartraw = serde_json::from_str::<serde_json::Value>(&test_json)
+            .ok()
+            .and_then(|v| {
+                v.get("operation")
+                    .and_then(|op| op.get("nodes"))
+                    .and_then(serde_json::Value::as_array)
+                    .map(|nodes| {
+                        nodes.iter().any(|n| {
+                            n.get("op").and_then(serde_json::Value::as_str) == Some("smartraw")
+                        })
+                    })
+            })
+            .unwrap_or(false);
+        let expected_dst_bytes = if is_smartraw {
+            // SmartRAW demosaics a single-plane CFA mosaic into one RGBA f32 frame.
+            checked_input_dst_bytes(row.get(11)?, row.get(12)?, 1, 4, "f32")
+        } else {
+            checked_input_dst_bytes(
+                row.get(11)?,
+                row.get(12)?,
+                row.get(13)?,
+                row.get(14)?,
+                &row.get::<_, String>(15)?,
+            )
+        };
         rows.push(H6Row {
             trial_id: res.trial_id,
             gpu: res.timing.gpu,

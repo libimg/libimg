@@ -13,16 +13,20 @@ use libimg_ir::mask::AlphaSlab;
 use libimg_ir::opchain::CompiledStage;
 use libimg_ir::{CompiledOpChain, MASK_TILE_EDGE, Mask, Op, OpChain, TileState, next_mip_dims};
 use libimg_ops::{
-    BorderMode, PreparedToneMap, ResampleFilter, ResampleTable, ToneMapCurve, ToneMapParams,
+    BorderMode, LocalToneMapParams, LocalToneMapRolloffParams, PreparedToneMap,
+    PreparedToneMapRolloff, ResampleFilter, ResampleTable, ToneMapCurve, ToneMapParams,
+    ToneMapRolloffCurve, ToneMapRolloffParams,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::shaders::{
-    BAYER_DEMOSAIC_WGSL, CONVOLVE_H_DIRECT_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_DIRECT_WGSL,
-    CONVOLVE_V_WGSL, HIGHLIGHT_RECOVER_WGSL, MASKED_LERP_RGBA_F32_WGSL,
-    MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL, OPCHAIN_WGSL, RESAMPLE_H_WGSL, RESAMPLE_V_WGSL,
-    RGBA_F32_TO_U8_WGSL, RGBA_U8_TO_F32_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D,
-    validate_all_shaders, validate_software_shaders,
+    BAYER_DEMOSAIC_WGSL, CFA_DENOISE_WGSL, CONVOLVE_H_DIRECT_WGSL, CONVOLVE_H_WGSL,
+    CONVOLVE_V_DIRECT_WGSL, CONVOLVE_V_WGSL, HIGHLIGHT_RECOVER_WGSL, LTM_APPLY_WGSL,
+    LTM_BOX_H_WGSL, LTM_BOX_V_WGSL, LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL,
+    MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL, OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL,
+    RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL, RGBA_U8_TO_F32_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D,
+    XTRANS_DEMOSAIC_WGSL, specialize_pointwise_workgroup, validate_all_shaders,
+    validate_software_shaders,
 };
 
 static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
@@ -196,6 +200,245 @@ impl Default for WgpuConfig {
             enable_mappable_primary_buffers: true,
         }
     }
+}
+
+/// Maximum accepted [`GpuTuning::staging_alignment_bytes`] (`64 KiB`).
+const MAX_STAGING_ALIGNMENT_BYTES: u64 = 65_536;
+
+/// Maximum accepted [`GpuTuning::workgroup_2d`] invocation product.
+const MAX_GPU_TUNING_WORKGROUP_INVOCATIONS: u32 = 1024;
+
+/// Maximum accepted [`GpuTuning::tile_edge`].
+const MAX_GPU_TUNING_TILE_EDGE: u32 = 4096;
+
+/// Portable GPU execution tuning parameters (workgroup, tile, staging-ring, and
+/// working-set memory budget) consumed by [`WgpuBackend::with_gpu_tuning`] and
+/// [`PinnedStagingRing::for_tuning`].
+///
+/// Mirrors `libimg-hal`'s `TuningProfile` / `GpuBufferPlan` without adding a
+/// runtime crate dependency (the top-level `libimg` facade provides direct
+/// conversion helpers under `feature = "wgpu"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuTuning {
+    /// Preferred 2D workgroup `[x, y]` for shared-memory-free pointwise kernels
+    /// (`opchain`, `tonemap`), clamped to adapter limits as powers of two.
+    pub workgroup_2d: [u32; 2],
+    /// Recommended per-workgroup shared/threadgroup memory budget in bytes.
+    pub workgroup_storage_budget_bytes: u32,
+    /// Preferred square GPU processing tile edge in pixels (`1..=4096`).
+    pub tile_edge: u32,
+    /// Default staging policy applied when callers pass [`GpuStagingMode::Auto`].
+    pub staging_mode: GpuStagingMode,
+    /// Target per-direction staging-ring capacity in bytes for staged transfers
+    /// (`>= 4`). On zero-copy unified-memory adapters, [`PinnedStagingRing::for_tuning`]
+    /// keeps staging compact at the caller's aligned minimum instead.
+    pub staging_ring_bytes: u64,
+    /// Staging buffer alignment in bytes (power of two in `4..=65_536`; e.g.
+    /// `16_384` for Apple Silicon 16 KiB VM pages, `256` for discrete GPUs).
+    pub staging_alignment_bytes: u64,
+    /// Optional upper bound clamping [`ResourceBudget::max_live_bytes`] during
+    /// [`GpuGraph`] execution and tuned staging-ring allocation.
+    pub memory_budget_bytes: Option<u64>,
+}
+
+impl Default for GpuTuning {
+    fn default() -> Self {
+        Self {
+            workgroup_2d: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+            workgroup_storage_budget_bytes: MAX_WORKGROUP_STORAGE_BYTES,
+            tile_edge: 64,
+            staging_mode: GpuStagingMode::Auto,
+            staging_ring_bytes: 1024 * 1024,
+            staging_alignment_bytes: 64,
+            memory_budget_bytes: None,
+        }
+    }
+}
+
+impl GpuTuning {
+    /// Derive baseline [`GpuTuning`] directly from probed [`GpuAdapterInfo`].
+    pub fn for_adapter(info: &GpuAdapterInfo) -> Self {
+        const MIB: u64 = 1024 * 1024;
+        let (pref_wg, tile_edge, align, base_ring, mode) = match info.memory_architecture {
+            GpuMemoryArchitecture::Software => ([8, 8], 64, 64u64, MIB, GpuStagingMode::Staged),
+            GpuMemoryArchitecture::Discrete => {
+                ([16, 16], 128, 256u64, 32 * MIB, GpuStagingMode::Staged)
+            }
+            GpuMemoryArchitecture::Unified => {
+                let a = if info.is_apple_gpu { 16_384 } else { 4_096 };
+                if info.supports_mappable_primary_buffers {
+                    ([16, 16], 128, a, 2 * MIB, GpuStagingMode::ZeroCopy)
+                } else {
+                    ([16, 16], 128, a, 16 * MIB, GpuStagingMode::Staged)
+                }
+            }
+        };
+        let workgroup_2d = clamp_wg_2d(
+            pref_wg,
+            info.max_workgroup_size,
+            info.max_workgroup_invocations,
+        );
+        let mem_budget = (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes);
+        let staging_ring_bytes = match mem_budget {
+            Some(cap) => {
+                let raw = base_ring.min((cap / 4).max(COPY_ALIGN));
+                if raw >= align {
+                    (raw / align) * align
+                } else {
+                    (raw / COPY_ALIGN).max(1) * COPY_ALIGN
+                }
+            }
+            None => base_ring,
+        };
+        Self {
+            workgroup_2d,
+            workgroup_storage_budget_bytes: info
+                .max_workgroup_storage_bytes
+                .clamp(1, MAX_WORKGROUP_STORAGE_BYTES),
+            tile_edge,
+            staging_mode: mode,
+            staging_ring_bytes,
+            staging_alignment_bytes: align,
+            memory_budget_bytes: mem_budget,
+        }
+    }
+
+    /// Validate all tuning bounds.
+    pub fn validate(&self) -> ImgResult<()> {
+        let [wx, wy] = self.workgroup_2d;
+        if wx == 0 || wy == 0 || wx.saturating_mul(wy) > MAX_GPU_TUNING_WORKGROUP_INVOCATIONS {
+            return Err(ImgError::malformed(
+                format!(
+                    "GpuTuning.workgroup_2d [{wx}, {wy}] must be non-zero with product <= {MAX_GPU_TUNING_WORKGROUP_INVOCATIONS}"
+                ),
+                None,
+            ));
+        }
+        if self.workgroup_storage_budget_bytes == 0 {
+            return Err(ImgError::malformed(
+                "GpuTuning.workgroup_storage_budget_bytes must be >= 1",
+                None,
+            ));
+        }
+        if self.tile_edge == 0 || self.tile_edge > MAX_GPU_TUNING_TILE_EDGE {
+            return Err(ImgError::malformed(
+                format!(
+                    "GpuTuning.tile_edge must be in 1..={MAX_GPU_TUNING_TILE_EDGE}, got {}",
+                    self.tile_edge
+                ),
+                None,
+            ));
+        }
+        if self.staging_ring_bytes < COPY_ALIGN {
+            return Err(ImgError::malformed(
+                format!(
+                    "GpuTuning.staging_ring_bytes must be >= {COPY_ALIGN}, got {}",
+                    self.staging_ring_bytes
+                ),
+                None,
+            ));
+        }
+        if !self.staging_alignment_bytes.is_power_of_two()
+            || !(COPY_ALIGN..=MAX_STAGING_ALIGNMENT_BYTES).contains(&self.staging_alignment_bytes)
+        {
+            return Err(ImgError::malformed(
+                format!(
+                    "GpuTuning.staging_alignment_bytes must be a power of two in {COPY_ALIGN}..={MAX_STAGING_ALIGNMENT_BYTES}, got {}",
+                    self.staging_alignment_bytes
+                ),
+                None,
+            ));
+        }
+        if let Some(0) = self.memory_budget_bytes {
+            return Err(ImgError::malformed(
+                "GpuTuning.memory_budget_bytes must be >= 1 when specified",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Return `budget` with `max_live_bytes` clamped to `self.memory_budget_bytes` when set.
+    #[must_use]
+    pub fn effective_budget(&self, budget: &ResourceBudget) -> ResourceBudget {
+        let mut out = budget.clone();
+        if let Some(cap) = self.memory_budget_bytes
+            && out.max_live_bytes > cap
+        {
+            out.max_live_bytes = cap;
+        }
+        out
+    }
+
+    /// Compute the aligned per-direction staging capacity for `min_bytes`.
+    ///
+    /// On unified-memory (or explicit zero-copy) paths with `zero_copy_active`,
+    /// avoids reserving `staging_ring_bytes` of redundant staging RAM and aligns
+    /// only `min_bytes`.
+    pub fn staging_capacity_for(
+        &self,
+        min_bytes: u64,
+        arch: GpuMemoryArchitecture,
+        zero_copy_active: bool,
+    ) -> ImgResult<u64> {
+        self.validate()?;
+        let compact = zero_copy_active
+            && (arch == GpuMemoryArchitecture::Unified
+                || self.staging_mode == GpuStagingMode::ZeroCopy);
+        let target = if compact {
+            min_bytes.max(COPY_ALIGN)
+        } else {
+            min_bytes.max(self.staging_ring_bytes).max(COPY_ALIGN)
+        };
+        align_up_pow2(target, self.staging_alignment_bytes)
+    }
+
+    fn clamp_workgroup_to_limits(&self, limits: &wgpu::Limits) -> [u32; 2] {
+        clamp_wg_2d(
+            self.workgroup_2d,
+            [
+                limits.max_compute_workgroup_size_x,
+                limits.max_compute_workgroup_size_y,
+                limits.max_compute_workgroup_size_z,
+            ],
+            limits.max_compute_invocations_per_workgroup,
+        )
+    }
+}
+
+#[inline]
+const fn floor_pow2_u32(v: u32) -> u32 {
+    if v <= 1 {
+        1
+    } else {
+        1u32 << (31 - v.leading_zeros())
+    }
+}
+
+fn clamp_wg_2d(preferred: [u32; 2], max_size: [u32; 3], max_invocations: u32) -> [u32; 2] {
+    let max_x = max_size[0].max(1);
+    let max_y = max_size[1].max(1);
+    let max_inv = max_invocations.clamp(1, MAX_GPU_TUNING_WORKGROUP_INVOCATIONS);
+    let mut x = floor_pow2_u32(preferred[0].min(max_x));
+    let mut y = floor_pow2_u32(preferred[1].min(max_y));
+    while u64::from(x) * u64::from(y) > u64::from(max_inv) && (x > 1 || y > 1) {
+        if x >= y && x > 1 {
+            x /= 2;
+        } else {
+            y /= 2;
+        }
+    }
+    [x, y]
+}
+
+fn align_up_pow2(bytes: u64, align: u64) -> ImgResult<u64> {
+    let a = align.max(COPY_ALIGN);
+    debug_assert!(a.is_power_of_two());
+    let mask = a - 1;
+    bytes
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| ImgError::overflow("gpu_align_up_pow2", Some(bytes), Some(a)))
 }
 
 /// Sanitized adapter metadata discovered by [`WgpuBackend`] or [`probe_adapter`] (never includes
@@ -643,6 +886,261 @@ impl GpuHighlightRecoverParams {
     }
 }
 
+/// Compact 72-bit packed 6x6 X-Trans CFA RGB-index pattern (`0 = R`, `1 = G`, `2 = B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GpuXTransPattern {
+    /// 36 row-major 2-bit RGB indices (`0..16` in `[0]`, `16..32` in `[1]`, `32..36` in `[2]`).
+    bits: [u32; 3],
+}
+
+const fn pack_xtrans_rgb_unchecked(cells: [u8; 36]) -> [u32; 3] {
+    let mut bits = [0u32; 3];
+    let mut i = 0usize;
+    while i < 36 {
+        let word = i / 16;
+        let shift = (i % 16) * 2;
+        bits[word] |= ((cells[i] & 3) as u32) << shift;
+        i += 1;
+    }
+    bits
+}
+
+impl GpuXTransPattern {
+    /// Standard Fujifilm 6x6 X-Trans CFA layout (20 G, 8 R, 8 B), matching
+    /// `libimg_raw::XTransPattern::STANDARD`.
+    pub const STANDARD: Self = Self {
+        bits: pack_xtrans_rgb_unchecked([
+            1, 2, 1, 1, 0, 1, // row 0
+            0, 1, 0, 2, 1, 2, // row 1
+            1, 2, 1, 1, 0, 1, // row 2
+            1, 0, 1, 1, 2, 1, // row 3
+            2, 1, 2, 0, 1, 0, // row 4
+            1, 0, 1, 1, 2, 1, // row 5
+        ]),
+    };
+
+    /// Pack and validate 36 row-major RGB indices (`0 = R`, `1 = G`, `2 = B`).
+    /// Requires at least one cell of each primary.
+    pub fn from_rgb_indices(cells: [u8; 36]) -> ImgResult<Self> {
+        let mut seen = [false; 3];
+        for (i, &c) in cells.iter().enumerate() {
+            if c > 2 {
+                return Err(ImgError::malformed(
+                    format!("xtrans pattern cell[{i}] must be in 0..=2, got {c}"),
+                    None,
+                ));
+            }
+            seen[usize::from(c)] = true;
+        }
+        if !(seen[0] && seen[1] && seen[2]) {
+            return Err(ImgError::malformed(
+                "xtrans pattern must contain at least one R, G, and B photosite",
+                None,
+            ));
+        }
+        Ok(Self {
+            bits: pack_xtrans_rgb_unchecked(cells),
+        })
+    }
+
+    /// Return the RGB channel index (`0 = R`, `1 = G`, `2 = B`) at `(x, y)`.
+    #[inline]
+    pub const fn channel_at(&self, x: u32, y: u32) -> u8 {
+        let idx = ((y % 6) * 6 + (x % 6)) as usize;
+        ((self.bits[idx / 16] >> ((idx % 16) * 2)) & 3) as u8
+    }
+
+    /// Unpack to 36 row-major RGB channel indices.
+    pub const fn to_rgb_indices(&self) -> [u8; 36] {
+        let mut out = [0u8; 36];
+        let mut i = 0usize;
+        while i < 36 {
+            out[i] = ((self.bits[i / 16] >> ((i % 16) * 2)) & 3) as u8;
+            i += 1;
+        }
+        out
+    }
+
+    /// Validate packed bits (including deserialized values).
+    pub fn validate(&self) -> ImgResult<()> {
+        if (self.bits[2] & !0xff) != 0 {
+            return Err(ImgError::malformed(
+                "xtrans pattern has non-zero reserved upper bits",
+                None,
+            ));
+        }
+        let _ = Self::from_rgb_indices(self.to_rgb_indices())?;
+        Ok(())
+    }
+
+    #[inline]
+    const fn as_vec4_u32(&self) -> [u32; 4] {
+        [self.bits[0], self.bits[1], self.bits[2], 0]
+    }
+}
+
+impl Default for GpuXTransPattern {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+/// Parameters for GPU SmartRAW 6x6 X-Trans IDW bilinear demosaicing (`BayerF32 -> RgbaF32`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuXTransDemosaicParams {
+    #[serde(default)]
+    pub pattern: GpuXTransPattern,
+    /// Optional pre-demosaic `[R, G, B]` white-balance gains (all finite and `> 0.0`).
+    pub wb_gains: [f32; 3],
+}
+
+impl GpuXTransDemosaicParams {
+    pub const fn new(pattern: GpuXTransPattern) -> Self {
+        Self {
+            pattern,
+            wb_gains: [1.0, 1.0, 1.0],
+        }
+    }
+
+    pub fn validate(&self) -> ImgResult<()> {
+        self.pattern.validate()?;
+        validate_wb_gains(self.wb_gains, "xtrans_demosaic")
+    }
+}
+
+/// Parameters for GPU SmartRAW pre-demosaic CFA denoising (`BayerF32 -> BayerF32`),
+/// matching `libimg_raw::denoise_cfa_plane` for Bayer and 6x6 X-Trans mosaics.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuCfaDenoiseParams {
+    pub pattern: CfaPattern,
+    /// Optional explicit 6x6 X-Trans layout (defaults to [`GpuXTransPattern::STANDARD`]
+    /// when `pattern == CfaPattern::XTrans6x6`; ignored for Bayer patterns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xtrans: Option<GpuXTransPattern>,
+    /// Same-channel impulse (hot/dead pixel) rejection threshold in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub impulse_threshold: f32,
+    /// Bayer `Gr`/`Gb` green-equilibration threshold in `[0.0, 1.0]` (ignored on X-Trans).
+    #[serde(default)]
+    pub green_equilibration: f32,
+    /// Same-channel 5x5 edge-preserving bilateral luma strength in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub luma_strength: f32,
+    /// Edge and fine-texture preservation in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub detail_preserve: f32,
+}
+
+impl GpuCfaDenoiseParams {
+    pub const fn new(pattern: CfaPattern) -> Self {
+        Self {
+            pattern,
+            xtrans: None,
+            impulse_threshold: 0.0,
+            green_equilibration: 0.0,
+            luma_strength: 0.0,
+            detail_preserve: 0.0,
+        }
+    }
+
+    /// Return `true` when no CFA denoise sub-pass is active for `self.pattern`.
+    #[inline]
+    pub const fn is_off(&self) -> bool {
+        self.impulse_threshold <= 0.0
+            && (self.green_equilibration <= 0.0 || matches!(self.pattern, CfaPattern::XTrans6x6))
+            && self.luma_strength <= 0.0
+    }
+
+    pub fn validate(&self) -> ImgResult<()> {
+        if self.pattern == CfaPattern::XTrans6x6 {
+            if let Some(ref xp) = self.xtrans {
+                xp.validate()?;
+            }
+        } else {
+            let _ = bayer_pattern_xor(self.pattern)?;
+        }
+        for (name, v) in [
+            ("impulse_threshold", self.impulse_threshold),
+            ("green_equilibration", self.green_equilibration),
+            ("luma_strength", self.luma_strength),
+            ("detail_preserve", self.detail_preserve),
+        ] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(ImgError::malformed(
+                    format!("cfa_denoise {name} must be finite and in [0.0, 1.0]"),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn pass_modes(&self) -> ([u32; 3], usize) {
+        let mut modes = [3u32, 0, 0];
+        let mut n = 0usize;
+        if self.impulse_threshold > 0.0 {
+            modes[n] = 0;
+            n += 1;
+        }
+        if self.green_equilibration > 0.0 && self.pattern != CfaPattern::XTrans6x6 {
+            modes[n] = 1;
+            n += 1;
+        }
+        if self.luma_strength > 0.0 {
+            modes[n] = 2;
+            n += 1;
+        }
+        if n == 0 { ([3, 0, 0], 1) } else { (modes, n) }
+    }
+}
+
+/// Parameters for GPU SmartRAW post-demosaic 5x5 edge-preserving luma/chroma denoising
+/// (`RgbaF32 -> RgbaF32`), matching `libimg_raw::denoise_rgba_f32`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuRawDenoiseParams {
+    /// Post-demosaic bilateral luminance denoise strength in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub luma_strength: f32,
+    /// Post-demosaic luma-guided opponent chroma denoise strength in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub chroma_strength: f32,
+    /// Edge and fine-texture preservation in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub detail_preserve: f32,
+    /// Opponent chroma bias in `[-1.0, 1.0]` (`+` favors `Cb`, `-` favors `Cr`).
+    #[serde(default)]
+    pub chroma_balance: f32,
+}
+
+impl GpuRawDenoiseParams {
+    #[inline]
+    pub const fn is_off(&self) -> bool {
+        self.luma_strength <= 0.0 && self.chroma_strength <= 0.0
+    }
+
+    pub fn validate(&self) -> ImgResult<()> {
+        for (name, v) in [
+            ("luma_strength", self.luma_strength),
+            ("chroma_strength", self.chroma_strength),
+            ("detail_preserve", self.detail_preserve),
+        ] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(ImgError::malformed(
+                    format!("raw_denoise {name} must be finite and in [0.0, 1.0]"),
+                    None,
+                ));
+            }
+        }
+        if !self.chroma_balance.is_finite() || !(-1.0..=1.0).contains(&self.chroma_balance) {
+            return Err(ImgError::malformed(
+                "raw_denoise chroma_balance must be finite and in [-1.0, 1.0]",
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// GPU-resident compute stage executed over ping-pong `vec4<f32>` `STORAGE` buffers without host
 /// readbacks.
 #[derive(Debug, Clone, PartialEq)]
@@ -651,8 +1149,16 @@ pub enum GpuStage {
     OpChain(GpuOpChainParams),
     /// Scene-referred global tone mapping (`Reinhard`, `Aces`, `AgX`, `Filmic`).
     ToneMap(PreparedToneMap),
+    /// Extended global filmic/AgX highlight roll-off or flat-log tone mapping.
+    ToneMapRolloff(PreparedToneMapRolloff),
+    /// Edge-aware guided-filter local tone mapping followed by a global curve.
+    LocalToneMap(LocalToneMapParams),
+    /// Edge-aware guided-filter local tone mapping followed by an extended roll-off curve.
+    LocalToneMapRolloff(LocalToneMapRolloffParams),
     /// SmartRAW highlight channel recovery (`Clip`, `ColorRatio`, `Lch`).
     HighlightRecover(GpuHighlightRecoverParams),
+    /// SmartRAW post-demosaic 5x5 edge-preserving luma/chroma denoise.
+    RawDenoise(GpuRawDenoiseParams),
     /// Separable 2D convolution (`convolve_h` ping->pong followed by `convolve_v` pong->ping).
     SeparableConvolve {
         weights: Vec<f32>,
@@ -702,14 +1208,62 @@ impl GpuStage {
         Ok(Self::ToneMap(prep))
     }
 
+    /// Validated extended filmic/AgX highlight roll-off or flat-log tone-mapping stage.
+    pub fn tone_map_rolloff(params: ToneMapRolloffParams) -> ImgResult<Self> {
+        params.validate()?;
+        let prep = PreparedToneMapRolloff::new(params);
+        validate_prepared_tonemap_rolloff(&prep)?;
+        Ok(Self::ToneMapRolloff(prep))
+    }
+
+    /// Validated edge-aware guided-filter local tone-mapping stage.
+    pub fn local_tone_map(params: LocalToneMapParams) -> ImgResult<Self> {
+        params.validate()?;
+        Ok(Self::LocalToneMap(params))
+    }
+
+    /// Validated edge-aware guided-filter local tone-mapping stage with extended roll-off.
+    pub fn local_tone_map_rolloff(params: LocalToneMapRolloffParams) -> ImgResult<Self> {
+        params.validate()?;
+        Ok(Self::LocalToneMapRolloff(params))
+    }
+
+    /// Validated SmartRAW post-demosaic luma/chroma denoise stage.
+    pub fn raw_denoise(params: GpuRawDenoiseParams) -> ImgResult<Self> {
+        params.validate()?;
+        Ok(Self::RawDenoise(params))
+    }
+
+    /// RGB 3x3 color-matrix stage preserving alpha, reusing the fused `opchain` kernel.
+    pub const fn color_matrix_3x3(matrix: [[f32; 3]; 3]) -> Self {
+        Self::OpChain(GpuOpChainParams::color_matrix_3x3(matrix))
+    }
+
     /// Number of compute kernel dispatches contributed by this stage (`2` for separable `H+V`,
-    /// `1` for pointwise, tone map, highlight recovery, or non-empty sparse mask).
+    /// `7` for active guided-filter local tone mapping, `1` for pointwise, tone map,
+    /// highlight recovery, raw denoise, no-op local tone map, or non-empty sparse mask).
     pub const fn kernel_count(&self) -> usize {
         match self {
             Self::OpChain(_)
             | Self::ToneMap(_)
+            | Self::ToneMapRolloff(_)
             | Self::HighlightRecover(_)
+            | Self::RawDenoise(_)
             | Self::MaskedLerp { .. } => 1,
+            Self::LocalToneMap(p) => {
+                if p.is_local_noop() {
+                    1
+                } else {
+                    7
+                }
+            }
+            Self::LocalToneMapRolloff(p) => {
+                if p.is_local_noop() {
+                    1
+                } else {
+                    7
+                }
+            }
             Self::SeparableConvolve { .. } => 2,
         }
     }
@@ -718,7 +1272,11 @@ impl GpuStage {
         match self {
             Self::OpChain(p) => p.validate(),
             Self::ToneMap(p) => validate_prepared_tonemap(p),
+            Self::ToneMapRolloff(p) => validate_prepared_tonemap_rolloff(p),
+            Self::LocalToneMap(p) => p.validate(),
+            Self::LocalToneMapRolloff(p) => p.validate(),
             Self::HighlightRecover(p) => p.validate(),
+            Self::RawDenoise(p) => p.validate(),
             Self::SeparableConvolve { weights, .. } => {
                 let _ = validate_convolve_weights(weights)?;
                 Ok(())
@@ -1122,6 +1680,51 @@ impl PinnedStagingRing {
         Self::with_ledger(backend, upload_bytes, readback_bytes, budget, ledger)
     }
 
+    /// Allocate a persistent staging ring sized and aligned according to `tuning`
+    /// and the active adapter's [`GpuMemoryArchitecture`].
+    ///
+    /// On zero-copy unified-memory adapters, keeps each direction compact at the
+    /// aligned `min_*_bytes`. On staged/discrete adapters, pre-sizes up to
+    /// `tuning.staging_ring_bytes` when `budget` permits, falling back to the
+    /// aligned `min_*_bytes` on tighter budgets (and still failing loudly if the
+    /// required minimum itself exceeds the effective budget).
+    pub fn for_tuning(
+        backend: &WgpuBackend,
+        tuning: &GpuTuning,
+        min_upload_bytes: u64,
+        min_readback_bytes: u64,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Self> {
+        budget.validate()?;
+        tuning.validate()?;
+        let eff_budget = tuning.effective_budget(budget);
+        let arch = backend.memory_architecture();
+        let zc_active = match tuning.staging_mode {
+            GpuStagingMode::Auto => backend.uses_zero_copy_staging(),
+            GpuStagingMode::Staged => false,
+            GpuStagingMode::ZeroCopy => backend.mappable_primary_buffers_enabled,
+        };
+        let mut up = tuning.staging_capacity_for(min_upload_bytes, arch, zc_active)?;
+        let mut dn = tuning.staging_capacity_for(min_readback_bytes, arch, zc_active)?;
+        let cap = eff_budget.max_live_bytes.min(eff_budget.max_total_bytes);
+        if up.saturating_add(dn) > cap {
+            up = align_up_pow2(
+                min_upload_bytes.max(COPY_ALIGN),
+                tuning.staging_alignment_bytes,
+            )?;
+            dn = align_up_pow2(
+                min_readback_bytes.max(COPY_ALIGN),
+                tuning.staging_alignment_bytes,
+            )?;
+            if up.saturating_add(dn) > cap {
+                up = align_up_copy(min_upload_bytes.max(COPY_ALIGN))?;
+                dn = align_up_copy(min_readback_bytes.max(COPY_ALIGN))?;
+            }
+        }
+        let ledger = GpuVramLedger::new();
+        Self::with_ledger(backend, up, dn, &eff_budget, ledger)
+    }
+
     fn with_ledger(
         backend: &WgpuBackend,
         upload_bytes: u64,
@@ -1250,6 +1853,9 @@ pub struct WgpuBackend {
     timestamp_query_enabled: bool,
     timestamp_period_ns: f32,
     mappable_primary_buffers_enabled: bool,
+    tuning: GpuTuning,
+    pointwise_wg: [u32; 2],
+    tonemap_wgsl: Option<String>,
     u8_to_f32: CompiledPipeline,
     opchain: CompiledPipeline,
     f32_to_u8: CompiledPipeline,
@@ -1262,6 +1868,13 @@ pub struct WgpuBackend {
     mipmap_2x2: OnceLock<CompiledPipeline>,
     bayer_demosaic: OnceLock<CompiledPipeline>,
     highlight_recover: OnceLock<CompiledPipeline>,
+    cfa_denoise: OnceLock<CompiledPipeline>,
+    xtrans_demosaic: OnceLock<CompiledPipeline>,
+    raw_denoise: OnceLock<CompiledPipeline>,
+    ltm_prep: OnceLock<CompiledPipeline>,
+    ltm_box_h: OnceLock<CompiledPipeline>,
+    ltm_box_v: OnceLock<CompiledPipeline>,
+    ltm_apply: OnceLock<CompiledPipeline>,
     queue: wgpu::Queue,
     device: wgpu::Device,
     // Must stay last (struct fields drop in declaration order) so every pipeline, queue, and
@@ -1475,6 +2088,9 @@ impl WgpuBackend {
             timestamp_query_enabled,
             timestamp_period_ns,
             mappable_primary_buffers_enabled,
+            tuning: GpuTuning::default(),
+            pointwise_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+            tonemap_wgsl: None,
             u8_to_f32,
             opchain,
             f32_to_u8,
@@ -1487,6 +2103,13 @@ impl WgpuBackend {
             mipmap_2x2: OnceLock::new(),
             bayer_demosaic: OnceLock::new(),
             highlight_recover: OnceLock::new(),
+            cfa_denoise: OnceLock::new(),
+            xtrans_demosaic: OnceLock::new(),
+            raw_denoise: OnceLock::new(),
+            ltm_prep: OnceLock::new(),
+            ltm_box_h: OnceLock::new(),
+            ltm_box_v: OnceLock::new(),
+            ltm_apply: OnceLock::new(),
             queue,
             device,
             device_lease,
@@ -1534,9 +2157,93 @@ impl WgpuBackend {
             )
     }
 
+    /// Apply validated [`GpuTuning`] (workgroup size, staging policy, and optional
+    /// working-set memory budget) to this backend.
+    ///
+    /// When the adapter-clamped `workgroup_2d` differs from the active pointwise
+    /// workgroup (default `[16, 16]`), `opchain` and `tonemap` are specialized and
+    /// re-validated through `naga` (with `tonemap` still compiled lazily on first use).
+    pub fn with_gpu_tuning(mut self, tuning: GpuTuning) -> ImgResult<Self> {
+        tuning.validate()?;
+        let pw_wg = tuning.clamp_workgroup_to_limits(&self.limits);
+        if pw_wg != self.pointwise_wg {
+            let unary_bgl = [bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)];
+            if pw_wg == [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D] {
+                self.opchain = compile_pipeline(
+                    &self.device,
+                    "libimg-opchain",
+                    OPCHAIN_WGSL,
+                    "opchain",
+                    &unary_bgl,
+                );
+                self.tonemap_wgsl = None;
+            } else {
+                let op_src = specialize_pointwise_workgroup("opchain", OPCHAIN_WGSL, pw_wg)?;
+                let tm_src = specialize_pointwise_workgroup("tonemap", TONEMAP_WGSL, pw_wg)?;
+                self.opchain = compile_pipeline(
+                    &self.device,
+                    "libimg-opchain-tuned",
+                    &op_src,
+                    "opchain",
+                    &unary_bgl,
+                );
+                self.tonemap_wgsl = Some(tm_src);
+            }
+            self.tonemap = OnceLock::new();
+            self.pointwise_wg = pw_wg;
+        }
+        self.tuning = tuning;
+        Ok(self)
+    }
+
+    /// Return the active [`GpuTuning`] configuration.
+    #[inline]
+    pub const fn tuning(&self) -> &GpuTuning {
+        &self.tuning
+    }
+
+    /// Return the active adapter-clamped 2D workgroup used for pointwise `opchain`
+    /// and `tonemap` dispatches.
+    #[inline]
+    pub const fn effective_pointwise_workgroup_2d(&self) -> [u32; 2] {
+        self.pointwise_wg
+    }
+
+    /// Return `budget` clamped by `self.tuning().memory_budget_bytes` when set.
+    #[must_use]
+    pub fn effective_budget(&self, budget: &ResourceBudget) -> ResourceBudget {
+        self.tuning.effective_budget(budget)
+    }
+
+    /// Validate and plan `graph` against this backend's exact adapter dispatch limit,
+    /// active tuned pointwise workgroup, and effective [`GpuTuning::memory_budget_bytes`].
+    pub fn plan_graph(
+        &self,
+        width: u32,
+        height: u32,
+        format: GpuImageFormat,
+        graph: &GpuGraph,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphPlan> {
+        let eff = self.effective_budget(budget);
+        let (plan, _) = graph.plan_with_limits(
+            width,
+            height,
+            format,
+            self.limits.max_compute_workgroups_per_dimension,
+            self.pointwise_wg,
+            &eff,
+        )?;
+        Ok(plan)
+    }
+
     #[inline]
     const fn resolve_zero_copy(&self, mode: GpuStagingMode) -> bool {
-        match mode {
+        let effective = match mode {
+            GpuStagingMode::Auto => self.tuning.staging_mode,
+            other => other,
+        };
+        match effective {
             GpuStagingMode::Auto => self.uses_zero_copy_staging(),
             GpuStagingMode::Staged => false,
             GpuStagingMode::ZeroCopy => self.mappable_primary_buffers_enabled,
@@ -1617,10 +2324,11 @@ impl WgpuBackend {
 
     fn tonemap_pipeline(&self) -> &CompiledPipeline {
         self.tonemap.get_or_init(|| {
+            let src = self.tonemap_wgsl.as_deref().unwrap_or(TONEMAP_WGSL);
             compile_pipeline(
                 &self.device,
                 "libimg-tonemap",
-                TONEMAP_WGSL,
+                src,
                 "tonemap",
                 &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
             )
@@ -1699,15 +2407,137 @@ impl WgpuBackend {
         })
     }
 
+    fn cfa_denoise_pipeline(&self) -> &CompiledPipeline {
+        self.cfa_denoise.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-cfa-denoise",
+                CFA_DENOISE_WGSL,
+                "cfa_denoise",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    fn xtrans_demosaic_pipeline(&self) -> &CompiledPipeline {
+        self.xtrans_demosaic.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-xtrans-demosaic",
+                XTRANS_DEMOSAIC_WGSL,
+                "xtrans_demosaic",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    fn raw_denoise_pipeline(&self) -> &CompiledPipeline {
+        self.raw_denoise.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-raw-denoise",
+                RAW_DENOISE_WGSL,
+                "raw_denoise",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    fn ltm_prep_pipeline(&self) -> &CompiledPipeline {
+        self.ltm_prep.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-ltm-prep",
+                LTM_PREP_WGSL,
+                "ltm_prep",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    fn ltm_box_h_pipeline(&self) -> &CompiledPipeline {
+        self.ltm_box_h.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-ltm-box-h",
+                LTM_BOX_H_WGSL,
+                "ltm_box_h",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    fn ltm_box_v_pipeline(&self) -> &CompiledPipeline {
+        self.ltm_box_v.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-ltm-box-v",
+                LTM_BOX_V_WGSL,
+                "ltm_box_v",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    fn ltm_apply_pipeline(&self) -> &CompiledPipeline {
+        self.ltm_apply.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-ltm-apply",
+                LTM_APPLY_WGSL,
+                "ltm_apply",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    fn warm_ltm_pipelines(&self) {
+        let _ = (
+            self.ltm_prep_pipeline(),
+            self.ltm_box_h_pipeline(),
+            self.ltm_box_v_pipeline(),
+            self.ltm_apply_pipeline(),
+            self.tonemap_pipeline(),
+        );
+    }
+
     fn warm_graph_pipelines(&self, graph: &GpuGraph) {
         for op in &graph.ops {
             match op {
                 GpuGraphOp::OpChain(_) => {}
-                GpuGraphOp::ToneMap(_) => {
+                GpuGraphOp::ToneMap(_) | GpuGraphOp::ToneMapRolloff(_) => {
                     let _ = self.tonemap_pipeline();
+                }
+                GpuGraphOp::LocalToneMap(p) => {
+                    if p.is_local_noop() {
+                        let _ = self.tonemap_pipeline();
+                    } else {
+                        self.warm_ltm_pipelines();
+                    }
+                }
+                GpuGraphOp::LocalToneMapRolloff(p) => {
+                    if p.is_local_noop() {
+                        let _ = self.tonemap_pipeline();
+                    } else {
+                        self.warm_ltm_pipelines();
+                    }
                 }
                 GpuGraphOp::HighlightRecover(_) => {
                     let _ = self.highlight_recover_pipeline();
+                }
+                GpuGraphOp::CfaDenoise(_) => {
+                    let _ = self.cfa_denoise_pipeline();
+                }
+                GpuGraphOp::XTransDemosaic(_) => {
+                    let _ = self.xtrans_demosaic_pipeline();
+                }
+                GpuGraphOp::RawDenoise(_) => {
+                    let _ = self.raw_denoise_pipeline();
                 }
                 GpuGraphOp::SeparableConvolve { .. } => {
                     let _ = self.convolve_h_pipeline();
@@ -3104,21 +3934,31 @@ impl WgpuBackend {
     }
 
     fn dispatch_2d_chunks(&self, width: u32, height: u32) -> Vec<(u32, u32, u32, u32)> {
+        self.dispatch_2d_chunks_for_wg(width, height, [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D])
+    }
+
+    fn dispatch_2d_chunks_for_wg(
+        &self,
+        width: u32,
+        height: u32,
+        wg: [u32; 2],
+    ) -> Vec<(u32, u32, u32, u32)> {
+        let wx = wg[0].max(1);
+        let wy = wg[1].max(1);
         let max_wg = self.limits.max_compute_workgroups_per_dimension.max(1);
-        let max_px = max_wg
-            .saturating_mul(WORKGROUP_EDGE_2D)
-            .max(WORKGROUP_EDGE_2D);
+        let max_px_x = max_wg.saturating_mul(wx).max(wx);
+        let max_px_y = max_wg.saturating_mul(wy).max(wy);
         let mut chunks = Vec::new();
         let mut oy = 0u32;
         while oy < height {
             let rem_y = height - oy;
-            let span_y = rem_y.min(max_px);
-            let wg_y = span_y.div_ceil(WORKGROUP_EDGE_2D);
+            let span_y = rem_y.min(max_px_y);
+            let wg_y = span_y.div_ceil(wy);
             let mut ox = 0u32;
             while ox < width {
                 let rem_x = width - ox;
-                let span_x = rem_x.min(max_px);
-                let wg_x = span_x.div_ceil(WORKGROUP_EDGE_2D);
+                let span_x = rem_x.min(max_px_x);
+                let wg_x = span_x.div_ceil(wx);
                 chunks.push((ox, oy, wg_x, wg_y));
                 ox = ox.saturating_add(span_x);
             }
@@ -3278,12 +4118,13 @@ impl WgpuBackend {
         budget: &ResourceBudget,
     ) -> ImgResult<Vec<PreparedStage>> {
         let chunks_2d = self.dispatch_2d_chunks(width, height);
+        let pw_chunks = self.dispatch_2d_chunks_for_wg(width, height, self.pointwise_wg);
         let mut out = Vec::with_capacity(stages.len());
         for stage in stages {
             match stage {
                 GpuStage::OpChain(params) => {
-                    let mut chunk_uniforms = Vec::with_capacity(chunks_2d.len());
-                    for &(ox, oy, wg_x, wg_y) in &chunks_2d {
+                    let mut chunk_uniforms = Vec::with_capacity(pw_chunks.len());
+                    for &(ox, oy, wg_x, wg_y) in &pw_chunks {
                         let raw = params.encode_uniform(width, height, ox, oy);
                         let ubuf =
                             self.upload_uniform_bytes(ledger, "libimg-opchain-u", &raw, budget)?;
@@ -3322,11 +4163,43 @@ impl WgpuBackend {
                     let chunk_uniforms = self.upload_chunk_uniforms(
                         ledger,
                         "libimg-tonemap-u",
-                        &chunks_2d,
+                        &pw_chunks,
                         budget,
                         |ox, oy| encode_tonemap_uniform(prep, width, height, ox, oy),
                     )?;
                     out.push(PreparedStage::ToneMap { chunk_uniforms });
+                }
+                GpuStage::ToneMapRolloff(prep) => {
+                    validate_prepared_tonemap_rolloff(prep)?;
+                    let _ = self.tonemap_pipeline();
+                    let chunk_uniforms = self.upload_chunk_uniforms(
+                        ledger,
+                        "libimg-tonemap-rolloff-u",
+                        &pw_chunks,
+                        budget,
+                        |ox, oy| encode_tonemap_rolloff_uniform(prep, width, height, ox, oy),
+                    )?;
+                    out.push(PreparedStage::ToneMap { chunk_uniforms });
+                }
+                GpuStage::LocalToneMap(params) => {
+                    let spec = LtmSpec::from_global(*params)?;
+                    out.push(self.prepare_ltm_stage(
+                        ledger,
+                        (width, height),
+                        (&chunks_2d, &pw_chunks),
+                        spec,
+                        budget,
+                    )?);
+                }
+                GpuStage::LocalToneMapRolloff(params) => {
+                    let spec = LtmSpec::from_rolloff(*params)?;
+                    out.push(self.prepare_ltm_stage(
+                        ledger,
+                        (width, height),
+                        (&chunks_2d, &pw_chunks),
+                        spec,
+                        budget,
+                    )?);
                 }
                 GpuStage::HighlightRecover(params) => {
                     params.validate()?;
@@ -3339,6 +4212,18 @@ impl WgpuBackend {
                         |ox, oy| encode_highlight_uniform(params, width, height, ox, oy),
                     )?;
                     out.push(PreparedStage::HighlightRecover { chunk_uniforms });
+                }
+                GpuStage::RawDenoise(params) => {
+                    params.validate()?;
+                    let _ = self.raw_denoise_pipeline();
+                    let chunk_uniforms = self.upload_chunk_uniforms(
+                        ledger,
+                        "libimg-raw-denoise-u",
+                        &chunks_2d,
+                        budget,
+                        |ox, oy| encode_raw_denoise_uniform(params, width, height, ox, oy),
+                    )?;
+                    out.push(PreparedStage::RawDenoise { chunk_uniforms });
                 }
                 GpuStage::MaskedLerp { mask } => {
                     let _ = self.masked_lerp_pipeline();
@@ -3506,6 +4391,35 @@ impl WgpuBackend {
                         ts_cursor,
                     );
                     cur = next;
+                }
+                PreparedStage::RawDenoise { chunk_uniforms } => {
+                    let next = 1 - cur;
+                    self.dispatch_unary_chunks(
+                        encoder,
+                        ledger,
+                        (self.raw_denoise_pipeline(), "libimg-raw-denoise-pass"),
+                        (ping_pong[cur], ping_pong[next]),
+                        chunk_uniforms,
+                        ts_cursor,
+                    );
+                    cur = next;
+                }
+                PreparedStage::LocalToneMap {
+                    ltm,
+                    scratch_a,
+                    scratch_b,
+                } => {
+                    let mid = 1 - cur;
+                    let dst = cur;
+                    self.dispatch_ltm(
+                        encoder,
+                        ledger,
+                        (ping_pong[cur], ping_pong[mid], ping_pong[dst]),
+                        (&scratch_a.buffer, &scratch_b.buffer),
+                        ltm,
+                        ts_cursor,
+                    );
+                    cur = dst;
                 }
                 PreparedStage::MaskedLerp(prep) => {
                     let Some(base) = mask_base else {
@@ -3871,6 +4785,43 @@ impl PreparedMask {
     }
 }
 
+type DispatchChunk2D = (u32, u32, u32, u32);
+
+struct PreparedLtm {
+    prep_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+    box_h_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+    box_v_coeff_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+    box_v_mean_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+    apply_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+    tm_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+}
+
+impl PreparedLtm {
+    fn pass_count(&self) -> usize {
+        self.prep_chunks.len()
+            + self.box_h_chunks.len() * 2
+            + self.box_v_coeff_chunks.len()
+            + self.box_v_mean_chunks.len()
+            + self.apply_chunks.len()
+            + self.tm_chunks.len()
+    }
+
+    fn collect_buffers(self, dst: &mut Vec<TrackedGpuBuffer>) {
+        for list in [
+            self.prep_chunks,
+            self.box_h_chunks,
+            self.box_v_coeff_chunks,
+            self.box_v_mean_chunks,
+            self.apply_chunks,
+            self.tm_chunks,
+        ] {
+            for (u, _, _) in list {
+                dst.push(u);
+            }
+        }
+    }
+}
+
 enum PreparedStage {
     OpChain {
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
@@ -3880,6 +4831,14 @@ enum PreparedStage {
     },
     HighlightRecover {
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
+    },
+    RawDenoise {
+        chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
+    },
+    LocalToneMap {
+        ltm: Box<PreparedLtm>,
+        scratch_a: TrackedGpuBuffer,
+        scratch_b: TrackedGpuBuffer,
     },
     SeparableConvolve {
         weights: TrackedGpuBuffer,
@@ -3893,7 +4852,9 @@ impl PreparedStage {
         match self {
             Self::OpChain { chunk_uniforms }
             | Self::ToneMap { chunk_uniforms }
-            | Self::HighlightRecover { chunk_uniforms } => chunk_uniforms.len(),
+            | Self::HighlightRecover { chunk_uniforms }
+            | Self::RawDenoise { chunk_uniforms } => chunk_uniforms.len(),
+            Self::LocalToneMap { ltm, .. } => ltm.pass_count(),
             Self::SeparableConvolve { chunk_uniforms, .. } => chunk_uniforms.len() * 2,
             Self::MaskedLerp(m) => m.chunk_uniforms.len(),
         }
@@ -3903,10 +4864,20 @@ impl PreparedStage {
         match self {
             Self::OpChain { chunk_uniforms }
             | Self::ToneMap { chunk_uniforms }
-            | Self::HighlightRecover { chunk_uniforms } => {
+            | Self::HighlightRecover { chunk_uniforms }
+            | Self::RawDenoise { chunk_uniforms } => {
                 for (u, _, _) in chunk_uniforms {
                     dst.push(u);
                 }
+            }
+            Self::LocalToneMap {
+                ltm,
+                scratch_a,
+                scratch_b,
+            } => {
+                ltm.collect_buffers(dst);
+                dst.push(scratch_a);
+                dst.push(scratch_b);
             }
             Self::SeparableConvolve {
                 weights,
@@ -4449,14 +5420,20 @@ pub enum GpuGraphOp {
     OpChain(GpuOpChainParams),
     /// Global scene-referred tone mapping (`RgbaF32 -> RgbaF32`).
     ToneMap(PreparedToneMap),
+    /// Extended global filmic/AgX highlight roll-off or flat-log tone mapping (`RgbaF32 -> RgbaF32`).
+    ToneMapRolloff(PreparedToneMapRolloff),
+    /// Edge-aware guided-filter local tone mapping followed by a global curve (`RgbaF32 -> RgbaF32`).
+    LocalToneMap(LocalToneMapParams),
+    /// Edge-aware guided-filter local tone mapping followed by an extended roll-off curve (`RgbaF32 -> RgbaF32`).
+    LocalToneMapRolloff(LocalToneMapRolloffParams),
     /// Separable 2D convolution (`RgbaF32 -> RgbaF32`, tiled `var<workgroup>` for `radius <= 20`).
     SeparableConvolve {
         weights: Vec<f32>,
         border: BorderMode,
     },
     /// Sparse `64x64` active-tile blend against the first `RgbaF32` frame at the current
-    /// resolution (graph input, or output of the most recent `BayerDemosaic` / `Resample` /
-    /// `Mipmap2x2`).
+    /// resolution (graph input, or output of the most recent `BayerDemosaic` /
+    /// `XTransDemosaic` / `Resample` / `Mipmap2x2`).
     MaskedLerp { mask: Mask },
     /// Separable 2D resampling via [`ResampleTable`] (`RgbaF32 -> RgbaF32`).
     Resample {
@@ -4467,10 +5444,16 @@ pub enum GpuGraphOp {
     },
     /// One `2x2` box-downsample mip step to [`next_mip_dims`] (`RgbaF32 -> RgbaF32`).
     Mipmap2x2,
+    /// SmartRAW pre-demosaic CFA denoise for Bayer or 6x6 X-Trans (`BayerF32 -> BayerF32`).
+    CfaDenoise(GpuCfaDenoiseParams),
     /// SmartRAW 2x2 Bayer CFA demosaic (`BayerF32 -> RgbaF32`).
     BayerDemosaic(GpuBayerDemosaicParams),
+    /// SmartRAW 6x6 X-Trans IDW bilinear CFA demosaic (`BayerF32 -> RgbaF32`).
+    XTransDemosaic(GpuXTransDemosaicParams),
     /// SmartRAW highlight channel recovery (`RgbaF32 -> RgbaF32`).
     HighlightRecover(GpuHighlightRecoverParams),
+    /// SmartRAW post-demosaic 5x5 edge-preserving luma/chroma denoise (`RgbaF32 -> RgbaF32`).
+    RawDenoise(GpuRawDenoiseParams),
 }
 
 impl From<GpuStage> for GpuGraphOp {
@@ -4478,7 +5461,11 @@ impl From<GpuStage> for GpuGraphOp {
         match stage {
             GpuStage::OpChain(p) => Self::OpChain(p),
             GpuStage::ToneMap(p) => Self::ToneMap(p),
+            GpuStage::ToneMapRolloff(p) => Self::ToneMapRolloff(p),
+            GpuStage::LocalToneMap(p) => Self::LocalToneMap(p),
+            GpuStage::LocalToneMapRolloff(p) => Self::LocalToneMapRolloff(p),
             GpuStage::HighlightRecover(p) => Self::HighlightRecover(p),
+            GpuStage::RawDenoise(p) => Self::RawDenoise(p),
             GpuStage::SeparableConvolve { weights, border } => {
                 Self::SeparableConvolve { weights, border }
             }
@@ -4550,8 +5537,33 @@ impl GpuGraph {
         self.push(GpuGraphOp::OpChain(params))
     }
 
+    /// Append an RGB 3x3 color-matrix stage preserving alpha (reusing fused `opchain`).
+    pub fn color_matrix_3x3(&mut self, matrix: [[f32; 3]; 3]) -> &mut Self {
+        self.push(GpuGraphOp::OpChain(GpuOpChainParams::color_matrix_3x3(
+            matrix,
+        )))
+    }
+
     pub fn tone_map(&mut self, params: ToneMapParams) -> ImgResult<&mut Self> {
         let stage = GpuStage::tone_map(params)?;
+        Ok(self.push_stage(stage))
+    }
+
+    pub fn tone_map_rolloff(&mut self, params: ToneMapRolloffParams) -> ImgResult<&mut Self> {
+        let stage = GpuStage::tone_map_rolloff(params)?;
+        Ok(self.push_stage(stage))
+    }
+
+    pub fn local_tone_map(&mut self, params: LocalToneMapParams) -> ImgResult<&mut Self> {
+        let stage = GpuStage::local_tone_map(params)?;
+        Ok(self.push_stage(stage))
+    }
+
+    pub fn local_tone_map_rolloff(
+        &mut self,
+        params: LocalToneMapRolloffParams,
+    ) -> ImgResult<&mut Self> {
+        let stage = GpuStage::local_tone_map_rolloff(params)?;
         Ok(self.push_stage(stage))
     }
 
@@ -4588,12 +5600,24 @@ impl GpuGraph {
         self.push(GpuGraphOp::Mipmap2x2)
     }
 
+    pub fn cfa_denoise(&mut self, params: GpuCfaDenoiseParams) -> &mut Self {
+        self.push(GpuGraphOp::CfaDenoise(params))
+    }
+
     pub fn bayer_demosaic(&mut self, params: GpuBayerDemosaicParams) -> &mut Self {
         self.push(GpuGraphOp::BayerDemosaic(params))
     }
 
+    pub fn xtrans_demosaic(&mut self, params: GpuXTransDemosaicParams) -> &mut Self {
+        self.push(GpuGraphOp::XTransDemosaic(params))
+    }
+
     pub fn highlight_recover(&mut self, params: GpuHighlightRecoverParams) -> &mut Self {
         self.push(GpuGraphOp::HighlightRecover(params))
+    }
+
+    pub fn raw_denoise(&mut self, params: GpuRawDenoiseParams) -> &mut Self {
+        self.push(GpuGraphOp::RawDenoise(params))
     }
 
     #[inline]
@@ -4636,6 +5660,26 @@ impl GpuGraph {
         max_wg_per_dim: u32,
         budget: &ResourceBudget,
     ) -> ImgResult<GpuGraphPlan> {
+        let (plan, _) = self.plan_with_limits(
+            width,
+            height,
+            format,
+            max_wg_per_dim,
+            [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+            budget,
+        )?;
+        Ok(plan)
+    }
+
+    fn plan_with_limits(
+        &self,
+        width: u32,
+        height: u32,
+        format: GpuImageFormat,
+        max_wg_per_dim: u32,
+        pointwise_wg: [u32; 2],
+        budget: &ResourceBudget,
+    ) -> ImgResult<(GpuGraphPlan, u64)> {
         if self.ops.len() > MAX_GPU_GRAPH_OPS {
             return Err(ImgError::malformed_bounds(
                 "GpuGraph exceeds maximum operation count",
@@ -4653,6 +5697,7 @@ impl GpuGraph {
         let mut cur_fmt = format;
         let mut max_stage_bytes = in_bytes;
         let mut max_mask_base_bytes = 0u64;
+        let mut max_ltm_plane_bytes = 0u64;
         let mut kernel_steps = 0usize;
         let mut aux_bytes = 0u64;
         let add_aux = |acc: &mut u64, add: u64| -> ImgResult<()> {
@@ -4669,7 +5714,13 @@ impl GpuGraph {
                     p.validate()?;
                     add_aux(
                         &mut aux_bytes,
-                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 176)?,
+                        chunk_uniform_bytes_2d_for_wg(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            pointwise_wg,
+                            176,
+                        )?,
                     )?;
                     kernel_steps += 1;
                 }
@@ -4678,9 +5729,53 @@ impl GpuGraph {
                     validate_prepared_tonemap(p)?;
                     add_aux(
                         &mut aux_bytes,
-                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 48)?,
+                        chunk_uniform_bytes_2d_for_wg(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            pointwise_wg,
+                            48,
+                        )?,
                     )?;
                     kernel_steps += 1;
+                }
+                GpuGraphOp::ToneMapRolloff(p) => {
+                    require_graph_format(idx, "ToneMapRolloff", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    validate_prepared_tonemap_rolloff(p)?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d_for_wg(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            pointwise_wg,
+                            48,
+                        )?,
+                    )?;
+                    kernel_steps += 1;
+                }
+                GpuGraphOp::LocalToneMap(p) => {
+                    require_graph_format(idx, "LocalToneMap", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    let spec = LtmSpec::from_global(*p)?;
+                    let (u_bytes, plane_bytes, steps) =
+                        plan_ltm_cost(cur_w, cur_h, max_wg_per_dim, pointwise_wg, spec.is_noop)?;
+                    add_aux(&mut aux_bytes, u_bytes)?;
+                    max_ltm_plane_bytes = max_ltm_plane_bytes.max(plane_bytes);
+                    kernel_steps += steps;
+                }
+                GpuGraphOp::LocalToneMapRolloff(p) => {
+                    require_graph_format(
+                        idx,
+                        "LocalToneMapRolloff",
+                        cur_fmt,
+                        GpuImageFormat::RgbaF32,
+                    )?;
+                    let spec = LtmSpec::from_rolloff(*p)?;
+                    let (u_bytes, plane_bytes, steps) =
+                        plan_ltm_cost(cur_w, cur_h, max_wg_per_dim, pointwise_wg, spec.is_noop)?;
+                    add_aux(&mut aux_bytes, u_bytes)?;
+                    max_ltm_plane_bytes = max_ltm_plane_bytes.max(plane_bytes);
+                    kernel_steps += steps;
                 }
                 GpuGraphOp::HighlightRecover(p) => {
                     require_graph_format(
@@ -4695,6 +5790,26 @@ impl GpuGraph {
                         chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 48)?,
                     )?;
                     kernel_steps += 1;
+                }
+                GpuGraphOp::RawDenoise(p) => {
+                    require_graph_format(idx, "RawDenoise", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 64)?,
+                    )?;
+                    kernel_steps += 1;
+                }
+                GpuGraphOp::CfaDenoise(p) => {
+                    require_graph_format(idx, "CfaDenoise", cur_fmt, GpuImageFormat::BayerF32)?;
+                    p.validate()?;
+                    let (_, n_passes) = p.pass_modes();
+                    let per_pass = chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 64)?;
+                    let total_u = per_pass
+                        .checked_mul(n_passes as u64)
+                        .ok_or_else(|| ImgError::overflow("gpu_graph_cfa_denoise_u", None, None))?;
+                    add_aux(&mut aux_bytes, total_u)?;
+                    kernel_steps += n_passes;
                 }
                 GpuGraphOp::SeparableConvolve { weights, .. } => {
                     require_graph_format(
@@ -4788,7 +5903,27 @@ impl GpuGraph {
                     cur_fmt = GpuImageFormat::RgbaF32;
                     kernel_steps += 1;
                 }
+                GpuGraphOp::XTransDemosaic(p) => {
+                    require_graph_format(idx, "XTransDemosaic", cur_fmt, GpuImageFormat::BayerF32)?;
+                    p.validate()?;
+                    let dst_bytes = checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?;
+                    budget.check_alloc_bytes(dst_bytes)?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 64)?,
+                    )?;
+                    max_stage_bytes = max_stage_bytes.max(dst_bytes);
+                    cur_fmt = GpuImageFormat::RgbaF32;
+                    kernel_steps += 1;
+                }
             }
+        }
+
+        if max_ltm_plane_bytes > 0 {
+            let ltm_pair = max_ltm_plane_bytes
+                .checked_mul(2)
+                .ok_or_else(|| ImgError::overflow("gpu_graph_ltm_scratch", None, None))?;
+            add_aux(&mut aux_bytes, ltm_pair)?;
         }
 
         let output_bytes = cur_fmt.checked_bytes(u64::from(cur_w) * u64::from(cur_h))?;
@@ -4824,17 +5959,20 @@ impl GpuGraph {
             ));
         }
 
-        Ok(GpuGraphPlan {
-            output_width: cur_w,
-            output_height: cur_h,
-            output_format: cur_fmt,
-            output_bytes,
-            max_stage_bytes,
-            max_mask_base_bytes,
-            kernel_steps,
-            estimated_peak_bytes: min_peak,
-            estimated_total_bytes: min_total,
-        })
+        Ok((
+            GpuGraphPlan {
+                output_width: cur_w,
+                output_height: cur_h,
+                output_format: cur_fmt,
+                output_bytes,
+                max_stage_bytes,
+                max_mask_base_bytes,
+                kernel_steps,
+                estimated_peak_bytes: min_peak,
+                estimated_total_bytes: min_total,
+            },
+            max_ltm_plane_bytes,
+        ))
     }
 }
 
@@ -4874,8 +6012,11 @@ enum UnaryKind {
     OpChain,
     ToneMap,
     HighlightRecover,
+    RawDenoise,
+    CfaDenoise,
     Mipmap2x2,
     BayerDemosaic,
+    XTransDemosaic,
 }
 
 enum PreparedGraphOp {
@@ -4889,6 +6030,7 @@ enum PreparedGraphOp {
         weights: TrackedGpuBuffer,
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
+    LocalToneMap(Box<PreparedLtm>),
     Resample {
         h_idx: TrackedGpuBuffer,
         h_wt: TrackedGpuBuffer,
@@ -4909,6 +6051,7 @@ impl PreparedGraphOp {
         match self {
             Self::Unary { chunk_uniforms, .. } => chunk_uniforms.len(),
             Self::SeparableConvolve { chunk_uniforms, .. } => chunk_uniforms.len() * 2,
+            Self::LocalToneMap(ltm) => ltm.pass_count(),
             Self::Resample {
                 h_chunks, v_chunks, ..
             } => h_chunks.len() + v_chunks.len(),
@@ -5342,18 +6485,24 @@ impl WgpuBackend {
         lctx: GraphLedgerCtx<'_>,
         budget: &ResourceBudget,
     ) -> ImgResult<(GpuImageHandle, GpuStageTelemetry)> {
+        let eff_budget = self.effective_budget(budget);
+        let budget = &eff_budget;
         self.check_handle_owner(input)?;
-        let plan = graph.plan_with_max_wg(
+        let (plan, max_ltm_plane_bytes) = graph.plan_with_limits(
             input.width,
             input.height,
             input.format,
             self.limits.max_compute_workgroups_per_dimension,
+            self.pointwise_wg,
             budget,
         )?;
         self.check_storage_limit(plan.max_stage_bytes)?;
         self.check_storage_limit(plan.output_bytes)?;
         if plan.max_mask_base_bytes > 0 {
             self.check_storage_limit(plan.max_mask_base_bytes)?;
+        }
+        if max_ltm_plane_bytes > 0 {
+            self.check_storage_limit(max_ltm_plane_bytes)?;
         }
 
         let zero_copy = self.resolve_zero_copy(mode);
@@ -5474,6 +6623,27 @@ impl WgpuBackend {
         } else {
             None
         };
+        let ltm_scratch = if max_ltm_plane_bytes > 0 {
+            let a = self.alloc_buffer(
+                ledger,
+                "libimg-graph-ltm-a",
+                max_ltm_plane_bytes,
+                wgpu::BufferUsages::STORAGE,
+                BufAllocOpts::STORAGE,
+                budget,
+            )?;
+            let b = self.alloc_buffer(
+                ledger,
+                "libimg-graph-ltm-b",
+                max_ltm_plane_bytes,
+                wgpu::BufferUsages::STORAGE,
+                BufAllocOpts::STORAGE,
+                budget,
+            )?;
+            Some((a, b))
+        } else {
+            None
+        };
 
         let prepared = self.prepare_graph_ops(ledger, input.width, input.height, graph, budget)?;
         let total_passes = prepared
@@ -5507,6 +6677,7 @@ impl WgpuBackend {
                 ping: &ping.buffer,
                 pong: pong.as_ref().map(|b| &b.buffer),
                 mask_base: mask_base.as_ref().map(|b| &b.buffer),
+                ltm_scratch: ltm_scratch.as_ref().map(|(a, b)| (&a.buffer, &b.buffer)),
             },
             &prepared,
             &mut ts_cursor,
@@ -5528,6 +6699,7 @@ impl WgpuBackend {
 
         let t_gpu_ns = self.read_timestamp_pair_ns(ts_resources, total_passes);
         drop(prepared);
+        drop(ltm_scratch);
         drop(mask_base);
 
         // Keep only the active output slot; if the graph shrank the image, compact into
@@ -5681,12 +6853,15 @@ impl WgpuBackend {
         format_err: &'static str,
         budget: &ResourceBudget,
     ) -> ImgResult<GpuGraphOutput> {
+        let eff_budget = self.effective_budget(budget);
+        let budget = &eff_budget;
         let (width, height, format) = spec;
-        let plan = graph.plan_with_max_wg(
+        let (plan, _) = graph.plan_with_limits(
             width,
             height,
             format,
             self.limits.max_compute_workgroups_per_dimension,
+            self.pointwise_wg,
             budget,
         )?;
         if plan.output_format != GpuImageFormat::RgbaF32 {
@@ -6104,6 +7279,213 @@ impl WgpuBackend {
         }
     }
 
+    fn prepare_ltm_uniforms(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        chunks: (&[DispatchChunk2D], &[DispatchChunk2D]),
+        spec: LtmSpec,
+        budget: &ResourceBudget,
+    ) -> ImgResult<PreparedLtm> {
+        let (w, h) = dims;
+        let (chunks_2d, pw_chunks) = chunks;
+        let gain_bits = spec.exp_gain.to_bits();
+        let eps_bits = spec.edge_eps.to_bits();
+        let prep_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-ltm-prep-u",
+            chunks_2d,
+            budget,
+            |ox, oy| encode_dims_offset_uniform([w, h, gain_bits, 0], ox, oy),
+        )?;
+        let box_h_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-ltm-box-h-u",
+            chunks_2d,
+            budget,
+            |ox, oy| encode_dims_offset_uniform([w, h, spec.radius, 0], ox, oy),
+        )?;
+        let box_v_coeff_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-ltm-box-vc-u",
+            chunks_2d,
+            budget,
+            |ox, oy| encode_ltm_box_v_uniform([w, h, spec.radius, 1], ox, oy, eps_bits),
+        )?;
+        let box_v_mean_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-ltm-box-vm-u",
+            chunks_2d,
+            budget,
+            |ox, oy| encode_ltm_box_v_uniform([w, h, spec.radius, 0], ox, oy, 0),
+        )?;
+        let apply_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-ltm-apply-u",
+            chunks_2d,
+            budget,
+            |ox, oy| encode_ltm_apply_uniform(&spec, w, h, ox, oy),
+        )?;
+        let tm_chunks =
+            self.upload_chunk_uniforms(ledger, "libimg-ltm-tm-u", pw_chunks, budget, |ox, oy| {
+                spec.post_curve.encode_uniform(w, h, ox, oy)
+            })?;
+        Ok(PreparedLtm {
+            prep_chunks,
+            box_h_chunks,
+            box_v_coeff_chunks,
+            box_v_mean_chunks,
+            apply_chunks,
+            tm_chunks,
+        })
+    }
+
+    fn prepare_ltm_stage(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        chunks: (&[DispatchChunk2D], &[DispatchChunk2D]),
+        spec: LtmSpec,
+        budget: &ResourceBudget,
+    ) -> ImgResult<PreparedStage> {
+        let (w, h) = dims;
+        if spec.is_noop {
+            let _ = self.tonemap_pipeline();
+            let chunk_uniforms = self.upload_chunk_uniforms(
+                ledger,
+                "libimg-ltm-noop-u",
+                chunks.1,
+                budget,
+                |ox, oy| spec.post_curve.encode_uniform(w, h, ox, oy),
+            )?;
+            return Ok(PreparedStage::ToneMap { chunk_uniforms });
+        }
+        self.warm_ltm_pipelines();
+        let plane_bytes = checked_ltm_plane_bytes(w, h)?;
+        self.check_storage_limit(plane_bytes)?;
+        let scratch_a = self.alloc_buffer(
+            ledger,
+            "libimg-stage-ltm-a",
+            plane_bytes,
+            wgpu::BufferUsages::STORAGE,
+            BufAllocOpts::STORAGE,
+            budget,
+        )?;
+        let scratch_b = self.alloc_buffer(
+            ledger,
+            "libimg-stage-ltm-b",
+            plane_bytes,
+            wgpu::BufferUsages::STORAGE,
+            BufAllocOpts::STORAGE,
+            budget,
+        )?;
+        let ltm = self.prepare_ltm_uniforms(ledger, dims, chunks, spec, budget)?;
+        Ok(PreparedStage::LocalToneMap {
+            ltm: Box::new(ltm),
+            scratch_a,
+            scratch_b,
+        })
+    }
+
+    fn prepare_ltm_graph_op(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        spec: LtmSpec,
+        budget: &ResourceBudget,
+    ) -> ImgResult<PreparedGraphOp> {
+        let (w, h) = dims;
+        let pw_chunks = self.dispatch_2d_chunks_for_wg(w, h, self.pointwise_wg);
+        if spec.is_noop {
+            let chunk_uniforms = self.upload_chunk_uniforms(
+                ledger,
+                "libimg-graph-ltm-noop-u",
+                &pw_chunks,
+                budget,
+                |ox, oy| spec.post_curve.encode_uniform(w, h, ox, oy),
+            )?;
+            return Ok(PreparedGraphOp::Unary {
+                kind: UnaryKind::ToneMap,
+                chunk_uniforms,
+                resets_mask_base: false,
+                out_bytes: checked_rgba_f32_bytes(u64::from(w) * u64::from(h))?,
+            });
+        }
+        let chunks_2d = self.dispatch_2d_chunks(w, h);
+        let ltm =
+            self.prepare_ltm_uniforms(ledger, dims, (&chunks_2d, &pw_chunks), spec, budget)?;
+        Ok(PreparedGraphOp::LocalToneMap(Box::new(ltm)))
+    }
+
+    fn dispatch_ltm<'q>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ledger: &Arc<GpuVramLedger>,
+        rgba: (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer),
+        scratch: (&wgpu::Buffer, &wgpu::Buffer),
+        ltm: &PreparedLtm,
+        ts_cursor: &mut TimestampCursor<'q>,
+    ) {
+        let (src, mid, dst) = rgba;
+        let (sa, sb) = scratch;
+        self.dispatch_unary_chunks(
+            encoder,
+            ledger,
+            (self.ltm_prep_pipeline(), "libimg-ltm-prep"),
+            (src, sa),
+            &ltm.prep_chunks,
+            ts_cursor,
+        );
+        self.dispatch_unary_chunks(
+            encoder,
+            ledger,
+            (self.ltm_box_h_pipeline(), "libimg-ltm-box-h1"),
+            (sa, sb),
+            &ltm.box_h_chunks,
+            ts_cursor,
+        );
+        self.dispatch_unary_chunks(
+            encoder,
+            ledger,
+            (self.ltm_box_v_pipeline(), "libimg-ltm-box-v-coeff"),
+            (sb, sa),
+            &ltm.box_v_coeff_chunks,
+            ts_cursor,
+        );
+        self.dispatch_unary_chunks(
+            encoder,
+            ledger,
+            (self.ltm_box_h_pipeline(), "libimg-ltm-box-h2"),
+            (sa, sb),
+            &ltm.box_h_chunks,
+            ts_cursor,
+        );
+        self.dispatch_unary_chunks(
+            encoder,
+            ledger,
+            (self.ltm_box_v_pipeline(), "libimg-ltm-box-v-mean"),
+            (sb, sa),
+            &ltm.box_v_mean_chunks,
+            ts_cursor,
+        );
+        self.dispatch_convolve_chunks(
+            encoder,
+            ledger,
+            (self.ltm_apply_pipeline(), "libimg-ltm-apply"),
+            (src, mid, sa),
+            &ltm.apply_chunks,
+            ts_cursor,
+        );
+        self.dispatch_unary_chunks(
+            encoder,
+            ledger,
+            (self.tonemap_pipeline(), "libimg-ltm-tonemap"),
+            (mid, dst),
+            &ltm.tm_chunks,
+            ts_cursor,
+        );
+    }
+
     fn prepare_graph_ops(
         &self,
         ledger: &Arc<GpuVramLedger>,
@@ -6116,7 +7498,7 @@ impl WgpuBackend {
         for op in &graph.ops {
             match op {
                 GpuGraphOp::OpChain(params) => {
-                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                    let chunks = self.dispatch_2d_chunks_for_wg(cur_w, cur_h, self.pointwise_wg);
                     let chunk_uniforms = self.upload_chunk_uniforms(
                         ledger,
                         "libimg-graph-opchain-u",
@@ -6132,7 +7514,7 @@ impl WgpuBackend {
                     });
                 }
                 GpuGraphOp::ToneMap(prep) => {
-                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                    let chunks = self.dispatch_2d_chunks_for_wg(cur_w, cur_h, self.pointwise_wg);
                     let chunk_uniforms = self.upload_chunk_uniforms(
                         ledger,
                         "libimg-graph-tonemap-u",
@@ -6146,6 +7528,30 @@ impl WgpuBackend {
                         resets_mask_base: false,
                         out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
                     });
+                }
+                GpuGraphOp::ToneMapRolloff(prep) => {
+                    let chunks = self.dispatch_2d_chunks_for_wg(cur_w, cur_h, self.pointwise_wg);
+                    let chunk_uniforms = self.upload_chunk_uniforms(
+                        ledger,
+                        "libimg-graph-tonemap-rolloff-u",
+                        &chunks,
+                        budget,
+                        |ox, oy| encode_tonemap_rolloff_uniform(prep, cur_w, cur_h, ox, oy),
+                    )?;
+                    out.push(PreparedGraphOp::Unary {
+                        kind: UnaryKind::ToneMap,
+                        chunk_uniforms,
+                        resets_mask_base: false,
+                        out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
+                    });
+                }
+                GpuGraphOp::LocalToneMap(params) => {
+                    let spec = LtmSpec::from_global(*params)?;
+                    out.push(self.prepare_ltm_graph_op(ledger, (cur_w, cur_h), spec, budget)?);
+                }
+                GpuGraphOp::LocalToneMapRolloff(params) => {
+                    let spec = LtmSpec::from_rolloff(*params)?;
+                    out.push(self.prepare_ltm_graph_op(ledger, (cur_w, cur_h), spec, budget)?);
                 }
                 GpuGraphOp::HighlightRecover(params) => {
                     let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
@@ -6163,6 +7569,51 @@ impl WgpuBackend {
                         out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
                     });
                 }
+                GpuGraphOp::RawDenoise(params) => {
+                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                    let chunk_uniforms = self.upload_chunk_uniforms(
+                        ledger,
+                        "libimg-graph-raw-denoise-u",
+                        &chunks,
+                        budget,
+                        |ox, oy| encode_raw_denoise_uniform(params, cur_w, cur_h, ox, oy),
+                    )?;
+                    out.push(PreparedGraphOp::Unary {
+                        kind: UnaryKind::RawDenoise,
+                        chunk_uniforms,
+                        resets_mask_base: false,
+                        out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
+                    });
+                }
+                GpuGraphOp::CfaDenoise(params) => {
+                    let (pat_code, xtrans_bits) = cfa_pattern_encoding(params)?;
+                    let (modes, n_passes) = params.pass_modes();
+                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                    let out_bytes = GpuImageFormat::BayerF32
+                        .checked_bytes(u64::from(cur_w) * u64::from(cur_h))?;
+                    for &mode in &modes[..n_passes] {
+                        let chunk_uniforms = self.upload_chunk_uniforms(
+                            ledger,
+                            "libimg-graph-cfa-denoise-u",
+                            &chunks,
+                            budget,
+                            |ox, oy| {
+                                encode_cfa_denoise_uniform(
+                                    params,
+                                    (mode, pat_code, xtrans_bits),
+                                    (cur_w, cur_h),
+                                    (ox, oy),
+                                )
+                            },
+                        )?;
+                        out.push(PreparedGraphOp::Unary {
+                            kind: UnaryKind::CfaDenoise,
+                            chunk_uniforms,
+                            resets_mask_base: false,
+                            out_bytes,
+                        });
+                    }
+                }
                 GpuGraphOp::BayerDemosaic(params) => {
                     let pat_xor = bayer_pattern_xor(params.pattern)?;
                     let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
@@ -6175,6 +7626,22 @@ impl WgpuBackend {
                     )?;
                     out.push(PreparedGraphOp::Unary {
                         kind: UnaryKind::BayerDemosaic,
+                        chunk_uniforms,
+                        resets_mask_base: true,
+                        out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
+                    });
+                }
+                GpuGraphOp::XTransDemosaic(params) => {
+                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                    let chunk_uniforms = self.upload_chunk_uniforms(
+                        ledger,
+                        "libimg-graph-xtrans-u",
+                        &chunks,
+                        budget,
+                        |ox, oy| encode_xtrans_uniform(params, cur_w, cur_h, ox, oy),
+                    )?;
+                    out.push(PreparedGraphOp::Unary {
+                        kind: UnaryKind::XTransDemosaic,
                         chunk_uniforms,
                         resets_mask_base: true,
                         out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
@@ -6352,9 +7819,18 @@ impl WgpuBackend {
                         UnaryKind::HighlightRecover => {
                             (self.highlight_recover_pipeline(), "libimg-graph-highlight")
                         }
+                        UnaryKind::RawDenoise => {
+                            (self.raw_denoise_pipeline(), "libimg-graph-raw-denoise")
+                        }
+                        UnaryKind::CfaDenoise => {
+                            (self.cfa_denoise_pipeline(), "libimg-graph-cfa-denoise")
+                        }
                         UnaryKind::Mipmap2x2 => (self.mipmap_2x2_pipeline(), "libimg-graph-mipmap"),
                         UnaryKind::BayerDemosaic => {
                             (self.bayer_demosaic_pipeline(), "libimg-graph-bayer")
+                        }
+                        UnaryKind::XTransDemosaic => {
+                            (self.xtrans_demosaic_pipeline(), "libimg-graph-xtrans")
                         }
                     };
                     self.dispatch_unary_chunks(
@@ -6367,10 +7843,29 @@ impl WgpuBackend {
                     );
                     cur = dst_slot;
                     cur_bytes = *out_bytes;
-                    cur_is_rgba = true;
+                    cur_is_rgba = *kind != UnaryKind::CfaDenoise;
                     if *resets_mask_base {
                         mask_base_ready = false;
                     }
+                }
+                PreparedGraphOp::LocalToneMap(ltm) => {
+                    let Some(scratch) = bufs.ltm_scratch else {
+                        return Err(ImgError::malformed(
+                            "internal GpuGraph missing local tone-map scratch buffers",
+                            None,
+                        ));
+                    };
+                    let mid_slot = next_slot(cur);
+                    let dst_slot = next_slot(mid_slot);
+                    self.dispatch_ltm(
+                        encoder,
+                        ledger,
+                        (resolve(cur)?, resolve(mid_slot)?, resolve(dst_slot)?),
+                        scratch,
+                        ltm,
+                        ts_cursor,
+                    );
+                    cur = dst_slot;
                 }
                 PreparedGraphOp::SeparableConvolve {
                     weights,
@@ -6579,16 +8074,63 @@ fn chunk_uniform_bytes_2d(
     max_wg_per_dim: u32,
     uniform_bytes: u64,
 ) -> ImgResult<u64> {
-    let max_px = max_wg_per_dim
-        .max(1)
-        .saturating_mul(WORKGROUP_EDGE_2D)
-        .max(WORKGROUP_EDGE_2D);
-    let cx = u64::from(width.div_ceil(max_px));
-    let cy = u64::from(height.div_ceil(max_px));
+    chunk_uniform_bytes_2d_for_wg(
+        width,
+        height,
+        max_wg_per_dim,
+        [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+        uniform_bytes,
+    )
+}
+
+fn chunk_uniform_bytes_2d_for_wg(
+    width: u32,
+    height: u32,
+    max_wg_per_dim: u32,
+    wg: [u32; 2],
+    uniform_bytes: u64,
+) -> ImgResult<u64> {
+    let wx = wg[0].max(1);
+    let wy = wg[1].max(1);
+    let max_wg = max_wg_per_dim.max(1);
+    let max_px_x = max_wg.saturating_mul(wx).max(wx);
+    let max_px_y = max_wg.saturating_mul(wy).max(wy);
+    let cx = u64::from(width.div_ceil(max_px_x));
+    let cy = u64::from(height.div_ceil(max_px_y));
     let aligned = align_up_copy(uniform_bytes.max(16))?;
     cx.checked_mul(cy)
         .and_then(|n| n.checked_mul(aligned))
         .ok_or_else(|| ImgError::overflow("gpu_graph_uniform_bytes", None, None))
+}
+
+fn checked_ltm_plane_bytes(width: u32, height: u32) -> ImgResult<u64> {
+    let raw = (u64::from(width) * u64::from(height))
+        .checked_mul(8)
+        .ok_or_else(|| ImgError::overflow("gpu_ltm_plane_bytes", None, None))?;
+    align_up_copy(raw.max(COPY_ALIGN))
+}
+
+fn plan_ltm_cost(
+    width: u32,
+    height: u32,
+    max_wg_per_dim: u32,
+    pointwise_wg: [u32; 2],
+    is_noop: bool,
+) -> ImgResult<(u64, u64, usize)> {
+    let tm_u = chunk_uniform_bytes_2d_for_wg(width, height, max_wg_per_dim, pointwise_wg, 48)?;
+    if is_noop {
+        return Ok((tm_u, 0, 1));
+    }
+    let u32_chunk = chunk_uniform_bytes_2d(width, height, max_wg_per_dim, 32)?;
+    let apply_u = chunk_uniform_bytes_2d(width, height, max_wg_per_dim, 48)?;
+    // 4 distinct 32-byte uniform sets (prep, shared box_h, box_v_coeff, box_v_mean) + apply + tm.
+    let total_u = u32_chunk
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(apply_u))
+        .and_then(|v| v.checked_add(tm_u))
+        .ok_or_else(|| ImgError::overflow("gpu_graph_ltm_uniform_bytes", None, None))?;
+    let plane_bytes = checked_ltm_plane_bytes(width, height)?;
+    Ok((total_u, plane_bytes, 7))
 }
 
 fn estimate_mask_buffer_layout(mask: &Mask, max_wg_per_dim: u32) -> ImgResult<MaskByteLayout> {
@@ -6724,6 +8266,7 @@ struct GraphBuffers<'a> {
     ping: &'a wgpu::Buffer,
     pong: Option<&'a wgpu::Buffer>,
     mask_base: Option<&'a wgpu::Buffer>,
+    ltm_scratch: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
 }
 
 fn has_mask_before_reset(ops: &[PreparedGraphOp]) -> bool {
@@ -6922,6 +8465,251 @@ fn encode_bayer_uniform(
             1.0,
         ],
     );
+    buf
+}
+
+fn validate_prepared_tonemap_rolloff(prep: &PreparedToneMapRolloff) -> ImgResult<()> {
+    let cp = prep.curve_params();
+    if !prep.exposure_gain().is_finite()
+        || prep.exposure_gain() < 0.0
+        || !prep.white_scale().is_finite()
+        || !cp[0].is_finite()
+        || !cp[1].is_finite()
+        || !cp[2].is_finite()
+        || !prep.chroma_preserve().is_finite()
+        || !(0.0..=1.0).contains(&prep.chroma_preserve())
+    {
+        return Err(ImgError::malformed(
+            "PreparedToneMapRolloff contains non-finite or out-of-range GPU coefficients",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+const fn tonemap_rolloff_curve_code(curve: ToneMapRolloffCurve) -> u32 {
+    match curve {
+        ToneMapRolloffCurve::AgXSoft => 4,
+        ToneMapRolloffCurve::AgXPunchy => 5,
+        ToneMapRolloffCurve::FilmicShoulder => 6,
+        ToneMapRolloffCurve::FlatLog => 7,
+    }
+}
+
+fn encode_tonemap_rolloff_uniform(
+    prep: &PreparedToneMapRolloff,
+    width: u32,
+    height: u32,
+    ox: u32,
+    oy: u32,
+) -> [u8; 48] {
+    let [pa, pb, pc] = prep.curve_params();
+    let mut buf = [0u8; 48];
+    write_vec4_u32(
+        &mut buf,
+        0,
+        [
+            width,
+            height,
+            tonemap_rolloff_curve_code(prep.curve()),
+            pa.to_bits(),
+        ],
+    );
+    write_vec4_u32(&mut buf, 16, [ox, oy, pb.to_bits(), pc.to_bits()]);
+    write_vec4_f32(
+        &mut buf,
+        32,
+        [
+            prep.exposure_gain(),
+            0.0,
+            prep.white_scale(),
+            prep.chroma_preserve(),
+        ],
+    );
+    buf
+}
+
+#[derive(Clone, Copy)]
+enum LtmPostCurve {
+    Global(PreparedToneMap),
+    Rolloff(PreparedToneMapRolloff),
+}
+
+impl LtmPostCurve {
+    fn encode_uniform(self, width: u32, height: u32, ox: u32, oy: u32) -> [u8; 48] {
+        match self {
+            Self::Global(p) => encode_tonemap_uniform(&p, width, height, ox, oy),
+            Self::Rolloff(p) => encode_tonemap_rolloff_uniform(&p, width, height, ox, oy),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LtmSpec {
+    is_noop: bool,
+    radius: u32,
+    edge_eps: f32,
+    exp_gain: f32,
+    shadow_scale: f32,
+    highlight_scale: f32,
+    detail_gain: f32,
+    post_curve: LtmPostCurve,
+}
+
+impl LtmSpec {
+    fn from_global(params: LocalToneMapParams) -> ImgResult<Self> {
+        params.validate()?;
+        let is_noop = params.is_local_noop();
+        let mut post = params.global;
+        let exp_gain = 2.0f32.powf(params.global.exposure_ev);
+        if !is_noop {
+            post.exposure_ev = 0.0;
+        }
+        let prep = PreparedToneMap::new(post);
+        validate_prepared_tonemap(&prep)?;
+        Ok(Self {
+            is_noop,
+            radius: params.radius,
+            edge_eps: params.edge_eps,
+            exp_gain,
+            shadow_scale: params.shadows * 1.5 * core::f32::consts::LN_2,
+            highlight_scale: params.highlights * 1.5 * core::f32::consts::LN_2,
+            detail_gain: params.detail,
+            post_curve: LtmPostCurve::Global(prep),
+        })
+    }
+
+    fn from_rolloff(params: LocalToneMapRolloffParams) -> ImgResult<Self> {
+        params.validate()?;
+        let is_noop = params.is_local_noop();
+        let mut post = params.rolloff;
+        let exp_gain = 2.0f32.powf(params.rolloff.exposure_ev);
+        if !is_noop {
+            post.exposure_ev = 0.0;
+        }
+        let prep = PreparedToneMapRolloff::new(post);
+        validate_prepared_tonemap_rolloff(&prep)?;
+        Ok(Self {
+            is_noop,
+            radius: params.radius,
+            edge_eps: params.edge_eps,
+            exp_gain,
+            shadow_scale: params.shadows * 1.5 * core::f32::consts::LN_2,
+            highlight_scale: params.highlights * 1.5 * core::f32::consts::LN_2,
+            detail_gain: params.detail,
+            post_curve: LtmPostCurve::Rolloff(prep),
+        })
+    }
+}
+
+fn encode_ltm_box_v_uniform(dims_rad: [u32; 4], ox: u32, oy: u32, eps_bits: u32) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    write_vec4_u32(&mut buf, 0, dims_rad);
+    write_vec4_u32(&mut buf, 16, [ox, oy, eps_bits, 0]);
+    buf
+}
+
+fn encode_ltm_apply_uniform(spec: &LtmSpec, width: u32, height: u32, ox: u32, oy: u32) -> [u8; 48] {
+    let mut buf = [0u8; 48];
+    write_vec4_u32(&mut buf, 0, [width, height, 0, 0]);
+    write_vec4_u32(&mut buf, 16, [ox, oy, 0, 0]);
+    write_vec4_f32(
+        &mut buf,
+        32,
+        [
+            spec.exp_gain,
+            spec.shadow_scale,
+            spec.highlight_scale,
+            spec.detail_gain,
+        ],
+    );
+    buf
+}
+
+fn cfa_pattern_encoding(params: &GpuCfaDenoiseParams) -> ImgResult<(u32, [u32; 4])> {
+    if params.pattern == CfaPattern::XTrans6x6 {
+        let xp = params.xtrans.unwrap_or(GpuXTransPattern::STANDARD);
+        Ok((4, xp.as_vec4_u32()))
+    } else {
+        Ok((bayer_pattern_xor(params.pattern)?, [0; 4]))
+    }
+}
+
+fn encode_cfa_denoise_uniform(
+    params: &GpuCfaDenoiseParams,
+    mode_pat: (u32, u32, [u32; 4]),
+    dims: (u32, u32),
+    offset: (u32, u32),
+) -> [u8; 64] {
+    let (mode, pat_code, xtrans_bits) = mode_pat;
+    let thresh_or_eq = match mode {
+        0 => params.impulse_threshold,
+        1 => params.green_equilibration,
+        _ => 0.0,
+    };
+    let detail = params.detail_preserve;
+    let sigma_r = (params.luma_strength * 0.15 * (1.0 - 0.7 * detail)).max(1.0e-4);
+    let inv_2sr2 = 0.5 / (sigma_r * sigma_r);
+    let keep = 0.5 * detail;
+    let mut buf = [0u8; 64];
+    write_vec4_u32(&mut buf, 0, [dims.0, dims.1, mode, pat_code]);
+    write_vec4_u32(&mut buf, 16, [offset.0, offset.1, 0, 0]);
+    write_vec4_f32(&mut buf, 32, [thresh_or_eq, inv_2sr2, keep, 0.0]);
+    write_vec4_u32(&mut buf, 48, xtrans_bits);
+    buf
+}
+
+fn encode_xtrans_uniform(
+    params: &GpuXTransDemosaicParams,
+    width: u32,
+    height: u32,
+    ox: u32,
+    oy: u32,
+) -> [u8; 64] {
+    let mut buf = [0u8; 64];
+    write_vec4_u32(&mut buf, 0, [width, height, 0, 0]);
+    write_vec4_u32(&mut buf, 16, [ox, oy, 0, 0]);
+    write_vec4_f32(
+        &mut buf,
+        32,
+        [
+            params.wb_gains[0],
+            params.wb_gains[1],
+            params.wb_gains[2],
+            0.0,
+        ],
+    );
+    write_vec4_u32(&mut buf, 48, params.pattern.as_vec4_u32());
+    buf
+}
+
+fn encode_raw_denoise_uniform(
+    params: &GpuRawDenoiseParams,
+    width: u32,
+    height: u32,
+    ox: u32,
+    oy: u32,
+) -> [u8; 64] {
+    let cs = params.chroma_strength;
+    let ls = params.luma_strength;
+    let detail = params.detail_preserve;
+    let bal = params.chroma_balance;
+    let edge_scale = 1.0 - 0.7 * detail;
+    let s_cr = (cs * (1.0 - 0.5 * bal)).clamp(0.0, 1.0);
+    let s_cb = (cs * (1.0 + 0.5 * bal)).clamp(0.0, 1.0);
+    let sigma_y = ((0.04 + 0.16 * cs) * edge_scale).max(1.0e-4);
+    let sigma_c = ((0.05 + 0.35 * cs) * (1.0 - 0.4 * detail)).max(1.0e-4);
+    let sigma_l = (ls * 0.15 * edge_scale).max(1.0e-4);
+    let inv_2sy2 = 0.5 / (sigma_y * sigma_y);
+    let inv_2sc2 = 0.5 / (sigma_c * sigma_c);
+    let inv_2sl2 = 0.5 / (sigma_l * sigma_l);
+    let luma_blend = ls * (1.0 - 0.5 * detail);
+    let flags = u32::from(ls > 0.0) | (u32::from(cs > 0.0) << 1);
+    let mut buf = [0u8; 64];
+    write_vec4_u32(&mut buf, 0, [width, height, flags, 0]);
+    write_vec4_u32(&mut buf, 16, [ox, oy, 0, 0]);
+    write_vec4_f32(&mut buf, 32, [inv_2sy2, inv_2sc2, inv_2sl2, 0.0]);
+    write_vec4_f32(&mut buf, 48, [s_cr, s_cb, luma_blend, 0.0]);
     buf
 }
 
@@ -7362,5 +9150,257 @@ mod tests {
         assert!(gpu.tonemap.get().is_some());
         assert!(gpu.convolve_h.get().is_none());
         assert!(gpu.bayer_demosaic.get().is_none());
+        assert!(gpu.cfa_denoise.get().is_none());
+        assert!(gpu.xtrans_demosaic.get().is_none());
+        assert!(gpu.raw_denoise.get().is_none());
+        assert!(gpu.ltm_prep.get().is_none());
+        assert!(gpu.ltm_box_h.get().is_none());
+        assert!(gpu.ltm_box_v.get().is_none());
+        assert!(gpu.ltm_apply.get().is_none());
+    }
+
+    #[test]
+    fn gpu_tuning_validation_staging_ring_and_xtrans_pattern() {
+        let def = GpuTuning::default();
+        def.validate().unwrap();
+        assert!(
+            GpuTuning {
+                workgroup_2d: [0, 16],
+                ..def
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GpuTuning {
+                workgroup_2d: [64, 64],
+                ..def
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GpuTuning {
+                staging_alignment_bytes: 100,
+                ..def
+            }
+            .validate()
+            .is_err()
+        );
+        let unified_t = GpuTuning {
+            staging_mode: GpuStagingMode::ZeroCopy,
+            staging_ring_bytes: 4 * 1024 * 1024,
+            staging_alignment_bytes: 16_384,
+            ..def
+        };
+        assert_eq!(
+            unified_t
+                .staging_capacity_for(100, GpuMemoryArchitecture::Unified, true)
+                .unwrap(),
+            16_384
+        );
+        let disc_t = GpuTuning {
+            staging_mode: GpuStagingMode::Staged,
+            staging_ring_bytes: 64 * 1024,
+            staging_alignment_bytes: 256,
+            ..def
+        };
+        assert_eq!(
+            disc_t
+                .staging_capacity_for(100, GpuMemoryArchitecture::Discrete, false)
+                .unwrap(),
+            64 * 1024
+        );
+
+        // GpuXTransPattern rejects reserved upper bits, invalid channel index, and missing primary.
+        GpuXTransPattern::STANDARD.validate().unwrap();
+        let mut bad_bits = GpuXTransPattern::STANDARD;
+        bad_bits.bits[2] |= 0x100;
+        assert!(bad_bits.validate().is_err());
+        let mut bad_ch = GpuXTransPattern::STANDARD.to_rgb_indices();
+        bad_ch[0] = 3;
+        assert!(GpuXTransPattern::from_rgb_indices(bad_ch).is_err());
+        assert!(GpuXTransPattern::from_rgb_indices([1u8; 36]).is_err());
+
+        // Format-mismatch checks in GpuGraph::plan.
+        let budget = ResourceBudget::default();
+        let mut g_cfa = GpuGraph::new();
+        g_cfa.cfa_denoise(GpuCfaDenoiseParams::new(CfaPattern::Rggb));
+        assert!(g_cfa.plan(8, 8, GpuImageFormat::RgbaF32, &budget).is_err());
+        let mut g_xt = GpuGraph::new();
+        g_xt.xtrans_demosaic(GpuXTransDemosaicParams::new(GpuXTransPattern::STANDARD));
+        assert!(g_xt.plan(8, 8, GpuImageFormat::RgbaF32, &budget).is_err());
+        let mut g_rd = GpuGraph::new();
+        g_rd.raw_denoise(GpuRawDenoiseParams::default());
+        assert!(g_rd.plan(8, 8, GpuImageFormat::BayerF32, &budget).is_err());
+
+        // Live backend: PinnedStagingRing::for_tuning, workgroup specialization, and budget clamp.
+        let gpu = WgpuBackend::new().expect("wgpu backend");
+        let adapter_t = GpuTuning::for_adapter(gpu.adapter_info());
+        adapter_t.validate().unwrap();
+        let ring = PinnedStagingRing::for_tuning(&gpu, &disc_t, 512, 512, &budget).unwrap();
+        assert_eq!(ring.upload_capacity, 64 * 1024);
+        assert_eq!(ring.readback_capacity, 64 * 1024);
+        drop(ring);
+
+        let (w, h) = (19u32, 17u32);
+        let src = sample_rgba(w, h);
+        let mut g = GpuGraph::new();
+        g.color_matrix_3x3([[1.1, -0.05, -0.05], [0.0, 1.0, 0.0], [-0.1, 0.0, 1.1]])
+            .tone_map_rolloff(ToneMapRolloffParams {
+                curve: ToneMapRolloffCurve::AgXSoft,
+                ..ToneMapRolloffParams::default()
+            })
+            .unwrap();
+        let base_out = gpu.run_graph_rgba_f32(w, h, &src, &g, &budget).unwrap();
+        let gpu = gpu
+            .with_gpu_tuning(GpuTuning {
+                workgroup_2d: [8, 8],
+                ..def
+            })
+            .unwrap();
+        assert_eq!(gpu.effective_pointwise_workgroup_2d(), [8, 8]);
+        let tuned_out = gpu.run_graph_rgba_f32(w, h, &src, &g, &budget).unwrap();
+        for (a, b) in base_out.pixels.iter().zip(&tuned_out.pixels) {
+            for c in 0..4 {
+                assert!((a[c] - b[c]).abs() <= 1e-6);
+            }
+        }
+        let gpu = gpu
+            .with_gpu_tuning(GpuTuning {
+                workgroup_2d: [16, 16],
+                memory_budget_bytes: Some(1024),
+                ..def
+            })
+            .unwrap();
+        assert_eq!(gpu.effective_pointwise_workgroup_2d(), [16, 16]);
+        assert!(matches!(
+            gpu.run_graph_rgba_f32(w, h, &src, &g, &budget),
+            Err(ImgError::BudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn smartraw_graph_plan_exact_vram_budget_and_stage_chain() {
+        let gpu = WgpuBackend::new().expect("wgpu backend");
+        let budget = ResourceBudget::default();
+        let (w, h) = (18u32, 14u32);
+        let cfa: Vec<f32> = (0..(w * h))
+            .map(|i| ((i * 29) % 101) as f32 / 100.0)
+            .collect();
+
+        let mut g = GpuGraph::new();
+        g.cfa_denoise(GpuCfaDenoiseParams {
+            pattern: CfaPattern::XTrans6x6,
+            xtrans: Some(GpuXTransPattern::STANDARD),
+            impulse_threshold: 0.25,
+            green_equilibration: 0.05, // ignored on X-Trans
+            luma_strength: 0.3,
+            detail_preserve: 0.4,
+        })
+        .xtrans_demosaic(GpuXTransDemosaicParams::new(GpuXTransPattern::STANDARD))
+        .raw_denoise(GpuRawDenoiseParams {
+            luma_strength: 0.2,
+            chroma_strength: 0.3,
+            detail_preserve: 0.5,
+            chroma_balance: 0.1,
+        })
+        .local_tone_map_rolloff(LocalToneMapRolloffParams {
+            radius: 4,
+            shadows: 0.2,
+            highlights: -0.3,
+            ..LocalToneMapRolloffParams::default()
+        })
+        .unwrap();
+
+        let plan = gpu
+            .plan_graph(w, h, GpuImageFormat::BayerF32, &g, &budget)
+            .unwrap();
+        // 2 CFA passes (impulse + luma) + 1 xtrans + 1 raw_denoise + 7 LTM = 11.
+        assert_eq!(plan.kernel_steps, 11);
+        let rb_extra = if gpu.uses_zero_copy_staging() {
+            0
+        } else {
+            plan.output_bytes
+        };
+        let run_total = plan.estimated_total_bytes + rb_extra;
+        let peak_short = ResourceBudget {
+            max_live_bytes: plan.estimated_peak_bytes - 1,
+            max_total_bytes: run_total,
+            ..budget
+        };
+        assert!(matches!(
+            gpu.run_graph_bayer_f32(w, h, &cfa, &g, &peak_short),
+            Err(ImgError::BudgetExceeded { .. })
+        ));
+        let total_short = ResourceBudget {
+            max_live_bytes: plan.estimated_peak_bytes,
+            max_total_bytes: run_total - 1,
+            ..budget
+        };
+        assert!(matches!(
+            gpu.run_graph_bayer_f32(w, h, &cfa, &g, &total_short),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::TotalBytes,
+                ..
+            })
+        ));
+        let exact = ResourceBudget {
+            max_live_bytes: plan.estimated_peak_bytes,
+            max_total_bytes: run_total,
+            ..budget
+        };
+        let out = gpu.run_graph_bayer_f32(w, h, &cfa, &g, &exact).unwrap();
+        assert_eq!(out.telemetry.transfer.readback_count, 1);
+        assert_eq!(out.telemetry.transfer.vram_live_bytes, 0);
+        assert_eq!(
+            out.telemetry.transfer.vram_peak_bytes,
+            plan.estimated_peak_bytes
+        );
+
+        // No-op LocalToneMap allocates 0 LTM scratch and runs in 1 step.
+        let mut g_noop = GpuGraph::new();
+        g_noop
+            .local_tone_map(LocalToneMapParams::default())
+            .unwrap();
+        let noop_plan = g_noop.plan(w, h, GpuImageFormat::RgbaF32, &budget).unwrap();
+        assert_eq!(noop_plan.kernel_steps, 1);
+
+        // GpuStage chain execution matches GpuGraph for RawDenoise + LocalToneMap + ToneMapRolloff.
+        let src = sample_rgba(w, h);
+        let rd = GpuRawDenoiseParams {
+            luma_strength: 0.25,
+            chroma_strength: 0.35,
+            detail_preserve: 0.3,
+            chroma_balance: -0.2,
+        };
+        let ltm = LocalToneMapParams {
+            radius: 3,
+            shadows: 0.3,
+            highlights: -0.2,
+            ..LocalToneMapParams::default()
+        };
+        let ro = ToneMapRolloffParams {
+            curve: ToneMapRolloffCurve::FilmicShoulder,
+            ..ToneMapRolloffParams::default()
+        };
+        let stages = [
+            GpuStage::raw_denoise(rd).unwrap(),
+            GpuStage::local_tone_map(ltm).unwrap(),
+            GpuStage::tone_map_rolloff(ro).unwrap(),
+        ];
+        let chain_out = gpu
+            .execute_chain_rgba_f32(w, h, &src, &stages, &budget)
+            .unwrap();
+        let mut gs = GpuGraph::new();
+        for s in stages {
+            gs.push_stage(s);
+        }
+        let graph_out = gpu.run_graph_rgba_f32(w, h, &src, &gs, &budget).unwrap();
+        for (a, b) in chain_out.data.iter().zip(&graph_out.pixels) {
+            for c in 0..4 {
+                assert!((a[c] - b[c]).abs() <= 1e-6);
+            }
+        }
     }
 }

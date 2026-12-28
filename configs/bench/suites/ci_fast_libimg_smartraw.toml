@@ -1,0 +1,40 @@
+# Fast SmartRAW CPU (scalar + SIMD/NEON) vs GPU-resident `libimg-wgpu` parity & timing suite.
+# Exercises the full single-submit `HighlightSafe` preset: CFA impulse/green-eq denoise,
+# Malvar-He-Cutler demosaic, LCH highlight recovery, 3x3 color matrix, post-demosaic
+# edge-preserving chroma denoise, guided-filter local tone mapping, and AgXSoft roll-off.
+# `matrix.backends` is intentionally omitted so each binary runs on its native backend
+# (`libimg-safe` / `libimg-native-simd` on CPU, `libimg-wgpu` on Vulkan/Metal/DX12 GPU).
+schema_version = "libimg.bench.suite.v1"
+suite_id = "ci_fast_libimg_smartraw_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "ci_fast"
+assets = [
+  "syn_s1_apsc_dng",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t2.ci_fast_libimg_smartraw_highlight_safe"
+tier = "pipeline"
+comparison_mode = "task_equivalent"
+math_contract = { working_precision = "f32", transfer_space = "linear", alpha_mode = "none", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "oracle"], warmup_iters = 1, timed_runs = 5, min_sample_ms = 30, interleave_with_baseline = true }
+oracle = { class = "Class2", reference_id = "libimg-bench-ref", metrics = ["max_abs_err", "rmse"], thresholds = { max_abs_err = 0.002, max_rmse = 0.0005 } }
+safety_budget = { max_live_bytes = 536870912, max_total_bytes = 1073741824, max_wall_ms = 30000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "smartraw"
+preset = "highlight_safe"
+xtrans_algorithm = "xtrans_bilinear"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe", "libimg-native-simd", "libimg-wgpu", "libimg-bench-ref"]
+inner_threads_n = [1]
+require_matching_fairness_tier = false

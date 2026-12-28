@@ -1,0 +1,43 @@
+# Real CC0 7-family camera RAW decode + linear develop suite (`slice = "full"`):
+# DNG (Sigma fp, Canon 5D3), Sony ARW, Fujifilm RAF (X-Trans), Nikon NEF,
+# Canon CR3, Olympus ORF, and Panasonic RW2.
+schema_version = "libimg.bench.suite.v1"
+suite_id = "full_real_cc0_raw_families_v1"
+
+[inputs]
+manifest = "configs/bench/corpus.lock.toml"
+corpus_slice = "full"
+assets = [
+  "real_s1_sigma_fp_dng",
+  "real_s1_canon_5d3_dng",
+  "real_s2_sony_a7s_arw",
+  "real_s2_fuji_xt2_raf",
+  "real_s2_nikon_d3_nef",
+  "real_s2_canon_r6_cr3",
+  "real_s2_olympus_em1m2_orf",
+  "real_s2_panasonic_lx7_rw2",
+]
+transport = { profile = "T_mem", api = "slice", rtt_ms = 0.0 }
+
+[test]
+test_id = "t2.full_real_cc0_raw_families_develop"
+tier = "pipeline"
+comparison_mode = "kernel_equivalent"
+math_contract = { working_precision = "f32", transfer_space = "linear", alpha_mode = "none", allow_shrink_on_load = false, allow_fast_dct_or_upsample = false }
+protocol = { passes = ["timing", "memory", "oracle"], warmup_iters = 1, timed_runs = 5, min_sample_ms = 50, interleave_with_baseline = true }
+oracle = { class = "Class2", reference_id = "libimg-bench-ref", metrics = ["max_abs_err", "rmse"], thresholds = { max_abs_err = 0.001, max_rmse = 0.0002 } }
+safety_budget = { max_live_bytes = 2147483648, max_total_bytes = 4294967296, max_wall_ms = 60000 }
+
+[[test.operation.nodes]]
+id = "n0"
+op = "raw_develop"
+
+[[test.operation.nodes]]
+id = "n1"
+op = "sink_memory"
+
+[matrix]
+binaries = ["libimg-safe", "libimg-native-simd", "libimg-raw-cleanroom", "libimg-bench-ref"]
+inner_threads_n = [1]
+backends = ["cpu"]
+require_matching_fairness_tier = false

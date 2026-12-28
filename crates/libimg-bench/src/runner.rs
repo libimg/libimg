@@ -295,7 +295,10 @@ fn plan_trials_for_binary(
         for entry in ctx.selected_entries {
             let unsupported_format = entry.bomb_class.is_none()
                 && ((is_image_rs
-                    && matches!(entry.format_family.as_str(), "avif" | "dng" | "jxl"))
+                    && matches!(
+                        entry.format_family.as_str(),
+                        "avif" | "dng" | "jxl" | "arw" | "raf" | "nef" | "cr3" | "orf" | "rw2"
+                    ))
                     || (is_libimg_or_ref && entry.format_family == "jxl"));
             if unsupported_format {
                 skipped += ctx.threads_list.len() * ctx.worker_pool_list.len();

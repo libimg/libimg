@@ -25,7 +25,7 @@ pub use dcp::{
 pub use demosaic::{
     DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer, demosaic_cfa,
     demosaic_xtrans, demosaic_xtrans_with_bands, develop_raw, develop_raw_pixels,
-    develop_raw_pixels_with_simd, develop_raw_with_simd,
+    develop_raw_pixels_with_simd, develop_raw_with_simd, normalize_mosaic_f32,
 };
 pub use dng::{
     DngAnyImage, DngBandExecutors, DngCompression, DngEndianness, DngFloatMosaic, DngImage,
@@ -57,7 +57,8 @@ pub use formats::{
 };
 pub use smartraw::{
     HighlightRecoveryMode, HighlightRecoveryParams, RawDenoiseParams, RawToneMap, SmartRawOptions,
-    denoise_cfa_plane, denoise_chroma_rgba_f32, recover_highlights_rgba_f32,
+    SmartRawPreset, denoise_cfa_plane, denoise_chroma_rgba_f32, denoise_rgba_f32,
+    recover_highlights_rgba_f32,
 };
 pub use unpack::{
     CfaChannel, RawMosaicBuffer, RawPackFormat, RawUnpackParams, XTransPattern, bayer_channel_at,

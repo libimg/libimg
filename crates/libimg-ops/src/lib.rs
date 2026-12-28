@@ -513,6 +513,12 @@ pub(crate) fn check_rgba_slice(
     Ok(expected)
 }
 
+pub use tonemap::{
+    DEFAULT_TONE_MAP_SHOULDER, LocalToneMapRolloffParams, PreparedToneMapRolloff,
+    ToneMapRolloffCurve, ToneMapRolloffParams, apply_local_tone_map_rolloff_rgba_f32,
+    apply_tone_map_rolloff_rgba_f32, eval_tone_map_rolloff, validate_tone_map_rolloff,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

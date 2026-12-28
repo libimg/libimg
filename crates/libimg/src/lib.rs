@@ -400,3 +400,270 @@ pub fn execute_masked_pipeline(
 ) -> ImgResult<(DecodedImage, ExecutionStats)> {
     ImgContext::default_context()?.execute_masked_pipeline(image, mask, chain)
 }
+
+pub use libimg_hal::{CpuWorkloadKind, GpuBufferPlan, GpuComputeTier};
+pub use libimg_ops::{
+    DEFAULT_TONE_MAP_SHOULDER, LocalToneMapRolloffParams, PreparedToneMapRolloff,
+    ToneMapRolloffCurve, ToneMapRolloffParams, apply_local_tone_map_rolloff_rgba_f32,
+    apply_tone_map_rolloff_rgba_f32,
+};
+#[cfg(feature = "wgpu")]
+pub use libimg_wgpu::{
+    GpuCfaDenoiseParams, GpuRawDenoiseParams, GpuTuning, GpuXTransDemosaicParams, GpuXTransPattern,
+};
+
+/// Convert probed [`GpuAdapterInfo`] into [`libimg_hal::GpuCapabilities`].
+///
+/// `wgpu` does not directly report hardware dynamic register/threadgroup caching
+/// (e.g. Metal Apple9+), GPU core count, or total unified memory pool size, so
+/// those fields default to `false` / `None` and may be filled in by the caller
+/// when known from the host platform.
+#[cfg(feature = "wgpu")]
+pub fn gpu_capabilities_from_adapter(info: &GpuAdapterInfo) -> GpuCapabilities {
+    let memory_architecture = match info.memory_architecture {
+        GpuMemoryArchitecture::Unified => MemoryArchitecture::Unified,
+        GpuMemoryArchitecture::Discrete => MemoryArchitecture::Discrete,
+        GpuMemoryArchitecture::Software => MemoryArchitecture::Software,
+    };
+    GpuCapabilities {
+        memory_architecture,
+        is_apple_gpu: info.is_apple_gpu,
+        supports_dynamic_caching: false,
+        supports_mappable_primary_buffers: info.supports_mappable_primary_buffers,
+        supports_timestamp_query: info.supports_timestamp_query,
+        max_workgroup_size: info.max_workgroup_size,
+        max_workgroup_invocations: info.max_workgroup_invocations,
+        max_workgroup_storage_bytes: info.max_workgroup_storage_bytes,
+        core_count: None,
+        unified_memory_bytes: None,
+        max_buffer_bytes: (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes),
+    }
+}
+
+/// Convert a [`libimg_hal::GpuBufferPlan`] into [`libimg_wgpu::GpuTuning`].
+#[cfg(feature = "wgpu")]
+pub const fn gpu_tuning_from_buffer_plan(plan: &GpuBufferPlan) -> GpuTuning {
+    GpuTuning {
+        workgroup_2d: plan.workgroup_2d,
+        workgroup_storage_budget_bytes: plan.workgroup_storage_budget_bytes,
+        tile_edge: plan.tile_edge,
+        staging_mode: if plan.zero_copy_preferred {
+            GpuStagingMode::ZeroCopy
+        } else {
+            GpuStagingMode::Staged
+        },
+        staging_ring_bytes: plan.staging_ring_bytes,
+        staging_alignment_bytes: plan.staging_alignment_bytes,
+        memory_budget_bytes: plan.max_in_flight_bytes,
+    }
+}
+
+/// Derive [`libimg_wgpu::GpuTuning`] from a [`TuningProfile`] and optional
+/// [`GpuCapabilities`] (e.g. from [`gpu_capabilities_from_adapter`] or a
+/// [`SimulationTarget`]).
+#[cfg(feature = "wgpu")]
+pub fn gpu_tuning_from_profile(
+    profile: &TuningProfile,
+    gpu: Option<&GpuCapabilities>,
+) -> GpuTuning {
+    gpu_tuning_from_buffer_plan(&profile.gpu_buffer_plan(gpu))
+}
+
+#[cfg(feature = "wgpu")]
+fn to_gpu_xtrans_pattern(
+    xtrans: Option<&libimg_raw::XTransPattern>,
+) -> ImgResult<GpuXTransPattern> {
+    let Some(xp) = xtrans else {
+        return Ok(GpuXTransPattern::STANDARD);
+    };
+    let mut indices = [0u8; 36];
+    for y in 0..6 {
+        for x in 0..6 {
+            indices[y * 6 + x] = xp.rgb_index_at(x, y) as u8;
+        }
+    }
+    GpuXTransPattern::from_rgb_indices(indices)
+}
+
+/// Build a single-submit, GPU-resident [`GpuGraph`] (`BayerF32 -> RgbaF32`)
+/// matching [`libimg_raw::develop_raw_pixels`] for the given CFA layout and
+/// [`libimg_raw::DevelopParams`], with zero intermediate CPU readbacks.
+///
+/// Covers pre-demosaic CFA denoise, white-balanced demosaic (`Bilinear`,
+/// `MalvarHeCutler`, `XTransBilinear`), highlight recovery (`Clip`,
+/// `ColorRatio`, `Lch`), 3x3 camera-to-linear-sRGB color matrix, post-demosaic
+/// edge-preserving luma/chroma denoise, global/local/roll-off tone mapping, and
+/// optional `[0, 1]` output clamping.
+///
+/// Returns [`ImgError::UnsupportedFeature`] (never silently falling back to CPU)
+/// for `DemosaicAlgorithm::Rcd`, `DemosaicAlgorithm::XTransDirectional`,
+/// `SmartRawOptions::dcp_profile`, or a non-identity `SmartRawOptions::lens_profile`.
+#[cfg(feature = "wgpu")]
+pub fn build_smartraw_gpu_graph(
+    pattern: CfaPattern,
+    xtrans: Option<&libimg_raw::XTransPattern>,
+    params: &libimg_raw::DevelopParams,
+) -> ImgResult<GpuGraph> {
+    use libimg_raw::{DemosaicAlgorithm, HighlightRecoveryMode, RawToneMap};
+
+    params.validate()?;
+    params.algorithm.validate_for_pattern(pattern)?;
+
+    let sr = &params.smart_raw;
+    if sr.dcp_profile.is_some() {
+        return Err(ImgError::unsupported(
+            "GPU SmartRAW graph does not support SmartRawOptions::dcp_profile",
+            None,
+        ));
+    }
+    if sr.lens_profile.as_deref().is_some_and(|l| !l.is_identity()) {
+        return Err(ImgError::unsupported(
+            "GPU SmartRAW graph does not support non-identity SmartRawOptions::lens_profile",
+            None,
+        ));
+    }
+
+    let wb_gains = [
+        params.as_shot_neutral[1] / params.as_shot_neutral[0],
+        1.0f32,
+        params.as_shot_neutral[1] / params.as_shot_neutral[2],
+    ];
+    libimg_ops::point::validate_white_balance(wb_gains)?;
+    let cam_wb_to_srgb =
+        libimg_raw::camera_wb_to_linear_srgb(&params.color_matrix_1, params.as_shot_neutral)?;
+    let gpu_xtrans = if pattern == CfaPattern::XTrans6x6 {
+        Some(to_gpu_xtrans_pattern(xtrans)?)
+    } else {
+        None
+    };
+
+    let mut graph = GpuGraph::new();
+
+    if sr.denoise.has_cfa_stage() {
+        let cfa_p = GpuCfaDenoiseParams {
+            pattern,
+            xtrans: gpu_xtrans,
+            impulse_threshold: sr.denoise.impulse_threshold,
+            green_equilibration: sr.denoise.green_equilibration,
+            luma_strength: sr.denoise.luma_strength,
+            detail_preserve: sr.denoise.detail_preserve,
+        };
+        if !cfa_p.is_off() {
+            graph.cfa_denoise(cfa_p);
+        }
+    }
+
+    match params.algorithm {
+        DemosaicAlgorithm::Bilinear => {
+            graph.bayer_demosaic(GpuBayerDemosaicParams {
+                pattern,
+                algorithm: GpuBayerAlgorithm::Bilinear,
+                wb_gains,
+            });
+        }
+        DemosaicAlgorithm::MalvarHeCutler => {
+            graph.bayer_demosaic(GpuBayerDemosaicParams {
+                pattern,
+                algorithm: GpuBayerAlgorithm::MalvarHeCutler,
+                wb_gains,
+            });
+        }
+        DemosaicAlgorithm::XTransBilinear => {
+            graph.xtrans_demosaic(GpuXTransDemosaicParams {
+                pattern: gpu_xtrans.unwrap_or(GpuXTransPattern::STANDARD),
+                wb_gains,
+            });
+        }
+        DemosaicAlgorithm::Rcd | DemosaicAlgorithm::XTransDirectional => {
+            return Err(ImgError::unsupported(
+                format!(
+                    "GPU SmartRAW graph does not support DemosaicAlgorithm::{:?}",
+                    params.algorithm
+                ),
+                None,
+            ));
+        }
+    }
+
+    if !sr.highlight_recovery.is_off() {
+        let mode = match sr.highlight_recovery.mode {
+            HighlightRecoveryMode::None => None,
+            HighlightRecoveryMode::Clip => Some(GpuHighlightRecoveryMode::Clip),
+            HighlightRecoveryMode::ColorRatio => Some(GpuHighlightRecoveryMode::ColorRatio),
+            HighlightRecoveryMode::Lch => Some(GpuHighlightRecoveryMode::Lch),
+        };
+        if let Some(mode) = mode {
+            graph.highlight_recover(GpuHighlightRecoverParams {
+                mode,
+                threshold: sr.highlight_recovery.threshold,
+                strength: sr.highlight_recovery.strength,
+                wb_gains,
+            });
+        }
+    }
+
+    let has_rgba_denoise = sr.denoise.has_rgba_stage();
+    let has_tone_map = sr.tone_map.is_some();
+    let mut cm = GpuOpChainParams::color_matrix_3x3(cam_wb_to_srgb);
+    if params.clamp_output && !has_rgba_denoise && !has_tone_map {
+        cm.clamp = Some(([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
+    }
+    graph.opchain(cm);
+
+    if has_rgba_denoise {
+        graph.raw_denoise(GpuRawDenoiseParams {
+            luma_strength: sr.denoise.post_luma_strength,
+            chroma_strength: sr.denoise.chroma_strength,
+            detail_preserve: sr.denoise.detail_preserve,
+            chroma_balance: sr.denoise.chroma_balance,
+        });
+    }
+
+    if let Some(ref tm) = sr.tone_map {
+        match tm {
+            RawToneMap::Global(p) => {
+                graph.tone_map(*p)?;
+            }
+            RawToneMap::Local(p) => {
+                graph.local_tone_map(*p)?;
+            }
+            RawToneMap::Rolloff(p) => {
+                graph.tone_map_rolloff(*p)?;
+            }
+            RawToneMap::LocalRolloff(p) => {
+                graph.local_tone_map_rolloff(*p)?;
+            }
+        }
+    } else if params.clamp_output && has_rgba_denoise {
+        graph.opchain(GpuOpChainParams {
+            clamp: Some(([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0])),
+            ..GpuOpChainParams::identity()
+        });
+    }
+
+    Ok(graph)
+}
+
+/// Linearize `mosaic` and execute the full SmartRAW pipeline GPU-resident on
+/// `backend` in a single [`GpuGraph`] submission (`1` final readback, `0`
+/// intermediate readbacks).
+///
+/// Validates the GPU graph plan against `backend`'s effective [`ResourceBudget`]
+/// before allocating the host-side normalized `f32` CFA upload buffer.
+#[cfg(feature = "wgpu")]
+pub fn develop_raw_wgpu(
+    backend: &WgpuBackend,
+    mosaic: &libimg_raw::RawMosaicBuffer,
+    params: &libimg_raw::DevelopParams,
+    budget: &ResourceBudget,
+) -> ImgResult<GpuGraphOutput> {
+    let pattern = mosaic.pattern()?;
+    let xtrans = mosaic.xtrans_pattern();
+    let graph = build_smartraw_gpu_graph(pattern, xtrans.as_ref(), params)?;
+    let w = mosaic.width();
+    let h = mosaic.height();
+    let _ = backend.plan_graph(w, h, GpuImageFormat::BayerF32, &graph, budget)?;
+    let eff_budget = backend.effective_budget(budget);
+    let norm = libimg_raw::normalize_mosaic_f32(mosaic, params, &eff_budget)?;
+    backend.run_graph_bayer_f32(w, h, &norm, &graph, &eff_budget)
+}

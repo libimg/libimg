@@ -15,6 +15,11 @@ pub const MAX_WORKGROUP_STORAGE_BYTES: u32 = 16_384;
 /// fall back to direct global-memory reads in uniform control flow.
 pub const MAX_SHARED_CONVOLVE_RADIUS: u32 = 20;
 
+/// Maximum 1D guided-filter box-mean radius served from the `var<workgroup>` shared-memory
+/// tile in `ltm_box_h`/`ltm_box_v` (`(16 + 2 * 56) * 16 * 8 = 16,384 B`); radii `57..=64`
+/// fall back to direct global-memory reads in uniform control flow.
+pub const MAX_SHARED_BOX_RADIUS: u32 = 56;
+
 /// Packed `u8` (RGBA8 or RGB8) -> normalized `[0.0, 1.0]` `vec4<f32>` compute kernel.
 ///
 /// `params.dims`: `(width, height, channels, 0)` where `channels` is `4u` (RGBA8 little-endian
@@ -812,11 +817,12 @@ fn rgba_f32_to_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 /// Scene-referred global tone-mapping compute kernel matching `libimg_ops::PreparedToneMap`
-/// (`0 = Reinhard`, `1 = Aces`, `2 = AgX`, `3 = Filmic`), preserving alpha verbatim.
+/// (`0 = Reinhard`, `1 = Aces`, `2 = AgX`, `3 = Filmic`, `4 = AgXSoft`, `5 = AgXPunchy`,
+/// `6 = FilmicShoulder`, `7 = FlatLog`), preserving alpha verbatim.
 ///
-/// `params.dims_curve`: `(width, height, curve_code, 0)`.
-/// `params.wg_offset`: `(offset_x, offset_y, 0, 0)`.
-/// `params.coeffs`: `(exposure_gain, inv_white_sq, filmic_white_scale, chroma_preserve)`.
+/// `params.dims_curve`: `(width, height, curve_code, param_a_bits)`.
+/// `params.wg_offset`: `(offset_x, offset_y, param_b_bits, param_c_bits)`.
+/// `params.coeffs`: `(exposure_gain, inv_white_sq, white_scale, chroma_preserve)`.
 pub const TONEMAP_WGSL: &str = r#"
 struct ToneMapParams {
     dims_curve: vec4<u32>,
@@ -899,11 +905,24 @@ fn hable_partial(x_in: f32) -> f32 {
     return max(((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f, 0.0);
 }
 
-fn agx_sigmoid_encoded(x: f32) -> f32 {
+fn pow_safe(x: f32, p: f32) -> f32 {
     if (x <= 0.0) {
         return 0.0;
     }
-    let t = clamp((log2(max(x, 1.0e-10)) - AGX_MIN_EV) * AGX_INV_EV_SPAN, 0.0, 1.0);
+    if (x >= 1.0) {
+        return 1.0;
+    }
+    if (p == 1.0) {
+        return x;
+    }
+    return clamp(pow(x, p), 0.0, 1.0);
+}
+
+fn agx_sigmoid_encoded(x: f32, inv_ev_span: f32, power: f32) -> f32 {
+    if (x <= 0.0) {
+        return 0.0;
+    }
+    let t = clamp((log2(max(x, 1.0e-10)) - AGX_MIN_EV) * inv_ev_span, 0.0, 1.0);
     var p = 15.5;
     p = p * t - 40.14;
     p = p * t + 31.96;
@@ -911,10 +930,40 @@ fn agx_sigmoid_encoded(x: f32) -> f32 {
     p = p * t + 0.4298;
     p = p * t + 0.1191;
     p = p * t - 0.00232;
-    return clamp(p, 0.0, 1.0);
+    return pow_safe(clamp(p, 0.0, 1.0), power);
 }
 
-fn eval_scalar(x: f32, curve: u32, inv_white_sq: f32, filmic_scale: f32) -> f32 {
+fn filmic_shoulder_partial(x_in: f32, knee: f32) -> f32 {
+    if (x_in <= 0.0) {
+        return 0.0;
+    }
+    let x = min(x_in, 1.0e6);
+    let c = 0.015;
+    if (x <= knee) {
+        return (x * x) / (x + c);
+    }
+    let kc = knee + c;
+    let gk = (knee * knee) / kc;
+    let slope = (knee * (knee + 2.0 * c)) / (kc * kc);
+    let head = 1.0 - gk;
+    let u = slope * (x - knee) / head;
+    return gk + head * (u / (1.0 + u));
+}
+
+fn flat_log_partial(x_in: f32, inv_b: f32) -> f32 {
+    if (x_in <= 0.0) {
+        return 0.0;
+    }
+    return log2(1.0 + min(x_in, MAX_SCENE_LINEAR) * inv_b);
+}
+
+fn eval_scalar(
+    x: f32,
+    curve: u32,
+    inv_white_sq: f32,
+    white_scale: f32,
+    extra: vec3<f32>,
+) -> f32 {
     if (x <= 0.0) {
         return 0.0;
     }
@@ -931,22 +980,46 @@ fn eval_scalar(x: f32, curve: u32, inv_white_sq: f32, filmic_scale: f32) -> f32 
         return aces_scalar(x);
     }
     if (curve == 2u) {
-        return pow_safe_22(agx_sigmoid_encoded(x));
+        return pow_safe_22(agx_sigmoid_encoded(x, AGX_INV_EV_SPAN, 1.0));
     }
-    return clamp(hable_partial(x) * filmic_scale, 0.0, 1.0);
+    if (curve == 4u || curve == 5u) {
+        return pow_safe_22(agx_sigmoid_encoded(x, extra.x, extra.y));
+    }
+    if (curve == 6u) {
+        return clamp(filmic_shoulder_partial(x, extra.x) * white_scale, 0.0, 1.0);
+    }
+    if (curve == 7u) {
+        return clamp(flat_log_partial(x, extra.x) * white_scale, 0.0, 1.0);
+    }
+    return clamp(hable_partial(x) * white_scale, 0.0, 1.0);
 }
 
-fn eval_per_channel(rgb: vec3<f32>, curve: u32, inv_white_sq: f32, filmic_scale: f32) -> vec3<f32> {
-    if (curve == 2u) {
+fn eval_per_channel(
+    rgb: vec3<f32>,
+    curve: u32,
+    inv_white_sq: f32,
+    white_scale: f32,
+    extra: vec3<f32>,
+) -> vec3<f32> {
+    if (curve == 2u || curve == 4u || curve == 5u) {
+        let inv_span = select(extra.x, AGX_INV_EV_SPAN, curve == 2u);
+        let power = select(extra.y, 1.0, curve == 2u);
+        let sat = select(extra.z, 1.0, curve == 2u);
         let in_r = 0.84236416 * rgb.x + 0.0784229 * rgb.y + 0.07921294 * rgb.z;
         let in_g = 0.04232981 * rgb.x + 0.8785011 * rgb.y + 0.07916906 * rgb.z;
         let in_b = 0.04237768 * rgb.x + 0.07843735 * rgb.y + 0.87918497 * rgb.z;
-        let cr = agx_sigmoid_encoded(in_r);
-        let cg = agx_sigmoid_encoded(in_g);
-        let cb = agx_sigmoid_encoded(in_b);
-        let out_r = 1.1970423 * cr - 0.09801725 * cg - 0.09902501 * cb;
-        let out_g = -0.05290407 * cr + 1.1518605 * cg - 0.09895645 * cb;
-        let out_b = -0.05297886 * cr - 0.09803982 * cg + 1.1510187 * cb;
+        var curved = vec3<f32>(
+            agx_sigmoid_encoded(in_r, inv_span, power),
+            agx_sigmoid_encoded(in_g, inv_span, power),
+            agx_sigmoid_encoded(in_b, inv_span, power),
+        );
+        if (sat != 1.0) {
+            let l = rec709_luma(curved);
+            curved = vec3<f32>(l) + sat * (curved - vec3<f32>(l));
+        }
+        let out_r = 1.1970423 * curved.x - 0.09801725 * curved.y - 0.09902501 * curved.z;
+        let out_g = -0.05290407 * curved.x + 1.1518605 * curved.y - 0.09895645 * curved.z;
+        let out_b = -0.05297886 * curved.x - 0.09803982 * curved.y + 1.1510187 * curved.z;
         return vec3<f32>(
             pow_safe_22(clamp(out_r, 0.0, 1.0)),
             pow_safe_22(clamp(out_g, 0.0, 1.0)),
@@ -954,9 +1027,9 @@ fn eval_per_channel(rgb: vec3<f32>, curve: u32, inv_white_sq: f32, filmic_scale:
         );
     }
     return vec3<f32>(
-        eval_scalar(rgb.x, curve, inv_white_sq, filmic_scale),
-        eval_scalar(rgb.y, curve, inv_white_sq, filmic_scale),
-        eval_scalar(rgb.z, curve, inv_white_sq, filmic_scale),
+        eval_scalar(rgb.x, curve, inv_white_sq, white_scale, extra),
+        eval_scalar(rgb.y, curve, inv_white_sq, white_scale, extra),
+        eval_scalar(rgb.z, curve, inv_white_sq, white_scale, extra),
     );
 }
 
@@ -964,13 +1037,14 @@ fn eval_luma_preserving(
     rgb: vec3<f32>,
     curve: u32,
     inv_white_sq: f32,
-    filmic_scale: f32,
+    white_scale: f32,
+    extra: vec3<f32>,
 ) -> vec3<f32> {
     let y = rec709_luma(rgb);
     if (y <= 1.0e-12) {
         return vec3<f32>(0.0, 0.0, 0.0);
     }
-    let y_out = eval_scalar(y, curve, inv_white_sq, filmic_scale);
+    let y_out = eval_scalar(y, curve, inv_white_sq, white_scale, extra);
     if (y_out >= 1.0) {
         return vec3<f32>(1.0, 1.0, 1.0);
     }
@@ -1002,27 +1076,32 @@ fn tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = src_rgba[idx];
     let gain = params.coeffs.x;
     let inv_white_sq = params.coeffs.y;
-    let filmic_scale = params.coeffs.z;
+    let white_scale = params.coeffs.z;
     let cp = params.coeffs.w;
     let curve = params.dims_curve.z;
+    let extra = vec3<f32>(
+        bitcast<f32>(params.dims_curve.w),
+        bitcast<f32>(params.wg_offset.z),
+        bitcast<f32>(params.wg_offset.w),
+    );
 
     let r = sanitize_scaled(px.x, gain);
     let g = sanitize_scaled(px.y, gain);
     let b = sanitize_scaled(px.z, gain);
     if (r == g && g == b) {
-        let v = eval_scalar(r, curve, inv_white_sq, filmic_scale);
+        let v = eval_scalar(r, curve, inv_white_sq, white_scale, extra);
         dst_rgba[idx] = vec4<f32>(v, v, v, px.w);
         return;
     }
     let rgb = vec3<f32>(r, g, b);
     var out_rgb: vec3<f32>;
     if (cp <= 0.0) {
-        out_rgb = eval_per_channel(rgb, curve, inv_white_sq, filmic_scale);
+        out_rgb = eval_per_channel(rgb, curve, inv_white_sq, white_scale, extra);
     } else if (cp >= 1.0) {
-        out_rgb = eval_luma_preserving(rgb, curve, inv_white_sq, filmic_scale);
+        out_rgb = eval_luma_preserving(rgb, curve, inv_white_sq, white_scale, extra);
     } else {
-        let pc = eval_per_channel(rgb, curve, inv_white_sq, filmic_scale);
-        let lp = eval_luma_preserving(rgb, curve, inv_white_sq, filmic_scale);
+        let pc = eval_per_channel(rgb, curve, inv_white_sq, white_scale, extra);
+        let lp = eval_luma_preserving(rgb, curve, inv_white_sq, white_scale, extra);
         out_rgb = clamp(pc * (1.0 - cp) + lp * cp, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     dst_rgba[idx] = vec4<f32>(out_rgb, px.w);
@@ -1753,6 +1832,946 @@ fn highlight_recover(
 }
 "#;
 
+/// SmartRAW `var<workgroup>` pre-demosaic CFA denoise kernel matching
+/// `libimg_raw::denoise_cfa_plane` for both 2x2 Bayer and 6x6 X-Trans mosaics
+/// (`20x20` raw-bit tile = `1,600 B <= 16 KiB`).
+///
+/// `params.dims_mode`: `(width, height, pass_mode, pat_code)` where `pass_mode` is
+/// `0 = impulse`, `1 = green_equilibration`, `2 = luma`, `3 = copy`, and `pat_code`
+/// is `0..=3` (Bayer `pat_xor`) or `4` (6x6 X-Trans packed in `xtrans_bits`).
+/// `params.wg_offset`: `(offset_x, offset_y, 0, 0)`.
+/// `params.coeffs`: `(threshold_or_eq, inv_2sr2, keep, 0.0)`.
+/// `params.xtrans_bits`: 36 row-major 2-bit RGB indices (`0..16` in `.x`, `16..32` in `.y`, `32..36` in `.z`).
+pub const CFA_DENOISE_WGSL: &str = r#"
+struct CfaDenoiseParams {
+    dims_mode: vec4<u32>,
+    wg_offset: vec4<u32>,
+    coeffs: vec4<f32>,
+    xtrans_bits: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: CfaDenoiseParams;
+@group(0) @binding(1) var<storage, read> src_cfa: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst_cfa: array<f32>;
+
+const HALO: u32 = 2u;
+const S_EDGE: u32 = 20u;
+const QNAN_BITS: u32 = 0x7fc00000u;
+
+var<workgroup> shared_cfa: array<u32, 400>; // 20 * 20 * 4 B = 1,600 B
+
+fn is_finite_bits(b: u32) -> bool {
+    return (b & 0x7f800000u) != 0x7f800000u;
+}
+
+fn is_finite_f32(x: f32) -> bool {
+    return is_finite_bits(bitcast<u32>(x));
+}
+
+fn cfa_rgb_ch(x: u32, y: u32, pat_code: u32, xb: vec4<u32>) -> u32 {
+    if (pat_code < 4u) {
+        let p = (((y & 1u) << 1u) | (x & 1u)) ^ pat_code;
+        if (p == 0u) {
+            return 0u;
+        }
+        if (p == 3u) {
+            return 2u;
+        }
+        return 1u;
+    }
+    let cell = (y % 6u) * 6u + (x % 6u);
+    if (cell < 16u) {
+        return (xb.x >> (cell * 2u)) & 3u;
+    }
+    if (cell < 32u) {
+        return (xb.y >> ((cell - 16u) * 2u)) & 3u;
+    }
+    return (xb.z >> ((cell - 32u) * 2u)) & 3u;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cfa_denoise(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let width = params.dims_mode.x;
+    let height = params.dims_mode.y;
+    let mode = params.dims_mode.z;
+    let pat_code = params.dims_mode.w;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+
+    if (mode == 3u) {
+        if (x < width && y < height) {
+            let idx = y * width + x;
+            dst_cfa[idx] = src_cfa[idx];
+        }
+        return;
+    }
+
+    let base_x = i32(wg_id.x * 16u + params.wg_offset.x) - i32(HALO);
+    let base_y = i32(wg_id.y * 16u + params.wg_offset.y) - i32(HALO);
+    let tid = lid.y * 16u + lid.x;
+    for (var i = tid; i < 400u; i = i + 256u) {
+        let sy = i / S_EDGE;
+        let sx = i - sy * S_EDGE;
+        let gx = base_x + i32(sx);
+        let gy = base_y + i32(sy);
+        if (gx >= 0 && gy >= 0 && u32(gx) < width && u32(gy) < height) {
+            shared_cfa[i] = bitcast<u32>(src_cfa[u32(gy) * width + u32(gx)]);
+        } else {
+            shared_cfa[i] = QNAN_BITS;
+        }
+    }
+    workgroupBarrier();
+
+    if (x >= width || y >= height) {
+        return;
+    }
+
+    let idx = y * width + x;
+    let cx = lid.x + HALO;
+    let cy = lid.y + HALO;
+    let vb = shared_cfa[cy * S_EDGE + cx];
+    let v_fin = is_finite_bits(vb);
+    let v = select(0.0, bitcast<f32>(vb), v_fin);
+    let ch = cfa_rgb_ch(x, y, pat_code, params.xtrans_bits);
+
+    if (mode == 0u) {
+        var nbrs: array<f32, 24>;
+        var n = 0u;
+        for (var dy = -2; dy <= 2; dy = dy + 1) {
+            let ny = i32(y) + dy;
+            if (ny < 0 || u32(ny) >= height) {
+                continue;
+            }
+            let sy = u32(i32(cy) + dy);
+            for (var dx = -2; dx <= 2; dx = dx + 1) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                let nx = i32(x) + dx;
+                if (nx < 0 || u32(nx) >= width) {
+                    continue;
+                }
+                if (cfa_rgb_ch(u32(nx), u32(ny), pat_code, params.xtrans_bits) == ch) {
+                    let nb = shared_cfa[sy * S_EDGE + u32(i32(cx) + dx)];
+                    if (is_finite_bits(nb)) {
+                        nbrs[n] = bitcast<f32>(nb);
+                        n = n + 1u;
+                    }
+                }
+            }
+        }
+        if (n >= 2u) {
+            for (var i = 1u; i < n; i = i + 1u) {
+                let key = nbrs[i];
+                var j = i;
+                loop {
+                    if (j == 0u) {
+                        break;
+                    }
+                    let prev = nbrs[j - 1u];
+                    if (prev <= key) {
+                        break;
+                    }
+                    nbrs[j] = prev;
+                    j = j - 1u;
+                }
+                nbrs[j] = key;
+            }
+            var med = nbrs[n / 2u];
+            if ((n & 1u) == 0u) {
+                let a = nbrs[n / 2u - 1u];
+                let b = nbrs[n / 2u];
+                let s = a + b;
+                med = select(0.5 * a + 0.5 * b, 0.5 * s, is_finite_f32(s));
+            }
+            if (!v_fin) {
+                dst_cfa[idx] = med;
+            } else {
+                let outside = v < nbrs[0u] || v > nbrs[n - 1u];
+                let thresh = params.coeffs.x * (max(med, 0.0) + 0.05);
+                dst_cfa[idx] = select(v, med, outside && abs(v - med) > thresh);
+            }
+        } else if (v_fin) {
+            dst_cfa[idx] = v;
+        } else if (n == 1u) {
+            dst_cfa[idx] = nbrs[0u];
+        } else {
+            dst_cfa[idx] = 0.0;
+        }
+        return;
+    }
+
+    if (mode == 1u) {
+        if (ch != 1u || pat_code >= 4u) {
+            dst_cfa[idx] = v;
+            return;
+        }
+        var sum = 0.0;
+        var cnt = 0u;
+        let d0 = shared_cfa[(cy - 1u) * S_EDGE + (cx - 1u)];
+        let d1 = shared_cfa[(cy - 1u) * S_EDGE + (cx + 1u)];
+        let d2 = shared_cfa[(cy + 1u) * S_EDGE + (cx - 1u)];
+        let d3 = shared_cfa[(cy + 1u) * S_EDGE + (cx + 1u)];
+        if (is_finite_bits(d0)) { sum = sum + bitcast<f32>(d0); cnt = cnt + 1u; }
+        if (is_finite_bits(d1)) { sum = sum + bitcast<f32>(d1); cnt = cnt + 1u; }
+        if (is_finite_bits(d2)) { sum = sum + bitcast<f32>(d2); cnt = cnt + 1u; }
+        if (is_finite_bits(d3)) { sum = sum + bitcast<f32>(d3); cnt = cnt + 1u; }
+        var out_v = v;
+        if (cnt > 0u && is_finite_f32(sum)) {
+            let g_diag = sum / f32(cnt);
+            let diff = abs(v - g_diag);
+            let mid = 0.5 * (v + g_diag);
+            let thresh = params.coeffs.x * (max(mid, 0.0) + 0.01);
+            if (is_finite_f32(diff) && is_finite_f32(mid) && diff < thresh && thresh > 0.0) {
+                let w_blend = 1.0 - diff / thresh;
+                let cand = v + w_blend * (mid - v);
+                if (is_finite_f32(cand)) {
+                    out_v = cand;
+                }
+            }
+        }
+        dst_cfa[idx] = out_v;
+        return;
+    }
+
+    // mode == 2u: same-channel 5x5 edge-preserving bilateral luma smoothing.
+    let inv_2sr2 = params.coeffs.y;
+    let keep = params.coeffs.z;
+    var acc = v;
+    var wsum = 1.0;
+    for (var dy = -2; dy <= 2; dy = dy + 1) {
+        let ny = i32(y) + dy;
+        if (ny < 0 || u32(ny) >= height) {
+            continue;
+        }
+        let sy = u32(i32(cy) + dy);
+        let fdy = f32(dy);
+        for (var dx = -2; dx <= 2; dx = dx + 1) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            let nx = i32(x) + dx;
+            if (nx < 0 || u32(nx) >= width) {
+                continue;
+            }
+            if (cfa_rgb_ch(u32(nx), u32(ny), pat_code, params.xtrans_bits) != ch) {
+                continue;
+            }
+            let nb = shared_cfa[sy * S_EDGE + u32(i32(cx) + dx)];
+            if (!is_finite_bits(nb)) {
+                continue;
+            }
+            let nv = bitcast<f32>(nb);
+            let fdx = f32(dx);
+            let dv = nv - v;
+            let arg = -0.125 * (fdx * fdx + fdy * fdy) - dv * dv * inv_2sr2;
+            if (is_finite_f32(arg) && arg > -104.0) {
+                let wt = exp(arg);
+                if (wt > 0.0) {
+                    acc = acc + nv * wt;
+                    wsum = wsum + wt;
+                }
+            }
+        }
+    }
+    let filtered = select(v, acc / wsum, is_finite_f32(acc));
+    let cand = select(filtered + keep * (v - filtered), filtered, keep == 0.0);
+    dst_cfa[idx] = select(v, cand, is_finite_f32(cand));
+}
+"#;
+
+/// SmartRAW `var<workgroup>` 6x6 X-Trans inverse-distance-weighted bilinear demosaic
+/// kernel matching `libimg_raw::DemosaicAlgorithm::XTransBilinear` (`20x20` tile =
+/// `1,600 B <= 16 KiB`, serving `radius = 2` from shared memory with a `radius = 5`
+/// global-memory fallback for tiny/border crops lacking a same-channel tap).
+///
+/// `params.dims`: `(width, height, 0, 0)`.
+/// `params.wg_offset`: `(offset_x, offset_y, 0, 0)`.
+/// `params.wb_gains`: `(wb_r, wb_g, wb_b, 0.0)`.
+/// `params.xtrans_bits`: 36 row-major 2-bit RGB indices (`0..16` in `.x`, `16..32` in `.y`, `32..36` in `.z`).
+pub const XTRANS_DEMOSAIC_WGSL: &str = r#"
+struct XTransDemosaicParams {
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    wb_gains: vec4<f32>,
+    xtrans_bits: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: XTransDemosaicParams;
+@group(0) @binding(1) var<storage, read> src_cfa: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+
+const HALO: u32 = 2u;
+const S_EDGE: u32 = 20u;
+const QNAN_BITS: u32 = 0x7fc00000u;
+
+var<workgroup> shared_cfa: array<u32, 400>; // 20 * 20 * 4 B = 1,600 B
+
+fn is_finite_bits(b: u32) -> bool {
+    return (b & 0x7f800000u) != 0x7f800000u;
+}
+
+fn xtrans_ch(x: u32, y: u32, xb: vec4<u32>) -> u32 {
+    let cell = (y % 6u) * 6u + (x % 6u);
+    if (cell < 16u) {
+        return (xb.x >> (cell * 2u)) & 3u;
+    }
+    if (cell < 32u) {
+        return (xb.y >> ((cell - 16u) * 2u)) & 3u;
+    }
+    return (xb.z >> ((cell - 32u) * 2u)) & 3u;
+}
+
+fn load_wb_bits(x: u32, y: u32, width: u32, xb: vec4<u32>) -> u32 {
+    let raw = src_cfa[y * width + x];
+    if (!is_finite_bits(bitcast<u32>(raw))) {
+        return QNAN_BITS;
+    }
+    let ch = xtrans_ch(x, y, xb);
+    var gain = params.wb_gains.y;
+    if (ch == 0u) {
+        gain = params.wb_gains.x;
+    } else if (ch == 2u) {
+        gain = params.wb_gains.z;
+    }
+    let scaled = raw * gain;
+    let sb = bitcast<u32>(scaled);
+    return select(QNAN_BITS, sb, is_finite_bits(sb));
+}
+
+fn idw_channel(
+    x: u32,
+    y: u32,
+    cx: u32,
+    cy: u32,
+    width: u32,
+    height: u32,
+    ch: u32,
+    fallback: f32,
+    xb: vec4<u32>,
+) -> f32 {
+    var has_base = false;
+    var base = 0.0;
+    var diff_sum = 0.0;
+    var w_sum = 0.0;
+
+    for (var dy = -2; dy <= 2; dy = dy + 1) {
+        let ny = i32(y) + dy;
+        if (ny < 0 || u32(ny) >= height) {
+            continue;
+        }
+        let sy = u32(i32(cy) + dy);
+        for (var dx = -2; dx <= 2; dx = dx + 1) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            let nx = i32(x) + dx;
+            if (nx < 0 || u32(nx) >= width) {
+                continue;
+            }
+            if (xtrans_ch(u32(nx), u32(ny), xb) != ch) {
+                continue;
+            }
+            let nb = shared_cfa[sy * S_EDGE + u32(i32(cx) + dx)];
+            if (!is_finite_bits(nb)) {
+                continue;
+            }
+            let val = bitcast<f32>(nb);
+            let wt = 1.0 / f32(dx * dx + dy * dy);
+            if (!has_base) {
+                base = val;
+                has_base = true;
+            }
+            diff_sum = diff_sum + wt * (val - base);
+            w_sum = w_sum + wt;
+        }
+    }
+    if (has_base && w_sum > 0.0) {
+        let out_v = base + diff_sum / w_sum;
+        return select(base, out_v, is_finite_bits(bitcast<u32>(out_v)));
+    }
+
+    for (var dy = -5; dy <= 5; dy = dy + 1) {
+        let ny = i32(y) + dy;
+        if (ny < 0 || u32(ny) >= height) {
+            continue;
+        }
+        for (var dx = -5; dx <= 5; dx = dx + 1) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            let nx = i32(x) + dx;
+            if (nx < 0 || u32(nx) >= width) {
+                continue;
+            }
+            if (xtrans_ch(u32(nx), u32(ny), xb) != ch) {
+                continue;
+            }
+            let nb = load_wb_bits(u32(nx), u32(ny), width, xb);
+            if (!is_finite_bits(nb)) {
+                continue;
+            }
+            let val = bitcast<f32>(nb);
+            let wt = 1.0 / f32(dx * dx + dy * dy);
+            if (!has_base) {
+                base = val;
+                has_base = true;
+            }
+            diff_sum = diff_sum + wt * (val - base);
+            w_sum = w_sum + wt;
+        }
+    }
+    if (has_base && w_sum > 0.0) {
+        let out_v = base + diff_sum / w_sum;
+        return select(base, out_v, is_finite_bits(bitcast<u32>(out_v)));
+    }
+    return fallback;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn xtrans_demosaic(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let width = params.dims.x;
+    let height = params.dims.y;
+    let xb = params.xtrans_bits;
+    let base_x = i32(wg_id.x * 16u + params.wg_offset.x) - i32(HALO);
+    let base_y = i32(wg_id.y * 16u + params.wg_offset.y) - i32(HALO);
+    let tid = lid.y * 16u + lid.x;
+    for (var i = tid; i < 400u; i = i + 256u) {
+        let sy = i / S_EDGE;
+        let sx = i - sy * S_EDGE;
+        let gx = base_x + i32(sx);
+        let gy = base_y + i32(sy);
+        if (gx >= 0 && gy >= 0 && u32(gx) < width && u32(gy) < height) {
+            shared_cfa[i] = load_wb_bits(u32(gx), u32(gy), width, xb);
+        } else {
+            shared_cfa[i] = QNAN_BITS;
+        }
+    }
+    workgroupBarrier();
+
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+
+    let cx = lid.x + HALO;
+    let cy = lid.y + HALO;
+    let cb = shared_cfa[cy * S_EDGE + cx];
+    let center = select(0.0, bitcast<f32>(cb), is_finite_bits(cb));
+    let native = xtrans_ch(x, y, xb);
+    var rgb = vec3<f32>(center, center, center);
+    if (native != 0u) {
+        rgb.x = idw_channel(x, y, cx, cy, width, height, 0u, center, xb);
+    }
+    if (native != 1u) {
+        rgb.y = idw_channel(x, y, cx, cy, width, height, 1u, center, xb);
+    }
+    if (native != 2u) {
+        rgb.z = idw_channel(x, y, cx, cy, width, height, 2u, center, xb);
+    }
+    dst_rgba[y * width + x] = vec4<f32>(rgb, 1.0);
+}
+"#;
+
+/// SmartRAW `var<workgroup>` post-demosaic 5x5 edge-preserving bilateral luminance and
+/// luma-guided opponent chroma denoise kernel matching `libimg_raw::denoise_rgba_f32`
+/// (`20x20` `(Y, Cr, Cb, valid)` tile = `6,400 B <= 16 KiB`), preserving alpha verbatim.
+///
+/// `params.dims_flags`: `(width, height, flags, 0)` (`bit 0 = do_luma`, `bit 1 = do_chroma`).
+/// `params.wg_offset`: `(offset_x, offset_y, 0, 0)`.
+/// `params.sigmas`: `(inv_2sy2, inv_2sc2, inv_2sl2, 0.0)`.
+/// `params.blends`: `(s_cr, s_cb, luma_blend, 0.0)`.
+pub const RAW_DENOISE_WGSL: &str = r#"
+struct RawDenoiseParams {
+    dims_flags: vec4<u32>,
+    wg_offset: vec4<u32>,
+    sigmas: vec4<f32>,
+    blends: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: RawDenoiseParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+
+const HALO: u32 = 2u;
+const S_EDGE: u32 = 20u;
+
+var<workgroup> shared_ycc: array<vec4<f32>, 400>; // 20 * 20 * 16 B = 6,400 B
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn raw_denoise(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let width = params.dims_flags.x;
+    let height = params.dims_flags.y;
+    let flags = params.dims_flags.z;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+
+    if (flags == 0u) {
+        if (x < width && y < height) {
+            let idx = y * width + x;
+            dst_rgba[idx] = src_rgba[idx];
+        }
+        return;
+    }
+
+    let base_x = i32(wg_id.x * 16u + params.wg_offset.x) - i32(HALO);
+    let base_y = i32(wg_id.y * 16u + params.wg_offset.y) - i32(HALO);
+    let tid = lid.y * 16u + lid.x;
+    for (var i = tid; i < 400u; i = i + 256u) {
+        let sy = i / S_EDGE;
+        let sx = i - sy * S_EDGE;
+        let gx = base_x + i32(sx);
+        let gy = base_y + i32(sy);
+        var entry = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        if (gx >= 0 && gy >= 0 && u32(gx) < width && u32(gy) < height) {
+            let px = src_rgba[u32(gy) * width + u32(gx)];
+            if (is_finite_f32(px.x) && is_finite_f32(px.y) && is_finite_f32(px.z)) {
+                let lum = 0.2126 * px.x + 0.7152 * px.y + 0.0722 * px.z;
+                let cr = px.x - lum;
+                let cb = px.z - lum;
+                if (is_finite_f32(lum) && is_finite_f32(cr) && is_finite_f32(cb)) {
+                    entry = vec4<f32>(lum, cr, cb, 1.0);
+                }
+            }
+        }
+        shared_ycc[i] = entry;
+    }
+    workgroupBarrier();
+
+    if (x >= width || y >= height) {
+        return;
+    }
+
+    let idx = y * width + x;
+    let alpha = src_rgba[idx].w;
+    let cx = lid.x + HALO;
+    let cy = lid.y + HALO;
+    let center = shared_ycc[cy * S_EDGE + cx];
+    let yc = center.x;
+    let crc = center.y;
+    let cbc = center.z;
+    let do_luma = (flags & 1u) != 0u;
+    let do_chroma = (flags & 2u) != 0u;
+    let inv_2sy2 = params.sigmas.x;
+    let inv_2sc2 = params.sigmas.y;
+    let inv_2sl2 = params.sigmas.z;
+
+    var y_acc = yc;
+    var y_wsum = 1.0;
+    var cr_acc = crc;
+    var cb_acc = cbc;
+    var wsum = 1.0;
+
+    for (var dy = -2; dy <= 2; dy = dy + 1) {
+        let sy = u32(i32(cy) + dy);
+        let fdy = f32(dy);
+        for (var dx = -2; dx <= 2; dx = dx + 1) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            let nb = shared_ycc[sy * S_EDGE + u32(i32(cx) + dx)];
+            if (nb.w == 0.0) {
+                continue;
+            }
+            let fdx = f32(dx);
+            let d2 = fdx * fdx + fdy * fdy;
+            let d_y = nb.x - yc;
+            let dy2 = d_y * d_y;
+            if (do_luma) {
+                let arg_l = -0.125 * d2 - dy2 * inv_2sl2;
+                if (is_finite_f32(arg_l) && arg_l > -104.0) {
+                    let wt_l = exp(arg_l);
+                    if (wt_l > 0.0) {
+                        y_acc = y_acc + nb.x * wt_l;
+                        y_wsum = y_wsum + wt_l;
+                    }
+                }
+            }
+            if (do_chroma) {
+                let d_cr = nb.y - crc;
+                let d_cb = nb.z - cbc;
+                let arg_c = -0.125 * d2 - dy2 * inv_2sy2 - (d_cr * d_cr + d_cb * d_cb) * inv_2sc2;
+                if (is_finite_f32(arg_c) && arg_c > -104.0) {
+                    let wt = exp(arg_c);
+                    if (wt > 0.0) {
+                        cr_acc = cr_acc + nb.y * wt;
+                        cb_acc = cb_acc + nb.z * wt;
+                        wsum = wsum + wt;
+                    }
+                }
+            }
+        }
+    }
+
+    let s_cr = params.blends.x;
+    let s_cb = params.blends.y;
+    let luma_blend = params.blends.z;
+    var y_f = yc;
+    if (do_luma && is_finite_f32(y_acc)) {
+        y_f = yc * (1.0 - luma_blend) + (y_acc / y_wsum) * luma_blend;
+    }
+    var cr_f = crc;
+    var cb_f = cbc;
+    if (do_chroma && is_finite_f32(cr_acc) && is_finite_f32(cb_acc)) {
+        cr_f = crc * (1.0 - s_cr) + (cr_acc / wsum) * s_cr;
+        cb_f = cbc * (1.0 - s_cb) + (cb_acc / wsum) * s_cb;
+    }
+    let r = y_f + cr_f;
+    let b = y_f + cb_f;
+    let g = (y_f - 0.2126 * r - 0.0722 * b) / 0.7152;
+    if (is_finite_f32(r) && is_finite_f32(g) && is_finite_f32(b)) {
+        dst_rgba[idx] = vec4<f32>(r, g, b, alpha);
+    } else {
+        dst_rgba[idx] = vec4<f32>(0.0, 0.0, 0.0, alpha);
+    }
+}
+"#;
+
+/// Local tone-mapping pass 1: extract exposure-scaled log-luminance moments `(L, L^2)`
+/// into `array<vec2<f32>>` matching `libimg_ops::tonemap::apply_local_tone_map_rgba_f32`.
+///
+/// `params.dims_gain`: `(width, height, exp_gain_bits, 0)`.
+/// `params.wg_offset`: `(offset_x, offset_y, 0, 0)`.
+pub const LTM_PREP_WGSL: &str = r#"
+struct LtmPrepParams {
+    dims_gain: vec4<u32>,
+    wg_offset: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: LtmPrepParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_pair: array<vec2<f32>>;
+
+const MAX_SCENE_LINEAR: f32 = 1.0e12;
+const LOG_LUMA_EPS: f32 = 1.0e-5;
+
+fn sanitize_scaled(x: f32, gain: f32) -> f32 {
+    let xb = bitcast<u32>(x);
+    if ((xb & 0x7fffffffu) > 0x7f800000u || (xb & 0x80000000u) != 0u || xb == 0u) {
+        return 0.0;
+    }
+    let gb = bitcast<u32>(gain);
+    if ((gb & 0x7fffffffu) > 0x7f800000u || (gb & 0x80000000u) != 0u || gb == 0u) {
+        return 0.0;
+    }
+    if (xb == 0x7f800000u || gb == 0x7f800000u) {
+        return MAX_SCENE_LINEAR;
+    }
+    let v = x * gain;
+    let vb = bitcast<u32>(v);
+    if ((vb & 0x7fffffffu) > 0x7f800000u || (vb & 0x80000000u) != 0u) {
+        return 0.0;
+    }
+    if (vb == 0x7f800000u || v >= MAX_SCENE_LINEAR) {
+        return MAX_SCENE_LINEAR;
+    }
+    return v;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn ltm_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.dims_gain.x;
+    let height = params.dims_gain.y;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let idx = y * width + x;
+    let px = src_rgba[idx];
+    let gain = bitcast<f32>(params.dims_gain.z);
+    let r = sanitize_scaled(px.x, gain);
+    let g = sanitize_scaled(px.y, gain);
+    let b = sanitize_scaled(px.z, gain);
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let l = log(lum + LOG_LUMA_EPS);
+    dst_pair[idx] = vec2<f32>(l, l * l);
+}
+"#;
+
+/// Local tone-mapping horizontal separable box mean over `array<vec2<f32>>` with
+/// clamped-to-image window bounds, anchor-shifted Kahan summation, and `var<workgroup>`
+/// shared-memory tiling for `radius <= 56` (`16 * 128 * 8 = 16,384 B`).
+///
+/// `params.dims_rad`: `(width, height, radius, 0)`.
+/// `params.wg_offset`: `(offset_x, offset_y, 0, 0)`.
+pub const LTM_BOX_H_WGSL: &str = r#"
+struct LtmBoxParams {
+    dims_rad: vec4<u32>,
+    wg_offset: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: LtmBoxParams;
+@group(0) @binding(1) var<storage, read> src_pair: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_pair: array<vec2<f32>>;
+
+const MAX_SHARED_RADIUS: u32 = 56u;
+const S_STRIDE: u32 = 128u;
+
+var<workgroup> shared_box: array<vec2<f32>, 2048>; // 16 * 128 * 8 B = 16,384 B
+
+@compute @workgroup_size(16, 16, 1)
+fn ltm_box_h(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let width = params.dims_rad.x;
+    let height = params.dims_rad.y;
+    if (width == 0u || height == 0u) {
+        return;
+    }
+    let rx = min(params.dims_rad.z, width - 1u);
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+
+    if (rx <= MAX_SHARED_RADIUS) {
+        let span = 16u + 2u * rx;
+        let base_x = i32(wg_id.x * 16u + params.wg_offset.x) - i32(rx);
+        let row_s = lid.y * S_STRIDE;
+        for (var sx = lid.x; sx < span; sx = sx + 16u) {
+            let gx = base_x + i32(sx);
+            if (y < height && gx >= 0 && u32(gx) < width) {
+                shared_box[row_s + sx] = src_pair[y * width + u32(gx)];
+            } else {
+                shared_box[row_s + sx] = vec2<f32>(0.0, 0.0);
+            }
+        }
+        workgroupBarrier();
+        if (x >= width || y >= height) {
+            return;
+        }
+        let lo = select(0u, x - rx, x > rx);
+        let hi = min(x + rx, width - 1u);
+        let s_lo = u32(i32(lo) - base_x);
+        let s_hi = u32(i32(hi) - base_x);
+        let anchor = shared_box[row_s + s_lo];
+        var sum = vec2<f32>(0.0, 0.0);
+        var comp = vec2<f32>(0.0, 0.0);
+        for (var k = s_lo + 1u; k <= s_hi; k = k + 1u) {
+            let d = (shared_box[row_s + k] - anchor) - comp;
+            let t = sum + d;
+            comp = (t - sum) - d;
+            sum = t;
+        }
+        let cnt = f32(hi - lo + 1u);
+        dst_pair[y * width + x] = anchor + sum / cnt;
+        return;
+    }
+
+    if (x >= width || y >= height) {
+        return;
+    }
+    let lo = select(0u, x - rx, x > rx);
+    let hi = min(x + rx, width - 1u);
+    let row_off = y * width;
+    let anchor = src_pair[row_off + lo];
+    var sum = vec2<f32>(0.0, 0.0);
+    var comp = vec2<f32>(0.0, 0.0);
+    for (var k = lo + 1u; k <= hi; k = k + 1u) {
+        let d = (src_pair[row_off + k] - anchor) - comp;
+        let t = sum + d;
+        comp = (t - sum) - d;
+        sum = t;
+    }
+    let cnt = f32(hi - lo + 1u);
+    dst_pair[row_off + x] = anchor + sum / cnt;
+}
+"#;
+
+/// Local tone-mapping vertical separable box mean over `array<vec2<f32>>` with
+/// `var<workgroup>` shared-memory tiling for `radius <= 56` (`128 * 16 * 8 = 16,384 B`)
+/// and optional fused self-guided linear-coefficient output (`mode == 1`).
+///
+/// `params.dims_rad`: `(width, height, radius, mode)` (`0 = mean`, `1 = (a, b)` coeffs).
+/// `params.wg_offset`: `(offset_x, offset_y, edge_eps_bits, 0)`.
+pub const LTM_BOX_V_WGSL: &str = r#"
+struct LtmBoxParams {
+    dims_rad: vec4<u32>,
+    wg_offset: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: LtmBoxParams;
+@group(0) @binding(1) var<storage, read> src_pair: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_pair: array<vec2<f32>>;
+
+const MAX_SHARED_RADIUS: u32 = 56u;
+
+var<workgroup> shared_box: array<vec2<f32>, 2048>; // 128 * 16 * 8 B = 16,384 B
+
+fn finalize_pair(m: vec2<f32>, mode: u32, eps: f32) -> vec2<f32> {
+    if (mode == 1u) {
+        let mean_i = m.x;
+        let var_i = max(m.y - mean_i * mean_i, 0.0);
+        let ai = var_i / (var_i + eps);
+        return vec2<f32>(ai, (1.0 - ai) * mean_i);
+    }
+    return m;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn ltm_box_v(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let width = params.dims_rad.x;
+    let height = params.dims_rad.y;
+    if (width == 0u || height == 0u) {
+        return;
+    }
+    let ry = min(params.dims_rad.z, height - 1u);
+    let mode = params.dims_rad.w;
+    let eps = bitcast<f32>(params.wg_offset.z);
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+
+    if (ry <= MAX_SHARED_RADIUS) {
+        let span = 16u + 2u * ry;
+        let base_y = i32(wg_id.y * 16u + params.wg_offset.y) - i32(ry);
+        for (var sy = lid.y; sy < span; sy = sy + 16u) {
+            let gy = base_y + i32(sy);
+            if (x < width && gy >= 0 && u32(gy) < height) {
+                shared_box[sy * 16u + lid.x] = src_pair[u32(gy) * width + x];
+            } else {
+                shared_box[sy * 16u + lid.x] = vec2<f32>(0.0, 0.0);
+            }
+        }
+        workgroupBarrier();
+        if (x >= width || y >= height) {
+            return;
+        }
+        let lo = select(0u, y - ry, y > ry);
+        let hi = min(y + ry, height - 1u);
+        let s_lo = u32(i32(lo) - base_y);
+        let s_hi = u32(i32(hi) - base_y);
+        let anchor = shared_box[s_lo * 16u + lid.x];
+        var sum = vec2<f32>(0.0, 0.0);
+        var comp = vec2<f32>(0.0, 0.0);
+        for (var k = s_lo + 1u; k <= s_hi; k = k + 1u) {
+            let d = (shared_box[k * 16u + lid.x] - anchor) - comp;
+            let t = sum + d;
+            comp = (t - sum) - d;
+            sum = t;
+        }
+        let m = anchor + sum / f32(hi - lo + 1u);
+        dst_pair[y * width + x] = finalize_pair(m, mode, eps);
+        return;
+    }
+
+    if (x >= width || y >= height) {
+        return;
+    }
+    let lo = select(0u, y - ry, y > ry);
+    let hi = min(y + ry, height - 1u);
+    let anchor = src_pair[lo * width + x];
+    var sum = vec2<f32>(0.0, 0.0);
+    var comp = vec2<f32>(0.0, 0.0);
+    for (var k = lo + 1u; k <= hi; k = k + 1u) {
+        let d = (src_pair[k * width + x] - anchor) - comp;
+        let t = sum + d;
+        comp = (t - sum) - d;
+        sum = t;
+    }
+    let m = anchor + sum / f32(hi - lo + 1u);
+    dst_pair[y * width + x] = finalize_pair(m, mode, eps);
+}
+"#;
+
+/// Local tone-mapping gain-application pass: combines smoothed guided-filter `(a, b)`
+/// coefficients with exposure-scaled `src_rgba` to apply shadow lift, highlight
+/// compression, and local detail gain prior to the shared [`TONEMAP_WGSL`] pass.
+///
+/// `params.dims`: `(width, height, 0, 0)`.
+/// `params.wg_offset`: `(offset_x, offset_y, 0, 0)`.
+/// `params.coeffs`: `(exp_gain, shadow_scale, highlight_scale, detail_gain)`.
+pub const LTM_APPLY_WGSL: &str = r#"
+struct LtmApplyParams {
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    coeffs: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: LtmApplyParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> ab_pair: array<vec2<f32>>;
+
+const MAX_SCENE_LINEAR: f32 = 1.0e12;
+const LOG_LUMA_EPS: f32 = 1.0e-5;
+const LN_MID_GRAY: f32 = -1.7147984;
+const LOG2_E: f32 = 1.44269504;
+
+fn sanitize_scaled(x: f32, gain: f32) -> f32 {
+    let xb = bitcast<u32>(x);
+    if ((xb & 0x7fffffffu) > 0x7f800000u || (xb & 0x80000000u) != 0u || xb == 0u) {
+        return 0.0;
+    }
+    let gb = bitcast<u32>(gain);
+    if ((gb & 0x7fffffffu) > 0x7f800000u || (gb & 0x80000000u) != 0u || gb == 0u) {
+        return 0.0;
+    }
+    if (xb == 0x7f800000u || gb == 0x7f800000u) {
+        return MAX_SCENE_LINEAR;
+    }
+    let v = x * gain;
+    let vb = bitcast<u32>(v);
+    if ((vb & 0x7fffffffu) > 0x7f800000u || (vb & 0x80000000u) != 0u) {
+        return 0.0;
+    }
+    if (vb == 0x7f800000u || v >= MAX_SCENE_LINEAR) {
+        return MAX_SCENE_LINEAR;
+    }
+    return v;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn ltm_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.dims.x;
+    let height = params.dims.y;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let idx = y * width + x;
+    let px = src_rgba[idx];
+    let exp_gain = params.coeffs.x;
+    let sr = sanitize_scaled(px.x, exp_gain);
+    let sg = sanitize_scaled(px.y, exp_gain);
+    let sb = sanitize_scaled(px.z, exp_gain);
+    let lum = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+    let li = log(lum + LOG_LUMA_EPS);
+    let ab = ab_pair[idx];
+    let base = ab.x * li + ab.y;
+    let detail = li - base;
+    let ev = (base - LN_MID_GRAY) * LOG2_E;
+    let sw = 1.0 / (1.0 + exp(clamp(ev + 1.0, -20.0, 20.0)));
+    let hw = 1.0 / (1.0 + exp(clamp(1.0 - ev, -20.0, 20.0)));
+    let base_adj = base + params.coeffs.y * sw + params.coeffs.z * hw;
+    let delta_l = clamp(base_adj + detail * params.coeffs.w - li, -8.0, 8.0);
+    let local_gain = exp(delta_l);
+    dst_rgba[idx] = vec4<f32>(sr * local_gain, sg * local_gain, sb * local_gain, px.w);
+}
+"#;
+
 /// Static metadata for a built-in WGSL compute shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderDescriptor {
@@ -1834,6 +2853,48 @@ pub const ALL_SHADERS: &[ShaderDescriptor] = &[
         name: "highlight_recover",
         entry_point: "highlight_recover",
         source: HIGHLIGHT_RECOVER_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "cfa_denoise",
+        entry_point: "cfa_denoise",
+        source: CFA_DENOISE_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "xtrans_demosaic",
+        entry_point: "xtrans_demosaic",
+        source: XTRANS_DEMOSAIC_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "raw_denoise",
+        entry_point: "raw_denoise",
+        source: RAW_DENOISE_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "ltm_prep",
+        entry_point: "ltm_prep",
+        source: LTM_PREP_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "ltm_box_h",
+        entry_point: "ltm_box_h",
+        source: LTM_BOX_H_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "ltm_box_v",
+        entry_point: "ltm_box_v",
+        source: LTM_BOX_V_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "ltm_apply",
+        entry_point: "ltm_apply",
+        source: LTM_APPLY_WGSL,
         workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
     },
 ];
@@ -2003,6 +3064,45 @@ pub(crate) fn validate_software_shaders() -> ImgResult<()> {
     Ok(())
 }
 
+/// Rewrite a shared-memory-free pointwise WGSL shader's canonical
+/// `@compute @workgroup_size(16, 16, 1)` attribute to `wg` and re-validate via `naga`.
+pub(crate) fn specialize_pointwise_workgroup(
+    name: &str,
+    source: &str,
+    wg: [u32; 2],
+) -> ImgResult<String> {
+    const CANON: &str = "@compute @workgroup_size(16, 16, 1)";
+    let [wx, wy] = wg;
+    if wx == 0 || wy == 0 || wx.saturating_mul(wy) > 1024 {
+        return Err(ImgError::malformed(
+            format!("invalid specialized workgroup [{wx}, {wy}] for shader '{name}'"),
+            None,
+        ));
+    }
+    if source.matches(CANON).count() != 1 {
+        return Err(ImgError::malformed(
+            format!("shader '{name}' does not contain a unique canonical workgroup attribute"),
+            None,
+        ));
+    }
+    let replaced = source.replacen(
+        CANON,
+        &format!("@compute @workgroup_size({wx}, {wy}, 1)"),
+        1,
+    );
+    let validated = validate_wgsl(name, &replaced)?;
+    if validated.workgroup_sizes != [[wx, wy, 1]] || validated.workgroup_storage_bytes != 0 {
+        return Err(ImgError::malformed(
+            format!(
+                "specialized shader '{name}' expected [{wx}, {wy}, 1] with 0 workgroup bytes, got {:?} / {}",
+                validated.workgroup_sizes, validated.workgroup_storage_bytes
+            ),
+            None,
+        ));
+    }
+    Ok(replaced)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2011,7 +3111,7 @@ mod tests {
 
     #[test]
     fn every_builtin_wgsl_shader_passes_strict_naga_validation() {
-        let expected: [(&str, usize, bool); 12] = [
+        let expected: [(&str, usize, bool); 19] = [
             ("rgba_u8_to_f32", 3, false),
             ("opchain", 3, false),
             ("masked_lerp_rgba_f32", 7, false),
@@ -2024,6 +3124,13 @@ mod tests {
             ("mipmap_2x2", 3, true),
             ("bayer_demosaic", 3, true),
             ("highlight_recover", 3, true),
+            ("cfa_denoise", 3, true),
+            ("xtrans_demosaic", 3, true),
+            ("raw_denoise", 3, true),
+            ("ltm_prep", 3, false),
+            ("ltm_box_h", 3, true),
+            ("ltm_box_v", 3, true),
+            ("ltm_apply", 4, false),
         ];
         assert_eq!(ALL_SHADERS.len(), expected.len());
 

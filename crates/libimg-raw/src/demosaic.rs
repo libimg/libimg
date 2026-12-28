@@ -16,7 +16,8 @@ use crate::dng_opcodes::{
 };
 use crate::formats::{CameraRawMetadata, RawF32BandExecutor};
 use crate::smartraw::{
-    SmartRawOptions, denoise_cfa_plane, denoise_chroma_rgba_f32, recover_highlights_rgba_f32,
+    SmartRawOptions, SmartRawPreset, denoise_cfa_plane, denoise_rgba_f32,
+    recover_highlights_rgba_f32,
 };
 use crate::unpack::{
     CfaChannel, RawMosaicBuffer, XTransPattern, bayer_channel_at, bayer_phase_index,
@@ -205,6 +206,13 @@ impl DevelopParams {
     #[must_use]
     pub fn with_smart_raw(mut self, smart_raw: SmartRawOptions) -> Self {
         self.smart_raw = smart_raw;
+        self
+    }
+
+    /// Replace the [`SmartRawOptions`] on this parameter set using a [`SmartRawPreset`].
+    #[must_use]
+    pub fn with_smart_raw_preset(mut self, preset: SmartRawPreset) -> Self {
+        self.smart_raw = preset.options();
         self
     }
 
@@ -1073,6 +1081,78 @@ fn check_cfa_develop_live_bytes(
     budget.check_alloc_bytes(total_live)
 }
 
+/// Linearize a Bayer or 6×6 X-Trans [`RawMosaicBuffer`] into a pre-white-balance,
+/// sensor-normalized `[0, 1+]` single-plane `f32` CFA buffer using
+/// `params.black_level` and `params.white_level` (identical to stage 1 of
+/// [`develop_raw_pixels`]).
+pub fn normalize_mosaic_f32(
+    mosaic: &RawMosaicBuffer,
+    params: &DevelopParams,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<f32>> {
+    budget.validate()?;
+    params.validate()?;
+    let pattern = mosaic.pattern()?;
+    params.algorithm.validate_for_pattern(pattern)?;
+    let w = mosaic.width();
+    let h = mosaic.height();
+    let px_u64 = budget.check_dimensions(w, h)?;
+    let expected_px = usize::try_from(px_u64)
+        .map_err(|_| ImgError::overflow("normalize_mosaic_px_usize", Some(px_u64), None))?;
+    if mosaic.samples.len() != expected_px {
+        return Err(ImgError::malformed_bounds(
+            "mosaic sample length mismatch",
+            None,
+            expected_px as u64,
+            mosaic.samples.len() as u64,
+        ));
+    }
+    let out_bytes = px_u64
+        .checked_mul(4)
+        .ok_or_else(|| ImgError::overflow("normalize_mosaic_bytes", Some(px_u64), Some(4)))?;
+    budget.check_alloc_bytes(out_bytes)?;
+    let coeffs = compute_develop_coeffs(params)?;
+    linearize_mosaic_samples(
+        mosaic,
+        expected_px,
+        params.black_level,
+        coeffs.inv_span,
+        budget,
+    )
+}
+
+fn linearize_mosaic_samples(
+    mosaic: &RawMosaicBuffer,
+    expected_px: usize,
+    black_level: [f32; 4],
+    inv_span: [f32; 4],
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<f32>> {
+    let w = mosaic.width();
+    let h = mosaic.height();
+    let mut norm = try_alloc_vec_cap::<f32>(expected_px, budget)?;
+    let xtrans = mosaic.xtrans_pattern();
+    let w0 = w as usize;
+    for y in 0..h {
+        let row_off = (y as usize) * w0;
+        for x in 0..w {
+            let phase = if let Some(xp) = xtrans {
+                match xp.channel_at(x, y).rgb_index() {
+                    0 => 0,
+                    1 => 1 + (y & 1) as usize,
+                    _ => 3,
+                }
+            } else {
+                bayer_phase_index(x, y)
+            };
+            let raw = f32::from(mosaic.samples[row_off + (x as usize)]);
+            let lin = ((raw - black_level[phase]) * inv_span[phase]).max(0.0);
+            norm.push(if lin.is_finite() { lin } else { f32::MAX });
+        }
+    }
+    Ok(norm)
+}
+
 fn develop_raw_pixels_extended(
     mosaic: &RawMosaicBuffer,
     params: &DevelopParams,
@@ -1102,26 +1182,14 @@ fn develop_raw_pixels_extended(
     let coeffs = compute_develop_coeffs(params)?;
 
     // 1. Black/white linearization into sensor-space `[0, 1+]` CFA plane.
-    let mut norm = try_alloc_vec_cap::<f32>(expected_px, budget)?;
     let xtrans = mosaic.xtrans_pattern();
-    let w0 = w as usize;
-    for y in 0..h {
-        let row_off = (y as usize) * w0;
-        for x in 0..w {
-            let phase = if let Some(xp) = xtrans {
-                match xp.channel_at(x, y).rgb_index() {
-                    0 => 0,
-                    1 => 1 + (y & 1) as usize,
-                    _ => 3,
-                }
-            } else {
-                bayer_phase_index(x, y)
-            };
-            let raw = f32::from(mosaic.samples[row_off + (x as usize)]);
-            let lin = ((raw - params.black_level[phase]) * coeffs.inv_span[phase]).max(0.0);
-            norm.push(if lin.is_finite() { lin } else { f32::MAX });
-        }
-    }
+    let norm = linearize_mosaic_samples(
+        mosaic,
+        expected_px,
+        params.black_level,
+        coeffs.inv_span,
+        budget,
+    )?;
 
     develop_normalized_cfa_pixels(
         (w, h),
@@ -1334,15 +1402,9 @@ fn finish_developed_rgba_pixels(
         }
     }
 
-    // 10. Optional post-demosaic luma-preserving chroma denoise.
-    if params.smart_raw.denoise.chroma_strength > 0.0 {
-        denoise_chroma_rgba_f32(
-            w,
-            h,
-            &mut out,
-            params.smart_raw.denoise.chroma_strength,
-            budget,
-        )?;
+    // 10. Optional post-demosaic edge-preserving luma/chroma denoise.
+    if params.smart_raw.denoise.has_rgba_stage() {
+        denoise_rgba_f32(w, h, &mut out, params.smart_raw.denoise, budget)?;
     }
 
     // 11. Optional scene-referred global or edge-aware local tone mapping.

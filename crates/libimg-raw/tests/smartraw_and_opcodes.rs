@@ -1254,6 +1254,7 @@ fn smartraw_highlight_recovery_denoise_and_full_develop() {
                 green_equilibration: 0.05,
                 luma_strength: 0.3,
                 chroma_strength: 0.5,
+                ..RawDenoiseParams::default()
             },
             tone_map: Some(RawToneMap::Local(LocalToneMapParams {
                 global: ToneMapParams {
@@ -1751,4 +1752,339 @@ fn wave2_hardening_opcodes_dcp_and_smartraw_regressions() {
             );
         }
     }
+}
+
+#[test]
+fn smartraw_default_serde_wire_compat_and_presets_bayer_xtrans() {
+    use libimg_raw::{SmartRawPreset, develop_raw_pixels};
+
+    // Default DevelopParams omits `smart_raw`; default RawDenoiseParams omits new additive fields.
+    let def_params = DevelopParams::default();
+    assert!(def_params.smart_raw.is_default());
+    assert!(def_params.smart_raw.is_isp_noop());
+    let params_toml = toml::to_string(&def_params).unwrap();
+    assert!(!params_toml.contains("smart_raw"), "{params_toml}");
+    assert_eq!(
+        toml::from_str::<DevelopParams>(&params_toml).unwrap(),
+        def_params
+    );
+
+    let def_sr = SmartRawOptions::default();
+    let sr_toml = toml::to_string(&def_sr).unwrap();
+    for field in ["detail_preserve", "chroma_balance", "post_luma_strength"] {
+        assert!(
+            !sr_toml.contains(field),
+            "default emitted {field}: {sr_toml}"
+        );
+    }
+    assert_eq!(toml::from_str::<SmartRawOptions>(&sr_toml).unwrap(), def_sr);
+
+    // All 5 presets round-trip IDs, validate, and zero green_equilibration on X-Trans.
+    for preset in SmartRawPreset::ALL {
+        assert_eq!(SmartRawPreset::from_id(preset.as_str()), Some(preset));
+        let bayer_opts = preset.options_for_cfa(CfaPattern::Rggb);
+        bayer_opts.validate().unwrap();
+        assert_eq!(bayer_opts, SmartRawOptions::from_preset(preset));
+        let xt_opts = SmartRawOptions::from_preset_for_cfa(preset, CfaPattern::XTrans6x6);
+        xt_opts.validate().unwrap();
+        assert_eq!(xt_opts.denoise.green_equilibration, 0.0);
+        let round =
+            toml::from_str::<SmartRawOptions>(&toml::to_string(&bayer_opts).unwrap()).unwrap();
+        assert_eq!(round, bayer_opts);
+    }
+    assert_eq!(SmartRawPreset::from_id("nope"), None);
+
+    // End-to-end finite [0, 1] output on tiny and multi-tile Bayer + X-Trans mosaics.
+    let budget = ResourceBudget::default();
+    for &(w, h) in &[(1u32, 1u32), (2, 2), (3, 3), (18, 18)] {
+        let samples: Vec<u16> = (0..(w * h))
+            .map(|i| ((i.wrapping_mul(131) + 17) % 16_384) as u16)
+            .collect();
+        for (pat, algo) in [
+            (CfaPattern::Rggb, DemosaicAlgorithm::MalvarHeCutler),
+            (CfaPattern::XTrans6x6, DemosaicAlgorithm::XTransBilinear),
+            (CfaPattern::XTrans6x6, DemosaicAlgorithm::XTransDirectional),
+        ] {
+            let mosaic =
+                RawMosaicBuffer::new(w, h, pat, BitDepth::new(14).unwrap(), samples.clone())
+                    .unwrap();
+            for preset in SmartRawPreset::ALL {
+                let mut p = DevelopParams::from_mosaic(&mosaic).with_smart_raw_preset(preset);
+                p.algorithm = algo;
+                p.smart_raw = preset.options_for_cfa(pat);
+                let out = develop_raw_pixels(&mosaic, &p, &budget).unwrap();
+                assert_eq!(out.len(), (w * h) as usize);
+                for px in &out {
+                    assert_eq!(px[3], 1.0);
+                    assert!(
+                        px[..3]
+                            .iter()
+                            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+                        "{preset:?} {pat:?} {w}x{h}: {px:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Behavioral calibration: FlatLog lifts dark shadows; HighlightSafe softens bright highlights;
+    // HighIsoFilmic lowers variance on a noisy flat mosaic relative to Neutral.
+    let dark = RawMosaicBuffer::new(
+        12,
+        12,
+        CfaPattern::Rggb,
+        BitDepth::new(14).unwrap(),
+        vec![300u16; 144],
+    )
+    .unwrap();
+    let p_neu = DevelopParams::from_mosaic(&dark).with_smart_raw_preset(SmartRawPreset::Neutral);
+    let p_flat = DevelopParams::from_mosaic(&dark).with_smart_raw_preset(SmartRawPreset::FlatLog);
+    let d_neu = develop_raw_pixels(&dark, &p_neu, &budget).unwrap();
+    let d_flat = develop_raw_pixels(&dark, &p_flat, &budget).unwrap();
+    assert!(
+        d_flat[78][1] > d_neu[78][1],
+        "flat={} neu={}",
+        d_flat[78][1],
+        d_neu[78][1]
+    );
+
+    let bright = RawMosaicBuffer::new(
+        12,
+        12,
+        CfaPattern::Rggb,
+        BitDepth::new(14).unwrap(),
+        vec![16_000u16; 144],
+    )
+    .unwrap();
+    let p_hi =
+        DevelopParams::from_mosaic(&bright).with_smart_raw_preset(SmartRawPreset::HighlightSafe);
+    let b_neu = develop_raw_pixels(&bright, &p_neu, &budget).unwrap();
+    let b_hi = develop_raw_pixels(&bright, &p_hi, &budget).unwrap();
+    assert!(
+        b_hi[78][1] < b_neu[78][1],
+        "hi={} neu={}",
+        b_hi[78][1],
+        b_neu[78][1]
+    );
+
+    let noisy_samples: Vec<u16> = (0..18u32 * 18)
+        .map(|i| {
+            let jitter = ((i.wrapping_mul(73) % 11) as i32 - 5) * 90;
+            (4000 + jitter) as u16
+        })
+        .collect();
+    let noisy = RawMosaicBuffer::new(
+        18,
+        18,
+        CfaPattern::Rggb,
+        BitDepth::new(14).unwrap(),
+        noisy_samples,
+    )
+    .unwrap();
+    let var_of = |pxs: &[[f32; 4]]| -> f64 {
+        let m = pxs.iter().map(|p| f64::from(p[1])).sum::<f64>() / (pxs.len() as f64);
+        pxs.iter()
+            .map(|p| (f64::from(p[1]) - m).powi(2))
+            .sum::<f64>()
+            / (pxs.len() as f64)
+    };
+    let n_neu = develop_raw_pixels(
+        &noisy,
+        &DevelopParams::from_mosaic(&noisy).with_smart_raw_preset(SmartRawPreset::Neutral),
+        &budget,
+    )
+    .unwrap();
+    let n_iso = develop_raw_pixels(
+        &noisy,
+        &DevelopParams::from_mosaic(&noisy).with_smart_raw_preset(SmartRawPreset::HighIsoFilmic),
+        &budget,
+    )
+    .unwrap();
+    assert!(
+        var_of(&n_iso) < var_of(&n_neu),
+        "iso={} neu={}",
+        var_of(&n_iso),
+        var_of(&n_neu)
+    );
+}
+
+#[test]
+fn raw_denoise_rgba_and_normalize_edge_cases_and_budget() {
+    use libimg_raw::{denoise_rgba_f32, normalize_mosaic_f32};
+
+    let budget = ResourceBudget::default();
+    let (w, h) = (8u32, 8u32);
+    let mut base = Vec::with_capacity(64);
+    for y in 0..h {
+        for x in 0..w {
+            let side = if x < 4 { 0.2f32 } else { 0.32f32 };
+            let sign = if (x + y) % 2 == 0 { 1.0f32 } else { -1.0f32 };
+            base.push([side + 0.05 * sign, side, side + 0.05 * sign, 0.625]);
+        }
+    }
+
+    // Zero-strength is bit-exact identity.
+    let mut id = base.clone();
+    denoise_rgba_f32(w, h, &mut id, RawDenoiseParams::default(), &budget).unwrap();
+    assert_eq!(id, base);
+
+    // detail_preserve retains a sharper step edge.
+    let mut low_d = base.clone();
+    let mut hi_d = base.clone();
+    denoise_rgba_f32(
+        w,
+        h,
+        &mut low_d,
+        RawDenoiseParams {
+            post_luma_strength: 0.9,
+            detail_preserve: 0.0,
+            ..RawDenoiseParams::default()
+        },
+        &budget,
+    )
+    .unwrap();
+    denoise_rgba_f32(
+        w,
+        h,
+        &mut hi_d,
+        RawDenoiseParams {
+            post_luma_strength: 0.9,
+            detail_preserve: 0.9,
+            ..RawDenoiseParams::default()
+        },
+        &budget,
+    )
+    .unwrap();
+    let edge_low = (low_d[4 * 8 + 4][1] - low_d[4 * 8 + 3][1]).abs();
+    let edge_hi = (hi_d[4 * 8 + 4][1] - hi_d[4 * 8 + 3][1]).abs();
+    assert!(edge_hi > edge_low, "edge_hi={edge_hi} edge_low={edge_low}");
+
+    // chroma_balance +1 smooths Cb more than Cr; -1 smooths Cr more than Cb.
+    let mut flat_c = Vec::with_capacity(64);
+    for y in 0..h {
+        for x in 0..w {
+            let s = if (x + y) % 2 == 0 { 0.06f32 } else { -0.06f32 };
+            flat_c.push([0.4 + s, 0.4, 0.4 + s, 1.0]);
+        }
+    }
+    let mut pos = flat_c.clone();
+    let mut neg = flat_c.clone();
+    denoise_rgba_f32(
+        w,
+        h,
+        &mut pos,
+        RawDenoiseParams {
+            chroma_strength: 0.6,
+            chroma_balance: 1.0,
+            ..RawDenoiseParams::default()
+        },
+        &budget,
+    )
+    .unwrap();
+    denoise_rgba_f32(
+        w,
+        h,
+        &mut neg,
+        RawDenoiseParams {
+            chroma_strength: 0.6,
+            chroma_balance: -1.0,
+            ..RawDenoiseParams::default()
+        },
+        &budget,
+    )
+    .unwrap();
+    let cb_diff = |p: [f32; 4]| (p[2] - p[1]).abs();
+    let cr_diff = |p: [f32; 4]| (p[0] - p[1]).abs();
+    assert!(cb_diff(pos[27]) < cb_diff(neg[27]));
+    assert!(cr_diff(neg[27]) < cr_diff(pos[27]));
+
+    // Adversarial NaN/Inf/negative + 1x1 + alpha preserved.
+    let strong = RawDenoiseParams {
+        impulse_threshold: 0.2,
+        green_equilibration: 0.05,
+        luma_strength: 0.5,
+        chroma_strength: 0.5,
+        post_luma_strength: 0.5,
+        detail_preserve: 0.4,
+        chroma_balance: 0.2,
+    };
+    let mut adv = vec![
+        [f32::NAN, 0.2, 0.3, 0.3],
+        [0.4, f32::INFINITY, -0.5, 0.7],
+        [-0.2, 0.1, f32::NEG_INFINITY, 0.9],
+        [0.5, 0.4, 0.3, 0.1],
+    ];
+    let alphas: Vec<u32> = adv.iter().map(|p| p[3].to_bits()).collect();
+    denoise_rgba_f32(2, 2, &mut adv, strong, &budget).unwrap();
+    for (px, a) in adv.iter().zip(alphas) {
+        assert_eq!(px[3].to_bits(), a);
+        assert!(px[..3].iter().all(|v| v.is_finite()), "got {px:?}");
+    }
+    let mut one = [[0.25, -0.1, 0.5, 0.5]];
+    denoise_rgba_f32(1, 1, &mut one, strong, &budget).unwrap();
+    assert!(one[0].iter().all(|v| v.is_finite()));
+
+    let mut cfa_adv = vec![
+        f32::NAN,
+        0.3,
+        f32::INFINITY,
+        -0.2,
+        0.4,
+        0.5,
+        0.2,
+        f32::NEG_INFINITY,
+        0.3,
+    ];
+    denoise_cfa_plane(3, 3, CfaPattern::Rggb, None, &mut cfa_adv, strong, &budget).unwrap();
+    assert!(cfa_adv.iter().all(|v| v.is_finite()), "got {cfa_adv:?}");
+
+    // Invalid params & tight budget.
+    for bad in [
+        RawDenoiseParams {
+            detail_preserve: 1.1,
+            ..RawDenoiseParams::default()
+        },
+        RawDenoiseParams {
+            post_luma_strength: f32::NAN,
+            ..RawDenoiseParams::default()
+        },
+        RawDenoiseParams {
+            chroma_balance: -1.5,
+            ..RawDenoiseParams::default()
+        },
+        RawDenoiseParams {
+            chroma_balance: 1.5,
+            ..RawDenoiseParams::default()
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    let tight = ResourceBudget {
+        max_live_bytes: 32,
+        max_total_bytes: 32,
+        ..budget
+    };
+    let mut tmp = base.clone();
+    assert!(matches!(
+        denoise_rgba_f32(w, h, &mut tmp, strong, &tight),
+        Err(ImgError::BudgetExceeded { .. })
+    ));
+
+    let mosaic = RawMosaicBuffer::new(
+        4,
+        4,
+        CfaPattern::Rggb,
+        BitDepth::new(12).unwrap(),
+        vec![1024u16; 16],
+    )
+    .unwrap();
+    let mut p = DevelopParams::from_mosaic(&mosaic);
+    p.black_level = [256.0; 4];
+    p.white_level = [1280.0; 4];
+    let norm = normalize_mosaic_f32(&mosaic, &p, &budget).unwrap();
+    assert!(norm.iter().all(|&v| (v - 0.75).abs() < 1e-7));
+    assert!(matches!(
+        normalize_mosaic_f32(&mosaic, &p, &tight),
+        Err(ImgError::BudgetExceeded { .. })
+    ));
 }

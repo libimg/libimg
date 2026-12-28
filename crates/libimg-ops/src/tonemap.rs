@@ -488,82 +488,24 @@ pub fn apply_local_tone_map_rgba_f32(
         return Ok(());
     }
 
-    // 4 f32 scratch planes (`l`, `tmp`, `a`, `b`) = 16 B/px, plus the caller's 16 B/px RGBA image.
-    let scratch_bytes = px_u64
-        .checked_mul(16)
-        .ok_or_else(|| ImgError::overflow("local_tone_map_scratch", Some(px_u64), Some(16)))?;
-    let total_live = scratch_bytes
-        .checked_mul(2)
-        .ok_or_else(|| ImgError::overflow("local_tone_map_live", Some(scratch_bytes), Some(2)))?;
-    budget.check_alloc_bytes(total_live)?;
-
-    let w = width as usize;
-    let h = height as usize;
-    let r = params.radius as usize;
-    let exp_gain = 2.0f32.powf(params.global.exposure_ev);
-
-    let mut l = try_alloc_f32(n, budget)?;
-    let mut tmp = try_alloc_f32(n, budget)?;
-    let mut a = try_alloc_f32(n, budget)?;
-    let mut b = try_alloc_f32(n, budget)?;
-
-    for (i, px) in pixels.iter().enumerate() {
-        let rgb = [
-            sanitize_scaled(px[0], exp_gain),
-            sanitize_scaled(px[1], exp_gain),
-            sanitize_scaled(px[2], exp_gain),
-        ];
-        let y = rec709_luma(rgb);
-        l[i] = (y + LOG_LUMA_EPS).ln();
-    }
-
-    // `a` <- mean(L), `b` <- mean(L^2) (temporarily storing L^2 in `b` before box_mean).
-    box_mean_2d(&l, &mut tmp, &mut a, w, h, r);
-    for i in 0..n {
-        b[i] = l[i] * l[i];
-    }
-    box_mean_2d_inplace(&mut b, &mut tmp, w, h, r);
-
-    // Self-guided linear coefficients: a = var / (var + eps), b = (1 - a) * mean_I.
-    let eps = params.edge_eps;
-    for i in 0..n {
-        let mean_i = a[i];
-        let var_i = (b[i] - mean_i * mean_i).max(0.0);
-        let ai = var_i / (var_i + eps);
-        a[i] = ai;
-        b[i] = (1.0 - ai) * mean_i;
-    }
-
-    // Smooth coefficients: `a` <- mean(a), `b` <- mean(b).
-    box_mean_2d_inplace(&mut a, &mut tmp, w, h, r);
-    box_mean_2d_inplace(&mut b, &mut tmp, w, h, r);
-
-    let shadow_scale = params.shadows * 1.5 * core::f32::consts::LN_2;
-    let highlight_scale = params.highlights * 1.5 * core::f32::consts::LN_2;
-    let detail_gain = params.detail;
     let global_post = PreparedToneMap::new(ToneMapParams {
         exposure_ev: 0.0,
         ..params.global
     });
-
-    for (i, px) in pixels.iter_mut().enumerate() {
-        let li = l[i];
-        let base = a[i] * li + b[i];
-        let detail = li - base;
-        let ev = (base - LN_MID_GRAY) * core::f32::consts::LOG2_E;
-        let sw = 1.0 / (1.0 + (ev + 1.0).clamp(-20.0, 20.0).exp());
-        let hw = 1.0 / (1.0 + (1.0 - ev).clamp(-20.0, 20.0).exp());
-        let base_adj = base + shadow_scale * sw + highlight_scale * hw;
-        let delta_l = (base_adj + detail * detail_gain - li).clamp(-8.0, 8.0);
-        let local_gain = delta_l.exp();
-
-        let sr = sanitize_scaled(px[0], exp_gain) * local_gain;
-        let sg = sanitize_scaled(px[1], exp_gain) * local_gain;
-        let sb = sanitize_scaled(px[2], exp_gain) * local_gain;
-        *px = global_post.eval_pixel([sr, sg, sb, px[3]]);
-    }
-
-    Ok(())
+    apply_guided_local_adjust(
+        (width as usize, height as usize, n, px_u64),
+        pixels,
+        GuidedLocalSpec {
+            exposure_ev: params.global.exposure_ev,
+            radius: params.radius as usize,
+            edge_eps: params.edge_eps,
+            shadows: params.shadows,
+            highlights: params.highlights,
+            detail: params.detail,
+        },
+        budget,
+        |px| global_post.eval_pixel(px),
+    )
 }
 
 fn try_alloc_f32(len: usize, budget: &ResourceBudget) -> ImgResult<Vec<f32>> {
@@ -747,4 +689,892 @@ fn agx_sigmoid_encoded(x: f32) -> f32 {
     p = p * t + 0.1191;
     p = p * t - 0.00232;
     p.clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Additive extended filmic/AgX highlight roll-off & flat-log tone mapping.
+//
+// Kept separate from `ToneMapCurve` / `Op::ToneMap` so `ToneMapCurve` stays
+// exhaustive-match-compatible and `libimg-wasm` `minimal` / `web_default`
+// bundles preserve a strict 0 B code delta without target-gated enum variants.
+// ---------------------------------------------------------------------------
+
+/// Default highlight-shoulder softness factor for [`ToneMapRolloffParams`].
+pub const DEFAULT_TONE_MAP_SHOULDER: f32 = 0.5;
+
+/// Maximum extended AgX highlight ceiling in `log2` linear EV (`4096.0` linear).
+const AGX_ROLLOFF_MAX_EV_CAP: f32 = 12.0;
+
+/// Encoded-space saturation multiplier for [`ToneMapRolloffCurve::AgXPunchy`].
+const AGX_PUNCHY_SATURATION: f32 = 1.15;
+
+/// Smooth rational toe constant for [`ToneMapRolloffCurve::FilmicShoulder`].
+const FILMIC_SHOULDER_TOE: f32 = 0.015;
+
+const fn default_shoulder() -> f32 {
+    DEFAULT_TONE_MAP_SHOULDER
+}
+
+/// Extended scene-referred filmic, AgX highlight roll-off, and flat-log curve family.
+///
+/// All curves are clean-room, monotonically non-decreasing on `[0, +inf)`, map
+/// `0.0` (and negative / `NaN` inputs) to `0.0`, preserve exact neutral
+/// `R == G == B`, and emit strictly finite linear sRGB values in `[0, 1]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToneMapRolloffCurve {
+    /// Extended-headroom AgX inset/outset log2-sigmoid with a softer highlight
+    /// shoulder (`shoulder = 0.0` with `white_point <= 2^4.026` matches
+    /// [`ToneMapCurve::AgX`] identically; `shoulder = 1.0` adds `+2.0 EV` headroom).
+    #[serde(rename = "agx_soft")]
+    #[default]
+    AgXSoft,
+    /// Extended-headroom AgX inset/outset log2-sigmoid with richer encoded-space
+    /// contrast power and gentle chroma boost (`1.15x`) prior to outset.
+    #[serde(rename = "agx_punchy")]
+    AgXPunchy,
+    /// Smooth `C1`-continuous filmic curve combining a subtle rational toe,
+    /// near-linear midtone (anchored near `0.18` middle gray), and asymptotic
+    /// rational highlight shoulder normalized so `white_point` maps to `1.0`.
+    FilmicShoulder,
+    /// Smooth `C-infinity` logarithmic dynamic-range-preserving grading curve
+    /// (`log2(1 + x / b)`) normalized so `white_point` maps to `1.0`.
+    FlatLog,
+}
+
+impl ToneMapRolloffCurve {
+    /// All extended roll-off curve variants in canonical order.
+    pub const ALL: [Self; 4] = [
+        Self::AgXSoft,
+        Self::AgXPunchy,
+        Self::FilmicShoulder,
+        Self::FlatLog,
+    ];
+
+    /// Canonical lowercase identifier matching serde serialization.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgXSoft => "agx_soft",
+            Self::AgXPunchy => "agx_punchy",
+            Self::FilmicShoulder => "filmic_shoulder",
+            Self::FlatLog => "flat_log",
+        }
+    }
+
+    /// Parse a canonical lowercase roll-off curve identifier.
+    #[inline]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "agx_soft" => Some(Self::AgXSoft),
+            "agx_punchy" => Some(Self::AgXPunchy),
+            "filmic_shoulder" => Some(Self::FilmicShoulder),
+            "flat_log" => Some(Self::FlatLog),
+            _ => None,
+        }
+    }
+}
+
+/// Parameters for extended global filmic/AgX highlight roll-off and flat-log tone mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ToneMapRolloffParams {
+    /// Extended roll-off curve family.
+    #[serde(default)]
+    pub curve: ToneMapRolloffCurve,
+    /// Pre-curve exposure adjustment in photographic EV stops (`2^exposure_ev`).
+    #[serde(default)]
+    pub exposure_ev: f32,
+    /// Scene-referred white point (`> 0.0`, finite). Normalizes
+    /// [`ToneMapRolloffCurve::FilmicShoulder`] and [`ToneMapRolloffCurve::FlatLog`]
+    /// to `1.0`, and raises the AgX `max_ev` ceiling (up to `+12 EV`) when
+    /// `log2(white_point)` exceeds the shoulder-derived ceiling.
+    #[serde(default = "default_white_point")]
+    pub white_point: f32,
+    /// Highlight-shoulder softness / compression strength in `[0.0, 1.0]` (default `0.5`).
+    #[serde(default = "default_shoulder")]
+    pub shoulder: f32,
+    /// Blend in `[0.0, 1.0]` between per-channel mapping (`0.0`) and
+    /// luminance-preserving, hue-stable mapping with smooth highlight desaturation (`1.0`).
+    #[serde(default = "default_chroma_preserve")]
+    pub chroma_preserve: f32,
+}
+
+impl Default for ToneMapRolloffParams {
+    fn default() -> Self {
+        Self {
+            curve: ToneMapRolloffCurve::AgXSoft,
+            exposure_ev: 0.0,
+            white_point: DEFAULT_TONE_MAP_WHITE_POINT,
+            shoulder: DEFAULT_TONE_MAP_SHOULDER,
+            chroma_preserve: DEFAULT_TONE_MAP_CHROMA_PRESERVE,
+        }
+    }
+}
+
+impl ToneMapRolloffParams {
+    /// Validate all roll-off tone-mapping parameters.
+    pub fn validate(&self) -> ImgResult<()> {
+        validate_tone_map_rolloff(*self)
+    }
+}
+
+/// Validate [`ToneMapRolloffParams`] at boundary construction/compilation time.
+pub fn validate_tone_map_rolloff(params: ToneMapRolloffParams) -> ImgResult<()> {
+    point::validate_exposure(params.exposure_ev)?;
+    if !params.white_point.is_finite() || params.white_point <= 0.0 {
+        return Err(ImgError::malformed(
+            "tone_map_rolloff white_point must be finite and strictly positive",
+            None,
+        ));
+    }
+    if !params.shoulder.is_finite() || !(0.0..=1.0).contains(&params.shoulder) {
+        return Err(ImgError::malformed(
+            "tone_map_rolloff shoulder must be finite and in [0.0, 1.0]",
+            None,
+        ));
+    }
+    if !params.chroma_preserve.is_finite() || !(0.0..=1.0).contains(&params.chroma_preserve) {
+        return Err(ImgError::malformed(
+            "tone_map_rolloff chroma_preserve must be finite and in [0.0, 1.0]",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Precomputed constants for fast CPU and GPU [`ToneMapRolloffParams`] evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreparedToneMapRolloff {
+    curve: ToneMapRolloffCurve,
+    exposure_gain: f32,
+    white_scale: f32,
+    /// Curve-specific primary coefficient: `inv_ev_span` (AgX), `knee` (FilmicShoulder),
+    /// or `inv_b` (FlatLog).
+    param_a: f32,
+    /// Curve-specific secondary coefficient: encoded `power` (AgX), else `0.0`.
+    param_b: f32,
+    /// Curve-specific tertiary coefficient: encoded `saturation` (AgX), else `0.0`.
+    param_c: f32,
+    chroma_preserve: f32,
+}
+
+impl PreparedToneMapRolloff {
+    /// Precompute exposure gain, shoulder coefficients, and white-point normalization.
+    #[inline]
+    pub fn new(params: ToneMapRolloffParams) -> Self {
+        let wp = sanitize_linear(params.white_point);
+        let shoulder = if params.shoulder.is_nan() {
+            0.0
+        } else {
+            params.shoulder.clamp(0.0, 1.0)
+        };
+        let chroma_preserve = if params.chroma_preserve.is_nan() {
+            0.0
+        } else {
+            params.chroma_preserve.clamp(0.0, 1.0)
+        };
+        let (white_scale, param_a, param_b, param_c) = match params.curve {
+            ToneMapRolloffCurve::AgXSoft => {
+                let inv_span = agx_rolloff_inv_span(AGX_MAX_EV + 2.0 * shoulder, wp);
+                (1.0, inv_span, 1.0 - 0.15 * shoulder, 1.0)
+            }
+            ToneMapRolloffCurve::AgXPunchy => {
+                let inv_span = agx_rolloff_inv_span(AGX_MAX_EV + shoulder, wp);
+                (1.0, inv_span, 1.15 + 0.20 * shoulder, AGX_PUNCHY_SATURATION)
+            }
+            ToneMapRolloffCurve::FilmicShoulder => {
+                let knee = 0.55 - 0.30 * shoulder;
+                let fw = filmic_shoulder_partial(wp, knee);
+                let scale = if fw > 1.0e-12 && fw.is_finite() {
+                    1.0 / fw
+                } else {
+                    MAX_SCENE_LINEAR
+                };
+                (scale, knee, 0.0, 0.0)
+            }
+            ToneMapRolloffCurve::FlatLog => {
+                let b = 0.08 - 0.06 * shoulder;
+                let inv_b = 1.0 / b;
+                let fw = flat_log_partial(wp, inv_b);
+                let scale = if fw > 1.0e-12 && fw.is_finite() {
+                    1.0 / fw
+                } else {
+                    MAX_SCENE_LINEAR
+                };
+                (scale, inv_b, 0.0, 0.0)
+            }
+        };
+        Self {
+            curve: params.curve,
+            exposure_gain: 2.0f32.powf(params.exposure_ev),
+            white_scale,
+            param_a,
+            param_b,
+            param_c,
+            chroma_preserve,
+        }
+    }
+
+    /// Return the configured extended roll-off curve family.
+    #[inline]
+    pub const fn curve(&self) -> ToneMapRolloffCurve {
+        self.curve
+    }
+
+    /// Return the precomputed linear exposure multiplier (`2^exposure_ev`).
+    #[inline]
+    pub const fn exposure_gain(&self) -> f32 {
+        self.exposure_gain
+    }
+
+    /// Return the precomputed white-point normalization scale.
+    #[inline]
+    pub const fn white_scale(&self) -> f32 {
+        self.white_scale
+    }
+
+    /// Return the precomputed curve-specific `[param_a, param_b, param_c]` triple
+    /// (`[inv_ev_span, power, saturation]` for AgX variants, `[knee, 0, 0]` for
+    /// `FilmicShoulder`, `[inv_b, 0, 0]` for `FlatLog`).
+    #[inline]
+    pub const fn curve_params(&self) -> [f32; 3] {
+        [self.param_a, self.param_b, self.param_c]
+    }
+
+    /// Return the sanitized chrominance-preservation blend factor in `[0.0, 1.0]`.
+    #[inline]
+    pub const fn chroma_preserve(&self) -> f32 {
+        self.chroma_preserve
+    }
+
+    /// Evaluate the prepared roll-off curve on one linear sRGB `[R, G, B, A]` pixel.
+    #[inline]
+    pub fn eval_pixel(&self, px: [f32; 4]) -> [f32; 4] {
+        let r = sanitize_scaled(px[0], self.exposure_gain);
+        let g = sanitize_scaled(px[1], self.exposure_gain);
+        let b = sanitize_scaled(px[2], self.exposure_gain);
+
+        // Preserve exact neutral R == G == B without f32 matrix-row rounding drift.
+        if r == g && g == b {
+            let v = self.eval_scalar(r);
+            return [v, v, v, px[3]];
+        }
+
+        let cp = self.chroma_preserve;
+        let out = if cp <= 0.0 {
+            self.eval_per_channel([r, g, b])
+        } else if cp >= 1.0 {
+            self.eval_luma_preserving([r, g, b])
+        } else {
+            let pc = self.eval_per_channel([r, g, b]);
+            let lp = self.eval_luma_preserving([r, g, b]);
+            let inv = 1.0 - cp;
+            [
+                (pc[0] * inv + lp[0] * cp).clamp(0.0, 1.0),
+                (pc[1] * inv + lp[1] * cp).clamp(0.0, 1.0),
+                (pc[2] * inv + lp[2] * cp).clamp(0.0, 1.0),
+            ]
+        };
+        [out[0], out[1], out[2], px[3]]
+    }
+
+    /// Evaluate the prepared roll-off curve in place over a slice of RGBA `f32` pixels.
+    #[inline]
+    pub fn eval_span_inplace(&self, pixels: &mut [[f32; 4]]) {
+        for px in pixels.iter_mut() {
+            *px = self.eval_pixel(*px);
+        }
+    }
+
+    #[inline]
+    fn eval_scalar(&self, x: f32) -> f32 {
+        if x <= 0.0 {
+            return 0.0;
+        }
+        match self.curve {
+            ToneMapRolloffCurve::AgXSoft | ToneMapRolloffCurve::AgXPunchy => {
+                agx_rolloff_encoded(x, self.param_a, self.param_b)
+                    .powf(2.2)
+                    .clamp(0.0, 1.0)
+            }
+            ToneMapRolloffCurve::FilmicShoulder => {
+                (filmic_shoulder_partial(x, self.param_a) * self.white_scale).clamp(0.0, 1.0)
+            }
+            ToneMapRolloffCurve::FlatLog => {
+                (flat_log_partial(x, self.param_a) * self.white_scale).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_per_channel(&self, rgb: [f32; 3]) -> [f32; 3] {
+        match self.curve {
+            ToneMapRolloffCurve::AgXSoft | ToneMapRolloffCurve::AgXPunchy => {
+                let inset = mul_mat3(&AGX_INSET, rgb);
+                let mut curved = [
+                    agx_rolloff_encoded(inset[0], self.param_a, self.param_b),
+                    agx_rolloff_encoded(inset[1], self.param_a, self.param_b),
+                    agx_rolloff_encoded(inset[2], self.param_a, self.param_b),
+                ];
+                if self.param_c != 1.0 {
+                    let l = rec709_luma(curved);
+                    let sat = self.param_c;
+                    curved = [
+                        l + sat * (curved[0] - l),
+                        l + sat * (curved[1] - l),
+                        l + sat * (curved[2] - l),
+                    ];
+                }
+                let outset = mul_mat3(&AGX_OUTSET, curved);
+                [
+                    outset[0].clamp(0.0, 1.0).powf(2.2),
+                    outset[1].clamp(0.0, 1.0).powf(2.2),
+                    outset[2].clamp(0.0, 1.0).powf(2.2),
+                ]
+            }
+            ToneMapRolloffCurve::FilmicShoulder | ToneMapRolloffCurve::FlatLog => [
+                self.eval_scalar(rgb[0]),
+                self.eval_scalar(rgb[1]),
+                self.eval_scalar(rgb[2]),
+            ],
+        }
+    }
+
+    #[inline]
+    fn eval_luma_preserving(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let y = rec709_luma(rgb);
+        if y <= 1.0e-12 {
+            return [0.0, 0.0, 0.0];
+        }
+        let y_out = self.eval_scalar(y);
+        if y_out >= 1.0 {
+            return [1.0, 1.0, 1.0];
+        }
+        let scale = y_out / y;
+        let sr = rgb[0] * scale;
+        let sg = rgb[1] * scale;
+        let sb = rgb[2] * scale;
+        let max_c = sr.max(sg).max(sb);
+        if max_c <= 1.0 {
+            [sr.max(0.0), sg.max(0.0), sb.max(0.0)]
+        } else {
+            let denom = max_c - y_out;
+            let t = if denom > 1.0e-12 {
+                ((1.0 - y_out) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            [
+                (y_out + t * (sr - y_out)).clamp(0.0, 1.0),
+                (y_out + t * (sg - y_out)).clamp(0.0, 1.0),
+                (y_out + t * (sb - y_out)).clamp(0.0, 1.0),
+            ]
+        }
+    }
+}
+
+/// Evaluate extended global roll-off tone mapping on one `[R, G, B, A]` pixel.
+#[inline]
+pub fn eval_tone_map_rolloff(params: ToneMapRolloffParams, px: [f32; 4]) -> [f32; 4] {
+    PreparedToneMapRolloff::new(params).eval_pixel(px)
+}
+
+/// Apply extended global roll-off tone mapping in place over a `width × height` RGBA `f32` buffer.
+pub fn apply_tone_map_rolloff_rgba_f32(
+    width: u32,
+    height: u32,
+    pixels: &mut [[f32; 4]],
+    params: ToneMapRolloffParams,
+) -> ImgResult<()> {
+    params.validate()?;
+    let _ = check_rgba_slice(width, height, pixels.len(), "tone_map_rolloff")?;
+    PreparedToneMapRolloff::new(params).eval_span_inplace(pixels);
+    Ok(())
+}
+
+/// Parameters for edge-aware guided-filter local tone mapping followed by an
+/// extended [`ToneMapRolloffParams`] curve.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LocalToneMapRolloffParams {
+    /// Extended global roll-off curve applied after local log-luminance adjustment.
+    #[serde(default)]
+    pub rolloff: ToneMapRolloffParams,
+    /// Guided-filter box radius in pixels (`1..=64`).
+    #[serde(default = "default_local_radius")]
+    pub radius: u32,
+    /// Guided-filter edge-preservation variance threshold in log-luminance (`> 0.0`, finite).
+    #[serde(default = "default_edge_eps")]
+    pub edge_eps: f32,
+    /// Shadow adjustment in `[-1.0, 1.0]` (positive lifts shadows, negative deepens).
+    #[serde(default)]
+    pub shadows: f32,
+    /// Highlight adjustment in `[-1.0, 1.0]` (negative rolls off highlights, positive boosts).
+    #[serde(default)]
+    pub highlights: f32,
+    /// Local detail multiplier in `[0.0, 2.0]` (`1.0` preserves original local contrast).
+    #[serde(default = "default_detail")]
+    pub detail: f32,
+}
+
+impl Default for LocalToneMapRolloffParams {
+    fn default() -> Self {
+        Self {
+            rolloff: ToneMapRolloffParams::default(),
+            radius: default_local_radius(),
+            edge_eps: default_edge_eps(),
+            shadows: 0.0,
+            highlights: 0.0,
+            detail: default_detail(),
+        }
+    }
+}
+
+impl LocalToneMapRolloffParams {
+    /// Validate all local guided-filter and roll-off curve parameters.
+    pub fn validate(&self) -> ImgResult<()> {
+        self.rolloff.validate()?;
+        LocalToneMapParams {
+            global: ToneMapParams::default(),
+            radius: self.radius,
+            edge_eps: self.edge_eps,
+            shadows: self.shadows,
+            highlights: self.highlights,
+            detail: self.detail,
+        }
+        .validate()
+    }
+
+    /// Return `true` when the local base/detail adjustment is an exact no-op.
+    #[inline]
+    pub const fn is_local_noop(&self) -> bool {
+        self.shadows == 0.0 && self.highlights == 0.0 && self.detail == 1.0
+    }
+}
+
+/// Apply edge-aware local tone mapping (self-guided filter in log-luminance)
+/// followed by `params.rolloff` in place over a `width × height` RGBA `f32` buffer.
+pub fn apply_local_tone_map_rolloff_rgba_f32(
+    width: u32,
+    height: u32,
+    pixels: &mut [[f32; 4]],
+    params: LocalToneMapRolloffParams,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    budget.validate()?;
+    params.validate()?;
+    let px_u64 = budget.check_dimensions(width, height)?;
+    let n = check_rgba_slice(width, height, pixels.len(), "local_tone_map_rolloff")?;
+
+    if params.is_local_noop() {
+        PreparedToneMapRolloff::new(params.rolloff).eval_span_inplace(pixels);
+        return Ok(());
+    }
+
+    let post = PreparedToneMapRolloff::new(ToneMapRolloffParams {
+        exposure_ev: 0.0,
+        ..params.rolloff
+    });
+    apply_guided_local_adjust(
+        (width as usize, height as usize, n, px_u64),
+        pixels,
+        GuidedLocalSpec {
+            exposure_ev: params.rolloff.exposure_ev,
+            radius: params.radius as usize,
+            edge_eps: params.edge_eps,
+            shadows: params.shadows,
+            highlights: params.highlights,
+            detail: params.detail,
+        },
+        budget,
+        |px| post.eval_pixel(px),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct GuidedLocalSpec {
+    exposure_ev: f32,
+    radius: usize,
+    edge_eps: f32,
+    shadows: f32,
+    highlights: f32,
+    detail: f32,
+}
+
+fn apply_guided_local_adjust(
+    dims: (usize, usize, usize, u64),
+    pixels: &mut [[f32; 4]],
+    spec: GuidedLocalSpec,
+    budget: &ResourceBudget,
+    post: impl Fn([f32; 4]) -> [f32; 4],
+) -> ImgResult<()> {
+    let (w, h, n, px_u64) = dims;
+    // 4 f32 scratch planes (`l`, `tmp`, `a`, `b`) = 16 B/px, plus the caller's 16 B/px RGBA image.
+    let scratch_bytes = px_u64
+        .checked_mul(16)
+        .ok_or_else(|| ImgError::overflow("local_tone_map_scratch", Some(px_u64), Some(16)))?;
+    let total_live = scratch_bytes
+        .checked_mul(2)
+        .ok_or_else(|| ImgError::overflow("local_tone_map_live", Some(scratch_bytes), Some(2)))?;
+    budget.check_alloc_bytes(total_live)?;
+
+    let r = spec.radius;
+    let exp_gain = 2.0f32.powf(spec.exposure_ev);
+    let mut l = try_alloc_f32(n, budget)?;
+    let mut tmp = try_alloc_f32(n, budget)?;
+    let mut a = try_alloc_f32(n, budget)?;
+    let mut b = try_alloc_f32(n, budget)?;
+
+    for (i, px) in pixels.iter().enumerate() {
+        let rgb = [
+            sanitize_scaled(px[0], exp_gain),
+            sanitize_scaled(px[1], exp_gain),
+            sanitize_scaled(px[2], exp_gain),
+        ];
+        let y = rec709_luma(rgb);
+        l[i] = (y + LOG_LUMA_EPS).ln();
+    }
+
+    box_mean_2d(&l, &mut tmp, &mut a, w, h, r);
+    for i in 0..n {
+        b[i] = l[i] * l[i];
+    }
+    box_mean_2d_inplace(&mut b, &mut tmp, w, h, r);
+
+    let eps = spec.edge_eps;
+    for i in 0..n {
+        let mean_i = a[i];
+        let var_i = (b[i] - mean_i * mean_i).max(0.0);
+        let ai = var_i / (var_i + eps);
+        a[i] = ai;
+        b[i] = (1.0 - ai) * mean_i;
+    }
+
+    box_mean_2d_inplace(&mut a, &mut tmp, w, h, r);
+    box_mean_2d_inplace(&mut b, &mut tmp, w, h, r);
+
+    let shadow_scale = spec.shadows * 1.5 * core::f32::consts::LN_2;
+    let highlight_scale = spec.highlights * 1.5 * core::f32::consts::LN_2;
+    let detail_gain = spec.detail;
+
+    for (i, px) in pixels.iter_mut().enumerate() {
+        let li = l[i];
+        let base = a[i] * li + b[i];
+        let detail = li - base;
+        let ev = (base - LN_MID_GRAY) * core::f32::consts::LOG2_E;
+        let sw = 1.0 / (1.0 + (ev + 1.0).clamp(-20.0, 20.0).exp());
+        let hw = 1.0 / (1.0 + (1.0 - ev).clamp(-20.0, 20.0).exp());
+        let base_adj = base + shadow_scale * sw + highlight_scale * hw;
+        let delta_l = (base_adj + detail * detail_gain - li).clamp(-8.0, 8.0);
+        let local_gain = delta_l.exp();
+
+        let sr = sanitize_scaled(px[0], exp_gain) * local_gain;
+        let sg = sanitize_scaled(px[1], exp_gain) * local_gain;
+        let sb = sanitize_scaled(px[2], exp_gain) * local_gain;
+        *px = post([sr, sg, sb, px[3]]);
+    }
+    Ok(())
+}
+
+#[inline]
+fn agx_rolloff_inv_span(base_max_ev: f32, wp: f32) -> f32 {
+    let mut max_ev = base_max_ev;
+    if wp > 0.0 {
+        let wp_ev = wp.log2().min(AGX_ROLLOFF_MAX_EV_CAP);
+        if wp_ev > max_ev {
+            max_ev = wp_ev;
+        }
+    }
+    if max_ev == AGX_MAX_EV {
+        AGX_INV_EV_SPAN
+    } else {
+        1.0 / (max_ev - AGX_MIN_EV)
+    }
+}
+
+#[inline]
+fn agx_rolloff_encoded(x: f32, inv_ev_span: f32, power: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let t = ((x.max(1.0e-10).log2() - AGX_MIN_EV) * inv_ev_span).clamp(0.0, 1.0);
+    let mut p = 15.5_f32;
+    p = p * t - 40.14;
+    p = p * t + 31.96;
+    p = p * t - 6.868;
+    p = p * t + 0.4298;
+    p = p * t + 0.1191;
+    p = p * t - 0.00232;
+    let p = p.clamp(0.0, 1.0);
+    if power == 1.0 || p <= 0.0 || p >= 1.0 {
+        p
+    } else {
+        p.powf(power).clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn filmic_shoulder_partial(x: f32, knee: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let x = x.min(1.0e6);
+    let c = FILMIC_SHOULDER_TOE;
+    if x <= knee {
+        return (x * x) / (x + c);
+    }
+    let kc = knee + c;
+    let gk = (knee * knee) / kc;
+    let slope = (knee * (knee + 2.0 * c)) / (kc * kc);
+    let head = 1.0 - gk;
+    let u = slope * (x - knee) / head;
+    gk + head * (u / (1.0 + u))
+}
+
+#[inline]
+fn flat_log_partial(x: f32, inv_b: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    (1.0 + x.min(MAX_SCENE_LINEAR) * inv_b).log2()
+}
+
+#[cfg(test)]
+mod rolloff_tests {
+    use super::*;
+
+    #[test]
+    fn rolloff_curves_ids_monotonicity_c1_and_adversarial_inputs() {
+        let curves = [
+            ToneMapRolloffCurve::AgXSoft,
+            ToneMapRolloffCurve::AgXPunchy,
+            ToneMapRolloffCurve::FilmicShoulder,
+            ToneMapRolloffCurve::FlatLog,
+        ];
+        for c in curves {
+            assert_eq!(ToneMapRolloffCurve::from_id(c.as_str()), Some(c));
+        }
+        assert_eq!(ToneMapRolloffCurve::from_id("unknown_curve"), None);
+
+        let ramp = [
+            0.0f32, 1e-6, 1e-4, 1e-3, 0.01, 0.05, 0.18, 0.35, 0.5, 0.8, 1.0, 2.0, 4.0, 8.0, 32.0,
+            1e3, 1e6,
+        ];
+        for curve in curves {
+            for shoulder in [0.0f32, 0.5, 1.0] {
+                for chroma_preserve in [0.0f32, 0.6, 1.0] {
+                    let p = ToneMapRolloffParams {
+                        curve,
+                        exposure_ev: 0.0,
+                        white_point: 8.0,
+                        shoulder,
+                        chroma_preserve,
+                    };
+                    p.validate().unwrap();
+                    let prep = PreparedToneMapRolloff::new(p);
+                    let mut prev = -1.0f32;
+                    for &x in &ramp {
+                        let out = prep.eval_pixel([x, x, x, 0.37]);
+                        assert_eq!(out[3].to_bits(), 0.37f32.to_bits());
+                        for ch in &out[..3] {
+                            assert!(ch.is_finite() && (0.0..=1.0).contains(ch));
+                        }
+                        assert!(
+                            out[0] + 1e-6 >= prev,
+                            "{curve:?} s={shoulder} cp={chroma_preserve} non-monotonic at {x}: {} < {prev}",
+                            out[0]
+                        );
+                        prev = out[0];
+                    }
+                    // Adversarial NaN / Inf / negative radiances must stay finite in [0, 1] and keep alpha.
+                    for bad in [
+                        [f32::NAN, -5.0, f32::INFINITY, 0.25],
+                        [f32::NEG_INFINITY, f32::MAX, -0.0, 0.0],
+                        [1e30, f32::NAN, 1e-38, 1.0],
+                    ] {
+                        let out = prep.eval_pixel(bad);
+                        assert_eq!(out[3].to_bits(), bad[3].to_bits());
+                        for ch in &out[..3] {
+                            assert!(
+                                ch.is_finite() && (0.0..=1.0).contains(ch),
+                                "{curve:?} bad={bad:?} -> {out:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // FilmicShoulder is C0 and C1 continuous across its knee.
+        for shoulder in [0.0f32, 0.5, 1.0] {
+            let prep = PreparedToneMapRolloff::new(ToneMapRolloffParams {
+                curve: ToneMapRolloffCurve::FilmicShoulder,
+                shoulder,
+                ..ToneMapRolloffParams::default()
+            });
+            let knee = prep.curve_params()[0];
+            let h = 1.0e-3f32;
+            let fm = filmic_shoulder_partial(knee - h, knee);
+            let f0 = filmic_shoulder_partial(knee, knee);
+            let fp = filmic_shoulder_partial(knee + h, knee);
+            assert!((f0 - fm).abs() < 5e-3 && (fp - f0).abs() < 5e-3);
+            let dl = (f0 - fm) / h;
+            let dr = (fp - f0) / h;
+            assert!(
+                (dl - dr).abs() < 2e-2,
+                "shoulder={shoulder} knee={knee}: dl={dl} dr={dr}"
+            );
+        }
+
+        // AgXSoft retains more highlight headroom than AgXPunchy; FlatLog lifts deep shadows.
+        let soft = eval_tone_map_rolloff(
+            ToneMapRolloffParams {
+                curve: ToneMapRolloffCurve::AgXSoft,
+                white_point: 8.0,
+                shoulder: 0.8,
+                ..ToneMapRolloffParams::default()
+            },
+            [4.0, 4.0, 4.0, 1.0],
+        );
+        let punchy = eval_tone_map_rolloff(
+            ToneMapRolloffParams {
+                curve: ToneMapRolloffCurve::AgXPunchy,
+                white_point: 8.0,
+                shoulder: 0.5,
+                ..ToneMapRolloffParams::default()
+            },
+            [4.0, 4.0, 4.0, 1.0],
+        );
+        assert!(soft[0] < punchy[0], "soft={} punchy={}", soft[0], punchy[0]);
+        let flat_dark = eval_tone_map_rolloff(
+            ToneMapRolloffParams {
+                curve: ToneMapRolloffCurve::FlatLog,
+                white_point: 16.0,
+                shoulder: 0.7,
+                ..ToneMapRolloffParams::default()
+            },
+            [0.02, 0.02, 0.02, 1.0],
+        );
+        let agx_dark = eval_tone_map(
+            ToneMapParams {
+                curve: ToneMapCurve::AgX,
+                ..ToneMapParams::default()
+            },
+            [0.02, 0.02, 0.02, 1.0],
+        );
+        assert!(
+            flat_dark[0] > agx_dark[0],
+            "flat={} agx={}",
+            flat_dark[0],
+            agx_dark[0]
+        );
+
+        // Validation rejects out-of-range / non-finite parameters.
+        for bad in [
+            ToneMapRolloffParams {
+                shoulder: -0.01,
+                ..ToneMapRolloffParams::default()
+            },
+            ToneMapRolloffParams {
+                shoulder: 1.01,
+                ..ToneMapRolloffParams::default()
+            },
+            ToneMapRolloffParams {
+                shoulder: f32::NAN,
+                ..ToneMapRolloffParams::default()
+            },
+            ToneMapRolloffParams {
+                white_point: 0.0,
+                ..ToneMapRolloffParams::default()
+            },
+            ToneMapRolloffParams {
+                exposure_ev: f32::INFINITY,
+                ..ToneMapRolloffParams::default()
+            },
+            ToneMapRolloffParams {
+                chroma_preserve: 1.5,
+                ..ToneMapRolloffParams::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn local_tone_map_rolloff_noop_tiny_adversarial_and_budget() {
+        let budget = ResourceBudget::default();
+        let rolloff = ToneMapRolloffParams {
+            curve: ToneMapRolloffCurve::AgXSoft,
+            exposure_ev: 0.5,
+            white_point: 8.0,
+            shoulder: 0.7,
+            chroma_preserve: 0.5,
+        };
+        let noop = LocalToneMapRolloffParams {
+            rolloff,
+            shadows: 0.0,
+            highlights: 0.0,
+            detail: 1.0,
+            ..LocalToneMapRolloffParams::default()
+        };
+        assert!(noop.is_local_noop());
+        let src = vec![
+            [0.01, 0.02, 0.03, 0.4],
+            [0.2, 0.3, 0.1, 0.8],
+            [4.0, 2.0, 1.0, 1.0],
+            [f32::NAN, f32::INFINITY, -1.0, 0.5],
+        ];
+        let mut a = src.clone();
+        let mut b = src.clone();
+        apply_local_tone_map_rolloff_rgba_f32(2, 2, &mut a, noop, &budget).unwrap();
+        apply_tone_map_rolloff_rgba_f32(2, 2, &mut b, rolloff).unwrap();
+        assert_eq!(a, b);
+
+        // Shadow lift and highlight compression work in the expected direction.
+        let active = LocalToneMapRolloffParams {
+            rolloff,
+            radius: 2,
+            edge_eps: 0.02,
+            shadows: 0.6,
+            highlights: -0.6,
+            detail: 1.0,
+        };
+        let mut dark_hi = vec![[0.02, 0.02, 0.02, 1.0]; 16];
+        for px in &mut dark_hi[8..] {
+            *px = [3.5, 3.5, 3.5, 1.0];
+        }
+        let mut base = dark_hi.clone();
+        apply_tone_map_rolloff_rgba_f32(4, 4, &mut base, rolloff).unwrap();
+        apply_local_tone_map_rolloff_rgba_f32(4, 4, &mut dark_hi, active, &budget).unwrap();
+        assert!(dark_hi[0][0] > base[0][0], "shadow should lift");
+        assert!(dark_hi[15][0] < base[15][0], "highlight should compress");
+
+        // Tiny dims, extreme radii (1 and 64), and NaN/Inf stay finite.
+        for &(w, h) in &[(1u32, 1u32), (1, 3), (3, 1)] {
+            for radius in [1u32, 64] {
+                let mut buf = vec![[f32::NAN, -2.0, f32::INFINITY, 0.75]; (w * h) as usize];
+                let p = LocalToneMapRolloffParams { radius, ..active };
+                apply_local_tone_map_rolloff_rgba_f32(w, h, &mut buf, p, &budget).unwrap();
+                for px in &buf {
+                    assert_eq!(px[3].to_bits(), 0.75f32.to_bits());
+                    assert!(
+                        px[..3]
+                            .iter()
+                            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    );
+                }
+            }
+        }
+
+        // Tight ResourceBudget rejects before allocating scratch.
+        let tight = ResourceBudget {
+            max_live_bytes: 128,
+            max_total_bytes: 128,
+            ..budget
+        };
+        let mut big = vec![[0.2, 0.2, 0.2, 1.0]; 16 * 16];
+        assert!(matches!(
+            apply_local_tone_map_rolloff_rgba_f32(16, 16, &mut big, active, &tight),
+            Err(ImgError::BudgetExceeded { .. })
+        ));
+    }
 }

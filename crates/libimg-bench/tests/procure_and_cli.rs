@@ -224,6 +224,69 @@ fn starter_baseline_and_suite_configs_validate_and_procure() {
             );
         }
     }
+
+    let ci_fast_ids: std::collections::HashSet<&str> = corpus
+        .assets
+        .iter()
+        .filter(|a| a.slice == CorpusSlice::CiFast)
+        .map(|a| a.asset_id.as_str())
+        .collect();
+    for (file, expected_id, expected_slice, expected_mode, expect_wgpu) in [
+        (
+            "ci_fast_libimg_smartraw.toml",
+            "ci_fast_libimg_smartraw_v1",
+            CorpusSlice::CiFast,
+            ComparisonMode::TaskEquivalent,
+            true,
+        ),
+        (
+            "full_real_cc0_raw_families.toml",
+            "full_real_cc0_raw_families_v1",
+            CorpusSlice::Full,
+            ComparisonMode::KernelEquivalent,
+            false,
+        ),
+        (
+            "full_real_cc0_smartraw.toml",
+            "full_real_cc0_smartraw_v1",
+            CorpusSlice::Full,
+            ComparisonMode::TaskEquivalent,
+            true,
+        ),
+    ] {
+        let raw = fs::read_to_string(root.join("configs/bench/suites").join(file)).unwrap();
+        let s = SuiteFile::from_toml_str(&raw).unwrap();
+        assert_eq!(s.suite_id, expected_id);
+        assert_eq!(s.inputs.corpus_slice, expected_slice);
+        assert_eq!(s.test.comparison_mode, expected_mode);
+        assert!(!s.inputs.assets.is_empty());
+        let allowed = if expected_slice == CorpusSlice::CiFast {
+            &ci_fast_ids
+        } else {
+            &full_ids
+        };
+        for asset_id in &s.inputs.assets {
+            assert!(
+                allowed.contains(asset_id.as_str()),
+                "{file} references asset {asset_id} outside {expected_slice:?}"
+            );
+        }
+        for node in &s.test.operation.nodes {
+            assert!(
+                !node.contains_key("params"),
+                "{file} node must flatten parameters directly instead of nesting under `params`"
+            );
+        }
+        if expect_wgpu {
+            assert!(s.matrix.binaries.iter().any(|b| b == "libimg-wgpu"));
+            assert_eq!(
+                s.test.operation.nodes[0]
+                    .get("preset")
+                    .and_then(|v| v.as_str()),
+                Some("highlight_safe")
+            );
+        }
+    }
 }
 
 #[test]

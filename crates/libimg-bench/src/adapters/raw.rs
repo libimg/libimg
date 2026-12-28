@@ -334,6 +334,159 @@ fn resolve_camera_profile_from_tuning(
     bail!("unknown runtime_tuning.camera_profile '{raw}' in CameraRegistry")
 }
 
+pub(super) fn is_vendor_raw_family(format_family: &str) -> bool {
+    matches!(format_family, "arw" | "raf" | "nef" | "cr3" | "orf" | "rw2")
+}
+
+#[cfg(feature = "wgpu")]
+pub(super) fn is_camera_raw_family(format_family: &str) -> bool {
+    format_family == "dng" || is_vendor_raw_family(format_family)
+}
+
+pub(super) fn has_smartraw_op(test: &TestSpec) -> bool {
+    test.operation.nodes.iter().any(|n| n.op == "smartraw")
+}
+
+fn parse_demosaic_algorithm(
+    raw: &str,
+    pattern: libimg::CfaPattern,
+) -> Result<libimg::raw::DemosaicAlgorithm> {
+    use libimg::raw::DemosaicAlgorithm;
+    match raw {
+        "bilinear" if pattern == libimg::CfaPattern::XTrans6x6 => {
+            Ok(DemosaicAlgorithm::XTransBilinear)
+        }
+        "bilinear" => Ok(DemosaicAlgorithm::Bilinear),
+        "malvar_he_cutler" | "mhc" => Ok(DemosaicAlgorithm::MalvarHeCutler),
+        "rcd" => Ok(DemosaicAlgorithm::Rcd),
+        "xtrans_bilinear" => Ok(DemosaicAlgorithm::XTransBilinear),
+        "xtrans_directional" => Ok(DemosaicAlgorithm::XTransDirectional),
+        other => bail!("unsupported RAW demosaic algorithm '{other}'"),
+    }
+}
+
+pub(super) fn decode_raw_and_develop_params(
+    input_bytes: &[u8],
+    format_family: &str,
+    test: &TestSpec,
+    fallback_profile: Option<&libimg::raw::CameraProfile>,
+    simd_enabled: bool,
+    lib_budget: &libimg::ResourceBudget,
+) -> Result<(libimg::raw::RawMosaicBuffer, libimg::raw::DevelopParams)> {
+    let (mosaic, mut params) = if format_family == "dng" {
+        let dng = libimg::raw::decode_dng_with_simd(input_bytes, lib_budget, simd_enabled)?;
+        let p = libimg::raw::DevelopParams::from_dng_metadata(&dng.metadata, fallback_profile)?;
+        (dng.mosaic, p)
+    } else if is_vendor_raw_family(format_family) {
+        let raw = libimg::raw::decode_camera_raw_with_simd(input_bytes, lib_budget, simd_enabled)?;
+        let p =
+            libimg::raw::DevelopParams::from_camera_raw_metadata(&raw.metadata, fallback_profile)?;
+        (raw.mosaic, p)
+    } else {
+        bail!("unsupported camera RAW format_family '{format_family}'");
+    };
+    let pattern = mosaic.pattern()?;
+
+    for node in &test.operation.nodes {
+        if let Some(alg) = node.params.get("algorithm").and_then(|v| v.as_str()) {
+            params.algorithm = parse_demosaic_algorithm(alg, pattern)?;
+        }
+        if pattern == libimg::CfaPattern::XTrans6x6
+            && let Some(alg) = node.params.get("xtrans_algorithm").and_then(|v| v.as_str())
+        {
+            params.algorithm = parse_demosaic_algorithm(alg, pattern)?;
+        }
+        if node.op == "smartraw" {
+            let preset_id = match node.params.get("preset") {
+                None => "neutral",
+                Some(v) => v.as_str().context("smartraw 'preset' must be a string")?,
+            };
+            let preset = libimg::raw::SmartRawPreset::from_id(preset_id)
+                .with_context(|| format!("unknown smartraw preset '{preset_id}'"))?;
+            params.smart_raw = preset.options_for_cfa(pattern);
+        }
+    }
+    params.validate()?;
+    params.algorithm.validate_for_pattern(pattern)?;
+    Ok((mosaic, params))
+}
+
+fn finish_raw_rgba_f32_outcome(
+    w: u32,
+    h: u32,
+    src_bytes: u64,
+    raw_bytes: Vec<u8>,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let tracked = TrackedBuf::from_vec(raw_bytes);
+    black_box(tracked.as_slice());
+    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+    let output_image = if produce_oracle_output {
+        let f32_samples: Vec<f32> = tracked
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_ne_bytes(*b))
+            .collect();
+        Some(OracleImage::from_f32(w, h, 4, &f32_samples)?)
+    } else {
+        None
+    };
+    Ok(WorkloadOutcome {
+        output_image,
+        multi_rep: None,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        gpu_timing: None,
+        vram_peak_bytes: None,
+        h2d_bytes: None,
+        d2h_bytes: None,
+        gpu_leaked_bytes: None,
+        header_ingest_bytes: None,
+        src_pixels: px,
+        dst_pixels: px,
+        src_bytes,
+        dst_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
+}
+
+pub(super) fn execute_camera_raw_cpu(
+    input_bytes: &[u8],
+    asset: &AssetSpec,
+    test: &TestSpec,
+    fallback_profile: Option<&libimg::raw::CameraProfile>,
+    simd_enabled: bool,
+    lib_budget: &libimg::ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+    let (mosaic, params) = decode_raw_and_develop_params(
+        input_bytes,
+        &asset.format_family,
+        test,
+        fallback_profile,
+        simd_enabled,
+        lib_budget,
+    )?;
+    let (spec, _caps, raw_bytes) =
+        libimg::raw::develop_raw_with_simd(&mosaic, &params, lib_budget, simd_enabled)?;
+    finish_raw_rgba_f32_outcome(
+        spec.width,
+        spec.height,
+        src_bytes,
+        raw_bytes,
+        produce_oracle_output,
+    )
+}
+
 pub(super) fn execute_libimg_raw(
     input_bytes: &[u8],
     binary: &BinarySpec,
@@ -344,6 +497,21 @@ pub(super) fn execute_libimg_raw(
 ) -> Result<WorkloadOutcome> {
     let lib_budget = to_libimg_budget(budget);
     let src_bytes = u64::try_from(input_bytes.len()).unwrap_or(u64::MAX);
+
+    if is_vendor_raw_family(&asset.format_family)
+        || (asset.format_family == "dng" && has_smartraw_op(test))
+    {
+        let fallback_profile = resolve_camera_profile_from_tuning(binary)?;
+        return execute_camera_raw_cpu(
+            input_bytes,
+            asset,
+            test,
+            fallback_profile.as_ref(),
+            false,
+            &lib_budget,
+            produce_oracle_output,
+        );
+    }
 
     if asset.format_family == "dng" {
         let wants_unpack_only = test.operation.nodes.iter().any(|n| n.op == "raw_unpack")

@@ -59,26 +59,147 @@ fn parse_wgpu_config(binary: &BinarySpec) -> Result<libimg::WgpuConfig> {
 }
 
 #[cfg(feature = "wgpu")]
-fn cached_wgpu_backend(config: libimg::WgpuConfig) -> Result<Arc<libimg::WgpuBackend>> {
+fn cached_wgpu_backend(
+    config: libimg::WgpuConfig,
+    apply_hal_tuning: bool,
+) -> Result<Arc<libimg::WgpuBackend>> {
     use std::sync::OnceLock;
-    type CachedWgpuSlot = Option<(libimg::WgpuConfig, Arc<libimg::WgpuBackend>)>;
+    type CachedWgpuSlot = Option<(libimg::WgpuConfig, bool, Arc<libimg::WgpuBackend>)>;
     static CACHE: OnceLock<Mutex<CachedWgpuSlot>> = OnceLock::new();
     let slot = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = slot.lock()
-        && let Some((cached_cfg, ref backend)) = *guard
+        && let Some((cached_cfg, cached_tuned, ref backend)) = *guard
         && cached_cfg == config
+        && cached_tuned == apply_hal_tuning
     {
         return Ok(Arc::clone(backend));
     }
     // Fail loudly if no compatible WebGPU/Vulkan/Metal/DX12 adapter exists — never synthesize timings.
-    let fresh = Arc::new(
-        libimg::WgpuBackend::with_config(config)
-            .context("initializing wgpu compute backend (no synthetic fallback)")?,
-    );
+    let mut backend = libimg::WgpuBackend::with_config(config)
+        .context("initializing wgpu compute backend (no synthetic fallback)")?;
+    if apply_hal_tuning {
+        let gpu_caps = libimg::gpu_capabilities_from_adapter(backend.adapter_info());
+        let target = libimg::TargetCapabilities::detect().with_gpu(gpu_caps);
+        let profile = libimg::TuningProfile::for_capabilities(&target);
+        let tuning = libimg::gpu_tuning_from_profile(&profile, Some(&gpu_caps));
+        backend = backend
+            .with_gpu_tuning(tuning)
+            .context("applying HAL TuningProfile to wgpu backend")?;
+    }
+    let fresh = Arc::new(backend);
     if let Ok(mut guard) = slot.lock() {
-        *guard = Some((config, Arc::clone(&fresh)));
+        *guard = Some((config, apply_hal_tuning, Arc::clone(&fresh)));
     }
     Ok(fresh)
+}
+
+#[cfg(feature = "wgpu")]
+fn execute_libimg_wgpu_smartraw(
+    wgpu_cfg: libimg::WgpuConfig,
+    input_bytes: &[u8],
+    input: &InputSpec,
+    test: &TestSpec,
+    lib_budget: &libimg::ResourceBudget,
+    produce_oracle_output: bool,
+) -> Result<WorkloadOutcome> {
+    for node in &test.operation.nodes {
+        match node.op.as_str() {
+            "decode" | "smartraw" | "sink_memory" => {}
+            other => {
+                bail!(
+                    "libimg-wgpu smartraw does not support DAG node op '{other}' without CPU fallback"
+                )
+            }
+        }
+    }
+    let asset = input
+        .assets
+        .first()
+        .context("libimg-wgpu smartraw requires a primary input asset")?;
+    if !super::raw::is_camera_raw_family(&asset.format_family) {
+        bail!(
+            "libimg-wgpu smartraw requires a camera RAW asset, got '{}'",
+            asset.format_family
+        );
+    }
+    let (mosaic, params) = super::raw::decode_raw_and_develop_params(
+        input_bytes,
+        &asset.format_family,
+        test,
+        None,
+        cfg!(feature = "simd"),
+        lib_budget,
+    )
+    .context("libimg-wgpu smartraw RAW decode failed")?;
+
+    let gpu = cached_wgpu_backend(wgpu_cfg, true)?;
+    let out = libimg::develop_raw_wgpu(&gpu, &mosaic, &params, lib_budget)
+        .context("executing GPU-resident libimg-wgpu SmartRAW graph")?;
+    drop(mosaic);
+
+    let w = out.width;
+    let h = out.height;
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let tel = out.telemetry;
+    let mut raw_bytes = Vec::with_capacity(out.pixels.len().saturating_mul(16));
+    for rgba in &out.pixels {
+        for &c in rgba {
+            raw_bytes.extend_from_slice(&c.to_ne_bytes());
+        }
+    }
+    let output_image = if produce_oracle_output {
+        Some(OracleImage::from_f32(w, h, 4, out.pixels.as_flattened())?)
+    } else {
+        None
+    };
+    drop(out.pixels);
+    let tracked = TrackedBuf::from_vec(raw_bytes);
+    black_box(tracked.as_slice());
+    let dst_bytes = u64::try_from(tracked.len()).unwrap_or(u64::MAX);
+    drop(tracked);
+
+    let src_bytes = if input_bytes.is_empty() {
+        asset.byte_len
+    } else {
+        u64::try_from(input_bytes.len()).unwrap_or(u64::MAX)
+    };
+    let kernel_ns = tel.t_gpu_ns.unwrap_or(tel.t_shader_ns).max(1);
+    let e2e_ns = tel
+        .t_upload_ns
+        .saturating_add(tel.t_shader_ns)
+        .saturating_add(tel.t_readback_ns)
+        .max(1);
+    let gpu_timing = GpuTimingMetrics {
+        t_cold_init_ns: gpu.cold_init_ns().max(1),
+        t_kernel_pipelined_ns: kernel_ns,
+        t_e2e_host_pageable_ns: e2e_ns,
+        t_e2e_host_pinned_ns: e2e_ns,
+        t_e2e_unified_shared_ns: tel.used_zero_copy.then_some(e2e_ns),
+        t_chain_k_ns: Some(tel.t_shader_ns.max(1)),
+    };
+
+    Ok(WorkloadOutcome {
+        output_image,
+        multi_rep: None,
+        sparse_mask: None,
+        bomb_gate: None,
+        wasm_output: None,
+        subprocess_mem: None,
+        serving_timing: None,
+        gpu_timing: Some(gpu_timing),
+        vram_peak_bytes: Some(tel.transfer.vram_peak_bytes),
+        h2d_bytes: Some(tel.transfer.h2d_bytes),
+        d2h_bytes: Some(tel.transfer.d2h_bytes),
+        gpu_leaked_bytes: Some(tel.transfer.vram_live_bytes),
+        header_ingest_bytes: None,
+        src_pixels: px,
+        dst_pixels: px,
+        src_bytes,
+        dst_bytes,
+        temp_disk_bytes: 0,
+        fusion_speedup: None,
+        dram_amplification: None,
+    })
 }
 
 #[cfg(feature = "wgpu")]
@@ -91,6 +212,16 @@ pub(super) fn execute_libimg_wgpu(
 ) -> Result<WorkloadOutcome> {
     let lib_budget = to_libimg_budget(&test.budget);
     let wgpu_cfg = parse_wgpu_config(binary)?;
+    if super::raw::has_smartraw_op(test) {
+        return execute_libimg_wgpu_smartraw(
+            wgpu_cfg,
+            input_bytes,
+            input,
+            test,
+            &lib_budget,
+            produce_oracle_output,
+        );
+    }
     let frame_lag = binary
         .runtime_tuning
         .get("frame_lag")
@@ -156,7 +287,7 @@ pub(super) fn execute_libimg_wgpu(
     // Note: outer wall-clock `timing.median_ns` covers host decode + all sub-passes of
     // `measure_three_number_timing` (pipelined kernel, pageable E2E, pinned E2E, optional UMA,
     // and K-op chain); authoritative per-regime GPU latencies are recorded in `timing.gpu`.
-    let gpu = cached_wgpu_backend(wgpu_cfg)?;
+    let gpu = cached_wgpu_backend(wgpu_cfg, false)?;
     let report = gpu
         .measure_three_number_timing(&libimg::GpuBenchmarkRequest {
             width: w,

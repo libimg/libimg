@@ -1927,6 +1927,258 @@ fn classify_core_capacities(capacities: &[u64], logical_cores: usize) -> (usize,
     }
 }
 
+/// CPU workload scheduling class used to size worker counts on hybrid P+E
+/// (and multi-tier Super+Performance+Efficiency) topologies such as Apple M1–M6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuWorkloadKind {
+    /// Synchronous tile/strip passes with a per-frame barrier (default).
+    /// Prefers P-cores (including folded Super cores) when `>= 4` are present
+    /// to avoid E-core tail-latency stragglers.
+    #[default]
+    LatencyBarrier,
+    /// Dynamically work-stolen independent tasks (e.g. batch decode or
+    /// fine-grained tile queues) that can usefully absorb both P- and E-cores.
+    ThroughputWorkStealing,
+    /// Low-priority background work (e.g. prefetch/thumbnailing): prefers
+    /// E-cores when present so foreground P-cores remain uncongested.
+    Background,
+}
+
+/// Capability-derived GPU execution tier (zero hardcoded chip-name tables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuComputeTier {
+    /// CPU-executed software fallback adapter (e.g. Mesa Lavapipe).
+    Software,
+    /// Separate device VRAM over an interconnect (e.g. PCIe discrete GPU).
+    #[default]
+    Discrete,
+    /// Unified-memory GPU with statically partitioned threadgroup/register SRAM
+    /// (e.g. Metal Apple7/Apple8 on M1–M2, or non-Apple integrated GPUs).
+    UnifiedStatic,
+    /// Unified-memory GPU with hardware dynamic register/threadgroup memory
+    /// caching (e.g. Metal Apple9/Apple10+ on M3–M6).
+    UnifiedDynamic,
+}
+
+/// Capability-derived GPU workgroup, tile, and staging/buffer sizing plan.
+///
+/// Computed from [`TuningProfile`] and optional [`GpuCapabilities`] without
+/// altering [`TuningProfile`]'s struct layout (preserving `CpuBackend` size and
+/// `0 B` `wasm32` overhead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuBufferPlan {
+    /// Derived GPU execution tier.
+    pub tier: GpuComputeTier,
+    /// Preferred 2D pointwise/general compute workgroup `[x, y]`, clamped to adapter limits.
+    pub workgroup_2d: [u32; 2],
+    /// Preferred horizontal 1D-stencil workgroup `[x, y]` (e.g. `[32, 8]` on
+    /// 32-wide Apple SIMDgroups to reduce halo SRAM and raise occupancy).
+    pub horiz_workgroup_2d: [u32; 2],
+    /// Preferred square GPU processing tile edge in pixels (`64`, `128`, or `256`).
+    pub tile_edge: u32,
+    /// Per-workgroup shared/threadgroup memory budget in bytes (`16 KiB` static,
+    /// up to `32 KiB` with dynamic caching, clamped to adapter limits).
+    pub workgroup_storage_budget_bytes: u32,
+    /// Recommended per-direction staging-ring capacity in bytes (compact fallback
+    /// on zero-copy unified memory; larger batch buffer on discrete PCIe GPUs).
+    pub staging_ring_bytes: u64,
+    /// Recommended staging buffer alignment in bytes (power of two, `>= 4`;
+    /// `16_384` for Apple Silicon 16 KiB VM pages, `4_096` for other unified GPUs,
+    /// `256` for discrete, `64` for software).
+    pub staging_alignment_bytes: u64,
+    /// Recommended in-flight staging slot count (`1` for zero-copy/software,
+    /// `2` for double-buffered staged transfers).
+    pub staging_slots: u32,
+    /// Optional recommended maximum in-flight GPU working-set budget in bytes.
+    pub max_in_flight_bytes: Option<u64>,
+    /// True when direct `MAPPABLE_PRIMARY_BUFFERS` zero-copy staging is preferred.
+    pub zero_copy_preferred: bool,
+}
+
+impl GpuCapabilities {
+    /// Classify this adapter into a [`GpuComputeTier`] strictly from capabilities.
+    #[inline]
+    pub const fn compute_tier(&self) -> GpuComputeTier {
+        match self.memory_architecture {
+            MemoryArchitecture::Software => GpuComputeTier::Software,
+            MemoryArchitecture::Discrete => GpuComputeTier::Discrete,
+            MemoryArchitecture::Unified if self.supports_dynamic_caching => {
+                GpuComputeTier::UnifiedDynamic
+            }
+            MemoryArchitecture::Unified => GpuComputeTier::UnifiedStatic,
+        }
+    }
+}
+
+impl TargetCapabilities {
+    /// Recommend a bounded worker thread count for `kind` from probed P/E topology.
+    pub fn preferred_threads_for(&self, kind: CpuWorkloadKind) -> usize {
+        if cfg!(target_arch = "wasm32") {
+            return 1;
+        }
+        let topo = &self.topology;
+        let logical = topo.logical_cores.max(1);
+        if !topo.is_hybrid() {
+            return match kind {
+                CpuWorkloadKind::LatencyBarrier | CpuWorkloadKind::ThroughputWorkStealing => {
+                    logical
+                }
+                CpuWorkloadKind::Background => (logical / 4).clamp(1, logical),
+            };
+        }
+        let p = topo.performance_cores.min(logical);
+        let e = topo.efficiency_cores.min(logical.saturating_sub(p));
+        match kind {
+            CpuWorkloadKind::LatencyBarrier => {
+                if p >= 4 {
+                    p
+                } else {
+                    (p + e / 2).clamp(1, logical)
+                }
+            }
+            CpuWorkloadKind::ThroughputWorkStealing => logical,
+            CpuWorkloadKind::Background => e.clamp(1, logical),
+        }
+    }
+
+    /// Derive a [`GpuBufferPlan`] from `self` via [`TuningProfile::for_capabilities`].
+    #[inline]
+    pub fn gpu_buffer_plan(&self) -> GpuBufferPlan {
+        TuningProfile::for_capabilities(self).gpu_buffer_plan(self.gpu.as_ref())
+    }
+}
+
+impl TuningProfile {
+    /// Derive a modular [`GpuBufferPlan`] combining this profile's tuned budgets
+    /// (including any [`TuningOverrides`]) with optional [`GpuCapabilities`].
+    pub fn gpu_buffer_plan(&self, gpu: Option<&GpuCapabilities>) -> GpuBufferPlan {
+        const MIB: u64 = 1024 * 1024;
+        let (tier, is_apple, cores, max_wg_size, max_inv, max_storage, max_buf) = match gpu {
+            Some(g) => (
+                g.compute_tier(),
+                g.is_apple_gpu,
+                g.core_count,
+                g.max_workgroup_size,
+                g.max_workgroup_invocations,
+                g.max_workgroup_storage_bytes.max(1),
+                g.max_buffer_bytes.filter(|&b| b > 0),
+            ),
+            None => {
+                let inferred = if self.zero_copy_preferred {
+                    if self.gpu_workgroup_storage_budget_bytes > BASELINE_WORKGROUP_STORAGE_BYTES {
+                        GpuComputeTier::UnifiedDynamic
+                    } else {
+                        GpuComputeTier::UnifiedStatic
+                    }
+                } else if self.gpu_crossover_pixels == u64::MAX {
+                    GpuComputeTier::Software
+                } else {
+                    GpuComputeTier::Discrete
+                };
+                (
+                    inferred,
+                    false,
+                    None,
+                    [
+                        MAX_TUNING_WORKGROUP_INVOCATIONS,
+                        MAX_TUNING_WORKGROUP_INVOCATIONS,
+                        64,
+                    ],
+                    MAX_TUNING_WORKGROUP_INVOCATIONS,
+                    self.gpu_workgroup_storage_budget_bytes.max(1),
+                    self.gpu_memory_budget_bytes,
+                )
+            }
+        };
+
+        let workgroup_2d = clamp_workgroup_2d(self.gpu_workgroup_2d, max_wg_size, max_inv);
+        let pref_horiz = match tier {
+            GpuComputeTier::Software => [8, 8],
+            GpuComputeTier::UnifiedStatic | GpuComputeTier::UnifiedDynamic if is_apple => [32, 8],
+            GpuComputeTier::UnifiedDynamic => [32, 8],
+            GpuComputeTier::UnifiedStatic | GpuComputeTier::Discrete => [16, 16],
+        };
+        let horiz_workgroup_2d = clamp_workgroup_2d(pref_horiz, max_wg_size, max_inv);
+
+        let zero_copy = self.zero_copy_preferred
+            && matches!(
+                tier,
+                GpuComputeTier::UnifiedStatic | GpuComputeTier::UnifiedDynamic
+            );
+        let (tile_edge, align, slots, base_staging) = match tier {
+            GpuComputeTier::Software => (64, 64u64, 1u32, MIB),
+            GpuComputeTier::Discrete => (128, 256u64, 2u32, 32 * MIB),
+            GpuComputeTier::UnifiedStatic => {
+                let a = if is_apple { 16_384 } else { 4_096 };
+                if zero_copy {
+                    (128, a, 1, 2 * MIB)
+                } else {
+                    (128, a, 2, 16 * MIB)
+                }
+            }
+            GpuComputeTier::UnifiedDynamic => {
+                let a = if is_apple { 16_384 } else { 4_096 };
+                let te = if cores.is_some_and(|c| c >= 16) {
+                    256
+                } else {
+                    128
+                };
+                if zero_copy {
+                    (te, a, 1, 4 * MIB)
+                } else {
+                    let ring = if cores.is_some_and(|c| c >= 32) {
+                        32 * MIB
+                    } else {
+                        16 * MIB
+                    };
+                    (te, a, 2, ring)
+                }
+            }
+        };
+
+        let max_in_flight_bytes = match (self.gpu_memory_budget_bytes, max_buf) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+        .filter(|&b| b > 0);
+
+        // Keep each staging direction to at most 1/4 of the GPU buffer budget (or
+        // at least `align`, clamped down to `cap` on tiny synthetic budgets).
+        let staging_ring_bytes = match max_in_flight_bytes {
+            Some(cap) => {
+                let quarter = (cap / 4).max(4);
+                let raw = base_staging.min(quarter);
+                if raw >= align {
+                    (raw / align) * align
+                } else {
+                    (raw / 4).max(1) * 4
+                }
+            }
+            None => base_staging,
+        };
+
+        GpuBufferPlan {
+            tier,
+            workgroup_2d,
+            horiz_workgroup_2d,
+            tile_edge,
+            workgroup_storage_budget_bytes: self
+                .gpu_workgroup_storage_budget_bytes
+                .max(1)
+                .min(max_storage),
+            staging_ring_bytes,
+            staging_alignment_bytes: align,
+            staging_slots: slots,
+            max_in_flight_bytes,
+            zero_copy_preferred: zero_copy,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2308,5 +2560,154 @@ hw.optional.arm.FEAT_SME: 1
         let live = TargetCapabilities::detect();
         assert!(live.gpu.is_none());
         assert!(TargetCapabilities::probe_uncached().gpu.is_none());
+    }
+
+    #[test]
+    fn gpu_buffer_plan_and_cpu_workload_threads_cover_m1_through_m6() {
+        const MIB: u64 = 1024 * 1024;
+        for target in SimulationTarget::ALL {
+            let spec = target.spec();
+            let caps = spec.capabilities;
+            let gpu = caps.gpu.expect("every simulation target has a GPU");
+            let plan = caps.gpu_buffer_plan();
+            assert_eq!(plan.staging_alignment_bytes, 16_384, "{}", target.id());
+            assert_eq!(plan.horiz_workgroup_2d, [32, 8], "{}", target.id());
+            assert!(plan.zero_copy_preferred, "{}", target.id());
+            assert_eq!(plan.staging_slots, 1, "{}", target.id());
+            assert!(plan.max_in_flight_bytes.is_some_and(|b| b > 0));
+            if gpu.supports_dynamic_caching {
+                assert_eq!(plan.tier, GpuComputeTier::UnifiedDynamic, "{}", target.id());
+                assert_eq!(
+                    plan.workgroup_storage_budget_bytes,
+                    32_768,
+                    "{}",
+                    target.id()
+                );
+                assert_eq!(plan.staging_ring_bytes, 4 * MIB, "{}", target.id());
+                let exp_tile = if gpu.core_count.is_some_and(|c| c >= 16) {
+                    256
+                } else {
+                    128
+                };
+                assert_eq!(plan.tile_edge, exp_tile, "{}", target.id());
+            } else {
+                assert_eq!(plan.tier, GpuComputeTier::UnifiedStatic, "{}", target.id());
+                assert_eq!(
+                    plan.workgroup_storage_budget_bytes,
+                    BASELINE_WORKGROUP_STORAGE_BYTES,
+                    "{}",
+                    target.id()
+                );
+                assert_eq!(plan.staging_ring_bytes, 2 * MIB, "{}", target.id());
+                assert_eq!(plan.tile_edge, 128, "{}", target.id());
+            }
+
+            let topo = caps.topology;
+            if !cfg!(target_arch = "wasm32") {
+                assert_eq!(
+                    caps.preferred_threads_for(CpuWorkloadKind::ThroughputWorkStealing),
+                    topo.logical_cores,
+                    "{}",
+                    target.id()
+                );
+                if topo.is_hybrid() && topo.performance_cores >= 4 {
+                    assert_eq!(
+                        caps.preferred_threads_for(CpuWorkloadKind::LatencyBarrier),
+                        topo.performance_cores,
+                        "{}",
+                        target.id()
+                    );
+                    assert_eq!(
+                        caps.preferred_threads_for(CpuWorkloadKind::Background),
+                        topo.efficiency_cores,
+                        "{}",
+                        target.id()
+                    );
+                }
+            }
+        }
+
+        // Apple7/8 (M1/M2) are static; Apple9+ (M3..M6) are dynamic.
+        assert_eq!(
+            SimulationTarget::M1.capabilities().gpu_buffer_plan().tier,
+            GpuComputeTier::UnifiedStatic
+        );
+        assert_eq!(
+            SimulationTarget::M2Max38Core
+                .capabilities()
+                .gpu_buffer_plan()
+                .tier,
+            GpuComputeTier::UnifiedStatic
+        );
+        assert_eq!(
+            SimulationTarget::M3.capabilities().gpu_buffer_plan().tier,
+            GpuComputeTier::UnifiedDynamic
+        );
+        assert_eq!(
+            SimulationTarget::M6MaxPlaceholder
+                .capabilities()
+                .gpu_buffer_plan()
+                .tier,
+            GpuComputeTier::UnifiedDynamic
+        );
+
+        // Discrete, software, non-Apple unified, tiny buffer clamp, and gpu=None inference.
+        let disc = TargetCapabilities::portable_default()
+            .with_gpu(GpuCapabilities::default())
+            .gpu_buffer_plan();
+        assert_eq!(disc.tier, GpuComputeTier::Discrete);
+        assert_eq!(disc.staging_alignment_bytes, 256);
+        assert_eq!(disc.staging_slots, 2);
+        assert_eq!(disc.staging_ring_bytes, 32 * MIB);
+        assert!(!disc.zero_copy_preferred);
+
+        let sw = TargetCapabilities::portable_default()
+            .with_gpu(GpuCapabilities {
+                memory_architecture: MemoryArchitecture::Software,
+                ..GpuCapabilities::default()
+            })
+            .gpu_buffer_plan();
+        assert_eq!(sw.tier, GpuComputeTier::Software);
+        assert_eq!(sw.staging_alignment_bytes, 64);
+        assert_eq!(sw.staging_slots, 1);
+        assert_eq!(sw.horiz_workgroup_2d, [8, 8]);
+        assert_eq!(sw.staging_ring_bytes, MIB);
+
+        let igpu_tiny = TargetCapabilities::portable_default()
+            .with_gpu(GpuCapabilities {
+                memory_architecture: MemoryArchitecture::Unified,
+                is_apple_gpu: false,
+                supports_mappable_primary_buffers: false,
+                max_buffer_bytes: Some(128 * 1024),
+                ..GpuCapabilities::default()
+            })
+            .gpu_buffer_plan();
+        assert_eq!(igpu_tiny.tier, GpuComputeTier::UnifiedStatic);
+        assert_eq!(igpu_tiny.staging_alignment_bytes, 4_096);
+        assert_eq!(igpu_tiny.staging_slots, 2);
+        assert_eq!(igpu_tiny.staging_ring_bytes, 32 * 1024);
+
+        let inferred_sw = TuningProfile::portable_default().gpu_buffer_plan(None);
+        assert_eq!(inferred_sw.tier, GpuComputeTier::Software);
+        let inferred_dyn = SimulationTarget::M6.tuning_profile().gpu_buffer_plan(None);
+        assert_eq!(inferred_dyn.tier, GpuComputeTier::UnifiedDynamic);
+
+        if !cfg!(target_arch = "wasm32") {
+            let mut small_hybrid = TargetCapabilities::portable_default();
+            small_hybrid.topology.logical_cores = 6;
+            small_hybrid.topology.performance_cores = 2;
+            small_hybrid.topology.efficiency_cores = 4;
+            assert_eq!(
+                small_hybrid.preferred_threads_for(CpuWorkloadKind::LatencyBarrier),
+                4
+            );
+            assert_eq!(
+                small_hybrid.preferred_threads_for(CpuWorkloadKind::Background),
+                4
+            );
+            let mut homo = TargetCapabilities::portable_default();
+            homo.topology = CpuTopology::portable(8);
+            assert_eq!(homo.preferred_threads_for(CpuWorkloadKind::Background), 2);
+        }
     }
 }
