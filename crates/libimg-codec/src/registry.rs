@@ -1117,7 +1117,7 @@ define_formats! {
         magic_bytes: b"II\x2A\x00",
         magic_mask: None,
         priority: 90,
-        decode_caps: dcaps(SeekTier::TierATile2D, true, false, 16, 1),
+        decode_caps: dcaps(SeekTier::TierATile2D, true, false, 32, 1),
         caps: caps!(DECODE | ENCODE | HDR | RAW_MOSAIC | EXIF | SIMD_DECODE | ROI),
         encode_policy: EncodePixelPolicy::Passthrough,
         allow_magic_probe_fallback: true,
@@ -1158,7 +1158,7 @@ define_formats! {
         decode_caps: dcaps(SeekTier::TierBStrip1D, true, true, 32, 1),
         caps: caps!(
             DECODE | ENCODE | SEQUENCE_DECODE | SEQUENCE_ENCODE | HDR
-            | STREAMING | SEEKABLE_STREAM_DECODE | ALPHA | ICC | EXIF | ROI
+            | STREAMING | SEEKABLE_STREAM_DECODE | ALPHA | ICC | EXIF | SIMD_DECODE | ROI
         ),
         encode_policy: EncodePixelPolicy::Interleaved8Or16OrF32,
         allow_magic_probe_fallback: true,
@@ -1168,7 +1168,7 @@ define_formats! {
         decode: cfg_opt!("tiff", crate::tiff_codec::decode_tiff),
         decode_preflighted: cfg_opt!(
             "tiff",
-            |s, b, r, _, _| crate::tiff_codec::decode_tiff_preflighted(s, b, r)
+            |s, b, r, _, simd| crate::tiff_codec::decode_tiff_preflighted(s, b, r, simd)
         ),
         decode_err: None,
         encode: cfg_opt!("tiff", |sp, d, _, _| crate::tiff_codec::encode_tiff(sp, d)),

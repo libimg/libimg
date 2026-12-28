@@ -965,6 +965,56 @@ impl ImgContext {
         )
     }
 
+    /// Decode an integer Bayer CFA DNG from any [`libimg_io::ByteSource`] under `self.budget`,
+    /// honoring [`Self::simd_enabled`] and dispatching eligible seekable multi-tile/multi-strip
+    /// LJPEG/Deflate/uncompressed work through `executor`.
+    pub fn decode_dng_source_with<S: libimg_io::ByteSource + ?Sized, E: TileExecutor + ?Sized>(
+        &self,
+        source: &S,
+        executor: &E,
+    ) -> ImgResult<libimg_raw::DngImage> {
+        let run = |bands: &mut [&mut [u16]], task: &libimg_raw::RawBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_raw::decode_dng_source_with_bands(
+            source,
+            &self.budget,
+            self.simd_enabled(),
+            executor.max_workers(),
+            Some(&run),
+        )
+    }
+
+    /// Decode any supported DNG (integer CFA, floating-point `16`/`24`/`32`-bit CFA, or
+    /// 1-/3-channel `LinearRaw`) from any [`libimg_io::ByteSource`] under `self.budget`,
+    /// honoring [`Self::simd_enabled`] and dispatching eligible seekable multi-tile/multi-strip
+    /// LJPEG/Deflate/uncompressed work through `executor`.
+    pub fn decode_dng_any_source_with<
+        S: libimg_io::ByteSource + ?Sized,
+        E: TileExecutor + ?Sized,
+    >(
+        &self,
+        source: &S,
+        executor: &E,
+    ) -> ImgResult<libimg_raw::DngAnyImage> {
+        let run_u16 = |bands: &mut [&mut [u16]], task: &libimg_raw::RawBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        let run_f32 = |bands: &mut [&mut [f32]], task: &libimg_raw::RawF32BandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_raw::decode_dng_any_source_with_bands(
+            source,
+            &self.budget,
+            self.simd_enabled(),
+            executor.max_workers(),
+            libimg_raw::DngBandExecutors {
+                u16_exec: Some(&run_u16),
+                f32_exec: Some(&run_f32),
+            },
+        )
+    }
+
     /// Encode a multi-frame or multi-page [`libimg_codec::ImageSequence`] into `format` under
     /// `self.budget`.
     pub fn encode_frames(

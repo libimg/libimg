@@ -244,24 +244,7 @@ fn try_extend(out: &mut Vec<u8>, bytes: &[u8]) -> ImgResult<()> {
     Ok(())
 }
 
-/// Convert IEEE 754 binary16 bits to binary32 bits, preserving `-0.0`,
-/// subnormals, `±Inf`, and `NaN` payloads.
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-pub(super) fn f16_to_f32_bits(h: u16) -> u32 {
-    let sign = u32::from(h & 0x8000) << 16;
-    let abs = u32::from(h & 0x7fff);
-    let m = abs << 13;
-    // Fast path for normal binary16 values (`0x0400..0x7c00`).
-    if abs.wrapping_sub(0x0400) < 0x7800 {
-        sign | (m + 0x3800_0000)
-    } else if abs < 0x0400 {
-        // Zero and subnormals (`0..=1023`): exact via `2^-14 * (1 + m/1024) - 2^-14`.
-        sign | (f32::from_bits(0x3880_0000 | m) - f32::from_bits(0x3880_0000)).to_bits()
-    } else {
-        // Inf or NaN (preserves exact signaling/quiet payload).
-        sign | (m + 0x7000_0000)
-    }
-}
+pub(super) use libimg_io::container::{f16_to_f32, f16_to_f32_bits, f32_to_f16_bits};
 
 /// Convert 8 binary16 bit patterns to binary32 bit patterns using branchless
 /// arithmetic masks so scalar builds auto-vectorize cleanly.
@@ -295,43 +278,6 @@ pub(super) fn f16_to_f32_bits_8(src: &[u16; 8], use_simd: bool) -> [u32; 8] {
         }
     }
     out
-}
-
-#[inline]
-pub(super) fn f16_to_f32(h: u16) -> f32 {
-    f32::from_bits(f16_to_f32_bits(h))
-}
-
-/// Convert IEEE 754 binary32 to binary16 bits using round-to-nearest-ties-to-even.
-#[inline]
-pub(super) fn f32_to_f16_bits(f: f32) -> u16 {
-    let bits = f.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let abs = bits & 0x7fff_ffff;
-    // Fast path for normal binary16 range (`[2^-14, 2^16)`); values >= 65520
-    // naturally round up to `0x7c00` (`Inf`).
-    if abs.wrapping_sub(0x3880_0000) < (0x4780_0000 - 0x3880_0000) {
-        let odd = (abs >> 13) & 1;
-        let rounded = abs + 0x0000_0fff + odd;
-        return sign | (((rounded - 0x3800_0000) >> 13) as u16);
-    }
-    if abs < 0x3880_0000 {
-        if abs < 0x3300_0000 {
-            return sign;
-        }
-        let exp = abs >> 23; // 102..=112
-        let mant = (abs & 0x007f_ffff) | 0x0080_0000;
-        let shift = (113 - exp) + 13; // 14..=24
-        let round_bit = 1u32 << (shift - 1);
-        let odd = (mant >> shift) & 1;
-        let rounded = (mant + round_bit - 1 + odd) >> shift;
-        sign | (rounded as u16)
-    } else if abs > 0x7f80_0000 {
-        let payload = ((abs >> 13) & 0x03ff) as u16;
-        sign | 0x7e00 | payload
-    } else {
-        sign | 0x7c00
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

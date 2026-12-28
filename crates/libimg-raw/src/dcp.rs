@@ -52,10 +52,17 @@ pub(crate) const TAG_CAMERA_CALIBRATION_2: u16 = 50724;
 pub(crate) const TAG_BASELINE_EXPOSURE: u16 = 50730;
 pub(crate) const TAG_CALIBRATION_ILLUMINANT_1: u16 = 50778;
 pub(crate) const TAG_CALIBRATION_ILLUMINANT_2: u16 = 50779;
+/// Maximum number of `(x, y)` control points accepted in a DNG `ProfileToneCurve` (`50940`).
+pub const MAX_TONE_CURVE_POINTS: usize = 8192;
+
+/// Number of uniformly spaced samples in a baked [`ProfileToneCurveLut`] (`0..=1024`).
+const TONE_CURVE_LUT_STEPS: usize = 1024;
+
 pub(crate) const TAG_PROFILE_NAME: u16 = 50936;
 pub(crate) const TAG_PROFILE_HUE_SAT_MAP_DIMS: u16 = 50937;
 pub(crate) const TAG_PROFILE_HUE_SAT_MAP_DATA_1: u16 = 50938;
 pub(crate) const TAG_PROFILE_HUE_SAT_MAP_DATA_2: u16 = 50939;
+pub(crate) const TAG_PROFILE_TONE_CURVE: u16 = 50940;
 pub(crate) const TAG_FORWARD_MATRIX_1: u16 = 50964;
 pub(crate) const TAG_FORWARD_MATRIX_2: u16 = 50965;
 pub(crate) const TAG_PROFILE_LOOK_TABLE_DIMS: u16 = 50981;
@@ -269,6 +276,285 @@ where
     hsv_to_rgb(h_out, s_out, v_out)
 }
 
+/// Validated DNG/DCP 1D `ProfileToneCurve` (`50940`) represented as `(x, y)` control
+/// points in `[0.0, 1.0]` with strictly increasing `x`, interpolated via a
+/// shape-preserving monotone piecewise cubic Hermite spline (PCHIP).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileToneCurve {
+    /// Control points `[x, y]` (`2..=MAX_TONE_CURVE_POINTS`, strictly increasing `x`).
+    pub points: Vec<[f32; 2]>,
+}
+
+/// Baked 1D lookup table (`1025` entries over `[0.0, 1.0]`) for fast [`ProfileToneCurve`]
+/// evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileToneCurveLut {
+    table: Box<[f32; TONE_CURVE_LUT_STEPS + 1]>,
+}
+
+impl ProfileToneCurve {
+    /// Construct and validate a tone curve from `[x, y]` control points.
+    pub fn new(points: Vec<[f32; 2]>) -> ImgResult<Self> {
+        let curve = Self { points };
+        curve.validate()?;
+        Ok(curve)
+    }
+
+    /// Construct and validate a tone curve from flat interleaved `[x0, y0, x1, y1, ...]` floats.
+    pub fn from_flat(values: &[f32]) -> ImgResult<Self> {
+        if !values.len().is_multiple_of(2) {
+            return Err(ImgError::malformed(
+                format!(
+                    "DNG ProfileToneCurve (50940) length must be even, got {}",
+                    values.len()
+                ),
+                None,
+            ));
+        }
+        let n_pts = values.len() / 2;
+        if !(2..=MAX_TONE_CURVE_POINTS).contains(&n_pts) {
+            return Err(ImgError::malformed_bounds(
+                "DNG ProfileToneCurve (50940) point count out of range 2..=8192",
+                None,
+                MAX_TONE_CURVE_POINTS as u64,
+                n_pts as u64,
+            ));
+        }
+        Self::new(values.as_chunks::<2>().0.to_vec())
+    }
+
+    /// Validate control-point count, finiteness, `[0, 1]` bounds, and strict `x` monotonicity.
+    pub fn validate(&self) -> ImgResult<()> {
+        let n = self.points.len();
+        if !(2..=MAX_TONE_CURVE_POINTS).contains(&n) {
+            return Err(ImgError::malformed_bounds(
+                "DNG ProfileToneCurve (50940) point count out of range 2..=8192",
+                None,
+                MAX_TONE_CURVE_POINTS as u64,
+                n as u64,
+            ));
+        }
+        let mut prev_x: Option<f32> = None;
+        for (i, &[x, y]) in self.points.iter().enumerate() {
+            if !x.is_finite()
+                || !y.is_finite()
+                || !(0.0..=1.0).contains(&x)
+                || !(0.0..=1.0).contains(&y)
+            {
+                return Err(ImgError::malformed(
+                    format!("DNG ProfileToneCurve point {i} ({x}, {y}) must be finite in [0, 1]"),
+                    None,
+                ));
+            }
+            if let Some(px) = prev_x
+                && x <= px
+            {
+                return Err(ImgError::malformed(
+                    format!(
+                        "DNG ProfileToneCurve X coordinates must be strictly increasing (index {i}: {x} <= {px})"
+                    ),
+                    None,
+                ));
+            }
+            prev_x = Some(x);
+        }
+        Ok(())
+    }
+
+    /// Return `true` when the curve spans `[0, 1]` with `y == x` at every control point.
+    pub fn is_identity(&self) -> bool {
+        self.points.len() >= 2
+            && self.points.first() == Some(&[0.0, 0.0])
+            && self.points.last() == Some(&[1.0, 1.0])
+            && self.points.iter().all(|&[x, y]| x == y)
+    }
+
+    /// Flatten control points into `[x0, y0, x1, y1, ...]` for TIFF tag `50940` encoding.
+    pub fn to_flat(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.points.len() * 2);
+        for &[x, y] in &self.points {
+            out.push(x);
+            out.push(y);
+        }
+        out
+    }
+
+    fn compute_slopes(&self) -> Vec<f64> {
+        let n = self.points.len();
+        let mut h = Vec::with_capacity(n - 1);
+        let mut d = Vec::with_capacity(n - 1);
+        for i in 0..n - 1 {
+            let hi = f64::from(self.points[i + 1][0]) - f64::from(self.points[i][0]);
+            let di = (f64::from(self.points[i + 1][1]) - f64::from(self.points[i][1])) / hi;
+            h.push(hi);
+            d.push(if di.is_finite() { di } else { 0.0 });
+        }
+        if n == 2 {
+            return vec![d[0], d[0]];
+        }
+        let mut m = vec![0.0_f64; n];
+        for i in 1..n - 1 {
+            let d0 = d[i - 1];
+            let d1 = d[i];
+            if (d0 > 0.0 && d1 > 0.0) || (d0 < 0.0 && d1 < 0.0) {
+                let w1 = 2.0 * h[i] + h[i - 1];
+                let w2 = h[i] + 2.0 * h[i - 1];
+                let slope = (w1 + w2) / (w1 / d0 + w2 / d1);
+                m[i] = if slope.is_finite() { slope } else { 0.0 };
+            }
+        }
+        m[0] = pchip_end_slope(h[0], h[1], d[0], d[1]);
+        m[n - 1] = pchip_end_slope(h[n - 2], h[n - 3], d[n - 2], d[n - 3]);
+        m
+    }
+
+    #[inline]
+    fn eval_segment(&self, slopes: &[f64], seg: usize, x: f64) -> f32 {
+        let x0 = f64::from(self.points[seg][0]);
+        let y0 = f64::from(self.points[seg][1]);
+        let x1 = f64::from(self.points[seg + 1][0]);
+        let y1 = f64::from(self.points[seg + 1][1]);
+        let h = x1 - x0;
+        let t = ((x - x0) / h).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let h00 = (2.0 * t - 3.0) * t2 + 1.0;
+        let h10 = ((t - 2.0) * t + 1.0) * t;
+        let h01 = (-2.0 * t + 3.0) * t2;
+        let h11 = (t - 1.0) * t2;
+        let y = h00 * y0 + h10 * h * slopes[seg] + h01 * y1 + h11 * h * slopes[seg + 1];
+        if y.is_finite() {
+            y.clamp(0.0, 1.0) as f32
+        } else {
+            y0 as f32
+        }
+    }
+
+    /// Bake this tone curve into a `1025`-entry uniform 1D LUT after validating it.
+    pub fn build_lut(&self) -> ImgResult<ProfileToneCurveLut> {
+        self.validate()?;
+        let slopes = self.compute_slopes();
+        let mut table = Box::new([0.0_f32; TONE_CURVE_LUT_STEPS + 1]);
+        let n = self.points.len();
+        let first_x = f64::from(self.points[0][0]);
+        let first_y = self.points[0][1];
+        let last_x = f64::from(self.points[n - 1][0]);
+        let last_y = self.points[n - 1][1];
+        let mut seg = 0usize;
+        for (k, slot) in table.iter_mut().enumerate() {
+            let x = (k as f64) / (TONE_CURVE_LUT_STEPS as f64);
+            if x <= first_x {
+                *slot = first_y;
+            } else if x >= last_x {
+                *slot = last_y;
+            } else {
+                while seg + 2 < n && x > f64::from(self.points[seg + 1][0]) {
+                    seg += 1;
+                }
+                *slot = self.eval_segment(&slopes, seg, x);
+            }
+        }
+        Ok(ProfileToneCurveLut { table })
+    }
+}
+
+#[inline]
+fn pchip_end_slope(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
+    if d0 == 0.0 {
+        return 0.0;
+    }
+    let m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+    if !m.is_finite() || (m > 0.0) != (d0 > 0.0) {
+        0.0
+    } else if (d0 > 0.0) != (d1 > 0.0) && m.abs() > 3.0 * d0.abs() {
+        3.0 * d0
+    } else {
+        m
+    }
+}
+
+impl ProfileToneCurveLut {
+    /// Sample the baked 1D tone curve at `x` (clamped to `[0, 1]`; `NaN` maps to `0.0`).
+    #[inline]
+    pub fn sample(&self, x: f32) -> f32 {
+        let xc = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
+        let pos = xc * (TONE_CURVE_LUT_STEPS as f32);
+        let idx = (pos as usize).min(TONE_CURVE_LUT_STEPS - 1);
+        let frac = pos - (idx as f32);
+        let a = self.table[idx];
+        let b = self.table[idx + 1];
+        a + frac * (b - a)
+    }
+
+    /// Apply the tone curve to an RGB triplet using hue-preserving min/mid/max interpolation
+    /// (mapping `min` and `max` through the curve and scaling `mid` proportionally).
+    #[inline]
+    pub fn apply_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let c = [
+            if rgb[0].is_nan() {
+                0.0
+            } else {
+                rgb[0].clamp(0.0, 1.0)
+            },
+            if rgb[1].is_nan() {
+                0.0
+            } else {
+                rgb[1].clamp(0.0, 1.0)
+            },
+            if rgb[2].is_nan() {
+                0.0
+            } else {
+                rgb[2].clamp(0.0, 1.0)
+            },
+        ];
+        let (mut i0, mut i1, mut i2) = (0usize, 1usize, 2usize);
+        if c[i0] > c[i1] {
+            core::mem::swap(&mut i0, &mut i1);
+        }
+        if c[i1] > c[i2] {
+            core::mem::swap(&mut i1, &mut i2);
+        }
+        if c[i0] > c[i1] {
+            core::mem::swap(&mut i0, &mut i1);
+        }
+        let (lo, mid, hi) = (c[i0], c[i1], c[i2]);
+        let lo_out = self.sample(lo);
+        if hi <= lo {
+            return [lo_out; 3];
+        }
+        let hi_out = self.sample(hi);
+        let mid_out = lo_out + (hi_out - lo_out) * ((mid - lo) / (hi - lo));
+        let mut out = [0.0_f32; 3];
+        out[i0] = lo_out;
+        out[i1] = mid_out;
+        out[i2] = hi_out;
+        out
+    }
+}
+
+/// Derive a normalized camera-neutral triplet from CIE `(x, y)` chromaticity (`AsShotWhiteXY`,
+/// tag `50729`) and an `XYZ -> camera` `ColorMatrix1`, returning `None` when the chromaticity or
+/// resulting camera coordinates are non-finite or non-positive.
+pub fn xy_to_camera_neutral(xy: [f32; 2], color_matrix_1: &[[f32; 3]; 3]) -> Option<[f32; 3]> {
+    let x = f64::from(xy[0]);
+    let y = f64::from(xy[1]);
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y <= 0.0 || x + y > 1.0 {
+        return None;
+    }
+    let xyz = [x / y, 1.0, (1.0 - x - y) / y];
+    let cam = mul_mat_vec(&mat3_to_f64(color_matrix_1), xyz);
+    if cam.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+        return None;
+    }
+    let max_c = cam[0].max(cam[1]).max(cam[2]);
+    let out = [
+        (cam[0] / max_c) as f32,
+        (cam[1] / max_c) as f32,
+        (cam[2] / max_c) as f32,
+    ];
+    out.iter().all(|&v| v.is_finite() && v > 0.0).then_some(out)
+}
+
 /// Pure-image dual-illuminant DNG Camera Profile (`DCP`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -301,6 +587,9 @@ pub struct DngCameraProfile {
     pub hue_sat_map_2: Option<HsvLut>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_table: Option<HsvLut>,
+    /// Optional 1D `ProfileToneCurve` (`50940`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_curve: Option<ProfileToneCurve>,
 }
 
 impl Default for DngCameraProfile {
@@ -320,6 +609,7 @@ impl Default for DngCameraProfile {
             hue_sat_map_1: None,
             hue_sat_map_2: None,
             look_table: None,
+            tone_curve: None,
         }
     }
 }
@@ -339,13 +629,17 @@ pub struct ResolvedDcpTransform<'a> {
     hue_sat_map_1: Option<&'a HsvLut>,
     hue_sat_map_2: Option<&'a HsvLut>,
     look_table: Option<&'a HsvLut>,
+    tone_curve_lut: Option<ProfileToneCurveLut>,
 }
 
 impl ResolvedDcpTransform<'_> {
-    /// Return `true` when any non-identity HSV LUT is active.
+    /// Return `true` when any non-identity HSV LUT or tone curve is active.
     #[inline]
     pub const fn has_luts(&self) -> bool {
-        self.hue_sat_map_1.is_some() || self.hue_sat_map_2.is_some() || self.look_table.is_some()
+        self.hue_sat_map_1.is_some()
+            || self.hue_sat_map_2.is_some()
+            || self.look_table.is_some()
+            || self.tone_curve_lut.is_some()
     }
 
     /// Transform a single white-balanced linear camera `[R, G, B, A]` pixel into
@@ -383,6 +677,9 @@ impl ResolvedDcpTransform<'_> {
         ];
         if let Some(look) = self.look_table {
             pp = look.apply_rgb(pp);
+        }
+        if let Some(ref tc) = self.tone_curve_lut {
+            pp = tc.apply_rgb(pp);
         }
         let s = mul_mat3_f32(&self.prophoto_to_srgb, pp);
         [s[0], s[1], s[2], 1.0]
@@ -428,6 +725,9 @@ impl DngCameraProfile {
         }
         if let Some(lut) = &self.look_table {
             lut.validate()?;
+        }
+        if let Some(tc) = &self.tone_curve {
+            tc.validate()?;
         }
         Ok(())
     }
@@ -578,6 +878,12 @@ impl DngCameraProfile {
                 ));
             }
         }
+        if let Some(tc) = &self.tone_curve {
+            let flat = tc.to_flat();
+            let cnt = flat.len() as u32;
+            let b: Vec<u8> = flat.into_iter().flat_map(f32::to_le_bytes).collect();
+            tags.push((TAG_PROFILE_TONE_CURVE, 11, cnt, b));
+        }
         if let Some(m) = &self.forward_matrix_1 {
             tags.push((TAG_FORWARD_MATRIX_1, 10, 9, encode_mat3_srational(m)?));
         }
@@ -631,10 +937,21 @@ impl DngCameraProfile {
     }
 
     /// Resolve the dual-illuminant color transform for `as_shot_neutral` using
-    /// iterative inverse-CCT (mired) interpolation per Adobe DNG 1.4 §6.
+    /// iterative inverse-CCT (mired) interpolation per Adobe DNG 1.4 §6,
+    /// including any non-identity [`Self::tone_curve`].
     pub fn resolve_transform(
         &self,
         as_shot_neutral: [f32; 3],
+    ) -> ImgResult<ResolvedDcpTransform<'_>> {
+        self.resolve_transform_with_tone_curve(as_shot_neutral, true)
+    }
+
+    /// Same as [`Self::resolve_transform`], explicitly controlling whether
+    /// [`Self::tone_curve`] is baked and applied.
+    pub fn resolve_transform_with_tone_curve(
+        &self,
+        as_shot_neutral: [f32; 3],
+        apply_tone_curve: bool,
     ) -> ImgResult<ResolvedDcpTransform<'_>> {
         self.validate()?;
         for (i, &n) in as_shot_neutral.iter().enumerate() {
@@ -780,6 +1097,15 @@ impl DngCameraProfile {
             (a, b) => (a.as_ref(), b.as_ref()),
         };
         let look = self.look_table.as_ref().filter(|l| !l.is_identity());
+        let tone_curve_lut = if apply_tone_curve {
+            self.tone_curve
+                .as_ref()
+                .filter(|tc| !tc.is_identity())
+                .map(ProfileToneCurve::build_lut)
+                .transpose()?
+        } else {
+            None
+        };
 
         Ok(ResolvedDcpTransform {
             estimated_cct_kelvin: cct,
@@ -791,8 +1117,54 @@ impl DngCameraProfile {
             hue_sat_map_1: h1,
             hue_sat_map_2: h2,
             look_table: look,
+            tone_curve_lut,
         })
     }
+}
+
+/// Read and validate an optional DNG/DCP `ProfileToneCurve` (`50940`) from `primary`
+/// (falling back to `secondary`), enforcing count/type bounds before allocating.
+pub(crate) fn read_optional_tone_curve<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    primary: &ParsedIfd,
+    secondary: &ParsedIfd,
+) -> ImgResult<Option<ProfileToneCurve>> {
+    let Some(entry) = primary
+        .raw_tags
+        .get(&TAG_PROFILE_TONE_CURVE)
+        .or_else(|| secondary.raw_tags.get(&TAG_PROFILE_TONE_CURVE))
+    else {
+        return Ok(None);
+    };
+    if !matches!(entry.field_type, 11 | 12) {
+        return Err(ImgError::malformed(
+            format!(
+                "DNG ProfileToneCurve (50940) must be FLOAT/DOUBLE, got field type {}",
+                entry.field_type
+            ),
+            None,
+        ));
+    }
+    if !entry.count.is_multiple_of(2) {
+        return Err(ImgError::malformed(
+            format!(
+                "DNG ProfileToneCurve (50940) length must be even, got {}",
+                entry.count
+            ),
+            None,
+        ));
+    }
+    let n_pts = entry.count / 2;
+    if !(2..=(MAX_TONE_CURVE_POINTS as u64)).contains(&n_pts) {
+        return Err(ImgError::malformed_bounds(
+            "DNG ProfileToneCurve (50940) point count out of range 2..=8192",
+            None,
+            MAX_TONE_CURVE_POINTS as u64,
+            n_pts,
+        ));
+    }
+    let vals = ctx.read_tag_f32_vec(entry)?;
+    ProfileToneCurve::from_flat(&vals).map(Some)
 }
 
 /// Already-parsed base DNG tags passed into [`read_dcp_from_ifds`] so callers do
@@ -802,6 +1174,7 @@ pub(crate) struct DcpSeed<'a> {
     pub(crate) color_matrix_1: Option<[[f32; 3]; 3]>,
     pub(crate) calibration_illuminant1: Option<u16>,
     pub(crate) unique_camera_model: Option<&'a str>,
+    pub(crate) tone_curve: Option<&'a ProfileToneCurve>,
 }
 
 /// Extract an optional [`DngCameraProfile`] from DNG/DCP TIFF IFDs.
@@ -825,6 +1198,7 @@ pub(crate) fn read_dcp_from_ifds<S: ByteSource + ?Sized>(
         TAG_FORWARD_MATRIX_2,
         TAG_BASELINE_EXPOSURE,
         TAG_PROFILE_HUE_SAT_MAP_DIMS,
+        TAG_PROFILE_TONE_CURVE,
         TAG_PROFILE_LOOK_TABLE_DIMS,
     ]
     .into_iter()
@@ -931,6 +1305,11 @@ pub(crate) fn read_dcp_from_ifds<S: ByteSource + ?Sized>(
         None => ctx.read_optional_ascii(primary, TAG_UNIQUE_CAMERA_MODEL)?,
     };
 
+    let tone_curve = match seed.tone_curve {
+        Some(tc) => Some(tc.clone()),
+        None => read_optional_tone_curve(ctx, primary, secondary)?,
+    };
+
     Ok(Some(DngCameraProfile {
         name,
         unique_camera_model,
@@ -946,6 +1325,7 @@ pub(crate) fn read_dcp_from_ifds<S: ByteSource + ?Sized>(
         hue_sat_map_1,
         hue_sat_map_2,
         look_table,
+        tone_curve,
     }))
 }
 
@@ -1759,6 +2139,7 @@ mod tests {
                 color_matrix_1: None,
                 calibration_illuminant1: None,
                 unique_camera_model: None,
+                tone_curve: None,
             },
         )
         .unwrap()

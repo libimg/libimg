@@ -308,7 +308,12 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
             (enc, tag_bps, n)
         }
         COMPRESSION_SONY_ARW => {
-            if matches!(sony_raw_type, Some(0 | 1)) || tag_bps == 16 {
+            if matches!(sony_raw_type, Some(3 | 4)) {
+                let eff = if tag_bps == 8 { 14 } else { tag_bps };
+                validate_bit_depth(eff, "ARW")?;
+                let (enc, n) = collect_ljpeg_encoding(ctx, raw_ifd, width, height, raw_bytes)?;
+                (enc, eff, n)
+            } else if matches!(sony_raw_type, Some(0 | 1)) || tag_bps == 16 {
                 let eff = match sony_raw_type {
                     Some(0) => 14,
                     Some(1) => 12,
@@ -366,11 +371,6 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
                     let n = u32::try_from(packed.len()).unwrap_or(u32::MAX);
                     (ArwEncoding::Packed(packed), eff, n)
                 }
-            } else if matches!(sony_raw_type, Some(3 | 4)) {
-                let eff = if tag_bps == 8 { 14 } else { tag_bps };
-                validate_bit_depth(eff, "ARW")?;
-                let (enc, n) = collect_ljpeg_encoding(ctx, raw_ifd, width, height, raw_bytes)?;
-                (enc, eff, n)
             } else {
                 // ARW2 16-byte / 16-pixel delta-packed (2 interleaved blocks per 32 columns).
                 if !width.is_multiple_of(32) {
@@ -534,6 +534,8 @@ struct Sr2SubIfdSpec {
     key: Option<u32>,
 }
 
+type PartialCrop = (Option<[u32; 2]>, Option<[u32; 2]>);
+
 #[derive(Default)]
 struct SonyExtraMeta {
     sony_raw_file_type: Option<u64>,
@@ -543,7 +545,7 @@ struct SonyExtraMeta {
     as_shot_neutral: Option<[f32; 3]>,
     color_matrix_1: Option<[[f32; 3]; 3]>,
     active_area: Option<[u32; 4]>,
-    dng_crop: Option<[u32; 4]>,
+    dng_crop: Option<PartialCrop>,
     sony_crop: Option<[u32; 4]>,
 }
 
@@ -576,13 +578,19 @@ impl SonyExtraMeta {
             self.active_area = read_active_area_ifd(ctx, ifd)?;
         }
         if self.dng_crop.is_none() {
-            self.dng_crop = read_crop_pair_ifd(
-                ctx,
-                ifd,
-                TAG_DEFAULT_CROP_ORIGIN,
-                TAG_DEFAULT_CROP_SIZE,
-                "DefaultCrop",
-            )?;
+            let origin = ifd
+                .raw_tags
+                .get(&TAG_DEFAULT_CROP_ORIGIN)
+                .map(|t| read_u32_pair_tag(ctx, t, "DefaultCropOrigin"))
+                .transpose()?;
+            let size = ifd
+                .raw_tags
+                .get(&TAG_DEFAULT_CROP_SIZE)
+                .map(|t| read_u32_pair_tag(ctx, t, "DefaultCropSize"))
+                .transpose()?;
+            if origin.is_some() || size.is_some() {
+                self.dng_crop = Some((origin, size));
+            }
         }
         if self.sony_crop.is_none() {
             self.sony_crop = read_crop_pair_ifd(
@@ -1050,7 +1058,7 @@ fn validate_active_area(
 }
 
 fn validate_default_crop(
-    dng_crop: Option<[u32; 4]>,
+    dng_crop: Option<PartialCrop>,
     sony_crop: Option<[u32; 4]>,
     active_area: Option<[u32; 4]>,
     width: u32,
@@ -1058,7 +1066,9 @@ fn validate_default_crop(
 ) -> ImgResult<Option<[u32; 4]>> {
     let [aa_top, aa_left, aa_bottom, aa_right] = active_area.unwrap_or([0, 0, height, width]);
     let (aa_w, aa_h) = (aa_right - aa_left, aa_bottom - aa_top);
-    if let Some([x, y, w, h]) = dng_crop {
+    if let Some((origin, size)) = dng_crop {
+        let [x, y] = origin.unwrap_or([0, 0]);
+        let [w, h] = size.unwrap_or([aa_w.saturating_sub(x), aa_h.saturating_sub(y)]);
         let xe = x.checked_add(w);
         let ye = y.checked_add(h);
         if w == 0 || h == 0 || xe.is_none_or(|v| v > aa_w) || ye.is_none_or(|v| v > aa_h) {
@@ -1584,7 +1594,8 @@ impl TileSlice<'_> {
                 let (t, pack) = ts[idx];
                 let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
                 let stride = pack.min_row_bytes(t.tile_w)?;
-                let mut dec = Vec::with_capacity((t.tile_w as usize) * (t.tile_h as usize));
+                let tile_px = alloc_px_count(check_mosaic_bytes(t.tile_w, t.tile_h, budget)?)?;
+                let mut dec = Vec::with_capacity(tile_px);
                 unpack_packed_rows(
                     &buf,
                     t.tile_w as usize,
@@ -1594,6 +1605,35 @@ impl TileSlice<'_> {
                     &mut dec,
                 )?;
                 Ok(dec)
+            }
+        }
+    }
+
+    fn decode_one_into(
+        &self,
+        idx: usize,
+        source: &dyn ByteSource,
+        mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        match self {
+            Self::Ljpeg(ts) => {
+                let t = ts[idx];
+                let buf = read_chunk_bytes(source, t.offset, t.byte_count, budget)?;
+                ljpeg::decode_ljpeg_into(
+                    &buf,
+                    t.tile_w as usize,
+                    t.tile_h as usize,
+                    mask,
+                    dst,
+                    budget,
+                )
+            }
+            Self::Packed(_) => {
+                let dec = self.decode_one(idx, source, budget)?;
+                dst.copy_from_slice(&dec);
+                Ok(())
             }
         }
     }
@@ -1703,12 +1743,17 @@ fn decode_tiles_region(
         && dctx.source.is_seekable()
         && let Some(run) = dctx.exec.executor
     {
-        let tile_px = (grid.tile_w as usize) * (grid.tile_h as usize);
-        let tile_raw = (tile_px as u64).saturating_mul(2);
+        let tile_raw = check_mosaic_bytes(grid.tile_w, grid.tile_h, dctx.budget)?;
+        let tile_px = alloc_px_count(tile_raw)?;
+        let extra_slot = if matches!(tiles, TileSlice::Ljpeg(_)) {
+            0
+        } else {
+            tile_raw
+        };
         let col_workers = dctx.exec.active_workers(
             tx_count,
             out_bytes,
-            max_scratch.saturating_add(tile_raw),
+            max_scratch.saturating_add(extra_slot),
             dctx.budget,
         );
         if col_workers > 1 {
@@ -1723,9 +1768,7 @@ fn decode_tiles_region(
                     run(&mut refs, &|i, slot| {
                         let tx = tx0 + (base + i) as u32;
                         let idx = (ty0 as usize) * cols + (tx as usize);
-                        let dec = tiles.decode_one(idx, dctx.source, dctx.budget)?;
-                        slot.copy_from_slice(&dec);
-                        Ok(())
+                        tiles.decode_one_into(idx, dctx.source, dctx.mask, slot, dctx.budget)
                     })?;
                 }
                 for (i, slot) in slots[..batch].iter().enumerate() {
@@ -2052,23 +2095,50 @@ fn decode_arw2_span(
     let rx_end = rx + rw;
     let g0 = rx / 32;
     let g1 = (rx_end - 1) / 32;
+    let full_g0 = rx.div_ceil(32);
+    let full_g1 = rx_end / 32;
+    let has_lead = g0 < full_g0;
+    let has_tail = g1 >= full_g1 && !(has_lead && g1 == g0);
     let mut tmp = [0u16; 32];
     for dy in 0..take_rows {
         let row_start = (skip_rows + dy) * full_w;
         let dst_row = &mut dst[dy * rw..(dy + 1) * rw];
-        for g in g0..=g1 {
-            let col0 = g * 32;
+        if has_lead {
+            let col0 = g0 * 32;
             let src_off = row_start + col0;
             decode_arw2_groups(
                 &buf[src_off..src_off + 32],
                 strip_off.saturating_add(src_off as u64),
                 map,
-                false,
+                simd_enabled,
                 &mut tmp,
             )?;
-            let ix0 = col0.max(rx);
             let ix1 = (col0 + 32).min(rx_end);
-            dst_row[ix0 - rx..ix1 - rx].copy_from_slice(&tmp[ix0 - col0..ix1 - col0]);
+            dst_row[..ix1 - rx].copy_from_slice(&tmp[rx - col0..ix1 - col0]);
+        }
+        if full_g0 < full_g1 {
+            let c0 = full_g0 * 32;
+            let c1 = full_g1 * 32;
+            let src_off = row_start + c0;
+            decode_arw2_groups(
+                &buf[src_off..src_off + (c1 - c0)],
+                strip_off.saturating_add(src_off as u64),
+                map,
+                simd_enabled,
+                &mut dst_row[c0 - rx..c1 - rx],
+            )?;
+        }
+        if has_tail {
+            let col0 = g1 * 32;
+            let src_off = row_start + col0;
+            decode_arw2_groups(
+                &buf[src_off..src_off + 32],
+                strip_off.saturating_add(src_off as u64),
+                map,
+                simd_enabled,
+                &mut tmp,
+            )?;
+            dst_row[col0 - rx..rw].copy_from_slice(&tmp[..rx_end - col0]);
         }
     }
     Ok(())
@@ -2263,8 +2333,7 @@ fn decode_region(
             (out, SeekTier::TierATile2D, Some((grid.cols, grid.rows)))
         }
         ArwEncoding::Arw2(strips) => {
-            let full_w_roi = roi.x == 0 && roi.w == meta.width;
-            let need_tone_lut = !(cfg!(feature = "simd") && exec.simd_enabled && full_w_roi);
+            let need_tone_lut = !(cfg!(feature = "simd") && exec.simd_enabled);
             let map = Arw2Map::new(
                 bits,
                 mask,
@@ -2450,6 +2519,70 @@ mod tests {
                         "bits={bits} curve_len={} simd={simd}",
                         curve.len()
                     );
+                }
+            }
+        }
+
+        // Partial-width ARW2 ROI span parity (leading/interior/trailing/single-group/aligned).
+        let full_w = 128usize;
+        let rows = 3usize;
+        let mut strip = Vec::with_capacity(full_w * rows);
+        while strip.len() < full_w * rows {
+            let take = (full_w * rows - strip.len()).min(src.len());
+            strip.extend_from_slice(&src[..take]);
+        }
+        let mask14 = (1u16 << 14) - 1;
+        for knees in [None, Some([512, 1024, 2048, 3072])] {
+            let mut full_exp = vec![0u16; full_w * rows];
+            scalar_arw2_oracle(&strip, 3, knees, &mut full_exp).unwrap();
+            let sp = StripSpan {
+                idx: 0,
+                strip_y0: 4,
+                iy0: 5,
+                iy1: 7,
+            };
+            for (rx, rw) in [
+                (5u32, 15u32),
+                (0, 20),
+                (5, 27),
+                (0, 64),
+                (32, 64),
+                (5, 95),
+                (5, 35),
+                (31, 97),
+                (0, 128),
+                (127, 1),
+            ] {
+                for simd in [false, true] {
+                    let map =
+                        Arw2Map::new(14, mask14, None, knees, !(cfg!(feature = "simd") && simd));
+                    let mut got = vec![0u16; (rw as usize) * 2];
+                    decode_arw2_span(
+                        &strip,
+                        1024,
+                        sp,
+                        Arw2SpanSpec {
+                            full_w,
+                            roi: Region {
+                                x: rx,
+                                y: 5,
+                                w: rw,
+                                h: 2,
+                            },
+                            map: &map,
+                            simd_enabled: simd,
+                        },
+                        &mut got,
+                    )
+                    .unwrap();
+                    for dy in 0..2usize {
+                        let r0 = (1 + dy) * full_w + rx as usize;
+                        assert_eq!(
+                            &got[dy * rw as usize..(dy + 1) * rw as usize],
+                            &full_exp[r0..r0 + rw as usize],
+                            "rx={rx} rw={rw} dy={dy} knees={knees:?} simd={simd}"
+                        );
+                    }
                 }
             }
         }

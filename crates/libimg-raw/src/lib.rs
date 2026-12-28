@@ -18,8 +18,9 @@ pub mod unpack;
 pub use camera::{CameraProfile, CameraRegistry};
 pub use dcp::{
     DCP_TIFF_MAGIC, DngCameraProfile, HsvLut, HsvLutEncoding, LensCorrectionProfile, MAX_DCP_BYTES,
-    MAX_HSV_LUT_ENTRIES, ResolvedDcpTransform, TcaModel, cct_interpolation_weight,
-    illuminant_cct_kelvin, xy_to_cct_kelvin,
+    MAX_HSV_LUT_ENTRIES, MAX_TONE_CURVE_POINTS, ProfileToneCurve, ProfileToneCurveLut,
+    ResolvedDcpTransform, TcaModel, cct_interpolation_weight, illuminant_cct_kelvin,
+    xy_to_camera_neutral, xy_to_cct_kelvin,
 };
 pub use demosaic::{
     DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer, demosaic_cfa,
@@ -27,24 +28,30 @@ pub use demosaic::{
     develop_raw_with_simd,
 };
 pub use dng::{
-    DngCompression, DngEndianness, DngImage, DngMetadata, DngWriteOptions, decode_and_develop_dng,
-    decode_dng, decode_dng_roi_source, decode_dng_source, encode_dng, encode_dng_simple,
-    looks_like_dng, preflight_dng_source,
+    DngAnyImage, DngBandExecutors, DngCompression, DngEndianness, DngFloatMosaic, DngImage,
+    DngLinearBuffer, DngLinearSamples, DngMetadata, DngPayload, DngSampleFormat, DngWriteOptions,
+    MAX_MASKED_AREAS, decode_and_develop_dng, decode_dng, decode_dng_any, decode_dng_any_source,
+    decode_dng_any_source_with_bands, decode_dng_any_source_with_simd, decode_dng_any_with_simd,
+    decode_dng_roi_source, decode_dng_source, decode_dng_source_with_bands,
+    decode_dng_source_with_simd, decode_dng_with_simd, encode_dng, encode_dng_payload,
+    encode_dng_simple, encode_dng_with_budget, looks_like_dng, preflight_dng_source,
 };
 pub use dng_opcodes::{
     DngOpcode, DngOpcodeLists, GainMapOpcode, MAX_GAIN_MAP_ENTRIES, MAX_MAP_POLY_DEGREE,
     MAX_MAP_TABLE_ENTRIES, MAX_OPCODE_LIST_BYTES, MAX_OPCODES_PER_LIST,
     MAX_SUPPORTED_OPCODE_VERSION, OpcodeAreaSpec, OpcodeEntry, OpcodeFlags, OpcodeImage,
     OpcodeList, OpcodePolicy, apply_opcode_list, apply_opcode_list_raw_u16,
-    apply_opcode_list_rgba_f32, encode_opcode_list, parse_opcode_list, validate_opcode_list_header,
+    apply_opcode_list_rgba_f32, apply_opcode_list_with_simd, encode_opcode_list, parse_opcode_list,
+    validate_opcode_list_header,
 };
 pub use formats::{
     CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, RawBandExecutor,
-    RawBandTask, arw_to_dng, arw_to_dng_with_options, decode_camera_raw,
-    decode_camera_raw_roi_source, decode_camera_raw_source, decode_camera_raw_source_with_bands,
-    decode_camera_raw_source_with_simd, decode_camera_raw_with_simd, has_non_tiff_camera_raw_magic,
-    looks_like_camera_raw, may_be_camera_raw_prefix, preflight_camera_raw_prefix,
-    preflight_camera_raw_source, raw_mosaic_to_dng, raw_to_dng_with_options, sniff_camera_raw,
+    RawBandTask, RawF32BandExecutor, RawF32BandTask, arw_to_dng, arw_to_dng_with_options,
+    decode_camera_raw, decode_camera_raw_roi_source, decode_camera_raw_source,
+    decode_camera_raw_source_with_bands, decode_camera_raw_source_with_simd,
+    decode_camera_raw_with_simd, has_non_tiff_camera_raw_magic, looks_like_camera_raw,
+    may_be_camera_raw_prefix, preflight_camera_raw_prefix, preflight_camera_raw_source,
+    raw_mosaic_to_dng, raw_to_dng_with_options, sniff_camera_raw,
 };
 pub use smartraw::{
     HighlightRecoveryMode, HighlightRecoveryParams, RawDenoiseParams, RawToneMap, SmartRawOptions,

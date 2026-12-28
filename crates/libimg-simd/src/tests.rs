@@ -3016,3 +3016,177 @@ fn aarch64_fp16_dotprod_and_neon_tiers_match_scalar_bit_exact() {
         }
     }
 }
+
+#[test]
+fn tiff_horizontal_and_fp_predictors_match_scalar_bit_exact() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next_u8 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 24) as u8
+    };
+
+    // Horizontal Predictor=2 across bps, strides, lengths (incl. trailing partial bytes),
+    // and intentionally misaligned (+1 byte) slice starts.
+    for bps in [0usize, 1, 2, 3, 4, 8] {
+        for stride in [0usize, 1, 2, 3, 4, 5, 6, 8, 17, 100] {
+            for len in [
+                0usize, 1, 2, 3, 7, 12, 15, 16, 17, 24, 31, 32, 33, 47, 64, 97, 195,
+            ] {
+                let mut base = vec![0u8; len + 1];
+                for b in &mut base {
+                    *b = next_u8();
+                }
+                let mut got_p = base.clone();
+                let mut exp_p = base.clone();
+                crate::tiff_predict_horizontal_row(&mut got_p[1..], bps, stride);
+                scalar::tiff_predict_horizontal_row(&mut exp_p[1..], bps, stride);
+                assert_eq!(got_p, exp_p, "pred h bps={bps} stride={stride} len={len}");
+
+                let mut got_u = got_p.clone();
+                let mut exp_u = exp_p.clone();
+                crate::tiff_unpredict_horizontal_row(&mut got_u[1..], bps, stride);
+                scalar::tiff_unpredict_horizontal_row(&mut exp_u[1..], bps, stride);
+                assert_eq!(got_u, exp_u, "unpred h bps={bps} stride={stride} len={len}");
+                assert_eq!(got_u, base, "rt h bps={bps} stride={stride} len={len}");
+            }
+        }
+    }
+
+    // Floating-point Predictor=3 across bps (2/3/4 + invalid), strides, and sample counts.
+    for bps in [1usize, 2, 3, 4, 5] {
+        for stride in [0usize, 1, 2, 3, 4, 5, 8, 40] {
+            for samples in [0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 48, 65, 131] {
+                let len = samples * bps;
+                let mut base = vec![0u8; len + 1];
+                for b in &mut base {
+                    *b = next_u8();
+                }
+                let mut s_got = vec![0u8; len + 1];
+                let mut s_exp = vec![0u8; len + 1];
+
+                let mut got_p = base.clone();
+                let mut exp_p = base.clone();
+                crate::tiff_predict_fp_row(&mut got_p[1..], &mut s_got[1..], bps, stride);
+                scalar::tiff_predict_fp_row(&mut exp_p[1..], &mut s_exp[1..], bps, stride);
+                assert_eq!(
+                    got_p, exp_p,
+                    "pred fp bps={bps} stride={stride} samples={samples}"
+                );
+
+                let mut got_u = got_p.clone();
+                let mut exp_u = exp_p.clone();
+                crate::tiff_unpredict_fp_row(&mut got_u[1..], &mut s_got[1..], bps, stride);
+                scalar::tiff_unpredict_fp_row(&mut exp_u[1..], &mut s_exp[1..], bps, stride);
+                assert_eq!(
+                    got_u, exp_u,
+                    "unpred fp bps={bps} stride={stride} samples={samples}"
+                );
+                assert_eq!(
+                    got_u, base,
+                    "rt fp bps={bps} stride={stride} samples={samples}"
+                );
+            }
+        }
+    }
+
+    // Short scratch and non-multiple row lengths are strict no-ops.
+    let orig = [1u8, 2, 3, 4, 5, 6, 7];
+    let mut row = orig;
+    let mut short = [0u8; 6];
+    crate::tiff_unpredict_fp_row(&mut row[..6], &mut short[..5], 2, 1);
+    crate::tiff_predict_fp_row(&mut row[..6], &mut short[..5], 2, 1);
+    crate::tiff_unpredict_fp_row(&mut row, &mut [0u8; 7], 4, 1);
+    crate::tiff_predict_fp_row(&mut row, &mut [0u8; 7], 3, 1);
+    assert_eq!(row, orig);
+}
+
+#[test]
+fn dng_vignette_and_gain_map_match_scalar_bit_exact() {
+    let specials = [
+        0.0_f32,
+        -0.0,
+        -1.5,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        0.25,
+        0.731_25,
+        1.0,
+        5.0e5,
+        2.0e6,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x7f80_0001),
+    ];
+    let coeff_sets = [
+        [0.42, -0.18, 0.09, -0.02, 0.005],
+        [-2.5, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 1.0e308],
+        [0.0, 0.0, 0.0, 0.0, -1.0e308],
+        [1.0e308, -1.0e308, 0.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0, 0.0],
+    ];
+    for planes in [0usize, 1, 2, 3, 4] {
+        for n in [0usize, 1, 3, 4, 5, 11, 16, 29] {
+            let mut dx2: Vec<f64> = (0..n).map(|i| (i as f64) * 0.073_125).collect();
+            if n > 6 {
+                dx2[5] = 2.0;
+                dx2[6] = f64::NAN;
+            }
+            for coeffs in &coeff_sets {
+                let row_len = n * planes.max(1) + 1;
+                let base: Vec<f32> = (0..row_len)
+                    .map(|i| specials[(i * 7 + n) % specials.len()])
+                    .collect();
+                let mut got = base.clone();
+                let mut exp = base.clone();
+                crate::dng_fix_vignette_radial_row_f32(&mut got, &dx2, 0.13, coeffs, planes, 1.0e6);
+                scalar::dng_fix_vignette_radial_row_f32(
+                    &mut exp, &dx2, 0.13, coeffs, planes, 1.0e6,
+                );
+                let gb: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                let eb: Vec<u32> = exp.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(gb, eb, "vignette planes={planes} n={n} coeffs={coeffs:?}");
+            }
+        }
+    }
+
+    // GainMap span: check bit-exactness and untouched intervening lanes (including NaN/-0.0).
+    let param_sets = [
+        [1.05_f32, 0.37, 1.21, -0.19, 0.4375, 1.0e6],
+        [0.0, 0.0, 0.0, 0.0, 0.5, 1.0e6],
+        [1.0e4, 5.0e4, 2.0e4, 1.0e4, 0.75, 1.0e6],
+        [1.0, 0.5, 1.0, 0.5, 0.25, f32::NAN],
+        [1.0, 0.5, 1.0, 0.5, 0.25, -1.0],
+    ];
+    for stride in [0usize, 1, 2, 3, 4, 6] {
+        for n in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 25] {
+            let fx: Vec<f32> = (0..n).map(|i| (i as f32) / (n.max(1) as f32)).collect();
+            for extra in [0usize, 1, 2] {
+                let row_len = if n == 0 || stride == 0 {
+                    extra
+                } else {
+                    (n - 1) * stride + 1 + extra
+                };
+                let base: Vec<f32> = (0..row_len)
+                    .map(|i| specials[(i * 5 + stride + n) % specials.len()])
+                    .collect();
+                for params in &param_sets {
+                    let mut got = base.clone();
+                    let mut exp = base.clone();
+                    crate::dng_gain_map_span_f32(&mut got, &fx, params, stride);
+                    scalar::dng_gain_map_span_f32(&mut exp, &fx, params, stride);
+                    let gb: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                    let eb: Vec<u32> = exp.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(
+                        gb, eb,
+                        "gain_map stride={stride} n={n} extra={extra} params={params:?}"
+                    );
+                }
+            }
+        }
+    }
+}

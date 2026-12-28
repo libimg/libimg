@@ -59,6 +59,7 @@ fn make_meta(w: u32, h: u32, bits: u8, endianness: DngEndianness) -> DngMetadata
         endianness,
         has_subifds: false,
         is_bigtiff: false,
+        ..DngMetadata::default()
     }
 }
 

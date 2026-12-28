@@ -4,20 +4,33 @@ use libimg_core::{
     BitDepth, BudgetKind, CfaPattern, DecodeCapabilities, ImageSpec, ImgError, ImgResult,
     IoErrorKind, ResourceBudget, SeekTier,
 };
+use libimg_io::container::{
+    TiffPredictor, TiffPredictorLayout, decode_tiff_float_samples, encode_tiff_float_samples,
+    tiff_predict_and_fix_endian, tiff_predict_horizontal_u16_row, tiff_unpredict_and_fix_endian,
+    tiff_unpredict_horizontal_u16_row,
+};
+#[cfg(feature = "simd")]
+use libimg_io::container::{tiff_swap_endian_if_needed, validate_tiff_predictor_buf};
 use libimg_io::deflate::{CompressionLevel, DeflateError, compress_zlib, decompress_zlib_into};
 use libimg_io::{ByteSource, CycleGuard, MeteredSource, SafeCursor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::dcp::{DcpSeed, DngCameraProfile, read_dcp_from_ifds};
+use crate::dcp::{
+    DcpSeed, DngCameraProfile, ProfileToneCurve, TAG_PROFILE_TONE_CURVE, read_dcp_from_ifds,
+    read_optional_tone_curve,
+};
 use crate::demosaic::{
-    DevelopParams, PreparedBayerDevelop, StreamingBayerDeveloper, can_stream_bayer,
+    DevelopParams, DngDevelopExtras, PreparedBayerDevelop, StreamingBayerDeveloper,
+    can_stream_bayer, develop_cfa_f32_with_opcodes, develop_linear_with_opcodes,
     develop_raw_with_opcodes, linear_srgb_rgba_f32_spec, streaming_bayer_scratch_bytes,
 };
 use crate::dng_opcodes::{
-    DngOpcodeLists, MAX_OPCODE_LIST_BYTES, OpcodeList, OpcodePolicy, apply_opcode_list_raw_u16,
-    parse_opcode_list, validate_opcode_list_header,
+    DngOpcodeLists, MAX_OPCODE_LIST_BYTES, OpcodeImage, OpcodeList, OpcodePolicy, RawU16OpcodeSpec,
+    apply_opcode_list_raw_u16_planes, apply_opcode_list_with_simd, parse_opcode_list,
+    validate_opcode_list_header,
 };
+use crate::formats::{RawBandExecutor, RawF32BandExecutor};
 use crate::unpack::{
     RawMosaicBuffer, shift_bayer_pattern, try_alloc_vec_cap, try_alloc_vec_filled,
     unpack_row_10_be_into, unpack_row_12_be_into_with_simd, unpack_row_14_be_into,
@@ -70,6 +83,7 @@ const TAG_PHOTOMETRIC: u16 = 262;
 const TAG_MAKE: u16 = 271;
 const TAG_MODEL: u16 = 272;
 const TAG_STRIP_OFFSETS: u16 = 273;
+const TAG_ORIENTATION: u16 = 274;
 const TAG_SAMPLES_PER_PIXEL: u16 = 277;
 const TAG_ROWS_PER_STRIP: u16 = 278;
 const TAG_STRIP_BYTE_COUNTS: u16 = 279;
@@ -80,6 +94,7 @@ const TAG_TILE_LENGTH: u16 = 323;
 const TAG_TILE_OFFSETS: u16 = 324;
 const TAG_TILE_BYTE_COUNTS: u16 = 325;
 const TAG_SUB_IFDS: u16 = 330;
+const TAG_SAMPLE_FORMAT: u16 = 339;
 const TAG_CFA_REPEAT_DIM: u16 = 33421;
 const TAG_CFA_PATTERN: u16 = 33422;
 const TAG_DNG_VERSION: u16 = 50706;
@@ -88,16 +103,24 @@ const TAG_UNIQUE_CAMERA_MODEL: u16 = 50708;
 const TAG_BLACK_LEVEL_REPEAT_DIM: u16 = 50713;
 const TAG_BLACK_LEVEL: u16 = 50714;
 const TAG_WHITE_LEVEL: u16 = 50717;
+const TAG_DEFAULT_CROP_ORIGIN: u16 = 50719;
+const TAG_DEFAULT_CROP_SIZE: u16 = 50720;
 const TAG_COLOR_MATRIX_1: u16 = 50721;
 const TAG_AS_SHOT_NEUTRAL: u16 = 50728;
+const TAG_AS_SHOT_WHITE_XY: u16 = 50729;
 const TAG_CALIBRATION_ILLUMINANT_1: u16 = 50778;
 const TAG_ACTIVE_AREA: u16 = 50829;
+const TAG_MASKED_AREAS: u16 = 50830;
 const TAG_OPCODE_LIST_1: u16 = 51008;
 const TAG_OPCODE_LIST_2: u16 = 51009;
 const TAG_OPCODE_LIST_3: u16 = 51022;
 
 const PHOTOMETRIC_BLACK_IS_ZERO: u16 = 1;
 const PHOTOMETRIC_CFA: u16 = 32803;
+const PHOTOMETRIC_LINEAR_RAW: u16 = 34892;
+
+/// Maximum number of optical-black rectangles accepted in DNG `MaskedAreas` (`50830`).
+pub const MAX_MASKED_AREAS: usize = 256;
 
 // TIFF Field Types
 const TYPE_BYTE: u16 = 1;
@@ -107,6 +130,7 @@ const TYPE_LONG: u16 = 4;
 const TYPE_RATIONAL: u16 = 5;
 const TYPE_UNDEFINED: u16 = 7;
 const TYPE_SRATIONAL: u16 = 10;
+const TYPE_FLOAT: u16 = 11;
 const TYPE_IFD: u16 = 13;
 const TYPE_LONG8: u16 = 16;
 const TYPE_IFD8: u16 = 18;
@@ -152,6 +176,65 @@ impl DngCompression {
     }
 }
 
+/// Supported TIFF/DNG `SampleFormat` tag (`339`) values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DngSampleFormat {
+    /// `SampleFormat = 1`: unsigned integer (`8..=16` bits per sample).
+    #[default]
+    Uint,
+    /// `SampleFormat = 3`: IEEE floating point (`16`, `24`, or `32` bits per sample).
+    IeeeFloat,
+}
+
+impl DngSampleFormat {
+    /// Return the numeric TIFF `SampleFormat` tag code (`1` or `3`).
+    #[inline]
+    pub const fn tiff_code(self) -> u16 {
+        match self {
+            Self::Uint => 1,
+            Self::IeeeFloat => 3,
+        }
+    }
+
+    /// Parse a TIFF `SampleFormat` tag code.
+    pub fn from_tiff_code(code: u64) -> ImgResult<Self> {
+        match code {
+            1 => Ok(Self::Uint),
+            3 => Ok(Self::IeeeFloat),
+            other => Err(ImgError::unsupported(
+                format!("unsupported DNG SampleFormat tag {other}"),
+                None,
+            )),
+        }
+    }
+
+    #[inline]
+    const fn is_uint(&self) -> bool {
+        matches!(self, Self::Uint)
+    }
+
+    #[inline]
+    const fn decoded_sample_bytes(self) -> u64 {
+        match self {
+            Self::Uint => 2,
+            Self::IeeeFloat => 4,
+        }
+    }
+}
+
+const fn default_spp() -> u16 {
+    1
+}
+
+const fn is_one_u16(v: &u16) -> bool {
+    *v == 1
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Metadata extracted from or authored into a DNG container.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DngMetadata {
@@ -163,7 +246,29 @@ pub struct DngMetadata {
     pub width: u32,
     pub height: u32,
     pub active_area: Option<[u32; 4]>,
+    /// Optional non-overlapping optical-black rectangles `[top, left, bottom, right]` in full raw
+    /// image coordinates outside `active_area` (DNG `MaskedAreas`, tag `50830`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_areas: Vec<[u32; 4]>,
+    /// Optional validated default crop rectangle `[x, y, width, height]` relative to
+    /// [`Self::active_area`] (or the full image when `active_area` is `None`), from
+    /// `DefaultCropOrigin` (`50719`) and `DefaultCropSize` (`50720`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_crop: Option<[u32; 4]>,
+    /// Optional TIFF/EXIF `Orientation` tag (`274`) value in `1..=8`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<u16>,
+    /// Bayer CFA arrangement (unused placeholder [`CfaPattern::Rggb`] when `is_linear_raw` is `true`).
     pub cfa_pattern: CfaPattern,
+    /// `true` for `PhotometricInterpretation = 34892` (`LinearRaw`, 1-ch mono or 3-ch RGB).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_linear_raw: bool,
+    /// Samples per pixel (`1` for Bayer CFA or mono `LinearRaw`, `3` for RGB `LinearRaw`).
+    #[serde(default = "default_spp", skip_serializing_if = "is_one_u16")]
+    pub samples_per_pixel: u16,
+    /// Sample representation (`SampleFormat`, tag `339`; default `Uint`).
+    #[serde(default, skip_serializing_if = "DngSampleFormat::is_uint")]
+    pub sample_format: DngSampleFormat,
     pub bit_depth: BitDepth,
     pub compression: DngCompression,
     pub predictor: u16,
@@ -174,11 +279,17 @@ pub struct DngMetadata {
     pub black_level: Option<[f32; 4]>,
     pub white_level: Option<[f32; 4]>,
     pub as_shot_neutral: Option<[f32; 3]>,
+    /// Optional CIE `(x, y)` white-point chromaticity (`AsShotWhiteXY`, tag `50729`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_shot_white_xy: Option<[f32; 2]>,
     pub calibration_illuminant1: Option<u16>,
     pub color_matrix_1: Option<[[f32; 3]; 3]>,
+    /// Optional 1D `ProfileToneCurve` (`50940`) parsed from IFD0 or the raw IFD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_tone_curve: Option<ProfileToneCurve>,
     /// Optional dual-illuminant / extended DNG camera profile parsed from IFD tags
     /// (`ColorMatrix2`, `CameraCalibration1/2`, `ForwardMatrix1/2`, `BaselineExposure`,
-    /// `ProfileHueSatMap*`, `ProfileLookTable*`).
+    /// `ProfileHueSatMap*`, `ProfileToneCurve`, `ProfileLookTable*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_profile: Option<Box<DngCameraProfile>>,
     /// Parsed DNG `OpcodeList1`/`OpcodeList2`/`OpcodeList3` tags (`51008`/`51009`/`51022`).
@@ -189,38 +300,124 @@ pub struct DngMetadata {
     pub is_bigtiff: bool,
 }
 
+impl Default for DngMetadata {
+    fn default() -> Self {
+        Self {
+            dng_version: [1, 4, 0, 0],
+            dng_backward_version: [1, 4, 0, 0],
+            make: None,
+            model: None,
+            unique_camera_model: None,
+            width: 0,
+            height: 0,
+            active_area: None,
+            masked_areas: Vec::new(),
+            default_crop: None,
+            orientation: None,
+            cfa_pattern: CfaPattern::Rggb,
+            is_linear_raw: false,
+            samples_per_pixel: 1,
+            sample_format: DngSampleFormat::Uint,
+            bit_depth: BitDepth::B16,
+            compression: DngCompression::Uncompressed,
+            predictor: 1,
+            is_tiled: false,
+            tile_width: None,
+            tile_height: None,
+            rows_per_strip: None,
+            black_level: None,
+            white_level: None,
+            as_shot_neutral: None,
+            as_shot_white_xy: None,
+            calibration_illuminant1: None,
+            color_matrix_1: None,
+            profile_tone_curve: None,
+            camera_profile: None,
+            opcode_lists: DngOpcodeLists::default(),
+            endianness: DngEndianness::Little,
+            has_subifds: false,
+            is_bigtiff: false,
+        }
+    }
+}
+
 impl DngMetadata {
     /// Construct minimal valid DNG metadata from an existing [`RawMosaicBuffer`].
     pub fn from_mosaic(mosaic: &RawMosaicBuffer) -> ImgResult<Self> {
         let pattern = mosaic.pattern()?;
         let max_val = ((1u32 << mosaic.bit_depth().bits().min(16)) - 1) as f32;
         Ok(Self {
-            dng_version: [1, 4, 0, 0],
-            dng_backward_version: [1, 4, 0, 0],
             make: Some("Generic".to_owned()),
             model: Some("DNG Bayer".to_owned()),
             unique_camera_model: Some("Generic DNG Bayer".to_owned()),
             width: mosaic.width(),
             height: mosaic.height(),
-            active_area: None,
             cfa_pattern: pattern,
             bit_depth: mosaic.bit_depth(),
-            compression: DngCompression::Uncompressed,
-            predictor: 1,
-            is_tiled: false,
-            tile_width: None,
-            tile_height: None,
             rows_per_strip: Some(mosaic.height()),
             black_level: Some([0.0; 4]),
             white_level: Some([max_val; 4]),
             as_shot_neutral: Some([1.0, 1.0, 1.0]),
             calibration_illuminant1: Some(21),
             color_matrix_1: Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
-            camera_profile: None,
-            opcode_lists: DngOpcodeLists::default(),
-            endianness: DngEndianness::Little,
-            has_subifds: false,
-            is_bigtiff: false,
+            ..Self::default()
+        })
+    }
+
+    /// Construct minimal valid DNG 1.4 metadata from a floating-point [`DngFloatMosaic`].
+    pub fn from_float_mosaic(mosaic: &DngFloatMosaic) -> ImgResult<Self> {
+        validate_bayer_pattern(mosaic.pattern)?;
+        Ok(Self {
+            make: Some("Generic".to_owned()),
+            model: Some("DNG Float Bayer".to_owned()),
+            unique_camera_model: Some("Generic DNG Float Bayer".to_owned()),
+            width: mosaic.width,
+            height: mosaic.height,
+            cfa_pattern: mosaic.pattern,
+            sample_format: DngSampleFormat::IeeeFloat,
+            bit_depth: mosaic.bit_depth,
+            rows_per_strip: Some(mosaic.height),
+            black_level: Some([0.0; 4]),
+            white_level: Some([1.0; 4]),
+            as_shot_neutral: Some([1.0, 1.0, 1.0]),
+            calibration_illuminant1: Some(21),
+            color_matrix_1: Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            ..Self::default()
+        })
+    }
+
+    /// Construct minimal valid DNG 1.4 metadata from a [`DngLinearBuffer`].
+    pub fn from_linear(linear: &DngLinearBuffer) -> ImgResult<Self> {
+        if !matches!(linear.channels, 1 | 3) {
+            return Err(ImgError::unsupported(
+                format!(
+                    "LinearRaw DNG requires 1 or 3 channels, got {}",
+                    linear.channels
+                ),
+                None,
+            ));
+        }
+        let max_val = match linear.sample_format {
+            DngSampleFormat::IeeeFloat => 1.0,
+            DngSampleFormat::Uint => ((1u32 << linear.bit_depth.bits().min(16)) - 1) as f32,
+        };
+        Ok(Self {
+            make: Some("Generic".to_owned()),
+            model: Some("DNG LinearRaw".to_owned()),
+            unique_camera_model: Some("Generic DNG LinearRaw".to_owned()),
+            width: linear.width,
+            height: linear.height,
+            is_linear_raw: true,
+            samples_per_pixel: linear.channels,
+            sample_format: linear.sample_format,
+            bit_depth: linear.bit_depth,
+            rows_per_strip: Some(linear.height),
+            black_level: Some([0.0; 4]),
+            white_level: Some([max_val; 4]),
+            as_shot_neutral: Some([1.0, 1.0, 1.0]),
+            calibration_illuminant1: Some(21),
+            color_matrix_1: Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            ..Self::default()
         })
     }
 }
@@ -232,12 +429,80 @@ pub struct DngImage {
     pub mosaic: RawMosaicBuffer,
 }
 
+/// Decoded or authored floating-point (`SampleFormat = 3`, `16`/`24`/`32`-bit) Bayer CFA mosaic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DngFloatMosaic {
+    pub width: u32,
+    pub height: u32,
+    pub pattern: CfaPattern,
+    /// Wire bit depth (`16`, `24`, or `32`).
+    pub bit_depth: BitDepth,
+    pub capabilities: DecodeCapabilities,
+    /// Row-major `f32` samples (`width * height`).
+    pub samples: Vec<f32>,
+}
+
+/// Interleaved sample storage for a [`DngLinearBuffer`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DngLinearSamples {
+    /// Unsigned integer samples (`8..=16` bits stored in `u16`).
+    U16(Vec<u16>),
+    /// IEEE floating-point samples (`16`/`24`/`32` bits decoded to `f32`).
+    F32(Vec<f32>),
+}
+
+/// Decoded or authored `LinearRaw` (`PhotometricInterpretation = 34892`) buffer
+/// (`1`-channel monochrome or `3`-channel interleaved RGB).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DngLinearBuffer {
+    pub width: u32,
+    pub height: u32,
+    /// Channel count (`1` or `3`).
+    pub channels: u16,
+    /// Wire bit depth (`8..=16` for `Uint`, `16`/`24`/`32` for `IeeeFloat`).
+    pub bit_depth: BitDepth,
+    pub sample_format: DngSampleFormat,
+    pub capabilities: DecodeCapabilities,
+    pub samples: DngLinearSamples,
+}
+
+/// Unified DNG pixel payload supporting integer CFA, floating-point CFA, and `LinearRaw`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DngPayload {
+    /// Unsigned integer (`8..=16`-bit) Bayer CFA mosaic.
+    CfaU16(RawMosaicBuffer),
+    /// Floating-point (`16`/`24`/`32`-bit) Bayer CFA mosaic.
+    CfaF32(DngFloatMosaic),
+    /// `LinearRaw` (`34892`) 1-channel monochrome or 3-channel RGB buffer.
+    Linear(DngLinearBuffer),
+}
+
+/// Decoded DNG container supporting integer CFA, floating-point CFA, and `LinearRaw`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DngAnyImage {
+    pub metadata: DngMetadata,
+    pub payload: DngPayload,
+    /// Optional per-phase (CFA) or per-channel (`LinearRaw`) optical-black mean computed from
+    /// `MaskedAreas` (`50830`) before cropping to `ActiveArea`.
+    pub masked_black_level: Option<[f32; 4]>,
+}
+
+/// Optional parallel band dispatchers for [`decode_dng_any_source_with_bands`].
+#[derive(Clone, Copy, Default)]
+pub struct DngBandExecutors<'a> {
+    /// Dispatcher for integer (`u16`) DNG tile/strip bands.
+    pub u16_exec: Option<&'a RawBandExecutor<'a>>,
+    /// Dispatcher for floating-point (`f32`) DNG tile/strip bands.
+    pub f32_exec: Option<&'a RawF32BandExecutor<'a>>,
+}
+
 /// Configuration for encoding a DNG 1.4/1.7 container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DngWriteOptions {
     pub endianness: DngEndianness,
     pub compression: DngCompression,
-    /// TIFF horizontal differencing predictor (`1` = none, `2` = horizontal diff for Deflate).
+    /// TIFF predictor for Deflate (`1` = none, `2` = horizontal diff, `3` = floating-point
+    /// byte-plane diff for `SampleFormat = 3` `16`/`24`/`32`-bit float).
     pub tiff_predictor: u16,
     /// ITU-T.81 lossless JPEG predictor selection (`1..=7`).
     pub ljpeg_predictor: u8,
@@ -384,7 +649,10 @@ pub fn looks_like_dng(src: &[u8]) -> bool {
                     TYPE_LONG => Some(u64::from(read_u32_from(&val_slice[..4], big_endian))),
                     _ => None,
                 };
-                if photo == Some(u64::from(PHOTOMETRIC_CFA)) {
+                if matches!(
+                    photo,
+                    Some(p) if p == u64::from(PHOTOMETRIC_CFA) || p == u64::from(PHOTOMETRIC_LINEAR_RAW)
+                ) {
                     return true;
                 }
             } else if tag == TAG_SUB_IFDS
@@ -446,110 +714,634 @@ pub fn preflight_dng_source<S: ByteSource + ?Sized>(
     Ok(plan.metadata)
 }
 
-/// Decode a complete DNG CFA mosaic from a [`ByteSource`] using range reads and preflight checks.
-pub fn decode_dng_source<S: ByteSource + ?Sized>(
-    source: &S,
-    budget: &ResourceBudget,
-) -> ImgResult<DngImage> {
-    budget.validate()?;
-    let metered = MeteredSource::with_budget(RefByteSource(source), budget.clone());
-    let plan = inspect_dng_source(&metered, budget)?;
-    let raw_w = plan.metadata.width;
-    let raw_h = plan.metadata.height;
-    let pattern = plan.metadata.cfa_pattern;
-    let bit_depth = plan.metadata.bit_depth;
+fn require_uint_cfa(meta: &DngMetadata) -> ImgResult<()> {
+    if meta.is_linear_raw {
+        return Err(ImgError::unsupported(
+            "LinearRaw DNG (PhotometricInterpretation=34892) requires decode_dng_any or decode_and_develop_dng",
+            None,
+        ));
+    }
+    if meta.sample_format != DngSampleFormat::Uint {
+        return Err(ImgError::unsupported(
+            "floating-point DNG (SampleFormat=3) requires decode_dng_any or decode_and_develop_dng",
+            None,
+        ));
+    }
+    Ok(())
+}
 
-    let raw_px = u64::from(raw_w)
-        .checked_mul(u64::from(raw_h))
+fn dng_raw_alloc_counts(meta: &DngMetadata) -> ImgResult<(usize, u64)> {
+    let raw_px = u64::from(meta.width)
+        .checked_mul(u64::from(meta.height))
         .ok_or_else(|| {
             ImgError::overflow(
                 "dng_raw_pixels",
-                Some(u64::from(raw_w)),
-                Some(u64::from(raw_h)),
+                Some(u64::from(meta.width)),
+                Some(u64::from(meta.height)),
             )
         })?;
-    let raw_bytes = raw_px
-        .checked_mul(2)
-        .ok_or_else(|| ImgError::overflow("dng_raw_bytes", Some(raw_px), Some(2)))?;
-    budget.check_alloc_bytes(raw_bytes)?;
-
-    let raw_px_usize = usize::try_from(raw_px)
-        .map_err(|_| ImgError::overflow("dng_raw_px_usize", Some(raw_px), None))?;
-    let mut raw_samples = try_alloc_vec_filled(raw_px_usize, 0u16, budget)?;
-
-    let mask = u16::MAX >> (16 - bit_depth.bits().min(16));
-    let chunk_budget = ResourceBudget {
-        max_live_bytes: budget.max_live_bytes.saturating_sub(raw_bytes),
-        ..budget.clone()
-    };
-
-    for chunk in &plan.chunks {
-        let compressed = read_chunk_bytes(&metered, chunk.offset, chunk.byte_count, &chunk_budget)?;
-        decode_chunk_into_mosaic(
-            &compressed,
-            chunk,
-            &plan,
-            mask,
-            &mut raw_samples,
-            &chunk_budget,
-        )?;
-    }
-
-    finalize_dng_image(plan, pattern, bit_depth, raw_samples)
+    let spp = u64::from(meta.samples_per_pixel);
+    let total_samples = raw_px
+        .checked_mul(spp)
+        .ok_or_else(|| ImgError::overflow("dng_raw_samples", Some(raw_px), Some(spp)))?;
+    let elem_bytes = meta.sample_format.decoded_sample_bytes();
+    let raw_bytes = total_samples.checked_mul(elem_bytes).ok_or_else(|| {
+        ImgError::overflow("dng_raw_bytes", Some(total_samples), Some(elem_bytes))
+    })?;
+    let count = usize::try_from(total_samples)
+        .map_err(|_| ImgError::overflow("dng_raw_px_usize", Some(total_samples), None))?;
+    Ok((count, raw_bytes))
 }
 
-fn decode_chunk_into_mosaic(
-    compressed: &[u8],
-    chunk: &ChunkDescriptor,
+fn chunk_decode_spec(
     plan: &DngInspectionPlan,
-    mask: u16,
-    raw_samples: &mut [u16],
-    chunk_budget: &ResourceBudget,
-) -> ImgResult<()> {
-    let raw_w = plan.metadata.width;
-    let raw_h = plan.metadata.height;
-    let raw_w_usize = raw_w as usize;
-    let spec = ChunkDecodeSpec {
+    chunk: &ChunkDescriptor,
+    simd_enabled: bool,
+) -> ChunkDecodeSpec {
+    ChunkDecodeSpec {
         chunk_w: chunk.pixel_width,
         chunk_h: chunk.pixel_height,
+        spp: plan.metadata.samples_per_pixel,
         bits: plan.metadata.bit_depth.bits(),
         compression: plan.metadata.compression,
         predictor: plan.metadata.predictor,
         big_endian: plan.big_endian,
         total_image_raw_bytes: plan.total_image_raw_bytes,
+        simd_enabled,
+    }
+}
+
+fn chunk_scratch_estimate(
+    plan: &DngInspectionPlan,
+    chunk: &ChunkDescriptor,
+    include_tile_buf: bool,
+    include_compressed_copy: bool,
+) -> u64 {
+    let spp = u64::from(plan.metadata.samples_per_pixel);
+    let bits = plan.metadata.bit_depth.bits();
+    let elem_bytes = plan.metadata.sample_format.decoded_sample_bytes();
+    let tile_buf = if include_tile_buf {
+        u64::from(chunk.pixel_width)
+            .saturating_mul(u64::from(chunk.pixel_height))
+            .saturating_mul(spp)
+            .saturating_mul(elem_bytes)
+    } else {
+        0
     };
+    let comp_copy = if include_compressed_copy {
+        chunk.byte_count
+    } else {
+        0
+    };
+    let codec_scratch = match plan.metadata.compression {
+        DngCompression::Uncompressed => 0,
+        DngCompression::Deflate => {
+            let packed = expected_packed_bytes_spp(
+                chunk.pixel_width,
+                chunk.pixel_height,
+                plan.metadata.samples_per_pixel,
+                bits,
+            )
+            .unwrap_or(u64::MAX);
+            let fp_row = if plan.metadata.predictor == 3 {
+                u64::from(chunk.pixel_width)
+                    .saturating_mul(spp)
+                    .saturating_mul(u64::from(bits / 8))
+            } else {
+                0
+            };
+            packed.saturating_add(fp_row)
+        }
+        DngCompression::LosslessJpeg => u64::from(chunk.pixel_width)
+            .saturating_mul(spp)
+            .saturating_mul(8),
+    };
+    comp_copy
+        .saturating_add(tile_buf)
+        .saturating_add(codec_scratch)
+}
+
+fn active_dng_workers(
+    has_exec: bool,
+    max_workers: usize,
+    items: usize,
+    avail_bytes: u64,
+    per_worker_scratch: u64,
+) -> usize {
+    if !has_exec || max_workers <= 1 || items <= 1 {
+        return 1;
+    }
+    let budget_cap = avail_bytes
+        .checked_div(per_worker_scratch)
+        .and_then(|q| usize::try_from(q.max(1)).ok())
+        .unwrap_or(max_workers);
+    max_workers.min(budget_cap).min(items).max(1)
+}
+
+fn split_dng_row_bands<'a, T>(
+    mut buf: &'a mut [T],
+    row_elems: usize,
+    heights: &[u32],
+) -> Vec<&'a mut [T]> {
+    let mut bands = Vec::with_capacity(heights.len());
+    for &h in heights {
+        let (head, tail) = buf.split_at_mut((h as usize) * row_elems);
+        bands.push(head);
+        buf = tail;
+    }
+    bands
+}
+
+fn blit_chunk_into_band<T: Copy>(
+    decoded: &[T],
+    chunk: &ChunkDescriptor,
+    raw_w: u32,
+    band_y0: u32,
+    band_h: u32,
+    spp: usize,
+    band: &mut [T],
+) {
+    let raw_w_usize = raw_w as usize;
+    let copy_w = (chunk.valid_width as usize).min(raw_w_usize.saturating_sub(chunk.dst_x as usize));
+    let rel_y = chunk.dst_y.saturating_sub(band_y0) as usize;
+    let copy_h = (chunk.valid_height as usize).min((band_h as usize).saturating_sub(rel_y));
+    let copy_elems = copy_w * spp;
+    let src_stride = (chunk.pixel_width as usize) * spp;
+    let dst_stride = raw_w_usize * spp;
+    let dst_x_off = (chunk.dst_x as usize) * spp;
+    for cy in 0..copy_h {
+        let src_off = cy * src_stride;
+        let dst_off = (rel_y + cy) * dst_stride + dst_x_off;
+        band[dst_off..dst_off + copy_elems]
+            .copy_from_slice(&decoded[src_off..src_off + copy_elems]);
+    }
+}
+
+type BandTask<'a, T> = dyn Fn(usize, &mut [T]) -> ImgResult<()> + Send + Sync + 'a;
+type BandExec<'a, T> = dyn Fn(&mut [&mut [T]], &BandTask<'_, T>) -> ImgResult<()> + Sync + 'a;
+
+#[derive(Clone, Copy)]
+struct DngGridExec<'a, T> {
+    max_workers: usize,
+    executor: Option<&'a BandExec<'a, T>>,
+}
+
+/// Decode all DNG strips or tiles from a [`ByteSource`] into a flat `Vec<T>`, dispatching
+/// disjoint row bands (or bounded single-row tile slots) in parallel when `source.is_seekable()`
+/// and `exec.executor` is provided.
+fn decode_dng_grid_source<T, S, F>(
+    source: &S,
+    plan: &DngInspectionPlan,
+    zero: T,
+    budget: &ResourceBudget,
+    exec: DngGridExec<'_, T>,
+    decode_into: F,
+) -> ImgResult<Vec<T>>
+where
+    T: Copy + Send + Sync,
+    S: ByteSource + ?Sized,
+    F: Fn(&[u8], &ChunkDescriptor, &mut [T], &ResourceBudget) -> ImgResult<()> + Sync,
+{
+    let (total_samples, raw_bytes) = dng_raw_alloc_counts(&plan.metadata)?;
+    budget.check_alloc_bytes(raw_bytes)?;
+    let mut raw_samples = try_alloc_vec_filled(total_samples, zero, budget)?;
+    let avail = budget.max_live_bytes.saturating_sub(raw_bytes);
+    let chunk_budget = ResourceBudget {
+        max_live_bytes: avail,
+        ..budget.clone()
+    };
+    let raw_w = plan.metadata.width;
+    let raw_h = plan.metadata.height;
+    let spp = usize::from(plan.metadata.samples_per_pixel);
+    let row_elems = (raw_w as usize) * spp;
+    let elem_bytes = core::mem::size_of::<T>() as u64;
+
+    if source.is_seekable()
+        && let Some(run) = exec.executor
+        && exec.max_workers > 1
+        && plan.chunks.len() > 1
+    {
+        if plan.metadata.is_tiled
+            && let (Some(tw), Some(th)) = (plan.metadata.tile_width, plan.metadata.tile_height)
+        {
+            let tiles_x = raw_w.div_ceil(tw) as usize;
+            let tiles_y = raw_h.div_ceil(th) as usize;
+            let tile_elems = (tw as usize)
+                .checked_mul(th as usize)
+                .and_then(|p| p.checked_mul(spp))
+                .ok_or_else(|| ImgError::overflow("dng_tile_elems", None, None))?;
+            let tile_bytes = (tile_elems as u64).saturating_mul(elem_bytes);
+            let max_scratch = plan
+                .chunks
+                .iter()
+                .map(|c| chunk_scratch_estimate(plan, c, true, true))
+                .max()
+                .unwrap_or(0);
+            let row_workers =
+                active_dng_workers(true, exec.max_workers, tiles_y, avail, max_scratch);
+            if row_workers > 1 {
+                let per_worker_limit = avail / (row_workers as u64);
+                let worker_budget = ResourceBudget {
+                    max_live_bytes: per_worker_limit,
+                    ..budget.clone()
+                };
+                let inner_budget = ResourceBudget {
+                    max_live_bytes: per_worker_limit.saturating_sub(tile_bytes),
+                    ..budget.clone()
+                };
+                let mut heights = Vec::with_capacity(tiles_y);
+                for ty in 0..tiles_y {
+                    let y0 = (ty as u32) * th;
+                    heights.push((raw_h - y0).min(th));
+                }
+                let mut bands = split_dng_row_bands(&mut raw_samples, row_elems, &heights);
+                let mut base = 0usize;
+                while base < bands.len() {
+                    let end = (base + row_workers).min(bands.len());
+                    run(&mut bands[base..end], &|i, band| {
+                        let ty = base + i;
+                        let y0 = (ty as u32) * th;
+                        let bh = heights[ty];
+                        let mut tile_buf = try_alloc_vec_filled(tile_elems, zero, &worker_budget)?;
+                        for tx in 0..tiles_x {
+                            let chunk = &plan.chunks[ty * tiles_x + tx];
+                            let comp = read_chunk_bytes(
+                                source,
+                                chunk.offset,
+                                chunk.byte_count,
+                                &inner_budget,
+                            )?;
+                            decode_into(&comp, chunk, &mut tile_buf, &inner_budget)?;
+                            blit_chunk_into_band(&tile_buf, chunk, raw_w, y0, bh, spp, band);
+                        }
+                        Ok(())
+                    })?;
+                    base = end;
+                }
+                return Ok(raw_samples);
+            }
+            if tiles_y == 1 {
+                let col_workers =
+                    active_dng_workers(true, exec.max_workers, tiles_x, avail, max_scratch);
+                if col_workers > 1 {
+                    let per_worker_limit = avail / (col_workers as u64);
+                    let worker_budget = ResourceBudget {
+                        max_live_bytes: per_worker_limit,
+                        ..budget.clone()
+                    };
+                    let inner_budget = ResourceBudget {
+                        max_live_bytes: per_worker_limit.saturating_sub(tile_bytes),
+                        ..budget.clone()
+                    };
+                    let mut slots = Vec::with_capacity(col_workers);
+                    for _ in 0..col_workers {
+                        slots.push(try_alloc_vec_filled(tile_elems, zero, &worker_budget)?);
+                    }
+                    let mut base = 0usize;
+                    while base < tiles_x {
+                        let batch = (tiles_x - base).min(col_workers);
+                        {
+                            let mut refs: Vec<&mut [T]> =
+                                slots[..batch].iter_mut().map(Vec::as_mut_slice).collect();
+                            run(&mut refs, &|i, slot| {
+                                let chunk = &plan.chunks[base + i];
+                                let comp = read_chunk_bytes(
+                                    source,
+                                    chunk.offset,
+                                    chunk.byte_count,
+                                    &inner_budget,
+                                )?;
+                                decode_into(&comp, chunk, slot, &inner_budget)
+                            })?;
+                        }
+                        for (i, slot) in slots[..batch].iter().enumerate() {
+                            let chunk = &plan.chunks[base + i];
+                            blit_chunk_into_band(
+                                slot,
+                                chunk,
+                                raw_w,
+                                0,
+                                raw_h,
+                                spp,
+                                &mut raw_samples,
+                            );
+                        }
+                        base += batch;
+                    }
+                    return Ok(raw_samples);
+                }
+            }
+        } else if has_contiguous_full_width_strips(plan) {
+            let max_scratch = plan
+                .chunks
+                .iter()
+                .map(|c| chunk_scratch_estimate(plan, c, false, true))
+                .max()
+                .unwrap_or(0);
+            let strip_workers = active_dng_workers(
+                true,
+                exec.max_workers,
+                plan.chunks.len(),
+                avail,
+                max_scratch,
+            );
+            if strip_workers > 1 {
+                let worker_budget = ResourceBudget {
+                    max_live_bytes: avail / (strip_workers as u64),
+                    ..budget.clone()
+                };
+                let heights: Vec<u32> = plan.chunks.iter().map(|c| c.pixel_height).collect();
+                let mut bands = split_dng_row_bands(&mut raw_samples, row_elems, &heights);
+                let mut base = 0usize;
+                while base < bands.len() {
+                    let end = (base + strip_workers).min(bands.len());
+                    run(&mut bands[base..end], &|i, band| {
+                        let chunk = &plan.chunks[base + i];
+                        let comp = read_chunk_bytes(
+                            source,
+                            chunk.offset,
+                            chunk.byte_count,
+                            &worker_budget,
+                        )?;
+                        decode_into(&comp, chunk, band, &worker_budget)
+                    })?;
+                    base = end;
+                }
+                return Ok(raw_samples);
+            }
+        }
+    }
+
+    let mut tile_buf: Vec<T> = Vec::new();
+    for chunk in &plan.chunks {
+        let compressed = read_chunk_bytes(source, chunk.offset, chunk.byte_count, &chunk_budget)?;
+        decode_one_chunk_to_grid(
+            &compressed,
+            chunk,
+            plan,
+            zero,
+            &mut raw_samples,
+            &mut tile_buf,
+            (&chunk_budget, &decode_into),
+        )?;
+    }
+    Ok(raw_samples)
+}
+
+fn decode_dng_grid_slice<T, F>(
+    src: &[u8],
+    plan: &DngInspectionPlan,
+    mut bytes_read: u64,
+    zero: T,
+    budget: &ResourceBudget,
+    decode_into: F,
+) -> ImgResult<Vec<T>>
+where
+    T: Copy,
+    F: Fn(&[u8], &ChunkDescriptor, &mut [T], &ResourceBudget) -> ImgResult<()>,
+{
+    let (total_samples, raw_bytes) = dng_raw_alloc_counts(&plan.metadata)?;
+    budget.check_alloc_bytes(raw_bytes)?;
+    let chunk_budget = ResourceBudget {
+        max_live_bytes: budget.max_live_bytes.saturating_sub(raw_bytes),
+        ..budget.clone()
+    };
+    let mut raw_samples = try_alloc_vec_filled(total_samples, zero, budget)?;
+    let mut tile_buf: Vec<T> = Vec::new();
+    for chunk in &plan.chunks {
+        let compressed = slice_chunk_bytes(
+            src,
+            chunk.offset,
+            chunk.byte_count,
+            &mut bytes_read,
+            &chunk_budget,
+        )?;
+        decode_one_chunk_to_grid(
+            compressed,
+            chunk,
+            plan,
+            zero,
+            &mut raw_samples,
+            &mut tile_buf,
+            (&chunk_budget, &decode_into),
+        )?;
+    }
+    Ok(raw_samples)
+}
+
+fn decode_one_chunk_to_grid<T, F>(
+    compressed: &[u8],
+    chunk: &ChunkDescriptor,
+    plan: &DngInspectionPlan,
+    zero: T,
+    raw_samples: &mut [T],
+    tile_buf: &mut Vec<T>,
+    ctx: (&ResourceBudget, &F),
+) -> ImgResult<()>
+where
+    T: Copy,
+    F: Fn(&[u8], &ChunkDescriptor, &mut [T], &ResourceBudget) -> ImgResult<()>,
+{
+    let (chunk_budget, decode_into) = ctx;
+    let raw_w = plan.metadata.width;
+    let raw_h = plan.metadata.height;
+    let spp = usize::from(plan.metadata.samples_per_pixel);
     let is_full_strip = chunk.dst_x == 0
         && chunk.pixel_width == raw_w
         && chunk.valid_width == raw_w
         && chunk.valid_height == chunk.pixel_height
         && chunk.dst_y.saturating_add(chunk.pixel_height) <= raw_h;
     if is_full_strip {
-        let start = (chunk.dst_y as usize) * raw_w_usize;
-        let len = (chunk.pixel_height as usize) * raw_w_usize;
-        let dst = &mut raw_samples[start..start + len];
-        return decode_chunk_samples_into(compressed, spec, mask, dst, chunk_budget);
+        let row_elems = (raw_w as usize) * spp;
+        let start = (chunk.dst_y as usize) * row_elems;
+        let len = (chunk.pixel_height as usize) * row_elems;
+        return decode_into(
+            compressed,
+            chunk,
+            &mut raw_samples[start..start + len],
+            chunk_budget,
+        );
     }
+    let tile_elems = (chunk.pixel_width as usize)
+        .checked_mul(chunk.pixel_height as usize)
+        .and_then(|p| p.checked_mul(spp))
+        .ok_or_else(|| ImgError::overflow("dng_chunk_samples", None, None))?;
+    let tile_bytes = (tile_elems as u64)
+        .checked_mul(core::mem::size_of::<T>() as u64)
+        .ok_or_else(|| ImgError::overflow("dng_chunk_out_bytes", None, None))?;
+    chunk_budget.check_alloc_bytes((compressed.len() as u64).saturating_add(tile_bytes))?;
+    if tile_buf.len() != tile_elems {
+        *tile_buf = try_alloc_vec_filled(tile_elems, zero, chunk_budget)?;
+    }
+    let inner_budget = ResourceBudget {
+        max_live_bytes: chunk_budget.max_live_bytes.saturating_sub(tile_bytes),
+        ..chunk_budget.clone()
+    };
+    decode_into(compressed, chunk, tile_buf, &inner_budget)?;
+    blit_chunk_into_band(tile_buf, chunk, raw_w, 0, raw_h, spp, raw_samples);
+    Ok(())
+}
 
-    let decoded = decode_chunk_samples(compressed, spec, chunk_budget)?;
-    let copy_w = (chunk.valid_width as usize).min(raw_w_usize.saturating_sub(chunk.dst_x as usize));
-    let copy_h =
-        (chunk.valid_height as usize).min((raw_h as usize).saturating_sub(chunk.dst_y as usize));
-    let chunk_w_usize = chunk.pixel_width as usize;
+/// Decode a complete integer DNG CFA mosaic from a [`ByteSource`] using range reads and preflight checks.
+pub fn decode_dng_source<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+) -> ImgResult<DngImage> {
+    decode_dng_source_with_bands(source, budget, false, 1, None)
+}
 
-    for cy in 0..copy_h {
-        let dst_row = (chunk.dst_y as usize + cy) * raw_w_usize + (chunk.dst_x as usize);
-        let src_row = cy * chunk_w_usize;
-        let dst = &mut raw_samples[dst_row..dst_row + copy_w];
-        let src = &decoded[src_row..src_row + copy_w];
-        if mask == u16::MAX {
-            dst.copy_from_slice(src);
-        } else {
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = s & mask;
-            }
+/// Decode a complete integer DNG CFA mosaic from a [`ByteSource`] with explicit runtime SIMD opt-in.
+pub fn decode_dng_source_with_simd<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<DngImage> {
+    decode_dng_source_with_bands(source, budget, simd_enabled, 1, None)
+}
+
+/// Decode a complete integer DNG CFA mosaic from a [`ByteSource`] with explicit runtime SIMD opt-in
+/// and an optional budget-capped parallel band dispatcher for seekable multi-tile/multi-strip DNGs.
+pub fn decode_dng_source_with_bands<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    max_workers: usize,
+    executor: Option<&RawBandExecutor<'_>>,
+) -> ImgResult<DngImage> {
+    budget.validate()?;
+    let metered = MeteredSource::with_budget(RefByteSource(source), budget.clone());
+    let plan = inspect_dng_source(&metered, budget)?;
+    require_uint_cfa(&plan.metadata)?;
+    let pattern = plan.metadata.cfa_pattern;
+    let bit_depth = plan.metadata.bit_depth;
+    let mask = u16::MAX >> (16 - bit_depth.bits().min(16));
+    let raw_samples = decode_dng_grid_source(
+        &metered,
+        &plan,
+        0u16,
+        budget,
+        DngGridExec {
+            max_workers,
+            executor,
+        },
+        |comp, chunk, dst, b| {
+            decode_chunk_samples_into(
+                comp,
+                chunk_decode_spec(&plan, chunk, simd_enabled),
+                mask,
+                dst,
+                b,
+            )
+        },
+    )?;
+    finalize_dng_image(plan, pattern, bit_depth, raw_samples)
+}
+
+/// Decode any supported DNG (integer CFA, floating-point CFA, or `LinearRaw`) from a [`ByteSource`].
+pub fn decode_dng_any_source<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+) -> ImgResult<DngAnyImage> {
+    decode_dng_any_source_with_bands(source, budget, false, 1, DngBandExecutors::default())
+}
+
+/// Decode any supported DNG from a [`ByteSource`] with explicit runtime SIMD opt-in.
+pub fn decode_dng_any_source_with_simd<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<DngAnyImage> {
+    decode_dng_any_source_with_bands(source, budget, simd_enabled, 1, DngBandExecutors::default())
+}
+
+/// Decode any supported DNG from a [`ByteSource`] with explicit runtime SIMD opt-in and optional
+/// budget-capped parallel band dispatchers for seekable multi-tile/multi-strip LJPEG/Deflate/raw DNGs.
+pub fn decode_dng_any_source_with_bands<S: ByteSource + ?Sized>(
+    source: &S,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    max_workers: usize,
+    executors: DngBandExecutors<'_>,
+) -> ImgResult<DngAnyImage> {
+    budget.validate()?;
+    let metered = MeteredSource::with_budget(RefByteSource(source), budget.clone());
+    let plan = inspect_dng_source(&metered, budget)?;
+    match plan.metadata.sample_format {
+        DngSampleFormat::Uint => {
+            let mask = u16::MAX >> (16 - plan.metadata.bit_depth.bits().min(16));
+            let raw = decode_dng_grid_source(
+                &metered,
+                &plan,
+                0u16,
+                budget,
+                DngGridExec {
+                    max_workers,
+                    executor: executors.u16_exec,
+                },
+                |comp, chunk, dst, b| {
+                    decode_chunk_samples_into(
+                        comp,
+                        chunk_decode_spec(&plan, chunk, simd_enabled),
+                        mask,
+                        dst,
+                        b,
+                    )
+                },
+            )?;
+            finalize_dng_any_u16(plan, raw)
+        }
+        DngSampleFormat::IeeeFloat => {
+            let raw = decode_dng_grid_source(
+                &metered,
+                &plan,
+                0.0f32,
+                budget,
+                DngGridExec {
+                    max_workers,
+                    executor: executors.f32_exec,
+                },
+                |comp, chunk, dst, b| {
+                    decode_chunk_float_into(
+                        comp,
+                        chunk_decode_spec(&plan, chunk, simd_enabled),
+                        dst,
+                        b,
+                    )
+                },
+            )?;
+            finalize_dng_any_f32(plan, raw)
         }
     }
-    Ok(())
+}
+
+/// Decode any supported DNG (integer CFA, floating-point CFA, or `LinearRaw`) from an in-memory slice.
+pub fn decode_dng_any(src: &[u8], budget: &ResourceBudget) -> ImgResult<DngAnyImage> {
+    decode_dng_any_with_simd(src, budget, false)
+}
+
+/// Decode any supported DNG (integer CFA, floating-point CFA, or `LinearRaw`) from an in-memory
+/// slice with explicit runtime SIMD opt-in.
+pub fn decode_dng_any_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<DngAnyImage> {
+    budget.validate()?;
+    let source = libimg_io::SliceSource::new(src);
+    let metered = MeteredSource::with_budget(RefByteSource(&source), budget.clone());
+    let plan = inspect_dng_source(&metered, budget)?;
+    let bytes_read = metered.meter().snapshot().bytes_read;
+    match plan.metadata.sample_format {
+        DngSampleFormat::Uint => {
+            let raw =
+                decode_dng_raw_samples_from_slice(src, &plan, bytes_read, budget, simd_enabled)?;
+            finalize_dng_any_u16(plan, raw)
+        }
+        DngSampleFormat::IeeeFloat => {
+            let raw = decode_dng_raw_f32_from_slice(src, &plan, bytes_read, budget, simd_enabled)?;
+            finalize_dng_any_f32(plan, raw)
+        }
+    }
 }
 
 fn dng_capabilities(
@@ -558,18 +1350,23 @@ fn dng_capabilities(
     final_h: u32,
     bit_depth: BitDepth,
 ) -> DecodeCapabilities {
-    let fallback_row_bytes = u64::from(final_w).saturating_mul(2);
+    let bpp = u64::from(plan.metadata.samples_per_pixel)
+        .saturating_mul(plan.metadata.sample_format.decoded_sample_bytes());
+    let fallback_row_bytes = u64::from(final_w).saturating_mul(bpp);
     let mut caps = DecodeCapabilities {
         seek_tier: if plan.metadata.is_tiled {
             SeekTier::TierATile2D
         } else {
             SeekTier::TierBStrip1D
         },
-        supports_roi: true,
+        supports_roi: !plan.metadata.is_linear_raw
+            && plan.metadata.sample_format == DngSampleFormat::Uint,
         supports_streaming: true,
         max_bit_depth: bit_depth.bits(),
         min_working_set_bytes: plan.chunks.first().map_or(fallback_row_bytes, |c| {
-            u64::from(c.pixel_width) * u64::from(c.pixel_height) * 2
+            u64::from(c.pixel_width)
+                .saturating_mul(u64::from(c.pixel_height))
+                .saturating_mul(bpp)
         }),
         ..DecodeCapabilities::default()
     };
@@ -580,40 +1377,145 @@ fn dng_capabilities(
     caps
 }
 
+fn compact_active_area<T: Copy>(
+    samples: &mut Vec<T>,
+    raw_w: u32,
+    raw_h: u32,
+    spp: usize,
+    active_area: Option<[u32; 4]>,
+) -> (u32, u32) {
+    let Some([top, left, bottom, right]) = active_area else {
+        return (raw_w, raw_h);
+    };
+    if top == 0 && left == 0 && bottom == raw_h && right == raw_w {
+        return (raw_w, raw_h);
+    }
+    let aw = right - left;
+    let ah = bottom - top;
+    let src_stride = (raw_w as usize) * spp;
+    let dst_stride = (aw as usize) * spp;
+    let left_off = (left as usize) * spp;
+    for (dy, y) in (top..bottom).enumerate() {
+        let src_start = (y as usize) * src_stride + left_off;
+        let dst_start = dy * dst_stride;
+        if src_start != dst_start {
+            samples.copy_within(src_start..src_start + dst_stride, dst_start);
+        }
+    }
+    samples.truncate(dst_stride * (ah as usize));
+    (aw, ah)
+}
+
+fn compute_masked_black_stats<T, F>(
+    samples: &[T],
+    meta: &DngMetadata,
+    to_f64: F,
+) -> Option<[Option<f32>; 4]>
+where
+    T: Copy,
+    F: Fn(T) -> f64,
+{
+    if meta.masked_areas.is_empty() {
+        return None;
+    }
+    let raw_w = meta.width;
+    let raw_h = meta.height;
+    let spp = usize::from(meta.samples_per_pixel);
+    let [aa_top, aa_left, _, _] = meta.active_area.unwrap_or([0, 0, raw_h, raw_w]);
+    let mut sums = [0.0_f64; 4];
+    let mut counts = [0u64; 4];
+    for &[top, left, bottom, right] in &meta.masked_areas {
+        if bottom > raw_h || right > raw_w || top >= bottom || left >= right {
+            continue;
+        }
+        for y in top..bottom {
+            let row_off = (y as usize) * (raw_w as usize) * spp;
+            let py = ((y ^ aa_top) & 1) as usize;
+            for x in left..right {
+                if meta.is_linear_raw {
+                    let base = row_off + (x as usize) * spp;
+                    for c in 0..spp.min(3) {
+                        let v = to_f64(samples[base + c]);
+                        if v.is_finite() {
+                            sums[c] += v;
+                            counts[c] += 1;
+                        }
+                    }
+                } else {
+                    let v = to_f64(samples[row_off + (x as usize)]);
+                    if v.is_finite() {
+                        let phase = (py << 1) | (((x ^ aa_left) & 1) as usize);
+                        sums[phase] += v;
+                        counts[phase] += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mean = |i: usize| -> Option<f32> {
+        if counts[i] == 0 {
+            return None;
+        }
+        let m = (sums[i] / (counts[i] as f64)) as f32;
+        m.is_finite().then_some(m)
+    };
+    let out = if meta.is_linear_raw && spp == 1 {
+        let m = mean(0);
+        [m, m, m, m]
+    } else if meta.is_linear_raw {
+        let b = mean(2);
+        [mean(0), mean(1), b, b]
+    } else {
+        [mean(0), mean(1), mean(2), mean(3)]
+    };
+    out.iter().any(Option::is_some).then_some(out)
+}
+
+fn masked_stats_to_quad(
+    stats: Option<[Option<f32>; 4]>,
+    fallback: Option<[f32; 4]>,
+) -> Option<[f32; 4]> {
+    let s = stats?;
+    let fb = fallback.unwrap_or([0.0; 4]);
+    Some([
+        s[0].unwrap_or(fb[0]),
+        s[1].unwrap_or(fb[1]),
+        s[2].unwrap_or(fb[2]),
+        s[3].unwrap_or(fb[3]),
+    ])
+}
+
+fn refine_black_level(params: &mut DevelopParams, stats: Option<[Option<f32>; 4]>) {
+    let Some(s) = stats else {
+        return;
+    };
+    for (i, slot) in s.into_iter().enumerate() {
+        if let Some(b) = slot
+            && b.is_finite()
+            && b >= 0.0
+            && b < params.white_level[i]
+            && (1.0f32 / (params.white_level[i] - b)).is_finite()
+        {
+            params.black_level[i] = b;
+        }
+    }
+}
+
 fn finalize_dng_image(
     plan: DngInspectionPlan,
     pattern: CfaPattern,
     bit_depth: BitDepth,
     mut raw_samples: Vec<u16>,
 ) -> ImgResult<DngImage> {
-    let raw_w = plan.metadata.width;
-    let raw_h = plan.metadata.height;
-    let raw_w_usize = raw_w as usize;
-
     // Per Adobe DNG 1.4/1.7 spec, CFAPattern and BlackLevel are anchored at ActiveArea's
     // top-left corner `(0, 0)`, so cropping to ActiveArea keeps `pattern` unshifted.
-    // Compact in place: for every row `y >= top`, `(y - top) * aw <= y * raw_w + left`.
-    let (final_w, final_h) = if let Some([top, left, bottom, right]) = plan.metadata.active_area {
-        if top == 0 && left == 0 && bottom == raw_h && right == raw_w {
-            (raw_w, raw_h)
-        } else {
-            let aw = right - left;
-            let ah = bottom - top;
-            let aw_usize = aw as usize;
-            for (dy, y) in (top..bottom).enumerate() {
-                let src_start = (y as usize) * raw_w_usize + (left as usize);
-                let dst_start = dy * aw_usize;
-                if src_start != dst_start {
-                    raw_samples.copy_within(src_start..src_start + aw_usize, dst_start);
-                }
-            }
-            raw_samples.truncate(aw_usize * (ah as usize));
-            (aw, ah)
-        }
-    } else {
-        (raw_w, raw_h)
-    };
-
+    let (final_w, final_h) = compact_active_area(
+        &mut raw_samples,
+        plan.metadata.width,
+        plan.metadata.height,
+        1,
+        plan.metadata.active_area,
+    );
     let caps = dng_capabilities(&plan, final_w, final_h, bit_depth);
     let mut mosaic = RawMosaicBuffer::new(final_w, final_h, pattern, bit_depth, raw_samples)?;
     mosaic.capabilities = caps;
@@ -621,6 +1523,87 @@ fn finalize_dng_image(
     Ok(DngImage {
         metadata: plan.metadata,
         mosaic,
+    })
+}
+
+fn finalize_dng_any_u16(plan: DngInspectionPlan, mut raw: Vec<u16>) -> ImgResult<DngAnyImage> {
+    let masked_black_level = masked_stats_to_quad(
+        compute_masked_black_stats(&raw, &plan.metadata, f64::from),
+        plan.metadata.black_level,
+    );
+    let bit_depth = plan.metadata.bit_depth;
+    if plan.metadata.is_linear_raw {
+        let channels = plan.metadata.samples_per_pixel;
+        let (final_w, final_h) = compact_active_area(
+            &mut raw,
+            plan.metadata.width,
+            plan.metadata.height,
+            usize::from(channels),
+            plan.metadata.active_area,
+        );
+        let capabilities = dng_capabilities(&plan, final_w, final_h, bit_depth);
+        return Ok(DngAnyImage {
+            metadata: plan.metadata,
+            payload: DngPayload::Linear(DngLinearBuffer {
+                width: final_w,
+                height: final_h,
+                channels,
+                bit_depth,
+                sample_format: DngSampleFormat::Uint,
+                capabilities,
+                samples: DngLinearSamples::U16(raw),
+            }),
+            masked_black_level,
+        });
+    }
+    let pattern = plan.metadata.cfa_pattern;
+    let img = finalize_dng_image(plan, pattern, bit_depth, raw)?;
+    Ok(DngAnyImage {
+        metadata: img.metadata,
+        payload: DngPayload::CfaU16(img.mosaic),
+        masked_black_level,
+    })
+}
+
+fn finalize_dng_any_f32(plan: DngInspectionPlan, mut raw: Vec<f32>) -> ImgResult<DngAnyImage> {
+    let masked_black_level = masked_stats_to_quad(
+        compute_masked_black_stats(&raw, &plan.metadata, f64::from),
+        plan.metadata.black_level,
+    );
+    let bit_depth = plan.metadata.bit_depth;
+    let channels = plan.metadata.samples_per_pixel;
+    let (final_w, final_h) = compact_active_area(
+        &mut raw,
+        plan.metadata.width,
+        plan.metadata.height,
+        usize::from(channels),
+        plan.metadata.active_area,
+    );
+    let capabilities = dng_capabilities(&plan, final_w, final_h, bit_depth);
+    let payload = if plan.metadata.is_linear_raw {
+        DngPayload::Linear(DngLinearBuffer {
+            width: final_w,
+            height: final_h,
+            channels,
+            bit_depth,
+            sample_format: DngSampleFormat::IeeeFloat,
+            capabilities,
+            samples: DngLinearSamples::F32(raw),
+        })
+    } else {
+        DngPayload::CfaF32(DngFloatMosaic {
+            width: final_w,
+            height: final_h,
+            pattern: plan.metadata.cfa_pattern,
+            bit_depth,
+            capabilities,
+            samples: raw,
+        })
+    };
+    Ok(DngAnyImage {
+        metadata: plan.metadata,
+        payload,
+        masked_black_level,
     })
 }
 
@@ -641,6 +1624,7 @@ pub fn decode_dng_roi_source<S: ByteSource + ?Sized>(
     }
     let metered = MeteredSource::with_budget(RefByteSource(source), budget.clone());
     let plan = inspect_dng_source(&metered, budget)?;
+    require_uint_cfa(&plan.metadata)?;
     let (base_x, base_y, active_w, active_h) = match plan.metadata.active_area {
         Some([top, left, bottom, right]) => (left, top, right - left, bottom - top),
         None => (0, 0, plan.metadata.width, plan.metadata.height),
@@ -697,15 +1681,7 @@ pub fn decode_dng_roi_source<S: ByteSource + ?Sized>(
         let compressed = read_chunk_bytes(&metered, chunk.offset, chunk.byte_count, &chunk_budget)?;
         let decoded = decode_chunk_samples(
             &compressed,
-            ChunkDecodeSpec {
-                chunk_w: chunk.pixel_width,
-                chunk_h: chunk.pixel_height,
-                bits: plan.metadata.bit_depth.bits(),
-                compression: plan.metadata.compression,
-                predictor: plan.metadata.predictor,
-                big_endian: plan.big_endian,
-                total_image_raw_bytes: plan.total_image_raw_bytes,
-            },
+            chunk_decode_spec(&plan, chunk, false),
             &chunk_budget,
         )?;
 
@@ -770,55 +1746,46 @@ fn slice_chunk_bytes<'a>(
 fn decode_dng_raw_samples_from_slice(
     src: &[u8],
     plan: &DngInspectionPlan,
-    mut bytes_read: u64,
+    bytes_read: u64,
     budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<Vec<u16>> {
-    let raw_w = plan.metadata.width;
-    let raw_h = plan.metadata.height;
-    let bit_depth = plan.metadata.bit_depth;
-
-    let raw_px = u64::from(raw_w)
-        .checked_mul(u64::from(raw_h))
-        .ok_or_else(|| {
-            ImgError::overflow(
-                "dng_raw_pixels",
-                Some(u64::from(raw_w)),
-                Some(u64::from(raw_h)),
+    let mask = u16::MAX >> (16 - plan.metadata.bit_depth.bits().min(16));
+    decode_dng_grid_slice(
+        src,
+        plan,
+        bytes_read,
+        0u16,
+        budget,
+        |comp, chunk, dst, b| {
+            decode_chunk_samples_into(
+                comp,
+                chunk_decode_spec(plan, chunk, simd_enabled),
+                mask,
+                dst,
+                b,
             )
-        })?;
-    let raw_bytes = raw_px
-        .checked_mul(2)
-        .ok_or_else(|| ImgError::overflow("dng_raw_bytes", Some(raw_px), Some(2)))?;
-    budget.check_alloc_bytes(raw_bytes)?;
+        },
+    )
+}
 
-    let raw_px_usize = usize::try_from(raw_px)
-        .map_err(|_| ImgError::overflow("dng_raw_px_usize", Some(raw_px), None))?;
-    let mask = u16::MAX >> (16 - bit_depth.bits().min(16));
-    let chunk_budget = ResourceBudget {
-        max_live_bytes: budget.max_live_bytes.saturating_sub(raw_bytes),
-        ..budget.clone()
-    };
-    let mut raw_samples = try_alloc_vec_filled(raw_px_usize, 0u16, budget)?;
-
-    for chunk in &plan.chunks {
-        let compressed = slice_chunk_bytes(
-            src,
-            chunk.offset,
-            chunk.byte_count,
-            &mut bytes_read,
-            &chunk_budget,
-        )?;
-        decode_chunk_into_mosaic(
-            compressed,
-            chunk,
-            plan,
-            mask,
-            &mut raw_samples,
-            &chunk_budget,
-        )?;
-    }
-
-    Ok(raw_samples)
+fn decode_dng_raw_f32_from_slice(
+    src: &[u8],
+    plan: &DngInspectionPlan,
+    bytes_read: u64,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<Vec<f32>> {
+    decode_dng_grid_slice(
+        src,
+        plan,
+        bytes_read,
+        0.0f32,
+        budget,
+        |comp, chunk, dst, b| {
+            decode_chunk_float_into(comp, chunk_decode_spec(plan, chunk, simd_enabled), dst, b)
+        },
+    )
 }
 
 fn decode_dng_plan_from_slice(
@@ -826,10 +1793,13 @@ fn decode_dng_plan_from_slice(
     plan: DngInspectionPlan,
     bytes_read: u64,
     budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<DngImage> {
+    require_uint_cfa(&plan.metadata)?;
     let pattern = plan.metadata.cfa_pattern;
     let bit_depth = plan.metadata.bit_depth;
-    let raw_samples = decode_dng_raw_samples_from_slice(src, &plan, bytes_read, budget)?;
+    let raw_samples =
+        decode_dng_raw_samples_from_slice(src, &plan, bytes_read, budget, simd_enabled)?;
     finalize_dng_image(plan, pattern, bit_depth, raw_samples)
 }
 
@@ -860,12 +1830,21 @@ fn has_contiguous_full_width_strips(plan: &DngInspectionPlan) -> bool {
 /// Decode a complete DNG CFA mosaic from an in-memory slice, borrowing strip/tile payloads
 /// without copying while enforcing the same [`ResourceBudget`] checks as [`decode_dng_source`].
 pub fn decode_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<DngImage> {
+    decode_dng_with_simd(src, budget, false)
+}
+
+/// Decode a complete integer DNG CFA mosaic from an in-memory slice with explicit runtime SIMD opt-in.
+pub fn decode_dng_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<DngImage> {
     budget.validate()?;
     let source = libimg_io::SliceSource::new(src);
     let metered = MeteredSource::with_budget(RefByteSource(&source), budget.clone());
     let plan = inspect_dng_source(&metered, budget)?;
     let bytes_read = metered.meter().snapshot().bytes_read;
-    decode_dng_plan_from_slice(src, plan, bytes_read, budget)
+    decode_dng_plan_from_slice(src, plan, bytes_read, budget, simd_enabled)
 }
 
 /// Decode and develop a DNG container from an in-memory slice directly into linear `RGBA_F32`
@@ -909,6 +1888,8 @@ pub fn decode_and_develop_dng(
     let bits = bit_depth.bits();
     let mask = u16::MAX >> (16 - bits.min(16));
 
+    let is_uint_cfa =
+        !plan.metadata.is_linear_raw && plan.metadata.sample_format == DngSampleFormat::Uint;
     let streamable_comp = matches!(
         plan.metadata.compression,
         DngCompression::Uncompressed | DngCompression::LosslessJpeg
@@ -916,12 +1897,28 @@ pub fn decode_and_develop_dng(
     let policy = params.smart_raw.opcode_policy;
     let uses_embedded_dcp =
         params.smart_raw.use_embedded_dcp && plan.metadata.camera_profile.is_some();
+    let uses_tone_curve = params.smart_raw.apply_profile_tone_curve
+        && plan
+            .metadata
+            .profile_tone_curve
+            .as_ref()
+            .is_some_and(|tc| !tc.is_identity());
+    let uses_default_crop =
+        params.smart_raw.apply_default_crop && plan.metadata.default_crop.is_some();
+    let uses_masked_black =
+        params.smart_raw.refine_black_from_masked_areas && !plan.metadata.masked_areas.is_empty();
     let opcodes_noop = !params.smart_raw.apply_opcodes
         || plan
             .metadata
             .opcode_lists
             .is_identity_for((raw_w, raw_h), (final_w, final_h), policy);
-    let can_fast_develop = params.smart_raw.is_isp_noop() && !uses_embedded_dcp && opcodes_noop;
+    let can_fast_develop = is_uint_cfa
+        && params.smart_raw.is_isp_noop()
+        && !uses_embedded_dcp
+        && !uses_tone_curve
+        && !uses_default_crop
+        && !uses_masked_black
+        && opcodes_noop;
     if can_fast_develop
         && streamable_comp
         && has_contiguous_full_width_strips(&plan)
@@ -1061,54 +2058,171 @@ pub fn decode_and_develop_dng(
         }
     }
 
-    let mut raw_samples = decode_dng_raw_samples_from_slice(src, &plan, header_bytes_read, budget)?;
     let mut plan = plan;
     let mut dev_pattern = pattern;
-    let mut shifted_params;
-    let mut dev_params = params;
+    let mut dev_params = params.clone();
+    let planes = u32::from(plan.metadata.samples_per_pixel);
+
+    if plan.metadata.sample_format == DngSampleFormat::IeeeFloat {
+        let mut raw_f32 =
+            decode_dng_raw_f32_from_slice(src, &plan, header_bytes_read, budget, simd_enabled)?;
+        if params.smart_raw.apply_opcodes
+            && !plan
+                .metadata
+                .opcode_lists
+                .list1
+                .is_identity_for(raw_w, raw_h, planes, policy)
+        {
+            let mut img = OpcodeImage::new(raw_w, raw_h, planes, raw_f32)?;
+            apply_opcode_list_with_simd(
+                &mut img,
+                &plan.metadata.opcode_lists.list1,
+                policy,
+                budget,
+                simd_enabled,
+            )?;
+            let (trim_top, trim_left) = img.trim_origin;
+            apply_list1_trim_to_meta(
+                &mut plan.metadata,
+                &mut dev_pattern,
+                &mut dev_params,
+                (img.width, img.height),
+                (trim_top, trim_left),
+            )?;
+            raw_f32 = img.data;
+        }
+        if uses_masked_black {
+            let stats = compute_masked_black_stats(&raw_f32, &plan.metadata, f64::from);
+            refine_black_level(&mut dev_params, stats);
+        }
+        plan.metadata.cfa_pattern = dev_pattern;
+        let (fw, fh) = compact_active_area(
+            &mut raw_f32,
+            plan.metadata.width,
+            plan.metadata.height,
+            usize::from(plan.metadata.samples_per_pixel),
+            plan.metadata.active_area,
+        );
+        let capabilities = dng_capabilities(&plan, fw, fh, bit_depth);
+        let extras = dng_develop_extras(&plan.metadata, simd_enabled);
+        if plan.metadata.is_linear_raw {
+            let linear = DngLinearBuffer {
+                width: fw,
+                height: fh,
+                channels: plan.metadata.samples_per_pixel,
+                bit_depth,
+                sample_format: DngSampleFormat::IeeeFloat,
+                capabilities,
+                samples: DngLinearSamples::F32(raw_f32),
+            };
+            return develop_linear_with_opcodes(linear, &dev_params, extras, budget);
+        }
+        let mosaic = DngFloatMosaic {
+            width: fw,
+            height: fh,
+            pattern: dev_pattern,
+            bit_depth,
+            capabilities,
+            samples: raw_f32,
+        };
+        return develop_cfa_f32_with_opcodes(mosaic, &dev_params, extras, budget);
+    }
+
+    let mut raw_samples =
+        decode_dng_raw_samples_from_slice(src, &plan, header_bytes_read, budget, simd_enabled)?;
     if params.smart_raw.apply_opcodes
         && !plan
             .metadata
             .opcode_lists
             .list1
-            .is_identity_for(raw_w, raw_h, 1, policy)
+            .is_identity_for(raw_w, raw_h, planes, policy)
     {
-        let (nw, nh, trim_top, trim_left) = apply_opcode_list_raw_u16(
-            raw_w,
-            raw_h,
-            mask,
+        let (nw, nh, trim_top, trim_left) = apply_opcode_list_raw_u16_planes(
+            RawU16OpcodeSpec {
+                width: raw_w,
+                height: raw_h,
+                planes,
+                max_sample: mask,
+                policy,
+                simd_enabled,
+            },
             &mut raw_samples,
             &plan.metadata.opcode_lists.list1,
-            policy,
             budget,
         )?;
-        plan.metadata.width = nw;
-        plan.metadata.height = nh;
-        if let Some([aa_t, aa_l, aa_b, aa_r]) = plan.metadata.active_area {
-            if aa_b > nh || aa_r > nw {
-                return Err(ImgError::malformed(
-                    "DNG ActiveArea exceeds image dimensions after OpcodeList1 TrimBounds",
-                    None,
-                ));
-            }
-            plan.metadata.active_area = Some([aa_t, aa_l, aa_b, aa_r]);
-        } else if trim_top != 0 || trim_left != 0 {
-            dev_pattern = shift_bayer_pattern(dev_pattern, trim_left, trim_top)?;
-            shifted_params = params.clone();
-            shifted_params.black_level = shift_bayer_quad(params.black_level, trim_left, trim_top);
-            shifted_params.white_level = shift_bayer_quad(params.white_level, trim_left, trim_top);
-            dev_params = &shifted_params;
-        }
+        apply_list1_trim_to_meta(
+            &mut plan.metadata,
+            &mut dev_pattern,
+            &mut dev_params,
+            (nw, nh),
+            (trim_top, trim_left),
+        )?;
+    }
+    if uses_masked_black {
+        let stats = compute_masked_black_stats(&raw_samples, &plan.metadata, f64::from);
+        refine_black_level(&mut dev_params, stats);
+    }
+    if plan.metadata.is_linear_raw {
+        let (fw, fh) = compact_active_area(
+            &mut raw_samples,
+            plan.metadata.width,
+            plan.metadata.height,
+            usize::from(plan.metadata.samples_per_pixel),
+            plan.metadata.active_area,
+        );
+        let capabilities = dng_capabilities(&plan, fw, fh, bit_depth);
+        let extras = dng_develop_extras(&plan.metadata, simd_enabled);
+        let linear = DngLinearBuffer {
+            width: fw,
+            height: fh,
+            channels: plan.metadata.samples_per_pixel,
+            bit_depth,
+            sample_format: DngSampleFormat::Uint,
+            capabilities,
+            samples: DngLinearSamples::U16(raw_samples),
+        };
+        return develop_linear_with_opcodes(linear, &dev_params, extras, budget);
     }
     let dng = finalize_dng_image(plan, dev_pattern, bit_depth, raw_samples)?;
-    develop_raw_with_opcodes(
-        &dng.mosaic,
-        dev_params,
-        Some(&dng.metadata.opcode_lists),
-        dng.metadata.camera_profile.as_deref(),
-        budget,
+    let extras = dng_develop_extras(&dng.metadata, simd_enabled);
+    develop_raw_with_opcodes(&dng.mosaic, &dev_params, extras, budget)
+}
+
+fn dng_develop_extras(meta: &DngMetadata, simd_enabled: bool) -> DngDevelopExtras<'_> {
+    DngDevelopExtras {
+        opcodes: Some(&meta.opcode_lists),
+        embedded_dcp: meta.camera_profile.as_deref(),
+        embedded_tone_curve: meta.profile_tone_curve.as_ref(),
+        default_crop: meta.default_crop,
         simd_enabled,
-    )
+    }
+}
+
+fn apply_list1_trim_to_meta(
+    meta: &mut DngMetadata,
+    dev_pattern: &mut CfaPattern,
+    dev_params: &mut DevelopParams,
+    new_dims: (u32, u32),
+    trim: (u32, u32),
+) -> ImgResult<()> {
+    let (nw, nh) = new_dims;
+    let (trim_top, trim_left) = trim;
+    meta.width = nw;
+    meta.height = nh;
+    if let Some([aa_t, aa_l, aa_b, aa_r]) = meta.active_area {
+        if aa_b > nh || aa_r > nw {
+            return Err(ImgError::malformed(
+                "DNG ActiveArea exceeds image dimensions after OpcodeList1 TrimBounds",
+                None,
+            ));
+        }
+        meta.active_area = Some([aa_t, aa_l, aa_b, aa_r]);
+    } else if !meta.is_linear_raw && (trim_top != 0 || trim_left != 0) {
+        *dev_pattern = shift_bayer_pattern(*dev_pattern, trim_left, trim_top)?;
+        dev_params.black_level = shift_bayer_quad(dev_params.black_level, trim_left, trim_top);
+        dev_params.white_level = shift_bayer_quad(dev_params.white_level, trim_left, trim_top);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1135,7 +2249,95 @@ pub fn encode_dng(
     metadata: &DngMetadata,
     options: &DngWriteOptions,
 ) -> ImgResult<Vec<u8>> {
-    encode_dng_with_cfa(mosaic, mosaic.pattern()?, metadata, options)
+    encode_dng_with_cfa(mosaic, mosaic.pattern()?, metadata, options, None)
+}
+
+/// Encode a [`RawMosaicBuffer`] and [`DngMetadata`] under an explicit [`ResourceBudget`],
+/// accounting for the caller's live mosaic alongside chunk scratch and encoded output bytes.
+pub fn encode_dng_with_budget(
+    mosaic: &RawMosaicBuffer,
+    metadata: &DngMetadata,
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    budget.validate()?;
+    let base_live = (mosaic.samples.len() as u64).saturating_mul(2);
+    encode_dng_with_cfa(
+        mosaic,
+        mosaic.pattern()?,
+        metadata,
+        options,
+        Some((budget, base_live)),
+    )
+}
+
+/// Encode any [`DngPayload`] (integer CFA, floating-point `16`/`24`/`32`-bit CFA, or
+/// 1-/3-channel `LinearRaw`) into a clean-room DNG 1.4/1.7 byte stream under `budget`.
+pub fn encode_dng_payload(
+    payload: &DngPayload,
+    metadata: &DngMetadata,
+    options: &DngWriteOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    budget.validate()?;
+    match payload {
+        DngPayload::CfaU16(mosaic) => encode_dng_with_budget(mosaic, metadata, options, budget),
+        DngPayload::CfaF32(mosaic) => {
+            validate_bayer_pattern(mosaic.pattern)?;
+            let base_live = (mosaic.samples.len() as u64).saturating_mul(4);
+            encode_dng_inner(
+                DngEncodeInput {
+                    width: mosaic.width,
+                    height: mosaic.height,
+                    spp: 1,
+                    bits: mosaic.bit_depth.bits(),
+                    cfa_pattern: Some(mosaic.pattern),
+                    samples: DngEncodeSamples::F32(&mosaic.samples),
+                },
+                metadata,
+                options,
+                Some((budget, base_live)),
+            )
+        }
+        DngPayload::Linear(linear) => {
+            if !matches!(linear.channels, 1 | 3) {
+                return Err(ImgError::unsupported(
+                    format!(
+                        "LinearRaw DNG requires 1 or 3 channels, got {}",
+                        linear.channels
+                    ),
+                    None,
+                ));
+            }
+            let (samples, base_live) = match (&linear.samples, linear.sample_format) {
+                (DngLinearSamples::U16(s), DngSampleFormat::Uint) => {
+                    (DngEncodeSamples::U16(s), (s.len() as u64).saturating_mul(2))
+                }
+                (DngLinearSamples::F32(s), DngSampleFormat::IeeeFloat) => {
+                    (DngEncodeSamples::F32(s), (s.len() as u64).saturating_mul(4))
+                }
+                _ => {
+                    return Err(ImgError::malformed(
+                        "DngLinearBuffer samples variant does not match sample_format",
+                        None,
+                    ));
+                }
+            };
+            encode_dng_inner(
+                DngEncodeInput {
+                    width: linear.width,
+                    height: linear.height,
+                    spp: linear.channels,
+                    bits: linear.bit_depth.bits(),
+                    cfa_pattern: None,
+                    samples,
+                },
+                metadata,
+                options,
+                Some((budget, base_live)),
+            )
+        }
+    }
 }
 
 pub(crate) fn encode_dng_with_cfa(
@@ -1143,52 +2345,347 @@ pub(crate) fn encode_dng_with_cfa(
     pattern: CfaPattern,
     metadata: &DngMetadata,
     options: &DngWriteOptions,
+    budget: Option<(&ResourceBudget, u64)>,
 ) -> ImgResult<Vec<u8>> {
     validate_bayer_pattern(pattern)?;
-    let w = mosaic.width();
-    let h = mosaic.height();
-    let expected_px = (w as usize).checked_mul(h as usize).ok_or_else(|| {
-        ImgError::overflow("dng_encode_pixels", Some(u64::from(w)), Some(u64::from(h)))
-    })?;
-    if mosaic.samples.len() != expected_px {
+    encode_dng_inner(
+        DngEncodeInput {
+            width: mosaic.width(),
+            height: mosaic.height(),
+            spp: 1,
+            bits: mosaic.bit_depth().bits(),
+            cfa_pattern: Some(pattern),
+            samples: DngEncodeSamples::U16(&mosaic.samples),
+        },
+        metadata,
+        options,
+        budget,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum DngEncodeSamples<'a> {
+    U16(&'a [u16]),
+    F32(&'a [f32]),
+}
+
+#[derive(Clone, Copy)]
+struct DngEncodeInput<'a> {
+    width: u32,
+    height: u32,
+    spp: u16,
+    bits: u8,
+    cfa_pattern: Option<CfaPattern>,
+    samples: DngEncodeSamples<'a>,
+}
+
+fn validate_dng_active_area(area: [u32; 4], w: u32, h: u32, ctx: &str) -> ImgResult<()> {
+    let [top, left, bottom, right] = area;
+    if top >= bottom || bottom > h || left >= right || right > w {
         return Err(ImgError::malformed_bounds(
-            "DNG encode mosaic sample count mismatch",
-            None,
-            expected_px as u64,
-            mosaic.samples.len() as u64,
-        ));
-    }
-    if let Some([top, left, bottom, right]) = metadata.active_area
-        && (top >= bottom || bottom > h || left >= right || right > w)
-    {
-        return Err(ImgError::malformed_bounds(
-            format!("DNG encode ActiveArea [{top}, {left}, {bottom}, {right}] invalid for {w}x{h}"),
+            format!("{ctx} [{top}, {left}, {bottom}, {right}] invalid for {w}x{h}"),
             None,
             u64::from(w).max(u64::from(h)),
             u64::from(bottom).max(u64::from(right)),
         ));
     }
-    match (options.compression, options.tiff_predictor) {
-        (_, 1) | (DngCompression::Deflate, 2) => {}
-        (_, p) => {
-            return Err(ImgError::unsupported(
-                format!(
-                    "unsupported DNG TIFF Predictor={p} for compression {:?}",
-                    options.compression
-                ),
+    Ok(())
+}
+
+#[inline]
+fn rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+fn validate_masked_areas(
+    areas: &[[u32; 4]],
+    active_area: Option<[u32; 4]>,
+    w: u32,
+    h: u32,
+) -> ImgResult<()> {
+    if areas.len() > MAX_MASKED_AREAS {
+        return Err(ImgError::malformed_bounds(
+            "DNG MaskedAreas (50830) exceeds maximum rectangle count",
+            None,
+            MAX_MASKED_AREAS as u64,
+            areas.len() as u64,
+        ));
+    }
+    let active = active_area.unwrap_or([0, 0, h, w]);
+    for (i, &rect) in areas.iter().enumerate() {
+        validate_dng_active_area(rect, w, h, "DNG MaskedAreas rectangle")?;
+        if rects_overlap(rect, active) {
+            return Err(ImgError::malformed(
+                format!("DNG MaskedAreas rectangle {i} {rect:?} overlaps ActiveArea {active:?}"),
                 None,
             ));
         }
+        for (j, &prev) in areas[..i].iter().enumerate() {
+            if rects_overlap(rect, prev) {
+                return Err(ImgError::malformed(
+                    format!("DNG MaskedAreas rectangles {j} and {i} overlap"),
+                    None,
+                ));
+            }
+        }
     }
-    let bits = mosaic.bit_depth().bits();
-    if !(8..=16).contains(&bits) {
+    Ok(())
+}
+
+fn validate_dng_default_crop(
+    crop: [u32; 4],
+    active_area: Option<[u32; 4]>,
+    w: u32,
+    h: u32,
+) -> ImgResult<()> {
+    let [aa_t, aa_l, aa_b, aa_r] = active_area.unwrap_or([0, 0, h, w]);
+    let (aa_w, aa_h) = (aa_r - aa_l, aa_b - aa_t);
+    let [cx, cy, cw, ch] = crop;
+    let xe = cx.checked_add(cw);
+    let ye = cy.checked_add(ch);
+    if cw == 0 || ch == 0 || xe.is_none_or(|v| v > aa_w) || ye.is_none_or(|v| v > aa_h) {
         return Err(ImgError::malformed_bounds(
-            "DNG bit depth must be in 8..=16",
+            format!("DNG DefaultCrop [{cx}, {cy}, {cw}, {ch}] invalid for {aa_w}x{aa_h}"),
             None,
-            16,
-            u64::from(bits),
+            u64::from(aa_w.max(aa_h)),
+            u64::from(cx.saturating_add(cw).max(cy.saturating_add(ch))),
         ));
     }
+    Ok(())
+}
+
+fn validate_as_shot_white_xy(xy: [f32; 2]) -> ImgResult<()> {
+    let [x, y] = xy;
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y <= 0.0 || f64::from(x) + f64::from(y) > 1.0
+    {
+        return Err(ImgError::malformed(
+            format!("DNG AsShotWhiteXY (50729) [{x}, {y}] must satisfy x >= 0, y > 0, x + y <= 1"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dng_format_combo(
+    sample_format: DngSampleFormat,
+    bits: u8,
+    compression: DngCompression,
+    predictor: u16,
+    strict_pred_comp: bool,
+) -> ImgResult<()> {
+    match sample_format {
+        DngSampleFormat::Uint => {
+            if !(8..=16).contains(&bits) {
+                return Err(ImgError::malformed_bounds(
+                    "DNG bit depth must be in 8..=16",
+                    None,
+                    16,
+                    u64::from(bits),
+                ));
+            }
+            match predictor {
+                1 => {}
+                2 if !strict_pred_comp || compression == DngCompression::Deflate => {}
+                p if strict_pred_comp => {
+                    return Err(ImgError::unsupported(
+                        format!(
+                            "unsupported DNG TIFF Predictor={p} for compression {compression:?}"
+                        ),
+                        None,
+                    ));
+                }
+                p => {
+                    return Err(ImgError::unsupported(
+                        format!("unsupported DNG TIFF Predictor={p}"),
+                        None,
+                    ));
+                }
+            }
+        }
+        DngSampleFormat::IeeeFloat => {
+            if !matches!(bits, 16 | 24 | 32) {
+                return Err(ImgError::unsupported(
+                    format!("floating-point DNG BitsPerSample must be 16, 24, or 32, got {bits}"),
+                    None,
+                ));
+            }
+            if compression == DngCompression::LosslessJpeg {
+                return Err(ImgError::unsupported(
+                    "floating-point DNG (SampleFormat=3) does not support LosslessJpeg compression",
+                    None,
+                ));
+            }
+            match (compression, predictor) {
+                (_, 1) => {}
+                (DngCompression::Deflate, 2 | 3) => {
+                    TiffPredictor::from_tag(predictor, u16::from(bits))?;
+                }
+                (_, p) => {
+                    return Err(ImgError::unsupported(
+                        format!(
+                            "unsupported DNG TIFF Predictor={p} for compression {compression:?}"
+                        ),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_encode_live(budget: Option<(&ResourceBudget, u64)>, extra: u64) -> ImgResult<()> {
+    if let Some((b, base)) = budget {
+        b.check_alloc_bytes(base.saturating_add(extra))?;
+    }
+    Ok(())
+}
+
+fn build_white_level_entry(
+    white: &[f32; 4],
+    spp: usize,
+    sample_format: DngSampleFormat,
+    is_cfa: bool,
+) -> ImgResult<IfdWriteEntry> {
+    if is_cfa && sample_format == DngSampleFormat::Uint {
+        let w = white_level_scalar_u32(white)?;
+        return Ok(if let Ok(w16) = u16::try_from(w) {
+            IfdWriteEntry::short(TAG_WHITE_LEVEL, vec![w16])
+        } else {
+            IfdWriteEntry::long(TAG_WHITE_LEVEL, vec![w])
+        });
+    }
+    if is_cfa {
+        let v0 = white[0];
+        if !v0.is_finite() || v0 < 0.0 {
+            return Err(ImgError::malformed(
+                "DNG WhiteLevel must be finite and >= 0",
+                None,
+            ));
+        }
+        for &v in &white[1..] {
+            if !v.is_finite() || (v - v0).abs() > 1e-4 {
+                return Err(ImgError::malformed(
+                    "Bayer CFA DNG WhiteLevel (SamplesPerPixel=1) must be uniform across channels",
+                    None,
+                ));
+            }
+        }
+    }
+    let vals = &white[..spp];
+    let mut ints = Vec::with_capacity(spp);
+    let mut all_int = true;
+    for &v in vals {
+        if !v.is_finite() || v < 0.0 {
+            return Err(ImgError::malformed(
+                "DNG WhiteLevel must be finite and >= 0",
+                None,
+            ));
+        }
+        if v <= u32::MAX as f32 && (v - v.round()).abs() <= 1e-4 {
+            ints.push(v.round() as u32);
+        } else {
+            all_int = false;
+        }
+    }
+    if all_int {
+        if ints.iter().all(|&v| v <= u32::from(u16::MAX)) {
+            Ok(IfdWriteEntry::short(
+                TAG_WHITE_LEVEL,
+                ints.into_iter().map(|v| v as u16).collect(),
+            ))
+        } else {
+            Ok(IfdWriteEntry::long(TAG_WHITE_LEVEL, ints))
+        }
+    } else if sample_format == DngSampleFormat::IeeeFloat {
+        let rats = vals
+            .iter()
+            .map(|&v| f32_to_urational(v))
+            .collect::<ImgResult<Vec<_>>>()?;
+        Ok(IfdWriteEntry::rationals(TAG_WHITE_LEVEL, rats))
+    } else {
+        Err(ImgError::malformed(
+            "DNG WhiteLevel must be a finite non-negative integer",
+            None,
+        ))
+    }
+}
+
+fn encode_dng_inner(
+    input: DngEncodeInput<'_>,
+    metadata: &DngMetadata,
+    options: &DngWriteOptions,
+    budget: Option<(&ResourceBudget, u64)>,
+) -> ImgResult<Vec<u8>> {
+    let w = input.width;
+    let h = input.height;
+    if w == 0 || h == 0 {
+        return Err(ImgError::malformed(
+            "DNG image dimensions must be strictly positive",
+            None,
+        ));
+    }
+    if let Some((b, _)) = budget {
+        b.check_dimensions(w, h)?;
+    }
+    let spp_u16 = input.spp;
+    let spp = usize::from(spp_u16);
+    let expected_samples = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(spp))
+        .ok_or_else(|| {
+            ImgError::overflow("dng_encode_pixels", Some(u64::from(w)), Some(u64::from(h)))
+        })?;
+    let (sample_format, actual_len) = match input.samples {
+        DngEncodeSamples::U16(s) => (DngSampleFormat::Uint, s.len()),
+        DngEncodeSamples::F32(s) => (DngSampleFormat::IeeeFloat, s.len()),
+    };
+    if actual_len != expected_samples {
+        return Err(ImgError::malformed_bounds(
+            "DNG encode mosaic sample count mismatch",
+            None,
+            expected_samples as u64,
+            actual_len as u64,
+        ));
+    }
+    if let Some(aa) = metadata.active_area {
+        validate_dng_active_area(aa, w, h, "DNG encode ActiveArea")?;
+    }
+    if !metadata.masked_areas.is_empty() {
+        validate_masked_areas(&metadata.masked_areas, metadata.active_area, w, h)?;
+    }
+    if let Some(crop) = metadata.default_crop {
+        validate_dng_default_crop(crop, metadata.active_area, w, h)?;
+    }
+    if let Some(orient) = metadata.orientation
+        && !(1..=8).contains(&orient)
+    {
+        return Err(ImgError::malformed_bounds(
+            "DNG Orientation (274) must be in 1..=8",
+            None,
+            8,
+            u64::from(orient),
+        ));
+    }
+    if let Some(xy) = metadata.as_shot_white_xy {
+        validate_as_shot_white_xy(xy)?;
+    }
+    let tone_curve = metadata
+        .profile_tone_curve
+        .as_ref()
+        .or_else(|| metadata.camera_profile.as_deref()?.tone_curve.as_ref());
+    if let Some(tc) = tone_curve {
+        tc.validate()?;
+    }
+
+    let bits = input.bits;
+    validate_dng_format_combo(
+        sample_format,
+        bits,
+        options.compression,
+        options.tiff_predictor,
+        true,
+    )?;
     if options.compression == DngCompression::LosslessJpeg {
         if !(1..=7).contains(&options.ljpeg_predictor) {
             return Err(ImgError::malformed_bounds(
@@ -1209,14 +2706,7 @@ pub(crate) fn encode_dng_with_cfa(
     }
 
     let big_endian = matches!(options.endianness, DngEndianness::Big);
-    let mask = u16::MAX >> (16 - bits);
-
-    // Prepare pixel chunks (either tiles or strips).
-    struct EncodedChunk {
-        data: Vec<u8>,
-    }
-
-    let (is_tiled, tile_w, tile_h, rows_per_strip, encoded_chunks) = match options.tile_size {
+    let (is_tiled, tile_w, tile_h, rows_per_strip, grid_x, grid_y) = match options.tile_size {
         Some((tw, th)) => {
             if tw == 0 || th == 0 {
                 return Err(ImgError::malformed(
@@ -1224,113 +2714,122 @@ pub(crate) fn encode_dng_with_cfa(
                     None,
                 ));
             }
-            let tiles_x = w.div_ceil(tw);
-            let tiles_y = h.div_ceil(th);
-            let mut chunks = Vec::with_capacity((tiles_x as usize) * (tiles_y as usize));
-            for ty in 0..tiles_y {
-                for tx in 0..tiles_x {
-                    let x0 = tx * tw;
-                    let y0 = ty * th;
-                    let mut tile_samples = vec![0u16; (tw as usize) * (th as usize)];
-                    let vw = (w - x0).min(tw) as usize;
-                    let vh = (h - y0).min(th) as usize;
-                    for dy in 0..vh {
-                        let src_off = ((y0 as usize + dy) * (w as usize)) + (x0 as usize);
-                        let dst_off = dy * (tw as usize);
-                        for dx in 0..vw {
-                            tile_samples[dst_off + dx] = mosaic.samples[src_off + dx] & mask;
-                        }
-                    }
-                    let data =
-                        encode_chunk_samples(&tile_samples, tw, th, bits, big_endian, options)?;
-                    chunks.push(EncodedChunk { data });
-                }
+            if let Some((b, _)) = budget {
+                b.check_dimensions(tw, th)?;
             }
-            (true, Some(tw), Some(th), None, chunks)
+            (
+                true,
+                Some(tw),
+                Some(th),
+                None,
+                w.div_ceil(tw),
+                h.div_ceil(th),
+            )
         }
         None => {
             let rps = options.rows_per_strip.unwrap_or(h).max(1);
-            let strips = h.div_ceil(rps);
-            let mut chunks = Vec::with_capacity(strips as usize);
-            for s_idx in 0..strips {
-                let y0 = s_idx * rps;
-                let sh = (h - y0).min(rps);
-                let mut strip_samples = Vec::with_capacity((w as usize) * (sh as usize));
-                for dy in 0..sh {
-                    let off = (y0 as usize + dy as usize) * (w as usize);
-                    for &v in &mosaic.samples[off..off + (w as usize)] {
-                        strip_samples.push(v & mask);
-                    }
-                }
-                let data = encode_chunk_samples(&strip_samples, w, sh, bits, big_endian, options)?;
-                chunks.push(EncodedChunk { data });
-            }
-            (false, None, None, Some(rps), chunks)
+            (false, None, None, Some(rps), 1, h.div_ceil(rps))
         }
     };
+    let n_chunks_u64 = u64::from(grid_x)
+        .checked_mul(u64::from(grid_y))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "dng_encode_chunk_count",
+                Some(u64::from(grid_x)),
+                Some(u64::from(grid_y)),
+            )
+        })?;
+    if let Some((b, _)) = budget {
+        b.check_tile_count(n_chunks_u64)?;
+    }
+    let n_chunks = usize::try_from(n_chunks_u64)
+        .map_err(|_| ImgError::overflow("dng_encode_chunks_usize", Some(n_chunks_u64), None))?;
 
-    let cfa_bytes = cfa_pattern_to_bytes(pattern);
+    let is_cfa = input.cfa_pattern.is_some();
     let black = metadata.black_level.unwrap_or([0.0; 4]);
-    let white = metadata
-        .white_level
-        .unwrap_or([((1u32 << bits) - 1) as f32; 4]);
-    let neutral = metadata.as_shot_neutral.unwrap_or([1.0, 1.0, 1.0]);
+    let default_white = match sample_format {
+        DngSampleFormat::IeeeFloat => 1.0,
+        DngSampleFormat::Uint => ((1u32 << bits) - 1) as f32,
+    };
+    let white = metadata.white_level.unwrap_or([default_white; 4]);
     let cm1 =
         metadata
             .color_matrix_1
             .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     let illum1 = metadata.calibration_illuminant1.unwrap_or(21);
 
-    let black_rats: Vec<(u32, u32)> = black
+    let black_slice = if is_cfa { &black[..] } else { &black[..spp] };
+    let black_rats: Vec<(u32, u32)> = black_slice
         .iter()
         .map(|&v| f32_to_urational(v))
         .collect::<ImgResult<_>>()?;
-    let white_u32 = white_level_scalar_u32(&white)?;
-    let neutral_rats: Vec<(u32, u32)> = neutral
-        .iter()
-        .map(|&v| {
-            if !v.is_finite() || v <= 0.0 {
-                return Err(ImgError::malformed(
-                    "DNG AsShotNeutral entries must be finite and > 0",
-                    None,
-                ));
-            }
-            f32_to_urational(v)
-        })
-        .collect::<ImgResult<_>>()?;
+    let white_entry = build_white_level_entry(&white, spp, sample_format, is_cfa)?;
+    let (neutral_rats, white_xy_rats) = match (metadata.as_shot_neutral, metadata.as_shot_white_xy)
+    {
+        (None, Some(xy)) => (
+            None,
+            Some(vec![f32_to_urational(xy[0])?, f32_to_urational(xy[1])?]),
+        ),
+        (opt_n, _) => {
+            let neutral = opt_n.unwrap_or([1.0, 1.0, 1.0]);
+            let rats = neutral
+                .iter()
+                .map(|&v| {
+                    if !v.is_finite() || v <= 0.0 {
+                        return Err(ImgError::malformed(
+                            "DNG AsShotNeutral entries must be finite and > 0",
+                            None,
+                        ));
+                    }
+                    f32_to_urational(v)
+                })
+                .collect::<ImgResult<Vec<_>>>()?;
+            (Some(rats), None)
+        }
+    };
     let mut cm1_rats = Vec::with_capacity(9);
     for row in &cm1 {
         for &v in row {
             cm1_rats.push(f32_to_srational(v)?);
         }
     }
+    let tone_curve_flat = tone_curve.map(ProfileToneCurve::to_flat);
+    let masked_flat: Vec<u32> = metadata
+        .masked_areas
+        .iter()
+        .flat_map(|r| r.iter().copied())
+        .collect();
 
-    let mut out = Vec::new();
-    out.extend_from_slice(if big_endian { b"MM" } else { b"II" });
-    write_u16(&mut out, 42, big_endian);
-    write_u32(&mut out, 8, big_endian); // IFD0 starts immediately at offset 8
-
-    // Helper to build raw CFA IFD entries (either placed at IFD0 or as SubIFD).
     let build_raw_ifd_entries =
         |chunk_offsets: &[u32], chunk_counts: &[u32]| -> Vec<IfdWriteEntry> {
+            let photometric = if is_cfa {
+                PHOTOMETRIC_CFA
+            } else {
+                PHOTOMETRIC_LINEAR_RAW
+            };
             let mut entries = vec![
                 IfdWriteEntry::long(TAG_NEW_SUBFILE_TYPE, vec![0]),
                 IfdWriteEntry::long(TAG_IMAGE_WIDTH, vec![w]),
                 IfdWriteEntry::long(TAG_IMAGE_LENGTH, vec![h]),
-                IfdWriteEntry::short(TAG_BITS_PER_SAMPLE, vec![u16::from(bits)]),
+                IfdWriteEntry::short(TAG_BITS_PER_SAMPLE, vec![u16::from(bits); spp]),
                 IfdWriteEntry::short(TAG_COMPRESSION, vec![options.compression.tiff_code()]),
-                IfdWriteEntry::short(TAG_PHOTOMETRIC, vec![PHOTOMETRIC_CFA]),
-                IfdWriteEntry::short(TAG_SAMPLES_PER_PIXEL, vec![1]),
+                IfdWriteEntry::short(TAG_PHOTOMETRIC, vec![photometric]),
+                IfdWriteEntry::short(TAG_SAMPLES_PER_PIXEL, vec![spp_u16]),
                 IfdWriteEntry::short(TAG_PLANAR_CONFIG, vec![1]),
             ];
-
+            if sample_format == DngSampleFormat::IeeeFloat {
+                entries.push(IfdWriteEntry::short(
+                    TAG_SAMPLE_FORMAT,
+                    vec![sample_format.tiff_code(); spp],
+                ));
+            }
             if options.compression == DngCompression::Deflate && options.tiff_predictor != 1 {
                 entries.push(IfdWriteEntry::short(
                     TAG_PREDICTOR,
                     vec![options.tiff_predictor],
                 ));
             }
-
             if is_tiled {
                 entries.push(IfdWriteEntry::long(
                     TAG_TILE_WIDTH,
@@ -1362,21 +2861,30 @@ pub(crate) fn encode_dng_with_cfa(
                     chunk_counts.to_vec(),
                 ));
             }
-
-            entries.push(IfdWriteEntry::short(TAG_CFA_REPEAT_DIM, vec![2, 2]));
-            entries.push(IfdWriteEntry::bytes(TAG_CFA_PATTERN, cfa_bytes.to_vec()));
-            entries.push(IfdWriteEntry::short(TAG_BLACK_LEVEL_REPEAT_DIM, vec![2, 2]));
+            if let Some(pattern) = input.cfa_pattern {
+                entries.push(IfdWriteEntry::short(TAG_CFA_REPEAT_DIM, vec![2, 2]));
+                entries.push(IfdWriteEntry::bytes(
+                    TAG_CFA_PATTERN,
+                    cfa_pattern_to_bytes(pattern).to_vec(),
+                ));
+                entries.push(IfdWriteEntry::short(TAG_BLACK_LEVEL_REPEAT_DIM, vec![2, 2]));
+            } else {
+                entries.push(IfdWriteEntry::short(TAG_BLACK_LEVEL_REPEAT_DIM, vec![1, 1]));
+            }
             entries.push(IfdWriteEntry::rationals(
                 TAG_BLACK_LEVEL,
                 black_rats.clone(),
             ));
-            if let Ok(w16) = u16::try_from(white_u32) {
-                entries.push(IfdWriteEntry::short(TAG_WHITE_LEVEL, vec![w16]));
-            } else {
-                entries.push(IfdWriteEntry::long(TAG_WHITE_LEVEL, vec![white_u32]));
+            entries.push(white_entry.clone());
+            if let Some([cx, cy, cw, ch]) = metadata.default_crop {
+                entries.push(IfdWriteEntry::long(TAG_DEFAULT_CROP_ORIGIN, vec![cx, cy]));
+                entries.push(IfdWriteEntry::long(TAG_DEFAULT_CROP_SIZE, vec![cw, ch]));
             }
             if let Some(area) = metadata.active_area {
                 entries.push(IfdWriteEntry::long(TAG_ACTIVE_AREA, area.to_vec()));
+            }
+            if !masked_flat.is_empty() {
+                entries.push(IfdWriteEntry::long(TAG_MASKED_AREAS, masked_flat.clone()));
             }
             entries
         };
@@ -1388,6 +2896,9 @@ pub(crate) fn encode_dng_with_cfa(
         }
         if let Some(model) = &metadata.model {
             entries.push(IfdWriteEntry::ascii(TAG_MODEL, model));
+        }
+        if let Some(orient) = metadata.orientation {
+            entries.push(IfdWriteEntry::short(TAG_ORIENTATION, vec![orient]));
         }
         entries.push(IfdWriteEntry::bytes(
             TAG_DNG_VERSION,
@@ -1404,27 +2915,33 @@ pub(crate) fn encode_dng_with_cfa(
             TAG_COLOR_MATRIX_1,
             cm1_rats.clone(),
         ));
-        entries.push(IfdWriteEntry::rationals(
-            TAG_AS_SHOT_NEUTRAL,
-            neutral_rats.clone(),
-        ));
+        if let Some(ref rats) = neutral_rats {
+            entries.push(IfdWriteEntry::rationals(TAG_AS_SHOT_NEUTRAL, rats.clone()));
+        } else if let Some(ref xy_rats) = white_xy_rats {
+            entries.push(IfdWriteEntry::rationals(
+                TAG_AS_SHOT_WHITE_XY,
+                xy_rats.clone(),
+            ));
+        }
         entries.push(IfdWriteEntry::short(
             TAG_CALIBRATION_ILLUMINANT_1,
             vec![illum1],
         ));
+        if let Some(ref flat) = tone_curve_flat {
+            entries.push(IfdWriteEntry::floats(TAG_PROFILE_TONE_CURVE, flat.clone()));
+        }
         entries
     };
 
-    if options.emit_subifd_preview {
-        // IFD0 = 2x2 grayscale preview thumbnail + DNG tags + SubIFDs pointer -> SubIFD0 (full CFA raw).
-        let preview_pixels = [0u8, 128, 128, 255];
-        let dummy_chunk_offs = vec![0u32; encoded_chunks.len()];
-        let chunk_counts: Vec<u32> = encoded_chunks
-            .iter()
-            .map(|c| u32::try_from(c.data.len()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ImgError::overflow("dng_chunk_len_u32", None, None))?;
+    // Compute exact fixed IFD wire size up front so encoded chunks stream straight into `out`
+    // without retaining a second copy of all encoded chunks alongside `out`.
+    let preview_pixels = [0u8, 128, 128, 255];
+    let table_bytes = n_chunks_u64.saturating_mul(8);
+    check_encode_live(budget, table_bytes)?;
+    let mut chunk_offsets = vec![0u32; n_chunks];
+    let mut chunk_counts = vec![0u32; n_chunks];
 
+    let (ifd_end, sub_layout, payload_start) = if options.emit_subifd_preview {
         let mut ifd0_entries = build_top_metadata_entries();
         ifd0_entries.push(IfdWriteEntry::long(TAG_NEW_SUBFILE_TYPE, vec![1]));
         ifd0_entries.push(IfdWriteEntry::long(TAG_IMAGE_WIDTH, vec![2]));
@@ -1441,32 +2958,13 @@ pub(crate) fn encode_dng_with_cfa(
         ifd0_entries.push(IfdWriteEntry::long(TAG_STRIP_BYTE_COUNTS, vec![4]));
         ifd0_entries.push(IfdWriteEntry::ifd_ptrs(TAG_SUB_IFDS, vec![0]));
 
-        let sub_dummy = build_raw_ifd_entries(&dummy_chunk_offs, &chunk_counts);
-
-        // Two-pass offset layout: reserve space for IFD0 + SubIFD0 + payloads, then write actual offsets.
+        let sub_dummy = build_raw_ifd_entries(&chunk_offsets, &chunk_counts);
         let ifd0_size = ifd_wire_size(&ifd0_entries);
         let sub_offset = u32::try_from(8usize + ifd0_size)
             .map_err(|_| ImgError::overflow("dng_subifd_offset", None, None))?;
         let sub_size = ifd_wire_size(&sub_dummy);
         let preview_offset = u32::try_from(8usize + ifd0_size + sub_size)
             .map_err(|_| ImgError::overflow("dng_preview_offset", None, None))?;
-        let mut cursor_pos = preview_offset as usize + preview_pixels.len();
-        let mut real_chunk_offsets = Vec::with_capacity(encoded_chunks.len());
-        for c in &encoded_chunks {
-            let off_u32 = u32::try_from(cursor_pos).map_err(|_| {
-                ImgError::overflow("dng_chunk_offset_u32", Some(cursor_pos as u64), None)
-            })?;
-            real_chunk_offsets.push(off_u32);
-            cursor_pos = cursor_pos.checked_add(c.data.len()).ok_or_else(|| {
-                ImgError::overflow(
-                    "dng_total_file_bytes",
-                    Some(cursor_pos as u64),
-                    Some(c.data.len() as u64),
-                )
-            })?;
-        }
-
-        // Update IFD0 StripOffsets + SubIFDs, and SubIFD0 chunk offsets.
         for e in &mut ifd0_entries {
             if e.tag == TAG_STRIP_OFFSETS {
                 *e = IfdWriteEntry::long(TAG_STRIP_OFFSETS, vec![preview_offset]);
@@ -1474,58 +2972,224 @@ pub(crate) fn encode_dng_with_cfa(
                 *e = IfdWriteEntry::ifd_ptrs(TAG_SUB_IFDS, vec![sub_offset]);
             }
         }
-        let sub_real = build_raw_ifd_entries(&real_chunk_offsets, &chunk_counts);
-
-        write_ifd(&mut out, 8, &ifd0_entries, big_endian)?;
-        debug_assert_eq!(out.len(), sub_offset as usize);
-        write_ifd(&mut out, sub_offset as usize, &sub_real, big_endian)?;
-        debug_assert_eq!(out.len(), preview_offset as usize);
-        out.extend_from_slice(&preview_pixels);
-        for c in &encoded_chunks {
-            out.extend_from_slice(&c.data);
-        }
+        (
+            preview_offset as usize,
+            Some((ifd0_entries, sub_offset, preview_offset)),
+            preview_offset as usize + preview_pixels.len(),
+        )
     } else {
-        let dummy_chunk_offs = vec![0u32; encoded_chunks.len()];
-        let chunk_counts: Vec<u32> = encoded_chunks
-            .iter()
-            .map(|c| u32::try_from(c.data.len()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ImgError::overflow("dng_chunk_len_u32", None, None))?;
-
         let mut entries = build_top_metadata_entries();
-        entries.extend(build_raw_ifd_entries(&dummy_chunk_offs, &chunk_counts));
+        entries.extend(build_raw_ifd_entries(&chunk_offsets, &chunk_counts));
+        let end = 8usize + ifd_wire_size(&entries);
+        (end, None, end)
+    };
 
-        let ifd0_size = ifd_wire_size(&entries);
-        let mut cursor_pos = 8usize + ifd0_size;
-        let mut real_chunk_offsets = Vec::with_capacity(encoded_chunks.len());
-        for c in &encoded_chunks {
-            let off_u32 = u32::try_from(cursor_pos).map_err(|_| {
-                ImgError::overflow("dng_chunk_offset_u32", Some(cursor_pos as u64), None)
+    check_encode_live(budget, payload_start as u64)?;
+    let mut out = if let Some((b, _)) = budget {
+        try_alloc_vec_filled(payload_start, 0u8, b)?
+    } else {
+        vec![0u8; payload_start]
+    };
+    out[0..2].copy_from_slice(if big_endian { b"MM" } else { b"II" });
+    out[2..4].copy_from_slice(&if big_endian {
+        42u16.to_be_bytes()
+    } else {
+        42u16.to_le_bytes()
+    });
+    out[4..8].copy_from_slice(&if big_endian {
+        8u32.to_be_bytes()
+    } else {
+        8u32.to_le_bytes()
+    });
+    if sub_layout.is_some() {
+        out[ifd_end..payload_start].copy_from_slice(&preview_pixels);
+    }
+
+    let default_pred_budget = ResourceBudget {
+        max_live_bytes: u64::MAX,
+        ..ResourceBudget::default()
+    };
+    let mut row_scratch = Vec::new();
+    let mut u16_scratch = Vec::new();
+    let mut f32_scratch = Vec::new();
+    let mask = u16::MAX >> (16 - bits.min(16));
+    let mut chunk_idx = 0usize;
+
+    for gy in 0..grid_y {
+        for gx in 0..grid_x {
+            let (x0, y0, cw, ch, vw, vh) = if is_tiled {
+                let tw = tile_w.unwrap_or(w);
+                let th = tile_h.unwrap_or(h);
+                let x0 = gx * tw;
+                let y0 = gy * th;
+                (x0, y0, tw, th, (w - x0).min(tw), (h - y0).min(th))
+            } else {
+                let rps = rows_per_strip.unwrap_or(h);
+                let y0 = gy * rps;
+                let sh = (h - y0).min(rps);
+                (0, y0, w, sh, w, sh)
+            };
+            let chunk_elems = (cw as usize)
+                .checked_mul(ch as usize)
+                .and_then(|p| p.checked_mul(spp))
+                .ok_or_else(|| ImgError::overflow("dng_encode_chunk_elems", None, None))?;
+            let packed_bytes = expected_packed_bytes_spp(cw, ch, spp_u16, bits)?;
+            let needs_copy =
+                is_tiled || (matches!(input.samples, DngEncodeSamples::U16(_)) && mask != u16::MAX);
+            let copy_bytes = if needs_copy {
+                (chunk_elems as u64).saturating_mul(sample_format.decoded_sample_bytes())
+            } else {
+                0
+            };
+            let fp_row_bytes = if options.tiff_predictor == 3 {
+                u64::from(cw)
+                    .saturating_mul(u64::from(spp_u16))
+                    .saturating_mul(u64::from(bits / 8))
+            } else {
+                0
+            };
+            let chunk_work = match options.compression {
+                DngCompression::Uncompressed => copy_bytes.saturating_add(packed_bytes),
+                DngCompression::Deflate => copy_bytes
+                    .saturating_add(packed_bytes)
+                    .saturating_add(fp_row_bytes),
+                DngCompression::LosslessJpeg => copy_bytes,
+            };
+            check_encode_live(budget, (out.len() as u64).saturating_add(chunk_work))?;
+            let max_chunk_out = budget.map(|(b, base)| {
+                (
+                    b.max_live_bytes,
+                    b.max_live_bytes
+                        .saturating_sub(base)
+                        .saturating_sub(out.len() as u64)
+                        .saturating_sub(copy_bytes),
+                )
+            });
+            let pred_budget = budget.map_or(&default_pred_budget, |(b, _)| b);
+
+            let data = match input.samples {
+                DngEncodeSamples::U16(all) => {
+                    let slice: &[u16] = if !needs_copy {
+                        let start = (y0 as usize) * (w as usize) * spp;
+                        &all[start..start + chunk_elems]
+                    } else {
+                        if u16_scratch.len() != chunk_elems {
+                            u16_scratch = try_alloc_vec_filled(chunk_elems, 0u16, pred_budget)?;
+                        } else if is_tiled {
+                            u16_scratch.fill(0);
+                        }
+                        let src_stride = (w as usize) * spp;
+                        let dst_stride = (cw as usize) * spp;
+                        let copy_len = (vw as usize) * spp;
+                        let x_off = (x0 as usize) * spp;
+                        for dy in 0..(vh as usize) {
+                            let s_off = (y0 as usize + dy) * src_stride + x_off;
+                            let d_off = dy * dst_stride;
+                            for (d, &s) in u16_scratch[d_off..d_off + copy_len]
+                                .iter_mut()
+                                .zip(&all[s_off..s_off + copy_len])
+                            {
+                                *d = s & mask;
+                            }
+                        }
+                        &u16_scratch
+                    };
+                    encode_chunk_samples(
+                        slice,
+                        ChunkEncodeSpec {
+                            w: cw,
+                            h: ch,
+                            spp: spp_u16,
+                            bits,
+                            big_endian,
+                            max_out: max_chunk_out,
+                        },
+                        options,
+                        &mut row_scratch,
+                        pred_budget,
+                    )?
+                }
+                DngEncodeSamples::F32(all) => {
+                    let slice: &[f32] = if !is_tiled {
+                        let start = (y0 as usize) * (w as usize) * spp;
+                        &all[start..start + chunk_elems]
+                    } else {
+                        if f32_scratch.len() != chunk_elems {
+                            f32_scratch = try_alloc_vec_filled(chunk_elems, 0.0f32, pred_budget)?;
+                        } else {
+                            f32_scratch.fill(0.0);
+                        }
+                        let src_stride = (w as usize) * spp;
+                        let dst_stride = (cw as usize) * spp;
+                        let copy_len = (vw as usize) * spp;
+                        let x_off = (x0 as usize) * spp;
+                        for dy in 0..(vh as usize) {
+                            let s_off = (y0 as usize + dy) * src_stride + x_off;
+                            let d_off = dy * dst_stride;
+                            f32_scratch[d_off..d_off + copy_len]
+                                .copy_from_slice(&all[s_off..s_off + copy_len]);
+                        }
+                        &f32_scratch
+                    };
+                    encode_chunk_float(
+                        slice,
+                        ChunkEncodeSpec {
+                            w: cw,
+                            h: ch,
+                            spp: spp_u16,
+                            bits,
+                            big_endian,
+                            max_out: max_chunk_out,
+                        },
+                        options,
+                        &mut row_scratch,
+                        pred_budget,
+                    )?
+                }
+            };
+
+            let off_u32 = u32::try_from(out.len()).map_err(|_| {
+                ImgError::overflow("dng_chunk_offset_u32", Some(out.len() as u64), None)
             })?;
-            real_chunk_offsets.push(off_u32);
-            cursor_pos = cursor_pos.checked_add(c.data.len()).ok_or_else(|| {
+            let cnt_u32 = u32::try_from(data.len())
+                .map_err(|_| ImgError::overflow("dng_chunk_len_u32", None, None))?;
+            let next_len = out.len().checked_add(data.len()).ok_or_else(|| {
                 ImgError::overflow(
                     "dng_total_file_bytes",
-                    Some(cursor_pos as u64),
-                    Some(c.data.len() as u64),
+                    Some(out.len() as u64),
+                    Some(data.len() as u64),
                 )
             })?;
-        }
-        let target_tag = if is_tiled {
-            TAG_TILE_OFFSETS
-        } else {
-            TAG_STRIP_OFFSETS
-        };
-        for e in &mut entries {
-            if e.tag == target_tag {
-                *e = IfdWriteEntry::long(target_tag, real_chunk_offsets.clone());
+            check_encode_live(budget, next_len as u64)?;
+            if out.try_reserve(data.len()).is_err() {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    budget.map_or(u64::MAX, |(b, _)| b.max_live_bytes),
+                    next_len as u64,
+                ));
             }
-        }
-        write_ifd(&mut out, 8, &entries, big_endian)?;
-        for c in &encoded_chunks {
-            out.extend_from_slice(&c.data);
+            out.extend_from_slice(&data);
+            chunk_offsets[chunk_idx] = off_u32;
+            chunk_counts[chunk_idx] = cnt_u32;
+            chunk_idx += 1;
         }
     }
+
+    // Patch the reserved IFD region with the final chunk offsets and byte counts.
+    let mut ifd_buf = Vec::with_capacity(ifd_end - 8);
+    if let Some((ifd0_entries, sub_offset, preview_offset)) = sub_layout {
+        let sub_real = build_raw_ifd_entries(&chunk_offsets, &chunk_counts);
+        write_ifd(&mut ifd_buf, 8, &ifd0_entries, big_endian)?;
+        debug_assert_eq!(8 + ifd_buf.len(), sub_offset as usize);
+        write_ifd(&mut ifd_buf, sub_offset as usize, &sub_real, big_endian)?;
+        debug_assert_eq!(8 + ifd_buf.len(), preview_offset as usize);
+    } else {
+        let mut entries = build_top_metadata_entries();
+        entries.extend(build_raw_ifd_entries(&chunk_offsets, &chunk_counts));
+        write_ifd(&mut ifd_buf, 8, &entries, big_endian)?;
+    }
+    debug_assert_eq!(ifd_buf.len(), ifd_end - 8);
+    out[8..ifd_end].copy_from_slice(&ifd_buf);
 
     Ok(out)
 }
@@ -1698,23 +3362,30 @@ fn inspect_dng_source(
 
     let has_dng_version = ifd0.raw_tags.contains_key(&TAG_DNG_VERSION);
 
-    // Choose primary CFA IFD: prefer SubIFD with PhotometricInterpretation == 32803 and NewSubfileType == 0,
-    // else highest-pixel-count CFA SubIFD, else IFD0 / top_ifds with CFA.
-    let is_cfa_ifd = |ifd: &ParsedIfd| -> ImgResult<bool> {
+    // Choose primary raw IFD: prefer NewSubfileType == 0, then CFA (32803) over LinearRaw (34892),
+    // then highest pixel count across SubIFDs followed by IFD0 / top_ifds.
+    // Returns Some(is_linear_raw) when the IFD is a DNG raw image IFD.
+    let raw_ifd_kind = |ifd: &ParsedIfd| -> ImgResult<Option<bool>> {
         if let Some(t) = ifd.raw_tags.get(&TAG_PHOTOMETRIC) {
             let vals = ctx.read_tag_u64_vec(t)?;
-            Ok(vals.first().copied() == Some(u64::from(PHOTOMETRIC_CFA)))
+            match vals.first().copied() {
+                Some(v) if v == u64::from(PHOTOMETRIC_CFA) => Ok(Some(false)),
+                Some(v) if v == u64::from(PHOTOMETRIC_LINEAR_RAW) => Ok(Some(true)),
+                _ => Ok(None),
+            }
+        } else if ifd.raw_tags.contains_key(&TAG_CFA_PATTERN) {
+            Ok(Some(false))
         } else {
-            Ok(ifd.raw_tags.contains_key(&TAG_CFA_PATTERN))
+            Ok(None)
         }
     };
 
-    let mut chosen: Option<&ParsedIfd> = None;
-    let mut best_score: (u8, u64) = (0, 0);
+    let mut chosen: Option<(&ParsedIfd, bool)> = None;
+    let mut best_score: (u8, u8, u64) = (0, 0, 0);
     for cand in sub_ifds.iter().chain(top_ifds.iter()) {
-        if !is_cfa_ifd(cand)? {
+        let Some(is_linear) = raw_ifd_kind(cand)? else {
             continue;
-        }
+        };
         let subfile = if let Some(t) = cand.raw_tags.get(&TAG_NEW_SUBFILE_TYPE) {
             ctx.read_tag_u64_vec(t)?.first().copied().unwrap_or(0)
         } else {
@@ -1735,18 +3406,25 @@ fn inspect_dng_source(
             .and_then(|v| v.first().copied())
             .unwrap_or(0);
         let primary_bonus = u8::from(subfile == 0);
+        let cfa_bonus = u8::from(!is_linear);
         let px = w.saturating_mul(h);
-        if chosen.is_none() || (primary_bonus, px) > best_score {
-            chosen = Some(cand);
-            best_score = (primary_bonus, px);
+        if chosen.is_none() || (primary_bonus, cfa_bonus, px) > best_score {
+            chosen = Some((cand, is_linear));
+            best_score = (primary_bonus, cfa_bonus, px);
         }
     }
 
-    let raw_ifd = chosen.ok_or_else(|| {
+    let (raw_ifd, is_linear_raw) = chosen.ok_or_else(|| {
         if has_dng_version {
-            ImgError::unsupported("DNG container does not contain a Bayer CFA image IFD", None)
+            ImgError::unsupported(
+                "DNG container does not contain a Bayer CFA or LinearRaw image IFD",
+                None,
+            )
         } else {
-            ImgError::malformed("TIFF container is not a Bayer CFA DNG", Some(0))
+            ImgError::malformed(
+                "TIFF container is not a Bayer CFA or LinearRaw DNG",
+                Some(0),
+            )
         }
     })?;
 
@@ -1789,12 +3467,20 @@ fn inspect_dng_source(
     let spp = ctx
         .optional_tag_u64(raw_ifd, TAG_SAMPLES_PER_PIXEL)?
         .unwrap_or(1);
-    if spp != 1 {
+    if is_linear_raw {
+        if !matches!(spp, 1 | 3) {
+            return Err(ImgError::unsupported(
+                format!("LinearRaw DNG requires SamplesPerPixel in {{1, 3}}, got {spp}"),
+                None,
+            ));
+        }
+    } else if spp != 1 {
         return Err(ImgError::unsupported(
             format!("Bayer CFA DNG requires SamplesPerPixel = 1, got {spp}"),
             None,
         ));
     }
+    let samples_per_pixel = spp as u16;
 
     let planar = ctx
         .optional_tag_u64(raw_ifd, TAG_PLANAR_CONFIG)?
@@ -1806,16 +3492,59 @@ fn inspect_dng_source(
         ));
     }
 
-    let bps_u64 = ctx
-        .optional_tag_u64(raw_ifd, TAG_BITS_PER_SAMPLE)?
-        .unwrap_or(16);
-    if !(8..=16).contains(&bps_u64) {
-        return Err(ImgError::malformed_bounds(
-            "DNG BitsPerSample must be in 8..=16",
-            None,
-            16,
-            bps_u64,
-        ));
+    let sample_format = if let Some(sf_tag) = raw_ifd.raw_tags.get(&TAG_SAMPLE_FORMAT) {
+        let vals = ctx.read_tag_u64_vec(sf_tag)?;
+        let Some(&first) = vals.first() else {
+            return Err(ImgError::malformed(
+                "empty DNG SampleFormat tag (339)",
+                None,
+            ));
+        };
+        if vals.iter().any(|&v| v != first) {
+            return Err(ImgError::unsupported(
+                format!("DNG SampleFormat entries must be uniform, got {vals:?}"),
+                None,
+            ));
+        }
+        DngSampleFormat::from_tiff_code(first)?
+    } else {
+        DngSampleFormat::Uint
+    };
+
+    let bps_u64 = if let Some(bps_tag) = raw_ifd.raw_tags.get(&TAG_BITS_PER_SAMPLE) {
+        let vals = ctx.read_tag_u64_vec(bps_tag)?;
+        let Some(&first) = vals.first() else {
+            return Err(ImgError::malformed(
+                "empty DNG BitsPerSample tag (258)",
+                None,
+            ));
+        };
+        if vals.iter().any(|&v| v != first) {
+            return Err(ImgError::unsupported(
+                format!("DNG BitsPerSample entries must be uniform, got {vals:?}"),
+                None,
+            ));
+        }
+        first
+    } else {
+        16
+    };
+    match sample_format {
+        DngSampleFormat::Uint if !(8..=16).contains(&bps_u64) => {
+            return Err(ImgError::malformed_bounds(
+                "DNG BitsPerSample must be in 8..=16",
+                None,
+                16,
+                bps_u64,
+            ));
+        }
+        DngSampleFormat::IeeeFloat if !matches!(bps_u64, 16 | 24 | 32) => {
+            return Err(ImgError::unsupported(
+                format!("floating-point DNG BitsPerSample must be 16, 24, or 32, got {bps_u64}"),
+                None,
+            ));
+        }
+        _ => {}
     }
     let bit_depth = BitDepth::new(bps_u64 as u8)?;
 
@@ -1827,31 +3556,35 @@ fn inspect_dng_source(
 
     let predictor = ctx.optional_tag_u64(raw_ifd, TAG_PREDICTOR)?.unwrap_or(1);
     let predictor_u16 = u16::try_from(predictor).unwrap_or(u16::MAX);
-    if !matches!(predictor_u16, 1 | 2) {
-        return Err(ImgError::unsupported(
-            format!("unsupported DNG TIFF Predictor={predictor_u16}"),
-            None,
-        ));
-    }
+    validate_dng_format_combo(
+        sample_format,
+        bit_depth.bits(),
+        compression,
+        predictor_u16,
+        false,
+    )?;
 
-    // Require and validate CFARepeatPatternDim == [2, 2]
-    let dim_tag = raw_ifd.raw_tags.get(&TAG_CFA_REPEAT_DIM).ok_or_else(|| {
-        ImgError::malformed("DNG CFA IFD missing CFARepeatPatternDim tag (33421)", None)
-    })?;
-    let dims = ctx.read_tag_u64_vec(dim_tag)?;
-    if dims != [2, 2] {
-        return Err(ImgError::malformed(
-            format!("DNG CFARepeatPatternDim must be [2, 2], got {dims:?}"),
-            None,
-        ));
-    }
+    let cfa_pattern = if is_linear_raw {
+        CfaPattern::Rggb
+    } else {
+        // Require and validate CFARepeatPatternDim == [2, 2]
+        let dim_tag = raw_ifd.raw_tags.get(&TAG_CFA_REPEAT_DIM).ok_or_else(|| {
+            ImgError::malformed("DNG CFA IFD missing CFARepeatPatternDim tag (33421)", None)
+        })?;
+        let dims = ctx.read_tag_u64_vec(dim_tag)?;
+        if dims != [2, 2] {
+            return Err(ImgError::malformed(
+                format!("DNG CFARepeatPatternDim must be [2, 2], got {dims:?}"),
+                None,
+            ));
+        }
 
-    let cfa_tag = raw_ifd
-        .raw_tags
-        .get(&TAG_CFA_PATTERN)
-        .ok_or_else(|| ImgError::malformed("DNG CFA IFD missing CFAPattern tag (33422)", None))?;
-    let cfa_bytes = ctx.read_tag_bytes(cfa_tag)?;
-    let cfa_pattern = cfa_bytes_to_pattern(&cfa_bytes)?;
+        let cfa_tag = raw_ifd.raw_tags.get(&TAG_CFA_PATTERN).ok_or_else(|| {
+            ImgError::malformed("DNG CFA IFD missing CFAPattern tag (33422)", None)
+        })?;
+        let cfa_bytes = ctx.read_tag_bytes(cfa_tag)?;
+        cfa_bytes_to_pattern(&cfa_bytes)?
+    };
 
     // ActiveArea validation
     let active_area = if let Some(aa_tag) = raw_ifd.raw_tags.get(&TAG_ACTIVE_AREA) {
@@ -1872,23 +3605,20 @@ fn inspect_dng_source(
             .map_err(|_| ImgError::malformed("ActiveArea bottom overflows u32", None))?;
         let right = u32::try_from(vals[3])
             .map_err(|_| ImgError::malformed("ActiveArea right overflows u32", None))?;
-        if top >= bottom || bottom > height || left >= right || right > width {
-            return Err(ImgError::malformed_bounds(
-                format!(
-                    "DNG ActiveArea [{top}, {left}, {bottom}, {right}] invalid for {width}x{height}"
-                ),
-                None,
-                u64::from(width).max(u64::from(height)),
-                u64::from(bottom).max(u64::from(right)),
-            ));
-        }
+        validate_dng_active_area([top, left, bottom, right], width, height, "DNG ActiveArea")?;
         Some([top, left, bottom, right])
     } else {
         None
     };
 
+    let masked_areas = read_dng_masked_areas(&ctx, raw_ifd, active_area, width, height)?;
+    let default_crop = read_dng_default_crop(&ctx, raw_ifd, active_area, width, height)?;
+
     // Strip or tile geometry + full pre-allocation bounds & bomb checks
-    let total_image_raw_bytes = expected_packed_bytes(width, height, bit_depth.bits())?;
+    let decoded_px_bytes =
+        u64::from(samples_per_pixel).saturating_mul(sample_format.decoded_sample_bytes());
+    let total_image_raw_bytes =
+        expected_packed_bytes_spp(width, height, samples_per_pixel, bit_depth.bits())?;
     let has_tiles = raw_ifd.raw_tags.contains_key(&TAG_TILE_OFFSETS)
         || raw_ifd.raw_tags.contains_key(&TAG_TILE_WIDTH);
     let mut chunks = Vec::new();
@@ -1902,11 +3632,12 @@ fn inspect_dng_source(
             ));
         }
         let tile_px = budget.check_dimensions(tw, th)?;
-        let tile_bytes = tile_px
-            .checked_mul(2)
-            .ok_or_else(|| ImgError::overflow("dng_tile_bytes", Some(tile_px), Some(2)))?;
+        let tile_bytes = tile_px.checked_mul(decoded_px_bytes).ok_or_else(|| {
+            ImgError::overflow("dng_tile_bytes", Some(tile_px), Some(decoded_px_bytes))
+        })?;
         budget.check_alloc_bytes(tile_bytes)?;
-        let expected_tile_raw = expected_packed_bytes(tw, th, bit_depth.bits())?;
+        let expected_tile_raw =
+            expected_packed_bytes_spp(tw, th, samples_per_pixel, bit_depth.bits())?;
 
         let tiles_x = width.div_ceil(tw);
         let tiles_y = height.div_ceil(th);
@@ -2007,11 +3738,12 @@ fn inspect_dng_source(
                     Some(u64::from(sh)),
                 )
             })?;
-            let strip_bytes = strip_px
-                .checked_mul(2)
-                .ok_or_else(|| ImgError::overflow("dng_strip_bytes", Some(strip_px), Some(2)))?;
+            let strip_bytes = strip_px.checked_mul(decoded_px_bytes).ok_or_else(|| {
+                ImgError::overflow("dng_strip_bytes", Some(strip_px), Some(decoded_px_bytes))
+            })?;
             budget.check_alloc_bytes(strip_bytes)?;
-            let expected_strip_raw = expected_packed_bytes(width, sh, bit_depth.bits())?;
+            let expected_strip_raw =
+                expected_packed_bytes_spp(width, sh, samples_per_pixel, bit_depth.bits())?;
             let off = offs[s_idx as usize];
             let cnt = cnts[s_idx as usize];
             ctx.validate_chunk_bounds(
@@ -2046,14 +3778,22 @@ fn inspect_dng_source(
     let make = ctx.read_optional_ascii(ifd0, TAG_MAKE)?;
     let model = ctx.read_optional_ascii(ifd0, TAG_MODEL)?;
     let unique_camera_model = ctx.read_optional_ascii(ifd0, TAG_UNIQUE_CAMERA_MODEL)?;
+    let orientation = match ctx.optional_tag_u64(ifd0, TAG_ORIENTATION)? {
+        Some(v) => Some(v),
+        None => ctx.optional_tag_u64(raw_ifd, TAG_ORIENTATION)?,
+    }
+    .and_then(|v| u16::try_from(v).ok())
+    .filter(|v| (1..=8).contains(v));
 
-    let black_level = ctx.read_optional_quad_f32(raw_ifd, ifd0, TAG_BLACK_LEVEL)?;
-    let white_level = ctx.read_optional_quad_f32(raw_ifd, ifd0, TAG_WHITE_LEVEL)?;
+    let black_level = read_dng_level_quad(&ctx, raw_ifd, ifd0, TAG_BLACK_LEVEL, is_linear_raw)?;
+    let white_level = read_dng_level_quad(&ctx, raw_ifd, ifd0, TAG_WHITE_LEVEL, is_linear_raw)?;
     let as_shot_neutral = ctx.read_optional_triple_f32(ifd0, raw_ifd, TAG_AS_SHOT_NEUTRAL)?;
+    let as_shot_white_xy = read_dng_as_shot_white_xy(&ctx, ifd0, raw_ifd)?;
     let calibration_illuminant1 = ctx
         .optional_tag_u64(ifd0, TAG_CALIBRATION_ILLUMINANT_1)?
         .and_then(|v| u16::try_from(v).ok());
     let color_matrix_1 = ctx.read_optional_matrix_3x3(ifd0, raw_ifd, TAG_COLOR_MATRIX_1)?;
+    let profile_tone_curve = read_optional_tone_curve(&ctx, ifd0, raw_ifd)?;
     let camera_profile = read_dcp_from_ifds(
         &ctx,
         ifd0,
@@ -2063,6 +3803,7 @@ fn inspect_dng_source(
             color_matrix_1,
             calibration_illuminant1,
             unique_camera_model: unique_camera_model.as_deref(),
+            tone_curve: profile_tone_curve.as_ref(),
         },
     )?
     .map(Box::new);
@@ -2077,7 +3818,13 @@ fn inspect_dng_source(
             width,
             height,
             active_area,
+            masked_areas,
+            default_crop,
+            orientation,
             cfa_pattern,
+            is_linear_raw,
+            samples_per_pixel,
+            sample_format,
             bit_depth,
             compression,
             predictor: predictor_u16,
@@ -2088,8 +3835,10 @@ fn inspect_dng_source(
             black_level,
             white_level,
             as_shot_neutral,
+            as_shot_white_xy,
             calibration_illuminant1,
             color_matrix_1,
+            profile_tone_curve,
             camera_profile,
             opcode_lists,
             endianness: if big_endian {
@@ -2104,6 +3853,188 @@ fn inspect_dng_source(
         total_image_raw_bytes,
         chunks,
     })
+}
+
+fn read_dng_level_quad<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    primary: &ParsedIfd,
+    secondary: &ParsedIfd,
+    tag: u16,
+    is_linear_raw: bool,
+) -> ImgResult<Option<[f32; 4]>> {
+    if !is_linear_raw {
+        return ctx.read_optional_quad_f32(primary, secondary, tag);
+    }
+    let Some(entry) = primary
+        .raw_tags
+        .get(&tag)
+        .or_else(|| secondary.raw_tags.get(&tag))
+    else {
+        return Ok(None);
+    };
+    let vals = ctx.read_tag_f32_vec(entry)?;
+    match vals.as_slice() {
+        [a] => Ok(Some([*a; 4])),
+        [a, b, c] => Ok(Some([*a, *b, *c, *b])),
+        [a, b, c, d, ..] => Ok(Some([*a, *b, *c, *d])),
+        _ => Ok(None),
+    }
+}
+
+fn read_dng_masked_areas<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    raw_ifd: &ParsedIfd,
+    active_area: Option<[u32; 4]>,
+    width: u32,
+    height: u32,
+) -> ImgResult<Vec<[u32; 4]>> {
+    let Some(tag) = raw_ifd.raw_tags.get(&TAG_MASKED_AREAS) else {
+        return Ok(Vec::new());
+    };
+    if tag.count > (MAX_MASKED_AREAS as u64) * 4 {
+        return Err(ImgError::malformed_bounds(
+            "DNG MaskedAreas (50830) exceeds maximum rectangle count",
+            None,
+            (MAX_MASKED_AREAS as u64) * 4,
+            tag.count,
+        ));
+    }
+    let vals = ctx.read_tag_u64_vec(tag)?;
+    if !vals.len().is_multiple_of(4) {
+        return Err(ImgError::malformed(
+            format!(
+                "DNG MaskedAreas (50830) count must be a multiple of 4, got {}",
+                vals.len()
+            ),
+            None,
+        ));
+    }
+    let mut areas = Vec::with_capacity(vals.len() / 4);
+    for quad in vals.as_chunks::<4>().0 {
+        let mut r = [0u32; 4];
+        for (d, &v) in r.iter_mut().zip(quad) {
+            *d = u32::try_from(v)
+                .map_err(|_| ImgError::malformed("DNG MaskedAreas entry overflows u32", None))?;
+        }
+        areas.push(r);
+    }
+    validate_masked_areas(&areas, active_area, width, height)?;
+    Ok(areas)
+}
+
+pub(crate) fn read_dng_crop_pair<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    tag: &RawTagEntry,
+    name: &str,
+) -> ImgResult<[u32; 2]> {
+    if tag.count != 2 {
+        return Err(ImgError::malformed_bounds(
+            format!("{name} must have 2 entries"),
+            None,
+            2,
+            tag.count,
+        ));
+    }
+    let vals = if tag.field_type == TYPE_RATIONAL {
+        let fs = ctx.read_tag_f32_vec(tag)?;
+        if fs.len() != 2 {
+            return Err(ImgError::malformed_bounds(
+                format!("{name} must have 2 entries"),
+                None,
+                2,
+                fs.len() as u64,
+            ));
+        }
+        let mut out = [0u32; 2];
+        for (d, &v) in out.iter_mut().zip(&fs) {
+            if !v.is_finite() || v < 0.0 || v > u32::MAX as f32 {
+                return Err(ImgError::malformed(
+                    format!("{name} entry {v} is out of range"),
+                    None,
+                ));
+            }
+            *d = v.round() as u32;
+        }
+        out
+    } else {
+        let us = ctx.read_tag_u64_vec(tag)?;
+        if us.len() != 2 {
+            return Err(ImgError::malformed_bounds(
+                format!("{name} must have 2 entries"),
+                None,
+                2,
+                us.len() as u64,
+            ));
+        }
+        [
+            u32::try_from(us[0])
+                .map_err(|_| ImgError::malformed(format!("{name} overflows u32"), None))?,
+            u32::try_from(us[1])
+                .map_err(|_| ImgError::malformed(format!("{name} overflows u32"), None))?,
+        ]
+    };
+    Ok(vals)
+}
+
+pub(crate) fn read_dng_default_crop<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    raw_ifd: &ParsedIfd,
+    active_area: Option<[u32; 4]>,
+    width: u32,
+    height: u32,
+) -> ImgResult<Option<[u32; 4]>> {
+    let origin_tag = raw_ifd.raw_tags.get(&TAG_DEFAULT_CROP_ORIGIN);
+    let size_tag = raw_ifd.raw_tags.get(&TAG_DEFAULT_CROP_SIZE);
+    if origin_tag.is_none() && size_tag.is_none() {
+        return Ok(None);
+    }
+    let [aa_t, aa_l, aa_b, aa_r] = active_area.unwrap_or([0, 0, height, width]);
+    let (aa_w, aa_h) = (aa_r - aa_l, aa_b - aa_t);
+    let [ox, oy] = match origin_tag {
+        Some(t) => read_dng_crop_pair(ctx, t, "DefaultCropOrigin (50719)")?,
+        None => [0, 0],
+    };
+    let [cw, ch] = match size_tag {
+        Some(t) => read_dng_crop_pair(ctx, t, "DefaultCropSize (50720)")?,
+        None => [aa_w.saturating_sub(ox), aa_h.saturating_sub(oy)],
+    };
+    let crop = [ox, oy, cw, ch];
+    validate_dng_default_crop(crop, active_area, width, height)?;
+    Ok(Some(crop))
+}
+
+fn read_dng_as_shot_white_xy<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    primary: &ParsedIfd,
+    secondary: &ParsedIfd,
+) -> ImgResult<Option<[f32; 2]>> {
+    let Some(tag) = primary
+        .raw_tags
+        .get(&TAG_AS_SHOT_WHITE_XY)
+        .or_else(|| secondary.raw_tags.get(&TAG_AS_SHOT_WHITE_XY))
+    else {
+        return Ok(None);
+    };
+    if tag.count != 2 {
+        return Err(ImgError::malformed_bounds(
+            "DNG AsShotWhiteXY (50729) must have 2 entries",
+            None,
+            2,
+            tag.count,
+        ));
+    }
+    let vals = ctx.read_tag_f32_vec(tag)?;
+    if vals.len() != 2 {
+        return Err(ImgError::malformed_bounds(
+            "DNG AsShotWhiteXY (50729) must have 2 entries",
+            None,
+            2,
+            vals.len() as u64,
+        ));
+    }
+    let xy = [vals[0], vals[1]];
+    validate_as_shot_white_xy(xy)?;
+    Ok(Some(xy))
 }
 
 fn read_and_parse_opcode_tag<S: ByteSource + ?Sized>(
@@ -2911,20 +4842,27 @@ fn cfa_pattern_to_bytes(pattern: CfaPattern) -> [u8; 4] {
     }
 }
 
-fn expected_packed_bytes(w: u32, h: u32, bits: u8) -> ImgResult<u64> {
-    let w64 = u64::from(w);
+fn expected_packed_bytes_spp(w: u32, h: u32, spp: u16, bits: u8) -> ImgResult<u64> {
+    let row_samples = u64::from(w).checked_mul(u64::from(spp)).ok_or_else(|| {
+        ImgError::overflow("dng_row_samples", Some(u64::from(w)), Some(u64::from(spp)))
+    })?;
     let h64 = u64::from(h);
     match bits {
-        8 => w64
+        8 => row_samples
             .checked_mul(h64)
-            .ok_or_else(|| ImgError::overflow("dng_packed_bytes_8", Some(w64), Some(h64))),
-        16 => w64
-            .checked_mul(h64)
-            .and_then(|p| p.checked_mul(2))
-            .ok_or_else(|| ImgError::overflow("dng_packed_bytes_16", Some(w64), Some(h64))),
+            .ok_or_else(|| ImgError::overflow("dng_packed_bytes_8", Some(row_samples), Some(h64))),
+        16 | 24 | 32 => {
+            let bps = u64::from(bits / 8);
+            row_samples
+                .checked_mul(h64)
+                .and_then(|p| p.checked_mul(bps))
+                .ok_or_else(|| {
+                    ImgError::overflow("dng_packed_bytes_aligned", Some(row_samples), Some(h64))
+                })
+        }
         _ => {
-            let row_bits = w64.checked_mul(u64::from(bits)).ok_or_else(|| {
-                ImgError::overflow("dng_row_bits", Some(w64), Some(u64::from(bits)))
+            let row_bits = row_samples.checked_mul(u64::from(bits)).ok_or_else(|| {
+                ImgError::overflow("dng_row_bits", Some(row_samples), Some(u64::from(bits)))
             })?;
             let row_bytes = row_bits.div_ceil(8);
             row_bytes
@@ -2934,95 +4872,97 @@ fn expected_packed_bytes(w: u32, h: u32, bits: u8) -> ImgResult<u64> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct ChunkDecodeSpec {
     chunk_w: u32,
     chunk_h: u32,
+    spp: u16,
     bits: u8,
     compression: DngCompression,
     predictor: u16,
     big_endian: bool,
     total_image_raw_bytes: u64,
+    simd_enabled: bool,
 }
 
-fn decode_chunk_samples(
-    compressed: &[u8],
-    spec: ChunkDecodeSpec,
+fn dng_unpredict_and_fix_endian(
+    buf: &mut [u8],
+    layout: TiffPredictorLayout,
+    row_scratch: &mut Vec<u8>,
     budget: &ResourceBudget,
-) -> ImgResult<Vec<u16>> {
-    let w = spec.chunk_w as usize;
-    let h = spec.chunk_h as usize;
-
-    let out_bytes = u64::from(spec.chunk_w)
-        .checked_mul(u64::from(spec.chunk_h))
-        .and_then(|p| p.checked_mul(2))
-        .ok_or_else(|| ImgError::overflow("dng_chunk_out_bytes", None, None))?;
-    let total = w
-        .checked_mul(h)
-        .ok_or_else(|| ImgError::overflow("dng_chunk_samples", Some(w as u64), Some(h as u64)))?;
-
-    match spec.compression {
-        DngCompression::Uncompressed => {
-            budget.check_alloc_bytes((compressed.len() as u64).saturating_add(out_bytes))?;
-            validate_uncompressed_chunk_len(compressed, w, h, spec.bits)?;
-            let mut out = try_alloc_vec_filled(total, 0u16, budget)?;
-            decode_uncompressed_chunk_into(compressed, w, h, spec.bits, spec.big_endian, &mut out)?;
-            Ok(out)
-        }
-        DngCompression::Deflate => {
-            let expected_raw_u64 = expected_packed_bytes(spec.chunk_w, spec.chunk_h, spec.bits)?;
-            if spec.total_image_raw_bytes.max(expected_raw_u64) > 64 * 1024 {
-                budget.check_decompressed_ratio(compressed.len() as u64, expected_raw_u64)?;
+    simd_enabled: bool,
+) -> ImgResult<()> {
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        // Dispatch directly to `libimg-simd` so `libimg-raw/simd` gets SIMD predictors even
+        // when `libimg-io/simd` is not separately enabled in the caller's feature graph.
+        match layout.predictor {
+            TiffPredictor::None => {
+                if layout.bits_per_sample == 16 && layout.big_endian {
+                    libimg_simd::swap_u16_be_ne(buf);
+                } else {
+                    tiff_swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
+                }
+                return Ok(());
             }
-            budget.check_alloc_bytes(
-                (compressed.len() as u64)
-                    .saturating_add(expected_raw_u64)
-                    .saturating_add(out_bytes),
-            )?;
-            let mut out = try_alloc_vec_filled(total, 0u16, budget)?;
-            decode_deflate_chunk_into(compressed, spec, u16::MAX, &mut out, budget)?;
-            Ok(out)
+            TiffPredictor::Horizontal => {
+                let (bps, row_bytes) = validate_tiff_predictor_buf(layout, buf.len())?;
+                if row_bytes == 0 || layout.rows == 0 {
+                    return Ok(());
+                }
+                if bps == 2 && layout.big_endian {
+                    libimg_simd::swap_u16_be_ne(buf);
+                } else {
+                    tiff_swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
+                }
+                for row in buf.chunks_exact_mut(row_bytes) {
+                    libimg_simd::tiff_unpredict_horizontal_row(row, bps, layout.stride_samples);
+                }
+                return Ok(());
+            }
+            TiffPredictor::FloatingPoint => {
+                let (bps, row_bytes) = validate_tiff_predictor_buf(layout, buf.len())?;
+                if row_bytes == 0 || layout.rows == 0 {
+                    return Ok(());
+                }
+                if row_scratch.len() < row_bytes {
+                    *row_scratch = try_alloc_vec_filled(row_bytes, 0u8, budget)?;
+                }
+                let scratch = &mut row_scratch[..row_bytes];
+                for row in buf.chunks_exact_mut(row_bytes) {
+                    libimg_simd::tiff_unpredict_fp_row(row, scratch, bps, layout.stride_samples);
+                }
+                return Ok(());
+            }
         }
-        DngCompression::LosslessJpeg => ljpeg::decode_ljpeg(compressed, w, h, budget),
     }
+    tiff_unpredict_and_fix_endian(buf, layout, row_scratch, budget, simd_enabled)
 }
 
-fn decode_chunk_samples_into(
+fn inflate_dng_chunk(
     compressed: &[u8],
     spec: ChunkDecodeSpec,
-    mask: u16,
-    dst: &mut [u16],
     budget: &ResourceBudget,
-) -> ImgResult<()> {
-    let w = spec.chunk_w as usize;
-    let h = spec.chunk_h as usize;
-    match spec.compression {
-        DngCompression::Uncompressed => {
-            budget.check_alloc_bytes(compressed.len() as u64)?;
-            decode_uncompressed_chunk_into(compressed, w, h, spec.bits, spec.big_endian, dst)
-        }
-        DngCompression::Deflate => decode_deflate_chunk_into(compressed, spec, mask, dst, budget),
-        DngCompression::LosslessJpeg => {
-            ljpeg::decode_ljpeg_into(compressed, w, h, mask, dst, budget)
-        }
-    }
-}
-
-fn decode_deflate_chunk_into(
-    compressed: &[u8],
-    spec: ChunkDecodeSpec,
-    mask: u16,
-    dst: &mut [u16],
-    budget: &ResourceBudget,
-) -> ImgResult<()> {
-    let w = spec.chunk_w as usize;
-    let h = spec.chunk_h as usize;
-    let expected_raw_u64 = expected_packed_bytes(spec.chunk_w, spec.chunk_h, spec.bits)?;
+) -> ImgResult<Vec<u8>> {
+    let expected_raw_u64 =
+        expected_packed_bytes_spp(spec.chunk_w, spec.chunk_h, spec.spp, spec.bits)?;
     let expected_raw_bytes = usize::try_from(expected_raw_u64)
         .map_err(|_| ImgError::overflow("dng_deflate_bytes_usize", Some(expected_raw_u64), None))?;
     if spec.total_image_raw_bytes.max(expected_raw_u64) > 64 * 1024 {
         budget.check_decompressed_ratio(compressed.len() as u64, expected_raw_u64)?;
     }
-    budget.check_alloc_bytes((compressed.len() as u64).saturating_add(expected_raw_u64))?;
+    let fp_row_bytes = if spec.predictor == 3 {
+        u64::from(spec.chunk_w)
+            .saturating_mul(u64::from(spec.spp))
+            .saturating_mul(u64::from(spec.bits / 8))
+    } else {
+        0
+    };
+    budget.check_alloc_bytes(
+        (compressed.len() as u64)
+            .saturating_add(expected_raw_u64)
+            .saturating_add(fp_row_bytes),
+    )?;
     let mut raw = try_alloc_vec_filled(expected_raw_bytes, 0u8, budget)?;
     let written = match decompress_zlib_into(compressed, &mut raw) {
         Ok(n) => n,
@@ -3049,30 +4989,212 @@ fn decode_deflate_chunk_into(
             written as u64,
         ));
     }
-    decode_uncompressed_chunk_into(&raw, w, h, spec.bits, spec.big_endian, dst)?;
+    Ok(raw)
+}
+
+fn decode_chunk_samples(
+    compressed: &[u8],
+    spec: ChunkDecodeSpec,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u16>> {
+    let spp = usize::from(spec.spp);
+    let row_w = (spec.chunk_w as usize).checked_mul(spp).ok_or_else(|| {
+        ImgError::overflow(
+            "dng_chunk_row_samples",
+            Some(u64::from(spec.chunk_w)),
+            Some(u64::from(spec.spp)),
+        )
+    })?;
+    let h = spec.chunk_h as usize;
+
+    let out_bytes = u64::from(spec.chunk_w)
+        .checked_mul(u64::from(spec.chunk_h))
+        .and_then(|p| p.checked_mul(u64::from(spec.spp)))
+        .and_then(|p| p.checked_mul(2))
+        .ok_or_else(|| ImgError::overflow("dng_chunk_out_bytes", None, None))?;
+    let total = row_w.checked_mul(h).ok_or_else(|| {
+        ImgError::overflow("dng_chunk_samples", Some(row_w as u64), Some(h as u64))
+    })?;
+
+    match spec.compression {
+        DngCompression::Uncompressed => {
+            budget.check_alloc_bytes((compressed.len() as u64).saturating_add(out_bytes))?;
+            validate_uncompressed_chunk_len(compressed, row_w, h, spec.bits)?;
+            let mut out = try_alloc_vec_filled(total, 0u16, budget)?;
+            decode_uncompressed_chunk_into(
+                compressed,
+                row_w,
+                h,
+                spec.bits,
+                spec.big_endian,
+                &mut out,
+            )?;
+            Ok(out)
+        }
+        DngCompression::Deflate => {
+            let expected_raw_u64 =
+                expected_packed_bytes_spp(spec.chunk_w, spec.chunk_h, spec.spp, spec.bits)?;
+            if spec.total_image_raw_bytes.max(expected_raw_u64) > 64 * 1024 {
+                budget.check_decompressed_ratio(compressed.len() as u64, expected_raw_u64)?;
+            }
+            budget.check_alloc_bytes(
+                (compressed.len() as u64)
+                    .saturating_add(expected_raw_u64)
+                    .saturating_add(out_bytes),
+            )?;
+            let mut out = try_alloc_vec_filled(total, 0u16, budget)?;
+            decode_deflate_chunk_into(compressed, spec, u16::MAX, &mut out, budget)?;
+            Ok(out)
+        }
+        DngCompression::LosslessJpeg => ljpeg::decode_ljpeg(compressed, row_w, h, budget),
+    }
+}
+
+fn decode_chunk_samples_into(
+    compressed: &[u8],
+    spec: ChunkDecodeSpec,
+    mask: u16,
+    dst: &mut [u16],
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let row_w = (spec.chunk_w as usize)
+        .checked_mul(usize::from(spec.spp))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "dng_chunk_row_samples",
+                Some(u64::from(spec.chunk_w)),
+                Some(u64::from(spec.spp)),
+            )
+        })?;
+    let h = spec.chunk_h as usize;
+    match spec.compression {
+        DngCompression::Uncompressed => {
+            budget.check_alloc_bytes(compressed.len() as u64)?;
+            decode_uncompressed_chunk_into(compressed, row_w, h, spec.bits, spec.big_endian, dst)
+        }
+        DngCompression::Deflate => decode_deflate_chunk_into(compressed, spec, mask, dst, budget),
+        DngCompression::LosslessJpeg if spec.spp == 3 => {
+            ljpeg::decode_ljpeg_into_allow_rgb(compressed, row_w, h, mask, dst, budget)
+        }
+        DngCompression::LosslessJpeg => {
+            ljpeg::decode_ljpeg_into(compressed, row_w, h, mask, dst, budget)
+        }
+    }
+}
+
+fn decode_deflate_chunk_into(
+    compressed: &[u8],
+    spec: ChunkDecodeSpec,
+    mask: u16,
+    dst: &mut [u16],
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let w = spec.chunk_w as usize;
+    let h = spec.chunk_h as usize;
+    let spp = usize::from(spec.spp);
+    let row_w = w.checked_mul(spp).ok_or_else(|| {
+        ImgError::overflow("dng_chunk_row_samples", Some(w as u64), Some(spp as u64))
+    })?;
+    let mut raw = inflate_dng_chunk(compressed, spec, budget)?;
+    if spec.predictor == 2 && matches!(spec.bits, 8 | 16) {
+        let mut scratch = Vec::new();
+        dng_unpredict_and_fix_endian(
+            &mut raw,
+            TiffPredictorLayout {
+                row_width: w,
+                rows: h,
+                stride_samples: spp,
+                bits_per_sample: u16::from(spec.bits),
+                predictor: TiffPredictor::Horizontal,
+                big_endian: spec.big_endian,
+            },
+            &mut scratch,
+            budget,
+            spec.simd_enabled,
+        )?;
+        decode_uncompressed_chunk_into(
+            &raw,
+            row_w,
+            h,
+            spec.bits,
+            cfg!(target_endian = "big"),
+            dst,
+        )?;
+        return Ok(());
+    }
+    decode_uncompressed_chunk_into(&raw, row_w, h, spec.bits, spec.big_endian, dst)?;
     if spec.predictor == 2 {
-        if spec.bits == 8 {
-            for y in 0..h {
-                let row = &mut dst[y * w..(y + 1) * w];
-                for x in 1..w {
-                    row[x] = ((row[x] as u8).wrapping_add(row[x - 1] as u8)) as u16;
-                }
-            }
-        } else {
-            for y in 0..h {
-                let row = &mut dst[y * w..(y + 1) * w];
-                for x in 1..w {
-                    row[x] = row[x].wrapping_add(row[x - 1]);
-                }
-            }
-            if mask != u16::MAX {
-                for s in dst.iter_mut() {
-                    *s &= mask;
-                }
+        for y in 0..h {
+            tiff_unpredict_horizontal_u16_row(&mut dst[y * row_w..(y + 1) * row_w], spp);
+        }
+        if mask != u16::MAX {
+            for s in dst.iter_mut() {
+                *s &= mask;
             }
         }
     }
     Ok(())
+}
+
+fn decode_chunk_float_into(
+    compressed: &[u8],
+    spec: ChunkDecodeSpec,
+    dst: &mut [f32],
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let expected_raw_u64 =
+        expected_packed_bytes_spp(spec.chunk_w, spec.chunk_h, spec.spp, spec.bits)?;
+    let expected_raw = usize::try_from(expected_raw_u64)
+        .map_err(|_| ImgError::overflow("dng_float_bytes_usize", Some(expected_raw_u64), None))?;
+    match spec.compression {
+        DngCompression::Uncompressed => {
+            budget.check_alloc_bytes(compressed.len() as u64)?;
+            if compressed.len() < expected_raw {
+                return Err(ImgError::malformed_bounds(
+                    "truncated floating-point DNG chunk",
+                    None,
+                    expected_raw_u64,
+                    compressed.len() as u64,
+                ));
+            }
+            decode_tiff_float_samples(
+                &compressed[..expected_raw],
+                u16::from(spec.bits),
+                spec.big_endian,
+                dst,
+                spec.simd_enabled,
+            )
+        }
+        DngCompression::Deflate => {
+            let predictor = TiffPredictor::from_tag(spec.predictor, u16::from(spec.bits))?;
+            let mut raw = inflate_dng_chunk(compressed, spec, budget)?;
+            let mut row_scratch = Vec::new();
+            let raw_be = if predictor == TiffPredictor::None {
+                spec.big_endian
+            } else {
+                dng_unpredict_and_fix_endian(
+                    &mut raw,
+                    TiffPredictorLayout {
+                        row_width: spec.chunk_w as usize,
+                        rows: spec.chunk_h as usize,
+                        stride_samples: usize::from(spec.spp),
+                        bits_per_sample: u16::from(spec.bits),
+                        predictor,
+                        big_endian: spec.big_endian,
+                    },
+                    &mut row_scratch,
+                    budget,
+                    spec.simd_enabled,
+                )?;
+                cfg!(target_endian = "big")
+            };
+            decode_tiff_float_samples(&raw, u16::from(spec.bits), raw_be, dst, spec.simd_enabled)
+        }
+        DngCompression::LosslessJpeg => Err(ImgError::unsupported(
+            "floating-point DNG (SampleFormat=3) does not support LosslessJpeg compression",
+            None,
+        )),
+    }
 }
 
 fn validate_uncompressed_chunk_len(raw: &[u8], w: usize, h: usize, bits: u8) -> ImgResult<usize> {
@@ -3175,51 +5297,180 @@ fn decode_uncompressed_chunk_into(
     Ok(())
 }
 
-fn encode_chunk_samples(
-    samples: &[u16],
+#[derive(Clone, Copy)]
+struct ChunkEncodeSpec {
     w: u32,
     h: u32,
+    spp: u16,
     bits: u8,
     big_endian: bool,
+    /// Optional `(total_limit, remaining_for_chunk)` live-byte bound.
+    max_out: Option<(u64, u64)>,
+}
+
+fn check_chunk_out_limit(len: u64, max_out: Option<(u64, u64)>) -> ImgResult<()> {
+    if let Some((limit, rem)) = max_out
+        && len > rem
+    {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            limit,
+            limit.saturating_sub(rem).saturating_add(len),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_chunk_samples(
+    samples: &[u16],
+    spec: ChunkEncodeSpec,
     options: &DngWriteOptions,
+    row_scratch: &mut Vec<u8>,
+    budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
+    let wu = spec.w as usize;
+    let hu = spec.h as usize;
+    let spp = usize::from(spec.spp);
+    let row_w = wu.checked_mul(spp).ok_or_else(|| {
+        ImgError::overflow("dng_encode_row_samples", Some(wu as u64), Some(spp as u64))
+    })?;
     match options.compression {
         DngCompression::Uncompressed => {
-            encode_uncompressed_chunk(samples, w as usize, h as usize, bits, big_endian)
+            encode_uncompressed_chunk(samples, row_w, hu, spec.bits, spec.big_endian)
         }
         DngCompression::Deflate => {
-            let mut work = samples.to_vec();
-            if options.tiff_predictor == 2 {
-                let wu = w as usize;
-                let hu = h as usize;
+            let raw = if options.tiff_predictor == 2 && matches!(spec.bits, 8 | 16) {
+                let mut buf = encode_uncompressed_chunk(
+                    samples,
+                    row_w,
+                    hu,
+                    spec.bits,
+                    cfg!(target_endian = "big"),
+                )?;
+                tiff_predict_and_fix_endian(
+                    &mut buf,
+                    TiffPredictorLayout {
+                        row_width: wu,
+                        rows: hu,
+                        stride_samples: spp,
+                        bits_per_sample: u16::from(spec.bits),
+                        predictor: TiffPredictor::Horizontal,
+                        big_endian: spec.big_endian,
+                    },
+                    row_scratch,
+                    budget,
+                    false,
+                )?;
+                buf
+            } else if options.tiff_predictor == 2 {
+                let packed = expected_packed_bytes_spp(spec.w, spec.h, spec.spp, spec.bits)?;
+                check_chunk_out_limit(
+                    (samples.len() as u64)
+                        .saturating_mul(2)
+                        .saturating_add(packed),
+                    spec.max_out,
+                )?;
+                let mut work = try_alloc_vec_filled(samples.len(), 0u16, budget)?;
+                work.copy_from_slice(samples);
                 for y in 0..hu {
-                    let row = &mut work[y * wu..(y + 1) * wu];
-                    if bits == 8 {
-                        for x in (1..wu).rev() {
-                            row[x] = ((row[x] as u8).wrapping_sub(row[x - 1] as u8)) as u16;
-                        }
-                    } else {
-                        for x in (1..wu).rev() {
-                            row[x] = row[x].wrapping_sub(row[x - 1]);
-                        }
-                    }
+                    tiff_predict_horizontal_u16_row(&mut work[y * row_w..(y + 1) * row_w], spp);
                 }
-            }
-            let raw = encode_uncompressed_chunk(&work, w as usize, h as usize, bits, big_endian)?;
-            Ok(compress_zlib(&raw, CompressionLevel::Default))
+                encode_uncompressed_chunk(&work, row_w, hu, spec.bits, spec.big_endian)?
+            } else {
+                encode_uncompressed_chunk(samples, row_w, hu, spec.bits, spec.big_endian)?
+            };
+            let compressed = compress_zlib(&raw, CompressionLevel::Default);
+            check_chunk_out_limit(compressed.len() as u64, spec.max_out)?;
+            Ok(compressed)
         }
-        DngCompression::LosslessJpeg => ljpeg::encode_ljpeg(
-            samples,
-            ljpeg::LjpegEncodeParams {
-                w: w as usize,
-                h: h as usize,
-                precision: bits,
-                predictor: options.ljpeg_predictor,
-                two_component: options.ljpeg_two_component,
-                point_transform: options.ljpeg_point_transform,
-                restart_interval: options.ljpeg_restart_interval,
-            },
-        ),
+        DngCompression::LosslessJpeg => {
+            let components = if spec.spp == 3 {
+                3
+            } else if options.ljpeg_two_component && row_w.is_multiple_of(2) && row_w >= 2 {
+                2
+            } else {
+                1
+            };
+            ljpeg::encode_ljpeg(
+                samples,
+                ljpeg::LjpegEncodeParams {
+                    w: row_w,
+                    h: hu,
+                    precision: spec.bits,
+                    predictor: options.ljpeg_predictor,
+                    components,
+                    point_transform: options.ljpeg_point_transform,
+                    restart_interval: options.ljpeg_restart_interval,
+                    max_out: spec.max_out,
+                },
+            )
+        }
+    }
+}
+
+fn encode_chunk_float(
+    samples: &[f32],
+    spec: ChunkEncodeSpec,
+    options: &DngWriteOptions,
+    row_scratch: &mut Vec<u8>,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    let packed_u64 = expected_packed_bytes_spp(spec.w, spec.h, spec.spp, spec.bits)?;
+    let packed_len = usize::try_from(packed_u64)
+        .map_err(|_| ImgError::overflow("dng_encode_float_usize", Some(packed_u64), None))?;
+    let mut raw = try_alloc_vec_filled(packed_len, 0u8, budget)?;
+    match options.compression {
+        DngCompression::Uncompressed => {
+            encode_tiff_float_samples(
+                samples,
+                u16::from(spec.bits),
+                spec.big_endian,
+                &mut raw,
+                false,
+            )?;
+            Ok(raw)
+        }
+        DngCompression::Deflate => {
+            let predictor = TiffPredictor::from_tag(options.tiff_predictor, u16::from(spec.bits))?;
+            if predictor == TiffPredictor::None {
+                encode_tiff_float_samples(
+                    samples,
+                    u16::from(spec.bits),
+                    spec.big_endian,
+                    &mut raw,
+                    false,
+                )?;
+            } else {
+                encode_tiff_float_samples(
+                    samples,
+                    u16::from(spec.bits),
+                    cfg!(target_endian = "big"),
+                    &mut raw,
+                    false,
+                )?;
+                tiff_predict_and_fix_endian(
+                    &mut raw,
+                    TiffPredictorLayout {
+                        row_width: spec.w as usize,
+                        rows: spec.h as usize,
+                        stride_samples: usize::from(spec.spp),
+                        bits_per_sample: u16::from(spec.bits),
+                        predictor,
+                        big_endian: spec.big_endian,
+                    },
+                    row_scratch,
+                    budget,
+                    false,
+                )?;
+            }
+            let compressed = compress_zlib(&raw, CompressionLevel::Default);
+            check_chunk_out_limit(compressed.len() as u64, spec.max_out)?;
+            Ok(compressed)
+        }
+        DngCompression::LosslessJpeg => Err(ImgError::unsupported(
+            "floating-point DNG (SampleFormat=3) does not support LosslessJpeg compression",
+            None,
+        )),
     }
 }
 
@@ -3355,6 +5606,19 @@ impl IfdWriteEntry {
             payload,
         }
     }
+
+    fn floats(tag: u16, vals: Vec<f32>) -> Self {
+        let mut payload = Vec::with_capacity(vals.len() * 4);
+        for &v in &vals {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        Self {
+            tag,
+            field_type: TYPE_FLOAT,
+            count: vals.len() as u32,
+            payload,
+        }
+    }
 }
 
 fn ifd_wire_size(entries: &[IfdWriteEntry]) -> usize {
@@ -3423,7 +5687,7 @@ fn reencode_payload_endian(le_payload: &[u8], field_type: u16, big_endian: bool)
             .iter()
             .flat_map(|c| u16::from_le_bytes([c[0], c[1]]).to_be_bytes())
             .collect(),
-        TYPE_LONG | TYPE_IFD | TYPE_RATIONAL | TYPE_SRATIONAL => le_payload
+        TYPE_LONG | TYPE_IFD | TYPE_RATIONAL | TYPE_SRATIONAL | TYPE_FLOAT => le_payload
             .as_chunks::<4>()
             .0
             .iter()
@@ -4072,6 +6336,7 @@ pub(crate) mod ljpeg {
         src: &[u8],
         expected_w: usize,
         expected_h: usize,
+        allow_three_comp: bool,
     ) -> ImgResult<ParsedLjpegScan> {
         let mut cur = SafeCursor::new(src);
         let soi = cur.read_array::<2>()?;
@@ -4156,7 +6421,12 @@ pub(crate) mod ljpeg {
                     sof_h = usize::from(seg.read_u16_be()?);
                     sof_w = usize::from(seg.read_u16_be()?);
                     let nf = seg.read_u8()?;
-                    if !matches!(nf, 1 | 2 | 4) {
+                    let ok_nf = if allow_three_comp {
+                        (1..=4).contains(&nf)
+                    } else {
+                        matches!(nf, 1 | 2 | 4)
+                    };
+                    if !ok_nf {
                         return Err(ImgError::unsupported(
                             format!("LJPEG SOF3 supports 1, 2, or 4 components, got {nf}"),
                             None,
@@ -4331,7 +6601,7 @@ pub(crate) mod ljpeg {
         expected_h: usize,
         budget: &ResourceBudget,
     ) -> ImgResult<Vec<u16>> {
-        let scan = parse_ljpeg_scan(src, expected_w, expected_h)?;
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h, false)?;
         let out_bytes = u64::try_from(scan.expected_total)
             .ok()
             .and_then(|v| v.checked_mul(2))
@@ -4359,7 +6629,29 @@ pub(crate) mod ljpeg {
         dst: &mut [u16],
         budget: &ResourceBudget,
     ) -> ImgResult<()> {
-        let scan = parse_ljpeg_scan(src, expected_w, expected_h)?;
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h, false)?;
+        decode_ljpeg_parsed_into(src, &scan, sample_mask, dst, budget)
+    }
+
+    pub(crate) fn decode_ljpeg_into_allow_rgb(
+        src: &[u8],
+        expected_w: usize,
+        expected_h: usize,
+        sample_mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h, true)?;
+        decode_ljpeg_parsed_into(src, &scan, sample_mask, dst, budget)
+    }
+
+    fn decode_ljpeg_parsed_into(
+        src: &[u8],
+        scan: &ParsedLjpegScan,
+        sample_mask: u16,
+        dst: &mut [u16],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
         debug_assert_eq!(dst.len(), scan.expected_total);
         let row_scratch_bytes = u64::try_from(scan.sof_w)
             .ok()
@@ -4367,7 +6659,7 @@ pub(crate) mod ljpeg {
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| ImgError::overflow("ljpeg_row_scratch", None, None))?;
         budget.check_alloc_bytes((src.len() as u64).saturating_add(row_scratch_bytes))?;
-        decode_ljpeg_scan(src, &scan, sample_mask, budget, &mut SliceRowSink(dst))
+        decode_ljpeg_scan(src, scan, sample_mask, budget, &mut SliceRowSink(dst))
     }
 
     pub(crate) fn decode_ljpeg_stream_rows<F>(
@@ -4381,7 +6673,7 @@ pub(crate) mod ljpeg {
     where
         F: FnMut(&[u16]) -> ImgResult<()>,
     {
-        let scan = parse_ljpeg_scan(src, expected_w, expected_h)?;
+        let scan = parse_ljpeg_scan(src, expected_w, expected_h, false)?;
         let row_len = scan.sof_w * scan.ns;
         let scratch_bytes = u64::try_from(row_len)
             .ok()
@@ -4779,9 +7071,10 @@ pub(crate) mod ljpeg {
         pub h: usize,
         pub precision: u8,
         pub predictor: u8,
-        pub two_component: bool,
+        pub components: u8,
         pub point_transform: u8,
         pub restart_interval: u16,
+        pub max_out: Option<(u64, u64)>,
     }
 
     pub(crate) fn encode_ljpeg(samples: &[u16], params: LjpegEncodeParams) -> ImgResult<Vec<u8>> {
@@ -4790,9 +7083,10 @@ pub(crate) mod ljpeg {
             h,
             precision,
             predictor,
-            two_component,
+            components,
             point_transform,
             restart_interval,
+            max_out,
         } = params;
         if !(8..=16).contains(&precision) {
             return Err(ImgError::malformed_bounds(
@@ -4819,60 +7113,58 @@ pub(crate) mod ljpeg {
             ));
         }
 
-        let ns = if two_component && w.is_multiple_of(2) && w >= 2 {
-            2usize
-        } else {
-            1usize
-        };
+        let ns = usize::from(components);
+        if !(1..=4).contains(&ns) || w < ns || !w.is_multiple_of(ns) {
+            return Err(ImgError::malformed(
+                format!("invalid LJPEG component count {ns} for row width {w}"),
+                None,
+            ));
+        }
         let sof_w = w / ns;
         let sof_h = h;
         let eff_bits = precision - point_transform;
         let init_pred = 1i32 << (eff_bits - 1);
+        let ri = usize::from(restart_interval);
 
-        // Compute residuals across all MCUs in order so we can build an optimal Huffman table.
-        let mut comp_planes = vec![vec![0i32; sof_w * sof_h]; ns];
-        for y in 0..sof_h {
-            for x in 0..sof_w {
-                for c in 0..ns {
-                    let s = samples[y * w + x * ns + c] >> point_transform;
-                    comp_planes[c][y * sof_w + x] = i32::from(s);
-                }
-            }
-        }
+        // Two-pass residual scan straight over `samples` (zero `comp_planes` / `residuals`
+        // allocations) so memory stays bounded to the emitted bitstream itself.
+        let sample_at = |idx: usize| -> i32 { i32::from(samples[idx] >> point_transform) };
+        let residual_at = |y: usize, x: usize, c: usize, rst_start: bool, rst_line: usize| {
+            let idx = y * w + x * ns + c;
+            let cur_v = sample_at(idx);
+            let pred = if rst_start {
+                init_pred
+            } else if x == 0 {
+                sample_at(idx - w)
+            } else if y == rst_line {
+                sample_at(idx - ns)
+            } else {
+                predict(
+                    predictor,
+                    sample_at(idx - ns),
+                    sample_at(idx - w),
+                    sample_at(idx - w - ns),
+                )
+            };
+            let diff = ((cur_v - pred) as i16) as i32;
+            encode_diff(diff)
+        };
 
         let mut freqs = [0u64; 17];
-        let mut residuals: Vec<(u8, u32)> = Vec::with_capacity(sof_w * sof_h * ns);
         let mut mcu_idx = 0usize;
         let mut restart_row_start = true;
         let mut line_start_after_restart = 0usize;
 
         for y in 0..sof_h {
             for x in 0..sof_w {
-                if restart_interval > 0
-                    && mcu_idx > 0
-                    && mcu_idx.is_multiple_of(usize::from(restart_interval))
-                {
+                if ri > 0 && mcu_idx > 0 && mcu_idx.is_multiple_of(ri) {
                     restart_row_start = true;
                     line_start_after_restart = y;
                 }
-                for plane in &comp_planes {
-                    let cur_v = plane[y * sof_w + x];
-                    let pred = if restart_row_start {
-                        init_pred
-                    } else if x == 0 {
-                        plane[(y - 1) * sof_w]
-                    } else if y == line_start_after_restart {
-                        plane[y * sof_w + (x - 1)]
-                    } else {
-                        let ra = plane[y * sof_w + (x - 1)];
-                        let rb = plane[(y - 1) * sof_w + x];
-                        let rc = plane[(y - 1) * sof_w + (x - 1)];
-                        predict(predictor, ra, rb, rc)
-                    };
-                    let diff = ((cur_v - pred) as i16) as i32;
-                    let (ssss, extra) = encode_diff(diff);
+                for c in 0..ns {
+                    let (ssss, _) =
+                        residual_at(y, x, c, restart_row_start, line_start_after_restart);
                     freqs[usize::from(ssss)] += 1;
-                    residuals.push((ssss, extra));
                 }
                 restart_row_start = false;
                 mcu_idx += 1;
@@ -4881,7 +7173,30 @@ pub(crate) mod ljpeg {
 
         let (bits, huffval, codes) = build_canonical_huffman(&freqs);
 
+        // Pre-check exact unstuffed bitstream lower bound against `max_out` before allocating.
+        let mut total_bits = 0u64;
+        for (s, &f) in freqs.iter().enumerate() {
+            let extra = if (1..=15).contains(&s) { s as u64 } else { 0 };
+            total_bits = total_bits.saturating_add(f.saturating_mul(u64::from(codes[s].1) + extra));
+        }
+        let header_bytes = 2
+            + (2 + 2 + 1 + 16 + huffval.len())
+            + if ri > 0 { 6 } else { 0 }
+            + (2 + 8 + 3 * ns)
+            + (2 + 6 + 2 * ns)
+            + 2;
+        let min_bytes = (header_bytes as u64).saturating_add(total_bits.div_ceil(8));
+        super::check_chunk_out_limit(min_bytes, max_out)?;
+        let min_cap = usize::try_from(min_bytes)
+            .map_err(|_| ImgError::overflow("ljpeg_out_cap", Some(min_bytes), None))?;
         let mut out = Vec::new();
+        if out.try_reserve(min_cap).is_err() {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                max_out.map_or(u64::MAX, |(lim, _)| lim),
+                min_bytes,
+            ));
+        }
         // SOI
         out.extend_from_slice(&[0xFF, 0xD8]);
         // DHT
@@ -4968,31 +7283,42 @@ pub(crate) mod ljpeg {
             }
         }
 
-        // Bitstream
+        // Bitstream (pass 2)
         let mut bw = JpegBitWriter { buf: 0, bits: 0 };
 
         let mut rst_idx = 0u8;
-        let total_mcus = sof_w * sof_h;
-        for mcu in 0..total_mcus {
-            if restart_interval > 0 && mcu > 0 && mcu % usize::from(restart_interval) == 0 {
-                bw.flush_ones(&mut out);
-                out.push(0xFF);
-                out.push(0xD0 + (rst_idx & 7));
-                rst_idx = rst_idx.wrapping_add(1);
-            }
-            for c in 0..ns {
-                let (ssss, extra) = residuals[mcu * ns + c];
-                let (hcode, hlen) = codes[usize::from(ssss)];
-                bw.write(hcode, hlen, &mut out);
-                if (1..=15).contains(&ssss) {
-                    bw.write(extra, ssss, &mut out);
+        let mut mcu = 0usize;
+        let mut restart_row_start = true;
+        let mut line_start_after_restart = 0usize;
+        for y in 0..sof_h {
+            for x in 0..sof_w {
+                if ri > 0 && mcu > 0 && mcu.is_multiple_of(ri) {
+                    bw.flush_ones(&mut out);
+                    out.push(0xFF);
+                    out.push(0xD0 + (rst_idx & 7));
+                    rst_idx = rst_idx.wrapping_add(1);
+                    restart_row_start = true;
+                    line_start_after_restart = y;
                 }
+                for c in 0..ns {
+                    let (ssss, extra) =
+                        residual_at(y, x, c, restart_row_start, line_start_after_restart);
+                    let (hcode, hlen) = codes[usize::from(ssss)];
+                    bw.write(hcode, hlen, &mut out);
+                    if (1..=15).contains(&ssss) {
+                        bw.write(extra, ssss, &mut out);
+                    }
+                }
+                restart_row_start = false;
+                mcu += 1;
             }
+            super::check_chunk_out_limit(out.len() as u64, max_out)?;
         }
         bw.flush_ones(&mut out);
 
         // EOI
         out.extend_from_slice(&[0xFF, 0xD9]);
+        super::check_chunk_out_limit(out.len() as u64, max_out)?;
         Ok(out)
     }
 

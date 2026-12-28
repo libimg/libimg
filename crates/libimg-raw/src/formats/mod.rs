@@ -578,6 +578,15 @@ pub type RawBandTask<'a> = dyn Fn(usize, &mut [u16]) -> ImgResult<()> + Send + S
 pub type RawBandExecutor<'a> =
     dyn Fn(&mut [&mut [u16]], &RawBandTask<'_>) -> ImgResult<()> + Sync + 'a;
 
+/// Fallible per-band worker closure invoked by [`RawF32BandExecutor`].
+pub type RawF32BandTask<'a> = dyn Fn(usize, &mut [f32]) -> ImgResult<()> + Send + Sync + 'a;
+
+/// Caller-supplied parallel dispatcher over disjoint mutable `f32` output bands
+/// (e.g. for floating-point DNG multi-tile/multi-strip decode bridged to
+/// `libimg_hal::TileExecutor` / `RayonExecutor`).
+pub type RawF32BandExecutor<'a> =
+    dyn Fn(&mut [&mut [f32]], &RawF32BandTask<'_>) -> ImgResult<()> + Sync + 'a;
+
 /// Decode a vendor camera RAW container from any [`ByteSource`] with strict preflight bounds.
 pub fn decode_camera_raw_source<S: ByteSource + ?Sized>(
     source: &S,
@@ -811,6 +820,14 @@ pub fn raw_to_dng_with_options(
     raw: &CameraRawImage,
     options: &DngWriteOptions,
 ) -> ImgResult<Vec<u8>> {
+    raw_to_dng_with_options_inner(raw, options, None)
+}
+
+fn raw_to_dng_with_options_inner(
+    raw: &CameraRawImage,
+    options: &DngWriteOptions,
+    budget: Option<(&ResourceBudget, u64)>,
+) -> ImgResult<Vec<u8>> {
     if options.compression == DngCompression::LosslessJpeg && options.ljpeg_point_transform != 0 {
         return Err(ImgError::malformed(
             "lossless RAW-to-DNG conversion requires ljpeg_point_transform == 0",
@@ -841,8 +858,18 @@ pub fn raw_to_dng_with_options(
             None,
         ));
     }
+    let mosaic_pattern = mosaic.pattern()?;
+    if meta.cfa_pattern != mosaic_pattern {
+        return Err(ImgError::malformed(
+            format!(
+                "RAW metadata CFA pattern ({:?}) does not match mosaic ({:?})",
+                meta.cfa_pattern, mosaic_pattern
+            ),
+            None,
+        ));
+    }
     let mut dng_meta = DngMetadata::from_mosaic(mosaic)?;
-    let (mut cfa, mut black_level) = (mosaic.pattern()?, meta.black_level.or(dng_meta.black_level));
+    let (mut cfa, mut black_level) = (mosaic_pattern, meta.black_level.or(dng_meta.black_level));
     if let Some([top, left, _, _]) = meta.active_area
         && ((left | top) & 1) != 0
     {
@@ -874,6 +901,8 @@ pub fn raw_to_dng_with_options(
         meta.unique_camera_model.as_deref(),
     );
     dng_meta.active_area = meta.active_area;
+    dng_meta.default_crop = meta.default_crop;
+    dng_meta.orientation = meta.orientation;
     dng_meta.cfa_pattern = cfa;
     dng_meta.compression = options.compression;
     dng_meta.predictor = options.tiff_predictor;
@@ -889,7 +918,7 @@ pub fn raw_to_dng_with_options(
     if let Some(illum) = meta.calibration_illuminant1 {
         dng_meta.calibration_illuminant1 = Some(illum);
     }
-    encode_dng_with_cfa(mosaic, cfa, &dng_meta, options)
+    encode_dng_with_cfa(mosaic, cfa, &dng_meta, options, budget)
 }
 
 /// Convert a decoded Bayer [`CameraRawImage`] into a lossless LJPEG-92 DNG 1.4 byte stream
@@ -956,8 +985,8 @@ pub fn arw_to_dng_with_options(
     if options.compression == DngCompression::Uncompressed {
         budget.check_alloc_bytes(mosaic_bytes.saturating_mul(2))?;
     }
-    let encoded = raw_to_dng_with_options(&raw, options)?;
-    budget.check_alloc_bytes(encoded.len() as u64)?;
+    let encoded = raw_to_dng_with_options_inner(&raw, options, Some((budget, mosaic_bytes)))?;
+    budget.check_alloc_bytes(mosaic_bytes.saturating_add(encoded.len() as u64))?;
     Ok(encoded)
 }
 
@@ -966,8 +995,10 @@ pub fn arw_to_dng_with_options(
 pub fn arw_to_dng(src: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
     budget.validate()?;
     let raw = decode_arw_only(src, budget)?;
-    let encoded = raw_mosaic_to_dng(&raw)?;
-    budget.check_alloc_bytes(encoded.len() as u64)?;
+    let mosaic_bytes = (raw.mosaic.samples.len() as u64).saturating_mul(2);
+    let options = default_lossless_dng_options(raw.mosaic.width());
+    let encoded = raw_to_dng_with_options_inner(&raw, &options, Some((budget, mosaic_bytes)))?;
+    budget.check_alloc_bytes(mosaic_bytes.saturating_add(encoded.len() as u64))?;
     Ok(encoded)
 }
 

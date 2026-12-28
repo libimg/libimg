@@ -79,6 +79,7 @@ pub(crate) struct TiffChunkTable {
     byte_counts: Vec<u64>,
     compression: DecodeCompression,
     predictor: TiffPredictor,
+    simd_enabled: bool,
 }
 
 /// Lazy, cycle-guarded TIFF / BigTIFF container reader over `R: Read + Seek`.
@@ -90,6 +91,7 @@ pub(crate) struct TiffReader<R: Read + Seek> {
     cur_pos: u64,
     big_endian: bool,
     is_bigtiff: bool,
+    simd_enabled: bool,
     entries: Vec<IfdEntry>,
     next_ifd: u64,
     guard: CycleGuard,
@@ -103,6 +105,7 @@ impl<R: Read + Seek> TiffReader<R> {
         let mut this = Self {
             reader,
             cur_pos: 0,
+            simd_enabled: false,
             big_endian: false,
             is_bigtiff: false,
             entries: Vec::new(),
@@ -137,6 +140,11 @@ impl<R: Read + Seek> TiffReader<R> {
     #[inline]
     pub(crate) fn entries(&self) -> &[IfdEntry] {
         &self.entries
+    }
+
+    #[inline]
+    pub(crate) fn set_simd_enabled(&mut self, enabled: bool) {
+        self.simd_enabled = enabled;
     }
 
     #[inline]
@@ -772,6 +780,15 @@ impl<R: Read + Seek> TiffReader<R> {
     ) -> ImgResult<TiffChunkTable> {
         let compression = DecodeCompression::from_tag(info.compression_tag)?;
         let predictor = TiffPredictor::from_tag(info.predictor_tag, info.bits_per_sample)?;
+        if predictor == TiffPredictor::FloatingPoint && info.bits_per_sample != 32 {
+            return Err(ImgError::unsupported(
+                format!(
+                    "TIFF floating-point predictor is unsupported for {}-bit samples",
+                    info.bits_per_sample
+                ),
+                None,
+            ));
+        }
 
         let (off_tag, cnt_tag) = match info.chunk_kind {
             TiffChunkKind::Strip { .. } => (TAG_STRIP_OFFSETS, TAG_STRIP_BYTE_COUNTS),
@@ -821,6 +838,7 @@ impl<R: Read + Seek> TiffReader<R> {
             byte_counts,
             compression,
             predictor,
+            simd_enabled: self.simd_enabled,
         })
     }
 
@@ -909,6 +927,7 @@ impl<R: Read + Seek> TiffReader<R> {
             },
             row_scratch,
             budget,
+            table.simd_enabled,
         )?;
         if info.white_is_zero {
             invert_white_is_zero(&mut raw, info.bits_per_sample, stride_samples);
@@ -1040,6 +1059,7 @@ pub(super) fn decode_page_from_slice(
                     },
                     &mut row_scratch,
                     budget,
+                    table.simd_enabled,
                 )?;
                 if info.white_is_zero && plane == 0 {
                     invert_white_is_zero(dst, info.bits_per_sample, 1);
@@ -1126,6 +1146,7 @@ fn decode_chunky_strips(
             },
             row_scratch,
             budget,
+            table.simd_enabled,
         )?;
     }
     if info.white_is_zero {
@@ -1193,6 +1214,7 @@ fn decode_chunky_tiles(
                 },
                 row_scratch,
                 budget,
+                table.simd_enabled,
             )?;
             if info.white_is_zero {
                 invert_white_is_zero(&mut tile_buf, info.bits_per_sample, spp);

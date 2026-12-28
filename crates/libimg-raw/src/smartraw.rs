@@ -209,6 +209,19 @@ pub struct SmartRawOptions {
     /// bit-exact `ColorMatrix1` baseline output).
     #[serde(default)]
     pub use_embedded_dcp: bool,
+    /// When `true`, apply the DNG/DCP `ProfileToneCurve` (`50940`) when present
+    /// (default `false` to preserve bit-exact baseline output).
+    #[serde(default)]
+    pub apply_profile_tone_curve: bool,
+    /// When `true`, crop developed DNG output to `DefaultCropOrigin`/`DefaultCropSize`
+    /// (`50719`/`50720`) after demosaicing when present (default `false`).
+    #[serde(default)]
+    pub apply_default_crop: bool,
+    /// When `true`, refine per-phase/per-channel black levels from DNG `MaskedAreas`
+    /// (`50830`) optical-black strips when present and strictly below `white_level`
+    /// (default `false`).
+    #[serde(default)]
+    pub refine_black_from_masked_areas: bool,
     /// Explicit dual-illuminant DNG/DCP camera color profile override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dcp_profile: Option<Box<DngCameraProfile>>,
@@ -232,6 +245,9 @@ impl Default for SmartRawOptions {
             apply_opcodes: true,
             opcode_policy: OpcodePolicy::default(),
             use_embedded_dcp: false,
+            apply_profile_tone_curve: false,
+            apply_default_crop: false,
+            refine_black_from_masked_areas: false,
             dcp_profile: None,
             lens_profile: None,
             highlight_recovery: HighlightRecoveryParams::default(),

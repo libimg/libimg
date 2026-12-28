@@ -843,6 +843,7 @@ fn dcp_dual_illuminant_hsv_lut_and_roundtrips() {
         hue_sat_map_1: Some(hsm1),
         hue_sat_map_2: Some(hsm2),
         look_table: Some(look),
+        tone_curve: None,
     };
     prof.validate().unwrap();
 

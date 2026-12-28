@@ -4,7 +4,11 @@
 
 use std::io::{self, Write};
 
-use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
+use libimg_core::{ImgError, ImgResult};
+pub(super) use libimg_io::container::{
+    TiffPredictor, TiffPredictorLayout as ChunkLayout,
+    tiff_unpredict_and_fix_endian as unpredict_and_fix_endian,
+};
 use libimg_io::deflate::{CompressionLevel, DeflateError, Encoder, decompress_zlib_into};
 
 const LZW_CLEAR: u16 = 256;
@@ -44,52 +48,6 @@ impl DecodeCompression {
             )),
         }
     }
-}
-
-/// Supported TIFF `Predictor` tag (`317`) values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TiffPredictor {
-    None,
-    Horizontal,
-    FloatingPoint,
-}
-
-impl TiffPredictor {
-    pub(super) fn from_tag(code: u16, bits_per_sample: u16) -> ImgResult<Self> {
-        match code {
-            1 => Ok(Self::None),
-            2 => match bits_per_sample {
-                8 | 16 | 32 => Ok(Self::Horizontal),
-                other => Err(ImgError::unsupported(
-                    format!("TIFF horizontal predictor is unsupported for {other}-bit samples"),
-                    None,
-                )),
-            },
-            3 => match bits_per_sample {
-                32 => Ok(Self::FloatingPoint),
-                other => Err(ImgError::unsupported(
-                    format!("TIFF floating-point predictor is unsupported for {other}-bit samples"),
-                    None,
-                )),
-            },
-            other => Err(ImgError::unsupported(
-                format!("unsupported TIFF predictor {other}"),
-                None,
-            )),
-        }
-    }
-}
-
-/// Geometry and sample encoding of a single decompressed strip or tile buffer.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ChunkLayout {
-    pub row_width: usize,
-    pub rows: usize,
-    /// Samples per pixel within this chunk (`samples_per_pixel` for chunky, `1` for planar).
-    pub stride_samples: usize,
-    pub bits_per_sample: u16,
-    pub predictor: TiffPredictor,
-    pub big_endian: bool,
 }
 
 /// Decompress a single TIFF strip/tile payload from `src` into `out` (exact expected length).
@@ -525,129 +483,6 @@ pub(super) fn encode_packbits<W: Write>(src: &[u8], out: &mut W) -> io::Result<u
         written += 1 + lit_len as u64;
     }
     Ok(written)
-}
-
-#[inline]
-fn swap_endian_if_needed(buf: &mut [u8], bits_per_sample: u16, big_endian: bool) {
-    if big_endian == cfg!(target_endian = "big") {
-        return;
-    }
-    match bits_per_sample {
-        16 => {
-            for pair in buf.as_chunks_mut::<2>().0 {
-                pair.swap(0, 1);
-            }
-        }
-        32 => {
-            for quad in buf.as_chunks_mut::<4>().0 {
-                quad.reverse();
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Undo TIFF predictor (`1`/`2`/`3`) and convert `buf` into native-endian samples in place.
-pub(super) fn unpredict_and_fix_endian(
-    buf: &mut [u8],
-    layout: ChunkLayout,
-    row_scratch: &mut Vec<u8>,
-    budget: &ResourceBudget,
-) -> ImgResult<()> {
-    match layout.predictor {
-        TiffPredictor::None => {
-            swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
-            Ok(())
-        }
-        TiffPredictor::Horizontal => {
-            swap_endian_if_needed(buf, layout.bits_per_sample, layout.big_endian);
-            let stride = layout.stride_samples;
-            let row_samples = layout.row_width * stride;
-            match layout.bits_per_sample {
-                8 => {
-                    for row in buf.chunks_exact_mut(row_samples).take(layout.rows) {
-                        for i in stride..row.len() {
-                            row[i] = row[i].wrapping_add(row[i - stride]);
-                        }
-                    }
-                    Ok(())
-                }
-                16 => {
-                    let row_bytes = row_samples * 2;
-                    for row in buf.chunks_exact_mut(row_bytes).take(layout.rows) {
-                        let samples = row.as_chunks_mut::<2>().0;
-                        for i in stride..samples.len() {
-                            let prev = u16::from_ne_bytes(samples[i - stride]);
-                            let cur = u16::from_ne_bytes(samples[i]);
-                            samples[i] = cur.wrapping_add(prev).to_ne_bytes();
-                        }
-                    }
-                    Ok(())
-                }
-                32 => {
-                    let row_bytes = row_samples * 4;
-                    for row in buf.chunks_exact_mut(row_bytes).take(layout.rows) {
-                        let samples = row.as_chunks_mut::<4>().0;
-                        for i in stride..samples.len() {
-                            let prev = u32::from_ne_bytes(samples[i - stride]);
-                            let cur = u32::from_ne_bytes(samples[i]);
-                            samples[i] = cur.wrapping_add(prev).to_ne_bytes();
-                        }
-                    }
-                    Ok(())
-                }
-                other => Err(ImgError::unsupported(
-                    format!("TIFF horizontal predictor is unsupported for {other}-bit samples"),
-                    None,
-                )),
-            }
-        }
-        TiffPredictor::FloatingPoint => {
-            if layout.bits_per_sample != 32 {
-                return Err(ImgError::unsupported(
-                    format!(
-                        "TIFF floating-point predictor is unsupported for {}-bit samples",
-                        layout.bits_per_sample
-                    ),
-                    None,
-                ));
-            }
-            // Adobe Photoshop TIFF Technical Note 3: byte-wise horizontal differencing with
-            // stride `stride_samples`, followed by big-endian byte-plane unshuffling
-            // (independent of the TIFF container's byte order).
-            let stride = layout.stride_samples;
-            let row_samples = layout.row_width * stride;
-            let row_bytes = row_samples * 4;
-            if row_scratch.len() < row_bytes {
-                let extra = row_bytes - row_scratch.len();
-                if row_bytes > row_scratch.capacity()
-                    && row_scratch.try_reserve_exact(extra).is_err()
-                {
-                    return Err(ImgError::budget_exceeded(
-                        BudgetKind::LiveBytes,
-                        budget.max_live_bytes,
-                        row_bytes as u64,
-                    ));
-                }
-                row_scratch.resize(row_bytes, 0);
-            }
-            let scratch = &mut row_scratch[..row_bytes];
-            for row in buf.chunks_exact_mut(row_bytes).take(layout.rows) {
-                for i in stride..row_bytes {
-                    row[i] = row[i].wrapping_add(row[i - stride]);
-                }
-                scratch.copy_from_slice(row);
-                let p0 = &scratch[..row_samples];
-                let p1 = &scratch[row_samples..2 * row_samples];
-                let p2 = &scratch[2 * row_samples..3 * row_samples];
-                let p3 = &scratch[3 * row_samples..row_bytes];
-                for (s, dst) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    *dst = u32::from_be_bytes([p0[s], p1[s], p2[s], p3[s]]).to_ne_bytes();
-                }
-            }
-            Ok(())
-        }
-    }
 }
 
 /// Invert `WhiteIsZero` (`PhotometricInterpretation = 0`) native-endian grayscale samples.

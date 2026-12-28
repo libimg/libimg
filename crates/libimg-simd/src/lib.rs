@@ -778,6 +778,239 @@ pub fn arw2_unpack_row_u16(
     scalar::arw2_unpack_row_u16(src, dst, shift_up, tone_knees)
 }
 
+/// Undo TIFF 6.0 horizontal differencing (`Predictor = 2`) in place on one scanline of
+/// native-endian samples (`bytes_per_sample` in `{1, 2, 4}`, `stride_samples >= 1`).
+///
+/// No-op when `stride_samples == 0` or `bytes_per_sample` is not in `{1, 2, 4}`; any trailing
+/// bytes beyond a whole multiple of `bytes_per_sample` are left untouched. Dispatches to AVX2 on
+/// `x86_64` and NEON on `aarch64` when available at runtime, falling back to [`scalar`].
+#[inline]
+pub fn tiff_unpredict_horizontal_row(
+    row: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::tiff_dng_kernels::tiff_unpredict_horizontal_row(
+                    row,
+                    bytes_per_sample,
+                    stride_samples,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::tiff_unpredict_horizontal_row(row, bytes_per_sample, stride_samples);
+            }
+            return;
+        }
+    }
+    scalar::tiff_unpredict_horizontal_row(row, bytes_per_sample, stride_samples);
+}
+
+/// Apply TIFF 6.0 horizontal differencing (`Predictor = 2`) in place on one scanline of
+/// native-endian samples (`bytes_per_sample` in `{1, 2, 4}`, `stride_samples >= 1`).
+///
+/// Exact inverse of [`tiff_unpredict_horizontal_row`]. Dispatches to AVX2 on `x86_64` and NEON
+/// on `aarch64` when available at runtime, falling back to [`scalar`].
+#[inline]
+pub fn tiff_predict_horizontal_row(row: &mut [u8], bytes_per_sample: usize, stride_samples: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::tiff_dng_kernels::tiff_predict_horizontal_row(
+                    row,
+                    bytes_per_sample,
+                    stride_samples,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::tiff_predict_horizontal_row(row, bytes_per_sample, stride_samples);
+            }
+            return;
+        }
+    }
+    scalar::tiff_predict_horizontal_row(row, bytes_per_sample, stride_samples);
+}
+
+/// Undo the Adobe TIFF Technical Note 3 floating-point predictor (`Predictor = 3`) in place on
+/// one scanline (`bytes_per_sample` in `{2, 3, 4}`), using `scratch` (`scratch.len() >= row.len()`).
+///
+/// Performs byte-wise horizontal prefix summation with stride `stride_samples`, then unshuffles
+/// the big-endian byte planes into native-endian interleaved samples. No-op when inputs are empty,
+/// `stride_samples == 0`, `bytes_per_sample` is outside `2..=4`, `row.len()` is not divisible by
+/// `bytes_per_sample`, or `scratch.len() < row.len()`. Dispatches to AVX2 on `x86_64` and NEON
+/// on `aarch64` when available at runtime, falling back to [`scalar`].
+#[inline]
+pub fn tiff_unpredict_fp_row(
+    row: &mut [u8],
+    scratch: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::tiff_dng_kernels::tiff_unpredict_fp_row(
+                    row,
+                    scratch,
+                    bytes_per_sample,
+                    stride_samples,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::tiff_unpredict_fp_row(row, scratch, bytes_per_sample, stride_samples);
+            }
+            return;
+        }
+    }
+    scalar::tiff_unpredict_fp_row(row, scratch, bytes_per_sample, stride_samples);
+}
+
+/// Apply the Adobe TIFF Technical Note 3 floating-point predictor (`Predictor = 3`) in place on
+/// one scanline of native-endian samples (`bytes_per_sample` in `{2, 3, 4}`), using `scratch`
+/// (`scratch.len() >= row.len()`).
+///
+/// Exact inverse of [`tiff_unpredict_fp_row`]: shuffles native-endian samples into big-endian byte
+/// planes and applies byte-wise horizontal differencing with stride `stride_samples`. Dispatches
+/// to AVX2 on `x86_64` and NEON on `aarch64` when available at runtime, falling back to [`scalar`].
+#[inline]
+pub fn tiff_predict_fp_row(
+    row: &mut [u8],
+    scratch: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::tiff_dng_kernels::tiff_predict_fp_row(
+                    row,
+                    scratch,
+                    bytes_per_sample,
+                    stride_samples,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::tiff_predict_fp_row(row, scratch, bytes_per_sample, stride_samples);
+            }
+            return;
+        }
+    }
+    scalar::tiff_predict_fp_row(row, scratch, bytes_per_sample, stride_samples);
+}
+
+/// Apply DNG opcode 3 (`FixVignetteRadial`) to one row of `n = dx2.len().min(row.len() / planes)`
+/// interleaved `f32` pixels using precomputed normalized `dx2[x] = dx * dx` and `dy2 = dy * dy`.
+///
+/// Evaluates the degree-5 `r^2` Horner polynomial in IEEE-754 `f64` with separate multiply and
+/// add (no FMA) for bit-exact parity with [`scalar`], clamping gains and output samples to
+/// `[0.0, max_sample]` (mapping output `NaN` to `0.0`). No-op when `planes == 0` or
+/// `!(max_sample >= 0.0)`. Dispatches to AVX2 on `x86_64` and NEON on `aarch64`.
+#[inline]
+pub fn dng_fix_vignette_radial_row_f32(
+    row: &mut [f32],
+    dx2: &[f64],
+    dy2: f64,
+    coeffs: &[f64; 5],
+    planes: usize,
+    max_sample: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::tiff_dng_kernels::dng_fix_vignette_radial_row_f32(
+                    row, dx2, dy2, coeffs, planes, max_sample,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::dng_fix_vignette_radial_row_f32(row, dx2, dy2, coeffs, planes, max_sample);
+            }
+            return;
+        }
+    }
+    scalar::dng_fix_vignette_radial_row_f32(row, dx2, dy2, coeffs, planes, max_sample);
+}
+
+/// Apply DNG opcode 9 (`GainMap`) bilinear interpolation across a horizontal span sharing one
+/// `(h0, h1)` grid cell, updating `row[i * stride]` for `i` in `0..n` without modifying
+/// intervening lanes.
+///
+/// `params` is `[g00, dg0, g01, dg1, fy, max_sample]` where `dg0 = g10 - g00` and
+/// `dg1 = g11 - g01`. Uses separate `f32` multiply and add (no FMA) for bit-exact parity with
+/// [`scalar`], clamping outputs to `[0.0, max_sample]` (mapping `NaN` to `0.0`). No-op when
+/// `stride == 0`, `row.is_empty()`, or `!(max_sample >= 0.0)`. Dispatches to AVX2 on `x86_64`
+/// and NEON on `aarch64`.
+#[inline]
+pub fn dng_gain_map_span_f32(row: &mut [f32], fx: &[f32], params: &[f32; 6], stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::tiff_dng_kernels::dng_gain_map_span_f32(row, fx, params, stride);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::dng_gain_map_span_f32(row, fx, params, stride);
+            }
+            return;
+        }
+    }
+    scalar::dng_gain_map_span_f32(row, fx, params, stride);
+}
+
 /// Normalize and white-balance one alternating-phase Bayer row of `u16` sensor samples into `dst`,
 /// writing `n = src.len().min(dst.len())` values.
 ///

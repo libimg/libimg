@@ -2169,7 +2169,9 @@ fn arw_sr2_subifd_adversarial_bounds_keys_and_cycles() {
         // Invalid ActiveArea / DefaultCrop / SonyCrop.
         vec![t_longs(50829, &[0, 0, 0, 16], false)],
         vec![t_longs(50829, &[0, 0, 2, 32], false)],
-        vec![t_longs(50719, &[0, 0], false)],
+        vec![t_longs(50719, &[32, 0], false)],
+        vec![t_longs(50720, &[33, 1], false)],
+        vec![t_longs(50720, &[0, 1], false)],
         vec![
             t_longs(50719, &[0, 0], false),
             t_longs(50720, &[0, 1], false),
@@ -2814,6 +2816,312 @@ fn arw_simd_and_parallel_executor_parity() {
     )
     .unwrap();
     assert_eq!(max_batch.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn m18_w2_wave1_carry_forwards_and_dng_parallel_executor() {
+    use libimg::raw::{
+        DngCompression, DngFloatMosaic, DngLinearBuffer, DngLinearSamples, DngMetadata, DngPayload,
+        DngSampleFormat, DngWriteOptions, RawBandTask, RawMosaicBuffer, arw_to_dng,
+        arw_to_dng_with_options, decode_dng_any, decode_dng_source_with_bands, encode_dng,
+        encode_dng_payload, preflight_dng_source, raw_to_dng_with_options,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let budget = ResourceBudget::default();
+
+    // P2-1: Compression=32767 + BitsPerSample=16 + SonyRawFileType=3|4 routes to LJPEG-92.
+    let (lw, lh) = (16u32, 8u32);
+    let lj_samples: Vec<u16> = (0..(lw * lh))
+        .map(|i| ((i * 257 + 19) & 0x3FFF) as u16)
+        .collect();
+    let lj_bytes = encode_ljpeg(&lj_samples, lw, lh, 16, 2);
+    for srt in [3u16, 4] {
+        let arw = build_single_ifd_tiff(
+            false,
+            42,
+            None,
+            vec![
+                t_long(256, lw, false),
+                t_long(257, lh, false),
+                t_short(258, 16, false),
+                t_short(259, 32767, false),
+                t_short(262, 32803, false),
+                t_ascii(271, "SONY"),
+                t_ascii(272, "ILCE-1"),
+                t_short(277, 1, false),
+                t_long(278, lh, false),
+                t_long(279, lj_bytes.len() as u32, false),
+                t_short(0x7000, srt, false),
+                t_shorts(33421, &[2, 2], false),
+                t_bytes(33422, &[0, 1, 1, 2]),
+            ],
+            273,
+            &lj_bytes,
+        );
+        let dec = decode_camera_raw(&arw, &budget).unwrap();
+        assert_eq!(dec.metadata.format, CameraRawFormat::Arw);
+        assert_eq!(dec.mosaic.samples, lj_samples, "srt={srt}");
+    }
+
+    // P3-1: ARW lone DefaultCropOrigin/DefaultCropSize default the omitted tag, and
+    // arw_to_dng preserves default_crop + orientation while rejecting cfa_pattern mismatch.
+    let (w, h) = (32u32, 8u32);
+    let payload = build_arw2_payload(w, h, 0x1802_0001);
+    let mk_arw = |extra: Vec<Tag>| {
+        let mut b = new_tiff_header(false, 42);
+        let so = b.len() as u32;
+        b.extend_from_slice(&payload);
+        build_arw_with_ifd0_extra(&mut b, w, h, so, payload.len() as u32, &extra);
+        b
+    };
+    let lone_o = decode_camera_raw(&mk_arw(vec![t_longs(50719, &[4, 2], false)]), &budget).unwrap();
+    assert_eq!(lone_o.metadata.default_crop, Some([4, 2, 28, 6]));
+    let lone_s =
+        decode_camera_raw(&mk_arw(vec![t_longs(50720, &[20, 5], false)]), &budget).unwrap();
+    assert_eq!(lone_s.metadata.default_crop, Some([0, 0, 20, 5]));
+    let arw_aa = mk_arw(vec![
+        t_short(274, 8, false),
+        t_longs(50829, &[1, 2, 7, 30], false),
+        t_longs(50719, &[3, 1], false),
+    ]);
+    let mut dec_aa = decode_camera_raw(&arw_aa, &budget).unwrap();
+    assert_eq!(dec_aa.metadata.default_crop, Some([3, 1, 25, 5]));
+    assert_eq!(dec_aa.metadata.orientation, Some(8));
+    let dng_aa = arw_to_dng(&arw_aa, &budget).unwrap();
+    let dng_meta = preflight_dng_source(&SliceSource::new(&dng_aa), &budget).unwrap();
+    assert_eq!(dng_meta.default_crop, Some([3, 1, 25, 5]));
+    assert_eq!(dng_meta.orientation, Some(8));
+    dec_aa.metadata.cfa_pattern = CfaPattern::Bggr;
+    assert!(matches!(
+        raw_to_dng_with_options(&dec_aa, &DngWriteOptions::default()),
+        Err(ImgError::MalformedContainer { .. })
+    ));
+
+    // P2-3: arw_to_dng{,_with_options} enforce mosaic_bytes + encoded under max_live_bytes.
+    let (bw, bh) = (64u32, 32u32);
+    let big_payload = build_arw2_payload(bw, bh, 0x1802_0002);
+    let mut big_arw = new_tiff_header(false, 42);
+    let bso = big_arw.len() as u32;
+    big_arw.extend_from_slice(&big_payload);
+    build_arw_with_ifd0_extra(&mut big_arw, bw, bh, bso, big_payload.len() as u32, &[]);
+    let mosaic_bytes = u64::from(bw * bh) * 2; // 4096
+    // Fits ARW2 decode (mosaic 4096 + payload 2048 = 6144), but not mosaic + 14-bit copy/encoded.
+    let decode_only_budget = ResourceBudget {
+        max_live_bytes: mosaic_bytes + big_payload.len() as u64,
+        ..ResourceBudget::default()
+    };
+    assert!(decode_camera_raw(&big_arw, &decode_only_budget).is_ok());
+    assert!(matches!(
+        arw_to_dng(&big_arw, &decode_only_budget),
+        Err(ImgError::BudgetExceeded { .. })
+    ));
+    for compression in [
+        DngCompression::LosslessJpeg,
+        DngCompression::Deflate,
+        DngCompression::Uncompressed,
+    ] {
+        assert!(matches!(
+            arw_to_dng_with_options(
+                &big_arw,
+                &DngWriteOptions {
+                    compression,
+                    ..DngWriteOptions::default()
+                },
+                &decode_only_budget,
+            ),
+            Err(ImgError::BudgetExceeded { .. })
+        ));
+    }
+
+    // Parallel DNG decode via ImgContext::decode_dng{,_any}_source_with (Seq + Rayon).
+    let (dw, dh) = (37u32, 29u32);
+    let u_samples: Vec<u16> = (0..(dw * dh))
+        .map(|i| ((i * 131 + (i ^ 0x33) * 17) & 0xFFFF) as u16)
+        .collect();
+    let u_mos = RawMosaicBuffer::new(
+        dw,
+        dh,
+        CfaPattern::Rggb,
+        BitDepth::new(16).unwrap(),
+        u_samples,
+    )
+    .unwrap();
+    let u_meta = DngMetadata::from_mosaic(&u_mos).unwrap();
+    let dng_tiled_lj = encode_dng(
+        &u_mos,
+        &u_meta,
+        &DngWriteOptions {
+            compression: DngCompression::LosslessJpeg,
+            ljpeg_two_component: true,
+            tile_size: Some((12, 10)),
+            ..DngWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let dng_1row_lj = encode_dng(
+        &u_mos,
+        &u_meta,
+        &DngWriteOptions {
+            compression: DngCompression::LosslessJpeg,
+            tile_size: Some((10, 32)),
+            ..DngWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let dng_strip_def = encode_dng(
+        &u_mos,
+        &u_meta,
+        &DngWriteOptions {
+            compression: DngCompression::Deflate,
+            tiff_predictor: 2,
+            rows_per_strip: Some(4),
+            ..DngWriteOptions::default()
+        },
+    )
+    .unwrap();
+
+    let caps = libimg::core::DecodeCapabilities {
+        seek_tier: libimg::core::SeekTier::TierATile2D,
+        tile_grid: None,
+        tile_shape: None,
+        supports_roi: false,
+        supports_streaming: false,
+        max_bit_depth: 32,
+        subband_parallelism: 1,
+        shrink_scales: 1,
+        sparse_zero_tiles: false,
+        ..Default::default()
+    };
+    let fm = DngFloatMosaic {
+        width: dw,
+        height: dh,
+        pattern: CfaPattern::Grbg,
+        bit_depth: BitDepth::new(32).unwrap(),
+        capabilities: caps,
+        samples: (0..(dw * dh)).map(|i| (i % 997) as f32 / 997.0).collect(),
+    };
+    let dng_float_p3 = encode_dng_payload(
+        &DngPayload::CfaF32(fm.clone()),
+        &DngMetadata::from_float_mosaic(&fm).unwrap(),
+        &DngWriteOptions {
+            compression: DngCompression::Deflate,
+            tiff_predictor: 3,
+            tile_size: Some((12, 10)),
+            ..DngWriteOptions::default()
+        },
+        &budget,
+    )
+    .unwrap();
+    let lin = DngLinearBuffer {
+        width: dw,
+        height: dh,
+        channels: 3,
+        bit_depth: BitDepth::new(16).unwrap(),
+        sample_format: DngSampleFormat::Uint,
+        capabilities: caps,
+        samples: DngLinearSamples::U16(
+            (0..(dw * dh * 3))
+                .map(|i| ((i * 71 + 5) & 0xFFFF) as u16)
+                .collect(),
+        ),
+    };
+    let dng_lin_lj = encode_dng_payload(
+        &DngPayload::Linear(lin.clone()),
+        &DngMetadata::from_linear(&lin).unwrap(),
+        &DngWriteOptions {
+            compression: DngCompression::LosslessJpeg,
+            ljpeg_predictor: 4,
+            tile_size: Some((12, 10)),
+            ..DngWriteOptions::default()
+        },
+        &budget,
+    )
+    .unwrap();
+
+    let ctx_safe = ImgContext::new(budget.clone()).unwrap();
+    let ctx_simd = ImgContext::new(budget.clone())
+        .unwrap()
+        .with_simd_enabled(true);
+    for (name, bytes) in [
+        ("tiled_lj", &dng_tiled_lj),
+        ("1row_lj", &dng_1row_lj),
+        ("strip_def", &dng_strip_def),
+    ] {
+        let s = ctx_safe
+            .decode_dng_source_with(&SliceSource::new(bytes), &SequentialExecutor::new())
+            .unwrap();
+        let v = ctx_simd
+            .decode_dng_source_with(&SliceSource::new(bytes), &SequentialExecutor::new())
+            .unwrap();
+        assert_eq!(s.mosaic.samples, u_mos.samples, "{name}");
+        assert_eq!(v.mosaic.samples, u_mos.samples, "{name}");
+        #[cfg(feature = "parallel")]
+        {
+            let rx = libimg::RayonExecutor::new(4).unwrap();
+            let r = ctx_simd
+                .decode_dng_source_with(&SliceSource::new(bytes), &rx)
+                .unwrap();
+            assert_eq!(r.mosaic.samples, u_mos.samples, "{name}");
+        }
+    }
+
+    for (name, bytes) in [("float_p3", &dng_float_p3), ("lin_lj", &dng_lin_lj)] {
+        let exp = decode_dng_any(bytes, &budget).unwrap();
+        let s = ctx_simd
+            .decode_dng_any_source_with(&SliceSource::new(bytes), &SequentialExecutor::new())
+            .unwrap();
+        assert_eq!(s.payload, exp.payload, "{name}");
+        #[cfg(feature = "parallel")]
+        {
+            let rx = libimg::RayonExecutor::new(4).unwrap();
+            let r = ctx_simd
+                .decode_dng_any_source_with(&SliceSource::new(bytes), &rx)
+                .unwrap();
+            assert_eq!(r.payload, exp.payload, "{name}");
+        }
+        // Full facade auto-probe + decode_bytes parity (safe vs SIMD).
+        let ds = ctx_safe.decode_bytes(bytes).unwrap();
+        let dv = ctx_simd.decode_bytes(bytes).unwrap();
+        assert_eq!(ds.spec, dv.spec, "{name}");
+        assert_eq!(ds.data, dv.data, "{name}");
+    }
+
+    // Tight max_live_bytes caps multi-strip DNG concurrency below requested 8 workers.
+    let raw_bytes = u64::from(dw * dh) * 2;
+    let strip_mos = encode_dng(
+        &u_mos,
+        &u_meta,
+        &DngWriteOptions {
+            compression: DngCompression::Uncompressed,
+            rows_per_strip: Some(4),
+            ..DngWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let one_strip = u64::from(dw * 4) * 2;
+    let tight_dng = ResourceBudget {
+        max_live_bytes: raw_bytes + 2 * one_strip,
+        ..ResourceBudget::default()
+    };
+    let seen_max = AtomicUsize::new(0);
+    let run = |bands: &mut [&mut [u16]], task: &RawBandTask<'_>| -> ImgResult<()> {
+        seen_max.fetch_max(bands.len(), Ordering::Relaxed);
+        for (i, band) in bands.iter_mut().enumerate() {
+            task(i, band)?;
+        }
+        Ok(())
+    };
+    let got = decode_dng_source_with_bands(
+        &SliceSource::new(&strip_mos),
+        &tight_dng,
+        true,
+        8,
+        Some(&run),
+    )
+    .unwrap();
+    assert_eq!(got.mosaic.samples, u_mos.samples);
+    assert_eq!(seen_max.load(Ordering::Relaxed), 2);
 }
 
 #[test]

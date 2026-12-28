@@ -2748,3 +2748,244 @@ pub fn av1_cdf_step(cdf: &mut [u16], range: u32, val: u32, update: bool) -> (usi
     }
     (sym, prev, cur)
 }
+
+/// Scalar reference for [`crate::tiff_unpredict_horizontal_row`].
+pub fn tiff_unpredict_horizontal_row(
+    row: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    if stride_samples == 0 {
+        return;
+    }
+    match bytes_per_sample {
+        1 => {
+            for i in stride_samples..row.len() {
+                row[i] = row[i].wrapping_add(row[i - stride_samples]);
+            }
+        }
+        2 => {
+            let samples = row.as_chunks_mut::<2>().0;
+            for i in stride_samples..samples.len() {
+                let prev = u16::from_ne_bytes(samples[i - stride_samples]);
+                let cur = u16::from_ne_bytes(samples[i]);
+                samples[i] = cur.wrapping_add(prev).to_ne_bytes();
+            }
+        }
+        4 => {
+            let samples = row.as_chunks_mut::<4>().0;
+            for i in stride_samples..samples.len() {
+                let prev = u32::from_ne_bytes(samples[i - stride_samples]);
+                let cur = u32::from_ne_bytes(samples[i]);
+                samples[i] = cur.wrapping_add(prev).to_ne_bytes();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scalar reference for [`crate::tiff_predict_horizontal_row`].
+pub fn tiff_predict_horizontal_row(row: &mut [u8], bytes_per_sample: usize, stride_samples: usize) {
+    if stride_samples == 0 {
+        return;
+    }
+    match bytes_per_sample {
+        1 => {
+            for i in (stride_samples..row.len()).rev() {
+                row[i] = row[i].wrapping_sub(row[i - stride_samples]);
+            }
+        }
+        2 => {
+            let samples = row.as_chunks_mut::<2>().0;
+            for i in (stride_samples..samples.len()).rev() {
+                let prev = u16::from_ne_bytes(samples[i - stride_samples]);
+                let cur = u16::from_ne_bytes(samples[i]);
+                samples[i] = cur.wrapping_sub(prev).to_ne_bytes();
+            }
+        }
+        4 => {
+            let samples = row.as_chunks_mut::<4>().0;
+            for i in (stride_samples..samples.len()).rev() {
+                let prev = u32::from_ne_bytes(samples[i - stride_samples]);
+                let cur = u32::from_ne_bytes(samples[i]);
+                samples[i] = cur.wrapping_sub(prev).to_ne_bytes();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scalar reference for [`crate::tiff_unpredict_fp_row`].
+pub fn tiff_unpredict_fp_row(
+    row: &mut [u8],
+    scratch: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    let n = row.len();
+    if stride_samples == 0
+        || n == 0
+        || !matches!(bytes_per_sample, 2..=4)
+        || !n.is_multiple_of(bytes_per_sample)
+        || scratch.len() < n
+    {
+        return;
+    }
+    let tmp = &mut scratch[..n];
+    tmp.copy_from_slice(row);
+    tiff_unpredict_horizontal_row(tmp, 1, stride_samples);
+    let row_samples = n / bytes_per_sample;
+    match bytes_per_sample {
+        2 => {
+            let p0 = &tmp[..row_samples];
+            let p1 = &tmp[row_samples..n];
+            for (s, dst) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                *dst = u16::from_be_bytes([p0[s], p1[s]]).to_ne_bytes();
+            }
+        }
+        3 => {
+            let p0 = &tmp[..row_samples];
+            let p1 = &tmp[row_samples..2 * row_samples];
+            let p2 = &tmp[2 * row_samples..n];
+            for (s, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *dst = if cfg!(target_endian = "big") {
+                    [p0[s], p1[s], p2[s]]
+                } else {
+                    [p2[s], p1[s], p0[s]]
+                };
+            }
+        }
+        4 => {
+            let p0 = &tmp[..row_samples];
+            let p1 = &tmp[row_samples..2 * row_samples];
+            let p2 = &tmp[2 * row_samples..3 * row_samples];
+            let p3 = &tmp[3 * row_samples..n];
+            for (s, dst) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *dst = u32::from_be_bytes([p0[s], p1[s], p2[s], p3[s]]).to_ne_bytes();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scalar reference for [`crate::tiff_predict_fp_row`].
+pub fn tiff_predict_fp_row(
+    row: &mut [u8],
+    scratch: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    let n = row.len();
+    if stride_samples == 0
+        || n == 0
+        || !matches!(bytes_per_sample, 2..=4)
+        || !n.is_multiple_of(bytes_per_sample)
+        || scratch.len() < n
+    {
+        return;
+    }
+    let tmp = &mut scratch[..n];
+    let row_samples = n / bytes_per_sample;
+    match bytes_per_sample {
+        2 => {
+            let (p0, p1) = tmp.split_at_mut(row_samples);
+            for (s, src) in row.as_chunks::<2>().0.iter().enumerate() {
+                let be = u16::from_ne_bytes(*src).to_be_bytes();
+                p0[s] = be[0];
+                p1[s] = be[1];
+            }
+        }
+        3 => {
+            let (p0, rest) = tmp.split_at_mut(row_samples);
+            let (p1, p2) = rest.split_at_mut(row_samples);
+            for (s, src) in row.as_chunks::<3>().0.iter().enumerate() {
+                if cfg!(target_endian = "big") {
+                    p0[s] = src[0];
+                    p1[s] = src[1];
+                    p2[s] = src[2];
+                } else {
+                    p0[s] = src[2];
+                    p1[s] = src[1];
+                    p2[s] = src[0];
+                }
+            }
+        }
+        4 => {
+            let (p0, rest) = tmp.split_at_mut(row_samples);
+            let (p1, rest) = rest.split_at_mut(row_samples);
+            let (p2, p3) = rest.split_at_mut(row_samples);
+            for (s, src) in row.as_chunks::<4>().0.iter().enumerate() {
+                let be = u32::from_ne_bytes(*src).to_be_bytes();
+                p0[s] = be[0];
+                p1[s] = be[1];
+                p2[s] = be[2];
+                p3[s] = be[3];
+            }
+        }
+        _ => {}
+    }
+    let head = stride_samples.min(n);
+    row[..head].copy_from_slice(&tmp[..head]);
+    for i in head..n {
+        row[i] = tmp[i].wrapping_sub(tmp[i - stride_samples]);
+    }
+}
+
+#[inline]
+pub(crate) fn dng_clamp_finite_f32(v: f32, max_sample: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, max_sample)
+    }
+}
+
+/// Scalar reference for [`crate::dng_fix_vignette_radial_row_f32`].
+pub fn dng_fix_vignette_radial_row_f32(
+    row: &mut [f32],
+    dx2: &[f64],
+    dy2: f64,
+    coeffs: &[f64; 5],
+    planes: usize,
+    max_sample: f32,
+) {
+    if planes == 0 || max_sample.is_nan() || max_sample < 0.0 {
+        return;
+    }
+    let n = dx2.len().min(row.len() / planes);
+    let max_f64 = f64::from(max_sample);
+    for (x, &dx2_x) in dx2[..n].iter().enumerate() {
+        let r2 = dx2_x + dy2;
+        let g64 = 1.0
+            + r2 * (coeffs[0]
+                + r2 * (coeffs[1] + r2 * (coeffs[2] + r2 * (coeffs[3] + r2 * coeffs[4]))));
+        let g = if g64.is_finite() {
+            g64.clamp(0.0, max_f64) as f32
+        } else if g64.is_sign_positive() {
+            max_sample
+        } else {
+            0.0
+        };
+        let px = &mut row[x * planes..(x + 1) * planes];
+        for v in px {
+            *v = dng_clamp_finite_f32(*v * g, max_sample);
+        }
+    }
+}
+
+/// Scalar reference for [`crate::dng_gain_map_span_f32`].
+pub fn dng_gain_map_span_f32(row: &mut [f32], fx: &[f32], params: &[f32; 6], stride: usize) {
+    let [g00, dg0, g01, dg1, fy, max_sample] = *params;
+    if stride == 0 || row.is_empty() || max_sample.is_nan() || max_sample < 0.0 {
+        return;
+    }
+    let max_n = (row.len() - 1) / stride + 1;
+    let n = fx.len().min(max_n);
+    for (i, &f) in fx[..n].iter().enumerate() {
+        let top = g00 + f * dg0;
+        let bot = g01 + f * dg1;
+        let gain = top + fy * (bot - top);
+        let v = &mut row[i * stride];
+        *v = dng_clamp_finite_f32(*v * gain, max_sample);
+    }
+}

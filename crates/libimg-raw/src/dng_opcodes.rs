@@ -47,7 +47,7 @@ pub const MAX_MAP_POLY_DEGREE: u32 = 8;
 pub const MAX_OPCODES_PER_LIST: u32 = 4096;
 
 /// Maximum finite linear sample clamp after multiplicative/additive opcodes.
-const MAX_OPCODE_SAMPLE: f32 = 1.0e6;
+pub(crate) const MAX_OPCODE_SAMPLE: f32 = 1.0e6;
 
 /// DNG opcode flag bitmask (`flags` field in each 16-byte opcode header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -1281,7 +1281,30 @@ pub fn apply_opcode_list(
     policy: OpcodePolicy,
     budget: &ResourceBudget,
 ) -> ImgResult<()> {
-    apply_opcode_list_inner(img, list, policy, 65535.0, budget)
+    apply_opcode_list_inner(img, list, policy, 65535.0, budget, false)
+}
+
+/// Same as [`apply_opcode_list`], with explicit runtime SIMD opt-in for eligible
+/// opcodes (`FixVignetteRadial`, `GainMap`) when compiled with `feature = "simd"`.
+pub fn apply_opcode_list_with_simd(
+    img: &mut OpcodeImage,
+    list: &OpcodeList,
+    policy: OpcodePolicy,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<()> {
+    apply_opcode_list_inner(img, list, policy, 65535.0, budget, simd_enabled)
+}
+
+/// Geometry and execution flags for [`apply_opcode_list_raw_u16_planes`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawU16OpcodeSpec {
+    pub width: u32,
+    pub height: u32,
+    pub planes: u32,
+    pub max_sample: u16,
+    pub policy: OpcodePolicy,
+    pub simd_enabled: bool,
 }
 
 /// Execute `OpcodeList1` on a raw single-plane `u16` sensor buffer (clamped to
@@ -1295,27 +1318,63 @@ pub fn apply_opcode_list_raw_u16(
     policy: OpcodePolicy,
     budget: &ResourceBudget,
 ) -> ImgResult<(u32, u32, u32, u32)> {
+    apply_opcode_list_raw_u16_planes(
+        RawU16OpcodeSpec {
+            width,
+            height,
+            planes: 1,
+            max_sample,
+            policy,
+            simd_enabled: false,
+        },
+        samples,
+        list,
+        budget,
+    )
+}
+
+pub(crate) fn apply_opcode_list_raw_u16_planes(
+    spec: RawU16OpcodeSpec,
+    samples: &mut Vec<u16>,
+    list: &OpcodeList,
+    budget: &ResourceBudget,
+) -> ImgResult<(u32, u32, u32, u32)> {
+    let RawU16OpcodeSpec {
+        width,
+        height,
+        planes,
+        max_sample,
+        policy,
+        simd_enabled,
+    } = spec;
     budget.validate()?;
     let px_u64 = budget.check_dimensions(width, height)?;
-    if samples.len() as u64 != px_u64 {
+    let count_u64 = px_u64.checked_mul(u64::from(planes)).ok_or_else(|| {
+        ImgError::overflow(
+            "opcode_list1_samples",
+            Some(px_u64),
+            Some(u64::from(planes)),
+        )
+    })?;
+    if samples.len() as u64 != count_u64 {
         return Err(ImgError::malformed_bounds(
             "raw u16 sample count mismatch for OpcodeList1",
             None,
-            px_u64,
+            count_u64,
             samples.len() as u64,
         ));
     }
-    if list.is_identity_for(width, height, 1, policy) {
+    if list.is_identity_for(width, height, planes, policy) {
         return Ok((width, height, 0, 0));
     }
     let scale = 65535.0_f32;
     let inv_scale = 1.0_f32 / scale;
-    let caller_bytes = px_u64
+    let caller_bytes = count_u64
         .checked_mul(2)
-        .ok_or_else(|| ImgError::overflow("opcode_list1_caller_bytes", Some(px_u64), Some(2)))?;
-    let live = px_u64
+        .ok_or_else(|| ImgError::overflow("opcode_list1_caller_bytes", Some(count_u64), Some(2)))?;
+    let live = count_u64
         .checked_mul(6)
-        .ok_or_else(|| ImgError::overflow("opcode_list1_live_bytes", Some(px_u64), Some(6)))?;
+        .ok_or_else(|| ImgError::overflow("opcode_list1_live_bytes", Some(count_u64), Some(6)))?;
     budget.check_alloc_bytes(live)?;
     let inner_budget = ResourceBudget {
         max_live_bytes: budget.max_live_bytes.saturating_sub(caller_bytes),
@@ -1325,8 +1384,8 @@ pub fn apply_opcode_list_raw_u16(
     for &s in samples.iter() {
         fdata.push(f32::from(s) * inv_scale);
     }
-    let mut img = OpcodeImage::new(width, height, 1, fdata)?;
-    apply_opcode_list_inner(&mut img, list, policy, scale, &inner_budget)?;
+    let mut img = OpcodeImage::new(width, height, planes, fdata)?;
+    apply_opcode_list_inner(&mut img, list, policy, scale, &inner_budget, simd_enabled)?;
     let max_f = f32::from(max_sample);
     samples.truncate(img.data.len());
     for (dst, &v) in samples.iter_mut().zip(&img.data) {
@@ -1349,6 +1408,18 @@ pub fn apply_opcode_list_rgba_f32(
     list: &OpcodeList,
     policy: OpcodePolicy,
     budget: &ResourceBudget,
+) -> ImgResult<(u32, u32, u32, u32)> {
+    apply_opcode_list_rgba_f32_with_simd(width, height, pixels, list, policy, budget, false)
+}
+
+pub(crate) fn apply_opcode_list_rgba_f32_with_simd(
+    width: u32,
+    height: u32,
+    pixels: &mut Vec<[f32; 4]>,
+    list: &OpcodeList,
+    policy: OpcodePolicy,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<(u32, u32, u32, u32)> {
     budget.validate()?;
     let px_u64 = budget.check_dimensions(width, height)?;
@@ -1384,7 +1455,7 @@ pub fn apply_opcode_list_rgba_f32(
         rgb.push(px[2]);
     }
     let mut img = OpcodeImage::new(width, height, 3, rgb)?;
-    apply_opcode_list_inner(&mut img, list, policy, 65535.0, &inner_budget)?;
+    apply_opcode_list_inner(&mut img, list, policy, 65535.0, &inner_budget, simd_enabled)?;
     let out_px = (img.width as usize) * (img.height as usize);
     pixels.truncate(out_px);
     for (dst, c) in pixels.iter_mut().zip(img.data.as_chunks::<3>().0) {
@@ -1399,6 +1470,7 @@ fn apply_opcode_list_inner(
     policy: OpcodePolicy,
     raw_scale: f32,
     budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<()> {
     budget.validate()?;
     let px = budget.check_dimensions(img.width, img.height)?;
@@ -1424,7 +1496,7 @@ fn apply_opcode_list_inner(
         {
             continue;
         }
-        apply_single_opcode(img, &entry.opcode, raw_scale, budget)?;
+        apply_single_opcode(img, &entry.opcode, raw_scale, budget, simd_enabled)?;
     }
     Ok(())
 }
@@ -1434,6 +1506,7 @@ fn apply_single_opcode(
     opcode: &DngOpcode,
     raw_scale: f32,
     budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<()> {
     match opcode {
         DngOpcode::WarpRectilinear { coeffs, cx, cy } => {
@@ -1443,7 +1516,7 @@ fn apply_single_opcode(
             apply_warp_fisheye(img, coeffs, *cx, *cy, budget)
         }
         DngOpcode::FixVignetteRadial { coeffs, cx, cy } => {
-            apply_fix_vignette_radial(img, coeffs, *cx, *cy)
+            apply_fix_vignette_radial(img, coeffs, *cx, *cy, budget, simd_enabled)
         }
         DngOpcode::FixBadPixelsConstant {
             constant,
@@ -1462,7 +1535,7 @@ fn apply_single_opcode(
         } => apply_trim_bounds(img, *top, *left, *bottom, *right),
         DngOpcode::MapTable { area, table } => apply_map_table(img, *area, table, raw_scale),
         DngOpcode::MapPolynomial { area, coeffs } => apply_map_polynomial(img, *area, coeffs),
-        DngOpcode::GainMap(gm) => apply_gain_map(img, gm),
+        DngOpcode::GainMap(gm) => apply_gain_map(img, gm, budget, simd_enabled),
         DngOpcode::DeltaPerRow { area, deltas } => apply_row_op(img, *area, deltas, false),
         DngOpcode::DeltaPerColumn { area, deltas } => apply_col_op(img, *area, deltas, false),
         DngOpcode::ScalePerRow { area, scales } => apply_row_op(img, *area, scales, true),
@@ -1660,11 +1733,56 @@ fn apply_warp_fisheye(
     Ok(())
 }
 
+#[inline]
+fn apply_vignette_row_slice(
+    row: &mut [f32],
+    dx2: &[f64],
+    dy2: f64,
+    coeffs: &[f64; 5],
+    planes: usize,
+    simd_enabled: bool,
+) {
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        libimg_simd::dng_fix_vignette_radial_row_f32(
+            row,
+            dx2,
+            dy2,
+            coeffs,
+            planes,
+            MAX_OPCODE_SAMPLE,
+        );
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = simd_enabled;
+    let max_f64 = f64::from(MAX_OPCODE_SAMPLE);
+    for (x, &dx2_x) in dx2.iter().enumerate() {
+        let r2 = dx2_x + dy2;
+        let g64 = 1.0
+            + r2 * (coeffs[0]
+                + r2 * (coeffs[1] + r2 * (coeffs[2] + r2 * (coeffs[3] + r2 * coeffs[4]))));
+        let g = if g64.is_finite() {
+            g64.clamp(0.0, max_f64) as f32
+        } else if g64.is_sign_positive() {
+            MAX_OPCODE_SAMPLE
+        } else {
+            0.0
+        };
+        let px = &mut row[x * planes..(x + 1) * planes];
+        for v in px {
+            *v = clamp_finite_sample(*v * g);
+        }
+    }
+}
+
 fn apply_fix_vignette_radial(
     img: &mut OpcodeImage,
     coeffs: &[f64; 5],
     cx: f64,
     cy: f64,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
 ) -> ImgResult<()> {
     if coeffs.iter().any(|v| !v.is_finite()) {
         return Err(ImgError::malformed(
@@ -1676,29 +1794,44 @@ fn apply_fix_vignette_radial(
     let w = img.width as usize;
     let h = img.height as usize;
     let planes = img.planes as usize;
+    let img_bytes = (img.data.len() as u64).saturating_mul(4);
+    let dx2_bytes = (w as u64).saturating_mul(8);
 
-    for y in 0..h {
-        let dy = (y as f64 + 0.5 - frame.y0) * frame.inv_m;
-        let dy2 = dy * dy;
-        let row_off = y * w * planes;
+    if w <= 65_536
+        && img_bytes.saturating_add(dx2_bytes) <= budget.max_live_bytes
+        && let Ok(mut dx2) = try_alloc_vec_cap::<f64>(w, budget)
+    {
         for x in 0..w {
             let dx = (x as f64 + 0.5 - frame.x0) * frame.inv_m;
-            let r2 = dx * dx + dy2;
-            let g64 = 1.0
-                + r2 * (coeffs[0]
-                    + r2 * (coeffs[1] + r2 * (coeffs[2] + r2 * (coeffs[3] + r2 * coeffs[4]))));
-            let g = if g64.is_finite() {
-                g64.clamp(0.0, f64::from(MAX_OPCODE_SAMPLE)) as f32
-            } else if g64.is_sign_positive() {
-                MAX_OPCODE_SAMPLE
-            } else {
-                0.0
-            };
-            let px = &mut img.data[row_off + x * planes..row_off + (x + 1) * planes];
-            for v in px {
-                *v = clamp_finite_sample(*v * g);
-            }
+            dx2.push(dx * dx);
         }
+        let row_stride = w * planes;
+        for y in 0..h {
+            let dy = (y as f64 + 0.5 - frame.y0) * frame.inv_m;
+            let row = &mut img.data[y * row_stride..(y + 1) * row_stride];
+            apply_vignette_row_slice(row, &dx2, dy * dy, coeffs, planes, simd_enabled);
+        }
+        return Ok(());
+    }
+
+    // Zero-heap fallback for tight budgets or very wide rows.
+    const TILE_W: usize = 256;
+    let mut dx2 = [0.0_f64; TILE_W];
+    let row_stride = w * planes;
+    let mut x0 = 0usize;
+    while x0 < w {
+        let tw = (w - x0).min(TILE_W);
+        for (i, slot) in dx2[..tw].iter_mut().enumerate() {
+            let dx = ((x0 + i) as f64 + 0.5 - frame.x0) * frame.inv_m;
+            *slot = dx * dx;
+        }
+        for y in 0..h {
+            let dy = (y as f64 + 0.5 - frame.y0) * frame.inv_m;
+            let start = y * row_stride + x0 * planes;
+            let row = &mut img.data[start..start + tw * planes];
+            apply_vignette_row_slice(row, &dx2[..tw], dy * dy, coeffs, planes, simd_enabled);
+        }
+        x0 += tw;
     }
     Ok(())
 }
@@ -2103,7 +2236,143 @@ fn validate_gain_map_layout(
     Ok(())
 }
 
-fn apply_gain_map(img: &mut OpcodeImage, gm: &GainMapOpcode) -> ImgResult<()> {
+#[derive(Clone, Copy)]
+struct GainMapHSpan {
+    h0: usize,
+    h1: usize,
+    start: usize,
+    end: usize,
+}
+
+#[inline]
+fn apply_gain_map_span_slice(
+    row: &mut [f32],
+    fx: &[f32],
+    params: &[f32; 6],
+    stride: usize,
+    simd_enabled: bool,
+) {
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        libimg_simd::dng_gain_map_span_f32(row, fx, params, stride);
+        return;
+    }
+    #[cfg(not(feature = "simd"))]
+    let _ = simd_enabled;
+    let [g00, dg0, g01, dg1, fy, _] = *params;
+    for (i, &f) in fx.iter().enumerate() {
+        let top = g00 + f * dg0;
+        let bot = g01 + f * dg1;
+        let gain = top + fy * (bot - top);
+        let v = &mut row[i * stride];
+        *v = clamp_finite_sample(*v * gain);
+    }
+}
+
+fn fill_gain_map_h_spans(
+    gm: &GainMapOpcode,
+    col_start: usize,
+    fx_out: &mut [f32],
+    spans_out: &mut [GainMapHSpan],
+    inv_w: f64,
+    inv_sh: f64,
+) -> usize {
+    let mh = gm.map_points_h as usize;
+    let col_pitch = gm.area.col_pitch as usize;
+    let max_h = (mh - 1) as f64;
+    let mut n_spans = 0usize;
+    for (i, fx_slot) in fx_out.iter_mut().enumerate() {
+        let dx = ((col_start + i) * col_pitch) as u32;
+        let rel_h = f64::from(dx) * inv_w;
+        let gx = if mh > 1 {
+            clamp_coord((rel_h - gm.map_origin_h) * inv_sh, max_h)
+        } else {
+            0.0
+        };
+        let h0 = gx.floor() as usize;
+        let h1 = (h0 + 1).min(mh - 1);
+        *fx_slot = (gx - h0 as f64) as f32;
+        if n_spans > 0 && spans_out[n_spans - 1].h0 == h0 {
+            spans_out[n_spans - 1].end = i + 1;
+        } else {
+            spans_out[n_spans] = GainMapHSpan {
+                h0,
+                h1,
+                start: i,
+                end: i + 1,
+            };
+            n_spans += 1;
+        }
+    }
+    n_spans
+}
+
+fn apply_gain_map_strip(
+    img: &mut OpcodeImage,
+    gm: &GainMapOpcode,
+    col_start: usize,
+    fx: &[f32],
+    spans: &[GainMapHSpan],
+    v_scales: (f64, f64),
+    simd_enabled: bool,
+) {
+    let (inv_h, inv_sv) = v_scales;
+    let w = img.width as usize;
+    let planes = img.planes as usize;
+    let mv = gm.map_points_v as usize;
+    let mh = gm.map_points_h as usize;
+    let mp = gm.map_planes as usize;
+    let col_pitch = gm.area.col_pitch as usize;
+    let stride = col_pitch * planes;
+    let left_base =
+        (gm.area.left as usize + col_start * col_pitch) * planes + gm.area.plane as usize;
+    let area_planes = gm.area.planes as usize;
+    let max_v = (mv - 1) as f64;
+
+    for y in (gm.area.top..gm.area.bottom).step_by(gm.area.row_pitch as usize) {
+        let rel_v = f64::from(y - gm.area.top) * inv_h;
+        let gy = if mv > 1 {
+            clamp_coord((rel_v - gm.map_origin_v) * inv_sv, max_v)
+        } else {
+            0.0
+        };
+        let v0 = gy.floor() as usize;
+        let v1 = (v0 + 1).min(mv - 1);
+        let fy = (gy - v0 as f64) as f32;
+        let row_base = (y as usize) * w * planes + left_base;
+        let gr0 = v0 * mh * mp;
+        let gr1 = v1 * mh * mp;
+
+        for sp in spans {
+            let span_fx = &fx[sp.start..sp.end];
+            let span_base = row_base + sp.start * stride;
+            let span_len = (sp.end - sp.start - 1) * stride + 1;
+            for dp in 0..area_planes {
+                let gp = if mp == 1 { 0 } else { dp };
+                let g00 = gm.gains[gr0 + sp.h0 * mp + gp];
+                let g10 = gm.gains[gr0 + sp.h1 * mp + gp];
+                let g01 = gm.gains[gr1 + sp.h0 * mp + gp];
+                let g11 = gm.gains[gr1 + sp.h1 * mp + gp];
+                let params = [g00, g10 - g00, g01, g11 - g01, fy, MAX_OPCODE_SAMPLE];
+                let off = span_base + dp;
+                apply_gain_map_span_slice(
+                    &mut img.data[off..off + span_len],
+                    span_fx,
+                    &params,
+                    stride,
+                    simd_enabled,
+                );
+            }
+        }
+    }
+}
+
+fn apply_gain_map(
+    img: &mut OpcodeImage,
+    gm: &GainMapOpcode,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<()> {
     validate_gain_map_layout(gm, img.width, img.height, img.planes)?;
 
     if gm.gains.iter().any(|&g| !g.is_finite() || g < 0.0) {
@@ -2113,13 +2382,14 @@ fn apply_gain_map(img: &mut OpcodeImage, gm: &GainMapOpcode) -> ImgResult<()> {
         ));
     }
 
-    let w = img.width as usize;
-    let planes = img.planes as usize;
     let mv = gm.map_points_v as usize;
     let mh = gm.map_points_h as usize;
-    let mp = gm.map_planes as usize;
     let area_h = gm.area.bottom - gm.area.top;
     let area_w = gm.area.right - gm.area.left;
+    let n_cols = gm.area.sampled_cols() as usize;
+    if n_cols == 0 || area_h == 0 {
+        return Ok(());
+    }
     let inv_h = if area_h > 1 {
         1.0 / f64::from(area_h - 1)
     } else {
@@ -2133,44 +2403,62 @@ fn apply_gain_map(img: &mut OpcodeImage, gm: &GainMapOpcode) -> ImgResult<()> {
     let inv_sv = if mv > 1 { 1.0 / gm.map_spacing_v } else { 0.0 };
     let inv_sh = if mh > 1 { 1.0 / gm.map_spacing_h } else { 0.0 };
 
-    for y in (gm.area.top..gm.area.bottom).step_by(gm.area.row_pitch as usize) {
-        let rel_v = f64::from(y - gm.area.top) * inv_h;
-        let gy = if mv > 1 {
-            clamp_coord((rel_v - gm.map_origin_v) * inv_sv, (mv - 1) as f64)
-        } else {
-            0.0
-        };
-        let v0 = gy.floor() as usize;
-        let v1 = (v0 + 1).min(mv - 1);
-        let fy = (gy - v0 as f64) as f32;
-        let row_off = (y as usize) * w * planes;
-        let gr0 = v0 * mh * mp;
-        let gr1 = v1 * mh * mp;
+    // Because `gx` is monotonically non-decreasing in `x`, there are at most `mh.min(n_cols)` spans.
+    let max_spans = mh.min(n_cols);
+    let img_bytes = (img.data.len() as u64).saturating_mul(4);
+    let scratch_bytes = (n_cols as u64).saturating_mul(4).saturating_add(
+        (max_spans as u64).saturating_mul(core::mem::size_of::<GainMapHSpan>() as u64),
+    );
+    let zero_span = GainMapHSpan {
+        h0: 0,
+        h1: 0,
+        start: 0,
+        end: 0,
+    };
 
-        for x in (gm.area.left..gm.area.right).step_by(gm.area.col_pitch as usize) {
-            let rel_h = f64::from(x - gm.area.left) * inv_w;
-            let gx = if mh > 1 {
-                clamp_coord((rel_h - gm.map_origin_h) * inv_sh, (mh - 1) as f64)
-            } else {
-                0.0
-            };
-            let h0 = gx.floor() as usize;
-            let h1 = (h0 + 1).min(mh - 1);
-            let fx = (gx - h0 as f64) as f32;
-            let base = row_off + (x as usize) * planes + gm.area.plane as usize;
+    if n_cols <= 65_536
+        && img_bytes.saturating_add(scratch_bytes) <= budget.max_live_bytes
+        && let Ok(mut fx) = try_alloc_vec_filled(n_cols, 0.0_f32, budget)
+        && let Ok(mut spans) = try_alloc_vec_filled(max_spans, zero_span, budget)
+    {
+        let n_spans = fill_gain_map_h_spans(gm, 0, &mut fx, &mut spans, inv_w, inv_sh);
+        apply_gain_map_strip(
+            img,
+            gm,
+            0,
+            &fx,
+            &spans[..n_spans],
+            (inv_h, inv_sv),
+            simd_enabled,
+        );
+        return Ok(());
+    }
 
-            for dp in 0..gm.area.planes as usize {
-                let gp = if mp == 1 { 0 } else { dp };
-                let g00 = gm.gains[gr0 + h0 * mp + gp];
-                let g10 = gm.gains[gr0 + h1 * mp + gp];
-                let g01 = gm.gains[gr1 + h0 * mp + gp];
-                let g11 = gm.gains[gr1 + h1 * mp + gp];
-                let top = g00 + fx * (g10 - g00);
-                let bot = g01 + fx * (g11 - g01);
-                let gain = top + fy * (bot - top);
-                img.data[base + dp] = clamp_finite_sample(img.data[base + dp] * gain);
-            }
-        }
+    // Zero-heap fallback for tight budgets or very wide rows.
+    const TILE_COLS: usize = 256;
+    let mut fx = [0.0_f32; TILE_COLS];
+    let mut spans = [zero_span; TILE_COLS];
+    let mut col_start = 0usize;
+    while col_start < n_cols {
+        let tc = (n_cols - col_start).min(TILE_COLS);
+        let n_spans = fill_gain_map_h_spans(
+            gm,
+            col_start,
+            &mut fx[..tc],
+            &mut spans[..tc],
+            inv_w,
+            inv_sh,
+        );
+        apply_gain_map_strip(
+            img,
+            gm,
+            col_start,
+            &fx[..tc],
+            &spans[..n_spans],
+            (inv_h, inv_sv),
+            simd_enabled,
+        );
+        col_start += tc;
     }
     Ok(())
 }

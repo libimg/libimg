@@ -182,13 +182,14 @@ impl Seek for BudgetedCursor {
 /// [`preflight::check_container_preflight`] (`B1–B10`, IFD cycles) and [`ResourceBudget`].
 pub fn decode_tiff(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::check_container_preflight(src, budget)?;
-    decode_tiff_preflighted(src, budget, &report)
+    decode_tiff_preflighted(src, budget, &report, false)
 }
 
 pub(crate) fn decode_tiff_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &PreflightReport,
+    simd_enabled: bool,
 ) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Tiff {
         return Err(ImgError::malformed(
@@ -198,6 +199,7 @@ pub(crate) fn decode_tiff_preflighted(
     }
 
     let mut reader = TiffReader::open(Cursor::new(src), budget)?;
+    reader.set_simd_enabled(simd_enabled);
     decode_current_page(&mut reader, src, 0, report.frames.max(1), 0, 0, budget)
 }
 

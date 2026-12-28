@@ -1644,10 +1644,13 @@ pub(crate) unsafe fn arw2_unpack_row_u16(
         ]
     });
 
-    let groups = (src.len() / 32).min(dst.len() / 32);
-    let (src32, _) = src[..groups * 32].as_chunks::<32>();
-    let (dst32, _) = dst[..groups * 32].as_chunks_mut::<32>();
-    for (g_idx, (group, out)) in src32.iter().zip(dst32.iter_mut()).enumerate() {
+    for (g_idx, (group, out)) in src
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+        .enumerate()
+    {
         let base = g_idx * 32;
         let (blocks, _) = group.as_chunks::<16>();
         let h0 = scalar::parse_arw2_header(&blocks[0]).ok_or(base)?;
@@ -5093,4 +5096,701 @@ pub(crate) unsafe fn av1_cdf_step(
         cdf[n] = count + u16::from(count < 32);
     }
     (sym, u32::from(prev), u32::from(cur))
+}
+
+/// Store the low 12 bytes of `v` into `dst` (unaligned).
+///
+/// # Safety
+/// Caller must ensure `neon` is enabled and `dst` is valid for 12 writable bytes.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn store_u8x12_neon(dst: *mut u8, v: uint8x16_t) {
+    // SAFETY: Caller guarantees `dst..dst+12` is writable; both stores accept 1-byte alignment.
+    unsafe {
+        vst1_u8(dst, vget_low_u8(v));
+        let w2 = vgetq_lane_u32::<2>(vreinterpretq_u32_u8(v));
+        core::ptr::write_unaligned(dst.add(8).cast::<u32>(), w2);
+    }
+}
+
+/// # Safety
+/// Caller must ensure `neon` is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn tiff_unpredict_horizontal_row(
+    row: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    if stride_samples == 0 {
+        return;
+    }
+    if cfg!(target_endian = "big") && bytes_per_sample != 1 {
+        scalar::tiff_unpredict_horizontal_row(row, bytes_per_sample, stride_samples);
+        return;
+    }
+    let zero8 = vdupq_n_u8(0);
+    match bytes_per_sample {
+        1 => {
+            if matches!(stride_samples, 3 | 4 | 6 | 8) {
+                // SAFETY: Caller guarantees `neon`.
+                unsafe { png_unfilter_sub(row, stride_samples) };
+                return;
+            }
+            let len = row.len();
+            let mut i = 0usize;
+            let ptr = row.as_mut_ptr();
+            match stride_samples {
+                1 => {
+                    let mut carry = zero8;
+                    while i + 16 <= len {
+                        // SAFETY: `i + 16 <= len`; `vld1q_u8`/`vst1q_u8` require 1-byte alignment.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let mut v = vld1q_u8(p);
+                            v = vaddq_u8(v, vextq_u8::<15>(zero8, v));
+                            v = vaddq_u8(v, vextq_u8::<14>(zero8, v));
+                            v = vaddq_u8(v, vextq_u8::<12>(zero8, v));
+                            v = vaddq_u8(v, vextq_u8::<8>(zero8, v));
+                            v = vaddq_u8(v, carry);
+                            vst1q_u8(p, v);
+                            carry = vdupq_laneq_u8::<15>(v);
+                        }
+                        i += 16;
+                    }
+                }
+                2 => {
+                    let mut carry = zero8;
+                    while i + 16 <= len {
+                        // SAFETY: `i + 16 <= len`; `vld1q_u8`/`vst1q_u8` require 1-byte alignment.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let mut v = vld1q_u8(p);
+                            v = vaddq_u8(v, vextq_u8::<14>(zero8, v));
+                            v = vaddq_u8(v, vextq_u8::<12>(zero8, v));
+                            v = vaddq_u8(v, vextq_u8::<8>(zero8, v));
+                            v = vaddq_u8(v, carry);
+                            vst1q_u8(p, v);
+                            carry =
+                                vreinterpretq_u8_u16(vdupq_laneq_u16::<7>(vreinterpretq_u16_u8(v)));
+                        }
+                        i += 16;
+                    }
+                }
+                _ => {}
+            }
+            for j in i.max(stride_samples)..len {
+                row[j] = row[j].wrapping_add(row[j - stride_samples]);
+            }
+        }
+        2 => {
+            let zero16 = vdupq_n_u16(0);
+            let usable = (row.len() / 2) * 2;
+            let mut i = 0usize;
+            let ptr = row.as_mut_ptr();
+            match stride_samples {
+                1 => {
+                    let mut carry = zero16;
+                    while i + 16 <= usable {
+                        // SAFETY: `i + 16 <= usable <= row.len()`; 1-byte-aligned byte load/store.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let mut v = vreinterpretq_u16_u8(vld1q_u8(p));
+                            v = vaddq_u16(v, vextq_u16::<7>(zero16, v));
+                            v = vaddq_u16(v, vextq_u16::<6>(zero16, v));
+                            v = vaddq_u16(v, vextq_u16::<4>(zero16, v));
+                            v = vaddq_u16(v, carry);
+                            vst1q_u8(p, vreinterpretq_u8_u16(v));
+                            carry = vdupq_laneq_u16::<7>(v);
+                        }
+                        i += 16;
+                    }
+                }
+                2 => {
+                    let mut carry = zero16;
+                    while i + 16 <= usable {
+                        // SAFETY: `i + 16 <= usable <= row.len()`; 1-byte-aligned byte load/store.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let mut v = vreinterpretq_u16_u8(vld1q_u8(p));
+                            v = vaddq_u16(v, vextq_u16::<6>(zero16, v));
+                            v = vaddq_u16(v, vextq_u16::<4>(zero16, v));
+                            v = vaddq_u16(v, carry);
+                            vst1q_u8(p, vreinterpretq_u8_u16(v));
+                            carry = vreinterpretq_u16_u32(vdupq_laneq_u32::<3>(
+                                vreinterpretq_u32_u16(v),
+                            ));
+                        }
+                        i += 16;
+                    }
+                }
+                3 => {
+                    const BCAST: [u8; 16] = [
+                        6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 11, 0xFF, 0xFF, 0xFF, 0xFF,
+                    ];
+                    // SAFETY: `BCAST` is 16 readable bytes.
+                    let bcast = unsafe { vld1q_u8(BCAST.as_ptr()) };
+                    let mut carry = zero16;
+                    while i + 16 <= usable {
+                        // SAFETY: `i + 16 <= usable <= row.len()`; loads 16 bytes, stores 12.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let mut v = vreinterpretq_u16_u8(vld1q_u8(p));
+                            v = vaddq_u16(v, vextq_u16::<5>(zero16, v));
+                            v = vaddq_u16(v, carry);
+                            let vb = vreinterpretq_u8_u16(v);
+                            store_u8x12_neon(p, vb);
+                            carry = vreinterpretq_u16_u8(vqtbl1q_u8(vb, bcast));
+                        }
+                        i += 12;
+                    }
+                }
+                4 => {
+                    let mut carry = zero16;
+                    while i + 16 <= usable {
+                        // SAFETY: `i + 16 <= usable <= row.len()`; 1-byte-aligned byte load/store.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let mut v = vreinterpretq_u16_u8(vld1q_u8(p));
+                            v = vaddq_u16(v, vextq_u16::<4>(zero16, v));
+                            v = vaddq_u16(v, carry);
+                            vst1q_u8(p, vreinterpretq_u8_u16(v));
+                            carry = vreinterpretq_u16_u64(vdupq_laneq_u64::<1>(
+                                vreinterpretq_u64_u16(v),
+                            ));
+                        }
+                        i += 16;
+                    }
+                }
+                _ => {}
+            }
+            let samples = row.as_chunks_mut::<2>().0;
+            for j in (i / 2).max(stride_samples)..samples.len() {
+                let prev = u16::from_ne_bytes(samples[j - stride_samples]);
+                let cur = u16::from_ne_bytes(samples[j]);
+                samples[j] = cur.wrapping_add(prev).to_ne_bytes();
+            }
+        }
+        4 => {
+            let zero32 = vdupq_n_u32(0);
+            let usable = (row.len() / 4) * 4;
+            let mut i = 0usize;
+            let ptr = row.as_mut_ptr();
+            match stride_samples {
+                1 => {
+                    let mut carry = zero32;
+                    while i + 16 <= usable {
+                        // SAFETY: `i + 16 <= usable <= row.len()`; 1-byte-aligned byte load/store.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let mut v = vreinterpretq_u32_u8(vld1q_u8(p));
+                            v = vaddq_u32(v, vextq_u32::<3>(zero32, v));
+                            v = vaddq_u32(v, vextq_u32::<2>(zero32, v));
+                            v = vaddq_u32(v, carry);
+                            vst1q_u8(p, vreinterpretq_u8_u32(v));
+                            carry = vdupq_laneq_u32::<3>(v);
+                        }
+                        i += 16;
+                    }
+                }
+                2 => {
+                    let mut carry = zero32;
+                    while i + 16 <= usable {
+                        // SAFETY: `i + 16 <= usable <= row.len()`; 1-byte-aligned byte load/store.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let mut v = vreinterpretq_u32_u8(vld1q_u8(p));
+                            v = vaddq_u32(v, vextq_u32::<2>(zero32, v));
+                            v = vaddq_u32(v, carry);
+                            vst1q_u8(p, vreinterpretq_u8_u32(v));
+                            carry = vreinterpretq_u32_u64(vdupq_laneq_u64::<1>(
+                                vreinterpretq_u64_u32(v),
+                            ));
+                        }
+                        i += 16;
+                    }
+                }
+                3 => {
+                    let mut carry = zero32;
+                    while i + 16 <= usable {
+                        // SAFETY: `i + 16 <= usable <= row.len()`; loads 16 bytes, stores 12.
+                        unsafe {
+                            let p = ptr.add(i);
+                            let v = vaddq_u32(vreinterpretq_u32_u8(vld1q_u8(p)), carry);
+                            store_u8x12_neon(p, vreinterpretq_u8_u32(v));
+                            carry = v;
+                        }
+                        i += 12;
+                    }
+                }
+                4 => {
+                    let mut carry = zero32;
+                    while i + 16 <= usable {
+                        // SAFETY: `i + 16 <= usable <= row.len()`; 1-byte-aligned byte load/store.
+                        unsafe {
+                            let p = ptr.add(i);
+                            carry = vaddq_u32(vreinterpretq_u32_u8(vld1q_u8(p)), carry);
+                            vst1q_u8(p, vreinterpretq_u8_u32(carry));
+                        }
+                        i += 16;
+                    }
+                }
+                _ => {}
+            }
+            let samples = row.as_chunks_mut::<4>().0;
+            for j in (i / 4).max(stride_samples)..samples.len() {
+                let prev = u32::from_ne_bytes(samples[j - stride_samples]);
+                let cur = u32::from_ne_bytes(samples[j]);
+                samples[j] = cur.wrapping_add(prev).to_ne_bytes();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// # Safety
+/// Caller must ensure `neon` is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn tiff_predict_horizontal_row(
+    row: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    if stride_samples == 0 || !matches!(bytes_per_sample, 1 | 2 | 4) {
+        return;
+    }
+    if cfg!(target_endian = "big") && bytes_per_sample != 1 {
+        scalar::tiff_predict_horizontal_row(row, bytes_per_sample, stride_samples);
+        return;
+    }
+    let Some(step) = stride_samples.checked_mul(bytes_per_sample) else {
+        return;
+    };
+    let mut end = (row.len() / bytes_per_sample) * bytes_per_sample;
+    if step >= end {
+        return;
+    }
+    let ptr = row.as_mut_ptr();
+    while end - step >= 16 {
+        let pos = end - 16;
+        // SAFETY: `step <= pos` and `pos + 16 == end <= row.len()`. Both loads finish before
+        // storing `pos..pos+16`, and reverse traversal leaves `< pos` unmodified.
+        unsafe {
+            let cur = vld1q_u8(ptr.add(pos));
+            let prev = vld1q_u8(ptr.add(pos - step));
+            let diff = match bytes_per_sample {
+                1 => vsubq_u8(cur, prev),
+                2 => vreinterpretq_u8_u16(vsubq_u16(
+                    vreinterpretq_u16_u8(cur),
+                    vreinterpretq_u16_u8(prev),
+                )),
+                _ => vreinterpretq_u8_u32(vsubq_u32(
+                    vreinterpretq_u32_u8(cur),
+                    vreinterpretq_u32_u8(prev),
+                )),
+            };
+            vst1q_u8(ptr.add(pos), diff);
+        }
+        end = pos;
+    }
+    scalar::tiff_predict_horizontal_row(&mut row[..end], bytes_per_sample, stride_samples);
+}
+
+/// # Safety
+/// Caller must ensure `neon` is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn tiff_unpredict_fp_row(
+    row: &mut [u8],
+    scratch: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    if cfg!(target_endian = "big") {
+        scalar::tiff_unpredict_fp_row(row, scratch, bytes_per_sample, stride_samples);
+        return;
+    }
+    let n = row.len();
+    if stride_samples == 0
+        || n == 0
+        || !matches!(bytes_per_sample, 2..=4)
+        || !n.is_multiple_of(bytes_per_sample)
+        || scratch.len() < n
+    {
+        return;
+    }
+    let tmp = &mut scratch[..n];
+    tmp.copy_from_slice(row);
+    // SAFETY: Caller guarantees `neon`.
+    unsafe { tiff_unpredict_horizontal_row(tmp, 1, stride_samples) };
+    let row_samples = n / bytes_per_sample;
+    let mut s = 0usize;
+    match bytes_per_sample {
+        2 => {
+            let p0 = &tmp[..row_samples];
+            let p1 = &tmp[row_samples..n];
+            let dst = row.as_mut_ptr();
+            while s + 16 <= row_samples {
+                // SAFETY: `s + 16 <= row_samples` and `2 * (s + 16) <= n == row.len()`.
+                unsafe {
+                    let b0 = vld1q_u8(p0.as_ptr().add(s));
+                    let b1 = vld1q_u8(p1.as_ptr().add(s));
+                    vst2q_u8(dst.add(s * 2), uint8x16x2_t(b1, b0));
+                }
+                s += 16;
+            }
+            for (i, out) in row.as_chunks_mut::<2>().0[s..].iter_mut().enumerate() {
+                let k = s + i;
+                *out = [p1[k], p0[k]];
+            }
+        }
+        3 => {
+            let p0 = &tmp[..row_samples];
+            let p1 = &tmp[row_samples..2 * row_samples];
+            let p2 = &tmp[2 * row_samples..n];
+            let dst = row.as_mut_ptr();
+            while s + 16 <= row_samples {
+                // SAFETY: `s + 16 <= row_samples` and `3 * (s + 16) <= n == row.len()`.
+                unsafe {
+                    let b0 = vld1q_u8(p0.as_ptr().add(s));
+                    let b1 = vld1q_u8(p1.as_ptr().add(s));
+                    let b2 = vld1q_u8(p2.as_ptr().add(s));
+                    vst3q_u8(dst.add(s * 3), uint8x16x3_t(b2, b1, b0));
+                }
+                s += 16;
+            }
+            for (i, out) in row.as_chunks_mut::<3>().0[s..].iter_mut().enumerate() {
+                let k = s + i;
+                *out = [p2[k], p1[k], p0[k]];
+            }
+        }
+        4 => {
+            let p0 = &tmp[..row_samples];
+            let p1 = &tmp[row_samples..2 * row_samples];
+            let p2 = &tmp[2 * row_samples..3 * row_samples];
+            let p3 = &tmp[3 * row_samples..n];
+            let dst = row.as_mut_ptr();
+            while s + 16 <= row_samples {
+                // SAFETY: `s + 16 <= row_samples` and `4 * (s + 16) <= n == row.len()`.
+                unsafe {
+                    let b0 = vld1q_u8(p0.as_ptr().add(s));
+                    let b1 = vld1q_u8(p1.as_ptr().add(s));
+                    let b2 = vld1q_u8(p2.as_ptr().add(s));
+                    let b3 = vld1q_u8(p3.as_ptr().add(s));
+                    vst4q_u8(dst.add(s * 4), uint8x16x4_t(b3, b2, b1, b0));
+                }
+                s += 16;
+            }
+            for (i, out) in row.as_chunks_mut::<4>().0[s..].iter_mut().enumerate() {
+                let k = s + i;
+                *out = [p3[k], p2[k], p1[k], p0[k]];
+            }
+        }
+        _ => {}
+    }
+}
+
+/// # Safety
+/// Caller must ensure `neon` is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn tiff_predict_fp_row(
+    row: &mut [u8],
+    scratch: &mut [u8],
+    bytes_per_sample: usize,
+    stride_samples: usize,
+) {
+    if cfg!(target_endian = "big") {
+        scalar::tiff_predict_fp_row(row, scratch, bytes_per_sample, stride_samples);
+        return;
+    }
+    let n = row.len();
+    if stride_samples == 0
+        || n == 0
+        || !matches!(bytes_per_sample, 2..=4)
+        || !n.is_multiple_of(bytes_per_sample)
+        || scratch.len() < n
+    {
+        return;
+    }
+    let tmp = &mut scratch[..n];
+    let row_samples = n / bytes_per_sample;
+    let mut s = 0usize;
+    match bytes_per_sample {
+        2 => {
+            let (p0, p1) = tmp.split_at_mut(row_samples);
+            let src = row.as_ptr();
+            while s + 16 <= row_samples {
+                // SAFETY: `s + 16 <= row_samples` and `2 * (s + 16) <= n == row.len()`.
+                unsafe {
+                    let v = vld2q_u8(src.add(s * 2));
+                    vst1q_u8(p1.as_mut_ptr().add(s), v.0);
+                    vst1q_u8(p0.as_mut_ptr().add(s), v.1);
+                }
+                s += 16;
+            }
+            for (i, inp) in row.as_chunks::<2>().0[s..].iter().enumerate() {
+                let k = s + i;
+                p0[k] = inp[1];
+                p1[k] = inp[0];
+            }
+        }
+        3 => {
+            let (p0, rest) = tmp.split_at_mut(row_samples);
+            let (p1, p2) = rest.split_at_mut(row_samples);
+            let src = row.as_ptr();
+            while s + 16 <= row_samples {
+                // SAFETY: `s + 16 <= row_samples` and `3 * (s + 16) <= n == row.len()`.
+                unsafe {
+                    let v = vld3q_u8(src.add(s * 3));
+                    vst1q_u8(p2.as_mut_ptr().add(s), v.0);
+                    vst1q_u8(p1.as_mut_ptr().add(s), v.1);
+                    vst1q_u8(p0.as_mut_ptr().add(s), v.2);
+                }
+                s += 16;
+            }
+            for (i, inp) in row.as_chunks::<3>().0[s..].iter().enumerate() {
+                let k = s + i;
+                p0[k] = inp[2];
+                p1[k] = inp[1];
+                p2[k] = inp[0];
+            }
+        }
+        4 => {
+            let (p0, rest) = tmp.split_at_mut(row_samples);
+            let (p1, rest) = rest.split_at_mut(row_samples);
+            let (p2, p3) = rest.split_at_mut(row_samples);
+            let src = row.as_ptr();
+            while s + 16 <= row_samples {
+                // SAFETY: `s + 16 <= row_samples` and `4 * (s + 16) <= n == row.len()`.
+                unsafe {
+                    let v = vld4q_u8(src.add(s * 4));
+                    vst1q_u8(p3.as_mut_ptr().add(s), v.0);
+                    vst1q_u8(p2.as_mut_ptr().add(s), v.1);
+                    vst1q_u8(p1.as_mut_ptr().add(s), v.2);
+                    vst1q_u8(p0.as_mut_ptr().add(s), v.3);
+                }
+                s += 16;
+            }
+            for (i, inp) in row.as_chunks::<4>().0[s..].iter().enumerate() {
+                let k = s + i;
+                p0[k] = inp[3];
+                p1[k] = inp[2];
+                p2[k] = inp[1];
+                p3[k] = inp[0];
+            }
+        }
+        _ => {}
+    }
+    let head = stride_samples.min(n);
+    row[..head].copy_from_slice(&tmp[..head]);
+    let mut i = head;
+    while i + 16 <= n {
+        // SAFETY: `stride_samples <= i` (when `head < n`) and `i + 16 <= n`.
+        unsafe {
+            let cur = vld1q_u8(tmp.as_ptr().add(i));
+            let prev = vld1q_u8(tmp.as_ptr().add(i - stride_samples));
+            vst1q_u8(row.as_mut_ptr().add(i), vsubq_u8(cur, prev));
+        }
+        i += 16;
+    }
+    for j in i..n {
+        row[j] = tmp[j].wrapping_sub(tmp[j - stride_samples]);
+    }
+}
+
+/// Bit-exact `if v.is_nan() { 0.0 } else { v.clamp(0.0, max) }` (preserves `-0.0`).
+#[inline]
+#[target_feature(enable = "neon")]
+fn clamp_finite_f32x4(v: float32x4_t, zero: float32x4_t, max_v: float32x4_t) -> float32x4_t {
+    let ord = vceqq_f32(v, v);
+    let c = vbslq_f32(vcltq_f32(v, zero), zero, v);
+    let c = vbslq_f32(vcgtq_f32(c, max_v), max_v, c);
+    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(c), ord))
+}
+
+/// # Safety
+/// Caller must ensure `neon` is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn dng_fix_vignette_radial_row_f32(
+    row: &mut [f32],
+    dx2: &[f64],
+    dy2: f64,
+    coeffs: &[f64; 5],
+    planes: usize,
+    max_sample: f32,
+) {
+    if planes == 0 || max_sample.is_nan() || max_sample < 0.0 {
+        return;
+    }
+    if !matches!(planes, 1 | 3) {
+        scalar::dng_fix_vignette_radial_row_f32(row, dx2, dy2, coeffs, planes, max_sample);
+        return;
+    }
+    let n = dx2.len().min(row.len() / planes);
+    let dy2_v = vdupq_n_f64(dy2);
+    let one = vdupq_n_f64(1.0);
+    let c0 = vdupq_n_f64(coeffs[0]);
+    let c1 = vdupq_n_f64(coeffs[1]);
+    let c2 = vdupq_n_f64(coeffs[2]);
+    let c3 = vdupq_n_f64(coeffs[3]);
+    let c4 = vdupq_n_f64(coeffs[4]);
+    let f64_max = vdupq_n_f64(f64::MAX);
+    let zero_f64 = vdupq_n_f64(0.0);
+    let max_f64 = vdupq_n_f64(f64::from(max_sample));
+    let zero_f32 = vdupq_n_f32(0.0);
+    let max_f32 = vdupq_n_f32(max_sample);
+
+    let mut x = 0usize;
+    while x + 4 <= n {
+        // SAFETY: `x + 4 <= n <= dx2.len()` and `dx2` is 8-byte aligned.
+        let (d0, d1) = unsafe {
+            (
+                vld1q_f64(dx2.as_ptr().add(x)),
+                vld1q_f64(dx2.as_ptr().add(x + 2)),
+            )
+        };
+        let r0 = vaddq_f64(d0, dy2_v);
+        let r1 = vaddq_f64(d1, dy2_v);
+        let mut g0 = vaddq_f64(c3, vmulq_f64(r0, c4));
+        let mut g1 = vaddq_f64(c3, vmulq_f64(r1, c4));
+        g0 = vaddq_f64(c2, vmulq_f64(r0, g0));
+        g1 = vaddq_f64(c2, vmulq_f64(r1, g1));
+        g0 = vaddq_f64(c1, vmulq_f64(r0, g0));
+        g1 = vaddq_f64(c1, vmulq_f64(r1, g1));
+        g0 = vaddq_f64(c0, vmulq_f64(r0, g0));
+        g1 = vaddq_f64(c0, vmulq_f64(r1, g1));
+        g0 = vaddq_f64(one, vmulq_f64(r0, g0));
+        g1 = vaddq_f64(one, vmulq_f64(r1, g1));
+        let fin = vandq_u64(
+            vcleq_f64(vabsq_f64(g0), f64_max),
+            vcleq_f64(vabsq_f64(g1), f64_max),
+        );
+        if vminvq_u32(vreinterpretq_u32_u64(fin)) != u32::MAX {
+            scalar::dng_fix_vignette_radial_row_f32(
+                &mut row[x * planes..(x + 4) * planes],
+                &dx2[x..x + 4],
+                dy2,
+                coeffs,
+                planes,
+                max_sample,
+            );
+            x += 4;
+            continue;
+        }
+        g0 = vbslq_f64(vcltq_f64(g0, zero_f64), zero_f64, g0);
+        g0 = vbslq_f64(vcgtq_f64(g0, max_f64), max_f64, g0);
+        g1 = vbslq_f64(vcltq_f64(g1, zero_f64), zero_f64, g1);
+        g1 = vbslq_f64(vcgtq_f64(g1, max_f64), max_f64, g1);
+        let g = vcombine_f32(vcvt_f32_f64(g0), vcvt_f32_f64(g1));
+        if planes == 1 {
+            // SAFETY: `x + 4 <= n <= row.len()` and `row` is 4-byte aligned.
+            unsafe {
+                let p = row.as_mut_ptr().add(x);
+                let v = vmulq_f32(vld1q_f32(p), g);
+                vst1q_f32(p, clamp_finite_f32x4(v, zero_f32, max_f32));
+            }
+        } else {
+            // SAFETY: `(x + 4) * 3 <= n * 3 <= row.len()` and `row` is 4-byte aligned.
+            unsafe {
+                let p = row.as_mut_ptr().add(x * 3);
+                let mut rgb = vld3q_f32(p);
+                rgb.0 = clamp_finite_f32x4(vmulq_f32(rgb.0, g), zero_f32, max_f32);
+                rgb.1 = clamp_finite_f32x4(vmulq_f32(rgb.1, g), zero_f32, max_f32);
+                rgb.2 = clamp_finite_f32x4(vmulq_f32(rgb.2, g), zero_f32, max_f32);
+                vst3q_f32(p, rgb);
+            }
+        }
+        x += 4;
+    }
+    if x < n {
+        scalar::dng_fix_vignette_radial_row_f32(
+            &mut row[x * planes..n * planes],
+            &dx2[x..n],
+            dy2,
+            coeffs,
+            planes,
+            max_sample,
+        );
+    }
+}
+
+/// # Safety
+/// Caller must ensure `neon` is available at runtime.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn dng_gain_map_span_f32(
+    row: &mut [f32],
+    fx: &[f32],
+    params: &[f32; 6],
+    stride: usize,
+) {
+    let [g00, dg0, g01, dg1, fy, max_sample] = *params;
+    if stride == 0 || row.is_empty() || max_sample.is_nan() || max_sample < 0.0 {
+        return;
+    }
+    if !matches!(stride, 1..=3) {
+        scalar::dng_gain_map_span_f32(row, fx, params, stride);
+        return;
+    }
+    let max_n = (row.len() - 1) / stride + 1;
+    let n = fx.len().min(max_n);
+    let g00_v = vdupq_n_f32(g00);
+    let dg0_v = vdupq_n_f32(dg0);
+    let g01_v = vdupq_n_f32(g01);
+    let dg1_v = vdupq_n_f32(dg1);
+    let fy_v = vdupq_n_f32(fy);
+    let zero = vdupq_n_f32(0.0);
+    let max_v = vdupq_n_f32(max_sample);
+
+    let mut i = 0usize;
+    match stride {
+        1 => {
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n <= fx.len().min(row.len())`; both slices are 4-byte aligned.
+                unsafe {
+                    let f = vld1q_f32(fx.as_ptr().add(i));
+                    let top = vaddq_f32(g00_v, vmulq_f32(f, dg0_v));
+                    let bot = vaddq_f32(g01_v, vmulq_f32(f, dg1_v));
+                    let gain = vaddq_f32(top, vmulq_f32(fy_v, vsubq_f32(bot, top)));
+                    let p = row.as_mut_ptr().add(i);
+                    let v = vmulq_f32(vld1q_f32(p), gain);
+                    vst1q_f32(p, clamp_finite_f32x4(v, zero, max_v));
+                }
+                i += 4;
+            }
+        }
+        2 => {
+            while i + 4 <= n && i * 2 + 8 <= row.len() {
+                // SAFETY: `i + 4 <= fx.len()` and `i * 2 + 8 <= row.len()`; 4-byte aligned.
+                unsafe {
+                    let f = vld1q_f32(fx.as_ptr().add(i));
+                    let top = vaddq_f32(g00_v, vmulq_f32(f, dg0_v));
+                    let bot = vaddq_f32(g01_v, vmulq_f32(f, dg1_v));
+                    let gain = vaddq_f32(top, vmulq_f32(fy_v, vsubq_f32(bot, top)));
+                    let p = row.as_mut_ptr().add(i * 2);
+                    let mut pair = vld2q_f32(p);
+                    pair.0 = clamp_finite_f32x4(vmulq_f32(pair.0, gain), zero, max_v);
+                    vst2q_f32(p, pair);
+                }
+                i += 4;
+            }
+        }
+        3 => {
+            while i + 4 <= n && i * 3 + 12 <= row.len() {
+                // SAFETY: `i + 4 <= fx.len()` and `i * 3 + 12 <= row.len()`; 4-byte aligned.
+                unsafe {
+                    let f = vld1q_f32(fx.as_ptr().add(i));
+                    let top = vaddq_f32(g00_v, vmulq_f32(f, dg0_v));
+                    let bot = vaddq_f32(g01_v, vmulq_f32(f, dg1_v));
+                    let gain = vaddq_f32(top, vmulq_f32(fy_v, vsubq_f32(bot, top)));
+                    let p = row.as_mut_ptr().add(i * 3);
+                    let mut tri = vld3q_f32(p);
+                    tri.0 = clamp_finite_f32x4(vmulq_f32(tri.0, gain), zero, max_v);
+                    vst3q_f32(p, tri);
+                }
+                i += 4;
+            }
+        }
+        _ => {}
+    }
+    if i < n {
+        scalar::dng_gain_map_span_f32(&mut row[i * stride..], &fx[i..n], params, stride);
+    }
 }
