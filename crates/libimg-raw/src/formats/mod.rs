@@ -18,10 +18,17 @@ mod mrw;
 mod nef;
 mod orf;
 mod pef;
+mod preview;
 mod raf;
 mod rw2;
 mod srw;
 mod three_fr;
+
+pub use preview::{
+    MAX_RAW_PREVIEWS, RawPreview, RawPreviewContainer, RawPreviewEntry, RawPreviewKind,
+    RawPreviewSelection, extract_raw_preview, extract_raw_preview_entry, extract_raw_preview_with,
+    list_raw_previews,
+};
 
 use std::borrow::Cow;
 

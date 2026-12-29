@@ -3648,7 +3648,8 @@ mod crx_fast {
                             || k.wrapping_sub(1) > 12
                             || ((l | t) as u32) >= 0x1000_0000
                         {
-                            // SAFETY: `cur_p <= sp_ptr + safe_end` and `29 <= bl <= 62`.
+                            // SAFETY: `cur_p <= sp_ptr + safe_end` and `29 <= bl <= 63`
+                            // (`st.bits_left` may be `64` on entry, consuming `>= 1` bit).
                             unsafe {
                                 let word = u64::from_be(cur_p.cast::<u64>().read_unaligned());
                                 buf |= word >> bl;
@@ -3665,7 +3666,7 @@ mod crx_fast {
                         let kp1 = k + 1;
                         buf = s1 << kp1;
                         bl -= z1 + kp1;
-                        // SAFETY: `cur_p <= sp_ptr + safe_end` and `2 <= bl <= 61`; advancing by
+                        // SAFETY: `cur_p <= sp_ptr + safe_end` and `2 <= bl <= 62`; advancing by
                         // `<= 7 <= 8` bytes keeps `cur_p <= sp_ptr + safe_end` for `x + 1 < fast_lim`.
                         unsafe {
                             let word = u64::from_be(cur_p.cast::<u64>().read_unaligned());

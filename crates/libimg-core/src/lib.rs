@@ -80,6 +80,16 @@ where
     }
 }
 
+// Placed below `heapsort_by` so `wasm32` panic-location line numbers remain
+// byte-identical to builds without the native-only XMP sidecar module.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod xmp;
+#[cfg(not(target_arch = "wasm32"))]
+pub use xmp::{
+    CrsSettings, MAX_CRS_TONE_CURVE_POINTS, MAX_XMP_ATTRS_PER_ELEM, MAX_XMP_BYTES, MAX_XMP_DEPTH,
+    MAX_XMP_ENTITY_REFS, MAX_XMP_NODES, XmpDocument, XmpMetadata,
+};
+
 #[cfg(test)]
 mod compact_sort_tests {
     use super::heapsort_by;

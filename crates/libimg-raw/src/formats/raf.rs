@@ -2344,6 +2344,7 @@ impl<'a> FujiFastBits<'a> {
         Ok(code)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     fn read_gr_lossy(
         &mut self,
@@ -2367,6 +2368,7 @@ impl<'a> FujiFastBits<'a> {
         self.read_gr_lossy_refill(k, max_zeros, qbpp, range)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[cold]
     #[inline(never)]
     fn read_gr_lossy_refill(
@@ -2403,6 +2405,7 @@ impl<'a> FujiFastBits<'a> {
         self.read_gr_lossy_slow(k, max_zeros, qbpp, range)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[cold]
     #[inline(never)]
     fn read_gr_lossy_slow(
@@ -2562,12 +2565,14 @@ impl<const RB: u32> FujiFastCoder<RB> for FujiFastGradTable {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct FujiFastLossyCoder<'a> {
     slot_lut: [u8; 8],
     slots: &'a [FujiParams; FUJI_LOSSY_SLOTS],
     grads: &'a mut [FujiFastGradTable; FUJI_LOSSY_SLOTS],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<const RB: u32> FujiFastCoder<RB> for FujiFastLossyCoder<'_> {
     #[inline(always)]
     fn decode_fast(
@@ -2998,6 +3003,7 @@ fn decode_fuji_xtrans_lossless_fast<const RB: u32>(
     Ok(br.finish())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_fuji_xtrans_lossy_fast<const RB: u32>(
     src: &[u8],
     spec: FujiBlockDecodeSpec<'_>,
@@ -3221,6 +3227,7 @@ fn decode_fuji_block_into(
                 None
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         Some(qt) if spec.base_cfa == CfaPattern::XTrans6x6 => {
             let lw = bs / 3;
             if lw >= 4 && (lw & 1) == 0 {
@@ -3814,7 +3821,7 @@ fn decode_region(
     Ok(mosaic)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

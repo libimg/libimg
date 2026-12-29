@@ -481,6 +481,12 @@ fn pchip_end_slope(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
 }
 
 impl ProfileToneCurveLut {
+    /// Borrow the baked uniformly spaced `1025`-entry LUT samples over `[0.0, 1.0]`.
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        self.table.as_slice()
+    }
+
     /// Sample the baked 1D tone curve at `x` (clamped to `[0, 1]`; `NaN` maps to `0.0`).
     #[inline]
     pub fn sample(&self, x: f32) -> f32 {
@@ -641,7 +647,7 @@ pub struct ResolvedDcpTransform<'a> {
     tone_curve_lut: Option<ProfileToneCurveLut>,
 }
 
-impl ResolvedDcpTransform<'_> {
+impl<'a> ResolvedDcpTransform<'a> {
     /// Return `true` when any non-identity HSV LUT or tone curve is active.
     #[inline]
     pub const fn has_luts(&self) -> bool {
@@ -649,6 +655,48 @@ impl ResolvedDcpTransform<'_> {
             || self.hue_sat_map_2.is_some()
             || self.look_table.is_some()
             || self.tone_curve_lut.is_some()
+    }
+
+    /// Linear `WB-camera -> ROMM/ProPhoto RGB (D50)` matrix used when [`Self::has_luts`] is `true`.
+    #[inline]
+    pub const fn cam_wb_to_prophoto(&self) -> [[f32; 3]; 3] {
+        self.cam_wb_to_prophoto
+    }
+
+    /// Linear `ROMM/ProPhoto RGB (D50) -> linear sRGB (D65)` matrix used after LUT/curve stages.
+    #[inline]
+    pub const fn prophoto_to_srgb(&self) -> [[f32; 3]; 3] {
+        self.prophoto_to_srgb
+    }
+
+    /// Linear gain `2^baseline_exposure` applied after `HueSatMap` and before `LookTable`.
+    #[inline]
+    pub const fn exposure_gain(&self) -> f32 {
+        self.exposure_gain
+    }
+
+    /// Active non-identity `ProfileHueSatMapData1`, if present.
+    #[inline]
+    pub const fn hue_sat_map_1(&self) -> Option<&'a HsvLut> {
+        self.hue_sat_map_1
+    }
+
+    /// Active non-identity `ProfileHueSatMapData2`, if present.
+    #[inline]
+    pub const fn hue_sat_map_2(&self) -> Option<&'a HsvLut> {
+        self.hue_sat_map_2
+    }
+
+    /// Active non-identity `ProfileLookTable`, if present.
+    #[inline]
+    pub const fn look_table(&self) -> Option<&'a HsvLut> {
+        self.look_table
+    }
+
+    /// Active baked non-identity `ProfileToneCurve` LUT, if enabled and present.
+    #[inline]
+    pub const fn tone_curve_lut(&self) -> Option<&ProfileToneCurveLut> {
+        self.tone_curve_lut.as_ref()
     }
 
     /// Transform a single white-balanced linear camera `[R, G, B, A]` pixel into

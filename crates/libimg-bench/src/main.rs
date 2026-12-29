@@ -17,7 +17,7 @@ use libimg_bench::runner::{RunOptions, execute_run};
 use libimg_bench::simulate::{
     SimulateFormat, SimulateOptions, render_simulation, render_target_catalog, run_simulation,
 };
-use libimg_bench::sota::{SotaRunOptions, execute_sota};
+use libimg_bench::sota::{SotaGpuBackend, SotaRunOptions, execute_sota};
 use libimg_bench::worker::{exec_isolated_memory_trial_stdio, run_worker_stdio};
 use libimg_bench_schema::{BenchTier, SotaCategory};
 use std::fs;
@@ -349,6 +349,15 @@ struct SotaArgs {
     /// Skip `real_*` corpus assets and large 3 MP burst (fast offline synthetic smoke)
     #[arg(long)]
     skip_real_assets: bool,
+    /// Skip corpus assets not yet present in `--cache-dir` instead of aborting
+    #[arg(long)]
+    allow_missing: bool,
+    /// Preferred wgpu backend (`auto` = Metal on macOS else Primary, `primary`, `metal`, `vulkan`)
+    #[arg(long, default_value = "auto")]
+    gpu_backend: String,
+    /// Optional output JSON path for the probed `TargetCapabilities` / `UnifiedMemory` snapshot
+    #[arg(long)]
+    caps_out: Option<PathBuf>,
     /// Optional run provenance notes stored in `runs.notes`
     #[arg(long)]
     notes: Option<String>,
@@ -629,6 +638,7 @@ fn run() -> Result<ExitCode> {
                         .with_context(|| format!("unsupported SOTA category '{s}'"))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let gpu_backend = SotaGpuBackend::from_id(args.gpu_backend.trim())?;
             let summary = execute_sota(&SotaRunOptions {
                 config_path: args.config,
                 cache_dir: args.cache_dir,
@@ -645,6 +655,9 @@ fn run() -> Result<ExitCode> {
                 warmup_override: args.warmup,
                 mt_threads_override: args.mt_threads,
                 skip_real_assets: args.skip_real_assets,
+                allow_missing: args.allow_missing,
+                gpu_backend,
+                caps_out_path: args.caps_out,
                 notes: args.notes,
             })?;
             println!("{}", serde_json::to_string_pretty(&summary)?);

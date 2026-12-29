@@ -9,7 +9,9 @@
 # (`dcraw_emu`) when installed on the machine.
 #
 # Usage:
-#   ./scripts/bench_apple_silicon.sh [--out DIR] [--target auto|ID] [--seed 20261227] [--raw] [--full] [--dry-run]
+#   ./scripts/bench_apple_silicon.sh [--out DIR] [--target auto|ID] [--seed 20261227]
+#       [--raw] [--full] [--sota-only] [--no-sota] [--sota-categories LIST]
+#       [--sota-runs N] [--offline] [--dry-run]
 
 set -euo pipefail
 
@@ -20,10 +22,16 @@ sim_target="auto"
 seed="20261227"
 raw_mode=0
 full_mode=0
+sota_mode=1
+sota_only=0
+sota_categories=""
+sota_runs=""
+offline_mode=0
 dry_run=0
 
-# Representative 7-family real CC0 RAW subset (DNG, ARW, RAF, NEF, CR3, ORF, RW2).
-RAW_FAMILY_ASSETS="real_s1_sigma_fp_dng,real_s1_canon_5d3_dng,real_s2_sony_a7s_arw,real_s2_fuji_xt2_raf,real_s2_nikon_d3_nef,real_s2_canon_r6_cr3,real_s2_olympus_em1m2_orf,real_s2_panasonic_lx7_rw2"
+# Representative 16-asset real CC0 RAW subset covering DNG + all 14 vendor RAW families
+# (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW, RWL, 3FR, MOS, ERF, MRW).
+RAW_FAMILY_ASSETS="real_s1_sigma_fp_dng,real_s1_canon_5d3_dng,real_s2_canon_40d_cr2,real_s2_canon_r6_cr3,real_s2_nikon_d3_nef,real_s2_sony_a7s_arw,real_s2_olympus_em1m2_orf,real_s2_panasonic_lx7_rw2,real_s2_fuji_xt2_raf,real_s2_pentax_k10d_pef,real_s2_samsung_nx210_srw,real_s2_leica_dlux109_rwl,real_s3_hasselblad_h3d_3fr,real_s2_leaf_aptus22_mos,real_s2_epson_rd1_erf,real_s2_minolta_dynax5d_mrw"
 
 usage() {
     cat <<'EOF'
@@ -41,11 +49,21 @@ Options:
                   m6, m6-max-placeholder; run `libimg-bench simulate --list-targets`
                   for all 22)
   --seed N        Deterministic non-negative integer benchmark seed (default: 20261227)
-  --raw           Also procure the 8-asset 7-family real CC0 RAW subset
-                  (DNG/ARW/RAF/NEF/CR3/ORF/RW2) and run multi-family RAW +
-                  SmartRAW CPU NEON vs Metal GPU suites
+  --raw           Also procure the 16-asset DNG + 14-family real CC0 RAW subset
+                  (DNG/CR2/CR3/NEF/ARW/ORF/RW2/RAF/PEF/SRW/RWL/3FR/MOS/ERF/MRW)
+                  and run multi-family RAW + SmartRAW CPU NEON vs Metal GPU suites
   --full          Also procure full CC0 corpus and run streaming, decode,
-                  pipeline, and 7-family RAW + SmartRAW suites (implies --raw)
+                  pipeline, and 14-family RAW + SmartRAW suites (implies --raw)
+  --sota-only     Run only doctor, simulate, and `libimg-bench sota` (emitting
+                  target_capabilities.json + jsonl/sota_results.jsonl + SQLite),
+                  skipping legacy TrialSpec suites
+  --no-sota       Skip the unified `libimg-bench sota` NEON + Metal JSONL pass
+  --sota-categories LIST
+                  Comma-separated SOTA categories (default:
+                  codecs,jxl,raw,color_science,wgpu_tiled,burst_hdr)
+  --sota-runs N   Override timed runs per SOTA workload (positive integer)
+  --offline       Skip `procure` network calls and pass `--skip-real-assets` to
+                  `libimg-bench sota` (pure self-contained synthetic run)
   --dry-run       Print planned commands without building or running benchmarks
   -h, --help      Show this help text
 EOF
@@ -141,6 +159,28 @@ while [[ $# -gt 0 ]]; do
             raw_mode=1
             shift
             ;;
+        --sota-only)
+            sota_only=1
+            shift
+            ;;
+        --no-sota)
+            sota_mode=0
+            shift
+            ;;
+        --sota-categories)
+            [[ $# -ge 2 ]] || { echo "error: --sota-categories requires a list" >&2; exit 2; }
+            sota_categories="$2"
+            shift 2
+            ;;
+        --sota-runs)
+            [[ $# -ge 2 ]] || { echo "error: --sota-runs requires a positive integer" >&2; exit 2; }
+            sota_runs="$2"
+            shift 2
+            ;;
+        --offline)
+            offline_mode=1
+            shift
+            ;;
         --dry-run)
             dry_run=1
             shift
@@ -159,6 +199,18 @@ done
 
 if [[ ! "$seed" =~ ^[0-9]+$ ]]; then
     echo "error: --seed must be a non-negative integer, got '$seed'" >&2
+    exit 2
+fi
+if [[ "$sota_only" -eq 1 && "$sota_mode" -eq 0 ]]; then
+    echo "error: --sota-only and --no-sota are mutually exclusive" >&2
+    exit 2
+fi
+if [[ -n "$sota_runs" && ! "$sota_runs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: --sota-runs must be a positive integer, got '$sota_runs'" >&2
+    exit 2
+fi
+if [[ -n "$sota_categories" && ! "$sota_categories" =~ ^[a-z0-9_,]+$ ]]; then
+    echo "error: invalid --sota-categories '$sota_categories'" >&2
     exit 2
 fi
 
@@ -262,48 +314,94 @@ if [[ "$dry_run" -eq 0 ]]; then
     } > "${out_dir}/host_info.txt"
 fi
 
-run_cmd cargo build --release --locked -p libimg-bench
+cargo_build_args=(build --release --locked -p libimg-bench --features simd,wgpu)
+if [[ "$offline_mode" -eq 1 ]]; then
+    cargo_build_args+=(--offline)
+fi
+run_cmd cargo "${cargo_build_args[@]}"
 run_cmd "$bench_bin" doctor --host local --quick --format json --out "${out_dir}/doctor.json"
 run_cmd "$bench_bin" simulate --target "$sim_target" --format json --out "${out_dir}/simulate_${sim_target}.json"
 run_cmd "$bench_bin" simulate --target "$sim_target" --format md --out "${out_dir}/simulate_${sim_target}.md"
-run_cmd "$bench_bin" procure --slice "$slice" --cache-dir "$cache_dir" --out "${out_dir}/procure.json"
-if [[ "$raw_mode" -eq 1 && "$full_mode" -eq 0 ]]; then
-    run_cmd "$bench_bin" procure \
-        --slice full \
-        --asset "$RAW_FAMILY_ASSETS" \
-        --cache-dir "$cache_dir" \
-        --out "${out_dir}/procure_raw_families.json"
+if [[ "$offline_mode" -eq 0 ]]; then
+    run_cmd "$bench_bin" procure --slice "$slice" --cache-dir "$cache_dir" --out "${out_dir}/procure.json"
+    if [[ "$raw_mode" -eq 1 && "$full_mode" -eq 0 ]]; then
+        run_cmd "$bench_bin" procure \
+            --slice full \
+            --asset "$RAW_FAMILY_ASSETS" \
+            --cache-dir "$cache_dir" \
+            --out "${out_dir}/procure_raw_families.json"
+    fi
 fi
 
-for suite in "${suites[@]}"; do
-    name="$(basename "$suite" .toml)"
-    run_cmd "$bench_bin" run \
-        --trials "$suite" \
-        --host local \
-        --cache-dir "$cache_dir" \
-        --work-dir "$work_dir" \
-        --allow-missing \
-        --seed "$seed" \
-        --out "${out_dir}/jsonl/${name}.jsonl" \
-        --db "$db_path"
-done
+if [[ "$sota_only" -eq 0 ]]; then
+    for suite in "${suites[@]}"; do
+        name="$(basename "$suite" .toml)"
+        run_cmd "$bench_bin" run \
+            --trials "$suite" \
+            --host local \
+            --cache-dir "$cache_dir" \
+            --work-dir "$work_dir" \
+            --allow-missing \
+            --seed "$seed" \
+            --out "${out_dir}/jsonl/${name}.jsonl" \
+            --db "$db_path"
+    done
 
-run_cmd "$bench_bin" report \
-    --db "$db_path" \
-    --view leaderboard \
-    --baseline image-rs-0.25 \
-    --format md \
-    --out "${out_dir}/report.md"
-run_cmd "$bench_bin" report \
-    --db "$db_path" \
-    --view leaderboard \
-    --baseline image-rs-0.25 \
-    --format json \
-    --out "${out_dir}/report.json"
+    run_cmd "$bench_bin" report \
+        --db "$db_path" \
+        --view leaderboard \
+        --baseline image-rs-0.25 \
+        --format md \
+        --out "${out_dir}/report.md"
+    run_cmd "$bench_bin" report \
+        --db "$db_path" \
+        --view leaderboard \
+        --baseline image-rs-0.25 \
+        --format json \
+        --out "${out_dir}/report.json"
+fi
+
+if [[ "$sota_mode" -eq 1 ]]; then
+    sota_jsonl="${out_dir}/jsonl/sota_results.jsonl"
+    sota_caps="${out_dir}/target_capabilities.json"
+    sota_summary="${out_dir}/sota_summary.json"
+    sota_args=(
+        sota
+        --config "configs/bench/suites/m20_sota.toml"
+        --cache-dir "$cache_dir"
+        --gpu-backend auto
+        --allow-missing
+        --caps-out "$sota_caps"
+        --out "$sota_jsonl"
+        --db "$db_path"
+        --notes "bench_apple_silicon.sh local zero-sshd (sim_target=${sim_target}, seed=${seed})"
+    )
+    if [[ "$(uname -s)" == "Darwin" ]] && [[ -x /usr/sbin/sysctl ]]; then
+        pcores="$(/usr/sbin/sysctl -n hw.perflevel0.logicalcpu 2>/dev/null || true)"
+        if [[ "$pcores" =~ ^[1-9][0-9]*$ ]]; then
+            sota_args+=(--mt-threads "$pcores")
+        fi
+    fi
+    if [[ -n "$sota_categories" ]]; then
+        sota_args+=(--categories "$sota_categories")
+    fi
+    if [[ -n "$sota_runs" ]]; then
+        sota_args+=(--runs "$sota_runs")
+    fi
+    if [[ "$offline_mode" -eq 1 ]]; then
+        sota_args+=(--skip-real-assets)
+    fi
+    if [[ "$dry_run" -eq 1 ]]; then
+        run_cmd "$bench_bin" "${sota_args[@]}"
+        echo "[dry-run] sota summary -> ${sota_summary}"
+    else
+        "$bench_bin" "${sota_args[@]}" > "$sota_summary"
+    fi
+fi
 
 # Optional macOS-native external tool probes (informational, subprocess wall time).
 if [[ "$dry_run" -eq 1 ]]; then
-    echo "[dry-run] optional macOS sips/ImageIO and LibRaw (dcraw_emu) 7-family probe (png/jpg/dng/arw/raf/nef/cr3/orf/rw2; Darwin only) -> ${ext_json_path} + ${ext_db_path}"
+    echo "[dry-run] optional macOS sips/ImageIO and LibRaw (dcraw_emu) 14-family+DNG probe (png/jpg/dng/cr2/cr3/nef/arw/orf/rw2/raf/pef/srw/rwl/3fr/mos/erf/mrw; Darwin only) -> ${ext_json_path} + ${ext_db_path}"
 elif [[ "$(uname -s)" == "Darwin" ]] && command -v python3 >/dev/null 2>&1; then
     if command -v sips >/dev/null 2>&1 || command -v dcraw_emu >/dev/null 2>&1; then
         python3 - "$cache_dir" "$ext_json_path" "$ext_db_path" <<'PY'
@@ -320,7 +418,10 @@ results = {
 }
 
 BENIGN_SUBDIRS = ("real", "synthetic")
-RAW_EXTS = ("*.dng", "*.arw", "*.raf", "*.nef", "*.cr3", "*.orf", "*.rw2")
+RAW_EXTS = (
+    "*.dng", "*.cr2", "*.cr3", "*.nef", "*.arw", "*.orf", "*.rw2", "*.raf",
+    "*.pef", "*.srw", "*.rwl", "*.3fr", "*.mos", "*.erf", "*.mrw",
+)
 SIPS_EXTS = ("*.png", "*.jpg") + RAW_EXTS
 PROBE_TIMEOUT_S = 60
 

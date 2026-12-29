@@ -4381,6 +4381,1905 @@ fn defringe(
 }
 "#;
 
+/// Two-pass 6×6 X-Trans directional demosaicing (`BayerF32 -> RgbaF32`),
+/// matching `libimg_raw::DemosaicAlgorithm::XTransDirectional`.
+///
+/// - `pass == 0`: 4-direction gradient-weighted green interpolation with `±2`/`±5`
+///   IDW fallback written to `dst[i].y`.
+/// - `pass == 1`: bounded color-ratio (`rcd_chroma_est`) R/B interpolation using
+///   `aux[i].y` green over `±2`/`±5` neighborhoods, preserving native CFA samples.
+pub const XTRANS_DIRECTIONAL_WGSL: &str = r#"
+struct XTransPassParams {
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    wb_gains: vec4<f32>,
+    xtrans_bits: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: XTransPassParams;
+@group(0) @binding(1) var<storage, read> src_cfa: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> aux: array<vec4<f32>>;
+
+const MAX_SAMPLE: f32 = 1.0e12;
+const XTRANS_EPS_SQ: f32 = 1.0e-8;
+const XTRANS_CHROMA_EPS_SQ: f32 = 1.0e-6;
+const RCD_EPS: f32 = 1.0e-5;
+const SQRT2: f32 = 1.41421356237;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn sanitize_sample(x: f32) -> f32 {
+    if (!is_finite_f32(x)) {
+        return 0.0;
+    }
+    return clamp(x, 0.0, MAX_SAMPLE);
+}
+
+fn xtrans_ch(x: u32, y: u32, xb: vec4<u32>) -> u32 {
+    let cell = (y % 6u) * 6u + (x % 6u);
+    if (cell < 16u) {
+        return (xb.x >> (cell * 2u)) & 3u;
+    }
+    if (cell < 32u) {
+        return (xb.y >> ((cell - 16u) * 2u)) & 3u;
+    }
+    return (xb.z >> ((cell - 32u) * 2u)) & 3u;
+}
+
+fn load_wb(x: u32, y: u32, width: u32, ch: u32) -> f32 {
+    let raw = src_cfa[y * width + x];
+    if (!is_finite_f32(raw)) {
+        return 0.0;
+    }
+    var gain = params.wb_gains.y;
+    if (ch == 0u) {
+        gain = params.wb_gains.x;
+    } else if (ch == 2u) {
+        gain = params.wb_gains.z;
+    }
+    let scaled = raw * gain;
+    if (!is_finite_f32(scaled)) {
+        return select(0.0, MAX_SAMPLE, raw > 0.0 && gain > 0.0);
+    }
+    return clamp(scaled, 0.0, MAX_SAMPLE);
+}
+
+fn find_along(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    dx: i32,
+    dy: i32,
+    ch: u32,
+    max_step: i32,
+    xb: vec4<u32>,
+) -> vec2<f32> {
+    for (var step = 1; step <= max_step; step = step + 1) {
+        let nx = i32(x) + dx * step;
+        let ny = i32(y) + dy * step;
+        if (nx < 0 || ny < 0 || u32(nx) >= width || u32(ny) >= height) {
+            break;
+        }
+        let ux = u32(nx);
+        let uy = u32(ny);
+        if (xtrans_ch(ux, uy, xb) == ch) {
+            return vec2<f32>(f32(step), load_wb(ux, uy, width, ch));
+        }
+    }
+    return vec2<f32>(0.0, 0.0);
+}
+
+fn idw_green(x: u32, y: u32, width: u32, height: u32, fallback: f32, xb: vec4<u32>) -> f32 {
+    let radii = array<i32, 2>(2, 5);
+    for (var ri = 0u; ri < 2u; ri = ri + 1u) {
+        let r = radii[ri];
+        var has_base = false;
+        var base = 0.0;
+        var diff_sum = 0.0;
+        var w_sum = 0.0;
+        for (var dy = -r; dy <= r; dy = dy + 1) {
+            let ny = i32(y) + dy;
+            if (ny < 0 || u32(ny) >= height) {
+                continue;
+            }
+            for (var dx = -r; dx <= r; dx = dx + 1) {
+                let d2 = dx * dx + dy * dy;
+                if (d2 == 0) {
+                    continue;
+                }
+                let nx = i32(x) + dx;
+                if (nx < 0 || u32(nx) >= width) {
+                    continue;
+                }
+                let ux = u32(nx);
+                let uy = u32(ny);
+                if (xtrans_ch(ux, uy, xb) != 1u) {
+                    continue;
+                }
+                let v = load_wb(ux, uy, width, 1u);
+                let wt = 1.0 / f32(d2);
+                if (!has_base) {
+                    base = v;
+                    has_base = true;
+                }
+                diff_sum = diff_sum + wt * (v - base);
+                w_sum = w_sum + wt;
+            }
+        }
+        if (has_base && w_sum > 0.0 && is_finite_f32(w_sum)) {
+            return sanitize_sample(base + diff_sum / w_sum);
+        }
+    }
+    return fallback;
+}
+
+fn rcd_chroma_est(c_n: f32, g_n: f32, g_c: f32) -> f32 {
+    if (g_c == g_n) {
+        return c_n;
+    }
+    let ratio = c_n * (g_c + RCD_EPS) / (g_n + RCD_EPS);
+    let cap = min(c_n + 2.0 * max(g_c - g_n, 0.0), MAX_SAMPLE);
+    if (is_finite_f32(ratio)) {
+        return clamp(ratio, 0.0, cap);
+    }
+    return cap;
+}
+
+fn chroma_pixel(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    ch: u32,
+    g_c: f32,
+    xb: vec4<u32>,
+) -> f32 {
+    let radii = array<i32, 2>(2, 5);
+    for (var ri = 0u; ri < 2u; ri = ri + 1u) {
+        let r = radii[ri];
+        var has_base = false;
+        var base = 0.0;
+        var diff_sum = 0.0;
+        var w_sum = 0.0;
+        for (var dy = -r; dy <= r; dy = dy + 1) {
+            let ny = i32(y) + dy;
+            if (ny < 0 || u32(ny) >= height) {
+                continue;
+            }
+            for (var dx = -r; dx <= r; dx = dx + 1) {
+                let nx = i32(x) + dx;
+                if (nx < 0 || u32(nx) >= width) {
+                    continue;
+                }
+                let ux = u32(nx);
+                let uy = u32(ny);
+                if (xtrans_ch(ux, uy, xb) != ch) {
+                    continue;
+                }
+                let d2 = f32(dx * dx + dy * dy);
+                let c_n = load_wb(ux, uy, width, ch);
+                let g_n = sanitize_sample(aux[uy * width + ux].y);
+                let g_diff = abs(g_c - g_n);
+                let est = rcd_chroma_est(c_n, g_n, g_c);
+                let wt = 1.0 / (d2 * (g_diff * g_diff + XTRANS_CHROMA_EPS_SQ));
+                if (!is_finite_f32(est) || !is_finite_f32(wt) || wt <= 0.0) {
+                    continue;
+                }
+                if (!has_base) {
+                    base = est;
+                    has_base = true;
+                }
+                diff_sum = diff_sum + wt * (est - base);
+                w_sum = w_sum + wt;
+            }
+        }
+        if (has_base) {
+            if (w_sum <= 0.0 || !is_finite_f32(w_sum) || !is_finite_f32(diff_sum)) {
+                return sanitize_sample(base);
+            }
+            return sanitize_sample(base + diff_sum / w_sum);
+        }
+    }
+    return g_c;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn xtrans_directional(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.dims.x;
+    let height = params.dims.y;
+    let pass_id = params.dims.z;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let xb = params.xtrans_bits;
+    let idx = y * width + x;
+    let native = xtrans_ch(x, y, xb);
+    let c = load_wb(x, y, width, native);
+
+    if (pass_id == 0u) {
+        if (native == 1u) {
+            dst[idx] = vec4<f32>(0.0, c, 0.0, 0.0);
+            return;
+        }
+        let dxs = array<i32, 4>(1, 0, 1, 1);
+        let dys = array<i32, 4>(0, 1, 1, -1);
+        let lens = array<f32, 4>(1.0, 1.0, SQRT2, SQRT2);
+        var has_base = false;
+        var base = 0.0;
+        var diff_sum = 0.0;
+        var w_sum = 0.0;
+        for (var d = 0u; d < 4u; d = d + 1u) {
+            let dx = dxs[d];
+            let dy = dys[d];
+            let sl = lens[d];
+            let gn = find_along(x, y, width, height, -dx, -dy, 1u, 2, xb);
+            let gp = find_along(x, y, width, height, dx, dy, 1u, 2, xb);
+            if (gn.x <= 0.0 || gp.x <= 0.0) {
+                continue;
+            }
+            let span = gn.x + gp.x;
+            let g_est = gn.y + (gp.y - gn.y) * (gn.x / span);
+            var grad = abs(gp.y - gn.y) / (span * sl);
+            let cn = find_along(x, y, width, height, -dx, -dy, native, 3, xb);
+            if (cn.x > 0.0) {
+                grad = grad + 0.5 * abs(c - cn.y) / (cn.x * sl);
+            }
+            let cp = find_along(x, y, width, height, dx, dy, native, 3, xb);
+            if (cp.x > 0.0) {
+                grad = grad + 0.5 * abs(c - cp.y) / (cp.x * sl);
+            }
+            let dist_penalty = 0.5 * span * sl;
+            let wt = 1.0 / (dist_penalty * (grad * grad + XTRANS_EPS_SQ));
+            if (!is_finite_f32(g_est) || !is_finite_f32(wt) || wt <= 0.0) {
+                continue;
+            }
+            if (!has_base) {
+                base = g_est;
+                has_base = true;
+            }
+            diff_sum = diff_sum + wt * (g_est - base);
+            w_sum = w_sum + wt;
+        }
+        var g_out = c;
+        if (has_base) {
+            if (w_sum <= 0.0 || !is_finite_f32(w_sum) || !is_finite_f32(diff_sum)) {
+                g_out = sanitize_sample(base);
+            } else {
+                g_out = sanitize_sample(base + diff_sum / w_sum);
+            }
+        } else {
+            g_out = idw_green(x, y, width, height, c, xb);
+        }
+        dst[idx] = vec4<f32>(0.0, g_out, 0.0, 0.0);
+        return;
+    }
+
+    let g_c = sanitize_sample(aux[idx].y);
+    var r = c;
+    if (native != 0u) {
+        r = chroma_pixel(x, y, width, height, 0u, g_c, xb);
+    }
+    var b = c;
+    if (native != 2u) {
+        b = chroma_pixel(x, y, width, height, 2u, g_c, xb);
+    }
+    let g = select(g_c, c, native == 1u);
+    dst[idx] = vec4<f32>(r, g, b, 1.0);
+}
+"#;
+
+/// Multi-pass 3-stage Markesteijn-style (AHD) 6×6 X-Trans demosaicing
+/// (`BayerF32 -> RgbaF32`), matching `libimg_raw::DemosaicAlgorithm::XTransMarkesteijn`
+/// with exact 15-pixel cumulative halo (`3 -> 4 -> 7 -> 9 -> 10 -> 13 -> 14 -> 15`).
+///
+/// Sub-passes (`params.dims.z`):
+/// - `0` / `1`: Pass 1a 4-direction candidate green `g_dir` / gradient energy `e_dir`.
+/// - `2`: Pass 1b 3×3 neighborhood-smoothed green vote (`aux0=g_dir, aux1=e_dir`).
+/// - `3` / `7`: Pass 1c / 2c edge-aware R/B chroma interpolation (`aux0.y=pg`).
+/// - `4`: Pass 2a chroma-guided 4-direction candidate green (`aux0=rgb`).
+/// - `5`: Pass 2a perceptual homogeneity energy (`aux0=rgb, aux1=g_dir`).
+/// - `6`: Pass 2b 3×3 AHD green vote (`aux0=g_dir, aux1=e_dir`, fallback `dst[i].y`).
+/// - `8`: Pass 3a color-difference green polish -> `(dr, db, g_new, 0)` (`aux0=rgb`).
+/// - `9`: Pass 3b 3×3 median false-color suppression -> `(r, g, b, 1)` (`aux0=diff, aux1=rgb`).
+pub const XTRANS_MARKESTEIJN_WGSL: &str = r#"
+struct XTransPassParams {
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    wb_gains: vec4<f32>,
+    xtrans_bits: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: XTransPassParams;
+@group(0) @binding(1) var<storage, read> src_cfa: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> aux0: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> aux1: array<vec4<f32>>;
+
+const MAX_SAMPLE: f32 = 1.0e12;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn sanitize_sample(x: f32) -> f32 {
+    if (!is_finite_f32(x)) {
+        return 0.0;
+    }
+    return clamp(x, 0.0, MAX_SAMPLE);
+}
+
+fn safe_disc(a: f32, b: f32) -> f32 {
+    let s = a + b;
+    if (s > 1.0e-12 && is_finite_f32(s)) {
+        return clamp(a / s, 0.0, 1.0);
+    }
+    return 0.5;
+}
+
+fn xtrans_ch(x: u32, y: u32, xb: vec4<u32>) -> u32 {
+    let cell = (y % 6u) * 6u + (x % 6u);
+    if (cell < 16u) {
+        return (xb.x >> (cell * 2u)) & 3u;
+    }
+    if (cell < 32u) {
+        return (xb.y >> ((cell - 16u) * 2u)) & 3u;
+    }
+    return (xb.z >> ((cell - 32u) * 2u)) & 3u;
+}
+
+fn load_wb(x: u32, y: u32, width: u32, ch: u32) -> f32 {
+    let raw = src_cfa[y * width + x];
+    if (!is_finite_f32(raw)) {
+        return 0.0;
+    }
+    var gain = params.wb_gains.y;
+    if (ch == 0u) {
+        gain = params.wb_gains.x;
+    } else if (ch == 2u) {
+        gain = params.wb_gains.z;
+    }
+    let scaled = raw * gain;
+    if (!is_finite_f32(scaled)) {
+        return select(0.0, MAX_SAMPLE, raw > 0.0 && gain > 0.0);
+    }
+    return clamp(scaled, 0.0, MAX_SAMPLE);
+}
+
+fn find_k3(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    dx: i32,
+    dy: i32,
+    want_ch: u32,
+    xb: vec4<u32>,
+) -> vec2<f32> {
+    for (var k = 1; k <= 3; k = k + 1) {
+        let nx = i32(x) + dx * k;
+        let ny = i32(y) + dy * k;
+        if (nx < 0 || ny < 0 || u32(nx) >= width || u32(ny) >= height) {
+            break;
+        }
+        let ux = u32(nx);
+        let uy = u32(ny);
+        if (xtrans_ch(ux, uy, xb) == want_ch) {
+            return vec2<f32>(f32(k), load_wb(ux, uy, width, want_ch));
+        }
+    }
+    return vec2<f32>(0.0, 0.0);
+}
+
+fn mk_p1a(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    ci: u32,
+    c: f32,
+    xb: vec4<u32>,
+    want_energy: bool,
+) -> vec4<f32> {
+    let dxs = array<i32, 4>(1, 0, 1, 1);
+    let dys = array<i32, 4>(0, 1, 1, -1);
+    var gs = vec4<f32>(c, c, c, c);
+    var es = vec4<f32>(-1.0, -1.0, -1.0, -1.0);
+    if (ci == 1u) {
+        if (!want_energy) {
+            return gs;
+        }
+        for (var d = 0u; d < 4u; d = d + 1u) {
+            let gm = find_k3(x, y, width, height, -dxs[d], -dys[d], 1u, xb);
+            let gp = find_k3(x, y, width, height, dxs[d], dys[d], 1u, xb);
+            if (gm.x > 0.0 && gp.x > 0.0) {
+                es[d] = abs(c - gm.y) / gm.x + abs(c - gp.y) / gp.x;
+            }
+        }
+        return es;
+    }
+    for (var d = 0u; d < 4u; d = d + 1u) {
+        let dx = dxs[d];
+        let dy = dys[d];
+        let gm = find_k3(x, y, width, height, -dx, -dy, 1u, xb);
+        let gp = find_k3(x, y, width, height, dx, dy, 1u, xb);
+        if (gm.x > 0.0 && gp.x > 0.0) {
+            let span = gm.x + gp.x;
+            var est = (gm.y * gp.x + gp.y * gm.x) / span;
+            var grad = abs(gp.y - gm.y) / (0.5 * span);
+            let cm = find_k3(x, y, width, height, -dx, -dy, ci, xb);
+            let cp = find_k3(x, y, width, height, dx, dy, ci, xb);
+            if (cm.x > 0.0 && cp.x > 0.0) {
+                let cs = cm.x + cp.x;
+                let c_lin = (cm.y * cp.x + cp.y * cm.x) / cs;
+                let lap = c - c_lin;
+                let scale = min(span / cs, 1.0) * 0.5;
+                est = est + scale * lap;
+                grad = grad + 0.5 * abs(lap) + 0.25 * abs(cp.y - cm.y);
+            }
+            gs[d] = clamp(est, 0.0, MAX_SAMPLE);
+            es[d] = grad * (0.75 + 0.125 * span);
+        } else if (gm.x > 0.0) {
+            gs[d] = gm.y;
+            es[d] = 10.0 * gm.x;
+        } else if (gp.x > 0.0) {
+            gs[d] = gp.y;
+            es[d] = 10.0 * gp.x;
+        }
+    }
+    if (want_energy) {
+        return es;
+    }
+    return gs;
+}
+
+fn mk_vote(x: u32, y: u32, width: u32, height: u32, fallback: f32) -> f32 {
+    let idx = y * width + x;
+    let g = aux0[idx];
+    let e0 = aux1[idx];
+    var e_avg = vec4<f32>(-1.0, -1.0, -1.0, -1.0);
+    var e_min = 1.0e30;
+    var any_valid = false;
+    for (var d = 0u; d < 4u; d = d + 1u) {
+        let ec = e0[d];
+        if (ec < 0.0 || !is_finite_f32(ec)) {
+            continue;
+        }
+        var esum = 2.0 * ec;
+        var ecnt = 2.0;
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            let ny = i32(y) + dy;
+            if (ny < 0 || u32(ny) >= height) {
+                continue;
+            }
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                let nx = i32(x) + dx;
+                if (nx < 0 || u32(nx) >= width) {
+                    continue;
+                }
+                let en = aux1[u32(ny) * width + u32(nx)][d];
+                if (en >= 0.0 && is_finite_f32(en)) {
+                    esum = esum + en;
+                    ecnt = ecnt + 1.0;
+                }
+            }
+        }
+        let ev = esum / ecnt;
+        e_avg[d] = ev;
+        e_min = min(e_min, ev);
+        any_valid = true;
+    }
+    if (!any_valid) {
+        return fallback;
+    }
+    var acc = 0.0;
+    var wsum = 0.0;
+    let use_scaled = e_min > 1.0e4;
+    for (var d = 0u; d < 4u; d = d + 1u) {
+        let ev = e_avg[d];
+        if (ev < 0.0) {
+            continue;
+        }
+        var wt = 0.0;
+        if (use_scaled) {
+            let r = min(ev / e_min, 1.0e8);
+            let r2 = r * r;
+            wt = 1.0 / (r2 * r2);
+        } else if (ev <= 1.0e8) {
+            let e2 = ev * ev;
+            wt = 1.0 / (1.0e-8 + e2 * (e2 + 1.0e-4));
+        }
+        if (wt > 0.0 && is_finite_f32(wt)) {
+            acc = acc + g[d] * wt;
+            wsum = wsum + wt;
+        }
+    }
+    if (wsum > 1.0e-30 && is_finite_f32(acc) && is_finite_f32(wsum)) {
+        return sanitize_sample(acc / wsum);
+    }
+    return fallback;
+}
+
+fn mk_chroma(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    want_ch: u32,
+    gc: f32,
+    xb: vec4<u32>,
+) -> f32 {
+    var acc = 0.0;
+    var wsum = 0.0;
+    for (var dy = -3; dy <= 3; dy = dy + 1) {
+        let ny = i32(y) + dy;
+        if (ny < 0 || u32(ny) >= height) {
+            continue;
+        }
+        for (var dx = -3; dx <= 3; dx = dx + 1) {
+            let d2 = dx * dx + dy * dy;
+            if (d2 == 0 || d2 > 10) {
+                continue;
+            }
+            let nx = i32(x) + dx;
+            if (nx < 0 || u32(nx) >= width) {
+                continue;
+            }
+            let ux = u32(nx);
+            let uy = u32(ny);
+            if (xtrans_ch(ux, uy, xb) != want_ch) {
+                continue;
+            }
+            let gn = aux0[uy * width + ux].y;
+            let cn = load_wb(ux, uy, width, want_ch);
+            let dg = abs(gc - gn);
+            let wt = 1.0 / (f32(d2) * (1.0e-4 + dg * (dg + 0.02)));
+            acc = acc + (gn - cn) * wt;
+            wsum = wsum + wt;
+        }
+    }
+    if (wsum > 1.0e-30 && is_finite_f32(acc) && is_finite_f32(wsum)) {
+        return sanitize_sample(gc - acc / wsum);
+    }
+    return gc;
+}
+
+fn mk_perceptual(rgb: vec4<f32>) -> vec4<f32> {
+    let r = max(rgb.x, 0.0);
+    let g = max(rgb.y, 0.0);
+    let b = max(rgb.z, 0.0);
+    let sg = sqrt(g);
+    let l = sqrt(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    return vec4<f32>(l, sg, sqrt(r) - sg, sqrt(b) - sg);
+}
+
+fn sort3(a: f32, b: f32, c: f32) -> vec3<f32> {
+    let x0 = min(a, b);
+    let y0 = max(a, b);
+    let y1 = min(y0, c);
+    let z1 = max(y0, c);
+    return vec3<f32>(min(x0, y1), max(x0, y1), z1);
+}
+
+fn median3(a: f32, b: f32, c: f32) -> f32 {
+    return max(min(max(a, b), c), min(a, b));
+}
+
+fn median9_cols(c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>) -> f32 {
+    return median3(max(max(c0.x, c1.x), c2.x), median3(c0.y, c1.y, c2.y), min(min(c0.z, c1.z), c2.z));
+}
+
+fn median_small(buf_in: array<f32, 9>, n: u32) -> f32 {
+    var buf = buf_in;
+    for (var i = 1u; i < n; i = i + 1u) {
+        let key = buf[i];
+        var j = i;
+        while (j > 0u && buf[j - 1u] > key) {
+            buf[j] = buf[j - 1u];
+            j = j - 1u;
+        }
+        buf[j] = key;
+    }
+    if ((n & 1u) == 1u) {
+        return buf[n / 2u];
+    }
+    return 0.5 * (buf[n / 2u - 1u] + buf[n / 2u]);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn xtrans_markesteijn(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.dims.x;
+    let height = params.dims.y;
+    let pass_id = params.dims.z;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let xb = params.xtrans_bits;
+    let idx = y * width + x;
+    let ci = xtrans_ch(x, y, xb);
+    let c = load_wb(x, y, width, ci);
+
+    if (pass_id == 0u || pass_id == 1u) {
+        dst[idx] = mk_p1a(x, y, width, height, ci, c, xb, pass_id == 1u);
+        return;
+    }
+
+    if (pass_id == 2u || pass_id == 6u) {
+        if (ci == 1u) {
+            dst[idx] = vec4<f32>(0.0, c, 0.0, 0.0);
+            return;
+        }
+        let fb = select(c, sanitize_sample(dst[idx].y), pass_id == 6u);
+        dst[idx] = vec4<f32>(0.0, mk_vote(x, y, width, height, fb), 0.0, 0.0);
+        return;
+    }
+
+    if (pass_id == 3u || pass_id == 7u) {
+        let gc = sanitize_sample(aux0[idx].y);
+        var r = c;
+        if (ci != 0u) {
+            r = mk_chroma(x, y, width, height, 0u, gc, xb);
+        }
+        var b = c;
+        if (ci != 2u) {
+            b = mk_chroma(x, y, width, height, 2u, gc, xb);
+        }
+        dst[idx] = vec4<f32>(r, gc, b, 1.0);
+        return;
+    }
+
+    if (pass_id == 4u) {
+        let pg0 = aux0[idx].y;
+        var gs = vec4<f32>(pg0, pg0, pg0, pg0);
+        if (ci == 1u) {
+            dst[idx] = vec4<f32>(c, c, c, c);
+            return;
+        }
+        let dxs = array<i32, 4>(1, 0, 1, 1);
+        let dys = array<i32, 4>(0, 1, 1, -1);
+        for (var d = 0u; d < 4u; d = d + 1u) {
+            let dx = dxs[d];
+            let dy = dys[d];
+            let nmx = i32(x) - dx;
+            let nmy = i32(y) - dy;
+            let npx = i32(x) + dx;
+            let npy = i32(y) + dy;
+            if (nmx < 0 || nmy < 0 || npx < 0 || npy < 0
+                || u32(nmx) >= width || u32(nmy) >= height
+                || u32(npx) >= width || u32(npy) >= height) {
+                continue;
+            }
+            let pm = aux0[u32(nmy) * width + u32(nmx)];
+            let pp = aux0[u32(npy) * width + u32(npx)];
+            let gm = pm.y;
+            let gp = pp.y;
+            let cm = select(pm.z, pm.x, ci == 0u);
+            let cp = select(pp.z, pp.x, ci == 0u);
+            let dm = gm - cm;
+            let dp = gp - cp;
+            var gm_w = 1.0e-4 + abs(c - cm);
+            let nm2x = i32(x) - 2 * dx;
+            let nm2y = i32(y) - 2 * dy;
+            if (nm2x >= 0 && nm2y >= 0 && u32(nm2x) < width && u32(nm2y) < height) {
+                gm_w = gm_w + abs(gm - aux0[u32(nm2y) * width + u32(nm2x)].y);
+            }
+            var gp_w = 1.0e-4 + abs(c - cp);
+            let np2x = i32(x) + 2 * dx;
+            let np2y = i32(y) + 2 * dy;
+            if (np2x >= 0 && np2y >= 0 && u32(np2x) < width && u32(np2y) < height) {
+                gp_w = gp_w + abs(gp - aux0[u32(np2y) * width + u32(np2x)].y);
+            }
+            let t = safe_disc(gm_w, gp_w);
+            gs[d] = clamp(c + dm + (dp - dm) * t, 0.0, MAX_SAMPLE);
+        }
+        dst[idx] = gs;
+        return;
+    }
+
+    if (pass_id == 5u) {
+        let dxs = array<i32, 4>(1, 0, 1, 1);
+        let dys = array<i32, 4>(0, 1, 1, -1);
+        var es = vec4<f32>(-1.0, -1.0, -1.0, -1.0);
+        if (ci == 1u) {
+            let p0 = mk_perceptual(aux0[idx]);
+            for (var d = 0u; d < 4u; d = d + 1u) {
+                let nmx = i32(x) - dxs[d];
+                let nmy = i32(y) - dys[d];
+                let npx = i32(x) + dxs[d];
+                let npy = i32(y) + dys[d];
+                if (nmx < 0 || nmy < 0 || npx < 0 || npy < 0
+                    || u32(nmx) >= width || u32(nmy) >= height
+                    || u32(npx) >= width || u32(npy) >= height) {
+                    continue;
+                }
+                let pm = mk_perceptual(aux0[u32(nmy) * width + u32(nmx)]);
+                let pp = mk_perceptual(aux0[u32(npy) * width + u32(npx)]);
+                let dl = abs(p0.x - pm.x) + abs(p0.x - pp.x);
+                let dc = abs(p0.z - pm.z) + abs(p0.z - pp.z) + abs(p0.w - pm.w) + abs(p0.w - pp.w);
+                es[d] = dl + 1.5 * dc;
+            }
+            dst[idx] = es;
+            return;
+        }
+        let sc_val = sqrt(c);
+        let gs = aux1[idx];
+        for (var d = 0u; d < 4u; d = d + 1u) {
+            let nmx = i32(x) - dxs[d];
+            let nmy = i32(y) - dys[d];
+            let npx = i32(x) + dxs[d];
+            let npy = i32(y) + dys[d];
+            if (nmx < 0 || nmy < 0 || npx < 0 || npy < 0
+                || u32(nmx) >= width || u32(nmy) >= height
+                || u32(npx) >= width || u32(npy) >= height) {
+                continue;
+            }
+            let rm = aux0[u32(nmy) * width + u32(nmx)];
+            let rp = aux0[u32(npy) * width + u32(npx)];
+            let sgm = sqrt(max(rm.y, 0.0));
+            let sgp = sqrt(max(rp.y, 0.0));
+            let acm = sqrt(max(select(rm.z, rm.x, ci == 0u), 0.0)) - sgm;
+            let acp = sqrt(max(select(rp.z, rp.x, ci == 0u), 0.0)) - sgp;
+            let sg = sqrt(max(gs[d], 0.0));
+            let cc = sc_val - sg;
+            let dl = abs(sg - sgm) + abs(sg - sgp);
+            let dc = abs(cc - acm) + abs(cc - acp);
+            es[d] = dl + 2.0 * dc;
+        }
+        dst[idx] = es;
+        return;
+    }
+
+    if (pass_id == 8u) {
+        let rgb = aux0[idx];
+        var g_new = rgb.y;
+        if (ci != 1u) {
+            let g0 = rgb.y;
+            let c0 = select(rgb.z, rgb.x, ci == 0u);
+            var acc = 0.0;
+            var wsum = 0.0;
+            for (var dy = -1; dy <= 1; dy = dy + 1) {
+                let ny = i32(y) + dy;
+                if (ny < 0 || u32(ny) >= height) {
+                    continue;
+                }
+                for (var dx = -1; dx <= 1; dx = dx + 1) {
+                    if (dx == 0 && dy == 0) {
+                        continue;
+                    }
+                    let nx = i32(x) + dx;
+                    if (nx < 0 || u32(nx) >= width) {
+                        continue;
+                    }
+                    let ux = u32(nx);
+                    let uy = u32(ny);
+                    if (xtrans_ch(ux, uy, xb) != 1u) {
+                        continue;
+                    }
+                    let rn = aux0[uy * width + ux];
+                    let gn = rn.y;
+                    let cn = select(rn.z, rn.x, ci == 0u);
+                    let dg = g0 - gn;
+                    let dc = c0 - cn;
+                    let wt = 1.0 / (1.0e-4 + dg * dg + dc * dc);
+                    acc = acc + (gn - cn) * wt;
+                    wsum = wsum + wt;
+                }
+            }
+            if (wsum > 1.0e-30 && is_finite_f32(acc) && is_finite_f32(wsum)) {
+                let g_ref = clamp(c + acc / wsum, 0.0, MAX_SAMPLE);
+                g_new = 0.5 * (g0 + g_ref);
+            }
+        }
+        dst[idx] = vec4<f32>(rgb.x - g_new, rgb.z - g_new, g_new, 0.0);
+        return;
+    }
+
+    // Pass 9 (3b): 3x3 median false-color suppression preserving native CFA sample.
+    var mr = 0.0;
+    var mb = 0.0;
+    if (x > 0u && y > 0u && x + 1u < width && y + 1u < height) {
+        let u = idx - width;
+        let dn = idx + width;
+        let rc0 = sort3(aux0[u - 1u].x, aux0[idx - 1u].x, aux0[dn - 1u].x);
+        let rc1 = sort3(aux0[u].x, aux0[idx].x, aux0[dn].x);
+        let rc2 = sort3(aux0[u + 1u].x, aux0[idx + 1u].x, aux0[dn + 1u].x);
+        let bc0 = sort3(aux0[u - 1u].y, aux0[idx - 1u].y, aux0[dn - 1u].y);
+        let bc1 = sort3(aux0[u].y, aux0[idx].y, aux0[dn].y);
+        let bc2 = sort3(aux0[u + 1u].y, aux0[idx + 1u].y, aux0[dn + 1u].y);
+        mr = median9_cols(rc0, rc1, rc2);
+        mb = median9_cols(bc0, bc1, bc2);
+    } else {
+        var rbuf: array<f32, 9>;
+        var bbuf: array<f32, 9>;
+        var n = 0u;
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            let ny = i32(y) + dy;
+            if (ny < 0 || u32(ny) >= height) {
+                continue;
+            }
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                let nx = i32(x) + dx;
+                if (nx < 0 || u32(nx) >= width) {
+                    continue;
+                }
+                let dv = aux0[u32(ny) * width + u32(nx)];
+                rbuf[n] = dv.x;
+                bbuf[n] = dv.y;
+                n = n + 1u;
+            }
+        }
+        mr = median_small(rbuf, n);
+        mb = median_small(bbuf, n);
+    }
+    let g0 = aux0[idx].z;
+    let rgb0 = aux1[idx];
+    if (ci == 0u) {
+        let g_m = clamp(rgb0.x - mr, 0.0, MAX_SAMPLE);
+        let g_out = 0.5 * (g0 + g_m);
+        let b_out = clamp(g_out + mb, 0.0, MAX_SAMPLE);
+        dst[idx] = vec4<f32>(c, g_out, b_out, 1.0);
+    } else if (ci == 2u) {
+        let g_m = clamp(rgb0.z - mb, 0.0, MAX_SAMPLE);
+        let g_out = 0.5 * (g0 + g_m);
+        let r_out = clamp(g_out + mr, 0.0, MAX_SAMPLE);
+        dst[idx] = vec4<f32>(r_out, g_out, c, 1.0);
+    } else {
+        dst[idx] = vec4<f32>(
+            clamp(c + mr, 0.0, MAX_SAMPLE),
+            c,
+            clamp(c + mb, 0.0, MAX_SAMPLE),
+            1.0,
+        );
+    }
+}
+"#;
+
+/// Pointwise resolved Adobe DNG Camera Profile (`DCP`) color transform
+/// (`RgbaF32 -> RgbaF32`), matching `libimg_raw::ResolvedDcpTransform::apply_pixel`.
+///
+/// Supports dual-illuminant resolved matrices (`ColorMatrix1/2`,
+/// `CameraCalibration1/2`, `ForwardMatrix1/2`), `HueSatMap1/2` (2.5D/3D,
+/// `Linear` or `Srgb` value encoding), `BaselineExposure`, `LookTable`, and
+/// hue-preserving min/mid/max `ProfileToneCurve` 1D LUT in linear ProPhoto RGB.
+pub const DCP_TRANSFORM_WGSL: &str = r#"
+struct DcpParams {
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    scalars: vec4<f32>,
+    m_in_0: vec4<f32>,
+    m_in_1: vec4<f32>,
+    m_in_2: vec4<f32>,
+    m_out_0: vec4<f32>,
+    m_out_1: vec4<f32>,
+    m_out_2: vec4<f32>,
+    hsm1: vec4<u32>,
+    hsm2: vec4<u32>,
+    look: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: DcpParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> lut_data: array<f32>;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn sanitize_f32(x: f32) -> f32 {
+    return select(0.0, x, is_finite_f32(x));
+}
+
+fn sanitize_nonneg(x: f32) -> f32 {
+    if (!is_finite_f32(x)) {
+        return 0.0;
+    }
+    return max(x, 0.0);
+}
+
+fn clamp01_nan_zero(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return 0.0;
+    }
+    if (b == 0x7f800000u) {
+        return 1.0;
+    }
+    if (b == 0xff800000u) {
+        return 0.0;
+    }
+    return clamp(x, 0.0, 1.0);
+}
+
+fn rem_euclid_f32(x: f32, m: f32) -> f32 {
+    if (!is_finite_f32(x)) {
+        return 0.0;
+    }
+    let r = x - floor(x / m) * m;
+    if (!is_finite_f32(r) || r < 0.0 || r >= m) {
+        return 0.0;
+    }
+    return r;
+}
+
+fn linear_to_srgb_ch(x: f32) -> f32 {
+    if (!is_finite_f32(x) || x <= 0.0) {
+        return 0.0;
+    }
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    let t = sqrt(sqrt(min(x, 1.0)));
+    var acc = -7.621052e-2;
+    acc = acc * t + 3.9471424e-1;
+    acc = acc * t + -8.984146e-1;
+    acc = acc * t + 1.2091517;
+    acc = acc * t + -1.1558964;
+    acc = acc * t + 1.4615259;
+    acc = acc * t + 1.2357587e-1;
+    acc = acc * t + -5.844659e-2;
+    return min(acc, 1.0);
+}
+
+fn srgb_to_linear_ch(x: f32) -> f32 {
+    if (!is_finite_f32(x) || x <= 0.0) {
+        return 0.0;
+    }
+    if (x <= 0.04045) {
+        return x * (1.0 / 12.92);
+    }
+    let u = min(x, 1.0) + 0.055;
+    let t = sqrt(u);
+    var acc = 1.0417077e-1;
+    acc = acc * t + -5.691079e-1;
+    acc = acc * t + 1.3536645;
+    acc = acc * t + -1.8528073;
+    acc = acc * t + 1.6457111;
+    acc = acc * t + -1.0777982;
+    acc = acc * t + 1.2503568;
+    acc = acc * t + 2.5225453e-2;
+    return min(u * u * acc, 1.0);
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> vec3<f32> {
+    let max_c = max(max(r, g), b);
+    let min_c = min(min(r, g), b);
+    let d = max_c - min_c;
+    if (max_c <= 0.0 || d <= 0.0) {
+        return vec3<f32>(0.0, 0.0, max_c);
+    }
+    let s = d / max_c;
+    var h_seg = 0.0;
+    if (max_c == r) {
+        h_seg = rem_euclid_f32((g - b) / d, 6.0);
+    } else if (max_c == g) {
+        h_seg = (b - r) / d + 2.0;
+    } else {
+        h_seg = (r - g) / d + 4.0;
+    }
+    return vec3<f32>(h_seg * 60.0, s, max_c);
+}
+
+fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> vec3<f32> {
+    if (s <= 0.0) {
+        return vec3<f32>(v, v, v);
+    }
+    let h = rem_euclid_f32(h_deg, 360.0) / 60.0;
+    let hf = floor(h);
+    let sector = u32(hf) % 6u;
+    let f = h - hf;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    if (sector == 0u) { return vec3<f32>(v, t, p); }
+    if (sector == 1u) { return vec3<f32>(q, v, p); }
+    if (sector == 2u) { return vec3<f32>(p, v, t); }
+    if (sector == 3u) { return vec3<f32>(p, q, v); }
+    if (sector == 4u) { return vec3<f32>(t, p, v); }
+    return vec3<f32>(v, p, q);
+}
+
+fn load_lut3(base_off: u32, entry: u32) -> vec3<f32> {
+    let o = base_off + entry * 3u;
+    return vec3<f32>(lut_data[o], lut_data[o + 1u], lut_data[o + 2u]);
+}
+
+fn sample_hsv_slice(
+    desc: vec4<u32>,
+    vi: u32,
+    h0: u32,
+    h1: u32,
+    s0: u32,
+    s1: u32,
+    th: f32,
+    ts: f32,
+) -> vec3<f32> {
+    let hd = desc.x;
+    let sd = desc.y;
+    let off = desc.w;
+    let vb = vi * hd * sd;
+    let e00 = load_lut3(off, vb + h0 * sd + s0);
+    let e01 = load_lut3(off, vb + h0 * sd + s1);
+    let e10 = load_lut3(off, vb + h1 * sd + s0);
+    let e11 = load_lut3(off, vb + h1 * sd + s1);
+    let a = e00 + (e01 - e00) * ts;
+    let b = e10 + (e11 - e10) * ts;
+    return a + (b - a) * th;
+}
+
+fn sample_hsv_lut(desc: vec4<u32>, h_deg: f32, s: f32, v_enc: f32) -> vec3<f32> {
+    let hd = desc.x;
+    let sd = desc.y;
+    let vd = desc.z;
+    if (hd == 0u || sd < 2u || vd == 0u) {
+        return vec3<f32>(0.0, 1.0, 1.0);
+    }
+    let hf = (rem_euclid_f32(h_deg, 360.0) / 360.0) * f32(hd);
+    let hfl = floor(hf);
+    let h0 = u32(hfl) % hd;
+    let h1 = (h0 + 1u) % hd;
+    let th = hf - hfl;
+
+    let sf = clamp(s, 0.0, 1.0) * f32(sd - 1u);
+    let s0 = min(u32(floor(sf)), sd - 1u);
+    let s1 = min(s0 + 1u, sd - 1u);
+    let ts = sf - f32(s0);
+
+    if (vd == 1u) {
+        return sample_hsv_slice(desc, 0u, h0, h1, s0, s1, th, ts);
+    }
+    let vf = clamp(v_enc, 0.0, 1.0) * f32(vd - 1u);
+    let v0 = min(u32(floor(vf)), vd - 1u);
+    let v1 = min(v0 + 1u, vd - 1u);
+    let tv = vf - f32(v0);
+    let a = sample_hsv_slice(desc, v0, h0, h1, s0, s1, th, ts);
+    let b = sample_hsv_slice(desc, v1, h0, h1, s0, s1, th, ts);
+    return a + (b - a) * tv;
+}
+
+fn finish_hsv(hsv: vec3<f32>, v_enc: f32, delta: vec3<f32>, is_srgb: bool) -> vec3<f32> {
+    let h_out = rem_euclid_f32(hsv.x + delta.x, 360.0);
+    let s_out = clamp(hsv.y * delta.y, 0.0, 1.0);
+    var v_out = 0.0;
+    if (is_srgb) {
+        let scaled = srgb_to_linear_ch(clamp01_nan_zero(v_enc * delta.z));
+        v_out = select(hsv.z * scaled, scaled, hsv.z <= 1.0);
+    } else {
+        v_out = max(hsv.z * delta.z, 0.0);
+    }
+    return hsv_to_rgb(h_out, s_out, sanitize_nonneg(v_out));
+}
+
+fn apply_hsv_single(rgb: vec3<f32>, desc: vec4<u32>, is_srgb: bool) -> vec3<f32> {
+    let hsv = rgb_to_hsv(sanitize_nonneg(rgb.x), sanitize_nonneg(rgb.y), sanitize_nonneg(rgb.z));
+    if (hsv.z <= 0.0) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let v_enc = select(hsv.z, linear_to_srgb_ch(clamp(hsv.z, 0.0, 1.0)), is_srgb);
+    let delta = sample_hsv_lut(desc, hsv.x, hsv.y, v_enc);
+    return finish_hsv(hsv, v_enc, delta, is_srgb);
+}
+
+fn sample_tc(off: u32, len: u32, x: f32) -> f32 {
+    let steps = len - 1u;
+    let pos = clamp01_nan_zero(x) * f32(steps);
+    let idx = min(u32(pos), steps - 1u);
+    let frac = pos - f32(idx);
+    let a = lut_data[off + idx];
+    let b = lut_data[off + idx + 1u];
+    return a + frac * (b - a);
+}
+
+fn apply_tc_rgb(rgb: vec3<f32>, off: u32, len: u32) -> vec3<f32> {
+    let c = array<f32, 3>(
+        clamp01_nan_zero(rgb.x),
+        clamp01_nan_zero(rgb.y),
+        clamp01_nan_zero(rgb.z),
+    );
+    var i0 = 0u;
+    var i1 = 1u;
+    var i2 = 2u;
+    if (c[i0] > c[i1]) { let t = i0; i0 = i1; i1 = t; }
+    if (c[i1] > c[i2]) { let t = i1; i1 = i2; i2 = t; }
+    if (c[i0] > c[i1]) { let t = i0; i0 = i1; i1 = t; }
+    let lo = c[i0];
+    let mid = c[i1];
+    let hi = c[i2];
+    let lo_out = sample_tc(off, len, lo);
+    if (hi <= lo) {
+        return vec3<f32>(lo_out, lo_out, lo_out);
+    }
+    let hi_out = sample_tc(off, len, hi);
+    let mid_out = lo_out + (hi_out - lo_out) * ((mid - lo) / (hi - lo));
+    var out_c = array<f32, 3>(0.0, 0.0, 0.0);
+    out_c[i0] = lo_out;
+    out_c[i1] = mid_out;
+    out_c[i2] = hi_out;
+    return vec3<f32>(out_c[0], out_c[1], out_c[2]);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn dcp_transform(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.dims.x;
+    let height = params.dims.y;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let idx = y * width + x;
+    let flags = params.dims.z;
+    let has_luts = (flags & 1u) != 0u;
+    let do_clamp = (flags & 2u) != 0u;
+    let hsm1_srgb = (flags & 4u) != 0u;
+    let hsm2_srgb = (flags & 8u) != 0u;
+    let look_srgb = (flags & 16u) != 0u;
+    let exp_gain = params.scalars.x;
+    let w2 = params.scalars.y;
+
+    let raw = src_rgba[idx];
+    let cam = vec3<f32>(sanitize_f32(raw.x), sanitize_f32(raw.y), sanitize_f32(raw.z));
+    var pp = vec3<f32>(
+        dot(params.m_in_0.xyz, cam),
+        dot(params.m_in_1.xyz, cam),
+        dot(params.m_in_2.xyz, cam),
+    );
+
+    var srgb = pp;
+    if (!has_luts) {
+        srgb = pp * exp_gain;
+    } else {
+        let has1 = params.hsm1.x > 0u;
+        let has2 = params.hsm2.x > 0u;
+        if (has1 && has2 && w2 > 0.0 && w2 < 1.0) {
+            let hsv = rgb_to_hsv(sanitize_nonneg(pp.x), sanitize_nonneg(pp.y), sanitize_nonneg(pp.z));
+            if (hsv.z <= 0.0) {
+                pp = vec3<f32>(0.0, 0.0, 0.0);
+            } else {
+                let v_enc = select(hsv.z, linear_to_srgb_ch(clamp(hsv.z, 0.0, 1.0)), hsm1_srgb);
+                let d1 = sample_hsv_lut(params.hsm1, hsv.x, hsv.y, v_enc);
+                let d2 = sample_hsv_lut(params.hsm2, hsv.x, hsv.y, v_enc);
+                pp = finish_hsv(hsv, v_enc, d1 + (d2 - d1) * w2, hsm1_srgb);
+            }
+        } else if (has1 && has2) {
+            if (w2 <= 0.0) {
+                pp = apply_hsv_single(pp, params.hsm1, hsm1_srgb);
+            } else {
+                pp = apply_hsv_single(pp, params.hsm2, hsm2_srgb);
+            }
+        } else if (has1) {
+            pp = apply_hsv_single(pp, params.hsm1, hsm1_srgb);
+        } else if (has2) {
+            pp = apply_hsv_single(pp, params.hsm2, hsm2_srgb);
+        }
+
+        pp = pp * exp_gain;
+        if (params.look.x > 0u) {
+            pp = apply_hsv_single(pp, params.look, look_srgb);
+        }
+        let tc_len = params.dims.w;
+        if (tc_len >= 2u) {
+            pp = apply_tc_rgb(pp, params.wg_offset.z, tc_len);
+        }
+        srgb = vec3<f32>(
+            dot(params.m_out_0.xyz, pp),
+            dot(params.m_out_1.xyz, pp),
+            dot(params.m_out_2.xyz, pp),
+        );
+    }
+
+    var out_rgb = vec3<f32>(sanitize_f32(srgb.x), sanitize_f32(srgb.y), sanitize_f32(srgb.z));
+    if (do_clamp) {
+        out_rgb = clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    dst_rgba[idx] = vec4<f32>(out_rgb, 1.0);
+}
+"#;
+
+/// Deterministic fixed-point GPU candidate scorer for integer and quarter-pixel
+/// sub-pixel Burst HDR CFA alignment (2×2 Bayer and 6×6 X-Trans), supporting
+/// single-tile and 2D-tiled global reductions.
+pub const BURST_ALIGN_WGSL: &str = r#"
+struct BurstAlignParams {
+    full_dims: vec4<u32>,
+    ref_rect: vec4<u32>,
+    alt_rect: vec4<u32>,
+    grid_a: vec4<u32>,
+    grid_b: vec4<u32>,
+    ref_meta: vec4<f32>,
+    alt_meta: vec4<f32>,
+    xtrans_bits: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: BurstAlignParams;
+@group(0) @binding(1) var<storage, read> ref_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> alt_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> cands: array<vec2<i32>>;
+@group(0) @binding(4) var<storage, read_write> scores: array<vec2<u32>>;
+
+const MAX_SAMPLE: f32 = 1.0e12;
+const ALIGN_L1_CAP: f32 = 0.15;
+const ALIGN_SCORE_SCALE: f32 = 1000000.0;
+
+var<workgroup> wg_sum: array<u32, 256>; // 1,024 B
+var<workgroup> wg_cnt: array<u32, 256>; // 1,024 B (total 2,048 B)
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn mul_cap(a: f32, b: f32) -> f32 {
+    let p = a * b;
+    if (!is_finite_f32(p)) {
+        return select(0.0, MAX_SAMPLE, a > 0.0 && b > 0.0);
+    }
+    return clamp(p, 0.0, MAX_SAMPLE);
+}
+
+fn rem_euclid_i32(a: i32, m: i32) -> i32 {
+    let r = a % m;
+    return select(r, r + m, r < 0);
+}
+
+fn xtrans_ch(x: u32, y: u32, xb: vec4<u32>) -> u32 {
+    let cell = (y % 6u) * 6u + (x % 6u);
+    if (cell < 16u) {
+        return (xb.x >> (cell * 2u)) & 3u;
+    }
+    if (cell < 32u) {
+        return (xb.y >> ((cell - 16u) * 2u)) & 3u;
+    }
+    return (xb.z >> ((cell - 32u) * 2u)) & 3u;
+}
+
+// Returns vec3(y_norm, e_scene, valid_flag).
+fn decode_sample(raw: f32, clip_level: f32, inv_clip: f32, inv_gain: f32) -> vec3<f32> {
+    let b = bitcast<u32>(raw);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    var lin = 0.0;
+    if (b == 0x7f800000u) {
+        lin = clip_level;
+    } else if (b != 0xff800000u && raw > 0.0) {
+        lin = min(raw, MAX_SAMPLE);
+    }
+    return vec3<f32>(mul_cap(lin, inv_clip), mul_cap(lin, inv_gain), 1.0);
+}
+
+fn read_alt(gx: i32, gy: i32) -> vec3<f32> {
+    let fw = params.full_dims.x;
+    let fh = params.full_dims.y;
+    if (gx < 0 || gy < 0 || u32(gx) >= fw || u32(gy) >= fh) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let ux = u32(gx);
+    let uy = u32(gy);
+    let ar = params.alt_rect;
+    if (ux < ar.x || uy < ar.y || ux >= ar.x + ar.z || uy >= ar.y + ar.w) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let raw = alt_buf[(uy - ar.y) * ar.z + (ux - ar.x)];
+    return decode_sample(raw, params.alt_meta.x, params.alt_meta.y, params.alt_meta.z);
+}
+
+fn read_alt_q(gx: u32, gy: u32, qx: i32, qy: i32) -> vec3<f32> {
+    if (params.full_dims.z == 0u) {
+        let rx = rem_euclid_i32(qx, 8);
+        let ry = rem_euclid_i32(qy, 8);
+        let x0 = i32(gx) + (qx - rx) / 4;
+        let y0 = i32(gy) + (qy - ry) / 4;
+        let s00 = read_alt(x0, y0);
+        if (s00.z == 0.0) { return vec3<f32>(0.0); }
+        if (rx == 0 && ry == 0) { return s00; }
+        let fx = f32(rx) * 0.125;
+        let fy = f32(ry) * 0.125;
+        if (ry == 0) {
+            let s10 = read_alt(x0 + 2, y0);
+            if (s10.z == 0.0) { return vec3<f32>(0.0); }
+            return vec3<f32>(max(s00.x, s10.x), clamp(s00.y + (s10.y - s00.y) * fx, 0.0, MAX_SAMPLE), 1.0);
+        }
+        if (rx == 0) {
+            let s01 = read_alt(x0, y0 + 2);
+            if (s01.z == 0.0) { return vec3<f32>(0.0); }
+            return vec3<f32>(max(s00.x, s01.x), clamp(s00.y + (s01.y - s00.y) * fy, 0.0, MAX_SAMPLE), 1.0);
+        }
+        let s10 = read_alt(x0 + 2, y0);
+        let s01 = read_alt(x0, y0 + 2);
+        let s11 = read_alt(x0 + 2, y0 + 2);
+        if (s10.z == 0.0 || s01.z == 0.0 || s11.z == 0.0) { return vec3<f32>(0.0); }
+        let top = s00.y + (s10.y - s00.y) * fx;
+        let bot = s01.y + (s11.y - s01.y) * fx;
+        let ym = max(max(s00.x, s10.x), max(s01.x, s11.x));
+        return vec3<f32>(ym, clamp(top + (bot - top) * fy, 0.0, MAX_SAMPLE), 1.0);
+    }
+
+    if (rem_euclid_i32(qx, 24) == 0 && rem_euclid_i32(qy, 24) == 0) {
+        return read_alt(i32(gx) + qx / 4, i32(gy) + qy / 4);
+    }
+    let rx = rem_euclid_i32(qx, 4);
+    let ry = rem_euclid_i32(qy, 4);
+    let bx = i32(gx) + (qx - rx) / 4;
+    let by = i32(gy) + (qy - ry) / 4;
+    let wi = i32(params.full_dims.x);
+    let hi = i32(params.full_dims.y);
+    if (bx < 0 || by < 0 || bx + select(0, 1, rx != 0) >= wi || by + select(0, 1, ry != 0) >= hi) {
+        return vec3<f32>(0.0);
+    }
+    let xb = params.xtrans_bits;
+    let target_ch = xtrans_ch(gx, gy, xb);
+    if (rx == 0 && ry == 0 && xtrans_ch(u32(bx), u32(by), xb) == target_ch) {
+        return read_alt(bx, by);
+    }
+    let fx = f32(rx) * 0.25;
+    let fy = f32(ry) * 0.25;
+    var s0 = 0.0; var sx = 0.0; var sy = 0.0;
+    var sxx = 0.0; var sxy = 0.0; var syy = 0.0;
+    var se = 0.0; var sxe = 0.0; var sye = 0.0;
+    var e_base = 0.0; var e_min = 0.0; var e_max = 0.0; var y_max = 0.0;
+    var cnt = 0u;
+    for (var oy = -2; oy <= 3; oy = oy + 1) {
+        let ny = by + oy;
+        if (ny < 0 || ny >= hi) { continue; }
+        let uy = f32(oy) - fy;
+        for (var ox = -2; ox <= 3; ox = ox + 1) {
+            let ux = f32(ox) - fx;
+            let d2 = ux * ux + uy * uy;
+            if (d2 > 6.25) { continue; }
+            let nx = bx + ox;
+            if (nx < 0 || nx >= wi) { continue; }
+            if (xtrans_ch(u32(nx), u32(ny), xb) != target_ch) { continue; }
+            let s = read_alt(nx, ny);
+            if (s.z == 0.0) { continue; }
+            if (cnt == 0u) {
+                e_base = s.y; e_min = s.y; e_max = s.y; y_max = s.x;
+            } else {
+                e_min = min(e_min, s.y);
+                e_max = max(e_max, s.y);
+                y_max = max(y_max, s.x);
+            }
+            let wt = 1.0 / (0.25 + d2 * d2);
+            let de = s.y - e_base;
+            s0 = s0 + wt;
+            sx = sx + wt * ux;
+            sy = sy + wt * uy;
+            sxx = sxx + wt * ux * ux;
+            sxy = sxy + wt * ux * uy;
+            syy = syy + wt * uy * uy;
+            se = se + wt * de;
+            sxe = sxe + wt * ux * de;
+            sye = sye + wt * uy * de;
+            cnt = cnt + 1u;
+        }
+    }
+    if (cnt == 0u || s0 <= 0.0) { return vec3<f32>(0.0); }
+    let c00 = sxx * syy - sxy * sxy;
+    let c01 = sy * sxy - sx * syy;
+    let c02 = sx * sxy - sy * sxx;
+    let det = s0 * c00 + sx * c01 + sy * c02;
+    let tr = sxx + syy;
+    var delta = se / s0;
+    if (cnt >= 3u && det > 1.0e-4 * s0 * tr * tr) {
+        delta = (c00 * se + c01 * sxe + c02 * sye) / det;
+    }
+    let est = select(e_base, clamp(e_base + delta, e_min, e_max), is_finite_f32(delta));
+    return vec3<f32>(y_max, clamp(est, 0.0, MAX_SAMPLE), 1.0);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn burst_align(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let cand_idx = wg_id.x;
+    let n_cands = params.full_dims.w;
+    var lsum = 0u;
+    var lcnt = 0u;
+    if (cand_idx < n_cands) {
+        let q = cands[cand_idx];
+        let nx = params.grid_b.x;
+        let ny = params.grid_b.y;
+        let total = nx * ny;
+        let rr = params.ref_rect;
+        let ref_clip = params.ref_meta.x;
+        let inv_ref_clip = params.ref_meta.y;
+        let t_hi = params.ref_meta.z;
+        var k = lid;
+        while (k < total) {
+            let kx = k % nx;
+            let ky = k / nx;
+            let gx = params.grid_a.x + kx * params.grid_a.z;
+            let gy = params.grid_a.y + ky * params.grid_a.w;
+            let rraw = ref_buf[(gy - rr.y) * rr.z + (gx - rr.x)];
+            let rs = decode_sample(rraw, ref_clip, inv_ref_clip, 1.0);
+            if (rs.z > 0.0 && rs.x < t_hi) {
+                let als = read_alt_q(gx, gy, q.x, q.y);
+                if (als.z > 0.0 && als.x < t_hi) {
+                    let d = min(mul_cap(abs(als.y - rs.y), inv_ref_clip), ALIGN_L1_CAP);
+                    lsum = lsum + u32(floor(d * ALIGN_SCORE_SCALE + 0.5));
+                    lcnt = lcnt + 1u;
+                }
+            }
+            k = k + 256u;
+        }
+    }
+    wg_sum[lid] = lsum;
+    wg_cnt[lid] = lcnt;
+    workgroupBarrier();
+    var stride = 128u;
+    while (stride > 0u) {
+        if (lid < stride) {
+            wg_sum[lid] = wg_sum[lid] + wg_sum[lid + stride];
+            wg_cnt[lid] = wg_cnt[lid] + wg_cnt[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid == 0u && cand_idx < n_cands) {
+        scores[cand_idx] = vec2<u32>(wg_sum[0], wg_cnt[0]);
+    }
+}
+"#;
+
+/// Streaming, 2D-tileable GPU Burst HDR & denoise RAW mosaic merge shader
+/// matching `libimg_raw::merge_raw_burst_f32` (with optional quarter-pixel
+/// sub-pixel CFA resampling and `O(tile_px)` VRAM independent of frame count).
+///
+/// Modes (`params.full_dims.z`):
+/// - `0`: initialize per-pixel `(mean_e, wsum, hl_conf, max_clip_e)` from reference.
+/// - `1`: compute per-block `[r_blk, r_blk_hl]` ghost-consistency scores for one alt frame.
+/// - `2`: accumulate one shifted alternate frame into `acc_buf`.
+/// - `3`: finalize merged linear `f32` CFA tile into `out_buf` and update `stats`.
+pub const BURST_MERGE_WGSL: &str = r#"
+struct BurstMergeParams {
+    full_dims: vec4<u32>,
+    inner_rect: vec4<u32>,
+    ref_rect: vec4<u32>,
+    alt_rect: vec4<u32>,
+    blk_grid: vec4<u32>,
+    blk_tile: vec4<u32>,
+    wg_offset: vec4<u32>,
+    shift_q: vec4<i32>,
+    ref_meta: vec4<f32>,
+    alt_meta: vec4<f32>,
+    alt_meta2: vec4<f32>,
+    thresh: vec4<f32>,
+    edges_a: vec4<f32>,
+    edges_b: vec4<f32>,
+    xtrans_bits: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: BurstMergeParams;
+@group(0) @binding(1) var<storage, read> ref_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> alt_buf: array<f32>;
+@group(0) @binding(3) var<storage, read_write> blk_buf: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read_write> acc_buf: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(6) var<storage, read_write> stats: array<atomic<u32>>;
+
+const MAX_SAMPLE: f32 = 1.0e12;
+const GHOST_THRESH: f32 = 0.1;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn mul_cap(a: f32, b: f32) -> f32 {
+    let p = a * b;
+    if (!is_finite_f32(p)) {
+        return select(0.0, MAX_SAMPLE, a > 0.0 && b > 0.0);
+    }
+    return clamp(p, 0.0, MAX_SAMPLE);
+}
+
+fn rem_euclid_i32(a: i32, m: i32) -> i32 {
+    let r = a % m;
+    return select(r, r + m, r < 0);
+}
+
+fn smoothstep_safe(e0: f32, e1: f32, x: f32) -> f32 {
+    if (e1 <= e0) {
+        return select(0.0, 1.0, x >= e1);
+    }
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn sat_weight(y_norm: f32) -> f32 {
+    let t_lo = params.thresh.x;
+    let t_hi = params.thresh.y;
+    if (y_norm <= t_lo) { return 1.0; }
+    if (y_norm >= t_hi) { return 0.0; }
+    return 1.0 - smoothstep_safe(t_lo, t_hi, y_norm);
+}
+
+fn scene_var(y_norm_est: f32, quant_var: f32, sigma_scale: f32) -> f32 {
+    let y = clamp(y_norm_est, 0.0, 1.0);
+    let var_norm = max(params.thresh.w + params.edges_a.x * y + quant_var, 1.0e-10);
+    let sc = clamp(sqrt(var_norm) * sigma_scale, 1.0e-12, 1.0e15);
+    return sc * sc;
+}
+
+fn xtrans_ch(x: u32, y: u32, xb: vec4<u32>) -> u32 {
+    let cell = (y % 6u) * 6u + (x % 6u);
+    if (cell < 16u) {
+        return (xb.x >> (cell * 2u)) & 3u;
+    }
+    if (cell < 32u) {
+        return (xb.y >> ((cell - 16u) * 2u)) & 3u;
+    }
+    return (xb.z >> ((cell - 32u) * 2u)) & 3u;
+}
+
+fn decode_sample(raw: f32, clip_level: f32, inv_clip: f32, inv_gain: f32) -> vec3<f32> {
+    let b = bitcast<u32>(raw);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    var lin = 0.0;
+    if (b == 0x7f800000u) {
+        lin = clip_level;
+    } else if (b != 0xff800000u && raw > 0.0) {
+        lin = min(raw, MAX_SAMPLE);
+    }
+    return vec3<f32>(mul_cap(lin, inv_clip), mul_cap(lin, inv_gain), 1.0);
+}
+
+fn read_ref(gx: u32, gy: u32) -> vec3<f32> {
+    let rr = params.ref_rect;
+    let raw = ref_buf[(gy - rr.y) * rr.z + (gx - rr.x)];
+    return decode_sample(raw, params.ref_meta.x, params.ref_meta.y, 1.0);
+}
+
+fn read_alt(gx: i32, gy: i32) -> vec3<f32> {
+    let fw = params.full_dims.x;
+    let fh = params.full_dims.y;
+    if (gx < 0 || gy < 0 || u32(gx) >= fw || u32(gy) >= fh) {
+        return vec3<f32>(0.0);
+    }
+    let ux = u32(gx);
+    let uy = u32(gy);
+    let ar = params.alt_rect;
+    if (ux < ar.x || uy < ar.y || ux >= ar.x + ar.z || uy >= ar.y + ar.w) {
+        return vec3<f32>(0.0);
+    }
+    let raw = alt_buf[(uy - ar.y) * ar.z + (ux - ar.x)];
+    return decode_sample(raw, params.alt_meta.x, params.alt_meta.y, params.alt_meta.w);
+}
+
+fn read_alt_shifted(gx: u32, gy: u32) -> vec3<f32> {
+    let flags = params.full_dims.w;
+    if ((flags & 4u) == 0u) {
+        return read_alt(i32(gx) + params.shift_q.z, i32(gy) + params.shift_q.w);
+    }
+    let qx = params.shift_q.x;
+    let qy = params.shift_q.y;
+    if ((flags & 1u) == 0u) {
+        let rx = rem_euclid_i32(qx, 8);
+        let ry = rem_euclid_i32(qy, 8);
+        let x0 = i32(gx) + (qx - rx) / 4;
+        let y0 = i32(gy) + (qy - ry) / 4;
+        let s00 = read_alt(x0, y0);
+        if (s00.z == 0.0) { return vec3<f32>(0.0); }
+        if (rx == 0 && ry == 0) { return s00; }
+        let fx = f32(rx) * 0.125;
+        let fy = f32(ry) * 0.125;
+        if (ry == 0) {
+            let s10 = read_alt(x0 + 2, y0);
+            if (s10.z == 0.0) { return vec3<f32>(0.0); }
+            return vec3<f32>(max(s00.x, s10.x), clamp(s00.y + (s10.y - s00.y) * fx, 0.0, MAX_SAMPLE), 1.0);
+        }
+        if (rx == 0) {
+            let s01 = read_alt(x0, y0 + 2);
+            if (s01.z == 0.0) { return vec3<f32>(0.0); }
+            return vec3<f32>(max(s00.x, s01.x), clamp(s00.y + (s01.y - s00.y) * fy, 0.0, MAX_SAMPLE), 1.0);
+        }
+        let s10 = read_alt(x0 + 2, y0);
+        let s01 = read_alt(x0, y0 + 2);
+        let s11 = read_alt(x0 + 2, y0 + 2);
+        if (s10.z == 0.0 || s01.z == 0.0 || s11.z == 0.0) { return vec3<f32>(0.0); }
+        let top = s00.y + (s10.y - s00.y) * fx;
+        let bot = s01.y + (s11.y - s01.y) * fx;
+        let ym = max(max(s00.x, s10.x), max(s01.x, s11.x));
+        return vec3<f32>(ym, clamp(top + (bot - top) * fy, 0.0, MAX_SAMPLE), 1.0);
+    }
+
+    if (rem_euclid_i32(qx, 24) == 0 && rem_euclid_i32(qy, 24) == 0) {
+        return read_alt(i32(gx) + qx / 4, i32(gy) + qy / 4);
+    }
+    let rx = rem_euclid_i32(qx, 4);
+    let ry = rem_euclid_i32(qy, 4);
+    let bx = i32(gx) + (qx - rx) / 4;
+    let by = i32(gy) + (qy - ry) / 4;
+    let wi = i32(params.full_dims.x);
+    let hi = i32(params.full_dims.y);
+    if (bx < 0 || by < 0 || bx + select(0, 1, rx != 0) >= wi || by + select(0, 1, ry != 0) >= hi) {
+        return vec3<f32>(0.0);
+    }
+    let xb = params.xtrans_bits;
+    let target_ch = xtrans_ch(gx, gy, xb);
+    if (rx == 0 && ry == 0 && xtrans_ch(u32(bx), u32(by), xb) == target_ch) {
+        return read_alt(bx, by);
+    }
+    let fx = f32(rx) * 0.25;
+    let fy = f32(ry) * 0.25;
+    var s0 = 0.0; var sx = 0.0; var sy = 0.0;
+    var sxx = 0.0; var sxy = 0.0; var syy = 0.0;
+    var se = 0.0; var sxe = 0.0; var sye = 0.0;
+    var e_base = 0.0; var e_min = 0.0; var e_max = 0.0; var y_max = 0.0;
+    var cnt = 0u;
+    for (var oy = -2; oy <= 3; oy = oy + 1) {
+        let ny = by + oy;
+        if (ny < 0 || ny >= hi) { continue; }
+        let uy = f32(oy) - fy;
+        for (var ox = -2; ox <= 3; ox = ox + 1) {
+            let ux = f32(ox) - fx;
+            let d2 = ux * ux + uy * uy;
+            if (d2 > 6.25) { continue; }
+            let nx = bx + ox;
+            if (nx < 0 || nx >= wi) { continue; }
+            if (xtrans_ch(u32(nx), u32(ny), xb) != target_ch) { continue; }
+            let s = read_alt(nx, ny);
+            if (s.z == 0.0) { continue; }
+            if (cnt == 0u) {
+                e_base = s.y; e_min = s.y; e_max = s.y; y_max = s.x;
+            } else {
+                e_min = min(e_min, s.y);
+                e_max = max(e_max, s.y);
+                y_max = max(y_max, s.x);
+            }
+            let wt = 1.0 / (0.25 + d2 * d2);
+            let de = s.y - e_base;
+            s0 = s0 + wt;
+            sx = sx + wt * ux;
+            sy = sy + wt * uy;
+            sxx = sxx + wt * ux * ux;
+            sxy = sxy + wt * ux * uy;
+            syy = syy + wt * uy * uy;
+            se = se + wt * de;
+            sxe = sxe + wt * ux * de;
+            sye = sye + wt * uy * de;
+            cnt = cnt + 1u;
+        }
+    }
+    if (cnt == 0u || s0 <= 0.0) { return vec3<f32>(0.0); }
+    let c00 = sxx * syy - sxy * sxy;
+    let c01 = sy * sxy - sx * syy;
+    let c02 = sx * sxy - sy * sxx;
+    let det = s0 * c00 + sx * c01 + sy * c02;
+    let tr = sxx + syy;
+    var delta = se / s0;
+    if (cnt >= 3u && det > 1.0e-4 * s0 * tr * tr) {
+        delta = (c00 * se + c01 * sxe + c02 * sye) / det;
+    }
+    let est = select(e_base, clamp(e_base + delta, e_min, e_max), is_finite_f32(delta));
+    return vec3<f32>(y_max, clamp(est, 0.0, MAX_SAMPLE), 1.0);
+}
+
+fn push_weighted(mean_e: f32, wsum: f32, val: f32, w: f32) -> vec2<f32> {
+    if (w <= 0.0 || !is_finite_f32(w) || !is_finite_f32(val)) {
+        return vec2<f32>(mean_e, wsum);
+    }
+    if (wsum <= 0.0) {
+        return vec2<f32>(val, w);
+    }
+    let wn = wsum + w;
+    let t = clamp(w / wn, 0.0, 1.0);
+    return vec2<f32>(mean_e + (val - mean_e) * t, wn);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn burst_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let mode = params.full_dims.z;
+    let flags = params.full_dims.w;
+    let lx = gid.x + params.wg_offset.x;
+    let ly = gid.y + params.wg_offset.y;
+    let t_hi = params.thresh.y;
+    let ref_qvar = params.ref_meta.z;
+    let ref_sig = params.alt_meta2.w;
+    let alt_sig = params.alt_meta2.x;
+    let alt_qvar = params.alt_meta2.y;
+    let alt_gain_over_clip = params.alt_meta2.z;
+
+    if (mode == 1u) {
+        let btw = params.blk_tile.y;
+        let bth = params.blk_tile.z;
+        if (lx >= btw || ly >= bth) { return; }
+        let bs = params.blk_grid.x;
+        let bx = params.blk_grid.w + lx;
+        let by = params.blk_tile.x + ly;
+        let x0 = bx * bs;
+        let y0 = by * bs;
+        let x1 = min(x0 + bs, params.full_dims.x);
+        let y1 = min(y0 + bs, params.full_dims.y);
+        var z_sum = 0.0;
+        var cnt = 0u;
+        for (var gy = y0; gy < y1; gy = gy + 1u) {
+            for (var gx = x0; gx < x1; gx = gx + 1u) {
+                let rs = read_ref(gx, gy);
+                if (rs.z == 0.0 || rs.x >= t_hi) { continue; }
+                let als = read_alt_shifted(gx, gy);
+                if (als.z == 0.0 || als.x >= t_hi) { continue; }
+                let vr = scene_var(rs.x, ref_qvar, ref_sig);
+                let y_exp = mul_cap(rs.y, alt_gain_over_clip);
+                let va = scene_var(y_exp, alt_qvar, alt_sig);
+                let rel = 0.002 * rs.y;
+                let sigma = max(sqrt(vr + va + rel * rel), 1.0e-12);
+                let z = min(abs(als.y - rs.y) / sigma, 1.0e30);
+                z_sum = z_sum + select(1.0e30, z, is_finite_f32(z));
+                cnt = cnt + 1u;
+            }
+        }
+        let bidx = ly * btw + lx;
+        if (cnt == 0u) {
+            blk_buf[bidx] = vec2<f32>(1.0, 1.0);
+            return;
+        }
+        let zm = z_sum / f32(cnt);
+        let z_mean = select(1.0e30, zm, is_finite_f32(zm));
+        let r_blk = 1.0 - smoothstep_safe(params.edges_a.y, params.edges_a.z, z_mean);
+        let r_hl = select(1.0, r_blk, cnt >= 4u);
+        blk_buf[bidx] = vec2<f32>(r_blk, r_hl);
+        return;
+    }
+
+    let ir = params.inner_rect;
+    if (lx >= ir.z || ly >= ir.w) { return; }
+    let gx = ir.x + lx;
+    let gy = ir.y + ly;
+    let idx = ly * ir.z + lx;
+    let rs = read_ref(gx, gy);
+    let ref_clipped = rs.z > 0.0 && rs.x >= t_hi;
+
+    if (mode == 0u) {
+        if ((flags & 8u) != 0u) {
+            let vf = select(0.0, rs.y, rs.z > 0.0 && rs.y > 0.0);
+            out_buf[idx] = vf;
+            if (ref_clipped) {
+                atomicAdd(&stats[0], 1u);
+            }
+            atomicMax(&stats[3], bitcast<u32>(vf));
+            return;
+        }
+        let max_clip_e = select(0.0, rs.y, rs.z > 0.0);
+        if (rs.z > 0.0 && !ref_clipped) {
+            let vr = scene_var(rs.x, ref_qvar, ref_sig);
+            let w = sat_weight(rs.x) / vr;
+            acc_buf[idx] = vec4<f32>(select(0.0, rs.y, w > 0.0), w, 0.0, max_clip_e);
+        } else {
+            acc_buf[idx] = vec4<f32>(0.0, 0.0, 0.0, max_clip_e);
+            if (ref_clipped) {
+                atomicAdd(&stats[0], 1u);
+            }
+        }
+        return;
+    }
+
+    if (mode == 2u) {
+        let als = read_alt_shifted(gx, gy);
+        if (als.z == 0.0) { return; }
+        var r_blk = 1.0;
+        var r_blk_hl = 1.0;
+        if ((flags & 2u) != 0u) {
+            let inv_bs = 1.0 / f32(params.blk_grid.x);
+            let fbw = params.blk_grid.y;
+            let fbh = params.blk_grid.z;
+            let fx = clamp((f32(gx) + 0.5) * inv_bs - 0.5, 0.0, f32(fbw - 1u));
+            let fy = clamp((f32(gy) + 0.5) * inv_bs - 0.5, 0.0, f32(fbh - 1u));
+            let bx0 = u32(floor(fx));
+            let bx1 = min(bx0 + 1u, fbw - 1u);
+            let by0 = u32(floor(fy));
+            let by1 = min(by0 + 1u, fbh - 1u);
+            let tx = fx - f32(bx0);
+            let ty = fy - f32(by0);
+            let blx = params.blk_grid.w;
+            let bly = params.blk_tile.x;
+            let btw = params.blk_tile.y;
+            let p00 = blk_buf[(by0 - bly) * btw + (bx0 - blx)];
+            let p10 = blk_buf[(by0 - bly) * btw + (bx1 - blx)];
+            let p01 = blk_buf[(by1 - bly) * btw + (bx0 - blx)];
+            let p11 = blk_buf[(by1 - bly) * btw + (bx1 - blx)];
+            let t = p00 + (p10 - p00) * tx;
+            let b = p01 + (p11 - p01) * tx;
+            let rb = t + (b - t) * ty;
+            r_blk = rb.x;
+            r_blk_hl = rb.y;
+        }
+        var st = acc_buf[idx];
+        let sw = sat_weight(als.x);
+        if (sw <= 0.0) {
+            let raise_clip = (rs.z == 0.0) || (ref_clipped && params.alt_meta.z < 1.0 && r_blk_hl > 0.5);
+            if (raise_clip && als.y > st.w) {
+                st.w = als.y;
+                acc_buf[idx] = st;
+            }
+            return;
+        }
+        let ghost = params.thresh.z;
+        if (rs.z == 0.0) {
+            let va = scene_var(als.x, alt_qvar, alt_sig);
+            let mw = push_weighted(st.x, st.y, als.y, sw / va);
+            st.x = mw.x;
+            st.y = mw.y;
+        } else if (ref_clipped) {
+            let va = scene_var(als.x, alt_qvar, alt_sig);
+            var robust = 1.0;
+            if (ghost > 0.0) {
+                let e_clip_ref = params.ref_meta.w;
+                let rel = 0.002 * e_clip_ref;
+                let sigma = max(sqrt(va + rel * rel), 1.0e-12);
+                let z_under = max(e_clip_ref - als.y, 0.0) / sigma;
+                let r_under = 1.0 - smoothstep_safe(params.edges_b.y, params.edges_b.z, z_under);
+                robust = r_under * r_blk_hl;
+                if (robust < GHOST_THRESH) {
+                    atomicAdd(&stats[2], 1u);
+                }
+            }
+            let w = (sw * robust) / va;
+            if (w > 0.0) {
+                let mw = push_weighted(st.x, st.y, als.y, w);
+                st.x = mw.x;
+                st.y = mw.y;
+                st.z = max(st.z, robust);
+            }
+        } else {
+            let vr = scene_var(rs.x, ref_qvar, ref_sig);
+            let y_exp = mul_cap(rs.y, alt_gain_over_clip);
+            let va = scene_var(y_exp, alt_qvar, alt_sig);
+            var robust = 1.0;
+            if (ghost > 0.0) {
+                let rel = 0.002 * rs.y;
+                let sigma = max(sqrt(vr + va + rel * rel), 1.0e-12);
+                let z_px = abs(als.y - rs.y) / sigma;
+                let r_px = 1.0 - smoothstep_safe(params.edges_a.w, params.edges_b.x, z_px);
+                robust = r_px * r_blk;
+                if (robust < GHOST_THRESH) {
+                    atomicAdd(&stats[2], 1u);
+                }
+            }
+            let w = (sw * robust) / va;
+            if (w > 0.0) {
+                let mw = push_weighted(st.x, st.y, als.y, w);
+                st.x = mw.x;
+                st.y = mw.y;
+            }
+        }
+        acc_buf[idx] = st;
+        return;
+    }
+
+    // Mode 3: finalize.
+    let st = acc_buf[idx];
+    var merged = clamp(st.w, 0.0, MAX_SAMPLE);
+    if (st.y > 0.0 && is_finite_f32(st.x) && is_finite_f32(st.y)) {
+        let est = clamp(st.x, 0.0, MAX_SAMPLE);
+        if (ref_clipped) {
+            let c = clamp(st.z, 0.0, 1.0);
+            if (c >= GHOST_THRESH) {
+                atomicAdd(&stats[1], 1u);
+            }
+            let fb = clamp(st.w, 0.0, MAX_SAMPLE);
+            merged = clamp(fb + (est - fb) * c, 0.0, MAX_SAMPLE);
+        } else {
+            merged = est;
+        }
+    }
+    let vf = select(0.0, merged, is_finite_f32(merged) && merged > 0.0);
+    out_buf[idx] = vf;
+    atomicMax(&stats[3], bitcast<u32>(vf));
+}
+"#;
+
 /// Static metadata for a built-in WGSL compute shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderDescriptor {
@@ -4534,6 +6433,36 @@ pub const ALL_SHADERS: &[ShaderDescriptor] = &[
         name: "defringe",
         entry_point: "defringe",
         source: DEFRINGE_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "xtrans_directional",
+        entry_point: "xtrans_directional",
+        source: XTRANS_DIRECTIONAL_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "xtrans_markesteijn",
+        entry_point: "xtrans_markesteijn",
+        source: XTRANS_MARKESTEIJN_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "dcp_transform",
+        entry_point: "dcp_transform",
+        source: DCP_TRANSFORM_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "burst_align",
+        entry_point: "burst_align",
+        source: BURST_ALIGN_WGSL,
+        workgroup_size: [256, 1, 1],
+    },
+    ShaderDescriptor {
+        name: "burst_merge",
+        entry_point: "burst_merge",
+        source: BURST_MERGE_WGSL,
         workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
     },
 ];
@@ -4750,7 +6679,7 @@ mod tests {
 
     #[test]
     fn every_builtin_wgsl_shader_passes_strict_naga_validation() {
-        let expected: [(&str, usize, bool); 24] = [
+        let expected: [(&str, usize, bool); 29] = [
             ("rgba_u8_to_f32", 3, false),
             ("opchain", 3, false),
             ("masked_lerp_rgba_f32", 7, false),
@@ -4775,6 +6704,11 @@ mod tests {
             ("bayer_amaze", 5, false),
             ("guided_highlight", 4, false),
             ("defringe", 4, true),
+            ("xtrans_directional", 4, false),
+            ("xtrans_markesteijn", 5, false),
+            ("dcp_transform", 4, false),
+            ("burst_align", 5, true),
+            ("burst_merge", 7, false),
         ];
         assert_eq!(ALL_SHADERS.len(), expected.len());
 

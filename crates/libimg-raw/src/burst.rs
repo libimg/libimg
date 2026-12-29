@@ -44,6 +44,8 @@ const CLIP_FEATHER_FRAC: f64 = 0.08;
 const MIN_ALIGN_PAIRS: u32 = 16;
 const ALIGN_L1_CAP: f64 = 0.15;
 const ALIGN_TARGET_GRID: u32 = 64;
+const ALIGN_SCORE_SCALE: f64 = 1_000_000.0;
+const SUBPIXEL_IMPROVE_EPS: f64 = 1.0e-6;
 const GHOST_REJECT_REPORT_THRESH: f64 = 0.1;
 
 const fn default_clip_threshold() -> f32 {
@@ -183,11 +185,18 @@ pub struct BurstMergeOptions {
     /// bilinearly-smoothed local block ghost-consistency weights.
     #[serde(default = "default_block_size")]
     pub block_size: u32,
-    /// Optional CFA-phase-preserving global integer alignment search radius in
-    /// pixels (`0..=24`, default `0` = disabled). Shifts are restricted to
-    /// multiples of `2` (Bayer) or `6` (X-Trans).
+    /// Optional global alignment search radius in pixels (`0..=24`, default `0`
+    /// = disabled). When `subpixel_align` is `false`, shifts are restricted to
+    /// CFA-phase-preserving multiples of `2` (Bayer) or `6` (X-Trans).
     #[serde(default)]
     pub max_align_shift: u32,
+    /// When `true` and `max_align_shift > 0`, refine global translation
+    /// alignment to quarter-pixel (`0.25 px`) precision using same-phase
+    /// bilinear (Bayer) or same-channel local-linear (X-Trans) CFA resampling.
+    /// Defaults to `false`, preserving bit-exact integer alignment and
+    /// single-frame identity.
+    #[serde(default)]
+    pub subpixel_align: bool,
 }
 
 impl Default for BurstMergeOptions {
@@ -200,6 +209,7 @@ impl Default for BurstMergeOptions {
             shot_noise: default_shot_noise(),
             block_size: default_block_size(),
             max_align_shift: 0,
+            subpixel_align: false,
         }
     }
 }
@@ -272,9 +282,15 @@ pub struct BurstMergeStats {
     /// Number of unclipped alternate-frame pixel samples whose combined robust
     /// ghost weight fell below `0.1`.
     pub ghost_rejected_samples: u64,
-    /// Applied CFA-phase-preserving `(dx, dy)` translation per input frame
-    /// (alternate sample read at `(x + dx, y + dy)`).
+    /// Applied integer `(dx, dy)` translation per input frame (alternate sample
+    /// read at `(x + dx, y + dy)`; rounded from [`Self::frame_shifts_f32`] when
+    /// `subpixel_align` is `true`).
     pub frame_shifts: Vec<(i32, i32)>,
+    /// Applied `(dx, dy)` translation in pixels per input frame (quarter-pixel
+    /// quantized when `subpixel_align` is `true`; exact integer values
+    /// matching [`Self::frame_shifts`] when `false`).
+    #[serde(default)]
+    pub frame_shifts_f32: Vec<(f32, f32)>,
 }
 
 /// Scene-referred linear pre-white-balance CFA mosaic produced by
@@ -446,6 +462,9 @@ struct PreparedFrame<'a> {
     quant_var: f64,
     dx: i32,
     dy: i32,
+    qx: i32,
+    qy: i32,
+    use_subpixel: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -557,6 +576,9 @@ impl PreparedFrame<'_> {
 
     #[inline(always)]
     fn read_shifted(&self, gm: &MergeGeom, x: usize, y: usize, phase: usize) -> SampleRead {
+        if self.use_subpixel {
+            return self.read_shifted_q(gm, (x, y), phase, (self.qx, self.qy));
+        }
         let sx = x as isize + self.dx as isize;
         let sy = y as isize + self.dy as isize;
         if sx < 0 || sy < 0 || sx >= gm.w as isize || sy >= gm.h as isize {
@@ -564,6 +586,187 @@ impl PreparedFrame<'_> {
         }
         // `(dx, dy)` is always a multiple of the CFA period, so `phase` is preserved.
         self.read_at((sy as usize) * gm.w + (sx as usize), phase)
+    }
+
+    #[inline(always)]
+    fn read_checked(&self, gm: &MergeGeom, sx: isize, sy: isize, phase: usize) -> SampleRead {
+        if sx < 0 || sy < 0 || sx >= gm.w as isize || sy >= gm.h as isize {
+            return SampleRead::INVALID;
+        }
+        self.read_at((sy as usize) * gm.w + (sx as usize), phase)
+    }
+
+    /// Sample this alternate frame at `(x + qx / 4, y + qy / 4)` without mixing CFA channels.
+    ///
+    /// Uses exact 1-tap lookup when `(qx, qy)` is a multiple of the CFA period,
+    /// same-phase bilinear interpolation for 2×2 Bayer, and a clamped local
+    /// weighted-linear fit over same-channel neighbors (`r <= 2.5`) for 6×6 X-Trans.
+    /// Saturation `y_norm` takes the maximum across contributing taps so clipped
+    /// neighbors cannot masquerade as unclipped radiance.
+    fn read_shifted_q(
+        &self,
+        gm: &MergeGeom,
+        pos: (usize, usize),
+        phase: usize,
+        qshift: (i32, i32),
+    ) -> SampleRead {
+        let (x, y) = pos;
+        let (qx, qy) = qshift;
+        if gm.xtrans.is_none() {
+            let rx = qx.rem_euclid(8);
+            let ry = qy.rem_euclid(8);
+            let x0 = x as isize + ((qx - rx) / 4) as isize;
+            let y0 = y as isize + ((qy - ry) / 4) as isize;
+            let s00 = self.read_checked(gm, x0, y0, phase);
+            if !s00.valid {
+                return SampleRead::INVALID;
+            }
+            if rx == 0 && ry == 0 {
+                return s00;
+            }
+            let fx = f64::from(rx) * 0.125;
+            let fy = f64::from(ry) * 0.125;
+            if ry == 0 {
+                let s10 = self.read_checked(gm, x0 + 2, y0, phase);
+                if !s10.valid {
+                    return SampleRead::INVALID;
+                }
+                return SampleRead {
+                    y_norm: s00.y_norm.max(s10.y_norm),
+                    e_scene: (s00.e_scene + (s10.e_scene - s00.e_scene) * fx)
+                        .clamp(0.0, MAX_BURST_SAMPLE),
+                    valid: true,
+                };
+            }
+            if rx == 0 {
+                let s01 = self.read_checked(gm, x0, y0 + 2, phase);
+                if !s01.valid {
+                    return SampleRead::INVALID;
+                }
+                return SampleRead {
+                    y_norm: s00.y_norm.max(s01.y_norm),
+                    e_scene: (s00.e_scene + (s01.e_scene - s00.e_scene) * fy)
+                        .clamp(0.0, MAX_BURST_SAMPLE),
+                    valid: true,
+                };
+            }
+            let s10 = self.read_checked(gm, x0 + 2, y0, phase);
+            let s01 = self.read_checked(gm, x0, y0 + 2, phase);
+            let s11 = self.read_checked(gm, x0 + 2, y0 + 2, phase);
+            if !s10.valid || !s01.valid || !s11.valid {
+                return SampleRead::INVALID;
+            }
+            let top = s00.e_scene + (s10.e_scene - s00.e_scene) * fx;
+            let bot = s01.e_scene + (s11.e_scene - s01.e_scene) * fx;
+            return SampleRead {
+                y_norm: s00.y_norm.max(s10.y_norm).max(s01.y_norm).max(s11.y_norm),
+                e_scene: (top + (bot - top) * fy).clamp(0.0, MAX_BURST_SAMPLE),
+                valid: true,
+            };
+        }
+
+        if qx.rem_euclid(24) == 0 && qy.rem_euclid(24) == 0 {
+            return self.read_checked(
+                gm,
+                x as isize + (qx / 4) as isize,
+                y as isize + (qy / 4) as isize,
+                phase,
+            );
+        }
+        let rx = qx.rem_euclid(4);
+        let ry = qy.rem_euclid(4);
+        let bx = x as isize + ((qx - rx) / 4) as isize;
+        let by = y as isize + ((qy - ry) / 4) as isize;
+        let wi = gm.w as isize;
+        let hi = gm.h as isize;
+        if bx < 0 || by < 0 || bx + isize::from(rx != 0) >= wi || by + isize::from(ry != 0) >= hi {
+            return SampleRead::INVALID;
+        }
+        let target_ch = xtrans_phase_to_ch(phase);
+        if rx == 0 && ry == 0 {
+            let bp = gm.phase_at(bx as usize, by as usize);
+            if xtrans_phase_to_ch(bp) == target_ch {
+                return self.read_at((by as usize) * gm.w + (bx as usize), bp);
+            }
+        }
+        let fx = f64::from(rx) * 0.25;
+        let fy = f64::from(ry) * 0.25;
+        let (mut s0, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut sxx, mut sxy, mut syy) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut se, mut sxe, mut sye) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut e_base, mut e_min, mut e_max, mut y_max) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut cnt = 0u32;
+        for oy in -2isize..=3 {
+            let ny = by + oy;
+            if ny < 0 || ny >= hi {
+                continue;
+            }
+            let uy = (oy as f64) - fy;
+            for ox in -2isize..=3 {
+                let ux = (ox as f64) - fx;
+                let d2 = ux * ux + uy * uy;
+                if d2 > 6.25 {
+                    continue;
+                }
+                let nx = bx + ox;
+                if nx < 0 || nx >= wi {
+                    continue;
+                }
+                let np = gm.phase_at(nx as usize, ny as usize);
+                if xtrans_phase_to_ch(np) != target_ch {
+                    continue;
+                }
+                let s = self.read_at((ny as usize) * gm.w + (nx as usize), np);
+                if !s.valid {
+                    continue;
+                }
+                if cnt == 0 {
+                    e_base = s.e_scene;
+                    e_min = s.e_scene;
+                    e_max = s.e_scene;
+                    y_max = s.y_norm;
+                } else {
+                    e_min = e_min.min(s.e_scene);
+                    e_max = e_max.max(s.e_scene);
+                    y_max = y_max.max(s.y_norm);
+                }
+                let wt = 1.0 / (0.25 + d2 * d2);
+                let de = s.e_scene - e_base;
+                s0 += wt;
+                sx += wt * ux;
+                sy += wt * uy;
+                sxx += wt * ux * ux;
+                sxy += wt * ux * uy;
+                syy += wt * uy * uy;
+                se += wt * de;
+                sxe += wt * ux * de;
+                sye += wt * uy * de;
+                cnt += 1;
+            }
+        }
+        if cnt == 0 || s0 <= 0.0 {
+            return SampleRead::INVALID;
+        }
+        let c00 = sxx * syy - sxy * sxy;
+        let c01 = sy * sxy - sx * syy;
+        let c02 = sx * sxy - sy * sxx;
+        let det = s0 * c00 + sx * c01 + sy * c02;
+        let tr = sxx + syy;
+        let delta = if cnt >= 3 && det > 1.0e-4 * s0 * tr * tr {
+            (c00 * se + c01 * sxe + c02 * sye) / det
+        } else {
+            se / s0
+        };
+        let est = if delta.is_finite() {
+            (e_base + delta).clamp(e_min, e_max)
+        } else {
+            e_base
+        };
+        SampleRead {
+            y_norm: y_max,
+            e_scene: est.clamp(0.0, MAX_BURST_SAMPLE),
+            valid: true,
+        }
     }
 
     #[inline(always)]
@@ -782,6 +985,97 @@ fn estimate_global_shift(
     best_shift
 }
 
+#[inline(always)]
+const fn xtrans_phase_to_ch(phase: usize) -> u8 {
+    match phase {
+        0 => 0,
+        3 => 2,
+        _ => 1,
+    }
+}
+
+fn score_shift_q(
+    gm: &MergeGeom,
+    rf: &PreparedFrame<'_>,
+    alt: &PreparedFrame<'_>,
+    t_hi: f64,
+    qshift: (i32, i32),
+) -> Option<f64> {
+    let step_x = (gm.w / ALIGN_TARGET_GRID as usize).max(1);
+    let step_y = (gm.h / ALIGN_TARGET_GRID as usize).max(1);
+    let inv_ref_clip = 1.0 / rf.clip_level;
+    let mut sum_q = 0u64;
+    let mut cnt = 0u32;
+    let mut y = 0usize;
+    while y < gm.h {
+        let r_row = y * gm.w;
+        let mut x = 0usize;
+        while x < gm.w {
+            let phase = gm.phase_at(x, y);
+            let rs = rf.read_at(r_row + x, phase);
+            if rs.valid && rs.y_norm < t_hi {
+                let als = alt.read_shifted_q(gm, (x, y), phase, qshift);
+                if als.valid && als.y_norm < t_hi {
+                    let d = ((als.e_scene - rs.e_scene) * inv_ref_clip)
+                        .abs()
+                        .min(ALIGN_L1_CAP);
+                    sum_q += (d * ALIGN_SCORE_SCALE + 0.5).floor() as u64;
+                    cnt += 1;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    (cnt >= MIN_ALIGN_PAIRS).then(|| (sum_q as f64) / (f64::from(cnt) * ALIGN_SCORE_SCALE))
+}
+
+fn estimate_global_shift_subpixel(
+    gm: &MergeGeom,
+    rf: &PreparedFrame<'_>,
+    alt: &PreparedFrame<'_>,
+    t_hi: f64,
+    max_shift: u32,
+) -> (i32, i32) {
+    if max_shift == 0 || gm.w <= 2 || gm.h <= 2 {
+        return (0, 0);
+    }
+    let (cdx, cdy) = estimate_global_shift(gm, rf, alt, t_hi, max_shift);
+    let mut best_q = (cdx * 4, cdy * 4);
+    let mut best_score = score_shift_q(gm, rf, alt, t_hi, best_q).unwrap_or(f64::INFINITY);
+    let limit_q = (max_shift as i32) * 4;
+    let stages: &[(i32, i32)] = if gm.pattern == CfaPattern::XTrans6x6 {
+        &[(8, 2), (4, 1), (2, 1), (1, 1)]
+    } else {
+        &[(4, 1), (2, 1), (1, 1)]
+    };
+    for &(step_q, rad) in stages {
+        let (cx, cy) = best_q;
+        for oy in -rad..=rad {
+            let qy = cy + oy * step_q;
+            if qy < -limit_q || qy > limit_q {
+                continue;
+            }
+            for ox in -rad..=rad {
+                if ox == 0 && oy == 0 {
+                    continue;
+                }
+                let qx = cx + ox * step_q;
+                if qx < -limit_q || qx > limit_q {
+                    continue;
+                }
+                if let Some(sc) = score_shift_q(gm, rf, alt, t_hi, (qx, qy))
+                    && sc + SUBPIXEL_IMPROVE_EPS < best_score
+                {
+                    best_score = sc;
+                    best_q = (qx, qy);
+                }
+            }
+        }
+    }
+    best_q
+}
+
 fn compute_block_score(
     gm: &MergeGeom,
     mp: &MergeParams,
@@ -903,7 +1197,7 @@ fn merge_prepared(
         .checked_mul(2 * 8)
         .ok_or_else(|| ImgError::overflow("burst_blk_bytes", None, None))?;
     let meta_bytes =
-        (n as u64).saturating_mul((core::mem::size_of::<PreparedFrame<'_>>() + 8) as u64);
+        (n as u64).saturating_mul((core::mem::size_of::<PreparedFrame<'_>>() + 16) as u64);
     let total_live = out_bytes
         .checked_add(blk_bytes)
         .and_then(|b| b.checked_add(meta_bytes))
@@ -911,16 +1205,49 @@ fn merge_prepared(
     budget.check_alloc_bytes(total_live)?;
 
     let mut shifts = try_alloc_vec_filled(n, (0i32, 0i32), budget)?;
+    let mut shifts_f32 = try_alloc_vec_filled(n, (0.0f32, 0.0f32), budget)?;
     if n > 1 && opts.max_align_shift > 0 {
         let rf = frames[ref_idx];
+        let period_q = if gm.pattern == CfaPattern::XTrans6x6 {
+            24
+        } else {
+            8
+        };
         for (fi, alt) in frames.iter_mut().enumerate() {
             if fi == ref_idx {
                 continue;
             }
-            let (dx, dy) = estimate_global_shift(&gm, &rf, alt, mp.t_hi, opts.max_align_shift);
-            alt.dx = dx;
-            alt.dy = dy;
-            shifts[fi] = (dx, dy);
+            if opts.subpixel_align {
+                let (qx, qy) =
+                    estimate_global_shift_subpixel(&gm, &rf, alt, mp.t_hi, opts.max_align_shift);
+                let fx = (qx as f32) * 0.25;
+                let fy = (qy as f32) * 0.25;
+                let exact_phase = qx.rem_euclid(period_q) == 0 && qy.rem_euclid(period_q) == 0;
+                alt.qx = qx;
+                alt.qy = qy;
+                alt.dx = if exact_phase {
+                    qx / 4
+                } else {
+                    fx.round() as i32
+                };
+                alt.dy = if exact_phase {
+                    qy / 4
+                } else {
+                    fy.round() as i32
+                };
+                alt.use_subpixel = !exact_phase;
+                shifts[fi] = (alt.dx, alt.dy);
+                shifts_f32[fi] = (fx, fy);
+            } else {
+                let (dx, dy) = estimate_global_shift(&gm, &rf, alt, mp.t_hi, opts.max_align_shift);
+                alt.dx = dx;
+                alt.dy = dy;
+                alt.qx = dx * 4;
+                alt.qy = dy * 4;
+                alt.use_subpixel = false;
+                shifts[fi] = (dx, dy);
+                shifts_f32[fi] = (dx as f32, dy as f32);
+            }
         }
     }
 
@@ -983,6 +1310,7 @@ fn merge_prepared(
                 recovered_highlight_pixels: 0,
                 ghost_rejected_samples: 0,
                 frame_shifts: shifts,
+                frame_shifts_f32: shifts_f32,
             },
         });
     }
@@ -1186,6 +1514,7 @@ fn merge_prepared(
             recovered_highlight_pixels,
             ghost_rejected_samples,
             frame_shifts: shifts,
+            frame_shifts_f32: shifts_f32,
         },
     })
 }
@@ -1266,6 +1595,9 @@ pub fn merge_raw_burst(
             quant_var,
             dx: 0,
             dy: 0,
+            qx: 0,
+            qy: 0,
+            use_subpixel: false,
         });
     }
 
@@ -1353,6 +1685,9 @@ pub fn merge_raw_burst_f32(
             quant_var: 1.0e-12,
             dx: 0,
             dy: 0,
+            qx: 0,
+            qy: 0,
+            use_subpixel: false,
         });
     }
 

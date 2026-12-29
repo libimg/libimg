@@ -15,6 +15,8 @@ pub mod dng_opcodes;
 pub mod formats;
 pub mod smartraw;
 pub mod unpack;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod xmp;
 
 pub use burst::{
     BurstFrame, BurstFrameF32, BurstMergeOptions, BurstMergeOutput, BurstMergeStats,
@@ -52,14 +54,17 @@ pub use dng_opcodes::{
     validate_opcode_list_header,
 };
 pub use formats::{
-    CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, RawBandExecutor,
-    RawBandTask, RawF32BandExecutor, RawF32BandTask, arw_to_dng, arw_to_dng_with_options,
-    cr2_to_dng, cr2_to_dng_with_options, cr3_to_dng, cr3_to_dng_with_options, decode_camera_raw,
-    decode_camera_raw_roi_source, decode_camera_raw_source, decode_camera_raw_source_with_bands,
+    CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, MAX_RAW_PREVIEWS,
+    RawBandExecutor, RawBandTask, RawF32BandExecutor, RawF32BandTask, RawPreview,
+    RawPreviewContainer, RawPreviewEntry, RawPreviewKind, RawPreviewSelection, arw_to_dng,
+    arw_to_dng_with_options, cr2_to_dng, cr2_to_dng_with_options, cr3_to_dng,
+    cr3_to_dng_with_options, decode_camera_raw, decode_camera_raw_roi_source,
+    decode_camera_raw_source, decode_camera_raw_source_with_bands,
     decode_camera_raw_source_with_simd, decode_camera_raw_with_simd, decode_cr3_frame_source,
-    erf_to_dng, erf_to_dng_with_options, has_non_tiff_camera_raw_magic, looks_like_camera_raw,
-    may_be_camera_raw_prefix, mos_to_dng, mos_to_dng_with_options, mrw_to_dng,
-    mrw_to_dng_with_options, nef_to_dng, nef_to_dng_with_options, orf_to_dng,
+    erf_to_dng, erf_to_dng_with_options, extract_raw_preview, extract_raw_preview_entry,
+    extract_raw_preview_with, has_non_tiff_camera_raw_magic, list_raw_previews,
+    looks_like_camera_raw, may_be_camera_raw_prefix, mos_to_dng, mos_to_dng_with_options,
+    mrw_to_dng, mrw_to_dng_with_options, nef_to_dng, nef_to_dng_with_options, orf_to_dng,
     orf_to_dng_with_options, pef_to_dng, pef_to_dng_with_options, preflight_camera_raw_prefix,
     preflight_camera_raw_source, raf_to_dng, raf_to_dng_with_options, raw_mosaic_to_dng,
     raw_to_dng_with_options, rw2_to_dng, rw2_to_dng_with_options, rwl_to_dng,
@@ -76,4 +81,10 @@ pub use unpack::{
     CfaChannel, RawMosaicBuffer, RawPackFormat, RawUnpackParams, XTransPattern, bayer_channel_at,
     bayer_phase_index, pack_raw_bayer, shift_bayer_pattern, unpack_raw_bayer, unpack_raw_xtrans,
     validate_bayer_pattern, validate_cfa_pattern,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use xmp::{
+    CrsMappingReport, MAX_CRS_CCT_KELVIN, MAX_CRS_TINT_ABS, MIN_CRS_CCT_KELVIN,
+    apply_crs_to_develop_params, cct_tint_to_xy, crs_to_develop_params, develop_params_to_crs,
+    xy_to_cct_tint,
 };

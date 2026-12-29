@@ -933,29 +933,21 @@ mod wgpu_smartraw {
             out_h.destroy();
         }
 
-        // Loud UnsupportedFeature (never silent CPU fallback) + tight ResourceBudget.
+        // XTransDirectional, XTransMarkesteijn, and DCP now build natively on GPU;
+        // non-identity lens_profile stays loud UnsupportedFeature (never silent CPU fallback).
         let p_xtm = DevelopParams {
             algorithm: DemosaicAlgorithm::XTransMarkesteijn,
             ..DevelopParams::default()
         };
-        assert!(matches!(
-            build_smartraw_gpu_graph(CfaPattern::XTrans6x6, None, &p_xtm),
-            Err(ImgError::UnsupportedFeature { .. })
-        ));
+        assert!(build_smartraw_gpu_graph(CfaPattern::XTrans6x6, None, &p_xtm).is_ok());
         let p_xtd = DevelopParams {
             algorithm: DemosaicAlgorithm::XTransDirectional,
             ..DevelopParams::default()
         };
-        assert!(matches!(
-            build_smartraw_gpu_graph(CfaPattern::XTrans6x6, None, &p_xtd),
-            Err(ImgError::UnsupportedFeature { .. })
-        ));
+        assert!(build_smartraw_gpu_graph(CfaPattern::XTrans6x6, None, &p_xtd).is_ok());
         let mut p_dcp = DevelopParams::default();
         p_dcp.smart_raw.dcp_profile = Some(Box::new(DngCameraProfile::default()));
-        assert!(matches!(
-            build_smartraw_gpu_graph(CfaPattern::Rggb, None, &p_dcp),
-            Err(ImgError::UnsupportedFeature { .. })
-        ));
+        assert!(build_smartraw_gpu_graph(CfaPattern::Rggb, None, &p_dcp).is_ok());
         let mut p_lcp = DevelopParams::default();
         let lcp = LensCorrectionProfile {
             radial_distortion: [0.05, 0.0, 0.0],

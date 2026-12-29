@@ -160,6 +160,15 @@ function isNonPixelProbeTestId(testId) {
 function isNonPixelProbeTrial(tr, payload = null) {
   if (!tr) return false;
   if (isNonPixelProbeTestId(tr.test_id)) return true;
+  // Legacy pre-ablation libimg-bench-ref limbmask_v1 rows only scanned the
+  // 15-30 KB sparse tile-tag table without evaluating pixels.
+  if (
+    tr.format_family === "mask" &&
+    tr.binary_id === "libimg-bench-ref" &&
+    tr.test_id === "t1.ci_fast_baseline_alpha_raw_masks"
+  ) {
+    return true;
+  }
   const nodes = payload?.testsBySha?.get(tr.test_spec_sha256)?.operation?.nodes;
   if (Array.isArray(nodes)) {
     return nodes.some((n) => {
@@ -1295,7 +1304,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
       frame,
       el("p", {
         className: "svg-note",
-        text: `Excludes ${fmtInt(excludedProbes)} non-pixel header/range-probe trial${excludedProbes === 1 ? "" : "s"} (e.g. range_coalesce) from pixel-throughput Pareto and means.`,
+        text: `Excludes ${fmtInt(excludedProbes)} non-pixel header/range-probe or tile-table-only trial${excludedProbes === 1 ? "" : "s"} (e.g. range_coalesce, legacy mask tag scans) from pixel-throughput Pareto and means.`,
       })
     );
   } else {
@@ -4320,12 +4329,17 @@ function renderColorParetoSvg(rows, preset) {
   lxMax += lxPad;
 
   const yVals = pts.map((p) => p.y);
-  let yMin = Math.min(...yVals);
+  const rawYMin = Math.min(...yVals);
+  const nonNegY = !preset.higherBetter && rawYMin >= 0;
+  let yMin = rawYMin;
   let yMax = Math.max(...yVals);
   if (yMax - yMin < 1e-6) { yMin -= 0.5; yMax += 0.5; }
   const yPad = (yMax - yMin) * 0.14;
   yMin -= yPad;
   yMax += yPad;
+  if (nonNegY && yMin < 0) {
+    yMin = 0;
+  }
 
   const xOf = (x) => padL + ((Math.log10(x) - lxMin) / (lxMax - lxMin)) * plotW;
   const yOf = (y) => padT + (1 - (y - yMin) / (yMax - yMin)) * plotH;

@@ -12,6 +12,8 @@ pub mod deflate;
 pub mod isobmff;
 pub mod meter;
 pub mod source;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tee;
 
 pub use coalesce::{ByteRange, CoalescedSpan, RangeCoalescer, read_vectored_coalesced};
 pub use cursor::{CycleGuard, SafeCursor};
@@ -19,3 +21,11 @@ pub use meter::{IoMeter, IoSnapshot};
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::FileSource;
 pub use source::{ByteSource, MemorySource, MeteredSource, SliceSource, StreamSource};
+#[cfg(not(target_arch = "wasm32"))]
+pub use tee::{
+    ByteSink, CapturedRange, ChunkObserver, DEFAULT_HEADER_RING_BYTES, DEFAULT_TEE_CHUNK_BYTES,
+    DEFAULT_TEE_IN_FLIGHT_CHUNKS, HeaderRing, MAX_HEADER_RING_BYTES, MAX_RANGE_TAPS,
+    MAX_TEE_CHUNK_BYTES, MAX_TEE_IN_FLIGHT_CHUNKS, MAX_TEE_SINKS, MIN_HEADER_RING_BYTES, MultiSink,
+    PrefixedReader, SinkFailure, TeeErrorPolicy, TeeFanout, TeeOptions, TeeReport, VecSink,
+    WriterSink,
+};

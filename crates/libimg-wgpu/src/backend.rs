@@ -20,14 +20,15 @@ use libimg_ops::{
 use serde::{Deserialize, Serialize};
 
 use crate::shaders::{
-    BAYER_AMAZE_WGSL, BAYER_DEMOSAIC_WGSL, BAYER_RCD_WGSL, CFA_DENOISE_WGSL,
-    CONVOLVE_H_DIRECT_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_DIRECT_WGSL, CONVOLVE_V_WGSL,
-    DEFRINGE_WGSL, GUIDED_HIGHLIGHT_WGSL, HIGHLIGHT_RECOVER_WGSL, HOT_PIXEL_WGSL, LTM_APPLY_WGSL,
-    LTM_BOX_H_WGSL, LTM_BOX_V_WGSL, LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL,
-    MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL, OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL,
-    RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL, RGBA_U8_TO_F32_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D,
-    XTRANS_DEMOSAIC_WGSL, specialize_pointwise_workgroup, validate_all_shaders,
-    validate_software_shaders,
+    BAYER_AMAZE_WGSL, BAYER_DEMOSAIC_WGSL, BAYER_RCD_WGSL, BURST_ALIGN_WGSL, BURST_MERGE_WGSL,
+    CFA_DENOISE_WGSL, CONVOLVE_H_DIRECT_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_DIRECT_WGSL,
+    CONVOLVE_V_WGSL, DCP_TRANSFORM_WGSL, DEFRINGE_WGSL, GUIDED_HIGHLIGHT_WGSL,
+    HIGHLIGHT_RECOVER_WGSL, HOT_PIXEL_WGSL, LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL,
+    LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL, MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL,
+    OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL, RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL,
+    RGBA_U8_TO_F32_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D, XTRANS_DEMOSAIC_WGSL,
+    XTRANS_DIRECTIONAL_WGSL, XTRANS_MARKESTEIJN_WGSL, specialize_pointwise_workgroup,
+    validate_all_shaders, validate_software_shaders,
 };
 
 static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
@@ -1027,11 +1028,26 @@ impl Default for GpuXTransPattern {
     }
 }
 
-/// Parameters for GPU SmartRAW 6x6 X-Trans IDW bilinear demosaicing (`BayerF32 -> RgbaF32`).
+/// 6×6 X-Trans demosaicing algorithm executed on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuXTransAlgorithm {
+    /// Single-pass inverse-distance-weighted bilinear interpolation (halo `5`).
+    #[default]
+    Bilinear,
+    /// Two-pass 4-direction gradient-weighted green + bounded color-ratio chroma (halo `10`).
+    Directional,
+    /// Multi-pass 3-stage Markesteijn-style AHD demosaicing with 3×3 median polish (halo `15`).
+    Markesteijn,
+}
+
+/// Parameters for GPU SmartRAW 6×6 X-Trans demosaicing (`BayerF32 -> RgbaF32`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GpuXTransDemosaicParams {
     #[serde(default)]
     pub pattern: GpuXTransPattern,
+    #[serde(default)]
+    pub algorithm: GpuXTransAlgorithm,
     /// Optional pre-demosaic `[R, G, B]` white-balance gains (all finite and `> 0.0`).
     pub wb_gains: [f32; 3],
 }
@@ -1040,13 +1056,215 @@ impl GpuXTransDemosaicParams {
     pub const fn new(pattern: GpuXTransPattern) -> Self {
         Self {
             pattern,
+            algorithm: GpuXTransAlgorithm::Bilinear,
             wb_gains: [1.0, 1.0, 1.0],
         }
+    }
+
+    #[must_use]
+    pub const fn with_algorithm(mut self, algorithm: GpuXTransAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
     }
 
     pub fn validate(&self) -> ImgResult<()> {
         self.pattern.validate()?;
         validate_wb_gains(self.wb_gains, "xtrans_demosaic")
+    }
+}
+
+/// Maximum HSV LUT entries (`hue_divs * sat_divs * val_divs`) accepted per GPU DCP table.
+pub const MAX_GPU_DCP_HSV_ENTRIES: u64 = 1_048_576;
+
+/// Maximum uniform 1D `ProfileToneCurve` LUT samples accepted by [`GpuDcpParams`].
+pub const MAX_GPU_DCP_TONE_CURVE_LEN: usize = 65_536;
+
+/// Value-axis encoding for GPU DCP `HueSatMap` and `LookTable` HSV LUTs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuHsvLutEncoding {
+    #[default]
+    Linear,
+    Srgb,
+}
+
+/// 2.5D (`val_divs == 1`) or 3D HSV LUT in DNG memory order (`val` outer, `hue`
+/// middle, `sat` inner; each entry `[hue_shift_deg, sat_scale, val_scale]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuHsvLut {
+    pub hue_divs: u32,
+    pub sat_divs: u32,
+    pub val_divs: u32,
+    #[serde(default)]
+    pub encoding: GpuHsvLutEncoding,
+    pub data: Vec<[f32; 3]>,
+}
+
+impl GpuHsvLut {
+    pub fn validate(&self) -> ImgResult<()> {
+        if self.hue_divs < 1 || self.sat_divs < 2 || self.val_divs < 1 {
+            return Err(ImgError::malformed(
+                "GPU DCP HSV LUT requires hue_divs >= 1, sat_divs >= 2, and val_divs >= 1",
+                None,
+            ));
+        }
+        let expected = u64::from(self.hue_divs)
+            .checked_mul(u64::from(self.sat_divs))
+            .and_then(|v| v.checked_mul(u64::from(self.val_divs)))
+            .ok_or_else(|| ImgError::overflow("gpu_dcp_hsv_entries", None, None))?;
+        if expected > MAX_GPU_DCP_HSV_ENTRIES {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                MAX_GPU_DCP_HSV_ENTRIES * 12,
+                expected.saturating_mul(12),
+            ));
+        }
+        if self.data.len() as u64 != expected {
+            return Err(ImgError::malformed_bounds(
+                "GPU DCP HSV LUT length mismatch",
+                None,
+                expected,
+                self.data.len() as u64,
+            ));
+        }
+        for &[dh, ss, vs] in &self.data {
+            if !dh.is_finite() || !ss.is_finite() || !vs.is_finite() || ss < 0.0 || vs < 0.0 {
+                return Err(ImgError::malformed(
+                    "GPU DCP HSV LUT entry must be finite with sat_scale >= 0 and val_scale >= 0",
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pre-resolved Adobe DNG Camera Profile (`DCP`) transform executed pointwise on
+/// the GPU (`RgbaF32 -> RgbaF32`, matching `libimg_raw::ResolvedDcpTransform`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuDcpParams {
+    /// Linear `WB-camera -> linear sRGB (D65)` matrix (used when no LUTs/curve are active).
+    pub cam_wb_to_srgb: [[f32; 3]; 3],
+    /// Linear `WB-camera -> ROMM/ProPhoto RGB (D50)` matrix (used when LUTs/curve are active).
+    pub cam_wb_to_prophoto: [[f32; 3]; 3],
+    /// Linear `ROMM/ProPhoto RGB (D50) -> linear sRGB (D65)` matrix.
+    pub prophoto_to_srgb: [[f32; 3]; 3],
+    /// Linear `2^baseline_exposure` gain (finite, `>= 0.0`).
+    pub exposure_gain: f32,
+    /// Dual-illuminant interpolation weight for `hue_sat_map_2` in `[0.0, 1.0]`.
+    pub illuminant2_weight: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_sat_map_1: Option<GpuHsvLut>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_sat_map_2: Option<GpuHsvLut>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_table: Option<GpuHsvLut>,
+    /// Optional uniformly spaced baked 1D `ProfileToneCurve` LUT over `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_curve_lut: Option<Vec<f32>>,
+    /// Clamp output linear sRGB channels to `[0.0, 1.0]` after the transform.
+    #[serde(default)]
+    pub clamp_output: bool,
+}
+
+impl GpuDcpParams {
+    #[inline]
+    pub const fn has_luts(&self) -> bool {
+        self.hue_sat_map_1.is_some()
+            || self.hue_sat_map_2.is_some()
+            || self.look_table.is_some()
+            || self.tone_curve_lut.is_some()
+    }
+
+    pub fn validate(&self) -> ImgResult<()> {
+        for m in [
+            &self.cam_wb_to_srgb,
+            &self.cam_wb_to_prophoto,
+            &self.prophoto_to_srgb,
+        ] {
+            libimg_ops::point::validate_color_matrix_3x3(m)?;
+        }
+        if !self.exposure_gain.is_finite() || self.exposure_gain < 0.0 {
+            return Err(ImgError::malformed(
+                "GPU DCP exposure_gain must be finite and >= 0.0",
+                None,
+            ));
+        }
+        if !self.illuminant2_weight.is_finite() || !(0.0..=1.0).contains(&self.illuminant2_weight) {
+            return Err(ImgError::malformed(
+                "GPU DCP illuminant2_weight must be finite and in [0.0, 1.0]",
+                None,
+            ));
+        }
+        if let Some(ref l) = self.hue_sat_map_1 {
+            l.validate()?;
+        }
+        if let Some(ref l) = self.hue_sat_map_2 {
+            l.validate()?;
+        }
+        if let (Some(m1), Some(m2)) = (&self.hue_sat_map_1, &self.hue_sat_map_2)
+            && (m1.hue_divs != m2.hue_divs
+                || m1.sat_divs != m2.sat_divs
+                || m1.val_divs != m2.val_divs
+                || m1.encoding != m2.encoding)
+        {
+            return Err(ImgError::malformed(
+                "GPU DCP hue_sat_map_1 and hue_sat_map_2 must share identical dimensions and encoding",
+                None,
+            ));
+        }
+        if let Some(ref l) = self.look_table {
+            l.validate()?;
+        }
+        if let Some(ref tc) = self.tone_curve_lut {
+            if !(2..=MAX_GPU_DCP_TONE_CURVE_LEN).contains(&tc.len()) {
+                return Err(ImgError::malformed_bounds(
+                    "GPU DCP tone_curve_lut length must be in 2..=65536",
+                    None,
+                    MAX_GPU_DCP_TONE_CURVE_LEN as u64,
+                    tc.len() as u64,
+                ));
+            }
+            if tc
+                .iter()
+                .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+            {
+                return Err(ImgError::malformed(
+                    "GPU DCP tone_curve_lut entries must be finite and in [0.0, 1.0]",
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn packed_lut_floats(&self) -> ImgResult<u64> {
+        let mut total = 0u64;
+        for lut in [&self.hue_sat_map_1, &self.hue_sat_map_2, &self.look_table]
+            .into_iter()
+            .flatten()
+        {
+            let f = (lut.data.len() as u64)
+                .checked_mul(3)
+                .ok_or_else(|| ImgError::overflow("gpu_dcp_lut_floats", None, None))?;
+            total = total
+                .checked_add(f)
+                .ok_or_else(|| ImgError::overflow("gpu_dcp_lut_floats", None, None))?;
+        }
+        if let Some(ref tc) = self.tone_curve_lut {
+            total = total
+                .checked_add(tc.len() as u64)
+                .ok_or_else(|| ImgError::overflow("gpu_dcp_lut_floats", None, None))?;
+        }
+        Ok(total.max(1))
+    }
+
+    fn packed_lut_bytes(&self) -> ImgResult<u64> {
+        let raw = self
+            .packed_lut_floats()?
+            .checked_mul(4)
+            .ok_or_else(|| ImgError::overflow("gpu_dcp_lut_bytes", None, None))?;
+        align_up_copy(raw.max(COPY_ALIGN))
     }
 }
 
@@ -1922,6 +2140,11 @@ pub struct WgpuBackend {
     bayer_amaze: OnceLock<CompiledPipeline>,
     guided_highlight: OnceLock<CompiledPipeline>,
     defringe: OnceLock<CompiledPipeline>,
+    xtrans_directional: OnceLock<CompiledPipeline>,
+    xtrans_markesteijn: OnceLock<CompiledPipeline>,
+    dcp_transform: OnceLock<CompiledPipeline>,
+    burst_align: OnceLock<CompiledPipeline>,
+    burst_merge: OnceLock<CompiledPipeline>,
     queue: wgpu::Queue,
     device: wgpu::Device,
     // Must stay last (struct fields drop in declaration order) so every pipeline, queue, and
@@ -2162,6 +2385,11 @@ impl WgpuBackend {
             bayer_amaze: OnceLock::new(),
             guided_highlight: OnceLock::new(),
             defringe: OnceLock::new(),
+            xtrans_directional: OnceLock::new(),
+            xtrans_markesteijn: OnceLock::new(),
+            dcp_transform: OnceLock::new(),
+            burst_align: OnceLock::new(),
+            burst_merge: OnceLock::new(),
             queue,
             device,
             device_lease,
@@ -2316,7 +2544,13 @@ impl WgpuBackend {
         if plan.max_mask_base_bytes > 0 {
             self.check_storage_limit(plan.max_mask_base_bytes)?;
         }
-        for sz in [scratch.a, scratch.b, scratch.c, scratch.ca] {
+        for sz in [
+            scratch.a,
+            scratch.b,
+            scratch.c,
+            scratch.ca,
+            scratch.max_aux_storage,
+        ] {
             if sz > 0 {
                 self.check_storage_limit(sz)?;
             }
@@ -2664,6 +2898,96 @@ impl WgpuBackend {
         })
     }
 
+    fn xtrans_directional_pipeline(&self) -> &CompiledPipeline {
+        self.xtrans_directional.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-xtrans-directional",
+                XTRANS_DIRECTIONAL_WGSL,
+                "xtrans_directional",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    fn xtrans_markesteijn_pipeline(&self) -> &CompiledPipeline {
+        self.xtrans_markesteijn.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-xtrans-markesteijn",
+                XTRANS_MARKESTEIJN_WGSL,
+                "xtrans_markesteijn",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                ],
+            )
+        })
+    }
+
+    fn dcp_transform_pipeline(&self) -> &CompiledPipeline {
+        self.dcp_transform.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-dcp-transform",
+                DCP_TRANSFORM_WGSL,
+                "dcp_transform",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    fn burst_align_pipeline(&self) -> &CompiledPipeline {
+        self.burst_align.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-burst-align",
+                BURST_ALIGN_WGSL,
+                "burst_align",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, true),
+                    bgl_storage(3, true),
+                    bgl_storage(4, false),
+                ],
+            )
+        })
+    }
+
+    fn burst_merge_pipeline(&self) -> &CompiledPipeline {
+        self.burst_merge.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-burst-merge",
+                BURST_MERGE_WGSL,
+                "burst_merge",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, true),
+                    bgl_storage(3, false),
+                    bgl_storage(4, false),
+                    bgl_storage(5, false),
+                    bgl_storage(6, false),
+                ],
+            )
+        })
+    }
+
     fn warm_ltm_pipelines(&self) {
         let _ = (
             self.ltm_prep_pipeline(),
@@ -2711,9 +3035,20 @@ impl WgpuBackend {
                 GpuGraphOp::CfaDenoise(_) => {
                     let _ = self.cfa_denoise_pipeline();
                 }
-                GpuGraphOp::XTransDemosaic(_) => {
-                    let _ = self.xtrans_demosaic_pipeline();
+                GpuGraphOp::DcpTransform(_) => {
+                    let _ = self.dcp_transform_pipeline();
                 }
+                GpuGraphOp::XTransDemosaic(p) => match p.algorithm {
+                    GpuXTransAlgorithm::Bilinear => {
+                        let _ = self.xtrans_demosaic_pipeline();
+                    }
+                    GpuXTransAlgorithm::Directional => {
+                        let _ = self.xtrans_directional_pipeline();
+                    }
+                    GpuXTransAlgorithm::Markesteijn => {
+                        let _ = self.xtrans_markesteijn_pipeline();
+                    }
+                },
                 GpuGraphOp::RawDenoise(_) => {
                     let _ = self.raw_denoise_pipeline();
                 }
@@ -5688,10 +6023,12 @@ pub enum GpuGraphOp {
     CfaDenoise(GpuCfaDenoiseParams),
     /// SmartRAW 2x2 Bayer CFA demosaic (`BayerF32 -> RgbaF32`).
     BayerDemosaic(GpuBayerDemosaicParams),
-    /// SmartRAW 6x6 X-Trans IDW bilinear CFA demosaic (`BayerF32 -> RgbaF32`).
+    /// SmartRAW 6×6 X-Trans CFA demosaic (`BayerF32 -> RgbaF32`).
     XTransDemosaic(GpuXTransDemosaicParams),
     /// SmartRAW highlight channel recovery (`RgbaF32 -> RgbaF32`).
     HighlightRecover(GpuHighlightRecoverParams),
+    /// SmartRAW resolved Adobe DNG Camera Profile (`DCP`) color transform (`RgbaF32 -> RgbaF32`).
+    DcpTransform(Box<GpuDcpParams>),
     /// SmartRAW radial lateral CA correction and purple/green defringing (`RgbaF32 -> RgbaF32`).
     Defringe(GpuDefringeParams),
     /// SmartRAW post-demosaic 5x5 edge-preserving luma/chroma denoise (`RgbaF32 -> RgbaF32`).
@@ -5860,6 +6197,10 @@ impl GpuGraph {
 
     pub fn highlight_recover(&mut self, params: GpuHighlightRecoverParams) -> &mut Self {
         self.push(GpuGraphOp::HighlightRecover(params))
+    }
+
+    pub fn dcp_transform(&mut self, params: GpuDcpParams) -> &mut Self {
+        self.push(GpuGraphOp::DcpTransform(Box::new(params)))
     }
 
     pub fn defringe(&mut self, params: GpuDefringeParams) -> &mut Self {
@@ -6229,18 +6570,44 @@ impl GpuGraph {
                     cur_fmt = GpuImageFormat::RgbaF32;
                     kernel_steps += steps;
                 }
+                GpuGraphOp::DcpTransform(p) => {
+                    require_graph_format(idx, "DcpTransform", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    let lut_bytes = p.packed_lut_bytes()?;
+                    budget.check_alloc_bytes(lut_bytes)?;
+                    scratch.max_aux_storage = scratch.max_aux_storage.max(lut_bytes);
+                    add_aux(&mut aux_bytes, lut_bytes)?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, DCP_UNIFORM_BYTES)?,
+                    )?;
+                    kernel_steps += 1;
+                }
                 GpuGraphOp::XTransDemosaic(p) => {
                     require_graph_format(idx, "XTransDemosaic", cur_fmt, GpuImageFormat::BayerF32)?;
                     p.validate()?;
                     let dst_bytes = checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?;
                     budget.check_alloc_bytes(dst_bytes)?;
-                    add_aux(
-                        &mut aux_bytes,
-                        chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 64)?,
-                    )?;
+                    let steps = match p.algorithm {
+                        GpuXTransAlgorithm::Bilinear => 1usize,
+                        GpuXTransAlgorithm::Directional => {
+                            scratch.a = scratch.a.max(dst_bytes);
+                            2
+                        }
+                        GpuXTransAlgorithm::Markesteijn => {
+                            scratch.a = scratch.a.max(dst_bytes);
+                            scratch.b = scratch.b.max(dst_bytes);
+                            10
+                        }
+                    };
+                    let per_pass = chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 64)?;
+                    let total_u = per_pass
+                        .checked_mul(steps as u64)
+                        .ok_or_else(|| ImgError::overflow("gpu_graph_xtrans_u", None, None))?;
+                    add_aux(&mut aux_bytes, total_u)?;
                     max_stage_bytes = max_stage_bytes.max(dst_bytes);
                     cur_fmt = GpuImageFormat::RgbaF32;
-                    kernel_steps += 1;
+                    kernel_steps += steps;
                 }
             }
         }
@@ -6350,6 +6717,11 @@ enum PreparedGraphOp {
         out_bytes: u64,
     },
     BayerMultiPass(Box<PreparedBayerMulti>),
+    XTransMultiPass(Box<PreparedXTransMulti>),
+    DcpTransform {
+        lut: TrackedGpuBuffer,
+        chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
+    },
     GuidedHighlight(Box<PreparedGuided>),
     Defringe(Box<PreparedDefringe>),
     SeparableConvolve {
@@ -6377,6 +6749,8 @@ impl PreparedGraphOp {
         match self {
             Self::Unary { chunk_uniforms, .. } => chunk_uniforms.len(),
             Self::BayerMultiPass(b) => b.pass_count(),
+            Self::XTransMultiPass(x) => x.pass_count(),
+            Self::DcpTransform { chunk_uniforms, .. } => chunk_uniforms.len(),
             Self::GuidedHighlight(g) => g.pass_count(),
             Self::Defringe(d) => d.pass_count(),
             Self::SeparableConvolve { chunk_uniforms, .. } => chunk_uniforms.len() * 2,
@@ -8264,25 +8638,46 @@ impl WgpuBackend {
                         });
                     }
                 }
+                GpuGraphOp::DcpTransform(params) => {
+                    let (lut, chunk_uniforms) =
+                        self.prepare_dcp_transform(ledger, (cur_w, cur_h), params, budget)?;
+                    out.push(PreparedGraphOp::DcpTransform {
+                        lut,
+                        chunk_uniforms,
+                    });
+                }
                 GpuGraphOp::XTransDemosaic(params) => {
                     let shifted = GpuXTransDemosaicParams {
                         pattern: params.pattern.shifted(tctx.origin_x, tctx.origin_y),
+                        algorithm: params.algorithm,
                         wb_gains: params.wb_gains,
                     };
-                    let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
-                    let chunk_uniforms = self.upload_chunk_uniforms(
-                        ledger,
-                        "libimg-graph-xtrans-u",
-                        &chunks,
-                        budget,
-                        |ox, oy| encode_xtrans_uniform(&shifted, cur_w, cur_h, ox, oy),
-                    )?;
-                    out.push(PreparedGraphOp::Unary {
-                        kind: UnaryKind::XTransDemosaic,
-                        chunk_uniforms,
-                        resets_mask_base: true,
-                        out_bytes: checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?,
-                    });
+                    let out_bytes = checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?;
+                    if shifted.algorithm == GpuXTransAlgorithm::Bilinear {
+                        let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
+                        let chunk_uniforms = self.upload_chunk_uniforms(
+                            ledger,
+                            "libimg-graph-xtrans-u",
+                            &chunks,
+                            budget,
+                            |ox, oy| encode_xtrans_uniform(&shifted, (cur_w, cur_h, 0), ox, oy),
+                        )?;
+                        out.push(PreparedGraphOp::Unary {
+                            kind: UnaryKind::XTransDemosaic,
+                            chunk_uniforms,
+                            resets_mask_base: true,
+                            out_bytes,
+                        });
+                    } else {
+                        let mp = self.prepare_xtrans_multi(
+                            ledger,
+                            (cur_w, cur_h),
+                            &shifted,
+                            out_bytes,
+                            budget,
+                        )?;
+                        out.push(PreparedGraphOp::XTransMultiPass(Box::new(mp)));
+                    }
                 }
                 GpuGraphOp::Mipmap2x2 => {
                     let (dw, dh) = next_mip_dims(cur_w, cur_h);
@@ -8502,6 +8897,36 @@ impl WgpuBackend {
                     cur_bytes = mp.out_bytes;
                     cur_is_rgba = true;
                     mask_base_ready = false;
+                }
+                PreparedGraphOp::XTransMultiPass(mp) => {
+                    let dst_slot = next_slot(cur);
+                    self.dispatch_xtrans_multi(
+                        encoder,
+                        ledger,
+                        (resolve(cur)?, resolve(dst_slot)?),
+                        bufs.scratch,
+                        mp,
+                        ts_cursor,
+                    )?;
+                    cur = dst_slot;
+                    cur_bytes = mp.out_bytes;
+                    cur_is_rgba = true;
+                    mask_base_ready = false;
+                }
+                PreparedGraphOp::DcpTransform {
+                    lut,
+                    chunk_uniforms,
+                } => {
+                    let dst_slot = next_slot(cur);
+                    self.dispatch_convolve_chunks(
+                        encoder,
+                        ledger,
+                        (self.dcp_transform_pipeline(), "libimg-graph-dcp"),
+                        (resolve(cur)?, resolve(dst_slot)?, &lut.buffer),
+                        chunk_uniforms,
+                        ts_cursor,
+                    );
+                    cur = dst_slot;
                 }
                 PreparedGraphOp::GuidedHighlight(guided) => {
                     let dst_slot = next_slot(cur);
@@ -9002,6 +9427,7 @@ fn has_mask_before_reset(ops: &[PreparedGraphOp]) -> bool {
                 ..
             }
             | PreparedGraphOp::BayerMultiPass(_)
+            | PreparedGraphOp::XTransMultiPass(_)
             | PreparedGraphOp::Resample { .. } => return false,
             _ => {}
         }
@@ -9399,13 +9825,13 @@ fn encode_cfa_denoise_uniform(
 
 fn encode_xtrans_uniform(
     params: &GpuXTransDemosaicParams,
-    width: u32,
-    height: u32,
+    dims_pass: (u32, u32, u32),
     ox: u32,
     oy: u32,
 ) -> [u8; 64] {
+    let (width, height, pass) = dims_pass;
     let mut buf = [0u8; 64];
-    write_vec4_u32(&mut buf, 0, [width, height, 0, 0]);
+    write_vec4_u32(&mut buf, 0, [width, height, pass, 0]);
     write_vec4_u32(&mut buf, 16, [ox, oy, 0, 0]);
     write_vec4_f32(
         &mut buf,
@@ -9703,6 +10129,7 @@ struct GraphScratchSpec {
     b: u64,
     c: u64,
     ca: u64,
+    max_aux_storage: u64,
     per_exec_aux: u64,
 }
 
@@ -9716,7 +10143,11 @@ impl GraphScratchSpec {
     }
 
     fn max_single(self) -> u64 {
-        self.a.max(self.b).max(self.c).max(self.ca)
+        self.a
+            .max(self.b)
+            .max(self.c)
+            .max(self.ca)
+            .max(self.max_aux_storage)
     }
 }
 
@@ -10098,7 +10529,10 @@ fn max_padded_dim(full: u32, inner: u32, halo: u32) -> u32 {
 
 fn op_halo_radius(op: &GpuGraphOp, width: u32, height: u32) -> ImgResult<u32> {
     match op {
-        GpuGraphOp::OpChain(_) | GpuGraphOp::ToneMap(_) | GpuGraphOp::ToneMapRolloff(_) => Ok(0),
+        GpuGraphOp::OpChain(_)
+        | GpuGraphOp::DcpTransform(_)
+        | GpuGraphOp::ToneMap(_)
+        | GpuGraphOp::ToneMapRolloff(_) => Ok(0),
         GpuGraphOp::LocalToneMap(p) => {
             if p.is_local_noop() {
                 Ok(0)
@@ -10131,8 +10565,12 @@ fn op_halo_radius(op: &GpuGraphOp, width: u32, height: u32) -> ImgResult<u32> {
             GpuBayerAlgorithm::Rcd => 6,
             GpuBayerAlgorithm::Amaze | GpuBayerAlgorithm::DualRcdAmaze => 10,
         }),
-        // Covers the 5x5 primary IDW window and the ±5 sparse/non-finite fallback.
-        GpuGraphOp::XTransDemosaic(_) => Ok(5),
+        // Bilinear: ±5 fallback; Directional: ±5 green + ±5 chroma; Markesteijn: 15-px 3-pass halo.
+        GpuGraphOp::XTransDemosaic(p) => Ok(match p.algorithm {
+            GpuXTransAlgorithm::Bilinear => 5,
+            GpuXTransAlgorithm::Directional => 10,
+            GpuXTransAlgorithm::Markesteijn => 15,
+        }),
         GpuGraphOp::HighlightRecover(p) => Ok(if p.strength == 0.0 {
             0
         } else {
@@ -10284,6 +10722,10 @@ fn inspect_tileable_graph(graph: &GpuGraph, width: u32, height: u32) -> ImgResul
             }
             GpuGraphOp::OpChain(p) => {
                 require_graph_format(idx, "OpChain", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+            }
+            GpuGraphOp::DcpTransform(p) => {
+                require_graph_format(idx, "DcpTransform", cur_fmt, GpuImageFormat::RgbaF32)?;
                 p.validate()?;
             }
             GpuGraphOp::ToneMap(p) => {
@@ -11980,6 +12422,1857 @@ impl WgpuBackend {
     }
 }
 
+const DCP_UNIFORM_BYTES: u64 = 192;
+const BURST_ALIGN_UNIFORM_BYTES: u64 = 128;
+const BURST_MERGE_UNIFORM_BYTES: u64 = 240;
+const BURST_STATS_BYTES: u64 = 16;
+const BURST_MAX_SAMPLE: f64 = 1.0e12;
+const BURST_CLIP_FEATHER_FRAC: f64 = 0.08;
+const BURST_MIN_ALIGN_PAIRS: u64 = 16;
+const BURST_ALIGN_TARGET_GRID: u32 = 64;
+const BURST_ALIGN_SCORE_SCALE: f64 = 1_000_000.0;
+const BURST_SUBPIXEL_IMPROVE_EPS: f64 = 1.0e-6;
+const BURST_MAX_ALIGN_CANDS: usize = 625;
+const BURST_MAX_INNER_EDGE: u32 = 4096;
+
+/// Maximum input frames accepted by [`WgpuBackend::merge_burst_f32`].
+pub const MAX_GPU_BURST_FRAMES: usize = 64;
+/// Maximum absolute `exposure_ev` (stops) accepted per GPU burst frame.
+pub const MAX_GPU_BURST_EV_ABS: f32 = 16.0;
+/// Maximum global alignment search radius (pixels) for GPU burst merge.
+pub const MAX_GPU_BURST_ALIGN_RADIUS: u32 = 24;
+/// Maximum spatial block edge (pixels) for GPU burst ghost scoring.
+pub const MAX_GPU_BURST_BLOCK_SIZE: u32 = 64;
+
+struct PreparedXTransMulti {
+    algorithm: GpuXTransAlgorithm,
+    passes: Vec<ChunkUniforms>,
+    out_bytes: u64,
+}
+
+impl PreparedXTransMulti {
+    fn pass_count(&self) -> usize {
+        self.passes.iter().map(Vec::len).sum()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DcpLutLayout {
+    hsm1: [u32; 4],
+    hsm2: [u32; 4],
+    look: [u32; 4],
+    tc_off: u32,
+    tc_len: u32,
+    flags: u32,
+}
+
+fn encode_dcp_uniform(
+    params: &GpuDcpParams,
+    layout: DcpLutLayout,
+    dims: (u32, u32),
+    ox: u32,
+    oy: u32,
+) -> [u8; 192] {
+    let mut buf = [0u8; 192];
+    write_vec4_u32(&mut buf, 0, [dims.0, dims.1, layout.flags, layout.tc_len]);
+    write_vec4_u32(&mut buf, 16, [ox, oy, layout.tc_off, 0]);
+    write_vec4_f32(
+        &mut buf,
+        32,
+        [params.exposure_gain, params.illuminant2_weight, 0.0, 0.0],
+    );
+    let m_in = if params.has_luts() {
+        &params.cam_wb_to_prophoto
+    } else {
+        &params.cam_wb_to_srgb
+    };
+    for (r, row) in m_in.iter().enumerate() {
+        write_vec4_f32(&mut buf, 48 + r * 16, [row[0], row[1], row[2], 0.0]);
+    }
+    for (r, row) in params.prophoto_to_srgb.iter().enumerate() {
+        write_vec4_f32(&mut buf, 96 + r * 16, [row[0], row[1], row[2], 0.0]);
+    }
+    write_vec4_u32(&mut buf, 144, layout.hsm1);
+    write_vec4_u32(&mut buf, 160, layout.hsm2);
+    write_vec4_u32(&mut buf, 176, layout.look);
+    buf
+}
+
+fn write_vec4_i32(dst: &mut [u8], offset: usize, v: [i32; 4]) {
+    write_vec4_u32(
+        dst,
+        offset,
+        [v[0] as u32, v[1] as u32, v[2] as u32, v[3] as u32],
+    );
+}
+
+/// One pre-linearized, pre-white-balance `f32` CFA frame for GPU Burst HDR merge.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuBurstFrameF32<'a> {
+    /// Row-major `f32` CFA samples (`width * height`).
+    pub samples: &'a [f32],
+    /// Relative exposure in EV stops (`[-16.0, 16.0]`).
+    pub exposure_ev: f32,
+    /// Sensor saturation level in the frame's linear units (`(0.0, 1.0e12]`).
+    pub clip_level: f32,
+    /// Normalized quantization variance floor in `[0.0, 1.0]` (default `1.0e-12`).
+    pub quant_var: f32,
+}
+
+impl<'a> GpuBurstFrameF32<'a> {
+    #[must_use]
+    pub const fn new(samples: &'a [f32], exposure_ev: f32) -> Self {
+        Self {
+            samples,
+            exposure_ev,
+            clip_level: 1.0,
+            quant_var: 1.0e-12,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_clip_level(mut self, clip_level: f32) -> Self {
+        self.clip_level = clip_level;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_quant_var(mut self, quant_var: f32) -> Self {
+        self.quant_var = quant_var;
+        self
+    }
+}
+
+/// Configuration for [`WgpuBackend::merge_burst_f32`] and
+/// [`WgpuBackend::merge_burst_f32_tiled`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuBurstOptions {
+    pub reference_index: usize,
+    pub clip_threshold: f32,
+    pub ghost_rejection: f32,
+    pub read_noise: f32,
+    pub shot_noise: f32,
+    pub block_size: u32,
+    pub max_align_shift: u32,
+    pub subpixel_align: bool,
+}
+
+impl Default for GpuBurstOptions {
+    fn default() -> Self {
+        Self {
+            reference_index: 0,
+            clip_threshold: 0.98,
+            ghost_rejection: 1.0,
+            read_noise: 0.005,
+            shot_noise: 0.001,
+            block_size: 8,
+            max_align_shift: 0,
+            subpixel_align: false,
+        }
+    }
+}
+
+impl GpuBurstOptions {
+    pub fn validate(&self) -> ImgResult<()> {
+        if !self.clip_threshold.is_finite()
+            || self.clip_threshold <= 0.0
+            || self.clip_threshold > 1.0
+        {
+            return Err(ImgError::malformed(
+                "GPU burst clip_threshold must be finite and in (0.0, 1.0]",
+                None,
+            ));
+        }
+        if !self.ghost_rejection.is_finite() || !(0.0..=4.0).contains(&self.ghost_rejection) {
+            return Err(ImgError::malformed(
+                "GPU burst ghost_rejection must be finite and in [0.0, 4.0]",
+                None,
+            ));
+        }
+        for (name, v) in [
+            ("read_noise", self.read_noise),
+            ("shot_noise", self.shot_noise),
+        ] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(ImgError::malformed(
+                    format!("GPU burst {name} must be finite and in [0.0, 1.0]"),
+                    None,
+                ));
+            }
+        }
+        if !(1..=MAX_GPU_BURST_BLOCK_SIZE).contains(&self.block_size) {
+            return Err(ImgError::malformed_bounds(
+                "GPU burst block_size must be in 1..=64",
+                None,
+                u64::from(MAX_GPU_BURST_BLOCK_SIZE),
+                u64::from(self.block_size),
+            ));
+        }
+        if self.max_align_shift > MAX_GPU_BURST_ALIGN_RADIUS {
+            return Err(ImgError::malformed_bounds(
+                "GPU burst max_align_shift exceeds maximum radius",
+                None,
+                u64::from(MAX_GPU_BURST_ALIGN_RADIUS),
+                u64::from(self.max_align_shift),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Summary counters returned by GPU Burst HDR align+merge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuBurstStats {
+    pub frame_count: usize,
+    pub reference_index: usize,
+    pub reference_ev: f32,
+    pub max_scene_value: f32,
+    pub clipped_ref_pixels: u64,
+    pub recovered_highlight_pixels: u64,
+    pub ghost_rejected_samples: u64,
+    pub frame_shifts: Vec<(i32, i32)>,
+    pub frame_shifts_f32: Vec<(f32, f32)>,
+    pub tiles_x: u32,
+    pub tiles_y: u32,
+}
+
+/// Merged scene-referred linear `f32` CFA mosaic and telemetry from GPU Burst HDR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuBurstOutput {
+    pub width: u32,
+    pub height: u32,
+    pub samples: Vec<f32>,
+    pub stats: GpuBurstStats,
+    pub telemetry: GpuStageTelemetry,
+}
+
+#[derive(Clone, Copy)]
+struct GpuBurstFrameMeta {
+    clip: f32,
+    inv_clip: f32,
+    gain: f32,
+    inv_gain: f32,
+    sigma_scale: f32,
+    gain_over_clip: f32,
+    quant_var: f32,
+    qx: i32,
+    qy: i32,
+    dx: i32,
+    dy: i32,
+    use_subpixel: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GpuBurstTilePlan {
+    iw: u32,
+    ih: u32,
+    tx: u32,
+    ty: u32,
+    max_alt_px: usize,
+    ref_bytes: u64,
+    alt_bytes: u64,
+    blk_bytes: u64,
+    acc_bytes: u64,
+    out_bytes: u64,
+    rb_bytes: u64,
+    cand_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct GpuBurstSpec {
+    w: u32,
+    h: u32,
+    is_xtrans: bool,
+    xtrans_bits: [u32; 4],
+    use_blocks: bool,
+    do_align: bool,
+    bs: u32,
+    fbw: u32,
+    fbh: u32,
+    shift_halo: u32,
+    t_lo: f32,
+    t_hi: f32,
+    ghost: f32,
+    read_var: f32,
+    shot_k: f32,
+    edges: [f32; 6],
+}
+
+struct GpuBurstBufs {
+    ref_buf: TrackedGpuBuffer,
+    alt_buf: TrackedGpuBuffer,
+    blk_buf: TrackedGpuBuffer,
+    acc_buf: TrackedGpuBuffer,
+    out_buf: TrackedGpuBuffer,
+    stats_buf: TrackedGpuBuffer,
+    rb_buf: TrackedGpuBuffer,
+    merge_u_a: TrackedGpuBuffer,
+    merge_u_b: TrackedGpuBuffer,
+    align_u: Option<TrackedGpuBuffer>,
+    cands_buf: Option<TrackedGpuBuffer>,
+    scores_buf: Option<TrackedGpuBuffer>,
+}
+
+fn clamp_f64_to_f32(v: f64, lo: f64, hi: f64) -> f32 {
+    if !v.is_finite() {
+        if v.is_sign_positive() {
+            hi as f32
+        } else {
+            lo as f32
+        }
+    } else {
+        v.clamp(lo, hi) as f32
+    }
+}
+
+fn copy_rect_f32<'a>(
+    src: &'a [f32],
+    full_w: u32,
+    full_h: u32,
+    rect: GpuTileRect,
+    scratch: &'a mut [f32],
+) -> &'a [f32] {
+    if rect.x == 0 && rect.y == 0 && rect.width == full_w && rect.height == full_h {
+        return src;
+    }
+    let rw = rect.width as usize;
+    let rh = rect.height as usize;
+    let fw = full_w as usize;
+    let rx = rect.x as usize;
+    let ry = rect.y as usize;
+    let dst = &mut scratch[..rw * rh];
+    for r in 0..rh {
+        let s_off = (ry + r) * fw + rx;
+        dst[r * rw..(r + 1) * rw].copy_from_slice(&src[s_off..s_off + rw]);
+    }
+    dst
+}
+
+fn expand_rect(rect: GpuTileRect, halo: u32, full_w: u32, full_h: u32) -> GpuTileRect {
+    let x0 = rect.x.saturating_sub(halo);
+    let y0 = rect.y.saturating_sub(halo);
+    let x1 = rect
+        .x
+        .saturating_add(rect.width)
+        .saturating_add(halo)
+        .min(full_w);
+    let y1 = rect
+        .y
+        .saturating_add(rect.height)
+        .saturating_add(halo)
+        .min(full_h);
+    GpuTileRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BurstMergeTileGeom {
+    inner: GpuTileRect,
+    ref_rect: GpuTileRect,
+    alt_rect: GpuTileRect,
+    blk_lo_x: u32,
+    blk_lo_y: u32,
+    blk_tw: u32,
+    blk_th: u32,
+}
+
+fn encode_burst_merge_uniform(
+    spec: &GpuBurstSpec,
+    tg: &BurstMergeTileGeom,
+    rf: &GpuBurstFrameMeta,
+    alt: &GpuBurstFrameMeta,
+    mode: u32,
+    single_frame: bool,
+) -> [u8; 240] {
+    let flags = u32::from(spec.is_xtrans)
+        | (u32::from(spec.use_blocks) << 1)
+        | (u32::from(alt.use_subpixel) << 2)
+        | (u32::from(single_frame) << 3);
+    let e_clip_ref = clamp_f64_to_f32(
+        f64::from(spec.t_hi) * f64::from(rf.clip),
+        0.0,
+        BURST_MAX_SAMPLE,
+    );
+    let mut buf = [0u8; 240];
+    write_vec4_u32(&mut buf, 0, [spec.w, spec.h, mode, flags]);
+    write_vec4_u32(
+        &mut buf,
+        16,
+        [tg.inner.x, tg.inner.y, tg.inner.width, tg.inner.height],
+    );
+    write_vec4_u32(
+        &mut buf,
+        32,
+        [
+            tg.ref_rect.x,
+            tg.ref_rect.y,
+            tg.ref_rect.width,
+            tg.ref_rect.height,
+        ],
+    );
+    write_vec4_u32(
+        &mut buf,
+        48,
+        [
+            tg.alt_rect.x,
+            tg.alt_rect.y,
+            tg.alt_rect.width,
+            tg.alt_rect.height,
+        ],
+    );
+    write_vec4_u32(&mut buf, 64, [spec.bs, spec.fbw, spec.fbh, tg.blk_lo_x]);
+    write_vec4_u32(&mut buf, 80, [tg.blk_lo_y, tg.blk_tw, tg.blk_th, 0]);
+    write_vec4_u32(&mut buf, 96, [0, 0, 0, 0]);
+    write_vec4_i32(&mut buf, 112, [alt.qx, alt.qy, alt.dx, alt.dy]);
+    write_vec4_f32(
+        &mut buf,
+        128,
+        [rf.clip, rf.inv_clip, rf.quant_var, e_clip_ref],
+    );
+    write_vec4_f32(
+        &mut buf,
+        144,
+        [alt.clip, alt.inv_clip, alt.gain, alt.inv_gain],
+    );
+    write_vec4_f32(
+        &mut buf,
+        160,
+        [
+            alt.sigma_scale,
+            alt.quant_var,
+            alt.gain_over_clip,
+            rf.sigma_scale,
+        ],
+    );
+    write_vec4_f32(
+        &mut buf,
+        176,
+        [spec.t_lo, spec.t_hi, spec.ghost, spec.read_var],
+    );
+    write_vec4_f32(
+        &mut buf,
+        192,
+        [spec.shot_k, spec.edges[0], spec.edges[1], spec.edges[2]],
+    );
+    write_vec4_f32(
+        &mut buf,
+        208,
+        [spec.edges[3], spec.edges[4], spec.edges[5], 0.0],
+    );
+    write_vec4_u32(&mut buf, 224, spec.xtrans_bits);
+    buf
+}
+
+impl WgpuBackend {
+    fn prepare_xtrans_multi(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuXTransDemosaicParams,
+        out_bytes: u64,
+        budget: &ResourceBudget,
+    ) -> ImgResult<PreparedXTransMulti> {
+        let (w, h) = dims;
+        let chunks = self.dispatch_2d_chunks(w, h);
+        let n_passes = match params.algorithm {
+            GpuXTransAlgorithm::Bilinear => 0u32,
+            GpuXTransAlgorithm::Directional => 2u32,
+            GpuXTransAlgorithm::Markesteijn => 10u32,
+        };
+        let mut passes = Vec::with_capacity(n_passes as usize);
+        for pass in 0..n_passes {
+            passes.push(self.upload_chunk_uniforms(
+                ledger,
+                "libimg-xtrans-mp-u",
+                &chunks,
+                budget,
+                |ox, oy| encode_xtrans_uniform(params, (w, h, pass), ox, oy),
+            )?);
+        }
+        Ok(PreparedXTransMulti {
+            algorithm: params.algorithm,
+            passes,
+            out_bytes,
+        })
+    }
+
+    fn dispatch_xtrans_multi<'q>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ledger: &Arc<GpuVramLedger>,
+        io: (&wgpu::Buffer, &wgpu::Buffer),
+        scratch: GraphScratchRefs<'_>,
+        mp: &PreparedXTransMulti,
+        ts_cursor: &mut TimestampCursor<'q>,
+    ) -> ImgResult<()> {
+        let (src_cfa, dst) = io;
+        let sa = scratch.a.ok_or_else(|| {
+            ImgError::malformed("internal GpuGraph missing X-Trans scratch_a", None)
+        })?;
+        match mp.algorithm {
+            GpuXTransAlgorithm::Directional => {
+                let pipe = (
+                    self.xtrans_directional_pipeline(),
+                    "libimg-graph-xtrans-dir",
+                );
+                self.dispatch_convolve_chunks(
+                    encoder,
+                    ledger,
+                    pipe,
+                    (src_cfa, sa, dst),
+                    &mp.passes[0],
+                    ts_cursor,
+                );
+                self.dispatch_convolve_chunks(
+                    encoder,
+                    ledger,
+                    pipe,
+                    (src_cfa, dst, sa),
+                    &mp.passes[1],
+                    ts_cursor,
+                );
+            }
+            GpuXTransAlgorithm::Markesteijn => {
+                let sb = scratch.b.ok_or_else(|| {
+                    ImgError::malformed("internal GpuGraph missing X-Trans scratch_b", None)
+                })?;
+                let pipe = (self.xtrans_markesteijn_pipeline(), "libimg-graph-xtrans-mk");
+                let schedule: [(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer); 10] = [
+                    (sa, sb, sb),   // 0: 1a g_dir
+                    (sb, sa, sa),   // 1: 1a e_dir
+                    (dst, sa, sb),  // 2: 1b vote -> dst.y
+                    (sa, dst, dst), // 3: 1c chroma -> sa
+                    (dst, sa, sa),  // 4: 2a g_dir -> dst (sa.y kept for fallback)
+                    (sb, sa, dst),  // 5: 2a e_dir -> sb
+                    (sa, dst, sb),  // 6: 2b vote -> sa.y (fallback own sa.y)
+                    (sb, sa, sa),   // 7: 2c chroma -> sb
+                    (sa, sb, sb),   // 8: 3a green polish -> sa (dr, db, g_new)
+                    (dst, sa, sb),  // 9: 3b 3x3 median -> dst
+                ];
+                for (i, (out_b, a0, a1)) in schedule.into_iter().enumerate() {
+                    self.dispatch_resample_chunks(
+                        encoder,
+                        ledger,
+                        pipe,
+                        (src_cfa, out_b, a0, a1),
+                        &mp.passes[i],
+                        ts_cursor,
+                    );
+                }
+            }
+            GpuXTransAlgorithm::Bilinear => {
+                return Err(ImgError::malformed(
+                    "internal GpuGraph unexpected Bilinear in XTransMultiPass",
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_dcp_transform(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuDcpParams,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(TrackedGpuBuffer, ChunkUniforms)> {
+        let total_floats = params.packed_lut_floats()?;
+        let lut_bytes = params.packed_lut_bytes()?;
+        budget.check_alloc_bytes(lut_bytes)?;
+        let cap = usize::try_from(total_floats)
+            .map_err(|_| ImgError::overflow("gpu_dcp_lut_usize", Some(total_floats), None))?;
+        let mut packed = Vec::<f32>::new();
+        packed.try_reserve_exact(cap).map_err(|_| {
+            ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, lut_bytes)
+        })?;
+        let push_lut = |opt: &Option<GpuHsvLut>, dst: &mut Vec<f32>| -> ImgResult<[u32; 4]> {
+            let Some(lut) = opt else {
+                return Ok([0, 0, 0, 0]);
+            };
+            let off = u32::try_from(dst.len())
+                .map_err(|_| ImgError::overflow("gpu_dcp_lut_off", None, None))?;
+            for &[a, b, c] in &lut.data {
+                dst.push(a);
+                dst.push(b);
+                dst.push(c);
+            }
+            Ok([lut.hue_divs, lut.sat_divs, lut.val_divs, off])
+        };
+        let hsm1 = push_lut(&params.hue_sat_map_1, &mut packed)?;
+        let hsm2 = push_lut(&params.hue_sat_map_2, &mut packed)?;
+        let look = push_lut(&params.look_table, &mut packed)?;
+        let (tc_off, tc_len) = if let Some(ref tc) = params.tone_curve_lut {
+            let off = u32::try_from(packed.len())
+                .map_err(|_| ImgError::overflow("gpu_dcp_tc_off", None, None))?;
+            packed.extend_from_slice(tc);
+            (off, tc.len() as u32)
+        } else {
+            (0, 0)
+        };
+        if packed.is_empty() {
+            packed.push(0.0);
+        }
+        let is_srgb = |l: &Option<GpuHsvLut>| {
+            u32::from(
+                l.as_ref()
+                    .is_some_and(|x| x.encoding == GpuHsvLutEncoding::Srgb),
+            )
+        };
+        let flags = u32::from(params.has_luts())
+            | (u32::from(params.clamp_output) << 1)
+            | (is_srgb(&params.hue_sat_map_1) << 2)
+            | (is_srgb(&params.hue_sat_map_2) << 3)
+            | (is_srgb(&params.look_table) << 4);
+        let layout = DcpLutLayout {
+            hsm1,
+            hsm2,
+            look,
+            tc_off,
+            tc_len,
+            flags,
+        };
+        let lut_buf = self.upload_storage_bytes(
+            ledger,
+            "libimg-graph-dcp-lut",
+            bytemuck::cast_slice(&packed),
+            wgpu::BufferUsages::empty(),
+            budget,
+        )?;
+        drop(packed);
+        let chunks = self.dispatch_2d_chunks(dims.0, dims.1);
+        let chunk_uniforms =
+            self.upload_chunk_uniforms(ledger, "libimg-graph-dcp-u", &chunks, budget, |ox, oy| {
+                encode_dcp_uniform(params, layout, dims, ox, oy)
+            })?;
+        Ok((lut_buf, chunk_uniforms))
+    }
+
+    fn eval_burst_tile(
+        &self,
+        spec: &GpuBurstSpec,
+        inner: (u32, u32),
+        padded_cap: u32,
+        vram_cap: u64,
+        host_live_cap: u64,
+        single_frame: bool,
+    ) -> ImgResult<GpuBurstTilePlan> {
+        let iw = inner.0.min(spec.w).max(1);
+        let ih = inner.1.min(spec.h).max(1);
+        let (max_btw, max_bth, max_rw, max_rh) = if spec.use_blocks {
+            let btw = ((iw - 1) / spec.bs + 4).min(spec.fbw);
+            let bth = ((ih - 1) / spec.bs + 4).min(spec.fbh);
+            (
+                btw,
+                bth,
+                btw.saturating_mul(spec.bs).min(spec.w),
+                bth.saturating_mul(spec.bs).min(spec.h),
+            )
+        } else {
+            (1, 1, iw, ih)
+        };
+        let halo2 = spec.shift_halo.saturating_mul(2);
+        let max_aw = if single_frame {
+            1
+        } else {
+            max_rw.saturating_add(halo2).min(spec.w)
+        };
+        let max_ah = if single_frame {
+            1
+        } else {
+            max_rh.saturating_add(halo2).min(spec.h)
+        };
+        if max_rw > padded_cap || max_rh > padded_cap || max_aw > padded_cap || max_ah > padded_cap
+        {
+            return Err(ImgError::malformed_bounds(
+                "GPU burst padded tile exceeds max_padded_edge",
+                None,
+                u64::from(padded_cap),
+                u64::from(max_rw.max(max_rh).max(max_aw).max(max_ah)),
+            ));
+        }
+        let in_px = u64::from(iw) * u64::from(ih);
+        let ref_px = u64::from(max_rw) * u64::from(max_rh);
+        let alt_px = u64::from(max_aw) * u64::from(max_ah);
+        let blk_px = u64::from(max_btw) * u64::from(max_bth);
+        let ref_bytes = align_up_copy(
+            ref_px
+                .checked_mul(4)
+                .ok_or_else(|| ImgError::overflow("gpu_burst_ref_bytes", None, None))?
+                .max(COPY_ALIGN),
+        )?;
+        let alt_bytes = align_up_copy(
+            alt_px
+                .checked_mul(4)
+                .ok_or_else(|| ImgError::overflow("gpu_burst_alt_bytes", None, None))?
+                .max(COPY_ALIGN),
+        )?;
+        let blk_bytes = align_up_copy(
+            blk_px
+                .checked_mul(8)
+                .ok_or_else(|| ImgError::overflow("gpu_burst_blk_bytes", None, None))?
+                .max(8),
+        )?;
+        let acc_bytes = if single_frame {
+            16u64
+        } else {
+            align_up_copy(
+                in_px
+                    .checked_mul(16)
+                    .ok_or_else(|| ImgError::overflow("gpu_burst_acc_bytes", None, None))?
+                    .max(16),
+            )?
+        };
+        let out_bytes = align_up_copy(
+            in_px
+                .checked_mul(4)
+                .ok_or_else(|| ImgError::overflow("gpu_burst_out_bytes", None, None))?
+                .max(COPY_ALIGN),
+        )?;
+        let cand_bytes = if spec.do_align {
+            align_up_copy((BURST_MAX_ALIGN_CANDS as u64) * 8)?
+        } else {
+            0
+        };
+        for sz in [
+            ref_bytes, alt_bytes, blk_bytes, acc_bytes, out_bytes, cand_bytes,
+        ] {
+            if sz > 0 {
+                self.check_storage_limit(sz)?;
+            }
+        }
+        let rb_bytes = align_up_copy(
+            out_bytes
+                .checked_add(BURST_STATS_BYTES)
+                .ok_or_else(|| ImgError::overflow("gpu_burst_rb_bytes", None, None))?
+                .max(cand_bytes),
+        )?;
+        if rb_bytes > self.limits.max_buffer_size {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                self.limits.max_buffer_size,
+                rb_bytes,
+            ));
+        }
+        let align_aux = if spec.do_align {
+            BURST_ALIGN_UNIFORM_BYTES + cand_bytes * 2
+        } else {
+            0
+        };
+        let fixed = BURST_STATS_BYTES + BURST_MERGE_UNIFORM_BYTES * 2 + align_aux;
+        let vram = [
+            ref_bytes, alt_bytes, blk_bytes, acc_bytes, out_bytes, rb_bytes, fixed,
+        ]
+        .into_iter()
+        .try_fold(0u64, |a, b| a.checked_add(b))
+        .ok_or_else(|| ImgError::overflow("gpu_burst_vram", None, None))?;
+        if vram > vram_cap {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                vram_cap,
+                vram,
+            ));
+        }
+        let tx = spec.w.div_ceil(iw);
+        let ty = spec.h.div_ceil(ih);
+        let scratch_px = if tx == 1 && ty == 1 {
+            0u64
+        } else {
+            ref_px.max(alt_px)
+        };
+        let host_scratch = scratch_px.saturating_mul(4);
+        let combined = vram
+            .checked_add(host_scratch)
+            .ok_or_else(|| ImgError::overflow("gpu_burst_combined", None, None))?;
+        if combined > host_live_cap {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                host_live_cap,
+                combined,
+            ));
+        }
+        let max_alt_px = usize::try_from(scratch_px)
+            .map_err(|_| ImgError::overflow("gpu_burst_scratch_usize", None, None))?;
+        Ok(GpuBurstTilePlan {
+            iw,
+            ih,
+            tx,
+            ty,
+            max_alt_px,
+            ref_bytes,
+            alt_bytes,
+            blk_bytes,
+            acc_bytes,
+            out_bytes,
+            rb_bytes,
+            cand_bytes,
+        })
+    }
+
+    fn plan_burst_tiles(
+        &self,
+        spec: &GpuBurstSpec,
+        config: GpuTileConfig,
+        vram_cap: u64,
+        host_live_cap: u64,
+        single_frame: bool,
+    ) -> ImgResult<GpuBurstTilePlan> {
+        let max_wg_edge = self
+            .limits
+            .max_compute_workgroups_per_dimension
+            .saturating_mul(WORKGROUP_EDGE_2D);
+        let padded_cap = config
+            .max_padded_edge
+            .unwrap_or(u32::MAX)
+            .min(self.limits.max_texture_dimension_2d.max(1));
+        let max_dim = spec.w.max(spec.h);
+        let edge_cap = config
+            .max_tile_edge
+            .unwrap_or(max_dim)
+            .min(max_dim)
+            .min(BURST_MAX_INNER_EDGE)
+            .min(max_wg_edge)
+            .min(padded_cap)
+            .max(1);
+        if edge_cap >= max_dim
+            && let Ok(p) = self.eval_burst_tile(
+                spec,
+                (spec.w, spec.h),
+                padded_cap,
+                vram_cap,
+                host_live_cap,
+                single_frame,
+            )
+        {
+            return Ok(p);
+        }
+        let (mut lo, mut hi) = (1u32, edge_cap);
+        let mut best = None;
+        let mut last_err = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.eval_burst_tile(
+                spec,
+                (mid, mid),
+                padded_cap,
+                vram_cap,
+                host_live_cap,
+                single_frame,
+            ) {
+                Ok(p) => {
+                    best = Some(p);
+                    if mid == edge_cap {
+                        break;
+                    }
+                    lo = mid + 1;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if mid == 1 {
+                        break;
+                    }
+                    hi = mid - 1;
+                }
+            }
+        }
+        best.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    vram_cap,
+                    vram_cap.saturating_add(1),
+                )
+            })
+        })
+    }
+
+    fn dispatch_burst_merge_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ledger: &Arc<GpuVramLedger>,
+        bufs: &GpuBurstBufs,
+        ubuf: &wgpu::Buffer,
+        wg: (u32, u32),
+        label: &str,
+    ) {
+        let pipe = self.burst_merge_pipeline();
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &pipe.layout,
+            entries: &[
+                bg_entry(0, ubuf),
+                bg_entry(1, &bufs.ref_buf.buffer),
+                bg_entry(2, &bufs.alt_buf.buffer),
+                bg_entry(3, &bufs.blk_buf.buffer),
+                bg_entry(4, &bufs.acc_buf.buffer),
+                bg_entry(5, &bufs.out_buf.buffer),
+                bg_entry(6, &bufs.stats_buf.buffer),
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipe.pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(wg.0, wg.1, 1);
+        drop(pass);
+        ledger.record_dispatch();
+    }
+
+    fn score_burst_cands(
+        &self,
+        ctx: &BurstAlignCtx<'_>,
+        alt_pair: (&[f32], &GpuBurstFrameMeta),
+        cands: &[[i32; 2]],
+        scratch: &mut [f32],
+        timings: &mut [Duration; 3],
+    ) -> ImgResult<Vec<Option<f64>>> {
+        if cands.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (Some(align_u), Some(cands_buf), Some(scores_buf)) = (
+            ctx.bufs.align_u.as_ref(),
+            ctx.bufs.cands_buf.as_ref(),
+            ctx.bufs.scores_buf.as_ref(),
+        ) else {
+            return Err(ImgError::malformed(
+                "internal missing GPU burst align buffers",
+                None,
+            ));
+        };
+        let (alt_samples, alt_meta) = alt_pair;
+        let spec = ctx.spec;
+        let plan = ctx.plan;
+        let step_x = (spec.w / BURST_ALIGN_TARGET_GRID).max(1);
+        let step_y = (spec.h / BURST_ALIGN_TARGET_GRID).max(1);
+        let n_cands = cands.len();
+        let score_bytes = (n_cands as u64) * 8;
+        let mut totals = vec![(0u64, 0u64); n_cands];
+        let t_c = Instant::now();
+        let cb: &[u8] = bytemuck::cast_slice(cands);
+        self.queue.write_buffer(&cands_buf.buffer, 0, cb);
+        ctx.ledger.record_h2d(cb.len() as u64);
+        timings[0] += t_c.elapsed();
+
+        let pipe = self.burst_align_pipeline();
+        let single_tile = plan.tx == 1 && plan.ty == 1;
+        for ty in 0..plan.ty {
+            let iy0 = ty * plan.ih;
+            let ih = (spec.h - iy0).min(plan.ih);
+            let gy_start = iy0.div_ceil(step_y).saturating_mul(step_y);
+            if gy_start >= iy0 + ih {
+                continue;
+            }
+            let ny = (iy0 + ih - 1 - gy_start) / step_y + 1;
+            for tx in 0..plan.tx {
+                let ix0 = tx * plan.iw;
+                let iw = (spec.w - ix0).min(plan.iw);
+                let gx_start = ix0.div_ceil(step_x).saturating_mul(step_x);
+                if gx_start >= ix0 + iw {
+                    continue;
+                }
+                let nx = (ix0 + iw - 1 - gx_start) / step_x + 1;
+                let inner = GpuTileRect {
+                    x: ix0,
+                    y: iy0,
+                    width: iw,
+                    height: ih,
+                };
+                let alt_rect = expand_rect(inner, spec.shift_halo, spec.w, spec.h);
+                let t_up = Instant::now();
+                if !single_tile {
+                    let rs = copy_rect_f32(ctx.ref_samples, spec.w, spec.h, inner, scratch);
+                    let rb: &[u8] = bytemuck::cast_slice(rs);
+                    self.queue.write_buffer(&ctx.bufs.ref_buf.buffer, 0, rb);
+                    ctx.ledger.record_h2d(rb.len() as u64);
+                    let als = copy_rect_f32(alt_samples, spec.w, spec.h, alt_rect, scratch);
+                    let ab: &[u8] = bytemuck::cast_slice(als);
+                    self.queue.write_buffer(&ctx.bufs.alt_buf.buffer, 0, ab);
+                    ctx.ledger.record_h2d(ab.len() as u64);
+                }
+                let mut u = [0u8; 128];
+                write_vec4_u32(
+                    &mut u,
+                    0,
+                    [spec.w, spec.h, u32::from(spec.is_xtrans), n_cands as u32],
+                );
+                write_vec4_u32(&mut u, 16, [inner.x, inner.y, inner.width, inner.height]);
+                write_vec4_u32(
+                    &mut u,
+                    32,
+                    [alt_rect.x, alt_rect.y, alt_rect.width, alt_rect.height],
+                );
+                write_vec4_u32(&mut u, 48, [gx_start, gy_start, step_x, step_y]);
+                write_vec4_u32(&mut u, 64, [nx, ny, 0, 0]);
+                write_vec4_f32(
+                    &mut u,
+                    80,
+                    [ctx.ref_meta.clip, ctx.ref_meta.inv_clip, spec.t_hi, 0.0],
+                );
+                write_vec4_f32(
+                    &mut u,
+                    96,
+                    [alt_meta.clip, alt_meta.inv_clip, alt_meta.inv_gain, 0.0],
+                );
+                write_vec4_u32(&mut u, 112, spec.xtrans_bits);
+                self.queue.write_buffer(&align_u.buffer, 0, &u);
+                ctx.ledger.record_h2d(u.len() as u64);
+                timings[0] += t_up.elapsed();
+
+                let t_sh = Instant::now();
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("libimg-burst-align"),
+                    layout: &pipe.layout,
+                    entries: &[
+                        bg_entry(0, &align_u.buffer),
+                        bg_entry(1, &ctx.bufs.ref_buf.buffer),
+                        bg_entry(2, &ctx.bufs.alt_buf.buffer),
+                        bg_entry(3, &cands_buf.buffer),
+                        bg_entry(4, &scores_buf.buffer),
+                    ],
+                });
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("libimg-burst-align-enc"),
+                    });
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("libimg-burst-align"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&pipe.pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(n_cands as u32, 1, 1);
+                }
+                ctx.ledger.record_dispatch();
+                enc.copy_buffer_to_buffer(
+                    &scores_buf.buffer,
+                    0,
+                    &ctx.bufs.rb_buf.buffer,
+                    0,
+                    score_bytes,
+                );
+                self.queue.submit(Some(enc.finish()));
+                self.poll_wait()?;
+                timings[1] += t_sh.elapsed();
+
+                let t_rb = Instant::now();
+                self.map_read_with(
+                    ctx.ledger,
+                    &ctx.bufs.rb_buf.buffer,
+                    score_bytes,
+                    score_bytes as usize,
+                    |raw| {
+                        for (acc, chunk) in totals.iter_mut().zip(raw.as_chunks::<8>().0) {
+                            let s = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            let c = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                            acc.0 = acc.0.saturating_add(u64::from(s));
+                            acc.1 = acc.1.saturating_add(u64::from(c));
+                        }
+                        Ok(())
+                    },
+                )?;
+                timings[2] += t_rb.elapsed();
+            }
+        }
+        Ok(totals
+            .into_iter()
+            .map(|(s, c)| {
+                (c >= BURST_MIN_ALIGN_PAIRS)
+                    .then_some((s as f64) / ((c as f64) * BURST_ALIGN_SCORE_SCALE))
+            })
+            .collect())
+    }
+
+    fn align_burst_frame(
+        &self,
+        ctx: &BurstAlignCtx<'_>,
+        alt_pair: (&[f32], &GpuBurstFrameMeta),
+        opts: &GpuBurstOptions,
+        scratch: &mut [f32],
+        timings: &mut [Duration; 3],
+    ) -> ImgResult<(i32, i32)> {
+        let spec = ctx.spec;
+        let period = if spec.is_xtrans { 6i32 } else { 2i32 };
+        let max_steps = (opts.max_align_shift as i32) / period;
+        let mut best_q = (0i32, 0i32);
+        let mut best_score = f64::INFINITY;
+        let mut have_best_score = false;
+        if max_steps > 0 && spec.w > period as u32 && spec.h > period as u32 {
+            let mut cands =
+                Vec::with_capacity(((2 * max_steps + 1) * (2 * max_steps + 1)) as usize);
+            cands.push([0, 0]);
+            for sy in -max_steps..=max_steps {
+                for sx in -max_steps..=max_steps {
+                    if sx == 0 && sy == 0 {
+                        continue;
+                    }
+                    cands.push([sx * period * 4, sy * period * 4]);
+                }
+            }
+            let scores = self.score_burst_cands(ctx, alt_pair, &cands, scratch, timings)?;
+            if let Some(sc0) = scores[0] {
+                best_score = sc0;
+            }
+            have_best_score = true;
+            for (&[qx, qy], &sc_opt) in cands.iter().zip(&scores).skip(1) {
+                if let Some(sc) = sc_opt
+                    && sc < best_score
+                {
+                    best_score = sc;
+                    best_q = (qx, qy);
+                }
+            }
+        }
+        if !opts.subpixel_align || spec.w <= 2 || spec.h <= 2 {
+            return Ok(best_q);
+        }
+        if !have_best_score {
+            let s =
+                self.score_burst_cands(ctx, alt_pair, &[[best_q.0, best_q.1]], scratch, timings)?;
+            best_score = s[0].unwrap_or(f64::INFINITY);
+        }
+        let limit_q = (opts.max_align_shift as i32) * 4;
+        let stages: &[(i32, i32)] = if spec.is_xtrans {
+            &[(8, 2), (4, 1), (2, 1), (1, 1)]
+        } else {
+            &[(4, 1), (2, 1), (1, 1)]
+        };
+        for &(step_q, rad) in stages {
+            let (cx, cy) = best_q;
+            let mut cands = Vec::with_capacity(24);
+            for oy in -rad..=rad {
+                let qy = cy + oy * step_q;
+                if qy < -limit_q || qy > limit_q {
+                    continue;
+                }
+                for ox in -rad..=rad {
+                    if ox == 0 && oy == 0 {
+                        continue;
+                    }
+                    let qx = cx + ox * step_q;
+                    if qx < -limit_q || qx > limit_q {
+                        continue;
+                    }
+                    cands.push([qx, qy]);
+                }
+            }
+            let scores = self.score_burst_cands(ctx, alt_pair, &cands, scratch, timings)?;
+            for (&[qx, qy], &sc_opt) in cands.iter().zip(&scores) {
+                if let Some(sc) = sc_opt
+                    && sc + BURST_SUBPIXEL_IMPROVE_EPS < best_score
+                {
+                    best_score = sc;
+                    best_q = (qx, qy);
+                }
+            }
+        }
+        Ok(best_q)
+    }
+
+    /// Execute GPU-accelerated Burst HDR alignment (integer or quarter-pixel
+    /// sub-pixel) and robust ghost-rejected merge over pre-linearized `f32`
+    /// Bayer or 6×6 X-Trans CFA frames using default automatic 2D tiling.
+    pub fn merge_burst_f32(
+        &self,
+        dims: (u32, u32),
+        cfa: (CfaPattern, Option<GpuXTransPattern>),
+        frames: &[GpuBurstFrameF32<'_>],
+        options: &GpuBurstOptions,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuBurstOutput> {
+        self.merge_burst_f32_tiled(dims, cfa, frames, options, GpuTileConfig::default(), budget)
+    }
+
+    /// Execute GPU-accelerated Burst HDR align+merge across seam-free 2D tiles
+    /// governed by `config` and `budget`, streaming one alternate frame at a
+    /// time so GPU VRAM stays `O(tile_px)` independent of `frames.len()`.
+    pub fn merge_burst_f32_tiled(
+        &self,
+        dims: (u32, u32),
+        cfa: (CfaPattern, Option<GpuXTransPattern>),
+        frames: &[GpuBurstFrameF32<'_>],
+        options: &GpuBurstOptions,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuBurstOutput> {
+        budget.validate()?;
+        options.validate()?;
+        config.validate()?;
+        let (pattern, xtrans_opt) = cfa;
+        let (is_xtrans, xtrans_bits) = if pattern == CfaPattern::XTrans6x6 {
+            let xp = xtrans_opt.unwrap_or(GpuXTransPattern::STANDARD);
+            xp.validate()?;
+            (true, xp.as_vec4_u32())
+        } else {
+            if xtrans_opt.is_some() {
+                return Err(ImgError::malformed(
+                    "GPU burst xtrans pattern must be None for non-X-Trans CFA",
+                    None,
+                ));
+            }
+            let _ = bayer_pattern_xor(pattern)?;
+            (false, [0; 4])
+        };
+        let n = frames.len();
+        if n == 0 {
+            return Err(ImgError::malformed(
+                "GPU burst must contain at least 1 frame",
+                None,
+            ));
+        }
+        if n > MAX_GPU_BURST_FRAMES {
+            return Err(ImgError::malformed_bounds(
+                "GPU burst exceeds MAX_GPU_BURST_FRAMES",
+                None,
+                MAX_GPU_BURST_FRAMES as u64,
+                n as u64,
+            ));
+        }
+        budget.check_frames(n as u32)?;
+        let ref_idx = options.reference_index;
+        if ref_idx >= n {
+            return Err(ImgError::malformed_bounds(
+                "GPU burst reference_index out of range",
+                None,
+                n as u64,
+                ref_idx as u64,
+            ));
+        }
+        let (w, h) = dims;
+        let px_u64 = budget.check_dimensions(w, h)?;
+        let ref_ev = frames[ref_idx].exposure_ev;
+        if !ref_ev.is_finite() || ref_ev.abs() > MAX_GPU_BURST_EV_ABS {
+            return Err(ImgError::malformed(
+                format!(
+                    "GPU burst frame {ref_idx} exposure_ev must be finite and in [-16.0, 16.0]"
+                ),
+                None,
+            ));
+        }
+        let mut metas = Vec::with_capacity(n);
+        for (i, f) in frames.iter().enumerate() {
+            if !f.exposure_ev.is_finite() || f.exposure_ev.abs() > MAX_GPU_BURST_EV_ABS {
+                return Err(ImgError::malformed(
+                    format!("GPU burst frame {i} exposure_ev must be finite and in [-16.0, 16.0]"),
+                    None,
+                ));
+            }
+            if !f.clip_level.is_finite()
+                || f.clip_level <= 0.0
+                || f64::from(f.clip_level) > BURST_MAX_SAMPLE
+            {
+                return Err(ImgError::malformed(
+                    format!("GPU burst frame {i} clip_level must be finite and in (0.0, 1.0e12]"),
+                    None,
+                ));
+            }
+            if !f.quant_var.is_finite() || !(0.0..=1.0).contains(&f.quant_var) {
+                return Err(ImgError::malformed(
+                    format!("GPU burst frame {i} quant_var must be finite and in [0.0, 1.0]"),
+                    None,
+                ));
+            }
+            if f.samples.len() as u64 != px_u64 {
+                return Err(ImgError::malformed_bounds(
+                    format!("GPU burst frame {i} sample length mismatch"),
+                    None,
+                    px_u64,
+                    f.samples.len() as u64,
+                ));
+            }
+            let clip = f64::from(f.clip_level);
+            let gain = 2.0f64.powf(f64::from(f.exposure_ev) - f64::from(ref_ev));
+            let inv_gain = 1.0 / gain;
+            metas.push(GpuBurstFrameMeta {
+                clip: f.clip_level,
+                inv_clip: clamp_f64_to_f32(1.0 / clip, 0.0, 1.0e38),
+                gain: clamp_f64_to_f32(gain, 0.0, 1.0e30),
+                inv_gain: clamp_f64_to_f32(inv_gain, 0.0, 1.0e30),
+                sigma_scale: clamp_f64_to_f32(clip * inv_gain, 1.0e-15, 1.0e20),
+                gain_over_clip: clamp_f64_to_f32(gain / clip, 0.0, 1.0e30),
+                quant_var: f.quant_var,
+                qx: 0,
+                qy: 0,
+                dx: 0,
+                dy: 0,
+                use_subpixel: false,
+            });
+        }
+
+        let single_frame = n == 1;
+        let use_blocks = !single_frame && options.ghost_rejection > 0.0 && options.block_size >= 2;
+        let do_align = !single_frame && options.max_align_shift > 0;
+        let interp_halo = if do_align && options.subpixel_align {
+            if is_xtrans { 3 } else { 2 }
+        } else {
+            0
+        };
+        let t_hi = f64::from(options.clip_threshold);
+        let t_lo = (t_hi * (1.0 - BURST_CLIP_FEATHER_FRAC)).min(t_hi);
+        let inv_g = if options.ghost_rejection > 0.0 {
+            (1.0 / f64::from(options.ghost_rejection)).min(1.0e29)
+        } else {
+            1.0
+        };
+        let spec = GpuBurstSpec {
+            w,
+            h,
+            is_xtrans,
+            xtrans_bits,
+            use_blocks,
+            do_align,
+            bs: options.block_size,
+            fbw: if use_blocks {
+                w.div_ceil(options.block_size)
+            } else {
+                1
+            },
+            fbh: if use_blocks {
+                h.div_ceil(options.block_size)
+            } else {
+                1
+            },
+            shift_halo: if do_align {
+                options.max_align_shift + interp_halo
+            } else {
+                0
+            },
+            t_lo: t_lo as f32,
+            t_hi: options.clip_threshold,
+            ghost: options.ghost_rejection,
+            read_var: (f64::from(options.read_noise) * f64::from(options.read_noise)) as f32,
+            shot_k: options.shot_noise,
+            edges: [
+                (1.8 * inv_g) as f32,
+                (3.6 * inv_g) as f32,
+                (3.0 * inv_g) as f32,
+                (6.0 * inv_g) as f32,
+                (2.5 * inv_g) as f32,
+                (5.0 * inv_g) as f32,
+            ],
+        };
+
+        let host_out_bytes = px_u64
+            .checked_mul(4)
+            .ok_or_else(|| ImgError::overflow("gpu_burst_host_out", Some(px_u64), Some(4)))?;
+        budget.check_alloc_bytes(host_out_bytes)?;
+        let rem_live = budget.max_live_bytes.saturating_sub(host_out_bytes);
+        let rem_total = budget.max_total_bytes.saturating_sub(host_out_bytes);
+        if rem_live == 0 {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                host_out_bytes.saturating_add(1),
+            ));
+        }
+        if rem_total == 0 {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::TotalBytes,
+                budget.max_total_bytes,
+                host_out_bytes.saturating_add(1),
+            ));
+        }
+        let mut gpu_budget = self.effective_budget(budget);
+        gpu_budget.max_live_bytes = gpu_budget.max_live_bytes.min(rem_live);
+        gpu_budget.max_total_bytes = gpu_budget.max_total_bytes.min(rem_total);
+        if let Some(cap) = config.max_tile_vram_bytes {
+            gpu_budget.max_live_bytes = gpu_budget.max_live_bytes.min(cap);
+        }
+        let vram_cap = gpu_budget.max_live_bytes.min(gpu_budget.max_total_bytes);
+        let plan = self.plan_burst_tiles(
+            &spec,
+            config,
+            vram_cap,
+            rem_live.min(rem_total),
+            single_frame,
+        )?;
+
+        let _ = self.burst_merge_pipeline();
+        if do_align {
+            let _ = self.burst_align_pipeline();
+        }
+
+        let px_usize = usize::try_from(px_u64)
+            .map_err(|_| ImgError::overflow("gpu_burst_px_usize", Some(px_u64), None))?;
+        let mut out_samples = try_alloc_host_filled(px_usize, 0.0f32, budget)?;
+        let mut scratch = try_alloc_host_filled(plan.max_alt_px, 0.0f32, budget)?;
+
+        let ledger = GpuVramLedger::new();
+        let t_alloc = Instant::now();
+        let st_dst = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let st_src = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let u_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let bufs = GpuBurstBufs {
+            ref_buf: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-ref",
+                plan.ref_bytes,
+                st_dst,
+                BufAllocOpts::STORAGE,
+                &gpu_budget,
+            )?,
+            alt_buf: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-alt",
+                plan.alt_bytes,
+                st_dst,
+                BufAllocOpts::STORAGE,
+                &gpu_budget,
+            )?,
+            blk_buf: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-blk",
+                plan.blk_bytes,
+                wgpu::BufferUsages::STORAGE,
+                BufAllocOpts::STORAGE,
+                &gpu_budget,
+            )?,
+            acc_buf: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-acc",
+                plan.acc_bytes,
+                wgpu::BufferUsages::STORAGE,
+                BufAllocOpts::STORAGE,
+                &gpu_budget,
+            )?,
+            out_buf: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-out",
+                plan.out_bytes,
+                st_src,
+                BufAllocOpts::STORAGE,
+                &gpu_budget,
+            )?,
+            stats_buf: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-stats",
+                BURST_STATS_BYTES,
+                st_dst | wgpu::BufferUsages::COPY_SRC,
+                BufAllocOpts::STORAGE,
+                &gpu_budget,
+            )?,
+            rb_buf: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-rb",
+                plan.rb_bytes,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                BufAllocOpts::HOST_OR_UNIFORM,
+                &gpu_budget,
+            )?,
+            merge_u_a: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-ua",
+                BURST_MERGE_UNIFORM_BYTES,
+                u_usage,
+                BufAllocOpts::HOST_OR_UNIFORM,
+                &gpu_budget,
+            )?,
+            merge_u_b: self.alloc_buffer(
+                &ledger,
+                "libimg-burst-ub",
+                BURST_MERGE_UNIFORM_BYTES,
+                u_usage,
+                BufAllocOpts::HOST_OR_UNIFORM,
+                &gpu_budget,
+            )?,
+            align_u: if do_align {
+                Some(self.alloc_buffer(
+                    &ledger,
+                    "libimg-burst-au",
+                    BURST_ALIGN_UNIFORM_BYTES,
+                    u_usage,
+                    BufAllocOpts::HOST_OR_UNIFORM,
+                    &gpu_budget,
+                )?)
+            } else {
+                None
+            },
+            cands_buf: if do_align {
+                Some(self.alloc_buffer(
+                    &ledger,
+                    "libimg-burst-cands",
+                    plan.cand_bytes,
+                    st_dst,
+                    BufAllocOpts::STORAGE,
+                    &gpu_budget,
+                )?)
+            } else {
+                None
+            },
+            scores_buf: if do_align {
+                Some(self.alloc_buffer(
+                    &ledger,
+                    "libimg-burst-scores",
+                    plan.cand_bytes,
+                    st_src,
+                    BufAllocOpts::STORAGE,
+                    &gpu_budget,
+                )?)
+            } else {
+                None
+            },
+        };
+        let mut timings = [t_alloc.elapsed(), Duration::ZERO, Duration::ZERO];
+        let single_tile = plan.tx == 1 && plan.ty == 1;
+        let ref_samples = frames[ref_idx].samples;
+        let ref_meta = metas[ref_idx];
+        if single_tile {
+            let t_up = Instant::now();
+            let rb: &[u8] = bytemuck::cast_slice(ref_samples);
+            self.queue.write_buffer(&bufs.ref_buf.buffer, 0, rb);
+            ledger.record_h2d(rb.len() as u64);
+            timings[0] += t_up.elapsed();
+        }
+
+        let mut shifts = vec![(0i32, 0i32); n];
+        let mut shifts_f32 = vec![(0.0f32, 0.0f32); n];
+        if do_align {
+            let period_q = if is_xtrans { 24 } else { 8 };
+            let actx = BurstAlignCtx {
+                ledger: &ledger,
+                spec: &spec,
+                plan: &plan,
+                bufs: &bufs,
+                ref_samples,
+                ref_meta: &ref_meta,
+            };
+            for fi in 0..n {
+                if fi == ref_idx {
+                    continue;
+                }
+                if single_tile {
+                    let t_up = Instant::now();
+                    let ab: &[u8] = bytemuck::cast_slice(frames[fi].samples);
+                    self.queue.write_buffer(&bufs.alt_buf.buffer, 0, ab);
+                    ledger.record_h2d(ab.len() as u64);
+                    timings[0] += t_up.elapsed();
+                }
+                let am = metas[fi];
+                let (qx, qy) = self.align_burst_frame(
+                    &actx,
+                    (frames[fi].samples, &am),
+                    options,
+                    &mut scratch,
+                    &mut timings,
+                )?;
+                let fx = (qx as f32) * 0.25;
+                let fy = (qy as f32) * 0.25;
+                let exact_phase = qx.rem_euclid(period_q) == 0 && qy.rem_euclid(period_q) == 0;
+                metas[fi].qx = qx;
+                metas[fi].qy = qy;
+                metas[fi].dx = if exact_phase {
+                    qx / 4
+                } else {
+                    fx.round() as i32
+                };
+                metas[fi].dy = if exact_phase {
+                    qy / 4
+                } else {
+                    fy.round() as i32
+                };
+                metas[fi].use_subpixel = options.subpixel_align && !exact_phase;
+                shifts[fi] = (metas[fi].dx, metas[fi].dy);
+                shifts_f32[fi] = (fx, fy);
+            }
+        }
+
+        let mut clipped_ref_pixels = 0u64;
+        let mut recovered_highlight_pixels = 0u64;
+        let mut ghost_rejected_samples = 0u64;
+        let mut max_scene_value = 0.0f32;
+        let zero_stats = [0u8; 16];
+
+        for ty in 0..plan.ty {
+            let iy0 = ty * plan.ih;
+            let ih = (h - iy0).min(plan.ih);
+            for tx in 0..plan.tx {
+                let ix0 = tx * plan.iw;
+                let iw = (w - ix0).min(plan.iw);
+                let inner = GpuTileRect {
+                    x: ix0,
+                    y: iy0,
+                    width: iw,
+                    height: ih,
+                };
+                let (blk_lo_x, blk_lo_y, blk_tw, blk_th, ref_rect) = if use_blocks {
+                    let blx = (ix0 / spec.bs).saturating_sub(1);
+                    let bly = (iy0 / spec.bs).saturating_sub(1);
+                    let bhx = ((ix0 + iw - 1) / spec.bs + 2).min(spec.fbw);
+                    let bhy = ((iy0 + ih - 1) / spec.bs + 2).min(spec.fbh);
+                    let rx0 = blx * spec.bs;
+                    let ry0 = bly * spec.bs;
+                    let rx1 = (bhx * spec.bs).min(w);
+                    let ry1 = (bhy * spec.bs).min(h);
+                    (
+                        blx,
+                        bly,
+                        bhx - blx,
+                        bhy - bly,
+                        GpuTileRect {
+                            x: rx0,
+                            y: ry0,
+                            width: rx1 - rx0,
+                            height: ry1 - ry0,
+                        },
+                    )
+                } else {
+                    (0, 0, 1, 1, inner)
+                };
+                let alt_rect = if single_frame {
+                    GpuTileRect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    }
+                } else {
+                    expand_rect(ref_rect, spec.shift_halo, w, h)
+                };
+                let tg = BurstMergeTileGeom {
+                    inner,
+                    ref_rect,
+                    alt_rect,
+                    blk_lo_x,
+                    blk_lo_y,
+                    blk_tw,
+                    blk_th,
+                };
+                let in_wg = (
+                    iw.div_ceil(WORKGROUP_EDGE_2D),
+                    ih.div_ceil(WORKGROUP_EDGE_2D),
+                );
+                let tile_out_bytes = (u64::from(iw) * u64::from(ih)) * 4;
+
+                let t_up = Instant::now();
+                if !single_tile {
+                    let rs = copy_rect_f32(ref_samples, w, h, ref_rect, &mut scratch);
+                    let rb: &[u8] = bytemuck::cast_slice(rs);
+                    self.queue.write_buffer(&bufs.ref_buf.buffer, 0, rb);
+                    ledger.record_h2d(rb.len() as u64);
+                }
+                self.queue
+                    .write_buffer(&bufs.stats_buf.buffer, 0, &zero_stats);
+                let u_init =
+                    encode_burst_merge_uniform(&spec, &tg, &ref_meta, &ref_meta, 0, single_frame);
+                self.queue.write_buffer(&bufs.merge_u_a.buffer, 0, &u_init);
+                ledger.record_h2d((zero_stats.len() + u_init.len()) as u64);
+                timings[0] += t_up.elapsed();
+
+                let t_sh = Instant::now();
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("libimg-burst-init-enc"),
+                    });
+                self.dispatch_burst_merge_pass(
+                    &mut enc,
+                    &ledger,
+                    &bufs,
+                    &bufs.merge_u_a.buffer,
+                    in_wg,
+                    "libimg-burst-init",
+                );
+                if single_frame {
+                    enc.copy_buffer_to_buffer(
+                        &bufs.out_buf.buffer,
+                        0,
+                        &bufs.rb_buf.buffer,
+                        0,
+                        tile_out_bytes,
+                    );
+                    enc.copy_buffer_to_buffer(
+                        &bufs.stats_buf.buffer,
+                        0,
+                        &bufs.rb_buf.buffer,
+                        tile_out_bytes,
+                        BURST_STATS_BYTES,
+                    );
+                }
+                self.queue.submit(Some(enc.finish()));
+                timings[1] += t_sh.elapsed();
+
+                if !single_frame {
+                    let blk_wg = (
+                        blk_tw.div_ceil(WORKGROUP_EDGE_2D),
+                        blk_th.div_ceil(WORKGROUP_EDGE_2D),
+                    );
+                    for (fi, frame) in frames.iter().enumerate() {
+                        if fi == ref_idx {
+                            continue;
+                        }
+                        let am = &metas[fi];
+                        let t_up = Instant::now();
+                        let als = copy_rect_f32(frame.samples, w, h, alt_rect, &mut scratch);
+                        let ab: &[u8] = bytemuck::cast_slice(als);
+                        self.queue.write_buffer(&bufs.alt_buf.buffer, 0, ab);
+                        let mut h2d = ab.len() as u64;
+                        if use_blocks {
+                            let u_blk =
+                                encode_burst_merge_uniform(&spec, &tg, &ref_meta, am, 1, false);
+                            self.queue.write_buffer(&bufs.merge_u_a.buffer, 0, &u_blk);
+                            h2d += u_blk.len() as u64;
+                        }
+                        let u_acc = encode_burst_merge_uniform(&spec, &tg, &ref_meta, am, 2, false);
+                        self.queue.write_buffer(&bufs.merge_u_b.buffer, 0, &u_acc);
+                        h2d += u_acc.len() as u64;
+                        ledger.record_h2d(h2d);
+                        timings[0] += t_up.elapsed();
+
+                        let t_sh = Instant::now();
+                        let mut enc =
+                            self.device
+                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                    label: Some("libimg-burst-alt-enc"),
+                                });
+                        if use_blocks {
+                            self.dispatch_burst_merge_pass(
+                                &mut enc,
+                                &ledger,
+                                &bufs,
+                                &bufs.merge_u_a.buffer,
+                                blk_wg,
+                                "libimg-burst-blk",
+                            );
+                        }
+                        self.dispatch_burst_merge_pass(
+                            &mut enc,
+                            &ledger,
+                            &bufs,
+                            &bufs.merge_u_b.buffer,
+                            in_wg,
+                            "libimg-burst-acc",
+                        );
+                        self.queue.submit(Some(enc.finish()));
+                        timings[1] += t_sh.elapsed();
+                    }
+
+                    let t_up = Instant::now();
+                    let u_fin =
+                        encode_burst_merge_uniform(&spec, &tg, &ref_meta, &ref_meta, 3, false);
+                    self.queue.write_buffer(&bufs.merge_u_a.buffer, 0, &u_fin);
+                    ledger.record_h2d(u_fin.len() as u64);
+                    timings[0] += t_up.elapsed();
+
+                    let t_sh = Instant::now();
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("libimg-burst-fin-enc"),
+                            });
+                    self.dispatch_burst_merge_pass(
+                        &mut enc,
+                        &ledger,
+                        &bufs,
+                        &bufs.merge_u_a.buffer,
+                        in_wg,
+                        "libimg-burst-fin",
+                    );
+                    enc.copy_buffer_to_buffer(
+                        &bufs.out_buf.buffer,
+                        0,
+                        &bufs.rb_buf.buffer,
+                        0,
+                        tile_out_bytes,
+                    );
+                    enc.copy_buffer_to_buffer(
+                        &bufs.stats_buf.buffer,
+                        0,
+                        &bufs.rb_buf.buffer,
+                        tile_out_bytes,
+                        BURST_STATS_BYTES,
+                    );
+                    self.queue.submit(Some(enc.finish()));
+                    timings[1] += t_sh.elapsed();
+                }
+
+                let t_wait = Instant::now();
+                self.poll_wait()?;
+                timings[1] += t_wait.elapsed();
+
+                let total_rb = tile_out_bytes + BURST_STATS_BYTES;
+                let out_len = tile_out_bytes as usize;
+                let t_rb = Instant::now();
+                self.map_read_with(
+                    &ledger,
+                    &bufs.rb_buf.buffer,
+                    total_rb,
+                    total_rb as usize,
+                    |raw| {
+                        let iwu = iw as usize;
+                        let row_b = iwu * 4;
+                        let wu = w as usize;
+                        for ry in 0..ih as usize {
+                            let dst_off = (iy0 as usize + ry) * wu + ix0 as usize;
+                            let dst_b: &mut [u8] =
+                                bytemuck::cast_slice_mut(&mut out_samples[dst_off..dst_off + iwu]);
+                            dst_b.copy_from_slice(&raw[ry * row_b..(ry + 1) * row_b]);
+                        }
+                        let mut st = [0u32; 4];
+                        bytemuck::cast_slice_mut(&mut st)
+                            .copy_from_slice(&raw[out_len..out_len + 16]);
+                        clipped_ref_pixels += u64::from(st[0]);
+                        recovered_highlight_pixels += u64::from(st[1]);
+                        ghost_rejected_samples += u64::from(st[2]);
+                        let tile_max = f32::from_bits(st[3]);
+                        if tile_max.is_finite() && tile_max > max_scene_value {
+                            max_scene_value = tile_max;
+                        }
+                        Ok(())
+                    },
+                )?;
+                timings[2] += t_rb.elapsed();
+            }
+        }
+
+        drop(bufs);
+        let transfer = ledger.snapshot();
+        Ok(GpuBurstOutput {
+            width: w,
+            height: h,
+            samples: out_samples,
+            stats: GpuBurstStats {
+                frame_count: n,
+                reference_index: ref_idx,
+                reference_ev: ref_ev,
+                max_scene_value,
+                clipped_ref_pixels,
+                recovered_highlight_pixels,
+                ghost_rejected_samples,
+                frame_shifts: shifts,
+                frame_shifts_f32: shifts_f32,
+                tiles_x: plan.tx,
+                tiles_y: plan.ty,
+            },
+            telemetry: GpuStageTelemetry {
+                t_upload_ns: elapsed_ns_nonzero(timings[0]),
+                t_shader_ns: elapsed_ns_nonzero(timings[1]),
+                t_gpu_ns: None,
+                t_readback_ns: elapsed_ns_nonzero(timings[2]),
+                used_timestamp_query: false,
+                used_zero_copy: false,
+                memory_architecture: self.memory_architecture(),
+                transfer,
+            },
+        })
+    }
+}
+
+struct BurstAlignCtx<'a> {
+    ledger: &'a Arc<GpuVramLedger>,
+    spec: &'a GpuBurstSpec,
+    plan: &'a GpuBurstTilePlan,
+    bufs: &'a GpuBurstBufs,
+    ref_samples: &'a [f32],
+    ref_meta: &'a GpuBurstFrameMeta,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12252,7 +14545,7 @@ mod tests {
         let gpu = WgpuBackend::new().expect("wgpu backend");
         let budget = ResourceBudget::default();
 
-        // All 21 specialized pipelines start uninitialized until first use.
+        // All 26 specialized pipelines start uninitialized until first use.
         assert!(gpu.masked_lerp.get().is_none());
         assert!(gpu.convolve_h.get().is_none());
         assert!(gpu.convolve_v.get().is_none());
@@ -12274,6 +14567,11 @@ mod tests {
         assert!(gpu.bayer_amaze.get().is_none());
         assert!(gpu.guided_highlight.get().is_none());
         assert!(gpu.defringe.get().is_none());
+        assert!(gpu.xtrans_directional.get().is_none());
+        assert!(gpu.xtrans_markesteijn.get().is_none());
+        assert!(gpu.dcp_transform.get().is_none());
+        assert!(gpu.burst_align.get().is_none());
+        assert!(gpu.burst_merge.get().is_none());
 
         assert_eq!(
             gpu.uses_shared_workgroup_convolve(),
@@ -12778,5 +15076,38 @@ mod tests {
         assert_eq!(step_down_tile_units(1), 1);
         assert_eq!(step_down_tile_units(100), 75);
         assert_eq!(step_down_tile_units(u32::MAX), 3_221_225_471);
+
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let lut_lin = GpuHsvLut {
+            hue_divs: 2,
+            sat_divs: 2,
+            val_divs: 1,
+            encoding: GpuHsvLutEncoding::Linear,
+            data: vec![[0.0, 1.0, 1.0]; 4],
+        };
+        let mut dcp = GpuDcpParams {
+            cam_wb_to_srgb: id,
+            cam_wb_to_prophoto: id,
+            prophoto_to_srgb: id,
+            exposure_gain: 1.0,
+            illuminant2_weight: 0.5,
+            hue_sat_map_1: Some(lut_lin.clone()),
+            hue_sat_map_2: Some(lut_lin.clone()),
+            look_table: None,
+            tone_curve_lut: None,
+            clamp_output: false,
+        };
+        assert!(dcp.validate().is_ok());
+        dcp.hue_sat_map_2 = Some(GpuHsvLut {
+            encoding: GpuHsvLutEncoding::Srgb,
+            ..lut_lin.clone()
+        });
+        assert!(dcp.validate().is_err());
+        dcp.hue_sat_map_2 = Some(GpuHsvLut {
+            hue_divs: 3,
+            data: vec![[0.0, 1.0, 1.0]; 6],
+            ..lut_lin
+        });
+        assert!(dcp.validate().is_err());
     }
 }

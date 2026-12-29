@@ -325,9 +325,10 @@ pub fn load_coalesced_range_preflight(
     Ok((out, metrics))
 }
 
-/// Safe `posix_fadvise(..., POSIX_FADV_DONTNEED)` wrapper using `rustix` (zero `unsafe`).
+/// Safe `posix_fadvise(..., POSIX_FADV_DONTNEED)` wrapper (or `F_NOCACHE` on
+/// Apple platforms, which lack `posix_fadvise`) using `rustix` (zero `unsafe`).
 pub fn drop_file_page_cache(file: &File, len: u64) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     {
         let _ = rustix::fs::fadvise(
             file,
@@ -335,6 +336,11 @@ pub fn drop_file_page_cache(file: &File, len: u64) {
             std::num::NonZeroU64::new(len),
             rustix::fs::Advice::DontNeed,
         );
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = len;
+        let _ = rustix::fs::fcntl_nocache(file, true);
     }
     #[cfg(not(unix))]
     {

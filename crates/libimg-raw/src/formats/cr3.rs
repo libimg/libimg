@@ -3195,6 +3195,7 @@ fn scatter_chunk_par(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_crx_coarse_stream<'a>(
     raw: &'a [u8],
     plane: &CrxPlaneDesc,
@@ -3259,6 +3260,7 @@ fn build_crx_coarse_stream<'a>(
 
 /// Random-access level-0 2D inverse 5/3 synthesizer over pre-decoded `(LL0, HL0, LH0, HH0)` planes,
 /// bit-exact with [`CrxLevelStream::next_row`] for any starting output row `py_start`.
+#[cfg(not(target_arch = "wasm32"))]
 struct CrxLevel0Synth<'a> {
     d: CrxLevelDims,
     ov: CrxTileOverlap,
@@ -3276,6 +3278,7 @@ struct CrxLevel0Synth<'a> {
     out_y: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<'a> CrxLevel0Synth<'a> {
     fn new(
         d: CrxLevelDims,
@@ -3425,6 +3428,7 @@ impl<'a> CrxLevel0Synth<'a> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct CrxSubbandParSpec<'a> {
     tile: &'a CrxTileDesc,
     cmp1: Cmp1Header,
@@ -3437,6 +3441,7 @@ struct CrxSubbandParSpec<'a> {
 /// Parallelize a single-tile, even-aligned 4-plane wavelet CR3 across all 16 level-0 subband
 /// streams (`4 planes × {LL0, HL0, LH0, HH0}`) plus concurrent output allocation, then run the
 /// level-0 inverse 5/3 lifting and paired Bayer interleave directly into `out` row bands.
+#[cfg(not(target_arch = "wasm32"))]
 fn try_decode_single_tile_subbands_par(
     dctx: DecodeCtx<'_>,
     spec: CrxSubbandParSpec<'_>,
@@ -3477,7 +3482,7 @@ fn try_decode_single_tile_subbands_par(
         .base_live
         .saturating_add(sub_bytes)
         .saturating_add(planes_bytes.saturating_add(phase1_work).max(phase2_work));
-    if total_live > dctx.budget.max_live_bytes {
+    if dctx.budget.check_alloc_bytes(total_live).is_err() {
         return Ok(None);
     }
 
@@ -3854,36 +3859,41 @@ fn decode_region(
     let out = if workers > 1
         && let Some(exec_fn) = dctx.exec.executor
     {
-        let single_aligned = hit_tiles.len() == 1
-            && cmp1.n_planes == 4
-            && jobs.len() == 4
-            && cmp1.image_levels >= 1
-            && dctx.exec.max_workers > 4
-            && jobs.iter().enumerate().all(|(i, j)| {
-                j.plane_idx == i
-                    && (j.px0, j.px1, j.py0, j.py1)
-                        == (jobs[0].px0, jobs[0].px1, jobs[0].py0, jobs[0].py1)
-            })
-            && jobs[0].tile_sx + 2 * jobs[0].px0 == sroi.x as usize
-            && jobs[0].tile_sy + 2 * jobs[0].py0 == sroi.y as usize
-            && (jobs[0].px1 - jobs[0].px0) * 2 == sroi.w as usize
-            && (jobs[0].py1 - jobs[0].py0) * 2 == sroi.h as usize;
-        let sub_out = if single_aligned {
-            try_decode_single_tile_subbands_par(
-                dctx,
-                CrxSubbandParSpec {
-                    tile: hit_tiles[0].0,
-                    cmp1,
-                    job: jobs[0],
-                    qp: qp_maps[0].as_ref(),
-                    out_bytes,
-                    base_live,
-                },
-                exec_fn,
-            )?
-        } else {
-            None
+        #[cfg(not(target_arch = "wasm32"))]
+        let sub_out = {
+            let single_aligned = hit_tiles.len() == 1
+                && cmp1.n_planes == 4
+                && jobs.len() == 4
+                && cmp1.image_levels >= 1
+                && dctx.exec.max_workers > 4
+                && jobs.iter().enumerate().all(|(i, j)| {
+                    j.plane_idx == i
+                        && (j.px0, j.px1, j.py0, j.py1)
+                            == (jobs[0].px0, jobs[0].px1, jobs[0].py0, jobs[0].py1)
+                })
+                && jobs[0].tile_sx + 2 * jobs[0].px0 == sroi.x as usize
+                && jobs[0].tile_sy + 2 * jobs[0].py0 == sroi.y as usize
+                && (jobs[0].px1 - jobs[0].px0) * 2 == sroi.w as usize
+                && (jobs[0].py1 - jobs[0].py0) * 2 == sroi.h as usize;
+            if single_aligned {
+                try_decode_single_tile_subbands_par(
+                    dctx,
+                    CrxSubbandParSpec {
+                        tile: hit_tiles[0].0,
+                        cmp1,
+                        job: jobs[0],
+                        qp: qp_maps[0].as_ref(),
+                        out_bytes,
+                        base_live,
+                    },
+                    exec_fn,
+                )?
+            } else {
+                None
+            }
         };
+        #[cfg(target_arch = "wasm32")]
+        let sub_out: Option<Vec<u16>> = None;
         if let Some(out) = sub_out {
             out
         } else {
@@ -4197,6 +4207,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn crx_level0_synth_random_access_matches_full_scan() {
         for (pw, ph) in [(16usize, 10usize), (17, 11), (18, 12)] {

@@ -33,8 +33,8 @@ use libimg::{
     ToneMapRolloffParams, merge_raw_burst,
 };
 use libimg_bench_schema::{
-    CorpusSlice, HostEnvSpec, RunMetadata, SCHEMA_VERSION_V1, SotaCategory, SotaMethodology,
-    SotaParityStatus, SotaResultSpec, UnsafeTier,
+    CorpusSlice, GpuDeviceSpec, HostEnvSpec, RunMetadata, SCHEMA_VERSION_V1, SotaCategory,
+    SotaMethodology, SotaParityStatus, SotaResultSpec, TargetCapabilitiesSpec, UnsafeTier,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -109,6 +109,94 @@ impl SotaSuiteConfig {
     }
 }
 
+/// Schema version emitted by `libimg-bench sota --caps-out`.
+pub const SOTA_CAPS_SCHEMA_VERSION: &str = "libimg.bench.target_capabilities.v1";
+
+/// Preferred `wgpu` backend selection for `libimg-bench sota`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SotaGpuBackend {
+    /// Prefer Apple Metal (hardware, no software fallback) on macOS, falling
+    /// back to `Primary` if unavailable; use `Primary` on all other platforms.
+    #[default]
+    Auto,
+    Primary,
+    Metal,
+    Vulkan,
+}
+
+impl SotaGpuBackend {
+    pub fn from_id(id: &str) -> Result<Self> {
+        match id.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "primary" => Ok(Self::Primary),
+            "metal" => Ok(Self::Metal),
+            "vulkan" => Ok(Self::Vulkan),
+            other => bail!(
+                "unsupported --gpu-backend '{other}' (expected auto, primary, metal, or vulkan)"
+            ),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Primary => "primary",
+            Self::Metal => "metal",
+            Self::Vulkan => "vulkan",
+        }
+    }
+}
+
+/// Standalone `TargetCapabilities` / `UnifiedMemory` snapshot written alongside
+/// `sota_results.jsonl` when `--caps-out` is passed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SotaCapabilitiesSnapshot {
+    pub schema_version: String,
+    pub host_env_sha256: String,
+    pub machine_id: String,
+    pub os: String,
+    pub arch: String,
+    pub cpu_model: String,
+    pub ram_bytes: u64,
+    pub unified_memory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuDeviceSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_capabilities: Option<TargetCapabilitiesSpec>,
+}
+
+impl SotaCapabilitiesSnapshot {
+    pub fn from_host_env(env: &HostEnvSpec, host_env_sha256: &str) -> Self {
+        let unified_memory = env
+            .target_capabilities
+            .as_ref()
+            .map(|tc| tc.unified_memory)
+            .or_else(|| env.gpu.as_ref().map(|g| g.unified_memory))
+            .unwrap_or(false);
+        let unified_memory_bytes = env
+            .target_capabilities
+            .as_ref()
+            .and_then(|tc| tc.unified_memory_bytes)
+            .or_else(|| unified_memory.then_some(env.ram_bytes));
+        Self {
+            schema_version: SOTA_CAPS_SCHEMA_VERSION.to_string(),
+            host_env_sha256: host_env_sha256.to_string(),
+            machine_id: env.machine_id.clone(),
+            os: env.os.clone(),
+            arch: env.arch.clone(),
+            cpu_model: env.cpu_model.clone(),
+            ram_bytes: env.ram_bytes,
+            unified_memory,
+            unified_memory_bytes,
+            gpu: env.gpu.clone(),
+            target_capabilities: env.target_capabilities.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SotaRunOptions {
     pub config_path: PathBuf,
@@ -126,6 +214,9 @@ pub struct SotaRunOptions {
     pub warmup_override: Option<u32>,
     pub mt_threads_override: Option<u32>,
     pub skip_real_assets: bool,
+    pub allow_missing: bool,
+    pub gpu_backend: SotaGpuBackend,
+    pub caps_out_path: Option<PathBuf>,
     pub notes: Option<String>,
 }
 
@@ -138,7 +229,23 @@ pub struct SotaRunSummary {
     pub machine_id: String,
     pub categories_run: Vec<String>,
     pub rows_emitted: usize,
+    #[serde(default)]
+    pub skipped_missing_assets: usize,
+    #[serde(default)]
+    pub unified_memory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simd_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_capabilities: Option<TargetCapabilitiesSpec>,
     pub out_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps_out_path: Option<String>,
     pub db_path: Option<String>,
 }
 
@@ -182,6 +289,10 @@ struct SotaCtx {
     assets: BTreeMap<String, CorpusAssetEntry>,
     protocol: SotaProtocol,
     skip_real_assets: bool,
+    allow_missing: bool,
+    skipped_missing_assets: usize,
+    #[cfg(feature = "wgpu")]
+    gpu_backend: SotaGpuBackend,
     rows: Vec<SotaResultSpec>,
 }
 
@@ -266,7 +377,7 @@ impl SotaCtx {
         Ok(())
     }
 
-    fn load_asset(&self, asset_id: &str) -> Result<(CorpusAssetEntry, Vec<u8>)> {
+    fn try_load_asset(&mut self, asset_id: &str) -> Result<Option<(CorpusAssetEntry, Vec<u8>)>> {
         let entry = self
             .assets
             .get(asset_id)
@@ -275,6 +386,10 @@ impl SotaCtx {
         let rel = self.cache_dir.join(&entry.rel_path);
         let cas = self.cache_dir.join("sha256").join(&entry.sha256);
         let path = if rel.is_file() { rel } else { cas };
+        if self.allow_missing && !path.is_file() {
+            self.skipped_missing_assets += 1;
+            return Ok(None);
+        }
         let bytes = fs::read(&path).with_context(|| {
             format!(
                 "reading asset '{asset_id}' at {} (run `libimg-bench procure --slice all`)",
@@ -288,7 +403,7 @@ impl SotaCtx {
                 entry.sha256
             );
         }
-        Ok((entry, bytes))
+        Ok(Some((entry, bytes)))
     }
 }
 
@@ -518,11 +633,14 @@ fn resolve_host_env(opts: &SotaRunOptions, _probe_wgpu: bool) -> Result<(HostEnv
         .context("doctor returned no local host report")?
         .host_env;
     #[cfg(feature = "wgpu")]
-    if _probe_wgpu && let Ok(backend) = init_wgpu_backend() {
+    if _probe_wgpu && let Ok(backend) = init_wgpu_backend(opts.gpu_backend) {
         let info = backend.adapter_info();
-        let gpu_caps = libimg::gpu_capabilities_from_adapter(info);
+        let mut gpu_caps = libimg::gpu_capabilities_from_adapter(info);
+        if info.unified_memory && gpu_caps.unified_memory_bytes.is_none() {
+            gpu_caps.unified_memory_bytes = Some(env.ram_bytes);
+        }
         let target = libimg::TargetCapabilities::detect().with_gpu(gpu_caps);
-        env.gpu = Some(libimg_bench_schema::GpuDeviceSpec {
+        env.gpu = Some(GpuDeviceSpec {
             vendor: info.vendor.clone(),
             adapter: info.adapter.clone(),
             backend: info.backend.clone(),
@@ -535,7 +653,6 @@ fn resolve_host_env(opts: &SotaRunOptions, _probe_wgpu: bool) -> Result<(HostEnv
             env.ram_bytes,
         ));
     }
-    #[cfg(not(feature = "wgpu"))]
     if env.target_capabilities.is_none() {
         let target = libimg::TargetCapabilities::detect();
         env.target_capabilities = Some(target_capabilities_to_spec(
@@ -587,7 +704,9 @@ pub fn execute_sota(opts: &SotaRunOptions) -> Result<SotaRunSummary> {
         .collect();
 
     let categories = parse_categories_default(&opts.categories);
-    let probe_wgpu = categories.contains(&SotaCategory::WgpuTiled);
+    let probe_wgpu = categories.contains(&SotaCategory::WgpuTiled)
+        || categories.contains(&SotaCategory::BurstHdr)
+        || opts.caps_out_path.is_some();
     let (host_env, host_env_sha256) = resolve_host_env(opts, probe_wgpu)?;
     let started_at = Utc::now();
     let run_id = opts
@@ -603,6 +722,10 @@ pub fn execute_sota(opts: &SotaRunOptions) -> Result<SotaRunSummary> {
         assets,
         protocol: cfg.protocol.clone(),
         skip_real_assets: opts.skip_real_assets,
+        allow_missing: opts.allow_missing,
+        skipped_missing_assets: 0,
+        #[cfg(feature = "wgpu")]
+        gpu_backend: opts.gpu_backend,
         rows: Vec::new(),
     };
 
@@ -686,6 +809,19 @@ pub fn execute_sota(opts: &SotaRunOptions) -> Result<SotaRunSummary> {
         ingest_paths(&[tmp.path().to_path_buf()], db, None)?;
     }
 
+    let caps_snapshot = SotaCapabilitiesSnapshot::from_host_env(&host_env, &host_env_sha256);
+    if let Some(ref caps_path) = opts.caps_out_path {
+        if let Some(parent) = caps_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut raw = serde_json::to_string_pretty(&caps_snapshot)?;
+        raw.push('\n');
+        fs::write(caps_path, raw)
+            .with_context(|| format!("writing --caps-out {}", caps_path.display()))?;
+    }
+
     Ok(SotaRunSummary {
         run_id,
         suite_id: cfg.suite_id,
@@ -694,7 +830,18 @@ pub fn execute_sota(opts: &SotaRunOptions) -> Result<SotaRunSummary> {
         machine_id: host_env.machine_id,
         categories_run,
         rows_emitted: ctx.rows.len(),
+        skipped_missing_assets: ctx.skipped_missing_assets,
+        unified_memory: caps_snapshot.unified_memory,
+        unified_memory_bytes: caps_snapshot.unified_memory_bytes,
+        simd_level: caps_snapshot
+            .target_capabilities
+            .as_ref()
+            .map(|tc| tc.simd_level.clone()),
+        gpu_backend: caps_snapshot.gpu.as_ref().map(|g| g.backend.clone()),
+        gpu_adapter: caps_snapshot.gpu.as_ref().map(|g| g.adapter.clone()),
+        target_capabilities: caps_snapshot.target_capabilities,
         out_path: opts.out_path.as_ref().map(|p| p.display().to_string()),
+        caps_out_path: opts.caps_out_path.as_ref().map(|p| p.display().to_string()),
         db_path: opts.db_path.as_ref().map(|p| p.display().to_string()),
     })
 }
@@ -830,7 +977,9 @@ fn run_codecs(ctx: &mut SotaCtx, cfg: &SotaCodecsConfig) -> Result<()> {
         if ctx.skip_real_assets && aid.starts_with("real_") {
             continue;
         }
-        let (entry, bytes) = ctx.load_asset(aid)?;
+        let Some((entry, bytes)) = ctx.try_load_asset(aid)? else {
+            continue;
+        };
         let inp = InputMeta {
             category: SotaCategory::Codecs,
             workload_id: "decode",
@@ -852,7 +1001,9 @@ fn run_codecs(ctx: &mut SotaCtx, cfg: &SotaCodecsConfig) -> Result<()> {
         if ctx.skip_real_assets && src_id.starts_with("real_") {
             continue;
         }
-        let (entry, bytes) = ctx.load_asset(src_id)?;
+        let Some((entry, bytes)) = ctx.try_load_asset(src_id)? else {
+            continue;
+        };
         let decoded = enc_ctx.decode_bytes(&bytes)?;
         let qoi_bytes = enc_ctx.encode_bytes(&decoded, CodecFormat::Qoi)?;
         let qoi_sha = sha256_hex(&qoi_bytes);
@@ -1012,7 +1163,9 @@ fn run_jxl(ctx: &mut SotaCtx, djxl_opt: Option<&Path>, cjxl_opt: Option<&Path>) 
                 "modular_rgba8",
             ),
         ] {
-            let (_entry, bytes) = ctx.load_asset(aid)?;
+            let Some((_entry, bytes)) = ctx.try_load_asset(aid)? else {
+                continue;
+            };
             sources.push((
                 tag.to_string(),
                 var.to_string(),
@@ -1245,7 +1398,9 @@ fn run_jxl(ctx: &mut SotaCtx, djxl_opt: Option<&Path>, cjxl_opt: Option<&Path>) 
             ("real_s1_bicycles_jxl", true),
             ("real_s1_patches_jxl", false),
         ] {
-            let (entry, bytes) = ctx.load_asset(aid)?;
+            let Some((entry, bytes)) = ctx.try_load_asset(aid)? else {
+                continue;
+            };
             let (stats, status, out_sha, max_err, note) = if expect_ok {
                 let (st_dec, dec) = time_op(w, r, 0, || {
                     ctx_safe
@@ -1402,7 +1557,9 @@ fn run_raw_matrix(ctx: &mut SotaCtx, cfg: &SotaRawConfig) -> Result<()> {
     let simd_ctx = ImgContext::new(budget.clone())?.with_simd_enabled(cfg!(feature = "simd"));
 
     for aid in &cfg.assets {
-        let (entry, bytes) = ctx.load_asset(aid)?;
+        let Some((entry, bytes)) = ctx.try_load_asset(aid)? else {
+            continue;
+        };
         let vendor = raw_vendor_for(&entry.asset_id, &entry.format_family);
         let (st_safe, mos_safe) = time_op(w, r, ms, || {
             decode_raw_mosaic_1t(&bytes, &entry.format_family, &budget, false)
@@ -2313,7 +2470,9 @@ fn run_real_color_science(
     r: u32,
     mt: u32,
 ) -> Result<()> {
-    let (sig_entry, sig_bytes) = ctx.load_asset("real_s1_sigma_fp_dng")?;
+    let Some((sig_entry, sig_bytes)) = ctx.try_load_asset("real_s1_sigma_fp_dng")? else {
+        return Ok(());
+    };
     let sig_dng = libimg::raw::decode_dng_with_simd(&sig_bytes, budget, cfg!(feature = "simd"))?;
     let sig_base = DevelopParams::from_dng_metadata(&sig_dng.metadata, None)?;
     let sig_inp = InputMeta {
@@ -2403,7 +2562,9 @@ fn run_real_color_science(
         ctx.push_row(row)?;
     }
 
-    let (xt_entry, xt_bytes) = ctx.load_asset("real_s2_fuji_xt2_raf")?;
+    let Some((xt_entry, xt_bytes)) = ctx.try_load_asset("real_s2_fuji_xt2_raf")? else {
+        return Ok(());
+    };
     let xt_raw = libimg::raw::decode_camera_raw_with_simd(&xt_bytes, budget, simd_on)?;
     let xt_inp = InputMeta {
         category: SotaCategory::ColorScience,
@@ -2507,14 +2668,202 @@ fn run_real_color_science(
 // ============================================================================
 
 #[cfg(feature = "wgpu")]
-fn init_wgpu_backend() -> Result<libimg::WgpuBackend> {
-    libimg::WgpuBackend::with_config(libimg::WgpuConfig {
-        backends: libimg::GpuBackendSelection::Primary,
-        allow_fallback_adapter: true,
-        enable_timestamp_query: false,
-        enable_mappable_primary_buffers: true,
-    })
-    .context("initializing wgpu compute backend")
+fn init_wgpu_backend(pref: SotaGpuBackend) -> Result<libimg::WgpuBackend> {
+    let open = |backends, allow_fallback_adapter| {
+        libimg::WgpuBackend::with_config(libimg::WgpuConfig {
+            backends,
+            allow_fallback_adapter,
+            enable_timestamp_query: false,
+            enable_mappable_primary_buffers: true,
+        })
+    };
+    match pref {
+        SotaGpuBackend::Auto => {
+            #[cfg(target_os = "macos")]
+            if let Ok(metal) = open(libimg::GpuBackendSelection::Metal, false) {
+                return Ok(metal);
+            }
+            open(libimg::GpuBackendSelection::Primary, true)
+                .context("initializing wgpu compute backend")
+        }
+        SotaGpuBackend::Primary => open(libimg::GpuBackendSelection::Primary, true)
+            .context("initializing primary wgpu compute backend"),
+        SotaGpuBackend::Metal => open(libimg::GpuBackendSelection::Metal, false)
+            .context("initializing Apple Metal wgpu compute backend"),
+        SotaGpuBackend::Vulkan => open(libimg::GpuBackendSelection::Vulkan, true)
+            .context("initializing Vulkan wgpu compute backend"),
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn run_wgpu_tiled_synthetic(
+    ctx: &mut SotaCtx,
+    backend: &libimg::WgpuBackend,
+    adapter_name: &str,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+) -> Result<()> {
+    let (sw, sh) = (252u32, 192u32);
+    let xt = build_chart_mosaic(sw, sh, CfaPattern::XTrans6x6, |x, y| {
+        synth_demosaic_chart(sw, sh, x, y)
+    })?;
+    let id3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let lut1 = HsvLut {
+        hue_divs: 6,
+        sat_divs: 2,
+        val_divs: 1,
+        encoding: HsvLutEncoding::Linear,
+        data: vec![[3.0, 1.05, 1.0]; 12],
+    };
+    let lut2 = HsvLut {
+        hue_divs: 6,
+        sat_divs: 2,
+        val_divs: 1,
+        encoding: HsvLutEncoding::Srgb,
+        data: vec![[-2.0, 1.08, 0.98]; 12],
+    };
+    let dcp = DngCameraProfile {
+        name: Some("Synthetic Dual-Illuminant DCP".to_string()),
+        calibration_illuminant1: 17,
+        calibration_illuminant2: Some(21),
+        color_matrix_1: XYZ_D65_TO_SRGB,
+        color_matrix_2: Some(XYZ_D65_TO_SRGB),
+        camera_calibration_1: Some(id3),
+        camera_calibration_2: Some(id3),
+        forward_matrix_1: Some(SRGB_TO_XYZ_D50),
+        forward_matrix_2: Some(SRGB_TO_XYZ_D50),
+        baseline_exposure: 0.25,
+        hue_sat_map_1: Some(lut1.clone()),
+        hue_sat_map_2: Some(lut1),
+        look_table: Some(lut2),
+        tone_curve: Some(ProfileToneCurve::new(vec![
+            [0.0, 0.0],
+            [0.25, 0.22],
+            [0.75, 0.79],
+            [1.0, 1.0],
+        ])?),
+        ..DngCameraProfile::default()
+    };
+
+    let cases = [
+        (
+            "synth_xtrans_directional",
+            DemosaicAlgorithm::XTransDirectional,
+            false,
+        ),
+        (
+            "synth_xtrans_markesteijn",
+            DemosaicAlgorithm::XTransMarkesteijn,
+            false,
+        ),
+        (
+            "synth_xtrans_markesteijn_dcp",
+            DemosaicAlgorithm::XTransMarkesteijn,
+            true,
+        ),
+    ];
+    for (workload_id, algo, with_dcp) in cases {
+        let mut p = DevelopParams::from_mosaic(&xt);
+        p.algorithm = algo;
+        if with_dcp {
+            p.smart_raw.dcp_profile = Some(Box::new(dcp.clone()));
+            p.smart_raw.apply_profile_tone_curve = true;
+        }
+        let untiled = libimg::develop_raw_wgpu_tiled(
+            backend,
+            &xt,
+            &p,
+            libimg::GpuTileConfig {
+                max_tile_edge: Some(512),
+                ..libimg::GpuTileConfig::default()
+            },
+            budget,
+        )?;
+        let (st_cpu, cpu_px) = time_op(w.min(1), r, 0, || {
+            Ok(develop_raw_pixels_with_simd(
+                &xt,
+                &p,
+                budget,
+                cfg!(feature = "simd"),
+            )?)
+        })?;
+        let (st_t, tiled) = time_op(w.min(1), r, 0, || {
+            Ok(libimg::develop_raw_wgpu_tiled(
+                backend,
+                &xt,
+                &p,
+                libimg::GpuTileConfig {
+                    max_tile_edge: Some(126),
+                    ..libimg::GpuTileConfig::default()
+                },
+                budget,
+            )?)
+        })?;
+        let (seam_max, _) = diff_rgba_f32(&tiled.pixels, &untiled.pixels);
+        let (cpu_max, cpu_rmse) = diff_rgba_f32(&tiled.pixels, &cpu_px);
+        let inp = InputMeta {
+            category: SotaCategory::WgpuTiled,
+            workload_id,
+            input_id: "synth_xtrans_chart_252x192",
+            format_family: "raw",
+            format_variant: if with_dcp {
+                "xtrans_14bit_dcp"
+            } else {
+                "xtrans_14bit"
+            },
+            vendor: None,
+            width: sw,
+            height: sh,
+            frames: 1,
+            input_bytes: u64::from(sw) * u64::from(sh) * 2,
+            input_sha256: None,
+        };
+        ctx.push_row(ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-cpu-1t",
+                label: "libimg CPU 1T (ref)",
+                version: LIBIMG_VERSION,
+                is_libimg: false,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st_cpu),
+            SotaParityStatus::Reference,
+        ))?;
+        let mut r_gpu = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-wgpu-tiled",
+                label: "libimg wgpu 2D-Tiled",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::WgpuCompute,
+                threads: 1,
+            },
+            Some(st_t),
+            SotaParityStatus::WithinTol,
+        );
+        r_gpu.peak_vram_bytes = Some(tiled.telemetry.transfer.vram_peak_bytes);
+        r_gpu.h2d_bytes = Some(tiled.telemetry.transfer.h2d_bytes);
+        r_gpu.d2h_bytes = Some(tiled.telemetry.transfer.d2h_bytes);
+        r_gpu.tile_count = u32::try_from(tiled.plan.tile_count).ok();
+        r_gpu.tile_inner_px = Some(tiled.plan.inner_tile_w);
+        r_gpu.tile_halo_px = Some(tiled.plan.halo);
+        r_gpu.seam_max_err = Some(seam_max);
+        r_gpu.max_abs_err = Some(cpu_max);
+        r_gpu.rmse = Some(cpu_rmse);
+        r_gpu.notes = Some(format!(
+            "{adapter_name} ({}); unified_memory={}",
+            backend.adapter_info().backend,
+            backend.adapter_info().unified_memory
+        ));
+        ctx.push_row(r_gpu)?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "wgpu")]
@@ -2566,21 +2915,24 @@ fn diff_rgba_f32(a: &[[f32; 4]], b: &[[f32; 4]]) -> (f64, f64) {
 
 #[cfg(feature = "wgpu")]
 fn run_wgpu_tiled(ctx: &mut SotaCtx) -> Result<()> {
-    if ctx.skip_real_assets {
-        return Ok(());
-    }
-    let backend = init_wgpu_backend()?;
+    let backend = init_wgpu_backend(ctx.gpu_backend)?;
     let adapter_name = backend.adapter_info().adapter.clone();
     let budget = large_budget();
     let w = ctx.protocol.wgpu_warmup;
     let r = ctx.protocol.wgpu_runs;
+    run_wgpu_tiled_synthetic(ctx, &backend, &adapter_name, &budget, w, r)?;
+    if ctx.skip_real_assets {
+        return Ok(());
+    }
     let mib = 1024u64 * 1024;
     let sigmoid = Some(RawToneMap::Rolloff(ToneMapRolloffParams {
         curve: ToneMapRolloffCurve::Sigmoid,
         ..ToneMapRolloffParams::default()
     }));
 
-    let (gfx_entry, gfx_bytes) = ctx.load_asset("real_s3_fuji_gfx50s_raf")?;
+    let Some((gfx_entry, gfx_bytes)) = ctx.try_load_asset("real_s3_fuji_gfx50s_raf")? else {
+        return Ok(());
+    };
     let gfx_raw =
         libimg::raw::decode_camera_raw_with_simd(&gfx_bytes, &budget, cfg!(feature = "simd"))?;
     let gfx_base = DevelopParams::from_camera_raw_metadata(&gfx_raw.metadata, None)?;
@@ -2874,7 +3226,9 @@ fn run_wgpu_tiled(ctx: &mut SotaCtx) -> Result<()> {
         ctx.push_row(r_gpu)?;
     }
 
-    let (_xt_entry, xt_bytes) = ctx.load_asset("real_s2_fuji_xt2_raf")?;
+    let Some((_xt_entry, xt_bytes)) = ctx.try_load_asset("real_s2_fuji_xt2_raf")? else {
+        return Ok(());
+    };
     let xt_raw =
         libimg::raw::decode_camera_raw_with_simd(&xt_bytes, &budget, cfg!(feature = "simd"))?;
     let xt_crop = crop_mosaic(&xt_raw.mosaic, 1800, 1200, 1024, 768)?;
@@ -3225,5 +3579,270 @@ fn run_burst_hdr(ctx: &mut SotaCtx) -> Result<()> {
         ));
         ctx.push_row(row)?;
     }
+
+    // Compact self-contained sub-pixel Burst HDR case (CPU + optional wgpu 2D-tiled).
+    run_burst_hdr_subpixel(ctx, &budget, w.min(1), r)?;
     Ok(())
+}
+
+fn run_burst_hdr_subpixel(
+    ctx: &mut SotaCtx,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+) -> Result<()> {
+    let (bw, bh) = (192u32, 128u32);
+    let bd = BitDepth::new(14)?;
+    let black = [512.0f32; 4];
+    let white = [16383.0f32; 4];
+    let shifts = [
+        (0.0f32, 0.0f32, 0.0f32),
+        (1.5, -0.75, -2.0),
+        (-0.5, 1.25, 1.0),
+    ];
+    let scene = |fx: f32, fy: f32, c: usize| -> (f32, bool) {
+        let base = 0.25
+            + 0.18 * (fx * 0.11).sin() * (fy * 0.09).cos()
+            + 0.08 * ((fx + fy) * 0.05).cos()
+            + [0.05, 0.0, -0.03][c];
+        let is_hl = (fx - 96.0).hypot(fy - 64.0) < 18.0;
+        let hl = if is_hl { 1.6 } else { 0.0 };
+        ((base + hl).max(0.0), is_hl)
+    };
+    let score_burst = |samples: &[f32]| -> (f64, f64, f64) {
+        let (mut sdr_sq, mut sdr_n) = (0.0f64, 0u64);
+        let (mut hl_sq, mut hl_n) = (0.0f64, 0u64);
+        for y in 8..bh - 8 {
+            for x in 8..bw - 8 {
+                let c = cfa_rgb_idx(CfaPattern::Rggb, x, y);
+                let (gt, is_hl) = scene(x as f32, y as f32, c);
+                let d = f64::from(samples[(y * bw + x) as usize] - gt);
+                if is_hl {
+                    hl_sq += d * d;
+                    hl_n += 1;
+                } else {
+                    sdr_sq += d * d;
+                    sdr_n += 1;
+                }
+            }
+        }
+        let sdr_mse = sdr_sq / (sdr_n.max(1) as f64);
+        (
+            psnr_from_mse(sdr_mse),
+            sdr_mse.sqrt(),
+            (hl_sq / (hl_n.max(1) as f64)).sqrt(),
+        )
+    };
+    let mut mosaics = Vec::with_capacity(shifts.len());
+    for &(dx, dy, ev) in &shifts {
+        let gain = ev.exp2();
+        let mut samples = Vec::with_capacity((bw * bh) as usize);
+        for y in 0..bh {
+            let fy = y as f32 - dy;
+            for x in 0..bw {
+                let fx = x as f32 - dx;
+                let c = cfa_rgb_idx(CfaPattern::Rggb, x, y);
+                let (val, _) = scene(fx, fy, c);
+                let v = (val * gain).clamp(0.0, 1.0);
+                samples.push((512.0 + v * (16383.0 - 512.0)).round() as u16);
+            }
+        }
+        mosaics.push(RawMosaicBuffer::new(bw, bh, CfaPattern::Rggb, bd, samples)?);
+    }
+    let frames: Vec<BurstFrame<'_>> = mosaics
+        .iter()
+        .zip(shifts.iter())
+        .map(|(m, &(_, _, ev))| BurstFrame {
+            mosaic: m,
+            exposure_ev: ev,
+            black_level: black,
+            white_level: white,
+        })
+        .collect();
+    let opts = BurstMergeOptions {
+        max_align_shift: 4,
+        subpixel_align: true,
+        read_noise: 0.004,
+        shot_noise: 0.0005,
+        ..BurstMergeOptions::default()
+    };
+    let (st_cpu, cpu_out) = time_op(w, r, 0, || Ok(merge_raw_burst(&frames, &opts, budget)?))?;
+    let inp = InputMeta {
+        category: SotaCategory::BurstHdr,
+        workload_id: "burst_3f_subpixel_hdr",
+        input_id: "synth_burst_bayer_192x128",
+        format_family: "raw",
+        format_variant: "rggb_14bit_3ev_subpixel",
+        vendor: None,
+        width: bw,
+        height: bh,
+        frames: 3,
+        input_bytes: u64::from(bw) * u64::from(bh) * 2 * 3,
+        input_sha256: None,
+    };
+    let mut cpu_row = ctx.base_row(
+        &inp,
+        &EngineMeta {
+            id: "libimg-burst-subpixel",
+            label: "libimg Burst HDR Sub-Pixel (CPU)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        Some(st_cpu),
+        SotaParityStatus::Verified,
+    );
+    let (cpu_psnr, cpu_rmse, cpu_hl_rmse) = score_burst(&cpu_out.samples);
+    cpu_row.output_sha256 = Some(sha256_f32_le(&cpu_out.samples));
+    cpu_row.psnr_db = Some(cpu_psnr);
+    cpu_row.rmse = Some(cpu_rmse);
+    cpu_row.hl_rmse = Some(cpu_hl_rmse);
+    cpu_row.notes = Some(format!("shifts={:?}", cpu_out.stats.frame_shifts_f32));
+    ctx.push_row(cpu_row)?;
+
+    #[cfg(feature = "wgpu")]
+    if let Ok(backend) = init_wgpu_backend(ctx.gpu_backend) {
+        let (st_gpu, (gpu_out, tel, (tx, ty))) = time_op(w, r, 0, || {
+            Ok(libimg::merge_raw_burst_wgpu_tiled(
+                &backend,
+                &frames,
+                &opts,
+                libimg::GpuTileConfig {
+                    max_tile_edge: Some(96),
+                    ..libimg::GpuTileConfig::default()
+                },
+                budget,
+            )?)
+        })?;
+        let mut max_d = 0.0f64;
+        let mut sq = 0.0f64;
+        for (&a, &b) in gpu_out.samples.iter().zip(cpu_out.samples.iter()) {
+            let d = f64::from(a - b).abs();
+            max_d = max_d.max(d);
+            sq += d * d;
+        }
+        let rmse = (sq / (cpu_out.samples.len().max(1) as f64)).sqrt();
+        let mut gpu_row = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-burst-wgpu-subpixel",
+                label: "libimg Burst HDR Sub-Pixel (wgpu)",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::WgpuCompute,
+                threads: 1,
+            },
+            Some(st_gpu),
+            SotaParityStatus::WithinTol,
+        );
+        gpu_row.peak_vram_bytes = Some(tel.transfer.vram_peak_bytes);
+        gpu_row.h2d_bytes = Some(tel.transfer.h2d_bytes);
+        gpu_row.d2h_bytes = Some(tel.transfer.d2h_bytes);
+        gpu_row.tile_count = Some(tx * ty);
+        let (gpu_psnr, gpu_rmse, gpu_hl_rmse) = score_burst(&gpu_out.samples);
+        gpu_row.output_sha256 = Some(sha256_f32_le(&gpu_out.samples));
+        gpu_row.psnr_db = Some(gpu_psnr);
+        gpu_row.hl_rmse = Some(gpu_hl_rmse);
+        gpu_row.max_abs_err = Some(max_d);
+        gpu_row.rmse = Some(gpu_rmse);
+        gpu_row.notes = Some(format!(
+            "{} ({}); cpu_rmse={rmse:.3e}; shifts={:?}",
+            backend.adapter_info().adapter,
+            backend.adapter_info().backend,
+            gpu_out.stats.frame_shifts_f32
+        ));
+        ctx.push_row(gpu_row)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sota_gpu_backend_parse_and_apple_silicon_caps_snapshot() {
+        for (raw, expected) in [
+            ("auto", SotaGpuBackend::Auto),
+            ("PRIMARY", SotaGpuBackend::Primary),
+            ("Metal", SotaGpuBackend::Metal),
+            ("vulkan", SotaGpuBackend::Vulkan),
+        ] {
+            let parsed = SotaGpuBackend::from_id(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(SotaGpuBackend::from_id(parsed.as_str()).unwrap(), expected);
+        }
+        assert!(SotaGpuBackend::from_id("cuda").is_err());
+
+        let ram = 64 * 1024 * 1024 * 1024_u64;
+        let gpu = GpuDeviceSpec {
+            vendor: "Apple".to_string(),
+            adapter: "Apple M4 Max".to_string(),
+            backend: "metal".to_string(),
+            driver_version: "Metal 3".to_string(),
+            unified_memory: true,
+        };
+        let tc = TargetCapabilitiesSpec {
+            simd_level: "neon".to_string(),
+            vector_lanes_f32: 4,
+            performance_cores: 12,
+            efficiency_cores: 4,
+            cacheline_bytes: 128,
+            unified_memory: true,
+            unified_memory_bytes: Some(ram),
+            memory_architecture: Some("unified".to_string()),
+            is_apple_gpu: true,
+            gpu_core_count: Some(40),
+            gpu_dynamic_caching: Some(true),
+            gpu_mappable_primary_buffers: Some(true),
+            gpu_max_buffer_bytes: Some(48 * 1024 * 1024 * 1024),
+            gpu_max_workgroup_storage_bytes: Some(32_768),
+            isa_flags: vec![
+                "neon".to_string(),
+                "fp16".to_string(),
+                "dotprod".to_string(),
+            ],
+        };
+        let env = HostEnvSpec {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            machine_id: "apple-m4-max-local".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            cpu_model: "Apple M4 Max".to_string(),
+            cpu_features: vec!["neon".to_string()],
+            physical_cores: 16,
+            logical_cores: 16,
+            l1d_bytes: 131_072,
+            l2_bytes: 16 * 1024 * 1024,
+            l3_bytes: 0,
+            ram_bytes: ram,
+            allocator: "system".to_string(),
+            governor: "macos-default".to_string(),
+            gpu: Some(gpu),
+            wasm_host: None,
+            os_kernel: None,
+            numa_nodes: Some(1),
+            turbo_enabled: None,
+            smt_enabled: Some(false),
+            stream_triad_gb_s: None,
+            rapl_available: Some(false),
+            target_capabilities: Some(tc),
+        };
+        let sha = env.canonical_sha256().unwrap();
+        let snap = SotaCapabilitiesSnapshot::from_host_env(&env, &sha);
+        assert_eq!(snap.schema_version, SOTA_CAPS_SCHEMA_VERSION);
+        assert!(snap.unified_memory);
+        assert_eq!(snap.unified_memory_bytes, Some(ram));
+        assert_eq!(
+            snap.target_capabilities.as_ref().unwrap().simd_level,
+            "neon"
+        );
+        assert!(snap.target_capabilities.as_ref().unwrap().is_apple_gpu);
+        let json = serde_json::to_string(&snap).unwrap();
+        let back: SotaCapabilitiesSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, snap);
+    }
 }

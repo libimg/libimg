@@ -278,6 +278,11 @@ pub use libimg_core::{
     ImageSpec, ImgError, ImgResult, OpDescriptor, OpRegistry, Orientation, PixelFormat, Primaries,
     ResourceBudget, SampleType, SeekTier, TileGridSpec, TransferFn,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_core::{
+    CrsSettings, MAX_CRS_TONE_CURVE_POINTS, MAX_XMP_ATTRS_PER_ELEM, MAX_XMP_BYTES, MAX_XMP_DEPTH,
+    MAX_XMP_ENTITY_REFS, MAX_XMP_NODES, XmpDocument, XmpMetadata,
+};
 #[cfg(feature = "parallel")]
 pub use libimg_hal::RayonExecutor;
 pub use libimg_hal::{
@@ -292,6 +297,14 @@ pub use libimg_io::{
     ByteRange, ByteSource, CoalescedSpan, CycleGuard, IoMeter, IoSnapshot, MemorySource,
     MeteredSource, RangeCoalescer, SafeCursor, SliceSource, StreamSource,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_io::{
+    ByteSink, CapturedRange, ChunkObserver, DEFAULT_HEADER_RING_BYTES, DEFAULT_TEE_CHUNK_BYTES,
+    DEFAULT_TEE_IN_FLIGHT_CHUNKS, HeaderRing, MAX_HEADER_RING_BYTES, MAX_RANGE_TAPS,
+    MAX_TEE_CHUNK_BYTES, MAX_TEE_IN_FLIGHT_CHUNKS, MAX_TEE_SINKS, MIN_HEADER_RING_BYTES, MultiSink,
+    PrefixedReader, SinkFailure, TeeErrorPolicy, TeeFanout, TeeOptions, TeeReport, VecSink,
+    WriterSink,
+};
 pub use libimg_ir::{
     AlphaPrecision, CompiledDag, CompiledOpChain, DEFAULT_PYRAMID_TILE_EDGE, DagGraph, DagPlan,
     ImageViewF32, ImageViewF32Mut, MASK_TILE_EDGE, MAX_PYRAMID_LEVELS, MAX_PYRAMID_TILE_EDGE, Mask,
@@ -305,6 +318,18 @@ pub use libimg_ops::{
     RenderingIntent, ResampleFilter, ResampleTable, SpatialOp, ToneMapCurve, ToneMapParams,
     apply_color_op_rgba_f32, apply_local_tone_map_rgba_f32, apply_tone_map_rgba_f32,
     estimate_color_transform_scratch_bytes,
+};
+#[cfg(all(feature = "raw", not(target_arch = "wasm32")))]
+pub use libimg_raw::{
+    CrsMappingReport, MAX_CRS_CCT_KELVIN, MAX_CRS_TINT_ABS, MIN_CRS_CCT_KELVIN,
+    apply_crs_to_develop_params, cct_tint_to_xy, crs_to_develop_params, develop_params_to_crs,
+    xy_to_cct_tint,
+};
+#[cfg(feature = "raw")]
+pub use libimg_raw::{
+    MAX_RAW_PREVIEWS, RawPreview, RawPreviewContainer, RawPreviewEntry, RawPreviewKind,
+    RawPreviewSelection, extract_raw_preview, extract_raw_preview_entry, extract_raw_preview_with,
+    list_raw_previews,
 };
 pub use libimg_store::{
     EvictionTier, FnTileSource, IdleStepReport, IdleSyncPolicy, ImageStore, MipDamage, RepKind,
@@ -416,8 +441,10 @@ pub use libimg_raw::{
 };
 #[cfg(feature = "wgpu")]
 pub use libimg_wgpu::{
-    GpuCfaDenoiseParams, GpuDefringeParams, GpuHotPixelParams, GpuRawDenoiseParams, GpuTileConfig,
-    GpuTilePlan, GpuTileRect, GpuTiledOutput, GpuTuning, GpuXTransDemosaicParams, GpuXTransPattern,
+    GpuBurstFrameF32, GpuBurstOptions, GpuBurstOutput, GpuBurstStats, GpuCfaDenoiseParams,
+    GpuDcpParams, GpuDefringeParams, GpuHotPixelParams, GpuHsvLut, GpuHsvLutEncoding,
+    GpuRawDenoiseParams, GpuTileConfig, GpuTilePlan, GpuTileRect, GpuTiledOutput, GpuTuning,
+    GpuXTransAlgorithm, GpuXTransDemosaicParams, GpuXTransPattern,
 };
 
 /// Convert probed [`GpuAdapterInfo`] into [`libimg_hal::GpuCapabilities`].
@@ -515,22 +542,58 @@ fn to_gpu_xtrans_pattern(
     GpuXTransPattern::from_rgb_indices(indices)
 }
 
+#[cfg(feature = "wgpu")]
+fn to_gpu_hsv_lut(lut: &libimg_raw::HsvLut) -> GpuHsvLut {
+    GpuHsvLut {
+        hue_divs: lut.hue_divs,
+        sat_divs: lut.sat_divs,
+        val_divs: lut.val_divs,
+        encoding: match lut.encoding {
+            libimg_raw::HsvLutEncoding::Linear => GpuHsvLutEncoding::Linear,
+            libimg_raw::HsvLutEncoding::Srgb => GpuHsvLutEncoding::Srgb,
+        },
+        data: lut.data.clone(),
+    }
+}
+
+/// Convert a resolved [`libimg_raw::ResolvedDcpTransform`] into [`GpuDcpParams`].
+#[cfg(feature = "wgpu")]
+pub fn gpu_dcp_params_from_resolved(
+    xform: &libimg_raw::ResolvedDcpTransform<'_>,
+    clamp_output: bool,
+) -> GpuDcpParams {
+    GpuDcpParams {
+        cam_wb_to_srgb: xform.cam_wb_to_srgb,
+        cam_wb_to_prophoto: xform.cam_wb_to_prophoto(),
+        prophoto_to_srgb: xform.prophoto_to_srgb(),
+        exposure_gain: xform.exposure_gain(),
+        illuminant2_weight: (xform.illuminant2_weight as f32).clamp(0.0, 1.0),
+        hue_sat_map_1: xform.hue_sat_map_1().map(to_gpu_hsv_lut),
+        hue_sat_map_2: xform.hue_sat_map_2().map(to_gpu_hsv_lut),
+        look_table: xform.look_table().map(to_gpu_hsv_lut),
+        tone_curve_lut: xform.tone_curve_lut().map(|tc| tc.as_slice().to_vec()),
+        clamp_output,
+    }
+}
+
 /// Build a single-submit, GPU-resident [`GpuGraph`] (`BayerF32 -> RgbaF32`)
 /// matching [`libimg_raw::develop_raw_pixels`] for the given CFA layout and
 /// [`libimg_raw::DevelopParams`], with zero intermediate CPU readbacks.
 ///
 /// Covers pre-demosaic adaptive hot/dead-pixel suppression and CFA denoise,
 /// white-balanced demosaic (`Bilinear`, `MalvarHeCutler`, `Rcd`, `Amaze`,
-/// `DualRcdAmaze`, `XTransBilinear`), highlight recovery (`Clip`, `ColorRatio`,
-/// `Lch`, `Guided`), 3x3 camera-to-linear-sRGB color matrix, radial lateral CA
-/// correction (manual and auto) and edge-gated purple/green defringing,
-/// post-demosaic edge-preserving luma/chroma denoise, global/local/roll-off tone
-/// mapping (including `Sigmoid`), and optional `[0, 1]` output clamping.
+/// `DualRcdAmaze`, `XTransBilinear`, `XTransDirectional`, `XTransMarkesteijn`),
+/// highlight recovery (`Clip`, `ColorRatio`, `Lch`, `Guided`), 3x3
+/// camera-to-linear-sRGB color matrix or full dual-illuminant Adobe DCP
+/// (`ColorMatrix1/2`, `CameraCalibration1/2`, `ForwardMatrix1/2`,
+/// `BaselineExposure`, `HueSatMap1/2`, `LookTable`, `ProfileToneCurve`), radial
+/// lateral CA correction (manual and auto) and edge-gated purple/green
+/// defringing, post-demosaic edge-preserving luma/chroma denoise,
+/// global/local/roll-off tone mapping (including `Sigmoid`), and optional
+/// `[0, 1]` output clamping.
 ///
 /// Returns [`ImgError::UnsupportedFeature`] (never silently falling back to CPU)
-/// for `DemosaicAlgorithm::{XTransDirectional, XTransMarkesteijn}`,
-/// `SmartRawOptions::dcp_profile`, or a non-identity
-/// `SmartRawOptions::lens_profile`.
+/// only for a non-identity `SmartRawOptions::lens_profile`.
 #[cfg(feature = "wgpu")]
 pub fn build_smartraw_gpu_graph(
     pattern: CfaPattern,
@@ -543,12 +606,6 @@ pub fn build_smartraw_gpu_graph(
     params.algorithm.validate_for_pattern(pattern)?;
 
     let sr = &params.smart_raw;
-    if sr.dcp_profile.is_some() {
-        return Err(ImgError::unsupported(
-            "GPU SmartRAW graph does not support SmartRawOptions::dcp_profile",
-            None,
-        ));
-    }
     if sr.lens_profile.as_deref().is_some_and(|l| !l.is_identity()) {
         return Err(ImgError::unsupported(
             "GPU SmartRAW graph does not support non-identity SmartRawOptions::lens_profile",
@@ -596,34 +653,56 @@ pub fn build_smartraw_gpu_graph(
         }
     }
 
-    let bayer_algo = match params.algorithm {
-        DemosaicAlgorithm::Bilinear => Some(GpuBayerAlgorithm::Bilinear),
-        DemosaicAlgorithm::MalvarHeCutler => Some(GpuBayerAlgorithm::MalvarHeCutler),
-        DemosaicAlgorithm::Rcd => Some(GpuBayerAlgorithm::Rcd),
-        DemosaicAlgorithm::Amaze => Some(GpuBayerAlgorithm::Amaze),
-        DemosaicAlgorithm::DualRcdAmaze => Some(GpuBayerAlgorithm::DualRcdAmaze),
-        DemosaicAlgorithm::XTransBilinear => None,
-        DemosaicAlgorithm::XTransDirectional | DemosaicAlgorithm::XTransMarkesteijn => {
-            return Err(ImgError::unsupported(
-                format!(
-                    "GPU SmartRAW graph does not support DemosaicAlgorithm::{:?}",
-                    params.algorithm
-                ),
-                None,
-            ));
+    match params.algorithm {
+        DemosaicAlgorithm::Bilinear => {
+            graph.bayer_demosaic(GpuBayerDemosaicParams {
+                pattern,
+                algorithm: GpuBayerAlgorithm::Bilinear,
+                wb_gains,
+            });
         }
-    };
-    if let Some(algorithm) = bayer_algo {
-        graph.bayer_demosaic(GpuBayerDemosaicParams {
-            pattern,
-            algorithm,
-            wb_gains,
-        });
-    } else {
-        graph.xtrans_demosaic(GpuXTransDemosaicParams {
-            pattern: gpu_xtrans.unwrap_or(GpuXTransPattern::STANDARD),
-            wb_gains,
-        });
+        DemosaicAlgorithm::MalvarHeCutler => {
+            graph.bayer_demosaic(GpuBayerDemosaicParams {
+                pattern,
+                algorithm: GpuBayerAlgorithm::MalvarHeCutler,
+                wb_gains,
+            });
+        }
+        DemosaicAlgorithm::Rcd => {
+            graph.bayer_demosaic(GpuBayerDemosaicParams {
+                pattern,
+                algorithm: GpuBayerAlgorithm::Rcd,
+                wb_gains,
+            });
+        }
+        DemosaicAlgorithm::Amaze => {
+            graph.bayer_demosaic(GpuBayerDemosaicParams {
+                pattern,
+                algorithm: GpuBayerAlgorithm::Amaze,
+                wb_gains,
+            });
+        }
+        DemosaicAlgorithm::DualRcdAmaze => {
+            graph.bayer_demosaic(GpuBayerDemosaicParams {
+                pattern,
+                algorithm: GpuBayerAlgorithm::DualRcdAmaze,
+                wb_gains,
+            });
+        }
+        DemosaicAlgorithm::XTransBilinear
+        | DemosaicAlgorithm::XTransDirectional
+        | DemosaicAlgorithm::XTransMarkesteijn => {
+            let algorithm = match params.algorithm {
+                DemosaicAlgorithm::XTransDirectional => GpuXTransAlgorithm::Directional,
+                DemosaicAlgorithm::XTransMarkesteijn => GpuXTransAlgorithm::Markesteijn,
+                _ => GpuXTransAlgorithm::Bilinear,
+            };
+            graph.xtrans_demosaic(GpuXTransDemosaicParams {
+                pattern: gpu_xtrans.unwrap_or(GpuXTransPattern::STANDARD),
+                algorithm,
+                wb_gains,
+            });
+        }
     }
 
     if !sr.highlight_recovery.is_off() {
@@ -647,11 +726,20 @@ pub fn build_smartraw_gpu_graph(
     let has_defringe = !sr.defringe.is_off();
     let has_rgba_denoise = sr.denoise.has_rgba_stage();
     let has_tone_map = sr.tone_map.is_some();
-    let mut cm = GpuOpChainParams::color_matrix_3x3(cam_wb_to_srgb);
-    if params.clamp_output && !has_defringe && !has_rgba_denoise && !has_tone_map {
-        cm.clamp = Some(([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
+    let fuse_clamp = params.clamp_output && !has_defringe && !has_rgba_denoise && !has_tone_map;
+    if let Some(ref dcp) = sr.dcp_profile {
+        let resolved = dcp.resolve_transform_with_tone_curve(
+            params.as_shot_neutral,
+            sr.apply_profile_tone_curve,
+        )?;
+        graph.dcp_transform(gpu_dcp_params_from_resolved(&resolved, fuse_clamp));
+    } else {
+        let mut cm = GpuOpChainParams::color_matrix_3x3(cam_wb_to_srgb);
+        if fuse_clamp {
+            cm.clamp = Some(([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
+        }
+        graph.opchain(cm);
     }
-    graph.opchain(cm);
 
     if has_defringe {
         graph.defringe(GpuDefringeParams {
@@ -862,4 +950,288 @@ pub fn develop_raw_wgpu_tiled(
         plan,
         telemetry,
     })
+}
+
+#[cfg(feature = "wgpu")]
+const fn to_gpu_burst_options(opts: &BurstMergeOptions) -> GpuBurstOptions {
+    GpuBurstOptions {
+        reference_index: opts.reference_index,
+        clip_threshold: opts.clip_threshold,
+        ghost_rejection: opts.ghost_rejection,
+        read_noise: opts.read_noise,
+        shot_noise: opts.shot_noise,
+        block_size: opts.block_size,
+        max_align_shift: opts.max_align_shift,
+        subpixel_align: opts.subpixel_align,
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn from_gpu_burst_output(
+    out: GpuBurstOutput,
+    pattern: CfaPattern,
+    xtrans_pattern: Option<libimg_raw::XTransPattern>,
+    capabilities: DecodeCapabilities,
+) -> (BurstMergeOutput, GpuStageTelemetry, (u32, u32)) {
+    let tiles = (out.stats.tiles_x, out.stats.tiles_y);
+    let merged = BurstMergeOutput {
+        width: out.width,
+        height: out.height,
+        pattern,
+        xtrans_pattern,
+        capabilities,
+        samples: out.samples,
+        stats: BurstMergeStats {
+            frame_count: out.stats.frame_count,
+            reference_index: out.stats.reference_index,
+            reference_ev: out.stats.reference_ev,
+            max_scene_value: out.stats.max_scene_value,
+            clipped_ref_pixels: out.stats.clipped_ref_pixels,
+            recovered_highlight_pixels: out.stats.recovered_highlight_pixels,
+            ghost_rejected_samples: out.stats.ghost_rejected_samples,
+            frame_shifts: out.stats.frame_shifts,
+            frame_shifts_f32: out.stats.frame_shifts_f32,
+        },
+    };
+    (merged, out.telemetry, tiles)
+}
+
+/// GPU-accelerated 2D-tiled Burst HDR align+merge over pre-linearized `f32` CFA
+/// frames, returning `(merged, telemetry, (tiles_x, tiles_y))`.
+#[cfg(feature = "wgpu")]
+pub fn merge_raw_burst_f32_wgpu_tiled(
+    backend: &WgpuBackend,
+    dims: (u32, u32),
+    cfa: (CfaPattern, Option<&libimg_raw::XTransPattern>),
+    frames: &[BurstFrameF32<'_>],
+    options: &BurstMergeOptions,
+    config: GpuTileConfig,
+    budget: &ResourceBudget,
+) -> ImgResult<(BurstMergeOutput, GpuStageTelemetry, (u32, u32))> {
+    options.validate()?;
+    let (pattern, xtrans) = cfa;
+    let (resolved_xt, gpu_xt) = if pattern == CfaPattern::XTrans6x6 {
+        let xp = xtrans
+            .copied()
+            .unwrap_or(libimg_raw::XTransPattern::STANDARD);
+        xp.validate()?;
+        (Some(xp), Some(to_gpu_xtrans_pattern(Some(&xp))?))
+    } else {
+        if xtrans.is_some() {
+            return Err(ImgError::malformed(
+                "xtrans pattern must be None for non-X-Trans CFA burst",
+                None,
+            ));
+        }
+        (None, None)
+    };
+    let gpu_frames: Vec<GpuBurstFrameF32<'_>> = frames
+        .iter()
+        .map(|f| GpuBurstFrameF32::new(f.samples, f.exposure_ev).with_clip_level(f.clip_level))
+        .collect();
+    let out = backend.merge_burst_f32_tiled(
+        dims,
+        (pattern, gpu_xt),
+        &gpu_frames,
+        &to_gpu_burst_options(options),
+        config,
+        budget,
+    )?;
+    let caps = DecodeCapabilities {
+        seek_tier: SeekTier::TierBStrip1D,
+        supports_roi: true,
+        supports_streaming: true,
+        max_bit_depth: 32,
+        min_working_set_bytes: u64::from(dims.0).saturating_mul(4),
+        ..DecodeCapabilities::default()
+    };
+    Ok(from_gpu_burst_output(out, pattern, resolved_xt, caps))
+}
+
+/// GPU-accelerated Burst HDR align+merge over pre-linearized `f32` CFA frames
+/// using default automatic 2D tiling.
+#[cfg(feature = "wgpu")]
+pub fn merge_raw_burst_f32_wgpu(
+    backend: &WgpuBackend,
+    dims: (u32, u32),
+    cfa: (CfaPattern, Option<&libimg_raw::XTransPattern>),
+    frames: &[BurstFrameF32<'_>],
+    options: &BurstMergeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<(BurstMergeOutput, GpuStageTelemetry)> {
+    let (merged, tel, _) = merge_raw_burst_f32_wgpu_tiled(
+        backend,
+        dims,
+        cfa,
+        frames,
+        options,
+        GpuTileConfig::default(),
+        budget,
+    )?;
+    Ok((merged, tel))
+}
+
+/// GPU-accelerated 2D-tiled Burst HDR align+merge over integer `u16`
+/// [`BurstFrame`] mosaics, linearizing each frame under `budget` and matching
+/// CPU [`merge_raw_burst`] quantization variance.
+#[cfg(feature = "wgpu")]
+pub fn merge_raw_burst_wgpu_tiled(
+    backend: &WgpuBackend,
+    frames: &[BurstFrame<'_>],
+    options: &BurstMergeOptions,
+    config: GpuTileConfig,
+    budget: &ResourceBudget,
+) -> ImgResult<(BurstMergeOutput, GpuStageTelemetry, (u32, u32))> {
+    budget.validate()?;
+    options.validate()?;
+    config.validate()?;
+    let n = frames.len();
+    if n == 0 {
+        return Err(ImgError::malformed(
+            "burst must contain at least 1 frame",
+            None,
+        ));
+    }
+    if n > MAX_BURST_FRAMES {
+        return Err(ImgError::malformed_bounds(
+            "burst exceeds MAX_BURST_FRAMES",
+            None,
+            MAX_BURST_FRAMES as u64,
+            n as u64,
+        ));
+    }
+    budget.check_frames(n as u32)?;
+    if options.reference_index >= n {
+        return Err(ImgError::malformed_bounds(
+            "burst reference_index out of range",
+            None,
+            n as u64,
+            options.reference_index as u64,
+        ));
+    }
+    let rf = &frames[options.reference_index];
+    let w = rf.mosaic.width();
+    let h = rf.mosaic.height();
+    let pattern = rf.mosaic.pattern()?;
+    libimg_raw::validate_cfa_pattern(pattern)?;
+    let xtrans = rf.mosaic.xtrans_pattern();
+    let px = budget.check_dimensions(w, h)?;
+    let frame_bytes = px
+        .checked_mul(4)
+        .ok_or_else(|| ImgError::overflow("burst_wgpu_frame_bytes", Some(px), Some(4)))?;
+    let all_norm_bytes = frame_bytes
+        .checked_mul(n as u64)
+        .ok_or_else(|| ImgError::overflow("burst_wgpu_norm_bytes", Some(frame_bytes), None))?;
+    budget.check_alloc_bytes(all_norm_bytes)?;
+    let rem_live = budget.max_live_bytes.saturating_sub(all_norm_bytes);
+    let rem_total = budget.max_total_bytes.saturating_sub(all_norm_bytes);
+    if rem_live == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            all_norm_bytes.saturating_add(1),
+        ));
+    }
+    if rem_total == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::TotalBytes,
+            budget.max_total_bytes,
+            all_norm_bytes.saturating_add(1),
+        ));
+    }
+    let mut norms = Vec::with_capacity(n);
+    let mut qvars = Vec::with_capacity(n);
+    let px_usize = usize::try_from(px)
+        .map_err(|_| ImgError::overflow("burst_wgpu_px_usize", Some(px), None))?;
+    for (i, f) in frames.iter().enumerate() {
+        if f.mosaic.width() != w || f.mosaic.height() != h {
+            return Err(ImgError::malformed(
+                format!(
+                    "burst frame {i} dimensions {}x{} mismatch reference {w}x{h}",
+                    f.mosaic.width(),
+                    f.mosaic.height()
+                ),
+                None,
+            ));
+        }
+        if f.mosaic.pattern()? != pattern || f.mosaic.xtrans_pattern() != xtrans {
+            return Err(ImgError::malformed(
+                format!("burst frame {i} CFA pattern/phase mismatch reference"),
+                None,
+            ));
+        }
+        let mut max_inv = 0.0f64;
+        for p in 0..4 {
+            let b = f.black_level[p];
+            let wl = f.white_level[p];
+            if !b.is_finite() || !wl.is_finite() || wl <= b {
+                return Err(ImgError::malformed(
+                    format!("burst frame {i} phase {p} requires finite white_level > black_level"),
+                    None,
+                ));
+            }
+            let inv = 1.0 / (wl - b);
+            if !inv.is_finite() || inv <= 0.0 {
+                return Err(ImgError::malformed(
+                    format!("burst frame {i} phase {p} white/black span is non-finite"),
+                    None,
+                ));
+            }
+            max_inv = max_inv.max(f64::from(inv));
+        }
+        let half_lsb = (0.5 * max_inv).min(1.0);
+        qvars.push((half_lsb * half_lsb) as f32);
+        let mut dp = libimg_raw::DevelopParams::from_mosaic(f.mosaic);
+        dp.black_level = f.black_level;
+        dp.white_level = f.white_level;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(px_usize).map_err(|_| {
+            ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, frame_bytes)
+        })?;
+        buf.resize(px_usize, 0.0f32);
+        libimg_raw::normalize_mosaic_rect_f32_into(f.mosaic, &dp, (0, 0, w, h), &mut buf)?;
+        norms.push(buf);
+    }
+    let gpu_xt = if pattern == CfaPattern::XTrans6x6 {
+        Some(to_gpu_xtrans_pattern(xtrans.as_ref())?)
+    } else {
+        None
+    };
+    let gpu_frames: Vec<GpuBurstFrameF32<'_>> = frames
+        .iter()
+        .zip(&norms)
+        .zip(&qvars)
+        .map(|((f, s), &qv)| GpuBurstFrameF32::new(s, f.exposure_ev).with_quant_var(qv))
+        .collect();
+    let mut sub_budget = budget.clone();
+    sub_budget.max_live_bytes = rem_live;
+    sub_budget.max_total_bytes = rem_total;
+    let out = backend.merge_burst_f32_tiled(
+        (w, h),
+        (pattern, gpu_xt),
+        &gpu_frames,
+        &to_gpu_burst_options(options),
+        config,
+        &sub_budget,
+    )?;
+    Ok(from_gpu_burst_output(
+        out,
+        pattern,
+        xtrans,
+        rf.mosaic.capabilities,
+    ))
+}
+
+/// GPU-accelerated Burst HDR align+merge over integer `u16` [`BurstFrame`]
+/// mosaics using default automatic 2D tiling.
+#[cfg(feature = "wgpu")]
+pub fn merge_raw_burst_wgpu(
+    backend: &WgpuBackend,
+    frames: &[BurstFrame<'_>],
+    options: &BurstMergeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<(BurstMergeOutput, GpuStageTelemetry)> {
+    let (merged, tel, _) =
+        merge_raw_burst_wgpu_tiled(backend, frames, options, GpuTileConfig::default(), budget)?;
+    Ok((merged, tel))
 }
