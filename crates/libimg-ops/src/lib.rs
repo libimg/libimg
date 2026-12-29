@@ -655,3 +655,14 @@ pub use color_match::{
     linear_srgb_to_lab_d65, linear_srgb_to_xyz_d50, linear_srgb_to_xyz_d65,
     measure_headroom_rgba_f32, sample_chart_patches, srgb_to_lab_d65, xyz_to_lab,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub mod geometry;
+#[cfg(not(target_arch = "wasm32"))]
+pub use geometry::{
+    CropRect, CropSpec, DEFAULT_KEYSTONE_FOCAL, GeometryOutput, GeometryPlan, GeometryTransform,
+    Homography, Keystone, MAX_DISTORTION_COEFF, MAX_GEOMETRY_SCALE, MAX_KEYSTONE_FOCAL,
+    MAX_KEYSTONE_TILT_DEG, MIN_GEOMETRY_SCALE, MIN_HOMOGRAPHY_DET, MIN_KEYSTONE_FOCAL,
+    MIN_PROJECTIVE_W, RadialDistortion, apply_crop_rgba_f32, apply_crop_rgba_f32_in_place,
+    apply_geometry_plan_rgba_f32_into, apply_geometry_rgba_f32, compute_auto_crop, plan_geometry,
+    resolve_crop,
+};

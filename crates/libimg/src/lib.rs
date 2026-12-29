@@ -1377,3 +1377,14 @@ pub use libimg_raw::{
     develop_raw_with_style, develop_raw_with_style_with_simd, fit_sensor_dcp,
     fit_style_from_raw_pairs, fit_style_from_raw_pairs_with_simd, tone_curve_to_profile_tone_curve,
 };
+
+// Editorial geometry & perspective re-exports (appended at EOF to preserve wasm32 line numbers).
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{
+    CropRect, CropSpec, DEFAULT_KEYSTONE_FOCAL, GeometryOutput, GeometryPlan, GeometryTransform,
+    Homography, Keystone, MAX_DISTORTION_COEFF, MAX_GEOMETRY_SCALE, MAX_KEYSTONE_FOCAL,
+    MAX_KEYSTONE_TILT_DEG, MIN_GEOMETRY_SCALE, MIN_HOMOGRAPHY_DET, MIN_KEYSTONE_FOCAL,
+    MIN_PROJECTIVE_W, RadialDistortion, apply_crop_rgba_f32, apply_crop_rgba_f32_in_place,
+    apply_geometry_plan_rgba_f32_into, apply_geometry_rgba_f32, compute_auto_crop, plan_geometry,
+    resolve_crop,
+};

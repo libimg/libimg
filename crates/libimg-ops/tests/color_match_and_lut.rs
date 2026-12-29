@@ -2137,3 +2137,308 @@ fn spatial_fit_pure_color_tiny_textured_denoised_softness_and_large_proxy() {
     assert_eq!(g.seed, 555);
     assert!((g.strength - 0.03).abs() < 0.01, "g={g:?}");
 }
+
+#[test]
+fn halation_hdr_clamp_merge_validation_and_roi_regressions() {
+    let budget = ResourceBudget::default();
+
+    // `SpatialStages::merge_estimates` drops non-finite and out-of-bounds
+    // stage entries for both `len == 1` and `len >= 2`, across all 5 stages.
+    let bad_all = SpatialStages {
+        vignette: Some(VignetteStage {
+            k2: -0.4,
+            k4: 0.0,
+            center: [f32::NAN, 0.5],
+        }),
+        halation: Some(HalationStage {
+            threshold: f32::NAN,
+            bloom_strength: 0.5,
+            bloom_radius: 4.0,
+            ..HalationStage::default()
+        }),
+        clarity: Some(ClarityStage {
+            amount: f32::NAN,
+            ..ClarityStage::default()
+        }),
+        sharpen: Some(SharpenStage {
+            amount: f32::INFINITY,
+            ..SharpenStage::default()
+        }),
+        grain: Some(GrainStage {
+            strength: f32::NAN,
+            ..GrainStage::default()
+        }),
+    };
+    let bad_oob = SpatialStages {
+        vignette: Some(VignetteStage {
+            k2: -5.0,
+            k4: 0.0,
+            center: [0.5, 0.5],
+        }),
+        halation: Some(HalationStage {
+            threshold: MAX_HALATION_THRESHOLD + 1.0,
+            bloom_strength: 0.5,
+            bloom_radius: 4.0,
+            ..HalationStage::default()
+        }),
+        clarity: Some(ClarityStage {
+            amount: 0.5,
+            radius: MAX_CLARITY_RADIUS + 1.0,
+            edge_eps: 0.04,
+        }),
+        sharpen: Some(SharpenStage {
+            amount: 0.5,
+            radius: MAX_SHARPEN_RADIUS + 1.0,
+            threshold: 0.0,
+        }),
+        grain: Some(GrainStage {
+            strength: 0.1,
+            chroma_ratio: f32::NEG_INFINITY,
+            ..GrainStage::default()
+        }),
+    };
+    for slice in [
+        &[bad_all][..],
+        &[bad_all, SpatialStages::default()][..],
+        &[bad_all, bad_oob][..],
+    ] {
+        let m = SpatialStages::merge_estimates(slice, 77);
+        assert_eq!(m, SpatialStages::default());
+        m.validate().unwrap();
+    }
+
+    // Valid entries survive alongside invalid & `None` entries, and
+    // `merge_vignette` divides by `n_some` (no dilution from `None` pairs).
+    let good = SpatialStages {
+        vignette: Some(VignetteStage {
+            k2: -0.40,
+            k4: 0.08,
+            center: [0.5, 0.5],
+        }),
+        halation: Some(HalationStage {
+            threshold: 0.8,
+            bloom_strength: 0.3,
+            bloom_radius: 6.0,
+            halation_strength: 0.0,
+            halation_radius: 0.0,
+            tint: [1.0, 0.25, 0.05],
+        }),
+        clarity: Some(ClarityStage {
+            amount: 0.35,
+            radius: 6.0,
+            edge_eps: 0.04,
+        }),
+        sharpen: Some(SharpenStage {
+            amount: 0.5,
+            radius: 1.0,
+            threshold: 0.01,
+        }),
+        grain: Some(GrainStage {
+            strength: 0.04,
+            size: 1.5,
+            seed: 1,
+            ..GrainStage::default()
+        }),
+    };
+    let merged = SpatialStages::merge_estimates(
+        &[
+            bad_all,
+            good,
+            SpatialStages::default(),
+            SpatialStages::default(),
+        ],
+        42,
+    );
+    merged.validate().unwrap();
+    let mv = merged
+        .vignette
+        .expect("vignette should not be diluted away");
+    assert!((mv.k2 - (-0.40)).abs() < 1.0e-6, "mv={mv:?}");
+    assert!((mv.k4 - 0.08).abs() < 1.0e-6, "mv={mv:?}");
+    assert!((merged.clarity.unwrap().amount - 0.35).abs() < 1.0e-6);
+    assert!((merged.sharpen.unwrap().amount - 0.5).abs() < 1.0e-6);
+    assert_eq!(merged.grain.unwrap().seed, 42);
+    assert!((merged.halation.unwrap().bloom_strength - 0.3).abs() < 1.0e-6);
+
+    // Build an identity `FittedLook` for HDR halation & large-frame ROI checks.
+    let ramp: Vec<[f32; 3]> = (0..17)
+        .map(|i| {
+            let v = (i as f32) / 16.0;
+            [v, v, v]
+        })
+        .collect();
+    let id_look = fit_look_from_patches(
+        &ramp,
+        &ramp,
+        LutColorSpace::LinearSrgb,
+        &LookFitOptions {
+            lut_size: 17,
+            fit_parametric: false,
+            fit_spatial: false,
+            ..LookFitOptions::single_pair()
+        },
+        &budget,
+    )
+    .unwrap();
+
+    // Extreme HDR `peak_ref = 200.0 > 128.0` (uncompressed `ev_delta = 4.0`,
+    // `rolloff = 0.0`): candidate threshold must be clamped to
+    // `MAX_HALATION_THRESHOLD = 64.0` BEFORE fitting so `bloom_strength` is fit
+    // against excess `200 - 64 = 136` (not `200 - 100 = 100` or smaller, which
+    // would inflate `bloom_strength` from `0.06` to `>= 0.0816`).
+    let mut hdr_look = id_look.clone();
+    hdr_look.raw_edit.edit_delta = libimg_ops::EditDelta {
+        ev_delta: 4.0,
+        ..libimg_ops::EditDelta::default()
+    };
+    hdr_look.raw_edit.highlight_compression = HighlightCompression {
+        knee: 0.8,
+        ceiling: 1.0,
+        rolloff: 0.0,
+        ..HighlightCompression::default()
+    };
+    hdr_look.color_grade.tone_curve = ToneCurve1D::identity(LutColorSpace::LinearSrgb);
+    let (hw, hh) = (128usize, 128usize);
+    let mut hsrc = vec![[0.01f32, 0.01, 0.01, 1.0]; hw * hh];
+    // 6x6 patch (36/16384 = 0.22% > 0.1%) at src = 12.5 -> post-EV s2 = 200.0.
+    for y in 61..67 {
+        for x in 61..67 {
+            hsrc[y * hw + x] = [12.5, 12.5, 12.5, 1.0];
+        }
+    }
+    let mut htgt = hsrc.clone();
+    hdr_look.raw_edit.apply_static_rgba_f32(&mut htgt).unwrap();
+    assert!((htgt[64 * hw + 64][0] - 200.0).abs() < 1.0e-3);
+    let gt_hal = HalationStage {
+        threshold: MAX_HALATION_THRESHOLD,
+        bloom_strength: 0.06,
+        bloom_radius: 10.0,
+        halation_strength: 0.0,
+        halation_radius: 0.0,
+        ..HalationStage::default()
+    };
+    apply_halation_rgba_f32(hw as u32, hh as u32, &mut htgt, &gt_hal, &budget).unwrap();
+    for px in &mut htgt {
+        px[0] = px[0].clamp(0.0, 1.0);
+        px[1] = px[1].clamp(0.0, 1.0);
+        px[2] = px[2].clamp(0.0, 1.0);
+    }
+    let h_est = libimg_ops::fit_spatial_stages_from_pair(
+        &AlignedImagePair {
+            width: hw as u32,
+            height: hh as u32,
+            source_linear: &hsrc,
+            target: &htgt,
+            target_color_space: LutColorSpace::LinearSrgb,
+        },
+        &hdr_look,
+        0,
+        &budget,
+    )
+    .unwrap();
+    let fh = h_est.halation.expect("expected HDR halation fit");
+    assert_eq!(fh.threshold, MAX_HALATION_THRESHOLD, "fh={fh:?}");
+    assert!(
+        (fh.bloom_strength - 0.06).abs() < 0.012,
+        "HDR bloom_strength must match t=64.0 fit (not inflated from t>=100): {fh:?}"
+    );
+    println!(
+        "HDR_HALATION_CLAMP threshold={} bloom_strength={:.5} bloom_radius={}",
+        fh.threshold, fh.bloom_strength, fh.bloom_radius
+    );
+
+    // `ds >= 2` probes `r = 1.0` proxy radius (on 512x512, `ds = 2`,
+    // so a tight `bloom_radius = 2.0` px maps to proxy `r = 1.0`).
+    let (pw, ph) = (512usize, 512usize);
+    let mut psrc = vec![[0.10f32, 0.10, 0.10, 1.0]; pw * ph];
+    for y in 236..276 {
+        for x in 236..276 {
+            psrc[y * pw + x] = [2.0, 2.0, 2.0, 1.0];
+        }
+    }
+    let mut ptgt = psrc.clone();
+    apply_halation_rgba_f32(
+        pw as u32,
+        ph as u32,
+        &mut ptgt,
+        &HalationStage {
+            threshold: 1.0,
+            bloom_strength: 0.6,
+            bloom_radius: 2.0,
+            halation_strength: 0.0,
+            halation_radius: 0.0,
+            ..HalationStage::default()
+        },
+        &budget,
+    )
+    .unwrap();
+    for px in &mut ptgt {
+        px[0] = px[0].clamp(0.0, 1.0);
+        px[1] = px[1].clamp(0.0, 1.0);
+        px[2] = px[2].clamp(0.0, 1.0);
+    }
+    let mut id_uncomp = id_look.clone();
+    id_uncomp.raw_edit.highlight_compression.rolloff = 0.0;
+    let p_est = libimg_ops::fit_spatial_stages_from_pair(
+        &AlignedImagePair {
+            width: pw as u32,
+            height: ph as u32,
+            source_linear: &psrc,
+            target: &ptgt,
+            target_color_space: LutColorSpace::LinearSrgb,
+        },
+        &id_uncomp,
+        0,
+        &budget,
+    )
+    .unwrap();
+    let ph_fit = p_est.halation.expect("expected tight halation fit at ds=2");
+    assert_eq!(
+        ph_fit.bloom_radius, 2.0,
+        "expected r=1.0*ds=2.0: {ph_fit:?}"
+    );
+
+    // `fit_detail_inner` picks a high-gradient off-center 256x256 ROI
+    // when the center 256x256 of a 512x512 frame is completely flat.
+    let mut dsrc = vec![[0.25f32, 0.25, 0.25, 1.0]; pw * ph];
+    for y in 16..112 {
+        for x in 16..112 {
+            let v = if ((x / 6) + (y / 6)) % 2 == 0 {
+                0.15f32
+            } else {
+                0.45f32
+            };
+            dsrc[y * pw + x] = [v, v, v, 1.0];
+        }
+    }
+    let mut dtgt = dsrc.clone();
+    apply_sharpen_rgba_f32(
+        pw as u32,
+        ph as u32,
+        &mut dtgt,
+        &SharpenStage {
+            amount: 0.9,
+            radius: 1.0,
+            threshold: 0.0,
+        },
+        &budget,
+    )
+    .unwrap();
+    let d_est = libimg_ops::fit_detail_stages_from_pair(
+        &AlignedImagePair {
+            width: pw as u32,
+            height: ph as u32,
+            source_linear: &dsrc,
+            target: &dtgt,
+            target_color_space: LutColorSpace::LinearSrgb,
+        },
+        &id_uncomp,
+        0,
+        &budget,
+    )
+    .unwrap();
+    let sh = d_est
+        .sharpen
+        .expect("expected off-center sharpen to be detected via high-gradient ROI");
+    assert!((sh.amount - 0.9).abs() < 0.25, "sh={sh:?}");
+}

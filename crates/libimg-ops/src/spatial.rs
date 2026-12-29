@@ -1515,3 +1515,17 @@ mod tests {
         assert_eq!(tiny_blur, const_img);
     }
 }
+
+// Appended at EOF so `wasm32` line numbers and codegen remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod kernels {
+    #[inline]
+    pub(crate) fn catmull_rom(x: f64) -> f64 {
+        super::catmull_rom(x)
+    }
+
+    #[inline]
+    pub(crate) fn lanczos3(x: f64) -> f64 {
+        super::lanczos3(x)
+    }
+}

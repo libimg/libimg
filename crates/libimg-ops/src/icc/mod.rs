@@ -1639,4 +1639,14 @@ pub(crate) mod color_math {
     pub(crate) fn mat3_to_f32(m: &[[f64; 3]; 3]) -> [[f32; 3]; 3] {
         math::mat3_to_f32(m)
     }
+
+    #[inline]
+    pub(crate) fn mul_mat3(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+        math::mul_mat3(a, b)
+    }
+
+    #[inline]
+    pub(crate) fn is_mat3_finite(m: &[[f64; 3]; 3]) -> bool {
+        math::is_mat3_finite(m)
+    }
 }

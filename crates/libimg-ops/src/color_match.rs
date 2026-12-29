@@ -226,7 +226,11 @@ fn try_alloc_cap<T>(count: usize, budget: &ResourceBudget) -> ImgResult<Vec<T>> 
     Ok(v)
 }
 
-fn try_alloc_filled<T: Clone>(count: usize, val: T, budget: &ResourceBudget) -> ImgResult<Vec<T>> {
+pub(crate) fn try_alloc_filled<T: Clone>(
+    count: usize,
+    val: T,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<T>> {
     let mut v = try_alloc_cap(count, budget)?;
     v.resize(count, val);
     Ok(v)
@@ -1090,62 +1094,9 @@ impl QuadHomography {
     fn from_corners(corners: [[f32; 2]; 4]) -> ImgResult<Self> {
         let mut p = [[0.0f64; 2]; 4];
         for (dst, src) in p.iter_mut().zip(corners.iter()) {
-            if !src[0].is_finite() || !src[1].is_finite() {
-                return Err(ImgError::malformed(
-                    "chart corner coordinates must be finite",
-                    None,
-                ));
-            }
             *dst = [f64::from(src[0]), f64::from(src[1])];
         }
-        let mut crosses = [0.0f64; 4];
-        for i in 0..4 {
-            let a = p[i];
-            let b = p[(i + 1) % 4];
-            let c = p[(i + 2) % 4];
-            crosses[i] = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
-        }
-        let all_pos = crosses.iter().all(|&z| z.is_finite() && z > 0.0);
-        let all_neg = crosses.iter().all(|&z| z.is_finite() && z < 0.0);
-        if !all_pos && !all_neg {
-            return Err(ImgError::malformed(
-                "chart corners must form a strictly convex, non-degenerate quadrilateral",
-                None,
-            ));
-        }
-        let area = 0.5 * (crosses[0].abs() + crosses[2].abs());
-        let min_cross = crosses.iter().fold(f64::MAX, |acc, &z| acc.min(z.abs()));
-        if !area.is_finite() || area < 1.0 || min_cross < 1.0e-6 * area {
-            return Err(ImgError::malformed(
-                "chart corner quadrilateral area is degenerate",
-                None,
-            ));
-        }
-
-        let (x0, y0) = (p[0][0], p[0][1]);
-        let (x1, y1) = (p[1][0], p[1][1]);
-        let (x2, y2) = (p[2][0], p[2][1]);
-        let (x3, y3) = (p[3][0], p[3][1]);
-        let dx1 = x1 - x2;
-        let dx2 = x3 - x2;
-        let dx3 = x0 - x1 + x2 - x3;
-        let dy1 = y1 - y2;
-        let dy2 = y3 - y2;
-        let dy3 = y0 - y1 + y2 - y3;
-        let det = dx1 * dy2 - dx2 * dy1;
-        if !det.is_finite() || det.abs() < 1.0e-12 {
-            return Err(ImgError::malformed(
-                "chart corner homography is singular",
-                None,
-            ));
-        }
-        let g = (dx3 * dy2 - dx2 * dy3) / det;
-        let h = (dx1 * dy3 - dx3 * dy1) / det;
-        let fwd = [
-            [x1 - x0 + g * x1, x3 - x0 + h * x3, x0],
-            [y1 - y0 + g * y1, y3 - y0 + h * y3, y0],
-            [g, h, 1.0],
-        ];
+        let fwd = crate::geometry::unit_square_to_quad(p, 1.0, "chart corner")?;
         let inv = color_math::invert_mat3(&fwd)
             .ok_or_else(|| ImgError::malformed("chart corner homography is singular", None))?;
         Ok(Self { fwd, inv })
@@ -4611,16 +4562,27 @@ impl SpatialStages {
     /// Deterministically combine per-pair fitted [`SpatialStages`] estimates
     /// from a multi-pair calibration sweep, assigning `grain_seed` when grain
     /// is present.
+    ///
+    /// Invalid (non-finite or out-of-bounds) per-pair stage entries failing
+    /// `validate()` are ignored so the returned [`SpatialStages`] always
+    /// satisfies [`Self::validate`].
     pub fn merge_estimates(estimates: &[Self], grain_seed: u32) -> Self {
         if estimates.is_empty() {
             return Self::default();
         }
         if estimates.len() == 1 {
-            let mut s = estimates[0];
-            if let Some(ref mut g) = s.grain {
+            let e = estimates[0];
+            let mut grain = e.grain.filter(|g| g.validate().is_ok());
+            if let Some(ref mut g) = grain {
                 g.seed = grain_seed;
             }
-            return s;
+            return Self {
+                vignette: e.vignette.filter(|v| v.validate().is_ok()),
+                halation: e.halation.filter(|h| h.validate().is_ok()),
+                clarity: e.clarity.filter(|c| c.validate().is_ok()),
+                sharpen: e.sharpen.filter(|s| s.validate().is_ok()),
+                grain,
+            };
         }
         Self {
             vignette: merge_vignette(estimates),
@@ -6340,8 +6302,12 @@ fn fit_halation_inner(
     let pn = proxy.pw * proxy.ph;
     let dsf = proxy.ds as f32;
     let max_r = (0.25 * (proxy.pw.min(proxy.ph) as f32)).min(MAX_HALATION_RADIUS / dsf);
-    let mut radii = [0.0f32; 5];
+    let mut radii = [0.0f32; 6];
     let mut nr = 0usize;
+    if proxy.ds >= 2 && 1.0 <= max_r {
+        radii[nr] = 1.0;
+        nr += 1;
+    }
     for r in [2.0f32, 4.0, 6.0, 10.0, 16.0] {
         if r <= max_r {
             radii[nr] = r;
@@ -6365,14 +6331,15 @@ fn fit_halation_inner(
         pks.sort_unstable_by(f32::total_cmp);
         sorted_quantile(&pks, 0.999).min(proxy.peak_max)
     };
-    if peak_ref < 0.35 {
+    if !peak_ref.is_finite() || peak_ref < 0.35 {
         return Ok(None);
     }
 
+    let t_hi = (peak_ref * 0.95).min(MAX_HALATION_THRESHOLD);
     let mut thresholds = [0.0f32; 4];
     let mut nt = 0usize;
     for frac in [0.50f32, 0.65, 0.78, 0.88] {
-        let t = (frac * peak_ref).clamp(0.25, peak_ref * 0.95);
+        let t = (frac * peak_ref).clamp(0.25, t_hi);
         if nt > 0 && (t - thresholds[nt - 1]).abs() < 0.03 {
             continue;
         }
@@ -6748,9 +6715,12 @@ fn invert_grain_size(rho1_obs: f64) -> (f32, f64) {
     }
     let mut lo = 1.0f64;
     let mut hi = 8.0f64;
-    let (vf_lo, r_lo) = grain_block_stats_for_size(lo);
+    let (_, r_lo) = grain_block_stats_for_size(lo);
     if rho1_obs <= r_lo {
-        return (1.0, vf_lo);
+        // `sample_grain_2d` evaluates `size == 1.0` directly on integer lattice
+        // points (`rho1 = 0`), so pair `size = 1.0` with `white_vf` rather than
+        // the phase-averaged `size -> 1+` variance factor.
+        return (1.0, white_vf);
     }
     let (vf_hi, r_hi) = grain_block_stats_for_size(hi);
     if rho1_obs >= r_hi {
@@ -6766,8 +6736,12 @@ fn invert_grain_size(rho1_obs: f64) -> (f32, f64) {
         }
     }
     let s = 0.5 * (lo + hi);
-    let (vf, _) = grain_block_stats_for_size(s);
-    (s as f32, vf)
+    let sf = s as f32;
+    if sf <= 1.0 {
+        return (1.0, white_vf);
+    }
+    let (vf, _) = grain_block_stats_for_size(f64::from(sf));
+    (sf, vf)
 }
 
 #[derive(Clone, Copy)]
@@ -7103,6 +7077,114 @@ fn fit_grain_inner(
     Ok(Some(stage))
 }
 
+#[inline]
+fn detail_roi_luma(px: [f32; 4], tgt: [f32; 4]) -> Option<f32> {
+    if !px[0].is_finite()
+        || !px[1].is_finite()
+        || !px[2].is_finite()
+        || !tgt[0].is_finite()
+        || !tgt[1].is_finite()
+        || !tgt[2].is_finite()
+    {
+        return None;
+    }
+    let l = rec709_luma([
+        px[0].clamp(0.0, MAX_LINEAR_SRC),
+        px[1].clamp(0.0, MAX_LINEAR_SRC),
+        px[2].clamp(0.0, MAX_LINEAR_SRC),
+    ]);
+    // Compress HDR range so a single bright outlier cannot outweigh rich
+    // midtone edge/texture detail, and skip crushed/near-saturated extremes.
+    let p = (l / (1.0 + l)).sqrt();
+    (p.is_finite() && (0.02..=0.98).contains(&p)).then_some(p)
+}
+
+fn score_detail_roi(
+    pair: &AlignedImagePair<'_>,
+    x0: usize,
+    y0: usize,
+    rw: usize,
+    rh: usize,
+) -> f64 {
+    const STEP: usize = 8;
+    let w = pair.width as usize;
+    let mut score = 0.0f64;
+    let y_end = rh.saturating_sub(1);
+    let x_end = rw.saturating_sub(1);
+    for ry in (0..y_end).step_by(STEP) {
+        let sy = y0 + ry;
+        let row = sy * w;
+        let row1 = (sy + 1) * w;
+        let has_ys = ry + STEP < rh;
+        let rows = if has_ys { (sy + STEP) * w } else { 0 };
+        for rx in (0..x_end).step_by(STEP) {
+            let sx = x0 + rx;
+            let i0 = row + sx;
+            let Some(l0) = detail_roi_luma(pair.source_linear[i0], pair.target[i0]) else {
+                continue;
+            };
+            if let Some(lx) = detail_roi_luma(pair.source_linear[i0 + 1], pair.target[i0 + 1]) {
+                score += f64::from((lx - l0).abs());
+            }
+            if let Some(ly) = detail_roi_luma(pair.source_linear[row1 + sx], pair.target[row1 + sx])
+            {
+                score += f64::from((ly - l0).abs());
+            }
+            // Also probe stride-`STEP` differences so off-phase step edges and
+            // mid-frequency clarity texture are captured without a full scan.
+            if rx + STEP < rw
+                && let Some(lxs) =
+                    detail_roi_luma(pair.source_linear[i0 + STEP], pair.target[i0 + STEP])
+            {
+                score += f64::from((lxs - l0).abs());
+            }
+            if has_ys
+                && let Some(lys) =
+                    detail_roi_luma(pair.source_linear[rows + sx], pair.target[rows + sx])
+            {
+                score += f64::from((lys - l0).abs());
+            }
+        }
+    }
+    score
+}
+
+/// Pick a high-gradient `rw × rh` ROI origin on a bounded `<= 5×5` candidate
+/// grid with zero heap allocation, keeping the center ROI on ties/near-ties.
+fn select_detail_roi(pair: &AlignedImagePair<'_>, rw: usize, rh: usize) -> (usize, usize) {
+    const GRID: usize = 5;
+    let w = pair.width as usize;
+    let h = pair.height as usize;
+    if rw >= w && rh >= h {
+        return (0, 0);
+    }
+    let max_x = w - rw;
+    let max_y = h - rh;
+    let cx = max_x / 2;
+    let cy = max_y / 2;
+    let mut best = (cx, cy);
+    let center_score = score_detail_roi(pair, cx, cy, rw, rh);
+    let min_beat = center_score * 1.05;
+    let mut best_score = center_score;
+    let nx = if max_x == 0 { 1 } else { GRID };
+    let ny = if max_y == 0 { 1 } else { GRID };
+    for iy in 0..ny {
+        let y0 = if ny == 1 { 0 } else { (max_y * iy) / (ny - 1) };
+        for ix in 0..nx {
+            let x0 = if nx == 1 { 0 } else { (max_x * ix) / (nx - 1) };
+            if (x0, y0) == (cx, cy) {
+                continue;
+            }
+            let s = score_detail_roi(pair, x0, y0, rw, rh);
+            if s > 0.0 && s > min_beat && s > best_score {
+                best_score = s;
+                best = (x0, y0);
+            }
+        }
+    }
+    best
+}
+
 fn fit_detail_inner(
     pair: &AlignedImagePair<'_>,
     ctx: DetailFitCtx<'_>,
@@ -7119,8 +7201,7 @@ fn fit_detail_inner(
     }
     let rw = w.min(SPATIAL_FIT_MAX_EDGE);
     let rh = h.min(SPATIAL_FIT_MAX_EDGE);
-    let x0 = (w - rw) / 2;
-    let y0 = (h - rh) / 2;
+    let (x0, y0) = select_detail_roi(pair, rw, rh);
     let rn = rw * rh;
     // `s4_roi` (16) + `l_s` (4) + `l_t` (4) + `valid` (1) = 25 B/px.
     let roi_bytes = (rn as u64) * 16;
@@ -7160,6 +7241,10 @@ fn fit_detail_inner(
     } else {
         None
     };
+    // Estimate grain on pre-Stage-5 `s4_full` before dropping `s4_roi` so peak
+    // scratch stays `<= 37 B/px` and matches the `rw < w || rh < h` path (on
+    // mildly noisy sources with `max_l - min_l <= 0.04` and strong positive
+    // sharpening, sharpened source noise can slightly inflate `excess_var`).
     let grain = fit_grain_inner(pair, ctx, s4_full, &after_roi)?;
 
     let luma_bytes = (rn as u64) * 9;
@@ -7285,7 +7370,10 @@ pub fn fit_detail_stages_from_pair(
 fn merge_vignette(estimates: &[SpatialStages]) -> Option<VignetteStage> {
     let (mut sk2, mut sk4, mut scx, mut scy, mut n_some) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
     for e in estimates {
-        if let Some(v) = e.vignette.filter(|v| !v.is_identity()) {
+        if let Some(v) = e
+            .vignette
+            .filter(|v| v.validate().is_ok() && !v.is_identity())
+        {
             sk2 += f64::from(v.k2);
             sk4 += f64::from(v.k4);
             scx += f64::from(v.center[0]);
@@ -7296,20 +7384,21 @@ fn merge_vignette(estimates: &[SpatialStages]) -> Option<VignetteStage> {
     if n_some == 0 {
         return None;
     }
-    let inv_all = 1.0 / (estimates.len() as f64);
     let inv_some = 1.0 / (n_some as f64);
-    let (k2, k4) = clamp_vignette_coeffs(sk2 * inv_all, sk4 * inv_all);
-    if vignette_max_dev(k2, k4) < 0.04 {
+    let (k2, k4) = clamp_vignette_coeffs(sk2 * inv_some, sk4 * inv_some);
+    let dev = vignette_max_dev(k2, k4);
+    if !dev.is_finite() || dev < 0.04 {
         return None;
     }
-    Some(VignetteStage {
+    let out = VignetteStage {
         k2: k2 as f32,
         k4: k4 as f32,
         center: [
             (scx * inv_some).clamp(0.0, 1.0) as f32,
             (scy * inv_some).clamp(0.0, 1.0) as f32,
         ],
-    })
+    };
+    (out.validate().is_ok() && !out.is_identity()).then_some(out)
 }
 
 fn merge_halation(estimates: &[SpatialStages]) -> Option<HalationStage> {
@@ -7318,7 +7407,10 @@ fn merge_halation(estimates: &[SpatialStages]) -> Option<HalationStage> {
     let (mut shs, mut shr, mut nh) = (0.0f64, 0.0f64, 0usize);
     let mut stint = [0.0f64; 3];
     for e in estimates {
-        if let Some(h) = e.halation.filter(|h| !h.is_identity()) {
+        if let Some(h) = e
+            .halation
+            .filter(|h| h.validate().is_ok() && !h.is_identity())
+        {
             st += f64::from(h.threshold);
             n_all += 1;
             if h.bloom_active() {
@@ -7370,13 +7462,16 @@ fn merge_halation(estimates: &[SpatialStages]) -> Option<HalationStage> {
         halation_radius,
         tint,
     };
-    (!out.is_identity()).then_some(out)
+    (out.validate().is_ok() && !out.is_identity()).then_some(out)
 }
 
 fn merge_clarity(estimates: &[SpatialStages]) -> Option<ClarityStage> {
     let (mut sa, mut sr, mut se, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
     for e in estimates {
-        if let Some(c) = e.clarity.filter(|c| !c.is_identity()) {
+        if let Some(c) = e
+            .clarity
+            .filter(|c| c.validate().is_ok() && !c.is_identity())
+        {
             sa += f64::from(c.amount);
             sr += f64::from(c.radius);
             se += f64::from(c.edge_eps);
@@ -7388,20 +7483,24 @@ fn merge_clarity(estimates: &[SpatialStages]) -> Option<ClarityStage> {
     }
     let inv = 1.0 / (n as f64);
     let amount = (sa * inv).clamp(-1.0, 2.0);
-    if amount.abs() < 0.05 {
+    if !amount.is_finite() || amount.abs() < 0.05 {
         return None;
     }
-    Some(ClarityStage {
+    let out = ClarityStage {
         amount: amount as f32,
         radius: (sr * inv).clamp(0.0, f64::from(MAX_CLARITY_RADIUS)) as f32,
         edge_eps: (se * inv).clamp(1.0e-6, f64::from(MAX_CLARITY_EDGE_EPS)) as f32,
-    })
+    };
+    (out.validate().is_ok() && !out.is_identity()).then_some(out)
 }
 
 fn merge_sharpen(estimates: &[SpatialStages]) -> Option<SharpenStage> {
     let (mut sa, mut sr, mut st, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
     for e in estimates {
-        if let Some(s) = e.sharpen.filter(|s| !s.is_identity()) {
+        if let Some(s) = e
+            .sharpen
+            .filter(|s| s.validate().is_ok() && !s.is_identity())
+        {
             sa += f64::from(s.amount);
             sr += f64::from(s.radius);
             st += f64::from(s.threshold);
@@ -7413,21 +7512,22 @@ fn merge_sharpen(estimates: &[SpatialStages]) -> Option<SharpenStage> {
     }
     let inv = 1.0 / (n as f64);
     let amount = (sa * inv).clamp(-1.0, 3.0);
-    if amount.abs() < 0.06 {
+    if !amount.is_finite() || amount.abs() < 0.06 {
         return None;
     }
-    Some(SharpenStage {
+    let out = SharpenStage {
         amount: amount as f32,
         radius: (sr * inv).clamp(0.0, f64::from(MAX_SHARPEN_RADIUS)) as f32,
         threshold: (st * inv).clamp(0.0, 1.0) as f32,
-    })
+    };
+    (out.validate().is_ok() && !out.is_identity()).then_some(out)
 }
 
 fn merge_grain(estimates: &[SpatialStages], seed: u32) -> Option<GrainStage> {
     let (mut ss, mut ssz, mut sws, mut swm, mut swh, mut sc, mut n) =
         (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
     for e in estimates {
-        if let Some(g) = e.grain.filter(|g| !g.is_identity()) {
+        if let Some(g) = e.grain.filter(|g| g.validate().is_ok() && !g.is_identity()) {
             ss += f64::from(g.strength);
             ssz += f64::from(g.size);
             sws += f64::from(g.shadow_weight);
@@ -7442,10 +7542,10 @@ fn merge_grain(estimates: &[SpatialStages], seed: u32) -> Option<GrainStage> {
     }
     let inv = 1.0 / (n as f64);
     let strength = (ss * inv).clamp(0.0, 1.0);
-    if strength < MIN_GRAIN_STRENGTH {
+    if !strength.is_finite() || strength < MIN_GRAIN_STRENGTH {
         return None;
     }
-    Some(GrainStage {
+    let out = GrainStage {
         strength: strength as f32,
         size: (ssz * inv).clamp(0.25, 16.0) as f32,
         shadow_weight: (sws * inv).clamp(0.0, 4.0) as f32,
@@ -7453,7 +7553,8 @@ fn merge_grain(estimates: &[SpatialStages], seed: u32) -> Option<GrainStage> {
         highlight_weight: (swh * inv).clamp(0.0, 4.0) as f32,
         chroma_ratio: (sc * inv).clamp(0.0, 1.0) as f32,
         seed,
-    })
+    };
+    (out.validate().is_ok() && !out.is_identity()).then_some(out)
 }
 
 fn compose_vignette(a: VignetteStage, b: VignetteStage) -> VignetteStage {
@@ -7987,4 +8088,21 @@ fn peel_spatial_stages_for_pairs(
     }
     fitted.spatial.validate()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GRAIN_BLOCK_SIZE, grain_block_stats_for_size, invert_grain_size};
+
+    #[test]
+    fn invert_grain_size_pairs_unit_size_with_white_variance_factor() {
+        let white_vf = 1.0 - 1.0 / ((GRAIN_BLOCK_SIZE * GRAIN_BLOCK_SIZE) as f64);
+        let (vf_lo, r_lo) = grain_block_stats_for_size(1.0);
+        assert!(r_lo > 0.18 && vf_lo < white_vf);
+        for rho in [f64::NAN, -0.1, 0.0, 0.18, 0.5 * (0.18 + r_lo), r_lo] {
+            assert_eq!(invert_grain_size(rho), (1.0, white_vf));
+        }
+        let (sz, vf) = invert_grain_size(0.5);
+        assert!(sz > 1.0 && vf < white_vf);
+    }
 }

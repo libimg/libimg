@@ -127,3 +127,67 @@ fn style_profile_and_color_match_report_json_roundtrip() {
         assert_eq!(back, rep);
     }
 }
+
+#[test]
+fn geometry_transform_and_crop_spec_json_roundtrip() {
+    use libimg::{
+        BorderMode, CropRect, CropSpec, GeometryTransform, Homography, Keystone, RadialDistortion,
+        ResampleFilter,
+    };
+
+    // Empty JSON object deserializes to exact defaults, and optional fields are omitted.
+    let from_empty: GeometryTransform = serde_json::from_str("{}").unwrap();
+    assert_eq!(from_empty, GeometryTransform::default());
+    let js_def = serde_json::to_string(&from_empty).unwrap();
+    assert!(!js_def.contains("\"homography\""));
+    assert!(!js_def.contains("\"output_size\""));
+    assert!(!js_def.contains("\"crop\""));
+
+    for crop in [
+        CropSpec::Pixels(CropRect::new(10, 20, 300, 200)),
+        CropSpec::Normalized {
+            x: 0.1,
+            y: 0.2,
+            width: 0.5,
+            height: 0.6,
+        },
+        CropSpec::Aspect {
+            aspect_w: 4,
+            aspect_h: 5,
+            anchor: [0.5, 0.25],
+            offset: [-0.05, 0.1],
+        },
+    ] {
+        let tf = GeometryTransform {
+            distortion: RadialDistortion {
+                k1: -0.18,
+                k2: 0.03,
+                center: [0.49, 0.51],
+            },
+            keystone: Keystone {
+                vertical_deg: 12.5,
+                horizontal_deg: -4.0,
+                focal: 1.25,
+            },
+            homography: Some(
+                Homography::new([[1.0, 0.0, 4.0], [0.0, 1.0, -2.0], [0.0, 0.0, 1.0]]).unwrap(),
+            ),
+            rotate_deg: -2.25,
+            scale: 1.1,
+            output_size: Some((800, 600)),
+            auto_crop: true,
+            crop: Some(crop),
+            filter: ResampleFilter::Lanczos3,
+            border: BorderMode::Reflect,
+        };
+        tf.validate().unwrap();
+        let js = serde_json::to_string(&tf).unwrap();
+        let back: GeometryTransform = serde_json::from_str(&js).unwrap();
+        assert_eq!(back, tf);
+    }
+
+    // Minimal aspect JSON defaults `anchor` to `[0.5, 0.5]` and `offset` to `[0.0, 0.0]`.
+    let aspect_min: CropSpec =
+        serde_json::from_str(r#"{"kind":"aspect","aspect_w":16,"aspect_h":9}"#).unwrap();
+    assert_eq!(aspect_min, CropSpec::aspect(16, 9));
+}

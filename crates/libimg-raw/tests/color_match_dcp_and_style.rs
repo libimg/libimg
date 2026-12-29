@@ -776,4 +776,26 @@ fn multi_pair_raw_streaming_recovers_spatial_stages() {
     let fg = fitted.profile.grain.expect("expected multi-pair grain");
     assert_eq!(fg.seed, 9001);
     assert!((fg.strength - 0.03).abs() < 0.01, "fg={fg:?}");
+
+    // `libimg_raw::color_match` re-exports all 5 spatial bound constants.
+    assert_eq!(
+        libimg_raw::color_match::MAX_HALATION_RADIUS,
+        libimg_ops::MAX_HALATION_RADIUS
+    );
+    assert_eq!(
+        libimg_raw::color_match::MAX_HALATION_THRESHOLD,
+        libimg_ops::MAX_HALATION_THRESHOLD
+    );
+    assert_eq!(
+        libimg_raw::color_match::MAX_CLARITY_RADIUS,
+        libimg_ops::MAX_CLARITY_RADIUS
+    );
+    assert_eq!(
+        libimg_raw::color_match::MAX_CLARITY_EDGE_EPS,
+        libimg_ops::MAX_CLARITY_EDGE_EPS
+    );
+    assert_eq!(
+        libimg_raw::color_match::MAX_SHARPEN_RADIUS,
+        libimg_ops::MAX_SHARPEN_RADIUS
+    );
 }

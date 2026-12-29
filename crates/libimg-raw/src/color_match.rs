@@ -29,7 +29,8 @@ use libimg_ops::color_match::{
     fit_look_from_patches, fit_sensor_matrix, fit_spatial_stages_from_pair,
 };
 pub use libimg_ops::color_match::{
-    ClarityStage, GrainStage, HalationStage, SharpenStage, VignetteStage,
+    ClarityStage, GrainStage, HalationStage, MAX_CLARITY_EDGE_EPS, MAX_CLARITY_RADIUS,
+    MAX_HALATION_RADIUS, MAX_HALATION_THRESHOLD, MAX_SHARPEN_RADIUS, SharpenStage, VignetteStage,
 };
 use libimg_ops::lut::{CubeLut, LutColorSpace};
 use libimg_ops::point::validate_exposure;

@@ -2020,4 +2020,126 @@ impl ImgContext {
             &self.budget,
         )
     }
+
+    /// Validate and plan a single-pass [`libimg_ops::GeometryTransform`]
+    /// (including optional inscribed `auto_crop` and editorial `crop`) under
+    /// `self.budget` without reading or allocating pixel buffers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn plan_geometry(
+        &self,
+        src_width: u32,
+        src_height: u32,
+        transform: &libimg_ops::GeometryTransform,
+    ) -> ImgResult<libimg_ops::GeometryPlan> {
+        libimg_ops::plan_geometry(src_width, src_height, transform, &self.budget)
+    }
+
+    /// Execute a single-pass [`libimg_ops::GeometryTransform`] on a dense
+    /// `RGBA_F32` buffer under `self.budget`, allocating only the final cropped
+    /// output buffer (`0` bytes of heap scratch).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_geometry_rgba_f32(
+        &self,
+        src_width: u32,
+        src_height: u32,
+        src: &[[f32; 4]],
+        transform: &libimg_ops::GeometryTransform,
+    ) -> ImgResult<libimg_ops::GeometryOutput> {
+        libimg_ops::apply_geometry_rgba_f32(src_width, src_height, src, transform, &self.budget)
+    }
+
+    /// Execute a single-pass [`libimg_ops::GeometryTransform`] over `image`
+    /// under `self.budget`, preserving `image.spec` pixel format and color
+    /// metadata (clearing `has_gain_map`, matching
+    /// [`Self::execute_spatial_pipeline`]) and honoring [`Self::simd_enabled`]
+    /// for `RGBA_F32` pixel conversion.
+    ///
+    /// Identity-warp crops fitting inside `image` take a direct byte-copy fast
+    /// path for eligible interleaved formats (or in-place `RGBA_F32` crop).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_geometry(
+        &self,
+        image: &DecodedImage,
+        transform: &libimg_ops::GeometryTransform,
+    ) -> ImgResult<(DecodedImage, libimg_ops::GeometryPlan)> {
+        self.budget.validate()?;
+        transform.validate()?;
+        self.budget.check_spec(&image.spec)?;
+        let plan = libimg_ops::plan_geometry(
+            image.spec.width,
+            image.spec.height,
+            transform,
+            &self.budget,
+        )?;
+        let (out_w, out_h) = plan.output_dims();
+        let mut out_spec = image.spec.clone();
+        out_spec.width = out_w;
+        out_spec.height = out_h;
+        out_spec.has_gain_map = false;
+        self.budget.check_spec(&out_spec)?;
+
+        let out_buf_bytes = out_spec.buffer_bytes_u64()?;
+        let rect = plan.output_rect();
+        if plan.is_identity_warp() && rect.fits_in(image.spec.width, image.spec.height) {
+            if let Some(cropped) = self.try_crop_image_bytes(image, &out_spec, rect.x, rect.y)? {
+                return Ok((cropped, plan));
+            }
+            let src_f32_bytes = image
+                .spec
+                .pixel_count()?
+                .checked_mul(16)
+                .ok_or_else(|| ImgError::overflow("apply_geometry_src_rgba_f32", None, None))?;
+            let peak_bytes = src_f32_bytes
+                .checked_add(out_buf_bytes)
+                .ok_or_else(|| ImgError::overflow("apply_geometry_crop_peak_bytes", None, None))?;
+            self.budget.check_alloc_bytes(peak_bytes)?;
+            let mut rgba = self.image_to_rgba_f32(image)?;
+            libimg_ops::spatial::crop_rgba_f32_in_place(
+                image.spec.width,
+                image.spec.height,
+                &mut rgba,
+                (rect.x, rect.y, rect.width, rect.height),
+            )?;
+            let out = self.image_from_rgba_f32(out_spec, image.capabilities, &rgba)?;
+            return Ok((out, plan));
+        }
+
+        let src_f32_bytes = image
+            .spec
+            .pixel_count()?
+            .checked_mul(16)
+            .ok_or_else(|| ImgError::overflow("apply_geometry_src_rgba_f32", None, None))?;
+        let dst_f32_bytes = plan.output_bytes();
+        let exec_live_bytes = src_f32_bytes
+            .checked_add(dst_f32_bytes)
+            .and_then(|v| v.checked_add(plan.scratch_bytes()))
+            .ok_or_else(|| ImgError::overflow("apply_geometry_peak_live_bytes", None, None))?;
+        let pack_live_bytes = dst_f32_bytes
+            .checked_add(out_buf_bytes)
+            .ok_or_else(|| ImgError::overflow("apply_geometry_pack_live_bytes", None, None))?;
+        self.budget
+            .check_alloc_bytes(exec_live_bytes.max(pack_live_bytes))?;
+
+        let src_rgba = self.image_to_rgba_f32(image)?;
+        let warped = plan.apply_rgba_f32(&src_rgba, &self.budget)?;
+        drop(src_rgba);
+        let out = self.image_from_rgba_f32(out_spec, image.capabilities, &warped.pixels)?;
+        Ok((out, plan))
+    }
+
+    /// Apply an editorial [`libimg_ops::CropSpec`] (pixel, normalized, or
+    /// aspect-ratio) to `image` under `self.budget` with zero resampling.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_crop(
+        &self,
+        image: &DecodedImage,
+        spec: &libimg_ops::CropSpec,
+    ) -> ImgResult<(DecodedImage, libimg_ops::CropRect)> {
+        let transform = libimg_ops::GeometryTransform {
+            crop: Some(*spec),
+            ..libimg_ops::GeometryTransform::default()
+        };
+        let (out, plan) = self.apply_geometry(image, &transform)?;
+        Ok((out, plan.output_rect()))
+    }
 }
