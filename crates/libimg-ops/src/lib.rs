@@ -629,7 +629,24 @@ pub use icc::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use lut::{
-    CubeLut, CubeLutKind, LutApplyOptions, LutColorSpace, MAX_CUBE_1D_SIZE, MAX_CUBE_3D_SIZE,
-    MAX_CUBE_LINE_BYTES, MAX_CUBE_LUT_BYTES, MAX_CUBE_TITLE_BYTES, MIN_CUBE_LUT_SIZE,
-    apply_cube_lut_rgba_f32, parse_cube_lut,
+    CubeLut, CubeLutKind, CubeWriteOptions, LutApplyOptions, LutColorSpace, MAX_CUBE_1D_SIZE,
+    MAX_CUBE_3D_SIZE, MAX_CUBE_LINE_BYTES, MAX_CUBE_LUT_BYTES, MAX_CUBE_TITLE_BYTES,
+    MIN_CUBE_LUT_SIZE, apply_cube_lut_rgba_f32, parse_cube_comments, parse_cube_lut,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod color_match;
+#[cfg(not(target_arch = "wasm32"))]
+pub use color_match::{
+    AdaptiveApplyMode, AlignedImagePair, CIE_D50_XYZ, CIE_D65_XYZ, COLORCHECKER_CLASSIC_24,
+    COLORCHECKER_CLASSIC_COLS, COLORCHECKER_CLASSIC_ROWS, ChartGeometry, ChartSampleOptions,
+    ColorCheckerPatch, ColorGradeStage, ColorMatchOptions, ColorMatchReport, DEFAULT_FIT_LUT_SIZE,
+    FittedLook, HeadroomStats, HighlightCompression, LookApplyReport, LookFitOptions,
+    LookStageApply, MAX_CHART_GRID_DIM, MAX_FIT_LUT_SIZE, MAX_TONE_CURVE_KNOTS,
+    MAX_TOTAL_FIT_SAMPLES, MIN_FIT_LUT_SIZE, MIN_TONE_CURVE_KNOTS, PatchRejection, RawEditStage,
+    SampledPatch, SensorFitOptions, SensorMatrixFit, SensorPatchPair, StyleApplyOptions,
+    TonalEnvelopeDelta, ToneCurve1D, apply_look_stages_rgba_f32, bake_combined_look_lut,
+    delta_e_2000_lab, delta_e_2000_rgb, evaluate_color_match, evaluate_color_match_rgba_f32,
+    fit_look_from_pairs, fit_look_from_patches, fit_sensor_matrix, lab_to_xyz,
+    linear_srgb_to_lab_d65, linear_srgb_to_xyz_d50, linear_srgb_to_xyz_d65,
+    measure_headroom_rgba_f32, sample_chart_patches, srgb_to_lab_d65, xyz_to_lab,
 };

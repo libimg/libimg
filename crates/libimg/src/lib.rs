@@ -1347,3 +1347,29 @@ pub use libimg_wgpu::{
     GpuGraphWorkspace, GpuSharpenMode, GpuSharpenParams, MAX_GPU_SHARPEN_AMOUNT,
     MAX_GPU_SHARPEN_SIGMA,
 };
+
+// Camera color-match & StyleProfile re-exports (appended at EOF to preserve wasm32 line numbers).
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{
+    AdaptiveApplyMode, AlignedImagePair, CIE_D50_XYZ, CIE_D65_XYZ, COLORCHECKER_CLASSIC_24,
+    COLORCHECKER_CLASSIC_COLS, COLORCHECKER_CLASSIC_ROWS, ChartGeometry, ChartSampleOptions,
+    ColorCheckerPatch, ColorGradeStage, ColorMatchOptions, ColorMatchReport, CubeWriteOptions,
+    DEFAULT_FIT_LUT_SIZE, FittedLook, HeadroomStats, HighlightCompression, LookApplyReport,
+    LookFitOptions, LookStageApply, MAX_CHART_GRID_DIM, MAX_FIT_LUT_SIZE, MAX_TONE_CURVE_KNOTS,
+    MAX_TOTAL_FIT_SAMPLES, MIN_FIT_LUT_SIZE, MIN_TONE_CURVE_KNOTS, PatchRejection, RawEditStage,
+    SampledPatch, SensorFitOptions, SensorMatrixFit, SensorPatchPair, StyleApplyOptions,
+    TonalEnvelopeDelta, ToneCurve1D, apply_look_stages_rgba_f32, bake_combined_look_lut,
+    delta_e_2000_lab, delta_e_2000_rgb, evaluate_color_match, evaluate_color_match_rgba_f32,
+    fit_look_from_pairs, fit_look_from_patches, fit_sensor_matrix, lab_to_xyz,
+    linear_srgb_to_lab_d65, linear_srgb_to_xyz_d50, linear_srgb_to_xyz_d65,
+    measure_headroom_rgba_f32, parse_cube_comments, sample_chart_patches, srgb_to_lab_d65,
+    xyz_to_lab,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_raw::{
+    CalibrationIlluminant, ClarityStage, FittedSensorDcp, FittedStyleProfile, GrainStage,
+    HalationStage, IlluminantCalibration, RawStyleApply, RawStylePair, STYLE_PROFILE_VERSION,
+    SensorDcpOptions, SharpenStage, StyleApplyReport, StyleProfile, VignetteStage,
+    develop_raw_with_style, develop_raw_with_style_with_simd, fit_sensor_dcp,
+    fit_style_from_raw_pairs, fit_style_from_raw_pairs_with_simd, tone_curve_to_profile_tone_curve,
+};

@@ -90,3 +90,13 @@ pub use xmp::{
     apply_crs_to_develop_params, cct_tint_to_xy, crs_to_develop_params, develop_params_to_crs,
     xy_to_cct_tint,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub mod color_match;
+#[cfg(not(target_arch = "wasm32"))]
+pub use color_match::{
+    CalibrationIlluminant, ClarityStage, FittedSensorDcp, FittedStyleProfile, GrainStage,
+    HalationStage, IlluminantCalibration, RawStyleApply, RawStylePair, STYLE_PROFILE_VERSION,
+    SensorDcpOptions, SharpenStage, StyleApplyReport, StyleProfile, VignetteStage,
+    develop_raw_with_style, develop_raw_with_style_with_simd, fit_sensor_dcp,
+    fit_style_from_raw_pairs, fit_style_from_raw_pairs_with_simd, tone_curve_to_profile_tone_curve,
+};

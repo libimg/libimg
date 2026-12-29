@@ -1619,3 +1619,24 @@ pub use inspect::{IccSummary, inspect_icc_profile};
 pub use softproof::{
     MAX_SOFTPROOF_PROGRAM_BYTES, SOFTPROOF_PROGRAM_VERSION, SOFTPROOF_STAGE_NONE, SoftProofProgram,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod color_math {
+    use super::math;
+
+    pub(crate) const D50_XYZ: [f64; 3] = math::D50_XYZ;
+
+    #[inline]
+    pub(crate) fn mul_mat3_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+        math::mul_mat3_vec(m, v)
+    }
+
+    #[inline]
+    pub(crate) fn invert_mat3(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+        math::invert_mat3(m)
+    }
+
+    #[inline]
+    pub(crate) fn mat3_to_f32(m: &[[f64; 3]; 3]) -> [[f32; 3]; 3] {
+        math::mat3_to_f32(m)
+    }
+}

@@ -1,0 +1,108 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use libimg::raw::{HighlightRecoveryMode, HighlightRecoveryParams};
+use libimg::{
+    AdaptiveApplyMode, ClarityStage, ColorMatchOptions, GrainStage, HalationStage, LookFitOptions,
+    LutColorSpace, ResourceBudget, SharpenStage, StyleProfile, VignetteStage, evaluate_color_match,
+    fit_look_from_patches,
+};
+
+#[test]
+fn style_profile_and_color_match_report_json_roundtrip() {
+    let budget = ResourceBudget::default();
+    let mut src = Vec::new();
+    let mut tgt = Vec::new();
+    for i in 0..12 {
+        let v = (i as f32) / 11.0;
+        src.push([v, v * 0.85, v * 0.7]);
+        tgt.push([v * 0.9, v * 0.8, v * 0.72]);
+    }
+    let fitted = fit_look_from_patches(
+        &src,
+        &tgt,
+        LutColorSpace::LinearSrgb,
+        &LookFitOptions {
+            lut_size: 17,
+            ..LookFitOptions::single_pair()
+        },
+        &budget,
+    )
+    .unwrap();
+    let mut profile = StyleProfile::from_fitted_look(
+        &fitted,
+        HighlightRecoveryParams {
+            mode: HighlightRecoveryMode::Lch,
+            threshold: 0.98,
+            strength: 1.0,
+        },
+        AdaptiveApplyMode::SceneAdaptive,
+    );
+
+    // Minimal JSON omits reserved Stage 3/5/6 keys and roundtrips losslessly.
+    let json_min = serde_json::to_string_pretty(&profile).unwrap();
+    assert!(!json_min.contains("\"vignette\""));
+    assert!(!json_min.contains("\"halation\""));
+    assert!(!json_min.contains("\"clarity\""));
+    assert!(!json_min.contains("\"sharpen\""));
+    assert!(!json_min.contains("\"grain\""));
+    let back_min: StyleProfile = serde_json::from_str(&json_min).unwrap();
+    back_min.validate().unwrap();
+    assert_eq!(back_min, profile);
+
+    // Populated Stage 3/5/6 JSON roundtrip matches TOML roundtrip.
+    profile.name = Some("JSON/TOML Parity".to_owned());
+    profile.vignette = Some(VignetteStage {
+        k2: -0.25,
+        k4: 0.05,
+        center: [0.5, 0.5],
+    });
+    profile.halation = Some(HalationStage {
+        threshold: 0.85,
+        bloom_strength: 0.2,
+        bloom_radius: 10.0,
+        halation_strength: 0.08,
+        halation_radius: 5.0,
+        tint: [1.0, 0.25, 0.05],
+    });
+    profile.clarity = Some(ClarityStage {
+        amount: 0.15,
+        radius: 8.0,
+        edge_eps: 0.04,
+    });
+    profile.sharpen = Some(SharpenStage {
+        amount: 0.3,
+        radius: 1.0,
+        threshold: 0.01,
+    });
+    profile.grain = Some(GrainStage {
+        strength: 0.04,
+        size: 1.25,
+        shadow_weight: 1.1,
+        midtone_weight: 1.0,
+        highlight_weight: 0.5,
+        chroma_ratio: 0.1,
+        seed: u32::MAX,
+    });
+    let json_full = serde_json::to_string_pretty(&profile).unwrap();
+    let back_json: StyleProfile = serde_json::from_str(&json_full).unwrap();
+    let back_toml = StyleProfile::from_toml_str(&profile.to_toml_string().unwrap()).unwrap();
+    assert_eq!(back_json, profile);
+    assert_eq!(back_json, back_toml);
+
+    // ColorMatchReport roundtrips in JSON for both exact (psnr_db = None) and non-zero MSE.
+    for (p, t) in [(&src, &src), (&src, &tgt)] {
+        let rep = evaluate_color_match(
+            p,
+            t,
+            ColorMatchOptions {
+                include_residuals: true,
+                ..ColorMatchOptions::default()
+            },
+            &budget,
+        )
+        .unwrap();
+        let js = serde_json::to_string(&rep).unwrap();
+        let back: libimg::ColorMatchReport = serde_json::from_str(&js).unwrap();
+        assert_eq!(back, rep);
+    }
+}

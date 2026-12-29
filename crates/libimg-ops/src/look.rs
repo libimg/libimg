@@ -25,7 +25,7 @@ const CLIP_HIGH_THRESHOLD: f32 = 0.995;
 const CRUSH_LOW_THRESHOLD: f32 = 1e-4;
 const MAX_LINEAR_CLAMP: f32 = 64.0;
 const NEUTRAL_CHROMA_MAX: f32 = 0.08;
-const QUANTILE_PROBS: [f64; LOOK_QUANTILE_COUNT] =
+pub(crate) const QUANTILE_PROBS: [f64; LOOK_QUANTILE_COUNT] =
     [0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99];
 const QUANTILE_WEIGHTS: [f64; LOOK_QUANTILE_COUNT] = [0.8, 1.0, 1.0, 1.4, 2.0, 1.4, 1.0, 1.0, 0.8];
 
@@ -605,7 +605,7 @@ impl Default for TemporalSmoothOptions {
 
 /// Luminance-preserving linear sRGB white-balance gains from `(temp_k, tint)`.
 #[inline]
-fn wb_gains(temp_delta_k: f32, tint_delta: f32) -> [f32; 3] {
+pub(crate) fn wb_gains(temp_delta_k: f32, tint_delta: f32) -> [f32; 3] {
     // Smooth, invertible log-domain mapping: +1000 K shifts R/B by ±0.25 stops
     // and +25 tint pulls G down by 0.15 stops (magenta), pre-luma-normalization.
     let t = (temp_delta_k * 0.000_25).clamp(-2.0, 2.0);
@@ -649,7 +649,7 @@ fn shape_oklab_l(
 }
 
 #[inline]
-fn apply_delta_pixel(rgb: [f32; 3], gains: [f32; 3], delta: &EditDelta) -> [f32; 3] {
+pub(crate) fn apply_delta_pixel(rgb: [f32; 3], gains: [f32; 3], delta: &EditDelta) -> [f32; 3] {
     let r = if rgb[0].is_finite() && rgb[0] > 0.0 {
         rgb[0] * gains[0]
     } else {
@@ -879,7 +879,7 @@ fn build_proxy(
     })
 }
 
-fn sorted_quantile(sorted: &[f32], q: f64) -> f32 {
+pub(crate) fn sorted_quantile(sorted: &[f32], q: f64) -> f32 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -890,7 +890,7 @@ fn sorted_quantile(sorted: &[f32], q: f64) -> f32 {
     sorted[i0] + (sorted[i1] - sorted[i0]) * t
 }
 
-fn tonal_from_percentiles(p: [f32; LOOK_QUANTILE_COUNT]) -> TonalEnvelope {
+pub(crate) fn tonal_from_percentiles(p: [f32; LOOK_QUANTILE_COUNT]) -> TonalEnvelope {
     TonalEnvelope {
         percentiles: p,
         midtone_slope: ((p[5] - p[3]) * 2.0).max(0.0),
@@ -1145,6 +1145,21 @@ fn analyze_proxy(pixels: &[[f32; 3]], skin: Option<SkinCorridor>, full_chroma: b
         wb_confidence,
         bimodal_sep,
         skin_chroma: (skin_acc.1 >= 8).then(|| avg(skin_acc)),
+    }
+}
+
+/// Build a [`LookProfile`] directly from a bounded, non-empty slice of finite
+/// linear sRGB `[R, G, B]` samples (caller enforces `ResourceBudget` for
+/// `samples.len() * 20` bytes of internal scratch).
+pub(crate) fn look_profile_from_rgb_samples(samples: &[[f32; 3]]) -> LookProfile {
+    let st = analyze_proxy(samples, None, true);
+    LookProfile {
+        version: LOOK_PROFILE_VERSION,
+        tonal: st.tonal,
+        chromatic: st.chromatic,
+        bounds: LookBounds::default(),
+        scene_key_weight: 0.0,
+        creative_lut: None,
     }
 }
 

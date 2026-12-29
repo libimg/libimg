@@ -1938,4 +1938,84 @@ impl ImgContext {
             self.simd_enabled(),
         )
     }
+
+    /// Fit a 6-stage [`libimg_raw::StyleProfile`] (Stages 2 & 4, plus optional
+    /// embedded Stage 1 `.dcp`) from `1` or more aligned `(RAW, target)` pairs
+    /// under `self.budget`, honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn fit_style_from_raw_pairs(
+        &self,
+        pairs: &[libimg_raw::RawStylePair<'_>],
+        dcp: Option<&libimg_raw::DngCameraProfile>,
+        opts: &libimg_ops::LookFitOptions,
+    ) -> ImgResult<libimg_raw::FittedStyleProfile> {
+        libimg_raw::fit_style_from_raw_pairs_with_simd(
+            pairs,
+            dcp,
+            opts,
+            &self.budget,
+            self.simd_enabled(),
+        )
+    }
+
+    /// Develop a CFA [`libimg_raw::RawMosaicBuffer`] through Stage 1 (`T1`
+    /// `.dcp` + WB + RAW highlight recovery), Stage 2 (scene-adaptive edit +
+    /// highlight compression), and Stage 4 (1D tone curve + residual 3D
+    /// [`libimg_ops::CubeLut`]) into a linear sRGB `RGBA_F32` [`DecodedImage`]
+    /// under `self.budget`, honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn develop_raw_with_style(
+        &self,
+        mosaic: &libimg_raw::RawMosaicBuffer,
+        params: &libimg_raw::DevelopParams,
+        apply: &libimg_raw::RawStyleApply<'_>,
+    ) -> ImgResult<(DecodedImage, libimg_raw::StyleApplyReport)> {
+        self.budget.validate()?;
+        let w = mosaic.width();
+        let h = mosaic.height();
+        let px_u64 = self.budget.check_dimensions(w, h)?;
+        let peak_bytes = px_u64.checked_mul(32).ok_or_else(|| {
+            libimg_core::ImgError::overflow("develop_raw_with_style_peak", Some(px_u64), Some(32))
+        })?;
+        self.budget.check_alloc_bytes(peak_bytes)?;
+        let (pixels, report) = libimg_raw::develop_raw_with_style_with_simd(
+            mosaic,
+            params,
+            apply,
+            &self.budget,
+            self.simd_enabled(),
+        )?;
+        let mut spec = libimg_core::ImageSpec::new(w, h, libimg_core::PixelFormat::RGBA_F32)?;
+        spec.color = libimg_core::ColorInfo {
+            primaries: libimg_core::Primaries::Srgb,
+            transfer: libimg_core::TransferFn::Linear,
+            alpha: libimg_core::AlphaMode::Opaque,
+            cicp: None,
+            icc_profile: None,
+        };
+        let mut caps = mosaic.capabilities;
+        caps.max_bit_depth = 32;
+        let image = DecodedImage::from_rgba_f32(spec, caps, &pixels)?;
+        Ok((image, report))
+    }
+
+    /// Apply a [`libimg_raw::StyleProfile`] (Stages 2 & 4) in place to a linear
+    /// sRGB `RGBA_F32` buffer under `self.budget`, preserving alpha.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_style_profile_rgba_f32(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &mut [[f32; 4]],
+        apply: &libimg_raw::RawStyleApply<'_>,
+    ) -> ImgResult<libimg_raw::StyleApplyReport> {
+        apply.profile.apply_rgba_f32(
+            width,
+            height,
+            rgba,
+            apply.residual_lut,
+            &apply.options,
+            &self.budget,
+        )
+    }
 }

@@ -1,5 +1,5 @@
 //! Clean-room, `ResourceBudget`-bounded Adobe Cube LUT v1.0 (`.cube`) 1D and 3D
-//! parser and tetrahedral/trilinear evaluator.
+//! parser, serializer, and tetrahedral/trilinear evaluator.
 //!
 //! Follows the public Adobe Cube LUT Specification v1.0 (2013):
 //! - Keywords: `TITLE`, `LUT_1D_SIZE`, `LUT_3D_SIZE`, `DOMAIN_MIN`, `DOMAIN_MAX`.
@@ -9,6 +9,8 @@
 //! - Rejects `NaN`/`Inf`, duplicate/conflicting/out-of-order keywords, invalid
 //!   domains, oversized dimensions, and truncated/trailing rows before or during
 //!   parsing without panicking.
+
+use core::fmt::Write as _;
 
 use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,9 @@ pub const MAX_CUBE_3D_SIZE: usize = 128;
 pub const MAX_CUBE_TITLE_BYTES: usize = 256;
 /// Maximum accepted single line length in bytes while parsing `.cube` text.
 pub const MAX_CUBE_LINE_BYTES: usize = 4_096;
+
+/// Adobe Cube v1.0-compatible header comment prefix storing [`LutColorSpace`].
+const COLOR_SPACE_COMMENT_PREFIX: &str = "libimg:color_space=";
 
 /// Dimensionality of a [`CubeLut`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,6 +55,39 @@ pub enum LutColorSpace {
     /// Encode linear sRGB via IEC 61966-2-1 OETF before lookup and decode back
     /// to linear sRGB via EOTF after lookup.
     Srgb,
+}
+
+impl LutColorSpace {
+    /// Canonical lowercase identifier matching serde and `.cube` comment tags.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LinearSrgb => "linear_srgb",
+            Self::Srgb => "srgb",
+        }
+    }
+
+    #[inline]
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "linear_srgb" => Some(Self::LinearSrgb),
+            "srgb" => Some(Self::Srgb),
+            _ => None,
+        }
+    }
+}
+
+/// Options controlling [`CubeLut::to_cube_string_with_options`] and
+/// [`CubeLut::to_cube_bytes_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CubeWriteOptions<'a> {
+    /// Optional override for the `# libimg:color_space=<tag>` header comment.
+    /// When `None`, falls back to [`CubeLut::color_space`].
+    pub color_space: Option<LutColorSpace>,
+    /// Optional header comment lines emitted before `TITLE` (without a leading
+    /// `#`). Lines must not contain `\r` or `\n`, and each emitted `# <line>`
+    /// must fit within [`MAX_CUBE_LINE_BYTES`].
+    pub comments: &'a [&'a str],
 }
 
 /// Options controlling [`CubeLut::apply_rgba_f32_with_options`] and
@@ -94,6 +132,7 @@ pub struct CubeLut {
     kind: CubeLutKind,
     size: usize,
     title: Option<String>,
+    color_space: Option<LutColorSpace>,
     domain_min: [f32; 3],
     domain_max: [f32; 3],
     inv_span: [f64; 3],
@@ -181,6 +220,7 @@ impl CubeLut {
             kind,
             size,
             title,
+            color_space: None,
             domain_min,
             domain_max,
             inv_span,
@@ -203,6 +243,7 @@ impl CubeLut {
             kind: CubeLutKind::OneD,
             size,
             title: None,
+            color_space: None,
             domain_min: [0.0; 3],
             domain_max: [1.0; 3],
             inv_span: [1.0; 3],
@@ -231,6 +272,7 @@ impl CubeLut {
             kind: CubeLutKind::ThreeD,
             size,
             title: None,
+            color_space: None,
             domain_min: [0.0; 3],
             domain_max: [1.0; 3],
             inv_span: [1.0; 3],
@@ -255,6 +297,79 @@ impl CubeLut {
     #[inline]
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// Attach or clear the optional `TITLE` metadata string.
+    ///
+    /// Rejects strings longer than [`MAX_CUBE_TITLE_BYTES`] or containing `"`,
+    /// `\r`, or `\n` so the title always roundtrips through [`parse_cube_lut`].
+    pub fn with_title(mut self, title: Option<&str>) -> ImgResult<Self> {
+        match title {
+            Some(t) => {
+                validate_title_str(t, None)?;
+                let mut owned = String::new();
+                owned.try_reserve_exact(t.len()).map_err(|_| {
+                    ImgError::budget_exceeded(
+                        BudgetKind::LiveBytes,
+                        MAX_CUBE_TITLE_BYTES as u64,
+                        t.len() as u64,
+                    )
+                })?;
+                owned.push_str(t);
+                self.title = Some(owned);
+            }
+            None => self.title = None,
+        }
+        Ok(self)
+    }
+
+    /// Return the optional [`LutColorSpace`] metadata tag (parsed from or
+    /// emitted as a `# libimg:color_space=<tag>` header comment).
+    #[inline]
+    pub const fn color_space(&self) -> Option<LutColorSpace> {
+        self.color_space
+    }
+
+    /// Attach or clear the optional [`LutColorSpace`] metadata tag.
+    #[inline]
+    pub const fn with_color_space(mut self, color_space: Option<LutColorSpace>) -> Self {
+        self.color_space = color_space;
+        self
+    }
+
+    /// Serialize this LUT to Adobe Cube LUT v1.0 UTF-8 text under `budget`.
+    ///
+    /// Uses shortest exact-roundtrip decimal (or scientific notation outside
+    /// `[1e-4, 1e9)`) so every nonzero finite `f32` roundtrips bit-identically
+    /// through [`parse_cube_lut`]; `-0.0` is canonicalized to `0`.
+    pub fn to_cube_string(&self, budget: &ResourceBudget) -> ImgResult<String> {
+        self.to_cube_string_with_options(&CubeWriteOptions::default(), budget)
+    }
+
+    /// Serialize this LUT to Adobe Cube LUT v1.0 UTF-8 bytes under `budget`.
+    pub fn to_cube_bytes(&self, budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+        self.to_cube_string(budget).map(String::into_bytes)
+    }
+
+    /// Serialize this LUT to Adobe Cube LUT v1.0 UTF-8 text with explicit
+    /// header comment and color-space options under `budget`.
+    pub fn to_cube_string_with_options(
+        &self,
+        opts: &CubeWriteOptions<'_>,
+        budget: &ResourceBudget,
+    ) -> ImgResult<String> {
+        encode_cube_lut(self, opts, budget)
+    }
+
+    /// Serialize this LUT to Adobe Cube LUT v1.0 UTF-8 bytes with explicit
+    /// header comment and color-space options under `budget`.
+    pub fn to_cube_bytes_with_options(
+        &self,
+        opts: &CubeWriteOptions<'_>,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<u8>> {
+        self.to_cube_string_with_options(opts, budget)
+            .map(String::into_bytes)
     }
 
     /// Return the lower input domain bound (`DOMAIN_MIN`).
@@ -641,21 +756,32 @@ fn parse_title(rest: &str, offset: u64) -> ImgResult<&str> {
         ));
     }
     let inner = &t[1..t.len() - 1];
+    validate_title_str(inner, Some(offset))?;
+    Ok(inner)
+}
+
+fn validate_title_str(inner: &str, offset: Option<u64>) -> ImgResult<()> {
     if inner.contains('"') {
         return Err(ImgError::malformed(
             ".cube TITLE contains unexpected embedded quote or trailing text",
-            Some(offset),
+            offset,
+        ));
+    }
+    if inner.contains(['\r', '\n']) {
+        return Err(ImgError::malformed(
+            ".cube TITLE must not contain CR or LF line breaks",
+            offset,
         ));
     }
     if inner.len() > MAX_CUBE_TITLE_BYTES {
         return Err(ImgError::malformed_bounds(
             ".cube TITLE exceeds maximum length",
-            Some(offset),
+            offset,
             MAX_CUBE_TITLE_BYTES as u64,
             inner.len() as u64,
         ));
     }
-    Ok(inner)
+    Ok(())
 }
 
 fn preview_token(tok: &str) -> &str {
@@ -695,6 +821,7 @@ pub fn parse_cube_lut(bytes: &[u8], budget: &ResourceBudget) -> ImgResult<CubeLu
     let mut pos = if text.starts_with('\u{feff}') { 3 } else { 0 };
 
     let mut title: Option<String> = None;
+    let mut color_space: Option<LutColorSpace> = None;
     let mut spec: Option<(CubeLutKind, usize, usize)> = None;
     let mut domain_min: Option<[f32; 3]> = None;
     let mut domain_max: Option<[f32; 3]> = None;
@@ -725,7 +852,16 @@ pub fn parse_cube_lut(bytes: &[u8], budget: &ResourceBudget) -> ImgResult<CubeLu
         }
 
         let line = trim_horiz_ws(&text[line_start..line_end]);
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            if !in_data
+                && color_space.is_none()
+                && let Some(tag) = trim_horiz_ws(comment).strip_prefix(COLOR_SPACE_COMMENT_PREFIX)
+            {
+                color_space = LutColorSpace::from_tag(tag);
+            }
             continue;
         }
         let offset = line_start as u64;
@@ -869,10 +1005,356 @@ pub fn parse_cube_lut(bytes: &[u8], budget: &ResourceBudget) -> ImgResult<CubeLu
         kind,
         size,
         title,
+        color_space,
         domain_min: dmin,
         domain_max: dmax,
         inv_span,
         unit_domain,
         entries,
     })
+}
+
+/// Extract header `#` comment lines appearing before `.cube` table data under
+/// `budget`.
+///
+/// Strips the leading `#` and at most one immediately following ASCII space
+/// (preserving empty comments as `""` and including any
+/// `libimg:color_space=<tag>` directive line). Enforces [`MAX_CUBE_LUT_BYTES`],
+/// `budget.max_bytes_read`, [`MAX_CUBE_LINE_BYTES`], and
+/// `budget.check_alloc_bytes`.
+pub fn parse_cube_comments(bytes: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<String>> {
+    budget.validate()?;
+    let len_u64 = bytes.len() as u64;
+    if len_u64 > MAX_CUBE_LUT_BYTES {
+        return Err(ImgError::malformed_bounds(
+            ".cube LUT exceeds maximum byte size",
+            None,
+            MAX_CUBE_LUT_BYTES,
+            len_u64,
+        ));
+    }
+    budget.check_bytes_read(len_u64)?;
+    let text = core::str::from_utf8(bytes).map_err(|e| {
+        ImgError::malformed(".cube LUT is not valid UTF-8", Some(e.valid_up_to() as u64))
+    })?;
+    let raw = text.as_bytes();
+    let mut pos = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut out: Vec<String> = Vec::new();
+    let mut used_bytes = 0u64;
+    let slot_bytes = core::mem::size_of::<String>() as u64;
+
+    while pos < raw.len() {
+        let line_start = pos;
+        while pos < raw.len() && raw[pos] != b'\n' && raw[pos] != b'\r' {
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < raw.len() {
+            if raw[pos] == b'\r' && raw.get(pos + 1) == Some(&b'\n') {
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+        }
+        let line_len = line_end - line_start;
+        if line_len > MAX_CUBE_LINE_BYTES {
+            return Err(ImgError::malformed_bounds(
+                ".cube LUT line exceeds maximum length",
+                Some(line_start as u64),
+                MAX_CUBE_LINE_BYTES as u64,
+                line_len as u64,
+            ));
+        }
+        let trimmed_start = text[line_start..line_end].trim_start_matches([' ', '\t']);
+        if trimmed_start.is_empty() {
+            continue;
+        }
+        if let Some(after_hash) = trimmed_start.strip_prefix('#') {
+            let body = after_hash.strip_prefix(' ').unwrap_or(after_hash);
+            let add = slot_bytes
+                .checked_add(body.len() as u64)
+                .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+            let next_used = used_bytes
+                .checked_add(add)
+                .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+            budget.check_alloc_bytes(next_used)?;
+            if out.len() == out.capacity() {
+                let cap_bytes = budget.max_live_bytes.min(budget.max_total_bytes);
+                let text_bytes = used_bytes - (out.len() as u64) * slot_bytes + (body.len() as u64);
+                let max_slots =
+                    (cap_bytes.saturating_sub(text_bytes) / slot_bytes).max((out.len() as u64) + 1);
+                let target = ((out.capacity() as u64).saturating_mul(2))
+                    .max(4)
+                    .max((out.len() as u64) + 1)
+                    .min(max_slots);
+                let extra = usize::try_from(target - (out.len() as u64))
+                    .map_err(|_| ImgError::overflow("cube_comment_slots", None, None))?;
+                out.try_reserve_exact(extra).map_err(|_| {
+                    ImgError::budget_exceeded(
+                        BudgetKind::LiveBytes,
+                        budget.max_live_bytes,
+                        next_used,
+                    )
+                })?;
+            }
+            let mut owned = String::new();
+            owned.try_reserve_exact(body.len()).map_err(|_| {
+                ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, next_used)
+            })?;
+            owned.push_str(body);
+            out.push(owned);
+            used_bytes = next_used;
+            continue;
+        }
+        if !trimmed_start.as_bytes()[0].is_ascii_alphabetic() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Fixed-capacity stack formatter for a single `.cube` keyword or RGB row.
+struct StackLine {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl StackLine {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            buf: [0; 96],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn as_str(&self) -> ImgResult<&str> {
+        core::str::from_utf8(&self.buf[..self.len])
+            .map_err(|_| ImgError::malformed("formatted .cube line was not valid UTF-8", None))
+    }
+}
+
+impl core::fmt::Write for StackLine {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let end = self.len.checked_add(b.len()).ok_or(core::fmt::Error)?;
+        if end > self.buf.len() {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(b);
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[inline]
+fn write_cube_f32(w: &mut StackLine, v: f32) -> ImgResult<()> {
+    if !v.is_finite() {
+        return Err(ImgError::malformed(
+            "CubeLut contains non-finite sample",
+            None,
+        ));
+    }
+    let res = if v == 0.0 {
+        w.write_str("0")
+    } else {
+        let a = v.abs();
+        if (1.0e-4..1.0e9).contains(&a) {
+            write!(w, "{v}")
+        } else {
+            write!(w, "{v:e}")
+        }
+    };
+    res.map_err(|_| ImgError::malformed("failed to format .cube float token", None))
+}
+
+#[inline]
+fn format_triplet_line(w: &mut StackLine, prefix: &str, rgb: [f32; 3]) -> ImgResult<()> {
+    w.clear();
+    let fmt_err = |_| ImgError::malformed("failed to format .cube row", None);
+    if !prefix.is_empty() {
+        w.write_str(prefix).map_err(fmt_err)?;
+    }
+    write_cube_f32(w, rgb[0])?;
+    w.write_str(" ").map_err(fmt_err)?;
+    write_cube_f32(w, rgb[1])?;
+    w.write_str(" ").map_err(fmt_err)?;
+    write_cube_f32(w, rgb[2])?;
+    w.write_str("\n").map_err(fmt_err)
+}
+
+fn check_cube_output_len(len: u64, budget: &ResourceBudget) -> ImgResult<()> {
+    if len > MAX_CUBE_LUT_BYTES {
+        return Err(ImgError::malformed_bounds(
+            ".cube LUT output exceeds maximum byte size",
+            None,
+            MAX_CUBE_LUT_BYTES,
+            len,
+        ));
+    }
+    budget.check_alloc_bytes(len)
+}
+
+fn append_checked(
+    out: &mut String,
+    chunk: &str,
+    cap: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let needed = (out.len() as u64)
+        .checked_add(chunk.len() as u64)
+        .ok_or_else(|| ImgError::overflow("cube_lut_encode_bytes", None, None))?;
+    check_cube_output_len(needed, budget)?;
+    let needed_usize = needed as usize;
+    if needed_usize > out.capacity() {
+        let cur_cap = out.capacity() as u64;
+        let target = cur_cap.saturating_mul(2).max(needed).min(cap);
+        budget.check_alloc_bytes(target)?;
+        let add = (target as usize) - out.len();
+        out.try_reserve_exact(add).map_err(|_| {
+            ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, target)
+        })?;
+    }
+    out.push_str(chunk);
+    Ok(())
+}
+
+fn encode_cube_lut(
+    lut: &CubeLut,
+    opts: &CubeWriteOptions<'_>,
+    budget: &ResourceBudget,
+) -> ImgResult<String> {
+    budget.validate()?;
+    let expected = validate_lut_size(lut.kind, lut.size, None)?;
+    if lut.entries.len() != expected {
+        return Err(ImgError::malformed_bounds(
+            "CubeLut entry count mismatch",
+            None,
+            expected as u64,
+            lut.entries.len() as u64,
+        ));
+    }
+    let _ = validate_domain(lut.domain_min, lut.domain_max)?;
+    if let Some(ref title) = lut.title {
+        validate_title_str(title, None)?;
+    }
+
+    let effective_cs = opts.color_space.or(lut.color_space);
+    let mut header_bytes = 0u64;
+    if let Some(cs) = effective_cs {
+        // "# libimg:color_space=<tag>\n"
+        header_bytes = header_bytes
+            .saturating_add((2 + COLOR_SPACE_COMMENT_PREFIX.len() + cs.as_str().len() + 1) as u64);
+    }
+    for &comment in opts.comments {
+        if comment.contains(['\r', '\n']) {
+            return Err(ImgError::malformed(
+                ".cube comment line must not contain CR or LF line breaks",
+                None,
+            ));
+        }
+        if effective_cs.is_some() && trim_horiz_ws(comment).starts_with(COLOR_SPACE_COMMENT_PREFIX)
+        {
+            return Err(ImgError::malformed(
+                ".cube comment must not duplicate the libimg:color_space= directive",
+                None,
+            ));
+        }
+        let line_len = if comment.is_empty() {
+            1usize
+        } else {
+            comment.len().saturating_add(2)
+        };
+        if line_len > MAX_CUBE_LINE_BYTES {
+            return Err(ImgError::malformed_bounds(
+                ".cube comment line exceeds maximum length",
+                None,
+                MAX_CUBE_LINE_BYTES as u64,
+                line_len as u64,
+            ));
+        }
+        header_bytes = header_bytes
+            .checked_add((line_len as u64) + 1)
+            .ok_or_else(|| ImgError::overflow("cube_lut_header_bytes", None, None))?;
+    }
+    if let Some(ref title) = lut.title {
+        // `TITLE "<title>"\n`
+        header_bytes = header_bytes
+            .checked_add((title.len() as u64) + 9)
+            .ok_or_else(|| ImgError::overflow("cube_lut_header_bytes", None, None))?;
+    }
+
+    let mut size_line = StackLine::new();
+    let size_kw = match lut.kind {
+        CubeLutKind::OneD => "LUT_1D_SIZE",
+        CubeLutKind::ThreeD => "LUT_3D_SIZE",
+    };
+    writeln!(size_line, "{size_kw} {}", lut.size)
+        .map_err(|_| ImgError::malformed("failed to format .cube size header", None))?;
+    let mut dmin_line = StackLine::new();
+    format_triplet_line(&mut dmin_line, "DOMAIN_MIN ", lut.domain_min)?;
+    let mut dmax_line = StackLine::new();
+    format_triplet_line(&mut dmax_line, "DOMAIN_MAX ", lut.domain_max)?;
+    header_bytes = header_bytes
+        .checked_add((size_line.len + dmin_line.len + dmax_line.len) as u64)
+        .ok_or_else(|| ImgError::overflow("cube_lut_header_bytes", None, None))?;
+
+    // Every serialized row is at least "0 0 0\n" (6 bytes).
+    let min_rows = (lut.entries.len() as u64)
+        .checked_mul(6)
+        .ok_or_else(|| ImgError::overflow("cube_lut_encode_bytes", None, None))?;
+    let min_bytes = header_bytes
+        .checked_add(min_rows)
+        .ok_or_else(|| ImgError::overflow("cube_lut_encode_bytes", None, None))?;
+    check_cube_output_len(min_bytes, budget)?;
+
+    let cap = MAX_CUBE_LUT_BYTES
+        .min(budget.max_live_bytes)
+        .min(budget.max_total_bytes);
+    let est_bytes = header_bytes
+        .saturating_add((lut.entries.len() as u64).saturating_mul(30))
+        .min(cap);
+    budget.check_alloc_bytes(est_bytes)?;
+    let mut out = String::new();
+    out.try_reserve_exact(est_bytes as usize).map_err(|_| {
+        ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, est_bytes)
+    })?;
+
+    if let Some(cs) = effective_cs {
+        append_checked(&mut out, "# ", cap, budget)?;
+        append_checked(&mut out, COLOR_SPACE_COMMENT_PREFIX, cap, budget)?;
+        append_checked(&mut out, cs.as_str(), cap, budget)?;
+        append_checked(&mut out, "\n", cap, budget)?;
+    }
+    for &comment in opts.comments {
+        if comment.is_empty() {
+            append_checked(&mut out, "#\n", cap, budget)?;
+        } else {
+            append_checked(&mut out, "# ", cap, budget)?;
+            append_checked(&mut out, comment, cap, budget)?;
+            append_checked(&mut out, "\n", cap, budget)?;
+        }
+    }
+    if let Some(ref title) = lut.title {
+        append_checked(&mut out, "TITLE \"", cap, budget)?;
+        append_checked(&mut out, title, cap, budget)?;
+        append_checked(&mut out, "\"\n", cap, budget)?;
+    }
+    append_checked(&mut out, size_line.as_str()?, cap, budget)?;
+    append_checked(&mut out, dmin_line.as_str()?, cap, budget)?;
+    append_checked(&mut out, dmax_line.as_str()?, cap, budget)?;
+
+    let mut row_line = StackLine::new();
+    for &row in &lut.entries {
+        format_triplet_line(&mut row_line, "", row)?;
+        append_checked(&mut out, row_line.as_str()?, cap, budget)?;
+    }
+    Ok(out)
 }
