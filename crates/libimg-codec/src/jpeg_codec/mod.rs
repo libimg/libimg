@@ -1591,3 +1591,193 @@ mod encoder {
         }
     }
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers and codegen in
+// `minimal` and `web_default` builds remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+pub use self::decode::JpegScale;
+
+/// Options controlling [`decode_jpeg_scaled`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub struct JpegScaledDecodeOptions {
+    /// Native DCT shrink-on-load scale (`1/1`, `1/2`, `1/4`, or `1/8`).
+    #[serde(default)]
+    pub scale: JpegScale,
+    /// When `true`, apply any EXIF `Orientation` tag (`0x0112`) directly to the
+    /// scaled output raster and reset `spec.orientation` (and the `0x0112` tag
+    /// inside `spec.exif`, when present) to [`Orientation::Normal`].
+    #[serde(default)]
+    pub apply_orientation: bool,
+}
+
+/// Decode a JPEG using clean-room DCT shrink-on-load (`1/1`, `1/2`, `1/4`, or
+/// `1/8`) and optional EXIF orientation without allocating a full-frame
+/// intermediate pixel buffer.
+///
+/// Enforces all JPEG `B2`/`B3`/`B5`/`B10` preflight checks (`max_bytes_read`,
+/// source `max_width`/`max_height`/`max_pixels`, `max_scans`,
+/// `max_metadata_bytes`, `max_ifd_entries`, and complete `SOI..EOI` framing),
+/// while gating `max_live_bytes` / `max_total_bytes` against the actual scaled
+/// output + strip scratch (plus scaled component planes for multi-scan
+/// sequential streams, or DCT coefficient blocks for progressive `SOF2`
+/// streams, and a second scaled buffer only for dimension-swapping EXIF
+/// orientations `5..=8`).
+///
+/// When `opts.scale != JpegScale::Full`, trailing MPF secondary gain-map images
+/// are skipped (`has_gain_map = false`) so thumbnail decoding stays within the
+/// scaled memory budget. When `opts.apply_orientation` applies a non-identity
+/// orientation at `JpegScale::Full`, any attached gain map is also cleared so
+/// an unrotated gain map is never paired with rotated base pixels.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_jpeg_scaled(
+    src: &[u8],
+    opts: JpegScaledDecodeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
+    decode_jpeg_scaled_with_simd(src, opts, budget, false)
+}
+
+/// Same as [`decode_jpeg_scaled`], optionally enabling runtime-detected SIMD
+/// for chroma upsampling and YCbCr→RGB conversion when compiled with `simd`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_jpeg_scaled_with_simd(
+    src: &[u8],
+    opts: JpegScaledDecodeOptions,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<DecodedImage> {
+    budget.validate()?;
+    if src.is_empty() {
+        return Err(ImgError::malformed("empty input buffer", Some(0)));
+    }
+    budget.check_bytes_read(src.len() as u64)?;
+    if src.get(..2) != Some(&[0xFF, 0xD8]) {
+        return Err(ImgError::malformed("invalid JPEG SOI marker", Some(0)));
+    }
+
+    if opts.scale == JpegScale::Full {
+        let (report, hints) = preflight::check_container_preflight_with_hints(src, budget)?;
+        let mut img = decode_jpeg_preflighted(src, budget, &report, hints.jpeg, simd_enabled)?;
+        if opts.apply_orientation {
+            apply_jpeg_orientation(&mut img, budget)?;
+        }
+        return Ok(img);
+    }
+
+    // Run full JPEG structural/bomb preflight with all caller limits intact
+    // except the full-frame live-byte estimate; exact scaled live bytes are
+    // strictly enforced against `budget` immediately below before allocation.
+    let mut preflight_budget = budget.clone();
+    preflight_budget.max_live_bytes = usize::MAX as u64;
+    preflight_budget.max_total_bytes = usize::MAX as u64;
+    let mut hints = preflight::PreflightHints::default();
+    let _report =
+        preflight::preflight_jpeg_dispatch(src, true, &preflight_budget, Some(&mut hints))?;
+    let meta_scan = if hints.jpeg.scanned {
+        hints.jpeg.to_meta_scan(src)
+    } else {
+        scan_jpeg_metadata(src, budget)?
+    };
+    let primary_src = &src[..meta_scan.eoi_end];
+
+    let mut decoder = JpegDecoder::new(primary_src, simd_enabled);
+    let header = decoder.decode_headers(budget)?;
+    budget.check_dimensions(header.width, header.height)?;
+
+    let (sw, sh) = opts.scale.scaled_dims(header.width, header.height);
+    let pixel_format = match header.color_model {
+        ColorModel::Gray => PixelFormat::GRAY8,
+        ColorModel::YCbCr | ColorModel::Rgb | ColorModel::Cmyk | ColorModel::Ycck => {
+            PixelFormat::RGB8
+        }
+    };
+
+    let mut spec = ImageSpec::new(sw, sh, pixel_format)?;
+    let mut color = ColorInfo::srgb();
+    color.alpha = AlphaMode::Opaque;
+    let mut meta_bytes = 0u64;
+    if let Some(icc) = decoder.icc_profile(budget)? {
+        meta_bytes = icc.len() as u64;
+        color.icc_profile = Some(Arc::from(icc));
+    }
+    spec.color = color;
+    if let Some(raw_exif) = meta_scan.exif {
+        let (orientation, exif_arc) = copy_exif_bounded(raw_exif, meta_bytes, budget)?;
+        if let Some(ref e) = exif_arc {
+            meta_bytes = meta_bytes.saturating_add(e.len() as u64);
+        }
+        spec.orientation = orientation;
+        spec.exif = exif_arc;
+    }
+    budget.check_spec(&spec)?;
+
+    let out_bytes = spec.buffer_bytes()?;
+    let out = decoder.decode_pixels_scaled(opts.scale, out_bytes, meta_bytes, budget)?;
+    if out.len() != out_bytes {
+        return Err(ImgError::malformed_bounds(
+            "decoded scaled JPEG byte length mismatch",
+            None,
+            out_bytes as u64,
+            out.len() as u64,
+        ));
+    }
+
+    let capabilities = DecodeCapabilities {
+        seek_tier: SeekTier::TierBMinusRestartScan,
+        supports_roi: false,
+        supports_streaming: true,
+        max_bit_depth: 8,
+        shrink_scales: 4,
+        min_working_set_bytes: spec.row_bytes()? as u64,
+        ..DecodeCapabilities::default()
+    };
+
+    let mut img = DecodedImage {
+        spec,
+        capabilities,
+        data: out,
+        gain_map: None,
+    };
+    if opts.apply_orientation {
+        apply_jpeg_orientation(&mut img, budget)?;
+    }
+    Ok(img)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_jpeg_orientation(img: &mut DecodedImage, budget: &ResourceBudget) -> ImgResult<()> {
+    let Some(orient) = img.spec.orientation else {
+        return Ok(());
+    };
+    if orient.is_identity() {
+        return Ok(());
+    }
+    img.gain_map = None;
+    img.spec.has_gain_map = false;
+    let meta_bytes = (img.spec.color.icc_profile.as_ref().map_or(0, |b| b.len()) as u64)
+        .saturating_add(img.spec.exif.as_ref().map_or(0, |b| b.len()) as u64);
+    let bpp = img.spec.format.bytes_per_pixel()?;
+    let data = core::mem::take(&mut img.data);
+    let (ow, oh, oriented) = self::decode::orient_interleaved_u8(
+        data,
+        img.spec.width,
+        img.spec.height,
+        bpp,
+        orient,
+        meta_bytes,
+        budget,
+    )?;
+    img.spec.width = ow;
+    img.spec.height = oh;
+    img.spec.orientation = Some(Orientation::Normal);
+    img.data = oriented;
+    if let Some(ref exif) = img.spec.exif {
+        let updated = crate::exif::set_exif_orientation(exif, Orientation::Normal, budget)?;
+        img.spec.exif = Some(updated);
+    }
+    img.capabilities.min_working_set_bytes = img.spec.row_bytes()? as u64;
+    Ok(())
+}

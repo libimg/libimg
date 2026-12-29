@@ -1253,14 +1253,30 @@ pub use libimg_codec::{
     DEFAULT_DWA_COMPRESSION_LEVEL, ExrDwaAcCompression, ExrDwaOptions, MAX_DWA_COMPRESSION_LEVEL,
     encode_exr_dwa_with_budget, encode_exr_with_budget,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_codec::{
+    ExifScrubReport, apply_metadata_policy, encode_format_with_policy,
+    encode_format_with_policy_and_xmp, encode_slice_with_policy, scrub_exif,
+    scrub_exif_with_report, scrub_gain_map,
+};
+#[cfg(all(feature = "jpeg", not(target_arch = "wasm32")))]
+pub use libimg_codec::{
+    JpegScale, JpegScaledDecodeOptions, decode_jpeg_scaled, decode_jpeg_scaled_with_simd,
+};
 #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
 pub use libimg_codec::{
     JxlJhgmBox, encode_gain_map_jxl, encode_jxl_jhgm_box, encode_ultrahdr_jxl, parse_jxl_jhgm_box,
+};
+#[cfg(feature = "tiff")]
+pub use libimg_codec::{
+    TiffCmykOptions, TiffInkSet, encode_tiff_cmyk_with_budget, encode_tiff_with_budget,
 };
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 pub use libimg_codec::{UltraHdrAvifOptions, encode_gain_map_avif, encode_ultrahdr_avif};
 #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
 pub use libimg_codec::{UltraHdrJpegOptions, encode_gain_map_jpeg, encode_ultrahdr_jpeg};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_core::{MetadataPolicy, scrub_xmp, scrub_xmp_preserving_gain_map};
 #[cfg(not(target_arch = "wasm32"))]
 pub use libimg_ops::{
     CULL_GRID_SIZE, ChromaticEnvelope, CullOptions, CullTelemetry, DEFAULT_GAMUT_DELTA_E_THRESHOLD,
@@ -1273,4 +1289,14 @@ pub use libimg_ops::{
     cluster_hashes_hamming, compute_cull_telemetry, extract_look_profile,
     extract_look_profile_from_refs, hamming_distance, linear_srgb_to_oklab, oklab_to_linear_srgb,
     sharpen_for_output_rgba_f32, smooth_edit_deltas, solve_look_profile,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{
+    ContactSheet, ContactSheetCellLayout, ContactSheetCellMode, ContactSheetItem, ContactSheetSpec,
+    CreativeLutRef, CubeLut, CubeLutKind, LutApplyOptions, LutColorSpace,
+    MAX_CONTACT_SHEET_BORDER_PX, MAX_CONTACT_SHEET_ITEMS, MAX_CONTACT_SHEET_PADDING_PX,
+    MAX_CUBE_1D_SIZE, MAX_CUBE_3D_SIZE, MAX_CUBE_LINE_BYTES, MAX_CUBE_LUT_BYTES,
+    MAX_CUBE_TITLE_BYTES, MIN_CUBE_LUT_SIZE, SheetRect, apply_cube_lut_rgba_f32,
+    apply_look_profile_rgba_f32, compose_contact_sheet, parse_cube_lut,
+    solve_look_profile_with_lut,
 };

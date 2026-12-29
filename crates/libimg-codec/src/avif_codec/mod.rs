@@ -58,6 +58,8 @@ use avis::{
     is_indefinite_bmff_duration, parse_moov_box,
 };
 pub(crate) use encode::encode_avif_frames_with_budget;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use encode::encode_avif_with_xmp_and_budget;
 pub use encode::{
     encode_avif, encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_budget,
     encode_avif_with_gain_map, encode_avif_with_options,

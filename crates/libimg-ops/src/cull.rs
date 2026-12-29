@@ -694,7 +694,7 @@ pub fn compute_cull_telemetry(
         let l1 = 0.5 * (trace + diff);
         let l2 = (0.5 * (trace - diff)).max(0.0);
         let aniso = (diff / trace).clamp(0.0, 1.0) as f32;
-        let ratio = if l2 > 1e-12 * l1.max(1.0) {
+        let ratio = if l2 > 1e-12 * l1 {
             (l1 / l2).sqrt().clamp(1.0, MAX_AXIS_RATIO) as f32
         } else {
             MAX_AXIS_RATIO as f32

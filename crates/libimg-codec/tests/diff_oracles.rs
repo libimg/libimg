@@ -2708,3 +2708,100 @@ fn diff_optional_host_ffmpeg_oracle() {
         checked.len()
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tiff_cmyk_8_and_16_encode_matches_tiff_crate_oracle() {
+    use libimg_codec::{
+        TiffCmykOptions, TiffCompression as LibTiffComp, TiffInkSet, encode_tiff_cmyk_with_budget,
+    };
+
+    let budget = ResourceBudget::default();
+    let (w, h) = (37u32, 29u32);
+    let mut cmyk8 = Vec::with_capacity((w * h * 4) as usize);
+    let mut cmyk16_samples = Vec::with_capacity((w * h * 4) as usize);
+    let mut cmyk16_bytes = Vec::with_capacity((w * h * 8) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let c = ((x * 7 + y * 3) & 0xFF) as u8;
+            let m = ((x * 11 + y * 17) & 0xFF) as u8;
+            let yy = ((x * 5 + y * 23) & 0xFF) as u8;
+            let k = ((x * 13 + y * 2) & 0xFF) as u8;
+            cmyk8.extend_from_slice(&[c, m, yy, k]);
+            for (i, v) in [c, m, yy, k].into_iter().enumerate() {
+                let s = (u16::from(v) << 8) | (((x + y + i as u32) * 31) as u16 & 0xFF);
+                cmyk16_samples.push(s);
+                cmyk16_bytes.extend_from_slice(&s.to_ne_bytes());
+            }
+        }
+    }
+
+    let icc: std::sync::Arc<[u8]> = std::sync::Arc::from(b"FAKE-CMYK-ICC-ORACLE-TAG".as_slice());
+    let mut spec8 = ImageSpec::new(w, h, PixelFormat::CMYK8).unwrap();
+    spec8.color.icc_profile = Some(std::sync::Arc::clone(&icc));
+    let mut spec16 = ImageSpec::new(w, h, PixelFormat::CMYK16).unwrap();
+    spec16.color.icc_profile = Some(std::sync::Arc::clone(&icc));
+
+    for comp in [
+        LibTiffComp::Uncompressed,
+        LibTiffComp::Lzw,
+        LibTiffComp::Deflate,
+        LibTiffComp::PackBits,
+    ] {
+        let opts = TiffCmykOptions {
+            compression: comp,
+            ink_set: Some(TiffInkSet::Cmyk),
+            ppi: Some(300),
+        };
+        let enc8 = encode_tiff_cmyk_with_budget(&spec8, &cmyk8, opts, &budget).unwrap();
+        let mut td8 = tiff::decoder::Decoder::new(Cursor::new(&enc8)).unwrap();
+        assert_eq!(td8.dimensions().unwrap(), (w, h), "cmyk8 {comp:?}");
+        assert_eq!(td8.colortype().unwrap(), tiff::ColorType::CMYK(8));
+        assert_eq!(
+            td8.get_tag_u32(tiff::tags::Tag::PhotometricInterpretation)
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            td8.get_tag_u32(tiff::tags::Tag::SamplesPerPixel).unwrap(),
+            4
+        );
+        assert_eq!(td8.get_tag_u32(tiff::tags::Tag::Unknown(332)).unwrap(), 1);
+        assert_eq!(
+            td8.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples)
+                .unwrap(),
+            None
+        );
+        let tiff::decoder::DecodingResult::U8(raw8) = td8.read_image().unwrap() else {
+            panic!("expected U8 CMYK decode for {comp:?}");
+        };
+        assert_eq!(raw8, cmyk8, "cmyk8 bit-exact mismatch for {comp:?}");
+
+        let enc16 = encode_tiff_cmyk_with_budget(&spec16, &cmyk16_bytes, opts, &budget).unwrap();
+        let mut td16 = tiff::decoder::Decoder::new(Cursor::new(&enc16)).unwrap();
+        assert_eq!(td16.dimensions().unwrap(), (w, h), "cmyk16 {comp:?}");
+        assert_eq!(td16.colortype().unwrap(), tiff::ColorType::CMYK(16));
+        assert_eq!(
+            td16.get_tag_u32(tiff::tags::Tag::PhotometricInterpretation)
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            td16.get_tag_u32(tiff::tags::Tag::SamplesPerPixel).unwrap(),
+            4
+        );
+        assert_eq!(td16.get_tag_u32(tiff::tags::Tag::Unknown(332)).unwrap(), 1);
+        assert_eq!(
+            td16.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples)
+                .unwrap(),
+            None
+        );
+        let tiff::decoder::DecodingResult::U16(raw16) = td16.read_image().unwrap() else {
+            panic!("expected U16 CMYK decode for {comp:?}");
+        };
+        assert_eq!(
+            raw16, cmyk16_samples,
+            "cmyk16 bit-exact mismatch for {comp:?}"
+        );
+    }
+}

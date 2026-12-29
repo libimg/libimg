@@ -53,6 +53,17 @@ pub fn encode_avif_with_budget(
     gain_map: Option<&GainMap>,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
+    encode_avif_with_xmp_and_budget(spec, data, opts, gain_map, None, budget)
+}
+
+pub(crate) fn encode_avif_with_xmp_and_budget(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: AvifEncodeOptions,
+    gain_map: Option<&GainMap>,
+    primary_xmp: Option<&[u8]>,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
     if spec.width == 0 || spec.height == 0 {
         return Err(ImgError::malformed(
             "AVIF encoder requires non-zero dimensions",
@@ -102,9 +113,11 @@ pub fn encode_avif_with_budget(
     }
 
     let icc = spec.color.icc_profile.as_deref().filter(|b| !b.is_empty());
+    let xmp = primary_xmp.filter(|b| !b.is_empty());
     let pre_meta = icc
         .map_or(0u64, |b| b.len() as u64)
         .saturating_add(spec.exif.as_deref().map_or(0u64, |b| b.len() as u64))
+        .saturating_add(xmp.map_or(0u64, |b| b.len() as u64))
         .saturating_add(av1_gm.map_or(0u64, |gm| {
             gm.iso_21496
                 .as_deref()
@@ -124,6 +137,7 @@ pub fn encode_avif_with_budget(
         let total_meta = icc
             .map_or(0u64, |b| b.len() as u64)
             .saturating_add((ex.len() as u64).saturating_add(4))
+            .saturating_add(xmp.map_or(0u64, |b| b.len() as u64))
             .saturating_add(av1_gm.map_or(0u64, |gm| {
                 gm.iso_21496
                     .as_deref()
@@ -148,6 +162,7 @@ pub fn encode_avif_with_budget(
             premultiplied,
             icc,
             exif: exif.as_deref(),
+            xmp,
             gain_map: av1_gm,
         },
         &mut live,
@@ -1038,6 +1053,7 @@ struct StillMuxInput<'a> {
     premultiplied: bool,
     icc: Option<&'a [u8]>,
     exif: Option<&'a [u8]>,
+    xmp: Option<&'a [u8]>,
     gain_map: Option<&'a GainMap>,
 }
 
@@ -1082,7 +1098,7 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
         id: 0,
         prefix: &[],
         body: &[],
-    }; 6];
+    }; 7];
     let mut item_count = 0usize;
 
     let push_ipma = |entries: &mut Vec<u8>,
@@ -1203,6 +1219,26 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
             id: exif_id,
             prefix: &[0, 0, 0, 0],
             body: exif,
+        };
+        item_count += 1;
+    }
+
+    if let Some(xmp) = inp.xmp {
+        let xmp_id = next_id;
+        next_id += 1;
+        push_infe_v2(
+            &mut iinf_entries,
+            xmp_id,
+            [0, 0, 0],
+            b"mime",
+            Some(b"application/rdf+xml"),
+            live,
+        )?;
+        push_iref_entry_v0(&mut iref_entries, b"cdsc", xmp_id, &[primary_id], live)?;
+        items[item_count] = MdatItem {
+            id: xmp_id,
+            prefix: &[],
+            body: xmp,
         };
         item_count += 1;
     }

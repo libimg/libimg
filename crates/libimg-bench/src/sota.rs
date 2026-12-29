@@ -4246,6 +4246,37 @@ fn run_jxl_vardct(
     Ok(())
 }
 
+/// Build the `icc_softproof` Display P3 fixture: 75% moderate-chroma proxy plus
+/// a 25% bottom-right quadrant of saturated Display P3 primaries/secondaries
+/// outside sRGB so the benchmark exercises the `delta_e_76_xyz_d50` round-trip leg.
+fn make_synth_p3_softproof_fixture(side: u32) -> Vec<[f32; 4]> {
+    let mut buf = make_synth_mudroom_proxy(side, 0.0, 0.1, 4.0);
+    let half = side / 2;
+    let span = (side - half).max(1) as f32;
+    let w = side as usize;
+    for y in half..side {
+        let v = ((y - half) as f32) / span;
+        for x in half..side {
+            let u = ((x - half) as f32) / span;
+            let rgb = if u < 0.5 && v < 0.5 {
+                // Saturated Display P3 red -> orange-red (outside sRGB).
+                [0.85 + 0.3 * u, 0.3 * v, 0.0]
+            } else if u >= 0.5 && v < 0.5 {
+                // Saturated Display P3 green -> yellow-green (outside sRGB).
+                [0.3 * (u - 0.5), 0.85 + 0.3 * v, 0.0]
+            } else if u < 0.5 {
+                // Saturated Display P3 cyan-green (outside sRGB).
+                [0.0, 0.85 + 0.3 * u, 0.5 + 0.8 * (v - 0.5)]
+            } else {
+                // Saturated Display P3 magenta-red (outside sRGB).
+                [0.85 + 0.3 * (u - 0.5), 0.0, 0.4 + 0.8 * (v - 0.5)]
+            };
+            buf[(y as usize) * w + (x as usize)] = [rgb[0], rgb[1], rgb[2], 1.0];
+        }
+    }
+    buf
+}
+
 fn make_synth_mudroom_proxy(side: u32, ev: f32, warm: f32, chroma: f32) -> Vec<[f32; 4]> {
     let gain = ev.exp2();
     let mut out = Vec::with_capacity((side as usize) * (side as usize));
@@ -4384,7 +4415,7 @@ fn run_mudroom_primitives(
 
     // ICC soft-proofing (512x512 Display P3 -> sRGB -> Display P3, BPC + OOG mask).
     let side = 512u32;
-    let p3_buf = make_synth_mudroom_proxy(side, 0.0, 0.1, 4.0);
+    let p3_buf = make_synth_p3_softproof_fixture(side);
     let mut dst_buf = vec![[0.0f32; 4]; p3_buf.len()];
     let p3 = libimg::ops::ColorProfile::display_p3();
     let srgb = libimg::ops::ColorProfile::srgb();
@@ -4559,5 +4590,33 @@ mod tests {
         let json = serde_json::to_string(&snap).unwrap();
         let back: SotaCapabilitiesSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(back, snap);
+    }
+
+    #[test]
+    fn synth_p3_softproof_fixture_triggers_out_of_gamut_roundtrip() -> libimg::ImgResult<()> {
+        let budget = libimg::ResourceBudget::default();
+        let p3_buf = make_synth_p3_softproof_fixture(64);
+        let mut dst = vec![[0.0f32; 4]; p3_buf.len()];
+        let p3 = libimg::ops::ColorProfile::display_p3();
+        let srgb = libimg::ops::ColorProfile::srgb();
+        let tf = libimg::SoftProofTransform::new(
+            &p3,
+            &srgb,
+            &p3,
+            libimg::SoftProofOptions::default(),
+            &budget,
+        )?;
+        let rep = tf.apply_rgba_f32(&p3_buf, &mut dst, false, &budget)?;
+        assert!(
+            rep.out_of_gamut_pct > 15.0 && rep.out_of_gamut_pct < 50.0,
+            "expected ~25% OOG quadrant, got {:.2}%",
+            rep.out_of_gamut_pct
+        );
+        assert!(
+            rep.max_gamut_delta_e > 5.0,
+            "expected substantial P3->sRGB dE76, got {:.2}",
+            rep.max_gamut_delta_e
+        );
+        Ok(())
     }
 }

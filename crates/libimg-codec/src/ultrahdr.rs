@@ -855,6 +855,40 @@ fn pop_ns_scope<'a>(
     }
 }
 
+#[inline]
+fn check_hdrgm_xmp_scratch(
+    ns_len: usize,
+    undo_len: usize,
+    pending_len: usize,
+    open_len: usize,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    // Charge live entries conservatively (including BTreeMap node overhead of ~2x slot size).
+    const NS_ENTRY_BYTES: u64 = (core::mem::size_of::<(&str, NsKind)>() as u64) * 2;
+    const UNDO_ENTRY_BYTES: u64 = core::mem::size_of::<(usize, &str, Option<NsKind>)>() as u64;
+    const ATTR_ENTRY_BYTES: u64 = core::mem::size_of::<(&str, &str)>() as u64;
+    const TAG_ENTRY_BYTES: u64 = core::mem::size_of::<&str>() as u64;
+    let total = (ns_len as u64)
+        .saturating_mul(NS_ENTRY_BYTES)
+        .saturating_add((undo_len as u64).saturating_mul(UNDO_ENTRY_BYTES))
+        .saturating_add((pending_len as u64).saturating_mul(ATTR_ENTRY_BYTES))
+        .saturating_add((open_len as u64).saturating_mul(TAG_ENTRY_BYTES));
+    budget.check_alloc_bytes(total)
+}
+
+#[inline]
+fn try_reserve_one<T>(v: &mut Vec<T>, budget: &ResourceBudget) -> ImgResult<()> {
+    if v.len() == v.capacity() {
+        v.try_reserve(1).map_err(|_| {
+            let need = (v.len() as u64)
+                .saturating_add(1)
+                .saturating_mul(core::mem::size_of::<T>() as u64);
+            ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, need)
+        })?;
+    }
+    Ok(())
+}
+
 /// Parse an Adobe `hdrgm:` 1.0 / UltraHDR XMP packet into validated [`GainMapParams`].
 ///
 /// Rejects DTD/entity declarations (`<!DOCTYPE`, `<!ENTITY`), non-UTF-8 bytes,
@@ -1099,12 +1133,29 @@ pub fn parse_hdrgm_xmp(xmp: &[u8], budget: &ResourceBudget) -> ImgResult<GainMap
                     ));
                 }
                 let pfx = if aname == "xmlns" { "" } else { &aname[6..] };
+                let next_ns = ns_map.len() + usize::from(!ns_map.contains_key(pfx));
+                check_hdrgm_xmp_scratch(
+                    next_ns,
+                    undo.len() + 1,
+                    pending_attrs.len(),
+                    open_tags.len(),
+                    budget,
+                )?;
+                try_reserve_one(&mut undo, budget)?;
                 let prev = ns_map.insert(pfx, classify_ns(aval));
                 undo.push((elem_depth, pfx, prev));
             } else {
                 // Only buffer attributes whose local name can possibly be an hdrgm field.
                 let (_, local) = split_qname(aname);
                 if HdrgmField::from_local(local).is_some() {
+                    check_hdrgm_xmp_scratch(
+                        ns_map.len(),
+                        undo.len(),
+                        pending_attrs.len() + 1,
+                        open_tags.len(),
+                        budget,
+                    )?;
+                    try_reserve_one(&mut pending_attrs, budget)?;
                     pending_attrs.push((aname, aval));
                 }
             }
@@ -1158,6 +1209,14 @@ pub fn parse_hdrgm_xmp(xmp: &[u8], budget: &ResourceBudget) -> ImgResult<GainMap
                     text_buf: String::new(),
                 });
             }
+            check_hdrgm_xmp_scratch(
+                ns_map.len(),
+                undo.len(),
+                pending_attrs.len(),
+                open_tags.len() + 1,
+                budget,
+            )?;
+            try_reserve_one(&mut open_tags, budget)?;
             open_tags.push(elem_name);
             depth = elem_depth;
         }
@@ -1174,6 +1233,12 @@ pub fn parse_hdrgm_xmp(xmp: &[u8], budget: &ResourceBudget) -> ImgResult<GainMap
 
 /// Serialize validated [`GainMapParams`] into an Adobe `hdrgm:` 1.0 XMP packet
 /// (without the JPEG `APP1` `http://ns.adobe.com/xap/1.0/\0` prefix).
+///
+/// Note: Adobe `hdrgm:` 1.0 has no field for [`GainMapParams::use_base_color_space`],
+/// so parsers always treat standalone `hdrgm:` XMP as `use_base_color_space = true`.
+/// When paired with ISO/TS 21496-1 metadata (e.g. [`UltraHdrMetadataMode::Iso21496AndXmp`]),
+/// the ISO payload preserves `use_base_color_space = false` and takes precedence;
+/// [`UltraHdrMetadataMode::XmpOnly`] rejects `use_base_color_space = false` explicitly.
 pub fn encode_hdrgm_xmp(params: &GainMapParams) -> ImgResult<Vec<u8>> {
     params.validate()?;
     let (cap_min, cap_max, base_is_hdr) = if params.negate_log_boost {
@@ -1385,27 +1450,57 @@ fn hlg_inv_oetf(x: f32) -> f32 {
     }
 }
 
+/// Transfer functions supported by gain-map linearization, narrowed at the
+/// [`PixelReader::new`] boundary so `TransferFn::Custom(_)` can never silently
+/// fall back to sRGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SupportedTransfer {
+    Linear,
+    Srgb,
+    Gamma22,
+    Gamma24,
+    Pq,
+    Hlg,
+}
+
+impl SupportedTransfer {
+    fn from_transfer(transfer: TransferFn, label: &str) -> ImgResult<Self> {
+        match transfer {
+            TransferFn::Linear => Ok(Self::Linear),
+            TransferFn::Srgb | TransferFn::Unspecified => Ok(Self::Srgb),
+            TransferFn::Gamma22 => Ok(Self::Gamma22),
+            TransferFn::Gamma24 => Ok(Self::Gamma24),
+            TransferFn::Pq => Ok(Self::Pq),
+            TransferFn::Hlg => Ok(Self::Hlg),
+            TransferFn::Custom(_) => Err(ImgError::unsupported(
+                format!("{label} image has unsupported transfer {transfer:?}"),
+                None,
+            )),
+        }
+    }
+}
+
 #[inline]
-fn linearize_rgb(rgb: [f32; 3], transfer: TransferFn) -> [f32; 3] {
+fn linearize_rgb(rgb: [f32; 3], transfer: SupportedTransfer) -> [f32; 3] {
     match transfer {
-        TransferFn::Linear => rgb.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 }),
-        TransferFn::Srgb | TransferFn::Unspecified => rgb.map(srgb_eotf),
-        TransferFn::Gamma22 => rgb.map(|v| {
+        SupportedTransfer::Linear => rgb.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 }),
+        SupportedTransfer::Srgb => rgb.map(srgb_eotf),
+        SupportedTransfer::Gamma22 => rgb.map(|v| {
             if v.is_finite() && v > 0.0 {
                 v.powf(2.2)
             } else {
                 0.0
             }
         }),
-        TransferFn::Gamma24 => rgb.map(|v| {
+        SupportedTransfer::Gamma24 => rgb.map(|v| {
             if v.is_finite() && v > 0.0 {
                 v.powf(2.4)
             } else {
                 0.0
             }
         }),
-        TransferFn::Pq => rgb.map(pq_eotf_sdr_rel),
-        TransferFn::Hlg => {
+        SupportedTransfer::Pq => rgb.map(pq_eotf_sdr_rel),
+        SupportedTransfer::Hlg => {
             let sr = hlg_inv_oetf(rgb[0]);
             let sg = hlg_inv_oetf(rgb[1]);
             let sb = hlg_inv_oetf(rgb[2]);
@@ -1417,7 +1512,6 @@ fn linearize_rgb(rgb: [f32; 3], transfer: TransferFn) -> [f32; 3] {
             };
             [sr * gain, sg * gain, sb * gain]
         }
-        TransferFn::Custom(_) => rgb.map(srgb_eotf),
     }
 }
 
@@ -1497,7 +1591,7 @@ struct PixelReader<'a> {
     channels: usize,
     bps: usize,
     premul: bool,
-    transfer: TransferFn,
+    transfer: SupportedTransfer,
     u16_inv: f32,
 }
 
@@ -1537,15 +1631,7 @@ impl<'a> PixelReader<'a> {
                 img.data.len() as u64,
             ));
         }
-        if matches!(img.spec.color.transfer, TransferFn::Custom(_)) {
-            return Err(ImgError::unsupported(
-                format!(
-                    "{label} image has unsupported transfer {:?}",
-                    img.spec.color.transfer
-                ),
-                None,
-            ));
-        }
+        let transfer = SupportedTransfer::from_transfer(img.spec.color.transfer, label)?;
         let u16_inv = match img.spec.format.bit_depth {
             BitDepth::B10 => 1.0 / 1023.0,
             BitDepth::B12 => 1.0 / 4095.0,
@@ -1560,7 +1646,7 @@ impl<'a> PixelReader<'a> {
             channels,
             bps: img.spec.format.sample_type.byte_size(),
             premul: img.spec.color.alpha == AlphaMode::Premultiplied,
-            transfer: img.spec.color.transfer,
+            transfer,
             u16_inv,
         })
     }
@@ -1617,7 +1703,7 @@ impl<'a> PixelReader<'a> {
         if let Some(lut) = srgb_u8_lut
             && self.sample_type == SampleType::U8
             && !self.premul
-            && matches!(self.transfer, TransferFn::Srgb | TransferFn::Unspecified)
+            && self.transfer == SupportedTransfer::Srgb
         {
             let base = (y * self.width + x) * self.channels;
             return match self.layout {
@@ -1684,9 +1770,13 @@ pub struct GainMapComputeOptions {
     pub multichannel: bool,
     /// Gain-map encoding gamma (default `1.0`).
     pub gamma: f32,
-    /// Linear offset added to base rendition (default `1 / 64`).
+    /// Linear offset added to base rendition (default `1 / 64`). Values below
+    /// `1e-6` are floored to `1e-6` during [`compute_gain_map`] and recorded as
+    /// the floored value in the returned [`GainMapChannelParams`].
     pub base_offset: f32,
-    /// Linear offset added to alternate rendition (default `1 / 64`).
+    /// Linear offset added to alternate rendition (default `1 / 64`). Values
+    /// below `1e-6` are floored to `1e-6` during [`compute_gain_map`] and
+    /// recorded as the floored value in the returned [`GainMapChannelParams`].
     pub alternate_offset: f32,
     /// `log2` HDR headroom of the base rendition (default `0.0`).
     pub base_hdr_headroom: f32,
@@ -1894,8 +1984,8 @@ pub fn compute_gain_map(
             gain_map_min: lo,
             gain_map_max: hi,
             gamma: opts.gamma,
-            base_offset: opts.base_offset,
-            alternate_offset: opts.alternate_offset,
+            base_offset: kb,
+            alternate_offset: ka,
         };
         peak_max = peak_max.max(hi.max(0.0));
     }
@@ -1959,6 +2049,9 @@ pub enum UltraHdrMetadataMode {
     /// Emit only ISO/TS 21496-1 `APP2` binary metadata.
     Iso21496Only,
     /// Emit only legacy Adobe `hdrgm:` / `Container:Directory` `APP1` XMP.
+    ///
+    /// Rejects `use_base_color_space = false` because Adobe `hdrgm:` 1.0 cannot
+    /// signal alternate-color-space gain-map application.
     XmpOnly,
 }
 
@@ -2123,6 +2216,12 @@ pub fn encode_gain_map_jpeg(
 ) -> ImgResult<GainMap> {
     budget.validate()?;
     params.validate()?;
+    if mode == UltraHdrMetadataMode::XmpOnly && !params.use_base_color_space {
+        return Err(ImgError::unsupported(
+            "Adobe hdrgm 1.0 XMP cannot encode use_base_color_space = false; use Iso21496AndXmp or Iso21496Only",
+            None,
+        ));
+    }
     let want_iso = matches!(
         mode,
         UltraHdrMetadataMode::Iso21496AndXmp | UltraHdrMetadataMode::Iso21496Only

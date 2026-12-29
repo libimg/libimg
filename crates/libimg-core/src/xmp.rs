@@ -664,6 +664,8 @@ impl XmpDocument {
             max_depth,
             nodes: 0,
             entity_refs: 0,
+            comments: None,
+            retain_all_children: false,
         };
         let root = parser.parse_document()?;
 
@@ -719,6 +721,20 @@ impl XmpDocument {
     /// [`ResourceBudget::default()`].
     pub fn to_xml(&self) -> ImgResult<String> {
         self.to_xml_with_budget(&ResourceBudget::default())
+    }
+
+    /// Return a redacted copy of this XMP document under `policy` and `budget`,
+    /// or `Ok(None)` when all properties are stripped.
+    pub fn redact(
+        &self,
+        policy: crate::metadata::MetadataPolicy,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Option<Self>> {
+        let xml = self.to_xml_with_budget(budget)?;
+        let Some(scrubbed) = scrub_xmp_packet(xml.as_bytes(), policy, false, budget)? else {
+            return Ok(None);
+        };
+        Self::parse(&scrubbed, budget).map(Some)
     }
 
     /// Serialize this document to a UTF-8 XMP XML packet, validating all fields
@@ -916,6 +932,8 @@ struct XmlParser<'a> {
     max_depth: u32,
     nodes: u32,
     entity_refs: u32,
+    comments: Option<Vec<Range<usize>>>,
+    retain_all_children: bool,
 }
 
 impl<'a> XmlParser<'a> {
@@ -959,6 +977,7 @@ impl<'a> XmlParser<'a> {
     }
 
     fn skip_comment(&mut self) -> ImgResult<()> {
+        let start = self.pos;
         self.pos += 4; // `<!--`
         let rest = &self.src[self.pos..];
         let Some(idx) = rest.find("--") else {
@@ -968,6 +987,12 @@ impl<'a> XmlParser<'a> {
             return Err(self.err("illegal '--' inside XML comment"));
         }
         self.pos += idx + 3;
+        if let Some(ref mut comments) = self.comments {
+            if comments.len() >= MAX_XMP_NODES as usize {
+                return Err(self.err("XMP packet exceeds maximum comment count"));
+            }
+            comments.push(start..self.pos);
+        }
         Ok(())
     }
 
@@ -1266,7 +1291,7 @@ impl<'a> XmlParser<'a> {
                 if let Some(ref mut inner) = elem.inner_range {
                     inner.end = close_start;
                 }
-                let keep = stack.len() <= 6;
+                let keep = self.retain_all_children || stack.len() <= 6;
                 if let Some(parent) = stack.last_mut() {
                     if keep {
                         parent.children.push(elem);
@@ -1294,8 +1319,10 @@ impl<'a> XmlParser<'a> {
                 let depth = (stack.len() as u32).saturating_add(1);
                 let child = self.parse_open_tag(depth)?;
                 if child.self_close_range.is_some() {
-                    if stack.len() <= 6 {
-                        stack.last_mut().unwrap().children.push(child);
+                    if (self.retain_all_children || stack.len() <= 6)
+                        && let Some(parent) = stack.last_mut()
+                    {
+                        parent.children.push(child);
                     }
                 } else {
                     stack.push(child);
@@ -2184,6 +2211,613 @@ fn splice_packet(
     }
     out.push_str(&orig.source[cursor..]);
     Ok(out)
+}
+
+const NS_XML: &str = "http://www.w3.org/XML/1998/namespace";
+const NS_EXIF_EX: &str = "http://cipa.jp/exif/1.0/";
+const NS_AUX: &str = "http://ns.adobe.com/exif/1.0/aux/";
+const NS_IPTC_EXT: &str = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
+const NS_XMP_MM: &str = "http://ns.adobe.com/xap/1.0/mm/";
+const NS_PLUS: &str = "http://ns.useplus.org/ldf/xmp/1.0/";
+const NS_HDRGM: &str = "http://ns.adobe.com/hdr-gain-map/1.0/";
+const NS_GCONTAINER: &str = "http://ns.google.com/photos/1.0/container/";
+const NS_GCONTAINER_ITEM: &str = "http://ns.google.com/photos/1.0/container/item/";
+
+#[derive(Clone, Copy)]
+struct XmpScrubMode {
+    strip_gps: bool,
+    strip_serial: bool,
+    strip_private: bool,
+    keep_copyright: bool,
+    gain_map_only: bool,
+    preserve_gain_map: bool,
+}
+
+fn is_gain_map_ns(uri: Option<&str>) -> bool {
+    matches!(uri, Some(NS_HDRGM | NS_GCONTAINER | NS_GCONTAINER_ITEM))
+}
+
+fn is_xmp_gps_prop(uri: Option<&str>, local: &str) -> bool {
+    match uri {
+        Some(NS_EXIF | NS_EXIF_EX) => local.starts_with("GPS"),
+        Some(NS_IPTC_CORE) => matches!(local, "Location" | "CountryCode"),
+        Some(NS_IPTC_EXT) => matches!(local, "LocationCreated" | "LocationShown"),
+        Some(NS_PHOTOSHOP) => matches!(local, "City" | "State" | "Country"),
+        _ => false,
+    }
+}
+
+fn is_xmp_serial_prop(uri: Option<&str>, local: &str) -> bool {
+    if matches!(
+        local,
+        "SerialNumber"
+            | "BodySerialNumber"
+            | "LensSerialNumber"
+            | "CameraSerialNumber"
+            | "InternalSerialNumber"
+            | "CameraOwnerName"
+            | "OwnerName"
+            | "ImageUniqueID"
+    ) {
+        return true;
+    }
+    match uri {
+        Some(NS_AUX) => matches!(local, "LensID" | "ImageNumber"),
+        Some(NS_EXIF) => local == "MakerNote",
+        Some(NS_XMP_MM) => matches!(
+            local,
+            "DocumentID" | "InstanceID" | "OriginalDocumentID" | "DerivedFrom" | "History"
+        ),
+        Some(NS_CRS) => local == "RawFileName",
+        _ => false,
+    }
+}
+
+fn is_xmp_copyright_prop(uri: Option<&str>, local: &str) -> bool {
+    match uri {
+        Some(NS_DC) => matches!(local, "rights" | "creator"),
+        Some(NS_XMP_RIGHTS) => true,
+        Some(NS_PHOTOSHOP) => matches!(local, "Credit" | "Source" | "AuthorsPosition"),
+        Some(NS_TIFF) => matches!(local, "Copyright" | "Artist"),
+        Some(NS_PLUS) => matches!(
+            local,
+            "CopyrightOwner" | "Licensor" | "CreditLineRequired" | "CopyrightStatus"
+        ),
+        _ => false,
+    }
+}
+
+fn is_xmp_public_prop(uri: Option<&str>, local: &str) -> bool {
+    match uri {
+        Some(NS_DC) => matches!(
+            local,
+            "title" | "description" | "subject" | "language" | "format" | "type"
+        ),
+        Some(NS_PHOTOSHOP) => matches!(local, "Headline" | "City" | "State" | "Country"),
+        Some(NS_IPTC_CORE) => matches!(
+            local,
+            "IntellectualGenre" | "SubjectCode" | "Scene" | "Location" | "CountryCode"
+        ),
+        Some(NS_IPTC_EXT) => matches!(local, "LocationCreated" | "LocationShown"),
+        Some(NS_TIFF) => matches!(
+            local,
+            "Orientation"
+                | "Make"
+                | "Model"
+                | "ImageDescription"
+                | "XResolution"
+                | "YResolution"
+                | "ResolutionUnit"
+        ),
+        Some(NS_EXIF) => {
+            local.starts_with("GPS")
+                || matches!(
+                    local,
+                    "ColorSpace"
+                        | "DateTimeOriginal"
+                        | "ExposureTime"
+                        | "FNumber"
+                        | "ISOSpeedRatings"
+                        | "FocalLength"
+                        | "FocalLengthIn35mmFilm"
+                        | "WhiteBalance"
+                        | "Flash"
+                        | "PixelXDimension"
+                        | "PixelYDimension"
+                        | "ExifVersion"
+                )
+        }
+        Some(NS_XMP) => matches!(local, "CreateDate" | "ModifyDate" | "MetadataDate"),
+        _ => false,
+    }
+}
+
+fn keep_xmp_property(uri: Option<&str>, local: &str, mode: XmpScrubMode) -> bool {
+    if mode.preserve_gain_map && is_gain_map_ns(uri) {
+        return true;
+    }
+    if mode.gain_map_only {
+        return false;
+    }
+    if mode.strip_gps && is_xmp_gps_prop(uri, local) {
+        return false;
+    }
+    if mode.strip_serial && is_xmp_serial_prop(uri, local) {
+        return false;
+    }
+    if is_xmp_copyright_prop(uri, local) {
+        return mode.keep_copyright;
+    }
+    if mode.strip_private {
+        return is_xmp_public_prop(uri, local);
+    }
+    true
+}
+
+fn resolve_attr_ns<'a>(qname: &'a str, ns: &'a NsScope<'_>) -> (Option<&'a str>, &'a str) {
+    match split_qname(qname) {
+        Some((Some(pfx), local)) => (ns.get(pfx), local),
+        Some((None, local)) => (None, local),
+        None => (None, qname),
+    }
+}
+
+fn record_qname_prefix<'a>(qname: &'a str, used: &mut std::collections::BTreeSet<&'a str>) {
+    if let Some((Some(pfx), _)) = split_qname(qname) {
+        used.insert(pfx);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NestedNs<'a> {
+    Any,
+    GainMap,
+    Owner(Option<&'a str>),
+}
+
+fn is_xmp_sensitive(uri: Option<&str>, local: &str, mode: XmpScrubMode) -> bool {
+    (mode.strip_gps && is_xmp_gps_prop(uri, local))
+        || (mode.strip_serial && is_xmp_serial_prop(uri, local))
+        || (!mode.keep_copyright && is_xmp_copyright_prop(uri, local))
+}
+
+fn keep_nested_node(
+    uri: Option<&str>,
+    local: &str,
+    owner_ns: NestedNs<'_>,
+    mode: XmpScrubMode,
+) -> bool {
+    if is_xmp_sensitive(uri, local, mode) {
+        return false;
+    }
+    match owner_ns {
+        NestedNs::Any => true,
+        NestedNs::GainMap => is_gain_map_ns(uri),
+        NestedNs::Owner(Some(own)) => {
+            if uri != Some(own) {
+                return false;
+            }
+            !(uri == Some(NS_EXIF) && matches!(local, "UserComment" | "MakerNote"))
+        }
+        NestedNs::Owner(None) => false,
+    }
+}
+
+fn scrub_nested_subtree<'a>(
+    elem: &'a XmlElem,
+    parent_ns: &NsScope<'_>,
+    owner_ns: NestedNs<'_>,
+    mode: XmpScrubMode,
+    removals: &mut Vec<Range<usize>>,
+    parent_used: &mut std::collections::BTreeSet<&'a str>,
+) {
+    let ns = parent_ns.extend(elem);
+    let has_local_xmlns = mode.strip_private
+        && elem
+            .attrs
+            .iter()
+            .any(|a| a.qname == "xmlns" || a.qname.starts_with("xmlns:"));
+    let mut local_used = std::collections::BTreeSet::new();
+    let used = if has_local_xmlns {
+        &mut local_used
+    } else {
+        &mut *parent_used
+    };
+
+    if mode.strip_private {
+        match split_qname(&elem.qname) {
+            Some((Some(pfx), _)) => {
+                used.insert(pfx);
+            }
+            Some((None, _)) => {
+                used.insert("");
+            }
+            None => {}
+        }
+    }
+
+    for a in &elem.attrs {
+        if a.qname == "xmlns" || a.qname.starts_with("xmlns:") {
+            continue;
+        }
+        let (uri, local) = resolve_attr_ns(&a.qname, &ns);
+        if uri == Some(NS_RDF) && local == "about" {
+            if mode.strip_private {
+                if !a.value.is_empty() {
+                    removals.push(a.value_range.clone());
+                }
+                record_qname_prefix(&a.qname, used);
+            }
+            continue;
+        }
+        if matches!(uri, Some(NS_RDF | NS_XML)) {
+            if mode.strip_private {
+                record_qname_prefix(&a.qname, used);
+            }
+            continue;
+        }
+        if keep_nested_node(uri, local, owner_ns, mode) {
+            if mode.strip_private {
+                record_qname_prefix(&a.qname, used);
+            }
+        } else {
+            removals.push(a.remove_range.clone());
+        }
+    }
+
+    for ch in &elem.children {
+        let cns = ns.extend(ch);
+        let (uri, local) = resolve_elem_ns(&ch.qname, &cns);
+        if matches!(uri, Some(NS_RDF | NS_XML)) || keep_nested_node(uri, local, owner_ns, mode) {
+            scrub_nested_subtree(ch, &ns, owner_ns, mode, removals, used);
+        } else {
+            removals.push(ch.full_range.clone());
+        }
+    }
+
+    if has_local_xmlns {
+        prune_unused_xmlns(elem, &local_used, removals);
+        for a in &elem.attrs {
+            if a.qname == "xmlns" {
+                local_used.remove("");
+            } else if let Some(pfx) = a.qname.strip_prefix("xmlns:") {
+                local_used.remove(pfx);
+            }
+        }
+        parent_used.extend(local_used);
+    }
+}
+
+fn prune_unused_xmlns(
+    elem: &XmlElem,
+    used: &std::collections::BTreeSet<&str>,
+    removals: &mut Vec<Range<usize>>,
+) {
+    for a in &elem.attrs {
+        if a.qname == "xmlns" {
+            if !used.contains("") {
+                removals.push(a.remove_range.clone());
+            }
+        } else if let Some(pfx) = a.qname.strip_prefix("xmlns:")
+            && !used.contains(pfx)
+        {
+            removals.push(a.remove_range.clone());
+        }
+    }
+}
+
+pub(crate) fn scrub_xmp_packet(
+    bytes: &[u8],
+    policy: crate::metadata::MetadataPolicy,
+    preserve_gain_map: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<Vec<u8>>> {
+    use crate::metadata::MetadataPolicy;
+
+    budget.validate()?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let len_u64 = bytes.len() as u64;
+    budget.check_metadata_bytes(len_u64)?;
+    if bytes.len() > MAX_XMP_BYTES {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::MetadataBytes,
+            MAX_XMP_BYTES as u64,
+            len_u64,
+        ));
+    }
+
+    let mode = match policy {
+        MetadataPolicy::KeepAll => {
+            budget.check_alloc_bytes(len_u64)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(bytes.len()).map_err(|_| {
+                ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, len_u64)
+            })?;
+            out.extend_from_slice(bytes);
+            return Ok(Some(out));
+        }
+        MetadataPolicy::StripAllExceptColor => {
+            if !preserve_gain_map {
+                return Ok(None);
+            }
+            XmpScrubMode {
+                strip_gps: true,
+                strip_serial: true,
+                strip_private: true,
+                keep_copyright: false,
+                gain_map_only: true,
+                preserve_gain_map: true,
+            }
+        }
+        MetadataPolicy::WebSafe {
+            strip_gps,
+            strip_serial,
+            strip_private_xmp,
+            keep_copyright,
+            ..
+        } => XmpScrubMode {
+            strip_gps,
+            strip_serial,
+            strip_private: strip_private_xmp,
+            keep_copyright,
+            gain_map_only: false,
+            preserve_gain_map,
+        },
+    };
+
+    budget.check_alloc_bytes(len_u64)?;
+    let src = std::str::from_utf8(bytes).map_err(|e| {
+        ImgError::malformed(
+            format!("XMP is not valid UTF-8: {e}"),
+            Some(e.valid_up_to() as u64),
+        )
+    })?;
+    if let Some((idx, ch)) = src.char_indices().find(|&(_, c)| !is_xml_char(c)) {
+        return Err(ImgError::malformed(
+            format!("illegal XML 1.0 character U+{:04X}", ch as u32),
+            Some(idx as u64),
+        ));
+    }
+
+    let max_depth = budget.max_recursion_depth.min(MAX_XMP_DEPTH);
+    let mut parser = XmlParser {
+        src,
+        bytes: src.as_bytes(),
+        pos: if src.starts_with('\u{feff}') { 3 } else { 0 },
+        max_depth,
+        nodes: 0,
+        entity_refs: 0,
+        comments: mode.strip_private.then(Vec::new),
+        retain_all_children: true,
+    };
+    let root = parser.parse_document()?;
+
+    let base_ns = NsScope::root();
+    let Some((rdf_elem, rdf_ns_map)) = find_rdf_root(&root, &base_ns) else {
+        return Err(ImgError::malformed(
+            "XMP packet missing rdf:RDF element",
+            None,
+        ));
+    };
+    let rdf_ns = NsScope::from_owned(&rdf_ns_map);
+    let root_is_rdf = root.full_range == rdf_elem.full_range;
+
+    let mut removals: Vec<Range<usize>> = Vec::new();
+    let mut used_prefixes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut kept_descs: Vec<&XmlElem> = Vec::new();
+    let mut kept_props = 0usize;
+
+    if mode.strip_private {
+        for qn in [&root.qname, &rdf_elem.qname] {
+            match split_qname(qn) {
+                Some((Some(pfx), _)) => {
+                    used_prefixes.insert(pfx);
+                }
+                Some((None, _)) => {
+                    used_prefixes.insert("");
+                }
+                None => {}
+            }
+        }
+        if !root_is_rdf {
+            for a in &root.attrs {
+                if a.qname != "xmlns" && !a.qname.starts_with("xmlns:") {
+                    removals.push(a.remove_range.clone());
+                }
+            }
+            for ch in &root.children {
+                if ch.full_range != rdf_elem.full_range {
+                    removals.push(ch.full_range.clone());
+                }
+            }
+        }
+        for a in &rdf_elem.attrs {
+            if a.qname != "xmlns" && !a.qname.starts_with("xmlns:") {
+                let (uri, _) = resolve_attr_ns(&a.qname, &rdf_ns);
+                if matches!(uri, Some(NS_RDF | NS_XML)) {
+                    record_qname_prefix(&a.qname, &mut used_prefixes);
+                } else {
+                    removals.push(a.remove_range.clone());
+                }
+            }
+        }
+    } else if !root_is_rdf {
+        let root_ns = base_ns.extend(&root);
+        for a in &root.attrs {
+            if a.qname != "xmlns" && !a.qname.starts_with("xmlns:") {
+                let (uri, local) = resolve_attr_ns(&a.qname, &root_ns);
+                if !matches!(uri, Some(NS_RDF | NS_XML)) && is_xmp_sensitive(uri, local, mode) {
+                    removals.push(a.remove_range.clone());
+                }
+            }
+        }
+        for ch in &root.children {
+            if ch.full_range != rdf_elem.full_range {
+                let cns = root_ns.extend(ch);
+                let (uri, local) = resolve_elem_ns(&ch.qname, &cns);
+                if !matches!(uri, Some(NS_RDF | NS_XML)) && is_xmp_sensitive(uri, local, mode) {
+                    removals.push(ch.full_range.clone());
+                } else {
+                    scrub_nested_subtree(
+                        ch,
+                        &root_ns,
+                        NestedNs::Any,
+                        mode,
+                        &mut removals,
+                        &mut used_prefixes,
+                    );
+                }
+            }
+        }
+    }
+
+    for child in &rdf_elem.children {
+        let desc_ns = rdf_ns.extend(child);
+        if !is_ns_elem(&child.qname, &desc_ns, NS_RDF, "Description") {
+            if mode.strip_private {
+                removals.push(child.full_range.clone());
+            } else {
+                scrub_nested_subtree(
+                    child,
+                    &rdf_ns,
+                    NestedNs::Any,
+                    mode,
+                    &mut removals,
+                    &mut used_prefixes,
+                );
+                kept_props += 1;
+            }
+            continue;
+        }
+
+        let mut desc_kept = 0usize;
+        for a in &child.attrs {
+            if a.qname == "xmlns" || a.qname.starts_with("xmlns:") {
+                continue;
+            }
+            let (uri, local) = resolve_attr_ns(&a.qname, &desc_ns);
+            if uri == Some(NS_RDF) && local == "about" {
+                if mode.strip_private && !a.value.is_empty() {
+                    removals.push(a.value_range.clone());
+                }
+                if mode.strip_private {
+                    record_qname_prefix(&a.qname, &mut used_prefixes);
+                }
+                continue;
+            }
+            if matches!(uri, Some(NS_RDF | NS_XML)) {
+                if mode.strip_private {
+                    record_qname_prefix(&a.qname, &mut used_prefixes);
+                }
+                continue;
+            }
+            if keep_xmp_property(uri, local, mode) {
+                desc_kept += 1;
+                if mode.strip_private {
+                    record_qname_prefix(&a.qname, &mut used_prefixes);
+                }
+            } else {
+                removals.push(a.remove_range.clone());
+            }
+        }
+
+        for prop in &child.children {
+            let prop_ns = desc_ns.extend(prop);
+            let (uri, local) = resolve_elem_ns(&prop.qname, &prop_ns);
+            if keep_xmp_property(uri, local, mode) {
+                desc_kept += 1;
+                let owner_ns = if !mode.strip_private {
+                    NestedNs::Any
+                } else if mode.preserve_gain_map && is_gain_map_ns(uri) {
+                    NestedNs::GainMap
+                } else {
+                    NestedNs::Owner(uri)
+                };
+                scrub_nested_subtree(
+                    prop,
+                    &desc_ns,
+                    owner_ns,
+                    mode,
+                    &mut removals,
+                    &mut used_prefixes,
+                );
+            } else {
+                removals.push(prop.full_range.clone());
+            }
+        }
+
+        if desc_kept > 0 {
+            kept_props += desc_kept;
+            if mode.strip_private {
+                match split_qname(&child.qname) {
+                    Some((Some(pfx), _)) => {
+                        used_prefixes.insert(pfx);
+                    }
+                    Some((None, _)) => {
+                        used_prefixes.insert("");
+                    }
+                    None => {}
+                }
+                kept_descs.push(child);
+            }
+        } else if mode.strip_private {
+            removals.push(child.full_range.clone());
+        }
+    }
+
+    if kept_props == 0 {
+        return Ok(None);
+    }
+
+    if mode.strip_private {
+        if !root_is_rdf {
+            prune_unused_xmlns(&root, &used_prefixes, &mut removals);
+        }
+        prune_unused_xmlns(rdf_elem, &used_prefixes, &mut removals);
+        for desc in kept_descs {
+            prune_unused_xmlns(desc, &used_prefixes, &mut removals);
+        }
+        if let Some(comments) = parser.comments {
+            removals.extend(comments);
+        }
+    }
+
+    removals.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    let mut removed_bytes = 0usize;
+    for r in removals {
+        if r.start >= r.end || r.end > src.len() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            if r.end > last.end {
+                removed_bytes += r.end - last.end;
+                last.end = r.end;
+            }
+        } else {
+            removed_bytes += r.end - r.start;
+            merged.push(r);
+        }
+    }
+
+    let out_len = src.len() - removed_bytes;
+    let out_u64 = out_len as u64;
+    budget.check_alloc_bytes(out_u64)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len).map_err(|_| {
+        ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, out_u64)
+    })?;
+    let mut cursor = 0usize;
+    for r in merged {
+        out.extend_from_slice(&bytes[cursor..r.start]);
+        cursor = r.end;
+    }
+    out.extend_from_slice(&bytes[cursor..]);
+    Ok(Some(out))
 }
 
 #[cfg(test)]

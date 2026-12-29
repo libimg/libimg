@@ -604,9 +604,26 @@ pub use icc::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use look::{
-    ChromaticEnvelope, EditDelta, LOOK_HUE_SECTORS, LOOK_PROFILE_VERSION, LOOK_QUANTILE_COUNT,
-    LookBounds, LookProfile, OutlierReason, SceneKey, SkinCorridor, SolveResult, SolveStatus,
-    TemporalSmoothOptions, TonalEnvelope, apply_edit_delta_rgba_f32, extract_look_profile,
-    extract_look_profile_from_refs, linear_srgb_to_oklab, oklab_to_linear_srgb, smooth_edit_deltas,
-    solve_look_profile,
+    ChromaticEnvelope, CreativeLutRef, EditDelta, LOOK_HUE_SECTORS, LOOK_PROFILE_VERSION,
+    LOOK_QUANTILE_COUNT, LookBounds, LookProfile, OutlierReason, SceneKey, SkinCorridor,
+    SolveResult, SolveStatus, TemporalSmoothOptions, TonalEnvelope, apply_edit_delta_rgba_f32,
+    apply_look_profile_rgba_f32, extract_look_profile, extract_look_profile_from_refs,
+    linear_srgb_to_oklab, oklab_to_linear_srgb, smooth_edit_deltas, solve_look_profile,
+    solve_look_profile_with_lut,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod contact_sheet;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lut;
+#[cfg(not(target_arch = "wasm32"))]
+pub use contact_sheet::{
+    ContactSheet, ContactSheetCellLayout, ContactSheetCellMode, ContactSheetItem, ContactSheetSpec,
+    MAX_CONTACT_SHEET_BORDER_PX, MAX_CONTACT_SHEET_ITEMS, MAX_CONTACT_SHEET_PADDING_PX, SheetRect,
+    compose_contact_sheet,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use lut::{
+    CubeLut, CubeLutKind, LutApplyOptions, LutColorSpace, MAX_CUBE_1D_SIZE, MAX_CUBE_3D_SIZE,
+    MAX_CUBE_LINE_BYTES, MAX_CUBE_LUT_BYTES, MAX_CUBE_TITLE_BYTES, MIN_CUBE_LUT_SIZE,
+    apply_cube_lut_rgba_f32, parse_cube_lut,
 };

@@ -1860,3 +1860,18 @@ pub(super) fn compute_abs_xyz_scale(
         None => Ok([1.0, 1.0, 1.0]),
     }
 }
+
+/// Shared 6-simplex tetrahedral barycentric offsets and weights for `crate::lut`
+/// (appended at EOF to preserve `wasm32` line numbers and codegen).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+pub(crate) fn tetra_weights_3d(
+    ox: usize,
+    oy: usize,
+    oz: usize,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+) -> (usize, usize, f32, f32, f32, f32) {
+    tetra_weights(ox, oy, oz, dx, dy, dz)
+}

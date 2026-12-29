@@ -2,6 +2,8 @@
 //! paper-white simulation, out-of-gamut mask & `ΔE*ab` telemetry) and
 //! output-PPI / viewing-distance / media-tuned sharpening (`Matte` / `Glossy`).
 
+use std::sync::Arc;
+
 use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +12,8 @@ use crate::spatial::gaussian_kernel_1d;
 use super::math::{D50_XYZ, sanitize_unit, xyz_to_lab_v4_norm};
 use super::transform::{PcsForward, PcsInverse, compute_abs_xyz_scale};
 use super::{
-    ClutInterpolation, ColorProfile, LiveBudget, ProfileColorSpace, RenderingIntent, repremul_rgb,
-    unpremul_rgb,
+    ClutInterpolation, ColorProfile, LiveBudget, ProfileColorSpace, ProfileOrigin, RenderingIntent,
+    repremul_rgb, unpremul_rgb,
 };
 
 /// Minimum accepted output resolution in pixels per inch.
@@ -110,8 +112,20 @@ struct BpcMap {
     offset: [f32; 3],
 }
 
+#[inline]
+fn sanitize_black_y(y: f64) -> f64 {
+    if y.is_finite() {
+        y.clamp(0.0, MAX_BPC_BLACK_Y)
+    } else {
+        0.0
+    }
+}
+
 impl BpcMap {
     fn from_black_y(src_y: f64, dst_y: f64) -> Option<Self> {
+        if !src_y.is_finite() || !dst_y.is_finite() {
+            return None;
+        }
         let s = src_y.clamp(0.0, MAX_BPC_BLACK_Y);
         let d = dst_y.clamp(0.0, MAX_BPC_BLACK_Y);
         if (s - d).abs() <= 1e-7 {
@@ -166,6 +180,8 @@ pub struct SoftProofTransform {
     proof_to_disp_scale: Option<[f32; 3]>,
     disp_inv: PcsInverse,
     disp_is_gray: bool,
+    proof_space: ProfileColorSpace,
+    proof_icc: Option<Arc<[u8]>>,
     src_black_y: f32,
     proof_black_y: f32,
     options: SoftProofOptions,
@@ -227,11 +243,11 @@ impl SoftProofTransform {
         )?;
 
         // ISO 18619 black-point detection via device black / PCS-zero round-trip.
-        let src_bp_y =
-            f64::from(src_fwd.eval_xyz([0.0, 0.0, 0.0, 0.0])[1]).clamp(0.0, MAX_BPC_BLACK_Y);
+        let src_bp_raw = f64::from(src_fwd.eval_xyz([0.0, 0.0, 0.0, 0.0])[1]);
         let proof_black_dev = proof_inv.eval_device([0.0, 0.0, 0.0]);
-        let proof_bp_y =
-            f64::from(proof_fwd_rel.eval_xyz(proof_black_dev)[1]).clamp(0.0, MAX_BPC_BLACK_Y);
+        let proof_bp_raw = f64::from(proof_fwd_rel.eval_xyz(proof_black_dev)[1]);
+        let src_bp_y = sanitize_black_y(src_bp_raw);
+        let proof_bp_y = sanitize_black_y(proof_bp_raw);
 
         let src_to_proof_abs = if options.intent == RenderingIntent::AbsoluteColorimetric {
             let s = compute_abs_xyz_scale(&src.inner, &proof.inner)?;
@@ -243,7 +259,7 @@ impl SoftProofTransform {
         let bpc = if options.black_point_compensation
             && options.intent != RenderingIntent::AbsoluteColorimetric
         {
-            BpcMap::from_black_y(src_bp_y, proof_bp_y)
+            BpcMap::from_black_y(src_bp_raw, proof_bp_raw)
         } else {
             None
         };
@@ -253,6 +269,11 @@ impl SoftProofTransform {
             (s != [1.0, 1.0, 1.0]).then_some(s)
         } else {
             None
+        };
+
+        let proof_icc = match &proof.origin {
+            ProfileOrigin::Icc(bytes) => Some(Arc::clone(bytes)),
+            _ => None,
         };
 
         Ok(Self {
@@ -265,6 +286,8 @@ impl SoftProofTransform {
             proof_to_disp_scale,
             disp_inv,
             disp_is_gray: display.space == ProfileColorSpace::Gray,
+            proof_space: proof.space,
+            proof_icc,
             src_black_y: src_bp_y as f32,
             proof_black_y: proof_bp_y as f32,
             options,
@@ -283,9 +306,21 @@ impl SoftProofTransform {
         self.proof_black_y
     }
 
+    /// Color space of the compiled proofing profile.
     #[inline]
-    fn eval_pixel(&self, px: [f32; 4], premultiplied: bool) -> ([f32; 4], f32, bool) {
-        let alpha = sanitize_unit(px[3]);
+    pub const fn proof_color_space(&self) -> ProfileColorSpace {
+        self.proof_space
+    }
+
+    /// Shared raw ICC profile bytes of the proofing profile when constructed
+    /// from an embedded ICC blob (zero-copy `Arc` clone for TIFF embedding).
+    #[inline]
+    pub fn proof_icc_profile(&self) -> Option<Arc<[u8]>> {
+        self.proof_icc.as_ref().map(Arc::clone)
+    }
+
+    #[inline]
+    fn eval_proof_pcs_and_device(&self, px: [f32; 4], premultiplied: bool) -> ([f32; 3], [f32; 4]) {
         let (r, g, b) = unpremul_rgb(px, premultiplied);
         let mut xyz = self.src_fwd.eval_xyz([r, g, b, 0.0]);
         if let Some(s) = self.src_to_proof_abs {
@@ -294,9 +329,94 @@ impl SoftProofTransform {
         if let Some(bpc) = self.bpc {
             xyz = bpc.apply(xyz);
         }
-
-        // Forward soft-proof leg: PCS -> proof device -> proof media-relative PCS.
         let proof_dev = self.proof_inv.eval_device(xyz);
+        (xyz, proof_dev)
+    }
+
+    /// Convert `src_rgba` through the compiled `source -> proof` leg (honoring
+    /// rendering intent and optional ISO 18619 BPC) into interleaved 8-bit CMYK
+    /// bytes (`4` bytes/pixel, ready for `PixelFormat::CMYK8` TIFF encoding).
+    pub fn convert_to_cmyk_u8(
+        &self,
+        src_rgba: &[[f32; 4]],
+        premultiplied: bool,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<u8>> {
+        budget.validate()?;
+        if self.proof_space != ProfileColorSpace::Cmyk {
+            return Err(ImgError::unsupported(
+                format!(
+                    "SoftProofTransform::convert_to_cmyk_u8 requires a CMYK proof profile, got {:?}",
+                    self.proof_space
+                ),
+                None,
+            ));
+        }
+        let out_bytes = (src_rgba.len() as u64)
+            .checked_mul(4)
+            .ok_or_else(|| ImgError::overflow("softproof_cmyk_u8_bytes", None, None))?;
+        budget.check_alloc_bytes(out_bytes)?;
+        let len = out_bytes as usize;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| {
+            ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, out_bytes)
+        })?;
+        for &px in src_rgba {
+            let (_, dev) = self.eval_proof_pcs_and_device(px, premultiplied);
+            out.extend_from_slice(&[
+                (sanitize_unit(dev[0]) * 255.0).round() as u8,
+                (sanitize_unit(dev[1]) * 255.0).round() as u8,
+                (sanitize_unit(dev[2]) * 255.0).round() as u8,
+                (sanitize_unit(dev[3]) * 255.0).round() as u8,
+            ]);
+        }
+        Ok(out)
+    }
+
+    /// Convert `src_rgba` through the compiled `source -> proof` leg (honoring
+    /// rendering intent and optional ISO 18619 BPC) into native-endian
+    /// interleaved 16-bit CMYK bytes (`8` bytes/pixel, ready for
+    /// `PixelFormat::CMYK16` TIFF encoding).
+    pub fn convert_to_cmyk_u16(
+        &self,
+        src_rgba: &[[f32; 4]],
+        premultiplied: bool,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<u8>> {
+        budget.validate()?;
+        if self.proof_space != ProfileColorSpace::Cmyk {
+            return Err(ImgError::unsupported(
+                format!(
+                    "SoftProofTransform::convert_to_cmyk_u16 requires a CMYK proof profile, got {:?}",
+                    self.proof_space
+                ),
+                None,
+            ));
+        }
+        let out_bytes = (src_rgba.len() as u64)
+            .checked_mul(8)
+            .ok_or_else(|| ImgError::overflow("softproof_cmyk_u16_bytes", None, None))?;
+        budget.check_alloc_bytes(out_bytes)?;
+        let len = out_bytes as usize;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| {
+            ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, out_bytes)
+        })?;
+        for &px in src_rgba {
+            let (_, dev) = self.eval_proof_pcs_and_device(px, premultiplied);
+            for ch in dev {
+                let s = (sanitize_unit(ch) * 65_535.0).round() as u16;
+                out.extend_from_slice(&s.to_ne_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    #[inline]
+    fn eval_pixel(&self, px: [f32; 4], premultiplied: bool) -> ([f32; 4], f32, bool) {
+        let alpha = sanitize_unit(px[3]);
+        // Forward soft-proof leg: PCS -> proof device -> proof media-relative PCS.
+        let (xyz, proof_dev) = self.eval_proof_pcs_and_device(px, premultiplied);
         let mut proof_xyz = self.proof_fwd_rel.eval_xyz(proof_dev);
 
         // Out-of-gamut check via relative-colorimetric round-trip.
@@ -687,4 +807,21 @@ pub fn sharpen_for_output_rgba_f32(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BpcMap, sanitize_black_y};
+
+    #[test]
+    fn bpc_map_rejects_non_finite_black_points() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(BpcMap::from_black_y(bad, 0.02).is_none());
+            assert!(BpcMap::from_black_y(0.0, bad).is_none());
+            assert!(BpcMap::from_black_y(bad, bad).is_none());
+            assert_eq!(sanitize_black_y(bad), 0.0);
+        }
+        assert!(BpcMap::from_black_y(0.0, 0.05).is_some());
+        assert!(BpcMap::from_black_y(0.02, 0.02).is_none());
+    }
 }

@@ -2720,3 +2720,12 @@ fn alloc_zeroed_blocks(count: usize, budget: &ResourceBudget) -> ImgResult<Vec<[
     v.resize(count, [0i16; 64]);
     Ok(v)
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers and codegen in
+// `minimal` and `web_default` builds remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+mod scaled;
+#[cfg(not(target_arch = "wasm32"))]
+pub use scaled::JpegScale;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use scaled::orient_interleaved_u8;

@@ -1759,3 +1759,75 @@ fn quantize_unorm16_fast(v: f32, scale: f32, max_v: u16) -> u16 {
         0
     }
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers remain byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+impl ImgContext {
+    /// Decode a JPEG using scaled DCT shrink-on-load (`1/1`, `1/2`, `1/4`, or
+    /// `1/8`) and optional EXIF orientation under `self.budget`.
+    #[cfg(feature = "jpeg")]
+    pub fn decode_jpeg_scaled(
+        &self,
+        src: &[u8],
+        opts: libimg_codec::JpegScaledDecodeOptions,
+    ) -> ImgResult<DecodedImage> {
+        #[cfg(feature = "simd")]
+        let simd = self.simd_enabled();
+        #[cfg(not(feature = "simd"))]
+        let simd = false;
+        libimg_codec::decode_jpeg_scaled_with_simd(src, opts, &self.budget, simd)
+    }
+
+    /// Encode a [`DecodedImage`] into `format` after applying `policy` under
+    /// `self.budget`.
+    pub fn encode_bytes_with_policy(
+        &self,
+        image: &DecodedImage,
+        format: CodecFormat,
+        policy: libimg_core::MetadataPolicy,
+    ) -> ImgResult<Vec<u8>> {
+        libimg_codec::encode_format_with_policy(image, format, policy, &self.budget)
+    }
+
+    /// Encode a [`DecodedImage`] and optional XMP packet into `format` after
+    /// applying `policy` under `self.budget`.
+    pub fn encode_bytes_with_policy_and_xmp(
+        &self,
+        image: &DecodedImage,
+        xmp: Option<&[u8]>,
+        format: CodecFormat,
+        policy: libimg_core::MetadataPolicy,
+    ) -> ImgResult<Vec<u8>> {
+        libimg_codec::encode_format_with_policy_and_xmp(image, xmp, format, policy, &self.budget)
+    }
+
+    /// Encode `image` after applying `policy` and write the result to `path`,
+    /// inferring the format from `path`'s extension.
+    pub fn save_with_policy(
+        &self,
+        image: &DecodedImage,
+        path: impl AsRef<Path>,
+        policy: libimg_core::MetadataPolicy,
+    ) -> ImgResult<()> {
+        let path = path.as_ref();
+        let format = CodecFormat::from_path(path)?;
+        self.save_as_with_policy(image, path, format, policy)
+    }
+
+    /// Encode `image` using `format` after applying `policy` and write the
+    /// result to `path`.
+    ///
+    /// Encoding completes before `path` is opened so encode or redaction errors
+    /// never create or truncate the destination file.
+    pub fn save_as_with_policy(
+        &self,
+        image: &DecodedImage,
+        path: impl AsRef<Path>,
+        format: CodecFormat,
+        policy: libimg_core::MetadataPolicy,
+    ) -> ImgResult<()> {
+        let encoded = self.encode_bytes_with_policy(image, format, policy)?;
+        std::fs::write(path, encoded)?;
+        Ok(())
+    }
+}

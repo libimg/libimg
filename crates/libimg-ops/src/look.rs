@@ -8,7 +8,10 @@
 use core::f32::consts::TAU;
 
 use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::icc::ClutInterpolation;
+use crate::lut::{CubeLut, LutApplyOptions, LutColorSpace};
 
 /// Schema version for [`LookProfile`].
 pub const LOOK_PROFILE_VERSION: u32 = 1;
@@ -266,6 +269,85 @@ impl LookBounds {
     }
 }
 
+mod serde_clut_interp {
+    use super::{ClutInterpolation, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &ClutInterpolation, s: S) -> Result<S::Ok, S::Error> {
+        let tag = match val {
+            ClutInterpolation::Tetrahedral => "tetrahedral",
+            ClutInterpolation::Trilinear => "trilinear",
+        };
+        s.serialize_str(tag)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ClutInterpolation, D::Error> {
+        let tag = String::deserialize(d)?;
+        match tag.as_str() {
+            "tetrahedral" => Ok(ClutInterpolation::Tetrahedral),
+            "trilinear" => Ok(ClutInterpolation::Trilinear),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["tetrahedral", "trilinear"],
+            )),
+        }
+    }
+}
+
+/// Compact, `Copy` reference to an optional external 1D/3D `.cube` creative LUT
+/// applied after [`EditDelta`] normalization.
+///
+/// Keeps [`LookProfile`] small and `Copy` (excluding the LUT table bytes); the
+/// optional 32-byte `digest` holds a caller-supplied content hash (e.g. BLAKE3
+/// or SHA-256) without coupling `libimg-ops` to a specific hash crate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CreativeLutRef {
+    /// Optional 32-byte content digest identifying the referenced `.cube` LUT.
+    #[serde(default)]
+    pub digest: Option<[u8; 32]>,
+    /// Working color encoding expected by the LUT.
+    #[serde(default)]
+    pub color_space: LutColorSpace,
+    /// 3D interpolation mode (default [`ClutInterpolation::Tetrahedral`]).
+    #[serde(with = "serde_clut_interp", default)]
+    pub interpolation: ClutInterpolation,
+    /// Blend strength in `[0.0, 1.0]` (`0.0` = bypass, `1.0` = full LUT).
+    pub strength: f32,
+}
+
+impl Default for CreativeLutRef {
+    fn default() -> Self {
+        Self {
+            digest: None,
+            color_space: LutColorSpace::LinearSrgb,
+            interpolation: ClutInterpolation::Tetrahedral,
+            strength: 1.0,
+        }
+    }
+}
+
+impl CreativeLutRef {
+    /// Convert this reference's evaluation settings into [`LutApplyOptions`].
+    #[inline]
+    pub const fn to_apply_options(self) -> LutApplyOptions {
+        LutApplyOptions {
+            interpolation: self.interpolation,
+            color_space: self.color_space,
+            strength: self.strength,
+        }
+    }
+
+    /// Validate that `strength` is finite and lies in `0.0..=1.0`.
+    pub fn validate(&self) -> ImgResult<()> {
+        self.to_apply_options().validate()
+    }
+
+    /// Return `true` when `self.digest` is `None` or equals `actual`.
+    #[inline]
+    pub fn matches_digest(&self, actual: &[u8; 32]) -> bool {
+        self.digest.is_none_or(|d| &d == actual)
+    }
+}
+
 /// Compact, versioned, deterministic target look profile in `OKLab`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LookProfile {
@@ -276,9 +358,21 @@ pub struct LookProfile {
     /// Optional scene-key preservation weight in `[0, 1]` (`0.0` = match target
     /// envelope strictly; `1.0` = preserve source median lightness offset).
     pub scene_key_weight: f32,
+    /// Optional creative `.cube` LUT reference applied after [`EditDelta`]
+    /// normalization via [`apply_look_profile_rgba_f32`] or composed during
+    /// [`solve_look_profile_with_lut`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creative_lut: Option<CreativeLutRef>,
 }
 
 impl LookProfile {
+    /// Attach or clear the optional [`CreativeLutRef`] on this profile.
+    #[inline]
+    pub const fn with_creative_lut(mut self, creative_lut: Option<CreativeLutRef>) -> Self {
+        self.creative_lut = creative_lut;
+        self
+    }
+
     /// Validate schema version, finiteness, monotonicity of quantiles, and bounds.
     pub fn validate(&self) -> ImgResult<()> {
         if self.version != LOOK_PROFILE_VERSION {
@@ -346,6 +440,9 @@ impl LookProfile {
                 "LookProfile.chromatic.skin_corridor is invalid",
                 None,
             ));
+        }
+        if let Some(ref lut_ref) = self.creative_lut {
+            lut_ref.validate()?;
         }
         self.bounds.validate()
     }
@@ -509,8 +606,8 @@ impl Default for TemporalSmoothOptions {
 /// Luminance-preserving linear sRGB white-balance gains from `(temp_k, tint)`.
 #[inline]
 fn wb_gains(temp_delta_k: f32, tint_delta: f32) -> [f32; 3] {
-    // Smooth, invertible log-domain mapping: +1000 K warms R/B by ~±0.18 stops,
-    // +25 tint pulls G down by ~0.12 stops (magenta).
+    // Smooth, invertible log-domain mapping: +1000 K shifts R/B by ±0.25 stops
+    // and +25 tint pulls G down by 0.15 stops (magenta), pre-luma-normalization.
     let t = (temp_delta_k * 0.000_25).clamp(-2.0, 2.0);
     let m = (tint_delta * 0.006).clamp(-1.5, 1.5);
     let r = t.exp2();
@@ -590,6 +687,60 @@ pub fn apply_edit_delta_rgba_f32(rgba: &mut [[f32; 4]], delta: &EditDelta) -> Im
     let gains = [wb[0] * ev, wb[1] * ev, wb[2] * ev];
     for px in rgba.iter_mut() {
         let out = apply_delta_pixel([px[0], px[1], px[2]], gains, delta);
+        px[0] = out[0];
+        px[1] = out[1];
+        px[2] = out[2];
+    }
+    Ok(())
+}
+
+fn resolve_creative_lut<'a>(
+    profile: &LookProfile,
+    creative_lut: Option<&'a CubeLut>,
+) -> ImgResult<Option<(&'a CubeLut, LutApplyOptions)>> {
+    match (profile.creative_lut, creative_lut) {
+        (Some(_), None) => Err(ImgError::malformed(
+            "LookProfile references a creative LUT, but no CubeLut was supplied",
+            None,
+        )),
+        (Some(r), Some(lut)) => {
+            let opts = r.to_apply_options();
+            opts.validate()?;
+            Ok(Some((lut, opts)))
+        }
+        (None, Some(lut)) => Ok(Some((lut, LutApplyOptions::default()))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Apply `delta` normalization followed by `profile`'s optional creative
+/// [`CubeLut`] transform in a single in-place pass over linear sRGB `RGBA_F32`,
+/// preserving alpha.
+///
+/// Validates `profile`, `delta`, and LUT presence before mutating `rgba`. If
+/// `profile.creative_lut` is `Some` and `creative_lut` is `None`, returns an
+/// error; if `profile.creative_lut` is `None` and `creative_lut` is `Some`,
+/// evaluates the supplied LUT with [`LutApplyOptions::default()`]. Does not
+/// verify [`CreativeLutRef::digest`]; callers should check it beforehand via
+/// [`CreativeLutRef::matches_digest`].
+pub fn apply_look_profile_rgba_f32(
+    rgba: &mut [[f32; 4]],
+    profile: &LookProfile,
+    delta: &EditDelta,
+    creative_lut: Option<&CubeLut>,
+) -> ImgResult<()> {
+    profile.validate()?;
+    delta.validate()?;
+    let active_lut = resolve_creative_lut(profile, creative_lut)?;
+    let Some((lut, opts)) = active_lut else {
+        return apply_edit_delta_rgba_f32(rgba, delta);
+    };
+    let ev = delta.ev_delta.exp2();
+    let wb = wb_gains(delta.wb_temp_delta, delta.wb_tint_delta);
+    let gains = [wb[0] * ev, wb[1] * ev, wb[2] * ev];
+    for px in rgba.iter_mut() {
+        let norm = apply_delta_pixel([px[0], px[1], px[2]], gains, delta);
+        let out = lut.eval_rgb_with_opts_unchecked(norm, opts);
         px[0] = out[0];
         px[1] = out[1];
         px[2] = out[2];
@@ -1076,6 +1227,7 @@ pub fn extract_look_profile_from_refs(
         },
         bounds: LookBounds::default(),
         scene_key_weight: 0.0,
+        creative_lut: None,
     };
     profile.validate()?;
     Ok(profile)
@@ -1129,17 +1281,22 @@ fn solve_wb(
     target_ab: [f32; 2],
     confidence: f32,
     bounds: &LookBounds,
+    active_lut: Option<(&CubeLut, LutApplyOptions)>,
 ) -> (f32, f32, bool) {
     if confidence <= 0.05 || (neutral_rgb[0] + neutral_rgb[1] + neutral_rgb[2]) < 1e-4 {
         return (0.0, 0.0, false);
     }
     let eval_ab = |tk: f32, tn: f32| -> [f64; 2] {
         let g = wb_gains(tk, tn);
-        let lab = linear_srgb_to_oklab([
+        let mut rgb = [
             neutral_rgb[0] * g[0],
             neutral_rgb[1] * g[1],
             neutral_rgb[2] * g[2],
-        ]);
+        ];
+        if let Some((lut, opts)) = active_lut {
+            rgb = lut.eval_rgb_with_opts_unchecked(rgb, opts);
+        }
+        let lab = linear_srgb_to_oklab(rgb);
         [f64::from(lab[1]), f64::from(lab[2])]
     };
     let mut tk = 0.0f32;
@@ -1204,22 +1361,24 @@ fn solve_wb(
 }
 
 #[inline]
-fn eval_tonal_q(l_src: f32, p: [f64; 5]) -> f64 {
+fn eval_tonal_q(l_src: f32, p: [f64; 5], active_lut: Option<(&CubeLut, LutApplyOptions)>) -> f64 {
     // Scaling linear RGB by 2^ev scales OKLab L by exactly 2^(ev / 3).
     let l_ev = l_src * ((p[0] as f32) * (1.0 / 3.0)).exp2();
-    f64::from(shape_oklab_l(
-        l_ev,
-        p[1] as f32,
-        p[2] as f32,
-        p[3] as f32,
-        p[4] as f32,
-    ))
+    let l_shaped = shape_oklab_l(l_ev, p[1] as f32, p[2] as f32, p[3] as f32, p[4] as f32);
+    if let Some((lut, opts)) = active_lut {
+        let g = l_shaped * l_shaped * l_shaped;
+        let mapped = lut.eval_rgb_with_opts_unchecked([g, g, g], opts);
+        f64::from(linear_srgb_to_oklab(mapped)[0])
+    } else {
+        f64::from(l_shaped)
+    }
 }
 
 fn solve_tonal(
     src_q: &[f32; LOOK_QUANTILE_COUNT],
     tgt_q: &[f32; LOOK_QUANTILE_COUNT],
     bounds: &LookBounds,
+    active_lut: Option<(&CubeLut, LutApplyOptions)>,
 ) -> ([f64; 5], bool, bool) {
     let lim = [
         f64::from(bounds.max_ev_delta),
@@ -1238,8 +1397,13 @@ fn solve_tonal(
         reg_base * 2.0,
     ];
 
-    let ev_raw = if src_q[4] > 0.02 && tgt_q[4] > 0.02 {
-        3.0 * (f64::from(tgt_q[4]) / f64::from(src_q[4])).log2()
+    let src_mid = if active_lut.is_some() {
+        eval_tonal_q(src_q[4], [0.0; 5], active_lut)
+    } else {
+        f64::from(src_q[4])
+    };
+    let ev_raw = if src_mid > 0.02 && tgt_q[4] > 0.02 {
+        3.0 * (f64::from(tgt_q[4]) / src_mid).log2()
     } else {
         0.0
     };
@@ -1250,7 +1414,7 @@ fn solve_tonal(
     let cost = |cand: [f64; 5]| -> f64 {
         let mut s = 0.0f64;
         for i in 0..LOOK_QUANTILE_COUNT {
-            let r = eval_tonal_q(src_q[i], cand) - f64::from(tgt_q[i]);
+            let r = eval_tonal_q(src_q[i], cand, active_lut) - f64::from(tgt_q[i]);
             s += QUANTILE_WEIGHTS[i] * r * r;
         }
         for k in 0..5 {
@@ -1266,7 +1430,7 @@ fn solve_tonal(
     for _ in 0..12 {
         let mut base = [0.0f64; LOOK_QUANTILE_COUNT];
         for i in 0..LOOK_QUANTILE_COUNT {
-            base[i] = eval_tonal_q(src_q[i], p);
+            base[i] = eval_tonal_q(src_q[i], p, active_lut);
         }
         let mut jac = [[0.0f64; 5]; LOOK_QUANTILE_COUNT];
         for k in 0..5 {
@@ -1274,7 +1438,7 @@ fn solve_tonal(
             pk[k] += eps[k];
             let inv = 1.0 / eps[k];
             for i in 0..LOOK_QUANTILE_COUNT {
-                jac[i][k] = (eval_tonal_q(src_q[i], pk) - base[i]) * inv;
+                jac[i][k] = (eval_tonal_q(src_q[i], pk, active_lut) - base[i]) * inv;
             }
         }
         let mut h = [[0.0f64; 5]; 5];
@@ -1349,7 +1513,10 @@ fn weighted_rms_l(a: &[f32; LOOK_QUANTILE_COUNT], b: &[f32; LOOK_QUANTILE_COUNT]
 }
 
 /// Deterministically solve for the minimal bounded [`EditDelta`] mapping a
-/// linear sRGB `RGBA_F32` proxy toward `profile` in `OKLab`.
+/// linear sRGB `RGBA_F32` proxy toward `profile` in `OKLab` (pre-LUT
+/// normalization; call [`apply_look_profile_rgba_f32`] to apply an attached
+/// creative LUT afterward, or [`solve_look_profile_with_lut`] to solve against
+/// a post-LUT target envelope).
 pub fn solve_look_profile(
     width: u32,
     height: u32,
@@ -1358,6 +1525,36 @@ pub fn solve_look_profile(
     budget: &ResourceBudget,
 ) -> ImgResult<SolveResult> {
     profile.validate()?;
+    solve_look_profile_inner(width, height, rgba, profile, None, budget)
+}
+
+/// Deterministically solve for the minimal bounded [`EditDelta`] such that
+/// applying `EditDelta` followed by `profile`'s creative [`CubeLut`] transform
+/// matches `profile`'s target `OKLab` envelope.
+///
+/// Does not verify [`CreativeLutRef::digest`]; callers should check it
+/// beforehand via [`CreativeLutRef::matches_digest`].
+pub fn solve_look_profile_with_lut(
+    width: u32,
+    height: u32,
+    rgba: &[[f32; 4]],
+    profile: &LookProfile,
+    creative_lut: Option<&CubeLut>,
+    budget: &ResourceBudget,
+) -> ImgResult<SolveResult> {
+    profile.validate()?;
+    let active_lut = resolve_creative_lut(profile, creative_lut)?;
+    solve_look_profile_inner(width, height, rgba, profile, active_lut, budget)
+}
+
+fn solve_look_profile_inner(
+    width: u32,
+    height: u32,
+    rgba: &[[f32; 4]],
+    profile: &LookProfile,
+    active_lut: Option<(&CubeLut, LutApplyOptions)>,
+    budget: &ResourceBudget,
+) -> ImgResult<SolveResult> {
     let proxy = build_proxy(width, height, rgba, budget)?;
     let bounds = &profile.bounds;
     let src_stats = analyze_proxy(&proxy.pixels, profile.chromatic.skin_corridor, true);
@@ -1393,6 +1590,7 @@ pub fn solve_look_profile(
         profile.chromatic.neutral_ab,
         src_stats.wb_confidence,
         bounds,
+        active_lut,
     );
 
     // 2. Optional scene-key-adjusted target tonal quantiles + 5D damped Gauss-Newton.
@@ -1404,7 +1602,8 @@ pub fn solve_look_profile(
             *q = (*q + key_shift).clamp(0.0, 4.0);
         }
     }
-    let (tp, ev_clamped, tone_clamped) = solve_tonal(&src_stats.tonal.percentiles, &tgt_q, bounds);
+    let (tp, ev_clamped, tone_clamped) =
+        solve_tonal(&src_stats.tonal.percentiles, &tgt_q, bounds, active_lut);
 
     // 3. Chroma scale (1D regularized closed-form on post-WB/EV proxy).
     let ev_gain = (tp[0] as f32).exp2();
@@ -1412,7 +1611,11 @@ pub fn solve_look_profile(
     let gains = [wb[0] * ev_gain, wb[1] * ev_gain, wb[2] * ev_gain];
     let mut post_c_sum = 0.0f64;
     for &rgb in &proxy.pixels {
-        let lab = linear_srgb_to_oklab([rgb[0] * gains[0], rgb[1] * gains[1], rgb[2] * gains[2]]);
+        let mut scaled = [rgb[0] * gains[0], rgb[1] * gains[1], rgb[2] * gains[2]];
+        if let Some((lut, opts)) = active_lut {
+            scaled = lut.eval_rgb_with_opts_unchecked(scaled, opts);
+        }
+        let lab = linear_srgb_to_oklab(scaled);
         post_c_sum += f64::from((lab[1] * lab[1] + lab[2] * lab[2]).sqrt());
     }
     let post_c_mean = (post_c_sum / (proxy.pixels.len().max(1) as f64)) as f32;
@@ -1455,7 +1658,10 @@ pub fn solve_look_profile(
     let mut edited = Vec::with_capacity(proxy.pixels.len());
     let mut post_clip = 0u64;
     for &rgb in &proxy.pixels {
-        let out = apply_delta_pixel(rgb, gains, &delta);
+        let mut out = apply_delta_pixel(rgb, gains, &delta);
+        if let Some((lut, opts)) = active_lut {
+            out = lut.eval_rgb_with_opts_unchecked(out, opts);
+        }
         if out[0] >= CLIP_HIGH_THRESHOLD
             || out[1] >= CLIP_HIGH_THRESHOLD
             || out[2] >= CLIP_HIGH_THRESHOLD

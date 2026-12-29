@@ -678,3 +678,52 @@ impl ImageSpec {
             .transpose()
     }
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers and codegen in
+// `minimal` and `web_default` builds remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+impl PixelFormat {
+    /// Interleaved 8-bit CMYK (`4` bytes/pixel, `PhotometricInterpretation = 5` in TIFF).
+    pub const CMYK8: Self = Self {
+        layout: ChannelLayout::Cmyk,
+        sample_type: SampleType::U8,
+        bit_depth: BitDepth::B8,
+        is_planar: false,
+    };
+
+    /// Interleaved 16-bit CMYK (`8` bytes/pixel, native-endian `u16` samples).
+    pub const CMYK16: Self = Self {
+        layout: ChannelLayout::Cmyk,
+        sample_type: SampleType::U16,
+        bit_depth: BitDepth::B16,
+        is_planar: false,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Orientation {
+    /// Map a coordinate `(ox, oy)` in the upright (oriented) raster back to its
+    /// corresponding `(sx, sy)` coordinate in the coded `src_w × src_h` raster.
+    ///
+    /// Callers must ensure `ox < ow` and `oy < oh` where
+    /// `(ow, oh) = self.oriented_dims(src_w, src_h)`.
+    #[inline]
+    pub const fn map_oriented_to_source(
+        self,
+        ox: usize,
+        oy: usize,
+        src_w: usize,
+        src_h: usize,
+    ) -> (usize, usize) {
+        match self {
+            Self::Normal => (ox, oy),
+            Self::FlipHorizontal => (src_w - 1 - ox, oy),
+            Self::Rotate180 => (src_w - 1 - ox, src_h - 1 - oy),
+            Self::FlipVertical => (ox, src_h - 1 - oy),
+            Self::Transpose => (oy, ox),
+            Self::Rotate90 => (oy, src_h - 1 - ox),
+            Self::Transverse => (src_w - 1 - oy, src_h - 1 - ox),
+            Self::Rotate270 => (src_w - 1 - oy, ox),
+        }
+    }
+}

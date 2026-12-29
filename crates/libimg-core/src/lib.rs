@@ -119,3 +119,9 @@ mod compact_sort_tests {
         }
     }
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers remain byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod metadata;
+#[cfg(not(target_arch = "wasm32"))]
+pub use metadata::{MetadataPolicy, scrub_xmp, scrub_xmp_preserving_gain_map};

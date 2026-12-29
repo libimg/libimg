@@ -1609,3 +1609,5 @@ pub use softproof::{
     MIN_VIEWING_DISTANCE_IN, OutputSharpenOptions, PrintMedia, SharpenAmount, SoftProofOptions,
     SoftProofReport, SoftProofTransform, sharpen_for_output_rgba_f32,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use transform::tetra_weights_3d;

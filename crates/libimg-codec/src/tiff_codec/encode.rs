@@ -14,12 +14,13 @@ use libimg_core::{
 use super::compress::{LZW_HASH_SLOTS, encode_deflate, encode_lzw_msb, encode_packbits};
 use super::{
     EXTRA_SAMPLES_ASSOCIATED_ALPHA, EXTRA_SAMPLES_UNASSOCIATED_ALPHA, PHOTO_BLACK_IS_ZERO,
-    PHOTO_RGB, SAMPLE_FORMAT_IEEEFP, SAMPLE_FORMAT_UINT, TAG_BITS_PER_SAMPLE, TAG_COMPRESSION,
-    TAG_EXIF_DIRECTORY, TAG_EXTRA_SAMPLES, TAG_GPS_DIRECTORY, TAG_ICC_PROFILE, TAG_IMAGE_LENGTH,
-    TAG_IMAGE_WIDTH, TAG_PAGE_NUMBER, TAG_PHOTOMETRIC, TAG_RESOLUTION_UNIT, TAG_ROWS_PER_STRIP,
-    TAG_SAMPLE_FORMAT, TAG_SAMPLES_PER_PIXEL, TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS,
-    TAG_X_RESOLUTION, TAG_Y_RESOLUTION, TIFF_DEFAULT_STRIP_TARGET_BYTES, TYPE_BYTE, TYPE_LONG,
-    TYPE_RATIONAL, TYPE_SHORT, TiffCompression, tiff_type_unit_size,
+    PHOTO_CMYK, PHOTO_RGB, SAMPLE_FORMAT_IEEEFP, SAMPLE_FORMAT_UINT, TAG_BITS_PER_SAMPLE,
+    TAG_COMPRESSION, TAG_EXIF_DIRECTORY, TAG_EXTRA_SAMPLES, TAG_GPS_DIRECTORY, TAG_ICC_PROFILE,
+    TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_INK_SET, TAG_PAGE_NUMBER, TAG_PHOTOMETRIC,
+    TAG_RESOLUTION_UNIT, TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT, TAG_SAMPLES_PER_PIXEL,
+    TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_X_RESOLUTION, TAG_XMP, TAG_Y_RESOLUTION,
+    TIFF_DEFAULT_STRIP_TARGET_BYTES, TYPE_BYTE, TYPE_LONG, TYPE_RATIONAL, TYPE_SHORT,
+    TiffCompression, TiffInkSet, tiff_type_unit_size,
 };
 use crate::exif::{RawTiffTag, TAG_ORIENTATION};
 
@@ -32,6 +33,9 @@ struct EncodedEntry {
 
 pub(super) struct TiffPageMeta<'a> {
     pub icc: Option<&'a [u8]>,
+    pub xmp: Option<&'a [u8]>,
+    pub ink_set: Option<TiffInkSet>,
+    pub ppi: Option<u32>,
     pub alpha: Option<AlphaMode>,
     pub orientation: Option<Orientation>,
     pub page_number: Option<[u16; 2]>,
@@ -67,6 +71,7 @@ fn resolve_encode_color(spec: &ImageSpec) -> ImgResult<PageColorSpec> {
         ChannelLayout::GrayAlpha => (PHOTO_BLACK_IS_ZERO, 2),
         ChannelLayout::Rgb => (PHOTO_RGB, 3),
         ChannelLayout::Rgba => (PHOTO_RGB, 4),
+        ChannelLayout::Cmyk if sample_format == SAMPLE_FORMAT_UINT => (PHOTO_CMYK, 4),
         layout => {
             return Err(ImgError::unsupported(
                 format!(
@@ -321,9 +326,20 @@ impl<W: Write + Seek> TiffWriter<W> {
         self.write_u32(&mut dir, TAG_ROWS_PER_STRIP, rows_per_strip)?;
         self.write_u16_slice(&mut dir, TAG_SAMPLES_PER_PIXEL, &[color.samples_per_pixel])?;
         self.write_u16_slice(&mut dir, TAG_SAMPLE_FORMAT, &sf_arr[..spp])?;
-        self.write_rational(&mut dir, TAG_X_RESOLUTION, 1, 1)?;
-        self.write_rational(&mut dir, TAG_Y_RESOLUTION, 1, 1)?;
-        self.write_u16_slice(&mut dir, TAG_RESOLUTION_UNIT, &[1])?;
+        if let Some(ppi) = meta.ppi {
+            self.write_rational(&mut dir, TAG_X_RESOLUTION, ppi, 1)?;
+            self.write_rational(&mut dir, TAG_Y_RESOLUTION, ppi, 1)?;
+            self.write_u16_slice(&mut dir, TAG_RESOLUTION_UNIT, &[2])?;
+        } else {
+            self.write_rational(&mut dir, TAG_X_RESOLUTION, 1, 1)?;
+            self.write_rational(&mut dir, TAG_Y_RESOLUTION, 1, 1)?;
+            self.write_u16_slice(&mut dir, TAG_RESOLUTION_UNIT, &[1])?;
+        }
+        if color.photometric == PHOTO_CMYK
+            && let Some(ink_set) = meta.ink_set
+        {
+            self.write_u16_slice(&mut dir, TAG_INK_SET, &[ink_set.tag_value()])?;
+        }
 
         if let Some(alpha_mode) = meta.alpha {
             let extra = match alpha_mode {
@@ -337,6 +353,12 @@ impl<W: Write + Seek> TiffWriter<W> {
                 ImgError::overflow("tiff_icc_len_u32", Some(icc_bytes.len() as u64), None)
             })?;
             self.write_entry_bytes(&mut dir, TAG_ICC_PROFILE, TYPE_BYTE, count, icc_bytes)?;
+        }
+        if let Some(xmp_bytes) = meta.xmp {
+            let count = u32::try_from(xmp_bytes.len()).map_err(|_| {
+                ImgError::overflow("tiff_xmp_len_u32", Some(xmp_bytes.len() as u64), None)
+            })?;
+            self.write_entry_bytes(&mut dir, TAG_XMP, TYPE_BYTE, count, xmp_bytes)?;
         }
         self.write_raw_tags(&mut dir, meta.ifd0_tags, meta.orientation.is_some())?;
         if let Some(orientation) = meta.orientation {

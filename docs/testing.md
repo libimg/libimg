@@ -134,6 +134,16 @@ Each format family is isolated in its own feature-gated integration test binary:
   `compute_cull_telemetry` / `cluster_hashes_hamming`, `LookProfile` OKLab
   solver (`< 3 ms` in release) & `smooth_edit_deltas`, `SoftProofTransform`
   (BPC, paper-white, CMYK LUT, OOG mask), and `sharpen_for_output_rgba_f32`
+- `m22_w1_mudroom_part3.rs` — JPEG `1/2`/`1/4`/`1/8` DCT shrink-on-load
+  (exact scaled dims, all 8 EXIF orientations, sub-full-frame `max_live_bytes`
+  budget proof, truncated/corrupt MCU safety, optional
+  `LIBIMG_TEST_ORACLE_JPEG_DIR` progressive/`4:2:2`/`DRI` fixtures),
+  deterministic `compose_contact_sheet` (`Fit` & 1:1 `FocusCrop`, borders,
+  frame-index badges, ROIs), 1D/3D `.cube` LUT parser & tetrahedral/trilinear
+  applier + `LookProfile` `CreativeLutRef` integration, 8/16-bit CMYK TIFF
+  encode paired with `SoftProofTransform` (optional `LIBIMG_TEST_DUMP_DIR`
+  black-box dump), `MetadataPolicy` redaction across JPEG/PNG/WebP/AVIF/JXL/TIFF
+  (incl. gain-map scrubbing), and M21 W4 deferred-nit regressions
 
 ### `crates/libimg-bench/tests/`
 

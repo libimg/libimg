@@ -805,6 +805,14 @@ pub use exr_codec::{
 pub use jxl_codec::encode_jxl_with_gain_map;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ultrahdr;
+#[cfg(all(feature = "jpeg", not(target_arch = "wasm32")))]
+pub use jpeg_codec::{
+    JpegScale, JpegScaledDecodeOptions, decode_jpeg_scaled, decode_jpeg_scaled_with_simd,
+};
+#[cfg(feature = "tiff")]
+pub use tiff_codec::{
+    TiffCmykOptions, TiffInkSet, encode_tiff_cmyk_with_budget, encode_tiff_with_budget,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use ultrahdr::{
     ComputedGainMap, DEFAULT_GAIN_MAP_OFFSET, GainMapChannelParams, GainMapComputeOptions,
@@ -822,3 +830,11 @@ pub use ultrahdr::{
 pub use ultrahdr::{UltraHdrAvifOptions, encode_gain_map_avif, encode_ultrahdr_avif};
 #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
 pub use ultrahdr::{UltraHdrJpegOptions, encode_gain_map_jpeg, encode_ultrahdr_jpeg};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod metadata;
+#[cfg(not(target_arch = "wasm32"))]
+pub use metadata::{
+    ExifScrubReport, apply_metadata_policy, encode_format_with_policy,
+    encode_format_with_policy_and_xmp, encode_slice_with_policy, scrub_exif,
+    scrub_exif_with_report, scrub_gain_map,
+};

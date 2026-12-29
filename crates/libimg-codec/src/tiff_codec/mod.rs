@@ -39,8 +39,10 @@ const TAG_TILE_WIDTH: u16 = 322;
 const TAG_TILE_LENGTH: u16 = 323;
 const TAG_TILE_OFFSETS: u16 = 324;
 const TAG_TILE_BYTE_COUNTS: u16 = 325;
+const TAG_INK_SET: u16 = 332;
 const TAG_EXTRA_SAMPLES: u16 = 338;
 const TAG_SAMPLE_FORMAT: u16 = 339;
+const TAG_XMP: u16 = 700;
 const TAG_EXIF_DIRECTORY: u16 = 34665;
 const TAG_ICC_PROFILE: u16 = 34675;
 const TAG_GPS_DIRECTORY: u16 = 34853;
@@ -110,6 +112,67 @@ impl TiffCompression {
 pub struct TiffEncodeOptions {
     /// Strip compression method (default [`TiffCompression::Uncompressed`]).
     pub compression: TiffCompression,
+}
+
+/// TIFF 6.0 §16 `InkSet` tag (`332`) for `PhotometricInterpretation = 5`
+/// (`Separated`) CMYK images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u16)]
+pub enum TiffInkSet {
+    /// Standard CMYK ink ordering (`InkSet = 1`, default).
+    #[default]
+    Cmyk = 1,
+    /// Non-CMYK separated inks (`InkSet = 2`).
+    NotCmyk = 2,
+}
+
+impl TiffInkSet {
+    /// Return the TIFF 6.0 `SHORT` tag value (`1` or `2`).
+    #[inline]
+    pub const fn tag_value(self) -> u16 {
+        self as u16
+    }
+}
+
+/// Options controlling [`encode_tiff_cmyk_with_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TiffCmykOptions {
+    /// Strip compression method (default [`TiffCompression::Uncompressed`]).
+    pub compression: TiffCompression,
+    /// Optional `InkSet` tag (`332`) emitted on the CMYK IFD (default
+    /// `Some(TiffInkSet::Cmyk)`; pass `None` to omit the tag).
+    pub ink_set: Option<TiffInkSet>,
+    /// Optional print resolution in pixels per inch (`>= 1`). When set, emits
+    /// `XResolution = ppi/1`, `YResolution = ppi/1`, and `ResolutionUnit = 2`
+    /// (inch).
+    pub ppi: Option<u32>,
+}
+
+impl Default for TiffCmykOptions {
+    fn default() -> Self {
+        Self {
+            compression: TiffCompression::Uncompressed,
+            ink_set: Some(TiffInkSet::Cmyk),
+            ppi: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TiffEncodeExtras<'a> {
+    ink_set: Option<TiffInkSet>,
+    ppi: Option<u32>,
+    xmp: Option<&'a [u8]>,
+}
+
+impl Default for TiffEncodeExtras<'_> {
+    fn default() -> Self {
+        Self {
+            ink_set: Some(TiffInkSet::Cmyk),
+            ppi: None,
+            xmp: None,
+        }
+    }
 }
 
 /// In-memory `Write + Seek` buffer capping output length and capacity so
@@ -404,12 +467,32 @@ fn encode_tiff_slices_with_budget<'a, I>(
 where
     I: Iterator<Item = (&'a ImageSpec, &'a [u8])> + Clone,
 {
+    encode_tiff_slices_inner(images, opts, TiffEncodeExtras::default(), budget)
+}
+
+fn encode_tiff_slices_inner<'a, I>(
+    images: I,
+    opts: TiffEncodeOptions,
+    extras: TiffEncodeExtras<'_>,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>>
+where
+    I: Iterator<Item = (&'a ImageSpec, &'a [u8])> + Clone,
+{
     budget.validate()?;
+    if extras.ppi == Some(0) {
+        return Err(ImgError::malformed(
+            "TIFF print resolution (ppi) must be strictly positive",
+            None,
+        ));
+    }
+    let xmp_bytes = extras.xmp.filter(|b| !b.is_empty());
     let mut cumulative_out = 0u64;
     let mut cumulative_meta = 0u64;
     let mut max_scratch = 0u64;
     let mut page_count = 0usize;
     for (spec, data) in images.clone() {
+        let is_first = page_count == 0;
         page_count += 1;
         budget.check_spec(spec)?;
         validate_tiff_encode_input(spec, data)?;
@@ -437,8 +520,14 @@ where
             Some(exif) => estimate_exif_tiff_encode_bytes(exif, budget)?,
             None => 0,
         };
+        let page_xmp_len = if is_first {
+            xmp_bytes.map_or(0u64, |b| b.len() as u64)
+        } else {
+            0
+        };
         let meta_bytes = (spec.color.icc_profile.as_ref().map_or(0, |b| b.len()) as u64)
             .checked_add(exif_expanded)
+            .and_then(|v| v.checked_add(page_xmp_len))
             .ok_or_else(|| ImgError::overflow("tiff_page_meta_bytes", None, None))?;
         cumulative_meta = cumulative_meta
             .checked_add(meta_bytes)
@@ -476,7 +565,12 @@ where
             } else {
                 None
             };
-            encode_tiff_page(&mut writer, spec, data, page_number, budget)?;
+            let page_extras = TiffEncodeExtras {
+                ink_set: extras.ink_set,
+                ppi: extras.ppi,
+                xmp: if idx == 0 { xmp_bytes } else { None },
+            };
+            encode_tiff_page(&mut writer, spec, data, page_number, page_extras, budget)?;
         }
         Ok(())
     })();
@@ -495,7 +589,7 @@ where
 /// [`ResourceBudget::default()`].
 ///
 /// Supports `Gray8`, `Gray16`, `GrayAlpha8`, `GrayAlpha16`, `Rgb8`, `Rgb16`, `Rgba8`, `Rgba16`,
-/// `Gray32F`, `GrayAlpha32F`, `Rgb32F`, and `Rgba32F`.
+/// `Cmyk8`, `Cmyk16`, `Gray32F`, `GrayAlpha32F`, `Rgb32F`, and `Rgba32F`.
 pub fn encode_tiff(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     encode_tiff_with_options(spec, data, TiffEncodeOptions::default())
 }
@@ -504,16 +598,80 @@ pub fn encode_tiff(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
 /// [`ResourceBudget::default()`].
 ///
 /// Supports `Gray8`, `Gray16`, `GrayAlpha8`, `GrayAlpha16`, `Rgb8`, `Rgb16`, `Rgba8`, `Rgba16`,
-/// `Gray32F`, `GrayAlpha32F`, `Rgb32F`, and `Rgba32F`.
+/// `Cmyk8`, `Cmyk16`, `Gray32F`, `GrayAlpha32F`, `Rgb32F`, and `Rgba32F`.
 pub fn encode_tiff_with_options(
     spec: &ImageSpec,
     data: &[u8],
     opts: TiffEncodeOptions,
 ) -> ImgResult<Vec<u8>> {
-    encode_tiff_slices_with_budget(
+    encode_tiff_with_budget(spec, data, opts, &ResourceBudget::default())
+}
+
+/// Encode an interleaved [`ImageSpec`] + pixel buffer into a TIFF container using `opts` under an
+/// explicit [`ResourceBudget`].
+///
+/// Supports `Gray8`, `Gray16`, `GrayAlpha8`, `GrayAlpha16`, `Rgb8`, `Rgb16`, `Rgba8`, `Rgba16`,
+/// `Cmyk8`, `Cmyk16`, `Gray32F`, `GrayAlpha32F`, `Rgb32F`, and `Rgba32F`.
+pub fn encode_tiff_with_budget(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: TiffEncodeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    encode_tiff_slices_with_budget(std::iter::once((spec, data)), opts, budget)
+}
+
+/// Encode an interleaved 8-bit or 16-bit CMYK [`ImageSpec`] + pixel buffer into a TIFF 6.0
+/// `Separated` container (`PhotometricInterpretation = 5`, `SamplesPerPixel = 4`) under `budget`.
+///
+/// Preserves `spec.color.icc_profile` (tag `34675`), `spec.exif`, and `spec.orientation`, and
+/// honors `opts.compression`, optional `opts.ink_set` (tag `332`), and optional `opts.ppi`
+/// (`XResolution`/`YResolution` with `ResolutionUnit = 2`).
+pub fn encode_tiff_cmyk_with_budget(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: TiffCmykOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    if spec.format.layout != libimg_core::ChannelLayout::Cmyk {
+        return Err(ImgError::unsupported(
+            format!(
+                "encode_tiff_cmyk_with_budget requires ChannelLayout::Cmyk, got {:?}",
+                spec.format.layout
+            ),
+            None,
+        ));
+    }
+    encode_tiff_slices_inner(
+        std::iter::once((spec, data)),
+        TiffEncodeOptions {
+            compression: opts.compression,
+        },
+        TiffEncodeExtras {
+            ink_set: opts.ink_set,
+            ppi: opts.ppi,
+            xmp: None,
+        },
+        budget,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn encode_tiff_with_xmp_and_budget(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: TiffEncodeOptions,
+    xmp: Option<&[u8]>,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    encode_tiff_slices_inner(
         std::iter::once((spec, data)),
         opts,
-        &ResourceBudget::default(),
+        TiffEncodeExtras {
+            xmp,
+            ..TiffEncodeExtras::default()
+        },
+        budget,
     )
 }
 
@@ -548,6 +706,7 @@ fn encode_tiff_page<W: Write + Seek>(
     spec: &ImageSpec,
     data: &[u8],
     page_number: Option<[u16; 2]>,
+    extras: TiffEncodeExtras<'_>,
     budget: &ResourceBudget,
 ) -> ImgResult<()> {
     let parsed_exif = match spec.exif.as_deref() {
@@ -566,6 +725,9 @@ fn encode_tiff_page<W: Write + Seek>(
     let has_alpha = spec.format.layout.has_alpha();
     let meta = TiffPageMeta {
         icc: spec.color.icc_profile.as_deref(),
+        xmp: extras.xmp,
+        ink_set: extras.ink_set,
+        ppi: extras.ppi,
         alpha: has_alpha.then_some(spec.color.alpha),
         orientation: spec.orientation,
         page_number,
