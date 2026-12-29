@@ -165,6 +165,9 @@ Each format family is isolated in its own feature-gated integration test binary:
   `--multichannel-gain-map` and canonical `content_hash` compatibility),
   `MetadataPolicy` redaction, deterministic JSON/NDJSON manifests, and
   optional `LIBIMG_TEST_W2_DUMP_DIR` black-box dump)
+- `m23_w1_encode_simd.rs` — `ImgContext` facade tests for SIMD/parallel JPEG,
+  SIMD lossy WebP VP8, and SIMD PNG encoding (non-`wasm32`; paired with
+  `crates/libimg-simd/tests/simd_parity.rs` and `libimg-io` fast DEFLATE tests)
 - `m23_w2_jxl_and_wgpu.rs` — `SoftProofTransform::export_program` budget &
   deduplication checks, plus (under `--features wgpu`) CPU↔GPU parity,
   `NaN`/`Inf` sanitization, bounded VRAM, and zero-seam 2D-tiled execution for
@@ -179,6 +182,11 @@ Each format family is isolated in its own feature-gated integration test binary:
   parity tests live in `crates/libimg-codec/src/jxl_codec/vardct.rs`,
   `crates/libimg/tests/m21_jxl_vardct_and_codecs.rs`, and
   `crates/libimg-simd/tests/simd_parity.rs`
+- `crates/libimg-agent/tests/m23_w3_mudroom_pipeline.rs` — end-to-end
+  integration tests for the stateless pure-image Mudroom batch pipeline example
+  (`crates/libimg-agent/examples/mudroom_pipeline.rs`) and companion CLI script
+  (`examples/mudroom_cli_pipeline.sh`), verifying `libimg.probe@v1`,
+  `libimg.manifest@v1`, contact sheet, and 3-way XMP merge outputs
 
 ### `crates/libimg-bench/tests/`
 
@@ -358,5 +366,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg -p l
   `< 64 KiB`.
 - **Offline corpus slices:** `ci_fast` and `adversarial` in
   `configs/bench/corpus.lock.toml` are 100% synthetic/offline. Only
-  `procure --slice full` (or `--slice all`) fetches external URL assets, and no
-  workspace test invokes either against the locked corpus.
+  `procure --slice full` (or `--slice all`) fetches external URL assets
+  (consulting `LIBIMG_CORPUS_DIR` and gitignored `data/corpus/` with strict
+  `byte_len` + SHA-256 verification, and mirroring newly fetched verified URL
+  assets into `LIBIMG_CORPUS_DIR`), and no workspace test invokes either against
+  the locked corpus.

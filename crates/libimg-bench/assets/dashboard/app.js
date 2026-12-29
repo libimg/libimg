@@ -3364,10 +3364,12 @@ function computeSotaMatchups(rows) {
   const codecSafe1 = codecRows.filter((r) => r.engine_id === "libimg-safe" && r.threads === 1);
   const codecBest1 = codecSimd1.length ? codecSimd1 : codecSafe1;
   const codecBestLbl = codecSimd1.length ? "libimg SIMD 1T" : "libimg Safe 1T";
+  const codecEncSimd1 = codecRows.filter((r) => r.is_libimg && r.engine_id.endsWith("-enc-simd") && r.threads === 1);
+  const codecEncSafe1 = codecRows.filter((r) => r.is_libimg && r.engine_id.endsWith("-enc-safe") && r.threads === 1);
   const hostCRows = codecRows.filter((r) => !r.is_libimg && isHostCEngine(r.engine_id) && r.threads === 1);
+  const bestC = new Map();
   if (hostCRows.length) {
     // Keep fastest host C row per input if multiple exist.
-    const bestC = new Map();
     for (const r of hostCRows) {
       if (!isTimedRow(r)) continue;
       const k = `${r.workload_id}|${r.input_id}`;
@@ -3406,6 +3408,30 @@ function computeSotaMatchups(rows) {
     pairByInput(codecSimd1, codecSafe1),
     "#/leaderboard?category=codecs"
   ));
+  if (codecEncSimd1.length) {
+    if (bestC.size) {
+      push(buildMatchup(
+        "codecs-enc-vs-hostc",
+        "codecs",
+        "Codecs Encode: libimg SIMD 1T vs Host C libs",
+        "libimg Enc SIMD 1T",
+        "Host C libs (in-proc)",
+        "in-proc",
+        pairByInput(codecEncSimd1, [...bestC.values()]),
+        "#/leaderboard?category=codecs"
+      ));
+    }
+    push(buildMatchup(
+      "codecs-enc-simd-vs-safe",
+      "codecs",
+      "Codecs Encode: libimg SIMD 1T vs Safe 1T",
+      "libimg Enc SIMD 1T",
+      "libimg Enc Safe 1T",
+      "in-proc",
+      pairByInput(codecEncSimd1, codecEncSafe1),
+      "#/leaderboard?category=codecs"
+    ));
+  }
 
   // 2. Native JXL
   const jxlRows = rows.filter((r) => r.category === "jxl");
@@ -3443,6 +3469,26 @@ function computeSotaMatchups(rows) {
       pairByInput(vdLib, djxlVardct),
       "#/leaderboard?category=jxl"
     ));
+  }
+  for (const thr of [1, 8]) {
+    const mpLib = jxlRows.filter(
+      (r) => r.is_libimg && r.engine_id === "libimg-jxl-simd" && r.threads === thr && r.workload_id === "jxl_decode_vardct_multimp"
+    );
+    const mpOpp = jxlRows.filter(
+      (r) => !r.is_libimg && r.engine_id.startsWith("djxl") && r.threads === thr && r.workload_id === "jxl_decode_vardct_multimp"
+    );
+    if (mpLib.length && mpOpp.length) {
+      push(buildMatchup(
+        `jxl-vardct-mp-${thr}t-vs-djxl`,
+        "jxl",
+        `JXL Multi-MP VarDCT (${thr}T): libimg vs djxl CLI`,
+        `libimg JXL (SIMD ${thr}T)`,
+        `${mpOpp[0]?.engine_label || "djxl CLI"} (${thr}T)`,
+        "in-proc vs CLI",
+        pairByInput(mpLib, mpOpp),
+        "#/leaderboard?category=jxl"
+      ));
+    }
   }
   push(buildMatchup(
     "jxl-vs-cjxl",
