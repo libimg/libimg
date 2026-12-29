@@ -2471,6 +2471,321 @@ impl SimulationTarget {
     }
 }
 
+/// Apple Silicon Metal GPU feature family (`MTLGPUFamilyApple7`–`Apple10`)
+/// used to describe threadgroup, SIMDgroup, dynamic-caching, and MSL
+/// readiness when `wgpu` cannot report them directly from `AdapterInfo`.
+///
+/// Appended at EOF under `#[cfg(not(target_arch = "wasm32"))]` to preserve
+/// `wasm32` line numbers and zero-byte overhead.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetalGpuFamily {
+    /// Apple7 (M1 family): 32-wide SIMDgroup, static 32 KiB threadgroup SRAM, MSL 2.3.
+    Apple7,
+    /// Apple8 (M2 family): 32-wide SIMDgroup, static 32 KiB threadgroup SRAM, MSL 3.0.
+    Apple8,
+    /// Apple9 (M3/M4 families): hardware dynamic register/threadgroup caching, MSL 3.1.
+    Apple9,
+    /// Apple10 (M5/M6+ families): dynamic caching + next-gen unified GPU, MSL 3.2.
+    Apple10,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MetalGpuFamily {
+    /// Map an Apple Silicon M-series generation (`1..`) to its Metal GPU family
+    /// (`0` returns `None`; generations `>= 5` map to [`Self::Apple10`]).
+    #[must_use]
+    #[inline]
+    pub const fn from_generation(generation: u8) -> Option<Self> {
+        match generation {
+            0 => None,
+            1 => Some(Self::Apple7),
+            2 => Some(Self::Apple8),
+            3 | 4 => Some(Self::Apple9),
+            5.. => Some(Self::Apple10),
+        }
+    }
+
+    /// Canonical lowercase identifier (`"apple7"`..`"apple10"`).
+    #[must_use]
+    #[inline]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Apple7 => "apple7",
+            Self::Apple8 => "apple8",
+            Self::Apple9 => "apple9",
+            Self::Apple10 => "apple10",
+        }
+    }
+
+    /// True when the family provides hardware dynamic register/threadgroup caching.
+    #[must_use]
+    #[inline]
+    pub const fn supports_dynamic_caching(self) -> bool {
+        matches!(self, Self::Apple9 | Self::Apple10)
+    }
+
+    /// Hardware SIMDgroup lane width (`32` across all Apple Silicon GPU families).
+    #[must_use]
+    #[inline]
+    pub const fn simdgroup_width(self) -> u32 {
+        32
+    }
+
+    /// Hardware per-threadgroup shared-memory ceiling in bytes (`32 KiB`).
+    #[must_use]
+    #[inline]
+    pub const fn max_threadgroup_memory_bytes(self) -> u32 {
+        32_768
+    }
+
+    /// Recommended per-threadgroup shared-memory budget in bytes (`16 KiB` on
+    /// statically partitioned Apple7/8 for occupancy, `32 KiB` on Apple9/10).
+    #[must_use]
+    #[inline]
+    pub const fn recommended_threadgroup_memory_bytes(self) -> u32 {
+        if self.supports_dynamic_caching() {
+            32_768
+        } else {
+            BASELINE_WORKGROUP_STORAGE_BYTES
+        }
+    }
+
+    /// Baseline Metal Shading Language `(major, minor)` version for this family.
+    #[must_use]
+    #[inline]
+    pub const fn msl_version(self) -> (u8, u8) {
+        match self {
+            Self::Apple7 => (2, 3),
+            Self::Apple8 => (3, 0),
+            Self::Apple9 => (3, 1),
+            Self::Apple10 => (3, 2),
+        }
+    }
+
+    /// Preferred 2D threadgroup `[x, y]` for pointwise/fused compute shaders.
+    #[must_use]
+    #[inline]
+    pub const fn preferred_pointwise_workgroup_2d(self) -> [u32; 2] {
+        if self.supports_dynamic_caching() {
+            [32, 16]
+        } else {
+            [16, 16]
+        }
+    }
+
+    /// Preferred 2D threadgroup `[x, y]` for horizontal separable stencil passes
+    /// (aligned to one 32-wide Apple SIMDgroup per row).
+    #[must_use]
+    #[inline]
+    pub const fn preferred_horiz_workgroup_2d(self) -> [u32; 2] {
+        [32, 8]
+    }
+
+    /// Preferred 2D threadgroup `[x, y]` for 2D-gather geometry warp shaders
+    /// (square `[16, 16]` for isotropic cache locality under rotation/keystone).
+    #[must_use]
+    #[inline]
+    pub const fn preferred_geometry_workgroup_2d(self) -> [u32; 2] {
+        [16, 16]
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SimulationTarget {
+    /// Metal GPU feature family corresponding to this Apple Silicon preset.
+    #[must_use]
+    #[inline]
+    pub const fn metal_family(self) -> MetalGpuFamily {
+        match self.generation() {
+            1 => MetalGpuFamily::Apple7,
+            2 => MetalGpuFamily::Apple8,
+            3 | 4 => MetalGpuFamily::Apple9,
+            _ => MetalGpuFamily::Apple10,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuCapabilities {
+    /// Annotate this descriptor with a known Apple Silicon [`MetalGpuFamily`],
+    /// setting `is_apple_gpu = true` and `supports_dynamic_caching` accordingly.
+    #[must_use]
+    #[inline]
+    pub const fn with_metal_family(mut self, family: MetalGpuFamily) -> Self {
+        self.is_apple_gpu = true;
+        self.supports_dynamic_caching = family.supports_dynamic_caching();
+        self
+    }
+
+    /// Annotate this descriptor with the host unified-memory pool size in bytes
+    /// (`0` clears the field to `None`).
+    #[must_use]
+    #[inline]
+    pub const fn with_unified_memory(mut self, bytes: u64) -> Self {
+        self.unified_memory_bytes = if bytes > 0 { Some(bytes) } else { None };
+        self
+    }
+}
+
+/// Complete capability-derived GPU threadgroup and macro-tile dispatch profile
+/// covering pointwise, horizontal-stencil, and 2D-gather geometry shaders.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuDispatchProfile {
+    /// Derived GPU execution tier.
+    pub tier: GpuComputeTier,
+    /// Clamped 2D threadgroup `[x, y]` for pointwise/fused and display-export shaders.
+    pub pointwise_workgroup_2d: [u32; 2],
+    /// Clamped 2D threadgroup `[x, y]` for horizontal separable style/blur passes.
+    pub horiz_workgroup_2d: [u32; 2],
+    /// Clamped 2D threadgroup `[x, y]` for 2D-gather geometry warp shaders.
+    pub geometry_workgroup_2d: [u32; 2],
+    /// Per-threadgroup shared-memory budget in bytes.
+    pub workgroup_storage_budget_bytes: u32,
+    /// Recommended staging/workspace buffer alignment in bytes (e.g. `16_384` on Apple Silicon).
+    pub staging_alignment_bytes: u64,
+    /// Optional recommended maximum in-flight GPU working-set budget in bytes.
+    pub max_in_flight_bytes: Option<u64>,
+    /// True when direct `MAPPABLE_PRIMARY_BUFFERS` zero-copy staging is preferred.
+    pub zero_copy_preferred: bool,
+    /// True when targeting a unified-memory GPU with dynamic threadgroup caching.
+    pub unified_dynamic: bool,
+    /// Default 2D macro-tile sizing recommendation.
+    pub tile_sizing: GpuTileSizing,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuBufferPlan {
+    /// Preferred square-biased 2D threadgroup `[x, y]` for 2D-gather geometry
+    /// warp shaders (clamped to adapter limits and `self.workgroup_2d` on compact
+    /// overrides so rotated/keystone 6×6 Lanczos3 gathers stay cache-coherent).
+    #[must_use]
+    pub fn geometry_workgroup_2d(&self, gpu: Option<&GpuCapabilities>) -> [u32; 2] {
+        let pref = match self.tier {
+            GpuComputeTier::Software => [8, 8],
+            GpuComputeTier::Discrete
+            | GpuComputeTier::UnifiedStatic
+            | GpuComputeTier::UnifiedDynamic => [16, 16],
+        };
+        let (max_sz, max_inv) = match gpu {
+            Some(g) => (g.max_workgroup_size, g.max_workgroup_invocations),
+            None => (
+                [
+                    MAX_TUNING_WORKGROUP_INVOCATIONS,
+                    MAX_TUNING_WORKGROUP_INVOCATIONS,
+                    64,
+                ],
+                MAX_TUNING_WORKGROUP_INVOCATIONS,
+            ),
+        };
+        let pw_inv = self.workgroup_2d[0]
+            .saturating_mul(self.workgroup_2d[1])
+            .max(1);
+        clamp_workgroup_2d(pref, max_sz, max_inv.min(pw_inv.max(64)))
+    }
+
+    /// Compute a halo- and footprint-aware 2D macro-tile sizing recommendation
+    /// ensuring `preferred_inner_edge + 2 * halo` fits within `max_texture_dim_2d`,
+    /// `max_single_buffer_bytes` (`16 B/px`), and `max_in_flight_bytes`
+    /// (`bytes_per_px`, floored to `RGBA_F32_BYTES = 16`).
+    #[must_use]
+    pub fn tile_sizing_for_halo(
+        &self,
+        halo: u32,
+        bytes_per_px: u64,
+        max_texture_dim_2d: Option<u32>,
+        max_single_buffer_bytes: Option<u64>,
+    ) -> GpuTileSizing {
+        let base_edge: u32 = match self.tier {
+            GpuComputeTier::Software => self.tile_edge.saturating_mul(16).clamp(256, 1024),
+            GpuComputeTier::Discrete | GpuComputeTier::UnifiedStatic => {
+                self.tile_edge.saturating_mul(16).clamp(512, 2048)
+            }
+            GpuComputeTier::UnifiedDynamic => self.tile_edge.saturating_mul(12).clamp(1024, 3072),
+        };
+        let tex_cap = max_texture_dim_2d.filter(|&d| d > 0);
+        let mut padded_cap = u32::MAX;
+        if let Some(d) = tex_cap {
+            padded_cap = padded_cap.min(d);
+        }
+        if let Some(buf_cap) = max_single_buffer_bytes.filter(|&b| b > 0) {
+            let max_px = (buf_cap / 16).max(1);
+            let sq = u32::try_from(max_px.isqrt()).unwrap_or(u32::MAX).max(1);
+            padded_cap = padded_cap.min(sq);
+        }
+        let bpp = bytes_per_px.max(RGBA_F32_BYTES as u64);
+        if let Some(vram_cap) = self.max_in_flight_bytes.filter(|&b| b > 0) {
+            let max_px = (vram_cap / bpp).max(1);
+            let sq = u32::try_from(max_px.isqrt()).unwrap_or(u32::MAX).max(1);
+            padded_cap = padded_cap.min(sq);
+        }
+        let two_halo = halo.saturating_mul(2);
+        let inner_cap = padded_cap.saturating_sub(two_halo).max(1);
+        let mut edge = base_edge.min(inner_cap);
+        let align = self.workgroup_2d[0].max(self.workgroup_2d[1]).max(1);
+        if edge >= align {
+            edge = (edge / align) * align;
+        }
+        GpuTileSizing {
+            preferred_inner_edge: edge.max(1),
+            max_padded_edge: tex_cap,
+            workgroup_2d: self.workgroup_2d,
+            max_tile_vram_bytes: self.max_in_flight_bytes.filter(|&b| b > 0),
+        }
+    }
+
+    /// Build a complete [`GpuDispatchProfile`] from this buffer plan, optional
+    /// [`GpuCapabilities`], and optional adapter `max_texture_dimension_2d`.
+    #[must_use]
+    pub fn dispatch_profile(
+        &self,
+        gpu: Option<&GpuCapabilities>,
+        max_texture_dim_2d: Option<u32>,
+    ) -> GpuDispatchProfile {
+        let max_buf = gpu.and_then(|g| g.max_buffer_bytes).filter(|&b| b > 0);
+        GpuDispatchProfile {
+            tier: self.tier,
+            pointwise_workgroup_2d: self.workgroup_2d,
+            horiz_workgroup_2d: self.horiz_workgroup_2d,
+            geometry_workgroup_2d: self.geometry_workgroup_2d(gpu),
+            workgroup_storage_budget_bytes: self.workgroup_storage_budget_bytes,
+            staging_alignment_bytes: self.staging_alignment_bytes,
+            max_in_flight_bytes: self.max_in_flight_bytes,
+            zero_copy_preferred: self.zero_copy_preferred,
+            unified_dynamic: self.tier == GpuComputeTier::UnifiedDynamic,
+            tile_sizing: self.tile_sizing_2d(max_texture_dim_2d, max_buf),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TuningProfile {
+    /// Derive a [`GpuDispatchProfile`] from this profile, optional
+    /// [`GpuCapabilities`], and optional adapter `max_texture_dimension_2d`.
+    #[must_use]
+    pub fn gpu_dispatch_profile(
+        &self,
+        gpu: Option<&GpuCapabilities>,
+        max_texture_dim_2d: Option<u32>,
+    ) -> GpuDispatchProfile {
+        self.gpu_buffer_plan(gpu)
+            .dispatch_profile(gpu, max_texture_dim_2d)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TargetCapabilities {
+    /// Derive a [`GpuDispatchProfile`] from `self` and an optional adapter
+    /// `max_texture_dimension_2d`.
+    #[must_use]
+    pub fn gpu_dispatch_profile(&self, max_texture_dim_2d: Option<u32>) -> GpuDispatchProfile {
+        TuningProfile::for_capabilities(self)
+            .gpu_dispatch_profile(self.gpu.as_ref(), max_texture_dim_2d)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3263,5 +3578,142 @@ hw.perflevel1.logicalcpu: 24
                 "unexpected match for {non_match:?}"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn metal_gpu_family_and_dispatch_profile_match_apple_silicon_tiers() {
+        assert_eq!(MetalGpuFamily::from_generation(0), None);
+        assert_eq!(
+            MetalGpuFamily::from_generation(1),
+            Some(MetalGpuFamily::Apple7)
+        );
+        assert_eq!(
+            MetalGpuFamily::from_generation(2),
+            Some(MetalGpuFamily::Apple8)
+        );
+        assert_eq!(
+            MetalGpuFamily::from_generation(3),
+            Some(MetalGpuFamily::Apple9)
+        );
+        assert_eq!(
+            MetalGpuFamily::from_generation(4),
+            Some(MetalGpuFamily::Apple9)
+        );
+        assert_eq!(
+            MetalGpuFamily::from_generation(5),
+            Some(MetalGpuFamily::Apple10)
+        );
+        assert_eq!(
+            MetalGpuFamily::from_generation(6),
+            Some(MetalGpuFamily::Apple10)
+        );
+        assert_eq!(
+            MetalGpuFamily::from_generation(9),
+            Some(MetalGpuFamily::Apple10)
+        );
+
+        assert!(!MetalGpuFamily::Apple7.supports_dynamic_caching());
+        assert!(!MetalGpuFamily::Apple8.supports_dynamic_caching());
+        assert!(MetalGpuFamily::Apple9.supports_dynamic_caching());
+        assert!(MetalGpuFamily::Apple10.supports_dynamic_caching());
+        assert_eq!(MetalGpuFamily::Apple7.msl_version(), (2, 3));
+        assert_eq!(MetalGpuFamily::Apple8.msl_version(), (3, 0));
+        assert_eq!(MetalGpuFamily::Apple9.msl_version(), (3, 1));
+        assert_eq!(MetalGpuFamily::Apple10.msl_version(), (3, 2));
+
+        for target in SimulationTarget::ALL {
+            let fam = target.metal_family();
+            let caps = target.capabilities();
+            let gpu = caps.gpu.expect("SimulationTarget must include GPU caps");
+            assert_eq!(
+                gpu.supports_dynamic_caching,
+                fam.supports_dynamic_caching(),
+                "{target:?} dynamic caching mismatch"
+            );
+            assert_eq!(fam.simdgroup_width(), 32);
+            assert_eq!(fam.max_threadgroup_memory_bytes(), 32_768);
+            let disp = caps.gpu_dispatch_profile(Some(16_384));
+            assert_eq!(
+                disp.pointwise_workgroup_2d,
+                fam.preferred_pointwise_workgroup_2d()
+            );
+            assert_eq!(disp.horiz_workgroup_2d, [32, 8]);
+            assert_eq!(disp.geometry_workgroup_2d, [16, 16]);
+            assert_eq!(disp.unified_dynamic, fam.supports_dynamic_caching());
+            assert_eq!(disp.staging_alignment_bytes, 16_384);
+            assert!(disp.zero_copy_preferred);
+            assert_eq!(
+                disp.workgroup_storage_budget_bytes,
+                fam.recommended_threadgroup_memory_bytes()
+            );
+            if fam.supports_dynamic_caching() {
+                assert!((1024..=3072).contains(&disp.tile_sizing.preferred_inner_edge));
+            } else {
+                assert!((512..=2048).contains(&disp.tile_sizing.preferred_inner_edge));
+            }
+        }
+
+        // Software adapter (Lavapipe-like) stays compact [8, 8] with staged transfers.
+        let sw_gpu = GpuCapabilities {
+            memory_architecture: MemoryArchitecture::Software,
+            is_apple_gpu: false,
+            supports_dynamic_caching: false,
+            supports_mappable_primary_buffers: false,
+            supports_timestamp_query: false,
+            max_workgroup_size: [1024, 1024, 64],
+            max_workgroup_invocations: 1024,
+            max_workgroup_storage_bytes: 32_768,
+            core_count: None,
+            unified_memory_bytes: None,
+            max_buffer_bytes: Some(256 * 1024 * 1024),
+        };
+        let sw_caps = TargetCapabilities::portable_default().with_gpu(sw_gpu);
+        let sw_disp = sw_caps.gpu_dispatch_profile(Some(8192));
+        assert_eq!(sw_disp.tier, GpuComputeTier::Software);
+        assert_eq!(sw_disp.pointwise_workgroup_2d, [8, 8]);
+        assert_eq!(sw_disp.horiz_workgroup_2d, [8, 8]);
+        assert_eq!(sw_disp.geometry_workgroup_2d, [8, 8]);
+        assert!(!sw_disp.unified_dynamic);
+        assert!(!sw_disp.zero_copy_preferred);
+
+        // `with_metal_family` upgrades a generic Apple adapter descriptor cleanly.
+        let base_apple = GpuCapabilities {
+            memory_architecture: MemoryArchitecture::Unified,
+            is_apple_gpu: true,
+            supports_dynamic_caching: false,
+            supports_mappable_primary_buffers: true,
+            supports_timestamp_query: true,
+            max_workgroup_size: [1024, 1024, 1024],
+            max_workgroup_invocations: 1024,
+            max_workgroup_storage_bytes: 32_768,
+            core_count: Some(40),
+            unified_memory_bytes: None,
+            max_buffer_bytes: Some(4 * 1024 * 1024 * 1024),
+        }
+        .with_metal_family(MetalGpuFamily::Apple9)
+        .with_unified_memory(64 * 1024 * 1024 * 1024);
+        assert_eq!(base_apple.compute_tier(), GpuComputeTier::UnifiedDynamic);
+        assert_eq!(
+            base_apple.unified_memory_bytes,
+            Some(64 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(base_apple.with_unified_memory(0).unified_memory_bytes, None);
+
+        // Halo-aware tile sizing keeps `inner + 2 * halo` inside padded/VRAM caps.
+        let plan = TargetCapabilities::portable_default()
+            .with_gpu(base_apple)
+            .gpu_buffer_plan();
+        let sized = plan.tile_sizing_for_halo(192, 96, Some(1024), Some(16 * 1024 * 1024));
+        assert!(sized.preferred_inner_edge + 2 * 192 <= 1024);
+        assert_eq!(sized.preferred_inner_edge % 32, 0);
+        // Zero halo and default 64 B/px matches `tile_sizing_2d`.
+        assert_eq!(
+            plan.tile_sizing_for_halo(0, 64, Some(16_384), base_apple.max_buffer_bytes),
+            plan.tile_sizing_2d(Some(16_384), base_apple.max_buffer_bytes)
+        );
+        // Extreme halo saturates safely to >= 1 without overflowing.
+        let tiny = plan.tile_sizing_for_halo(u32::MAX / 2, 128, Some(512), Some(1024));
+        assert_eq!(tiny.preferred_inner_edge, 1);
     }
 }

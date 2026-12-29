@@ -21,3 +21,5 @@ pub use profile::{
     MemoryArchitecture, SimulationSpec, SimulationTarget, TargetCapabilities, TuningOverrides,
     TuningProfile,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use profile::{GpuDispatchProfile, MetalGpuFamily};

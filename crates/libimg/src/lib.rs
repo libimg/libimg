@@ -1406,3 +1406,233 @@ pub use libimg_codec::{
     WebpBandExecutor, WebpBandTask, WebpTokenPartitions, decode_webp_with_bands,
     encode_webp_frames_delta, encode_webp_lossy_with_partitions,
 };
+
+// M25 W2 GPU StyleProfile, single-pass Geometry, display texture export, and
+// Apple Silicon Metal / HAL dispatch bridges (appended at EOF to preserve
+// wasm32 line numbers).
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_hal::{GpuDispatchProfile, MetalGpuFamily};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{ResolvedStyleStage2, resolve_style_stage2_rgba_f32};
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+pub use libimg_wgpu::GpuStyleProfileParams;
+#[cfg(feature = "wgpu")]
+pub use libimg_wgpu::{
+    GpuDisplayColorSpace, GpuDisplayExportOptions, GpuDisplayFormat, GpuTextureHandle,
+    MAX_GPU_DISPLAY_F16_VALUE,
+};
+
+/// Convert probed [`GpuAdapterInfo`] into [`GpuCapabilities`] enriched with a
+/// known Apple Silicon [`MetalGpuFamily`] and optional total unified-memory
+/// pool size in bytes.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+#[must_use]
+pub fn gpu_capabilities_from_adapter_with_metal(
+    info: &GpuAdapterInfo,
+    family: MetalGpuFamily,
+    unified_memory_bytes: Option<u64>,
+) -> GpuCapabilities {
+    let caps = gpu_capabilities_from_adapter(info).with_metal_family(family);
+    match unified_memory_bytes {
+        Some(bytes) => caps.with_unified_memory(bytes),
+        None => caps,
+    }
+}
+
+/// Derive [`GpuTuning`] directly from [`TargetCapabilities`].
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+#[must_use]
+pub fn gpu_tuning_from_capabilities(caps: &TargetCapabilities) -> GpuTuning {
+    let profile = TuningProfile::for_capabilities(caps);
+    gpu_tuning_from_profile(&profile, caps.gpu.as_ref())
+}
+
+/// Derive a 2D-tiled [`GpuTileConfig`] directly from [`TargetCapabilities`]
+/// and an optional adapter `max_texture_dimension_2d`.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+#[must_use]
+pub fn gpu_tile_config_from_capabilities(
+    caps: &TargetCapabilities,
+    max_texture_dim_2d: Option<u32>,
+) -> GpuTileConfig {
+    let profile = TuningProfile::for_capabilities(caps);
+    gpu_tile_config_from_profile(&profile, caps.gpu.as_ref(), max_texture_dim_2d)
+}
+
+/// Derive a halo-aware 2D-tiled [`GpuTileConfig`] from a [`TuningProfile`],
+/// optional [`GpuCapabilities`], spatial `halo` radius in pixels, per-pixel
+/// working-set `bytes_per_px`, and optional adapter `max_texture_dimension_2d`.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+#[must_use]
+pub fn gpu_tile_config_for_halo_from_profile(
+    profile: &TuningProfile,
+    gpu: Option<&GpuCapabilities>,
+    halo: u32,
+    bytes_per_px: u64,
+    max_texture_dim_2d: Option<u32>,
+) -> GpuTileConfig {
+    let plan = profile.gpu_buffer_plan(gpu);
+    let max_buf = gpu.and_then(|g| g.max_buffer_bytes).filter(|&b| b > 0);
+    gpu_tile_config_from_sizing(&plan.tile_sizing_for_halo(
+        halo,
+        bytes_per_px,
+        max_texture_dim_2d,
+        max_buf,
+    ))
+}
+
+/// Apply a [`TuningProfile`] (and optional [`GpuCapabilities`]) to `backend`
+/// and return it paired with a [`GpuGraphWorkspace`] seeded with the matching
+/// adapter-clamped [`GpuTileConfig`].
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+pub fn configure_wgpu_backend_from_profile(
+    backend: WgpuBackend,
+    profile: &TuningProfile,
+    gpu: Option<&GpuCapabilities>,
+) -> ImgResult<(WgpuBackend, GpuGraphWorkspace)> {
+    let tuning = gpu_tuning_from_profile(profile, gpu);
+    let tuned = backend.with_gpu_tuning(tuning)?;
+    let max_tex = Some(tuned.max_texture_dimension_2d());
+    let adapter_buf = tuned.adapter_info().max_buffer_bytes;
+    let clamped_gpu = gpu.map(|g| {
+        let mut c = *g;
+        if adapter_buf > 0 {
+            c.max_buffer_bytes = Some(match c.max_buffer_bytes {
+                Some(b) if b > 0 => b.min(adapter_buf),
+                _ => adapter_buf,
+            });
+        }
+        c
+    });
+    let tile_cfg = gpu_tile_config_from_profile(profile, clamped_gpu.as_ref(), max_tex);
+    let ws = tuned.create_graph_workspace_with_tile_config(tile_cfg)?;
+    Ok((tuned, ws))
+}
+
+/// Apply [`TargetCapabilities`] to `backend` and return it paired with a
+/// [`GpuGraphWorkspace`] seeded with the matching [`GpuTileConfig`].
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+pub fn configure_wgpu_backend_from_capabilities(
+    backend: WgpuBackend,
+    caps: &TargetCapabilities,
+) -> ImgResult<(WgpuBackend, GpuGraphWorkspace)> {
+    let profile = TuningProfile::for_capabilities(caps);
+    configure_wgpu_backend_from_profile(backend, &profile, caps.gpu.as_ref())
+}
+
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+fn style_profile_spatial(profile: &StyleProfile) -> SpatialStages {
+    SpatialStages {
+        vignette: profile.vignette,
+        halation: profile.halation,
+        clarity: profile.clarity,
+        sharpen: profile.sharpen,
+        grain: profile.grain,
+    }
+}
+
+/// Lower a [`StyleProfile`] (Stages 2–6) into [`GpuStyleProfileParams`] in
+/// [`AdaptiveApplyMode::Static`] mode (fails closed on adaptive modes so
+/// callers resolve headroom explicitly without a hidden GPU readback).
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+pub fn gpu_style_params_from_profile(
+    profile: &StyleProfile,
+    residual_lut: Option<&CubeLut>,
+    opts: &StyleApplyOptions,
+) -> ImgResult<GpuStyleProfileParams> {
+    profile.validate()?;
+    GpuStyleProfileParams::from_look_stages_static(
+        &LookStageApply {
+            raw_edit: &profile.raw_edit,
+            color_grade: &profile.color_grade,
+            residual_lut,
+            default_mode: profile.default_apply_mode,
+            options: *opts,
+        },
+        style_profile_spatial(profile),
+    )
+}
+
+/// Resolve a [`StyleProfile`]'s Stage 2 (`Static`, `HighlightsOnly`, or
+/// `SceneAdaptive`) against `rgba` and lower Stages 2–6 into
+/// [`GpuStyleProfileParams`] without mutating or copying `rgba`.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+pub fn gpu_style_params_from_profile_for_rgba_f32(
+    profile: &StyleProfile,
+    dims: (u32, u32),
+    rgba: &[[f32; 4]],
+    residual_lut: Option<&CubeLut>,
+    opts: &StyleApplyOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<(GpuStyleProfileParams, ResolvedStyleStage2)> {
+    profile.validate()?;
+    GpuStyleProfileParams::from_look_stages_for_rgba_f32(
+        dims,
+        rgba,
+        &LookStageApply {
+            raw_edit: &profile.raw_edit,
+            color_grade: &profile.color_grade,
+            residual_lut,
+            default_mode: profile.default_apply_mode,
+            options: *opts,
+        },
+        style_profile_spatial(profile),
+        budget,
+    )
+}
+
+/// Build a single-upload, zero-roundtrip `RAW -> StyleProfile (Stages 1–6) ->
+/// optional GeometryTransform` [`GpuGraph`] matching [`develop_raw_with_style`]
+/// in [`AdaptiveApplyMode::Static`] mode.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+pub fn build_smartraw_style_gpu_graph(
+    pattern: CfaPattern,
+    xtrans: Option<&libimg_raw::XTransPattern>,
+    params: &libimg_raw::DevelopParams,
+    apply: &RawStyleApply<'_>,
+    geometry: Option<&GeometryTransform>,
+) -> ImgResult<GpuGraph> {
+    if let Some(dcp) = apply.dcp_override {
+        dcp.validate()?;
+    }
+    let style_params =
+        gpu_style_params_from_profile(apply.profile, apply.residual_lut, &apply.options)?;
+    if let Some(geom) = geometry {
+        geom.validate()?;
+    }
+    let mut dev_params = params.clone();
+    dev_params.clamp_output = false;
+    apply
+        .profile
+        .configure_smart_raw(&mut dev_params.smart_raw, apply.dcp_override);
+    let mut graph = build_smartraw_gpu_graph(pattern, xtrans, &dev_params)?;
+    graph.style_profile(style_params);
+    if let Some(geom) = geometry {
+        graph.geometry(*geom);
+    }
+    Ok(graph)
+}
+
+/// Execute `RAW -> StyleProfile (Stages 1–6) -> optional GeometryTransform` on
+/// `backend` with a single CFA upload and a single `RGBA_F32` readback (`0`
+/// intermediate CPU roundtrips).
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+pub fn develop_raw_with_style_wgpu(
+    backend: &WgpuBackend,
+    mosaic: &libimg_raw::RawMosaicBuffer,
+    params: &libimg_raw::DevelopParams,
+    apply: &RawStyleApply<'_>,
+    geometry: Option<&GeometryTransform>,
+    budget: &ResourceBudget,
+) -> ImgResult<GpuGraphOutput> {
+    budget.validate()?;
+    let pattern = mosaic.pattern()?;
+    let xtrans = mosaic.xtrans_pattern();
+    let graph = build_smartraw_style_gpu_graph(pattern, xtrans.as_ref(), params, apply, geometry)?;
+    let w = mosaic.width();
+    let h = mosaic.height();
+    let _ = backend.plan_graph(w, h, GpuImageFormat::BayerF32, &graph, budget)?;
+    let eff_budget = backend.effective_budget(budget);
+    let norm = libimg_raw::normalize_mosaic_f32(mosaic, params, &eff_budget)?;
+    backend.run_graph_bayer_f32(w, h, &norm, &graph, &eff_budget)
+}

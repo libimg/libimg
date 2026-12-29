@@ -8115,6 +8115,1369 @@ fn sharpen_mega(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
 );
 
+macro_rules! style_oklab_core_wgsl {
+    () => {
+        r#"
+const STYLE_MAX_APPLY_LINEAR: f32 = 1024.0;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn sanitize_nonneg_f32(x: f32) -> f32 {
+    if (is_finite_f32(x) && x > 0.0) {
+        return x;
+    }
+    return 0.0;
+}
+
+fn style_clamp_unit_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        min(sanitize_nonneg_f32(rgb.x), 1.0),
+        min(sanitize_nonneg_f32(rgb.y), 1.0),
+        min(sanitize_nonneg_f32(rgb.z), 1.0),
+    );
+}
+
+fn style_clamp_apply_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        min(sanitize_nonneg_f32(rgb.x), STYLE_MAX_APPLY_LINEAR),
+        min(sanitize_nonneg_f32(rgb.y), STYLE_MAX_APPLY_LINEAR),
+        min(sanitize_nonneg_f32(rgb.z), STYLE_MAX_APPLY_LINEAR),
+    );
+}
+
+fn style_fast_cbrt_nonneg(x: f32) -> f32 {
+    if (!is_finite_f32(x) || x <= 0.0) {
+        return 0.0;
+    }
+    if (x < 1.0e-12) {
+        return pow(x, 1.0 / 3.0);
+    }
+    var y = bitcast<f32>(bitcast<u32>(x) / 3u + 0x2a517d3cu);
+    y = (2.0 * y + x / (y * y)) * (1.0 / 3.0);
+    y = (2.0 * y + x / (y * y)) * (1.0 / 3.0);
+    return y;
+}
+
+fn style_linear_srgb_to_oklab(rgb: vec3<f32>) -> vec3<f32> {
+    let r = sanitize_nonneg_f32(rgb.x);
+    let g = sanitize_nonneg_f32(rgb.y);
+    let b = sanitize_nonneg_f32(rgb.z);
+
+    let l = 0.41222146 * r + 0.53633255 * g + 0.051445995 * b;
+    let m = 0.2119035 * r + 0.6806995 * g + 0.10739696 * b;
+    let s = 0.08830246 * r + 0.28171885 * g + 0.6299787 * b;
+
+    let lc = style_fast_cbrt_nonneg(l);
+    let mc = style_fast_cbrt_nonneg(m);
+    let sc = style_fast_cbrt_nonneg(s);
+
+    return vec3<f32>(
+        0.21045426 * lc + 0.7936178 * mc - 0.004072047 * sc,
+        1.9779985 * lc - 2.4285922 * mc + 0.4505937 * sc,
+        0.025904037 * lc + 0.78277177 * mc - 0.80867577 * sc,
+    );
+}
+
+fn style_oklab_to_linear_srgb(lab: vec3<f32>) -> vec3<f32> {
+    if (!is_finite_f32(lab.x) || !is_finite_f32(lab.y) || !is_finite_f32(lab.z)) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let lc = max(lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z, 0.0);
+    let mc = max(lab.x - 0.105561346 * lab.y - 0.06385417 * lab.z, 0.0);
+    let sc = max(lab.x - 0.08948418 * lab.y - 1.2914855 * lab.z, 0.0);
+
+    let l = lc * lc * lc;
+    let m = mc * mc * mc;
+    let s = sc * sc * sc;
+
+    let r = 4.0767417 * l - 3.3077116 * m + 0.23096994 * s;
+    let g = -1.268438 * l + 2.6097574 * m - 0.34131938 * s;
+    let b = -0.0041960863 * l - 0.7034186 * m + 1.7076147 * s;
+    return vec3<f32>(
+        sanitize_nonneg_f32(r),
+        sanitize_nonneg_f32(g),
+        sanitize_nonneg_f32(b),
+    );
+}
+"#
+    };
+}
+
+/// Fused pointwise `StyleProfile` compute shader (`RgbaF32 -> RgbaF32`, `0 B`
+/// `var<workgroup>`), executing any bitmask subset of Stage 2 (EV/WB/OKLab
+/// tonal shaping/chroma + `C1` `HighlightCompression`), Stage 3a (global-coord
+/// radial vignette), Stage 4 (monotonic 1D `ToneCurve1D` + optional 1D/3D
+/// `CubeLut` sharing `cube_lut_core_wgsl!`), and Stage 6 (deterministic
+/// luminance-keyed film grain via exact `vec2<u32>` `splitmix64` and `Q4.60`
+/// fixed-point `inv_size` lattice coordinates).
+///
+/// Uses global tile coordinates `(origin_x + x, origin_y + y)` and full-frame
+/// vignette geometry for `0.0` tile-boundary seams, and supports compact ROI
+/// output (`params.roi`) on the final pass of a 2D-tiled graph.
+pub const STYLE_POINTWISE_WGSL: &str = concat!(
+    r#"
+const STYLE_FLAG_STAGE2: u32 = 1u;
+const STYLE_FLAG_VIGNETTE: u32 = 2u;
+const STYLE_FLAG_STAGE4: u32 = 4u;
+const STYLE_FLAG_GRAIN: u32 = 8u;
+const STYLE_MAX_VIGNETTE_GAIN: f32 = 5.0;
+const STYLE_SQRT_3: f32 = 1.7320508075688772;
+
+struct StylePointwiseParams {
+    // x = src_width, y = src_height, z = stage_mask, w = unused
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = origin_x, w = origin_y
+    wg_offset: vec4<u32>,
+    // x = roi_x, y = roi_y, z = dst_width, w = dst_height
+    roi: vec4<u32>,
+    // x = vig_cx, y = vig_cy, z = vig_inv_half_diag, w = unused
+    vig_geom: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: StylePointwiseParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> style_data: array<u32>;
+
+var<private> style_lut_base: u32 = 0u;
+
+fn sd_f32(off: u32) -> f32 {
+    return bitcast<f32>(style_data[off]);
+}
+
+fn lut_f32(off: u32) -> f32 {
+    return bitcast<f32>(style_data[style_lut_base + off]);
+}
+"#,
+    style_oklab_core_wgsl!(),
+    cube_lut_core_wgsl!(),
+    r#"
+fn style_shape_oklab_l(
+    l_in: f32,
+    black_lift: f32,
+    shadow_lift: f32,
+    highlight_protect: f32,
+    contrast_delta: f32,
+) -> f32 {
+    let l = max(l_in, 0.0);
+    let u = min(l, 1.0);
+    let om = 1.0 - u;
+    let w_black = om * om * om;
+    let w_shadow = 9.481482 * u * om * om * om;
+    var w_hl = 1.0;
+    if (l <= 1.0) {
+        w_hl = u * u * u * (1.0 - 0.5 * u) * 2.0;
+    }
+    let w_contrast = (u - 0.5) * 4.0 * u * om;
+    let out = l + black_lift * w_black + shadow_lift * w_shadow
+        - highlight_protect * w_hl + contrast_delta * w_contrast;
+    return max(out, 0.0);
+}
+
+fn style_hc_scalar(x: f32, knee: f32, ceiling: f32, rolloff: f32) -> f32 {
+    let v = sanitize_nonneg_f32(x);
+    if (rolloff == 0.0 || v <= knee) {
+        return v;
+    }
+    let head = ceiling - knee;
+    if (head <= 1.0e-6) {
+        return ceiling;
+    }
+    let u = (v - knee) / head;
+    var frac = 1.0;
+    if (abs(rolloff - 1.0) < 1.0e-6) {
+        if (is_finite_f32(u) && u <= 1.0e8) {
+            frac = u / (1.0 + u);
+        }
+    } else if (is_finite_f32(u) && u <= 1.0e6) {
+        if (u > 1.0) {
+            let iu = 1.0 / u;
+            frac = 1.0 / pow(1.0 + pow(iu, rolloff), 1.0 / rolloff);
+        } else {
+            frac = u / pow(1.0 + pow(u, rolloff), 1.0 / rolloff);
+        }
+    }
+    return min(knee + head * clamp(frac, 0.0, 1.0), ceiling);
+}
+
+fn style_apply_stage2(rgb_in: vec3<f32>) -> vec3<f32> {
+    let src = style_clamp_apply_rgb(rgb_in);
+    let gains = vec3<f32>(sd_f32(0u), sd_f32(1u), sd_f32(2u));
+    let chroma_scale = sd_f32(3u);
+    let scaled = vec3<f32>(
+        select(0.0, src.x * gains.x, src.x > 0.0),
+        select(0.0, src.y * gains.y, src.y > 0.0),
+        select(0.0, src.z * gains.z, src.z > 0.0),
+    );
+    let lab = style_linear_srgb_to_oklab(scaled);
+    let l_out = style_shape_oklab_l(lab.x, sd_f32(4u), sd_f32(5u), sd_f32(6u), sd_f32(7u));
+    let ed = style_oklab_to_linear_srgb(vec3<f32>(l_out, lab.y * chroma_scale, lab.z * chroma_scale));
+
+    let knee = sd_f32(8u);
+    let ceiling = sd_f32(9u);
+    let rolloff = sd_f32(10u);
+    let cp = sd_f32(11u);
+    if (rolloff == 0.0) {
+        return ed;
+    }
+    let mx = max(ed.x, max(ed.y, ed.z));
+    if (mx <= knee) {
+        return ed;
+    }
+    let mx_c = style_hc_scalar(mx, knee, ceiling, rolloff);
+    let scale = mx_c / mx;
+    let om = 1.0 - cp;
+    return vec3<f32>(
+        min(om * style_hc_scalar(ed.x, knee, ceiling, rolloff) + cp * (ed.x * scale), ceiling),
+        min(om * style_hc_scalar(ed.y, knee, ceiling, rolloff) + cp * (ed.y * scale), ceiling),
+        min(om * style_hc_scalar(ed.z, knee, ceiling, rolloff) + cp * (ed.z * scale), ceiling),
+    );
+}
+
+fn style_apply_vignette(rgb_in: vec3<f32>, global_x: u32, global_y: u32) -> vec3<f32> {
+    let inv_hd = params.vig_geom.z;
+    let dx = ((f32(global_x) + 0.5) - params.vig_geom.x) * inv_hd;
+    let dy = ((f32(global_y) + 0.5) - params.vig_geom.y) * inv_hd;
+    let r2 = dx * dx + dy * dy;
+    let k2 = sd_f32(12u);
+    let k4 = sd_f32(13u);
+    let g_raw = 1.0 + r2 * (k2 + r2 * k4);
+    var gain = 1.0;
+    if (is_finite_f32(g_raw)) {
+        gain = clamp(g_raw, 0.0, STYLE_MAX_VIGNETTE_GAIN);
+    }
+    let c = style_clamp_apply_rgb(rgb_in);
+    return min(c * gain, vec3<f32>(STYLE_MAX_APPLY_LINEAR));
+}
+
+fn style_eval_tone_curve(x: f32, tc_off: u32, n: u32) -> f32 {
+    var v = 0.0;
+    if (is_finite_f32(x)) {
+        v = clamp(x, 0.0, 1.0);
+    }
+    if (n < 2u) {
+        return v;
+    }
+    if (v <= sd_f32(tc_off)) {
+        return sd_f32(tc_off + 1u);
+    }
+    let last_off = tc_off + (n - 1u) * 2u;
+    if (v >= sd_f32(last_off)) {
+        return sd_f32(last_off + 1u);
+    }
+    var lo = 0u;
+    var hi = n;
+    while (lo < hi) {
+        let mid = lo + ((hi - lo) >> 1u);
+        if (sd_f32(tc_off + mid * 2u) <= v) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    let idx = clamp(lo, 1u, n - 1u);
+    let p0 = tc_off + (idx - 1u) * 2u;
+    let x0 = sd_f32(p0);
+    let y0 = sd_f32(p0 + 1u);
+    let x1 = sd_f32(p0 + 2u);
+    let y1 = sd_f32(p0 + 3u);
+    let span = x1 - x0;
+    if (span <= 0.0) {
+        return y0;
+    }
+    let t = clamp((v - x0) / span, 0.0, 1.0);
+    return y0 * (1.0 - t) + y1 * t;
+}
+
+fn style_encode_rgb(rgb: vec3<f32>, is_srgb: bool) -> vec3<f32> {
+    if (!is_srgb) {
+        return rgb;
+    }
+    return vec3<f32>(
+        lut_linear_to_srgb_ch(rgb.x),
+        lut_linear_to_srgb_ch(rgb.y),
+        lut_linear_to_srgb_ch(rgb.z),
+    );
+}
+
+fn style_decode_rgb(rgb: vec3<f32>, is_srgb: bool) -> vec3<f32> {
+    if (!is_srgb) {
+        return rgb;
+    }
+    return vec3<f32>(
+        lut_srgb_to_linear_ch(rgb.x),
+        lut_srgb_to_linear_ch(rgb.y),
+        lut_srgb_to_linear_ch(rgb.z),
+    );
+}
+
+fn style_apply_stage4(rgb_in: vec3<f32>) -> vec3<f32> {
+    let clamped = style_clamp_unit_rgb(rgb_in);
+    let tc_off = style_data[14u];
+    let tc_len = style_data[15u];
+    let tc_is_srgb = (style_data[16u] & 1u) != 0u;
+    let lut_off = style_data[17u];
+    let lut_size = style_data[18u];
+    let lut_flags = style_data[19u];
+
+    let enc = style_encode_rgb(clamped, tc_is_srgb);
+    let tc = vec3<f32>(
+        style_eval_tone_curve(enc.x, tc_off, tc_len),
+        style_eval_tone_curve(enc.y, tc_off, tc_len),
+        style_eval_tone_curve(enc.z, tc_off, tc_len),
+    );
+    if (lut_size == 0u) {
+        return clamp(style_decode_rgb(tc, tc_is_srgb), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    style_lut_base = lut_off;
+    let dmin = vec4<f32>(sd_f32(20u), sd_f32(21u), sd_f32(22u), sd_f32(23u));
+    let dmax = vec3<f32>(sd_f32(24u), sd_f32(25u), sd_f32(26u));
+    let lut_is_srgb = (lut_flags & 4u) != 0u;
+    if (tc_is_srgb == lut_is_srgb && dmin.w == 1.0) {
+        let mapped = eval_lut(tc, lut_size, lut_flags, dmin.xyz, dmax);
+        return clamp(style_decode_rgb(mapped, lut_is_srgb), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let tc_lin = style_decode_rgb(tc, tc_is_srgb);
+    let out = apply_cube_lut_px(vec4<f32>(tc_lin, 1.0), lut_size, lut_flags, dmin, dmax).xyz;
+    return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let lo = a.x + b.x;
+    let carry = select(0u, 1u, lo < a.x);
+    return vec2<u32>(lo, a.y + b.y + carry);
+}
+
+fn u32_mul_wide(a: u32, b: u32) -> vec2<u32> {
+    let a0 = a & 0xffffu;
+    let a1 = a >> 16u;
+    let b0 = b & 0xffffu;
+    let b1 = b >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xffffu) + (p10 & 0xffffu);
+    let lo = (p00 & 0xffffu) | (mid << 16u);
+    let hi = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+    return vec2<u32>(lo, hi);
+}
+
+fn u64_mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let p = u32_mul_wide(a.x, b.x);
+    return vec2<u32>(p.x, p.y + a.x * b.y + a.y * b.x);
+}
+
+fn u64_shr_lt32(a: vec2<u32>, s: u32) -> vec2<u32> {
+    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+fn u64_rotl17(a: vec2<u32>) -> vec2<u32> {
+    return vec2<u32>((a.x << 17u) | (a.y >> 15u), (a.y << 17u) | (a.x >> 15u));
+}
+
+fn splitmix64_u2(x_in: vec2<u32>) -> vec2<u32> {
+    var x = u64_add(x_in, vec2<u32>(0x7f4a7c15u, 0x9e3779b9u));
+    x = u64_mul(x ^ u64_shr_lt32(x, 30u), vec2<u32>(0x1ce4e5b9u, 0xbf58476du));
+    x = u64_mul(x ^ u64_shr_lt32(x, 27u), vec2<u32>(0x133111ebu, 0x94d049bbu));
+    return x ^ u64_shr_lt32(x, 31u);
+}
+
+fn style_lattice_grain(ix: vec2<u32>, iy: vec2<u32>, ch_seed: vec2<u32>) -> f32 {
+    let lhs = u64_add(ch_seed, u64_mul(ix, vec2<u32>(0x7f4a7c15u, 0x9e3779b9u)));
+    let rhs = splitmix64_u2(u64_add(iy, u64_rotl17(ch_seed)));
+    let h = splitmix64_u2(lhs ^ rhs);
+    let s0 = h.x & 0xffffu;
+    let s1 = h.x >> 16u;
+    let s2 = h.y & 0xffffu;
+    let s3 = h.y >> 16u;
+    let centered = i32(s0 + s1 + s2 + s3) - 131070;
+    return (f32(centered) * (1.0 / 65536.0)) * STYLE_SQRT_3;
+}
+
+// Multiply global `coord` by Q4.60 `inv_size_q` -> (ix_lo, ix_hi, frac_28).
+fn style_grain_coord(coord: u32, inv_q: vec2<u32>) -> vec3<u32> {
+    let lo = u32_mul_wide(coord, inv_q.x);
+    let hi = u32_mul_wide(coord, inv_q.y);
+    let mid = u64_add(hi, vec2<u32>(lo.y, 0u));
+    let ix_lo = (mid.y << 4u) | (mid.x >> 28u);
+    let ix_hi = mid.y >> 28u;
+    let frac28 = mid.x & 0x0fffffffu;
+    return vec3<u32>(ix_lo, ix_hi, frac28);
+}
+
+fn style_sample_grain_2d(
+    ix: vec2<u32>,
+    iy: vec2<u32>,
+    fx: f32,
+    fy: f32,
+    inv_norm: f32,
+    size_is_one: bool,
+    ch_seed: vec2<u32>,
+) -> f32 {
+    if (size_is_one) {
+        return style_lattice_grain(ix, iy, ch_seed);
+    }
+    let one = vec2<u32>(1u, 0u);
+    let ix1 = u64_add(ix, one);
+    let iy1 = u64_add(iy, one);
+    let wx0 = 1.0 - fx;
+    let wy0 = 1.0 - fy;
+    let g00 = style_lattice_grain(ix, iy, ch_seed);
+    let g10 = style_lattice_grain(ix1, iy, ch_seed);
+    let g01 = style_lattice_grain(ix, iy1, ch_seed);
+    let g11 = style_lattice_grain(ix1, iy1, ch_seed);
+    return (wx0 * wy0 * g00 + fx * wy0 * g10 + wx0 * fy * g01 + fx * fy * g11) * inv_norm;
+}
+
+fn style_apply_grain(rgb_in: vec3<f32>, global_x: u32, global_y: u32) -> vec3<f32> {
+    let rgb = style_clamp_unit_rgb(rgb_in);
+    let s = vec3<f32>(
+        clamp(lut_linear_to_srgb_ch(rgb.x), 0.0, 1.0),
+        clamp(lut_linear_to_srgb_ch(rgb.y), 0.0, 1.0),
+        clamp(lut_linear_to_srgb_ch(rgb.z), 0.0, 1.0),
+    );
+    let y = clamp(0.2126 * s.x + 0.7152 * s.y + 0.0722 * s.z, 0.0, 1.0);
+    let om = 1.0 - y;
+    let env = (om * om) * sd_f32(28u) + (2.0 * y * om) * sd_f32(29u) + (y * y) * sd_f32(30u);
+    let sigma = sd_f32(27u) * env;
+    if (sigma <= 0.0) {
+        return rgb;
+    }
+    let cw = sd_f32(31u);
+    let lw = sd_f32(32u);
+    let size_is_one = (style_data[35u] & 1u) != 0u;
+    var ix = vec2<u32>(global_x, 0u);
+    var iy = vec2<u32>(global_y, 0u);
+    var fx = 0.0;
+    var fy = 0.0;
+    var inv_norm = 1.0;
+    if (!size_is_one) {
+        let inv_q = vec2<u32>(style_data[33u], style_data[34u]);
+        let cx = style_grain_coord(global_x, inv_q);
+        let cy = style_grain_coord(global_y, inv_q);
+        ix = cx.xy;
+        iy = cy.xy;
+        fx = f32(cx.z) * (1.0 / 268435456.0);
+        fy = f32(cy.z) * (1.0 / 268435456.0);
+        let wx0 = 1.0 - fx;
+        let wy0 = 1.0 - fy;
+        inv_norm = 1.0 / sqrt((wx0 * wx0 + fx * fx) * (wy0 * wy0 + fy * fy));
+    }
+    let nl = style_sample_grain_2d(
+        ix, iy, fx, fy, inv_norm, size_is_one, vec2<u32>(style_data[36u], style_data[37u])
+    );
+    var d = vec3<f32>(nl, nl, nl);
+    if (cw != 0.0) {
+        let nr = style_sample_grain_2d(
+            ix, iy, fx, fy, inv_norm, size_is_one, vec2<u32>(style_data[38u], style_data[39u])
+        );
+        let ng = style_sample_grain_2d(
+            ix, iy, fx, fy, inv_norm, size_is_one, vec2<u32>(style_data[40u], style_data[41u])
+        );
+        let nb = style_sample_grain_2d(
+            ix, iy, fx, fy, inv_norm, size_is_one, vec2<u32>(style_data[42u], style_data[43u])
+        );
+        d = vec3<f32>(lw * nl + cw * nr, lw * nl + cw * ng, lw * nl + cw * nb);
+    }
+    return vec3<f32>(
+        lut_srgb_to_linear_ch(clamp(s.x + sigma * d.x, 0.0, 1.0)),
+        lut_srgb_to_linear_ch(clamp(s.y + sigma * d.y, 0.0, 1.0)),
+        lut_srgb_to_linear_ch(clamp(s.z + sigma * d.z, 0.0, 1.0)),
+    );
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn style_pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let gx = gid.x + params.wg_offset.x;
+    let gy = gid.y + params.wg_offset.y;
+    let dst_w = params.roi.z;
+    let dst_h = params.roi.w;
+    if (gx >= dst_w || gy >= dst_h) {
+        return;
+    }
+    let x = params.roi.x + gx;
+    let y = params.roi.y + gy;
+    let w = params.dims.x;
+    if (x >= w || y >= params.dims.y) {
+        return;
+    }
+    let px = src_rgba[y * w + x];
+    var rgb = px.xyz;
+    let mask = params.dims.z;
+    let global_x = params.wg_offset.z + x;
+    let global_y = params.wg_offset.w + y;
+    if ((mask & STYLE_FLAG_STAGE2) != 0u) {
+        rgb = style_apply_stage2(rgb);
+    }
+    if ((mask & STYLE_FLAG_VIGNETTE) != 0u) {
+        rgb = style_apply_vignette(rgb, global_x, global_y);
+    }
+    if ((mask & STYLE_FLAG_STAGE4) != 0u) {
+        rgb = style_apply_stage4(rgb);
+    }
+    if ((mask & STYLE_FLAG_GRAIN) != 0u) {
+        rgb = style_apply_grain(rgb, global_x, global_y);
+    }
+    dst_rgba[gy * dst_w + gx] = vec4<f32>(rgb, px.w);
+}
+"#
+);
+
+/// Separable spatial `StyleProfile` compute shader (`0 B` `var<workgroup>`,
+/// specialized to `horiz_workgroup_2d` for horizontal blurs and `workgroup_2d`
+/// for prep/vertical-apply passes), matching `libimg_ops::color_match` Stages
+/// 3b (2-pass dual-radius bloom + tinted halation), 5a (5-pass OKLab-L Gaussian
+/// self-guided Clarity), and 5b (3-pass OKLab-L thresholded Sharpen/soften)
+/// with `BorderMode::Clamp` and compact ROI output on final apply passes.
+pub const STYLE_SPATIAL_WGSL: &str = concat!(
+    r#"
+const STYLE_SP_HALATION_H: u32 = 0u;
+const STYLE_SP_HALATION_V_APPLY: u32 = 1u;
+const STYLE_SP_OKLAB_L_PREP: u32 = 2u;
+const STYLE_SP_BLUR_H_XY: u32 = 3u;
+const STYLE_SP_CLARITY_V_AB: u32 = 4u;
+const STYLE_SP_CLARITY_V_APPLY: u32 = 5u;
+const STYLE_SP_SHARPEN_V_APPLY: u32 = 6u;
+
+struct StyleSpatialParams {
+    // x = src_width, y = src_height, z = mode, w = flags
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = 0, w = 0
+    wg_offset: vec4<u32>,
+    // x = roi_x, y = roi_y, z = dst_width, w = dst_height
+    roi: vec4<u32>,
+    // x = off_a, y = rad_a, z = off_b, w = rad_b
+    kern: vec4<u32>,
+    // mode-specific scalar coefficients
+    coeffs: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: StyleSpatialParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> aux_rgba: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> style_data: array<u32>;
+
+fn sw_f32(off: u32) -> f32 {
+    return bitcast<f32>(style_data[off]);
+}
+"#,
+    style_oklab_core_wgsl!(),
+    r#"
+fn style_highlight_excess(rgb: vec3<f32>, threshold: f32) -> vec4<f32> {
+    let c = style_clamp_apply_rgb(rgb);
+    let peak = max(c.x, max(c.y, c.z));
+    if (peak > threshold) {
+        let ex = peak - threshold;
+        let s = ex / peak;
+        return vec4<f32>(c.x * s, c.y * s, c.z * s, ex);
+    }
+    return vec4<f32>(0.0);
+}
+
+// Cancellation-free `m1 - m0 * m0` for `m0 in [0, 1]` via Veltkamp splitting,
+// matching `f64::from(m1) - f64::from(m0) * f64::from(m0)` under strict IEEE-754
+// (and gracefully degrading to `f32` if a driver reassociates under fast-math).
+fn style_sub_sq_nonneg(m1: f32, m0: f32) -> f32 {
+    let p = m0 * m0;
+    let c = 4097.0 * m0;
+    let hi = c - (c - m0);
+    let lo = m0 - hi;
+    let err = ((hi * hi - p) + hi * lo + lo * hi) + lo * lo;
+    return max((m1 - p) - err, 0.0);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn style_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let gx = gid.x + params.wg_offset.x;
+    let gy = gid.y + params.wg_offset.y;
+    let dst_w = params.roi.z;
+    let dst_h = params.roi.w;
+    if (gx >= dst_w || gy >= dst_h) {
+        return;
+    }
+    let x = params.roi.x + gx;
+    let y = params.roi.y + gy;
+    let w = params.dims.x;
+    let h = params.dims.y;
+    if (x >= w || y >= h) {
+        return;
+    }
+    let mode = params.dims.z;
+    let flags = params.dims.w;
+    let xi = i32(x);
+    let yi = i32(y);
+    let max_x = i32(w - 1u);
+    let max_y = i32(h - 1u);
+    let out_idx = gy * dst_w + gx;
+
+    if (mode == STYLE_SP_HALATION_H) {
+        let thresh = params.coeffs.x;
+        let bloom_on = (flags & 1u) != 0u;
+        let hal_on = (flags & 2u) != 0u;
+        let is_shared = (flags & 4u) != 0u;
+        let off_a = params.kern.x;
+        let ra = i32(params.kern.y);
+        let off_b = params.kern.z;
+        let rb = i32(params.kern.w);
+        let row = y * w;
+        if (is_shared) {
+            var acc = vec4<f32>(0.0);
+            for (var d = -ra; d <= ra; d = d + 1) {
+                let sx = u32(clamp(xi + d, 0, max_x));
+                let ex = style_highlight_excess(src_rgba[row + sx].xyz, thresh);
+                acc = acc + ex * sw_f32(off_a + u32(d + ra));
+            }
+            dst_rgba[out_idx] = acc;
+            return;
+        }
+        let rmax = max(select(0, ra, bloom_on), select(0, rb, hal_on));
+        var b_acc = vec3<f32>(0.0);
+        var h_acc = 0.0;
+        for (var d = -rmax; d <= rmax; d = d + 1) {
+            let sx = u32(clamp(xi + d, 0, max_x));
+            let ex = style_highlight_excess(src_rgba[row + sx].xyz, thresh);
+            if (bloom_on && d >= -ra && d <= ra) {
+                b_acc = b_acc + ex.xyz * sw_f32(off_a + u32(d + ra));
+            }
+            if (hal_on && d >= -rb && d <= rb) {
+                h_acc = h_acc + ex.w * sw_f32(off_b + u32(d + rb));
+            }
+        }
+        dst_rgba[out_idx] = vec4<f32>(b_acc, h_acc);
+        return;
+    }
+
+    if (mode == STYLE_SP_HALATION_V_APPLY) {
+        let bloom_on = (flags & 1u) != 0u;
+        let hal_on = (flags & 2u) != 0u;
+        let is_shared = (flags & 4u) != 0u;
+        let off_a = params.kern.x;
+        let ra = i32(params.kern.y);
+        let off_b = params.kern.z;
+        let rb = i32(params.kern.w);
+        var b_acc = vec3<f32>(0.0);
+        var h_acc = 0.0;
+        if (is_shared) {
+            var acc = vec4<f32>(0.0);
+            for (var d = -ra; d <= ra; d = d + 1) {
+                let sy = u32(clamp(yi + d, 0, max_y));
+                acc = acc + aux_rgba[sy * w + x] * sw_f32(off_a + u32(d + ra));
+            }
+            b_acc = acc.xyz;
+            h_acc = acc.w;
+        } else {
+            let rmax = max(select(0, ra, bloom_on), select(0, rb, hal_on));
+            for (var d = -rmax; d <= rmax; d = d + 1) {
+                let sy = u32(clamp(yi + d, 0, max_y));
+                let hv = aux_rgba[sy * w + x];
+                if (bloom_on && d >= -ra && d <= ra) {
+                    b_acc = b_acc + hv.xyz * sw_f32(off_a + u32(d + ra));
+                }
+                if (hal_on && d >= -rb && d <= rb) {
+                    h_acc = h_acc + hv.w * sw_f32(off_b + u32(d + rb));
+                }
+            }
+        }
+        let orig = src_rgba[y * w + x];
+        var rgb = style_clamp_apply_rgb(orig.xyz);
+        if (bloom_on) {
+            rgb = rgb + params.coeffs.x * b_acc;
+        }
+        if (hal_on && h_acc > 0.0) {
+            rgb = rgb + h_acc * params.coeffs.yzw;
+        }
+        dst_rgba[out_idx] = vec4<f32>(
+            clamp(rgb, vec3<f32>(0.0), vec3<f32>(STYLE_MAX_APPLY_LINEAR)),
+            orig.w,
+        );
+        return;
+    }
+
+    if (mode == STYLE_SP_OKLAB_L_PREP) {
+        let l = clamp(style_linear_srgb_to_oklab(style_clamp_unit_rgb(src_rgba[y * w + x].xyz)).x, 0.0, 1.0);
+        dst_rgba[out_idx] = vec4<f32>(l, l * l, 0.0, 0.0);
+        return;
+    }
+
+    let off_a = params.kern.x;
+    let ra = i32(params.kern.y);
+
+    if (mode == STYLE_SP_BLUR_H_XY) {
+        let row = y * w;
+        if ((flags & 1u) != 0u) {
+            var acc_x = 0.0;
+            for (var d = -ra; d <= ra; d = d + 1) {
+                let sx = u32(clamp(xi + d, 0, max_x));
+                acc_x = acc_x + src_rgba[row + sx].x * sw_f32(off_a + u32(d + ra));
+            }
+            dst_rgba[out_idx] = vec4<f32>(acc_x, 0.0, 0.0, 0.0);
+        } else {
+            var acc = vec2<f32>(0.0, 0.0);
+            for (var d = -ra; d <= ra; d = d + 1) {
+                let sx = u32(clamp(xi + d, 0, max_x));
+                acc = acc + src_rgba[row + sx].xy * sw_f32(off_a + u32(d + ra));
+            }
+            dst_rgba[out_idx] = vec4<f32>(acc, 0.0, 0.0);
+        }
+        return;
+    }
+
+    if (mode == STYLE_SP_CLARITY_V_AB) {
+        var acc = vec2<f32>(0.0, 0.0);
+        for (var d = -ra; d <= ra; d = d + 1) {
+            let sy = u32(clamp(yi + d, 0, max_y));
+            acc = acc + aux_rgba[sy * w + x].xy * sw_f32(off_a + u32(d + ra));
+        }
+        let mean_l = acc.x;
+        let var_l = style_sub_sq_nonneg(acc.y, mean_l);
+        let eps = params.coeffs.x;
+        let denom = var_l + eps;
+        let a = select(0.0, var_l / denom, denom > 0.0);
+        let b = (1.0 - a) * mean_l;
+        dst_rgba[out_idx] = vec4<f32>(a, b, 0.0, 0.0);
+        return;
+    }
+
+    if (mode == STYLE_SP_CLARITY_V_APPLY) {
+        var ab = vec2<f32>(0.0, 0.0);
+        for (var d = -ra; d <= ra; d = d + 1) {
+            let sy = u32(clamp(yi + d, 0, max_y));
+            ab = ab + aux_rgba[sy * w + x].xy * sw_f32(off_a + u32(d + ra));
+        }
+        let orig = src_rgba[y * w + x];
+        let rgb = style_clamp_unit_rgb(orig.xyz);
+        let lab = style_linear_srgb_to_oklab(rgb);
+        let l = clamp(lab.x, 0.0, 1.0);
+        let base = clamp(ab.x * l + ab.y, 0.0, 1.0);
+        let detail = l - base;
+        if (abs(detail) > 1.0e-7) {
+            let l_new = clamp(l + params.coeffs.x * detail, 0.0, 1.0);
+            let out = style_oklab_to_linear_srgb(vec3<f32>(l_new, lab.y, lab.z));
+            dst_rgba[out_idx] = vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), orig.w);
+        } else {
+            dst_rgba[out_idx] = vec4<f32>(rgb, orig.w);
+        }
+        return;
+    }
+
+    // STYLE_SP_SHARPEN_V_APPLY
+    var blur = 0.0;
+    for (var d = -ra; d <= ra; d = d + 1) {
+        let sy = u32(clamp(yi + d, 0, max_y));
+        blur = blur + aux_rgba[sy * w + x].x * sw_f32(off_a + u32(d + ra));
+    }
+    let orig = src_rgba[y * w + x];
+    let rgb = style_clamp_unit_rgb(orig.xyz);
+    let lab = style_linear_srgb_to_oklab(rgb);
+    let l = clamp(lab.x, 0.0, 1.0);
+    let diff = l - blur;
+    let ad = abs(diff);
+    let thresh = params.coeffs.y;
+    if (ad > thresh && ad > 1.0e-7) {
+        let sgn = select(-1.0, 1.0, diff >= 0.0);
+        let delta = sgn * (ad - thresh) * params.coeffs.x;
+        let l_new = clamp(l + delta, 0.0, 1.0);
+        let out = style_oklab_to_linear_srgb(vec3<f32>(l_new, lab.y, lab.z));
+        dst_rgba[out_idx] = vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), orig.w);
+    } else {
+        dst_rgba[out_idx] = vec4<f32>(rgb, orig.w);
+    }
+}
+"#
+);
+
+/// Single-pass editorial geometry, perspective, radial distortion, and crop
+/// compute shader (`RgbaF32 -> RgbaF32`, `0 B` `var<workgroup>`), matching
+/// `libimg_ops::apply_geometry_plan_rgba_f32_into`.
+///
+/// Evaluates the composed `3×3` inverse homography and Brown-Conrady `k1`/`k2`
+/// radial distortion in double-single (`vec2<f32>` `(hi, lo)`) arithmetic for
+/// sub-`1e-6` coordinate parity against CPU `f64` under strict IEEE-754 (falling
+/// back gracefully to `f32` if a driver reassociates under fast-math), supports
+/// `Bilinear` / `Bicubic` (Catmull-Rom) / `Lanczos3` and `BorderMode::{Zero,
+/// Clamp, Reflect}` (with in-domain tap clamping under `Zero` to avoid edge
+/// fringes), and copies in-bounds identity-warp crops verbatim.
+pub const GEOMETRY_WARP_WGSL: &str = r#"
+const GEOM_PI: f32 = 3.141592653589793;
+const GEOM_MIN_W: f32 = 1.0e-6;
+const GEOM_FLAG_IDENTITY_COPY: u32 = 1u;
+const GEOM_FLAG_IS_IDENTITY: u32 = 2u;
+const GEOM_FLAG_HAS_DISTORTION: u32 = 4u;
+const GEOM_FLAG_HAS_MAX_R2: u32 = 8u;
+
+struct GeometryWarpUniform {
+    // x = src_w, y = src_h, z = dst_w, w = dst_h
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = rect_x, w = rect_y
+    wg_offset: vec4<u32>,
+    // x = filter (0=Bilinear, 1=Bicubic, 2=Lanczos3),
+    // y = border (0=Zero, 1=Clamp, 2=Reflect), z = flags, w = 0
+    cfg: vec4<u32>,
+    // xyz = inv_homography row i (hi), w = (k1_hi, k2_hi, inv_r_norm_sq_hi)
+    m_hi_0: vec4<f32>,
+    m_hi_1: vec4<f32>,
+    m_hi_2: vec4<f32>,
+    // xyz = inv_homography row i (lo), w = (k1_lo, k2_lo, inv_r_norm_sq_lo)
+    m_lo_0: vec4<f32>,
+    m_lo_1: vec4<f32>,
+    m_lo_2: vec4<f32>,
+    // x = dist_cx, y = dist_cy, z = max_r2, w = 0
+    dist_hi: vec4<f32>,
+    dist_lo: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: GeometryWarpUniform;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+
+fn g_is_finite(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn g_finite_or_zero(x: f32) -> f32 {
+    return select(0.0, x, g_is_finite(x));
+}
+
+fn g_clamp_finite(x: f32) -> f32 {
+    let bits = bitcast<u32>(x);
+    if ((bits & 0x7f800000u) != 0x7f800000u) {
+        return x;
+    }
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0.0;
+    }
+    if ((bits & 0x80000000u) == 0u) {
+        return bitcast<f32>(0x7f7fffffu);
+    }
+    return bitcast<f32>(0xff7fffffu);
+}
+
+// Opaque rounding barrier (`params.cfg.w` is always `0u`) preventing GPU shader
+// compilers (SPIR-V/NIR algebraic reassociation and Metal default fast-math,
+// where WGSL cannot emit `NoContraction`) from folding Knuth/Dekker error-free
+// transforms such as `(a + b) - a -> b` or contracting `a_hi * b_hi - p`.
+fn ds_pin(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) | params.cfg.w);
+}
+
+fn ds_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = ds_pin(a + b);
+    if (!g_is_finite(s)) {
+        return vec2<f32>(s, 0.0);
+    }
+    let v = ds_pin(s - a);
+    let e = ds_pin(ds_pin(a - ds_pin(s - v)) + ds_pin(b - v));
+    return vec2<f32>(s, e);
+}
+
+fn ds_quick_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = ds_pin(a + b);
+    if (!g_is_finite(s)) {
+        return vec2<f32>(s, 0.0);
+    }
+    return vec2<f32>(s, ds_pin(b - ds_pin(s - a)));
+}
+
+fn ds_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = ds_two_sum(a.x, b.x);
+    if (!g_is_finite(s.x)) {
+        return s;
+    }
+    let t = ds_two_sum(a.y, b.y);
+    let c = ds_quick_two_sum(s.x, ds_pin(s.y + t.x));
+    return ds_quick_two_sum(c.x, ds_pin(c.y + t.y));
+}
+
+fn ds_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return ds_add(a, vec2<f32>(-b.x, -b.y));
+}
+
+fn ds_two_prod(a: f32, b: f32) -> vec2<f32> {
+    let p = ds_pin(a * b);
+    if (!g_is_finite(p)) {
+        return vec2<f32>(p, 0.0);
+    }
+    // Exact 12+12-bit mantissa split via bitmask (overflow-free, no Veltkamp
+    // `4097 * a` cancellation).
+    let a_hi = bitcast<f32>((bitcast<u32>(a) & 0xfffff000u) | params.cfg.w);
+    let a_lo = ds_pin(a - a_hi);
+    let b_hi = bitcast<f32>((bitcast<u32>(b) & 0xfffff000u) | params.cfg.w);
+    let b_lo = ds_pin(b - b_hi);
+    let t0 = ds_pin(ds_pin(a_hi * b_hi) - p);
+    let t1 = ds_pin(t0 + ds_pin(a_hi * b_lo));
+    let t2 = ds_pin(t1 + ds_pin(a_lo * b_hi));
+    let err = ds_pin(t2 + ds_pin(a_lo * b_lo));
+    return vec2<f32>(p, err);
+}
+
+fn ds_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let p = ds_two_prod(a.x, b.x);
+    if (!g_is_finite(p.x)) {
+        return p;
+    }
+    let e = ds_pin(p.y + ds_pin(ds_pin(a.x * b.y) + ds_pin(a.y * b.x)));
+    return ds_quick_two_sum(p.x, e);
+}
+
+fn ds_mul_f(a: vec2<f32>, b: f32) -> vec2<f32> {
+    let p = ds_two_prod(a.x, b);
+    if (!g_is_finite(p.x)) {
+        return p;
+    }
+    return ds_quick_two_sum(p.x, ds_pin(p.y + ds_pin(a.y * b)));
+}
+
+fn ds_div(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let q1 = ds_pin(a.x / b.x);
+    if (!g_is_finite(q1)) {
+        return vec2<f32>(q1, 0.0);
+    }
+    let r = ds_sub(a, ds_mul_f(b, q1));
+    let q2 = ds_pin(r.x / b.x);
+    if (!g_is_finite(q2)) {
+        return vec2<f32>(q1, 0.0);
+    }
+    return ds_quick_two_sum(q1, q2);
+}
+
+fn ds_lt(a: vec2<f32>, b: vec2<f32>) -> bool {
+    return a.x < b.x || (a.x == b.x && a.y < b.y);
+}
+
+fn ds_gt(a: vec2<f32>, b: vec2<f32>) -> bool {
+    return a.x > b.x || (a.x == b.x && a.y > b.y);
+}
+
+fn ds_from_u32_plus_half(v: u32) -> vec2<f32> {
+    let hi_bits = v & 0xffff0000u;
+    let lo_bits = v & 0x0000ffffu;
+    return ds_two_sum(f32(hi_bits), f32(lo_bits) + 0.5);
+}
+
+fn ds_dot_row(r_hi: vec4<f32>, r_lo: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec2<f32> {
+    let t0 = ds_mul(vec2<f32>(r_hi.x, r_lo.x), dx);
+    let t1 = ds_mul(vec2<f32>(r_hi.y, r_lo.y), dy);
+    let t2 = vec2<f32>(r_hi.z, r_lo.z);
+    return ds_add(ds_add(t0, t1), t2);
+}
+
+fn g_resolve_border(pos: i32, len: u32, mode: u32) -> u32 {
+    if (len <= 1u) {
+        return 0u;
+    }
+    if (pos >= 0 && u32(pos) < len) {
+        return u32(pos);
+    }
+    if (mode != 2u) {
+        // Clamp (and Zero uses Clamp for in-domain outer filter taps).
+        return select(len - 1u, 0u, pos < 0);
+    }
+    // Reflect: period = 2 * (len - 1).
+    let two_p = (len - 1u) * 2u;
+    var idx = 0u;
+    if (pos >= 0) {
+        idx = u32(pos) % two_p;
+    } else {
+        let mag = u32(-(pos + 1)) + 1u;
+        let rem = mag % two_p;
+        idx = select(two_p - rem, 0u, rem == 0u);
+    }
+    if (idx >= len) {
+        idx = two_p - idx;
+    }
+    return idx;
+}
+
+fn g_catmull_rom(x: f32) -> f32 {
+    let ax = abs(x);
+    if (ax < 1.0) {
+        return (1.5 * ax - 2.5) * ax * ax + 1.0;
+    }
+    if (ax < 2.0) {
+        return ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0;
+    }
+    return 0.0;
+}
+
+fn g_sinc(x: f32) -> f32 {
+    let ax = abs(x);
+    let px = GEOM_PI * x;
+    if (ax < 1.0e-4) {
+        return 1.0 - (px * px) * (1.0 / 6.0);
+    }
+    return sin(px) / px;
+}
+
+fn g_lanczos3(x: f32) -> f32 {
+    if (abs(x) < 3.0) {
+        return g_sinc(x) * g_sinc(x * (1.0 / 3.0));
+    }
+    return 0.0;
+}
+
+struct GeomTaps {
+    count: u32,
+    idx: array<u32, 6>,
+    wt: array<f32, 6>,
+}
+
+fn g_build_taps(coord_in: vec2<f32>, len: u32, flt: u32, tap_border: u32) -> GeomTaps {
+    var out: GeomTaps;
+    out.count = 0u;
+    out.idx = array<u32, 6>(0u, 0u, 0u, 0u, 0u, 0u);
+    out.wt = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    var c = coord_in;
+    if (len <= 1u || !g_is_finite(c.x)) {
+        c = vec2<f32>(0.0, 0.0);
+    } else if (tap_border != 2u) {
+        let lo = vec2<f32>(-4.0, 0.0);
+        let hi = vec2<f32>(f32(len) + 3.0, 0.0);
+        if (ds_lt(c, lo)) {
+            c = lo;
+        } else if (ds_gt(c, hi)) {
+            c = hi;
+        }
+    } else if (abs(c.x) > 1.0e9) {
+        let period = vec2<f32>(2.0 * f32(len - 1u), 0.0);
+        let q = floor(c.x / period.x);
+        var wrapped = ds_sub(c, ds_mul_f(period, q));
+        if (ds_lt(wrapped, vec2<f32>(0.0, 0.0))) {
+            wrapped = ds_add(wrapped, period);
+        }
+        if (g_is_finite(wrapped.x)) {
+            c = wrapped;
+        } else {
+            c = vec2<f32>(0.0, 0.0);
+        }
+    }
+
+    var bf = floor(c.x);
+    var f = ds_pin(c.x - bf) + c.y;
+    if (f < 0.0) {
+        bf = bf - 1.0;
+        f = f + 1.0;
+    } else if (f >= 1.0) {
+        bf = bf + 1.0;
+        f = f - 1.0;
+    }
+    let base = i32(clamp(bf, -1073741824.0, 1073741824.0));
+    let frac = clamp(f, 0.0, 1.0);
+
+    var count = 2u;
+    var start_off = 0;
+    if (flt == 0u) {
+        out.wt[0] = 1.0 - frac;
+        out.wt[1] = frac;
+    } else if (flt == 1u) {
+        count = 4u;
+        start_off = -1;
+        for (var k = 0u; k < 4u; k = k + 1u) {
+            out.wt[k] = g_catmull_rom(frac - f32(i32(k) - 1));
+        }
+    } else {
+        count = 6u;
+        start_off = -2;
+        for (var k = 0u; k < 6u; k = k + 1u) {
+            out.wt[k] = g_lanczos3(frac - f32(i32(k) - 2));
+        }
+    }
+
+    var sum = 0.0;
+    for (var k = 0u; k < count; k = k + 1u) {
+        out.idx[k] = g_resolve_border(base + start_off + i32(k), len, tap_border);
+        sum = sum + out.wt[k];
+    }
+    if (g_is_finite(sum) && abs(sum) > 1.0e-12) {
+        let inv = 1.0 / sum;
+        for (var k = 0u; k < count; k = k + 1u) {
+            out.wt[k] = out.wt[k] * inv;
+        }
+        out.count = count;
+    } else {
+        out.wt[0] = 1.0;
+        out.idx[0] = g_resolve_border(base, len, tap_border);
+        out.count = 1u;
+    }
+    return out;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn geometry_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ox = gid.x + params.wg_offset.x;
+    let oy = gid.y + params.wg_offset.y;
+    let dst_w = params.dims.z;
+    let dst_h = params.dims.w;
+    if (ox >= dst_w || oy >= dst_h) {
+        return;
+    }
+    let sw = params.dims.x;
+    let sh = params.dims.y;
+    let out_idx = oy * dst_w + ox;
+    if (sw == 0u || sh == 0u) {
+        dst_rgba[out_idx] = vec4<f32>(0.0);
+        return;
+    }
+    let cx = params.wg_offset.z + ox;
+    let cy = params.wg_offset.w + oy;
+    let flags = params.cfg.z;
+
+    if ((flags & GEOM_FLAG_IDENTITY_COPY) != 0u) {
+        dst_rgba[out_idx] = src_rgba[cy * sw + cx];
+        return;
+    }
+
+    let dx = ds_from_u32_plus_half(cx);
+    let dy = ds_from_u32_plus_half(cy);
+    var ux = dx;
+    var uy = dy;
+    if ((flags & GEOM_FLAG_IS_IDENTITY) == 0u) {
+        let vx = ds_dot_row(params.m_hi_0, params.m_lo_0, dx, dy);
+        let vy = ds_dot_row(params.m_hi_1, params.m_lo_1, dx, dy);
+        let vw = ds_dot_row(params.m_hi_2, params.m_lo_2, dx, dy);
+        if (!g_is_finite(vw.x) || !ds_gt(vw, vec2<f32>(GEOM_MIN_W, 0.0))) {
+            dst_rgba[out_idx] = vec4<f32>(0.0);
+            return;
+        }
+        ux = ds_div(vx, vw);
+        uy = ds_div(vy, vw);
+        if (!g_is_finite(ux.x) || !g_is_finite(uy.x)) {
+            dst_rgba[out_idx] = vec4<f32>(0.0);
+            return;
+        }
+    }
+
+    var px = ux;
+    var py = uy;
+    if ((flags & GEOM_FLAG_HAS_DISTORTION) != 0u) {
+        let dcx = vec2<f32>(params.dist_hi.x, params.dist_lo.x);
+        let dcy = vec2<f32>(params.dist_hi.y, params.dist_lo.y);
+        let rx = ds_sub(ux, dcx);
+        let ry = ds_sub(uy, dcy);
+        let inv_rn2 = vec2<f32>(params.m_hi_2.w, params.m_lo_2.w);
+        let r2 = ds_mul(ds_add(ds_mul(rx, rx), ds_mul(ry, ry)), inv_rn2);
+        if (!g_is_finite(r2.x)) {
+            dst_rgba[out_idx] = vec4<f32>(0.0);
+            return;
+        }
+        if ((flags & GEOM_FLAG_HAS_MAX_R2) != 0u) {
+            let max_r2 = vec2<f32>(params.dist_hi.z, params.dist_lo.z);
+            if (!ds_lt(r2, max_r2)) {
+                dst_rgba[out_idx] = vec4<f32>(0.0);
+                return;
+            }
+        }
+        let k1 = vec2<f32>(params.m_hi_0.w, params.m_lo_0.w);
+        let k2 = vec2<f32>(params.m_hi_1.w, params.m_lo_1.w);
+        let rad = ds_add(vec2<f32>(1.0, 0.0), ds_mul(r2, ds_add(k1, ds_mul(r2, k2))));
+        if (!g_is_finite(rad.x) || !ds_gt(rad, vec2<f32>(0.0, 0.0))) {
+            dst_rgba[out_idx] = vec4<f32>(0.0);
+            return;
+        }
+        px = ds_add(dcx, ds_mul(rx, rad));
+        py = ds_add(dcy, ds_mul(ry, rad));
+        if (!g_is_finite(px.x) || !g_is_finite(py.x)) {
+            dst_rgba[out_idx] = vec4<f32>(0.0);
+            return;
+        }
+    }
+
+    let half_ds = vec2<f32>(0.5, 0.0);
+    let sx = ds_sub(px, half_ds);
+    let sy = ds_sub(py, half_ds);
+    if (!g_is_finite(sx.x) || !g_is_finite(sy.x)) {
+        dst_rgba[out_idx] = vec4<f32>(0.0);
+        return;
+    }
+
+    let border = params.cfg.y;
+    var tap_border = border;
+    if (border == 0u) {
+        let zero = vec2<f32>(0.0, 0.0);
+        let max_x = ds_two_sum(f32((sw - 1u) & 0xffff0000u), f32((sw - 1u) & 0x0000ffffu));
+        let max_y = ds_two_sum(f32((sh - 1u) & 0xffff0000u), f32((sh - 1u) & 0x0000ffffu));
+        if (ds_lt(sx, zero) || ds_lt(sy, zero) || ds_gt(sx, max_x) || ds_gt(sy, max_y)) {
+            dst_rgba[out_idx] = vec4<f32>(0.0);
+            return;
+        }
+        tap_border = 1u;
+    }
+
+    let flt = params.cfg.x;
+    var tx = g_build_taps(sx, sw, flt, tap_border);
+    var ty = g_build_taps(sy, sh, flt, tap_border);
+
+    var acc = vec4<f32>(0.0);
+    for (var j = 0u; j < ty.count; j = j + 1u) {
+        let wy = ty.wt[j];
+        if (wy == 0.0) {
+            continue;
+        }
+        let row = ty.idx[j] * sw;
+        var r_acc = vec4<f32>(0.0);
+        for (var i = 0u; i < tx.count; i = i + 1u) {
+            let wx = tx.wt[i];
+            if (wx == 0.0) {
+                continue;
+            }
+            let p = src_rgba[row + tx.idx[i]];
+            r_acc = r_acc + wx * vec4<f32>(
+                g_finite_or_zero(p.x),
+                g_finite_or_zero(p.y),
+                g_finite_or_zero(p.z),
+                g_finite_or_zero(p.w),
+            );
+        }
+        acc = acc + wy * r_acc;
+    }
+
+    let a_out = select(0.0, clamp(acc.w, 0.0, 1.0), g_is_finite(acc.w));
+    dst_rgba[out_idx] = vec4<f32>(
+        g_clamp_finite(acc.x),
+        g_clamp_finite(acc.y),
+        g_clamp_finite(acc.z),
+        a_out,
+    );
+}
+"#;
+
+/// GPU-resident display/swapchain packing compute shader (`0 B` `var<workgroup>`),
+/// converting linear sRGB `RgbaF32` storage pixels into a 256-byte-row-aligned
+/// `Bgra8UnormSrgb` (4 B/px, IEC 61966-2-1 sRGB OETF) or `Rgba16Float` (8 B/px,
+/// extended-range linear HDR/EDR via exact IEEE-754 RTNE `d_f32_to_f16_bits`) staging buffer ready for
+/// zero-readback `copy_buffer_to_texture` (requiring zero optional WebGPU
+/// storage-texture features, since `Bgra8UnormSrgb` is not storage-writeable).
+///
+/// Supports optional linear sRGB (D65) -> Display P3 (SMPTE EG 432-1, D65)
+/// gamut conversion, linear-light alpha premultiplication, and finite `f16`
+/// HDR headroom clamping.
+pub const DISPLAY_EXPORT_WGSL: &str = r#"
+const DISP_FLAG_RGBA16F: u32 = 1u;
+const DISP_FLAG_DISPLAY_P3: u32 = 2u;
+const DISP_FLAG_PREMULTIPLY: u32 = 4u;
+const DISP_FLAG_HAS_MAX_HDR: u32 = 8u;
+const DISP_F16_MAX: f32 = 65504.0;
+
+struct DisplayExportParams {
+    // x = width, y = height, z = words_per_row (multiple of 64), w = flags
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = 0, w = 0
+    wg_offset: vec4<u32>,
+    // x = max_hdr_value, yzw = unused
+    opts: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: DisplayExportParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_words: array<u32>;
+
+fn d_finite_or_zero(x: f32) -> f32 {
+    let ok = (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+    return select(0.0, x, ok);
+}
+
+fn d_linear_to_srgb_u8(x: f32) -> u32 {
+    let c = clamp(x, 0.0, 1.0);
+    var s = 0.0;
+    if (c <= 0.0031308) {
+        s = c * 12.92;
+    } else {
+        s = min(1.055 * pow(c, 1.0 / 2.4) - 0.055, 1.0);
+    }
+    return u32(clamp(floor(s * 255.0 + 0.5), 0.0, 255.0));
+}
+
+// Exact IEEE-754 binary32 -> binary16 round-to-nearest-even (finite inputs
+// saturated to +-65504.0), avoiding optional SHADER_FLOAT16_IN_FLOAT32 so
+// `display_export` validates under `Capabilities::empty()`.
+fn d_f32_to_f16_bits(x: f32) -> u32 {
+    let bits = bitcast<u32>(x);
+    let sign = (bits >> 16u) & 0x8000u;
+    let abs_b = bits & 0x7fffffffu;
+    if (abs_b >= 0x477fe000u) {
+        return sign | 0x7bffu;
+    }
+    let exp = abs_b >> 23u;
+    let mant = abs_b & 0x007fffffu;
+    if (exp >= 113u) {
+        let h_exp = exp - 112u;
+        let round_bit = (mant >> 13u) & 1u;
+        let rounded = (mant + 0x00000fffu + round_bit) >> 13u;
+        return sign | ((h_exp << 10u) + rounded);
+    }
+    if (exp >= 102u) {
+        let sig = mant | 0x00800000u;
+        let shift = 126u - exp;
+        let q = sig >> shift;
+        let mid = 1u << (shift - 1u);
+        let rem = sig & ((1u << shift) - 1u);
+        let inc = select(0u, 1u, (rem > mid) || ((rem == mid) && ((q & 1u) != 0u)));
+        return sign | (q + inc);
+    }
+    return sign;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn display_export(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    let w = params.dims.x;
+    let h = params.dims.y;
+    if (x >= w || y >= h) {
+        return;
+    }
+    let flags = params.dims.w;
+    let px = src_rgba[y * w + x];
+    var rgb = vec3<f32>(
+        d_finite_or_zero(px.x),
+        d_finite_or_zero(px.y),
+        d_finite_or_zero(px.z),
+    );
+    let a = clamp(d_finite_or_zero(px.w), 0.0, 1.0);
+
+    if ((flags & DISP_FLAG_DISPLAY_P3) != 0u) {
+        // Exact IEC 61966-2-1 sRGB (D65) -> SMPTE EG 432-1 Display P3 (D65).
+        rgb = vec3<f32>(
+            0.8224619687 * rgb.x + 0.1775380313 * rgb.y,
+            0.0331941989 * rgb.x + 0.9668058011 * rgb.y,
+            0.0170826307 * rgb.x + 0.0723974407 * rgb.y + 0.9105199286 * rgb.z,
+        );
+    }
+
+    let premul = (flags & DISP_FLAG_PREMULTIPLY) != 0u;
+    let row_base = y * params.dims.z;
+    if ((flags & DISP_FLAG_RGBA16F) != 0u) {
+        let hi = select(
+            DISP_F16_MAX,
+            min(params.opts.x, DISP_F16_MAX),
+            (flags & DISP_FLAG_HAS_MAX_HDR) != 0u,
+        );
+        rgb = clamp(rgb, vec3<f32>(-DISP_F16_MAX), vec3<f32>(hi));
+        if (premul) {
+            rgb = rgb * a;
+        }
+        let dst = row_base + x * 2u;
+        dst_words[dst] = d_f32_to_f16_bits(rgb.x) | (d_f32_to_f16_bits(rgb.y) << 16u);
+        dst_words[dst + 1u] = d_f32_to_f16_bits(rgb.z) | (d_f32_to_f16_bits(a) << 16u);
+        return;
+    }
+
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (premul) {
+        rgb = rgb * a;
+    }
+    let ru = d_linear_to_srgb_u8(rgb.x);
+    let gu = d_linear_to_srgb_u8(rgb.y);
+    let bu = d_linear_to_srgb_u8(rgb.z);
+    let au = u32(clamp(floor(a * 255.0 + 0.5), 0.0, 255.0));
+    dst_words[row_base + x] = bu | (gu << 8u) | (ru << 16u) | (au << 24u);
+}
+"#;
+
 /// Static metadata for a built-in WGSL compute shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderDescriptor {
@@ -8328,6 +9691,30 @@ pub const ALL_SHADERS: &[ShaderDescriptor] = &[
         name: "sharpen_mega",
         entry_point: "sharpen_mega",
         source: SHARPEN_MEGA_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "style_pointwise",
+        entry_point: "style_pointwise",
+        source: STYLE_POINTWISE_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "style_spatial",
+        entry_point: "style_spatial",
+        source: STYLE_SPATIAL_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "geometry_warp",
+        entry_point: "geometry_warp",
+        source: GEOMETRY_WARP_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "display_export",
+        entry_point: "display_export",
+        source: DISPLAY_EXPORT_WGSL,
         workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
     },
 ];
@@ -8556,7 +9943,7 @@ mod tests {
 
     #[test]
     fn every_builtin_wgsl_shader_passes_strict_naga_validation() {
-        let expected: [(&str, usize, bool); 34] = [
+        let expected: [(&str, usize, bool); 38] = [
             ("rgba_u8_to_f32", 3, false),
             ("opchain", 3, false),
             ("masked_lerp_rgba_f32", 7, false),
@@ -8591,6 +9978,10 @@ mod tests {
             ("sharpen", 5, true),
             ("rgba_mega", 4, false),
             ("sharpen_mega", 5, true),
+            ("style_pointwise", 4, false),
+            ("style_spatial", 5, false),
+            ("geometry_warp", 3, false),
+            ("display_export", 3, false),
         ];
         assert_eq!(ALL_SHADERS.len(), expected.len());
 
@@ -8657,6 +10048,24 @@ mod tests {
         let tuned_mega = specialize_pointwise_workgroup("rgba_mega", RGBA_MEGA_WGSL, [32, 16])
             .expect("rgba_mega specializes cleanly for Apple [32, 16]");
         assert!(tuned_mega.contains("@compute @workgroup_size(32, 16, 1)"));
+        for (name, src, wg) in [
+            ("style_pointwise", STYLE_POINTWISE_WGSL, [32, 16]),
+            ("style_pointwise", STYLE_POINTWISE_WGSL, [8, 8]),
+            ("style_spatial", STYLE_SPATIAL_WGSL, [32, 8]),
+            ("style_spatial", STYLE_SPATIAL_WGSL, [32, 16]),
+            ("style_spatial", STYLE_SPATIAL_WGSL, [8, 8]),
+            ("geometry_warp", GEOMETRY_WARP_WGSL, [16, 16]),
+            ("geometry_warp", GEOMETRY_WARP_WGSL, [8, 8]),
+            ("display_export", DISPLAY_EXPORT_WGSL, [32, 16]),
+            ("display_export", DISPLAY_EXPORT_WGSL, [8, 8]),
+        ] {
+            let tuned = specialize_pointwise_workgroup(name, src, wg)
+                .unwrap_or_else(|e| panic!("{name} [{}, {}]: {e}", wg[0], wg[1]));
+            assert!(tuned.contains(&format!(
+                "@compute @workgroup_size({}, {}, 1)",
+                wg[0], wg[1]
+            )));
+        }
     }
 
     #[test]
@@ -8788,5 +10197,94 @@ mod tests {
         assert!(validate_wgsl("vertex_only", vertex_only).is_err());
         // Empty module with zero entry points rejected
         assert!(validate_wgsl("empty", "const X: u32 = 1u;").is_err());
+    }
+
+    #[test]
+    fn style_geom_display_specialized_workgroups_translate_to_metal_msl_families() {
+        use naga::back::msl::{
+            BindTarget, BindingMap, EntryPointResourceMap, EntryPointResources, Options,
+            PipelineOptions, write_string,
+        };
+
+        let cases = [
+            (
+                "style_pointwise",
+                STYLE_POINTWISE_WGSL,
+                &[[8, 8], [16, 16], [32, 16]][..],
+            ),
+            (
+                "style_spatial",
+                STYLE_SPATIAL_WGSL,
+                &[[8, 8], [16, 16], [32, 8], [32, 16]][..],
+            ),
+            ("geometry_warp", GEOMETRY_WARP_WGSL, &[[8, 8], [16, 16]][..]),
+            (
+                "display_export",
+                DISPLAY_EXPORT_WGSL,
+                &[[8, 8], [16, 16], [32, 16]][..],
+            ),
+        ];
+        // Apple7 (2.3), Apple8 (3.0), Apple9 (3.1), Apple10 (3.2).
+        for &(name, src, wgs) in &cases {
+            for &wg in wgs {
+                let spec = specialize_pointwise_workgroup(name, src, wg)
+                    .unwrap_or_else(|e| panic!("{name} {wg:?} specialize failed: {e}"));
+                let module = wgsl::parse_str(&spec).unwrap();
+                let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+                let info = validator.validate(&module).unwrap();
+                assert_eq!(module.entry_points[0].workgroup_size, [wg[0], wg[1], 1]);
+                let mut resources = BindingMap::default();
+                for (_, gv) in module.global_variables.iter() {
+                    if let Some(rb) = gv.binding {
+                        let mutable = matches!(
+                            gv.space,
+                            naga::AddressSpace::Storage { access }
+                                if access.contains(naga::StorageAccess::STORE)
+                        );
+                        resources.insert(
+                            rb,
+                            BindTarget {
+                                buffer: Some(u8::try_from(rb.binding).unwrap()),
+                                mutable,
+                                ..BindTarget::default()
+                            },
+                        );
+                    }
+                }
+                let mut per_entry_point_map = EntryPointResourceMap::default();
+                per_entry_point_map.insert(
+                    name.to_string(),
+                    EntryPointResources {
+                        resources,
+                        immediates_buffer: None,
+                        sizes_buffer: Some(30),
+                    },
+                );
+                for lang_version in [(2, 3), (3, 0), (3, 1), (3, 2)] {
+                    let options = Options {
+                        lang_version,
+                        per_entry_point_map: per_entry_point_map.clone(),
+                        fake_missing_bindings: false,
+                        zero_initialize_workgroup_memory: true,
+                        force_loop_bounding: true,
+                        ..Options::default()
+                    };
+                    let pipeline_options = PipelineOptions {
+                        entry_point: Some((naga::ShaderStage::Compute, name.to_string())),
+                        ..PipelineOptions::default()
+                    };
+                    let (msl, tr) = write_string(&module, &info, &options, &pipeline_options)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "{name} {wg:?} MSL {}.{} failed: {e}",
+                                lang_version.0, lang_version.1
+                            )
+                        });
+                    assert!(msl.contains("kernel void "));
+                    assert_eq!(tr.entry_point_names.len(), 1);
+                    assert!(tr.entry_point_names[0].is_ok());
+                }
+            }
+        }
     }
 }

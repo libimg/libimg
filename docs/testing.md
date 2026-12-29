@@ -129,7 +129,7 @@ Each format family is isolated in its own feature-gated integration test binary:
   regression tests
 - `m21_w3_parity_burst_and_primitives.rs` — CPU↔GPU parity & zero-seam 2D
   tiling for `XTransDirectional`/`XTransMarkesteijn`, full Adobe `DCP`, and
-  sub-pixel Burst HDR (now 34 built-in + 4 direct WGSL shaders with M24 W2), plus
+  sub-pixel Burst HDR (now 38 built-in + 4 direct WGSL shaders with M25 W2), plus
   `extract_raw_preview` (optional `LIBIMG_RAW37_DIR`), `HeaderRing`/`MultiSink`,
   and `XmpDocument` ↔ `crs:` round-trips
 - `m21_w4_ultrahdr_dwa_and_mudroom.rs` — OpenEXR `DWAA`/`DWAB` encode/decode
@@ -205,6 +205,16 @@ Each format family is isolated in its own feature-gated integration test binary:
   `RGBA_F16` ZIP/RLE/ZIPS/PIZ unpack) and AVIF/AV1 10-bit & 12-bit (native
   10-bit odd dims + optional `ffmpeg` `libaom-av1` 10/12-bit CDEF/LR/QM)
   `safe == SIMD` bit-exact determinism
+- `m25_w2_wgpu_style_geom_metal.rs` — GPU-resident `StyleProfile` Stages 2–6
+  (`style_pointwise` & `style_spatial`, under `--features wgpu`) and single-pass
+  `GeometryTransform` (`geometry_warp`) CPU↔GPU parity (`<= 1e-4`), `0.000e0`
+  tile-seam error across `GpuTilePlan` (final compact-ROI & non-final),
+  end-to-end `RAW -> StyleProfile -> Geometry` (`develop_raw_with_style_wgpu`,
+  `GpuGraphWorkspace` Bayer/resident/tiled warm reuse & retune invalidation),
+  zero-readback `Bgra8UnormSrgb` / `Rgba16Float` (sRGB & Display P3, EDR clamp,
+  IEEE-754 RTNE subnormals) display texture export, exact `ResourceBudget` &
+  fail-closed validation, and `MetalGpuFamily` (`Apple7`–`Apple10`) /
+  `GpuDispatchProfile` HAL↔`GpuTuning` parity
 
 ### `crates/libimg-bench/tests/`
 

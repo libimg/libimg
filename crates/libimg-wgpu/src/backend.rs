@@ -19,15 +19,16 @@ use libimg_ops::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use libimg_ops::{
-    ClutInterpolation, CubeLut, CubeLutKind, LutApplyOptions, LutColorSpace, OutputSharpenOptions,
-    SOFTPROOF_PROGRAM_VERSION, SoftProofProgram, SoftProofReport, SoftProofTransform,
+    ClutInterpolation, CropRect, CubeLut, CubeLutKind, GeometryTransform, LutApplyOptions,
+    LutColorSpace, OutputSharpenOptions, SOFTPROOF_PROGRAM_VERSION, SoftProofProgram,
+    SoftProofReport, SoftProofTransform,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::shaders::{
     BAYER_AMAZE_WGSL, BAYER_DEMOSAIC_WGSL, BAYER_RCD_WGSL, BURST_ALIGN_WGSL, BURST_MERGE_WGSL,
     CFA_DENOISE_WGSL, CONVOLVE_H_DIRECT_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_DIRECT_WGSL,
-    CONVOLVE_V_WGSL, DCP_TRANSFORM_WGSL, DEFRINGE_WGSL, GUIDED_HIGHLIGHT_WGSL,
+    CONVOLVE_V_WGSL, DCP_TRANSFORM_WGSL, DEFRINGE_WGSL, DISPLAY_EXPORT_WGSL, GUIDED_HIGHLIGHT_WGSL,
     HIGHLIGHT_RECOVER_WGSL, HOT_PIXEL_WGSL, LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL,
     LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL, MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL,
     OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL, RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL,
@@ -37,7 +38,22 @@ use crate::shaders::{
     validate_all_shaders, validate_software_shaders,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::shaders::{CUBE_LUT_WGSL, ICC_SOFTPROOF_WGSL};
+use crate::shaders::{
+    CUBE_LUT_WGSL, GEOMETRY_WARP_WGSL, ICC_SOFTPROOF_WGSL, STYLE_POINTWISE_WGSL, STYLE_SPATIAL_WGSL,
+};
+
+mod style_geom;
+#[cfg(not(target_arch = "wasm32"))]
+pub use style_geom::GpuStyleProfileParams;
+#[cfg(not(target_arch = "wasm32"))]
+use style_geom::{
+    CachedStyleBuf, GEOMETRY_UNIFORM_BYTES, PreparedStyleProfile, STYLE_PW_UNIFORM_BYTES,
+    STYLE_SP_UNIFORM_BYTES, StylePrepCtx, crop_rect_transform, plan_gpu_geometry,
+};
+pub use style_geom::{
+    GpuDisplayColorSpace, GpuDisplayExportOptions, GpuDisplayFormat, GpuTextureHandle,
+    MAX_GPU_DISPLAY_F16_VALUE,
+};
 
 static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -411,6 +427,204 @@ impl GpuTuning {
         align_up_pow2(target, self.staging_alignment_bytes)
     }
 
+    /// Derive [`GpuTuning`] for an Apple Silicon / unified-memory Metal adapter
+    /// annotated with whether hardware dynamic register/threadgroup caching is
+    /// available (e.g. `Apple9`/`Apple10` on M3+) and optional total unified
+    /// memory pool size in bytes (matching `libimg-hal`'s `derive_gpu_tuning`
+    /// and `GpuBufferPlan` 1:1).
+    #[must_use]
+    pub fn for_apple_silicon(
+        info: &GpuAdapterInfo,
+        dynamic_caching: bool,
+        unified_memory_bytes: Option<u64>,
+    ) -> Self {
+        const MIB: u64 = 1024 * 1024;
+        if info.memory_architecture != GpuMemoryArchitecture::Unified {
+            return Self::for_adapter(info);
+        }
+        let pref_wg = if info.is_apple_gpu && dynamic_caching {
+            [32, 16]
+        } else {
+            [16, 16]
+        };
+        let workgroup_2d = clamp_wg_2d(
+            pref_wg,
+            info.max_workgroup_size,
+            info.max_workgroup_invocations,
+        );
+        let storage_cap = if dynamic_caching {
+            32_768
+        } else {
+            MAX_WORKGROUP_STORAGE_BYTES
+        };
+        let align = if info.is_apple_gpu {
+            16_384u64
+        } else {
+            4_096u64
+        };
+        let (mode, base_ring) = if info.supports_mappable_primary_buffers {
+            (
+                GpuStagingMode::ZeroCopy,
+                if dynamic_caching { 4 * MIB } else { 2 * MIB },
+            )
+        } else {
+            (GpuStagingMode::Staged, 16 * MIB)
+        };
+        let memory_budget_bytes = unified_memory_bytes
+            .filter(|&b| b > 0)
+            .map(|m| m / 2)
+            .filter(|&b| b > 0);
+        let max_buf = (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes);
+        let single_buf_cap = match (memory_budget_bytes, max_buf) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let staging_ring_bytes = match single_buf_cap {
+            Some(cap) => {
+                let raw = base_ring.min((cap / 4).max(COPY_ALIGN));
+                if raw >= align {
+                    (raw / align) * align
+                } else {
+                    (raw / COPY_ALIGN).max(1) * COPY_ALIGN
+                }
+            }
+            None => base_ring,
+        };
+        Self {
+            workgroup_2d,
+            workgroup_storage_budget_bytes: info.max_workgroup_storage_bytes.clamp(1, storage_cap),
+            tile_edge: 128,
+            staging_mode: mode,
+            staging_ring_bytes,
+            staging_alignment_bytes: align,
+            memory_budget_bytes,
+        }
+    }
+
+    /// True when `info` is a unified-memory GPU and this tuning selects a
+    /// dynamic-caching threadgroup memory budget (`> 16 KiB`, e.g. Metal Apple9+).
+    #[inline]
+    #[must_use]
+    pub const fn is_unified_dynamic(&self, info: &GpuAdapterInfo) -> bool {
+        matches!(info.memory_architecture, GpuMemoryArchitecture::Unified)
+            && self.workgroup_storage_budget_bytes > MAX_WORKGROUP_STORAGE_BYTES
+    }
+
+    /// Preferred 2D threadgroup `[x, y]` for horizontal separable style/blur
+    /// passes (e.g. `[32, 8]` on 32-wide Apple Silicon SIMDgroups and
+    /// dynamic-caching tunings, `[8, 8]` on software adapters, `[16, 16]` on
+    /// discrete/static non-Apple GPUs), clamped to `info` limits.
+    #[must_use]
+    pub fn horiz_workgroup_2d(&self, info: &GpuAdapterInfo) -> [u32; 2] {
+        let dyn_hint = self.workgroup_storage_budget_bytes > MAX_WORKGROUP_STORAGE_BYTES;
+        let pref = match info.memory_architecture {
+            GpuMemoryArchitecture::Software => {
+                if dyn_hint || self.workgroup_2d[0] >= 32 {
+                    [32, 8]
+                } else {
+                    [8, 8]
+                }
+            }
+            GpuMemoryArchitecture::Unified if info.is_apple_gpu || dyn_hint => [32, 8],
+            GpuMemoryArchitecture::Unified | GpuMemoryArchitecture::Discrete => [16, 16],
+        };
+        clamp_wg_2d(
+            pref,
+            info.max_workgroup_size,
+            info.max_workgroup_invocations.min(1024),
+        )
+    }
+
+    /// Preferred square-biased 2D threadgroup `[x, y]` for 2D-gather geometry
+    /// warp shaders (isotropic `[16, 16]` on hardware GPUs and wide/dynamic
+    /// tunings, `[8, 8]` on software adapters), clamped to `info` limits.
+    #[must_use]
+    pub fn geometry_workgroup_2d(&self, info: &GpuAdapterInfo) -> [u32; 2] {
+        let dyn_hint = self.workgroup_storage_budget_bytes > MAX_WORKGROUP_STORAGE_BYTES;
+        let pref = match info.memory_architecture {
+            GpuMemoryArchitecture::Software => {
+                if dyn_hint || self.workgroup_2d[0] >= 32 {
+                    [16, 16]
+                } else {
+                    [8, 8]
+                }
+            }
+            GpuMemoryArchitecture::Unified | GpuMemoryArchitecture::Discrete => [16, 16],
+        };
+        let pw_inv = self.workgroup_2d[0]
+            .saturating_mul(self.workgroup_2d[1])
+            .max(1);
+        clamp_wg_2d(
+            pref,
+            info.max_workgroup_size,
+            info.max_workgroup_invocations.min(1024).min(pw_inv.max(64)),
+        )
+    }
+
+    /// Derive a 2D-tiled [`GpuTileConfig`] matching `libimg-hal`'s
+    /// `GpuBufferPlan::tile_sizing_2d` (64 B/px nominal footprint, zero halo).
+    #[must_use]
+    pub fn recommended_tile_config(
+        &self,
+        info: &GpuAdapterInfo,
+        max_texture_dim_2d: Option<u32>,
+    ) -> GpuTileConfig {
+        self.recommended_tile_config_for_halo(info, 0, 64, max_texture_dim_2d)
+    }
+
+    /// Derive a halo- and footprint-aware 2D-tiled [`GpuTileConfig`] matching
+    /// `libimg-hal`'s `GpuBufferPlan::tile_sizing_for_halo`.
+    #[must_use]
+    pub fn recommended_tile_config_for_halo(
+        &self,
+        info: &GpuAdapterInfo,
+        halo: u32,
+        bytes_per_px: u64,
+        max_texture_dim_2d: Option<u32>,
+    ) -> GpuTileConfig {
+        let base_edge = match info.memory_architecture {
+            GpuMemoryArchitecture::Software => self.tile_edge.saturating_mul(16).clamp(256, 1024),
+            GpuMemoryArchitecture::Unified if self.is_unified_dynamic(info) => {
+                self.tile_edge.saturating_mul(12).clamp(1024, 3072)
+            }
+            GpuMemoryArchitecture::Discrete | GpuMemoryArchitecture::Unified => {
+                self.tile_edge.saturating_mul(16).clamp(512, 2048)
+            }
+        };
+        let tex_cap = max_texture_dim_2d.filter(|&d| d > 0);
+        let mut padded_cap = tex_cap.unwrap_or(u32::MAX);
+        if info.max_buffer_bytes > 0 {
+            let max_px = (info.max_buffer_bytes / 16).max(1);
+            let sq = u32::try_from(max_px.isqrt()).unwrap_or(u32::MAX).max(1);
+            padded_cap = padded_cap.min(sq);
+        }
+        let bpp = bytes_per_px.max(16);
+        let vram_cap = self.memory_budget_bytes.filter(|&b| b > 0);
+        if let Some(cap) = vram_cap {
+            let max_px = (cap / bpp).max(1);
+            let sq = u32::try_from(max_px.isqrt()).unwrap_or(u32::MAX).max(1);
+            padded_cap = padded_cap.min(sq);
+        }
+        let inner_cap = padded_cap.saturating_sub(halo.saturating_mul(2)).max(1);
+        let mut edge = base_edge.min(inner_cap);
+        let wg = clamp_wg_2d(
+            self.workgroup_2d,
+            info.max_workgroup_size,
+            info.max_workgroup_invocations,
+        );
+        let align = wg[0].max(wg[1]).max(1);
+        if edge >= align {
+            edge = (edge / align) * align;
+        }
+        GpuTileConfig {
+            max_tile_edge: Some(edge.max(1)),
+            max_padded_edge: tex_cap,
+            max_tile_vram_bytes: vram_cap,
+        }
+    }
+
     fn clamp_workgroup_to_limits(&self, limits: &wgpu::Limits) -> [u32; 2] {
         clamp_wg_2d(
             self.workgroup_2d,
@@ -420,6 +634,18 @@ impl GpuTuning {
                 limits.max_compute_workgroup_size_z,
             ],
             limits.max_compute_invocations_per_workgroup,
+        )
+    }
+
+    fn clamp_wg_to_limits(wg: [u32; 2], limits: &wgpu::Limits) -> [u32; 2] {
+        clamp_wg_2d(
+            wg,
+            [
+                limits.max_compute_workgroup_size_x,
+                limits.max_compute_workgroup_size_y,
+                limits.max_compute_workgroup_size_z,
+            ],
+            limits.max_compute_invocations_per_workgroup.min(1024),
         )
     }
 }
@@ -2123,8 +2349,19 @@ pub struct WgpuBackend {
     mappable_primary_buffers_enabled: bool,
     tuning: GpuTuning,
     pointwise_wg: [u32; 2],
+    horiz_wg: [u32; 2],
+    geometry_wg: [u32; 2],
     tonemap_wgsl: Option<String>,
     rgba_mega_wgsl: Option<String>,
+    display_export_wgsl: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    style_pointwise_wgsl: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    style_spatial_wgsl: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    style_spatial_horiz_wgsl: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    geometry_warp_wgsl: Option<String>,
     u8_to_f32: CompiledPipeline,
     opchain: CompiledPipeline,
     f32_to_u8: CompiledPipeline,
@@ -2161,6 +2398,15 @@ pub struct WgpuBackend {
     sharpen: OnceLock<CompiledPipeline>,
     rgba_mega: OnceLock<CompiledPipeline>,
     sharpen_mega: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    style_pointwise: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    style_spatial: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    style_spatial_horiz: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    geometry_warp: OnceLock<CompiledPipeline>,
+    display_export: OnceLock<CompiledPipeline>,
     queue: wgpu::Queue,
     device: wgpu::Device,
     // Must stay last (struct fields drop in declaration order) so every pipeline, queue, and
@@ -2376,8 +2622,19 @@ impl WgpuBackend {
             mappable_primary_buffers_enabled,
             tuning: GpuTuning::default(),
             pointwise_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+            horiz_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+            geometry_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
             tonemap_wgsl: None,
             rgba_mega_wgsl: None,
+            display_export_wgsl: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            style_pointwise_wgsl: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            style_spatial_wgsl: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            style_spatial_horiz_wgsl: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            geometry_warp_wgsl: None,
             u8_to_f32,
             opchain,
             f32_to_u8,
@@ -2414,6 +2671,15 @@ impl WgpuBackend {
             sharpen: OnceLock::new(),
             rgba_mega: OnceLock::new(),
             sharpen_mega: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            style_pointwise: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            style_spatial: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            style_spatial_horiz: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            geometry_warp: OnceLock::new(),
+            display_export: OnceLock::new(),
             queue,
             device,
             device_lease,
@@ -2464,15 +2730,27 @@ impl WgpuBackend {
     /// Apply validated [`GpuTuning`] (workgroup size, staging policy, and optional
     /// working-set memory budget) to this backend.
     ///
-    /// When the adapter-clamped `workgroup_2d` differs from the active pointwise
-    /// workgroup (default `[16, 16]`), `opchain` and `tonemap` are specialized and
-    /// re-validated through `naga` (with `tonemap` still compiled lazily on first use).
+    /// When the adapter-clamped `workgroup_2d` (or derived horizontal-stencil /
+    /// geometry-warp threadgroup) differs from the active workgroup (default
+    /// `[16, 16]`), the shared-memory-free kernels (`opchain`, `tonemap`,
+    /// `rgba_mega`, `style_pointwise`, `style_spatial`, `geometry_warp`, and
+    /// `display_export`) are specialized and re-validated through `naga` (with
+    /// all non-`opchain` pipelines still compiled lazily on first use).
     pub fn with_gpu_tuning(mut self, tuning: GpuTuning) -> ImgResult<Self> {
+        const DEFAULT_WG: [u32; 2] = [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D];
         tuning.validate()?;
         let pw_wg = tuning.clamp_workgroup_to_limits(&self.limits);
+        let h_wg = GpuTuning::clamp_wg_to_limits(
+            tuning.horiz_workgroup_2d(&self.adapter_info),
+            &self.limits,
+        );
+        let g_wg = GpuTuning::clamp_wg_to_limits(
+            tuning.geometry_workgroup_2d(&self.adapter_info),
+            &self.limits,
+        );
         if pw_wg != self.pointwise_wg {
             let unary_bgl = [bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)];
-            if pw_wg == [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D] {
+            if pw_wg == DEFAULT_WG {
                 self.opchain = compile_pipeline(
                     &self.device,
                     "libimg-opchain",
@@ -2482,10 +2760,24 @@ impl WgpuBackend {
                 );
                 self.tonemap_wgsl = None;
                 self.rgba_mega_wgsl = None;
+                self.display_export_wgsl = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.style_pointwise_wgsl = None;
+                    self.style_spatial_wgsl = None;
+                }
             } else {
                 let op_src = specialize_pointwise_workgroup("opchain", OPCHAIN_WGSL, pw_wg)?;
                 let tm_src = specialize_pointwise_workgroup("tonemap", TONEMAP_WGSL, pw_wg)?;
                 let mega_src = specialize_pointwise_workgroup("rgba_mega", RGBA_MEGA_WGSL, pw_wg)?;
+                let disp_src =
+                    specialize_pointwise_workgroup("display_export", DISPLAY_EXPORT_WGSL, pw_wg)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let spw_src =
+                    specialize_pointwise_workgroup("style_pointwise", STYLE_POINTWISE_WGSL, pw_wg)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let ssp_src =
+                    specialize_pointwise_workgroup("style_spatial", STYLE_SPATIAL_WGSL, pw_wg)?;
                 self.opchain = compile_pipeline(
                     &self.device,
                     "libimg-opchain-tuned",
@@ -2495,10 +2787,54 @@ impl WgpuBackend {
                 );
                 self.tonemap_wgsl = Some(tm_src);
                 self.rgba_mega_wgsl = Some(mega_src);
+                self.display_export_wgsl = Some(disp_src);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.style_pointwise_wgsl = Some(spw_src);
+                    self.style_spatial_wgsl = Some(ssp_src);
+                }
             }
             self.tonemap = OnceLock::new();
             self.rgba_mega = OnceLock::new();
+            self.display_export = OnceLock::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.style_pointwise = OnceLock::new();
+                self.style_spatial = OnceLock::new();
+            }
             self.pointwise_wg = pw_wg;
+        }
+        if h_wg != self.horiz_wg {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.style_spatial_horiz_wgsl = if h_wg == DEFAULT_WG {
+                    None
+                } else {
+                    Some(specialize_pointwise_workgroup(
+                        "style_spatial",
+                        STYLE_SPATIAL_WGSL,
+                        h_wg,
+                    )?)
+                };
+                self.style_spatial_horiz = OnceLock::new();
+            }
+            self.horiz_wg = h_wg;
+        }
+        if g_wg != self.geometry_wg {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.geometry_warp_wgsl = if g_wg == DEFAULT_WG {
+                    None
+                } else {
+                    Some(specialize_pointwise_workgroup(
+                        "geometry_warp",
+                        GEOMETRY_WARP_WGSL,
+                        g_wg,
+                    )?)
+                };
+                self.geometry_warp = OnceLock::new();
+            }
+            self.geometry_wg = g_wg;
         }
         self.tuning = tuning;
         Ok(self)
@@ -2510,11 +2846,61 @@ impl WgpuBackend {
         &self.tuning
     }
 
-    /// Return the active adapter-clamped 2D workgroup used for pointwise `opchain`
-    /// and `tonemap` dispatches.
+    /// Return the active adapter-clamped 2D workgroup used for pointwise
+    /// (`opchain`, `tonemap`, `rgba_mega`, `style_pointwise`, `display_export`)
+    /// dispatches.
     #[inline]
     pub const fn effective_pointwise_workgroup_2d(&self) -> [u32; 2] {
         self.pointwise_wg
+    }
+
+    /// Return the active adapter-clamped 2D workgroup used for horizontal
+    /// separable `style_spatial` passes (e.g. `[32, 8]` on Apple Silicon).
+    #[inline]
+    pub const fn effective_horiz_workgroup_2d(&self) -> [u32; 2] {
+        self.horiz_wg
+    }
+
+    /// Return the active adapter-clamped 2D workgroup used for 2D-gather
+    /// `geometry_warp` dispatches.
+    #[inline]
+    pub const fn effective_geometry_workgroup_2d(&self) -> [u32; 2] {
+        self.geometry_wg
+    }
+
+    /// Return the default tuning- and adapter-derived [`GpuTileConfig`] for this backend.
+    #[must_use]
+    pub fn recommended_tile_config(&self) -> GpuTileConfig {
+        self.tuning.recommended_tile_config(
+            &self.adapter_info,
+            Some(self.limits.max_texture_dimension_2d),
+        )
+    }
+
+    /// Return a halo- and footprint-aware [`GpuTileConfig`] tailored to `graph`
+    /// on a `width × height` frame using this backend's active [`GpuTuning`].
+    pub fn recommended_tile_config_for_graph(
+        &self,
+        width: u32,
+        height: u32,
+        graph: &GpuGraph,
+    ) -> ImgResult<GpuTileConfig> {
+        let halo = graph.required_halo(width, height)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_style_blur = graph
+            .ops
+            .iter()
+            .any(|op| matches!(op, GpuGraphOp::StyleProfile(p) if p.has_spatial_blur()));
+        #[cfg(target_arch = "wasm32")]
+        let has_style_blur = false;
+        // Input + ping + pong + scratch.a + scratch.b + readback = 96 B/px for spatial style.
+        let bpp = if has_style_blur { 96 } else { 64 };
+        Ok(self.tuning.recommended_tile_config_for_halo(
+            &self.adapter_info,
+            halo,
+            bpp,
+            Some(self.limits.max_texture_dimension_2d),
+        ))
     }
 
     /// Return the active adapter's negotiated `max_texture_dimension_2d` limit.
@@ -2543,6 +2929,8 @@ impl WgpuBackend {
         PlanLimits {
             max_wg_per_dim: self.limits.max_compute_workgroups_per_dimension,
             pointwise_wg: self.pointwise_wg,
+            horiz_wg: self.horiz_wg,
+            geometry_wg: self.geometry_wg,
             max_mega_bytes: self.max_storage_buffer_bytes(),
             external_guided,
         }
@@ -3121,6 +3509,110 @@ impl WgpuBackend {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn style_pointwise_pipeline(&self) -> &CompiledPipeline {
+        self.style_pointwise.get_or_init(|| {
+            let src = self
+                .style_pointwise_wgsl
+                .as_deref()
+                .unwrap_or(STYLE_POINTWISE_WGSL);
+            compile_pipeline(
+                &self.device,
+                "libimg-style-pointwise",
+                src,
+                "style_pointwise",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn style_spatial_pipeline(&self) -> &CompiledPipeline {
+        self.style_spatial.get_or_init(|| {
+            let src = self
+                .style_spatial_wgsl
+                .as_deref()
+                .unwrap_or(STYLE_SPATIAL_WGSL);
+            compile_pipeline(
+                &self.device,
+                "libimg-style-spatial",
+                src,
+                "style_spatial",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                ],
+            )
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn style_spatial_horiz_pipeline(&self) -> &CompiledPipeline {
+        if self.horiz_wg == self.pointwise_wg {
+            return self.style_spatial_pipeline();
+        }
+        self.style_spatial_horiz.get_or_init(|| {
+            let src = self
+                .style_spatial_horiz_wgsl
+                .as_deref()
+                .unwrap_or(STYLE_SPATIAL_WGSL);
+            compile_pipeline(
+                &self.device,
+                "libimg-style-spatial-horiz",
+                src,
+                "style_spatial",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                ],
+            )
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn geometry_warp_pipeline(&self) -> &CompiledPipeline {
+        self.geometry_warp.get_or_init(|| {
+            let src = self
+                .geometry_warp_wgsl
+                .as_deref()
+                .unwrap_or(GEOMETRY_WARP_WGSL);
+            compile_pipeline(
+                &self.device,
+                "libimg-geometry-warp",
+                src,
+                "geometry_warp",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    fn display_export_pipeline(&self) -> &CompiledPipeline {
+        self.display_export.get_or_init(|| {
+            let src = self
+                .display_export_wgsl
+                .as_deref()
+                .unwrap_or(DISPLAY_EXPORT_WGSL);
+            compile_pipeline(
+                &self.device,
+                "libimg-display-export",
+                src,
+                "display_export",
+                &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
     fn warm_ltm_pipelines(&self) {
         let _ = (
             self.ltm_prep_pipeline(),
@@ -3193,6 +3685,18 @@ impl WgpuBackend {
                 }
                 GpuGraphOp::Sharpen(_) => {
                     let _ = self.sharpen_pipeline();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::StyleProfile(p) => {
+                    let _ = self.style_pointwise_pipeline();
+                    if p.has_spatial_blur() {
+                        let _ = self.style_spatial_pipeline();
+                        let _ = self.style_spatial_horiz_pipeline();
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::Geometry(_) => {
+                    let _ = self.geometry_warp_pipeline();
                 }
                 GpuGraphOp::XTransDemosaic(p) => match p.algorithm {
                     GpuXTransAlgorithm::Bilinear => {
@@ -6204,6 +6708,19 @@ pub enum GpuGraphOp {
     /// Two-pass `var<workgroup>`-tiled separable Gaussian output sharpening,
     /// RGB unsharp mask, or midtone clarity (`RgbaF32 -> RgbaF32`).
     Sharpen(GpuSharpenParams),
+    /// Fused GPU-resident `StyleProfile` Stages 2–6 (`RgbaF32 -> RgbaF32`,
+    /// non-`wasm32` only): EV/WB/OKLab tonal shaping + `HighlightCompression`,
+    /// radial vignette, separable dual-radius bloom/halation, 1D `ToneCurve1D`
+    /// plus optional 1D/3D `CubeLut`, OKLab-L guided clarity & sharpen, and
+    /// deterministic luminance-keyed film grain.
+    #[cfg(not(target_arch = "wasm32"))]
+    StyleProfile(Box<GpuStyleProfileParams>),
+    /// Single-pass editorial geometry, `k1`/`k2` radial distortion, `3×3`
+    /// inverse homography/keystone/rotate/scale, optional inscribed `auto_crop`,
+    /// and `CropSpec` (`RgbaF32 -> RgbaF32`, resets `MaskedLerp` base;
+    /// non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    Geometry(Box<GeometryTransform>),
 }
 
 impl From<GpuStage> for GpuGraphOp {
@@ -6402,6 +6919,24 @@ impl GpuGraph {
         self.push(GpuGraphOp::Sharpen(params))
     }
 
+    /// Append a fused GPU-resident `StyleProfile` (Stages 2–6) stage (non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn style_profile(&mut self, params: GpuStyleProfileParams) -> &mut Self {
+        self.push(GpuGraphOp::StyleProfile(Box::new(params)))
+    }
+
+    /// Append a single-pass editorial [`GeometryTransform`] stage (non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn geometry(&mut self, transform: GeometryTransform) -> &mut Self {
+        self.push(GpuGraphOp::Geometry(Box::new(transform)))
+    }
+
+    /// Append an exact zero-resampling pixel [`CropRect`] stage (non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn crop(&mut self, rect: CropRect) -> &mut Self {
+        self.geometry(crop_rect_transform(rect))
+    }
+
     #[inline]
     pub fn ops(&self) -> &[GpuGraphOp] {
         &self.ops
@@ -6447,6 +6982,8 @@ impl GpuGraph {
             PlanLimits {
                 max_wg_per_dim,
                 pointwise_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+                horiz_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+                geometry_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
                 max_mega_bytes: MAX_MEGA_DATA_BYTES,
                 external_guided: false,
             },
@@ -6464,9 +7001,13 @@ impl GpuGraph {
         let PlanLimits {
             max_wg_per_dim,
             pointwise_wg,
+            horiz_wg,
+            geometry_wg,
             max_mega_bytes,
             external_guided,
         } = limits;
+        #[cfg(target_arch = "wasm32")]
+        let _ = (horiz_wg, geometry_wg);
         let (width, height, format) = spec;
         if self.ops.len() > MAX_GPU_GRAPH_OPS {
             return Err(ImgError::malformed_bounds(
@@ -6903,6 +7444,93 @@ impl GpuGraph {
                     )?;
                     kernel_steps += 2;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::StyleProfile(p) => {
+                    require_graph_format(idx, "StyleProfile", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    let counts = p.pass_counts();
+                    if counts.needs_scratch_a || counts.needs_scratch_b {
+                        let dst_bytes =
+                            checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?;
+                        if counts.needs_scratch_a {
+                            scratch.a = scratch.a.max(dst_bytes);
+                        }
+                        if counts.needs_scratch_b {
+                            scratch.b = scratch.b.max(dst_bytes);
+                        }
+                    }
+                    let data_bytes = p.data_bytes()?;
+                    budget.check_alloc_bytes(data_bytes)?;
+                    scratch.max_aux_storage = scratch.max_aux_storage.max(data_bytes);
+                    add_aux(&mut aux_bytes, data_bytes)?;
+                    add_aux(&mut scratch.shared_aux, data_bytes)?;
+                    let pw_u = chunk_uniform_bytes_2d_for_wg(
+                        cur_w,
+                        cur_h,
+                        max_wg_per_dim,
+                        pointwise_wg,
+                        STYLE_PW_UNIFORM_BYTES,
+                    )?;
+                    add_aux(
+                        &mut aux_bytes,
+                        pw_u.checked_mul(counts.pw_passes).ok_or_else(|| {
+                            ImgError::overflow("gpu_graph_style_pw_u", None, None)
+                        })?,
+                    )?;
+                    if counts.sp_pw_passes > 0 {
+                        let sp_u = chunk_uniform_bytes_2d_for_wg(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            pointwise_wg,
+                            STYLE_SP_UNIFORM_BYTES,
+                        )?;
+                        add_aux(
+                            &mut aux_bytes,
+                            sp_u.checked_mul(counts.sp_pw_passes).ok_or_else(|| {
+                                ImgError::overflow("gpu_graph_style_sp_u", None, None)
+                            })?,
+                        )?;
+                    }
+                    if counts.sp_h_passes > 0 {
+                        let sh_u = chunk_uniform_bytes_2d_for_wg(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            horiz_wg,
+                            STYLE_SP_UNIFORM_BYTES,
+                        )?;
+                        add_aux(
+                            &mut aux_bytes,
+                            sh_u.checked_mul(counts.sp_h_passes).ok_or_else(|| {
+                                ImgError::overflow("gpu_graph_style_sh_u", None, None)
+                            })?,
+                        )?;
+                    }
+                    kernel_steps += counts.total();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::Geometry(t) => {
+                    require_graph_format(idx, "Geometry", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    let (gplan, _) = plan_gpu_geometry(cur_w, cur_h, t, budget)?;
+                    let (dw, dh) = gplan.output_dims();
+                    let dst_bytes = gplan.output_bytes();
+                    budget.check_alloc_bytes(dst_bytes)?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d_for_wg(
+                            dw,
+                            dh,
+                            max_wg_per_dim,
+                            geometry_wg,
+                            GEOMETRY_UNIFORM_BYTES,
+                        )?,
+                    )?;
+                    max_stage_bytes = max_stage_bytes.max(dst_bytes);
+                    cur_w = dw;
+                    cur_h = dh;
+                    kernel_steps += 1;
+                }
                 GpuGraphOp::XTransDemosaic(p) => {
                     require_graph_format(idx, "XTransDemosaic", cur_fmt, GpuImageFormat::BayerF32)?;
                     p.validate()?;
@@ -7028,6 +7656,8 @@ enum UnaryKind {
     Mipmap2x2,
     BayerDemosaic,
     XTransDemosaic,
+    #[cfg(not(target_arch = "wasm32"))]
+    Geometry,
 }
 
 enum PreparedGraphOp {
@@ -7068,6 +7698,8 @@ enum PreparedGraphOp {
         h_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
         v_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    StyleProfile(Box<PreparedStyleProfile>),
     GuidedHighlight(Box<PreparedGuided>),
     Defringe(Box<PreparedDefringe>),
     SeparableConvolve {
@@ -7108,6 +7740,8 @@ impl PreparedGraphOp {
                 h_chunks, v_chunks, ..
             } => h_chunks.len() + v_chunks.len(),
             Self::FusedPointwise { chunk_uniforms, .. } => chunk_uniforms.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::StyleProfile(s) => s.pass_count(),
             Self::GuidedHighlight(g) => g.pass_count(),
             Self::Defringe(d) => d.pass_count(),
             Self::SeparableConvolve { chunk_uniforms, .. } => chunk_uniforms.len() * 2,
@@ -7121,10 +7755,12 @@ impl PreparedGraphOp {
 
     #[inline]
     const fn supports_compact_roi(&self) -> bool {
-        matches!(
-            self,
-            Self::FusedPointwise { .. } | Self::FusedSharpen { .. }
-        )
+        match self {
+            Self::FusedPointwise { .. } | Self::FusedSharpen { .. } => true,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::StyleProfile(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -9408,6 +10044,52 @@ impl WgpuBackend {
                         out_bytes: checked_rgba_f32_bytes(u64::from(dw) * u64::from(dh))?,
                     });
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::StyleProfile(params) => {
+                    let cached = cache.as_deref().and_then(|c| c.find_style(op_idx));
+                    let was_cached = cached.is_some();
+                    let (prep, entry) = self.prepare_style_op(
+                        params,
+                        StylePrepCtx {
+                            ledger,
+                            dims: (cur_w, cur_h),
+                            tctx,
+                            final_roi: roi,
+                            budget,
+                            cached,
+                        },
+                    )?;
+                    if !was_cached && let Some(ref mut c) = cache {
+                        c.styles.push((op_idx, entry));
+                    }
+                    out.push(PreparedGraphOp::StyleProfile(Box::new(prep)));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::Geometry(transform) => {
+                    let (gplan, base_u) = plan_gpu_geometry(cur_w, cur_h, transform, budget)?;
+                    let (dw, dh) = gplan.output_dims();
+                    let rect = gplan.output_rect();
+                    let chunks = self.dispatch_2d_chunks_for_wg(dw, dh, self.geometry_wg);
+                    let chunk_uniforms = self.upload_chunk_uniforms(
+                        ledger,
+                        "libimg-graph-geom-u",
+                        &chunks,
+                        budget,
+                        |ox, oy| {
+                            let mut u = base_u;
+                            write_vec4_u32(&mut u, 16, [ox, oy, rect.x, rect.y]);
+                            u
+                        },
+                    )?;
+                    cur_w = dw;
+                    cur_h = dh;
+                    out.push(PreparedGraphOp::Unary {
+                        kind: UnaryKind::Geometry,
+                        chunk_uniforms,
+                        resets_mask_base: true,
+                        out_bytes: gplan.output_bytes(),
+                    });
+                }
                 GpuGraphOp::MaskedLerp { mask } => {
                     let prep = self.prepare_mask_buffers(ledger, cur_w, cur_h, mask, budget)?;
                     out.push(PreparedGraphOp::MaskedLerp {
@@ -9485,6 +10167,10 @@ impl WgpuBackend {
                         }
                         UnaryKind::XTransDemosaic => {
                             (self.xtrans_demosaic_pipeline(), "libimg-graph-xtrans")
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        UnaryKind::Geometry => {
+                            (self.geometry_warp_pipeline(), "libimg-graph-geometry")
                         }
                     };
                     self.dispatch_unary_chunks(
@@ -9617,6 +10303,10 @@ impl WgpuBackend {
                         ts_cursor,
                     );
                     cur = dst_slot;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                PreparedGraphOp::StyleProfile(prep) => {
+                    cur = self.encode_style_op(encoder, ledger, &bufs, cur, prep, ts_cursor)?;
                 }
                 PreparedGraphOp::FusedPointwise {
                     mega_data,
@@ -10922,6 +11612,8 @@ struct CachedOpBuffers {
     cube_luts: Vec<(usize, Arc<TrackedGpuBuffer>)>,
     #[cfg(not(target_arch = "wasm32"))]
     soft_proofs: Vec<(usize, Arc<TrackedGpuBuffer>, Arc<TrackedGpuBuffer>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    styles: Vec<(usize, CachedStyleBuf)>,
     weights: Vec<(usize, Arc<TrackedGpuBuffer>)>,
     mega: Vec<(usize, CachedMegaBuf)>,
 }
@@ -10939,6 +11631,14 @@ impl CachedOpBuffers {
             .iter()
             .find(|(i, _)| *i == op_idx)
             .map(|(_, m)| m.clone())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn find_style(&self, op_idx: usize) -> Option<CachedStyleBuf> {
+        self.styles
+            .iter()
+            .find(|(i, _)| *i == op_idx)
+            .map(|(_, s)| s.clone())
     }
 }
 
@@ -10960,6 +11660,8 @@ const MEGA_OP_SOFTPROOF: u32 = 4;
 struct PlanLimits {
     max_wg_per_dim: u32,
     pointwise_wg: [u32; 2],
+    horiz_wg: [u32; 2],
+    geometry_wg: [u32; 2],
     max_mega_bytes: u64,
     external_guided: bool,
 }
@@ -11279,6 +11981,8 @@ fn graph_is_tile_origin_invariant(ops: &[GpuGraphOp]) -> bool {
         GpuGraphOp::HighlightRecover(p) => p.mode != GpuHighlightRecoveryMode::Guided,
         #[cfg(not(target_arch = "wasm32"))]
         GpuGraphOp::CubeLut(_) | GpuGraphOp::SoftProof(_) => true,
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::StyleProfile(p) => p.is_origin_invariant(),
         _ => false,
     })
 }
@@ -11735,6 +12439,16 @@ fn op_halo_radius(op: &GpuGraphOp, width: u32, height: u32) -> ImgResult<u32> {
             p.validate()?;
             Ok(p.halo_radius())
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::StyleProfile(p) => {
+            p.validate()?;
+            Ok(p.halo_radius())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::Geometry(_) => Err(ImgError::unsupported(
+            "2D-tiled GPU graph execution does not support Geometry",
+            None,
+        )),
         GpuGraphOp::LocalToneMap(p) => {
             if p.is_local_noop() {
                 Ok(0)
@@ -11950,6 +12664,13 @@ fn inspect_tileable_graph(
                 require_graph_format(idx, "Sharpen", cur_fmt, GpuImageFormat::RgbaF32)?;
                 p.validate()?;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            GpuGraphOp::StyleProfile(p) => {
+                require_graph_format(idx, "StyleProfile", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            GpuGraphOp::Geometry(_) => {}
             GpuGraphOp::ToneMap(p) => {
                 require_graph_format(idx, "ToneMap", cur_fmt, GpuImageFormat::RgbaF32)?;
                 validate_prepared_tonemap(p)?;
@@ -12067,13 +12788,24 @@ fn finish_auto_ca_f64(num_n: f64, den_n: f64, cnt: f64, inv_scale: f64) -> f32 {
 
 impl WgpuBackend {
     fn default_macro_tile_edge(&self) -> u32 {
-        match self.adapter_info.memory_architecture {
+        let base = match self.adapter_info.memory_architecture {
             GpuMemoryArchitecture::Software => {
                 self.tuning.tile_edge.saturating_mul(16).clamp(256, 1024)
+            }
+            GpuMemoryArchitecture::Unified
+                if self.tuning.is_unified_dynamic(&self.adapter_info) =>
+            {
+                self.tuning.tile_edge.saturating_mul(12).clamp(1024, 3072)
             }
             GpuMemoryArchitecture::Discrete | GpuMemoryArchitecture::Unified => {
                 self.tuning.tile_edge.saturating_mul(16).clamp(512, 2048)
             }
+        };
+        let align = self.pointwise_wg[0].max(self.pointwise_wg[1]).max(1);
+        if base >= align {
+            (base / align) * align
+        } else {
+            base
         }
     }
 
@@ -17071,7 +17803,7 @@ struct BurstAlignCtx<'a> {
     ref_meta: &'a GpuBurstFrameMeta,
 }
 
-type WorkspacePrepKey = (u32, u32, [u32; 2], u64);
+type WorkspacePrepKey = (u32, u32, GpuImageFormat, [u32; 2], [u32; 2], [u32; 2], u64);
 
 /// Persistent, device-bound buffer and prepared-program workspace for repeated
 /// [`WgpuBackend::run_graph_rgba_f32_in_workspace`] calls.
@@ -17090,6 +17822,7 @@ type WorkspacePrepKey = (u32, u32, [u32; 2], u64);
 /// [`Self::clear`]) immediately destroys every retained GPU buffer.
 pub struct GpuGraphWorkspace {
     owner_backend_id: u64,
+    tile_config: GpuTileConfig,
     in_buf: Option<TrackedGpuBuffer>,
     ping: Option<TrackedGpuBuffer>,
     pong: Option<TrackedGpuBuffer>,
@@ -17111,6 +17844,28 @@ impl GpuGraphWorkspace {
     #[must_use]
     pub fn reserved_bytes(&self) -> u64 {
         self.ledger.live_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Return the tuning-derived [`GpuTileConfig`] bound to this workspace.
+    #[inline]
+    #[must_use]
+    pub const fn tile_config(&self) -> GpuTileConfig {
+        self.tile_config
+    }
+
+    /// Replace the [`GpuTileConfig`] bound to this workspace after validation.
+    pub fn set_tile_config(&mut self, config: GpuTileConfig) -> ImgResult<()> {
+        config.validate()?;
+        self.tile_config = config;
+        Ok(())
+    }
+
+    /// Return the `(pointwise, horiz, geometry)` 2D workgroups baked into the
+    /// currently cached prepared graph, or `None` when empty/invalidated.
+    #[inline]
+    #[must_use]
+    pub fn cached_workgroups(&self) -> Option<([u32; 2], [u32; 2], [u32; 2])> {
+        self.cached_prepared.as_ref().map(|(k, _)| (k.3, k.4, k.5))
     }
 
     /// Destroy all retained GPU buffers and cached graph programs immediately.
@@ -17153,11 +17908,13 @@ fn trim_slot(slot: &mut Option<TrackedGpuBuffer>, needed: u64, exact: bool) {
 }
 
 impl WgpuBackend {
-    /// Create an empty persistent [`GpuGraphWorkspace`] bound to this backend.
+    /// Create an empty persistent [`GpuGraphWorkspace`] bound to this backend,
+    /// seeded with [`Self::recommended_tile_config`].
     #[must_use]
     pub fn create_graph_workspace(&self) -> GpuGraphWorkspace {
         GpuGraphWorkspace {
             owner_backend_id: self.backend_id,
+            tile_config: self.recommended_tile_config(),
             in_buf: None,
             ping: None,
             pong: None,
@@ -17175,6 +17932,19 @@ impl WgpuBackend {
             ledger: GpuVramLedger::new(),
             _device_lease: Arc::clone(&self.device_lease),
         }
+    }
+
+    /// Create an empty persistent [`GpuGraphWorkspace`] bound to this backend
+    /// with an explicit validated [`GpuTileConfig`] (e.g. derived from
+    /// `libimg-hal`'s `TuningProfile` / `GpuDispatchProfile`).
+    pub fn create_graph_workspace_with_tile_config(
+        &self,
+        tile_config: GpuTileConfig,
+    ) -> ImgResult<GpuGraphWorkspace> {
+        tile_config.validate()?;
+        let mut ws = self.create_graph_workspace();
+        ws.tile_config = tile_config;
+        Ok(ws)
     }
 
     /// Fast workspace-cache equality check for two already-validated graphs
@@ -17218,6 +17988,8 @@ impl WgpuBackend {
                     && x_emit_delta_e == y_emit_delta_e
                     && (Arc::ptr_eq(x_program, y_program) || x_program == y_program)
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            (GpuGraphOp::StyleProfile(x), GpuGraphOp::StyleProfile(y)) => x.workspace_eq(y),
             (x, y) => x == y,
         })
     }
@@ -17255,54 +18027,251 @@ impl WgpuBackend {
         graph: &GpuGraph,
         budget: &ResourceBudget,
     ) -> ImgResult<GpuGraphOutput> {
+        self.run_graph_raw_in_workspace(
+            workspace,
+            (dims.0, dims.1, GpuImageFormat::RgbaF32),
+            (src.len() as u64, bytemuck::cast_slice(src)),
+            graph,
+            (
+                "upload_rgba_f32 pixel count mismatch",
+                "run_graph_rgba_f32_in_workspace requires an RgbaF32 graph output",
+            ),
+            budget,
+        )
+    }
+
+    /// Execute a normalized single-plane `BayerF32` (or 6×6 X-Trans CFA)
+    /// [`GpuGraph`] end-to-end (e.g. `RAW -> StyleProfile -> Geometry`) reusing
+    /// persistent GPU buffers and cached aux/uniform programs in `workspace`
+    /// (`1` upload, `1` readback, `0` intermediate roundtrips).
+    pub fn run_graph_bayer_f32_in_workspace(
+        &self,
+        workspace: &mut GpuGraphWorkspace,
+        dims: (u32, u32),
+        src_cfa: &[f32],
+        graph: &GpuGraph,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphOutput> {
+        self.run_graph_raw_in_workspace(
+            workspace,
+            (dims.0, dims.1, GpuImageFormat::BayerF32),
+            (src_cfa.len() as u64, bytemuck::cast_slice(src_cfa)),
+            graph,
+            (
+                "upload_bayer_f32 pixel count mismatch",
+                "run_graph_bayer_f32_in_workspace requires an RgbaF32 graph output",
+            ),
+            budget,
+        )
+    }
+
+    /// Execute a dimension-preserving `RGBA_F32` [`GpuGraph`] governed by
+    /// `workspace.tile_config()`: runs directly inside `workspace` when the
+    /// planned [`GpuTilePlan`] fits in a single tile, and otherwise clears
+    /// retained workspace slots and executes via [`Self::run_graph_rgba_f32_tiled`].
+    pub fn run_graph_rgba_f32_tiled_in_workspace(
+        &self,
+        workspace: &mut GpuGraphWorkspace,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        graph: &GpuGraph,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuTiledOutput> {
         if workspace.owner_backend_id != self.backend_id {
             return Err(ImgError::unsupported(
                 "GpuGraphWorkspace was created on a different WgpuBackend device",
                 None,
             ));
         }
+        let cfg = workspace.tile_config;
+        let plan = self.plan_tiled_graph_rgba(dims.0, dims.1, graph, cfg, budget)?;
+        if plan.is_single_tile() {
+            let mut tile_budget = budget.clone();
+            if let Some(cap) = cfg.max_tile_vram_bytes
+                && tile_budget.max_live_bytes > cap
+            {
+                tile_budget.max_live_bytes = cap;
+            }
+            let out =
+                self.run_graph_rgba_f32_in_workspace(workspace, dims, src, graph, &tile_budget)?;
+            return Ok(GpuTiledOutput {
+                width: out.width,
+                height: out.height,
+                pixels: out.pixels,
+                plan,
+                telemetry: out.telemetry,
+            });
+        }
+        workspace.clear();
+        self.run_graph_rgba_f32_tiled(dims, src, graph, cfg, budget)
+    }
+
+    /// Execute `graph` on a GPU-resident [`GpuImageHandle`] (`BayerF32` or
+    /// `RgbaF32`), reusing `workspace`'s persistent ping/pong, scratch, and
+    /// cached aux/uniform buffers and returning an exact-sized GPU-resident
+    /// [`GpuImageHandle`] with zero CPU readback (`readback_count == 0`).
+    ///
+    /// On tight budgets where the output handle cannot coexist with the
+    /// retained workspace slots, clears `workspace` and delegates to
+    /// [`Self::execute_graph`].
+    pub fn execute_graph_in_workspace(
+        &self,
+        workspace: &mut GpuGraphWorkspace,
+        input: &GpuImageHandle,
+        graph: &GpuGraph,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(GpuImageHandle, GpuStageTelemetry)> {
+        if workspace.owner_backend_id != self.backend_id {
+            return Err(ImgError::unsupported(
+                "GpuGraphWorkspace was created on a different WgpuBackend device",
+                None,
+            ));
+        }
+        self.check_handle_owner(input)?;
+        budget.validate()?;
         let eff_budget = self.effective_budget(budget);
         let budget = &eff_budget;
-        let (width, height) = dims;
-        let px = self.validate_frame_dims(width, height, budget)?;
-        if src.len() as u64 != px {
-            return Err(ImgError::malformed_bounds(
-                "upload_rgba_f32 pixel count mismatch",
-                None,
-                px,
-                src.len() as u64,
-            ));
-        }
-        let spec = (width, height, GpuImageFormat::RgbaF32);
+        let spec = (input.width, input.height, input.format);
         let (plan, scratch_spec) =
             graph.plan_with_limits_ext(spec, self.plan_limits(false), budget)?;
-        if plan.output_format != GpuImageFormat::RgbaF32 {
-            return Err(ImgError::malformed(
-                "run_graph_rgba_f32_in_workspace requires an RgbaF32 graph output",
+        self.check_plan_storage_limits(&plan, scratch_spec)?;
+        let out_bytes = align_up_copy(plan.output_bytes.max(COPY_ALIGN))?;
+        let Some(single_peak) = plan.estimated_peak_bytes.checked_add(out_bytes) else {
+            return Err(ImgError::overflow(
+                "gpu_workspace_handle_peak_bytes",
+                None,
                 None,
             ));
-        }
-        self.check_plan_storage_limits(&plan, scratch_spec)?;
-
-        let bytes: &[u8] = bytemuck::cast_slice(src);
-        let in_needed = align_up_copy((bytes.len() as u64).max(COPY_ALIGN))?;
-        let rb_needed = align_up_copy(plan.output_bytes.max(COPY_ALIGN))?;
-        let Some(single_peak) = plan.estimated_peak_bytes.checked_add(rb_needed) else {
-            return Err(ImgError::overflow("gpu_workspace_peak_bytes", None, None));
         };
         if single_peak > budget.max_live_bytes || single_peak > budget.max_total_bytes {
             workspace.clear();
-            return self.run_graph_raw(
-                spec,
-                bytes,
-                graph,
-                "run_graph_rgba_f32_in_workspace requires an RgbaF32 graph output",
-                budget,
-            );
+            return self.execute_graph(input, graph, budget);
         }
-        let out_dims = self.validated_rgba_out_dims(&plan, budget)?;
-        self.warm_graph_pipelines(graph);
+        let external_bytes = input
+            .byte_len
+            .checked_add(out_bytes)
+            .ok_or_else(|| ImgError::overflow("gpu_workspace_external_bytes", None, None))?;
+        let mut ws_budget = budget.clone();
+        ws_budget.max_live_bytes = budget.max_live_bytes.saturating_sub(external_bytes);
+        ws_budget.max_total_bytes = budget.max_total_bytes.saturating_sub(external_bytes);
 
+        self.warm_graph_pipelines(graph);
+        let t_up = Instant::now();
+        let aux_h2d = self.prepare_workspace_slots(
+            workspace,
+            spec,
+            graph,
+            (&plan, scratch_spec),
+            (0, 0),
+            &ws_budget,
+        )?;
+        let zero_copy = self.resolve_zero_copy(GpuStagingMode::Auto);
+        let call_ledger = GpuVramLedger::new();
+        let in_res = LedgerReservation::acquire(&call_ledger, input.byte_len, budget)?;
+        let ws_res = LedgerReservation::acquire(&call_ledger, workspace.reserved_bytes(), budget)?;
+        let out_buf = self.alloc_buffer(
+            &call_ledger,
+            "libimg-ws-out-handle",
+            out_bytes,
+            storage_handle_usage(zero_copy),
+            BufAllocOpts::STORAGE,
+            budget,
+        )?;
+        if aux_h2d > 0 {
+            call_ledger.record_h2d(aux_h2d);
+        }
+        let t_upload_ns = elapsed_ns_nonzero(t_up.elapsed());
+
+        let (Some(ping), Some((_, prepared))) =
+            (workspace.ping.as_ref(), workspace.cached_prepared.as_ref())
+        else {
+            return Err(ImgError::malformed(
+                "internal GpuGraphWorkspace missing required slot",
+                None,
+            ));
+        };
+        let _in_guard = input.lock_gpu_read();
+        let t_sh = Instant::now();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("libimg-ws-exec-handle"),
+            });
+        let mut ts = TimestampCursor::none();
+        let final_slot = self.encode_graph_ops(
+            &mut encoder,
+            &call_ledger,
+            GraphBuffers {
+                input: &input.buffer.buffer,
+                input_is_rgba: input.format == GpuImageFormat::RgbaF32,
+                input_bytes: input.byte_len,
+                ping: &ping.buffer,
+                pong: workspace.pong.as_ref().map(|b| &b.buffer),
+                mask_base: workspace.mask_base.as_ref().map(|b| &b.buffer),
+                scratch: workspace.scratch.as_refs(),
+                global_guided_grid: None,
+            },
+            prepared,
+            &mut ts,
+        )?;
+        let active = match final_slot {
+            GraphSlot::Input => &input.buffer.buffer,
+            GraphSlot::Ping => &ping.buffer,
+            GraphSlot::Pong => {
+                &workspace
+                    .pong
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ImgError::malformed("internal GpuGraph missing pong buffer", None)
+                    })?
+                    .buffer
+            }
+        };
+        encoder.copy_buffer_to_buffer(active, 0, &out_buf.buffer, 0, plan.output_bytes);
+        self.queue.submit([encoder.finish()]);
+        self.poll_wait()?;
+        let t_shader_ns = elapsed_ns_nonzero(t_sh.elapsed());
+        drop(ws_res);
+        drop(in_res);
+        let transfer = call_ledger.snapshot();
+        let handle = GpuImageHandle {
+            owner_backend_id: self.backend_id,
+            width: plan.output_width,
+            height: plan.output_height,
+            format: plan.output_format,
+            byte_len: plan.output_bytes,
+            mappable_primary: zero_copy,
+            map_lock: RwLock::new(()),
+            buffer: out_buf,
+            _device_lease: Arc::clone(&self.device_lease),
+        };
+        Ok((
+            handle,
+            GpuStageTelemetry {
+                t_upload_ns,
+                t_shader_ns,
+                t_gpu_ns: None,
+                t_readback_ns: 0,
+                used_timestamp_query: false,
+                used_zero_copy: zero_copy,
+                memory_architecture: self.memory_architecture(),
+                transfer,
+            },
+        ))
+    }
+
+    fn prepare_workspace_slots(
+        &self,
+        workspace: &mut GpuGraphWorkspace,
+        spec: (u32, u32, GpuImageFormat),
+        graph: &GpuGraph,
+        planned: (&GpuGraphPlan, GraphScratchSpec),
+        io_needed: (u64, u64),
+        budget: &ResourceBudget,
+    ) -> ImgResult<u64> {
+        let (width, height, in_fmt) = spec;
+        let (plan, scratch_spec) = planned;
+        let (in_needed, rb_needed) = io_needed;
         let max_mega = self.max_storage_buffer_bytes();
         let needs_pong = graph_needs_pong(&graph.ops, plan.kernel_steps, max_mega);
         let slot_needed = if needs_pong {
@@ -17313,8 +18282,15 @@ impl WgpuBackend {
         let pong_needed = if needs_pong { slot_needed } else { 0 };
         let mask_needed = plan.max_mask_base_bytes;
 
-        let t_up = Instant::now();
-        let prep_key: WorkspacePrepKey = (width, height, self.pointwise_wg, max_mega);
+        let prep_key: WorkspacePrepKey = (
+            width,
+            height,
+            in_fmt,
+            self.pointwise_wg,
+            self.horiz_wg,
+            self.geometry_wg,
+            max_mega,
+        );
         if !workspace
             .cached_graph
             .as_ref()
@@ -17469,11 +18445,80 @@ impl WgpuBackend {
                 workspace.cached_graph = Some(graph.clone());
             }
         }
-        let aux_h2d = workspace
+        Ok(workspace
             .ledger
             .h2d_bytes
             .load(Ordering::Relaxed)
-            .saturating_sub(h2d_before);
+            .saturating_sub(h2d_before))
+    }
+
+    fn run_graph_raw_in_workspace(
+        &self,
+        workspace: &mut GpuGraphWorkspace,
+        spec: (u32, u32, GpuImageFormat),
+        input: (u64, &[u8]),
+        graph: &GpuGraph,
+        errs: (&'static str, &'static str),
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphOutput> {
+        if workspace.owner_backend_id != self.backend_id {
+            return Err(ImgError::unsupported(
+                "GpuGraphWorkspace was created on a different WgpuBackend device",
+                None,
+            ));
+        }
+        let eff_budget = self.effective_budget(budget);
+        let budget = &eff_budget;
+        let (width, height, in_fmt) = spec;
+        let (src_px, bytes) = input;
+        let (len_err, out_err) = errs;
+        let px = self.validate_frame_dims(width, height, budget)?;
+        if src_px != px {
+            return Err(ImgError::malformed_bounds(len_err, None, px, src_px));
+        }
+        let (plan, scratch_spec) =
+            graph.plan_with_limits_ext(spec, self.plan_limits(false), budget)?;
+        if plan.output_format != GpuImageFormat::RgbaF32 {
+            return Err(ImgError::malformed(out_err, None));
+        }
+        self.check_plan_storage_limits(&plan, scratch_spec)?;
+
+        let in_needed = align_up_copy((bytes.len() as u64).max(COPY_ALIGN))?;
+        let rb_exact = align_up_copy(plan.output_bytes.max(COPY_ALIGN))?;
+        let Some(single_peak) = plan.estimated_peak_bytes.checked_add(rb_exact) else {
+            return Err(ImgError::overflow("gpu_workspace_peak_bytes", None, None));
+        };
+        if single_peak > budget.max_live_bytes || single_peak > budget.max_total_bytes {
+            workspace.clear();
+            return self.run_graph_raw(spec, bytes, graph, out_err, budget);
+        }
+        // Honor page-aligned staging (e.g. Apple Silicon 16 KiB VM pages) when
+        // tuning requests > 64 B alignment and the padded buffer fits the budget
+        // and adapter limit; tight budgets keep the exact copy-aligned footprint.
+        let mut rb_needed = rb_exact;
+        let stage_align = self.tuning.staging_alignment_bytes;
+        if stage_align > 64
+            && let Ok(aligned) = align_up_pow2(rb_exact, stage_align)
+            && aligned <= self.limits.max_buffer_size
+            && plan
+                .estimated_peak_bytes
+                .checked_add(aligned)
+                .is_some_and(|p| p <= budget.max_live_bytes && p <= budget.max_total_bytes)
+        {
+            rb_needed = aligned;
+        }
+        let out_dims = self.validated_rgba_out_dims(&plan, budget)?;
+        self.warm_graph_pipelines(graph);
+
+        let t_up = Instant::now();
+        let aux_h2d = self.prepare_workspace_slots(
+            workspace,
+            spec,
+            graph,
+            (&plan, scratch_spec),
+            (in_needed, rb_needed),
+            budget,
+        )?;
 
         let (Some(in_buf), Some(ping), Some(rb_buf), Some((_, prepared))) = (
             workspace.in_buf.as_ref(),
@@ -17497,7 +18542,7 @@ impl WgpuBackend {
             &call_ledger,
             GraphBuffers {
                 input: &in_buf.buffer,
-                input_is_rgba: true,
+                input_is_rgba: in_fmt == GpuImageFormat::RgbaF32,
                 input_bytes: bytes.len() as u64,
                 ping: &ping.buffer,
                 pong: workspace.pong.as_ref().map(|b| &b.buffer),
@@ -17506,7 +18551,7 @@ impl WgpuBackend {
                 global_guided_grid: None,
             },
             prepared,
-            (&rb_buf.buffer, rb_needed, plan.output_bytes),
+            (&rb_buf.buffer, rb_exact, plan.output_bytes),
             out_dims,
         )?;
         drop(ws_res);

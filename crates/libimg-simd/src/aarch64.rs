@@ -11689,6 +11689,9 @@ pub(crate) mod av1_enc_seq_kernels {
 
     #[target_feature(enable = "neon")]
     pub(crate) fn rgba_blend_over_u8(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+        if cfg!(target_endian = "big") {
+            return scalar::rgba_blend_over_u8(dst, src);
+        }
         let n = dst.len().min(src.len());
         let (dc, dr) = dst[..n].as_chunks_mut::<4>();
         let (sc, sr) = src[..n].as_chunks::<4>();
@@ -11823,6 +11826,9 @@ pub(crate) mod av1_enc_seq_kernels {
         lut: &[[u8; 4]; 256],
         transparent: Option<u8>,
     ) {
+        if cfg!(target_endian = "big") {
+            return scalar::gif_composite_indexed_row(dst, indices, lut, transparent);
+        }
         let n = dst.len().min(indices.len());
         let skip = transparent.filter(|&t| lut[usize::from(t)][3] == 0);
         let a_mask = vdupq_n_u32(0xFF00_0000);

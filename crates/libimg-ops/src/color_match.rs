@@ -8100,6 +8100,119 @@ fn peel_spatial_stages_for_pairs(
     Ok(())
 }
 
+/// Pre-resolved Stage 2 parametric edit and highlight shoulder produced by
+/// [`resolve_style_stage2_rgba_f32`] or [`resolve_style_stage2_from_headroom`]
+/// so zero-readback backends (e.g. `libimg-wgpu`) match
+/// [`apply_style_stages_rgba_f32`] across all [`AdaptiveApplyMode`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedStyleStage2 {
+    /// Effective Stage 2 adaptation mode.
+    pub mode: AdaptiveApplyMode,
+    /// Adaptive exposure offset in stops applied on top of `raw_edit.edit_delta`.
+    pub adaptive_ev_offset: f32,
+    /// Resolved parametric [`EditDelta`].
+    pub edit_delta: EditDelta,
+    /// Resolved smooth `C1` [`HighlightCompression`] shoulder.
+    pub highlight_compression: HighlightCompression,
+    /// Measured input linear sRGB [`HeadroomStats`].
+    pub source_headroom: HeadroomStats,
+}
+
+/// Compute the combined linear sRGB exposure × luminance-preserving white-balance
+/// gains `[r, g, b]` used by Stage 2 for `delta`.
+#[inline]
+pub fn edit_delta_linear_gains(delta: &EditDelta) -> [f32; 3] {
+    let ev = delta.ev_delta.exp2();
+    let wb = wb_gains(delta.wb_temp_delta, delta.wb_tint_delta);
+    [wb[0] * ev, wb[1] * ev, wb[2] * ev]
+}
+
+/// Resolve Stage 2 (`edit_delta` + `highlight_compression`) from pre-measured
+/// source and (for non-[`AdaptiveApplyMode::Static`] modes) post-`edit_delta`
+/// [`HeadroomStats`].
+pub fn resolve_style_stage2_from_headroom(
+    raw_edit: &RawEditStage,
+    source_headroom: &HeadroomStats,
+    post_edit_headroom: Option<&HeadroomStats>,
+    mode: AdaptiveApplyMode,
+    opts: &StyleApplyOptions,
+) -> ImgResult<ResolvedStyleStage2> {
+    raw_edit.validate()?;
+    source_headroom.validate()?;
+    opts.validate()?;
+    let (edit_delta, adaptive_ev_offset) =
+        resolve_adaptive_delta(raw_edit, source_headroom, mode, opts);
+    let highlight_compression = if mode == AdaptiveApplyMode::Static {
+        raw_edit.highlight_compression
+    } else {
+        let post_h = post_edit_headroom.ok_or_else(|| {
+            ImgError::malformed(
+                "adaptive Stage 2 resolution requires post-edit HeadroomStats",
+                None,
+            )
+        })?;
+        post_h.validate()?;
+        resolve_adaptive_compression(raw_edit, post_h.peak_p999, post_h.peak_max, mode, opts)
+    };
+    Ok(ResolvedStyleStage2 {
+        mode,
+        adaptive_ev_offset,
+        edit_delta,
+        highlight_compression,
+        source_headroom: *source_headroom,
+    })
+}
+
+/// Resolve Stage 2 (`edit_delta` + `highlight_compression`) for a linear sRGB
+/// `RGBA_F32` image without mutating or copying `rgba`, matching
+/// [`apply_style_stages_rgba_f32`] identically.
+pub fn resolve_style_stage2_rgba_f32(
+    width: u32,
+    height: u32,
+    rgba: &[[f32; 4]],
+    raw_edit: &RawEditStage,
+    default_mode: AdaptiveApplyMode,
+    opts: &StyleApplyOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<ResolvedStyleStage2> {
+    budget.validate()?;
+    raw_edit.validate()?;
+    opts.validate()?;
+    let _ = budget.check_dimensions(width, height)?;
+    let n = check_rgba_slice(width, height, rgba.len(), "resolve_style_stage2")?;
+    let mode = opts.mode.unwrap_or(default_mode);
+    let clip_t = opts.clip_threshold;
+    let source_headroom = measure_headroom_rgba_f32(width, height, rgba, clip_t, budget)?;
+    let (edit_delta, adaptive_ev_offset) =
+        resolve_adaptive_delta(raw_edit, &source_headroom, mode, opts);
+    let highlight_compression = if mode == AdaptiveApplyMode::Static {
+        raw_edit.highlight_compression
+    } else {
+        let gains = edit_delta_linear_gains(&edit_delta);
+        let post_h = measure_headroom_iter(
+            n,
+            rgba.iter().map(|px| {
+                let src = [
+                    sanitize_nonneg_f32(px[0]).min(MAX_APPLY_LINEAR),
+                    sanitize_nonneg_f32(px[1]).min(MAX_APPLY_LINEAR),
+                    sanitize_nonneg_f32(px[2]).min(MAX_APPLY_LINEAR),
+                ];
+                apply_delta_pixel(src, gains, &edit_delta)
+            }),
+            clip_t,
+            budget,
+        )?;
+        resolve_adaptive_compression(raw_edit, post_h.peak_p999, post_h.peak_max, mode, opts)
+    };
+    Ok(ResolvedStyleStage2 {
+        mode,
+        adaptive_ev_offset,
+        edit_delta,
+        highlight_compression,
+        source_headroom,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GRAIN_BLOCK_SIZE, grain_block_stats_for_size, invert_grain_size};

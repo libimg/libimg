@@ -234,7 +234,7 @@ mod wgpu_mega_tests {
     #[test]
     fn wgpu_mega_pointwise_fusion_cpu_parity_and_single_dispatch() {
         let validated = validate_all_shaders().expect("validate all WGSL shaders");
-        assert_eq!(validated.len(), 34);
+        assert_eq!(validated.len(), 38);
         for s in &validated {
             assert!(
                 s.workgroup_storage_bytes <= MAX_WORKGROUP_STORAGE_BYTES,

@@ -1374,11 +1374,10 @@ pub(super) fn decode_avis_tracks_with_bands(
     decode_avis_tracks_impl(src, moov, budget, sample_limit, simd_enabled, parallel)
 }
 
-/// Conservative AV1 OBU scanner returning `true` only when `payload` contains
-/// an inline `OBU_SEQUENCE_HEADER` followed by a single shown `KEY_FRAME`
-/// (`show_existing_frame == 0`, `frame_type == 0`, `show_frame == 1`) with no
-/// extension headers, so it resets decoder state and does not depend on any
-/// prior reference frame.
+/// Conservative AV1 OBU scanner returning `true` only when `payload` has an
+/// inline `OBU_SEQUENCE_HEADER` followed by a single shown `KEY_FRAME`
+/// (`show_existing_frame == 0`, `frame_type == 0`, `show_frame == 1`), no
+/// extension headers, and no leading `OBU_TILE_GROUP` (no prior ref needed).
 #[cfg(not(target_arch = "wasm32"))]
 fn is_self_contained_av1_keyframe(payload: &[u8]) -> bool {
     let mut pos = 0usize;
@@ -1442,7 +1441,8 @@ fn is_self_contained_av1_keyframe(payload: &[u8]) -> bool {
                 }
                 frame_hdrs += 1;
             }
-            2 | 4 | 5 | 15 => {}
+            4 if frame_hdrs == 1 => {}
+            2 | 5 | 15 => {}
             _ => return false,
         }
     }
@@ -1626,7 +1626,7 @@ fn decode_avis_tracks_impl(
             let min_frame = (est_total / (decode_count as u64)).saturating_add(4096);
             if per_live >= min_frame && per_total >= min_frame {
                 let mut worker_budget = budget.clone();
-                worker_budget.max_live_bytes = per_live;
+                worker_budget.max_live_bytes = per_live.min(per_total);
                 worker_budget.max_total_bytes = per_total;
                 let mut slots: Vec<crate::sequence::SequenceBandSlot> =
                     (0..decode_count).map(|_| Default::default()).collect();
@@ -2002,5 +2002,91 @@ mod tests {
                 .is_err()
         );
         assert_eq!(charged, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn self_contained_av1_keyframe_scanner_rejects_non_keyframes() {
+        fn obu(obu_type: u8, ext: bool, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(3 + body.len());
+            let hdr = (obu_type << 3) | if ext { 0x04 } else { 0 } | 0x02;
+            out.push(hdr);
+            if ext {
+                out.push(0x00);
+            }
+            assert!(body.len() < 128);
+            out.push(body.len() as u8);
+            out.extend_from_slice(body);
+            out
+        }
+
+        let td = obu(2, false, &[]);
+        let seq = obu(1, false, &[0x00]); // reduced_still_picture_header == 0
+        let seq_reduced = obu(1, false, &[0x08]); // reduced_still_picture_header == 1
+        let kf_frame = obu(6, false, &[0x10, 0x00]); // show_existing=0, KEY(00), show_frame=1
+        let kf_hdr = obu(3, false, &[0x10]);
+        let tile_group = obu(4, false, &[0xAA]);
+        let meta = obu(5, false, &[0x01]);
+        let pad = obu(15, false, &[]);
+
+        // Valid self-contained keyframes.
+        assert!(is_self_contained_av1_keyframe(
+            &[&td[..], &seq, &kf_frame].concat()
+        ));
+        assert!(is_self_contained_av1_keyframe(
+            &[&td[..], &seq, &meta, &kf_hdr, &tile_group, &pad].concat()
+        ));
+        assert!(is_self_contained_av1_keyframe(
+            &[&seq_reduced[..], &obu(6, false, &[0x00])].concat()
+        ));
+
+        // INTER_FRAME (frame_type=01, show_frame=1 -> 0x30), INTRA_ONLY (0x50), SWITCH (0x70).
+        for b0 in [0x30u8, 0x50, 0x70] {
+            assert!(!is_self_contained_av1_keyframe(
+                &[&seq[..], &obu(6, false, &[b0])].concat()
+            ));
+        }
+        // show_existing_frame == 1 (0x80 / 0x90).
+        assert!(!is_self_contained_av1_keyframe(
+            &[&seq[..], &obu(3, false, &[0x80])].concat()
+        ));
+        assert!(!is_self_contained_av1_keyframe(
+            &[&seq[..], &obu(6, false, &[0x90])].concat()
+        ));
+        // show_frame == 0 (delayed keyframe -> 0x00).
+        assert!(!is_self_contained_av1_keyframe(
+            &[&seq[..], &obu(6, false, &[0x00])].concat()
+        ));
+        // Missing OBU_SEQUENCE_HEADER (and sequence header after frame header).
+        assert!(!is_self_contained_av1_keyframe(&kf_frame));
+        assert!(!is_self_contained_av1_keyframe(
+            &[&td[..], &kf_hdr, &tile_group].concat()
+        ));
+        assert!(!is_self_contained_av1_keyframe(
+            &[&seq[..], &kf_frame, &seq].concat()
+        ));
+        // Extension header on TD, sequence header, or frame OBU.
+        assert!(!is_self_contained_av1_keyframe(
+            &[&obu(2, true, &[])[..], &seq, &kf_frame].concat()
+        ));
+        assert!(!is_self_contained_av1_keyframe(
+            &[&obu(1, true, &[0x00])[..], &kf_frame].concat()
+        ));
+        assert!(!is_self_contained_av1_keyframe(
+            &[&seq[..], &obu(6, true, &[0x10])].concat()
+        ));
+        // Leading OBU_TILE_GROUP (before seq header, or between seq header and frame header).
+        assert!(!is_self_contained_av1_keyframe(
+            &[&tile_group[..], &seq, &kf_frame].concat()
+        ));
+        assert!(!is_self_contained_av1_keyframe(
+            &[&seq[..], &tile_group, &kf_hdr, &tile_group].concat()
+        ));
+        // Multiple frame headers, empty payload, or missing size field.
+        assert!(!is_self_contained_av1_keyframe(
+            &[&seq[..], &kf_frame, &kf_frame].concat()
+        ));
+        assert!(!is_self_contained_av1_keyframe(&[]));
+        assert!(!is_self_contained_av1_keyframe(&[0x08, 0x00]));
     }
 }

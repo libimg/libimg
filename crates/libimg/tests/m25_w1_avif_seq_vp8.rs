@@ -738,6 +738,63 @@ fn avis_animated_parallel_parity_and_adversarial() {
             )
             .is_err()
         );
+
+        // Counting executor: all-intra `avis` dispatches in parallel, whereas a
+        // sample failing the self-contained keyframe scanner stays sequential.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let counting = |bands: &mut [&mut [SequenceBandSlot]], task: &SequenceBandTask<'_>| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            run_scoped(4, bands, task)
+        };
+        let _ = decode_frames_with_bands(&enc_safe, &budget, true, Some((4, &counting))).unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "{fmt:?} all-intra avis should invoke parallel executor once"
+        );
+        let mdat_pos = enc_safe
+            .windows(4)
+            .position(|w| w == b"mdat")
+            .expect("encoded avis must contain mdat box");
+        {
+            let sample0 = mdat_pos + 4;
+            // Replace the first OBU header with (a) leading OBU_TILE_GROUP (0x22)
+            // and (b) extension-flag-set OBU header; also (c) drop inline
+            // OBU_SEQUENCE_HEADER by turning it into OBU_PADDING (0x7a).
+            for patch in [0x22u8, enc_safe[sample0] | 0x04] {
+                let mut mutated = enc_safe.clone();
+                mutated[sample0] = patch;
+                calls.store(0, std::sync::atomic::Ordering::Relaxed);
+                let _ = decode_frames_with_bands(&mutated, &budget, true, Some((4, &counting)));
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::Relaxed),
+                    0,
+                    "{fmt:?} non-self-contained avis (patch=0x{patch:02x}) must stay sequential"
+                );
+            }
+            // Locate the first OBU_SEQUENCE_HEADER (0x0a) inside sample 0 and turn it
+            // into OBU_PADDING (0x7a) so the sequence still decodes sequentially via av1C.
+            let mut p = sample0;
+            while p + 1 < enc_safe.len() && enc_safe[p] == 0x12 && enc_safe[p + 1] == 0x00 {
+                p += 2;
+            }
+            assert_eq!(
+                enc_safe.get(p),
+                Some(&0x0a),
+                "{fmt:?} expected inline OBU_SEQUENCE_HEADER at sample 0"
+            );
+            {
+                let mut no_seq = enc_safe.clone();
+                no_seq[p] = 0x7a;
+                calls.store(0, std::sync::atomic::Ordering::Relaxed);
+                let _ = decode_frames_with_bands(&no_seq, &budget, true, Some((4, &counting)));
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::Relaxed),
+                    0,
+                    "{fmt:?} avis missing inline OBU_SEQUENCE_HEADER must stay sequential"
+                );
+            }
+        }
     }
 }
 
@@ -868,4 +925,27 @@ fn vp8_multipartition_decode_parity_deadlock_freedom_and_adversarial() {
     zero_p1[table_off..table_off + 3].copy_from_slice(&[0, 0, 0]);
     assert!(decode_webp_with_bands(&zero_p1, &budget, true, Some((8, &exec8))).is_err());
     assert!(decode_webp(&zero_p1, &budget).is_err());
+
+    // No-op (and phase-2-skipping) executors must fail closed even when lf_level == 0 (q=100).
+    let img_q100 = patterned_image(192, 160, PixelFormat::RGB8, 901);
+    let wire_q100 = encode_webp_lossy_with_partitions(
+        &img_q100.spec,
+        &img_q100.data,
+        WebpLossyOptions { quality: 100 },
+        WebpTokenPartitions::Four,
+        &budget,
+        false,
+    )
+    .unwrap();
+    let noop_exec = |_bands: &mut [&mut [u8]], _task: &WebpBandTask<'_>| Ok(());
+    assert!(decode_webp_with_bands(&wire_q100, &budget, true, Some((4, &noop_exec))).is_err());
+    let phase = std::sync::atomic::AtomicUsize::new(0);
+    let skip_emit = |bands: &mut [&mut [u8]], task: &WebpBandTask<'_>| {
+        if phase.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            run_seq_fake_mt(bands, task)
+        } else {
+            Ok(())
+        }
+    };
+    assert!(decode_webp_with_bands(&wire_q100, &budget, true, Some((4, &skip_emit))).is_err());
 }

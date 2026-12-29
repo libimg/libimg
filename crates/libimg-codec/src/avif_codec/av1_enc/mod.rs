@@ -190,9 +190,9 @@ impl AvifTileGrid {
         }
     }
 
-    /// Deterministically pick a balanced uniform tile grid targeting up to
-    /// `target_tiles` tiles for a `width × height` frame, splitting the longer
-    /// axis first down to at least one `64 × 64` superblock per tile.
+    /// Deterministically pick a balanced power-of-two tile grid targeting at least
+    /// `target_tiles` tiles (rounding non-powers-of-two up, e.g. `3 -> 4`, `6 -> 8`),
+    /// splitting the longer axis first down to one `64 × 64` superblock per tile.
     pub fn for_workers(width: u32, height: u32, target_tiles: usize) -> Self {
         if target_tiles <= 1 || width == 0 || height == 0 {
             return Self::SINGLE;
@@ -519,7 +519,7 @@ fn try_encode_tiles_parallel(
         return Ok(None);
     }
     let mut tile_budget = budget.budget().clone();
-    tile_budget.max_live_bytes = per_tile_live;
+    tile_budget.max_live_bytes = per_tile_live.min(per_tile_total);
     tile_budget.max_total_bytes = per_tile_total;
 
     let mut slots: Vec<AvifBandSlot> = Vec::new();

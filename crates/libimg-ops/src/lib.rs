@@ -658,6 +658,13 @@ pub use color_match::{
 #[cfg(not(target_arch = "wasm32"))]
 pub mod geometry;
 #[cfg(not(target_arch = "wasm32"))]
+pub use color_match::{
+    ResolvedStyleStage2, edit_delta_linear_gains, resolve_style_stage2_from_headroom,
+    resolve_style_stage2_rgba_f32,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use geometry::GeometryWarpParams;
+#[cfg(not(target_arch = "wasm32"))]
 pub use geometry::{
     CropRect, CropSpec, DEFAULT_KEYSTONE_FOCAL, GeometryOutput, GeometryPlan, GeometryTransform,
     Homography, Keystone, MAX_DISTORTION_COEFF, MAX_GEOMETRY_SCALE, MAX_KEYSTONE_FOCAL,

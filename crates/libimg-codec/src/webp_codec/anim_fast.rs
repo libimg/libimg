@@ -401,13 +401,32 @@ pub(crate) fn decode_webp_sequence_with_bands(
                 live.release(scratch_charged);
                 scratch_charged = 0;
             }
-            decode_frame_into_rgba(
+            let mark = live.mark();
+            let res = decode_frame_into_rgba(
                 af.alph,
                 af.image,
                 (af.width, af.height),
                 &mut canvas,
                 &mut live,
-            )?;
+            );
+            live.restore(mark);
+            if matches!(res, Err(ImgError::BudgetExceeded { .. })) && scratch_charged > 0 {
+                sub_scratch = Vec::new();
+                live.release(scratch_charged);
+                scratch_charged = 0;
+                let retry_mark = live.mark();
+                let retry = decode_frame_into_rgba(
+                    af.alph,
+                    af.image,
+                    (af.width, af.height),
+                    &mut canvas,
+                    &mut live,
+                );
+                live.restore(retry_mark);
+                retry?;
+            } else {
+                res?;
+            }
         } else {
             let fw = af.width as usize;
             let fh = af.height as usize;
@@ -436,7 +455,26 @@ pub(crate) fn decode_webp_sequence_with_bands(
                 &mut live,
             );
             live.restore(mark);
-            res?;
+            if matches!(res, Err(ImgError::BudgetExceeded { .. }))
+                && scratch_charged > sub_bytes as u64
+            {
+                drop(sub_scratch);
+                live.release(scratch_charged);
+                sub_scratch = live.alloc_filled(sub_bytes, 0u8)?;
+                scratch_charged = sub_bytes as u64;
+                let retry_mark = live.mark();
+                let retry = decode_frame_into_rgba(
+                    af.alph,
+                    af.image,
+                    (af.width, af.height),
+                    &mut sub_scratch[..sub_bytes],
+                    &mut live,
+                );
+                live.restore(retry_mark);
+                retry?;
+            } else {
+                res?;
+            }
             composite_sub_rgba(
                 af,
                 parsed.width as usize,

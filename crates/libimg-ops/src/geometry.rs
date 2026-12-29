@@ -2288,3 +2288,63 @@ impl WarpSampler<'_> {
         ]
     }
 }
+
+/// Exported, pre-validated inverse-warp parameters produced by
+/// [`GeometryPlan::warp_params`] for exact hardware/GPU evaluation matching
+/// [`apply_geometry_plan_rgba_f32_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeometryWarpParams {
+    /// Inverse projective matrix (`canvas -> undistorted src`), normalized so
+    /// `w == 1.0` at the canvas center and strictly positive at all 4 corners.
+    pub inv_homography: [[f64; 3]; 3],
+    /// Whether Brown-Conrady `k1`/`k2` radial distortion is active.
+    pub has_distortion: bool,
+    /// Quadratic radial distortion coefficient.
+    pub k1: f64,
+    /// Quartic radial distortion coefficient.
+    pub k2: f64,
+    /// Distortion center `[cx, cy]` in continuous source pixel coordinates.
+    pub dist_center: [f64; 2],
+    /// Reciprocal squared normalization radius used to compute `r2`.
+    pub inv_r_norm_sq: f64,
+    /// Optional exclusive monotonic fold-over bound on `r2` (`r2 >= max_r2`
+    /// emits `[0.0; 4]`).
+    pub max_r2: Option<f64>,
+    /// True when the warp is an exact identity mapping.
+    pub is_identity: bool,
+    /// Resampling kernel.
+    pub filter: ResampleFilter,
+    /// Boundary handling policy.
+    pub border: BorderMode,
+}
+
+impl GeometryPlan {
+    /// Resampling kernel selected for this plan.
+    #[inline]
+    pub const fn filter(&self) -> ResampleFilter {
+        self.filter
+    }
+
+    /// Boundary policy selected for this plan.
+    #[inline]
+    pub const fn border(&self) -> BorderMode {
+        self.border
+    }
+
+    /// Export the compiled inverse-warp coefficients for exact GPU evaluation.
+    #[inline]
+    pub const fn warp_params(&self) -> GeometryWarpParams {
+        GeometryWarpParams {
+            inv_homography: self.warp.m_inv,
+            has_distortion: self.warp.has_distortion,
+            k1: self.warp.k1,
+            k2: self.warp.k2,
+            dist_center: [self.warp.dist_cx, self.warp.dist_cy],
+            inv_r_norm_sq: self.warp.inv_r_norm_sq,
+            max_r2: self.warp.max_r2,
+            is_identity: self.warp.is_identity,
+            filter: self.filter,
+            border: self.border,
+        }
+    }
+}

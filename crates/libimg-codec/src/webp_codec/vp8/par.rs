@@ -1,8 +1,8 @@
 //! Non-`wasm32` deadlock-free, `forbid(unsafe_code)`, bit-exact multi-partition
 //! VP8 keyframe wavefront decoder (RFC 6386 §9.5, `1..=8` token partitions).
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, TryLockError};
 
 use super::*;
 
@@ -658,8 +658,16 @@ pub(in crate::webp_codec) fn decode_vp8_into_with_bands(
 
                     let mut progressed = false;
                     for &p in &order[..count] {
-                        let Ok(mut st) = parts[p].try_lock() else {
-                            continue;
+                        let mut st = match parts[p].try_lock() {
+                            Ok(guard) => guard,
+                            Err(TryLockError::WouldBlock) => continue,
+                            Err(TryLockError::Poisoned(_)) => {
+                                failed.store(true, Ordering::Release);
+                                return Err(ImgError::malformed(
+                                    "VP8 wavefront partition lock poisoned",
+                                    Some(ctx.offset),
+                                ));
+                            }
                         };
                         while st.mb_y < mb_rows && !failed.load(Ordering::Acquire) {
                             let y = st.mb_y;
@@ -739,6 +747,12 @@ pub(in crate::webp_codec) fn decode_vp8_into_with_bands(
                 Some(offset),
             ));
         }
+        if done_rows.load(Ordering::Acquire) != mb_rows {
+            return Err(ImgError::malformed(
+                "VP8 wavefront decode incomplete",
+                Some(offset),
+            ));
+        }
 
         // Finish any trailing loopfilter rows sequentially.
         if has_lf {
@@ -772,7 +786,13 @@ pub(in crate::webp_codec) fn decode_vp8_into_with_bands(
         let emit_workers = max_workers.min(mb_rows);
         let mbs_per_band = mb_rows.div_ceil(emit_workers);
         let band_bytes = mbs_per_band * 16 * width * bpp;
-        let mut out_bands: Vec<&mut [u8]> = out.chunks_mut(band_bytes).collect();
+        let out_len = height * width * bpp;
+        let out_slice = out.get_mut(..out_len).ok_or_else(|| {
+            ImgError::malformed("VP8 wavefront output buffer too small", Some(offset))
+        })?;
+        let mut out_bands: Vec<&mut [u8]> = out_slice.chunks_mut(band_bytes).collect();
+        let expected_bands = out_bands.len();
+        let emitted_bands = AtomicUsize::new(0);
         let planes_ref = planes.as_slice();
         let last_uv_off = 7 * uv_stride;
         let emit_task = |bi: usize, band_out: &mut [u8]| -> ImgResult<()> {
@@ -816,9 +836,16 @@ pub(in crate::webp_codec) fn decode_vp8_into_with_bands(
                     emit_strip::<3>(&ectx, band_out);
                 }
             }
+            emitted_bands.fetch_add(1, Ordering::Release);
             Ok(())
         };
         exec(&mut out_bands, &emit_task)?;
+        if emitted_bands.load(Ordering::Acquire) != expected_bands {
+            return Err(ImgError::malformed(
+                "VP8 wavefront output emission incomplete",
+                Some(offset),
+            ));
+        }
         Ok(())
     })();
     live.restore(mark);
