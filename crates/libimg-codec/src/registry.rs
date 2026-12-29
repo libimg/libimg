@@ -1646,10 +1646,10 @@ define_formats! {
             |s, b, r, _, _| crate::jxl_codec::decode_jxl_preflighted(s, b, r)
         ),
         decode_err: None,
-        encode: cfg_opt!(
-            "jxl",
-            |sp, d, _, b| crate::jxl_codec::encode_jxl_with_budget(sp, d, b)
-        ),
+        // Forward optional `GainMap` payloads so JXL encoding can wrap a `jhgm`
+        // ISO 21496-1 HDR gain-map box when present (while keeping bare
+        // codestream output unchanged when `gain_map` is `None`).
+        encode: cfg_opt!("jxl", crate::jxl_codec::encode_jxl_dispatch),
         encode_err: None,
         decode_seq: None,
         decode_seq_err: None,
@@ -2137,11 +2137,24 @@ pub(crate) fn preflight_for_container(
     hints: Option<&mut PreflightHints>,
 ) -> Option<ImgResult<PreflightReport>> {
     let idx = FORMAT_CONTAINERS.iter().position(|&c| c == container)?;
-    Some(dispatch_preflight(
+    #[cfg(not(feature = "jxl"))]
+    return Some(dispatch_preflight(
         FORMAT_LIST[idx],
         src,
         is_complete,
         budget,
         hints,
-    ))
+    ));
+    #[cfg(feature = "jxl")]
+    {
+        let res = dispatch_preflight(FORMAT_LIST[idx], src, is_complete, budget, hints);
+        let res = if container == ContainerKind::Jxl {
+            res.and_then(|r| {
+                crate::jxl_codec::annotate_jxl_preflight_jhgm(src, is_complete, budget, r)
+            })
+        } else {
+            res
+        };
+        Some(res)
+    }
 }

@@ -583,3 +583,30 @@ mod tests {
         );
     }
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers in `minimal` and
+// `web_default` builds remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cull;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod look;
+#[cfg(not(target_arch = "wasm32"))]
+pub use cull::{
+    CULL_GRID_SIZE, CullOptions, CullTelemetry, ExposureTelemetry, HashCluster, LumaPercentiles,
+    MAX_CLUSTER_HASHES, MotionBlurTelemetry, SharpnessTelemetry, cluster_hashes_hamming,
+    compute_cull_telemetry, hamming_distance,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use icc::{
+    DEFAULT_GAMUT_DELTA_E_THRESHOLD, MAX_OUTPUT_PPI, MAX_VIEWING_DISTANCE_IN, MIN_OUTPUT_PPI,
+    MIN_VIEWING_DISTANCE_IN, OutputSharpenOptions, PrintMedia, SharpenAmount, SoftProofOptions,
+    SoftProofReport, SoftProofTransform, sharpen_for_output_rgba_f32,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use look::{
+    ChromaticEnvelope, EditDelta, LOOK_HUE_SECTORS, LOOK_PROFILE_VERSION, LOOK_QUANTILE_COUNT,
+    LookBounds, LookProfile, OutlierReason, SceneKey, SkinCorridor, SolveResult, SolveStatus,
+    TemporalSmoothOptions, TonalEnvelope, apply_edit_delta_rgba_f32, extract_look_profile,
+    extract_look_profile_from_refs, linear_srgb_to_oklab, oklab_to_linear_srgb, smooth_edit_deltas,
+    solve_look_profile,
+};

@@ -1235,3 +1235,42 @@ pub fn merge_raw_burst_wgpu(
         merge_raw_burst_wgpu_tiled(backend, frames, options, GpuTileConfig::default(), budget)?;
     Ok((merged, tel))
 }
+
+// M21 Wave 4 re-exports (appended at EOF to preserve wasm32 line numbers).
+#[cfg(feature = "jxl")]
+pub use libimg_codec::encode_jxl_with_gain_map;
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_codec::{
+    ComputedGainMap, DEFAULT_GAIN_MAP_OFFSET, GainMapChannelParams, GainMapComputeOptions,
+    GainMapParams, HdrReconstructOptions, MAX_GAIN_MAP_GAMMA, MAX_GAIN_MAP_HEADROOM_LOG2,
+    MAX_GAIN_MAP_LOG2_ABS, MAX_GAIN_MAP_OFFSET, MAX_GAIN_MAP_SCALE_FACTOR, MAX_HDRGM_XMP_BYTES,
+    MIN_GAIN_MAP_GAMMA, UltraHdrMetadataMode, apply_gain_map_rgba_f32, compute_gain_map,
+    decode_gain_map_image, encode_hdrgm_xmp, encode_iso_21496_1, parse_hdrgm_xmp, reconstruct_hdr,
+    reconstruct_hdr_with_options, resolve_gain_map_params,
+};
+#[cfg(feature = "exr")]
+pub use libimg_codec::{
+    DEFAULT_DWA_COMPRESSION_LEVEL, ExrDwaAcCompression, ExrDwaOptions, MAX_DWA_COMPRESSION_LEVEL,
+    encode_exr_dwa_with_budget, encode_exr_with_budget,
+};
+#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+pub use libimg_codec::{
+    JxlJhgmBox, encode_gain_map_jxl, encode_jxl_jhgm_box, encode_ultrahdr_jxl, parse_jxl_jhgm_box,
+};
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+pub use libimg_codec::{UltraHdrAvifOptions, encode_gain_map_avif, encode_ultrahdr_avif};
+#[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+pub use libimg_codec::{UltraHdrJpegOptions, encode_gain_map_jpeg, encode_ultrahdr_jpeg};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{
+    CULL_GRID_SIZE, ChromaticEnvelope, CullOptions, CullTelemetry, DEFAULT_GAMUT_DELTA_E_THRESHOLD,
+    EditDelta, ExposureTelemetry, HashCluster, LOOK_HUE_SECTORS, LOOK_PROFILE_VERSION,
+    LOOK_QUANTILE_COUNT, LookBounds, LookProfile, LumaPercentiles, MAX_CLUSTER_HASHES,
+    MAX_OUTPUT_PPI, MAX_VIEWING_DISTANCE_IN, MIN_OUTPUT_PPI, MIN_VIEWING_DISTANCE_IN,
+    MotionBlurTelemetry, OutlierReason, OutputSharpenOptions, PrintMedia, SceneKey, SharpenAmount,
+    SharpnessTelemetry, SkinCorridor, SoftProofOptions, SoftProofReport, SoftProofTransform,
+    SolveResult, SolveStatus, TemporalSmoothOptions, TonalEnvelope, apply_edit_delta_rgba_f32,
+    cluster_hashes_hamming, compute_cull_telemetry, extract_look_profile,
+    extract_look_profile_from_refs, hamming_distance, linear_srgb_to_oklab, oklab_to_linear_srgb,
+    sharpen_for_output_rgba_f32, smooth_edit_deltas, solve_look_profile,
+};

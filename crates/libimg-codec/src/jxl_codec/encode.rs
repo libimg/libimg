@@ -293,6 +293,19 @@ pub fn encode_jxl_with_budget(
     data: &[u8],
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
+    encode_jxl_with_gain_map(spec, data, None, budget)
+}
+
+/// Encode an interleaved 8- or 16-bit image as lossless Modular JPEG XL,
+/// optionally embedding an ISO/TS 21496-1 JXL [`crate::GainMap`] inside an
+/// ISO/IEC 18181-2 `jhgm` (version 0) container box under `budget`.
+pub fn encode_jxl_with_gain_map(
+    spec: &ImageSpec,
+    data: &[u8],
+    gain_map: Option<&crate::GainMap>,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    budget.validate()?;
     if spec.width == 0 || spec.height == 0 {
         return Err(ImgError::malformed(
             "JXL image dimensions must be positive",
@@ -523,10 +536,40 @@ pub fn encode_jxl_with_budget(
     }
 
     let codestream = out.into_bytes();
-    if let Some(ref exif) = spec.exif
-        && !exif.is_empty()
-    {
-        return Ok(wrap_container(&codestream, Some(exif)));
+    let exif = spec.exif.as_deref().filter(|e| !e.is_empty());
+    let jhgm = if let Some(gm) = gain_map {
+        if gm.image_format != crate::GainMapImageFormat::Jxl {
+            return Err(ImgError::unsupported(
+                format!(
+                    "cannot embed {:?} gain-map bitstream into a JXL jhgm box",
+                    gm.image_format
+                ),
+                None,
+            ));
+        }
+        let Some(ref iso) = gm.iso_21496 else {
+            return Err(ImgError::malformed(
+                "JXL jhgm gain map requires ISO 21496-1 binary metadata",
+                None,
+            ));
+        };
+        let total_meta = (exif.map_or(0, <[u8]>::len) as u64)
+            .checked_add(iso.len() as u64)
+            .ok_or_else(|| ImgError::overflow("jxl_enc_meta_total", None, None))?;
+        budget.check_metadata_bytes(total_meta)?;
+        let _ = crate::preflight::preflight_jxl(&gm.image_data, true, budget)?;
+        Some(super::header::encode_jhgm_box(
+            iso,
+            &[],
+            &[],
+            &gm.image_data,
+            budget,
+        )?)
+    } else {
+        None
+    };
+    if exif.is_some() || jhgm.is_some() {
+        return wrap_container(&codestream, exif, jhgm.as_deref(), budget);
     }
     Ok(codestream)
 }

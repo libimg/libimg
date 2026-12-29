@@ -1,5 +1,4 @@
-//! Bounded, zero-`unsafe` ISO/TS 21496-1 and UltraHDR gain-map types, parsers, and
-//! JPEG APP1/APP2/MPF inspection helpers.
+//! Bounded, zero-`unsafe` ISO/TS 21496-1 / UltraHDR gain-map types, parsers, and JPEG helpers.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -23,12 +22,11 @@ pub const JPEG_ICC_PREFIX: &[u8] = b"ICC_PROFILE\0";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GainMapKind {
-    /// ISO/TS 21496-1 binary gain-map metadata (JPEG APP2 or AVIF `tmap`).
+    /// ISO/TS 21496-1 binary gain-map metadata (JPEG APP2, AVIF `tmap`, or JXL `jhgm`).
     Iso21496,
     /// UltraHDR / Adobe XMP `hdrgm` gain-map metadata (without ISO 21496-1 binary payload).
     UltraHdrXmp,
-    /// Auxiliary HDR gain-map image item (`urn:com:photo:aux:hdrgainmap`) without attached
-    /// `tmap` or XMP metadata.
+    /// Auxiliary HDR gain-map item (`urn:com:photo:aux:hdrgainmap`) without `tmap`/XMP metadata.
     Auxiliary,
 }
 
@@ -40,6 +38,9 @@ pub enum GainMapImageFormat {
     Jpeg,
     /// Raw AV1 (`av01`) item payload (from an AVIF gain-map auxiliary / `tmap` item).
     Av1,
+    /// Bare JPEG XL codestream (from a JXL `jhgm` HDR gain-map box).
+    #[cfg(any(feature = "jxl", not(target_arch = "wasm32")))]
+    Jxl,
 }
 
 mod serde_arc_bytes {
@@ -71,8 +72,7 @@ mod serde_opt_arc_bytes {
     }
 }
 
-/// Preserved HDR gain-map payload extracted from a JPEG (MPF + ISO 21496-1 / XMP `hdrgm`)
-/// or AVIF (`tmap` / `urn:com:photo:aux:hdrgainmap`) container.
+/// Preserved HDR gain-map payload from a JPEG (MPF), AVIF (`tmap`/`auxl`), or JXL (`jhgm`).
 ///
 /// Cloning is `O(1)` because all byte buffers are stored in [`Arc<[u8]>`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

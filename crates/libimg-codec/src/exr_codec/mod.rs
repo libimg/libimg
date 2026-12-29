@@ -35,7 +35,13 @@ use self::compress::{
     compress_rle, compress_zip, decompress_pxr24, decompress_rle, decompress_zip,
     pxr24_uncompressed_len,
 };
-use self::dwa::{DwaScratch, decompress_dwa};
+pub use self::dwa::{
+    DEFAULT_DWA_COMPRESSION_LEVEL, ExrDwaAcCompression, ExrDwaOptions, MAX_DWA_COMPRESSION_LEVEL,
+};
+use self::dwa::{
+    DwaEncodeBlock, DwaEncodeScratch, DwaQuantTables, DwaScratch, compress_dwa, decompress_dwa,
+    zlib_worst_case_bytes,
+};
 use self::piz::{
     PizDecodeScratch, PizEncodeScratch, compress_piz, decode_piz_into_rgba,
     decode_piz_pair_into_rgba,
@@ -54,7 +60,7 @@ const RATIO_CHECK_FLOOR: u64 = 64 * 1024;
 
 pub(super) const ONE_F32_NE: [u8; 4] = 1.0_f32.to_ne_bytes();
 
-/// Lossless scanline compression method for OpenEXR encoding.
+/// Scanline compression method for OpenEXR encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ExrCompression {
     /// Uncompressed scanlines, 1 line per block (`NO_COMPRESSION = 0`).
@@ -68,6 +74,10 @@ pub enum ExrCompression {
     Zip,
     /// Bitmap LUT + 2D Haar wavelet + canonical Huffman, 32 lines per block (`PIZ = 4`).
     Piz,
+    /// Lossy 8x8 DCT + Huffman/DEFLATE (lossless RLE alpha), 32 lines per block (`DWAA = 8`).
+    Dwaa,
+    /// Lossy 8x8 DCT + Huffman/DEFLATE (lossless RLE alpha), 256 lines per block (`DWAB = 9`).
+    Dwab,
 }
 
 impl ExrCompression {
@@ -78,6 +88,8 @@ impl ExrCompression {
             Self::Zips => 2,
             Self::Zip => 3,
             Self::Piz => 4,
+            Self::Dwaa => 8,
+            Self::Dwab => 9,
         }
     }
 
@@ -85,8 +97,13 @@ impl ExrCompression {
         match self {
             Self::Uncompressed | Self::Rle | Self::Zips => 1,
             Self::Zip => 16,
-            Self::Piz => 32,
+            Self::Piz | Self::Dwaa => 32,
+            Self::Dwab => 256,
         }
+    }
+
+    const fn is_dwa(self) -> bool {
+        matches!(self, Self::Dwaa | Self::Dwab)
     }
 }
 
@@ -1935,13 +1952,98 @@ pub fn encode_exr(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
 }
 
 /// Encode `F32` / `F16` (`Gray`, `Rgb`, `Rgba`) pixel data as a single-part
-/// scanline OpenEXR v2 container with the requested lossless compression method,
-/// preserving full HDR range (`> 1.0`, `< 0.0`, `-0.0`, `NaN`, `±Inf`).
+/// scanline OpenEXR v2 container with the requested compression method.
+///
+/// Lossless modes (`Uncompressed`, `Rle`, `Zips`, `Zip`, `Piz`) preserve full
+/// HDR range (`> 1.0`, `< 0.0`, `-0.0`, `NaN`, `±Inf`). Lossy `Dwaa` and `Dwab`
+/// use [`ExrDwaOptions::default`] (`dwaCompressionLevel = 45.0`, `StaticHuffman`
+/// AC) and preserve alpha losslessly via OpenEXR RLE + zlib.
 pub fn encode_exr_with_options(
     spec: &ImageSpec,
     data: &[u8],
     options: ExrEncodeOptions,
 ) -> ImgResult<Vec<u8>> {
+    encode_exr_inner(spec, data, options, ExrDwaOptions::default(), None)
+}
+
+/// Encode `F32` / `F16` (`Gray`, `Rgb`, `Rgba`) pixel data as a single-part
+/// scanline OpenEXR v2 container under an explicit [`ResourceBudget`].
+pub fn encode_exr_with_budget(
+    spec: &ImageSpec,
+    data: &[u8],
+    options: ExrEncodeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    encode_exr_inner(spec, data, options, ExrDwaOptions::default(), Some(budget))
+}
+
+/// Encode `F32` / `F16` (`Gray`, `Rgb`, `Rgba`) pixel data as a lossy OpenEXR
+/// `DWAA` (32-scanline) or `DWAB` (256-scanline) v2 container with explicit
+/// [`ExrDwaOptions`] and [`ResourceBudget`].
+pub fn encode_exr_dwa_with_budget(
+    spec: &ImageSpec,
+    data: &[u8],
+    compression: ExrCompression,
+    dwa: ExrDwaOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    if !compression.is_dwa() {
+        return Err(ImgError::malformed(
+            format!("encode_exr_dwa_with_budget requires Dwaa or Dwab, got {compression:?}"),
+            None,
+        ));
+    }
+    dwa.validate()?;
+    encode_exr_inner(
+        spec,
+        data,
+        ExrEncodeOptions { compression },
+        dwa,
+        Some(budget),
+    )
+}
+
+fn enc_extend(out: &mut Vec<u8>, bytes: &[u8], live: Option<&mut LiveBudget<'_>>) -> ImgResult<()> {
+    match live {
+        Some(lb) => {
+            let need = out
+                .len()
+                .checked_add(bytes.len())
+                .ok_or_else(|| ImgError::overflow("exr_encode_out_len", None, None))?;
+            if need > out.capacity() {
+                let grow = out.capacity().saturating_mul(2).max(need);
+                let delta = (grow - out.capacity()) as u64;
+                let target = if lb.can_reserve(delta) { grow } else { need };
+                lb.ensure_cap(out, target)?;
+            }
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+        None => try_extend(out, bytes),
+    }
+}
+
+fn enc_alloc_zeroed(len: usize, live: Option<&mut LiveBudget<'_>>) -> ImgResult<Vec<u8>> {
+    match live {
+        Some(lb) => lb.alloc_zeroed(len),
+        None => try_alloc_zeroed(len),
+    }
+}
+
+fn encode_exr_inner(
+    spec: &ImageSpec,
+    data: &[u8],
+    options: ExrEncodeOptions,
+    dwa: ExrDwaOptions,
+    budget: Option<&ResourceBudget>,
+) -> ImgResult<Vec<u8>> {
+    if let Some(b) = budget {
+        b.validate()?;
+        b.check_spec(spec)?;
+    }
+    if options.compression.is_dwa() {
+        dwa.validate()?;
+    }
     spec.format.validate()?;
     if spec.width == 0 || spec.height == 0 {
         return Err(ImgError::malformed(
@@ -2024,7 +2126,10 @@ pub fn encode_exr_with_options(
         .checked_mul(8)
         .ok_or_else(|| ImgError::overflow("exr_encode_table", Some(num_chunks as u64), Some(8)))?;
 
-    // Build header with all 8 mandatory OpenEXR attributes in alphabetical order.
+    let mut live = budget.map(|b| LiveBudget::new(b, false));
+
+    // Build header with all 8 mandatory OpenEXR attributes (plus optional
+    // `dwaCompressionLevel` for DWAA/DWAB) in alphabetical order.
     let mut out = Vec::new();
     let initial_cap = 512usize.saturating_add(table_bytes).saturating_add(
         if options.compression == ExrCompression::Uncompressed {
@@ -2033,7 +2138,10 @@ pub fn encode_exr_with_options(
             expected.min(64 * 1024)
         },
     );
-    try_ensure_cap(&mut out, initial_cap)?;
+    match live.as_mut() {
+        Some(lb) => lb.ensure_cap(&mut out, initial_cap)?,
+        None => try_ensure_cap(&mut out, initial_cap)?,
+    }
 
     try_extend(&mut out, &EXR_MAGIC)?;
     try_extend(&mut out, &EXR_VERSION.to_le_bytes())?;
@@ -2065,6 +2173,14 @@ pub fn encode_exr_with_options(
     )?;
     write_attr(&mut out, b"dataWindow", b"box2i", &box_bytes)?;
     write_attr(&mut out, b"displayWindow", b"box2i", &box_bytes)?;
+    if options.compression.is_dwa() {
+        write_attr(
+            &mut out,
+            b"dwaCompressionLevel",
+            b"float",
+            &dwa.compression_level.to_le_bytes(),
+        )?;
+    }
     write_attr(&mut out, b"lineOrder", b"lineOrder", &[0])?;
     write_attr(
         &mut out,
@@ -2085,20 +2201,33 @@ pub fn encode_exr_with_options(
     let table_end = table_start.checked_add(table_bytes).ok_or_else(|| {
         ImgError::overflow("exr_encode_table_end", Some(table_start as u64), None)
     })?;
-    try_ensure_len(&mut out, table_end, 0)?;
+    match live.as_mut() {
+        Some(lb) => lb.ensure_len(&mut out, table_end, 0)?,
+        None => try_ensure_len(&mut out, table_end, 0)?,
+    }
 
-    let mut raw_buf = try_alloc_zeroed(max_block_bytes)?;
+    let mut raw_buf = enc_alloc_zeroed(max_block_bytes, live.as_mut())?;
     let mut aux_buf = match options.compression {
         ExrCompression::Rle | ExrCompression::Zips | ExrCompression::Zip => {
-            try_alloc_zeroed(max_block_bytes)?
+            enc_alloc_zeroed(max_block_bytes, live.as_mut())?
         }
-        ExrCompression::Uncompressed | ExrCompression::Piz => Vec::new(),
+        ExrCompression::Uncompressed
+        | ExrCompression::Piz
+        | ExrCompression::Dwaa
+        | ExrCompression::Dwab => Vec::new(),
     };
     let mut comp_buf = match options.compression {
-        ExrCompression::Rle | ExrCompression::Piz => try_alloc_zeroed(max_block_bytes)?,
+        ExrCompression::Rle | ExrCompression::Piz | ExrCompression::Dwaa | ExrCompression::Dwab => {
+            enc_alloc_zeroed(max_block_bytes, live.as_mut())?
+        }
         ExrCompression::Uncompressed | ExrCompression::Zips | ExrCompression::Zip => Vec::new(),
     };
     let mut piz_scratch = PizEncodeScratch::default();
+    let mut dwa_scratch = DwaEncodeScratch::default();
+    let dwa_quant = options
+        .compression
+        .is_dwa()
+        .then(|| DwaQuantTables::new(dwa.compression_level));
 
     for chunk_idx in 0..num_chunks {
         let y0 = chunk_idx * lpb;
@@ -2106,19 +2235,21 @@ pub fn encode_exr_with_options(
         let raw_len = rows * row_bytes;
         let src_slice = &data[y0 * row_bytes..(y0 + rows) * row_bytes];
         let raw = &mut raw_buf[..raw_len];
-        pack_scanline_block_le(src_slice, w, rows, bps, channel_order, raw);
+        if !options.compression.is_dwa() {
+            pack_scanline_block_le(src_slice, w, rows, bps, channel_order, raw);
+        }
 
         let chunk_off = out.len() as u64;
         let slot = table_start + chunk_idx * 8;
         out[slot..slot + 8].copy_from_slice(&chunk_off.to_le_bytes());
 
         let y_i32 = y0 as i32;
-        try_extend(&mut out, &y_i32.to_le_bytes())?;
+        enc_extend(&mut out, &y_i32.to_le_bytes(), live.as_mut())?;
 
         match options.compression {
             ExrCompression::Uncompressed => {
-                try_extend(&mut out, &(raw_len as i32).to_le_bytes())?;
-                try_extend(&mut out, raw)?;
+                enc_extend(&mut out, &(raw_len as i32).to_le_bytes(), live.as_mut())?;
+                enc_extend(&mut out, raw, live.as_mut())?;
             }
             ExrCompression::Rle => {
                 let payload =
@@ -2126,18 +2257,34 @@ pub fn encode_exr_with_options(
                         Some(clen) => &comp_buf[..clen],
                         None => raw,
                     };
-                try_extend(&mut out, &(payload.len() as i32).to_le_bytes())?;
-                try_extend(&mut out, payload)?;
+                enc_extend(
+                    &mut out,
+                    &(payload.len() as i32).to_le_bytes(),
+                    live.as_mut(),
+                )?;
+                enc_extend(&mut out, payload, live.as_mut())?;
             }
             ExrCompression::Zips | ExrCompression::Zip => {
+                let zbound = zlib_worst_case_bytes(raw_len);
+                if let Some(lb) = live.as_mut() {
+                    lb.reserve(zbound)?;
+                }
                 let zipped = compress_zip(raw, &mut aux_buf[..raw_len]);
                 let payload = if zipped.len() < raw_len {
                     zipped.as_slice()
                 } else {
                     raw
                 };
-                try_extend(&mut out, &(payload.len() as i32).to_le_bytes())?;
-                try_extend(&mut out, payload)?;
+                enc_extend(
+                    &mut out,
+                    &(payload.len() as i32).to_le_bytes(),
+                    live.as_mut(),
+                )?;
+                enc_extend(&mut out, payload, live.as_mut())?;
+                drop(zipped);
+                if let Some(lb) = live.as_mut() {
+                    lb.release(zbound);
+                }
             }
             ExrCompression::Piz => {
                 let payload = match compress_piz(
@@ -2152,8 +2299,44 @@ pub fn encode_exr_with_options(
                     Some(clen) => &comp_buf[..clen],
                     None => raw,
                 };
-                try_extend(&mut out, &(payload.len() as i32).to_le_bytes())?;
-                try_extend(&mut out, payload)?;
+                enc_extend(
+                    &mut out,
+                    &(payload.len() as i32).to_le_bytes(),
+                    live.as_mut(),
+                )?;
+                enc_extend(&mut out, payload, live.as_mut())?;
+            }
+            ExrCompression::Dwaa | ExrCompression::Dwab => {
+                let Some(ref quant) = dwa_quant else {
+                    return Err(ImgError::malformed("missing DWA quantization table", None));
+                };
+                let blk = DwaEncodeBlock {
+                    src: src_slice,
+                    width: w,
+                    height: rows,
+                    bps,
+                    num_ch,
+                    ac_compression: dwa.ac_compression,
+                };
+                let payload = match compress_dwa(
+                    blk,
+                    quant,
+                    &mut comp_buf[..raw_len],
+                    &mut dwa_scratch,
+                    live.as_mut(),
+                )? {
+                    Some(clen) => &comp_buf[..clen],
+                    None => {
+                        pack_scanline_block_le(src_slice, w, rows, bps, channel_order, raw);
+                        &*raw
+                    }
+                };
+                enc_extend(
+                    &mut out,
+                    &(payload.len() as i32).to_le_bytes(),
+                    live.as_mut(),
+                )?;
+                enc_extend(&mut out, payload, live.as_mut())?;
             }
         }
     }

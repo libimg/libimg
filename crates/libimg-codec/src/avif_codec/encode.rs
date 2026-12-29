@@ -2179,3 +2179,60 @@ fn encode_avif_frames_inner(
     }
     Ok(out)
 }
+
+/// Encode a `Gray` or `Rgb` (`U8`/`U16`) gain-map image into a raw still-picture
+/// AV1 OBU bitstream and its 4-byte `av1C` configuration record under `budget`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn encode_av1_gain_map_item(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: AvifEncodeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<(Vec<u8>, [u8; 4])> {
+    if spec.width == 0 || spec.height == 0 {
+        return Err(ImgError::malformed(
+            "AVIF gain-map encoder requires non-zero dimensions",
+            None,
+        ));
+    }
+    validate_avif_encode_options(opts)?;
+    budget.validate()?;
+    let _ = budget.check_dimensions(spec.width, spec.height)?;
+    if spec.width > AV1_MAX_DIMENSION || spec.height > AV1_MAX_DIMENSION {
+        return Err(ImgError::unsupported(
+            format!(
+                "AVIF gain-map dimensions {}x{} exceed AV1 maximum {AV1_MAX_DIMENSION}",
+                spec.width, spec.height
+            ),
+            None,
+        ));
+    }
+    if spec.format.is_planar {
+        return Err(ImgError::unsupported(
+            "AVIF gain-map encoder requires interleaved pixels",
+            None,
+        ));
+    }
+    if !matches!(spec.format.layout, ChannelLayout::Gray | ChannelLayout::Rgb) {
+        return Err(ImgError::unsupported(
+            format!(
+                "AVIF gain-map encoder requires Gray or Rgb layout, got {:?}",
+                spec.format.layout
+            ),
+            None,
+        ));
+    }
+    let expected = spec.buffer_bytes()?;
+    if data.len() != expected {
+        return Err(ImgError::malformed_bounds(
+            "AVIF gain-map input byte length mismatch",
+            None,
+            expected as u64,
+            data.len() as u64,
+        ));
+    }
+    validate_avif_pixel_format(spec.format)?;
+    let mut live = LiveBudget::new(budget);
+    let parts = encode_frame_parts(spec, data, opts, true, 0, &mut live)?;
+    Ok((parts.color_obu, parts.color_desc.av1c))
+}

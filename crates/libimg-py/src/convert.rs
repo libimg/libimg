@@ -188,6 +188,7 @@ pub(crate) const fn gain_map_image_format_str(format: GainMapImageFormat) -> &'s
     match format {
         GainMapImageFormat::Jpeg => "jpeg",
         GainMapImageFormat::Av1 => "av1",
+        GainMapImageFormat::Jxl => "jxl",
     }
 }
 

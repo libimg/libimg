@@ -1598,3 +1598,14 @@ fn repremul_rgb(r: f32, g: f32, b: f32, alpha: f32, premul: bool) -> (f32, f32, 
         (r * a, g * a, b * a)
     }
 }
+
+// Appended at EOF so `wasm32` line numbers in `minimal`/`web_default` remain
+// byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+mod softproof;
+#[cfg(not(target_arch = "wasm32"))]
+pub use softproof::{
+    DEFAULT_GAMUT_DELTA_E_THRESHOLD, MAX_OUTPUT_PPI, MAX_VIEWING_DISTANCE_IN, MIN_OUTPUT_PPI,
+    MIN_VIEWING_DISTANCE_IN, OutputSharpenOptions, PrintMedia, SharpenAmount, SoftProofOptions,
+    SoftProofReport, SoftProofTransform, sharpen_for_output_rgba_f32,
+};

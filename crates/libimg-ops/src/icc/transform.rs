@@ -1674,3 +1674,189 @@ fn interp_clut_4d(
     }
     out
 }
+
+// Appended at EOF so `wasm32` line numbers in `minimal`/`web_default` remain
+// byte-identical (`+0 B`).
+
+/// Compiled single-direction `device -> PCS XYZ (D50)` stage for soft-proofing.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub(super) struct PcsForward(SrcStage);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PcsForward {
+    pub(super) fn compile(
+        profile: &ParsedProfile,
+        intent: RenderingIntent,
+        interp: ClutInterpolation,
+        live: &mut LiveBudget<'_>,
+    ) -> ImgResult<Self> {
+        let stage = if let Some(lut) = profile.select_a_to_b(intent) {
+            SrcStage::Lut {
+                lut: compile_lut(lut, true, false, interp, live)?,
+                pcs: profile.pcs,
+                v2_lab: lut.uses_v2_lab_encoding(),
+            }
+        } else {
+            match profile.color_space {
+                ProfileColorSpace::Rgb => SrcStage::RgbMatrix {
+                    curves: compile_rgb_curves(profile, true, live)?,
+                    to_xyz: mat3_to_f32(&rgb_to_xyz_d50(profile)?),
+                },
+                ProfileColorSpace::Gray => SrcStage::GrayShaper {
+                    curve: compile_gray_curve(profile, true, live)?,
+                    is_lab: profile.pcs == PcsSpace::Lab,
+                },
+                ProfileColorSpace::Cmyk => {
+                    return Err(ImgError::malformed(
+                        "CMYK ICC profile has no A2B LUT tag for soft-proofing",
+                        None,
+                    ));
+                }
+            }
+        };
+        Ok(Self(stage))
+    }
+
+    #[inline]
+    pub(super) fn eval_xyz(&self, input: [f32; MAX_LUT_CHANNELS]) -> [f32; 3] {
+        let xyz = match &self.0 {
+            SrcStage::RgbMatrix { curves, to_xyz } => {
+                let lin = [
+                    curves[0].eval(sanitize_unit(input[0])),
+                    curves[1].eval(sanitize_unit(input[1])),
+                    curves[2].eval(sanitize_unit(input[2])),
+                ];
+                mul_mat3_vec_f32(to_xyz, lin)
+            }
+            SrcStage::GrayShaper { curve, is_lab } => {
+                let v = curve.eval(sanitize_unit(input[0]));
+                if *is_lab {
+                    lab_v4_norm_to_xyz([v, 128.0 / 255.0, 128.0 / 255.0])
+                } else {
+                    [
+                        v * (D50_XYZ[0] as f32),
+                        v * (D50_XYZ[1] as f32),
+                        v * (D50_XYZ[2] as f32),
+                    ]
+                }
+            }
+            SrcStage::Lut { lut, pcs, v2_lab } => {
+                let raw = lut.eval(input.map(sanitize_unit));
+                let p = [raw[0], raw[1], raw[2]];
+                match pcs {
+                    PcsSpace::Xyz => pcs_xyz_norm_to_xyz(p),
+                    PcsSpace::Lab => {
+                        let lab = if *v2_lab { lab_v2_to_v4_norm(p) } else { p };
+                        lab_v4_norm_to_xyz(lab)
+                    }
+                }
+            }
+        };
+        xyz.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+    }
+}
+
+/// Compiled single-direction `PCS XYZ (D50) -> device` stage for soft-proofing
+/// (supports RGB, Gray, and CMYK `B2A*` LUT proofing profiles).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub(super) struct PcsInverse(DstStage);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PcsInverse {
+    pub(super) fn compile(
+        profile: &ParsedProfile,
+        intent: RenderingIntent,
+        interp: ClutInterpolation,
+        live: &mut LiveBudget<'_>,
+    ) -> ImgResult<Self> {
+        let stage = if let Some(lut) = profile.select_b_to_a(intent) {
+            DstStage::Lut {
+                lut: compile_lut(lut, false, profile.pcs == PcsSpace::Xyz, interp, live)?,
+                pcs: profile.pcs,
+                v2_lab: lut.uses_v2_lab_encoding(),
+            }
+        } else {
+            match profile.color_space {
+                ProfileColorSpace::Rgb => {
+                    let to_xyz = rgb_to_xyz_d50(profile)?;
+                    let from_xyz = invert_mat3(&to_xyz).ok_or_else(|| {
+                        ImgError::malformed("ICC RGB colorant matrix is singular", None)
+                    })?;
+                    DstStage::RgbMatrix {
+                        from_xyz: mat3_to_f32(&from_xyz),
+                        curves: compile_rgb_curves(profile, false, live)?,
+                    }
+                }
+                ProfileColorSpace::Gray => DstStage::GrayShaper {
+                    curve: compile_gray_curve(profile, false, live)?,
+                    is_lab: profile.pcs == PcsSpace::Lab,
+                },
+                ProfileColorSpace::Cmyk => {
+                    return Err(ImgError::malformed(
+                        "CMYK ICC proofing profile has no B2A LUT tag",
+                        None,
+                    ));
+                }
+            }
+        };
+        Ok(Self(stage))
+    }
+
+    #[inline]
+    pub(super) fn eval_device(&self, xyz: [f32; 3]) -> [f32; MAX_LUT_CHANNELS] {
+        let xyz = xyz.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        match &self.0 {
+            DstStage::RgbMatrix { from_xyz, curves } => {
+                let lin = mul_mat3_vec_f32(from_xyz, xyz);
+                [
+                    sanitize_unit(curves[0].eval(lin[0])),
+                    sanitize_unit(curves[1].eval(lin[1])),
+                    sanitize_unit(curves[2].eval(lin[2])),
+                    0.0,
+                ]
+            }
+            DstStage::GrayShaper { curve, is_lab } => {
+                let v = if *is_lab {
+                    xyz_to_lab_v4_norm(xyz)[0]
+                } else {
+                    xyz[1]
+                };
+                [sanitize_unit(curve.eval(v)), 0.0, 0.0, 0.0]
+            }
+            DstStage::Lut { lut, pcs, v2_lab } => {
+                let p = match pcs {
+                    PcsSpace::Xyz => xyz_to_pcs_xyz_norm(xyz),
+                    PcsSpace::Lab => {
+                        let lab = xyz_to_lab_v4_norm(xyz);
+                        if *v2_lab { lab_v4_to_v2_norm(lab) } else { lab }
+                    }
+                };
+                lut.eval([p[0], p[1], p[2], 0.0]).map(sanitize_unit)
+            }
+        }
+    }
+
+    /// Return unclipped linear RGB when this stage is an RGB matrix-shaper.
+    #[inline]
+    pub(super) fn eval_unclipped_rgb_linear(&self, xyz: [f32; 3]) -> Option<[f32; 3]> {
+        match &self.0 {
+            DstStage::RgbMatrix { from_xyz, .. } => Some(mul_mat3_vec_f32(from_xyz, xyz)),
+            _ => None,
+        }
+    }
+}
+
+/// Compute diagonal `wtpt_src / wtpt_dst` scaling for ICC-absolute colorimetric
+/// paper-white simulation (ICC.1:2022 §6.3.2.2).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn compute_abs_xyz_scale(
+    src: &ParsedProfile,
+    dst: &ParsedProfile,
+) -> ImgResult<[f32; 3]> {
+    match compute_pcs_adaptation(src, dst, RenderingIntent::AbsoluteColorimetric)? {
+        Some(m) => Ok([m[0][0] as f32, m[1][1] as f32, m[2][2] as f32]),
+        None => Ok([1.0, 1.0, 1.0]),
+    }
+}

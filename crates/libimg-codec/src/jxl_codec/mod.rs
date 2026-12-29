@@ -34,8 +34,11 @@ use libimg_core::{
 use crate::DecodedImage;
 use crate::preflight::{self, ContainerKind, PreflightReport};
 
-pub use encode::encode_jxl_with_budget;
+pub use encode::{encode_jxl_with_budget, encode_jxl_with_gain_map};
+pub(crate) use header::annotate_jxl_preflight_jhgm;
 pub use header::{JXL_CODESTREAM_MAGIC, JXL_CONTAINER_MAGIC};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use header::{encode_jhgm_box, parse_jhgm_box};
 
 use bits::{BitReader, try_alloc_filled};
 use header::{parse_container, read_codestream_header, read_frame_header, read_toc};
@@ -46,6 +49,18 @@ use vardct::{XybTarget, decode_vardct_frame, quantize_sample, xyb_to_encoded_rgb
 /// [`ResourceBudget::default`].
 pub fn encode_jxl(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     encode_jxl_with_budget(spec, data, &ResourceBudget::default())
+}
+
+/// Registry encoder adapter preserving attached JXL `jhgm` gain maps (ignoring
+/// non-JXL gain-map bitstreams, matching JPEG and AVIF dispatch).
+pub(crate) fn encode_jxl_dispatch(
+    spec: &ImageSpec,
+    data: &[u8],
+    gain_map: Option<&crate::GainMap>,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    let jxl_gm = gain_map.filter(|gm| gm.image_format == crate::GainMapImageFormat::Jxl);
+    encode_jxl_with_gain_map(spec, data, jxl_gm, budget)
 }
 
 /// Decode a bare or container-wrapped JPEG XL (Modular or lossy VarDCT/XYB)
@@ -289,5 +304,27 @@ pub(crate) fn decode_jxl_preflighted(
         ..DecodeCapabilities::default()
     };
 
-    DecodedImage::new(spec, capabilities, out)
+    let gain_map = if let Some(jhgm) = container.jhgm {
+        let gm_rep = preflight::preflight_jxl(jhgm.codestream, true, budget)?;
+        let gm_live = (out.len() as u64)
+            .checked_add(jhgm.codestream.len() as u64)
+            .and_then(|v| v.checked_add(jhgm.iso_21496.len() as u64))
+            .ok_or_else(|| ImgError::overflow("jxl_gainmap_live_bytes", None, None))?;
+        budget.check_alloc_bytes(gm_live)?;
+        Some(crate::GainMap {
+            kind: crate::GainMapKind::Iso21496,
+            image_format: crate::GainMapImageFormat::Jxl,
+            image_data: Arc::from(jhgm.codestream),
+            width: gm_rep.width,
+            height: gm_rep.height,
+            iso_21496: Some(Arc::from(jhgm.iso_21496)),
+            xmp: None,
+            primary_xmp: None,
+            av1c: None,
+        })
+    } else {
+        None
+    };
+
+    Ok(DecodedImage::new(spec, capabilities, out)?.with_gain_map(gain_map))
 }

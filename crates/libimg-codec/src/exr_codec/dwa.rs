@@ -12,8 +12,11 @@
 
 use libimg_core::{ImgError, ImgResult};
 
-use super::compress::{decompress_zlib_exact, rle_decompress_raw, unpredict_and_reorder};
-use super::huf::{HufDecodeScratch, huf_decompress};
+use super::compress::{
+    compress_zip, decompress_zlib_exact, rle_compress_raw_bounded, rle_decompress_raw,
+    unpredict_and_reorder,
+};
+use super::huf::{HufDecodeScratch, HufEncodeScratch, huf_compress_bounded, huf_decompress};
 use super::{
     BlockClip, ExrChannel, ExrChannelMode, ExrSampleType, LiveBudget, ONE_F32_NE, f16_to_f32,
     f16_to_f32_bits, f32_to_f16_bits, pack_rgba,
@@ -317,6 +320,16 @@ fn classify_channels(
     csc_sets: &mut Vec<[usize; 3]>,
     live: &mut LiveBudget<'_>,
 ) -> ImgResult<()> {
+    // Bound O(channels * rules) and O(channels^2) classification work on crafted headers.
+    const MAX_CLASSIFY_STEPS: usize = 1_048_576;
+    if channels.len().saturating_mul(rules.len()) > MAX_CLASSIFY_STEPS
+        || channels.len().saturating_mul(channels.len()) > MAX_CLASSIFY_STEPS
+    {
+        return Err(ImgError::malformed(
+            "OpenEXR DWA channel/rule classification count exceeds limit",
+            None,
+        ));
+    }
     schemes.fill(Scheme::Unknown);
     csc_sets.clear();
 
@@ -1616,6 +1629,18 @@ pub(super) fn decompress_dwa(
             None,
         ));
     }
+    if (dc_comp != 0 && dc_count == 0) || (ac_comp != 0 && ac_count == 0) {
+        return Err(ImgError::malformed(
+            "OpenEXR DWA unexpected compressed DCT stream for zero count",
+            None,
+        ));
+    }
+    if ac_compression != AC_STATIC_HUFFMAN && ac_compression != AC_DEFLATE {
+        return Err(ImgError::malformed(
+            format!("invalid OpenEXR DWA AC compression mode {ac_compression}"),
+            None,
+        ));
+    }
 
     let direct_rgb_csc = channels.len() == 3
         && req_unknown == 0
@@ -1867,4 +1892,725 @@ pub(super) fn decompress_dwa(
     }
 
     Ok(false)
+}
+
+// ============================================================================
+// Clean-room OpenEXR DWAA (8) / DWAB (9) v2 encoder
+// ============================================================================
+
+/// Default OpenEXR `dwaCompressionLevel` attribute value (visually lossless ~45).
+pub const DEFAULT_DWA_COMPRESSION_LEVEL: f32 = 45.0;
+
+/// Maximum accepted `dwaCompressionLevel` value for [`ExrDwaOptions`].
+pub const MAX_DWA_COMPRESSION_LEVEL: f32 = 100_000.0;
+
+/// Conservative upper bound on [`HufEncodeScratch`] heap footprint in bytes
+/// (`65_537 * (4 + 8 + 8 + 8 + 8 + 1)`).
+const HUF_ENC_SCRATCH_MAX_BYTES: u64 = 65_537 * 37;
+
+/// Largest finite IEEE-754 binary16 magnitude.
+const F16_MAX_FINITE: f32 = 65_504.0;
+
+/// Half-range (`0..32768`) non-negative `f16 -> nonlinear f32` LUT length.
+const DWA_NL_LUT_LEN: usize = 32_768;
+
+/// AC entropy coding mode for OpenEXR `DWAA`/`DWAB` encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExrDwaAcCompression {
+    /// OpenEXR 16-bit canonical Huffman (`0`), falling back to [`Self::Deflate`]
+    /// when a tight [`libimg_core::ResourceBudget`] cannot fit Huffman scratch or
+    /// when the Huffman payload exceeds the bounded output buffer.
+    #[default]
+    StaticHuffman,
+    /// RFC 1950 zlib/DEFLATE over little-endian `u16` AC words (`1`).
+    Deflate,
+}
+
+/// Options controlling lossy OpenEXR `DWAA` (32-scanline) and `DWAB` (256-scanline)
+/// encoding via [`super::encode_exr_dwa_with_budget`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExrDwaOptions {
+    /// Lossy quantization level written to the `dwaCompressionLevel` header
+    /// attribute (`0.0` skips AC quantization beyond `f16` DCT rounding;
+    /// default [`DEFAULT_DWA_COMPRESSION_LEVEL`] = `45.0`; higher = smaller/lossier).
+    pub compression_level: f32,
+    /// Entropy coder used for the RLE-coded AC coefficient stream.
+    pub ac_compression: ExrDwaAcCompression,
+}
+
+impl Default for ExrDwaOptions {
+    fn default() -> Self {
+        Self {
+            compression_level: DEFAULT_DWA_COMPRESSION_LEVEL,
+            ac_compression: ExrDwaAcCompression::StaticHuffman,
+        }
+    }
+}
+
+impl ExrDwaOptions {
+    /// Validate that `compression_level` is finite and within
+    /// `0.0..=MAX_DWA_COMPRESSION_LEVEL`.
+    pub fn validate(&self) -> ImgResult<()> {
+        if !self.compression_level.is_finite()
+            || self.compression_level < 0.0
+            || self.compression_level > MAX_DWA_COMPRESSION_LEVEL
+        {
+            return Err(ImgError::malformed(
+                format!(
+                    "OpenEXR dwaCompressionLevel must be finite in 0..={MAX_DWA_COMPRESSION_LEVEL}, got {}",
+                    self.compression_level
+                ),
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Standard ITU-T T.81 Annex K Table K.1 luminance perceptual weights (row-major 8x8).
+const T81_LUMA_WEIGHTS: [u8; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, //
+    12, 12, 14, 19, 26, 58, 60, 55, //
+    14, 13, 16, 24, 40, 57, 69, 56, //
+    14, 17, 22, 29, 51, 87, 80, 62, //
+    18, 22, 37, 56, 68, 109, 103, 77, //
+    24, 35, 55, 64, 81, 104, 113, 92, //
+    49, 64, 78, 87, 103, 121, 120, 101, //
+    72, 92, 95, 98, 103, 100, 103, 99,
+];
+
+/// Standard ITU-T T.81 Annex K Table K.2 chrominance perceptual weights (row-major 8x8).
+const T81_CHROMA_WEIGHTS: [u8; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, //
+    18, 21, 26, 66, 99, 99, 99, 99, //
+    24, 26, 56, 99, 99, 99, 99, 99, //
+    47, 66, 99, 99, 99, 99, 99, 99, //
+    99, 99, 99, 99, 99, 99, 99, 99, //
+    99, 99, 99, 99, 99, 99, 99, 99, //
+    99, 99, 99, 99, 99, 99, 99, 99, //
+    99, 99, 99, 99, 99, 99, 99, 99,
+];
+
+/// Precomputed per-zigzag AC quantization tolerances for one DWA encode call.
+pub(super) struct DwaQuantTables {
+    luma_tol: [f32; 64],
+    chroma_tol: [f32; 64],
+    lossless_ac: bool,
+}
+
+impl DwaQuantTables {
+    pub(super) fn new(compression_level: f32) -> Self {
+        let base_err = compression_level / 100_000.0;
+        let mut luma_tol = [0.0f32; 64];
+        let mut chroma_tol = [0.0f32; 64];
+        if base_err > 0.0 {
+            for zi in 1..64 {
+                let r = ZIGZAG_TO_RASTER[zi] as usize;
+                luma_tol[zi] = base_err * f32::from(T81_LUMA_WEIGHTS[r]);
+                chroma_tol[zi] = base_err * f32::from(T81_CHROMA_WEIGHTS[r]);
+            }
+        }
+        Self {
+            luma_tol,
+            chroma_tol,
+            lossless_ac: base_err == 0.0,
+        }
+    }
+}
+
+/// Reusable, [`LiveBudget`]-accounted scratch buffers for `DWAA`/`DWAB` encoding.
+#[derive(Default)]
+pub(super) struct DwaEncodeScratch {
+    ac: Vec<u16>,
+    ac_bytes: Vec<u8>,
+    dc: Vec<u8>,
+    dc_pred: Vec<u8>,
+    rle_planes: Vec<u8>,
+    rle_enc: Vec<u8>,
+    to_nonlinear: Vec<f32>,
+    huf: HufEncodeScratch,
+    huf_reserved: bool,
+}
+
+/// Input layout descriptor for [`compress_dwa`].
+#[derive(Clone, Copy)]
+pub(super) struct DwaEncodeBlock<'a> {
+    /// Interleaved native-endian source pixels for this scanline block.
+    pub src: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+    /// `2` for `F16`, `4` for `F32`.
+    pub bps: usize,
+    /// Number of interleaved source channels: `1` (`Y`), `3` (`RGB`), or `4` (`RGBA`).
+    pub num_ch: usize,
+    pub ac_compression: ExrDwaAcCompression,
+}
+
+/// Exact inverse of [`dwa_to_linear_half`]: maps finite linear values into the
+/// DWA perceptual domain (`x^(1/2.2)` on `[0, 1]`, `1 + ln(x)/2.2` above `1`).
+/// Non-finite (`NaN`/`±Inf`) inputs map to `0.0` so DCT blocks remain bounded;
+/// finite magnitudes exceeding `f16` max clamp to `65504.0`.
+#[inline]
+fn dwa_to_nonlinear_f32(lin: f32) -> f32 {
+    if !lin.is_finite() || lin == 0.0 {
+        return 0.0;
+    }
+    let a = lin.abs().min(F16_MAX_FINITE);
+    let nl = if a <= 1.0 {
+        a.powf(1.0 / 2.2)
+    } else {
+        1.0 + a.ln() * (1.0 / 2.2)
+    };
+    if lin < 0.0 { -nl } else { nl }
+}
+
+#[inline]
+fn read_nonlinear_sample(src: &[u8], byte_off: usize, is_f16: bool, nl_lut: Option<&[f32]>) -> f32 {
+    if is_f16 {
+        let h = u16::from_ne_bytes([src[byte_off], src[byte_off + 1]]);
+        let abs_h = (h & 0x7fff) as usize;
+        let mag = match nl_lut {
+            Some(lut) => lut[abs_h],
+            None => dwa_to_nonlinear_f32(f16_to_f32(abs_h as u16)),
+        };
+        if (h & 0x8000) != 0 && mag != 0.0 {
+            -mag
+        } else {
+            mag
+        }
+    } else {
+        let v = f32::from_ne_bytes([
+            src[byte_off],
+            src[byte_off + 1],
+            src[byte_off + 2],
+            src[byte_off + 3],
+        ]);
+        dwa_to_nonlinear_f32(v)
+    }
+}
+
+/// Forward BT.709 `R'G'B' -> Y'CbCr` (exact inverse of [`csc709_inverse`]).
+#[inline]
+fn csc709_forward(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    // Derived by inverting:
+    //   R = Y + 1.5747 * Cr, G = Y - 0.1873 * Cb - 0.4682 * Cr, B = Y + 1.8556 * Cb
+    //   => Y * (1 + 0.4682/1.5747 + 0.1873/1.8556) = (0.4682/1.5747)*R + G + (0.1873/1.8556)*B.
+    const KR: f32 = 0.212_639_66;
+    const KG: f32 = 0.715_172_5;
+    const KB: f32 = 0.072_187_84;
+    let y = KR * r + KG * g + KB * b;
+    let cb = (b - y) * (1.0 / 1.8556);
+    let cr = (r - y) * (1.0 / 1.5747);
+    (y, cb, cr)
+}
+
+/// Orthonormal 8x8 forward DCT-II (exact transpose of [`idct_8x8`]).
+#[inline]
+fn fdct_8x8(data: &mut [f32; 64]) {
+    // Pass 1: forward 1D DCT across all 8 columns.
+    for col in 0..8 {
+        let x0 = data[col];
+        let x1 = data[8 + col];
+        let x2 = data[16 + col];
+        let x3 = data[24 + col];
+        let x4 = data[32 + col];
+        let x5 = data[40 + col];
+        let x6 = data[48 + col];
+        let x7 = data[56 + col];
+
+        let g0 = x0 + x7;
+        let g1 = x1 + x6;
+        let g2 = x2 + x5;
+        let g3 = x3 + x4;
+        let b0 = x0 - x7;
+        let b1 = x1 - x6;
+        let b2 = x2 - x5;
+        let b3 = x3 - x4;
+
+        let t0 = g0 + g3;
+        let t3 = g1 + g2;
+        let t1 = g0 - g3;
+        let t2 = g1 - g2;
+
+        data[col] = IDCT_A * (t0 + t3);
+        data[32 + col] = IDCT_A * (t0 - t3);
+        data[16 + col] = IDCT_C * t1 + IDCT_F * t2;
+        data[48 + col] = IDCT_F * t1 - IDCT_C * t2;
+        data[8 + col] = IDCT_B * b0 + IDCT_D * b1 + IDCT_E * b2 + IDCT_G * b3;
+        data[24 + col] = IDCT_D * b0 - IDCT_G * b1 - IDCT_B * b2 - IDCT_E * b3;
+        data[40 + col] = IDCT_E * b0 - IDCT_B * b1 + IDCT_G * b2 + IDCT_D * b3;
+        data[56 + col] = IDCT_G * b0 - IDCT_E * b1 + IDCT_D * b2 - IDCT_B * b3;
+    }
+
+    // Pass 2: forward 1D DCT on each row.
+    for row in 0..8 {
+        let r = &mut data[row * 8..row * 8 + 8];
+        let (x0, x1, x2, x3, x4, x5, x6, x7) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+
+        let g0 = x0 + x7;
+        let g1 = x1 + x6;
+        let g2 = x2 + x5;
+        let g3 = x3 + x4;
+        let b0 = x0 - x7;
+        let b1 = x1 - x6;
+        let b2 = x2 - x5;
+        let b3 = x3 - x4;
+
+        let t0 = g0 + g3;
+        let t3 = g1 + g2;
+        let t1 = g0 - g3;
+        let t2 = g1 - g2;
+
+        r[0] = IDCT_A * (t0 + t3);
+        r[4] = IDCT_A * (t0 - t3);
+        r[2] = IDCT_C * t1 + IDCT_F * t2;
+        r[6] = IDCT_F * t1 - IDCT_C * t2;
+        r[1] = IDCT_B * b0 + IDCT_D * b1 + IDCT_E * b2 + IDCT_G * b3;
+        r[3] = IDCT_D * b0 - IDCT_G * b1 - IDCT_B * b2 - IDCT_E * b3;
+        r[5] = IDCT_E * b0 - IDCT_B * b1 + IDCT_G * b2 + IDCT_D * b3;
+        r[7] = IDCT_G * b0 - IDCT_E * b1 + IDCT_D * b2 - IDCT_B * b3;
+    }
+}
+
+/// Convert a finite `f32` DCT coefficient to a safe finite `f16` word, folding
+/// `-0.0` and `NaN` to `0` and clamping overflow to `±0x7bff` so an AC word can
+/// never collide with the `0xff00..=0xffff` DWA RLE escape codes.
+#[inline]
+fn coeff_to_safe_f16(v: f32) -> u16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let clamped = v.clamp(-F16_MAX_FINITE, F16_MAX_FINITE);
+    let h = f32_to_f16_bits(clamped);
+    if h == 0x8000 || (h & 0x7c00) == 0x7c00 {
+        0
+    } else {
+        h
+    }
+}
+
+/// Quantize one 8x8 DCT block's AC coefficients in zigzag order and append
+/// DWA RLE words (`0xff00` EOB, `0xffNN` zero-run) to `ac_out`.
+#[inline]
+fn quantize_and_rle_ac(
+    block: &[f32; 64],
+    tol: &[f32; 64],
+    lossless_ac: bool,
+    ac_out: &mut [u16],
+    ac_pos: &mut usize,
+) {
+    let mut pos = *ac_pos;
+    let mut zero_run = 0usize;
+    for zi in 1..64 {
+        let v = block[ZIGZAG_TO_RASTER[zi] as usize];
+        let h = if lossless_ac {
+            coeff_to_safe_f16(v)
+        } else {
+            let t = tol[zi];
+            if !v.is_finite() || v.abs() <= t {
+                0
+            } else {
+                let step = 2.0 * t;
+                coeff_to_safe_f16((v / step).round() * step)
+            }
+        };
+        if h == 0 {
+            zero_run += 1;
+        } else {
+            if zero_run > 0 {
+                ac_out[pos] = 0xff00 | (zero_run as u16);
+                pos += 1;
+                zero_run = 0;
+            }
+            ac_out[pos] = h;
+            pos += 1;
+        }
+    }
+    // Emit EOB whenever trailing zeros remain (including the all-zero DC-only block).
+    // When `zi == 63` is non-zero (`zero_run == 0`), the decoder stops at `zi == 64`.
+    if zero_run > 0 {
+        ac_out[pos] = 0xff00;
+        pos += 1;
+    }
+    *ac_pos = pos;
+}
+
+/// Write inline DWA v2 channel classification rules into `buf` (at most 18 bytes).
+fn write_v2_rules(num_ch: usize, ty: u8, buf: &mut [u8; 18]) -> usize {
+    // Each 4-byte rule: [suffix, 0x00, ((csc_idx + 1) << 4) | (scheme << 2) | ci, ty].
+    let mut pos = 2usize;
+    let push = |buf: &mut [u8; 18], pos: &mut usize, suffix: u8, value: u8| {
+        buf[*pos] = suffix;
+        buf[*pos + 1] = 0;
+        buf[*pos + 2] = value;
+        buf[*pos + 3] = ty;
+        *pos += 4;
+    };
+    if num_ch == 1 {
+        push(buf, &mut pos, b'y', 0x05); // csc=-1, LossyDct=1, ci=1
+    } else {
+        push(buf, &mut pos, b'r', 0x15); // csc=0, LossyDct=1, ci=1
+        push(buf, &mut pos, b'g', 0x25); // csc=1, LossyDct=1, ci=1
+        push(buf, &mut pos, b'b', 0x35); // csc=2, LossyDct=1, ci=1
+        if num_ch == 4 {
+            push(buf, &mut pos, b'a', 0x09); // csc=-1, Rle=2, ci=1
+        }
+    }
+    buf[0..2].copy_from_slice(&(pos as u16).to_le_bytes());
+    pos
+}
+
+/// Conservative upper bound on RFC 1950 zlib output bytes for an input of `n` bytes.
+#[inline]
+pub(super) fn zlib_worst_case_bytes(n: usize) -> u64 {
+    let nu = n as u64;
+    nu.saturating_add((nu / 16_383).saturating_add(1).saturating_mul(5))
+        .saturating_add(64)
+}
+
+fn ensure_enc_len<T: Copy>(
+    v: &mut Vec<T>,
+    len: usize,
+    fill: T,
+    live: Option<&mut LiveBudget<'_>>,
+) -> ImgResult<()> {
+    match live {
+        Some(lb) => lb.ensure_len(v, len, fill),
+        None => super::try_ensure_len(v, len, fill),
+    }
+}
+
+/// Compress one scanline block into an OpenEXR DWA v2 payload inside `dst`.
+///
+/// Returns `Ok(Some(written))` only when `written < dst.len()` (where
+/// `dst.len() == raw_len`), or `Ok(None)` when the caller should store the
+/// uncompressed raw scanline block instead.
+pub(super) fn compress_dwa(
+    blk: DwaEncodeBlock<'_>,
+    quant: &DwaQuantTables,
+    dst: &mut [u8],
+    sc: &mut DwaEncodeScratch,
+    mut live: Option<&mut LiveBudget<'_>>,
+) -> ImgResult<Option<usize>> {
+    use libimg_io::deflate::{CompressionLevel, compress_zlib};
+
+    let raw_len = dst.len();
+    let is_f16 = blk.bps == 2;
+    let ty = if is_f16 { 1u8 } else { 2u8 };
+    let mut rules_buf = [0u8; 18];
+    let rules_len = write_v2_rules(blk.num_ch, ty, &mut rules_buf);
+    let prefix_len = DWA_HEADER_BYTES + rules_len;
+    if raw_len <= prefix_len + 16 {
+        return Ok(None);
+    }
+
+    let w = blk.width;
+    let h = blk.height;
+    let pixels = w
+        .checked_mul(h)
+        .ok_or_else(|| ImgError::overflow("exr_dwa_enc_px", Some(w as u64), Some(h as u64)))?;
+    let num_dct = if blk.num_ch == 1 { 1usize } else { 3usize };
+    let has_alpha = blk.num_ch == 4;
+    let blocks_x = w.div_ceil(8);
+    let blocks_y = h.div_ceil(8);
+    let plane_blocks = blocks_x
+        .checked_mul(blocks_y)
+        .ok_or_else(|| ImgError::overflow("exr_dwa_enc_blocks", None, None))?;
+    let dc_count = plane_blocks
+        .checked_mul(num_dct)
+        .ok_or_else(|| ImgError::overflow("exr_dwa_enc_dc", None, None))?;
+    let dc_bytes = dc_count
+        .checked_mul(2)
+        .ok_or_else(|| ImgError::overflow("exr_dwa_enc_dc_bytes", None, None))?;
+    let max_ac = dc_count
+        .checked_mul(63)
+        .ok_or_else(|| ImgError::overflow("exr_dwa_enc_ac", None, None))?;
+
+    ensure_enc_len(&mut sc.dc, dc_bytes, 0, live.as_deref_mut())?;
+    ensure_enc_len(&mut sc.dc_pred, dc_bytes, 0, live.as_deref_mut())?;
+    ensure_enc_len(&mut sc.ac, max_ac, 0, live.as_deref_mut())?;
+
+    // Optional `f16 -> nonlinear f32` LUT for larger HALF blocks when budget permits.
+    if is_f16 && sc.to_nonlinear.is_empty() && pixels >= DWA_LUT_PIXEL_THRESHOLD {
+        let can_alloc = match live.as_deref() {
+            Some(lb) => lb.can_reserve((DWA_NL_LUT_LEN * 4) as u64),
+            None => true,
+        };
+        if can_alloc
+            && ensure_enc_len(
+                &mut sc.to_nonlinear,
+                DWA_NL_LUT_LEN,
+                0.0,
+                live.as_deref_mut(),
+            )
+            .is_ok()
+        {
+            sc.to_nonlinear[0] = 0.0;
+            for (i, slot) in sc.to_nonlinear[1..0x7c00].iter_mut().enumerate() {
+                *slot = dwa_to_nonlinear_f32(f16_to_f32((i + 1) as u16));
+            }
+            for slot in &mut sc.to_nonlinear[0x7c00..DWA_NL_LUT_LEN] {
+                *slot = 0.0;
+            }
+        }
+    }
+    let nl_lut = if sc.to_nonlinear.len() == DWA_NL_LUT_LEN {
+        Some(sc.to_nonlinear.as_slice())
+    } else {
+        None
+    };
+
+    // 1. Forward nonlinear transform, optional BT.709 CSC, 8x8 FDCT, quantize & AC RLE.
+    let px_stride = blk.num_ch * blk.bps;
+    let row_stride = w * px_stride;
+    let mut ac_pos = 0usize;
+    let mut b0 = [0.0f32; 64];
+    let mut b1 = [0.0f32; 64];
+    let mut b2 = [0.0f32; 64];
+
+    for by in 0..blocks_y {
+        let y0 = by * 8;
+        for bx in 0..blocks_x {
+            let x0 = bx * 8;
+            let b_idx = by * blocks_x + bx;
+            if num_dct == 1 {
+                for dy in 0..8 {
+                    let sy = (y0 + dy).min(h - 1);
+                    let r_off = sy * row_stride;
+                    for dx in 0..8 {
+                        let sx = (x0 + dx).min(w - 1);
+                        b0[dy * 8 + dx] =
+                            read_nonlinear_sample(blk.src, r_off + sx * px_stride, is_f16, nl_lut);
+                    }
+                }
+                fdct_8x8(&mut b0);
+                let dc_h = coeff_to_safe_f16(b0[0]);
+                sc.dc[b_idx * 2..b_idx * 2 + 2].copy_from_slice(&dc_h.to_le_bytes());
+                quantize_and_rle_ac(
+                    &b0,
+                    &quant.luma_tol,
+                    quant.lossless_ac,
+                    &mut sc.ac,
+                    &mut ac_pos,
+                );
+            } else {
+                for dy in 0..8 {
+                    let sy = (y0 + dy).min(h - 1);
+                    let r_off = sy * row_stride;
+                    for dx in 0..8 {
+                        let sx = (x0 + dx).min(w - 1);
+                        let p = r_off + sx * px_stride;
+                        let r = read_nonlinear_sample(blk.src, p, is_f16, nl_lut);
+                        let g = read_nonlinear_sample(blk.src, p + blk.bps, is_f16, nl_lut);
+                        let b = read_nonlinear_sample(blk.src, p + 2 * blk.bps, is_f16, nl_lut);
+                        let (y, cb, cr) = csc709_forward(r, g, b);
+                        let k = dy * 8 + dx;
+                        b0[k] = y;
+                        b1[k] = cb;
+                        b2[k] = cr;
+                    }
+                }
+                fdct_8x8(&mut b0);
+                fdct_8x8(&mut b1);
+                fdct_8x8(&mut b2);
+                let comps: [(&[f32; 64], &[f32; 64]); 3] = [
+                    (&b0, &quant.luma_tol),
+                    (&b1, &quant.chroma_tol),
+                    (&b2, &quant.chroma_tol),
+                ];
+                for (comp, (cbuf, tol)) in comps.into_iter().enumerate() {
+                    let dc_h = coeff_to_safe_f16(cbuf[0]);
+                    let d_off = (comp * plane_blocks + b_idx) * 2;
+                    sc.dc[d_off..d_off + 2].copy_from_slice(&dc_h.to_le_bytes());
+                    quantize_and_rle_ac(cbuf, tol, quant.lossless_ac, &mut sc.ac, &mut ac_pos);
+                }
+            }
+        }
+    }
+
+    let max_payload = raw_len - 1 - prefix_len;
+
+    // 2. Compress AC stream (UNKNOWN is empty, so AC sits directly at `dst[prefix_len..]`).
+    let mut ac_mode = AC_DEFLATE;
+    let mut ac_comp_len: Option<usize> = None;
+    if blk.ac_compression == ExrDwaAcCompression::StaticHuffman {
+        let can_huf = if sc.huf_reserved {
+            true
+        } else if let Some(lb) = live.as_deref_mut() {
+            if lb.can_reserve(HUF_ENC_SCRATCH_MAX_BYTES)
+                && lb.reserve(HUF_ENC_SCRATCH_MAX_BYTES).is_ok()
+            {
+                sc.huf_reserved = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            sc.huf_reserved = true;
+            true
+        };
+        if can_huf
+            && let Some(hlen) = huf_compress_bounded(
+                &sc.ac[..ac_pos],
+                &mut dst[prefix_len..prefix_len + max_payload],
+                &mut sc.huf,
+            )?
+            && hlen > 0
+        {
+            ac_mode = AC_STATIC_HUFFMAN;
+            ac_comp_len = Some(hlen);
+        }
+    }
+    let ac_comp = match ac_comp_len {
+        Some(n) => n,
+        None => {
+            let ac_raw_bytes = ac_pos
+                .checked_mul(2)
+                .ok_or_else(|| ImgError::overflow("exr_dwa_enc_ac_bytes", None, None))?;
+            ensure_enc_len(&mut sc.ac_bytes, ac_raw_bytes, 0, live.as_deref_mut())?;
+            for (slot, &word) in sc.ac_bytes[..ac_raw_bytes]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&sc.ac[..ac_pos])
+            {
+                *slot = word.to_le_bytes();
+            }
+            let zbound = zlib_worst_case_bytes(ac_raw_bytes);
+            if let Some(lb) = live.as_deref_mut() {
+                lb.reserve(zbound)?;
+            }
+            let zipped = compress_zlib(&sc.ac_bytes[..ac_raw_bytes], CompressionLevel::Fast);
+            let zlen = zipped.len();
+            let fits = zlen <= max_payload;
+            if fits {
+                dst[prefix_len..prefix_len + zlen].copy_from_slice(&zipped);
+            }
+            drop(zipped);
+            if let Some(lb) = live.as_deref_mut() {
+                lb.release(zbound);
+            }
+            if !fits {
+                return Ok(None);
+            }
+            ac_mode = AC_DEFLATE;
+            zlen
+        }
+    };
+
+    // 3. Compress DC stream (OpenEXR reorder + predictor + zlib).
+    let dc_off = prefix_len + ac_comp;
+    let rem_after_ac = raw_len - 1 - dc_off;
+    let dc_zbound = zlib_worst_case_bytes(dc_bytes);
+    if let Some(lb) = live.as_deref_mut() {
+        lb.reserve(dc_zbound)?;
+    }
+    let dc_zip = compress_zip(&sc.dc[..dc_bytes], &mut sc.dc_pred[..dc_bytes]);
+    let dc_comp = dc_zip.len();
+    let dc_fits = dc_comp <= rem_after_ac;
+    if dc_fits {
+        dst[dc_off..dc_off + dc_comp].copy_from_slice(&dc_zip);
+    }
+    drop(dc_zip);
+    if let Some(lb) = live.as_deref_mut() {
+        lb.release(dc_zbound);
+    }
+    if !dc_fits {
+        return Ok(None);
+    }
+
+    // 4. Compress optional lossless alpha channel (byte-plane split + raw RLE + zlib).
+    let rle_off = dc_off + dc_comp;
+    let rem_after_dc = raw_len - 1 - rle_off;
+    let (rle_comp, rle_unc, rle_raw) = if has_alpha {
+        let a_raw = pixels
+            .checked_mul(blk.bps)
+            .ok_or_else(|| ImgError::overflow("exr_dwa_enc_rle_raw", None, None))?;
+        let rle_cap = a_raw
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| ImgError::overflow("exr_dwa_enc_rle_cap", None, None))?;
+        ensure_enc_len(&mut sc.rle_planes, a_raw, 0, live.as_deref_mut())?;
+        ensure_enc_len(&mut sc.rle_enc, rle_cap, 0, live.as_deref_mut())?;
+        if is_f16 {
+            let (p0, p1) = sc.rle_planes[..a_raw].split_at_mut(pixels);
+            for i in 0..pixels {
+                let off = i * px_stride + 6;
+                let le = u16::from_ne_bytes([blk.src[off], blk.src[off + 1]]).to_le_bytes();
+                p0[i] = le[0];
+                p1[i] = le[1];
+            }
+        } else {
+            let (p01, p23) = sc.rle_planes[..a_raw].split_at_mut(pixels * 2);
+            let (p0, p1) = p01.split_at_mut(pixels);
+            let (p2, p3) = p23.split_at_mut(pixels);
+            for i in 0..pixels {
+                let off = i * px_stride + 12;
+                let le = u32::from_ne_bytes([
+                    blk.src[off],
+                    blk.src[off + 1],
+                    blk.src[off + 2],
+                    blk.src[off + 3],
+                ])
+                .to_le_bytes();
+                p0[i] = le[0];
+                p1[i] = le[1];
+                p2[i] = le[2];
+                p3[i] = le[3];
+            }
+        }
+        let Some(r_unc) =
+            rle_compress_raw_bounded(&sc.rle_planes[..a_raw], &mut sc.rle_enc[..rle_cap])
+        else {
+            return Ok(None);
+        };
+        let r_zbound = zlib_worst_case_bytes(r_unc);
+        if let Some(lb) = live.as_deref_mut() {
+            lb.reserve(r_zbound)?;
+        }
+        let r_zip = compress_zlib(&sc.rle_enc[..r_unc], CompressionLevel::Fast);
+        let r_comp = r_zip.len();
+        let r_fits = r_comp <= rem_after_dc;
+        if r_fits {
+            dst[rle_off..rle_off + r_comp].copy_from_slice(&r_zip);
+        }
+        drop(r_zip);
+        if let Some(lb) = live {
+            lb.release(r_zbound);
+        }
+        if !r_fits {
+            return Ok(None);
+        }
+        (r_comp, r_unc, a_raw)
+    } else {
+        (0usize, 0usize, 0usize)
+    };
+
+    // 5. Write 11-field DWA v2 header and inline channel rules.
+    let hdr: [u64; DWA_HEADER_FIELDS] = [
+        2,
+        0,
+        0,
+        ac_comp as u64,
+        dc_comp as u64,
+        rle_comp as u64,
+        rle_unc as u64,
+        rle_raw as u64,
+        ac_pos as u64,
+        dc_count as u64,
+        ac_mode,
+    ];
+    for (slot, val) in dst[..DWA_HEADER_BYTES]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(hdr)
+    {
+        *slot = val.to_le_bytes();
+    }
+    dst[DWA_HEADER_BYTES..prefix_len].copy_from_slice(&rules_buf[..rules_len]);
+
+    let total = rle_off + rle_comp;
+    debug_assert!(total < raw_len);
+    Ok(Some(total))
 }

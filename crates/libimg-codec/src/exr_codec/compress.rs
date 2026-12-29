@@ -123,7 +123,7 @@ pub(super) fn rle_decompress_raw(src: &[u8], dst: &mut [u8]) -> ImgResult<()> {
 /// Encode `src` with raw OpenEXR RLE into `dst` (which must have capacity
 /// `>= max_out`), returning `Some(written)` only when `written < max_out` so
 /// incompressible blocks bail out early and store raw bytes.
-fn rle_compress_raw_bounded(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+pub(super) fn rle_compress_raw_bounded(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     let limit = dst.len();
     let n = src.len();
     let mut run_start = 0usize;

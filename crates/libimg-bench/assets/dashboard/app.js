@@ -3410,18 +3410,35 @@ function computeSotaMatchups(rows) {
   // 2. Native JXL
   const jxlRows = rows.filter((r) => r.category === "jxl");
   const jxlLib = jxlRows.filter((r) => r.is_libimg);
-  const djxlRows = jxlRows.filter((r) => !r.is_libimg && r.engine_id.startsWith("djxl"));
+  const djxlLossless = jxlRows.filter(
+    (r) => !r.is_libimg && r.engine_id.startsWith("djxl") && r.workload_id !== "jxl_decode_vardct"
+  );
+  const djxlVardct = jxlRows.filter(
+    (r) => !r.is_libimg && r.engine_id.startsWith("djxl") && r.workload_id === "jxl_decode_vardct"
+  );
   const cjxlRows = jxlRows.filter((r) => !r.is_libimg && r.engine_id.startsWith("cjxl"));
   push(buildMatchup(
     "jxl-vs-djxl",
     "jxl",
-    "JXL Decode: libimg vs djxl CLI",
+    "JXL Lossless Decode: libimg vs djxl CLI",
     "libimg JXL (safe)",
-    djxlRows[0]?.engine_label || "djxl CLI",
+    djxlLossless[0]?.engine_label || "djxl CLI",
     "in-proc vs CLI",
-    pairByInput(jxlLib, djxlRows),
+    pairByInput(jxlLib, djxlLossless),
     "#/leaderboard?category=jxl"
   ));
+  if (djxlVardct.length) {
+    push(buildMatchup(
+      "jxl-vardct-vs-djxl",
+      "jxl",
+      "JXL VarDCT Decode: libimg vs djxl CLI",
+      "libimg JXL (safe)",
+      djxlVardct[0]?.engine_label || "djxl CLI",
+      "in-proc vs CLI",
+      pairByInput(jxlLib, djxlVardct),
+      "#/leaderboard?category=jxl"
+    ));
+  }
   push(buildMatchup(
     "jxl-vs-cjxl",
     "jxl",
@@ -3702,18 +3719,22 @@ function buildScoreboardCards(rows, matchups) {
   const jSup = jLib.filter((r) => r.parity_status !== "unsupported");
   const jUnsup = jLib.length - jSup.length;
   const jExact = jSup.filter((r) => r.parity_status === "bit_exact").length;
+  const jTol = jSup.filter((r) => r.parity_status === "within_tol" || r.parity_status === "verified").length;
   const mDjxl = findM("jxl-vs-djxl");
+  const mDjxlVd = findM("jxl-vardct-vs-djxl");
   const mCjxl = findM("jxl-vs-cjxl");
   cards.push({
     cat: "jxl",
-    badge: jSup.length ? `${jExact}/${jSup.length} exact` : "0 rows",
-    badgeVar: jExact === jSup.length && jSup.length > 0 ? "pass" : "accent",
+    badge: jSup.length
+      ? (jTol > 0 ? `${jExact} exact · ${jTol} tol` : `${jExact}/${jSup.length} exact`)
+      : "0 rows",
+    badgeVar: jExact + jTol === jSup.length && jSup.length > 0 ? "pass" : "accent",
     metric: mDjxl ? fmtSpeedup(mDjxl.geomean) : `${jExact} exact`,
     metricCls: mDjxl && mDjxl.geomean >= 1 ? "is-win" : "is-accent",
     sub: mDjxl
-      ? `dec vs djxl CLI${mCjxl ? ` · enc ${fmtSpeedup(mCjxl.geomean)} vs cjxl CLI` : ""}`
-      : "Pure-Rust lossless Modular JXL (forbid_unsafe)",
-    footL: jUnsup > 0 ? `${jSup.length} lossless · ${jUnsup} fail-closed` : `${new Set(jRows.map((r) => r.input_id)).size} cases`,
+      ? `dec vs djxl CLI${mDjxlVd ? ` · VarDCT ${fmtSpeedup(mDjxlVd.geomean)}` : ""}${mCjxl ? ` · enc ${fmtSpeedup(mCjxl.geomean)} vs cjxl CLI` : ""}`
+      : "Pure-Rust Modular + VarDCT JXL (forbid_unsafe)",
+    footL: jUnsup > 0 ? `${jSup.length} supported · ${jUnsup} fail-closed` : `${new Set(jRows.map((r) => r.input_id)).size} cases`,
     footR: "0 ext deps →",
   });
 

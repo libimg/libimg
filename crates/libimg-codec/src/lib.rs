@@ -793,3 +793,32 @@ pub fn encode_slice_with_budget(
 ) -> ImgResult<Vec<u8>> {
     registry::dispatch_encode(format, spec, data, gain_map, budget)
 }
+
+// Appended at the end of `lib.rs` so `wasm32` panic-location line numbers in
+// `minimal` and `web_default` builds remain byte-identical (`+0 B`).
+#[cfg(feature = "exr")]
+pub use exr_codec::{
+    DEFAULT_DWA_COMPRESSION_LEVEL, ExrDwaAcCompression, ExrDwaOptions, MAX_DWA_COMPRESSION_LEVEL,
+    encode_exr_dwa_with_budget, encode_exr_with_budget,
+};
+#[cfg(feature = "jxl")]
+pub use jxl_codec::encode_jxl_with_gain_map;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ultrahdr;
+#[cfg(not(target_arch = "wasm32"))]
+pub use ultrahdr::{
+    ComputedGainMap, DEFAULT_GAIN_MAP_OFFSET, GainMapChannelParams, GainMapComputeOptions,
+    GainMapParams, HdrReconstructOptions, MAX_GAIN_MAP_GAMMA, MAX_GAIN_MAP_HEADROOM_LOG2,
+    MAX_GAIN_MAP_LOG2_ABS, MAX_GAIN_MAP_OFFSET, MAX_GAIN_MAP_SCALE_FACTOR, MAX_HDRGM_XMP_BYTES,
+    MIN_GAIN_MAP_GAMMA, UltraHdrMetadataMode, apply_gain_map_rgba_f32, compute_gain_map,
+    decode_gain_map_image, encode_hdrgm_xmp, encode_iso_21496_1, parse_hdrgm_xmp, reconstruct_hdr,
+    reconstruct_hdr_with_options, resolve_gain_map_params,
+};
+#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+pub use ultrahdr::{
+    JxlJhgmBox, encode_gain_map_jxl, encode_jxl_jhgm_box, encode_ultrahdr_jxl, parse_jxl_jhgm_box,
+};
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+pub use ultrahdr::{UltraHdrAvifOptions, encode_gain_map_avif, encode_ultrahdr_avif};
+#[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+pub use ultrahdr::{UltraHdrJpegOptions, encode_gain_map_jpeg, encode_ultrahdr_jpeg};

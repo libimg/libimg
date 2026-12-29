@@ -856,6 +856,149 @@ fn decode_av01_picture(
     Ok(pic)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use encode::encode_av1_gain_map_item;
+
+/// Decode a raw AV1 (`av01`) gain-map item payload (with optional `av1C` and
+/// expected `ispe` dimensions) into a `Gray` or `Rgb` (`U8`/`U16`) [`DecodedImage`]
+/// under `budget`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_av1_gain_map_item(
+    payload: &[u8],
+    av1c: Option<&[u8]>,
+    expected_w: Option<u32>,
+    expected_h: Option<u32>,
+    budget: &ResourceBudget,
+) -> ImgResult<DecodedImage> {
+    budget.validate()?;
+    if payload.is_empty() {
+        return Err(ImgError::malformed(
+            "empty AVIF gain-map AV1 item payload",
+            None,
+        ));
+    }
+    let src_len = payload.len() as u64;
+    budget.check_chunk_bytes(src_len)?;
+    let mut high_bd = false;
+    let mut mono_hint = false;
+    let mut saw_seq = false;
+    if let Some(cfg_bytes) = av1c {
+        let cfg = read_av1c(cfg_bytes)?;
+        if cfg.bit_depth > 8 {
+            high_bd = true;
+        }
+        mono_hint = cfg_bytes.len() >= 3 && (cfg_bytes[2] & 0x10) != 0;
+        let bpp = (if mono_hint { 1u64 } else { 3u64 }) * if high_bd { 2 } else { 1 };
+        if !cfg.config_obus.is_empty() {
+            saw_seq |= precheck_av1_obus(cfg.config_obus, bpp, src_len, budget)?.is_some();
+        }
+    }
+    let bpp = (if mono_hint { 1u64 } else { 3u64 }) * if high_bd { 2 } else { 1 };
+    if let (Some(iw), Some(ih)) = (expected_w, expected_h) {
+        let px = budget.check_dimensions(iw, ih)?;
+        let est = px
+            .checked_mul(if high_bd { 2 } else { 1 })
+            .ok_or_else(|| ImgError::overflow("avif_gm_ispe_bytes", Some(px), None))?;
+        budget.check_alloc_bytes(est)?;
+        check_ratio(budget, src_len, est)?;
+    }
+    saw_seq |= precheck_av1_obus(payload, bpp, src_len, budget)?.is_some();
+    if !saw_seq {
+        return Err(ImgError::malformed(
+            "AVIF gain-map item contains no AV1 sequence header OBU",
+            None,
+        ));
+    }
+    let mut decoder = match av1c {
+        Some(cfg_bytes) => Decoder::from_av1c(cfg_bytes, budget)?,
+        None => Decoder::new(),
+    };
+    let mut pics = decoder.decode(payload, budget, false)?;
+    if pics.is_empty() {
+        return Err(ImgError::malformed(
+            "AVIF gain-map item decoded zero AV1 frames",
+            None,
+        ));
+    }
+    let pic = pics.swap_remove(0);
+    if !matches!(pic.bit_depth, 8 | 10 | 12) {
+        return Err(ImgError::unsupported(
+            format!("unsupported AV1 gain-map bit depth {}", pic.bit_depth),
+            None,
+        ));
+    }
+    let pw = u32::try_from(pic.width)
+        .map_err(|_| ImgError::overflow("avif_gm_width", Some(pic.width as u64), None))?;
+    let ph = u32::try_from(pic.height)
+        .map_err(|_| ImgError::overflow("avif_gm_height", Some(pic.height as u64), None))?;
+    if pw == 0 || ph == 0 {
+        return Err(ImgError::malformed(
+            "AV1 gain-map decoded zero-sized frame",
+            None,
+        ));
+    }
+    if let (Some(iw), Some(ih)) = (expected_w, expected_h)
+        && (iw != pw || ih != ph)
+    {
+        return Err(ImgError::malformed(
+            format!("AVIF gain-map ispe {iw}x{ih} mismatches decoded AV1 frame {pw}x{ph}"),
+            None,
+        ));
+    }
+    let px = budget.check_dimensions(pw, ph)?;
+    let is_mono = pic.monochrome;
+    let bd = pic.bit_depth;
+    let channels = if is_mono { 1u64 } else { 3u64 };
+    let actual_bpp = channels * if bd > 8 { 2 } else { 1 };
+    let est = px
+        .checked_mul(actual_bpp)
+        .ok_or_else(|| ImgError::overflow("avif_gm_bytes", Some(px), Some(actual_bpp)))?;
+    budget.check_alloc_bytes(est)?;
+    check_ratio(budget, src_len, est)?;
+
+    let (layout, samples) = if is_mono {
+        let full = pic.full_range;
+        (ChannelLayout::Gray, picture_to_alpha(&pic, full))
+    } else {
+        (
+            ChannelLayout::Rgb,
+            picture_into_rgb_with_simd(pic, None, false)?,
+        )
+    };
+    let (sample_type, bit_depth, data) = match samples {
+        RasterSamples::U8(v) => (SampleType::U8, BitDepth::B8, v),
+        RasterSamples::U16(v) => {
+            let max_in = (1u32 << bd) - 1;
+            let byte_len = v
+                .len()
+                .checked_mul(2)
+                .ok_or_else(|| ImgError::overflow("avif_gm_u16_bytes", None, None))?;
+            let peak = (byte_len as u64)
+                .checked_mul(2)
+                .ok_or_else(|| ImgError::overflow("avif_gm_u16_peak", None, None))?;
+            budget.check_alloc_bytes(peak)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(byte_len).map_err(|_| {
+                ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    budget.max_live_bytes,
+                    byte_len as u64,
+                )
+            })?;
+            for s in v {
+                let scaled = ((u32::from(s).min(max_in) * 65_535 + max_in / 2) / max_in) as u16;
+                out.extend_from_slice(&scaled.to_ne_bytes());
+            }
+            (SampleType::U16, BitDepth::B16, out)
+        }
+    };
+    let fmt = PixelFormat::new(layout, sample_type, bit_depth, false)?;
+    let mut spec = ImageSpec::new(pw, ph, fmt)?;
+    spec.color.transfer = TransferFn::Linear;
+    spec.color.alpha = AlphaMode::Opaque;
+    DecodedImage::new(spec, DecodeCapabilities::default(), data)
+}
+
 struct GridSpec {
     rows: u32,
     cols: u32,

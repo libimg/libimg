@@ -28,11 +28,214 @@ const MAX_EXTRA_CHANNELS: usize = 64;
 /// Maximum TOC entries accepted (guards against pathological group counts).
 const MAX_TOC_ENTRIES: usize = 65_536;
 
+/// Parsed ISO/IEC 18181-2 `jhgm` (version 0) HDR gain-map box payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JhgmBox<'a> {
+    pub(crate) iso_21496: &'a [u8],
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) color_encoding: &'a [u8],
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) alt_icc: &'a [u8],
+    pub(crate) codestream: &'a [u8],
+}
+
+/// Parse and validate a JPEG XL `jhgm` (version 0) HDR gain-map box payload.
+///
+/// Layout (big-endian):
+/// `version: u8 (0) | metadata_len: u16 | iso_21496_metadata |
+///  color_encoding_len: u8 | color_encoding | alt_icc_len: u32 | alt_icc |
+///  gain_map_codestream (0xFF 0x0A ...)`.
+pub(crate) fn parse_jhgm_box<'a>(
+    payload: &'a [u8],
+    box_off: u64,
+    prior_meta_bytes: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<(JhgmBox<'a>, u64)> {
+    if payload.is_empty() {
+        return Err(ImgError::malformed("empty JXL jhgm box", Some(box_off)));
+    }
+    let version = payload[0];
+    if version != 0 {
+        return Err(ImgError::unsupported(
+            format!("unsupported JXL jhgm box version {version}"),
+            Some(box_off),
+        ));
+    }
+    if payload.len() < 3 {
+        return Err(ImgError::malformed_bounds(
+            "truncated JXL jhgm metadata length",
+            Some(box_off),
+            3,
+            payload.len() as u64,
+        ));
+    }
+    let meta_len = usize::from(u16::from_be_bytes([payload[1], payload[2]]));
+    let mut pos = 3usize;
+    let meta_end = pos
+        .checked_add(meta_len)
+        .ok_or_else(|| ImgError::overflow("jhgm_meta_end", None, None))?;
+    if meta_end > payload.len() {
+        return Err(ImgError::malformed_bounds(
+            "truncated JXL jhgm ISO 21496-1 metadata",
+            Some(box_off),
+            meta_end as u64,
+            payload.len() as u64,
+        ));
+    }
+    let iso_21496 = &payload[pos..meta_end];
+    pos = meta_end;
+
+    if pos >= payload.len() {
+        return Err(ImgError::malformed(
+            "truncated JXL jhgm color encoding length",
+            Some(box_off),
+        ));
+    }
+    let ce_len = usize::from(payload[pos]);
+    pos += 1;
+    let ce_end = pos
+        .checked_add(ce_len)
+        .ok_or_else(|| ImgError::overflow("jhgm_ce_end", None, None))?;
+    if ce_end > payload.len() {
+        return Err(ImgError::malformed_bounds(
+            "truncated JXL jhgm color encoding",
+            Some(box_off),
+            ce_end as u64,
+            payload.len() as u64,
+        ));
+    }
+    let color_encoding = &payload[pos..ce_end];
+    pos = ce_end;
+
+    if payload.len() - pos < 4 {
+        return Err(ImgError::malformed(
+            "truncated JXL jhgm alternate ICC length",
+            Some(box_off),
+        ));
+    }
+    let icc_len_u32 = u32::from_be_bytes([
+        payload[pos],
+        payload[pos + 1],
+        payload[pos + 2],
+        payload[pos + 3],
+    ]);
+    pos += 4;
+    let icc_len = usize::try_from(icc_len_u32)
+        .map_err(|_| ImgError::overflow("jhgm_icc_len", Some(u64::from(icc_len_u32)), None))?;
+    if icc_len > payload.len() - pos {
+        return Err(ImgError::malformed_bounds(
+            "truncated JXL jhgm alternate ICC payload",
+            Some(box_off),
+            (pos as u64).saturating_add(u64::from(icc_len_u32)),
+            payload.len() as u64,
+        ));
+    }
+    let alt_icc = &payload[pos..pos + icc_len];
+    pos += icc_len;
+
+    let jhgm_meta = (meta_len as u64)
+        .checked_add(ce_len as u64)
+        .and_then(|v| v.checked_add(u64::from(icc_len_u32)))
+        .ok_or_else(|| ImgError::overflow("jhgm_meta_bytes", None, None))?;
+    let total_meta = prior_meta_bytes
+        .checked_add(jhgm_meta)
+        .ok_or_else(|| ImgError::overflow("jhgm_total_meta_bytes", None, None))?;
+    budget.check_metadata_bytes(total_meta)?;
+
+    let _ = crate::gainmap::parse_iso_21496_1(iso_21496)?;
+
+    let codestream = &payload[pos..];
+    if codestream.len() < 4 || !codestream.starts_with(&JXL_CODESTREAM_MAGIC) {
+        return Err(ImgError::malformed(
+            "JXL jhgm box gain-map payload is not a bare 0xFF 0x0A JXL codestream",
+            Some(box_off),
+        ));
+    }
+    budget.check_chunk_bytes(codestream.len() as u64)?;
+    #[cfg(target_arch = "wasm32")]
+    let _ = (color_encoding, alt_icc);
+    Ok((
+        JhgmBox {
+            iso_21496,
+            #[cfg(not(target_arch = "wasm32"))]
+            color_encoding,
+            #[cfg(not(target_arch = "wasm32"))]
+            alt_icc,
+            codestream,
+        },
+        total_meta,
+    ))
+}
+
+/// Serialize a JPEG XL `jhgm` (version 0) box payload (without the 8-byte box header).
+pub(crate) fn encode_jhgm_box(
+    iso_21496: &[u8],
+    color_encoding: &[u8],
+    alt_icc: &[u8],
+    codestream: &[u8],
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    let _ = crate::gainmap::parse_iso_21496_1(iso_21496)?;
+    let meta_len = u16::try_from(iso_21496.len()).map_err(|_| {
+        ImgError::malformed_bounds(
+            "ISO 21496-1 metadata exceeds JXL jhgm u16 length",
+            None,
+            u64::from(u16::MAX),
+            iso_21496.len() as u64,
+        )
+    })?;
+    let ce_len = u8::try_from(color_encoding.len()).map_err(|_| {
+        ImgError::malformed_bounds(
+            "color encoding exceeds JXL jhgm u8 length",
+            None,
+            u64::from(u8::MAX),
+            color_encoding.len() as u64,
+        )
+    })?;
+    let icc_len = u32::try_from(alt_icc.len()).map_err(|_| {
+        ImgError::malformed_bounds(
+            "alternate ICC exceeds JXL jhgm u32 length",
+            None,
+            u64::from(u32::MAX),
+            alt_icc.len() as u64,
+        )
+    })?;
+    if codestream.len() < 4 || !codestream.starts_with(&JXL_CODESTREAM_MAGIC) {
+        return Err(ImgError::malformed(
+            "JXL jhgm gain-map payload must be a bare 0xFF 0x0A JXL codestream",
+            None,
+        ));
+    }
+    let meta_total = (iso_21496.len() as u64)
+        .checked_add(color_encoding.len() as u64)
+        .and_then(|v| v.checked_add(alt_icc.len() as u64))
+        .ok_or_else(|| ImgError::overflow("jhgm_enc_meta", None, None))?;
+    budget.check_metadata_bytes(meta_total)?;
+    let total = 8usize
+        .checked_add(iso_21496.len())
+        .and_then(|v| v.checked_add(color_encoding.len()))
+        .and_then(|v| v.checked_add(alt_icc.len()))
+        .and_then(|v| v.checked_add(codestream.len()))
+        .ok_or_else(|| ImgError::overflow("jhgm_enc_total", None, None))?;
+    budget.check_chunk_bytes(total as u64)?;
+    let mut out = try_alloc_cap(total, budget)?;
+    out.push(0u8); // jhgm_version = 0
+    out.extend_from_slice(&meta_len.to_be_bytes());
+    out.extend_from_slice(iso_21496);
+    out.push(ce_len);
+    out.extend_from_slice(color_encoding);
+    out.extend_from_slice(&icc_len.to_be_bytes());
+    out.extend_from_slice(alt_icc);
+    out.extend_from_slice(codestream);
+    Ok(out)
+}
+
 /// Demuxed JPEG XL container payload.
 pub(super) struct JxlContainer<'a> {
     pub(super) codestream: Cow<'a, [u8]>,
     pub(super) exif: Option<Arc<[u8]>>,
     pub(super) icc: Option<Arc<[u8]>>,
+    pub(super) jhgm: Option<JhgmBox<'a>>,
 }
 
 /// Extract the codestream (and optional `Exif` / `colr` ICC metadata) from either
@@ -47,6 +250,7 @@ pub(super) fn parse_container<'a>(
             codestream: Cow::Borrowed(src),
             exif: None,
             icc: None,
+            jhgm: None,
         });
     }
     if !src.starts_with(&JXL_CONTAINER_MAGIC) {
@@ -62,6 +266,7 @@ pub(super) fn parse_container<'a>(
     let mut jxlp_done = false;
     let mut exif: Option<Arc<[u8]>> = None;
     let mut icc: Option<Arc<[u8]>> = None;
+    let mut jhgm: Option<JhgmBox<'a>> = None;
     let mut meta_bytes = 0u64;
 
     while pos < src.len() {
@@ -209,6 +414,17 @@ pub(super) fn parse_container<'a>(
                     return Err(ImgError::malformed("empty jxll box", Some(box_off)));
                 }
             }
+            b"jhgm" => {
+                if jhgm.is_some() {
+                    return Err(ImgError::malformed(
+                        "duplicate jhgm box in JXL container",
+                        Some(box_off),
+                    ));
+                }
+                let (parsed, next_meta) = parse_jhgm_box(payload, box_off, meta_bytes, budget)?;
+                meta_bytes = next_meta;
+                jhgm = Some(parsed);
+            }
             b"brob" => {
                 if payload.len() < 4 {
                     return Err(ImgError::malformed("truncated brob box", Some(box_off)));
@@ -252,14 +468,122 @@ pub(super) fn parse_container<'a>(
         codestream,
         exif,
         icc,
+        jhgm,
     })
 }
 
-/// Wrap a bare JPEG XL codestream and optional raw TIFF `Exif` payload in an
-/// ISO/IEC 18181-2 container.
-pub(super) fn wrap_container(codestream: &[u8], exif: Option<&[u8]>) -> Vec<u8> {
-    let exif_len = exif.map_or(0, |e| 12 + e.len());
-    let mut out = Vec::with_capacity(12 + 20 + 8 + codestream.len() + exif_len);
+/// Scan top-level boxes of a JXL container to detect and budget-validate a `jhgm`
+/// HDR gain-map box, setting `report.has_gain_map = true` when present.
+pub(crate) fn annotate_jxl_preflight_jhgm(
+    src: &[u8],
+    is_complete: bool,
+    budget: &ResourceBudget,
+    mut report: crate::preflight::PreflightReport,
+) -> ImgResult<crate::preflight::PreflightReport> {
+    if !src.starts_with(&JXL_CONTAINER_MAGIC) {
+        return Ok(report);
+    }
+    let mut pos = JXL_CONTAINER_MAGIC.len();
+    let mut saw_jhgm = false;
+    while pos < src.len() {
+        let box_off = pos as u64;
+        if src.len() - pos < 8 {
+            break;
+        }
+        let size32 = u32::from_be_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+        let btype = [src[pos + 4], src[pos + 5], src[pos + 6], src[pos + 7]];
+        let (hdr_len, box_end_opt) = if size32 == 0 {
+            (8usize, is_complete.then_some(src.len()))
+        } else if size32 == 1 {
+            if src.len() - pos < 16 {
+                break;
+            }
+            let size64 = u64::from_be_bytes([
+                src[pos + 8],
+                src[pos + 9],
+                src[pos + 10],
+                src[pos + 11],
+                src[pos + 12],
+                src[pos + 13],
+                src[pos + 14],
+                src[pos + 15],
+            ]);
+            if size64 < 16 {
+                return Err(ImgError::malformed(
+                    "invalid JXL extended box size",
+                    Some(box_off),
+                ));
+            }
+            let end = (size64 <= (src.len() - pos) as u64).then(|| pos + size64 as usize);
+            (16usize, end)
+        } else {
+            let sz = size32 as usize;
+            if sz < 8 {
+                return Err(ImgError::malformed(
+                    "invalid JXL container box size",
+                    Some(box_off),
+                ));
+            }
+            let end = (sz <= src.len() - pos).then(|| pos + sz);
+            (8usize, end)
+        };
+        if &btype == b"jhgm" {
+            if saw_jhgm {
+                return Err(ImgError::malformed(
+                    "duplicate jhgm box in JXL container",
+                    Some(box_off),
+                ));
+            }
+            saw_jhgm = true;
+            report.has_gain_map = true;
+            if let Some(box_end) = box_end_opt {
+                let payload = &src[pos + hdr_len..box_end];
+                budget.check_chunk_bytes(payload.len() as u64)?;
+                let (parsed, next_meta) =
+                    parse_jhgm_box(payload, box_off, report.metadata_bytes, budget)?;
+                let _ = crate::preflight::preflight_jxl(parsed.codestream, true, budget)?;
+                report.metadata_bytes = next_meta;
+            } else if is_complete {
+                return Err(ImgError::malformed("truncated JXL jhgm box", Some(box_off)));
+            }
+        }
+        let Some(box_end) = box_end_opt else {
+            break;
+        };
+        pos = box_end;
+    }
+    Ok(report)
+}
+
+/// Wrap a bare JPEG XL codestream and optional raw TIFF `Exif` / `jhgm` payloads
+/// in an ISO/IEC 18181-2 container under `budget`.
+pub(super) fn wrap_container(
+    codestream: &[u8],
+    exif: Option<&[u8]>,
+    jhgm: Option<&[u8]>,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    let box_overhead = |n: usize| -> usize {
+        if 8u64 + n as u64 <= u64::from(u32::MAX) {
+            8
+        } else {
+            16
+        }
+    };
+    let exif_len = exif.map_or(0usize, |e| box_overhead(4 + e.len()) + 4 + e.len());
+    let jhgm_len = jhgm.map_or(0usize, |j| box_overhead(j.len()) + j.len());
+    let total = 32usize
+        .checked_add(box_overhead(codestream.len()))
+        .and_then(|v| v.checked_add(codestream.len()))
+        .and_then(|v| v.checked_add(exif_len))
+        .and_then(|v| v.checked_add(jhgm_len))
+        .ok_or_else(|| ImgError::overflow("jxl_wrap_container", None, None))?;
+    let peak = (total as u64)
+        .checked_add(codestream.len() as u64)
+        .and_then(|v| v.checked_add(jhgm.map_or(0, <[u8]>::len) as u64))
+        .ok_or_else(|| ImgError::overflow("jxl_wrap_container_peak", None, None))?;
+    budget.check_alloc_bytes(peak)?;
+    let mut out = try_alloc_cap(total, budget)?;
     out.extend_from_slice(&JXL_CONTAINER_MAGIC);
     // ftyp box: size=20, 'ftyp', major='jxl ', minor=0, compat='jxl '
     out.extend_from_slice(&20u32.to_be_bytes());
@@ -268,7 +592,10 @@ pub(super) fn wrap_container(codestream: &[u8], exif: Option<&[u8]>) -> Vec<u8> 
     if let Some(e) = exif {
         write_box(&mut out, b"Exif", &[0, 0, 0, 0], e);
     }
-    out
+    if let Some(j) = jhgm {
+        write_box(&mut out, b"jhgm", &[], j);
+    }
+    Ok(out)
 }
 
 fn write_box(out: &mut Vec<u8>, btype: &[u8; 4], prefix: &[u8], payload: &[u8]) {

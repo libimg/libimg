@@ -1025,6 +1025,8 @@ fn run_codecs(ctx: &mut SotaCtx, cfg: &SotaCodecsConfig) -> Result<()> {
         };
         bench_single_codec_input(ctx, &inp, &qoi_bytes)?;
     }
+
+    run_exr_dwa_and_ultrahdr(ctx)?;
     Ok(())
 }
 
@@ -1510,6 +1512,19 @@ fn run_jxl(ctx: &mut SotaCtx, djxl_opt: Option<&Path>, cjxl_opt: Option<&Path>) 
             ctx.push_row(row_u)?;
         }
     }
+
+    // 4. Lossy XYB VarDCT JXL decode (cjxl -d 1.0 -e 3 vs black-box djxl CLI)
+    if let Some(ref cj) = cjxl {
+        run_jxl_vardct(
+            ctx,
+            &ctx_safe,
+            tmp.path(),
+            cj,
+            djxl.as_deref(),
+            &cjxl_ver,
+            &djxl_ver,
+        )?;
+    }
     Ok(())
 }
 
@@ -1654,6 +1669,41 @@ fn run_raw_matrix(ctx: &mut SotaCtx, cfg: &SotaRawConfig) -> Result<()> {
             r_mt.output_sha256 = Some(mt_sha);
             r_mt.exact_mismatches = Some(0);
             ctx.push_row(r_mt)?;
+        }
+
+        // Zero-pixel embedded RAW preview extraction (< 1 ms target).
+        let prev_src = SliceSource::new(&bytes);
+        let prev_probe = libimg::extract_raw_preview(&prev_src, &budget)?;
+        let prev_inp = InputMeta {
+            workload_id: "raw_preview_extract",
+            ..inp
+        };
+        let prev_eng = EngineMeta {
+            id: "libimg-preview-safe",
+            label: "libimg RAW preview",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        };
+        if let Some(prev) = prev_probe {
+            let (st_p, _) = time_op(w, r, 10, || {
+                Ok(libimg::extract_raw_preview(&prev_src, &budget)?)
+            })?;
+            let mut r_p =
+                ctx.base_row(&prev_inp, &prev_eng, Some(st_p), SotaParityStatus::Verified);
+            r_p.output_sha256 = Some(sha256_hex(&prev.bytes));
+            r_p.notes = Some(format!(
+                "zero-pixel {:?} preview ({} B)",
+                prev.entry.kind,
+                prev.bytes.len()
+            ));
+            ctx.push_row(r_p)?;
+        } else {
+            let mut r_p = ctx.base_row(&prev_inp, &prev_eng, None, SotaParityStatus::Unsupported);
+            r_p.notes = Some("no embedded preview in container".to_string());
+            ctx.push_row(r_p)?;
         }
     }
     Ok(())
@@ -2299,6 +2349,9 @@ fn run_color_science(ctx: &mut SotaCtx, export_dir: Option<&Path>) -> Result<()>
     if !ctx.skip_real_assets {
         run_real_color_science(ctx, &budget, &exec, w, r, mt)?;
     }
+
+    // 4g. Mudroom Part-2 pure-image primitives (Cull, LookProfile, SoftProof, Sharpen)
+    run_mudroom_primitives(ctx, &budget, w, r)?;
     Ok(())
 }
 
@@ -3756,6 +3809,668 @@ fn run_burst_hdr_subpixel(
         ));
         ctx.push_row(gpu_row)?;
     }
+    Ok(())
+}
+
+// ============================================================================
+// 7. M21 Wave 4 SOTA Workloads (EXR DWAA/DWAB, UltraHDR, JXL VarDCT, Mudroom)
+// ============================================================================
+
+fn srgb_oetf_byte(lin: f32) -> u8 {
+    let x = lin.clamp(0.0, 1.0);
+    let s = if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn make_synth_sdr_hdr_pair(w: u32, h: u32, boost_max: f32) -> Result<(DecodedImage, DecodedImage)> {
+    let mut sdr_spec = libimg::ImageSpec::new(w, h, libimg::PixelFormat::RGB8)?;
+    sdr_spec.color.primaries = libimg::Primaries::Srgb;
+    sdr_spec.color.transfer = libimg::TransferFn::Srgb;
+    let mut hdr_spec = libimg::ImageSpec::new(w, h, libimg::PixelFormat::RGBA_F32)?;
+    hdr_spec.color.primaries = libimg::Primaries::Srgb;
+    hdr_spec.color.transfer = libimg::TransferFn::Linear;
+
+    let n = (w as usize) * (h as usize);
+    let mut sdr_bytes = Vec::with_capacity(n * 3);
+    let mut hdr_bytes = Vec::with_capacity(n * 16);
+    for y in 0..h {
+        let v = (y as f32) / ((h - 1).max(1) as f32);
+        for x in 0..w {
+            let u = (x as f32) / ((w - 1).max(1) as f32);
+            let sr = 0.06 + 0.72 * u + 0.08 * (u * 8.0).sin().abs();
+            let sg = 0.06 + 0.64 * v + 0.08 * ((u + v) * 6.0).cos().abs();
+            let sb = 0.08 + 0.54 * (0.5 * (u + (1.0 - v)));
+            let gain = 1.0 + (boost_max - 1.0) * (u * v);
+            sdr_bytes.extend_from_slice(&[
+                srgb_oetf_byte(sr),
+                srgb_oetf_byte(sg),
+                srgb_oetf_byte(sb),
+            ]);
+            for c in [sr * gain, sg * gain, sb * gain, 1.0f32] {
+                hdr_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    let caps = libimg::DecodeCapabilities::default();
+    Ok((
+        DecodedImage::new(sdr_spec, caps, sdr_bytes)?,
+        DecodedImage::new(hdr_spec, caps, hdr_bytes)?,
+    ))
+}
+
+fn rgba_f32_rgb_rmse_psnr(a: &[u8], b: &[u8], peak: f64) -> (f64, f64) {
+    let mut sq = 0.0f64;
+    let mut cnt = 0u64;
+    for (pa, pb) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
+        for c in 0..3 {
+            let o = c * 4;
+            let va = f32::from_le_bytes([pa[o], pa[o + 1], pa[o + 2], pa[o + 3]]);
+            let vb = f32::from_le_bytes([pb[o], pb[o + 1], pb[o + 2], pb[o + 3]]);
+            if va.is_finite() && vb.is_finite() {
+                let d = f64::from(va - vb);
+                sq += d * d;
+                cnt += 1;
+            }
+        }
+    }
+    let rmse = (sq / (cnt.max(1) as f64)).sqrt();
+    let psnr = if rmse <= 1e-12 {
+        120.0
+    } else {
+        (20.0 * (peak.max(1e-6) / rmse).log10()).clamp(0.0, 120.0)
+    };
+    (rmse, psnr)
+}
+
+fn run_exr_dwa_and_ultrahdr(ctx: &mut SotaCtx) -> Result<()> {
+    use libimg::codec::{
+        AvifEncodeOptions, ExrCompression, JpegEncodeOptions, JpegSubsampling, decode_auto,
+        decode_exr,
+    };
+    let budget = large_budget();
+    let w = ctx.protocol.codec_warmup.min(1);
+    let r = ctx.protocol.codec_runs.clamp(1, 7);
+
+    // 7a. OpenEXR DWAA (32-scanline) & DWAB (256-scanline) encode + decode.
+    let (exr_stem, exr_src, exr_peak) = if !ctx.skip_real_assets
+        && let Some((_entry, bytes)) = ctx.try_load_asset("real_s1_goldengate_exr")?
+    {
+        let dec = decode_exr(&bytes, &budget)?;
+        let mut peak = 1.0f32;
+        for px in dec.data.as_chunks::<16>().0 {
+            for c in 0..3 {
+                let o = c * 4;
+                let v = f32::from_le_bytes([px[o], px[o + 1], px[o + 2], px[o + 3]]);
+                if v.is_finite() && v > peak {
+                    peak = v;
+                }
+            }
+        }
+        ("real_s1_goldengate", dec, f64::from(peak.min(65_504.0)))
+    } else {
+        let (_, hdr) = make_synth_sdr_hdr_pair(512, 512, 4.0)?;
+        ("synth_hdr_512x512", hdr, 4.0)
+    };
+    let dwa_eng = EngineMeta {
+        id: "libimg-dwa-safe",
+        label: "libimg EXR DWA (safe)",
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let dwa_opts = libimg::ExrDwaOptions::default();
+    for (comp, tag, variant) in [
+        (ExrCompression::Dwaa, "dwaa", "dwaa_32_huff_q45"),
+        (ExrCompression::Dwab, "dwab", "dwab_256_huff_q45"),
+    ] {
+        let input_id = format!("{exr_stem}_{tag}");
+        let (st_enc, encoded) = time_op(w, r, 0, || {
+            Ok(libimg::encode_exr_dwa_with_budget(
+                &exr_src.spec,
+                &exr_src.data,
+                comp,
+                dwa_opts,
+                &budget,
+            )?)
+        })?;
+        let enc_sha = sha256_hex(&encoded);
+        let (st_dec, decoded) = time_op(w, r, 0, || Ok(decode_exr(&encoded, &budget)?))?;
+        let (rmse, psnr) = rgba_f32_rgb_rmse_psnr(&exr_src.data, &decoded.data, exr_peak);
+
+        let enc_inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "exr_dwa_encode",
+            input_id: &input_id,
+            format_family: "exr",
+            format_variant: variant,
+            vendor: None,
+            width: exr_src.spec.width,
+            height: exr_src.spec.height,
+            frames: 1,
+            input_bytes: u64::try_from(exr_src.data.len()).unwrap_or(u64::MAX),
+            input_sha256: None,
+        };
+        let mut r_enc = ctx.base_row(&enc_inp, &dwa_eng, Some(st_enc), SotaParityStatus::Verified);
+        r_enc.output_sha256 = Some(enc_sha.clone());
+        r_enc.rmse = Some(rmse);
+        r_enc.psnr_db = Some(psnr);
+        r_enc.notes = Some(format!(
+            "encoded {} B (ratio {:.2}x vs raw RGBA_F32, level=45)",
+            encoded.len(),
+            (exr_src.data.len() as f64) / (encoded.len().max(1) as f64)
+        ));
+        ctx.push_row(r_enc)?;
+
+        let dec_inp = InputMeta {
+            workload_id: "exr_dwa_decode",
+            input_bytes: u64::try_from(encoded.len()).unwrap_or(u64::MAX),
+            input_sha256: Some(&enc_sha),
+            ..enc_inp
+        };
+        let mut r_dec = ctx.base_row(&dec_inp, &dwa_eng, Some(st_dec), SotaParityStatus::Verified);
+        r_dec.output_sha256 = Some(sha256_hex(&decoded.data));
+        r_dec.rmse = Some(rmse);
+        r_dec.psnr_db = Some(psnr);
+        r_dec.notes = Some(format!(
+            "lossy DCT + lossless RLE alpha (peak={exr_peak:.2})"
+        ));
+        ctx.push_row(r_dec)?;
+    }
+
+    // 7b. ISO/TS 21496-1 UltraHDR gain-map encode + decode/reconstruct (JPEG, AVIF, JXL).
+    let uhdr_eng = EngineMeta {
+        id: "libimg-ultrahdr-safe",
+        label: "libimg UltraHDR (safe)",
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let gm_opts = libimg::GainMapComputeOptions::default();
+    let (sdr_lg, hdr_lg) = make_synth_sdr_hdr_pair(1024, 768, 4.0)?;
+    let (sdr_sm, hdr_sm) = make_synth_sdr_hdr_pair(512, 384, 4.0)?;
+    let jpg_opts = libimg::UltraHdrJpegOptions {
+        base: JpegEncodeOptions {
+            quality: 90,
+            subsampling: JpegSubsampling::S420,
+        },
+        gain_map: JpegEncodeOptions {
+            quality: 90,
+            subsampling: JpegSubsampling::S420,
+        },
+        metadata: libimg::UltraHdrMetadataMode::Iso21496AndXmp,
+    };
+    let avif_opts = libimg::UltraHdrAvifOptions {
+        base: AvifEncodeOptions {
+            quality: 88.0,
+            speed: 10,
+            ..AvifEncodeOptions::default()
+        },
+        gain_map: AvifEncodeOptions {
+            quality: 88.0,
+            speed: 10,
+            ..AvifEncodeOptions::default()
+        },
+        include_xmp: false,
+    };
+
+    let (st_je, jpg_bytes) = time_op(w, r, 0, || {
+        let gm = libimg::compute_gain_map(&sdr_lg, &hdr_lg, &gm_opts, &budget)?;
+        Ok(libimg::encode_ultrahdr_jpeg(
+            &sdr_lg, &gm, jpg_opts, &budget,
+        )?)
+    })?;
+    let (st_ae, avif_bytes) = time_op(w, r.min(5), 0, || {
+        let gm = libimg::compute_gain_map(&sdr_sm, &hdr_sm, &gm_opts, &budget)?;
+        Ok(libimg::encode_ultrahdr_avif(
+            &sdr_sm, &gm, avif_opts, &budget,
+        )?)
+    })?;
+    let (st_xe, jxl_bytes) = time_op(w, r.min(5), 0, || {
+        let gm = libimg::compute_gain_map(&sdr_lg, &hdr_lg, &gm_opts, &budget)?;
+        Ok(libimg::encode_ultrahdr_jxl(&sdr_lg, &gm, &budget)?)
+    })?;
+
+    for (input_id, fam, variant, hdr_ref, st_enc, wire) in [
+        (
+            "synth_ultrahdr_1024x768_jpeg",
+            "jpeg",
+            "iso21496_app2_mpf_xmp",
+            &hdr_lg,
+            st_je,
+            jpg_bytes,
+        ),
+        (
+            "synth_ultrahdr_512x384_avif",
+            "avif",
+            "iso21496_tmap_auxl",
+            &hdr_sm,
+            st_ae,
+            avif_bytes,
+        ),
+        (
+            "synth_ultrahdr_1024x768_jxl",
+            "jxl",
+            "iso21496_jhgm_v0",
+            &hdr_lg,
+            st_xe,
+            jxl_bytes,
+        ),
+    ] {
+        let wire_sha = sha256_hex(&wire);
+        let (st_rec, recon) = time_op(w, r, 0, || {
+            let (_, dec) = decode_auto(&wire, &budget)?;
+            Ok(libimg::reconstruct_hdr(&dec, 2.0, &budget)?)
+        })?;
+        let (rmse, psnr) = rgba_f32_rgb_rmse_psnr(&hdr_ref.data, &recon.data, 4.0);
+        let enc_inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "ultrahdr_encode",
+            input_id,
+            format_family: fam,
+            format_variant: variant,
+            vendor: None,
+            width: hdr_ref.spec.width,
+            height: hdr_ref.spec.height,
+            frames: 1,
+            input_bytes: u64::try_from(hdr_ref.data.len()).unwrap_or(u64::MAX),
+            input_sha256: None,
+        };
+        let mut r_e = ctx.base_row(
+            &enc_inp,
+            &uhdr_eng,
+            Some(st_enc),
+            SotaParityStatus::Verified,
+        );
+        r_e.output_sha256 = Some(wire_sha.clone());
+        r_e.rmse = Some(rmse);
+        r_e.psnr_db = Some(psnr);
+        r_e.notes = Some(format!("compute_gain_map(2x) + encode -> {} B", wire.len()));
+        ctx.push_row(r_e)?;
+
+        let rec_inp = InputMeta {
+            workload_id: "ultrahdr_reconstruct",
+            input_bytes: u64::try_from(wire.len()).unwrap_or(u64::MAX),
+            input_sha256: Some(&wire_sha),
+            ..enc_inp
+        };
+        let mut r_r = ctx.base_row(
+            &rec_inp,
+            &uhdr_eng,
+            Some(st_rec),
+            SotaParityStatus::Verified,
+        );
+        r_r.output_sha256 = Some(sha256_hex(&recon.data));
+        r_r.rmse = Some(rmse);
+        r_r.psnr_db = Some(psnr);
+        r_r.notes = Some("decode_auto + reconstruct_hdr(headroom=2.0 log2)".to_string());
+        ctx.push_row(r_r)?;
+    }
+    Ok(())
+}
+
+fn run_jxl_vardct(
+    ctx: &mut SotaCtx,
+    ctx_safe: &ImgContext,
+    tmp_dir: &Path,
+    cjxl: &Path,
+    djxl: Option<&Path>,
+    cjxl_ver: &str,
+    djxl_ver: &str,
+) -> Result<()> {
+    let w = ctx.protocol.jxl_warmup;
+    let r = ctx.protocol.jxl_runs;
+    let mut cases: Vec<(&str, DecodedImage)> = vec![(
+        "synth_rgb8_600x300_vardct_d1",
+        make_synth_rgb8_image(600, 300)?,
+    )];
+    if !ctx.skip_real_assets
+        && let Some((_entry, bytes)) = ctx.try_load_asset("real_s0_wesaturate_photo_png")?
+    {
+        cases.push(("real_keong_500_vardct_d1", ctx_safe.decode_bytes(&bytes)?));
+    }
+    for (case_id, src_img) in cases {
+        let pam_in = tmp_dir.join(format!("{case_id}_in.pam"));
+        let jxl_path = tmp_dir.join(format!("{case_id}.jxl"));
+        write_pam_for_jxl(&pam_in, &src_img)?;
+        let enc = Command::new(cjxl)
+            .args(["-d", "1.0", "-e", "3", "--num_threads=1"])
+            .arg(&pam_in)
+            .arg(&jxl_path)
+            .output()
+            .context("running cjxl VarDCT")?;
+        if !enc.status.success() {
+            bail!("cjxl VarDCT failed on {case_id}");
+        }
+        let jxl_bytes = fs::read(&jxl_path)?;
+        let jxl_sha = sha256_hex(&jxl_bytes);
+        let (st_dec, dec) = time_op(w, r, 0, || Ok(ctx_safe.decode_bytes(&jxl_bytes)?))?;
+        let inp = InputMeta {
+            category: SotaCategory::Jxl,
+            workload_id: "jxl_decode_vardct",
+            input_id: case_id,
+            format_family: "jxl",
+            format_variant: "vardct_xyb_d1_e3",
+            vendor: None,
+            width: dec.spec.width,
+            height: dec.spec.height,
+            frames: 1,
+            input_bytes: u64::try_from(jxl_bytes.len()).unwrap_or(u64::MAX),
+            input_sha256: Some(&jxl_sha),
+        };
+        let mut row_l = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-jxl-safe",
+                label: "libimg JXL (native)",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st_dec),
+            SotaParityStatus::Verified,
+        );
+        row_l.output_sha256 = Some(sha256_hex(&dec.data));
+        let mut dj_row_opt = None;
+        if let Some(dj) = djxl {
+            let pam_out = tmp_dir.join(format!("{case_id}_djxl.pam"));
+            let (st_dj, ()) = time_op(w, r, 0, || {
+                let out = Command::new(dj)
+                    .args(["--num_threads=1"])
+                    .arg(&jxl_path)
+                    .arg(&pam_out)
+                    .output()
+                    .context("running djxl VarDCT")?;
+                if !out.status.success() {
+                    bail!("djxl VarDCT failed on {case_id}");
+                }
+                Ok(())
+            })?;
+            let dj_px = read_pam_pixels_ne(&pam_out)?;
+            if dj_px.len() == dec.data.len()
+                && dec.spec.format.sample_type == libimg::SampleType::U8
+            {
+                let mut md = 0u8;
+                let mut sq = 0.0f64;
+                for (&a, &b) in dec.data.iter().zip(&dj_px) {
+                    let d = a.abs_diff(b);
+                    md = md.max(d);
+                    let dn = f64::from(d) / 255.0;
+                    sq += dn * dn;
+                }
+                let mse = sq / (dec.data.len().max(1) as f64);
+                row_l.parity_status = SotaParityStatus::WithinTol;
+                row_l.max_abs_err = Some(f64::from(md));
+                row_l.rmse = Some(mse.sqrt());
+                row_l.psnr_db = Some(psnr_from_mse(mse));
+                row_l.notes = Some(format!(
+                    "cjxl {cjxl_ver} -d 1.0 -e 3; max_abs_err={md} LSB vs djxl {djxl_ver}"
+                ));
+            }
+            let dj_id = format!("djxl-{djxl_ver}");
+            let dj_lbl = format!("djxl {djxl_ver} (CLI)");
+            let mut r_dj = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: &dj_id,
+                    label: &dj_lbl,
+                    version: djxl_ver,
+                    is_libimg: false,
+                    unsafe_tier: UnsafeTier::NativeCCpp,
+                    methodology: SotaMethodology::CliSubprocess,
+                    threads: 1,
+                },
+                Some(st_dj),
+                SotaParityStatus::Reference,
+            );
+            r_dj.output_sha256 = Some(sha256_hex(&dj_px));
+            r_dj.notes = Some("CLI incl. spawn+PAM write".to_string());
+            dj_row_opt = Some(r_dj);
+        } else {
+            row_l.notes = Some(format!("cjxl {cjxl_ver} -d 1.0 -e 3"));
+        }
+        ctx.push_row(row_l)?;
+        if let Some(r_dj) = dj_row_opt {
+            ctx.push_row(r_dj)?;
+        }
+    }
+    Ok(())
+}
+
+fn make_synth_mudroom_proxy(side: u32, ev: f32, warm: f32, chroma: f32) -> Vec<[f32; 4]> {
+    let gain = ev.exp2();
+    let mut out = Vec::with_capacity((side as usize) * (side as usize));
+    for y in 0..side {
+        let v = (y as f32) / ((side - 1).max(1) as f32);
+        for x in 0..side {
+            let u = (x as f32) / ((side - 1).max(1) as f32);
+            let lum = 0.02 + 0.55 * (0.65 * v + 0.35 * u).powf(1.4);
+            let (dr, dg, db) = if u < 0.35 {
+                (0.0, 0.0, 0.0)
+            } else if u < 0.7 {
+                (0.14 * lum, 0.02 * lum, -0.10 * lum)
+            } else {
+                (-0.08 * lum, 0.08 * lum, -0.02 * lum)
+            };
+            out.push([
+                ((lum + dr * chroma) * gain * (1.0 + warm)).max(0.0),
+                ((lum + dg * chroma) * gain).max(0.0),
+                ((lum + db * chroma) * gain * (1.0 - warm)).max(0.0),
+                1.0,
+            ]);
+        }
+    }
+    out
+}
+
+fn run_mudroom_primitives(
+    ctx: &mut SotaCtx,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+) -> Result<()> {
+    let runs = r.max(7);
+    // Cull telemetry (512x512 & 1024x1024, with and without flat-patch MAD noise).
+    for (side, noise) in [(512u32, false), (512, true), (1024, true)] {
+        let buf = make_synth_mudroom_proxy(side, 0.0, 0.0, 1.0);
+        let opts = libimg::CullOptions {
+            compute_noise: noise,
+            ..libimg::CullOptions::default()
+        };
+        let (st, tel) = time_op(w, runs, 20, || {
+            Ok(libimg::compute_cull_telemetry(
+                side, side, &buf, &opts, budget,
+            )?)
+        })?;
+        let id = if noise {
+            format!("synth_proxy_{side}x{side}_noise")
+        } else {
+            format!("synth_proxy_{side}x{side}")
+        };
+        let inp = InputMeta {
+            category: SotaCategory::ColorScience,
+            workload_id: "cull_telemetry",
+            input_id: &id,
+            format_family: "rgba_f32",
+            format_variant: if noise {
+                "linear_with_mad"
+            } else {
+                "linear_fast"
+            },
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 1,
+            input_bytes: u64::try_from(buf.len() * 16).unwrap_or(u64::MAX),
+            input_sha256: None,
+        };
+        let mut row = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-cull-safe",
+                label: "libimg Cull Telemetry",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st),
+            SotaParityStatus::Verified,
+        );
+        row.notes = Some(format!(
+            "8x8 sharpness+blur+clip+pHash({:#018x})+dHash{}",
+            tel.phash,
+            if noise { "+MAD" } else { "" }
+        ));
+        ctx.push_row(row)?;
+    }
+
+    // LookProfile deterministic OKLab solver (256x256 & 512x512, < 3 ms target).
+    let hero = make_synth_mudroom_proxy(256, 0.0, 0.0, 1.0);
+    let profile = libimg::extract_look_profile(256, 256, &hero, budget)?;
+    for side in [256u32, 512u32] {
+        let proxy = make_synth_mudroom_proxy(side, -0.7, 0.05, 0.9);
+        let (st, res) = time_op(w, runs, 20, || {
+            Ok(libimg::solve_look_profile(
+                side, side, &proxy, &profile, budget,
+            )?)
+        })?;
+        let id = format!("synth_proxy_{side}x{side}");
+        let inp = InputMeta {
+            category: SotaCategory::ColorScience,
+            workload_id: "look_profile_solve",
+            input_id: &id,
+            format_family: "rgba_f32",
+            format_variant: "oklab_gauss_newton",
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 1,
+            input_bytes: u64::try_from(proxy.len() * 16).unwrap_or(u64::MAX),
+            input_sha256: None,
+        };
+        let mut row = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-look-safe",
+                label: "libimg LookProfile Solver",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st),
+            SotaParityStatus::Verified,
+        );
+        row.rmse = Some(f64::from(res.residual_l));
+        row.max_abs_err = Some(f64::from(res.residual_c));
+        row.notes = Some(format!(
+            "status={:?} ev={:+.3} res_l={:.4} res_c={:.4}",
+            res.status, res.delta.ev_delta, res.residual_l, res.residual_c
+        ));
+        ctx.push_row(row)?;
+    }
+
+    // ICC soft-proofing (512x512 Display P3 -> sRGB -> Display P3, BPC + OOG mask).
+    let side = 512u32;
+    let p3_buf = make_synth_mudroom_proxy(side, 0.0, 0.1, 4.0);
+    let mut dst_buf = vec![[0.0f32; 4]; p3_buf.len()];
+    let p3 = libimg::ops::ColorProfile::display_p3();
+    let srgb = libimg::ops::ColorProfile::srgb();
+    let sp_tf = libimg::SoftProofTransform::new(
+        &p3,
+        &srgb,
+        &p3,
+        libimg::SoftProofOptions::default(),
+        budget,
+    )?;
+    let (st_sp, rep) = time_op(w, runs, 20, || {
+        Ok(sp_tf.apply_rgba_f32(&p3_buf, &mut dst_buf, false, budget)?)
+    })?;
+    let sp_inp = InputMeta {
+        category: SotaCategory::ColorScience,
+        workload_id: "icc_softproof",
+        input_id: "synth_p3_to_srgb_512x512",
+        format_family: "rgba_f32",
+        format_variant: "relcol_bpc_oog_mask",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: u64::try_from(p3_buf.len() * 16).unwrap_or(u64::MAX),
+        input_sha256: None,
+    };
+    let mut r_sp = ctx.base_row(
+        &sp_inp,
+        &EngineMeta {
+            id: "libimg-softproof-safe",
+            label: "libimg ICC Soft-Proof",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        Some(st_sp),
+        SotaParityStatus::Verified,
+    );
+    r_sp.notes = Some(format!(
+        "oog={:.2}% max_dE76={:.2}",
+        rep.out_of_gamut_pct, rep.max_gamut_delta_e
+    ));
+    ctx.push_row(r_sp)?;
+
+    // Output-PPI / media sharpening (512x512 Matte 300 PPI).
+    let sh_opts = libimg::OutputSharpenOptions {
+        media: libimg::PrintMedia::Matte,
+        ..libimg::OutputSharpenOptions::default()
+    };
+    let (st_sh, ()) = time_op(w, runs, 20, || {
+        dst_buf.copy_from_slice(&p3_buf);
+        Ok(libimg::sharpen_for_output_rgba_f32(
+            side,
+            side,
+            &mut dst_buf,
+            &sh_opts,
+            budget,
+        )?)
+    })?;
+    let sh_inp = InputMeta {
+        workload_id: "output_sharpen",
+        input_id: "synth_matte_300ppi_512x512",
+        format_variant: "matte_300ppi_14in",
+        ..sp_inp
+    };
+    let mut r_sh = ctx.base_row(
+        &sh_inp,
+        &EngineMeta {
+            id: "libimg-sharpen-safe",
+            label: "libimg Output Sharpen",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        Some(st_sh),
+        SotaParityStatus::Verified,
+    );
+    let (sig, gain) = sh_opts.resolved_kernel_params();
+    r_sh.notes = Some(format!(
+        "sigma={sig:.2}px strength={gain:.2} (incl. buf copy)"
+    ));
+    ctx.push_row(r_sh)?;
     Ok(())
 }
 
