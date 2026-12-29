@@ -3387,7 +3387,9 @@ function computeSotaMatchups(rows) {
       "#/leaderboard?category=codecs"
     ));
   }
-  const imgRsRows = codecRows.filter((r) => r.engine_id.startsWith("image-rs") && r.threads === 1);
+  const imgRsRows = codecRows.filter(
+    (r) => r.engine_id.startsWith("image-rs") && r.workload_id === "decode" && r.threads === 1
+  );
   push(buildMatchup(
     "codecs-vs-imagers",
     "codecs",
@@ -3894,7 +3896,7 @@ function buildScoreboardCards(rows, matchups, payload = null) {
     footLTitle: wgFb
       ? `Active run ${activeRunId} recorded ${wgRows.length} synthetic wgpu pipelines; 51.1 MP capped VRAM shown from preserved ${wgFb.runId} (${wgFb.sha8}).`
       : null,
-    footR: "32 WGSL →",
+    footR: "34 WGSL →",
   });
 
   // 6. Burst HDR
@@ -5129,7 +5131,9 @@ function computeRowBaseline(row, groupRows, baselineMode) {
     return timed.find((r) => r.engine_id.includes("scalar")) || null;
   }
   if (row.category === "wgpu_tiled") {
-    return timed.find((r) => r.engine_id === "libimg-cpu-1t") || null;
+    return timed.find((r) => r.engine_id === "libimg-cpu-1t") ||
+      timed.find((r) => r.engine_id === "libimg-wgpu-mega-cpu-ref") ||
+      null;
   }
   const extSameT = timed.filter((r) => !r.is_libimg && r.threads === row.threads);
   if (extSameT.length) {
@@ -5533,7 +5537,13 @@ function renderColorAndGpuView(payload, root) {
         el("th", { className: "num", text: "CPU maxΔ" }),
         el("th", { text: "Parity" })
       )),
-      el("tbody", null, wg.length ? wg.map((r) => el("tr", { className: r.engine_id === "libimg-wgpu-tiled" ? "sota-row-libimg" : "" },
+      el("tbody", null, wg.length ? wg.map((r) => el("tr", {
+        className: (
+          r.engine_id === "libimg-wgpu-tiled" ||
+          r.engine_id === "libimg-wgpu-mega-tiled" ||
+          r.engine_id === "libimg-wgpu-mega-ws"
+        ) ? "sota-row-libimg" : ""
+      },
         el("td", { className: "mono", text: r.workload_id }),
         el("td", { className: "mono", text: `${shortInputLabel(r.input_id)} (${r.width}×${r.height})` }),
         el("td", { text: r.engine_label }),
