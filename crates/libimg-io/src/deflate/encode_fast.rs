@@ -627,12 +627,12 @@ fn emit_sequences(
 ) {
     let mut lit_pack = [0u32; 256];
     let mut max_lit_len = 0u8;
-    for i in 0..256 {
+    for (i, slot) in lit_pack.iter_mut().enumerate() {
         let l = tbl.lit_lens[i];
         if l > max_lit_len {
             max_lit_len = l;
         }
-        lit_pack[i] = u32::from(tbl.lit_codes[i]) | (u32::from(l) << 16);
+        *slot = u32::from(tbl.lit_codes[i]) | (u32::from(l) << 16);
     }
     let mut len_pack = [0u32; 256];
     if !seqs.is_empty() {

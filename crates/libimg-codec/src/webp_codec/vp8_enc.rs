@@ -1672,14 +1672,14 @@ fn encode_vp8_partitions(
             let ab = &mut above_bmode[mb_x * 4..mb_x * 4 + 4];
             if use_i4 {
                 write_kf_ymode(&mut p0, 4)?;
-                for by in 0..4 {
-                    for bx in 0..4 {
+                for (by, lb) in left_bmode.iter_mut().enumerate() {
+                    for (bx, ab_slot) in ab.iter_mut().enumerate() {
                         let bm = i4.bmodes[by * 4 + bx];
-                        let a = usize::from(ab[bx]);
-                        let l = usize::from(left_bmode[by]);
+                        let a = usize::from(*ab_slot);
+                        let l = usize::from(*lb);
                         write_bmode(&mut p0, bm, &KF_BMODE_PROB[a][l])?;
-                        ab[bx] = bm;
-                        left_bmode[by] = bm;
+                        *ab_slot = bm;
+                        *lb = bm;
                     }
                 }
             } else {

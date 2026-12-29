@@ -130,15 +130,15 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = MetadataArg::WebSafe)]
     metadata: MetadataArg,
 
-    /// Optional base XMP sidecar for 3-way merge (overrides `<input>.base.xmp`)
+    /// Optional base XMP sidecar for 3-way merge (overrides `<stem>.base.xmp`)
     #[arg(long)]
     xmp_base: Option<PathBuf>,
 
-    /// Optional "ours" XMP sidecar for 3-way merge (overrides `<input>.ours.xmp`)
+    /// Optional "ours" XMP sidecar for 3-way merge (overrides `<stem>.ours.xmp`)
     #[arg(long)]
     xmp_ours: Option<PathBuf>,
 
-    /// Optional "theirs" XMP sidecar for 3-way merge (overrides `<input>.theirs.xmp`)
+    /// Optional "theirs" XMP sidecar for 3-way merge (overrides `<stem>.theirs.xmp`)
     #[arg(long)]
     xmp_theirs: Option<PathBuf>,
 
@@ -516,6 +516,8 @@ fn run(cli: Cli) -> DynResult<()> {
         lut.apply_rgba_f32_with_options(&mut px, lut_opts)?;
 
         // Stage 4: ICC soft-proof (Display P3 -> sRGB -> sRGB) & master PNG write.
+        // Intentionally interpret sRGB-encoded develop_raw_pixels output as Display P3
+        // here to exercise the P3->sRGB soft-proof and out-of-gamut path.
         linear_to_srgb_span_inplace(&mut px);
         let mut proofed = vec![[0.0f32; 4]; px.len()];
         let sp_rep = softproof.apply_rgba_f32(&px, &mut proofed, false, &budget)?;

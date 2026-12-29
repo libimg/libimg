@@ -29,17 +29,27 @@ fn mudroom_example_bin() -> PathBuf {
         let candidate = profile_dir.join("examples").join(exe);
         if !candidate.is_file() {
             let target_dir = profile_dir.parent().expect("target dir");
-            let status = Command::new(env!("CARGO"))
-                .args([
-                    "build",
-                    "--locked",
-                    "--offline",
-                    "-p",
-                    "libimg-agent",
-                    "--example",
-                    "mudroom_pipeline",
-                    "--target-dir",
-                ])
+            let mut cmd = Command::new(env!("CARGO"));
+            cmd.args([
+                "build",
+                "--locked",
+                "--offline",
+                "-p",
+                "libimg-agent",
+                "--example",
+                "mudroom_pipeline",
+            ]);
+            match profile_dir.file_name().and_then(|s| s.to_str()) {
+                Some("debug") | None => {}
+                Some("release") => {
+                    cmd.arg("--release");
+                }
+                Some(profile) => {
+                    cmd.args(["--profile", profile]);
+                }
+            }
+            let status = cmd
+                .arg("--target-dir")
                 .arg(target_dir)
                 .current_dir(workspace_root())
                 .status()

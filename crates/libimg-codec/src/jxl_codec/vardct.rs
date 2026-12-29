@@ -2687,8 +2687,8 @@ fn restore_and_pack_band(
     let plane_len = REST_BUF_ROWS * stride;
     let buf_elems = 3 * (plane_len + PLANE_STAGGER);
     let mut rem_r = [0usize; 4];
-    for s in 0..nst {
-        rem_r[s] = rctx.plan.stages[s + 1..nst]
+    for (s, slot) in rem_r.iter_mut().enumerate().take(nst) {
+        *slot = rctx.plan.stages[s + 1..nst]
             .iter()
             .map(|st| st.radius())
             .sum();
@@ -4240,10 +4240,11 @@ mod tests {
                 ((seed >> 40) as f32) / ((1u32 << 24) as f32)
             };
             let mut orig = [vec![0.0f32; npx], vec![0.0f32; npx], vec![0.0f32; npx]];
-            for i in 0..npx {
-                orig[0][i] = (next_f() - 0.5) * 0.08;
-                orig[1][i] = 0.05 + next_f() * 0.85;
-                orig[2][i] = 0.05 + next_f() * 0.85;
+            let [o0, o1, o2] = &mut orig;
+            for ((x, y), b) in o0.iter_mut().zip(o1.iter_mut()).zip(o2.iter_mut()) {
+                *x = (next_f() - 0.5) * 0.08;
+                *y = 0.05 + next_f() * 0.85;
+                *b = 0.05 + next_f() * 0.85;
             }
             let mut sigma = vec![0.0f32; bw * bh];
             for (i, s) in sigma.iter_mut().enumerate() {

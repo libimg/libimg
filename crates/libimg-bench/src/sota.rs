@@ -2976,8 +2976,9 @@ fn run_wgpu_tiled_synthetic(
                           tel: &libimg::GpuStageTelemetry,
                           errs: (f64, f64, f64, String)|
      -> Result<()> {
+        let parity = check_wgpu_parity_tol(inp.workload_id, inp.input_id, errs.0, errs.1, errs.2)?;
         ctx.push_row(ctx.base_row(inp, &cpu_eng, Some(st_cpu), SotaParityStatus::Reference))?;
-        let mut r_gpu = ctx.base_row(inp, &gpu_eng, Some(st_gpu), SotaParityStatus::WithinTol);
+        let mut r_gpu = ctx.base_row(inp, &gpu_eng, Some(st_gpu), parity);
         r_gpu.peak_vram_bytes = Some(tel.transfer.vram_peak_bytes);
         r_gpu.h2d_bytes = Some(tel.transfer.h2d_bytes);
         r_gpu.d2h_bytes = Some(tel.transfer.d2h_bytes);
@@ -3084,6 +3085,20 @@ fn run_wgpu_tiled_synthetic(
     })?;
     let (sp_seam, _) = diff_rgba_f32(&sp_tiled.pixels, &sp_untiled.pixels);
     let (sp_max, sp_rmse) = diff_rgba_f32(&sp_tiled.pixels, &sp_cpu);
+    if sp_tiled.report.out_of_gamut_mask != sp_rep.out_of_gamut_mask {
+        let mismatches = sp_tiled
+            .report
+            .out_of_gamut_mask
+            .iter()
+            .zip(&sp_rep.out_of_gamut_mask)
+            .filter(|(a, b)| a != b)
+            .count();
+        bail!(
+            "wgpu_tiled synth_icc_softproof out_of_gamut_mask mismatch: gpu_len={} cpu_len={} mismatches={mismatches}",
+            sp_tiled.report.out_of_gamut_mask.len(),
+            sp_rep.out_of_gamut_mask.len()
+        );
+    }
     push_wgpu_pair(
         ctx,
         &InputMeta {
@@ -3203,13 +3218,16 @@ fn crop_mosaic(
 
 #[cfg(feature = "wgpu")]
 fn diff_rgba_f32(a: &[[f32; 4]], b: &[[f32; 4]]) -> (f64, f64) {
+    if a.len() != b.len() {
+        return (f64::NAN, f64::NAN);
+    }
     let mut max_d = 0.0f64;
     let mut sq = 0.0f64;
     let mut n = 0u64;
     for (pa, pb) in a.iter().zip(b.iter()) {
         for c in 0..4 {
             let d = f64::from((pa[c] - pb[c]).abs());
-            if d > max_d {
+            if d > max_d || d.is_nan() {
                 max_d = d;
             }
             sq += d * d;
@@ -3217,6 +3235,27 @@ fn diff_rgba_f32(a: &[[f32; 4]], b: &[[f32; 4]]) -> (f64, f64) {
         }
     }
     (max_d, (sq / (n.max(1) as f64)).sqrt())
+}
+
+#[cfg(any(feature = "wgpu", test))]
+fn check_wgpu_parity_tol(
+    workload_id: &str,
+    input_id: &str,
+    seam_max_err: f64,
+    max_abs_err: f64,
+    rmse: f64,
+) -> Result<SotaParityStatus> {
+    if (0.0..=1e-6).contains(&seam_max_err)
+        && (0.0..=1e-4).contains(&max_abs_err)
+        && rmse.is_finite()
+        && rmse >= 0.0
+    {
+        Ok(SotaParityStatus::WithinTol)
+    } else {
+        bail!(
+            "wgpu_tiled {workload_id} ({input_id}) exceeded parity tolerance: seam_max_err={seam_max_err:.3e} (<= 1e-6), max_abs_err={max_abs_err:.3e} (<= 1e-4), rmse={rmse:.3e}"
+        );
+    }
 }
 
 #[cfg(feature = "wgpu")]
@@ -4744,6 +4783,10 @@ fn run_m23_encode_simd(
     } else {
         None
     };
+    let fallback_stem = format!(
+        "synth_{}x{}",
+        fallback_rgb.spec.width, fallback_rgb.spec.height
+    );
     let owned_real;
     let (stem, src_img) = if !ctx.skip_real_assets
         && let Some((_entry, bytes)) = ctx.try_load_asset("real_s1_flower_png")?
@@ -4753,10 +4796,10 @@ fn run_m23_encode_simd(
             owned_real = dec;
             ("real_flower_2268x1512", &owned_real)
         } else {
-            ("synth_1024x768", fallback_rgb)
+            (fallback_stem.as_str(), fallback_rgb)
         }
     } else {
-        ("synth_1024x768", fallback_rgb)
+        (fallback_stem.as_str(), fallback_rgb)
     };
     let src_sha = sha256_hex(&src_img.data);
     let src_bytes = u64::try_from(src_img.data.len()).unwrap_or(u64::MAX);
@@ -6086,6 +6129,12 @@ fn run_m23_raw_ingest_and_pipeline(
                 libimg_agent::write_agent_probe_ndjson(&recs, &mut out)?;
                 Ok((ok, sha256_hex(&out)))
             })?;
+            if loc_ok != local_raws.len() {
+                bail!(
+                    "raw_multicam_ingest (local_cc0_multicam_raw) expected {} ok records, got {loc_ok}",
+                    local_raws.len()
+                );
+            }
             let max_w = local_raws.iter().map(|(e, _)| e.width).max().unwrap_or(1);
             let max_h = local_raws.iter().map(|(e, _)| e.height).max().unwrap_or(1);
             let mut r_loc = ctx.base_row(
@@ -6200,6 +6249,8 @@ fn run_m23_raw_ingest_and_pipeline(
                 .with_smart_raw_preset(libimg::raw::SmartRawPreset::Neutral);
             let mut px = develop_raw_pixels_with_simd(&dng.mosaic, &params, budget, simd)?;
             lut9.apply_rgba_f32_with_options(&mut px, lut_opts)?;
+            // Intentionally interpret sRGB-encoded develop_raw_pixels output as Display P3
+            // to exercise the P3->sRGB soft-proof and out-of-gamut path.
             for p in &mut px {
                 *p = libimg::ops::color::eval_linear_to_srgb(*p);
             }
@@ -6460,6 +6511,16 @@ mod tests {
         // Verify none of the emitted rows enter the classic codecs (image-rs/Host C/
         // simd-vs-safe), RAW (37), or external color-science matchup filters in app.js.
         for row in &ctx.rows {
+            if matches!(
+                row.workload_id.as_str(),
+                "jpeg_encode" | "webp_lossy_encode" | "png_encode"
+            ) {
+                assert!(
+                    row.input_id.starts_with("synth_64x64_"),
+                    "expected dynamic synth_64x64_ stem, got {}",
+                    row.input_id
+                );
+            }
             assert!(
                 row.is_libimg,
                 "unexpected non-libimg row: {}",
@@ -6503,5 +6564,19 @@ mod tests {
             assert_eq!(simd.parity_status, SotaParityStatus::BitExact);
         }
         Ok(())
+    }
+
+    #[test]
+    fn wgpu_parity_tol_gates_within_tol_and_rejects_outliers_and_nan() {
+        assert_eq!(
+            check_wgpu_parity_tol("synth_cube_lut", "in", 1e-6, 1e-4, 0.0).expect("at limit"),
+            SotaParityStatus::WithinTol
+        );
+        assert!(check_wgpu_parity_tol("synth_cube_lut", "in", 1.1e-6, 0.0, 0.0).is_err());
+        assert!(check_wgpu_parity_tol("synth_cube_lut", "in", 0.0, 1.1e-4, 0.0).is_err());
+        assert!(check_wgpu_parity_tol("synth_cube_lut", "in", f64::NAN, 0.0, 0.0).is_err());
+        assert!(check_wgpu_parity_tol("synth_cube_lut", "in", 0.0, f64::NAN, 0.0).is_err());
+        assert!(check_wgpu_parity_tol("synth_cube_lut", "in", 0.0, 0.0, f64::NAN).is_err());
+        assert!(check_wgpu_parity_tol("synth_cube_lut", "in", 0.0, f64::INFINITY, 0.0).is_err());
     }
 }
